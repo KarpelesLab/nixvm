@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::abi::errno::Errno;
 use crate::vcpu::GuestMemory;
 
-use super::egress::{Egress, HostConn, HostDgram, Link};
+use super::egress::{Egress, Guarded, HostConn, HostDgram, Link};
 use super::{Fd, Kernel, ServiceCtx, err};
 
 mod served;
@@ -76,8 +76,10 @@ impl Net {
         .filter(|c| c.pid != 0)
     }
 
+    /// Install `egress`, behind [`Guarded`]: loopback never leaves the VM
+    /// and non-public addresses are refused, whatever the backend.
     pub(super) fn set_egress(&mut self, egress: Box<dyn Egress>) {
-        self.egress = Some(egress);
+        self.egress = Some(Box::new(Guarded(egress)));
     }
 
     /// The egress backend's guest interface (`tun0`), while it is up.
@@ -3642,6 +3644,8 @@ impl Kernel {
         };
         match host.send_to(data, dest.ip, dest.v6, dest.port) {
             Ok(n) => n as i64,
+            // A destination egress refuses (see `Guarded`) is no route.
+            Err(e) if e.kind() == std::io::ErrorKind::NetworkUnreachable => err(Errno::ENETUNREACH),
             Err(_) => data.len() as i64, // UDP is fire-and-forget; swallow errors
         }
     }
@@ -7835,6 +7839,119 @@ mod tests {
         fn open_udp(&self) -> std::io::Result<Box<dyn HostDgram>> {
             Err(std::io::ErrorKind::Unsupported.into())
         }
+    }
+
+    /// An egress that records every destination it's asked for.
+    #[derive(Debug, Default)]
+    struct Witness(std::sync::Arc<std::sync::Mutex<Vec<[u8; 16]>>>);
+    #[derive(Debug)]
+    struct WitnessDgram(std::sync::Arc<std::sync::Mutex<Vec<[u8; 16]>>>);
+    impl HostDgram for WitnessDgram {
+        fn send_to(&mut self, b: &[u8], ip: [u8; 16], _: bool, _: u16) -> std::io::Result<usize> {
+            self.0.lock().unwrap().push(ip);
+            Ok(b.len())
+        }
+        fn recv_from(&mut self) -> std::io::Result<Option<super::super::egress::Datagram>> {
+            Ok(None)
+        }
+    }
+    impl Egress for Witness {
+        fn connect_tcp(&self, ip: [u8; 16], _: bool, _: u16) -> std::io::Result<Box<dyn HostConn>> {
+            self.0.lock().unwrap().push(ip);
+            Ok(Box::new(RecordingConn(std::sync::Arc::default())))
+        }
+        fn open_udp(&self) -> std::io::Result<Box<dyn HostDgram>> {
+            Ok(Box::new(WitnessDgram(self.0.clone())))
+        }
+    }
+
+    /// Loopback stays in the VM and non-public destinations are refused,
+    /// for TCP and UDP, IPv4 and IPv4-mapped IPv6, whatever egress is
+    /// installed: the backend never hears of them.
+    #[test]
+    fn egress_reaches_public_addresses_only() {
+        let (mut k, mut mem, mut v, mut cx) = setup();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        k.set_egress(Box::new(Witness(seen.clone())));
+        let sa = 0x1_2000;
+        let mut attempt = |ty: u64, ip: std::net::IpAddr| {
+            let (family, len) = match ip {
+                std::net::IpAddr::V4(_) => (AF_INET, 16u64),
+                std::net::IpAddr::V6(_) => (AF_INET6, 28),
+            };
+            let mut b = vec![0u8; len as usize];
+            b[0..2].copy_from_slice(&family.to_le_bytes());
+            b[2..4].copy_from_slice(&80u16.to_be_bytes());
+            match ip {
+                std::net::IpAddr::V4(a) => b[4..8].copy_from_slice(&a.octets()),
+                std::net::IpAddr::V6(a) => b[8..24].copy_from_slice(&a.octets()),
+            }
+            mem.write(sa, &b).unwrap();
+            let fd = call(
+                &k,
+                &mut cx,
+                &mut mem,
+                &mut v,
+                Sysno::Socket,
+                [u64::from(family), ty, 0, 0, 0, 0],
+            ) as u64;
+            let buf = 0x1_3000;
+            mem.write(buf, b"x").unwrap();
+            if ty == SOCK_STREAM {
+                call(
+                    &k,
+                    &mut cx,
+                    &mut mem,
+                    &mut v,
+                    Sysno::Connect,
+                    [fd, sa, len, 0, 0, 0],
+                )
+            } else {
+                call(
+                    &k,
+                    &mut cx,
+                    &mut mem,
+                    &mut v,
+                    Sysno::Sendto,
+                    [fd, buf, 1, 0, sa, len],
+                )
+            }
+        };
+        for ip in [
+            "10.0.0.1",
+            "192.168.1.1",
+            "172.16.5.4",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:169.254.169.254",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            let ip: std::net::IpAddr = ip.parse().unwrap();
+            for ty in [SOCK_STREAM, SOCK_DGRAM] {
+                assert_eq!(attempt(ty, ip), err(Errno::ENETUNREACH), "{ip} {ty}");
+            }
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        // The VM's own loopback: nothing listens there, and it isn't the host's.
+        for ip in ["127.0.0.1", "127.1.2.3", "::1", "::ffff:127.0.0.1"] {
+            let r = attempt(SOCK_STREAM, ip.parse().unwrap());
+            assert_eq!(r, err(Errno::ECONNREFUSED), "{ip}");
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        // A public address does reach the backend.
+        assert_eq!(attempt(SOCK_STREAM, "93.184.216.34".parse().unwrap()), 0);
+        assert_eq!(attempt(SOCK_DGRAM, "8.8.8.8".parse().unwrap()), 1);
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[test]

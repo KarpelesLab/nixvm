@@ -10,6 +10,15 @@
 //! [`Egress`] trait, and UDP datagrams to a routable address (DNS) go through a
 //! host datagram socket.
 //!
+//! Whatever the backend, two rules hold ([`refused`], enforced by the
+//! [`Guarded`] wrapper every installed backend sits behind): loopback
+//! addresses are this VM's own and never leave it (the in-VM transport
+//! serves them; `::ffff:127.0.0.1` and friends included), and private,
+//! link-local, shared (CGNAT) and reserved addresses are refused with
+//! `ENETUNREACH` — a guest reaches the internet, not the host's network,
+//! its LAN or a cloud metadata service (`169.254.169.254`), whatever name
+//! resolved to them.
+//!
 //! The trait boundary is deliberately narrow and transport-agnostic: the
 //! native implementation ([`HostEgress`], `std::net`) lives here behind
 //! `cfg(not(wasm32))`, and the WebSocket/pktkit transport for the browser
@@ -142,6 +151,104 @@ pub trait Egress: Send + Debug {
     /// default) shows only `lo`.
     fn link(&self) -> Option<Link> {
         None
+    }
+}
+
+/// Whether egress refuses destination `ip` (`v6`: an IPv6 address, else
+/// IPv4 in the first four bytes): anything that isn't a public unicast
+/// address — loopback, unspecified, private (`10/8`, `172.16/12`,
+/// `192.168/16`, `fc00::/7`), link-local (`169.254/16`, `fe80::/10`),
+/// shared/CGNAT (`100.64/10`), benchmarking, multicast and reserved
+/// ranges. An IPv6 address carrying an IPv4 one (IPv4-mapped, -compatible,
+/// NAT64, 6to4, Teredo) is judged by that IPv4 address, or refused.
+#[must_use]
+pub fn refused(ip: [u8; 16], v6: bool) -> bool {
+    if !v6 {
+        return v4_refused([ip[0], ip[1], ip[2], ip[3]]);
+    }
+    let v4 = |at: usize| [ip[at], ip[at + 1], ip[at + 2], ip[at + 3]];
+    match ip {
+        // ::/96 (unspecified, loopback, the old IPv4-compatible form),
+        // 64:ff9b:1::/48 (NAT64 local use), 2001::/32 (Teredo, which tunnels
+        // to whatever its embedded addresses say).
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ..]
+        | [0, 0x64, 0xff, 0x9b, 0, 1, ..]
+        | [0x20, 0x01, 0, 0, ..] => true,
+        // ::ffff:a.b.c.d (IPv4-mapped) and 64:ff9b::/96 (NAT64's well-known
+        // prefix): the IPv4 address is the last four bytes.
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, ..]
+        | [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, ..] => v4_refused(v4(12)),
+        // 2002::/16, 6to4: the IPv4 address follows the prefix.
+        [0x20, 0x02, ..] => v4_refused(v4(2)),
+        // fc00::/7 unique local, ff00::/8 multicast, fe80::/10 link-local and
+        // fec0::/10 site-local.
+        [a, b, ..] => a & 0xfe == 0xfc || a == 0xff || (a == 0xfe && b & 0x80 == 0x80),
+    }
+}
+
+/// [`refused`] for an IPv4 address.
+fn v4_refused(a: [u8; 4]) -> bool {
+    let [a, b, c, _] = a;
+    a == 0 // 0/8, "this network"
+        || a == 10 // 10/8, private
+        || a == 127 // 127/8, loopback
+        || (a == 100 && b & 0xc0 == 64) // 100.64/10, shared (CGNAT)
+        || (a == 169 && b == 254) // 169.254/16, link-local (cloud metadata)
+        || (a == 172 && b & 0xf0 == 16) // 172.16/12, private
+        || (a == 192 && b == 0 && c == 0) // 192.0.0/24, protocol assignments
+        || (a == 192 && b == 168) // 192.168/16, private
+        || (a == 198 && b & 0xfe == 18) // 198.18/15, benchmarking
+        || a >= 224 // 224/4 multicast, 240/4 reserved, broadcast
+}
+
+/// The error a refused destination fails with: the guest sees `ENETUNREACH`.
+fn refusal() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NetworkUnreachable,
+        "nixvm egress reaches public addresses only",
+    )
+}
+
+/// An [`Egress`] that refuses what [`refused`] names before its backend sees
+/// it: how every backend is installed (see the [module docs](self)).
+#[derive(Debug)]
+pub struct Guarded(pub Box<dyn Egress>);
+
+impl Egress for Guarded {
+    fn connect_tcp(&self, ip: [u8; 16], v6: bool, port: u16) -> io::Result<Box<dyn HostConn>> {
+        if refused(ip, v6) {
+            return Err(refusal());
+        }
+        self.0.connect_tcp(ip, v6, port)
+    }
+
+    fn open_udp(&self) -> io::Result<Box<dyn HostDgram>> {
+        Ok(Box::new(GuardedDgram(self.0.open_udp()?)))
+    }
+
+    fn open_icmp(&self, v6: bool) -> io::Result<Box<dyn HostDgram>> {
+        Ok(Box::new(GuardedDgram(self.0.open_icmp(v6)?)))
+    }
+
+    fn link(&self) -> Option<Link> {
+        self.0.link()
+    }
+}
+
+/// A [`HostDgram`] whose sends to a [`refused`] address fail.
+#[derive(Debug)]
+struct GuardedDgram(Box<dyn HostDgram>);
+
+impl HostDgram for GuardedDgram {
+    fn send_to(&mut self, buf: &[u8], ip: [u8; 16], v6: bool, port: u16) -> io::Result<usize> {
+        if refused(ip, v6) {
+            return Err(refusal());
+        }
+        self.0.send_to(buf, ip, v6, port)
+    }
+
+    fn recv_from(&mut self) -> io::Result<Option<Datagram>> {
+        self.0.recv_from()
     }
 }
 
@@ -681,5 +788,82 @@ mod connect_tests {
             started.elapsed() < Duration::from_millis(500),
             "connect blocked"
         );
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::refused;
+
+    fn v4(a: [u8; 4]) -> bool {
+        let mut ip = [0u8; 16];
+        ip[..4].copy_from_slice(&a);
+        refused(ip, false)
+    }
+
+    fn v6(s: &str) -> bool {
+        refused(s.parse::<std::net::Ipv6Addr>().unwrap().octets(), true)
+    }
+
+    #[test]
+    fn public_addresses_pass() {
+        for a in [
+            [1, 1, 1, 1],
+            [8, 8, 8, 8],
+            [93, 184, 216, 34],
+            [100, 128, 0, 1],
+        ] {
+            assert!(!v4(a), "{a:?}");
+        }
+        for s in [
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(!v6(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn loopback_private_link_local_and_reserved_are_refused() {
+        for a in [
+            [127, 0, 0, 1],
+            [0, 0, 0, 0],
+            [10, 1, 2, 3],
+            [172, 16, 0, 1],
+            [172, 31, 255, 255],
+            [192, 168, 1, 1],
+            [169, 254, 169, 254],
+            [100, 64, 0, 1],
+            [198, 18, 0, 1],
+            [192, 0, 0, 1],
+            [224, 0, 0, 251],
+            [255, 255, 255, 255],
+        ] {
+            assert!(v4(a), "{a:?}");
+        }
+        for s in [
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "::127.0.0.1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::1",
+            "2002:c0a8:101::1",
+            "2001:0:4136:e378::1",
+            "fd00::1",
+            "fc00::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+        ] {
+            assert!(v6(s), "{s}");
+        }
+        // Edges of the ranges stay public.
+        assert!(!v4([172, 32, 0, 1]));
+        assert!(!v4([100, 63, 255, 255]));
+        assert!(!v4([169, 255, 0, 1]));
     }
 }

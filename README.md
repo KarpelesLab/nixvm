@@ -164,7 +164,12 @@ Useful environment variables (both harnesses):
 - `NIXVM_NET=host` — enable host-passthrough network egress: guest sockets to
   routable addresses reach the real internet via host sockets (native only;
   off by default = loopback-only). Lets `apk`/`wget`/`curl` fetch from the
-  network.
+  network. With any egress, loopback addresses (`127/8`, `::1`,
+  `::ffff:127.0.0.1`) are the VM's own and never reach the host, and
+  private, link-local, CGNAT and reserved addresses (`10/8`, `172.16/12`,
+  `192.168/16`, `169.254/16`, `fc00::/7`, `fe80::/10`, …) are refused with
+  `ENETUNREACH`: a guest gets the internet, not the host's LAN or a cloud
+  metadata service.
 
 ## Root images from a registry, and a persistent root
 
