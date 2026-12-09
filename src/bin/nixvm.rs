@@ -10,6 +10,8 @@
 //! nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>] [-- <args>...]
 //! nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>] [-- <cmd> [args...]]
 //! nixvm pull <name> [--arch <arch>]
+//! nixvm convert|magick [--timeout <dur>] [--mem <size>] [--max-output <size>] [--] <args...> <output>
+//! nixvm ffprobe [--timeout <dur>] [--mem <size>] [--] <args...>
 //! nixvm shell
 //! nixvm version
 //! ```
@@ -26,6 +28,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("run") => cmd_run(&args[1..]),
         Some("pull") => cmd_pull(&args[1..]),
+        Some(tool @ ("convert" | "magick" | "ffprobe")) => cmd_oneshot(tool, &args[1..]),
         Some("shell") => cmd_run(&["--".into(), "/bin/sh".into()]),
         Some("version" | "--version" | "-V") => {
             println!("nixvm {}", env!("CARGO_PKG_VERSION"));
@@ -218,13 +221,25 @@ impl Azusa {
         builder: nixvm::sandbox::SandboxBuilder,
         command: Vec<String>,
     ) -> Result<nixvm::sandbox::SandboxBuilder, String> {
+        let root = self
+            .root
+            .clone()
+            .map_or(nixvm::azusa::Root::Tmpfs, nixvm::azusa::Root::Persistent);
+        self.open()?
+            .sandbox(builder, &root, command)
+            .map_err(|e| format!("the AzusaOS root: {e}"))
+    }
+
+    /// Open the package database (`--azusa-channel`, `--arch`).
+    #[cfg(feature = "apkg")]
+    fn open(&self) -> Result<nixvm::azusa::Azusa, String> {
         use nixvm::azusa;
         // apkg logs every download and package it opens; that's for
         // NIXVM_APKG_LOG=1.
         azusa::apkg::set_quiet(std::env::var_os("NIXVM_APKG_LOG").is_none());
         let mut opts = azusa::OpenOptions::default();
-        if let Some(c) = self.channel {
-            opts.channel = c;
+        if let Some(c) = &self.channel {
+            opts.channel.clone_from(c);
         }
         // The host's own architecture unless --arch says otherwise: its
         // packages run on the hardware backend.
@@ -233,13 +248,8 @@ impl Azusa {
             .or_else(nixvm::Arch::host_native)
             .unwrap_or(nixvm::Arch::X86_64);
         let cache = azusa::default_cache_dir();
-        let az = azusa::open_with(&cache, &opts)
-            .map_err(|e| format!("the AzusaOS package database ({}): {e}", cache.display()))?;
-        let root = self
-            .root
-            .map_or(azusa::Root::Tmpfs, azusa::Root::Persistent);
-        az.sandbox(builder, &root, command)
-            .map_err(|e| format!("the AzusaOS root: {e}"))
+        azusa::open_with(&cache, &opts)
+            .map_err(|e| format!("the AzusaOS package database ({}): {e}", cache.display()))
     }
 
     #[cfg(not(feature = "apkg"))]
@@ -251,6 +261,154 @@ impl Azusa {
         let _ = (self.root, self.channel, self.arch);
         Err("--azusa: this nixvm was built without the `apkg` feature".into())
     }
+}
+
+/// `nixvm convert|magick|ffprobe [options] [--] <tool args>`: the tool run
+/// once on the host files its arguments name, in a throwaway AzusaOS root
+/// that holds only those inputs; only the named output comes back.
+#[cfg(feature = "apkg")]
+fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
+    use nixvm::oneshot::{self, args as plan};
+    let mut timeout = oneshot::DEFAULT_TIMEOUT;
+    let mut mem = oneshot::DEFAULT_MEM;
+    let mut max_output = oneshot::DEFAULT_MAX_OUTPUT;
+    let mut max_input = oneshot::DEFAULT_MAX_OUTPUT;
+    let mut azusa = Azusa::default();
+    let mut i = 0;
+    // nixvm's own options come first; the tool's (single-dash) follow.
+    while let Some(a) = args.get(i) {
+        let size = |what: &str| {
+            let v = args.get(i + 1).and_then(|s| parse_size(s));
+            if v.is_none() {
+                eprintln!("nixvm: {what} needs a size (e.g. 512M, 2G)");
+            }
+            v
+        };
+        match a.as_str() {
+            "--" => {
+                i += 1;
+                break;
+            }
+            "--timeout" => {
+                let Some(t) = args.get(i + 1).and_then(|s| parse_duration(s)) else {
+                    eprintln!("nixvm: --timeout needs a duration (e.g. 30, 30s, 2m)");
+                    return ExitCode::FAILURE;
+                };
+                timeout = t;
+            }
+            "--mem" => match size("--mem") {
+                Some(v) => mem = v,
+                None => return ExitCode::FAILURE,
+            },
+            "--max-output" => match size("--max-output") {
+                Some(v) => max_output = v,
+                None => return ExitCode::FAILURE,
+            },
+            "--max-input" => match size("--max-input") {
+                Some(v) => max_input = v,
+                None => return ExitCode::FAILURE,
+            },
+            "--arch" => {
+                let Some(arch) = args.get(i + 1).and_then(|s| Arch::from_name(s)) else {
+                    eprintln!("nixvm: --arch needs aarch64 (arm64) or x86_64 (amd64)");
+                    return ExitCode::FAILURE;
+                };
+                azusa.arch = Some(arch);
+            }
+            "--azusa-channel" => {
+                let Some(name) = args.get(i + 1) else {
+                    eprintln!("nixvm: --azusa-channel needs a channel (stable, latest, ...)");
+                    return ExitCode::FAILURE;
+                };
+                azusa.channel = Some(name.clone());
+            }
+            _ => break,
+        }
+        i += 2;
+    }
+    let rest = &args[i..];
+    let is_file = |p: &std::path::Path| p.is_file();
+    let planned = if tool == "ffprobe" {
+        plan::ffprobe(rest, &is_file)
+    } else {
+        plan::imagemagick(tool, rest, &is_file)
+    };
+    let plan = match planned {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("nixvm: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let job = match plan.job(max_input) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("nixvm: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let az = match azusa.open() {
+        Ok(az) => az,
+        Err(e) => {
+            eprintln!("nixvm: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let outcome = job
+        .timeout(timeout)
+        .mem_bytes(mem)
+        .max_output(max_output)
+        .stdout(std::io::stdout())
+        .stderr(std::io::stderr())
+        .run(&az);
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("nixvm {tool}: {e}; nothing written");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(limit) = outcome.limit {
+        eprintln!("nixvm {tool}: stopped: {limit:?} limit reached; nothing written");
+    }
+    if !outcome.success() {
+        return ExitCode::from(u8::try_from(outcome.exit_code & 0xff).unwrap_or(1).max(1));
+    }
+    if !outcome.ignored.is_empty() {
+        let names: Vec<_> = outcome.ignored.iter().map(|(n, _)| n.as_str()).collect();
+        eprintln!(
+            "nixvm {tool}: left behind in {}: {}",
+            oneshot::OUT_DIR,
+            names.join(", ")
+        );
+    }
+    if let Some((dest, _)) = &plan.output
+        && let Err(e) = oneshot::write_outputs(dest, &outcome.files)
+    {
+        eprintln!("nixvm {tool}: {e}; nothing written");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(feature = "apkg"))]
+fn cmd_oneshot(tool: &str, _args: &[String]) -> ExitCode {
+    eprintln!("nixvm {tool}: this nixvm was built without the `apkg` feature");
+    ExitCode::FAILURE
+}
+
+/// Parse a duration: seconds, or with an `s`/`m`/`h` suffix.
+#[cfg_attr(not(feature = "apkg"), allow(dead_code))]
+fn parse_duration(s: &str) -> Option<std::time::Duration> {
+    let s = s.trim();
+    let (num, mult) = match s.chars().last()? {
+        's' => (&s[..s.len() - 1], 1),
+        'm' => (&s[..s.len() - 1], 60),
+        'h' => (&s[..s.len() - 1], 3600),
+        _ => (s, 1),
+    };
+    let n: u64 = num.trim().parse().ok()?;
+    (n > 0).then(|| std::time::Duration::from_secs(n * mult))
 }
 
 /// `nixvm pull <name>`: fetch an image into the cache.
@@ -354,6 +512,9 @@ fn print_usage() {
          nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>]\n              \
                    [-- <cmd> [args...]]\n    \
          nixvm pull <name> [--arch <arch>]\n    \
+         nixvm convert|magick [--timeout <dur>] [--mem <size>] [--max-output <size>]\n              \
+                   [--] <imagemagick args...> <output>\n    \
+         nixvm ffprobe [--timeout <dur>] [--mem <size>] [--] <ffprobe args...>\n    \
          nixvm shell\n    \
          nixvm version\n\n\
          The current directory is exposed inside the sandbox at /work.\n\
@@ -367,6 +528,11 @@ fn print_usage() {
          replace its Cmd. Set NIXVM_NET=host for network access.\n\
          --azusa runs an AzusaOS userland: signed packages at /pkg/main (cached in\n\
          ~/.nixvm/apkg), a root set up by AzusaOS's makeroot.sh; --azusa-root DIR\n\
-         keeps that root in DIR."
+         keeps that root in DIR.\n\
+         convert/magick/ffprobe run the tool once on possibly hostile input, in a\n\
+         throwaway AzusaOS root with no network and no host files: the files named\n\
+         are copied in read-only, and only the output (the last argument of\n\
+         convert/magick, and its numbered frames) is written back. An ffprobe URL\n\
+         input (http, https, rtsp, rtmp) gets the run internet access."
     );
 }

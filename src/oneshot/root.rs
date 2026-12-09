@@ -1,0 +1,402 @@
+//! The root a [`Job`](super::Job) runs in: an AzusaOS root as
+//! `makeroot.sh` leaves it, made once and kept in the package cache as a
+//! snapshot, then loaded into a fresh in-memory tmpfs for every run.
+//!
+//! `makeroot.sh` takes the better part of a second (more on a busy host) and
+//! does the same every time; loading its result is a copy of ~11 MB. The
+//! snapshot holds the directories, regular files and symlinks of the
+//! initialized root — what the scripts and the five packages it copies from
+//! made, nothing of the host's — and is keyed on those packages' full names:
+//! a new version of any of them, or of this format, makes it again. Files the
+//! sandbox writes for each run (`/etc/resolv.conf`, `/etc/hostname`) are left
+//! out, so each run gets its own.
+//!
+//! The guest never sees the snapshot file: it gets a [`TmpFs`] filled from
+//! it.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::Error;
+use crate::azusa::{self, Azusa, PKG_MAIN};
+use crate::fs::{MountFs, NodeKind, Shared, TmpFs};
+use crate::sandbox::{Capture, Network, Sandbox, SandboxBuilder};
+
+const MAGIC: &[u8] = b"nixvm-azusa-root-1\n";
+
+/// Paths left out of a snapshot: the sandbox writes them for each run.
+const PER_RUN: &[&str] = &["etc/resolv.conf", "etc/hostname"];
+
+/// The packages an initialized root holds files of, or is made by.
+const PACKAGES: &[&str] = &[
+    "azusa.symlinks.core",
+    "azusa.baselayout.core",
+    "azusa.apkg.core",
+    "azusa.init.core",
+    "sys-apps.busybox.core",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+enum Body {
+    Dir,
+    File(Vec<u8>),
+    Symlink(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Entry {
+    /// Relative to the root; parents come before their contents. `""` is
+    /// the root itself.
+    path: String,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    body: Body,
+}
+
+/// An initialized root, in memory.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RootImage {
+    key: String,
+    entries: Vec<Entry>,
+}
+
+impl RootImage {
+    /// A fresh tmpfs holding the root.
+    pub(super) fn to_tmpfs(&self) -> TmpFs {
+        let mut fs = TmpFs::new();
+        for e in &self.entries {
+            let p = e.path.as_str();
+            let made = match &e.body {
+                Body::Dir if p.is_empty() => Ok(()),
+                Body::Dir => fs.mkdir(p, e.mode),
+                Body::Symlink(t) => fs.symlink(t, p),
+                Body::File(data) => fs.create(p, e.mode).and_then(|()| {
+                    let mut off = 0;
+                    while off < data.len() {
+                        off += fs.write_at(p, off as u64, &data[off..])?;
+                    }
+                    Ok(())
+                }),
+            };
+            if made.is_ok() && !matches!(e.body, Body::Symlink(_)) {
+                let _ = fs.set_mode(p, e.mode);
+                let _ = fs.set_owner(p, Some(e.uid), Some(e.gid));
+            }
+        }
+        fs
+    }
+
+    /// The root `fs` holds (its directories, regular files and symlinks).
+    fn snapshot(fs: &mut dyn MountFs, key: String) -> std::io::Result<Self> {
+        let mut entries = Vec::new();
+        let mut todo = vec![String::new()];
+        while let Some(path) = todo.pop() {
+            let Some(a) = fs.stat(&path) else { continue };
+            let body = match a.kind {
+                NodeKind::Dir => {
+                    let mut names: Vec<_> = fs
+                        .readdir(&path)?
+                        .into_iter()
+                        .map(|e| e.name)
+                        .filter(|n| n != "." && n != "..")
+                        .collect();
+                    names.sort();
+                    for n in names.into_iter().rev() {
+                        let child = if path.is_empty() {
+                            n
+                        } else {
+                            format!("{path}/{n}")
+                        };
+                        if !PER_RUN.contains(&child.as_str()) {
+                            todo.push(child);
+                        }
+                    }
+                    Body::Dir
+                }
+                NodeKind::Symlink => Body::Symlink(fs.readlink(&path)?),
+                NodeKind::File => Body::File(
+                    super::read_all(fs, &path, u64::MAX).map_err(std::io::Error::other)?,
+                ),
+                _ => continue,
+            };
+            entries.push(Entry {
+                path,
+                mode: a.mode & 0o7777,
+                uid: a.uid,
+                gid: a.gid,
+                body,
+            });
+        }
+        Ok(Self { key, entries })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = MAGIC.to_vec();
+        put_bytes(&mut out, self.key.as_bytes());
+        out.extend_from_slice(&(self.entries.len() as u64).to_le_bytes());
+        for e in &self.entries {
+            let (kind, body): (u8, &[u8]) = match &e.body {
+                Body::Dir => (0, &[]),
+                Body::File(d) => (1, d),
+                Body::Symlink(t) => (2, t.as_bytes()),
+            };
+            out.push(kind);
+            for v in [e.mode, e.uid, e.gid] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            put_bytes(&mut out, e.path.as_bytes());
+            put_bytes(&mut out, body);
+        }
+        out
+    }
+
+    /// The snapshot in `bytes`, if it's one, intact, of root `key`.
+    fn decode(bytes: &[u8], key: &str) -> Option<Self> {
+        let mut r = Reader(bytes.strip_prefix(MAGIC)?);
+        if r.bytes()? != key.as_bytes() {
+            return None;
+        }
+        let n = r.u64()?;
+        let mut entries = Vec::new();
+        for _ in 0..n {
+            let kind = r.take(1)?[0];
+            let (mode, uid, gid) = (r.u32()?, r.u32()?, r.u32()?);
+            let path = String::from_utf8(r.bytes()?.to_vec()).ok()?;
+            if path.split('/').any(|c| c == "." || c == "..") || path.starts_with('/') {
+                return None;
+            }
+            let body = r.bytes()?;
+            let body = match kind {
+                0 => Body::Dir,
+                1 => Body::File(body.to_vec()),
+                2 => Body::Symlink(String::from_utf8(body.to_vec()).ok()?),
+                _ => return None,
+            };
+            entries.push(Entry {
+                path,
+                mode,
+                uid,
+                gid,
+                body,
+            });
+        }
+        r.0.is_empty().then(|| Self {
+            key: key.into(),
+            entries,
+        })
+    }
+}
+
+fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Some(a)
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn bytes(&mut self) -> Option<&'a [u8]> {
+        let n = usize::try_from(self.u64()?).ok()?;
+        self.take(n)
+    }
+}
+
+/// What the root of `az`'s packages is made of: the architecture and the
+/// full names of [`PACKAGES`] (and, for arm64, of the x86-64 script it's
+/// made with).
+fn key(az: &Azusa) -> Result<String, Error> {
+    let mut pkgs = az.pkg_fs();
+    let platform = azusa::platform(az.arch());
+    let mut names: Vec<String> = PACKAGES
+        .iter()
+        .map(|p| format!("{p}.{platform}"))
+        .collect();
+    if az.arch() != crate::Arch::X86_64 {
+        names.push(format!("azusa.symlinks.core.{}", azusa::PLATFORM));
+    }
+    let mut key = format!("{platform}\n");
+    for n in names {
+        let full = pkgs.readlink(&n).map_err(|e| {
+            Error::Root(std::io::Error::new(e.kind(), format!("{PKG_MAIN}/{n}: {e}")))
+        })?;
+        key.push_str(&full);
+        key.push('\n');
+    }
+    Ok(key)
+}
+
+fn cache_file(az: &Azusa) -> PathBuf {
+    az.db()
+        .config()
+        .path
+        .join("roots")
+        .join(format!("{}.root", azusa::platform(az.arch())))
+}
+
+/// Initialize a root in a sandbox (`makeroot.sh`, with nothing else) and
+/// take it.
+fn make(az: &Azusa, key: String) -> Result<RootImage, Error> {
+    let root = Shared::new(TmpFs::new());
+    let guest = root.clone();
+    let log = Capture::new();
+    let builder = Sandbox::builder()
+        .no_work_dir()
+        .network(Network::None)
+        .wall_time(Duration::from_secs(300))
+        .mem_bytes(1 << 30)
+        .stdin(std::io::empty())
+        .stdout(log.writer())
+        .stderr(log.writer());
+    // A root this side keeps a handle on.
+    let run = in_root(az, builder, vec!["true".into()], move || {
+        let mut fs: Box<dyn MountFs> = Box::new(guest.clone());
+        for d in ["dev", "proc", "sys", "tmp", "pkg", "pkg/main"] {
+            let _ = fs.mkdir(d, 0o755);
+        }
+        let _ = fs.set_mode("tmp", 0o1777);
+        fs
+    })
+        .execute()
+        .map_err(Error::Sandbox)?;
+    if !run.success() {
+        return Err(Error::Root(std::io::Error::other(format!(
+            "initializing the root failed ({}): {}",
+            run.exit_code,
+            log.text().trim()
+        ))));
+    }
+    let mut fs = root.lock();
+    RootImage::snapshot(&mut *fs, key).map_err(Error::Root)
+}
+
+/// `builder` set up to run `command` in an AzusaOS root of `az`'s packages
+/// that `root` makes (as [`Azusa::sandbox`] does with a [`azusa::Root`]).
+pub(super) fn in_root<F>(
+    az: &Azusa,
+    builder: SandboxBuilder,
+    command: Vec<String>,
+    root: F,
+) -> SandboxBuilder
+where
+    F: Fn() -> Box<dyn MountFs> + Send + Sync + 'static,
+{
+    let pkgs = az.clone();
+    builder
+        .arch(az.arch())
+        .mount("/", root)
+        .mount(PKG_MAIN, move || Box::new(pkgs.pkg_fs()) as Box<dyn MountFs>)
+        .command(az.pid1(command))
+}
+
+/// Snapshots loaded by this process, by cache file.
+static LOADED: Mutex<Vec<(PathBuf, Arc<RootImage>)>> = Mutex::new(Vec::new());
+
+/// The initialized root of `az`'s packages: from this process's memory, the
+/// cache, or made now (and cached).
+pub(super) fn get(az: &Azusa) -> Result<Arc<RootImage>, Error> {
+    let key = key(az)?;
+    let file = cache_file(az);
+    let mut loaded = LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, img)) = loaded.iter().find(|(f, i)| *f == file && i.key == key) {
+        return Ok(Arc::clone(img));
+    }
+    let img = match std::fs::read(&file)
+        .ok()
+        .and_then(|b| RootImage::decode(&b, &key))
+    {
+        Some(img) => img,
+        None => {
+            let img = make(az, key)?;
+            // Best effort: a cache that can't be written is made again next
+            // time.
+            let _ = store(&file, &img.encode());
+            img
+        }
+    };
+    let img = Arc::new(img);
+    loaded.retain(|(f, _)| *f != file);
+    loaded.push((file, Arc::clone(&img)));
+    Ok(img)
+}
+
+/// Write `bytes` to `file` atomically (a new file renamed into place).
+fn store(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = file.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        file.file_name().and_then(|n| n.to_str()).unwrap_or("root"),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, file).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_round_trips() {
+        let mut fs = TmpFs::new();
+        fs.mkdir("etc", 0o755).unwrap();
+        fs.create("etc/passwd", 0o644).unwrap();
+        fs.write_at("etc/passwd", 0, b"root:x:0:0::/root:/bin/sh\n")
+            .unwrap();
+        fs.create("etc/resolv.conf", 0o644).unwrap();
+        fs.create("etc/shadow", 0o600).unwrap();
+        fs.set_owner("etc/shadow", Some(0), Some(42)).unwrap();
+        fs.symlink("/pkg/main/x/bin", "bin").unwrap();
+        fs.mkdir("tmp", 0o755).unwrap();
+        fs.set_mode("tmp", 0o1777).unwrap();
+        let img = RootImage::snapshot(&mut fs, "k".into()).unwrap();
+        let bytes = img.encode();
+        assert!(RootImage::decode(&bytes, "other").is_none());
+        assert!(RootImage::decode(&bytes[..bytes.len() - 1], "k").is_none());
+        let back = RootImage::decode(&bytes, "k").unwrap();
+        assert_eq!(back, img);
+
+        let mut fs = back.to_tmpfs();
+        assert!(fs.stat("etc/resolv.conf").is_none(), "per-run files left out");
+        assert_eq!(fs.readlink("bin").unwrap(), "/pkg/main/x/bin");
+        assert_eq!(fs.stat("tmp").unwrap().mode & 0o7777, 0o1777);
+        let shadow = fs.stat("etc/shadow").unwrap();
+        assert_eq!((shadow.mode & 0o777, shadow.gid), (0o600, 42));
+        let mut buf = [0; 64];
+        let n = fs.read_at("etc/passwd", 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"root:x:0:0::/root:/bin/sh\n");
+    }
+
+    #[test]
+    fn a_snapshot_with_escaping_paths_is_refused() {
+        let img = RootImage {
+            key: "k".into(),
+            entries: vec![Entry {
+                path: "../x".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                body: Body::File(vec![]),
+            }],
+        };
+        assert!(RootImage::decode(&img.encode(), "k").is_none());
+    }
+}

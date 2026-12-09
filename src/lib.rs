@@ -54,6 +54,8 @@ pub(crate) mod linux_raw;
 pub mod loader;
 #[cfg(feature = "oci")]
 pub mod oci;
+#[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
+pub mod oneshot;
 pub mod policy;
 pub mod sandbox;
 #[cfg(feature = "tunnel")]
