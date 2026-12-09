@@ -139,7 +139,7 @@ pub trait Egress: Send + Debug {
         ))
     }
     /// The interface this backend gives the guest, while it is up. `None` (the
-    /// default) shows only `lo`, as when the host's own network is used.
+    /// default) shows only `lo`.
     fn link(&self) -> Option<Link> {
         None
     }
@@ -150,7 +150,7 @@ pub use native::HostEgress;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use super::{ConnOption, Egress, HostConn, HostDgram};
+    use super::{ConnOption, Egress, HostConn, HostDgram, Link};
     use std::io::{self, Read, Write};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
     use std::time::Duration;
@@ -209,6 +209,50 @@ mod native {
             sock.set_nonblocking(true)?;
             Ok(Box::new(UdpConn(sock)))
         }
+
+        /// A `tun0` with an address in each family the host can route. The
+        /// guest needs an interface besides `lo`: programs that resolve only
+        /// for the families an interface has (aria2's c-ares path, anything
+        /// with `AI_ADDRCONFIG` done through `getifaddrs`) otherwise find none
+        /// and fail every lookup. The addresses are nominal (host-bridged
+        /// sockets report a wildcard local address): QEMU user networking's
+        /// `10.0.2.15/24`, and a ULA for IPv6, which a guest's source address
+        /// selection ranks below IPv4 for a global destination, as on a host
+        /// whose IPv6 is local only.
+        fn link(&self) -> Option<Link> {
+            static LINK: std::sync::OnceLock<Option<Link>> = std::sync::OnceLock::new();
+            *LINK.get_or_init(|| {
+                let v4 = host_routes(false).then_some((GUEST_V4, 24));
+                let v6 = host_routes(true).then_some((GUEST_V6, 64));
+                (v4.is_some() || v6.is_some()).then_some(Link { mtu: 1500, v4, v6 })
+            })
+        }
+    }
+
+    /// The guest's nominal IPv4 address on `tun0` (see [`HostEgress::link`]).
+    const GUEST_V4: [u8; 4] = [10, 0, 2, 15];
+    /// The guest's nominal IPv6 address on `tun0`: `fd00:6e78::15`.
+    const GUEST_V6: [u8; 16] = [0xfd, 0, 0x6e, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x15];
+
+    /// Whether the host has a route to the public internet in this family: a
+    /// UDP `connect` only looks the route up, it sends nothing.
+    fn host_routes(v6: bool) -> bool {
+        let (bind, probe): (SocketAddr, SocketAddr) = if v6 {
+            (
+                (Ipv6Addr::UNSPECIFIED, 0).into(),
+                (
+                    Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
+                    53,
+                )
+                    .into(),
+            )
+        } else {
+            (
+                (Ipv4Addr::UNSPECIFIED, 0).into(),
+                (Ipv4Addr::new(8, 8, 8, 8), 53).into(),
+            )
+        };
+        UdpSocket::bind(bind).and_then(|s| s.connect(probe)).is_ok()
     }
 
     /// How long a host connect may take before it fails: about what Linux's
