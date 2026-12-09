@@ -49,59 +49,85 @@ pub struct Region {
     map: (*mut u8, usize),
 }
 
+/// The three host calls the mapping needs: [`oscall`] where it reaches (Linux
+/// and the libc-free fullrust target as raw system calls, macOS through
+/// libSystem), hand-declared libc functions on the other unixes.
 #[cfg(any(unix, nixvm_linux))]
 mod sys {
-    use std::ffi::c_void;
-    #[cfg(not(nixvm_linux))]
-    unsafe extern "C" {
-        pub fn mmap(
-            addr: *mut c_void,
-            len: usize,
-            prot: i32,
-            flags: i32,
-            fd: i32,
-            off: i64,
-        ) -> *mut c_void;
-        pub fn munmap(addr: *mut c_void, len: usize) -> i32;
-        pub fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+    /// A fresh `len`-byte private anonymous read-write mapping, lazily
+    /// committed (`MAP_NORESERVE` on Linux; macOS ignores the flag anyway).
+    #[cfg(any(target_os = "linux", nixvm_linux, target_os = "macos"))]
+    pub fn map(len: usize) -> Option<*mut u8> {
+        use oscall::mem::{MapOptions, Protection};
+        let opts = MapOptions::new().protection(Protection::READ_WRITE);
+        #[cfg(not(target_os = "macos"))]
+        let opts = oscall::mem::linux::MapOptionsExt::no_reserve(opts, true);
+        opts.map_anonymous(len).ok()
     }
 
-    // On a Linux-ABI host (libc-free ones included): the same three, as raw
-    // system calls with libc's return conventions.
-    #[cfg(nixvm_linux)]
-    pub unsafe fn mmap(
-        addr: *mut c_void,
-        len: usize,
-        prot: i32,
-        flags: i32,
-        fd: i32,
-        off: i64,
-    ) -> *mut c_void {
-        // SAFETY: forwarded from the caller.
-        unsafe { crate::linux_raw::mmap(addr as usize, len, prot, flags, fd, off) }
-            .map_or(MAP_FAILED, |a| a as *mut c_void)
+    /// Best-effort `MADV_NOHUGEPAGE` (Linux only: macOS has no THP).
+    #[cfg(any(target_os = "linux", nixvm_linux, target_os = "macos"))]
+    pub fn no_huge_pages(ptr: *mut u8, len: usize) {
+        #[cfg(not(target_os = "macos"))]
+        let _ = oscall::mem::linux::huge_pages(ptr, len, false);
+        #[cfg(target_os = "macos")]
+        let _ = (ptr, len);
     }
-    #[cfg(nixvm_linux)]
-    pub unsafe fn munmap(addr: *mut c_void, len: usize) -> i32 {
+
+    /// # Safety
+    /// `[ptr, ptr+len)` must be a whole mapping from [`map`] nothing still uses.
+    #[cfg(any(target_os = "linux", nixvm_linux, target_os = "macos"))]
+    pub unsafe fn unmap(ptr: *mut u8, len: usize) {
         // SAFETY: forwarded from the caller.
-        unsafe { crate::linux_raw::munmap(addr as usize, len) }.map_or(-1, |()| 0)
+        let _ = unsafe { oscall::mem::unmap(ptr, len) };
     }
-    #[cfg(nixvm_linux)]
-    pub unsafe fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32 {
+
+    #[cfg(not(any(target_os = "linux", nixvm_linux, target_os = "macos")))]
+    mod c {
+        use std::ffi::c_void;
+        unsafe extern "C" {
+            pub fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                off: i64,
+            ) -> *mut c_void;
+            pub fn munmap(addr: *mut c_void, len: usize) -> i32;
+        }
+        pub const PROT_RW: i32 = 0x1 | 0x2; // PROT_READ | PROT_WRITE
+        pub const MAP_PRIVATE: i32 = 0x2;
+        pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+        pub const MAP_ANON_NORESERVE: i32 = 0x1000 | 0x40; // BSD MAP_ANON | MAP_NORESERVE
+    }
+
+    #[cfg(not(any(target_os = "linux", nixvm_linux, target_os = "macos")))]
+    pub fn map(len: usize) -> Option<*mut u8> {
+        // SAFETY: a fresh anonymous mapping; the args are a valid request.
+        let raw = unsafe {
+            c::mmap(
+                std::ptr::null_mut(),
+                len,
+                c::PROT_RW,
+                c::MAP_PRIVATE | c::MAP_ANON_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        (raw != c::MAP_FAILED).then_some(raw.cast())
+    }
+
+    #[cfg(not(any(target_os = "linux", nixvm_linux, target_os = "macos")))]
+    pub fn no_huge_pages(_ptr: *mut u8, _len: usize) {}
+
+    /// # Safety
+    /// `[ptr, ptr+len)` must be a whole mapping from [`map`] nothing still uses.
+    #[cfg(not(any(target_os = "linux", nixvm_linux, target_os = "macos")))]
+    pub unsafe fn unmap(ptr: *mut u8, len: usize) {
         // SAFETY: forwarded from the caller.
-        unsafe { crate::linux_raw::madvise(addr as usize, len, advice) }.map_or(-1, |()| 0)
+        unsafe { c::munmap(ptr.cast(), len) };
     }
-    pub const PROT_RW: i32 = 0x1 | 0x2; // PROT_READ | PROT_WRITE
-    pub const MAP_PRIVATE: i32 = 0x2;
-    pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
-    #[cfg(any(target_os = "linux", nixvm_linux))]
-    pub const MAP_ANON_NORESERVE: i32 = 0x20 | 0x4000; // MAP_ANONYMOUS | MAP_NORESERVE
-    #[cfg(any(target_os = "linux", nixvm_linux))]
-    pub const MADV_NOHUGEPAGE: i32 = 18;
-    #[cfg(not(any(target_os = "linux", nixvm_linux)))]
-    pub const MAP_ANON_NORESERVE: i32 = 0x1000 | 0x40; // macOS MAP_ANON | MAP_NORESERVE
-    #[cfg(not(any(target_os = "linux", nixvm_linux)))]
-    pub const MADV_NOHUGEPAGE: i32 = 0; // no-op advice off Linux
 }
 
 // SAFETY: `Region` owns its allocation uniquely; the raw pointer is never
@@ -118,37 +144,23 @@ impl Region {
     #[cfg(any(unix, nixvm_linux))]
     #[must_use]
     pub fn new(len: usize) -> Self {
-        use std::ffi::c_void;
         let len = len.next_multiple_of(HOST_PAGE).max(HOST_PAGE);
         // Over-map by one HOST_PAGE so a HOST_PAGE-aligned base can be carved out
         // regardless of the page granularity `mmap` aligns to. The slack stays
         // mapped but untouched — with MAP_NORESERVE it costs no committed memory.
         let map_len = len + HOST_PAGE;
-        // SAFETY: a fresh anonymous mapping; args are a valid mmap request. The
-        // result is checked against MAP_FAILED before use.
-        let raw = unsafe {
-            sys::mmap(
-                ptr::null_mut(),
-                map_len,
-                sys::PROT_RW,
-                sys::MAP_PRIVATE | sys::MAP_ANON_NORESERVE,
-                -1,
-                0,
-            )
+        let Some(raw) = sys::map(map_len) else {
+            panic!("mmap {map_len} bytes of guest RAM failed");
         };
-        assert!(
-            raw != sys::MAP_FAILED,
-            "mmap {map_len} bytes of guest RAM failed"
-        );
-        let base = (raw as usize).next_multiple_of(HOST_PAGE) as *mut u8;
+        let base = raw.wrapping_add(raw.addr().next_multiple_of(HOST_PAGE) - raw.addr());
         // Best-effort: keep a sparsely-touched pool from being backed by 2 MiB THP
         // pages (which would commit far more than the guest actually touches).
-        // SAFETY: `[base, base+len)` is within the fresh mapping.
-        unsafe { sys::madvise(base.cast::<c_void>(), len, sys::MADV_NOHUGEPAGE) };
+        // `[base, base+len)` is within the fresh mapping.
+        sys::no_huge_pages(base, len);
         Self {
             ptr: base,
             len,
-            map: (raw.cast::<u8>(), map_len),
+            map: (raw, map_len),
         }
     }
 
@@ -298,7 +310,7 @@ impl Drop for Region {
     fn drop(&mut self) {
         // SAFETY: `map` is the exact base/len returned by `mmap` in `new`,
         // unmapped exactly once here.
-        unsafe { sys::munmap(self.map.0.cast::<std::ffi::c_void>(), self.map.1) };
+        unsafe { sys::unmap(self.map.0, self.map.1) };
     }
 
     #[cfg(not(any(unix, nixvm_linux)))]
