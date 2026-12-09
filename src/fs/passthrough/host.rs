@@ -2,17 +2,33 @@
 //! `*at(2)` family, directory listing by fd, `lseek` (for finding holes), and
 //! `statvfs`.
 //!
-//! `std` exposes none of these. On a Linux-ABI host (`cfg(nixvm_linux)`:
-//! glibc, musl, or the libc-free fullrust target) they are raw system calls
-//! ([`crate::linux_raw`]); on other unixes (macOS) they are the libc functions,
-//! declared by hand since the crate has no `libc` dependency.
+//! `std` exposes none of these. Most go through [`oscall`], the same code on
+//! every host: raw system calls on a Linux-ABI host (glibc, musl, or the
+//! libc-free fullrust target), libSystem on macOS. A few have no `oscall`
+//! equivalent and stay per-host (module `imp`): raw system calls
+//! ([`crate::linux_raw`]) under `cfg(nixvm_linux)`, the libc functions
+//! (declared by hand, as the crate has no `libc` dependency) on macOS:
+//!
+//! - `openat`, which takes the open flags as they are: `oscall`'s
+//!   `OpenOptions` has no `O_NONBLOCK` (a FIFO must not block a lookup) nor
+//!   macOS's `O_SYMLINK`, and reports a link opened `O_DIRECTORY |
+//!   O_NOFOLLOW` as `ELOOP` where Linux, which guests expect, says `ENOTDIR`;
+//! - `lseek`, for `SEEK_DATA`/`SEEK_HOLE`;
+//! - `mknodat`, for any file type (`oscall` makes FIFOs only);
+//! - `utimensat`, which needs `AT_SYMLINK_NOFOLLOW` and `UTIME_NOW`;
+//! - `statvfs`, for the inode counts `oscall`'s `Space` leaves out.
 //!
 //! Each returns the host's own errno on failure (not yet normalized to Linux's —
 //! callers compare some against the host's `sys::ELOOP` first).
 
 use std::ffi::{CStr, c_int};
 use std::io;
-use std::os::fd::{OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+
+use oscall::fs::{self as ofs, unix as ounix};
+use oscall::{AsHandle, BorrowedHandle};
+
+use super::sys;
 
 pub use imp::*;
 
@@ -26,40 +42,115 @@ pub struct VfsStat {
     pub favail: u64,
 }
 
+/// `fd` as the directory handle `oscall`'s `*_at` calls take.
+///
+/// Every caller passes a descriptor it holds open (an `OwnedFd` of its own)
+/// for the whole call, which is all the borrow is used for.
+fn at<'a>(fd: RawFd) -> BorrowedHandle<'a> {
+    // SAFETY: as above: open for the one call the borrow is made for, and
+    // never closed through it.
+    unsafe { BorrowedHandle::borrow_raw(fd) }
+}
+
+/// `unlinkat(2)`: a directory with `AT_REMOVEDIR`, anything else without.
+pub fn unlinkat(dirfd: RawFd, path: &CStr, flags: c_int) -> io::Result<()> {
+    if flags & sys::AT_REMOVEDIR != 0 {
+        ofs::remove_dir_at(at(dirfd), path)?;
+    } else {
+        ofs::remove_file_at(at(dirfd), path)?;
+    }
+    Ok(())
+}
+
+pub fn mkdirat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
+    Ok(ofs::create_dir_at_with_mode(at(dirfd), path, mode)?)
+}
+
+pub fn symlinkat(target: &CStr, dirfd: RawFd, path: &CStr) -> io::Result<()> {
+    Ok(ofs::symlink_at(target, at(dirfd), path)?)
+}
+
+pub fn renameat(olddir: RawFd, old: &CStr, newdir: RawFd, new: &CStr) -> io::Result<()> {
+    Ok(ofs::rename_at(at(olddir), old, at(newdir), new)?)
+}
+
+/// `linkat(2)` without `AT_SYMLINK_FOLLOW`: a symlink is linked itself.
+pub fn linkat(olddir: RawFd, old: &CStr, newdir: RawFd, new: &CStr) -> io::Result<()> {
+    Ok(ofs::hard_link_at(at(olddir), old, at(newdir), new)?)
+}
+
+/// `readlinkat(2)`: `EINVAL` if `path` isn't a symlink. A target that fills
+/// `buf` whole may have been cut, and fails rather than come back truncated.
+pub fn readlinkat(dirfd: RawFd, path: &CStr, buf: &mut [u8]) -> io::Result<usize> {
+    Ok(ofs::read_link_at(at(dirfd), path, buf)?)
+}
+
+/// `fchmodat(2)` with no flags: the permission bits of `mode` only.
+pub fn fchmodat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
+    Ok(ofs::set_permissions_at(
+        at(dirfd),
+        path,
+        ofs::Permissions::from_mode(mode),
+    )?)
+}
+
+/// `fchownat(2)`: `u32::MAX` leaves that id unchanged, and
+/// `AT_SYMLINK_NOFOLLOW` in `flags` changes a final symlink itself.
+pub fn fchownat(dirfd: RawFd, path: &CStr, uid: u32, gid: u32, flags: c_int) -> io::Result<()> {
+    let id = |v: u32| (v != u32::MAX).then_some(v);
+    if flags & sys::AT_SYMLINK_NOFOLLOW != 0 {
+        ounix::lchown_at(at(dirfd), path, id(uid), id(gid))?;
+    } else {
+        ounix::chown_at(at(dirfd), path, id(uid), id(gid))?;
+    }
+    Ok(())
+}
+
+/// A directory being listed, which keeps its descriptor open for per-entry
+/// lookups after: `openat`/`fstat` on it don't touch the listing's cursor.
+#[derive(Debug)]
+pub struct DirHandle(ofs::Dir);
+
+impl AsRawFd for DirHandle {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_handle().as_raw()
+    }
+}
+
+/// The names in the directory open on `fd` (`.` and `..` left out), with a
+/// handle that keeps the descriptor open for per-entry lookups after.
+///
+/// Only a failure to read the first entries fails the call; a later one ends
+/// the listing there.
+pub fn read_dir(fd: OwnedFd) -> io::Result<(DirHandle, Vec<Vec<u8>>)> {
+    let mut dir = ofs::Dir::from_handle(fd.into());
+    let mut names = Vec::new();
+    loop {
+        match dir.next() {
+            Ok(Some(entry)) => names.push(entry.name().to_vec()),
+            Err(err) if names.is_empty() => return Err(err.into()),
+            // The end, or a failure past the first entries.
+            Ok(None) | Err(_) => break,
+        }
+    }
+    Ok((DirHandle(dir), names))
+}
+
 #[cfg(nixvm_linux)]
 mod imp {
     use super::{CStr, OwnedFd, RawFd, VfsStat, c_int, io};
     use crate::linux_raw as raw;
-    use std::os::fd::AsRawFd;
 
     pub use raw::Timespec;
 
     pub fn openat(dirfd: RawFd, path: &CStr, flags: c_int, mode: u32) -> io::Result<OwnedFd> {
         raw::openat(dirfd, path, flags, mode)
     }
-    pub fn unlinkat(dirfd: RawFd, path: &CStr, flags: c_int) -> io::Result<()> {
-        raw::unlinkat(dirfd, path, flags)
-    }
     pub fn lseek(fd: RawFd, offset: u64, whence: c_int) -> io::Result<u64> {
         raw::lseek(fd, offset, whence)
     }
-    pub fn mkdirat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
-        raw::mkdirat(dirfd, path, mode)
-    }
     pub fn mknodat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
         raw::mknodat(dirfd, path, mode, 0)
-    }
-    pub fn symlinkat(target: &CStr, dirfd: RawFd, path: &CStr) -> io::Result<()> {
-        raw::symlinkat(target, dirfd, path)
-    }
-    pub fn renameat(olddir: RawFd, old: &CStr, newdir: RawFd, new: &CStr) -> io::Result<()> {
-        raw::renameat(olddir, old, newdir, new)
-    }
-    pub fn linkat(olddir: RawFd, old: &CStr, newdir: RawFd, new: &CStr) -> io::Result<()> {
-        raw::linkat(olddir, old, newdir, new, 0)
-    }
-    pub fn readlinkat(dirfd: RawFd, path: &CStr, buf: &mut [u8]) -> io::Result<usize> {
-        raw::readlinkat(dirfd, path, buf)
     }
     pub fn utimensat(
         dirfd: RawFd,
@@ -68,19 +159,6 @@ mod imp {
         flags: c_int,
     ) -> io::Result<()> {
         raw::utimensat(dirfd, path, times, flags)
-    }
-    pub fn fchmodat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
-        raw::fchmodat(dirfd, path, mode)
-    }
-    pub fn fchownat(dirfd: RawFd, path: &CStr, uid: u32, gid: u32, flags: c_int) -> io::Result<()> {
-        raw::fchownat(dirfd, path, uid, gid, flags)
-    }
-
-    /// The names in the directory open on `fd` (`.` and `..` included), with a
-    /// handle that keeps the descriptor open for per-entry lookups after.
-    pub fn read_dir(fd: OwnedFd) -> io::Result<(OwnedFd, Vec<Vec<u8>>)> {
-        let names = raw::dir_names(fd.as_raw_fd())?;
-        Ok((fd, names))
     }
 
     /// `statvfs(3)` as glibc and musl compute it from `statfs(2)`.
@@ -99,8 +177,7 @@ mod imp {
 #[cfg(not(nixvm_linux))]
 mod imp {
     use super::{CStr, OwnedFd, RawFd, VfsStat, c_int, io};
-    use std::ffi::{c_char, c_void};
-    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+    use std::os::fd::FromRawFd;
 
     /// The kernel `struct timespec` (64-bit `tv_sec`/`tv_nsec`) passed to
     /// `utimensat`. Same layout on Linux and macOS for 64-bit targets.
@@ -121,53 +198,15 @@ mod imp {
         use std::ffi::{c_char, c_int, c_void};
         unsafe extern "C" {
             pub fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: u32) -> c_int;
-            pub fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int;
             pub fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
             pub fn statvfs(path: *const c_char, buf: *mut c_void) -> c_int;
-            pub fn mkdirat(dirfd: c_int, path: *const c_char, mode: u32) -> c_int;
-            pub fn symlinkat(target: *const c_char, dirfd: c_int, linkpath: *const c_char)
-            -> c_int;
-            pub fn renameat(
-                olddirfd: c_int,
-                oldpath: *const c_char,
-                newdirfd: c_int,
-                newpath: *const c_char,
-            ) -> c_int;
-            pub fn linkat(
-                olddirfd: c_int,
-                oldpath: *const c_char,
-                newdirfd: c_int,
-                newpath: *const c_char,
-                flags: c_int,
-            ) -> c_int;
-            pub fn readlinkat(
-                dirfd: c_int,
-                path: *const c_char,
-                buf: *mut c_char,
-                bufsiz: usize,
-            ) -> isize;
             pub fn utimensat(
                 dirfd: c_int,
                 path: *const c_char,
                 times: *const Timespec,
                 flags: c_int,
             ) -> c_int;
-            pub fn fchmodat(dirfd: c_int, path: *const c_char, mode: u32, flags: c_int) -> c_int;
-            pub fn fchownat(
-                dirfd: c_int,
-                path: *const c_char,
-                owner: u32,
-                group: u32,
-                flags: c_int,
-            ) -> c_int;
             pub fn mknodat(dirfd: c_int, path: *const c_char, mode: u32, dev: u64) -> c_int;
-            /// Takes ownership of `fd` (POSIX: on success the fd must not be
-            /// used or closed independently afterward — only via `closedir`).
-            pub fn fdopendir(fd: c_int) -> *mut c_void;
-            /// Returns `NULL` both at end-of-stream and on error; see
-            /// [`super::read_dir`].
-            pub fn readdir(dirp: *mut c_void) -> *mut c_void;
-            pub fn closedir(dirp: *mut c_void) -> c_int;
         }
     }
 
@@ -191,9 +230,6 @@ mod imp {
             Ok(unsafe { OwnedFd::from_raw_fd(fd) })
         }
     }
-    pub fn unlinkat(dirfd: RawFd, path: &CStr, flags: c_int) -> io::Result<()> {
-        check(unsafe { c::unlinkat(dirfd, path.as_ptr(), flags) })
-    }
     pub fn lseek(fd: RawFd, offset: u64, whence: c_int) -> io::Result<u64> {
         let off = i64::try_from(offset).map_err(|_| io::Error::from_raw_os_error(22))?;
         let r = unsafe { c::lseek(fd, off, whence) };
@@ -203,35 +239,8 @@ mod imp {
             Ok(r as u64)
         }
     }
-    pub fn mkdirat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
-        check(unsafe { c::mkdirat(dirfd, path.as_ptr(), mode) })
-    }
     pub fn mknodat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
         check(unsafe { c::mknodat(dirfd, path.as_ptr(), mode, 0) })
-    }
-    pub fn symlinkat(target: &CStr, dirfd: RawFd, path: &CStr) -> io::Result<()> {
-        check(unsafe { c::symlinkat(target.as_ptr(), dirfd, path.as_ptr()) })
-    }
-    pub fn renameat(olddir: RawFd, old: &CStr, newdir: RawFd, new: &CStr) -> io::Result<()> {
-        check(unsafe { c::renameat(olddir, old.as_ptr(), newdir, new.as_ptr()) })
-    }
-    pub fn linkat(olddir: RawFd, old: &CStr, newdir: RawFd, new: &CStr) -> io::Result<()> {
-        check(unsafe { c::linkat(olddir, old.as_ptr(), newdir, new.as_ptr(), 0) })
-    }
-    pub fn readlinkat(dirfd: RawFd, path: &CStr, buf: &mut [u8]) -> io::Result<usize> {
-        let n = unsafe {
-            c::readlinkat(
-                dirfd,
-                path.as_ptr(),
-                buf.as_mut_ptr().cast::<c_char>(),
-                buf.len(),
-            )
-        };
-        if n < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
-        }
     }
     pub fn utimensat(
         dirfd: RawFd,
@@ -240,103 +249,6 @@ mod imp {
         flags: c_int,
     ) -> io::Result<()> {
         check(unsafe { c::utimensat(dirfd, path.as_ptr(), times.as_ptr(), flags) })
-    }
-    pub fn fchmodat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
-        check(unsafe { c::fchmodat(dirfd, path.as_ptr(), mode, 0) })
-    }
-    pub fn fchownat(dirfd: RawFd, path: &CStr, uid: u32, gid: u32, flags: c_int) -> io::Result<()> {
-        check(unsafe { c::fchownat(dirfd, path.as_ptr(), uid, gid, flags) })
-    }
-
-    /// Mirrors the *leading* fields of the platform's real `struct dirent`
-    /// (verified against `<sys/dirent.h>` for macOS; the standard glibc/musl
-    /// `dirent64` layout for Linux — stable, undocumented-but-unchanged-in-
-    /// decades ABI). Only used to compute the byte offset of `d_name` via
-    /// `offset_of!`; the trailing array's declared length is irrelevant to that
-    /// offset (it's the last field), so a 1-element stub is deliberately used
-    /// instead of the real (1024/256-byte) array size.
-    #[cfg(target_os = "macos")]
-    #[repr(C)]
-    #[allow(clippy::struct_field_names)] // names mirror the C `struct dirent` fields verbatim
-    struct RawDirentHeader {
-        d_ino: u64,
-        d_seekoff: u64,
-        d_reclen: u16,
-        d_namlen: u16,
-        d_type: u8,
-        d_name: [c_char; 1],
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[repr(C)]
-    #[allow(clippy::struct_field_names)] // names mirror the C `struct dirent64` fields verbatim
-    struct RawDirentHeader {
-        d_ino: u64,
-        d_off: i64,
-        d_reclen: u16,
-        d_type: u8,
-        d_name: [c_char; 1],
-    }
-
-    /// RAII guard closing a `DIR *` (and, transitively, its underlying fd) on
-    /// every exit path, including early returns on error.
-    #[derive(Debug)]
-    pub struct DirGuard {
-        dirp: *mut c_void,
-        fd: RawFd,
-    }
-    impl AsRawFd for DirGuard {
-        fn as_raw_fd(&self) -> RawFd {
-            self.fd
-        }
-    }
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            // SAFETY: `dirp` came from `fdopendir` and is closed exactly once.
-            unsafe {
-                c::closedir(self.dirp);
-            }
-        }
-    }
-
-    /// The names in the directory open on `fd` (`.` and `..` included), with a
-    /// handle that keeps the descriptor open for per-entry lookups after:
-    /// `fdopendir` takes ownership of it, and `openat`/`fstat` on it don't
-    /// touch the `readdir` cursor, so using it alongside the `DIR *` is safe.
-    pub fn read_dir(fd: OwnedFd) -> io::Result<(DirGuard, Vec<Vec<u8>>)> {
-        let raw = fd.into_raw_fd();
-        // SAFETY: `raw` is an open directory descriptor we own.
-        let dirp = unsafe { c::fdopendir(raw) };
-        if dirp.is_null() {
-            let err = io::Error::last_os_error();
-            // `fdopendir` failing leaves the fd unowned by it; reclaim it as an
-            // `OwnedFd` purely so it gets closed on drop.
-            // SAFETY: still ours, as above.
-            drop(unsafe { OwnedFd::from_raw_fd(raw) });
-            return Err(err);
-        }
-        let guard = DirGuard { dirp, fd: raw };
-        let name_offset = std::mem::offset_of!(RawDirentHeader, d_name);
-        let mut names = Vec::new();
-        loop {
-            // POSIX: `readdir` returns NULL at end-of-stream *and* on error,
-            // distinguished only by whether it left `errno` set. `std` has no
-            // portable way to reset/inspect `errno` directly, so — like most
-            // hand-rolled `readdir` loops — end-of-stream is assumed on every
-            // NULL; a genuine mid-stream I/O error just truncates the listing
-            // rather than surfacing as an `Err`.
-            // SAFETY: `dirp` is a live `DIR *`.
-            let entry = unsafe { c::readdir(dirp) };
-            if entry.is_null() {
-                break;
-            }
-            // SAFETY: `entry` is a non-null `dirent`/`dirent64` pointer just
-            // returned by `readdir`; `d_name` is NUL-terminated within it.
-            let name =
-                unsafe { CStr::from_ptr(entry.cast::<u8>().add(name_offset).cast::<c_char>()) };
-            names.push(name.to_bytes().to_vec());
-        }
-        Ok((guard, names))
     }
 
     pub fn statvfs(path: &CStr) -> io::Result<VfsStat> {
