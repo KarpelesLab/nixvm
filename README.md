@@ -237,6 +237,13 @@ what the guest writes), initialized by AzusaOS's own
 then runs from the root's `PATH` (`sh` is AzusaOS's bash). Set
 `NIXVM_APKG_LOG=1` to see apkg's downloads.
 
+The packages are the host's architecture unless `--arch` picks the other:
+`nixvm run --azusa --arch aarch64` boots an arm64 AzusaOS root (on the
+interpreter on an x86-64 host). Its root is made by the x86-64 package's
+`makeroot.sh` with `amd64` replaced by `arm64`, because the arm64
+`azusa.symlinks.core` still carries an older script written for bash.
+(`OpenOptions::arch` does the same from Rust.)
+
 From Rust, `azusa::open` opens the database and `Azusa::sandbox` sets a
 `SandboxBuilder` up (`Vm::boot_azusa` for an interactive guest):
 

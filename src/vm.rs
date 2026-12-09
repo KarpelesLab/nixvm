@@ -155,7 +155,7 @@ impl Vm {
         let _ = mounts.mkdir("/pkg", 0o755);
         let _ = mounts.mkdir(crate::azusa::PKG_MAIN, 0o755);
         mounts.mount(crate::azusa::PKG_MAIN, Box::new(azusa.pkg_fs()));
-        let start = Start::shell(crate::azusa::pid1(argv));
+        let start = Start::shell(azusa.pid1(argv));
         Self::finish(mounts, start, mem_bytes, None)
     }
 

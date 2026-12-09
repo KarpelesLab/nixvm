@@ -83,6 +83,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 builder = builder.arch(arch);
+                azusa.arch = Some(arch);
                 i += 2;
             }
             Some("--env" | "-e") => {
@@ -204,6 +205,8 @@ struct Azusa {
     /// `--azusa-root`: keep the root in this host directory.
     root: Option<std::path::PathBuf>,
     channel: Option<String>,
+    /// `--arch`: the packages' architecture (the host's by default).
+    arch: Option<Arch>,
 }
 
 impl Azusa {
@@ -223,6 +226,12 @@ impl Azusa {
         if let Some(c) = self.channel {
             opts.channel = c;
         }
+        // The host's own architecture unless --arch says otherwise: its
+        // packages run on the hardware backend.
+        opts.arch = self
+            .arch
+            .or_else(nixvm::Arch::host_native)
+            .unwrap_or(nixvm::Arch::X86_64);
         let cache = azusa::default_cache_dir();
         let az = azusa::open_with(&cache, &opts)
             .map_err(|e| format!("the AzusaOS package database ({}): {e}", cache.display()))?;
@@ -239,7 +248,7 @@ impl Azusa {
         _builder: nixvm::sandbox::SandboxBuilder,
         _command: Vec<String>,
     ) -> Result<nixvm::sandbox::SandboxBuilder, String> {
-        let _ = (self.root, self.channel);
+        let _ = (self.root, self.channel, self.arch);
         Err("--azusa: this nixvm was built without the `apkg` feature".into())
     }
 }

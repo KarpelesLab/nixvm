@@ -29,14 +29,23 @@ fn unreachable(e: &azusa::apkg::Error) -> bool {
 
 /// The database, or `None` (having said why) when the tests can't run.
 fn open(test: &str) -> Option<Azusa> {
+    open_for(test, nixvm::Arch::X86_64)
+}
+
+/// [`open`] for `arch`'s packages.
+fn open_for(test: &str, arch: nixvm::Arch) -> Option<Azusa> {
     if std::env::var_os("NIXVM_AZUSA_TESTS").is_some_and(|v| v == "0") {
         eprintln!("{test}: NIXVM_AZUSA_TESTS=0; skipping");
         return None;
     }
     azusa::apkg::set_quiet(true);
-    match azusa::open(&cache_dir()) {
+    let opts = azusa::OpenOptions {
+        arch,
+        ..azusa::OpenOptions::default()
+    };
+    match azusa::open_with(&cache_dir(), &opts) {
         Ok(az) => Some(az),
-        Err(e) if unreachable(&e) && !cached() => {
+        Err(e) if unreachable(&e) && !cached(arch) => {
             eprintln!(
                 "{test}: skipping: the AzusaOS package database is neither cached in {} nor \
                  downloadable (offline?): {e}",
@@ -51,10 +60,14 @@ fn open(test: &str) -> Option<Azusa> {
     }
 }
 
-/// Whether the cache holds an index (then opening needs no network).
-fn cached() -> bool {
+/// Whether the cache holds `arch`'s index (then opening needs no network).
+fn cached(arch: nixvm::Arch) -> bool {
     cache_dir()
-        .join(format!("{}.{}.apkgdb", azusa::DATABASE, azusa::PLATFORM))
+        .join(format!(
+            "{}.{}.apkgdb",
+            azusa::DATABASE,
+            azusa::platform(arch)
+        ))
         .is_file()
 }
 
@@ -173,6 +186,35 @@ fn an_azusa_root_boots_and_runs_its_programs() {
         "passwd-ok",
         "/pkg/main/azusa.symlinks.core.linux.amd64/bin",
         "py 42",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+}
+
+/// arm64: the root made by the x86-64 makeroot.sh with `amd64` swapped for
+/// `arm64`, the programs arm64 builds (on the interpreter, on an x86-64 host).
+#[test]
+fn an_arm64_azusa_root_boots_and_runs_its_programs() {
+    let Some(az) = open_for(
+        "an_arm64_azusa_root_boots_and_runs_its_programs",
+        nixvm::Arch::Aarch64,
+    ) else {
+        return;
+    };
+    let (code, out) = run(
+        &az,
+        &Root::Tmpfs,
+        "uname -m; \
+         grep -q '^ID=azusa' /etc/os-release && echo etc-ok; \
+         readlink /bin; \
+         python3 -c 'import platform; print(\"py\", platform.machine(), 6 * 7)'",
+    );
+    assert_eq!(code, 0, "{out}");
+    for want in [
+        "aarch64",
+        "etc-ok",
+        "/pkg/main/azusa.symlinks.core.linux.arm64/bin",
+        "py aarch64 42",
     ] {
         assert!(out.contains(want), "{want}: {out}");
     }

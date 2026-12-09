@@ -3,7 +3,8 @@
 //!
 //! Three pieces:
 //!
-//! 1. [`open`] opens the AzusaOS package database (`main`, x86-64 Linux)
+//! 1. [`open`] opens the AzusaOS package database (`main`, for x86-64 or
+//!    arm64 Linux: [`OpenOptions::arch`])
 //!    through the [`apkg`] crate, kept in a cache directory
 //!    ([`default_cache_dir`]) so a second run fetches nothing: the signed
 //!    index, and each package's SquashFS image, downloaded block by block as
@@ -38,7 +39,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! The packages are x86-64 (`linux.amd64`), as `makeroot.sh` is.
+//! `makeroot.sh` names x86-64 packages (`linux.amd64`) throughout; for an
+//! arm64 root the guest runs the x86-64 package's script with `amd64`
+//! replaced by `arm64` (the arm64 package's own is an older bash script).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -46,21 +49,46 @@ use std::time::Duration;
 
 pub use ::apkg;
 
+use crate::Arch;
 use crate::fs::{ApkgFs, MountFs, Overlay, TmpFs};
 use crate::sandbox::SandboxBuilder;
 
 /// Where `/pkg/main` is mounted in the guest.
 pub const PKG_MAIN: &str = "/pkg/main";
 
-/// The busybox the root is initialized with (its `bin/` holds the applet
-/// links `makeroot.sh` runs).
+/// The x86-64 busybox the root is initialized with (its `bin/` holds the
+/// applet links `makeroot.sh` runs); [`busybox`] for either architecture.
 pub const BUSYBOX: &str = "/pkg/main/sys-apps.busybox.core.linux.amd64/bin/busybox";
 
 /// AzusaOS's root-initialization script.
 pub const MAKEROOT: &str = "/pkg/main/azusa.symlinks.core/azusa/makeroot.sh";
 
-/// The platform of the packages: what `makeroot.sh` links the root to.
+/// The x86-64 package's `makeroot.sh`, which an arm64 root is made with
+/// (`amd64` replaced by `arm64`): the arm64 `azusa.symlinks.core` holds an
+/// older script, written for bash, that busybox's `sh` can't run.
+pub const MAKEROOT_AMD64: &str = "/pkg/main/azusa.symlinks.core.linux.amd64/azusa/makeroot.sh";
+
+/// The platform of the x86-64 packages, what `makeroot.sh` links the root
+/// to; [`platform`] for either architecture.
 pub const PLATFORM: &str = "linux.amd64";
+
+/// The package platform of guest architecture `arch`.
+#[must_use]
+pub fn platform(arch: Arch) -> &'static str {
+    match arch {
+        Arch::X86_64 => "linux.amd64",
+        Arch::Aarch64 => "linux.arm64",
+    }
+}
+
+/// The busybox that initializes a root for `arch` (see [`BUSYBOX`]).
+#[must_use]
+pub fn busybox(arch: Arch) -> String {
+    format!(
+        "/pkg/main/sys-apps.busybox.core.{}/bin/busybox",
+        platform(arch)
+    )
+}
 
 /// The package database's name.
 pub const DATABASE: &str = "main";
@@ -87,13 +115,13 @@ if [ ! -x /usr/azusa/busybox ]; then
 	if grep -qx ID=nixvm /etc/os-release 2>/dev/null; then
 		rm -f /etc/passwd /etc/group /etc/hosts /etc/os-release
 	fi
-	sh "$MAKEROOT" / >/tmp/.makeroot.log 2>&1
+	$RUN_MAKEROOT / >/tmp/.makeroot.log 2>&1
 	if [ ! -x /usr/azusa/busybox ] || [ ! -f /etc/passwd ]; then
 		cat /tmp/.makeroot.log >&2
 		echo "nixvm: $MAKEROOT did not initialize the root" >&2
 		exit 1
 	fi
-	rm -f /tmp/.makeroot.log
+	rm -f /tmp/.makeroot.log /tmp/.makeroot.sh
 fi
 PATH=$P
 case $1 in
@@ -134,6 +162,8 @@ pub struct OpenOptions {
     pub update_after: Option<Duration>,
     /// Repository URL prefix, ending in `/`.
     pub prefix: String,
+    /// The guest architecture: which platform's packages (and index).
+    pub arch: Arch,
 }
 
 impl Default for OpenOptions {
@@ -142,6 +172,7 @@ impl Default for OpenOptions {
             channel: apkg::db::DEFAULT_CHANNEL.to_string(),
             update_after: Some(UPDATE_AFTER),
             prefix: apkg::db::DEFAULT_PREFIX.to_string(),
+            arch: Arch::X86_64,
         }
     }
 }
@@ -150,6 +181,7 @@ impl Default for OpenOptions {
 #[derive(Debug, Clone)]
 pub struct Azusa {
     db: apkg::Db,
+    arch: Arch,
 }
 
 /// [`open_with`] with the default options.
@@ -168,7 +200,7 @@ pub fn open(cache_dir: &Path) -> Result<Azusa, apkg::Error> {
 /// No local index and it can't be downloaded or doesn't verify.
 pub fn open_with(cache_dir: &Path, opts: &OpenOptions) -> Result<Azusa, apkg::Error> {
     let mut cfg = apkg::Config::new(DATABASE, cache_dir);
-    cfg.archos = apkg::ArchOs::parse(PLATFORM).expect("a valid platform");
+    cfg.archos = apkg::ArchOs::parse(platform(opts.arch)).expect("a valid platform");
     cfg.channel.clone_from(&opts.channel);
     cfg.prefix.clone_from(&opts.prefix);
     let index = cache_dir.join(format!("{DATABASE}.{}.apkgdb", cfg.archos));
@@ -192,14 +224,36 @@ pub fn open_with(cache_dir: &Path, opts: &OpenOptions) -> Result<Azusa, apkg::Er
             let _ = f.set_modified(std::time::SystemTime::now());
         }
     }
-    Ok(Azusa { db })
+    Ok(Azusa {
+        db,
+        arch: opts.arch,
+    })
 }
 
 impl Azusa {
     /// A handle on an already opened database.
     #[must_use]
     pub fn from_db(db: apkg::Db) -> Self {
-        Self { db }
+        Self::from_db_for(db, Arch::X86_64)
+    }
+
+    /// A handle on an already opened database of `arch`'s packages.
+    #[must_use]
+    pub fn from_db_for(db: apkg::Db, arch: Arch) -> Self {
+        Self { db, arch }
+    }
+
+    /// The guest architecture the packages are for.
+    #[must_use]
+    pub fn arch(&self) -> Arch {
+        self.arch
+    }
+
+    /// PID 1's argv for running `command` in a root of this database's
+    /// architecture (see [`pid1_for`]).
+    #[must_use]
+    pub fn pid1(&self, command: Vec<String>) -> Vec<String> {
+        pid1_for(self.arch, command)
     }
 
     /// The database.
@@ -231,9 +285,10 @@ impl Azusa {
         let make_root = root.factory()?;
         let az = self.clone();
         Ok(builder
+            .arch(self.arch)
             .mount("/", move || make_root())
             .mount(PKG_MAIN, move || Box::new(az.pkg_fs()) as Box<dyn MountFs>)
-            .command(pid1(command)))
+            .command(self.pid1(command)))
     }
 }
 
@@ -315,23 +370,40 @@ fn with_mount_points(mut fs: Box<dyn MountFs>) -> Box<dyn MountFs> {
     fs
 }
 
-/// PID 1's argv for running `command` (`/bin/sh` if empty) in an AzusaOS
-/// root: busybox initializing the root if it isn't yet, then `exec`ing the
-/// command. Mount [`Azusa::pkg_fs`] at [`PKG_MAIN`] for it.
+/// [`pid1_for`] an x86-64 root.
 #[must_use]
 pub fn pid1(command: Vec<String>) -> Vec<String> {
+    pid1_for(Arch::X86_64, command)
+}
+
+/// PID 1's argv for running `command` (`/bin/sh` if empty) in an AzusaOS
+/// root for `arch`: busybox initializing the root if it isn't yet, then
+/// `exec`ing the command. Mount [`Azusa::pkg_fs`] at [`PKG_MAIN`] for it.
+#[must_use]
+pub fn pid1_for(arch: Arch, command: Vec<String>) -> Vec<String> {
     let command = if command.is_empty() {
         vec!["/bin/sh".to_string()]
     } else {
         command
     };
-    let script = INIT_SCRIPT.replace("$MAKEROOT", MAKEROOT);
-    let mut argv = vec![BUSYBOX.to_string(), "sh".into(), "-c".into(), script];
+    // makeroot.sh names amd64 packages: for arm64, a copy of the current
+    // (amd64) one with the platform swapped (see MAKEROOT_AMD64).
+    let run = match arch {
+        Arch::X86_64 => format!("sh {MAKEROOT}"),
+        Arch::Aarch64 => {
+            format!(
+                "sed s/amd64/arm64/g {MAKEROOT_AMD64} >/tmp/.makeroot.sh && sh /tmp/.makeroot.sh"
+            )
+        }
+    };
+    let script = INIT_SCRIPT
+        .replace("$RUN_MAKEROOT", &run)
+        .replace("$MAKEROOT", MAKEROOT);
+    let busybox = busybox(arch);
     // `$0`: busybox's directory, its applets, comes from it.
-    argv.push(format!(
-        "{}/sh",
-        BUSYBOX.rsplit_once('/').map_or("", |p| p.0)
-    ));
+    let zero = format!("{}/sh", busybox.rsplit_once('/').map_or("", |p| p.0));
+    let mut argv = vec![busybox, "sh".into(), "-c".into(), script];
+    argv.push(zero);
     argv.extend(command);
     argv
 }
@@ -353,6 +425,25 @@ mod tests {
         );
         assert_eq!(&argv[5..], ["sh", "-c", "echo hi"]);
         assert_eq!(pid1(Vec::new())[5..], ["/bin/sh"]);
+    }
+
+    #[test]
+    fn an_arm64_root_runs_makeroot_with_arm64_packages() {
+        let argv = pid1_for(Arch::Aarch64, vec!["true".into()]);
+        assert_eq!(
+            argv[0],
+            "/pkg/main/sys-apps.busybox.core.linux.arm64/bin/busybox"
+        );
+        assert!(argv[3].contains(&format!(
+            "sed s/amd64/arm64/g {MAKEROOT_AMD64} >/tmp/.makeroot.sh"
+        )));
+        assert!(!argv[3].contains("$RUN_MAKEROOT"));
+        assert_eq!(
+            argv[4],
+            "/pkg/main/sys-apps.busybox.core.linux.arm64/bin/sh"
+        );
+        assert_eq!(platform(Arch::Aarch64), "linux.arm64");
+        assert!(pid1(vec![])[3].contains(&format!("sh {MAKEROOT} / >")));
     }
 
     #[test]
