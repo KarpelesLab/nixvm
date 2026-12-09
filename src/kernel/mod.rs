@@ -12468,17 +12468,20 @@ fn host_tty_ioctl(host_fd: i32, req: u32, arg: u64, mem: &mut GuestMemory) -> i6
 }
 
 /// `ioctl(fd, req, buf)` on the host, where `buf` is exactly the bytes the
-/// request reads or writes: a raw system call on a Linux-ABI host, libc's
-/// `ioctl` elsewhere.
+/// request reads or writes: through `oscall` on Linux (a raw system call, libc
+/// or not) and macOS, libc's `ioctl` on the other unixes.
 #[cfg(all(any(unix, nixvm_linux), not(target_arch = "wasm32")))]
 fn host_ioctl(fd: i32, req: u32, buf: &mut [u8]) -> std::io::Result<()> {
-    #[cfg(nixvm_linux)]
+    #[cfg(any(target_os = "linux", nixvm_linux, target_os = "macos"))]
     {
-        // SAFETY: `fd` is one of this process's own std streams; `buf` is
-        // exactly the bytes the request reads or writes.
-        unsafe { crate::linux_raw::ioctl(fd, u64::from(req), buf.as_mut_ptr() as usize) }.map(drop)
+        // SAFETY: `fd` is one of this process's own std streams, open for the
+        // call; `buf` is exactly the bytes the request reads or writes.
+        let fd = unsafe { oscall::BorrowedHandle::borrow_raw(fd) };
+        // SAFETY: as above.
+        unsafe { oscall::io::unix::ioctl(fd, req.into(), buf.as_mut_ptr().cast()) }?;
+        Ok(())
     }
-    #[cfg(not(nixvm_linux))]
+    #[cfg(not(any(target_os = "linux", nixvm_linux, target_os = "macos")))]
     {
         use core::ffi::{c_ulong, c_void};
         // Variadic to match the C prototype.

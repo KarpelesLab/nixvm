@@ -418,57 +418,69 @@ mod native {
 
 /// Setting the options `std` has no call for on a host socket.
 ///
-/// `unsafe`: `std` doesn't expose `setsockopt(2)`, and the crate takes no FFI
-/// dependency, so on a Linux-ABI host (`cfg(nixvm_linux)`, libc-free ones
-/// included) it is a raw system call ([`crate::linux_raw`]), and elsewhere a
+/// Through [`oscall`] where it reaches (Linux and the libc-free fullrust target
+/// as raw system calls, macOS through libSystem). What oscall lacks — the
+/// BSDs' `SO_NWRITE`, and every option on the BSDs other than macOS — is a
 /// hand-declared libc function. Every call passes a live descriptor borrowed
-/// from a `TcpStream` and a pointer to a local `c_int` with its size.
+/// from a `TcpStream`.
 #[cfg(all(any(unix, nixvm_linux), not(target_arch = "wasm32")))]
 mod sockopt {
     use super::ConnOption;
-    use std::os::fd::AsRawFd;
-    use std::os::raw::c_int;
+    use std::os::fd::AsFd;
 
-    /// The host calls, as `Ok`/`Err` of the host's errno.
-    #[cfg(nixvm_linux)]
-    pub(super) mod host {
-        use crate::linux_raw as raw;
-        use std::io;
-        use std::os::fd::RawFd;
-        use std::os::raw::c_int;
-
-        pub fn setsockopt(fd: RawFd, level: c_int, name: c_int, val: &[c_int]) -> io::Result<()> {
-            let bytes: Vec<u8> = val.iter().flat_map(|v| v.to_ne_bytes()).collect();
-            raw::setsockopt(fd, level, name, &bytes)
-        }
-
-        /// Fills `val` from the front; returns how many bytes were written.
-        #[cfg(test)]
-        pub fn getsockopt(
-            fd: RawFd,
-            level: c_int,
-            name: c_int,
-            val: &mut [c_int],
-        ) -> io::Result<usize> {
-            let mut bytes = vec![0u8; std::mem::size_of_val(val)];
-            let n = raw::getsockopt(fd, level, name, &mut bytes)?;
-            for (v, b) in val.iter_mut().zip(bytes.as_chunks::<4>().0) {
-                *v = c_int::from_ne_bytes(*b);
-            }
-            Ok(n)
-        }
-
-        /// Linux's `SIOCOUTQ`: bytes sent but not acknowledged (FIN included).
-        pub fn outq(fd: RawFd) -> io::Result<c_int> {
-            let mut n: c_int = 0;
-            // SAFETY: a live descriptor, and `SIOCOUTQ` writes one int to `n`.
-            unsafe { raw::ioctl(fd, 0x5411, (&raw mut n) as usize) }?;
-            Ok(n)
-        }
+    /// Set `opt` on `sock`. Failure is ignored: the guest's own view of the
+    /// option is already recorded, and the connection works either way.
+    #[cfg(any(target_os = "linux", nixvm_linux, target_os = "macos"))]
+    pub(super) fn apply(sock: &impl AsFd, opt: ConnOption) {
+        use oscall::net::{self, BorrowedSocket};
+        use std::time::Duration;
+        let s = BorrowedSocket::from(sock.as_fd());
+        let secs = |v: u32| Duration::from_secs(v.into());
+        let _ = match opt {
+            ConnOption::NoDelay(_) => Ok(()),
+            ConnOption::KeepAlive(on) => net::set_keepalive(&s, on),
+            ConnOption::KeepIdle(v) => net::set_keepalive_idle(&s, secs(v)),
+            ConnOption::KeepInterval(v) => net::set_keepalive_interval(&s, secs(v)),
+            ConnOption::KeepCount(n) => net::set_keepalive_count(&s, n),
+            // A zero linger: closing resets the connection.
+            ConnOption::ResetOnClose(on) => net::set_linger(&s, on.then_some(Duration::ZERO)),
+        };
     }
 
-    #[cfg(not(nixvm_linux))]
-    pub(super) mod host {
+    /// Bytes sent on `sock` that the peer hasn't acknowledged yet (Linux's
+    /// `SIOCOUTQ`, which counts the FIN too; the BSDs' `SO_NWRITE`).
+    pub(super) fn unsent(sock: &impl AsFd) -> Option<usize> {
+        #[cfg(any(target_os = "linux", nixvm_linux))]
+        let n = {
+            const SIOCOUTQ: std::ffi::c_ulong = 0x5411;
+            let mut n: std::ffi::c_int = 0;
+            // SAFETY: a live descriptor, and `SIOCOUTQ` writes one int to `n`.
+            unsafe {
+                oscall::io::unix::ioctl(
+                    oscall::BorrowedHandle::from(sock.as_fd()),
+                    SIOCOUTQ,
+                    (&raw mut n).cast(),
+                )
+            }
+            .map(|_| n)
+        };
+        #[cfg(not(any(target_os = "linux", nixvm_linux)))]
+        let n = {
+            let mut n = [0 as std::ffi::c_int];
+            bsd::getsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&sock.as_fd()),
+                bsd::SOL_SOCKET,
+                0x1024, // SO_NWRITE
+                &mut n,
+            )
+            .map(|_| n[0])
+        };
+        n.ok().and_then(|n| usize::try_from(n).ok())
+    }
+
+    /// The libc calls for what oscall doesn't cover: the BSDs and macOS.
+    #[cfg(not(any(target_os = "linux", nixvm_linux)))]
+    mod bsd {
         use std::io;
         use std::os::fd::RawFd;
         use std::os::raw::{c_int, c_void};
@@ -476,6 +488,7 @@ mod sockopt {
         mod c {
             use std::os::raw::{c_int, c_void};
             unsafe extern "C" {
+                #[cfg(not(target_os = "macos"))]
                 pub fn setsockopt(
                     fd: c_int,
                     level: c_int,
@@ -490,10 +503,22 @@ mod sockopt {
                     val: *mut c_void,
                     len: *mut u32,
                 ) -> c_int;
-                #[cfg(target_os = "linux")]
-                pub fn ioctl(fd: c_int, request: std::os::raw::c_ulong, ...) -> c_int;
             }
         }
+
+        pub(super) const SOL_SOCKET: c_int = 0xffff;
+        #[cfg(not(target_os = "macos"))]
+        pub(super) const SO_KEEPALIVE: c_int = 0x8;
+        #[cfg(not(target_os = "macos"))]
+        pub(super) const SO_LINGER: c_int = 0x80;
+        #[cfg(not(target_os = "macos"))]
+        pub(super) const IPPROTO_TCP: c_int = 6;
+        #[cfg(not(target_os = "macos"))]
+        pub(super) const TCP_KEEPIDLE: c_int = 0x100;
+        #[cfg(not(target_os = "macos"))]
+        pub(super) const TCP_KEEPINTVL: c_int = 0x200;
+        #[cfg(not(target_os = "macos"))]
+        pub(super) const TCP_KEEPCNT: c_int = 0x400;
 
         fn check(r: c_int) -> io::Result<()> {
             if r == 0 {
@@ -503,15 +528,20 @@ mod sockopt {
             }
         }
 
-        pub fn setsockopt(fd: RawFd, level: c_int, name: c_int, val: &[c_int]) -> io::Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        pub(super) fn setsockopt(
+            fd: RawFd,
+            level: c_int,
+            name: c_int,
+            val: &[c_int],
+        ) -> io::Result<()> {
             let len = std::mem::size_of_val(val) as u32;
             // SAFETY: `val` points at `len` readable bytes.
             check(unsafe { c::setsockopt(fd, level, name, val.as_ptr().cast(), len) })
         }
 
         /// Fills `val` from the front; returns how many bytes were written.
-        #[allow(dead_code)] // Linux reads `unsent` with an ioctl; only its tests use this
-        pub fn getsockopt(
+        pub(super) fn getsockopt(
             fd: RawFd,
             level: c_int,
             name: c_int,
@@ -530,115 +560,59 @@ mod sockopt {
             })?;
             Ok(len as usize)
         }
-
-        /// Linux's `SIOCOUTQ`: bytes sent but not acknowledged (FIN included).
-        #[cfg(target_os = "linux")]
-        pub fn outq(fd: RawFd) -> io::Result<c_int> {
-            let mut n: c_int = 0;
-            // SAFETY: a live descriptor, and `SIOCOUTQ` writes one int to `n`.
-            check(unsafe { c::ioctl(fd, 0x5411, &raw mut n) })?;
-            Ok(n)
-        }
     }
 
-    /// Bytes sent on `sock` that the peer hasn't acknowledged yet (Linux's
-    /// `SIOCOUTQ`, which counts the FIN too; the BSDs' `SO_NWRITE`).
-    pub(super) fn unsent(sock: &impl AsRawFd) -> Option<usize> {
-        #[cfg(any(target_os = "linux", nixvm_linux))]
-        let n = host::outq(sock.as_raw_fd());
-        #[cfg(not(any(target_os = "linux", nixvm_linux)))]
-        let n = {
-            let mut n = [0 as c_int];
-            host::getsockopt(
-                sock.as_raw_fd(),
-                consts::SOL_SOCKET,
-                0x1024, // SO_NWRITE
-                &mut n,
-            )
-            .map(|_| n[0])
+    /// Set `opt` on `sock` (the BSDs other than macOS). Failure is ignored, as
+    /// above.
+    #[cfg(not(any(target_os = "linux", nixvm_linux, target_os = "macos")))]
+    pub(super) fn apply(sock: &impl AsFd, opt: ConnOption) {
+        use bsd::{
+            IPPROTO_TCP, SO_KEEPALIVE, SO_LINGER, SOL_SOCKET, TCP_KEEPCNT, TCP_KEEPIDLE,
+            TCP_KEEPINTVL,
         };
-        n.ok().and_then(|n| usize::try_from(n).ok())
-    }
-
-    #[cfg(any(target_os = "linux", nixvm_linux))]
-    mod consts {
         use std::os::raw::c_int;
-        pub(super) const SOL_SOCKET: c_int = 1;
-        pub(super) const SO_KEEPALIVE: c_int = 9;
-        pub(super) const SO_LINGER: c_int = 13;
-        pub(super) const TCP_KEEPIDLE: c_int = 4;
-        pub(super) const TCP_KEEPINTVL: c_int = 5;
-        pub(super) const TCP_KEEPCNT: c_int = 6;
-    }
-    #[cfg(not(any(target_os = "linux", nixvm_linux)))]
-    mod consts {
-        // The BSDs and macOS.
-        use std::os::raw::c_int;
-        pub(super) const SOL_SOCKET: c_int = 0xffff;
-        pub(super) const SO_KEEPALIVE: c_int = 0x8;
-        pub(super) const SO_LINGER: c_int = 0x80;
-        #[cfg(target_vendor = "apple")]
-        pub(super) const TCP_KEEPIDLE: c_int = 0x10; // TCP_KEEPALIVE
-        #[cfg(not(target_vendor = "apple"))]
-        pub(super) const TCP_KEEPIDLE: c_int = 0x100;
-        #[cfg(target_vendor = "apple")]
-        pub(super) const TCP_KEEPINTVL: c_int = 0x101;
-        #[cfg(not(target_vendor = "apple"))]
-        pub(super) const TCP_KEEPINTVL: c_int = 0x200;
-        #[cfg(target_vendor = "apple")]
-        pub(super) const TCP_KEEPCNT: c_int = 0x102;
-        #[cfg(not(target_vendor = "apple"))]
-        pub(super) const TCP_KEEPCNT: c_int = 0x400;
-    }
-    use consts::{SO_KEEPALIVE, SO_LINGER, SOL_SOCKET, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL};
-    const IPPROTO_TCP: c_int = 6;
-
-    /// Set `opt` on `sock`. Failure is ignored: the guest's own view of the
-    /// option is already recorded, and the connection works either way.
-    pub(super) fn apply(sock: &impl AsRawFd, opt: ConnOption) {
         let int = |v: u32| c_int::try_from(v).unwrap_or(c_int::MAX);
+        let set = |level, name, val: &[c_int]| {
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&sock.as_fd());
+            let _ = bsd::setsockopt(fd, level, name, val);
+        };
         match opt {
             ConnOption::NoDelay(_) => {}
-            ConnOption::KeepAlive(on) => set(sock, SOL_SOCKET, SO_KEEPALIVE, &[c_int::from(on)]),
-            ConnOption::KeepIdle(s) => set(sock, IPPROTO_TCP, TCP_KEEPIDLE, &[int(s)]),
-            ConnOption::KeepInterval(s) => set(sock, IPPROTO_TCP, TCP_KEEPINTVL, &[int(s)]),
-            ConnOption::KeepCount(n) => set(sock, IPPROTO_TCP, TCP_KEEPCNT, &[int(n)]),
+            ConnOption::KeepAlive(on) => set(SOL_SOCKET, SO_KEEPALIVE, &[c_int::from(on)]),
+            ConnOption::KeepIdle(s) => set(IPPROTO_TCP, TCP_KEEPIDLE, &[int(s)]),
+            ConnOption::KeepInterval(s) => set(IPPROTO_TCP, TCP_KEEPINTVL, &[int(s)]),
+            ConnOption::KeepCount(n) => set(IPPROTO_TCP, TCP_KEEPCNT, &[int(n)]),
             // struct linger { int l_onoff; int l_linger; }
-            ConnOption::ResetOnClose(on) => set(sock, SOL_SOCKET, SO_LINGER, &[c_int::from(on), 0]),
+            ConnOption::ResetOnClose(on) => set(SOL_SOCKET, SO_LINGER, &[c_int::from(on), 0]),
         }
-    }
-
-    fn set(sock: &impl AsRawFd, level: c_int, name: c_int, val: &[c_int]) {
-        let _ = host::setsockopt(sock.as_raw_fd(), level, name, val);
     }
 
     #[cfg(test)]
     mod tests {
         use super::{ConnOption, apply};
         use std::net::{TcpListener, TcpStream};
-        use std::os::fd::AsRawFd;
-        use std::os::raw::c_int;
 
-        fn get(s: &TcpStream, level: c_int, name: c_int) -> [c_int; 2] {
-            let mut v = [0 as c_int; 2];
-            super::host::getsockopt(s.as_raw_fd(), level, name, &mut v).unwrap();
-            v
-        }
-
+        #[cfg(any(target_os = "linux", nixvm_linux, target_os = "macos"))]
         #[test]
         fn options_reach_the_host_socket() {
+            use oscall::net::{self, BorrowedSocket};
+            use std::os::fd::AsFd;
+            use std::time::Duration;
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let b = BorrowedSocket::from(s.as_fd());
             apply(&s, ConnOption::KeepAlive(true));
-            assert_ne!(get(&s, super::SOL_SOCKET, super::SO_KEEPALIVE)[0], 0);
+            assert!(net::keepalive(&b).unwrap());
             apply(&s, ConnOption::KeepIdle(42));
-            assert_eq!(get(&s, super::IPPROTO_TCP, super::TCP_KEEPIDLE)[0], 42);
+            assert_eq!(net::keepalive_idle(&b).unwrap(), Duration::from_secs(42));
             apply(&s, ConnOption::KeepInterval(7));
-            assert_eq!(get(&s, super::IPPROTO_TCP, super::TCP_KEEPINTVL)[0], 7);
+            assert_eq!(net::keepalive_interval(&b).unwrap(), Duration::from_secs(7));
             apply(&s, ConnOption::KeepCount(3));
-            assert_eq!(get(&s, super::IPPROTO_TCP, super::TCP_KEEPCNT)[0], 3);
+            assert_eq!(net::keepalive_count(&b).unwrap(), 3);
             apply(&s, ConnOption::ResetOnClose(true));
-            assert_ne!(get(&s, super::SOL_SOCKET, super::SO_LINGER)[0], 0);
+            assert_eq!(net::linger(&b).unwrap(), Some(Duration::ZERO));
+            apply(&s, ConnOption::ResetOnClose(false));
+            assert_eq!(net::linger(&b).unwrap(), None);
         }
 
         #[test]
