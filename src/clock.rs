@@ -8,9 +8,8 @@
 //! picks a working source per platform:
 //!
 //! * native: `SystemTime`, as before; on Linux the monotonic and CPU clocks
-//!   are the host's own `clock_gettime` — libc's (the vDSO, no kernel entry),
-//!   or the raw system call where there is no libc (`cfg(nixvm_libc_free)`:
-//!   the fullrust target, or the `linux-raw` feature);
+//!   are the host's own `clock_gettime` through [`oscall`] — the vDSO (no
+//!   kernel entry, libc or not), or the system call where it has none;
 //! * wasm32 with the `wasm` feature: JavaScript's `performance.now()` via a
 //!   hand-declared wasm-bindgen import (sub-millisecond), anchored to the
 //!   wall clock with one `Date.now()` reading for `CLOCK_REALTIME`;
@@ -57,41 +56,17 @@ mod imp {
             .unwrap_or_default()
     }
 
-    // On Linux the guest's clock ids match the host's (`CLOCK_MONOTONIC` = 1,
-    // `CLOCK_PROCESS_CPUTIME_ID` = 2, `CLOCK_THREAD_CPUTIME_ID` = 3), so we read
-    // the real host clocks directly — a since-boot monotonic and genuine CPU
-    // time, exactly like a native process sees.
+    // On Linux we read the real host clocks directly (`CLOCK_MONOTONIC`,
+    // `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`) — a since-boot
+    // monotonic and genuine CPU time, exactly like a native process sees.
+    // oscall's `clock_gettime` goes through the vDSO (found without a dynamic
+    // linker, so also where there is no libc) and falls back to the system call.
     #[cfg(any(target_os = "linux", nixvm_linux))]
     mod host {
+        pub use oscall::time::Clock;
         use std::time::Duration;
-        #[cfg(not(nixvm_libc_free))]
-        #[repr(C)]
-        struct Ts {
-            sec: i64,
-            nsec: i64,
-        }
-        #[cfg(not(nixvm_libc_free))]
-        unsafe extern "C" {
-            fn clock_gettime(clk: i32, tp: *mut Ts) -> i32;
-        }
-        #[cfg(not(nixvm_libc_free))]
-        fn raw_read(clk: i32) -> Option<(i64, i64)> {
-            let mut ts = Ts { sec: 0, nsec: 0 };
-            // SAFETY: `ts` is a valid, writable `timespec`; `clk` is a fixed,
-            // valid POSIX clock id. `clock_gettime` writes only `ts`.
-            (unsafe { clock_gettime(clk, &raw mut ts) } == 0).then_some((ts.sec, ts.nsec))
-        }
-        #[cfg(nixvm_libc_free)]
-        fn raw_read(clk: i32) -> Option<(i64, i64)> {
-            let ts = crate::linux_raw::clock_gettime(clk).ok()?;
-            Some((ts.tv_sec, ts.tv_nsec))
-        }
-        pub fn read(clk: i32) -> Option<Duration> {
-            let (sec, nsec) = raw_read(clk)?;
-            Some(Duration::new(
-                sec.max(0) as u64,
-                nsec.clamp(0, 999_999_999) as u32,
-            ))
+        pub fn read(clock: Clock) -> Option<Duration> {
+            clock.now().ok()
         }
     }
 
@@ -105,7 +80,7 @@ mod imp {
 
     pub fn now_monotonic() -> Duration {
         #[cfg(any(target_os = "linux", nixvm_linux))]
-        if let Some(d) = host::read(1) {
+        if let Some(d) = host::read(host::Clock::Monotonic) {
             return d;
         }
         instant_monotonic()
@@ -113,7 +88,7 @@ mod imp {
 
     pub fn now_cpu_process() -> Duration {
         #[cfg(any(target_os = "linux", nixvm_linux))]
-        if let Some(d) = host::read(2) {
+        if let Some(d) = host::read(host::Clock::ProcessCpu) {
             return d;
         }
         // No portable CPU clock here: best-effort monotonic (still non-decreasing).
@@ -122,7 +97,7 @@ mod imp {
 
     pub fn now_cpu_thread() -> Duration {
         #[cfg(any(target_os = "linux", nixvm_linux))]
-        if let Some(d) = host::read(3) {
+        if let Some(d) = host::read(host::Clock::ThreadCpu) {
             return d;
         }
         instant_monotonic()
