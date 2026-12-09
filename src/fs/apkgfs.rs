@@ -1,0 +1,683 @@
+//! `/pkg/main`: the AzusaOS package tree, served from the signed package
+//! database through the [`apkg`](::apkg) crate. Built with the `apkg` feature.
+//!
+//! The layout is the one the apkg daemon's FUSE mount gives AzusaOS:
+//!
+//! * a **full name** (`sys-libs.zlib.libs.1.3.1.linux.amd64`) is the
+//!   package's root directory;
+//! * any shorter name ending at a `.` boundary (`sys-libs.zlib.libs`,
+//!   `…libs.1.3`, `sys-apps.busybox.core.linux.amd64`) is a **symlink** to the
+//!   full name of the version it resolves to (the latest, or the active
+//!   release channel's pin) — and, traversed as a directory
+//!   (`dev-lang.python.core/bin/python3`), that package's contents;
+//! * `ld.so.cache` is the merged loader cache of every library package;
+//! * the root itself can't be listed (`EPERM`, as the daemon answers): there
+//!   are tens of thousands of packages, and nothing needs the list.
+//!
+//! Resolution, signature checks, downloads and the package contents (SquashFS
+//! images, fetched block by block, each block checked against the package's
+//! signed hash table, and cached on disk) are all apkg's; this module maps
+//! them onto [`MountFs`]. It is read-only. Lookups are memoized for the life
+//! of the mount: within one run a name keeps resolving to the same package.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io;
+use std::sync::Arc;
+
+use super::{Attrs, DirEntry, MountFs, NodeKind};
+
+const ENOENT: i32 = 2;
+const EIO: i32 = 5;
+const EPERM: i32 = 1;
+const EINVAL: i32 = 22;
+
+/// Memoized entries kept before the caches are dropped and rebuilt.
+const CACHE_MAX: usize = 1 << 16;
+
+/// `/pkg/main` backed by an apkg database.
+pub struct ApkgFs {
+    src: Box<dyn Source>,
+    /// Top-level name → what it resolved to (`None`: no such package).
+    top: HashMap<String, Option<Top>>,
+    /// `(package, path)` → its attributes (`None`: no such file).
+    attrs: HashMap<(String, String), Option<Attrs>>,
+}
+
+impl fmt::Debug for ApkgFs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApkgFs")
+            .field("src", &self.src)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ApkgFs {
+    /// The package tree of `db` (an opened [`apkg::Db`](::apkg::Db), cheap to
+    /// clone: one per mount is fine).
+    #[must_use]
+    pub fn new(db: ::apkg::Db) -> Self {
+        Self::with_source(Box::new(DbSource(db)))
+    }
+
+    fn with_source(src: Box<dyn Source>) -> Self {
+        Self {
+            src,
+            top: HashMap::new(),
+            attrs: HashMap::new(),
+        }
+    }
+
+    /// What the top-level `name` is, memoized.
+    fn top(&mut self, name: &str) -> io::Result<Top> {
+        if let Some(t) = self.top.get(name) {
+            return t.clone().ok_or_else(|| errno(ENOENT));
+        }
+        let r = self.src.lookup(name);
+        // Only a definite answer is kept: a download that failed may work
+        // the next time.
+        match &r {
+            Ok(t) => self.remember_top(name, Some(t.clone())),
+            Err(e) if e.raw_os_error() == Some(ENOENT) => self.remember_top(name, None),
+            Err(_) => {}
+        }
+        r
+    }
+
+    fn remember_top(&mut self, name: &str, t: Option<Top>) {
+        if self.top.len() >= CACHE_MAX {
+            self.top.clear();
+        }
+        self.top.insert(name.to_string(), t);
+    }
+
+    /// The package `name` names, whether it is the full name or a link to it.
+    fn package(&mut self, name: &str) -> io::Result<Arc<dyn Tree>> {
+        match self.top(name)? {
+            Top::Root(t) | Top::Link(t, _) => Ok(t),
+            Top::Ldso(_) => Err(errno(20)), // ENOTDIR
+        }
+    }
+
+    /// Attributes of `path` (absolute, `/` the package root) in `pkg`,
+    /// memoized.
+    fn tree_stat(&mut self, pkg: &Arc<dyn Tree>, path: &str) -> io::Result<Attrs> {
+        let key = (pkg.name().to_string(), path.to_string());
+        if let Some(a) = self.attrs.get(&key) {
+            return a.clone().ok_or_else(|| errno(ENOENT));
+        }
+        let r = pkg.stat(path);
+        let keep = match &r {
+            Ok(a) => Some(Some(a.clone())),
+            Err(e) if e.raw_os_error() == Some(ENOENT) => Some(None),
+            Err(_) => None,
+        };
+        if let Some(v) = keep {
+            if self.attrs.len() >= CACHE_MAX {
+                self.attrs.clear();
+            }
+            self.attrs.insert(key, v);
+        }
+        r
+    }
+}
+
+/// `rel` split into its top-level name and the path inside the package
+/// (`/` for the package root).
+fn split(rel: &str) -> (&str, String) {
+    let rel = rel.trim_start_matches('/');
+    match rel.split_once('/') {
+        Some((name, rest)) => {
+            let rest = rest.trim_matches('/');
+            (name, format!("/{rest}"))
+        }
+        None => (rel, "/".to_string()),
+    }
+}
+
+fn errno(n: i32) -> io::Error {
+    io::Error::from_raw_os_error(n)
+}
+
+fn dir_attrs(inode: u64) -> Attrs {
+    Attrs {
+        kind: NodeKind::Dir,
+        size: 0,
+        mode: 0o040_555,
+        uid: 0,
+        gid: 0,
+        atime: 0,
+        mtime: 0,
+        inode,
+        nlink: 2,
+        rdev: 0,
+        dev: 0,
+        blocks: None,
+    }
+}
+
+impl MountFs for ApkgFs {
+    fn fs_type(&self) -> &'static str {
+        "fuse.apkg"
+    }
+
+    fn stat(&mut self, rel: &str) -> Option<Attrs> {
+        let (name, path) = split(rel);
+        if name.is_empty() {
+            return Some(dir_attrs(::apkg::db::ROOT_INO));
+        }
+        let top = self.top(name).ok()?;
+        match (&top, path.as_str()) {
+            (Top::Ldso(data), "/") => Some(Attrs {
+                kind: NodeKind::File,
+                size: data.len() as u64,
+                mode: 0o100_444,
+                inode: ::apkg::db::LDSO_INO,
+                nlink: 1,
+                ..dir_attrs(0)
+            }),
+            (Top::Ldso(_), _) => None,
+            (Top::Link(t, ino), "/") => Some(Attrs {
+                kind: NodeKind::Symlink,
+                size: t.name().len() as u64,
+                mode: 0o120_777,
+                inode: *ino,
+                nlink: 1,
+                ..dir_attrs(0)
+            }),
+            (Top::Root(t) | Top::Link(t, _), path) => {
+                let t = Arc::clone(t);
+                self.tree_stat(&t, path).ok()
+            }
+        }
+    }
+
+    fn read_at(&mut self, rel: &str, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let (name, path) = split(rel);
+        if name.is_empty() {
+            return Err(errno(21)); // EISDIR
+        }
+        if let (Top::Ldso(data), "/") = (self.top(name)?, path.as_str()) {
+            let start = usize::try_from(off).unwrap_or(usize::MAX).min(data.len());
+            let n = buf.len().min(data.len() - start);
+            buf[..n].copy_from_slice(&data[start..start + n]);
+            return Ok(n);
+        }
+        let pkg = self.package(name)?;
+        pkg.read_at(&path, off, buf)
+    }
+
+    fn readdir(&mut self, rel: &str) -> io::Result<Vec<DirEntry>> {
+        let (name, path) = split(rel);
+        if name.is_empty() {
+            return Err(errno(EPERM));
+        }
+        let pkg = self.package(name)?;
+        pkg.read_dir(&path)
+    }
+
+    fn readlink(&mut self, rel: &str) -> io::Result<String> {
+        let (name, path) = split(rel);
+        if name.is_empty() {
+            return Err(errno(EINVAL));
+        }
+        match (self.top(name)?, path.as_str()) {
+            (Top::Link(t, _), "/") => Ok(t.name().to_string()),
+            (Top::Root(_) | Top::Ldso(_), "/") => Err(errno(EINVAL)),
+            (Top::Root(t) | Top::Link(t, _), path) => t.read_link(path),
+            (Top::Ldso(_), _) => Err(errno(ENOENT)),
+        }
+    }
+
+    fn getxattr(&mut self, rel: &str, _name: &str) -> io::Result<Vec<u8>> {
+        if self.stat(rel).is_none() {
+            return Err(errno(ENOENT));
+        }
+        Err(errno(61)) // ENODATA
+    }
+}
+
+/// What a top-level name is.
+#[derive(Clone, Debug)]
+enum Top {
+    /// The merged loader cache.
+    Ldso(Arc<Vec<u8>>),
+    /// A package's root (its full name).
+    Root(Arc<dyn Tree>),
+    /// A shorter name: a symlink (inode `.1`) to the package it resolves to.
+    Link(Arc<dyn Tree>, u64),
+}
+
+/// Where packages come from: the apkg database, or a test's fake.
+trait Source: Send + Sync + fmt::Debug {
+    /// Resolve a top-level name.
+    fn lookup(&self, name: &str) -> io::Result<Top>;
+}
+
+/// One package's file tree. Paths are absolute within the package.
+trait Tree: Send + Sync + fmt::Debug {
+    /// The package's full name.
+    fn name(&self) -> &str;
+    fn stat(&self, path: &str) -> io::Result<Attrs>;
+    fn read_dir(&self, path: &str) -> io::Result<Vec<DirEntry>>;
+    fn read_link(&self, path: &str) -> io::Result<String>;
+    fn read_at(&self, path: &str, off: u64, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+/// apkg's errors as errno.
+fn to_io(e: &::apkg::Error) -> io::Error {
+    if e.is_not_found() {
+        return errno(ENOENT);
+    }
+    match e {
+        ::apkg::Error::Io(e) => e.raw_os_error().map_or_else(|| errno(EIO), errno),
+        _ => errno(e.errno()),
+    }
+}
+
+#[derive(Debug)]
+struct DbSource(::apkg::Db);
+
+impl Source for DbSource {
+    fn lookup(&self, name: &str) -> io::Result<Top> {
+        use ::apkg::{Db, Lookup};
+        Ok(match self.0.lookup(name).map_err(|e| to_io(&e))? {
+            Lookup::LdsoCache => Top::Ldso(self.0.ldso_cache()),
+            Lookup::PackageRoot(p) => {
+                // A package's own nodes follow its symlink's inode.
+                let base = Db::lookup_ino(&Lookup::PackageLink(Arc::clone(&p)));
+                Top::Root(Arc::new(PkgTree { pkg: p, base }))
+            }
+            l @ Lookup::PackageLink(_) => {
+                let ino = Db::lookup_ino(&l);
+                let Lookup::PackageLink(p) = l else {
+                    unreachable!()
+                };
+                Top::Link(Arc::new(PkgTree { pkg: p, base: ino }), ino)
+            }
+        })
+    }
+}
+
+/// A package of the database. `base` is its symlink's inode; its local
+/// inode `n` is `base + n`.
+#[derive(Debug)]
+struct PkgTree {
+    pkg: Arc<::apkg::Package>,
+    base: u64,
+}
+
+fn kind(k: ::apkg::FileKind) -> NodeKind {
+    use ::apkg::FileKind as K;
+    match k {
+        K::File => NodeKind::File,
+        K::Dir => NodeKind::Dir,
+        K::Symlink => NodeKind::Symlink,
+        K::CharDevice => NodeKind::CharDevice,
+        K::BlockDevice => NodeKind::BlockDevice,
+        K::Fifo => NodeKind::Fifo,
+        K::Socket => NodeKind::Socket,
+    }
+}
+
+impl Tree for PkgTree {
+    fn name(&self) -> &str {
+        self.pkg.name()
+    }
+
+    fn stat(&self, path: &str) -> io::Result<Attrs> {
+        let a = self.pkg.stat(path).map_err(|e| to_io(&e))?;
+        let kind = kind(a.kind);
+        Ok(Attrs {
+            kind,
+            size: a.size,
+            mode: a.mode(),
+            uid: a.uid,
+            gid: a.gid,
+            atime: i64::from(a.mtime),
+            mtime: i64::from(a.mtime),
+            inode: self.base + u64::from(a.ino),
+            nlink: if kind == NodeKind::Dir { 2 } else { 1 },
+            rdev: 0,
+            dev: 0,
+            blocks: None,
+        })
+    }
+
+    fn read_dir(&self, path: &str) -> io::Result<Vec<DirEntry>> {
+        let list = self.pkg.read_dir(path).map_err(|e| to_io(&e))?;
+        Ok(list
+            .into_iter()
+            .map(|e| DirEntry {
+                name: e.name,
+                kind: kind(e.kind),
+                inode: self.base + u64::from(e.ino),
+            })
+            .collect())
+    }
+
+    fn read_link(&self, path: &str) -> io::Result<String> {
+        self.pkg.read_link(path).map_err(|e| to_io(&e))
+    }
+
+    fn read_at(&self, path: &str, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.pkg.read_at(path, off, buf).map_err(|e| to_io(&e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A package as a list of `(path, contents)`; a path ending in `/` is a
+    /// directory, contents starting with `->` a symlink.
+    #[derive(Debug)]
+    struct FakePkg {
+        name: String,
+        base: u64,
+        files: Vec<(&'static str, &'static str)>,
+        /// How many times a file was looked at (to check the memoizing).
+        stats: Mutex<usize>,
+    }
+
+    impl FakePkg {
+        fn find(&self, path: &str) -> Option<(usize, &'static str, &'static str)> {
+            if path == "/" {
+                return Some((0, "/", ""));
+            }
+            self.files
+                .iter()
+                .enumerate()
+                .find(|(_, (p, _))| p.trim_end_matches('/') == path)
+                .map(|(i, (p, c))| (i + 1, *p, *c))
+        }
+    }
+
+    impl Tree for FakePkg {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn stat(&self, path: &str) -> io::Result<Attrs> {
+            *self.stats.lock().unwrap() += 1;
+            let (i, p, c) = self.find(path).ok_or_else(|| errno(ENOENT))?;
+            let (kind, mode) = if p.ends_with('/') {
+                (NodeKind::Dir, 0o040_755)
+            } else if c.starts_with("->") {
+                (NodeKind::Symlink, 0o120_777)
+            } else {
+                (NodeKind::File, 0o100_644)
+            };
+            Ok(Attrs {
+                kind,
+                size: c.len() as u64,
+                mode,
+                inode: self.base + 1 + i as u64,
+                ..dir_attrs(0)
+            })
+        }
+        fn read_dir(&self, path: &str) -> io::Result<Vec<DirEntry>> {
+            let a = self.stat(path)?;
+            if a.kind != NodeKind::Dir {
+                return Err(errno(20));
+            }
+            let prefix = if path == "/" {
+                "/".to_string()
+            } else {
+                format!("{path}/")
+            };
+            Ok(self
+                .files
+                .iter()
+                .filter_map(|(p, _)| {
+                    let rest = p.strip_prefix(&prefix)?.trim_end_matches('/');
+                    (!rest.is_empty() && !rest.contains('/')).then(|| {
+                        let a = self.stat(p.trim_end_matches('/')).unwrap();
+                        DirEntry {
+                            name: rest.to_string(),
+                            kind: a.kind,
+                            inode: a.inode,
+                        }
+                    })
+                })
+                .collect())
+        }
+        fn read_link(&self, path: &str) -> io::Result<String> {
+            let (_, _, c) = self.find(path).ok_or_else(|| errno(ENOENT))?;
+            c.strip_prefix("->")
+                .map(str::to_string)
+                .ok_or_else(|| errno(EINVAL))
+        }
+        fn read_at(&self, path: &str, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+            let (_, _, c) = self.find(path).ok_or_else(|| errno(ENOENT))?;
+            let c = c.as_bytes();
+            let start = (off as usize).min(c.len());
+            let n = buf.len().min(c.len() - start);
+            buf[..n].copy_from_slice(&c[start..start + n]);
+            Ok(n)
+        }
+    }
+
+    /// Two zlib versions: `sys-libs.zlib.libs` and `sys-libs.zlib.libs.1`
+    /// resolve to the newest (1.3.1), `….1.2` to 1.2.13.
+    #[derive(Debug)]
+    struct FakeDb {
+        pkgs: Vec<Arc<FakePkg>>,
+        lookups: Mutex<usize>,
+    }
+
+    impl Source for FakeDb {
+        fn lookup(&self, name: &str) -> io::Result<Top> {
+            *self.lookups.lock().unwrap() += 1;
+            if name == "ld.so.cache" {
+                return Ok(Top::Ldso(Arc::new(b"ld.so-1.7.0".to_vec())));
+            }
+            if name == "broken.net.pkg" {
+                return Err(errno(EIO));
+            }
+            let pick = |full: &str| {
+                let p = self.pkgs.iter().find(|p| p.name == full).unwrap();
+                Arc::clone(p) as Arc<dyn Tree>
+            };
+            Ok(match name {
+                "sys-libs.zlib.libs.1.3.1.linux.amd64"
+                | "sys-libs.zlib.libs.1.2.13.linux.amd64" => Top::Root(pick(name)),
+                "sys-libs.zlib.libs"
+                | "sys-libs.zlib.libs.1"
+                | "sys-libs.zlib.libs.linux.amd64" => {
+                    Top::Link(pick("sys-libs.zlib.libs.1.3.1.linux.amd64"), 1000)
+                }
+                "sys-libs.zlib.libs.1.2" => {
+                    Top::Link(pick("sys-libs.zlib.libs.1.2.13.linux.amd64"), 2000)
+                }
+                _ => return Err(errno(ENOENT)),
+            })
+        }
+    }
+
+    fn fake() -> (ApkgFs, Arc<FakePkg>) {
+        let new = Arc::new(FakePkg {
+            name: "sys-libs.zlib.libs.1.3.1.linux.amd64".into(),
+            base: 1000,
+            files: vec![
+                ("/lib/", ""),
+                ("/lib/libz.so.1.3.1", "\x7fELF new"),
+                ("/lib/libz.so.1", "->libz.so.1.3.1"),
+                ("/pkgconfig/", ""),
+                ("/pkgconfig/zlib.pc", "Version: 1.3.1\n"),
+            ],
+            stats: Mutex::new(0),
+        });
+        let old = Arc::new(FakePkg {
+            name: "sys-libs.zlib.libs.1.2.13.linux.amd64".into(),
+            base: 2000,
+            files: vec![("/lib/", ""), ("/lib/libz.so.1.2.13", "\x7fELF old")],
+            stats: Mutex::new(0),
+        });
+        let db = FakeDb {
+            pkgs: vec![Arc::clone(&new), old],
+            lookups: Mutex::new(0),
+        };
+        (ApkgFs::with_source(Box::new(db)), new)
+    }
+
+    fn read_all(fs: &mut ApkgFs, rel: &str) -> String {
+        let mut buf = [0u8; 256];
+        let n = fs.read_at(rel, 0, &mut buf).unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+
+    #[test]
+    fn split_names_the_package_and_the_path_inside() {
+        assert_eq!(split(""), ("", "/".to_string()));
+        assert_eq!(split("a.b"), ("a.b", "/".to_string()));
+        assert_eq!(split("a.b/"), ("a.b", "/".to_string()));
+        assert_eq!(split("a.b/bin/sh"), ("a.b", "/bin/sh".to_string()));
+        assert_eq!(split("/a.b/bin/"), ("a.b", "/bin".to_string()));
+    }
+
+    #[test]
+    fn root_is_a_directory_that_cannot_be_listed() {
+        let (mut fs, _) = fake();
+        let a = fs.stat("").unwrap();
+        assert_eq!(a.kind, NodeKind::Dir);
+        assert_eq!(a.inode, ::apkg::db::ROOT_INO);
+        assert_eq!(fs.readdir("").unwrap_err().raw_os_error(), Some(EPERM));
+        assert!(fs.read_only());
+    }
+
+    #[test]
+    fn partial_name_is_a_symlink_to_the_resolved_full_name() {
+        let (mut fs, _) = fake();
+        for name in [
+            "sys-libs.zlib.libs",
+            "sys-libs.zlib.libs.1",
+            "sys-libs.zlib.libs.linux.amd64",
+        ] {
+            let a = fs.stat(name).unwrap();
+            assert_eq!(a.kind, NodeKind::Symlink, "{name}");
+            assert_eq!(a.inode, 1000);
+            assert_eq!(
+                fs.readlink(name).unwrap(),
+                "sys-libs.zlib.libs.1.3.1.linux.amd64"
+            );
+        }
+        assert_eq!(
+            fs.readlink("sys-libs.zlib.libs.1.2").unwrap(),
+            "sys-libs.zlib.libs.1.2.13.linux.amd64"
+        );
+    }
+
+    #[test]
+    fn full_name_is_the_package_directory() {
+        let (mut fs, _) = fake();
+        let a = fs.stat("sys-libs.zlib.libs.1.3.1.linux.amd64").unwrap();
+        assert_eq!(a.kind, NodeKind::Dir);
+        assert_eq!(a.inode, 1001);
+        let mut names: Vec<String> = fs
+            .readdir("sys-libs.zlib.libs.1.3.1.linux.amd64")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["lib", "pkgconfig"]);
+        assert_eq!(
+            fs.readlink("sys-libs.zlib.libs.1.3.1.linux.amd64")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(EINVAL)
+        );
+    }
+
+    #[test]
+    fn partial_name_traversed_as_a_directory_is_the_package() {
+        let (mut fs, _) = fake();
+        let a = fs.stat("sys-libs.zlib.libs/lib/libz.so.1").unwrap();
+        assert_eq!(a.kind, NodeKind::Symlink);
+        assert_eq!(
+            fs.readlink("sys-libs.zlib.libs/lib/libz.so.1").unwrap(),
+            "libz.so.1.3.1"
+        );
+        assert_eq!(
+            read_all(&mut fs, "sys-libs.zlib.libs/pkgconfig/zlib.pc"),
+            "Version: 1.3.1\n"
+        );
+        assert_eq!(
+            read_all(&mut fs, "sys-libs.zlib.libs.1.2/lib/libz.so.1.2.13"),
+            "\x7fELF old"
+        );
+        let e = fs.readdir("sys-libs.zlib.libs/lib").unwrap();
+        assert_eq!(e.len(), 2);
+        // The same nodes, whichever name they were reached by.
+        assert_eq!(
+            fs.stat("sys-libs.zlib.libs/lib/libz.so.1.3.1")
+                .unwrap()
+                .inode,
+            fs.stat("sys-libs.zlib.libs.1.3.1.linux.amd64/lib/libz.so.1.3.1")
+                .unwrap()
+                .inode
+        );
+    }
+
+    #[test]
+    fn misses_are_enoent_and_failures_are_not_remembered() {
+        let (mut fs, _) = fake();
+        assert!(fs.stat("nodots").is_none());
+        assert!(fs.stat("no.such.package").is_none());
+        assert!(fs.stat("sys-libs.zlib.libs/nope").is_none());
+        assert_eq!(
+            fs.readdir("no.such.package").unwrap_err().raw_os_error(),
+            Some(ENOENT)
+        );
+        assert_eq!(
+            fs.readdir("broken.net.pkg").unwrap_err().raw_os_error(),
+            Some(EIO)
+        );
+        assert!(!fs.top.contains_key("broken.net.pkg"));
+        assert!(matches!(fs.top.get("no.such.package"), Some(None)));
+    }
+
+    #[test]
+    fn ld_so_cache_is_a_file() {
+        let (mut fs, _) = fake();
+        let a = fs.stat("ld.so.cache").unwrap();
+        assert_eq!(a.kind, NodeKind::File);
+        assert_eq!(a.size, 11);
+        assert_eq!(a.inode, ::apkg::db::LDSO_INO);
+        assert_eq!(read_all(&mut fs, "ld.so.cache"), "ld.so-1.7.0");
+        let mut buf = [0u8; 4];
+        assert_eq!(fs.read_at("ld.so.cache", 6, &mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"1.7.");
+        assert_eq!(fs.read_at("ld.so.cache", 99, &mut buf).unwrap(), 0);
+        assert!(fs.stat("ld.so.cache/x").is_none());
+    }
+
+    #[test]
+    fn lookups_and_stats_are_memoized() {
+        let (mut fs, pkg) = fake();
+        for _ in 0..5 {
+            fs.stat("sys-libs.zlib.libs/lib/libz.so.1.3.1").unwrap();
+            assert!(fs.stat("sys-libs.zlib.libs/lib/missing").is_none());
+        }
+        assert_eq!(*pkg.stats.lock().unwrap(), 2);
+        assert_eq!(fs.top.len(), 1);
+    }
+
+    #[test]
+    fn writes_are_refused() {
+        let (mut fs, _) = fake();
+        let erofs = Some(30);
+        assert_eq!(
+            fs.create("sys-libs.zlib.libs/x", 0o644)
+                .unwrap_err()
+                .raw_os_error(),
+            erofs
+        );
+        assert_eq!(fs.mkdir("a.b", 0o755).unwrap_err().raw_os_error(), erofs);
+        assert_eq!(
+            fs.unlink("sys-libs.zlib.libs").unwrap_err().raw_os_error(),
+            erofs
+        );
+    }
+}

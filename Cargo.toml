@@ -102,6 +102,14 @@ images = ["oci", "fetch"]
 # raw IP packets with the embedder — the browser demo relays them over a
 # WebSocket to grouterd. Pure Rust, sans-I/O; builds for wasm32.
 tunnel = ["dep:pktkit"]
+# AzusaOS userlands (src/fs/apkg.rs, src/azusa.rs, `nixvm run --azusa`): a
+# virtual, read-only `/pkg/main` served from the signed AzusaOS package
+# database through the `apkg` crate (packages are SquashFS images fetched on
+# demand over rsurl and cached on disk), and a writable root initialized by
+# AzusaOS's own makeroot.sh, run inside the guest. Pure Rust, builds for the
+# libc-free fullrust target; native only (apkg does its own file and network
+# I/O), so it is a no-op on wasm32.
+apkg = ["dep:apkg"]
 
 [dependencies]
 # The core builds fully offline with no third-party deps. `fstool` is the first
@@ -151,6 +159,11 @@ purecrypto = { version = "0.10.6", default-features = false, features = ["std", 
 # on Linux and fullrust (no libc), libSystem on macOS. Not on wasm32, which has
 # no host OS to call.
 oscall = "0.1.6"
+# The AzusaOS package manager as a library, gated behind `apkg`: the signed
+# package index, name/version resolution and package contents (its own
+# SquashFS reading, through fstool, over block-verified downloads). Its HTTP
+# goes through rsurl, as ours does.
+apkg = { version = "0.0.2", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Only pulled in on wasm32, and only linked when the `wasm` feature is on

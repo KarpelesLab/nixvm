@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "apkg"
+version = "0.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c399383095fe03808bfc04d91e74fb9824ef8e10daa827a4dd8367975e66972"
+dependencies = [
+ "fstool",
+ "purecrypto",
+ "rsurl",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -117,6 +128,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 name = "nixvm"
 version = "0.0.9"
 dependencies = [
+ "apkg",
  "compcol 0.7.9",
  "console_error_panic_hook",
  "fstool",

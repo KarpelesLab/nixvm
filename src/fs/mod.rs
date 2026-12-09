@@ -13,6 +13,7 @@
 //! * **passthrough** — maps a host directory (the cwd) to `/work`, read-write.
 //! * **tmpfs** — in-memory, for `/tmp` and overlay uppers.
 //! * **procfs / devfs** — synthesized `/proc`, `/sys`, `/dev`.
+//! * **apkg** — the AzusaOS package tree, `/pkg/main` (`apkg` feature).
 //!
 //! The trait is *path + offset* rather than open-handle based, so read-only
 //! backends implement just three methods and everything else defaults to
@@ -20,6 +21,8 @@
 
 use std::io;
 
+#[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
+pub mod apkgfs;
 pub mod blockdev;
 pub mod cgroupfs;
 pub mod devfs;
@@ -36,6 +39,8 @@ pub mod sysfs;
 pub mod tar;
 pub mod tmpfs;
 
+#[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
+pub use apkgfs::ApkgFs;
 pub use cgroupfs::{CgroupFs, CgroupTree};
 pub use devfs::DevFs;
 #[cfg(feature = "fstool")]
