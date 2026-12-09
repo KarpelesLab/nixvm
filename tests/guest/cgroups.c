@@ -491,6 +491,9 @@ int main(void) {
   CHECK(read(up[0], &r, 1) == 1);
   CHECK(atoll(get(mm, "memory.current")) >= 8 << 20);
   CHECK(put(mm, "memory.max", "4M") == 0);
+  /* Linux reclaims or OOM-kills to get under the new limit, but the killed
+   * task's memory is uncharged as it exits, a moment after the write. */
+  for (int i = 0; i < 100 && atoll(get(mm, "memory.current")) > 4 << 20; i++) usleep(10000);
   CHECK(atoll(get(mm, "memory.current")) <= 4 << 20);
   CHECK(waitpid(c, &st, 0) == c && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
   long long now_kills = field(get(mm, "memory.events"), "oom_kill");
