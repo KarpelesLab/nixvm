@@ -1,5 +1,11 @@
 //! Raw Linux system calls — the host OS layer on a Linux-ABI host, libc or not.
 //!
+//! Most host calls go through the `oscall` crate now (files, mappings, ioctl,
+//! clocks, socket options); what is left here is what oscall has no form of
+//! yet: `openat` with raw flags, `lseek`'s `SEEK_DATA`/`SEEK_HOLE`, `mknodat`,
+//! `utimensat` with `UTIME_NOW`/no-follow, `statfs`'s inode counts, and the KVM
+//! preemption timer (`timer_create` aimed at a thread, a bare signal handler).
+//!
 //! nixvm declares no libc dependency, and what `std` doesn't wrap (the
 //! dirfd-relative `*at(2)` family, `ioctl`, `setsockopt`, `mmap`, POSIX timers,
 //! `rt_sigaction`) used to be reached through hand-declared `extern "C"` libc
@@ -29,76 +35,33 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 /// System call numbers for the host arch.
 #[cfg(target_arch = "x86_64")]
 pub mod nr {
-    pub const READ: usize = 0;
-    pub const CLOSE: usize = 3;
     pub const LSEEK: usize = 8;
-    pub const MMAP: usize = 9;
-    pub const MUNMAP: usize = 11;
     pub const RT_SIGACTION: usize = 13;
-    pub const RT_SIGRETURN: usize = 15;
-    pub const IOCTL: usize = 16;
-    pub const MADVISE: usize = 28;
-    pub const SETSOCKOPT: usize = 54;
-    pub const GETSOCKOPT: usize = 55;
     pub const STATFS: usize = 137;
-    pub const GETTID: usize = 186;
-    pub const GETDENTS64: usize = 217;
     pub const TIMER_CREATE: usize = 222;
     pub const TIMER_SETTIME: usize = 223;
     pub const TIMER_DELETE: usize = 226;
-    pub const CLOCK_GETTIME: usize = 228;
     pub const OPENAT: usize = 257;
-    pub const MKDIRAT: usize = 258;
     pub const MKNODAT: usize = 259;
-    pub const FCHOWNAT: usize = 260;
-    pub const UNLINKAT: usize = 263;
-    pub const RENAMEAT: usize = 264;
-    pub const LINKAT: usize = 265;
-    pub const SYMLINKAT: usize = 266;
-    pub const READLINKAT: usize = 267;
-    pub const FCHMODAT: usize = 268;
     pub const UTIMENSAT: usize = 280;
 }
 
 /// System call numbers for the host arch (the asm-generic table).
 #[cfg(target_arch = "aarch64")]
 pub mod nr {
-    pub const IOCTL: usize = 29;
     pub const MKNODAT: usize = 33;
-    pub const MKDIRAT: usize = 34;
-    pub const UNLINKAT: usize = 35;
-    pub const SYMLINKAT: usize = 36;
-    pub const LINKAT: usize = 37;
-    pub const RENAMEAT: usize = 38;
     pub const STATFS: usize = 43;
-    pub const FCHMODAT: usize = 53;
-    pub const FCHOWNAT: usize = 54;
     pub const OPENAT: usize = 56;
-    pub const CLOSE: usize = 57;
-    pub const GETDENTS64: usize = 61;
     pub const LSEEK: usize = 62;
-    pub const READ: usize = 63;
-    pub const READLINKAT: usize = 78;
     pub const UTIMENSAT: usize = 88;
     pub const TIMER_CREATE: usize = 107;
     pub const TIMER_SETTIME: usize = 110;
     pub const TIMER_DELETE: usize = 111;
-    pub const CLOCK_GETTIME: usize = 113;
     pub const RT_SIGACTION: usize = 134;
-    pub const RT_SIGRETURN: usize = 139;
-    pub const GETTID: usize = 178;
-    pub const SETSOCKOPT: usize = 208;
-    pub const GETSOCKOPT: usize = 209;
-    pub const MUNMAP: usize = 215;
-    pub const MMAP: usize = 222;
-    pub const MADVISE: usize = 233;
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("linux_raw: raw system calls are only implemented for x86_64 and aarch64");
-
-/// `AT_FDCWD`: resolve a relative path against the working directory.
-pub const AT_FDCWD: c_int = -100;
 
 /// Issue system call `n` with six arguments (unused ones are ignored by the
 /// kernel), returning the raw result: a value, or `-errno` in `-4095..=-1`.
@@ -189,32 +152,10 @@ pub fn openat(dirfd: RawFd, path: &CStr, flags: c_int, mode: u32) -> io::Result<
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
-/// `close(fd)` of a descriptor not held by an `OwnedFd`.
-pub fn close(fd: RawFd) -> io::Result<()> {
-    // SAFETY: no pointers.
-    unsafe { call(nr::CLOSE, &[fd_arg(fd)]) }.map(drop)
-}
-
 /// `lseek(fd, offset, whence)`: the new offset.
 pub fn lseek(fd: RawFd, offset: u64, whence: c_int) -> io::Result<u64> {
     // SAFETY: no pointers.
     unsafe { call(nr::LSEEK, &[fd_arg(fd), offset as usize, whence as usize]) }.map(|r| r as u64)
-}
-
-pub fn unlinkat(dirfd: RawFd, path: &CStr, flags: c_int) -> io::Result<()> {
-    // SAFETY: `path` is NUL-terminated and borrowed for the call.
-    unsafe {
-        call(
-            nr::UNLINKAT,
-            &[fd_arg(dirfd), path_arg(path), flags as usize],
-        )
-    }
-    .map(drop)
-}
-
-pub fn mkdirat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
-    // SAFETY: `path` is NUL-terminated and borrowed for the call.
-    unsafe { call(nr::MKDIRAT, &[fd_arg(dirfd), path_arg(path), mode as usize]) }.map(drop)
 }
 
 pub fn mknodat(dirfd: RawFd, path: &CStr, mode: u32, dev: u32) -> io::Result<()> {
@@ -226,67 +167,6 @@ pub fn mknodat(dirfd: RawFd, path: &CStr, mode: u32, dev: u32) -> io::Result<()>
         )
     }
     .map(drop)
-}
-
-pub fn symlinkat(target: &CStr, dirfd: RawFd, path: &CStr) -> io::Result<()> {
-    // SAFETY: both strings are NUL-terminated and borrowed for the call.
-    unsafe {
-        call(
-            nr::SYMLINKAT,
-            &[path_arg(target), fd_arg(dirfd), path_arg(path)],
-        )
-    }
-    .map(drop)
-}
-
-pub fn renameat(olddir: RawFd, old: &CStr, newdir: RawFd, new: &CStr) -> io::Result<()> {
-    // SAFETY: both strings are NUL-terminated and borrowed for the call.
-    unsafe {
-        call(
-            nr::RENAMEAT,
-            &[fd_arg(olddir), path_arg(old), fd_arg(newdir), path_arg(new)],
-        )
-    }
-    .map(drop)
-}
-
-pub fn linkat(
-    olddir: RawFd,
-    old: &CStr,
-    newdir: RawFd,
-    new: &CStr,
-    flags: c_int,
-) -> io::Result<()> {
-    // SAFETY: both strings are NUL-terminated and borrowed for the call.
-    unsafe {
-        call(
-            nr::LINKAT,
-            &[
-                fd_arg(olddir),
-                path_arg(old),
-                fd_arg(newdir),
-                path_arg(new),
-                flags as usize,
-            ],
-        )
-    }
-    .map(drop)
-}
-
-/// `readlinkat` into `buf`, returning the target's length (not NUL-terminated).
-pub fn readlinkat(dirfd: RawFd, path: &CStr, buf: &mut [u8]) -> io::Result<usize> {
-    // SAFETY: `path` is NUL-terminated; `buf` is `buf.len()` writable bytes.
-    unsafe {
-        call(
-            nr::READLINKAT,
-            &[
-                fd_arg(dirfd),
-                path_arg(path),
-                buf.as_mut_ptr() as usize,
-                buf.len(),
-            ],
-        )
-    }
 }
 
 /// The kernel's `struct timespec` (64-bit fields on both arches).
@@ -312,76 +192,6 @@ pub fn utimensat(dirfd: RawFd, path: &CStr, times: &[Timespec; 2], flags: c_int)
         )
     }
     .map(drop)
-}
-
-/// `fchmodat(dirfd, path, mode)` (the system call has no flags argument; the
-/// libc `flags = 0` call is exactly this).
-pub fn fchmodat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
-    // SAFETY: `path` is NUL-terminated and borrowed for the call.
-    unsafe {
-        call(
-            nr::FCHMODAT,
-            &[fd_arg(dirfd), path_arg(path), mode as usize],
-        )
-    }
-    .map(drop)
-}
-
-pub fn fchownat(dirfd: RawFd, path: &CStr, uid: u32, gid: u32, flags: c_int) -> io::Result<()> {
-    // SAFETY: `path` is NUL-terminated and borrowed for the call.
-    unsafe {
-        call(
-            nr::FCHOWNAT,
-            &[
-                fd_arg(dirfd),
-                path_arg(path),
-                uid as usize,
-                gid as usize,
-                flags as usize,
-            ],
-        )
-    }
-    .map(drop)
-}
-
-/// The names in the directory open on `fd`, read with `getdents64` from the
-/// descriptor's current offset to the end (`.` and `..` included). An error
-/// part-way through ends the listing early with what was read, as a libc
-/// `readdir` loop (which can't tell end-of-stream from error) does.
-pub fn dir_names(fd: RawFd) -> io::Result<Vec<Vec<u8>>> {
-    // `struct linux_dirent64`: d_ino u64, d_off i64, d_reclen u16, d_type u8,
-    // then the NUL-terminated name.
-    const NAME_OFF: usize = 19;
-    let mut buf = vec![0u8; 32 * 1024];
-    let mut names = Vec::new();
-    let mut first = true;
-    loop {
-        // SAFETY: `buf` is `buf.len()` writable bytes for the call.
-        let n = match unsafe {
-            call(
-                nr::GETDENTS64,
-                &[fd_arg(fd), buf.as_mut_ptr() as usize, buf.len()],
-            )
-        } {
-            Ok(0) => break,
-            Ok(n) => n.min(buf.len()),
-            Err(e) if first => return Err(e),
-            Err(_) => break,
-        };
-        first = false;
-        let mut off = 0;
-        while off + NAME_OFF <= n {
-            let reclen = usize::from(u16::from_ne_bytes([buf[off + 16], buf[off + 17]]));
-            if reclen == 0 || off + reclen > n {
-                break;
-            }
-            let name = &buf[off + NAME_OFF..off + reclen];
-            let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-            names.push(name[..len].to_vec());
-            off += reclen;
-        }
-    }
-    Ok(names)
 }
 
 /// The leading fields of `statfs(2)`'s `struct statfs` (the same 64-bit layout
@@ -415,113 +225,11 @@ pub fn statfs(path: &CStr) -> io::Result<StatFs> {
     })
 }
 
-/// `ioctl(fd, request, arg)` with a pointer or integer argument.
-///
-/// # Safety
-/// `arg` must be what `request` expects of it: for a pointer, live memory of
-/// the size and mutability the request reads or writes.
-pub unsafe fn ioctl(fd: RawFd, request: u64, arg: usize) -> io::Result<usize> {
-    // SAFETY: forwarded from the caller.
-    unsafe { call(nr::IOCTL, &[fd_arg(fd), request as usize, arg]) }
-}
-
 // ---- sockets -----------------------------------------------------------------
-
-pub fn setsockopt(fd: RawFd, level: c_int, name: c_int, val: &[u8]) -> io::Result<()> {
-    // SAFETY: `val` is `val.len()` readable bytes for the call.
-    unsafe {
-        call(
-            nr::SETSOCKOPT,
-            &[
-                fd_arg(fd),
-                level as usize,
-                name as usize,
-                val.as_ptr() as usize,
-                val.len(),
-            ],
-        )
-    }
-    .map(drop)
-}
-
-/// `getsockopt` into `val`, returning the length the kernel wrote.
-pub fn getsockopt(fd: RawFd, level: c_int, name: c_int, val: &mut [u8]) -> io::Result<usize> {
-    let mut len = val.len() as u32;
-    // SAFETY: `val` is `len` writable bytes, `len` a writable u32.
-    unsafe {
-        call(
-            nr::GETSOCKOPT,
-            &[
-                fd_arg(fd),
-                level as usize,
-                name as usize,
-                val.as_mut_ptr() as usize,
-                (&raw mut len) as usize,
-            ],
-        )
-    }?;
-    Ok(len as usize)
-}
 
 // ---- memory ------------------------------------------------------------------
 
-/// `mmap`, returning the mapping's address.
-///
-/// # Safety
-/// As `mmap(2)`: a fixed `addr` replaces whatever was mapped there.
-pub unsafe fn mmap(
-    addr: usize,
-    len: usize,
-    prot: c_int,
-    flags: c_int,
-    fd: RawFd,
-    off: i64,
-) -> io::Result<usize> {
-    // SAFETY: forwarded from the caller.
-    unsafe {
-        call(
-            nr::MMAP,
-            &[
-                addr,
-                len,
-                prot as usize,
-                flags as usize,
-                fd_arg(fd),
-                off as usize,
-            ],
-        )
-    }
-}
-
-/// # Safety
-/// `[addr, addr+len)` must be a mapping nothing still uses.
-pub unsafe fn munmap(addr: usize, len: usize) -> io::Result<()> {
-    // SAFETY: forwarded from the caller.
-    unsafe { call(nr::MUNMAP, &[addr, len]) }.map(drop)
-}
-
-/// # Safety
-/// As `madvise(2)`; a destructive advice (`MADV_DONTNEED`) zeroes the range.
-pub unsafe fn madvise(addr: usize, len: usize, advice: c_int) -> io::Result<()> {
-    // SAFETY: forwarded from the caller.
-    unsafe { call(nr::MADVISE, &[addr, len, advice as usize]) }.map(drop)
-}
-
 // ---- time, threads, signals --------------------------------------------------
-
-/// `clock_gettime(clk)` (the system call, not the vDSO).
-pub fn clock_gettime(clk: c_int) -> io::Result<Timespec> {
-    let mut ts = Timespec::default();
-    // SAFETY: `ts` is a writable timespec.
-    unsafe { call(nr::CLOCK_GETTIME, &[clk as usize, (&raw mut ts) as usize]) }?;
-    Ok(ts)
-}
-
-/// The calling thread's id.
-pub fn gettid() -> c_int {
-    // SAFETY: no arguments; cannot fail.
-    unsafe { syscall6(nr::GETTID, [0; 6]) as c_int }
-}
 
 /// `SA_RESTORER`: `sa_restorer` holds the signal-return trampoline.
 const SA_RESTORER: u64 = 0x0400_0000;
@@ -638,77 +346,42 @@ mod tests {
         d
     }
 
+    /// The working directory, for the `*at` calls (linux/fcntl.h).
+    const AT_FDCWD: c_int = -100;
+
     #[test]
     fn errors_are_the_kernels_errno() {
         let e = openat(AT_FDCWD, c"/nonexistent/nixvm", 0, 0).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(2)); // ENOENT
-        assert_eq!(close(-1).unwrap_err().raw_os_error(), Some(9)); // EBADF
+        assert_eq!(lseek(-1, 0, 0).unwrap_err().raw_os_error(), Some(9)); // EBADF
     }
 
     #[test]
-    fn at_calls_and_dir_names() {
+    fn at_calls() {
         let d = scratch("at");
         let dir = std::fs::File::open(&d).unwrap();
         let fd = dir.as_raw_fd();
-        mkdirat(fd, c"sub", 0o755).unwrap();
         // O_WRONLY | O_CREAT
         let f = openat(fd, c"f", 0o1 | 0o100, 0o644).unwrap();
+        std::fs::write(d.join("f"), b"hello").unwrap();
+        assert_eq!(lseek(f.as_raw_fd(), 0, 2).unwrap(), 5); // SEEK_END
         drop(f);
-        symlinkat(c"f", fd, c"l").unwrap();
-        let mut buf = [0u8; 64];
-        let n = readlinkat(fd, c"l", &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"f");
-        linkat(fd, c"f", fd, c"h", 0).unwrap();
-        renameat(fd, c"h", fd, c"h2").unwrap();
-        fchmodat(fd, c"f", 0o600).unwrap();
+        mknodat(fd, c"fifo", 0o010_000 | 0o644, 0).unwrap(); // S_IFIFO
         let t = Timespec {
             tv_sec: 1_000_000,
             tv_nsec: 0,
         };
         utimensat(fd, c"f", &[t, t], 0).unwrap();
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::metadata(d.join("f")).unwrap();
-        assert_eq!(
-            (m.mode() & 0o777, m.mtime(), m.nlink()),
-            (0o600, 1_000_000, 2)
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        assert_eq!(std::fs::metadata(d.join("f")).unwrap().mtime(), 1_000_000);
+        assert!(
+            std::fs::metadata(d.join("fifo"))
+                .unwrap()
+                .file_type()
+                .is_fifo()
         );
-
-        let dfd = openat(
-            AT_FDCWD,
-            &std::ffi::CString::new(d.to_str().unwrap()).unwrap(),
-            0o200_000,
-            0,
-        )
-        .unwrap();
-        let mut names = dir_names(dfd.as_raw_fd()).unwrap();
-        names.sort();
-        let names: Vec<_> = names
-            .iter()
-            .map(|n| String::from_utf8_lossy(n).into_owned())
-            .collect();
-        assert_eq!(names, [".", "..", "f", "h2", "l", "sub"]);
-
-        unlinkat(fd, c"sub", 0x200).unwrap(); // AT_REMOVEDIR
-        assert!(!d.join("sub").exists());
         let s = statfs(&std::ffi::CString::new(d.to_str().unwrap()).unwrap()).unwrap();
         assert!(s.bsize > 0 && s.blocks > 0);
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn clocks_and_mappings() {
-        let a = clock_gettime(1).unwrap();
-        let b = clock_gettime(1).unwrap();
-        assert!((b.tv_sec, b.tv_nsec) >= (a.tv_sec, a.tv_nsec));
-        assert!(gettid() > 0);
-        // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS
-        let p = unsafe { mmap(0, 8192, 3, 0x2 | 0x20, -1, 0) }.unwrap();
-        // SAFETY: a fresh, writable private mapping of 8 KiB.
-        unsafe {
-            (p as *mut u8).write(7);
-            madvise(p, 8192, 4).unwrap(); // MADV_DONTNEED zeroes it
-            assert_eq!((p as *const u8).read(), 0);
-            munmap(p, 8192).unwrap();
-        }
     }
 }
