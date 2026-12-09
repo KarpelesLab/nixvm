@@ -65,6 +65,13 @@ jobs:
       - name: Clippy (root images from registries, warnings denied)
         run: cargo clippy --all-targets --features images -- -D warnings
 
+      - name: Clippy (AzusaOS /pkg/main through apkg, warnings denied)
+        run: cargo clippy --all-targets --features apkg -- -D warnings
+
+      # /pkg/main lookups against a fake package source: no network.
+      - name: Test (AzusaOS /pkg/main lookups)
+        run: cargo test --features apkg --lib -- fs::apkgfs azusa
+
       # A fake registry on loopback (HTTP and HTTPS): token auth, a
       # multi-platform index, digests refused, the cache reused.
       - name: Test (root images from registries, overlay)
@@ -257,6 +264,19 @@ jobs:
             exit 1
           fi
 
+      # AzusaOS: /pkg/main from the signed package database, the root made by
+      # makeroot.sh in the guest, then bash, coreutils and python from it.
+      # Its packages are x86-64 builds.
+      - name: Run the AzusaOS tests
+        if: matrix.backend == 'kvm'
+        run: |
+          set -o pipefail
+          cargo test --features apkg --test azusa -- --nocapture 2>&1 | tee azusa.log
+          if grep -q 'skipping' azusa.log; then
+            echo '::error::an AzusaOS test skipped itself'
+            exit 1
+          fi
+
   wasm:
     name: wasm build guard
     runs-on: ubuntu-latest
@@ -327,6 +347,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       # `--all-features` is avoided (wasm/hvf/kvm don't build on a host doc run);
-      # `fstool`, `oci,fetch` and `images` cover the optional modules with public docs.
-      - name: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images
-        run: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images
+      # `fstool`, `oci,fetch`, `images` and `apkg` cover the optional modules with public docs.
+      - name: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg
+        run: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg
