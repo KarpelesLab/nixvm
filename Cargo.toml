@@ -147,6 +147,10 @@ pktkit = { version = "0.1.11", optional = true, default-features = false, featur
 # (which panics there); its `OsRng` there needs no `std`.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 purecrypto = { version = "0.10.6", default-features = false, features = ["std", "linux-getrandom"] }
+# The host OS layer: files, memory mappings, ioctl, clocks — raw system calls
+# on Linux and fullrust (no libc), libSystem on macOS. Not on wasm32, which has
+# no host OS to call.
+oscall = "0.1.6"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Only pulled in on wasm32, and only linked when the `wasm` feature is on

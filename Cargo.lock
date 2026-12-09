@@ -120,11 +120,18 @@ dependencies = [
  "compcol 0.7.9",
  "console_error_panic_hook",
  "fstool",
+ "oscall",
  "pktkit",
  "purecrypto",
  "rsurl",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "oscall"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2315c8bd86ffd3644f5ba670151c287352e693699fac2fc8d85a721269fa7559"
 
 [[package]]
 name = "pin-project-lite"
