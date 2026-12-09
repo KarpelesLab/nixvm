@@ -172,6 +172,11 @@ pub fn open_with(cache_dir: &Path, opts: &OpenOptions) -> Result<Azusa, apkg::Er
     cfg.channel.clone_from(&opts.channel);
     cfg.prefix.clone_from(&opts.prefix);
     let index = cache_dir.join(format!("{DATABASE}.{}.apkgdb", cfg.archos));
+    // apkg downloads an index straight into the cache, through a temp file
+    // of a fixed name: two processes (or threads) fetching at once would
+    // write it together and rename a mix of both into place. Only one at a
+    // time, then: the others wait, and find the index there.
+    let _lock = crate::fs::apkgfs::lock_cache(cache_dir)?;
     let had_index = index.is_file();
     let db = apkg::Db::open(cfg)?;
     if had_index

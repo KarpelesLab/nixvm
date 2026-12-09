@@ -275,12 +275,36 @@ fn to_io(e: &::apkg::Error) -> io::Error {
     }
 }
 
+/// Hold the cache directory `dir`'s lock (`dir/.lock`, made if missing)
+/// until the returned file is dropped: whoever downloads a package index
+/// into the cache takes it, since apkg writes an index through a temp file
+/// of a fixed name, which two writers at once would garble. An advisory
+/// `flock`, so it orders threads (each opens its own) as well as processes.
+pub(crate) fn lock_cache(dir: &std::path::Path) -> io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".lock"))?;
+    f.lock()?;
+    Ok(f)
+}
+
 #[derive(Debug)]
 struct DbSource(::apkg::Db);
 
 impl Source for DbSource {
     fn lookup(&self, name: &str) -> io::Result<Top> {
-        use ::apkg::{Db, Lookup};
+        use ::apkg::{ArchOs, Db, Lookup};
+        // A `.os.arch` suffix of a platform not opened yet downloads that
+        // platform's index: under the cache's lock.
+        let _lock = match ArchOs::split_suffix(name) {
+            Some((_, ao)) if !self.0.subs().contains(&ao) => {
+                Some(lock_cache(&self.0.config().path)?)
+            }
+            _ => None,
+        };
         Ok(match self.0.lookup(name).map_err(|e| to_io(&e))? {
             Lookup::LdsoCache => Top::Ldso(self.0.ldso_cache()),
             Lookup::PackageRoot(p) => {

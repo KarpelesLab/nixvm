@@ -2,8 +2,10 @@
 //!
 //! These need the AzusaOS package database: a cached copy (in
 //! `NIXVM_APKG_CACHE`, else `~/.nixvm/apkg`) or the network to fetch it
-//! (`https://data.apkg.net/`). Without either they print `skipping` and the
-//! reason, and pass. `NIXVM_AZUSA_TESTS=0` skips them outright.
+//! (`https://data.apkg.net/`). Without either — no index cached and the
+//! repository unreachable (DNS or connection failure) — they print
+//! `skipping` and the reason, and pass; any other failure to open the
+//! database fails them. `NIXVM_AZUSA_TESTS=0` skips them outright.
 
 #![cfg(feature = "apkg")]
 
@@ -18,6 +20,13 @@ fn cache_dir() -> PathBuf {
     std::env::var_os("NIXVM_APKG_CACHE").map_or_else(azusa::default_cache_dir, PathBuf::from)
 }
 
+/// Whether `e` says the repository can't be reached: a transport error
+/// (rsurl's `io error: …` — DNS, connect, timeout), not an HTTP status, a
+/// bad response or anything local. apkg hands network errors over as text.
+fn unreachable(e: &azusa::apkg::Error) -> bool {
+    matches!(e, azusa::apkg::Error::Http(m) if m.starts_with("io error: "))
+}
+
 /// The database, or `None` (having said why) when the tests can't run.
 fn open(test: &str) -> Option<Azusa> {
     if std::env::var_os("NIXVM_AZUSA_TESTS").is_some_and(|v| v == "0") {
@@ -27,7 +36,7 @@ fn open(test: &str) -> Option<Azusa> {
     azusa::apkg::set_quiet(true);
     match azusa::open(&cache_dir()) {
         Ok(az) => Some(az),
-        Err(e) => {
+        Err(e) if unreachable(&e) && !cached() => {
             eprintln!(
                 "{test}: skipping: the AzusaOS package database is neither cached in {} nor \
                  downloadable (offline?): {e}",
@@ -35,7 +44,18 @@ fn open(test: &str) -> Option<Azusa> {
             );
             None
         }
+        Err(e) => panic!(
+            "{test}: opening the AzusaOS package database in {}: {e}",
+            cache_dir().display()
+        ),
     }
+}
+
+/// Whether the cache holds an index (then opening needs no network).
+fn cached() -> bool {
+    cache_dir()
+        .join(format!("{}.{}.apkgdb", azusa::DATABASE, azusa::PLATFORM))
+        .is_file()
 }
 
 struct TempDir(PathBuf);
