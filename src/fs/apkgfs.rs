@@ -1,5 +1,5 @@
 //! `/pkg/main`: the AzusaOS package tree, served from the signed package
-//! database through the [`apkg`](::apkg) crate. Built with the `apkg` feature.
+//! database through the [`apkg`] crate. Built with the `apkg` feature.
 //!
 //! The layout is the one the apkg daemon's FUSE mount gives AzusaOS:
 //!
@@ -53,7 +53,7 @@ impl fmt::Debug for ApkgFs {
 }
 
 impl ApkgFs {
-    /// The package tree of `db` (an opened [`apkg::Db`](::apkg::Db), cheap to
+    /// The package tree of `db` (an opened [`apkg::Db`], cheap to
     /// clone: one per mount is fine).
     #[must_use]
     pub fn new(db: ::apkg::Db) -> Self {
