@@ -38,6 +38,7 @@ pub mod protect;
 pub mod sysfs;
 pub mod tar;
 pub mod tmpfs;
+pub mod wrap;
 
 #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
 pub use apkgfs::ApkgFs;
@@ -52,6 +53,7 @@ pub use passthrough::Passthrough;
 pub use procfs::{ProcFs, ProcSelf, ProcTask, Sandbox};
 pub use sysfs::SysFs;
 pub use tmpfs::TmpFs;
+pub use wrap::{ReadOnly, Shared};
 
 /// The kind of a filesystem node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
