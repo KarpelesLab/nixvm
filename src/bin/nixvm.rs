@@ -8,6 +8,7 @@
 //! nixvm run [--mem <bytes>] [--workdir <dir>] [--root <dir>] [--arch <arch>] -- <cmd> [args...]
 //! nixvm run --root <dir> --display 1024x768 [--display-png <path>] -- <gui app> [args...]
 //! nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>] [-- <args>...]
+//! nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>] [-- <cmd> [args...]]
 //! nixvm pull <name> [--arch <arch>]
 //! nixvm shell
 //! nixvm version
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
 fn cmd_run(args: &[String]) -> ExitCode {
     let mut builder = Sandbox::builder();
     let mut image = false;
+    let mut azusa = Azusa::default();
     let mut display_png: Option<String> = None;
     let mut i = 0;
     // Parse options until the `--` separator, then the rest is the command.
@@ -100,6 +102,28 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 image = true;
                 i += 2;
             }
+            Some("--azusa") => {
+                azusa.enabled = true;
+                i += 1;
+            }
+            Some("--azusa-root") => {
+                let Some(dir) = args.get(i + 1) else {
+                    eprintln!("nixvm: --azusa-root needs a directory");
+                    return ExitCode::FAILURE;
+                };
+                azusa.enabled = true;
+                azusa.root = Some(dir.into());
+                i += 2;
+            }
+            Some("--azusa-channel") => {
+                let Some(name) = args.get(i + 1) else {
+                    eprintln!("nixvm: --azusa-channel needs a channel (stable, latest, ...)");
+                    return ExitCode::FAILURE;
+                };
+                azusa.enabled = true;
+                azusa.channel = Some(name.clone());
+                i += 2;
+            }
             Some("--entrypoint") => {
                 let Some(prog) = args.get(i + 1) else {
                     eprintln!("nixvm: --entrypoint needs a program");
@@ -137,16 +161,30 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
-    // An image brings its own command; anything given replaces its Cmd.
-    if command.is_empty() && !image {
+    if azusa.enabled {
+        if image {
+            eprintln!("nixvm run: --azusa and --image are different roots; pick one");
+            return ExitCode::FAILURE;
+        }
+        builder = match azusa.configure(builder, command) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("nixvm: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+    } else if command.is_empty() && !image {
+        // An image brings its own command; anything given replaces its Cmd.
         eprintln!("nixvm run: no command given");
         return ExitCode::FAILURE;
+    } else {
+        builder = builder.command(command);
     }
 
     if display_png.is_some() && builder.clone().build().display().is_none() {
         builder = builder.display(1024, 768);
     }
-    let sandbox = builder.command(command).build();
+    let sandbox = builder.build();
     if let (Some(path), Some(display)) = (display_png, sandbox.display()) {
         snapshot_display(display, path);
     }
@@ -156,6 +194,53 @@ fn cmd_run(args: &[String]) -> ExitCode {
             eprintln!("nixvm: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `--azusa`: an AzusaOS root of signed apkg packages.
+#[derive(Default)]
+struct Azusa {
+    enabled: bool,
+    /// `--azusa-root`: keep the root in this host directory.
+    root: Option<std::path::PathBuf>,
+    channel: Option<String>,
+}
+
+impl Azusa {
+    /// Open the package database and set `builder` up to run `command` in
+    /// the root.
+    #[cfg(feature = "apkg")]
+    fn configure(
+        self,
+        builder: nixvm::sandbox::SandboxBuilder,
+        command: Vec<String>,
+    ) -> Result<nixvm::sandbox::SandboxBuilder, String> {
+        use nixvm::azusa;
+        // apkg logs every download and package it opens; that's for
+        // NIXVM_APKG_LOG=1.
+        azusa::apkg::set_quiet(std::env::var_os("NIXVM_APKG_LOG").is_none());
+        let mut opts = azusa::OpenOptions::default();
+        if let Some(c) = self.channel {
+            opts.channel = c;
+        }
+        let cache = azusa::default_cache_dir();
+        let az = azusa::open_with(&cache, &opts)
+            .map_err(|e| format!("the AzusaOS package database ({}): {e}", cache.display()))?;
+        let root = self
+            .root
+            .map_or(azusa::Root::Tmpfs, azusa::Root::Persistent);
+        az.sandbox(builder, &root, command)
+            .map_err(|e| format!("the AzusaOS root: {e}"))
+    }
+
+    #[cfg(not(feature = "apkg"))]
+    fn configure(
+        self,
+        _builder: nixvm::sandbox::SandboxBuilder,
+        _command: Vec<String>,
+    ) -> Result<nixvm::sandbox::SandboxBuilder, String> {
+        let _ = (self.root, self.channel);
+        Err("--azusa: this nixvm was built without the `apkg` feature".into())
     }
 }
 
@@ -257,6 +342,8 @@ fn print_usage() {
                    -- <cmd> [args...]\n    \
          nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>]\n              \
                    [--env KEY=VAL]... [-- <args>...]\n    \
+         nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>]\n              \
+                   [-- <cmd> [args...]]\n    \
          nixvm pull <name> [--arch <arch>]\n    \
          nixvm shell\n    \
          nixvm version\n\n\
@@ -268,6 +355,9 @@ fn print_usage() {
          root runs as x86_64 on any host); --arch aarch64|x86_64 pins it.\n\
          --image runs a Docker/OCI image (a registry name such as alpine:3.20, or a\n\
          `docker save` / OCI layout archive) as `docker run` would: arguments\n\
-         replace its Cmd. Set NIXVM_NET=host for network access."
+         replace its Cmd. Set NIXVM_NET=host for network access.\n\
+         --azusa runs an AzusaOS userland: signed packages at /pkg/main (cached in\n\
+         ~/.nixvm/apkg), a root set up by AzusaOS's makeroot.sh; --azusa-root DIR\n\
+         keeps that root in DIR."
     );
 }

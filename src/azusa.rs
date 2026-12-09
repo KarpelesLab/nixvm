@@ -1,0 +1,372 @@
+//! AzusaOS userlands: a root made from signed AzusaOS packages, booted fully
+//! virtualized. Built with the `apkg` feature (native only).
+//!
+//! Three pieces:
+//!
+//! 1. [`open`] opens the AzusaOS package database (`main`, x86-64 Linux)
+//!    through the [`apkg`] crate, kept in a cache directory
+//!    ([`default_cache_dir`]) so a second run fetches nothing: the signed
+//!    index, and each package's SquashFS image, downloaded block by block as
+//!    the guest reads it.
+//! 2. [`Azusa::pkg_fs`] is that database as a filesystem, mounted at
+//!    `/pkg/main` (see [`ApkgFs`]): `/pkg/main/dev-lang.python.core` resolves
+//!    to the newest Python, and so on.
+//! 3. A writable root next to it — a tmpfs, or a host directory that keeps
+//!    what the guest writes ([`Root`]) — initialized by AzusaOS's own
+//!    `azusa/makeroot.sh` (from the `azusa.symlinks.core` package), run
+//!    *inside the guest* by the busybox of `sys-apps.busybox.core` before the
+//!    command starts: `/bin`, `/lib64`, `/usr/…` become links into
+//!    `/pkg/main`, and `/etc` is populated from `azusa.baselayout.core`. A
+//!    root already initialized is left alone.
+//!
+//! [`Azusa::sandbox`] puts the three together on a [`SandboxBuilder`];
+//! [`Vm::boot_azusa`](crate::vm::Vm::boot_azusa) does the same for an
+//! interactive [`Vm`](crate::vm::Vm).
+//!
+//! ```no_run
+//! use nixvm::{Sandbox, azusa};
+//!
+//! let az = azusa::open(&azusa::default_cache_dir())?;
+//! let sandbox = az
+//!     .sandbox(
+//!         Sandbox::builder(),
+//!         &azusa::Root::Tmpfs,
+//!         vec!["sh".into(), "-c".into(), "python3 --version".into()],
+//!     )?
+//!     .build();
+//! std::process::exit(sandbox.run()?);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! The packages are x86-64 (`linux.amd64`), as `makeroot.sh` is.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub use ::apkg;
+
+use crate::fs::{ApkgFs, MountFs, Overlay, TmpFs};
+use crate::sandbox::SandboxBuilder;
+
+/// Where `/pkg/main` is mounted in the guest.
+pub const PKG_MAIN: &str = "/pkg/main";
+
+/// The busybox the root is initialized with (its `bin/` holds the applet
+/// links `makeroot.sh` runs).
+pub const BUSYBOX: &str = "/pkg/main/sys-apps.busybox.core.linux.amd64/bin/busybox";
+
+/// AzusaOS's root-initialization script.
+pub const MAKEROOT: &str = "/pkg/main/azusa.symlinks.core/azusa/makeroot.sh";
+
+/// The platform of the packages: what `makeroot.sh` links the root to.
+pub const PLATFORM: &str = "linux.amd64";
+
+/// The package database's name.
+pub const DATABASE: &str = "main";
+
+/// How old the local index may get before [`open`] asks for a newer one —
+/// the apkg daemon checks hourly too.
+pub const UPDATE_AFTER: Duration = Duration::from_secs(3600);
+
+/// The script PID 1 runs (`busybox sh -c`, the command following as `$@`):
+/// initialize the root unless it already is, then `exec` the command.
+///
+/// Sandbox setup writes a stand-in `/etc` (`passwd`, `group`, `hosts`,
+/// `os-release`) into an empty root before the guest starts; makeroot.sh
+/// copies only what is missing, so those are dropped first to let
+/// baselayout's in. `resolv.conf` (networking's) and `hostname` stay.
+///
+/// The command is then looked up in `PATH` here rather than by `exec`: this
+/// busybox prefers its own applets, so a bare `sh` or `ls` would be busybox's
+/// instead of the root's.
+const INIT_SCRIPT: &str = r#"P=$PATH
+BB=${0%/*}
+PATH=$BB
+if [ ! -x /usr/azusa/busybox ]; then
+	if grep -qx ID=nixvm /etc/os-release 2>/dev/null; then
+		rm -f /etc/passwd /etc/group /etc/hosts /etc/os-release
+	fi
+	sh "$MAKEROOT" / >/tmp/.makeroot.log 2>&1
+	if [ ! -x /usr/azusa/busybox ] || [ ! -f /etc/passwd ]; then
+		cat /tmp/.makeroot.log >&2
+		echo "nixvm: $MAKEROOT did not initialize the root" >&2
+		exit 1
+	fi
+	rm -f /tmp/.makeroot.log
+fi
+PATH=$P
+case $1 in
+*/*) exec "$@" ;;
+esac
+IFS=:
+for d in $PATH; do
+	if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then
+		unset IFS
+		c=$d/$1
+		shift
+		exec "$c" "$@"
+	fi
+done
+echo "nixvm: $1: not found in PATH=$PATH" >&2
+exit 127
+"#;
+
+/// The default package cache: `$NIXVM_CACHE/apkg`, else `~/.nixvm/apkg`
+/// (next to the image cache).
+#[must_use]
+pub fn default_cache_dir() -> PathBuf {
+    crate::env::var("NIXVM_CACHE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|h| h.join(".nixvm")))
+        .unwrap_or_else(|| PathBuf::from(".nixvm"))
+        .join("apkg")
+}
+
+/// How [`open_with`] opens the database.
+#[derive(Debug, Clone)]
+pub struct OpenOptions {
+    /// Release channel resolving partial names (`stable`, `latest`, …).
+    pub channel: String,
+    /// Ask the repository for a newer index when the local one is older
+    /// than this; `None` never does (offline use). A failed check is not an
+    /// error: the local index is used.
+    pub update_after: Option<Duration>,
+    /// Repository URL prefix, ending in `/`.
+    pub prefix: String,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            channel: apkg::db::DEFAULT_CHANNEL.to_string(),
+            update_after: Some(UPDATE_AFTER),
+            prefix: apkg::db::DEFAULT_PREFIX.to_string(),
+        }
+    }
+}
+
+/// The AzusaOS package database, opened. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct Azusa {
+    db: apkg::Db,
+}
+
+/// [`open_with`] with the default options.
+///
+/// # Errors
+/// As [`open_with`].
+pub fn open(cache_dir: &Path) -> Result<Azusa, apkg::Error> {
+    open_with(cache_dir, &OpenOptions::default())
+}
+
+/// Open the AzusaOS package database kept in `cache_dir`, downloading its
+/// signed index first if there's no local copy (and refreshing one older
+/// than [`OpenOptions::update_after`]).
+///
+/// # Errors
+/// No local index and it can't be downloaded or doesn't verify.
+pub fn open_with(cache_dir: &Path, opts: &OpenOptions) -> Result<Azusa, apkg::Error> {
+    let mut cfg = apkg::Config::new(DATABASE, cache_dir);
+    cfg.archos = apkg::ArchOs::parse(PLATFORM).expect("a valid platform");
+    cfg.channel.clone_from(&opts.channel);
+    cfg.prefix.clone_from(&opts.prefix);
+    let index = cache_dir.join(format!("{DATABASE}.{}.apkgdb", cfg.archos));
+    let had_index = index.is_file();
+    let db = apkg::Db::open(cfg)?;
+    if had_index
+        && let Some(max) = opts.update_after
+        && std::fs::metadata(&index)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > max))
+    {
+        // Offline is fine: the local index stays in use. Touch it either way
+        // so an unreachable repository isn't asked again on every run.
+        let _ = db.update();
+        if let Ok(f) = std::fs::File::options().append(true).open(&index) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    }
+    Ok(Azusa { db })
+}
+
+impl Azusa {
+    /// A handle on an already opened database.
+    #[must_use]
+    pub fn from_db(db: apkg::Db) -> Self {
+        Self { db }
+    }
+
+    /// The database.
+    #[must_use]
+    pub fn db(&self) -> &apkg::Db {
+        &self.db
+    }
+
+    /// `/pkg/main`: the package tree as a filesystem.
+    #[must_use]
+    pub fn pkg_fs(&self) -> ApkgFs {
+        ApkgFs::new(self.db.clone())
+    }
+
+    /// `builder` set up to run `command` (a shell, `/bin/sh`, if empty) in
+    /// an AzusaOS root: `root` at `/` (initialized on first use, see the
+    /// [module docs](self)) and [`Azusa::pkg_fs`] at [`PKG_MAIN`].
+    /// The command is looked up in the root's `PATH`.
+    ///
+    /// # Errors
+    /// A [`Root::Persistent`] directory that can't be made, or is in use by
+    /// another run (`EBUSY`).
+    pub fn sandbox(
+        &self,
+        builder: SandboxBuilder,
+        root: &Root,
+        command: Vec<String>,
+    ) -> std::io::Result<SandboxBuilder> {
+        let make_root = root.factory()?;
+        let az = self.clone();
+        Ok(builder
+            .mount("/", move || make_root())
+            .mount(PKG_MAIN, move || Box::new(az.pkg_fs()) as Box<dyn MountFs>)
+            .command(pid1(command)))
+    }
+}
+
+/// The guest root an AzusaOS userland runs in.
+#[derive(Debug, Clone, Default)]
+pub enum Root {
+    /// A fresh tmpfs each run: initialized every time, gone afterwards.
+    #[default]
+    Tmpfs,
+    /// A host directory holding what the guest writes (an
+    /// [`Overlay::persistent`] upper over an empty lower): initialized on the
+    /// first run, kept for the next.
+    Persistent(PathBuf),
+}
+
+type RootFactory = Arc<dyn Fn() -> Box<dyn MountFs> + Send + Sync>;
+
+impl Root {
+    /// Makes this root's filesystem, once per run. A persistent root is
+    /// opened now, so that a bad directory is reported here; a later run
+    /// opens it again.
+    fn factory(&self) -> std::io::Result<RootFactory> {
+        Ok(match self {
+            Self::Tmpfs => Arc::new(|| with_mount_points(Box::new(TmpFs::new()))),
+            Self::Persistent(dir) => {
+                let first = Mutex::new(Some(with_mount_points(Self::open_persistent(dir)?)));
+                let dir = dir.clone();
+                Arc::new(move || {
+                    if let Some(fs) = first.lock().unwrap().take() {
+                        return fs;
+                    }
+                    // Still held by an earlier run that hasn't ended: what
+                    // this one writes is then lost, not mixed in.
+                    with_mount_points(
+                        Self::open_persistent(&dir)
+                            .unwrap_or_else(|_| Box::new(TmpFs::new()) as Box<dyn MountFs>),
+                    )
+                })
+            }
+        })
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    fn open_persistent(dir: &Path) -> std::io::Result<Box<dyn MountFs>> {
+        Ok(Box::new(Overlay::persistent(Box::new(TmpFs::new()), dir)?))
+    }
+
+    #[cfg(not(any(unix, nixvm_linux)))]
+    fn open_persistent(_dir: &Path) -> std::io::Result<Box<dyn MountFs>> {
+        let _ = Overlay::new;
+        Err(std::io::Error::other("a persistent root needs a unix host"))
+    }
+
+    /// The root's filesystem: a new tmpfs, or the persistent directory
+    /// opened.
+    ///
+    /// # Errors
+    /// As [`Azusa::sandbox`].
+    pub fn open(&self) -> std::io::Result<Box<dyn MountFs>> {
+        match self {
+            Self::Tmpfs => Ok(with_mount_points(Box::new(TmpFs::new()))),
+            Self::Persistent(dir) => Ok(with_mount_points(Self::open_persistent(dir)?)),
+        }
+    }
+}
+
+/// `fs` with the directories the synthetic filesystems are mounted on, so
+/// that `ls /` shows them as in any Linux root (`makeroot.sh` skips what
+/// already looks like a directory: a mount point).
+fn with_mount_points(mut fs: Box<dyn MountFs>) -> Box<dyn MountFs> {
+    for dir in ["dev", "proc", "sys", "tmp", "pkg", "pkg/main"] {
+        if fs.stat(dir).is_none() {
+            let _ = fs.mkdir(dir, 0o755);
+        }
+    }
+    if fs.stat("tmp").is_some() {
+        let _ = fs.set_mode("tmp", 0o1777);
+    }
+    fs
+}
+
+/// PID 1's argv for running `command` (`/bin/sh` if empty) in an AzusaOS
+/// root: busybox initializing the root if it isn't yet, then `exec`ing the
+/// command. Mount [`Azusa::pkg_fs`] at [`PKG_MAIN`] for it.
+#[must_use]
+pub fn pid1(command: Vec<String>) -> Vec<String> {
+    let command = if command.is_empty() {
+        vec!["/bin/sh".to_string()]
+    } else {
+        command
+    };
+    let script = INIT_SCRIPT.replace("$MAKEROOT", MAKEROOT);
+    let mut argv = vec![BUSYBOX.to_string(), "sh".into(), "-c".into(), script];
+    // `$0`: busybox's directory, its applets, comes from it.
+    argv.push(format!(
+        "{}/sh",
+        BUSYBOX.rsplit_once('/').map_or("", |p| p.0)
+    ));
+    argv.extend(command);
+    argv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pid1_runs_the_init_script_then_the_command() {
+        let argv = pid1(vec!["sh".into(), "-c".into(), "echo hi".into()]);
+        assert_eq!(argv[0], BUSYBOX);
+        assert_eq!(&argv[1..3], ["sh", "-c"]);
+        assert!(argv[3].contains(MAKEROOT));
+        assert!(argv[3].contains("exec \"$c\" \"$@\""));
+        assert_eq!(
+            argv[4],
+            "/pkg/main/sys-apps.busybox.core.linux.amd64/bin/sh"
+        );
+        assert_eq!(&argv[5..], ["sh", "-c", "echo hi"]);
+        assert_eq!(pid1(Vec::new())[5..], ["/bin/sh"]);
+    }
+
+    #[test]
+    fn root_factories_make_writable_roots() {
+        let mut fs = (Root::Tmpfs.factory().unwrap())();
+        assert!(!fs.read_only());
+        fs.mkdir("etc", 0o755).unwrap();
+        assert!(fs.stat("etc").is_some());
+        for dir in ["dev", "proc", "sys", "tmp", "pkg/main"] {
+            assert_eq!(
+                fs.stat(dir).unwrap().kind,
+                crate::fs::NodeKind::Dir,
+                "{dir}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_cache_is_under_apkg() {
+        assert!(default_cache_dir().ends_with("apkg"));
+    }
+}

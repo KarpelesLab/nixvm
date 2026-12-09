@@ -133,6 +133,32 @@ impl Vm {
         Self::finish(mounts, Start::shell(argv), mem_bytes, None)
     }
 
+    /// Boot `argv` (`/bin/sh` if empty, looked up in the root's `PATH`) in an
+    /// AzusaOS root: `root` at `/` — e.g. [`azusa::Root::open`]'s — with the
+    /// package tree of `azusa` at `/pkg/main`, the root initialized by
+    /// AzusaOS's `makeroot.sh` first unless it already is (see
+    /// [`crate::azusa`]). Otherwise as [`Vm::boot`].
+    ///
+    /// [`azusa::Root::open`]: crate::azusa::Root::open
+    ///
+    /// # Errors
+    /// As [`Vm::boot`].
+    #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
+    pub fn boot_azusa(
+        azusa: &crate::azusa::Azusa,
+        root: Box<dyn crate::fs::MountFs>,
+        argv: Vec<String>,
+        mem_bytes: u64,
+    ) -> Result<Self, String> {
+        let mut mounts = MountTable::new();
+        mounts.mount("/", root);
+        let _ = mounts.mkdir("/pkg", 0o755);
+        let _ = mounts.mkdir(crate::azusa::PKG_MAIN, 0o755);
+        mounts.mount(crate::azusa::PKG_MAIN, Box::new(azusa.pkg_fs()));
+        let start = Start::shell(crate::azusa::pid1(argv));
+        Self::finish(mounts, start, mem_bytes, None)
+    }
+
     /// Boot from a `.tar` root image mounted as a **read-only squashfs lower**
     /// under a writable tmpfs upper (copy-on-write) — the real overlay layout.
     /// The tar is repacked into an in-memory squashfs via `fstool`, so the guest

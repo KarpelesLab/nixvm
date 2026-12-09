@@ -15,6 +15,7 @@
 //! * [`kernel`] — the arch-agnostic syscall engine + process state.
 //! * [`image`]  — guest root-image resolve/download/cache.
 //! * `oci`      — Docker/OCI images: pull, flatten, run (`oci` feature).
+//! * `azusa`    — AzusaOS roots from signed apkg packages (`apkg` feature).
 //! * [`sandbox`]— the public [`Sandbox`] builder that wires it all together.
 //!
 //! `unsafe` is confined to the hardware backends (`vcpu::hvf`, `vcpu::kvm`)
@@ -34,6 +35,8 @@
 //! ```
 
 pub mod abi;
+#[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
+pub mod azusa;
 pub mod clock;
 pub mod display;
 pub mod entropy;
