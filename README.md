@@ -205,6 +205,53 @@ The upper directory holds changed files at their paths, and deletions as
 Run as a host user who isn't root, the upper can't take a guest's `chown` to
 root: `apk add` installs everything but reports those as errors (and exits 1).
 
+## AzusaOS userlands
+
+With the `apkg` feature, nixvm runs [AzusaOS](https://github.com/AzusaOS)
+fully virtualized, from its signed packages — no FUSE, no host mounts:
+
+```console
+$ cargo build --release --features apkg
+$ nixvm run --azusa -- sh -c '/pkg/main/dev-lang.python.core/bin/python3 --version; ls --version | head -1'
+Python 3.12.8
+ls (GNU coreutils) 9.3
+```
+
+`/pkg/main` is the package tree the apkg daemon gives AzusaOS, served inside
+nixvm through the [`apkg`](https://crates.io/crates/apkg) crate: a full
+package name (`sys-libs.glibc.libs.2.41.linux.amd64`) is the package's
+directory, a shorter one (`sys-libs.glibc.libs`, `….2.38`) a symlink to the
+version it resolves to (the newest, or the `stable` channel's pin;
+`--azusa-channel latest` ignores pins). The signed index and each package's
+SquashFS image — downloaded block by block as the guest reads it, every block
+checked against the package's signed hashes — are cached in `~/.nixvm/apkg`
+(`$NIXVM_CACHE/apkg`), so a second run fetches nothing and works offline; the
+index is refreshed when it's over an hour old.
+
+The root is a tmpfs (or, with `--azusa-root DIR`, a host directory that keeps
+what the guest writes), initialized by AzusaOS's own
+`azusa.symlinks.core/azusa/makeroot.sh`, which PID 1 — the busybox of
+`sys-apps.busybox.core` — runs inside the guest before the command: `/bin`,
+`/lib64`, `/usr/…` link into `/pkg/main`, `/etc` comes from
+`azusa.baselayout.core`. A persistent root is initialized once. The command
+then runs from the root's `PATH` (`sh` is AzusaOS's bash). Set
+`NIXVM_APKG_LOG=1` to see apkg's downloads.
+
+From Rust, `azusa::open` opens the database and `Azusa::sandbox` sets a
+`SandboxBuilder` up (`Vm::boot_azusa` for an interactive guest):
+
+```rust
+use nixvm::{Sandbox, azusa};
+let az = azusa::open(&azusa::default_cache_dir())?;
+let code = az
+    .sandbox(Sandbox::builder(), &azusa::Root::Tmpfs, vec!["python3".into(), "--version".into()])?
+    .build()
+    .run()?;
+```
+
+Packages are x86-64 (`linux.amd64`), as `makeroot.sh` is; they run on KVM, or
+on the interpreter elsewhere.
+
 ## Run Docker images
 
 Docker without dockerd: nixvm pulls an image (or reads a `docker save` /
