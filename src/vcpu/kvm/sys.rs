@@ -1,278 +1,139 @@
 //! Hand-rolled KVM FFI: the ioctls, structs, and constants `vcpu::kvm` needs.
 //!
-//! Mirrors `vcpu::hvf::sys` in spirit — no third-party crate, just the small
-//! slice of `<linux/kvm.h>` this backend actually uses, declared by hand. Every
+//! Mirrors `vcpu::hvf::sys` in spirit — no KVM crate, just the small slice of
+//! `<linux/kvm.h>` this backend actually uses, declared by hand. Every
 //! constant and struct size below was verified against the system headers
 //! (`ioctl` request numbers encode the struct size, so a wrong layout fails
 //! loudly with `EINVAL`/`EFAULT` rather than corrupting memory).
 //!
-//! The calls themselves (`open`, `ioctl`, `mmap`, the preemption timer's POSIX
-//! timer and signal handler) are raw system calls ([`crate::linux_raw`]) — no
-//! libc, so the backend also builds for a libc-free Linux target (fullrust).
-//! They keep libc's shapes and conventions: `-1` on failure, with the error
-//! read back by [`last_error`] (a raw call doesn't set libc's `errno`, so
-//! `io::Error::last_os_error()` must not be used after one). The callers own
-//! the `unsafe` (with SAFETY notes) since correctness depends on call-site
-//! invariants (live fds, valid pointers, struct layouts matching the running
-//! kernel's ABI).
+//! The host calls go through [`oscall`] — raw system calls, no libc, so the
+//! backend also builds for a libc-free Linux target (fullrust): opening
+//! `/dev/kvm` ([`open_kvm`]), the ioctls ([`ioctl`]) and the vcpu's shared
+//! `kvm_run` page ([`map_run`]/[`unmap`]), each returning the OS error as an
+//! [`io::Result`]. The preemption timer's POSIX timer and its signal handler
+//! have no oscall equivalent (`timer_create` with `SIGEV_THREAD_ID`, and a
+//! non-`SA_RESTART` handler that does nothing), so those stay raw system calls
+//! ([`crate::linux_raw`]). The callers own the `unsafe` (with SAFETY notes)
+//! where correctness depends on call-site invariants (live fds, valid
+//! pointers, struct layouts matching the running kernel's ABI).
 
 #![allow(non_camel_case_types)]
 #![allow(dead_code)]
 
-use std::cell::Cell;
-use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
+use std::ffi::{c_int, c_ulong, c_void};
 use std::io;
+use std::time::Duration;
+
+use oscall::mem::{self, Protection, Sharing};
+use oscall::{AsHandle, OwnedHandle};
 
 use crate::linux_raw as raw;
 
-thread_local! {
-    /// The error of this thread's last failed call below (libc's `errno`).
-    static ERRNO: Cell<i32> = const { Cell::new(0) };
-}
-
-/// The error of this thread's last failed call in this module.
-pub fn last_error() -> io::Error {
-    io::Error::from_raw_os_error(ERRNO.with(Cell::get))
-}
-
-/// A raw result in libc's convention: the value, or `-1` with the error saved.
-fn libc_ret<T: TryFrom<usize>>(r: io::Result<usize>, fail: T) -> T {
-    match r {
-        Ok(v) => T::try_from(v).unwrap_or(fail),
-        Err(e) => {
-            ERRNO.with(|c| c.set(e.raw_os_error().unwrap_or(5))); // EIO
-            fail
-        }
-    }
-}
-
-/// `open(path, flags)` (no `O_CREAT`, so no mode).
-///
-/// # Safety
-/// `path` must be NUL-terminated.
-pub unsafe fn open(path: *const c_char, flags: c_int) -> c_int {
-    // SAFETY: the caller vouches for `path`.
-    let path = unsafe { CStr::from_ptr(path) };
-    let r = raw::openat(raw::AT_FDCWD, path, flags, 0).map(|fd| {
-        use std::os::fd::IntoRawFd;
-        fd.into_raw_fd() as usize
-    });
-    libc_ret(r, -1)
-}
-
-/// # Safety
-/// `fd` must be a descriptor nothing else owns or still uses.
-pub unsafe fn close(fd: c_int) -> c_int {
-    libc_ret(raw::close(fd).map(|()| 0), -1)
+/// Open `/dev/kvm` for reading and writing (close-on-exec).
+pub fn open_kvm() -> io::Result<OwnedHandle> {
+    let opts = oscall::fs::OpenOptions::new().read(true).write(true);
+    Ok(oscall::fs::open("/dev/kvm", &opts)?)
 }
 
 /// An `ioctl` argument: an integer, or a pointer to the request's struct.
 pub trait IoctlArg {
-    fn word(self) -> usize;
+    fn arg(self) -> *mut c_void;
 }
 macro_rules! ioctl_int {
     ($($t:ty),*) => {$(
         impl IoctlArg for $t {
-            fn word(self) -> usize {
-                self as usize
+            fn arg(self) -> *mut c_void {
+                std::ptr::without_provenance_mut(self as usize)
             }
         }
     )*};
 }
 ioctl_int!(i32, u32, u64, usize);
 impl<T> IoctlArg for *const T {
-    fn word(self) -> usize {
-        self as usize
+    fn arg(self) -> *mut c_void {
+        self.cast_mut().cast()
     }
 }
 impl<T> IoctlArg for *mut T {
-    fn word(self) -> usize {
-        self as usize
+    fn arg(self) -> *mut c_void {
+        self.cast()
     }
 }
 
-/// `ioctl(fd, request, arg)`.
+/// `ioctl(fd, request, arg)`: what the driver returns (zero for most
+/// requests), or its error.
 ///
 /// # Safety
 /// `arg` must be what `request` expects: for a pointer, live memory of the
 /// struct the request reads or writes.
-pub unsafe fn ioctl(fd: c_int, request: c_ulong, arg: impl IoctlArg) -> c_int {
-    // SAFETY: forwarded from the caller. Results that don't fit an int (none of
-    // the KVM ioctls return one) read as failure.
-    libc_ret(unsafe { raw::ioctl(fd, request, arg.word()) }, -1)
+pub unsafe fn ioctl(fd: impl AsHandle, request: c_ulong, arg: impl IoctlArg) -> io::Result<c_int> {
+    // SAFETY: forwarded from the caller.
+    Ok(unsafe { oscall::io::unix::ioctl(fd, request, arg.arg()) }?)
+}
+
+/// Map the `len`-byte shared `kvm_run` page of the vcpu `fd` (read-write,
+/// `MAP_SHARED`, offset 0). Released with [`unmap`].
+pub fn map_run(fd: &OwnedHandle, len: usize) -> io::Result<*mut kvm_run> {
+    let p = mem::map_file(fd, 0, len, Protection::READ_WRITE, Sharing::Shared)?;
+    Ok(p.cast())
 }
 
 /// # Safety
-/// As `mmap(2)`.
-pub unsafe fn mmap(
-    addr: *mut c_void,
-    len: usize,
-    prot: c_int,
-    flags: c_int,
-    fd: c_int,
-    offset: i64,
-) -> *mut c_void {
+/// `[addr, addr+len)` must be a whole mapping made by [`map_run`] that nothing
+/// still uses.
+pub unsafe fn unmap(addr: *mut kvm_run, len: usize) -> io::Result<()> {
     // SAFETY: forwarded from the caller.
-    let r = unsafe { raw::mmap(addr as usize, len, prot, flags, fd, offset) };
-    libc_ret(r, MAP_FAILED as usize) as *mut c_void
-}
-
-/// # Safety
-/// `[addr, addr+len)` must be a mapping nothing still uses.
-pub unsafe fn munmap(addr: *mut c_void, len: usize) -> c_int {
-    // SAFETY: forwarded from the caller.
-    libc_ret(unsafe { raw::munmap(addr as usize, len) }.map(|()| 0), -1)
+    Ok(unsafe { mem::unmap(addr.cast(), len) }?)
 }
 
 /// The calling thread's id.
-///
-/// # Safety
-/// None; `unsafe` only to keep the libc shape.
-pub unsafe fn gettid() -> c_int {
-    raw::gettid()
+pub fn gettid() -> c_int {
+    oscall::thread::id() as c_int
 }
 
 // Per-thread wall-clock preemption (see `vcpu::preempt`): a POSIX timer whose
-// expiry signal breaks the running thread out of `KVM_RUN` with EINTR.
+// expiry signal breaks the running thread out of `KVM_RUN` with EINTR. oscall
+// has neither the timer nor a plain handler (its signal handlers only record
+// the signal and restart nothing on purpose), so these are raw system calls.
 
-/// Install `act`'s handler for `signum`, as libc's `sigaction` does (with the
-/// signal-return trampoline set up). Only what the preemption handler uses is
-/// honoured: the handler and flags, an empty mask; `oldact` must be null.
-///
-/// # Safety
-/// `act` must point at a valid `sigaction` whose handler is an
-/// `extern "C" fn(c_int)`.
-pub unsafe fn sigaction(signum: c_int, act: *const sigaction, oldact: *mut sigaction) -> c_int {
-    debug_assert!(
-        oldact.is_null(),
-        "sigaction: the old action is not reported"
-    );
-    // SAFETY: the caller vouches for `act`.
-    let act = unsafe { &*act };
-    // SAFETY: the caller vouches that the handler is an `extern "C" fn(c_int)`.
-    let handler: extern "C" fn(c_int) = unsafe { std::mem::transmute(act.sa_handler) };
-    let r = raw::set_signal_handler(signum, handler, u64::from(act.sa_flags as u32));
-    libc_ret(r.map(|()| 0), -1)
+/// Install `handler` for `signum` with no flags — in particular no
+/// `SA_RESTART`, so the signal's delivery interrupts `KVM_RUN` (EINTR) instead
+/// of restarting it — and an empty mask, as libc's `sigaction` does (with the
+/// signal-return trampoline set up).
+pub fn set_signal_handler(signum: c_int, handler: extern "C" fn(c_int)) -> io::Result<()> {
+    raw::set_signal_handler(signum, handler, 0)
 }
 
-/// `timer_create` for a `SIGEV_THREAD_ID` timer (the only kind used here);
-/// the kernel's timer id is stored in `*timerid` as glibc does.
-///
-/// # Safety
-/// `sevp` and `timerid` must be valid; `sevp` must ask for `SIGEV_THREAD_ID`.
-pub unsafe fn timer_create(clockid: c_int, sevp: *mut sigevent, timerid: *mut timer_t) -> c_int {
-    // SAFETY: the caller vouches for both pointers.
-    let ev = unsafe { &*sevp };
-    debug_assert_eq!(ev.sigev_notify, SIGEV_THREAD_ID);
-    match raw::timer_create_thread(clockid, ev.sigev_signo, ev.sigev_notify_thread_id) {
-        Ok(id) => {
-            // SAFETY: as above.
-            unsafe { *timerid = id as isize as timer_t };
-            0
-        }
-        Err(e) => libc_ret(Err(e), -1),
-    }
+/// A kernel POSIX timer id, from [`timer_create_thread`].
+pub type TimerId = c_int;
+
+/// A `CLOCK_MONOTONIC` POSIX timer (steady, unaffected by wall-clock
+/// adjustments) whose expiry raises `signo` at thread `tid`
+/// (`SIGEV_THREAD_ID`), not the process — so it lands on whichever host thread
+/// is blocked in `KVM_RUN`.
+pub fn timer_create_thread(signo: c_int, tid: c_int) -> io::Result<TimerId> {
+    raw::timer_create_thread(CLOCK_MONOTONIC, signo, tid)
+}
+
+/// Arm `id` to expire once after `value`, or disarm it with `None` (a zero
+/// expiry). A zero `value` would disarm too, so a sub-nanosecond one still
+/// asks for one nanosecond.
+pub fn timer_settime(id: TimerId, value: Option<Duration>) -> io::Result<()> {
+    let value = value.map_or(raw::Timespec::default(), |d| raw::Timespec {
+        tv_sec: d.as_secs() as i64,
+        tv_nsec: i64::from(d.subsec_nanos().max(1)),
+    });
+    raw::timer_settime(id, raw::Timespec::default(), value)
 }
 
 /// # Safety
-/// `timerid` must come from [`timer_create`]; `new_value` must be valid;
-/// `old_value` must be null.
-pub unsafe fn timer_settime(
-    timerid: timer_t,
-    flags: c_int,
-    new_value: *const itimerspec,
-    old_value: *mut itimerspec,
-) -> c_int {
-    debug_assert!(flags == 0 && old_value.is_null());
-    // SAFETY: the caller vouches for `new_value`.
-    let v = unsafe { &*new_value };
-    let ts = |t: timespec| raw::Timespec {
-        tv_sec: t.tv_sec,
-        tv_nsec: t.tv_nsec,
-    };
-    let r = raw::timer_settime(timerid as isize as c_int, ts(v.it_interval), ts(v.it_value));
-    libc_ret(r.map(|()| 0), -1)
+/// `id` must come from [`timer_create_thread`] and not be used after.
+pub unsafe fn timer_delete(id: TimerId) -> io::Result<()> {
+    raw::timer_delete(id)
 }
 
-/// # Safety
-/// `timerid` must come from [`timer_create`] and not be used after.
-pub unsafe fn timer_delete(timerid: timer_t) -> c_int {
-    libc_ret(raw::timer_delete(timerid as isize as c_int).map(|()| 0), -1)
-}
-
-/// Opaque POSIX timer handle (`timer_t`), written by [`timer_create`].
-pub type timer_t = *mut c_void;
-
-/// `CLOCK_MONOTONIC` — the timer counts against a steady clock, unaffected by
-/// wall-clock adjustments.
+/// `CLOCK_MONOTONIC`.
 pub const CLOCK_MONOTONIC: c_int = 1;
-/// `sigev_notify = SIGEV_THREAD_ID`: deliver the timer signal to one specific
-/// thread (`sigev_notify_thread_id`), not the process — so it lands on whichever
-/// host thread is blocked in `KVM_RUN`.
-pub const SIGEV_THREAD_ID: c_int = 4;
-
-/// `struct sigevent` as the kernel/glibc lay it out (64 bytes). Only the fields
-/// the preemption timer needs are named; the trailing union bytes (unused here)
-/// are padding. `sigev_notify_thread_id` is the first member of the `_sigev_un`
-/// union, so it overlaps the layout at the right offset.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct sigevent {
-    pub sigev_value: usize,
-    pub sigev_signo: c_int,
-    pub sigev_notify: c_int,
-    pub sigev_notify_thread_id: c_int,
-    pub _pad: [c_int; 11],
-}
-
-impl Default for sigevent {
-    fn default() -> Self {
-        // SAFETY: `sigevent` is a plain-old-data struct of integers/pointers;
-        // an all-zero bit pattern is a valid, inert value (SIGEV_SIGNAL, no
-        // signal, no tid) that the caller then fills in.
-        unsafe { std::mem::zeroed() }
-    }
-}
-
-/// `struct timespec` (16 bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct timespec {
-    pub tv_sec: i64,
-    pub tv_nsec: i64,
-}
-
-/// `struct itimerspec` (`timer_settime`): a one-shot when `it_interval` is zero.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct itimerspec {
-    pub it_interval: timespec,
-    pub it_value: timespec,
-}
-
-/// `struct sigaction` in glibc's userspace layout (handler, mask, flags,
-/// restorer), as [`sigaction()`] takes it. It installs its own SA_RESTORER
-/// trampoline regardless of `sa_restorer`; the fields we set are the no-op
-/// handler and empty mask, with `sa_flags` deliberately lacking `SA_RESTART` so
-/// the delivered signal interrupts `KVM_RUN` (EINTR) instead of restarting it.
-// The `sa_` prefix on every field mirrors the C struct verbatim (as the rest of
-// this module does), so keep it rather than renaming for `struct_field_names`.
-#[allow(clippy::struct_field_names)]
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct sigaction {
-    pub sa_handler: usize,
-    pub sa_mask: [u64; 16],
-    pub sa_flags: c_int,
-    pub sa_restorer: usize,
-}
-
-pub const O_RDWR: c_int = 2;
-pub const O_CLOEXEC: c_int = 0o2000000;
-pub const PROT_READ: c_int = 1;
-pub const PROT_WRITE: c_int = 2;
-pub const MAP_SHARED: c_int = 1;
-pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 
 /// The KVM API version this backend understands (`KVM_GET_API_VERSION` must
 /// return it; it has been 12 since Linux 2.6.22 and is documented stable).

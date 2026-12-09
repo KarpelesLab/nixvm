@@ -36,6 +36,7 @@ use crate::vcpu::mem::PAGE_SIZE;
 use crate::vcpu::phys::PhysMem;
 use crate::vcpu::{Exit, GuestMemory, Vcpu, VcpuError};
 use std::cell::RefCell;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -116,19 +117,9 @@ mod preempt {
     fn install_handler() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            let act = sys::sigaction {
-                sa_handler: on_preempt as *const () as usize,
-                sa_mask: [0; 16],
-                // No SA_RESTART: the delivery must break KVM_RUN out with EINTR.
-                sa_flags: 0,
-                sa_restorer: 0,
-            };
-            // SAFETY: `act` is a valid, fully-initialized sigaction; we install
-            // our own no-op handler for a signal nothing else uses. The
-            // wrapper supplies the SA_RESTORER trampoline.
-            unsafe {
-                sys::sigaction(PREEMPT_SIG, std::ptr::from_ref(&act), std::ptr::null_mut());
-            }
+            // Our own no-op handler for a signal nothing else uses, with no
+            // SA_RESTART: the delivery must break KVM_RUN out with EINTR.
+            let _ = sys::set_signal_handler(PREEMPT_SIG, on_preempt);
         });
     }
 
@@ -136,63 +127,34 @@ mod preempt {
         /// This thread's one-shot preemption timer, created on first use and
         /// targeting this thread's tid. `None` until created (or if creation
         /// failed — then preemption silently degrades to the syscall-count cap).
-        static TIMER: Cell<Option<sys::timer_t>> = const { Cell::new(None) };
+        static TIMER: Cell<Option<sys::TimerId>> = const { Cell::new(None) };
     }
 
     /// This thread's timer id, creating it (and installing the handler) on first
     /// use. The timer notifies via `SIGEV_THREAD_ID` at *this* thread, so the
     /// signal always lands on whoever is inside `KVM_RUN`.
-    fn thread_timer() -> Option<sys::timer_t> {
+    fn thread_timer() -> Option<sys::TimerId> {
         install_handler();
         TIMER.with(|slot| {
             if let Some(id) = slot.get() {
                 return Some(id);
             }
-            // SAFETY: `gettid` takes no arguments and only reads the caller's tid.
-            let tid = unsafe { sys::gettid() };
-            let mut ev = sys::sigevent {
-                sigev_signo: PREEMPT_SIG,
-                sigev_notify: sys::SIGEV_THREAD_ID,
-                sigev_notify_thread_id: tid,
-                ..sys::sigevent::default()
-            };
-            let mut id: sys::timer_t = std::ptr::null_mut();
-            // SAFETY: valid out-pointers; creates a per-thread CLOCK_MONOTONIC
-            // timer bound to this thread via SIGEV_THREAD_ID.
-            let ret = unsafe {
-                sys::timer_create(
-                    sys::CLOCK_MONOTONIC,
-                    std::ptr::from_mut(&mut ev),
-                    std::ptr::from_mut(&mut id),
-                )
-            };
-            if ret != 0 {
-                return None;
-            }
+            // A per-thread CLOCK_MONOTONIC timer bound to this thread.
+            let id = sys::timer_create_thread(PREEMPT_SIG, sys::gettid()).ok()?;
             slot.set(Some(id));
             Some(id)
         })
     }
 
-    /// Arm this thread's timer to fire once after `d` (a zero `it_interval`
-    /// makes it one-shot). Call immediately before `KVM_RUN`.
+    /// Arm this thread's timer to fire once after `d`. Call immediately before
+    /// `KVM_RUN`.
     pub fn arm(d: Duration) {
         let Some(id) = thread_timer() else {
             return;
         };
-        let spec = sys::itimerspec {
-            it_interval: sys::timespec::default(),
-            it_value: sys::timespec {
-                // A zero it_value would *disarm* the timer, so a sub-nanosecond
-                // quantum still asks for at least one nanosecond.
-                tv_sec: d.as_secs() as i64,
-                tv_nsec: i64::from(d.subsec_nanos().max(1)),
-            },
-        };
-        // SAFETY: valid timer id and itimerspec; one-shot relative arming.
-        unsafe {
-            sys::timer_settime(id, 0, std::ptr::from_ref(&spec), std::ptr::null_mut());
-        }
+        // One-shot relative arming; a sub-nanosecond quantum still asks for at
+        // least one nanosecond (a zero expiry would disarm).
+        let _ = sys::timer_settime(id, Some(d));
     }
 
     /// Disarm this thread's timer (zero `it_value`). Call immediately after
@@ -207,11 +169,7 @@ mod preempt {
     pub fn disarm() {
         TIMER.with(|slot| {
             if let Some(id) = slot.get() {
-                let spec = sys::itimerspec::default();
-                // SAFETY: valid timer id; a zero it_value disarms the timer.
-                unsafe {
-                    sys::timer_settime(id, 0, std::ptr::from_ref(&spec), std::ptr::null_mut());
-                }
+                let _ = sys::timer_settime(id, None);
             }
         });
     }
@@ -256,7 +214,8 @@ const EFER_LONG: u64 = 0xD01;
 #[allow(clippy::struct_excessive_bools)] // independent per-vcpu flags
 pub struct KvmVcpu {
     vm: Arc<Vm>,
-    fd: super::vm::Fd,
+    /// Handed to the VM's idle list on drop, never closed here.
+    fd: ManuallyDrop<super::vm::Fd>,
     /// Kernel-shared run page, mapped for the fd's lifetime.
     run: *mut sys::kvm_run,
     regs: sys::kvm_regs,
@@ -390,7 +349,7 @@ impl KvmVcpu {
             // SAFETY: `fd` is a live vcpu fd; the cpuid2 struct is valid for the
             // call and the kernel only reads it.
             let ret =
-                unsafe { sys::ioctl(fd.0, sys::KVM_SET_CPUID2, std::ptr::from_ref(vm.cpuid())) };
+                unsafe { sys::ioctl(&fd, sys::KVM_SET_CPUID2, std::ptr::from_ref(vm.cpuid())) };
             check(ret, "KVM_SET_CPUID2")?;
         }
 
@@ -418,7 +377,7 @@ impl KvmVcpu {
             };
         }
         // SAFETY: `msrs` is a valid struct whose `nmsrs` bounds the entries.
-        let ret = unsafe { sys::ioctl(fd.0, sys::KVM_SET_MSRS, std::ptr::from_ref(&msrs)) };
+        let ret = unsafe { sys::ioctl(&fd, sys::KVM_SET_MSRS, std::ptr::from_ref(&msrs)) };
         // KVM_SET_MSRS returns the number of MSRs set; a short count is a failure.
         if check(ret, "KVM_SET_MSRS")? != entries.len() as i32 {
             return Err(VcpuError::Backend(
@@ -435,14 +394,14 @@ impl KvmVcpu {
                 ..sys::kvm_debugregs::default()
             };
             // SAFETY: valid struct pointer; the fd is live.
-            unsafe { sys::ioctl(fd.0, sys::KVM_SET_DEBUGREGS, std::ptr::from_ref(&d)) };
+            let _ = unsafe { sys::ioctl(&fd, sys::KVM_SET_DEBUGREGS, std::ptr::from_ref(&d)) };
         }
 
         // Start from the vcpu's current sregs (sane reset values for the
         // fields we keep, e.g. apic_base) and switch it into flat long mode.
         let mut sregs = sys::kvm_sregs::default();
         // SAFETY: valid out-pointer; the fd is live.
-        let ret = unsafe { sys::ioctl(fd.0, sys::KVM_GET_SREGS, std::ptr::from_mut(&mut sregs)) };
+        let ret = unsafe { sys::ioctl(&fd, sys::KVM_GET_SREGS, std::ptr::from_mut(&mut sregs)) };
         check(ret, "KVM_GET_SREGS")?;
         init_user_sregs(&mut sregs);
 
@@ -458,7 +417,7 @@ impl KvmVcpu {
             value: XCR0_AVX,
         };
         // SAFETY: valid struct pointer; the fd is live.
-        let ret = unsafe { sys::ioctl(fd.0, sys::KVM_SET_XCRS, std::ptr::from_ref(&xcrs)) };
+        let ret = unsafe { sys::ioctl(&fd, sys::KVM_SET_XCRS, std::ptr::from_ref(&xcrs)) };
         check(ret, "KVM_SET_XCRS")?;
 
         // Debug: NIXVM_EBP=0xADDR arms an execute breakpoint on DR0 (fires
@@ -483,7 +442,7 @@ impl KvmVcpu {
             };
             // SAFETY: valid struct pointer; the fd is live.
             let ret =
-                unsafe { sys::ioctl(fd.0, sys::KVM_SET_GUEST_DEBUG, std::ptr::from_ref(&dbg)) };
+                unsafe { sys::ioctl(&fd, sys::KVM_SET_GUEST_DEBUG, std::ptr::from_ref(&dbg)) };
             check(ret, "KVM_SET_GUEST_DEBUG")?;
         } else if !watchpoints.is_empty() {
             let mut debugreg = [0u64; 8];
@@ -503,14 +462,14 @@ impl KvmVcpu {
             };
             // SAFETY: valid struct pointer; the fd is live.
             let ret =
-                unsafe { sys::ioctl(fd.0, sys::KVM_SET_GUEST_DEBUG, std::ptr::from_ref(&dbg)) };
+                unsafe { sys::ioctl(&fd, sys::KVM_SET_GUEST_DEBUG, std::ptr::from_ref(&dbg)) };
             check(ret, "KVM_SET_GUEST_DEBUG")?;
         }
         let watchpoint = watchpoints;
 
         Ok(Self {
             vm,
-            fd,
+            fd: ManuallyDrop::new(fd),
             run,
             regs: sys::kvm_regs::default(),
             entry_regs: sys::kvm_regs::default(),
@@ -546,19 +505,20 @@ impl KvmVcpu {
         // SAFETY: valid out-pointer; the fd is live.
         let ret = unsafe {
             sys::ioctl(
-                self.fd.0,
+                &*self.fd,
                 sys::KVM_GET_DEBUGREGS,
                 std::ptr::from_mut(&mut d),
             )
         };
-        if ret < 0 {
+        if ret.is_err() {
             return (0, 0);
         }
         let (dr6, dr7) = (d.dr6, d.dr7);
         if dr6 & 0x400f != 0 {
             d.dr6 = DR6_CLEAR;
             // SAFETY: valid struct pointer; the fd is live.
-            unsafe { sys::ioctl(self.fd.0, sys::KVM_SET_DEBUGREGS, std::ptr::from_ref(&d)) };
+            let _ =
+                unsafe { sys::ioctl(&*self.fd, sys::KVM_SET_DEBUGREGS, std::ptr::from_ref(&d)) };
         }
         (dr6, dr7)
     }
@@ -568,8 +528,8 @@ impl KvmVcpu {
     fn fpu_status(&self) -> (u16, u16, u32) {
         let mut fpu = sys::kvm_fpu::default();
         // SAFETY: valid out-pointer; the fd is live.
-        let ret = unsafe { sys::ioctl(self.fd.0, sys::KVM_GET_FPU, std::ptr::from_mut(&mut fpu)) };
-        if ret < 0 {
+        let ret = unsafe { sys::ioctl(&*self.fd, sys::KVM_GET_FPU, std::ptr::from_mut(&mut fpu)) };
+        if ret.is_err() {
             return (0x37f, 0, 0x1f80);
         }
         // `struct kvm_fpu`: fpr[8][16], then fcw and fsw (u16s at 128),
@@ -822,7 +782,7 @@ impl KvmVcpu {
         if self.regs_dirty {
             // SAFETY: valid struct pointer; the fd is live.
             let ret =
-                unsafe { sys::ioctl(self.fd.0, sys::KVM_SET_REGS, std::ptr::from_ref(&self.regs)) };
+                unsafe { sys::ioctl(&*self.fd, sys::KVM_SET_REGS, std::ptr::from_ref(&self.regs)) };
             check(ret, "KVM_SET_REGS")?;
             self.regs_dirty = false;
         }
@@ -838,7 +798,7 @@ impl KvmVcpu {
             // SAFETY: valid struct pointer; the fd is live.
             let ret = unsafe {
                 sys::ioctl(
-                    self.fd.0,
+                    &*self.fd,
                     sys::KVM_SET_SREGS,
                     std::ptr::from_ref(&self.sregs),
                 )
@@ -852,7 +812,7 @@ impl KvmVcpu {
             // SAFETY: valid struct pointer; the fd is live.
             let ret = unsafe {
                 sys::ioctl(
-                    self.fd.0,
+                    &*self.fd,
                     sys::KVM_SET_SREGS,
                     std::ptr::from_ref(&self.sregs),
                 )
@@ -871,26 +831,24 @@ impl KvmVcpu {
         self.entry_regs = self.regs;
         // SAFETY: `KVM_RUN` takes no argument; the fd is live and not run
         // concurrently (see the `Send` note).
-        let ret = unsafe { sys::ioctl(self.fd.0, sys::KVM_RUN, 0) };
+        let ret = unsafe { sys::ioctl(&*self.fd, sys::KVM_RUN, 0) };
         if self.quantum.is_some() {
             preempt::disarm();
         }
-        let interrupted = if ret < 0 {
-            let err = sys::last_error();
+        let interrupted = match ret {
             // EINTR/EAGAIN: a host signal broke us out of the guest.
-            if !matches!(err.raw_os_error(), Some(4 | 11)) {
+            Err(err) if !matches!(err.raw_os_error(), Some(4 | 11)) => {
                 return Err(VcpuError::Backend(format!("KVM_RUN failed: {err}")));
             }
-            true
-        } else {
-            false
+            Err(_) => true,
+            Ok(_) => false,
         };
 
         // Refresh both caches so accessors (and `fork`) see the true state.
         // SAFETY: valid out-pointers; the fd is live.
         let ret = unsafe {
             sys::ioctl(
-                self.fd.0,
+                &*self.fd,
                 sys::KVM_GET_REGS,
                 std::ptr::from_mut(&mut self.regs),
             )
@@ -899,7 +857,7 @@ impl KvmVcpu {
         // SAFETY: as above.
         let ret = unsafe {
             sys::ioctl(
-                self.fd.0,
+                &*self.fd,
                 sys::KVM_GET_SREGS,
                 std::ptr::from_mut(&mut self.sregs),
             )
@@ -1565,12 +1523,12 @@ impl Vcpu for KvmVcpu {
         // SAFETY: valid out-pointer to a 4 KiB buffer; the fd is live.
         let ret = unsafe {
             sys::ioctl(
-                self.fd.0,
+                &*self.fd,
                 sys::KVM_GET_XSAVE,
                 std::ptr::from_mut(x.as_mut()),
             )
         };
-        if ret < 0 {
+        if ret.is_err() {
             return Vec::new();
         }
         x.0[..crate::vcpu::X86_XSAVE_SIZE].to_vec()
@@ -1581,12 +1539,12 @@ impl Vcpu for KvmVcpu {
         // SAFETY: as in `fp_state`.
         let ret = unsafe {
             sys::ioctl(
-                self.fd.0,
+                &*self.fd,
                 sys::KVM_GET_XSAVE,
                 std::ptr::from_mut(x.as_mut()),
             )
         };
-        if ret < 0 || bytes.len() < 512 {
+        if ret.is_err() || bytes.len() < 512 {
             return;
         }
         let n = bytes.len().min(crate::vcpu::X86_XSAVE_SIZE);
@@ -1596,9 +1554,9 @@ impl Vcpu for KvmVcpu {
             x.0[512] |= 3;
         }
         // SAFETY: valid struct pointer; the fd is live.
-        unsafe {
+        let _ = unsafe {
             sys::ioctl(
-                self.fd.0,
+                &*self.fd,
                 sys::KVM_SET_XSAVE,
                 std::ptr::from_ref(x.as_ref()),
             )
@@ -1651,8 +1609,8 @@ impl Vcpu for KvmVcpu {
             ..sys::kvm_debugregs::default()
         };
         // SAFETY: valid struct pointer; the fd is live.
-        let ret = unsafe { sys::ioctl(self.fd.0, sys::KVM_SET_DEBUGREGS, std::ptr::from_ref(&d)) };
-        ret >= 0
+        let ret = unsafe { sys::ioctl(&*self.fd, sys::KVM_SET_DEBUGREGS, std::ptr::from_ref(&d)) };
+        ret.is_ok()
     }
 
     fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
@@ -1683,10 +1641,10 @@ impl Vcpu for KvmVcpu {
         // FPU/SSE state is not cached host-side; copy it fd-to-fd.
         let mut fpu = sys::kvm_fpu::default();
         // SAFETY: valid out-pointer; both fds are live vcpus of this VM.
-        let ret = unsafe { sys::ioctl(self.fd.0, sys::KVM_GET_FPU, std::ptr::from_mut(&mut fpu)) };
+        let ret = unsafe { sys::ioctl(&*self.fd, sys::KVM_GET_FPU, std::ptr::from_mut(&mut fpu)) };
         check(ret, "KVM_GET_FPU")?;
         // SAFETY: as above; the kernel only reads the struct.
-        let ret = unsafe { sys::ioctl(child.fd.0, sys::KVM_SET_FPU, std::ptr::from_ref(&fpu)) };
+        let ret = unsafe { sys::ioctl(&*child.fd, sys::KVM_SET_FPU, std::ptr::from_ref(&fpu)) };
         check(ret, "KVM_SET_FPU")?;
         Ok(Box::new(child))
     }
@@ -1721,8 +1679,8 @@ impl Vcpu for KvmVcpu {
     fn vdso_calibration(&self) -> Option<crate::vcpu::VdsoCal> {
         // Guest TSC frequency (kHz) — the ioctl returns it directly.
         // SAFETY: `KVM_GET_TSC_KHZ` takes no argument; the fd is a live vcpu.
-        let khz = unsafe { sys::ioctl(self.fd.0, sys::KVM_GET_TSC_KHZ, 0) };
-        let tsc_khz = u64::try_from(khz).ok().filter(|&k| k > 0)?;
+        let khz = unsafe { sys::ioctl(&*self.fd, sys::KVM_GET_TSC_KHZ, 0) };
+        let tsc_khz = u64::try_from(khz.ok()?).ok().filter(|&k| k > 0)?;
         // ns ≈ tsc_delta * 1e6 / tsc_khz. As a fixed-point multiply-shift with
         // shift = 32: mult = round(1e6 * 2^32 / tsc_khz). For 1–5 GHz this is
         // ~1.7e9 down to ~8.6e8, comfortably within u64, and the vDSO's 128-bit
@@ -1743,8 +1701,8 @@ impl Vcpu for KvmVcpu {
         msrs.entries[0].index = 0x10; // IA32_TSC
         // SAFETY: valid struct; `nmsrs = 1` bounds the entries read/written.
         let got =
-            unsafe { sys::ioctl(self.fd.0, sys::KVM_GET_MSRS, std::ptr::from_mut(&mut msrs)) };
-        if got != 1 {
+            unsafe { sys::ioctl(&*self.fd, sys::KVM_GET_MSRS, std::ptr::from_mut(&mut msrs)) };
+        if !matches!(got, Ok(1)) {
             return None;
         }
         let base_tsc = msrs.entries[0].data;
@@ -1800,8 +1758,8 @@ impl Vcpu for KvmVcpu {
         let mut events = [0u8; 64];
         // SAFETY: the fd is live, and the buffer is the 64-byte struct this ioctl
         // fills.
-        let ret = unsafe { sys::ioctl(self.fd.0, sys::KVM_GET_VCPU_EVENTS, events.as_mut_ptr()) };
-        ret == 0 && events[0] == 0 && events[3] == 0
+        let ret = unsafe { sys::ioctl(&*self.fd, sys::KVM_GET_VCPU_EVENTS, events.as_mut_ptr()) };
+        matches!(ret, Ok(0)) && events[0] == 0 && events[3] == 0
     }
 
     fn flush_tlb(&mut self) {
@@ -1814,9 +1772,9 @@ impl Vcpu for KvmVcpu {
 
 impl Drop for KvmVcpu {
     fn drop(&mut self) {
-        // The fd and the `kvm_run` mapping go together to the VM's idle list. A
-        // placeholder fd is left behind, whose close is a harmless EBADF.
-        let fd = std::mem::replace(&mut self.fd, super::vm::Fd(-1));
+        // The fd and the `kvm_run` mapping go together to the VM's idle list.
+        // SAFETY: `self.fd` is taken once, here, and never touched after.
+        let fd = unsafe { ManuallyDrop::take(&mut self.fd) };
         self.vm.recycle_vcpu(fd, self.run);
     }
 }

@@ -24,6 +24,7 @@ use crate::vcpu::VcpuError;
 use crate::vcpu::mem::GuestMemory;
 use crate::vcpu::phys::PhysMem;
 use std::ffi::c_int;
+use std::io;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -34,27 +35,20 @@ pub use crate::vcpu::ctrl::{
     STAR_VALUE, TSS_BASE,
 };
 
-/// An owned Unix fd that closes on drop.
-#[derive(Debug)]
-pub struct Fd(pub c_int);
+/// An owned fd (`/dev/kvm`, the VM, a vcpu) that closes on drop.
+pub type Fd = oscall::OwnedHandle;
 
-impl Drop for Fd {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is a live fd owned by this value, closed only here.
-        unsafe { sys::close(self.0) };
-    }
+/// The result of a host call as a backend error naming the call.
+pub fn check<T>(ret: io::Result<T>, what: &str) -> Result<T, VcpuError> {
+    ret.map_err(|e| VcpuError::Backend(format!("{what} failed: {e}")))
 }
 
-/// Result of `ioctl` calls: `Ok(ret)` for `ret >= 0`, else the OS error.
-pub fn check(ret: c_int, what: &str) -> Result<c_int, VcpuError> {
-    if ret >= 0 {
-        Ok(ret)
-    } else {
-        Err(VcpuError::Backend(format!(
-            "{what} failed: {}",
-            sys::last_error()
-        )))
-    }
+/// Take ownership of the fd an fd-creating ioctl (`KVM_CREATE_VM`,
+/// `KVM_CREATE_VCPU`) returned.
+fn own_fd(ret: io::Result<c_int>, what: &str) -> Result<Fd, VcpuError> {
+    let fd = check(ret, what)?;
+    // SAFETY: the kernel just returned this fd, and nothing else knows of it.
+    Ok(unsafe { Fd::from_raw(fd) })
 }
 
 /// One KVM virtual machine. Holds `/dev/kvm`, the VM fd, the supported-CPUID
@@ -87,7 +81,7 @@ impl Drop for Vm {
         for (_fd, addr) in self.idle_vcpus.get_mut().unwrap().drain(..) {
             // SAFETY: each idle entry owns its live mapping, and nothing else
             // can reach it once the VM is being dropped.
-            unsafe { sys::munmap(addr as *mut _, self.vcpu_mmap_size) };
+            let _ = unsafe { sys::unmap(addr as *mut _, self.vcpu_mmap_size) };
         }
     }
 }
@@ -104,12 +98,10 @@ impl Vm {
     /// Open `/dev/kvm` and build a VM. No memslot is registered yet — the pool
     /// isn't known until the first `GuestMemory` runs.
     pub fn new() -> Result<Self, VcpuError> {
-        // SAFETY: a NUL-terminated path literal; `Fd` owns the returned fd.
-        let raw = unsafe { sys::open(c"/dev/kvm".as_ptr(), sys::O_RDWR | sys::O_CLOEXEC) };
-        let sys_fd = Fd(check(raw, "open(/dev/kvm)")?);
+        let sys_fd = check(sys::open_kvm(), "open(/dev/kvm)")?;
 
         // SAFETY: `KVM_GET_API_VERSION` takes no argument; the fd is live.
-        let version = unsafe { sys::ioctl(sys_fd.0, sys::KVM_GET_API_VERSION, 0) };
+        let version = unsafe { sys::ioctl(&sys_fd, sys::KVM_GET_API_VERSION, 0) }.unwrap_or(-1);
         if version != sys::KVM_API_VERSION {
             return Err(VcpuError::Backend(format!(
                 "KVM API version {version} (want {})",
@@ -118,15 +110,15 @@ impl Vm {
         }
 
         // SAFETY: `KVM_CREATE_VM` takes the machine type (0 = default).
-        let raw = unsafe { sys::ioctl(sys_fd.0, sys::KVM_CREATE_VM, 0) };
-        let fd = Fd(check(raw, "KVM_CREATE_VM")?);
+        let raw = unsafe { sys::ioctl(&sys_fd, sys::KVM_CREATE_VM, 0) };
+        let fd = own_fd(raw, "KVM_CREATE_VM")?;
 
         // Intel without "unrestricted guest" needs a TSS window; harmless else.
         // SAFETY: takes a plain GPA argument; the fd is live.
-        unsafe { sys::ioctl(fd.0, sys::KVM_SET_TSS_ADDR, 0xFFFB_D000u64) };
+        let _ = unsafe { sys::ioctl(&fd, sys::KVM_SET_TSS_ADDR, 0xFFFB_D000u64) };
 
         // SAFETY: `KVM_GET_VCPU_MMAP_SIZE` takes no argument.
-        let raw = unsafe { sys::ioctl(sys_fd.0, sys::KVM_GET_VCPU_MMAP_SIZE, 0) };
+        let raw = unsafe { sys::ioctl(&sys_fd, sys::KVM_GET_VCPU_MMAP_SIZE, 0) };
         let vcpu_mmap_size = check(raw, "KVM_GET_VCPU_MMAP_SIZE")? as usize;
 
         // Snapshot the host's supported CPUID so guest `cpuid` reports real
@@ -139,7 +131,7 @@ impl Vm {
         // entry array; the kernel fills entries and shrinks `nent`.
         let raw = unsafe {
             sys::ioctl(
-                sys_fd.0,
+                &sys_fd,
                 sys::KVM_GET_SUPPORTED_CPUID,
                 std::ptr::from_mut(cpuid.as_mut()),
             )
@@ -171,7 +163,7 @@ impl Vm {
         // live allocation of at least `size` bytes owned by the pool for its life.
         let ret = unsafe {
             sys::ioctl(
-                self.fd.0,
+                &self.fd,
                 sys::KVM_SET_USER_MEMORY_REGION,
                 std::ptr::from_ref(&region),
             )
@@ -211,16 +203,16 @@ impl Vm {
             // holds now that it's out of the idle list.
             let settled = unsafe {
                 (*run).immediate_exit = 1;
-                let ret = sys::ioctl(fd.0, sys::KVM_RUN, 0u64);
+                let ret = sys::ioctl(&fd, sys::KVM_RUN, 0u64);
                 (*run).immediate_exit = 0;
-                ret < 0 && sys::last_error().raw_os_error() == Some(EINTR)
+                ret.is_err_and(|e| e.raw_os_error() == Some(EINTR))
             };
             if settled {
                 return Some((fd, run));
             }
             // Something is wrong with this one: let it go and try the next.
             // SAFETY: the mapping is unused from here on, and unmapped only here.
-            unsafe { sys::munmap(run.cast(), self.vcpu_mmap_size) };
+            let _ = unsafe { sys::unmap(run, self.vcpu_mmap_size) };
         }
     }
 
@@ -232,27 +224,10 @@ impl Vm {
     pub fn create_vcpu(&self) -> Result<(Fd, *mut sys::kvm_run), VcpuError> {
         let id = self.next_vcpu_id.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `KVM_CREATE_VCPU` takes the vcpu id; the fd is owned below.
-        let raw = unsafe { sys::ioctl(self.fd.0, sys::KVM_CREATE_VCPU, u64::from(id)) };
-        let fd = Fd(check(raw, "KVM_CREATE_VCPU")?);
-        // SAFETY: mapping `vcpu_mmap_size` bytes of the vcpu fd as documented; the
-        // result is checked against MAP_FAILED.
-        let run = unsafe {
-            sys::mmap(
-                std::ptr::null_mut(),
-                self.vcpu_mmap_size,
-                sys::PROT_READ | sys::PROT_WRITE,
-                sys::MAP_SHARED,
-                fd.0,
-                0,
-            )
-        };
-        if run == sys::MAP_FAILED {
-            return Err(VcpuError::Backend(format!(
-                "mmap(kvm_run) failed: {}",
-                sys::last_error()
-            )));
-        }
-        Ok((fd, run.cast()))
+        let raw = unsafe { sys::ioctl(&self.fd, sys::KVM_CREATE_VCPU, u64::from(id)) };
+        let fd = own_fd(raw, "KVM_CREATE_VCPU")?;
+        let run = check(sys::map_run(&fd, self.vcpu_mmap_size), "mmap(kvm_run)")?;
+        Ok((fd, run))
     }
 
     /// Take a free private GDT slot for a host thread, if there is one.
