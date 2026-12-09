@@ -300,6 +300,18 @@ jobs:
       - name: Test the library
         run: cargo test --lib --features fstool,targz,tunnel,images
 
+      # What release-binaries.yml ships for Linux: the static binaries.
+      - name: Build the release binaries
+        run: cargo build --release --bins --features oci,fetch
+
+      - name: The binaries are static and run
+        run: |
+          td=target/x86_64-unknown-linux-fullrust/release
+          for b in nixvm run-elf run-elf-x86; do
+            readelf -lW "$td/$b" | grep -q INTERP && { echo "::error::$b has PT_INTERP"; exit 1; }
+          done
+          "$td/nixvm" version
+
   docs:
     name: Docs build (warnings denied)
     runs-on: ubuntu-latest
