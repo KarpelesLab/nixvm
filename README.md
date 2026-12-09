@@ -111,6 +111,11 @@ cargo build --release
 cargo test
 ```
 
+Each GitHub release also carries prebuilt binaries. The Linux ones (x86-64
+and arm64) are built with [fullrust](https://github.com/KarpelesLab/fullrust):
+fully static, with no libc at all, so they run on any Linux kernel. They
+include the `oci` and `fetch` features (`nixvm run --image`, `nixvm pull`).
+
 On macOS/arm64, aarch64 guests run on Hypervisor.framework once the binary is
 codesigned with the `com.apple.security.hypervisor` entitlement (the released
 macOS binaries are); an unsigned one quietly uses the interpreter:
