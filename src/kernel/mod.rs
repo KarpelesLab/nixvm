@@ -11778,11 +11778,71 @@ impl Kernel {
         self.follow_symlinks(vfs, &abs)
     }
 
-    /// Read an entire file from the mount table, following symlinks — the last
-    /// component's too, as a dynamic linker's path often ends in one.
+    /// Read a program (or its dynamic linker) to load from the mount table,
+    /// following symlinks — the last component's too, as a dynamic linker's
+    /// path often ends in one. Of an ELF file, only what loading it looks
+    /// at: the header, the program headers and what they cover in the file
+    /// (the segments, the interpreter's name); the rest — symbol tables,
+    /// debugging sections, most of a glibc `ld.so`'s 1.3 MB — reads as zero,
+    /// so a compressed file isn't unpacked for it. Anything else (a `#!`
+    /// script) is read whole.
     #[allow(clippy::unused_self)]
     fn read_file(&self, vfs: &mut MountTable, path: &str) -> Option<Vec<u8>> {
-        vfs.read_file(path)
+        let path = vfs.follow(path)?;
+        let size = usize::try_from(vfs.stat(&path)?.size).ok()?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size).ok()?;
+        buf.resize(size, 0);
+        // `[off, off + len)` of the file into `buf`, up to its end.
+        let fill = |vfs: &mut MountTable, buf: &mut [u8], off: u64, len: u64| -> bool {
+            let off = usize::try_from(off).unwrap_or(usize::MAX).min(buf.len());
+            let end = off
+                .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
+                .min(buf.len());
+            let mut at = off;
+            while at < end {
+                match vfs.read_at(&path, at as u64, &mut buf[at..end]) {
+                    Ok(0) => break,
+                    Ok(n) => at += n,
+                    Err(_) => return false,
+                }
+            }
+            true
+        };
+        // A compressed filesystem unpacks a block at a time (SquashFS: 128
+        // KiB), so the file is read in whole aligned blocks, each once.
+        const BLOCK: u64 = crate::vcpu::filemap::SOURCE_RUN * PAGE_SIZE;
+        if !fill(vfs, &mut buf, 0, BLOCK) {
+            return None;
+        }
+        let Some(mut ranges) = elf_file_ranges(&buf) else {
+            return fill(vfs, &mut buf, BLOCK, u64::MAX).then_some(buf);
+        };
+        ranges.retain(|r| r.1 > 0);
+        for r in &mut ranges {
+            let end =
+                r.0.saturating_add(r.1)
+                    .div_ceil(BLOCK)
+                    .saturating_mul(BLOCK);
+            r.0 = (r.0 - r.0 % BLOCK).max(BLOCK);
+            r.1 = end.saturating_sub(r.0);
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (off, len) in ranges {
+            match merged.last_mut() {
+                Some(last) if off <= last.0 + last.1 => {
+                    last.1 = last.1.max(off + len - last.0);
+                }
+                _ => merged.push((off, len)),
+            }
+        }
+        for (off, len) in merged {
+            if len > 0 && !fill(vfs, &mut buf, off, len) {
+                return None;
+            }
+        }
+        Some(buf)
     }
 
     // ---- memory -----------------------------------------------------------
@@ -13025,6 +13085,52 @@ fn attrs_nodes_ok(mem: &GuestMemory, ptr: u64, maxnode: u64) -> Result<(), i64> 
 }
 
 /// Read a NUL-terminated path string from guest memory.
+/// The parts of the ELF file whose head is `head` that loading it reads:
+/// its program header table and the file range of every program header, as
+/// `(offset, length)`. `None` if it isn't an ELF file (or its program
+/// headers aren't in `head`).
+fn elf_file_ranges(head: &[u8]) -> Option<Vec<(u64, u64)>> {
+    let u16_at = |o: usize| Some(u16::from_le_bytes(head.get(o..o + 2)?.try_into().ok()?));
+    let u32_at = |o: usize| Some(u32::from_le_bytes(head.get(o..o + 4)?.try_into().ok()?));
+    let u64_at = |o: usize| Some(u64::from_le_bytes(head.get(o..o + 8)?.try_into().ok()?));
+    if head.get(..4)? != b"\x7fELF" || head.get(5) != Some(&1) {
+        return None;
+    }
+    // (program header table offset, entry size, count) and where a
+    // program header keeps its file offset and size.
+    let (phoff, phentsize, phnum, off_at, filesz_at, at) = match head.get(4)? {
+        1 => (
+            u64::from(u32_at(0x1c)?),
+            u16_at(0x2a)?,
+            u16_at(0x2c)?,
+            4,
+            16,
+            4,
+        ),
+        2 => (u64_at(0x20)?, u16_at(0x36)?, u16_at(0x38)?, 8, 32, 8),
+        _ => return None,
+    };
+    let (phentsize, phnum) = (usize::from(phentsize), usize::from(phnum));
+    let table = usize::try_from(phoff).ok()?;
+    let table_end = table.checked_add(phentsize.checked_mul(phnum)?)?;
+    if phentsize < filesz_at + at || table_end > head.len() {
+        return None;
+    }
+    let field = |o: usize| -> Option<u64> {
+        if at == 4 {
+            u32_at(o).map(u64::from)
+        } else {
+            u64_at(o)
+        }
+    };
+    let mut ranges = vec![(phoff, (table_end - table) as u64)];
+    for i in 0..phnum {
+        let ph = table + i * phentsize;
+        ranges.push((field(ph + off_at)?, field(ph + filesz_at)?));
+    }
+    Some(ranges)
+}
+
 fn read_path(mem: &GuestMemory, ptr: u64) -> Option<String> {
     let bytes = mem.read_cstr(ptr, 4096).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -13199,6 +13305,44 @@ fn write_stat_or_fault(mem: &mut GuestMemory, addr: u64, attrs: &Attrs, arch: Ar
 mod tests {
     use super::*;
     use crate::fs::TmpFs;
+
+    #[test]
+    fn elf_file_ranges_are_the_program_headers_and_what_they_cover() {
+        // An ELF64 header and two program headers right after it.
+        let mut elf = vec![0u8; 64 + 2 * 56];
+        elf[..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1]);
+        elf[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        elf[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        elf[0x38..0x3a].copy_from_slice(&2u16.to_le_bytes());
+        for (i, (off, size)) in [(0u64, 0x1000u64), (0x30_0000, 0x2345)]
+            .into_iter()
+            .enumerate()
+        {
+            let ph = 64 + i * 56;
+            elf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes());
+            elf[ph + 8..ph + 16].copy_from_slice(&off.to_le_bytes());
+            elf[ph + 32..ph + 40].copy_from_slice(&size.to_le_bytes());
+        }
+        assert_eq!(
+            elf_file_ranges(&elf),
+            Some(vec![(64, 112), (0, 0x1000), (0x30_0000, 0x2345)])
+        );
+        // The same for ELF32: 32-bit fields, other places.
+        let mut elf32 = vec![0u8; 52 + 32];
+        elf32[..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', 1, 1]);
+        elf32[0x1c..0x20].copy_from_slice(&52u32.to_le_bytes());
+        elf32[0x2a..0x2c].copy_from_slice(&32u16.to_le_bytes());
+        elf32[0x2c..0x2e].copy_from_slice(&1u16.to_le_bytes());
+        elf32[52 + 4..52 + 8].copy_from_slice(&0x2000u32.to_le_bytes());
+        elf32[52 + 16..52 + 20].copy_from_slice(&0x300u32.to_le_bytes());
+        assert_eq!(
+            elf_file_ranges(&elf32),
+            Some(vec![(52, 32), (0x2000, 0x300)])
+        );
+        // Not ELF, or program headers past what was read: read it all.
+        assert_eq!(elf_file_ranges(b"#!/bin/sh\n"), None);
+        assert_eq!(elf_file_ranges(&elf[..100]), None);
+    }
 
     /// A no-op vcpu for the file/syscall unit tests.
     #[derive(Clone)]
