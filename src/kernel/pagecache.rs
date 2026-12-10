@@ -48,7 +48,7 @@ use std::sync::Mutex;
 
 use super::{Kernel, err};
 use crate::abi::errno::Errno;
-use crate::fs::{MountTable, PageStore};
+use crate::fs::{MountTable, PageSource, PageStore};
 use crate::vcpu::GuestMemory;
 use crate::vcpu::filemap::FileObj;
 use crate::vcpu::mem::PAGE_SIZE;
@@ -98,6 +98,11 @@ impl IoTask {
 /// one collects those no mapping holds any more.
 const MAX_UNMAPPED: usize = 256;
 
+/// Pages a file that's only read (no mapping holds it) keeps in the page
+/// cache between reads: 1 MiB. Past that, all but those of the last read are
+/// the frame pool's to keep or reclaim (see [`Kernel::pc_shed`]).
+const UNMAPPED_HELD: u64 = 256;
+
 /// A file's identity: the mount point serving it and its inode there.
 type FileKey = (String, u64);
 
@@ -120,10 +125,13 @@ impl Kernel {
         buf: &mut [u8],
     ) -> std::io::Result<usize> {
         let cached = self.cached(vfs, path);
-        if let Some(n) = self.read_from_cache(vfs, cached.clone(), path, off, buf) {
-            self.disk_io(vfs, path, off, n as u64, false);
-            return Ok(n);
-        }
+        let cached = match self.read_from_cache(vfs, cached, path, off, buf) {
+            Ok(n) => {
+                self.disk_io(vfs, path, off, n as u64, false);
+                return Ok(n);
+            }
+            Err(cached) => cached,
+        };
         let n = vfs.read_at(path, off, buf)?;
         // Cached (possibly newer, mapped-and-stored) pages over the bytes read.
         if let Some(obj) = cached
@@ -136,17 +144,21 @@ impl Kernel {
     }
 
     /// A read of a file whose pages come from a [`PageSource`] (a package
-    /// file, which never changes), served from its page-cache pages: when
-    /// they're all there already, or when the read is in the file's first
-    /// source run (an ELF header a dynamic linker reads before mapping the
-    /// file), which is read into the cache for it. Reading that run from the
-    /// filesystem instead would unpack its block once for the `read` and
-    /// again for the mapping's first fault. Later runs of a file not mapped
-    /// are read the usual way, so a big file read through takes no frames.
+    /// file, a URL's, which never change), served from its page-cache pages,
+    /// the runs of them the read covers that aren't there yet read in for it
+    /// ([`FileObj::read_through`]) — as a mapping's fault would read them, so
+    /// a run is unpacked once for every `read` and mapping of the file, and
+    /// a loop of small reads unpacks each run once.
     ///
-    /// `cached` is the file's pages in the cache already, if it has any.
+    /// A file no mapping holds keeps at most [`UNMAPPED_HELD`] pages in its
+    /// object, besides those of the read: past that, the others go to the
+    /// frame pool's kept pages ([`Self::pc_shed`]), which are bounded and the
+    /// first to go when memory is short, so reading a big file through takes
+    /// no more of the pool than they may.
     ///
-    /// [`PageSource`]: crate::fs::PageSource
+    /// `cached` is the file's pages in the cache already, if it has any:
+    /// given back for a file without a source, or a run that couldn't be
+    /// had, which the caller reads the usual way.
     fn read_from_cache(
         &self,
         vfs: &mut MountTable,
@@ -154,27 +166,46 @@ impl Kernel {
         path: &str,
         off: u64,
         buf: &mut [u8],
-    ) -> Option<usize> {
-        use crate::vcpu::filemap::SOURCE_RUN;
-        let first_run = off < SOURCE_RUN * PAGE_SIZE;
+    ) -> Result<usize, Option<Arc<FileObj>>> {
         let obj = match cached {
-            Some(obj) => obj,
-            None if first_run => {
-                let (phys, fa) = self.shm.pool()?;
-                vfs.page_source(path)?;
-                // Files only read (not mapped) go at the next collection;
-                // don't let them pile up before it.
-                if self.page_cache.lock().unwrap().files.len() >= MAX_UNMAPPED {
-                    self.pc_collect();
-                }
-                self.file_obj_in(vfs, phys, fa, path).ok()?
+            Some(obj) if obj.has_source() => obj,
+            Some(obj) => return Err(Some(obj)),
+            None => {
+                let mut new = || {
+                    let (phys, fa) = self.shm.pool()?;
+                    let src = vfs.page_source(path)?;
+                    // Files only read (not mapped) go at the next
+                    // collection; don't let them pile up before it.
+                    if self.page_cache.lock().unwrap().files.len() >= MAX_UNMAPPED {
+                        self.pc_collect();
+                    }
+                    self.file_obj_in(vfs, phys, fa, path, Some(src)).ok()
+                };
+                new().ok_or(None)?
             }
-            None => return None,
         };
-        if !obj.has_source() {
-            return None;
+        let Some(n) = obj.read_through(off, buf, IoTask::memcg()) else {
+            return Err(Some(obj));
+        };
+        Self::pc_shed(&obj, off, n);
+        Ok(n)
+    }
+
+    /// After a read of `[off, off + n)` through `obj`: if no mapping holds
+    /// the file and it holds more than [`UNMAPPED_HELD`] pages, its pages
+    /// but the runs that read covers go to the frame pool's kept pages
+    /// ([`FileObj::shed_except`]), to be taken back if they're read again.
+    fn pc_shed(obj: &Arc<FileObj>, off: u64, n: usize) {
+        use crate::vcpu::filemap::SOURCE_RUN;
+        // Held by the caller and the cache alone: no mapping holds it.
+        if Arc::strong_count(obj) > 2 || obj.resident() <= UNMAPPED_HELD {
+            return;
         }
-        obj.read_held(off, buf, first_run, IoTask::memcg())
+        let first = off / PAGE_SIZE / SOURCE_RUN * SOURCE_RUN;
+        let end = (off + n as u64)
+            .div_ceil(PAGE_SIZE)
+            .next_multiple_of(SOURCE_RUN);
+        obj.shed_except(first, end);
     }
 
     /// After `n` bytes at `off` of `path` were read (or with `write`
@@ -285,17 +316,19 @@ impl Kernel {
             self.shm.attach_pool(mem);
             return self.shm.obj(id).ok_or_else(|| err(Errno::ENODEV));
         }
-        self.file_obj_in(vfs, mem.phys_arc(), mem.allocator(), path)
+        self.file_obj_in(vfs, mem.phys_arc(), mem.allocator(), path, None)
     }
 
     /// [`Self::file_obj`] of a file that isn't shared memory, in the frame
-    /// pool of `phys`/`fa`.
+    /// pool of `phys`/`fa`; `src` is its page source, if the caller has it
+    /// already.
     fn file_obj_in(
         &self,
         vfs: &mut MountTable,
         phys: Arc<PhysMem>,
         fa: Arc<Mutex<FrameAllocator>>,
         path: &str,
+        src: Option<Arc<dyn PageSource>>,
     ) -> Result<Arc<FileObj>, i64> {
         let attrs = vfs.stat(path).ok_or_else(|| err(Errno::ENOENT))?;
         let size = attrs.size;
@@ -319,7 +352,7 @@ impl Kernel {
         // whole when mapped: a program maps every library it links in full,
         // and uses little of most (ffprobe maps ~470 MB, CUDA's among them).
         if !obj.has_source()
-            && let Some(src) = vfs.page_source(path)
+            && let Some(src) = src.or_else(|| vfs.page_source(path))
         {
             obj.set_source(src);
         }
@@ -337,11 +370,11 @@ impl Kernel {
             obj
         } else {
             let (phys, fa) = self.shm.pool()?;
-            vfs.page_source(path)?;
+            let src = vfs.page_source(path)?;
             if self.page_cache.lock().unwrap().files.len() >= MAX_UNMAPPED {
                 self.pc_collect();
             }
-            self.file_obj_in(vfs, phys, fa, path).ok()?
+            self.file_obj_in(vfs, phys, fa, path, Some(src)).ok()?
         };
         obj.has_source().then_some(obj)
     }
@@ -569,8 +602,18 @@ impl PageStore for ShmStore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testutil::{BASE, call, put_str, setup};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::super::ServiceCtx;
+    use super::super::testutil::{BASE, DummyVcpu, call, put_str, setup};
+    use super::{Kernel, UNMAPPED_HELD};
+    use crate::abi::Arch;
     use crate::abi::arch::Sysno;
+    use crate::fs::{Attrs, DirEntry, MountFs, MountTable, NodeKind, PageSource, TmpFs};
+    use crate::vcpu::GuestMemory;
+    use crate::vcpu::filemap::SOURCE_RUN;
+    use crate::vcpu::mem::{PAGE_SIZE, Prot};
 
     const AT_FDCWD: u64 = (-100i64) as u64;
     const MAP_SHARED: u64 = 1;
@@ -706,5 +749,169 @@ mod tests {
             3
         );
         assert_eq!(mem.read_vec(buf, 3).unwrap(), b"kid");
+    }
+
+    /// A file whose byte `i` is `i % 251`, as a page source counting the
+    /// bytes read from it.
+    #[derive(Debug)]
+    struct Pattern {
+        size: u64,
+        read: AtomicU64,
+    }
+
+    impl Pattern {
+        fn fill(&self, off: u64, buf: &mut [u8]) -> usize {
+            let n = self.size.saturating_sub(off).min(buf.len() as u64) as usize;
+            for (k, b) in buf[..n].iter_mut().enumerate() {
+                *b = ((off + k as u64) % 251) as u8;
+            }
+            n
+        }
+    }
+
+    impl PageSource for Pattern {
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.fill(off, buf);
+            self.read.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    /// A read-only filesystem holding one such file, `f`.
+    #[derive(Debug)]
+    struct Source(Arc<Pattern>);
+
+    impl MountFs for Source {
+        fn stat(&mut self, rel: &str) -> Option<Attrs> {
+            let (kind, size, mode, inode) = match rel.trim_matches('/') {
+                "" => (NodeKind::Dir, 0, 0o040_555, 1),
+                "f" => (NodeKind::File, self.0.size, 0o100_444, 2),
+                _ => return None,
+            };
+            Some(Attrs {
+                kind,
+                size,
+                mode,
+                uid: 0,
+                gid: 0,
+                atime: 0,
+                mtime: 0,
+                inode,
+                nlink: 1,
+                rdev: 0,
+                dev: 0,
+                blocks: None,
+            })
+        }
+        fn read_at(&mut self, _rel: &str, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            // What the page cache doesn't serve: not counted.
+            Ok(self.0.fill(off, buf))
+        }
+        fn readdir(&mut self, _rel: &str) -> std::io::Result<Vec<DirEntry>> {
+            Ok(Vec::new())
+        }
+        fn page_source(&mut self, rel: &str) -> Option<Arc<dyn PageSource>> {
+            (rel.trim_matches('/') == "f").then(|| Arc::clone(&self.0) as Arc<dyn PageSource>)
+        }
+    }
+
+    #[test]
+    fn reads_of_a_file_that_never_changes_unpack_each_run_once_and_hold_little() {
+        let run = SOURCE_RUN * PAGE_SIZE;
+        let size = 24 * run + 100; // 3 MiB and a bit
+        let pat = Arc::new(Pattern {
+            size,
+            read: AtomicU64::new(0),
+        });
+        let read = || pat.read.load(Ordering::Relaxed);
+        let mut mounts = MountTable::new();
+        mounts.mount("/", Box::new(TmpFs::new()));
+        mounts.mount("/src", Box::new(Source(Arc::clone(&pat))));
+        let k = Kernel::new(Arch::Aarch64, mounts);
+        let mut cx = ServiceCtx::for_test();
+        cx.cur.pid = 1;
+        cx.cur.tgid = 1;
+        // 32 MiB of frames, an eighth of which (4 MiB) may be kept.
+        let mut mem = GuestMemory::new(BASE, 32 << 20);
+        mem.map(BASE, 32 * PAGE_SIZE, Prot::rw()).unwrap();
+        k.shm.attach_pool(&mem);
+        let mut v = DummyVcpu;
+        let (path, buf) = (BASE, BASE + PAGE_SIZE);
+        put_str(&mut mem, path, "/src/f");
+        let fd = call(
+            &k,
+            &mut cx,
+            &mut mem,
+            &mut v,
+            Sysno::Openat,
+            [AT_FDCWD, path, 0, 0, 0, 0],
+        ) as u64;
+        let want =
+            |off: u64, n: u64| -> Vec<u8> { (off..off + n).map(|i| (i % 251) as u8).collect() };
+        let held = || {
+            k.page_cache
+                .lock()
+                .unwrap()
+                .files
+                .values()
+                .map(|o| o.resident())
+                .sum::<u64>()
+        };
+        // Byte by byte through the first run: it is unpacked once.
+        for off in 0..300 {
+            let n = call(
+                &k,
+                &mut cx,
+                &mut mem,
+                &mut v,
+                Sysno::Read,
+                [fd, buf, 1, 0, 0, 0],
+            );
+            assert_eq!(n, 1);
+            assert_eq!(mem.read_vec(buf, 1).unwrap(), want(off, 1));
+        }
+        assert_eq!(read(), run);
+        // The rest in 64 KiB reads: each run once, and a file nothing maps
+        // holds no more than its allowance between reads.
+        let mut off = 300;
+        loop {
+            let n = call(
+                &k,
+                &mut cx,
+                &mut mem,
+                &mut v,
+                Sysno::Read,
+                [fd, buf, 16 * PAGE_SIZE, 0, 0, 0],
+            );
+            assert!(n >= 0, "{n}");
+            if n == 0 {
+                break;
+            }
+            let n = n as u64;
+            assert_eq!(mem.read_vec(buf, n as usize).unwrap(), want(off, n));
+            off += n;
+            assert!(held() <= UNMAPPED_HELD, "{}", held());
+        }
+        assert_eq!(off, size);
+        assert_eq!(read(), size, "each run unpacked once");
+        // What it gave up is kept, and taken back when read again.
+        let fa = mem.allocator();
+        let kept = || fa.lock().unwrap().kept_pages();
+        let before = kept();
+        assert!(before + held() >= size / PAGE_SIZE, "{before}");
+        for at in [size - 64, 0, 5 * run + 7] {
+            let n = call(
+                &k,
+                &mut cx,
+                &mut mem,
+                &mut v,
+                Sysno::Pread64,
+                [fd, buf, 64, at, 0, 0],
+            );
+            assert_eq!(n, 64);
+            assert_eq!(mem.read_vec(buf, 64).unwrap(), want(at, 64));
+        }
+        assert_eq!(read(), size, "nothing unpacked again");
+        assert!(kept() < before);
     }
 }
