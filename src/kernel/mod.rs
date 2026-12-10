@@ -2589,12 +2589,15 @@ impl Shared {
     /// Whether the fair server has `cpu` now: in the last part of the
     /// window, its runtime, after real-time tasks had the CPU for most of the
     /// rest — Linux's deferred server, which steps in once the fair tasks
-    /// have waited all but its runtime of its period.
+    /// have waited all but its runtime of its period. "Most" is half: only
+    /// the guest's own time is charged, not the host's between slices, so a
+    /// hog that never yields shows well under all of the window (and under
+    /// three quarters of it once exits are cheap and slices many).
     fn fair_server_active(&self, cpu: usize) -> bool {
         self.rt_windows.get(cpu).is_some_and(|&(start, used)| {
             let into = poll::now_ns().saturating_sub(start);
             (FAIR_SERVER_PERIOD_NS - FAIR_SERVER_RUNTIME_NS..FAIR_SERVER_PERIOD_NS).contains(&into)
-                && used >= into / 4 * 3
+                && used >= into / 2
         })
     }
 
