@@ -128,10 +128,11 @@ fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// How long [`within`] waits for the host's mount to answer before nixvm
-/// gives up on it: a daemon that died leaves its mount failing every access
-/// (`ENOTCONN`), but one that's wedged leaves it hanging.
-pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long [`Azusa::host_at`](super::Azusa::host_at) waits for the host's
+/// mount to answer before nixvm gives up on it: a daemon that died leaves its
+/// mount failing every access (`ENOTCONN`), but one that's wedged leaves it
+/// hanging.
+pub const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// `f`'s answer, if it comes within `limit`: `f` runs on a thread of its
 /// own, left behind (blocked in the host kernel on a wedged FUSE daemon) if
