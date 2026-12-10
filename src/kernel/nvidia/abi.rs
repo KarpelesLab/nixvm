@@ -114,6 +114,13 @@ pub const NVOS02_FD_SIZE: usize = 56;
 pub const NVOS02_CLASS: usize = 12;
 pub const NVOS02_STATUS: usize = 40;
 pub const NVOS02_FD: usize = 48;
+/// `pMemory` (for an OS descriptor: the user address to pin) and `limit`
+/// (its size less one).
+pub const NVOS02_MEMORY: usize = 24;
+pub const NVOS02_LIMIT: usize = 32;
+/// `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`: memory of the caller's, pinned by
+/// address.
+pub const NV01_MEMORY_SYSTEM_OS_DESCRIPTOR: u32 = 0x71;
 
 /// `nv_ioctl_nvos33_parameters_with_fd` (`NV_ESC_RM_MAP_MEMORY`).
 pub const NVOS33_FD_SIZE: usize = 56;

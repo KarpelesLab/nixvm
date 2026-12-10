@@ -141,6 +141,23 @@ pub(super) struct NvState {
     host: Arc<crate::nvidia::NvidiaHost>,
     /// `NIXVM_LOG_DENIALS`: say what's refused.
     log: bool,
+    /// Bytes of guest memory moved to host memory for the driver to pin
+    /// ([`Kernel::nv_os_descriptor`]), at most the guest's RAM.
+    pinned: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Guest memory the driver pins: shared host memory, accounted in
+/// [`NvState::pinned`] for as long as it lives.
+struct Pinned {
+    _map: host::HostMap,
+    len: u64,
+    total: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.len, Ordering::AcqRel);
+    }
 }
 
 /// A host descriptor in place of a guest one: the guest's descriptor
@@ -202,6 +219,7 @@ impl Kernel {
             .set(NvState {
                 host: Arc::clone(&host),
                 log,
+                pinned: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             })
             .map_err(|_| err(Errno::EBUSY))?;
         let mut vfs = self.vfs.lock().unwrap();
@@ -340,9 +358,12 @@ impl Kernel {
             }
             abi::NV_ESC_RM_ALLOC_MEMORY if size == abi::NVOS02_FD_SIZE => {
                 let class = get32(&a, abi::NVOS02_CLASS);
-                if class != abi::NV01_MEMORY_SYSTEM {
-                    // Notably NV01_MEMORY_SYSTEM_OS_DESCRIPTOR: guest memory
-                    // to pin by address.
+                if class == abi::NV01_MEMORY_SYSTEM_OS_DESCRIPTOR {
+                    match self.nv_os_descriptor(cx, file, &mut a, mem) {
+                        Ok(r) => r,
+                        Err(e) => return e,
+                    }
+                } else if class != abi::NV01_MEMORY_SYSTEM {
                     self.nv_deny(cx, &format!("NV_ESC_RM_ALLOC_MEMORY class {class:#x}"));
                     put32(&mut a, abi::NVOS02_STATUS, abi::NV_ERR_NOT_SUPPORTED);
                     0
@@ -491,6 +512,125 @@ impl Kernel {
         if r == 0 {
             write_out(mem, ptr, &params)?;
         }
+        Ok(r)
+    }
+
+    /// `NV_ESC_RM_ALLOC_MEMORY` of an `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`
+    /// (`a`: `nv_ioctl_nvos02_parameters_with_fd`): the driver pins the
+    /// caller's memory at `pMemory` (`cuMemHostRegister`, CUDA's own staging
+    /// buffers). A guest address isn't one of nixvm's, and the guest's pages
+    /// aren't contiguous in host memory; so the range first moves to shared
+    /// host memory mapped contiguously in nixvm — its bytes copied, the
+    /// guest's mapping of it replaced by one of that memory (a device window,
+    /// shared from then on) — and the driver pins that. Only plain anonymous
+    /// memory of one protection moves; at most the guest's RAM in all.
+    fn nv_os_descriptor(
+        &self,
+        cx: &ServiceCtx,
+        file: &NvFile,
+        a: &mut [u8],
+        mem: &mut GuestMemory,
+    ) -> Result<i64, i64> {
+        let refuse = |a: &mut [u8], why: &str| {
+            self.nv_deny(cx, &format!("OS descriptor: {why}"));
+            put32(a, abi::NVOS02_STATUS, abi::NV_ERR_INVALID_ARGUMENT);
+            Ok(0)
+        };
+        let Some(st) = self.nvidia.get() else {
+            return Err(err(Errno::ENODEV));
+        };
+        let va = get64(a, abi::NVOS02_MEMORY);
+        let limit = get64(a, abi::NVOS02_LIMIT);
+        let start = va - va % PAGE_SIZE;
+        let Some(end) = va
+            .checked_add(limit)
+            .and_then(|e| e.checked_add(1))
+            .and_then(|e| e.checked_next_multiple_of(PAGE_SIZE))
+        else {
+            return refuse(a, "bad range");
+        };
+        let n = end - start;
+        let phys = mem.phys_arc();
+        let Some(prot) = mem.page_prot(start) else {
+            return refuse(a, "unmapped memory");
+        };
+        let mut page = start;
+        while page < end {
+            // Anonymous memory: private, or shared (`MAP_SHARED|MAP_ANONYMOUS`,
+            // a shared-memory object of its own; a fork child sharing it
+            // keeps the old pages).
+            let anon = mem.file_map_at(page).is_none_or(|(m, _)| {
+                m.shared && m.dev == 1 && m.obj.as_ref().is_some_and(|o| o.is_shmem())
+            });
+            if mem.page_prot(page) != Some(prot) || !anon {
+                let what = format!(
+                    "{va:#x}+{n:#x}: not plain anonymous memory of one protection at {page:#x} \
+                     ({:?} {:?})",
+                    mem.page_prot(page),
+                    mem.file_map_at(page).map(|(m, _)| m.name),
+                );
+                return refuse(a, &what);
+            }
+            page += PAGE_SIZE;
+        }
+        if !prot.contains(Prot::READ) || !prot.contains(Prot::WRITE) {
+            return refuse(a, "not read-write memory");
+        }
+        let total = st.pinned.fetch_add(n, Ordering::AcqRel) + n;
+        if total > phys.len() as u64 {
+            st.pinned.fetch_sub(n, Ordering::AcqRel);
+            return refuse(a, "more than the guest's RAM");
+        }
+        let pinned = |map| Pinned {
+            _map: map,
+            len: n,
+            total: Arc::clone(&st.pinned),
+        };
+        let Ok(hlen) = usize::try_from(n) else {
+            st.pinned.fetch_sub(n, Ordering::AcqRel);
+            return refuse(a, "bad range");
+        };
+        let bytes = mem.read_vec(start, hlen).map_err(|_| err(Errno::EFAULT));
+        let bytes = match bytes {
+            Ok(b) => b,
+            Err(e) => {
+                st.pinned.fetch_sub(n, Ordering::AcqRel);
+                return Err(e);
+            }
+        };
+        let map = match host::map_shared(hlen) {
+            Ok(m) => m,
+            Err(e) => {
+                st.pinned.fetch_sub(n, Ordering::AcqRel);
+                return Err(super::io_errno(&e));
+            }
+        };
+        let host = map.ptr();
+        // SAFETY: `map` is the live read-write mapping of `n` bytes at
+        // `host`, owned by the window from here on.
+        let Some(pa) = (unsafe { phys.map_device(host, n, true, Box::new(pinned(map))) }) else {
+            return Err(err(Errno::ENOMEM));
+        };
+        phys.write(pa, &bytes);
+        let obj = crate::vcpu::filemap::FileObj::device(Arc::clone(&phys), mem.allocator(), pa, n);
+        let map = crate::vcpu::filemap::FileMap {
+            obj: Some(obj),
+            pgoff: 0,
+            shared: true,
+            maywrite: true,
+            name: "/dev/nvidiactl (pinned)".into(),
+            dev: 6,
+            ino: file.inode(),
+        };
+        if mem.map_file(start, n, prot, map).is_err() {
+            return Err(err(Errno::ENOMEM));
+        }
+        let guest_fd = get32(a, abi::NVOS02_FD);
+        put64(a, abi::NVOS02_MEMORY, host as u64 + (va - start));
+        put32(a, abi::NVOS02_FD, u32::MAX);
+        let r = self.nv_call(file, abi::NV_ESC_RM_ALLOC_MEMORY, a);
+        put64(a, abi::NVOS02_MEMORY, va);
+        put32(a, abi::NVOS02_FD, guest_fd);
         Ok(r)
     }
 

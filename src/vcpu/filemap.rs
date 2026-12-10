@@ -945,7 +945,10 @@ mod tests {
         drop(retired);
         assert!(gone.load(Ordering::Acquire));
         // Its range is free again.
-        let dev = Box::new(DevPages([0; 2 * PS], Arc::new(std::sync::atomic::AtomicBool::new(false))));
+        let dev = Box::new(DevPages(
+            [0; 2 * PS],
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
         let host = dev.0.as_ptr().cast_mut();
         // SAFETY: as above.
         let again = unsafe { phys.map_device(host, PAGE_SIZE, true, dev) }.unwrap();

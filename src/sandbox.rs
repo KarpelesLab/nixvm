@@ -790,7 +790,7 @@ impl Sandbox {
         let cpu = backend.cpu_features();
         phase.end();
         let phase = Phase::start("guest memory and load");
-        let mut mem = GuestMemory::with_default_layout(self.config.mem_bytes);
+        let mut mem = self.guest_memory();
         // Page tables in the guest's own format, for its hardware MMU.
         mem.set_guest_arch(arch)
             .map_err(|e| Error::Config(format!("guest memory: {e:?}")))?;
@@ -1074,7 +1074,7 @@ impl Sandbox {
     /// and embeddable ahead of that.
     pub fn exec_elf(&self, elf: &[u8]) -> Result<i32, Error> {
         let arch = self.guest_arch(elf, "ELF image")?;
-        let mut mem = GuestMemory::with_default_layout(self.config.mem_bytes);
+        let mut mem = self.guest_memory();
         // Page tables in the guest's own format, for its hardware MMU.
         mem.set_guest_arch(arch)
             .map_err(|e| Error::Config(format!("guest memory: {e:?}")))?;
@@ -1113,6 +1113,22 @@ impl Sandbox {
         self.install_nvidia(&kernel, arch, backend.name())?;
         mem.calibrate_vdso(vcpu.as_ref());
         Ok(kernel.run(vcpu, mem)?)
+    }
+
+    /// The first process's address space. With the NVIDIA driver, 64 TiB:
+    /// CUDA reserves its unified address range at 1 TiB and up, past nixvm's
+    /// usual 1 TiB (and the top of the 47-bit half is nixvm's control block).
+    fn guest_memory(&self) -> GuestMemory {
+        if self.config.nvidia.is_some() {
+            const NVIDIA_VSIZE: u64 = 1 << 46;
+            GuestMemory::new_split(
+                crate::vcpu::mem::DEFAULT_GUEST_BASE,
+                NVIDIA_VSIZE,
+                self.config.mem_bytes.div_ceil(4096) * 4096,
+            )
+        } else {
+            GuestMemory::with_default_layout(self.config.mem_bytes)
+        }
     }
 
     /// The host's NVIDIA driver, if the builder was given it: only for an

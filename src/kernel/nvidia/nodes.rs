@@ -221,6 +221,19 @@ pub fn mounts(host: &NvidiaHost) -> Vec<(String, Box<dyn MountFs>)> {
             base_inode: INODES + 0x80,
         }),
     ));
+    // UVM's module, loaded too (else libcuda tries `modprobe nvidia-uvm`).
+    if host.has_uvm() {
+        out.push((
+            "/sys/module/nvidia_uvm".to_string(),
+            Box::new(Tree {
+                nodes: vec![
+                    (String::new(), Node::Dir),
+                    ("initstate".to_string(), Node::File(b"live\n".to_vec())),
+                ],
+                base_inode: INODES + 0x90,
+            }),
+        ));
+    }
     out.push((
         "/proc/driver/nvidia".to_string(),
         Box::new(Tree {

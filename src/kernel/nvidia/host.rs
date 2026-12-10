@@ -77,6 +77,13 @@ pub fn map(
     Ok(HostMap { ptr, len })
 }
 
+/// `len` bytes of fresh shared memory (a memfd's), mapped read-write: memory
+/// the driver can pin that the guest maps too.
+pub fn map_shared(len: usize) -> io::Result<HostMap> {
+    let fd = oscall::mem::create_shared(len)?;
+    map(&fd, 0, len, true, None)
+}
+
 /// `poll` the descriptor without waiting: the `POLLIN | POLLPRI` the driver
 /// reports when an event is waiting (`nvidia_poll`), `POLLERR`/`POLLHUP`.
 #[must_use]
