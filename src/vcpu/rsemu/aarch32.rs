@@ -42,18 +42,17 @@
 //!
 //! # ARMv8 additions
 //!
-//! A Cortex-A9 has none of ARMv8's AArch32 additions, which Linux/arm64's own
-//! kuser helpers use (`stlex`, `stlexd`; `crate::vcpu::kuser32`): those two
-//! are emulated here when they come out as Undefined Instruction exits.
+//! A Cortex-A9 has none of ARMv8's AArch32 additions (`ldaex`, `stlex`,
+//! `lda`, `stl`, `sevl`, the crypto instructions, ...): a program using them
+//! gets `SIGILL`, as on ARMv7 hardware. The kuser helpers
+//! (`crate::vcpu::kuser32`) are ARMv7 code and need none of them.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rsemu::core::error::BusError;
 use rsemu::core::exec::{Access, Exit as CoreExit, ExitMask, ExitReason, ExitingCore};
-use rsemu::core::space::{
-    AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, Region, RequesterId,
-};
+use rsemu::core::space::{AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, Region};
 use rsemu::cpu::arm::aprofile::cp::{
     AccessKind, Fault, Mmu, Pa, PhysMem as DescriptorMem, Regime, Va,
 };
@@ -516,165 +515,68 @@ impl A32 {
         self.port.clear();
     }
 
-    /// What a core exit means to nixvm's kernel; `None` when it was handled
-    /// here (an emulated instruction) and the guest runs on. A syscall leaves
+    /// What a core exit means to nixvm's kernel. A syscall leaves
     /// the pc on the `svc` (rsemu leaves it past), and `syscall` is set.
-    pub(super) fn exit_of(&self, e: CoreExit, syscall: &mut bool) -> Option<Exit> {
+    pub(super) fn exit_of(&self, e: CoreExit, syscall: &mut bool) -> Exit {
         if self.cpu.mode().0 != MODE_USR as u8 {
             // Not something a User-mode program can cause with every trap
             // armed.
-            return Some(Exit::Halt);
+            return Exit::Halt;
         }
         match e.reason {
             ExitReason::SYSCALL => {
                 self.cpu.set_pc(e.pc as u32);
                 *syscall = true;
-                Some(Exit::Syscall)
+                Exit::Syscall
             }
-            ExitReason::BREAKPOINT => Some(Exit::Breakpoint {
+            ExitReason::BREAKPOINT => Exit::Breakpoint {
                 pc: e.pc,
                 code: e.detail & 0xffff,
-            }),
+            },
             ExitReason::FAULT => match e.detail & fault_detail::VECTOR {
                 fault_detail::PREFETCH_ABORT | fault_detail::DATA_ABORT => {
                     let write = e.access == Access::Write;
                     // FS = 0b00001: an alignment fault (SIGBUS).
                     let fsr = fault_detail::fsr(e.detail);
                     if fsr & 0x40f == 0b0001 {
-                        Some(Exit::Misaligned {
+                        Exit::Misaligned {
                             addr: e.address,
                             write,
-                        })
+                        }
                     } else {
-                        Some(Exit::MemFault {
+                        Exit::MemFault {
                             addr: e.address,
                             write,
-                        })
+                        }
                     }
                 }
                 _ => self.undefined(e.pc),
             },
-            ExitReason::HALT => Some(Exit::Interrupted),
-            _ => Some(Exit::IllegalInstruction { pc: e.pc }),
+            ExitReason::HALT => Exit::Interrupted,
+            _ => Exit::IllegalInstruction { pc: e.pc },
         }
     }
 
-    /// An Undefined Instruction at `pc`: a Linux breakpoint, an ARMv8
-    /// instruction emulated here, or `SIGILL`.
-    fn undefined(&self, pc: u64) -> Option<Exit> {
+    /// An Undefined Instruction at `pc`: a Linux breakpoint or `SIGILL`.
+    fn undefined(&self, pc: u64) -> Exit {
         let va = pc as u32;
         if self.cpu.is_thumb() {
             let mut half = [0u8; 2];
             if self.read(va, &mut half, AccessKind::Fetch).is_ok()
                 && u16::from_le_bytes(half) == BREAKINST_THUMB
             {
-                return Some(Exit::Breakpoint { pc, code: 0 });
+                return Exit::Breakpoint { pc, code: 0 };
             }
-            return Some(Exit::IllegalInstruction { pc });
+            return Exit::IllegalInstruction { pc };
         }
         let mut word = [0u8; 4];
         if let Err(addr) = self.read(va, &mut word, AccessKind::Fetch) {
-            return Some(Exit::MemFault { addr, write: false });
+            return Exit::MemFault { addr, write: false };
         }
-        let word = u32::from_le_bytes(word);
-        if word == BREAKINST_ARM {
-            return Some(Exit::Breakpoint { pc, code: 0 });
+        if u32::from_le_bytes(word) == BREAKINST_ARM {
+            return Exit::Breakpoint { pc, code: 0 };
         }
-        match self.emulate_v8(word) {
-            Ok(true) => {
-                self.cpu.set_pc(va.wrapping_add(4));
-                None
-            }
-            Ok(false) => Some(Exit::IllegalInstruction { pc }),
-            Err(exit) => Some(exit),
-        }
-    }
-
-    /// Whether the condition of the ARM-state instruction `word` passes.
-    fn condition_passed(&self, word: u32) -> bool {
-        let cpsr = self.cpu.cpsr();
-        let (n, z, c, v) = (
-            cpsr & psr::N != 0,
-            cpsr & psr::Z != 0,
-            cpsr & psr::C != 0,
-            cpsr & psr::V != 0,
-        );
-        let cond = word >> 28;
-        let pass = match cond >> 1 {
-            0 => z,
-            1 => c,
-            2 => n,
-            3 => v,
-            4 => c && !z,
-            5 => n == v,
-            6 => !z && n == v,
-            _ => true,
-        };
-        // Odd conditions are the even ones negated; 0b1111 is not one.
-        cond != 0xf && pass != (cond & 1 != 0 && cond != 0xe)
-    }
-
-    /// Emulate ARMv8's `STLEX` and `STLEXD` (A32; DDI 0487 F5.1.229/231): a
-    /// store-exclusive with release semantics, which Linux/arm64's kuser
-    /// helpers use. `Ok(true)` when done, `Ok(false)` when `word` is
-    /// something else, `Err` for the fault it took.
-    fn emulate_v8(&self, word: u32) -> Result<bool, Exit> {
-        // cond 0001 1 sz(2) 0 Rn Rd 1110 1001 Rt: STLEX (sz 00), STLEXD (01),
-        // STLEXB (10), STLEXH (11).
-        if word & 0x0F90_0FF0 != 0x0180_0E90 || word >> 28 == 0xf {
-            return Ok(false);
-        }
-        if !self.condition_passed(word) {
-            return Ok(true);
-        }
-        let (rn, rd, rt) = ((word >> 16) & 0xf, (word >> 12) & 0xf, word & 0xf);
-        let bytes: u32 = match (word >> 21) & 3 {
-            0 => 4,
-            1 => 8,
-            2 => 1,
-            _ => 2,
-        };
-        if rn == 15 || rd == 15 || rt == 15 || (bytes == 8 && (rt & 1 != 0 || rt == 14)) {
-            return Ok(false);
-        }
-        let va = self.cpu.reg(rn as u8);
-        if !va.is_multiple_of(bytes) {
-            return Err(Exit::Misaligned {
-                addr: u64::from(va),
-                write: true,
-            });
-        }
-        // Translation first, pass or fail, as `ExclusiveMonitorsPass`.
-        if let Err(_fault) = self.tables.check(va, AccessKind::Write, false) {
-            return Err(Exit::MemFault {
-                addr: u64::from(va),
-                write: true,
-            });
-        }
-        std::sync::atomic::fence(Ordering::SeqCst);
-        let local = self.cpu.exclusive_tag() == Some(va & !31);
-        let me = RequesterId::ANONYMOUS;
-        let passed = local && self.port.store_exclusive(me, u64::from(va), bytes);
-        if passed {
-            let lo = self.cpu.reg(rt as u8);
-            let mut data = lo.to_le_bytes().to_vec();
-            if bytes == 8 {
-                data.extend_from_slice(&self.cpu.reg(rt as u8 + 1).to_le_bytes());
-            }
-            data.truncate(bytes as usize);
-            let stored = self.tables.write(u64::from(va), &data, MemAttrs::DEFAULT);
-            self.port.observe_store(me, u64::from(va), bytes);
-            self.port.settle();
-            if stored.is_err() {
-                return Err(Exit::MemFault {
-                    addr: u64::from(va),
-                    write: true,
-                });
-            }
-        }
-        self.cpu.set_reg(rd as u8, u32::from(!passed));
-        std::sync::atomic::fence(Ordering::SeqCst);
-        Ok(true)
+        Exit::IllegalInstruction { pc }
     }
 
     /// Read guest memory at `va` as the core would for `kind`; the faulting

@@ -460,7 +460,7 @@ impl RsemuVcpu {
         }
         let exit = if self.single_step {
             self.single_step = false;
-            match a.step().and_then(|e| a.exit_of(e, &mut self.in_syscall)) {
+            match a.step().map(|e| a.exit_of(e, &mut self.in_syscall)) {
                 Some(exit) => exit,
                 None => Exit::DebugTrap {
                     pc: a.pc(),
@@ -482,9 +482,7 @@ impl RsemuVcpu {
                 let (exit, ticks) = a.run(CHUNK);
                 spent += ticks;
                 if let Some(e) = exit {
-                    if let Some(exit) = a.exit_of(e, &mut self.in_syscall) {
-                        break exit;
-                    }
+                    break a.exit_of(e, &mut self.in_syscall);
                 } else if ticks == 0 {
                     break Exit::Interrupted;
                 }

@@ -80,11 +80,9 @@ const PROG: [u32; 42] = [
     0xef00_0000,
 ];
 
-/// `svc #0` in ARM state, where the kuser-helper tests return to.
-const SVC_AT: u64 = CODE + 0x14;
-
 /// An aarch64 address space with [`PROG`] at [`CODE`] (read/execute),
-/// "hello" at [`DATA`] (read/write), the kuser helpers' page at [`KUSER`]
+/// (and [`CALLER_PROG`] at [`CALLERS`]), "hello" at [`DATA`] (read/write),
+/// the kuser helpers' page at [`KUSER`]
 /// and a stack below [`STACK`], and a vcpu switched to AArch32 at
 /// `CODE + entry` (bit 0: Thumb).
 fn guest(entry: u64) -> (GuestMemory, Box<dyn Vcpu>) {
@@ -93,6 +91,8 @@ fn guest(entry: u64) -> (GuestMemory, Box<dyn Vcpu>) {
     mem.map(CODE, PAGE_SIZE, Prot::rx()).unwrap();
     let bytes: Vec<u8> = PROG.iter().flat_map(|w| w.to_le_bytes()).collect();
     mem.write_init(CODE, &bytes).unwrap();
+    let callers: Vec<u8> = CALLER_PROG.iter().flat_map(|w| w.to_le_bytes()).collect();
+    mem.write_init(CALLERS, &callers).unwrap();
     mem.map(DATA, PAGE_SIZE, Prot::rw()).unwrap();
     mem.write_init(DATA, b"hello").unwrap();
     mem.map(KUSER, PAGE_SIZE, Prot::rx()).unwrap();
@@ -398,63 +398,259 @@ fn breakpoints_and_undefined_instructions() {
     );
 }
 
-/// Call the kuser helper at `helper` (its 0xffff0xxx address) with `r0`–`r2`,
-/// returning to the `svc` at [`SVC_AT`].
-fn call_kuser(vcpu: &mut dyn Vcpu, mem: &mut GuestMemory, helper: u64, args: [u64; 3]) {
+/// Callers of the kuser helpers, at [`CALLERS`]: each calls the helper whose
+/// address is in `r4` the way a program does (`blx r4`, from ARM or from
+/// Thumb; the helpers are ARM code and return with `bx lr`), then saves the
+/// flags it returned with in `r5`.
+///
+/// ```text
+/// 00 arm_call:        blx r4; mrs r5,apsr; svc #0
+/// 0c thumb_call:      blx r4; mrs r5,apsr; svc #0         (Thumb)
+/// 14 add_loop:     1: ldr r0,[r6]; add r1,r0,#1; mov r2,r6; blx r4
+/// 24                  addcc r9,r9,#1; bcc 1b              (lost: retry)
+/// 2c                  subs r8,r8,#1; bne 1b; svc #0
+/// ```
+///
+/// `add_loop` is `__kuser_cmpxchg`'s documented `atomic_add`: add 1 to
+/// `*r6`, `r8` times, counting the retries in `r9`.
+const CALLER_PROG: [u32; 14] = [
+    0xe12f_ff34,
+    0xe10f_5000,
+    0xef00_0000,
+    0xf3ef_47a0,
+    0xdf00_8500,
+    0xe596_0000,
+    0xe280_1001,
+    0xe1a0_2006,
+    0xe12f_ff34,
+    0x3289_9001,
+    0x3aff_fff9,
+    0xe258_8001,
+    0x1aff_fff7,
+    0xef00_0000,
+];
+
+/// Where [`CALLER_PROG`] sits, in [`CODE`]'s page.
+const CALLERS: u64 = CODE + 0x800;
+const ARM_CALL: u64 = CALLERS;
+const THUMB_CALL: u64 = CALLERS + 0x0c;
+const ADD_LOOP: u64 = CALLERS + 0x14;
+
+/// `N`, `Z`, `C`, `V`.
+const NZCV: u64 = 0xf << 28;
+
+/// What a helper call left behind.
+struct Called {
+    r: [u64; 15],
+    /// The flags right after the helper returned.
+    flags: u64,
+}
+
+/// Call the kuser helper at `helper` (its 0xffff0xxx address, here in the
+/// page at [`KUSER`]) with `r0`–`r2` from ARM or Thumb code, with `flags`
+/// as the caller's NZCV and every other register a marker.
+fn call_kuser(
+    vcpu: &mut dyn Vcpu,
+    mem: &mut GuestMemory,
+    thumb: bool,
+    helper: u64,
+    args: [u64; 3],
+    flags: u64,
+) -> Called {
+    for i in 0..13 {
+        vcpu.set_reg(i, 0x1000_0000 + i as u64);
+    }
     for (i, a) in args.into_iter().enumerate() {
         vcpu.set_reg(i, a);
     }
-    vcpu.set_reg(14, SVC_AT);
-    vcpu.set_pc(KUSER + (helper & 0xfff));
+    vcpu.set_reg(4, KUSER + (helper & 0xfff));
+    vcpu.set_reg(13, STACK);
+    vcpu.set_rflags(0x10 | (flags & NZCV));
+    vcpu.set_pc(if thumb { THUMB_CALL | 1 } else { ARM_CALL });
     assert_eq!(run(vcpu, mem), Exit::Syscall);
-    assert_eq!(vcpu.pc(), SVC_AT);
+    let back = if thumb { THUMB_CALL + 6 } else { ARM_CALL + 8 };
+    assert_eq!(vcpu.pc(), back, "returned to the caller (thumb: {thumb})");
+    assert_eq!(vcpu.rflags() & T != 0, thumb, "in the caller's state");
+    Called {
+        r: std::array::from_fn(|i| vcpu.reg(i)),
+        flags: vcpu.reg(5) & NZCV,
+    }
+}
+
+/// Registers a helper's documented clobbers leave alone are as the caller
+/// set them: every one but `r0`, `r3`, `r5` (the caller's), `ip` and `lr`.
+fn assert_preserved(c: &Called, args: [u64; 3], helper: u64) {
+    assert_eq!(c.r[1], args[1], "r1");
+    assert_eq!(c.r[2], args[2], "r2");
+    assert_eq!(c.r[4], KUSER + (helper & 0xfff), "r4");
+    for (i, &r) in c.r.iter().enumerate().take(12).skip(6) {
+        assert_eq!(r, 0x1000_0000 + i as u64, "r{i}");
+    }
+    assert_eq!(c.r[13], STACK, "sp");
 }
 
 #[test]
-fn the_kuser_helpers_run_with_their_armv8_store_exclusives() {
+fn kuser_cmpxchg_swaps_or_reports_failure_from_arm_and_thumb() {
     let (mut mem, mut vcpu) = guest(0);
-    let hell = u64::from(u32::from_le_bytes(*b"hell"));
-    // __kuser_cmpxchg(hell, 99, DATA): swaps, returns 0 with C set.
-    call_kuser(
-        &mut *vcpu,
-        &mut mem,
-        kuser32::KUSER_CMPXCHG,
-        [hell, 99, DATA],
-    );
-    assert_eq!(vcpu.reg(0), 0);
-    assert_ne!(vcpu.rflags() & C, 0);
-    assert_eq!(mem.read_u32(DATA).unwrap(), 99);
-    // Again with the old value: no swap, nonzero, C clear.
-    call_kuser(
-        &mut *vcpu,
-        &mut mem,
-        kuser32::KUSER_CMPXCHG,
-        [hell, 5, DATA],
-    );
-    assert_ne!(vcpu.reg(0), 0);
-    assert_eq!(vcpu.rflags() & C, 0);
-    assert_eq!(mem.read_u32(DATA).unwrap(), 99);
-    // __kuser_cmpxchg64(&old, &new, ptr) with old at DATA+16, new at
-    // DATA+24 and the value at DATA+32.
-    mem.write(DATA + 16, &99u64.to_le_bytes()).unwrap();
-    mem.write(DATA + 24, &0x1122_3344_5566_7788u64.to_le_bytes())
-        .unwrap();
-    mem.write(DATA + 32, &99u64.to_le_bytes()).unwrap();
-    vcpu.flush_tlb();
-    call_kuser(
-        &mut *vcpu,
-        &mut mem,
-        kuser32::KUSER_CMPXCHG64,
-        [DATA + 16, DATA + 24, DATA + 32],
-    );
-    assert_eq!(vcpu.reg(0), 0);
-    let mut v = [0u8; 8];
-    mem.read(DATA + 32, &mut v).unwrap();
-    assert_eq!(u64::from_le_bytes(v), 0x1122_3344_5566_7788);
-    // __kuser_get_tls.
+    let ptr = DATA + 0x40;
+    for thumb in [false, true] {
+        mem.write(ptr, &7u32.to_le_bytes()).unwrap();
+        // *ptr == 7: stored, 0 and C set (whatever C was).
+        let args = [7, 0xdead_beef, ptr];
+        let c = call_kuser(&mut *vcpu, &mut mem, thumb, kuser32::KUSER_CMPXCHG, args, 0);
+        assert_eq!(c.r[0], 0, "success (thumb: {thumb})");
+        assert_ne!(c.flags & C, 0, "C set on success");
+        assert_eq!(mem.read_u32(ptr).unwrap(), 0xdead_beef);
+        assert_preserved(&c, args, kuser32::KUSER_CMPXCHG);
+        // *ptr != 7 now: nothing stored, nonzero and C clear.
+        let args = [7, 5, ptr];
+        let c = call_kuser(
+            &mut *vcpu,
+            &mut mem,
+            thumb,
+            kuser32::KUSER_CMPXCHG,
+            args,
+            NZCV,
+        );
+        assert_ne!(c.r[0], 0, "failure (thumb: {thumb})");
+        assert_eq!(c.flags & C, 0, "C clear on failure");
+        assert_eq!(mem.read_u32(ptr).unwrap(), 0xdead_beef);
+        assert_preserved(&c, args, kuser32::KUSER_CMPXCHG);
+    }
+}
+
+#[test]
+fn kuser_cmpxchg64_swaps_or_reports_failure_from_arm_and_thumb() {
+    let (mut mem, mut vcpu) = guest(0);
+    let (old, new, ptr) = (DATA + 0x40, DATA + 0x48, DATA + 0x50);
+    let put = |mem: &mut GuestMemory, at: u64, v: u64| mem.write(at, &v.to_le_bytes()).unwrap();
+    let get = |mem: &GuestMemory, at: u64| {
+        let mut b = [0u8; 8];
+        mem.read(at, &mut b).unwrap();
+        u64::from_le_bytes(b)
+    };
+    let args = [old, new, ptr];
+    for thumb in [false, true] {
+        put(&mut mem, ptr, 0x0123_4567_89ab_cdef);
+        put(&mut mem, old, 0x0123_4567_89ab_cdef);
+        put(&mut mem, new, 0x1122_3344_5566_7788);
+        let c = call_kuser(
+            &mut *vcpu,
+            &mut mem,
+            thumb,
+            kuser32::KUSER_CMPXCHG64,
+            args,
+            0,
+        );
+        assert_eq!(c.r[0], 0, "success (thumb: {thumb})");
+        assert_ne!(c.flags & C, 0, "C set on success");
+        assert_eq!(get(&mem, ptr), 0x1122_3344_5566_7788);
+        assert_eq!(get(&mem, old), 0x0123_4567_89ab_cdef, "*oldval untouched");
+        assert_preserved(&c, args, kuser32::KUSER_CMPXCHG64);
+        // Low words equal, high words not: no swap.
+        put(&mut mem, old, 0x0123_4567_5566_7788);
+        put(&mut mem, new, 0x0bad);
+        let c = call_kuser(
+            &mut *vcpu,
+            &mut mem,
+            thumb,
+            kuser32::KUSER_CMPXCHG64,
+            args,
+            NZCV,
+        );
+        assert_ne!(c.r[0], 0, "failure on the high word (thumb: {thumb})");
+        assert_eq!(c.flags & C, 0, "C clear on failure");
+        assert_eq!(get(&mem, ptr), 0x1122_3344_5566_7788);
+        assert_preserved(&c, args, kuser32::KUSER_CMPXCHG64);
+        // High words equal, low words not: no swap either.
+        put(&mut mem, old, 0x1122_3344_0000_0000);
+        let c = call_kuser(
+            &mut *vcpu,
+            &mut mem,
+            thumb,
+            kuser32::KUSER_CMPXCHG64,
+            args,
+            NZCV,
+        );
+        assert_ne!(c.r[0], 0, "failure on the low word (thumb: {thumb})");
+        assert_eq!(c.flags & C, 0);
+        assert_eq!(get(&mem, ptr), 0x1122_3344_5566_7788);
+    }
+}
+
+#[test]
+fn kuser_memory_barrier_and_get_tls_clobber_nothing() {
+    let (mut mem, mut vcpu) = guest(0);
     vcpu.set_tls(0x7700_0000);
-    call_kuser(&mut *vcpu, &mut mem, kuser32::KUSER_GET_TLS, [0; 3]);
-    assert_eq!(vcpu.reg(0), 0x7700_0000);
+    for thumb in [false, true] {
+        for flags in [0, NZCV, C] {
+            let args = [0x1000_0000, 0x1000_0001, 0x1000_0002];
+            let c = call_kuser(
+                &mut *vcpu,
+                &mut mem,
+                thumb,
+                kuser32::KUSER_MEMORY_BARRIER,
+                args,
+                flags,
+            );
+            assert_eq!(c.r[0], args[0], "r0 (thumb: {thumb})");
+            assert_eq!(c.r[3], 0x1000_0003, "r3");
+            assert_eq!(c.r[12], 0x1000_000c, "ip");
+            assert_eq!(c.flags, flags, "flags");
+            assert_preserved(&c, args, kuser32::KUSER_MEMORY_BARRIER);
+            let c = call_kuser(
+                &mut *vcpu,
+                &mut mem,
+                thumb,
+                kuser32::KUSER_GET_TLS,
+                args,
+                flags,
+            );
+            assert_eq!(c.r[0], 0x7700_0000, "TPIDRURO (thumb: {thumb})");
+            assert_eq!(c.r[3], 0x1000_0003, "r3");
+            assert_eq!(c.r[12], 0x1000_000c, "ip");
+            assert_eq!(c.flags, flags, "flags");
+            assert_preserved(&c, args, kuser32::KUSER_GET_TLS);
+        }
+    }
+}
+
+/// Two tasks in two address spaces sharing a page (`MAP_SHARED`, across
+/// `fork`), on two host threads at once, each adding 1 to the same counter
+/// with `__kuser_cmpxchg` many times: no increment is lost.
+#[test]
+fn kuser_cmpxchg_is_atomic_across_host_threads() {
+    const SHARED: u64 = 0x6_0000;
+    const ADDS: u64 = 20_000;
+    let (mut mem, mut vcpu) = guest(0);
+    mem.map_shared_anon(SHARED, PAGE_SIZE, Prot::rw()).unwrap();
+    mem.write(SHARED, &0u32.to_le_bytes()).unwrap();
+    let child = vcpu.fork().unwrap();
+    let child_mem = mem.fork();
+    vcpu.flush_tlb();
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let task = |mut vcpu: Box<dyn Vcpu>, mut mem: GuestMemory| {
+        let start = Arc::clone(&start);
+        std::thread::spawn(move || {
+            vcpu.set_reg(4, KUSER + (kuser32::KUSER_CMPXCHG & 0xfff));
+            vcpu.set_reg(6, SHARED);
+            vcpu.set_reg(8, ADDS);
+            vcpu.set_reg(9, 0);
+            vcpu.set_rflags(0x10);
+            vcpu.set_pc(ADD_LOOP);
+            start.wait();
+            assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+            assert_eq!(vcpu.pc(), ADD_LOOP + 0x20);
+            assert_eq!(vcpu.reg(8), 0, "all adds done");
+            (vcpu.reg(9), mem)
+        })
+    };
+    let a = task(vcpu, mem);
+    let b = task(child, child_mem);
+    let (retries_a, mem) = a.join().unwrap();
+    let (retries_b, _) = b.join().unwrap();
+    eprintln!("kuser_cmpxchg contention: {retries_a} + {retries_b} retries");
+    assert_eq!(u64::from(mem.read_u32(SHARED).unwrap()), 2 * ADDS);
 }
 
 /// The monitor serializes store-exclusives across host threads: of two

@@ -5,9 +5,9 @@
 //!
 //! - `[vectors]` at [`VECTORS_BASE`] (0xffff0000), read and execute only
 //!   (never writable, not even by `mprotect`: no `VM_MAYWRITE`), with the
-//!   *kuser helpers* in its last 160 bytes, arm64's `kuser32.S` (ARM code;
-//!   ARMv8 has `ldrexd`, `stlex`, `dmb ish`): [`vectors_page`], mapped as
-//!   [`VECTORS`] says.
+//!   *kuser helpers* in its last 160 bytes (ARMv7 ARM code written to their
+//!   documented interface, so any ARMv7 or later core runs them):
+//!   [`vectors_page`], mapped as [`VECTORS`] says.
 //! - `[sigpage]`, one page wherever `get_unmapped_area` puts it (the first
 //!   free page top-down, mapped after the program and its interpreter),
 //!   read and execute (writable by `mprotect`, `VM_MAYWRITE`, so a debugger
@@ -64,54 +64,67 @@ pub const KUSER_GET_TLS: u64 = 0xffff_0fe0;
 /// `__kuser_helper_version`: how many 32-byte helper slots there are.
 pub const KUSER_HELPER_VERSION: u64 = 0xffff_0ffc;
 
-/// The kuser helpers, `arch/arm64/kernel/kuser32.S`, as its `.inst` words
-/// (little-endian ARM code; checked against `llvm-mc -triple=armv8a`), each
-/// helper 32-byte aligned, copied to the end of the vectors page
-/// (`aarch32_alloc_kuser_vdso_page`): 0xffff0f60-0xffff1000.
+/// The kuser helpers, written for this table from their documented interface
+/// (Linux's `Documentation/arch/arm/kernel_user_helpers.rst`) as ARMv7-A ARM
+/// code that also runs on an ARMv8 core in AArch32: `ldrex`/`strex`,
+/// `ldrexd`/`strexd` (ARMv6K), `dmb ish`, `bx lr`, nothing newer, so a
+/// Cortex-A9 decodes every word. Little-endian words, assembled from the
+/// source in the comments with clang 22 (`clang --target=armv7a-linux-gnueabihf
+/// -marm -c`, `llvm-objcopy -O binary`), each helper at its fixed 32-byte
+/// slot, copied to the end of the vectors page: 0xffff0f60-0xffff1000.
+///
+/// Both compare-and-swaps are full barriers: `dmb ish` before the first
+/// `ldrex` and after the swap (the tail call to `__kuser_memory_barrier`, as
+/// a slot holds only eight instructions). They return `0` in `r0` with `C`
+/// set when they stored, nonzero with `C` clear when `*ptr` differed: `rsbs
+/// r0, r3, #0` computes `0 - r3`, which borrows (clears `C`) unless `r3` is
+/// zero. A lost reservation (`strex` answering 1) retries.
 const KUSER: [u32; 40] = [
-    // __kuser_cmpxchg64: 0xffff0f60
-    0xe92d_00f0, // push      {r4, r5, r6, r7}
-    0xe1c0_40d0, // ldrd      r4, r5, [r0]
-    0xe1c1_60d0, // ldrd      r6, r7, [r1]
-    0xe1b2_0f9f, // 1: ldrexd r0, r1, [r2]
-    0xe030_3004, // eors      r3, r0, r4
-    0x0031_3005, // eoreqs    r3, r1, r5
-    0x01a2_3e96, // stlexdeq  r3, r6, [r2]
-    0x0333_0001, // teqeq     r3, #1
-    0x0aff_fff9, // beq       1b
-    0xf57f_f05b, // dmb       ish
-    0xe273_0000, // rsbs      r0, r3, #0
-    0xe8bd_00f0, // pop       {r4, r5, r6, r7}
-    0xe12f_ff1e, // bx        lr
+    // __kuser_cmpxchg64(r0 = &old, r1 = &new, r2 = ptr): 0xffff0f60 (two
+    // slots; 0xffff0f80 is not an entry point). Clobbers r3 and flags.
+    0xe92d_00f2, //     push      {r1, r4, r5, r6, r7}  @ r1: not a clobber
+    0xe1c0_40d0, //     ldrd      r4, r5, [r0]          @ old
+    0xe1c1_60d0, //     ldrd      r6, r7, [r1]          @ new
+    0xf57f_f05b, //     dmb       ish
+    0xe1b2_0f9f, // 1:  ldrexd    r0, r1, [r2]
+    0xe030_3004, //     eors      r3, r0, r4
+    0x0031_3005, //     eorseq    r3, r1, r5            @ r3 == 0: *ptr == old
+    0x01a2_3f96, //     strexdeq  r3, r6, r7, [r2]      @ r3 = 0 stored, 1 lost
+    0x0333_0001, //     teqeq     r3, #1
+    0x0aff_fff9, //     beq       1b                    @ lost: retry
+    0xe273_0000, //     rsbs      r0, r3, #0
+    0xe8bd_00f2, //     pop       {r1, r4, r5, r6, r7}
+    0xea00_0002, //     b         __kuser_memory_barrier
     0,
     0,
-    0, // .align 5
-    // __kuser_memory_barrier: 0xffff0fa0
-    0xf57f_f05b, // dmb       ish
-    0xe12f_ff1e, // bx        lr
-    0,
-    0,
-    0,
-    0,
-    0,
-    0, // .align 5
-    // __kuser_cmpxchg: 0xffff0fc0
-    0xe192_3f9f, // 1: ldrex  r3, [r2]
-    0xe053_3000, // subs      r3, r3, r0
-    0x0182_3e91, // stlexeq   r3, r1, [r2]
-    0x0333_0001, // teqeq     r3, #1
-    0x0aff_fffa, // beq       1b
-    0xf57f_f05b, // dmb       ish
-    0xe273_0000, // rsbs      r0, r3, #0
-    0xe12f_ff1e, // bx        lr
-    // __kuser_get_tls: 0xffff0fe0
-    0xee1d_0f70, // mrc       p15, 0, r0, c13, c0, 3
-    0xe12f_ff1e, // bx        lr
+    0, // .balign 32, 0
+    // __kuser_memory_barrier(): 0xffff0fa0
+    0xf57f_f05b, //     dmb       ish
+    0xe12f_ff1e, //     bx        lr
     0,
     0,
     0,
     0,
-    0, // .rep 5; .word 0
+    0,
+    0, // .balign 32, 0
+    // __kuser_cmpxchg(r0 = old, r1 = new, r2 = ptr): 0xffff0fc0. Clobbers
+    // r3 and flags.
+    0xf57f_f05b, //     dmb       ish
+    0xe192_3f9f, // 1:  ldrex     r3, [r2]
+    0xe053_3000, //     subs      r3, r3, r0            @ r3 == 0: *ptr == old
+    0x0182_3f91, //     strexeq   r3, r1, [r2]          @ r3 = 0 stored, 1 lost
+    0x0333_0001, //     teqeq     r3, #1
+    0x0aff_fffa, //     beq       1b                    @ lost: retry
+    0xe273_0000, //     rsbs      r0, r3, #0
+    0xeaff_ffef, //     b         __kuser_memory_barrier
+    // __kuser_get_tls(): 0xffff0fe0
+    0xee1d_0f70, //     mrc       p15, 0, r0, c13, c0, 3  @ TPIDRURO
+    0xe12f_ff1e, //     bx        lr
+    0,
+    0,
+    0,
+    0,
+    0, // .space 20, 0
     // __kuser_helper_version: 0xffff0ffc
     (KUSER_BYTES >> 5) as u32,
 ];
@@ -209,19 +222,39 @@ mod tests {
         assert_eq!(v.len(), PAGE);
         assert!(v[..PAGE - KUSER_BYTES].iter().all(|&b| b == 0));
         assert_eq!(word(&v, KUSER_HELPER_VERSION), 5);
-        assert_eq!(word(&v, KUSER_CMPXCHG64), 0xe92d_00f0); // push
+        assert_eq!(word(&v, KUSER_CMPXCHG64), 0xe92d_00f2); // push
         assert_eq!(word(&v, KUSER_MEMORY_BARRIER), 0xf57f_f05b); // dmb ish
-        assert_eq!(word(&v, KUSER_CMPXCHG), 0xe192_3f9f); // ldrex
+        assert_eq!(word(&v, KUSER_CMPXCHG), 0xf57f_f05b); // dmb ish
+        assert_eq!(word(&v, KUSER_CMPXCHG + 4), 0xe192_3f9f); // ldrex
         assert_eq!(word(&v, KUSER_GET_TLS), 0xee1d_0f70); // mrc TPIDRURO
         assert_eq!(word(&v, KUSER_GET_TLS + 4), 0xe12f_ff1e); // bx lr
         assert_eq!(KUSER_CMPXCHG64, VECTORS_BASE + (PAGE - KUSER_BYTES) as u64);
-        // Each `beq 1b` goes back to its `ldrex`: pc + 8 + 4 * imm24.
+        // Each branch goes to pc + 8 + 4 * imm24: `beq 1b` back to its
+        // `ldrex`, the tail `b` to `__kuser_memory_barrier`.
         let target = |at: u64| {
             let imm = i64::from((word(&v, at) << 8) as i32 >> 8);
             (at as i64 + 8 + 4 * imm) as u64
         };
-        assert_eq!(target(KUSER_CMPXCHG64 + 32), KUSER_CMPXCHG64 + 12);
-        assert_eq!(target(KUSER_CMPXCHG + 16), KUSER_CMPXCHG);
+        assert_eq!(target(KUSER_CMPXCHG64 + 36), KUSER_CMPXCHG64 + 16);
+        assert_eq!(target(KUSER_CMPXCHG64 + 48), KUSER_MEMORY_BARRIER);
+        assert_eq!(target(KUSER_CMPXCHG + 20), KUSER_CMPXCHG + 4);
+        assert_eq!(target(KUSER_CMPXCHG + 28), KUSER_MEMORY_BARRIER);
+    }
+
+    /// Nothing past ARMv7: the exclusives are ARMv6K's (`ldrex`, `strex`,
+    /// `ldrexd`, `strexd`: bits 11:8 all ones), never ARMv8's
+    /// acquire/release forms (`ldaex`, `stlex`, ...: bits 11:8 `11x0`).
+    #[test]
+    fn kuser_helpers_use_no_armv8_exclusives() {
+        let mut exclusives = 0;
+        for w in KUSER {
+            // cond 0001 1xxx xxxx xxxx xxxx 1001 xxxx: the exclusives.
+            if w & 0x0f80_00f0 == 0x0180_0090 {
+                assert_eq!(w & 0xf00, 0xf00, "{w:#010x} is an ARMv8 exclusive");
+                exclusives += 1;
+            }
+        }
+        assert_eq!(exclusives, 4);
     }
 
     #[test]
