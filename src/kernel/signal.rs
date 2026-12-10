@@ -1161,12 +1161,12 @@ impl Kernel {
 /// arm64's `__NR_restart_syscall`.
 const NR_A64_RESTART_SYSCALL: u64 = 128;
 
-/// What `restart_syscall` resumes ([`ProcInfo::restart_block`]): a relative
+/// What `restart_syscall` resumes ([`ProcInfo::restart_block`](super::ProcInfo::restart_block)): a relative
 /// `nanosleep`/`clock_nanosleep` a signal cut short (`hrtimer_nanosleep`'s
 /// block), which sleeps on to the same deadline.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RestartBlock {
-    /// When the sleep ends, on the clock of [`ProcInfo::wake_deadline`].
+    /// When the sleep ends, on the clock of [`ProcInfo::wake_deadline`](super::ProcInfo::wake_deadline).
     pub(super) deadline: u128,
     /// The call it was, run again with its deadline (and so its `rem`
     /// written as it was): its number in the caller's table, whether
@@ -1217,6 +1217,8 @@ impl Kernel {
         let Some((nr, compat)) = t.ret_nr else {
             return;
         };
+        // (Read as the task is now: an `execve` may have changed its state.)
+        let aarch32 = vcpu.aarch32();
         // Only with a signal to look for (`TIF_SIGPENDING`), and only once:
         // the call is forgotten.
         if nr as u32 == u32::MAX || !(sigpending || t.inject.is_some()) {
@@ -1224,12 +1226,12 @@ impl Kernel {
         }
         t.ret_nr = Some((u64::MAX, compat));
         vcpu.settle_syscall_return();
-        let retval = if compat {
+        let retval = if aarch32 {
             i64::from(vcpu.reg(0) as u32 as i32)
         } else {
             vcpu.reg(0) as i64
         };
-        let thumb = compat && vcpu.rflags() as u32 & crate::abi::arch::arm::signal::CPSR_T != 0;
+        let thumb = aarch32 && vcpu.rflags() as u32 & crate::abi::arch::arm::signal::CPSR_T != 0;
         let cont = vcpu.pc();
         let restart = cont.wrapping_sub(if thumb { 2 } else { 4 });
         if matches!(

@@ -155,8 +155,9 @@ const USER_DEBUGREG: u64 = 848;
 const I387_IA32_SIZE: usize = 108;
 const AUDIT_ARCH_I386: u32 = 0x4000_0003;
 const AUDIT_ARCH_ARM: u32 = 0x4000_0028;
-/// x86-64 `execveat`.
+/// x86-64 `execveat`, and arm64's.
 const EXECVEAT: u64 = 322;
+const A64_EXECVEAT: u64 = 281;
 
 /// What kind of stop a tracee is in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2443,12 +2444,14 @@ impl Kernel {
             // `orig_rax` at the stops in the new image: the call made; after
             // `rt_sigreturn`, -1 (`restore_sigcontext`).
             t.ret_nr = execed.map(|_| {
-                let nr = match cx.cur.last_syscall.0 {
-                    EXECVEAT if cx.ia32 => 358,
-                    _ if cx.ia32 => 11,
-                    nr => nr,
+                // (An i386 or ARM call's number is its own table's.)
+                let nr = match (self.arch, cx.cur.last_syscall.0) {
+                    (Arch::X86_64, EXECVEAT) if cx.ia32 => 358,
+                    (Arch::Aarch64, A64_EXECVEAT) if cx.arm32 => 387,
+                    _ if cx.ia32 || cx.arm32 => 11,
+                    (_, nr) => nr,
                 };
-                (nr, cx.ia32)
+                (nr, cx.ia32 || cx.arm32)
             });
             let traced = t.tracer != 0;
             let exit_stop = traced && t.syscall_trace;
