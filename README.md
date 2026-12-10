@@ -264,6 +264,49 @@ let code = az
 Packages are x86-64 (`linux.amd64`), as `makeroot.sh` is; they run on KVM, or
 on the interpreter elsewhere.
 
+## One-shot conversions
+
+`nixvm convert` (or `nixvm magick`) and `nixvm ffprobe` run ImageMagick or
+FFmpeg's `ffprobe` once on a file that may be hostile. If the input exploits
+the tool, the exploit finds only the input and an empty output directory, and
+it all goes away when the command ends:
+
+```console
+$ nixvm convert photo.png -resize 50% small.jpg
+$ nixvm magick -size 64x48 xc:red red.png
+$ nixvm ffprobe -v error -show_entries format=duration -of csv=p=0 clip.mp4
+$ nixvm ffprobe -show_format https://example.com/video.mp4
+```
+
+Arguments naming host files are inputs: their bytes are copied into memory
+and given to the guest read-only, at `/in`. For convert/magick the last
+argument is the output: the tool writes it to an empty in-memory `/out`, and
+once it exits 0, that file (plus ImageMagick's numbered `small-0.jpg`, …
+frames, which never replace an existing file) is written to the host path.
+Nothing else comes back: other names, symlinks, directories are left behind,
+and a failed or killed run writes nothing. The guest has no `/work`, no host
+directory, and no network (an `ffprobe` URL input — http, https, rtsp, rtmp
+— gets it internet access, the host's loopback and private networks
+excepted); stdout, stderr and the exit code are the tool's. `--timeout`
+(60 s by default), `--mem` (2G) and `--max-output` (1G) come before the tool's
+arguments. Warm, a convert takes about 0.35 s: the root `makeroot.sh` makes is
+kept as a snapshot in the package cache (`roots/`) and loaded into a fresh
+tmpfs each run.
+
+From Rust, `nixvm::oneshot::Job` does the same with bytes in and bytes out:
+
+```rust
+use nixvm::{azusa, oneshot::Job};
+let az = azusa::open(&azusa::default_cache_dir())?;
+let out = Job::new(["magick", "/in/a.png", "/out/a.jpg"])
+    .input("a.png", std::fs::read("photo.png")?)
+    .output("a.jpg")
+    .run(&az)?;
+if out.success() {
+    std::fs::write("photo.jpg", &out.files[0].data)?;
+}
+```
+
 ## Run Docker images
 
 Docker without dockerd: nixvm pulls an image (or reads a `docker save` /

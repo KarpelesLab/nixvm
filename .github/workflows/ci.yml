@@ -266,12 +266,13 @@ jobs:
 
       # AzusaOS: /pkg/main from the signed package database, the root made by
       # makeroot.sh in the guest, then bash, coreutils and python from it.
-      # Its packages are x86-64 builds.
+      # Its packages are x86-64 builds. Then the one-shot convert/ffprobe runs
+      # (tests/oneshot.rs), a hostile command among them.
       - name: Run the AzusaOS tests
         if: matrix.backend == 'kvm'
         run: |
           set -o pipefail
-          cargo test --features apkg --test azusa -- --nocapture 2>&1 | tee azusa.log
+          cargo test --features apkg --test azusa --test oneshot -- --nocapture 2>&1 | tee azusa.log
           if grep -q 'skipping' azusa.log; then
             echo '::error::an AzusaOS test skipped itself'
             exit 1
