@@ -310,6 +310,10 @@ fn new_space_id() -> u64 {
 /// The most pages one demand fault backs: 64 KiB, Linux's `fault_around_bytes`.
 const FAULT_AROUND_MAX: u64 = 16;
 
+/// The window of a file mapping's pages one fault maps, of those the file
+/// has: 128 KiB, a page source's run ([`super::filemap::SOURCE_RUN`]).
+const FILE_FAULT_AROUND: u64 = super::filemap::SOURCE_RUN;
+
 impl std::fmt::Debug for GuestMemory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GuestMemory")
@@ -1345,11 +1349,14 @@ impl GuestMemory {
         }
     }
 
-    /// After a file page's fault: put in the pages after it that the file
-    /// already has (up to [`FAULT_AROUND_MAX`], within the mapping, the same
-    /// page table and protection), as Linux's fault-around maps what's in the
-    /// page cache — a code page the JIT wrote through its writable view,
-    /// say, the first time its executable view runs it.
+    /// After a file page's fault: put in the pages around it that the file
+    /// already has (the aligned [`FILE_FAULT_AROUND`] pages of the file it's
+    /// in, within the mapping, the same page table and protection), as
+    /// Linux's fault-around maps what's in the page cache — a code page the
+    /// JIT wrote through its writable view, say, the first time its
+    /// executable view runs it. The window is a page source's run: reading
+    /// the page in brought all of them, and each one mapped now is a fault
+    /// (a VM exit) the guest doesn't take.
     fn file_fault_around(&mut self, p: usize) {
         let Some((start, vma)) = self.file_at(p) else {
             return;
@@ -1357,14 +1364,20 @@ impl GuestMemory {
         let Some(obj) = vma.map.obj.clone() else {
             return;
         };
-        let pgoff = vma.map.pgoff + (p - start) as u64;
-        let room = (start + vma.pages - p - 1).min(FAULT_AROUND_MAX as usize - 1);
-        let table_end = (self.page_base(p) | 0x1f_ffff) + 1;
+        let (vma_pgoff, vma_pages) = (vma.map.pgoff, vma.pages as u64);
+        let pgoff = vma_pgoff + (p - start) as u64;
+        let window = pgoff - pgoff % FILE_FAULT_AROUND;
+        let lo = window.max(vma_pgoff);
+        let hi = (window + FILE_FAULT_AROUND).min(vma_pgoff + vma_pages);
+        let table = self.page_base(p) & !0x1f_ffff;
         let prot = self.prot[p];
-        for (idx, _) in obj.pages_in(pgoff + 1, pgoff + 1 + room as u64) {
-            let q = p + (idx - pgoff) as usize;
+        for (idx, _) in obj.pages_in(lo, hi) {
+            if idx == pgoff {
+                continue;
+            }
+            let q = start + (idx - vma_pgoff) as usize;
             let va = self.page_base(q);
-            if va >= table_end
+            if va & !0x1f_ffff != table
                 || !self.mapped[q]
                 || self.prot[q] != prot
                 || self.space.translate(va, &self.phys).is_some()
@@ -2672,6 +2685,24 @@ mod tests {
         assert_eq!(read(), size);
         // Past the end of the file: SIGBUS.
         assert_eq!(m.file_fault(0x1_0000 + 4 * PAGE_SIZE), FileFault::Bus);
+    }
+
+    #[test]
+    fn a_file_fault_maps_its_whole_run_around_it() {
+        let mut m = GuestMemory::new(0x1_0000, 64 * PAGE_SIZE);
+        let run = super::super::filemap::SOURCE_RUN;
+        sourced_map(&mut m, (run + 8) * PAGE_SIZE, run + 8, false);
+        let mapped = |m: &GuestMemory, page: u64| {
+            m.space
+                .translate(0x1_0000 + page * PAGE_SIZE, &m.phys)
+                .is_some()
+        };
+        assert_eq!(m.file_fault(0x1_0000 + 5 * PAGE_SIZE), FileFault::Resolved);
+        assert!(
+            (0..run).all(|p| mapped(&m, p)),
+            "the run, before the page too"
+        );
+        assert!(!mapped(&m, run), "not the next run");
     }
 
     #[test]
