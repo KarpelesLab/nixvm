@@ -218,7 +218,8 @@ static void check_stop(pid_t c) {
   CHECK(ptrace(PTRACE_GETFPXREGS, c, 0, &fx) == 0, "GETFPXREGS: %m");
   CHECK(fx.cwd == 0x27f && (fx.mxcsr & 0xffc0) == 0x1f80,
         "fxsave cwd %#x mxcsr %#lx", fx.cwd, fx.mxcsr);
-  unsigned char buf[4096];
+  /* Room for the whole XSAVE area: AMX makes it ~11 KiB on a real CPU. */
+  static unsigned char buf[32768];
   iov = (struct iovec){buf, sizeof buf};
   CHECK(ptrace(PTRACE_GETREGSET, c, NT_PRFPREG, &iov) == 0 &&
             iov.iov_len == 108 && memcmp(buf, &fp, 108) == 0,
