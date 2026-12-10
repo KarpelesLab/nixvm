@@ -14,6 +14,13 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+/* musl's sched_setscheduler and sched_setparam are stubs (ENOSYS): the
+ * system calls, as glibc's are. */
+#ifndef __GLIBC__
+#include <sys/syscall.h>
+#define sched_setscheduler(p, pol, sp) syscall(SYS_sched_setscheduler, p, pol, sp)
+#define sched_setparam(p, sp) syscall(SYS_sched_setparam, p, sp)
+#endif
 
 #define CHECK(c)                                                               \
     do {                                                                       \

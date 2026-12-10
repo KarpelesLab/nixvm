@@ -79,6 +79,21 @@ static long arg0_of(pid_t p) { regs_t r; get_regs(p, &r); return (long)r.regs[0]
 static void set_arg0(pid_t p, long v) { regs_t r; get_regs(p, &r); r.regs[0] = v; set_regs(p, &r); }
 static long ret_of(pid_t p) { return arg0_of(p); }
 static void set_ret(pid_t p, long v) { set_arg0(p, v); }
+#elif defined(__arm__)
+/* 32-bit ARM: PTRACE_GETREGS's struct pt_regs (r0-r15, cpsr, orig_r0); the
+ * number is r7, and PTRACE_SET_SYSCALL changes it. */
+#ifndef PTRACE_SET_SYSCALL
+#define PTRACE_SET_SYSCALL 23
+#endif
+typedef struct { unsigned long uregs[18]; } regs_t;
+static void get_regs(pid_t p, regs_t *r) { CHECK(ptrace(PTRACE_GETREGS, p, 0, r) == 0); }
+static void set_regs(pid_t p, regs_t *r) { CHECK(ptrace(PTRACE_SETREGS, p, 0, r) == 0); }
+static long nr_of(pid_t p) { regs_t r; get_regs(p, &r); return (long)r.uregs[7]; }
+static void set_nr(pid_t p, long v) { CHECK(ptrace(PTRACE_SET_SYSCALL, p, 0, (void *)v) == 0); }
+static long arg0_of(pid_t p) { regs_t r; get_regs(p, &r); return (long)r.uregs[0]; }
+static void set_arg0(pid_t p, long v) { regs_t r; get_regs(p, &r); r.uregs[0] = v; set_regs(p, &r); }
+static long ret_of(pid_t p) { return arg0_of(p); }
+static void set_ret(pid_t p, long v) { set_arg0(p, v); }
 #else
 #error "unsupported architecture"
 #endif

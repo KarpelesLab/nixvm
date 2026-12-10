@@ -17,7 +17,8 @@
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL: %s (line %d, errno %d)\n", #c, __LINE__, errno); exit(1); } } while (0)
 
-#ifdef __aarch64__
+/* A 32-bit ARM program runs on arm64 here, which runs these aarch64 images. */
+#if defined(__aarch64__) || defined(__arm__)
 #define MACHINE 183
 #define OTHER_MACHINE 62
 /* mov x0, #42; mov x8, #93 (exit); svc #0 */

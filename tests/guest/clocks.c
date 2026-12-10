@@ -28,6 +28,16 @@
 #include <sys/timex.h>
 #include <sys/wait.h>
 #include <time.h>
+/* A 32-bit musl (time64: its timespec has a 64-bit tv_sec) names only the
+ * time64 calls, which take that timespec. */
+#if !defined(SYS_clock_gettime) && defined(SYS_clock_gettime64)
+#define SYS_clock_gettime SYS_clock_gettime64
+#define SYS_clock_settime SYS_clock_settime64
+#define SYS_clock_getres SYS_clock_getres_time64
+#define SYS_clock_nanosleep SYS_clock_nanosleep_time64
+#define SYS_timer_gettime SYS_timer_gettime64
+#define SYS_timer_settime SYS_timer_settime64
+#endif
 #include <unistd.h>
 
 static int failures;
@@ -522,6 +532,10 @@ static void *vdso_sym(const char *ver, const char *name)
  * the id as the 32-bit clockid_t it is. */
 static void test_vdso(void)
 {
+#if !defined(__x86_64__) && !defined(__aarch64__)
+    /* A 32-bit program: no 64-bit vDSO to look at. */
+    return;
+#endif
 #ifdef __aarch64__
     int (*cgt)(long, struct timespec *) = vdso_sym("LINUX_2.6.39", "__kernel_clock_gettime");
     int (*cgr)(long, struct timespec *) = vdso_sym("LINUX_2.6.39", "__kernel_clock_getres");

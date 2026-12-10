@@ -88,7 +88,7 @@ static int maps_names(void *addr, const char *what) {
 static void double_mapping(void) {
   /* .NET's W^X: an RW view and an RX view of the same memfd pages. */
   int fd = mfd("doublemapper", MFD_CLOEXEC, 0);
-  CHECK(ftruncate(fd, 1L << 40) == 0); /* a sparse terabyte, as .NET sizes it */
+  CHECK(ftruncate(fd, (off_t)1 << 40) == 0); /* a sparse terabyte, as .NET sizes it */
   char *res = mmap(0, 16 * pg, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   CHECK(res != MAP_FAILED);
   /* Commit an RX view over the reservation, then map an RW view elsewhere. */
@@ -96,11 +96,14 @@ static void double_mapping(void) {
   CHECK(rx == res);
   char *rw = mmap(0, 4 * pg, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 64 * pg);
   CHECK(rw != MAP_FAILED && rw != rx);
-  /* x86-64: mov eax, 42; ret.  aarch64: mov w0, #42; ret. */
+  /* x86-64: mov eax, 42; ret.  aarch64: mov w0, #42; ret.  32-bit ARM (as
+   * ARM code, which an even address calls): mov r0, #42; bx lr. */
 #if defined(__x86_64__)
   static const unsigned char code[] = {0xb8, 42, 0, 0, 0, 0xc3};
 #elif defined(__aarch64__)
   static const unsigned char code[] = {0x40, 0x05, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6};
+#elif defined(__arm__)
+  static const unsigned char code[] = {0x2a, 0x00, 0xa0, 0xe3, 0x1e, 0xff, 0x2f, 0xe1};
 #endif
   memcpy(rw + pg, code, sizeof code);
   __builtin___clear_cache(rx + pg, rx + pg + sizeof code);
@@ -109,6 +112,9 @@ static void double_mapping(void) {
   rw[pg + 1] = 7;
 #if defined(__aarch64__)
   rw[pg] = 0xe0; /* mov w0, #7 */
+  rw[pg + 1] = 0x00;
+#elif defined(__arm__)
+  rw[pg] = 7; /* mov r0, #7 */
   rw[pg + 1] = 0x00;
 #endif
   __builtin___clear_cache(rx + pg, rx + pg + sizeof code);
@@ -134,7 +140,7 @@ static void double_mapping(void) {
   CHECK(readlink(fdp, link, sizeof link - 1) > 0);
   CHECK(strcmp(link, "/memfd:doublemapper (deleted)") == 0);
   struct stat st;
-  CHECK(fstat(fd, &st) == 0 && st.st_size == (1L << 40));
+  CHECK(fstat(fd, &st) == 0 && st.st_size == ((off_t)1 << 40));
   CHECK(munmap(rw, 4 * pg) == 0 && munmap(other, pg) == 0 && munmap(res, 16 * pg) == 0);
   close(fd);
   puts("an RW and an RX view of one memfd are coherent");

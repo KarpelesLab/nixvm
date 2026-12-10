@@ -43,6 +43,32 @@ static uintptr_t pc_of(pid_t p) { regs_t r; get_regs(p, &r); return r.pc; }
 static void set_pc(pid_t p, uintptr_t v) { regs_t r; get_regs(p, &r); r.pc = v; set_regs(p, &r); }
 /* A brk stops with the pc at the brk itself. */
 #define AFTER_BP(bp) (bp)
+#elif defined(__arm__)
+/* 32-bit ARM: PTRACE_GETREGS's struct pt_regs (r0-r15, cpsr, orig_r0). A
+ * pc here is a code address as a function pointer has it: bit 0 set for
+ * Thumb, which is the CPSR's T bit. */
+typedef struct { unsigned long uregs[18]; } regs_t;
+#define CPSR_T 0x20
+static void get_regs(pid_t p, regs_t *r) { CHECK(ptrace(PTRACE_GETREGS, p, 0, r) == 0); }
+static void set_regs(pid_t p, regs_t *r) { CHECK(ptrace(PTRACE_SETREGS, p, 0, r) == 0); }
+static uintptr_t pc_of(pid_t p) {
+  regs_t r;
+  get_regs(p, &r);
+  return r.uregs[15] | !!(r.uregs[16] & CPSR_T);
+}
+static void set_pc(pid_t p, uintptr_t v) {
+  regs_t r;
+  get_regs(p, &r);
+  r.uregs[15] = v & ~(uintptr_t)1;
+  r.uregs[16] = (v & 1) ? r.uregs[16] | CPSR_T : r.uregs[16] & ~CPSR_T;
+  set_regs(p, &r);
+}
+/* A bkpt, or the undefined instruction Linux takes as one, stops with the
+ * pc at it. */
+#define AFTER_BP(bp) (bp)
+#ifndef PTRACE_GETVFPREGS
+#define PTRACE_GETVFPREGS 27
+#endif
 #else
 #error "unsupported architecture"
 #endif
@@ -83,6 +109,8 @@ __attribute__((noinline, noreturn)) static void leave42(void) {
   __asm__ volatile("mov $231, %eax\n\tmov $42, %edi\n\tsyscall");
 #elif defined(__aarch64__)
   __asm__ volatile("mov x8, #94\n\tmov x0, #42\n\tsvc #0");
+#elif defined(__arm__)
+  __asm__ volatile("movs r7, #248\n\tmovs r0, #42\n\tsvc #0");
 #endif
   __builtin_unreachable();
 }
@@ -120,6 +148,8 @@ static void bp_body(void) {
   __asm__ volatile("int3");
 #elif defined(__aarch64__)
   __asm__ volatile("brk #0");
+#elif defined(__arm__)
+  __asm__ volatile("bkpt #0");
 #endif
   _exit(7);
 }
@@ -136,9 +166,14 @@ static void test_breakpoint_insn(void) {
 #elif defined(__aarch64__)
   long insn = ptrace(PTRACE_PEEKTEXT, c, (void *)pc, 0);
   CHECK(errno == 0 && (insn & 0xffffffffL) == 0xd4200000L);
+#elif defined(__arm__)
+  long insn = ptrace(PTRACE_PEEKTEXT, c, (void *)(pc & ~(uintptr_t)1), 0);
+  CHECK(errno == 0 && (pc & 1) && (insn & 0xffff) == 0xbe00); /* Thumb */
 #endif
 #if defined(__aarch64__)
   set_pc(c, pc + 4); /* step over the brk */
+#elif defined(__arm__)
+  set_pc(c, pc + 2); /* step over the bkpt */
 #endif
   CHECK(ptrace(PTRACE_CONT, c, 0, 0) == 0);
   CHECK(wait_exit(c) == 7);
@@ -154,21 +189,28 @@ static void poke_body(void) { _exit(target(5)); }
 static void test_poked_breakpoint(void) {
   pid_t c = traced_child(poke_body);
   uintptr_t fn = (uintptr_t)&target;
+#if defined(__arm__)
+  uintptr_t at = fn & ~(uintptr_t)1; /* a Thumb function's address has bit 0 */
+#else
+  uintptr_t at = fn;
+#endif
   errno = 0;
-  long orig = ptrace(PTRACE_PEEKTEXT, c, (void *)fn, 0);
+  long orig = ptrace(PTRACE_PEEKTEXT, c, (void *)at, 0);
   CHECK(errno == 0);
 #if defined(__x86_64__)
   long patched = (orig & ~0xffL) | 0xcc; /* int3 */
 #elif defined(__aarch64__)
   long patched = (orig & ~0xffffffffL) | 0xd4200000L; /* brk #0 */
+#elif defined(__arm__)
+  long patched = (orig & ~0xffffL) | 0xde01; /* Linux's Thumb breakpoint, as gdb's */
 #endif
-  CHECK(ptrace(PTRACE_POKETEXT, c, (void *)fn, (void *)patched) == 0);
-  CHECK(ptrace(PTRACE_PEEKTEXT, c, (void *)fn, 0) == patched);
+  CHECK(ptrace(PTRACE_POKETEXT, c, (void *)at, (void *)patched) == 0);
+  CHECK(ptrace(PTRACE_PEEKTEXT, c, (void *)at, 0) == patched);
   CHECK(ptrace(PTRACE_CONT, c, 0, 0) == 0);
   CHECK(wait_stop(c) == SIGTRAP);
   CHECK(pc_of(c) == AFTER_BP(fn));
   /* Put the code back and run the function from its start. */
-  CHECK(ptrace(PTRACE_POKETEXT, c, (void *)fn, (void *)orig) == 0);
+  CHECK(ptrace(PTRACE_POKETEXT, c, (void *)at, (void *)orig) == 0);
   set_pc(c, fn);
   CHECK(ptrace(PTRACE_CONT, c, 0, 0) == 0);
   CHECK(wait_exit(c) == 15);
@@ -210,6 +252,9 @@ static void fp_body(void) {
 #elif defined(__aarch64__)
   static const uint64_t pat[2] __attribute__((aligned(16))) = {0x1122334455667788ULL, 0x99aabbccddeeff00ULL};
   __asm__ volatile("ldr q0, [%0]\n\tbrk #0" : : "r"(pat) : "v0");
+#elif defined(__arm__)
+  static const uint64_t pat[2] __attribute__((aligned(16))) = {0x1122334455667788ULL, 0x99aabbccddeeff00ULL};
+  __asm__ volatile("vldmia %0, {d0-d1}\n\tbkpt #0" : : "r"(pat) : "d0", "d1");
 #endif
   _exit(0);
 }
@@ -233,6 +278,14 @@ static void test_fp_regs(void) {
   memcpy(&lo, &fp.vregs[0], 8);
   memcpy(&hi, (char *)&fp.vregs[0] + 8, 8);
   set_pc(c, pc_of(c) + 4);
+#elif defined(__arm__)
+  /* struct user_vfp: d0-d31, then the FPSCR. */
+  struct { uint64_t fpregs[32]; uint32_t fpscr; } fp;
+  memset(&fp, 0, sizeof fp);
+  CHECK(ptrace(PTRACE_GETVFPREGS, c, 0, &fp) == 0);
+  lo = fp.fpregs[0];
+  hi = fp.fpregs[1];
+  set_pc(c, pc_of(c) + 2);
 #endif
   CHECK(lo == 0x1122334455667788ULL && hi == 0x99aabbccddeeff00ULL);
   CHECK(ptrace(PTRACE_CONT, c, 0, 0) == 0);

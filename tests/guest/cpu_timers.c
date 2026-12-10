@@ -26,6 +26,16 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+/* A 32-bit musl (time64: its timespec has a 64-bit tv_sec) names only the
+ * time64 calls, which take that timespec. */
+#if !defined(SYS_clock_gettime) && defined(SYS_clock_gettime64)
+#define SYS_clock_gettime SYS_clock_gettime64
+#define SYS_clock_settime SYS_clock_settime64
+#define SYS_clock_getres SYS_clock_getres_time64
+#define SYS_clock_nanosleep SYS_clock_nanosleep_time64
+#define SYS_timer_gettime SYS_timer_gettime64
+#define SYS_timer_settime SYS_timer_settime64
+#endif
 
 #ifndef sigev_notify_thread_id
 #define sigev_notify_thread_id _sigev_un._tid

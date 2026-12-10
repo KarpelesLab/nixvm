@@ -66,12 +66,50 @@ const PROGRAMS: &[&str] = &[
 /// C library to build them with.
 const PROGRAMS32: &[&str] = &["ia32", "ptrace32", "ptrace_regs32"];
 
+/// Programs not run as 32-bit ARM ones, and why.
+const SKIP_ARM: &[(&str, &str)] = &[];
+
+/// How to build a program: `cc <pre> -static -O1 -w -pthread -o <out> <src>
+/// -lrt <post>`.
+struct Toolchain {
+    cc: String,
+    pre: Vec<String>,
+    post: Vec<String>,
+}
+
+impl Toolchain {
+    fn plain(cc: &str) -> Self {
+        Self {
+            cc: cc.into(),
+            pre: Vec::new(),
+            post: Vec::new(),
+        }
+    }
+}
+
 /// A directory of binaries, also used as the guest's root, so that a program can
 /// `exec` itself there. `None` if there's no compiler to build them with.
 fn built() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| build_with("gcc", "guest_root", &["attacks", "policy", "protect"]))
-        .as_deref()
+    DIR.get_or_init(|| {
+        build_with(
+            &Toolchain::plain("gcc"),
+            "guest_root",
+            PROGRAMS,
+            &["attacks", "policy", "protect"],
+        )
+    })
+    .as_deref()
+}
+
+/// Whether `cc --version` runs.
+fn runs(cc: &str) -> bool {
+    Command::new(cc)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// The same, built for an aarch64 guest by a cross compiler.
@@ -83,35 +121,144 @@ fn built_aarch64() -> Option<&'static Path> {
             "aarch64-linux-gnu-gcc".into(),
             "aarch64-unknown-linux-gnu-gcc".into(),
         ]);
-        let found = candidates.into_iter().find(|cc| {
-            Command::new(cc)
-                .arg("--version")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        });
-        let Some(cc) = found else {
+        let Some(cc) = candidates.into_iter().find(|cc| runs(cc)) else {
             eprintln!("no aarch64 cross compiler, skipping the aarch64 guest");
             return None;
         };
         // The attack and policy checks run on x86-64 only.
-        build_with(&cc, "guest_root_aarch64", &[])
+        build_with(&Toolchain::plain(&cc), "guest_root_aarch64", PROGRAMS, &[])
     })
     .as_deref()
 }
 
-fn build_with(cc: &str, dir_name: &str, extra: &[&str]) -> Option<PathBuf> {
+/// The programs that run as 32-bit ARM ones: all but those about x86 alone
+/// ([`SKIP_ARM`]).
+fn programs_arm() -> Vec<&'static str> {
+    PROGRAMS
+        .iter()
+        .copied()
+        .filter(|p| !SKIP_ARM.iter().any(|(s, _)| s == p))
+        .collect()
+}
+
+/// The programs built for 32-bit ARM (armv7, hard-float, Thumb-2 as Alpine
+/// builds them; VFPv3-D16 and no NEON, which nixvm doesn't advertise), by
+/// `NIXVM_ARM_CC` or `arm-linux-gnueabihf-gcc` when there is one, by clang
+/// otherwise, over a musl sysroot from Alpine's armv7 packages
+/// (`scripts/alpine-arm-sysroot.py`: fetched once into the target dir,
+/// verified against Alpine's signed index).
+fn built_arm() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let programs = programs_arm();
+        let flags = [
+            "-march=armv7-a",
+            "-mthumb",
+            "-mfpu=vfpv3-d16",
+            "-mfloat-abi=hard",
+        ];
+        let named = std::env::var("NIXVM_ARM_CC").ok();
+        let gcc = named
+            .into_iter()
+            .chain(["arm-linux-gnueabihf-gcc".into()])
+            .find(|cc| runs(cc));
+        if let Some(cc) = gcc {
+            let tc = Toolchain {
+                cc,
+                pre: flags.map(String::from).to_vec(),
+                post: Vec::new(),
+            };
+            return build_with(&tc, "guest_root_arm", &programs, &[]);
+        }
+        let Some(clang) = arm_clang() else {
+            eprintln!("no ARM cross compiler or clang with lld, skipping the 32-bit ARM guest");
+            return None;
+        };
+        let sysroot = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alpine-armv7-sysroot");
+        let made = Command::new("python3")
+            .arg("-I")
+            .arg("scripts/alpine-arm-sysroot.py")
+            .arg(&sysroot)
+            .output();
+        if !made.as_ref().is_ok_and(|o| o.status.success()) {
+            let why = match &made {
+                Ok(o) => String::from_utf8_lossy(&o.stderr).into_owned(),
+                Err(e) => e.to_string(),
+            };
+            eprintln!("no armv7 musl sysroot, skipping the 32-bit ARM guest: {why}");
+            return None;
+        }
+        let lib = sysroot.join("usr/lib");
+        let mut pre: Vec<String> = [
+            "--target=armv7-alpine-linux-musleabihf",
+            "-fuse-ld=lld",
+            "-nostdlib",
+        ]
+        .into_iter()
+        .chain(flags)
+        .map(String::from)
+        .collect();
+        pre.push(format!("--sysroot={}", sysroot.display()));
+        for crt in ["crt1.o", "crti.o"] {
+            pre.push(lib.join(crt).display().to_string());
+        }
+        let post = vec![
+            "-lc".into(),
+            lib.join("libclang_rt.builtins-armhf.a")
+                .display()
+                .to_string(),
+            lib.join("crtn.o").display().to_string(),
+        ];
+        let tc = Toolchain {
+            cc: clang,
+            pre,
+            post,
+        };
+        build_with(&tc, "guest_root_arm", &programs, &[])
+    })
+    .as_deref()
+}
+
+/// A clang that can link for ARM (with lld): `NIXVM_ARM_CLANG`, `clang`, or
+/// the newest `/usr/lib/llvm/*/bin/clang`.
+fn arm_clang() -> Option<String> {
+    let mut candidates: Vec<String> = std::env::var("NIXVM_ARM_CLANG").ok().into_iter().collect();
+    if runs("ld.lld") {
+        candidates.push("clang".into());
+        let mut llvm: Vec<(u32, PathBuf)> = std::fs::read_dir("/usr/lib/llvm")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let v = e.file_name().to_str()?.parse().ok()?;
+                Some((v, e.path().join("bin/clang")))
+            })
+            .collect();
+        llvm.sort();
+        candidates.extend(llvm.into_iter().rev().map(|(_, p)| p.display().to_string()));
+    }
+    candidates.into_iter().find(|cc| runs(cc))
+}
+
+fn build_with(
+    tc: &Toolchain,
+    dir_name: &str,
+    programs: &[&str],
+    extra: &[&str],
+) -> Option<PathBuf> {
+    let cc = &tc.cc;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(dir_name);
     for sub in ["tmp", "etc", "proc", "dev", "sys", "mnt"] {
         std::fs::create_dir_all(dir.join(sub)).expect("create guest root");
     }
-    for name in PROGRAMS.iter().chain(extra) {
+    for name in programs.iter().chain(extra) {
         let built = Command::new(cc)
+            .args(&tc.pre)
             .args(["-static", "-O1", "-w", "-pthread", "-o"])
             .arg(dir.join(name))
             .arg(Path::new("tests/guest").join(format!("{name}.c")))
             .arg("-lrt")
+            .args(&tc.post)
             .output();
         match built {
             Ok(out) if out.status.success() => {}
@@ -127,7 +274,9 @@ fn build_with(cc: &str, dir_name: &str, extra: &[&str]) -> Option<PathBuf> {
         }
     }
     // ns_user execs itself by this name.
-    std::fs::copy(dir.join("ns_user"), dir.join("ns5")).expect("copy");
+    if dir.join("ns_user").exists() {
+        std::fs::copy(dir.join("ns_user"), dir.join("ns5")).expect("copy");
+    }
     // The i386 programs, for an x86-64 guest.
     if extra.contains(&"attacks") {
         for name in PROGRAMS32 {
@@ -200,13 +349,25 @@ fn text(out: &Output) -> String {
 /// Every program, on one configuration.
 fn conformance(env: &[(&str, &str)], seconds: &str) {
     let Some(root) = built() else { return };
-    conformance_of(env!("CARGO_BIN_EXE_run-elf-x86"), root, env, seconds);
+    conformance_of(
+        env!("CARGO_BIN_EXE_run-elf-x86"),
+        root,
+        PROGRAMS,
+        env,
+        seconds,
+    );
 }
 
-fn conformance_of(runner: &str, root: &Path, env: &[(&str, &str)], seconds: &str) {
+fn conformance_of(
+    runner: &str,
+    root: &Path,
+    programs: &[&str],
+    env: &[(&str, &str)],
+    seconds: &str,
+) {
     let mut failed = Vec::new();
     let built32 = PROGRAMS32.iter().filter(|p| root.join(p).exists());
-    for name in PROGRAMS.iter().chain(built32) {
+    for name in programs.iter().chain(built32) {
         let out = run_on(runner, root, name, &[], env, seconds);
         let text = text(&out);
         let passed = text.lines().any(|l| l == "PASS");
@@ -281,7 +442,24 @@ fn many_threads_keep_their_tls_entries() {
 #[test]
 fn programs_pass_on_an_aarch64_guest() {
     let Some(root) = built_aarch64() else { return };
-    conformance_of(env!("CARGO_BIN_EXE_run-elf"), root, &[], "300");
+    conformance_of(env!("CARGO_BIN_EXE_run-elf"), root, PROGRAMS, &[], "300");
+}
+
+/// As 32-bit ARM (AArch32) programs on an aarch64 guest, on rsemu's
+/// A-profile core: the one backend that runs AArch32 code.
+#[test]
+fn programs_pass_as_32_bit_arm() {
+    if !cfg!(feature = "rsemu") {
+        eprintln!("built without the rsemu feature, skipping the 32-bit ARM guest");
+        return;
+    }
+    let Some(root) = built_arm() else { return };
+    let programs = programs_arm();
+    let env = [("NIXVM_INTERP", "rsemu")];
+    let runner = env!("CARGO_BIN_EXE_run-elf");
+    let out = text(&run_on(runner, root, "sigshare", &[], &env, "60"));
+    assert!(out.contains("backend rsemu"), "not on rsemu:\n{out}");
+    conformance_of(runner, root, &programs, &env, "300");
 }
 
 /// Each attempt must come back as an ordinary error in the guest, or a clean kill of
