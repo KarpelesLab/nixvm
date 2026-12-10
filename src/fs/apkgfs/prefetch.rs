@@ -16,7 +16,14 @@
 //! What is read ahead is what a fault would read: the same verified reads of
 //! the same [`PageSource`], only earlier. A block is handed out once (the
 //! page cache keeps it then) and dropped; one not asked for is dropped with
-//! the page source. `NIXVM_APKG_PREFETCH=0` turns it off.
+//! the page source.
+//!
+//! It is off unless `NIXVM_APKG_PREFETCH=1` ([`DEFAULT_ON`]): apkg 0.0.7
+//! reads a package's files one at a time (a lock per package, held while
+//! decompressing), so the workers only make the faults wait — a run is
+//! ~30% slower with it. apkg's next release reads them in parallel, with a
+//! shared cache of decompressed blocks; with that, read-ahead takes
+//! 15–30 ms off a run, and should be on by default.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -42,10 +49,19 @@ const MAX_WHOLE: u64 = 8 << 20;
 /// reading it itself.
 const WAIT: Duration = Duration::from_millis(50);
 
-/// Whether read-ahead is on (`NIXVM_APKG_PREFETCH` unset or not `0`).
+/// Whether read-ahead is on when `NIXVM_APKG_PREFETCH` doesn't say (`1` or
+/// `0`). Off until apkg reads one package's files in parallel (see the
+/// module's documentation).
+const DEFAULT_ON: bool = false;
+
+/// Whether read-ahead is on.
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NIXVM_APKG_PREFETCH").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| match std::env::var("NIXVM_APKG_PREFETCH").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => DEFAULT_ON,
+    })
 }
 
 /// One chunk's read-ahead.
