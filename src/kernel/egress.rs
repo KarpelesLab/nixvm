@@ -526,9 +526,9 @@ mod native {
 /// Setting the options `std` has no call for on a host socket.
 ///
 /// Through [`oscall`] where it reaches (Linux and the libc-free fullrust target
-/// as raw system calls, macOS through libSystem). What oscall lacks — the
-/// BSDs' `SO_NWRITE`, and every option on the BSDs other than macOS — is a
-/// hand-declared libc function. Every call passes a live descriptor borrowed
+/// as raw system calls, macOS through libSystem, its `SO_NWRITE` as a raw
+/// option). oscall doesn't run on the BSDs other than macOS: there every option
+/// is a hand-declared libc function. Every call passes a live descriptor borrowed
 /// from a `TcpStream`.
 #[cfg(all(any(unix, nixvm_linux), not(target_arch = "wasm32")))]
 mod sockopt {
@@ -571,7 +571,21 @@ mod sockopt {
             }
             .map(|_| n)
         };
-        #[cfg(not(any(target_os = "linux", nixvm_linux)))]
+        #[cfg(target_os = "macos")]
+        let n = {
+            let mut n = [0u8; 4];
+            // SAFETY: `SO_NWRITE` only writes an int to `n`.
+            unsafe {
+                oscall::net::unix::getsockopt(
+                    &oscall::net::BorrowedSocket::from(sock.as_fd()),
+                    0xffff, // SOL_SOCKET
+                    0x1024, // SO_NWRITE
+                    &mut n,
+                )
+            }
+            .map(|_| std::ffi::c_int::from_ne_bytes(n))
+        };
+        #[cfg(not(any(target_os = "linux", nixvm_linux, target_os = "macos")))]
         let n = {
             let mut n = [0 as std::ffi::c_int];
             bsd::getsockopt(
@@ -585,8 +599,8 @@ mod sockopt {
         n.ok().and_then(|n| usize::try_from(n).ok())
     }
 
-    /// The libc calls for what oscall doesn't cover: the BSDs and macOS.
-    #[cfg(not(any(target_os = "linux", nixvm_linux)))]
+    /// The libc calls for the BSDs other than macOS, where oscall doesn't run.
+    #[cfg(not(any(target_os = "linux", nixvm_linux, target_os = "macos")))]
     mod bsd {
         use std::io;
         use std::os::fd::RawFd;
@@ -595,7 +609,6 @@ mod sockopt {
         mod c {
             use std::os::raw::{c_int, c_void};
             unsafe extern "C" {
-                #[cfg(not(target_os = "macos"))]
                 pub fn setsockopt(
                     fd: c_int,
                     level: c_int,
@@ -614,17 +627,11 @@ mod sockopt {
         }
 
         pub(super) const SOL_SOCKET: c_int = 0xffff;
-        #[cfg(not(target_os = "macos"))]
         pub(super) const SO_KEEPALIVE: c_int = 0x8;
-        #[cfg(not(target_os = "macos"))]
         pub(super) const SO_LINGER: c_int = 0x80;
-        #[cfg(not(target_os = "macos"))]
         pub(super) const IPPROTO_TCP: c_int = 6;
-        #[cfg(not(target_os = "macos"))]
         pub(super) const TCP_KEEPIDLE: c_int = 0x100;
-        #[cfg(not(target_os = "macos"))]
         pub(super) const TCP_KEEPINTVL: c_int = 0x200;
-        #[cfg(not(target_os = "macos"))]
         pub(super) const TCP_KEEPCNT: c_int = 0x400;
 
         fn check(r: c_int) -> io::Result<()> {
@@ -635,7 +642,6 @@ mod sockopt {
             }
         }
 
-        #[cfg(not(target_os = "macos"))]
         pub(super) fn setsockopt(
             fd: RawFd,
             level: c_int,
