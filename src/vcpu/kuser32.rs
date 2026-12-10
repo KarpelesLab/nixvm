@@ -6,13 +6,17 @@
 //! - `[vectors]` at [`VECTORS_BASE`] (0xffff0000), read and execute only
 //!   (never writable, not even by `mprotect`: no `VM_MAYWRITE`), with the
 //!   *kuser helpers* in its last 160 bytes, arm64's `kuser32.S` (ARM code;
-//!   ARMv8 has `ldrexd`, `stlex`, `dmb ish`): [`vectors_page`].
+//!   ARMv8 has `ldrexd`, `stlex`, `dmb ish`): [`vectors_page`], mapped as
+//!   [`VECTORS`] says.
 //! - `[sigpage]`, one page wherever `get_unmapped_area` puts it (the first
 //!   free page top-down, mapped after the program and its interpreter),
 //!   read and execute (writable by `mprotect`, `VM_MAYWRITE`, so a debugger
 //!   can set breakpoints): arm64's `sigreturn32.S` at its start, the rest
 //!   `COMPAT_SIGPAGE_POISON_WORD`: [`sigpage`]. A signal handler installed
 //!   without `SA_RESTORER` returns to [`sigreturn_trampoline`] in it.
+//!   Mapped as [`SIGPAGE`] says.
+
+use crate::vcpu::mem::Prot;
 
 /// `AARCH32_VECTORS_BASE`: where the vectors page is mapped (and the stack
 /// top of an AArch32 task, `STACK_TOP`).
@@ -20,6 +24,31 @@ pub const VECTORS_BASE: u64 = 0xffff_0000;
 
 /// One page.
 pub const PAGE: usize = 4096;
+
+/// How one of the special pages is mapped (`_install_special_mapping`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Special {
+    /// Its name in `/proc/<pid>/maps`.
+    pub name: &'static str,
+    /// Its protection.
+    pub prot: Prot,
+    /// Whether `mprotect` may make it writable (`VM_MAYWRITE`).
+    pub may_write: bool,
+}
+
+/// `[vectors]`, at [`VECTORS_BASE`]: [`vectors_page`].
+pub const VECTORS: Special = Special {
+    name: "[vectors]",
+    prot: Prot::rx(),
+    may_write: false,
+};
+
+/// `[sigpage]`, a page from `get_unmapped_area`: [`sigpage`].
+pub const SIGPAGE: Special = Special {
+    name: "[sigpage]",
+    prot: Prot::rx(),
+    may_write: true,
+};
 
 /// `__kuser_cmpxchg64(const int64_t *oldval, const int64_t *newval,
 /// volatile int64_t *ptr)`: 0 (and `C` set) when `*ptr` was `*oldval` and

@@ -13,6 +13,7 @@
 //! `R_*_RELATIVE` relocations a static PIE carries in its `.rela.dyn`. The
 //! dynamic linker (`PT_INTERP` → `ld-musl`) and a vDSO arrive in ROADMAP Phase 5.
 
+use crate::abi::Abi32;
 use crate::vcpu::mem::{PAGE_SIZE, Prot};
 use crate::vcpu::{GuestMemory, MemError};
 
@@ -25,8 +26,14 @@ const ELFDATA2LSB: u8 = 1;
 /// `EM_386`: an i386 program, which an x86-64 kernel runs in compatibility
 /// mode (`CONFIG_IA32_EMULATION`).
 const EM_386: u16 = 3;
+/// `EM_ARM`: a 32-bit ARM program, which an aarch64 kernel runs as an
+/// AArch32 task (`CONFIG_COMPAT`).
+const EM_ARM: u16 = 40;
 const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
+/// `EF_ARM_EABI_MASK`: an ARM image's EABI version in `e_flags`, 0 for the
+/// old ABI, which arm64 refuses (`compat_elf_check_arch`).
+const EF_ARM_EABI_MASK: u32 = 0xff00_0000;
 
 /// `e_type` for executables that require no relocation (fixed load address).
 const ET_EXEC: u16 = 2;
@@ -158,6 +165,31 @@ const HWCAP_X86_64: u64 = (1 << 0)   // FPU
 /// x86-64 reports no `HWCAP2` features.
 const HWCAP2_NONE: u64 = 0;
 
+/// The 32-bit ARM `HWCAP` bits (`arch/arm/include/uapi/asm/hwcap.h`) an
+/// AArch32 task gets from arm64 (`compat_elf_hwcap`,
+/// `arch/arm64/kernel/cpufeature.c`): `COMPAT_ELF_HWCAP_DEFAULT` (`HALF`,
+/// `THUMB`, `FAST_MULT`, `EDSP`, `TLS`, `IDIVA`, `IDIVT`, `LPAE`), the FP
+/// ones every ARMv8 CPU has (`VFP`, `VFPv3`, `VFPv4`), and `EVTSTRM` (the
+/// timer event stream). Not `SWP` (ARMv8 has no `swp`; arm64 never sets
+/// it), and not `NEON` nor the half-precision and dot-product ones the
+/// interpreter doesn't implement.
+const HWCAP_ARM32: u64 = (1 << 1) // HALF
+    | (1 << 2)   // THUMB
+    | (1 << 4)   // FAST_MULT
+    | (1 << 6)   // VFP
+    | (1 << 7)   // EDSP
+    | (1 << 13)  // VFPv3
+    | (1 << 15)  // TLS
+    | (1 << 16)  // VFPv4
+    | (1 << 17)  // IDIVA
+    | (1 << 18)  // IDIVT
+    | (1 << 20)  // LPAE
+    | (1 << 21); // EVTSTRM
+
+/// No 32-bit ARM `HWCAP2` features (`AES`, `PMULL`, `SHA1`, `SHA2`, `CRC32`,
+/// `SB`, `SSBS`: none).
+const HWCAP2_ARM32: u64 = 0;
+
 /// The initial thread's stack *reservation* (its growth limit), clamped so a
 /// small test address space still leaves room for the image. Deliberately
 /// larger than the reported `RLIMIT_STACK` (8 MiB): a runtime that reserves a
@@ -189,14 +221,36 @@ pub const LOAD_FLOOR: u64 = 0x1_0000;
 /// (`IA32_PAGE_OFFSET`, `STACK_TOP` for a compat task): just under 4 GiB.
 pub const IA32_STACK_TOP: u64 = 0xFFFF_E000;
 
+/// The top of a 32-bit ARM process's stack (`STACK_TOP` for an AArch32 task
+/// on arm64): `AARCH32_VECTORS_BASE`, the `[vectors]` page
+/// ([`crate::vcpu::kuser32`]) above it.
+pub const ARM_STACK_TOP: u64 = crate::vcpu::kuser32::VECTORS_BASE;
+
+/// The end of a 32-bit ARM process's address space (`TASK_SIZE_32` on arm64
+/// with 4 KiB pages): 4 GiB less a page. The vectors page is below it.
+pub const ARM_TASK_SIZE: u64 = 0x1_0000_0000 - PAGE_SIZE;
+
+/// Where a 32-bit program's PIE goes (`ELF_ET_DYN_BASE` for an i386 compat
+/// task, `COMPAT_ELF_ET_DYN_BASE` for an ARM one): 4 MiB.
+pub const COMPAT_ET_DYN_BASE: u64 = 0x40_0000;
+
+/// The top of a 32-bit process's stack: [`IA32_STACK_TOP`] or
+/// [`ARM_STACK_TOP`].
+#[must_use]
+pub const fn compat_stack_top(abi: Abi32) -> u64 {
+    match abi {
+        Abi32::I386 => IA32_STACK_TOP,
+        Abi32::Arm => ARM_STACK_TOP,
+    }
+}
+
 /// Where the stack of the program `ehdr` describes starts: the top of the
-/// address space, or under 4 GiB for an i386 one.
+/// address space, or under 4 GiB for a 32-bit one.
 fn stack_top(mem: &GuestMemory, ehdr: &Ehdr) -> u64 {
     let top = mem.base() + mem.size();
-    if ehdr.class32 {
-        top.min(IA32_STACK_TOP)
-    } else {
-        top
+    match ehdr.abi32 {
+        Some(abi) => top.min(compat_stack_top(abi)),
+        None => top,
     }
 }
 
@@ -215,8 +269,15 @@ pub struct LoadedImage {
     /// The top of the stack (and of the address space the program uses).
     pub stack_top: u64,
     /// An i386 program: it starts in compatibility mode (`__USER32_CS`), and
-    /// its system calls are the i386 ones.
+    /// its system calls are the i386 ones. (False for an ARM one, which has
+    /// [`LoadedImage::abi32`].)
     pub compat32: bool,
+    /// A 32-bit program, and which ABI: i386 (with `compat32`) or ARM (an
+    /// AArch32 task: its system calls are [`crate::abi::arch::arm`]'s, its
+    /// stack tops out at [`ARM_STACK_TOP`] under the `[vectors]` page the
+    /// kernel maps, and it starts in ARM or Thumb state as bit 0 of `entry`
+    /// says, `compat_start_thread`). `None` for a 64-bit program.
+    pub abi32: Option<Abi32>,
 }
 
 /// What the guest should be started with.
@@ -297,7 +358,8 @@ pub fn load_static(
 
     let mapped = map_image(mem, elf, &ehdr, bias)?;
 
-    // An i386 static PIE relocates itself, as Linux expects of every program.
+    // A 32-bit (i386, ARM) static PIE relocates itself, as Linux expects of
+    // every program.
     if ehdr.e_type == ET_DYN && !ehdr.class32 {
         apply_relative_relocations(mem, elf, &mapped.phdrs, bias, ehdr.machine)?;
     }
@@ -317,7 +379,8 @@ pub fn load_static(
         program_break: mapped.program_break,
         stack_bottom: top - stack_size(mem.size()),
         stack_top: top,
-        compat32: ehdr.class32,
+        compat32: ehdr.abi32 == Some(Abi32::I386),
+        abi32: ehdr.abi32,
     })
 }
 
@@ -458,7 +521,8 @@ fn map_image(
 pub fn check(elf: &[u8], arch: crate::abi::Arch) -> Result<(), LoadError> {
     let ehdr = Ehdr::parse(elf)?;
     let ok = match arch {
-        crate::abi::Arch::Aarch64 => ehdr.machine == EM_AARCH64,
+        // An aarch64 kernel runs 32-bit ARM programs too.
+        crate::abi::Arch::Aarch64 => matches!(ehdr.machine, EM_AARCH64 | EM_ARM),
         // An x86-64 kernel runs i386 programs too.
         crate::abi::Arch::X86_64 => matches!(ehdr.machine, EM_X86_64 | EM_386),
     };
@@ -525,14 +589,15 @@ pub fn load_dynamic(
     spec: &ProcessSpec,
 ) -> Result<LoadedImage, LoadError> {
     let exe_hdr = Ehdr::parse(exe)?;
-    // An i386 PIE goes at `ELF_ET_DYN_BASE` for a compat task (4 MiB).
+    // A 32-bit PIE goes at `ELF_ET_DYN_BASE` for a compat task (4 MiB, i386
+    // and ARM alike).
     let exe_bias = match exe_hdr.e_type {
-        ET_DYN if exe_hdr.class32 => mem.base().max(0x40_0000),
+        ET_DYN if exe_hdr.class32 => mem.base().max(COMPAT_ET_DYN_BASE),
         ET_DYN => mem.base().max(LOAD_FLOOR),
         _ => 0,
     };
     let exe_map = map_image(mem, exe, &exe_hdr, exe_bias)?;
-    // The dynamic linker relocates an i386 program (and itself), as on Linux.
+    // The dynamic linker relocates a 32-bit program (and itself), as on Linux.
     if exe_hdr.e_type == ET_DYN && !exe_hdr.class32 {
         apply_relative_relocations(mem, exe, &exe_map.phdrs, exe_bias, exe_hdr.machine)?;
     }
@@ -544,7 +609,7 @@ pub fn load_dynamic(
     // Load the interpreter above the executable image, page-group aligned so it
     // never overlaps the executable's segments.
     let interp_hdr = Ehdr::parse(interp)?;
-    if interp_hdr.class32 != exe_hdr.class32 {
+    if interp_hdr.class32 != exe_hdr.class32 || interp_hdr.abi32 != exe_hdr.abi32 {
         return Err(LoadError::UnsupportedArch);
     }
     let interp_base = if interp_hdr.e_type == ET_DYN {
@@ -585,7 +650,8 @@ pub fn load_dynamic(
         program_break: interp_map.program_break.max(exe_map.program_break),
         stack_bottom: top - stack_size(mem.size()),
         stack_top: top,
-        compat32: exe_hdr.class32,
+        compat32: exe_hdr.abi32 == Some(Abi32::I386),
+        abi32: exe_hdr.abi32,
     })
 }
 
@@ -750,9 +816,11 @@ struct Ehdr {
     entry: u64,
     phoff: u64,
     phnum: u16,
-    /// An ELFCLASS32 (i386) image: 32-bit headers, and a process that runs
-    /// in compatibility mode below 4 GiB.
+    /// An ELFCLASS32 (i386 or ARM) image: 32-bit headers, and a process
+    /// that runs in compatibility mode below 4 GiB.
     class32: bool,
+    /// Which 32-bit ABI, for an ELFCLASS32 image.
+    abi32: Option<Abi32>,
 }
 
 impl Ehdr {
@@ -779,12 +847,22 @@ impl Ehdr {
             return Err(LoadError::Malformed("unsupported e_type"));
         }
         let machine = read_u16(elf, 18)?;
+        let abi32 = if class32 {
+            Abi32::from_machine(machine)
+        } else {
+            None
+        };
         let known = if class32 {
-            machine == EM_386
+            abi32.is_some()
         } else {
             machine == EM_AARCH64 || machine == EM_X86_64
         };
         if !known {
+            return Err(LoadError::UnsupportedArch);
+        }
+        // arm64 runs an EABI image (any version), not an old-ABI one; a
+        // big-endian (BE8) one is ELFDATA2MSB, refused above.
+        if machine == EM_ARM && read_u32(elf, 36)? & EF_ARM_EABI_MASK == 0 {
             return Err(LoadError::UnsupportedArch);
         }
         if class32 {
@@ -798,6 +876,7 @@ impl Ehdr {
                 phoff: u64::from(read_u32(elf, 28)?),
                 phnum: read_u16(elf, 44)?,
                 class32,
+                abi32,
             });
         }
         let phentsize = read_u16(elf, 54)?;
@@ -811,6 +890,7 @@ impl Ehdr {
             phoff: read_u64(elf, 32)?,
             phnum: read_u16(elf, 56)?,
             class32,
+            abi32,
         })
     }
 
@@ -906,6 +986,18 @@ pub fn hwcaps(arch: crate::abi::Arch) -> (u64, u64) {
     }
 }
 
+/// [`hwcaps`] for a 32-bit program, and its `AT_PLATFORM`: an i386 one has
+/// the x86-64 CPUID word and `i686`, an ARM one arm64's `compat_elf_hwcap`
+/// and `v8l` (its `/proc/cpuinfo` lists the 32-bit names: `half thumb
+/// fastmult vfp edsp vfpv3 tls vfpv4 idiva idivt lpae evtstrm`).
+#[must_use]
+pub const fn compat_hwcaps(abi: Abi32) -> (u64, u64, &'static str) {
+    match abi {
+        Abi32::I386 => (HWCAP_X86_64, HWCAP2_NONE, "i686"),
+        Abi32::Arm => (HWCAP_ARM32, HWCAP2_ARM32, "v8l"),
+    }
+}
+
 /// Copy the auxiliary vector out of a freshly built initial stack (`sp` at
 /// `argc`): the `(type, value)` pairs through `AT_NULL`, as raw little-endian
 /// words — what Linux saves at `execve` and serves as `/proc/self/auxv`.
@@ -955,14 +1047,15 @@ pub fn read_auxv_words(mem: &GuestMemory, sp: u64, w: u64) -> Vec<u8> {
 }
 
 /// `AT_HWCAP`/`AT_HWCAP2` masks and `AT_PLATFORM` string for `e_machine`.
-/// Defaults to aarch64 for any value other than `EM_X86_64` (in practice only
-/// `EM_AARCH64`, the only other machine `Ehdr::parse` accepts).
+/// Defaults to aarch64 for any value other than `EM_X86_64`, `EM_386` and
+/// `EM_ARM` (in practice only `EM_AARCH64`, the only other machine
+/// `Ehdr::parse` accepts).
 fn arch_hints(machine: u16) -> (u64, u64, &'static str) {
     if machine == EM_X86_64 {
         (HWCAP_X86_64, HWCAP2_NONE, "x86_64")
-    } else if machine == EM_386 {
-        // `COMPAT_ELF_PLATFORM`; the same CPUID word as `AT_HWCAP`.
-        (HWCAP_X86_64, HWCAP2_NONE, "i686")
+    } else if let Some(abi) = Abi32::from_machine(machine) {
+        // `COMPAT_ELF_HWCAP`s and `COMPAT_ELF_PLATFORM`.
+        compat_hwcaps(abi)
     } else {
         (HWCAP_AARCH64, HWCAP2_AARCH64, "aarch64")
     }
@@ -976,10 +1069,11 @@ fn build_stack(
     phdr_vaddr: Option<u64>,
     interp_base: u64,
 ) -> Result<u64, LoadError> {
-    mem.set_ia32(ehdr.class32);
+    // The memory's i386 mark: its stack top, 32-bit vDSO, and auxv width.
+    mem.set_ia32(ehdr.abi32 == Some(Abi32::I386));
     let top = stack_top(mem, ehdr);
     let size = stack_size(mem.size());
-    // An i386 program's words are 4 bytes.
+    // A 32-bit program's words are 4 bytes.
     let w: u64 = if ehdr.class32 { 4 } else { 8 };
     // `stack_bottom` is the growth *limit* (the lowest the stack may reach); the
     // stack grows down to it on demand (see the kernel's stack-fault handler).
@@ -1040,7 +1134,9 @@ fn build_stack(
     // An i386 program gets the 32-bit vDSO, mapped under its stack, and
     // `AT_SYSINFO`, its `__kernel_vsyscall` (`ARCH_DLINFO_IA32`).
     const AT_SYSINFO: u64 = 32;
-    let (sysinfo_tag, sysinfo_val, vsys_tag, vsys_val) = if ehdr.class32 {
+    // An ARM one gets no vDSO (arm64 has one for it only with
+    // `CONFIG_COMPAT_VDSO`): its libc makes the system calls.
+    let (sysinfo_tag, sysinfo_val, vsys_tag, vsys_val) = if ehdr.abi32 == Some(Abi32::I386) {
         let base = map_vdso32(mem, stack_bottom)?;
         (
             AT_SYSINFO_EHDR,
@@ -1594,5 +1690,132 @@ mod tests {
 
         let code_addr = vaddr + (EHDR_LEN + PHDR_LEN) as u64;
         assert_eq!(img.entry, code_addr, "ET_EXEC entry is unbiased");
+    }
+
+    /// A minimal static ELF32 (`ET_EXEC`, one RWX `PT_LOAD` covering the
+    /// file), `code` after the headers, entry there (plus `entry_bit`, the
+    /// Thumb bit of an ARM entry).
+    fn tiny_elf32(machine: u16, e_flags: u32, vaddr: u32, code: &[u8], entry_bit: u32) -> Vec<u8> {
+        const EHDR32_LEN: usize = 52;
+        let code_off = (EHDR32_LEN + PHDR32_LEN) as u32;
+        let total = code_off + code.len() as u32;
+        let mut f = vec![0u8; EHDR32_LEN + PHDR32_LEN];
+        f[0..4].copy_from_slice(&ELF_MAGIC);
+        f[4] = ELFCLASS32;
+        f[5] = ELFDATA2LSB;
+        f[6] = 1;
+        f[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        f[18..20].copy_from_slice(&machine.to_le_bytes());
+        f[20..24].copy_from_slice(&1u32.to_le_bytes());
+        f[24..28].copy_from_slice(&(vaddr + code_off + entry_bit).to_le_bytes());
+        f[28..32].copy_from_slice(&(EHDR32_LEN as u32).to_le_bytes()); // e_phoff
+        f[36..40].copy_from_slice(&e_flags.to_le_bytes());
+        f[40..42].copy_from_slice(&(EHDR32_LEN as u16).to_le_bytes());
+        f[42..44].copy_from_slice(&(PHDR32_LEN as u16).to_le_bytes());
+        f[44..46].copy_from_slice(&1u16.to_le_bytes());
+        let p = EHDR32_LEN;
+        f[p..p + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        f[p + 8..p + 12].copy_from_slice(&vaddr.to_le_bytes());
+        f[p + 12..p + 16].copy_from_slice(&vaddr.to_le_bytes());
+        f[p + 16..p + 20].copy_from_slice(&total.to_le_bytes());
+        f[p + 20..p + 24].copy_from_slice(&total.to_le_bytes());
+        f[p + 24..p + 28].copy_from_slice(&(PF_R | PF_W | PF_X).to_le_bytes());
+        f[p + 28..p + 32].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+        f.extend_from_slice(code);
+        f
+    }
+
+    /// `EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD`, what an armhf toolchain
+    /// writes.
+    const ARMHF_FLAGS: u32 = 0x0500_0400;
+
+    /// The auxv of a 32-bit program's initial stack, as (tag, value) pairs.
+    fn auxv32(mem: &GuestMemory, sp: u64) -> Vec<(u64, u64)> {
+        read_auxv_words(mem, sp, 4)
+            .chunks(8)
+            .map(|p| {
+                (
+                    u64::from(u32::from_le_bytes(p[..4].try_into().unwrap())),
+                    u64::from(u32::from_le_bytes(p[4..].try_into().unwrap())),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn arm_eabi_programs_load_as_aarch32_tasks() {
+        // `svc #0` in Thumb, the entry's bit 0 set.
+        let elf = tiny_elf32(EM_ARM, ARMHF_FLAGS, 0x1_0000, &[0x00, 0xdf], 1);
+        assert_eq!(
+            crate::abi::Arch::from_elf(&elf),
+            Some(crate::abi::Arch::Aarch64)
+        );
+        assert_eq!(check(&elf, crate::abi::Arch::Aarch64), Ok(()));
+        assert_eq!(
+            check(&elf, crate::abi::Arch::X86_64),
+            Err(LoadError::UnsupportedArch)
+        );
+        let mut mem = GuestMemory::with_default_layout(32 << 20);
+        let img = load_static(&mut mem, &elf, &spec()).unwrap();
+        assert_eq!(img.abi32, Some(Abi32::Arm));
+        assert!(!img.compat32, "not an i386 program");
+        assert!(!mem.ia32());
+        assert_eq!(img.entry, 0x1_0000 + 52 + 32 + 1, "the Thumb bit is kept");
+        assert_eq!(img.stack_top, ARM_STACK_TOP);
+        assert_eq!(ARM_STACK_TOP, 0xffff_0000);
+        assert!(img.stack_pointer < ARM_STACK_TOP && img.stack_pointer % 16 == 0);
+        // 4-byte words: argc, argv, envp, auxv.
+        let sp = img.stack_pointer;
+        assert_eq!(mem.read_u32(sp).unwrap(), 2);
+        let argv0 = u64::from(mem.read_u32(sp + 4).unwrap());
+        assert_eq!(mem.read_cstr(argv0, 16).unwrap(), b"prog");
+        let aux = auxv32(&mem, sp);
+        let get = |t: u64| aux.iter().find(|&&(tag, _)| tag == t).map(|&(_, v)| v);
+        assert_eq!(get(AT_HWCAP), Some(0x0037_a0d6));
+        assert_eq!(get(AT_HWCAP), Some(compat_hwcaps(Abi32::Arm).0));
+        assert_eq!(get(AT_HWCAP).unwrap() & (1 << 12), 0, "no NEON");
+        assert_eq!(get(AT_HWCAP2), Some(0));
+        assert_eq!(get(AT_PAGESZ), Some(PAGE_SIZE));
+        assert_eq!(get(AT_PHENT), Some(32));
+        assert_eq!(get(AT_ENTRY), Some(img.entry));
+        assert_eq!(get(33), None, "no AT_SYSINFO_EHDR: no 32-bit vDSO");
+        let platform = get(AT_PLATFORM).unwrap();
+        assert_eq!(mem.read_cstr(platform, 16).unwrap(), b"v8l");
+        assert_eq!(aux.last(), Some(&(AT_NULL, 0)));
+    }
+
+    #[test]
+    fn old_abi_and_big_endian_arm_programs_are_refused() {
+        let oabi = tiny_elf32(EM_ARM, 0, 0x1_0000, &[0; 4], 0);
+        assert_eq!(
+            check(&oabi, crate::abi::Arch::Aarch64),
+            Err(LoadError::UnsupportedArch)
+        );
+        let mut be = tiny_elf32(EM_ARM, ARMHF_FLAGS, 0x1_0000, &[0; 4], 0);
+        be[5] = 2; // ELFDATA2MSB
+        assert_eq!(
+            check(&be, crate::abi::Arch::Aarch64),
+            Err(LoadError::UnsupportedArch)
+        );
+        // An EABI version 4 soft-float (armel) one is fine, as on arm64.
+        let eabi4 = tiny_elf32(EM_ARM, 0x0400_0000, 0x1_0000, &[0; 4], 0);
+        assert_eq!(check(&eabi4, crate::abi::Arch::Aarch64), Ok(()));
+    }
+
+    #[test]
+    fn i386_programs_still_load_as_ia32_ones() {
+        let elf = tiny_elf32(EM_386, 0, 0x1_0000, &[0xcd, 0x80], 0);
+        let mut mem = GuestMemory::with_default_layout(32 << 20);
+        let img = load_static(&mut mem, &elf, &spec()).unwrap();
+        assert!(img.compat32);
+        assert_eq!(img.abi32, Some(Abi32::I386));
+        assert!(mem.ia32());
+        assert_eq!(img.stack_top, IA32_STACK_TOP);
+        let aux = auxv32(&mem, img.stack_pointer);
+        let get = |t: u64| aux.iter().find(|&&(tag, _)| tag == t).map(|&(_, v)| v);
+        assert_eq!(get(AT_HWCAP), Some(HWCAP_X86_64));
+        assert_eq!(get(33), mem.vdso32(), "the 32-bit vDSO");
+        let platform = get(AT_PLATFORM).unwrap();
+        assert_eq!(mem.read_cstr(platform, 16).unwrap(), b"i686");
     }
 }
