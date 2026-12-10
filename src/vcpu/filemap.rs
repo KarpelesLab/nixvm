@@ -149,6 +149,7 @@ impl FileObj {
         };
         let first = idx - idx % SOURCE_RUN;
         let end = (first + SOURCE_RUN).min(pages);
+        let t0 = crate::kernel::stats::start();
         let mut buf = vec![0u8; ((end - first) * PAGE_SIZE) as usize];
         let mut got = 0;
         while got < buf.len() {
@@ -159,6 +160,8 @@ impl FileObj {
                 Err(_) => return Err(PageError::Io),
             }
         }
+        crate::kernel::stats::bytes(crate::kernel::stats::Bytes::SourceRead, got as u64);
+        crate::kernel::stats::event(crate::kernel::stats::Event::SourceRead, t0);
         for (k, page) in buf.chunks(PS).enumerate() {
             let i = first + k as u64;
             match self.fill(i, page, memcg) {

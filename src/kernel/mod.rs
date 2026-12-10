@@ -62,6 +62,7 @@ mod signal;
 mod sockopt;
 mod splice;
 mod stat;
+pub(crate) mod stats;
 mod sys_misc;
 #[cfg(test)]
 mod testutil;
@@ -1642,7 +1643,8 @@ fn run_slice_smp(
                     return (i, vcpu, SliceOutcome::Ended);
                 }
             }
-            if vcpu.needs_locked_run() || mem.is_shared() {
+            let t0 = stats::start();
+            let exit = if vcpu.needs_locked_run() || mem.is_shared() {
                 vcpu.run(&mut mem)
             } else {
                 let reconciled = vcpu.reconcile(&mut mem);
@@ -1651,7 +1653,9 @@ fn run_slice_smp(
                     Ok(()) => vcpu.run_bare(),
                     Err(e) => Err(e),
                 }
-            }
+            };
+            stats::event(stats::Event::GuestRun, t0);
+            exit
         };
         let exit = match exit {
             Ok(e) => e,
@@ -2748,7 +2752,10 @@ impl Kernel {
             seccomp_logged: std::sync::atomic::AtomicU32::new(seccomp::DEFAULT_LOGGED),
             mmap_min_addr: AtomicU64::new(DEFAULT_MMAP_MIN_ADDR),
             arch,
-            trace: crate::env::is_set("NIXVM_TRACE"),
+            trace: {
+                stats::init();
+                crate::env::is_set("NIXVM_TRACE")
+            },
             notice_sink: None,
             early_notices: Mutex::new(match policy {
                 Ok(_) => Vec::new(),
@@ -3040,11 +3047,13 @@ impl Kernel {
                 info,
             }));
         }
-        if ncpus > 1 {
+        let code = if ncpus > 1 {
             self.schedule_smp()
         } else {
             self.schedule_serial()
-        }
+        };
+        stats::report(self.arch);
+        code
     }
 
     /// Install `service`, which the schedulers run between guest slices from
@@ -3444,7 +3453,10 @@ impl Kernel {
             let exit = if resumed {
                 Exit::Interrupted
             } else {
-                vcpu.run(mem)?
+                let t0 = stats::start();
+                let exit = vcpu.run(mem)?;
+                stats::event(stats::Event::GuestRun, t0);
+                exit
             };
             // A time-quantum interrupt (mid-compute preemption) ends the slice,
             // as on the SMP path: otherwise a syscall-free hot loop keeps the
@@ -3702,11 +3714,13 @@ impl Kernel {
                 } else {
                     None
                 };
+                let t0 = stats::start();
                 let mut ret = match (verdict, ia32) {
                     (Some(r), _) => r,
                     (None, Some((_, entry))) => self.ia32_call(cx, entry, regs32, false, vcpu, mem),
                     (None, _) => self.dispatch(cx, sys, raw, &args, vcpu, mem),
                 };
+                stats::syscall(raw, t0);
                 // A syscall that wants to block but has a signal with a real
                 // handler pending must not park — POSIX requires it to either
                 // restart after the handler (`SA_RESTART`) or fail with `-EINTR`,
@@ -3907,6 +3921,7 @@ impl Kernel {
                 // Whether the pool runs dry resolving this fault (and not
                 // before: an `mmap` refused for want of frames got ENOMEM).
                 let _ = mem.take_exhausted();
+                let t0 = stats::start();
                 let file = mem.file_fault(addr);
                 if file == crate::vcpu::FileFault::Bus {
                     // Past the end of a mapped file.
@@ -3921,16 +3936,25 @@ impl Kernel {
                 // made it accessible, between this fault and its handling —
                 // under SMP the address space's lock isn't held across both.
                 // As on Linux, the access is just run again.)
-                if file == crate::vcpu::FileFault::Resolved
-                    || mem.demand_fault(addr)
-                    || mem.cow_fault(addr, write)
-                    || mem.access_allowed(addr, write, addr == vcpu.pc())
-                {
+                let resolved = if file == crate::vcpu::FileFault::Resolved {
+                    Some(stats::Event::FaultFile)
+                } else if mem.demand_fault(addr) {
+                    Some(stats::Event::FaultDemand)
+                } else if mem.cow_fault(addr, write) {
+                    Some(stats::Event::FaultCow)
+                } else if mem.access_allowed(addr, write, addr == vcpu.pc()) {
+                    Some(stats::Event::FaultOther)
+                } else {
+                    None
+                };
+                if let Some(how) = resolved {
+                    stats::event(how, t0);
                     vcpu.flush_tlb();
                     Serviced::Resume
                 } else if self.grow_stack(cx, addr, mem) {
                     // A fault in the reserved stack region grows it (VM_GROWSDOWN)
                     // and re-runs the faulting instruction.
+                    stats::event(stats::Event::FaultOther, t0);
                     vcpu.flush_tlb();
                     Serviced::Resume
                 } else if let Some(slot) = mem.take_memcg_oom() {
@@ -4838,14 +4862,39 @@ impl Kernel {
             return self.dispatch_layers(cx, sys, raw, args, vcpu, mem);
         }
         let (pid, pc) = (cx.cur.pid, vcpu.pc());
+        // The path a path-taking call names, so a trace reads on its own.
+        let path_arg = match sys {
+            Sysno::Open
+            | Sysno::Stat
+            | Sysno::Lstat
+            | Sysno::Access
+            | Sysno::Readlink
+            | Sysno::Execve
+            | Sysno::Chdir => Some(args[0]),
+            Sysno::Openat
+            | Sysno::Openat2
+            | Sysno::Newfstatat
+            | Sysno::Statx
+            | Sysno::Faccessat
+            | Sysno::Faccessat2
+            | Sysno::Readlinkat
+            | Sysno::Execveat => Some(args[1]),
+            _ => None,
+        };
+        let path = path_arg
+            .and_then(|p| read_path(mem, p))
+            .map(|p| format!(" {p:?}"))
+            .unwrap_or_default();
         self.trace_line(format!(
-            "[trace] pid={pid} pc={pc:#x} {sys:?} raw={raw} args={args:x?}"
+            "[trace] pid={pid} pc={pc:#x} {sys:?}{path} raw={raw} args={args:x?}"
         ));
+        let t0 = crate::clock::now_monotonic();
         let ret = self.dispatch_layers(cx, sys, raw, args, vcpu, mem);
+        let us = crate::clock::now_monotonic().saturating_sub(t0).as_micros();
         if (-4095..0).contains(&ret) {
-            self.trace_line(format!("[trace]   = {ret} (errno {})", -ret));
+            self.trace_line(format!("[trace]   = {ret} (errno {}) {us}us", -ret));
         } else {
-            self.trace_line(format!("[trace]   = {ret:#x}"));
+            self.trace_line(format!("[trace]   = {ret:#x} {us}us"));
         }
         ret
     }
@@ -6426,7 +6475,10 @@ impl Kernel {
         let mut child_mem = if share_vm {
             None
         } else {
-            let Some(child) = mem.try_fork() else {
+            let t0 = stats::start();
+            let child = mem.try_fork();
+            stats::event(stats::Event::ForkCopy, t0);
+            let Some(child) = child else {
                 return err(Errno::ENOMEM);
             };
             Some(child)

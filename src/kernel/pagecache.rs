@@ -261,6 +261,7 @@ impl Kernel {
         if obj.is_shmem() || obj.has_source() {
             return Ok(());
         }
+        let t0 = super::stats::start();
         let end = (first + n).min(obj.size().div_ceil(PAGE_SIZE));
         // Read runs of missing pages a chunk at a time: a read through the
         // filesystems costs far more per call than per byte.
@@ -290,8 +291,10 @@ impl Kernel {
                 obj.fill(idx + k as u64, page, memcg)
                     .map_err(|_| err(Errno::ENOMEM))?;
             }
+            super::stats::bytes(super::stats::Bytes::FileFill, got as u64);
             idx += run;
         }
+        super::stats::event(super::stats::Event::FileFill, t0);
         Ok(())
     }
 
