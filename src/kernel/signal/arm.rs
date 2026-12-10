@@ -267,6 +267,8 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> i64 {
+        // Nothing to resume by `restart_syscall` from here on.
+        cx.cur.restart_block = None;
         let sp = vcpu.sp() & 0xffff_ffff;
         let sf = if rt {
             sp + s::RT_SIGFRAME_SIG as u64

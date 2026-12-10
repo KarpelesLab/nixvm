@@ -473,6 +473,10 @@ struct ProcInfo {
     /// active. Taken by the delivered handler (used as its `uc_sigmask`) or, if
     /// the wake was on an ignored signal, restored by `deliver_pending_signals`.
     sigsuspend_prev: Option<u64>,
+    /// What `restart_syscall` resumes (Linux's `restart_block`): a sleep a
+    /// signal cut short with `-ERESTART_RESTARTBLOCK`. `None`: it fails with
+    /// `EINTR` (`do_no_restart_syscall`).
+    restart_block: Option<signal::RestartBlock>,
     /// Process-group id (`setpgid`/`getpgid`/`getpgrp`). `0` means "not set
     /// yet — defaults to `pid`". Inherited across `fork`.
     pgid: i32,
@@ -805,6 +809,7 @@ impl Default for ProcInfo {
             blocked: 0,
             pending: 0,
             sigsuspend_prev: None,
+            restart_block: None,
             pgid: 0,
             sid: 0,
             parked: false,
@@ -3635,7 +3640,7 @@ impl Kernel {
         // in signal delivery): no call is on its way back any more.
         if !(matches!(exit, Exit::Interrupted) && cx.cur.signal_resume)
             && let Some(t) = cx.cur.ptrace.as_mut()
-            && t.ret_nr.take().is_some()
+            && (t.ret_nr.take().is_some() | t.restart.take().is_some())
         {
             Self::ptrace_forget_if_idle(cx);
         }
@@ -3771,6 +3776,15 @@ impl Kernel {
                     (None, _, _) => self.dispatch(cx, sys, raw, &args, vcpu, mem),
                 };
                 stats::syscall(raw, t0);
+                // A sleep that `restart_syscall` resumes: the call to run again.
+                if let Some(b) = cx.cur.restart_block.as_mut()
+                    && b.call.is_none()
+                {
+                    b.call = Some(match arm {
+                        Some((nr32, _)) => (nr32, true, regs32),
+                        None => (raw, false, args),
+                    });
+                }
                 // A syscall that wants to block but has a signal with a real
                 // handler pending must not park — POSIX requires it to either
                 // restart after the handler (`SA_RESTART`) or fail with `-EINTR`,
@@ -3832,7 +3846,6 @@ impl Kernel {
                 // tracer sees (an untraced task's handler never does).
                 if sys == Sysno::RtSigsuspend
                     && ret == err(Errno::EINTR)
-                    && self.arch == Arch::X86_64
                     && cx.cur.ptrace.as_ref().is_some_and(|t| t.tracer != 0)
                 {
                     ret = -signal::ERESTARTNOHAND;
@@ -4914,6 +4927,10 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> i64 {
+        // It runs the call it resumes, through here: before any lock.
+        if sys == Sysno::RestartSyscall && cx.cur.restart_block.is_some() {
+            return self.sys_restart_syscall(cx, vcpu, mem);
+        }
         if !self.trace {
             return self.dispatch_layers(cx, sys, raw, args, vcpu, mem);
         }
@@ -5864,7 +5881,8 @@ impl Kernel {
             // A watch descriptor the guest can pass to inotify_rm_watch (which
             // is a no-op in the always-succeed group below).
             Sysno::InotifyAddWatch => 1,
-            // restart_syscall reports the interrupted call didn't resume.
+            // restart_syscall resumes a sleep (see `sys_restart_syscall`,
+            // before the locks); with nothing to resume, it fails.
             Sysno::RestartSyscall => err(Errno::EINTR),
             // pause() blocks until a signal; with our minimal signal delivery
             // it simply parks (the guest re-traps).
@@ -5977,6 +5995,8 @@ impl Kernel {
             Sysno::RtSigaction => self.sys_rt_sigaction(cx, args[0], args[1], args[2], mem),
             Sysno::Sigaltstack => self.sys_sigaltstack(cx, args[0], args[1], mem),
             Sysno::RtSigreturn => {
+                // Nothing to resume by `restart_syscall` from here on.
+                cx.cur.restart_block = None;
                 self.sys_rt_sigreturn(cx, vcpu, mem);
                 // The return value is whatever the restored context's rax holds;
                 // it was just written into the vcpu, so don't overwrite it.
@@ -12989,6 +13009,31 @@ impl Kernel {
                 let _ = mem.write(rem, &[0u8; 16]); // slept the full interval
             }
             return 0;
+        }
+        // A traced task's sleep ends for any signal, as Linux's does
+        // (`do_nanosleep`): with `-ERESTART_RESTARTBLOCK` and the time left
+        // in `rem`, for `restart_syscall` to sleep on to the same deadline
+        // unless a handler runs (an absolute sleep: `-ERESTARTNOHAND`, and
+        // the call itself restarts).
+        if self.ptrace_sleep_interrupted(cx) {
+            cx.cur.wake_deadline = None;
+            if abstime {
+                return -signal::ERESTARTNOHAND;
+            }
+            if rem != 0 {
+                let left = deadline - now;
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&((left / 1_000_000_000) as u64).to_le_bytes());
+                b[8..16].copy_from_slice(&((left % 1_000_000_000) as u64).to_le_bytes());
+                if mem.write(rem, &b).is_err() {
+                    return err(Errno::EFAULT);
+                }
+            }
+            cx.cur.restart_block = Some(signal::RestartBlock {
+                deadline,
+                call: None,
+            });
+            return -signal::ERESTART_RESTARTBLOCK;
         }
         // A caught signal cuts the sleep short: report the remaining time (a
         // relative sleep only) and fail with EINTR. Handled here (not by the

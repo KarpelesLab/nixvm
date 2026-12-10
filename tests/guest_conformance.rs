@@ -54,6 +54,7 @@ const PROGRAMS: &[&str] = &[
     "unix_scm",
     "ptrace_ia32",
     "ptrace_regs",
+    "ptrace_restart",
     "clocks",
     "mmap_place",
     "cpu_timers",

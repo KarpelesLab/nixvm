@@ -261,6 +261,11 @@ pub(super) struct PtraceState {
     pub(super) orig_x0: u64,
     /// aarch64: a TLS value (`TPIDRURO`) the tracer set, for the vcpu.
     set_tls: Option<u64>,
+    /// aarch64: the restart of the call on its way back to user mode, as
+    /// `arch_do_signal_or_restart` prepares it before it looks for a signal
+    /// (see [`Kernel::a64_restart_prepare`]): where the call restarts, where
+    /// it returns to, and the `-ERESTART*` it returned.
+    pub(super) restart: Option<(u64, u64, i64)>,
     /// Resumed by `PTRACE_SINGLESTEP` from a user-mode stop: arm a step
     /// before user code runs again.
     step: bool,
@@ -304,12 +309,14 @@ pub(super) struct PtraceState {
     seccomp_trace: Option<u32>,
     /// `execve` succeeded; the thread id it had before.
     pub(super) execed: Option<i32>,
-    /// x86: the call the task is on its way back to user mode from (Linux's
+    /// The call the task is on its way back to user mode from (Linux's
     /// `orig_ax`, still the call's number until the task enters the kernel
-    /// again): its number, and whether through the i386 entry. The stops
-    /// after the call's own show it (a second signal's, an `execve`'s
-    /// `SIGTRAP` in the new image), a tracer can change it there, and a
-    /// result of `-ERESTART*` restarts it ([`Kernel::syscall_restart`]).
+    /// again; arm64's `syscallno`, until signal delivery forgets it): its
+    /// number, and whether through the i386 entry (an AArch32 `svc` on
+    /// arm64). The stops after the call's own show it (a second signal's,
+    /// an `execve`'s `SIGTRAP` in the new image), a tracer can change it
+    /// there, and a result of `-ERESTART*` restarts it
+    /// ([`Kernel::syscall_restart`], [`Kernel::a64_restart_prepare`]).
     /// `None` once user code runs (or after `rt_sigreturn`, which makes it
     /// -1).
     pub(super) ret_nr: Option<(u64, bool)>,
@@ -342,6 +349,7 @@ impl PtraceState {
             aarch32: false,
             orig_x0: 0,
             set_tls: None,
+            restart: None,
             step: false,
             step_at_return: false,
             interrupt: false,
@@ -488,6 +496,7 @@ impl PtraceState {
             && !self.apply_fp
             && !self.apply_tls
             && self.set_tls.is_none()
+            && self.restart.is_none()
             && !self.step
             && !self.step_at_return
             && !self.apply_gprs
@@ -2544,7 +2553,12 @@ impl Kernel {
             cx.block = true;
             return Some(Serviced::Blocked);
         }
-        if let Some(sig) = Self::ptrace_take_signal(cx) {
+        // (arm64 prepares the call's restart before it looks for a signal,
+        // in user-mode registers: its signal stops come once the result is
+        // in, from `deliver_pending_signals`.)
+        if self.arch == Arch::X86_64
+            && let Some(sig) = Self::ptrace_take_signal(cx)
+        {
             self.ptrace_stop(
                 cx,
                 vcpu,
@@ -2559,16 +2573,18 @@ impl Kernel {
         }
         let t = cx.cur.ptrace.as_mut().unwrap();
         *ret = t.sc_result.take().unwrap_or(*ret);
-        if self.arch == Arch::X86_64 {
-            let nr = t.sc_nr.unwrap_or_else(|| vcpu.syscall_nr());
-            t.ret_nr = Some((nr, vcpu.syscall_ia32()));
-        }
+        let nr = t.sc_nr.unwrap_or_else(|| vcpu.syscall_nr());
+        let compat = match self.arch {
+            Arch::X86_64 => vcpu.syscall_ia32(),
+            Arch::Aarch64 => vcpu.syscall_aarch32(),
+        };
+        t.ret_nr = Some((nr, compat));
         t.end_syscall();
         Self::ptrace_forget_if_idle(cx);
         None
     }
 
-    /// A traced x86 call `sys` that would block, with a signal pending that
+    /// A traced call `sys` that would block, with a signal pending that
     /// it may take: Linux's sleep ends for any signal a tracer is to see
     /// (`sig_ignored` is never true of a traced task's), and the call
     /// returns its `-ERESTART*` to the exit and signal-delivery stops, the
@@ -2577,14 +2593,15 @@ impl Kernel {
     /// cleared). Not a wait that only a fatal signal ends, and not a timed
     /// one Linux would resume through `restart_syscall` (`nanosleep`, a
     /// `poll` with a timeout): those stop for the signal still in the call,
-    /// and go on with the time that's left.
+    /// and go on with the time that's left — but for an arm64 `nanosleep`,
+    /// which ends itself so ([`Kernel::ptrace_sleep_interrupted`]).
+    #[allow(clippy::unused_self)]
     pub(super) fn ptrace_interrupted(
         &self,
         cx: &mut ServiceCtx,
         sys: crate::abi::arch::Sysno,
     ) -> bool {
-        if self.arch != Arch::X86_64
-            || cx.cur.ptrace.as_ref().is_none_or(|t| t.tracer == 0)
+        if cx.cur.ptrace.as_ref().is_none_or(|t| t.tracer == 0)
             || cx.cur.seccomp.killable_wait()
             || cx.cur.pending & !cx.cur.blocked == 0
         {
@@ -2602,6 +2619,17 @@ impl Kernel {
         // a fresh one.
         super::seccomp::abandon(&mut cx.cur.seccomp);
         true
+    }
+
+    /// A traced task's `nanosleep` with a signal pending that ends it, on
+    /// arm64: with `-ERESTART_RESTARTBLOCK`, for `restart_syscall` to go on
+    /// with (on x86 the sleep is still stopped inside the call; see
+    /// [`Kernel::ptrace_interrupted`]).
+    pub(super) fn ptrace_sleep_interrupted(&self, cx: &ServiceCtx) -> bool {
+        self.arch == Arch::Aarch64
+            && cx.cur.ptrace.as_ref().is_some_and(|t| t.tracer != 0)
+            && !cx.cur.seccomp.killable_wait()
+            && cx.cur.pending & !cx.cur.blocked != 0
     }
 
     /// Drop the ptrace state of a task no longer traced and with nothing left
@@ -2671,11 +2699,13 @@ impl Kernel {
         true
     }
 
-    /// Whether the task has something for the tracer at a preemption point.
+    /// Whether the task has something for the tracer at a preemption point
+    /// (or, continued out of a stop in signal delivery, a restart still to
+    /// decide).
     pub(super) fn ptrace_wants_boundary(p: &ProcInfo) -> bool {
         p.ptrace
             .as_ref()
-            .is_some_and(|t| t.trap_due() || t.inject.is_some())
+            .is_some_and(|t| t.trap_due() || t.inject.is_some() || t.restart.is_some())
     }
 
     /// Ptrace state for a new task made by `parent` (traced) with `flags`:

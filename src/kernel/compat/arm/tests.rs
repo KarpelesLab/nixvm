@@ -789,6 +789,11 @@ const NT_ARM_VFP: u64 = 0x400;
 const NT_ARM_TLS: u64 = 0x401;
 const NT_ARM_SYSTEM_CALL: u64 = 0x404;
 const SIGSTOP: u64 = 19;
+const SIGUSR1: u64 = 10;
+const SA_SIGINFO: u32 = 4;
+const SA_RESTORER: u32 = 0x0400_0000;
+const SA_RESTART: u32 = 0x1000_0000;
+const ERESTART_RESTARTBLOCK: i64 = -516;
 /// Where a tracer reads registers into.
 const REGS: u64 = DATA + 0x2000;
 
@@ -1033,4 +1038,147 @@ fn an_arm_tracer_sees_the_tracee_as_an_arm_task() {
     p.run_tracee();
     p.tracee_on();
     assert_eq!((p.tracee.1.r[0], p.tracee.1.r[15]), (1, SVC + 4));
+}
+
+/// A traced ARM `nanosleep` a signal cuts short, the signal dropped by the
+/// tracer: `-ERESTART_RESTARTBLOCK` at the exit stop, then (in Thumb state)
+/// `pc` back on the 2-byte `svc` and `r0` back to `orig_r0` at the
+/// signal-delivery stop, then `r7` = `restart_syscall`, which sleeps on to
+/// the same deadline, writing the time left to the 32-bit `rem`.
+#[test]
+fn a_traced_sleep_restarts_through_restart_syscall() {
+    let mut p = Pair::new(true);
+    assert_eq!(p.ptrace(PTRACE_SYSCALL, 0, 0, false), 0);
+    p.run_tracee();
+    p.tracee_on();
+    let (req, rem) = (DATA + 0x100, DATA + 0x110);
+    let mut ts = 0u32.to_le_bytes().to_vec();
+    ts.extend_from_slice(&200_000_000u32.to_le_bytes());
+    p.mem.write(req, &ts).unwrap();
+    p.mem.write(rem, &[0xff; 8]).unwrap();
+    p.tracee_svc(162, &[req, rem]);
+    assert_eq!(
+        p.tracee.0.cur.run,
+        RunState::Traced,
+        "nanosleep's entry stop"
+    );
+    p.run_tracer();
+    assert_eq!(p.ptrace(PTRACE_SYSCALL, 0, 0, false), 0);
+    p.run_tracee();
+    p.tracee_on();
+    assert!(p.tracee.0.block, "asleep");
+    let deadline = p.tracee.0.cur.wake_deadline.expect("a deadline");
+    p.tracee.0.cur.raise(SIGUSR1);
+    p.tracee_on();
+    assert_eq!(p.tracee.0.cur.run, RunState::Traced, "the exit stop");
+    p.run_tracer();
+    let r = p.regs();
+    assert_eq!(i64::from(r[0] as i32), ERESTART_RESTARTBLOCK);
+    assert_eq!(u64::from(r[15]), SVC + 2, "after the Thumb svc");
+    assert_eq!(u64::from(r[17]), req);
+    assert_eq!(p.mem.read_u32(rem).unwrap(), 0);
+    let left = p.mem.read_u32(rem + 4).unwrap();
+    assert!(left > 0 && left <= 200_000_000, "rem: {left}");
+    assert_eq!(p.ptrace(PTRACE_SYSCALL, 0, 0, false), 0);
+    p.run_tracee();
+    p.tracee_on();
+    assert_eq!(p.tracee.0.cur.run, RunState::Traced, "the signal stop");
+    p.run_tracer();
+    let r = p.regs();
+    assert_eq!(u64::from(r[15]), SVC, "pc on the svc");
+    assert_eq!(u64::from(r[0]), req, "r0 back to orig_r0");
+    assert_eq!(r[7], 162);
+    let r = p.regset(PTRACE_GETREGSET, NT_ARM_SYSTEM_CALL, 4, true);
+    assert_eq!(r, (0, 4));
+    assert_eq!(
+        p.mem.read_u32(REGS).unwrap(),
+        u32::MAX,
+        "the call forgotten"
+    );
+    // Dropped: no handler runs, and it restarts through restart_syscall.
+    assert_eq!(p.ptrace(PTRACE_CONT, 0, 0, false), 0);
+    p.run_tracee();
+    p.tracee_on();
+    let v = &p.tracee.1;
+    assert_eq!((v.r[15], v.r[7], v.r[0]), (SVC, 0, req));
+    // restart_syscall: to the same deadline, so asleep still.
+    let (cx, v) = &mut p.tracee;
+    p.k.service(cx, Exit::Syscall, v, &mut p.mem);
+    assert!(cx.block, "asleep again");
+    assert_eq!(cx.cur.wake_deadline, Some(deadline), "to the same deadline");
+    // Cut short again: the time left, and the restart readied once more.
+    cx.cur.raise(SIGUSR1);
+    p.k.service(cx, Exit::Syscall, v, &mut p.mem);
+    assert_eq!(cx.cur.run, RunState::Traced, "the signal stop");
+    assert_eq!((v.r[15], v.r[0]), (SVC, req));
+    let left2 = p.mem.read_u32(rem + 4).unwrap();
+    assert!(left2 > 0 && left2 <= left, "rem: {left2} after {left}");
+    p.run_tracer();
+    assert_eq!(p.ptrace(PTRACE_CONT, 0, 0, false), 0);
+    p.run_tracee();
+    p.tracee_on();
+    assert_eq!((p.tracee.1.r[15], p.tracee.1.r[7]), (SVC, 0));
+    // Past the deadline it returns 0, after the svc.
+    let now = crate::kernel::poll::now_ns();
+    let wait = deadline.saturating_sub(now) + 1_000_000;
+    std::thread::sleep(std::time::Duration::from_nanos(wait as u64));
+    let (cx, v) = &mut p.tracee;
+    p.k.service(cx, Exit::Syscall, v, &mut p.mem);
+    assert!(!cx.block);
+    assert_eq!((v.r[0], v.r[15]), (0, SVC + 2));
+    assert_eq!(p.mem.read_vec(rem, 8).unwrap(), [0; 8]);
+}
+
+/// An interrupted ARM `read` whose signal goes to a handler: with
+/// `SA_RESTART` the frame resumes on the `svc` (4 bytes back in ARM
+/// state) with `r0` the call's again; without, the call returns `-EINTR`
+/// after it. A tracer that moved `pc` at the signal stop keeps it, and no
+/// `-EINTR` is made.
+#[test]
+fn a_traced_read_restarts_or_fails_as_its_handler_says() {
+    const EINTR: u32 = -4i32 as u32;
+    for (flags, moved, want_pc, want_r0) in [
+        (SA_RESTART, false, SVC, None),
+        (0, false, SVC + 4, Some(EINTR)),
+        (0, true, 0x5_0000, None),
+    ] {
+        let mut p = Pair::new(false);
+        assert_eq!(p.ptrace(PTRACE_CONT, 0, 0, false), 0);
+        p.run_tracee();
+        p.tracee_on();
+        // A handler at 0x3_0000 (ARM state), its restorer at 0x3_1000.
+        let (cx, v) = &mut p.tracee;
+        let act = [0x3_0000, SA_SIGINFO | SA_RESTORER | flags, 0x3_1000];
+        sigaction(&p.k, cx, v, &mut p.mem, SIGUSR1, act);
+        let fds = DATA + 0x40;
+        assert_eq!(svc(&p.k, cx, v, &mut p.mem, 42, &[fds]), 0, "pipe");
+        let rfd = u64::from(p.mem.read_u32(fds).unwrap());
+        p.tracee_svc(3, &[rfd, DATA + 0x80, 8]);
+        assert!(p.tracee.0.block, "the read waits");
+        p.tracee.0.cur.raise(SIGUSR1);
+        p.tracee_on();
+        assert_eq!(p.tracee.0.cur.run, RunState::Traced, "the signal stop");
+        p.run_tracer();
+        let mut r = p.regs();
+        assert_eq!((u64::from(r[15]), u64::from(r[0])), (SVC, rfd), "readied");
+        if moved {
+            r[15] = 0x5_0000;
+            assert_eq!(p.set_regs(&r), 0);
+        }
+        // Passed on, to the handler.
+        assert_eq!(p.ptrace(PTRACE_CONT, 0, SIGUSR1, false), 0);
+        p.run_tracee();
+        p.tracee_on();
+        let v = &p.tracee.1;
+        assert_eq!(v.r[15], 0x3_0000, "in the handler");
+        let frame = v.r[13];
+        let mc = (s::RT_SIGFRAME_SIG + s::UC_MCONTEXT) as u64;
+        let rd = |o: usize| p.mem.read_u32(frame + mc + o as u64).unwrap();
+        assert_eq!(
+            u64::from(rd(s::SC_PC)),
+            want_pc,
+            "flags {flags:#x} moved {moved}"
+        );
+        assert_eq!(rd(s::SC_R0), want_r0.unwrap_or(rfd as u32));
+    }
 }

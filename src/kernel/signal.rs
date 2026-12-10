@@ -874,6 +874,10 @@ impl Kernel {
         if !matches!(cx.cur.run, RunState::Running) {
             return false;
         }
+        // arm64 readies a traced call's restart before it looks for a signal.
+        if self.arch == Arch::Aarch64 && !cx.block && !cx.restart_syscall {
+            Self::a64_restart_prepare(cx, vcpu);
+        }
         // A traced task: a signal its tracer passed on is acted on here; any
         // other stops it for the tracer first.
         if cx.cur.ptrace.is_some() {
@@ -922,8 +926,11 @@ impl Kernel {
             cx.cur.blocked = prev;
         }
         // A traced call's `-ERESTART*` with no handler to run: it restarts.
-        if self.arch == Arch::X86_64 && !cx.block && cx.cur.run == RunState::Running {
-            Self::syscall_restart(cx, vcpu, None);
+        if !cx.block && cx.cur.run == RunState::Running {
+            match self.arch {
+                Arch::X86_64 => Self::syscall_restart(cx, vcpu, None),
+                Arch::Aarch64 => Self::a64_restart(cx, vcpu, None),
+            }
         }
         false
     }
@@ -1061,7 +1068,7 @@ const ERESTARTNOINTR: i64 = 513;
 /// `-ERESTARTNOHAND`: restart unless a handler runs.
 pub(super) const ERESTARTNOHAND: i64 = 514;
 /// `-ERESTART_RESTARTBLOCK`: through `restart_syscall` unless a handler runs.
-const ERESTART_RESTARTBLOCK: i64 = 516;
+pub(super) const ERESTART_RESTARTBLOCK: i64 = 516;
 /// `__NR_restart_syscall`, and the i386 one.
 const NR_RESTART_SYSCALL: u64 = 219;
 const NR_IA32_RESTART_SYSCALL: u64 = 0;
@@ -1135,6 +1142,140 @@ impl Kernel {
         vcpu.set_reg(0, rax);
         let pc = vcpu.pc();
         vcpu.set_pc(pc.wrapping_sub(2));
+    }
+}
+
+// ---- restarting a traced task's interrupted call (arm64) -----------------
+//
+// arm64 (`arch_do_signal_or_restart`) readies the restart of a call that
+// returned `-ERESTART*` *before* it looks for a signal, so that a debugger at
+// the signal-delivery stop sees it: `x0` back to `orig_x0`, `pc` back onto
+// the `svc` (2 bytes in Thumb state, 4 otherwise), and the call forgotten
+// (`syscallno` -1). Only then, if a handler runs and `pc` is still there,
+// does the call end with `-EINTR` (`-ERESTARTNOHAND`, `-ERESTART_RESTARTBLOCK`,
+// `-ERESTARTSYS` without `SA_RESTART`); with none to run, an
+// `-ERESTART_RESTARTBLOCK` restarts through `restart_syscall` (`x8`, or a
+// 32-bit ARM task's `r7`). A debugger that moved `pc` takes the decision
+// away from both.
+
+/// arm64's `__NR_restart_syscall`.
+const NR_A64_RESTART_SYSCALL: u64 = 128;
+
+/// What `restart_syscall` resumes ([`ProcInfo::restart_block`]): a relative
+/// `nanosleep`/`clock_nanosleep` a signal cut short (`hrtimer_nanosleep`'s
+/// block), which sleeps on to the same deadline.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RestartBlock {
+    /// When the sleep ends, on the clock of [`ProcInfo::wake_deadline`].
+    pub(super) deadline: u128,
+    /// The call it was, run again with its deadline (and so its `rem`
+    /// written as it was): its number in the caller's table, whether
+    /// that's the 32-bit ARM one, and its arguments as the caller passed
+    /// them. Filled in once the call has returned.
+    pub(super) call: Option<(u64, bool, [u64; 6])>,
+}
+
+impl Kernel {
+    /// `restart_syscall` with a sleep to resume: the sleep, on to its
+    /// deadline (`hrtimer_nanosleep_restart`), cut short again as it was.
+    pub(super) fn sys_restart_syscall(
+        &self,
+        cx: &mut ServiceCtx,
+        vcpu: &mut dyn crate::vcpu::Vcpu,
+        mem: &mut GuestMemory,
+    ) -> i64 {
+        let Some(b) = cx.cur.restart_block.take() else {
+            return err(Errno::EINTR);
+        };
+        let Some((nr, arm, args)) = b.call else {
+            return err(Errno::EINTR);
+        };
+        cx.cur.wake_deadline = Some(b.deadline);
+        let r = if arm {
+            let entry = crate::abi::arch::arm::entry(nr);
+            self.arm_call(cx, entry, args, vcpu, mem)
+        } else {
+            let sys = crate::abi::arch::decode(self.arch, nr);
+            self.dispatch(cx, sys, nr, &args, vcpu, mem)
+        };
+        match cx.cur.restart_block.as_mut() {
+            // Cut short again: the same call, from the same deadline.
+            Some(again) => again.call = b.call,
+            None => cx.cur.restart_block = Some(b),
+        }
+        r
+    }
+
+    /// arm64, a traced task on its way back from a call
+    /// (`PtraceState::ret_nr`), with a signal to look for: ready its restart
+    /// (see above). Nothing for a task not in a call.
+    pub(super) fn a64_restart_prepare(cx: &mut ServiceCtx, vcpu: &mut dyn crate::vcpu::Vcpu) {
+        let sigpending = cx.cur.pending & !cx.cur.blocked != 0;
+        let Some(t) = cx.cur.ptrace.as_mut() else {
+            return;
+        };
+        let Some((nr, compat)) = t.ret_nr else {
+            return;
+        };
+        // Only with a signal to look for (`TIF_SIGPENDING`), and only once:
+        // the call is forgotten.
+        if nr as u32 == u32::MAX || !(sigpending || t.inject.is_some()) {
+            return;
+        }
+        t.ret_nr = Some((u64::MAX, compat));
+        vcpu.settle_syscall_return();
+        let retval = if compat {
+            i64::from(vcpu.reg(0) as u32 as i32)
+        } else {
+            vcpu.reg(0) as i64
+        };
+        let thumb = compat && vcpu.rflags() as u32 & crate::abi::arch::arm::signal::CPSR_T != 0;
+        let cont = vcpu.pc();
+        let restart = cont.wrapping_sub(if thumb { 2 } else { 4 });
+        if matches!(
+            -retval,
+            ERESTARTNOHAND | ERESTARTSYS | ERESTARTNOINTR | ERESTART_RESTARTBLOCK
+        ) {
+            vcpu.set_reg(0, t.orig_x0);
+            vcpu.set_pc(restart);
+        }
+        t.restart = Some((restart, cont, retval));
+    }
+
+    /// arm64: what becomes of a call's readied restart as a handler runs
+    /// (`handler` is `Some(SA_RESTART set)`) or none does (`None`): read from
+    /// `pc` as it is now, a tracer's change included.
+    pub(super) fn a64_restart(
+        cx: &mut ServiceCtx,
+        vcpu: &mut dyn crate::vcpu::Vcpu,
+        handler: Option<bool>,
+    ) {
+        let Some(t) = cx.cur.ptrace.as_mut() else {
+            return;
+        };
+        let Some((restart, cont, retval)) = t.restart.take() else {
+            return;
+        };
+        if vcpu.pc() != restart {
+            return;
+        }
+        match (-retval, handler) {
+            (ERESTARTNOHAND | ERESTART_RESTARTBLOCK, Some(_)) | (ERESTARTSYS, Some(false)) => {
+                let eintr = err(Errno::EINTR) as u64;
+                let mask = if vcpu.aarch32() {
+                    0xffff_ffff
+                } else {
+                    u64::MAX
+                };
+                vcpu.set_reg(0, eintr & mask);
+                vcpu.set_pc(cont);
+            }
+            (ERESTART_RESTARTBLOCK, None) if vcpu.aarch32() => {
+                vcpu.set_reg(7, crate::abi::arch::arm::NR_RESTART_SYSCALL);
+            }
+            (ERESTART_RESTARTBLOCK, None) => vcpu.set_reg(8, NR_A64_RESTART_SYSCALL),
+            _ => {}
+        }
     }
 }
 
@@ -1280,11 +1421,15 @@ impl Kernel {
         // rewind is needed. x8 still holds the syscall number for the re-issue.
         // So does an AArch32 `svc` (2 bytes in Thumb state, 4 in ARM state),
         // with `r7` and `r0` untouched.
+        let sa_restart = Some(act.flags & super::SA_RESTART != 0);
         if cx.restart_syscall && self.arch == Arch::X86_64 {
             vcpu.set_pc(syscall_pc);
         } else if self.arch == Arch::X86_64 {
             // A traced call's `-ERESTART*`, as `handle_signal` reads it.
-            Self::syscall_restart(cx, vcpu, Some(act.flags & super::SA_RESTART != 0));
+            Self::syscall_restart(cx, vcpu, sa_restart);
+        } else if !cx.restart_syscall {
+            // arm64: as `arch_do_signal_or_restart` reads it.
+            Self::a64_restart(cx, vcpu, sa_restart);
         }
         // Carry the siginfo the sender queued (sigqueue's si_value/si_code, or a
         // sender pid); a bare `kill`/on-exit SIGCHLD leaves it SI_USER (all 0).
