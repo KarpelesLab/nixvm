@@ -509,7 +509,7 @@ impl Passthrough {
         let fd = raw_openat(
             parent.as_raw_fd(),
             &cname,
-            sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC | sys::O_NOFOLLOW,
+            sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC | sys::O_NOFOLLOW | sys::O_NONBLOCK,
             mode & 0o777,
         )
         .map_err(normalize_errno)?;
@@ -709,7 +709,7 @@ impl Passthrough {
             }
 
             let open_flags = if is_last {
-                sys::O_RDONLY | sys::O_NOFOLLOW
+                sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK
             } else {
                 sys::O_DIRECTORY | sys::O_RDONLY | sys::O_NOFOLLOW
             };
@@ -866,7 +866,7 @@ impl MountFs for Passthrough {
         let fd = raw_openat(
             parent.as_raw_fd(),
             &cname,
-            sys::O_RDONLY | sys::O_NOFOLLOW,
+            sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
             0,
         )
         .map_err(normalize_errno)?;
@@ -919,7 +919,7 @@ impl MountFs for Passthrough {
         let fd = raw_openat(
             parent.as_raw_fd(),
             &cname,
-            sys::O_WRONLY | sys::O_NOFOLLOW,
+            sys::O_WRONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
             0,
         )
         .map_err(normalize_errno)?;
@@ -1034,6 +1034,8 @@ impl MountFs for Passthrough {
         // (verified empirically). Guests here model Linux, so probe first
         // (an O_NOFOLLOW-confined lookup, exactly like every other lookup in
         // this file) and report EISDIR consistently regardless of host OS.
+        // Non-blocking, like every open here: opening a FIFO blocks until
+        // the other end opens, and that would stall the whole VM.
         // The probe never follows a symlink, so a symlink *to* a directory
         // is correctly left unlink-able (it unlinks the link, not the
         // target) — only a real directory entry short-circuits here. A
@@ -1043,7 +1045,7 @@ impl MountFs for Passthrough {
         if let Ok(fd) = raw_openat(
             parent.as_raw_fd(),
             &cname,
-            sys::O_RDONLY | sys::O_NOFOLLOW,
+            sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
             0,
         ) && fs::File::from(fd).metadata().is_ok_and(|m| m.is_dir())
         {
@@ -1586,6 +1588,30 @@ mod tests {
         assert!(pt.stat("../etc/passwd").is_none());
         assert!(pt.read_at("../../secret", 0, &mut [0u8; 1]).is_err());
         assert!(pt.stat("sub/../../escape").is_none());
+    }
+
+    /// A FIFO in the shared directory never blocks the VM: stat, read,
+    /// write, truncate-create and unlink all return at once (opening a FIFO
+    /// without O_NONBLOCK waits for the other end, forever here).
+    #[test]
+    fn a_host_fifo_never_blocks() {
+        let tmp = TempDir::new("fifo");
+        let root = tmp.0.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut pt = Passthrough::new(root);
+            pt.mknod("f", 0o010_644).unwrap(); // S_IFIFO
+            assert_eq!(pt.stat("f").unwrap().kind, NodeKind::Fifo);
+            let mut buf = [0u8; 4];
+            let _ = pt.read_at("f", 0, &mut buf);
+            let _ = pt.write_at("f", 0, b"x");
+            let _ = pt.create("f", 0o644);
+            pt.unlink("f").unwrap();
+            assert!(pt.stat("f").is_none());
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a FIFO operation blocked");
     }
 
     #[test]
