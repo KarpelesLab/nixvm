@@ -240,6 +240,46 @@ fn an_offline_database_serves_what_is_cached() {
     assert!(out.contains("py 42"), "{out}");
 }
 
+/// A tmpfs root starts initialized (from the cached snapshot, makeroot.sh
+/// isn't run in it), without the per-run files, and each run gets its own:
+/// nothing one writes is there for the next.
+#[test]
+fn a_tmpfs_azusa_root_starts_initialized_and_is_thrown_away() {
+    let Some(az) = open("a_tmpfs_azusa_root_starts_initialized_and_is_thrown_away") else {
+        return;
+    };
+    let mut fs = az.open_root(&Root::Tmpfs).expect("the initialized root");
+    assert!(fs.stat("usr/azusa/busybox").is_some(), "initialized");
+    assert!(read(&mut *fs, "etc/os-release").contains("ID=azusa"));
+    for per_run in ["etc/resolv.conf", "etc/hostname"] {
+        assert!(fs.stat(per_run).is_none(), "{per_run} left to the run");
+    }
+    for dir in ["dev", "proc", "sys", "tmp", "pkg/main"] {
+        assert_eq!(fs.stat(dir).unwrap().kind, NodeKind::Dir, "{dir}");
+    }
+    // An empty root (Root::open) is initialized by the guest instead.
+    assert!(Root::Tmpfs.open().unwrap().stat("usr/azusa").is_none());
+
+    let (code, out) = run(
+        &az,
+        &Root::Tmpfs,
+        "cat /etc/hostname; echo kept >/root/note; echo '# mine' >>/etc/profile; echo done",
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("done") && out.contains("nixvm"), "{out}");
+    let (code, out) = run(
+        &az,
+        &Root::Tmpfs,
+        "test -e /root/note && echo note-kept; tail -n1 /etc/profile; echo done",
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("done"), "{out}");
+    assert!(
+        !out.contains("note-kept") && !out.contains("# mine"),
+        "{out}"
+    );
+}
+
 #[test]
 fn a_persistent_azusa_root_is_initialized_once() {
     let Some(az) = open("a_persistent_azusa_root_is_initialized_once") else {
@@ -273,6 +313,7 @@ fn an_interactive_vm_boots_an_azusa_root() {
     let Some(az) = open("an_interactive_vm_boots_an_azusa_root") else {
         return;
     };
+    // An empty root: the guest initializes it (makeroot.sh in the guest).
     let mut vm = nixvm::vm::Vm::boot_azusa(
         &az,
         Root::Tmpfs.open().unwrap(),

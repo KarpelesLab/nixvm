@@ -18,7 +18,11 @@
 //!    *inside the guest* by the busybox of `sys-apps.busybox.core` before the
 //!    command starts: `/bin`, `/lib64`, `/usr/…` become links into
 //!    `/pkg/main`, and `/etc` is populated from `azusa.baselayout.core`. A
-//!    root already initialized is left alone.
+//!    root already initialized is left alone. A [`Root::Tmpfs`] doesn't run
+//!    it each time: it starts as a copy of a root `makeroot.sh` initialized
+//!    once, in a run of its own (no command, no input, no network), and
+//!    kept in the package cache (`roots/<platform>.root`, keyed on the
+//!    packages it's made of, so a new version of one makes it again).
 //!
 //! [`Azusa::sandbox`] puts the three together on a [`SandboxBuilder`];
 //! [`Vm::boot_azusa`](crate::vm::Vm::boot_azusa) does the same for an
@@ -284,14 +288,15 @@ impl Azusa {
     ///
     /// # Errors
     /// A [`Root::Persistent`] directory that can't be made, or is in use by
-    /// another run (`EBUSY`).
+    /// another run (`EBUSY`); for a [`Root::Tmpfs`], the initialized root
+    /// can't be made (its packages aren't there, `makeroot.sh` failed).
     pub fn sandbox(
         &self,
         builder: SandboxBuilder,
         root: &Root,
         command: Vec<String>,
     ) -> std::io::Result<SandboxBuilder> {
-        let make_root = root.factory()?;
+        let make_root = self.root_factory(root)?;
         let az = self.clone();
         Ok(builder
             .arch(self.arch)
@@ -299,12 +304,42 @@ impl Azusa {
             .mount(PKG_MAIN, move || Box::new(az.pkg_fs()) as Box<dyn MountFs>)
             .command(self.pid1(command)))
     }
+
+    /// `root`'s filesystem for a guest of these packages: as
+    /// [`Root::open`], but a [`Root::Tmpfs`] already initialized (see the
+    /// [module docs](self)).
+    ///
+    /// # Errors
+    /// As [`Azusa::sandbox`].
+    pub fn open_root(&self, root: &Root) -> std::io::Result<Box<dyn MountFs>> {
+        match root {
+            Root::Tmpfs => Ok(with_mount_points(Box::new(snapshot::get(self)?.to_tmpfs()))),
+            Root::Persistent(_) => root.open(),
+        }
+    }
+
+    /// Makes `root`'s filesystem, once per run: a [`Root::Tmpfs`] from the
+    /// initialized root's snapshot.
+    fn root_factory(&self, root: &Root) -> std::io::Result<RootFactory> {
+        match root {
+            Root::Tmpfs => {
+                let image = snapshot::get(self)?;
+                Ok(Arc::new(move || {
+                    with_mount_points(Box::new(image.to_tmpfs()))
+                }))
+            }
+            Root::Persistent(_) => root.factory(),
+        }
+    }
 }
 
 /// The guest root an AzusaOS userland runs in.
 #[derive(Debug, Clone, Default)]
 pub enum Root {
-    /// A fresh tmpfs each run: initialized every time, gone afterwards.
+    /// A fresh tmpfs each run, gone afterwards. Through [`Azusa::sandbox`]
+    /// or [`Azusa::open_root`] it starts initialized (a copy of the cached
+    /// initialized root); [`Root::open`] gives an empty one, which the guest
+    /// initializes itself.
     #[default]
     Tmpfs,
     /// A host directory holding what the guest writes (an
@@ -351,8 +386,9 @@ impl Root {
         Err(std::io::Error::other("a persistent root needs a unix host"))
     }
 
-    /// The root's filesystem: a new tmpfs, or the persistent directory
-    /// opened.
+    /// The root's filesystem: a new, empty tmpfs (see
+    /// [`Azusa::open_root`] for an initialized one), or the persistent
+    /// directory opened.
     ///
     /// # Errors
     /// As [`Azusa::sandbox`].
