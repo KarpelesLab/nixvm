@@ -170,20 +170,22 @@ jobs:
 
       # On KVM here, unlike the `test` job, whose runner has no access to /dev/kvm,
       # and on an aarch64 guest (the interpreter), built with a cross compiler.
-      - name: Install an aarch64 cross compiler and a 32-bit libc (for ia32)
+      - name: Install an aarch64 cross compiler, a 32-bit libc (for ia32) and clang/lld (for 32-bit ARM)
         if: matrix.backend == 'kvm'
         # gcc-multilib (which conflicts with the cross compiler) would also add
         # the /usr/include/asm link that -m32 builds find the x86 headers by.
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-i386 "lib32gcc-$(gcc -dumpversion | cut -d. -f1)-dev"
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-i386 "lib32gcc-$(gcc -dumpversion | cut -d. -f1)-dev" clang lld
           [ -e /usr/include/asm ] || sudo ln -s x86_64-linux-gnu/asm /usr/include/asm
 
-      - name: Run the guest conformance programs on KVM and on aarch64
+      # 32-bit ARM ones too: built by clang/lld against Alpine's armv7 musl
+      # (scripts/alpine-arm-sysroot.py), run on the rsemu backend.
+      - name: Run the guest conformance programs on KVM, on aarch64 and as 32-bit ARM
         if: matrix.backend == 'kvm'
         run: |
           set -o pipefail
-          cargo test --test guest_conformance -- --nocapture 2>&1 | tee conformance.log
+          cargo test --features rsemu --test guest_conformance -- --nocapture 2>&1 | tee conformance.log
           if grep -q 'skipping' conformance.log; then
             echo '::error::the conformance programs skipped themselves'
             exit 1
