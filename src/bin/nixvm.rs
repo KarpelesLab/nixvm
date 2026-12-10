@@ -144,6 +144,10 @@ fn main() -> ExitCode {
     // The library reads no environment itself: hand it our NIXVM_* settings
     // (NIXVM_NET, NIXVM_CPUS, NIXVM_LIMIT_*, traces, ...).
     nixvm::env::Env::from_process().install();
+    // We exit right after our VM: leave the host kernel's slow VM teardown
+    // to a throwaway process rather than make our caller wait for it.
+    #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+    nixvm::vcpu::kvm::set_detached_teardown(true);
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("run") => cmd_run(&args[1..]),

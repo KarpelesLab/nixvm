@@ -85,6 +85,104 @@ pub unsafe fn unmap(addr: *mut kvm_run, len: usize) -> io::Result<()> {
     Ok(unsafe { mem::unmap(addr.cast(), len) }?)
 }
 
+/// Give the last close of `fds` to a throwaway child process, so that the
+/// host kernel's teardown of a VM (an RCU barrier: tens of milliseconds)
+/// runs in it, not in us or in whoever waits for us to exit.
+///
+/// The child is a `fork` that keeps `fds` and closes every other descriptor
+/// at once (so it holds none of our caller's pipes or terminals), then waits
+/// for the end of a pipe whose write end this returns, and exits, which
+/// closes its copies of `fds`. Drop the write end only after this process's
+/// own copies of `fds` (and anything else holding the VM, such as `kvm_run`
+/// mappings) are gone: the child's close is then the last one, and pays the
+/// teardown. All signals but `SIGKILL` stay blocked in it, so a Ctrl-C
+/// meant for us doesn't cut it short (it would only move the teardown into
+/// its exit anyway). We don't wait for it: once we exit, it is re-parented
+/// to init (or the nearest subreaper), which reaps it; while we live on, it
+/// stays a zombie, so this is only for a process about to exit.
+///
+/// `dont_fork` are page-aligned ranges of memory the child is better without
+/// (the guest RAM): marked `MADV_DONTFORK`, they aren't copied into it. They
+/// stay so marked.
+///
+/// `None` (nothing changed) when no child could be made: close as usual.
+pub fn hand_off_close(fds: &[c_int], dont_fork: &[(*const u8, usize)]) -> Option<OwnedHandle> {
+    use oscall::process::unix::{Fork, fork};
+    use oscall::raw::linux::syscall;
+
+    let (read_end, write_end) = oscall::io::pipe().ok()?;
+    // Everything below the child runs is prepared here: it may not allocate.
+    let mut keep: Vec<c_int> = fds.iter().copied().chain([read_end.as_raw()]).collect();
+    keep.sort_unstable();
+    keep.dedup();
+    for &(ptr, len) in dont_fork {
+        let _ = mem::linux::advise(ptr, len, mem::linux::Advice::DontFork);
+    }
+    // Block every signal around the fork, so the child starts with all of
+    // them blocked (no handler of ours ever runs in it).
+    let all = !0u64;
+    let mut old = 0u64;
+    // SAFETY: `rt_sigprocmask(SIG_SETMASK, &all, &old, 8)`: live 8-byte
+    // sigsets; the kernel never blocks `SIGKILL`/`SIGSTOP`.
+    unsafe { syscall!(RT_SIGPROCMASK, 2usize, &raw const all, &raw mut old, 8usize) }.ok()?;
+    // SAFETY: the child makes system calls only, through `reaper`, which
+    // takes no lock, doesn't allocate and never returns.
+    let forked = unsafe { fork() };
+    if let Ok(Fork::Child) = forked {
+        // SAFETY: we are the fresh child; `keep` was built before the fork.
+        unsafe { reaper(&keep, read_end.as_raw()) }
+    }
+    // SAFETY: restores the mask saved above; `old` is a live sigset.
+    let _ = unsafe { syscall!(RT_SIGPROCMASK, 2usize, &raw const old, 0usize, 8usize) };
+    // The child's pidfd goes with `Fork::Parent`: we never wait for it.
+    forked.ok().map(|_| write_end)
+}
+
+/// The body of [`hand_off_close`]'s child: close every fd but `keep`
+/// (sorted), wait for the end of `wait_fd`, exit.
+///
+/// # Safety
+/// Only in the child of a `fork` of a possibly multithreaded process: makes
+/// raw system calls only, and exits.
+unsafe fn reaper(keep: &[c_int], wait_fd: c_int) -> ! {
+    use oscall::raw::linux::syscall;
+    const PR_SET_NAME: usize = 15;
+    const EINTR: i32 = 4;
+    // SAFETY (whole body): raw system calls on descriptors and live,
+    // correctly sized buffers; `exit_group` ends the process.
+    unsafe {
+        // `ps` shows what the leftover process is.
+        let name = b"nixvm-vm-close\0";
+        let _ = syscall!(PRCTL, PR_SET_NAME, name.as_ptr());
+        let mut next = 0u32;
+        let mut closed = true;
+        for &fd in keep {
+            let fd = fd as u32;
+            if fd > next {
+                closed &= syscall!(CLOSE_RANGE, next, fd - 1, 0usize).is_ok();
+            }
+            next = fd + 1;
+        }
+        closed &= syscall!(CLOSE_RANGE, next, u32::MAX, 0usize).is_ok();
+        // Without `close_range` (Linux < 5.9) we might hold our caller's
+        // pipes open: give up at once, which leaves the teardown to whoever
+        // closes last, as without a child.
+        if closed {
+            let mut byte = 0u8;
+            loop {
+                match syscall!(READ, wait_fd, &raw mut byte, 1usize) {
+                    Err(e) if e.raw_os_error() == EINTR => {}
+                    _ => break,
+                }
+            }
+        }
+        let _ = syscall!(EXIT_GROUP, 0usize);
+    }
+    // `exit_group` doesn't return.
+    #[allow(clippy::empty_loop)]
+    loop {}
+}
+
 /// The calling thread's id.
 pub fn gettid() -> u32 {
     oscall::thread::id() as u32

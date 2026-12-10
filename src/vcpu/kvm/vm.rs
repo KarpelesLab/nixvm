@@ -26,7 +26,7 @@ use crate::vcpu::phys::PhysMem;
 use std::ffi::c_int;
 use std::io;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 // Re-export the control-block virtual addresses and selectors the vcpu wires into
 // its sregs/MSRs, so vcpu.rs keeps importing them from `super::vm`.
@@ -81,10 +81,45 @@ pub struct Vm {
     /// Which private GDTs (`ctrl::gdt_slot_va`) a host thread holds: one bit
     /// each.
     gdt_slots: Mutex<Vec<u64>>,
+    /// With [`set_detached_teardown`]: what lets the child holding the last
+    /// copies of our fds close them. Declared last, so it drops after `fd`
+    /// (fields drop in declaration order, after `Drop::drop`).
+    close_gate: Option<Fd>,
+}
+
+/// Whether a dropped [`Vm`] hands its teardown to a throwaway process.
+static DETACHED_TEARDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Have every [`Vm`] dropped from now on leave the host kernel's teardown of
+/// the VM (`rcu_barrier` in `kvm_mmu_uninit_tdp_mmu`: some 60 ms, whatever
+/// the guest did) to a throwaway child process (see `sys::hand_off_close`),
+/// instead of blocking the drop — or, were the drop skipped, the process's
+/// exit, and whoever waits for it.
+///
+/// For a process that exits soon after its VMs: the `nixvm` command. The
+/// child isn't waited for, so it stays a zombie until this process exits,
+/// and the fork copies the process's page tables (guest RAM aside) — not
+/// for a long-lived process running many VMs, such as a test harness.
+pub fn set_detached_teardown(on: bool) {
+    DETACHED_TEARDOWN.store(on, Ordering::Relaxed);
 }
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        if DETACHED_TEARDOWN.load(Ordering::Relaxed) {
+            let idle = self.idle_vcpus.get_mut().unwrap();
+            let fds: Vec<c_int> = std::iter::once(self.fd.as_raw())
+                .chain(idle.iter().map(|(fd, _)| fd.as_raw()))
+                .collect();
+            let pool = self.pool.get_mut().unwrap().as_ref();
+            let ram: Vec<(*const u8, usize)> = pool
+                .map(|p| (p.as_ptr().cast_const(), p.len()))
+                .into_iter()
+                .collect();
+            self.close_gate = sys::hand_off_close(&fds, &ram);
+        }
+        // Our copies go: the `kvm_run` mappings and vcpu fds here, the VM fd
+        // as its field drops, and then `close_gate`.
         for (_fd, addr) in self.idle_vcpus.get_mut().unwrap().drain(..) {
             // SAFETY: each idle entry owns its live mapping, and nothing else
             // can reach it once the VM is being dropped.
@@ -163,6 +198,7 @@ impl Vm {
             next_vcpu_id: AtomicU32::new(0),
             idle_vcpus: Mutex::new(Vec::new()),
             gdt_slots: Mutex::new(vec![0; crate::vcpu::ctrl::GDT_POOL_SLOTS.div_ceil(64)]),
+            close_gate: None,
         })
     }
 

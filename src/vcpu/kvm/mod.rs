@@ -22,6 +22,8 @@ mod sys;
 mod vcpu;
 mod vm;
 
+pub use vm::set_detached_teardown;
+
 use crate::abi::Arch;
 use std::sync::Arc;
 
