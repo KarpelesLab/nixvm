@@ -172,6 +172,12 @@ Useful environment variables (both harnesses):
   `/sys/devices/system/cpu/online`.
 - `NIXVM_TRACE=1` — log every dispatched syscall (`pid`, `pc`, name, raw
   number, args) to stderr.
+- `NIXVM_TIMING=1` — print where a run's time went to stderr: the package
+  index open, root and mounts, VM setup, guest run and teardown, and
+  `/pkg/main` lookup and read counters.
+- `NIXVM_SYSCALL_STATS=1` — at exit, print each syscall's count and host
+  time, page faults by kind (file, anonymous, copy-on-write) and file blocks
+  read in, sorted by time. Costs one atomic load per hook when off.
 - `NIXVM_INTERP=1` — skip the hardware-backend probe in `vcpu::select` and run
   on the software interpreter (a debugging/parity escape hatch).
 - `NIXVM_NET=host` — enable host-passthrough network egress: guest sockets to
