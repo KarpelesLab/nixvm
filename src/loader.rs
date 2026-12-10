@@ -15,7 +15,7 @@
 
 use crate::abi::Abi32;
 use crate::vcpu::mem::{PAGE_SIZE, Prot};
-use crate::vcpu::{GuestMemory, MemError};
+use crate::vcpu::{CpuFeatures, GuestMemory, MemError};
 
 // ---- ELF constants -------------------------------------------------------
 
@@ -107,43 +107,6 @@ const AT_EXECFN: u64 = 31;
 // Deliberately never emitted: this loader never maps a vDSO, and a bogus
 // AT_SYSINFO_EHDR pointer would make libc's vDSO-symbol lookup at startup
 // dereference memory that isn't a valid ELF header.
-
-/// aarch64 `HWCAP` bits (`arch/arm64/include/uapi/asm/hwcap.h`) the loader
-/// advertises: exactly the features the software interpreter implements (each
-/// verified against hardware by `tests/aarch64_diff.rs`). Keep in sync with
-/// the `ID_AA64*` register values in `src/vcpu/interp/branch.rs`.
-const HWCAP_AARCH64: u64 = (1 << 0)   // FP
-    | (1 << 1)   // ASIMD
-    | (1 << 3)   // AES
-    | (1 << 4)   // PMULL
-    | (1 << 5)   // SHA1
-    | (1 << 6)   // SHA2
-    | (1 << 7)   // CRC32
-    | (1 << 8)   // ATOMICS
-    | (1 << 9)   // FPHP
-    | (1 << 10)  // ASIMDHP
-    | (1 << 11)  // CPUID (EL0 reads of the ID registers are emulated)
-    | (1 << 12)  // ASIMDRDM
-    | (1 << 13)  // JSCVT
-    | (1 << 14)  // FCMA
-    | (1 << 15)  // LRCPC
-    | (1 << 16)  // DCPOP
-    | (1 << 17)  // SHA3
-    | (1 << 20)  // ASIMDDP
-    | (1 << 21)  // SHA512
-    | (1 << 23)  // ASIMDFHM
-    | (1 << 24)  // DIT
-    | (1 << 25)  // USCAT (LSE2)
-    | (1 << 26)  // ILRCPC
-    | (1 << 27)  // FLAGM
-    | (1 << 29); // SB
-
-/// aarch64 `HWCAP2` bits: `DCPODP`, `FLAGM2`, `FRINT`, `I8MM`, `BF16`.
-const HWCAP2_AARCH64: u64 = (1 << 0)  // DCPODP
-    | (1 << 7)   // FLAGM2
-    | (1 << 8)   // FRINT
-    | (1 << 13)  // I8MM
-    | (1 << 14); // BF16
 
 /// x86-64 `HWCAP` bits: exactly the CPUID leaf-1 `EDX` feature word the
 /// software CPU reports (`interp_x86`'s `CPUID1_EDX`), which is what the Linux
@@ -325,10 +288,25 @@ impl From<MemError> for LoadError {
 /// static PIE): the latter get a nonzero load bias applied to every segment,
 /// the entry point and the phdr address, followed by the `R_*_RELATIVE`
 /// fixups recorded in `PT_DYNAMIC`.
+///
+/// An aarch64 program is told it runs on nixvm's interpreter's CPU
+/// ([`CpuFeatures::INTERP`]); [`load_static_for_cpu`] names another.
 pub fn load_static(
     mem: &mut GuestMemory,
     elf: &[u8],
     spec: &ProcessSpec,
+) -> Result<LoadedImage, LoadError> {
+    load_static_for_cpu(mem, elf, spec, &CpuFeatures::INTERP)
+}
+
+/// [`load_static`] for a program told it runs on `cpu` (its `AT_HWCAP`/
+/// `AT_HWCAP2`, for an aarch64 program: the backend's
+/// [`Backend::cpu_features`](crate::vcpu::Backend::cpu_features)).
+pub fn load_static_for_cpu(
+    mem: &mut GuestMemory,
+    elf: &[u8],
+    spec: &ProcessSpec,
+    cpu: &CpuFeatures,
 ) -> Result<LoadedImage, LoadError> {
     let ehdr = Ehdr::parse(elf)?;
 
@@ -370,7 +348,7 @@ pub fn load_static(
         .ok_or(LoadError::Malformed("entry + bias overflow"))?;
 
     // No separate interpreter: AT_BASE is 0.
-    let stack_pointer = build_stack(mem, spec, &ehdr, entry, mapped.phdr_vaddr, 0)?;
+    let stack_pointer = build_stack(mem, spec, cpu, &ehdr, entry, mapped.phdr_vaddr, 0)?;
 
     let top = stack_top(mem, &ehdr);
     Ok(LoadedImage {
@@ -582,11 +560,26 @@ pub fn interp_path(elf: &[u8]) -> Option<String> {
 /// (`AT_ENTRY`/`AT_PHDR`/`AT_PHNUM`) and the interpreter's load base
 /// (`AT_BASE`). The interpreter then maps and relocates the executable's shared
 /// libraries at runtime (via file-backed `mmap`) and jumps to `AT_ENTRY`.
+///
+/// An aarch64 program is told it runs on nixvm's interpreter's CPU
+/// ([`CpuFeatures::INTERP`]); [`load_dynamic_for_cpu`] names another.
 pub fn load_dynamic(
     mem: &mut GuestMemory,
     exe: &[u8],
     interp: &[u8],
     spec: &ProcessSpec,
+) -> Result<LoadedImage, LoadError> {
+    load_dynamic_for_cpu(mem, exe, interp, spec, &CpuFeatures::INTERP)
+}
+
+/// [`load_dynamic`] for a program told it runs on `cpu` (see
+/// [`load_static_for_cpu`]).
+pub fn load_dynamic_for_cpu(
+    mem: &mut GuestMemory,
+    exe: &[u8],
+    interp: &[u8],
+    spec: &ProcessSpec,
+    cpu: &CpuFeatures,
 ) -> Result<LoadedImage, LoadError> {
     let exe_hdr = Ehdr::parse(exe)?;
     // A 32-bit PIE goes at `ELF_ET_DYN_BASE` for a compat task (4 MiB, i386
@@ -637,6 +630,7 @@ pub fn load_dynamic(
     let stack_pointer = build_stack(
         mem,
         spec,
+        cpu,
         &exe_hdr,
         exe_entry,
         exe_map.phdr_vaddr,
@@ -975,14 +969,15 @@ fn seg_prot(flags: u32) -> Prot {
 
 // ---- initial stack -------------------------------------------------------
 
-/// The `AT_HWCAP`/`AT_HWCAP2` words a process of `arch` is given — the one
-/// source `/proc/cpuinfo`'s feature line is derived from, so the two can't
-/// drift apart.
+/// The `AT_HWCAP`/`AT_HWCAP2` words a process of `arch` is given on `cpu`
+/// (an aarch64 one's come from its ID registers, [`CpuFeatures::hwcaps`]; an
+/// x86-64 one's are fixed) — the one source `/proc/cpuinfo`'s feature line
+/// is derived from, so the two can't drift apart.
 #[must_use]
-pub fn hwcaps(arch: crate::abi::Arch) -> (u64, u64) {
+pub const fn hwcaps(arch: crate::abi::Arch, cpu: &CpuFeatures) -> (u64, u64) {
     match arch {
         crate::abi::Arch::X86_64 => (HWCAP_X86_64, HWCAP2_NONE),
-        crate::abi::Arch::Aarch64 => (HWCAP_AARCH64, HWCAP2_AARCH64),
+        crate::abi::Arch::Aarch64 => cpu.hwcaps(),
     }
 }
 
@@ -1050,20 +1045,22 @@ pub fn read_auxv_words(mem: &GuestMemory, sp: u64, w: u64) -> Vec<u8> {
 /// Defaults to aarch64 for any value other than `EM_X86_64`, `EM_386` and
 /// `EM_ARM` (in practice only `EM_AARCH64`, the only other machine
 /// `Ehdr::parse` accepts).
-fn arch_hints(machine: u16) -> (u64, u64, &'static str) {
+fn arch_hints(machine: u16, cpu: &CpuFeatures) -> (u64, u64, &'static str) {
     if machine == EM_X86_64 {
         (HWCAP_X86_64, HWCAP2_NONE, "x86_64")
     } else if let Some(abi) = Abi32::from_machine(machine) {
         // `COMPAT_ELF_HWCAP`s and `COMPAT_ELF_PLATFORM`.
         compat_hwcaps(abi)
     } else {
-        (HWCAP_AARCH64, HWCAP2_AARCH64, "aarch64")
+        let (hwcap, hwcap2) = cpu.hwcaps();
+        (hwcap, hwcap2, "aarch64")
     }
 }
 
 fn build_stack(
     mem: &mut GuestMemory,
     spec: &ProcessSpec,
+    cpu: &CpuFeatures,
     ehdr: &Ehdr,
     entry: u64,
     phdr_vaddr: Option<u64>,
@@ -1086,7 +1083,7 @@ fn build_stack(
     let initial = INITIAL_STACK_MAP.min(size);
     mem.map(top - initial, initial, Prot::rw())?;
 
-    let (hwcap, hwcap2, platform_name) = arch_hints(ehdr.machine);
+    let (hwcap, hwcap2, platform_name) = arch_hints(ehdr.machine, cpu);
 
     // String blob: argv, then envp, then the AT_PLATFORM name, each
     // NUL-terminated, placed high.
@@ -1607,7 +1604,65 @@ mod tests {
             mem.read_vec(aux_start, (a + 16 - aux_start) as usize)
                 .unwrap()
         );
-        assert_eq!(hwcap, hwcaps(crate::abi::Arch::Aarch64).0);
+        assert_eq!(
+            hwcap,
+            hwcaps(crate::abi::Arch::Aarch64, &CpuFeatures::INTERP).0
+        );
+    }
+
+    /// The `(AT_HWCAP, AT_HWCAP2)` pair of a saved auxv.
+    fn auxv_hwcaps(auxv: &[u8]) -> (u64, u64) {
+        let word = |c: &[u8]| u64::from_le_bytes(c.try_into().unwrap());
+        let mut out = (None, None);
+        for pair in auxv.chunks_exact(16) {
+            match word(&pair[..8]) {
+                AT_HWCAP => out.0 = Some(word(&pair[8..])),
+                AT_HWCAP2 => out.1 = Some(word(&pair[8..])),
+                _ => {}
+            }
+        }
+        (out.0.unwrap(), out.1.unwrap())
+    }
+
+    /// The default (interpreter) CPU's auxv is byte-identical to what the
+    /// loader built before hwcaps came from the backend: the same words, in
+    /// the same vector, as naming that CPU explicitly.
+    #[test]
+    fn interp_cpu_auxv_is_unchanged() {
+        let vaddr = 0x1_0000u64;
+        let elf = tiny_elf(EM_AARCH64, vaddr, &[0xD4, 0x00, 0x00, 0x01]);
+        let mut mem = GuestMemory::new(vaddr, 128 * PAGE_SIZE);
+        let img = load_static(&mut mem, &elf, &spec()).unwrap();
+        let default = read_auxv(&mem, img.stack_pointer);
+        // The values hard-coded before: FP ASIMD AES PMULL SHA1 SHA2 CRC32
+        // ATOMICS FPHP ASIMDHP CPUID ASIMDRDM JSCVT FCMA LRCPC DCPOP SHA3
+        // ASIMDDP SHA512 ASIMDFHM DIT USCAT ILRCPC FLAGM SB; DCPODP FLAGM2
+        // FRINT I8MM BF16.
+        assert_eq!(auxv_hwcaps(&default), (0x2FB3_FFFB, 0x6181));
+        let mut mem = GuestMemory::new(vaddr, 128 * PAGE_SIZE);
+        let img = load_static_for_cpu(&mut mem, &elf, &spec(), &CpuFeatures::INTERP).unwrap();
+        assert_eq!(read_auxv(&mem, img.stack_pointer), default);
+    }
+
+    /// A narrower backend CPU narrows an aarch64 program's hwcaps, and leaves
+    /// x86-64's and a 32-bit ARM program's alone.
+    #[test]
+    fn the_cpu_named_sets_the_aarch64_hwcaps() {
+        let narrow = CpuFeatures::new(0x410F_D0C0, 0x11, (1 << 16) | (2 << 20));
+        let vaddr = 0x1_0000u64;
+        let elf = tiny_elf(EM_AARCH64, vaddr, &[0xD4, 0x00, 0x00, 0x01]);
+        let mut mem = GuestMemory::new(vaddr, 128 * PAGE_SIZE);
+        let img = load_static_for_cpu(&mut mem, &elf, &spec(), &narrow).unwrap();
+        let (hwcap, hwcap2) = auxv_hwcaps(&read_auxv(&mem, img.stack_pointer));
+        assert_eq!((hwcap, hwcap2), narrow.hwcaps());
+        assert_eq!(hwcap & (1 << 3), 0, "no AES");
+        assert_eq!(hwcap2, 0);
+        assert_eq!(arch_hints(EM_ARM, &narrow), compat_hwcaps(Abi32::Arm));
+        assert_eq!(
+            arch_hints(EM_X86_64, &narrow),
+            (HWCAP_X86_64, HWCAP2_NONE, "x86_64")
+        );
+        assert_eq!(hwcaps(crate::abi::Arch::X86_64, &narrow), (HWCAP_X86_64, 0));
     }
 
     /// Where `load_static` puts a small static PIE in a region: halfway
