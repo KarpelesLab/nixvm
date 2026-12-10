@@ -55,9 +55,9 @@ dependencies = [
 
 [[package]]
 name = "fstool"
-version = "0.5.7"
+version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f017afa8ad375f409f72ee3845698005e9c9aa77730397bf510daa49f47387a"
+checksum = "918145fae45e574d1a02726a88388ff568831a2e88de432ded1ac738e187a7ab"
 dependencies = [
  "compcol 0.8.3",
  "uuid",
