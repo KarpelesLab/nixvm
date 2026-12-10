@@ -107,8 +107,11 @@ apkg = ["dep:apkg", "fetch"]
 # aarch64 guests, selected with `NIXVM_INTERP=rsemu` (a parity and bring-up
 # path beside nixvm's own interpreter), and its A-profile core (a Cortex-A9:
 # ARMv7-A, Thumb-2, VFPv3-D32, no NEON) runs the 32-bit ARM (armhf/armv6)
-# programs of such a task. Pure Rust, no dependencies of its own; builds for
-# wasm32 and the fullrust target.
+# programs of such a task. A guest whose PID 1 is a 32-bit ARM program (or
+# whose image is a linux/arm one) is started on it automatically: without this
+# feature nixvm can't run 32-bit ARM programs at all. The release binaries
+# have it. Pure Rust, no dependencies of its own; builds for wasm32 and the
+# fullrust target.
 rsemu = ["dep:rsemu"]
 
 [dependencies]

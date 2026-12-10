@@ -696,13 +696,15 @@ pub fn select_or_interpreter_for(
 }
 
 /// Why the vcpu a 32-bit ARM program was to run on refused AArch32 state
-/// ([`Vcpu::set_aarch32`]): what to tell the user.
+/// ([`Vcpu::set_aarch32`]): what to tell the user. Only a build without the
+/// `rsemu` feature carries its "built without" text (the release workflow
+/// checks its binaries for it).
 #[must_use]
 pub const fn aarch32_unavailable() -> &'static str {
-    if cfg!(feature = "rsemu") {
-        "this CPU backend can't run AArch32 code; only rsemu's does \
-         (selected unless NIXVM_INTERP=nixvm, or with NIXVM_INTERP=rsemu)"
-    } else {
-        "this nixvm was built without the `rsemu` feature, which runs 32-bit ARM programs"
-    }
+    #[cfg(feature = "rsemu")]
+    let why = "this CPU backend can't run AArch32 code; only rsemu's does \
+               (selected unless NIXVM_INTERP=nixvm, or with NIXVM_INTERP=rsemu)";
+    #[cfg(not(feature = "rsemu"))]
+    let why = "this nixvm was built without the `rsemu` feature, which runs 32-bit ARM programs";
+    why
 }

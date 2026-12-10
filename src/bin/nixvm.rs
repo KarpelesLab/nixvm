@@ -846,7 +846,9 @@ fn print_usage() {
          root runs as x86_64 on any host); --arch aarch64|x86_64 pins it.\n\
          --arch armv7 (armhf, arm) or armv6 runs 32-bit ARM: an --image's\n\
          linux/arm/v7 (or v6) build, whose programs run as 32-bit tasks of an\n\
-         aarch64 guest, on the interpreter (slower; still being built). --azusa\n\
+         aarch64 guest on rsemu's ARMv7-A core, chosen automatically (an\n\
+         interpreter: slower; needs a build with the rsemu feature). A 64-bit\n\
+         guest that execs a 32-bit ARM program needs NIXVM_INTERP=rsemu. --azusa\n\
          has no 32-bit ARM packages.\n\
          --image runs a Docker/OCI image (a registry name such as alpine:3.20, or a\n\
          `docker save` / OCI layout archive) as `docker run` would: arguments\n\

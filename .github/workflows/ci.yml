@@ -77,6 +77,13 @@ jobs:
       - name: Test (root images from registries, overlay)
         run: 'cargo test --features images --lib -- image:: oci:: fs::overlay'
 
+      - name: Clippy (rsemu CPU cores, warnings denied)
+        run: cargo clippy --all-targets --features rsemu -- -D warnings
+
+      # rsemu's vcpus (AArch64 and AArch32) and the backend choice.
+      - name: Test (rsemu CPU cores)
+        run: 'cargo test --features rsemu --lib vcpu::'
+
       - name: Clippy (tunnel networking, warnings denied)
         run: cargo clippy --all-targets --features tunnel -- -D warnings
 
@@ -268,6 +275,55 @@ jobs:
             exit 1
           fi
 
+  # 32-bit ARM: the official Alpine image's linux/arm/v7 build (pulled by
+  # digest, from Google's Docker Hub mirror against Docker Hub's rate limit)
+  # run on rsemu's AArch32 core, which the backend selection picks by itself
+  # for an EM_ARM PID 1: through the library (tests/arm32.rs, the Vm and the
+  # Sandbox paths) and through `nixvm run --arch armv7`. rsemu interprets, so
+  # the commands stay small.
+  arm32:
+    name: Alpine boot (armv7 guest, rsemu, ubuntu-latest)
+    runs-on: ubuntu-latest
+    env:
+      ALPINE_IMAGE: mirror.gcr.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: arm32
+
+      - name: Run the 32-bit ARM boot tests
+        run: |
+          set -o pipefail
+          cargo test --features images,rsemu --test arm32 -- --nocapture 2>&1 | tee arm32.log
+          if grep -q 'skipping' arm32.log; then
+            echo '::error::the 32-bit ARM boot tests skipped themselves'
+            exit 1
+          fi
+
+      # No NIXVM_INTERP: the CLI must choose rsemu on its own.
+      - name: Run Alpine armv7 with nixvm run
+        run: |
+          set -eo pipefail
+          cargo build --bin nixvm --features images,rsemu
+          nixvm() { target/debug/nixvm run --image "$ALPINE_IMAGE" --arch armv7 -- "$@"; }
+          test "$(nixvm /bin/busybox echo hi)" = hi
+          nixvm sh -c 'ls /; cat /etc/alpine-release; apk --version; uname -m' | tee out.txt
+          grep -qx 'etc' out.txt
+          grep -q '^3\.22\.' out.txt
+          grep -q 'compiled for armv7' out.txt
+          grep -qx 'armv8l' out.txt
+          got=$(nixvm sh -c 'echo hello | sha256sum; awk "BEGIN { for (i = 1; i <= 1000; i++) s += i; print s }"')
+          echo "$got"
+          test "$got" = "$(printf '%s  -\n500500' 5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03)"
+          # And armv6: the same image's linux/arm/v6 build.
+          test "$(target/debug/nixvm run --image "$ALPINE_IMAGE" --arch armv6 -- /bin/busybox echo hi)" = hi
+
   wasm:
     name: wasm build guard
     runs-on: ubuntu-latest
@@ -291,6 +347,10 @@ jobs:
       - name: Build wasm demo library with the GPU
         run: cargo build --lib --target wasm32-unknown-unknown --features wasm,gpu --no-default-features
 
+      # rsemu's cores (32-bit ARM guests) build for the browser too.
+      - name: Build wasm demo library with rsemu
+        run: cargo build --lib --target wasm32-unknown-unknown --features wasm,rsemu --no-default-features
+
   # The libc-free `x86_64-unknown-linux-fullrust` target (atelier's release
   # binaries): neither `cfg(unix)` nor `target_os = "linux"`, and any libc
   # symbol fails the link. The image's cargo builds for it by default, with the
@@ -313,7 +373,7 @@ jobs:
 
       # What release-binaries.yml ships for Linux: the static binaries.
       - name: Build the release binaries
-        run: cargo build --release --bins --features oci,fetch
+        run: cargo build --release --bins --features oci,fetch,apkg,rsemu
 
       - name: The binaries are static and run
         run: |
@@ -338,6 +398,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       # `--all-features` is avoided (wasm/hvf/kvm don't build on a host doc run);
-      # `fstool`, `oci,fetch`, `images` and `apkg` cover the optional modules with public docs.
-      - name: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg
-        run: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg
+      # `fstool`, `oci,fetch`, `images`, `apkg` and `rsemu` cover the optional modules with public docs.
+      - name: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg,rsemu
+        run: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg,rsemu
