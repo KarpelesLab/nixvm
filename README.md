@@ -336,6 +336,64 @@ let code = az
 Packages are x86-64 (`linux.amd64`), as `makeroot.sh` is; they run on KVM, or
 on the interpreter elsewhere.
 
+### The host's NVIDIA GPU (CUDA, NVENC, NVDEC) — opt-in
+
+> **Security warning.** `--nvidia` exposes the host's NVIDIA kernel driver
+> to the guest. That's a large body of privileged code, and the GPU's memory
+> and engines are shared with the host. nixvm proxies the device files with
+> an allowlist (below), but a driver bug stays reachable from a hostile
+> guest: with `--nvidia`, the sandbox is weaker. Don't use it for input you
+> wouldn't run on the host's GPU directly. It is never on unless asked for.
+
+```console
+$ nixvm run --azusa --nvidia -- nvidia-smi
+$ nixvm run --azusa --nvidia -- ffmpeg -hwaccel cuda -i in.mp4 -c:v h264_nvenc out.mp4
+```
+
+`--nvidia` (or `NIXVM_NVIDIA=1`) needs `--azusa`, KVM, an x86-64 Linux host
+with the NVIDIA driver loaded, and this user able to open `/dev/nvidia*`
+(usually the `video` group). The guest gets `/dev/nvidiactl`,
+`/dev/nvidia<N>`, `/dev/nvidia-uvm` and the MIG monitor capability, plus
+copies of `/proc/driver/nvidia` and `/sys/module/nvidia{,_uvm}`.
+
+The guest's userspace driver (`libcuda`, `libnvidia-encode`, `libnvcuvid`,
+`nvidia-smi`, …) must be exactly the version of the kernel module the host
+has **loaded**. nixvm reads that version from the running module only
+(`/sys/module/nvidia/version`, `/proc/driver/nvidia/version`), never from
+the host's libraries or the module file on disk. So a host whose NVIDIA
+packages were upgraded but not rebooted yet (an unattended upgrade) still
+works: the guest gets the old, loaded version. The libraries come from the
+AzusaOS package of that exact version,
+`x11-drivers.nvidia-drivers.libs.<version>.linux.amd64` (on the guest's
+`LD_LIBRARY_PATH`), and `nvidia-smi` from
+`x11-drivers.nvidia-drivers.core.<version>.linux.amd64` (on its `PATH`).
+Nothing is taken from the host. If apkg has no package of that version, the
+run fails and says which version it needs. This works on any Linux host
+with the driver, not just AzusaOS hosts.
+
+How it works (`src/kernel/nvidia/`, after gVisor's nvproxy):
+
+- each `ioctl` is copied into host memory, and every pointer in it is
+  replaced by one to a host copy (control and allocation parameters,
+  event buffers, the lists some commands point at). Every descriptor in it
+  is replaced by the host one behind the guest's, and only ever an NVIDIA
+  one. Only the escapes, control commands, object classes and UVM `ioctl`s
+  that were reviewed get through (`src/kernel/nvidia/abi.rs`). Anything
+  else fails as the driver fails what it doesn't know, and
+  `NIXVM_LOG_DENIALS=1` logs it. UVM runs in multi-process sharing mode, so
+  the driver never reaches nixvm's own memory through it;
+- an `mmap` of a device maps it in nixvm and gives that host memory to the
+  guest as guest-physical pages past its RAM, with a KVM memory slot of its
+  own;
+- memory the driver pins by address (`cuMemHostRegister`, CUDA's staging
+  buffers) is first moved into shared host memory, which the guest then
+  maps. That is capped at the guest's RAM.
+
+From Rust: `nvidia::probe()`, then `Azusa::nvidia(builder, host)` (or
+`SandboxBuilder::nvidia` for your own userspace driver).
+`tests/nvidia.rs` runs `nvidia-smi`, a CUDA program, NVENC and NVDEC in a
+guest with `NIXVM_NVIDIA=1`.
+
 ## One-shot conversions
 
 `nixvm convert` (or `nixvm magick`) and `nixvm ffprobe` run ImageMagick or
