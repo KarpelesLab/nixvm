@@ -764,6 +764,7 @@ impl GuestMemory {
     /// The pool's [`PhysMem::device_gen`]: changes as device windows come and
     /// go, for a hardware backend to bring its memory slots up to date.
     #[must_use]
+    #[cfg_attr(not(all(nixvm_linux, target_arch = "x86_64")), allow(dead_code))]
     pub(crate) fn device_gen(&self) -> u64 {
         self.phys.device_gen()
     }

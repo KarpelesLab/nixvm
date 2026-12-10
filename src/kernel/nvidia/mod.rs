@@ -686,7 +686,7 @@ impl Kernel {
         {
             let guest = get64(&params, off);
             let fd = host_fd(cx, guest as i64, want);
-            put64(&mut params, off, fd as i64 as u64);
+            put64(&mut params, off, i64::from(fd) as u64);
             event_fd = Some((off, guest));
         }
         let rights_ptr = if os64 {

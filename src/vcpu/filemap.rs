@@ -128,10 +128,10 @@ impl FileObj {
     }
 
     /// The pages of the device window at guest-physical `pa`
-    /// ([`PhysMem::map_device`]), `len` bytes, as a shared-memory file:
+    /// (`PhysMem::map_device`), `len` bytes, as a shared-memory file:
     /// what a shared `mmap` of a device maps. Every page is there from the
     /// start (no hole is ever filled from the pool), and the window is given
-    /// up ([`PhysMem::unmap_device`]) when the last mapping of the object
+    /// up (`PhysMem::unmap_device`) when the last mapping of the object
     /// goes with it.
     #[must_use]
     pub fn device(

@@ -297,7 +297,9 @@ impl Vm {
             if slots.iter().any(|(_, s)| std::sync::Arc::ptr_eq(s, &w)) {
                 continue;
             }
-            let slot = (1..)
+            // The lowest number free (1 on: 0 is the pool's); there are at
+            // most as many taken as there are slots.
+            let slot = (1..=slots.len() as u32 + 1)
                 .find(|n| slots.iter().all(|(s, _)| s != n))
                 .unwrap_or(1);
             let flags = if w.writable() { 0 } else { KVM_MEM_READONLY };

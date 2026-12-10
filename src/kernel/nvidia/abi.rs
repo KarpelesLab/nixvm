@@ -165,12 +165,15 @@ pub enum Len {
     Unused,
 }
 
+/// The buffers of a command's parameters: `(pointer offset, length)`.
+pub type Buffers = &'static [(usize, Len)];
+
 /// The control commands whose parameters point at buffers, the driver
 /// copying each in or out (`embedded_param_copy.c`, or the command's own
 /// code): `(command, parameter size, [(pointer offset, length)])`. Each
 /// buffer is copied into a host one and the pointer replaced; a null one
 /// stays null.
-pub const EMBEDDED: &[(u32, usize, &[(usize, Len)])] = &[
+pub const EMBEDDED: &[(u32, usize, Buffers)] = &[
     // NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION: three strings of
     // sizeOfStrings bytes (the driver fills at most
     // NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_V2_MAX_STRING_SIZE).
@@ -203,7 +206,7 @@ pub const EMBEDDED: &[(u32, usize, &[(usize, Len)])] = &[
 /// The buffers command `cmd`'s parameters point at, if it's one of
 /// [`EMBEDDED`]: its parameter size and its buffers.
 #[must_use]
-pub fn embedded(cmd: u32) -> Option<(usize, &'static [(usize, Len)])> {
+pub fn embedded(cmd: u32) -> Option<(usize, Buffers)> {
     EMBEDDED
         .iter()
         .find(|&&(c, ..)| c == cmd)
