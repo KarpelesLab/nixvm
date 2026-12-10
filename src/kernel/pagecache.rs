@@ -89,6 +89,10 @@ impl IoTask {
     }
 }
 
+/// How many files the page cache may hold before a `read` that would add
+/// one collects those no mapping holds any more.
+const MAX_UNMAPPED: usize = 256;
+
 /// A file's identity: the mount point serving it and its inode there.
 type FileKey = (String, u64);
 
@@ -110,10 +114,53 @@ impl Kernel {
         off: u64,
         buf: &mut [u8],
     ) -> std::io::Result<usize> {
+        if let Some(n) = self.read_from_cache(vfs, path, off, buf) {
+            self.disk_io(vfs, path, off, n as u64, false);
+            return Ok(n);
+        }
         let n = vfs.read_at(path, off, buf)?;
         self.pc_after_read(vfs, path, off, &mut buf[..n]);
         self.disk_io(vfs, path, off, n as u64, false);
         Ok(n)
+    }
+
+    /// A read of a file whose pages come from a [`PageSource`] (a package
+    /// file, which never changes), served from its page-cache pages: when
+    /// they're all there already, or when the read is in the file's first
+    /// source run (an ELF header a dynamic linker reads before mapping the
+    /// file), which is read into the cache for it. Reading that run from the
+    /// filesystem instead would unpack its block once for the `read` and
+    /// again for the mapping's first fault. Later runs of a file not mapped
+    /// are read the usual way, so a big file read through takes no frames.
+    ///
+    /// [`PageSource`]: crate::fs::PageSource
+    fn read_from_cache(
+        &self,
+        vfs: &mut MountTable,
+        path: &str,
+        off: u64,
+        buf: &mut [u8],
+    ) -> Option<usize> {
+        use crate::vcpu::filemap::SOURCE_RUN;
+        let first_run = off < SOURCE_RUN * PAGE_SIZE;
+        let obj = match self.cached(vfs, path) {
+            Some(obj) => obj,
+            None if first_run => {
+                let (phys, fa) = self.shm.pool()?;
+                vfs.page_source(path)?;
+                // Files only read (not mapped) go at the next collection;
+                // don't let them pile up before it.
+                if self.page_cache.lock().unwrap().files.len() >= MAX_UNMAPPED {
+                    self.pc_collect();
+                }
+                self.file_obj_in(vfs, phys, fa, path).ok()?
+            }
+            None => return None,
+        };
+        if !obj.has_source() {
+            return None;
+        }
+        obj.read_held(off, buf, first_run, IoTask::memcg())
     }
 
     /// After `n` bytes at `off` of `path` were read (or with `write`
@@ -224,13 +271,25 @@ impl Kernel {
             self.shm.attach_pool(mem);
             return self.shm.obj(id).ok_or_else(|| err(Errno::ENODEV));
         }
+        self.file_obj_in(vfs, mem.phys_arc(), mem.allocator(), path)
+    }
+
+    /// [`Self::file_obj`] of a file that isn't shared memory, in the frame
+    /// pool of `phys`/`fa`.
+    fn file_obj_in(
+        &self,
+        vfs: &mut MountTable,
+        phys: Arc<PhysMem>,
+        fa: Arc<Mutex<FrameAllocator>>,
+        path: &str,
+    ) -> Result<Arc<FileObj>, i64> {
         let size = vfs.stat(path).ok_or_else(|| err(Errno::ENOENT))?.size;
         let key = Self::pc_key(vfs, path).ok_or_else(|| err(Errno::ENOENT))?;
         let mut pc = self.page_cache.lock().unwrap();
         let obj = pc
             .files
             .entry(key)
-            .or_insert_with(|| FileObj::new(mem.phys_arc(), mem.allocator(), size, false));
+            .or_insert_with(|| FileObj::new(phys, fa, size, false));
         obj.set_origin(path);
         let obj = Arc::clone(obj);
         drop(pc);
@@ -357,6 +416,11 @@ impl Kernel {
     /// Drop the cached files no address space maps any more.
     /// Called after mappings go away (`munmap`, `execve`, exit).
     pub(super) fn pc_gc(&self, _mem: &GuestMemory) {
+        self.pc_collect();
+    }
+
+    /// [`Self::pc_gc`].
+    fn pc_collect(&self) {
         let mut pc = self.page_cache.lock().unwrap();
         if pc.files.is_empty() {
             return;
@@ -397,6 +461,11 @@ impl std::fmt::Debug for ShmStore {
 }
 
 impl ShmStore {
+    /// The frame pool, once known.
+    fn pool(&self) -> Option<(Arc<PhysMem>, Arc<Mutex<FrameAllocator>>)> {
+        self.pool.get().map(|(p, f)| (Arc::clone(p), Arc::clone(f)))
+    }
+
     /// Learn the frame pool from an address space in it, once.
     pub(super) fn attach_pool(&self, mem: &GuestMemory) {
         if self.pool.get().is_none() {

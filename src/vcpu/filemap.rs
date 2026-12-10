@@ -46,7 +46,7 @@ pub enum PageError {
 
 /// Pages read from a [`PageSource`] at a time, aligned: 128 KiB, a SquashFS
 /// block — what a package file is read by anyway.
-const SOURCE_RUN: u64 = 32;
+pub const SOURCE_RUN: u64 = 32;
 
 /// One file's pages. See the module docs.
 pub struct FileObj {
@@ -286,6 +286,43 @@ impl FileObj {
         let n = inner.size.saturating_sub(off).min(buf.len() as u64) as usize;
         self.copy_out(&inner, off, &mut buf[..n]);
         n
+    }
+
+    /// Read from byte `off` into `buf` (up to the end of the file) from the
+    /// pages held, if every page the read covers has a frame — or, with
+    /// `fill` and a [`PageSource`], if the read lies within one aligned run
+    /// of the source, which is read in first (as a fault would read it, so
+    /// the pages a `read` brought in are there for the mappings, and the
+    /// other way round). `None` if not: the caller reads the file another
+    /// way.
+    pub fn read_held(&self, off: u64, buf: &mut [u8], fill: bool, memcg: u16) -> Option<usize> {
+        let size = self.size();
+        if off >= size {
+            return Some(0);
+        }
+        let n = (size - off).min(buf.len() as u64) as usize;
+        if n == 0 {
+            return Some(0);
+        }
+        let (first, end) = (off / PAGE_SIZE, (off + n as u64).div_ceil(PAGE_SIZE));
+        let held = |inner: &Inner| inner.pages.range(first..end).count() as u64 == end - first;
+        {
+            let inner = self.inner.lock().unwrap();
+            if held(&inner) {
+                self.copy_out(&inner, off, &mut buf[..n]);
+                return Some(n);
+            }
+        }
+        if !fill || !self.has_source() || first / SOURCE_RUN != (end - 1) / SOURCE_RUN {
+            return None;
+        }
+        self.fill_from_source(first, memcg).ok()?;
+        let inner = self.inner.lock().unwrap();
+        if !held(&inner) {
+            return None;
+        }
+        self.copy_out(&inner, off, &mut buf[..n]);
+        Some(n)
     }
 
     /// Lay the pages that have frames over `buf`, which holds the file's

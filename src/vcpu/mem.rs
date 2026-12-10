@@ -2664,6 +2664,42 @@ mod tests {
     }
 
     #[test]
+    fn a_read_of_a_sourced_file_fills_its_run_once() {
+        use super::super::filemap::{FileObj, SOURCE_RUN};
+        let m = mem();
+        let run = SOURCE_RUN * PAGE_SIZE;
+        let size = 2 * run + 100;
+        let src = Arc::new(Pattern {
+            read: std::sync::atomic::AtomicU64::new(0),
+            size,
+            fail: false,
+        });
+        let read = || src.read.load(std::sync::atomic::Ordering::Relaxed);
+        let obj = FileObj::new(m.phys_arc(), m.allocator(), size, false);
+        obj.set_source(Arc::clone(&src) as Arc<dyn crate::fs::PageSource>);
+        let want =
+            |off: u64, n: u64| -> Vec<u8> { (off..off + n).map(|i| (i % 251) as u8).collect() };
+        // Not held, not to be filled: the caller reads it another way.
+        let mut buf = [0u8; 64];
+        assert_eq!(obj.read_held(10, &mut buf, false, 0), None);
+        assert_eq!(read(), 0);
+        // Filled: the whole first run comes in, once.
+        assert_eq!(obj.read_held(10, &mut buf, true, 0), Some(64));
+        assert_eq!(buf.to_vec(), want(10, 64));
+        assert_eq!(read(), run);
+        assert_eq!(obj.read_held(run - 32, &mut buf[..32], false, 0), Some(32));
+        assert_eq!(buf[..32].to_vec(), want(run - 32, 32));
+        assert_eq!(read(), run, "held pages are read without the source");
+        // A read across two runs isn't filled; one past the end reads nothing.
+        assert_eq!(obj.read_held(run - 8, &mut buf, true, 0), None);
+        assert_eq!(read(), run);
+        assert_eq!(obj.read_held(size, &mut buf, true, 0), Some(0));
+        // The file's short last run: up to its end.
+        assert_eq!(obj.read_held(2 * run + 90, &mut buf, true, 0), Some(10));
+        assert_eq!(buf[..10].to_vec(), want(2 * run + 90, 10));
+    }
+
+    #[test]
     fn a_failing_source_is_sigbus() {
         let mut m = mem();
         sourced_map(&mut m, 2 * PAGE_SIZE, 2, true);
