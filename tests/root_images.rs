@@ -139,7 +139,7 @@ fn a_pulled_image_boots() {
 /// 32-bit ARM: [`nixvm::image::ALPINE`]'s `linux/arm/v7` build, from the
 /// real registry (Google's Docker Hub mirror, against Docker Hub's rate
 /// limit; the digests are the same). Its programs are `EM_ARM` ELF files.
-/// Not booted: that's the interpreter's AArch32 mode.
+/// Booted (on rsemu's AArch32 core) by `tests/arm32.rs`.
 #[cfg(feature = "images")]
 #[test]
 fn alpine_has_a_32_bit_arm_root() {
