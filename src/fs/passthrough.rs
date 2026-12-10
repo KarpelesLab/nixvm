@@ -106,6 +106,11 @@ mod sys {
     pub const AT_REMOVEDIR: c_int = 0x200;
     pub const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
     pub const ELOOP: i32 = 40;
+    /// How a walk opens the directories it passes through: `O_PATH`, a
+    /// lookup only — nothing is opened for reading (on a FUSE mount, no
+    /// round trip to open the directory and none to release it), and only
+    /// search permission is needed, as when the kernel walks a path itself.
+    pub const DIR_WALK: c_int = O_PATH | O_DIRECTORY | O_NOFOLLOW;
 
     use std::ffi::c_int;
 }
@@ -127,6 +132,8 @@ mod sys {
     pub const AT_REMOVEDIR: c_int = 0x0080;
     pub const AT_SYMLINK_NOFOLLOW: c_int = 0x0020;
     pub const ELOOP: i32 = 62;
+    /// How a walk opens the directories it passes through (no `O_PATH` here).
+    pub const DIR_WALK: c_int = O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
 
     use std::ffi::c_int;
 }
@@ -305,29 +312,14 @@ fn list_dir_fd(fd: OwnedFd) -> io::Result<Vec<DirEntry>> {
         .filter(|n| n != "." && n != "..")
         .collect();
 
-    // Per-entry metadata via our own confined `stat`-style lookup (an
-    // `openat(O_NOFOLLOW)` + `fstat`, falling back to the symlink-itself fd
-    // for symlinks) — never a further path-based syscall.
+    // Per-entry metadata via our own confined `lstat` ([`lstat_at`]: an
+    // fd on the entry itself, opened against this one) — never a further
+    // path-based syscall.
     let mut out = Vec::with_capacity(names.len());
     for name in names {
         let cname = cstr(&name)?;
-        // O_NONBLOCK: a FIFO entry must not block this listing's per-entry fstat.
-        let (kind, inode) = match raw_openat(
-            raw,
-            &cname,
-            sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
-            0,
-        ) {
-            Ok(entry_fd) => match fs::File::from(entry_fd).metadata() {
-                Ok(m) => (kind_of(&m), m.ino()),
-                Err(_) => (NodeKind::File, 0),
-            },
-            Err(e) if e.raw_os_error() == Some(sys::ELOOP) => {
-                match open_symlink_itself(raw, &cname).and_then(|f| fs::File::from(f).metadata()) {
-                    Ok(m) => (kind_of(&m), m.ino()),
-                    Err(_) => (NodeKind::Symlink, 0),
-                }
-            }
+        let (kind, inode) = match lstat_at(raw, &cname) {
+            Ok(m) => (kind_of(&m), m.ino()),
             Err(_) => (NodeKind::File, 0),
         };
         out.push(DirEntry { name, kind, inode });
@@ -360,6 +352,8 @@ pub struct Passthrough {
     unchanging: Option<Unchanging>,
     /// What was found of the unchanging files, by the path asked for.
     memo: Memo,
+    /// What walks found at unchanging paths, by the path walked.
+    walks: std::sync::Mutex<Walks>,
     /// The mount root could only be opened `O_PATH` (see [`Self::root_fd`]).
     root_path_only: std::sync::atomic::AtomicBool,
 }
@@ -391,6 +385,95 @@ struct Memo {
 const MEMO_STATS: usize = 1 << 16;
 const MEMO_FILES: usize = 256;
 
+/// What walks of an unchanging mapping ([`Passthrough::unchanging`]) found,
+/// by the path walked (symlinks followed, names joined by `/`): the
+/// directories, open, so a walk goes on from the deepest one it already
+/// knows instead of from the mount root, a system call (on a FUSE mount, a
+/// round trip to its daemon) per component; and where a symlink led and
+/// what wasn't there, so a walk through them needs no system call either.
+///
+/// Only what the [`Unchanging`] function accepts, at a path all of whose
+/// directories it accepts too, is kept: their contents never change, so
+/// an open directory is as good as a fresh walk to it, and the walk below
+/// it still opens each component `O_NOFOLLOW`. Nothing of a writable
+/// mapping, or of a read-only one not declared unchanging, is: a directory
+/// there can be renamed away, and one kept open would go on serving it.
+#[derive(Debug, Default)]
+struct Walks {
+    /// The mount root, if the function accepts it ([`Passthrough::root_fd`]).
+    root: Option<Arc<OwnedFd>>,
+    /// Open directories and when each was last used, the least recently
+    /// used closed first past [`WALK_DIRS`].
+    dirs: std::collections::HashMap<String, (Arc<OwnedFd>, u64)>,
+    clock: u64,
+    /// Symlinks' targets (`Some`) and names that aren't there (`None`).
+    names: std::collections::HashMap<String, Option<String>>,
+}
+
+/// The most directories [`Walks`] keeps open, per mapping: the host process
+/// may run several VMs, each with a few mappings, under one fd limit (1024 by
+/// default), and also keeps up to [`MEMO_FILES`] files open.
+const WALK_DIRS: usize = 128;
+
+impl Walks {
+    fn dir(&mut self, key: &str) -> Option<Arc<OwnedFd>> {
+        self.clock += 1;
+        let (fd, used) = self.dirs.get_mut(key)?;
+        *used = self.clock;
+        Some(Arc::clone(fd))
+    }
+
+    fn keep_dir(&mut self, key: String, fd: &Arc<OwnedFd>) {
+        if self.dirs.len() >= WALK_DIRS
+            && let Some(oldest) = self
+                .dirs
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+        {
+            self.dirs.remove(&oldest);
+        }
+        self.clock += 1;
+        self.dirs.insert(key, (Arc::clone(fd), self.clock));
+    }
+
+    fn keep_name(&mut self, key: String, target: Option<String>) {
+        if self.names.len() >= MEMO_STATS {
+            self.names.clear();
+        }
+        self.names.insert(key, target);
+    }
+}
+
+/// `names` and `name` as a [`Walks`] key.
+fn walk_key(names: &[String], name: &str) -> String {
+    let mut key = names.join("/");
+    if !names.is_empty() {
+        key.push('/');
+    }
+    key.push_str(name);
+    key
+}
+
+/// `names` with `name` after.
+fn with_name(names: &[String], name: &str) -> Vec<String> {
+    let mut path = names.to_vec();
+    path.push(name.to_string());
+    path
+}
+
+/// Where a walk ([`Passthrough::walk`]) ended.
+struct Walked {
+    /// The directory the final name is in.
+    parent: Arc<OwnedFd>,
+    name: String,
+    /// The path to `parent` as walked.
+    path: Vec<String>,
+    /// The final node, if the walk opened it to see it isn't a symlink
+    /// (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`).
+    opened: Option<OwnedFd>,
+}
+
 /// What a new directory entry is charged, since it takes host disk too.
 const ENTRY_COST: u64 = 4096;
 /// How much may be written between checks of the host's free space.
@@ -410,6 +493,7 @@ impl Passthrough {
             protected: Protected::default(),
             unchanging: None,
             memo: Memo::default(),
+            walks: std::sync::Mutex::default(),
             root_path_only: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -427,6 +511,7 @@ impl Passthrough {
             protected: Protected::default(),
             unchanging: None,
             memo: Memo::default(),
+            walks: std::sync::Mutex::default(),
             root_path_only: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -644,19 +729,10 @@ impl Passthrough {
         if let Some(f) = self.memo.files.get(rel) {
             return Some(Arc::clone(f));
         }
-        let (parent, name, mut path) = self.resolve_traced(rel, true, false).ok()?;
-        path.push(name);
+        let (fd, path) = self.open_read(rel).ok()?;
         if !unchanging(&path, Some(NodeKind::File)) {
             return None;
         }
-        let cname = cstr(path.last()?).ok()?;
-        let fd = raw_openat(
-            parent.as_raw_fd(),
-            &cname,
-            sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
-            0,
-        )
-        .ok()?;
         let file = fs::File::from(fd);
         let m = file.metadata().ok()?;
         if !m.is_file() {
@@ -778,9 +854,9 @@ impl Passthrough {
         rel: &str,
         follow_final: bool,
         allow_missing_final: bool,
-    ) -> io::Result<(OwnedFd, String)> {
-        self.resolve_traced(rel, follow_final, allow_missing_final)
-            .map(|(parent, name, _)| (parent, name))
+    ) -> io::Result<(Arc<OwnedFd>, String)> {
+        self.walk(rel, follow_final, allow_missing_final)
+            .map(|w| (w.parent, w.name))
     }
 
     /// [`Self::resolve`], also giving the path from the mount root to the
@@ -792,7 +868,129 @@ impl Passthrough {
         rel: &str,
         follow_final: bool,
         allow_missing_final: bool,
-    ) -> io::Result<(OwnedFd, String, Vec<String>)> {
+    ) -> io::Result<(Arc<OwnedFd>, String, Vec<String>)> {
+        self.walk(rel, follow_final, allow_missing_final)
+            .map(|w| (w.parent, w.name, w.path))
+    }
+
+    /// `rel`, followed and open for reading (`O_RDONLY | O_NOFOLLOW |
+    /// O_NONBLOCK`), with its path as walked (its own name last): the open
+    /// the walk made to see the final name isn't a symlink, or else one made
+    /// against the parent the walk ended in.
+    fn open_read(&self, rel: &str) -> io::Result<(OwnedFd, Vec<String>)> {
+        let w = self.walk(rel, true, false)?;
+        let fd = match w.opened {
+            Some(fd) => fd,
+            None => raw_openat(
+                w.parent.as_raw_fd(),
+                &cstr(&w.name)?,
+                sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
+                0,
+            )
+            .map_err(normalize_errno)?,
+        };
+        let mut path = w.path;
+        path.push(w.name);
+        Ok((fd, path))
+    }
+
+    fn walks(&self) -> std::sync::MutexGuard<'_, Walks> {
+        self.walks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The mount root, open: kept open ([`Walks`]) if the mapping is
+    /// unchanging and its function accepts the root.
+    fn root(&self) -> io::Result<Arc<OwnedFd>> {
+        let keep = self
+            .unchanging_fn()
+            .is_some_and(|f| f(&[], Some(NodeKind::Dir)));
+        if keep && let Some(fd) = &self.walks().root {
+            return Ok(Arc::clone(fd));
+        }
+        let fd = Arc::new(self.root_fd()?);
+        if keep {
+            self.walks().root = Some(Arc::clone(&fd));
+        }
+        Ok(fd)
+    }
+
+    /// The deepest directory among `asked`'s (all but its last name) that a
+    /// walk kept open ([`Walks`]), and how many names lead to it. `asked`
+    /// is literal (no `..`); a directory is kept by the path it was walked
+    /// as, every name of which was a real directory — no symlink — that the
+    /// [`Unchanging`] function accepts, and so still is: the same names lead
+    /// there now.
+    fn kept_ancestor(&self, asked: &VecDeque<String>) -> Option<(usize, Arc<OwnedFd>)> {
+        if asked.len() < 2 {
+            return None;
+        }
+        let mut walks = self.walks();
+        if walks.dirs.is_empty() {
+            return None;
+        }
+        let mut key = String::new();
+        let mut ends = Vec::with_capacity(asked.len() - 1);
+        for (i, name) in asked.iter().take(asked.len() - 1).enumerate() {
+            if i > 0 {
+                key.push('/');
+            }
+            key.push_str(name);
+            ends.push(key.len());
+        }
+        for (k, &end) in ends.iter().enumerate().rev() {
+            if let Some(fd) = walks.dir(&key[..end]) {
+                return Some((k + 1, fd));
+            }
+        }
+        None
+    }
+
+    /// The directory of the deepest frame, opened if it isn't yet: a walk
+    /// that started from a kept directory ([`Self::kept_ancestor`]) has
+    /// only that one open, and a `..` can uncover the ones above it — real
+    /// directories, kept ones' ancestors, opened again by the same names.
+    fn top_dir(
+        &self,
+        frames: &mut [Option<Arc<OwnedFd>>],
+        names: &[String],
+        kept: &[bool],
+    ) -> io::Result<Arc<OwnedFd>> {
+        let top = frames.len() - 1;
+        let mut i = top;
+        while i > 0 && frames[i].is_none() {
+            i -= 1;
+        }
+        if frames[i].is_none() {
+            frames[0] = Some(self.root()?);
+        }
+        for j in i + 1..=top {
+            let key = names[..j].join("/");
+            let found = self.walks().dir(&key);
+            let fd = if let Some(fd) = found {
+                fd
+            } else {
+                let parent = frames[j - 1].as_ref().expect("opened above");
+                let fd = Arc::new(
+                    raw_openat(parent.as_raw_fd(), &cstr(&names[j - 1])?, sys::DIR_WALK, 0)
+                        .map_err(normalize_errno)?,
+                );
+                if kept[j] {
+                    self.walks().keep_dir(key, &fd);
+                }
+                fd
+            };
+            frames[j] = Some(fd);
+        }
+        Ok(Arc::clone(frames[top].as_ref().expect("opened above")))
+    }
+
+    /// The walk behind [`Self::resolve`]. Each frame (the root, then one
+    /// per directory walked into) says whether what's in it may be kept
+    /// ([`Walks`]): the mapping is unchanging, and the function accepts that
+    /// directory and every one above it.
+    fn walk(&self, rel: &str, follow_final: bool, allow_missing_final: bool) -> io::Result<Walked> {
         let mut queue = Self::split_rel(rel)?;
         if queue.is_empty() {
             // The mount root itself: none of the (parent, name) operations
@@ -800,10 +998,22 @@ impl Passthrough {
             // above the root).
             return Err(io::Error::from_raw_os_error(21)); // EISDIR
         }
+        let unchanging = self.unchanging_fn();
 
-        let mut stack: Vec<OwnedFd> = vec![self.root_fd()?];
-        // The name of each frame above the root: `names[i]` is `stack[i + 1]`.
+        // `frames[i]` is the directory `names[..i]` leads to (`None`: not
+        // opened yet, see `top_dir`), `kept[i]` whether what's in it may be
+        // kept.
+        let mut frames: Vec<Option<Arc<OwnedFd>>> = vec![None];
         let mut names: Vec<String> = Vec::new();
+        let mut kept = vec![unchanging.is_some()];
+        if unchanging.is_some()
+            && let Some((k, fd)) = self.kept_ancestor(&queue)
+        {
+            names = queue.drain(..k).collect();
+            frames.resize(k, None);
+            frames.push(Some(fd));
+            kept = vec![true; k + 1];
+        }
         let mut budget = MAX_SYMLINKS;
         let mut seen = 0u32;
 
@@ -821,78 +1031,156 @@ impl Passthrough {
             }
 
             if name == ".." {
-                if stack.len() > 1 {
-                    stack.pop();
+                if frames.len() > 1 {
+                    frames.pop();
                     names.pop();
+                    kept.pop();
                 }
                 continue;
             }
 
             let is_last = queue.is_empty();
             let cname = cstr(&name)?;
-            let parent_raw = stack.last().expect("root frame always present").as_raw_fd();
+            let parent = self.top_dir(&mut frames, &names, &kept)?;
 
             if is_last && !follow_final {
-                let parent = stack.pop().expect("root frame always present");
-                return Ok((parent, name, names));
+                return Ok(Walked {
+                    parent,
+                    name,
+                    path: names,
+                    opened: None,
+                });
             }
 
-            let open_flags = if is_last {
-                sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK
+            // What this name led to before, if it may be kept.
+            let key = unchanging
+                .filter(|_| *kept.last().expect("root frame always present"))
+                .map(|f| (f, walk_key(&names, &name)));
+            let mut target = None;
+            if let Some((_, key)) = &key {
+                let mut walks = self.walks();
+                if let Some(fd) = walks.dir(key) {
+                    drop(walks);
+                    if is_last {
+                        // A directory, not a symlink.
+                        return Ok(Walked {
+                            parent,
+                            name,
+                            path: names,
+                            opened: None,
+                        });
+                    }
+                    frames.push(Some(fd));
+                    names.push(name);
+                    kept.push(true);
+                    continue;
+                }
+                match walks.names.get(key) {
+                    Some(Some(t)) => target = Some(t.clone()),
+                    Some(None) if is_last && allow_missing_final => {
+                        drop(walks);
+                        return Ok(Walked {
+                            parent,
+                            name,
+                            path: names,
+                            opened: None,
+                        });
+                    }
+                    Some(None) => return Err(io::Error::from_raw_os_error(2)), // ENOENT
+                    None => {}
+                }
+            }
+
+            let target = if let Some(t) = target {
+                t
             } else {
-                sys::O_DIRECTORY | sys::O_RDONLY | sys::O_NOFOLLOW
+                let open_flags = if is_last {
+                    sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK
+                } else {
+                    sys::DIR_WALK
+                };
+                match raw_openat(parent.as_raw_fd(), &cname, open_flags, 0) {
+                    Ok(fd) => {
+                        if is_last {
+                            // Confirmed not a symlink: the caller acts
+                            // on (parent, name) with its own O_NOFOLLOW
+                            // call, or on this open if it reads.
+                            return Ok(Walked {
+                                parent,
+                                name,
+                                path: names,
+                                opened: Some(fd),
+                            });
+                        }
+                        let fd = Arc::new(fd);
+                        let keep = key.as_ref().is_some_and(|(f, _)| {
+                            f(&with_name(&names, &name), Some(NodeKind::Dir))
+                        });
+                        if keep && let Some((_, key)) = key {
+                            self.walks().keep_dir(key, &fd);
+                        }
+                        frames.push(Some(fd));
+                        names.push(name);
+                        kept.push(keep);
+                        continue;
+                    }
+                    Err(e) if e.raw_os_error() == Some(2) => {
+                        if let Some((f, key)) = key
+                            && f(&with_name(&names, &name), None)
+                        {
+                            self.walks().keep_name(key, None);
+                        }
+                        if is_last && allow_missing_final {
+                            // ENOENT on the final component with a
+                            // caller that's fine creating it (e.g.
+                            // `create`): hand back the name for the
+                            // caller's own O_CREAT open.
+                            return Ok(Walked {
+                                parent,
+                                name,
+                                path: names,
+                                opened: None,
+                            });
+                        }
+                        return Err(normalize_errno(e));
+                    }
+                    // A symlink: ELOOP from `O_NOFOLLOW` — or, for a
+                    // directory component, ENOTDIR, which Linux reports
+                    // for `O_DIRECTORY` on a symlink before it looks at
+                    // `O_NOFOLLOW`. (A real non-directory there is still
+                    // ENOTDIR: readlink says so.)
+                    Err(e)
+                        if e.raw_os_error() == Some(sys::ELOOP)
+                            || (!is_last && e.raw_os_error() == Some(ENOTDIR)) =>
+                    {
+                        let t = match raw_readlinkat(parent.as_raw_fd(), &cname)? {
+                            Some(t) => t,
+                            None if e.raw_os_error() == Some(ENOTDIR) => return Err(e),
+                            None => return Err(eloop()),
+                        };
+                        if let Some((f, key)) = key
+                            && f(&with_name(&names, &name), Some(NodeKind::Symlink))
+                        {
+                            self.walks().keep_name(key, Some(t.clone()));
+                        }
+                        t
+                    }
+                    Err(e) => return Err(normalize_errno(e)),
+                }
             };
 
-            match raw_openat(parent_raw, &cname, open_flags, 0) {
-                Ok(fd) => {
-                    if is_last {
-                        // Confirmed not a symlink; drop this probe fd and
-                        // let the caller perform its own, operation-specific
-                        // O_NOFOLLOW open as the one call that actually
-                        // touches the node.
-                        drop(fd);
-                        let parent = stack.pop().expect("root frame always present");
-                        return Ok((parent, name, names));
-                    }
-                    stack.push(fd);
-                    names.push(name);
-                }
-                Err(e)
-                    if is_last
-                        && follow_final
-                        && allow_missing_final
-                        && e.raw_os_error() == Some(2) =>
-                {
-                    // ENOENT on the final component with a caller that's
-                    // fine creating it (e.g. `create`): hand back the name
-                    // for the caller's own O_CREAT open.
-                    let parent = stack.pop().expect("root frame always present");
-                    return Ok((parent, name, names));
-                }
-                // A symlink: ELOOP from `O_NOFOLLOW` — or, for a directory
-                // component, ENOTDIR, which Linux reports for `O_DIRECTORY`
-                // on a symlink before it looks at `O_NOFOLLOW`. (A real
-                // non-directory there is still ENOTDIR: readlink says so.)
-                Err(e)
-                    if e.raw_os_error() == Some(sys::ELOOP)
-                        || (!is_last && e.raw_os_error() == Some(ENOTDIR)) =>
-                {
-                    let target = match raw_readlinkat(parent_raw, &cname)? {
-                        Some(t) => t,
-                        None if e.raw_os_error() == Some(ENOTDIR) => return Err(e),
-                        None => return Err(eloop()),
-                    };
-                    budget = budget.checked_sub(1).ok_or_else(eloop)?;
-                    let (absolute, mut target_comps) = Self::split_target(&target);
-                    if absolute {
-                        stack.truncate(1);
-                        names.clear();
-                    }
-                    while let Some(c) = target_comps.pop_back() {
-                        queue.push_front(c);
-                    }
-                }
-                Err(e) => return Err(normalize_errno(e)),
+            // A symlink: splice its target into the walk, re-anchored
+            // (absolute targets reset to the root; `..` is bounded by the
+            // frames, which never pop the root).
+            budget = budget.checked_sub(1).ok_or_else(eloop)?;
+            let (absolute, mut target_comps) = Self::split_target(&target);
+            if absolute {
+                frames.truncate(1);
+                names.clear();
+                kept.truncate(1);
+            }
+            while let Some(c) = target_comps.pop_back() {
+                queue.push_front(c);
             }
         }
     }
@@ -928,28 +1216,39 @@ impl PageSource for HostFile {
 }
 
 /// `lstat` of `cname` in directory `parent`.
-fn stat_at(parent: &OwnedFd, cname: &CStr) -> Option<Attrs> {
-    let parent = parent.as_raw_fd();
-    // O_NONBLOCK so a FIFO (or other special file) opens immediately for the
-    // fstat instead of blocking forever waiting for a peer.
+fn stat_at(parent: RawFd, cname: &CStr) -> Option<Attrs> {
+    lstat_at(parent, cname).ok().map(|m| attrs_of(&m))
+}
+
+/// `lstat` of `cname` in directory `parent`, by an fd on the node itself
+/// (never a path): on Linux an `O_PATH | O_NOFOLLOW` one, which is the node
+/// whatever it is (a symlink too) and opens nothing for reading — no open
+/// and release round trips on a FUSE mount, and, as `lstat`, it needs no
+/// read permission on the node.
+#[cfg(not(target_os = "macos"))]
+fn lstat_at(parent: RawFd, cname: &CStr) -> io::Result<fs::Metadata> {
+    fs::File::from(open_symlink_itself(parent, cname).map_err(normalize_errno)?).metadata()
+}
+
+/// `lstat` of `cname` in directory `parent`: macOS has no `O_PATH`, so the
+/// node is opened for reading — `O_NONBLOCK`, so a FIFO (or other special
+/// file) opens immediately for the `fstat` instead of blocking forever
+/// waiting for a peer — or, a symlink, as itself (`O_SYMLINK`).
+#[cfg(target_os = "macos")]
+fn lstat_at(parent: RawFd, cname: &CStr) -> io::Result<fs::Metadata> {
     match raw_openat(
         parent,
         cname,
         sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
         0,
     ) {
-        Ok(fd) => {
-            let m = fs::File::from(fd).metadata().ok()?;
-            Some(attrs_of(&m))
-        }
+        Ok(fd) => fs::File::from(fd).metadata(),
+        // The final component is itself a symlink: describe the link
+        // (matches `symlink_metadata`/`lstat`), not its target.
         Err(e) if e.raw_os_error() == Some(sys::ELOOP) => {
-            // The final component is itself a symlink: describe the
-            // link (matches `symlink_metadata`/`lstat`), not its target.
-            let fd = open_symlink_itself(parent, cname).ok()?;
-            let m = fs::File::from(fd).metadata().ok()?;
-            Some(attrs_of(&m))
+            fs::File::from(open_symlink_itself(parent, cname)?).metadata()
         }
-        Err(_) => None,
+        Err(e) => Err(normalize_errno(e)),
     }
 }
 
@@ -1014,15 +1313,23 @@ impl MountFs for Passthrough {
     }
 
     fn stat(&mut self, rel: &str) -> Option<Attrs> {
-        if rel.is_empty() || rel == "." {
-            let fd = self.root_fd().ok()?;
-            let m = fs::File::from(fd).metadata().ok()?;
-            return Some(attrs_of(&m));
-        }
         let unchanging = self.unchanging_fn();
+        if rel.is_empty() || rel == "." {
+            // Kept, under "", if the function accepts the root.
+            let keep = unchanging.is_some_and(|f| f(&[], Some(NodeKind::Dir)));
+            if keep && let Some(a) = self.memo.stat.get("") {
+                return a.clone();
+            }
+            let m = fs::File::from(self.root_fd().ok()?).metadata().ok()?;
+            let a = Some(attrs_of(&m));
+            if keep {
+                self.memo.stat.insert(String::new(), a.clone());
+            }
+            return a;
+        }
         let Some(unchanging) = unchanging else {
             let (parent, name) = self.resolve(rel, false, false).ok()?;
-            return stat_at(&parent, &cstr(&name).ok()?);
+            return stat_at(parent.as_raw_fd(), &cstr(&name).ok()?);
         };
         if let Some(a) = self.memo.stat.get(rel) {
             return a.clone();
@@ -1035,7 +1342,7 @@ impl MountFs for Passthrough {
             Ok((parent, name, mut path)) => {
                 let cname = cstr(&name).ok()?;
                 path.push(name);
-                let a = stat_at(&parent, &cname);
+                let a = stat_at(parent.as_raw_fd(), &cname);
                 let keep = match &a {
                     Some(a) => unchanging(&path, Some(a.kind)),
                     None => missing(),
@@ -1058,15 +1365,7 @@ impl MountFs for Passthrough {
             use std::os::unix::fs::FileExt;
             return f.file.read_at(buf, off);
         }
-        let (parent, name) = self.resolve(rel, true, false)?;
-        let cname = cstr(&name)?;
-        let fd = raw_openat(
-            parent.as_raw_fd(),
-            &cname,
-            sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
-            0,
-        )
-        .map_err(normalize_errno)?;
+        let (fd, _) = self.open_read(rel)?;
         let mut f = fs::File::from(fd);
         f.seek(SeekFrom::Start(off))?;
         f.read(buf)
@@ -1077,15 +1376,7 @@ impl MountFs for Passthrough {
     }
 
     fn seek_data(&mut self, rel: &str, off: u64, size: u64, hole: bool) -> io::Result<u64> {
-        let (parent, name) = self.resolve(rel, true, false)?;
-        let cname = cstr(&name)?;
-        let fd = raw_openat(
-            parent.as_raw_fd(),
-            &cname,
-            sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
-            0,
-        )
-        .map_err(normalize_errno)?;
+        let (fd, _) = self.open_read(rel)?;
         match host::seek_data(fd.as_raw_fd(), off, hole) {
             Ok(Some(pos)) => Ok(pos),
             Ok(None) => Err(io::Error::from_raw_os_error(6)), // ENXIO
@@ -2086,5 +2377,163 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(2)); // resolves under the root, not host /etc
         let err = pt.truncate("up", 0).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(2));
+    }
+
+    /// A tree for the [`Walks`] tests: `a/b/f`, `a/b/up -> ../../top`,
+    /// `a/b/abs -> /top`, `a/b/out -> ../../../../..<outside>`, `top`.
+    fn walk_tree(tag: &str) -> (TempDir, TempDir) {
+        let tmp = TempDir::new(tag);
+        let outside = TempDir::new(&format!("{tag}-outside"));
+        fs::write(outside.0.join("secret"), b"SECRET").unwrap();
+        fs::create_dir_all(tmp.0.join("a/b")).unwrap();
+        fs::write(tmp.0.join("a/b/f"), b"in a/b").unwrap();
+        fs::write(tmp.0.join("top"), b"at top").unwrap();
+        std::os::unix::fs::symlink("../../top", tmp.0.join("a/b/up")).unwrap();
+        std::os::unix::fs::symlink("/top", tmp.0.join("a/b/abs")).unwrap();
+        let out = format!("../../../../../../../../..{}", outside.0.display());
+        std::os::unix::fs::symlink(out, tmp.0.join("a/b/out")).unwrap();
+        (tmp, outside)
+    }
+
+    fn read_all(pt: &mut Passthrough, rel: &str) -> io::Result<Vec<u8>> {
+        let mut buf = [0u8; 64];
+        let n = pt.read_at(rel, 0, &mut buf)?;
+        Ok(buf[..n].to_vec())
+    }
+
+    #[test]
+    fn an_unchanging_mapping_walks_on_from_the_directories_it_kept() {
+        let (tmp, outside) = walk_tree("walks-kept");
+        let mut pt = Passthrough::read_only(tmp.0.clone()).unchanging(|_, _| true);
+        assert_eq!(read_all(&mut pt, "a/b/f").unwrap(), b"in a/b");
+        {
+            let walks = pt.walks();
+            assert!(walks.root.is_some());
+            let mut kept: Vec<_> = walks.dirs.keys().cloned().collect();
+            kept.sort();
+            assert_eq!(kept, ["a", "a/b"]);
+        }
+        // From the kept `a/b`: a `..` uncovers the frames above it, opened
+        // again by name; nothing gets out of the mount.
+        assert_eq!(read_all(&mut pt, "a/b/up").unwrap(), b"at top");
+        assert_eq!(read_all(&mut pt, "a/b/abs").unwrap(), b"at top");
+        assert_eq!(
+            read_all(&mut pt, "a/b/out/secret")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(2)
+        );
+        // Below a kept directory each name is still opened `O_NOFOLLOW`: a
+        // symlink put there (which an unchanging tree never gets) is
+        // followed by the walk, confined, not by the host.
+        let outside = outside.0.display().to_string();
+        std::os::unix::fs::symlink(&outside, tmp.0.join("a/b/late")).unwrap();
+        assert_eq!(
+            read_all(&mut pt, "a/b/late/secret")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(2)
+        );
+        // It's one snapshot: a kept directory renamed away still serves.
+        fs::rename(tmp.0.join("a"), tmp.0.join("gone")).unwrap();
+        assert_eq!(read_all(&mut pt, "a/b/f").unwrap(), b"in a/b");
+        assert!(pt.readdir("a/b").is_ok());
+    }
+
+    #[test]
+    fn only_an_unchanging_mapping_keeps_directories() {
+        let (tmp, _outside) = walk_tree("walks-none");
+        for (rw, mut pt) in [
+            (
+                true,
+                Passthrough::new(tmp.0.clone()).unchanging(|_, _| true),
+            ),
+            (false, Passthrough::read_only(tmp.0.clone())),
+        ] {
+            assert_eq!(read_all(&mut pt, "a/b/f").unwrap(), b"in a/b");
+            assert!(pt.stat("a/b/f").is_some());
+            {
+                let walks = pt.walks();
+                assert!(walks.root.is_none() && walks.dirs.is_empty() && walks.names.is_empty());
+            }
+            // A directory renamed away is gone for the next walk.
+            fs::rename(tmp.0.join("a"), tmp.0.join("gone")).unwrap();
+            assert_eq!(
+                read_all(&mut pt, "a/b/f").unwrap_err().raw_os_error(),
+                Some(2),
+                "rw {rw}"
+            );
+            fs::rename(tmp.0.join("gone"), tmp.0.join("a")).unwrap();
+        }
+        // Nor what the function refuses (nor what's under it).
+        let mut pt = Passthrough::read_only(tmp.0.clone())
+            .unchanging(|path, _| path.first().is_none_or(|n| n != "a"));
+        assert_eq!(read_all(&mut pt, "a/b/f").unwrap(), b"in a/b");
+        assert!(pt.walks().dirs.is_empty());
+        fs::rename(tmp.0.join("a"), tmp.0.join("gone")).unwrap();
+        assert_eq!(
+            read_all(&mut pt, "a/b/f").unwrap_err().raw_os_error(),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn kept_names_and_misses_are_walked_through_without_the_host() {
+        let tmp = TempDir::new("walks-names");
+        fs::create_dir_all(tmp.0.join("v1/lib")).unwrap();
+        fs::write(tmp.0.join("v1/lib/x"), b"v1").unwrap();
+        std::os::unix::fs::symlink("v1", tmp.0.join("cur")).unwrap();
+        let mut pt = Passthrough::read_only(tmp.0.clone()).unchanging(|_, _| true);
+        assert_eq!(read_all(&mut pt, "cur/lib/x").unwrap(), b"v1");
+        assert!(pt.stat("cur/nope/x").is_none());
+        {
+            let walks = pt.walks();
+            assert_eq!(walks.names.get("cur"), Some(&Some("v1".to_string())));
+            assert_eq!(walks.names.get("v1/nope"), Some(&None));
+        }
+        // Repointed and filled in on the host: the walk goes where it did.
+        fs::create_dir_all(tmp.0.join("v2/lib")).unwrap();
+        fs::write(tmp.0.join("v2/lib/y"), b"v2").unwrap();
+        fs::write(tmp.0.join("v1/lib/y"), b"v1").unwrap();
+        fs::remove_file(tmp.0.join("cur")).unwrap();
+        std::os::unix::fs::symlink("v2", tmp.0.join("cur")).unwrap();
+        fs::create_dir_all(tmp.0.join("v1/nope")).unwrap();
+        fs::write(tmp.0.join("v1/nope/z"), b"").unwrap();
+        assert_eq!(read_all(&mut pt, "cur/lib/y").unwrap(), b"v1");
+        assert_eq!(
+            read_all(&mut pt, "cur/nope/z").unwrap_err().raw_os_error(),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn kept_directories_are_bounded_and_closed_with_the_mapping() {
+        let tmp = TempDir::new("walks-bound");
+        for i in 0..WALK_DIRS + 10 {
+            fs::create_dir_all(tmp.0.join(format!("d{i}"))).unwrap();
+            fs::write(tmp.0.join(format!("d{i}/f")), b"x").unwrap();
+        }
+        let mut pt = Passthrough::read_only(tmp.0.clone()).unchanging(|_, _| true);
+        for i in 0..WALK_DIRS + 10 {
+            assert!(pt.stat(&format!("d{i}/f")).is_some());
+            // The first stays the most recently used.
+            assert!(pt.stat(&format!("d0/f{i}")).is_none());
+        }
+        let walks = pt.walks();
+        assert_eq!(walks.dirs.len(), WALK_DIRS);
+        assert!(walks.dirs.contains_key("d0"), "recently used, kept");
+        assert!(
+            !walks.dirs.contains_key("d1"),
+            "least recently used, closed"
+        );
+        let kept: Vec<_> = walks
+            .dirs
+            .values()
+            .map(|(fd, _)| Arc::downgrade(fd))
+            .chain(walks.root.iter().map(Arc::downgrade))
+            .collect();
+        drop(walks);
+        drop(pt);
+        assert!(kept.iter().all(|fd| fd.upgrade().is_none()), "closed");
     }
 }
