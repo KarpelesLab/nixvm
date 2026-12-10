@@ -1253,6 +1253,16 @@ const fn round_up(v: u64, align: u64) -> u64 {
     v.div_ceil(align) * align
 }
 
+/// Whether `elf` is a 32-bit ARM program (`EM_ARM`): it loads, as an
+/// AArch32 task, but until a CPU backend runs AArch32 the kernel refuses to
+/// start one (`ENOEXEC`) rather than run its code as AArch64.
+#[must_use]
+pub fn is_arm32(elf: &[u8]) -> bool {
+    const EM_ARM: u16 = 40;
+    elf.get(..4) == Some(b"\x7fELF")
+        && elf.get(18..20).map(|m| u16::from_le_bytes([m[0], m[1]])) == Some(EM_ARM)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1818,14 +1828,4 @@ mod tests {
         let platform = get(AT_PLATFORM).unwrap();
         assert_eq!(mem.read_cstr(platform, 16).unwrap(), b"i686");
     }
-}
-
-/// Whether `elf` is a 32-bit ARM program (`EM_ARM`): it loads, as an
-/// AArch32 task, but until a CPU backend runs AArch32 the kernel refuses to
-/// start one (`ENOEXEC`) rather than run its code as AArch64.
-#[must_use]
-pub fn is_arm32(elf: &[u8]) -> bool {
-    const EM_ARM: u16 = 40;
-    elf.get(..4) == Some(b"\x7fELF")
-        && elf.get(18..20).map(|m| u16::from_le_bytes([m[0], m[1]])) == Some(EM_ARM)
 }
