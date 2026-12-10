@@ -132,6 +132,70 @@ impl ThreadTimer {
     }
 }
 
+/// The bit of signal `signo` in a kernel `sigset_t` (64 bits on x86-64).
+pub const fn signal_bit(signo: c_int) -> u64 {
+    1 << (signo - 1)
+}
+
+/// Block `signo` in the calling thread's signal mask: its deliveries stay
+/// pending until a `KVM_RUN` whose vcpu signal mask lets them in. Returns the
+/// mask the thread had before (the kernel's `sigset_t`, signal `n` at bit
+/// `n - 1`).
+pub fn block_signal(signo: c_int) -> io::Result<u64> {
+    let set = signal_bit(signo);
+    let mut old = 0u64;
+    // SAFETY: `rt_sigprocmask(SIG_BLOCK, &set, &old, 8)`: both pointers are
+    // live 8-byte sigsets for the call. Blocking a signal only the preemption
+    // timer raises changes nothing the runtime relies on.
+    unsafe {
+        oscall::raw::linux::syscall!(
+            RT_SIGPROCMASK,
+            0usize, // SIG_BLOCK
+            &raw const set,
+            &raw mut old,
+            8usize
+        )
+    }?;
+    Ok(old)
+}
+
+/// Take a pending `signo` off the calling thread without waiting: whether one
+/// was pending. The signal must be blocked (see [`block_signal`]).
+pub fn take_pending(signo: c_int) -> bool {
+    let set = signal_bit(signo);
+    let zero = [0i64; 2]; // a zero `struct timespec`: poll, don't wait
+    // SAFETY: `rt_sigtimedwait(&set, NULL, &zero, 8)`: live sigset and
+    // timespec, no siginfo wanted.
+    let ret = unsafe {
+        oscall::raw::linux::syscall!(
+            RT_SIGTIMEDWAIT,
+            &raw const set,
+            0usize,
+            &raw const zero,
+            8usize
+        )
+    };
+    matches!(ret, Ok(n) if n == signo as usize)
+}
+
+/// `struct kvm_signal_mask` with the x86-64 kernel's 8-byte `sigset_t`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct kvm_signal_mask {
+    pub len: u32,
+    pub sigset: [u8; 8],
+}
+
+impl kvm_signal_mask {
+    /// The mask `set` (signal `n` at bit `n - 1`).
+    pub fn new(set: u64) -> Self {
+        Self {
+            len: 8,
+            sigset: set.to_le_bytes(),
+        }
+    }
+}
+
 /// The KVM API version this backend understands (`KVM_GET_API_VERSION` must
 /// return it; it has been 12 since Linux 2.6.22 and is documented stable).
 pub const KVM_API_VERSION: c_int = 12;
@@ -147,6 +211,9 @@ pub const KVM_CREATE_VCPU: c_ulong = 0xAE41;
 pub const KVM_SET_USER_MEMORY_REGION: c_ulong = 0x4020_AE46;
 pub const KVM_SET_TSS_ADDR: c_ulong = 0xAE47;
 pub const KVM_RUN: c_ulong = 0xAE80;
+/// `_IOW(KVMIO, 0x8b, struct kvm_signal_mask)`: the signal mask the thread
+/// runs with while it is inside `KVM_RUN` on this vcpu.
+pub const KVM_SET_SIGNAL_MASK: c_ulong = 0x4004_AE8B;
 /// `_IOR(KVMIO, 0x9f, struct kvm_vcpu_events)`.
 pub const KVM_GET_VCPU_EVENTS: c_ulong = 0x8040_AE9F;
 pub const KVM_GET_REGS: c_ulong = 0x8090_AE81;
@@ -170,6 +237,14 @@ pub const KVM_SET_DEBUGREGS: c_ulong = 0x4080_AEA2;
 /// `XSAVE` area.
 pub const KVM_GET_XSAVE: c_ulong = 0x9000_AEA4;
 pub const KVM_SET_XSAVE: c_ulong = 0x5000_AEA5;
+
+/// `KVM_CHECK_EXTENSION` capability: the vcpu's registers can travel in the
+/// `kvm_run` page (`kvm_run.s`) instead of separate `KVM_GET/SET_*REGS`
+/// ioctls. The check returns the `KVM_SYNC_X86_*` fields it supports.
+pub const KVM_CAP_SYNC_REGS: c_ulong = 74;
+pub const KVM_SYNC_X86_REGS: u64 = 1 << 0;
+pub const KVM_SYNC_X86_SREGS: u64 = 1 << 1;
+pub const KVM_SYNC_X86_EVENTS: u64 = 1 << 2;
 
 // `kvm_guest_debug.control` flags.
 pub const KVM_GUESTDBG_ENABLE: u32 = 0x0000_0001;
@@ -466,11 +541,24 @@ pub union kvm_run_exit {
     pub raw: [u64; 32],
 }
 
+/// x86 `struct kvm_sync_regs`: the registers `KVM_CAP_SYNC_REGS` moves through
+/// the `kvm_run` page. The kernel stores the fields named in
+/// `kvm_valid_regs` here when `KVM_RUN` returns, and loads those named in
+/// `kvm_dirty_regs` before it enters the guest.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct kvm_sync_regs {
+    pub regs: kvm_regs,
+    pub sregs: kvm_sregs,
+    /// `struct kvm_vcpu_events` (64 bytes), unused here.
+    pub events: [u64; 8],
+}
+
 /// The leading, layout-stable slice of `struct kvm_run` (the shared
-/// kernel↔userspace vcpu page mapped by `mmap` on the vcpu fd). Only the
-/// header fields and the exit union are declared; the page's trailing shared
-/// register blocks (`kvm_sync_regs` etc.) are unused here and left opaque —
-/// the mmap length comes from `KVM_GET_VCPU_MMAP_SIZE`, not this type.
+/// kernel↔userspace vcpu page mapped by `mmap` on the vcpu fd): the header,
+/// the exit union and the synced registers. The kernel pads `s` to 2 KiB and
+/// may put more after it; the mmap length comes from
+/// `KVM_GET_VCPU_MMAP_SIZE`, not this type.
 #[repr(C)]
 pub struct kvm_run {
     pub request_interrupt_window: u8,
@@ -483,6 +571,9 @@ pub struct kvm_run {
     pub cr8: u64,
     pub apic_base: u64,
     pub exit: kvm_run_exit,
+    pub kvm_valid_regs: u64,
+    pub kvm_dirty_regs: u64,
+    pub s: kvm_sync_regs,
 }
 
 // The exit union can't be printed without knowing which arm is live.
@@ -515,5 +606,11 @@ mod tests {
         assert_eq!(size_of::<kvm_cpuid_entry2>(), 40);
         assert_eq!(std::mem::offset_of!(kvm_run, exit_reason), 8);
         assert_eq!(std::mem::offset_of!(kvm_run, exit), 32);
+        assert_eq!(std::mem::offset_of!(kvm_run, kvm_valid_regs), 288);
+        assert_eq!(std::mem::offset_of!(kvm_run, kvm_dirty_regs), 296);
+        assert_eq!(std::mem::offset_of!(kvm_run, s), 304);
+        assert_eq!(std::mem::offset_of!(kvm_run, s.sregs), 448);
+        assert_eq!(std::mem::offset_of!(kvm_run, s.events), 760);
+        assert_eq!(size_of::<kvm_signal_mask>(), 12);
     }
 }

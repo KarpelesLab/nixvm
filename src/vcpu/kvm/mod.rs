@@ -428,4 +428,33 @@ mod tests {
         );
         assert_eq!(v.pc(), base, "still on the self-loop, resumable");
     }
+
+    /// The timer stays armed across runs and is re-armed only after it fired:
+    /// a guest that keeps spinning is preempted again and again (the expiry's
+    /// signal is taken off each time, or every later run would end at once
+    /// without the timer being armed again — and then one would hang).
+    #[test]
+    fn time_quantum_preempts_again_and_again() {
+        let Some(backend) = backend_or_skip() else {
+            return;
+        };
+        let base = 0x1_0000u64;
+        let mut mem = GuestMemory::new(base, 64 * 1024);
+        mem.map(base, PAGE_SIZE, Prot::rwx()).unwrap();
+        mem.write_init(base, &[0xEB, 0xFE]).unwrap(); // jmp $ (spin forever)
+        let mut v = backend.new_vcpu(base, base + 0x8000).unwrap();
+        let mut w = backend.new_vcpu(base, base + 0x4000).unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..5 {
+            // Two vcpus taking turns on one thread: each switch starts a
+            // quantum for the one entering.
+            assert_eq!(v.run(&mut mem).unwrap(), Exit::Interrupted);
+            assert_eq!(w.run(&mut mem).unwrap(), Exit::Interrupted);
+        }
+        // Each of those ran (about) a quantum, not zero: a signal left pending
+        // would end the runs at once.
+        let quantum = crate::vcpu::preempt_quantum().unwrap();
+        assert!(start.elapsed() >= quantum * 5, "{:?}", start.elapsed());
+        assert_eq!(v.pc(), base);
+    }
 }

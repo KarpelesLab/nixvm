@@ -82,19 +82,34 @@ thread_local! {
     static THREAD_GDT: RefCell<ThreadGdts> = const { RefCell::new(ThreadGdts(Vec::new())) };
 }
 
+/// Tags for vcpus (see `KvmVcpu::id`): which one a thread's preemption timer
+/// is counting a quantum for.
+static NEXT_VCPU_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Per-thread wall-clock preemption for `KVM_RUN`.
 ///
 /// `KVM_RUN` only returns on a vmexit or a delivered signal, so a compute-bound
 /// guest (a JIT hot loop, a GC sweep) that never faults or syscalls would run
-/// its whole time slice on hardware. To bound that, each host thread arms a
-/// POSIX timer just before entering the guest; when it fires it raises a
-/// dedicated signal *at that very thread* (`SIGEV_THREAD_ID`), whose no-op
-/// handler — installed without `SA_RESTART` — makes `KVM_RUN` return `-EINTR`,
-/// which [`KvmVcpu::run_once`] already turns into [`Exit::Interrupted`].
+/// its whole time slice on hardware. To bound that, each host thread that runs
+/// vcpus has a one-shot POSIX timer raising a dedicated signal *at that very
+/// thread* (`SIGEV_THREAD_ID`).
 ///
-/// A `KvmVcpu` can migrate between the SMP worker threads, so the timer is a
-/// thread-local keyed to the thread that actually runs the guest, created lazily
-/// and re-armed around each `KVM_RUN`.
+/// The signal is blocked in the thread's own mask, and let in only inside
+/// `KVM_RUN`: each vcpu's `KVM_SET_SIGNAL_MASK` is the thread's mask without
+/// it. An expiry while the guest runs breaks `KVM_RUN` out with `-EINTR`, which
+/// [`KvmVcpu::run_once`] turns into [`Exit::Interrupted`]; one while the host
+/// handles an exit stays pending — it can never interrupt a host system call —
+/// and the next `KVM_RUN` returns `-EINTR` before entering the guest. Either
+/// way the pending signal is then taken off ([`preempt::interrupted`]) and the
+/// next run starts a fresh quantum.
+///
+/// So the timer isn't touched per exit: it is armed when a vcpu enters with no
+/// quantum counting for it (the first run on this thread, after a preemption,
+/// or when the thread switches to another vcpu), and otherwise keeps counting
+/// across that vcpu's runs and the host's handling of its exits, like a
+/// scheduler tick. A `KvmVcpu` can migrate between the SMP worker threads, so
+/// the timer and the quantum's owner are thread-locals of the thread that
+/// actually runs the guest.
 mod preempt {
     use super::sys;
     use std::cell::RefCell;
@@ -109,63 +124,78 @@ mod preempt {
     /// remapped `SIGRTMIN`.
     const PREEMPT_SIG: i32 = 40;
 
-    /// The signal handler: it does nothing. Its entire purpose is to be a
-    /// non-`SA_RESTART` handler so that its delivery interrupts the `KVM_RUN`
-    /// ioctl (returning `-EINTR`) rather than being ignored or restarting it.
+    /// The signal handler: it does nothing. The signal is blocked outside
+    /// `KVM_RUN` and taken off with `sigtimedwait`, so this only runs if a
+    /// thread failed to block it; a handler (unlike the default action, which
+    /// would end the process) makes that harmless.
     extern "C" fn on_preempt(_sig: i32) {}
 
     fn install_handler() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            // Our own no-op handler for a signal nothing else uses, with no
-            // SA_RESTART: the delivery must break KVM_RUN out with EINTR.
             // SAFETY: `on_preempt` does nothing, which is async-signal-safe,
             // and `PREEMPT_SIG` is this module's alone.
             let _ = unsafe { sys::set_signal_handler(PREEMPT_SIG, on_preempt) };
         });
     }
 
+    /// One host thread's preemption state.
+    struct Thread {
+        /// The one-shot timer, aimed at this thread. `None` if setting up
+        /// failed — then preemption silently degrades to the syscall-count cap.
+        timer: Option<sys::ThreadTimer>,
+        /// The signal mask a vcpu runs with on this thread: the thread's own,
+        /// with [`PREEMPT_SIG`] let in.
+        run_mask: u64,
+        /// The vcpu whose quantum the timer is counting (0: none).
+        armed_for: u64,
+    }
+
     thread_local! {
-        /// This thread's one-shot preemption timer, created on first use and
-        /// targeting this thread's tid, deleted when the thread ends. `None`
-        /// until created (or if creation failed — then preemption silently
-        /// degrades to the syscall-count cap).
-        static TIMER: RefCell<Option<sys::ThreadTimer>> = const { RefCell::new(None) };
+        static THREAD: RefCell<Option<Thread>> = const { RefCell::new(None) };
     }
 
-    /// Arm this thread's timer to fire once after `d`, creating it (and
-    /// installing the handler) on first use. The timer notifies via
-    /// `SIGEV_THREAD_ID` at *this* thread, so the signal always lands on
-    /// whoever is inside `KVM_RUN`. Call immediately before `KVM_RUN`.
-    pub fn arm(d: Duration) {
-        install_handler();
-        TIMER.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if slot.is_none() {
-                // A per-thread CLOCK_MONOTONIC timer bound to this thread.
-                *slot = sys::ThreadTimer::new(PREEMPT_SIG, sys::gettid()).ok();
+    /// Before vcpu `id` enters `KVM_RUN` on this thread: the signal mask it
+    /// must run with (`None`: no preemption here). Arms the timer for a fresh
+    /// `quantum` unless it is already counting one for `id`.
+    pub fn enter(id: u64, quantum: Duration) -> Option<u64> {
+        THREAD.with(|t| {
+            let mut t = t.borrow_mut();
+            let t = t.get_or_insert_with(|| {
+                install_handler();
+                // Blocked from here on: an expiry never lands in host code.
+                let old = sys::block_signal(PREEMPT_SIG);
+                let timer = old
+                    .as_ref()
+                    .ok()
+                    .and_then(|_| sys::ThreadTimer::new(PREEMPT_SIG, sys::gettid()).ok());
+                Thread {
+                    timer,
+                    run_mask: old.unwrap_or(0) & !sys::signal_bit(PREEMPT_SIG),
+                    armed_for: 0,
+                }
+            });
+            let timer = t.timer.as_ref()?;
+            if t.armed_for != id {
+                // One-shot relative arming; a sub-nanosecond quantum still asks
+                // for at least one nanosecond (a zero expiry would disarm).
+                timer.set(Some(quantum)).ok()?;
+                t.armed_for = id;
             }
-            // One-shot relative arming; a sub-nanosecond quantum still asks
-            // for at least one nanosecond (a zero expiry would disarm).
-            if let Some(timer) = slot.as_ref() {
-                let _ = timer.set(Some(d));
-            }
-        });
+            Some(t.run_mask)
+        })
     }
 
-    /// Disarm this thread's timer (zero `it_value`). Call immediately after
-    /// `KVM_RUN` so a late expiry doesn't fire into the next, unrelated slice.
-    ///
-    /// v1 accepts two benign races: the signal landing between `arm` and
-    /// `KVM_RUN` (the run returns EINTR at once — a harmlessly short slice), and
-    /// landing after `KVM_RUN` returns but before `disarm` (the no-op handler
-    /// runs, doing nothing). The fully race-free upgrade is
-    /// `KVM_SET_SIGNAL_MASK` — unblock the signal only for the duration of
-    /// `KVM_RUN` — which we deliberately skip for v1.
-    pub fn disarm() {
-        TIMER.with(|slot| {
-            if let Some(timer) = slot.borrow().as_ref() {
-                let _ = timer.set(None);
+    /// `KVM_RUN` came back interrupted: if it was the timer, take its signal
+    /// off (it stays pending otherwise, the thread blocking it) and let the
+    /// next run start a fresh quantum.
+    pub fn interrupted() {
+        THREAD.with(|t| {
+            if let Some(t) = t.borrow_mut().as_mut()
+                && t.timer.is_some()
+                && sys::take_pending(PREEMPT_SIG)
+            {
+                t.armed_for = 0;
             }
         });
     }
@@ -238,12 +268,17 @@ pub struct KvmVcpu {
     /// Debug: an execute breakpoint (`NIXVM_EBP`); logs `r8`/`rdi` state each
     /// time the address is reached. `None` when unarmed.
     ebp: Option<u64>,
-    /// Wall-clock preemption quantum: a per-thread timer armed around each
-    /// `KVM_RUN` breaks the guest out with `Exit::Interrupted` after this long,
+    /// Wall-clock preemption quantum: a per-thread timer breaks the guest out
+    /// with `Exit::Interrupted` once this vcpu has had the thread this long,
     /// so a compute-bound guest that never exits still yields the CPU. `None`
     /// disables it. Cached from `NIXVM_QUANTUM_MS` (see [`preempt`] and
     /// [`crate::vcpu::preempt_quantum`]).
     quantum: Option<Duration>,
+    /// This vcpu, to the preemption timers (see `preempt::enter`).
+    id: u64,
+    /// The signal mask last given to this vcpu fd (`KVM_SET_SIGNAL_MASK`):
+    /// set again when the running thread wants another one.
+    run_mask: Option<u64>,
     /// The `CR3` this vcpu's `sregs` currently name, so a context switch (execve
     /// installs fresh page tables; a forked child runs a different address space)
     /// is picked up as a single `KVM_SET_SREGS` before the next run. `None` until
@@ -476,6 +511,8 @@ impl KvmVcpu {
             watchpoint,
             ebp,
             quantum: crate::vcpu::preempt_quantum(),
+            id: NEXT_VCPU_ID.fetch_add(1, Ordering::Relaxed),
+            run_mask: None,
             cur_cr3: None,
             // A reused vcpu's TLB still holds the previous task's translations,
             // and a page table freed by that task can come back at the same
@@ -817,20 +854,25 @@ impl KvmVcpu {
             self.sregs_dirty = false;
         }
 
-        // Arm this thread's preemption timer so a compute-bound guest that never
-        // exits is broken out after the quantum: the timer signal interrupts
-        // KVM_RUN (EINTR), which becomes Exit::Interrupted below. Disarmed right
-        // after so a late expiry can't fire into an unrelated later slice.
-        if let Some(q) = self.quantum {
-            preempt::arm(q);
+        // Make sure this thread's preemption timer counts a quantum for this
+        // vcpu, and that the vcpu runs with its signal let in, so a
+        // compute-bound guest that never exits is broken out (EINTR, which
+        // becomes Exit::Interrupted below).
+        if let Some(q) = self.quantum
+            && let Some(mask) = preempt::enter(self.id, q)
+            && self.run_mask != Some(mask)
+        {
+            let m = sys::kvm_signal_mask::new(mask);
+            // SAFETY: valid struct pointer; the fd is live.
+            let ret =
+                unsafe { sys::ioctl(&*self.fd, sys::KVM_SET_SIGNAL_MASK, std::ptr::from_ref(&m)) };
+            check(ret, "KVM_SET_SIGNAL_MASK")?;
+            self.run_mask = Some(mask);
         }
         self.entry_regs = self.regs;
         // SAFETY: `KVM_RUN` takes no argument; the fd is live and not run
         // concurrently (see the `Send` note).
         let ret = unsafe { sys::ioctl(&*self.fd, sys::KVM_RUN, 0) };
-        if self.quantum.is_some() {
-            preempt::disarm();
-        }
         let interrupted = match ret {
             // EINTR/EAGAIN: a host signal broke us out of the guest.
             Err(err) if !matches!(err.raw_os_error(), Some(4 | 11)) => {
@@ -839,6 +881,9 @@ impl KvmVcpu {
             Err(_) => true,
             Ok(_) => false,
         };
+        if interrupted && self.quantum.is_some() {
+            preempt::interrupted();
+        }
 
         // Refresh both caches so accessors (and `fork`) see the true state.
         // SAFETY: valid out-pointers; the fd is live.
