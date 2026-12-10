@@ -554,14 +554,14 @@ impl MountTable {
     /// filesystem keeps them there.
     pub fn page_id(&mut self, abs_path: &str) -> Option<u64> {
         let (mut fs, rel) = self.resolve(abs_path)?;
-        fs.page_id(&rel)
+        fs.page_id(rel)
     }
 
     /// `abs_path`'s contents, if its filesystem says they never change
     /// ([`MountFs::page_source`]).
     pub fn page_source(&mut self, abs_path: &str) -> Option<Arc<dyn super::PageSource>> {
         let (mut fs, rel) = self.resolve(abs_path)?;
-        fs.page_source(&rel)
+        fs.page_source(rel)
     }
 
     /// Charge every filesystem's growth on the host's disk to `quota`, now and for
@@ -647,7 +647,7 @@ impl MountTable {
     /// [`MountFs::data_dev`]).
     pub fn data_dev(&mut self, abs_path: &str) -> Option<u64> {
         let (mut fs, rel) = self.resolve(abs_path)?;
-        fs.data_dev(&rel)
+        fs.data_dev(rel)
     }
 
     /// Mount `fs` at `point` on the guest's behalf (`mount(2)`); it stacks
@@ -1268,7 +1268,7 @@ impl MountTable {
 
     pub fn read_at(&mut self, abs_path: &str, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         let (mut fs, rel) = self.resolve(abs_path).ok_or_else(enoent)?;
-        fs.read_at(&rel, off, buf)
+        fs.read_at(rel, off, buf)
     }
 
     /// List the contents of the directory at `abs_path`.
@@ -1282,20 +1282,20 @@ impl MountTable {
     /// modeled at this layer.
     pub fn readdir(&mut self, abs_path: &str) -> io::Result<Vec<DirEntry>> {
         let (mut fs, rel) = self.resolve(abs_path).ok_or_else(enoent)?;
-        fs.readdir(&rel)
+        fs.readdir(rel)
     }
 
     /// Give the file at `abs_path` its memory or disk for a range now (see
     /// [`MountFs::allocate`]).
     pub fn allocate(&mut self, abs_path: &str, off: u64, len: u64) -> io::Result<()> {
         let (mut fs, rel) = self.resolve_for_write(abs_path)?;
-        fs.allocate(&rel, off, len)
+        fs.allocate(rel, off, len)
     }
 
     /// Punch a hole in the file at `abs_path` (see [`MountFs::punch_hole`]).
     pub fn punch_hole(&mut self, abs_path: &str, off: u64, len: u64) -> io::Result<()> {
         let (mut fs, rel) = self.resolve_for_write(abs_path)?;
-        fs.punch_hole(&rel, off, len)
+        fs.punch_hole(rel, off, len)
     }
 
     /// `lseek`'s `SEEK_DATA`/`SEEK_HOLE` on the regular file at `abs_path`
@@ -1308,7 +1308,7 @@ impl MountTable {
         hole: bool,
     ) -> io::Result<u64> {
         let (mut fs, rel) = self.resolve(abs_path).ok_or_else(enoent)?;
-        fs.seek_data(&rel, off, size, hole)
+        fs.seek_data(rel, off, size, hole)
     }
 
     /// Whether the file at `abs_path` (which may not exist yet) may be opened
@@ -1319,44 +1319,44 @@ impl MountTable {
         let Some((mut fs, rel)) = self.resolve(abs_path) else {
             return Ok(());
         };
-        fs.check_write(&rel)
+        fs.check_write(rel)
     }
 
     pub fn write_at(&mut self, abs_path: &str, off: u64, buf: &[u8]) -> io::Result<usize> {
         let (mut fs, rel) = self.resolve_for_write(abs_path)?;
-        fs.write_at(&rel, off, buf)
+        fs.write_at(rel, off, buf)
     }
 
     pub fn create(&mut self, abs_path: &str, mode: u32) -> io::Result<()> {
         let (mut fs, rel) = self.resolve_for_create(abs_path)?;
-        fs.create(&rel, mode)
+        fs.create(rel, mode)
     }
 
     pub fn mkdir(&mut self, abs_path: &str, mode: u32) -> io::Result<()> {
         let (mut fs, rel) = self.resolve_for_create(abs_path)?;
-        fs.mkdir(&rel, mode)
+        fs.mkdir(rel, mode)
     }
 
     pub fn mknod(&mut self, abs_path: &str, mode: u32) -> io::Result<()> {
         let (mut fs, rel) = self.resolve_for_create(abs_path)?;
-        fs.mknod(&rel, mode)
+        fs.mknod(rel, mode)
     }
 
     pub fn unlink(&mut self, abs_path: &str) -> io::Result<()> {
         self.forget_resolved();
         let (mut fs, rel) = self.resolve_for_write(abs_path)?;
-        fs.unlink(&rel)
+        fs.unlink(rel)
     }
 
     pub fn rmdir(&mut self, abs_path: &str) -> io::Result<()> {
         self.forget_resolved();
         let (mut fs, rel) = self.resolve_for_write(abs_path)?;
-        fs.rmdir(&rel)
+        fs.rmdir(rel)
     }
 
     pub fn truncate(&mut self, abs_path: &str, len: u64) -> io::Result<()> {
         let (mut fs, rel) = self.resolve_for_write(abs_path)?;
-        fs.truncate(&rel, len)
+        fs.truncate(rel, len)
     }
 
     pub fn set_times(
@@ -1366,7 +1366,7 @@ impl MountTable {
         mtime: super::SetTime,
     ) -> io::Result<()> {
         let (mut fs, rel) = self.resolve_for_write(abs_path)?;
-        fs.set_times(&rel, atime, mtime)
+        fs.set_times(rel, atime, mtime)
     }
 
     pub fn set_owner(
@@ -1376,24 +1376,24 @@ impl MountTable {
         gid: Option<u32>,
     ) -> io::Result<()> {
         let (mut fs, rel) = self.resolve_for_write(abs_path)?;
-        fs.set_owner(&rel, uid, gid)
+        fs.set_owner(rel, uid, gid)
     }
 
     pub fn set_mode(&mut self, abs_path: &str, mode: u32) -> io::Result<()> {
         let (mut fs, rel) = self.resolve_for_write(abs_path)?;
-        fs.set_mode(&rel, mode)
+        fs.set_mode(rel, mode)
     }
 
     pub fn readlink(&mut self, abs_path: &str) -> io::Result<String> {
         let (mut fs, rel) = self.resolve(abs_path).ok_or_else(enoent)?;
-        fs.readlink(&rel)
+        fs.readlink(rel)
     }
 
     /// Create a symlink at `abs_link` pointing at `target` (stored verbatim).
     pub fn symlink(&mut self, target: &str, abs_link: &str) -> io::Result<()> {
         self.forget_resolved();
         let (mut fs, rel) = self.resolve_for_create(abs_link)?;
-        fs.symlink(target, &rel)
+        fs.symlink(target, rel)
     }
 
     /// The mount point whose backend serves `abs_path` (after resolving the
@@ -1410,25 +1410,25 @@ impl MountTable {
     /// component is not followed — the kernel decides follow vs. no-follow.
     pub fn getxattr(&mut self, abs_path: &str, name: &str) -> io::Result<Vec<u8>> {
         let (mut fs, rel) = self.resolve(abs_path).ok_or_else(enoent)?;
-        fs.getxattr(&rel, name)
+        fs.getxattr(rel, name)
     }
 
     /// Set extended attribute `name` on the node at `abs_path`.
     pub fn setxattr(&mut self, abs_path: &str, name: &str, value: &[u8]) -> io::Result<()> {
         let (mut fs, rel) = self.resolve_for_write(abs_path)?;
-        fs.setxattr(&rel, name, value)
+        fs.setxattr(rel, name, value)
     }
 
     /// Every extended-attribute name on the node at `abs_path`.
     pub fn listxattr(&mut self, abs_path: &str) -> io::Result<Vec<String>> {
         let (mut fs, rel) = self.resolve(abs_path).ok_or_else(enoent)?;
-        fs.listxattr(&rel)
+        fs.listxattr(rel)
     }
 
     /// Remove extended attribute `name` from the node at `abs_path`.
     pub fn removexattr(&mut self, abs_path: &str, name: &str) -> io::Result<()> {
         let (mut fs, rel) = self.resolve_for_write(abs_path)?;
-        fs.removexattr(&rel, name)
+        fs.removexattr(rel, name)
     }
 
     /// Rename within a single backend. Cross-mount renames return `EXDEV`.
