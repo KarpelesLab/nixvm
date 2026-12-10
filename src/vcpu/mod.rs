@@ -576,19 +576,19 @@ pub(crate) mod softfloat;
 
 /// Whether rsemu's cores ([`rsemu`]) run the guest instead of nixvm's own
 /// interpreter or a hardware backend: `NIXVM_INTERP=rsemu` asks for them for
-/// any aarch64 guest, and a guest that starts with a 32-bit ARM program
+/// any guest (aarch64 or x86-64), and an aarch64 guest that starts with a 32-bit ARM program
 /// (`aarch32`) gets them unasked, rsemu's A-profile core being the only one
 /// that runs AArch32 code — unless `NIXVM_INTERP=nixvm` names nixvm's own
 /// interpreter explicitly (which then refuses the program). Always `false`
 /// in a build without the `rsemu` feature.
 fn rsemu_wanted(guest: Arch, aarch32: bool) -> bool {
-    if !cfg!(feature = "rsemu") || guest != Arch::Aarch64 {
+    if !cfg!(feature = "rsemu") {
         return false;
     }
     match crate::env::var("NIXVM_INTERP").as_deref() {
         Some("rsemu") => true,
         Some("nixvm") => false,
-        _ => aarch32,
+        _ => aarch32 && guest == Arch::Aarch64,
     }
 }
 
@@ -656,7 +656,7 @@ pub fn select_for(guest: Arch, aarch32: bool) -> Result<Box<dyn Backend>, VcpuEr
 /// run on [`interp_x86::X86Backend`], aarch64 guests on
 /// [`interp::InterpBackend`] (whose `new` refuses any other architecture) —
 /// or, with `NIXVM_INTERP=rsemu` in a build with the `rsemu` feature, on
-/// rsemu's AArch64 core (`rsemu::RsemuBackend`).
+/// rsemu's AArch64 or x86 core (`rsemu::RsemuBackend`).
 pub fn interpreter(guest: Arch) -> Result<Box<dyn Backend>, VcpuError> {
     interpreter_for(guest, false)
 }

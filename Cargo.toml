@@ -110,8 +110,9 @@ apkg = ["dep:apkg", "fetch"]
 # programs of such a task. A guest whose PID 1 is a 32-bit ARM program (or
 # whose image is a linux/arm one) is started on it automatically: without this
 # feature nixvm can't run 32-bit ARM programs at all. The release binaries
-# have it. Pure Rust, no dependencies of its own; builds for wasm32 and the
-# fullrust target.
+# have it. Its x86 core runs x86-64 guests (and their i386 programs) with
+# `NIXVM_INTERP=rsemu`. Pure Rust, no dependencies of its own; builds for
+# wasm32 and the fullrust target.
 rsemu = ["dep:rsemu"]
 
 [dependencies]
@@ -146,13 +147,14 @@ compcol = { version = "0.7.9", optional = true, default-features = false, featur
     "gzip",
 ] }
 # rsemu (the pure-Rust emulator) as a CPU, gated behind `rsemu`: only its
-# AArch64 core and its A-profile (32-bit ARM) core with VFP, driven through
-# their level-3 `ExitingCore` seam (0.0.33 gave the A-profile core one), each
-# walking nixvm's page tables (src/vcpu/rsemu).
+# AArch64 core, its A-profile (32-bit ARM) core with VFP and its x86 core,
+# driven through their level-3 `ExitingCore` seam (0.0.33 gave the A-profile
+# core one), each walking nixvm's page tables (src/vcpu/rsemu).
 rsemu = { version = "0.0.33", optional = true, default-features = false, features = [
     "std",
     "cpu-arm-a64",
     "cpu-arm-aprofile-vfp",
+    "cpu-x86",
 ] }
 
 # Userspace TCP/IP (virtual TCP engine + client), gated behind `tunnel`. On
@@ -221,3 +223,10 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 
+
+# rsemu's cores are the CPU of a guest on the `rsemu` backend: unoptimized,
+# a debug build's guest runs some hundred times slower than the interpreter's
+# and the conformance programs run out of time. Built once, so the cost is
+# small.
+[profile.dev.package.rsemu]
+opt-level = 3

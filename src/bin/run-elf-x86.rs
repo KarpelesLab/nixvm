@@ -68,6 +68,7 @@ fn main() {
     // `vcpu::select` prefers KVM on a Linux/x86-64 host (falling back to the
     // dedicated x86-64 software interpreter; NIXVM_INTERP=1 forces the latter).
     let backend = nixvm::vcpu::select(Arch::X86_64).unwrap();
+    eprintln!("run-elf-x86: backend {}", backend.name());
     let vcpu = backend.new_vcpu(img.entry, img.stack_pointer).unwrap();
 
     let mut mounts = MountTable::new();

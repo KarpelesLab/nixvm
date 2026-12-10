@@ -14,8 +14,12 @@
 //! vcpus (`exclusive`). Without the feature, `set_aarch32(true)` is refused
 //! as on every other backend.
 //!
+//! And it runs x86-64 guests, their i386 programs included, on rsemu's x86
+//! core (`x86`): long mode at CPL 3 over the process's own x86-64 page
+//! tables, through the same bridge.
+//!
 //! Selected with `NIXVM_INTERP=rsemu` (in a build with the `rsemu` feature);
-//! never picked automatically.
+//! never picked automatically for an x86-64 or aarch64 program.
 //!
 //! # Memory
 //!
@@ -59,6 +63,7 @@
 mod aarch32;
 mod bridge;
 mod exclusive;
+mod x86;
 
 /// Return what the AArch32 core answers, when the vcpu is in AArch32 state
 /// (`set_aarch32`).
@@ -152,17 +157,13 @@ pub struct RsemuBackend {
 }
 
 impl RsemuBackend {
-    /// A backend for `guest`: aarch64 only, for now.
+    /// A backend for `guest`: aarch64 (rsemu's AArch64 core, and its
+    /// A-profile core for 32-bit ARM programs) or x86-64 (its x86 core, in
+    /// 64-bit and compatibility mode).
     ///
     /// # Errors
-    /// [`VcpuError::Unsupported`] for any other guest architecture.
+    /// Never, today: every [`Arch`] nixvm knows has a core.
     pub fn new(guest: Arch) -> Result<Self, VcpuError> {
-        if guest != Arch::Aarch64 {
-            return Err(VcpuError::Unsupported {
-                host: "rsemu",
-                guest,
-            });
-        }
         Ok(Self {
             guest,
             ex: exclusive::Exclusives::new(),
@@ -180,6 +181,9 @@ impl Backend for RsemuBackend {
     }
 
     fn new_vcpu(&self, entry: u64, stack: u64) -> Result<Box<dyn Vcpu>, VcpuError> {
+        if self.guest == Arch::X86_64 {
+            return Ok(Box::new(x86::X86Vcpu::new(entry, stack)));
+        }
         let vcpu = RsemuVcpu::new(entry, stack);
         Ok(Box::new(RsemuVcpu {
             ex: Arc::clone(&self.ex),
@@ -188,7 +192,10 @@ impl Backend for RsemuBackend {
     }
 
     fn cpu_features(&self) -> CpuFeatures {
-        features()
+        match self.guest {
+            Arch::Aarch64 => features(),
+            Arch::X86_64 => x86::features(),
+        }
     }
 }
 
