@@ -43,6 +43,14 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! # The host's own `/pkg/main`
+//!
+//! On a host running the apkg daemon (its FUSE mount at `/pkg/main`), a
+//! guest of the host's architecture gets that mount, read-only, instead:
+//! [`open_with`] then opens no index at all (see [`host`] and
+//! [`OpenOptions::host_pkg`]; `NIXVM_HOST_PKG=0` turns it off). The root
+//! snapshot is keyed on the package versions the host's links name.
+//!
 //! `makeroot.sh` names x86-64 packages (`linux.amd64`) throughout; for an
 //! arm64 root the guest runs the x86-64 package's script with `amd64`
 //! replaced by `arm64` (the arm64 package's own is an older bash script).
@@ -53,7 +61,12 @@ use std::time::Duration;
 
 pub use ::apkg;
 
+#[cfg(any(unix, nixvm_linux))]
+pub mod host;
 pub(crate) mod snapshot;
+
+#[cfg(any(unix, nixvm_linux))]
+pub use host::HostPkg;
 
 use crate::Arch;
 use crate::fs::{ApkgFs, MountFs, Overlay, TmpFs};
@@ -175,6 +188,12 @@ pub struct OpenOptions {
     pub prefix: String,
     /// The guest architecture: which platform's packages (and index).
     pub arch: Arch,
+    /// Whether to use the host's own `/pkg/main` (an apkg daemon's mount)
+    /// rather than the index, for a guest of the host's architecture with
+    /// the default channel and repository ([`host`]). By default,
+    /// `NIXVM_HOST_PKG`'s ([`HostPkg::from_env`]).
+    #[cfg(any(unix, nixvm_linux))]
+    pub host_pkg: HostPkg,
 }
 
 impl Default for OpenOptions {
@@ -185,15 +204,32 @@ impl Default for OpenOptions {
             offline: false,
             prefix: apkg::DEFAULT_PREFIX.to_string(),
             arch: Arch::X86_64,
+            #[cfg(any(unix, nixvm_linux))]
+            host_pkg: HostPkg::from_env(),
         }
     }
 }
 
-/// The AzusaOS package database, opened. Cheap to clone.
+/// The AzusaOS packages, opened: the package database, or the host's own
+/// `/pkg/main` ([`host`]). Cheap to clone.
 #[derive(Debug, Clone)]
 pub struct Azusa {
-    db: apkg::Db,
+    pkgs: Pkgs,
     arch: Arch,
+    /// The package cache: where the root snapshot is kept.
+    cache: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+enum Pkgs {
+    Db(apkg::Db),
+    /// The host's `/pkg/main` at `dir`; `key` is the root snapshot's
+    /// (what the host's links name, read when it was opened).
+    #[cfg_attr(not(any(unix, nixvm_linux)), allow(dead_code))]
+    Host {
+        dir: PathBuf,
+        key: String,
+    },
 }
 
 /// [`open_with`] with the default options.
@@ -211,6 +247,10 @@ pub fn open(cache_dir: &Path) -> Result<Azusa, apkg::Error> {
 /// # Errors
 /// No local index and it can't be downloaded or doesn't verify.
 pub fn open_with(cache_dir: &Path, opts: &OpenOptions) -> Result<Azusa, apkg::Error> {
+    #[cfg(any(unix, nixvm_linux))]
+    if let Some(az) = try_host(cache_dir, opts)? {
+        return Ok(az);
+    }
     let mut cfg = apkg::Config::new(DATABASE, cache_dir);
     cfg.archos = apkg::ArchOs::parse(platform(opts.arch)).expect("a valid platform");
     cfg.channel.clone_from(&opts.channel);
@@ -244,9 +284,61 @@ pub fn open_with(cache_dir: &Path, opts: &OpenOptions) -> Result<Azusa, apkg::Er
         }
     }
     Ok(Azusa {
-        db,
+        pkgs: Pkgs::Db(db),
         arch: opts.arch,
+        cache: cache_dir.to_path_buf(),
     })
+}
+
+/// [`open_with`]'s use of the host's `/pkg/main`: the packages there if
+/// `opts` asks for them and they're usable, `None` for the index. A mount
+/// that is there but doesn't answer (its daemon died or is wedged) or lacks
+/// what the root needs is the index's to serve, with a note under
+/// `NIXVM_TIMING` or `NIXVM_HOST_PKG_DEBUG` — or an error with
+/// [`HostPkg::On`].
+#[cfg(any(unix, nixvm_linux))]
+fn try_host(cache_dir: &Path, opts: &OpenOptions) -> Result<Option<Azusa>, apkg::Error> {
+    try_host_with(cache_dir, opts, host::detect)
+}
+
+/// [`try_host`], the host's mount found by `detect`.
+#[cfg(any(unix, nixvm_linux))]
+fn try_host_with(
+    cache_dir: &Path,
+    opts: &OpenOptions,
+    detect: impl FnOnce(Arch) -> Option<PathBuf>,
+) -> Result<Option<Azusa>, apkg::Error> {
+    if opts.host_pkg == HostPkg::Off || Arch::host_native() != Some(opts.arch) {
+        return Ok(None);
+    }
+    let required = opts.host_pkg == HostPkg::On;
+    let refuse = |why: String| -> Result<Option<Azusa>, apkg::Error> {
+        if required {
+            return Err(apkg::Error::Io(std::io::Error::other(format!(
+                "NIXVM_HOST_PKG=1: {why}"
+            ))));
+        }
+        if crate::timing::enabled() || crate::env::var("NIXVM_HOST_PKG_DEBUG").is_some() {
+            eprintln!("nixvm: not using the host's {}: {why}", host::HOST_PKG_MAIN);
+        }
+        Ok(None)
+    };
+    if opts.channel != apkg::DEFAULT_CHANNEL || opts.prefix != apkg::DEFAULT_PREFIX {
+        return refuse("another channel or repository than the host's".into());
+    }
+    let phase = Phase::start("host pkg detect");
+    let dir = detect(opts.arch);
+    phase.end();
+    let Some(dir) = dir else {
+        if required {
+            return refuse(format!("no apkg mount at {}", host::HOST_PKG_MAIN));
+        }
+        return Ok(None);
+    };
+    match Azusa::host_at(&dir, cache_dir, opts.arch) {
+        Ok(az) => Ok(Some(az)),
+        Err(e) => refuse(format!("{}: {e}", dir.display())),
+    }
 }
 
 impl Azusa {
@@ -259,7 +351,72 @@ impl Azusa {
     /// A handle on an already opened database of `arch`'s packages.
     #[must_use]
     pub fn from_db_for(db: apkg::Db, arch: Arch) -> Self {
-        Self { db, arch }
+        let cache = db.config().path.clone();
+        Self {
+            pkgs: Pkgs::Db(db),
+            arch,
+            cache,
+        }
+    }
+
+    /// The packages of `dir`, an apkg daemon's mount on the host (the host's
+    /// `/pkg/main`, see [`host::detect`]), for a guest of `arch`, the root
+    /// snapshot kept in `cache_dir`.
+    ///
+    /// The mount is probed first: a `stat` of its `ld.so.cache` must answer
+    /// within [`host::PROBE_TIMEOUT`] (a dead daemon's mount fails it,
+    /// `ENOTCONN`; a wedged one's never answers). Then the names the root is
+    /// made of must resolve (they key its snapshot), and its busybox and
+    /// `makeroot.sh` be there, within the same time.
+    ///
+    /// # Errors
+    /// The mount doesn't answer in time, fails, or lacks one of those.
+    #[cfg(any(unix, nixvm_linux))]
+    pub fn host_at(dir: &Path, cache_dir: &Path, arch: Arch) -> std::io::Result<Self> {
+        let phase = Phase::start("host pkg probe");
+        let ldso = dir.join("ld.so.cache");
+        host::within(host::PROBE_TIMEOUT, move || {
+            std::fs::metadata(&ldso)
+                .map(drop)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", ldso.display())))
+        })?;
+        phase.end();
+        let _phase = Phase::start("host pkg resolve");
+        let probe_dir = dir.to_path_buf();
+        let key = host::within(host::PROBE_TIMEOUT, move || {
+            let key = snapshot::key_with(arch, |n| host::full_name(&probe_dir, n))?;
+            for need in [busybox(arch).as_str(), MAKEROOT, MAKEROOT_AMD64] {
+                let rel = need.strip_prefix(PKG_MAIN).unwrap_or(need);
+                let rel = rel.trim_start_matches('/');
+                std::fs::metadata(probe_dir.join(rel))
+                    .map_err(|e| std::io::Error::new(e.kind(), format!("{need}: {e}")))?;
+            }
+            Ok(key)
+        })?;
+        Ok(Self {
+            pkgs: Pkgs::Host {
+                dir: dir.to_path_buf(),
+                key,
+            },
+            arch,
+            cache: cache_dir.to_path_buf(),
+        })
+    }
+
+    /// The host directory serving `/pkg/main`, if these are the host's own
+    /// packages ([`Azusa::host_at`]) rather than the database's.
+    #[must_use]
+    pub fn host_dir(&self) -> Option<&Path> {
+        match &self.pkgs {
+            Pkgs::Host { dir, .. } => Some(dir),
+            Pkgs::Db(_) => None,
+        }
+    }
+
+    /// The package cache (where the root snapshot is kept).
+    #[must_use]
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache
     }
 
     /// The guest architecture the packages are for.
@@ -275,16 +432,35 @@ impl Azusa {
         pid1_for(self.arch, command)
     }
 
-    /// The database.
+    /// The database; `None` for the host's own packages
+    /// ([`Azusa::host_at`]).
     #[must_use]
-    pub fn db(&self) -> &apkg::Db {
-        &self.db
+    pub fn db(&self) -> Option<&apkg::Db> {
+        match &self.pkgs {
+            Pkgs::Db(db) => Some(db),
+            Pkgs::Host { .. } => None,
+        }
     }
 
-    /// `/pkg/main`: the package tree as a filesystem.
+    /// The root snapshot's key, if worked out already (the host's).
+    pub(crate) fn known_key(&self) -> Option<&str> {
+        match &self.pkgs {
+            Pkgs::Host { key, .. } => Some(key),
+            Pkgs::Db(_) => None,
+        }
+    }
+
+    /// `/pkg/main`: the package tree as a filesystem — the database's
+    /// ([`ApkgFs`]), or the host's mount, read-only.
     #[must_use]
-    pub fn pkg_fs(&self) -> ApkgFs {
-        ApkgFs::new(self.db.clone())
+    pub fn pkg_fs(&self) -> Box<dyn MountFs> {
+        match &self.pkgs {
+            Pkgs::Db(db) => Box::new(ApkgFs::new(db.clone())),
+            #[cfg(any(unix, nixvm_linux))]
+            Pkgs::Host { dir, .. } => Box::new(host::mount(dir)),
+            #[cfg(not(any(unix, nixvm_linux)))]
+            Pkgs::Host { .. } => unreachable!("no host packages off unix"),
+        }
     }
 
     /// `builder` set up to run `command` (a shell, `/bin/sh`, if empty) in
@@ -307,7 +483,7 @@ impl Azusa {
         Ok(builder
             .arch(self.arch)
             .mount("/", move || make_root())
-            .mount(PKG_MAIN, move || Box::new(az.pkg_fs()) as Box<dyn MountFs>)
+            .mount(PKG_MAIN, move || az.pkg_fs())
             .command(self.pid1(command)))
     }
 
@@ -510,6 +686,51 @@ mod tests {
                 "{dir}"
             );
         }
+    }
+
+    /// A host mount that's there but unusable — a dead daemon's (every
+    /// access fails), or one without the root's packages — is left for the
+    /// index, unless `NIXVM_HOST_PKG=1` asked for it.
+    #[cfg(any(unix, nixvm_linux))]
+    #[test]
+    fn an_unusable_host_mount_falls_back_to_the_index() {
+        let Some(arch) = Arch::host_native() else {
+            return;
+        };
+        let empty = std::env::temp_dir().join(format!("nixvm-deadpkg-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let cache = std::env::temp_dir();
+        for (dir, why) in [
+            (empty.clone(), "no packages"),
+            (empty.join("gone"), "not there"),
+        ] {
+            let mut opts = OpenOptions {
+                arch,
+                host_pkg: HostPkg::Auto,
+                ..OpenOptions::default()
+            };
+            let got = try_host_with(&cache, &opts, |_| Some(dir.clone())).unwrap();
+            assert!(got.is_none(), "{why}: falls back");
+            opts.host_pkg = HostPkg::On;
+            let err = try_host_with(&cache, &opts, |_| Some(dir.clone())).unwrap_err();
+            assert!(err.to_string().contains("NIXVM_HOST_PKG=1"), "{why}: {err}");
+            opts.host_pkg = HostPkg::Off;
+            let off = try_host_with(&cache, &opts, |_| panic!("not even looked for"));
+            assert!(off.unwrap().is_none());
+        }
+        // Another channel than the host's is the index's too.
+        let opts = OpenOptions {
+            arch,
+            host_pkg: HostPkg::Auto,
+            channel: "no-such-channel".into(),
+            ..OpenOptions::default()
+        };
+        assert!(
+            try_host_with(&cache, &opts, |_| panic!("not looked for"))
+                .unwrap()
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     #[test]

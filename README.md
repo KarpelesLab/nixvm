@@ -173,8 +173,9 @@ Useful environment variables (both harnesses):
 - `NIXVM_TRACE=1` — log every dispatched syscall (`pid`, `pc`, name, raw
   number, args) to stderr.
 - `NIXVM_TIMING=1` — print where a run's time went to stderr: the package
-  index open, root and mounts, VM setup, guest run and teardown, and
-  `/pkg/main` lookup and read counters.
+  index open (or, with the host's own `/pkg/main`, its probe and the
+  resolution of the root's packages), root and mounts, VM setup, guest run
+  and teardown, and `/pkg/main` lookup and read counters.
 - `NIXVM_SYSCALL_STATS=1` — at exit, print each syscall's count and host
   time, page faults by kind (file, anonymous, copy-on-write) and file blocks
   read in, sorted by time. Costs one atomic load per hook when off.
@@ -274,6 +275,31 @@ interpreter on an x86-64 host). Its root is made by the x86-64 package's
 `azusa.symlinks.core` still carries an older script written for bash.
 (`OpenOptions::arch` does the same from Rust.) AzusaOS has no 32-bit ARM
 packages, so `--azusa` refuses `--arch armv7`/`armv6`.
+
+### The host's own `/pkg/main`
+
+On a host that runs the apkg daemon itself (an AzusaOS host, or any Linux
+host with the daemon: `/pkg/main` is its `fuse.apkg` mount), `--azusa` and
+the one-shot tools use that mount instead: the guest gets it, read-only, at
+its `/pkg/main`, and nixvm opens no package index at all — the packages are
+already verified, unpacked and in the host's page cache. The guest sees the
+same thing (the packages, read-only, nothing else of the host's): the mount
+is walked one path component at a time, so no symlink in it reaches past it.
+Files inside a package's directory (named by its full version) never change,
+so their pages are kept across the guest's processes as `apkg`'s are.
+
+It's used when the guest is the host's architecture (no `--arch`, or the
+host's), the channel is the default, and the mount answers: a `stat` of its
+`ld.so.cache` must come back within half a second (a dead daemon's mount
+fails with `ENOTCONN`, a wedged one hangs), and the packages the root is
+made of must resolve. Otherwise nixvm serves the packages itself, as above
+(`NIXVM_TIMING=1` or `NIXVM_HOST_PKG_DEBUG=1` say why). `--no-host-pkg` or
+`NIXVM_HOST_PKG=0` never uses it; `NIXVM_HOST_PKG=1` makes a host mount that
+can't be used an error. The initialized root's snapshot is keyed on the
+versions the host's links name, kept as `roots/<platform>.host.root` (a
+`<platform>.root` of the same versions is used if there's one), so the
+host upgrading one of those packages makes it again. A daemon that dies
+mid-run makes the guest's next package reads fail (`EIO`/`ENOTCONN`).
 
 From Rust, `azusa::open` opens the database and `Azusa::sandbox` sets a
 `SandboxBuilder` up (`Vm::boot_azusa` for an interactive guest):

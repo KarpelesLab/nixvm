@@ -119,7 +119,7 @@ fn pkg_main_resolves_real_packages() {
     );
 
     // A partial name traversed as a directory reaches the contents.
-    let script = read(&mut fs, "azusa.symlinks.core/azusa/makeroot.sh");
+    let script = read(&mut *fs, "azusa.symlinks.core/azusa/makeroot.sh");
     assert!(script.starts_with("#!/bin/sh"), "{script}");
     assert!(script.contains("azusa.baselayout.core"));
 

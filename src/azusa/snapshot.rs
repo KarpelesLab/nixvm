@@ -263,16 +263,26 @@ impl<'a> Reader<'a> {
 /// full names of [`PACKAGES`] (and, for arm64, of the x86-64 script it's
 /// made with).
 fn key(az: &Azusa) -> std::io::Result<String> {
+    if let Some(k) = az.known_key() {
+        return Ok(k.to_string());
+    }
     let mut pkgs = az.pkg_fs();
-    let platform = super::platform(az.arch());
+    key_with(az.arch(), |n| pkgs.readlink(n))
+}
+
+/// [`key`] for `arch`'s packages, each name's full one by `full_name`.
+pub(crate) fn key_with(
+    arch: crate::Arch,
+    mut full_name: impl FnMut(&str) -> std::io::Result<String>,
+) -> std::io::Result<String> {
+    let platform = super::platform(arch);
     let mut names: Vec<String> = PACKAGES.iter().map(|p| format!("{p}.{platform}")).collect();
-    if az.arch() != crate::Arch::X86_64 {
+    if arch != crate::Arch::X86_64 {
         names.push(format!("azusa.symlinks.core.{}", super::PLATFORM));
     }
     let mut key = format!("{platform}\n");
     for n in names {
-        let full = pkgs
-            .readlink(&n)
+        let full = full_name(&n)
             .map_err(|e| std::io::Error::new(e.kind(), format!("{PKG_MAIN}/{n}: {e}")))?;
         key.push_str(&full);
         key.push('\n');
@@ -280,12 +290,26 @@ fn key(az: &Azusa) -> std::io::Result<String> {
     Ok(key)
 }
 
+/// Where the root of `az`'s packages is kept: `roots/<platform>.root` in the
+/// package cache, `<platform>.host.root` for the host's packages (so that
+/// runs of both, with different versions, don't keep making each other's
+/// again).
 fn cache_file(az: &Azusa) -> PathBuf {
-    az.db()
-        .config()
-        .path
+    let platform = super::platform(az.arch());
+    let host = if az.host_dir().is_some() { ".host" } else { "" };
+    az.cache_dir()
         .join("roots")
-        .join(format!("{}.root", super::platform(az.arch())))
+        .join(format!("{platform}{host}.root"))
+}
+
+/// The other file a root of the same packages may be kept in already: the
+/// index's, for the host's packages (same versions, same key, same root).
+fn other_cache_file(az: &Azusa) -> Option<PathBuf> {
+    az.host_dir().is_some().then(|| {
+        az.cache_dir()
+            .join("roots")
+            .join(format!("{}.root", super::platform(az.arch())))
+    })
 }
 
 /// Initialize a root in a sandbox (`makeroot.sh`, with nothing else) and
@@ -339,9 +363,7 @@ where
     builder
         .arch(az.arch())
         .mount("/", root)
-        .mount(PKG_MAIN, move || {
-            Box::new(pkgs.pkg_fs()) as Box<dyn MountFs>
-        })
+        .mount(PKG_MAIN, move || pkgs.pkg_fs())
         .command(az.pid1(command))
 }
 
@@ -362,9 +384,11 @@ pub(crate) fn get(az: &Azusa) -> std::io::Result<Arc<RootImage>> {
     if let Some((_, img)) = loaded.iter().find(|(f, i)| *f == file && i.key == key) {
         return Ok(Arc::clone(img));
     }
-    let cached = std::fs::read(&file)
-        .ok()
-        .and_then(|b| RootImage::decode(b, &key));
+    let phase = crate::timing::Phase::start("root snapshot load");
+    let cached = std::iter::once(file.clone())
+        .chain(other_cache_file(az))
+        .find_map(|f| RootImage::decode(std::fs::read(f).ok()?, &key));
+    phase.end();
     let img = if let Some(img) = cached {
         img
     } else {

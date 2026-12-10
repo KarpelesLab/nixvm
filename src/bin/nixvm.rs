@@ -9,7 +9,7 @@
 //! nixvm run --root <dir> --display 1024x768 [--display-png <path>] -- <gui app> [args...]
 //! nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>] [-- <args>...]
 //! nixvm run --image <name> --arch armv7|armv6 [-- <args>...]   (32-bit ARM)
-//! nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>] [-- <cmd> [args...]]
+//! nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>] [--no-host-pkg] [-- <cmd> [args...]]
 //! nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd> [args...]
 //! nixvm pull <name> [--arch <arch>]
 //! nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>] [--max-output <size>] [--max-fetch <size>] [--] <args...> <output>
@@ -255,6 +255,11 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 azusa.root = Some(dir.into());
                 i += 2;
             }
+            Some("--no-host-pkg") => {
+                azusa.enabled = true;
+                azusa.no_host_pkg = true;
+                i += 1;
+            }
             Some("--azusa-channel") => {
                 let Some(name) = args.get(i + 1) else {
                     eprintln!("nixvm: --azusa-channel needs a channel (stable, latest, ...)");
@@ -413,6 +418,9 @@ struct Azusa {
     channel: Option<String>,
     /// `--arch`: the packages' architecture (the host's by default).
     arch: Option<GuestArch>,
+    /// `--no-host-pkg`: the package index even on a host with its own
+    /// `/pkg/main`.
+    no_host_pkg: bool,
 }
 
 impl Azusa {
@@ -451,6 +459,9 @@ impl Azusa {
             .map(|a| a.arch)
             .or_else(nixvm::Arch::host_native)
             .unwrap_or(nixvm::Arch::X86_64);
+        if self.no_host_pkg {
+            opts.host_pkg = azusa::HostPkg::Off;
+        }
         let cache = azusa::default_cache_dir();
         azusa::open_with(&cache, &opts)
             .map_err(|e| format!("the AzusaOS package database ({}): {e}", cache.display()))
@@ -462,7 +473,7 @@ impl Azusa {
         _builder: nixvm::sandbox::SandboxBuilder,
         _command: Vec<String>,
     ) -> Result<nixvm::sandbox::SandboxBuilder, String> {
-        let _ = (self.root, self.channel, self.arch);
+        let _ = (self.root, self.channel, self.arch, self.no_host_pkg);
         Err("--azusa: this nixvm was built without the `apkg` feature".into())
     }
 }
@@ -543,6 +554,11 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 azusa.channel = Some(name.clone());
+            }
+            "--no-host-pkg" => {
+                azusa.no_host_pkg = true;
+                i += 1;
+                continue;
             }
             _ => break,
         }
@@ -809,7 +825,7 @@ fn print_usage() {
          nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>]\n              \
                    [--env KEY=VAL]... [-- <args>...]\n    \
          nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>]\n              \
-                   [-- <cmd> [args...]]\n    \
+                   [--no-host-pkg] [-- <cmd> [args...]]\n    \
          nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd>\n    \
          nixvm pull <name> [--arch <arch>]\n    \
          nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>]\n              \
@@ -837,7 +853,10 @@ fn print_usage() {
          replace its Cmd. Set NIXVM_NET=host for network access.\n\
          --azusa runs an AzusaOS userland: signed packages at /pkg/main (cached in\n\
          ~/.nixvm/apkg), a root set up by AzusaOS's makeroot.sh; --azusa-root DIR\n\
-         keeps that root in DIR.\n\
+         keeps that root in DIR. On a host running the apkg daemon, its own\n\
+         /pkg/main is used instead (read-only, no index opened), for a guest of the\n\
+         host's architecture; --no-host-pkg (or NIXVM_HOST_PKG=0) turns that off,\n\
+         NIXVM_HOST_PKG=1 makes it an error when the host's can't be used.\n\
          convert/magick/ffprobe run the tool once on possibly hostile input, in a\n\
          throwaway AzusaOS root with no network and no host files: the files named\n\
          are copied in read-only (`-`: standard input, read whole), and only the\n\
