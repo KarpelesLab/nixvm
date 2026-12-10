@@ -22,6 +22,17 @@
 //!   check and its write: rsemu reports stores after they are made, so it
 //!   cannot be closed from here, and guest code does not race plain stores
 //!   against its own atomic updates of one word.
+//! - **A mark is dropped when an exclusive store landed since the load.**
+//!   rsemu's load-exclusive loads, *then* marks: a load that reads the old
+//!   value, another vcpu's store-exclusive landing (clearing marks, but not
+//!   this one yet), then the mark, would leave a stale mark whose
+//!   store-exclusive passes and overwrites the other's update. So every
+//!   landed exclusive store counts itself ([`Exclusives::stores`], before it
+//!   clears marks), and a [`Port`] remembers the count at its last hook,
+//!   which comes before its next load: a mark taken after the count moved
+//!   is dropped (the store-exclusive fails and its loop retries, a spurious
+//!   failure the architecture allows); one taken before is seen and cleared
+//!   by the store.
 //! - **Marks are by physical address.** The core's physical addresses are
 //!   the guest's virtual ones (see `aarch32`), so each [`Port`] translates
 //!   through its own vcpu's tables first: two processes sharing a page at
@@ -59,6 +70,9 @@ pub(super) struct Exclusives {
     /// when free, else the holder's slot + 1 (or `SLOTS + 1` for a vcpu with
     /// no slot).
     lock: AtomicU64,
+    /// How many exclusive stores have landed, counted before each clears
+    /// the other marks.
+    stores: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -78,6 +92,7 @@ impl Exclusives {
                 .collect(),
             high: AtomicUsize::new(0),
             lock: AtomicU64::new(0),
+            stores: AtomicU64::new(0),
         })
     }
 
@@ -121,7 +136,7 @@ impl Exclusives {
         self.slots[..high]
             .iter()
             .enumerate()
-            .any(|(i, s)| Some(i) != me && s.tag.load(Ordering::Acquire) != UNMARKED)
+            .any(|(i, s)| Some(i) != me && s.tag.load(Ordering::SeqCst) != UNMARKED)
     }
 
     /// Clear every mark but `me`'s on the granules `[first, last]` touches.
@@ -131,7 +146,7 @@ impl Exclusives {
             if Some(i) == me {
                 continue;
             }
-            let tag = s.tag.load(Ordering::Acquire);
+            let tag = s.tag.load(Ordering::SeqCst);
             if tag != UNMARKED && (tag == first || tag == last) {
                 let _ = s
                     .tag
@@ -151,16 +166,21 @@ pub(super) struct Port {
     /// Bytes of a passing store-exclusive still to be stored, while this
     /// port holds the lock.
     pending: AtomicU32,
+    /// [`Exclusives::stores`] at this port's last hook (before the core's
+    /// next load-exclusive loads).
+    seen: AtomicU64,
 }
 
 impl Port {
     pub(super) fn new(ex: Arc<Exclusives>, tables: Arc<Tables>) -> Self {
         let slot = ex.take();
+        let seen = AtomicU64::new(ex.stores.load(Ordering::SeqCst));
         Self {
             ex,
             slot,
             tables,
             pending: AtomicU32::new(0),
+            seen,
         }
     }
 
@@ -194,6 +214,14 @@ impl Port {
         if let Some(slot) = self.slot {
             self.ex.slots[slot].tag.store(UNMARKED, Ordering::Release);
         }
+        self.see();
+    }
+
+    /// Note the exclusive stores landed so far.
+    fn see(&self) -> u64 {
+        let now = self.ex.stores.load(Ordering::SeqCst);
+        self.seen.store(now, Ordering::Relaxed);
+        now
     }
 
     fn tag(&self) -> Option<&AtomicU64> {
@@ -215,7 +243,14 @@ impl Drop for Port {
 impl GlobalMonitor for Port {
     fn mark(&self, _requester: RequesterId, pa: u64, _size: u32) {
         if let Some(tag) = self.tag() {
-            tag.store(self.granule(pa).unwrap_or(UNMARKED), Ordering::Release);
+            let seen = self.seen.load(Ordering::Relaxed);
+            tag.store(self.granule(pa).unwrap_or(UNMARKED), Ordering::SeqCst);
+            // An exclusive store landed since the last hook, perhaps after
+            // the core's load: its value may be stale. (A store counted after
+            // this check sees the mark and clears it.)
+            if self.see() != seen {
+                tag.store(UNMARKED, Ordering::SeqCst);
+            }
         }
     }
 
@@ -237,10 +272,24 @@ impl GlobalMonitor for Port {
         } else {
             self.ex.release(who);
         }
+        self.see();
         passed
     }
 
     fn observe_store(&self, _requester: RequesterId, pa: u64, size: u32) {
+        let pending = self.pending.load(Ordering::Relaxed);
+        if pending != 0 {
+            // A store-exclusive's store landed: counted before the marks are
+            // read, so a mark this misses sees the count move. Not this
+            // port's own next mark, unless others' stores counted too.
+            let before = self.ex.stores.fetch_add(1, Ordering::SeqCst);
+            let _ = self.seen.compare_exchange(
+                before,
+                before + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
         if self.ex.others_marked(self.slot) {
             let first = self.tables.resolve(pa as u32);
             let last = self
@@ -251,7 +300,6 @@ impl GlobalMonitor for Port {
                     .clear_others(self.slot, first & !(GRANULE - 1), last & !(GRANULE - 1));
             }
         }
-        let pending = self.pending.load(Ordering::Relaxed);
         if pending != 0 {
             let left = pending.saturating_sub(size);
             self.pending.store(left, Ordering::Relaxed);

@@ -495,8 +495,12 @@ fn concurrent_store_exclusives_cannot_both_pass() {
     b.mark(me, DATA, 4);
     assert!(b.store_exclusive(me, DATA, 4));
     b.observe_store(me, DATA, 4);
-    // A store-exclusive whose store never lands (it faulted) is let go when
-    // the run leaves the core.
+    // b's store landed after a's last hook (its store-exclusive above), so
+    // a's load may predate it: a mark taken now is dropped.
+    a.mark(me, DATA, 4);
+    assert!(!a.store_exclusive(me, DATA, 4), "a stale mark fails");
+    // The retry marks after that store and holds. A store-exclusive whose
+    // store never lands (it faulted) is let go when the run leaves the core.
     a.mark(me, DATA, 4);
     assert!(a.store_exclusive(me, DATA, 4));
     a.settle();
