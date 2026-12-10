@@ -18,6 +18,18 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+/* musl's sbrk only reports the break (any other increment is ENOMEM): move
+ * it with brk(2) itself, as glibc's does. */
+#ifndef __GLIBC__
+#include <sys/syscall.h>
+static void *sbrk_(intptr_t inc) {
+  uintptr_t cur = syscall(SYS_brk, 0);
+  if (!inc) return (void *)cur;
+  if ((uintptr_t)syscall(SYS_brk, cur + inc) != cur + inc) { errno = ENOMEM; return (void *)-1; }
+  return (void *)cur;
+}
+#define sbrk sbrk_
+#endif
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL: %s (line %d, errno %d)\n", #c, __LINE__, errno); exit(1); } } while (0)
 

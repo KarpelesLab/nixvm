@@ -14,12 +14,21 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdint.h>
+#ifndef __GLIBC__
 /* musl's sched_setscheduler and sched_setparam are stubs (ENOSYS): the
  * system calls, as glibc's are. */
-#ifndef __GLIBC__
-#include <sys/syscall.h>
 #define sched_setscheduler(p, pol, sp) syscall(SYS_sched_setscheduler, p, pol, sp)
 #define sched_setparam(p, sp) syscall(SYS_sched_setparam, p, sp)
+/* musl's sbrk only reports the break (any other increment is ENOMEM): move
+ * it with brk(2) itself, as glibc's does. */
+static void *sbrk_(intptr_t inc) {
+  uintptr_t cur = syscall(SYS_brk, 0);
+  if (!inc) return (void *)cur;
+  if ((uintptr_t)syscall(SYS_brk, cur + inc) != cur + inc) { errno = ENOMEM; return (void *)-1; }
+  return (void *)cur;
+}
+#define sbrk sbrk_
 #endif
 static int fails;
 #define CHECK(c, ...) do { int ok_ = (c); printf("%s: ", ok_ ? "ok  " : "FAIL"); printf(__VA_ARGS__); puts(""); fflush(stdout); if (!ok_) fails++; } while (0)

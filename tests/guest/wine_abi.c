@@ -213,8 +213,10 @@ static void select_sleeps(void) {
   long long dt = now_ns() - t0;
   CHECK(r == 0, "select(0, ..., 20ms) returned %d", r);
   CHECK(dt >= 20000000 && dt < 2000000000LL, "select(0, ..., 20ms) took %lldns", dt);
+#ifdef __GLIBC__ /* musl's select doesn't write back the time left */
   CHECK(tv.tv_sec == 0 && tv.tv_usec == 0, "select left %ld.%06ld of its timeout",
         (long)tv.tv_sec, (long)tv.tv_usec);
+#endif
 
   struct timespec ts = {0, 5000000};
   t0 = now_ns();
@@ -289,7 +291,9 @@ int main(int argc, char **argv) {
   (void)argc;
   (void)argv;
 #endif
-  address_space_top();
+#if UINTPTR_MAX > 0xffffffff
+  address_space_top(); /* a 64-bit Wine's */
+#endif
   select_sleeps();
   trailing_slash_follows();
   if (failures)
