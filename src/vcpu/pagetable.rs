@@ -473,6 +473,33 @@ impl AddrSpace {
         Some(frame)
     }
 
+    /// [`Self::unmap`] every page of `[start, end)` (page-aligned), in one
+    /// walk of the tree that skips what isn't there: the frames the leaves
+    /// pointed at, for the caller to `decref`. Tables left empty are freed.
+    pub fn unmap_range(
+        &mut self,
+        start: u64,
+        end: u64,
+        fa: &mut FrameAllocator,
+        phys: &PhysMem,
+    ) -> Vec<u64> {
+        let mut frames = Vec::new();
+        if self.pml4 != 0 && start < end {
+            let enc = Enc::of(phys);
+            unmap_subtree(
+                enc,
+                PML4_LEVEL,
+                self.pml4,
+                0,
+                (start, end),
+                fa,
+                phys,
+                &mut frames,
+            );
+        }
+        frames
+    }
+
     /// Create a copy-on-write child of this address space.
     ///
     /// The child gets fresh interior tables (its own PML4/PDPT/PD/PT frames) but
@@ -558,6 +585,46 @@ fn clone_subtree(
         }
     }
     Ok(())
+}
+
+/// [`AddrSpace::unmap_range`] for the part of `[start, end)` the table at
+/// `table_pa` (level `level`, mapping from `base`) covers. Returns whether
+/// the table is empty now.
+#[allow(clippy::too_many_arguments)]
+fn unmap_subtree(
+    enc: Enc,
+    level: u32,
+    table_pa: u64,
+    base: u64,
+    (start, end): (u64, u64),
+    fa: &mut FrameAllocator,
+    phys: &PhysMem,
+    frames: &mut Vec<u64>,
+) -> bool {
+    let span = 1u64 << (12 + 9 * (level - 1));
+    let first = start.max(base).saturating_sub(base) / span;
+    let last = ((end.min(base + span * ENTRIES) - 1).saturating_sub(base) / span).min(ENTRIES - 1);
+    let mut changed = false;
+    for idx in first..=last {
+        let e = AddrSpace::entry(phys, table_pa, idx);
+        if e & P == 0 {
+            continue;
+        }
+        let pa = enc.addr(e);
+        if level == 1 {
+            frames.push(pa);
+            phys.write_u64_atomic(table_pa + idx * 8, 0);
+            changed = true;
+        } else {
+            let sub_base = base + idx * span;
+            if unmap_subtree(enc, level - 1, pa, sub_base, (start, end), fa, phys, frames) {
+                phys.write_u64_atomic(table_pa + idx * 8, 0);
+                fa.free(pa);
+                changed = true;
+            }
+        }
+    }
+    changed && AddrSpace::table_is_empty(phys, table_pa)
 }
 
 /// [`AddrSpace::reencode`] for the table at `table_pa` (level `level`) and
@@ -947,6 +1014,45 @@ mod tests {
 
         assert_eq!(space.unmap(0x9000, &mut fa, &phys), None, "already gone");
         fa.free(frame);
+        space.destroy(&mut fa, &phys);
+        assert_eq!(fa.alloc_count(), 0);
+    }
+
+    #[test]
+    fn unmap_range_takes_just_the_range_and_frees_emptied_tables() {
+        let (phys, mut fa) = pool(64);
+        let mut space = AddrSpace::new(&mut fa, &phys).unwrap();
+        let baseline = fa.alloc_count();
+        // Pages around a 2 MiB (PT) boundary, and one under another PML4 entry.
+        let vas = [0x1f_e000, 0x1f_f000, 0x20_0000, 0x20_1000, 0x80_0000_0000];
+        let frames: Vec<u64> = vas
+            .iter()
+            .map(|&va| {
+                let f = fa.alloc(&phys).unwrap();
+                space.map(va, f, Prot::rw(), false, &mut fa, &phys).unwrap();
+                f
+            })
+            .collect();
+        // [0x1f_f000, 0x20_1000): the second and third pages.
+        let got = space.unmap_range(0x1f_f000, 0x20_1000, &mut fa, &phys);
+        assert_eq!(got, vec![frames[1], frames[2]]);
+        for (i, &va) in vas.iter().enumerate() {
+            assert_eq!(
+                space.translate(va, &phys).is_some(),
+                ![1, 2].contains(&i),
+                "{va:#x}"
+            );
+        }
+        // The first 512 GiB: the first PML4 entry's whole subtree empties.
+        let got = space.unmap_range(0, 0x80_0000_0000, &mut fa, &phys);
+        assert_eq!(got, vec![frames[0], frames[3]]);
+        assert!(space.translate(0x80_0000_0000, &phys).is_some());
+        let got = space.unmap_range(0x80_0000_0000, 0x80_0000_1000, &mut fa, &phys);
+        assert_eq!(got, vec![frames[4]]);
+        for f in frames {
+            fa.free(f);
+        }
+        assert_eq!(fa.alloc_count(), baseline, "every interior table freed");
         space.destroy(&mut fa, &phys);
         assert_eq!(fa.alloc_count(), 0);
     }

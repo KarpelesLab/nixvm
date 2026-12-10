@@ -976,24 +976,37 @@ impl GuestMemory {
         // frees its frames.)
         let _gone = self.cut_files(first, last + 1);
         let mut fa = lock_fa(&self.fa, self.memcg);
-        for p in first..=last {
-            // Fresh mapping: drop any existing backing so the page reads as zero.
-            // A vcpu may still hold the old leaf in its TLB (Wine decommits by
-            // mapping PROT_NONE over committed memory), and the freed frame
-            // goes to the next fault anywhere.
-            if self.mapped[p] {
-                let va = self.base + (p as u64) * PAGE_SIZE;
-                if let Some(frame) = self.space.unmap(va, &mut fa, &self.phys) {
-                    fa.free(frame);
-                    mark_tlb_dirty!(self);
-                }
+        // Fresh mapping: drop any existing backing so the pages read as zero.
+        // A vcpu may still hold the old leaves in its TLB (Wine decommits by
+        // mapping PROT_NONE over committed memory), and the freed frames go
+        // to the next fault anywhere. A range a whole walk at a time, so a
+        // big mapping costs little more than a small one.
+        let end = last + 1;
+        let fresh = self.mapped.count(first, end, false);
+        if fresh < end - first {
+            let frames = self.space.unmap_range(
+                self.page_base(first),
+                self.page_base(last) + PAGE_SIZE,
+                &mut fa,
+                &self.phys,
+            );
+            for &frame in &frames {
+                fa.free(frame);
             }
-            self.mapped_count += usize::from(!self.mapped[p]);
-            self.mapped[p] = true;
-            self.prot[p] = prot;
-            self.file_backed[p] = false;
-            self.shared_anon[p] = false; // a fresh mapping is private until tagged
-            self.fork_policy.remove(&p);
+            if !frames.is_empty() {
+                mark_tlb_dirty!(self);
+            }
+        }
+        self.mapped_count += fresh;
+        self.mapped.fill(first, end, true);
+        self.prot.fill(first, end, prot);
+        self.file_backed.fill(first, end, false);
+        // A fresh mapping is private until tagged.
+        self.shared_anon.fill(first, end, false);
+        if !self.fork_policy.is_empty() {
+            let tail = self.fork_policy.split_off(&first);
+            self.fork_policy
+                .extend(tail.into_iter().filter(|&(p, _)| p >= end));
         }
         // A mapping replaced by a new one is no longer locked.
         self.locks.remove(first, last + 1);
@@ -1252,11 +1265,9 @@ impl GuestMemory {
         }
         self.map(addr, len, prot)?;
         let (first, last) = self.page_range(addr, len as usize)?;
-        for p in first..=last {
-            self.shared_anon[p] = map.shared;
-            // (Keeps fault-around off the pages: they come from the file.)
-            self.file_backed[p] = !map.shared;
-        }
+        self.shared_anon.fill(first, last + 1, map.shared);
+        // (Keeps fault-around off the pages: they come from the file.)
+        self.file_backed.fill(first, last + 1, !map.shared);
         let pages = last + 1 - first;
         let obj = map.obj.clone();
         let pgoff = map.pgoff;

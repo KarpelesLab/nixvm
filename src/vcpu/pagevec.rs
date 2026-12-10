@@ -57,6 +57,59 @@ impl<T: Copy + PartialEq> PageVec<T> {
         self.dirs = Vec::new();
     }
 
+    /// Set pages `[first, end)` to `v`, a chunk at a time where the range
+    /// covers whole chunks.
+    pub(crate) fn fill(&mut self, first: usize, end: usize, v: T) {
+        assert!(end <= self.len, "pages {first}..{end} out of range");
+        if first >= end {
+            return;
+        }
+        if self.dirs.is_empty() {
+            if v == self.default {
+                return;
+            }
+            self.dirs.resize(self.len.div_ceil(DIR_PAGES), None);
+        }
+        let default = self.default;
+        for c in first / CHUNK..=(end - 1) / CHUNK {
+            let (lo, hi) = (first.max(c * CHUNK), end.min((c + 1) * CHUNK));
+            let whole = hi - lo == CHUNK;
+            let slot = &mut self.dirs[c / DIR];
+            if v == default && (slot.is_none() || slot.as_ref().unwrap()[c % DIR].is_none()) {
+                continue; // already the default
+            }
+            let dir = Arc::make_mut(slot.get_or_insert_with(|| Arc::new([const { None }; DIR])));
+            let chunk = &mut dir[c % DIR];
+            if whole {
+                *chunk = (v != default).then(|| Arc::new([v; CHUNK]));
+            } else {
+                let chunk = chunk.get_or_insert_with(|| Arc::new([default; CHUNK]));
+                Arc::make_mut(chunk)[lo % CHUNK..lo % CHUNK + (hi - lo)].fill(v);
+            }
+        }
+    }
+
+    /// How many of pages `[first, end)` hold `v`.
+    pub(crate) fn count(&self, first: usize, end: usize, v: T) -> usize {
+        assert!(end <= self.len, "pages {first}..{end} out of range");
+        if first >= end {
+            return 0;
+        }
+        (first / CHUNK..=(end - 1) / CHUNK)
+            .map(|c| {
+                let (lo, hi) = (first.max(c * CHUNK), end.min((c + 1) * CHUNK));
+                match self.chunk(c) {
+                    Some(chunk) => chunk[lo % CHUNK..lo % CHUNK + (hi - lo)]
+                        .iter()
+                        .filter(|x| **x == v)
+                        .count(),
+                    None if v == self.default => hi - lo,
+                    None => 0,
+                }
+            })
+            .sum()
+    }
+
     /// Pages per chunk: what [`Self::uniform_chunk`] answers for.
     pub(crate) const CHUNK: usize = CHUNK;
 
@@ -173,6 +226,39 @@ mod tests {
         v[3 + 1] = 0;
         let got: Vec<_> = v.non_default().collect();
         assert_eq!(got, vec![(3, 1), (CHUNK * 2 + 1, 2)]);
+    }
+
+    #[test]
+    fn fill_and_count_match_page_by_page_writes() {
+        let n = DIR_PAGES + 3 * CHUNK;
+        let mut a: PageVec<u8> = PageVec::new(n, 0);
+        let mut b: PageVec<u8> = PageVec::new(n, 0);
+        let ranges = [
+            (5, 9, 1u8),
+            (CHUNK - 2, 3 * CHUNK + 1, 2),
+            (CHUNK, 2 * CHUNK, 0),
+            (DIR_PAGES - 1, DIR_PAGES + CHUNK + 5, 3),
+            (0, n, 0),
+            (DIR_PAGES + CHUNK, DIR_PAGES + 2 * CHUNK, 4),
+        ];
+        for (i, &(first, end, v)) in ranges.iter().enumerate() {
+            a.fill(first, end, v);
+            for p in first..end {
+                b[p] = v;
+            }
+            for q in [0u8, 1, 2, 3, 4] {
+                for (lo, hi) in [(0, n), (3, CHUNK + 7), (DIR_PAGES - 9, n)] {
+                    let want = (lo..hi).filter(|&p| b[p] == q).count();
+                    assert_eq!(a.count(lo, hi, q), want, "step {i}, value {q}, {lo}..{hi}");
+                }
+            }
+            assert!((0..n).all(|p| a[p] == b[p]), "step {i}");
+        }
+        // Filling with the default frees whole chunks.
+        assert!(a.chunk(0).is_none());
+        let mut c: PageVec<u8> = PageVec::new(n, 0);
+        c.fill(0, n, 0);
+        assert!(c.dirs.iter().all(Option::is_none));
     }
 
     #[test]
