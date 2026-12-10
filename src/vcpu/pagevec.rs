@@ -4,8 +4,12 @@
 //! needs its own copy of the per-page tables. A flat `Vec` costs one entry per
 //! page of *reservable* address space on every fork, whether used or not (tens
 //! of MiB per process, outside any guest limit). This stores runs of pages in
-//! chunks that exist only once written and are shared copy-on-write, so a clone
-//! costs a small top-level table and memory follows what the guest actually uses.
+//! chunks that exist only once written and are shared copy-on-write, so memory
+//! follows what the guest actually uses. The chunks hang off directories,
+//! shared copy-on-write the same way, so a clone (each `fork` makes four)
+//! copies one small top-level table: a flat table of chunks still cost a
+//! pointer per 16 MiB of reservable space, half a megabyte per table for a
+//! big address space.
 
 use std::ops::{Index, IndexMut};
 use std::sync::Arc;
@@ -13,10 +17,19 @@ use std::sync::Arc;
 /// Pages per chunk: 16 MiB of address space.
 const CHUNK: usize = 4096;
 
+/// Chunks per directory: 8 GiB of address space.
+const DIR: usize = 512;
+
+/// Pages per directory.
+const DIR_PAGES: usize = CHUNK * DIR;
+
+type Chunk<T> = Arc<[T; CHUNK]>;
+type Dir<T> = Arc<[Option<Chunk<T>>; DIR]>;
+
 /// A table of `len` values of `T`, all initially `default`.
 #[derive(Debug, Clone)]
 pub(crate) struct PageVec<T> {
-    chunks: Vec<Option<Arc<[T; CHUNK]>>>,
+    dirs: Vec<Option<Dir<T>>>,
     len: usize,
     default: T,
 }
@@ -24,7 +37,7 @@ pub(crate) struct PageVec<T> {
 impl<T: Copy + PartialEq> PageVec<T> {
     pub(crate) fn new(len: usize, default: T) -> Self {
         Self {
-            chunks: vec![None; len.div_ceil(CHUNK)],
+            dirs: vec![None; len.div_ceil(DIR_PAGES)],
             len,
             default,
         }
@@ -41,35 +54,45 @@ impl<T: Copy + PartialEq> PageVec<T> {
 
     /// Reset every entry to the default, freeing all memory behind them.
     pub(crate) fn clear(&mut self) {
-        self.chunks = Vec::new();
+        self.dirs = Vec::new();
     }
 
     /// Pages per chunk: what [`Self::uniform_chunk`] answers for.
     pub(crate) const CHUNK: usize = CHUNK;
 
+    /// Chunk `c`, if it was ever written.
+    fn chunk(&self, c: usize) -> Option<&Chunk<T>> {
+        self.dirs.get(c / DIR)?.as_ref()?[c % DIR].as_ref()
+    }
+
     /// The value every page of chunk `c` (pages `c * CHUNK ..`) holds, if
     /// they all hold one: the default for a chunk never written.
     pub(crate) fn uniform_chunk(&self, c: usize) -> Option<T> {
-        match self.chunks.get(c) {
-            Some(Some(chunk)) => {
+        match self.chunk(c) {
+            Some(chunk) => {
                 let first = chunk[0];
                 chunk.iter().all(|v| *v == first).then_some(first)
             }
-            _ => Some(self.default),
+            None => Some(self.default),
         }
     }
 
     /// The pages holding something other than the default, in order. Only
     /// visits chunks that exist, so it doesn't scan the whole address space.
     pub(crate) fn non_default(&self) -> impl Iterator<Item = (usize, T)> + '_ {
-        self.chunks.iter().enumerate().flat_map(move |(c, chunk)| {
-            chunk.iter().flat_map(move |chunk| {
-                chunk
-                    .iter()
+        let chunks = self.dirs.iter().enumerate().flat_map(|(d, dir)| {
+            dir.iter().flat_map(move |dir| {
+                dir.iter()
                     .enumerate()
-                    .filter(move |(_, v)| **v != self.default)
-                    .map(move |(i, v)| (c * CHUNK + i, *v))
+                    .filter_map(move |(c, chunk)| Some((d * DIR + c, chunk.as_ref()?)))
             })
+        });
+        chunks.flat_map(move |(c, chunk)| {
+            chunk
+                .iter()
+                .enumerate()
+                .filter(move |(_, v)| **v != self.default)
+                .map(move |(i, v)| (c * CHUNK + i, *v))
         })
     }
 }
@@ -79,8 +102,11 @@ impl<T> Index<usize> for PageVec<T> {
 
     fn index(&self, p: usize) -> &T {
         assert!(p < self.len, "page {p} out of range");
-        match self.chunks.get(p / CHUNK) {
-            Some(Some(chunk)) => &chunk[p % CHUNK],
+        match self.dirs.get(p / DIR_PAGES) {
+            Some(Some(dir)) => match &dir[(p / CHUNK) % DIR] {
+                Some(chunk) => &chunk[p % CHUNK],
+                None => &self.default,
+            },
             _ => &self.default,
         }
     }
@@ -90,11 +116,13 @@ impl<T: Copy> IndexMut<usize> for PageVec<T> {
     fn index_mut(&mut self, p: usize) -> &mut T {
         assert!(p < self.len, "page {p} out of range");
         // After `clear`, writes rebuild the table on demand.
-        if self.chunks.is_empty() {
-            self.chunks.resize(self.len.div_ceil(CHUNK), None);
+        if self.dirs.is_empty() {
+            self.dirs.resize(self.len.div_ceil(DIR_PAGES), None);
         }
         let default = self.default;
-        let chunk = self.chunks[p / CHUNK].get_or_insert_with(|| Arc::new([default; CHUNK]));
+        let dir = self.dirs[p / DIR_PAGES].get_or_insert_with(|| Arc::new([const { None }; DIR]));
+        let chunk =
+            Arc::make_mut(dir)[(p / CHUNK) % DIR].get_or_insert_with(|| Arc::new([default; CHUNK]));
         &mut Arc::make_mut(chunk)[p % CHUNK]
     }
 }
@@ -108,7 +136,7 @@ mod tests {
         let v: PageVec<u8> = PageVec::new(1 << 24, 7);
         assert_eq!(v[12_345], 7);
         assert_eq!(v.get(1 << 24), None);
-        assert!(v.chunks.iter().all(Option::is_none));
+        assert!(v.dirs.iter().all(Option::is_none));
     }
 
     #[test]
@@ -116,7 +144,7 @@ mod tests {
         let mut a: PageVec<u8> = PageVec::new(CHUNK * 4, 0);
         a[5] = 1;
         let mut b = a.clone();
-        let chunk = |v: &PageVec<u8>| v.chunks[0].as_ref().unwrap().clone();
+        let chunk = |v: &PageVec<u8>| v.chunk(0).unwrap().clone();
         assert!(Arc::ptr_eq(&chunk(&a), &chunk(&b)), "shared after clone");
         b[6] = 2;
         assert!(!Arc::ptr_eq(&chunk(&a), &chunk(&b)), "split on write");
@@ -129,7 +157,7 @@ mod tests {
         let mut v: PageVec<u8> = PageVec::new(CHUNK * 4, 0);
         v[CHUNK * 3] = 9;
         v.clear();
-        assert_eq!(v.chunks.len(), 0);
+        assert_eq!(v.dirs.len(), 0);
         assert_eq!(v[CHUNK * 3], 0);
         assert_eq!(v.len(), CHUNK * 4);
         v[1] = 3;
@@ -145,5 +173,33 @@ mod tests {
         v[3 + 1] = 0;
         let got: Vec<_> = v.non_default().collect();
         assert_eq!(got, vec![(3, 1), (CHUNK * 2 + 1, 2)]);
+    }
+
+    #[test]
+    fn a_clone_of_a_big_table_shares_its_directories() {
+        let mut a: PageVec<u8> = PageVec::new(DIR_PAGES * 3, 0);
+        a[DIR_PAGES * 2 + 7] = 4;
+        let mut b = a.clone();
+        assert!(Arc::ptr_eq(
+            a.dirs[2].as_ref().unwrap(),
+            b.dirs[2].as_ref().unwrap()
+        ));
+        b[DIR_PAGES * 2 + CHUNK] = 5;
+        assert!(!Arc::ptr_eq(
+            a.dirs[2].as_ref().unwrap(),
+            b.dirs[2].as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            a.chunk(DIR * 2).unwrap(),
+            b.chunk(DIR * 2).unwrap()
+        ));
+        assert_eq!((a[DIR_PAGES * 2 + 7], a[DIR_PAGES * 2 + CHUNK]), (4, 0));
+        assert_eq!((b[DIR_PAGES * 2 + 7], b[DIR_PAGES * 2 + CHUNK]), (4, 5));
+        assert_eq!(
+            b.non_default().collect::<Vec<_>>(),
+            vec![(DIR_PAGES * 2 + 7, 4), (DIR_PAGES * 2 + CHUNK, 5)]
+        );
+        assert_eq!(a.uniform_chunk(DIR * 2 + 1), Some(0));
+        assert_eq!(b.uniform_chunk(DIR * 2 + 1), None);
     }
 }
