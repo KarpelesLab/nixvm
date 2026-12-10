@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "apkg"
-version = "0.0.2"
+version = "0.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c399383095fe03808bfc04d91e74fb9824ef8e10daa827a4dd8367975e66972"
+checksum = "3ed336ea19f6c5b38e7dd055505d1d860d904aed0069738abfde4d38b8838272"
 dependencies = [
  "fstool",
  "purecrypto",
@@ -39,9 +39,9 @@ checksum = "fbe9a1760292869e621e78fe025e3588acfbf29b2947758aacd2eb31cc179dd3"
 
 [[package]]
 name = "compcol"
-version = "0.8.0"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4be160df80e77bdf4902bb026c6a0f6c700ec7793379c26305d45e293e17b8c"
+checksum = "bbbbf6bd3532a52d89b1247fce23780714c161dbd6adbaca6760517e1d61bafc"
 
 [[package]]
 name = "console_error_panic_hook"
@@ -55,11 +55,11 @@ dependencies = [
 
 [[package]]
 name = "fstool"
-version = "0.5.4"
+version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3d7c7d42941820c9bd638a04ad817d77c72dd3ec864c20452872e134aad79e6"
+checksum = "fcf5bf904e678c438489b846197966163fe8398e77e2505af76819e0486ecc09"
 dependencies = [
- "compcol 0.7.9",
+ "compcol 0.8.3",
  "uuid",
 ]
 
@@ -174,12 +174,12 @@ checksum = "efc3d51431c64feeed09c7ebf75be26f82f6126295691967211f4922f92ff96d"
 
 [[package]]
 name = "purecrypto"
-version = "0.10.6"
+version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36f943243cf00add6222fc0decfc3a17f37942bd82e8465a9d354eeb13822263"
+checksum = "b731129add2ff5c383543ad98bbd081c58c71df3debb0bfa3ca8e27b7ffa5102"
 dependencies = [
  "cacrt",
- "compcol 0.8.0",
+ "compcol 0.8.3",
 ]
 
 [[package]]
@@ -199,11 +199,11 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rsurl"
-version = "0.1.22"
+version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2773f0e438b9d774d83cca63021d6b265b2a31b7e8eb2085d46a56648f2d888b"
+checksum = "f2bd78855acdaca918b848ebf8fafe211f41ae3cbffbcb86fc0b26de4010e9a2"
 dependencies = [
- "compcol 0.7.9",
+ "compcol 0.8.3",
  "futures-channel",
  "futures-util",
  "js-sys",

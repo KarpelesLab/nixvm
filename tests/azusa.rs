@@ -24,7 +24,7 @@ fn cache_dir() -> PathBuf {
 /// (rsurl's `io error: …` — DNS, connect, timeout), not an HTTP status, a
 /// bad response or anything local. apkg hands network errors over as text.
 fn unreachable(e: &azusa::apkg::Error) -> bool {
-    matches!(e, azusa::apkg::Error::Http(m) if m.starts_with("io error: "))
+    e.is_unreachable()
 }
 
 /// The database, or `None` (having said why) when the tests can't run.
@@ -218,6 +218,26 @@ fn an_arm64_azusa_root_boots_and_runs_its_programs() {
     ] {
         assert!(out.contains(want), "{want}: {out}");
     }
+}
+
+/// Offline: with the index and the packages a run uses cached, a run that
+/// may download nothing still boots and runs them.
+#[test]
+fn an_offline_database_serves_what_is_cached() {
+    // Online first, so what the run needs is cached.
+    let Some(az) = open("an_offline_database_serves_what_is_cached") else {
+        return;
+    };
+    let script = "/pkg/main/dev-lang.python.core/bin/python3 -c 'print(\"py\", 6 * 7)'";
+    assert_eq!(run(&az, &Root::Tmpfs, script).0, 0);
+    let opts = azusa::OpenOptions {
+        offline: true,
+        ..azusa::OpenOptions::default()
+    };
+    let az = azusa::open_with(&cache_dir(), &opts).expect("the cached index, offline");
+    let (code, out) = run(&az, &Root::Tmpfs, script);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("py 42"), "{out}");
 }
 
 #[test]

@@ -28,6 +28,14 @@ use std::sync::Arc;
 use super::{Attrs, DirEntry, MountFs, NodeKind, PageSource};
 
 const ENOENT: i32 = 2;
+
+/// `/pkg/main`'s own inode: the root of a FUSE filesystem is always 1
+/// (`FUSE_ROOT_ID`), and apkg's server numbers from it.
+const ROOT_INO: u64 = 1;
+
+/// `/pkg/main/ld.so.cache`'s inode: 2, as apkg's server numbers it, below
+/// the packages' ranges (which start higher: [`apkg::Package::start_ino`]).
+const LDSO_INO: u64 = 2;
 const EIO: i32 = 5;
 const EPERM: i32 = 1;
 const EINVAL: i32 = 22;
@@ -164,7 +172,7 @@ impl MountFs for ApkgFs {
     fn stat(&mut self, rel: &str) -> Option<Attrs> {
         let (name, path) = split(rel);
         if name.is_empty() {
-            return Some(dir_attrs(::apkg::db::ROOT_INO));
+            return Some(dir_attrs(ROOT_INO));
         }
         let top = self.top(name).ok()?;
         match (&top, path.as_str()) {
@@ -172,7 +180,7 @@ impl MountFs for ApkgFs {
                 kind: NodeKind::File,
                 size: data.len() as u64,
                 mode: 0o100_444,
-                inode: ::apkg::db::LDSO_INO,
+                inode: LDSO_INO,
                 nlink: 1,
                 ..dir_attrs(0)
             }),
@@ -331,7 +339,7 @@ struct DbSource(::apkg::Db);
 
 impl Source for DbSource {
     fn lookup(&self, name: &str) -> io::Result<Top> {
-        use ::apkg::{ArchOs, Db, Lookup};
+        use ::apkg::{ArchOs, Lookup};
         // A `.os.arch` suffix of a platform not opened yet downloads that
         // platform's index: under the cache's lock.
         let _lock = match ArchOs::split_suffix(name) {
@@ -344,16 +352,15 @@ impl Source for DbSource {
             Lookup::LdsoCache => Top::Ldso(self.0.ldso_cache()),
             Lookup::PackageRoot(p) => {
                 // A package's own nodes follow its symlink's inode.
-                let base = Db::lookup_ino(&Lookup::PackageLink(Arc::clone(&p)));
+                let base = p.start_ino();
                 Top::Root(Arc::new(PkgTree { pkg: p, base }))
             }
-            l @ Lookup::PackageLink(_) => {
-                let ino = Db::lookup_ino(&l);
-                let Lookup::PackageLink(p) = l else {
-                    unreachable!()
-                };
+            Lookup::PackageLink(p) => {
+                let ino = p.start_ino();
                 Top::Link(Arc::new(PkgTree { pkg: p, base: ino }), ino)
             }
+            // A kind of name this apkg doesn't know how to serve.
+            _ => return Err(errno(ENOENT)),
         })
     }
 }
@@ -626,7 +633,7 @@ mod tests {
         let (mut fs, _) = fake();
         let a = fs.stat("").unwrap();
         assert_eq!(a.kind, NodeKind::Dir);
-        assert_eq!(a.inode, ::apkg::db::ROOT_INO);
+        assert_eq!(a.inode, ROOT_INO);
         assert_eq!(fs.readdir("").unwrap_err().raw_os_error(), Some(EPERM));
         assert!(fs.read_only());
     }
@@ -729,7 +736,7 @@ mod tests {
         let a = fs.stat("ld.so.cache").unwrap();
         assert_eq!(a.kind, NodeKind::File);
         assert_eq!(a.size, 11);
-        assert_eq!(a.inode, ::apkg::db::LDSO_INO);
+        assert_eq!(a.inode, LDSO_INO);
         assert_eq!(read_all(&mut fs, "ld.so.cache"), "ld.so-1.7.0");
         let mut buf = [0u8; 4];
         assert_eq!(fs.read_at("ld.so.cache", 6, &mut buf).unwrap(), 4);

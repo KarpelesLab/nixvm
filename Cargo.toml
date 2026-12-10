@@ -163,7 +163,7 @@ oscall = "0.1.6"
 # package index, name/version resolution and package contents (its own
 # SquashFS reading, through fstool, over block-verified downloads). Its HTTP
 # goes through rsurl, as ours does.
-apkg = { version = "0.0.2", optional = true }
+apkg = { version = "0.0.4", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Only pulled in on wasm32, and only linked when the `wasm` feature is on

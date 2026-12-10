@@ -29,10 +29,10 @@ fn open(test: &str) -> Option<Azusa> {
         .is_file();
     match azusa::open(&cache_dir()) {
         Ok(az) => Some(az),
-        Err(azusa::apkg::Error::Http(m)) if m.starts_with("io error: ") && !cached => {
+        Err(e) if e.is_unreachable() && !cached => {
             eprintln!(
                 "{test}: skipping: the AzusaOS package database is neither cached in {} nor \
-                 downloadable (offline?): {m}",
+                 downloadable (offline?): {e}",
                 cache_dir().display()
             );
             None

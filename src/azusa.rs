@@ -156,10 +156,14 @@ pub fn default_cache_dir() -> PathBuf {
 pub struct OpenOptions {
     /// Release channel resolving partial names (`stable`, `latest`, …).
     pub channel: String,
-    /// Ask the repository for a newer index when the local one is older
-    /// than this; `None` never does (offline use). A failed check is not an
-    /// error: the local index is used.
+    /// Ask the repository for a newer index when the local one was last
+    /// checked longer ago than this; `None` never does. A failed check is
+    /// not an error: the local index is used.
     pub update_after: Option<Duration>,
+    /// Download nothing at all: only the cached index and the package
+    /// blocks already cached are used (a package not cached reads as an
+    /// I/O error).
+    pub offline: bool,
     /// Repository URL prefix, ending in `/`.
     pub prefix: String,
     /// The guest architecture: which platform's packages (and index).
@@ -169,9 +173,10 @@ pub struct OpenOptions {
 impl Default for OpenOptions {
     fn default() -> Self {
         Self {
-            channel: apkg::db::DEFAULT_CHANNEL.to_string(),
+            channel: apkg::DEFAULT_CHANNEL.to_string(),
             update_after: Some(UPDATE_AFTER),
-            prefix: apkg::db::DEFAULT_PREFIX.to_string(),
+            offline: false,
+            prefix: apkg::DEFAULT_PREFIX.to_string(),
             arch: Arch::X86_64,
         }
     }
@@ -203,23 +208,25 @@ pub fn open_with(cache_dir: &Path, opts: &OpenOptions) -> Result<Azusa, apkg::Er
     cfg.archos = apkg::ArchOs::parse(platform(opts.arch)).expect("a valid platform");
     cfg.channel.clone_from(&opts.channel);
     cfg.prefix.clone_from(&opts.prefix);
+    cfg.offline = opts.offline;
     let index = cache_dir.join(format!("{DATABASE}.{}.apkgdb", cfg.archos));
-    // apkg downloads an index straight into the cache, through a temp file
-    // of a fixed name: two processes (or threads) fetching at once would
-    // write it together and rename a mix of both into place. Only one at a
-    // time, then: the others wait, and find the index there.
+    // Several runs starting at once with no index would each download it;
+    // one at a time, the others then find it there. (apkg installs an
+    // index atomically, so this only saves the duplicate downloads.)
     let _lock = crate::fs::apkgfs::lock_cache(cache_dir)?;
     let had_index = index.is_file();
     let db = apkg::Db::open(cfg)?;
     if had_index
+        && !opts.offline
         && let Some(max) = opts.update_after
-        && std::fs::metadata(&index)
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > max))
+        && db
+            .last_checked()
+            .is_none_or(|t| t.elapsed().is_ok_and(|age| age > max))
+        && db.update().is_err()
     {
-        // Offline is fine: the local index stays in use. Touch it either way
-        // so an unreachable repository isn't asked again on every run.
-        let _ = db.update();
+        // Unreachable is fine: the local index stays in use. Mark it
+        // checked anyway (apkg does on a successful check), so an
+        // unreachable repository isn't asked again on every run.
         if let Ok(f) = std::fs::File::options().append(true).open(&index) {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
