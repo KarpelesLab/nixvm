@@ -97,7 +97,7 @@ thread_local! {
 /// and re-armed around each `KVM_RUN`.
 mod preempt {
     use super::sys;
-    use std::cell::Cell;
+    use std::cell::RefCell;
     use std::sync::Once;
     use std::time::Duration;
 
@@ -119,42 +119,38 @@ mod preempt {
         ONCE.call_once(|| {
             // Our own no-op handler for a signal nothing else uses, with no
             // SA_RESTART: the delivery must break KVM_RUN out with EINTR.
-            let _ = sys::set_signal_handler(PREEMPT_SIG, on_preempt);
+            // SAFETY: `on_preempt` does nothing, which is async-signal-safe,
+            // and `PREEMPT_SIG` is this module's alone.
+            let _ = unsafe { sys::set_signal_handler(PREEMPT_SIG, on_preempt) };
         });
     }
 
     thread_local! {
         /// This thread's one-shot preemption timer, created on first use and
-        /// targeting this thread's tid. `None` until created (or if creation
-        /// failed — then preemption silently degrades to the syscall-count cap).
-        static TIMER: Cell<Option<sys::TimerId>> = const { Cell::new(None) };
+        /// targeting this thread's tid, deleted when the thread ends. `None`
+        /// until created (or if creation failed — then preemption silently
+        /// degrades to the syscall-count cap).
+        static TIMER: RefCell<Option<sys::ThreadTimer>> = const { RefCell::new(None) };
     }
 
-    /// This thread's timer id, creating it (and installing the handler) on first
-    /// use. The timer notifies via `SIGEV_THREAD_ID` at *this* thread, so the
-    /// signal always lands on whoever is inside `KVM_RUN`.
-    fn thread_timer() -> Option<sys::TimerId> {
+    /// Arm this thread's timer to fire once after `d`, creating it (and
+    /// installing the handler) on first use. The timer notifies via
+    /// `SIGEV_THREAD_ID` at *this* thread, so the signal always lands on
+    /// whoever is inside `KVM_RUN`. Call immediately before `KVM_RUN`.
+    pub fn arm(d: Duration) {
         install_handler();
         TIMER.with(|slot| {
-            if let Some(id) = slot.get() {
-                return Some(id);
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                // A per-thread CLOCK_MONOTONIC timer bound to this thread.
+                *slot = sys::ThreadTimer::new(PREEMPT_SIG, sys::gettid()).ok();
             }
-            // A per-thread CLOCK_MONOTONIC timer bound to this thread.
-            let id = sys::timer_create_thread(PREEMPT_SIG, sys::gettid()).ok()?;
-            slot.set(Some(id));
-            Some(id)
-        })
-    }
-
-    /// Arm this thread's timer to fire once after `d`. Call immediately before
-    /// `KVM_RUN`.
-    pub fn arm(d: Duration) {
-        let Some(id) = thread_timer() else {
-            return;
-        };
-        // One-shot relative arming; a sub-nanosecond quantum still asks for at
-        // least one nanosecond (a zero expiry would disarm).
-        let _ = sys::timer_settime(id, Some(d));
+            // One-shot relative arming; a sub-nanosecond quantum still asks
+            // for at least one nanosecond (a zero expiry would disarm).
+            if let Some(timer) = slot.as_ref() {
+                let _ = timer.set(Some(d));
+            }
+        });
     }
 
     /// Disarm this thread's timer (zero `it_value`). Call immediately after
@@ -168,8 +164,8 @@ mod preempt {
     /// `KVM_RUN` — which we deliberately skip for v1.
     pub fn disarm() {
         TIMER.with(|slot| {
-            if let Some(id) = slot.get() {
-                let _ = sys::timer_settime(id, None);
+            if let Some(timer) = slot.borrow().as_ref() {
+                let _ = timer.set(None);
             }
         });
     }

@@ -10,10 +10,9 @@
 //! backend also builds for a libc-free Linux target (fullrust): opening
 //! `/dev/kvm` ([`open_kvm`]), the ioctls ([`ioctl`]) and the vcpu's shared
 //! `kvm_run` page ([`map_run`]/[`unmap`]), each returning the OS error as an
-//! [`io::Result`]. The preemption timer's POSIX timer and its signal handler
-//! have no oscall equivalent (`timer_create` with `SIGEV_THREAD_ID`, and a
-//! non-`SA_RESTART` handler that does nothing), so those stay raw system calls
-//! ([`crate::linux_raw`]). The callers own the `unsafe` (with SAFETY notes)
+//! [`io::Result`], and the preemption timer: a POSIX timer aimed at one thread
+//! ([`ThreadTimer`]) and the handler of its signal ([`set_signal_handler`]).
+//! The callers own the `unsafe` (with SAFETY notes)
 //! where correctness depends on call-site invariants (live fds, valid
 //! pointers, struct layouts matching the running kernel's ABI).
 
@@ -25,9 +24,9 @@ use std::io;
 use std::time::Duration;
 
 use oscall::mem::{self, Protection, Sharing};
+use oscall::process::linux::HandlerFlags;
+use oscall::time::{Clock, linux::SignalTimer};
 use oscall::{AsHandle, OwnedHandle};
-
-use crate::linux_raw as raw;
 
 /// Open `/dev/kvm` for reading and writing (close-on-exec).
 pub fn open_kvm() -> io::Result<OwnedHandle> {
@@ -87,53 +86,51 @@ pub unsafe fn unmap(addr: *mut kvm_run, len: usize) -> io::Result<()> {
 }
 
 /// The calling thread's id.
-pub fn gettid() -> c_int {
-    oscall::thread::id() as c_int
+pub fn gettid() -> u32 {
+    oscall::thread::id() as u32
 }
 
 // Per-thread wall-clock preemption (see `vcpu::preempt`): a POSIX timer whose
-// expiry signal breaks the running thread out of `KVM_RUN` with EINTR. oscall
-// has neither the timer nor a plain handler (its signal handlers only record
-// the signal and restart nothing on purpose), so these are raw system calls.
+// expiry signal breaks the running thread out of `KVM_RUN` with EINTR.
 
-/// Install `handler` for `signum` with no flags — in particular no
-/// `SA_RESTART`, so the signal's delivery interrupts `KVM_RUN` (EINTR) instead
-/// of restarting it — and an empty mask, as libc's `sigaction` does (with the
-/// signal-return trampoline set up).
-pub fn set_signal_handler(signum: c_int, handler: extern "C" fn(c_int)) -> io::Result<()> {
-    raw::set_signal_handler(signum, handler, 0)
+/// Install `handler` for `signum` without `HandlerFlags::RESTART` (no
+/// `SA_RESTART`), so the signal's delivery interrupts `KVM_RUN` (EINTR) instead
+/// of restarting it; nothing but the signal itself is blocked while it runs.
+///
+/// # Safety
+/// `handler` runs at any point of any thread: it must be async-signal-safe
+/// (the preemption handler does nothing at all), and `signum` must be one
+/// nothing else in the process handles.
+pub unsafe fn set_signal_handler(signum: c_int, handler: extern "C" fn(c_int)) -> io::Result<()> {
+    // SAFETY: forwarded from the caller.
+    Ok(unsafe {
+        oscall::process::linux::set_signal_handler(signum, handler, HandlerFlags::empty())
+    }?)
 }
-
-/// A kernel POSIX timer id, from [`timer_create_thread`].
-pub type TimerId = c_int;
 
 /// A `CLOCK_MONOTONIC` POSIX timer (steady, unaffected by wall-clock
-/// adjustments) whose expiry raises `signo` at thread `tid`
+/// adjustments) whose expiry raises a signal at one thread
 /// (`SIGEV_THREAD_ID`), not the process — so it lands on whichever host thread
-/// is blocked in `KVM_RUN`.
-pub fn timer_create_thread(signo: c_int, tid: c_int) -> io::Result<TimerId> {
-    raw::timer_create_thread(CLOCK_MONOTONIC, signo, tid)
-}
+/// is blocked in `KVM_RUN`. Deleted when dropped.
+#[derive(Debug)]
+pub struct ThreadTimer(SignalTimer);
 
-/// Arm `id` to expire once after `value`, or disarm it with `None` (a zero
-/// expiry). A zero `value` would disarm too, so a sub-nanosecond one still
-/// asks for one nanosecond.
-pub fn timer_settime(id: TimerId, value: Option<Duration>) -> io::Result<()> {
-    let value = value.map_or(raw::Timespec::default(), |d| raw::Timespec {
-        tv_sec: d.as_secs() as i64,
-        tv_nsec: i64::from(d.subsec_nanos().max(1)),
-    });
-    raw::timer_settime(id, raw::Timespec::default(), value)
-}
+impl ThreadTimer {
+    /// A disarmed timer that raises `signo` at thread `tid`.
+    pub fn new(signo: c_int, tid: u32) -> io::Result<Self> {
+        Ok(Self(SignalTimer::for_thread(Clock::Monotonic, signo, tid)?))
+    }
 
-/// # Safety
-/// `id` must come from [`timer_create_thread`] and not be used after.
-pub unsafe fn timer_delete(id: TimerId) -> io::Result<()> {
-    raw::timer_delete(id)
+    /// Arm it to expire once after `value` (a zero one still asks for one
+    /// nanosecond), or disarm it with `None`.
+    pub fn set(&self, value: Option<Duration>) -> io::Result<()> {
+        match value {
+            Some(d) => self.0.arm(d, None)?,
+            None => self.0.disarm()?,
+        }
+        Ok(())
+    }
 }
-
-/// `CLOCK_MONOTONIC`.
-pub const CLOCK_MONOTONIC: c_int = 1;
 
 /// The KVM API version this backend understands (`KVM_GET_API_VERSION` must
 /// return it; it has been 12 since Linux 2.6.22 and is documented stable).
