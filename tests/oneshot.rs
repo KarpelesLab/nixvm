@@ -373,6 +373,21 @@ fn ffprobe_an_https_url() {
     assert!(report.contains("duration=6.1"), "{report}");
 }
 
+/// `Job::ncpus`: the guest's `nproc`, `/proc/cpuinfo` and
+/// `/sys/devices/system/cpu/online` agree on the count asked for.
+#[test]
+fn the_guest_sees_the_cpus_it_was_given() {
+    let Some(az) = open("the_guest_sees_the_cpus_it_was_given") else {
+        return;
+    };
+    let script = "nproc; grep -c ^processor /proc/cpuinfo; cat /sys/devices/system/cpu/online";
+    let out = Job::new(["sh", "-c", script]).ncpus(3).run(&az).unwrap();
+    assert!(out.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "3\n3\n0-2\n");
+    let out = Job::new(["sh", "-c", script]).ncpus(1).run(&az).unwrap();
+    assert_eq!(text(&out.stdout), "1\n1\n0\n");
+}
+
 #[test]
 fn a_failed_command_brings_nothing_back() {
     let Some(az) = open("a_failed_command_brings_nothing_back") else {

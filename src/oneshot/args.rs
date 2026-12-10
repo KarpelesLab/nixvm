@@ -283,8 +283,10 @@ pub fn imagemagick(
         let guest = p.magick_stdin(a).or_else(|| p.file_arg(a));
         argv.push(guest.unwrap_or_else(|| a.clone()));
     }
-    let output = if args.len() == 1 && last.starts_with('-') {
-        // `magick -version`, `-list format`: no output.
+    // `magick -version`, `magick -list format`: they print, no output.
+    let prints_only =
+        matches!(args, [a] if a.starts_with('-')) || matches!(args, [l, _] if l == "-list");
+    let output = if prints_only {
         argv.push(last.clone());
         None
     } else if last.starts_with('-') && last != "-" {
@@ -523,6 +525,9 @@ mod tests {
         }
         let p = imagemagick("magick", &strs(&["-version"]), &none).unwrap();
         assert_eq!(p.argv, strs(&["magick", "-version"]));
+        let p = imagemagick("magick", &strs(&["-list", "resource"]), &none).unwrap();
+        assert_eq!(p.argv, strs(&["magick", "-list", "resource"]));
+        assert_eq!(p.dests().len(), 0, "no output");
         assert!(p.output.is_none());
         assert!(imagemagick("magick", &[], &none).is_err());
         assert!(imagemagick("magick", &strs(&["rose:", "-flip"]), &none).is_err());

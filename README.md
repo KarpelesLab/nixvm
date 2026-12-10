@@ -156,7 +156,11 @@ Useful environment variables (both harnesses):
   `overlay(passthrough(NIXVM_ROOT) read-only, tmpfs)` instead of a bare tmpfs,
   so the guest sees a real Alpine tree with a copy-on-write upper.
 - `NIXVM_CPUS=N` — run guest compute on `N` host worker threads (the SMP
-  scheduler); default is `1` (single-threaded cooperative scheduling).
+  scheduler); default is `1` (single-threaded cooperative scheduling). The
+  `nixvm` CLI's `--cpus N` (on `run` and the one-shot commands) and
+  `SandboxBuilder::ncpus` override it. The guest sees `N` CPUs everywhere it
+  looks: `nproc`, `sched_getaffinity`, `/proc/cpuinfo`,
+  `/sys/devices/system/cpu/online`.
 - `NIXVM_TRACE=1` — log every dispatched syscall (`pid`, `pc`, name, raw
   number, args) to stderr.
 - `NIXVM_INTERP=1` — skip the hardware-backend probe in `vcpu::select` and run
@@ -296,8 +300,8 @@ deprecated and says so on every run). The guest has no `/work`, no host
 directory, and no network (an `ffprobe` URL input — http, https, rtsp, rtmp
 — gets it internet access, the host's loopback and private networks
 excepted); stdout, stderr and the exit code are the tool's. `--timeout`
-(60 s by default), `--mem` (2G), `--max-input` and `--max-output` (1G) come
-before the tool's arguments. Warm, a convert takes about 0.25 s and an
+(60 s by default), `--mem` (2G), `--cpus` (1, or `NIXVM_CPUS`), `--max-input`
+and `--max-output` (1G) come before the tool's arguments. Warm, a convert takes about 0.25 s and an
 `ffprobe -version` 0.4 s: the root `makeroot.sh` makes is kept as a snapshot
 in the package cache (`roots/`) and loaded into a fresh tmpfs each run, and
 the libraries the tools map are read from their packages only where they're

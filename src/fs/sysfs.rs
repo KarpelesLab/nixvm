@@ -44,19 +44,6 @@ impl Node {
     }
 }
 
-/// The guest's logical-CPU count for `devices/system/cpu/*`. Set once from
-/// nixvm's own `ncpus` ([`SysFs::new`]) so `sysfs` agrees with `sched_getaffinity`
-/// and `/proc/cpuinfo` — reporting the *host's* core count here made the guest
-/// (via glibc `sysconf(_SC_NPROCESSORS_ONLN)`, which reads this file) think it
-/// had far more CPUs than the scheduler provides, oversubscribing thread pools.
-static GUEST_NPROC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-
-fn nproc() -> usize {
-    GUEST_NPROC
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .max(1)
-}
-
 /// A disk's `queue/` attributes: what Linux shows for a virtio disk with no
 /// I/O scheduler.
 const QUEUE_ATTRS: &[(&str, &str)] = &[
@@ -128,6 +115,8 @@ impl Builder {
 #[derive(Debug)]
 pub struct SysFs {
     disks: Option<super::blockdev::SharedDisks>,
+    /// The tree for this VM's logical-CPU count (see [`SysFs::new`]).
+    tree: &'static BTreeMap<String, Node>,
 }
 
 /// A node of the part of the tree made from the VM's disks.
@@ -149,13 +138,17 @@ impl Default for SysFs {
 }
 
 impl SysFs {
-    /// Build a sysfs reporting `ncpu` logical CPUs (nixvm's own core count), so
-    /// `devices/system/cpu/*` matches `sched_getaffinity`/`cpuinfo`. Set before
-    /// the (lazily-built, process-global) CPU tree is first read.
+    /// Build a sysfs reporting `ncpu` logical CPUs (the VM's own count), so
+    /// `devices/system/cpu/*` matches `sched_getaffinity` and `/proc/cpuinfo`:
+    /// glibc's `sysconf(_SC_NPROCESSORS_ONLN)` reads `cpu/online`, and the
+    /// host's count there would oversubscribe the guest's thread pools. Each
+    /// VM sees its own count, however many VMs of other sizes the process runs.
     #[must_use]
     pub fn new(ncpu: usize) -> Self {
-        GUEST_NPROC.store(ncpu.max(1), std::sync::atomic::Ordering::Relaxed);
-        Self { disks: None }
+        Self {
+            disks: None,
+            tree: Self::tree(ncpu.max(1)),
+        }
     }
 
     /// `rel` in the part of the tree made from the VM's disks, if it's there:
@@ -259,15 +252,20 @@ impl SysFs {
         DISK_INODES + (h & 0xff_ffff)
     }
 
-    /// The shared static tree, built once on first access. Directories carry
-    /// distinct small inodes; files carry their fixed contents.
-    fn tree() -> &'static BTreeMap<String, Node> {
-        static TREE: OnceLock<BTreeMap<String, Node>> = OnceLock::new();
-        TREE.get_or_init(Self::build_tree)
+    /// The static tree for `ncpu` logical CPUs, built once per count and
+    /// shared by every VM of that size (a VM has at most a few hundred CPUs,
+    /// so there are few). Directories carry distinct small inodes; files
+    /// carry their fixed contents.
+    fn tree(ncpu: usize) -> &'static BTreeMap<String, Node> {
+        type Trees = std::sync::Mutex<BTreeMap<usize, &'static BTreeMap<String, Node>>>;
+        static TREES: OnceLock<Trees> = OnceLock::new();
+        let mut trees = TREES.get_or_init(Trees::default).lock().unwrap();
+        trees
+            .entry(ncpu)
+            .or_insert_with(|| Box::leak(Box::new(Self::build_tree(ncpu))))
     }
 
-    fn build_tree() -> BTreeMap<String, Node> {
-        let ncpu = nproc();
+    fn build_tree(ncpu: usize) -> BTreeMap<String, Node> {
         let online = cpu_range(ncpu);
         let mut b = Builder::new();
 
@@ -416,13 +414,13 @@ impl MountFs for SysFs {
         match self.disk_node(rel) {
             Some(DiskNode::Link(target)) => Ok(target),
             Some(_) => Err(io::Error::from_raw_os_error(22)), // EINVAL
-            None if Self::tree().contains_key(rel) => Err(io::Error::from_raw_os_error(22)),
+            None if self.tree.contains_key(rel) => Err(io::Error::from_raw_os_error(22)),
             None => Err(enoent()),
         }
     }
 
     fn stat(&mut self, rel: &str) -> Option<Attrs> {
-        if !Self::tree().contains_key(rel)
+        if !self.tree.contains_key(rel)
             && let Some(node) = self.disk_node(rel)
         {
             let (kind, mode, size) = match node {
@@ -445,7 +443,7 @@ impl MountFs for SysFs {
                 blocks: None,
             });
         }
-        let node = Self::tree().get(rel)?;
+        let node = self.tree.get(rel)?;
         let (kind, mode, size) = match node {
             Node::Dir { .. } => (NodeKind::Dir, S_IFDIR | 0o755, 0),
             Node::File { data, .. } => (NodeKind::File, S_IFREG | 0o444, data.len() as u64),
@@ -473,7 +471,7 @@ impl MountFs for SysFs {
             buf[..n].copy_from_slice(&data[off..off + n]);
             return Ok(n);
         }
-        match Self::tree().get(rel) {
+        match self.tree.get(rel) {
             Some(Node::File { data, .. }) => {
                 let off = off as usize;
                 if off >= data.len() {
@@ -489,7 +487,7 @@ impl MountFs for SysFs {
     }
 
     fn readdir(&mut self, rel: &str) -> io::Result<Vec<DirEntry>> {
-        let tree = Self::tree();
+        let tree = self.tree;
         let mut out = Vec::new();
         if let Some(DiskNode::Dir(entries)) = self.disk_node(rel) {
             for (name, kind) in entries {
@@ -579,8 +577,8 @@ mod tests {
 
     #[test]
     fn cpu_online_matches_nproc() {
-        let mut fs = SysFs::new(1);
-        let ncpu = nproc();
+        let ncpu = 3;
+        let mut fs = SysFs::new(ncpu);
         let mut buf = [0u8; 64];
         for name in ["online", "possible", "present"] {
             let path = format!("devices/system/cpu/{name}");
@@ -590,10 +588,29 @@ mod tests {
         }
     }
 
+    /// VMs of different sizes in one process each see their own count, in
+    /// whatever order they're made.
+    #[test]
+    fn each_vm_sees_its_own_cpu_count() {
+        let mut buf = [0u8; 16];
+        let mut online = |fs: &mut SysFs| {
+            let n = fs
+                .read_at("devices/system/cpu/online", 0, &mut buf)
+                .unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        };
+        let (mut four, mut one) = (SysFs::new(4), SysFs::new(1));
+        assert_eq!(online(&mut four), "0-3\n");
+        assert_eq!(online(&mut one), "0\n");
+        assert_eq!(online(&mut SysFs::new(4)), "0-3\n");
+        assert!(four.stat("devices/system/cpu/cpu3").is_some());
+        assert!(one.stat("devices/system/cpu/cpu1").is_none());
+    }
+
     #[test]
     fn per_cpu_dirs_match_nproc() {
-        let mut fs = SysFs::new(1);
-        let ncpu = nproc();
+        let ncpu = 3;
+        let mut fs = SysFs::new(ncpu);
         let mut names: Vec<_> = fs
             .readdir("devices/system/cpu")
             .unwrap()

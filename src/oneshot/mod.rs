@@ -77,6 +77,7 @@ pub struct Job {
     network: bool,
     timeout: Duration,
     mem_bytes: u64,
+    ncpus: Option<usize>,
     max_output: u64,
     stdout: Option<Sink>,
     stderr: Option<Sink>,
@@ -102,6 +103,7 @@ impl std::fmt::Debug for Job {
             .field("network", &self.network)
             .field("timeout", &self.timeout)
             .field("mem_bytes", &self.mem_bytes)
+            .field("ncpus", &self.ncpus)
             .field("max_output", &self.max_output)
             .finish_non_exhaustive()
     }
@@ -197,6 +199,7 @@ impl Job {
             network: false,
             timeout: DEFAULT_TIMEOUT,
             mem_bytes: DEFAULT_MEM,
+            ncpus: None,
             max_output: DEFAULT_MAX_OUTPUT,
             stdout: None,
             stderr: None,
@@ -266,6 +269,14 @@ impl Job {
     #[must_use]
     pub fn mem_bytes(mut self, bytes: u64) -> Self {
         self.mem_bytes = bytes;
+        self
+    }
+
+    /// Run the guest on `n` virtual CPUs (host worker threads; at least 1),
+    /// as `nproc` shows it. Unset, `NIXVM_CPUS` decides (1 without it).
+    #[must_use]
+    pub fn ncpus(mut self, n: usize) -> Self {
+        self.ncpus = Some(n.max(1));
         self
     }
 
@@ -355,6 +366,9 @@ impl Job {
             .mount(OUT_DIR, move || {
                 Box::new(out_guest.clone()) as Box<dyn MountFs>
             });
+        if let Some(n) = self.ncpus {
+            builder = builder.ncpus(n);
+        }
         for kv in self.env {
             builder = builder.env(kv);
         }

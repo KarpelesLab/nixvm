@@ -5,13 +5,13 @@
 //! later phase. Usage:
 //!
 //! ```text
-//! nixvm run [--mem <bytes>] [--workdir <dir>] [--root <dir>] [--arch <arch>] -- <cmd> [args...]
+//! nixvm run [--mem <bytes>] [--cpus <n>] [--workdir <dir>] [--root <dir>] [--arch <arch>] -- <cmd> [args...]
 //! nixvm run --root <dir> --display 1024x768 [--display-png <path>] -- <gui app> [args...]
 //! nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>] [-- <args>...]
 //! nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>] [-- <cmd> [args...]]
 //! nixvm pull <name> [--arch <arch>]
-//! nixvm convert|magick [--timeout <dur>] [--mem <size>] [--max-output <size>] [--] <args...> <output>
-//! nixvm ffprobe [--timeout <dur>] [--mem <size>] [--] <args...>
+//! nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>] [--max-output <size>] [--] <args...> <output>
+//! nixvm ffprobe [--timeout <dur>] [--mem <size>] [--cpus <n>] [--] <args...>
 //! nixvm shell
 //! nixvm version
 //! ```
@@ -62,6 +62,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 builder = builder.mem_bytes(v);
+                i += 2;
+            }
+            Some("--cpus") => {
+                let Some(n) = args.get(i + 1).and_then(|s| parse_cpus(s)) else {
+                    eprintln!("nixvm: --cpus needs a count from 1 to {MAX_CPUS}");
+                    return ExitCode::FAILURE;
+                };
+                builder = builder.ncpus(n);
                 i += 2;
             }
             Some("--workdir") => {
@@ -274,6 +282,7 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
     let mut mem = oneshot::DEFAULT_MEM;
     let mut max_output = oneshot::DEFAULT_MAX_OUTPUT;
     let mut max_input = oneshot::DEFAULT_MAX_OUTPUT;
+    let mut cpus = None;
     let mut azusa = Azusa::default();
     let mut i = 0;
     // nixvm's own options come first; the tool's (single-dash) follow.
@@ -309,6 +318,13 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
                 Some(v) => max_input = v,
                 None => return ExitCode::FAILURE,
             },
+            "--cpus" => {
+                let Some(n) = args.get(i + 1).and_then(|s| parse_cpus(s)) else {
+                    eprintln!("nixvm: --cpus needs a count from 1 to {MAX_CPUS}");
+                    return ExitCode::FAILURE;
+                };
+                cpus = Some(n);
+            }
             "--arch" => {
                 let Some(arch) = args.get(i + 1).and_then(|s| Arch::from_name(s)) else {
                     eprintln!("nixvm: --arch needs aarch64 (arm64) or x86_64 (amd64)");
@@ -354,6 +370,10 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
             eprintln!("nixvm: {e}");
             return ExitCode::FAILURE;
         }
+    };
+    let job = match cpus {
+        Some(n) => job.ncpus(n),
+        None => job,
     };
     let outcome = job
         .timeout(timeout)
@@ -502,24 +522,38 @@ fn parse_size(s: &str) -> Option<u64> {
     num.trim().parse::<u64>().ok().map(|n| n * mult)
 }
 
+/// The most virtual CPUs `--cpus` takes.
+const MAX_CPUS: usize = 256;
+
+/// A `--cpus` count: 1 to [`MAX_CPUS`].
+fn parse_cpus(s: &str) -> Option<usize> {
+    s.parse::<usize>()
+        .ok()
+        .filter(|n| (1..=MAX_CPUS).contains(n))
+}
+
 fn print_usage() {
     eprintln!(
         "nixvm — a portable Linux syscall sandbox\n\n\
          USAGE:\n    \
-         nixvm run [--mem <size>] [--workdir <dir>] [--root <dir>] [--arch <arch>]\n              \
-                   [--env KEY=VAL]... [--display WxH [--display-png PATH]]\n              \
+         nixvm run [--mem <size>] [--cpus <n>] [--workdir <dir>] [--root <dir>]\n              \
+                   [--arch <arch>] [--env KEY=VAL]... [--display WxH [--display-png PATH]]\n              \
                    -- <cmd> [args...]\n    \
          nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>]\n              \
                    [--env KEY=VAL]... [-- <args>...]\n    \
          nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>]\n              \
                    [-- <cmd> [args...]]\n    \
          nixvm pull <name> [--arch <arch>]\n    \
-         nixvm convert|magick [--timeout <dur>] [--mem <size>] [--max-output <size>]\n              \
+         nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>]\n              \
+                   [--max-input <size>] [--max-output <size>]\n              \
                    [--] <imagemagick args...> <output>\n    \
-         nixvm ffprobe [--timeout <dur>] [--mem <size>] [--] <ffprobe args...>\n    \
+         nixvm ffprobe [--timeout <dur>] [--mem <size>] [--cpus <n>] [--max-input <size>]\n              \
+                   [--] <ffprobe args...>\n    \
          nixvm shell\n    \
          nixvm version\n\n\
          The current directory is exposed inside the sandbox at /work.\n\
+         --cpus N runs the guest on N virtual CPUs (host threads; nproc shows N);\n\
+         the default is NIXVM_CPUS, else 1.\n\
          --root uses an extracted host rootfs directory as the guest root.\n\
          --display WxH gives the guest a Wayland display nixvm composites itself\n\
          (WAYLAND_DISPLAY is set); --display-png PATH saves its frame there.\n\
