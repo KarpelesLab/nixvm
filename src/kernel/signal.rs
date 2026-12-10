@@ -26,6 +26,11 @@ use crate::abi::errno::Errno;
 use crate::vcpu::GuestMemory;
 use crate::vcpu::mem::{PAGE_SIZE, Prot};
 
+mod arm;
+
+#[cfg(test)]
+pub(super) use arm::Vfp32;
+
 /// `sigaction` flag: `sa_restorer` holds the handler's return trampoline.
 const SA_RESTORER: u64 = 0x0400_0000;
 
@@ -1273,6 +1278,8 @@ impl Kernel {
         // blocked-then-interrupted syscall (`set_syscall_ret` — which does `pc +=
         // 4` — runs only on completion), so `pc` already sits on the `svc`; no
         // rewind is needed. x8 still holds the syscall number for the re-issue.
+        // So does an AArch32 `svc` (2 bytes in Thumb state, 4 in ARM state),
+        // with `r7` and `r0` untouched.
         if cx.restart_syscall && self.arch == Arch::X86_64 {
             vcpu.set_pc(syscall_pc);
         } else if self.arch == Arch::X86_64 {
@@ -1320,6 +1327,10 @@ impl Kernel {
         vcpu: &mut dyn crate::vcpu::Vcpu,
         mem: &mut GuestMemory,
     ) -> bool {
+        // A 32-bit ARM task gets an ARM frame.
+        if self.arch == Arch::Aarch64 && vcpu.aarch32() {
+            return self.push_sigframe_arm(cx, sig, &si, restore_mask, vcpu, mem);
+        }
         if self.arch == Arch::Aarch64 {
             return self.push_sigframe_aarch64(cx, sig, si, restore_mask, vcpu, mem);
         }

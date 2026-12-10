@@ -792,6 +792,9 @@ pub struct ProcData {
     /// The guest architecture `cpuinfo` describes; `None` until the kernel
     /// says (then the build's own architecture is assumed).
     pub arch: Option<crate::abi::Arch>,
+    /// The reader has the `PER_LINUX32` personality: an arm64 `cpuinfo`
+    /// then describes the 32-bit CPU (its model name, the AArch32 features).
+    pub compat32: bool,
     /// `self/syscall`: the read it is making.
     pub syscall: String,
     /// `sys/kernel/seccomp/actions_logged`'s body; `None` until the kernel
@@ -839,6 +842,7 @@ impl Default for ProcData {
             nproc: 1,
             auxv: Vec::new(),
             arch: None,
+            compat32: false,
             seccomp_logged: None,
             mmap_min_addr: None,
             syscall: String::new(),
@@ -888,6 +892,8 @@ pub struct ProcSelf {
     pub auxv: Vec<u8>,
     /// The guest architecture (selects the `cpuinfo` shape and features).
     pub arch: Option<crate::abi::Arch>,
+    /// The reader's personality is `PER_LINUX32` (see [`ProcData`]).
+    pub compat32: bool,
     /// `self/syscall`.
     pub syscall: String,
     /// `sys/kernel/seccomp/actions_logged`.
@@ -977,6 +983,7 @@ impl ProcFs {
         }
         if live.arch.is_some() {
             d.arch = live.arch;
+            d.compat32 = live.compat32;
         }
         d.argv0 = d
             .cmdline
@@ -1125,7 +1132,8 @@ impl ProcFs {
                 return Some(format!("{}\n", self.data.domainname).into_bytes());
             }
             "cpuinfo" => {
-                return Some(cpuinfo_body(self.data.nproc, self.data.arch).into_bytes());
+                let body = cpuinfo_body(self.data.nproc, self.data.arch, self.data.compat32);
+                return Some(body.into_bytes());
             }
             "partitions" | "diskstats" if self.disks.is_some() => {
                 let disks = self.disks.as_ref()?.lock().unwrap();
@@ -1317,7 +1325,7 @@ fn static_content(rel: &str) -> Option<&'static [u8]> {
 
 /// Render `cpuinfo`, one block per core, matching the injected `nproc`
 /// (never fewer than one core).
-fn cpuinfo_body(nproc: usize, arch: Option<crate::abi::Arch>) -> String {
+fn cpuinfo_body(nproc: usize, arch: Option<crate::abi::Arch>, compat32: bool) -> String {
     let arch = arch.unwrap_or(if cfg!(target_arch = "x86_64") {
         crate::abi::Arch::X86_64
     } else {
@@ -1325,7 +1333,7 @@ fn cpuinfo_body(nproc: usize, arch: Option<crate::abi::Arch>) -> String {
     });
     let mut out = String::new();
     for i in 0..nproc.max(1) {
-        write_cpuinfo_block(&mut out, i, arch);
+        write_cpuinfo_block(&mut out, i, arch, compat32);
     }
     out
 }
@@ -1426,10 +1434,80 @@ fn aarch64_features() -> String {
     names.collect::<Vec<_>>().join(" ")
 }
 
+/// arm64's `compat_hwcap_str` and `compat_hwcap2_str`: the 32-bit ARM
+/// `/proc/cpuinfo` feature names by `AT_HWCAP` and `AT_HWCAP2` bit (`None`
+/// for those an arm64 CPU can't have).
+const ARM32_HWCAP_NAMES: [Option<&str>; 28] = [
+    Some("swp"),
+    Some("half"),
+    Some("thumb"),
+    None,
+    Some("fastmult"),
+    None,
+    Some("vfp"),
+    Some("edsp"),
+    None,
+    None,
+    None,
+    None,
+    Some("neon"),
+    Some("vfpv3"),
+    None,
+    Some("tls"),
+    Some("vfpv4"),
+    Some("idiva"),
+    Some("idivt"),
+    None,
+    Some("lpae"),
+    Some("evtstrm"),
+    Some("fphp"),
+    Some("asimdhp"),
+    Some("asimddp"),
+    Some("asimdfhm"),
+    Some("asimdbf16"),
+    Some("i8mm"),
+];
+const ARM32_HWCAP2_NAMES: [&str; 7] = ["aes", "pmull", "sha1", "sha2", "crc32", "sb", "ssbs"];
+
+/// What a 32-bit ARM program's `cpuinfo` lists: the names of the compat
+/// hwcaps it is given ([`crate::loader::compat_hwcaps`]).
+fn arm32_features() -> String {
+    let (hwcap, hwcap2, _) = crate::loader::compat_hwcaps(crate::abi::Abi32::Arm);
+    let names = ARM32_HWCAP_NAMES
+        .iter()
+        .enumerate()
+        .filter(|&(bit, _)| hwcap >> bit & 1 == 1)
+        .filter_map(|(_, n)| *n)
+        .chain(
+            ARM32_HWCAP2_NAMES
+                .iter()
+                .enumerate()
+                .filter(|&(bit, _)| hwcap2 >> bit & 1 == 1)
+                .map(|(_, n)| *n),
+        );
+    names.collect::<Vec<_>>().join(" ")
+}
+
 /// Append one core's block to `cpuinfo`, in the shape of the guest's
 /// architecture.
-fn write_cpuinfo_block(out: &mut String, i: usize, arch: crate::abi::Arch) {
-    if arch == crate::abi::Arch::X86_64 {
+fn write_cpuinfo_block(out: &mut String, i: usize, arch: crate::abi::Arch, compat32: bool) {
+    if arch == crate::abi::Arch::Aarch64 && compat32 {
+        // arm64's `c_show` for a `PER_LINUX32` reader: the model name with
+        // `COMPAT_ELF_PLATFORM`, and the AArch32 features.
+        let _ = write!(
+            out,
+            "processor\t: {i}\n\
+             model name\t: ARMv8 Processor rev 0 (v8l)\n\
+             BogoMIPS\t: 100.00\n\
+             Features\t: {}\n\
+             CPU implementer\t: 0x41\n\
+             CPU architecture: 8\n\
+             CPU variant\t: 0x0\n\
+             CPU part\t: 0xd08\n\
+             CPU revision\t: 0\n\n",
+            arm32_features()
+        );
+    } else if arch == crate::abi::Arch::X86_64 {
         let _ = write!(
             out,
             "processor\t: {i}\n\
@@ -2126,6 +2204,7 @@ mod tests {
             nproc: 4,
             auxv: Vec::new(),
             arch: None,
+            compat32: false,
             syscall: String::new(),
             seccomp_logged: None,
             mmap_min_addr: None,
@@ -2288,6 +2367,7 @@ mod tests {
             fds: vec![(0, "/dev/null".to_string()), (3, "pipe:[9]".to_string())],
             auxv: vec![6, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0],
             arch: None,
+            compat32: false,
             syscall: String::new(),
             seccomp_logged: None,
             mmap_min_addr: None,
@@ -2680,6 +2760,26 @@ mod tests {
         let mut fs = ProcFs::new(1);
         let text = String::from_utf8(read_all(&mut fs, "cpuinfo")).unwrap();
         assert!(text.contains("Features") || text.contains("flags"));
+    }
+
+    /// A `PER_LINUX32` reader on arm64 sees the 32-bit CPU: the model name
+    /// with `v8l`, and the AArch32 features a 32-bit ARM program is given.
+    #[test]
+    fn compat_cpuinfo_lists_the_aarch32_features() {
+        let mut fs = ProcFs::new(2);
+        fs.data.arch = Some(crate::abi::Arch::Aarch64);
+        fs.data.compat32 = true;
+        let text = String::from_utf8(read_all(&mut fs, "cpuinfo")).unwrap();
+        assert_eq!(
+            text.matches("model name\t: ARMv8 Processor rev 0 (v8l)\n")
+                .count(),
+            2
+        );
+        let line = text.lines().find(|l| l.starts_with("Features")).unwrap();
+        assert_eq!(
+            line,
+            "Features\t: half thumb fastmult vfp edsp vfpv3 tls vfpv4 idiva idivt lpae evtstrm"
+        );
     }
 
     /// The arm64 `Features` line names exactly the `AT_HWCAP`/`AT_HWCAP2`

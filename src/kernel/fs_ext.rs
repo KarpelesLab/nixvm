@@ -649,6 +649,7 @@ impl Kernel {
             fds,
             auxv: cx.cur.auxv.clone(),
             arch: Some(self.arch),
+            compat32: cx.cur.personality & 0xff == super::PER_LINUX32,
             syscall: syscall_line(&cx.cur),
             seccomp_logged: Some(super::seccomp::logged_names(
                 self.seccomp_logged
@@ -731,9 +732,16 @@ impl Kernel {
             (vvar, vvar + page, "r--p", "[vvar]"),
             (vdso, vdso + page, "r-xp", "[vdso]"),
         ];
-        // An i386 program's vDSO is its 32-bit one, an ordinary mapping.
-        let fixed = if mem.ia32() { &fixed[..0] } else { &fixed[..] };
+        // An i386 program's vDSO is its 32-bit one, an ordinary mapping; an
+        // ARM one has none, but its `[vectors]` and `[sigpage]`.
+        let fixed = if mem.ia32() || mem.arm32() {
+            &fixed[..0]
+        } else {
+            &fixed[..]
+        };
         let vdso32 = mem.vdso32();
+        let sigpage = mem.sigpage();
+        let vectors = mem.arm32().then_some(crate::vcpu::kuser32::VECTORS_BASE);
         for &(start, end, perms, name) in fixed {
             let mut l = format!("{start:08x}-{end:08x} {perms} 00000000 00:00 0");
             pad_maps_line(&mut l);
@@ -781,6 +789,10 @@ impl Kernel {
                 "[heap]"
             } else if r.end == stack_top {
                 "[stack]"
+            } else if vectors == Some(r.start) && r.end - r.start == page {
+                crate::vcpu::kuser32::VECTORS.name
+            } else if sigpage == Some(r.start) && r.end - r.start == page {
+                crate::vcpu::kuser32::SIGPAGE.name
             } else if vdso32 == Some(r.start) {
                 "[vdso]"
             } else if vdso32 == Some(r.end) && r.end - r.start == page {

@@ -574,17 +574,28 @@ fn snapshot(arch: Arch, vcpu: &mut dyn Vcpu, phase: Phase, fs_base: u64) -> [u64
             }
         }
         Arch::Aarch64 => {
-            for (i, slot) in r.iter_mut().enumerate().take(31) {
+            // An AArch32 task has `r0`-`r14` (`r13` its `sp` again).
+            for (i, slot) in r.iter_mut().enumerate().take(gprs(vcpu)) {
                 *slot = vcpu.reg(i);
             }
             r[31] = vcpu.sp();
             // In a syscall the pc is still on the `svc`; Linux shows the
             // address after it.
-            r[32] = vcpu.pc() + if phase == Phase::User { 0 } else { 4 };
+            r[32] = match phase {
+                Phase::User => vcpu.pc(),
+                _ if vcpu.aarch32() => vcpu.syscall_ip(),
+                _ => vcpu.pc() + 4,
+            };
             r[33] = vcpu.rflags();
         }
     }
     r
+}
+
+/// How many general registers an aarch64 vcpu has: `x0`-`x30`, or in
+/// AArch32 state `r0`-`r14`.
+fn gprs(vcpu: &dyn Vcpu) -> usize {
+    if vcpu.aarch32() { 15 } else { 31 }
 }
 
 /// Put the tracer's register changes back into a vcpu that is in a syscall:
@@ -604,7 +615,8 @@ fn apply_in_syscall(arch: Arch, vcpu: &mut dyn Vcpu, r: &[u64; NREGS]) {
             put_data_segments(vcpu, r);
         }
         Arch::Aarch64 => {
-            for (i, &v) in r.iter().enumerate().take(31) {
+            let n = gprs(vcpu);
+            for (i, &v) in r.iter().enumerate().take(n) {
                 vcpu.set_reg(i, v);
             }
             vcpu.set_sp(r[31]);
@@ -642,7 +654,8 @@ fn apply_user(arch: Arch, vcpu: &mut dyn Vcpu, r: &[u64; NREGS]) {
             vcpu.set_pc(r[X86_RIP]);
         }
         Arch::Aarch64 => {
-            for (i, &v) in r.iter().enumerate().take(31) {
+            let n = gprs(vcpu);
+            for (i, &v) in r.iter().enumerate().take(n) {
                 vcpu.set_reg(i, v);
             }
             vcpu.set_sp(r[31]);
@@ -984,6 +997,15 @@ impl Kernel {
         {
             return r;
         }
+        // A 32-bit ARM tracer (`compat_arch_ptrace`): 32-bit words, its own
+        // register requests.
+        if cx.arm32
+            && arch == Arch::Aarch64
+            && let Some(r) = Self::ptrace_arm(sh, idx, req, data, mem)
+        {
+            return r;
+        }
+        let compat = compat || (cx.arm32 && arch == Arch::Aarch64);
         let word = if compat { 4 } else { 8 };
         match req {
             PTRACE_PEEKTEXT | PTRACE_PEEKDATA => {
@@ -1304,6 +1326,82 @@ impl Kernel {
                     }
                 }
             }
+            _ => return None,
+        })
+    }
+
+    /// A 32-bit ARM tracer's register requests of its (AArch32) tracee:
+    /// `PTRACE_GETREGS`/`SETREGS` (ARM's `struct pt_regs`: `r0`-`r15`,
+    /// `cpsr`, `orig_r0`) and `PTRACE_GETVFPREGS`/`SETVFPREGS` (`struct
+    /// user_vfp`: `d0`-`d31`, `fpscr`); `None` for the others. Its regsets
+    /// and `PEEKUSER`/`POKEUSER` aren't modelled (`EIO`).
+    fn ptrace_arm(
+        sh: &mut Shared,
+        idx: usize,
+        req: u64,
+        data: u64,
+        mem: &mut GuestMemory,
+    ) -> Option<i64> {
+        const PTRACE_GETVFPREGS: u64 = 27;
+        const PTRACE_SETVFPREGS: u64 = 28;
+        const ARM_REGS_SIZE: usize = 18 * 4;
+        const USER_VFP_SIZE: usize = 32 * 8 + 4;
+        let t = Self::tracee_state(sh, idx);
+        let put = |mem: &mut GuestMemory, bytes: &[u8]| {
+            if mem.write(data, bytes).is_ok() {
+                0
+            } else {
+                err(Errno::EFAULT)
+            }
+        };
+        Some(match req {
+            PTRACE_GETREGS => {
+                let mut b = Vec::with_capacity(ARM_REGS_SIZE);
+                for r in &t.regs[..13] {
+                    b.extend_from_slice(&(*r as u32).to_le_bytes());
+                }
+                for v in [t.regs[31], t.regs[14], t.regs[32], t.regs[33], t.regs[0]] {
+                    b.extend_from_slice(&(v as u32).to_le_bytes());
+                }
+                put(mem, &b)
+            }
+            PTRACE_SETREGS => {
+                let Ok(b) = mem.read_vec(data, ARM_REGS_SIZE) else {
+                    return Some(err(Errno::EFAULT));
+                };
+                let w = |i: usize| {
+                    u64::from(u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()))
+                };
+                for (i, r) in t.regs[..13].iter_mut().enumerate() {
+                    *r = w(i);
+                }
+                t.regs[13] = w(13);
+                t.regs[31] = w(13);
+                t.regs[14] = w(14);
+                t.regs[32] = w(15);
+                // `valid_user_regs`: back to user mode, whatever is asked.
+                let cpsr = w(16) as u32;
+                let s = crate::abi::arch::arm::signal::CPSR_SIGRETURN_KEEP;
+                t.regs[33] = u64::from(cpsr & s | crate::abi::arch::arm::signal::CPSR_MODE_USR);
+                t.regs_dirty = true;
+                0
+            }
+            PTRACE_GETVFPREGS => {
+                let mut fp = t.fp.clone();
+                fp.resize(USER_VFP_SIZE, 0);
+                put(mem, &fp[..USER_VFP_SIZE])
+            }
+            PTRACE_SETVFPREGS => {
+                let Ok(b) = mem.read_vec(data, USER_VFP_SIZE) else {
+                    return Some(err(Errno::EFAULT));
+                };
+                t.fp = b;
+                t.apply_fp = true;
+                0
+            }
+            // `struct pt_regs` through the native-sized requests: not ARM's.
+            PTRACE_GETFPREGS | PTRACE_SETFPREGS | PTRACE_PEEKUSER | PTRACE_POKEUSER
+            | PTRACE_GETREGSET | PTRACE_SETREGSET => err(Errno::EIO),
             _ => return None,
         })
     }

@@ -70,6 +70,8 @@ const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
 const AUDIT_ARCH_I386: u32 = 0x4000_0003;
+/// A 32-bit ARM (AArch32) task's calls (`EM_ARM | __AUDIT_ARCH_LE`).
+const AUDIT_ARCH_ARM: u32 = 0x4000_0028;
 /// The longest program Linux accepts (`BPF_MAXINSNS`).
 const BPF_MAXINSNS: usize = 4096;
 /// The most instructions a syscall may run through across all of a task's
@@ -814,9 +816,11 @@ impl Kernel {
         self.seccomp_check_as(cx, sys, raw, args, pc, false, mem)
     }
 
-    /// [`Kernel::seccomp_check`] for a call through the i386 entry when
-    /// `compat`: `raw` is its i386 number and `args` the registers it came
-    /// in (`%ebx`..`%ebp`), and the filters see `AUDIT_ARCH_I386`.
+    /// [`Kernel::seccomp_check`] for a 32-bit call when `compat`: through the
+    /// i386 entry on x86-64 (`raw` its i386 number, `args` the registers it
+    /// came in, `%ebx`..`%ebp`; the filters see `AUDIT_ARCH_I386`), or a
+    /// 32-bit ARM task's on aarch64 (its EABI number, `r0`-`r5`;
+    /// `AUDIT_ARCH_ARM`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn seccomp_check_as(
         &self,
@@ -832,8 +836,9 @@ impl Kernel {
         const SIGKILL: i32 = 9;
         const SYS_SECCOMP: i32 = 1;
         if cx.cur.seccomp.mode == SECCOMP_MODE_STRICT {
-            // `mode1_syscalls_32` for an i386 call: `read`, `write`, `exit`
-            // and the old `sigreturn` (not `rt_sigreturn`).
+            // `mode1_syscalls_32` for an i386 or ARM call: `read`, `write`,
+            // `exit` and the old `sigreturn` (not `rt_sigreturn`), the same
+            // numbers in both tables.
             let allowed = if compat {
                 matches!(raw, 3 | 4 | 1 | 119)
             } else {
@@ -858,7 +863,8 @@ impl Kernel {
             return self.seccomp_notif_wait(cx, w);
         }
         let arch = match self.arch {
-            _ if compat => AUDIT_ARCH_I386,
+            Arch::X86_64 if compat => AUDIT_ARCH_I386,
+            Arch::Aarch64 if compat => AUDIT_ARCH_ARM,
             Arch::X86_64 => AUDIT_ARCH_X86_64,
             Arch::Aarch64 => AUDIT_ARCH_AARCH64,
         };

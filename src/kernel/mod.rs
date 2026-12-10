@@ -1104,6 +1104,8 @@ const STACK_GUARD_GAP: u64 = 256 * PAGE_SIZE;
 
 /// `sigaltstack` disabled (`SS_DISABLE`).
 const SS_DISABLE: u64 = 2;
+/// `PER_LINUX32`: the personality of a 32-bit platform (`linux32`).
+const PER_LINUX32: u32 = 0x0008;
 /// `sigaction` flag: run the handler on the alternate signal stack.
 const SA_ONSTACK: u64 = 0x0800_0000;
 /// `sigaction` flag: restart an interruptible syscall after the handler returns
@@ -1883,6 +1885,9 @@ pub(super) struct ServiceCtx {
     /// The syscall being serviced came through the i386 entry (`int $0x80`):
     /// the calls only that table has (`set_thread_area`) are there.
     ia32: bool,
+    /// The syscall being serviced is a 32-bit ARM task's (an AArch32 `svc`):
+    /// the ARM EABI table ([`crate::abi::arch::arm`]).
+    arm32: bool,
 }
 
 impl ServiceCtx {
@@ -1917,6 +1922,7 @@ impl ServiceCtx {
             unix_mmsg: Vec::new(),
             slice_syscalls: 0,
             ia32: false,
+            arm32: false,
         }
     }
 }
@@ -3022,7 +3028,7 @@ impl Kernel {
         let ncpus = self.ncpus;
         let mut info = std::mem::take(&mut self.seed);
         let mut vcpu = vcpu;
-        info.auxv = Self::start_first(vcpu.as_mut(), &mut mem);
+        info.auxv = Self::start_first(vcpu.as_mut(), &mut mem, &mut info);
         {
             let sh = self.shared.get_mut().unwrap();
             info.pid = 1;
@@ -3345,7 +3351,7 @@ impl Kernel {
         info.mm = sh.spaces.len();
         info.run = RunState::Running;
         let mut vcpu = vcpu;
-        info.auxv = Self::start_first(vcpu.as_mut(), &mut mem);
+        info.auxv = Self::start_first(vcpu.as_mut(), &mut mem, &mut info);
         // Check the initial fd table (the standard streams) into slot 0; the
         // scheduler checks it out into `cur.fds` for each slice.
         info.files = sh.file_tables.len();
@@ -3635,6 +3641,9 @@ impl Kernel {
                 // (its number, `%ebx`..`%ebp`, `AUDIT_ARCH_I386`); the
                 // embedder's policy sees the x86-64 call it amounts to.
                 cx.ia32 = vcpu.syscall_ia32();
+                // An AArch32 `svc`: the ARM EABI table, `r7` the number,
+                // `r0`-`r5` the arguments, `AUDIT_ARCH_ARM`.
+                cx.arm32 = vcpu.syscall_aarch32();
                 // The vDSO left a fast entry's sixth argument on the stack
                 // (`__do_fast_syscall_32`), and `%ebp` holds it from here on,
                 // as Linux's `regs->bp`: a tracer sees it there, and a restart
@@ -3670,6 +3679,19 @@ impl Kernel {
                         done = Some(err(Errno::ENOSYS));
                     }
                 }
+                let mut arm = None;
+                if cx.arm32 {
+                    let nr32 = raw & 0xffff_ffff;
+                    regs32 = vcpu.syscall_args().map(|r| r & 0xffff_ffff);
+                    let entry = crate::abi::arch::arm::entry(nr32);
+                    if let Some(nr) = entry.nr64() {
+                        arm = Some((nr32, entry));
+                        raw = nr;
+                    } else if done.is_none() {
+                        self.note_unsupported("ARM syscall", nr32);
+                        done = Some(err(Errno::ENOSYS));
+                    }
+                }
                 let sys = arch::decode(self.arch, raw);
                 let mut args = vcpu.syscall_args();
                 if let Some((
@@ -3680,6 +3702,15 @@ impl Kernel {
                 )) = ia32
                 {
                     args = crate::abi::arch::i386::widen(signed, how, regs32);
+                }
+                if let Some((
+                    _,
+                    crate::abi::arch::arm::Entry::Call {
+                        signed, args: how, ..
+                    },
+                )) = arm
+                {
+                    args = crate::abi::arch::arm::widen(signed, how, regs32);
                 }
                 cx.cur.last_syscall = (raw, args, vcpu.sp(), vcpu.syscall_ip());
                 cx.slice_syscalls = cx.slice_syscalls.saturating_add(1);
@@ -3697,14 +3728,17 @@ impl Kernel {
                     Some(r)
                 } else if cx.cur.seccomp.active() && Self::ptrace_seccomp_pending(cx) {
                     let ip = vcpu.syscall_ip();
-                    let v = match ia32 {
+                    let v = match (ia32, arm) {
                         // `syscall_get_arguments` of a compat task: the
                         // registers whole.
-                        Some((nr32, _)) => {
+                        (Some((nr32, _)), _) => {
                             let a = [3, 1, 2, 6, 7, 5].map(|r| vcpu.reg(r));
                             self.seccomp_check_as(cx, sys, nr32, &a, ip, true, mem)
                         }
-                        None => self.seccomp_check(cx, sys, raw, &args, ip, mem),
+                        (_, Some((nr32, _))) => {
+                            self.seccomp_check_as(cx, sys, nr32, &regs32, ip, true, mem)
+                        }
+                        _ => self.seccomp_check(cx, sys, raw, &args, ip, mem),
                     };
                     // `SECCOMP_RET_TRACE`: the tracer gets the call first.
                     if self.ptrace_seccomp_stop(cx, vcpu) {
@@ -3715,10 +3749,13 @@ impl Kernel {
                     None
                 };
                 let t0 = stats::start();
-                let mut ret = match (verdict, ia32) {
-                    (Some(r), _) => r,
-                    (None, Some((_, entry))) => self.ia32_call(cx, entry, regs32, false, vcpu, mem),
-                    (None, _) => self.dispatch(cx, sys, raw, &args, vcpu, mem),
+                let mut ret = match (verdict, ia32, arm) {
+                    (Some(r), _, _) => r,
+                    (None, Some((_, entry)), _) => {
+                        self.ia32_call(cx, entry, regs32, false, vcpu, mem)
+                    }
+                    (None, _, Some((_, entry))) => self.arm_call(cx, entry, regs32, vcpu, mem),
+                    (None, _, _) => self.dispatch(cx, sys, raw, &args, vcpu, mem),
                 };
                 stats::syscall(raw, t0);
                 // A syscall that wants to block but has a signal with a real
@@ -6646,6 +6683,10 @@ impl Kernel {
                 // An i386 clone's TLS is a `struct user_desc` for a GDT entry
                 // of the child's (`set_new_tls` → `do_set_thread_area`).
                 let _ = Self::clone_thread_area(tls, child_vcpu.as_mut(), mem);
+            } else if cx.arm32 {
+                // An ARM clone's TLS is the child's `TPIDRURO`.
+                child_vcpu.set_tls(tls & 0xffff_ffff);
+                info.fs_base = tls & 0xffff_ffff;
             } else {
                 child_vcpu.set_tls(tls);
                 info.fs_base = tls;
@@ -6728,8 +6769,9 @@ impl Kernel {
         let Some(abs) = self.resolve_exec(&mut vfs, cx, &rel) else {
             return err(Errno::ENOENT);
         };
-        // An i386 caller's arrays hold 32-bit pointers (`compat_sys_execve`).
-        let w = if cx.ia32 { 4 } else { 8 };
+        // An i386 or ARM caller's arrays hold 32-bit pointers
+        // (`compat_sys_execve`).
+        let w = if cx.ia32 || cx.arm32 { 4 } else { 8 };
         let argv = read_string_array(mem, argv_ptr, w);
         let envp = read_string_array(mem, envp_ptr, w);
         if self.trace {
@@ -6768,8 +6810,9 @@ impl Kernel {
         } else {
             self.resolve_path(cx, dirfd, &rel)
         };
-        // An i386 caller's arrays hold 32-bit pointers (`compat_sys_execve`).
-        let w = if cx.ia32 { 4 } else { 8 };
+        // An i386 or ARM caller's arrays hold 32-bit pointers
+        // (`compat_sys_execve`).
+        let w = if cx.ia32 || cx.arm32 { 4 } else { 8 };
         let argv = read_string_array(mem, argv_ptr, w);
         let envp = read_string_array(mem, envp_ptr, w);
         // sh held (dispatch_shared) → acquire vfs in the mandated order.
@@ -6916,8 +6959,9 @@ impl Kernel {
         if crate::loader::check(&elf, self.arch).is_err() {
             return Some(err(Errno::ENOEXEC));
         }
-        // A 32-bit ARM program loads, but no CPU here runs AArch32 yet.
-        if crate::loader::is_arm32(&elf) {
+        // A 32-bit ARM program runs only on a CPU that runs AArch32 code
+        // (Linux's `compat_elf_check_arch`: `system_supports_32bit_el0`).
+        if crate::loader::is_arm32(&elf) && !compat::can_run_aarch32(vcpu) {
             return Some(err(Errno::ENOEXEC));
         }
         let interp_elf = match interp_path(&elf) {
@@ -7005,6 +7049,9 @@ impl Kernel {
             // Linux kills the task with SIGSEGV here, and so do we.
             return None;
         };
+        // A 64-bit program leaves AArch32 state (a 32-bit one enters it
+        // below, once its pages are mapped).
+        let _ = vcpu.set_aarch32(false);
         vcpu.reset(img.entry, img.stack_pointer);
         // The debug registers go with the old image (`flush_thread`).
         if cx.cur.debugregs.take().is_some_and(|d| d.armed()) {
@@ -7013,6 +7060,7 @@ impl Kernel {
         if img.compat32 {
             compat::start_thread_ia32(vcpu);
         }
+        let arm32 = img.abi32 == Some(crate::abi::Abi32::Arm);
         cx.cur.auxv = Self::saved_auxv(mem, img.stack_pointer);
         cx.cur.sigtramp = 0;
         let mid = page_down(img.program_break + (img.stack_bottom - img.program_break) / 2);
@@ -7025,6 +7073,15 @@ impl Kernel {
         // The image was replaced in place: the arena starts over, free list and all.
         let mm = cx.cur.mm;
         sh.mmap_areas[mm] = Arena::new(top, mid);
+        // An ARM program's `[vectors]` and `[sigpage]`, the sigpage where an
+        // `mmap` would go first (after the program and its interpreter).
+        if arm32 {
+            let page = self.alloc_mmap(sh, cx, PAGE_SIZE)?;
+            compat::map_arm_pages(mem, page).ok()?;
+            if !compat::start_thread_arm(vcpu, img.entry, img.stack_pointer) {
+                return None;
+            }
+        }
         cx.exec_ok = true;
         if let Some(t) = cx.cur.ptrace.as_mut() {
             t.execed = Some(old_tid);
@@ -7033,20 +7090,41 @@ impl Kernel {
     }
 
     /// Ready the first program's vcpu (an i386 one runs in compatibility
-    /// mode, with the vDSO entry this CPU has), and its auxiliary vector.
-    fn start_first(vcpu: &mut dyn Vcpu, mem: &mut GuestMemory) -> Vec<u8> {
+    /// mode, with the vDSO entry this CPU has; an ARM one in AArch32 state,
+    /// with its special pages, the sigpage at the top of its mmap arena),
+    /// and its auxiliary vector.
+    fn start_first(vcpu: &mut dyn Vcpu, mem: &mut GuestMemory, info: &mut ProcInfo) -> Vec<u8> {
         if mem.ia32() {
             mem.set_fast32(vcpu.fast_syscall32());
             compat::remap_vdso32(mem);
             compat::start_thread_ia32(vcpu);
         }
+        if mem.arm32() && mem.sigpage().is_none() {
+            if let Some(page) = info
+                .mmap_cursor
+                .checked_sub(PAGE_SIZE)
+                .filter(|&p| p >= info.mmap_floor.max(mem.base()))
+                && compat::map_arm_pages(mem, page).is_ok()
+            {
+                info.mmap_cursor = page;
+            }
+            // (The embedder may have put the vcpu in AArch32 state already,
+            // to see that it can.)
+            let (entry, sp) = (vcpu.pc(), vcpu.sp());
+            if !vcpu.aarch32() {
+                let _ = compat::start_thread_arm(vcpu, entry, sp);
+            }
+            // A 32-bit platform's container: `PER_LINUX32`, as Docker and
+            // runc set for `linux/arm` (`uname -m` then says `armv8l`).
+            info.personality = PER_LINUX32;
+        }
         Self::saved_auxv(mem, vcpu.sp())
     }
 
     /// The auxiliary vector a program was started with (`/proc/self/auxv`):
-    /// 32-bit pairs for an i386 one.
+    /// 32-bit pairs for an i386 or ARM one.
     fn saved_auxv(mem: &GuestMemory, sp: u64) -> Vec<u8> {
-        let w = if mem.ia32() { 4 } else { 8 };
+        let w = if mem.ia32() || mem.arm32() { 4 } else { 8 };
         crate::loader::read_auxv_words(mem, sp, w)
     }
 
@@ -12312,7 +12390,7 @@ impl Kernel {
     /// (`IA32_PAGE_OFFSET`, as `TIF_ADDR32` makes it), wherever its system
     /// call came from; the whole space otherwise, even for an `int $0x80`.
     pub(super) fn task_size(mem: &GuestMemory) -> u64 {
-        mem.stack_top()
+        mem.task_size()
     }
 
     /// Where a mapping of `len` bytes goes that wasn't given a fixed place
@@ -12565,15 +12643,15 @@ impl Kernel {
         const FIELD: usize = 65;
         let mut data = [0u8; FIELD * 6];
         let names = sh.uts(cx.cur.ns.uts).clone();
-        // `PER_LINUX32` (`linux32`, `setarch i686`) reports an i686 machine
-        // (`override_architecture`, `COMPAT_UTS_MACHINE`).
-        const PER_LINUX32: u32 = 0x0008;
-        let machine: &[u8] =
-            if self.arch == Arch::X86_64 && cx.cur.personality & 0xff == PER_LINUX32 {
-                b"i686"
-            } else {
-                self.arch.as_str().as_bytes()
-            };
+        // `PER_LINUX32` (`linux32`, `setarch i686`) reports the 32-bit
+        // machine (`override_architecture`, `COMPAT_UTS_MACHINE`): i686, or
+        // armv8l on arm64. Linux goes by the personality alone, not by
+        // whether the program is a 32-bit one.
+        let machine: &[u8] = match self.arch {
+            _ if cx.cur.personality & 0xff != PER_LINUX32 => self.arch.as_str().as_bytes(),
+            Arch::X86_64 => b"i686",
+            Arch::Aarch64 => b"armv8l",
+        };
         let fields: [&[u8]; 6] = [
             b"Linux",
             names.hostname.as_bytes(),

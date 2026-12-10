@@ -1,6 +1,8 @@
 //! The i386 calls with a translation of their own (see [`super`]).
 
 use super::{Scratch, efault, r32, r64, sx, w32, w64};
+use crate::abi::Arch;
+use crate::abi::arch::arm;
 use crate::abi::arch::i386::{self, Compat, layouts as l};
 use crate::abi::errno::Errno;
 use crate::kernel::{Kernel, ServiceCtx, err};
@@ -198,10 +200,16 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> R {
         let (fd, cmd, arg) = (a[0], a[1], a[2]);
+        // ARM's EABI `struct flock64` is aarch64's `struct flock`.
+        let flock64 = if self.arch == Arch::Aarch64 {
+            &arm::layouts::FLOCK64
+        } else {
+            &l::FLOCK64
+        };
         let (ncmd, layout) = match cmd {
             5..=7 => (cmd, &l::FLOCK),
-            12..=14 if is64 => (cmd - 7, &l::FLOCK64),
-            36..=38 if is64 => (cmd, &l::FLOCK64),
+            12..=14 if is64 => (cmd - 7, flock64),
+            36..=38 if is64 => (cmd, flock64),
             12..=14 | 36..=38 => return Ok(err(Errno::EINVAL)),
             // The `int` arguments: F_DUPFD, F_SETFD, F_SETFL, F_SETOWN,
             // F_SETSIG, F_SETLEASE, F_NOTIFY, F_DUPFD_CLOEXEC,
@@ -315,7 +323,10 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> R {
-        if a[1] != l::STATFS64.size32 as u64 {
+        // ARM takes 88 (the size of an EABI `struct statfs64` with its
+        // tail padding, which old programs pass) for 84 (`aarch32_statfs64`).
+        let arm_88 = self.arch == Arch::Aarch64 && a[1] == 88;
+        if a[1] != l::STATFS64.size32 as u64 && !arm_88 {
             return Ok(err(Errno::EINVAL));
         }
         let mut sc = Scratch::new(vcpu.sp());
@@ -850,15 +861,21 @@ impl Kernel {
         if cmd & IPC_64 == 0 {
             return Ok(err(Errno::EINVAL));
         }
+        // aarch64's `semid64_ds` has no padding after its times.
+        let semid64 = if self.arch == Arch::Aarch64 {
+            &arm::layouts::SEMID64
+        } else {
+            &l::SEMID64
+        };
         let mut sc = Scratch::new(vcpu.sp());
         let buf = if set {
-            self.widen_in(cx, &mut sc, &l::SEMID64, 1, arg, mem)?
+            self.widen_in(cx, &mut sc, semid64, 1, arg, mem)?
         } else {
             self.scratch_with(cx, &mut sc, &[0u8; 104], mem)?
         };
         let r = self.ipc_ctl(cx, 66, [id, num, base, buf], vcpu, mem);
         if r >= 0 && stat {
-            Self::narrow_back(mem, &l::SEMID64, 1, buf, arg)?;
+            Self::narrow_back(mem, semid64, 1, buf, arg)?;
         }
         Ok(r)
     }

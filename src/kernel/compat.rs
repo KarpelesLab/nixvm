@@ -11,6 +11,7 @@
 //! translation of its own here: the `socketcall` and `ipc` multiplexers, the
 //! old `mmap`s, `msghdr`s and `iovec` arrays, `fd_set`s, `siginfo`, ...
 
+mod arm;
 mod calls;
 
 use super::{Kernel, ServiceCtx, err};
@@ -22,6 +23,23 @@ use crate::abi::errno::Errno;
 use crate::vcpu::mem::PAGE_SIZE;
 use crate::vcpu::{GuestMemory, Vcpu};
 pub(in crate::kernel) use calls::{siginfo_narrow, siginfo_widen};
+
+pub(in crate::kernel) use arm::{
+    can_run_aarch32, force_fault_signal, map_arm_pages, start_thread_arm,
+};
+
+/// Which 64-bit call a translation runs.
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    /// The x86-64 call with this number (the i386 table's, and the
+    /// translations' own, whichever table they serve).
+    X86(u64),
+    /// The aarch64 call with this number (the ARM table's).
+    A64(u64),
+    /// The kernel's handler for this call, the policy seeing it as the
+    /// number given (`u64::MAX`: none), for a call only x86-64 numbers.
+    Sys(arch::Sysno, u64),
+}
 
 /// `__USER32_CS` and `__USER_DS`.
 const USER32_CS: u16 = 0x23;
@@ -135,6 +153,9 @@ impl Kernel {
 
     /// Run x86-64 call `nr`, as the i386 call it translates does: through
     /// the embedder's policy when `check` (a call the entry didn't name).
+    /// The translations name their calls by x86-64 number whichever table
+    /// they serve: for an ARM task's (on an aarch64 kernel) the policy sees
+    /// the aarch64 number of the same call.
     fn native(
         &self,
         cx: &mut ServiceCtx,
@@ -144,14 +165,39 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> i64 {
+        self.run_target(cx, Target::X86(nr), args, check, vcpu, mem)
+    }
+
+    /// Run the 64-bit call `t` names.
+    fn run_target(
+        &self,
+        cx: &mut ServiceCtx,
+        t: Target,
+        args: [u64; 6],
+        check: bool,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> i64 {
+        let (sys, raw) = match t {
+            Target::X86(nr) => {
+                let sys = arch::decode(Arch::X86_64, nr);
+                let raw = match self.arch {
+                    Arch::X86_64 => Some(nr),
+                    Arch::Aarch64 => arm::aarch64_number(sys),
+                };
+                (sys, raw)
+            }
+            Target::A64(nr) => (arch::decode(Arch::Aarch64, nr), Some(nr)),
+            Target::Sys(sys, nr) => (sys, Some(nr).filter(|&n| n != u64::MAX)),
+        };
         if check
             && self.policy.is_active()
-            && let Some(r) = self.policy_check(cx, nr, mem)
+            && let Some(raw) = raw
+            && let Some(r) = self.policy_check(cx, raw, mem)
         {
             return r;
         }
-        let sys = arch::decode(Arch::X86_64, nr);
-        self.dispatch(cx, sys, nr, &args, vcpu, mem)
+        self.dispatch(cx, sys, raw.unwrap_or(u64::MAX), &args, vcpu, mem)
     }
 
     /// Run i386 call `entry` with argument registers `regs` (each zero-
@@ -179,7 +225,8 @@ impl Kernel {
                 let r = if ptrs.is_empty() {
                     self.native(cx, nr, a, nested, vcpu, mem)
                 } else {
-                    match self.call_with_ptrs(cx, nr, &mut a, ptrs, nested, vcpu, mem) {
+                    let t = Target::X86(nr);
+                    match self.call_with_ptrs(cx, t, &mut a, ptrs, nested, vcpu, mem) {
                         Ok(r) | Err(r) => r,
                     }
                 };
@@ -197,7 +244,7 @@ impl Kernel {
     fn call_with_ptrs(
         &self,
         cx: &mut ServiceCtx,
-        nr: u64,
+        t: Target,
         a: &mut [u64; 6],
         ptrs: &[i386::Ptr],
         nested: bool,
@@ -227,7 +274,7 @@ impl Kernel {
             };
             a[i] = self.scratch_with(cx, &mut sc, &native, mem)?;
         }
-        let mut r = self.native(cx, nr, *a, nested, vcpu, mem);
+        let mut r = self.run_target(cx, t, *a, nested, vcpu, mem);
         if cx.block {
             return Ok(r);
         }
