@@ -7,9 +7,17 @@
 //! exists (the prefix and suffix are kept). Everything else — options, their
 //! values, ImageMagick's built-in images (`xc:red`, `rose:`) — passes through
 //! untouched. For `magick`/`convert` the last argument is the output (unless
-//! it's `-` or `FORMAT:-`, standard output): it becomes `/out/<name>`, and
-//! after a successful run `/out/<name>` (and its frames) is written to the
-//! host path ([`super::write_outputs`]).
+//! it's `-` or `FORMAT:-`, standard output, or a [`PSEUDO_OUTPUTS`] format):
+//! it becomes `/out/<name>`, and after a successful run `/out/<name>` (and
+//! its frames) is written to the host path ([`super::write_outputs_to`]). So
+//! is the file of each `-write <file>`: a second output, under the same
+//! rules. Both tools run as `magick`: IM7's `convert` is deprecated (it says
+//! so on every run), and `magick` takes the same arguments.
+//!
+//! An input of `-` is the host's standard input: read whole (up to the
+//! input size limit), it's given to the guest as the file `/in/stdin` and
+//! the argument rewritten to it (`png:-` to `png:/in/stdin`, ffprobe's `-` to
+//! `/in/stdin`), which a tool can seek in, as it can't in a pipe.
 //!
 //! For `ffprobe`, a URL (`http://`, `https://`, `rtsp://`, `rtsps://`,
 //! `rtmp://`, `rtmps://`, `mmsh://`, `mmst://`) passes through as is, and the
@@ -33,6 +41,14 @@ pub const URL_SCHEMES: &[&str] = &[
 /// ImageMagick's configuration (`colors.xml`, `policy.xml`, ...): the
 /// package keeps it there, not in `/etc/ImageMagick-7` where it looks.
 pub const MAGICK_CONFIG: &str = "/pkg/main/media-gfx.imagemagick.core/etc/ImageMagick-7";
+
+/// ImageMagick output formats that aren't files, passed through as they are
+/// in an output or `-write` argument: `mpr:` (a named image in memory),
+/// `null:`, `info:`, `fd:N` (an open file descriptor: stdout, stderr).
+pub const PSEUDO_OUTPUTS: &[&str] = &["mpr", "null", "info", "fd"];
+
+/// The name, in `/in`, of the host's standard input given as `-`.
+pub const STDIN_NAME: &str = "stdin";
 
 /// FFmpeg protocols refused in an `ffprobe` argument: they read local files
 /// or other inputs indirectly.
@@ -81,6 +97,12 @@ pub struct Plan {
     pub inputs: Vec<(String, PathBuf)>,
     /// `(host path, name in /out)` of the output, if there's one to write.
     pub output: Option<(PathBuf, String)>,
+    /// `(host path, name in /out)` of each other output (ImageMagick's
+    /// `-write <file>`), in order.
+    pub also_outputs: Vec<(PathBuf, String)>,
+    /// The name in `/in` of the host's standard input, if an argument named
+    /// it (`-`).
+    pub stdin: Option<String>,
     /// Whether an input is a URL (the run needs the network).
     pub network: bool,
     /// `KEY=VALUE` entries for the command's environment.
@@ -122,9 +144,45 @@ fn scheme(arg: &str) -> Option<(String, &str)> {
 struct Planner<'a> {
     is_file: &'a dyn Fn(&Path) -> bool,
     inputs: Vec<(String, PathBuf)>,
+    stdin: Option<String>,
 }
 
 impl Planner<'_> {
+    fn new(is_file: &dyn Fn(&Path) -> bool) -> Planner<'_> {
+        Planner {
+            is_file,
+            inputs: Vec::new(),
+            stdin: None,
+        }
+    }
+
+    /// Whether `name` in `/in` is taken.
+    fn taken(&self, name: &str) -> bool {
+        self.inputs.iter().any(|(n, _)| n == name) || self.stdin.as_deref() == Some(name)
+    }
+
+    /// The guest path of the host's standard input.
+    fn stdin(&mut self) -> String {
+        if self.stdin.is_none() {
+            let mut name = STDIN_NAME.to_string();
+            let mut i = 1;
+            while self.taken(&name) {
+                i += 1;
+                name = format!("{i}-{STDIN_NAME}");
+            }
+            self.stdin = Some(name);
+        }
+        format!("{IN_DIR}/{}", self.stdin.as_deref().unwrap_or(STDIN_NAME))
+    }
+
+    /// `arg` rewritten if it names standard input as ImageMagick reads it
+    /// (`-`, `FORMAT:-`, either with a `[...]` selector), else `None`.
+    fn magick_stdin(&mut self, arg: &str) -> Option<String> {
+        let (prefix, rest) = split_format(arg).unwrap_or(("", arg));
+        let (core, suffix) = split_selector(rest).unwrap_or((rest, ""));
+        (core == "-").then(|| format!("{prefix}{}{suffix}", self.stdin()))
+    }
+
     /// The guest path of host file `host`, made an input if it isn't yet.
     fn input(&mut self, host: &str) -> String {
         let path = PathBuf::from(host);
@@ -138,7 +196,7 @@ impl Planner<'_> {
             .unwrap_or("input");
         let mut name = base.to_string();
         let mut i = 1;
-        while self.inputs.iter().any(|(n, _)| *n == name) {
+        while self.taken(&name) {
             i += 1;
             name = format!("{i}-{base}");
         }
@@ -168,13 +226,38 @@ impl Planner<'_> {
     }
 }
 
-/// Plan an ImageMagick command line: `tool` (`magick` or `convert`) then its
-/// `args`, the last of which is the output. `is_file` says whether a host
-/// path is an existing regular file (`|p| p.is_file()`).
+/// An ImageMagick output argument (the last, or a `-write` file): the
+/// guest's argument, and `(host path, name in /out)` if it's a file to bring
+/// back — not standard output (`-`, `FORMAT:-`), nor a format with no file
+/// (`info:`) or one of [`PSEUDO_OUTPUTS`].
+fn magick_output(tool: &str, arg: &str) -> Result<(String, Option<(PathBuf, String)>), String> {
+    let (prefix, path) = split_format(arg).unwrap_or(("", arg));
+    let format = prefix.trim_end_matches(':').to_ascii_lowercase();
+    if path == "-" || (path.is_empty() && !prefix.is_empty()) || PSEUDO_OUTPUTS.contains(&&*format)
+    {
+        return Ok((arg.to_string(), None));
+    }
+    let host = PathBuf::from(path);
+    let Some(name) = host
+        .file_name()
+        .filter(|_| !path.ends_with('/'))
+        .and_then(|n| n.to_str())
+        .filter(|n| super::plain_name(n))
+    else {
+        return Err(format!("{tool}: output `{path}` has no file name"));
+    };
+    let name = name.to_string();
+    Ok((format!("{prefix}{OUT_DIR}/{name}"), Some((host, name))))
+}
+
+/// Plan an ImageMagick command line: `tool` (`magick` or `convert`, either
+/// run as `magick`) then its `args`, the last of which is the output.
+/// `is_file` says whether a host path is an existing regular file
+/// (`|p| p.is_file()`).
 ///
 /// # Errors
-/// No arguments, an output that's an option, or an output path with no file
-/// name.
+/// No arguments, an output that's an option, an output path with no file
+/// name, a `-write` with no file, or two outputs of the same file name.
 pub fn imagemagick(
     tool: &str,
     args: &[String],
@@ -183,44 +266,51 @@ pub fn imagemagick(
     let Some((last, rest)) = args.split_last() else {
         return Err(format!("{tool}: no arguments (input... output)"));
     };
-    let mut p = Planner {
-        is_file,
-        inputs: Vec::new(),
-    };
-    let mut argv = vec![tool.to_string()];
-    for a in rest {
-        argv.push(p.file_arg(a).unwrap_or_else(|| a.clone()));
+    let mut p = Planner::new(is_file);
+    let mut argv = vec!["magick".to_string()];
+    let mut also_outputs = Vec::new();
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        if a == "-write" {
+            let Some(file) = it.next() else {
+                return Err(format!("{tool}: -write needs a file (before the output)"));
+            };
+            let (guest, out) = magick_output(tool, file)?;
+            argv.extend([a.clone(), guest]);
+            also_outputs.extend(out);
+            continue;
+        }
+        let guest = p.magick_stdin(a).or_else(|| p.file_arg(a));
+        argv.push(guest.unwrap_or_else(|| a.clone()));
     }
-    let (prefix, path) = split_format(last).unwrap_or(("", last));
     let output = if args.len() == 1 && last.starts_with('-') {
         // `magick -version`, `-list format`: no output.
         argv.push(last.clone());
         None
-    } else if path == "-" || (path.is_empty() && !prefix.is_empty()) {
-        // Standard output, or a pseudo-format output (`info:`, `null:`).
-        argv.push(last.clone());
-        None
-    } else if last.starts_with('-') && args.len() > 1 {
+    } else if last.starts_with('-') && last != "-" {
         return Err(format!(
             "{tool}: the last argument, `{last}`, should be the output file"
         ));
     } else {
-        let host = PathBuf::from(path);
-        let Some(name) = host
-            .file_name()
-            .filter(|_| !path.ends_with('/'))
-            .and_then(|n| n.to_str())
-            .filter(|n| super::plain_name(n))
-        else {
-            return Err(format!("{tool}: output `{path}` has no file name"));
-        };
-        argv.push(format!("{prefix}{OUT_DIR}/{name}"));
-        Some((host.clone(), name.to_string()))
+        let (guest, out) = magick_output(tool, last)?;
+        argv.push(guest);
+        out
     };
+    let mut names: Vec<&str> = Vec::new();
+    for (_, name) in output.iter().chain(&also_outputs) {
+        if names.contains(&name.as_str()) {
+            return Err(format!(
+                "{tool}: two outputs named `{name}`; give them different file names"
+            ));
+        }
+        names.push(name);
+    }
     Ok(Plan {
         argv,
         inputs: p.inputs,
         output,
+        also_outputs,
+        stdin: p.stdin,
         network: false,
         env: vec![format!("MAGICK_CONFIGURE_PATH={MAGICK_CONFIG}")],
     })
@@ -231,13 +321,14 @@ pub fn imagemagick(
 /// # Errors
 /// A refused protocol, or a URL scheme `ffprobe` isn't given here.
 pub fn ffprobe(args: &[String], is_file: &dyn Fn(&Path) -> bool) -> Result<Plan, String> {
-    let mut p = Planner {
-        is_file,
-        inputs: Vec::new(),
-    };
+    let mut p = Planner::new(is_file);
     let mut argv = vec!["ffprobe".to_string()];
     let mut network = false;
     for a in args {
+        if a == "-" {
+            argv.push(p.stdin());
+            continue;
+        }
         if (p.is_file)(Path::new(a)) {
             argv.push(p.input(a));
             continue;
@@ -256,6 +347,8 @@ pub fn ffprobe(args: &[String], is_file: &dyn Fn(&Path) -> bool) -> Result<Plan,
         argv,
         inputs: p.inputs,
         output: None,
+        also_outputs: Vec::new(),
+        stdin: p.stdin,
         network,
         env: Vec::new(),
     })
@@ -263,34 +356,71 @@ pub fn ffprobe(args: &[String], is_file: &dyn Fn(&Path) -> bool) -> Result<Plan,
 
 impl Plan {
     /// The job: each input's bytes read from the host now (at most
-    /// `max_input` bytes each), the output named, frames on for an
-    /// ImageMagick output.
+    /// `max_input` bytes each), the host's standard input too if an argument
+    /// named it, the outputs named, frames on for ImageMagick outputs.
     ///
     /// # Errors
     /// An input that can't be read, or is larger than `max_input`.
     pub fn job(&self, max_input: u64) -> std::io::Result<Job> {
-        use std::io::Read;
+        self.job_with_stdin(max_input, &mut std::io::stdin().lock())
+    }
+
+    /// [`Self::job`], with `stdin` read for the host's standard input (only
+    /// if an argument named it).
+    ///
+    /// # Errors
+    /// As [`Self::job`].
+    pub fn job_with_stdin(
+        &self,
+        max_input: u64,
+        stdin: &mut dyn std::io::Read,
+    ) -> std::io::Result<Job> {
         let mut job = Job::new(self.argv.clone()).network(self.network);
         for kv in &self.env {
             job = job.env(kv.clone());
         }
         for (name, host) in &self.inputs {
-            let f = std::fs::File::open(host)?;
-            let mut data = Vec::new();
-            f.take(max_input.saturating_add(1)).read_to_end(&mut data)?;
-            if data.len() as u64 > max_input {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::FileTooLarge,
-                    format!("{}: larger than {max_input} bytes", host.display()),
-                ));
-            }
+            let mut f = std::fs::File::open(host)?;
+            let data = read_capped(&mut f, max_input, &host.display().to_string())?;
+            job = job.input(name.clone(), data);
+        }
+        if let Some(name) = &self.stdin {
+            let data = read_capped(stdin, max_input, "standard input")?;
             job = job.input(name.clone(), data);
         }
         if let Some((_, name)) = &self.output {
             job = job.output(name.clone()).frames(true);
         }
+        for (_, name) in &self.also_outputs {
+            job = job.also_output(name.clone()).frames(true);
+        }
         Ok(job)
     }
+
+    /// Where each output goes on the host: `(host path, name in /out)`, the
+    /// main output first ([`super::write_outputs_to`]'s `dests`).
+    #[must_use]
+    pub fn dests(&self) -> Vec<(PathBuf, String)> {
+        self.output
+            .iter()
+            .chain(&self.also_outputs)
+            .cloned()
+            .collect()
+    }
+}
+
+/// All of `r`, if it's at most `max` bytes.
+fn read_capped(r: &mut dyn std::io::Read, max: u64, what: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    r.take(max.saturating_add(1)).read_to_end(&mut data)?;
+    if data.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("{what}: larger than {max} bytes"),
+        ));
+    }
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -365,7 +495,7 @@ mod tests {
         let p = imagemagick("convert", &strs(&["a/x.png", "b/x.png", "x.png"]), &is).unwrap();
         assert_eq!(
             p.argv,
-            strs(&["convert", "/in/x.png", "/in/2-x.png", "/out/x.png"])
+            strs(&["magick", "/in/x.png", "/in/2-x.png", "/out/x.png"])
         );
     }
 
@@ -398,6 +528,120 @@ mod tests {
         assert!(imagemagick("magick", &strs(&["rose:", "-flip"]), &none).is_err());
         assert!(imagemagick("magick", &strs(&["rose:", "dir/"]), &none).is_err());
         assert!(imagemagick("magick", &strs(&["rose:", ".."]), &none).is_err());
+    }
+
+    #[test]
+    fn stdin_is_an_input_file() {
+        let is = files(&["stdin", "a.png"]);
+        let p = imagemagick(
+            "convert",
+            &strs(&["-", "png:-[0]", "stdin", "-flip", "-"]),
+            &is,
+        )
+        .unwrap();
+        assert_eq!(
+            p.argv,
+            strs(&[
+                "magick",
+                "/in/stdin",
+                "png:/in/stdin[0]",
+                "/in/2-stdin",
+                "-flip",
+                "-"
+            ])
+        );
+        assert_eq!(p.stdin.as_deref(), Some("stdin"));
+        assert_eq!(p.inputs, vec![("2-stdin".into(), "stdin".into())]);
+        assert!(p.output.is_none());
+        let p = imagemagick("magick", &strs(&["a.png", "b.png"]), &is).unwrap();
+        assert!(p.stdin.is_none());
+
+        let p = ffprobe(&strs(&["-show_format", "-"]), &is).unwrap();
+        assert_eq!(p.argv, strs(&["ffprobe", "-show_format", "/in/stdin"]));
+        assert_eq!(p.stdin.as_deref(), Some("stdin"));
+
+        // Read whole, capped, only when named.
+        let job = p.job_with_stdin(4, &mut &b"abcd"[..]).unwrap();
+        assert!(format!("{job:?}").contains("(\"stdin\", 4)"));
+        let e = p.job_with_stdin(3, &mut &b"abcd"[..]).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::FileTooLarge);
+        let none = ffprobe(&strs(&["-version"]), &is).unwrap();
+        let mut unread = &b"abcd"[..];
+        none.job_with_stdin(1, &mut unread).unwrap();
+        assert_eq!(unread.len(), 4);
+    }
+
+    #[test]
+    fn write_names_another_output() {
+        let is = files(&["in.png"]);
+        let p = imagemagick(
+            "magick",
+            &strs(&[
+                "in.png",
+                "-write",
+                "big/copy.png",
+                "-write",
+                "mpr:orig",
+                "-write",
+                "jpg:thumbs/t.bin",
+                "-resize",
+                "10%",
+                "-write",
+                "info:",
+                "small.png",
+            ]),
+            &is,
+        )
+        .unwrap();
+        assert_eq!(
+            p.argv,
+            strs(&[
+                "magick",
+                "/in/in.png",
+                "-write",
+                "/out/copy.png",
+                "-write",
+                "mpr:orig",
+                "-write",
+                "jpg:/out/t.bin",
+                "-resize",
+                "10%",
+                "-write",
+                "info:",
+                "/out/small.png",
+            ])
+        );
+        assert_eq!(
+            p.also_outputs,
+            vec![
+                ("big/copy.png".into(), "copy.png".into()),
+                ("thumbs/t.bin".into(), "t.bin".into()),
+            ]
+        );
+        assert_eq!(p.dests().len(), 3);
+        assert_eq!(p.dests()[0].1, "small.png");
+        // A -write of an existing file is an output, not an input.
+        let p = imagemagick(
+            "magick",
+            &strs(&["rose:", "-write", "in.png", "x.png"]),
+            &is,
+        )
+        .unwrap();
+        assert_eq!(p.argv[3], "/out/in.png");
+        assert_eq!(p.inputs, []);
+        for bad in [
+            &["rose:", "-write"][..],
+            &["rose:", "-write", "a/x.png", "b/x.png"],
+            &["rose:", "-write", "dir/", "x.png"],
+        ] {
+            assert!(imagemagick("magick", &strs(bad), &is).is_err(), "{bad:?}");
+        }
+        // Outputs that aren't files pass through.
+        for pseudo in ["fd:1", "mpr:x", "NULL:", "-"] {
+            let p = imagemagick("magick", &strs(&["rose:", pseudo]), &is).unwrap();
+            assert_eq!(p.argv[2], pseudo);
+            assert!(p.output.is_none(), "{pseudo}");
+        }
     }
 
     #[test]

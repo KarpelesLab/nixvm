@@ -14,15 +14,15 @@
 //!
 //! When the command ends the VM is gone — every process in it, every file it
 //! wrote — and what comes back is only what was asked for: the regular file
-//! named by [`Job::output`] in [`OUT_DIR`] (and, with [`Job::frames`],
-//! ImageMagick's numbered `stem-N.ext` variants), only if the command
-//! succeeded, only up to [`Job::max_output`] bytes. Anything else the guest
+//! named by [`Job::output`] (and [`Job::also_output`]) in [`OUT_DIR`] (and,
+//! with [`Job::frames`], ImageMagick's numbered `stem-N.ext` variants), only
+//! if the command succeeded, only up to [`Job::max_output`] bytes. Anything else the guest
 //! left there — other names, symlinks, directories, devices — is ignored or,
 //! at an expected name, refused ([`Error::Refused`]).
 //!
-//! [`write_outputs`] then puts those files next to a host path without
-//! following links or silently replacing anything but the named file, and
-//! [`args`] turns a `magick`/`ffprobe` command line naming host files into a
+//! [`write_outputs`] (or [`write_outputs_to`], for several outputs) then puts
+//! those files next to a host path without following links or silently
+//! replacing anything but the named file, and [`args`] turns a `magick`/`ffprobe` command line naming host files into a
 //! job — what `nixvm convert` and `nixvm ffprobe` are.
 //!
 //! ```no_run
@@ -51,7 +51,7 @@ pub mod args;
 mod output;
 mod root;
 
-pub use output::{OutFile, write_outputs};
+pub use output::{OutFile, write_outputs, write_outputs_to};
 
 /// Where the inputs are, read-only, in the guest.
 pub const IN_DIR: &str = "/in";
@@ -70,7 +70,9 @@ type Sink = Box<dyn Write + Send>;
 pub struct Job {
     command: Vec<String>,
     inputs: Vec<(String, Vec<u8>)>,
+    stdin: Option<Vec<u8>>,
     output: Option<String>,
+    also: Vec<String>,
     frames: bool,
     network: bool,
     timeout: Duration,
@@ -93,7 +95,9 @@ impl std::fmt::Debug for Job {
                     .map(|(n, d)| (n, d.len()))
                     .collect::<Vec<_>>(),
             )
+            .field("stdin", &self.stdin.as_ref().map(Vec::len))
             .field("output", &self.output)
+            .field("also", &self.also)
             .field("frames", &self.frames)
             .field("network", &self.network)
             .field("timeout", &self.timeout)
@@ -117,8 +121,10 @@ pub struct Outcome {
     pub stdout: Vec<u8>,
     /// Its standard error, unless sent elsewhere ([`Job::stderr`]).
     pub stderr: Vec<u8>,
-    /// The output files, the named one first then frames in order; empty
-    /// unless the command succeeded ([`Outcome::success`]).
+    /// The output files: for each output in turn ([`Job::output`], then
+    /// each [`Job::also_output`]), the named file then its frames in order
+    /// ([`OutFile::output`] says whose). Empty unless the command succeeded
+    /// ([`Outcome::success`]).
     pub files: Vec<OutFile>,
     /// What else was in [`OUT_DIR`], left behind: `(name, why)`.
     pub ignored: Vec<(String, &'static str)>,
@@ -137,7 +143,7 @@ impl Outcome {
 #[non_exhaustive]
 pub enum Error {
     /// An input or output name that isn't a plain file name, or an input
-    /// given twice.
+    /// (or output) given twice.
     BadName(String),
     /// The sandbox failed to run.
     Sandbox(crate::Error),
@@ -184,7 +190,9 @@ impl Job {
         Self {
             command: command.into_iter().map(Into::into).collect(),
             inputs: Vec::new(),
+            stdin: None,
             output: None,
+            also: Vec::new(),
             frames: false,
             network: false,
             timeout: DEFAULT_TIMEOUT,
@@ -204,10 +212,28 @@ impl Job {
         self
     }
 
+    /// Give the command `data` as its standard input (by default it has
+    /// none: an empty one). A tool reads it as a pipe, so formats it must
+    /// seek in want an [`input`](Self::input) file instead.
+    #[must_use]
+    pub fn stdin(mut self, data: Vec<u8>) -> Self {
+        self.stdin = Some(data);
+        self
+    }
+
     /// Bring back `/out/<name>` (a plain file name) if the command succeeds.
     #[must_use]
     pub fn output(mut self, name: impl Into<String>) -> Self {
         self.output = Some(name.into());
+        self
+    }
+
+    /// Bring back `/out/<name>` too, after the [`output`](Self::output) (an
+    /// ImageMagick `-write` file, say), under the same rules: it must be
+    /// there, a regular file, and counts towards [`max_output`](Self::max_output).
+    #[must_use]
+    pub fn also_output(mut self, name: impl Into<String>) -> Self {
+        self.also.push(name.into());
         self
     }
 
@@ -300,10 +326,11 @@ impl Job {
     /// A bad input or output name, a sandbox that failed to run, or (for a
     /// command that succeeded) an output missing, refused or too large.
     pub fn run(self, az: &Azusa) -> Result<Outcome, Error> {
-        if let Some(name) = &self.output
-            && !plain_name(name)
-        {
-            return Err(Error::BadName(name.clone()));
+        let outputs: Vec<String> = self.output.iter().chain(&self.also).cloned().collect();
+        for (i, name) in outputs.iter().enumerate() {
+            if !plain_name(name) || outputs[..i].contains(name) {
+                return Err(Error::BadName(name.clone()));
+            }
         }
         let inputs = std::sync::Mutex::new(Some(self.inputs_fs()?));
         let out = Shared::new(TmpFs::new());
@@ -318,7 +345,7 @@ impl Job {
             })
             .wall_time(self.timeout)
             .mem_bytes(self.mem_bytes)
-            .stdin(std::io::empty())
+            .stdin(std::io::Cursor::new(self.stdin.unwrap_or_default()))
             // Made once per run; a second run of this builder (there is
             // none) would get an empty /in.
             .mount(IN_DIR, move || {
@@ -354,11 +381,10 @@ impl Job {
             files: Vec::new(),
             ignored: Vec::new(),
         };
-        if outcome.success()
-            && let Some(name) = &self.output
-        {
+        if outcome.success() && !outputs.is_empty() {
             let mut fs = out.lock();
-            let (files, ignored) = output::collect(&mut *fs, name, self.frames, self.max_output)?;
+            let (files, ignored) =
+                output::collect(&mut *fs, &outputs, self.frames, self.max_output)?;
             outcome.files = files;
             outcome.ignored = ignored;
         }

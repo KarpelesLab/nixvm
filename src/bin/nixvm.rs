@@ -264,8 +264,9 @@ impl Azusa {
 }
 
 /// `nixvm convert|magick|ffprobe [options] [--] <tool args>`: the tool run
-/// once on the host files its arguments name, in a throwaway AzusaOS root
-/// that holds only those inputs; only the named output comes back.
+/// once on the host files its arguments name (and standard input, for `-`),
+/// in a throwaway AzusaOS root that holds only those inputs; only the named
+/// outputs come back.
 #[cfg(feature = "apkg")]
 fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
     use nixvm::oneshot::{self, args as plan};
@@ -382,8 +383,9 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
             names.join(", ")
         );
     }
-    if let Some((dest, _)) = &plan.output
-        && let Err(e) = oneshot::write_outputs(dest, &outcome.files)
+    let dests = plan.dests();
+    if !dests.is_empty()
+        && let Err(e) = oneshot::write_outputs_to(&dests, &outcome.files)
     {
         eprintln!("nixvm {tool}: {e}; nothing written");
         return ExitCode::FAILURE;
@@ -531,8 +533,9 @@ fn print_usage() {
          keeps that root in DIR.\n\
          convert/magick/ffprobe run the tool once on possibly hostile input, in a\n\
          throwaway AzusaOS root with no network and no host files: the files named\n\
-         are copied in read-only, and only the output (the last argument of\n\
-         convert/magick, and its numbered frames) is written back. An ffprobe URL\n\
-         input (http, https, rtsp, rtmp) gets the run internet access."
+         are copied in read-only (`-`: standard input, read whole), and only the\n\
+         outputs (the last argument of convert/magick and each -write file, with\n\
+         their numbered frames) are written back. convert runs IM7's magick. An\n\
+         ffprobe URL input (http, https, rtsp, rtmp) gets the run internet access."
     );
 }

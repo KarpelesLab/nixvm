@@ -13,6 +13,8 @@ pub struct OutFile {
     /// Its name in [`OUT_DIR`](super::OUT_DIR): the named output, or one of
     /// its frames.
     pub name: String,
+    /// The output it is (or is a frame of): its name as the job named it.
+    pub output: String,
     /// Its contents.
     pub data: Vec<u8>,
 }
@@ -46,57 +48,75 @@ fn frame_number(name: &str, output: &str) -> Option<u64> {
     n.parse().ok()
 }
 
+/// An output's file, if there, and its frames by number.
+type Found = (Option<String>, Vec<(u64, String)>);
+
 /// The files brought back, and what was left behind (`(name, why)`).
 type Collected = (Vec<super::OutFile>, Vec<(String, &'static str)>);
 
-/// The files to bring back from `fs` (the guest's `/out`): regular file
-/// `output` first, then with `frames` its numbered variants in order; and
-/// what else is there, ignored, with why.
+/// The files to bring back from `fs` (the guest's `/out`): for each of
+/// `outputs` in turn, regular file `output` then with `frames` its numbered
+/// variants in order; and what else is there, ignored, with why. A name that
+/// is an output is that output's, not another's frame.
 ///
 /// An expected name holding anything but a regular file refuses the lot, as
-/// does more than `max` bytes in all; so does no file at all (`output`
-/// missing, and no frame either when `frames` is on, or `output` holds a
-/// `%d` pattern, whose literal name is never written).
+/// does more than `max` bytes in all; so does an output with no file at all
+/// (missing, and no frame either when `frames` is on, or it holds a `%d`
+/// pattern, whose literal name is never written).
 pub(super) fn collect(
     fs: &mut dyn MountFs,
-    output: &str,
+    outputs: &[String],
     frames: bool,
     max: u64,
 ) -> Result<Collected, Error> {
-    let pattern = frame_parts(output).2;
-    let frames = frames || pattern;
     let entries = fs.readdir("").map_err(Error::Root)?;
-    let mut named = None;
-    let mut numbered = Vec::new();
+    // Per output: its file, and its frames by number.
+    let mut found: Vec<Found> = outputs.iter().map(|_| (None, Vec::new())).collect();
     let mut ignored = Vec::new();
     for e in entries {
         if e.name == "." || e.name == ".." {
             continue;
         }
-        if !pattern && e.name == output {
-            named = Some(e.name);
-        } else if let Some(n) = frames.then(|| frame_number(&e.name, output)).flatten() {
-            numbered.push((n, e.name));
-        } else {
-            ignored.push((e.name, "not an expected output name"));
+        let named = outputs
+            .iter()
+            .position(|o| !frame_parts(o).2 && e.name == *o);
+        if let Some(i) = named {
+            found[i].0 = Some(e.name);
+            continue;
+        }
+        let frame = outputs.iter().enumerate().find_map(|(i, o)| {
+            (frames || frame_parts(o).2)
+                .then(|| frame_number(&e.name, o))
+                .flatten()
+                .map(|n| (i, n))
+        });
+        match frame {
+            Some((i, n)) => found[i].1.push((n, e.name)),
+            None => ignored.push((e.name, "not an expected output name")),
         }
     }
-    if named.is_none() && numbered.is_empty() {
-        return Err(Error::MissingOutput(output.into()));
-    }
-    numbered.sort();
     let mut files = Vec::new();
     let mut left = max;
-    for name in named
-        .into_iter()
-        .chain(numbered.into_iter().map(|(_, n)| n))
-    {
-        let data = read_all(fs, &name, left).map_err(|e| match e {
-            Error::TooLarge { .. } => Error::TooLarge { limit: max },
-            e => e,
-        })?;
-        left -= data.len() as u64;
-        files.push(super::OutFile { name, data });
+    for (output, (named, mut numbered)) in outputs.iter().zip(found) {
+        if named.is_none() && numbered.is_empty() {
+            return Err(Error::MissingOutput(output.clone()));
+        }
+        numbered.sort();
+        for name in named
+            .into_iter()
+            .chain(numbered.into_iter().map(|(_, n)| n))
+        {
+            let data = read_all(fs, &name, left).map_err(|e| match e {
+                Error::TooLarge { .. } => Error::TooLarge { limit: max },
+                e => e,
+            })?;
+            left -= data.len() as u64;
+            files.push(super::OutFile {
+                name,
+                output: output.clone(),
+                data,
+            });
+        }
     }
     Ok((files, ignored))
 }
@@ -104,7 +124,8 @@ pub(super) fn collect(
 /// Write `files` (from [`Outcome::files`](super::Outcome::files) of a job
 /// whose output was named after `dest`'s file name) on the host: the named
 /// one at `dest`, the others — its frames — beside it, in `dest`'s
-/// directory. Returns the paths written.
+/// directory. Returns the paths written. [`write_outputs_to`] does the same
+/// for a job with several outputs.
 ///
 /// The named output replaces whatever `dest` was (a symlink there is
 /// replaced, not followed), atomically: it's written to a new file in the
@@ -115,17 +136,44 @@ pub(super) fn collect(
 /// # Errors
 /// A refused or taken name, or the host's I/O error.
 pub fn write_outputs(dest: &Path, files: &[super::OutFile]) -> std::io::Result<Vec<PathBuf>> {
-    use std::io::{Error as IoError, ErrorKind};
-    let dest_name = dest
+    let name = dest
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| IoError::new(ErrorKind::InvalidInput, "the output has no file name"))?;
-    let dir = match dest.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the output has no file name",
+            )
+        })?
+        .to_string();
+    // Every file is `dest`'s or one of its frames.
+    let files: Vec<_> = files
+        .iter()
+        .map(|f| super::OutFile {
+            output: name.clone(),
+            ..f.clone()
+        })
+        .collect();
+    write_outputs_to(&[(dest.to_path_buf(), name)], &files)
+}
+
+/// [`write_outputs`] for a job with several outputs: `dests` gives each
+/// output's host path by its name in [`OUT_DIR`](super::OUT_DIR) (what
+/// [`OutFile::output`] says). Each output goes to its path, its frames
+/// beside it, under the same rules; every target is checked before anything
+/// is written, and on a failure partway what was written is removed. A file
+/// of an output not in `dests` is refused.
+///
+/// # Errors
+/// A refused or taken name, two files for one host path, or the host's I/O
+/// error.
+pub fn write_outputs_to(
+    dests: &[(PathBuf, String)],
+    files: &[super::OutFile],
+) -> std::io::Result<Vec<PathBuf>> {
+    use std::io::{Error as IoError, ErrorKind};
     // Every target, checked before anything is written.
-    let mut plan = Vec::new();
+    let mut plan: Vec<(bool, PathBuf, &Vec<u8>)> = Vec::new();
     for f in files {
         if !plain_name(&f.name) {
             return Err(IoError::new(
@@ -133,12 +181,24 @@ pub fn write_outputs(dest: &Path, files: &[super::OutFile]) -> std::io::Result<V
                 format!("output name `{}` refused", f.name),
             ));
         }
-        let named = f.name == dest_name;
-        let target = if named {
-            dest.to_path_buf()
-        } else {
-            dir.join(&f.name)
+        let Some((dest, _)) = dests.iter().find(|(_, o)| *o == f.output) else {
+            return Err(IoError::new(
+                ErrorKind::InvalidInput,
+                format!("no host path for output `{}`", f.output),
+            ));
         };
+        let named = f.name == f.output;
+        let target = if named {
+            dest.clone()
+        } else {
+            parent_dir(dest).join(&f.name)
+        };
+        if plan.iter().any(|(_, t, _)| *t == target) {
+            return Err(IoError::new(
+                ErrorKind::AlreadyExists,
+                format!("two outputs would be {}", target.display()),
+            ));
+        }
         match std::fs::symlink_metadata(&target) {
             Ok(m) if !named => {
                 let _ = m;
@@ -163,7 +223,7 @@ pub fn write_outputs(dest: &Path, files: &[super::OutFile]) -> std::io::Result<V
     let result = (|| {
         for (named, target, data) in &plan {
             if *named {
-                write_replacing(&dir, target, data)?;
+                write_replacing(&parent_dir(target), target, data)?;
             } else {
                 write_new(target, data)?;
             }
@@ -179,6 +239,14 @@ pub fn write_outputs(dest: &Path, files: &[super::OutFile]) -> std::io::Result<V
             }
             Err(e)
         }
+    }
+}
+
+/// The directory `path` is in (`.` for a bare name).
+fn parent_dir(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
     }
 }
 
@@ -252,7 +320,7 @@ mod tests {
         let mut fs = out_with(&[("a.jpg", b"jpeg"), ("evil.sh", b"x"), ("a-0.jpg", b"f")]);
         fs.symlink("/etc/passwd", "link").unwrap();
         fs.mkdir("dir", 0o755).unwrap();
-        let (files, ignored) = collect(&mut fs, "a.jpg", false, 1 << 20).unwrap();
+        let (files, ignored) = collect(&mut fs, &["a.jpg".into()], false, 1 << 20).unwrap();
         assert_eq!(names(&files), ["a.jpg"]);
         assert_eq!(files[0].data, b"jpeg");
         let mut ig: Vec<_> = ignored.iter().map(|(n, _)| n.as_str()).collect();
@@ -268,11 +336,11 @@ mod tests {
             ("a-0.png", b"0"),
             ("b-1.png", b"no"),
         ]);
-        let (files, ignored) = collect(&mut fs, "a.png", true, 1 << 20).unwrap();
+        let (files, ignored) = collect(&mut fs, &["a.png".into()], true, 1 << 20).unwrap();
         assert_eq!(names(&files), ["a-0.png", "a-2.png", "a-10.png"]);
         assert_eq!(ignored.len(), 1);
         let mut fs = out_with(&[("f001.png", b"1"), ("f000.png", b"0")]);
-        let (files, _) = collect(&mut fs, "f%03d.png", false, 1 << 20).unwrap();
+        let (files, _) = collect(&mut fs, &["f%03d.png".into()], false, 1 << 20).unwrap();
         assert_eq!(names(&files), ["f000.png", "f001.png"]);
     }
 
@@ -281,19 +349,19 @@ mod tests {
         let mut fs = TmpFs::new();
         fs.symlink("/etc/passwd", "a.jpg").unwrap();
         assert!(matches!(
-            collect(&mut fs, "a.jpg", false, 1 << 20),
+            collect(&mut fs, &["a.jpg".into()], false, 1 << 20),
             Err(Error::Refused { .. })
         ));
         let mut fs = out_with(&[("a.png", b"ok")]);
         fs.symlink("/etc/shadow", "a-0.png").unwrap();
         assert!(matches!(
-            collect(&mut fs, "a.png", true, 1 << 20),
+            collect(&mut fs, &["a.png".into()], true, 1 << 20),
             Err(Error::Refused { .. })
         ));
         let mut fs = TmpFs::new();
         fs.mkdir("a.jpg", 0o755).unwrap();
         assert!(matches!(
-            collect(&mut fs, "a.jpg", false, 1 << 20),
+            collect(&mut fs, &["a.jpg".into()], false, 1 << 20),
             Err(Error::Refused { .. })
         ));
     }
@@ -301,9 +369,9 @@ mod tests {
     #[test]
     fn the_size_cap_counts_every_file() {
         let mut fs = out_with(&[("a.png", &[0; 600]), ("a-0.png", &[0; 600])]);
-        assert!(collect(&mut fs, "a.png", false, 1000).is_ok());
+        assert!(collect(&mut fs, &["a.png".into()], false, 1000).is_ok());
         assert!(matches!(
-            collect(&mut fs, "a.png", true, 1000),
+            collect(&mut fs, &["a.png".into()], true, 1000),
             Err(Error::TooLarge { limit: 1000 })
         ));
     }
@@ -312,7 +380,7 @@ mod tests {
     fn a_missing_output_is_an_error() {
         let mut fs = out_with(&[("other.jpg", b"x")]);
         assert!(matches!(
-            collect(&mut fs, "a.jpg", true, 1 << 20),
+            collect(&mut fs, &["a.jpg".into()], true, 1 << 20),
             Err(Error::MissingOutput(_))
         ));
     }
@@ -347,8 +415,87 @@ mod tests {
     fn file(name: &str, data: &[u8]) -> super::super::OutFile {
         super::super::OutFile {
             name: name.into(),
+            output: String::new(),
             data: data.into(),
         }
+    }
+
+    fn of(output: &str, name: &str, data: &[u8]) -> super::super::OutFile {
+        super::super::OutFile {
+            output: output.into(),
+            ..file(name, data)
+        }
+    }
+
+    #[test]
+    fn several_outputs_come_back_each_with_its_frames() {
+        let mut fs = out_with(&[
+            ("a.png", b"a"),
+            ("a-0.png", b"a0"),
+            ("thumb.jpg", b"t"),
+            ("thumb-1.jpg", b"t1"),
+            ("other", b"x"),
+        ]);
+        let outs = ["a.png".to_string(), "thumb.jpg".to_string()];
+        let (files, ignored) = collect(&mut fs, &outs, true, 1 << 20).unwrap();
+        let got: Vec<_> = files
+            .iter()
+            .map(|f| (f.output.as_str(), f.name.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a.png", "a.png"),
+                ("a.png", "a-0.png"),
+                ("thumb.jpg", "thumb.jpg"),
+                ("thumb.jpg", "thumb-1.jpg"),
+            ]
+        );
+        assert_eq!(ignored.len(), 1);
+        // An output that is another's frame name is its own.
+        let mut fs = out_with(&[("a.png", b"a"), ("a-0.png", b"mine")]);
+        let outs = ["a.png".to_string(), "a-0.png".to_string()];
+        let (files, _) = collect(&mut fs, &outs, true, 1 << 20).unwrap();
+        assert_eq!(files[1].output, "a-0.png");
+        // Each output must be there.
+        let mut fs = out_with(&[("a.png", b"a")]);
+        let outs = ["a.png".to_string(), "thumb.jpg".to_string()];
+        assert!(matches!(
+            collect(&mut fs, &outs, true, 1 << 20),
+            Err(Error::MissingOutput(n)) if n == "thumb.jpg"
+        ));
+    }
+
+    #[test]
+    fn several_outputs_are_written_each_to_its_path() {
+        let d = Dir::new("many");
+        std::fs::create_dir_all(d.0.join("sub")).unwrap();
+        let dests = [
+            (d.0.join("a.png"), "a.png".to_string()),
+            (d.0.join("sub/t.jpg"), "t.jpg".to_string()),
+        ];
+        let files = [
+            of("a.png", "a.png", b"a"),
+            of("t.jpg", "t.jpg", b"t"),
+            of("t.jpg", "t-0.jpg", b"t0"),
+        ];
+        write_outputs_to(&dests, &files).unwrap();
+        assert_eq!(std::fs::read(d.0.join("a.png")).unwrap(), b"a");
+        assert_eq!(std::fs::read(d.0.join("sub/t-0.jpg")).unwrap(), b"t0");
+        // A file of an output with no path is refused, nothing written.
+        let e = write_outputs_to(
+            &dests[..1],
+            &[of("a.png", "a.png", b"new"), of("t.jpg", "t.jpg", b"x")],
+        );
+        assert!(e.is_err());
+        assert_eq!(std::fs::read(d.0.join("a.png")).unwrap(), b"a");
+        // A frame that is taken fails both outputs before anything is written.
+        let e = write_outputs_to(
+            &dests,
+            &[of("a.png", "a.png", b"new"), of("t.jpg", "t-0.jpg", b"x")],
+        );
+        assert!(e.is_err());
+        assert_eq!(std::fs::read(d.0.join("a.png")).unwrap(), b"a");
     }
 
     #[test]

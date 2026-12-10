@@ -220,6 +220,112 @@ fn ffprobe_a_wav_file() {
     assert_eq!(dir.snapshot(), before, "nothing written on the host");
 }
 
+/// `identify`'s `%m %wx%h` of `image`.
+fn identify(az: &Azusa, image: Vec<u8>) -> String {
+    let out = Job::new(["magick", "identify", "-format", "%m %wx%h", "/in/x"])
+        .input("x", image)
+        .run(az)
+        .unwrap();
+    assert!(out.success(), "{}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+#[test]
+fn convert_runs_magick_without_the_deprecation_warning() {
+    let Some(az) = open("convert_runs_magick_without_the_deprecation_warning") else {
+        return;
+    };
+    let plan = args::imagemagick("convert", &["rose:".into(), "r.gif".into()], &|_| false).unwrap();
+    assert_eq!(plan.argv, ["magick", "rose:", "/out/r.gif"]);
+    let out = plan.job(0).unwrap().run(&az).expect("convert runs");
+    assert!(out.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).trim().is_empty(), "{}", text(&out.stderr));
+    assert_eq!(identify(&az, out.files[0].data.clone()), "GIF 70x46");
+}
+
+#[test]
+fn standard_input_for_convert_and_ffprobe() {
+    let Some(az) = open("standard_input_for_convert_and_ffprobe") else {
+        return;
+    };
+    let png = red_png(&az);
+    // `cat in.png | nixvm convert png:- -resize 50% out.jpg`
+    let argv: Vec<String> = ["png:-", "-resize", "50%", "out.jpg"]
+        .map(String::from)
+        .to_vec();
+    let plan = args::imagemagick("convert", &argv, &|_| false).unwrap();
+    assert_eq!(plan.argv[1], "png:/in/stdin");
+    let job = plan.job_with_stdin(1 << 20, &mut &png[..]).unwrap();
+    let out = job.run(&az).expect("convert runs");
+    assert!(out.success(), "{}", text(&out.stderr));
+    assert_eq!(identify(&az, out.files[0].data.clone()), "JPEG 32x24");
+    // Over --max-input: refused before anything runs.
+    assert!(plan.job_with_stdin(100, &mut &png[..]).is_err());
+
+    // `cat tone.wav | nixvm ffprobe ... -`
+    let argv: Vec<String> = [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "csv=p=0",
+        "-",
+    ]
+    .map(String::from)
+    .to_vec();
+    let plan = args::ffprobe(&argv, &|_| false).unwrap();
+    let wav = wav(2);
+    let out = plan
+        .job_with_stdin(1 << 20, &mut &wav[..])
+        .unwrap()
+        .run(&az)
+        .expect("ffprobe runs");
+    assert!(out.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout).trim(), "2.000000");
+
+    // From Rust, the bytes can be the tool's standard input itself (a pipe).
+    let out = Job::new(["magick", "-", "/out/x.gif"])
+        .env(format!("MAGICK_CONFIGURE_PATH={}", args::MAGICK_CONFIG))
+        .stdin(png)
+        .output("x.gif")
+        .run(&az)
+        .expect("magick runs");
+    assert!(out.success(), "{}", text(&out.stderr));
+    assert_eq!(identify(&az, out.files[0].data.clone()), "GIF 64x48");
+}
+
+#[test]
+fn write_brings_back_a_second_output() {
+    let Some(az) = open("write_brings_back_a_second_output") else {
+        return;
+    };
+    let dir = TempDir::new("write");
+    std::fs::create_dir_all(dir.0.join("big")).unwrap();
+    let copy = dir.0.join("big/copy.png");
+    let small = dir.0.join("small.png");
+    let argv: Vec<String> = [
+        "rose:",
+        "-write",
+        copy.to_str().unwrap(),
+        "-write",
+        "mpr:orig",
+        "-resize",
+        "50%",
+        small.to_str().unwrap(),
+    ]
+    .map(String::from)
+    .to_vec();
+    let plan = args::imagemagick("magick", &argv, &|p| p.is_file()).unwrap();
+    let out = plan.job(0).unwrap().run(&az).expect("magick runs");
+    assert!(out.success(), "{}", text(&out.stderr));
+    let mut written = oneshot::write_outputs_to(&plan.dests(), &out.files).unwrap();
+    written.sort();
+    assert_eq!(written, [copy.clone(), small.clone()]);
+    assert_eq!(identify(&az, std::fs::read(&copy).unwrap()), "PNG 70x46");
+    assert_eq!(identify(&az, std::fs::read(&small).unwrap()), "PNG 35x23");
+}
+
 /// Whether `host:443` can be reached from here.
 fn online(host: &str) -> bool {
     use std::net::ToSocketAddrs;

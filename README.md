@@ -276,22 +276,32 @@ $ nixvm convert photo.png -resize 50% small.jpg
 $ nixvm magick -size 64x48 xc:red red.png
 $ nixvm ffprobe -v error -show_entries format=duration -of csv=p=0 clip.mp4
 $ nixvm ffprobe -show_format https://example.com/video.mp4
+$ cat photo.png | nixvm convert png:- -write big.jpg -resize 10% thumb.jpg
+$ curl -s https://example.com/clip.mp4 | nixvm ffprobe -show_streams -
 ```
 
 Arguments naming host files are inputs: their bytes are copied into memory
-and given to the guest read-only, at `/in`. For convert/magick the last
-argument is the output: the tool writes it to an empty in-memory `/out`, and
-once it exits 0, that file (plus ImageMagick's numbered `small-0.jpg`, …
-frames, which never replace an existing file) is written to the host path.
-Nothing else comes back: other names, symlinks, directories are left behind,
-and a failed or killed run writes nothing. The guest has no `/work`, no host
+and given to the guest read-only, at `/in`; so is standard input, read whole,
+when an input is `-` (ImageMagick's `png:-` too): it becomes the file
+`/in/stdin`, which the tool can seek in. For convert/magick the last argument
+is the output, and so is the file of each `-write <file>`: the tool writes
+them to an empty in-memory `/out`, and once it exits 0, those files (plus
+ImageMagick's numbered `small-0.jpg`, … frames, which never replace an
+existing file) are written to their host paths. Nothing else comes back:
+other names, symlinks, directories are left behind, a failed or killed run
+writes nothing, and two outputs of the same file name are refused up front.
+`-write mpr:name`, `info:`, `null:` and `fd:N` aren't files and pass through.
+`nixvm convert` runs IM7's `magick` with the same arguments (its `convert` is
+deprecated and says so on every run). The guest has no `/work`, no host
 directory, and no network (an `ffprobe` URL input — http, https, rtsp, rtmp
 — gets it internet access, the host's loopback and private networks
 excepted); stdout, stderr and the exit code are the tool's. `--timeout`
-(60 s by default), `--mem` (2G) and `--max-output` (1G) come before the tool's
-arguments. Warm, a convert takes about 0.35 s: the root `makeroot.sh` makes is
-kept as a snapshot in the package cache (`roots/`) and loaded into a fresh
-tmpfs each run.
+(60 s by default), `--mem` (2G), `--max-input` and `--max-output` (1G) come
+before the tool's arguments. Warm, a convert takes about 0.25 s and an
+`ffprobe -version` 0.4 s: the root `makeroot.sh` makes is kept as a snapshot
+in the package cache (`roots/`) and loaded into a fresh tmpfs each run, and
+the libraries the tools map are read from their packages only where they're
+touched (ffprobe maps ~470 MB of them, CUDA's among them, and uses little).
 
 From Rust, `nixvm::oneshot::Job` does the same with bytes in and bytes out:
 
@@ -306,6 +316,10 @@ if out.success() {
     std::fs::write("photo.jpg", &out.files[0].data)?;
 }
 ```
+
+`Job::stdin(bytes)` gives the tool those bytes as its standard input (a pipe),
+`Job::also_output(name)` brings back another file of `/out` under the same
+rules, and `oneshot::write_outputs_to` writes each output to its host path.
 
 ## Run Docker images
 
