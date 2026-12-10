@@ -96,18 +96,21 @@ static NEXT_VCPU_ID: AtomicU64 = AtomicU64::new(1);
 ///
 /// The signal is blocked in the thread's own mask, and let in only inside
 /// `KVM_RUN`: each vcpu's `KVM_SET_SIGNAL_MASK` is the thread's mask without
-/// it. An expiry while the guest runs breaks `KVM_RUN` out with `-EINTR`, which
-/// [`KvmVcpu::run_once`] turns into [`Exit::Interrupted`]; one while the host
-/// handles an exit stays pending — it can never interrupt a host system call —
-/// and the next `KVM_RUN` returns `-EINTR` before entering the guest. Either
-/// way the pending signal is then taken off ([`preempt::interrupted`]) and the
-/// next run starts a fresh quantum.
+/// it. An expiry while the guest runs breaks `KVM_RUN` out with `-EINTR`; one
+/// while the host handles an exit stays pending — it can never interrupt a
+/// host system call — and the next `KVM_RUN` returns `-EINTR` before entering
+/// the guest. Either way the pending signal is then taken off
+/// ([`preempt::interrupted`]).
 ///
 /// So the timer isn't touched per exit: it is armed when a vcpu enters with no
-/// quantum counting for it (the first run on this thread, after a preemption,
-/// or when the thread switches to another vcpu), and otherwise keeps counting
-/// across that vcpu's runs and the host's handling of its exits, like a
-/// scheduler tick. A `KvmVcpu` can migrate between the SMP worker threads, so
+/// quantum counting for it (the first run on this thread, after an expiry, or
+/// when the thread switches to another vcpu), and otherwise keeps counting
+/// across that vcpu's runs and the host's handling of its exits. Preemption
+/// still means what it did when the timer was armed around each `KVM_RUN`: a
+/// guest that stayed in for a whole quantum. [`KvmVcpu::run_once`] turns an
+/// expiry into [`Exit::Interrupted`] only then; an earlier one (it counted
+/// host time too) re-arms the timer for the rest of the quantum and goes back
+/// into the guest. A `KvmVcpu` can migrate between the SMP worker threads, so
 /// the timer and the quantum's owner are thread-locals of the thread that
 /// actually runs the guest.
 mod preempt {
@@ -186,16 +189,31 @@ mod preempt {
         })
     }
 
-    /// `KVM_RUN` came back interrupted: if it was the timer, take its signal
-    /// off (it stays pending otherwise, the thread blocking it) and let the
-    /// next run start a fresh quantum.
-    pub fn interrupted() {
+    /// `KVM_RUN` came back interrupted: whether it was the timer. If so its
+    /// signal is taken off (it stays pending otherwise, the thread blocking
+    /// it), and the next run starts a fresh quantum.
+    pub fn interrupted() -> bool {
+        THREAD.with(|t| {
+            let mut t = t.borrow_mut();
+            let Some(t) = t.as_mut().filter(|t| t.timer.is_some()) else {
+                return false;
+            };
+            let fired = sys::take_pending(PREEMPT_SIG);
+            if fired {
+                t.armed_for = 0;
+            }
+            fired
+        })
+    }
+
+    /// Arm the timer to expire after `rest`, counting for vcpu `id`.
+    pub fn rearm(id: u64, rest: Duration) {
         THREAD.with(|t| {
             if let Some(t) = t.borrow_mut().as_mut()
-                && t.timer.is_some()
-                && sys::take_pending(PREEMPT_SIG)
+                && let Some(timer) = t.timer.as_ref()
+                && timer.set(Some(rest)).is_ok()
             {
-                t.armed_for = 0;
+                t.armed_for = id;
             }
         });
     }
@@ -896,20 +914,38 @@ impl KvmVcpu {
             self.run_mask = Some(mask);
         }
         self.entry_regs = self.regs;
-        // SAFETY: `KVM_RUN` takes no argument; the fd is live and not run
-        // concurrently (see the `Send` note).
-        let ret = unsafe { sys::ioctl(&*self.fd, sys::KVM_RUN, 0) };
-        let interrupted = match ret {
-            // EINTR/EAGAIN: a host signal broke us out of the guest.
-            Err(err) if !matches!(err.raw_os_error(), Some(4 | 11)) => {
-                return Err(VcpuError::Backend(format!("KVM_RUN failed: {err}")));
+        // A preemption is a guest that ran a whole quantum without exiting. The
+        // timer also counts the host's handling of this vcpu's exits, so an
+        // expiry before then (pending at entry, or a short way into the run)
+        // only re-arms it for the rest and goes back into the guest.
+        let entered = self.quantum.map(|_| std::time::Instant::now());
+        let interrupted = loop {
+            // SAFETY: `KVM_RUN` takes no argument; the fd is live and not run
+            // concurrently (see the `Send` note).
+            let ret = unsafe { sys::ioctl(&*self.fd, sys::KVM_RUN, 0) };
+            match ret {
+                // EINTR/EAGAIN: a host signal broke us out of the guest.
+                Err(err) if !matches!(err.raw_os_error(), Some(4 | 11)) => {
+                    return Err(VcpuError::Backend(format!("KVM_RUN failed: {err}")));
+                }
+                Err(_) => {
+                    if let (Some(q), Some(entered)) = (self.quantum, entered)
+                        && preempt::interrupted()
+                        && let Some(rest) = q.checked_sub(entered.elapsed())
+                        // (Armed a moment before `entered`: an expiry within
+                        // an eighth of the quantum of it is this run's own.)
+                        && rest > q / 8
+                    {
+                        // (KVM loaded what `kvm_dirty_regs` named before it
+                        // looked for signals: nothing is left to write.)
+                        preempt::rearm(self.id, rest);
+                        continue;
+                    }
+                    break true;
+                }
+                Ok(_) => break false,
             }
-            Err(_) => true,
-            Ok(_) => false,
         };
-        if interrupted && self.quantum.is_some() {
-            preempt::interrupted();
-        }
 
         // Refresh both caches so accessors (and `fork`) see the true state.
         if sync {
