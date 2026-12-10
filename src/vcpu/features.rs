@@ -13,8 +13,13 @@
 //! picks code paths from them (OpenSSL, glibc's string functions) must only
 //! be offered what the backend actually executes.
 //!
-//! x86-64 guests and 32-bit ARM (AArch32) tasks don't read this: their
-//! hwcaps are fixed (`loader::compat_hwcaps`).
+//! An x86-64 guest is told the same way, from [`X86Cpuid`]: the `CPUID`
+//! feature words of the CPU the backend executes, from which its
+//! `AT_HWCAP` (leaf 1 `EDX`, for 64-bit and i386 programs alike) and the
+//! `flags` line of `/proc/cpuinfo` are derived ([`CpuFeatures::x86_hwcaps`],
+//! [`CpuFeatures::x86_flags`]); the guest's own `CPUID` is answered by the
+//! backend, which must agree with them. 32-bit ARM (AArch32) tasks don't read
+//! this: their hwcaps are fixed (`loader::compat_hwcaps`).
 
 /// The guest-visible aarch64 identification registers, as Linux's EL0
 /// emulation reports them (the sanitised, user-visible fields only).
@@ -32,6 +37,75 @@ pub struct CpuFeatures {
     pub id_aa64isar1: u64,
     /// `ID_AA64MMFR2_EL1`: `AT` (LSE2's unaligned atomicity, `USCAT`).
     pub id_aa64mmfr2: u64,
+    /// What an x86-64 guest's `CPUID` reports (unused for an aarch64 one).
+    pub x86: X86Cpuid,
+}
+
+/// The `CPUID` feature words an x86-64 guest sees: what the backend's CPU
+/// executes, and so what the guest's `AT_HWCAP` and `/proc/cpuinfo` say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct X86Cpuid {
+    /// Leaf 1 `ECX`: SSE3 … AVX, F16C, RDRAND (`OSXSAVE`, bit 27, is the
+    /// operating system's: set, since the guest's state is saved with
+    /// `XSAVE`).
+    pub leaf1_ecx: u32,
+    /// Leaf 1 `EDX`: FPU … SSE2 — Linux's x86 `AT_HWCAP`.
+    pub leaf1_edx: u32,
+    /// Leaf 7 subleaf 0 `EBX`: BMI1, AVX2, BMI2, ADX, SHA, …
+    pub leaf7_ebx: u32,
+    /// Leaf 7 subleaf 0 `ECX`: VAES, VPCLMULQDQ, RDPID, …
+    pub leaf7_ecx: u32,
+    /// Leaf `0x8000_0001` `ECX`: `LAHF`/`SAHF` in 64-bit mode, `LZCNT`, …
+    pub ext1_ecx: u32,
+    /// Leaf `0x8000_0001` `EDX`: `SYSCALL`, NX, `RDTSCP`, long mode.
+    pub ext1_edx: u32,
+}
+
+impl X86Cpuid {
+    /// nixvm's own x86-64 interpreter (`interp_x86`'s `CPUID`): x86-64-v3
+    /// (AVX2, FMA, F16C, BMI1/2, `LZCNT`, `MOVBE`) plus `RDRAND` and
+    /// `RDTSCP`; no AES-NI, `PCLMULQDQ`, SHA, ADX or AVX-512. The default
+    /// for any backend that doesn't say otherwise.
+    pub const INTERP: Self = Self {
+        // SSE3, FMA, SSSE3, CX16, SSE4.1, SSE4.2, MOVBE, POPCNT, XSAVE,
+        // OSXSAVE, AVX, F16C, RDRAND.
+        leaf1_ecx: 1
+            | 1 << 9
+            | 1 << 12
+            | 1 << 13
+            | 1 << 19
+            | 1 << 20
+            | 1 << 22
+            | 1 << 23
+            | 1 << 26
+            | 1 << 27
+            | 1 << 28
+            | 1 << 29
+            | 1 << 30,
+        // FPU, PSE, TSC, MSR, PAE, CX8, PGE, CMOV, CLFSH, MMX, FXSR, SSE,
+        // SSE2.
+        leaf1_edx: 1
+            | 1 << 3
+            | 1 << 4
+            | 1 << 5
+            | 1 << 6
+            | 1 << 8
+            | 1 << 13
+            | 1 << 15
+            | 1 << 19
+            | 1 << 23
+            | 1 << 24
+            | 1 << 25
+            | 1 << 26,
+        // BMI1, AVX2, BMI2.
+        leaf7_ebx: 1 << 3 | 1 << 5 | 1 << 8,
+        leaf7_ecx: 0,
+        // LAHF-SAHF, ABM (LZCNT).
+        ext1_ecx: 1 | 1 << 5,
+        // SYSCALL, NX, RDTSCP, LM.
+        ext1_edx: 1 << 11 | 1 << 20 | 1 << 27 | 1 << 29,
+    };
 }
 
 impl Default for CpuFeatures {
@@ -64,6 +138,7 @@ impl CpuFeatures {
         id_aa64isar1: 0x0010_1011_0021_1002,
         // `AT`=1 — LSE2's unaligned single-copy atomicity (`HWCAP_USCAT`).
         id_aa64mmfr2: 1 << 32,
+        x86: X86Cpuid::INTERP,
     };
 
     /// A CPU with the given `MIDR_EL1`, `ID_AA64PFR0_EL1` and
@@ -77,7 +152,60 @@ impl CpuFeatures {
             id_aa64isar0,
             id_aa64isar1: 0,
             id_aa64mmfr2: 0,
+            x86: X86Cpuid::INTERP,
         }
+    }
+
+    /// The same CPU, with `x86` as its x86-64 `CPUID` words.
+    #[must_use]
+    pub const fn with_x86(mut self, x86: X86Cpuid) -> Self {
+        self.x86 = x86;
+        self
+    }
+
+    /// The `AT_HWCAP`/`AT_HWCAP2` words of an x86-64 or i386 program on this
+    /// CPU: Linux's are `CPUID` leaf 1 `EDX` and nothing (`ELF_HWCAP`,
+    /// `arch/x86/include/asm/elf.h`; `HWCAP2_FSGSBASE` only with the
+    /// instructions enabled, which they aren't).
+    #[must_use]
+    pub const fn x86_hwcaps(&self) -> (u64, u64) {
+        (self.x86.leaf1_edx as u64, 0)
+    }
+
+    /// The `flags` line of an x86 `/proc/cpuinfo`: the name of every
+    /// feature [`Self::x86`] reports, in Linux's order (`x86_cap_flags`:
+    /// leaf 1 `EDX`, `0x8000_0001` `EDX`, Linux's own synthetic flags, leaf
+    /// 1 `ECX`, `0x8000_0001` `ECX`, leaf 7 `EBX`, leaf 7 `ECX`).
+    #[must_use]
+    pub fn x86_flags(&self) -> String {
+        let c = &self.x86;
+        let mut out: Vec<&str> = Vec::new();
+        let mut word = |w: u32, names: &[(u32, &'static str)]| {
+            out.extend(
+                names
+                    .iter()
+                    .filter(|&&(bit, _)| w >> bit & 1 == 1)
+                    .map(|&(_, n)| n),
+            );
+        };
+        word(c.leaf1_edx, X86_LEAF1_EDX);
+        word(c.ext1_edx, X86_EXT1_EDX);
+        // Linux's synthetic word: the TSC ticks at a constant rate, string
+        // moves are good, `NOPL` exists, and `CPUID` does.
+        word(
+            u32::MAX,
+            &[
+                (0, "constant_tsc"),
+                (1, "rep_good"),
+                (2, "nopl"),
+                (3, "cpuid"),
+            ],
+        );
+        word(c.leaf1_ecx, X86_LEAF1_ECX);
+        word(c.ext1_ecx, X86_EXT1_ECX);
+        word(c.leaf7_ebx, X86_LEAF7_EBX);
+        word(c.leaf7_ecx, X86_LEAF7_ECX);
+        out.join(" ")
     }
 
     /// What an EL0 `MRS` of the CPU identification register `key`
@@ -169,6 +297,75 @@ impl CpuFeatures {
     }
 }
 
+// Linux's `/proc/cpuinfo` names of the `CPUID` feature bits
+// (`arch/x86/include/asm/cpufeatures.h`), for the bits a CPU nixvm offers
+// can have. `OSXSAVE` has no name there.
+const X86_LEAF1_EDX: &[(u32, &str)] = &[
+    (0, "fpu"),
+    (1, "vme"),
+    (2, "de"),
+    (3, "pse"),
+    (4, "tsc"),
+    (5, "msr"),
+    (6, "pae"),
+    (7, "mce"),
+    (8, "cx8"),
+    (9, "apic"),
+    (11, "sep"),
+    (12, "mtrr"),
+    (13, "pge"),
+    (14, "mca"),
+    (15, "cmov"),
+    (16, "pat"),
+    (17, "pse36"),
+    (19, "clflush"),
+    (23, "mmx"),
+    (24, "fxsr"),
+    (25, "sse"),
+    (26, "sse2"),
+    (28, "ht"),
+];
+const X86_EXT1_EDX: &[(u32, &str)] = &[
+    (11, "syscall"),
+    (20, "nx"),
+    (26, "pdpe1gb"),
+    (27, "rdtscp"),
+    (29, "lm"),
+];
+const X86_LEAF1_ECX: &[(u32, &str)] = &[
+    (0, "pni"),
+    (1, "pclmulqdq"),
+    (3, "monitor"),
+    (9, "ssse3"),
+    (12, "fma"),
+    (13, "cx16"),
+    (19, "sse4_1"),
+    (20, "sse4_2"),
+    (21, "x2apic"),
+    (22, "movbe"),
+    (23, "popcnt"),
+    (25, "aes"),
+    (26, "xsave"),
+    (28, "avx"),
+    (29, "f16c"),
+    (30, "rdrand"),
+    (31, "hypervisor"),
+];
+const X86_EXT1_ECX: &[(u32, &str)] = &[(0, "lahf_lm"), (5, "abm"), (8, "3dnowprefetch")];
+const X86_LEAF7_EBX: &[(u32, &str)] = &[
+    (0, "fsgsbase"),
+    (3, "bmi1"),
+    (5, "avx2"),
+    (8, "bmi2"),
+    (9, "erms"),
+    (16, "avx512f"),
+    (18, "rdseed"),
+    (19, "adx"),
+    (23, "clflushopt"),
+    (29, "sha_ni"),
+];
+const X86_LEAF7_ECX: &[(u32, &str)] = &[(9, "vaes"), (10, "vpclmulqdq"), (22, "rdpid")];
+
 /// The unsigned 4-bit ID field at `shift`.
 const fn field(reg: u64, shift: u32) -> u64 {
     (reg >> shift) & 0xf
@@ -200,8 +397,71 @@ const ID_AA64MMFR0_EL1: u32 = sysreg(3, 0, 0, 7, 0);
 const ID_AA64MMFR2_EL1: u32 = sysreg(3, 0, 0, 7, 2);
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::abi::Arch;
+    use crate::vcpu::mem::{PAGE_SIZE, Prot};
+    use crate::vcpu::{Backend, Exit, GuestMemory};
+
+    /// `cpuid` for `leaf`/`sub` on a vcpu of `backend` (an x86-64 one):
+    /// `(eax, ebx, ecx, edx)`.
+    pub(crate) fn cpuid_on(backend: &dyn Backend, leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+        const CODE: u64 = 0x1_0000;
+        // mov eax, leaf; mov ecx, sub; cpuid; mov esi, ecx; syscall (which
+        // writes rcx)
+        let mut code = vec![0xB8];
+        code.extend_from_slice(&leaf.to_le_bytes());
+        code.push(0xB9);
+        code.extend_from_slice(&sub.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0xA2, 0x89, 0xCE, 0x0F, 0x05]);
+        let mut mem = GuestMemory::new(0, 0x40_0000);
+        mem.set_guest_arch(Arch::X86_64).unwrap();
+        mem.map(CODE, PAGE_SIZE, Prot::rx()).unwrap();
+        mem.write_init(CODE, &code).unwrap();
+        let mut vcpu = backend.new_vcpu(CODE, 0x3_0000).unwrap();
+        loop {
+            match vcpu.run(&mut mem).unwrap() {
+                Exit::Interrupted => {}
+                Exit::Syscall => break,
+                e => panic!("cpuid: {e:?}"),
+            }
+        }
+        let r = |i| vcpu.reg(i) as u32;
+        (r(0), r(3), r(6), r(2))
+    }
+
+    /// nixvm's x86 interpreter answers `CPUID` with [`X86Cpuid::INTERP`].
+    #[test]
+    fn interp_x86_cpuid_is_its_advertised_cpu() {
+        let backend = crate::vcpu::interp_x86::X86Backend::new(Arch::X86_64).unwrap();
+        let c = X86Cpuid::INTERP;
+        let (_, _, ecx, edx) = cpuid_on(&backend, 1, 0);
+        assert_eq!((ecx, edx), (c.leaf1_ecx, c.leaf1_edx));
+        let (_, ebx, ecx, _) = cpuid_on(&backend, 7, 0);
+        assert_eq!((ebx, ecx), (c.leaf7_ebx, c.leaf7_ecx));
+        let (_, _, ecx, edx) = cpuid_on(&backend, 0x8000_0001, 0);
+        assert_eq!((ecx, edx), (c.ext1_ecx, c.ext1_edx));
+        assert_eq!(
+            CpuFeatures::INTERP.x86_hwcaps(),
+            (u64::from(c.leaf1_edx), 0)
+        );
+    }
+
+    #[test]
+    fn x86_flags_name_the_cpuid_bits() {
+        let flags = CpuFeatures::INTERP.x86_flags();
+        assert!(flags.starts_with("fpu pse tsc msr pae cx8 pge cmov clflush mmx fxsr sse sse2 "));
+        for f in [
+            "syscall nx rdtscp lm constant_tsc",
+            "avx f16c rdrand lahf_lm abm bmi1 avx2 bmi2",
+        ] {
+            assert!(flags.contains(f), "{f} in {flags}");
+        }
+        assert!(
+            !flags.contains("aes") && !flags.contains("pclmulqdq"),
+            "{flags}"
+        );
+    }
 
     /// The interpreter's hwcaps are exactly what the loader advertised before
     /// they were derived from its ID registers.

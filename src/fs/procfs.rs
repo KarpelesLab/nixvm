@@ -1533,11 +1533,9 @@ fn write_cpuinfo_block(
              vendor_id\t: GenuineIntel\n\
              cpu family\t: 6\n\
              model name\t: nixvm Virtual CPU\n\
-             flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov \
-             pat pse36 clflush mmx fxsr sse sse2 ht syscall nx lm constant_tsc \
-             rep_good nopl cpuid pni pclmulqdq ssse3 cx16 sse4_1 sse4_2 x2apic \
-             popcnt aes xsave avx rdrand hypervisor lahf_lm abm 3dnowprefetch\n\
-             bogomips\t: 100.00\n\n"
+             flags\t\t: {}\n\
+             bogomips\t: 100.00\n\n",
+            cpu.x86_flags()
         );
     } else {
         let _ = write!(

@@ -971,12 +971,12 @@ fn seg_prot(flags: u32) -> Prot {
 
 /// The `AT_HWCAP`/`AT_HWCAP2` words a process of `arch` is given on `cpu`
 /// (an aarch64 one's come from its ID registers, [`CpuFeatures::hwcaps`]; an
-/// x86-64 one's are fixed) — the one source `/proc/cpuinfo`'s feature line
+/// x86-64 one's from its `CPUID` words, [`CpuFeatures::x86_hwcaps`]) — the one source `/proc/cpuinfo`'s feature line
 /// is derived from, so the two can't drift apart.
 #[must_use]
 pub const fn hwcaps(arch: crate::abi::Arch, cpu: &CpuFeatures) -> (u64, u64) {
     match arch {
-        crate::abi::Arch::X86_64 => (HWCAP_X86_64, HWCAP2_NONE),
+        crate::abi::Arch::X86_64 => cpu.x86_hwcaps(),
         crate::abi::Arch::Aarch64 => cpu.hwcaps(),
     }
 }
@@ -1047,7 +1047,11 @@ pub fn read_auxv_words(mem: &GuestMemory, sp: u64, w: u64) -> Vec<u8> {
 /// `Ehdr::parse` accepts).
 fn arch_hints(machine: u16, cpu: &CpuFeatures) -> (u64, u64, &'static str) {
     if machine == EM_X86_64 {
-        (HWCAP_X86_64, HWCAP2_NONE, "x86_64")
+        let (hwcap, hwcap2) = cpu.x86_hwcaps();
+        (hwcap, hwcap2, "x86_64")
+    } else if machine == EM_386 {
+        let (hwcap, hwcap2) = cpu.x86_hwcaps();
+        (hwcap, hwcap2, "i686")
     } else if let Some(abi) = Abi32::from_machine(machine) {
         // `COMPAT_ELF_HWCAP`s and `COMPAT_ELF_PLATFORM`.
         compat_hwcaps(abi)
