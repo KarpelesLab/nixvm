@@ -5,7 +5,7 @@
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use super::{Image, OciError, Pull, Response};
+use super::{Image, OciError, Platform, Pull, Response};
 use crate::abi::Arch;
 use crate::http::Http;
 
@@ -18,7 +18,16 @@ const MAX_DOC: usize = 16 << 20;
 /// # Errors
 /// What the registry or the network said, or what's wrong with the image.
 pub fn pull(name: &str, arch: Arch) -> Result<Image, OciError> {
-    let mut p = Pull::new(name, arch)?;
+    pull_platform(name, arch.into())
+}
+
+/// [`pull`] for `platform`: one an [`Arch`] doesn't name too, such as 32-bit
+/// ARM's `linux/arm/v7`.
+///
+/// # Errors
+/// As [`pull`].
+pub fn pull_platform(name: &str, platform: Platform) -> Result<Image, OciError> {
+    let mut p = Pull::for_platform(name, platform)?;
     if let (Some(u), Some(pw)) = (
         crate::env::var("NIXVM_REGISTRY_USER"),
         crate::env::var("NIXVM_REGISTRY_PASSWORD"),

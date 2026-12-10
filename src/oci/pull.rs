@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 
 use super::json::{self, Value};
 use super::{
-    Image, ImageConfig, OciError, Reference, check_arch, decompress, platform_arch, verify,
+    Image, ImageConfig, OciError, Platform, Reference, check_platform, decompress, verify,
 };
 use crate::abi::Arch;
 
@@ -72,7 +72,7 @@ enum Step {
 #[derive(Debug)]
 pub struct Pull {
     reference: Reference,
-    arch: Arch,
+    platform: Platform,
     base: String,
     /// `Authorization` for registry requests, once there is one.
     auth: Option<String>,
@@ -99,12 +99,22 @@ impl Pull {
     /// # Errors
     /// [`OciError::Reference`] if `name` doesn't parse.
     pub fn new(name: &str, arch: Arch) -> Result<Self, OciError> {
+        Self::for_platform(name, arch.into())
+    }
+
+    /// Start pulling `name` for `platform`: [`Pull::new`] for a platform an
+    /// [`Arch`] doesn't name, such as 32-bit ARM's `linux/arm/v7` (which
+    /// takes a `v6` build when the index has no `v7`).
+    ///
+    /// # Errors
+    /// [`OciError::Reference`] if `name` doesn't parse.
+    pub fn for_platform(name: &str, platform: Platform) -> Result<Self, OciError> {
         let reference = Reference::parse(name)?;
         let base = reference.api_base();
         let step = Step::Manifest(reference.reference.clone());
         Ok(Self {
             reference,
-            arch,
+            platform,
             base,
             auth: None,
             basic: None,
@@ -154,6 +164,12 @@ impl Pull {
     #[must_use]
     pub fn reference(&self) -> &Reference {
         &self.reference
+    }
+
+    /// The platform being pulled.
+    #[must_use]
+    pub fn platform(&self) -> Platform {
+        self.platform
     }
 
     /// The next thing to fetch; `None` once the pull is done.
@@ -275,7 +291,7 @@ impl Pull {
                     .to_string();
                 if v.get("manifests").is_some() || media.contains("index") || media.contains("list")
                 {
-                    return Ok(Step::Manifest(pick_manifest(&v, self.arch)?));
+                    return Ok(Step::Manifest(pick_manifest(&v, self.platform)?));
                 }
                 if v.get("schemaVersion").and_then(Value::as_u64) == Some(1) {
                     return Err(OciError::Manifest(
@@ -309,7 +325,7 @@ impl Pull {
             Step::Config => {
                 verify(&self.config_digest, &resp.body)?;
                 let config = ImageConfig::parse(&resp.body)?;
-                check_arch(&config, self.arch)?;
+                check_platform(&config, self.platform)?;
                 self.config = Some(config);
                 Ok(if self.layer_digests.is_empty() {
                     Step::Done
@@ -469,41 +485,59 @@ impl Pull {
     }
 }
 
-/// The digest of `arch`'s image in an index (a manifest list).
-pub(super) fn pick_manifest(index: &Value, arch: Arch) -> Result<String, OciError> {
-    let want = platform_arch(arch);
+/// The digest of `platform`'s image in an index (a manifest list). A 32-bit
+/// ARM platform takes the best `arm` variant it runs
+/// ([`Platform::arm_variants`]).
+pub(super) fn pick_manifest(index: &Value, platform: Platform) -> Result<String, OciError> {
+    let want = platform.architecture();
     let entries = index
         .get("manifests")
         .map(Value::as_array)
         .unwrap_or_default();
     let mut seen = Vec::new();
     let mut fallback = None;
+    // For 32-bit ARM: (rank in `arm_variants`, digest) of the best so far.
+    let mut arm: Option<(usize, String)> = None;
     for m in entries {
         let Some(d) = m.str_at("digest") else {
             continue;
         };
         match m.get("platform") {
             Some(p) => {
-                let (os, a) = (
+                let (os, a, variant) = (
                     p.str_at("os").unwrap_or(""),
                     p.str_at("architecture").unwrap_or(""),
+                    p.str_at("variant"),
                 );
                 // Build attestations are listed as unknown/unknown.
                 if os == "unknown" {
                     continue;
                 }
                 if os == "linux" && a == want {
-                    // arm64 images are v8 (or unmarked).
-                    if p.str_at("variant").is_none_or(|v| v == "v8") || arch != Arch::Aarch64 {
+                    if platform.is_arm32() {
+                        let rank = platform.arm_variants().iter().position(|v| *v == variant);
+                        if let Some(rank) = rank
+                            && arm.as_ref().is_none_or(|(best, _)| rank < *best)
+                        {
+                            arm = Some((rank, d.to_string()));
+                        }
+                    } else if platform != Platform::Arm64 || variant.is_none_or(|v| v == "v8") {
+                        // arm64 images are v8 (or unmarked).
                         return Ok(d.to_string());
                     }
                 }
-                seen.push(format!("{os}/{a}"));
+                seen.push(match variant {
+                    Some(v) if a == "arm" => format!("{os}/{a}/{v}"),
+                    _ => format!("{os}/{a}"),
+                });
             }
             // An entry without a platform (a plain OCI layout's): take it if
             // it's the only one.
             None => fallback = Some(d.to_string()),
         }
+    }
+    if let Some((_, d)) = arm {
+        return Ok(d);
     }
     if seen.is_empty()
         && let Some(d) = fallback
@@ -511,7 +545,7 @@ pub(super) fn pick_manifest(index: &Value, arch: Arch) -> Result<String, OciErro
         return Ok(d);
     }
     Err(OciError::Platform(format!(
-        "no linux/{want} image (it has {})",
+        "no {platform} image (it has {})",
         if seen.is_empty() {
             "none".to_string()
         } else {
@@ -712,6 +746,56 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("MANIFEST_UNKNOWN manifest unknown"), "{e}");
+    }
+
+    /// An index listing `(architecture, variant)` builds, each's digest
+    /// `sha256:<n>` (its position, padded).
+    fn index(builds: &[(&str, Option<&str>)]) -> Value {
+        let entries: Vec<String> = builds
+            .iter()
+            .enumerate()
+            .map(|(n, (a, v))| {
+                let variant = v.map(|v| format!(r#","variant":"{v}""#)).unwrap_or_default();
+                format!(
+                    r#"{{"digest":"sha256:{n:064}","platform":{{"architecture":"{a}","os":"linux"{variant}}}}}"#
+                )
+            })
+            .collect();
+        json::parse(format!(r#"{{"manifests":[{}]}}"#, entries.join(",")).as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_32_bit_arm_platform_picks_the_best_variant_it_runs() {
+        type Builds<'a> = &'a [(&'a str, Option<&'a str>)];
+        // The position of the build picked.
+        let pick = |builds: Builds, p: Platform| {
+            pick_manifest(&index(builds), p)
+                .map(|d| d[7..].parse::<usize>().unwrap())
+                .map_err(|e| e.to_string())
+        };
+        let all: Builds = &[
+            ("amd64", None),
+            ("arm", Some("v6")),
+            ("arm", Some("v7")),
+            ("arm64", Some("v8")),
+        ];
+        // Each its own, wherever it's listed.
+        assert_eq!(pick(all, Platform::ArmV7), Ok(2));
+        assert_eq!(pick(&[all[2], all[1]], Platform::ArmV7), Ok(0));
+        assert_eq!(pick(all, Platform::ArmV6), Ok(1));
+        assert_eq!(pick(all, Platform::Arm64), Ok(3));
+        assert_eq!(pick(all, Platform::Amd64), Ok(0));
+        // v7 takes an unmarked arm build before a v6 one, and a v6 one.
+        assert_eq!(pick(&[all[1], ("arm", None)], Platform::ArmV7), Ok(1));
+        assert_eq!(pick(&[all[1]], Platform::ArmV7), Ok(0));
+        // v6 doesn't take a v7 build; arm64 and 32-bit ARM don't mix.
+        let e = pick(&[all[2], all[0]], Platform::ArmV6).unwrap_err();
+        assert!(
+            e.contains("no linux/arm/v6 image (it has linux/arm/v7, linux/amd64)"),
+            "{e}"
+        );
+        assert!(pick(&[all[2]], Platform::Arm64).is_err());
+        assert!(pick(&[("arm64", None)], Platform::ArmV7).is_err());
     }
 
     #[test]

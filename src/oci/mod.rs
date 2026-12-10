@@ -15,6 +15,7 @@
 
 pub(crate) mod flatten;
 pub mod json;
+mod platform;
 mod pull;
 mod reference;
 
@@ -24,8 +25,9 @@ pub(crate) mod fetch;
 pub mod net;
 
 #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
-pub use fetch::{pull, pull_with};
+pub use fetch::{pull, pull_platform, pull_with};
 pub use flatten::flatten;
+pub use platform::Platform;
 pub use pull::{Pull, Request, Response};
 pub use reference::Reference;
 
@@ -182,12 +184,13 @@ impl ImageConfig {
         })
     }
 
-    /// The guest architecture the image is built for, if nixvm runs it.
+    /// The guest architecture the image is built for, if nixvm runs it: a
+    /// 32-bit ARM (`arm`) image runs on [`Arch::Aarch64`].
     #[must_use]
     pub fn arch(&self) -> Option<Arch> {
         match self.architecture.as_str() {
             "amd64" | "x86_64" => Some(Arch::X86_64),
-            "arm64" | "aarch64" => Some(Arch::Aarch64),
+            "arm64" | "aarch64" | "arm" => Some(Arch::Aarch64),
             _ => None,
         }
     }
@@ -248,11 +251,20 @@ impl Image {
     /// # Errors
     /// What's missing or malformed in the archive.
     pub fn from_archive(bytes: &[u8], arch: Arch) -> Result<Self, OciError> {
+        Self::from_archive_for(bytes, arch.into())
+    }
+
+    /// [`Image::from_archive`], taking `platform`'s image (`linux/arm/v7`,
+    /// …) where it holds several.
+    ///
+    /// # Errors
+    /// As [`Image::from_archive`].
+    pub fn from_archive_for(bytes: &[u8], platform: Platform) -> Result<Self, OciError> {
         let tar = decompress(bytes)?;
         let files = flatten::files(&tar)?;
         load(
             &|p: &str| files.get(p.trim_start_matches("./")).map(|d| d.to_vec()),
-            arch,
+            platform,
         )
     }
 
@@ -262,7 +274,15 @@ impl Image {
     /// # Errors
     /// As [`Image::from_archive`].
     pub fn from_dir(dir: &std::path::Path, arch: Arch) -> Result<Self, OciError> {
-        load(&|p: &str| std::fs::read(dir.join(p)).ok(), arch)
+        Self::from_dir_for(dir, arch.into())
+    }
+
+    /// [`Image::from_dir`], taking `platform`'s image where it holds several.
+    ///
+    /// # Errors
+    /// As [`Image::from_archive`].
+    pub fn from_dir_for(dir: &std::path::Path, platform: Platform) -> Result<Self, OciError> {
+        load(&|p: &str| std::fs::read(dir.join(p)).ok(), platform)
     }
 
     /// Work out the first process: argv (`argv[0]` found on the image's
@@ -364,7 +384,7 @@ impl Image {
 }
 
 /// Read an image through `read` (a path in the archive → its bytes).
-fn load(read: &dyn Fn(&str) -> Option<Vec<u8>>, arch: Arch) -> Result<Image, OciError> {
+fn load(read: &dyn Fn(&str) -> Option<Vec<u8>>, platform: Platform) -> Result<Image, OciError> {
     let need =
         |p: &str| read(p).ok_or_else(|| OciError::Manifest(format!("the archive has no {p}")));
     let blob = |digest: &str| -> Result<Vec<u8>, OciError> {
@@ -383,7 +403,7 @@ fn load(read: &dyn Fn(&str) -> Option<Vec<u8>>, arch: Arch) -> Result<Image, Oci
             .first()
             .ok_or_else(|| OciError::Manifest("manifest.json lists no image".into()))?;
         let config = ImageConfig::parse(&need(first.str_at("Config").unwrap_or_default())?)?;
-        check_arch(&config, arch)?;
+        check_platform(&config, platform)?;
         let layers = first
             .strings_at("Layers")
             .iter()
@@ -402,7 +422,7 @@ fn load(read: &dyn Fn(&str) -> Option<Vec<u8>>, arch: Arch) -> Result<Image, Oci
     let mut digest = None;
     for _ in 0..8 {
         if doc.get("manifests").is_some() {
-            let d = pull::pick_manifest(&doc, arch)?;
+            let d = pull::pick_manifest(&doc, platform)?;
             let data = blob(&d)?;
             doc = json::parse(&data).map_err(|e| OciError::Manifest(format!("{d}: {e}")))?;
             digest = Some(d);
@@ -413,7 +433,7 @@ fn load(read: &dyn Fn(&str) -> Option<Vec<u8>>, arch: Arch) -> Result<Image, Oci
             .and_then(|c| c.str_at("digest"))
             .ok_or_else(|| OciError::Manifest("a manifest without a config".into()))?;
         let config = ImageConfig::parse(&blob(config_digest)?)?;
-        check_arch(&config, arch)?;
+        check_platform(&config, platform)?;
         let layers = doc
             .get("layers")
             .map(|l| l.as_array().to_vec())
@@ -433,19 +453,28 @@ fn load(read: &dyn Fn(&str) -> Option<Vec<u8>>, arch: Arch) -> Result<Image, Oci
     Err(OciError::Manifest("index.json nests too deep".into()))
 }
 
-/// An image built for another architecture can't run as `arch`.
-fn check_arch(config: &ImageConfig, arch: Arch) -> Result<(), OciError> {
-    match config.arch() {
-        Some(a) if a != arch => Err(OciError::Platform(format!(
+/// An image built for another architecture can't run as `platform`. (The
+/// config names no variant worth checking: the index entry it was picked by
+/// did.)
+fn check_platform(config: &ImageConfig, platform: Platform) -> Result<(), OciError> {
+    let arch = match config.architecture.as_str() {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        a => a,
+    };
+    if arch.is_empty() || arch == platform.architecture() {
+        Ok(())
+    } else if config.arch().is_some() {
+        Err(OciError::Platform(format!(
             "the image is for {}, not {}",
             config.architecture,
-            platform_arch(arch)
-        ))),
-        None if !config.architecture.is_empty() => Err(OciError::Platform(format!(
+            platform.architecture()
+        )))
+    } else {
+        Err(OciError::Platform(format!(
             "the image is for {}, which nixvm doesn't run",
             config.architecture
-        ))),
-        _ => Ok(()),
+        )))
     }
 }
 
