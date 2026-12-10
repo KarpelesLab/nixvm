@@ -175,12 +175,28 @@ Useful environment variables (both harnesses):
 - `NIXVM_TIMING=1` — print where a run's time went to stderr: the package
   index open (or, with the host's own `/pkg/main`, its probe and the
   resolution of the root's packages), root and mounts, VM setup, guest run
-  and teardown, and `/pkg/main` lookup and read counters.
+  and teardown, and `/pkg/main` lookup and read counters — and the CPU
+  backend the run got (`backend: kvm`, or e.g. `backend: interp-x86 (kvm:
+  /dev/kvm: permission denied)`).
+- `NIXVM_CACHE=DIR` — where images (`DIR/images`) and AzusaOS packages and
+  root snapshots (`DIR/apkg`) are cached. By default `~/.nixvm`; when the
+  home directory is missing or unwritable (`nobody`, `HOME=/nonexistent`),
+  `$XDG_CACHE_HOME/nixvm`, else `nixvm-<uid>` in `$TMPDIR` (or `/tmp`), made
+  mode 0700 and used only if it is a real directory (not a symlink) owned
+  by this user and writable by no one else — so another user can't plant a
+  cache there. If none is usable, nothing is cached: the AzusaOS root is made
+  again on every run (slower, but it works).
 - `NIXVM_SYSCALL_STATS=1` — at exit, print each syscall's count and host
   time, page faults by kind (file, anonymous, copy-on-write) and file blocks
   read in, sorted by time. Costs one atomic load per hook when off.
 - `NIXVM_INTERP=1` — skip the hardware-backend probe in `vcpu::select` and run
-  on the software interpreter (a debugging/parity escape hatch). `rsemu` runs
+  on the software interpreter (a debugging/parity escape hatch). Without it,
+  a `/dev/kvm` this user can't open (not in the `kvm` group: fix with
+  `usermod -aG kvm <user>` and a new login) silently means the interpreter,
+  10–30× slower, so the `nixvm` CLI warns about it once on stderr;
+  `NIXVM_INTERP=1` silences that. No `/dev/kvm` at all (a container, a VM
+  without nested virtualization) is not warned about (`NIXVM_TIMING=1` says
+  so). `rsemu` runs
   an aarch64 guest on rsemu's cores instead (a build with the `rsemu`
   feature; it also runs 32-bit ARM programs, which start on it unasked), and
   `nixvm` names nixvm's own interpreter even for a 32-bit ARM PID 1.
@@ -260,7 +276,7 @@ version it resolves to (the newest, or the `stable` channel's pin;
 `--azusa-channel latest` ignores pins). The signed index and each package's
 SquashFS image — downloaded block by block as the guest reads it, every block
 checked against the package's signed hashes — are cached in `~/.nixvm/apkg`
-(`$NIXVM_CACHE/apkg`), so a second run fetches nothing and works offline; the
+(`$NIXVM_CACHE/apkg`; see `NIXVM_CACHE` above for a user without a home), so a second run fetches nothing and works offline; the
 index is refreshed when it's over an hour old.
 
 The root is a tmpfs (or, with `--azusa-root DIR`, a host directory that keeps
