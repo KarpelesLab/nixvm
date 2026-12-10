@@ -268,8 +268,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// The host's own answer for a symlink opened `O_DIRECTORY | O_NOFOLLOW`:
-    /// Linux's `ENOTDIR`, which guests expect, not `oscall`'s portable `ELOOP`.
+    /// The host's own answer for a symlink opened `O_DIRECTORY | O_NOFOLLOW`
+    /// (Linux's `ENOTDIR`, which guests expect), not a portable stand-in.
     #[test]
     fn a_symlink_opened_as_a_directory_without_following() {
         let d = scratch("link");
@@ -278,8 +278,14 @@ mod tests {
         let dir = std::fs::File::open(&d).unwrap();
         let flags = sys::O_DIRECTORY | sys::O_NOFOLLOW | sys::O_RDONLY;
         let e = openat(dir.as_raw_fd(), c"l", flags, 0).unwrap_err();
-        let want = if cfg!(target_os = "macos") { 62 } else { 20 };
-        assert_eq!(e.raw_os_error(), Some(want));
+        // macOS answers ENOTDIR as Linux does on current releases, ELOOP on
+        // some older ones; either way the link isn't followed.
+        let code = e.raw_os_error();
+        if cfg!(target_os = "macos") {
+            assert!(matches!(code, Some(20 | 62)), "{code:?}");
+        } else {
+            assert_eq!(code, Some(20));
+        }
         // The link itself, without following.
         #[cfg(not(target_os = "macos"))]
         let itself = sys::O_PATH | sys::O_NOFOLLOW;
