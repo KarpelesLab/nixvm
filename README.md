@@ -289,6 +289,8 @@ $ nixvm convert photo.png -resize 50% small.jpg
 $ nixvm magick -size 64x48 xc:red red.png
 $ nixvm ffprobe -v error -show_entries format=duration -of csv=p=0 clip.mp4
 $ nixvm ffprobe -show_format https://example.com/video.mp4
+$ nixvm magick identify https://example.com/photo.webp
+$ nixvm convert 'https://example.com/anim.gif[0]' -resize 50% first.png
 $ cat photo.png | nixvm convert png:- -write big.jpg -resize 10% thumb.jpg
 $ curl -s https://example.com/clip.mp4 | nixvm ffprobe -show_streams -
 ```
@@ -306,11 +308,31 @@ writes nothing, and two outputs of the same file name are refused up front.
 `-write mpr:name`, `info:`, `null:` and `fd:N` aren't files and pass through.
 `nixvm convert` runs IM7's `magick` with the same arguments (its `convert` is
 deprecated and says so on every run). The guest has no `/work`, no host
-directory, and no network (an `ffprobe` URL input — http, https, rtsp, rtmp
-— gets it internet access, the host's loopback and private networks
-excepted); stdout, stderr and the exit code are the tool's. `--timeout`
-(60 s by default), `--mem` (2G), `--cpus` (1, or `NIXVM_CPUS`), `--max-input`
-and `--max-output` (1G) come before the tool's arguments. Warm, a convert takes about 0.25 s and an
+directory, and no network (an `ffprobe` stream URL — rtsp, rtmp, mms — gets
+it internet access, the host's loopback and private networks excepted);
+stdout, stderr and the exit code are the tool's. `--timeout` (60 s by
+default), `--mem` (2G), `--cpus` (1, or `NIXVM_CPUS`), `--max-input`,
+`--max-output` and `--max-fetch` (1G each) come before the tool's arguments.
+
+An `http://` or `https://` URL argument (for ImageMagick also `FMT:url` and
+`url[0]`) is a file too, `/in/<last path segment>`, but its bytes aren't
+copied in: the *host* reads the URL as the tool reads the file, and the
+guest still has no network. The first request (`Range: bytes=0-`) learns
+the size and is kept open as a stream; reads that go on from where a stream
+is (or less than 64 KiB ahead of it) read on from it, a read elsewhere opens
+another open-ended range there (two streams kept), and what arrives is cached,
+so reading back is free. `ffprobe` of a 2.9 GB WebM on Wikimedia Commons
+fetches 768 KiB in about 3 s; `magick identify` of a PNG, its first 64 KiB.
+A server that ignores ranges has the file read whole (up to 512 MiB). Each
+request carries `If-Range` with the first response's `ETag` (or
+`Last-Modified`), so a file that changes on the server mid-run is an I/O
+error to the tool, never a mix of two versions; going over `--max-fetch`
+(body bytes received) is `EFBIG`. Only public addresses are fetched from —
+the policy guest egress applies: a host name is refused if any address it
+resolves to is loopback, private, link-local (`169.254.169.254`), CGNAT or
+reserved, and the connection goes to the very addresses checked; redirects
+(at most 5) are re-checked hop by hop, http(s) only. No proxy, cookies or
+credentials are used. A URL that can't be opened fails before anything runs. Warm, a convert takes about 0.25 s and an
 `ffprobe -version` 0.4 s: the root `makeroot.sh` makes is kept as a snapshot
 in the package cache (`roots/`) and loaded into a fresh tmpfs each run, and
 the libraries the tools map are read from their packages only where they're
@@ -330,9 +352,26 @@ if out.success() {
 }
 ```
 
+`Job::input_url(name, url)` gives it a URL input (`Job::max_fetch` caps the
+fetching, `Outcome::fetched` says how much there was), and
 `Job::stdin(bytes)` gives the tool those bytes as its standard input (a pipe),
 `Job::also_output(name)` brings back another file of `/out` under the same
 rules, and `oneshot::write_outputs_to` writes each output to its host path.
+
+For any run, `nixvm run --url-file /in/clip.mp4=https://example.com/clip.mp4
+[--max-fetch 256M] -- ffprobe /in/clip.mp4` does the same (the file's directory
+becomes a read-only directory of the URL files given in it), and from Rust:
+
+```rust
+use nixvm::{Sandbox, fs::UrlClient};
+let client = UrlClient::new().max_fetch(256 << 20);
+let clip = client.open("https://example.com/clip.mp4")?; // one request
+Sandbox::builder()
+    .url_file("/in/clip.mp4", clip)
+    .command(["ffprobe", "/in/clip.mp4"])
+    .run()?;
+eprintln!("{} bytes fetched", client.fetched());
+```
 
 ## Run Docker images
 
