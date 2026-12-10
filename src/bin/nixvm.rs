@@ -332,6 +332,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         };
     }
 
+    let guest_arch = azusa.arch;
     if azusa.enabled {
         if image {
             eprintln!("nixvm run: --azusa and --image are different roots; pick one");
@@ -359,6 +360,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     if display_png.is_some() && builder.clone().build().display().is_none() {
         builder = builder.display(1024, 768);
     }
+    warn_if_no_kvm(guest_arch);
     let sandbox = builder.build();
     if let (Some(path), Some(display)) = (display_png, sandbox.display()) {
         snapshot_display(display, path);
@@ -370,6 +372,38 @@ fn cmd_run(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Warn, once, on stderr when an x86-64 guest is about to run on the
+/// software interpreter only because `/dev/kvm` is there but this user can't
+/// open it (not in the `kvm` group): 10–30× slower, and otherwise silent.
+/// Not when `NIXVM_INTERP` asks for an interpreter anyway, for another
+/// guest architecture than x86-64, or without a `/dev/kvm` at all (a
+/// container, a VM without nested virtualization: `NIXVM_TIMING=1` says so).
+fn warn_if_no_kvm(arch: Option<GuestArch>) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if std::env::var_os("NIXVM_INTERP").is_some()
+        || arch.is_some_and(|a| a.arch != nixvm::Arch::X86_64)
+    {
+        return;
+    }
+    ONCE.call_once(|| {
+        if let Some(w) = kvm_warning(&nixvm::vcpu::kvm_status()) {
+            eprintln!("{w}");
+        }
+    });
+}
+
+/// [`warn_if_no_kvm`]'s line for `status`, if it warrants one.
+fn kvm_warning(status: &nixvm::vcpu::KvmStatus) -> Option<String> {
+    status.is_inaccessible().then(|| {
+        format!(
+            "nixvm: warning: {status}: running on the software interpreter, \
+             10-30x slower; add this user to the `kvm` group \
+             (usermod -aG kvm <user>, then log in again), or set NIXVM_INTERP=1 \
+             to silence this"
+        )
+    })
 }
 
 /// `--url-file`s: each URL opened (one request), given to the guest at its
@@ -596,6 +630,7 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
         Some(n) => job.ncpus(n),
         None => job,
     };
+    warn_if_no_kvm(azusa.arch);
     let outcome = job
         .timeout(timeout)
         .mem_bytes(mem)
@@ -870,12 +905,51 @@ fn print_usage() {
          --url-file /in/x.mp4=https://... does the same for nixvm run.\n\
          update replaces this nixvm (a release build) with the latest GitHub release's,\n\
          verified against its SHA256SUMS and test-run first; --check only reports.\n\
-         nixvm never checks for updates by itself."
+         nixvm never checks for updates by itself.\n\
+         Caches live in NIXVM_CACHE, else ~/.nixvm; without a usable home, in\n\
+         $XDG_CACHE_HOME/nixvm, else a private (0700) $TMPDIR/nixvm-<uid>.\n\
+         x86-64 guests run on KVM when /dev/kvm opens (the `kvm` group), else on\n\
+         the 10-30x slower interpreter; NIXVM_TIMING=1 names the backend used."
     );
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kvm_warning_only_for_an_inaccessible_device() {
+        use nixvm::vcpu::KvmStatus;
+        let denied =
+            KvmStatus::Inaccessible(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let w = super::kvm_warning(&denied).expect("a warning");
+        assert!(
+            w.starts_with("nixvm: warning: /dev/kvm: permission denied"),
+            "{w}"
+        );
+        assert!(
+            w.contains("`kvm` group") && w.contains("NIXVM_INTERP=1"),
+            "{w}"
+        );
+        for quiet in [
+            KvmStatus::Usable,
+            KvmStatus::Missing,
+            KvmStatus::Unsupported,
+        ] {
+            assert_eq!(super::kvm_warning(&quiet), None, "{quiet:?}");
+        }
+        // A real unopenable device node stands in for /dev/kvm.
+        let dev = std::env::temp_dir().join(format!("nixvm-bin-kvm-{}", std::process::id()));
+        std::fs::write(&dev, b"").unwrap();
+        let mut perm = std::fs::metadata(&dev).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0);
+        std::fs::set_permissions(&dev, perm).unwrap();
+        let status = nixvm::vcpu::kvm_status_at(&dev);
+        std::fs::remove_file(&dev).unwrap();
+        if !matches!(status, KvmStatus::Usable) {
+            // (root opens it anyway)
+            assert!(super::kvm_warning(&status).is_some(), "{status:?}");
+        }
+    }
+
     use super::*;
 
     #[test]

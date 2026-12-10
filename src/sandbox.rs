@@ -1104,11 +1104,15 @@ impl Sandbox {
         #[cfg(not(feature = "oci"))]
         let arm_image = false;
         let aarch32 = arm_image || crate::loader::is_arm32(elf);
-        Ok(vcpu::select_or_interpreter_for(
-            arch,
-            aarch32,
-            self.config.prefer_interp,
-        )?)
+        let backend = vcpu::select_or_interpreter_for(arch, aarch32, self.config.prefer_interp)?;
+        if crate::timing::enabled() {
+            crate::timing::note(&backend_note(
+                arch,
+                backend.name(),
+                self.config.prefer_interp,
+            ));
+        }
+        Ok(backend)
     }
 
     /// Put the vcpu of 32-bit ARM program `elf` in AArch32 state, or refuse
@@ -1439,6 +1443,27 @@ fn preconfigure(mounts: &mut MountTable, network: bool) {
 
 fn page_align_down(v: u64) -> u64 {
     v - v % PAGE_SIZE
+}
+
+/// `NIXVM_TIMING`'s line naming the CPU backend a run got — and, for an
+/// x86-64 guest on a Linux/x86-64 host that didn't get KVM, why not (most
+/// often a `/dev/kvm` this user can't open, which makes a run 10–30× slower).
+fn backend_note(arch: Arch, name: &str, prefer_interp: bool) -> String {
+    if name == "kvm" || arch != Arch::X86_64 || !cfg!(all(nixvm_linux, target_arch = "x86_64")) {
+        return format!("backend: {name}");
+    }
+    let forced = prefer_interp
+        || crate::env::var("NIXVM_INTERP")
+            .is_some_and(|v| matches!(v.as_str(), "1" | "nixvm" | "rsemu"));
+    let why = if forced {
+        "the interpreter was asked for".to_string()
+    } else {
+        match vcpu::kvm_status() {
+            vcpu::KvmStatus::Usable => "kvm: making a VM failed".to_string(),
+            s => format!("kvm: {s}"),
+        }
+    };
+    format!("backend: {name} ({why})")
 }
 
 #[cfg(test)]

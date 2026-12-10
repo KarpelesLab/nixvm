@@ -568,6 +568,8 @@ pub mod kvm;
 
 pub mod interp;
 pub mod interp_x86;
+mod kvm_status;
+pub use kvm_status::{KvmStatus, kvm_status, kvm_status_at};
 #[cfg(feature = "rsemu")]
 pub mod rsemu;
 pub(crate) mod softfloat;

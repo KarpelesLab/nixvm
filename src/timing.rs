@@ -69,6 +69,15 @@ impl Drop for Phase {
     }
 }
 
+/// Print a one-line note (`nixvm: timing: <what>`) when timing is on: what a
+/// run chose that bears on its time (the CPU backend, say).
+pub fn note(what: &str) {
+    if enabled() {
+        let line = format!("nixvm: timing: {what}\n");
+        eprint!("{line}");
+    }
+}
+
 /// The time and count of many small operations.
 #[derive(Debug)]
 pub struct Counter {
