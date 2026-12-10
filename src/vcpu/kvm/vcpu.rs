@@ -217,6 +217,10 @@ fn exception_vector(rip: u64) -> Option<u64> {
     EXC_VECTORS.into_iter().find(|&v| exc_tramp_va(v) == at)
 }
 
+/// `CR3.PWT`: the PML4 is accessed write-through. Flipped to make KVM flush
+/// the guest TLB (see `KvmVcpu::run_once`).
+const CR3_PWT: u64 = 1 << 3;
+
 /// `RFLAGS` for fresh user code: just the always-one bit and IF (interrupts
 /// are never injected, but a clear IF would make a guest `pushf` look odd).
 const RFLAGS_USER: u64 = 0x202;
@@ -284,6 +288,9 @@ pub struct KvmVcpu {
     /// is picked up as a single `KVM_SET_SREGS` before the next run. `None` until
     /// the first run sets it from the guest memory's `cr3()`.
     cur_cr3: Option<u64>,
+    /// The `CR3` KVM holds for this vcpu (as of its last `KVM_RUN` or
+    /// creation): a TLB flush loads a different one.
+    kvm_cr3: u64,
     /// Set by [`Vcpu::flush_tlb`]: force a guest-TLB flush before the next run
     /// because the host edited this address space's page tables in place (a fork's
     /// copy-on-write downgrade of the parent) without the guest reloading cr3.
@@ -434,6 +441,7 @@ impl KvmVcpu {
         // SAFETY: valid out-pointer; the fd is live.
         let ret = unsafe { sys::ioctl(&fd, sys::KVM_GET_SREGS, std::ptr::from_mut(&mut sregs)) };
         check(ret, "KVM_GET_SREGS")?;
+        let kvm_cr3 = sregs.cr3;
         init_user_sregs(&mut sregs);
 
         // Enable AVX xsave state (XCR0 = x87|SSE|AVX). CR4.OSXSAVE is set in
@@ -514,6 +522,7 @@ impl KvmVcpu {
             id: NEXT_VCPU_ID.fetch_add(1, Ordering::Relaxed),
             run_mask: None,
             cur_cr3: None,
+            kvm_cr3,
             // A reused vcpu's TLB still holds the previous task's translations,
             // and a page table freed by that task can come back at the same
             // physical address: KVM wouldn't flush on a cr3 it thinks unchanged.
@@ -810,9 +819,16 @@ impl KvmVcpu {
     }
 
     /// Flush dirty caches to the vcpu, run it once, and refresh the caches.
+    ///
+    /// With `KVM_CAP_SYNC_REGS` ([`Vm::sync_regs`]) the registers travel in the
+    /// `kvm_run` page: the dirty ones are written there and flagged in
+    /// `kvm_dirty_regs` (KVM loads them before entering the guest), and KVM
+    /// stores both sets back there on the way out — the whole round trip is
+    /// the one `KVM_RUN` ioctl. Otherwise each costs its own ioctl.
     fn run_once(&mut self) -> Result<u32, VcpuError> {
         self.bind_gdt()?;
-        if self.regs_dirty {
+        let sync = self.vm.sync_regs();
+        if self.regs_dirty && !sync {
             // SAFETY: valid struct pointer; the fd is live.
             let ret =
                 unsafe { sys::ioctl(&*self.fd, sys::KVM_SET_REGS, std::ptr::from_ref(&self.regs)) };
@@ -820,28 +836,38 @@ impl KvmVcpu {
             self.regs_dirty = false;
         }
         if self.tlb_flush_pending {
-            // Force the guest TLB to be flushed before this run. KVM skips the
-            // flush when `KVM_SET_SREGS` leaves cr3 unchanged, so first push a cr3
-            // that differs only in an ignored bit (PCD, bit 4 — CR4.PCIDE is off,
-            // so it does not select a page table), which KVM treats as a pgd
-            // switch and flushes. The real cr3 is restored by the `sregs_dirty`
-            // write below (also a change → flushed), and the run uses it.
-            let real = self.sregs.cr3;
-            self.sregs.cr3 = real ^ (1 << 4);
-            // SAFETY: valid struct pointer; the fd is live.
-            let ret = unsafe {
-                sys::ioctl(
-                    &*self.fd,
-                    sys::KVM_SET_SREGS,
-                    std::ptr::from_ref(&self.sregs),
-                )
-            };
-            check(ret, "KVM_SET_SREGS")?;
-            self.sregs.cr3 = real;
+            // Force the guest TLB to be flushed before this run. KVM flushes
+            // when the special registers it is given change cr3 (it takes that
+            // for a page-table switch), and only then. Unless cr3 changes
+            // anyway, flip its PWT bit (bit 3): the PML4 is then read
+            // write-through rather than write-back, still cached and the same
+            // table; the next flush flips it back.
+            if self.sregs.cr3 == self.kvm_cr3 {
+                self.sregs.cr3 ^= CR3_PWT;
+            }
             self.sregs_dirty = true;
             self.tlb_flush_pending = false;
         }
-        if self.sregs_dirty {
+        if sync {
+            let mut dirty = 0;
+            // SAFETY: the run page is a live mapping of this vcpu, which no
+            // one else runs or touches now (see the `Send` note); the kernel
+            // reads it only inside `KVM_RUN`.
+            unsafe {
+                if self.regs_dirty {
+                    (*self.run).s.regs = self.regs;
+                    dirty |= sys::KVM_SYNC_X86_REGS;
+                }
+                if self.sregs_dirty {
+                    (*self.run).s.sregs = self.sregs;
+                    dirty |= sys::KVM_SYNC_X86_SREGS;
+                }
+                (*self.run).kvm_dirty_regs = dirty;
+                (*self.run).kvm_valid_regs = sys::KVM_SYNC_X86_REGS | sys::KVM_SYNC_X86_SREGS;
+            }
+            self.regs_dirty = false;
+            self.sregs_dirty = false;
+        } else if self.sregs_dirty {
             // SAFETY: valid struct pointer; the fd is live.
             let ret = unsafe {
                 sys::ioctl(
@@ -886,24 +912,45 @@ impl KvmVcpu {
         }
 
         // Refresh both caches so accessors (and `fork`) see the true state.
-        // SAFETY: valid out-pointers; the fd is live.
-        let ret = unsafe {
-            sys::ioctl(
-                &*self.fd,
-                sys::KVM_GET_REGS,
-                std::ptr::from_mut(&mut self.regs),
-            )
-        };
-        check(ret, "KVM_GET_REGS")?;
-        // SAFETY: as above.
-        let ret = unsafe {
-            sys::ioctl(
-                &*self.fd,
-                sys::KVM_GET_SREGS,
-                std::ptr::from_mut(&mut self.sregs),
-            )
-        };
-        check(ret, "KVM_GET_SREGS")?;
+        if sync {
+            // SAFETY: as above; the kernel wrote the page in the `KVM_RUN` that
+            // just returned.
+            unsafe {
+                let unloaded = (*self.run).kvm_dirty_regs;
+                if unloaded == 0 {
+                    self.regs = (*self.run).s.regs;
+                    self.sregs = (*self.run).s.sregs;
+                    self.kvm_cr3 = self.sregs.cr3;
+                } else {
+                    // KVM came back before loading what was written (the
+                    // stores then hold its stale state): keep the cache, and
+                    // write it again next time.
+                    (*self.run).kvm_dirty_regs = 0;
+                    self.regs_dirty = true;
+                    self.sregs_dirty = true;
+                }
+            }
+        } else {
+            // SAFETY: valid out-pointers; the fd is live.
+            let ret = unsafe {
+                sys::ioctl(
+                    &*self.fd,
+                    sys::KVM_GET_REGS,
+                    std::ptr::from_mut(&mut self.regs),
+                )
+            };
+            check(ret, "KVM_GET_REGS")?;
+            // SAFETY: as above.
+            let ret = unsafe {
+                sys::ioctl(
+                    &*self.fd,
+                    sys::KVM_GET_SREGS,
+                    std::ptr::from_mut(&mut self.sregs),
+                )
+            };
+            check(ret, "KVM_GET_SREGS")?;
+            self.kvm_cr3 = self.sregs.cr3;
+        }
 
         if interrupted {
             return Ok(sys::KVM_EXIT_INTR);
@@ -1804,7 +1851,7 @@ impl Vcpu for KvmVcpu {
     }
 
     fn flush_tlb(&mut self) {
-        // Arm the cr3-reload dance in `run_once` (a plain same-cr3 `KVM_SET_SREGS`
+        // Have `run_once` change cr3 (a plain same-cr3 `KVM_SET_SREGS`
         // does not flush), so a host-side page-table change (fork's parent CoW
         // downgrade) is seen by the vcpu instead of shadowed by a stale TLB entry.
         self.tlb_flush_pending = true;

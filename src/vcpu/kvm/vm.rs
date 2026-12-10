@@ -59,6 +59,10 @@ pub struct Vm {
     _sys_fd: Fd,
     fd: Fd,
     vcpu_mmap_size: usize,
+    /// `KVM_CAP_SYNC_REGS` covers the general and special registers: they
+    /// travel in the `kvm_run` page around each `KVM_RUN`, with no ioctls of
+    /// their own. `NIXVM_KVM_SYNC_REGS=0` turns it off.
+    sync_regs: bool,
     cpuid: Box<sys::kvm_cpuid2>,
     /// The shared physical pool, registered as the one RAM memslot on the first
     /// run. `None` until then. Kept so the fault path can read the exception frame
@@ -121,6 +125,13 @@ impl Vm {
         let raw = unsafe { sys::ioctl(&sys_fd, sys::KVM_GET_VCPU_MMAP_SIZE, 0) };
         let vcpu_mmap_size = check(raw, "KVM_GET_VCPU_MMAP_SIZE")? as usize;
 
+        // SAFETY: `KVM_CHECK_EXTENSION` takes the capability number.
+        let fields = unsafe { sys::ioctl(&fd, sys::KVM_CHECK_EXTENSION, sys::KVM_CAP_SYNC_REGS) };
+        let want = sys::KVM_SYNC_X86_REGS | sys::KVM_SYNC_X86_SREGS;
+        let sync_regs = fields.is_ok_and(|f| u64::try_from(f).unwrap_or(0) & want == want)
+            && vcpu_mmap_size >= size_of::<sys::kvm_run>()
+            && crate::env::var("NIXVM_KVM_SYNC_REGS").is_none_or(|v| v.trim() != "0");
+
         // Snapshot the host's supported CPUID so guest `cpuid` reports real
         // features (musl/libgcc probe SSE levels at startup).
         let mut cpuid = Box::new(sys::kvm_cpuid2 {
@@ -142,6 +153,7 @@ impl Vm {
             _sys_fd: sys_fd,
             fd,
             vcpu_mmap_size,
+            sync_regs,
             cpuid,
             pool: Mutex::new(None),
             next_vcpu_id: AtomicU32::new(0),
@@ -169,6 +181,12 @@ impl Vm {
             )
         };
         check(ret, "KVM_SET_USER_MEMORY_REGION").map(drop)
+    }
+
+    /// Whether vcpus move their registers through the `kvm_run` page
+    /// (`KVM_CAP_SYNC_REGS`) rather than with ioctls.
+    pub fn sync_regs(&self) -> bool {
+        self.sync_regs
     }
 
     /// Register the shared pool as the one RAM memslot. In production this fires
@@ -202,6 +220,8 @@ impl Vm {
             // SAFETY: `run` is the live mapping of `fd`, which only this thread
             // holds now that it's out of the idle list.
             let settled = unsafe {
+                // No register write the last task left unconsumed may land.
+                (*run).kvm_dirty_regs = 0;
                 (*run).immediate_exit = 1;
                 let ret = sys::ioctl(&fd, sys::KVM_RUN, 0u64);
                 (*run).immediate_exit = 0;
