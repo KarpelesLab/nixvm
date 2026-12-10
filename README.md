@@ -77,8 +77,8 @@ See [ROADMAP.md](ROADMAP.md) for the phased plan and what's next.
 
 | Area | Status |
 | --- | --- |
-| **Guest architectures** | aarch64 (interpreter, primary target); x86-64 (interpreter, growing) |
-| **Execution backends** | software interpreter — **working** (portable, CI-tested). HVF (macOS/arm64) — **runs a real Alpine userland on hardware** (guest at EL0 with the MMU on over its own arm64 page tables, every exception handed to the host through an EL1 vector page of `hvc`s, SMP, preemption and signals into syscall-free loops); needs a codesigned binary (`scripts/hvf-test.sh`). KVM (Linux/x86-64) — **runs a real static glibc binary end-to-end on hardware** (guest at CPL3 in long mode over fixed identity page tables, `syscall` → `LSTAR` trampoline → `KVM_EXIT_HLT`); no entitlement needed, its tests run under plain `cargo test` wherever `/dev/kvm` is accessible and skip elsewhere. `vcpu::select` prefers hardware and falls back to the interpreter (`NIXVM_INTERP=1` forces it); dynamic linking + multi-process on the hardware backends are the follow-up. KVM/arm64 — not started. |
+| **Guest architectures** | aarch64 (interpreter, primary target); x86-64 (interpreter, growing); 32-bit ARM — armv7/armv6 programs as AArch32 tasks of an aarch64 guest, on rsemu ([details](#32-bit-arm-armv7-armv6)) |
+| **Execution backends** | software interpreter — **working** (portable, CI-tested). HVF (macOS/arm64) — **runs a real Alpine userland on hardware** (guest at EL0 with the MMU on over its own arm64 page tables, every exception handed to the host through an EL1 vector page of `hvc`s, SMP, preemption and signals into syscall-free loops); needs a codesigned binary (`scripts/hvf-test.sh`). KVM (Linux/x86-64) — **runs a real static glibc binary end-to-end on hardware** (guest at CPL3 in long mode over fixed identity page tables, `syscall` → `LSTAR` trampoline → `KVM_EXIT_HLT`); no entitlement needed, its tests run under plain `cargo test` wherever `/dev/kvm` is accessible and skip elsewhere. rsemu (feature `rsemu`) — rsemu's AArch64 and AArch32 cores as a vcpu: **runs 32-bit ARM Alpine** (picked automatically for a 32-bit ARM PID 1; `NIXVM_INTERP=rsemu` for any aarch64 guest). `vcpu::select` prefers hardware and falls back to the interpreter (`NIXVM_INTERP=1` forces it); dynamic linking + multi-process on the hardware backends are the follow-up. KVM/arm64 — not started. |
 | **ELF loading** | static (`ET_EXEC`), static-PIE (`ET_DYN` with `R_*_RELATIVE`/`R_*_IRELATIVE` fixups), and **dynamic linking** (`PT_INTERP` → `ld-musl`, file-backed `mmap` of `.so`s) — working; real Alpine boots on the interpreter. |
 | **Processes & threads** | `clone`/`fork`/`execve`/`wait4`/`exit(_group)`; `CLONE_VM`+`CLONE_THREAD` shared-address-space threads; real `futex` WAIT/WAKE parking |
 | **SMP scheduler** | a pool of `ncpus` host worker threads run guest compute in parallel; syscalls are serviced serially on the main thread (a big-kernel-lock model, `Kernel::set_ncpus`/`NIXVM_CPUS`) |
@@ -180,7 +180,10 @@ Useful environment variables (both harnesses):
   time, page faults by kind (file, anonymous, copy-on-write) and file blocks
   read in, sorted by time. Costs one atomic load per hook when off.
 - `NIXVM_INTERP=1` — skip the hardware-backend probe in `vcpu::select` and run
-  on the software interpreter (a debugging/parity escape hatch).
+  on the software interpreter (a debugging/parity escape hatch). `rsemu` runs
+  an aarch64 guest on rsemu's cores instead (a build with the `rsemu`
+  feature; it also runs 32-bit ARM programs, which start on it unasked), and
+  `nixvm` names nixvm's own interpreter even for a 32-bit ARM PID 1.
 - `NIXVM_NET=host` — enable host-passthrough network egress: guest sockets to
   routable addresses reach the real internet via host sockets (native only;
   off by default = loopback-only). Lets `apk`/`wget`/`curl` fetch from the
@@ -209,8 +212,9 @@ digest pins what you get.
 32-bit ARM images are pulled by platform: `image::pull_platform` with
 `oci::Platform::ArmV7` (`linux/arm/v7`, falling back to an unmarked `arm`
 build, then `v6`) or `Platform::ArmV6`; `image::ALPINE`'s index has both. Such
-a root boots on an aarch64 guest whose `EM_ARM` programs run as 32-bit tasks,
-on the interpreter — slower than a 64-bit guest, and still being built.
+a root boots on an aarch64 guest whose `EM_ARM` programs run as 32-bit tasks
+on rsemu's AArch32 core (the `rsemu` feature, [32-bit ARM](#32-bit-arm-armv7-armv6)),
+chosen automatically when PID 1 is one.
 
 `fs::Overlay::persistent` puts a host directory under the image as its
 writable layer, so a development image is the official one plus a layer of
@@ -437,13 +441,44 @@ architecture runs as the other one on the interpreter (`--arch` picks).
 
 `--arch armv7` (or `armhf`, `arm`) and `--arch armv6` take an image's 32-bit
 ARM build (`linux/arm/v7`, `linux/arm/v6`), for `run --image` and `pull`
-alike: its programs run as 32-bit tasks of an aarch64 guest, on the
-interpreter (slower; 32-bit ARM support is still being built). `--azusa`
-refuses them: AzusaOS has no 32-bit ARM packages.
+alike: its programs run as 32-bit tasks of an aarch64 guest, on rsemu's
+AArch32 core ([below](#32-bit-arm-armv7-armv6)). `--azusa` refuses them:
+AzusaOS has no 32-bit ARM packages.
 
 ```sh
-target/release/nixvm run --image alpine:3.22 --arch armv7 -- uname -m
+cargo build --release --features oci,fetch,rsemu
+target/release/nixvm run --image alpine:3.22 --arch armv7 -- uname -m   # armv8l
 ```
+
+### 32-bit ARM (armv7, armv6)
+
+32-bit ARM programs (`EM_ARM`: armhf/armv7, armv6) run the way Linux/arm64
+runs them: as AArch32 tasks of an aarch64 guest, with the ARM EABI system
+calls, signal frames, `[vectors]` kuser helpers and `uname -m` of `armv8l`.
+Their CPU is the A-profile core of [rsemu](https://crates.io/crates/rsemu)
+(a Cortex-A9: ARMv7-A, ARM and Thumb-2, VFPv3-D32), a backend that needs the
+`rsemu` feature — the release binaries have it; a build without it says
+"this nixvm was built without the `rsemu` feature, which runs 32-bit ARM
+programs".
+
+- **Backend choice**: a guest whose PID 1 is a 32-bit ARM program (or whose
+  image is a `linux/arm` one: `--arch armv7`, `Platform::ArmV7`) starts on
+  rsemu by itself, in the CLI, `Sandbox` and `Vm` alike. `NIXVM_INTERP=nixvm`
+  asks for nixvm's own interpreter instead (which refuses the program).
+- **Mixed guests**: the backend is chosen once, for the whole VM. A 64-bit
+  guest started on HVF, KVM or nixvm's interpreter that later `execve`s a
+  32-bit ARM program gets `ENOEXEC` for it; start it with
+  `NIXVM_INTERP=rsemu`, whose cores run both.
+- **Not supported**: NEON (Advanced SIMD; `/proc/cpuinfo` and `AT_HWCAP` don't
+  offer it, so armhf builds that probe for it take their scalar paths), and
+  the ARMv8 AArch32 instructions (`lda`/`stl` and the other load-acquire /
+  store-release forms, the crypto and CRC32 extensions): a program built for
+  ARMv8-A AArch32 gets `SIGILL`. rsemu interprets every instruction, so a
+  32-bit ARM guest runs at interpreter speed, without hardware acceleration
+  even on an arm64 host.
+
+CI boots the official Alpine image's `linux/arm/v7` build (by digest) this
+way on every push (`tests/arm32.rs` and `nixvm run --arch armv7`).
 
 As a library, `nixvm::oci::pull` (or `oci::Image::from_archive`) gives an
 image and `vm::Vm::boot_image` boots it as a guest you drive — write its stdin,
