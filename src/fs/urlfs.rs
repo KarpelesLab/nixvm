@@ -969,7 +969,15 @@ impl File {
     }
 
     fn try_open(&self, url: &str, start: u64) -> io::Result<(Body, String)> {
-        let (body, at) = self.client.get(url, start, self.if_range.as_deref())?;
+        let (mut body, mut at) = self.client.get(url, start, self.if_range.as_deref())?;
+        // A cache that doesn't take our validator for If-Range (a CDN node
+        // given an unquoted ETag) answers the whole file: if that is still
+        // the same file, ask for the range without If-Range, and check the
+        // answer below as for a server that ignores it.
+        if body.status() == 200 && self.if_range.is_some() && self.same_file(&body, true) {
+            drop(body);
+            (body, at) = self.client.get(url, start, None)?;
+        }
         let changed = || other(format!("{}: the file changed on the server", self.url));
         match body.status() {
             206 => {}
@@ -981,7 +989,7 @@ impl File {
         {
             return Err(other(format!("{}: an encoded body ({enc})", self.url)));
         }
-        if body.header("etag") != self.etag.as_deref() && self.etag.is_some() {
+        if !self.same_file(&body, false) {
             return Err(changed());
         }
         match body.header("content-range").and_then(content_range) {
@@ -995,6 +1003,26 @@ impl File {
             }
         }
         Ok((body, at))
+    }
+}
+
+impl File {
+    /// Whether `body` carries this file's validators: its `ETag` (quotes
+    /// aside), else the `Last-Modified` used for If-Range; and, for a whole
+    /// response (`whole`), its size.
+    fn same_file(&self, body: &Body, whole: bool) -> bool {
+        let unquote = |v: &str| v.trim().trim_matches('"').to_string();
+        let validated = match (&self.etag, &self.if_range) {
+            (Some(e), _) => body.header("etag").map(unquote) == Some(unquote(e)),
+            (None, Some(lm)) => body.header("last-modified").map(str::trim) == Some(lm.trim()),
+            (None, None) => true,
+        };
+        validated
+            && (!whole
+                || body
+                    .header("content-length")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    == Some(self.size))
     }
 }
 
@@ -1428,6 +1456,54 @@ mod tests {
         f.read_at(0, &mut b).unwrap();
         let e = f.read_at(900_000, &mut b).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(EIO));
+    }
+
+    #[test]
+    fn a_cache_that_refuses_if_range_is_asked_again_without_it() {
+        // An unquoted ETag (as Wikimedia's CDN sends), and a node that
+        // answers every If-Range request with the whole file.
+        let data = content(1 << 20);
+        let inner = ranged(Arc::clone(&data), |_| "311f35".into());
+        let srv = Server::new(move |req, n| {
+            if req.h("if-range").is_some() {
+                let mut whole = req.clone();
+                whole
+                    .headers
+                    .retain(|(k, _)| !k.eq_ignore_ascii_case("range"));
+                return inner(&whole, n);
+            }
+            inner(req, n)
+        });
+        let c = client();
+        let f = c.open(&srv.url("/f")).unwrap();
+        let mut b = [0; 16];
+        f.read_at(0, &mut b).unwrap();
+        assert_eq!(f.read_at(900_000, &mut b).unwrap(), 16);
+        assert_eq!(b[..], data[900_000..900_016]);
+        assert!(c.last_error().is_none());
+        let reqs = srv.requests();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        assert!(reqs[2].h("if-range").is_none());
+
+        // The same node, once the file did change: still an error.
+        let inner = ranged(Arc::clone(&data), |n| format!("v{}", n.min(2)));
+        let srv = Server::new(move |req, n| {
+            let mut whole = req.clone();
+            if req.h("if-range").is_some() {
+                whole
+                    .headers
+                    .retain(|(k, _)| !k.eq_ignore_ascii_case("range"));
+            }
+            inner(&whole, n)
+        });
+        let c = client();
+        let f = c.open(&srv.url("/f")).unwrap();
+        f.read_at(0, &mut b).unwrap();
+        assert_eq!(
+            f.read_at(900_000, &mut b).unwrap_err().raw_os_error(),
+            Some(EIO)
+        );
+        assert!(c.last_error().unwrap().contains("changed"));
     }
 
     #[test]
