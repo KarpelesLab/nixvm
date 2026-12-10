@@ -79,7 +79,8 @@ jobs:
 
       # The image substitutes its libc-free getrandom/socket2 through a
       # [patch.crates-io], so no `--locked`. `oci,fetch` give the CLI
-      # `nixvm run --image` / `nixvm pull` / `nixvm update`. The build runs in
+      # `nixvm run --image` / `nixvm pull` / `nixvm update`; `apkg` gives
+      # `nixvm run --azusa` and the one-shot `ffprobe`/`convert`/`magick`. The build runs in
       # the toolchain's container, which doesn't see this job's environment:
       # NIXVM_RELEASE_TARGET (marks the build official) goes in through
       # cargo's `[env]` table instead (no spaces: the action word-splits args).
@@ -87,7 +88,7 @@ jobs:
         uses: KarpelesLab/fullrust@master
         with:
           target: ${{ matrix.target }}
-          args: --release --bins --features oci,fetch --config env.NIXVM_RELEASE_TARGET="${{ matrix.asset_suffix }}"
+          args: --release --bins --features oci,fetch,apkg --config env.NIXVM_RELEASE_TARGET="${{ matrix.asset_suffix }}"
 
       - name: Smoke test
         shell: bash
@@ -102,6 +103,10 @@ jobs:
             # No arm64 to run it on here: the platform name must be in it.
             grep -qaF "${{ matrix.asset_suffix }}" "$bin" ||
               { echo "::error::$bin isn't marked ${{ matrix.asset_suffix }}"; exit 1; }
+          fi
+          # Only a build without `apkg` carries this message.
+          if grep -qaF 'built without the `apkg` feature' "$bin"; then
+            echo "::error::$bin was built without apkg"; exit 1
           fi
 
       - name: Stage archive contents
@@ -144,13 +149,16 @@ jobs:
         with:
           key: macos-universal
 
-      # `oci,fetch` as on Linux: `nixvm run --image`, `pull` and `update`.
+      # `oci,fetch,apkg` as on Linux.
       - name: Build both Apple slices
         env:
           NIXVM_RELEASE_TARGET: macos-universal
         run: |
           for t in x86_64-apple-darwin aarch64-apple-darwin; do
-            cargo build --release --bins --features oci,fetch --target "$t"
+            cargo build --release --bins --features oci,fetch,apkg --target "$t"
+            if grep -qaF 'built without the `apkg` feature' "target/$t/release/nixvm"; then
+              echo "::error::$t was built without apkg"; exit 1
+            fi
           done
 
       - name: Lipo into universal binaries
