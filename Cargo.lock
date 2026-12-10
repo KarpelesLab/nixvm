@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "apkg"
-version = "0.0.7"
+version = "0.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a79aaf7358dcdce4dd150e3ff94a9d0f42a4127f56b17e5e44cd74f7b55af58"
+checksum = "16d3fe5165e4cc5e85c9ebb10de8df48b251b9d480204b532286a31fd8002119"
 dependencies = [
  "fstool",
  "purecrypto",

@@ -18,12 +18,12 @@
 //! page cache keeps it then) and dropped; one not asked for is dropped with
 //! the page source.
 //!
-//! It is off unless `NIXVM_APKG_PREFETCH=1` ([`DEFAULT_ON`]): apkg 0.0.7
-//! reads a package's files one at a time (a lock per package, held while
-//! decompressing), so the workers only make the faults wait — a run is
-//! ~30% slower with it. apkg's next release reads them in parallel, with a
-//! shared cache of decompressed blocks; with that, read-ahead takes
-//! 15–30 ms off a run, and should be on by default.
+//! It is on unless `NIXVM_APKG_PREFETCH=0` ([`DEFAULT_ON`]): since 0.0.9,
+//! apkg reads a package's files in parallel, with a shared cache of
+//! decompressed blocks, so the workers' reads overlap the guest's (a
+//! `convert` ~13% faster, an `ffprobe -version` ~5%). Against apkg 0.0.7,
+//! which held a lock per package while decompressing, it made runs ~30%
+//! slower.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -50,9 +50,9 @@ const MAX_WHOLE: u64 = 8 << 20;
 const WAIT: Duration = Duration::from_millis(50);
 
 /// Whether read-ahead is on when `NIXVM_APKG_PREFETCH` doesn't say (`1` or
-/// `0`). Off until apkg reads one package's files in parallel (see the
+/// `0`): on, now that apkg reads one package's files in parallel (see the
 /// module's documentation).
-const DEFAULT_ON: bool = false;
+const DEFAULT_ON: bool = true;
 
 /// Whether read-ahead is on.
 pub(super) fn enabled() -> bool {
