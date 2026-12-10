@@ -14,7 +14,7 @@
 //!
 //! # Memory
 //!
-//! See [`bridge`]: the shared physical pool is mapped into an rsemu address
+//! See `bridge`: the shared physical pool is mapped into an rsemu address
 //! space, and the core's own MMU walks the process's arm64 page tables in it
 //! (`TTBR0_EL1` = the root table), so translation, protection, copy-on-write
 //! write protection and demand paging are all the page tables' — exactly the
@@ -24,7 +24,7 @@
 //! page, calls [`Vcpu::flush_tlb`], and the instruction re-executes.
 //!
 //! The core's software TLB is flushed before a run whenever the address space
-//! the vcpu runs changed ([`GuestMemory::space_id`], the root table) or its
+//! the vcpu runs changed (`GuestMemory::space_id`, the root table) or its
 //! [`GuestMemory::tlb_generation`] moved (a sibling or the kernel unmapped,
 //! re-protected or replaced a page), and on [`Vcpu::flush_tlb`]. The
 //! interpreter engine has no decoded-instruction cache, so code the host
@@ -36,7 +36,7 @@
 //! guest can raise at EL0 — a trapped `WFI`, a trapped system-register access,
 //! an SP alignment fault (`SCTLR_EL1.SA0` is set, though rsemu 0.0.32 does not
 //! check it yet) — is taken to EL1 as on hardware. `VBAR_EL1` points
-//! at nixvm's arm64 vector page ([`ctrl::VECTORS_VA`], mapped through
+//! at nixvm's arm64 vector page (`ctrl::VECTORS_VA`, mapped through
 //! `TTBR1_EL1` by the same tables HVF uses), whose slots are each a lone
 //! `hvc`; rsemu has no EL2, so that `hvc` is UNDEFINED and itself exits as a
 //! fault — at EL1, with `ESR_EL1`/`ELR_EL1`/`FAR_EL1`/`SPSR_EL1` still holding
@@ -45,9 +45,9 @@
 //!
 //! # Preemption
 //!
-//! The core runs in budgets of [`CHUNK`] ticks (one tick per bus access);
+//! The core runs in budgets of `CHUNK` ticks (one tick per bus access);
 //! between budgets the vcpu looks at the wall-clock quantum
-//! ([`super::preempt_quantum`]), the embedder's yield deadline, the kernel's
+//! (`super::preempt_quantum`), the embedder's yield deadline, the kernel's
 //! `kernel_due` flag and its own [`Vcpu::kicker`] flag, and ends the run with
 //! [`Exit::Interrupted`] — always between two guest instructions.
 
