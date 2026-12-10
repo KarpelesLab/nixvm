@@ -806,6 +806,8 @@ impl Vcpu for RsemuVcpu {
 }
 
 #[cfg(test)]
+mod parity;
+#[cfg(test)]
 mod tests_a32;
 
 #[cfg(test)]
