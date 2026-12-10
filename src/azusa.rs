@@ -161,14 +161,13 @@ exit 127
 "#;
 
 /// The default package cache: `$NIXVM_CACHE/apkg`, else `~/.nixvm/apkg`
-/// (next to the image cache).
+/// (next to the image cache) — or, without a usable home directory,
+/// `$XDG_CACHE_HOME/nixvm/apkg`, else a private `nixvm-<uid>/apkg` in the
+/// temporary directory (made mode 0700 and used only if it's this user's
+/// alone). May create `~/.nixvm` (or that fallback) itself.
 #[must_use]
 pub fn default_cache_dir() -> PathBuf {
-    crate::env::var("NIXVM_CACHE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|h| h.join(".nixvm")))
-        .unwrap_or_else(|| PathBuf::from(".nixvm"))
-        .join("apkg")
+    crate::cachedir::root().join("apkg")
 }
 
 /// How [`open_with`] opens the database.

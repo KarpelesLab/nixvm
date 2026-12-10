@@ -40,6 +40,8 @@
 pub mod abi;
 #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
 pub mod azusa;
+#[cfg(not(target_arch = "wasm32"))]
+mod cachedir;
 pub mod clock;
 pub mod display;
 pub mod entropy;

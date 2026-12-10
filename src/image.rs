@@ -214,13 +214,18 @@ impl ImageStore {
         Self { root }
     }
 
-    /// The default per-user cache location.
+    /// The default per-user cache location: `$NIXVM_CACHE/images`, else
+    /// `~/.nixvm/images` — or, without a usable home directory,
+    /// `$XDG_CACHE_HOME/nixvm/images`, else a private `nixvm-<uid>/images`
+    /// in the temporary directory (made mode 0700 and used only if it's this
+    /// user's alone).
     #[must_use]
     pub fn default_location() -> Self {
-        let root = crate::env::var("NIXVM_CACHE")
-            .map(PathBuf::from)
-            .or_else(|| std::env::home_dir().map(|h| h.join(".nixvm")))
-            .unwrap_or_else(|| PathBuf::from(".nixvm"));
+        #[cfg(not(target_arch = "wasm32"))]
+        let root = crate::cachedir::root();
+        #[cfg(target_arch = "wasm32")]
+        let root =
+            crate::env::var("NIXVM_CACHE").map_or_else(|| PathBuf::from(".nixvm"), PathBuf::from);
         Self::new(root.join("images"))
     }
 
