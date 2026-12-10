@@ -26,7 +26,7 @@ use crate::vcpu::phys::PhysMem;
 use std::ffi::c_int;
 use std::io;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 // Re-export the control-block virtual addresses and selectors the vcpu wires into
 // its sregs/MSRs, so vcpu.rs keeps importing them from `super::vm`.
@@ -69,6 +69,9 @@ pub struct Vm {
     /// out of the control block without a `GuestMemory` borrow (the SMP path holds
     /// none). All address spaces share this pool, so it is registered exactly once.
     pool: Mutex<Option<std::sync::Arc<PhysMem>>>,
+    /// The host address of the pool registered as the memslot (0: none yet),
+    /// so the check before every run takes no lock.
+    slot_host: AtomicUsize,
     next_vcpu_id: AtomicU32,
     /// Vcpus whose task has gone, ready for the next one. KVM can't destroy a
     /// vcpu or reuse its id while the VM lives, so without this a VM could only
@@ -156,6 +159,7 @@ impl Vm {
             sync_regs,
             cpuid,
             pool: Mutex::new(None),
+            slot_host: AtomicUsize::new(0),
             next_vcpu_id: AtomicU32::new(0),
             idle_vcpus: Mutex::new(Vec::new()),
             gdt_slots: Mutex::new(vec![0; crate::vcpu::ctrl::GDT_POOL_SLOTS.div_ceil(64)]),
@@ -195,15 +199,20 @@ impl Vm {
     /// branch exists only for tests that drive one backend across several
     /// independent `GuestMemory::new` pools; a serial run makes re-pointing safe.
     pub fn ensure_memslot(&self, mem: &GuestMemory) -> Result<(), VcpuError> {
-        let mut pool = self.pool.lock().unwrap();
         let want = mem.phys_ptr();
+        if self.slot_host.load(Ordering::Acquire) == want as usize {
+            return Ok(());
+        }
+        let mut pool = self.pool.lock().unwrap();
         if pool.as_ref().map(|p| p.as_ptr()) != Some(want) {
             if pool.is_some() {
+                self.slot_host.store(0, Ordering::Release);
                 self.set_slot(0, 0, 0, std::ptr::null_mut())?; // delete the stale slot
             }
             self.set_slot(0, 0, mem.phys_len(), want)?;
             *pool = Some(mem.phys_arc());
         }
+        self.slot_host.store(want as usize, Ordering::Release);
         Ok(())
     }
 
