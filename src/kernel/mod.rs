@@ -13103,7 +13103,6 @@ fn attrs_nodes_ok(mem: &GuestMemory, ptr: u64, maxnode: u64) -> Result<(), i64> 
     Ok(())
 }
 
-/// Read a NUL-terminated path string from guest memory.
 /// The parts of the ELF file whose head is `head` that loading it reads:
 /// its program header table and the file range of every program header, as
 /// `(offset, length)`. `None` if it isn't an ELF file (or its program
@@ -13150,6 +13149,7 @@ fn elf_file_ranges(head: &[u8]) -> Option<Vec<(u64, u64)>> {
     Some(ranges)
 }
 
+/// Read a NUL-terminated path string from guest memory.
 fn read_path(mem: &GuestMemory, ptr: u64) -> Option<String> {
     let bytes = mem.read_cstr(ptr, 4096).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
