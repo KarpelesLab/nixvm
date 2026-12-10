@@ -528,6 +528,11 @@ pub trait Vcpu: Send {
     fn syscall_aarch32(&self) -> bool {
         false
     }
+
+    /// Make the instruction cache coherent with `[start, end)`, which the
+    /// program wrote code to (ARM's `cacheflush`, `__ARM_NR_cacheflush`).
+    /// A no-op for backends that keep it coherent on their own.
+    fn flush_icache(&mut self, _start: u64, _end: u64) {}
 }
 
 /// Constructs [`Vcpu`]s that share one guest address space.

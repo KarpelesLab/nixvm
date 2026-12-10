@@ -1069,8 +1069,10 @@ fn build_stack(
     phdr_vaddr: Option<u64>,
     interp_base: u64,
 ) -> Result<u64, LoadError> {
-    // The memory's i386 mark: its stack top, 32-bit vDSO, and auxv width.
+    // The memory's i386 or ARM mark: its stack top, 32-bit vDSO (or
+    // `[vectors]` page), mmap limit, and auxv width.
     mem.set_ia32(ehdr.abi32 == Some(Abi32::I386));
+    mem.set_arm32(ehdr.abi32 == Some(Abi32::Arm));
     let top = stack_top(mem, ehdr);
     let size = stack_size(mem.size());
     // A 32-bit program's words are 4 bytes.
@@ -1770,6 +1772,8 @@ mod tests {
         assert_eq!(img.abi32, Some(Abi32::Arm));
         assert!(!img.compat32, "not an i386 program");
         assert!(!mem.ia32());
+        assert!(mem.arm32(), "the memory's ARM mark");
+        assert_eq!(mem.stack_top(), ARM_STACK_TOP);
         assert_eq!(img.entry, 0x1_0000 + 52 + 32 + 1, "the Thumb bit is kept");
         assert_eq!(img.stack_top, ARM_STACK_TOP);
         assert_eq!(ARM_STACK_TOP, 0xffff_0000);

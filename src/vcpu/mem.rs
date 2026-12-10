@@ -287,6 +287,13 @@ pub struct GuestMemory {
     /// as for a Linux compat task (`TIF_ADDR32`). Kept by `fork`, cleared by
     /// `execve`.
     ia32: bool,
+    /// The program is a 32-bit ARM one (an AArch32 task): its stack tops out
+    /// under the `[vectors]` page at 0xffff0000, its mappings stay below
+    /// `TASK_SIZE_32` (4 GiB less a page) and its words are 4 bytes, as for
+    /// a Linux/arm64 compat task. Kept by `fork`, cleared by `execve`.
+    arm32: bool,
+    /// Where this ARM process's `[sigpage]` is mapped (0: it has none).
+    sigpage: u64,
 }
 
 /// What [`GuestMemory::file_fault`] made of a fault.
@@ -474,6 +481,8 @@ impl GuestMemory {
             vdso32: 0,
             fast32: crate::vcpu::vdso32::FastEntry::Int80,
             ia32: false,
+            arm32: false,
+            sigpage: 0,
         }
     }
 
@@ -575,16 +584,54 @@ impl GuestMemory {
         self.ia32 = on;
     }
 
+    /// Whether the program is a 32-bit ARM one (see the field).
+    #[must_use]
+    pub fn arm32(&self) -> bool {
+        self.arm32
+    }
+
+    /// Mark the program as a 32-bit ARM one.
+    pub fn set_arm32(&mut self, on: bool) {
+        self.arm32 = on;
+    }
+
+    /// Where the ARM `[sigpage]` is mapped, if the process has one.
+    #[must_use]
+    pub fn sigpage(&self) -> Option<u64> {
+        (self.sigpage != 0).then_some(self.sigpage)
+    }
+
+    /// Record where the ARM `[sigpage]` is mapped.
+    pub fn set_sigpage(&mut self, base: u64) {
+        self.sigpage = base;
+    }
+
     /// The top of the user address space the program has: where its stack
     /// starts. The end of the region, or just under 4 GiB for an i386
-    /// program ([`crate::loader::IA32_STACK_TOP`]).
+    /// program ([`crate::loader::IA32_STACK_TOP`]), or under the `[vectors]`
+    /// page for a 32-bit ARM one ([`crate::loader::ARM_STACK_TOP`]).
     #[must_use]
     pub fn stack_top(&self) -> u64 {
         let top = self.base + self.size;
         if self.ia32 {
             top.min(crate::loader::IA32_STACK_TOP)
+        } else if self.arm32 {
+            top.min(crate::loader::ARM_STACK_TOP)
         } else {
             top
+        }
+    }
+
+    /// `TASK_SIZE`: the end of the address space a mapping may reach. The
+    /// stack top, but for a 32-bit ARM program, whose space goes on past
+    /// its stack and the `[vectors]` page to 4 GiB less a page
+    /// ([`crate::loader::ARM_TASK_SIZE`]).
+    #[must_use]
+    pub fn task_size(&self) -> u64 {
+        if self.arm32 {
+            (self.base + self.size).min(crate::loader::ARM_TASK_SIZE)
+        } else {
+            self.stack_top()
         }
     }
 
@@ -1490,9 +1537,19 @@ impl GuestMemory {
 
     /// Whether a shared file mapping in `[addr, addr + len)` can never be made
     /// writable (`VM_MAYWRITE` clear: the file wasn't opened for writing, or
-    /// is sealed against it) — `mprotect`'s `EACCES`.
+    /// is sealed against it), or the range takes in an ARM program's
+    /// `[vectors]` page — `mprotect`'s `EACCES`.
     #[must_use]
     pub fn write_forbidden(&self, addr: u64, len: u64) -> bool {
+        // An ARM program's `[vectors]` page is never writable.
+        let vectors = crate::vcpu::kuser32::VECTORS_BASE;
+        if self.arm32
+            && addr < vectors + PAGE_SIZE
+            && addr.saturating_add(len) > vectors
+            && self.page_prot(vectors).is_some()
+        {
+            return true;
+        }
         let (Some(first), Some(last)) = (
             self.page_index(addr),
             self.page_index(addr + len.max(1) - 1),
@@ -2550,6 +2607,8 @@ impl GuestMemory {
             vdso32: self.vdso32,
             fast32: self.fast32,
             ia32: self.ia32,
+            arm32: self.arm32,
+            sigpage: self.sigpage,
         })
     }
 
@@ -2563,6 +2622,8 @@ impl GuestMemory {
         self.ldt_frames.clear();
         self.vdso32 = 0;
         self.ia32 = false;
+        self.arm32 = false;
+        self.sigpage = 0;
         self.exec_gen = self.exec_gen.wrapping_add(1);
     }
 
