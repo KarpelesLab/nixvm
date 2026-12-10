@@ -59,6 +59,7 @@ pub mod oci;
 pub mod oneshot;
 pub mod policy;
 pub mod sandbox;
+pub mod timing;
 #[cfg(feature = "tunnel")]
 pub mod tunnel;
 #[cfg(all(feature = "fetch", feature = "oci", not(target_arch = "wasm32")))]

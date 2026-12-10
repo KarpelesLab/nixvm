@@ -69,6 +69,7 @@ use crate::image::{ImageRef, ImageStore};
 use crate::kernel::Kernel;
 use crate::kernel::notice::{Notice, NoticeSink};
 use crate::loader::{ProcessSpec, interp_path, load_dynamic, load_static};
+use crate::timing::Phase;
 use crate::vcpu::mem::PAGE_SIZE;
 use crate::vcpu::{self, Backend, GuestMemory};
 
@@ -658,8 +659,10 @@ impl Sandbox {
         };
         #[cfg(not(feature = "oci"))]
         let lower = self.resolve_lower()?;
+        let phase = Phase::start("mounts");
         let mut mounts = self.build_mounts(lower);
         preconfigure(&mut mounts, self.network_enabled());
+        phase.end();
 
         let (_, argv) = self.pid1_program(&mut mounts);
         #[cfg_attr(not(feature = "oci"), allow(unused_mut))]
@@ -715,6 +718,7 @@ impl Sandbox {
         if self.config.display.is_some() {
             display_env(&mut mounts, &mut env, uid, gid);
         }
+        let phase = Phase::start("pid 1 lookup and read");
         let argv = crate::vm::resolve_script(&mut mounts, argv).map_err(Error::Config)?;
         let path = argv[0].clone();
         let elf = mounts.read_file(&path).ok_or_else(|| {
@@ -722,8 +726,10 @@ impl Sandbox {
                 "cannot read PID 1 `{path}` from the guest root (is the root populated?)"
             ))
         })?;
+        phase.end();
 
         let arch = self.guest_arch(&elf, &path)?;
+        let phase = Phase::start("guest memory and load");
         let mut mem = GuestMemory::with_default_layout(self.config.mem_bytes);
         // Page tables in the guest's own format, for its hardware MMU.
         mem.set_guest_arch(arch)
@@ -747,8 +753,12 @@ impl Sandbox {
         };
         let mid = page_align_down(img.program_break + (img.stack_bottom - img.program_break) / 2);
 
+        phase.end();
+
+        let phase = Phase::start("vm and vcpu");
         let backend = self.backend(arch)?;
         let vcpu = backend.new_vcpu(img.entry, img.stack_pointer)?;
+        phase.end();
 
         let mut kernel = Kernel::new(arch, mounts);
         kernel.set_limits(self.config.limits);
@@ -771,8 +781,16 @@ impl Sandbox {
         self.install_network(&mut kernel);
         self.install_gpu(&kernel);
         mem.calibrate_vdso(vcpu.as_ref());
+        let phase = Phase::start("guest run");
         let exit_code = kernel.run(vcpu, mem)?;
-        Ok(self.outcome(&kernel, exit_code, &notices, backend.name()))
+        phase.end();
+        let out = self.outcome(&kernel, exit_code, &notices, backend.name());
+        // On KVM, mostly the host kernel's VM teardown (an RCU barrier).
+        let phase = Phase::start("vm teardown");
+        drop(kernel);
+        drop(backend);
+        phase.end();
+        Ok(out)
     }
 
     /// Give `kernel` the builder's stdio and a notice sink that keeps what it

@@ -49,6 +49,7 @@ use crate::azusa::Azusa;
 use crate::fs::urlfs::{UrlClient, UrlFs};
 use crate::fs::{Attrs, DirEntry, MountFs, NodeKind, PageSource, ReadOnly, Shared, TmpFs};
 use crate::sandbox::{Capture, LimitHit, Network, Sandbox};
+use crate::timing::Phase;
 
 pub mod args;
 mod output;
@@ -416,7 +417,9 @@ impl Job {
             .url_client
             .clone()
             .unwrap_or_else(|| UrlClient::new().max_fetch(self.max_fetch));
+        let phase = Phase::start("inputs");
         let inputs = std::sync::Mutex::new(Some(self.inputs_fs(&client)?));
+        phase.end();
         let out = Shared::new(TmpFs::new());
         let out_guest = out.clone();
         let (cap_out, cap_err) = (Capture::new(), Capture::new());
@@ -456,12 +459,19 @@ impl Job {
             Some(w) => builder.stderr(w),
             None => builder.stderr(cap_err.writer()),
         };
+        let phase = Phase::start("root snapshot");
         let root = root::get(az)?;
+        phase.end();
+        let phase = Phase::start("sandbox run");
         let run = root::in_root(az, builder, self.command, move || {
+            let _phase = Phase::start("root to tmpfs");
             Box::new(root.to_tmpfs()) as Box<dyn MountFs>
         })
         .execute()
-        .map_err(Error::Sandbox)?;
+        .map_err(Error::Sandbox);
+        phase.end();
+        crate::timing::report();
+        let run = run?;
         let mut outcome = Outcome {
             exit_code: run.exit_code,
             signal: run.signal,
