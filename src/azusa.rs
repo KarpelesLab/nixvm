@@ -49,6 +49,8 @@ use std::time::Duration;
 
 pub use ::apkg;
 
+pub(crate) mod snapshot;
+
 use crate::Arch;
 use crate::fs::{ApkgFs, MountFs, Overlay, TmpFs};
 use crate::sandbox::SandboxBuilder;
