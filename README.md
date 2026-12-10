@@ -205,6 +205,12 @@ same digest works on `mirror.gcr.io/library/alpine` when Docker Hub
 rate-limits). A tag-only reference (`alpine:3.22`) works too, but only a
 digest pins what you get.
 
+32-bit ARM images are pulled by platform: `image::pull_platform` with
+`oci::Platform::ArmV7` (`linux/arm/v7`, falling back to an unmarked `arm`
+build, then `v6`) or `Platform::ArmV6`; `image::ALPINE`'s index has both. Such
+a root boots on an aarch64 guest whose `EM_ARM` programs run as 32-bit tasks,
+on the interpreter — slower than a 64-bit guest, and still being built.
+
 `fs::Overlay::persistent` puts a host directory under the image as its
 writable layer, so a development image is the official one plus a layer of
 your own: install the tools once, in a guest with the network, and every later
@@ -266,7 +272,8 @@ The packages are the host's architecture unless `--arch` picks the other:
 interpreter on an x86-64 host). Its root is made by the x86-64 package's
 `makeroot.sh` with `amd64` replaced by `arm64`, because the arm64
 `azusa.symlinks.core` still carries an older script written for bash.
-(`OpenOptions::arch` does the same from Rust.)
+(`OpenOptions::arch` does the same from Rust.) AzusaOS has no 32-bit ARM
+packages, so `--azusa` refuses `--arch armv7`/`armv6`.
 
 From Rust, `azusa::open` opens the database and `Azusa::sandbox` sets a
 `SandboxBuilder` up (`Vm::boot_azusa` for an interactive guest):
@@ -402,10 +409,21 @@ Arguments after `--` replace the image's `Cmd`; `--entrypoint`, `--user` and
 architecture runs as the other one on the interpreter (`--arch` picks).
 `NIXVM_REGISTRY_USER`/`NIXVM_REGISTRY_PASSWORD` log in.
 
+`--arch armv7` (or `armhf`, `arm`) and `--arch armv6` take an image's 32-bit
+ARM build (`linux/arm/v7`, `linux/arm/v6`), for `run --image` and `pull`
+alike: its programs run as 32-bit tasks of an aarch64 guest, on the
+interpreter (slower; 32-bit ARM support is still being built). `--azusa`
+refuses them: AzusaOS has no 32-bit ARM packages.
+
+```sh
+target/release/nixvm run --image alpine:3.22 --arch armv7 -- uname -m
+```
+
 As a library, `nixvm::oci::pull` (or `oci::Image::from_archive`) gives an
 image and `vm::Vm::boot_image` boots it as a guest you drive — write its stdin,
 pump its output, interrupt it, read its exit code — or
-`Sandbox::builder().image("alpine:3.20")` runs it like the CLI does.
+`Sandbox::builder().image("alpine:3.20")` runs it like the CLI does
+(`oci::pull_platform` and `.platform(oci::Platform::ArmV7)` for 32-bit ARM).
 
 In the browser the pull goes over the guest's own network link: the page
 brings up a `Network` on its packet tunnel (the live demo's grouterd

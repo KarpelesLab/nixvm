@@ -8,6 +8,7 @@
 //! nixvm run [--mem <bytes>] [--cpus <n>] [--workdir <dir>] [--root <dir>] [--arch <arch>] -- <cmd> [args...]
 //! nixvm run --root <dir> --display 1024x768 [--display-png <path>] -- <gui app> [args...]
 //! nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>] [-- <args>...]
+//! nixvm run --image <name> --arch armv7|armv6 [-- <args>...]   (32-bit ARM)
 //! nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>] [-- <cmd> [args...]]
 //! nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd> [args...]
 //! nixvm pull <name> [--arch <arch>]
@@ -216,11 +217,11 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 i += 2;
             }
             Some("--arch") => {
-                let Some(arch) = args.get(i + 1).and_then(|s| Arch::from_name(s)) else {
-                    eprintln!("nixvm: --arch needs aarch64 (arm64) or x86_64 (amd64)");
+                let Some(arch) = args.get(i + 1).and_then(|s| parse_arch(s)) else {
+                    eprintln!("{ARCH_NEEDED}");
                     return ExitCode::FAILURE;
                 };
-                builder = builder.arch(arch);
+                builder = with_arch(builder, arch);
                 azusa.arch = Some(arch);
                 i += 2;
             }
@@ -331,6 +332,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
             eprintln!("nixvm run: --azusa and --image are different roots; pick one");
             return ExitCode::FAILURE;
         }
+        if azusa.arch.is_some_and(|a| a.arm32.is_some()) {
+            eprintln!("nixvm run: --azusa: {AZUSA_NO_ARM32}");
+            return ExitCode::FAILURE;
+        }
         builder = match azusa.configure(builder, command) {
             Ok(b) => b,
             Err(e) => {
@@ -407,7 +412,7 @@ struct Azusa {
     root: Option<std::path::PathBuf>,
     channel: Option<String>,
     /// `--arch`: the packages' architecture (the host's by default).
-    arch: Option<Arch>,
+    arch: Option<GuestArch>,
 }
 
 impl Azusa {
@@ -443,6 +448,7 @@ impl Azusa {
         // packages run on the hardware backend.
         opts.arch = self
             .arch
+            .map(|a| a.arch)
             .or_else(nixvm::Arch::host_native)
             .unwrap_or(nixvm::Arch::X86_64);
         let cache = azusa::default_cache_dir();
@@ -521,10 +527,14 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
                 cpus = Some(n);
             }
             "--arch" => {
-                let Some(arch) = args.get(i + 1).and_then(|s| Arch::from_name(s)) else {
-                    eprintln!("nixvm: --arch needs aarch64 (arm64) or x86_64 (amd64)");
+                let Some(arch) = args.get(i + 1).and_then(|s| parse_arch(s)) else {
+                    eprintln!("{ARCH_NEEDED}");
                     return ExitCode::FAILURE;
                 };
+                if arch.arm32.is_some() {
+                    eprintln!("nixvm {tool}: {AZUSA_NO_ARM32}");
+                    return ExitCode::FAILURE;
+                }
                 azusa.arch = Some(arch);
             }
             "--azusa-channel" => {
@@ -643,15 +653,19 @@ fn cmd_pull(args: &[String]) -> ExitCode {
     #[cfg(all(feature = "oci", feature = "fetch"))]
     {
         let mut name = None;
-        let mut arch = nixvm::Arch::host_native().unwrap_or(nixvm::Arch::X86_64);
+        let host = nixvm::Arch::host_native().unwrap_or(nixvm::Arch::X86_64);
+        let mut platform = nixvm::oci::Platform::from(host);
         let mut i = 0;
         while let Some(a) = args.get(i) {
             if a == "--arch" {
-                let Some(x) = args.get(i + 1).and_then(|s| nixvm::Arch::from_name(s)) else {
-                    eprintln!("nixvm: --arch needs aarch64 (arm64) or x86_64 (amd64)");
+                let Some(x) = args.get(i + 1).and_then(|s| parse_arch(s)) else {
+                    eprintln!("{ARCH_NEEDED}");
                     return ExitCode::FAILURE;
                 };
-                arch = x;
+                platform = x
+                    .arm32
+                    .and_then(nixvm::oci::Platform::from_name)
+                    .unwrap_or(x.arch.into());
                 i += 2;
             } else {
                 name = Some(a.clone());
@@ -662,7 +676,7 @@ fn cmd_pull(args: &[String]) -> ExitCode {
             eprintln!("nixvm pull: no image named");
             return ExitCode::FAILURE;
         };
-        match nixvm::oci::pull(&name, arch) {
+        match nixvm::oci::pull_platform(&name, platform) {
             Ok(img) => {
                 let bytes: usize = img.layers.iter().map(Vec::len).sum();
                 println!(
@@ -727,6 +741,54 @@ fn parse_size(s: &str) -> Option<u64> {
     num.trim().parse::<u64>().ok().map(|n| n * mult)
 }
 
+/// What `--arch` says when its value isn't one.
+const ARCH_NEEDED: &str = "nixvm: --arch needs aarch64 (arm64), x86_64 (amd64), \
+     or 32-bit ARM: armv7 (armhf, arm) or armv6";
+
+/// What `--azusa` (and the one-shot tools) say to a 32-bit ARM `--arch`.
+const AZUSA_NO_ARM32: &str = "AzusaOS has no 32-bit ARM packages (only linux.amd64 and \
+     linux.arm64): run a 32-bit ARM image with --image <name> --arch armv7";
+
+/// An `--arch` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GuestArch {
+    /// The guest architecture: 32-bit ARM runs on aarch64.
+    arch: Arch,
+    /// For 32-bit ARM, the image platform to take: `linux/arm/v7` or
+    /// `linux/arm/v6`.
+    arm32: Option<&'static str>,
+}
+
+/// Parse `--arch`'s value: `aarch64`/`arm64`, `x86_64`/`amd64`, or 32-bit
+/// ARM's `armv7` (`armhf`, `arm`, `arm/v7`) and `armv6` (`arm/v6`).
+fn parse_arch(s: &str) -> Option<GuestArch> {
+    let lower = s.to_ascii_lowercase();
+    let arm32 = match lower.strip_prefix("linux/").unwrap_or(&lower) {
+        "arm" | "armv7" | "armv7l" | "armhf" | "arm/v7" => Some("linux/arm/v7"),
+        "armv6" | "armv6l" | "arm/v6" => Some("linux/arm/v6"),
+        _ => None,
+    };
+    match arm32 {
+        Some(_) => Some(GuestArch {
+            arch: Arch::Aarch64,
+            arm32,
+        }),
+        None => Arch::from_name(s).map(|arch| GuestArch { arch, arm32: None }),
+    }
+}
+
+/// Have `builder` run `arch`'s guests, and take its build of an `--image`.
+fn with_arch(
+    builder: nixvm::sandbox::SandboxBuilder,
+    arch: GuestArch,
+) -> nixvm::sandbox::SandboxBuilder {
+    #[cfg(feature = "oci")]
+    if let Some(p) = arch.arm32.and_then(nixvm::oci::Platform::from_name) {
+        return builder.platform(p);
+    }
+    builder.arch(arch.arch)
+}
+
 /// The most virtual CPUs `--cpus` takes.
 const MAX_CPUS: usize = 256;
 
@@ -766,6 +828,10 @@ fn print_usage() {
          (WAYLAND_DISPLAY is set); --display-png PATH saves its frame there.\n\
          The guest architecture follows the command's ELF binary (an x86_64\n\
          root runs as x86_64 on any host); --arch aarch64|x86_64 pins it.\n\
+         --arch armv7 (armhf, arm) or armv6 runs 32-bit ARM: an --image's\n\
+         linux/arm/v7 (or v6) build, whose programs run as 32-bit tasks of an\n\
+         aarch64 guest, on the interpreter (slower; still being built). --azusa\n\
+         has no 32-bit ARM packages.\n\
          --image runs a Docker/OCI image (a registry name such as alpine:3.20, or a\n\
          `docker save` / OCI layout archive) as `docker run` would: arguments\n\
          replace its Cmd. Set NIXVM_NET=host for network access.\n\
@@ -785,4 +851,36 @@ fn print_usage() {
          verified against its SHA256SUMS and test-run first; --check only reports.\n\
          nixvm never checks for updates by itself."
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arch_names_parse() {
+        let arm = |v| GuestArch {
+            arch: Arch::Aarch64,
+            arm32: Some(v),
+        };
+        for s in ["armv7", "armhf", "arm", "ARM/v7", "linux/arm/v7"] {
+            assert_eq!(parse_arch(s), Some(arm("linux/arm/v7")), "{s}");
+        }
+        assert_eq!(parse_arch("armv6"), Some(arm("linux/arm/v6")));
+        assert_eq!(
+            parse_arch("amd64"),
+            Some(GuestArch {
+                arch: Arch::X86_64,
+                arm32: None
+            })
+        );
+        assert_eq!(parse_arch("arm64").map(|a| a.arm32), Some(None));
+        assert_eq!(parse_arch("mips"), None);
+        // Every 32-bit ARM name is a platform the image code knows.
+        #[cfg(feature = "oci")]
+        for v in ["linux/arm/v7", "linux/arm/v6"] {
+            let p = nixvm::oci::Platform::from_name(v).unwrap();
+            assert_eq!(p.to_string(), v);
+        }
+    }
 }
