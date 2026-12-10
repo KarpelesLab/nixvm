@@ -26,6 +26,11 @@ use std::io;
 use std::sync::Arc;
 
 use super::{Attrs, DirEntry, MountFs, NodeKind, PageSource};
+use crate::timing::counters::{
+    PKG_LOOKUP, PKG_OTHER, PKG_PAGE_AHEAD, PKG_PAGE_READ, PKG_READ, PKG_STAT,
+};
+
+mod prefetch;
 
 const ENOENT: i32 = 2;
 
@@ -81,7 +86,7 @@ impl ApkgFs {
         if let Some(t) = self.top.get(name) {
             return t.clone().ok_or_else(|| errno(ENOENT));
         }
-        let r = self.src.lookup(name);
+        let r = PKG_LOOKUP.time(|| self.src.lookup(name));
         // Only a definite answer is kept: a download that failed may work
         // the next time.
         match &r {
@@ -114,7 +119,7 @@ impl ApkgFs {
         if let Some(a) = self.attrs.get(&key) {
             return a.clone().ok_or_else(|| errno(ENOENT));
         }
-        let r = pkg.stat(path);
+        let r = PKG_STAT.time(|| pkg.stat(path));
         let keep = match &r {
             Ok(a) => Some(Some(a.clone())),
             Err(e) if e.raw_os_error() == Some(ENOENT) => Some(None),
@@ -212,7 +217,7 @@ impl MountFs for ApkgFs {
             return Ok(n);
         }
         let pkg = self.package(name)?;
-        pkg.read_at(&path, off, buf)
+        PKG_READ.time(|| pkg.read_at(&path, off, buf))
     }
 
     fn readdir(&mut self, rel: &str) -> io::Result<Vec<DirEntry>> {
@@ -221,7 +226,7 @@ impl MountFs for ApkgFs {
             return Err(errno(EPERM));
         }
         let pkg = self.package(name)?;
-        pkg.read_dir(&path)
+        PKG_OTHER.time(|| pkg.read_dir(&path))
     }
 
     fn readlink(&mut self, rel: &str) -> io::Result<String> {
@@ -232,7 +237,7 @@ impl MountFs for ApkgFs {
         match (self.top(name)?, path.as_str()) {
             (Top::Link(t, _), "/") => Ok(t.name().to_string()),
             (Top::Root(_) | Top::Ldso(_), "/") => Err(errno(EINVAL)),
-            (Top::Root(t) | Top::Link(t, _), path) => t.read_link(path),
+            (Top::Root(t) | Top::Link(t, _), path) => PKG_OTHER.time(|| t.read_link(path)),
             (Top::Ldso(_), _) => Err(errno(ENOENT)),
         }
     }
@@ -246,9 +251,13 @@ impl MountFs for ApkgFs {
             (Top::Ldso(data), "/") => Some(Arc::new(Bytes(data))),
             (Top::Root(t) | Top::Link(t, _), path) if path != "/" => {
                 let a = self.tree_stat(&t, path).ok()?;
-                (a.kind == NodeKind::File)
-                    .then(|| t.page_source(path))
-                    .flatten()
+                if a.kind != NodeKind::File {
+                    return None;
+                }
+                let file = t.page_source(path)?;
+                let ahead =
+                    prefetch::enabled().then(|| prefetch::Prefetch::new(Arc::clone(&file), a.size));
+                Some(Arc::new(Mapped { file, ahead }))
             }
             _ => None,
         }
@@ -450,6 +459,27 @@ impl PageSource for PkgFile {
         self.pkg
             .read_at(&self.path, off, buf)
             .map_err(|e| to_io(&e))
+    }
+}
+
+/// A regular file of a package as the page cache reads it: from its
+/// read-ahead ([`prefetch`]) where that has the bytes.
+#[derive(Debug)]
+struct Mapped {
+    file: Arc<dyn PageSource>,
+    ahead: Option<Arc<prefetch::Prefetch>>,
+}
+
+impl PageSource for Mapped {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(n) = self
+            .ahead
+            .as_ref()
+            .and_then(|a| PKG_PAGE_AHEAD.time(|| a.take(off, buf)))
+        {
+            return Ok(n);
+        }
+        PKG_PAGE_READ.time(|| self.file.read_at(off, buf))
     }
 }
 
