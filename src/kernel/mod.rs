@@ -8119,23 +8119,24 @@ impl Kernel {
         if let Some(result) = self.proc_control_write(cx, fd, buf, count, mem) {
             return result;
         }
-        if self
+        // A file in a cgroup2 mount: one acting on tasks is done here, and
+        // one changing how they're scheduled has them take that on after.
+        let cgroup_file = if self
             .cgroup_mounted
             .load(std::sync::atomic::Ordering::Relaxed)
-            && let Some(result) = self.cgroup_control_write(cx, fd, buf, count, mem)
+        {
+            self.cgroup_file_of(cx, fd)
+        } else {
+            None
+        };
+        if let Some((node, file)) = &cgroup_file
+            && let Some(result) = self.cgroup_control_write(cx, (*node, file), buf, count, mem)
         {
             return result;
         }
         match cx.cur.fds.get(fd as i32) {
             Some(Fd::File { .. }) => {
-                let resync = if self
-                    .cgroup_mounted
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    self.cgroup_sched_file(cx, fd)
-                } else {
-                    None
-                };
+                let resync = cgroup_file.filter(|(_, f)| Self::is_cgroup_sched_file(f));
                 let mut vfs = self.vfs_for(cx);
                 let r = self.write_file_fd(&mut vfs, cx, fd, buf, count, mem);
                 drop(vfs);
@@ -8662,14 +8663,14 @@ impl Kernel {
             offset: ofs,
             readable,
             ..
-        }) = cx.cur.fds.get(fd as i32).cloned()
+        }) = cx.cur.fds.get(fd as i32)
         else {
             return err(Errno::EBADF);
         };
         if !readable {
             return err(Errno::EBADF); // fd opened O_WRONLY
         }
-        let r = self.read_file_chunked(vfs, &path, ofs.get(), buf, count, mem);
+        let r = self.read_file_chunked(vfs, path, ofs.get(), buf, count, mem);
         if r > 0 {
             ofs.add(r as u64);
         }

@@ -297,17 +297,21 @@ impl Kernel {
         }
     }
 
-    /// If `fd` is a cgroup file whose writes change how tasks are scheduled,
-    /// so [`Self::cgroup_resync`] is due after one: its cgroup and name.
-    pub(super) fn cgroup_sched_file(&self, cx: &ServiceCtx, fd: u64) -> Option<(u32, String)> {
+    /// If `fd` is a file in a `cgroup2` mount: its cgroup and name.
+    pub(super) fn cgroup_file_of(&self, cx: &ServiceCtx, fd: u64) -> Option<(u32, String)> {
         let Some(Fd::File { path, .. }) = cx.cur.fds.get(fd as i32) else {
             return None;
         };
-        let path = path.clone();
-        match self.vfs_for(cx).cgroup_at(&path) {
-            Some((_, node, Some(f))) if SCHED_FILES.contains(&f.as_str()) => Some((node, f)),
+        match self.vfs_for(cx).cgroup_at(path) {
+            Some((_, node, Some(f))) => Some((node, f)),
             _ => None,
         }
+    }
+
+    /// Whether cgroup file `name` is one whose writes change how tasks are
+    /// scheduled, so [`Self::cgroup_resync`] is due after one.
+    pub(super) fn is_cgroup_sched_file(name: &str) -> bool {
+        SCHED_FILES.contains(&name)
     }
 
     /// The cgroup a `clone3` `CLONE_INTO_CGROUP` descriptor names.
@@ -403,28 +407,23 @@ impl Kernel {
 
     /// A write to `cgroup.procs`, `cgroup.threads`, `cgroup.kill` or
     /// `cgroup.freeze`, which act on tasks; `None` for any other write.
+    /// `node` and `file` are the file written ([`Self::cgroup_file_of`]).
     pub(super) fn cgroup_control_write(
         &self,
         cx: &mut ServiceCtx,
-        fd: u64,
+        (node, file): (u32, &str),
         buf: u64,
         count: u64,
         mem: &GuestMemory,
     ) -> Option<i64> {
-        let Some(Fd::File { path, .. }) = cx.cur.fds.get(fd as i32) else {
-            return None;
-        };
-        let path = path.clone();
-        let (_, node, file) = self.vfs_for(cx).cgroup_at(&path)?;
-        let file = file?;
-        if !KERNEL_FILES.contains(&file.as_str()) {
+        if !KERNEL_FILES.contains(&file) {
             return None;
         }
         let Ok(bytes) = mem.read_vec(buf, count.min(4096) as usize) else {
             return Some(err(Errno::EFAULT));
         };
         let text = String::from_utf8_lossy(&bytes).trim().to_string();
-        let result = match file.as_str() {
+        let result = match file {
             "cgroup.procs" | "cgroup.threads" => {
                 self.cgroup_move(cx, node, &text, file == "cgroup.threads")
             }

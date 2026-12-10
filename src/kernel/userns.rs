@@ -585,6 +585,11 @@ impl Kernel {
         let Some(super::Fd::File { path, .. }) = cx.cur.fds.get(fd as i32) else {
             return None;
         };
+        // (What the task sees is the end of the path: no "/proc/" in it, none
+        // there.)
+        if !path.contains("/proc/") {
+            return None;
+        }
         let inside = Self::as_seen_from_root(cx, path);
         // The proc mount can be anywhere; a container mid-setup has it at /oldroot/proc.
         let rest = &inside[inside.rfind("/proc/")? + "/proc/".len()..];

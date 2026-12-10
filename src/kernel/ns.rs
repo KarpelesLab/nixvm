@@ -372,12 +372,12 @@ impl Kernel {
             return;
         }
         let path = match cx.cur.fds.get(args[0] as i32) {
-            Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => path.clone(),
+            Some(Fd::File { path, .. } | Fd::Dir { path, .. }) if path.contains("/proc") => {
+                path.clone()
+            }
             _ => return,
         };
-        if path.contains("/proc") {
-            self.refresh_procfs(cx, &path, mem);
-        }
+        self.refresh_procfs(cx, &path, mem);
     }
 
     /// Bring procfs up to date for this task, ahead of a lookup of `path` in

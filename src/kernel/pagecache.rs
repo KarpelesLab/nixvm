@@ -119,12 +119,18 @@ impl Kernel {
         off: u64,
         buf: &mut [u8],
     ) -> std::io::Result<usize> {
-        if let Some(n) = self.read_from_cache(vfs, path, off, buf) {
+        let cached = self.cached(vfs, path);
+        if let Some(n) = self.read_from_cache(vfs, cached.clone(), path, off, buf) {
             self.disk_io(vfs, path, off, n as u64, false);
             return Ok(n);
         }
         let n = vfs.read_at(path, off, buf)?;
-        self.pc_after_read(vfs, path, off, &mut buf[..n]);
+        // Cached (possibly newer, mapped-and-stored) pages over the bytes read.
+        if let Some(obj) = cached
+            && n > 0
+        {
+            obj.overlay(off, &mut buf[..n]);
+        }
         self.disk_io(vfs, path, off, n as u64, false);
         Ok(n)
     }
@@ -138,17 +144,20 @@ impl Kernel {
     /// again for the mapping's first fault. Later runs of a file not mapped
     /// are read the usual way, so a big file read through takes no frames.
     ///
+    /// `cached` is the file's pages in the cache already, if it has any.
+    ///
     /// [`PageSource`]: crate::fs::PageSource
     fn read_from_cache(
         &self,
         vfs: &mut MountTable,
+        cached: Option<Arc<FileObj>>,
         path: &str,
         off: u64,
         buf: &mut [u8],
     ) -> Option<usize> {
         use crate::vcpu::filemap::SOURCE_RUN;
         let first_run = off < SOURCE_RUN * PAGE_SIZE;
-        let obj = match self.cached(vfs, path) {
+        let obj = match cached {
             Some(obj) => obj,
             None if first_run => {
                 let (phys, fa) = self.shm.pool()?;
