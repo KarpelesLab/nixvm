@@ -779,7 +779,8 @@ impl Sandbox {
 
         let phase = Phase::start("vm and vcpu");
         let backend = self.backend(arch)?;
-        let vcpu = backend.new_vcpu(img.entry, img.stack_pointer)?;
+        let mut vcpu = backend.new_vcpu(img.entry, img.stack_pointer)?;
+        Self::check_aarch32(&elf, vcpu.as_mut(), &path)?;
         phase.end();
 
         let mut kernel = Kernel::new(arch, mounts);
@@ -1056,7 +1057,8 @@ impl Sandbox {
         let mid = page_align_down(img.program_break + (img.stack_bottom - img.program_break) / 2);
 
         let backend = self.backend(arch)?;
-        let vcpu = backend.new_vcpu(img.entry, img.stack_pointer)?;
+        let mut vcpu = backend.new_vcpu(img.entry, img.stack_pointer)?;
+        Self::check_aarch32(elf, vcpu.as_mut(), "ELF image")?;
 
         let mut kernel = Kernel::new(arch, self.build_mounts(self.resolve_lower()?));
         kernel.set_ncpus(self.config.ncpus);
@@ -1091,16 +1093,24 @@ impl Sandbox {
         )?)
     }
 
+    /// Put the vcpu of 32-bit ARM program `elf` in AArch32 state, or refuse
+    /// to start it if the vcpu can't run AArch32 code (no backend does yet
+    /// but the one being built for it).
+    fn check_aarch32(elf: &[u8], vcpu: &mut dyn vcpu::Vcpu, what: &str) -> Result<(), Error> {
+        if crate::loader::is_arm32(elf) && !vcpu.set_aarch32(true) {
+            return Err(Error::Config(format!(
+                "{what} is a 32-bit ARM program: support for running those is still being built \
+                 (this CPU backend can't run AArch32 code)"
+            )));
+        }
+        Ok(())
+    }
+
     /// The guest architecture for PID 1's `elf`: its ELF machine, unless the
     /// configuration fixed one explicitly — then a mismatch is an error (an
     /// x86-64 binary can't run as an aarch64 guest). An unrecognised header
     /// keeps the configured arch (the loader reports the real problem).
     fn guest_arch(&self, elf: &[u8], what: &str) -> Result<Arch, Error> {
-        if crate::loader::is_arm32(elf) {
-            return Err(Error::Config(format!(
-                "{what} is a 32-bit ARM program: support for running those is still being built"
-            )));
-        }
         match Arch::from_elf(elf) {
             Some(a) if a != self.config.arch && self.config.arch_explicit => {
                 Err(Error::Config(format!(
