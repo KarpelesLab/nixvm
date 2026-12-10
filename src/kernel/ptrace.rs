@@ -88,6 +88,9 @@ const NT_PRXFPREG: u64 = 0x46e6_2b7f;
 const NT_386_TLS: u64 = 0x200;
 const NT_X86_XSTATE: u64 = 0x202;
 const NT_ARM_SYSTEM_CALL: u64 = 0x404;
+/// An ARM task's VFP registers (`struct user_vfp`), and its `TPIDRURO`.
+const NT_ARM_VFP: u64 = 0x400;
+const NT_ARM_TLS: u64 = 0x401;
 
 const SIGKILL: u64 = 9;
 const SIGTRAP: u32 = 5;
@@ -151,6 +154,7 @@ const USER_DEBUGREG: u64 = 848;
 /// `sizeof(struct user_i387_ia32_struct)`, the `fsave` image.
 const I387_IA32_SIZE: usize = 108;
 const AUDIT_ARCH_I386: u32 = 0x4000_0003;
+const AUDIT_ARCH_ARM: u32 = 0x4000_0028;
 /// x86-64 `execveat`.
 const EXECVEAT: u64 = 322;
 
@@ -248,6 +252,15 @@ pub(super) struct PtraceState {
     /// The stop is in a call through the i386 entry (Linux's `TS_COMPAT`):
     /// `orig_rax` is its i386 number, its arguments `%ebx`..`%ebp`.
     compat: bool,
+    /// aarch64: the task runs AArch32 code (a 32-bit ARM program): its
+    /// registers are ARM's, which a debugger sees as `struct pt_regs` (the
+    /// compat regsets).
+    aarch32: bool,
+    /// aarch64: `x0` (`r0`) as the current call was made (`orig_x0`), which
+    /// a restart puts back and an ARM debugger sees as `orig_r0`.
+    pub(super) orig_x0: u64,
+    /// aarch64: a TLS value (`TPIDRURO`) the tracer set, for the vcpu.
+    set_tls: Option<u64>,
     /// Resumed by `PTRACE_SINGLESTEP` from a user-mode stop: arm a step
     /// before user code runs again.
     step: bool,
@@ -326,6 +339,9 @@ impl PtraceState {
             tls: [0; 3],
             apply_tls: false,
             compat: false,
+            aarch32: false,
+            orig_x0: 0,
+            set_tls: None,
             step: false,
             step_at_return: false,
             interrupt: false,
@@ -411,6 +427,9 @@ impl PtraceState {
     /// The TLS entries the tracer set (`PTRACE_SET_THREAD_AREA`), into the
     /// vcpu (reloading a segment register that holds one).
     fn put_tls(&mut self, vcpu: &mut dyn Vcpu) {
+        if let Some(v) = self.set_tls.take() {
+            vcpu.set_tls(v);
+        }
         if std::mem::take(&mut self.apply_tls) {
             for (i, &d) in self.tls.iter().enumerate() {
                 if vcpu.tls_desc(i) != d {
@@ -423,7 +442,15 @@ impl PtraceState {
     /// The syscall's result is in the vcpu: return where the tracer said,
     /// with the flags, `rcx` and `r11` it left, if it changed them at a stop
     /// in the call.
-    pub(super) fn return_to(&mut self, vcpu: &mut dyn Vcpu) {
+    /// On aarch64, the `pc` and `pstate` it left.
+    pub(super) fn return_to(&mut self, arch: Arch, vcpu: &mut dyn Vcpu) {
+        if arch == Arch::Aarch64 {
+            if let Some([pc, pstate, ..]) = self.ret_regs.take() {
+                vcpu.set_rflags(pstate);
+                vcpu.set_pc(pc);
+            }
+            return;
+        }
         if let Some([rip, flags, rcx, r11]) = self.ret_regs.take() {
             vcpu.settle_syscall_return();
             vcpu.set_reg(1, rcx);
@@ -460,6 +487,7 @@ impl PtraceState {
             && self.ret_regs.is_none()
             && !self.apply_fp
             && !self.apply_tls
+            && self.set_tls.is_none()
             && !self.step
             && !self.step_at_return
             && !self.apply_gprs
@@ -837,6 +865,116 @@ impl PtraceState {
     }
 }
 
+/// `sizeof(struct pt_regs)` of 32-bit ARM: 18 words.
+const COMPAT_REGS_SIZE: usize = 18 * 4;
+/// `COMPAT_USER_SZ`: the `struct user` an ARM debugger peeks and pokes.
+const COMPAT_USER_SZ: u64 = 296;
+/// `sizeof(struct user_vfp)`: `d0`-`d31`, `fpscr`.
+const VFP_SIZE: usize = 32 * 8 + 4;
+
+/// A `cpsr` a debugger left, as arm64's `valid_compat_regs` takes it: the
+/// reserved bits and `E` (no big-endian code here) cleared, and then only
+/// a user-mode (`usr`) one with `A`, `I` and `F` clear; `None` for any
+/// other, which the write fails with (`EINVAL`).
+fn valid_compat_cpsr(cpsr: u32) -> Option<u32> {
+    use crate::abi::arch::arm::signal as s;
+    let cpsr = cpsr & !((1 << 22) | (1 << 20) | s::CPSR_E);
+    (cpsr & s::CPSR_MODE_MASK == s::CPSR_MODE_USR
+        && cpsr & (s::CPSR_A | s::CPSR_I | s::CPSR_F) == 0)
+        .then_some(cpsr)
+}
+
+impl PtraceState {
+    /// arm64's `compat_get_user_reg`: word `i` of the ARM `struct pt_regs`
+    /// view (`r0`-`r14`, `pc`, `cpsr`, `orig_r0`).
+    fn compat_reg(&self, i: usize) -> u32 {
+        match i {
+            15 => self.regs[32] as u32,
+            16 => self.regs[33] as u32,
+            17 => self.orig_x0 as u32,
+            _ => self.regs[i] as u32,
+        }
+    }
+
+    /// The whole ARM `struct pt_regs` view.
+    fn compat_regs(&self) -> Vec<u8> {
+        (0..COMPAT_REGS_SIZE / 4)
+            .flat_map(|i| self.compat_reg(i).to_le_bytes())
+            .collect()
+    }
+
+    /// `compat_gpr_set`: the words in `b` from word `start` on, all of
+    /// them or (`EINVAL`, for a `cpsr` that isn't a user one) none.
+    fn set_compat_regs(&mut self, start: usize, b: &[u8]) -> Result<(), i64> {
+        let words = b.as_chunks::<4>().0;
+        if start + words.len() > COMPAT_REGS_SIZE / 4 {
+            return Err(err(Errno::EIO));
+        }
+        let (mut regs, mut orig) = (self.regs, self.orig_x0);
+        for (k, w) in words.iter().enumerate() {
+            let v = u64::from(u32::from_le_bytes(*w));
+            match start + k {
+                // An ARM task's `sp` is `r13`.
+                13 if self.aarch32 => (regs[13], regs[31]) = (v, v),
+                15 => regs[32] = v,
+                16 => regs[33] = v,
+                17 => orig = v,
+                i => regs[i] = v,
+            }
+        }
+        if self.aarch32 {
+            let cpsr = valid_compat_cpsr(regs[33] as u32).ok_or(err(Errno::EINVAL))?;
+            regs[33] = u64::from(cpsr);
+        }
+        (self.regs, self.orig_x0) = (regs, orig);
+        self.regs_dirty = true;
+        Ok(())
+    }
+
+    /// `struct user_vfp` (`compat_vfp_get`): an ARM task's VFP registers; a
+    /// 64-bit one's `V0`-`V15` as `d0`-`d31`, with `FPSR` and `FPCR` as one
+    /// `fpscr`.
+    fn vfp(&self) -> Vec<u8> {
+        use crate::abi::arch::arm::signal as s;
+        if self.aarch32 {
+            let mut v = self.fp.clone();
+            v.resize(VFP_SIZE, 0);
+            return v;
+        }
+        let user = fp_user(Arch::Aarch64, &self.fp);
+        let word = |o: usize| u32::from_le_bytes(user[o..o + 4].try_into().unwrap());
+        let fpscr = word(512) & s::VFP_FPSCR_STAT_MASK | word(516) & s::VFP_FPSCR_CTRL_MASK;
+        let mut v = user[..VFP_SIZE - 4].to_vec();
+        v.extend_from_slice(&fpscr.to_le_bytes());
+        v
+    }
+
+    /// `compat_vfp_set`: (a prefix of) `struct user_vfp`, `fpscr` kept to
+    /// the bits `FPSR` and `FPCR` have.
+    fn set_vfp(&mut self, b: &[u8]) {
+        use crate::abi::arch::arm::signal as s;
+        let mut v = self.vfp();
+        let n = b.len().min(VFP_SIZE);
+        v[..n].copy_from_slice(&b[..n]);
+        let fpscr = u32::from_le_bytes(v[VFP_SIZE - 4..].try_into().unwrap());
+        let (fpsr, fpcr) = (
+            fpscr & s::VFP_FPSCR_STAT_MASK,
+            fpscr & s::VFP_FPSCR_CTRL_MASK,
+        );
+        if self.aarch32 {
+            v[VFP_SIZE - 4..].copy_from_slice(&(fpsr | fpcr).to_le_bytes());
+            self.fp = v;
+            self.apply_fp = true;
+        } else {
+            let mut user = fp_user(Arch::Aarch64, &self.fp);
+            user[..VFP_SIZE - 4].copy_from_slice(&v[..VFP_SIZE - 4]);
+            user[512..516].copy_from_slice(&fpsr.to_le_bytes());
+            user[516..520].copy_from_slice(&fpcr.to_le_bytes());
+            self.set_fp_user(Arch::Aarch64, &user);
+        }
+    }
+}
+
 /// The `XSAVE` features the vcpus have (x87, SSE, AVX), as `XCR0`.
 const XCR0: u64 = 7;
 
@@ -1001,7 +1139,7 @@ impl Kernel {
         // register requests.
         if cx.arm32
             && arch == Arch::Aarch64
-            && let Some(r) = Self::ptrace_arm(sh, idx, req, data, mem)
+            && let Some(r) = Self::ptrace_arm(sh, idx, req, addr, data, mem)
         {
             return r;
         }
@@ -1330,23 +1468,32 @@ impl Kernel {
         })
     }
 
-    /// A 32-bit ARM tracer's register requests of its (AArch32) tracee:
-    /// `PTRACE_GETREGS`/`SETREGS` (ARM's `struct pt_regs`: `r0`-`r15`,
-    /// `cpsr`, `orig_r0`) and `PTRACE_GETVFPREGS`/`SETVFPREGS` (`struct
-    /// user_vfp`: `d0`-`d31`, `fpscr`); `None` for the others. Its regsets
-    /// and `PEEKUSER`/`POKEUSER` aren't modelled (`EIO`).
+    /// A 32-bit ARM tracer's own requests (`compat_arch_ptrace`), which see
+    /// the tracee as an ARM task: `PTRACE_GETREGS`/`SETREGS` (ARM's `struct
+    /// pt_regs`: `r0`-`r15`, `cpsr`, `orig_r0`), `PEEKUSR`/`POKEUSR` (the
+    /// same words, in a `struct user` of [`COMPAT_USER_SZ`] bytes),
+    /// `PTRACE_GETVFPREGS`/`SETVFPREGS` (`struct user_vfp`: `d0`-`d31`,
+    /// `fpscr`), `PTRACE_GET_THREAD_AREA` (`TPIDRURO`) and
+    /// `PTRACE_SET_SYSCALL`; `None` for the others (the regsets are the
+    /// generic requests', with this view). Its `PTRACE_GETFPREGS` is
+    /// `EIO`, as arm64's.
     fn ptrace_arm(
         sh: &mut Shared,
         idx: usize,
         req: u64,
+        addr: u64,
         data: u64,
         mem: &mut GuestMemory,
     ) -> Option<i64> {
+        const PTRACE_GET_THREAD_AREA_ARM: u64 = 22;
+        const PTRACE_SET_SYSCALL: u64 = 23;
         const PTRACE_GETVFPREGS: u64 = 27;
         const PTRACE_SETVFPREGS: u64 = 28;
-        const ARM_REGS_SIZE: usize = 18 * 4;
-        const USER_VFP_SIZE: usize = 32 * 8 + 4;
-        let t = Self::tracee_state(sh, idx);
+        /// `PT_TEXT_ADDR`, `PT_DATA_ADDR`, `PT_TEXT_END_ADDR`.
+        const PT_TEXT: [u64; 3] = [0x10000, 0x10004, 0x10008];
+        let info = &mut sh.procs[idx].as_mut().unwrap().info;
+        let tls = info.fs_base as u32;
+        let t = info.ptrace.as_mut().unwrap();
         let put = |mem: &mut GuestMemory, bytes: &[u8]| {
             if mem.write(data, bytes).is_ok() {
                 0
@@ -1354,54 +1501,56 @@ impl Kernel {
                 err(Errno::EFAULT)
             }
         };
+        let done = |r: Result<(), i64>| r.err().unwrap_or(0);
         Some(match req {
-            PTRACE_GETREGS => {
-                let mut b = Vec::with_capacity(ARM_REGS_SIZE);
-                for r in &t.regs[..13] {
-                    b.extend_from_slice(&(*r as u32).to_le_bytes());
-                }
-                for v in [t.regs[31], t.regs[14], t.regs[32], t.regs[33], t.regs[0]] {
-                    b.extend_from_slice(&(v as u32).to_le_bytes());
-                }
-                put(mem, &b)
-            }
+            PTRACE_GETREGS => put(mem, &t.compat_regs()),
             PTRACE_SETREGS => {
-                let Ok(b) = mem.read_vec(data, ARM_REGS_SIZE) else {
+                let Ok(b) = mem.read_vec(data, COMPAT_REGS_SIZE) else {
                     return Some(err(Errno::EFAULT));
                 };
-                let w = |i: usize| {
-                    u64::from(u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()))
-                };
-                for (i, r) in t.regs[..13].iter_mut().enumerate() {
-                    *r = w(i);
+                done(t.set_compat_regs(0, &b))
+            }
+            PTRACE_PEEKUSER => {
+                if addr & 3 != 0 {
+                    return Some(err(Errno::EIO));
                 }
-                t.regs[13] = w(13);
-                t.regs[31] = w(13);
-                t.regs[14] = w(14);
-                t.regs[32] = w(15);
-                // `valid_user_regs`: back to user mode, whatever is asked.
-                let cpsr = w(16) as u32;
-                let s = crate::abi::arch::arm::signal::CPSR_SIGRETURN_KEEP;
-                t.regs[33] = u64::from(cpsr & s | crate::abi::arch::arm::signal::CPSR_MODE_USR);
+                let v = if PT_TEXT.contains(&addr) {
+                    // Where the program's code and data are: not kept.
+                    0
+                } else if addr < COMPAT_REGS_SIZE as u64 {
+                    t.compat_reg(addr as usize / 4)
+                } else if addr >= COMPAT_USER_SZ {
+                    return Some(err(Errno::EIO));
+                } else {
+                    0
+                };
+                put(mem, &v.to_le_bytes())
+            }
+            PTRACE_POKEUSER => {
+                if addr & 3 != 0 || addr >= COMPAT_USER_SZ {
+                    return Some(err(Errno::EIO));
+                }
+                if addr >= COMPAT_REGS_SIZE as u64 {
+                    return Some(0);
+                }
+                done(t.set_compat_regs(addr as usize / 4, &(data as u32).to_le_bytes()))
+            }
+            PTRACE_GETVFPREGS => put(mem, &t.vfp()),
+            PTRACE_SETVFPREGS => {
+                let Ok(b) = mem.read_vec(data, VFP_SIZE) else {
+                    return Some(err(Errno::EFAULT));
+                };
+                t.set_vfp(&b);
+                0
+            }
+            PTRACE_GET_THREAD_AREA_ARM => put(mem, &tls.to_le_bytes()),
+            PTRACE_SET_SYSCALL => {
+                // `syscallno`, an `int`.
+                t.a64_nr = i64::from(data as i32) as u64;
                 t.regs_dirty = true;
                 0
             }
-            PTRACE_GETVFPREGS => {
-                let mut fp = t.fp.clone();
-                fp.resize(USER_VFP_SIZE, 0);
-                put(mem, &fp[..USER_VFP_SIZE])
-            }
-            PTRACE_SETVFPREGS => {
-                let Ok(b) = mem.read_vec(data, USER_VFP_SIZE) else {
-                    return Some(err(Errno::EFAULT));
-                };
-                t.fp = b;
-                t.apply_fp = true;
-                0
-            }
-            // `struct pt_regs` through the native-sized requests: not ARM's.
-            PTRACE_GETFPREGS | PTRACE_SETFPREGS | PTRACE_PEEKUSER | PTRACE_POKEUSER
-            | PTRACE_GETREGSET | PTRACE_SETREGSET => err(Errno::EIO),
+            PTRACE_GETFPREGS | PTRACE_SETFPREGS => err(Errno::EIO),
             _ => return None,
         })
     }
@@ -1584,9 +1733,10 @@ impl Kernel {
             Phase::Done => {
                 t.sc_result = Some(t.ret_reg(arch) as i64);
                 t.apply_gprs = t.regs_dirty;
-                // A changed `orig_rax` is the call it returns from: what the
-                // next stops show, and what a restart runs (or -1: none).
-                if t.regs_dirty && arch == Arch::X86_64 {
+                // A changed `orig_rax` (arm64's syscall number) is the call
+                // it returns from: what the next stops show, and what a
+                // restart runs (or -1: none).
+                if t.regs_dirty {
                     t.sc_nr = Some(t.sys_nr(arch));
                 }
             }
@@ -1599,9 +1749,13 @@ impl Kernel {
                 }
             }
         }
-        if stop.phase != Phase::User && t.regs_dirty && arch == Arch::X86_64 {
+        if stop.phase != Phase::User && t.regs_dirty {
             let r = &t.regs;
-            t.ret_regs = Some([r[X86_RIP], r[X86_EFLAGS], r[X86_RCX], r[X86_R11]]);
+            t.ret_regs = Some(match arch {
+                Arch::X86_64 => [r[X86_RIP], r[X86_EFLAGS], r[X86_RCX], r[X86_R11]],
+                // arm64 returns to the `pc` and `pstate` in `pt_regs` too.
+                Arch::Aarch64 => [r[32], r[33], 0, 0],
+            });
         }
         t.regs_dirty = false;
         let mut raise = None;
@@ -1659,7 +1813,11 @@ impl Kernel {
     /// iovec whose length is updated to what was transferred): a 32-bit one
     /// for a `compat` tracer. The regsets are those of the tracee's view
     /// (`task_user_regset_view`): the i386 ones while it runs 32-bit code
-    /// (a `%cs` other than `__USER_CS`), whoever asks.
+    /// (a `%cs` other than `__USER_CS`), whoever asks. On arm64 a 32-bit
+    /// tracer has ARM's (`user_aarch32_view`: `NT_PRSTATUS` as ARM's
+    /// `struct pt_regs`, `NT_ARM_VFP`), whoever it asks about, and so does a
+    /// 64-bit one of an ARM tracee, with its TLS and syscall number too
+    /// (`user_aarch32_ptrace_view`).
     #[allow(clippy::too_many_arguments)]
     fn ptrace_regset(
         &self,
@@ -1682,11 +1840,19 @@ impl Kernel {
         let Ok((base, len)) = iovec else {
             return err(Errno::EFAULT);
         };
-        let t = Self::tracee_state(sh, idx);
+        let info = &mut sh.procs[idx].as_mut().unwrap().info;
+        let fs_base = &mut info.fs_base;
+        let t = info.ptrace.as_mut().unwrap();
         let view32 = arch == Arch::X86_64 && t.regs[X86_CS] != 0x33;
+        let arm = arch == Arch::Aarch64 && (compat || t.aarch32);
         // The regset and the size of its unit, which the length must be a
         // multiple of.
         let (mut buf, unit): (Vec<u8>, usize) = match (note, arch) {
+            (NT_PRSTATUS, _) if arm => (t.compat_regs(), 4),
+            (NT_ARM_VFP, _) if arm => (t.vfp(), 4),
+            (NT_ARM_TLS, _) if arm && !compat => ((*fs_base as u32).to_le_bytes().to_vec(), 4),
+            (NT_ARM_SYSTEM_CALL, _) if compat => return err(Errno::EINVAL),
+            (NT_PRFPREG, _) if arm => return err(Errno::EINVAL),
             (NT_PRSTATUS, Arch::X86_64) if view32 => (t.regs32(), 4),
             (NT_PRSTATUS, Arch::X86_64) => {
                 let regs = t.regs[..27].iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -1722,6 +1888,17 @@ impl Kernel {
                 return err(Errno::EFAULT);
             }
             let r = match (note, arch) {
+                (NT_PRSTATUS, _) if arm => t.set_compat_regs(0, &buf[..n]),
+                (NT_ARM_VFP, _) => {
+                    t.set_vfp(&buf[..n]);
+                    Ok(())
+                }
+                (NT_ARM_TLS, _) => {
+                    let v = u64::from(u32::from_le_bytes(buf[..4].try_into().unwrap()));
+                    *fs_base = v;
+                    t.set_tls = Some(v);
+                    Ok(())
+                }
                 (NT_PRSTATUS, Arch::X86_64) if view32 => t.set_regs32(&buf[..n]),
                 (NT_PRSTATUS, _) => {
                     for (i, c) in buf[..n].as_chunks::<8>().0.iter().enumerate() {
@@ -1795,11 +1972,19 @@ impl Kernel {
                 r[X86_RSP],
                 [r[14], r[13], r[12], r[7], r[9], r[8]],
             ),
+            // `syscall_get_arguments`: the first is `orig_x0`; an ARM
+            // task's are its 32-bit registers.
+            Arch::Aarch64 if t.aarch32 => (
+                AUDIT_ARCH_ARM,
+                r[32],
+                r[13],
+                [t.orig_x0, r[1], r[2], r[3], r[4], r[5]].map(|v| v & 0xffff_ffff),
+            ),
             Arch::Aarch64 => (
                 AUDIT_ARCH_AARCH64,
                 r[32],
                 r[31],
-                [r[0], r[1], r[2], r[3], r[4], r[5]],
+                [t.orig_x0, r[1], r[2], r[3], r[4], r[5]],
             ),
         };
         let mut info = vec![0u8; 88];
@@ -1824,7 +2009,7 @@ impl Kernel {
                 // `syscall_get_error`: an i386 call's error is its `%eax`,
                 // sign-extended.
                 let ret = t.ret_reg(arch);
-                let error = if t.compat {
+                let error = if t.compat || t.aarch32 {
                     i64::from(ret as i32)
                 } else {
                     ret as i64
@@ -1899,16 +2084,22 @@ impl Kernel {
             t.tls = std::array::from_fn(|i| vcpu.tls_desc(i));
             t.apply_tls = false;
         }
+        t.aarch32 = arch == Arch::Aarch64 && vcpu.aarch32();
         t.fp = vcpu.fp_state();
         // A return the tracer redirected at an earlier stop of this call
         // shows as it will happen.
         if phase != Phase::User
             && let Some([rip, flags, rcx, r11]) = t.ret_regs
         {
-            t.regs[X86_RIP] = rip;
-            t.regs[X86_EFLAGS] = flags;
-            t.regs[X86_RCX] = rcx;
-            t.regs[X86_R11] = r11;
+            if arch == Arch::X86_64 {
+                t.regs[X86_RIP] = rip;
+                t.regs[X86_EFLAGS] = flags;
+                t.regs[X86_RCX] = rcx;
+                t.regs[X86_R11] = r11;
+            } else {
+                t.regs[32] = rip;
+                t.regs[33] = flags;
+            }
         }
         t.stop = Some(Stop {
             kind,
@@ -2076,6 +2267,11 @@ impl Kernel {
         let Some(t) = cx.cur.ptrace.as_mut() else {
             return Ok((None, None));
         };
+        // arm64's `orig_x0`: `x0` as the call was made, before a tracer
+        // changes it at a stop in the call (not yet in the vcpu).
+        if arch == Arch::Aarch64 && !t.sc_entered && t.sc_result.is_none() {
+            t.orig_x0 = vcpu.reg(0);
+        }
         if std::mem::take(&mut t.apply_gprs) {
             let regs = t.regs;
             apply_in_syscall(arch, vcpu, &regs);
@@ -2528,6 +2724,8 @@ impl Kernel {
         };
         c.regs = snapshot(self.arch, child_vcpu, Phase::User, child.fs_base);
         c.a64_nr = u64::MAX;
+        c.aarch32 = self.arch == Arch::Aarch64 && child_vcpu.aarch32();
+        c.orig_x0 = t.orig_x0;
         if kind == StopKind::Signal {
             let qs = QueuedSig {
                 code: 0,

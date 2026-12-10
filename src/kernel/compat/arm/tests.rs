@@ -767,3 +767,270 @@ fn per_linux32_needs_a_cpu_that_runs_aarch32() {
         0x0040_0000
     );
 }
+
+// ---- ptrace and restarts of a 32-bit ARM task -----------------------------
+
+const PTRACE_TRACEME: u64 = 0;
+const PTRACE_PEEKUSR: u64 = 3;
+const PTRACE_POKEUSR: u64 = 6;
+const PTRACE_CONT: u64 = 7;
+const PTRACE_GETREGS: u64 = 12;
+const PTRACE_SETREGS: u64 = 13;
+const PTRACE_GETFPREGS: u64 = 14;
+const PTRACE_GET_THREAD_AREA: u64 = 22;
+const PTRACE_SET_SYSCALL: u64 = 23;
+const PTRACE_SYSCALL: u64 = 24;
+const PTRACE_GETVFPREGS: u64 = 27;
+const PTRACE_GETREGSET: u64 = 0x4204;
+const PTRACE_SETREGSET: u64 = 0x4205;
+const NT_PRSTATUS: u64 = 1;
+const NT_PRFPREG: u64 = 2;
+const NT_ARM_VFP: u64 = 0x400;
+const NT_ARM_TLS: u64 = 0x401;
+const NT_ARM_SYSTEM_CALL: u64 = 0x404;
+const SIGSTOP: u64 = 19;
+/// Where a tracer reads registers into.
+const REGS: u64 = DATA + 0x2000;
+
+/// A tracer (pid 1) and its ARM tracee (pid 2), which take turns on the
+/// one CPU: the one not running waits in the process table, as the
+/// scheduler keeps it.
+struct Pair {
+    k: Kernel,
+    mem: GuestMemory,
+    tracer: (ServiceCtx, Arm32),
+    tracee: (ServiceCtx, Arm32),
+}
+
+impl Pair {
+    /// The tracee has done `PTRACE_TRACEME` and stopped with `SIGSTOP`,
+    /// in Thumb state if `thumb`; the tracer runs.
+    fn new(thumb: bool) -> Self {
+        let (k, mem, v, cx) = arm_setup();
+        let mut cx2 = ServiceCtx::for_test();
+        (cx2.cur.pid, cx2.cur.tgid, cx2.cur.ppid, cx2.cur.mm) = (2, 2, 1, 0);
+        let mut v2 = Arm32::new();
+        v2.r[15] = SVC;
+        if thumb {
+            v2.cpsr |= u64::from(s::CPSR_T);
+        }
+        let mut p = Self {
+            k,
+            mem,
+            tracer: (cx, v),
+            tracee: (cx2, v2),
+        };
+        p.park(1);
+        assert_eq!(p.tracee_svc(26, &[PTRACE_TRACEME]), 0);
+        p.tracee_svc(37, &[2, SIGSTOP]);
+        assert_eq!(p.tracee.0.cur.run, RunState::Traced, "stopped for SIGSTOP");
+        p.run_tracer();
+        p
+    }
+
+    /// Task `pid` (1, the tracer, or 2) into the process table.
+    fn park(&mut self, pid: i32) {
+        let cx = if pid == 1 {
+            &mut self.tracer.0
+        } else {
+            &mut self.tracee.0
+        };
+        let info = std::mem::take(&mut cx.cur);
+        let mut sh = self.k.shared.lock().unwrap();
+        sh.procs
+            .push(Some(crate::kernel::Process { vcpu: None, info }));
+    }
+
+    /// Task `pid` out of the process table.
+    fn take(&self, pid: i32) -> crate::kernel::ProcInfo {
+        let mut sh = self.k.shared.lock().unwrap();
+        let slot = sh
+            .procs
+            .iter_mut()
+            .find(|p| p.as_ref().is_some_and(|p| p.info.pid == pid))
+            .unwrap();
+        slot.take().unwrap().info
+    }
+
+    /// The tracee off the CPU, the tracer on.
+    fn run_tracer(&mut self) {
+        self.park(2);
+        self.tracer.0.cur = self.take(1);
+    }
+
+    /// The tracer off the CPU, the tracee on, with what the tracer changed.
+    fn run_tracee(&mut self) {
+        self.park(1);
+        self.tracee.0.cur = self.take(2);
+        let (cx, v) = &mut self.tracee;
+        cx.cur.resume_user(Arch::Aarch64, v);
+    }
+
+    /// The tracee makes call `nr` from the `svc` at [`SVC`].
+    fn tracee_svc(&mut self, nr: u64, args: &[u64]) -> i64 {
+        let (cx, v) = &mut self.tracee;
+        v.r[15] = SVC;
+        svc(&self.k, cx, v, &mut self.mem, nr, args)
+    }
+
+    /// The tracee runs on from where it is: back into the call it's in (a
+    /// stop or a wait inside it), or, out of a stop in signal delivery, on
+    /// with that.
+    fn tracee_on(&mut self) {
+        let (cx, v) = &mut self.tracee;
+        let exit = if cx.cur.signal_resume {
+            Exit::Interrupted
+        } else {
+            Exit::Syscall
+        };
+        self.k.service(cx, exit, v, &mut self.mem);
+    }
+
+    /// `ptrace(req, 2, addr, data)` by the tracer: an ARM one, or with
+    /// `a64` a 64-bit one.
+    fn ptrace(&mut self, req: u64, addr: u64, data: u64, a64: bool) -> i64 {
+        let (cx, v) = &mut self.tracer;
+        v.aarch32 = !a64;
+        // (The mock reads the number from `r7` either way.)
+        let nr = if a64 { 117 } else { 26 };
+        let r = svc(&self.k, cx, v, &mut self.mem, nr, &[req, 2, addr, data]);
+        v.aarch32 = true;
+        r
+    }
+
+    /// The tracee's `struct pt_regs`, by `PTRACE_GETREGS`.
+    fn regs(&mut self) -> [u32; 18] {
+        assert_eq!(self.ptrace(PTRACE_GETREGS, 0, REGS, false), 0);
+        let b = self.mem.read_vec(REGS, 72).unwrap();
+        std::array::from_fn(|i| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()))
+    }
+
+    /// `PTRACE_SETREGS`.
+    fn set_regs(&mut self, r: &[u32; 18]) -> i64 {
+        let b: Vec<u8> = r.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.mem.write(REGS, &b).unwrap();
+        self.ptrace(PTRACE_SETREGS, 0, REGS, false)
+    }
+
+    /// A regset at [`REGS`] through a (32-bit, or `a64` 64-bit) `iovec`
+    /// of `len` bytes: the result and the length it says.
+    fn regset(&mut self, req: u64, note: u64, len: u64, a64: bool) -> (i64, u64) {
+        let iov = DATA + 0x1800;
+        let mut b = Vec::new();
+        if a64 {
+            b.extend_from_slice(&REGS.to_le_bytes());
+            b.extend_from_slice(&len.to_le_bytes());
+        } else {
+            b.extend_from_slice(&(REGS as u32).to_le_bytes());
+            b.extend_from_slice(&(len as u32).to_le_bytes());
+        }
+        self.mem.write(iov, &b).unwrap();
+        let r = self.ptrace(req, note, iov, a64);
+        let n = if a64 {
+            self.mem.read_u64(iov + 8).unwrap()
+        } else {
+            u64::from(self.mem.read_u32(iov + 4).unwrap())
+        };
+        (r, n)
+    }
+}
+
+#[test]
+fn an_arm_tracer_sees_the_tracee_as_an_arm_task() {
+    let mut p = Pair::new(false);
+    assert_eq!(p.ptrace(PTRACE_SYSCALL, 0, 0, false), 0);
+    p.run_tracee();
+    p.tracee_on();
+    // Its registers as it calls `getpid`, which stops at its entry.
+    p.tracee.0.cur.fs_base = 0xb000_2000;
+    {
+        let v = &mut p.tracee.1;
+        for (i, r) in v.r[..13].iter_mut().enumerate() {
+            *r = 0x100 + i as u64;
+        }
+        (v.r[13], v.r[14]) = (SP - 8, 0x1234);
+    }
+    p.tracee_svc(20, &[0x100]);
+    assert_eq!(p.tracee.0.cur.run, RunState::Traced, "getpid's entry stop");
+    p.run_tracer();
+    let r = p.regs();
+    assert_eq!(r[0], 0x100);
+    assert_eq!(r[7], 20, "r7, the call");
+    assert_eq!(u64::from(r[13]), SP - 8, "sp");
+    assert_eq!(r[14], 0x1234, "lr");
+    assert_eq!(u64::from(r[15]), SVC + 4, "pc: after the svc");
+    assert_eq!(r[16], s::CPSR_MODE_USR, "cpsr");
+    assert_eq!(r[17], 0x100, "orig_r0");
+    // PEEKUSR: the same words; past them 0, past `struct user` EIO.
+    assert_eq!(p.ptrace(PTRACE_PEEKUSR, 15 * 4, REGS, false), 0);
+    assert_eq!(u64::from(p.mem.read_u32(REGS).unwrap()), SVC + 4);
+    assert_eq!(p.ptrace(PTRACE_PEEKUSR, 17 * 4, REGS, false), 0);
+    assert_eq!(p.mem.read_u32(REGS).unwrap(), 0x100);
+    assert_eq!(p.ptrace(PTRACE_PEEKUSR, 100, REGS, false), 0);
+    assert_eq!(p.mem.read_u32(REGS).unwrap(), 0);
+    assert_eq!(p.ptrace(PTRACE_PEEKUSR, 296, REGS, false), e(Errno::EIO));
+    assert_eq!(p.ptrace(PTRACE_PEEKUSR, 6, REGS, false), e(Errno::EIO));
+    // The regsets of an ARM tracer: its `pt_regs` and VFP, through a
+    // 32-bit iovec; not arm64's FP one, nor the TLS.
+    assert_eq!(p.regset(PTRACE_GETREGSET, NT_PRSTATUS, 200, false), (0, 72));
+    let b = p.mem.read_vec(REGS, 72).unwrap();
+    assert_eq!(u32::from_le_bytes(b[68..72].try_into().unwrap()), 0x100);
+    let r = p.regset(PTRACE_GETREGSET, NT_PRSTATUS, 6, false).0;
+    assert_eq!(r, e(Errno::EINVAL), "not whole words");
+    assert_eq!(p.regset(PTRACE_GETREGSET, NT_ARM_VFP, 300, false), (0, 260));
+    let r = p.regset(PTRACE_GETREGSET, NT_PRFPREG, 300, false).0;
+    assert_eq!(r, e(Errno::EINVAL));
+    let r = p.regset(PTRACE_GETREGSET, NT_ARM_TLS, 4, false).0;
+    assert_eq!(r, e(Errno::EINVAL));
+    // `PTRACE_GETFPREGS` isn't an ARM tracer's.
+    assert_eq!(p.ptrace(PTRACE_GETFPREGS, 0, REGS, false), e(Errno::EIO));
+    assert_eq!(p.ptrace(PTRACE_GETVFPREGS, 0, REGS, false), 0);
+    // TPIDRURO.
+    assert_eq!(p.ptrace(PTRACE_GET_THREAD_AREA, 0, REGS, false), 0);
+    assert_eq!(p.mem.read_u32(REGS).unwrap(), 0xb000_2000);
+    // A 64-bit tracer: the same `pt_regs` (sized by the tracee), its TLS
+    // and syscall number; not arm64's FP regset, nor PEEKUSR.
+    assert_eq!(p.regset(PTRACE_GETREGSET, NT_PRSTATUS, 1000, true), (0, 72));
+    assert_eq!(p.mem.read_vec(REGS, 72).unwrap(), b);
+    assert_eq!(p.regset(PTRACE_GETREGSET, NT_ARM_TLS, 8, true), (0, 4));
+    assert_eq!(p.mem.read_u32(REGS).unwrap(), 0xb000_2000);
+    let r = p.regset(PTRACE_GETREGSET, NT_ARM_SYSTEM_CALL, 4, true);
+    assert_eq!(r, (0, 4));
+    assert_eq!(p.mem.read_u32(REGS).unwrap(), 20);
+    let r = p.regset(PTRACE_GETREGSET, NT_PRFPREG, 528, true).0;
+    assert_eq!(r, e(Errno::EINVAL));
+    assert_eq!(p.ptrace(PTRACE_PEEKUSR, 0, REGS, true), e(Errno::EIO));
+    // Writes: POKEUSR of r1; of a `cpsr` that isn't a user one (EINVAL,
+    // nothing changes); SETREGS of a new sp; PTRACE_SET_SYSCALL to getppid
+    // (64); a new TLS by NT_ARM_TLS.
+    assert_eq!(p.ptrace(PTRACE_POKEUSR, 4, 0x4242, false), 0);
+    let r = p.ptrace(PTRACE_POKEUSR, 16 * 4, 0x13, false);
+    assert_eq!(r, e(Errno::EINVAL), "svc mode");
+    let r = p.ptrace(PTRACE_POKEUSR, 200, 7, false);
+    assert_eq!(r, 0, "past the registers");
+    assert_eq!(p.ptrace(PTRACE_POKEUSR, 296, 7, false), e(Errno::EIO));
+    let mut r = p.regs();
+    assert_eq!((r[1], r[16]), (0x4242, s::CPSR_MODE_USR));
+    r[13] = (SP - 16) as u32;
+    assert_eq!(p.set_regs(&r), 0);
+    assert_eq!(p.ptrace(PTRACE_SET_SYSCALL, 0, 64, false), 0);
+    p.mem.write(REGS, &0xb000_3000u32.to_le_bytes()).unwrap();
+    assert_eq!(p.regset(PTRACE_SETREGSET, NT_ARM_TLS, 4, true), (0, 4));
+    assert_eq!(p.ptrace(PTRACE_SYSCALL, 0, 0, false), 0);
+    p.run_tracee();
+    p.tracee_on();
+    // getppid ran instead, with the tracer's registers, to its exit stop.
+    assert_eq!(p.tracee.0.cur.run, RunState::Traced, "the exit stop");
+    assert_eq!(p.tracee.1.r[1], 0x4242);
+    assert_eq!(p.tracee.1.r[13], SP - 16);
+    assert_eq!(*p.tracee.1.tls.lock().unwrap(), [0xb000_3000]);
+    assert_eq!(p.tracee.0.cur.fs_base, 0xb000_3000);
+    p.run_tracer();
+    let r = p.regs();
+    assert_eq!(r[0], 1, "getppid's result");
+    assert_eq!(r[17], 0x100, "orig_r0 still the call's");
+    assert_eq!(p.ptrace(PTRACE_CONT, 0, 0, false), 0);
+    p.run_tracee();
+    p.tracee_on();
+    assert_eq!((p.tracee.1.r[0], p.tracee.1.r[15]), (1, SVC + 4));
+}

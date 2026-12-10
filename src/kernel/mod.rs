@@ -3859,7 +3859,7 @@ impl Kernel {
                     vcpu.set_syscall_ret(ret as u64);
                     // A tracer moved where it returns to.
                     if let Some(t) = cx.cur.ptrace.as_mut() {
-                        t.return_to(vcpu);
+                        t.return_to(self.arch, vcpu);
                     }
                 }
                 let delivered = if cx.block && cx.cur.seccomp.killable_wait() {
@@ -7068,6 +7068,8 @@ impl Kernel {
         // below, once its pages are mapped).
         let _ = vcpu.set_aarch32(false);
         vcpu.reset(img.entry, img.stack_pointer);
+        // The thread pointer starts over too (`tls_thread_flush`).
+        cx.cur.fs_base = 0;
         // The debug registers go with the old image (`flush_thread`).
         if cx.cur.debugregs.take().is_some_and(|d| d.armed()) {
             vcpu.set_debug_regs(&[0; 8]);
