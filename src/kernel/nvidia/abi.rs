@@ -183,6 +183,9 @@ pub const EMBEDDED: &[(u32, usize, &[(usize, Len)])] = &[
             (24, Len::Bytes(0, 256)),
         ],
     ),
+    // NV0080_CTRL_CMD_GPU_GET_CLASSLIST: numClasses class ids (null: just
+    // the count).
+    (0x0080_0201, 16, &[(8, Len::Count(0, 4))]),
     // NV0000_CTRL_CMD_GPU_GET_ID_INFO: szName, which the driver ignores.
     (0x0000_0202, 40, &[(16, Len::Unused)]),
     // NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST: numChannels handles and ids.
@@ -355,7 +358,8 @@ pub const CONTROLS: &[u32] = &[
     0x83de_0309, // NV83DE_CTRL_CMD_DEBUG_SET_EXCEPTION_MASK
     0x90e6_0102, // NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK
     // Commands the SDK headers don't describe, which CUDA (0x2080_0145,
-    // 0x2080_0146, 0x2080_8159, 0x2080_8162, 0x2081_0108) and NVML
+    // 0x2080_0146, 0x2080_8159, 0x2080_8162, 0x2081_0108), NVENC/NVDEC
+    // (0x2080_8163, 0x2080_8164, 0x2080_8165, 0x2080_9001, 0x2080_a028) and NVML
     // (0x2080_852e, 0x2080_852f, 0x2080_9009, 0x2080_9064, 0x2080_a612,
     // 0x2080_a618) issue: none is among the commands whose parameters the
     // driver follows pointers in (`embedded_param_copy.c`), so their
@@ -364,6 +368,11 @@ pub const CONTROLS: &[u32] = &[
     0x2080_0146,
     0x2080_8159,
     0x2080_8162,
+    0x2080_8163,
+    0x2080_8164,
+    0x2080_8165,
+    0x2080_9001,
+    0x2080_a028,
     0x2080_852e,
     0x2080_852f,
     0x2080_9009,
@@ -415,6 +424,8 @@ pub const CLASSES: &[(u32, usize)] = &[
     (0x9096, 0),   // GF100_ZBC_CLEAR
     (0x9072, 12),  // GF100_DISP_SW (NV9072_ALLOCATION_PARAMETERS)
     (0x0073, 0),   // NV04_DISPLAY_COMMON (what NVML asks of displays)
+    (0x0002, 32),  // NV01_CONTEXT_DMA (NV_CONTEXT_DMA_ALLOCATION_PARAMS: handles, offsets)
+    (0xa0bc, 20),  // NVENC_SW_SESSION (NVA0BC_ALLOC_PARAMETERS: sizes, a handle)
     (0x83de, 12),  // GT200_DEBUGGER (NV83DE_ALLOC_PARAMETERS: handles)
     (0xc640, 8),   // AMPERE_SMC_MONITOR_SESSION (capDescriptor: a descriptor)
     (0x00da, 16),  // NV_SEMAPHORE_SURFACE
