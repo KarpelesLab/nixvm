@@ -355,6 +355,58 @@ pub struct FrameAllocator {
     pub due: Arc<AtomicU64>,
     /// The page cache, as far as memory cgroups see it (see [`FileCache`]).
     cache: FileCache,
+    /// The frames of files no mapping holds any more, kept to be used again
+    /// (see [`Kept`]).
+    kept: Kept,
+}
+
+/// Which file a [`FrameAllocator::keep`] keeps the frames of: where it was
+/// found (its mount point, its device and inode there), its size, and the
+/// [`FrameAllocator::keep_epoch`] it was found in. A file whose pages are kept
+/// never changes (its pages come from a [`PageSource`](crate::fs::PageSource)),
+/// so a file found under the same name later has the same bytes — as long as
+/// no filesystem was unmounted in between ([`FrameAllocator::forget_kept`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct KeepKey {
+    pub point: Arc<str>,
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub epoch: u64,
+}
+
+/// The pages of files nothing maps any more, which never change (a package's
+/// programs, libraries and loader cache), kept after their last mapping goes
+/// so the next process to map or exec the same file doesn't read and unpack
+/// them again: a shell script runs busybox once per command, and every
+/// `dlopen` maps the loader cache anew.
+///
+/// The frames stay charged to the memory cgroups that read them in (they're
+/// page cache, as on Linux), and are what reclaim gives up first: for a
+/// memory cgroup's limits ([`FrameAllocator::reclaim`]) or a pool running
+/// short ([`FrameAllocator::make_room`]). Least recently kept files go first,
+/// and no more than [`Kept::cap`] pages are kept in all.
+#[derive(Debug, Default)]
+struct Kept {
+    /// File → when it was kept and its pages (page index → frame, holding
+    /// one reference each).
+    files: HashMap<KeepKey, (u64, BTreeMap<u64, u64>)>,
+    /// When kept → file, oldest first.
+    lru: BTreeMap<u64, KeepKey>,
+    clock: u64,
+    /// Pages kept in all.
+    pages: u64,
+    /// The most pages kept at once.
+    cap: u64,
+    /// Bumped by [`FrameAllocator::forget_kept`]: keys of an older one are
+    /// stale.
+    epoch: u64,
+}
+
+/// The most of the pool [`Kept`] may hold: an eighth of it, and no more than
+/// 128 MiB.
+fn keep_cap(nframes: u64) -> u64 {
+    (nframes / 8).min((128 << 20) / FRAME)
 }
 
 /// The file pages the guest has read or written on its disks, as Linux's page
@@ -389,6 +441,10 @@ pub type FileId = (u64, u64);
 const DEF_PRIORITY: u32 = 12;
 /// Linux's `SWAP_CLUSTER_MAX`: the batch reclaim works in.
 const RECLAIM_BATCH: u64 = 32;
+/// Frames the pool keeps free beyond what's asked for before it gives up
+/// kept file pages, so fault-around ([`FrameAllocator::has_spare`]) isn't
+/// starved by them.
+const KEEP_SLACK: u64 = 512;
 
 /// Pages Linux charges a memory cgroup at a time (`MEMCG_CHARGE_BATCH`): the
 /// unit a `memory.high` penalty is reckoned in.
@@ -472,6 +528,10 @@ impl FrameAllocator {
             exhausted: false,
             due: Arc::new(AtomicU64::new(0)),
             cache: FileCache::default(),
+            kept: Kept {
+                cap: keep_cap(nframes as u64),
+                ..Kept::default()
+            },
         }
     }
 
@@ -601,6 +661,10 @@ impl FrameAllocator {
     /// memory cgroup (respecting their protections).
     fn make_room(&mut self, n: u64) {
         let room = (self.free_list.len() as u64).saturating_sub(self.reserve as u64);
+        if self.kept.pages > 0 && self.cache.pages + n + KEEP_SLACK > room {
+            self.drop_kept(|_| true, self.cache.pages + n + KEEP_SLACK - room);
+        }
+        let room = (self.free_list.len() as u64).saturating_sub(self.reserve as u64);
         if self.cache.pages + n > room {
             self.reclaim(0, (self.cache.pages + n - room).max(RECLAIM_BATCH));
         }
@@ -726,8 +790,20 @@ impl FrameAllocator {
     /// how many pages went.
     pub fn reclaim(&mut self, root: u16, target: u64) -> u64 {
         let order = self.subtree_of(root);
-        let prot = self.protection(root, &order);
+        // Kept files go first: nothing maps them. (Protections don't cover
+        // them: they're there on speculation, beyond what Linux would hold.)
         let mut reclaimed = 0;
+        if self.kept.pages > 0 {
+            let mut inside = vec![false; self.memcgs.len()];
+            for &m in &order {
+                inside[m as usize] = true;
+            }
+            reclaimed = self.drop_kept(|owner| inside[owner as usize], target);
+            if reclaimed >= target {
+                return reclaimed;
+            }
+        }
+        let prot = self.protection(root, &order);
         for low_reclaim in [false, true] {
             let mut skipped = false;
             for priority in (0..=DEF_PRIORITY).rev() {
@@ -775,6 +851,115 @@ impl FrameAllocator {
             }
         }
         reclaimed
+    }
+
+    /// Keep the frames `pages` (page index → frame, one reference each, given
+    /// up by the caller) of file `key`, which nothing maps any more, for
+    /// [`Self::adopt`] to hand to the next mapper of the same file — the
+    /// least recently kept files going to stay within the cap.
+    pub fn keep(&mut self, key: KeepKey, mut pages: BTreeMap<u64, u64>) {
+        if self.kept.cap == 0 || pages.is_empty() || key.epoch != self.kept.epoch {
+            for f in pages.into_values() {
+                self.decref(f);
+            }
+            return;
+        }
+        if let Some(old) = self.take_kept(&key) {
+            for (idx, f) in old {
+                if let std::collections::btree_map::Entry::Vacant(e) = pages.entry(idx) {
+                    e.insert(f);
+                } else {
+                    self.decref(f);
+                }
+            }
+        }
+        self.kept.clock += 1;
+        let now = self.kept.clock;
+        self.kept.pages += pages.len() as u64;
+        self.kept.lru.insert(now, key.clone());
+        self.kept.files.insert(key, (now, pages));
+        if self.kept.pages > self.kept.cap {
+            self.drop_kept(|_| true, self.kept.pages - self.kept.cap);
+        }
+    }
+
+    /// The frames kept of file `key`, if there are (each holding the
+    /// reference the caller now owns).
+    pub fn adopt(&mut self, key: &KeepKey) -> Option<BTreeMap<u64, u64>> {
+        self.take_kept(key)
+    }
+
+    fn take_kept(&mut self, key: &KeepKey) -> Option<BTreeMap<u64, u64>> {
+        let (when, pages) = self.kept.files.remove(key)?;
+        self.kept.lru.remove(&when);
+        self.kept.pages -= pages.len() as u64;
+        Some(pages)
+    }
+
+    /// Give up kept frames, least recently kept file first, until `target`
+    /// of those charged to a memory cgroup `mine` says yes to are freed (or
+    /// no such file is left): a file with a frame of such a cgroup goes
+    /// whole. How many were freed.
+    fn drop_kept(&mut self, mine: impl Fn(u16) -> bool, target: u64) -> u64 {
+        let mut freed = 0;
+        let mut at = 0;
+        while freed < target {
+            let Some((&when, key)) = self.kept.lru.range(at..).next() else {
+                break;
+            };
+            at = when + 1;
+            let ours = self.kept.files[key]
+                .1
+                .values()
+                .any(|&f| self.frame_of(f).is_some_and(|i| mine(self.owner[i])));
+            if !ours {
+                continue;
+            }
+            let key = key.clone();
+            for f in self
+                .take_kept(&key)
+                .into_iter()
+                .flat_map(BTreeMap::into_values)
+            {
+                let Some(i) = self.frame_of(f) else { continue };
+                let (last, owner) = (self.refcount[i] == 1, self.owner[i]);
+                self.decref(f);
+                if last && mine(owner) {
+                    freed += 1;
+                }
+            }
+        }
+        freed
+    }
+
+    /// What a [`KeepKey`] made now is in.
+    #[must_use]
+    pub fn keep_epoch(&self) -> u64 {
+        self.kept.epoch
+    }
+
+    /// A filesystem went (an unmount): the files found so far may not be the
+    /// ones found under the same names from now on, so give up every kept
+    /// page, and refuse to keep those of files found before.
+    pub fn forget_kept(&mut self) {
+        self.kept.epoch += 1;
+        if self.kept.pages > 0 {
+            self.drop_kept(|_| true, u64::MAX);
+        }
+    }
+
+    /// Pages of files nothing maps that are kept to be used again.
+    #[must_use]
+    pub fn kept_pages(&self) -> u64 {
+        self.kept.pages
+    }
+
+    /// Keep no more than `pages` pages of unmapped files (0: none).
+    pub fn set_keep_cap(&mut self, pages: u64) {
+        self.kept.cap = pages;
+        if self.kept.pages > pages {
+            self.drop_kept(|_| true, self.kept.pages - pages);
+        }
     }
 
     /// Memory cgroup `root` and those below it, parents first.
@@ -1464,5 +1649,97 @@ mod tests {
         b.set_format(PtFormat::X86_64);
         assert_eq!(b.base(), 0, "x86-64 tables address the pool from 0");
         assert!(!IPA_WINDOWS.lock().unwrap().contains_key(&bb));
+    }
+
+    fn key(ino: u64, epoch: u64) -> KeepKey {
+        KeepKey {
+            point: Arc::from("/pkg"),
+            dev: 9,
+            ino,
+            size: 1 << 20,
+            epoch,
+        }
+    }
+
+    /// `n` frames as a file's pages 0..n, each holding its one reference.
+    fn file_pages(fa: &mut FrameAllocator, phys: &PhysMem, n: u64) -> BTreeMap<u64, u64> {
+        (0..n).map(|i| (i, fa.alloc(phys).unwrap())).collect()
+    }
+
+    #[test]
+    fn kept_file_pages_are_adopted_and_bounded() {
+        let (phys, mut fa) = pool(2048);
+        fa.set_keep_cap(6);
+        let before = fa.free_count();
+        let a = file_pages(&mut fa, &phys, 4);
+        let a_frames: Vec<u64> = a.values().copied().collect();
+        fa.keep(key(1, 0), a);
+        assert_eq!(fa.kept_pages(), 4);
+        assert_eq!(fa.free_count(), before - 4, "kept frames stay allocated");
+        let got = fa.adopt(&key(1, 0)).unwrap();
+        assert_eq!(got.values().copied().collect::<Vec<_>>(), a_frames);
+        assert_eq!(fa.kept_pages(), 0);
+        assert!(fa.adopt(&key(1, 0)).is_none(), "adopted once");
+        fa.keep(key(1, 0), got);
+        // Another file pushes past the cap: the older one goes.
+        let b = file_pages(&mut fa, &phys, 3);
+        fa.keep(key(2, 0), b);
+        assert_eq!(fa.kept_pages(), 3);
+        assert!(fa.adopt(&key(1, 0)).is_none(), "evicted");
+        assert_eq!(fa.free_count(), before - 3);
+        // A different size, device or generation is another file.
+        assert!(
+            fa.adopt(&KeepKey {
+                size: 1,
+                ..key(2, 0)
+            })
+            .is_none()
+        );
+        fa.forget_kept();
+        assert_eq!(fa.kept_pages(), 0);
+        assert_eq!(fa.free_count(), before, "all frames back");
+        let c = file_pages(&mut fa, &phys, 2);
+        fa.keep(key(3, 0), c);
+        assert_eq!(fa.kept_pages(), 0, "a stale generation isn't kept");
+        assert_eq!(fa.free_count(), before);
+    }
+
+    #[test]
+    fn kept_file_pages_give_way_to_memory_limits_and_a_full_pool() {
+        let (phys, mut fa) = pool(1024);
+        let a = fa.memcg_new(0).unwrap();
+        fa.memcg_set_limits(a, 100, u64::MAX);
+        fa.charge_to = a;
+        let pages = file_pages(&mut fa, &phys, 60);
+        fa.keep(key(1, 0), pages);
+        assert_eq!(fa.memcg(a).unwrap().frames, 60, "kept pages stay charged");
+        // Anonymous memory up to memory.max takes the kept pages' place
+        // rather than failing.
+        let anon: Vec<u64> = (0..100).map(|_| fa.alloc(&phys).unwrap()).collect();
+        assert_eq!(fa.kept_pages(), 0);
+        assert_eq!(fa.memcg(a).unwrap().frames, 100);
+        assert_eq!(fa.take_memcg_oom(), None);
+        for f in anon {
+            fa.free(f);
+        }
+        // The pool filling up gives them up too.
+        fa.charge_to = 0;
+        let pages = file_pages(&mut fa, &phys, 100);
+        fa.keep(key(2, 0), pages);
+        let mut anon = Vec::new();
+        while let Some(f) = fa.alloc(&phys) {
+            anon.push(f);
+        }
+        assert_eq!(fa.kept_pages(), 0);
+        assert!(anon.len() > 1000 - KEEP_SLACK as usize - 100);
+        for f in anon {
+            fa.free(f);
+        }
+        // memory.reclaim takes them.
+        fa.charge_to = a;
+        let pages = file_pages(&mut fa, &phys, 10);
+        fa.keep(key(3, 0), pages);
+        assert_eq!(fa.reclaim_pages(a, 10), 10);
+        assert_eq!(fa.memcg(a).unwrap().frames, 0);
     }
 }
