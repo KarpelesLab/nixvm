@@ -588,7 +588,10 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
         eprintln!("nixvm {tool}: reading a URL input failed: {why}");
     }
     if std::env::var_os("NIXVM_FETCH_STATS").is_some() && !plan.urls.is_empty() {
-        eprintln!("nixvm {tool}: {} bytes fetched", outcome.fetched);
+        eprintln!(
+            "nixvm {tool}: {} bytes fetched in {} requests",
+            outcome.fetched, outcome.fetch_requests
+        );
     }
     if !outcome.success() {
         return ExitCode::from(u8::try_from(outcome.exit_code & 0xff).unwrap_or(1).max(1));

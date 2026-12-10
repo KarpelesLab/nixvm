@@ -142,6 +142,8 @@ pub struct Outcome {
     pub ignored: Vec<(String, &'static str)>,
     /// The body bytes the URL inputs fetched ([`Job::input_url`]).
     pub fetched: u64,
+    /// The HTTP requests made for them (each redirect hop counts).
+    pub fetch_requests: u64,
     /// Why the last read of a URL input that failed did, if one did (the
     /// tool only saw an I/O error).
     pub fetch_error: Option<String>,
@@ -469,6 +471,7 @@ impl Job {
             files: Vec::new(),
             ignored: Vec::new(),
             fetched: client.fetched(),
+            fetch_requests: client.requests(),
             fetch_error: client.last_error(),
         };
         if outcome.success() && !outputs.is_empty() {
