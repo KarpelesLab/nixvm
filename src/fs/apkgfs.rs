@@ -19,8 +19,12 @@
 //! signed hash table, and cached on disk) are all apkg's; this module maps
 //! them onto [`MountFs`]. It is read-only. Lookups are memoized for the life
 //! of the mount: within one run a name keeps resolving to the same package.
+//! So are what a package holds (attributes, link targets) and what it
+//! doesn't: a name under a missing directory or a file, or missing from a
+//! directory it already listed, is not looked up in the package (the loader
+//! probes many directories for each library). Nothing outlives the mount.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::sync::Arc;
@@ -48,13 +52,55 @@ const EINVAL: i32 = 22;
 /// Memoized entries kept before the caches are dropped and rebuilt.
 const CACHE_MAX: usize = 1 << 16;
 
+/// Misses in one directory after which it is listed, so that the next
+/// misses there are answered from its names (see [`Known::absent`]). The
+/// loader probes each `RUNPATH` directory for every library it needs, and a
+/// lookup in a package's directory costs tens of microseconds (more in a
+/// large one); a listing costs about two.
+const LIST_AFTER: u32 = 2;
+
 /// `/pkg/main` backed by an apkg database.
 pub struct ApkgFs {
     src: Box<dyn Source>,
     /// Top-level name → what it resolved to (`None`: no such package).
     top: HashMap<String, Option<Top>>,
-    /// `(package, path)` → its attributes (`None`: no such file).
-    attrs: HashMap<(String, String), Option<Attrs>>,
+    /// What is known of each package (by full name) so far.
+    known: HashMap<String, Known>,
+    /// Entries memoized in [`ApkgFs::known`], all packages together.
+    entries: usize,
+}
+
+/// What one package's tree was found to hold, memoized. Paths are relative
+/// to the package root, without a leading `/` (`""`: the root itself).
+#[derive(Debug, Default)]
+struct Known {
+    /// Path → its attributes (`None`: no such file).
+    attrs: HashMap<String, Option<Attrs>>,
+    /// Symlink → its target, or the errno reading it gave.
+    links: HashMap<String, Result<String, i32>>,
+    /// Directory → the names it holds, once listed.
+    names: HashMap<String, HashSet<String>>,
+    /// Directory → lookups of names it doesn't hold, until it is listed.
+    misses: HashMap<String, u32>,
+}
+
+impl Known {
+    /// Whether `path` is known not to exist without asking the package: a
+    /// directory above it doesn't exist or is a regular file, or its
+    /// directory was listed without it.
+    fn absent(&self, path: &str) -> bool {
+        let mut parent = path;
+        while let Some((p, _)) = parent.rsplit_once('/') {
+            parent = p;
+            if let Some(a) = self.attrs.get(parent)
+                && a.as_ref().is_none_or(|a| a.kind == NodeKind::File)
+            {
+                return true;
+            }
+        }
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        !path.is_empty() && self.names.get(dir).is_some_and(|n| !n.contains(name))
+    }
 }
 
 impl fmt::Debug for ApkgFs {
@@ -77,7 +123,8 @@ impl ApkgFs {
         Self {
             src,
             top: HashMap::new(),
-            attrs: HashMap::new(),
+            known: HashMap::new(),
+            entries: 0,
         }
     }
 
@@ -112,40 +159,125 @@ impl ApkgFs {
         }
     }
 
-    /// Attributes of `path` (absolute, `/` the package root) in `pkg`,
+    /// What is known of package `pkg`, about to get `n` more entries: when
+    /// that would make too many, everything known is dropped first.
+    fn known(&mut self, pkg: &str, n: usize) -> &mut Known {
+        if n > 0 {
+            if self.entries + n > CACHE_MAX {
+                self.known.clear();
+                self.entries = 0;
+            }
+            self.entries += n;
+        }
+        if !self.known.contains_key(pkg) {
+            self.known.insert(pkg.to_string(), Known::default());
+        }
+        self.known.get_mut(pkg).expect("just inserted")
+    }
+
+    /// Attributes of `path` (relative to the package root) in `pkg`,
     /// memoized.
     fn tree_stat(&mut self, pkg: &Arc<dyn Tree>, path: &str) -> io::Result<Attrs> {
-        let key = (pkg.name().to_string(), path.to_string());
-        if let Some(a) = self.attrs.get(&key) {
+        let known = self.known(pkg.name(), 0);
+        if let Some(a) = known.attrs.get(path) {
             return a.clone().ok_or_else(|| errno(ENOENT));
         }
-        let r = PKG_STAT.time(|| pkg.stat(path));
+        if known.absent(path) {
+            self.known(pkg.name(), 1)
+                .attrs
+                .insert(path.to_string(), None);
+            return Err(errno(ENOENT));
+        }
+        let r = PKG_STAT.time(|| pkg.stat(&abs(path)));
+        match &r {
+            Ok(a) => {
+                let a = a.clone();
+                self.known(pkg.name(), 1)
+                    .attrs
+                    .insert(path.to_string(), Some(a));
+            }
+            Err(e) if e.raw_os_error() == Some(ENOENT) => {
+                self.known(pkg.name(), 1)
+                    .attrs
+                    .insert(path.to_string(), None);
+                self.missed(pkg, path.rsplit_once('/').map_or("", |(dir, _)| dir));
+            }
+            Err(_) => {}
+        }
+        r
+    }
+
+    /// A name directory `dir` of `pkg` doesn't hold was looked up: list
+    /// `dir` at the [`LIST_AFTER`]th, if it is a directory.
+    fn missed(&mut self, pkg: &Arc<dyn Tree>, dir: &str) {
+        let known = self.known(pkg.name(), 0);
+        if known.names.contains_key(dir) {
+            return;
+        }
+        let misses = match known.misses.get_mut(dir) {
+            Some(n) => n,
+            None => known.misses.entry(dir.to_string()).or_insert(0),
+        };
+        *misses += 1;
+        if *misses < LIST_AFTER
+            || !matches!(known.attrs.get(dir), Some(Some(a)) if a.kind == NodeKind::Dir)
+        {
+            return;
+        }
+        if let Ok(list) = PKG_OTHER.time(|| pkg.read_dir(&abs(dir))) {
+            self.remember_names(pkg.name(), dir, &list);
+        }
+    }
+
+    /// Remember that directory `dir` of package `pkg` holds `list`.
+    fn remember_names(&mut self, pkg: &str, dir: &str, list: &[DirEntry]) {
+        // A name that isn't UTF-8 is listed altered: it wouldn't be found.
+        if list
+            .iter()
+            .any(|e| e.name.contains(char::REPLACEMENT_CHARACTER))
+        {
+            return;
+        }
+        let known = self.known(pkg, list.len() + 1);
+        known.misses.remove(dir);
+        let names = list.iter().map(|e| e.name.clone()).collect();
+        known.names.insert(dir.to_string(), names);
+    }
+
+    /// Target of symlink `path` (relative to the package root) in `pkg`,
+    /// memoized.
+    fn tree_readlink(&mut self, pkg: &Arc<dyn Tree>, path: &str) -> io::Result<String> {
+        if let Some(r) = self.known(pkg.name(), 0).links.get(path) {
+            return r.clone().map_err(errno);
+        }
+        let r = PKG_OTHER.time(|| pkg.read_link(&abs(path)));
         let keep = match &r {
-            Ok(a) => Some(Some(a.clone())),
-            Err(e) if e.raw_os_error() == Some(ENOENT) => Some(None),
-            Err(_) => None,
+            Ok(t) => Some(Ok(t.clone())),
+            Err(e) => match e.raw_os_error() {
+                Some(n @ (ENOENT | EINVAL)) => Some(Err(n)),
+                _ => None,
+            },
         };
         if let Some(v) = keep {
-            if self.attrs.len() >= CACHE_MAX {
-                self.attrs.clear();
-            }
-            self.attrs.insert(key, v);
+            self.known(pkg.name(), 1).links.insert(path.to_string(), v);
         }
         r
     }
 }
 
-/// `rel` split into its top-level name and the path inside the package
-/// (`/` for the package root).
-fn split(rel: &str) -> (&str, String) {
+/// `rel` split into its top-level name and the path inside the package,
+/// relative to its root (`""` for the root itself).
+fn split(rel: &str) -> (&str, &str) {
     let rel = rel.trim_start_matches('/');
     match rel.split_once('/') {
-        Some((name, rest)) => {
-            let rest = rest.trim_matches('/');
-            (name, format!("/{rest}"))
-        }
-        None => (rel, "/".to_string()),
+        Some((name, rest)) => (name, rest.trim_matches('/')),
+        None => (rel, ""),
     }
+}
+
+/// `path` (relative to a package root) as the package's absolute path.
+fn abs(path: &str) -> String {
+    format!("/{path}")
 }
 
 fn errno(n: i32) -> io::Error {
@@ -179,9 +311,8 @@ impl MountFs for ApkgFs {
         if name.is_empty() {
             return Some(dir_attrs(ROOT_INO));
         }
-        let top = self.top(name).ok()?;
-        match (&top, path.as_str()) {
-            (Top::Ldso(data), "/") => Some(Attrs {
+        match (self.top(name).ok()?, path) {
+            (Top::Ldso(data), "") => Some(Attrs {
                 kind: NodeKind::File,
                 size: data.len() as u64,
                 mode: 0o100_444,
@@ -190,18 +321,15 @@ impl MountFs for ApkgFs {
                 ..dir_attrs(0)
             }),
             (Top::Ldso(_), _) => None,
-            (Top::Link(t, ino), "/") => Some(Attrs {
+            (Top::Link(t, ino), "") => Some(Attrs {
                 kind: NodeKind::Symlink,
                 size: t.name().len() as u64,
                 mode: 0o120_777,
-                inode: *ino,
+                inode: ino,
                 nlink: 1,
                 ..dir_attrs(0)
             }),
-            (Top::Root(t) | Top::Link(t, _), path) => {
-                let t = Arc::clone(t);
-                self.tree_stat(&t, path).ok()
-            }
+            (Top::Root(t) | Top::Link(t, _), path) => self.tree_stat(&t, path).ok(),
         }
     }
 
@@ -210,14 +338,14 @@ impl MountFs for ApkgFs {
         if name.is_empty() {
             return Err(errno(21)); // EISDIR
         }
-        if let (Top::Ldso(data), "/") = (self.top(name)?, path.as_str()) {
+        if let (Top::Ldso(data), "") = (self.top(name)?, path) {
             let start = usize::try_from(off).unwrap_or(usize::MAX).min(data.len());
             let n = buf.len().min(data.len() - start);
             buf[..n].copy_from_slice(&data[start..start + n]);
             return Ok(n);
         }
         let pkg = self.package(name)?;
-        PKG_READ.time(|| pkg.read_at(&path, off, buf))
+        PKG_READ.time(|| pkg.read_at(&abs(path), off, buf))
     }
 
     fn readdir(&mut self, rel: &str) -> io::Result<Vec<DirEntry>> {
@@ -226,7 +354,10 @@ impl MountFs for ApkgFs {
             return Err(errno(EPERM));
         }
         let pkg = self.package(name)?;
-        PKG_OTHER.time(|| pkg.read_dir(&path))
+        let list = PKG_OTHER.time(|| pkg.read_dir(&abs(path)))?;
+        // What the guest lists, it then often looks names up in.
+        self.remember_names(pkg.name(), path, &list);
+        Ok(list)
     }
 
     fn readlink(&mut self, rel: &str) -> io::Result<String> {
@@ -234,10 +365,10 @@ impl MountFs for ApkgFs {
         if name.is_empty() {
             return Err(errno(EINVAL));
         }
-        match (self.top(name)?, path.as_str()) {
-            (Top::Link(t, _), "/") => Ok(t.name().to_string()),
-            (Top::Root(_) | Top::Ldso(_), "/") => Err(errno(EINVAL)),
-            (Top::Root(t) | Top::Link(t, _), path) => PKG_OTHER.time(|| t.read_link(path)),
+        match (self.top(name)?, path) {
+            (Top::Link(t, _), "") => Ok(t.name().to_string()),
+            (Top::Root(_) | Top::Ldso(_), "") => Err(errno(EINVAL)),
+            (Top::Root(t) | Top::Link(t, _), path) => self.tree_readlink(&t, path),
             (Top::Ldso(_), _) => Err(errno(ENOENT)),
         }
     }
@@ -247,14 +378,14 @@ impl MountFs for ApkgFs {
         if name.is_empty() {
             return None;
         }
-        match (self.top(name).ok()?, path.as_str()) {
-            (Top::Ldso(data), "/") => Some(Arc::new(Bytes(data))),
-            (Top::Root(t) | Top::Link(t, _), path) if path != "/" => {
+        match (self.top(name).ok()?, path) {
+            (Top::Ldso(data), "") => Some(Arc::new(Bytes(data))),
+            (Top::Root(t) | Top::Link(t, _), path) if !path.is_empty() => {
                 let a = self.tree_stat(&t, path).ok()?;
                 if a.kind != NodeKind::File {
                     return None;
                 }
-                let file = t.page_source(path)?;
+                let file = t.page_source(&abs(path))?;
                 let ahead =
                     prefetch::enabled().then(|| prefetch::Prefetch::new(Arc::clone(&file), a.size));
                 Some(Arc::new(Mapped { file, ahead }))
@@ -497,6 +628,10 @@ mod tests {
         files: Vec<(&'static str, &'static str)>,
         /// How many times a file was looked at (to check the memoizing).
         stats: Mutex<usize>,
+        /// How many times a link was read.
+        links: Mutex<usize>,
+        /// How many times a directory was listed.
+        lists: Mutex<usize>,
     }
 
     impl FakePkg {
@@ -510,14 +645,8 @@ mod tests {
                 .find(|(_, (p, _))| p.trim_end_matches('/') == path)
                 .map(|(i, (p, c))| (i + 1, *p, *c))
         }
-    }
 
-    impl Tree for FakePkg {
-        fn name(&self) -> &str {
-            &self.name
-        }
-        fn stat(&self, path: &str) -> io::Result<Attrs> {
-            *self.stats.lock().unwrap() += 1;
+        fn attrs(&self, path: &str) -> io::Result<Attrs> {
             let (i, p, c) = self.find(path).ok_or_else(|| errno(ENOENT))?;
             let (kind, mode) = if p.ends_with('/') {
                 (NodeKind::Dir, 0o040_755)
@@ -534,8 +663,19 @@ mod tests {
                 ..dir_attrs(0)
             })
         }
+    }
+
+    impl Tree for FakePkg {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn stat(&self, path: &str) -> io::Result<Attrs> {
+            *self.stats.lock().unwrap() += 1;
+            self.attrs(path)
+        }
         fn read_dir(&self, path: &str) -> io::Result<Vec<DirEntry>> {
-            let a = self.stat(path)?;
+            *self.lists.lock().unwrap() += 1;
+            let a = self.attrs(path)?;
             if a.kind != NodeKind::Dir {
                 return Err(errno(20));
             }
@@ -550,7 +690,7 @@ mod tests {
                 .filter_map(|(p, _)| {
                     let rest = p.strip_prefix(&prefix)?.trim_end_matches('/');
                     (!rest.is_empty() && !rest.contains('/')).then(|| {
-                        let a = self.stat(p.trim_end_matches('/')).unwrap();
+                        let a = self.attrs(p.trim_end_matches('/')).unwrap();
                         DirEntry {
                             name: rest.to_string(),
                             kind: a.kind,
@@ -561,6 +701,7 @@ mod tests {
                 .collect())
         }
         fn read_link(&self, path: &str) -> io::Result<String> {
+            *self.links.lock().unwrap() += 1;
             let (_, _, c) = self.find(path).ok_or_else(|| errno(ENOENT))?;
             c.strip_prefix("->")
                 .map(str::to_string)
@@ -629,12 +770,16 @@ mod tests {
                 ("/pkgconfig/zlib.pc", "Version: 1.3.1\n"),
             ],
             stats: Mutex::new(0),
+            links: Mutex::new(0),
+            lists: Mutex::new(0),
         });
         let old = Arc::new(FakePkg {
             name: "sys-libs.zlib.libs.1.2.13.linux.amd64".into(),
             base: 2000,
             files: vec![("/lib/", ""), ("/lib/libz.so.1.2.13", "\x7fELF old")],
             stats: Mutex::new(0),
+            links: Mutex::new(0),
+            lists: Mutex::new(0),
         });
         let db = FakeDb {
             pkgs: vec![Arc::clone(&new), old],
@@ -651,11 +796,13 @@ mod tests {
 
     #[test]
     fn split_names_the_package_and_the_path_inside() {
-        assert_eq!(split(""), ("", "/".to_string()));
-        assert_eq!(split("a.b"), ("a.b", "/".to_string()));
-        assert_eq!(split("a.b/"), ("a.b", "/".to_string()));
-        assert_eq!(split("a.b/bin/sh"), ("a.b", "/bin/sh".to_string()));
-        assert_eq!(split("/a.b/bin/"), ("a.b", "/bin".to_string()));
+        assert_eq!(split(""), ("", ""));
+        assert_eq!(split("a.b"), ("a.b", ""));
+        assert_eq!(split("a.b/"), ("a.b", ""));
+        assert_eq!(split("a.b/bin/sh"), ("a.b", "bin/sh"));
+        assert_eq!(split("/a.b/bin/"), ("a.b", "bin"));
+        assert_eq!(abs(""), "/");
+        assert_eq!(abs("bin/sh"), "/bin/sh");
     }
 
     #[test]
@@ -784,6 +931,115 @@ mod tests {
         }
         assert_eq!(*pkg.stats.lock().unwrap(), 2);
         assert_eq!(fs.top.len(), 1);
+    }
+
+    #[test]
+    fn links_are_memoized() {
+        let (mut fs, pkg) = fake();
+        for _ in 0..5 {
+            assert_eq!(
+                fs.readlink("sys-libs.zlib.libs/lib/libz.so.1").unwrap(),
+                "libz.so.1.3.1"
+            );
+            assert_eq!(
+                fs.readlink("sys-libs.zlib.libs/lib/libz.so.1.3.1")
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(EINVAL)
+            );
+            assert_eq!(
+                fs.readlink("sys-libs.zlib.libs/lib/nope")
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(ENOENT)
+            );
+        }
+        assert_eq!(*pkg.links.lock().unwrap(), 3);
+        // The same package by its full name: what is known is shared.
+        assert_eq!(
+            fs.readlink("sys-libs.zlib.libs.1.3.1.linux.amd64/lib/libz.so.1")
+                .unwrap(),
+            "libz.so.1.3.1"
+        );
+        assert_eq!(*pkg.links.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn nothing_is_looked_up_below_a_miss_or_a_file() {
+        let (mut fs, pkg) = fake();
+        assert!(fs.stat("sys-libs.zlib.libs/hwcaps").is_none());
+        assert!(fs.stat("sys-libs.zlib.libs/lib/libz.so.1.3.1").is_some());
+        assert_eq!(*pkg.stats.lock().unwrap(), 2);
+        for p in [
+            "sys-libs.zlib.libs/hwcaps/v3",
+            "sys-libs.zlib.libs/hwcaps/v3/libz.so.1",
+            "sys-libs.zlib.libs/lib/libz.so.1.3.1/x",
+            "sys-libs.zlib.libs/lib/libz.so.1.3.1/x/y",
+        ] {
+            assert!(fs.stat(p).is_none(), "{p}");
+        }
+        assert_eq!(*pkg.stats.lock().unwrap(), 2);
+        // A symlink is no answer: the package resolves it, not this.
+        assert!(fs.stat("sys-libs.zlib.libs/lib/libz.so.1").is_some());
+        assert!(fs.stat("sys-libs.zlib.libs/lib/libz.so.1/x").is_none());
+        assert_eq!(*pkg.stats.lock().unwrap(), 4);
+    }
+
+    #[test]
+    fn a_directory_missed_in_twice_is_listed_and_answers_misses() {
+        let (mut fs, pkg) = fake();
+        assert!(fs.stat("sys-libs.zlib.libs/lib").is_some());
+        assert!(fs.stat("sys-libs.zlib.libs/lib/libc.so.6").is_none());
+        assert_eq!(*pkg.lists.lock().unwrap(), 0);
+        assert!(fs.stat("sys-libs.zlib.libs/lib/libm.so.6").is_none());
+        assert_eq!(*pkg.lists.lock().unwrap(), 1);
+        let asked = *pkg.stats.lock().unwrap();
+        for p in ["libdl.so.2", "librt.so.1", "libpthread.so.0"] {
+            assert!(fs.stat(&format!("sys-libs.zlib.libs/lib/{p}")).is_none());
+        }
+        assert_eq!(*pkg.stats.lock().unwrap(), asked);
+        // Names it holds are still asked for (their attributes).
+        let a = fs.stat("sys-libs.zlib.libs/lib/libz.so.1.3.1").unwrap();
+        assert_eq!(a.kind, NodeKind::File);
+        assert_eq!(*pkg.stats.lock().unwrap(), asked + 1);
+        assert_eq!(*pkg.lists.lock().unwrap(), 1);
+        // Only what is known to be a directory is listed.
+        assert!(fs.stat("sys-libs.zlib.libs/a").is_none());
+        assert!(fs.stat("sys-libs.zlib.libs/b").is_none());
+        assert_eq!(*pkg.lists.lock().unwrap(), 1);
+        assert!(fs.stat("sys-libs.zlib.libs.1.3.1.linux.amd64").is_some());
+        assert!(fs.stat("sys-libs.zlib.libs/c").is_none());
+        assert_eq!(*pkg.lists.lock().unwrap(), 2);
+        assert!(fs.stat("sys-libs.zlib.libs/d").is_none());
+        assert!(fs.stat("sys-libs.zlib.libs/pkgconfig").is_some());
+        assert_eq!(*pkg.lists.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_listed_directory_answers_misses() {
+        let (mut fs, pkg) = fake();
+        assert_eq!(fs.readdir("sys-libs.zlib.libs/lib").unwrap().len(), 2);
+        assert!(fs.stat("sys-libs.zlib.libs/lib/libc.so.6").is_none());
+        assert_eq!(*pkg.stats.lock().unwrap(), 0);
+        assert!(fs.stat("sys-libs.zlib.libs/lib/libz.so.1").is_some());
+        assert_eq!(*pkg.stats.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn caches_are_bounded() {
+        let (mut fs, _) = fake();
+        for i in 0..CACHE_MAX + 10 {
+            assert!(fs.stat(&format!("sys-libs.zlib.libs/f{i}")).is_none());
+        }
+        assert!(fs.entries <= CACHE_MAX);
+        let known: usize = fs
+            .known
+            .values()
+            .map(|k| {
+                k.attrs.len() + k.links.len() + k.names.values().map(|n| n.len() + 1).sum::<usize>()
+            })
+            .sum();
+        assert!(known <= CACHE_MAX, "{known}");
     }
 
     #[test]
