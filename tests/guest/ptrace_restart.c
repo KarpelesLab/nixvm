@@ -1,5 +1,7 @@
-/* A traced call a signal interrupts, as arm64 restarts it (aarch64; gcc
- * -static; the x86-64 counterpart is in ptrace_regs.c):
+/* A traced call a signal interrupts, as arm64 restarts it (aarch64, and a
+ * 32-bit ARM program on arm64, whose r0, r7 and Thumb svc stand for x0, x8
+ * and the 4-byte svc below; gcc -static; the x86-64 counterpart is in
+ * ptrace_regs.c):
  *  - The exit stop shows -ERESTARTSYS in x0 (-ERESTARTNOHAND for pause,
  *    -ERESTART_RESTARTBLOCK for a relative clock_nanosleep), pc after the
  *    svc and the call's number.
@@ -39,16 +41,36 @@ static int failures;
     }                                                                          \
   } while (0)
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__arm__)
 
 #ifndef NT_ARM_SYSTEM_CALL
 #define NT_ARM_SYSTEM_CALL 0x404
 #endif
 #define GET_SYSCALL_INFO 0x420e
 
-struct a64_regs {
+#if defined(__aarch64__)
+typedef struct {
   unsigned long x[31], sp, pc, pstate;
-};
+} regs_t;
+#define R0(r) ((r).x[0])
+#define NRREG(r) ((r).x[8])
+#define PC(r) ((r).pc)
+#define SVC_LEN(r) 4UL
+#else
+/* ARM's struct pt_regs: r0-r15, cpsr, orig_r0. */
+typedef struct {
+  unsigned long uregs[18];
+} regs_t;
+#define R0(r) ((r).uregs[0])
+#define NRREG(r) ((r).uregs[7])
+#define PC(r) ((r).uregs[15])
+#define SVC_LEN(r) ((r).uregs[16] & 0x20 ? 2UL : 4UL) /* Thumb's is 2 bytes */
+/* musl names the call with a 64-bit timespec so. */
+#ifndef SYS_clock_nanosleep
+#define SYS_clock_nanosleep SYS_clock_nanosleep_time64
+#define __NR_clock_nanosleep __NR_clock_nanosleep_time64
+#endif
+#endif
 
 static int wait_for(pid_t c) {
   int st = 0;
@@ -56,16 +78,19 @@ static int wait_for(pid_t c) {
   return st;
 }
 
-static void get_regs(pid_t c, struct a64_regs *r) {
+static void get_regs(pid_t c, regs_t *r) {
   struct iovec iov = {r, sizeof *r};
   CHECK(ptrace(PTRACE_GETREGSET, c, NT_PRSTATUS, &iov) == 0, "GETREGSET: %m");
 }
 
-static void set_regs(pid_t c, struct a64_regs *r) {
+static void set_regs(pid_t c, regs_t *r) {
   struct iovec iov = {r, sizeof *r};
   CHECK(ptrace(PTRACE_SETREGSET, c, NT_PRSTATUS, &iov) == 0, "SETREGSET: %m");
 }
 
+static int syscall_info(pid_t c, long *val);
+
+#if defined(__aarch64__)
 static int sys_nr(pid_t c) {
   int nr = 0;
   struct iovec iov = {&nr, sizeof nr};
@@ -73,6 +98,22 @@ static int sys_nr(pid_t c) {
         "NT_ARM_SYSTEM_CALL: %m");
   return nr;
 }
+#else
+/* A 32-bit tracer has no NT_ARM_SYSTEM_CALL (Linux/arm64 gives it arm's
+ * own regsets): the number is the entry stop's, r7 at an exit stop, and
+ * none (-1) at a signal stop. */
+static int sys_nr(pid_t c) {
+  long v = 0;
+  int op = syscall_info(c, &v);
+  if (op == 1)
+    return v;
+  if (op != 2)
+    return -1;
+  regs_t r;
+  get_regs(c, &r);
+  return NRREG(r);
+}
+#endif
 
 /* PTRACE_GET_SYSCALL_INFO: its op (1 entry, 2 exit), and the number (at an
  * entry) or the result (at an exit). */
@@ -136,6 +177,7 @@ static int to_entry(pid_t c, long nr) {
 long rs_read(long fd, void *buf, long n);
 extern char rs_site[], rs_alt[];
 volatile long rs_via_alt;
+#if defined(__aarch64__)
 __asm__(".text\n"
         ".globl rs_read\n"
         "rs_read:\n"
@@ -151,6 +193,31 @@ __asm__(".text\n"
         "  mov x10, #1\n"
         "  str x10, [x9, :lo12:rs_via_alt]\n"
         "  ret\n");
+#else
+__asm__(".text\n"
+        ".syntax unified\n"
+        ".thumb\n"
+        ".globl rs_read\n"
+        ".type rs_read, %function\n"
+        ".thumb_func\n"
+        "rs_read:\n"
+        "  push {r7}\n"
+        "  movs r7, #3\n"
+        ".globl rs_site\n"
+        "rs_site:\n"
+        "  svc #0\n"
+        "  pop {r7}\n"
+        "  bx lr\n"
+        ".globl rs_alt\n"
+        "rs_alt:\n"
+        "  svc #0\n"
+        "  movw r2, #:lower16:rs_via_alt\n"
+        "  movt r2, #:upper16:rs_via_alt\n"
+        "  movs r3, #1\n"
+        "  str r3, [r2]\n"
+        "  pop {r7}\n"
+        "  bx lr\n");
+#endif
 
 #define RS_PASS 1  /* the tracer passes the signal on (else drops it) */
 #define RS_MOVE 2  /* it moves pc at the exit stop, to after rs_alt */
@@ -191,33 +258,33 @@ static void restart_case(int mode) {
   usleep(20000);
   kill(c, SIGUSR1);
   int st = wait_for(c);
-  struct a64_regs r;
+  regs_t r;
   get_regs(c, &r);
   /* The exit stop: -ERESTARTSYS. */
   unsigned long fd = rs_pipe[0];
   CHECK(st >> 8 == (SIGTRAP | 0x80) && sys_nr(c) == __NR_read &&
-            (long)r.x[0] == -512 && r.pc == (unsigned long)rs_site + 4,
+            (long)R0(r) == -512 && PC(r) == (unsigned long)rs_site + SVC_LEN(r),
         "mode %d: interrupted read's exit stop %#x nr %d x0 %ld pc %#lx",
-        mode, st, sys_nr(c), (long)r.x[0], r.pc);
+        mode, st, sys_nr(c), (long)R0(r), PC(r));
   unsigned long site = (unsigned long)rs_site;
   if (mode & RS_MOVE) {
     site = (unsigned long)rs_alt;
-    r.pc = site + 4;
+    PC(r) = site + SVC_LEN(r);
   }
   if (mode & RS_EINTR)
-    r.x[0] = -EINTR;
+    R0(r) = -EINTR;
   set_regs(c, &r);
   /* The signal-delivery stop: the restart readied (or, after -EINTR,
    * nothing to ready), the call forgotten. */
   ptrace(PTRACE_SYSCALL, c, 0, 0);
   st = wait_for(c);
   get_regs(c, &r);
-  unsigned long want_pc = mode & RS_EINTR ? site + 4 : site;
+  unsigned long want_pc = mode & RS_EINTR ? site + SVC_LEN(r) : site;
   unsigned long want_x0 = mode & RS_EINTR ? (unsigned long)-EINTR : fd;
-  CHECK(st >> 8 == SIGUSR1 && sys_nr(c) == -1 && r.x[0] == want_x0 &&
-            r.pc == want_pc,
+  CHECK(st >> 8 == SIGUSR1 && sys_nr(c) == -1 && R0(r) == want_x0 &&
+            PC(r) == want_pc,
         "mode %d: signal stop %#x nr %d x0 %ld pc %#lx, want x0 %ld pc %#lx",
-        mode, st, sys_nr(c), (long)r.x[0], r.pc, (long)want_x0, want_pc);
+        mode, st, sys_nr(c), (long)R0(r), PC(r), (long)want_x0, want_pc);
   /* A restart runs the read again from the svc it was readied at. */
   int restarts = !(mode & RS_EINTR) && !(mode & RS_PASS && mode & RS_PLAIN);
   int sig = mode & RS_PASS ? SIGUSR1 : 0;
@@ -232,9 +299,9 @@ static void restart_case(int mode) {
     if (st >> 8 == (SIGTRAP | 0x80) && syscall_info(c, &nr) == 1 &&
         nr == __NR_read) {
       get_regs(c, &r);
-      CHECK(r.pc == site + 4 && r.x[0] == fd,
-            "mode %d: restarted at %#lx x0 %ld, want %#lx", mode, r.pc,
-            (long)r.x[0], site + 4);
+      CHECK(PC(r) == site + SVC_LEN(r) && R0(r) == fd,
+            "mode %d: restarted at %#lx x0 %ld, want %#lx", mode, PC(r),
+            (long)R0(r), site + SVC_LEN(r));
       again = 1;
       break;
     }
@@ -263,16 +330,16 @@ static void pause_case(void) {
   usleep(20000);
   kill(c, SIGUSR1);
   int st = wait_for(c);
-  struct a64_regs r;
+  regs_t r;
   get_regs(c, &r);
-  CHECK(st >> 8 == (SIGTRAP | 0x80) && (long)r.x[0] == -514,
-        "ppoll exit stop %#x x0 %ld", st, (long)r.x[0]);
-  unsigned long pc = r.pc;
+  CHECK(st >> 8 == (SIGTRAP | 0x80) && (long)R0(r) == -514,
+        "ppoll exit stop %#x x0 %ld", st, (long)R0(r));
+  unsigned long pc = PC(r);
   ptrace(PTRACE_SYSCALL, c, 0, 0);
   st = wait_for(c);
   get_regs(c, &r);
-  CHECK(st >> 8 == SIGUSR1 && r.pc == pc - 4 && r.x[0] == 0,
-        "ppoll signal stop %#x pc %#lx x0 %ld", st, r.pc, (long)r.x[0]);
+  CHECK(st >> 8 == SIGUSR1 && PC(r) == pc - SVC_LEN(r) && R0(r) == 0,
+        "ppoll signal stop %#x pc %#lx x0 %ld", st, PC(r), (long)R0(r));
   /* Its handler makes it -EINTR, after the svc. */
   CHECK(finish_with(c, SIGUSR1) == 0, "ppoll run");
 }
@@ -313,22 +380,22 @@ static void sleep_case(int mode) {
   usleep(50000);
   kill(c, SIGUSR1);
   int st = wait_for(c);
-  struct a64_regs r;
+  regs_t r;
   get_regs(c, &r);
   long v = 0;
   int op = syscall_info(c, &v);
-  CHECK(st >> 8 == (SIGTRAP | 0x80) && (long)r.x[0] == -516 && op == 2 &&
+  CHECK(st >> 8 == (SIGTRAP | 0x80) && (long)R0(r) == -516 && op == 2 &&
             v == -516 && sys_nr(c) == __NR_clock_nanosleep,
-        "mode %d: sleep's exit stop %#x x0 %ld op %d", mode, st, (long)r.x[0],
+        "mode %d: sleep's exit stop %#x x0 %ld op %d", mode, st, (long)R0(r),
         op);
-  unsigned long pc = r.pc;
+  unsigned long pc = PC(r);
   ptrace(PTRACE_SYSCALL, c, 0, 0);
   st = wait_for(c);
   get_regs(c, &r);
-  CHECK(st >> 8 == SIGUSR1 && r.pc == pc - 4 && r.x[0] == CLOCK_MONOTONIC &&
+  CHECK(st >> 8 == SIGUSR1 && PC(r) == pc - SVC_LEN(r) && R0(r) == CLOCK_MONOTONIC &&
             sys_nr(c) == -1,
-        "mode %d: sleep's signal stop %#x pc %#lx x0 %ld nr %d", mode, st, r.pc,
-        (long)r.x[0], sys_nr(c));
+        "mode %d: sleep's signal stop %#x pc %#lx x0 %ld nr %d", mode, st, PC(r),
+        (long)R0(r), sys_nr(c));
   if (!(mode & NS_PASS)) {
     /* Dropped: it goes on as restart_syscall, from the same svc. */
     ptrace(PTRACE_SYSCALL, c, 0, 0);
@@ -336,10 +403,10 @@ static void sleep_case(int mode) {
     get_regs(c, &r);
     op = syscall_info(c, &v);
     CHECK(st >> 8 == (SIGTRAP | 0x80) && op == 1 && v == __NR_restart_syscall &&
-              r.x[8] == __NR_restart_syscall && r.pc == pc,
+              NRREG(r) == __NR_restart_syscall && PC(r) == pc,
           "mode %d: restart_syscall entry stop %#x op %d nr %ld x8 %ld pc "
           "%#lx",
-          mode, st, op, v, (long)r.x[8], r.pc);
+          mode, st, op, v, (long)NRREG(r), PC(r));
   }
   int bad = finish_with(c, mode & NS_PASS ? SIGUSR1 : 0);
   CHECK(bad == 0, "mode %d: the sleep: %d", mode, bad);

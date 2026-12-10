@@ -67,7 +67,19 @@ const PROGRAMS: &[&str] = &[
 const PROGRAMS32: &[&str] = &["ia32", "ptrace32", "ptrace_regs32"];
 
 /// Programs not run as 32-bit ARM ones, and why.
-const SKIP_ARM: &[(&str, &str)] = &[];
+const SKIP_ARM: &[(&str, &str)] = &[
+    (
+        "mmap_place",
+        "a 64-bit address space's layout: hints at 0x5000000000 and 2^62, 4 GiB reservations",
+    ),
+    ("compat32", "x86-64's 32-bit code segments and int $0x80"),
+    ("compat32_insn", "instructions only x86's 32-bit code has"),
+    ("ptrace_ia32", "tracing x86-64's int $0x80 and i386 tracees"),
+    (
+        "ptrace_regs",
+        "x86-64's debug registers, FP state and restarts",
+    ),
+];
 
 /// How to build a program: `cc <pre> -static -O1 -w -pthread -o <out> <src>
 /// -lrt <post>`.

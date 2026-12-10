@@ -4,7 +4,16 @@ Small C programs that exercise kernel behaviour from inside a guest, each printi
 `PASS` at the end. `tests/guest_conformance.rs` builds them with `gcc -static` and
 runs them on the VM: on x86-64 on each backend, and on an aarch64 guest when an
 aarch64 cross compiler is installed (`aarch64-linux-gnu-gcc`, or set
-`NIXVM_AARCH64_CC`).
+`NIXVM_AARCH64_CC`). In a build with the `rsemu` feature they also run as
+32-bit ARM programs (armv7, hard-float, Thumb-2, no NEON) on rsemu's
+A-profile core, built by `arm-linux-gnueabihf-gcc` (or `NIXVM_ARM_CC`), or
+else by clang with lld over a musl sysroot that
+`scripts/alpine-arm-sysroot.py` fetches from Alpine's armv7 packages and
+checks against Alpine's signed index; the x86-only ones are skipped there
+(`SKIP_ARM`, each with its reason). On musl they mind its differences from
+glibc: no `sbrk` increments, `sched_setscheduler` stubs, the time64 names
+of the raw clock calls on 32-bit, and a `select` that doesn't write back
+the time left.
 
 They're written to pass on real Linux too, which is how to check an expectation:
 
