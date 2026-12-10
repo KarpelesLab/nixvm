@@ -638,7 +638,7 @@ impl A32 {
             return Ok(false);
         }
         let va = self.cpu.reg(rn as u8);
-        if va % bytes != 0 {
+        if !va.is_multiple_of(bytes) {
             return Err(Exit::Misaligned {
                 addr: u64::from(va),
                 write: true,

@@ -388,7 +388,7 @@ fn breakpoints_and_undefined_instructions() {
         run(&mut *vcpu, &mut mem),
         Exit::IllegalInstruction { pc: CODE + 0x108 }
     );
-    vcpu.set_pc(CODE + 0x10c | 1);
+    vcpu.set_pc((CODE + 0x10c) | 1);
     assert_eq!(
         run(&mut *vcpu, &mut mem),
         Exit::Breakpoint {
