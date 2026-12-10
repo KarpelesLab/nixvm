@@ -318,6 +318,6 @@ mod tests {
         // Cut inside the file's data: not handed back half.
         let cut = 3 * 512 + 2;
         assert_eq!(find_file(&tar[..cut], "bin/nixvm"), None);
-        assert_eq!(find_file(&tar[..cut + 1], "bin/nixvm"), Some(&b"NEW"[..]));
+        assert_eq!(find_file(&tar[..=cut], "bin/nixvm"), Some(&b"NEW"[..]));
     }
 }

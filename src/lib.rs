@@ -17,6 +17,8 @@
 //! * `oci`      — Docker/OCI images: pull, flatten, run (`oci` feature).
 //! * `azusa`    — AzusaOS roots from signed apkg packages (`apkg` feature).
 //! * [`sandbox`]— the public [`Sandbox`] builder that wires it all together.
+//! * `update`   — `nixvm update`: self-update from GitHub releases (`oci` +
+//!   `fetch` features).
 //!
 //! `unsafe` is confined to the hardware backends (`vcpu::hvf`, `vcpu::kvm`)
 //! and the host OS layer: what `std` doesn't wrap goes through the `oscall`
@@ -59,6 +61,8 @@ pub mod policy;
 pub mod sandbox;
 #[cfg(feature = "tunnel")]
 pub mod tunnel;
+#[cfg(all(feature = "fetch", feature = "oci", not(target_arch = "wasm32")))]
+pub mod update;
 pub mod vcpu;
 pub mod vm;
 #[cfg(feature = "wasm")]

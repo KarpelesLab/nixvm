@@ -61,8 +61,10 @@ pub use crate::http::{Connector, NetStream};
 
 #[cfg(all(feature = "images", not(target_arch = "wasm32")))]
 mod pull;
-#[cfg(all(test, feature = "images"))]
-mod test_server;
+// Also serves the self-update tests (src/update.rs: `oci` + `fetch`).
+#[cfg(all(test, feature = "oci", feature = "fetch"))]
+#[cfg_attr(not(feature = "images"), allow(dead_code))]
+pub(crate) mod test_server;
 #[cfg(all(feature = "images", not(target_arch = "wasm32")))]
 pub use pull::{ALPINE, PullOptions, Pulled, pull, pull_image};
 
