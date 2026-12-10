@@ -103,6 +103,12 @@ tunnel = ["dep:pktkit"]
 # I/O), so it is a no-op on wasm32. With `fetch`: the one-shot tools read URL
 # inputs through src/fs/urlfs.rs (rsurl, which apkg uses anyway).
 apkg = ["dep:apkg", "fetch"]
+# rsemu's CPU cores as a vcpu backend (src/vcpu/rsemu): its AArch64 core runs
+# aarch64 guests, selected with `NIXVM_INTERP=rsemu` (a parity and bring-up
+# path beside nixvm's own interpreter); its A-profile core is the planned CPU
+# for 32-bit ARM guests. Pure Rust, no dependencies of its own; builds for
+# wasm32 and the fullrust target.
+rsemu = ["dep:rsemu"]
 
 [dependencies]
 # The core builds fully offline with no third-party deps. `fstool` is the first
@@ -134,6 +140,13 @@ purecrypto = { version = "0.10.6", default-features = false, features = ["rng"] 
 compcol = { version = "0.7.9", optional = true, default-features = false, features = [
     "std",
     "gzip",
+] }
+# rsemu (the pure-Rust emulator) as a CPU, gated behind `rsemu`: only its
+# AArch64 core, driven through its level-3 `ExitingCore` seam, with the core's
+# own MMU walking nixvm's page tables (src/vcpu/rsemu).
+rsemu = { version = "0.0.32", optional = true, default-features = false, features = [
+    "std",
+    "cpu-arm-a64",
 ] }
 
 # Userspace TCP/IP (virtual TCP engine + client), gated behind `tunnel`. On

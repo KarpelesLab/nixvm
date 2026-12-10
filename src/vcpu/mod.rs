@@ -488,6 +488,44 @@ pub trait Vcpu: Send {
     fn kicker(&self) -> Option<Kick> {
         None
     }
+
+    /// Switch the vcpu between AArch64 and AArch32 execution state, for an
+    /// `execve` of a 32-bit ARM (`EM_ARM`) image into an aarch64 task or
+    /// back — called with [`Vcpu::reset`]'s entry and stack already set, the
+    /// entry's low bit (or the ELF's) selecting Thumb. Whether the backend
+    /// can: the default runs AArch64 only, so it accepts `false` and refuses
+    /// `true` (the kernel then fails the `execve` with `ENOEXEC`).
+    ///
+    /// In AArch32 state the other accessors take the 32-bit ARM Linux ABI,
+    /// with every value zero-extended to `u64`:
+    ///
+    /// * [`Vcpu::reg`]`(0..=12)` are `r0`–`r12`, `13` is `sp`, `14` is `lr`;
+    ///   [`Vcpu::pc`] is `r15` (without the Thumb bit) and [`Vcpu::sp`]
+    ///   `r13`.
+    /// * [`Vcpu::rflags`] is the `CPSR` (`NZCVQ`, `GE`, `IT`, `E`, the `T`
+    ///   bit 5, mode `usr`) — what a signal frame's `arm_cpsr` holds;
+    ///   setting it may change Thumb state.
+    /// * [`Vcpu::syscall_nr`] is `r7` (EABI), [`Vcpu::syscall_args`] are
+    ///   `r0`–`r5`, [`Vcpu::set_syscall_ret`] writes `r0` and steps past the
+    ///   `svc` (2 bytes in Thumb state, 4 in ARM state).
+    /// * [`Vcpu::set_tls`] writes `TPIDRURO` (`set_tls`, `__ARM_NR_set_tls`).
+    /// * [`Vcpu::simd_state`] is the VFP state as Linux's `vfp_sigframe`
+    ///   payload holds it: `d0`–`d31` (32 × 8 bytes) then `FPSCR` (u32).
+    fn set_aarch32(&mut self, on: bool) -> bool {
+        !on
+    }
+
+    /// Whether the vcpu is in AArch32 state ([`Vcpu::set_aarch32`]).
+    fn aarch32(&self) -> bool {
+        false
+    }
+
+    /// Whether the syscall this exit reports came from AArch32 state (an
+    /// `svc` in a 32-bit ARM task): its number and arguments are the EABI
+    /// ones ([`Vcpu::set_aarch32`]) and it uses the 32-bit ARM syscall table.
+    fn syscall_aarch32(&self) -> bool {
+        false
+    }
 }
 
 /// Constructs [`Vcpu`]s that share one guest address space.
@@ -511,7 +549,18 @@ pub mod kvm;
 
 pub mod interp;
 pub mod interp_x86;
+#[cfg(feature = "rsemu")]
+pub mod rsemu;
 pub(crate) mod softfloat;
+
+/// Whether `NIXVM_INTERP=rsemu` asks for rsemu's cores ([`rsemu`]) instead of
+/// nixvm's own interpreter, for a guest they run. Always `false` in a build
+/// without the `rsemu` feature.
+fn rsemu_requested(guest: Arch) -> bool {
+    cfg!(feature = "rsemu")
+        && guest == Arch::Aarch64
+        && crate::env::var("NIXVM_INTERP").is_some_and(|v| v == "rsemu")
+}
 
 /// Pick the best backend available for the host, targeting `guest`.
 ///
@@ -523,7 +572,8 @@ pub(crate) mod softfloat;
 /// probes entirely (a debugging/parity escape hatch, the env twin of
 /// `SandboxBuilder::prefer_interp`).
 pub fn select(guest: Arch) -> Result<Box<dyn Backend>, VcpuError> {
-    let force_interp = crate::env::var("NIXVM_INTERP").is_some_and(|v| v == "1");
+    let force_interp =
+        crate::env::var("NIXVM_INTERP").is_some_and(|v| v == "1") || rsemu_requested(guest);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         // When the hypervisor is unavailable/unentitled, `new` fails and we fall
@@ -553,8 +603,14 @@ pub fn select(guest: Arch) -> Result<Box<dyn Backend>, VcpuError> {
 
 /// The software interpreter for `guest`, whatever the host has: x86-64 guests
 /// run on [`interp_x86::X86Backend`], aarch64 guests on
-/// [`interp::InterpBackend`] (whose `new` refuses any other architecture).
+/// [`interp::InterpBackend`] (whose `new` refuses any other architecture) —
+/// or, with `NIXVM_INTERP=rsemu` in a build with the `rsemu` feature, on
+/// rsemu's AArch64 core (`rsemu::RsemuBackend`).
 pub fn interpreter(guest: Arch) -> Result<Box<dyn Backend>, VcpuError> {
+    #[cfg(feature = "rsemu")]
+    if rsemu_requested(guest) {
+        return rsemu::RsemuBackend::new(guest).map(|b| Box::new(b) as Box<dyn Backend>);
+    }
     if guest == Arch::X86_64 {
         return interp_x86::X86Backend::new(guest).map(|b| Box::new(b) as Box<dyn Backend>);
     }

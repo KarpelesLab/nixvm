@@ -1,0 +1,595 @@
+//! An rsemu-backed vcpu: rsemu's CPU cores as nixvm execution backends.
+//!
+//! [rsemu](https://crates.io/crates/rsemu) is a pure-Rust emulator whose
+//! "level 3" seam ([`ExitingCore`]) was designed for a consumer like this one:
+//! a core that, with [`ExitMask::USER`] armed, leaves at a syscall instruction
+//! or a fault instead of vectoring into a guest kernel. This backend drives
+//! rsemu's AArch64 core through that seam and runs aarch64 guests on it; its
+//! purpose is to prove the integration on an architecture nixvm can already
+//! check against its own interpreter, before rsemu's A-profile core gets the
+//! same seam and becomes the CPU for 32-bit ARM guests.
+//!
+//! Selected with `NIXVM_INTERP=rsemu` (in a build with the `rsemu` feature);
+//! never picked automatically.
+//!
+//! # Memory
+//!
+//! See [`bridge`]: the shared physical pool is mapped into an rsemu address
+//! space, and the core's own MMU walks the process's arm64 page tables in it
+//! (`TTBR0_EL1` = the root table), so translation, protection, copy-on-write
+//! write protection and demand paging are all the page tables' — exactly the
+//! model Hypervisor.framework runs under (`super::hvf`). A translation or
+//! permission fault leaves the core as an rsemu [`ExitReason::FAULT`] with the
+//! faulting address, which becomes [`Exit::MemFault`]; the kernel maps the
+//! page, calls [`Vcpu::flush_tlb`], and the instruction re-executes.
+//!
+//! The core's software TLB is flushed before a run whenever the address space
+//! the vcpu runs changed ([`GuestMemory::space_id`], the root table) or its
+//! [`GuestMemory::tlb_generation`] moved (a sibling or the kernel unmapped,
+//! re-protected or replaced a page), and on [`Vcpu::flush_tlb`]. The
+//! interpreter engine has no decoded-instruction cache, so code the host
+//! writes needs nothing more.
+//!
+//! # Exceptions that do not exit
+//!
+//! rsemu's exit mask covers syscalls, breakpoints and aborts. Anything else a
+//! guest can raise at EL0 — an SP alignment fault, a trapped `WFI`, a trapped
+//! system-register access — is taken to EL1 as on hardware. `VBAR_EL1` points
+//! at nixvm's arm64 vector page ([`ctrl::VECTORS_VA`], mapped through
+//! `TTBR1_EL1` by the same tables HVF uses), whose slots are each a lone
+//! `hvc`; rsemu has no EL2, so that `hvc` is UNDEFINED and itself exits as a
+//! fault — at EL1, with `ESR_EL1`/`ELR_EL1`/`FAR_EL1`/`SPSR_EL1` still holding
+//! the original exception. The vcpu reads them, returns the core to EL0 and
+//! reports what the guest did, as the HVF backend does.
+//!
+//! # Preemption
+//!
+//! The core runs in budgets of [`CHUNK`] ticks (one tick per bus access);
+//! between budgets the vcpu looks at the wall-clock quantum
+//! ([`super::preempt_quantum`]), the embedder's yield deadline, the kernel's
+//! `kernel_due` flag and its own [`Vcpu::kicker`] flag, and ends the run with
+//! [`Exit::Interrupted`] — always between two guest instructions.
+
+mod bridge;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rsemu::core::exec::{Exit as CoreExit, ExitMask, ExitReason, ExitingCore};
+use rsemu::core::sched::Budget;
+use rsemu::cpu::arm::a64::isa::Nzcv;
+use rsemu::cpu::arm::a64::sysreg::{El, SysRegs};
+use rsemu::cpu::arm::a64::{Config, Cpu};
+
+use super::{Backend, Exit, GuestMemory, Kick, PtFormat, Vcpu, VcpuError};
+use crate::abi::Arch;
+use crate::vcpu::ctrl;
+
+/// Ticks per `run_to_exit` budget: how often the run loop looks at the
+/// quantum, the kick flag and the kernel. A few tens of microseconds of guest
+/// time, which bounds the latency of a kick without the loop's own cost
+/// showing.
+const CHUNK: u64 = 1 << 15;
+
+/// Upper bound on ticks per [`Vcpu::run`], as the interpreter's `MAX_STEPS`:
+/// a runaway guest still hands the host its thread back now and then when no
+/// time quantum is configured.
+const MAX_TICKS: u64 = 100_000_000;
+
+/// `SCTLR_EL1`: the `RES1` bits, `M` (the MMU walks nixvm's tables), `C`/`I`,
+/// `SA0` (EL0 SP alignment checks, as Linux), and what Linux lets EL0 do:
+/// `DZE`, `UCT` (`CTR_EL0`), `UCI` (cache maintenance by VA, which JITs and
+/// `__clear_cache` use). `nTWI`/`nTWE` stay clear so a `WFI` traps rather
+/// than stalling a core no interrupt will ever wake.
+const SCTLR_EL1: u64 = 0x30D0_0800 // RES1
+    | 1 // M
+    | 1 << 2 // C
+    | 1 << 4 // SA0
+    | 1 << 12 // I
+    | 1 << 14 // DZE
+    | 1 << 15 // UCT
+    | 1 << 26; // UCI
+
+/// `TCR_EL1`: 48-bit user VAs from `TTBR0` (`T0SZ` = 16, 4 KiB granule, a
+/// level-0 start), the 39-bit upper half from `TTBR1` (the vector page), 48-bit
+/// physical addresses. No ASIDs: the TLB is flushed when the tables change.
+const TCR_EL1: u64 = 16 // T0SZ
+    | ctrl::ARM_T1SZ << 16 // T1SZ
+    | 0b10 << 30 // TG1: 4 KiB
+    | 0b101 << 32; // IPS: 48 bits
+
+/// `MAIR_EL1`: attribute 0 (every descriptor's `AttrIndx`) is normal memory.
+const MAIR_EL1: u64 = 0xFF;
+
+/// `CPACR_EL1.FPEN = 0b11`: FP/SIMD don't trap.
+const CPACR_EL1: u64 = 0b11 << 20;
+
+/// `CNTKCTL_EL1.EL0VCTEN | EL0PCTEN`: EL0 reads the counters, as on Linux.
+const CNTKCTL_EL1: u64 = 0b11;
+
+/// `CNTFRQ_EL0`, as nixvm's interpreter reports it: nominal, since the
+/// counter is the core's own tick count rather than a clock.
+const CNTFRQ: u64 = 1_000_000_000;
+
+/// The exception classes (`ESR_ELx.EC`) this backend tells apart.
+mod ec {
+    pub const UNKNOWN: u64 = 0x00;
+    pub const WFX: u64 = 0x01;
+    pub const SYSREG: u64 = 0x18;
+    pub const IABT_LOWER: u64 = 0x20;
+    pub const IABT_SAME: u64 = 0x21;
+    pub const PC_ALIGN: u64 = 0x22;
+    pub const DABT_LOWER: u64 = 0x24;
+    pub const DABT_SAME: u64 = 0x25;
+    pub const SP_ALIGN: u64 = 0x26;
+    pub const BRK64: u64 = 0x3C;
+}
+
+/// Constructs [`RsemuVcpu`]s.
+#[derive(Debug)]
+pub struct RsemuBackend {
+    guest: Arch,
+}
+
+impl RsemuBackend {
+    /// A backend for `guest`: aarch64 only, for now.
+    ///
+    /// # Errors
+    /// [`VcpuError::Unsupported`] for any other guest architecture.
+    pub fn new(guest: Arch) -> Result<Self, VcpuError> {
+        if guest != Arch::Aarch64 {
+            return Err(VcpuError::Unsupported {
+                host: "rsemu",
+                guest,
+            });
+        }
+        Ok(Self { guest })
+    }
+}
+
+impl Backend for RsemuBackend {
+    fn name(&self) -> &'static str {
+        "rsemu"
+    }
+
+    fn guest_arch(&self) -> Arch {
+        self.guest
+    }
+
+    fn new_vcpu(&self, entry: u64, stack: u64) -> Result<Box<dyn Vcpu>, VcpuError> {
+        Ok(Box::new(RsemuVcpu::new(entry, stack)))
+    }
+}
+
+/// The part a vcpu is: Armv8.2's Neoverse N1, for `FEAT_LSE` and `FEAT_CRC32`
+/// (both in nixvm's `AT_HWCAP`), with the counter frequency nixvm reports.
+fn part() -> Config {
+    Config::neoverse_n1()
+}
+
+/// One guest thread on an rsemu AArch64 core.
+pub struct RsemuVcpu {
+    cpu: Cpu,
+    /// The pool the core's address space maps, once it has run.
+    pool: Option<bridge::Pool>,
+    /// What the TLB was last flushed for: the root table (`TTBR0_EL1`), the
+    /// address space's incarnation and its TLB generation.
+    ttbr0: u64,
+    space_id: u64,
+    tlb_gen: u64,
+    /// Flush the TLB before the next run whatever the generation says.
+    flush: bool,
+    /// Set by the [`Vcpu::kicker`]: end the current (or next) run.
+    kicked: Arc<AtomicBool>,
+    /// A software step is armed ([`Vcpu::set_single_step`]).
+    single_step: bool,
+}
+
+impl std::fmt::Debug for RsemuVcpu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RsemuVcpu")
+            .field("pc", &format_args!("{:#x}", self.cpu.pc()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl RsemuVcpu {
+    fn new(entry: u64, stack: u64) -> Self {
+        let cpu = Cpu::new(part());
+        cpu.set_exit_mask(ExitMask::USER.with(ExitReason::BREAKPOINT));
+        let mut regs = cpu.sysregs();
+        user_state(&mut regs);
+        cpu.set_sysregs(regs);
+        cpu.set_pc(entry);
+        cpu.set_sp(stack);
+        Self {
+            cpu,
+            pool: None,
+            ttbr0: 0,
+            space_id: 0,
+            tlb_gen: 0,
+            flush: true,
+            kicked: Arc::new(AtomicBool::new(false)),
+            single_step: false,
+        }
+    }
+
+    /// Point the core at `mem`: attach the pool's address space the first
+    /// time (or when `mem` is another pool's), load `TTBR0_EL1`/`TTBR1_EL1`,
+    /// and flush the TLB when the tables may have changed under it.
+    fn sync(&mut self, mem: &mut GuestMemory) -> Result<(), VcpuError> {
+        if mem.page_table_format() != PtFormat::Aarch64 {
+            mem.set_guest_arch(Arch::Aarch64).map_err(VcpuError::Mem)?;
+        }
+        let phys = mem.phys_arc();
+        if !self.pool.as_ref().is_some_and(|p| p.serves(&phys)) {
+            let pool = bridge::Pool::new(phys)?;
+            self.cpu.attach_space(pool.space());
+            self.pool = Some(pool);
+            self.flush = true;
+        }
+        let ttbr0 = mem.phys_base() + mem.cr3();
+        let (id, generation) = (mem.space_id(), mem.tlb_generation());
+        if self.flush || ttbr0 != self.ttbr0 || id != self.space_id || generation != self.tlb_gen {
+            let mut regs = self.cpu.sysregs();
+            regs.ttbr0 = ttbr0;
+            regs.ttbr1 = mem.arm_ttbr1();
+            // `set_sysregs` drops the whole TLB (and the core's caches of the
+            // space's stores): the one invalidation rsemu exposes.
+            self.cpu.set_sysregs(regs);
+            self.ttbr0 = ttbr0;
+            self.space_id = id;
+            self.tlb_gen = generation;
+            self.flush = false;
+        }
+        Ok(())
+    }
+
+    /// What an exit the core took means to the kernel, or `None` when this
+    /// backend dealt with it (an emulated `MRS`) and the guest runs on.
+    fn exit_of(&mut self, e: CoreExit, mem: &GuestMemory) -> Option<Exit> {
+        if self.cpu.el() == El::El1 {
+            return self.vectored(mem);
+        }
+        let ec = (e.detail >> 26) & 0x3f;
+        let iss = e.detail & 0x1ff_ffff;
+        match e.reason {
+            ExitReason::SYSCALL => {
+                // rsemu leaves the pc past the `svc`; nixvm's kernel expects it
+                // on the `svc` until `set_syscall_ret` steps over it.
+                self.cpu.set_pc(e.pc);
+                Some(Exit::Syscall)
+            }
+            ExitReason::BREAKPOINT => Some(Exit::Breakpoint {
+                pc: e.pc,
+                code: iss & 0xffff,
+            }),
+            ExitReason::FAULT => self.exception(ec, iss, e.address, e.pc, mem),
+            ExitReason::HALT => Some(Exit::Interrupted),
+            _ => Some(Exit::IllegalInstruction { pc: e.pc }),
+        }
+    }
+
+    /// The core stopped at EL1: the guest took an exception the exit mask
+    /// doesn't cover, and the vector page's `hvc` (UNDEFINED here) brought
+    /// the core out. Return it to the EL0 context the exception saved and
+    /// report what that exception was.
+    fn vectored(&mut self, mem: &GuestMemory) -> Option<Exit> {
+        let mut regs = self.cpu.sysregs();
+        let (esr, elr, far, spsr) = (regs.esr_el1, regs.elr_el1, regs.far_el1, regs.spsr_el1);
+        if !regs.restore_pstate(spsr) || regs.el != El::El0 {
+            // Not an exception from EL0: nothing a guest program can cause.
+            return Some(Exit::Halt);
+        }
+        self.cpu.set_sysregs(regs);
+        self.cpu.set_pc(elr);
+        self.exception((esr >> 26) & 0x3f, esr & 0x1ff_ffff, far, elr, mem)
+    }
+
+    /// An EL0 synchronous exception of class `ec` with syndrome `iss`, at
+    /// `pc`, with fault address `far`: the [`Exit`] the HVF backend reports
+    /// for the same `ESR_EL1`, or `None` once emulated.
+    fn exception(
+        &mut self,
+        ec: u64,
+        iss: u64,
+        far: u64,
+        pc: u64,
+        mem: &GuestMemory,
+    ) -> Option<Exit> {
+        Some(match ec {
+            ec::IABT_LOWER | ec::IABT_SAME => Exit::MemFault {
+                addr: far,
+                write: false,
+            },
+            ec::DABT_LOWER | ec::DABT_SAME => {
+                let write = iss & (1 << 6) != 0;
+                // DFSC 0x21: an alignment fault (SIGBUS), not a page fault.
+                if iss & 0x3f == 0x21 {
+                    Exit::Misaligned { addr: far, write }
+                } else {
+                    Exit::MemFault { addr: far, write }
+                }
+            }
+            ec::PC_ALIGN => Exit::Misaligned {
+                addr: far,
+                write: false,
+            },
+            ec::SP_ALIGN => Exit::Misaligned {
+                addr: self.cpu.sp(),
+                write: false,
+            },
+            ec::BRK64 => Exit::Breakpoint {
+                pc,
+                code: iss & 0xffff,
+            },
+            // A trapped `WFI`/`WFE`: the guest is waiting, give the CPU up.
+            ec::WFX => {
+                self.cpu.set_pc(pc.wrapping_add(4));
+                Exit::Interrupted
+            }
+            ec::UNKNOWN | ec::SYSREG => {
+                if self.emulate_mrs(pc, mem) {
+                    return None;
+                }
+                Exit::IllegalInstruction { pc }
+            }
+            _ => Exit::IllegalInstruction { pc },
+        })
+    }
+
+    /// An EL0 `MRS` of a CPU identification register, which Linux traps and
+    /// emulates (`HWCAP_CPUID`): answer it as nixvm's interpreter does, so the
+    /// guest sees one CPU whichever backend runs it, and step past it.
+    fn emulate_mrs(&mut self, pc: u64, mem: &GuestMemory) -> bool {
+        let Ok(word) = mem.read_u32(pc) else {
+            return false;
+        };
+        // MRS Xt, <op0:op1:CRn:CRm:op2> — bits 31:20 = 0xD53.
+        if word & 0xFFF0_0000 != 0xD530_0000 {
+            return false;
+        }
+        let key = (word >> 5) & 0xFFFF;
+        let Some(value) = super::interp::el0_id_register(key) else {
+            return false;
+        };
+        let rt = word & 0x1f;
+        if rt != 31 {
+            self.cpu.set_x(rt, value);
+        }
+        self.cpu.set_pc(pc.wrapping_add(4));
+        true
+    }
+
+    /// One instruction, for an armed single step: its exit if it had one,
+    /// else the software-step trap.
+    fn step(&mut self, mem: &GuestMemory) -> Exit {
+        self.single_step = false;
+        let (_, exit) = self.cpu.step_to_exit();
+        if let Some(e) = exit
+            && let Some(exit) = self.exit_of(e, mem)
+        {
+            return exit;
+        }
+        Exit::DebugTrap {
+            pc: self.cpu.pc(),
+            dr6: 1 << 14,
+        }
+    }
+
+    /// Read-modify-write the system registers.
+    fn with_sysregs(&self, f: impl FnOnce(&mut SysRegs)) {
+        let mut regs = self.cpu.sysregs();
+        f(&mut regs);
+        self.cpu.set_sysregs(regs);
+    }
+}
+
+/// The EL0 user state nixvm's kernel runs a thread in: what Linux establishes
+/// for a process, plus the translation regime the bridge needs. Everything
+/// the guest can change (flags, TLS, FP control) is left alone.
+fn user_state(regs: &mut SysRegs) {
+    regs.el = El::El0;
+    regs.spsel = false;
+    regs.daif = 0;
+    regs.cpacr = CPACR_EL1;
+    regs.sctlr = SCTLR_EL1;
+    regs.tcr = TCR_EL1;
+    regs.mair = MAIR_EL1;
+    regs.vbar_el1 = ctrl::VECTORS_VA;
+    regs.cntkctl = CNTKCTL_EL1;
+    regs.cntfrq = CNTFRQ;
+}
+
+impl Vcpu for RsemuVcpu {
+    fn run(&mut self, mem: &mut GuestMemory) -> Result<Exit, VcpuError> {
+        self.sync(mem)?;
+        if self.single_step {
+            return Ok(self.step(mem));
+        }
+        let deadline = super::preempt_quantum().map(|q| crate::clock::now_monotonic() + q);
+        let mut spent = 0u64;
+        loop {
+            if self.kicked.swap(false, Ordering::Relaxed)
+                || mem.kernel_due()
+                || super::yield_due()
+                || deadline.is_some_and(|d| crate::clock::now_monotonic() >= d)
+            {
+                return Ok(Exit::Interrupted);
+            }
+            let run = self.cpu.run_to_exit(Budget::of(CHUNK));
+            spent += run.consumed.ticks;
+            if let Some(e) = run.exit {
+                if let Some(exit) = self.exit_of(e, mem) {
+                    return Ok(exit);
+                }
+            } else if run.consumed.ticks == 0 {
+                // Stalled (nothing to execute): hand the CPU back.
+                return Ok(Exit::Interrupted);
+            }
+            if spent >= MAX_TICKS {
+                return Ok(Exit::Interrupted);
+            }
+        }
+    }
+
+    fn syscall_nr(&self) -> u64 {
+        self.cpu.x(8)
+    }
+
+    fn syscall_args(&self) -> [u64; 6] {
+        std::array::from_fn(|i| self.cpu.x(i as u32))
+    }
+
+    fn set_syscall_ret(&mut self, value: u64) {
+        self.cpu.set_x(0, value);
+        self.cpu.set_pc(self.cpu.pc().wrapping_add(4));
+    }
+
+    fn reg(&self, idx: usize) -> u64 {
+        if idx < 31 {
+            self.cpu.x(idx as u32)
+        } else {
+            self.cpu.sp()
+        }
+    }
+
+    fn set_reg(&mut self, idx: usize, value: u64) {
+        if idx < 31 {
+            self.cpu.set_x(idx as u32, value);
+        } else {
+            self.cpu.set_sp(value);
+        }
+    }
+
+    fn pc(&self) -> u64 {
+        self.cpu.pc()
+    }
+
+    fn set_pc(&mut self, pc: u64) {
+        self.cpu.set_pc(pc);
+    }
+
+    fn syscall_ip(&self) -> u64 {
+        self.cpu.pc().wrapping_add(4) // past the `svc`
+    }
+
+    fn sp(&self) -> u64 {
+        self.cpu.sp()
+    }
+
+    fn set_sp(&mut self, sp: u64) {
+        self.cpu.set_sp(sp);
+    }
+
+    /// `NZCV` in bits 31:28, as the interpreter reports `PSTATE`.
+    fn rflags(&self) -> u64 {
+        u64::from(self.cpu.sysregs().nzcv.0 & 0xF000_0000)
+    }
+
+    fn set_rflags(&mut self, value: u64) {
+        self.with_sysregs(|r| r.nzcv = Nzcv((value as u32) & 0xF000_0000));
+    }
+
+    /// Linux's `fpsimd_context` payload, as the interpreter lays it out:
+    /// `fpsr`, `fpcr` (u32 each), then `V0`–`V31`.
+    fn simd_state(&self) -> Vec<u8> {
+        let regs = self.cpu.sysregs();
+        let mut out = Vec::with_capacity(8 + 32 * 16);
+        out.extend_from_slice(&(regs.fpsr as u32).to_le_bytes());
+        out.extend_from_slice(&(regs.fpcr as u32).to_le_bytes());
+        for i in 0..32 {
+            out.extend_from_slice(&self.cpu.v(i).to_le_bytes());
+        }
+        out
+    }
+
+    fn set_simd_state(&mut self, bytes: &[u8]) {
+        if bytes.len() < 8 + 32 * 16 {
+            return;
+        }
+        let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        // The same writable bits the interpreter keeps.
+        let (fpsr, fpcr) = (
+            u64::from(word(0)) & 0x0800_009F,
+            u64::from(word(4)) & 0x07C8_0000,
+        );
+        self.with_sysregs(|r| {
+            r.fpsr = fpsr;
+            r.fpcr = fpcr;
+        });
+        for i in 0..32 {
+            let off = 8 + i * 16;
+            let v = u128::from_le_bytes(bytes[off..off + 16].try_into().unwrap());
+            self.cpu.set_v(i as u32, v);
+        }
+    }
+
+    fn set_tls(&mut self, value: u64) {
+        self.with_sysregs(|r| r.tpidr_el0 = value);
+    }
+
+    fn set_single_step(&mut self, on: bool) {
+        self.single_step = on;
+    }
+
+    fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
+        let cpu = Cpu::new(part());
+        cpu.set_exit_mask(self.cpu.exit_mask());
+        if let Some(pool) = &self.pool {
+            cpu.attach_space(pool.space());
+        }
+        for i in 0..31 {
+            cpu.set_x(i, self.cpu.x(i));
+        }
+        for i in 0..32 {
+            cpu.set_v(i, self.cpu.v(i));
+        }
+        // After the space: attaching one resets the TLB, and the system
+        // registers carry `SP_EL0`, `TPIDR_EL0`, `NZCV` and FP control.
+        cpu.set_sysregs(self.cpu.sysregs());
+        cpu.set_pc(self.cpu.pc());
+        Ok(Box::new(Self {
+            cpu,
+            pool: self.pool.clone(),
+            ttbr0: self.ttbr0,
+            space_id: self.space_id,
+            tlb_gen: self.tlb_gen,
+            // The child runs on its own (forked) tables.
+            flush: true,
+            kicked: Arc::new(AtomicBool::new(false)),
+            single_step: false,
+        }))
+    }
+
+    fn reset(&mut self, entry: u64, sp: u64) {
+        for i in 0..31 {
+            self.cpu.set_x(i, 0);
+        }
+        for i in 0..32 {
+            self.cpu.set_v(i, 0);
+        }
+        self.with_sysregs(|r| {
+            user_state(r);
+            r.nzcv = Nzcv(0);
+            r.tpidr_el0 = 0;
+            r.tpidrro_el0 = 0;
+            r.fpcr = 0;
+            r.fpsr = 0;
+        });
+        self.cpu.set_pc(entry);
+        self.cpu.set_sp(sp);
+        self.single_step = false;
+        // execve freed the old image's tables.
+        self.flush = true;
+    }
+
+    fn flush_tlb(&mut self) {
+        self.flush = true;
+    }
+
+    fn kicker(&self) -> Option<Kick> {
+        let kicked = Arc::clone(&self.kicked);
+        Some(Arc::new(move || kicked.store(true, Ordering::Relaxed)))
+    }
+}
