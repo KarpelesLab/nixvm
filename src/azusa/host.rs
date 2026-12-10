@@ -15,18 +15,27 @@
 //! package's file each for as long as the mount lives (they're allocated
 //! per package, never reused). So they're marked unchanging
 //! ([`Passthrough::unchanging`]) for the page cache, which keeps their pages
-//! across processes as it does [`ApkgFs`](crate::fs::ApkgFs)'s. Only files
-//! *inside* a package directory are: the top-level names that do change —
-//! the unversioned links (repointed when a new version is installed) and
-//! `ld.so.cache` (rebuilt with the index) — are not, and the page cache
-//! refuses a file's contents when the name was repointed between its `stat`
-//! and its open ([`PageSource::inode`](crate::fs::PageSource::inode)).
+//! across processes as it does [`ApkgFs`](crate::fs::ApkgFs)'s, and the
+//! passthrough remembers what each name led to rather than walking it again
+//! (a walk is a system call per component). Only package directories and
+//! what's inside them are: the top-level names that do change — the
+//! unversioned links (repointed when a new version is installed),
+//! `ld.so.cache` (rebuilt with the index), a package not installed yet —
+//! are not, and the page cache refuses a file's contents when the name was
+//! repointed between its `stat` and its open
+//! ([`PageSource::inode`](crate::fs::PageSource::inode)). A name through an
+//! unversioned link keeps leading where it first did for the rest of the
+//! run, as it does with the index (opened once per run).
+//!
+//! The daemon dying mid-run makes the guest's next reads of what it hasn't
+//! read yet fail (`ENOTCONN`, or `SIGBUS` on a mapping's page); a wedged
+//! daemon blocks the guest thread reading it, as it would any host process.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::Arch;
-use crate::fs::Passthrough;
+use crate::fs::{NodeKind, Passthrough};
 
 /// Where the apkg daemon mounts the packages on the host.
 pub const HOST_PKG_MAIN: &str = "/pkg/main";
@@ -171,7 +180,15 @@ pub(crate) fn full_name(dir: &Path, name: &str) -> std::io::Result<String> {
 /// `dir` as the guest's `/pkg/main`: read-only, and the files inside its
 /// package directories unchanging (see the [module docs](self)).
 pub(crate) fn mount(dir: &Path) -> Passthrough {
-    Passthrough::read_only(dir).unchanging(|path| path.len() >= 2)
+    Passthrough::read_only(dir).unchanging(unchanging)
+}
+
+/// What of the host's `/pkg/main` never changes: everything inside a
+/// package's directory, and those directories (the full, versioned names);
+/// not its other top-level names — the unversioned links, `ld.so.cache` —
+/// nor what isn't there at the top (a package not installed yet).
+fn unchanging(path: &[String], kind: Option<NodeKind>) -> bool {
+    path.len() >= 2 || (path.len() == 1 && kind == Some(NodeKind::Dir))
 }
 
 #[cfg(test)]
@@ -265,6 +282,36 @@ mod tests {
         }
         assert!(fs.page_source("p.core.1.0.linux.amd64/bin").is_none());
         assert!(fs.write_at("ld.so.cache", 0, b"x").is_err());
+
+        // What's inside a package, the package's directory, and nothing
+        // inside a package are remembered; the top-level names that change
+        // are not.
+        assert!(fs.stat("p.core.linux.amd64/bin/nope").is_none());
+        assert!(fs.stat("p.core.1.0.linux.amd64").is_some());
+        assert!(fs.stat("ld.so.cache").is_some());
+        assert!(fs.stat("q.core.linux.amd64").is_none());
+        assert_eq!(
+            fs.readlink("p.core.linux.amd64").unwrap(),
+            "p.core.1.0.linux.amd64"
+        );
+        std::fs::write(tmp.join("p.core.1.0.linux.amd64/bin/nope"), b"").unwrap();
+        std::fs::create_dir(tmp.join("p.core.2.0.linux.amd64")).unwrap();
+        std::fs::remove_file(tmp.join("p.core.linux.amd64")).unwrap();
+        std::os::unix::fs::symlink("p.core.2.0.linux.amd64", tmp.join("p.core.linux.amd64"))
+            .unwrap();
+        std::fs::write(tmp.join("ld.so.cache"), b"rebuilt").unwrap();
+        std::fs::write(tmp.join("q.core.linux.amd64"), b"").unwrap();
+        assert!(
+            fs.stat("p.core.linux.amd64/bin/nope").is_none(),
+            "remembered"
+        );
+        assert_eq!(fs.stat("ld.so.cache").unwrap().size, 7, "looked up again");
+        assert!(fs.stat("q.core.linux.amd64").is_some(), "looked up again");
+        assert_eq!(
+            fs.readlink("p.core.linux.amd64").unwrap(),
+            "p.core.2.0.linux.amd64",
+            "a top-level link is read again"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

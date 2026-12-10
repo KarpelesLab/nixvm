@@ -357,8 +357,39 @@ pub struct Passthrough {
     charged: std::collections::HashMap<(u64, u64), u64>,
     /// Which regular files never change, by their path as walked (see
     /// [`Self::unchanging`]); `None`: none is said to.
-    unchanging: Option<fn(&[String]) -> bool>,
+    unchanging: Option<Unchanging>,
+    /// What was found of the unchanging files, by the path asked for.
+    memo: Memo,
+    /// The mount root could only be opened `O_PATH` (see [`Self::root_fd`]).
+    root_path_only: std::sync::atomic::AtomicBool,
 }
+
+/// Which nodes of a read-only mapping never change ([`Passthrough::unchanging`]):
+/// given a node's path, one name per component, and its kind (`None`: there
+/// is nothing there).
+pub type Unchanging = fn(&[String], Option<NodeKind>) -> bool;
+
+/// The `stat`s and open files of an unchanging mapping's files
+/// ([`Passthrough::unchanging`]), kept: every operation of a passthrough
+/// walks its path from the mount root, a system call per component (more
+/// on a FUSE mount: a directory's open is a round trip to its daemon), and
+/// a program's loader and mappings ask after the same few files many times.
+/// A name that led to an unchanging node keeps leading to it for as long as
+/// the mapping is mounted (as the package index a run opens does), and one
+/// that led nowhere, at a path the [`Unchanging`] function accepts as asked
+/// for nothing there, keeps leading nowhere (a loader probes many
+/// directories for each library).
+#[derive(Debug, Default)]
+struct Memo {
+    /// `None`: not there.
+    stat: std::collections::HashMap<String, Option<Attrs>>,
+    links: std::collections::HashMap<String, String>,
+    files: std::collections::HashMap<String, Arc<HostFile>>,
+}
+
+/// The most `stat`s and open files [`Memo`] keeps (then it starts over).
+const MEMO_STATS: usize = 1 << 16;
+const MEMO_FILES: usize = 256;
 
 /// What a new directory entry is charged, since it takes host disk too.
 const ENTRY_COST: u64 = 4096;
@@ -378,6 +409,8 @@ impl Passthrough {
             dev: None,
             protected: Protected::default(),
             unchanging: None,
+            memo: Memo::default(),
+            root_path_only: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -393,28 +426,34 @@ impl Passthrough {
             dev: None,
             protected: Protected::default(),
             unchanging: None,
+            memo: Memo::default(),
+            root_path_only: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// Declare that the regular files of this read-only mapping whose path
-    /// `unchanging` accepts never change while it's mounted: their contents
-    /// are then a [`PageSource`] ([`MountFs::page_source`]), so the page
-    /// cache keeps their pages across unmaps, as it does a package's, for the
-    /// next process to map or exec them. `unchanging` is given the path as
-    /// it was walked — symlinks followed, one name per component from the
-    /// mapped directory — not the one asked for.
+    /// Declare which nodes of this read-only mapping never change while
+    /// it's mounted: those `unchanging` accepts, given their path as it was
+    /// walked — symlinks followed, one name per component from the mapped
+    /// directory — and kind. An unchanging regular file's contents are then a
+    /// [`PageSource`] ([`MountFs::page_source`]), so the page cache keeps its
+    /// pages across unmaps, as it does a package's, for the next process to
+    /// map or exec it; and what a name led to — an unchanging node, or
+    /// nothing at a path `unchanging` accepts (as asked) for nothing — is
+    /// remembered rather than walked again from the mapped directory, which
+    /// costs a system call per component.
     ///
     /// The caller vouches for it (a host directory whose files are
-    /// immutable, like the apkg daemon's `/pkg/main`): a file that did change
-    /// would show the guest its old pages. Ignored for a writable mapping.
+    /// immutable, like the apkg daemon's `/pkg/main`): a node that did change
+    /// would show the guest its old self. Ignored for a writable mapping.
     ///
     /// ```no_run
-    /// # use nixvm::fs::Passthrough;
-    /// // Everything inside a top-level directory; not the top-level files.
-    /// let pkgs = Passthrough::read_only("/pkg/main").unchanging(|path| path.len() >= 2);
+    /// # use nixvm::fs::{NodeKind, Passthrough};
+    /// // Everything inside a top-level directory, and those directories.
+    /// let pkgs = Passthrough::read_only("/pkg/main")
+    ///     .unchanging(|path, kind| path.len() >= 2 || kind == Some(NodeKind::Dir));
     /// ```
     #[must_use]
-    pub fn unchanging(mut self, unchanging: fn(&[String]) -> bool) -> Self {
+    pub fn unchanging(mut self, unchanging: Unchanging) -> Self {
         self.unchanging = Some(unchanging);
         self
     }
@@ -593,6 +632,47 @@ impl Passthrough {
         raw_linkat(old_parent.as_raw_fd(), &cold, new_parent.as_raw_fd(), &cnew)
     }
 
+    /// The unchanging function, if this mapping has one and is read-only.
+    fn unchanging_fn(&self) -> Option<Unchanging> {
+        self.unchanging.filter(|_| self.read_only)
+    }
+
+    /// Regular file `rel`, open, if it's an unchanging one
+    /// ([`Self::unchanging`]): kept open for the next ask ([`Memo`]).
+    fn unchanging_file(&mut self, rel: &str) -> Option<Arc<HostFile>> {
+        let unchanging = self.unchanging_fn()?;
+        if let Some(f) = self.memo.files.get(rel) {
+            return Some(Arc::clone(f));
+        }
+        let (parent, name, mut path) = self.resolve_traced(rel, true, false).ok()?;
+        path.push(name);
+        if !unchanging(&path, Some(NodeKind::File)) {
+            return None;
+        }
+        let cname = cstr(path.last()?).ok()?;
+        let fd = raw_openat(
+            parent.as_raw_fd(),
+            &cname,
+            sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
+            0,
+        )
+        .ok()?;
+        let file = fs::File::from(fd);
+        let m = file.metadata().ok()?;
+        if !m.is_file() {
+            return None;
+        }
+        let f = Arc::new(HostFile {
+            file,
+            inode: m.ino(),
+        });
+        if self.memo.files.len() >= MEMO_FILES {
+            self.memo.files.clear();
+        }
+        self.memo.files.insert(rel.to_string(), Arc::clone(&f));
+        Some(f)
+    }
+
     fn deny_if_ro(&self) -> io::Result<()> {
         if self.read_only {
             Err(io::Error::from_raw_os_error(30)) // EROFS
@@ -612,18 +692,27 @@ impl Passthrough {
     /// `O_PATH` on Linux instead — enough to walk from, `stat` and look
     /// names up in, though not to list.
     fn root_fd(&self) -> io::Result<OwnedFd> {
-        let f = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(sys::O_DIRECTORY)
-            .open(&self.root);
-        #[cfg(any(target_os = "linux", nixvm_linux))]
-        let f = match f {
-            Err(e) if e.raw_os_error() == Some(1) => fs::OpenOptions::new()
+        use std::sync::atomic::Ordering::Relaxed;
+        let open = |flags| {
+            fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(sys::O_DIRECTORY | sys::O_PATH)
-                .open(&self.root),
-            f => f,
+                .custom_flags(flags)
+                .open(&self.root)
         };
+        #[cfg(any(target_os = "linux", nixvm_linux))]
+        let f = if self.root_path_only.load(Relaxed) {
+            open(sys::O_DIRECTORY | sys::O_PATH)
+        } else {
+            match open(sys::O_DIRECTORY) {
+                Err(e) if e.raw_os_error() == Some(1) => {
+                    self.root_path_only.store(true, Relaxed);
+                    open(sys::O_DIRECTORY | sys::O_PATH)
+                }
+                f => f,
+            }
+        };
+        #[cfg(not(any(target_os = "linux", nixvm_linux)))]
+        let f = open(sys::O_DIRECTORY);
         Ok(OwnedFd::from(f.map_err(normalize_errno)?))
     }
 
@@ -838,6 +927,32 @@ impl PageSource for HostFile {
     }
 }
 
+/// `lstat` of `cname` in directory `parent`.
+fn stat_at(parent: &OwnedFd, cname: &CStr) -> Option<Attrs> {
+    let parent = parent.as_raw_fd();
+    // O_NONBLOCK so a FIFO (or other special file) opens immediately for the
+    // fstat instead of blocking forever waiting for a peer.
+    match raw_openat(
+        parent,
+        cname,
+        sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
+        0,
+    ) {
+        Ok(fd) => {
+            let m = fs::File::from(fd).metadata().ok()?;
+            Some(attrs_of(&m))
+        }
+        Err(e) if e.raw_os_error() == Some(sys::ELOOP) => {
+            // The final component is itself a symlink: describe the
+            // link (matches `symlink_metadata`/`lstat`), not its target.
+            let fd = open_symlink_itself(parent, cname).ok()?;
+            let m = fs::File::from(fd).metadata().ok()?;
+            Some(attrs_of(&m))
+        }
+        Err(_) => None,
+    }
+}
+
 fn kind_of(m: &fs::Metadata) -> NodeKind {
     let t = m.file_type();
     if t.is_dir() {
@@ -904,32 +1019,45 @@ impl MountFs for Passthrough {
             let m = fs::File::from(fd).metadata().ok()?;
             return Some(attrs_of(&m));
         }
-        let (parent, name) = self.resolve(rel, false, false).ok()?;
-        let cname = cstr(&name).ok()?;
-        // O_NONBLOCK so a FIFO (or other special file) opens immediately for the
-        // fstat instead of blocking forever waiting for a peer.
-        match raw_openat(
-            parent.as_raw_fd(),
-            &cname,
-            sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
-            0,
-        ) {
-            Ok(fd) => {
-                let m = fs::File::from(fd).metadata().ok()?;
-                Some(attrs_of(&m))
-            }
-            Err(e) if e.raw_os_error() == Some(sys::ELOOP) => {
-                // The final component is itself a symlink: describe the
-                // link (matches `symlink_metadata`/`lstat`), not its target.
-                let fd = open_symlink_itself(parent.as_raw_fd(), &cname).ok()?;
-                let m = fs::File::from(fd).metadata().ok()?;
-                Some(attrs_of(&m))
-            }
-            Err(_) => None,
+        let unchanging = self.unchanging_fn();
+        let Some(unchanging) = unchanging else {
+            let (parent, name) = self.resolve(rel, false, false).ok()?;
+            return stat_at(&parent, &cstr(&name).ok()?);
+        };
+        if let Some(a) = self.memo.stat.get(rel) {
+            return a.clone();
         }
+        // Kept if it's an unchanging node (by the path walked), or nothing
+        // at a path the function accepts for nothing as asked.
+        let missing =
+            || Self::split_rel(rel).is_ok_and(|asked| unchanging(&Vec::from(asked), None));
+        let (attrs, keep) = match self.resolve_traced(rel, false, false) {
+            Ok((parent, name, mut path)) => {
+                let cname = cstr(&name).ok()?;
+                path.push(name);
+                let a = stat_at(&parent, &cname);
+                let keep = match &a {
+                    Some(a) => unchanging(&path, Some(a.kind)),
+                    None => missing(),
+                };
+                (a, keep)
+            }
+            Err(_) => (None, missing()),
+        };
+        if keep {
+            if self.memo.stat.len() >= MEMO_STATS {
+                self.memo.stat.clear();
+            }
+            self.memo.stat.insert(rel.to_string(), attrs.clone());
+        }
+        attrs
     }
 
     fn read_at(&mut self, rel: &str, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(f) = self.unchanging_file(rel) {
+            use std::os::unix::fs::FileExt;
+            return f.file.read_at(buf, off);
+        }
         let (parent, name) = self.resolve(rel, true, false)?;
         let cname = cstr(&name)?;
         let fd = raw_openat(
@@ -945,28 +1073,7 @@ impl MountFs for Passthrough {
     }
 
     fn page_source(&mut self, rel: &str) -> Option<Arc<dyn PageSource>> {
-        let unchanging = self.unchanging.filter(|_| self.read_only)?;
-        let (parent, name, mut path) = self.resolve_traced(rel, true, false).ok()?;
-        path.push(name);
-        if !unchanging(&path) {
-            return None;
-        }
-        let cname = cstr(path.last()?).ok()?;
-        let fd = raw_openat(
-            parent.as_raw_fd(),
-            &cname,
-            sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
-            0,
-        )
-        .ok()?;
-        let file = fs::File::from(fd);
-        let m = file.metadata().ok()?;
-        m.is_file().then(|| {
-            Arc::new(HostFile {
-                file,
-                inode: m.ino(),
-            }) as Arc<dyn PageSource>
-        })
+        self.unchanging_file(rel).map(|f| f as Arc<dyn PageSource>)
     }
 
     fn seek_data(&mut self, rel: &str, off: u64, size: u64, hole: bool) -> io::Result<u64> {
@@ -1242,11 +1349,25 @@ impl MountFs for Passthrough {
         if Self::split_rel(rel)?.is_empty() {
             return Err(io::Error::from_raw_os_error(22)); // EINVAL
         }
-        let (parent, name) = self.resolve(rel, false, false)?;
+        let unchanging = self.unchanging_fn();
+        if unchanging.is_some()
+            && let Some(t) = self.memo.links.get(rel)
+        {
+            return Ok(t.clone());
+        }
+        let (parent, name, mut path) = self.resolve_traced(rel, false, false)?;
         let cname = cstr(&name)?;
-        raw_readlinkat(parent.as_raw_fd(), &cname)?.ok_or_else(|| {
+        let target = raw_readlinkat(parent.as_raw_fd(), &cname)?.ok_or_else(|| {
             io::Error::from_raw_os_error(22) // EINVAL: not a symlink
-        })
+        })?;
+        path.push(name);
+        if unchanging.is_some_and(|f| f(&path, Some(NodeKind::Symlink))) {
+            if self.memo.links.len() >= MEMO_STATS {
+                self.memo.links.clear();
+            }
+            self.memo.links.insert(rel.to_string(), target.clone());
+        }
+        Ok(target)
     }
 
     fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
