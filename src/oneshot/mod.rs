@@ -5,12 +5,14 @@
 //! that holds nothing of the host's:
 //!
 //! * the input files' bytes, copied into memory and mounted read-only at
-//!   [`IN_DIR`] — the guest never holds a handle on a host file;
+//!   [`IN_DIR`] — the guest never holds a handle on a host file — and URL
+//!   inputs ([`Job::input_url`]): files there too, whose reads the host
+//!   serves from the URL ([`crate::fs::urlfs`]), the guest still offline;
 //! * an empty in-memory [`OUT_DIR`] for the tool to write into;
 //! * no `/work`, no host directory bound anywhere, no network
 //!   ([`Network::None`]: loopback inside the VM) unless the job asks for it
-//!   ([`Job::network`], for a URL input), a wall-time limit and a memory
-//!   ceiling.
+//!   ([`Job::network`], for a streaming URL such as `rtsp://`), a wall-time
+//!   limit and a memory ceiling.
 //!
 //! When the command ends the VM is gone — every process in it, every file it
 //! wrote — and what comes back is only what was asked for: the regular file
@@ -44,7 +46,8 @@ use std::io::Write;
 use std::time::Duration;
 
 use crate::azusa::Azusa;
-use crate::fs::{MountFs, NodeKind, ReadOnly, Shared, TmpFs};
+use crate::fs::urlfs::{UrlClient, UrlFs};
+use crate::fs::{Attrs, DirEntry, MountFs, NodeKind, PageSource, ReadOnly, Shared, TmpFs};
 use crate::sandbox::{Capture, LimitHit, Network, Sandbox};
 
 pub mod args;
@@ -63,6 +66,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_MEM: u64 = 2 << 30;
 /// The default cap on the output brought back ([`Job::max_output`]): 1 GiB.
 pub const DEFAULT_MAX_OUTPUT: u64 = 1 << 30;
+/// The default cap on what URL inputs fetch ([`Job::max_fetch`]): 1 GiB.
+pub const DEFAULT_MAX_FETCH: u64 = crate::fs::urlfs::DEFAULT_MAX_FETCH;
 
 type Sink = Box<dyn Write + Send>;
 
@@ -70,6 +75,9 @@ type Sink = Box<dyn Write + Send>;
 pub struct Job {
     command: Vec<String>,
     inputs: Vec<(String, Vec<u8>)>,
+    urls: Vec<(String, String)>,
+    url_client: Option<UrlClient>,
+    max_fetch: u64,
     stdin: Option<Vec<u8>>,
     output: Option<String>,
     also: Vec<String>,
@@ -96,6 +104,8 @@ impl std::fmt::Debug for Job {
                     .map(|(n, d)| (n, d.len()))
                     .collect::<Vec<_>>(),
             )
+            .field("urls", &self.urls)
+            .field("max_fetch", &self.max_fetch)
             .field("stdin", &self.stdin.as_ref().map(Vec::len))
             .field("output", &self.output)
             .field("also", &self.also)
@@ -130,6 +140,11 @@ pub struct Outcome {
     pub files: Vec<OutFile>,
     /// What else was in [`OUT_DIR`], left behind: `(name, why)`.
     pub ignored: Vec<(String, &'static str)>,
+    /// The body bytes the URL inputs fetched ([`Job::input_url`]).
+    pub fetched: u64,
+    /// Why the last read of a URL input that failed did, if one did (the
+    /// tool only saw an I/O error).
+    pub fetch_error: Option<String>,
 }
 
 impl Outcome {
@@ -158,6 +173,9 @@ pub enum Error {
     Refused { name: String, why: &'static str },
     /// The output is larger than [`Job::max_output`].
     TooLarge { limit: u64 },
+    /// A URL input couldn't be opened ([`Job::input_url`]): refused, not
+    /// there, unreachable. Nothing ran.
+    Fetch { url: String, error: std::io::Error },
 }
 
 impl std::fmt::Display for Error {
@@ -169,6 +187,8 @@ impl std::fmt::Display for Error {
             Self::MissingOutput(n) => write!(f, "the command wrote no `{n}`"),
             Self::Refused { name, why } => write!(f, "output `{name}` refused: {why}"),
             Self::TooLarge { limit } => write!(f, "the output is over {limit} bytes"),
+            // The error names the URL.
+            Self::Fetch { error, .. } => write!(f, "{error}"),
         }
     }
 }
@@ -192,6 +212,9 @@ impl Job {
         Self {
             command: command.into_iter().map(Into::into).collect(),
             inputs: Vec::new(),
+            urls: Vec::new(),
+            url_client: None,
+            max_fetch: DEFAULT_MAX_FETCH,
             stdin: None,
             output: None,
             also: Vec::new(),
@@ -212,6 +235,35 @@ impl Job {
     #[must_use]
     pub fn input(mut self, name: impl Into<String>, data: Vec<u8>) -> Self {
         self.inputs.push((name.into(), data));
+        self
+    }
+
+    /// Give the guest `url` (`http://` or `https://`) as `/in/<name>`
+    /// (read-only): a file whose reads the host serves from the URL, by range
+    /// requests as the tool reads ([`crate::fs::urlfs`]), so ffprobe reads a
+    /// video's header and index, not the whole video. The guest gets no
+    /// network for it. Only public addresses are fetched from; the URL is
+    /// opened (one request) when the job runs, and a URL that can't be is an
+    /// [`Error::Fetch`] before anything runs.
+    #[must_use]
+    pub fn input_url(mut self, name: impl Into<String>, url: impl Into<String>) -> Self {
+        self.urls.push((name.into(), url.into()));
+        self
+    }
+
+    /// The most the URL inputs may fetch, in body bytes, together: past it
+    /// a read fails (`EFBIG`). 1 GiB by default.
+    #[must_use]
+    pub fn max_fetch(mut self, bytes: u64) -> Self {
+        self.max_fetch = bytes;
+        self
+    }
+
+    /// Open the URL inputs with `client` (its own budget, timeouts, address
+    /// policy) rather than one made with [`max_fetch`](Self::max_fetch).
+    #[must_use]
+    pub fn url_client(mut self, client: UrlClient) -> Self {
+        self.url_client = Some(client);
         self
     }
 
@@ -249,8 +301,10 @@ impl Job {
         self
     }
 
-    /// Let the guest reach the internet ([`Network::Host`]), for a URL
-    /// input. Off by default: loopback only.
+    /// Let the guest reach the internet ([`Network::Host`]), for a URL the
+    /// tool opens itself (a stream: `rtsp://`, ...; an http(s) file is better
+    /// given as [`input_url`](Self::input_url)). Off by default: loopback
+    /// only.
     #[must_use]
     pub fn network(mut self, yes: bool) -> Self {
         self.network = yes;
@@ -310,10 +364,23 @@ impl Job {
         self
     }
 
-    /// The read-only input filesystem.
-    fn inputs_fs(&self) -> Result<TmpFs, Error> {
+    /// The read-only input filesystem: the byte inputs, and the URL inputs
+    /// opened with `client`.
+    fn inputs_fs(&self, client: &UrlClient) -> Result<Inputs, Error> {
         let mut fs = TmpFs::new();
         let _ = fs.set_mode("", 0o755);
+        let mut urls = UrlFs::new();
+        for (name, url) in &self.urls {
+            if !plain_name(name) || self.inputs.iter().any(|(n, _)| n == name) {
+                return Err(Error::BadName(name.clone()));
+            }
+            let file = client.open(url).map_err(|error| Error::Fetch {
+                url: url.clone(),
+                error,
+            })?;
+            urls.add(name.clone(), file)
+                .map_err(|_| Error::BadName(name.clone()))?;
+        }
         for (name, data) in &self.inputs {
             if !plain_name(name) || fs.stat(name).is_some() {
                 return Err(Error::BadName(name.clone()));
@@ -325,7 +392,7 @@ impl Job {
                 off += fs.write_at(name, off as u64, &data[off..]).map_err(io)?;
             }
         }
-        Ok(fs)
+        Ok(Inputs { mem: fs, urls })
     }
 
     /// Run the job in a fresh root of `az`'s packages.
@@ -343,7 +410,11 @@ impl Job {
                 return Err(Error::BadName(name.clone()));
             }
         }
-        let inputs = std::sync::Mutex::new(Some(self.inputs_fs()?));
+        let client = self
+            .url_client
+            .clone()
+            .unwrap_or_else(|| UrlClient::new().max_fetch(self.max_fetch));
+        let inputs = std::sync::Mutex::new(Some(self.inputs_fs(&client)?));
         let out = Shared::new(TmpFs::new());
         let out_guest = out.clone();
         let (cap_out, cap_err) = (Capture::new(), Capture::new());
@@ -360,7 +431,10 @@ impl Job {
             // Made once per run; a second run of this builder (there is
             // none) would get an empty /in.
             .mount(IN_DIR, move || {
-                let fs = inputs.lock().unwrap().take().unwrap_or_default();
+                let fs = inputs.lock().unwrap().take().unwrap_or_else(|| Inputs {
+                    mem: TmpFs::new(),
+                    urls: UrlFs::new(),
+                });
                 Box::new(ReadOnly::new(fs)) as Box<dyn MountFs>
             })
             .mount(OUT_DIR, move || {
@@ -394,6 +468,8 @@ impl Job {
             stderr: cap_err.contents(),
             files: Vec::new(),
             ignored: Vec::new(),
+            fetched: client.fetched(),
+            fetch_error: client.last_error(),
         };
         if outcome.success() && !outputs.is_empty() {
             let mut fs = out.lock();
@@ -431,4 +507,70 @@ pub(crate) fn read_all(fs: &mut dyn MountFs, rel: &str, max: u64) -> Result<Vec<
     }
     buf.truncate(done);
     Ok(buf)
+}
+
+/// [`IN_DIR`]: the byte inputs (a tmpfs) and the URL inputs side by side,
+/// mounted [`ReadOnly`].
+#[derive(Debug)]
+struct Inputs {
+    mem: TmpFs,
+    urls: UrlFs,
+}
+
+/// Added to a URL input's inode, to keep it apart from the tmpfs's (the
+/// page cache tells files apart by inode).
+const URL_INODES: u64 = 1 << 48;
+
+impl Inputs {
+    /// Whether `rel` is a URL input.
+    fn is_url(&mut self, rel: &str) -> bool {
+        !rel.trim_matches('/').is_empty() && self.urls.stat(rel).is_some()
+    }
+}
+
+impl MountFs for Inputs {
+    fn stat(&mut self, rel: &str) -> Option<Attrs> {
+        if self.is_url(rel) {
+            let mut a = self.urls.stat(rel)?;
+            a.inode += URL_INODES;
+            return Some(a);
+        }
+        self.mem.stat(rel)
+    }
+
+    fn read_at(&mut self, rel: &str, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.is_url(rel) {
+            return self.urls.read_at(rel, off, buf);
+        }
+        self.mem.read_at(rel, off, buf)
+    }
+
+    fn readdir(&mut self, rel: &str) -> std::io::Result<Vec<DirEntry>> {
+        let mut list = self.mem.readdir(rel)?;
+        if rel.trim_matches('/').is_empty() {
+            list.extend(self.urls.readdir(rel)?.into_iter().map(|mut e| {
+                e.inode += URL_INODES;
+                e
+            }));
+        }
+        Ok(list)
+    }
+
+    fn page_source(&mut self, rel: &str) -> Option<std::sync::Arc<dyn PageSource>> {
+        if self.is_url(rel) {
+            return self.urls.page_source(rel);
+        }
+        self.mem.page_source(rel)
+    }
+
+    fn readlink(&mut self, rel: &str) -> std::io::Result<String> {
+        self.mem.readlink(rel)
+    }
+
+    fn getxattr(&mut self, rel: &str, name: &str) -> std::io::Result<Vec<u8>> {
+        if self.is_url(rel) {
+            return self.urls.getxattr(rel, name);
+        }
+        self.mem.getxattr(rel, name)
+    }
 }

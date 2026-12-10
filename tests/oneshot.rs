@@ -3,7 +3,7 @@
 //! Like `tests/azusa.rs`, these need the AzusaOS package database, cached
 //! (`NIXVM_APKG_CACHE`, else `~/.nixvm/apkg`) or downloadable; without
 //! either they print `skipping` and pass. `NIXVM_AZUSA_TESTS=0` skips them.
-//! The URL test also needs the internet: offline, it prints `skipping`.
+//! The URL tests also need the internet: offline, they print `skipping`.
 
 #![cfg(feature = "apkg")]
 
@@ -335,31 +335,43 @@ fn online(host: &str) -> bool {
     addrs.any(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(10)).is_ok())
 }
 
+/// A short Ogg file on Wikimedia Commons, read as a URL input.
+const OGG_HOST: &str = "upload.wikimedia.org";
+const OGG_URL: &str = "https://upload.wikimedia.org/wikipedia/commons/c/c8/Example.ogg";
+
+/// The database, if `test` can run: it needs the internet too.
+fn open_online(test: &str) -> Option<Azusa> {
+    let az = open(test)?;
+    if !online(OGG_HOST) {
+        eprintln!("{test}: skipping: {OGG_HOST} is unreachable (offline?)");
+        return None;
+    }
+    Some(az)
+}
+
 #[test]
 fn ffprobe_an_https_url() {
-    const HOST: &str = "upload.wikimedia.org";
-    const URL: &str = "https://upload.wikimedia.org/wikipedia/commons/c/c8/Example.ogg";
-    let Some(az) = open("ffprobe_an_https_url") else {
+    let Some(az) = open_online("ffprobe_an_https_url") else {
         return;
     };
-    if !online(HOST) {
-        eprintln!("ffprobe_an_https_url: skipping: {HOST} is unreachable (offline?)");
-        return;
-    }
     let argv: Vec<String> = [
         "-v",
         "error",
         "-show_entries",
-        "format=format_name,duration",
+        "format=format_name,duration,size",
         "-of",
         "default=nw=1",
-        URL,
+        OGG_URL,
     ]
     .map(String::from)
     .to_vec();
     let plan = args::ffprobe(&argv, &|p| p.is_file()).unwrap();
-    assert!(plan.network, "a URL input makes the run networked");
-    assert_eq!(plan.argv.last().unwrap(), URL);
+    assert!(
+        !plan.network,
+        "an http(s) URL is a file: the run stays offline"
+    );
+    assert_eq!(plan.argv.last().unwrap(), "/in/Example.ogg");
+    assert_eq!(plan.urls, vec![("Example.ogg".into(), OGG_URL.into())]);
     assert_eq!(plan.inputs, []);
     let out = plan
         .job(1 << 20)
@@ -371,6 +383,135 @@ fn ffprobe_an_https_url() {
     assert!(out.success(), "{report}{}", text(&out.stderr));
     assert!(report.contains("format_name=ogg"), "{report}");
     assert!(report.contains("duration=6.1"), "{report}");
+    assert!(report.contains("size=104793"), "{report}");
+    assert!(out.fetched > 0 && out.fetched <= 104_793, "{}", out.fetched);
+    assert!(out.fetch_error.is_none());
+}
+
+/// A URL input is read by the host: the guest itself can't reach the
+/// network.
+#[test]
+fn a_url_input_leaves_the_guest_offline() {
+    let Some(az) = open_online("a_url_input_leaves_the_guest_offline") else {
+        return;
+    };
+    let script = "ffprobe -v error -show_entries format=format_name -of csv=p=0 /in/x.ogg; \
+                  if wget -T 5 -q -O /dev/null http://upload.wikimedia.org/; \
+                  then echo online; else echo offline; fi";
+    let out = Job::new(["sh", "-c", script])
+        .input_url("x.ogg", OGG_URL)
+        .timeout(Duration::from_secs(120))
+        .run(&az)
+        .unwrap();
+    assert!(out.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "ogg\noffline\n");
+}
+
+/// ffprobe on a 2.9 GB video reads its header and index: a few hundred KB.
+#[test]
+fn ffprobe_a_large_https_video_fetches_little() {
+    const URL: &str = "https://upload.wikimedia.org/wikipedia/commons/c/c0/Big_Buck_Bunny_4K.webm";
+    const SIZE: u64 = 2_964_839_055;
+    let Some(az) = open_online("ffprobe_a_large_https_video_fetches_little") else {
+        return;
+    };
+    let argv: Vec<String> = [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration,size:stream=codec_name,width",
+        "-of",
+        "default=nw=1",
+        URL,
+    ]
+    .map(String::from)
+    .to_vec();
+    let plan = args::ffprobe(&argv, &|p| p.is_file()).unwrap();
+    let start = Instant::now();
+    let out = plan
+        .job(1 << 20)
+        .unwrap()
+        .timeout(Duration::from_secs(120))
+        .run(&az)
+        .expect("ffprobe runs");
+    let report = text(&out.stdout);
+    assert!(out.success(), "{report}{}", text(&out.stderr));
+    assert!(report.contains(&format!("size={SIZE}")), "{report}");
+    assert!(report.contains("codec_name=vp8"), "{report}");
+    assert!(report.contains("width=4000"), "{report}");
+    eprintln!(
+        "ffprobe of a {SIZE}-byte video: {} bytes fetched (1/{} of it), {:?}",
+        out.fetched,
+        SIZE / out.fetched.max(1),
+        start.elapsed()
+    );
+    assert!(out.fetched < 8 << 20, "{} bytes fetched", out.fetched);
+}
+
+#[test]
+fn magick_on_an_https_image() {
+    const URL: &str =
+        "https://upload.wikimedia.org/wikipedia/commons/4/47/PNG_transparency_demonstration_1.png";
+    let Some(az) = open_online("magick_on_an_https_image") else {
+        return;
+    };
+    let argv: Vec<String> = ["identify", "-format", "%m %wx%h", URL]
+        .map(String::from)
+        .to_vec();
+    let plan = args::imagemagick("magick", &argv, &|p| p.is_file()).unwrap();
+    assert!(!plan.network);
+    assert!(plan.output.is_none());
+    assert_eq!(
+        plan.argv.last().unwrap(),
+        "/in/PNG_transparency_demonstration_1.png"
+    );
+    let out = plan.job(1 << 20).unwrap().run(&az).unwrap();
+    assert!(out.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "PNG 800x600");
+
+    // convert, the URL with a frame selector, to a file.
+    let argv: Vec<String> = [&format!("{URL}[0]"), "-resize", "10%", "small.png"]
+        .map(String::from)
+        .to_vec();
+    let plan = args::imagemagick("convert", &argv, &|p| p.is_file()).unwrap();
+    assert_eq!(plan.argv[1], "/in/PNG_transparency_demonstration_1.png[0]");
+    let out = plan.job(1 << 20).unwrap().run(&az).unwrap();
+    assert!(out.success(), "{}", text(&out.stderr));
+    assert_eq!(identify(&az, out.files[0].data.clone()), "PNG 80x60");
+}
+
+/// A URL input at an address guest egress refuses: an error before anything
+/// runs, and nothing asked of the address.
+#[test]
+fn a_refused_url_input_runs_nothing() {
+    let Some(az) = open("a_refused_url_input_runs_nothing") else {
+        return;
+    };
+    for url in [
+        "http://127.0.0.1:9/x.png",
+        "http://localhost/x.png",
+        "http://[::1]/x.png",
+        "http://10.0.0.1/x.png",
+        "http://169.254.169.254/latest/meta-data/",
+        "file:///etc/passwd",
+    ] {
+        let start = Instant::now();
+        let r = Job::new(["sh", "-c", "touch /out/ran"])
+            .input_url("x.png", url)
+            .output("ran")
+            .run(&az);
+        match r {
+            Err(oneshot::Error::Fetch { url: u, error }) => {
+                assert_eq!(u, url);
+                eprintln!("{url}: {error}");
+            }
+            other => panic!("{url}: {other:?}"),
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{url}: refused at once"
+        );
+    }
 }
 
 /// `Job::ncpus`: the guest's `nproc`, `/proc/cpuinfo` and

@@ -161,6 +161,9 @@ pub struct Config {
     pub binds: Vec<Bind>,
     /// Filesystems of the embedder's, at guest paths (after the binds).
     pub mounts: Vec<Mount>,
+    /// Files read from URLs, at guest paths ([`SandboxBuilder::url_file`]).
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+    pub url_files: Vec<(String, crate::fs::UrlFile)>,
     /// What the guest's sockets can reach; `None` leaves it to the installed
     /// `NIXVM_NET` setting ([`crate::env`]), which is loopback only unless
     /// set.
@@ -233,6 +236,8 @@ impl Default for SandboxBuilder {
                 prefer_interp: false,
                 binds: Vec::new(),
                 mounts: Vec::new(),
+                #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+                url_files: Vec::new(),
                 network: None,
                 env: Vec::new(),
                 syscall_policy: None,
@@ -302,6 +307,35 @@ impl SandboxBuilder {
             guest: guest.into(),
             fs: Arc::new(make),
         });
+        self
+    }
+
+    /// Give the guest `file` — a URL opened with
+    /// [`UrlClient::open`](crate::fs::UrlClient::open) — as the read-only
+    /// regular file at guest path `guest` (absolute): its reads are served
+    /// by the host from the URL ([`crate::fs::urlfs`]), the guest needs no
+    /// network. The file's directory becomes a read-only directory of the
+    /// URL files given in it, hiding what the root had there (`/in` is a
+    /// good place). A path with no usable file name, or not in a directory
+    /// below `/`, is ignored; a path given
+    /// twice gets the last file.
+    ///
+    /// ```no_run
+    /// use nixvm::{Sandbox, fs::UrlClient};
+    /// let client = UrlClient::new().max_fetch(256 << 20);
+    /// let video = client.open("https://example.com/clip.mp4")?;
+    /// Sandbox::builder()
+    ///     .url_file("/in/clip.mp4", video)
+    ///     .command(["ffprobe", "/in/clip.mp4"])
+    ///     .run()?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn url_file(mut self, guest: impl Into<String>, file: crate::fs::UrlFile) -> Self {
+        let guest = guest.into();
+        self.config.url_files.retain(|(g, _)| *g != guest);
+        self.config.url_files.push((guest, file));
         self
     }
 
@@ -1085,6 +1119,11 @@ impl Sandbox {
             mkdir_all(&mut mounts, &m.guest);
             mounts.mount(m.guest.clone(), (m.fs)());
         }
+        #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+        for (dir, fs) in url_dirs(&self.config.url_files) {
+            mkdir_all(&mut mounts, &dir);
+            mounts.mount(dir, Box::new(fs));
+        }
         mounts
     }
 
@@ -1228,6 +1267,29 @@ fn open_squashfs(path: &Path) -> Result<Option<Box<dyn MountFs>>, Error> {
 /// expects, and create `/root`. Existing files (from a real root image) are
 /// never clobbered — this only fills gaps. This is the host-side stand-in for
 /// boot-time service configuration until in-guest init can run.
+/// The [`SandboxBuilder::url_file`]s grouped by directory: `(dir, its
+/// files)`.
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+fn url_dirs(files: &[(String, crate::fs::UrlFile)]) -> Vec<(String, crate::fs::UrlFs)> {
+    let mut dirs: Vec<(String, crate::fs::UrlFs)> = Vec::new();
+    for (path, file) in files {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        let Some((name, dir)) = parts.split_last() else {
+            continue;
+        };
+        if dir.is_empty() || dir.iter().any(|p| matches!(*p, "." | "..")) {
+            continue;
+        }
+        let dir = format!("/{}", dir.join("/"));
+        let i = dirs.iter().position(|(d, _)| *d == dir).unwrap_or_else(|| {
+            dirs.push((dir, crate::fs::UrlFs::new()));
+            dirs.len() - 1
+        });
+        let _ = dirs[i].1.add(*name, file.clone());
+    }
+    dirs
+}
+
 /// Make directory `path` and its missing parents (best effort: what can't be
 /// made shows up as an error when it's used).
 fn mkdir_all(mounts: &mut MountTable, path: &str) {

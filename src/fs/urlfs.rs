@@ -63,7 +63,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use super::{Attrs, DirEntry, MountFs, NodeKind, PageSource};
+use super::{Attrs, DirEntry, MountFs, NodeKind, PageSource, SetTime};
 
 /// The cache's granularity: a stream is read, and its bytes kept, in pieces
 /// of at most this.
@@ -95,6 +95,7 @@ const EIO: i32 = 5;
 const ENOENT: i32 = 2;
 const EISDIR: i32 = 21;
 const EFBIG: i32 = 27;
+const EROFS: i32 = 30;
 
 /// Whether `ip` may be fetched from: what guest egress allows.
 #[must_use]
@@ -553,12 +554,15 @@ impl rsurl::net::Resolver for Vetting {
             return Err(rsurl::Error::InvalidUrl(host.to_string()));
         }
         if let Some(bad) = addrs.iter().find(|a| !(self.0)(a.ip())) {
+            let ip = bad.ip().to_string();
+            let what = if ip == host {
+                format!("{ip} is not a public address")
+            } else {
+                format!("{host} is {ip}, not a public address")
+            };
             return Err(rsurl::Error::Io(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!(
-                    "{host} is {}: only public addresses are fetched from",
-                    bad.ip()
-                ),
+                format!("{what}: refused"),
             )));
         }
         Ok(addrs)
@@ -1091,6 +1095,20 @@ impl MountFs for UrlFs {
         }
         Err(io::Error::from_raw_os_error(61)) // ENODATA
     }
+
+    // Nothing about it changes (the defaults let these through).
+    fn check_write(&mut self, _rel: &str) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(EROFS))
+    }
+    fn set_times(&mut self, _rel: &str, _a: SetTime, _m: SetTime) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(EROFS))
+    }
+    fn set_owner(&mut self, _rel: &str, _uid: Option<u32>, _gid: Option<u32>) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(EROFS))
+    }
+    fn set_mode(&mut self, _rel: &str, _mode: u32) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(EROFS))
+    }
 }
 
 #[cfg(test)]
@@ -1572,6 +1590,8 @@ mod tests {
         assert_eq!(page[..2544], data[147_456..]);
         assert!(fs.write_at("a.mp4", 0, b"x").is_err());
         assert!(fs.create("new", 0o644).is_err());
+        assert!(fs.check_write("a.mp4").is_err());
+        assert!(fs.set_mode("a.mp4", 0o777).is_err());
     }
 
     #[test]

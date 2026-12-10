@@ -9,9 +9,10 @@
 //! nixvm run --root <dir> --display 1024x768 [--display-png <path>] -- <gui app> [args...]
 //! nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>] [-- <args>...]
 //! nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>] [-- <cmd> [args...]]
+//! nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd> [args...]
 //! nixvm pull <name> [--arch <arch>]
-//! nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>] [--max-output <size>] [--] <args...> <output>
-//! nixvm ffprobe [--timeout <dur>] [--mem <size>] [--cpus <n>] [--] <args...>
+//! nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>] [--max-output <size>] [--max-fetch <size>] [--] <args...> <output>
+//! nixvm ffprobe [--timeout <dur>] [--mem <size>] [--cpus <n>] [--max-fetch <size>] [--] <args...>
 //! nixvm shell
 //! nixvm version
 //! nixvm update [--check]
@@ -171,6 +172,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut image = false;
     let mut azusa = Azusa::default();
     let mut display_png: Option<String> = None;
+    let mut url_files: Vec<(String, String)> = Vec::new();
+    let mut max_fetch: Option<u64> = None;
     let mut i = 0;
     // Parse options until the `--` separator, then the rest is the command.
     let command: Vec<String> = loop {
@@ -280,6 +283,22 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 display_png = Some(path.clone());
                 i += 2;
             }
+            Some("--url-file") => {
+                let Some((guest, url)) = args.get(i + 1).and_then(|s| s.split_once('=')) else {
+                    eprintln!("nixvm: --url-file needs <guest path>=<http(s) URL>");
+                    return ExitCode::FAILURE;
+                };
+                url_files.push((guest.to_string(), url.to_string()));
+                i += 2;
+            }
+            Some("--max-fetch") => {
+                let Some(v) = args.get(i + 1).and_then(|s| parse_size(s)) else {
+                    eprintln!("nixvm: --max-fetch needs a size (e.g. 512M, 2G)");
+                    return ExitCode::FAILURE;
+                };
+                max_fetch = Some(v);
+                i += 2;
+            }
             Some("--user" | "-u") => {
                 let Some(user) = args.get(i + 1) else {
                     eprintln!("nixvm: --user needs a user (name, uid, user:group)");
@@ -292,6 +311,16 @@ fn cmd_run(args: &[String]) -> ExitCode {
             None => break Vec::new(),
         }
     };
+
+    if !url_files.is_empty() {
+        builder = match open_url_files(builder, &url_files, max_fetch) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("nixvm: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+    }
 
     if azusa.enabled {
         if image {
@@ -327,6 +356,43 @@ fn cmd_run(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `--url-file`s: each URL opened (one request), given to the guest at its
+/// path.
+#[cfg(feature = "fetch")]
+fn open_url_files(
+    mut builder: nixvm::sandbox::SandboxBuilder,
+    files: &[(String, String)],
+    max_fetch: Option<u64>,
+) -> Result<nixvm::sandbox::SandboxBuilder, String> {
+    let client = nixvm::fs::UrlClient::new()
+        .max_fetch(max_fetch.unwrap_or(nixvm::fs::urlfs::DEFAULT_MAX_FETCH));
+    for (guest, url) in files {
+        let ok = guest.starts_with('/')
+            && guest.rsplit_once('/').is_some_and(|(dir, name)| {
+                !dir.is_empty() && !name.is_empty() && name != "." && name != ".."
+            });
+        if !ok {
+            return Err(format!(
+                "--url-file {guest}: give an absolute path in a directory (/in/x.mp4)"
+            ));
+        }
+        let file = client
+            .open(url)
+            .map_err(|e| format!("--url-file {url}: {e}"))?;
+        builder = builder.url_file(guest.clone(), file);
+    }
+    Ok(builder)
+}
+
+#[cfg(not(feature = "fetch"))]
+fn open_url_files(
+    _builder: nixvm::sandbox::SandboxBuilder,
+    _files: &[(String, String)],
+    _max_fetch: Option<u64>,
+) -> Result<nixvm::sandbox::SandboxBuilder, String> {
+    Err("--url-file: this nixvm was built without the `fetch` feature".into())
 }
 
 /// `--azusa`: an AzusaOS root of signed apkg packages.
@@ -402,6 +468,7 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
     let mut mem = oneshot::DEFAULT_MEM;
     let mut max_output = oneshot::DEFAULT_MAX_OUTPUT;
     let mut max_input = oneshot::DEFAULT_MAX_OUTPUT;
+    let mut max_fetch = oneshot::DEFAULT_MAX_FETCH;
     let mut cpus = None;
     let mut azusa = Azusa::default();
     let mut i = 0;
@@ -436,6 +503,10 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
             },
             "--max-input" => match size("--max-input") {
                 Some(v) => max_input = v,
+                None => return ExitCode::FAILURE,
+            },
+            "--max-fetch" => match size("--max-fetch") {
+                Some(v) => max_fetch = v,
                 None => return ExitCode::FAILURE,
             },
             "--cpus" => {
@@ -499,6 +570,7 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
         .timeout(timeout)
         .mem_bytes(mem)
         .max_output(max_output)
+        .max_fetch(max_fetch)
         .stdout(std::io::stdout())
         .stderr(std::io::stderr())
         .run(&az);
@@ -511,6 +583,12 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
     };
     if let Some(limit) = outcome.limit {
         eprintln!("nixvm {tool}: stopped: {limit:?} limit reached; nothing written");
+    }
+    if let Some(why) = &outcome.fetch_error {
+        eprintln!("nixvm {tool}: reading a URL input failed: {why}");
+    }
+    if std::env::var_os("NIXVM_FETCH_STATS").is_some() && !plan.urls.is_empty() {
+        eprintln!("nixvm {tool}: {} bytes fetched", outcome.fetched);
     }
     if !outcome.success() {
         return ExitCode::from(u8::try_from(outcome.exit_code & 0xff).unwrap_or(1).max(1));
@@ -663,12 +741,13 @@ fn print_usage() {
                    [--env KEY=VAL]... [-- <args>...]\n    \
          nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>]\n              \
                    [-- <cmd> [args...]]\n    \
+         nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd>\n    \
          nixvm pull <name> [--arch <arch>]\n    \
          nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>]\n              \
                    [--max-input <size>] [--max-output <size>]\n              \
-                   [--] <imagemagick args...> <output>\n    \
+                   [--max-fetch <size>] [--] <imagemagick args...> <output>\n    \
          nixvm ffprobe [--timeout <dur>] [--mem <size>] [--cpus <n>] [--max-input <size>]\n              \
-                   [--] <ffprobe args...>\n    \
+                   [--max-fetch <size>] [--] <ffprobe args...>\n    \
          nixvm shell\n    \
          nixvm version\n    \
          nixvm update [--check]\n\n\
@@ -691,7 +770,10 @@ fn print_usage() {
          are copied in read-only (`-`: standard input, read whole), and only the\n\
          outputs (the last argument of convert/magick and each -write file, with\n\
          their numbered frames) are written back. convert runs IM7's magick. An\n\
-         ffprobe URL input (http, https, rtsp, rtmp) gets the run internet access.\n\
+         http(s) URL input is read by the host as the tool reads it (byte ranges,\n\
+         public addresses only, at most --max-fetch, 1G by default), the guest\n\
+         offline; an ffprobe stream URL (rtsp, rtmp) gets the run internet access.\n\
+         --url-file /in/x.mp4=https://... does the same for nixvm run.\n\
          update replaces this nixvm (a release build) with the latest GitHub release's,\n\
          verified against its SHA256SUMS and test-run first; --check only reports.\n\
          nixvm never checks for updates by itself."
