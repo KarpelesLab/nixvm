@@ -245,16 +245,13 @@ fn alloc_slot(phys: &Arc<PhysMem>) -> Option<usize> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     all.retain(|(p, _)| p.strong_count() > 0);
-    let i = match all
+    let known = all
         .iter()
-        .position(|(p, _)| p.as_ptr() == Arc::as_ptr(phys))
-    {
-        Some(i) => i,
-        None => {
-            all.push((Arc::downgrade(phys), [0; GDT_POOL_SLOTS.div_ceil(64)]));
-            all.len() - 1
-        }
-    };
+        .position(|(p, _)| p.as_ptr() == Arc::as_ptr(phys));
+    let i = known.unwrap_or_else(|| {
+        all.push((Arc::downgrade(phys), [0; GDT_POOL_SLOTS.div_ceil(64)]));
+        all.len() - 1
+    });
     let bits = &mut all[i].1;
     let (word, w) = bits.iter_mut().enumerate().find(|(_, w)| **w != u64::MAX)?;
     let slot = word * 64 + w.trailing_ones() as usize;
@@ -303,6 +300,7 @@ static NEXT_TLS_TAG: AtomicU64 = AtomicU64::new(1);
 // ---- the vcpu ---------------------------------------------------------------
 
 /// One x86-64 guest thread on an rsemu x86 core.
+#[allow(clippy::struct_excessive_bools)] // independent per-thread flags
 pub(super) struct X86Vcpu {
     cpu: X86,
     /// The pool the core's address space maps, once it has run.

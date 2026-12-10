@@ -291,6 +291,7 @@ fn speed(arch: Arch, loops: &[(&str, Vec<u8>)], iters: u64, counter: usize, sys:
                 assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
                 start.elapsed()
             });
+            #[allow(clippy::cast_precision_loss)] // a report
             let per = t.as_secs_f64() * 1e9 / iters as f64;
             println!(
                 "{} {name}: {what}: {:.1} ms for {iters} trips ({per:.1} ns/trip)",
