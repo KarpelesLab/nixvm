@@ -90,7 +90,7 @@ pub struct Vm {
 /// Whether a dropped [`Vm`] hands its teardown to a throwaway process.
 static DETACHED_TEARDOWN: AtomicBool = AtomicBool::new(false);
 
-/// Have every [`Vm`] dropped from now on leave the host kernel's teardown of
+/// Have every VM dropped from now on leave the host kernel's teardown of
 /// the VM (`rcu_barrier` in `kvm_mmu_uninit_tdp_mmu`: some 60 ms, whatever
 /// the guest did) to a throwaway child process (see `sys::hand_off_close`),
 /// instead of blocking the drop — or, were the drop skipped, the process's
