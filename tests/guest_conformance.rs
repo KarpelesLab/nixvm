@@ -81,6 +81,23 @@ const SKIP_ARM: &[(&str, &str)] = &[
     ),
 ];
 
+/// Programs not run on rsemu's x86 core, and the gap in rsemu 0.0.33 that
+/// fails them (see `docs/rsemu-parity.md`).
+const SKIP_RSEMU_X86: &[(&str, &str)] = &[
+    (
+        "ptrace_regs",
+        "debug registers: rsemu's DR0-DR7 store but never fire (no watchpoints)",
+    ),
+    (
+        "ptrace_regs32",
+        "debug registers: rsemu's DR0-DR7 store but never fire (no watchpoints)",
+    ),
+    (
+        "compat32_insn",
+        "DAA/DAS: rsemu applies the 8088's AF-dependent 0x9f threshold on x86-64",
+    ),
+];
+
 /// How to build a program: `cc <pre> -static -O1 -w -pthread -o <out> <src>
 /// -lrt <post>`.
 struct Toolchain {
@@ -377,9 +394,25 @@ fn conformance_of(
     env: &[(&str, &str)],
     seconds: &str,
 ) {
+    conformance_except(runner, root, programs, &[], env, seconds);
+}
+
+/// [`conformance_of`], leaving out the programs in `skip` (with a note).
+fn conformance_except(
+    runner: &str,
+    root: &Path,
+    programs: &[&str],
+    skip: &[(&str, &str)],
+    env: &[(&str, &str)],
+    seconds: &str,
+) {
     let mut failed = Vec::new();
     let built32 = PROGRAMS32.iter().filter(|p| root.join(p).exists());
     for name in programs.iter().chain(built32) {
+        if let Some((_, why)) = skip.iter().find(|(p, _)| p == name) {
+            eprintln!("not running {name} here: {why}");
+            continue;
+        }
         let out = run_on(runner, root, name, &[], env, seconds);
         let text = text(&out);
         let passed = text.lines().any(|l| l == "PASS");
@@ -412,6 +445,22 @@ fn programs_pass_on_the_interpreter() {
 #[test]
 fn programs_pass_with_several_cpus() {
     conformance(&[("NIXVM_CPUS", "3")], "120");
+}
+
+/// On rsemu's x86 core (`NIXVM_INTERP=rsemu`): the x86-64 programs and the
+/// i386 ones, in its compatibility mode.
+#[test]
+fn programs_pass_on_rsemu_x86() {
+    if !cfg!(feature = "rsemu") {
+        eprintln!("built without the rsemu feature, skipping rsemu's x86 core");
+        return;
+    }
+    let Some(root) = built() else { return };
+    let env = [("NIXVM_INTERP", "rsemu")];
+    let out = text(&run(root, "sigshare", &[], &env, "60"));
+    assert!(out.contains("backend rsemu"), "not on rsemu:\n{out}");
+    let runner = env!("CARGO_BIN_EXE_run-elf-x86");
+    conformance_except(runner, root, PROGRAMS, SKIP_RSEMU_X86, &env, "600");
 }
 
 /// A thread killed by a sibling's `exit_group` or `execve` while its worker
