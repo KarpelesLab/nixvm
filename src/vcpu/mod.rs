@@ -18,6 +18,7 @@
 use crate::abi::Arch;
 
 pub(crate) mod ctrl;
+pub mod features;
 pub mod filemap;
 pub mod kuser32;
 pub mod mem;
@@ -29,6 +30,7 @@ pub(crate) mod region;
 pub(crate) mod vdso;
 pub(crate) mod vdso32;
 
+pub use features::CpuFeatures;
 pub use mem::{FileFault, GuestMemory, MemError, Prot};
 pub use pagetable::PtFormat;
 
@@ -544,6 +546,16 @@ pub trait Backend {
     /// address space is provided to [`Vcpu::run`], not here, so one backend can
     /// spawn several vcpus over the same memory.
     fn new_vcpu(&self, entry: u64, stack: u64) -> Result<Box<dyn Vcpu>, VcpuError>;
+
+    /// The aarch64 CPU an aarch64 guest on this backend is told it runs on:
+    /// the one source of its `AT_HWCAP`/`AT_HWCAP2`, its EL0 ID-register
+    /// reads and its `/proc/cpuinfo` features. Defaults to nixvm's
+    /// interpreter's ([`CpuFeatures::INTERP`]); a backend that executes fewer
+    /// features must narrow it, or a guest picking code paths from it gets
+    /// `SIGILL`. Unused for an x86-64 guest.
+    fn cpu_features(&self) -> CpuFeatures {
+        CpuFeatures::INTERP
+    }
 }
 
 // Always built on macOS/arm64; running it needs a binary codesigned with the

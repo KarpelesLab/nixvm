@@ -271,27 +271,13 @@ impl Aarch64Interp {
 
 /// What an EL0 `MRS` of the CPU identification register `key`
 /// (`op0:op1:CRn:CRm:op2`) reads under Linux, which traps and emulates those
-/// reads (`HWCAP_CPUID`): the CPU this interpreter models, whose features are
-/// the ones the loader advertises. `None` outside the ID space. Shared with
-/// the hardware backend, so a guest sees the same CPU on both.
+/// reads (`HWCAP_CPUID`): the CPU this interpreter models
+/// ([`CpuFeatures::INTERP`](crate::vcpu::CpuFeatures::INTERP)), whose
+/// features are the ones the loader advertises for it. `None` outside the ID
+/// space. Shared with the hardware backend, so a guest sees the same CPU on
+/// both.
 pub(crate) fn el0_id_register(key: u32) -> Option<u64> {
-    Some(match key {
-        MIDR_EL1 => MIDR_EL1_VAL,
-        MPIDR_EL1 => MPIDR_EL1_VAL,
-        REVIDR_EL1 => 0,
-        ID_AA64PFR0_EL1 => ID_AA64PFR0_EL1_VAL,
-        ID_AA64ISAR0_EL1 => ID_AA64ISAR0_EL1_VAL,
-        ID_AA64DFR0_EL1 => ID_AA64DFR0_EL1_VAL,
-        ID_AA64MMFR0_EL1 => ID_AA64MMFR0_EL1_VAL,
-        ID_AA64ISAR1_EL1 => ID_AA64ISAR1_EL1_VAL,
-        ID_AA64MMFR2_EL1 => ID_AA64MMFR2_EL1_VAL,
-        // The rest of the ID space (op0=3, op1=0, CRn=0, CRm=1..7) reads
-        // as zero: AArch32 ID registers (no AArch32 at EL0), and the
-        // AArch64 ones whose every user-visible field is "not
-        // implemented" for this CPU (ISAR1/ISAR2, PFR1, MMFR*, ZFR0, …).
-        k if k & 0xff80 == 0xc000 && (1..=7).contains(&((k >> 3) & 0xf)) => 0,
-        _ => return None,
-    })
+    crate::vcpu::CpuFeatures::INTERP.el0_id_register(key)
 }
 
 // System-register keys: `op0:op1:CRn:CRm:op2` (instruction bits 20:5).
@@ -308,15 +294,6 @@ const CTR_EL0: u32 = sysreg(3, 3, 0, 0, 1);
 const DCZID_EL0: u32 = sysreg(3, 3, 0, 0, 7);
 const CNTFRQ_EL0: u32 = sysreg(3, 3, 14, 0, 0);
 const CNTVCT_EL0: u32 = sysreg(3, 3, 14, 0, 2);
-const MIDR_EL1: u32 = sysreg(3, 0, 0, 0, 0);
-const MPIDR_EL1: u32 = sysreg(3, 0, 0, 0, 5);
-const REVIDR_EL1: u32 = sysreg(3, 0, 0, 0, 6);
-const ID_AA64PFR0_EL1: u32 = sysreg(3, 0, 0, 4, 0);
-const ID_AA64DFR0_EL1: u32 = sysreg(3, 0, 0, 5, 0);
-const ID_AA64ISAR0_EL1: u32 = sysreg(3, 0, 0, 6, 0);
-const ID_AA64MMFR0_EL1: u32 = sysreg(3, 0, 0, 7, 0);
-const ID_AA64ISAR1_EL1: u32 = sysreg(3, 0, 0, 6, 1);
-const ID_AA64MMFR2_EL1: u32 = sysreg(3, 0, 0, 7, 2);
 
 /// `FPCR` bits with an effect on this CPU: `AHP`(26) `DN`(25) `FZ`(24)
 /// `RMode`(23:22) `FZ16`(19).
@@ -325,13 +302,6 @@ const FPCR_WRITABLE: u64 = 0x07C8_0000;
 /// `IOC` (4:0); everything else is RES0 in AArch64.
 const FPSR_WRITABLE: u64 = 0x0800_009F;
 
-/// `MIDR_EL1`: an Arm Neoverse-N1 r0p0 (implementer 0x41, part 0xD0C) — a
-/// plain v8.2 server core; nothing in userland keys behaviour off it beyond
-/// errata/tuning tables, and those only on exact matches.
-const MIDR_EL1_VAL: u64 = 0x410F_D0C0;
-/// `MPIDR_EL1` as Linux's EL0 emulation reports it (`SYS_MPIDR_SAFE_VAL`:
-/// only the RES1 bit 31).
-const MPIDR_EL1_VAL: u64 = 1 << 31;
 /// `CTR_EL0`: bit 31 RES1, `CWG`=`ERG`=4 (64-byte writeback/reservation
 /// granules), `DminLine`=`IminLine`=4 (64-byte lines), `L1Ip`=PIPT; `IDC`/
 /// `DIC` clear, so code must (and does) issue `DC CVAU`/`IC IVAU`.
@@ -342,28 +312,6 @@ const DCZID_EL0_VAL: u64 = 0x4;
 const DC_ZVA_BLOCK_BYTES: u64 = 64;
 /// 1 GHz: `CNTVCT_EL0` ticks once per read, so the rate is nominal.
 const CNTFRQ_EL0_VAL: u64 = 1_000_000_000;
-/// `ID_AA64ISAR0_EL1` (Linux's sanitised EL0 view): `AES`=2 (AES + PMULL),
-/// `SHA1`=1, `SHA2`=2 (SHA-256 + SHA-512), `CRC32`=1, `Atomic`=2 (LSE),
-/// `RDM`=1, `SHA3`=1, `DP`=1, `FHM`=1, `TS`=2 (FlagM + FlagM2); SM3/SM4,
-/// TME, TLB and RNDR absent. Must agree with `HWCAP_AARCH64`/`HWCAP2_AARCH64`
-/// in the loader.
-const ID_AA64ISAR0_EL1_VAL: u64 = 0x0021_1001_1021_2120;
-/// `ID_AA64ISAR1_EL1`: `DPB`=2 (DC CVAP + CVADP), `JSCVT`=1, `FCMA`=1,
-/// `LRCPC`=2 (LDAPR + LDAPUR/STLUR), `FRINTTS`=1, `SB`=1, `BF16`=1,
-/// `I8MM`=1; no pointer authentication.
-const ID_AA64ISAR1_EL1_VAL: u64 = 0x0010_1011_0021_1002;
-/// `ID_AA64PFR0_EL1`: `EL0`=`EL1`=1 (AArch64 only), `FP`=`AdvSIMD`=1
-/// (with half-precision arithmetic), `DIT`=1.
-const ID_AA64PFR0_EL1_VAL: u64 = 0x0001_0000_0011_0011;
-/// `ID_AA64MMFR2_EL1`: `AT`=1 — LSE2's unaligned single-copy atomicity
-/// (`HWCAP_USCAT`).
-const ID_AA64MMFR2_EL1_VAL: u64 = 1 << 32;
-/// `ID_AA64DFR0_EL1`: Linux exposes only `DebugVer`, as its safe value 6
-/// (Armv8 debug).
-const ID_AA64DFR0_EL1_VAL: u64 = 0x6;
-/// `ID_AA64MMFR0_EL1`: every field hidden from EL0, so Linux reports the safe
-/// values — `TGran4`/`TGran64` = 0xf ("not implemented"), the rest 0.
-const ID_AA64MMFR0_EL1_VAL: u64 = 0xFF00_0000;
 
 /// `op1:CRn:CRm:op2` (instruction bits 18:5) of the EL0 cache-maintenance ops.
 const fn sys_op(op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {

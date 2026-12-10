@@ -1,0 +1,251 @@
+//! The aarch64 CPU a guest is told it runs on: the one source of its
+//! advertised features.
+//!
+//! Linux tells a program what the CPU can do three ways — `AT_HWCAP`/
+//! `AT_HWCAP2` in the auxiliary vector, EL0 `MRS` of the identification
+//! registers (trapped and emulated, `HWCAP_CPUID`), and the `Features` line of
+//! `/proc/cpuinfo` — and derives all three from the same sanitised ID
+//! registers. [`CpuFeatures`] is those registers; the hwcaps
+//! ([`CpuFeatures::hwcaps`]), the `MRS` answers
+//! ([`CpuFeatures::el0_id_register`]) and the `cpuinfo` names (which are the
+//! hwcaps' names) all come from it, so they can't disagree. Each backend says
+//! which CPU it is ([`super::Backend::cpu_features`]): a guest library that
+//! picks code paths from them (OpenSSL, glibc's string functions) must only
+//! be offered what the backend actually executes.
+//!
+//! x86-64 guests and 32-bit ARM (AArch32) tasks don't read this: their
+//! hwcaps are fixed (`loader::compat_hwcaps`).
+
+/// The guest-visible aarch64 identification registers, as Linux's EL0
+/// emulation reports them (the sanitised, user-visible fields only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CpuFeatures {
+    /// `MIDR_EL1`.
+    pub midr: u64,
+    /// `ID_AA64PFR0_EL1`: `FP`, `AdvSIMD` (half precision at 1), `DIT`.
+    pub id_aa64pfr0: u64,
+    /// `ID_AA64ISAR0_EL1`: the crypto, CRC32, atomics, dot-product, … fields.
+    pub id_aa64isar0: u64,
+    /// `ID_AA64ISAR1_EL1`: `DPB`, `JSCVT`, `FCMA`, `LRCPC`, `FRINTTS`, `SB`,
+    /// `BF16`, `I8MM`, pointer authentication.
+    pub id_aa64isar1: u64,
+    /// `ID_AA64MMFR2_EL1`: `AT` (LSE2's unaligned atomicity, `USCAT`).
+    pub id_aa64mmfr2: u64,
+}
+
+impl Default for CpuFeatures {
+    /// [`CpuFeatures::INTERP`].
+    fn default() -> Self {
+        Self::INTERP
+    }
+}
+
+impl CpuFeatures {
+    /// nixvm's own aarch64 interpreter: an Arm Neoverse-N1 `MIDR` with every
+    /// feature the interpreter implements (each verified against hardware by
+    /// `tests/aarch64_diff.rs`). The default for any backend that doesn't
+    /// say otherwise.
+    pub const INTERP: Self = Self {
+        // An Arm Neoverse-N1 r0p0 (implementer 0x41, part 0xD0C) — a plain
+        // v8.2 server core; nothing in userland keys behaviour off it beyond
+        // errata/tuning tables, and those only on exact matches.
+        midr: 0x410F_D0C0,
+        // `EL0`=`EL1`=1 (AArch64 only), `FP`=`AdvSIMD`=1 (with
+        // half-precision arithmetic), `DIT`=1.
+        id_aa64pfr0: 0x0001_0000_0011_0011,
+        // `AES`=2 (AES + PMULL), `SHA1`=1, `SHA2`=2 (SHA-256 + SHA-512),
+        // `CRC32`=1, `Atomic`=2 (LSE), `RDM`=1, `SHA3`=1, `DP`=1, `FHM`=1,
+        // `TS`=2 (FlagM + FlagM2); SM3/SM4, TME, TLB and RNDR absent.
+        id_aa64isar0: 0x0021_1001_1021_2120,
+        // `DPB`=2 (DC CVAP + CVADP), `JSCVT`=1, `FCMA`=1, `LRCPC`=2 (LDAPR +
+        // LDAPUR/STLUR), `FRINTTS`=1, `SB`=1, `BF16`=1, `I8MM`=1; no pointer
+        // authentication.
+        id_aa64isar1: 0x0010_1011_0021_1002,
+        // `AT`=1 — LSE2's unaligned single-copy atomicity (`HWCAP_USCAT`).
+        id_aa64mmfr2: 1 << 32,
+    };
+
+    /// A CPU with the given `MIDR_EL1`, `ID_AA64PFR0_EL1` and
+    /// `ID_AA64ISAR0_EL1`, and nothing in `ID_AA64ISAR1_EL1`/
+    /// `ID_AA64MMFR2_EL1`.
+    #[must_use]
+    pub const fn new(midr: u64, id_aa64pfr0: u64, id_aa64isar0: u64) -> Self {
+        Self {
+            midr,
+            id_aa64pfr0,
+            id_aa64isar0,
+            id_aa64isar1: 0,
+            id_aa64mmfr2: 0,
+        }
+    }
+
+    /// What an EL0 `MRS` of the CPU identification register `key`
+    /// (`op0:op1:CRn:CRm:op2`, instruction bits 20:5) reads under Linux,
+    /// which traps and emulates those reads (`HWCAP_CPUID`). `None` outside
+    /// the ID space.
+    #[must_use]
+    pub const fn el0_id_register(&self, key: u32) -> Option<u64> {
+        Some(match key {
+            MIDR_EL1 => self.midr,
+            // Linux's `SYS_MPIDR_SAFE_VAL`: only the RES1 bit 31.
+            MPIDR_EL1 => 1 << 31,
+            REVIDR_EL1 => 0,
+            ID_AA64PFR0_EL1 => self.id_aa64pfr0,
+            ID_AA64ISAR0_EL1 => self.id_aa64isar0,
+            // Linux exposes only `DebugVer`, as its safe value 6 (Armv8
+            // debug).
+            ID_AA64DFR0_EL1 => 0x6,
+            // Every field hidden from EL0, so Linux reports the safe values —
+            // `TGran4`/`TGran64` = 0xf ("not implemented"), the rest 0.
+            ID_AA64MMFR0_EL1 => 0xFF00_0000,
+            ID_AA64ISAR1_EL1 => self.id_aa64isar1,
+            ID_AA64MMFR2_EL1 => self.id_aa64mmfr2,
+            // The rest of the ID space (op0=3, op1=0, CRn=0, CRm=1..7) reads
+            // as zero: AArch32 ID registers, and the AArch64 ones whose every
+            // user-visible field is "not implemented" (ISAR2, PFR1, MMFR1,
+            // ZFR0, …).
+            k if k & 0xff80 == 0xc000 && matches!((k >> 3) & 0xf, 1..=7) => 0,
+            _ => return None,
+        })
+    }
+
+    /// The `AT_HWCAP`/`AT_HWCAP2` words of this CPU, derived from its ID
+    /// registers the way Linux does (`arm64_elf_hwcaps[]` in
+    /// `arch/arm64/kernel/cpufeature.c`); `/proc/cpuinfo`'s `Features` line
+    /// names exactly these bits.
+    #[must_use]
+    pub const fn hwcaps(&self) -> (u64, u64) {
+        let pfr0 = self.id_aa64pfr0;
+        let isar0 = self.id_aa64isar0;
+        let isar1 = self.id_aa64isar1;
+        let mmfr2 = self.id_aa64mmfr2;
+        let mut h = 0u64;
+        let mut h2 = 0u64;
+        // `FP`/`AdvSIMD` are signed: 0xf is "not implemented", 0 the base
+        // feature, 1 with half precision.
+        let fp = sfield(pfr0, 16);
+        let simd = sfield(pfr0, 20);
+        set(&mut h, 0, fp >= 0); // FP
+        set(&mut h, 9, fp >= 1); // FPHP
+        set(&mut h, 1, simd >= 0); // ASIMD
+        set(&mut h, 10, simd >= 1); // ASIMDHP
+        set(&mut h, 24, field(pfr0, 48) >= 1); // DIT
+        set(&mut h, 3, field(isar0, 4) >= 1); // AES
+        set(&mut h, 4, field(isar0, 4) >= 2); // PMULL
+        set(&mut h, 5, field(isar0, 8) >= 1); // SHA1
+        set(&mut h, 6, field(isar0, 12) >= 1); // SHA2
+        set(&mut h, 21, field(isar0, 12) >= 2); // SHA512
+        set(&mut h, 7, field(isar0, 16) >= 1); // CRC32
+        set(&mut h, 8, field(isar0, 20) >= 2); // ATOMICS
+        set(&mut h, 12, field(isar0, 28) >= 1); // ASIMDRDM
+        set(&mut h, 17, field(isar0, 32) >= 1); // SHA3
+        set(&mut h, 18, field(isar0, 36) >= 1); // SM3
+        set(&mut h, 19, field(isar0, 40) >= 1); // SM4
+        set(&mut h, 20, field(isar0, 44) >= 1); // ASIMDDP
+        set(&mut h, 23, field(isar0, 48) >= 1); // ASIMDFHM
+        set(&mut h, 27, field(isar0, 52) >= 1); // FLAGM
+        set(&mut h2, 7, field(isar0, 52) >= 2); // FLAGM2
+        set(&mut h2, 16, field(isar0, 60) >= 1); // RNG
+        set(&mut h, 16, field(isar1, 0) >= 1); // DCPOP
+        set(&mut h2, 0, field(isar1, 0) >= 2); // DCPODP
+        // Address authentication: `APA` (7:4) or `API` (11:8); generic: `GPA`
+        // (27:24) or `GPI` (31:28).
+        set(&mut h, 30, field(isar1, 4) >= 1 || field(isar1, 8) >= 1); // PACA
+        set(&mut h, 31, field(isar1, 24) >= 1 || field(isar1, 28) >= 1); // PACG
+        set(&mut h, 13, field(isar1, 12) >= 1); // JSCVT
+        set(&mut h, 14, field(isar1, 16) >= 1); // FCMA
+        set(&mut h, 15, field(isar1, 20) >= 1); // LRCPC
+        set(&mut h, 26, field(isar1, 20) >= 2); // ILRCPC
+        set(&mut h2, 8, field(isar1, 32) >= 1); // FRINT
+        set(&mut h, 29, field(isar1, 36) >= 1); // SB
+        set(&mut h2, 14, field(isar1, 44) >= 1); // BF16
+        set(&mut h2, 15, field(isar1, 48) >= 1); // DGH
+        set(&mut h2, 13, field(isar1, 52) >= 1); // I8MM
+        set(&mut h, 25, field(mmfr2, 32) >= 1); // USCAT
+        // EL0 reads of the ID registers are always emulated.
+        set(&mut h, 11, true); // CPUID
+        (h, h2)
+    }
+}
+
+/// The unsigned 4-bit ID field at `shift`.
+const fn field(reg: u64, shift: u32) -> u64 {
+    (reg >> shift) & 0xf
+}
+
+/// The signed 4-bit ID field at `shift`.
+const fn sfield(reg: u64, shift: u32) -> i64 {
+    ((reg << (60 - shift)) as i64) >> 60
+}
+
+const fn set(word: &mut u64, bit: u32, on: bool) {
+    if on {
+        *word |= 1 << bit;
+    }
+}
+
+// System-register keys: `op0:op1:CRn:CRm:op2` (instruction bits 20:5).
+const fn sysreg(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {
+    (op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2
+}
+const MIDR_EL1: u32 = sysreg(3, 0, 0, 0, 0);
+const MPIDR_EL1: u32 = sysreg(3, 0, 0, 0, 5);
+const REVIDR_EL1: u32 = sysreg(3, 0, 0, 0, 6);
+const ID_AA64PFR0_EL1: u32 = sysreg(3, 0, 0, 4, 0);
+const ID_AA64DFR0_EL1: u32 = sysreg(3, 0, 0, 5, 0);
+const ID_AA64ISAR0_EL1: u32 = sysreg(3, 0, 0, 6, 0);
+const ID_AA64ISAR1_EL1: u32 = sysreg(3, 0, 0, 6, 1);
+const ID_AA64MMFR0_EL1: u32 = sysreg(3, 0, 0, 7, 0);
+const ID_AA64MMFR2_EL1: u32 = sysreg(3, 0, 0, 7, 2);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The interpreter's hwcaps are exactly what the loader advertised before
+    /// they were derived from its ID registers.
+    #[test]
+    fn interp_hwcaps_are_unchanged() {
+        assert_eq!(CpuFeatures::INTERP.hwcaps(), (0x2FB3_FFFB, 0x6181));
+        assert_eq!(CpuFeatures::default(), CpuFeatures::INTERP);
+    }
+
+    #[test]
+    fn interp_id_registers_are_unchanged() {
+        let c = CpuFeatures::INTERP;
+        assert_eq!(c.el0_id_register(MIDR_EL1), Some(0x410F_D0C0));
+        assert_eq!(c.el0_id_register(MPIDR_EL1), Some(1 << 31));
+        assert_eq!(
+            c.el0_id_register(ID_AA64ISAR0_EL1),
+            Some(0x0021_1001_1021_2120)
+        );
+        assert_eq!(
+            c.el0_id_register(ID_AA64ISAR1_EL1),
+            Some(0x0010_1011_0021_1002)
+        );
+        assert_eq!(
+            c.el0_id_register(ID_AA64PFR0_EL1),
+            Some(0x0001_0000_0011_0011)
+        );
+        assert_eq!(c.el0_id_register(ID_AA64MMFR2_EL1), Some(1 << 32));
+        assert_eq!(c.el0_id_register(ID_AA64DFR0_EL1), Some(6));
+        assert_eq!(c.el0_id_register(ID_AA64MMFR0_EL1), Some(0xFF00_0000));
+        assert_eq!(c.el0_id_register(sysreg(3, 0, 0, 4, 1)), Some(0)); // PFR1
+        assert_eq!(c.el0_id_register(sysreg(3, 3, 4, 2, 0)), None); // NZCV
+    }
+
+    /// A bare FP + SIMD + CRC32 + LSE part (rsemu's): no crypto, no half
+    /// precision, nothing from ISAR1.
+    #[test]
+    fn narrow_part_derives_narrow_hwcaps() {
+        let c = CpuFeatures::new(0x410F_D0C0, 0x11, (1 << 16) | (2 << 20));
+        let (h, h2) = c.hwcaps();
+        // FP, ASIMD, CRC32, ATOMICS, CPUID.
+        assert_eq!(h, (1 << 0) | (1 << 1) | (1 << 7) | (1 << 8) | (1 << 11));
+        assert_eq!(h2, 0);
+        // No FP at all: 0xf in `FP` and `AdvSIMD`.
+        let none = CpuFeatures::new(0, 0xff_0011, 0);
+        assert_eq!(none.hwcaps(), (1 << 11, 0));
+    }
+}
