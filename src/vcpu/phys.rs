@@ -949,6 +949,19 @@ impl FrameAllocator {
         Some(pa)
     }
 
+    /// Whether [`Self::alloc_spare`] would give a frame now (charged to
+    /// [`Self::charge_to`]): what an allocation made on speculation through
+    /// another path checks first.
+    #[must_use]
+    pub fn has_spare(&self) -> bool {
+        const SLACK: usize = 256;
+        if self.free_list.len() <= self.reserve + self.cache.pages as usize + SLACK {
+            return false;
+        }
+        self.memcg_chain(self.charge_to)
+            .all(|m| self.memcgs[m].frames + 1 < self.memcgs[m].high.min(self.memcgs[m].max))
+    }
+
     /// A frame taken on speculation — backing a page a fault didn't ask for yet
     /// (fault-around): only from plainly free frames, never by reclaiming,
     /// never from the reserve or what the page cache may need, and never taking
@@ -956,17 +969,10 @@ impl FrameAllocator {
     /// event, causes no throttling or out-of-memory kill, and costs nothing but
     /// a frame nobody needed; `None` whenever any of that would happen.
     pub fn alloc_spare(&mut self, phys: &PhysMem) -> Option<u64> {
-        const SLACK: usize = 256;
-        if self.free_list.len() <= self.reserve + self.cache.pages as usize + SLACK {
+        if !self.has_spare() {
             return None;
         }
         let slot = self.charge_to;
-        let fits = self
-            .memcg_chain(slot)
-            .all(|m| self.memcgs[m].frames + 1 < self.memcgs[m].high.min(self.memcgs[m].max));
-        if !fits {
-            return None;
-        }
         let chain: Vec<usize> = self.memcg_chain(slot).collect();
         for m in chain {
             let g = &mut self.memcgs[m];

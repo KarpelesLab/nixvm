@@ -2314,9 +2314,53 @@ impl GuestMemory {
                 if changed {
                     mark_tlb_dirty!(self);
                 }
+                drop(fa);
+                self.cow_around(p);
                 true
             }
             Err(_) => false,
+        }
+    }
+
+    /// After a store privatized page `p` of a private mapping of a file that
+    /// never changes (a library's data a dynamic linker is relocating): give
+    /// the pages after it that are mapped read-only their copies too (up to
+    /// [`FAULT_AROUND_MAX`], the same page table and protection), as the
+    /// relocation goes on to store into them. Each is a fault (a VM exit)
+    /// the guest doesn't take; for a file that never changes, an early copy
+    /// reads the same as a late one. Only with memory to spare.
+    fn cow_around(&mut self, p: usize) {
+        let Some((start, vma)) = self.file_at(p) else {
+            return;
+        };
+        if vma.map.shared || !vma.map.obj.as_ref().is_some_and(|o| o.has_source()) {
+            return;
+        }
+        let end = (start + vma.pages).min(p + FAULT_AROUND_MAX as usize);
+        let table = self.page_base(p) & !0x1f_ffff;
+        let prot = self.prot[p];
+        let mut fa = lock_fa(&self.fa, self.memcg);
+        let mut changed = false;
+        for q in p + 1..end {
+            let va = self.page_base(q);
+            if va & !0x1f_ffff != table || !self.mapped[q] || self.prot[q] != prot {
+                break;
+            }
+            match self.space.translate(va, &self.phys) {
+                Some(t) if !t.prot.contains(Prot::WRITE) => {}
+                _ => continue,
+            }
+            // Only from memory nobody else needs, as fault-around.
+            if !fa.has_spare() {
+                break;
+            }
+            match Self::make_writable(&mut self.space, &self.phys, prot, &mut fa, va, false) {
+                Ok(c) => changed |= c,
+                Err(_) => break,
+            }
+        }
+        if changed {
+            mark_tlb_dirty!(self);
         }
     }
 
@@ -2703,6 +2747,53 @@ mod tests {
             "the run, before the page too"
         );
         assert!(!mapped(&m, run), "not the next run");
+    }
+
+    #[test]
+    fn a_store_into_a_private_package_mapping_copies_the_pages_after_it() {
+        // Big enough to have frames to spare.
+        let mut m = GuestMemory::new(0x1_0000, 1024 * PAGE_SIZE);
+        let src = Arc::new(Pattern {
+            read: std::sync::atomic::AtomicU64::new(0),
+            size: 40 * PAGE_SIZE,
+            fail: false,
+        });
+        let obj =
+            super::super::filemap::FileObj::new(m.phys_arc(), m.allocator(), 40 * PAGE_SIZE, false);
+        obj.set_source(src as Arc<dyn crate::fs::PageSource>);
+        let map = FileMap {
+            obj: Some(obj),
+            pgoff: 0,
+            shared: false,
+            maywrite: true,
+            name: "lib.so".into(),
+            dev: 1,
+            ino: 7,
+        };
+        m.map_file(0x1_0000, 40 * PAGE_SIZE, Prot::rw(), map)
+            .unwrap();
+        let writable = |m: &GuestMemory, page: u64| {
+            m.space
+                .translate(0x1_0000 + page * PAGE_SIZE, &m.phys)
+                .is_some_and(|t| t.prot.contains(Prot::WRITE))
+        };
+        assert_eq!(m.file_fault(0x1_0000 + 2 * PAGE_SIZE), FileFault::Resolved);
+        assert!(
+            !writable(&m, 2) && !writable(&m, 3),
+            "mapped read-only first"
+        );
+        assert!(m.cow_fault(0x1_0000 + 2 * PAGE_SIZE, true));
+        let around = FAULT_AROUND_MAX;
+        assert!((2..2 + around).all(|p| writable(&m, p)), "copied ahead");
+        assert!(!writable(&m, 1) && !writable(&m, 2 + around));
+        // Each is a copy: storing into one leaves the file's page alone.
+        m.write(0x1_0000 + 5 * PAGE_SIZE, &[0xde, 0xad, 0xbe, 0xef])
+            .unwrap();
+        let mut b = [0u8; 4];
+        let obj = m.file_at(0).unwrap().1.map.obj.clone().unwrap();
+        obj.read(5 * PAGE_SIZE, &mut b);
+        let want: Vec<u8> = (0..4).map(|k| ((5 * PAGE_SIZE + k) % 251) as u8).collect();
+        assert_eq!(b.to_vec(), want);
     }
 
     #[test]

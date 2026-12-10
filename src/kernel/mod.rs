@@ -3937,6 +3937,12 @@ impl Kernel {
                 // under SMP the address space's lock isn't held across both.
                 // As on Linux, the access is just run again.)
                 let resolved = if file == crate::vcpu::FileFault::Resolved {
+                    // A store into a private file mapping (a dynamic linker
+                    // relocating a library's data) would fault again at once
+                    // on the page just mapped read-only: give it its copy now.
+                    if write {
+                        mem.cow_fault(addr, true);
+                    }
                     Some(stats::Event::FaultFile)
                 } else if mem.demand_fault(addr) {
                     Some(stats::Event::FaultDemand)
