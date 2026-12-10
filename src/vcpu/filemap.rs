@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::mem::PAGE_SIZE;
-use super::phys::{FrameAllocator, PhysMem};
+use super::phys::{FrameAllocator, KeepKey, PhysMem};
 use crate::fs::PageSource;
 
 /// Bumped whenever a mapped file loses pages (a shrinking `ftruncate`, a hole
@@ -70,6 +70,10 @@ pub struct FileObj {
     /// for a file whose contents never change; without one, the kernel fills
     /// the pages before mapping them.
     source: std::sync::OnceLock<Arc<dyn PageSource>>,
+    /// The file the pages are of, for a file with a source: they're kept in
+    /// the pool when this goes ([`FrameAllocator::keep`]), for the next
+    /// object of the same file to take up ([`Self::keep_as`]).
+    keep: std::sync::OnceLock<KeepKey>,
 }
 
 #[derive(Default)]
@@ -115,7 +119,38 @@ impl FileObj {
             shmem,
             origin: Mutex::new(String::new()),
             source: std::sync::OnceLock::new(),
+            keep: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The pages are file `key`'s, which never changes (the object has a
+    /// [`PageSource`]): take up the pages kept of it since its last object
+    /// went, and keep them again when this one goes. The first key given
+    /// stays; without a source, or of a different size, nothing is done.
+    pub fn keep_as(&self, key: KeepKey) {
+        if !self.has_source() || self.keep.get().is_some() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.size != key.size || self.keep.set(key).is_err() {
+            return;
+        }
+        let mut fa = self.fa.lock().unwrap();
+        let Some(pages) = self.keep.get().and_then(|key| fa.adopt(key)) else {
+            return;
+        };
+        let mut reused = 0;
+        for (idx, f) in pages {
+            if let std::collections::btree_map::Entry::Vacant(e) = inner.pages.entry(idx) {
+                e.insert(f);
+                reused += 1;
+            } else {
+                fa.decref(f);
+            }
+        }
+        drop(fa);
+        drop(inner);
+        crate::kernel::stats::bytes(crate::kernel::stats::Bytes::Kept, reused * PAGE_SIZE);
     }
 
     /// Read the pages not held yet from `src` as they're asked for (by a
@@ -520,11 +555,22 @@ impl FileObj {
 
 impl Drop for FileObj {
     fn drop(&mut self) {
-        let pages = std::mem::take(&mut self.inner.get_mut().unwrap().pages);
+        let inner = self.inner.get_mut().unwrap();
+        let pages = std::mem::take(&mut inner.pages);
         if pages.is_empty() {
             return;
         }
+        // A file that never changes keeps its pages for its next mapper,
+        // unless a mapping could have stored into them.
+        let keep = self
+            .keep
+            .take()
+            .filter(|k| k.size == inner.size && !*self.dirty.get_mut());
         let mut fa = self.fa.lock().unwrap();
+        if let Some(key) = keep {
+            fa.keep(key, pages);
+            return;
+        }
         for f in pages.into_values() {
             fa.decref(f);
         }

@@ -320,7 +320,12 @@ impl Kernel {
         };
         let abs = self.resolve_path(cx, AT_FDCWD, &rel);
         let mut vfs = self.vfs_for(cx);
-        let moved = match vfs.unmount(&abs, flags & MNT_DETACH != 0) {
+        let unmounted = vfs.unmount(&abs, flags & MNT_DETACH != 0);
+        if unmounted.is_ok() {
+            // Files found there may be other files under the same names now.
+            mem.allocator().lock().unwrap().forget_kept();
+        }
+        let moved = match unmounted {
             Ok(Some(moved)) => moved,
             Ok(None) => return 0,
             Err(e) => return io_errno(&e),

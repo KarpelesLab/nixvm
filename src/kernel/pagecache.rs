@@ -30,7 +30,12 @@
 //! takes the pages past it from every mapping (touching them is `SIGBUS`).
 //! The write-back of writable shared mappings (`munmap`/`msync`/exit)
 //! persists the contents into the backend. When no address space maps a
-//! file any more, [`Kernel::pc_gc`] drops its pages.
+//! file any more, [`Kernel::pc_gc`] drops its pages — except a file that
+//! never changes (a package's, read from a [`PageSource`]), whose pages the
+//! frame pool keeps, bounded and first to be reclaimed, for the next process
+//! to map or exec it ([`FrameAllocator::keep`]).
+//!
+//! [`PageSource`]: crate::fs::PageSource
 //!
 //! The cache sits behind its own leaf lock ([`Kernel::page_cache`]): it is
 //! taken after `vfs` (the file paths call it with `vfs` held) and nothing is
@@ -47,7 +52,7 @@ use crate::fs::{MountTable, PageStore};
 use crate::vcpu::GuestMemory;
 use crate::vcpu::filemap::FileObj;
 use crate::vcpu::mem::PAGE_SIZE;
-use crate::vcpu::phys::{FrameAllocator, PhysMem};
+use crate::vcpu::phys::{FrameAllocator, KeepKey, PhysMem};
 
 /// The task whose syscall this host thread is servicing, as file I/O needs
 /// it: set by [`IoTask::enter`] for the length of a step.
@@ -283,8 +288,16 @@ impl Kernel {
         fa: Arc<Mutex<FrameAllocator>>,
         path: &str,
     ) -> Result<Arc<FileObj>, i64> {
-        let size = vfs.stat(path).ok_or_else(|| err(Errno::ENOENT))?.size;
+        let attrs = vfs.stat(path).ok_or_else(|| err(Errno::ENOENT))?;
+        let size = attrs.size;
         let key = Self::pc_key(vfs, path).ok_or_else(|| err(Errno::ENOENT))?;
+        let keep = KeepKey {
+            point: Arc::from(key.0.as_str()),
+            dev: attrs.dev,
+            ino: key.1,
+            size,
+            epoch: fa.lock().unwrap().keep_epoch(),
+        };
         let mut pc = self.page_cache.lock().unwrap();
         let obj = pc
             .files
@@ -301,7 +314,27 @@ impl Kernel {
         {
             obj.set_source(src);
         }
+        // Its pages outlive its mappings, kept in the pool for the next.
+        obj.keep_as(keep);
         Ok(obj)
+    }
+
+    /// The page cache's pages of the file at `path` if they come from a
+    /// [`PageSource`](crate::fs::PageSource) (the file never changes), made
+    /// now if the file has none yet: what `execve` reads a program through,
+    /// so its pages are kept for the next exec of it.
+    pub(super) fn pc_source_obj(&self, vfs: &mut MountTable, path: &str) -> Option<Arc<FileObj>> {
+        let obj = if let Some(obj) = self.cached(vfs, path) {
+            obj
+        } else {
+            let (phys, fa) = self.shm.pool()?;
+            vfs.page_source(path)?;
+            if self.page_cache.lock().unwrap().files.len() >= MAX_UNMAPPED {
+                self.pc_collect();
+            }
+            self.file_obj_in(vfs, phys, fa, path).ok()?
+        };
+        obj.has_source().then_some(obj)
     }
 
     /// Fill the page cache's pages `[first, first + n)` of the (non

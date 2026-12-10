@@ -91,10 +91,12 @@ pub enum Bytes {
     SourceRead,
     /// Read from backends to fill a file's pages before mapping it.
     FileFill,
+    /// Pages of a file nothing mapped any more, kept and used again.
+    Kept,
 }
 
-const BYTES: usize = 2;
-const BYTE_NAMES: [&str; BYTES] = ["file:source-read", "file:eager-fill"];
+const BYTES: usize = 3;
+const BYTE_NAMES: [&str; BYTES] = ["file:source-read", "file:eager-fill", "file:kept-reused"];
 static BYTES_T: [AtomicU64; BYTES] = [const { AtomicU64::new(0) }; BYTES];
 
 /// Turn the counters on if `NIXVM_SYSCALL_STATS` is set (called once per

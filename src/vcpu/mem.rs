@@ -2833,6 +2833,65 @@ mod tests {
     }
 
     #[test]
+    fn a_sourced_files_pages_outlive_its_object_for_the_next() {
+        use super::super::filemap::{FileObj, SOURCE_RUN};
+        use super::super::phys::KeepKey;
+        let m = mem();
+        let run = SOURCE_RUN * PAGE_SIZE;
+        let size = run + 100;
+        let src = Arc::new(Pattern {
+            read: std::sync::atomic::AtomicU64::new(0),
+            size,
+            fail: false,
+        });
+        let read = || src.read.load(std::sync::atomic::Ordering::Relaxed);
+        let key = |size| KeepKey {
+            point: Arc::from("/pkg"),
+            dev: 3,
+            ino: 7,
+            size,
+            epoch: m.allocator().lock().unwrap().keep_epoch(),
+        };
+        let open = |dirty: bool| {
+            let obj = FileObj::new(m.phys_arc(), m.allocator(), size, false);
+            obj.set_source(Arc::clone(&src) as Arc<dyn crate::fs::PageSource>);
+            obj.keep_as(key(size));
+            if dirty {
+                obj.mark_dirty();
+            }
+            obj
+        };
+        m.allocator().lock().unwrap().set_keep_cap(SOURCE_RUN);
+        let mut buf = [0u8; 16];
+        let obj = open(false);
+        assert_eq!(obj.read_held(0, &mut buf, true, 0), Some(16));
+        assert_eq!(read(), run);
+        let used = m.allocator().lock().unwrap().alloc_count();
+        drop(obj);
+        assert_eq!(m.allocator().lock().unwrap().kept_pages(), SOURCE_RUN);
+        assert_eq!(m.allocator().lock().unwrap().alloc_count(), used);
+        // The next object of the file takes the pages up: no source read.
+        let obj = open(true);
+        assert_eq!(m.allocator().lock().unwrap().kept_pages(), 0);
+        assert_eq!(obj.read_held(64, &mut buf, true, 0), Some(16));
+        assert_eq!(buf[0], 64, "byte 64 of the pattern");
+        assert_eq!(read(), run);
+        // Pages a mapping could have stored into aren't kept.
+        drop(obj);
+        assert_eq!(m.allocator().lock().unwrap().kept_pages(), 0);
+        assert_eq!(
+            m.allocator().lock().unwrap().alloc_count(),
+            used - SOURCE_RUN as usize
+        );
+        // Nor are those of an object without a source.
+        let obj = FileObj::new(m.phys_arc(), m.allocator(), size, false);
+        obj.keep_as(key(size));
+        obj.write(0, b"x", 0).unwrap();
+        drop(obj);
+        assert_eq!(m.allocator().lock().unwrap().kept_pages(), 0);
+    }
+
+    #[test]
     fn a_failing_source_is_sigbus() {
         let mut m = mem();
         sourced_map(&mut m, 2 * PAGE_SIZE, 2, true);
