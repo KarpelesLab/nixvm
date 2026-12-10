@@ -9,11 +9,13 @@ use crate::abi::Arch;
 use crate::fs::FsToolMount;
 use crate::http::Http;
 use crate::oci::fetch::{Driver, Remove, blob_path, temp_next_to};
-use crate::oci::{ImageConfig, OciError, Pull, Reference, decompress, flatten};
+use crate::oci::{ImageConfig, OciError, Platform, Pull, Reference, decompress, flatten};
 
 /// The official Alpine Linux image, 3.22, by the digest of its multi-platform
 /// index on Docker Hub (as `docker buildx imagetools inspect alpine:3.22`
-/// showed it): x86-64 and arm64 among its platforms. The same content is on
+/// showed it): x86-64 and arm64 among its platforms, and 32-bit ARM's
+/// `linux/arm/v7` and `linux/arm/v6` ([`pull_platform`] with
+/// [`Platform::ArmV7`]); the index pins each. The same content is on
 /// Google's Docker Hub mirror as
 /// `mirror.gcr.io/library/alpine@sha256:49340b34…`, for when Docker Hub's
 /// anonymous rate limit bites.
@@ -132,7 +134,22 @@ pub fn pull(
     cache_dir: &Path,
     opts: PullOptions<'_>,
 ) -> Result<FsToolMount, OciError> {
-    Ok(pull_image(reference, arch, cache_dir, opts)?.open()?)
+    pull_platform(reference, arch.into(), cache_dir, opts)
+}
+
+/// [`pull`] for `platform`: one an [`Arch`] doesn't name too, such as 32-bit
+/// ARM's `linux/arm/v7`, whose root boots on [`Arch::Aarch64`]
+/// ([`Platform::arch`]).
+///
+/// # Errors
+/// As [`pull`].
+pub fn pull_platform(
+    reference: &str,
+    platform: Platform,
+    cache_dir: &Path,
+    opts: PullOptions<'_>,
+) -> Result<FsToolMount, OciError> {
+    Ok(pull_image_platform(reference, platform, cache_dir, opts)?.open()?)
 }
 
 /// [`pull`] without opening the root: where it is, and what the image is.
@@ -145,7 +162,20 @@ pub fn pull_image(
     cache_dir: &Path,
     opts: PullOptions<'_>,
 ) -> Result<Pulled, OciError> {
-    let mut p = Pull::new(reference, arch)?;
+    pull_image_platform(reference, arch.into(), cache_dir, opts)
+}
+
+/// [`pull_image`] for `platform` (see [`pull_platform`]).
+///
+/// # Errors
+/// As [`pull_image`].
+pub fn pull_image_platform(
+    reference: &str,
+    platform: Platform,
+    cache_dir: &Path,
+    opts: PullOptions<'_>,
+) -> Result<Pulled, OciError> {
+    let mut p = Pull::for_platform(reference, platform)?;
     if let Some((u, pw)) = &opts.credentials {
         p.set_credentials(u, pw);
     }
@@ -245,7 +275,8 @@ mod tests {
         }
     }
 
-    /// A two-platform image, as a registry holds it.
+    /// A multi-platform image, as a registry holds it: amd64, arm64, and
+    /// 32-bit ARM's v6 and v7.
     struct Image {
         index: Vec<u8>,
         /// Digest → content: manifests, configs, layers.
@@ -257,14 +288,17 @@ mod tests {
     /// Digest → content.
     type Blobs = Vec<(String, Vec<u8>)>;
 
-    fn platform(arch: &str) -> (Vec<u8>, Blobs, Vec<String>) {
+    /// One platform's manifest (its `/etc/alpine-release` says `name`:
+    /// `amd64`, `arm/v7`, …), its blobs and its layers' digests.
+    fn platform(name: &str) -> (Vec<u8>, Blobs, Vec<String>) {
+        let arch = name.split('/').next().unwrap_or(name);
         let base = tar(&[
             entry("etc/", b'5', "", b""),
             entry(
                 "etc/alpine-release",
                 b'0',
                 "",
-                format!("{arch}\n").as_bytes(),
+                format!("{name}\n").as_bytes(),
             ),
             entry("etc/motd", b'0', "", b"hello\n"),
             entry("bin/", b'5', "", b""),
@@ -305,18 +339,29 @@ mod tests {
         let (amd, mut blobs, amd64_layers) = platform("amd64");
         let (arm, arm_blobs, _) = platform("arm64");
         blobs.extend(arm_blobs);
+        let (v6, v6_blobs, _) = platform("arm/v6");
+        blobs.extend(v6_blobs);
+        let (v7, v7_blobs, _) = platform("arm/v7");
+        blobs.extend(v7_blobs);
+        // v6 ahead of v7, as Docker Hub's alpine index lists them.
         let index = format!(
             r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[
             {{"digest":"{}","platform":{{"architecture":"arm64","os":"linux","variant":"v8"}}}},
             {{"digest":"sha256:{}","platform":{{"architecture":"unknown","os":"unknown"}}}},
+            {{"digest":"{}","platform":{{"architecture":"arm","os":"linux","variant":"v6"}}}},
+            {{"digest":"{}","platform":{{"architecture":"arm","os":"linux","variant":"v7"}}}},
             {{"digest":"{}","platform":{{"architecture":"amd64","os":"linux"}}}}]}}"#,
             digest_of(&arm),
             "0".repeat(64),
+            digest_of(&v6),
+            digest_of(&v7),
             digest_of(&amd)
         )
         .into_bytes();
         let amd64_manifest = digest_of(&amd);
         blobs.push((digest_of(&arm), arm));
+        blobs.push((digest_of(&v6), v6));
+        blobs.push((digest_of(&v7), v7));
         blobs.push((amd64_manifest.clone(), amd));
         blobs.push((digest_of(&index), index.clone()));
         Image {
@@ -484,6 +529,39 @@ mod tests {
             "amd64",
         );
         assert_eq!(srv.take_log(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_32_bit_arm_platform_takes_its_own_build() {
+        let (_srv, _tamper, reference) = http_registry();
+        let cache = TempDir::new("arm32");
+        let pulled = pull_image_platform(
+            &reference,
+            Platform::ArmV7,
+            &cache.0,
+            PullOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(pulled.config.architecture, "arm");
+        assert_eq!(pulled.config.arch(), Some(Arch::Aarch64));
+        check_root(pulled.open().unwrap(), "arm/v7");
+        check_root(
+            pull_platform(
+                &reference,
+                Platform::ArmV6,
+                &cache.0,
+                PullOptions::default(),
+            )
+            .unwrap(),
+            "arm/v6",
+        );
+        // Each its own root, apart from the 64-bit ones.
+        assert_eq!(files(&cache.0.join("roots")).len(), 2);
+        check_root(
+            pull(&reference, Arch::Aarch64, &cache.0, PullOptions::default()).unwrap(),
+            "arm64",
+        );
+        assert_eq!(files(&cache.0.join("roots")).len(), 3);
     }
 
     #[test]

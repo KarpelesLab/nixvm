@@ -249,7 +249,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --features images --test root_images -- --nocapture 2>&1 | tee images.log
-          if grep -Eq 'NIXVM_(ALPINE_TAR|PULL_IMAGE) not set' images.log; then
+          if grep -Eq 'NIXVM_(ALPINE_TAR|PULL_IMAGE) not set|skipping the 32-bit ARM' images.log; then
             echo '::error::a root image test skipped itself'
             exit 1
           fi

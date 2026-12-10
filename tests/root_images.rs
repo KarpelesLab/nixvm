@@ -7,10 +7,13 @@
 //!   for `NIXVM_PULL_ARCH` (`x86_64`/`aarch64`; default the host's).
 //!   With `NIXVM_NET=host` as well, it `apk add`s make into a persistent upper
 //!   and checks that the next guest has it.
+//! * `alpine_has_a_32_bit_arm_root` pulls `nixvm::image::ALPINE`'s
+//!   `linux/arm/v7` root from the real registry (skipping itself without a
+//!   network) and checks its programs are 32-bit ARM.
 //! * `the_persistent_upper_outlives_the_guest` needs `NIXVM_ALPINE_TAR` (an
 //!   uncompressed minirootfs `.tar`), as `tests/alpine_boot.rs`.
 //!
-//! Both skip themselves without these (CI checks they don't).
+//! The first and last skip themselves without these (CI checks they don't).
 
 #![cfg(feature = "fstool")]
 
@@ -131,6 +134,49 @@ fn a_pulled_image_boots() {
         let out = run(root(), "make --version | head -n1");
         assert!(out.contains("GNU Make"), "make is still there: {out}");
     }
+}
+
+/// 32-bit ARM: [`nixvm::image::ALPINE`]'s `linux/arm/v7` build, from the
+/// real registry (Google's Docker Hub mirror, against Docker Hub's rate
+/// limit; the digests are the same). Its programs are `EM_ARM` ELF files.
+/// Not booted: that's the interpreter's AArch32 mode.
+#[cfg(feature = "images")]
+#[test]
+fn alpine_has_a_32_bit_arm_root() {
+    nixvm::env::Env::from_process().install();
+    let cache = TempDir::new("pull-arm32");
+    let opts = nixvm::image::PullOptions {
+        registry_base: Some("https://mirror.gcr.io".into()),
+        ..nixvm::image::PullOptions::default()
+    };
+    let pulled = match nixvm::image::pull_image_platform(
+        nixvm::image::ALPINE,
+        nixvm::oci::Platform::ArmV7,
+        &cache.0,
+        opts,
+    ) {
+        Ok(p) => p,
+        Err(nixvm::oci::OciError::Fetch(e)) => {
+            eprintln!("no network ({e}); skipping the 32-bit ARM Alpine pull test");
+            return;
+        }
+        Err(e) => panic!("pull Alpine's linux/arm/v7 root: {e}"),
+    };
+    assert_eq!(pulled.config.architecture, "arm");
+    assert_eq!(pulled.config.arch(), Some(nixvm::Arch::Aarch64));
+    let mut root = pulled.open().expect("open the root");
+    let mut elf = [0u8; 20];
+    let n = root
+        .read_at("bin/busybox", 0, &mut elf)
+        .expect("/bin/busybox");
+    assert_eq!(n, 20);
+    assert_eq!(&elf[..5], b"\x7fELF\x01", "a 32-bit ELF");
+    assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 40, "EM_ARM");
+    eprintln!(
+        "Alpine linux/arm/v7: {} ({} bytes)",
+        pulled.manifest_digest,
+        std::fs::metadata(&pulled.path).map_or(0, |m| m.len())
+    );
 }
 
 #[cfg(any(unix, nixvm_linux))]

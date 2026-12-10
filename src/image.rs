@@ -66,7 +66,7 @@ mod pull;
 #[cfg_attr(not(feature = "images"), allow(dead_code))]
 pub(crate) mod test_server;
 #[cfg(all(feature = "images", not(target_arch = "wasm32")))]
-pub use pull::{ALPINE, PullOptions, Pulled, pull, pull_image};
+pub use pull::{ALPINE, PullOptions, Pulled, pull, pull_image, pull_image_platform, pull_platform};
 
 /// A 64-digit hex SHA-256.
 #[must_use]
