@@ -1252,9 +1252,10 @@ const fn round_up(v: u64, align: u64) -> u64 {
     v.div_ceil(align) * align
 }
 
-/// Whether `elf` is a 32-bit ARM program (`EM_ARM`): it loads, as an
-/// AArch32 task, but until a CPU backend runs AArch32 the kernel refuses to
-/// start one (`ENOEXEC`) rather than run its code as AArch64.
+/// Whether `elf` is a 32-bit ARM program (`EM_ARM`): it loads as an
+/// AArch32 task, which only a backend that runs AArch32 (rsemu's) can start;
+/// the sandbox picks that backend for an ARM PID 1, and elsewhere the kernel
+/// refuses one (`ENOEXEC`) rather than run its code as AArch64.
 #[must_use]
 pub fn is_arm32(elf: &[u8]) -> bool {
     const EM_ARM: u16 = 40;
