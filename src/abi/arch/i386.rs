@@ -534,7 +534,7 @@ pub const fn entry(nr: u64) -> Entry {
     match nr {
         // ---- arguments only -------------------------------------------------
         7 => a(61, &[S(0), U(1), S(2), K(0)]), // waitpid: wait4(pid, status, options, NULL)
-        19 => n(8, 0b101),                     // lseek (compat_off_t)
+        19 => n(8, 0b10),                      // lseek (compat_off_t)
         22 => a(166, &[U(0), K(0)]),           // umount: umount2(name, 0)
         92 => n(76, 0b10),                     // truncate (compat_off_t)
         93 => n(77, 0b10),                     // ftruncate
@@ -1080,6 +1080,17 @@ mod tests {
         };
         let a = widen(0, args, [5, 0xffff_ffff, 0, 1, 0x10, 0]);
         assert_eq!(a, [5, u64::MAX, 1 << 32, 0x10, 0, 0]);
+    }
+
+    /// `compat_sys_lseek(unsigned int fd, compat_off_t offset, unsigned int
+    /// whence)`: a negative offset seeks back, not 4 GiB forward.
+    #[test]
+    fn lseek_sign_extends_its_offset() {
+        let Entry::Call { signed, .. } = entry(19) else {
+            panic!()
+        };
+        let a = widen(signed, None, [3, 0xffff_ffff, 1, 0, 0, 0]);
+        assert_eq!(a, [3, u64::MAX, 1, 0, 0, 0]);
     }
 
     #[test]
