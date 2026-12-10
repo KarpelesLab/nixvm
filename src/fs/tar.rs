@@ -1,5 +1,6 @@
 //! Minimal tar (ustar / GNU) reader — enough to unpack a distro root image
-//! (e.g. an Alpine minirootfs `.tar`) into a [`MountTable`]'s writable root.
+//! (e.g. an Alpine minirootfs `.tar`) into a [`MountTable`]'s writable root,
+//! or pick one file out of an archive ([`find_file`]).
 //!
 //! Only what a rootfs needs: regular files, directories, and symlinks, plus
 //! GNU long-name (`L`) records and the ustar `prefix` field for long paths.
@@ -63,86 +64,127 @@ fn ensure_parents(mounts: &mut MountTable, path: &str) {
     }
 }
 
+/// One record of a tar archive, as [`entries`] yields it.
+struct Entry<'a> {
+    /// The full name: a GNU long name, or the ustar `prefix` joined to `name`.
+    name: String,
+    typeflag: u8,
+    mode: u32,
+    /// The header's link target (symlinks).
+    link: String,
+    /// The data the header declares, cut short where the archive is.
+    data: &'a [u8],
+    /// Whether all of the declared data is there.
+    whole: bool,
+}
+
+/// The records of an uncompressed tar archive, GNU long-name (`L`) records
+/// folded into the entry they name. Stops at the end marker or at a
+/// truncated header.
+fn entries(tar: &[u8]) -> impl Iterator<Item = Entry<'_>> {
+    let mut off = 0usize;
+    let mut long_name: Option<String> = None;
+    core::iter::from_fn(move || {
+        while off + BLOCK <= tar.len() {
+            let hdr = &tar[off..off + BLOCK];
+            // Two all-zero blocks mark the end; one is enough to stop.
+            if hdr.iter().all(|&b| b == 0) {
+                return None;
+            }
+
+            let size = usize::try_from(field_octal(&hdr[124..136])).unwrap_or(usize::MAX);
+            let data_off = off + BLOCK;
+            let next = size
+                .div_ceil(BLOCK)
+                .checked_mul(BLOCK)
+                .and_then(|n| n.checked_add(data_off))
+                .unwrap_or(usize::MAX);
+            let data_end = data_off.saturating_add(size).min(tar.len());
+            let data = &tar[data_off.min(data_end)..data_end];
+            off = next.max(off + BLOCK);
+
+            // Resolve the entry name: a pending GNU long name wins; otherwise
+            // the ustar `prefix` field is prepended to `name` when set.
+            let name = if let Some(ln) = long_name.take() {
+                ln
+            } else {
+                let name = field_str(&hdr[0..100]);
+                let prefix = field_str(&hdr[345..500]);
+                if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                }
+            };
+            let typeflag = hdr[156];
+            if typeflag == b'L' {
+                // GNU long name: the real name is this record's data; applies
+                // to the next header.
+                long_name = Some(field_str(data));
+                continue;
+            }
+            return Some(Entry {
+                name,
+                typeflag,
+                mode: (field_octal(&hdr[100..108]) as u32) & 0o7777,
+                link: field_str(&hdr[157..257]),
+                whole: data.len() == size,
+                data,
+            });
+        }
+        None
+    })
+}
+
 /// Unpack an uncompressed tar archive into `mounts` (rooted at `/`). Returns
 /// the number of entries created. Malformed/truncated tails stop extraction
 /// cleanly rather than panicking.
 pub fn extract_into(mounts: &mut MountTable, tar: &[u8]) -> usize {
-    let mut off = 0usize;
     let mut created = 0usize;
-    let mut long_name: Option<String> = None;
-
-    while off + BLOCK <= tar.len() {
-        let hdr = &tar[off..off + BLOCK];
-        // Two all-zero blocks mark the end; one is enough to stop.
-        if hdr.iter().all(|&b| b == 0) {
-            break;
-        }
-
-        let size = field_octal(&hdr[124..136]);
-        let mode = (field_octal(&hdr[100..108]) as u32) & 0o7777;
-        let typeflag = hdr[156];
-        let data_off = off + BLOCK;
-        let data_blocks = (size as usize).div_ceil(BLOCK);
-        let next = data_off + data_blocks * BLOCK;
-        let data_end = (data_off + size as usize).min(tar.len());
-        let data = if data_off <= tar.len() {
-            &tar[data_off..data_end]
-        } else {
-            &[][..]
+    for e in entries(tar) {
+        let Some(p) = norm_path(&e.name) else {
+            continue;
         };
-
-        // Resolve the entry name: a pending GNU long name wins; otherwise the
-        // ustar `prefix` field is prepended to `name` when set.
-        let name = if let Some(ln) = long_name.take() {
-            ln
-        } else {
-            let name = field_str(&hdr[0..100]);
-            let prefix = field_str(&hdr[345..500]);
-            if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            }
-        };
-
-        match typeflag {
-            b'L' => {
-                // GNU long name: the real name is this record's data; applies to
-                // the next header.
-                long_name = Some(field_str(data));
-            }
+        match e.typeflag {
             b'5' => {
-                if let Some(p) = norm_path(&name) {
-                    ensure_parents(mounts, &p);
-                    if mounts.stat(&p).is_none() {
-                        let _ = mounts.mkdir(&p, mode);
-                        created += 1;
-                    }
-                }
-            }
-            b'2' => {
-                if let Some(p) = norm_path(&name) {
-                    let target = field_str(&hdr[157..257]);
-                    ensure_parents(mounts, &p);
-                    let _ = mounts.symlink(&target, &p);
+                ensure_parents(mounts, &p);
+                if mounts.stat(&p).is_none() {
+                    let _ = mounts.mkdir(&p, e.mode);
                     created += 1;
                 }
             }
+            b'2' => {
+                ensure_parents(mounts, &p);
+                let _ = mounts.symlink(&e.link, &p);
+                created += 1;
+            }
             b'0' | 0 => {
-                if let Some(p) = norm_path(&name) {
-                    ensure_parents(mounts, &p);
-                    if mounts.create(&p, mode).is_ok() {
-                        let _ = mounts.write_at(&p, 0, data);
-                        created += 1;
-                    }
+                ensure_parents(mounts, &p);
+                if mounts.create(&p, e.mode).is_ok() {
+                    let _ = mounts.write_at(&p, 0, e.data);
+                    created += 1;
                 }
             }
             _ => {} // hardlink / device / fifo: skipped
         }
-
-        off = next.max(off + BLOCK);
     }
     created
+}
+
+/// The contents of the regular file at `path` (`bin/nixvm`, matched however
+/// the archive spells it: `./bin/nixvm`, `/bin/nixvm`) in an uncompressed tar
+/// archive; the last such entry when there are several, as `tar x` would
+/// leave it. `None` when there is none, or when its data is cut short.
+#[must_use]
+pub fn find_file<'a>(tar: &'a [u8], path: &str) -> Option<&'a [u8]> {
+    let want = norm_path(path.trim_start_matches('/'))?;
+    let mut found = None;
+    for e in entries(tar) {
+        if norm_path(e.name.trim_start_matches('/')).is_some_and(|p| p == want) {
+            found = (matches!(e.typeflag, b'0' | 0) && e.whole).then_some(e.data);
+        }
+    }
+    found
 }
 
 /// Decompress a gzip stream (e.g. a `.tar.gz` root image) with `compcol`,
@@ -248,5 +290,34 @@ mod tests {
         extract_into(&mut mounts, &tar);
         assert!(mounts.stat("/a/b/c").is_some());
         assert!(mounts.stat("/a/b/c/file").is_some());
+    }
+
+    #[test]
+    fn finds_one_file() {
+        let mut tar = Vec::new();
+        tar.extend(entry("./", b'5', "", &[]));
+        tar.extend(entry("./bin/", b'5', "", &[]));
+        tar.extend(entry("./bin/nixvm", b'0', "", b"NEW"));
+        tar.extend(entry("./bin/run-elf", b'0', "", b"other"));
+        tar.extend(entry("./bin/link", b'2', "nixvm", &[]));
+        // A GNU long name.
+        let long = format!("./{}/deep", "d".repeat(120));
+        tar.extend(entry("././@LongLink", b'L', "", long.as_bytes()));
+        tar.extend(entry("ignored", b'0', "", b"deep data"));
+        tar.extend(vec![0u8; BLOCK * 2]);
+
+        assert_eq!(find_file(&tar, "bin/nixvm"), Some(&b"NEW"[..]));
+        assert_eq!(find_file(&tar, "/bin/nixvm"), Some(&b"NEW"[..]));
+        assert_eq!(find_file(&tar, "bin/run-elf"), Some(&b"other"[..]));
+        assert_eq!(find_file(&tar, &long[2..]), Some(&b"deep data"[..]));
+        assert_eq!(find_file(&tar, "ignored"), None);
+        assert_eq!(find_file(&tar, "bin"), None); // a directory
+        assert_eq!(find_file(&tar, "bin/link"), None); // a symlink
+        assert_eq!(find_file(&tar, "bin/missing"), None);
+
+        // Cut inside the file's data: not handed back half.
+        let cut = 3 * 512 + 2;
+        assert_eq!(find_file(&tar[..cut], "bin/nixvm"), None);
+        assert_eq!(find_file(&tar[..cut + 1], "bin/nixvm"), Some(&b"NEW"[..]));
     }
 }
