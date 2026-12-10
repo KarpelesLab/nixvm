@@ -14,6 +14,7 @@
 //! * **tmpfs** — in-memory, for `/tmp` and overlay uppers.
 //! * **procfs / devfs** — synthesized `/proc`, `/sys`, `/dev`.
 //! * **apkg** — the AzusaOS package tree, `/pkg/main` (`apkg` feature).
+//! * **url** — files read from `http(s)://` URLs ([`urlfs`], `fetch` feature).
 //!
 //! The trait is *path + offset* rather than open-handle based, so read-only
 //! backends implement just three methods and everything else defaults to
@@ -38,6 +39,8 @@ pub mod protect;
 pub mod sysfs;
 pub mod tar;
 pub mod tmpfs;
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+pub mod urlfs;
 pub mod wrap;
 
 #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
@@ -53,6 +56,8 @@ pub use passthrough::Passthrough;
 pub use procfs::{ProcFs, ProcSelf, ProcTask, Sandbox};
 pub use sysfs::SysFs;
 pub use tmpfs::TmpFs;
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+pub use urlfs::{UrlClient, UrlFile, UrlFs};
 pub use wrap::{ReadOnly, Shared};
 
 /// The kind of a filesystem node.

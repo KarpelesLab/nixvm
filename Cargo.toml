@@ -100,8 +100,9 @@ tunnel = ["dep:pktkit"]
 # demand over rsurl and cached on disk), and a writable root initialized by
 # AzusaOS's own makeroot.sh, run inside the guest. Pure Rust, builds for the
 # libc-free fullrust target; native only (apkg does its own file and network
-# I/O), so it is a no-op on wasm32.
-apkg = ["dep:apkg"]
+# I/O), so it is a no-op on wasm32. With `fetch`: the one-shot tools read URL
+# inputs through src/fs/urlfs.rs (rsurl, which apkg uses anyway).
+apkg = ["dep:apkg", "fetch"]
 
 [dependencies]
 # The core builds fully offline with no third-party deps. `fstool` is the first
