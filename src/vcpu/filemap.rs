@@ -139,6 +139,15 @@ impl FileObj {
         let Some(pages) = self.keep.get().and_then(|key| fa.adopt(key)) else {
             return;
         };
+        if inner.pages.is_empty() {
+            // The usual case: nothing read yet, so the kept pages are all.
+            let reused = pages.len() as u64;
+            inner.pages = pages;
+            drop(fa);
+            drop(inner);
+            crate::kernel::stats::bytes(crate::kernel::stats::Bytes::Kept, reused * PAGE_SIZE);
+            return;
+        }
         let mut reused = 0;
         for (idx, f) in pages {
             if let std::collections::btree_map::Entry::Vacant(e) = inner.pages.entry(idx) {
@@ -184,6 +193,9 @@ impl FileObj {
         };
         let first = idx - idx % SOURCE_RUN;
         let end = (first + SOURCE_RUN).min(pages);
+        if self.adopt_kept(first, end, idx) {
+            return Ok(());
+        }
         let t0 = crate::kernel::stats::start();
         let mut buf = vec![0u8; ((end - first) * PAGE_SIZE) as usize];
         let mut got = 0;
@@ -207,6 +219,62 @@ impl FileObj {
             }
         }
         Ok(())
+    }
+
+    /// Take back the pages of `[first, end)` this object gave the frame pool
+    /// to keep ([`Self::shed_except`]): whether page `idx` is held now.
+    fn adopt_kept(&self, first: u64, end: u64, idx: u64) -> bool {
+        let Some(key) = self.keep.get() else {
+            return false;
+        };
+        let mut inner = self.inner.lock().unwrap();
+        let mut fa = self.fa.lock().unwrap();
+        let got = fa.adopt_range(key, first, end);
+        if got.is_empty() {
+            return false;
+        }
+        let mut reused = 0;
+        for (idx, f) in got {
+            if let std::collections::btree_map::Entry::Vacant(e) = inner.pages.entry(idx) {
+                e.insert(f);
+                reused += 1;
+            } else {
+                fa.decref(f);
+            }
+        }
+        drop(fa);
+        let held = inner.pages.contains_key(&idx);
+        drop(inner);
+        crate::kernel::stats::bytes(crate::kernel::stats::Bytes::Kept, reused * PAGE_SIZE);
+        held
+    }
+
+    /// Give the frame pool the pages outside `[first, end)` to keep, as it
+    /// keeps those of a file nothing maps any more: bounded,
+    /// and the first to go when memory is short. What a file only read (not
+    /// mapped) does, so reading a big one through doesn't hold all of it;
+    /// the pages are taken back as they're needed again. Only for a file
+    /// that never changes ([`Self::keep_as`]), whose pages no mapping could
+    /// have stored into.
+    pub fn shed_except(&self, first: u64, end: u64) {
+        let Some(key) = self.keep.get() else {
+            return;
+        };
+        if self.dirty.load(Ordering::Acquire) {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if key.size != inner.size {
+            return;
+        }
+        let mut tail = inner.pages.split_off(&end);
+        let mid = inner.pages.split_off(&first);
+        let mut out = std::mem::replace(&mut inner.pages, mid);
+        out.append(&mut tail);
+        if out.is_empty() {
+            return;
+        }
+        self.fa.lock().unwrap().keep(key.clone(), out);
     }
 
     /// Where the file was last found.
@@ -354,6 +422,43 @@ impl FileObj {
         self.fill_from_source(first, memcg).ok()?;
         let inner = self.inner.lock().unwrap();
         if !held(&inner) {
+            return None;
+        }
+        self.copy_out(&inner, off, &mut buf[..n]);
+        Some(n)
+    }
+
+    /// Read from byte `off` into `buf` (up to the end of the file) through
+    /// the pages, reading those not held yet from the [`PageSource`] a whole
+    /// aligned run at a time (as a fault reads them): a `read` of a file that
+    /// never changes, so each run is unpacked once for every `read` and
+    /// mapping of it. `None` without a source, or when a run couldn't be had
+    /// (no frame, an I/O error): the caller reads the file another way.
+    pub fn read_through(&self, off: u64, buf: &mut [u8], memcg: u16) -> Option<usize> {
+        if !self.has_source() {
+            return None;
+        }
+        let size = self.size();
+        let n = size.saturating_sub(off).min(buf.len() as u64) as usize;
+        if n == 0 {
+            return Some(0);
+        }
+        let (first, end) = (off / PAGE_SIZE, (off + n as u64).div_ceil(PAGE_SIZE));
+        let mut idx = first;
+        while idx < end {
+            let run_end = end.min((idx / SOURCE_RUN + 1) * SOURCE_RUN);
+            // The first page of this run's part that isn't held, if any.
+            let missing = {
+                let inner = self.inner.lock().unwrap();
+                (idx..run_end).find(|i| !inner.pages.contains_key(i))
+            };
+            if let Some(i) = missing {
+                self.fill_from_source(i, memcg).ok()?;
+            }
+            idx = run_end;
+        }
+        let inner = self.inner.lock().unwrap();
+        if inner.pages.range(first..end).count() as u64 != end - first {
             return None;
         }
         self.copy_out(&inner, off, &mut buf[..n]);
@@ -668,4 +773,88 @@ pub struct Region {
     pub ino: u64,
     /// The file's name, or empty for anonymous memory.
     pub name: Arc<str>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    /// A file whose byte `i` is `i % 251`, counting the bytes read from it;
+    /// `fail` makes every read an I/O error.
+    #[derive(Debug)]
+    struct Pattern {
+        read: AtomicU64,
+        size: u64,
+        fail: bool,
+    }
+
+    impl PageSource for Pattern {
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.fail {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            let n = self.size.saturating_sub(off).min(buf.len() as u64) as usize;
+            for (k, b) in buf[..n].iter_mut().enumerate() {
+                *b = ((off + k as u64) % 251) as u8;
+            }
+            self.read.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    fn want(off: u64, n: u64) -> Vec<u8> {
+        (off..off + n).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn sourced(size: u64, fail: bool) -> (super::super::GuestMemory, Arc<FileObj>, Arc<Pattern>) {
+        let m = super::super::GuestMemory::new(0x1_0000, 4 * SOURCE_RUN * PAGE_SIZE);
+        let src = Arc::new(Pattern {
+            read: AtomicU64::new(0),
+            size,
+            fail,
+        });
+        let obj = FileObj::new(m.phys_arc(), m.allocator(), size, false);
+        obj.set_source(Arc::clone(&src) as Arc<dyn PageSource>);
+        (m, obj, src)
+    }
+
+    #[test]
+    fn a_read_through_unpacks_each_run_it_covers_once() {
+        let run = SOURCE_RUN * PAGE_SIZE;
+        let size = 2 * run + 100;
+        let (_m, obj, src) = sourced(size, false);
+        let read = || src.read.load(Ordering::Relaxed);
+        // Across the first two runs: both come in, whole.
+        let mut buf = vec![0u8; 64];
+        assert_eq!(obj.read_through(run - 8, &mut buf, 0), Some(64));
+        assert_eq!(buf, want(run - 8, 64));
+        assert_eq!(read(), 2 * run);
+        // Byte by byte through them: from the pages, not the source.
+        for off in (0..2 * run).step_by(4093) {
+            assert_eq!(obj.read_through(off, &mut buf[..1], 0), Some(1));
+            assert_eq!(buf[0], want(off, 1)[0]);
+        }
+        assert_eq!(read(), 2 * run, "held runs aren't read again");
+        // The short last run, up to the end of the file; nothing past it.
+        assert_eq!(obj.read_through(2 * run + 90, &mut buf, 0), Some(10));
+        assert_eq!(buf[..10], want(2 * run + 90, 10)[..]);
+        assert_eq!(read(), size);
+        assert_eq!(obj.read_through(size, &mut buf, 0), Some(0));
+        // A whole-file read is the pages the reads brought in.
+        let mut all = vec![0u8; size as usize + 7];
+        assert_eq!(obj.read_through(0, &mut all, 0), Some(size as usize));
+        assert_eq!(all[..size as usize], want(0, size)[..]);
+        assert_eq!(read(), size);
+    }
+
+    #[test]
+    fn a_read_through_without_a_source_or_failing_is_left_to_the_caller() {
+        let (_m, obj, _) = sourced(3 * PAGE_SIZE, true);
+        let mut buf = [0u8; 16];
+        assert_eq!(obj.read_through(0, &mut buf, 0), None);
+        let m = super::super::GuestMemory::new(0x1_0000, 16 * PAGE_SIZE);
+        let plain = FileObj::new(m.phys_arc(), m.allocator(), 3 * PAGE_SIZE, false);
+        assert_eq!(plain.read_through(0, &mut buf, 0), None);
+    }
 }
