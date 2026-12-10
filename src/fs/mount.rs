@@ -473,6 +473,13 @@ impl MountTable {
         fs.page_id(&rel)
     }
 
+    /// `abs_path`'s contents, if its filesystem says they never change
+    /// ([`MountFs::page_source`]).
+    pub fn page_source(&mut self, abs_path: &str) -> Option<Arc<dyn super::PageSource>> {
+        let (mut fs, rel) = self.resolve(abs_path)?;
+        fs.page_source(&rel)
+    }
+
     /// Charge every filesystem's growth on the host's disk to `quota`, now and for
     /// anything mounted later.
     pub fn attach_disk_quota(&mut self, quota: &std::sync::Arc<crate::limits::Quota>) {

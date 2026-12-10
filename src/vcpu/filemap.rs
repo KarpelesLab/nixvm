@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use super::mem::PAGE_SIZE;
 use super::phys::{FrameAllocator, PhysMem};
+use crate::fs::PageSource;
 
 /// Bumped whenever a mapped file loses pages (a shrinking `ftruncate`, a hole
 /// punched): every address space compares it with what it saw last.
@@ -38,7 +39,14 @@ pub enum PageError {
     Beyond,
     /// The frame pool (or the memory cgroup) has no frame for it.
     NoMemory,
+    /// Reading it from its [`PageSource`] failed: `SIGBUS`, as Linux has an
+    /// I/O error in a fault.
+    Io,
 }
+
+/// Pages read from a [`PageSource`] at a time, aligned: 128 KiB, a SquashFS
+/// block — what a package file is read by anyway.
+const SOURCE_RUN: u64 = 32;
 
 /// One file's pages. See the module docs.
 pub struct FileObj {
@@ -58,6 +66,10 @@ pub struct FileObj {
     /// Where the kernel last found the file (another file's pages come from
     /// it), for filling pages a mapping grows over.
     origin: Mutex<String>,
+    /// Where pages the object doesn't hold yet are read from when touched,
+    /// for a file whose contents never change; without one, the kernel fills
+    /// the pages before mapping them.
+    source: std::sync::OnceLock<Arc<dyn PageSource>>,
 }
 
 #[derive(Default)]
@@ -102,7 +114,61 @@ impl FileObj {
             shrunk_at: AtomicU64::new(0),
             shmem,
             origin: Mutex::new(String::new()),
+            source: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Read the pages not held yet from `src` as they're asked for (by a
+    /// mapping's fault, or a kernel copy through it), the file's contents
+    /// never changing. The first source given stays.
+    pub fn set_source(&self, src: Arc<dyn PageSource>) {
+        if !self.shmem {
+            let _ = self.source.set(src);
+        }
+    }
+
+    /// Whether pages come from a [`PageSource`] as they're touched.
+    #[must_use]
+    pub fn has_source(&self) -> bool {
+        self.source.get().is_some()
+    }
+
+    /// With a source, give page `idx` (and the others of its aligned run not
+    /// held yet) its frame from it, unless it has one. Called without the
+    /// object's lock: the read may be slow, and racing fills keep the first.
+    fn fill_from_source(&self, idx: u64, memcg: u16) -> Result<(), PageError> {
+        let Some(src) = self.source.get() else {
+            return Ok(());
+        };
+        let pages = {
+            let inner = self.inner.lock().unwrap();
+            if inner.pages.contains_key(&idx) || !Self::within(&inner, idx) {
+                return Ok(());
+            }
+            inner.size.div_ceil(PAGE_SIZE)
+        };
+        let first = idx - idx % SOURCE_RUN;
+        let end = (first + SOURCE_RUN).min(pages);
+        let mut buf = vec![0u8; ((end - first) * PAGE_SIZE) as usize];
+        let mut got = 0;
+        while got < buf.len() {
+            match src.read_at(first * PAGE_SIZE + got as u64, &mut buf[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(PageError::Io),
+            }
+        }
+        for (k, page) in buf.chunks(PS).enumerate() {
+            let i = first + k as u64;
+            match self.fill(i, page, memcg) {
+                Ok(()) => {}
+                // The page asked for must be had; the others are read-ahead.
+                Err(e) if i == idx => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok(())
     }
 
     /// Where the file was last found.
@@ -148,6 +214,7 @@ impl FileObj {
     /// [`PageError::Beyond`] past the end of the file, [`PageError::NoMemory`]
     /// with no frame to be had.
     pub fn get(&self, idx: u64, memcg: u16) -> Result<u64, PageError> {
+        self.fill_from_source(idx, memcg)?;
         let mut inner = self.inner.lock().unwrap();
         if !Self::within(&inner, idx) {
             return Err(PageError::Beyond);
@@ -177,11 +244,14 @@ impl FileObj {
     }
 
     /// Page `idx`'s frame if it has one, taking no reference: `None` for a
-    /// hole (it reads as zero).
+    /// hole (it reads as zero). A page its [`PageSource`] has is read now,
+    /// charged to memory cgroup `memcg`.
     ///
     /// # Errors
-    /// [`PageError::Beyond`] past the end of the file.
-    pub fn peek(&self, idx: u64) -> Result<Option<u64>, PageError> {
+    /// [`PageError::Beyond`] past the end of the file; for a page its source
+    /// couldn't give, [`PageError::Io`] or [`PageError::NoMemory`].
+    pub fn peek(&self, idx: u64, memcg: u16) -> Result<Option<u64>, PageError> {
+        self.fill_from_source(idx, memcg)?;
         let inner = self.inner.lock().unwrap();
         if !Self::within(&inner, idx) {
             return Err(PageError::Beyond);

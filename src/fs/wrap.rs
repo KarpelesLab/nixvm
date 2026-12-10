@@ -21,7 +21,7 @@
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::{Attrs, DirEntry, MountFs, PageStore, SetTime, blockdev};
+use super::{Attrs, DirEntry, MountFs, PageSource, PageStore, SetTime, blockdev};
 use crate::limits::Quota;
 
 fn erofs() -> io::Error {
@@ -55,6 +55,9 @@ impl<F: MountFs> MountFs for ReadOnly<F> {
     }
     fn readdir(&mut self, rel: &str) -> io::Result<Vec<DirEntry>> {
         self.0.readdir(rel)
+    }
+    fn page_source(&mut self, rel: &str) -> Option<Arc<dyn PageSource>> {
+        self.0.page_source(rel)
     }
     fn attach_disks(&mut self, disks: &blockdev::SharedDisks) {
         self.0.attach_disks(disks);
@@ -156,6 +159,9 @@ impl<F: MountFs> MountFs for Shared<F> {
     }
     fn page_id(&mut self, rel: &str) -> Option<u64> {
         self.lock().page_id(rel)
+    }
+    fn page_source(&mut self, rel: &str) -> Option<Arc<dyn PageSource>> {
+        self.lock().page_source(rel)
     }
     fn attach_quota(&mut self, quota: &Arc<Quota>) {
         self.lock().attach_quota(quota);

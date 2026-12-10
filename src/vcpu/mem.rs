@@ -1385,7 +1385,7 @@ impl GuestMemory {
                 self.icache_dirty |= exec;
                 Ok(done)
             }
-            Err(PageError::Beyond) => Err(MemError::Bus(self.page_base(p))),
+            Err(PageError::Beyond | PageError::Io) => Err(MemError::Bus(self.page_base(p))),
             Err(PageError::NoMemory) => Ok(false),
         }
     }
@@ -1433,7 +1433,7 @@ impl GuestMemory {
                     continue;
                 };
                 let frame = t.paddr & !(PAGE_SIZE - 1);
-                let stale = match obj.peek(vma.map.pgoff + k as u64) {
+                let stale = match obj.peek(vma.map.pgoff + k as u64, self.memcg) {
                     Err(_) => true,
                     // A shared page must be the file's own; a private one may
                     // be its own copy.
@@ -2112,7 +2112,7 @@ impl GuestMemory {
         let Some(obj) = &vma.map.obj else {
             return Ok(None);
         };
-        obj.peek(vma.map.pgoff + (p - start) as u64)
+        obj.peek(vma.map.pgoff + (p - start) as u64, self.memcg)
             .map_err(|_| MemError::Bus(page))
     }
 
@@ -2594,6 +2594,81 @@ mod tests {
     fn mem() -> GuestMemory {
         // 64 KiB region at 0x1_0000 (page-aligned base).
         GuestMemory::new(0x1_0000, 16 * PAGE_SIZE)
+    }
+
+    /// A file whose byte `i` is `i % 251`, counting the bytes read from it;
+    /// `fail` makes every read an I/O error.
+    #[derive(Debug)]
+    struct Pattern {
+        read: std::sync::atomic::AtomicU64,
+        size: u64,
+        fail: bool,
+    }
+
+    impl crate::fs::PageSource for Pattern {
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.fail {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            let n = self.size.saturating_sub(off).min(buf.len() as u64) as usize;
+            for (k, b) in buf[..n].iter_mut().enumerate() {
+                *b = ((off + k as u64) % 251) as u8;
+            }
+            self.read
+                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    fn sourced_map(m: &mut GuestMemory, size: u64, pages: u64, fail: bool) -> Arc<Pattern> {
+        let src = Arc::new(Pattern {
+            read: std::sync::atomic::AtomicU64::new(0),
+            size,
+            fail,
+        });
+        let obj = super::super::filemap::FileObj::new(m.phys_arc(), m.allocator(), size, false);
+        obj.set_source(Arc::clone(&src) as Arc<dyn crate::fs::PageSource>);
+        let map = FileMap {
+            obj: Some(obj),
+            pgoff: 0,
+            shared: false,
+            maywrite: false,
+            name: "lib.so".into(),
+            dev: 1,
+            ino: 7,
+        };
+        m.map_file(0x1_0000, pages * PAGE_SIZE, Prot::READ, map)
+            .unwrap();
+        src
+    }
+
+    #[test]
+    fn a_sourced_file_mapping_is_read_as_it_is_touched() {
+        let mut m = mem();
+        let size = 3 * PAGE_SIZE + 100;
+        let src = sourced_map(&mut m, size, 5, false);
+        let read = || src.read.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(read(), 0, "nothing read when mapped");
+        // A kernel copy out of a page not faulted in reads the file.
+        let got = m.read_vec(0x1_0000 + PAGE_SIZE + 10, 4).unwrap();
+        let want: Vec<u8> = (0..4).map(|k| ((PAGE_SIZE + 10 + k) % 251) as u8).collect();
+        assert_eq!(got, want);
+        assert_eq!(read(), size, "one aligned run, up to the end of the file");
+        // A fault maps it without reading again.
+        assert_eq!(m.file_fault(0x1_0000 + 3 * PAGE_SIZE), FileFault::Resolved);
+        let last = m.read_vec(0x1_0000 + 3 * PAGE_SIZE + 99, 2).unwrap();
+        assert_eq!(last, [((3 * PAGE_SIZE + 99) % 251) as u8, 0]);
+        assert_eq!(read(), size);
+        // Past the end of the file: SIGBUS.
+        assert_eq!(m.file_fault(0x1_0000 + 4 * PAGE_SIZE), FileFault::Bus);
+    }
+
+    #[test]
+    fn a_failing_source_is_sigbus() {
+        let mut m = mem();
+        sourced_map(&mut m, 2 * PAGE_SIZE, 2, true);
+        assert_eq!(m.file_fault(0x1_0000), FileFault::Bus);
+        assert!(m.read_vec(0x1_0000, 4).is_err());
     }
 
     #[test]

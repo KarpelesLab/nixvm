@@ -232,7 +232,17 @@ impl Kernel {
             .entry(key)
             .or_insert_with(|| FileObj::new(mem.phys_arc(), mem.allocator(), size, false));
         obj.set_origin(path);
-        Ok(Arc::clone(obj))
+        let obj = Arc::clone(obj);
+        drop(pc);
+        // A file that never changes is read as its mappings touch it, not
+        // whole when mapped: a program maps every library it links in full,
+        // and uses little of most (ffprobe maps ~470 MB, CUDA's among them).
+        if !obj.has_source()
+            && let Some(src) = vfs.page_source(path)
+        {
+            obj.set_source(src);
+        }
+        Ok(obj)
     }
 
     /// Fill the page cache's pages `[first, first + n)` of the (non
@@ -246,7 +256,9 @@ impl Kernel {
         n: u64,
         memcg: u16,
     ) -> Result<(), i64> {
-        if obj.is_shmem() {
+        // A shared-memory file's pages are the file; a source fills them as
+        // they're touched.
+        if obj.is_shmem() || obj.has_source() {
             return Ok(());
         }
         let end = (first + n).min(obj.size().div_ceil(PAGE_SIZE));

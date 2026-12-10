@@ -25,7 +25,7 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use super::{Attrs, DirEntry, MountFs, NodeKind};
+use super::{Attrs, DirEntry, MountFs, NodeKind, PageSource};
 
 const ENOENT: i32 = 2;
 const EIO: i32 = 5;
@@ -229,11 +229,41 @@ impl MountFs for ApkgFs {
         }
     }
 
+    fn page_source(&mut self, rel: &str) -> Option<Arc<dyn PageSource>> {
+        let (name, path) = split(rel);
+        if name.is_empty() {
+            return None;
+        }
+        match (self.top(name).ok()?, path.as_str()) {
+            (Top::Ldso(data), "/") => Some(Arc::new(Bytes(data))),
+            (Top::Root(t) | Top::Link(t, _), path) if path != "/" => {
+                let a = self.tree_stat(&t, path).ok()?;
+                (a.kind == NodeKind::File)
+                    .then(|| t.page_source(path))
+                    .flatten()
+            }
+            _ => None,
+        }
+    }
+
     fn getxattr(&mut self, rel: &str, _name: &str) -> io::Result<Vec<u8>> {
         if self.stat(rel).is_none() {
             return Err(errno(ENOENT));
         }
         Err(errno(61)) // ENODATA
+    }
+}
+
+/// The loader cache's bytes, as a [`PageSource`].
+#[derive(Debug)]
+struct Bytes(Arc<Vec<u8>>);
+
+impl PageSource for Bytes {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let start = usize::try_from(off).unwrap_or(usize::MAX).min(self.0.len());
+        let n = buf.len().min(self.0.len() - start);
+        buf[..n].copy_from_slice(&self.0[start..start + n]);
+        Ok(n)
     }
 }
 
@@ -262,6 +292,11 @@ trait Tree: Send + Sync + fmt::Debug {
     fn read_dir(&self, path: &str) -> io::Result<Vec<DirEntry>>;
     fn read_link(&self, path: &str) -> io::Result<String>;
     fn read_at(&self, path: &str, off: u64, buf: &mut [u8]) -> io::Result<usize>;
+    /// Regular file `path`'s contents, readable on their own: a package
+    /// never changes.
+    fn page_source(&self, _path: &str) -> Option<Arc<dyn PageSource>> {
+        None
+    }
 }
 
 /// apkg's errors as errno.
@@ -387,6 +422,28 @@ impl Tree for PkgTree {
     fn read_at(&self, path: &str, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         self.pkg.read_at(path, off, buf).map_err(|e| to_io(&e))
     }
+
+    fn page_source(&self, path: &str) -> Option<Arc<dyn PageSource>> {
+        Some(Arc::new(PkgFile {
+            pkg: Arc::clone(&self.pkg),
+            path: path.to_string(),
+        }))
+    }
+}
+
+/// A regular file of a package, as a [`PageSource`].
+#[derive(Debug)]
+struct PkgFile {
+    pkg: Arc<::apkg::Package>,
+    path: String,
+}
+
+impl PageSource for PkgFile {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.pkg
+            .read_at(&self.path, off, buf)
+            .map_err(|e| to_io(&e))
+    }
 }
 
 #[cfg(test)]
@@ -479,6 +536,10 @@ mod tests {
             let n = buf.len().min(c.len() - start);
             buf[..n].copy_from_slice(&c[start..start + n]);
             Ok(n)
+        }
+        fn page_source(&self, path: &str) -> Option<Arc<dyn PageSource>> {
+            let (_, _, c) = self.find(path)?;
+            Some(Arc::new(Bytes(Arc::new(c.as_bytes().to_vec()))))
         }
     }
 
@@ -686,6 +747,30 @@ mod tests {
         }
         assert_eq!(*pkg.stats.lock().unwrap(), 2);
         assert_eq!(fs.top.len(), 1);
+    }
+
+    #[test]
+    fn regular_files_are_page_sources() {
+        let (mut fs, _) = fake();
+        let mut buf = [0u8; 16];
+        let src = fs
+            .page_source("sys-libs.zlib.libs/lib/libz.so.1.3.1")
+            .unwrap();
+        let n = src.read_at(1, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ELF new");
+        let src = fs.page_source("ld.so.cache").unwrap();
+        let n = src.read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ld.so-1.7.0");
+        for not_file in [
+            "",
+            "sys-libs.zlib.libs",
+            "sys-libs.zlib.libs/lib",
+            "sys-libs.zlib.libs/lib/libz.so.1",
+            "sys-libs.zlib.libs/nope",
+            "no.such.package/x",
+        ] {
+            assert!(fs.page_source(not_file).is_none(), "{not_file}");
+        }
     }
 
     #[test]

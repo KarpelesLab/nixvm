@@ -153,6 +153,22 @@ pub trait PageStore: Send + Sync + std::fmt::Debug {
     fn resident(&self, id: u64) -> u64;
 }
 
+/// A regular file's contents that never change, readable without going
+/// through the filesystem (and the mount table's locks): what the kernel
+/// fills a mapping's pages from as they're first touched, rather than reading
+/// the whole mapping when it's made ([`MountFs::page_source`]).
+///
+/// It must stay valid, and its bytes the same, for as long as it lives —
+/// files of an immutable package, say — and must take no lock of the kernel's
+/// (it's read with the guest's memory locked).
+pub trait PageSource: Send + Sync + std::fmt::Debug {
+    /// Read from `off` into `buf`: how many bytes, short only at the end.
+    ///
+    /// # Errors
+    /// The backend's I/O error.
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize>;
+}
+
 /// A filesystem backend mounted at some point in the [`MountTable`].
 ///
 /// Only `stat`, `read_at`, and `readdir` are required; every mutating method
@@ -171,6 +187,14 @@ pub trait MountFs: std::fmt::Debug + Send {
 
     /// The id in the page store of `rel`'s contents, if they live there.
     fn page_id(&mut self, _rel: &str) -> Option<u64> {
+        None
+    }
+
+    /// The contents of regular file `rel`, if they never change: its
+    /// mappings' pages are then read from it as they're touched (see
+    /// [`PageSource`]). `None`, the default, has a mapping read the file
+    /// through the filesystem when it's made.
+    fn page_source(&mut self, _rel: &str) -> Option<std::sync::Arc<dyn PageSource>> {
         None
     }
 
