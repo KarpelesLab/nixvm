@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.11](https://github.com/KarpelesLab/nixvm/compare/v0.0.10...v0.0.11) - 2026-12-10
+
+### Other
+
+- --cpus N on run and the one-shot commands; /sys shows each VM its own count
+- ptrace32 reads NT_X86_XSTATE into a buffer that fits AMX's XSAVE area
+- apkg 0.0.4 — its last_checked, offline mode, start_ino and typed errors
+
 ## [0.0.10](https://github.com/KarpelesLab/nixvm/compare/v0.0.9...v0.0.10) - 2026-12-10
 
 ### Other
