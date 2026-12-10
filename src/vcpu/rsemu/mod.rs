@@ -183,6 +183,12 @@ pub struct RsemuVcpu {
     kicked: Arc<AtomicBool>,
     /// A software step is armed ([`Vcpu::set_single_step`]).
     single_step: bool,
+    /// Stopped at a syscall whose result hasn't been written: the pc is on
+    /// the `svc`, and the next run reports the same syscall without running
+    /// anything (as the HVF backend does) — so neither a kick nor the quantum
+    /// can turn a pending syscall into an [`Exit::Interrupted`], which the
+    /// kernel would take for a boundary to deliver a signal at.
+    in_syscall: bool,
 }
 
 impl std::fmt::Debug for RsemuVcpu {
@@ -211,6 +217,7 @@ impl RsemuVcpu {
             flush: true,
             kicked: Arc::new(AtomicBool::new(false)),
             single_step: false,
+            in_syscall: false,
         }
     }
 
@@ -258,6 +265,7 @@ impl RsemuVcpu {
                 // rsemu leaves the pc past the `svc`; nixvm's kernel expects it
                 // on the `svc` until `set_syscall_ret` steps over it.
                 self.cpu.set_pc(e.pc);
+                self.in_syscall = true;
                 Some(Exit::Syscall)
             }
             ExitReason::BREAKPOINT => Some(Exit::Breakpoint {
@@ -403,6 +411,9 @@ fn user_state(regs: &mut SysRegs) {
 
 impl Vcpu for RsemuVcpu {
     fn run(&mut self, mem: &mut GuestMemory) -> Result<Exit, VcpuError> {
+        if self.in_syscall {
+            return Ok(Exit::Syscall);
+        }
         self.sync(mem)?;
         if self.single_step {
             return Ok(self.step(mem));
@@ -444,6 +455,7 @@ impl Vcpu for RsemuVcpu {
     fn set_syscall_ret(&mut self, value: u64) {
         self.cpu.set_x(0, value);
         self.cpu.set_pc(self.cpu.pc().wrapping_add(4));
+        self.in_syscall = false;
     }
 
     fn reg(&self, idx: usize) -> u64 {
@@ -468,6 +480,8 @@ impl Vcpu for RsemuVcpu {
 
     fn set_pc(&mut self, pc: u64) {
         self.cpu.set_pc(pc);
+        // Redirected (a restart, a signal handler): the syscall is over.
+        self.in_syscall = false;
     }
 
     fn syscall_ip(&self) -> u64 {
@@ -559,6 +573,7 @@ impl Vcpu for RsemuVcpu {
             flush: true,
             kicked: Arc::new(AtomicBool::new(false)),
             single_step: false,
+            in_syscall: self.in_syscall,
         }))
     }
 
@@ -580,12 +595,25 @@ impl Vcpu for RsemuVcpu {
         self.cpu.set_pc(entry);
         self.cpu.set_sp(sp);
         self.single_step = false;
+        self.in_syscall = false;
         // execve freed the old image's tables.
         self.flush = true;
     }
 
     fn flush_tlb(&mut self) {
         self.flush = true;
+    }
+
+    fn settle_syscall_return(&mut self) {
+        // The kernel is redirecting the guest (a signal frame,
+        // `rt_sigreturn`): the syscall is over, the pc stays where it is.
+        self.in_syscall = false;
+    }
+
+    /// Every [`Exit::Interrupted`] is between two guest instructions — unless
+    /// a syscall is pending.
+    fn async_signal_boundary(&self) -> bool {
+        !self.in_syscall
     }
 
     fn kicker(&self) -> Option<Kick> {
