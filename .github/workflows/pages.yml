@@ -39,10 +39,17 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
+      # The release's static binary, pinned (jetli/wasm-pack-action is
+      # unmaintained and runs on a retired Node).
       - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@v0.4.0
-        with:
-          version: "v0.15.1" # pinned: "latest" once resolved to v0.9.1 (a flaky release lookup)
+        env:
+          WASM_PACK: v0.15.1
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -sSfL "https://github.com/wasm-bindgen/wasm-pack/releases/download/$WASM_PACK/wasm-pack-$WASM_PACK-x86_64-unknown-linux-musl.tar.gz" |
+            tar -xz -C "$HOME/.local/bin" --strip-components=1 "wasm-pack-$WASM_PACK-x86_64-unknown-linux-musl/wasm-pack"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/wasm-pack" --version
 
       - name: Build the wasm sandbox (src/wasm.rs, `wasm` + `gpu` features)
         # wasm-pack already builds only the library target (`cargo build --lib`)
