@@ -931,6 +931,64 @@ mod tests {
         );
     }
 
+    /// `cat a >> b`: sendfile to an O_APPEND fd writes at the end of the
+    /// file, not at the fd's offset; copy_file_range to one is EBADF.
+    #[test]
+    fn sendfile_appends_and_copy_file_range_refuses_append() {
+        let (k, mut mem, mut v, mut cx) = setup();
+        let (pa, pb, buf) = (BASE, BASE + 0x100, BASE + 0x1000);
+        put_str(&mut mem, pa, "/a");
+        put_str(&mut mem, pb, "/b");
+        let mut sys = |mem: &mut _, cx: &mut _, n, a| call(&k, cx, mem, &mut v, n, a);
+        let fa = sys(
+            &mut mem,
+            &mut cx,
+            Sysno::Openat,
+            [AT_FDCWD, pa, 0o102, 0o644, 0, 0],
+        ) as u64;
+        mem.write(buf, b"tail").unwrap();
+        assert_eq!(
+            sys(&mut mem, &mut cx, Sysno::Pwrite64, [fa, buf, 4, 0, 0, 0]),
+            4
+        );
+        let fb = sys(
+            &mut mem,
+            &mut cx,
+            Sysno::Openat,
+            [AT_FDCWD, pb, 0o102, 0o644, 0, 0],
+        ) as u64;
+        mem.write(buf, b"head-").unwrap();
+        assert_eq!(
+            sys(&mut mem, &mut cx, Sysno::Pwrite64, [fb, buf, 5, 0, 0, 0]),
+            5
+        );
+        // O_WRONLY|O_APPEND, offset 0.
+        let fb2 = sys(
+            &mut mem,
+            &mut cx,
+            Sysno::Openat,
+            [AT_FDCWD, pb, 0o2001, 0, 0, 0],
+        ) as u64;
+        assert_eq!(
+            sys(&mut mem, &mut cx, Sysno::Sendfile, [fb2, fa, 0, 100, 0, 0]),
+            4
+        );
+        assert_eq!(
+            sys(&mut mem, &mut cx, Sysno::Pread64, [fb, buf, 64, 0, 0, 0]),
+            9
+        );
+        assert_eq!(mem.read_vec(buf, 9).unwrap(), b"head-tail");
+        assert_eq!(
+            sys(
+                &mut mem,
+                &mut cx,
+                Sysno::CopyFileRange,
+                [fa, 0, fb2, 0, 4, 0]
+            ),
+            e(Errno::EBADF)
+        );
+    }
+
     #[test]
     fn preadv2_and_pwritev2_offsets_and_flags() {
         let (k, mut mem, mut v, mut cx) = setup();

@@ -9146,9 +9146,15 @@ impl Kernel {
                 writable: false, ..
             }) => err(Errno::EBADF), // out fd is O_RDONLY
             Some(Fd::File { path, offset, .. }) => {
-                match self.vfs_write(vfs, &path, offset.get(), &buf) {
+                // O_APPEND: at the end of the file, as write(2).
+                let at = if cx.cur.fds.is_append(out_fd as i32) {
+                    vfs.stat(&path).map_or(offset.get(), |a| a.size)
+                } else {
+                    offset.get()
+                };
+                match self.vfs_write(vfs, &path, at, &buf) {
                     Ok(w) => {
-                        offset.add(w as u64);
+                        offset.set(at + w as u64);
                         w as i64
                     }
                     Err(e) => io_errno(&e),
@@ -9206,6 +9212,10 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> i64 {
         let (fd_in, off_in_p, fd_out, off_out_p, len) = (a[0], a[1], a[2], a[3], a[4]);
+        // As Linux: a destination opened O_APPEND is EBADF.
+        if cx.cur.fds.is_append(fd_out as i32) {
+            return err(Errno::EBADF);
+        }
         let Some(Fd::File {
             path: in_path,
             offset: in_pos,
