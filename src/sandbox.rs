@@ -785,7 +785,9 @@ impl Sandbox {
         let exit_code = kernel.run(vcpu, mem)?;
         phase.end();
         let out = self.outcome(&kernel, exit_code, &notices, backend.name());
-        // On KVM, mostly the host kernel's VM teardown (an RCU barrier).
+        // On KVM, the host kernel's VM teardown (an RCU barrier) — unless the
+        // nixvm command hands it to a throwaway process
+        // (`vcpu::kvm::set_detached_teardown`): then a fork and an unmap.
         let phase = Phase::start("vm teardown");
         drop(kernel);
         drop(backend);
