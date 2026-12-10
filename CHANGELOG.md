@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.13](https://github.com/KarpelesLab/nixvm/compare/v0.0.12...v0.0.13) - 2026-12-10
+
+### Other
+
+- apkg 0.0.7
+- build the binaries with apkg
+- try a 429/503 again, after Retry-After or a backoff
+
 ## [0.0.12](https://github.com/KarpelesLab/nixvm/compare/v0.0.11...v0.0.12) - 2026-12-10
 
 ### Other
