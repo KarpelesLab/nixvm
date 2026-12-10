@@ -87,6 +87,17 @@ impl Mount {
         }
     }
 
+    /// [`Self::fs_path`], into `out` (which is empty).
+    fn fs_path_into(&self, rel: &str, out: &mut String) {
+        if !self.subdir.is_empty() {
+            out.push_str(&self.subdir);
+            if !rel.is_empty() {
+                out.push('/');
+            }
+        }
+        out.push_str(rel);
+    }
+
     fn lock(&self) -> MutexGuard<'_, Box<dyn MountFs>> {
         self.fs.lock().unwrap()
     }
@@ -122,6 +133,35 @@ pub struct MountTable {
     /// The device each mounted filesystem is (keyed by [`fs_key`]): its disk,
     /// or an anonymous device.
     devs: BTreeMap<usize, u64>,
+    /// Paths resolved lately (see [`Self::lookup`]): a program reading or
+    /// writing an open file a byte at a time asks about the same path again
+    /// and again, and working out its mount each time cost more than the I/O.
+    resolved: Vec<Resolved>,
+    /// The entry of [`Self::resolved`] the next new path takes.
+    next_resolved: usize,
+}
+
+/// How many paths [`MountTable::resolved`] keeps.
+const RESOLVED: usize = 8;
+
+/// A path as [`MountTable::lookup`] resolved it.
+#[derive(Debug, Default)]
+struct Resolved {
+    /// The path asked about, as given.
+    key: String,
+    /// It with the symlinks among its directories followed
+    /// ([`MountTable::canonical`]).
+    canon: String,
+    /// The mount serving it ([`MountTable::best_mount`]).
+    mount: Option<usize>,
+    /// Its path in that mount's filesystem.
+    rel: String,
+    /// Whether a later lookup of `key` may take this answer. It may when no
+    /// symlink was involved — `key`'s parent was a directory — until a mount
+    /// changes or a call that can take a directory away runs
+    /// ([`MountTable::forget_resolved`]). A path through a symlink is worked
+    /// out each time: `/proc/self` is a different directory for each task.
+    reusable: bool,
 }
 
 /// What tells one mounted filesystem from another: every mount of it (a bind
@@ -140,6 +180,7 @@ impl MountTable {
     /// directory is `root`. Cheap when nothing changes, as it almost never does.
     pub fn enter(&mut self, ns: u32, root: &str) {
         if self.current != ns {
+            self.forget_resolved();
             let incoming = self.parked.remove(&ns).unwrap_or_default();
             let outgoing = std::mem::replace(&mut self.mounts, incoming);
             self.parked.insert(self.current, outgoing);
@@ -147,8 +188,52 @@ impl MountTable {
         }
         let root = if root == "/" { "" } else { root };
         if self.root != root {
+            self.forget_resolved();
             root.clone_into(&mut self.root);
         }
+    }
+
+    /// Drop every resolved path [`Self::lookup`] would reuse: the mounts
+    /// changed, or a directory may have gone (and a symlink taken its place).
+    fn forget_resolved(&mut self) {
+        for r in &mut self.resolved {
+            r.reusable = false;
+        }
+    }
+
+    /// Resolve `abs_path` — its canonical form, the mount serving it and its
+    /// path there — or find it resolved already: the index of the answer in
+    /// [`Self::resolved`], good until the next lookup.
+    fn lookup(&mut self, abs_path: &str) -> usize {
+        if let Some(i) = self
+            .resolved
+            .iter()
+            .position(|r| r.reusable && r.key == abs_path)
+        {
+            return i;
+        }
+        let (canon, reusable) = self.canonicalize(abs_path);
+        let mount = self.best_mount(&canon);
+        let slot = if self.resolved.len() < RESOLVED {
+            self.resolved.push(Resolved::default());
+            self.resolved.len() - 1
+        } else {
+            let i = self.next_resolved;
+            self.next_resolved = (i + 1) % RESOLVED;
+            i
+        };
+        let mut r = std::mem::take(&mut self.resolved[slot]);
+        r.rel.clear();
+        if let Some(i) = mount {
+            let m = self.mount_ref(i);
+            m.fs_path_into(rel_below(&canon, &m.point), &mut r.rel);
+        }
+        abs_path.clone_into(&mut r.key);
+        r.canon = canon;
+        r.mount = mount;
+        r.reusable = reusable;
+        self.resolved[slot] = r;
+        slot
     }
 
     /// Start mount namespace `new` as a copy of `from`. The two share filesystems,
@@ -228,6 +313,7 @@ impl MountTable {
 
     /// Move the mount at `from`, and any below it, to `to` (`MS_MOVE`).
     pub fn move_mount(&mut self, from: &str, to: &str) -> io::Result<()> {
+        self.forget_resolved();
         let from = normalize(from);
         let to = normalize(to);
         if !self.mounts.iter().any(|m| m.point == from && !m.locked) {
@@ -264,6 +350,7 @@ impl MountTable {
     /// (which must be at or below `new_root`). Every path in this namespace's view
     /// changes; returns how to translate one, for the kernel's own stored paths.
     pub fn pivot_root(&mut self, new_root: &str, put_old: &str) -> io::Result<PivotMap> {
+        self.forget_resolved();
         let new_root = normalize(new_root);
         let put_old = normalize(put_old);
         if !self.is_mount_point(&new_root)
@@ -333,14 +420,14 @@ impl MountTable {
     /// filesystem and the path inside it. Two paths with the same identity are the
     /// same file, however they're mounted.
     pub fn identity(&mut self, abs_path: &str) -> String {
-        let abs_path = self.canonical(abs_path);
-        match self.best_mount(&abs_path) {
+        let s = self.lookup(abs_path);
+        let r = &self.resolved[s];
+        match r.mount {
             Some(i) => {
-                let m = &self.mount_ref(i);
-                let fs = Arc::as_ptr(&m.fs).cast::<()>() as usize;
-                format!("{fs:x}:{}", m.fs_path(&relative_to(&abs_path, &m.point)))
+                let fs = Arc::as_ptr(&self.mount_ref(i).fs).cast::<()>() as usize;
+                format!("{fs:x}:{}", r.rel)
             }
-            None => abs_path,
+            None => r.canon.clone(),
         }
     }
 
@@ -350,20 +437,18 @@ impl MountTable {
         &mut self,
         abs_path: &str,
     ) -> Option<(super::cgroupfs::SharedTree, u32, Option<String>)> {
-        let abs_path = self.canonical(abs_path);
-        let i = self.best_mount(&abs_path)?;
-        let m = &self.mount_ref(i);
-        let rel = m.fs_path(&relative_to(&abs_path, &m.point));
-        let mut fs = m.lock();
+        let s = self.lookup(abs_path);
+        let r = &self.resolved[s];
+        let mut fs = self.mount_ref(r.mount?).lock();
         let cg = fs.as_cgroupfs_mut()?;
-        let (node, file) = cg.resolve(&rel)?;
+        let (node, file) = cg.resolve(&r.rel)?;
         Some((cg.tree().clone(), node, file))
     }
 
     /// The type of the filesystem `abs_path` is on (`"tmpfs"`, `"proc"`, ...).
     pub fn fs_type_at(&mut self, abs_path: &str) -> Option<&'static str> {
-        let abs_path = self.canonical(abs_path);
-        let i = self.best_mount(&abs_path)?;
+        let s = self.lookup(abs_path);
+        let i = self.resolved[s].mount?;
         Some(self.mount_ref(i).lock().fs_type())
     }
 
@@ -406,16 +491,14 @@ impl MountTable {
     fn resolve_for_write(
         &mut self,
         abs_path: &str,
-    ) -> io::Result<(MutexGuard<'_, Box<dyn MountFs>>, String)> {
-        let abs_path = self.canonical(abs_path);
-        let i = self.best_mount(&abs_path).ok_or_else(enoent)?;
-        if self.mount_ref(i).read_only {
+    ) -> io::Result<(MutexGuard<'_, Box<dyn MountFs>>, &str)> {
+        let s = self.lookup(abs_path);
+        let r = &self.resolved[s];
+        let m = self.mount_ref(r.mount.ok_or_else(enoent)?);
+        if m.read_only {
             return Err(io::Error::from_raw_os_error(30)); // EROFS
         }
-        let rel = self
-            .mount_ref(i)
-            .fs_path(&relative_to(&abs_path, &self.mount_ref(i).point));
-        Ok((self.mount_ref(i).lock(), rel))
+        Ok((m.lock(), &r.rel))
     }
 
     /// As [`Self::resolve_for_write`], for a call that creates `abs_path`: on a
@@ -425,10 +508,10 @@ impl MountTable {
     fn resolve_for_create(
         &mut self,
         abs_path: &str,
-    ) -> io::Result<(MutexGuard<'_, Box<dyn MountFs>>, String)> {
-        let canonical = self.canonical(abs_path);
-        let i = self.best_mount(&canonical).ok_or_else(enoent)?;
-        if self.mount_ref(i).read_only && self.stat_raw(&canonical).is_some() {
+    ) -> io::Result<(MutexGuard<'_, Box<dyn MountFs>>, &str)> {
+        let s = self.lookup(abs_path);
+        let i = self.resolved[s].mount.ok_or_else(enoent)?;
+        if self.mount_ref(i).read_only && self.stat_slot(s).is_some() {
             return Err(io::Error::from_raw_os_error(17)); // EEXIST
         }
         self.resolve_for_write(abs_path)
@@ -455,6 +538,7 @@ impl MountTable {
 
     /// Mount `fs` at [`GLOBAL_DIR`], in every namespace at once.
     pub fn mount_global(&mut self, mut fs: Box<dyn MountFs>) {
+        self.forget_resolved();
         if let Some(quota) = &self.quota {
             fs.attach_quota(quota);
         }
@@ -496,6 +580,7 @@ impl MountTable {
     /// callers may pass e.g. `"/dev/"` or `"/dev/../dev"` and still get the
     /// expected `"/dev"` mount point.
     pub fn mount(&mut self, point: impl Into<String>, mut fs: Box<dyn MountFs>) {
+        self.forget_resolved();
         if let Some(quota) = &self.quota {
             fs.attach_quota(quota);
         }
@@ -568,6 +653,7 @@ impl MountTable {
     /// Mount `fs` at `point` on the guest's behalf (`mount(2)`); it stacks
     /// over whatever was there and can be removed with [`Self::unmount`].
     pub fn mount_guest(&mut self, point: &str, mut fs: Box<dyn MountFs>) {
+        self.forget_resolved();
         if let Some(quota) = &self.quota {
             fs.attach_quota(quota);
         }
@@ -587,6 +673,7 @@ impl MountTable {
     /// of it goes under each of that mount's peers and their slaves, in every
     /// namespace (Linux's `propagate_mnt`).
     fn attach(&mut self, mut tree: Vec<Mount>) {
+        self.forget_resolved();
         let Some(top_point) = tree.first().map(|m| m.point.clone()) else {
             return;
         };
@@ -695,6 +782,7 @@ impl MountTable {
     /// its copies under the parent's peers and slaves go too, where nothing is
     /// mounted below them (Linux's `propagate_umount`).
     fn propagate_unmount(&mut self, i: usize) {
+        self.forget_resolved();
         let gone = self.mounts[i].clone();
         let parent = self
             .mounts
@@ -753,6 +841,7 @@ impl MountTable {
 
     /// Namespace `ns`'s mount list.
     fn list_mut(&mut self, ns: u32) -> &mut Vec<Mount> {
+        self.forget_resolved();
         if ns == self.current {
             &mut self.mounts
         } else {
@@ -825,6 +914,7 @@ impl MountTable {
     /// went, `EBUSY` for one of the embedder's (the VM's own /proc, /dev, …),
     /// `EINVAL` if nothing is mounted there.
     pub fn unmount(&mut self, point: &str, detach: bool) -> io::Result<Option<PathMove>> {
+        self.forget_resolved();
         let point = normalize(point);
         let Some(i) = self.mounts.iter().rposition(|m| m.point == point) else {
             return Err(einval());
@@ -883,6 +973,7 @@ impl MountTable {
     /// to use from now on is returned in its place (`None`: nothing there to
     /// carry). [`Self::collect_detached`] drops them once unused.
     pub fn carry_from(&mut self, from: u32, paths: &[String]) -> Vec<Option<String>> {
+        self.forget_resolved();
         if from == self.current {
             return paths.iter().cloned().map(Some).collect();
         }
@@ -936,6 +1027,10 @@ impl MountTable {
             .map(str::to_string)
             .collect();
         let dead: Vec<String> = roots.into_iter().filter(|r| !is_used(r)).collect();
+        if dead.is_empty() {
+            return;
+        }
+        self.forget_resolved();
         self.mounts
             .retain(|m| detached_root(&m.point).is_none_or(|r| !dead.iter().any(|d| d == r)));
     }
@@ -975,13 +1070,10 @@ impl MountTable {
     /// `stat("/dev")`) resolves to the backend's root (empty relative path),
     /// and equivalent spellings of a path (`/a/./b`, `/a//b`, `/a/x/../b`)
     /// all resolve to the same `(backend, relative path)` pair.
-    fn resolve(&mut self, abs_path: &str) -> Option<(MutexGuard<'_, Box<dyn MountFs>>, String)> {
-        let abs_path = self.canonical(abs_path);
-        let i = self.best_mount(&abs_path)?;
-        let rel = self
-            .mount_ref(i)
-            .fs_path(&relative_to(&abs_path, &self.mount_ref(i).point));
-        Some((self.mount_ref(i).lock(), rel))
+    fn resolve(&mut self, abs_path: &str) -> Option<(MutexGuard<'_, Box<dyn MountFs>>, &str)> {
+        let s = self.lookup(abs_path);
+        let r = &self.resolved[s];
+        Some((self.mount_ref(r.mount?).lock(), &r.rel))
     }
 
     /// `abs_path` with its final component's symlink chain followed — inside
@@ -1048,8 +1140,17 @@ impl MountTable {
     }
 
     pub fn stat(&mut self, abs_path: &str) -> Option<Attrs> {
-        let abs_path = self.canonical(abs_path);
-        self.stat_raw(&abs_path)
+        let s = self.lookup(abs_path);
+        self.stat_slot(s)
+    }
+
+    /// `stat` of the path [`Self::lookup`] resolved into entry `s`.
+    fn stat_slot(&self, s: usize) -> Option<Attrs> {
+        let r = &self.resolved[s];
+        let i = r.mount?;
+        let mut a = self.mount_ref(i).lock().stat(&r.rel)?;
+        a.dev = self.dev_of(i);
+        Some(a)
     }
 
     /// `stat` of an already-canonical path, without resolving symlinks.
@@ -1070,18 +1171,31 @@ impl MountTable {
     /// Alpine's `/var/lib/nginx/logs -> /var/log/nginx` — is resolved here.
     /// A symlink loop leaves the path as is, for the backend to fail on.
     fn canonical(&mut self, abs_path: &str) -> String {
+        let s = self.lookup(abs_path);
+        self.resolved[s].canon.clone()
+    }
+
+    /// [`Self::canonical`], worked out, and whether no symlink was involved
+    /// (so the answer holds until [`Self::forget_resolved`]).
+    fn canonicalize(&mut self, abs_path: &str) -> (String, bool) {
         let path = normalize(abs_path);
         // Fast path: the parent is a real directory, so no symlink is involved.
         let parent = match path.rfind('/') {
-            Some(0) | None => return path,
+            Some(0) | None => return (path, true),
             Some(i) => &path[..i],
         };
         if self
             .stat_raw(parent)
             .is_some_and(|a| a.kind == NodeKind::Dir)
         {
-            return path;
+            return (path, true);
         }
+        (self.canonical_slow(path), false)
+    }
+
+    /// [`Self::canonical`] of normalized `path` whose parent isn't simply a
+    /// directory, walked a component at a time.
+    fn canonical_slow(&mut self, path: String) -> String {
         let mut done = String::new();
         let mut rest: Vec<String> = path
             .split('/')
@@ -1229,11 +1343,13 @@ impl MountTable {
     }
 
     pub fn unlink(&mut self, abs_path: &str) -> io::Result<()> {
+        self.forget_resolved();
         let (mut fs, rel) = self.resolve_for_write(abs_path)?;
         fs.unlink(&rel)
     }
 
     pub fn rmdir(&mut self, abs_path: &str) -> io::Result<()> {
+        self.forget_resolved();
         let (mut fs, rel) = self.resolve_for_write(abs_path)?;
         fs.rmdir(&rel)
     }
@@ -1275,6 +1391,7 @@ impl MountTable {
 
     /// Create a symlink at `abs_link` pointing at `target` (stored verbatim).
     pub fn symlink(&mut self, target: &str, abs_link: &str) -> io::Result<()> {
+        self.forget_resolved();
         let (mut fs, rel) = self.resolve_for_create(abs_link)?;
         fs.symlink(target, &rel)
     }
@@ -1283,8 +1400,8 @@ impl MountTable {
     /// symlinks among its directories) — what `RESOLVE_NO_XDEV` and
     /// `st_dev`-style "same filesystem?" checks compare.
     pub fn mount_point_of(&mut self, abs_path: &str) -> Option<String> {
-        let abs = self.canonical(abs_path);
-        let i = self.best_mount(&abs)?;
+        let s = self.lookup(abs_path);
+        let i = self.resolved[s].mount?;
         Some(self.mount_ref(i).point.clone())
     }
 
@@ -1316,6 +1433,7 @@ impl MountTable {
 
     /// Rename within a single backend. Cross-mount renames return `EXDEV`.
     pub fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+        self.forget_resolved();
         let from = self.canonical(from);
         let to = self.canonical(to);
         let from_idx = self.best_mount(&from).ok_or_else(enoent)?;
@@ -1338,6 +1456,7 @@ impl MountTable {
     /// backend — which either makes a real hard link (host-backed) or itself
     /// reports `EOPNOTSUPP` (path-keyed in-memory backends → copy).
     pub fn link(&mut self, old: &str, new: &str) -> io::Result<()> {
+        self.forget_resolved();
         let old = self.canonical(old);
         let new = self.canonical(new);
         let old_idx = self.best_mount(&old).ok_or_else(enoent)?;
@@ -1454,7 +1573,12 @@ impl PivotMap {
 /// prefix matching is always done on a canonical path.
 fn normalize(p: &str) -> String {
     // The global mount is the same whatever the root a path was joined to.
-    let p = p.find(GLOBAL_DIR).map_or(p, |i| &p[i..]);
+    // (Its name has a NUL, which no other path has: look for that first.)
+    let p = if p.as_bytes().contains(&0) {
+        p.find(GLOBAL_DIR).map_or(p, |i| &p[i..])
+    } else {
+        p
+    };
     let mut stack: Vec<&str> = Vec::new();
     for comp in p.split('/') {
         match comp {
@@ -1513,6 +1637,16 @@ fn path_strip(fs_path: &str, subdir: &str) -> Option<String> {
         .strip_prefix(subdir)
         .and_then(|r| r.strip_prefix('/'))
         .map(str::to_string)
+}
+
+/// [`relative_to`], borrowed.
+fn rel_below<'a>(path: &'a str, mp: &str) -> &'a str {
+    let rest = if mp == "/" {
+        path
+    } else {
+        path.strip_prefix(mp).unwrap_or(path)
+    };
+    rest.trim_start_matches('/')
 }
 
 fn relative_to(path: &str, mp: &str) -> String {
@@ -1880,6 +2014,43 @@ mod tests {
         // A loop fails instead of hanging.
         t.symlink("/var/loop", "/var/loop").unwrap();
         assert!(t.stat("/var/loop/x").is_none());
+    }
+
+    #[test]
+    fn a_path_resolved_before_is_resolved_again_once_things_change() {
+        let mut t = MountTable::new();
+        t.mount("/", Box::new(crate::fs::TmpFs::new()));
+        for d in ["/a", "/real", "/real/d"] {
+            t.mkdir(d, 0o755).unwrap();
+        }
+        t.create("/a/f", 0o644).unwrap();
+        t.create("/real/d/f", 0o644).unwrap();
+        t.write_at("/real/d/f", 0, b"link").unwrap();
+        assert_eq!(t.stat("/a/f").unwrap().size, 0);
+        // A directory replaced by a symlink: the path now goes through it.
+        t.rename("/a", "/old").unwrap();
+        t.symlink("/real/d", "/a").unwrap();
+        assert_eq!(t.stat("/a/f").unwrap().size, 4);
+        // A mount over the directory serves the path from then on, and an
+        // unmount gives it back.
+        t.mkdir("/m", 0o755).unwrap();
+        t.create("/m/f", 0o644).unwrap();
+        assert_eq!(t.stat("/m/f").unwrap().size, 0);
+        let mut fs = crate::fs::TmpFs::new();
+        fs.create("f", 0o644).unwrap();
+        fs.write_at("f", 0, b"mounted").unwrap();
+        t.mount_guest("/m", Box::new(fs));
+        assert_eq!(t.stat("/m/f").unwrap().size, 7);
+        t.unmount("/m", false).unwrap();
+        assert_eq!(t.stat("/m/f").unwrap().size, 0);
+        // Through `/proc/self`-like links, nothing is kept: each lookup reads
+        // the link again.
+        t.symlink("/real", "/self").unwrap();
+        assert!(t.stat("/self/d/f").is_some());
+        t.unlink("/self").unwrap();
+        t.symlink("/old", "/self").unwrap();
+        assert!(t.stat("/self/d/f").is_none());
+        assert!(t.stat("/self/f").is_some());
     }
 
     #[test]
