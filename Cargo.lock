@@ -200,9 +200,9 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rsemu"
-version = "0.0.32"
+version = "0.0.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae7237fe09f4b2dcb350b6c62126f553b73fdc7ff869e374fe19b6dbe8ed7888"
+checksum = "5f41972ac7f97aa186be4b61b06109bd6873e5a411299fb9d7b62f1fdc30ae37"
 
 [[package]]
 name = "rsurl"

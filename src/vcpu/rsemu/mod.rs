@@ -6,8 +6,13 @@
 //! or a fault instead of vectoring into a guest kernel. This backend drives
 //! rsemu's AArch64 core through that seam and runs aarch64 guests on it; its
 //! purpose is to prove the integration on an architecture nixvm can already
-//! check against its own interpreter, before rsemu's A-profile core gets the
-//! same seam and becomes the CPU for 32-bit ARM guests.
+//! check against its own interpreter.
+//!
+//! It also runs 32-bit ARM programs: [`Vcpu::set_aarch32`] moves the thread
+//! onto rsemu's A-profile core, a Cortex-A9 walking the same page tables
+//! (`aarch32`), with a global exclusive monitor shared by the backend's
+//! vcpus (`exclusive`). Without the feature, `set_aarch32(true)` is refused
+//! as on every other backend.
 //!
 //! Selected with `NIXVM_INTERP=rsemu` (in a build with the `rsemu` feature);
 //! never picked automatically.
@@ -51,7 +56,19 @@
 //! `kernel_due` flag and its own [`Vcpu::kicker`] flag, and ends the run with
 //! [`Exit::Interrupted`] — always between two guest instructions.
 
+mod aarch32;
 mod bridge;
+mod exclusive;
+
+/// Return what the AArch32 core answers, when the vcpu is in AArch32 state
+/// (`set_aarch32`).
+macro_rules! on_a32 {
+    ($self:ident, $a:ident => $e:expr) => {
+        if let Some($a) = &$self.a32 {
+            return $e;
+        }
+    };
+}
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,6 +147,8 @@ mod ec {
 #[derive(Debug)]
 pub struct RsemuBackend {
     guest: Arch,
+    /// The exclusive monitor every AArch32 vcpu of this backend shares.
+    ex: Arc<exclusive::Exclusives>,
 }
 
 impl RsemuBackend {
@@ -144,7 +163,10 @@ impl RsemuBackend {
                 guest,
             });
         }
-        Ok(Self { guest })
+        Ok(Self {
+            guest,
+            ex: exclusive::Exclusives::new(),
+        })
     }
 }
 
@@ -158,7 +180,11 @@ impl Backend for RsemuBackend {
     }
 
     fn new_vcpu(&self, entry: u64, stack: u64) -> Result<Box<dyn Vcpu>, VcpuError> {
-        Ok(Box::new(RsemuVcpu::new(entry, stack)))
+        let vcpu = RsemuVcpu::new(entry, stack);
+        Ok(Box::new(RsemuVcpu {
+            ex: Arc::clone(&self.ex),
+            ..vcpu
+        }))
     }
 
     fn cpu_features(&self) -> CpuFeatures {
@@ -203,6 +229,11 @@ pub struct RsemuVcpu {
     /// can turn a pending syscall into an [`Exit::Interrupted`], which the
     /// kernel would take for a boundary to deliver a signal at.
     in_syscall: bool,
+    /// In AArch32 state: the A-profile core the thread runs on
+    /// ([`Vcpu::set_aarch32`]).
+    a32: Option<Box<aarch32::A32>>,
+    /// The exclusive monitor an AArch32 core attaches to.
+    ex: Arc<exclusive::Exclusives>,
 }
 
 impl std::fmt::Debug for RsemuVcpu {
@@ -232,6 +263,8 @@ impl RsemuVcpu {
             kicked: Arc::new(AtomicBool::new(false)),
             single_step: false,
             in_syscall: false,
+            a32: None,
+            ex: exclusive::Exclusives::new(),
         }
     }
 
@@ -399,6 +432,68 @@ impl RsemuVcpu {
         }
     }
 
+    /// [`Vcpu::run`] in AArch32 state: the A-profile core, over the same
+    /// tables, the same budgets and the same reasons to stop.
+    fn run_a32(&mut self, mem: &mut GuestMemory) -> Result<Exit, VcpuError> {
+        if mem.page_table_format() != PtFormat::Aarch64 {
+            mem.set_guest_arch(Arch::Aarch64).map_err(VcpuError::Mem)?;
+        }
+        let phys = mem.phys_arc();
+        let Some(a) = self.a32.as_mut() else {
+            return Ok(Exit::Halt);
+        };
+        if !a.bind(&phys) {
+            // Moved to another pool: a core whose window is over that one.
+            let moved = a.copy()?;
+            moved.bind(&phys);
+            **a = moved;
+            self.flush = true;
+        }
+        let root = mem.cr3();
+        let (id, generation) = (mem.space_id(), mem.tlb_generation());
+        if self.flush || root != self.ttbr0 || id != self.space_id || generation != self.tlb_gen {
+            a.flush(root);
+            self.ttbr0 = root;
+            self.space_id = id;
+            self.tlb_gen = generation;
+            self.flush = false;
+        }
+        let exit = if self.single_step {
+            self.single_step = false;
+            match a.step().and_then(|e| a.exit_of(e, &mut self.in_syscall)) {
+                Some(exit) => exit,
+                None => Exit::DebugTrap {
+                    pc: a.pc(),
+                    dr6: 1 << 14,
+                },
+            }
+        } else {
+            let deadline = super::preempt_quantum().map(|q| crate::clock::now_monotonic() + q);
+            let mut spent = 0u64;
+            loop {
+                if self.kicked.swap(false, Ordering::Relaxed)
+                    || mem.kernel_due()
+                    || super::yield_due()
+                    || deadline.is_some_and(|d| crate::clock::now_monotonic() >= d)
+                    || spent >= MAX_TICKS
+                {
+                    break Exit::Interrupted;
+                }
+                let (exit, ticks) = a.run(CHUNK);
+                spent += ticks;
+                if let Some(e) = exit {
+                    if let Some(exit) = a.exit_of(e, &mut self.in_syscall) {
+                        break exit;
+                    }
+                } else if ticks == 0 {
+                    break Exit::Interrupted;
+                }
+            }
+        };
+        a.left();
+        Ok(exit)
+    }
+
     /// Read-modify-write the system registers.
     fn with_sysregs(&self, f: impl FnOnce(&mut SysRegs)) {
         let mut regs = self.cpu.sysregs();
@@ -427,6 +522,9 @@ impl Vcpu for RsemuVcpu {
     fn run(&mut self, mem: &mut GuestMemory) -> Result<Exit, VcpuError> {
         if self.in_syscall {
             return Ok(Exit::Syscall);
+        }
+        if self.a32.is_some() {
+            return self.run_a32(mem);
         }
         self.sync(mem)?;
         if self.single_step {
@@ -459,20 +557,25 @@ impl Vcpu for RsemuVcpu {
     }
 
     fn syscall_nr(&self) -> u64 {
+        on_a32!(self, a => a.syscall_nr());
         self.cpu.x(8)
     }
 
     fn syscall_args(&self) -> [u64; 6] {
+        on_a32!(self, a => a.syscall_args());
         std::array::from_fn(|i| self.cpu.x(i as u32))
     }
 
     fn set_syscall_ret(&mut self, value: u64) {
+        self.in_syscall = false;
+        on_a32!(self, a => a.set_syscall_ret(value));
         self.cpu.set_x(0, value);
         self.cpu.set_pc(self.cpu.pc().wrapping_add(4));
         self.in_syscall = false;
     }
 
     fn reg(&self, idx: usize) -> u64 {
+        on_a32!(self, a => a.reg(idx));
         if idx < 31 {
             self.cpu.x(idx as u32)
         } else {
@@ -481,6 +584,7 @@ impl Vcpu for RsemuVcpu {
     }
 
     fn set_reg(&mut self, idx: usize, value: u64) {
+        on_a32!(self, a => a.set_reg(idx, value));
         if idx < 31 {
             self.cpu.set_x(idx as u32, value);
         } else {
@@ -489,39 +593,48 @@ impl Vcpu for RsemuVcpu {
     }
 
     fn pc(&self) -> u64 {
+        on_a32!(self, a => a.pc());
         self.cpu.pc()
     }
 
     fn set_pc(&mut self, pc: u64) {
-        self.cpu.set_pc(pc);
         // Redirected (a restart, a signal handler): the syscall is over.
         self.in_syscall = false;
+        on_a32!(self, a => a.set_pc(pc));
+        self.cpu.set_pc(pc);
     }
 
     fn syscall_ip(&self) -> u64 {
-        self.cpu.pc().wrapping_add(4) // past the `svc`
+        // Past the `svc`.
+        on_a32!(self, a => a.pc() + a.svc_len());
+        self.cpu.pc().wrapping_add(4)
     }
 
     fn sp(&self) -> u64 {
+        on_a32!(self, a => a.sp());
         self.cpu.sp()
     }
 
     fn set_sp(&mut self, sp: u64) {
+        on_a32!(self, a => a.set_sp(sp));
         self.cpu.set_sp(sp);
     }
 
     /// `NZCV` in bits 31:28, as the interpreter reports `PSTATE`.
     fn rflags(&self) -> u64 {
+        on_a32!(self, a => a.cpsr());
         u64::from(self.cpu.sysregs().nzcv.0 & 0xF000_0000)
     }
 
     fn set_rflags(&mut self, value: u64) {
+        on_a32!(self, a => a.set_cpsr(value));
         self.with_sysregs(|r| r.nzcv = Nzcv((value as u32) & 0xF000_0000));
     }
 
     /// Linux's `fpsimd_context` payload, as the interpreter lays it out:
     /// `fpsr`, `fpcr` (u32 each), then `V0`–`V31`.
     fn simd_state(&self) -> Vec<u8> {
+        on_a32!(self, a => a.vfp_state());
         let regs = self.cpu.sysregs();
         let mut out = Vec::with_capacity(8 + 32 * 16);
         out.extend_from_slice(&(regs.fpsr as u32).to_le_bytes());
@@ -533,6 +646,7 @@ impl Vcpu for RsemuVcpu {
     }
 
     fn set_simd_state(&mut self, bytes: &[u8]) {
+        on_a32!(self, a => a.set_vfp_state(bytes));
         if bytes.len() < 8 + 32 * 16 {
             return;
         }
@@ -554,6 +668,7 @@ impl Vcpu for RsemuVcpu {
     }
 
     fn set_tls(&mut self, value: u64) {
+        on_a32!(self, a => a.set_tls(value));
         self.with_sysregs(|r| r.tpidr_el0 = value);
     }
 
@@ -577,6 +692,16 @@ impl Vcpu for RsemuVcpu {
         // registers carry `SP_EL0`, `TPIDR_EL0`, `NZCV` and FP control.
         cpu.set_sysregs(self.cpu.sysregs());
         cpu.set_pc(self.cpu.pc());
+        let a32 = match &self.a32 {
+            Some(a) => {
+                let child = a.copy()?;
+                if let Some(phys) = a.phys() {
+                    child.bind(phys);
+                }
+                Some(Box::new(child))
+            }
+            None => None,
+        };
         Ok(Box::new(Self {
             cpu,
             pool: self.pool.clone(),
@@ -588,10 +713,15 @@ impl Vcpu for RsemuVcpu {
             kicked: Arc::new(AtomicBool::new(false)),
             single_step: false,
             in_syscall: self.in_syscall,
+            a32,
+            ex: Arc::clone(&self.ex),
         }))
     }
 
     fn reset(&mut self, entry: u64, sp: u64) {
+        // An image starts in AArch64 state; `set_aarch32` follows for an
+        // ARM one.
+        self.a32 = None;
         for i in 0..31 {
             self.cpu.set_x(i, 0);
         }
@@ -634,7 +764,44 @@ impl Vcpu for RsemuVcpu {
         let kicked = Arc::clone(&self.kicked);
         Some(Arc::new(move || kicked.store(true, Ordering::Relaxed)))
     }
+
+    /// An A-profile core (see `aarch32`) takes over from the AArch64 one,
+    /// starting at the AArch64 pc and sp [`Vcpu::reset`] set.
+    fn set_aarch32(&mut self, on: bool) -> bool {
+        self.in_syscall = false;
+        self.single_step = false;
+        self.flush = true;
+        if !on {
+            if let Some(a) = self.a32.take() {
+                self.cpu.set_pc(a.pc());
+                self.cpu.set_sp(a.sp());
+            }
+            return true;
+        }
+        let a = match self.a32.take() {
+            Some(a) => a,
+            None => match aarch32::A32::new(Arc::clone(&self.ex)) {
+                Ok(a) => Box::new(a),
+                Err(_) => return false,
+            },
+        };
+        a.start(self.cpu.pc(), self.cpu.sp());
+        self.a32 = Some(a);
+        true
+    }
+
+    fn aarch32(&self) -> bool {
+        on_a32!(self, _a => true);
+        false
+    }
+
+    fn syscall_aarch32(&self) -> bool {
+        self.aarch32()
+    }
 }
+
+#[cfg(test)]
+mod tests_a32;
 
 #[cfg(test)]
 mod tests {

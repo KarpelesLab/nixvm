@@ -105,8 +105,9 @@ tunnel = ["dep:pktkit"]
 apkg = ["dep:apkg", "fetch"]
 # rsemu's CPU cores as a vcpu backend (src/vcpu/rsemu): its AArch64 core runs
 # aarch64 guests, selected with `NIXVM_INTERP=rsemu` (a parity and bring-up
-# path beside nixvm's own interpreter); its A-profile core is the planned CPU
-# for 32-bit ARM guests. Pure Rust, no dependencies of its own; builds for
+# path beside nixvm's own interpreter), and its A-profile core (a Cortex-A9:
+# ARMv7-A, Thumb-2, VFPv3-D32, no NEON) runs the 32-bit ARM (armhf/armv6)
+# programs of such a task. Pure Rust, no dependencies of its own; builds for
 # wasm32 and the fullrust target.
 rsemu = ["dep:rsemu"]
 
@@ -142,11 +143,13 @@ compcol = { version = "0.7.9", optional = true, default-features = false, featur
     "gzip",
 ] }
 # rsemu (the pure-Rust emulator) as a CPU, gated behind `rsemu`: only its
-# AArch64 core, driven through its level-3 `ExitingCore` seam, with the core's
-# own MMU walking nixvm's page tables (src/vcpu/rsemu).
-rsemu = { version = "0.0.32", optional = true, default-features = false, features = [
+# AArch64 core and its A-profile (32-bit ARM) core with VFP, driven through
+# their level-3 `ExitingCore` seam (0.0.33 gave the A-profile core one), each
+# walking nixvm's page tables (src/vcpu/rsemu).
+rsemu = { version = "0.0.33", optional = true, default-features = false, features = [
     "std",
     "cpu-arm-a64",
+    "cpu-arm-aprofile-vfp",
 ] }
 
 # Userspace TCP/IP (virtual TCP engine + client), gated behind `tunnel`. On
