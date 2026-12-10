@@ -62,7 +62,7 @@ use rsemu::cpu::arm::a64::isa::Nzcv;
 use rsemu::cpu::arm::a64::sysreg::{El, SysRegs};
 use rsemu::cpu::arm::a64::{Config, Cpu};
 
-use super::{Backend, Exit, GuestMemory, Kick, PtFormat, Vcpu, VcpuError};
+use super::{Backend, CpuFeatures, Exit, GuestMemory, Kick, PtFormat, Vcpu, VcpuError};
 use crate::abi::Arch;
 use crate::vcpu::ctrl;
 
@@ -160,12 +160,25 @@ impl Backend for RsemuBackend {
     fn new_vcpu(&self, entry: u64, stack: u64) -> Result<Box<dyn Vcpu>, VcpuError> {
         Ok(Box::new(RsemuVcpu::new(entry, stack)))
     }
+
+    fn cpu_features(&self) -> CpuFeatures {
+        features()
+    }
 }
 
 /// The part a vcpu is: Armv8.2's Neoverse N1, for `FEAT_LSE` and `FEAT_CRC32`
 /// (both in nixvm's `AT_HWCAP`), with the counter frequency nixvm reports.
 fn part() -> Config {
     Config::neoverse_n1()
+}
+
+/// The CPU a guest on rsemu is told it runs on: [`part`]'s own ID registers
+/// (FP, Advanced SIMD, CRC32 and LSE — no crypto, half precision, dot
+/// product, …), so its hwcaps, `cpuinfo` and EL0 `MRS` reads offer only
+/// what the core decodes.
+pub(crate) fn features() -> CpuFeatures {
+    let cfg = part();
+    CpuFeatures::new(cfg.midr, cfg.id_aa64pfr0(), cfg.id_aa64isar0())
 }
 
 /// One guest thread on an rsemu AArch64 core.
@@ -348,8 +361,8 @@ impl RsemuVcpu {
     }
 
     /// An EL0 `MRS` of a CPU identification register, which Linux traps and
-    /// emulates (`HWCAP_CPUID`): answer it as nixvm's interpreter does, so the
-    /// guest sees one CPU whichever backend runs it, and step past it.
+    /// emulates (`HWCAP_CPUID`): answer it from [`features`], the CPU the
+    /// guest's hwcaps and `cpuinfo` describe, and step past it.
     fn emulate_mrs(&mut self, pc: u64, mem: &GuestMemory) -> bool {
         let Ok(word) = mem.read_u32(pc) else {
             return false;
@@ -359,7 +372,7 @@ impl RsemuVcpu {
             return false;
         }
         let key = (word >> 5) & 0xFFFF;
-        let Some(value) = super::interp::el0_id_register(key) else {
+        let Some(value) = features().el0_id_register(key) else {
             return false;
         };
         let rt = word & 0x1f;
@@ -762,6 +775,29 @@ mod tests {
         assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
         let key = (0xD538_0003u32 >> 5) & 0xFFFF;
         assert_eq!(Some(vcpu.reg(3)), crate::vcpu::interp::el0_id_register(key));
+    }
+
+    /// The guest is offered only what the core decodes: `ID_AA64ISAR0_EL1`
+    /// reads CRC32 + LSE, and the hwcaps have no crypto or half precision.
+    #[test]
+    fn the_advertised_cpu_is_the_cores() {
+        // mrs x3, id_aa64isar0_el1; mrs x4, id_aa64pfr0_el1; svc #0
+        let (mut mem, mut vcpu) = guest(&[0xD538_0603, 0xD538_0404, SVC]);
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        assert_eq!(vcpu.reg(3), (1 << 16) | (2 << 20), "CRC32=1, Atomic=2");
+        assert_eq!(vcpu.reg(4), 0x11, "EL0/EL1 AArch64, FP/AdvSIMD base");
+        assert_eq!(
+            RsemuBackend::new(Arch::Aarch64).unwrap().cpu_features(),
+            features()
+        );
+        let (hwcap, hwcap2) = features().hwcaps();
+        // FP, ASIMD, CRC32, ATOMICS, CPUID.
+        assert_eq!(hwcap, 0b1001_1000_0011);
+        assert_eq!(hwcap2, 0);
+        for absent in [3, 4, 5, 6, 9, 10, 17, 20, 21] {
+            // AES, PMULL, SHA1, SHA2, FPHP, ASIMDHP, SHA3, ASIMDDP, SHA512.
+            assert_eq!(hwcap >> absent & 1, 0, "hwcap bit {absent}");
+        }
     }
 
     #[test]
