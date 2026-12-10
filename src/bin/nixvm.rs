@@ -14,11 +14,130 @@
 //! nixvm ffprobe [--timeout <dur>] [--mem <size>] [--cpus <n>] [--] <args...>
 //! nixvm shell
 //! nixvm version
+//! nixvm update [--check]
 //! ```
 
 use std::process::ExitCode;
 
 use nixvm::{Arch, Sandbox};
+
+/// The platform of the release archive this binary ships in (`linux-x86_64`,
+/// `linux-aarch64`, `macos-universal`), set by the release workflow
+/// (.github/workflows/release-binaries.yml) at compile time; `None` for a
+/// build from source.
+const RELEASE_TARGET: Option<&str> = match option_env!("NIXVM_RELEASE_TARGET") {
+    Some(t) if !t.is_empty() => Some(t),
+    _ => None,
+};
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// `nixvm --version`: `nixvm 0.0.11 (linux-x86_64)` for an official build,
+/// `nixvm 0.0.11 (built from source)` otherwise. `nixvm update` checks a new
+/// binary prints exactly what it should here, so keep the two in step
+/// (`nixvm::update::version_line`).
+fn version_line() -> String {
+    match RELEASE_TARGET {
+        Some(t) => format!("nixvm {VERSION} ({t})"),
+        None => format!("nixvm {VERSION} (built from source)"),
+    }
+}
+
+/// `nixvm update [--check]`: on demand only (nixvm never checks by itself).
+/// Replaces this executable with the latest release's, verified first.
+fn cmd_update(args: &[String]) -> ExitCode {
+    let mut check = false;
+    for a in args {
+        match a.as_str() {
+            "--check" => check = true,
+            other => {
+                eprintln!("nixvm update: unknown option `{other}` (usage: nixvm update [--check])");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    #[cfg(all(feature = "oci", feature = "fetch"))]
+    {
+        use nixvm::update;
+        let api = std::env::var("NIXVM_UPDATE_API")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| update::DEFAULT_API.to_string());
+        let fail = |e: &str| {
+            eprintln!("nixvm update: {e}");
+            ExitCode::FAILURE
+        };
+        if check {
+            let current = update::Version::parse(VERSION);
+            return match update::latest_release(&api) {
+                Ok(latest) if current.is_some_and(|c| latest.version <= c) => {
+                    println!(
+                        "nixvm {VERSION} is up to date (latest release: {})",
+                        latest.tag
+                    );
+                    ExitCode::SUCCESS
+                }
+                Ok(latest) if RELEASE_TARGET.is_some() => {
+                    println!(
+                        "nixvm {} is available (this is {VERSION}): run `nixvm update` to install it",
+                        latest.version
+                    );
+                    ExitCode::SUCCESS
+                }
+                Ok(latest) => {
+                    println!(
+                        "nixvm {} is released (this is {VERSION}, built from source)",
+                        latest.version
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e),
+            };
+        }
+        let Some(target) = RELEASE_TARGET else {
+            return fail(&format!(
+                "this nixvm ({VERSION}) was built from source, so it doesn't update itself: \
+                 no release archive matches it, and swapping a release in for your own build \
+                 would be a surprise. Rebuild from an updated checkout, or install a release \
+                 from https://github.com/{}/releases",
+                update::REPO
+            ));
+        };
+        let exe = match std::env::current_exe().and_then(std::fs::canonicalize) {
+            Ok(p) => p,
+            Err(e) => return fail(&format!("locating this executable: {e}")),
+        };
+        match update::update(&api, target, VERSION, &exe, &mut |s| {
+            eprintln!("nixvm update: {s}");
+        }) {
+            Ok(update::Outcome::UpToDate { latest }) => {
+                println!(
+                    "nixvm {VERSION} is up to date (latest release: {})",
+                    latest.tag
+                );
+                ExitCode::SUCCESS
+            }
+            Ok(update::Outcome::Installed { latest }) => {
+                println!(
+                    "updated {} from nixvm {VERSION} to {} \
+                     (only nixvm was replaced, not run-elf / run-elf-x86)",
+                    exe.display(),
+                    latest.version
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(&e),
+        }
+    }
+    #[cfg(not(all(feature = "oci", feature = "fetch")))]
+    {
+        let _ = check;
+        eprintln!(
+            "nixvm update: this nixvm was built without the `oci` and `fetch` features, \
+             so it has no updater"
+        );
+        ExitCode::FAILURE
+    }
+}
 
 fn main() -> ExitCode {
     // The library reads no environment itself: hand it our NIXVM_* settings
@@ -31,9 +150,10 @@ fn main() -> ExitCode {
         Some(tool @ ("convert" | "magick" | "ffprobe")) => cmd_oneshot(tool, &args[1..]),
         Some("shell") => cmd_run(&["--".into(), "/bin/sh".into()]),
         Some("version" | "--version" | "-V") => {
-            println!("nixvm {}", env!("CARGO_PKG_VERSION"));
+            println!("{}", version_line());
             ExitCode::SUCCESS
         }
+        Some("update" | "--update") => cmd_update(&args[1..]),
         Some("help" | "--help" | "-h") | None => {
             print_usage();
             ExitCode::SUCCESS
@@ -550,7 +670,8 @@ fn print_usage() {
          nixvm ffprobe [--timeout <dur>] [--mem <size>] [--cpus <n>] [--max-input <size>]\n              \
                    [--] <ffprobe args...>\n    \
          nixvm shell\n    \
-         nixvm version\n\n\
+         nixvm version\n    \
+         nixvm update [--check]\n\n\
          The current directory is exposed inside the sandbox at /work.\n\
          --cpus N runs the guest on N virtual CPUs (host threads; nproc shows N);\n\
          the default is NIXVM_CPUS, else 1.\n\
@@ -570,6 +691,9 @@ fn print_usage() {
          are copied in read-only (`-`: standard input, read whole), and only the\n\
          outputs (the last argument of convert/magick and each -write file, with\n\
          their numbered frames) are written back. convert runs IM7's magick. An\n\
-         ffprobe URL input (http, https, rtsp, rtmp) gets the run internet access."
+         ffprobe URL input (http, https, rtsp, rtmp) gets the run internet access.\n\
+         update replaces this nixvm (a release build) with the latest GitHub release's,\n\
+         verified against its SHA256SUMS and test-run first; --check only reports.\n\
+         nixvm never checks for updates by itself."
     );
 }
