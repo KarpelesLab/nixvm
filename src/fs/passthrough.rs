@@ -69,7 +69,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::protect::{Op, Protected};
-use super::{Attrs, DirEntry, MountFs, NodeKind, SetTime};
+use super::{Attrs, DirEntry, MountFs, NodeKind, PageSource, SetTime};
 use crate::limits::Quota;
 
 mod host;
@@ -355,6 +355,9 @@ pub struct Passthrough {
     /// its holes (APFS can report a file's late-allocated data as more than
     /// was written), and a file that was there before the VM gives nothing.
     charged: std::collections::HashMap<(u64, u64), u64>,
+    /// Which regular files never change, by their path as walked (see
+    /// [`Self::unchanging`]); `None`: none is said to.
+    unchanging: Option<fn(&[String]) -> bool>,
 }
 
 /// What a new directory entry is charged, since it takes host disk too.
@@ -374,6 +377,7 @@ impl Passthrough {
             charged: std::collections::HashMap::new(),
             dev: None,
             protected: Protected::default(),
+            unchanging: None,
         }
     }
 
@@ -388,7 +392,31 @@ impl Passthrough {
             charged: std::collections::HashMap::new(),
             dev: None,
             protected: Protected::default(),
+            unchanging: None,
         }
+    }
+
+    /// Declare that the regular files of this read-only mapping whose path
+    /// `unchanging` accepts never change while it's mounted: their contents
+    /// are then a [`PageSource`] ([`MountFs::page_source`]), so the page
+    /// cache keeps their pages across unmaps, as it does a package's, for the
+    /// next process to map or exec them. `unchanging` is given the path as
+    /// it was walked — symlinks followed, one name per component from the
+    /// mapped directory — not the one asked for.
+    ///
+    /// The caller vouches for it (a host directory whose files are
+    /// immutable, like the apkg daemon's `/pkg/main`): a file that did change
+    /// would show the guest its old pages. Ignored for a writable mapping.
+    ///
+    /// ```no_run
+    /// # use nixvm::fs::Passthrough;
+    /// // Everything inside a top-level directory; not the top-level files.
+    /// let pkgs = Passthrough::read_only("/pkg/main").unchanging(|path| path.len() >= 2);
+    /// ```
+    #[must_use]
+    pub fn unchanging(mut self, unchanging: fn(&[String]) -> bool) -> Self {
+        self.unchanging = Some(unchanging);
+        self
     }
 
     /// Keep `paths` (relative to the mapped directory: directories, which
@@ -578,13 +606,25 @@ impl Passthrough {
     /// per-call basis), so it alone is opened directly by path; every path
     /// *beneath* it is then walked component-by-component via `openat` and
     /// never rejoined into a string for the kernel to re-resolve.
+    ///
+    /// A directory that can't be opened for reading (the apkg daemon's
+    /// `/pkg/main` refuses it, `EPERM`: it can't be listed) is opened
+    /// `O_PATH` on Linux instead — enough to walk from, `stat` and look
+    /// names up in, though not to list.
     fn root_fd(&self) -> io::Result<OwnedFd> {
         let f = fs::OpenOptions::new()
             .read(true)
             .custom_flags(sys::O_DIRECTORY)
-            .open(&self.root)
-            .map_err(normalize_errno)?;
-        Ok(OwnedFd::from(f))
+            .open(&self.root);
+        #[cfg(any(target_os = "linux", nixvm_linux))]
+        let f = match f {
+            Err(e) if e.raw_os_error() == Some(1) => fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(sys::O_DIRECTORY | sys::O_PATH)
+                .open(&self.root),
+            f => f,
+        };
+        Ok(OwnedFd::from(f.map_err(normalize_errno)?))
     }
 
     /// Split a mount-relative guest path into components, rejecting any
@@ -769,6 +809,35 @@ impl Passthrough {
     }
 }
 
+/// A host file that never changes, open, as a [`PageSource`]
+/// ([`Passthrough::unchanging`]). Reads go to the file opened, whatever its
+/// name points at later.
+#[derive(Debug)]
+struct HostFile {
+    file: fs::File,
+    inode: u64,
+}
+
+impl PageSource for HostFile {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let mut done = 0;
+        while done < buf.len() {
+            match self.file.read_at(&mut buf[done..], off + done as u64) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
+
+    fn inode(&self) -> Option<u64> {
+        Some(self.inode)
+    }
+}
+
 fn kind_of(m: &fs::Metadata) -> NodeKind {
     let t = m.file_type();
     if t.is_dir() {
@@ -873,6 +942,31 @@ impl MountFs for Passthrough {
         let mut f = fs::File::from(fd);
         f.seek(SeekFrom::Start(off))?;
         f.read(buf)
+    }
+
+    fn page_source(&mut self, rel: &str) -> Option<Arc<dyn PageSource>> {
+        let unchanging = self.unchanging.filter(|_| self.read_only)?;
+        let (parent, name, mut path) = self.resolve_traced(rel, true, false).ok()?;
+        path.push(name);
+        if !unchanging(&path) {
+            return None;
+        }
+        let cname = cstr(path.last()?).ok()?;
+        let fd = raw_openat(
+            parent.as_raw_fd(),
+            &cname,
+            sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
+            0,
+        )
+        .ok()?;
+        let file = fs::File::from(fd);
+        let m = file.metadata().ok()?;
+        m.is_file().then(|| {
+            Arc::new(HostFile {
+                file,
+                inode: m.ino(),
+            }) as Arc<dyn PageSource>
+        })
     }
 
     fn seek_data(&mut self, rel: &str, off: u64, size: u64, hole: bool) -> io::Result<u64> {

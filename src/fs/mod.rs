@@ -172,6 +172,13 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
     /// # Errors
     /// The backend's I/O error.
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize>;
+
+    /// The inode of the file these are the contents of, if the source knows
+    /// it: a source whose inode isn't the one the file's `stat` gave (the
+    /// name was pointed at another file in between) is not used for it.
+    fn inode(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A filesystem backend mounted at some point in the [`MountTable`].

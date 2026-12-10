@@ -333,6 +333,7 @@ impl Kernel {
         let attrs = vfs.stat(path).ok_or_else(|| err(Errno::ENOENT))?;
         let size = attrs.size;
         let key = Self::pc_key(vfs, path).ok_or_else(|| err(Errno::ENOENT))?;
+        let key_ino = key.1;
         let keep = KeepKey {
             point: Arc::from(key.0.as_str()),
             dev: attrs.dev,
@@ -351,8 +352,12 @@ impl Kernel {
         // A file that never changes is read as its mappings touch it, not
         // whole when mapped: a program maps every library it links in full,
         // and uses little of most (ffprobe maps ~470 MB, CUDA's among them).
+        // A source of another file than the one keyed (`path` now names
+        // another: see `PageSource::inode`) isn't this file's.
         if !obj.has_source()
-            && let Some(src) = src.or_else(|| vfs.page_source(path))
+            && let Some(src) = src
+                .or_else(|| vfs.page_source(path))
+                .filter(|s| s.inode().is_none_or(|ino| ino == key_ino))
         {
             obj.set_source(src);
         }
