@@ -750,6 +750,10 @@ struct HostSock {
     /// When a lingering `close` (a nonzero `SO_LINGER`) gives up waiting for
     /// the peer to acknowledge what was sent, once one has started.
     linger_until: Option<u128>,
+    /// Bytes a `MSG_PEEK` read took from the connection (whose `recv` is
+    /// destructive) and the guest hasn't read yet: later reads return them
+    /// first, and they count for `POLLIN` and `FIONREAD`.
+    peeked: Vec<u8>,
 }
 
 // Only `peer` is meaningful in a dump; the boxed conn and flags are noise.
@@ -2685,6 +2689,7 @@ impl Kernel {
                     nonblock,
                     connecting: pending,
                     linger_until: None,
+                    peeked: Vec::new(),
                 });
                 match (pending, nonblock) {
                     (false, _) => 0,
@@ -3463,7 +3468,7 @@ impl Kernel {
             self.host_udp_drain(net, sock);
         }
         match net.socks.get_mut(sock).map(|s| &mut s.kind) {
-            Some(Kind::Host(h)) => h.conn.readable_len() as u64,
+            Some(Kind::Host(h)) => (h.peeked.len() + h.conn.readable_len()) as u64,
             Some(Kind::Pair(p)) => p.to[end.min(1)].len() as u64,
             Some(Kind::Dgram(d)) => d.queue.front().map_or(0, |dg| dg.payload.len() as u64),
             _ => 0,
@@ -3553,7 +3558,7 @@ impl Kernel {
             }
         }
         let mut mask = if h.wr_shut { 0 } else { POLLOUT };
-        if h.conn.poll_readable() {
+        if !h.peeked.is_empty() || h.conn.poll_readable() {
             mask |= POLLIN;
         }
         Some(mask)
@@ -4341,8 +4346,14 @@ impl Kernel {
                 }
             }
             Kind::Host(_) => {
-                let bytes =
-                    self.host_recv(net, cx, sock, cap as usize, flags & MSG_DONTWAIT != 0)?;
+                let bytes = self.host_recv(
+                    net,
+                    cx,
+                    sock,
+                    cap as usize,
+                    flags & MSG_DONTWAIT != 0,
+                    flags & MSG_PEEK != 0,
+                )?;
                 let peer = match &net.socks[sock].kind {
                     Kind::Host(h) => Some(Addr::Inet(h.peer)),
                     _ => None,
@@ -4455,7 +4466,7 @@ impl Kernel {
             return data.len() as i64;
         }
         if matches!(net.socks[sock].kind, Kind::Host(_)) {
-            return match self.host_recv(net, cx, sock, count as usize, false) {
+            return match self.host_recv(net, cx, sock, count as usize, false, false) {
                 Ok(data) => {
                     if mem.write(buf, &data).is_err() {
                         return err(Errno::EFAULT);
@@ -4472,6 +4483,9 @@ impl Kernel {
     /// (possibly empty on EOF); `Err(errno)` on `EAGAIN`/error. When the host
     /// side has no data yet and the socket is blocking, sets `self.block` and
     /// returns `Ok(empty)` so the caller returns 0 and the guest re-traps.
+    /// With `peek` (`MSG_PEEK`) the bytes stay: the connection's `recv`
+    /// consumes them, so they're kept in [`HostSock::peeked`] and returned
+    /// first by the next reads.
     #[allow(clippy::unused_self)]
     fn host_recv(
         &self,
@@ -4480,11 +4494,50 @@ impl Kernel {
         sock: usize,
         cap: usize,
         force_nonblock: bool,
+        peek: bool,
     ) -> Result<Vec<u8>, i64> {
         let Kind::Host(h) = &mut net.socks[sock].kind else {
             return Err(err(Errno::EINVAL));
         };
+        // What an earlier peek took from the connection comes first; a read
+        // returns that alone (a short read, as a stream may).
+        if !h.peeked.is_empty() && !peek {
+            let n = cap.min(h.peeked.len());
+            let out: Vec<u8> = h.peeked.drain(..n).collect();
+            net.socks[sock].edge_seq += 1;
+            return Ok(out);
+        }
         let nonblock = h.nonblock || force_nonblock;
+        if peek {
+            // A peek sees all that has arrived, as Linux's receive queue
+            // holds it: take what the connection has ready, up to `cap`, and
+            // keep it for the reads that follow.
+            let mut eof = false;
+            while h.peeked.len() < cap {
+                let mut buf = vec![0u8; (cap - h.peeked.len()).min(256 * 1024)];
+                match h.conn.recv(&mut buf) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => h.peeked.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) if !h.peeked.is_empty() => break,
+                    Err(_) => return Err(err(Errno::ECONNRESET)),
+                }
+            }
+            if !h.peeked.is_empty() || eof {
+                let out = h.peeked[..cap.min(h.peeked.len())].to_vec();
+                net.socks[sock].edge_seq += 1;
+                return Ok(out); // empty: EOF
+            }
+            return if nonblock {
+                Err(err(Errno::EAGAIN))
+            } else {
+                cx.block = true;
+                Ok(Vec::new())
+            };
+        }
         let mut buf = vec![0u8; cap.min(256 * 1024)];
         match h.conn.recv(&mut buf) {
             Ok(n) => {
@@ -4571,7 +4624,14 @@ impl Kernel {
         flags: u64,
     ) -> i64 {
         if matches!(net.socks[sock].kind, Kind::Host(_)) {
-            return match self.host_recv(net, cx, sock, count as usize, flags & MSG_DONTWAIT != 0) {
+            return match self.host_recv(
+                net,
+                cx,
+                sock,
+                count as usize,
+                flags & MSG_DONTWAIT != 0,
+                flags & MSG_PEEK != 0,
+            ) {
                 Ok(data) => {
                     if mem.write(buf, &data).is_err() {
                         return err(Errno::EFAULT);
@@ -7863,6 +7923,113 @@ mod tests {
         fn open_udp(&self) -> std::io::Result<Box<dyn HostDgram>> {
             Ok(Box::new(WitnessDgram(self.0.clone())))
         }
+    }
+
+    /// A connection serving `data` a few bytes at a time and destructively,
+    /// as a real host socket's `recv` does.
+    #[derive(Debug)]
+    struct Scripted(std::collections::VecDeque<u8>);
+    impl HostConn for Scripted {
+        fn recv(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let n = b.len().min(self.0.len()).min(7);
+            for (dst, src) in b.iter_mut().zip(self.0.drain(..n)) {
+                *dst = src;
+            }
+            Ok(n)
+        }
+        fn send(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn shutdown_write(&mut self) {}
+        fn poll_readable(&mut self) -> bool {
+            !self.0.is_empty()
+        }
+        fn readable_len(&mut self) -> usize {
+            self.0.len()
+        }
+    }
+    #[derive(Debug)]
+    struct ScriptedEgress(&'static [u8]);
+    impl Egress for ScriptedEgress {
+        fn connect_tcp(&self, _: [u8; 16], _: bool, _: u16) -> std::io::Result<Box<dyn HostConn>> {
+            Ok(Box::new(Scripted(self.0.iter().copied().collect())))
+        }
+        fn open_udp(&self) -> std::io::Result<Box<dyn HostDgram>> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// `recv(MSG_PEEK)` on a host-bridged TCP socket leaves the bytes for the
+    /// next read (wget peeks at an HTTP response's headers: issue #26).
+    #[test]
+    fn a_peek_on_a_host_socket_keeps_the_bytes() {
+        const MSG_PEEK: u64 = 2;
+        const FIONREAD: u64 = 0x541B;
+        let (mut k, mut mem, mut v, mut cx) = setup();
+        k.set_egress(Box::new(ScriptedEgress(
+            b"HTTP/1.1 200 OK\r\nServer: x\r\n",
+        )));
+        let (sa, buf, n_at) = (0x1_2000, 0x1_3000, 0x1_3800);
+        let mut b = [0u8; 16];
+        b[0..2].copy_from_slice(&AF_INET.to_le_bytes());
+        b[2..4].copy_from_slice(&80u16.to_be_bytes());
+        b[4..8].copy_from_slice(&[1, 1, 1, 1]);
+        mem.write(sa, &b).unwrap();
+        let mut sys =
+            |mem: &mut GuestMemory, cx: &mut ServiceCtx, n, a| call(&k, cx, mem, &mut v, n, a);
+        let fd = sys(
+            &mut mem,
+            &mut cx,
+            Sysno::Socket,
+            [u64::from(AF_INET), SOCK_STREAM, 0, 0, 0, 0],
+        ) as u64;
+        assert_eq!(
+            sys(&mut mem, &mut cx, Sysno::Connect, [fd, sa, 16, 0, 0, 0]),
+            0
+        );
+        // A peek returns the start of the response; another sees the same.
+        let n = sys(
+            &mut mem,
+            &mut cx,
+            Sysno::Recvfrom,
+            [fd, buf, 15, MSG_PEEK, 0, 0],
+        );
+        assert!(n > 0);
+        assert_eq!(
+            mem.read_vec(buf, n as usize).unwrap(),
+            &b"HTTP/1.1 200 OK"[..n as usize]
+        );
+        // A wider peek reads on, keeping it all.
+        let n = sys(
+            &mut mem,
+            &mut cx,
+            Sysno::Recvfrom,
+            [fd, buf, 15, MSG_PEEK, 0, 0],
+        );
+        assert_eq!(n, 15, "a peek past what was kept reads more");
+        assert_eq!(mem.read_vec(buf, 15).unwrap(), b"HTTP/1.1 200 OK");
+        // FIONREAD counts the kept bytes and what the connection still has.
+        assert_eq!(
+            sys(
+                &mut mem,
+                &mut cx,
+                Sysno::Ioctl,
+                [fd, FIONREAD, n_at, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(mem.read_u32(n_at).unwrap(), 28);
+        // The reads that follow return the peeked bytes first, then the rest.
+        let mut got = Vec::new();
+        while got.len() < 28 {
+            let n = sys(&mut mem, &mut cx, Sysno::Read, [fd, buf, 64, 0, 0, 0]);
+            assert!(n > 0, "read {n} after {got:?}");
+            got.extend(mem.read_vec(buf, n as usize).unwrap());
+        }
+        assert_eq!(got, b"HTTP/1.1 200 OK\r\nServer: x\r\n");
     }
 
     /// Loopback stays in the VM and non-public destinations are refused,
