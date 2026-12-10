@@ -753,7 +753,7 @@ impl Sandbox {
         let arch = self.guest_arch(&elf, &path)?;
         // The backend first: PID 1's hwcaps describe the CPU it runs on.
         let phase = Phase::start("vm");
-        let backend = self.backend(arch)?;
+        let backend = self.backend(arch, &elf)?;
         let cpu = backend.cpu_features();
         phase.end();
         let phase = Phase::start("guest memory and load");
@@ -1054,7 +1054,7 @@ impl Sandbox {
             argv: argv.clone(),
             envp: self.env(),
         };
-        let backend = self.backend(arch)?;
+        let backend = self.backend(arch, elf)?;
         let cpu = backend.cpu_features();
         let img = load_static_for_cpu(&mut mem, elf, &spec, &cpu)?;
 
@@ -1092,22 +1092,32 @@ impl Sandbox {
     }
 
     /// Select the execution backend per config: the interpreter when forced,
-    /// otherwise the best hardware backend for the host.
-    fn backend(&self, arch: Arch) -> Result<Box<dyn Backend>, Error> {
-        Ok(vcpu::select_or_interpreter(
+    /// otherwise the best hardware backend for the host — for a guest whose
+    /// PID 1 (`elf`) is a 32-bit ARM program, or whose image is a `linux/arm`
+    /// one, the backend that runs AArch32 code ([`vcpu::select_for`]).
+    fn backend(&self, arch: Arch, elf: &[u8]) -> Result<Box<dyn Backend>, Error> {
+        #[cfg(feature = "oci")]
+        let arm_image = self
+            .config
+            .platform
+            .is_some_and(crate::oci::Platform::is_arm32);
+        #[cfg(not(feature = "oci"))]
+        let arm_image = false;
+        let aarch32 = arm_image || crate::loader::is_arm32(elf);
+        Ok(vcpu::select_or_interpreter_for(
             arch,
+            aarch32,
             self.config.prefer_interp,
         )?)
     }
 
     /// Put the vcpu of 32-bit ARM program `elf` in AArch32 state, or refuse
-    /// to start it if the vcpu can't run AArch32 code (no backend does yet
-    /// but the one being built for it).
+    /// to start it if the vcpu can't run AArch32 code.
     fn check_aarch32(elf: &[u8], vcpu: &mut dyn vcpu::Vcpu, what: &str) -> Result<(), Error> {
         if crate::loader::is_arm32(elf) && !vcpu.set_aarch32(true) {
             return Err(Error::Config(format!(
-                "{what} is a 32-bit ARM program: support for running those is still being built \
-                 (this CPU backend can't run AArch32 code)"
+                "{what} is a 32-bit ARM program: {}",
+                vcpu::aarch32_unavailable()
             )));
         }
         Ok(())

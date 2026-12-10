@@ -572,13 +572,28 @@ pub mod interp_x86;
 pub mod rsemu;
 pub(crate) mod softfloat;
 
-/// Whether `NIXVM_INTERP=rsemu` asks for rsemu's cores ([`rsemu`]) instead of
-/// nixvm's own interpreter, for a guest they run. Always `false` in a build
-/// without the `rsemu` feature.
-fn rsemu_requested(guest: Arch) -> bool {
-    cfg!(feature = "rsemu")
-        && guest == Arch::Aarch64
-        && crate::env::var("NIXVM_INTERP").is_some_and(|v| v == "rsemu")
+/// Whether rsemu's cores ([`rsemu`]) run the guest instead of nixvm's own
+/// interpreter or a hardware backend: `NIXVM_INTERP=rsemu` asks for them for
+/// any aarch64 guest, and a guest that starts with a 32-bit ARM program
+/// (`aarch32`) gets them unasked, rsemu's A-profile core being the only one
+/// that runs AArch32 code — unless `NIXVM_INTERP=nixvm` names nixvm's own
+/// interpreter explicitly (which then refuses the program). Always `false`
+/// in a build without the `rsemu` feature.
+fn rsemu_wanted(guest: Arch, aarch32: bool) -> bool {
+    if !cfg!(feature = "rsemu") || guest != Arch::Aarch64 {
+        return false;
+    }
+    match crate::env::var("NIXVM_INTERP").as_deref() {
+        Some("rsemu") => true,
+        Some("nixvm") => false,
+        _ => aarch32,
+    }
+}
+
+/// Whether `NIXVM_INTERP` asks for a software CPU (`1`, `nixvm`, `rsemu`)
+/// instead of the hardware probes.
+fn interp_forced() -> bool {
+    crate::env::var("NIXVM_INTERP").is_some_and(|v| matches!(v.as_str(), "1" | "nixvm" | "rsemu"))
 }
 
 /// Pick the best backend available for the host, targeting `guest`.
@@ -590,9 +605,24 @@ fn rsemu_requested(guest: Arch) -> bool {
 /// the interpreter instead of erroring. `NIXVM_INTERP=1` skips the hardware
 /// probes entirely (a debugging/parity escape hatch, the env twin of
 /// `SandboxBuilder::prefer_interp`).
+///
+/// For a guest that starts with a 32-bit ARM program use [`select_for`]:
+/// only rsemu's backend runs AArch32 code.
 pub fn select(guest: Arch) -> Result<Box<dyn Backend>, VcpuError> {
-    let force_interp =
-        crate::env::var("NIXVM_INTERP").is_some_and(|v| v == "1") || rsemu_requested(guest);
+    select_for(guest, false)
+}
+
+/// [`select`], for a guest that starts with a 32-bit ARM program when
+/// `aarch32` (its PID 1 is `EM_ARM`, or its image a `linux/arm` one): in a
+/// build with the `rsemu` feature, rsemu's backend, whose vcpus run AArch32
+/// code — unless `NIXVM_INTERP=nixvm` asks for nixvm's own interpreter.
+///
+/// The choice is made once, for the whole VM: an aarch64 guest started on
+/// HVF or nixvm's interpreter that later `execve`s a 32-bit ARM program gets
+/// `ENOEXEC` for it. `NIXVM_INTERP=rsemu` starts any aarch64 guest on rsemu,
+/// which runs both kinds of program.
+pub fn select_for(guest: Arch, aarch32: bool) -> Result<Box<dyn Backend>, VcpuError> {
+    let force_interp = interp_forced() || rsemu_wanted(guest, aarch32);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         // When the hypervisor is unavailable/unentitled, `new` fails and we fall
@@ -617,7 +647,7 @@ pub fn select(guest: Arch) -> Result<Box<dyn Backend>, VcpuError> {
     }
     let _ = force_interp;
     // TODO(Phase 10): KVM on Linux/arm64.
-    interpreter(guest)
+    interpreter_for(guest, aarch32)
 }
 
 /// The software interpreter for `guest`, whatever the host has: x86-64 guests
@@ -626,10 +656,18 @@ pub fn select(guest: Arch) -> Result<Box<dyn Backend>, VcpuError> {
 /// or, with `NIXVM_INTERP=rsemu` in a build with the `rsemu` feature, on
 /// rsemu's AArch64 core (`rsemu::RsemuBackend`).
 pub fn interpreter(guest: Arch) -> Result<Box<dyn Backend>, VcpuError> {
+    interpreter_for(guest, false)
+}
+
+/// [`interpreter`], for a guest that starts with a 32-bit ARM program when
+/// `aarch32`: rsemu's backend in a build with the `rsemu` feature (see
+/// [`select_for`]).
+pub fn interpreter_for(guest: Arch, aarch32: bool) -> Result<Box<dyn Backend>, VcpuError> {
     #[cfg(feature = "rsemu")]
-    if rsemu_requested(guest) {
+    if rsemu_wanted(guest, aarch32) {
         return rsemu::RsemuBackend::new(guest).map(|b| Box::new(b) as Box<dyn Backend>);
     }
+    let _ = aarch32;
     if guest == Arch::X86_64 {
         return interp_x86::X86Backend::new(guest).map(|b| Box::new(b) as Box<dyn Backend>);
     }
@@ -641,9 +679,30 @@ pub fn select_or_interpreter(
     guest: Arch,
     prefer_interp: bool,
 ) -> Result<Box<dyn Backend>, VcpuError> {
+    select_or_interpreter_for(guest, false, prefer_interp)
+}
+
+/// [`interpreter_for`] when `prefer_interp`, else [`select_for`].
+pub fn select_or_interpreter_for(
+    guest: Arch,
+    aarch32: bool,
+    prefer_interp: bool,
+) -> Result<Box<dyn Backend>, VcpuError> {
     if prefer_interp {
-        interpreter(guest)
+        interpreter_for(guest, aarch32)
     } else {
-        select(guest)
+        select_for(guest, aarch32)
+    }
+}
+
+/// Why the vcpu a 32-bit ARM program was to run on refused AArch32 state
+/// ([`Vcpu::set_aarch32`]): what to tell the user.
+#[must_use]
+pub const fn aarch32_unavailable() -> &'static str {
+    if cfg!(feature = "rsemu") {
+        "this CPU backend can't run AArch32 code; only rsemu's does \
+         (selected unless NIXVM_INTERP=nixvm, or with NIXVM_INTERP=rsemu)"
+    } else {
+        "this nixvm was built without the `rsemu` feature, which runs 32-bit ARM programs"
     }
 }

@@ -357,7 +357,8 @@ impl Vm {
             envp: env,
         };
         // The backend first: PID 1's hwcaps describe the CPU it runs on.
-        let backend = select_backend(arch)?;
+        let arm32 = crate::loader::is_arm32(&elf);
+        let backend = select_backend(arch, arm32)?;
         let cpu = backend.cpu_features();
         let loaded = if let Some(interp) = interp_path(&elf) {
             let interp_elf = mounts
@@ -370,9 +371,16 @@ impl Vm {
         let img = loaded.map_err(|e| e.to_string())?;
         let mid = page_down(img.program_break + (img.stack_bottom - img.program_break) / 2);
 
-        let vcpu = backend
+        let mut vcpu = backend
             .new_vcpu(img.entry, img.stack_pointer)
             .map_err(|e| e.to_string())?;
+        // A 32-bit ARM PID 1 starts in AArch32 state, on a backend that runs it.
+        if arm32 && !vcpu.set_aarch32(true) {
+            return Err(format!(
+                "{path} is a 32-bit ARM program: {}",
+                crate::vcpu::aarch32_unavailable()
+            ));
+        }
         // Let the guest's vDSO read the clock without a syscall where the
         // backend can calibrate it (hardware; a no-op on the interpreter).
         mem.calibrate_vdso(vcpu.as_ref());
@@ -689,12 +697,13 @@ fn install_resolv_conf(mounts: &mut MountTable) {
     let _ = mounts.write_at("/etc/resolv.conf", 0, RESOLV);
 }
 
-fn select_backend(arch: Arch) -> Result<Box<dyn crate::vcpu::Backend>, String> {
+fn select_backend(arch: Arch, arm32: bool) -> Result<Box<dyn crate::vcpu::Backend>, String> {
     // Prefer hardware virtualization where the host has it (KVM/HVF, probed
     // with an interpreter fallback — see `vcpu::select`); on wasm32 the
     // hardware backends don't build, so this always lands on the interpreter
-    // there.
-    crate::vcpu::select(arch).map_err(|e| e.to_string())
+    // there. A 32-bit ARM PID 1 gets the backend that runs AArch32 code
+    // (rsemu's, in a build with it).
+    crate::vcpu::select_for(arch, arm32).map_err(|e| e.to_string())
 }
 
 /// The environment a guest needs to reach the display
