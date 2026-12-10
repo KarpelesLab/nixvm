@@ -10,7 +10,10 @@
 //!   is kept as the file's first *stream*; a `200` (a server that ignores
 //!   ranges) is read whole, up to [`UrlClient::max_whole`], and served from
 //!   memory. A redirect is followed by hand, at most [`MAX_REDIRECTS`] times,
-//!   each hop's scheme (`http`/`https`) and addresses checked again.
+//!   each hop's scheme (`http`/`https`) and addresses checked again. A
+//!   `429`/`503` (a CDN rate-limiting) is tried again, up to
+//!   [`MAX_RETRIES`] times, after its `Retry-After` (at most
+//!   [`MAX_RETRY_WAIT`]) or a backoff.
 //! * Reads are served from open-ended range requests (`Range: bytes=N-`) kept
 //!   open as streams: a read that continues where a stream is (or less than
 //!   [`READ_THROUGH`] ahead of it: the bytes between are read and cached)
@@ -78,6 +81,11 @@ pub const MAX_STREAMS: usize = 2;
 pub const IDLE: Duration = Duration::from_secs(15);
 /// Redirects followed for one request.
 pub const MAX_REDIRECTS: usize = 5;
+/// Times a request answered `429`/`503` (a CDN rate-limiting) is tried
+/// again, after its `Retry-After` or else 1 s, 2 s, 4 s.
+pub const MAX_RETRIES: u32 = 3;
+/// The longest `Retry-After` waited for; a server asking more is an error.
+pub const MAX_RETRY_WAIT: Duration = Duration::from_secs(8);
 /// The default fetch budget ([`UrlClient::max_fetch`]): 1 GiB.
 pub const DEFAULT_MAX_FETCH: u64 = 1 << 30;
 /// The default per-request timeout ([`UrlClient::timeout`]).
@@ -422,7 +430,9 @@ impl Client {
         if_range: Option<&str>,
     ) -> io::Result<(rsurl::BodyReader, String)> {
         let mut url = url.to_string();
-        for _ in 0..=MAX_REDIRECTS {
+        let mut hops = 0;
+        let mut retries = 0;
+        while hops <= MAX_REDIRECTS {
             let parsed = rsurl::Url::parse(&url).map_err(|e| other(format!("{url}: {e}")))?;
             if parsed.scheme != "http" && parsed.scheme != "https" {
                 return Err(other(format!("{url}: only http and https URLs")));
@@ -453,7 +463,20 @@ impl Client {
                     return Err(other(format!("{url}: a redirect with no Location")));
                 };
                 url = join(&parsed, loc).ok_or_else(|| other(format!("{url}: bad redirect")))?;
+                hops += 1;
                 continue;
+            }
+            if matches!(body.status(), 429 | 503) && retries < MAX_RETRIES {
+                let wait = match body.header("retry-after") {
+                    Some(v) => retry_after(v),
+                    None => Some(Duration::from_secs(1 << retries)),
+                };
+                if let Some(wait) = wait.filter(|w| *w <= MAX_RETRY_WAIT) {
+                    drop(body);
+                    std::thread::sleep(wait);
+                    retries += 1;
+                    continue;
+                }
             }
             return Ok((body, url));
         }
@@ -570,6 +593,22 @@ impl rsurl::net::Resolver for Vetting {
 }
 
 /// `loc` (a `Location`) against `base`.
+/// A `Retry-After` value (seconds, or an HTTP date) as a wait from now.
+fn retry_after(v: &str) -> Option<Duration> {
+    let v = v.trim();
+    if let Ok(s) = v.parse::<u64>() {
+        return Some(Duration::from_secs(s));
+    }
+    let at = http_date(v)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(Duration::from_secs(
+        u64::try_from(at).unwrap_or(0).saturating_sub(now),
+    ))
+}
+
 fn join(base: &rsurl::Url, loc: &str) -> Option<String> {
     if loc.is_empty() || loc.bytes().any(|b| b.is_ascii_control() || b == b' ') {
         return None;
@@ -1484,6 +1523,60 @@ mod tests {
         assert!(e.contains("169.254.169.254"), "{e}");
         let e = client().open(&srv.url("/loop")).unwrap_err().to_string();
         assert!(e.contains("redirects"), "{e}");
+    }
+
+    #[test]
+    fn a_rate_limited_request_is_tried_again() {
+        let data = content(300_000);
+        let file = ranged(Arc::clone(&data), |_| "\"v1\"".into());
+        // The open's request and the later stream's first are refused.
+        let srv = Server::new(move |req, n| {
+            let mid = req.h("range") != Some("bytes=0-");
+            match (n, mid) {
+                (1, _) => reply("429 Too Many Requests", &[("Retry-After", "0".into())], b""),
+                (3, true) => reply(
+                    "503 Service Unavailable",
+                    &[("Retry-After", "0".into())],
+                    b"",
+                ),
+                _ => file(req, n),
+            }
+        });
+        let c = client();
+        let f = c.open(&srv.url("/f")).unwrap();
+        let mut b = [0; 4];
+        f.read_at(250_000, &mut b).unwrap();
+        assert_eq!(b[..], data[250_000..250_004]);
+        assert_eq!(c.requests(), 4, "{:?}", srv.requests());
+        assert!(c.last_error().is_none());
+
+        // A server that keeps refusing is an error, after MAX_RETRIES.
+        let srv =
+            Server::new(|_, _| reply("429 Too Many Requests", &[("Retry-After", "0".into())], b""));
+        let e = client().open(&srv.url("/f")).unwrap_err().to_string();
+        assert!(e.contains("429"), "{e}");
+        assert_eq!(srv.requests().len(), 1 + MAX_RETRIES as usize);
+
+        // One asking to wait longer than MAX_RETRY_WAIT is one at once.
+        let srv = Server::new(|_, _| {
+            reply(
+                "503 Service Unavailable",
+                &[("Retry-After", "3600".into())],
+                b"",
+            )
+        });
+        assert!(client().open(&srv.url("/f")).is_err());
+        assert_eq!(srv.requests().len(), 1);
+    }
+
+    #[test]
+    fn retry_after_is_seconds_or_a_date() {
+        assert_eq!(retry_after(" 7 "), Some(Duration::from_secs(7)));
+        assert_eq!(
+            retry_after("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(retry_after("soon"), None);
     }
 
     #[test]

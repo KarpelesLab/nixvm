@@ -404,7 +404,13 @@ fn a_url_input_leaves_the_guest_offline() {
         .run(&az)
         .unwrap();
     assert!(out.success(), "{}", text(&out.stderr));
-    assert_eq!(text(&out.stdout), "ogg\noffline\n");
+    assert_eq!(
+        text(&out.stdout),
+        "ogg\noffline\n",
+        "{}{:?}",
+        text(&out.stderr),
+        out.fetch_error
+    );
 }
 
 /// ffprobe on a 2.9 GB video reads its header and index: a few hundred KB.
