@@ -1546,6 +1546,8 @@ fn fd_link_target(fd: &Fd) -> String {
         Fd::ProcMem { pid, .. } => format!("/proc/{pid}/mem"),
         #[cfg(feature = "gpu")]
         Fd::Drm(_) => crate::gpu::nodes::RENDER_NODE.to_string(),
+        #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+        Fd::Nvidia(f) => f.node().path(),
         #[cfg(feature = "gpu")]
         Fd::DmaBuf(_) => "/dmabuf:".to_string(),
         #[cfg(feature = "gpu")]

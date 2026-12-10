@@ -55,6 +55,7 @@ pub mod image;
 pub mod kernel;
 pub mod limits;
 pub mod loader;
+pub mod nvidia;
 #[cfg(feature = "oci")]
 pub mod oci;
 #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]

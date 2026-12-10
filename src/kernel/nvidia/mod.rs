@@ -1,0 +1,727 @@
+//! The NVIDIA device files, proxied to the host's driver (opt-in: see
+//! [`crate::nvidia`], which also says what this costs the sandbox).
+//!
+//! The design follows gVisor's nvproxy (`pkg/sentry/devices/nvproxy`,
+//! Apache-2.0), written anew for nixvm:
+//!
+//! * **Opening** `/dev/nvidiactl`, `/dev/nvidia<N>` or `/dev/nvidia-uvm`
+//!   opens the host's node; the guest's descriptor ([`NvFile`]) holds the
+//!   host one, closed with the last guest copy.
+//! * **`ioctl`**: the argument struct is copied in from guest memory into a
+//!   host buffer, and the host `ioctl` is made on that. Each pointer in it
+//!   (control parameters, allocation parameters, the rights mask, an event
+//!   buffer, a transfer's inner struct) is copied the same way and replaced
+//!   by the host buffer's address; each descriptor (the `fd` of a mapping
+//!   context or an OS event, `ctl_fd`, UVM's `rmCtrlFd` and `uvmFd`) is
+//!   replaced by the host descriptor of the guest's — only ever an NVIDIA
+//!   descriptor of the same guest process, else `-1`. Results are copied
+//!   back, with the guest's own pointers and descriptors put back. Nothing
+//!   the guest passes is ever handed to the host as an address or a
+//!   descriptor number of nixvm's own.
+//! * **Allowlists** ([`abi`]): only the escapes, control commands, object
+//!   classes and UVM ioctls listed there pass; others fail (a control or an
+//!   allocation with `NV_ERR_NOT_SUPPORTED` / `NV_ERR_INVALID_CLASS`, as the
+//!   driver answers what it doesn't know; anything else `EINVAL`/`ENOTTY`)
+//!   and are logged with `NIXVM_LOG_DENIALS=1`. Guest memory the driver
+//!   would pin by address (`NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`, UVM's tools
+//!   and HMM paths) is refused: a guest address isn't a host one, and a
+//!   guest range needn't be contiguous in host memory.
+//! * **UVM** runs every VA space in multi-process sharing mode
+//!   (`UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE`, as gVisor does): the
+//!   driver then never ties it to the calling process's memory — nixvm's —
+//!   so no HMM or pageable-memory access reaches it.
+//! * **`mmap`** of a device: the host file is mapped in nixvm (a frontend
+//!   one wherever the host puts it; a UVM one exactly at the guest address,
+//!   which UVM requires to equal the offset, and only where nixvm has
+//!   nothing — `MAP_FIXED_NOREPLACE`); that host memory becomes a device
+//!   window of guest-physical memory past the frame pool
+//!   ([`crate::vcpu::phys::DeviceWindow`]), which KVM maps through a memory
+//!   slot of its own; and the guest's mapping maps the window's pages like a
+//!   shared-memory file ([`crate::vcpu::filemap::FileObj::device`]). The
+//!   last mapping gone, the window goes: its memory slot first, then the
+//!   host mapping.
+
+pub(super) mod abi;
+mod host;
+pub(super) mod nodes;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::{Errno, Fd, Kernel, ServiceCtx, err};
+use crate::vcpu::GuestMemory;
+use crate::vcpu::mem::{PAGE_SIZE, Prot};
+use abi::UvmFd;
+
+/// Which device node a descriptor is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Node {
+    /// `/dev/nvidiactl`.
+    Ctl,
+    /// `/dev/nvidia<minor>`.
+    Gpu(u32),
+    /// `/dev/nvidia-uvm`.
+    Uvm,
+    /// `/dev/nvidia-caps/nvidia-cap<minor>`: a capability, only ever opened
+    /// (holding it open is what it grants).
+    Cap(u32),
+}
+
+impl Node {
+    /// A frontend node: `nvidiactl` or a GPU's (not UVM).
+    fn frontend(self) -> bool {
+        matches!(self, Self::Ctl | Self::Gpu(_))
+    }
+
+    /// Its guest (and host) path.
+    #[must_use]
+    pub fn path(self) -> String {
+        match self {
+            Self::Ctl => nodes::CTL.into(),
+            Self::Gpu(m) => nodes::gpu(m),
+            Self::Uvm => nodes::UVM.into(),
+            Self::Cap(m) => format!("{}/nvidia-cap{m}", nodes::CAPS),
+        }
+    }
+}
+
+/// An open NVIDIA device: shared by `dup`s and `fork` copies, closing the
+/// host descriptor with the last.
+#[derive(Debug, Clone)]
+pub struct NvFile(Arc<NvInner>);
+
+#[derive(Debug)]
+struct NvInner {
+    node: Node,
+    rdev: u64,
+    host: oscall::OwnedHandle,
+    /// A UVM VA space nixvm put in sharing mode though the guest didn't ask
+    /// (see [`Kernel::nvidia_uvm_ioctl`]).
+    sharing_added: AtomicBool,
+}
+
+impl NvFile {
+    #[must_use]
+    pub fn node(&self) -> Node {
+        self.0.node
+    }
+
+    /// The node's device number (`fstat`).
+    #[must_use]
+    pub fn rdev(&self) -> u64 {
+        self.0.rdev
+    }
+
+    /// The inode `fstat` reports: one per node.
+    #[must_use]
+    pub fn inode(&self) -> u64 {
+        0x4e56_f000
+            + match self.0.node {
+                Node::Ctl => 0,
+                Node::Uvm => 1,
+                Node::Gpu(m) => 2 + u64::from(m),
+                Node::Cap(m) => 0x800 + u64::from(m),
+            }
+    }
+
+    /// `poll` readiness: the host descriptor's.
+    #[must_use]
+    pub fn ready(&self) -> u32 {
+        host::ready(&self.0.host)
+    }
+
+    fn raw(&self) -> i32 {
+        self.0.host.as_raw()
+    }
+}
+
+/// The driver as attached to a kernel ([`Kernel::attach_nvidia`]).
+#[derive(Debug)]
+pub(super) struct NvState {
+    host: Arc<crate::nvidia::NvidiaHost>,
+    /// `NIXVM_LOG_DENIALS`: say what's refused.
+    log: bool,
+}
+
+/// A host descriptor in place of a guest one: the guest's descriptor
+/// `guest` if it is an NVIDIA one `want` accepts, else `-1` (which the
+/// driver refuses) — never a number of nixvm's own.
+fn host_fd(cx: &ServiceCtx, guest: i64, want: impl Fn(Node) -> bool) -> i32 {
+    let Ok(n) = i32::try_from(guest) else {
+        return -1;
+    };
+    match cx.cur.fds.get(n) {
+        Some(Fd::Nvidia(f)) if want(f.node()) => f.raw(),
+        _ => -1,
+    }
+}
+
+fn get32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+fn get64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+}
+fn put32(b: &mut [u8], off: usize, v: u32) {
+    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put64(b: &mut [u8], off: usize, v: u64) {
+    b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Guest memory to a fresh host buffer.
+fn read_in(mem: &GuestMemory, addr: u64, len: usize) -> Result<Vec<u8>, i64> {
+    let mut b = vec![0u8; len];
+    mem.read(addr, &mut b).map_err(|_| err(Errno::EFAULT))?;
+    Ok(b)
+}
+
+fn write_out(mem: &mut GuestMemory, addr: u64, b: &[u8]) -> Result<(), i64> {
+    mem.write(addr, b).map_err(|_| err(Errno::EFAULT))
+}
+
+/// A host buffer's address, as the driver's `NvP64` fields take it.
+fn addr_of(b: &mut [u8]) -> u64 {
+    if b.is_empty() {
+        0
+    } else {
+        b.as_mut_ptr() as u64
+    }
+}
+
+impl Kernel {
+    /// Give the guest the host's NVIDIA driver (see [`crate::nvidia`]): from
+    /// now on its device nodes open to the host's, through the proxy.
+    ///
+    /// # Errors
+    /// `EBUSY` if it was given already.
+    pub fn attach_nvidia(&self, host: crate::nvidia::NvidiaHost) -> Result<(), i64> {
+        let log = crate::env::var("NIXVM_LOG_DENIALS").is_some_and(|v| !v.is_empty() && v != "0");
+        let host = Arc::new(host);
+        self.nvidia
+            .set(NvState {
+                host: Arc::clone(&host),
+                log,
+            })
+            .map_err(|_| err(Errno::EBUSY))?;
+        let mut vfs = self.vfs.lock().unwrap();
+        vfs.enter(0, "/");
+        for (point, fs) in nodes::mounts(&host) {
+            vfs.mount(point, fs);
+        }
+        Ok(())
+    }
+
+    /// Say that something was refused, with `NIXVM_LOG_DENIALS`.
+    fn nv_deny(&self, cx: &ServiceCtx, what: &str) {
+        if self.nvidia.get().is_some_and(|s| s.log) {
+            self.trace_line(format!(
+                "nixvm: nvidia: refused {what} (pid {})",
+                cx.cur.pid
+            ));
+        }
+    }
+
+    /// Open `abs` if it is one of the driver's nodes: `None` when it isn't
+    /// (or no driver is attached), else the descriptor or the error.
+    pub(super) fn open_nvidia(&self, cx: &mut ServiceCtx, abs: &str, flags: u64) -> Option<i64> {
+        const O_CLOEXEC: u64 = 0o2_000_000;
+        let st = self.nvidia.get()?;
+        let (node, rdev) = if abs == nodes::CTL {
+            (Node::Ctl, st.host.ctl_rdev())
+        } else if abs == nodes::UVM {
+            (Node::Uvm, st.host.uvm_rdev()?)
+        } else if let Some(cap) = abs
+            .strip_prefix(nodes::CAPS)
+            .and_then(|r| r.strip_prefix("/nvidia-cap"))
+        {
+            let minor = cap.parse::<u32>().ok()?;
+            let c = st.host.caps().iter().find(|c| c.minor == minor)?;
+            (Node::Cap(minor), c.rdev)
+        } else {
+            let minor = abs.strip_prefix("/dev/nvidia")?.parse::<u32>().ok()?;
+            let g = st.host.gpus().iter().find(|g| g.minor == minor)?;
+            (Node::Gpu(minor), g.rdev)
+        };
+        let host = match host::open(&node.path()) {
+            Ok(h) => h,
+            Err(e) => return Some(super::io_errno(&e)),
+        };
+        let file = NvFile(Arc::new(NvInner {
+            node,
+            rdev,
+            host,
+            sharing_added: AtomicBool::new(false),
+        }));
+        let fd = cx.cur.fds.alloc(Fd::Nvidia(file));
+        cx.cur.fds.set_cloexec(fd, flags & O_CLOEXEC != 0);
+        Some(i64::from(fd))
+    }
+
+    /// An `ioctl` on an NVIDIA descriptor.
+    pub(super) fn nvidia_ioctl(
+        &self,
+        cx: &mut ServiceCtx,
+        file: &NvFile,
+        req: u32,
+        arg: u64,
+        mem: &mut GuestMemory,
+    ) -> i64 {
+        match file.node() {
+            Node::Uvm => return self.nvidia_uvm_ioctl(cx, file, req, arg, mem),
+            Node::Cap(_) => return err(Errno::ENOTTY),
+            Node::Ctl | Node::Gpu(_) => {}
+        }
+        if abi::ioc_type(req) != abi::NV_IOCTL_MAGIC || req >> 30 != 3 {
+            self.nv_deny(cx, &format!("ioctl {req:#x}"));
+            return err(Errno::ENOTTY);
+        }
+        let (nr, size) = (abi::ioc_nr(req), abi::ioc_size(req));
+        if nr == abi::NV_ESC_IOCTL_XFER_CMD {
+            // A request too big for the ioctl number: `{cmd, size, ptr}`,
+            // made here as the direct request it stands for.
+            if size != abi::XFER_SIZE {
+                return err(Errno::EINVAL);
+            }
+            let x = match read_in(mem, arg, abi::XFER_SIZE) {
+                Ok(x) => x,
+                Err(e) => return e,
+            };
+            let (inner, isize) = (get32(&x, 0), get32(&x, 4) as usize);
+            if inner == abi::NV_ESC_IOCTL_XFER_CMD || inner > 0xff || isize >= 1 << 14 {
+                return err(Errno::EINVAL);
+            }
+            return self.nv_escape(cx, file, inner, isize, get64(&x, abi::XFER_PTR), mem);
+        }
+        self.nv_escape(cx, file, nr, size, arg, mem)
+    }
+
+    /// Escape `nr` with its `size`-byte argument at guest `arg`.
+    #[allow(clippy::too_many_lines)]
+    fn nv_escape(
+        &self,
+        cx: &mut ServiceCtx,
+        file: &NvFile,
+        nr: u32,
+        size: usize,
+        arg: u64,
+        mem: &mut GuestMemory,
+    ) -> i64 {
+        let mut a = match read_in(mem, arg, size) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let frontend = |n: Node| n.frontend();
+        let r = match nr {
+            _ if abi::SIMPLE_ESCAPES.contains(&(nr, size)) => self.nv_call(file, nr, &mut a),
+            abi::NV_ESC_CARD_INFO if size.is_multiple_of(abi::CARD_INFO_SIZE) => {
+                self.nv_call(file, nr, &mut a)
+            }
+            abi::NV_ESC_ATTACH_GPUS_TO_FD if size.is_multiple_of(4) => {
+                self.nv_call(file, nr, &mut a)
+            }
+            abi::NV_ESC_REGISTER_FD if size == abi::REGISTER_FD_SIZE => {
+                let guest = get32(&a, 0);
+                let fd = host_fd(cx, i64::from(guest as i32), |n| n == Node::Ctl);
+                put32(&mut a, 0, fd as u32);
+                let r = self.nv_call(file, nr, &mut a);
+                put32(&mut a, 0, guest);
+                r
+            }
+            abi::NV_ESC_ALLOC_OS_EVENT | abi::NV_ESC_FREE_OS_EVENT
+                if size == abi::OS_EVENT_SIZE =>
+            {
+                let guest = get32(&a, abi::OS_EVENT_FD);
+                let fd = host_fd(cx, i64::from(guest as i32), frontend);
+                put32(&mut a, abi::OS_EVENT_FD, fd as u32);
+                let r = self.nv_call(file, nr, &mut a);
+                put32(&mut a, abi::OS_EVENT_FD, guest);
+                r
+            }
+            abi::NV_ESC_RM_ALLOC_MEMORY if size == abi::NVOS02_FD_SIZE => {
+                let class = get32(&a, abi::NVOS02_CLASS);
+                if class != abi::NV01_MEMORY_SYSTEM {
+                    // Notably NV01_MEMORY_SYSTEM_OS_DESCRIPTOR: guest memory
+                    // to pin by address.
+                    self.nv_deny(cx, &format!("NV_ESC_RM_ALLOC_MEMORY class {class:#x}"));
+                    put32(&mut a, abi::NVOS02_STATUS, abi::NV_ERR_NOT_SUPPORTED);
+                    0
+                } else {
+                    let guest = get32(&a, abi::NVOS02_FD);
+                    let fd = host_fd(cx, i64::from(guest as i32), frontend);
+                    put32(&mut a, abi::NVOS02_FD, fd as u32);
+                    let r = self.nv_call(file, nr, &mut a);
+                    put32(&mut a, abi::NVOS02_FD, guest);
+                    r
+                }
+            }
+            abi::NV_ESC_RM_MAP_MEMORY if size == abi::NVOS33_FD_SIZE => {
+                let guest = get32(&a, abi::NVOS33_FD);
+                let fd = host_fd(cx, i64::from(guest as i32), frontend);
+                put32(&mut a, abi::NVOS33_FD, fd as u32);
+                let r = self.nv_call(file, nr, &mut a);
+                put32(&mut a, abi::NVOS33_FD, guest);
+                r
+            }
+            abi::NV_ESC_RM_GET_EVENT_DATA if size == abi::NVOS41_SIZE => {
+                let ptr = get64(&a, abi::NVOS41_EVENT);
+                // The driver dequeues the event before it copies it out, so
+                // the buffer is the host's whatever the guest's is.
+                let mut ev = vec![0u8; abi::NV_UNIX_EVENT_SIZE];
+                put64(&mut a, abi::NVOS41_EVENT, addr_of(&mut ev));
+                let r = self.nv_call(file, nr, &mut a);
+                put64(&mut a, abi::NVOS41_EVENT, ptr);
+                if r == 0 && write_out(mem, ptr, &ev).is_err() {
+                    return err(Errno::EFAULT);
+                }
+                r
+            }
+            abi::NV_ESC_RM_CONTROL if size == abi::NVOS54_SIZE => {
+                match self.nv_control(cx, file, &mut a, mem) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                }
+            }
+            abi::NV_ESC_RM_ALLOC if size == abi::NVOS21_SIZE || size == abi::NVOS64_SIZE => {
+                match self.nv_alloc(cx, file, &mut a, mem) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                }
+            }
+            abi::NV_ESC_NUMA_INFO => {
+                // The host's NUMA layout isn't the guest's; refusing is what
+                // the driver does for a GPU without NUMA memory (gVisor too).
+                return err(Errno::EINVAL);
+            }
+            _ => {
+                self.nv_deny(cx, &format!("escape {nr:#x} (size {size})"));
+                return err(Errno::EINVAL);
+            }
+        };
+        if r < 0 {
+            return r;
+        }
+        match write_out(mem, arg, &a) {
+            Ok(()) => r,
+            Err(e) => e,
+        }
+    }
+
+    /// The host `ioctl` for escape `nr` with argument `a` (patched to hold
+    /// host addresses and descriptors only).
+    #[allow(clippy::unused_self)]
+    fn nv_call(&self, file: &NvFile, nr: u32, a: &mut [u8]) -> i64 {
+        let req = abi::iowr(nr, a.len());
+        // SAFETY: `a` is the whole argument struct of the request (its size
+        // is the request's), and every pointer in it was replaced by one to a
+        // live host buffer of the size the driver reads through it.
+        match unsafe { host::ioctl(&file.0.host, req, a.as_mut_ptr()) } {
+            Ok(r) => i64::from(r),
+            Err(e) => super::io_errno(&e),
+        }
+    }
+
+    /// `NV_ESC_RM_CONTROL`: `NVOS54_PARAMETERS` in `a`.
+    fn nv_control(
+        &self,
+        cx: &ServiceCtx,
+        file: &NvFile,
+        a: &mut [u8],
+        mem: &mut GuestMemory,
+    ) -> Result<i64, i64> {
+        let cmd = get32(a, abi::NVOS54_CMD);
+        let ptr = get64(a, abi::NVOS54_PARAMS);
+        let len = get32(a, abi::NVOS54_PARAMS_SIZE) as usize;
+        let embedded = abi::embedded(cmd);
+        if embedded.is_none() && !abi::control_allowed(cmd) {
+            self.nv_deny(cx, &format!("control {cmd:#010x} (paramsSize {len})"));
+            put32(a, abi::NVOS54_STATUS, abi::NV_ERR_NOT_SUPPORTED);
+            return Ok(0);
+        }
+        let bad = match embedded {
+            Some((size, _)) => len != size || ptr == 0,
+            None => len > abi::MAX_CONTROL_PARAMS || (ptr == 0) != (len == 0),
+        };
+        if bad {
+            put32(a, abi::NVOS54_STATUS, abi::NV_ERR_INVALID_ARGUMENT);
+            return Ok(0);
+        }
+        let mut params = read_in(mem, ptr, len)?;
+        // The buffers the parameters point at: copied to host ones, their
+        // pointers (and a size lowered to what the driver uses) patched,
+        // and put back after the call. `(offset, guest pointer, buffer,
+        // size field and its guest value)`.
+        let mut bufs = Vec::new();
+        for &(off, l) in embedded.map_or(&[][..], |(_, b)| b) {
+            let gp = get64(&params, off);
+            let (bytes, size_field) = match l {
+                abi::Len::Unused => (0, None),
+                abi::Len::Count(c, elem) => (get32(&params, c) as usize * elem, None),
+                abi::Len::Bytes(s, max) => {
+                    let n = get32(&params, s);
+                    let low = n.min(max as u32);
+                    put32(&mut params, s, low);
+                    (low as usize, Some((s, n)))
+                }
+            };
+            if bytes > abi::MAX_CONTROL_PARAMS {
+                put32(a, abi::NVOS54_STATUS, abi::NV_ERR_INVALID_ARGUMENT);
+                return Ok(0);
+            }
+            let mut buf = if gp == 0 || bytes == 0 {
+                Vec::new()
+            } else {
+                read_in(mem, gp, bytes)?
+            };
+            put64(&mut params, off, addr_of(&mut buf));
+            bufs.push((off, gp, buf, size_field));
+        }
+        put64(a, abi::NVOS54_PARAMS, addr_of(&mut params));
+        let r = self.nv_call(file, abi::NV_ESC_RM_CONTROL, a);
+        put64(a, abi::NVOS54_PARAMS, ptr);
+        for (off, gp, buf, size_field) in &bufs {
+            put64(&mut params, *off, *gp);
+            if let Some((s, n)) = size_field {
+                put32(&mut params, *s, *n);
+            }
+            if r == 0 && !buf.is_empty() {
+                write_out(mem, *gp, buf)?;
+            }
+        }
+        if r == 0 {
+            write_out(mem, ptr, &params)?;
+        }
+        Ok(r)
+    }
+
+    /// `NV_ESC_RM_ALLOC`: `NVOS21_PARAMETERS` or `NVOS64_PARAMETERS` in `a`.
+    fn nv_alloc(
+        &self,
+        cx: &ServiceCtx,
+        file: &NvFile,
+        a: &mut [u8],
+        mem: &mut GuestMemory,
+    ) -> Result<i64, i64> {
+        let os64 = a.len() == abi::NVOS64_SIZE;
+        let status = if os64 {
+            abi::NVOS64_STATUS
+        } else {
+            abi::NVOS21_STATUS
+        };
+        let mut class = get32(a, abi::NVOS21_CLASS);
+        let ptr = get64(a, abi::NVOS21_ALLOC_PARAMS);
+        // `NV01_EVENT` stands for the event class its parameters name
+        // (the driver's `_fixupAllocParams`).
+        if class == abi::NV01_EVENT {
+            let inner = read_in(mem, ptr.saturating_add(abi::NV0005_CLASS as u64), 4)?;
+            class = get32(&inner, 0);
+        }
+        let Some(psize) = abi::class_params(class) else {
+            self.nv_deny(cx, &format!("allocation of class {class:#x}"));
+            put32(a, status, abi::NV_ERR_INVALID_CLASS);
+            return Ok(0);
+        };
+        // The driver copies the class's parameter size, whatever the caller
+        // says (`serverAllocApiCopyIn`): so does this.
+        let mut params = if ptr != 0 && psize > 0 {
+            read_in(mem, ptr, psize)?
+        } else {
+            Vec::new()
+        };
+        // A descriptor in the parameters: an OS event's (a frontend
+        // descriptor, where its events are signalled), a MIG monitor
+        // session's capability.
+        let fd_field = match class {
+            abi::NV01_EVENT_OS_EVENT => {
+                Some((abi::NV0005_DATA, Node::frontend as fn(Node) -> bool))
+            }
+            abi::AMPERE_SMC_MONITOR_SESSION => {
+                Some((0, (|n| matches!(n, Node::Cap(_))) as fn(Node) -> bool))
+            }
+            _ => None,
+        };
+        let mut event_fd = None;
+        if let Some((off, want)) = fd_field
+            && !params.is_empty()
+        {
+            let guest = get64(&params, off);
+            let fd = host_fd(cx, guest as i64, want);
+            put64(&mut params, off, fd as i64 as u64);
+            event_fd = Some((off, guest));
+        }
+        let rights_ptr = if os64 {
+            get64(a, abi::NVOS64_RIGHTS)
+        } else {
+            0
+        };
+        let mut rights = if rights_ptr != 0 {
+            read_in(mem, rights_ptr, abi::RS_ACCESS_MASK_SIZE)?
+        } else {
+            Vec::new()
+        };
+        put64(a, abi::NVOS21_ALLOC_PARAMS, addr_of(&mut params));
+        if os64 {
+            put64(a, abi::NVOS64_RIGHTS, addr_of(&mut rights));
+        }
+        let r = self.nv_call(file, abi::NV_ESC_RM_ALLOC, a);
+        put64(a, abi::NVOS21_ALLOC_PARAMS, ptr);
+        if os64 {
+            put64(a, abi::NVOS64_RIGHTS, rights_ptr);
+        }
+        if let Some((off, guest)) = event_fd {
+            put64(&mut params, off, guest);
+        }
+        if r == 0 && !params.is_empty() {
+            write_out(mem, ptr, &params)?;
+        }
+        Ok(r)
+    }
+
+    /// An `ioctl` on `/dev/nvidia-uvm`.
+    fn nvidia_uvm_ioctl(
+        &self,
+        cx: &mut ServiceCtx,
+        file: &NvFile,
+        req: u32,
+        arg: u64,
+        mem: &mut GuestMemory,
+    ) -> i64 {
+        if req == abi::UVM_DEINITIALIZE {
+            // SAFETY: the request takes no argument.
+            return match unsafe { host::ioctl(&file.0.host, req, std::ptr::null_mut()) } {
+                Ok(r) => i64::from(r),
+                Err(e) => super::io_errno(&e),
+            };
+        }
+        let Some((size, status, fdf)) = abi::uvm_ioctl(req) else {
+            self.nv_deny(cx, &format!("UVM ioctl {req}"));
+            return err(Errno::EINVAL);
+        };
+        let mut a = match read_in(mem, arg, size) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let mut restore = None;
+        let mut mm_of = None;
+        match fdf {
+            UvmFd::None => {}
+            UvmFd::Frontend(off) => {
+                let guest = get32(&a, off);
+                put32(
+                    &mut a,
+                    off,
+                    host_fd(cx, i64::from(guest as i32), Node::frontend) as u32,
+                );
+                restore = Some((off, guest));
+            }
+            UvmFd::Uvm(off) => {
+                let guest = get32(&a, off);
+                let target = match cx.cur.fds.get(guest as i32) {
+                    Some(Fd::Nvidia(f)) if f.node() == Node::Uvm => Some(f.clone()),
+                    _ => None,
+                };
+                put32(&mut a, off, target.as_ref().map_or(-1, NvFile::raw) as u32);
+                restore = Some((off, guest));
+                mm_of = target;
+            }
+        }
+        let flags = (req == abi::UVM_INITIALIZE).then(|| get64(&a, 0));
+        if let Some(f) = flags {
+            put64(
+                &mut a,
+                0,
+                f | abi::UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE,
+            );
+        }
+        // SAFETY: `a` is the request's whole struct; none of the requests
+        // passed holds a pointer, and descriptors were translated above.
+        let r = match unsafe { host::ioctl(&file.0.host, req, a.as_mut_ptr()) } {
+            Ok(r) => i64::from(r),
+            Err(e) => return super::io_errno(&e),
+        };
+        if let Some(f) = flags {
+            put64(&mut a, 0, f);
+            let ok = get32(&a, status) == abi::NV_OK;
+            let added = f & abi::UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE == 0;
+            file.0.sharing_added.store(ok && added, Ordering::Relaxed);
+        }
+        if let Some((off, guest)) = restore {
+            put32(&mut a, off, guest);
+        }
+        // In sharing mode there's no mm to tie the VA space to, and the
+        // driver says so; a guest that didn't ask for the mode expects the
+        // plain success of a first UVM_MM_INITIALIZE (gVisor does the same).
+        if let Some(t) = mm_of
+            && get32(&a, status) == abi::NV_WARN_NOTHING_TO_DO
+            && t.0.sharing_added.load(Ordering::Relaxed)
+        {
+            put32(&mut a, status, abi::NV_OK);
+        }
+        match write_out(mem, arg, &a) {
+            Ok(()) => r,
+            Err(e) => e,
+        }
+    }
+
+    /// `mmap` of an NVIDIA descriptor at guest `base` (already placed): the
+    /// host device's memory, mapped as a device window (see the module
+    /// docs). The mapping is shared and the length page-aligned.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn nvidia_mmap(
+        &self,
+        cx: &ServiceCtx,
+        file: &NvFile,
+        base: u64,
+        len: u64,
+        prot: Prot,
+        offset: u64,
+        mem: &mut GuestMemory,
+    ) -> i64 {
+        if let Node::Cap(_) = file.node() {
+            return err(Errno::ENODEV);
+        }
+        let uvm = file.node() == Node::Uvm;
+        // UVM wants its mappings at their offset, read-write.
+        if uvm && (offset != base || !prot.contains(Prot::READ) || !prot.contains(Prot::WRITE)) {
+            self.nv_deny(cx, &format!("UVM mmap at {base:#x} of offset {offset:#x}"));
+            return err(Errno::EINVAL);
+        }
+        let writable = prot.contains(Prot::WRITE);
+        let Ok(hlen) = usize::try_from(len) else {
+            return err(Errno::ENOMEM);
+        };
+        let map = match host::map(&file.0.host, offset, hlen, writable, uvm.then_some(base)) {
+            Ok(m) => m,
+            Err(e) => {
+                if uvm && e.kind() == std::io::ErrorKind::AlreadyExists {
+                    // nixvm has memory of its own there.
+                    self.nv_deny(cx, &format!("UVM mmap at {base:#x}: taken in nixvm"));
+                    return err(Errno::ENOMEM);
+                }
+                return super::io_errno(&e);
+            }
+        };
+        let host = map.ptr();
+        let phys = mem.phys_arc();
+        // SAFETY: `map` is the live host mapping of `len` bytes at `host`
+        // (writable if `writable`), and the window owns it from here on.
+        let Some(pa) = (unsafe { phys.map_device(host, len, writable, Box::new(map)) }) else {
+            return err(Errno::ENOMEM);
+        };
+        let obj = crate::vcpu::filemap::FileObj::device(phys, mem.allocator(), pa, len);
+        let map = crate::vcpu::filemap::FileMap {
+            obj: Some(obj),
+            pgoff: 0,
+            shared: true,
+            maywrite: writable,
+            name: file.node().path().into(),
+            dev: 6,
+            ino: file.inode(),
+        };
+        if mem.map_file(base, len, prot, map).is_err() {
+            return err(Errno::ENOMEM);
+        }
+        debug_assert!(len.is_multiple_of(PAGE_SIZE));
+        base as i64
+    }
+}

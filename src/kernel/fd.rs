@@ -193,6 +193,10 @@ pub enum Fd {
     /// A GPU fence (`sync_file`), as an execbuffer returns it.
     #[cfg(feature = "gpu")]
     SyncFile(super::drm::SyncFile),
+    /// An NVIDIA device (`/dev/nvidiactl`, `/dev/nvidia<N>`,
+    /// `/dev/nvidia-uvm`), proxied to the host's.
+    #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+    Nvidia(super::nvidia::NvFile),
     /// `/proc/<pid>/mem`: process `pid`'s address space `mm` as it was when
     /// opened, at the (shared) position `offset`.
     ProcMem {

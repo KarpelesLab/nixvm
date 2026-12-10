@@ -47,6 +47,8 @@ mod mqueue;
 mod net;
 pub mod notice;
 mod ns;
+#[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+mod nvidia;
 mod orphan;
 mod pagecache;
 pub(crate) mod path;
@@ -2063,6 +2065,9 @@ pub struct Kernel {
     /// ([`Kernel::attach_gpu`]).
     #[cfg(feature = "gpu")]
     gpu: std::sync::OnceLock<crate::gpu::GpuDevice>,
+    /// The host's NVIDIA driver, once given ([`Kernel::attach_nvidia`]).
+    #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+    nvidia: std::sync::OnceLock<nvidia::NvState>,
     /// Whether any service is installed, readable without its lock.
     has_services: std::sync::atomic::AtomicBool,
     /// The pipe subsystem (`pipes`), peeled out of the coarse [`Shared`] lock
@@ -2792,6 +2797,8 @@ impl Kernel {
             services: Mutex::new(Vec::new()),
             #[cfg(feature = "gpu")]
             gpu: std::sync::OnceLock::new(),
+            #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+            nvidia: std::sync::OnceLock::new(),
             has_services: std::sync::atomic::AtomicBool::new(false),
             pipes: Mutex::new(Vec::new()),
             pollfds: Mutex::new(PollFds::default()),
@@ -10229,6 +10236,11 @@ impl Kernel {
         {
             return self.drm_ioctl(cx, file, req, arg, mem);
         }
+        // The NVIDIA proxy's.
+        #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+        if let Fd::Nvidia(file) = &f {
+            return self.nvidia_ioctl(cx, file, req, arg, mem);
+        }
         // A dma-buf's own ioctls (`DMA_BUF_IOCTL_SYNC`, …).
         #[cfg(feature = "gpu")]
         if let Fd::DmaBuf(_) = &f
@@ -10757,6 +10769,10 @@ impl Kernel {
         if abs == crate::gpu::nodes::RENDER_NODE
             && let Some(fd) = self.open_render_node(cx, flags)
         {
+            return fd;
+        }
+        #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+        if let Some(fd) = self.open_nvidia(cx, &abs, flags) {
             return fd;
         }
         if abs == "/dev/ptmx" {
@@ -11359,6 +11375,14 @@ impl Kernel {
                 rdev: 0,
                 dev: 0,
                 blocks: None,
+            },
+            // An NVIDIA node: a character device, the host's numbers.
+            #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+            Some(Fd::Nvidia(f)) => Attrs {
+                rdev: f.rdev(),
+                mode: 0o020_666,
+                inode: f.inode(),
+                ..stat::char_device_attrs()
             },
             // The render node: a character device, 226:128.
             #[cfg(feature = "gpu")]
@@ -12146,8 +12170,19 @@ impl Kernel {
         // A GPU buffer object: the render node at the offset `MAP` gave.
         #[cfg(feature = "gpu")]
         let mut drm_obj = None;
+        // An NVIDIA device: its memory, through the proxy.
+        #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+        let mut nv_file = None;
         let file_src = if flags & MAP_ANONYMOUS == 0 {
             match cx.cur.fds.get(fd as i32) {
+                #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+                Some(Fd::Nvidia(file)) => {
+                    if flags & MAP_SHARED == 0 || !offset.is_multiple_of(PAGE_SIZE) {
+                        return err(Errno::EINVAL);
+                    }
+                    nv_file = Some(file.clone());
+                    None
+                }
                 #[cfg(feature = "gpu")]
                 Some(Fd::Drm(file)) => {
                     let Some(m) = file.mapping(offset) else {
@@ -12251,6 +12286,10 @@ impl Kernel {
             };
             base
         };
+        #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+        if let Some(file) = nv_file {
+            return self.nvidia_mmap(cx, &file, base, len, prot, offset, mem);
+        }
         #[cfg(feature = "gpu")]
         if let Some((obj, pgoff)) = drm_obj {
             let map = crate::vcpu::filemap::FileMap {

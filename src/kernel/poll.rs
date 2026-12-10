@@ -322,6 +322,9 @@ impl Kernel {
             // submitted (and sends no DRM events).
             #[cfg(feature = "gpu")]
             Fd::Drm(_) => POLLOUT,
+            // An NVIDIA device: what the host's says (events waiting).
+            #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+            Fd::Nvidia(ref f) => f.ready() | POLLOUT,
             // A dma-buf's implicit fences are always signalled.
             #[cfg(feature = "gpu")]
             Fd::DmaBuf(_) => POLLIN | POLLOUT,
