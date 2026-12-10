@@ -30,12 +30,43 @@ pub const URL_SCHEMES: &[&str] = &[
     "http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "mmsh", "mmst",
 ];
 
+/// ImageMagick's configuration (`colors.xml`, `policy.xml`, ...): the
+/// package keeps it there, not in `/etc/ImageMagick-7` where it looks.
+pub const MAGICK_CONFIG: &str = "/pkg/main/media-gfx.imagemagick.core/etc/ImageMagick-7";
+
 /// FFmpeg protocols refused in an `ffprobe` argument: they read local files
 /// or other inputs indirectly.
 pub const REFUSED_PROTOCOLS: &[&str] = &[
-    "file", "pipe", "fd", "concat", "concatf", "subfile", "data", "cache", "async", "crypto",
-    "tee", "unix", "tcp", "udp", "udplite", "ftp", "gopher", "gophers", "hls", "md5",
-    "prompeg", "rtp", "sctp", "srtp", "srt", "tls", "zmq", "ipfs", "ipns", "icecast",
+    "file",
+    "pipe",
+    "fd",
+    "concat",
+    "concatf",
+    "subfile",
+    "data",
+    "cache",
+    "async",
+    "crypto",
+    "tee",
+    "unix",
+    "tcp",
+    "udp",
+    "udplite",
+    "ftp",
+    "gopher",
+    "gophers",
+    "hls",
+    "md5",
+    "prompeg",
+    "rtp",
+    "sctp",
+    "srtp",
+    "srt",
+    "tls",
+    "zmq",
+    "ipfs",
+    "ipns",
+    "icecast",
     "android_content",
 ];
 
@@ -52,6 +83,8 @@ pub struct Plan {
     pub output: Option<(PathBuf, String)>,
     /// Whether an input is a URL (the run needs the network).
     pub network: bool,
+    /// `KEY=VALUE` entries for the command's environment.
+    pub env: Vec<String>,
 }
 
 /// `FORMAT:` at the start of `arg` (two or more alphanumerics then a colon,
@@ -123,9 +156,11 @@ impl Planner<'_> {
             return Some(self.input(arg));
         }
         let (prefix, rest) = split_format(arg).unwrap_or(("", arg));
-        for (path, suffix) in [Some((rest, "")), split_selector(rest)].into_iter().flatten() {
-            if (prefix, suffix) != ("", "") && !path.is_empty() && (self.is_file)(Path::new(path))
-            {
+        for (path, suffix) in [Some((rest, "")), split_selector(rest)]
+            .into_iter()
+            .flatten()
+        {
+            if (prefix, suffix) != ("", "") && !path.is_empty() && (self.is_file)(Path::new(path)) {
                 return Some(format!("{prefix}{}{suffix}", self.input(path)));
             }
         }
@@ -187,6 +222,7 @@ pub fn imagemagick(
         inputs: p.inputs,
         output,
         network: false,
+        env: vec![format!("MAGICK_CONFIGURE_PATH={MAGICK_CONFIG}")],
     })
 }
 
@@ -210,8 +246,7 @@ pub fn ffprobe(args: &[String], is_file: &dyn Fn(&Path) -> bool) -> Result<Plan,
             let s = s.as_str();
             if URL_SCHEMES.contains(&s) && rest.starts_with("//") {
                 network = true;
-            } else if REFUSED_PROTOCOLS.contains(&s) || s.contains('+') || rest.starts_with("//")
-            {
+            } else if REFUSED_PROTOCOLS.contains(&s) || s.contains('+') || rest.starts_with("//") {
                 return Err(format!("ffprobe: `{a}`: the {s} protocol is not allowed"));
             }
         }
@@ -222,6 +257,7 @@ pub fn ffprobe(args: &[String], is_file: &dyn Fn(&Path) -> bool) -> Result<Plan,
         inputs: p.inputs,
         output: None,
         network,
+        env: Vec::new(),
     })
 }
 
@@ -235,6 +271,9 @@ impl Plan {
     pub fn job(&self, max_input: u64) -> std::io::Result<Job> {
         use std::io::Read;
         let mut job = Job::new(self.argv.clone()).network(self.network);
+        for kv in &self.env {
+            job = job.env(kv.clone());
+        }
         for (name, host) in &self.inputs {
             let f = std::fs::File::open(host)?;
             let mut data = Vec::new();
@@ -324,14 +363,20 @@ mod tests {
     fn same_named_inputs_get_distinct_names() {
         let is = files(&["a/x.png", "b/x.png"]);
         let p = imagemagick("convert", &strs(&["a/x.png", "b/x.png", "x.png"]), &is).unwrap();
-        assert_eq!(p.argv, strs(&["convert", "/in/x.png", "/in/2-x.png", "/out/x.png"]));
+        assert_eq!(
+            p.argv,
+            strs(&["convert", "/in/x.png", "/in/2-x.png", "/out/x.png"])
+        );
     }
 
     #[test]
     fn an_output_that_exists_is_still_the_output() {
         let is = files(&["a.png"]);
         let p = imagemagick("magick", &strs(&["a.png", "-flip", "a.png"]), &is).unwrap();
-        assert_eq!(p.argv, strs(&["magick", "/in/a.png", "-flip", "/out/a.png"]));
+        assert_eq!(
+            p.argv,
+            strs(&["magick", "/in/a.png", "-flip", "/out/a.png"])
+        );
         assert_eq!(p.output, Some(("a.png".into(), "a.png".into())));
     }
 
@@ -359,7 +404,15 @@ mod tests {
     fn ffprobe_inputs_and_urls() {
         let is = files(&["clip.mp4"]);
         let p = ffprobe(
-            &strs(&["-v", "error", "-show_entries", "format=duration", "-select_streams", "v:0", "clip.mp4"]),
+            &strs(&[
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-select_streams",
+                "v:0",
+                "clip.mp4",
+            ]),
             &is,
         )
         .unwrap();
@@ -368,11 +421,15 @@ mod tests {
         assert!(!p.network);
         assert_eq!(p.inputs, vec![("clip.mp4".into(), "clip.mp4".into())]);
 
-        for url in ["https://example.com/a.mp4", "HTTP://x/y", "rtsp://cam/stream"] {
+        for url in [
+            "https://example.com/a.mp4",
+            "HTTP://x/y",
+            "rtsp://cam/stream",
+        ] {
             let p = ffprobe(&strs(&["-i", url]), &is).unwrap();
             assert_eq!(p.argv[2], url);
             assert!(p.network, "{url}");
-            assert!(p.inputs.is_empty());
+            assert_eq!(p.inputs, []);
         }
         for bad in [
             "file:/etc/passwd",

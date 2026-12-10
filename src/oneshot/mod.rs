@@ -78,6 +78,7 @@ pub struct Job {
     max_output: u64,
     stdout: Option<Sink>,
     stderr: Option<Sink>,
+    env: Vec<String>,
 }
 
 impl std::fmt::Debug for Job {
@@ -191,6 +192,7 @@ impl Job {
             max_output: DEFAULT_MAX_OUTPUT,
             stdout: None,
             stderr: None,
+            env: Vec::new(),
         }
     }
 
@@ -245,6 +247,13 @@ impl Job {
     #[must_use]
     pub fn max_output(mut self, bytes: u64) -> Self {
         self.max_output = bytes;
+        self
+    }
+
+    /// Add `KEY=VALUE` to the command's environment.
+    #[must_use]
+    pub fn env(mut self, kv: impl Into<String>) -> Self {
+        self.env.push(kv.into());
         self
     }
 
@@ -316,7 +325,12 @@ impl Job {
                 let fs = inputs.lock().unwrap().take().unwrap_or_default();
                 Box::new(ReadOnly::new(fs)) as Box<dyn MountFs>
             })
-            .mount(OUT_DIR, move || Box::new(out_guest.clone()) as Box<dyn MountFs>);
+            .mount(OUT_DIR, move || {
+                Box::new(out_guest.clone()) as Box<dyn MountFs>
+            });
+        for kv in self.env {
+            builder = builder.env(kv);
+        }
         builder = match self.stdout {
             Some(w) => builder.stdout(w),
             None => builder.stdout(cap_out.writer()),
@@ -330,7 +344,7 @@ impl Job {
             Box::new(root.to_tmpfs()) as Box<dyn MountFs>
         })
         .execute()
-            .map_err(Error::Sandbox)?;
+        .map_err(Error::Sandbox)?;
         let mut outcome = Outcome {
             exit_code: run.exit_code,
             signal: run.signal,
@@ -354,7 +368,9 @@ impl Job {
 
 /// Read all of regular file `rel` of `fs`, at most `max` bytes.
 pub(crate) fn read_all(fs: &mut dyn MountFs, rel: &str, max: u64) -> Result<Vec<u8>, Error> {
-    let attrs = fs.stat(rel).ok_or_else(|| Error::MissingOutput(rel.into()))?;
+    let attrs = fs
+        .stat(rel)
+        .ok_or_else(|| Error::MissingOutput(rel.into()))?;
     if attrs.kind != NodeKind::File {
         return Err(Error::Refused {
             name: rel.into(),

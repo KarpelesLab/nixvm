@@ -116,9 +116,9 @@ impl RootImage {
                     Body::Dir
                 }
                 NodeKind::Symlink => Body::Symlink(fs.readlink(&path)?),
-                NodeKind::File => Body::File(
-                    super::read_all(fs, &path, u64::MAX).map_err(std::io::Error::other)?,
-                ),
+                NodeKind::File => {
+                    Body::File(super::read_all(fs, &path, u64::MAX).map_err(std::io::Error::other)?)
+                }
                 _ => continue,
             };
             entries.push(Entry {
@@ -223,17 +223,17 @@ impl<'a> Reader<'a> {
 fn key(az: &Azusa) -> Result<String, Error> {
     let mut pkgs = az.pkg_fs();
     let platform = azusa::platform(az.arch());
-    let mut names: Vec<String> = PACKAGES
-        .iter()
-        .map(|p| format!("{p}.{platform}"))
-        .collect();
+    let mut names: Vec<String> = PACKAGES.iter().map(|p| format!("{p}.{platform}")).collect();
     if az.arch() != crate::Arch::X86_64 {
         names.push(format!("azusa.symlinks.core.{}", azusa::PLATFORM));
     }
     let mut key = format!("{platform}\n");
     for n in names {
         let full = pkgs.readlink(&n).map_err(|e| {
-            Error::Root(std::io::Error::new(e.kind(), format!("{PKG_MAIN}/{n}: {e}")))
+            Error::Root(std::io::Error::new(
+                e.kind(),
+                format!("{PKG_MAIN}/{n}: {e}"),
+            ))
         })?;
         key.push_str(&full);
         key.push('\n');
@@ -272,8 +272,8 @@ fn make(az: &Azusa, key: String) -> Result<RootImage, Error> {
         let _ = fs.set_mode("tmp", 0o1777);
         fs
     })
-        .execute()
-        .map_err(Error::Sandbox)?;
+    .execute()
+    .map_err(Error::Sandbox)?;
     if !run.success() {
         return Err(Error::Root(std::io::Error::other(format!(
             "initializing the root failed ({}): {}",
@@ -300,7 +300,9 @@ where
     builder
         .arch(az.arch())
         .mount("/", root)
-        .mount(PKG_MAIN, move || Box::new(pkgs.pkg_fs()) as Box<dyn MountFs>)
+        .mount(PKG_MAIN, move || {
+            Box::new(pkgs.pkg_fs()) as Box<dyn MountFs>
+        })
         .command(az.pid1(command))
 }
 
@@ -312,22 +314,23 @@ static LOADED: Mutex<Vec<(PathBuf, Arc<RootImage>)>> = Mutex::new(Vec::new());
 pub(super) fn get(az: &Azusa) -> Result<Arc<RootImage>, Error> {
     let key = key(az)?;
     let file = cache_file(az);
-    let mut loaded = LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut loaded = LOADED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((_, img)) = loaded.iter().find(|(f, i)| *f == file && i.key == key) {
         return Ok(Arc::clone(img));
     }
-    let img = match std::fs::read(&file)
+    let cached = std::fs::read(&file)
         .ok()
-        .and_then(|b| RootImage::decode(&b, &key))
-    {
-        Some(img) => img,
-        None => {
-            let img = make(az, key)?;
-            // Best effort: a cache that can't be written is made again next
-            // time.
-            let _ = store(&file, &img.encode());
-            img
-        }
+        .and_then(|b| RootImage::decode(&b, &key));
+    let img = if let Some(img) = cached {
+        img
+    } else {
+        let img = make(az, key)?;
+        // Best effort: a cache that can't be written is made again next
+        // time.
+        let _ = store(&file, &img.encode());
+        img
     };
     let img = Arc::new(img);
     loaded.retain(|(f, _)| *f != file);
@@ -375,7 +378,10 @@ mod tests {
         assert_eq!(back, img);
 
         let mut fs = back.to_tmpfs();
-        assert!(fs.stat("etc/resolv.conf").is_none(), "per-run files left out");
+        assert!(
+            fs.stat("etc/resolv.conf").is_none(),
+            "per-run files left out"
+        );
         assert_eq!(fs.readlink("bin").unwrap(), "/pkg/main/x/bin");
         assert_eq!(fs.stat("tmp").unwrap().mode & 0o7777, 0o1777);
         let shadow = fs.stat("etc/shadow").unwrap();

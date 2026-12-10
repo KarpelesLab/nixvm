@@ -46,6 +46,9 @@ fn frame_number(name: &str, output: &str) -> Option<u64> {
     n.parse().ok()
 }
 
+/// The files brought back, and what was left behind (`(name, why)`).
+type Collected = (Vec<super::OutFile>, Vec<(String, &'static str)>);
+
 /// The files to bring back from `fs` (the guest's `/out`): regular file
 /// `output` first, then with `frames` its numbered variants in order; and
 /// what else is there, ignored, with why.
@@ -59,7 +62,7 @@ pub(super) fn collect(
     output: &str,
     frames: bool,
     max: u64,
-) -> Result<(Vec<super::OutFile>, Vec<(String, &'static str)>), Error> {
+) -> Result<Collected, Error> {
     let pattern = frame_parts(output).2;
     let frames = frames || pattern;
     let entries = fs.readdir("").map_err(Error::Root)?;
@@ -84,7 +87,10 @@ pub(super) fn collect(
     numbered.sort();
     let mut files = Vec::new();
     let mut left = max;
-    for name in named.into_iter().chain(numbered.into_iter().map(|(_, n)| n)) {
+    for name in named
+        .into_iter()
+        .chain(numbered.into_iter().map(|(_, n)| n))
+    {
         let data = read_all(fs, &name, left).map_err(|e| match e {
             Error::TooLarge { .. } => Error::TooLarge { limit: max },
             e => e,

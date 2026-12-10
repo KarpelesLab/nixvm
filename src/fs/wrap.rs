@@ -135,7 +135,9 @@ impl<F: MountFs> Shared<F> {
     /// # Panics
     /// A thread panicked holding the lock.
     pub fn lock(&self) -> MutexGuard<'_, F> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
