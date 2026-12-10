@@ -1614,7 +1614,7 @@ mod tests {
     fn auxv_hwcaps(auxv: &[u8]) -> (u64, u64) {
         let word = |c: &[u8]| u64::from_le_bytes(c.try_into().unwrap());
         let mut out = (None, None);
-        for pair in auxv.chunks_exact(16) {
+        for pair in auxv.as_chunks::<16>().0 {
             match word(&pair[..8]) {
                 AT_HWCAP => out.0 = Some(word(&pair[8..])),
                 AT_HWCAP2 => out.1 = Some(word(&pair[8..])),
