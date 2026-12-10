@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.10](https://github.com/KarpelesLab/nixvm/compare/v0.0.9...v0.0.10) - 2026-12-10
+
+### Other
+
+- convert runs magick; `-` is standard input; -write is an output
+- an immutable file's mappings are filled as they're touched
+- trailing_slash guest program, also run on Linux in CI
+- a trailing slash follows the last symlink and demands a directory
+- integration tests, README section, CI
+- ImageMagick finds its configuration; job environment
+- run convert/ffprobe once on untrusted input
+- ReadOnly and Shared wrappers
+- loopback stays in the VM, private and link-local addresses are refused
+- arm64 roots (--arch aarch64), made by makeroot.sh with amd64 → arm64
+- the apkg feature is linted, tested, documented; the KVM job boots AzusaOS
+- serialize index downloads in the apkg cache
+- apkgfs doc links resolve without explicit targets
+- AzusaOS userlands (nixvm run --azusa)
+- boot AzusaOS roots, initialized by makeroot.sh in the guest
+- /pkg/main from the AzusaOS package database (apkg feature)
+- cgroups waits for memory.current to drop under a lowered memory.max
+- the Linux release binaries are static fullrust builds with oci,fetch
+- drop the calls oscall now makes
+- egress, tty: host socket options and ioctls go through oscall
+- the host's monotonic and CPU clocks are read through oscall
+- guest RAM is mapped through oscall on Linux and macOS
+- /dev/kvm, the ioctls and the kvm_run mapping go through oscall
+- the host *at calls go through oscall, one path for every host
+- oscall, for the host OS layer (raw system calls on Linux/fullrust, libSystem on macOS)
+- host egress gives the guest a tun0, so address-family checks find one
+- Linux release binaries built with fullrust — static, no libc
+- an access the page tables allow by now is run again
+- shared file mappings belong to the address space, not the task
+- a reaped child's CPU time is its whole process's
+- a MAP_FIXED mapping over backed pages flushes the TLB
+- the address space starts at 0, so the low 64 KiB can be mapped
+- vm.mmap_min_addr, and below it CAP_SYS_RAWIO, as cap_mmap_addr has it
+- SO_PASSRIGHTS, an AF_UNIX end that refuses SCM_RIGHTS (Linux 6.16)
+- cpu_timers, CPU-time timers and itimers against Linux
+- CPU-clock timers expire on CPU time, as posix-cpu-timers.c has them
+- a call interrupted under a tracer that detaches still restarts
+- ptrace_regs watches where the KVM guest keeps its supervisor pages
+- a debugger's breakpoint on the guest's supervisor pages stays off
+- ptrace_regs checks restarts, kernel accesses to watched memory, per-thread watchpoints
+- an interrupted traced call returns -ERESTART*, restarted from where rip is then
+- a new task reads its parent's DR6 and DR7, and what Linux leaves out
+- a traced task's group stop is a stop for its tracer
+
 ## [0.0.9](https://github.com/KarpelesLab/nixvm/compare/v0.0.8...v0.0.9) - 2026-11-19
 
 ### Other
