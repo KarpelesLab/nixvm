@@ -342,6 +342,31 @@ fn the_arm_private_calls() {
     );
 }
 
+/// `MCAST_JOIN_GROUP`'s `compat_group_req` is packed: the group's
+/// `sockaddr_storage` at offset 4, 132 bytes in all.
+#[test]
+fn mcast_join_group_takes_the_packed_32_bit_group_req() {
+    let (k, mut mem, mut v, mut cx) = arm_setup();
+    // socket(AF_INET, SOCK_DGRAM, 0)
+    let fd = svc(&k, &mut cx, &mut v, &mut mem, 281, &[2, 2, 0]);
+    assert!(fd >= 0, "socket: {fd}");
+    let mut req = [0u8; 132];
+    req[4..6].copy_from_slice(&2u16.to_le_bytes()); // AF_INET
+    req[8..12].copy_from_slice(&[239, 1, 2, 3]);
+    mem.write(DATA, &req).unwrap();
+    let join = |k: &Kernel, cx: &mut ServiceCtx, v: &mut Arm32, mem: &mut GuestMemory, len| {
+        // setsockopt(fd, IPPROTO_IP, MCAST_JOIN_GROUP, &req, len)
+        svc(k, cx, v, mem, 294, &[fd as u64, 0, 42, DATA, len])
+    };
+    assert_eq!(join(&k, &mut cx, &mut v, &mut mem, 131), e(Errno::EINVAL));
+    assert_eq!(join(&k, &mut cx, &mut v, &mut mem, 132), 0);
+    assert_eq!(
+        join(&k, &mut cx, &mut v, &mut mem, 132),
+        e(Errno::EADDRINUSE),
+        "joined 239.1.2.3 the first time"
+    );
+}
+
 #[test]
 fn clone_sets_the_childs_tpidruro() {
     let (k, mut mem, mut v, mut cx) = arm_setup();

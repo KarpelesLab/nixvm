@@ -1421,6 +1421,26 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> R {
         let b = [sx(a[0]), sx(a[1]), sx(a[2]), a[3], a[4], 0];
+        // `compat_group_req`/`compat_group_source_req` (`MCAST_JOIN_GROUP`,
+        // `MCAST_BLOCK_SOURCE`, `MCAST_UNBLOCK_SOURCE`, `MCAST_LEAVE_GROUP`,
+        // `MCAST_JOIN_SOURCE_GROUP`, `MCAST_LEAVE_SOURCE_GROUP`): packed, the
+        // `sockaddr_storage`s straight after the 32-bit interface, where the
+        // 64-bit structure aligns them to 8.
+        if matches!(a[1], 0 | 41) && (42..=47).contains(&a[2]) {
+            let groups = if matches!(a[2], 42 | 45) { 1 } else { 2 };
+            let size32 = 4 + 128 * groups;
+            if a[4] < size32 {
+                return Ok(err(Errno::EINVAL));
+            }
+            let raw = mem.read_vec(a[3], size32 as usize).map_err(efault)?;
+            let mut wide = vec![0u8; 8 + 128 * groups as usize];
+            wide[..4].copy_from_slice(&raw[..4]);
+            wide[8..].copy_from_slice(&raw[4..]);
+            let mut sc = Scratch::new(vcpu.sp());
+            let p = self.scratch_with(cx, &mut sc, &wide, mem)?;
+            let n = wide.len() as u64;
+            return Ok(self.native(cx, 54, [b[0], b[1], b[2], p, n, 0], true, vcpu, mem));
+        }
         let layout = match (a[1], a[2]) {
             (SOL_SOCKET, 20 | 21) => &l::TIMESPEC,
             // SO_ATTACH_FILTER, SO_ATTACH_REUSEPORT_CBPF: a `sock_fprog`.
