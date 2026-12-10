@@ -73,7 +73,6 @@ use super::{Attrs, DirEntry, MountFs, NodeKind, SetTime};
 use crate::limits::Quota;
 
 mod host;
-use host::Timespec;
 
 /// `openat(2)`-family flag and errno values `std` doesn't expose. Declared
 /// by hand (rather than depending on the `libc` crate, which is not a
@@ -87,8 +86,16 @@ mod sys {
     pub const O_CREAT: c_int = 0o100;
     pub const O_TRUNC: c_int = 0o1000;
     pub const O_NONBLOCK: c_int = 0o4000;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
     pub const O_DIRECTORY: c_int = 0o200_000;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
     pub const O_NOFOLLOW: c_int = 0o400_000;
+    /// arm and arm64 number these two their own way
+    /// (`arch/arm64/include/uapi/asm/fcntl.h`).
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    pub const O_DIRECTORY: c_int = 0o40_000;
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    pub const O_NOFOLLOW: c_int = 0o100_000;
     pub const O_CLOEXEC: c_int = 0o2_000_000;
     /// Linux-only: an fd that identifies a location in the filesystem tree
     /// without opening the underlying file for I/O — usable with `fstat`
@@ -99,14 +106,6 @@ mod sys {
     pub const AT_REMOVEDIR: c_int = 0x200;
     pub const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
     pub const ELOOP: i32 = 40;
-    pub const ENXIO: i32 = 6;
-    /// `lseek` whences (`<unistd.h>`): the next data, the next hole.
-    pub const SEEK_DATA: c_int = 3;
-    pub const SEEK_HOLE: c_int = 4;
-    /// `utimensat` `tv_nsec` sentinels (Linux `<bits/stat.h>`): use the current
-    /// time / leave this field unchanged.
-    pub const UTIME_NOW: i64 = 0x3fff_ffff;
-    pub const UTIME_OMIT: i64 = 0x3fff_fffe;
 
     use std::ffi::c_int;
 }
@@ -128,14 +127,6 @@ mod sys {
     pub const AT_REMOVEDIR: c_int = 0x0080;
     pub const AT_SYMLINK_NOFOLLOW: c_int = 0x0020;
     pub const ELOOP: i32 = 62;
-    pub const ENXIO: i32 = 6;
-    /// `lseek` whences (`<sys/unistd.h>`): the next data, the next hole —
-    /// the other way round from Linux's.
-    pub const SEEK_DATA: c_int = 4;
-    pub const SEEK_HOLE: c_int = 3;
-    /// `utimensat` `tv_nsec` sentinels (macOS `<sys/stat.h>`).
-    pub const UTIME_NOW: i64 = -1;
-    pub const UTIME_OMIT: i64 = -2;
 
     use std::ffi::c_int;
 }
@@ -220,31 +211,12 @@ fn normalize_errno(err: io::Error) -> io::Error {
     err
 }
 
-/// Translate one [`SetTime`] into a host `timespec` for `utimensat`.
-fn to_timespec(t: SetTime) -> Timespec {
-    match t {
-        SetTime::Omit => Timespec {
-            tv_sec: 0,
-            tv_nsec: sys::UTIME_OMIT,
-        },
-        SetTime::Now => Timespec {
-            tv_sec: 0,
-            tv_nsec: sys::UTIME_NOW,
-        },
-        SetTime::Set { sec, nsec } => Timespec {
-            tv_sec: sec,
-            tv_nsec: nsec,
-        },
-    }
-}
-
 /// `utimensat(parent, name, [atime, mtime], AT_SYMLINK_NOFOLLOW)` — set both
 /// timestamps on the node named by `(dirfd, name)` without following a final
 /// symlink (the confined walk has already done any following the guest asked
 /// for).
 fn raw_utimensat(dirfd: RawFd, name: &CStr, atime: SetTime, mtime: SetTime) -> io::Result<()> {
-    let times = [to_timespec(atime), to_timespec(mtime)];
-    host::utimensat(dirfd, name, &times, sys::AT_SYMLINK_NOFOLLOW).map_err(normalize_errno)
+    host::set_times_nofollow(dirfd, name, atime, mtime).map_err(normalize_errno)
 }
 
 fn raw_fchmodat(dirfd: RawFd, name: &CStr, mode: u32) -> io::Result<()> {
@@ -913,10 +885,9 @@ impl MountFs for Passthrough {
             0,
         )
         .map_err(normalize_errno)?;
-        let whence = if hole { sys::SEEK_HOLE } else { sys::SEEK_DATA };
-        match host::lseek(fd.as_raw_fd(), off, whence) {
-            Ok(pos) => Ok(pos),
-            Err(e) if e.raw_os_error() == Some(sys::ENXIO) => Err(io::Error::from_raw_os_error(6)),
+        match host::seek_data(fd.as_raw_fd(), off, hole) {
+            Ok(Some(pos)) => Ok(pos),
+            Ok(None) => Err(io::Error::from_raw_os_error(6)), // ENXIO
             // A host filesystem that doesn't say: everything is data.
             Err(_) => Ok(if hole { size } else { off }),
         }
@@ -1231,15 +1202,17 @@ fn data_in(f: &fs::File, size: u64, start: u64, end: u64) -> u64 {
     let mut counted = start;
     let mut at = start;
     while at < limit {
-        let data = match host::lseek(fd, at, sys::SEEK_DATA) {
-            Ok(data) => data,
-            Err(e) if e.raw_os_error() == Some(sys::ENXIO) => break,
+        let data = match host::seek_data(fd, at, false) {
+            Ok(Some(data)) => data,
+            Ok(None) => break,
             Err(_) => return total + limit.saturating_sub(counted),
         };
         if data >= limit {
             break;
         }
-        let hole = host::lseek(fd, data, sys::SEEK_HOLE)
+        let hole = host::seek_data(fd, data, true)
+            .ok()
+            .flatten()
             .unwrap_or(size)
             .max(data + 1);
         let (from, to) = (down(data, BLOCK).max(counted), up(hole, BLOCK).min(limit));
@@ -1290,15 +1263,14 @@ pub struct HostSpace {
 pub fn host_space(path: &Path) -> Option<HostSpace> {
     let cpath = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
     let host::VfsStat {
-        frsize,
-        blocks,
-        bavail,
+        total,
+        avail,
         files,
         favail,
     } = host::statvfs(&cpath).ok()?;
     Some(HostSpace {
-        total: blocks.saturating_mul(frsize),
-        avail: bavail.saturating_mul(frsize),
+        total,
+        avail,
         files,
         favail,
     })

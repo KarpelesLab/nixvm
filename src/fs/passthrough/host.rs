@@ -2,21 +2,9 @@
 //! `*at(2)` family, directory listing by fd, `lseek` (for finding holes), and
 //! `statvfs`.
 //!
-//! `std` exposes none of these. Most go through [`oscall`], the same code on
-//! every host: raw system calls on a Linux-ABI host (glibc, musl, or the
-//! libc-free fullrust target), libSystem on macOS. A few have no `oscall`
-//! equivalent and stay per-host (module `imp`): raw system calls
-//! ([`crate::linux_raw`]) under `cfg(nixvm_linux)`, the libc functions
-//! (declared by hand, as the crate has no `libc` dependency) on macOS:
-//!
-//! - `openat`, which takes the open flags as they are: `oscall`'s
-//!   `OpenOptions` has no `O_NONBLOCK` (a FIFO must not block a lookup) nor
-//!   macOS's `O_SYMLINK`, and reports a link opened `O_DIRECTORY |
-//!   O_NOFOLLOW` as `ELOOP` where Linux, which guests expect, says `ENOTDIR`;
-//! - `lseek`, for `SEEK_DATA`/`SEEK_HOLE`;
-//! - `mknodat`, for any file type (`oscall` makes FIFOs only);
-//! - `utimensat`, which needs `AT_SYMLINK_NOFOLLOW` and `UTIME_NOW`;
-//! - `statvfs`, for the inode counts `oscall`'s `Space` leaves out.
+//! `std` exposes none of these. They all go through [`oscall`], the same code
+//! on every host: raw system calls on a Linux-ABI host (glibc, musl, or the
+//! libc-free fullrust target), libSystem on macOS.
 //!
 //! Each returns the host's own errno on failure (not yet normalized to Linux's —
 //! callers compare some against the host's `sys::ELOOP` first).
@@ -28,16 +16,15 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use oscall::fs::{self as ofs, unix as ounix};
 use oscall::{AsHandle, BorrowedHandle};
 
+use super::super::SetTime;
 use super::sys;
 
-pub use imp::*;
-
-/// What `statvfs` reports, in the units [`super::host_space`] needs.
+/// What `statvfs` reports, in the units [`super::host_space`] needs: bytes
+/// and inodes.
 #[derive(Debug, Clone, Copy)]
 pub struct VfsStat {
-    pub frsize: u64,
-    pub blocks: u64,
-    pub bavail: u64,
+    pub total: u64,
+    pub avail: u64,
     pub files: u64,
     pub favail: u64,
 }
@@ -136,151 +123,174 @@ pub fn read_dir(fd: OwnedFd) -> io::Result<(DirHandle, Vec<Vec<u8>>)> {
     Ok((DirHandle(dir), names))
 }
 
-#[cfg(nixvm_linux)]
-mod imp {
-    use super::{CStr, OwnedFd, RawFd, VfsStat, c_int, io};
-    use crate::linux_raw as raw;
-
-    pub use raw::Timespec;
-
-    pub fn openat(dirfd: RawFd, path: &CStr, flags: c_int, mode: u32) -> io::Result<OwnedFd> {
-        raw::openat(dirfd, path, flags, mode)
-    }
-    pub fn lseek(fd: RawFd, offset: u64, whence: c_int) -> io::Result<u64> {
-        raw::lseek(fd, offset, whence)
-    }
-    pub fn mknodat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
-        raw::mknodat(dirfd, path, mode, 0)
-    }
-    pub fn utimensat(
-        dirfd: RawFd,
-        path: &CStr,
-        times: &[Timespec; 2],
-        flags: c_int,
-    ) -> io::Result<()> {
-        raw::utimensat(dirfd, path, times, flags)
-    }
-
-    /// `statvfs(3)` as glibc and musl compute it from `statfs(2)`.
-    pub fn statvfs(path: &CStr) -> io::Result<VfsStat> {
-        let s = raw::statfs(path)?;
-        Ok(VfsStat {
-            frsize: if s.frsize == 0 { s.bsize } else { s.frsize },
-            blocks: s.blocks,
-            bavail: s.bavail,
-            files: s.files,
-            favail: s.ffree,
-        })
-    }
+/// `openat(2)` with `flags` as the host's `open` takes them, the access mode
+/// included: `O_NONBLOCK` (so a FIFO doesn't block a lookup), Linux's `O_PATH`,
+/// macOS's `O_SYMLINK`. A symlink opened `O_DIRECTORY | O_NOFOLLOW` fails with
+/// what the host says (`ENOTDIR` on Linux, which guests expect; `ELOOP` on
+/// macOS), not `oscall`'s portable `ELOOP`. Always close-on-exec.
+pub fn openat(dirfd: RawFd, path: &CStr, flags: c_int, mode: u32) -> io::Result<OwnedFd> {
+    // `O_ACCMODE`, `O_WRONLY` and `O_RDWR` are the same on Linux and macOS.
+    let access = flags & 0o3;
+    let opts = ofs::OpenOptions::new()
+        .read(access != 0o1)
+        .write(access != 0o0)
+        .mode(mode);
+    let opts = ounix::OpenOptionsExt::custom_flags(opts, flags);
+    Ok(ofs::open_at(at(dirfd), path, &opts)?.into())
 }
 
-#[cfg(not(nixvm_linux))]
-mod imp {
-    use super::{CStr, OwnedFd, RawFd, VfsStat, c_int, io};
-    use std::os::fd::FromRawFd;
+/// `lseek(2)` with `SEEK_HOLE` (`hole`) or `SEEK_DATA`: the offset of the next
+/// hole or data at or after `offset`, `None` where the host says `ENXIO` (none
+/// before the end, or `offset` at or past it). An `offset` beyond `i64::MAX`
+/// is past any end, as Linux's own filesystems take it.
+pub fn seek_data(fd: RawFd, offset: u64, hole: bool) -> io::Result<Option<u64>> {
+    if offset > i64::MAX as u64 {
+        return Ok(None);
+    }
+    let found = if hole {
+        oscall::io::unix::seek_hole(at(fd), offset)
+    } else {
+        oscall::io::unix::seek_data(at(fd), offset)
+    };
+    Ok(found?)
+}
 
-    /// The kernel `struct timespec` (64-bit `tv_sec`/`tv_nsec`) passed to
-    /// `utimensat`. Same layout on Linux and macOS for 64-bit targets.
-    #[repr(C)]
-    #[derive(Debug, Clone, Copy)]
-    pub struct Timespec {
-        pub tv_sec: i64,
-        pub tv_nsec: i64,
-    }
+/// `mknodat(2)`: a node of the type in `mode`'s `S_IFMT` bits (no device).
+pub fn mknodat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
+    Ok(ounix::mknod_at(at(dirfd), path, mode, 0)?)
+}
 
-    /// The libc functions, by their C names. Argument types mirror each
-    /// function's POSIX prototype; `mode` is always passed (even where the
-    /// callee ignores it, e.g. `openat` without `O_CREAT`) since C's variadic
-    /// argument-promotion rules mean a real caller would pass a promoted
-    /// (register-width) value there too.
-    mod c {
-        use super::Timespec;
-        use std::ffi::{c_char, c_int, c_void};
-        unsafe extern "C" {
-            pub fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: u32) -> c_int;
-            pub fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
-            pub fn statvfs(path: *const c_char, buf: *mut c_void) -> c_int;
-            pub fn utimensat(
-                dirfd: c_int,
-                path: *const c_char,
-                times: *const Timespec,
-                flags: c_int,
-            ) -> c_int;
-            pub fn mknodat(dirfd: c_int, path: *const c_char, mode: u32, dev: u64) -> c_int;
-        }
-    }
-
-    fn check(r: c_int) -> io::Result<()> {
-        if r < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    // SAFETY (every call below): each `&CStr` is NUL-terminated and borrowed
-    // for the call; each buffer is valid for the length passed with it.
-
-    pub fn openat(dirfd: RawFd, path: &CStr, flags: c_int, mode: u32) -> io::Result<OwnedFd> {
-        let fd = unsafe { c::openat(dirfd, path.as_ptr(), flags, mode) };
-        if fd < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            // SAFETY: a fresh descriptor owned by no one else.
-            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-        }
-    }
-    pub fn lseek(fd: RawFd, offset: u64, whence: c_int) -> io::Result<u64> {
-        let off = i64::try_from(offset).map_err(|_| io::Error::from_raw_os_error(22))?;
-        let r = unsafe { c::lseek(fd, off, whence) };
-        if r < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(r as u64)
-        }
-    }
-    pub fn mknodat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
-        check(unsafe { c::mknodat(dirfd, path.as_ptr(), mode, 0) })
-    }
-    pub fn utimensat(
-        dirfd: RawFd,
-        path: &CStr,
-        times: &[Timespec; 2],
-        flags: c_int,
-    ) -> io::Result<()> {
-        check(unsafe { c::utimensat(dirfd, path.as_ptr(), times.as_ptr(), flags) })
-    }
-
-    pub fn statvfs(path: &CStr) -> io::Result<VfsStat> {
-        // `struct statvfs`, whose start is all we read: f_bsize, f_frsize, then
-        // f_blocks, f_bfree, f_bavail, f_files, f_ffree, f_favail. Those last six
-        // are 64-bit on Linux and 32-bit on macOS. Oversized for either's whole
-        // struct.
-        let mut buf = [0u64; 64];
-        // SAFETY: `path` is NUL-terminated, and `buf` is larger than `struct
-        // statvfs` on every target here; the callee only writes within it.
-        check(unsafe { c::statvfs(path.as_ptr(), buf.as_mut_ptr().cast()) })?;
-        let frsize = buf[1];
-        #[cfg(not(target_os = "macos"))]
-        let (blocks, bavail, files, favail) = (buf[2], buf[4], buf[5], buf[7]);
-        #[cfg(target_os = "macos")]
-        let (blocks, bavail, files, favail) = {
-            let field = |i: usize| {
-                let word = buf[2 + i / 2];
-                if i.is_multiple_of(2) {
-                    word & 0xffff_ffff
+/// `utimensat(2)` with `AT_SYMLINK_NOFOLLOW`: set (or leave, or make "now")
+/// the access and modification times of `path` itself.
+pub fn set_times_nofollow(
+    dirfd: RawFd,
+    path: &CStr,
+    atime: SetTime,
+    mtime: SetTime,
+) -> io::Result<()> {
+    use ounix::FileTimesExt;
+    let mut times = ofs::FileTimes::new();
+    for (t, modified) in [(atime, false), (mtime, true)] {
+        times = match (t, modified) {
+            (SetTime::Omit, _) => times,
+            (SetTime::Now, false) => times.accessed_now(),
+            (SetTime::Now, true) => times.modified_now(),
+            (SetTime::Set { sec, nsec }, _) => {
+                // A `tv_nsec` out of range is `EINVAL`, as the kernel says.
+                let nanos = u32::try_from(nsec)
+                    .ok()
+                    .filter(|&n| n < 1_000_000_000)
+                    .ok_or_else(|| io::Error::from_raw_os_error(22))?;
+                let ts = oscall::time::Timestamp { secs: sec, nanos };
+                if modified {
+                    times.modified(ts)
                 } else {
-                    word >> 32
+                    times.accessed(ts)
                 }
-            };
-            (field(0), field(2), field(3), field(5))
+            }
         };
-        Ok(VfsStat {
-            frsize,
-            blocks,
-            bavail,
-            files,
-            favail,
-        })
+    }
+    Ok(ounix::set_symlink_times_at(at(dirfd), path, times)?)
+}
+
+/// `statvfs(3)`: the filesystem's room and inode counts.
+pub fn statvfs(path: &CStr) -> io::Result<VfsStat> {
+    use ounix::SpaceExt;
+    let s = ofs::space(path)?;
+    Ok(VfsStat {
+        total: s.total(),
+        avail: s.available(),
+        files: s.files(),
+        favail: s.files_free(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("nixvm-host-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn errors_are_the_hosts_errno() {
+        let d = scratch("errno");
+        let dir = std::fs::File::open(&d).unwrap();
+        let e = openat(dir.as_raw_fd(), c"missing", sys::O_RDONLY, 0).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(2)); // ENOENT
+        let e = mknodat(dir.as_raw_fd(), c"missing/x", 0o010_644).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(2));
+        // A `tv_nsec` out of range is the kernel's EINVAL.
+        std::fs::write(d.join("f"), b"").unwrap();
+        let bad = SetTime::Set { sec: 0, nsec: -5 };
+        let e = set_times_nofollow(dir.as_raw_fd(), c"f", bad, SetTime::Omit).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(22));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn at_calls() {
+        let d = scratch("at");
+        let dir = std::fs::File::open(&d).unwrap();
+        let fd = dir.as_raw_fd();
+        drop(openat(fd, c"f", sys::O_WRONLY | sys::O_CREAT, 0o644).unwrap());
+        std::fs::write(d.join("f"), b"hello").unwrap();
+        let f = std::fs::File::open(d.join("f")).unwrap();
+        assert_eq!(seek_data(f.as_raw_fd(), 0, false).unwrap(), Some(0));
+        assert_eq!(seek_data(f.as_raw_fd(), 0, true).unwrap(), Some(5));
+        assert_eq!(seek_data(f.as_raw_fd(), 5, false).unwrap(), None); // ENXIO
+        assert_eq!(seek_data(f.as_raw_fd(), u64::MAX, false).unwrap(), None);
+
+        mknodat(fd, c"fifo", 0o010_000 | 0o644).unwrap(); // S_IFIFO
+        let meta = std::fs::symlink_metadata(d.join("fifo")).unwrap();
+        assert!(meta.file_type().is_fifo());
+        // O_NONBLOCK: a FIFO with no writer opens at once for reading.
+        openat(fd, c"fifo", sys::O_RDONLY | sys::O_NONBLOCK, 0).unwrap();
+
+        let t = SetTime::Set {
+            sec: 1_000_000,
+            nsec: 0,
+        };
+        set_times_nofollow(fd, c"f", t, t).unwrap();
+        assert_eq!(std::fs::metadata(d.join("f")).unwrap().mtime(), 1_000_000);
+        set_times_nofollow(fd, c"f", SetTime::Omit, SetTime::Now).unwrap();
+        let m = std::fs::metadata(d.join("f")).unwrap();
+        assert_eq!(m.atime(), 1_000_000);
+        assert!(m.mtime() > 1_000_000);
+
+        let s = statvfs(&std::ffi::CString::new(d.to_str().unwrap()).unwrap()).unwrap();
+        assert!(s.total > 0 && s.avail <= s.total);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The host's own answer for a symlink opened `O_DIRECTORY | O_NOFOLLOW`:
+    /// Linux's `ENOTDIR`, which guests expect, not `oscall`'s portable `ELOOP`.
+    #[test]
+    fn a_symlink_opened_as_a_directory_without_following() {
+        let d = scratch("link");
+        std::fs::create_dir(d.join("sub")).unwrap();
+        std::os::unix::fs::symlink("sub", d.join("l")).unwrap();
+        let dir = std::fs::File::open(&d).unwrap();
+        let flags = sys::O_DIRECTORY | sys::O_NOFOLLOW | sys::O_RDONLY;
+        let e = openat(dir.as_raw_fd(), c"l", flags, 0).unwrap_err();
+        let want = if cfg!(target_os = "macos") { 62 } else { 20 };
+        assert_eq!(e.raw_os_error(), Some(want));
+        // The link itself, without following.
+        #[cfg(not(target_os = "macos"))]
+        let itself = sys::O_PATH | sys::O_NOFOLLOW;
+        #[cfg(target_os = "macos")]
+        let itself = sys::O_SYMLINK;
+        openat(dir.as_raw_fd(), c"l", itself, 0).unwrap();
+        // The times of the link, not its target.
+        let t = SetTime::Set { sec: 77, nsec: 0 };
+        set_times_nofollow(dir.as_raw_fd(), c"l", t, t).unwrap();
+        assert_eq!(std::fs::symlink_metadata(d.join("l")).unwrap().mtime(), 77);
+        assert_ne!(std::fs::metadata(d.join("sub")).unwrap().mtime(), 77);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
