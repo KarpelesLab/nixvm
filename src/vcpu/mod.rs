@@ -506,8 +506,10 @@ pub trait Vcpu: Send {
     ///   bit 5, mode `usr`) — what a signal frame's `arm_cpsr` holds;
     ///   setting it may change Thumb state.
     /// * [`Vcpu::syscall_nr`] is `r7` (EABI), [`Vcpu::syscall_args`] are
-    ///   `r0`–`r5`, [`Vcpu::set_syscall_ret`] writes `r0` and steps past the
-    ///   `svc` (2 bytes in Thumb state, 4 in ARM state).
+    ///   `r0`–`r5` (a call whose 64-bit arguments are aligned into register
+    ///   pairs, and so takes a seventh word, reads `r6` with
+    ///   [`Vcpu::reg`]), [`Vcpu::set_syscall_ret`] writes `r0` and steps past
+    ///   the `svc` (2 bytes in Thumb state, 4 in ARM state).
     /// * [`Vcpu::set_tls`] writes `TPIDRURO` (`set_tls`, `__ARM_NR_set_tls`).
     /// * [`Vcpu::simd_state`] is the VFP state as Linux's `vfp_sigframe`
     ///   payload holds it: `d0`–`d31` (32 × 8 bytes) then `FPSCR` (u32).
