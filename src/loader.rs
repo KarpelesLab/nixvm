@@ -1763,7 +1763,7 @@ mod tests {
         assert_eq!(img.entry, 0x1_0000 + 52 + 32 + 1, "the Thumb bit is kept");
         assert_eq!(img.stack_top, ARM_STACK_TOP);
         assert_eq!(ARM_STACK_TOP, 0xffff_0000);
-        assert!(img.stack_pointer < ARM_STACK_TOP && img.stack_pointer % 16 == 0);
+        assert!(img.stack_pointer < ARM_STACK_TOP && img.stack_pointer.is_multiple_of(16));
         // 4-byte words: argc, argv, envp, auxv.
         let sp = img.stack_pointer;
         assert_eq!(mem.read_u32(sp).unwrap(), 2);

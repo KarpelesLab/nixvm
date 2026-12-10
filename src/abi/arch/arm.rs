@@ -1242,7 +1242,7 @@ mod tests {
         assert_eq!(RT_SIGFRAME_SIZE, 880);
         assert_eq!(VFP_OFF_FPREGS + 32 * 8, VFP_OFF_FPSCR);
         assert_eq!(VFP_OFF_FPINST2 + 4 + 4, VFP_STORAGE_SIZE); // aligned(8)
-        assert!(AUX_END_MAGIC + 8 <= UCONTEXT_SIZE);
+        const { assert!(AUX_END_MAGIC + 8 <= UCONTEXT_SIZE) };
         assert_eq!(VFP_FPSCR_STAT_MASK & VFP_FPSCR_CTRL_MASK, 0);
     }
 
