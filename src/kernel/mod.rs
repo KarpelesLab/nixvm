@@ -6916,6 +6916,10 @@ impl Kernel {
         if crate::loader::check(&elf, self.arch).is_err() {
             return Some(err(Errno::ENOEXEC));
         }
+        // A 32-bit ARM program loads, but no CPU here runs AArch32 yet.
+        if crate::loader::is_arm32(&elf) {
+            return Some(err(Errno::ENOEXEC));
+        }
         let interp_elf = match interp_path(&elf) {
             Some(interp) => {
                 // The dynamic linker is named by the program, so it's found from

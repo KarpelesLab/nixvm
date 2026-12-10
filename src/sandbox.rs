@@ -1096,6 +1096,11 @@ impl Sandbox {
     /// x86-64 binary can't run as an aarch64 guest). An unrecognised header
     /// keeps the configured arch (the loader reports the real problem).
     fn guest_arch(&self, elf: &[u8], what: &str) -> Result<Arch, Error> {
+        if crate::loader::is_arm32(elf) {
+            return Err(Error::Config(format!(
+                "{what} is a 32-bit ARM program: support for running those is still being built"
+            )));
+        }
         match Arch::from_elf(elf) {
             Some(a) if a != self.config.arch && self.config.arch_explicit => {
                 Err(Error::Config(format!(
