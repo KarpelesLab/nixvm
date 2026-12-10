@@ -16,6 +16,8 @@
 //! The guest never sees the snapshot file: it gets a [`TmpFs`] filled from
 //! it.
 
+use std::fmt;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,7 +43,8 @@ const PACKAGES: &[&str] = &[
 #[derive(Debug, PartialEq, Eq)]
 enum Body {
     Dir,
-    File(Vec<u8>),
+    /// The contents: where they are in [`RootImage::data`].
+    File(Range<usize>),
     Symlink(String),
 }
 
@@ -57,10 +60,22 @@ struct Entry {
 }
 
 /// An initialized root, in memory.
-#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RootImage {
     key: String,
     entries: Vec<Entry>,
+    /// The regular files' contents. A decoded snapshot keeps the bytes it
+    /// was decoded from (the files' contents are most of them: ~10 MB of
+    /// ~11) rather than copying each file out of them.
+    data: Vec<u8>,
+}
+
+impl fmt::Debug for RootImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RootImage")
+            .field("key", &self.key)
+            .field("entries", &self.entries.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl RootImage {
@@ -73,7 +88,8 @@ impl RootImage {
                 Body::Dir if p.is_empty() => Ok(()),
                 Body::Dir => fs.mkdir(p, e.mode),
                 Body::Symlink(t) => fs.symlink(t, p),
-                Body::File(data) => fs.create(p, e.mode).and_then(|()| {
+                Body::File(r) => fs.create(p, e.mode).and_then(|()| {
+                    let data = &self.data[r.clone()];
                     let mut off = 0;
                     while off < data.len() {
                         off += fs.write_at(p, off as u64, &data[off..])?;
@@ -92,6 +108,7 @@ impl RootImage {
     /// The root `fs` holds (its directories, regular files and symlinks).
     fn snapshot(fs: &mut dyn MountFs, key: String) -> std::io::Result<Self> {
         let mut entries = Vec::new();
+        let mut data = Vec::new();
         let mut todo = vec![String::new()];
         while let Some(path) = todo.pop() {
             let Some(a) = fs.stat(&path) else { continue };
@@ -117,7 +134,11 @@ impl RootImage {
                     Body::Dir
                 }
                 NodeKind::Symlink => Body::Symlink(fs.readlink(&path)?),
-                NodeKind::File => Body::File(read_file(fs, &path, a.size)?),
+                NodeKind::File => {
+                    let start = data.len();
+                    data.extend_from_slice(&read_file(fs, &path, a.size)?);
+                    Body::File(start..data.len())
+                }
                 _ => continue,
             };
             entries.push(Entry {
@@ -128,7 +149,7 @@ impl RootImage {
                 body,
             });
         }
-        Ok(Self { key, entries })
+        Ok(Self { key, entries, data })
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -138,7 +159,7 @@ impl RootImage {
         for e in &self.entries {
             let (kind, body): (u8, &[u8]) = match &e.body {
                 Body::Dir => (0, &[]),
-                Body::File(d) => (1, d),
+                Body::File(r) => (1, &self.data[r.clone()]),
                 Body::Symlink(t) => (2, t.as_bytes()),
             };
             out.push(kind);
@@ -152,7 +173,7 @@ impl RootImage {
     }
 
     /// The snapshot in `bytes`, if it's one, intact, of root `key`.
-    fn decode(bytes: &[u8], key: &str) -> Option<Self> {
+    fn decode(bytes: Vec<u8>, key: &str) -> Option<Self> {
         let mut r = Reader(bytes.strip_prefix(MAGIC)?);
         if r.bytes()? != key.as_bytes() {
             return None;
@@ -169,7 +190,11 @@ impl RootImage {
             let body = r.bytes()?;
             let body = match kind {
                 0 => Body::Dir,
-                1 => Body::File(body.to_vec()),
+                1 => {
+                    // What is left of `bytes` follows `body`.
+                    let end = bytes.len() - r.0.len();
+                    Body::File(end - body.len()..end)
+                }
                 2 => Body::Symlink(String::from_utf8(body.to_vec()).ok()?),
                 _ => return None,
             };
@@ -181,9 +206,13 @@ impl RootImage {
                 body,
             });
         }
-        r.0.is_empty().then(|| Self {
+        if !r.0.is_empty() {
+            return None;
+        }
+        Some(Self {
             key: key.into(),
             entries,
+            data: bytes,
         })
     }
 }
@@ -335,7 +364,7 @@ pub(crate) fn get(az: &Azusa) -> std::io::Result<Arc<RootImage>> {
     }
     let cached = std::fs::read(&file)
         .ok()
-        .and_then(|b| RootImage::decode(&b, &key));
+        .and_then(|b| RootImage::decode(b, &key));
     let img = if let Some(img) = cached {
         img
     } else {
@@ -385,10 +414,11 @@ mod tests {
         fs.set_mode("tmp", 0o1777).unwrap();
         let img = RootImage::snapshot(&mut fs, "k".into()).unwrap();
         let bytes = img.encode();
-        assert!(RootImage::decode(&bytes, "other").is_none());
-        assert!(RootImage::decode(&bytes[..bytes.len() - 1], "k").is_none());
-        let back = RootImage::decode(&bytes, "k").unwrap();
-        assert_eq!(back, img);
+        assert!(RootImage::decode(bytes.clone(), "other").is_none());
+        assert!(RootImage::decode(bytes[..bytes.len() - 1].to_vec(), "k").is_none());
+        let back = RootImage::decode(bytes.clone(), "k").unwrap();
+        assert_eq!(back.encode(), bytes);
+        assert_eq!(back.entries.len(), img.entries.len());
 
         let mut fs = back.to_tmpfs();
         assert!(
@@ -413,9 +443,10 @@ mod tests {
                 mode: 0o644,
                 uid: 0,
                 gid: 0,
-                body: Body::File(vec![]),
+                body: Body::File(0..0),
             }],
+            data: Vec::new(),
         };
-        assert!(RootImage::decode(&img.encode(), "k").is_none());
+        assert!(RootImage::decode(img.encode(), "k").is_none());
     }
 }
