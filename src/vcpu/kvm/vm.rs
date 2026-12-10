@@ -72,6 +72,12 @@ pub struct Vm {
     /// The host address of the pool registered as the memslot (0: none yet),
     /// so the check before every run takes no lock.
     slot_host: AtomicUsize,
+    /// The pool's device windows ([`crate::vcpu::phys::DeviceWindow`]) this VM
+    /// has memory slots for, with their slot numbers (1 on; 0 is the pool's).
+    dev_slots: Mutex<Vec<(u32, std::sync::Arc<crate::vcpu::phys::DeviceWindow>)>>,
+    /// The pool's [`PhysMem::device_gen`] the slots were last brought up to
+    /// date with, so the check before every run takes no lock.
+    dev_seen: std::sync::atomic::AtomicU64,
     next_vcpu_id: AtomicU32,
     /// Vcpus whose task has gone, ready for the next one. KVM can't destroy a
     /// vcpu or reuse its id while the VM lives, so without this a VM could only
@@ -195,6 +201,8 @@ impl Vm {
             cpuid,
             pool: Mutex::new(None),
             slot_host: AtomicUsize::new(0),
+            dev_slots: Mutex::new(Vec::new()),
+            dev_seen: std::sync::atomic::AtomicU64::new(0),
             next_vcpu_id: AtomicU32::new(0),
             idle_vcpus: Mutex::new(Vec::new()),
             gdt_slots: Mutex::new(vec![0; crate::vcpu::ctrl::GDT_POOL_SLOTS.div_ceil(64)]),
@@ -204,9 +212,21 @@ impl Vm {
 
     /// Issue `KVM_SET_USER_MEMORY_REGION` for `slot`.
     fn set_slot(&self, slot: u32, gpa: u64, size: u64, host: *mut u8) -> Result<(), VcpuError> {
+        self.set_slot_flags(slot, 0, gpa, size, host)
+    }
+
+    /// [`Self::set_slot`] with the slot's flags (`KVM_MEM_READONLY`).
+    fn set_slot_flags(
+        &self,
+        slot: u32,
+        flags: u32,
+        gpa: u64,
+        size: u64,
+        host: *mut u8,
+    ) -> Result<(), VcpuError> {
         let region = sys::kvm_userspace_memory_region {
             slot,
-            flags: 0,
+            flags,
             guest_phys_addr: gpa,
             memory_size: size,
             userspace_addr: host as u64,
@@ -236,19 +256,55 @@ impl Vm {
     /// independent `GuestMemory::new` pools; a serial run makes re-pointing safe.
     pub fn ensure_memslot(&self, mem: &GuestMemory) -> Result<(), VcpuError> {
         let want = mem.phys_ptr();
-        if self.slot_host.load(Ordering::Acquire) == want as usize {
-            return Ok(());
-        }
-        let mut pool = self.pool.lock().unwrap();
-        if pool.as_ref().map(|p| p.as_ptr()) != Some(want) {
-            if pool.is_some() {
-                self.slot_host.store(0, Ordering::Release);
-                self.set_slot(0, 0, 0, std::ptr::null_mut())?; // delete the stale slot
+        if self.slot_host.load(Ordering::Acquire) != want as usize {
+            let mut pool = self.pool.lock().unwrap();
+            if pool.as_ref().map(|p| p.as_ptr()) != Some(want) {
+                if pool.is_some() {
+                    self.slot_host.store(0, Ordering::Release);
+                    self.set_slot(0, 0, 0, std::ptr::null_mut())?; // delete the stale slot
+                }
+                self.set_slot(0, 0, mem.phys_len(), want)?;
+                *pool = Some(mem.phys_arc());
             }
-            self.set_slot(0, 0, mem.phys_len(), want)?;
-            *pool = Some(mem.phys_arc());
+            self.slot_host.store(want as usize, Ordering::Release);
         }
-        self.slot_host.store(want as usize, Ordering::Release);
+        if mem.device_gen() != self.dev_seen.load(Ordering::Acquire) {
+            self.sync_device_slots(&mem.phys_arc())?;
+        }
+        Ok(())
+    }
+
+    /// Give the pool's device windows memory slots of their own, and take
+    /// away those of the windows given up — before their host memory goes,
+    /// which dropping them here does (see [`PhysMem::take_retired`]).
+    fn sync_device_slots(&self, phys: &PhysMem) -> Result<(), VcpuError> {
+        const KVM_MEM_READONLY: u32 = 1 << 1;
+        let mut slots = self.dev_slots.lock().unwrap();
+        let generation = phys.device_gen();
+        let live = phys.device_windows();
+        let retired = phys.take_retired();
+        let mut kept = Vec::with_capacity(slots.len());
+        for (slot, w) in slots.drain(..) {
+            if live.iter().any(|l| std::sync::Arc::ptr_eq(l, &w)) {
+                kept.push((slot, w));
+            } else {
+                self.set_slot(slot, w.pa(), 0, std::ptr::null_mut())?;
+            }
+        }
+        *slots = kept;
+        drop(retired);
+        for w in live {
+            if slots.iter().any(|(_, s)| std::sync::Arc::ptr_eq(s, &w)) {
+                continue;
+            }
+            let slot = (1..)
+                .find(|n| slots.iter().all(|(s, _)| s != n))
+                .unwrap_or(1);
+            let flags = if w.writable() { 0 } else { KVM_MEM_READONLY };
+            self.set_slot_flags(slot, flags, w.pa(), w.len(), w.host())?;
+            slots.push((slot, w));
+        }
+        self.dev_seen.store(generation, Ordering::Release);
         Ok(())
     }
 

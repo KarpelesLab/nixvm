@@ -35,7 +35,7 @@
 
 use super::mem::PAGE_SIZE;
 use super::pagetable::PtFormat;
-use super::region::Region;
+use super::region::{HostSpan, Region};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -76,6 +76,12 @@ pub struct PhysMem {
     /// several pools can be mapped at once. Every `pa` this type's methods take
     /// is still an offset from the pool's start.
     base: AtomicU64,
+    /// Host memory of a device the guest maps, past the pool's end (see
+    /// [`DeviceWindow`]).
+    devices: Mutex<Devices>,
+    /// Bumped whenever [`Self::devices`] gains or loses a window, so a
+    /// hardware backend can tell its memory slots are stale without a lock.
+    dev_gen: AtomicU64,
 }
 
 // SAFETY: `PhysMem` is the shared guest physical RAM, held as an `Arc<PhysMem>`
@@ -104,6 +110,8 @@ impl PhysMem {
             region,
             format: AtomicU8::new(PtFormat::X86_64 as u8),
             base: AtomicU64::new(0),
+            devices: Mutex::new(Devices::default()),
+            dev_gen: AtomicU64::new(0),
         }
     }
 
@@ -172,6 +180,9 @@ impl PhysMem {
     /// # Panics
     /// If `[pa, pa + buf.len())` is out of the pool's bounds.
     pub fn read(&self, pa: u64, buf: &mut [u8]) {
+        if pa >= self.size as u64 {
+            return self.device_read(pa, buf);
+        }
         assert!(self.in_bounds(pa, buf.len()), "phys read out of bounds");
         self.region.read(pa as usize, buf);
     }
@@ -185,6 +196,9 @@ impl PhysMem {
     /// # Panics
     /// If `[pa, pa + bytes.len())` is out of the pool's bounds.
     pub fn write(&self, pa: u64, bytes: &[u8]) {
+        if pa >= self.size as u64 {
+            return self.device_write(pa, bytes);
+        }
         assert!(self.in_bounds(pa, bytes.len()), "phys write out of bounds");
         self.region.write(pa as usize, bytes);
     }
@@ -254,6 +268,227 @@ impl Drop for PhysMem {
         let base = *self.base.get_mut();
         if base != 0 {
             release_window(base, self.size as u64);
+        }
+    }
+}
+
+/// A device's memory the guest maps: host pages some driver handed nixvm
+/// (an `mmap` of `/dev/nvidia*`), given guest-physical addresses of their own
+/// past the end of the pool. Page tables point at them like at any frame; the
+/// host-side byte accessors ([`PhysMem::read`]/[`PhysMem::write`]) reach them
+/// through a [`HostSpan`]; a hardware backend gives each one a memory slot of
+/// its own ([`PhysMem::device_windows`]). The frame allocator doesn't count
+/// their pages: a window lives until whoever made it gives it up
+/// ([`PhysMem::unmap_device`]), and its host memory until no hardware backend
+/// maps it any more.
+pub struct DeviceWindow {
+    pa: u64,
+    span: HostSpan,
+    /// The host mapping can be written (else a backend maps it read-only).
+    writable: bool,
+    /// What keeps the host memory mapped: dropped (unmapping it) only once a
+    /// hardware backend no longer maps the window ([`PhysMem::take_retired`]).
+    _owner: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl std::fmt::Debug for DeviceWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceWindow")
+            .field("pa", &format_args!("{:#x}", self.pa))
+            .field("span", &self.span)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeviceWindow {
+    /// Its guest-physical address.
+    #[must_use]
+    pub fn pa(&self) -> u64 {
+        self.pa
+    }
+
+    /// Its length in bytes.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.span.len() as u64
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.span.is_empty()
+    }
+
+    /// The host memory behind it.
+    #[must_use]
+    pub fn host(&self) -> *mut u8 {
+        self.span.as_ptr()
+    }
+
+    /// Whether the host mapping can be written.
+    #[must_use]
+    pub fn writable(&self) -> bool {
+        self.writable
+    }
+}
+
+/// A pool's device windows (see [`DeviceWindow`]).
+#[derive(Debug, Default)]
+struct Devices {
+    /// Live windows by guest-physical address.
+    live: BTreeMap<u64, Arc<DeviceWindow>>,
+    /// Windows given up but maybe still in a hardware backend's memory
+    /// slots: their host memory stays mapped until it takes them.
+    retired: Vec<Arc<DeviceWindow>>,
+    /// Guest-physical ranges given back, for reuse: start → length.
+    holes: BTreeMap<u64, u64>,
+    /// Where the next new range starts (0: not set yet).
+    next: u64,
+    /// A hardware backend maps the windows (and takes the retired ones).
+    hw: bool,
+}
+
+/// How far past the pool device windows start (they're aligned to it too).
+const DEVICE_GAP: u64 = 1 << 30;
+
+impl PhysMem {
+    /// Give the guest `len` bytes of host memory at `host`, kept mapped by
+    /// `owner`, as a device window: its guest-physical address, `None` when
+    /// `len` or `host` isn't frame-aligned. `writable`: the host mapping
+    /// can be written too (only then may the guest's).
+    ///
+    /// # Safety
+    /// `[host, host + len)` must stay mapped (readable, and writable if
+    /// `writable`) until `owner` drops, and nothing else may unmap it.
+    pub unsafe fn map_device(
+        &self,
+        host: *mut u8,
+        len: u64,
+        writable: bool,
+        owner: Box<dyn std::any::Any + Send + Sync>,
+    ) -> Option<u64> {
+        if len == 0 || !len.is_multiple_of(FRAME) || !host.addr().is_multiple_of(FRAME_SZ) {
+            return None;
+        }
+        let mut d = self.devices.lock().unwrap();
+        if d.next == 0 {
+            d.next = (self.size as u64).next_multiple_of(DEVICE_GAP) + DEVICE_GAP;
+        }
+        // First fit among the holes, else past the last window.
+        let hole = d
+            .holes
+            .iter()
+            .find(|&(_, &l)| l >= len)
+            .map(|(&s, &l)| (s, l));
+        let pa = if let Some((start, hl)) = hole {
+            d.holes.remove(&start);
+            if hl > len {
+                d.holes.insert(start + len, hl - len);
+            }
+            start
+        } else {
+            let pa = d.next;
+            d.next = pa.checked_add(len)?;
+            pa
+        };
+        // SAFETY: forwarded from the caller: `owner` keeps the span mapped, and
+        // the window holds `owner` for as long as the span is used.
+        let span = unsafe { HostSpan::new(host, len as usize) };
+        d.live.insert(
+            pa,
+            Arc::new(DeviceWindow {
+                pa,
+                span,
+                writable,
+                _owner: owner,
+            }),
+        );
+        drop(d);
+        self.dev_gen.fetch_add(1, Ordering::AcqRel);
+        Some(pa)
+    }
+
+    /// Give up the device window at `pa`: its guest-physical range is free
+    /// again, and its host memory goes once no hardware backend maps it (at
+    /// once without one). No page table may point into it any more.
+    pub fn unmap_device(&self, pa: u64) {
+        let mut d = self.devices.lock().unwrap();
+        let Some(w) = d.live.remove(&pa) else {
+            return;
+        };
+        // Merge with the neighbouring holes; a hole ending at `next` gives
+        // its range back to it.
+        let (mut start, mut len) = (pa, w.len());
+        if let Some((&ps, &pl)) = d.holes.range(..start).next_back()
+            && ps + pl == start
+        {
+            d.holes.remove(&ps);
+            start = ps;
+            len += pl;
+        }
+        if let Some(nl) = d.holes.remove(&(start + len)) {
+            len += nl;
+        }
+        if start + len == d.next {
+            d.next = start;
+        } else {
+            d.holes.insert(start, len);
+        }
+        let retire = d.hw.then_some(w);
+        if let Some(w) = retire {
+            d.retired.push(w);
+        }
+        drop(d);
+        self.dev_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Changes whenever a device window comes or goes.
+    #[must_use]
+    pub fn device_gen(&self) -> u64 {
+        self.dev_gen.load(Ordering::Acquire)
+    }
+
+    /// The live device windows, for a hardware backend to map; from now on
+    /// it's given the windows given up ([`Self::take_retired`]).
+    #[must_use]
+    pub fn device_windows(&self) -> Vec<Arc<DeviceWindow>> {
+        let mut d = self.devices.lock().unwrap();
+        d.hw = true;
+        d.live.values().cloned().collect()
+    }
+
+    /// The windows given up since the last call, for a hardware backend to
+    /// drop from its memory slots before letting them go (which unmaps their
+    /// host memory).
+    #[must_use]
+    pub fn take_retired(&self) -> Vec<Arc<DeviceWindow>> {
+        std::mem::take(&mut self.devices.lock().unwrap().retired)
+    }
+
+    /// The window holding `pa`, and the offset of `pa` in it.
+    fn device_at(&self, pa: u64) -> Option<(Arc<DeviceWindow>, usize)> {
+        let d = self.devices.lock().unwrap();
+        let (&start, w) = d.live.range(..=pa).next_back()?;
+        let off = pa - start;
+        (off < w.len()).then(|| (Arc::clone(w), off as usize))
+    }
+
+    /// [`Self::read`] past the pool: a device window's bytes; zeros where
+    /// there's none (nothing maps such an address).
+    fn device_read(&self, pa: u64, buf: &mut [u8]) {
+        match self.device_at(pa) {
+            Some((w, off)) if off + buf.len() <= w.span.len() => w.span.read(off, buf),
+            _ => buf.fill(0),
+        }
+    }
+
+    /// [`Self::write`] past the pool: into a device window; dropped where
+    /// there's none or it's read-only.
+    fn device_write(&self, pa: u64, bytes: &[u8]) {
+        if let Some((w, off)) = self.device_at(pa)
+            && w.writable
+            && off + bytes.len() <= w.span.len()
+        {
+            w.span.write(off, bytes);
         }
     }
 }
@@ -1126,6 +1361,13 @@ impl FrameAllocator {
     /// Validate `pa`, returning its frame number, or `None` if `pa` is not
     /// frame-aligned or names a frame outside the pool. Callers treat `None` as a
     /// bug in the caller (a bad physical address) and ignore it.
+    /// Whether `pa` is past the pool, where only device windows
+    /// ([`PhysMem::map_device`]) are: their pages aren't frames of this
+    /// allocator, so mapping and unmapping them counts nothing.
+    fn is_device(&self, pa: u64) -> bool {
+        pa >= self.refcount.len() as u64 * FRAME
+    }
+
     fn frame_of(&self, pa: u64) -> Option<usize> {
         if !pa.is_multiple_of(FRAME) {
             return None;
@@ -1216,6 +1458,9 @@ impl FrameAllocator {
     /// it (copy-on-write). No-op on a pinned frame. A bad or free `pa` is a
     /// caller bug: debug-asserted, ignored in release.
     pub fn incref(&mut self, pa: u64) {
+        if self.is_device(pa) {
+            return; // a device's page (see `DeviceWindow`): not the pool's to count
+        }
         let Some(f) = self.frame_of(pa) else {
             debug_assert!(false, "incref: bad physical address {pa:#x}");
             return;
@@ -1236,6 +1481,9 @@ impl FrameAllocator {
     /// double-freed `pa` is a caller bug: debug-asserted, ignored in release so a
     /// mis-accounted refcount never corrupts the free list.
     pub fn decref(&mut self, pa: u64) {
+        if self.is_device(pa) {
+            return; // its window's owner frees it
+        }
         let Some(f) = self.frame_of(pa) else {
             debug_assert!(false, "decref: bad physical address {pa:#x}");
             return;

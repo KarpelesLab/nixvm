@@ -74,6 +74,9 @@ pub struct FileObj {
     /// the pool when this goes ([`FrameAllocator::keep`]), for the next
     /// object of the same file to take up ([`Self::keep_as`]).
     keep: std::sync::OnceLock<KeepKey>,
+    /// The device window whose pages these are ([`Self::device`]), given
+    /// up when the object goes.
+    device: Option<u64>,
 }
 
 #[derive(Default)]
@@ -120,6 +123,38 @@ impl FileObj {
             origin: Mutex::new(String::new()),
             source: std::sync::OnceLock::new(),
             keep: std::sync::OnceLock::new(),
+            device: None,
+        })
+    }
+
+    /// The pages of the device window at guest-physical `pa`
+    /// ([`PhysMem::map_device`]), `len` bytes, as a shared-memory file:
+    /// what a shared `mmap` of a device maps. Every page is there from the
+    /// start (no hole is ever filled from the pool), and the window is given
+    /// up ([`PhysMem::unmap_device`]) when the last mapping of the object
+    /// goes with it.
+    #[must_use]
+    pub fn device(
+        phys: Arc<PhysMem>,
+        fa: Arc<Mutex<FrameAllocator>>,
+        pa: u64,
+        len: u64,
+    ) -> Arc<Self> {
+        let pages = (0..len.div_ceil(PAGE_SIZE))
+            .map(|i| (i, pa + i * PAGE_SIZE))
+            .collect();
+        Arc::new(Self {
+            phys,
+            fa,
+            inner: Mutex::new(Inner { pages, size: len }),
+            writable_maps: AtomicUsize::new(0),
+            dirty: AtomicBool::new(false),
+            shrunk_at: AtomicU64::new(0),
+            shmem: true,
+            origin: Mutex::new(String::new()),
+            source: std::sync::OnceLock::new(),
+            keep: std::sync::OnceLock::new(),
+            device: Some(pa),
         })
     }
 
@@ -567,6 +602,9 @@ impl FileObj {
     /// last page past it reads zero, and a file that grew has holes to its
     /// new end. Mappings are told about lost pages through [`SHRINK_EPOCH`].
     pub fn set_size(&self, len: u64) {
+        if self.device.is_some() {
+            return; // a device's memory is the size it is
+        }
         let mut inner = self.inner.lock().unwrap();
         let shrinking = len < inner.size;
         inner.size = len;
@@ -596,6 +634,9 @@ impl FileObj {
     /// pages wholly inside it — a punched hole (`FALLOC_FL_PUNCH_HOLE`,
     /// `MADV_REMOVE`).
     pub fn punch(&self, off: u64, len: u64) {
+        if self.device.is_some() {
+            return; // a device's pages aren't the object's to drop
+        }
         let mut inner = self.inner.lock().unwrap();
         let end = off.saturating_add(len).min(inner.size);
         if end <= off {
@@ -660,6 +701,11 @@ impl FileObj {
 
 impl Drop for FileObj {
     fn drop(&mut self) {
+        if let Some(pa) = self.device {
+            // No page of the allocator's: nothing to give back but the window.
+            self.phys.unmap_device(pa);
+            return;
+        }
         let inner = self.inner.get_mut().unwrap();
         let pages = std::mem::take(&mut inner.pages);
         if pages.is_empty() {
@@ -817,6 +863,93 @@ mod tests {
         let obj = FileObj::new(m.phys_arc(), m.allocator(), size, false);
         obj.set_source(Arc::clone(&src) as Arc<dyn PageSource>);
         (m, obj, src)
+    }
+
+    /// Host memory a "device" gives: two pages, noting when they go.
+    #[repr(C, align(4096))]
+    struct DevPages([u8; 2 * PS], Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DevPages {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn a_device_window_maps_host_memory_until_its_last_mapping_goes() {
+        use super::super::mem::Prot;
+        let mut m = super::super::GuestMemory::new(0x1_0000, 64 * PAGE_SIZE);
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut dev = Box::new(DevPages([0; 2 * PS], Arc::clone(&gone)));
+        dev.0[PS + 5] = 0x5a;
+        let host = dev.0.as_mut_ptr();
+        let phys = m.phys_arc();
+        let len = 2 * PAGE_SIZE;
+        // SAFETY: `dev` is the two pages at `host`, and the window owns it.
+        let pa = unsafe { phys.map_device(host, len, true, dev) }.expect("a window");
+        assert!(pa >= phys.len() as u64, "past the pool");
+        let gen0 = phys.device_gen();
+        let obj = FileObj::device(Arc::clone(&phys), m.allocator(), pa, len);
+        let map = FileMap {
+            obj: Some(obj),
+            pgoff: 0,
+            shared: true,
+            maywrite: true,
+            name: "/dev/nvidiactl".into(),
+            dev: 6,
+            ino: 1,
+        };
+        let va = 0x2_0000;
+        m.map_file(va, len, Prot::rw(), map).expect("mapped");
+        // Reads and writes through the guest's mapping reach the host pages.
+        let mut b = [0u8; 1];
+        m.read(va + PAGE_SIZE + 5, &mut b).unwrap();
+        assert_eq!(b[0], 0x5a);
+        m.write(va + 3, &[0xa5]).unwrap();
+        // SAFETY: the window keeps the pages mapped; nothing else writes them.
+        assert_eq!(unsafe { *host.add(3) }, 0xa5);
+        // The pages are no frames of the pool's: nothing was counted.
+        let used = m.frames_in_use();
+        m.unmap(va, len).unwrap();
+        assert!(m.frames_in_use() <= used);
+        // The last mapping gone, so is the window (no hardware backend took
+        // it: its memory goes at once).
+        assert!(gone.load(Ordering::Acquire));
+        assert_ne!(phys.device_gen(), gen0);
+        phys.read(pa, &mut b);
+        assert_eq!(b[0], 0, "nothing there any more");
+    }
+
+    #[test]
+    fn a_hardware_backend_lets_a_window_go_only_once_unmapped() {
+        let phys = PhysMem::new(16 * PS);
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut dev = Box::new(DevPages([0; 2 * PS], Arc::clone(&gone)));
+        let host = dev.0.as_mut_ptr();
+        // SAFETY: as above.
+        let pa = unsafe { phys.map_device(host, PAGE_SIZE, false, dev) }.unwrap();
+        // A backend maps it...
+        let live = phys.device_windows();
+        assert_eq!(live.len(), 1);
+        assert!(!live[0].writable());
+        // ...a read-only window takes no stores...
+        phys.write(pa, &[1]);
+        // SAFETY: as above.
+        assert_eq!(unsafe { *host }, 0);
+        drop(live);
+        // ...and it's given up: kept until the backend takes it.
+        phys.unmap_device(pa);
+        assert!(!gone.load(Ordering::Acquire));
+        let retired = phys.take_retired();
+        assert_eq!(retired.len(), 1);
+        drop(retired);
+        assert!(gone.load(Ordering::Acquire));
+        // Its range is free again.
+        let dev = Box::new(DevPages([0; 2 * PS], Arc::new(std::sync::atomic::AtomicBool::new(false))));
+        let host = dev.0.as_ptr().cast_mut();
+        // SAFETY: as above.
+        let again = unsafe { phys.map_device(host, PAGE_SIZE, true, dev) }.unwrap();
+        assert_eq!(again, pa);
     }
 
     #[test]

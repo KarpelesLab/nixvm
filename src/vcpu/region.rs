@@ -305,6 +305,88 @@ impl Region {
     }
 }
 
+/// A range of host memory some other owner mapped — a device's pages (see
+/// [`crate::vcpu::phys::DeviceWindow`]) — read and written as a [`Region`]
+/// is, by byte offset. It owns nothing: whoever made it keeps the memory
+/// mapped for as long as the span is used.
+pub struct HostSpan {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: as for `Region`: the span is plain host memory, and access to a given
+// guest frame is serialized by the kernel, so moving or sharing the handle
+// between threads races with nothing.
+unsafe impl Send for HostSpan {}
+// SAFETY: see the `Send` note above.
+unsafe impl Sync for HostSpan {}
+
+impl HostSpan {
+    /// The `len` bytes at `ptr`.
+    ///
+    /// # Safety
+    /// `[ptr, ptr + len)` must stay mapped readable and writable for as long
+    /// as the span is used, and no Rust reference may alias it.
+    #[must_use]
+    pub unsafe fn new(ptr: *mut u8, len: usize) -> Self {
+        Self { ptr, len }
+    }
+
+    /// Where the span starts in this process.
+    #[must_use]
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Copy `buf` in at byte offset `off`.
+    ///
+    /// # Panics
+    /// If `[off, off + buf.len())` is out of range.
+    pub fn write(&self, off: usize, buf: &[u8]) {
+        assert!(
+            off.checked_add(buf.len())
+                .is_some_and(|end| end <= self.len),
+            "host span write out of bounds"
+        );
+        // SAFETY: in bounds (checked above) of memory `new`'s caller keeps
+        // mapped; `buf` is a distinct allocation.
+        unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), self.ptr.add(off), buf.len()) };
+    }
+
+    /// Copy `buf.len()` bytes out from byte offset `off`.
+    ///
+    /// # Panics
+    /// If `[off, off + buf.len())` is out of range.
+    pub fn read(&self, off: usize, buf: &mut [u8]) {
+        assert!(
+            off.checked_add(buf.len())
+                .is_some_and(|end| end <= self.len),
+            "host span read out of bounds"
+        );
+        // SAFETY: as in `write`.
+        unsafe { ptr::copy_nonoverlapping(self.ptr.add(off), buf.as_mut_ptr(), buf.len()) };
+    }
+}
+
+impl std::fmt::Debug for HostSpan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSpan")
+            .field("ptr", &self.ptr)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
 impl Drop for Region {
     #[cfg(any(unix, nixvm_linux))]
     fn drop(&mut self) {

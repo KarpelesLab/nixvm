@@ -761,6 +761,13 @@ impl GuestMemory {
         Arc::clone(&self.phys)
     }
 
+    /// The pool's [`PhysMem::device_gen`]: changes as device windows come and
+    /// go, for a hardware backend to bring its memory slots up to date.
+    #[must_use]
+    pub(crate) fn device_gen(&self) -> u64 {
+        self.phys.device_gen()
+    }
+
     /// Physical address of this address space's private kernel-stack frame, so a
     /// KVM vcpu can read the pushed `#PF` exception frame lock-free (no
     /// `GuestMemory` borrow) on the SMP path. Changes on `fork`/`exec_reset`.
