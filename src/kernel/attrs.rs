@@ -1098,9 +1098,21 @@ impl Kernel {
     }
 
     /// `personality(persona)`: `0xffffffff` queries; anything else sets.
-    /// Returns the previous persona either way.
-    #[allow(clippy::unused_self)]
-    pub(super) fn sys_personality(&self, cx: &mut ServiceCtx, persona: u64) -> i64 {
+    /// Returns the previous persona either way. On arm64, `PER_LINUX32`
+    /// needs a CPU that runs 32-bit code (`arm64_personality`: `EINVAL`
+    /// without `system_supports_32bit_el0`).
+    pub(super) fn sys_personality(
+        &self,
+        cx: &mut ServiceCtx,
+        persona: u64,
+        vcpu: &dyn crate::vcpu::Vcpu,
+    ) -> i64 {
+        if self.arch == crate::abi::Arch::Aarch64
+            && persona as u32 & 0xff == super::PER_LINUX32
+            && !super::compat::can_run_aarch32(vcpu)
+        {
+            return err(Errno::EINVAL);
+        }
         let old = i64::from(cx.cur.personality);
         if persona as u32 != 0xffff_ffff {
             cx.cur.personality = persona as u32;

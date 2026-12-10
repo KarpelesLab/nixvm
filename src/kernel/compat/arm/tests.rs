@@ -747,3 +747,23 @@ fn seccomp_filters_see_audit_arch_arm_and_the_eabi_number() {
         "gettid allowed"
     );
 }
+
+#[test]
+fn per_linux32_needs_a_cpu_that_runs_aarch32() {
+    let (k, mut mem, mut v, mut cx) = arm_setup();
+    // A 64-bit task (the aarch64 table: personality is 92).
+    v.aarch32 = false;
+    assert_eq!(svc(&k, &mut cx, &mut v, &mut mem, 92, &[8]), 0);
+    assert_eq!(svc(&k, &mut cx, &mut v, &mut mem, 92, &[0xffff_ffff]), 8);
+    assert_eq!(svc(&k, &mut cx, &mut v, &mut mem, 92, &[0]), 8);
+    // On a CPU without AArch32: EINVAL, for PER_LINUX32 only (any flags).
+    v.can = false;
+    let r = svc(&k, &mut cx, &mut v, &mut mem, 92, &[0x0040_0008]);
+    assert_eq!(r, e(Errno::EINVAL));
+    assert_eq!(svc(&k, &mut cx, &mut v, &mut mem, 92, &[0x0040_0000]), 0);
+    assert_eq!(cx.cur.personality, 0x0040_0000);
+    assert_eq!(
+        svc(&k, &mut cx, &mut v, &mut mem, 92, &[0xffff_ffff]),
+        0x0040_0000
+    );
+}

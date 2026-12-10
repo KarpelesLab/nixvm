@@ -6088,7 +6088,7 @@ impl Kernel {
             Sysno::Rseq => self.sys_rseq(cx, args[0], args[1], args[2], args[3], mem),
             Sysno::Adjtimex => self.sys_adjtimex(0, args[0], mem),
             Sysno::ClockAdjtime => self.sys_adjtimex(args[0], args[1], mem),
-            Sysno::Personality => self.sys_personality(cx, args[0]),
+            Sysno::Personality => self.sys_personality(cx, args[0], vcpu),
             Sysno::Sethostname => self.sys_setname(sh, cx, args[0], args[1], false, mem),
             Sysno::Setdomainname => self.sys_setname(sh, cx, args[0], args[1], true, mem),
             Sysno::SetRobustList => self.sys_robust_list(sh, cx, args, false, mem),
