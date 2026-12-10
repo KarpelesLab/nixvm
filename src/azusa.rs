@@ -58,6 +58,7 @@ pub(crate) mod snapshot;
 use crate::Arch;
 use crate::fs::{ApkgFs, MountFs, Overlay, TmpFs};
 use crate::sandbox::SandboxBuilder;
+use crate::timing::Phase;
 
 /// Where `/pkg/main` is mounted in the guest.
 pub const PKG_MAIN: &str = "/pkg/main";
@@ -219,9 +220,14 @@ pub fn open_with(cache_dir: &Path, opts: &OpenOptions) -> Result<Azusa, apkg::Er
     // Several runs starting at once with no index would each download it;
     // one at a time, the others then find it there. (apkg installs an
     // index atomically, so this only saves the duplicate downloads.)
+    let phase = Phase::start("index lock");
     let _lock = crate::fs::apkgfs::lock_cache(cache_dir)?;
+    phase.end();
     let had_index = index.is_file();
+    let phase = Phase::start("index open");
     let db = apkg::Db::open(cfg)?;
+    phase.end();
+    let _phase = Phase::start("index update check");
     if had_index
         && !opts.offline
         && let Some(max) = opts.update_after
