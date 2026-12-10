@@ -33,8 +33,9 @@
 //! # Exceptions that do not exit
 //!
 //! rsemu's exit mask covers syscalls, breakpoints and aborts. Anything else a
-//! guest can raise at EL0 — an SP alignment fault, a trapped `WFI`, a trapped
-//! system-register access — is taken to EL1 as on hardware. `VBAR_EL1` points
+//! guest can raise at EL0 — a trapped `WFI`, a trapped system-register access,
+//! an SP alignment fault (`SCTLR_EL1.SA0` is set, though rsemu 0.0.32 does not
+//! check it yet) — is taken to EL1 as on hardware. `VBAR_EL1` points
 //! at nixvm's arm64 vector page ([`ctrl::VECTORS_VA`], mapped through
 //! `TTBR1_EL1` by the same tables HVF uses), whose slots are each a lone
 //! `hvc`; rsemu has no EL2, so that `hvc` is UNDEFINED and itself exits as a
@@ -619,5 +620,161 @@ impl Vcpu for RsemuVcpu {
     fn kicker(&self) -> Option<Kick> {
         let kicked = Arc::clone(&self.kicked);
         Some(Arc::new(move || kicked.store(true, Ordering::Relaxed)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vcpu::mem::{PAGE_SIZE, Prot};
+
+    const CODE: u64 = 0x1_0000;
+    const DATA: u64 = 0x2_0000;
+    const STACK: u64 = 0x3_0000;
+
+    /// An aarch64 address space with `code` at [`CODE`] (read/execute), an
+    /// untouched read/write page at [`DATA`] and a stack page below
+    /// [`STACK`], and a vcpu at its first instruction.
+    fn guest(code: &[u32]) -> (GuestMemory, Box<dyn Vcpu>) {
+        let mut mem = GuestMemory::new(0, 0x40_0000);
+        mem.set_guest_arch(Arch::Aarch64).unwrap();
+        mem.map(CODE, PAGE_SIZE, Prot::rx()).unwrap();
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        mem.write_init(CODE, &bytes).unwrap();
+        mem.map(DATA, PAGE_SIZE, Prot::rw()).unwrap();
+        mem.map(STACK - PAGE_SIZE, PAGE_SIZE, Prot::rw()).unwrap();
+        let vcpu = RsemuBackend::new(Arch::Aarch64)
+            .unwrap()
+            .new_vcpu(CODE, STACK)
+            .unwrap();
+        (mem, vcpu)
+    }
+
+    /// Run until something other than a resolvable fault (the kernel's
+    /// demand paging and copy-on-write, in miniature).
+    fn run(vcpu: &mut dyn Vcpu, mem: &mut GuestMemory) -> Exit {
+        loop {
+            match vcpu.run(mem).unwrap() {
+                Exit::MemFault { addr, write }
+                    if mem.demand_fault(addr) || mem.cow_fault(addr, write) =>
+                {
+                    vcpu.flush_tlb();
+                }
+                Exit::Interrupted => {}
+                exit => return exit,
+            }
+        }
+    }
+
+    const SVC: u32 = 0xD400_0001;
+
+    #[test]
+    fn a_syscall_exits_on_the_svc_and_returns_past_it() {
+        // movz x8, #93; movz x0, #7; svc #0; svc #0
+        let (mut mem, mut vcpu) = guest(&[0xD280_0BA8, 0xD280_00E0, SVC, SVC]);
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        assert_eq!(vcpu.syscall_nr(), 93);
+        assert_eq!(vcpu.syscall_args()[0], 7);
+        assert_eq!(vcpu.pc(), CODE + 8);
+        assert_eq!(vcpu.syscall_ip(), CODE + 12);
+        // Pending: reported again without running.
+        assert_eq!(vcpu.run(&mut mem).unwrap(), Exit::Syscall);
+        assert!(!vcpu.async_signal_boundary());
+        vcpu.set_syscall_ret(42);
+        assert_eq!(vcpu.reg(0), 42);
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        assert_eq!(vcpu.pc(), CODE + 12);
+    }
+
+    #[test]
+    fn a_store_demand_pages_through_the_tables() {
+        // movz x1, #DATA>>16, lsl #16; movz x0, #0x55; str x0, [x1]; svc #0
+        let (mut mem, mut vcpu) = guest(&[0xD2A0_0041, 0xD280_0AA0, 0xF900_0020, SVC]);
+        assert!(!mem.is_resident(DATA));
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        assert_eq!(mem.read_u64(DATA).unwrap(), 0x55);
+    }
+
+    #[test]
+    fn a_store_to_a_read_only_page_is_a_write_fault() {
+        let (mut mem, mut vcpu) = guest(&[0xD2A0_0041, 0xD280_0AA0, 0xF900_0020, SVC]);
+        mem.protect(DATA, PAGE_SIZE, Prot::READ).unwrap();
+        assert_eq!(
+            run(&mut *vcpu, &mut mem),
+            Exit::MemFault {
+                addr: DATA,
+                write: true
+            }
+        );
+        assert_eq!(vcpu.pc(), CODE + 8, "left on the store");
+        // The kernel makes it writable; the store re-runs and lands.
+        mem.protect(DATA, PAGE_SIZE, Prot::rw()).unwrap();
+        vcpu.flush_tlb();
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        assert_eq!(mem.read_u64(DATA).unwrap(), 0x55);
+    }
+
+    #[test]
+    fn a_fetch_from_unmapped_memory_faults_at_the_pc() {
+        // movz x1, #0x5000, lsl #16 (unmapped); br x1
+        let (mut mem, mut vcpu) = guest(&[0xD2AA_0001, 0xD61F_0020]);
+        assert_eq!(
+            run(&mut *vcpu, &mut mem),
+            Exit::MemFault {
+                addr: 0x5000_0000,
+                write: false
+            }
+        );
+        assert_eq!(vcpu.pc(), 0x5000_0000);
+    }
+
+    #[test]
+    fn breakpoints_and_undefined_instructions() {
+        // brk #5; udf #0
+        let (mut mem, mut vcpu) = guest(&[0xD420_00A0, 0]);
+        assert_eq!(
+            run(&mut *vcpu, &mut mem),
+            Exit::Breakpoint { pc: CODE, code: 5 }
+        );
+        vcpu.set_pc(CODE + 4);
+        assert_eq!(
+            run(&mut *vcpu, &mut mem),
+            Exit::IllegalInstruction { pc: CODE + 4 }
+        );
+    }
+
+    /// An exception the exit mask doesn't cover (a trapped `WFI`) is caught at
+    /// the vector page and reported from EL0's state.
+    #[test]
+    fn a_trapped_wfi_is_caught_through_the_vectors() {
+        // movz x8, #9; wfi; svc #0
+        let (mut mem, mut vcpu) = guest(&[0xD280_0128, 0xD503_207F, SVC]);
+        assert_eq!(vcpu.run(&mut mem).unwrap(), Exit::Interrupted);
+        assert_eq!(vcpu.pc(), CODE + 8, "past the wfi, back at EL0");
+        assert_eq!(vcpu.run(&mut mem).unwrap(), Exit::Syscall);
+        assert_eq!(vcpu.syscall_nr(), 9);
+    }
+
+    #[test]
+    fn id_register_reads_answer_as_the_interpreter_does() {
+        // mrs x3, midr_el1; svc #0
+        let (mut mem, mut vcpu) = guest(&[0xD538_0003, SVC]);
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        let key = (0xD538_0003u32 >> 5) & 0xFFFF;
+        assert_eq!(Some(vcpu.reg(3)), crate::vcpu::interp::el0_id_register(key));
+    }
+
+    #[test]
+    fn a_fork_runs_on_from_the_same_point() {
+        // movz x8, #1; svc #0; movz x8, #2; svc #0
+        let (mut mem, mut vcpu) = guest(&[0xD280_0028, SVC, 0xD280_0048, SVC]);
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        vcpu.set_tls(0x1234);
+        let mut child = vcpu.fork().unwrap();
+        child.set_syscall_ret(0);
+        let mut child_mem = mem.fork();
+        assert_eq!(run(&mut *child, &mut child_mem), Exit::Syscall);
+        assert_eq!(child.syscall_nr(), 2);
+        assert_eq!(child.pc(), CODE + 12);
     }
 }
