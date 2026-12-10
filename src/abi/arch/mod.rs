@@ -4,6 +4,7 @@
 //! once; these tables map raw guest syscall numbers to that enum.
 
 pub mod aarch64;
+pub mod compat;
 pub mod i386;
 pub mod x86_64;
 
