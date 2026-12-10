@@ -11786,21 +11786,39 @@ impl Kernel {
     /// debugging sections, most of a glibc `ld.so`'s 1.3 MB — reads as zero,
     /// so a compressed file isn't unpacked for it. Anything else (a `#!`
     /// script) is read whole.
-    #[allow(clippy::unused_self)]
+    ///
+    /// A file that never changes (a package's) is read through the page
+    /// cache, whose pages outlive the exec: the next exec of the same
+    /// program (a shell script runs busybox per command) finds them there.
     fn read_file(&self, vfs: &mut MountTable, path: &str) -> Option<Vec<u8>> {
         let path = vfs.follow(path)?;
         let size = usize::try_from(vfs.stat(&path)?.size).ok()?;
         let mut buf = Vec::new();
         buf.try_reserve_exact(size).ok()?;
         buf.resize(size, 0);
+        let cached = self.pc_source_obj(vfs, &path);
+        let memcg = pagecache::IoTask::memcg();
         // `[off, off + len)` of the file into `buf`, up to its end.
         let fill = |vfs: &mut MountTable, buf: &mut [u8], off: u64, len: u64| -> bool {
+            const RUN: usize = (crate::vcpu::filemap::SOURCE_RUN * PAGE_SIZE) as usize;
             let off = usize::try_from(off).unwrap_or(usize::MAX).min(buf.len());
             let end = off
                 .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
                 .min(buf.len());
             let mut at = off;
             while at < end {
+                // A source run at a time through the page cache, if it can.
+                let run_end = end.min((at / RUN + 1) * RUN);
+                if let Some(n) = cached
+                    .as_ref()
+                    .and_then(|obj| obj.read_held(at as u64, &mut buf[at..run_end], true, memcg))
+                {
+                    if n == 0 {
+                        break;
+                    }
+                    at += n;
+                    continue;
+                }
                 match vfs.read_at(&path, at as u64, &mut buf[at..end]) {
                     Ok(0) => break,
                     Ok(n) => at += n,
