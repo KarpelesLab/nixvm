@@ -68,7 +68,7 @@ use crate::fs::{DevFs, MountFs, MountTable, Overlay, ProcFs, SysFs, TmpFs};
 use crate::image::{ImageRef, ImageStore};
 use crate::kernel::Kernel;
 use crate::kernel::notice::{Notice, NoticeSink};
-use crate::loader::{ProcessSpec, interp_path, load_dynamic, load_static};
+use crate::loader::{ProcessSpec, interp_path, load_dynamic_for_cpu, load_static_for_cpu};
 use crate::timing::Phase;
 use crate::vcpu::mem::PAGE_SIZE;
 use crate::vcpu::{self, Backend, GuestMemory};
@@ -751,6 +751,11 @@ impl Sandbox {
         phase.end();
 
         let arch = self.guest_arch(&elf, &path)?;
+        // The backend first: PID 1's hwcaps describe the CPU it runs on.
+        let phase = Phase::start("vm");
+        let backend = self.backend(arch)?;
+        let cpu = backend.cpu_features();
+        phase.end();
         let phase = Phase::start("guest memory and load");
         let mut mem = GuestMemory::with_default_layout(self.config.mem_bytes);
         // Page tables in the guest's own format, for its hardware MMU.
@@ -767,23 +772,23 @@ impl Sandbox {
                     "{path}: dynamic linker `{interp}` not found in the guest root"
                 ))
             })?;
-            load_dynamic(&mut mem, &elf, &interp_elf, &spec)
+            load_dynamic_for_cpu(&mut mem, &elf, &interp_elf, &spec, &cpu)
                 .map_err(|e| Error::Config(format!("{path}: dynamic load failed: {e}")))?
         } else {
-            load_static(&mut mem, &elf, &spec)
+            load_static_for_cpu(&mut mem, &elf, &spec, &cpu)
                 .map_err(|e| Error::Config(format!("{path}: load failed: {e}")))?
         };
         let mid = page_align_down(img.program_break + (img.stack_bottom - img.program_break) / 2);
 
         phase.end();
 
-        let phase = Phase::start("vm and vcpu");
-        let backend = self.backend(arch)?;
+        let phase = Phase::start("vcpu");
         let mut vcpu = backend.new_vcpu(img.entry, img.stack_pointer)?;
         Self::check_aarch32(&elf, vcpu.as_mut(), &path)?;
         phase.end();
 
         let mut kernel = Kernel::new(arch, mounts);
+        kernel.set_cpu_features(cpu);
         kernel.set_limits(self.config.limits);
         if let Some(policy) = &self.config.syscall_policy {
             kernel.set_syscall_policy(policy);
@@ -1049,18 +1054,20 @@ impl Sandbox {
             argv: argv.clone(),
             envp: self.env(),
         };
-        let img = load_static(&mut mem, elf, &spec)?;
+        let backend = self.backend(arch)?;
+        let cpu = backend.cpu_features();
+        let img = load_static_for_cpu(&mut mem, elf, &spec, &cpu)?;
 
         // Lay out heap and mmap in the gap between the image and the stack: the
         // heap grows up from the program break, mmap grows down from the stack,
         // meeting at a midpoint so the two arenas can't collide.
         let mid = page_align_down(img.program_break + (img.stack_bottom - img.program_break) / 2);
 
-        let backend = self.backend(arch)?;
         let mut vcpu = backend.new_vcpu(img.entry, img.stack_pointer)?;
         Self::check_aarch32(elf, vcpu.as_mut(), "ELF image")?;
 
         let mut kernel = Kernel::new(arch, self.build_mounts(self.resolve_lower()?));
+        kernel.set_cpu_features(cpu);
         kernel.set_ncpus(self.config.ncpus);
         let _ = self.install_io(&mut kernel, true);
         kernel.set_cwd(self.config.cwd.as_deref().unwrap_or("/work"));

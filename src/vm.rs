@@ -11,7 +11,7 @@
 use crate::abi::Arch;
 use crate::fs::{DevFs, MountTable, ProcFs, SysFs, TmpFs, tar};
 use crate::kernel::{Kernel, Pumped};
-use crate::loader::{ProcessSpec, interp_path, load_dynamic, load_static};
+use crate::loader::{ProcessSpec, interp_path, load_dynamic_for_cpu, load_static_for_cpu};
 use crate::vcpu::GuestMemory;
 use crate::vcpu::mem::PAGE_SIZE;
 use std::sync::{Arc, Mutex};
@@ -356,18 +356,20 @@ impl Vm {
             argv: argv.clone(),
             envp: env,
         };
+        // The backend first: PID 1's hwcaps describe the CPU it runs on.
+        let backend = select_backend(arch)?;
+        let cpu = backend.cpu_features();
         let loaded = if let Some(interp) = interp_path(&elf) {
             let interp_elf = mounts
                 .read_file(&interp)
                 .ok_or_else(|| format!("dynamic linker {interp} not found in the root image"))?;
-            load_dynamic(&mut mem, &elf, &interp_elf, &spec)
+            load_dynamic_for_cpu(&mut mem, &elf, &interp_elf, &spec, &cpu)
         } else {
-            load_static(&mut mem, &elf, &spec)
+            load_static_for_cpu(&mut mem, &elf, &spec, &cpu)
         };
         let img = loaded.map_err(|e| e.to_string())?;
         let mid = page_down(img.program_break + (img.stack_bottom - img.program_break) / 2);
 
-        let backend = select_backend(arch)?;
         let vcpu = backend
             .new_vcpu(img.entry, img.stack_pointer)
             .map_err(|e| e.to_string())?;
@@ -378,6 +380,7 @@ impl Vm {
         let stdout = Arc::new(Mutex::new(Vec::new()));
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let mut kernel = Kernel::new(arch, mounts);
+        kernel.set_cpu_features(cpu);
         kernel.set_interactive(true);
         kernel.set_stdout(Box::new(CaptureSink(stdout.clone())));
         kernel.set_stderr(Box::new(CaptureSink(stderr.clone())));

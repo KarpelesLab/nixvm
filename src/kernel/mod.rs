@@ -24,7 +24,7 @@ use crate::abi::Arch;
 use crate::abi::arch::{self, Sysno};
 use crate::abi::errno::Errno;
 use crate::fs::{Attrs, MountTable, NodeKind};
-use crate::loader::{ProcessSpec, interp_path, load_dynamic, load_static};
+use crate::loader::{ProcessSpec, interp_path, load_dynamic_for_cpu, load_static_for_cpu};
 use crate::vcpu::mem::{PAGE_SIZE, Prot};
 use crate::vcpu::{Exit, GuestMemory, Vcpu, VcpuError};
 
@@ -1985,6 +1985,10 @@ pub struct Kernel {
     /// raised to (see [`Kernel::may_map_at`]).
     mmap_min_addr: AtomicU64,
     arch: Arch,
+    /// The aarch64 CPU the guest is told it runs on: its backend's
+    /// ([`crate::vcpu::Backend::cpu_features`]), behind the hwcaps `execve`
+    /// gives a program and `/proc/cpuinfo`'s features.
+    cpu_features: crate::vcpu::CpuFeatures,
     /// Interactive mode (the browser terminal): guest reads of fd 0 draw from
     /// `Shared::stdin_buf` and *block* (re-trap) when it is empty rather than
     /// hitting the host `stdin`, so the embedder can pump input in between runs.
@@ -2758,6 +2762,7 @@ impl Kernel {
             seccomp_logged: std::sync::atomic::AtomicU32::new(seccomp::DEFAULT_LOGGED),
             mmap_min_addr: AtomicU64::new(DEFAULT_MMAP_MIN_ADDR),
             arch,
+            cpu_features: crate::vcpu::CpuFeatures::INTERP,
             trace: {
                 stats::init();
                 crate::env::is_set("NIXVM_TRACE")
@@ -3008,6 +3013,14 @@ impl Kernel {
             self.seed.comm = comm_from_path(argv0);
         }
         self.seed.cmdline = cmdline_bytes(&argv);
+    }
+
+    /// The aarch64 CPU the guest runs on, from its backend
+    /// ([`crate::vcpu::Backend::cpu_features`]): what `execve` advertises in
+    /// `AT_HWCAP`/`AT_HWCAP2` and `/proc/cpuinfo` lists. PID 1 must have been
+    /// loaded for the same CPU ([`crate::loader::load_static_for_cpu`]).
+    pub fn set_cpu_features(&mut self, cpu: crate::vcpu::CpuFeatures) {
+        self.cpu_features = cpu;
     }
 
     /// Set the number of virtual CPUs (host worker threads that run guest
@@ -7041,8 +7054,10 @@ impl Kernel {
         // An i386 program's vDSO enters the kernel as this CPU does best.
         mem.set_fast32(vcpu.fast_syscall32());
         let loaded = match &interp_elf {
-            Some(interp_elf) => load_dynamic(mem, &elf, interp_elf, &spec),
-            None => load_static(mem, &elf, &spec),
+            Some(interp_elf) => {
+                load_dynamic_for_cpu(mem, &elf, interp_elf, &spec, &self.cpu_features)
+            }
+            None => load_static_for_cpu(mem, &elf, &spec, &self.cpu_features),
         };
         let Ok(img) = loaded else {
             // Past the point of no return there's no image left to return to:

@@ -650,6 +650,7 @@ impl Kernel {
             auxv: cx.cur.auxv.clone(),
             arch: Some(self.arch),
             compat32: cx.cur.personality & 0xff == super::PER_LINUX32,
+            cpu: self.cpu_features,
             syscall: syscall_line(&cx.cur),
             seccomp_logged: Some(super::seccomp::logged_names(
                 self.seccomp_logged
