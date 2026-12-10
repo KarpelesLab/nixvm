@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.12](https://github.com/KarpelesLab/nixvm/compare/v0.0.11...v0.0.12) - 2026-12-10
+
+### Other
+
+- Outcome::fetch_requests; NIXVM_FETCH_STATS prints bytes and requests
+- URL inputs for convert/magick/ffprobe and nixvm run --url-file
+- http(s) URL inputs are host-read files, the guest stays offline
+- files read from http(s) URLs over kept-open range streams
+- a symlink opened O_DIRECTORY|O_NOFOLLOW is ENOTDIR or ELOOP on macOS
+- official-build marker, SHA256SUMS, one upload job
+- --version names the release platform; nixvm update [--check]
+- self-update from GitHub releases, verified before it replaces anything
+- find_file picks one regular file out of an archive
+- every host open is non-blocking, so a FIFO in /work can't hang the VM
+- gone, with the linux-raw feature
+- macOS SO_NWRITE through oscall's raw getsockopt
+- the preemption timer and its handler through oscall
+- openat, holes, mknod, times and inode counts through oscall 0.1.7
+- oscall 0.1.7, apkg 0.0.5
+
 ## [0.0.11](https://github.com/KarpelesLab/nixvm/compare/v0.0.10...v0.0.11) - 2026-12-10
 
 ### Other
