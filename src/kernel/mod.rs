@@ -7917,7 +7917,13 @@ impl Kernel {
         let ctid = cx.cur.clear_child_tid;
         let mm = cx.cur.mm;
         if ctid != 0 {
+            // A copy-on-write page takes a frame, which an exiting task gets
+            // past its memory cgroup's `memory.max` (Linux's
+            // `should_force_charge`): no out-of-memory kill for it, whose
+            // event another task would otherwise collect.
+            mem.set_memcg(0);
             let _ = mem.write(ctid, &0u32.to_le_bytes());
+            mem.set_memcg(cx.cur.memcg);
             // The kernel's CLONE_CHILD_CLEARTID wake is a shared-key wake.
             let key = Self::futex_key(cx, mem, ctid, false);
             Self::futex_wake_key(sh, key, i64::from(i32::MAX), u32::MAX);
