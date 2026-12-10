@@ -177,6 +177,9 @@ impl Kernel {
             return err(Errno::EFAULT);
         };
         let abs = self.resolve_path(cx, dirfd, &rel);
+        if let Some(e) = Self::remove_with_slash(vfs, &rel, &abs, false) {
+            return e;
+        }
         let is_file = vfs.stat(&abs).is_some_and(|a| a.kind != NodeKind::Dir);
         if is_file && self.path_is_open(sh, cx, vfs, &abs) {
             return match self.orphan_move(vfs, &abs) {
@@ -220,6 +223,9 @@ impl Kernel {
         };
         let from = self.resolve_path(cx, olddirfd, &old);
         let to = self.resolve_path(cx, newdirfd, &new);
+        if let Some(e) = Self::rename_with_slash(vfs, (&old, &from), (&new, &to), flags) {
+            return e;
+        }
         if from == to || flags & RENAME_EXCHANGE != 0 {
             let r = self.sys_renameat(vfs, cx, olddirfd, oldptr, newdirfd, newptr, flags, mem);
             if r == 0 && flags & RENAME_EXCHANGE != 0 {

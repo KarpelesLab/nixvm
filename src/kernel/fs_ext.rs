@@ -798,6 +798,70 @@ impl Kernel {
         out
     }
 
+    /// Making a non-directory under a name with a trailing slash ("name/"):
+    /// Linux's `filename_create` drops the create intent for it, so the name
+    /// is `EEXIST` if something is there and `ENOENT` if not. (`mkdir` is the
+    /// one creator a slash suits; it doesn't come here.)
+    pub(super) fn create_with_slash(vfs: &mut MountTable, abs: &str) -> i64 {
+        if vfs.stat(abs).is_some() {
+            err(Errno::EEXIST)
+        } else {
+            err(Errno::ENOENT)
+        }
+    }
+
+    /// The error removing `rel` (resolved, unfollowed: `abs`) gets from a
+    /// trailing slash, if any. The slash doesn't follow the name being
+    /// removed: `unlink("name/")` is `EISDIR` for a directory and `ENOTDIR`
+    /// for anything else, a symlink to a directory included (`do_unlinkat`'s
+    /// `slashes:`), and `rmdir("link/")` is `ENOTDIR` (`may_delete`).
+    pub(super) fn remove_with_slash(
+        vfs: &mut MountTable,
+        rel: &str,
+        abs: &str,
+        rmdir: bool,
+    ) -> Option<i64> {
+        if !Self::trailing_slash(rel) {
+            return None;
+        }
+        let kind = vfs.stat(abs)?.kind;
+        if kind != NodeKind::Dir {
+            Some(err(Errno::ENOTDIR))
+        } else if rmdir {
+            None
+        } else {
+            Some(err(Errno::EISDIR))
+        }
+    }
+
+    /// The error a rename gets from a trailing slash, if any: unless the
+    /// source is a directory (unfollowed — a link to one isn't), a slash on
+    /// either name is `ENOTDIR`; for `RENAME_EXCHANGE`, likewise a slash on a
+    /// target that isn't a directory (`do_renameat2`). A missing source is
+    /// left to the rename itself (`ENOENT`).
+    pub(super) fn rename_with_slash(
+        vfs: &mut MountTable,
+        (old, from): (&str, &str),
+        (new, to): (&str, &str),
+        flags: u64,
+    ) -> Option<i64> {
+        const RENAME_EXCHANGE: u64 = 2;
+        let (old_slash, new_slash) = (Self::trailing_slash(old), Self::trailing_slash(new));
+        if !old_slash && !new_slash {
+            return None;
+        }
+        let is_dir = |vfs: &mut MountTable, p: &str| vfs.stat(p).map(|a| a.kind == NodeKind::Dir);
+        let from_dir = is_dir(vfs, from)?;
+        let exchange = flags & RENAME_EXCHANGE != 0;
+        if exchange && new_slash && is_dir(vfs, to) == Some(false) {
+            return Some(err(Errno::ENOTDIR));
+        }
+        if !from_dir && (old_slash || (!exchange && new_slash)) {
+            return Some(err(Errno::ENOTDIR));
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sys_readlinkat(
         &self,
@@ -812,7 +876,12 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        let abs = self.resolve_path(cx, dirfd, &rel);
+        // "link/" names the directory the link leads to, which isn't a link
+        // (EINVAL from the backend), and a non-directory there is ENOTDIR.
+        let abs = match self.lookup_at(vfs, cx, dirfd, &rel, false) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         // /proc/self/fd/<n> (and /proc/<pid>/fd/<n> for this task) must resolve
         // against the *live* fd table, not procfs's static snapshot — programs
         // canonicalize a path by opening it and reading this link (realpath).
@@ -847,6 +916,9 @@ impl Kernel {
             return err(Errno::EFAULT);
         };
         let abs = self.resolve_path(cx, newdirfd, &link);
+        if Self::trailing_slash(&link) {
+            return Self::create_with_slash(vfs, &abs);
+        }
         match vfs.symlink(&target, &abs) {
             Ok(()) => {
                 self.own_new_node(vfs, cx, &abs);
@@ -940,6 +1012,9 @@ impl Kernel {
             return err(Errno::EFAULT);
         };
         let abs = self.resolve_path(cx, dirfd, &rel);
+        if let Some(e) = Self::remove_with_slash(vfs, &rel, &abs, flags & AT_REMOVEDIR != 0) {
+            return e;
+        }
         let r = if flags & AT_REMOVEDIR != 0 {
             vfs.rmdir(&abs)
         } else {
@@ -1084,14 +1159,9 @@ impl Kernel {
             let Some(rel) = read_path(mem, pathptr) else {
                 return err(Errno::EFAULT);
             };
-            let abs = self.resolve_path(cx, dirfd, &rel);
-            if flags & AT_SYMLINK_NOFOLLOW == 0 {
-                match self.follow_or_eloop(vfs, cx, &abs) {
-                    Ok(p) => p,
-                    Err(e) => return e,
-                }
-            } else {
-                abs
+            match self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0) {
+                Ok(p) => p,
+                Err(e) => return e,
             }
         };
         match vfs.set_times(&abs, atime, mtime) {
@@ -1114,8 +1184,7 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        let abs = self.resolve_path(cx, dirfd, &rel);
-        let abs = match self.follow_or_eloop(vfs, cx, &abs) {
+        let abs = match self.lookup_at(vfs, cx, dirfd, &rel, true) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -1163,7 +1232,10 @@ impl Kernel {
         if flags & AT_SYMLINK_NOFOLLOW == 0 {
             return self.sys_fchmodat(vfs, cx, dirfd, pathptr, mode, mem);
         }
-        let abs = self.resolve_path(cx, dirfd, &rel);
+        let abs = match self.lookup_at(vfs, cx, dirfd, &rel, false) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         match vfs.stat(&abs) {
             None => err(Errno::ENOENT),
             Some(a) if a.kind == crate::fs::NodeKind::Symlink => err(Errno::EOPNOTSUPP),
@@ -1217,11 +1289,9 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        let abs = self.resolve_path(cx, dirfd, &rel);
-        let abs = if flags & AT_SYMLINK_NOFOLLOW == 0 {
-            self.follow_symlinks(vfs, &abs).unwrap_or(abs)
-        } else {
-            abs
+        let abs = match self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0) {
+            Ok(p) => p,
+            Err(e) => return e,
         };
         match vfs.set_owner(&abs, decode_id(uid), decode_id(gid)) {
             Ok(()) => {
@@ -1280,6 +1350,9 @@ impl Kernel {
             return err(Errno::EFAULT);
         };
         let abs = self.resolve_path(cx, dirfd, &rel);
+        if Self::trailing_slash(&rel) {
+            return Self::create_with_slash(vfs, &abs);
+        }
         // The type bits as given, the permissions less the umask.
         let mode = mode as u32 & !(cx.cur.umask & 0o777);
         match vfs.mknod(&abs, mode) {
@@ -1313,6 +1386,9 @@ impl Kernel {
         };
         let from = self.resolve_path(cx, olddirfd, &old);
         let to = self.resolve_path(cx, newdirfd, &new);
+        if let Some(e) = Self::rename_with_slash(vfs, (&old, &from), (&new, &to), flags) {
+            return e;
+        }
         if flags & RENAME_NOREPLACE != 0 && vfs.stat(&to).is_some() {
             return err(Errno::EEXIST);
         }
@@ -1352,12 +1428,11 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        let had_slash = rel.len() > 1 && rel.ends_with('/');
-        let abs = self.resolve_path(cx, dirfd, &rel);
         if self.trace {
+            let abs = self.resolve_path(cx, dirfd, &rel);
             self.trace_line(format!("[access] pid={} {abs:?}", cx.cur.pid));
         }
-        let abs = match self.follow_or_eloop(vfs, cx, &abs) {
+        let abs = match self.lookup_at(vfs, cx, dirfd, &rel, true) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -1367,9 +1442,6 @@ impl Kernel {
             }
             return err(Errno::ENOENT);
         };
-        if had_slash && attrs.kind != NodeKind::Dir {
-            return err(Errno::ENOTDIR);
-        }
         // The VM runs as root, so read/write are always granted; execute still
         // requires at least one execute bit (even root can't exec a plain file).
         if mode & X_OK != 0 && attrs.mode & 0o111 == 0 {
@@ -1676,5 +1748,261 @@ mod tests {
         let (_k, _mem, mut cx) = setup();
         assert_eq!(Kernel::sys_umask(&mut cx, 0o077), 0o022);
         assert_eq!(Kernel::sys_umask(&mut cx, 0o022), 0o077);
+    }
+}
+
+/// A trailing slash on a path, through the real dispatcher on a tmpfs root:
+/// it follows a final symlink to a directory even where the call otherwise
+/// doesn't follow, and the name-changing calls apply `fs/namei.c`'s rules.
+#[cfg(test)]
+mod slash_tests {
+    use super::super::testutil::{BASE, DummyVcpu, call, e, put_str, setup};
+    use super::{AT_FDCWD, Kernel, ServiceCtx};
+    use crate::abi::arch::Sysno;
+    use crate::abi::errno::Errno;
+    use crate::fs::NodeKind;
+    use crate::vcpu::GuestMemory;
+
+    const FD: u64 = AT_FDCWD as u64;
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const AT_REMOVEDIR: u64 = 0x200;
+    // aarch64's spellings (the test kernel's arch).
+    const O_DIRECTORY: u64 = 0o40000;
+    const O_NOFOLLOW: u64 = 0o100000;
+    const O_CREAT: u64 = 0o100;
+    const O_WRONLY: u64 = 1;
+    const P1: u64 = BASE;
+    const P2: u64 = BASE + 0x100;
+    const BUF: u64 = BASE + 0x200;
+
+    struct T {
+        k: Kernel,
+        mem: GuestMemory,
+        v: DummyVcpu,
+        cx: ServiceCtx,
+    }
+
+    impl T {
+        /// `/d` (with `/d/x`), `/f`, and links `/ld -> d`, `/lld -> ld`,
+        /// `/lf -> f`, `/dangling -> missing`.
+        fn new() -> Self {
+            let (k, mem, v, cx) = setup();
+            {
+                let mut vfs = k.vfs.lock().unwrap();
+                vfs.mkdir("/d", 0o755).unwrap();
+                vfs.create("/d/x", 0o644).unwrap();
+                vfs.create("/f", 0o644).unwrap();
+                vfs.symlink("d", "/ld").unwrap();
+                vfs.symlink("ld", "/lld").unwrap();
+                vfs.symlink("f", "/lf").unwrap();
+                vfs.symlink("missing", "/dangling").unwrap();
+            }
+            Self { k, mem, v, cx }
+        }
+        fn sys(&mut self, s: Sysno, a: [u64; 6]) -> i64 {
+            call(&self.k, &mut self.cx, &mut self.mem, &mut self.v, s, a)
+        }
+        fn path(&mut self, p: &str) -> u64 {
+            put_str(&mut self.mem, P1, p);
+            P1
+        }
+        fn paths(&mut self, a: &str, b: &str) -> (u64, u64) {
+            put_str(&mut self.mem, P1, a);
+            put_str(&mut self.mem, P2, b);
+            (P1, P2)
+        }
+        /// `fstatat(path, flags)`: the inode, or the error.
+        fn stat(&mut self, p: &str, flags: u64) -> Result<u64, i64> {
+            let p = self.path(p);
+            match self.sys(Sysno::Newfstatat, [FD, p, BUF, flags, 0, 0]) {
+                0 => Ok(self.mem.read_u64(BUF + 8).unwrap()),
+                r => Err(r),
+            }
+        }
+        fn kind(&self, p: &str) -> Option<NodeKind> {
+            self.k.vfs.lock().unwrap().stat(p).map(|a| a.kind)
+        }
+    }
+
+    #[test]
+    fn nofollow_lookups_follow_through_a_trailing_slash() {
+        let mut t = T::new();
+        let dir = t.stat("/d", 0).unwrap();
+        let link = t.stat("/ld", AT_SYMLINK_NOFOLLOW).unwrap();
+        assert_ne!(link, dir);
+        for p in ["/ld/", "/lld/", "/ld//", "ld/", "/ld/."] {
+            assert_eq!(t.stat(p, AT_SYMLINK_NOFOLLOW), Ok(dir), "lstat {p}");
+        }
+        for p in ["/lf/", "/f/"] {
+            assert_eq!(
+                t.stat(p, AT_SYMLINK_NOFOLLOW),
+                Err(e(Errno::ENOTDIR)),
+                "{p}"
+            );
+            assert_eq!(t.stat(p, 0), Err(e(Errno::ENOTDIR)), "{p}");
+        }
+        assert_eq!(
+            t.stat("/dangling/", AT_SYMLINK_NOFOLLOW),
+            Err(e(Errno::ENOENT))
+        );
+
+        // open: O_NOFOLLOW only refuses a final link the slash doesn't follow.
+        let p = t.path("/ld");
+        assert_eq!(
+            t.sys(Sysno::Openat, [FD, p, O_NOFOLLOW, 0, 0, 0]),
+            e(Errno::ELOOP)
+        );
+        let p = t.path("/ld/");
+        let fd = t.sys(Sysno::Openat, [FD, p, O_NOFOLLOW | O_DIRECTORY, 0, 0, 0]);
+        assert!(fd >= 0, "open(ld/, O_NOFOLLOW|O_DIRECTORY) = {fd}");
+        let p = t.path("/lld/");
+        assert!(t.sys(Sysno::Openat, [FD, p, O_NOFOLLOW, 0, 0, 0]) >= 0);
+        let p = t.path("/lf/");
+        assert_eq!(
+            t.sys(Sysno::Openat, [FD, p, O_NOFOLLOW, 0, 0, 0]),
+            e(Errno::ENOTDIR)
+        );
+        for name in ["/new/", "/f/", "/d/"] {
+            let p = t.path(name);
+            let r = t.sys(Sysno::Openat, [FD, p, O_CREAT | O_WRONLY, 0o644, 0, 0]);
+            assert_eq!(r, e(Errno::EISDIR), "open({name}, O_CREAT)");
+        }
+        assert_eq!(t.kind("/new"), None);
+
+        // readlink: "link/" is the directory, which isn't a link.
+        let p = t.path("/ld");
+        assert_eq!(t.sys(Sysno::Readlinkat, [FD, p, BUF, 64, 0, 0]), 1);
+        let p = t.path("/ld/");
+        assert_eq!(
+            t.sys(Sysno::Readlinkat, [FD, p, BUF, 64, 0, 0]),
+            e(Errno::EINVAL)
+        );
+        let p = t.path("/lf/");
+        assert_eq!(
+            t.sys(Sysno::Readlinkat, [FD, p, BUF, 64, 0, 0]),
+            e(Errno::ENOTDIR)
+        );
+
+        // utimensat(AT_SYMLINK_NOFOLLOW) on "link/" stamps the directory.
+        t.mem.write_init(BUF, &[0; 32]).unwrap();
+        t.mem
+            .write_init(BUF + 16, &77_777u64.to_le_bytes())
+            .unwrap();
+        let p = t.path("/ld/");
+        assert_eq!(
+            t.sys(Sysno::Utimensat, [FD, p, BUF, AT_SYMLINK_NOFOLLOW, 0, 0]),
+            0
+        );
+        let mtime = |t: &T, p: &str| t.k.vfs.lock().unwrap().stat(p).unwrap().mtime;
+        assert_eq!(mtime(&t, "/d"), 77_777);
+        assert_ne!(mtime(&t, "/ld"), 77_777);
+        let p = t.path("/lf/");
+        let r = t.sys(Sysno::Utimensat, [FD, p, BUF, AT_SYMLINK_NOFOLLOW, 0, 0]);
+        assert_eq!(r, e(Errno::ENOTDIR));
+
+        // The following calls refuse "file/" too.
+        let p = t.path("/f/");
+        assert_eq!(
+            t.sys(Sysno::Truncate, [p, 0, 0, 0, 0, 0]),
+            e(Errno::ENOTDIR)
+        );
+        assert_eq!(
+            t.sys(Sysno::Fchmodat, [FD, p, 0o600, 0, 0, 0]),
+            e(Errno::ENOTDIR)
+        );
+        let r = t.sys(Sysno::Fchownat, [FD, p, 0, 0, AT_SYMLINK_NOFOLLOW, 0]);
+        assert_eq!(r, e(Errno::ENOTDIR));
+        assert_eq!(
+            t.sys(Sysno::Faccessat, [FD, p, 0, 0, 0, 0]),
+            e(Errno::ENOTDIR)
+        );
+        let p = t.path("/ld/");
+        assert_eq!(t.sys(Sysno::Faccessat, [FD, p, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn removing_and_renaming_with_a_trailing_slash() {
+        let mut t = T::new();
+        for (name, want) in [
+            ("/f/", Errno::ENOTDIR),
+            ("/lf/", Errno::ENOTDIR),
+            ("/ld/", Errno::ENOTDIR),
+            ("/d/", Errno::EISDIR),
+            ("/nothing/", Errno::ENOENT),
+        ] {
+            let p = t.path(name);
+            assert_eq!(
+                t.sys(Sysno::Unlinkat, [FD, p, 0, 0, 0, 0]),
+                e(want),
+                "unlink {name}"
+            );
+        }
+        for name in ["/ld/", "/f/"] {
+            let p = t.path(name);
+            let r = t.sys(Sysno::Unlinkat, [FD, p, AT_REMOVEDIR, 0, 0, 0]);
+            assert_eq!(r, e(Errno::ENOTDIR), "rmdir {name}");
+        }
+        assert_eq!(t.kind("/f"), Some(NodeKind::File));
+        assert_eq!(t.kind("/ld"), Some(NodeKind::Symlink));
+        assert_eq!(t.kind("/d"), Some(NodeKind::Dir));
+        let p = t.path("/new/");
+        assert_eq!(t.sys(Sysno::Mkdirat, [FD, p, 0o755, 0, 0, 0]), 0);
+        assert_eq!(t.sys(Sysno::Unlinkat, [FD, p, AT_REMOVEDIR, 0, 0, 0]), 0);
+        assert_eq!(t.kind("/new"), None);
+
+        for (a, b) in [("/f/", "/g"), ("/f", "/g/"), ("/ld/", "/g"), ("/lf", "/g/")] {
+            let (pa, pb) = t.paths(a, b);
+            let r = t.sys(Sysno::Renameat2, [FD, pa, FD, pb, 0, 0]);
+            assert_eq!(r, e(Errno::ENOTDIR), "rename {a} {b}");
+        }
+        assert_eq!(t.kind("/g"), None);
+        // RENAME_EXCHANGE: a slash on a target that isn't a directory.
+        let (pa, pb) = t.paths("/d", "/f/");
+        assert_eq!(
+            t.sys(Sysno::Renameat2, [FD, pa, FD, pb, 2, 0]),
+            e(Errno::ENOTDIR)
+        );
+        let (pa, pb) = t.paths("/d/", "/e/");
+        assert_eq!(t.sys(Sysno::Renameat2, [FD, pa, FD, pb, 0, 0]), 0);
+        assert_eq!(t.kind("/e"), Some(NodeKind::Dir));
+
+        // Making a non-directory "name/": EEXIST if it's there, else ENOENT.
+        let (pt, pn) = t.paths("e", "/s/");
+        assert_eq!(
+            t.sys(Sysno::Symlinkat, [pt, FD, pn, 0, 0, 0]),
+            e(Errno::ENOENT)
+        );
+        let (pt, pn) = t.paths("e", "/f/");
+        assert_eq!(
+            t.sys(Sysno::Symlinkat, [pt, FD, pn, 0, 0, 0]),
+            e(Errno::EEXIST)
+        );
+        let p = t.path("/n/");
+        let r = t.sys(Sysno::Mknodat, [FD, p, 0o010_644, 0, 0, 0]);
+        assert_eq!(r, e(Errno::ENOENT));
+        let (po, pn) = t.paths("/f", "/h/");
+        assert_eq!(
+            t.sys(Sysno::Linkat, [FD, po, FD, pn, 0, 0]),
+            e(Errno::ENOENT)
+        );
+        let (po, pn) = t.paths("/f", "/e/");
+        assert_eq!(
+            t.sys(Sysno::Linkat, [FD, po, FD, pn, 0, 0]),
+            e(Errno::EEXIST)
+        );
+        let (po, pn) = t.paths("/lld/", "/h");
+        // `/lld -> ld -> d`, and `/d` moved: a slash follows it to nothing.
+        assert_eq!(
+            t.sys(Sysno::Linkat, [FD, po, FD, pn, 0, 0]),
+            e(Errno::ENOENT)
+        );
+        let (po, pn) = t.paths("/e/", "/h");
+        assert_eq!(
+            t.sys(Sysno::Linkat, [FD, po, FD, pn, 0, 0]),
+            e(Errno::EPERM)
+        );
+        for name in ["/s", "/n", "/h"] {
+            assert_eq!(t.kind(name), None, "{name}");
+        }
     }
 }

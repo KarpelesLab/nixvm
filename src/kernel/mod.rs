@@ -8997,7 +8997,10 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        let abs = self.resolve_path(cx, AT_FDCWD, &rel);
+        let abs = match self.lookup_at(vfs, cx, AT_FDCWD, &rel, true) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         match self.vfs_truncate(vfs, &abs, len) {
             Ok(()) => 0,
             Err(e) => io_errno(&e),
@@ -9294,15 +9297,17 @@ impl Kernel {
         if orel.is_empty() && flags & AT_EMPTY_PATH == 0 {
             return err(Errno::ENOENT);
         }
-        let mut old_abs = self.resolve_path(cx, olddirfd, &orel);
-        // AT_SYMLINK_FOLLOW links the symlink's target instead of the link.
-        if flags & AT_SYMLINK_FOLLOW != 0 {
-            old_abs = match self.follow_or_eloop(vfs, cx, &old_abs) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-        }
+        // AT_SYMLINK_FOLLOW links the symlink's target instead of the link
+        // (as does a trailing slash, to a directory — EPERM below).
+        let old_abs = match self.lookup_at(vfs, cx, olddirfd, &orel, flags & AT_SYMLINK_FOLLOW != 0)
+        {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         let new_abs = self.resolve_path(cx, newdirfd, &nrel);
+        if Self::trailing_slash(&nrel) {
+            return Self::create_with_slash(vfs, &new_abs);
+        }
         // Naming an unnamed (O_TMPFILE) or unlinked file moves it into place.
         if let Some(r) = self.link_orphan(vfs, cx, &old_abs, &new_abs) {
             return r;
@@ -10472,8 +10477,15 @@ impl Kernel {
         if let Some(w) = cx.cur.fifo_wait {
             return self.open_fifo(cx, w.node, flags);
         }
-        // A trailing slash on the guest path demands a directory target.
-        let had_slash = rel.len() > 1 && rel.ends_with('/');
+        // A trailing slash on the guest path demands a directory target, and
+        // follows a final symlink to one even under O_NOFOLLOW (`find
+        // link-to-dir/` opens its start with O_NOFOLLOW|O_DIRECTORY).
+        let had_slash = Self::trailing_slash(rel);
+        // open(2) can't make the directory "name/" asks for: EISDIR, whether
+        // or not something is there (Linux's `open_last_lookups`).
+        if had_slash && flags & O_CREAT != 0 {
+            return err(Errno::EISDIR);
+        }
         let resolved = self.resolve_path(cx, dirfd, rel);
         // O_TMPFILE (the __O_TMPFILE bit, same on both arches): an unnamed file
         // in the directory `rel` names (see `orphan.rs`).
@@ -10489,6 +10501,7 @@ impl Kernel {
         // rather than following it (a security check `open`ers rely on). Checked
         // against the *unfollowed* path; intermediate symlinks still resolve.
         if flags & o_nofollow != 0
+            && !had_slash
             && vfs
                 .stat(&resolved)
                 .is_some_and(|a| a.kind == NodeKind::Symlink)
@@ -10591,11 +10604,6 @@ impl Kernel {
         match found {
             None => {
                 if flags & O_CREAT != 0 {
-                    // Creating a name with a trailing slash asks for a directory,
-                    // which open(2) can't make → ENOTDIR (Linux via ENOTDIR/EISDIR).
-                    if had_slash {
-                        return err(Errno::ENOTDIR);
-                    }
                     if let Err(e) = vfs.create(&abs, (mode & 0o7777) as u32 & !cx.cur.umask) {
                         return io_errno(&e);
                     }
@@ -11244,25 +11252,18 @@ impl Kernel {
             }
             return Self::fd_attrs(vfs, cx, dirfd as i32);
         }
-        let had_slash = rel.len() > 1 && rel.ends_with('/');
-        let mut abs = self.resolve_path(cx, dirfd, &rel);
         // A trailing slash makes the last component a directory to look up,
-        // so a symlink there is followed even by lstat (Linux's
-        // LOOKUP_FOLLOW | LOOKUP_DIRECTORY): `lstat("link-to-dir/")` is the
-        // directory. Wine stats its `dosdevices/c:/` that way.
-        if flags & AT_SYMLINK_NOFOLLOW == 0 || had_slash {
-            abs = self.follow_or_eloop(vfs, cx, &abs)?;
-        }
-        let Some(attrs) = vfs.stat(&abs) else {
+        // so a symlink there is followed even by lstat (see `lookup_at`):
+        // `lstat("link-to-dir/")` is the directory. Wine stats its
+        // `dosdevices/c:/` that way.
+        let abs = self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+        vfs.stat(&abs).ok_or_else(|| {
             if self.has_nondir_component(vfs, &abs) {
-                return Err(err(Errno::ENOTDIR));
+                err(Errno::ENOTDIR)
+            } else {
+                err(Errno::ENOENT)
             }
-            return Err(err(Errno::ENOENT));
-        };
-        if had_slash && attrs.kind != NodeKind::Dir {
-            return Err(err(Errno::ENOTDIR));
-        }
-        Ok(attrs)
+        })
     }
 
     /// `newfstatat(dirfd, path, statbuf, flags)`.
@@ -11649,6 +11650,41 @@ impl Kernel {
             }
         }
         Err(err(Errno::ELOOP))
+    }
+
+    /// Whether a guest path ends in a slash ("name/"), which makes its last
+    /// component a directory to look up — Linux's `LOOKUP_FOLLOW |
+    /// LOOKUP_DIRECTORY` in `lookup_last`. [`Self::resolve_path`] normalizes
+    /// the slash away, so a caller checks the raw path. `/` alone isn't one.
+    pub(super) fn trailing_slash(rel: &str) -> bool {
+        rel.len() > 1 && rel.ends_with('/')
+    }
+
+    /// Resolve `rel` against `dirfd` to the node a syscall acts on: the final
+    /// component itself unless `follow`, its symlink chain followed (`ELOOP`
+    /// on a loop) if `follow`. A path ending in `/` (or `/.`) names a
+    /// directory, so its last link is followed whatever `follow` says —
+    /// `lstat("link/")`, `open("link/", O_NOFOLLOW)` and `readlink("link/")`
+    /// all reach the directory — and what isn't one is `ENOTDIR`. A missing
+    /// node is left to the caller (`ENOENT`, or a name to create).
+    pub(super) fn lookup_at(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        dirfd: i64,
+        rel: &str,
+        follow: bool,
+    ) -> Result<String, i64> {
+        let dir = Self::trailing_slash(rel) || rel == "." || rel.ends_with("/.");
+        let abs = self.resolve_path(cx, dirfd, rel);
+        if !follow && !dir {
+            return Ok(abs);
+        }
+        let abs = self.follow_or_eloop(vfs, cx, &abs)?;
+        if dir && vfs.stat(&abs).is_some_and(|a| a.kind != NodeKind::Dir) {
+            return Err(err(Errno::ENOTDIR));
+        }
+        Ok(abs)
     }
 
     /// Follow the final-component symlink chain (bounded), returning the target.

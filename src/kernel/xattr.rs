@@ -162,12 +162,7 @@ impl Kernel {
                         from_fd(dirfd as i32)?
                     }
                 } else {
-                    let abs = self.resolve_path(cx, dirfd, &rel);
-                    let abs = if nofollow {
-                        abs
-                    } else {
-                        self.follow_or_eloop(vfs, cx, &abs)?
-                    };
+                    let abs = self.lookup_at(vfs, cx, dirfd, &rel, !nofollow)?;
                     Node::Path(abs, NodeKind::File)
                 }
             }
