@@ -251,8 +251,10 @@ static void *own_filter(void *a) {
   return 0;
 }
 
+static volatile long kill_me_tid;
 static void *kill_me(void *a) {
   (void)a;
+  kill_me_tid = syscall(SYS_gettid);
   install(__NR_getppid, SECCOMP_RET_KILL_THREAD, 0);
   syscall(__NR_getppid);
   return (void *)1; /* not reached */
@@ -287,8 +289,18 @@ static int api_child(void) {
   if (tid == getpid()) return 5;
   /* KILL_THREAD ends the thread only. */
   pthread_create(&t, 0, kill_me, 0);
+#ifdef __GLIBC__
   pthread_join(t, &ok);
   if (ok == (void *)1) return 6;
+#else
+  /* musl's pthread_join waits for what a thread's own exit path writes,
+   * which a killed thread never runs: wait for the kernel to end it. */
+  for (int i = 0; i < 5000; i++) {
+    if (kill_me_tid && syscall(SYS_tgkill, getpid(), kill_me_tid, 0) != 0) break;
+    usleep(1000);
+  }
+  if (!kill_me_tid || syscall(SYS_tgkill, getpid(), kill_me_tid, 0) == 0) return 6;
+#endif
   /* Flag combinations. */
   errno = 0;
   if (install(__NR_getpid, SECCOMP_RET_ALLOW, SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV) != -1 ||
@@ -393,6 +405,8 @@ int main(void) {
   CHECK(n.data.nr == __NR_getppid, "notif nr %d", n.data.nr);
 #ifdef __x86_64__
   CHECK(n.data.arch == 0xc000003e, "arch %#x", n.data.arch);
+#elif defined(__arm__)
+  CHECK(n.data.arch == 0x40000028, "arch %#x", n.data.arch); /* AUDIT_ARCH_ARM */
 #endif
   struct pollfd p = {l, POLLIN | POLLOUT, 0};
   CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLOUT, "POLLOUT while unanswered: %#x", p.revents);
