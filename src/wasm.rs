@@ -357,8 +357,8 @@ mod browser {
 
         /// Boot an image from an archive: `docker save` output (gzipped or
         /// not) or an OCI image layout tar, taking `arch`'s image
-        /// (`amd64`/`arm64`) where it holds several. Otherwise as
-        /// [`Terminal::from_image`].
+        /// (`amd64`/`arm64`, or 32-bit ARM's `armv7`/`armv6`) where it holds
+        /// several. Otherwise as [`Terminal::from_image`].
         pub fn from_image_archive(
             archive: &[u8],
             arch: &str,
@@ -366,9 +366,9 @@ mod browser {
             env: Vec<String>,
         ) -> Result<Terminal, JsError> {
             console_error_panic_hook::set_once();
-            let arch = Arch::from_name(arch)
+            let arch = crate::oci::Platform::from_name(arch)
                 .ok_or_else(|| JsError::new(&format!("unknown architecture {arch:?}")))?;
-            let image = crate::oci::Image::from_archive(archive, arch)
+            let image = crate::oci::Image::from_archive_for(archive, arch)
                 .map_err(|e| JsError::new(&e.to_string()))?;
             Self::boot_image(&image, args, env)
         }
@@ -866,14 +866,15 @@ mod browser {
     #[wasm_bindgen]
     impl ImagePull {
         /// Start pulling `name` (`alpine:3.20`, `ghcr.io/o/i:tag`) for a
-        /// guest of `arch` (`amd64` or `arm64`).
+        /// guest of `arch` (`amd64`, `arm64`, or 32-bit ARM's
+        /// `armv7`/`armv6`).
         #[wasm_bindgen(constructor)]
         pub fn new(name: &str, arch: &str) -> Result<ImagePull, JsError> {
             console_error_panic_hook::set_once();
-            let arch = Arch::from_name(arch)
+            let arch = crate::oci::Platform::from_name(arch)
                 .ok_or_else(|| JsError::new(&format!("unknown architecture {arch:?}")))?;
-            let inner =
-                crate::oci::Pull::new(name, arch).map_err(|e| JsError::new(&e.to_string()))?;
+            let inner = crate::oci::Pull::for_platform(name, arch)
+                .map_err(|e| JsError::new(&e.to_string()))?;
             Ok(Self {
                 mode: PullMode::Page(inner),
             })

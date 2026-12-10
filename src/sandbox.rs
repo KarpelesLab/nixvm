@@ -154,6 +154,10 @@ pub struct Config {
     /// ([`SandboxBuilder::arch`]); then a PID-1 binary for another
     /// architecture is an error instead of switching the guest arch.
     pub arch_explicit: bool,
+    /// For an image root ([`RootSource::Oci`]): the platform whose build to
+    /// take; `None` is [`Config::arch`]'s ([`SandboxBuilder::platform`]).
+    #[cfg(feature = "oci")]
+    pub platform: Option<crate::oci::Platform>,
     /// Force the software interpreter instead of the best hardware backend.
     /// Used by CI, the browser (wasm) target, and for portability.
     pub prefer_interp: bool,
@@ -234,6 +238,8 @@ impl Default for SandboxBuilder {
                 limits: crate::limits::Limits::for_this_host(),
                 arch,
                 arch_explicit: false,
+                #[cfg(feature = "oci")]
+                platform: None,
                 prefer_interp: false,
                 binds: Vec::new(),
                 mounts: Vec::new(),
@@ -513,7 +519,23 @@ impl SandboxBuilder {
         self.config.arch = arch;
         self.config.arch_explicit = true;
         self.config.image.arch = arch;
+        #[cfg(feature = "oci")]
+        {
+            self.config.platform = None;
+        }
         self
+    }
+
+    /// Take `platform`'s build of the image ([`SandboxBuilder::image`]), and
+    /// run the guest as its architecture ([`SandboxBuilder::arch`] with
+    /// [`Platform::arch`](crate::oci::Platform::arch)): `linux/arm/v7`'s
+    /// boots on [`Arch::Aarch64`], its 32-bit programs run as such.
+    #[cfg(feature = "oci")]
+    #[must_use]
+    pub fn platform(self, platform: crate::oci::Platform) -> Self {
+        let mut b = self.arch(platform.arch());
+        b.config.platform = Some(platform);
+        b
     }
 
     /// Run a Docker/OCI image: a registry name or an archive path (see
@@ -907,28 +929,29 @@ impl Sandbox {
     }
 
     /// Load the image a [`RootSource::Oci`] names: an archive or layout on
-    /// disk, else a pull from its registry. Unless the guest architecture was
-    /// set explicitly, an image without one for this host's runs as the other
-    /// (on the interpreter).
+    /// disk, else a pull from its registry, taking [`Config::platform`]'s
+    /// build when set. Unless the guest architecture was set explicitly, an
+    /// image without one for this host's runs as the other (on the
+    /// interpreter).
     #[cfg(feature = "oci")]
     fn load_image(&self, name: &str) -> Result<crate::oci::Image, Error> {
-        use crate::oci::{Image, OciError};
+        use crate::oci::{Image, OciError, Platform};
         let arch = self.config.arch;
         let other = match arch {
             Arch::X86_64 => Arch::Aarch64,
             Arch::Aarch64 => Arch::X86_64,
         };
         let local = Path::new(name);
-        let load = |a: Arch| -> Result<Image, OciError> {
+        let load = |p: Platform| -> Result<Image, OciError> {
             if local.is_dir() {
-                return Image::from_dir(local, a);
+                return Image::from_dir_for(local, p);
             }
             if local.is_file() {
-                return Image::from_archive(&std::fs::read(local)?, a);
+                return Image::from_archive_for(&std::fs::read(local)?, p);
             }
             #[cfg(feature = "fetch")]
             {
-                crate::oci::pull(name, a)
+                crate::oci::pull_platform(name, p)
             }
             #[cfg(not(feature = "fetch"))]
             {
@@ -937,8 +960,8 @@ impl Sandbox {
                 )))
             }
         };
-        match load(arch) {
-            Err(OciError::Platform(_)) if !self.config.arch_explicit => Ok(load(other)?),
+        match load(self.config.platform.unwrap_or(arch.into())) {
+            Err(OciError::Platform(_)) if !self.config.arch_explicit => Ok(load(other.into())?),
             r => Ok(r?),
         }
     }
