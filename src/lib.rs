@@ -19,9 +19,10 @@
 //! * [`sandbox`]— the public [`Sandbox`] builder that wires it all together.
 //!
 //! `unsafe` is confined to the hardware backends (`vcpu::hvf`, `vcpu::kvm`)
-//! and the host OS layer: on a Linux-ABI host (glibc, musl, or the libc-free
-//! `x86_64-unknown-linux-fullrust`), the system calls `std` doesn't wrap are
-//! made directly by `linux_raw`, never through libc.
+//! and the host OS layer: what `std` doesn't wrap goes through the `oscall`
+//! crate, which on a Linux-ABI host (glibc, musl, or the libc-free
+//! `x86_64-unknown-linux-fullrust`) makes the system calls directly, never
+//! through libc.
 //!
 //! ```no_run
 //! use nixvm::Sandbox;
@@ -49,8 +50,6 @@ mod http;
 pub mod image;
 pub mod kernel;
 pub mod limits;
-#[cfg(nixvm_linux)]
-pub(crate) mod linux_raw;
 pub mod loader;
 #[cfg(feature = "oci")]
 pub mod oci;
