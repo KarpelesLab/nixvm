@@ -116,6 +116,15 @@ and arm64) are built with [fullrust](https://github.com/KarpelesLab/fullrust):
 fully static, with no libc at all, so they run on any Linux kernel. They
 include the `oci` and `fetch` features (`nixvm run --image`, `nixvm pull`).
 
+A release binary says which one it is (`nixvm --version` →
+`nixvm 0.0.11 (linux-x86_64)`; a build from source says `(built from
+source)`) and updates itself when asked: `nixvm update` fetches the latest
+release's archive for its platform, checks it against the release's
+`SHA256SUMS`, test-runs the new `nixvm --version`, and atomically replaces
+the executable (only `nixvm`: `run-elf` / `run-elf-x86` aren't touched).
+`nixvm update --check` only reports. nixvm never checks for updates on its
+own, and builds from source don't update themselves.
+
 On macOS/arm64, aarch64 guests run on Hypervisor.framework once the binary is
 codesigned with the `com.apple.security.hypervisor` entitlement (the released
 macOS binaries are); an unsigned one quietly uses the interpreter:

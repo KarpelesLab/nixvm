@@ -3,10 +3,18 @@ name: Release binaries
 # Fires whenever a GitHub Release is published. release-plz creates the
 # release on its own (see release-plz.yml); this workflow attaches the
 # cross-built nixvm binaries (the `nixvm` CLI plus the `run-elf` / `run-elf-x86`
-# dev harnesses).
+# dev harnesses) and a `SHA256SUMS` of the archives.
 #
 # Also exposed via workflow_dispatch so a failed asset upload can be
 # retried against an existing release without re-tagging.
+#
+# Assets: `nixvm-<tag>-<platform>.tar.gz` (platform: linux-x86_64,
+# linux-aarch64, macos-universal), each holding bin/{nixvm,run-elf,run-elf-x86},
+# README.md and LICENSE; and `SHA256SUMS` (`sha256sum` output over them).
+# These builds are official: `NIXVM_RELEASE_TARGET=<platform>` at compile
+# time, so `nixvm --version` names the platform and `nixvm update` can find
+# its archive in a later release, check it against SHA256SUMS and install
+# its bin/nixvm (src/update.rs). Keep the names in step with that.
 
 on:
   release:
@@ -28,6 +36,14 @@ env:
   # different paths in the event payload.
   TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
+# release-plz both publishes the release (which fires `release`) and
+# dispatches this workflow: let one run for a tag finish before the next
+# starts, so their uploads never interleave and the last SHA256SUMS
+# published is of the archives published with it.
+concurrency:
+  group: release-binaries-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
 jobs:
   # Linux binaries are built with fullrust (github.com/KarpelesLab/fullrust):
   # static, no libc at all; they need only a Linux kernel. KVM, passthrough
@@ -46,15 +62,47 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The release's own source, also when dispatched by hand.
+          ref: refs/tags/${{ env.TAG }}
+
+      # `nixvm update` requires the new binary's `--version` to be the
+      # release's version.
+      - name: The tag matches Cargo.toml
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $version"
+            exit 1
+          fi
 
       # The image substitutes its libc-free getrandom/socket2 through a
       # [patch.crates-io], so no `--locked`. `oci,fetch` give the CLI
-      # `nixvm run --image` / `nixvm pull`.
+      # `nixvm run --image` / `nixvm pull` / `nixvm update`. The build runs in
+      # the toolchain's container, which doesn't see this job's environment:
+      # NIXVM_RELEASE_TARGET (marks the build official) goes in through
+      # cargo's `[env]` table instead (no spaces: the action word-splits args).
       - name: Build binaries (fullrust)
         uses: KarpelesLab/fullrust@master
         with:
           target: ${{ matrix.target }}
-          args: --release --bins --features oci,fetch
+          args: --release --bins --features oci,fetch --config env.NIXVM_RELEASE_TARGET="${{ matrix.asset_suffix }}"
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/nixvm"
+          want="nixvm ${TAG#v} (${{ matrix.asset_suffix }})"
+          if [ "${{ matrix.target }}" = x86_64-unknown-linux-fullrust ]; then
+            got=$("$bin" --version)
+            echo "$got"
+            [ "$got" = "$want" ] || { echo "::error::--version says '$got', not '$want'"; exit 1; }
+          else
+            # No arm64 to run it on here: the platform name must be in it.
+            grep -qaF "${{ matrix.asset_suffix }}" "$bin" ||
+              { echo "::error::$bin isn't marked ${{ matrix.asset_suffix }}"; exit 1; }
+          fi
 
       - name: Stage archive contents
         shell: bash
@@ -68,24 +116,24 @@ jobs:
           ls -R staging
 
       - name: Pack archive
-        id: pack
         shell: bash
         run: |
-          asset="nixvm-${TAG}-${{ matrix.asset_suffix }}.tar.gz"
-          tar -C staging -czf "${asset}" .
-          echo "asset=${asset}" >> "$GITHUB_OUTPUT"
+          mkdir -p dist
+          tar -C staging -czf "dist/nixvm-${TAG}-${{ matrix.asset_suffix }}.tar.gz" .
 
-      - name: Upload to release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${TAG}" "${{ steps.pack.outputs.asset }}" --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nixvm-${{ matrix.asset_suffix }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
 
   build-macos-universal:
     name: build macos universal
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -96,10 +144,13 @@ jobs:
         with:
           key: macos-universal
 
+      # `oci,fetch` as on Linux: `nixvm run --image`, `pull` and `update`.
       - name: Build both Apple slices
+        env:
+          NIXVM_RELEASE_TARGET: macos-universal
         run: |
           for t in x86_64-apple-darwin aarch64-apple-darwin; do
-            cargo build --release --bins --target "$t"
+            cargo build --release --bins --features oci,fetch --target "$t"
           done
 
       - name: Lipo into universal binaries
@@ -116,19 +167,59 @@ jobs:
       # Ad-hoc sign with the hypervisor entitlement: on Apple Silicon the
       # binaries then run guests on Hypervisor.framework (without it they fall
       # back to the interpreter). The x86_64 slice has no HVF and ignores it.
+      # The signature is inside the Mach-O, so `nixvm update` keeps it by
+      # installing the archive's bytes as they are.
       - name: Codesign with the hypervisor entitlement
         run: |
           scripts/sign-macos.sh staging/bin/nixvm staging/bin/run-elf staging/bin/run-elf-x86
           codesign -d --entitlements - staging/bin/nixvm
 
-      - name: Pack archive
-        id: pack
+      - name: Smoke test
         run: |
-          asset="nixvm-${TAG}-macos-universal.tar.gz"
-          tar -C staging -czf "${asset}" .
-          echo "asset=${asset}" >> "$GITHUB_OUTPUT"
+          got=$(staging/bin/nixvm --version)
+          want="nixvm ${TAG#v} (macos-universal)"
+          echo "$got"
+          [ "$got" = "$want" ] || { echo "::error::--version says '$got', not '$want'"; exit 1; }
+
+      - name: Pack archive
+        run: |
+          mkdir -p dist
+          tar -C staging -czf "dist/nixvm-${TAG}-macos-universal.tar.gz" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nixvm-macos-universal
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # One job publishes every archive and their SHA256SUMS together, after all
+  # the builds, so the sums are of exactly the archives uploaded with them.
+  # A failed build doesn't hold back the others (as before): the sums then
+  # cover what was built, and a re-run publishes the lot again.
+  release:
+    name: upload assets and SHA256SUMS
+    needs: [build, build-macos-universal]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nixvm-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        # Of the archives as published: the updater verifies a download
+        # before decompressing it.
+        shell: bash
+        run: |
+          cd dist
+          ls nixvm-*.tar.gz >/dev/null || { echo "::error::nothing was built"; exit 1; }
+          sha256sum nixvm-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Upload to release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${TAG}" "${{ steps.pack.outputs.asset }}" --clobber
+        run: gh release upload "${TAG}" dist/nixvm-*.tar.gz dist/SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
