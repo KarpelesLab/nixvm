@@ -864,7 +864,13 @@ impl FrameAllocator {
             }
             return;
         }
-        if let Some(old) = self.take_kept(&key) {
+        if let Some(mut old) = self.take_kept(&key) {
+            // The smaller into the larger: a file read through gives its
+            // pages up a few at a time. (Either frame of a page will do: the
+            // file never changes.)
+            if old.len() > pages.len() {
+                std::mem::swap(&mut old, &mut pages);
+            }
             for (idx, f) in old {
                 if let std::collections::btree_map::Entry::Vacant(e) = pages.entry(idx) {
                     e.insert(f);
@@ -887,6 +893,28 @@ impl FrameAllocator {
     /// reference the caller now owns).
     pub fn adopt(&mut self, key: &KeepKey) -> Option<BTreeMap<u64, u64>> {
         self.take_kept(key)
+    }
+
+    /// The frames kept of pages `[first, end)` of file `key`, taken out of
+    /// what's kept of it (each holding the reference the caller now owns):
+    /// what an object of the file that gave pages up ([`Self::keep`]) while
+    /// it lived takes back as they're needed again.
+    pub fn adopt_range(&mut self, key: &KeepKey, first: u64, end: u64) -> Vec<(u64, u64)> {
+        let Some((when, pages)) = self.kept.files.get_mut(key) else {
+            return Vec::new();
+        };
+        let idxs: Vec<u64> = pages.range(first..end).map(|(&i, _)| i).collect();
+        let got: Vec<(u64, u64)> = idxs
+            .into_iter()
+            .filter_map(|i| pages.remove(&i).map(|f| (i, f)))
+            .collect();
+        if pages.is_empty() {
+            let when = *when;
+            self.kept.files.remove(key);
+            self.kept.lru.remove(&when);
+        }
+        self.kept.pages -= got.len() as u64;
+        got
     }
 
     fn take_kept(&mut self, key: &KeepKey) -> Option<BTreeMap<u64, u64>> {
@@ -1664,6 +1692,31 @@ mod tests {
     /// `n` frames as a file's pages 0..n, each holding its one reference.
     fn file_pages(fa: &mut FrameAllocator, phys: &PhysMem, n: u64) -> BTreeMap<u64, u64> {
         (0..n).map(|i| (i, fa.alloc(phys).unwrap())).collect()
+    }
+
+    #[test]
+    fn kept_file_pages_are_given_up_in_parts_and_taken_back_in_parts() {
+        let (phys, mut fa) = pool(2048);
+        fa.set_keep_cap(64);
+        let before = fa.free_count();
+        let mut a = file_pages(&mut fa, &phys, 10);
+        let rest = a.split_off(&4);
+        fa.keep(key(1, 0), a);
+        fa.keep(key(1, 0), rest);
+        assert_eq!(fa.kept_pages(), 10, "merged");
+        let got = fa.adopt_range(&key(1, 0), 2, 6);
+        assert_eq!(got.iter().map(|p| p.0).collect::<Vec<_>>(), [2, 3, 4, 5]);
+        assert_eq!(fa.kept_pages(), 6);
+        assert!(fa.adopt_range(&key(1, 0), 2, 6).is_empty(), "taken once");
+        assert!(fa.adopt_range(&key(2, 0), 0, 10).is_empty(), "another file");
+        let tail = fa.adopt_range(&key(1, 0), 0, u64::MAX);
+        assert_eq!(tail.len(), 6);
+        assert_eq!(fa.kept_pages(), 0);
+        assert!(fa.adopt(&key(1, 0)).is_none(), "nothing left of it");
+        for (_, f) in got.into_iter().chain(tail) {
+            fa.decref(f);
+        }
+        assert_eq!(fa.free_count(), before, "all frames back");
     }
 
     #[test]
