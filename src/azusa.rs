@@ -486,6 +486,45 @@ impl Azusa {
             .command(self.pid1(command)))
     }
 
+    /// `builder` (an AzusaOS sandbox, [`Azusa::sandbox`]) given the host's
+    /// NVIDIA GPU (see [`crate::nvidia`] — **this exposes the host's NVIDIA
+    /// kernel driver to the guest**) with the userspace driver of exactly the
+    /// loaded kernel module's version: the libraries of
+    /// [`crate::nvidia::libs_package`] on the guest's `LD_LIBRARY_PATH`, and
+    /// `nvidia-smi` of [`crate::nvidia::core_package`] on its `PATH` when
+    /// that package is there too. Never another version's libraries (the
+    /// module refuses them), never the host's own.
+    ///
+    /// # Errors
+    /// Not x86-64 packages, or no package of the loaded module's version.
+    pub fn nvidia(
+        &self,
+        builder: SandboxBuilder,
+        host: crate::nvidia::NvidiaHost,
+    ) -> Result<SandboxBuilder, String> {
+        if self.arch != Arch::X86_64 {
+            return Err("NVIDIA passthrough needs x86-64 packages".into());
+        }
+        let version = host.version().to_string();
+        let libs = crate::nvidia::libs_package(&version);
+        let core = crate::nvidia::core_package(&version);
+        let mut pkgs = self.pkg_fs();
+        if pkgs.stat(&format!("{libs}/lib64")).is_none() {
+            return Err(format!(
+                "NVIDIA passthrough: the host runs NVIDIA kernel module {version}, and its \
+                 userspace driver must be that exact version, but the AzusaOS package {libs} \
+                 isn't there"
+            ));
+        }
+        let mut builder = builder
+            .nvidia(host)
+            .env_path("LD_LIBRARY_PATH", format!("{PKG_MAIN}/{libs}/lib64"));
+        if pkgs.stat(&format!("{core}/sbin")).is_some() {
+            builder = builder.env_path("PATH", format!("{PKG_MAIN}/{core}/sbin"));
+        }
+        Ok(builder)
+    }
+
     /// `root`'s filesystem for a guest of these packages: as
     /// [`Root::open`], but a [`Root::Tmpfs`] already initialized (see the
     /// [module docs](self)).

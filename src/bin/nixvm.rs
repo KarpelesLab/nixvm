@@ -10,6 +10,7 @@
 //! nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>] [-- <args>...]
 //! nixvm run --image <name> --arch armv7|armv6 [-- <args>...]   (32-bit ARM)
 //! nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>] [--no-host-pkg] [-- <cmd> [args...]]
+//! nixvm run --azusa --nvidia -- <cmd> [args...]   (the host's NVIDIA GPU: CUDA, NVENC, NVDEC)
 //! nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd> [args...]
 //! nixvm pull <name> [--arch <arch>]
 //! nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>] [--max-output <size>] [--max-fetch <size>] [--] <args...> <output>
@@ -260,6 +261,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 azusa.no_host_pkg = true;
                 i += 1;
             }
+            Some("--nvidia") => {
+                azusa.nvidia = true;
+                i += 1;
+            }
             Some("--azusa-channel") => {
                 let Some(name) = args.get(i + 1) else {
                     eprintln!("nixvm: --azusa-channel needs a channel (stable, latest, ...)");
@@ -333,6 +338,15 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
 
     let guest_arch = azusa.arch;
+    // NIXVM_NVIDIA=1 is the same opt-in as --nvidia.
+    azusa.nvidia |= std::env::var("NIXVM_NVIDIA").is_ok_and(|v| !v.is_empty() && v != "0");
+    if azusa.nvidia && !azusa.enabled {
+        eprintln!(
+            "nixvm run: --nvidia needs --azusa (the guest's NVIDIA userspace driver comes from \
+             the AzusaOS package of the host's loaded driver version)"
+        );
+        return ExitCode::FAILURE;
+    }
     if azusa.enabled {
         if image {
             eprintln!("nixvm run: --azusa and --image are different roots; pick one");
@@ -455,6 +469,9 @@ struct Azusa {
     /// `--no-host-pkg`: the package index even on a host with its own
     /// `/pkg/main`.
     no_host_pkg: bool,
+    /// `--nvidia` (`NIXVM_NVIDIA=1`): the host's NVIDIA GPU, through the
+    /// driver proxy (weaker isolation: see `nixvm::nvidia`).
+    nvidia: bool,
 }
 
 impl Azusa {
@@ -470,9 +487,20 @@ impl Azusa {
             .root
             .clone()
             .map_or(nixvm::azusa::Root::Tmpfs, nixvm::azusa::Root::Persistent);
-        self.open()?
+        // The driver first: no point setting up a root it can't run in.
+        let nvidia = if self.nvidia {
+            Some(nixvm::nvidia::probe().map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let az = self.open()?;
+        let builder = az
             .sandbox(builder, &root, command)
-            .map_err(|e| format!("the AzusaOS root: {e}"))
+            .map_err(|e| format!("the AzusaOS root: {e}"))?;
+        match nvidia {
+            Some(host) => az.nvidia(builder, host),
+            None => Ok(builder),
+        }
     }
 
     /// Open the package database (`--azusa-channel`, `--arch`).
@@ -507,7 +535,13 @@ impl Azusa {
         _builder: nixvm::sandbox::SandboxBuilder,
         _command: Vec<String>,
     ) -> Result<nixvm::sandbox::SandboxBuilder, String> {
-        let _ = (self.root, self.channel, self.arch, self.no_host_pkg);
+        let _ = (
+            self.root,
+            self.channel,
+            self.arch,
+            self.no_host_pkg,
+            self.nvidia,
+        );
         Err("--azusa: this nixvm was built without the `apkg` feature".into())
     }
 }
@@ -860,7 +894,7 @@ fn print_usage() {
          nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>]\n              \
                    [--env KEY=VAL]... [-- <args>...]\n    \
          nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>]\n              \
-                   [--no-host-pkg] [-- <cmd> [args...]]\n    \
+                   [--no-host-pkg] [--nvidia] [-- <cmd> [args...]]\n    \
          nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd>\n    \
          nixvm pull <name> [--arch <arch>]\n    \
          nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>]\n              \
@@ -894,6 +928,11 @@ fn print_usage() {
          /pkg/main is used instead (read-only, no index opened), for a guest of the\n\
          host's architecture; --no-host-pkg (or NIXVM_HOST_PKG=0) turns that off,\n\
          NIXVM_HOST_PKG=1 makes it an error when the host's can't be used.\n\
+         --nvidia (or NIXVM_NVIDIA=1, with --azusa) gives the guest the host's\n\
+         NVIDIA GPU (CUDA, NVENC, NVDEC) through a proxy of its driver, with the\n\
+         AzusaOS userspace driver of the loaded module's exact version. It exposes\n\
+         the host's NVIDIA kernel driver to the guest: weaker isolation, so not\n\
+         for input you wouldn't run on the host's GPU directly. KVM only.\n\
          convert/magick/ffprobe run the tool once on possibly hostile input, in a\n\
          throwaway AzusaOS root with no network and no host files: the files named\n\
          are copied in read-only (`-`: standard input, read whole), and only the\n\

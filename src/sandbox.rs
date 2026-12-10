@@ -176,6 +176,13 @@ pub struct Config {
     /// Extra `KEY=VALUE` entries appended to the guest environment, overriding
     /// the preconfigured defaults on a key collision.
     pub env: Vec<String>,
+    /// Directories appended to colon-separated guest environment variables
+    /// (`PATH`, `LD_LIBRARY_PATH`): `(key, dir)`, after [`Config::env`] and
+    /// an image's own environment ([`SandboxBuilder::env_path`]).
+    pub env_paths: Vec<(String, String)>,
+    /// The host's NVIDIA driver, given to the guest: off unless asked for
+    /// ([`SandboxBuilder::nvidia`]; read [`crate::nvidia`] first).
+    pub nvidia: Option<crate::nvidia::NvidiaHost>,
     /// Syscalls refused to every guest task; `None` leaves the kernel's own
     /// default (`NIXVM_DENY_SYSCALLS`).
     pub syscall_policy: Option<crate::policy::SyscallPolicy>,
@@ -247,6 +254,8 @@ impl Default for SandboxBuilder {
                 url_files: Vec::new(),
                 network: None,
                 env: Vec::new(),
+                env_paths: Vec::new(),
+                nvidia: None,
                 syscall_policy: None,
                 entrypoint: None,
                 user: None,
@@ -459,6 +468,29 @@ impl SandboxBuilder {
     #[must_use]
     pub fn env(mut self, kv: impl Into<String>) -> Self {
         self.config.env.push(kv.into());
+        self
+    }
+
+    /// Append `dir` to the guest's colon-separated variable `key` (`PATH`,
+    /// `LD_LIBRARY_PATH`): `key=dir` if nothing else sets it. Applied after
+    /// [`SandboxBuilder::env`] and an image's environment.
+    #[must_use]
+    pub fn env_path(mut self, key: impl Into<String>, dir: impl Into<String>) -> Self {
+        self.config.env_paths.push((key.into(), dir.into()));
+        self
+    }
+
+    /// Give the guest the host's NVIDIA GPU (CUDA, NVENC, NVDEC): its device
+    /// nodes, proxied to the host's driver (see [`crate::nvidia`], and
+    /// [`crate::nvidia::probe`] for `host`). **This exposes the host's NVIDIA
+    /// kernel driver to the guest**: a large attack surface, so a weaker
+    /// sandbox for hostile input. The guest needs the userspace driver of
+    /// exactly the loaded module's version (an AzusaOS root:
+    /// `azusa::Azusa::nvidia` sets that up). Needs KVM on an x86-64 Linux
+    /// host: running fails otherwise.
+    #[must_use]
+    pub fn nvidia(mut self, host: crate::nvidia::NvidiaHost) -> Self {
+        self.config.nvidia = Some(host);
         self
     }
 
@@ -734,6 +766,7 @@ impl Sandbox {
             gid,
             groups,
         } = start;
+        apply_env_paths(&mut env, &self.config.env_paths);
         if mounts.stat(&cwd).is_none() {
             mkdir_all(&mut mounts, &cwd);
         }
@@ -808,6 +841,7 @@ impl Sandbox {
         }
         self.install_network(&mut kernel);
         self.install_gpu(&kernel);
+        self.install_nvidia(&kernel, arch, backend.name())?;
         mem.calibrate_vdso(vcpu.as_ref());
         let phase = Phase::start("guest run");
         let exit_code = kernel.run(vcpu, mem)?;
@@ -1076,8 +1110,40 @@ impl Sandbox {
         kernel.set_mmap_area(img.stack_bottom, mid);
         self.install_network(&mut kernel);
         self.install_gpu(&kernel);
+        self.install_nvidia(&kernel, arch, backend.name())?;
         mem.calibrate_vdso(vcpu.as_ref());
         Ok(kernel.run(vcpu, mem)?)
+    }
+
+    /// The host's NVIDIA driver, if the builder was given it: only for an
+    /// x86-64 guest on KVM (the proxy maps device memory into the VM as
+    /// memory slots of its own).
+    #[cfg_attr(
+        not(all(nixvm_linux, target_arch = "x86_64")),
+        allow(clippy::unused_self, unused_variables)
+    )]
+    fn install_nvidia(&self, kernel: &Kernel, arch: Arch, backend: &str) -> Result<(), Error> {
+        let Some(host) = &self.config.nvidia else {
+            return Ok(());
+        };
+        if arch != Arch::X86_64 || backend != "kvm" {
+            return Err(Error::Config(format!(
+                "NVIDIA passthrough needs an x86-64 guest on KVM (this run: {arch:?} on {backend})"
+            )));
+        }
+        #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+        {
+            kernel
+                .attach_nvidia(host.clone())
+                .map_err(|e| Error::Config(format!("NVIDIA passthrough: errno {}", -e)))
+        }
+        #[cfg(not(all(nixvm_linux, target_arch = "x86_64")))]
+        {
+            let _ = host;
+            Err(Error::Config(
+                "NVIDIA passthrough needs a Linux x86-64 host".into(),
+            ))
+        }
     }
 
     /// The GPU the builder was given, else the one `NIXVM_GPU` asks for.
@@ -1367,6 +1433,22 @@ fn url_dirs(files: &[(String, crate::fs::UrlFile)]) -> Vec<(String, crate::fs::U
         let _ = dirs[i].1.add(*name, file.clone());
     }
     dirs
+}
+
+/// Append each `(key, dir)` of `paths` to `env`'s colon-separated `key`
+/// (`key=dir` when it has none).
+fn apply_env_paths(env: &mut Vec<String>, paths: &[(String, String)]) {
+    for (key, dir) in paths {
+        let prefix = format!("{key}=");
+        match env.iter_mut().find(|e| e.starts_with(&prefix)) {
+            Some(e) if e.len() > prefix.len() => {
+                e.push(':');
+                e.push_str(dir);
+            }
+            Some(e) => e.push_str(dir),
+            None => env.push(format!("{prefix}{dir}")),
+        }
+    }
 }
 
 /// Make directory `path` and its missing parents (best effort: what can't be
