@@ -176,6 +176,11 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
+        // An empty path names nothing (`unlink("")` is ENOENT, as CUDA
+        // expects before it binds its abstract socket).
+        if rel.is_empty() {
+            return err(Errno::ENOENT);
+        }
         let abs = self.resolve_path(cx, dirfd, &rel);
         if let Some(e) = Self::remove_with_slash(vfs, &rel, &abs, false) {
             return e;
