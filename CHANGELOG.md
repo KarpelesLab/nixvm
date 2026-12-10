@@ -7,6 +7,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.14](https://github.com/KarpelesLab/nixvm/compare/v0.0.13...v0.0.14) - 2026-12-10
+
+### Other
+
+- the host's whole /pkg/main is one snapshot for the run
+- an unchanging passthrough keeps the directories its walks open
+- make host::PROBE_TIMEOUT public, its docs link to host_at
+- fs, azusa: remember what an unchanging passthrough's names led to
+- use the host's own /pkg/main when it has one
+- a read-only passthrough's unchanging files as page sources
+- an ARM task's execve shows ARM's number; restarts read its state
+- restart a traced arm64 or ARM task's interrupted call as arm64 does
+- an ARM tracee and an ARM tracer see ARM registers, as on arm64
+- refuse personality(PER_LINUX32) on arm64 without AArch32
+- as_chunks in the auxv-hwcaps test helper (clippy)
+- advertise the core's own features (FP, SIMD, CRC32, LSE)
+- kernel, sandbox, vm: plumb the backend's CpuFeatures to PID 1, execve and /proc
+- loader, procfs: hwcaps and cpuinfo Features from the backend's CpuFeatures
+- a CpuFeatures each backend reports, the one source of aarch64 hwcaps
+- refuse an ARM PID 1 only when its vcpu can't run AArch32
+- run 32-bit ARM (AArch32) tasks' system calls, signals and exec
+- vcpu, loader: mark a 32-bit ARM address space; a cacheflush hook
+- module docs name private items in code spans, not links
+- note r6 for seven-word EABI syscalls in the AArch32 contract
+- unit tests for the exits, the bridge and fork
+- a pending syscall is reported again, never interrupted
+- an rsemu-backed vcpu for aarch64 guests (NIXVM_INTERP=rsemu)
+- lseek sign-extends its offset, not its fd and whence
+- is_arm32 above the test module (clippy items_after_test_module)
+- kernel, sandbox: refuse a 32-bit ARM program until a CPU runs AArch32
+- abi, loader: clippy-clean the ARM tests
+- load 32-bit ARM EABI programs as AArch32 tasks
+- the [vectors] and [sigpage] images of a 32-bit ARM task
+- the ARM EABI system-call table, for AArch32 tasks on aarch64
+- move the 32-bit table machinery out of i386.rs into arch::compat
+- --arch armv7|armhf|arm|armv6 for run --image and pull
+- sandbox, wasm: an image's 32-bit ARM build by platform
+- pull_platform/pull_image_platform; Alpine's arm/v7 root pulled for real
+- Platform (linux/arm/v7, arm/v6 besides amd64/arm64), Pull::for_platform, pull_platform
+- apkg 0.0.9; /pkg/main read-ahead on by default
+- fstool 0.5.8
+- fstool 0.5.7
+- NIXVM_TIMING and NIXVM_SYSCALL_STATS
+- read_path's doc line back above read_path
+- every read of a package file goes through the page cache
+- read a sourced file through its pages, any run of it
+- kept file pages can be taken back a run at a time
+- pass a resolved path straight through
+- a file read or write looks its file up once
+- the mount table keeps the paths it resolved lately
+- execve reads a package program through the page cache
+- a package file's pages outlive its last mapping
+- the frame pool can keep the pages of files nothing maps
+- set_detached_teardown's doc no longer links the private Vm
+- a root snapshot's files are read in place, not copied out
+- memoize link targets and answer misses without the package
+- time the package index open under NIXVM_TIMING
+- the vm teardown phase's comment names the detached close
+- leave the VM's host teardown to a throwaway process in the nixvm command
+- execve reads only the parts of an ELF file loading needs
+- copy a relocated library's data pages ahead of the stores
+- a file fault maps the whole source run around it
+- map a range of pages a chunk and a table at a time
+- per-page tables hang their chunks off shared directories
+- read a package file's first block through the page cache
+- NIXVM_SYSCALL_STATS, a per-syscall and page-fault profile at exit
+- the fair server steps in once real-time tasks had half the window
+- preempt only a guest that stayed in for a whole quantum
+- check the memslot without a lock before each run
+- move registers through kvm_run (KVM_CAP_SYNC_REGS), flush the TLB in one cr3 change
+- arm the preemption timer per quantum, not per KVM_RUN
+- sendfile appends to an O_APPEND file; copy_file_range to one is EBADF
+- read-ahead off by default until apkg reads files in parallel
+- read ahead the parts of a mapped package file the loader touches
+- phase times of a run on stderr
+- a cache refusing If-Range is asked again without it
+- a tmpfs root starts from the cached initialized root
+- the initialized-root snapshot moves from oneshot to azusa::snapshot
+- upload-artifact v7, download-artifact v8, wasm-pack without jetli
+
 ## [0.0.13](https://github.com/KarpelesLab/nixvm/compare/v0.0.12...v0.0.13) - 2026-12-10
 
 ### Other
