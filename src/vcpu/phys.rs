@@ -464,6 +464,16 @@ impl PhysMem {
         std::mem::take(&mut self.devices.lock().unwrap().retired)
     }
 
+    /// The host memory behind guest-physical `pa` of a device window, and
+    /// how many bytes of the window there are from there on; `None` if no
+    /// live window holds `pa`. The memory stays mapped while the window
+    /// lives.
+    #[must_use]
+    pub fn device_host(&self, pa: u64) -> Option<(*mut u8, u64)> {
+        let (w, off) = self.device_at(pa)?;
+        Some((w.host().wrapping_add(off), w.len() - off as u64))
+    }
+
     /// The window holding `pa`, and the offset of `pa` in it.
     fn device_at(&self, pa: u64) -> Option<(Arc<DeviceWindow>, usize)> {
         let d = self.devices.lock().unwrap();

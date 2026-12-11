@@ -170,6 +170,32 @@ impl Drop for Pinned {
     }
 }
 
+/// What `/proc/<pid>/maps` calls guest memory moved for the driver to pin
+/// ([`Kernel::nv_os_descriptor`]).
+const PINNED: &str = "/dev/nvidiactl (pinned)";
+
+/// The host memory behind guest `[start, end)` if one device window holds
+/// it all, in order (see [`Kernel::nv_os_descriptor`]).
+fn window_host(mem: &GuestMemory, start: u64, end: u64) -> Option<*mut u8> {
+    let (m, first) = mem.file_map_at(start)?;
+    let obj = m.obj?;
+    let pa = obj.device_pa()? + first * PAGE_SIZE;
+    let mut page = start + PAGE_SIZE;
+    while page < end {
+        let (m, idx) = mem.file_map_at(page)?;
+        if !m.obj.is_some_and(|o| Arc::ptr_eq(&o, &obj))
+            || idx != first + (page - start) / PAGE_SIZE
+        {
+            return None;
+        }
+        mem.page_prot(page)?;
+        page += PAGE_SIZE;
+    }
+    mem.page_prot(start)?;
+    let (host, left) = mem.phys_arc().device_host(pa)?;
+    (left >= end - start).then_some(host)
+}
+
 /// A host descriptor in place of a guest one: the guest's descriptor
 /// `guest` if it is an NVIDIA one `want` accepts, else `-1` (which the
 /// driver refuses) — never a number of nixvm's own.
@@ -598,11 +624,28 @@ impl Kernel {
     /// (`a`: `nv_ioctl_nvos02_parameters_with_fd`): the driver pins the
     /// caller's memory at `pMemory` (`cuMemHostRegister`, CUDA's own staging
     /// buffers). A guest address isn't one of nixvm's, and the guest's pages
-    /// aren't contiguous in host memory; so the range first moves to shared
-    /// host memory mapped contiguously in nixvm — its bytes copied, the
-    /// guest's mapping of it replaced by one of that memory (a device window,
-    /// shared from then on) — and the driver pins that. Only plain anonymous
-    /// memory of one protection moves; at most the guest's RAM in all.
+    /// aren't contiguous in host memory. So:
+    ///
+    /// * a range wholly in one device window — memory moved here by an
+    ///   earlier registration (registered again after
+    ///   `cuMemHostUnregister`), or a device's own memory — is given to the
+    ///   driver as the window's host memory, as it is;
+    /// * else the range moves to shared host memory mapped contiguously in
+    ///   nixvm — its bytes copied, the guest's mapping of it replaced by one
+    ///   of that memory (a device window, shared from then on) — and the
+    ///   driver pins that. Only memory whose pages are the caller's own
+    ///   moves, as Linux's pinning makes them (breaking copy-on-write):
+    ///   anonymous memory, private or shared (`MAP_SHARED|MAP_ANONYMOUS`), a
+    ///   file's private mapping, memory moved by an earlier registration;
+    ///   all of one protection, read-write; at most the guest's RAM in all.
+    ///   A file's shared mapping (a memfd's, `/dev/shm`'s, a regular
+    ///   file's) can't move — its pages are the file's, which other mappers
+    ///   and `read`/`write` see — and is refused with
+    ///   `NV_ERR_INVALID_ARGUMENT` (`CUDA_ERROR_INVALID_VALUE`, what a
+    ///   regular file's shared mapping gets on Linux).
+    ///
+    /// The moved memory stays shared after `fork` (Linux gives the child a
+    /// copy of pinned pages instead).
     fn nv_os_descriptor(
         &self,
         cx: &ServiceCtx,
@@ -629,21 +672,24 @@ impl Kernel {
             return refuse(a, "bad range");
         };
         let n = end - start;
+        if let Some(host) = window_host(mem, start, end) {
+            return Ok(self.nv_pin(file, a, host as u64 + (va - start)));
+        }
         let phys = mem.phys_arc();
         let Some(prot) = mem.page_prot(start) else {
             return refuse(a, "unmapped memory");
         };
         let mut page = start;
         while page < end {
-            // Anonymous memory: private, or shared (`MAP_SHARED|MAP_ANONYMOUS`,
-            // a shared-memory object of its own; a fork child sharing it
-            // keeps the old pages).
-            let anon = mem.file_map_at(page).is_none_or(|(m, _)| {
-                m.shared && m.dev == 1 && m.obj.as_ref().is_some_and(|o| o.is_shmem())
+            let own = mem.file_map_at(page).is_none_or(|(m, _)| {
+                // A shared anonymous mapping is a shared-memory object of its
+                // own (a fork child sharing it keeps the old pages).
+                let shared_anon = m.dev == 1 && m.obj.as_ref().is_some_and(|o| o.is_shmem());
+                !m.shared || shared_anon || &*m.name == PINNED
             });
-            if mem.page_prot(page) != Some(prot) || !anon {
+            if mem.page_prot(page) != Some(prot) || !own {
                 let what = format!(
-                    "{va:#x}+{n:#x}: not plain anonymous memory of one protection at {page:#x} \
+                    "{va:#x}+{n:#x}: not the caller's own memory of one protection at {page:#x} \
                      ({:?} {:?})",
                     mem.page_prot(page),
                     mem.file_map_at(page).map(|(m, _)| m.name),
@@ -697,20 +743,27 @@ impl Kernel {
             pgoff: 0,
             shared: true,
             maywrite: true,
-            name: "/dev/nvidiactl (pinned)".into(),
+            name: PINNED.into(),
             dev: 6,
             ino: file.inode(),
         };
         if mem.map_file(start, n, prot, map).is_err() {
             return Err(err(Errno::ENOMEM));
         }
+        Ok(self.nv_pin(file, a, host as u64 + (va - start)))
+    }
+
+    /// The OS descriptor allocation `a` made on host memory at `host` in
+    /// place of the guest's address (and no mapping descriptor).
+    fn nv_pin(&self, file: &NvFile, a: &mut [u8], host: u64) -> i64 {
+        let va = get64(a, abi::NVOS02_MEMORY);
         let guest_fd = get32(a, abi::NVOS02_FD);
-        put64(a, abi::NVOS02_MEMORY, host as u64 + (va - start));
+        put64(a, abi::NVOS02_MEMORY, host);
         put32(a, abi::NVOS02_FD, u32::MAX);
         let r = self.nv_call(file, abi::NV_ESC_RM_ALLOC_MEMORY, a);
         put64(a, abi::NVOS02_MEMORY, va);
         put32(a, abi::NVOS02_FD, guest_fd);
-        Ok(r)
+        r
     }
 
     /// `NV_ESC_RM_ALLOC`: `NVOS21_PARAMETERS` or `NVOS64_PARAMETERS` in `a`.

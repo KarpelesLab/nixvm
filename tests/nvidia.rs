@@ -362,6 +362,26 @@ fn an_interactive_vm_gets_the_gpu() {
     }
 }
 
+/// Build `tests/guest/<name>.c` as `<dir>/<name>`: `false` (having said
+/// so) if there's no gcc.
+fn compile(test: &str, name: &str, dir: &Path) -> bool {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/guest/{name}.c"));
+    match std::process::Command::new("gcc")
+        .args(["-O2", "-o"])
+        .arg(dir.join(name))
+        .arg(&src)
+        .arg("-ldl")
+        .output()
+    {
+        Ok(o) if o.status.success() => true,
+        Ok(o) => panic!("gcc: {}", String::from_utf8_lossy(&o.stderr)),
+        Err(e) => {
+            eprintln!("{test}: skipping: no gcc ({e})");
+            false
+        }
+    }
+}
+
 /// This process's CPU time (user and system, all threads), in clock ticks.
 fn cpu_ticks() -> u64 {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
@@ -378,21 +398,8 @@ fn cuda_blocking_sync_waits_without_spinning() {
         return;
     };
     let work = TempDir::new("nv-sync");
-    let prog = work.0.join("cuda_sync");
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/guest/cuda_sync.c");
-    match std::process::Command::new("gcc")
-        .args(["-O2", "-o"])
-        .arg(&prog)
-        .arg(&src)
-        .arg("-ldl")
-        .output()
-    {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => panic!("gcc: {}", String::from_utf8_lossy(&o.stderr)),
-        Err(e) => {
-            eprintln!("{test}: skipping: no gcc ({e})");
-            return;
-        }
+    if !compile(test, "cuda_sync", &work.0) {
+        return;
     }
     // The host's CPU time over the guest's waits: the guest says when they
     // begin and end; a thread watching its output takes the time then.
@@ -442,4 +449,19 @@ fn cuda_blocking_sync_waits_without_spinning() {
         cpu < wall / 3,
         "the host spun while the guest waited: {cpu:?} of CPU in {wall:?}"
     );
+}
+
+#[test]
+fn cuda_host_registration_managed_memory_and_peers() {
+    let test = "cuda_host_registration_managed_memory_and_peers";
+    let Some((az, host)) = gpu(test) else {
+        return;
+    };
+    let work = TempDir::new("nv-mem");
+    if !compile(test, "cuda_mem", &work.0) {
+        return;
+    }
+    let (code, out) = run(&az, Some(&host), &work.0, "/work/cuda_mem /work");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("PASS"), "{out}");
 }

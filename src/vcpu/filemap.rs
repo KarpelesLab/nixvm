@@ -331,6 +331,13 @@ impl FileObj {
         self.shmem
     }
 
+    /// For a device's pages ([`FileObj::device`]): the guest-physical
+    /// address of its window, where page 0 is.
+    #[must_use]
+    pub fn device_pa(&self) -> Option<u64> {
+        self.device
+    }
+
     #[must_use]
     pub fn size(&self) -> u64 {
         self.inner.lock().unwrap().size
