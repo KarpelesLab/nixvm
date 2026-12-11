@@ -44,8 +44,15 @@ fn open(test: &str) -> Option<Azusa> {
     }
 }
 
-/// The host's driver and the packages, or `None` (having said why).
-fn gpu(test: &str) -> Option<(Azusa, NvidiaHost)> {
+/// One GPU test at a time: the guests of one host process can't share the
+/// GPU (each guest's UVM memory sits at the guest's own addresses in nixvm,
+/// and the guests' addresses collide), and the timings of one test mustn't
+/// count another's work.
+static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The host's driver and the packages, and the GPU to this test alone
+/// ([`GPU`]), or `None` (having said why).
+fn gpu(test: &str) -> Option<(Azusa, NvidiaHost, std::sync::MutexGuard<'static, ()>)> {
     if std::env::var("NIXVM_NVIDIA").map_or(true, |v| v != "1") {
         eprintln!("{test}: skipping: set NIXVM_NVIDIA=1 to run it on the host's NVIDIA GPU");
         return None;
@@ -66,7 +73,10 @@ fn gpu(test: &str) -> Option<(Azusa, NvidiaHost)> {
         eprintln!("{test}: skipping: {e}");
         return None;
     }
-    Some((az, host))
+    let gpu = GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some((az, host, gpu))
 }
 
 /// Run `script` with `sh -c` in an AzusaOS root, with the host's GPU if
@@ -151,7 +161,7 @@ fn nothing_nvidia_without_the_opt_in() {
 #[test]
 fn nvidia_smi_cuda_nvenc_and_nvdec_in_the_guest() {
     let test = "nvidia_smi_cuda_nvenc_and_nvdec_in_the_guest";
-    let Some((az, host)) = gpu(test) else {
+    let Some((az, host, _gpu)) = gpu(test) else {
         return;
     };
     let work = TempDir::new("nv-gpu");
@@ -240,7 +250,7 @@ fn build_cuda_probe(dir: &Path) -> std::io::Result<bool> {
 #[test]
 fn an_ubuntu_image_gets_the_gpu() {
     let test = "an_ubuntu_image_gets_the_gpu";
-    let Some((az, host)) = gpu(test) else {
+    let Some((az, host, _gpu)) = gpu(test) else {
         return;
     };
     let work = TempDir::new("nv-ubuntu");
@@ -313,7 +323,7 @@ fn drive(vm: &mut Vm) -> (Option<i32>, String) {
 #[test]
 fn an_interactive_vm_gets_the_gpu() {
     let test = "an_interactive_vm_gets_the_gpu";
-    let Some((az, host)) = gpu(test) else {
+    let Some((az, host, _gpu)) = gpu(test) else {
         return;
     };
     let driver = az.nvidia_driver(host).expect("the driver's packages");
@@ -382,9 +392,10 @@ fn compile(test: &str, name: &str, dir: &Path) -> bool {
     }
 }
 
-/// This process's CPU time (user and system, all threads), in clock ticks.
-fn cpu_ticks() -> u64 {
-    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+/// The CPU time (user and system) of thread `task` of this process
+/// (`/proc/self/task/<task>`), in clock ticks.
+fn cpu_ticks(task: &str) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/self/task/{task}/stat")).unwrap();
     // After the parenthesized command: state is field 3, utime 14, stime 15.
     let rest = &stat[stat.rfind(')').unwrap() + 2..];
     let f: Vec<&str> = rest.split(' ').collect();
@@ -394,7 +405,7 @@ fn cpu_ticks() -> u64 {
 #[test]
 fn cuda_blocking_sync_waits_without_spinning() {
     let test = "cuda_blocking_sync_waits_without_spinning";
-    let Some((az, host)) = gpu(test) else {
+    let Some((az, host, _gpu)) = gpu(test) else {
         return;
     };
     let work = TempDir::new("nv-sync");
@@ -402,7 +413,11 @@ fn cuda_blocking_sync_waits_without_spinning() {
         return;
     }
     // The host's CPU time over the guest's waits: the guest says when they
-    // begin and end; a thread watching its output takes the time then.
+    // begin and end; a thread watching its output takes the time then. The
+    // time of this thread, which runs the guest (one CPU: the serial
+    // scheduler), not of the other tests'.
+    let me = std::fs::read_link("/proc/thread-self").unwrap();
+    let me = me.file_name().unwrap().to_string_lossy().into_owned();
     let out = Capture::new();
     let watch = out.clone();
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -412,12 +427,12 @@ fn cuda_blocking_sync_waits_without_spinning() {
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
             let t = watch.text();
             if begin.is_none() && t.contains("SYNC-BEGIN") {
-                begin = Some((std::time::Instant::now(), cpu_ticks()));
+                begin = Some((std::time::Instant::now(), cpu_ticks(&me)));
             }
             if let Some((t0, c0)) = begin
                 && t.contains("SYNC-END")
             {
-                return Some((t0.elapsed(), cpu_ticks() - c0));
+                return Some((t0.elapsed(), cpu_ticks(&me) - c0));
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -428,6 +443,7 @@ fn cuda_blocking_sync_waits_without_spinning() {
         .network(Network::None)
         .wall_time(Duration::from_secs(120))
         .mem_bytes(4 << 30)
+        .ncpus(1)
         .stdout(out.writer())
         .stderr(out.writer());
     let builder = az
@@ -454,7 +470,7 @@ fn cuda_blocking_sync_waits_without_spinning() {
 #[test]
 fn cuda_host_registration_managed_memory_and_peers() {
     let test = "cuda_host_registration_managed_memory_and_peers";
-    let Some((az, host)) = gpu(test) else {
+    let Some((az, host, _gpu)) = gpu(test) else {
         return;
     };
     let work = TempDir::new("nv-mem");
