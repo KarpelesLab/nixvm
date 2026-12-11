@@ -11,7 +11,8 @@
 //! Also provides the standard `/dev/fd`, `/dev/std{in,out,err}`, `/dev/rtc`
 //! symlinks and the `/dev/pts`, `/dev/shm`, `/dev/net`, `/dev/mapper`,
 //! `/dev/disk`, `/dev/char`, `/dev/block`, `/dev/hugepages` directories
-//! (present and listable). Most of those directories are empty — nothing
+//! (present and listable), and — only when a run is given the host's NVIDIA
+//! driver — its device nodes ([`DevFs::with_nvidia`]). Most of those directories are empty — nothing
 //! allocates entries under them yet — except `/dev/net`, which holds
 //! `/dev/net/tun`.
 //!
@@ -124,11 +125,24 @@ const SYMLINKS: &[(&str, u64, &str)] = &[
     ("rtc", 38, "rtc0"),
 ];
 
+/// A node added to `/dev` for one run ([`DevFs::with_char_device`],
+/// [`DevFs::with_dir`]): the host's NVIDIA nodes when the run opts in.
+#[derive(Debug, Clone)]
+struct Extra {
+    /// Its path under `/dev` (`nvidiactl`, `nvidia-caps/nvidia-cap1`).
+    rel: String,
+    inode: u64,
+    /// The device number of a character device, `None` for a directory.
+    rdev: Option<u64>,
+}
+
 /// The synthesized `/dev` backend.
 #[derive(Debug)]
 pub struct DevFs {
     /// The writable tmpfs behind `/dev/shm`.
     shm: TmpFs,
+    /// Nodes beyond the fixed set, given when the run was set up.
+    extra: Vec<Extra>,
 }
 
 impl Default for DevFs {
@@ -142,7 +156,100 @@ impl DevFs {
     pub fn new() -> Self {
         Self {
             shm: TmpFs::shmem(),
+            extra: Vec::new(),
         }
+    }
+
+    /// Add the character device `rel` (a name, or `dir/name` under a
+    /// directory added with [`DevFs::with_dir`]) with device number `rdev`
+    /// (glibc's `makedev` encoding) and `inode`. Opening it is the kernel's
+    /// business (as for the NVIDIA nodes, which it proxies); here it is
+    /// listed and `stat`s as `crw-rw-rw-`. A name of the fixed set is
+    /// ignored.
+    #[must_use]
+    pub fn with_char_device(mut self, rel: impl Into<String>, rdev: u64, inode: u64) -> Self {
+        let rel = rel.into();
+        if self.stat(&rel).is_none() {
+            self.extra.push(Extra {
+                rel,
+                inode,
+                rdev: Some(rdev),
+            });
+        }
+        self
+    }
+
+    /// Add the directory `rel` (`nvidia-caps`), listing what
+    /// [`DevFs::with_char_device`] puts under it.
+    #[must_use]
+    pub fn with_dir(mut self, rel: impl Into<String>, inode: u64) -> Self {
+        let rel = rel.into();
+        if self.stat(&rel).is_none() {
+            self.extra.push(Extra {
+                rel,
+                inode,
+                rdev: None,
+            });
+        }
+        self
+    }
+
+    /// With the host's NVIDIA device nodes (`nvidiactl`, `nvidia<N>`,
+    /// `nvidia-uvm`, `nvidia-caps/nvidia-cap<N>`), the host's device
+    /// numbers, and the inodes an open node's `fstat` reports — for a run
+    /// given the host's driver ([`crate::sandbox::SandboxBuilder::nvidia`];
+    /// never otherwise).
+    #[must_use]
+    pub fn with_nvidia(self, host: &crate::nvidia::NvidiaHost) -> Self {
+        // As `kernel::nvidia::NvFile::inode`.
+        const INODE: u64 = 0x4e56_f000;
+        let mut fs = self.with_char_device("nvidiactl", host.ctl_rdev(), INODE);
+        if let Some(rdev) = host.uvm_rdev() {
+            fs = fs.with_char_device("nvidia-uvm", rdev, INODE + 1);
+        }
+        for g in host.gpus() {
+            fs = fs.with_char_device(
+                format!("nvidia{}", g.minor),
+                g.rdev,
+                INODE + 2 + u64::from(g.minor),
+            );
+        }
+        if !host.caps().is_empty() {
+            fs = fs.with_dir("nvidia-caps", INODE + 0x7ff);
+            for c in host.caps() {
+                fs = fs.with_char_device(
+                    format!("nvidia-caps/nvidia-cap{}", c.minor),
+                    c.rdev,
+                    INODE + 0x800 + u64::from(c.minor),
+                );
+            }
+        }
+        fs
+    }
+
+    /// An added node by path.
+    fn extra_lookup(&self, rel: &str) -> Option<&Extra> {
+        self.extra.iter().find(|e| e.rel == rel)
+    }
+
+    /// The added nodes directly in the directory `dir` (`""` for `/dev`).
+    fn extra_in<'a>(&'a self, dir: &'a str) -> impl Iterator<Item = DirEntry> + 'a {
+        self.extra.iter().filter_map(move |e| {
+            let name = match e.rel.rsplit_once('/') {
+                Some((d, n)) if d == dir => n,
+                None if dir.is_empty() => &e.rel,
+                _ => return None,
+            };
+            Some(DirEntry {
+                name: name.to_string(),
+                kind: if e.rdev.is_some() {
+                    NodeKind::CharDevice
+                } else {
+                    NodeKind::Dir
+                },
+                inode: e.inode,
+            })
+        })
     }
 
     /// The path inside the `/dev/shm` tmpfs for a mount-relative `rel`
@@ -375,6 +482,25 @@ impl MountFs for DevFs {
                 blocks: None,
             });
         }
+        if let Some(e) = self.extra_lookup(rel) {
+            return Some(match e.rdev {
+                Some(rdev) => Self::dev_attrs((e.inode, rdev)),
+                None => Attrs {
+                    kind: NodeKind::Dir,
+                    size: 0,
+                    mode: S_IFDIR | 0o755,
+                    uid: 0,
+                    gid: 0,
+                    atime: 0,
+                    mtime: 0,
+                    inode: e.inode,
+                    nlink: 1,
+                    rdev: 0,
+                    dev: 0,
+                    blocks: None,
+                },
+            });
+        }
         // `/dev/pts/<N>` — a pty slave. The pty table owns which slaves are open,
         // but a bare `stat` here is what `ttyname()` verifies the `/proc/self/fd`
         // readlink against (it compares this against the slave fd's `fstat`), so
@@ -423,7 +549,12 @@ impl MountFs for DevFs {
             _ if Self::block_lookup(rel).is_some() => Ok(0),
             _ if Self::dir_lookup(rel).is_some() => Err(eisdir()),
             _ if Self::symlink_lookup(rel).is_some() => Err(einval()),
-            _ => Err(enoent()),
+            // An added device: opened by the kernel, never read here.
+            _ => match self.extra_lookup(rel) {
+                Some(e) if e.rdev.is_none() => Err(eisdir()),
+                Some(_) => Err(einval()),
+                None => Err(enoent()),
+            },
         }
     }
 
@@ -460,6 +591,7 @@ impl MountFs for DevFs {
                     kind: NodeKind::Symlink,
                     inode: *inode,
                 }));
+                out.extend(self.extra_in(""));
                 Ok(out)
             }
             "net" => Ok(NET_DEVICES
@@ -480,7 +612,11 @@ impl MountFs for DevFs {
             {
                 Err(enotdir())
             }
-            _ => Err(enoent()),
+            _ => match self.extra_lookup(rel) {
+                Some(e) if e.rdev.is_none() => Ok(self.extra_in(rel).collect()),
+                Some(_) => Err(enotdir()),
+                None => Err(enoent()),
+            },
         }
     }
 
@@ -499,7 +635,11 @@ impl MountFs for DevFs {
             // loop0..loop7, ram0: no backing store, writes are discarded.
             _ if Self::block_lookup(rel).is_some() => Ok(buf.len()),
             _ if Self::dir_lookup(rel).is_some() => Err(eisdir()),
-            _ => Err(enoent()),
+            _ => match self.extra_lookup(rel) {
+                Some(e) if e.rdev.is_none() => Err(eisdir()),
+                Some(_) => Err(einval()),
+                None => Err(enoent()),
+            },
         }
     }
 
@@ -596,6 +736,7 @@ impl MountFs for DevFs {
             || Self::block_lookup(rel).is_some()
             || Self::net_lookup(rel).is_some()
             || Self::dir_lookup(rel).is_some()
+            || self.extra_lookup(rel).is_some()
         {
             return Err(einval()); // exists, but is not a symlink
         }
@@ -648,6 +789,45 @@ mod tests {
         let mut fs = DevFs::new();
         assert_eq!(fs.write_at("random", 0, b"seed").unwrap(), 4);
         assert_eq!(fs.write_at("urandom", 0, b"seed").unwrap(), 4);
+    }
+
+    #[test]
+    fn added_devices_are_listed_and_stat() {
+        let plain = DevFs::new().readdir("").unwrap().len();
+        let mut fs = DevFs::new()
+            .with_char_device("nvidiactl", makedev(195, 255), 0x4e56_f000)
+            .with_dir("nvidia-caps", 0x4e56_f7ff)
+            .with_char_device("nvidia-caps/nvidia-cap1", makedev(511, 1), 0x4e56_f801)
+            // Not over a fixed node.
+            .with_char_device("null", makedev(9, 9), 99);
+        let root = fs.readdir("").unwrap();
+        assert_eq!(root.len(), plain + 2);
+        let ctl = root.iter().find(|e| e.name == "nvidiactl").unwrap();
+        assert_eq!((ctl.kind, ctl.inode), (NodeKind::CharDevice, 0x4e56_f000));
+        let a = fs.stat("nvidiactl").unwrap();
+        assert_eq!(a.kind, NodeKind::CharDevice);
+        assert_eq!(a.mode, S_IFCHR | 0o666);
+        assert_eq!((a.rdev, a.inode), (makedev(195, 255), 0x4e56_f000));
+        assert_eq!(fs.stat("nvidia-caps").unwrap().kind, NodeKind::Dir);
+        let caps = fs.readdir("nvidia-caps").unwrap();
+        assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0].name, "nvidia-cap1");
+        assert_eq!(
+            fs.stat("nvidia-caps/nvidia-cap1").unwrap().rdev,
+            makedev(511, 1)
+        );
+        assert_eq!(fs.stat("null").unwrap().rdev, makedev(1, 3));
+        assert_eq!(
+            fs.readdir("nvidiactl").unwrap_err().raw_os_error(),
+            Some(20)
+        );
+        assert_eq!(
+            fs.create("nvidiactl", 0o644).unwrap_err().raw_os_error(),
+            Some(17)
+        );
+        assert!(fs.stat("nvidia0").is_none());
+        // None of it without being asked.
+        assert!(DevFs::new().stat("nvidiactl").is_none());
     }
 
     #[test]

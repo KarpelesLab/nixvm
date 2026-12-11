@@ -224,8 +224,12 @@ impl Kernel {
             .map_err(|_| err(Errno::EBUSY))?;
         let mut vfs = self.vfs.lock().unwrap();
         vfs.enter(0, "/");
+        // The device nodes themselves are `/dev`'s own entries
+        // (`DevFs::with_nvidia`), so `ls /dev` lists them.
         for (point, fs) in nodes::mounts(&host) {
-            vfs.mount(point, fs);
+            if !point.starts_with("/dev/") {
+                vfs.mount(point, fs);
+            }
         }
         Ok(())
     }
