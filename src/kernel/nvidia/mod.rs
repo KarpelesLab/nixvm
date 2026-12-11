@@ -559,7 +559,7 @@ impl Kernel {
         let ptr = get64(a, abi::NVOS54_PARAMS);
         let len = get32(a, abi::NVOS54_PARAMS_SIZE) as usize;
         let embedded = abi::embedded(cmd);
-        if embedded.is_none() && !abi::control_allowed(cmd) {
+        if embedded.is_none() && !abi::control_allowed(cmd, len) {
             self.nv_deny(cx, &format!("control {cmd:#010x} (paramsSize {len})"));
             put32(a, abi::NVOS54_STATUS, abi::NV_ERR_NOT_SUPPORTED);
             return Ok(0);

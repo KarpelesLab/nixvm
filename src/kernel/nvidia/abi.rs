@@ -214,9 +214,17 @@ pub fn embedded(cmd: u32) -> Option<(usize, Buffers)> {
 }
 
 /// The control commands passed through: each one's parameters are a plain
-/// struct with no pointer or descriptor in it (none is in the driver's
-/// `embedded_param_copy.c`), so they're copied as bytes, `paramsSize` of
-/// them.
+/// struct with no pointer or descriptor in it, so they're copied as bytes,
+/// `paramsSize` of them. Checked against 595.99.02's sources: none is among
+/// the commands whose parameters the driver follows pointers in
+/// (`embedded_param_copy.c`); every one is in the driver's exported-method
+/// tables (`src/nvidia/generated/g_*_nvoc.c`) as `RMCTRL_FLAGS_NON_PRIVILEGED`
+/// (none `INTERNAL`), with a parameter struct of the SDK headers holding no
+/// `NvP64`, pointer or descriptor (their DWARF walked, nested structs and
+/// unions too). The driver itself refuses a `paramsSize` other than its
+/// table's (`resControlLookup`), so the proxy doesn't repeat the sizes,
+/// which differ from one driver version to the next. The commands the
+/// headers don't describe are [`SIZED_CONTROLS`].
 pub const CONTROLS: &[u32] = &[
     0x0000_0102, // NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO
     0x0000_012b, // NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2
@@ -249,7 +257,6 @@ pub const CONTROLS: &[u32] = &[
     0x0080_0280, // NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES
     0x0080_0288, // NV0080_CTRL_CMD_GPU_QUERY_SW_STATE_PERSISTENCE
     0x0080_0289, // NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE
-    0x0080_028b, // (unnamed, paramsSize 1; CUDA uses it — gVisor's UNKNOWN_CONTROL_COMMAND_80028B)
     0x0080_028e, // NV0080_CTRL_CMD_GPU_GET_VGX_CAPS
     0x0080_0292, // NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2
     0x0080_0294, // NV0080_CTRL_CMD_GPU_GET_BRAND_CAPS
@@ -360,29 +367,6 @@ pub const CONTROLS: &[u32] = &[
     0x9096_0107, // NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_ENTRY
     0x83de_0309, // NV83DE_CTRL_CMD_DEBUG_SET_EXCEPTION_MASK
     0x90e6_0102, // NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK
-    // Commands the SDK headers don't describe, which CUDA (0x2080_0145,
-    // 0x2080_0146, 0x2080_8159, 0x2080_8162, 0x2081_0108), NVENC/NVDEC
-    // (0x2080_8163, 0x2080_8164, 0x2080_8165, 0x2080_9001, 0x2080_a028) and NVML
-    // (0x2080_852e, 0x2080_852f, 0x2080_9009, 0x2080_9064, 0x2080_a612,
-    // 0x2080_a618) issue: none is among the commands whose parameters the
-    // driver follows pointers in (`embedded_param_copy.c`), so their
-    // parameters are bytes to it like any other's.
-    0x2080_0145,
-    0x2080_0146,
-    0x2080_8159,
-    0x2080_8162,
-    0x2080_8163,
-    0x2080_8164,
-    0x2080_8165,
-    0x2080_9001,
-    0x2080_a028,
-    0x2080_852e,
-    0x2080_852f,
-    0x2080_9009,
-    0x2080_9064,
-    0x2080_a612,
-    0x2080_a618,
-    0x2081_0108,
     0xa06c_0101, // NVA06C_CTRL_CMD_GPFIFO_SCHEDULE
     0xa06c_0103, // NVA06C_CTRL_CMD_SET_TIMESLICE
     0xa06c_0105, // NVA06C_CTRL_CMD_PREEMPT
@@ -396,6 +380,47 @@ pub const CONTROLS: &[u32] = &[
     0xcb33_0104, // NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_GPUS_STATE
     0xcb33_0106, // NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_VIDMEM_SIZE
     0xcb33_010b, // NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_NUM_SECURE_CHANNELS
+];
+
+/// The control commands NVIDIA's published sources don't describe, passed
+/// through only with exactly this `paramsSize`: `(command, size)`. CUDA,
+/// NVENC/NVDEC and NVML issue them. None holds a pointer the driver follows:
+///
+/// * `0x2080_0145`/`0x2080_0146`: the driver's
+///   `subdeviceCtrlCmdGpuAcquireComputeModeReservation` / `…Release…`
+///   (gVisor's `NV2080_CTRL_CMD_GPU_ACQUIRE/RELEASE_COMPUTE_MODE_RESERVATION`),
+///   parameter size 0 in its method table: no parameters.
+/// * `0x0080_028b`: no method of 595.99.02's (the driver answers
+///   `NV_ERR_NOT_SUPPORTED`); gVisor's `UNKNOWN_CONTROL_COMMAND_80028B`,
+///   one byte.
+/// * The `0x8000`-bit ones ("GSS legacy" commands, `RM_GSS_LEGACY_MASK`):
+///   the open driver never decodes them — `RmGssLegacyRpcCmd` copies
+///   `paramsSize` bytes flat to the GSP firmware and back
+///   (`rmapi_gss_legacy_control.c`), so their layouts are the firmware's,
+///   unpublished; and they reach no pointer of the caller's. Nor does the
+///   driver check their size: the sizes here are what 595.99.02's
+///   userspace sends (another version's, if they differ, are refused and
+///   logged with `NIXVM_LOG_DENIALS=1`). gVisor passes them all, unsized.
+/// * `0x2081_0108`: `NV2081_BINAPI`'s, passed as bytes to the firmware too
+///   (`binapiControl_IMPL`).
+pub const SIZED_CONTROLS: &[(u32, usize)] = &[
+    (0x2080_0145, 0),     // compute mode reservation: acquire
+    (0x2080_0146, 0),     // and release
+    (0x0080_028b, 1),     // (unnamed)
+    (0x2080_8159, 332),   // GPU legacy (CUDA, NVML)
+    (0x2080_8162, 1),     // GPU legacy (CUDA)
+    (0x2080_8163, 4),     // GPU legacy (NVENC/NVDEC)
+    (0x2080_8164, 4),     // GPU legacy (NVENC/NVDEC)
+    (0x2080_8165, 1),     // GPU legacy (NVENC/NVDEC)
+    (0x2080_852e, 596),   // thermal legacy (NVML)
+    (0x2080_852f, 844),   // thermal legacy (NVML)
+    (0x2080_9001, 8),     // clock legacy (NVENC/NVDEC)
+    (0x2080_9009, 8),     // clock legacy (NVML)
+    (0x2080_9064, 520),   // clock legacy (NVML)
+    (0x2080_a028, 2192),  // perf legacy (NVENC/NVDEC)
+    (0x2080_a612, 54352), // power management legacy (NVML)
+    (0x2080_a618, 8632),  // power management legacy (NVML)
+    (0x2081_0108, 992),   // NV2081_BINAPI (CUDA)
 ];
 
 /// The most bytes of control parameters copied
@@ -510,10 +535,11 @@ pub fn class_params(class: u32) -> Option<usize> {
     CLASSES.iter().find(|&&(c, _)| c == class).map(|&(_, s)| s)
 }
 
-/// Whether control command `cmd` is passed through.
+/// Whether control command `cmd` is passed through with `paramsSize`
+/// `len`.
 #[must_use]
-pub fn control_allowed(cmd: u32) -> bool {
-    CONTROLS.contains(&cmd)
+pub fn control_allowed(cmd: u32, len: usize) -> bool {
+    CONTROLS.contains(&cmd) || SIZED_CONTROLS.contains(&(cmd, len))
 }
 
 // UVM (`/dev/nvidia-uvm`): its ioctl numbers are the bare command, with no
@@ -629,9 +655,20 @@ mod tests {
         c.dedup();
         assert_eq!(c.len(), CLASSES.len());
         let mut k = CONTROLS.to_vec();
+        k.extend(SIZED_CONTROLS.iter().map(|&(c, _)| c));
+        k.extend(EMBEDDED.iter().map(|&(c, ..)| c));
         k.sort_unstable();
         k.dedup();
-        assert_eq!(k.len(), CONTROLS.len());
+        assert_eq!(
+            k.len(),
+            CONTROLS.len() + SIZED_CONTROLS.len() + EMBEDDED.len()
+        );
+        // A command the headers don't describe passes with its size only.
+        assert!(control_allowed(0x2080_0145, 0));
+        assert!(!control_allowed(0x2080_0145, 8));
+        assert!(control_allowed(0x2080_a618, 8632));
+        assert!(!control_allowed(0x2080_a618, 8633));
+        assert!(control_allowed(0x2080_0110, 68)); // GPU_GET_NAME_STRING
         // The event and memory classes the proxy handles are there.
         assert_eq!(class_params(NV01_EVENT_OS_EVENT), Some(24));
         assert_eq!(class_params(NV01_MEMORY_SYSTEM), Some(128));
