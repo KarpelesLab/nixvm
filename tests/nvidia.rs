@@ -1,6 +1,8 @@
 //! The host's NVIDIA GPU in an AzusaOS guest (`nixvm run --azusa --nvidia`):
 //! `nvidia-smi`, a CUDA driver API program (`tests/guest/cuda_probe.c`), and
-//! ffmpeg's NVENC encoder and NVDEC decoder.
+//! ffmpeg's NVENC encoder and NVDEC decoder; in an Ubuntu image (`nixvm run
+//! --image ... --nvidia`, the driver from the AzusaOS packages all the
+//! same); and in an interactive [`Vm`].
 //!
 //! The GPU tests touch the host's GPU (briefly: a 4 MiB copy, one tiny
 //! kernel, a one-second clip), so they run only when asked: with
@@ -17,7 +19,13 @@ use std::time::Duration;
 
 use nixvm::azusa::{self, Azusa, Root};
 use nixvm::nvidia::NvidiaHost;
-use nixvm::sandbox::{Capture, Network, Sandbox};
+use nixvm::sandbox::{Capture, Network, Sandbox, SandboxBuilder};
+use nixvm::vm::{BootOptions, Vm};
+
+/// Ubuntu 24.04 (amd64), by digest: an image root that isn't AzusaOS's.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+const UBUNTU: &str = "mirror.gcr.io/library/ubuntu@sha256:\
+                      b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486";
 
 fn open(test: &str) -> Option<Azusa> {
     if std::env::var_os("NIXVM_AZUSA_TESTS").is_some_and(|v| v == "0") {
@@ -64,21 +72,33 @@ fn gpu(test: &str) -> Option<(Azusa, NvidiaHost)> {
 /// Run `script` with `sh -c` in an AzusaOS root, with the host's GPU if
 /// `host`, and `/work` the host directory `work`: its status and output.
 fn run(az: &Azusa, host: Option<&NvidiaHost>, work: &Path, script: &str) -> (i32, String) {
+    let builder = az
+        .sandbox(
+            Sandbox::builder(),
+            &Root::Tmpfs,
+            vec!["sh".into(), "-c".into(), script.into()],
+        )
+        .expect("the root");
+    run_in(builder, az, host, work, script)
+}
+
+/// Run `builder` (a root and `script` its command), with the host's GPU if
+/// `host`, and `/work` the host directory `work`: its status and output.
+fn run_in(
+    builder: SandboxBuilder,
+    az: &Azusa,
+    host: Option<&NvidiaHost>,
+    work: &Path,
+    script: &str,
+) -> (i32, String) {
     let out = Capture::new();
-    let builder = Sandbox::builder()
+    let mut builder = builder
         .work_dir(work)
         .network(Network::None)
         .wall_time(Duration::from_secs(300))
         .mem_bytes(4 << 30)
         .stdout(out.writer())
         .stderr(out.writer());
-    let mut builder = az
-        .sandbox(
-            builder,
-            &Root::Tmpfs,
-            vec!["sh".into(), "-c".into(), script.into()],
-        )
-        .expect("the root");
     if let Some(h) = host {
         builder = az
             .nvidia(builder, h.clone())
@@ -120,6 +140,7 @@ fn nothing_nvidia_without_the_opt_in() {
         "for f in /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-caps \
          /proc/driver/nvidia /sys/module/nvidia; do \
          [ -e $f ] && echo present $f; done; \
+         ls /dev | grep nvidia && echo present-listed; \
          cat /dev/nvidiactl 2>/dev/null && echo opened; echo done",
     );
     assert_eq!(code, 0, "{out}");
@@ -135,9 +156,26 @@ fn nvidia_smi_cuda_nvenc_and_nvdec_in_the_guest() {
     };
     let work = TempDir::new("nv-gpu");
 
-    // nvidia-smi: the AzusaOS package of the loaded module's version.
-    let (code, out) = run(&az, Some(&host), &work.0, "nvidia-smi -L; nvidia-smi");
+    // nvidia-smi: the AzusaOS package of the loaded module's version. The
+    // nodes are /dev's own entries, with the host's numbers.
+    let (code, out) = run(
+        &az,
+        Some(&host),
+        &work.0,
+        "ls /dev | grep '^nvidia' | tr '\\n' ' '; echo; \
+         stat -c '%n %F %t:%T %a' /dev/nvidiactl /dev/nvidia0; \
+         nvidia-smi -L; nvidia-smi",
+    );
     assert_eq!(code, 0, "{out}");
+    assert!(out.contains("nvidia0 nvidiactl"), "{out}");
+    assert!(
+        out.contains("/dev/nvidiactl character special file c3:ff 666"),
+        "{out}"
+    );
+    assert!(
+        out.contains("/dev/nvidia0 character special file c3:0 666"),
+        "{out}"
+    );
     assert!(out.contains("GPU 0:"), "{out}");
     assert!(
         out.contains(&format!("Driver Version: {}", host.version())),
@@ -145,16 +183,8 @@ fn nvidia_smi_cuda_nvenc_and_nvdec_in_the_guest() {
     );
 
     // The CUDA driver API: init, device, context, a copy both ways, a kernel.
-    let probe = work.0.join("cuda_probe");
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/guest/cuda_probe.c");
-    match std::process::Command::new("gcc")
-        .args(["-O2", "-o"])
-        .arg(&probe)
-        .arg(&src)
-        .arg("-ldl")
-        .output()
-    {
-        Ok(o) if o.status.success() => {
+    match build_cuda_probe(&work.0) {
+        Ok(true) => {
             let (code, out) = run(&az, Some(&host), &work.0, "/work/cuda_probe");
             assert_eq!(code, 0, "{out}");
             assert!(
@@ -162,7 +192,7 @@ fn nvidia_smi_cuda_nvenc_and_nvdec_in_the_guest() {
                 "{out}"
             );
         }
-        Ok(o) => panic!("gcc: {}", String::from_utf8_lossy(&o.stderr)),
+        Ok(false) => panic!("gcc failed"),
         Err(e) => eprintln!("{test}: no gcc ({e}), skipping the CUDA program"),
     }
 
@@ -185,4 +215,146 @@ fn nvidia_smi_cuda_nvenc_and_nvdec_in_the_guest() {
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("frames=30"), "{out}");
     assert!(out.contains("nvdec-matches"), "{out}");
+}
+
+/// `tests/guest/cuda_probe.c` built into `dir/cuda_probe` by the host's
+/// gcc (against the host's glibc: it asks for nothing newer than 2.34).
+fn build_cuda_probe(dir: &Path) -> std::io::Result<bool> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/guest/cuda_probe.c");
+    let o = std::process::Command::new("gcc")
+        .args(["-O2", "-o"])
+        .arg(dir.join("cuda_probe"))
+        .arg(&src)
+        .arg("-ldl")
+        .output()?;
+    if !o.status.success() {
+        eprintln!("gcc: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    Ok(o.status.success())
+}
+
+/// An Ubuntu image's root with the opt-in (`nixvm run --image ... --nvidia`):
+/// the driver's libraries from the AzusaOS package at `/pkg/main`, on
+/// `LD_LIBRARY_PATH`; and without it, nothing of the kind.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn an_ubuntu_image_gets_the_gpu() {
+    let test = "an_ubuntu_image_gets_the_gpu";
+    let Some((az, host)) = gpu(test) else {
+        return;
+    };
+    let work = TempDir::new("nv-ubuntu");
+    let image = |script: &str| {
+        Sandbox::builder()
+            .image(UBUNTU)
+            .command(["sh", "-c", script])
+    };
+
+    let off = "ls /dev | grep nvidia && echo present-listed; \
+               [ -e /dev/nvidiactl ] && echo present-ctl; [ -e /pkg ] && echo present-pkg; \
+               [ -e /proc/driver/nvidia ] && echo present-proc; \
+               echo ld=$LD_LIBRARY_PATH; echo done";
+    let (code, out) = run_in(image(off), &az, None, &work.0, off);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("present"), "{out}");
+    assert!(out.contains("ld=\n") && out.contains("done"), "{out}");
+
+    let on = "cat /etc/os-release | grep ^ID=; ls /dev | grep '^nvidia' | tr '\\n' ' '; echo; \
+              stat -c '%n %F %t:%T' /dev/nvidiactl; echo ld=$LD_LIBRARY_PATH; nvidia-smi -L";
+    let (code, out) = run_in(image(on), &az, Some(&host), &work.0, on);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("ID=ubuntu"), "{out}");
+    assert!(out.contains("nvidia0 nvidiactl"), "{out}");
+    assert!(
+        out.contains("/dev/nvidiactl character special file c3:ff"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "ld=/pkg/main/{}/lib64",
+            nixvm::nvidia::libs_package(host.version())
+        )),
+        "{out}"
+    );
+    assert!(out.contains("GPU 0:"), "{out}");
+
+    match build_cuda_probe(&work.0) {
+        Ok(true) => {
+            let script = "/work/cuda_probe";
+            let (code, out) = run_in(image(script), &az, Some(&host), &work.0, script);
+            assert_eq!(code, 0, "{out}");
+            assert!(
+                out.contains("memcpy round trip") && out.contains("PASS"),
+                "{out}"
+            );
+        }
+        Ok(false) => panic!("gcc failed"),
+        Err(e) => eprintln!("{test}: no gcc ({e}), skipping the CUDA program"),
+    }
+}
+
+/// Pump `vm` to its end (5 minutes at most): its status and output.
+fn drive(vm: &mut Vm) -> (Option<i32>, String) {
+    let mut out = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    while vm.exit_code().is_none() && std::time::Instant::now() < deadline {
+        let step = vm.pump_for(Duration::from_secs(1)).expect("pump");
+        out.extend_from_slice(&step.stdout);
+        out.extend_from_slice(&step.stderr);
+        vm.close_stdin();
+    }
+    let out = String::from_utf8_lossy(&out).into_owned();
+    eprintln!("--- vm\n{out}");
+    (vm.exit_code(), out)
+}
+
+/// The interactive [`Vm`] with the opt-in ([`BootOptions::nvidia`]): an
+/// AzusaOS root, and an Ubuntu image's; and without it, no nodes.
+#[test]
+fn an_interactive_vm_gets_the_gpu() {
+    let test = "an_interactive_vm_gets_the_gpu";
+    let Some((az, host)) = gpu(test) else {
+        return;
+    };
+    let driver = az.nvidia_driver(host).expect("the driver's packages");
+    let script = "ls /dev | grep '^nvidia' | tr '\\n' ' '; echo; nvidia-smi -L";
+    let argv = || vec!["sh".to_string(), "-c".to_string(), script.to_string()];
+
+    let mut vm = Vm::boot_azusa_with_options(
+        &az,
+        Root::Tmpfs.open().unwrap(),
+        argv(),
+        2 << 30,
+        &BootOptions::new().nvidia(driver.clone()),
+    )
+    .expect("boot");
+    let (code, out) = drive(&mut vm);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("nvidia0 nvidiactl") && out.contains("GPU 0:"),
+        "{out}"
+    );
+
+    let mut vm = Vm::boot_azusa(&az, Root::Tmpfs.open().unwrap(), argv(), 1 << 30).expect("boot");
+    let (_, out) = drive(&mut vm);
+    assert!(!out.contains("nvidiactl") && !out.contains("GPU 0:"), "{out}");
+
+    #[cfg(all(feature = "oci", feature = "fetch"))]
+    {
+        nixvm::env::Env::from_process().install();
+        let img = nixvm::oci::pull(UBUNTU, nixvm::Arch::X86_64).expect("pull ubuntu");
+        let opts = nixvm::oci::RunOptions {
+            cmd: argv(),
+            ..nixvm::oci::RunOptions::default()
+        };
+        let mut vm =
+            Vm::boot_image_with_options(&img, &opts, 2 << 30, &BootOptions::new().nvidia(driver))
+                .expect("boot");
+        let (code, out) = drive(&mut vm);
+        assert_eq!(code, Some(0), "{out}");
+        assert!(
+            out.contains("nvidia0 nvidiactl") && out.contains("GPU 0:"),
+            "{out}"
+        );
+    }
 }
