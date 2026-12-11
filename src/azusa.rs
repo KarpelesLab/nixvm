@@ -486,22 +486,32 @@ impl Azusa {
             .command(self.pid1(command)))
     }
 
-    /// `builder` (an AzusaOS sandbox, [`Azusa::sandbox`]) given the host's
-    /// NVIDIA GPU (see [`crate::nvidia`] — **this exposes the host's NVIDIA
-    /// kernel driver to the guest**) with the userspace driver of exactly the
-    /// loaded kernel module's version: the libraries of
-    /// [`crate::nvidia::libs_package`] on the guest's `LD_LIBRARY_PATH`, and
-    /// `nvidia-smi` of [`crate::nvidia::core_package`] on its `PATH` when
-    /// that package is there too. Never another version's libraries (the
-    /// module refuses them), never the host's own.
+    /// `builder` given the host's NVIDIA GPU (see [`crate::nvidia`] — **this
+    /// exposes the host's NVIDIA kernel driver to the guest**) with the
+    /// userspace driver of exactly the loaded kernel module's version, from
+    /// these packages: [`Azusa::nvidia_driver`] and
+    /// [`NvidiaDriver::sandbox`]. Any root: an AzusaOS one
+    /// ([`Azusa::sandbox`]), an image's, a directory.
     ///
     /// # Errors
-    /// Not x86-64 packages, or no package of the loaded module's version.
+    /// As [`Azusa::nvidia_driver`].
     pub fn nvidia(
         &self,
         builder: SandboxBuilder,
         host: crate::nvidia::NvidiaHost,
     ) -> Result<SandboxBuilder, String> {
+        Ok(self.nvidia_driver(host)?.sandbox(builder))
+    }
+
+    /// The NVIDIA userspace driver of exactly the loaded kernel module's
+    /// version (`host`'s): the libraries of [`crate::nvidia::libs_package`]
+    /// and, when that package is there too, `nvidia-smi` of
+    /// [`crate::nvidia::core_package`]. Never another version's libraries
+    /// (the module refuses them), never the host's own.
+    ///
+    /// # Errors
+    /// Not x86-64 packages, or no package of the loaded module's version.
+    pub fn nvidia_driver(&self, host: crate::nvidia::NvidiaHost) -> Result<NvidiaDriver, String> {
         if self.arch != Arch::X86_64 {
             return Err("NVIDIA passthrough needs x86-64 packages".into());
         }
@@ -516,13 +526,18 @@ impl Azusa {
                  isn't there"
             ));
         }
-        let mut builder = builder
-            .nvidia(host)
-            .env_path("LD_LIBRARY_PATH", format!("{PKG_MAIN}/{libs}/lib64"));
+        let mut env_paths = vec![(
+            "LD_LIBRARY_PATH".to_string(),
+            format!("{PKG_MAIN}/{libs}/lib64"),
+        )];
         if pkgs.stat(&format!("{core}/sbin")).is_some() {
-            builder = builder.env_path("PATH", format!("{PKG_MAIN}/{core}/sbin"));
+            env_paths.push(("PATH".to_string(), format!("{PKG_MAIN}/{core}/sbin")));
         }
-        Ok(builder)
+        Ok(NvidiaDriver {
+            az: self.clone(),
+            host,
+            env_paths,
+        })
     }
 
     /// `root`'s filesystem for a guest of these packages: as
@@ -633,6 +648,57 @@ fn with_mount_points(mut fs: Box<dyn MountFs>) -> Box<dyn MountFs> {
         let _ = fs.set_mode("tmp", 0o1777);
     }
     fs
+}
+
+/// The host's NVIDIA driver with its userspace half from the AzusaOS
+/// packages ([`Azusa::nvidia_driver`]), for a guest of any root: the
+/// package tree at `/pkg/main` (read-only, where the root has none of its
+/// own), the libraries on the guest's `LD_LIBRARY_PATH` and `nvidia-smi` on
+/// its `PATH`. The libraries are glibc's: a musl root (Alpine) can load
+/// them only with a glibc compatibility layer.
+#[derive(Debug, Clone)]
+pub struct NvidiaDriver {
+    az: Azusa,
+    host: crate::nvidia::NvidiaHost,
+    env_paths: Vec<(String, String)>,
+}
+
+impl NvidiaDriver {
+    /// The host's driver.
+    #[must_use]
+    pub fn host(&self) -> &crate::nvidia::NvidiaHost {
+        &self.host
+    }
+
+    /// The guest variables to append a directory to: `(LD_LIBRARY_PATH,
+    /// <libs>/lib64)`, `(PATH, <core>/sbin)`.
+    #[must_use]
+    pub fn env_paths(&self) -> &[(String, String)] {
+        &self.env_paths
+    }
+
+    /// The package tree to mount at [`PKG_MAIN`] (where the driver's files
+    /// are, and the C library `nvidia-smi` is linked against).
+    #[must_use]
+    pub fn pkg_fs(&self) -> Box<dyn MountFs> {
+        self.az.pkg_fs()
+    }
+
+    /// `builder` given the driver: the host's device nodes, the package tree
+    /// at [`PKG_MAIN`] unless `builder` mounts one there already (an AzusaOS
+    /// root), and the guest's `LD_LIBRARY_PATH` and `PATH`.
+    #[must_use]
+    pub fn sandbox(&self, builder: SandboxBuilder) -> SandboxBuilder {
+        let mut builder = builder.nvidia(self.host.clone());
+        if !builder.mounts_at(PKG_MAIN) {
+            let az = self.az.clone();
+            builder = builder.mount(PKG_MAIN, move || az.pkg_fs());
+        }
+        for (key, dir) in &self.env_paths {
+            builder = builder.env_path(key.clone(), dir.clone());
+        }
+        builder
+    }
 }
 
 /// [`pid1_for`] an x86-64 root.

@@ -485,13 +485,19 @@ impl SandboxBuilder {
     /// [`crate::nvidia::probe`] for `host`). **This exposes the host's NVIDIA
     /// kernel driver to the guest**: a large attack surface, so a weaker
     /// sandbox for hostile input. The guest needs the userspace driver of
-    /// exactly the loaded module's version (an AzusaOS root:
-    /// `azusa::Azusa::nvidia` sets that up). Needs KVM on an x86-64 Linux
-    /// host: running fails otherwise.
+    /// exactly the loaded module's version: `azusa::Azusa::nvidia` sets
+    /// that up, for any root. Needs KVM on an x86-64 Linux host: running
+    /// fails otherwise.
     #[must_use]
     pub fn nvidia(mut self, host: crate::nvidia::NvidiaHost) -> Self {
         self.config.nvidia = Some(host);
         self
+    }
+
+    /// Whether [`SandboxBuilder::mount`] put a filesystem at `guest`.
+    #[must_use]
+    pub fn mounts_at(&self, guest: &str) -> bool {
+        self.config.mounts.iter().any(|m| m.guest == guest)
     }
 
     /// Use a host directory (an extracted rootfs) read-only as the guest root.
@@ -1247,7 +1253,11 @@ impl Sandbox {
             None => mounts.mount("/", Box::new(TmpFs::new())),
         }
         mounts.mount("/tmp", Box::new(TmpFs::new()));
-        mounts.mount("/dev", Box::new(DevFs::new()));
+        let mut dev = DevFs::new();
+        if let Some(host) = &self.config.nvidia {
+            dev = dev.with_nvidia(host);
+        }
+        mounts.mount("/dev", Box::new(dev));
         mounts.mount("/proc", Box::new(ProcFs::new(self.config.ncpus)));
         mounts.mount("/sys", Box::new(SysFs::new(self.config.ncpus)));
         mounts.mount(
@@ -1453,7 +1463,7 @@ fn url_dirs(files: &[(String, crate::fs::UrlFile)]) -> Vec<(String, crate::fs::U
 
 /// Append each `(key, dir)` of `paths` to `env`'s colon-separated `key`
 /// (`key=dir` when it has none).
-fn apply_env_paths(env: &mut Vec<String>, paths: &[(String, String)]) {
+pub(crate) fn apply_env_paths(env: &mut Vec<String>, paths: &[(String, String)]) {
     for (key, dir) in paths {
         let prefix = format!("{key}=");
         match env.iter_mut().find(|e| e.starts_with(&prefix)) {
