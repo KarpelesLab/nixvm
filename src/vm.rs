@@ -87,6 +87,70 @@ pub struct Step {
     pub busy: bool,
 }
 
+/// What a [`Vm`] boots with beyond its root and command
+/// ([`Vm::boot_root_with_options`], [`Vm::boot_azusa_with_options`],
+/// [`Vm::boot_image_with_options`]). Nothing by default.
+#[derive(Debug, Clone, Default)]
+pub struct BootOptions {
+    /// The host's NVIDIA driver, with its userspace half.
+    #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
+    nvidia: Option<crate::azusa::NvidiaDriver>,
+}
+
+impl BootOptions {
+    /// No options: what the other `boot_*` functions boot with.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Give the guest the host's NVIDIA GPU (CUDA, NVENC, NVDEC), as
+    /// [`crate::azusa::NvidiaDriver::sandbox`] does for a sandbox: its
+    /// device nodes, proxied to the host's driver, the AzusaOS package tree
+    /// at `/pkg/main` (read-only; an AzusaOS root has it already), the
+    /// driver's libraries on `LD_LIBRARY_PATH` and `nvidia-smi` on `PATH`.
+    /// **This exposes the host's NVIDIA kernel driver to the guest** (see
+    /// [`crate::nvidia`]). An x86-64 guest on KVM only: booting fails
+    /// otherwise.
+    #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn nvidia(mut self, driver: crate::azusa::NvidiaDriver) -> Self {
+        self.nvidia = Some(driver);
+        self
+    }
+
+    /// The host's driver, if the options give it.
+    fn nvidia_host(&self) -> Option<&crate::nvidia::NvidiaHost> {
+        #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
+        {
+            self.nvidia.as_ref().map(crate::azusa::NvidiaDriver::host)
+        }
+        #[cfg(not(all(feature = "apkg", not(target_arch = "wasm32"))))]
+        {
+            None
+        }
+    }
+
+    /// Before anything is looked up in the root: the package tree the
+    /// options need, and their environment.
+    #[cfg_attr(
+        not(all(feature = "apkg", not(target_arch = "wasm32"))),
+        allow(clippy::unused_self, unused_variables)
+    )]
+    fn prepare(&self, mounts: &mut MountTable, env: &mut Vec<String>) {
+        #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
+        if let Some(driver) = &self.nvidia {
+            let pkg = crate::azusa::PKG_MAIN;
+            if !mounts.is_mount_point(pkg) {
+                let _ = mounts.mkdir("/pkg", 0o755);
+                let _ = mounts.mkdir(pkg, 0o755);
+                mounts.mount(pkg, driver.pkg_fs());
+            }
+            crate::sandbox::apply_env_paths(env, driver.env_paths());
+        }
+    }
+}
+
 /// A booted, interactively-driven guest.
 #[derive(Debug)]
 pub struct Vm {
@@ -112,7 +176,13 @@ impl Vm {
         let mut mounts = MountTable::new();
         mounts.mount("/", Box::new(TmpFs::new()));
         tar::extract_into(&mut mounts, tar_bytes);
-        Self::finish(mounts, Start::shell(argv), mem_bytes, None)
+        Self::finish(
+            mounts,
+            Start::shell(argv),
+            mem_bytes,
+            None,
+            &BootOptions::default(),
+        )
     }
 
     /// Boot `argv[0]` from `root`, any filesystem, mounted at `/` — e.g. an
@@ -128,9 +198,22 @@ impl Vm {
         argv: Vec<String>,
         mem_bytes: u64,
     ) -> Result<Self, String> {
+        Self::boot_root_with_options(root, argv, mem_bytes, &BootOptions::default())
+    }
+
+    /// [`Vm::boot_root`] with `options` (the host's NVIDIA GPU).
+    ///
+    /// # Errors
+    /// As [`Vm::boot`]; options the guest or host can't have.
+    pub fn boot_root_with_options(
+        root: Box<dyn crate::fs::MountFs>,
+        argv: Vec<String>,
+        mem_bytes: u64,
+        options: &BootOptions,
+    ) -> Result<Self, String> {
         let mut mounts = MountTable::new();
         mounts.mount("/", root);
-        Self::finish(mounts, Start::shell(argv), mem_bytes, None)
+        Self::finish(mounts, Start::shell(argv), mem_bytes, None, options)
     }
 
     /// Boot `argv` (`/bin/sh` if empty, looked up in the root's `PATH`) in an
@@ -150,13 +233,29 @@ impl Vm {
         argv: Vec<String>,
         mem_bytes: u64,
     ) -> Result<Self, String> {
+        Self::boot_azusa_with_options(azusa, root, argv, mem_bytes, &BootOptions::default())
+    }
+
+    /// [`Vm::boot_azusa`] with `options` (the host's NVIDIA GPU:
+    /// [`crate::azusa::Azusa::nvidia_driver`]).
+    ///
+    /// # Errors
+    /// As [`Vm::boot`]; options the guest or host can't have.
+    #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
+    pub fn boot_azusa_with_options(
+        azusa: &crate::azusa::Azusa,
+        root: Box<dyn crate::fs::MountFs>,
+        argv: Vec<String>,
+        mem_bytes: u64,
+        options: &BootOptions,
+    ) -> Result<Self, String> {
         let mut mounts = MountTable::new();
         mounts.mount("/", root);
         let _ = mounts.mkdir("/pkg", 0o755);
         let _ = mounts.mkdir(crate::azusa::PKG_MAIN, 0o755);
         mounts.mount(crate::azusa::PKG_MAIN, azusa.pkg_fs());
         let start = Start::shell(azusa.pid1(argv));
-        Self::finish(mounts, start, mem_bytes, None)
+        Self::finish(mounts, start, mem_bytes, None, options)
     }
 
     /// Boot from a `.tar` root image mounted as a **read-only squashfs lower**
@@ -242,7 +341,7 @@ impl Vm {
         );
         let mut start = Start::shell(argv);
         merge_env(&mut start.env, env);
-        Self::finish(mounts, start, mem_bytes, tunnel)
+        Self::finish(mounts, start, mem_bytes, tunnel, &BootOptions::default())
     }
 
     /// Boot a Docker/OCI image: its layers flattened into a read-only root
@@ -259,7 +358,21 @@ impl Vm {
         opts: &crate::oci::RunOptions,
         mem_bytes: u64,
     ) -> Result<Self, String> {
-        Self::boot_image_with(image, opts, mem_bytes, None)
+        Self::boot_image_with(image, opts, mem_bytes, None, &BootOptions::default())
+    }
+
+    /// [`Vm::boot_image`] with `options` (the host's NVIDIA GPU).
+    ///
+    /// # Errors
+    /// As [`Vm::boot_image`]; options the guest or host can't have.
+    #[cfg(feature = "oci")]
+    pub fn boot_image_with_options(
+        image: &crate::oci::Image,
+        opts: &crate::oci::RunOptions,
+        mem_bytes: u64,
+        options: &BootOptions,
+    ) -> Result<Self, String> {
+        Self::boot_image_with(image, opts, mem_bytes, None, options)
     }
 
     /// [`Vm::boot_image`] with the guest's network carried over `tunnel`, as
@@ -274,7 +387,13 @@ impl Vm {
         mem_bytes: u64,
         tunnel: crate::tunnel::Tunnel,
     ) -> Result<Self, String> {
-        Self::boot_image_with(image, opts, mem_bytes, Some(tunnel))
+        Self::boot_image_with(
+            image,
+            opts,
+            mem_bytes,
+            Some(tunnel),
+            &BootOptions::default(),
+        )
     }
 
     #[cfg(feature = "oci")]
@@ -283,6 +402,7 @@ impl Vm {
         opts: &crate::oci::RunOptions,
         mem_bytes: u64,
         tunnel: Option<Tunnel>,
+        options: &BootOptions,
     ) -> Result<Self, String> {
         let mut mounts = image_root(image)?;
         let l = image.launch(opts, &mut mounts).map_err(|e| e.to_string())?;
@@ -294,7 +414,7 @@ impl Vm {
             gid: l.gid,
             groups: l.groups,
         };
-        Self::finish(mounts, start, mem_bytes, tunnel)
+        Self::finish(mounts, start, mem_bytes, tunnel, options)
     }
 
     /// Mount the synthetic filesystems onto `mounts`, load `argv[0]` (following
@@ -304,6 +424,7 @@ impl Vm {
         start: Start,
         mem_bytes: u64,
         tunnel: Option<Tunnel>,
+        options: &BootOptions,
     ) -> Result<Self, String> {
         let Start {
             argv,
@@ -316,11 +437,17 @@ impl Vm {
         if argv.is_empty() {
             return Err("empty argv".into());
         }
+        options.prepare(&mut mounts, &mut env);
+        let nvidia = options.nvidia_host();
         let argv = resolve_script(&mut mounts, argv)?;
         let path = argv[0].clone();
 
         mounts.mount("/tmp", Box::new(TmpFs::new()));
-        mounts.mount("/dev", Box::new(DevFs::new()));
+        let mut dev = DevFs::new();
+        if let Some(host) = nvidia {
+            dev = dev.with_nvidia(host);
+        }
+        mounts.mount("/dev", Box::new(dev));
         mounts.mount("/proc", Box::new(ProcFs::new(1)));
         mounts.mount("/sys", Box::new(SysFs::new(1)));
         mounts.mount(
@@ -349,7 +476,14 @@ impl Vm {
         // and arena reservations need ~1 GiB, JS engines tens of GiB), and
         // only touched pages take a frame.
         let mem_bytes = round_up_page(mem_bytes);
-        let mut mem = GuestMemory::new_split(GUEST_BASE, GUEST_VSIZE.max(mem_bytes), mem_bytes);
+        // With the NVIDIA driver, 64 TiB: CUDA reserves its unified address
+        // range at 1 TiB and up.
+        let vsize = if nvidia.is_some() {
+            NVIDIA_VSIZE
+        } else {
+            GUEST_VSIZE
+        };
+        let mut mem = GuestMemory::new_split(GUEST_BASE, vsize.max(mem_bytes), mem_bytes);
         // Page tables in the guest's own format, for its hardware MMU.
         mem.set_guest_arch(arch).map_err(|e| format!("{e:?}"))?;
         let spec = ProcessSpec {
@@ -359,6 +493,12 @@ impl Vm {
         // The backend first: PID 1's hwcaps describe the CPU it runs on.
         let arm32 = crate::loader::is_arm32(&elf);
         let backend = select_backend(arch, arm32)?;
+        if nvidia.is_some() && (arch != Arch::X86_64 || backend.name() != "kvm") {
+            return Err(format!(
+                "NVIDIA passthrough needs an x86-64 guest on KVM (this boot: {arch:?} on {})",
+                backend.name()
+            ));
+        }
         let cpu = backend.cpu_features();
         let loaded = if let Some(interp) = interp_path(&elf) {
             let interp_elf = mounts
@@ -404,6 +544,9 @@ impl Vm {
         kernel.set_mmap_area(img.stack_bottom, mid);
         install_egress(&mut kernel);
         install_gpu(&kernel);
+        if let Some(host) = nvidia {
+            attach_nvidia(&kernel, host)?;
+        }
         #[cfg(feature = "tunnel")]
         if let Some(t) = &tunnel {
             kernel.set_egress(t.egress());
@@ -779,6 +922,28 @@ fn default_env() -> Vec<String> {
 /// [`crate::vcpu::mem::DEFAULT_GUEST_VSIZE`], which it ends where): its
 /// per-page metadata is sparse, so only what's touched costs anything.
 const GUEST_VSIZE: u64 = crate::vcpu::mem::DEFAULT_GUEST_VSIZE;
+
+/// [`GUEST_VSIZE`] with the NVIDIA driver (as a sandbox's).
+const NVIDIA_VSIZE: u64 = 1 << 46;
+
+/// Give `kernel` the host's NVIDIA driver: a Linux x86-64 host only.
+#[cfg_attr(
+    not(all(nixvm_linux, target_arch = "x86_64")),
+    allow(clippy::unnecessary_wraps)
+)]
+fn attach_nvidia(kernel: &Kernel, host: &crate::nvidia::NvidiaHost) -> Result<(), String> {
+    #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+    {
+        kernel
+            .attach_nvidia(host.clone())
+            .map_err(|e| format!("NVIDIA passthrough: errno {}", -e))
+    }
+    #[cfg(not(all(nixvm_linux, target_arch = "x86_64")))]
+    {
+        let _ = (kernel, host);
+        Err("NVIDIA passthrough needs a Linux x86-64 host".into())
+    }
+}
 
 fn round_up_page(v: u64) -> u64 {
     v.div_ceil(PAGE_SIZE) * PAGE_SIZE
