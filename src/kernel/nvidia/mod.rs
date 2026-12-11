@@ -29,7 +29,11 @@
 //! * **UVM** runs every VA space in multi-process sharing mode
 //!   (`UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE`, as gVisor does): the
 //!   driver then never ties it to the calling process's memory — nixvm's —
-//!   so no HMM or pageable-memory access reaches it.
+//!   so no HMM or pageable-memory access reaches it (CUDA reports
+//!   `PAGEABLE_MEMORY_ACCESS` 0). Managed memory (`cuMemAllocManaged`)
+//!   still works, host and GPU alike: it lives in UVM's own mappings, which
+//!   the guest maps as device windows (see `mmap` below), the CPU's faults
+//!   on them served by UVM in nixvm's address space.
 //! * **`mmap`** of a device: the host file is mapped in nixvm (a frontend
 //!   one wherever the host puts it; a UVM one exactly at the guest address,
 //!   which UVM requires to equal the offset, and only where nixvm has
