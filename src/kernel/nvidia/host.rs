@@ -1,5 +1,5 @@
 //! The host calls the proxy makes on the real device files: open, `ioctl`,
-//! `mmap` and a non-blocking `poll`, through [`oscall`] (raw system calls,
+//! `mmap` and `poll`, through [`oscall`] (raw system calls,
 //! so the libc-free build has them too).
 
 use std::ffi::c_ulong;
@@ -84,13 +84,15 @@ pub fn map_shared(len: usize) -> io::Result<HostMap> {
     map(&fd, 0, len, true, None)
 }
 
+/// The `POLLIN | POLLPRI` the driver reports when an event is waiting.
+pub const POLL_EVENT: u32 = 0x3;
+
 /// `poll` the descriptor without waiting: the `POLLIN | POLLPRI` the driver
 /// reports when an event is waiting (`nvidia_poll`), `POLLERR`/`POLLHUP`.
+/// The driver forgets a dataless event once `poll` has reported it.
 #[must_use]
 pub fn ready(fd: &OwnedHandle) -> u32 {
     use oscall::event::{Interest, Readiness};
-    const POLLIN: u32 = 0x1;
-    const POLLPRI: u32 = 0x2;
     const POLLERR: u32 = 0x8;
     const POLLHUP: u32 = 0x10;
     let mut e = [oscall::event::unix::poll_entry(fd, Interest::READABLE)];
@@ -100,7 +102,7 @@ pub fn ready(fd: &OwnedHandle) -> u32 {
     let r = e[0].readiness();
     let mut m = 0;
     if r.contains(Readiness::READABLE) {
-        m |= POLLIN | POLLPRI;
+        m |= POLL_EVENT;
     }
     if r.contains(Readiness::ERROR) {
         m |= POLLERR;
@@ -109,4 +111,24 @@ pub fn ready(fd: &OwnedHandle) -> u32 {
         m |= POLLHUP;
     }
     m
+}
+
+/// Wait up to `timeout` for any of `fds` to have an event waiting (or an
+/// error): which have, by index (none if the wait timed out, was
+/// interrupted or failed).
+#[must_use]
+pub fn wait_any(fds: &[&OwnedHandle], timeout: std::time::Duration) -> Vec<usize> {
+    use oscall::event::Interest;
+    let mut e: Vec<_> = fds
+        .iter()
+        .map(|fd| oscall::event::unix::poll_entry(fd, Interest::READABLE))
+        .collect();
+    if !oscall::event::poll(&mut e, Some(timeout)).is_ok_and(|n| n > 0) {
+        return Vec::new();
+    }
+    e.iter()
+        .enumerate()
+        .filter(|(_, e)| e.readiness().is_readable())
+        .map(|(i, _)| i)
+        .collect()
 }

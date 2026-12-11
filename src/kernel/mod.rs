@@ -2415,18 +2415,10 @@ impl Shared {
             .any(|p| p.info.run == RunState::Running)
     }
 
-    /// If any live task holds a timed-wait deadline, sleep the host thread until
-    /// the earliest one (so the wall clock actually advances) and return `true`;
-    /// the caller re-sweeps and the waiter, re-checking its now-passed deadline,
-    /// returns "timed out". Returns `false` when nothing is timed — a genuine
-    /// deadlock. This is what lets a fully-parked machine make `setTimeout`
-    /// progress instead of being declared deadlocked.
-    ///
-    /// `cap_ns` bounds the sleep: while a host connection is live its I/O
-    /// lands asynchronously with no wakeup into the scheduler, so the caller
-    /// passes [`HOST_IO_POLL_NS`] to re-check it promptly instead of sleeping
-    /// out a long guest timeout.
-    fn wait_for_timer(&self, cap_ns: u128) -> bool {
+    /// How long [`Kernel::wait_for_timer`] sleeps: toward the earliest
+    /// timed-wait deadline of a live task, at most `cap_ns` (0 if it has
+    /// passed); `None` when no task holds one.
+    fn timer_sleep_ns(&self, cap_ns: u128) -> Option<u64> {
         let now = poll::now_ns();
         let Some(dl) = self
             .procs
@@ -2437,15 +2429,11 @@ impl Shared {
             .flatten()
             .min()
         else {
-            return false;
+            return None;
         };
-        if dl > now {
-            // Wake at least this often: a VM-wide time limit must also catch a
-            // guest that does nothing but sleep.
-            let ns = (dl - now).min(cap_ns) as u64;
-            std::thread::sleep(std::time::Duration::from_nanos(ns));
-        }
-        true
+        // Wake at least this often: a VM-wide time limit must also catch a
+        // guest that does nothing but sleep.
+        Some(dl.saturating_sub(now).min(cap_ns) as u64)
     }
 
     /// True if every live, non-zombie task is parked (blocked). Used to break
@@ -2483,7 +2471,7 @@ impl Shared {
 
     /// The earliest absolute wake deadline (ns since the epoch) held by any live
     /// task, or `None` if no task holds a timed wait — the SMP twin of
-    /// [`Shared::wait_for_timer`]'s deadline scan.
+    /// [`Shared::timer_sleep_ns`]'s deadline scan.
     fn earliest_deadline(&self) -> Option<u128> {
         self.procs
             .iter()
@@ -3110,11 +3098,60 @@ impl Kernel {
     }
 
     /// Whether something outside the guest may still wake it with no event
-    /// the scheduler sees: a live host connection, or a service (the display
-    /// takes input from the user whenever they give it).
+    /// the scheduler sees: a live host connection, a service (the display
+    /// takes input from the user whenever they give it), or a GPU a task
+    /// waits on.
     fn host_io_pending(&self) -> bool {
+        self.host_polled_io() || self.host_waited_io()
+    }
+
+    /// The part of [`Kernel::host_io_pending`] nothing wakes the scheduler
+    /// for: it has to look again, every [`HOST_IO_POLL_NS`].
+    fn host_polled_io(&self) -> bool {
         self.has_services.load(std::sync::atomic::Ordering::Relaxed)
             || self.net.lock().unwrap().has_pending_host_io()
+    }
+
+    /// The part of [`Kernel::host_io_pending`] the scheduler can wait on
+    /// ([`Kernel::idle_sleep`]): NVIDIA descriptors a task waits on.
+    #[allow(clippy::unused_self)]
+    fn host_waited_io(&self) -> bool {
+        #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+        if self.nvidia_waiting() {
+            return true;
+        }
+        false
+    }
+
+    /// Sleep `ns` with nothing to run — waiting on the host descriptors a
+    /// task waits on, if any, so that their events end it early.
+    fn idle_sleep(&self, ns: u64) {
+        #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+        if self.nvidia_idle(ns) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_nanos(ns));
+    }
+
+    /// If any live task holds a timed-wait deadline, sleep the host thread until
+    /// the earliest one (so the wall clock actually advances) and return `true`;
+    /// the caller re-sweeps and the waiter, re-checking its now-passed deadline,
+    /// returns "timed out". Returns `false` when nothing is timed — a genuine
+    /// deadlock. This is what lets a fully-parked machine make `setTimeout`
+    /// progress instead of being declared deadlocked.
+    ///
+    /// `cap_ns` bounds the sleep: while a host connection is live its I/O
+    /// lands asynchronously with no wakeup into the scheduler, so the caller
+    /// passes [`HOST_IO_POLL_NS`] to re-check it promptly instead of sleeping
+    /// out a long guest timeout. The sleep is [`Kernel::idle_sleep`]'s.
+    fn wait_for_timer(&self, cap_ns: u128) -> bool {
+        let Some(ns) = self.shared.lock().unwrap().timer_sleep_ns(cap_ns) else {
+            return false;
+        };
+        if ns > 0 {
+            self.idle_sleep(ns);
+        }
+        true
     }
 
     /// Cooperative single-CPU round-robin scheduler.
@@ -3141,7 +3178,7 @@ impl Kernel {
                 // sleep until it's over.
                 drop(sh);
                 let cap = self.stall_sleep_cap();
-                if self.shared.lock().unwrap().wait_for_timer(cap) {
+                if self.wait_for_timer(cap) {
                     continue;
                 }
                 let sh = self.shared.lock().unwrap();
@@ -3158,7 +3195,7 @@ impl Kernel {
             // returns) or it's a genuine deadlock.
             if !self.serial_sweep()? && self.shared.lock().unwrap().everything_parked() {
                 let cap = self.stall_sleep_cap();
-                if self.shared.lock().unwrap().wait_for_timer(cap) {
+                if self.wait_for_timer(cap) {
                     continue;
                 }
                 // A live host connection may still deliver data asynchronously;
@@ -3166,7 +3203,7 @@ impl Kernel {
                 // deadlock. Only a machine with no timer and no host I/O pending
                 // is genuinely stuck.
                 if self.host_io_pending() {
-                    std::thread::sleep(std::time::Duration::from_nanos(HOST_IO_POLL_NS as u64));
+                    self.idle_sleep(self.stall_sleep_cap() as u64);
                     continue;
                 }
                 return Err(VcpuError::Backend(
@@ -3197,9 +3234,10 @@ impl Kernel {
     /// How long a stalled scheduler may sleep toward a guest timer before
     /// re-checking: [`HOST_IO_POLL_NS`] while any host connection is live (its
     /// I/O, and an off-thread connect, complete with no wakeup to us), else a
-    /// quarter second so a VM-wide time limit still fires.
+    /// quarter second so a VM-wide time limit still fires (a GPU event a task
+    /// waits on ends the sleep: see [`Kernel::idle_sleep`]).
     fn stall_sleep_cap(&self) -> u128 {
-        if self.host_io_pending() {
+        if self.host_polled_io() {
             HOST_IO_POLL_NS
         } else {
             250_000_000
@@ -4385,12 +4423,13 @@ impl Kernel {
                             StallAction::SleepUntil(dl)
                         } else if self.host_io_pending() {
                             // A live host connection may still deliver data
-                            // asynchronously (an in-flight HTTP response). There
+                            // asynchronously (an in-flight HTTP response, a GPU
+                            // event a task waits on). There
                             // is no host-side wakeup into this cooperative loop,
                             // so poll for it — a short sleep, then a retry round
                             // that re-checks socket readiness — rather than
                             // mistaking the wait for a deadlock.
-                            StallAction::SleepUntil(poll::now_ns() + HOST_IO_POLL_NS)
+                            StallAction::SleepUntil(poll::now_ns() + self.stall_sleep_cap())
                         } else if !stalled {
                             // No timer: catch a lost futex wake / a child that
                             // became a zombie with one forced retry round before
@@ -4407,7 +4446,7 @@ impl Kernel {
                                 // Short enough that a VM-wide time limit still
                                 // fires, and that live host I/O is re-checked.
                                 let ns = (dl - now).min(self.stall_sleep_cap()) as u64;
-                                std::thread::sleep(std::time::Duration::from_nanos(ns));
+                                self.idle_sleep(ns);
                             }
                             stalled = false;
                             epoch += 1;
@@ -8576,6 +8615,10 @@ impl Kernel {
             Some(Fd::PtyMaster(..) | Fd::PtySlave(..)) => self.read_pty_fd(cx, fd, buf, count, mem),
             // A pidfd carries no data — `read` is EINVAL (it is only pollable).
             Some(Fd::Pidfd(..) | Fd::Namespace { .. }) => err(Errno::EINVAL),
+            // Nor does an NVIDIA device (the driver has no `read`): its events
+            // are polled for, then fetched with `NV_ESC_RM_GET_EVENT_DATA`.
+            #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+            Some(Fd::Nvidia(..)) => err(Errno::EINVAL),
             _ => {
                 let mut sh = self.shared.lock().unwrap();
                 self.read_shared_fd(&mut sh, cx, fd, buf, count, mem)

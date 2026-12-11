@@ -361,3 +361,85 @@ fn an_interactive_vm_gets_the_gpu() {
         );
     }
 }
+
+/// This process's CPU time (user and system, all threads), in clock ticks.
+fn cpu_ticks() -> u64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    // After the parenthesized command: state is field 3, utime 14, stime 15.
+    let rest = &stat[stat.rfind(')').unwrap() + 2..];
+    let f: Vec<&str> = rest.split(' ').collect();
+    f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
+}
+
+#[test]
+fn cuda_blocking_sync_waits_without_spinning() {
+    let test = "cuda_blocking_sync_waits_without_spinning";
+    let Some((az, host)) = gpu(test) else {
+        return;
+    };
+    let work = TempDir::new("nv-sync");
+    let prog = work.0.join("cuda_sync");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/guest/cuda_sync.c");
+    match std::process::Command::new("gcc")
+        .args(["-O2", "-o"])
+        .arg(&prog)
+        .arg(&src)
+        .arg("-ldl")
+        .output()
+    {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => panic!("gcc: {}", String::from_utf8_lossy(&o.stderr)),
+        Err(e) => {
+            eprintln!("{test}: skipping: no gcc ({e})");
+            return;
+        }
+    }
+    // The host's CPU time over the guest's waits: the guest says when they
+    // begin and end; a thread watching its output takes the time then.
+    let out = Capture::new();
+    let watch = out.clone();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = std::sync::Arc::clone(&done);
+    let watcher = std::thread::spawn(move || {
+        let mut begin = None;
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let t = watch.text();
+            if begin.is_none() && t.contains("SYNC-BEGIN") {
+                begin = Some((std::time::Instant::now(), cpu_ticks()));
+            }
+            if let Some((t0, c0)) = begin
+                && t.contains("SYNC-END")
+            {
+                return Some((t0.elapsed(), cpu_ticks() - c0));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        None
+    });
+    let builder = Sandbox::builder()
+        .work_dir(&work.0)
+        .network(Network::None)
+        .wall_time(Duration::from_secs(120))
+        .mem_bytes(4 << 30)
+        .stdout(out.writer())
+        .stderr(out.writer());
+    let builder = az
+        .sandbox(builder, &Root::Tmpfs, vec!["/work/cuda_sync".into()])
+        .expect("the root");
+    let builder = az.nvidia(builder, host).expect("the driver's packages");
+    let outcome = builder.execute().expect("the run");
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let host_cpu = watcher.join().unwrap();
+    let text = out.text();
+    eprintln!("--- cuda_sync\n{text}");
+    assert_eq!(outcome.exit_code, 0, "{text}");
+    assert!(text.contains("PASS"), "{text}");
+    let (wall, ticks) = host_cpu.expect("the guest said when its waits began and ended");
+    // The clock tick of /proc/self/stat: 100 Hz on Linux x86-64.
+    let cpu = Duration::from_millis(ticks * 10);
+    eprintln!("host: {wall:?} of waits took {cpu:?} of CPU");
+    assert!(
+        cpu < wall / 3,
+        "the host spun while the guest waited: {cpu:?} of CPU in {wall:?}"
+    );
+}

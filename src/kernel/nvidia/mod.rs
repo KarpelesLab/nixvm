@@ -40,6 +40,13 @@
 //!   shared-memory file ([`crate::vcpu::filemap::FileObj::device`]). The
 //!   last mapping gone, the window goes: its memory slot first, then the
 //!   host mapping.
+//! * **Waiting** on a descriptor (`poll`, `select`, `epoll_wait`: how CUDA
+//!   waits for the GPU with `CU_CTX_SCHED_BLOCKING_SYNC`, on the OS events
+//!   of `NV_ESC_ALLOC_OS_EVENT`/`NV01_EVENT_OS_EVENT`): the readiness is the
+//!   host descriptor's ([`Kernel::nvidia_ready`]); one found not ready is
+//!   remembered, and once every task waits, the scheduler waits on the
+//!   remembered host descriptors ([`Kernel::nvidia_idle`]) instead of
+//!   sleeping, the GPU's interrupt waking it. The driver has no `read`.
 
 pub(super) mod abi;
 mod host;
@@ -98,6 +105,11 @@ struct NvInner {
     /// A UVM VA space nixvm put in sharing mode though the guest didn't ask
     /// (see [`Kernel::nvidia_uvm_ioctl`]).
     sharing_added: AtomicBool,
+    /// A host `poll` of nixvm's own ([`Kernel::nvidia_idle`]) saw an event
+    /// the guest hasn't been told of yet. The driver reports a dataless
+    /// event to one `poll` only (`nvidia_poll` clears
+    /// `dataless_event_pending`), so it's kept here for the guest's.
+    pending: AtomicBool,
 }
 
 impl NvFile {
@@ -124,12 +136,6 @@ impl NvFile {
             }
     }
 
-    /// `poll` readiness: the host descriptor's.
-    #[must_use]
-    pub fn ready(&self) -> u32 {
-        host::ready(&self.0.host)
-    }
-
     fn raw(&self) -> i32 {
         self.0.host.as_raw()
     }
@@ -144,6 +150,10 @@ pub(super) struct NvState {
     /// Bytes of guest memory moved to host memory for the driver to pin
     /// ([`Kernel::nv_os_descriptor`]), at most the guest's RAM.
     pinned: Arc<std::sync::atomic::AtomicU64>,
+    /// The descriptors found not ready since the scheduler last waited on
+    /// them ([`Kernel::nvidia_idle`]). A leaf lock: nothing is taken under
+    /// it.
+    watch: std::sync::Mutex<Vec<std::sync::Weak<NvInner>>>,
 }
 
 /// Guest memory the driver pins: shared host memory, accounted in
@@ -220,6 +230,7 @@ impl Kernel {
                 host: Arc::clone(&host),
                 log,
                 pinned: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                watch: std::sync::Mutex::new(Vec::new()),
             })
             .map_err(|_| err(Errno::EBUSY))?;
         let mut vfs = self.vfs.lock().unwrap();
@@ -232,6 +243,69 @@ impl Kernel {
             }
         }
         Ok(())
+    }
+
+    /// `poll` readiness of `file`: the host descriptor's, or an event a
+    /// host `poll` of nixvm's saw for it. One with no event waiting is
+    /// remembered for [`Kernel::nvidia_idle`] to wait on, should
+    /// its caller block.
+    pub(super) fn nvidia_ready(&self, file: &NvFile) -> u32 {
+        let mut r = host::ready(&file.0.host);
+        if file.0.pending.swap(false, Ordering::AcqRel) {
+            r |= host::POLL_EVENT;
+        }
+        if r == 0
+            && let Some(st) = self.nvidia.get()
+        {
+            let mut w = st.watch.lock().unwrap();
+            if !w
+                .iter()
+                .any(|x| std::ptr::eq(x.as_ptr(), Arc::as_ptr(&file.0)))
+            {
+                w.push(Arc::downgrade(&file.0));
+            }
+        }
+        r
+    }
+
+    /// Whether some task may be waiting on an NVIDIA descriptor: the GPU can
+    /// wake it with no event the scheduler sees.
+    pub(super) fn nvidia_waiting(&self) -> bool {
+        self.nvidia.get().is_some_and(|st| {
+            st.watch
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|w| w.strong_count() > 0)
+        })
+    }
+
+    /// The scheduler has nothing to run: wait up to `ns` on the host
+    /// descriptors found not ready ([`Kernel::nvidia_ready`]) rather than
+    /// sleep. `false` if there are none (the caller sleeps); else `true`,
+    /// having waited — and, if one became ready, ticked the I/O event clock
+    /// so that the blocked tasks look again. The list is taken: the tasks
+    /// still waiting put their descriptors back when they look again.
+    pub(super) fn nvidia_idle(&self, ns: u64) -> bool {
+        let Some(st) = self.nvidia.get() else {
+            return false;
+        };
+        let files: Vec<Arc<NvInner>> = std::mem::take(&mut *st.watch.lock().unwrap())
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        if files.is_empty() {
+            return false;
+        }
+        let fds: Vec<&oscall::OwnedHandle> = files.iter().map(|f| &f.host).collect();
+        let ready = host::wait_any(&fds, std::time::Duration::from_nanos(ns));
+        for &i in &ready {
+            files[i].pending.store(true, Ordering::Release);
+        }
+        if !ready.is_empty() {
+            self.io_events.fetch_add(1, Ordering::Relaxed);
+        }
+        true
     }
 
     /// Say that something was refused, with `NIXVM_LOG_DENIALS`.
@@ -274,6 +348,7 @@ impl Kernel {
             rdev,
             host,
             sharing_added: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
         }));
         let fd = cx.cur.fds.alloc(Fd::Nvidia(file));
         cx.cur.fds.set_cloexec(fd, flags & O_CLOEXEC != 0);
