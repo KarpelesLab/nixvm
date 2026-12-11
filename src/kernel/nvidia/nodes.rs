@@ -1,8 +1,8 @@
-//! What the guest sees of the driver on its filesystem: the device nodes
-//! (`/dev/nvidiactl`, `/dev/nvidia<N>`, `/dev/nvidia-uvm`, each mounted on
-//! its own path) and `/proc/driver/nvidia` (the loaded module's version, its
-//! parameters, each GPU's information) — copies of the host's, taken when
-//! the run started.
+//! What the guest sees of the driver on its filesystem besides the device
+//! nodes (which are `/dev`'s own entries, `DevFs::with_nvidia`, opened
+//! through [`super::Kernel::open_nvidia`]): `/proc/driver/nvidia` (the
+//! loaded module's version, its parameters, each GPU's information) and
+//! `/sys/module` — copies of the host's, taken when the run started.
 
 use std::io;
 
@@ -20,7 +20,6 @@ pub const CAPS: &str = "/dev/nvidia-caps";
 enum Node {
     Dir,
     File(Vec<u8>),
-    Char(u64),
 }
 
 /// A fixed tree of nodes by mount-relative path ("" is the root).
@@ -46,19 +45,14 @@ fn errno(n: i32) -> io::Error {
 
 impl MountFs for Tree {
     fn fs_type(&self) -> &'static str {
-        if self.nodes.iter().any(|(_, n)| matches!(n, Node::Char(_))) {
-            "devtmpfs"
-        } else {
-            "proc"
-        }
+        "proc"
     }
 
     fn stat(&mut self, rel: &str) -> Option<Attrs> {
         let (i, n) = self.find(rel)?;
-        let (kind, mode, size, rdev) = match n {
-            Node::Dir => (NodeKind::Dir, 0o040_555, 0, 0),
-            Node::File(d) => (NodeKind::File, 0o100_444, d.len() as u64, 0),
-            Node::Char(r) => (NodeKind::CharDevice, 0o020_666, 0, *r),
+        let (kind, mode, size) = match n {
+            Node::Dir => (NodeKind::Dir, 0o040_555, 0),
+            Node::File(d) => (NodeKind::File, 0o100_444, d.len() as u64),
         };
         Some(Attrs {
             kind,
@@ -70,7 +64,7 @@ impl MountFs for Tree {
             mtime: 0,
             inode: self.base_inode + i as u64,
             nlink: 1,
-            rdev,
+            rdev: 0,
             dev: 0,
             blocks: None,
         })
@@ -85,8 +79,6 @@ impl MountFs for Tree {
                 Ok(n)
             }
             Some((_, Node::Dir)) => Err(errno(21)),
-            // Opened through the kernel (`Kernel::open_nvidia`), never read here.
-            Some((_, Node::Char(_))) => Err(errno(22)),
             None => Err(errno(2)),
         }
     }
@@ -116,7 +108,6 @@ impl MountFs for Tree {
                     kind: match n {
                         Node::Dir => NodeKind::Dir,
                         Node::File(_) => NodeKind::File,
-                        Node::Char(_) => NodeKind::CharDevice,
                     },
                     inode: self.base_inode + i as u64,
                 })
@@ -141,20 +132,7 @@ pub fn gpu(minor: u32) -> String {
 /// The trees to mount for `host`, with their guest mount points.
 #[must_use]
 pub fn mounts(host: &NvidiaHost) -> Vec<(String, Box<dyn MountFs>)> {
-    let char_node = |point: String, rdev: u64, n: u64| -> (String, Box<dyn MountFs>) {
-        let tree = Tree {
-            nodes: vec![(String::new(), Node::Char(rdev))],
-            base_inode: INODES + n,
-        };
-        (point, Box::new(tree))
-    };
-    let mut out = vec![char_node(CTL.into(), host.ctl_rdev(), 0)];
-    if let Some(rdev) = host.uvm_rdev() {
-        out.push(char_node(UVM.into(), rdev, 1));
-    }
-    for (i, g) in host.gpus().iter().enumerate() {
-        out.push(char_node(gpu(g.minor), g.rdev, 2 + i as u64));
-    }
+    let mut out: Vec<(String, Box<dyn MountFs>)> = Vec::new();
     let mut proc = vec![
         (String::new(), Node::Dir),
         (
@@ -175,11 +153,9 @@ pub fn mounts(host: &NvidiaHost) -> Vec<(String, Box<dyn MountFs>)> {
             Node::File(g.information.as_bytes().to_vec()),
         ));
     }
-    // The capabilities, their directories first, and their nodes in
-    // `/dev/nvidia-caps`.
+    // The capabilities, their directories first.
     if !host.caps().is_empty() {
         proc.push(("capabilities".to_string(), Node::Dir));
-        let mut caps = vec![(String::new(), Node::Dir)];
         for c in host.caps() {
             let mut dir = String::from("capabilities");
             if let Some((parents, _)) = c.path.rsplit_once('/') {
@@ -194,15 +170,7 @@ pub fn mounts(host: &NvidiaHost) -> Vec<(String, Box<dyn MountFs>)> {
                 format!("capabilities/{}", c.path),
                 Node::File(c.text.as_bytes().to_vec()),
             ));
-            caps.push((format!("nvidia-cap{}", c.minor), Node::Char(c.rdev)));
         }
-        out.push((
-            CAPS.to_string(),
-            Box::new(Tree {
-                nodes: caps,
-                base_inode: INODES + 0x40,
-            }),
-        ));
     }
     // What the loaded module says of itself, as `/sys/module/nvidia` does
     // (AzusaOS's `nvidia-smi` wrapper picks its package by it).

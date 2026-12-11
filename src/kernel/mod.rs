@@ -2420,17 +2420,14 @@ impl Shared {
     /// passed); `None` when no task holds one.
     fn timer_sleep_ns(&self, cap_ns: u128) -> Option<u64> {
         let now = poll::now_ns();
-        let Some(dl) = self
+        let dl = self
             .procs
             .iter()
             .flatten()
             .filter(|p| p.info.run == RunState::Running)
             .flat_map(|p| p.info.deadlines())
             .flatten()
-            .min()
-        else {
-            return None;
-        };
+            .min()?;
         // Wake at least this often: a VM-wide time limit must also catch a
         // guest that does nothing but sleep.
         Some(dl.saturating_sub(now).min(cap_ns) as u64)
@@ -3114,12 +3111,13 @@ impl Kernel {
 
     /// The part of [`Kernel::host_io_pending`] the scheduler can wait on
     /// ([`Kernel::idle_sleep`]): NVIDIA descriptors a task waits on.
+    #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+    fn host_waited_io(&self) -> bool {
+        self.nvidia_waiting()
+    }
+    #[cfg(not(all(nixvm_linux, target_arch = "x86_64")))]
     #[allow(clippy::unused_self)]
     fn host_waited_io(&self) -> bool {
-        #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
-        if self.nvidia_waiting() {
-            return true;
-        }
         false
     }
 

@@ -264,9 +264,7 @@ impl Kernel {
         // The device nodes themselves are `/dev`'s own entries
         // (`DevFs::with_nvidia`), so `ls /dev` lists them.
         for (point, fs) in nodes::mounts(&host) {
-            if !point.starts_with("/dev/") {
-                vfs.mount(point, fs);
-            }
+            vfs.mount(point, fs);
         }
         Ok(())
     }
