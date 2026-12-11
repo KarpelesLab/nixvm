@@ -348,13 +348,26 @@ on the interpreter elsewhere.
 ```console
 $ nixvm run --azusa --nvidia -- nvidia-smi
 $ nixvm run --azusa --nvidia -- ffmpeg -hwaccel cuda -i in.mp4 -c:v h264_nvenc out.mp4
+$ nixvm run --image ubuntu@sha256:<digest> --nvidia -- ./my-cuda-program
 ```
 
-`--nvidia` (or `NIXVM_NVIDIA=1`) needs `--azusa`, KVM, an x86-64 Linux host
-with the NVIDIA driver loaded, and this user able to open `/dev/nvidia*`
-(usually the `video` group). The guest gets `/dev/nvidiactl`,
-`/dev/nvidia<N>`, `/dev/nvidia-uvm` and the MIG monitor capability, plus
-copies of `/proc/driver/nvidia` and `/sys/module/nvidia{,_uvm}`.
+`--nvidia` (or `NIXVM_NVIDIA=1`) needs KVM, an x86-64 guest on an x86-64
+Linux host with the NVIDIA driver loaded, and this user able to open
+`/dev/nvidia*` (usually the `video` group). The guest gets
+`/dev/nvidiactl`, `/dev/nvidia<N>`, `/dev/nvidia-uvm` and the MIG monitor
+capability (`/dev/nvidia-caps/`) as entries of its `/dev` (listed, with the
+host's device numbers), plus copies of `/proc/driver/nvidia` and
+`/sys/module/nvidia{,_uvm}`. Without the opt-in none of these exist.
+
+Any root works: `--azusa`, `--image`, `--root`. For a root that isn't
+AzusaOS's, the AzusaOS packages are mounted read-only at `/pkg/main` (the
+host's own `/pkg/main` on an AzusaOS host, else apkg's cache) and the
+driver's library directory is appended to the guest's `LD_LIBRARY_PATH`
+— a read-only image layer's `ld.so.cache` isn't edited. Those libraries
+are glibc's: a glibc image (Ubuntu, Debian, Fedora) loads them, a musl one
+(Alpine) only through a glibc compatibility layer, though `nvidia-smi`
+(linked against AzusaOS's own glibc under `/pkg/main`) runs in either.
+A program that drops `LD_LIBRARY_PATH` won't find `libcuda`.
 
 The guest's userspace driver (`libcuda`, `libnvidia-encode`, `libnvcuvid`,
 `nvidia-smi`, …) must be exactly the version of the kernel module the host
@@ -389,10 +402,13 @@ How it works (`src/kernel/nvidia/`, after gVisor's nvproxy):
   buffers) is first moved into shared host memory, which the guest then
   maps. That is capped at the guest's RAM.
 
-From Rust: `nvidia::probe()`, then `Azusa::nvidia(builder, host)` (or
-`SandboxBuilder::nvidia` for your own userspace driver).
-`tests/nvidia.rs` runs `nvidia-smi`, a CUDA program, NVENC and NVDEC in a
-guest with `NIXVM_NVIDIA=1`.
+From Rust: `nvidia::probe()`, then `Azusa::nvidia(builder, host)` for a
+sandbox of any root (or `SandboxBuilder::nvidia` for your own userspace
+driver); for an interactive `Vm`, `Azusa::nvidia_driver(host)` into
+`BootOptions::nvidia`, then `Vm::boot_{root,azusa,image}_with_options`.
+`tests/nvidia.rs` runs `nvidia-smi`, a CUDA program, NVENC and NVDEC in an
+AzusaOS guest, `nvidia-smi` and the CUDA program in an Ubuntu image, and
+`nvidia-smi` in a `Vm`, with `NIXVM_NVIDIA=1`.
 
 ## One-shot conversions
 
