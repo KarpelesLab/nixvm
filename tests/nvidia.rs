@@ -337,7 +337,10 @@ fn an_interactive_vm_gets_the_gpu() {
 
     let mut vm = Vm::boot_azusa(&az, Root::Tmpfs.open().unwrap(), argv(), 1 << 30).expect("boot");
     let (_, out) = drive(&mut vm);
-    assert!(!out.contains("nvidiactl") && !out.contains("GPU 0:"), "{out}");
+    assert!(
+        !out.contains("nvidiactl") && !out.contains("GPU 0:"),
+        "{out}"
+    );
 
     #[cfg(all(feature = "oci", feature = "fetch"))]
     {

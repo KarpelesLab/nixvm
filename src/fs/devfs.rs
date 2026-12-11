@@ -12,9 +12,9 @@
 //! symlinks and the `/dev/pts`, `/dev/shm`, `/dev/net`, `/dev/mapper`,
 //! `/dev/disk`, `/dev/char`, `/dev/block`, `/dev/hugepages` directories
 //! (present and listable), and — only when a run is given the host's NVIDIA
-//! driver — its device nodes ([`DevFs::with_nvidia`]). Most of those directories are empty — nothing
-//! allocates entries under them yet — except `/dev/net`, which holds
-//! `/dev/net/tun`.
+//! driver — its device nodes ([`DevFs::with_nvidia`]). Most of those
+//! directories are empty — nothing allocates entries under them yet —
+//! except `/dev/net`, which holds `/dev/net/tun`.
 //!
 //! `/dev/shm` is the exception to "empty": it is a real writable tmpfs (as on
 //! every Linux system), delegated to an embedded [`TmpFs`] — POSIX shared

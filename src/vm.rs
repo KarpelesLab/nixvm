@@ -120,6 +120,10 @@ impl BootOptions {
     }
 
     /// The host's driver, if the options give it.
+    #[cfg_attr(
+        not(all(feature = "apkg", not(target_arch = "wasm32"))),
+        allow(clippy::unused_self)
+    )]
     fn nvidia_host(&self) -> Option<&crate::nvidia::NvidiaHost> {
         #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
         {
@@ -135,7 +139,7 @@ impl BootOptions {
     /// options need, and their environment.
     #[cfg_attr(
         not(all(feature = "apkg", not(target_arch = "wasm32"))),
-        allow(clippy::unused_self, unused_variables)
+        allow(clippy::unused_self, clippy::ptr_arg, unused_variables)
     )]
     fn prepare(&self, mounts: &mut MountTable, env: &mut Vec<String>) {
         #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
