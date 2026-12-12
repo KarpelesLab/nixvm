@@ -1,0 +1,151 @@
+//! A host-name allowlist end to end, through the guest's system calls and
+//! the native backend: names map to a TEST-NET address through a resolver
+//! hook, and connections to it reach a listener on this host's loopback, so
+//! nothing needs the internet.
+
+use super::{DummyVcpu, Errno, ServiceCtx, call, err, setup, write_sockaddr_in};
+use crate::abi::arch::Sysno;
+use crate::kernel::egress::{
+    Egress, HostConn, HostDgram, HostEgress, NameAllowlist, Resolution, qtype,
+};
+use crate::vcpu::mem::GuestMemory;
+use std::io::Read;
+use std::net::{IpAddr, TcpListener};
+use std::time::{Duration, Instant};
+
+/// TEST-NET-3: what the hook resolves names to.
+const SERVER: [u8; 4] = [203, 0, 113, 7];
+/// The guest's resolver.
+const RESOLVER: [u8; 4] = [1, 1, 1, 1];
+
+/// The native backend, with `*.test` names resolving to [`SERVER`] and
+/// connections to it going to `port` on this host's loopback.
+#[derive(Debug)]
+struct Mapped(u16);
+
+impl Egress for Mapped {
+    fn connect_tcp(&self, ip: [u8; 16], v6: bool, port: u16) -> std::io::Result<Box<dyn HostConn>> {
+        assert!(!v6 && ip[..4] == SERVER && port == 443, "{ip:?} {port}");
+        let mut lo = [0u8; 16];
+        lo[..4].copy_from_slice(&[127, 0, 0, 1]);
+        HostEgress.connect_tcp(lo, false, self.0)
+    }
+    fn open_udp(&self) -> std::io::Result<Box<dyn HostDgram>> {
+        HostEgress.open_udp()
+    }
+    fn resolve(&self, name: &str, _: u16) -> Resolution {
+        if name.ends_with(".test") {
+            Resolution::Addresses(vec![IpAddr::from(SERVER)])
+        } else {
+            Resolution::Pass
+        }
+    }
+}
+
+struct Guest {
+    k: crate::kernel::Kernel,
+    mem: GuestMemory,
+    v: DummyVcpu,
+    cx: ServiceCtx,
+}
+
+const SA: u64 = 0x1_2000;
+const BUF: u64 = 0x1_3000;
+
+impl Guest {
+    fn sys(&mut self, n: Sysno, a: [u64; 6]) -> i64 {
+        call(&self.k, &mut self.cx, &mut self.mem, &mut self.v, n, a)
+    }
+
+    fn socket(&mut self, ty: u64) -> u64 {
+        let fd = self.sys(Sysno::Socket, [2, ty, 0, 0, 0, 0]);
+        assert!(fd >= 0);
+        fd as u64
+    }
+
+    /// Ask the guest's resolver for `name`: the rcode and addresses.
+    fn lookup(&mut self, name: &str) -> (u8, Vec<IpAddr>) {
+        const MSG_DONTWAIT: u64 = 0x40;
+        let fd = self.socket(2);
+        let q = crate::kernel::egress::dns::tests::query(0x4242, name, qtype::A, false);
+        self.mem.write(BUF, &q).unwrap();
+        write_sockaddr_in(&mut self.mem, SA, RESOLVER, 53);
+        let n = self.sys(Sysno::Sendto, [fd, BUF, q.len() as u64, 0, SA, 16]);
+        assert_eq!(n, q.len() as i64);
+        let n = self.sys(Sysno::Recvfrom, [fd, BUF, 512, MSG_DONTWAIT, 0, 0]);
+        assert!(n > 0, "no answer: {n}");
+        let m = self.mem.read_vec(BUF, n as usize).unwrap();
+        crate::kernel::egress::dns::tests::rcode_and_addrs(&m)
+    }
+
+    /// Connect a TCP socket to [`SERVER`]:443, waiting out the handshake.
+    fn connect(&mut self) -> u64 {
+        let fd = self.socket(1);
+        write_sockaddr_in(&mut self.mem, SA, SERVER, 443);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.cx.block = false;
+            let r = self.sys(Sysno::Connect, [fd, SA, 16, 0, 0, 0]);
+            assert_eq!(r, 0, "connect");
+            if !self.cx.block {
+                return fd;
+            }
+            assert!(Instant::now() < deadline, "the connect never completed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn write(&mut self, fd: u64, data: &[u8]) -> i64 {
+        self.mem.write(BUF, data).unwrap();
+        self.sys(Sysno::Write, [fd, BUF, data.len() as u64, 0, 0, 0])
+    }
+}
+
+#[test]
+fn an_allowlist_reaches_allowed_names_only() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (mut k, mem, v, cx) = setup();
+    let list = NameAllowlist::new().allow("allowed.test").unwrap();
+    k.set_egress(Box::new(list.wrap(Box::new(Mapped(port)))));
+    let mut g = Guest { k, mem, v, cx };
+
+    // DNS: the allowed name resolves; another is NXDOMAIN.
+    assert_eq!(g.lookup("allowed.test"), (0, vec![IpAddr::from(SERVER)]));
+    assert_eq!(g.lookup("other.test").0, 3);
+
+    // TLS naming the allowed host reaches the server.
+    let hello = crate::kernel::egress::sniff::tests::client_hello_for("allowed.test");
+    let fd = g.connect();
+    let (mut peer, _) = listener.accept().unwrap();
+    assert_eq!(g.write(fd, &hello), hello.len() as i64);
+    let mut got = vec![0u8; hello.len()];
+    peer.read_exact(&mut got).unwrap();
+    assert_eq!(got, hello);
+
+    // The same address asked for another host, or for none: reset, on that
+    // write and every later one, and the server never sees a byte.
+    for start in [
+        crate::kernel::egress::sniff::tests::client_hello_for("other.test"),
+        b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n".to_vec(),
+        b"SSH-2.0-x\r\n".to_vec(),
+    ] {
+        let fd = g.connect();
+        let (mut peer, _) = listener.accept().unwrap();
+        assert_eq!(g.write(fd, &start), err(Errno::ECONNRESET));
+        assert_eq!(g.write(fd, b"more"), err(Errno::ECONNRESET));
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut b = [0u8; 16];
+        assert_eq!(
+            peer.read(&mut b).unwrap(),
+            0,
+            "the server saw nothing, then EOF"
+        );
+    }
+
+    // UDP other than DNS: refused, as by a firewall.
+    let fd = g.socket(2);
+    write_sockaddr_in(&mut g.mem, SA, SERVER, 443);
+    let r = g.sys(Sysno::Sendto, [fd, BUF, 4, 0, SA, 16]);
+    assert_eq!(r, err(Errno::EPERM));
+}

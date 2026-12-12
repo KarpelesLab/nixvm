@@ -56,6 +56,15 @@ impl Network {
         Self::Egress(Arc::new(make))
     }
 
+    /// The host's network ([`Network::Host`]) narrowed to the host names
+    /// `list` allows: see [`NameAllowlist`](crate::kernel::egress::NameAllowlist)
+    /// for what that lets through. Not on wasm (no host sockets).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn allowlist(list: crate::kernel::egress::NameAllowlist) -> Self {
+        Self::egress(move || Box::new(list.wrap(Box::new(crate::kernel::egress::HostEgress))))
+    }
+
     /// Whether the guest can reach anything beyond its loopback.
     #[must_use]
     pub fn is_enabled(&self) -> bool {

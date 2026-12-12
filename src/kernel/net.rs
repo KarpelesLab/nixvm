@@ -79,7 +79,9 @@ impl Net {
     /// Install `egress`, behind [`Guarded`]: loopback never leaves the VM
     /// and non-public addresses are refused, whatever the backend.
     pub(super) fn set_egress(&mut self, egress: Box<dyn Egress>) {
-        self.egress = Some(Box::new(Guarded(egress)));
+        self.egress = Some(Box::new(super::egress::Intercept::new(Box::new(Guarded(
+            egress,
+        )))));
     }
 
     /// The egress backend's guest interface (`tun0`), while it is up.
@@ -3681,6 +3683,8 @@ impl Kernel {
             Ok(n) => n as i64,
             // A destination egress refuses (see `Guarded`) is no route.
             Err(e) if e.kind() == std::io::ErrorKind::NetworkUnreachable => err(Errno::ENETUNREACH),
+            // One the backend refuses (`Egress::udp_allowed`), as a firewall's.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => err(Errno::EPERM),
             Err(_) => data.len() as i64, // UDP is fire-and-forget; swallow errors
         }
     }
@@ -5831,6 +5835,9 @@ fn write_netlink_sockaddr(mem: &mut GuestMemory, addr: u64, addrlen_ptr: u64, pi
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    mod allowlist;
+
     use super::*;
     use crate::abi::Arch;
     use crate::abi::arch::Sysno;

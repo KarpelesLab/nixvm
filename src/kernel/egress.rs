@@ -32,11 +32,55 @@
 //! `connect_timeout`) since the guest is mid-`connect()` anyway — or, for a
 //! transport that can't block at all (the browser tunnel, `crate::tunnel`),
 //! return at once and report the handshake through [`HostConn::poll_connect`].
+//!
+//! # Filtering what the guest reaches
+//!
+//! A backend sees everything it needs to filter the guest's traffic by
+//! more than address (see [`NameAllowlist`] for nixvm's own, built on these):
+//!
+//! * **Every byte of a guest TCP connection** passes through the
+//!   [`HostConn`] the backend returned, in order — see that trait's
+//!   guarantees. A backend can read a TLS ClientHello's server name or an
+//!   HTTP `Host` header from what the guest sends, and fail the connection
+//!   from inside [`HostConn::send`].
+//! * **Every DNS query** the guest sends — over UDP or TCP, to port 53 of
+//!   whatever address its `/etc/resolv.conf` names (where nixvm writes that
+//!   file it names `1.1.1.1` and `8.8.8.8`) — is offered to
+//!   [`Egress::resolve`] first; a backend answers it there or lets it go out
+//!   as any other packet. The guest sees the answer come from the address it
+//!   asked.
+//! * **Every UDP datagram** that would leave is offered to
+//!   [`Egress::udp_allowed`] with its destination; and a backend whose
+//!   [`Egress::open_udp`] fails lets no UDP out at all (DNS its `resolve`
+//!   answers still works).
 
 use std::fmt::Debug;
 use std::io;
 
+mod allow;
+pub(crate) mod dns;
+mod intercept;
+pub(crate) mod sniff;
+
+pub use allow::{Allowlisted, NameAllowlist, PatternError};
+pub(crate) use intercept::Intercept;
+
 /// A live host-side stream connection a guest TCP socket is bridged onto.
+///
+/// # Guarantees
+///
+/// * Every byte the guest sends on the connection goes through
+///   [`send`](Self::send), in order, and every byte it receives comes from
+///   [`recv`](Self::recv): whatever system call the guest uses (`write`,
+///   `send`, `writev`, `sendmsg`, `sendfile`, `splice`, `vmsplice`), there
+///   is no zero-copy or other path around them.
+/// * An error from `send` or `recv` other than `WouldBlock` and
+///   `Interrupted` fails the connection for good: that call fails with
+///   `ECONNRESET` in the guest, and so does every later `send`/`recv` on it
+///   (`poll` reports it readable, so a waiting guest wakes to see the
+///   error); the connection is dropped, which closes it. Returning, say,
+///   `PermissionDenied` from `send` is how a backend refuses a connection
+///   once it has seen the start of what the guest sends.
 pub trait HostConn: Send + Debug {
     /// Read into `buf`. `Ok(0)` is EOF (peer closed); `WouldBlock` means "no
     /// data yet, retry" — never a host-thread park.
@@ -121,6 +165,44 @@ pub struct Link {
     pub v6: Option<([u8; 16], u8)>,
 }
 
+/// What [`Egress::resolve`] answers for one DNS question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Resolution {
+    /// Not handled here: the query goes out to the address the guest sent it
+    /// to, as any other datagram (or TCP stream) would. The default.
+    Pass,
+    /// The name has these addresses: nixvm answers with the ones of the
+    /// asked type (IPv4 for `A`, IPv6 for `AAAA`, both for `ANY`), with a
+    /// TTL of 60 seconds. None of the asked type is an empty `NOERROR`
+    /// answer ("no such record").
+    Addresses(Vec<std::net::IpAddr>),
+    /// The name doesn't exist (`NXDOMAIN`).
+    NxDomain,
+    /// The resolver declines to answer (`REFUSED`).
+    Refused,
+    /// A whole DNS response message of the backend's making; nixvm sets its
+    /// ID to the query's. One shorter than a DNS header is answered with
+    /// `SERVFAIL` instead.
+    Response(Vec<u8>),
+}
+
+/// DNS record types, for [`Egress::resolve`]'s `qtype`.
+pub mod qtype {
+    /// An IPv4 address.
+    pub const A: u16 = 1;
+    /// A canonical name.
+    pub const CNAME: u16 = 5;
+    /// An IPv6 address.
+    pub const AAAA: u16 = 28;
+    /// Service binding (`SVCB`).
+    pub const SVCB: u16 = 64;
+    /// HTTPS service binding.
+    pub const HTTPS: u16 = 65;
+    /// Any record (`ANY`).
+    pub const ANY: u16 = 255;
+}
+
 /// Opens host-side connections for the guest. One installed instance is shared
 /// by the whole VM. The native impl is [`HostEgress`]; a browser transport
 /// (WebSocket relay / pktkit) will be another implementor.
@@ -128,10 +210,36 @@ pub trait Egress: Send + Debug {
     /// Open a stream connection to `(ip, v6, port)`. May block briefly, or
     /// return with the handshake still in flight (see
     /// [`HostConn::poll_connect`]). A `NetworkUnreachable` error means there is
-    /// no route (the guest sees `ENETUNREACH`).
+    /// no route (the guest sees `ENETUNREACH`), `TimedOut` is `ETIMEDOUT`, and
+    /// any other error `ECONNREFUSED`.
+    ///
+    /// A connection to port 53 is the guest's DNS over TCP: nixvm accepts it
+    /// even if this fails, answering the queries [`Self::resolve`] handles
+    /// itself; one it doesn't then resets the guest's connection.
     fn connect_tcp(&self, ip: [u8; 16], v6: bool, port: u16) -> io::Result<Box<dyn HostConn>>;
-    /// Open a datagram socket for UDP egress.
+    /// Open a datagram socket for UDP egress. Failing lets no UDP out at all,
+    /// cheaply (the guest's sends fail with `ENETUNREACH`), but for DNS
+    /// queries [`Self::resolve`] answers.
     fn open_udp(&self) -> io::Result<Box<dyn HostDgram>>;
+    /// Answer the guest's DNS question for `name` (lower-case, no trailing
+    /// dot, the root the empty string; a byte outside letters, digits, `-`
+    /// and `_` shown as `\DDD`, a `.` inside a label as `\.`) of record
+    /// type `qtype` (see [`qtype`]). Asked for every query the guest sends to
+    /// port 53 of any address, over UDP or TCP, before it would leave;
+    /// [`Resolution::Pass`] (the default) sends it on as before.
+    fn resolve(&self, name: &str, qtype: u16) -> Resolution {
+        let _ = (name, qtype);
+        Resolution::Pass
+    }
+    /// Whether the guest may send a UDP datagram to `(ip, v6, port)`: asked
+    /// for each one before it reaches the [`HostDgram`] (DNS
+    /// [`Self::resolve`] answered never gets this far). A refusal fails the
+    /// guest's send with `EPERM`, as a host firewall's would. The default
+    /// allows everything.
+    fn udp_allowed(&self, ip: [u8; 16], v6: bool, port: u16) -> bool {
+        let _ = (ip, v6, port);
+        true
+    }
     /// Open an ICMP (`v6`: ICMPv6) endpoint, for guest raw/ping sockets.
     /// `send_to` takes one ICMP message (header + body; the port is ignored)
     /// and sends it in an IP packet from our address — for ICMPv6 the
@@ -232,6 +340,14 @@ impl Egress for Guarded {
 
     fn link(&self) -> Option<Link> {
         self.0.link()
+    }
+
+    fn resolve(&self, name: &str, qtype: u16) -> Resolution {
+        self.0.resolve(name, qtype)
+    }
+
+    fn udp_allowed(&self, ip: [u8; 16], v6: bool, port: u16) -> bool {
+        self.0.udp_allowed(ip, v6, port)
     }
 }
 
