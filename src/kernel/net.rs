@@ -1285,6 +1285,23 @@ impl Net {
         self.egress.as_deref()
     }
 
+    /// [`Self::egress_for`], if it carries `dest`'s family: a backend that
+    /// shows the guest a link (`tun0`) carries only the families that link
+    /// has an address in (an IPv4-mapped destination counts as IPv4). One it
+    /// can't carry has no route, and fails at once with `ENETUNREACH`, so a
+    /// client moves on to its next address: handed to the backend, a connect
+    /// to it could only hang until it timed out. A backend with no link
+    /// decides for itself.
+    fn egress_to(&self, sock: usize, dest: &InetAddr) -> Option<&dyn Egress> {
+        let egress = self.egress_for(sock)?;
+        let v6 = dest.v6 && dest.unmapped().is_none();
+        match egress.link() {
+            Some(link) if v6 && link.v6.is_none() => None,
+            Some(link) if !v6 && link.v4.is_none() => None,
+            _ => Some(egress),
+        }
+    }
+
     /// Adjust the open-fd refcount of the socket end `fd` refers to (a no-op for
     /// non-socket fds or unconnected sockets). Mirrors `Kernel::bump_pipe`.
     /// Dropping the last reference to a socket releases the descriptors
@@ -2406,7 +2423,14 @@ impl Kernel {
         // again after a nonblocking one — either way report its progress.
         if let Kind::Host(h) = &mut net.socks[sock].kind {
             if !h.connecting {
-                return err(Errno::EISCONN);
+                // A handshake `poll` saw fail: its error, once, as Linux's
+                // `connect` reports a pending socket error.
+                let e = std::mem::take(&mut net.socks[sock].opts.error);
+                return if e == 0 {
+                    err(Errno::EISCONN)
+                } else {
+                    -i64::from(e)
+                };
             }
             return match h.conn.poll_connect() {
                 Ok(false) if h.nonblock => err(Errno::EALREADY),
@@ -2503,7 +2527,7 @@ impl Kernel {
             if matches!(net.socks[sock].kind, Kind::Dgram(_)) {
                 // UDP: remember the routable peer; the host socket is opened
                 // lazily on first send (see `send_bytes`/`write_socket`).
-                if net.egress_for(sock).is_none() {
+                if net.egress_to(sock, &dest).is_none() {
                     return err(Errno::ENETUNREACH);
                 }
                 self.ensure_dgram_bound(net, sock);
@@ -2664,7 +2688,7 @@ impl Kernel {
         if !matches!(&net.socks[sock].kind, Kind::Idle { .. } if end == 0) {
             return err(Errno::EINVAL);
         }
-        let Some(egress) = net.egress_for(sock) else {
+        let Some(egress) = net.egress_to(sock, &dest) else {
             return err(Errno::ENETUNREACH);
         };
         match egress.connect_tcp(dest.ip, dest.v6, dest.port) {
@@ -3440,7 +3464,7 @@ impl Kernel {
         // A routable destination (DNS, chiefly) goes out through a real host
         // UDP socket when egress is enabled; without egress it's unreachable.
         if !dest.valid_bind() {
-            if net.egress_for(sock).is_none() {
+            if net.egress_to(sock, &dest).is_none() {
                 return err(Errno::ENETUNREACH);
             }
             return self.host_udp_send(net, sock, data, dest);
@@ -3553,8 +3577,14 @@ impl Kernel {
             const POLLERR: u32 = 0x8;
             match h.conn.poll_connect() {
                 Ok(false) => return Some(0),
-                Ok(true) => {}
-                Err(_) => return Some(POLLOUT | POLLERR),
+                Ok(true) => h.connecting = false,
+                Err(e) => {
+                    // The transport hands its error over once: keep it for
+                    // `SO_ERROR` (asking again would only get "not connected").
+                    h.connecting = false;
+                    net.socks[sock].opts.error = -connect_errno(&e) as i32;
+                    return Some(POLLOUT | POLLERR);
+                }
             }
         }
         let mut mask = if h.wr_shut { 0 } else { POLLOUT };
@@ -8119,6 +8149,179 @@ mod tests {
         assert_eq!(attempt(SOCK_STREAM, "93.184.216.34".parse().unwrap()), 0);
         assert_eq!(attempt(SOCK_DGRAM, "8.8.8.8".parse().unwrap()), 1);
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    /// [`Witness`] behind a `tun0` with only an IPv4 address: a host without
+    /// IPv6 to the internet.
+    #[derive(Debug, Default)]
+    struct V4Link(Witness);
+    impl Egress for V4Link {
+        fn connect_tcp(
+            &self,
+            ip: [u8; 16],
+            v6: bool,
+            port: u16,
+        ) -> std::io::Result<Box<dyn HostConn>> {
+            self.0.connect_tcp(ip, v6, port)
+        }
+        fn open_udp(&self) -> std::io::Result<Box<dyn HostDgram>> {
+            self.0.open_udp()
+        }
+        fn link(&self) -> Option<Link> {
+            Some(Link {
+                mtu: 1500,
+                v4: Some(([10, 0, 2, 15], 24)),
+                v6: None,
+            })
+        }
+    }
+
+    /// A destination in a family egress has no address in fails at once with
+    /// `ENETUNREACH`, TCP and UDP, so a client goes on to its next address:
+    /// before, a connect to an IPv6 address hung until it timed out (#29). An
+    /// IPv4-mapped one is IPv4, and goes out.
+    #[test]
+    fn a_family_egress_lacks_is_unreachable_at_once() {
+        let (mut k, mut mem, mut v, mut cx) = setup();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        k.set_egress(Box::new(V4Link(Witness(seen.clone()))));
+        let (sa, buf) = (0x1_2000, 0x1_3000);
+        mem.write(buf, b"x").unwrap();
+        let mut attempt = |ty: u64, ip: std::net::IpAddr, send: bool| {
+            let (family, len) = match ip {
+                std::net::IpAddr::V4(_) => (AF_INET, 16u64),
+                std::net::IpAddr::V6(_) => (AF_INET6, 28),
+            };
+            let mut b = vec![0u8; len as usize];
+            b[0..2].copy_from_slice(&family.to_le_bytes());
+            b[2..4].copy_from_slice(&443u16.to_be_bytes());
+            match ip {
+                std::net::IpAddr::V4(a) => b[4..8].copy_from_slice(&a.octets()),
+                std::net::IpAddr::V6(a) => b[8..24].copy_from_slice(&a.octets()),
+            }
+            mem.write(sa, &b).unwrap();
+            let fd = call(
+                &k,
+                &mut cx,
+                &mut mem,
+                &mut v,
+                Sysno::Socket,
+                [u64::from(family), ty, 0, 0, 0, 0],
+            ) as u64;
+            let (nr, args) = if send {
+                (Sysno::Sendto, [fd, buf, 1, 0, sa, len])
+            } else {
+                (Sysno::Connect, [fd, sa, len, 0, 0, 0])
+            };
+            call(&k, &mut cx, &mut mem, &mut v, nr, args)
+        };
+        let v6: std::net::IpAddr = "2606:4700:3030::6815:1a7e".parse().unwrap();
+        assert_eq!(attempt(SOCK_STREAM, v6, false), err(Errno::ENETUNREACH));
+        assert_eq!(attempt(SOCK_DGRAM, v6, false), err(Errno::ENETUNREACH));
+        assert_eq!(attempt(SOCK_DGRAM, v6, true), err(Errno::ENETUNREACH));
+        assert!(seen.lock().unwrap().is_empty());
+        let mapped: std::net::IpAddr = "::ffff:93.184.216.34".parse().unwrap();
+        assert_eq!(attempt(SOCK_STREAM, mapped, false), 0);
+        assert_eq!(attempt(SOCK_DGRAM, mapped, true), 1);
+        let v4: std::net::IpAddr = "93.184.216.34".parse().unwrap();
+        assert_eq!(attempt(SOCK_STREAM, v4, false), 0);
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    /// A handshake still in flight when `connect` returns, which then fails
+    /// with `TimedOut`: its error is handed over once, as the native
+    /// transport's is.
+    #[derive(Debug)]
+    struct FailsLater(Option<std::io::Error>);
+    impl HostConn for FailsLater {
+        fn recv(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::NotConnected.into())
+        }
+        fn send(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::NotConnected.into())
+        }
+        fn shutdown_write(&mut self) {}
+        fn poll_readable(&mut self) -> bool {
+            true
+        }
+        fn poll_connect(&mut self) -> std::io::Result<bool> {
+            match self.0.take() {
+                None => Err(std::io::ErrorKind::NotConnected.into()),
+                Some(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.0 = Some(std::io::ErrorKind::TimedOut.into());
+                    Ok(false)
+                }
+                Some(e) => Err(e),
+            }
+        }
+    }
+    #[derive(Debug)]
+    struct FailingEgress;
+    impl Egress for FailingEgress {
+        fn connect_tcp(&self, _: [u8; 16], _: bool, _: u16) -> std::io::Result<Box<dyn HostConn>> {
+            Ok(Box::new(FailsLater(Some(
+                std::io::ErrorKind::WouldBlock.into(),
+            ))))
+        }
+        fn open_udp(&self) -> std::io::Result<Box<dyn HostDgram>> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// A nonblocking connect that fails after `EINPROGRESS` reports its own
+    /// error through `SO_ERROR` (or a second `connect`) after `poll` saw it,
+    /// not the `ECONNREFUSED` of a transport asked twice.
+    #[test]
+    fn a_failed_nonblocking_connect_keeps_its_error_for_so_error() {
+        let (mut k, mut mem, mut v, mut cx) = setup();
+        k.set_egress(Box::new(FailingEgress));
+        let (sa, pfd, val, len) = (0x1_2000, 0x1_2100, 0x1_2200, 0x1_2210);
+        let mut b = [0u8; 28];
+        b[0..2].copy_from_slice(&AF_INET6.to_le_bytes());
+        b[2..4].copy_from_slice(&443u16.to_be_bytes());
+        let ip: std::net::Ipv6Addr = "2606:4700::1".parse().unwrap();
+        b[8..24].copy_from_slice(&ip.octets());
+        mem.write(sa, &b).unwrap();
+        let mut sys =
+            |mem: &mut GuestMemory, cx: &mut ServiceCtx, n, a| call(&k, cx, mem, &mut v, n, a);
+        for ask_with_connect in [false, true] {
+            let fd = sys(
+                &mut mem,
+                &mut cx,
+                Sysno::Socket,
+                [u64::from(AF_INET6), SOCK_STREAM | SOCK_NONBLOCK, 0, 0, 0, 0],
+            ) as u64;
+            assert_eq!(
+                sys(&mut mem, &mut cx, Sysno::Connect, [fd, sa, 28, 0, 0, 0]),
+                err(Errno::EINPROGRESS)
+            );
+            let mut p = [0u8; 8];
+            p[0..4].copy_from_slice(&(fd as u32).to_le_bytes());
+            p[4..6].copy_from_slice(&0x4u16.to_le_bytes());
+            mem.write_init(pfd, &p).unwrap();
+            assert_eq!(sys(&mut mem, &mut cx, Sysno::Poll, [pfd, 1, 0, 0, 0, 0]), 1);
+            let revents = mem.read_vec(pfd + 6, 2).unwrap();
+            let revents = u16::from_le_bytes([revents[0], revents[1]]);
+            assert_eq!(revents & 0xc, 0xc, "POLLOUT | POLLERR");
+            if ask_with_connect {
+                assert_eq!(
+                    sys(&mut mem, &mut cx, Sysno::Connect, [fd, sa, 28, 0, 0, 0]),
+                    err(Errno::ETIMEDOUT)
+                );
+                continue;
+            }
+            mem.write_init(len, &4u32.to_le_bytes()).unwrap();
+            assert_eq!(
+                sys(
+                    &mut mem,
+                    &mut cx,
+                    Sysno::Getsockopt,
+                    [fd, SOL_SOCKET, SO_ERROR, val, len, 0]
+                ),
+                0
+            );
+            assert_eq!(i64::from(mem.read_u32(val).unwrap()), -err(Errno::ETIMEDOUT));
+        }
     }
 
     #[test]

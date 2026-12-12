@@ -312,9 +312,10 @@ mod native {
         }
 
         fn open_udp(&self) -> io::Result<Box<dyn HostDgram>> {
-            let sock = UdpSocket::bind(("0.0.0.0", 0))?;
-            sock.set_nonblocking(true)?;
-            Ok(Box::new(UdpConn(sock)))
+            Ok(Box::new(UdpConn {
+                v4: udp_socket(false)?,
+                v6: None,
+            }))
         }
 
         /// A `tun0` with an address in each family the host can route. The
@@ -342,7 +343,13 @@ mod native {
     const GUEST_V6: [u8; 16] = [0xfd, 0, 0x6e, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x15];
 
     /// Whether the host has a route to the public internet in this family: a
-    /// UDP `connect` only looks the route up, it sends nothing.
+    /// UDP `connect` only looks the route up, it sends nothing. For IPv6 the
+    /// source address the host would use must be a global one too: a host
+    /// whose only IPv6 is a unique-local (`fc00::/7`) or link-local address
+    /// with a default route through it rarely reaches the internet that way
+    /// (its own address selection ranks that pair below IPv4 for this reason),
+    /// and a guest shown IPv6 on `tun0` there tries every AAAA address first,
+    /// each connect hanging until it times out.
     fn host_routes(v6: bool) -> bool {
         let (bind, probe): (SocketAddr, SocketAddr) = if v6 {
             (
@@ -359,7 +366,23 @@ mod native {
                 (Ipv4Addr::new(8, 8, 8, 8), 53).into(),
             )
         };
-        UdpSocket::bind(bind).and_then(|s| s.connect(probe)).is_ok()
+        let Ok(sock) = UdpSocket::bind(bind) else {
+            return false;
+        };
+        if sock.connect(probe).is_err() {
+            return false;
+        }
+        match sock.local_addr() {
+            Ok(SocketAddr::V6(a)) => global_v6(*a.ip()),
+            Ok(SocketAddr::V4(_)) => !v6,
+            Err(_) => false,
+        }
+    }
+
+    /// Whether `a` is a global unicast IPv6 address (`2000::/3`): one the
+    /// public internet routes back to.
+    fn global_v6(a: Ipv6Addr) -> bool {
+        a.segments()[0] & 0xe000 == 0x2000
     }
 
     /// How long a host connect may take before it fails: about what Linux's
@@ -501,24 +524,59 @@ mod native {
         }
     }
 
+    /// A non-blocking host UDP socket of family `v6` on an ephemeral port.
+    fn udp_socket(v6: bool) -> io::Result<UdpSocket> {
+        let any: IpAddr = if v6 {
+            Ipv6Addr::UNSPECIFIED.into()
+        } else {
+            Ipv4Addr::UNSPECIFIED.into()
+        };
+        let sock = UdpSocket::bind((any, 0))?;
+        sock.set_nonblocking(true)?;
+        Ok(sock)
+    }
+
+    /// A guest UDP socket's host side: an IPv4 socket, and an IPv6 one opened
+    /// on the first datagram to an IPv6 address (an IPv4 socket can't send
+    /// one: they were silently lost). An IPv4-mapped destination goes out over
+    /// IPv4.
     #[derive(Debug)]
-    struct UdpConn(UdpSocket);
+    struct UdpConn {
+        v4: UdpSocket,
+        v6: Option<UdpSocket>,
+    }
 
     impl HostDgram for UdpConn {
         fn send_to(&mut self, buf: &[u8], ip: [u8; 16], v6: bool, port: u16) -> io::Result<usize> {
-            self.0.send_to(buf, sockaddr(ip, v6, port))
+            let dest = match sockaddr(ip, v6, port) {
+                SocketAddr::V6(a) => match a.ip().to_ipv4_mapped() {
+                    Some(v4) => SocketAddr::new(v4.into(), port),
+                    None => SocketAddr::V6(a),
+                },
+                a @ SocketAddr::V4(_) => a,
+            };
+            if dest.is_ipv4() {
+                return self.v4.send_to(buf, dest);
+            }
+            if let Some(sock) = &self.v6 {
+                return sock.send_to(buf, dest);
+            }
+            self.v6.insert(udp_socket(true)?).send_to(buf, dest)
         }
         fn recv_from(&mut self) -> io::Result<Option<([u8; 16], bool, u16, Vec<u8>)>> {
             let mut buf = vec![0u8; 65_536];
-            match self.0.recv_from(&mut buf) {
-                Ok((n, from)) => {
-                    buf.truncate(n);
-                    let (ip, v6, port) = from_sockaddr(from);
-                    Ok(Some((ip, v6, port, buf)))
+            for sock in std::iter::once(&self.v4).chain(self.v6.as_ref()) {
+                match sock.recv_from(&mut buf) {
+                    Ok((n, from)) => {
+                        buf.truncate(n);
+                        let (ip, v6, port) = from_sockaddr(from);
+                        return Ok(Some((ip, v6, port, buf)));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-                Err(e) => Err(e),
             }
+            Ok(None)
         }
     }
 }
@@ -794,6 +852,51 @@ mod connect_tests {
             started.elapsed() < Duration::from_millis(500),
             "connect blocked"
         );
+    }
+
+    /// A host UDP socket carries IPv6 datagrams as well as IPv4 ones (an IPv4
+    /// socket alone dropped them), and answers from either come back. Skipped
+    /// on a host without IPv6 loopback.
+    #[test]
+    fn host_udp_carries_both_families() {
+        use std::net::UdpSocket;
+        let mut d = HostEgress.open_udp().unwrap();
+        let v4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut ip = [0u8; 16];
+        ip[..4].copy_from_slice(&[127, 0, 0, 1]);
+        assert_eq!(
+            d.send_to(b"four", ip, false, v4.local_addr().unwrap().port())
+                .unwrap(),
+            4
+        );
+        let mut b = [0u8; 16];
+        let (n, from) = v4.recv_from(&mut b).unwrap();
+        assert_eq!(&b[..n], b"four");
+        v4.send_to(b"back4", from).unwrap();
+        let Ok(v6) = UdpSocket::bind("[::1]:0") else {
+            eprintln!("skipping the IPv6 half: no IPv6 loopback");
+            return;
+        };
+        let ip = std::net::Ipv6Addr::LOCALHOST.octets();
+        assert_eq!(
+            d.send_to(b"six", ip, true, v6.local_addr().unwrap().port())
+                .unwrap(),
+            3
+        );
+        let (n, from) = v6.recv_from(&mut b).unwrap();
+        assert_eq!(&b[..n], b"six");
+        v6.send_to(b"back6", from).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            assert!(Instant::now() < deadline, "replies lost: {got:?}");
+            match d.recv_from().unwrap() {
+                Some((_, v6, _, data)) => got.push((v6, data)),
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        got.sort();
+        assert_eq!(got, [(false, b"back4".to_vec()), (true, b"back6".to_vec())]);
     }
 }
 
