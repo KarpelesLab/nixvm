@@ -5851,6 +5851,7 @@ fn write_netlink_sockaddr(mem: &mut GuestMemory, addr: u64, addrlen_ptr: u64, pi
 mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod allowlist;
+    mod snapshot;
 
     use super::*;
     use crate::abi::Arch;

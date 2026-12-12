@@ -205,3 +205,73 @@ fn an_https_records_hints_are_reachable() {
     peer.read_exact(&mut got).unwrap();
     assert_eq!(got, hello);
 }
+
+/// What an allowlist learnt goes into a snapshot (as the snapshot records
+/// it) and back into the restored machine's backend: a connection to an
+/// address an allowed name resolved to before the snapshot still goes
+/// through, without asking DNS again; a backend that wasn't told is refused.
+#[test]
+fn an_allowlists_resolved_addresses_survive_a_snapshot() {
+    use crate::kernel::egress::{EgressState, from_state};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (mut k, mem, v, cx) = setup();
+    let list = NameAllowlist::new()
+        .allow("allowed.test")
+        .unwrap()
+        .allow("*.wild.test")
+        .unwrap()
+        .allow_by_address(true);
+    k.set_egress(Box::new(list.wrap(Box::new(Mapped(port)))));
+    let mut g = Guest { k, mem, v, cx };
+    assert_eq!(g.lookup("allowed.test"), (0, vec![IpAddr::from(SERVER)]));
+
+    // Through the snapshot's own form of it.
+    let image = g.k.net.lock().unwrap().snapshot_image();
+    let saved = image.egress.expect("the egress is saved");
+    assert_eq!(
+        saved.allowlist,
+        Some((vec!["allowed.test".into(), "*.wild.test".into()], true))
+    );
+    let state: EgressState = crate::kernel::net::egress_state(&saved).unwrap();
+    assert_eq!(state.allowlist.as_ref(), Some(&list));
+    assert_eq!(state.backend, None, "the test's backend is its own");
+    assert_eq!(state.remembered.len(), 1);
+    assert!(
+        from_state(&state).is_none(),
+        "an embedder's backend isn't made"
+    );
+
+    // The restorer's backend, told what was remembered.
+    let restored = list.wrap(Box::new(Mapped(port)));
+    restored.load_state(&state);
+    let (mut k2, mem, v, cx) = setup();
+    k2.set_egress(Box::new(restored));
+    let mut g2 = Guest { k: k2, mem, v, cx };
+    let fd = g2.connect();
+    let (mut peer, _) = listener.accept().unwrap();
+    let hello = crate::kernel::egress::sniff::tests::client_hello_for("allowed.test");
+    assert_eq!(g2.write(fd, &hello), hello.len() as i64);
+    let mut got = vec![0u8; hello.len()];
+    peer.read_exact(&mut got).unwrap();
+    assert_eq!(got, hello);
+
+    // One that wasn't: nothing resolved there as far as it knows.
+    let (mut k3, mem, v, cx) = setup();
+    k3.set_egress(Box::new(list.wrap(Box::new(Mapped(port)))));
+    let mut g3 = Guest { k: k3, mem, v, cx };
+    let fd = g3.socket(1);
+    write_sockaddr_in(&mut g3.mem, SA, SERVER, 443);
+    let r = g3.sys(Sysno::Connect, [fd, SA, 16, 0, 0, 0]);
+    assert_eq!(r, err(Errno::ECONNREFUSED));
+
+    // nixvm's own host backend is made again, list and memory included.
+    let mut host = state.clone();
+    host.backend = Some("host".into());
+    let made = from_state(&host).expect("the host backend is made again");
+    let again = made.save_state();
+    assert_eq!(again.backend.as_deref(), Some("host"));
+    assert_eq!(again.allowlist, host.allowlist);
+    assert_eq!(again.remembered.len(), 1);
+    assert_eq!(again.remembered[0].name, "allowed.test");
+}
