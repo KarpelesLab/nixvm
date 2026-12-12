@@ -257,6 +257,16 @@ pub fn block_signal(signo: c_int) -> io::Result<u64> {
     Ok(old)
 }
 
+/// Raise `signo` at thread `tid` of this process (`tgkill`): a vcpu's kick,
+/// breaking that thread out of `KVM_RUN`. A thread that has since exited
+/// just makes this fail, which is ignored.
+pub fn signal_thread(tid: u32, signo: c_int) {
+    let pid = oscall::process::id();
+    // SAFETY: `tgkill(pid, tid, signo)` takes plain integers; the target is a
+    // thread of this very process, whose handler for `signo` does nothing.
+    let _ = unsafe { oscall::raw::linux::syscall!(TGKILL, pid, tid, signo) };
+}
+
 /// Take a pending `signo` off the calling thread without waiting: whether one
 /// was pending. The signal must be blocked (see [`block_signal`]).
 pub fn take_pending(signo: c_int) -> bool {

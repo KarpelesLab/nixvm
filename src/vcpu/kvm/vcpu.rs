@@ -82,11 +82,35 @@ thread_local! {
     static THREAD_GDT: RefCell<ThreadGdts> = const { RefCell::new(ThreadGdts(Vec::new())) };
 }
 
+/// The preemption quantum a new vcpu runs with: [`crate::vcpu::preempt_quantum`]
+/// (`NIXVM_QUANTUM_MS`), but none on a thread that [`no_quantum_here`] was
+/// called on, in tests.
+fn quantum() -> Option<Duration> {
+    #[cfg(test)]
+    if NO_QUANTUM.get() {
+        return None;
+    }
+    crate::vcpu::preempt_quantum()
+}
+
+#[cfg(test)]
+thread_local! {
+    static NO_QUANTUM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook: vcpus created on this thread from now on — and their forks —
+/// run as with `NIXVM_QUANTUM_MS=0`, which the rest of the test binary's
+/// tests can't be given.
+#[cfg(test)]
+pub(crate) fn no_quantum_here() {
+    NO_QUANTUM.set(true);
+}
+
 /// Tags for vcpus (see `KvmVcpu::id`): which one a thread's preemption timer
 /// is counting a quantum for.
 static NEXT_VCPU_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Per-thread wall-clock preemption for `KVM_RUN`.
+/// Per-thread wall-clock preemption for `KVM_RUN`, and the on-demand kick.
 ///
 /// `KVM_RUN` only returns on a vmexit or a delivered signal, so a compute-bound
 /// guest (a JIT hot loop, a GC sweep) that never faults or syscalls would run
@@ -113,10 +137,20 @@ static NEXT_VCPU_ID: AtomicU64 = AtomicU64::new(1);
 /// into the guest. A `KvmVcpu` can migrate between the SMP worker threads, so
 /// the timer and the quantum's owner are thread-locals of the thread that
 /// actually runs the guest.
+///
+/// Another thread pulls a vcpu out of its run on demand the same way, with a
+/// second signal ([`preempt::Kick`]): it raises the vcpu's flag, then signals
+/// the thread running it, if any. That signal is blocked, and let into
+/// `KVM_RUN`, like the timer's, so a kick is never lost: landing during the
+/// run it ends it, and found before entry (`immediate_exit`) or pending at
+/// it, the run ends at once. None of this depends on the quantum: with
+/// preemption off (`NIXVM_QUANTUM_MS=0`) a compute-bound guest still comes
+/// back when the scheduler asks.
 mod preempt {
     use super::sys;
     use std::cell::RefCell;
     use std::sync::Once;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
 
     /// The signal the preemption timer raises. A real-time signal above the two
@@ -127,18 +161,25 @@ mod preempt {
     /// remapped `SIGRTMIN`.
     const PREEMPT_SIG: i32 = 40;
 
-    /// The signal handler: it does nothing. The signal is blocked outside
-    /// `KVM_RUN` and taken off with `sigtimedwait`, so this only runs if a
-    /// thread failed to block it; a handler (unlike the default action, which
-    /// would end the process) makes that harmless.
-    extern "C" fn on_preempt(_sig: i32) {}
+    /// The signal a [`Kick`] raises: the next real-time one, likewise this
+    /// module's alone.
+    const KICK_SIG: i32 = 41;
 
-    fn install_handler() {
+    /// The signals' handler: it does nothing. They are blocked outside
+    /// `KVM_RUN` and taken off with `sigtimedwait`, so this only runs if a
+    /// thread failed to block them; a handler (unlike the default action, which
+    /// would end the process) makes that harmless.
+    extern "C" fn on_signal(_sig: i32) {}
+
+    fn install_handlers() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            // SAFETY: `on_preempt` does nothing, which is async-signal-safe,
-            // and `PREEMPT_SIG` is this module's alone.
-            let _ = unsafe { sys::set_signal_handler(PREEMPT_SIG, on_preempt) };
+            // SAFETY: `on_signal` does nothing, which is async-signal-safe,
+            // and both signals are this module's alone.
+            unsafe {
+                let _ = sys::set_signal_handler(PREEMPT_SIG, on_signal);
+                let _ = sys::set_signal_handler(KICK_SIG, on_signal);
+            }
         });
     }
 
@@ -148,8 +189,9 @@ mod preempt {
         /// failed — then preemption silently degrades to the syscall-count cap.
         timer: Option<sys::ThreadTimer>,
         /// The signal mask a vcpu runs with on this thread: the thread's own,
-        /// with [`PREEMPT_SIG`] let in.
-        run_mask: u64,
+        /// with [`PREEMPT_SIG`] and [`KICK_SIG`] let in. `None` if they could
+        /// not be blocked: then no signal of this module's breaks a run here.
+        run_mask: Option<u64>,
         /// The vcpu whose quantum the timer is counting (0: none).
         armed_for: u64,
     }
@@ -159,33 +201,40 @@ mod preempt {
     }
 
     /// Before vcpu `id` enters `KVM_RUN` on this thread: the signal mask it
-    /// must run with (`None`: no preemption here). Arms the timer for a fresh
-    /// `quantum` unless it is already counting one for `id`.
-    pub fn enter(id: u64, quantum: Duration) -> Option<u64> {
+    /// must run with (`None`: signals can't break this thread's runs). With
+    /// a `quantum`, arms the timer for a fresh one unless it is already
+    /// counting one for `id`.
+    pub fn enter(id: u64, quantum: Option<Duration>) -> Option<u64> {
         THREAD.with(|t| {
             let mut t = t.borrow_mut();
             let t = t.get_or_insert_with(|| {
-                install_handler();
-                // Blocked from here on: an expiry never lands in host code.
-                let old = sys::block_signal(PREEMPT_SIG);
-                let timer = old
-                    .as_ref()
-                    .ok()
-                    .and_then(|_| sys::ThreadTimer::new(PREEMPT_SIG, sys::gettid()).ok());
+                install_handlers();
+                // Blocked from here on: neither lands in host code.
+                let old = sys::block_signal(PREEMPT_SIG)
+                    .and_then(|old| sys::block_signal(KICK_SIG).map(|_| old))
+                    .ok();
+                let timer =
+                    old.and_then(|_| sys::ThreadTimer::new(PREEMPT_SIG, sys::gettid()).ok());
                 Thread {
                     timer,
-                    run_mask: old.unwrap_or(0) & !sys::signal_bit(PREEMPT_SIG),
+                    run_mask: old.map(|old| {
+                        old & !(sys::signal_bit(PREEMPT_SIG) | sys::signal_bit(KICK_SIG))
+                    }),
                     armed_for: 0,
                 }
             });
-            let timer = t.timer.as_ref()?;
-            if t.armed_for != id {
-                // One-shot relative arming; a sub-nanosecond quantum still asks
-                // for at least one nanosecond (a zero expiry would disarm).
-                timer.set(Some(quantum)).ok()?;
+            let run_mask = t.run_mask?;
+            if let Some(quantum) = quantum
+                && let Some(timer) = t.timer.as_ref()
+                && t.armed_for != id
+                // One-shot relative arming; a sub-nanosecond quantum still
+                // asks for at least one nanosecond (a zero expiry would
+                // disarm).
+                && timer.set(Some(quantum)).is_ok()
+            {
                 t.armed_for = id;
             }
-            Some(t.run_mask)
+            Some(run_mask)
         })
     }
 
@@ -216,6 +265,50 @@ mod preempt {
                 t.armed_for = id;
             }
         });
+    }
+
+    /// One vcpu's kick, shared with the handles that [`Kick::kick`] it.
+    #[derive(Debug, Default)]
+    pub struct Kick {
+        /// Kicked, and no run has ended for it since: the next one ends at
+        /// once.
+        kicked: AtomicBool,
+        /// The thread inside (or entering) `KVM_RUN` with this vcpu; 0 none.
+        tid: AtomicU32,
+    }
+
+    impl Kick {
+        /// From any thread: end the vcpu's current run, or else its next one.
+        pub fn kick(&self) {
+            // SeqCst on both sides (here and in `entering`): either this sees
+            // the runner's thread, or the runner sees the flag.
+            self.kicked.store(true, Ordering::SeqCst);
+            let tid = self.tid.load(Ordering::SeqCst);
+            if tid != 0 {
+                sys::signal_thread(tid, KICK_SIG);
+            }
+        }
+
+        /// The calling thread is about to enter `KVM_RUN` with this vcpu:
+        /// whether a kick is in already (the run is then to end at once).
+        pub fn entering(&self) -> bool {
+            self.tid.store(sys::gettid(), Ordering::SeqCst);
+            self.kicked.load(Ordering::SeqCst)
+        }
+
+        /// `KVM_RUN` is over on this thread.
+        pub fn left(&self) {
+            self.tid.store(0, Ordering::SeqCst);
+        }
+
+        /// The run came back interrupted: whether it was for a kick of this
+        /// vcpu (taken), and whether a kick's signal was pending on this
+        /// thread at all — taken off too: one aimed at a vcpu this thread ran
+        /// before, sent as that run ended, must not end the next one.
+        pub fn take(&self) -> (bool, bool) {
+            let signalled = sys::take_pending(KICK_SIG);
+            (self.kicked.swap(false, Ordering::SeqCst), signalled)
+        }
     }
 }
 
@@ -298,6 +391,8 @@ pub struct KvmVcpu {
     quantum: Option<Duration>,
     /// This vcpu, to the preemption timers (see `preempt::enter`).
     id: u64,
+    /// What [`Vcpu::kicker`]'s handles pull this vcpu out of its run with.
+    kick: Arc<preempt::Kick>,
     /// The signal mask last given to this vcpu fd (`KVM_SET_SIGNAL_MASK`):
     /// set again when the running thread wants another one.
     run_mask: Option<u64>,
@@ -536,8 +631,9 @@ impl KvmVcpu {
             in_syscall: false,
             watchpoint,
             ebp,
-            quantum: crate::vcpu::preempt_quantum(),
+            quantum: quantum(),
             id: NEXT_VCPU_ID.fetch_add(1, Ordering::Relaxed),
+            kick: Arc::default(),
             run_mask: None,
             cur_cr3: None,
             kvm_cr3,
@@ -899,11 +995,10 @@ impl KvmVcpu {
         }
 
         // Make sure this thread's preemption timer counts a quantum for this
-        // vcpu, and that the vcpu runs with its signal let in, so a
-        // compute-bound guest that never exits is broken out (EINTR, which
-        // becomes Exit::Interrupted below).
-        if let Some(q) = self.quantum
-            && let Some(mask) = preempt::enter(self.id, q)
+        // vcpu, and that the vcpu runs with its signals (the timer's, a kick's)
+        // let in, so a compute-bound guest that never exits is broken out
+        // (EINTR, which becomes Exit::Interrupted below).
+        if let Some(mask) = preempt::enter(self.id, self.quantum)
             && self.run_mask != Some(mask)
         {
             let m = sys::kvm_signal_mask::new(mask);
@@ -920,17 +1015,32 @@ impl KvmVcpu {
         // only re-arms it for the rest and goes back into the guest.
         let entered = self.quantum.map(|_| std::time::Instant::now());
         let interrupted = loop {
+            // A kick already in ends the run before the guest gets anywhere
+            // (`immediate_exit`: `KVM_RUN` returns EINTR at once); one landing
+            // from here on is a signal that does the same.
+            let kicked = self.kick.entering();
+            // SAFETY: the run page is a live mapping of this vcpu, which only
+            // this thread runs; KVM reads the flag inside `KVM_RUN`.
+            unsafe { (*self.run).immediate_exit = u8::from(kicked) };
             // SAFETY: `KVM_RUN` takes no argument; the fd is live and not run
             // concurrently (see the `Send` note).
             let ret = unsafe { sys::ioctl(&*self.fd, sys::KVM_RUN, 0) };
+            self.kick.left();
+            // SAFETY: as above.
+            unsafe { (*self.run).immediate_exit = 0 };
             match ret {
                 // EINTR/EAGAIN: a host signal broke us out of the guest.
                 Err(err) if !matches!(err.raw_os_error(), Some(4 | 11)) => {
                     return Err(VcpuError::Backend(format!("KVM_RUN failed: {err}")));
                 }
                 Err(_) => {
+                    let (kicked, kick_signal) = self.kick.take();
+                    if kicked {
+                        break true;
+                    }
+                    let fired = preempt::interrupted();
                     if let (Some(q), Some(entered)) = (self.quantum, entered)
-                        && preempt::interrupted()
+                        && fired
                         && let Some(rest) = q.checked_sub(entered.elapsed())
                         // (Armed a moment before `entered`: an expiry within
                         // an eighth of the quantum of it is this run's own.)
@@ -939,6 +1049,11 @@ impl KvmVcpu {
                         // (KVM loaded what `kvm_dirty_regs` named before it
                         // looked for signals: nothing is left to write.)
                         preempt::rearm(self.id, rest);
+                        continue;
+                    }
+                    if kick_signal && !fired {
+                        // A kick for another vcpu, which this thread ran
+                        // before: not this run's business.
                         continue;
                     }
                     break true;
@@ -1749,6 +1864,7 @@ impl Vcpu for KvmVcpu {
         child.sregs = self.sregs;
         child.sregs_dirty = true;
         child.in_syscall = self.in_syscall;
+        child.quantum = self.quantum;
         child.syscall32 = self.syscall32;
         child.fast32 = self.fast32;
         child.landing32 = self.landing32;
@@ -1884,6 +2000,13 @@ impl Vcpu for KvmVcpu {
         // fills.
         let ret = unsafe { sys::ioctl(&*self.fd, sys::KVM_GET_VCPU_EVENTS, events.as_mut_ptr()) };
         matches!(ret, Ok(0)) && events[0] == 0 && events[3] == 0
+    }
+
+    /// [`preempt::Kick`]: a signal at the thread in `KVM_RUN` with this
+    /// vcpu, or `immediate_exit` on its next entry.
+    fn kicker(&self) -> Option<crate::vcpu::Kick> {
+        let kick = Arc::clone(&self.kick);
+        Some(Arc::new(move || kick.kick()))
     }
 
     fn flush_tlb(&mut self) {

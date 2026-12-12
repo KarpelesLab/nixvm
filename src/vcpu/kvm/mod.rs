@@ -22,6 +22,8 @@ mod sys;
 mod vcpu;
 mod vm;
 
+#[cfg(test)]
+pub(crate) use vcpu::no_quantum_here;
 pub use vm::set_detached_teardown;
 
 use crate::abi::Arch;
@@ -429,6 +431,65 @@ mod tests {
             "the quantum timer preempts the guest"
         );
         assert_eq!(v.pc(), base, "still on the self-loop, resumable");
+    }
+
+    /// The kick, without a quantum (`NIXVM_QUANTUM_MS=0`): a guest spinning in
+    /// `jmp $` never leaves `KVM_RUN` on its own, and another thread's kick
+    /// brings it back, resumable. A kick that comes while it isn't running
+    /// ends its next run at once; and is then spent, so the run after that
+    /// spins again until kicked again.
+    #[test]
+    fn a_kick_ends_a_compute_bound_run_without_a_quantum() {
+        use std::time::{Duration, Instant};
+        let Some(backend) = backend_or_skip() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            super::vcpu::no_quantum_here();
+            let base = 0x1_0000u64;
+            let mut mem = GuestMemory::new(base, 64 * 1024);
+            mem.map(base, PAGE_SIZE, Prot::rwx()).unwrap();
+            mem.write_init(base, &[0xEB, 0xFE]).unwrap(); // jmp $ (spin forever)
+            let mut v = backend.new_vcpu(base, base + 0x8000).unwrap();
+            let kick = v.kicker().expect("KVM vcpus can be kicked");
+            let kick_in = |after: Duration| {
+                let kick = kick.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(after);
+                    kick();
+                });
+            };
+            // Kicked while it spins.
+            let start = Instant::now();
+            kick_in(Duration::from_millis(100));
+            assert_eq!(v.run(&mut mem).unwrap(), Exit::Interrupted);
+            assert!(
+                start.elapsed() >= Duration::from_millis(100),
+                "it spun until kicked"
+            );
+            assert_eq!(v.pc(), base, "still on the self-loop, resumable");
+            // Kicked between runs: the next one ends at once.
+            kick();
+            let start = Instant::now();
+            assert_eq!(v.run(&mut mem).unwrap(), Exit::Interrupted);
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                start.elapsed()
+            );
+            // The kick is spent: this one spins until the next.
+            let start = Instant::now();
+            kick_in(Duration::from_millis(100));
+            assert_eq!(v.run(&mut mem).unwrap(), Exit::Interrupted);
+            assert!(
+                start.elapsed() >= Duration::from_millis(100),
+                "the old kick is spent"
+            );
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("every kicked run ends");
     }
 
     /// The timer stays armed across runs and is re-armed only after it fired:

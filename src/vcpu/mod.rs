@@ -482,11 +482,19 @@ pub trait Vcpu: Send {
     /// slice ends. A no-op for the others.
     fn detach(&mut self) {}
 
-    /// A handle another thread can use to cut this vcpu's current run short
-    /// (a signal was posted to its task, which runs on another SMP worker), so
-    /// the signal is delivered now rather than at the end of the quantum.
-    /// `None` when the backend can't: its runs end on their own soon enough
-    /// (the interpreter) or at the next quantum.
+    /// A handle another thread can use to cut this vcpu's current run short,
+    /// with [`Exit::Interrupted`] — or, if it isn't running, its next run —
+    /// so the kernel gets the task back now rather than at the end of the
+    /// quantum: a signal was posted to the task, which runs on another SMP
+    /// worker, or the run as a whole is over (it ended, or a CPU thread
+    /// panicked) and every vcpu out must come home. With no quantum
+    /// (`NIXVM_QUANTUM_MS=0`) a compute-bound guest comes back only this way.
+    ///
+    /// The hardware backends (KVM: a signal at the thread in `KVM_RUN`;
+    /// HVF: `hv_vcpus_exit`) and rsemu's cores (a flag their loops check)
+    /// have one. `None` when the backend needs none: the built-in
+    /// interpreters run a bounded number of instructions per run (their
+    /// `MAX_STEPS`), so their runs end on their own soon enough.
     fn kicker(&self) -> Option<Kick> {
         None
     }
