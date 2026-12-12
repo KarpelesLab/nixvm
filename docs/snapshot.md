@@ -302,11 +302,12 @@ Tested on an AMD host (KVM's fast entry `syscall`); an Intel host's
 at once on two host threads pushed their frames onto the same spot of their
 shared kernel-stack page, one overwriting the other's before the host read
 it (a restored i386 program, its threads all re-issuing their `int $0x80`,
-crashed nearly every time). A vcpu on a private GDT (every thread with TLS
-descriptors: all of an i386 process's) now runs with a TSS of its host
-thread's (`ctrl::TSS_SLOTS`), whose `RSP0` is its own part of the page.
-64-bit threads without TLS descriptors still share the one TSS (their page
-faults can still collide; per-vcpu kernel stacks are the general fix).
+crashed nearly every time; a restored 64-bit one whose threads page-fault
+at once crashed every time). Every KVM vcpu now runs with the TSS of its
+host thread's CPU slot (`ctrl::CPU_SLOTS`), whose `RSP0` is that slot's own
+kernel stack, as Linux has a TSS and a stack per CPU; nothing of it is
+guest state, and a restoring machine's host threads take their slots on
+their first run (`threads_restored_on_several_kvm_cpus_trap_at_once`).
 
 ## 4. The format
 

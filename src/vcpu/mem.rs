@@ -230,16 +230,17 @@ pub struct GuestMemory {
     /// [`GuestMemory::take_icache_dirty`]; x86-64 and the interpreters need none.
     icache_dirty: bool,
     /// Physical address of this address space's private kernel-stack frame (the
-    /// page mapped at [`ctrl::KSTACK_PAGE_VA`]). The CPU pushes the `#PF`
-    /// exception frame here at CPL0; a KVM vcpu reads it back from this frame
-    /// (not a shared control page) so concurrent faults on sibling vcpus never
-    /// clobber one another. See [`GuestMemory::kstack_pa`].
+    /// page mapped at [`ctrl::KSTACK_PAGE_VA`]): the shared TSS's kernel stack,
+    /// which rsemu's x86 core pushes its exception frames onto. (A KVM vcpu
+    /// runs on its host thread's own: [`ctrl::CPU_SLOTS`].) See
+    /// [`GuestMemory::kstack_pa`].
     kstack_pa: u64,
     /// True once a second task shares this address space (`CLONE_VM`/`CLONE_THREAD`
     /// — a pthread). Concurrent threads of one address space can't run KVM in
-    /// parallel: they share one page-table tree and one kstack frame, so
-    /// simultaneous `#PF`s corrupt each other's exception frame and one thread's
-    /// page-table edit leaves siblings' TLBs stale. The SMP scheduler therefore
+    /// parallel: they share one page-table tree, and one thread's page-table
+    /// edit leaves siblings' TLBs stale. (They once shared a kernel stack too,
+    /// whose `#PF` frames they overwrote; each host thread has its own now,
+    /// see [`ctrl::CPU_SLOTS`].) The SMP scheduler therefore
     /// runs a shared space *serialized* (holding the per-space memory lock across
     /// the run, like the interpreter) instead of lockless. Distinct processes have
     /// distinct spaces/locks, so cross-process parallelism is unaffected. Sticky:
@@ -883,11 +884,12 @@ impl GuestMemory {
         self.phys.device_gen()
     }
 
-    /// Physical address of this address space's private kernel-stack frame, so a
-    /// KVM vcpu can read the pushed `#PF` exception frame lock-free (no
-    /// `GuestMemory` borrow) on the SMP path. Changes on `fork`/`exec_reset`.
+    /// Physical address of this address space's private kernel-stack frame,
+    /// where rsemu's x86 core reads back the exception frame it pushed (KVM
+    /// vcpus use their host thread's CPU slot's stack instead: see
+    /// [`ctrl::CPU_SLOTS`]). Changes on `fork`/`exec_reset`.
     #[must_use]
-    #[cfg_attr(not(all(nixvm_linux, target_arch = "x86_64")), allow(dead_code))] // KVM-only
+    #[cfg_attr(not(feature = "rsemu"), allow(dead_code))] // rsemu-only
     pub(crate) fn kstack_pa(&self) -> u64 {
         self.kstack_pa
     }

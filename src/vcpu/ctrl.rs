@@ -83,10 +83,10 @@ pub const KSTACK_TOP: u64 = CTRL_GPA + KSTACK_OFF + 0x1000;
 /// pages instead of clobbering one shared kstack (which corrupted the recovered
 /// user state — demand paging makes faults frequent, so collisions were common).
 ///
-/// This isolates distinct processes (the overwhelmingly common concurrent case).
-/// `CLONE_THREAD` siblings that share one address space still share this frame;
-/// making the kstack fully per-vcpu (a per-vcpu `RSP0`/TSS) is the follow-up for
-/// heavily-threaded SMP guests.
+/// That is the stack of the shared TSS ([`TSS_BASE`]), which rsemu's x86 core
+/// runs with. KVM vcpus run with the TSS of their host thread's CPU slot
+/// instead, whose stack is the slot's own ([`CPU_SLOTS`]), so threads sharing
+/// an address space don't share a kernel stack either.
 pub const KSTACK_PAGE_VA: u64 = CTRL_GPA + KSTACK_OFF;
 
 /// Where a process's local descriptor table (`modify_ldt`) is mapped, in its
@@ -107,7 +107,7 @@ pub fn supervisor_range(addr: u64, len: u64) -> bool {
         || overlaps(LDT_VA, LDT_VA + 16 * 4096)
         || overlaps(
             CTRL_GPA + GDT_POOL_OFF,
-            CTRL_GPA + TSS_POOL_OFF + TSS_POOL_FRAMES * PAGE_SIZE,
+            CTRL_GPA + CPU_KSTACK_OFF + CPU_KSTACK_FRAMES * PAGE_SIZE,
         )
 }
 
@@ -273,35 +273,55 @@ pub fn write_gdt_slot(phys: &PhysMem, slot: usize, gdt: &[u64; GDT_ENTRIES]) {
     );
 }
 
-/// Number of private task-state segments, each with its own `RSP0`: a vcpu
-/// on private GDT `slot` runs with TSS `slot % TSS_SLOTS` (see
-/// [`tss_slot_va`]), so two threads of one process running at once on two
-/// host threads take an exception or an `int $0x80` onto different parts of
-/// their shared kernel-stack page instead of overwriting one another's frame
-/// before the host reads it (all the threads of an i386 process have TLS
-/// entries, so run on private GDTs; restored from a snapshot, they all
-/// re-issue their blocked `int $0x80` at once). The shared TSS's frame is
-/// the top 64 bytes of the page, TSS `k`'s the 64 under `k`'s, so they don't
-/// overlap: an exception frame is at most 48 bytes, from a 16-aligned `RSP0`.
+/// Number of CPU slots: one for each host thread that runs vcpus of a VM
+/// (it takes one on its first run, see `vcpu::kvm`), as Linux has a TSS
+/// and a kernel stack a CPU. Slot `k` has the private GDT `k`
+/// ([`gdt_slot_va`]), the TSS at [`cpu_tss_va`] and the kernel stack below
+/// [`cpu_kstack_top`] (the TSS's `RSP0`), so two host threads running
+/// threads of one process at once take their exceptions and `int $0x80`s
+/// onto different stacks, never one another's frame, whatever address space
+/// they run in. These are not guest state: built with the control block,
+/// in every pool.
 #[cfg_attr(not(all(nixvm_linux, target_arch = "x86_64")), allow(dead_code))] // KVM-only
-pub const TSS_SLOTS: usize = 63;
-/// Bytes between two private TSSs (a TSS is 104).
+pub const CPU_SLOTS: usize = GDT_POOL_SLOTS;
+/// Bytes between two CPU slots' TSSs (a TSS is 104).
 const TSS_STRIDE: u64 = 128;
-const TSS_POOL_FRAMES: u64 = (TSS_SLOTS as u64 * TSS_STRIDE).div_ceil(PAGE_SIZE);
-/// Virtual base of the private TSSs (past the private GDTs').
+/// Bytes of a CPU slot's kernel stack: the CPU pushes one frame of at most
+/// 48 bytes (`ss`, `rsp`, `rflags`, `cs`, `rip`, an error code) onto it,
+/// from a 16-aligned `RSP0`, and the host takes it off at the exit.
+const CPU_KSTACK_BYTES: u64 = 128;
+const TSS_POOL_FRAMES: u64 = (CPU_SLOTS as u64 * TSS_STRIDE).div_ceil(PAGE_SIZE);
+const CPU_KSTACK_FRAMES: u64 = (CPU_SLOTS as u64 * CPU_KSTACK_BYTES).div_ceil(PAGE_SIZE);
+/// Virtual base of the CPU slots' TSSs (past the private GDTs'), and of
+/// their kernel stacks (past the TSSs).
 const TSS_POOL_OFF: u64 = GDT_POOL_OFF + GDT_POOL_FRAMES * PAGE_SIZE;
-/// What a private TSS's frame may take of the kernel stack.
-const TSS_FRAME_BYTES: u64 = 64;
+const CPU_KSTACK_OFF: u64 = TSS_POOL_OFF + TSS_POOL_FRAMES * PAGE_SIZE;
 const _: () = assert!(
-    (TSS_SLOTS as u64 + 1) * TSS_FRAME_BYTES <= PAGE_SIZE,
-    "the TSSs' kernel-stack frames overlap"
+    CTRL_GPA + CPU_KSTACK_OFF + CPU_KSTACK_FRAMES * PAGE_SIZE <= LDT_VA,
+    "the CPU slots run into the LDT"
 );
 
-/// Linear address of the TSS a vcpu on private GDT `slot` runs with.
+/// Linear address of CPU slot `slot`'s TSS.
 #[must_use]
 #[cfg_attr(not(all(nixvm_linux, target_arch = "x86_64")), allow(dead_code))] // KVM-only
-pub const fn tss_slot_va(slot: usize) -> u64 {
-    CTRL_GPA + TSS_POOL_OFF + (slot % TSS_SLOTS) as u64 * TSS_STRIDE
+pub const fn cpu_tss_va(slot: usize) -> u64 {
+    CTRL_GPA + TSS_POOL_OFF + slot as u64 * TSS_STRIDE
+}
+
+/// Top of CPU slot `slot`'s kernel stack: its TSS's `RSP0`.
+#[must_use]
+#[cfg_attr(not(all(nixvm_linux, target_arch = "x86_64")), allow(dead_code))] // KVM-only
+pub const fn cpu_kstack_top(slot: usize) -> u64 {
+    CTRL_GPA + CPU_KSTACK_OFF + (slot as u64 + 1) * CPU_KSTACK_BYTES
+}
+
+/// The pool physical address of `va` on a CPU slot's kernel stack, where
+/// the host reads back the frame the CPU pushed there; `None` outside them.
+#[must_use]
+#[cfg_attr(not(all(nixvm_linux, target_arch = "x86_64")), allow(dead_code))] // KVM-only
+pub fn cpu_kstack_pa(va: u64) -> Option<u64> {
+    let off = va.checked_sub(CTRL_GPA + CPU_KSTACK_OFF)?;
+    (off < CPU_KSTACK_FRAMES * PAGE_SIZE).then(|| frame_pa(CPU_KSTACK_FIDX) + off)
 }
 
 /// Physical base of the control block's frames in the pool — the first
@@ -311,20 +331,21 @@ pub const CTRL_PHYS_BASE: u64 = PAGE_SIZE;
 /// Number of *shared* control-block pages: GDT, syscall trampoline, `#PF`
 /// trampoline, IDT, TSS, then the vDSO code page, its vvar data page, the
 /// arm64 vector page and the three arm64 upper-half tables that map it, and
-/// the private GDTs (see [`gdt_slot_va`]). The
-/// kernel stack is **not** here — it is per address space (see
-/// [`KSTACK_PAGE_VA`] / [`map_kstack`]).
-pub const CTRL_FRAMES: u64 = 11 + GDT_POOL_FRAMES + TSS_POOL_FRAMES;
+/// the CPU slots' GDTs, TSSs and kernel stacks (see [`CPU_SLOTS`]). The
+/// kernel stack of the shared TSS is **not** here — it is per address space
+/// (see [`KSTACK_PAGE_VA`] / [`map_kstack`]).
+pub const CTRL_FRAMES: u64 = 11 + GDT_POOL_FRAMES + TSS_POOL_FRAMES + CPU_KSTACK_FRAMES;
 /// Physical-run index of the vDSO code frame, the vvar frame, the arm64 vector
 /// frame and the first of its three upper-half tables (levels 1, 2, 3).
 const VDSO_FIDX: usize = 5;
 const VVAR_FIDX: usize = 6;
 const VECTORS_FIDX: usize = 7;
 const ARM_KTABLE_FIDX: usize = 8;
-/// Physical-run index of the first private-GDT frame, and of the first
-/// private-TSS frame.
+/// Physical-run index of the first private-GDT frame, of the first CPU
+/// slot TSS frame and of the first CPU slot kernel-stack frame.
 const GDT_POOL_FIDX: usize = 11;
 const TSS_POOL_FIDX: usize = GDT_POOL_FIDX + GDT_POOL_FRAMES as usize;
+const CPU_KSTACK_FIDX: usize = TSS_POOL_FIDX + TSS_POOL_FRAMES as usize;
 /// Bytes the control block reserves in the pool.
 pub const CTRL_SIZE: u64 = CTRL_FRAMES * PAGE_SIZE;
 
@@ -383,11 +404,10 @@ pub fn reserve_and_build(fa: &mut FrameAllocator, phys: &PhysMem) {
     // The 64-bit TSS: only RSP0 (offset 4) matters.
     phys.write(tss_pa + 4, &KSTACK_TOP.to_le_bytes());
     phys.write(tss_pa + 102, &0x68u16.to_le_bytes()); // iomap base past the TSS
-    // The private TSSs (see [`TSS_SLOTS`]).
-    for k in 0..TSS_SLOTS as u64 {
-        let at = frame_pa(TSS_POOL_FIDX) + k * TSS_STRIDE;
-        let rsp0 = KSTACK_TOP - (k + 1) * TSS_FRAME_BYTES;
-        phys.write(at + 4, &rsp0.to_le_bytes());
+    // The CPU slots' TSSs, each with its own kernel stack (see [`CPU_SLOTS`]).
+    for k in 0..CPU_SLOTS {
+        let at = frame_pa(TSS_POOL_FIDX) + k as u64 * TSS_STRIDE;
+        phys.write(at + 4, &cpu_kstack_top(k).to_le_bytes());
         phys.write(at + 102, &0x68u16.to_le_bytes());
     }
 
@@ -512,7 +532,8 @@ pub fn map_into(space: &mut AddrSpace, fa: &mut FrameAllocator, phys: &PhysMem) 
         let pa = frame_pa(GDT_POOL_FIDX + i as usize);
         let _ = space.map(va, pa, Prot::rw(), true, fa, phys);
     }
-    for i in 0..TSS_POOL_FRAMES {
+    // The CPU slots' TSSs and kernel stacks: one run past the GDTs.
+    for i in 0..TSS_POOL_FRAMES + CPU_KSTACK_FRAMES {
         let va = CTRL_GPA + TSS_POOL_OFF + i * PAGE_SIZE;
         let pa = frame_pa(TSS_POOL_FIDX + i as usize);
         let _ = space.map(va, pa, Prot::rw(), true, fa, phys);

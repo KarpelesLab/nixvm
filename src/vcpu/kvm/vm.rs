@@ -84,9 +84,9 @@ pub struct Vm {
     /// ever create a few thousand tasks, however few were alive at a time. The
     /// pointer is the `kvm_run` mapping, stored as an address so this stays `Send`.
     idle_vcpus: Mutex<Vec<(Fd, usize)>>,
-    /// Which private GDTs (`ctrl::gdt_slot_va`) a host thread holds: one bit
-    /// each.
-    gdt_slots: Mutex<Vec<u64>>,
+    /// Which CPU slots (`ctrl::CPU_SLOTS`: a private GDT, a TSS and a kernel
+    /// stack) a host thread holds: one bit each.
+    cpu_slots: Mutex<Vec<u64>>,
     /// With [`set_detached_teardown`]: what lets the child holding the last
     /// copies of our fds close them. Declared last, so it drops after `fd`
     /// (fields drop in declaration order, after `Drop::drop`).
@@ -212,7 +212,7 @@ impl Vm {
             dev_seen: std::sync::atomic::AtomicU64::new(0),
             next_vcpu_id: AtomicU32::new(0),
             idle_vcpus: Mutex::new(Vec::new()),
-            gdt_slots: Mutex::new(vec![0; crate::vcpu::ctrl::GDT_POOL_SLOTS.div_ceil(64)]),
+            cpu_slots: Mutex::new(vec![0; crate::vcpu::ctrl::CPU_SLOTS.div_ceil(64)]),
             close_gate: None,
         })
     }
@@ -360,22 +360,22 @@ impl Vm {
         Ok((fd, run))
     }
 
-    /// Take a free private GDT slot for a host thread, if there is one.
-    pub fn alloc_gdt_slot(&self) -> Option<usize> {
-        let mut bits = self.gdt_slots.lock().unwrap();
+    /// Take a free CPU slot for a host thread, if there is one.
+    pub fn alloc_cpu_slot(&self) -> Option<usize> {
+        let mut bits = self.cpu_slots.lock().unwrap();
         let (word, w) = bits.iter_mut().enumerate().find(|(_, w)| **w != u64::MAX)?;
         let bit = w.trailing_ones() as usize;
         let slot = word * 64 + bit;
-        if slot >= crate::vcpu::ctrl::GDT_POOL_SLOTS {
+        if slot >= crate::vcpu::ctrl::CPU_SLOTS {
             return None;
         }
         *w |= 1 << bit;
         Some(slot)
     }
 
-    /// Give back a slot from [`Self::alloc_gdt_slot`].
-    pub fn free_gdt_slot(&self, slot: usize) {
-        self.gdt_slots.lock().unwrap()[slot / 64] &= !(1 << (slot % 64));
+    /// Give back a slot from [`Self::alloc_cpu_slot`].
+    pub fn free_cpu_slot(&self, slot: usize) {
+        self.cpu_slots.lock().unwrap()[slot / 64] &= !(1 << (slot % 64));
     }
 
     /// The shared physical pool, once a vcpu has run.

@@ -29,10 +29,9 @@ use super::vm::{
 };
 use crate::vcpu::ctrl::{
     CSTAR_VA, EXC_VECTORS, GDT_ENTRIES, GDT_ENTRY_TLS_MIN, GDT_TLS_ENTRIES, INT80_VECTOR,
-    KSTACK_TOP, SEL_KCODE, SEL_UCODE32, SYSENTER_VA, default_gdt, exc_tramp_va, gdt_slot_va,
-    write_gdt_slot,
+    KSTACK_TOP, SEL_KCODE, SEL_UCODE32, SYSENTER_VA, cpu_kstack_pa, cpu_tss_va, default_gdt,
+    exc_tramp_va, gdt_slot_va, write_gdt_slot,
 };
-use crate::vcpu::mem::PAGE_SIZE;
 use crate::vcpu::phys::PhysMem;
 use crate::vcpu::{Exit, GuestMemory, Vcpu, VcpuError};
 use std::cell::RefCell;
@@ -44,42 +43,43 @@ use std::time::Duration;
 /// Tags for a vcpu's TLS entries (see `KvmVcpu::tls_tag`); 0 is "none".
 static NEXT_TLS_TAG: AtomicU64 = AtomicU64::new(1);
 
-/// The private GDT a host thread runs vcpus of one VM on, and whose TLS
-/// entries it holds now.
-struct ThreadGdt {
+/// The CPU slot (`ctrl::CPU_SLOTS`) a host thread runs vcpus of one VM in —
+/// its TSS and kernel stack, and the private GDT it runs threads with TLS
+/// entries on — and whose TLS entries that GDT holds now.
+struct ThreadCpu {
     owner: Weak<Vm>,
     slot: usize,
     tag: u64,
 }
 
-/// A host thread's private GDTs, given back when it ends.
-struct ThreadGdts(Vec<ThreadGdt>);
+/// A host thread's CPU slots (one a VM), given back when it ends.
+struct ThreadCpus(Vec<ThreadCpu>);
 
-impl std::ops::Deref for ThreadGdts {
-    type Target = Vec<ThreadGdt>;
+impl std::ops::Deref for ThreadCpus {
+    type Target = Vec<ThreadCpu>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-impl std::ops::DerefMut for ThreadGdts {
+impl std::ops::DerefMut for ThreadCpus {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
 }
 
-impl Drop for ThreadGdts {
+impl Drop for ThreadCpus {
     fn drop(&mut self) {
         for s in &self.0 {
             if let Some(vm) = s.owner.upgrade() {
-                vm.free_gdt_slot(s.slot);
+                vm.free_cpu_slot(s.slot);
             }
         }
     }
 }
 
 thread_local! {
-    static THREAD_GDT: RefCell<ThreadGdts> = const { RefCell::new(ThreadGdts(Vec::new())) };
+    static THREAD_CPU: RefCell<ThreadCpus> = const { RefCell::new(ThreadCpus(Vec::new())) };
 }
 
 /// The preemption quantum a new vcpu runs with: [`crate::vcpu::preempt_quantum`]
@@ -431,11 +431,6 @@ pub struct KvmVcpu {
     /// fault path can read the pushed `#PF` exception frame lock-free (no
     /// `GuestMemory` borrow — the SMP path holds none). Set on the first run.
     phys: Option<Arc<PhysMem>>,
-    /// Physical address of the running address space's private kernel-stack frame
-    /// (see [`GuestMemory::kstack_pa`]): where this vcpu reads the exception frame
-    /// the CPU pushed, so sibling vcpus faulting at once never read each other's.
-    /// Refreshed from `mem` on every reconcile (it changes on execve/fork).
-    kstack_pa: u64,
     /// [`Vcpu::set_single_step`] set `TF` in the user flags; the next `#DB`
     /// (or a `syscall`) takes it out again.
     step_armed: bool,
@@ -448,7 +443,7 @@ pub struct KvmVcpu {
     /// What these TLS entries are, as a tag unique to them (0: all empty, and
     /// the thread runs on the shared GDT). With any in use it runs on the
     /// private GDT of the host thread running it, rewritten from these when
-    /// that GDT last held another tag (see [`Self::bind_gdt`]).
+    /// that GDT last held another tag (see [`Self::bind_cpu`]).
     tls_tag: u64,
     /// The process's LDT as last loaded into `LDTR`, and how many of its
     /// descriptors the address space backs at `ctrl::LDT_VA`.
@@ -655,7 +650,6 @@ impl KvmVcpu {
             tlb_flush_pending: !is_new,
             tlb_gen_seen: u64::MAX,
             phys: None,
-            kstack_pa: 0,
             step_armed: false,
             syscall32: false,
             tls: [0; GDT_TLS_ENTRIES],
@@ -778,7 +772,9 @@ impl KvmVcpu {
     /// `iretq` would return: the user `rip`, or `None` when there's no frame.
     fn take_user_frame(&mut self, ksp: u64) -> Option<u64> {
         let ph = self.phys.as_ref()?;
-        let at = |va: u64| ph.read_u64(self.kstack_pa + (va & (PAGE_SIZE - 1)));
+        // (On this host thread's CPU slot's kernel stack: `ksp` is in it.)
+        cpu_kstack_pa(ksp)?;
+        let at = |va: u64| cpu_kstack_pa(va).map_or(0, |pa| ph.read_u64(pa));
         let (rip, cs, rflags, rsp, ss) = (
             at(ksp),
             at(ksp + 8),
@@ -830,35 +826,29 @@ impl KvmVcpu {
 
     /// Note that the TLS entries changed: with none in use the thread runs on
     /// the shared GDT; otherwise it gets a new tag, and the next run loads
-    /// its entries into the host thread's GDT.
+    /// its entries into the host thread's GDT (see [`Self::bind_cpu`]).
     fn load_gdt(&mut self) {
-        if self.tls.iter().all(|&d| d == 0) {
-            self.tls_tag = 0;
-            if self.sregs.gdt.base != GDT_BASE {
-                self.sregs.gdt.base = GDT_BASE;
-                self.sregs.tr.base = super::vm::TSS_BASE;
-                self.sregs_dirty = true;
-            }
+        self.tls_tag = if self.tls.iter().all(|&d| d == 0) {
+            0
         } else {
-            self.tls_tag = NEXT_TLS_TAG.fetch_add(1, Ordering::Relaxed);
-        }
+            NEXT_TLS_TAG.fetch_add(1, Ordering::Relaxed)
+        };
     }
 
-    /// Before a run with TLS entries in use: run on the private GDT of the
-    /// host thread running this vcpu, as Linux runs a task on its CPU's GDT
-    /// and loads the task's TLS entries into it on a switch (`load_TLS`).
-    /// There are only as many as host threads that run vcpus (the SMP
-    /// workers), however many guest threads have TLS entries; the entries
-    /// are written again only when another thread's ran there since.
-    fn bind_gdt(&mut self) -> Result<(), VcpuError> {
-        if self.tls_tag == 0 {
-            return Ok(());
-        }
-        let Some(phys) = self.phys.clone().or_else(|| self.vm.pool()) else {
-            return Ok(());
-        };
-        let gdt = self.gdt();
-        let slot = THREAD_GDT.with(|t| {
+    /// Before a run: run in the CPU slot of the host thread running this
+    /// vcpu, as Linux runs a task on its CPU — that CPU's TSS, so its kernel
+    /// stack, which no vcpu on another host thread pushes frames onto, and
+    /// with TLS entries in use, that CPU's GDT, holding the task's (Linux's
+    /// `load_TLS` on a switch). There are only as many slots as host threads
+    /// that run vcpus (the SMP workers, and any CPU added since), however
+    /// many guest threads there are; TLS entries are written again only when
+    /// another thread's ran there since. A thread takes its slot on its first
+    /// run, and gives it back when it ends.
+    fn bind_cpu(&mut self) -> Result<(), VcpuError> {
+        let phys = self.phys.clone().or_else(|| self.vm.pool());
+        // (No pool yet: nothing has run, and nothing will before there's one.)
+        let gdt = (self.tls_tag != 0 && phys.is_some()).then(|| self.gdt());
+        let slot = THREAD_CPU.with(|t| {
             let mut t = t.borrow_mut();
             // (A VM gone since can't share an address with this one while
             // its `Weak` is kept: drop those now.)
@@ -867,10 +857,11 @@ impl KvmVcpu {
             let i = if let Some(i) = t.iter().position(|s| Weak::ptr_eq(&s.owner, &me)) {
                 i
             } else {
-                let slot = self.vm.alloc_gdt_slot().ok_or_else(|| {
-                    VcpuError::Backend("more host threads than private GDTs".into())
-                })?;
-                t.push(ThreadGdt {
+                let slot = self
+                    .vm
+                    .alloc_cpu_slot()
+                    .ok_or_else(|| VcpuError::Backend("more host threads than CPU slots".into()))?;
+                t.push(ThreadCpu {
                     owner: me,
                     slot,
                     tag: 0,
@@ -878,17 +869,22 @@ impl KvmVcpu {
                 t.len() - 1
             };
             let s = &mut t[i];
-            if s.tag != self.tls_tag {
-                write_gdt_slot(&phys, s.slot, &gdt);
+            if let (Some(gdt), Some(phys)) = (&gdt, &phys)
+                && s.tag != self.tls_tag
+            {
+                write_gdt_slot(phys, s.slot, gdt);
                 s.tag = self.tls_tag;
             }
             Ok::<usize, VcpuError>(s.slot)
         })?;
-        if self.sregs.gdt.base != gdt_slot_va(slot) {
-            // And its own TSS, so its kernel-stack frames don't collide with
-            // another host thread's (see `ctrl::TSS_SLOTS`).
-            self.sregs.gdt.base = gdt_slot_va(slot);
-            self.sregs.tr.base = crate::vcpu::ctrl::tss_slot_va(slot);
+        let gdt_base = if gdt.is_some() {
+            gdt_slot_va(slot)
+        } else {
+            GDT_BASE
+        };
+        if self.sregs.gdt.base != gdt_base || self.sregs.tr.base != cpu_tss_va(slot) {
+            self.sregs.gdt.base = gdt_base;
+            self.sregs.tr.base = cpu_tss_va(slot);
             self.sregs_dirty = true;
         }
         Ok(())
@@ -937,13 +933,12 @@ impl KvmVcpu {
             self.sregs_dirty = true;
             self.cur_cr3 = Some(cr3);
         }
-        // Cache the pool handle (once) and this address space's private kstack
-        // frame so the fault path reads the pushed exception frame from *this*
-        // vcpu's kstack — never a sibling's — without a `GuestMemory` borrow.
+        // Cache the pool handle (once), so the fault path reads the pushed
+        // exception frame off this host thread's kernel stack without a
+        // `GuestMemory` borrow.
         if self.phys.is_none() {
             self.phys = Some(mem.phys_arc());
         }
-        self.kstack_pa = mem.kstack_pa();
         self.landing32 = mem.vdso32_landing();
         self.sync_ldt(mem);
     }
@@ -956,7 +951,7 @@ impl KvmVcpu {
     /// stores both sets back there on the way out — the whole round trip is
     /// the one `KVM_RUN` ioctl. Otherwise each costs its own ioctl.
     fn run_once(&mut self) -> Result<u32, VcpuError> {
-        self.bind_gdt()?;
+        self.bind_cpu()?;
         let sync = self.vm.sync_regs();
         if self.regs_dirty && !sync {
             // SAFETY: valid struct pointer; the fd is live.
@@ -1203,13 +1198,13 @@ impl KvmVcpu {
                 // (now `rsp`). Recover the faulting user state so accessors and
                 // signal delivery see it, and report the fault at cr2.
                 let ksp = self.regs.rsp;
-                // The frame sits in this address space's private kstack page; read
-                // it from that frame's pool physical address (cached in `sync_cr3`)
-                // so concurrent sibling faults never read one another's frame.
+                // The frame sits on this host thread's CPU slot's kernel
+                // stack, which no other host thread's vcpu pushes onto.
                 let err = self
                     .phys
                     .as_ref()
-                    .map(|ph| ph.read_u64(self.kstack_pa + (ksp & (PAGE_SIZE - 1))));
+                    .zip(cpu_kstack_pa(ksp))
+                    .map(|(ph, pa)| ph.read_u64(pa));
                 // The exception entered CPL0; restore the user state (in the
                 // mode it was in), so the resumed guest re-runs the faulting
                 // instruction at CPL3, not with kernel privilege (and its next
@@ -1472,9 +1467,10 @@ fn init_user_sregs(sregs: &mut sys::kvm_sregs) {
     sregs.es = null_data();
     sregs.fs = null_data();
     sregs.gs = null_data();
-    // The real TSS (base = TSS_BASE, RSP0 set): the CPU switches to RSP0 on a
-    // CPL3→CPL0 exception (a #PF vectoring through the IDT), where it pushes the
-    // exception frame the host reads back.
+    // The real TSS: the CPU switches to its RSP0 on a CPL3→CPL0 exception (a
+    // #PF vectoring through the IDT), where it pushes the exception frame the
+    // host reads back. The shared one here; each run takes its host thread's
+    // CPU slot's (`KvmVcpu::bind_cpu`).
     sregs.tr = sys::kvm_segment {
         base: super::vm::TSS_BASE,
         limit: 0x67,
