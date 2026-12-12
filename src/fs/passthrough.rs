@@ -83,6 +83,7 @@ mod host;
 mod sys {
     pub const O_RDONLY: c_int = 0o0;
     pub const O_WRONLY: c_int = 0o1;
+    pub const O_RDWR: c_int = 0o2;
     pub const O_CREAT: c_int = 0o100;
     pub const O_TRUNC: c_int = 0o1000;
     pub const O_NONBLOCK: c_int = 0o4000;
@@ -119,6 +120,7 @@ mod sys {
 mod sys {
     pub const O_RDONLY: c_int = 0x0000;
     pub const O_WRONLY: c_int = 0x0001;
+    pub const O_RDWR: c_int = 0x0002;
     pub const O_CREAT: c_int = 0x0200;
     pub const O_TRUNC: c_int = 0x0400;
     pub const O_NONBLOCK: c_int = 0x0004;
@@ -320,7 +322,11 @@ fn list_dir_fd(fd: OwnedFd) -> io::Result<Vec<DirEntry>> {
         let cname = cstr(&name)?;
         let (kind, inode) = match lstat_at(raw, &cname) {
             Ok(m) => (kind_of(&m), m.ino()),
-            Err(_) => (NodeKind::File, 0),
+            // Not readable, on macOS (whose `lstat_at` opens for reading).
+            Err(_) => match host::node_at(raw, &cname) {
+                Ok(n) => (kind_of_mode(n.mode), n.ino),
+                Err(_) => (NodeKind::File, 0),
+            },
         };
         out.push(DirEntry { name, kind, inode });
     }
@@ -357,7 +363,8 @@ pub struct Passthrough {
     /// The mount root could only be opened `O_PATH` (see [`Self::root_fd`]).
     #[cfg(any(target_os = "linux", nixvm_linux))]
     root_path_only: std::sync::atomic::AtomicBool,
-    /// Files the host lets no one open for writing (see [`Writers`]), open.
+    /// Files the host lets no one open for reading or writing (see
+    /// [`Writers`]), open.
     writers: Writers,
     /// What answers the filesystem's own ioctls (see [`Self::ioctls`]).
     ioctls: Option<HostIoctls>,
@@ -366,16 +373,19 @@ pub struct Passthrough {
     apkg: Option<Box<super::ApkgRef>>,
 }
 
-/// Regular files whose mode has no owner write bit, held open for writing.
+/// Regular files whose mode doesn't let their owner both read and write
+/// them, held open for both.
 ///
-/// Linux checks permissions at `open`: a descriptor opened for writing stays
-/// writable whatever the file's mode, so a file created `0444` (as Go creates
-/// its module cache) is written through the descriptor that created it. A
-/// passthrough opens the host file again for each write, and the host, as
-/// the unprivileged user nixvm runs as, refuses to open it for writing. So
-/// the descriptor `create` got is kept here, and one obtained later by
-/// lending the owner the write bit for the `open` (see
-/// [`Passthrough::open_for_write`]) too, for the writes that follow.
+/// Linux checks permissions at `open`: a descriptor opened for writing (or
+/// reading) stays so whatever the file's mode, so a file created `0444` (as
+/// Go creates its module cache) or `0000` (as `sed -i` creates its temporary
+/// file under `umask 0700`) is written, and read back, through the
+/// descriptor that created it, and still after a `chmod 0000`. A passthrough
+/// opens the host file again for each read and write, and the host, as the
+/// unprivileged user nixvm runs as, refuses to open it so. So the descriptor
+/// `create` got (`O_RDWR`) is kept here, and one obtained later by lending
+/// the owner the read and write bits for the `open` (see
+/// [`Passthrough::open_lent`]) too, for the reads and writes that follow.
 ///
 /// By the path asked for, with the file's device and inode: an entry is used
 /// only while that path still names that file. At most [`WRITERS`] are kept.
@@ -386,14 +396,17 @@ struct Writers(VecDeque<(String, u64, u64, fs::File)>);
 const WRITERS: usize = 16;
 
 impl Writers {
+    /// Keep `file`, open for reading and writing, for `rel`.
     fn keep(&mut self, rel: &str, file: &fs::File) {
-        let Ok(m) = file.metadata() else { return };
+        let Ok(n) = host::node_of(file.as_raw_fd()) else {
+            return;
+        };
         let Ok(file) = file.try_clone() else { return };
         self.forget(rel);
         if self.0.len() >= WRITERS {
             self.0.pop_front();
         }
-        self.0.push_back((rel.to_string(), m.dev(), m.ino(), file));
+        self.0.push_back((rel.to_string(), n.dev, n.ino, file));
     }
 
     fn forget(&mut self, rel: &str) {
@@ -404,8 +417,8 @@ impl Writers {
     fn get(&mut self, rel: &str, parent: RawFd, name: &CStr) -> Option<fs::File> {
         let i = self.0.iter().position(|(r, ..)| r == rel)?;
         let (_, dev, ino, file) = &self.0[i];
-        match lstat_at(parent, name) {
-            Ok(m) if m.dev() == *dev && m.ino() == *ino => file.try_clone().ok(),
+        match host::node_at(parent, name) {
+            Ok(n) if n.dev == *dev && n.ino == *ino => file.try_clone().ok(),
             _ => {
                 self.0.remove(i);
                 None
@@ -803,21 +816,29 @@ impl Passthrough {
     fn create_entry(&mut self, rel: &str, mode: u32) -> io::Result<()> {
         let (parent, name) = self.resolve(rel, true, true)?;
         let cname = cstr(&name)?;
-        let fd = raw_openat(
-            parent.as_raw_fd(),
-            &cname,
-            sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC | sys::O_NOFOLLOW | sys::O_NONBLOCK,
-            mode & 0o777,
-        )
-        .map_err(normalize_errno)?;
+        let create = |access| {
+            raw_openat(
+                parent.as_raw_fd(),
+                &cname,
+                access | sys::O_CREAT | sys::O_TRUNC | sys::O_NOFOLLOW | sys::O_NONBLOCK,
+                mode & 0o777,
+            )
+            .map_err(normalize_errno)
+        };
+        // Read and write, so the descriptor kept below serves both; a file
+        // that already exists and isn't readable is opened for writing only.
+        let (fd, both) = match create(sys::O_RDWR) {
+            Err(e) if e.raw_os_error() == Some(13) => (create(sys::O_WRONLY)?, false), // EACCES
+            fd => (fd?, true),
+        };
         // openat's mode is subject to umask; chmod explicitly afterward to
         // match the exact requested bits, as the original `fs::File::create`
         // + `set_permissions` pair did.
         let file = fs::File::from(fd);
         file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
-        // The guest's descriptor is writable whatever the mode; the host
-        // won't open the file for writing again if it isn't owner-writable.
-        if mode & 0o200 == 0 {
+        // The guest's descriptor reads and writes whatever the mode; the host
+        // won't open the file so again if its owner can't.
+        if both && mode & 0o600 != 0o600 {
             self.writers.keep(rel, &file);
         }
         Ok(())
@@ -829,46 +850,81 @@ impl Passthrough {
     ///
     /// The guest's permissions were checked at its `open`, as Linux checks
     /// them; the host checks its own again here, and refuses a file that
-    /// isn't owner-writable to the unprivileged user nixvm runs as. Such a
-    /// file, if that user owns it (so the guest could `chmod` it anyway), is
-    /// opened with the owner's write bit lent for the `open` and its mode put
-    /// back right after; the descriptor stays writable, and is kept
-    /// ([`Writers`]) for the writes that follow.
+    /// isn't owner-writable to the unprivileged user nixvm runs as: that one
+    /// is opened by [`Self::open_lent`].
     fn open_for_write(&mut self, rel: &str, parent: RawFd, name: &CStr) -> io::Result<fs::File> {
         if let Some(file) = self.writers.get(rel, parent, name) {
             return Ok(file);
         }
-        let open = || {
-            raw_openat(
-                parent,
-                name,
-                sys::O_WRONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
-                0,
-            )
-            .map_err(normalize_errno)
-            .map(fs::File::from)
-        };
-        let denied = match open() {
-            Err(e) if e.raw_os_error() == Some(13) => e, // EACCES
-            other => return other,
-        };
-        let Ok(m) = lstat_at(parent, name) else {
+        match raw_openat(
+            parent,
+            name,
+            sys::O_WRONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
+            0,
+        ) {
+            Ok(fd) => Ok(fs::File::from(fd)),
+            Err(e) if e.raw_os_error() == Some(13) => self.open_lent(rel, parent, name, e), // EACCES
+            Err(e) => Err(normalize_errno(e)),
+        }
+    }
+
+    /// Open `name` in `parent` (the guest's `rel`) for reading and writing,
+    /// after the host refused (`denied`, `EACCES`) a plain `open` of it, for
+    /// a read or write through a descriptor the guest already opened so.
+    ///
+    /// A regular file whose mode doesn't let its owner read or write it, if
+    /// the user nixvm runs as owns it (so the guest could `chmod` it anyway),
+    /// is opened with the owner's read and write bits lent for the `open` and
+    /// its mode put back right after: the descriptor stays readable and
+    /// writable, and is kept ([`Writers`]) for what follows. The guest never
+    /// sees the mode change; anything else gets `denied`.
+    fn open_lent(
+        &mut self,
+        rel: &str,
+        parent: RawFd,
+        name: &CStr,
+        denied: io::Error,
+    ) -> io::Result<fs::File> {
+        let denied = normalize_errno(denied);
+        if let Some(file) = self.writers.get(rel, parent, name) {
+            return Ok(file);
+        }
+        let Ok(n) = host::node_at(parent, name) else {
             return Err(denied);
         };
-        let mode = m.mode() & 0o7777;
-        if !m.is_file() || mode & 0o200 != 0 {
+        let mode = n.mode & 0o7777;
+        if !n.is_file() || mode & 0o600 == 0o600 {
             return Err(denied);
         }
         // EPERM: someone else's file; the host's answer stands.
-        if raw_fchmodat(parent, name, mode | 0o200).is_err() {
+        if raw_fchmodat(parent, name, mode | 0o600).is_err() {
             return Err(denied);
         }
-        let opened = open();
+        let opened = raw_openat(
+            parent,
+            name,
+            sys::O_RDWR | sys::O_NOFOLLOW | sys::O_NONBLOCK,
+            0,
+        );
         let restored = raw_fchmodat(parent, name, mode);
-        let file = opened?;
+        let file = fs::File::from(opened.map_err(normalize_errno)?);
         restored?;
         self.writers.keep(rel, &file);
         Ok(file)
+    }
+
+    /// `rel` open for reading, for a read through a descriptor the guest
+    /// already opened for reading: as [`Self::open_read`], or, a file the
+    /// host won't let its owner read, as [`Self::open_lent`] opens it.
+    fn open_for_read(&mut self, rel: &str) -> io::Result<fs::File> {
+        match self.open_read(rel) {
+            Ok((fd, _)) => Ok(fs::File::from(fd)),
+            Err(e) if e.raw_os_error() == Some(13) => {
+                let (parent, name) = self.resolve(rel, true, false)?;
+                self.open_lent(rel, parent.as_raw_fd(), &cstr(&name)?, e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn mkdir_entry(&mut self, rel: &str, mode: u32) -> io::Result<()> {
@@ -1366,6 +1422,22 @@ impl Passthrough {
                         }
                         t
                     }
+                    // EACCES: a final node its owner may not read (`0000`,
+                    // `0200`), which a symlink, refused `ELOOP` first, isn't.
+                    // The caller opens it its own way, as for a write.
+                    Err(e)
+                        if is_last
+                            && e.raw_os_error() == Some(13)
+                            && host::node_at(parent.as_raw_fd(), &cname)
+                                .is_ok_and(|n| !n.is_symlink()) =>
+                    {
+                        return Ok(Walked {
+                            parent,
+                            name,
+                            path: names,
+                            opened: None,
+                        });
+                    }
                     Err(e) => return Err(normalize_errno(e)),
                 }
             };
@@ -1418,7 +1490,14 @@ impl PageSource for HostFile {
 
 /// `lstat` of `cname` in directory `parent`.
 fn stat_at(parent: RawFd, cname: &CStr) -> Option<Attrs> {
-    lstat_at(parent, cname).ok().map(|m| attrs_of(&m))
+    match lstat_at(parent, cname) {
+        Ok(m) => Some(attrs_of(&m)),
+        // macOS's `lstat_at` opens the node for reading: one its owner may
+        // not read is described without opening it.
+        #[cfg(target_os = "macos")]
+        Err(e) if e.raw_os_error() == Some(13) => host::attrs_at(parent, cname).ok(),
+        Err(_) => None,
+    }
 }
 
 /// `lstat` of `cname` in directory `parent`, by an fd on the node itself
@@ -1454,21 +1533,19 @@ fn lstat_at(parent: RawFd, cname: &CStr) -> io::Result<fs::Metadata> {
 }
 
 fn kind_of(m: &fs::Metadata) -> NodeKind {
-    let t = m.file_type();
-    if t.is_dir() {
-        NodeKind::Dir
-    } else if t.is_symlink() {
-        NodeKind::Symlink
-    } else if t.is_file() {
-        NodeKind::File
-    } else {
-        // FIFO/socket/device — classify by mode bits.
-        match m.mode() & 0o170_000 {
-            0o010_000 => NodeKind::Fifo,
-            0o140_000 => NodeKind::Socket,
-            0o060_000 => NodeKind::BlockDevice,
-            _ => NodeKind::CharDevice,
-        }
+    kind_of_mode(m.mode())
+}
+
+/// The kind of node an `st_mode` (its `S_IFMT` bits) says.
+fn kind_of_mode(mode: u32) -> NodeKind {
+    match mode & 0o170_000 {
+        0o040_000 => NodeKind::Dir,
+        0o120_000 => NodeKind::Symlink,
+        0o100_000 => NodeKind::File,
+        0o010_000 => NodeKind::Fifo,
+        0o140_000 => NodeKind::Socket,
+        0o060_000 => NodeKind::BlockDevice,
+        _ => NodeKind::CharDevice,
     }
 }
 
@@ -1582,8 +1659,7 @@ impl MountFs for Passthrough {
             use std::os::unix::fs::FileExt;
             return f.file.read_at(buf, off);
         }
-        let (fd, _) = self.open_read(rel)?;
-        let mut f = fs::File::from(fd);
+        let mut f = self.open_for_read(rel)?;
         f.seek(SeekFrom::Start(off))?;
         f.read(buf)
     }
@@ -1604,8 +1680,8 @@ impl MountFs for Passthrough {
     }
 
     fn seek_data(&mut self, rel: &str, off: u64, size: u64, hole: bool) -> io::Result<u64> {
-        let (fd, _) = self.open_read(rel)?;
-        match host::seek_data(fd.as_raw_fd(), off, hole) {
+        let f = self.open_for_read(rel)?;
+        match host::seek_data(f.as_raw_fd(), off, hole) {
             Ok(Some(pos)) => Ok(pos),
             Ok(None) => Err(io::Error::from_raw_os_error(6)), // ENXIO
             // A host filesystem that doesn't say: everything is data.
@@ -2248,6 +2324,79 @@ mod tests {
         pt.mkdir("d", 0o555).unwrap();
         assert!(pt.write_at("d", 0, b"x").is_err());
         assert_eq!(host_mode(&tmp.0.join("d")), 0o555);
+    }
+
+    fn contents(pt: &mut Passthrough, rel: &str) -> Vec<u8> {
+        let mut buf = vec![0; 64 << 10];
+        let mut done = 0;
+        loop {
+            match pt.read_at(rel, done as u64, &mut buf[done..]).unwrap() {
+                0 => break,
+                n => done += n,
+            }
+        }
+        buf.truncate(done);
+        buf
+    }
+
+    /// Issue #34: a file created with no owner read bit (`0000`, `0200`: as
+    /// `sed -i` creates its temporary file under `umask 0700`), or none at
+    /// all, is written and read back through the descriptor that created
+    /// it, truncated, and still after a `chmod 0000`; its mode stays exactly
+    /// what was asked, on the host and for the guest.
+    #[test]
+    fn a_file_created_with_any_mode_is_read_and_written_through_its_descriptor() {
+        let tmp = TempDir::new("any-mode");
+        let mut pt = Passthrough::new(tmp.0.clone());
+        let big: Vec<u8> = (0..9000u32).map(|i| i as u8).collect();
+        for mode in [0o000, 0o200, 0o400, 0o444, 0o600, 0o100, 0o040] {
+            let name = format!("f{mode:o}");
+            pt.create(&name, mode).unwrap();
+            assert_eq!(pt.write_at(&name, 0, b"hello").unwrap(), 5, "{mode:o}");
+            assert_eq!(pt.write_at(&name, 0, &big).unwrap(), big.len(), "{mode:o}");
+            assert_eq!(contents(&mut pt, &name), big, "{mode:o}");
+            pt.truncate(&name, 100).unwrap();
+            assert_eq!(contents(&mut pt, &name), &big[..100], "{mode:o}");
+            assert_eq!(pt.stat(&name).unwrap().size, 100);
+            assert_eq!(pt.stat(&name).unwrap().mode & 0o7777, mode, "{mode:o}");
+            assert_eq!(host_mode(&tmp.0.join(&name)), mode, "{mode:o}");
+            // `fchmod(fd, 0)` after the open changes nothing for it.
+            pt.set_mode(&name, 0).unwrap();
+            assert_eq!(pt.write_at(&name, 100, b"more").unwrap(), 4);
+            assert_eq!(
+                &contents(&mut pt, &name)[98..],
+                &[98, 99, b'm', b'o', b'r', b'e']
+            );
+            assert_eq!(host_mode(&tmp.0.join(&name)), 0);
+            assert!(pt.readdir("").unwrap().iter().any(|e| e.name == name));
+        }
+        assert!(pt.writers.0.len() <= WRITERS);
+        // A file made readable and writable by no one after its open by
+        // another descriptor, the kept ones all gone: lent the owner's bits
+        // for the host's open, and its mode left as it was.
+        pt.create("late", 0o644).unwrap();
+        pt.write_at("late", 0, b"late").unwrap();
+        pt.set_mode("late", 0).unwrap();
+        pt.writers.0.clear();
+        assert_eq!(contents(&mut pt, "late"), b"late");
+        pt.writers.0.clear();
+        assert_eq!(pt.write_at("late", 4, b"r").unwrap(), 1);
+        pt.writers.0.clear();
+        pt.truncate("late", 2).unwrap();
+        assert_eq!(contents(&mut pt, "late"), b"la");
+        assert_eq!(host_mode(&tmp.0.join("late")), 0);
+        assert_eq!(pt.seek_data("late", 0, 2, true).unwrap(), 2);
+    }
+
+    /// Issue #34's library repro: `create` and `write_at` for each mode.
+    #[test]
+    fn issue_34_create_then_write_for_each_mode() {
+        for mode in [0o000, 0o200, 0o400, 0o444] {
+            let tmp = TempDir::new(&format!("i34-{mode:o}"));
+            let mut p = Passthrough::new(tmp.0.clone());
+            p.create("f", mode).unwrap();
+            assert_eq!(p.write_at("f", 0, b"hello").unwrap(), 5, "{mode:o}");
+        }
     }
 
     #[test]

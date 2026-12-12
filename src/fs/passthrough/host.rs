@@ -155,6 +155,68 @@ pub fn seek_data(fd: RawFd, offset: u64, hole: bool) -> io::Result<Option<u64>> 
     Ok(found?)
 }
 
+/// What [`node_at`] and [`node_of`] say of a node: enough to tell it again
+/// and to know what its mode lets its owner do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Node {
+    /// The whole `st_mode`: type and permission bits.
+    pub mode: u32,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl Node {
+    fn of(m: &ofs::Metadata) -> Self {
+        Node {
+            mode: ounix::MetadataExt::raw_mode(m),
+            dev: m.device(),
+            ino: m.inode(),
+        }
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.mode & 0o170_000 == 0o100_000
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        self.mode & 0o170_000 == 0o120_000
+    }
+}
+
+/// `fstatat(2)` with `AT_SYMLINK_NOFOLLOW`: `path` itself, described without
+/// opening it, so whatever its mode (a `0000` file too, which macOS's
+/// [`super::lstat_at`] has to open for reading).
+pub fn node_at(dirfd: RawFd, path: &CStr) -> io::Result<Node> {
+    Ok(Node::of(&ofs::symlink_metadata_at(at(dirfd), path)?))
+}
+
+/// `path` itself, described as `lstat` does, without opening it (see
+/// [`node_at`]).
+#[cfg(target_os = "macos")]
+pub fn attrs_at(dirfd: RawFd, path: &CStr) -> io::Result<super::super::Attrs> {
+    use ounix::MetadataExt;
+    let m = ofs::symlink_metadata_at(at(dirfd), path)?;
+    Ok(super::super::Attrs {
+        kind: super::kind_of_mode(m.raw_mode()),
+        size: m.len(),
+        mode: m.raw_mode(),
+        uid: m.uid(),
+        gid: m.gid(),
+        atime: m.accessed().secs,
+        mtime: m.modified().secs,
+        inode: m.inode(),
+        nlink: u32::try_from(m.links()).unwrap_or(u32::MAX),
+        rdev: m.rdev(),
+        dev: 0,
+        blocks: Some(m.blocks()),
+    })
+}
+
+/// The node open on `fd`, described as [`node_at`] does.
+pub fn node_of(fd: RawFd) -> io::Result<Node> {
+    Ok(Node::of(&ofs::handle_metadata(at(fd))?))
+}
+
 /// `mknodat(2)`: a node of the type in `mode`'s `S_IFMT` bits (no device).
 pub fn mknodat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
     Ok(ounix::mknod_at(at(dirfd), path, mode, 0)?)
