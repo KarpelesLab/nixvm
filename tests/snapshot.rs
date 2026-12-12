@@ -387,6 +387,32 @@ fn threads_restore_in_process_and_across_backends() {
     round_trip("snap_threads", "interp", 2, &["interp"]);
 }
 
+/// A restored process with several threads has its address space marked
+/// shared, as `clone(CLONE_VM)` marks it, so the SMP scheduler runs its
+/// threads one at a time (standing in for a cross-CPU TLB flush on
+/// `munmap`); a single-threaded one isn't.
+#[test]
+fn restored_threads_share_their_address_space_as_cloned_ones_do() {
+    for (name, shared) in [("snap_threads", true), ("snap_basic", false)] {
+        let Some(elf) = program(name) else { return };
+        for from in backends() {
+            let Some(b) = backend(from) else { continue };
+            let (snap, _) = snapshot_at_ready(&elf, b, 2);
+            for target in backends() {
+                let Some((opts, _)) = restore_opts(&snap, from, target) else {
+                    continue;
+                };
+                let r = Kernel::restore(&snap[..], opts).expect("restore");
+                assert_eq!(
+                    r.kernel.space_shared_for_test(1),
+                    Some(shared),
+                    "{name}: {from} -> {target}"
+                );
+            }
+        }
+    }
+}
+
 /// What `snap_clock` prints when its clocks behave.
 const CLOCK_LINES: &[&str] = &[
     "mono: backwards=0 agree=1",

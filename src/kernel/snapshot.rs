@@ -705,6 +705,23 @@ impl Kernel {
         SnapshotHandle(Arc::clone(&self.snap))
     }
 
+    /// Whether the address space task `pid` runs in is marked shared by
+    /// several tasks (so the SMP scheduler runs them one at a time); `None`
+    /// for no such task. A test hook.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn space_shared_for_test(&self, pid: i32) -> Option<bool> {
+        let sh = self.shared.lock().unwrap();
+        let mm = sh
+            .procs
+            .iter()
+            .flatten()
+            .find(|p| p.info.pid == pid)?
+            .info
+            .mm;
+        Some(sh.spaces[mm].lock().unwrap().is_shared())
+    }
+
     /// Whether the last run was ended by a snapshot request (and returned
     /// [`VcpuError::Stopped`]).
     #[must_use]
@@ -2391,6 +2408,20 @@ impl Kernel {
         }
         if !sh.procs.iter().flatten().any(|p| p.info.pid == 1) {
             return Err(corrupt("it has no PID 1"));
+        }
+        // An address space several tasks run in (`CLONE_VM` threads and
+        // processes) is marked shared, as `clone` marks it: the SMP
+        // scheduler then runs its tasks one at a time, which stands in for
+        // a cross-CPU TLB flush (a thread's `munmap` would otherwise leave a
+        // sibling's TLB on another CPU stale).
+        let mut users = vec![0usize; sh.spaces.len()];
+        for p in sh.procs.iter().flatten() {
+            users[p.info.mm] += 1;
+        }
+        for (space, &n) in sh.spaces.iter().zip(&users) {
+            if n > 1 {
+                space.lock().unwrap().mark_shared();
+            }
         }
         if let Some(mi) = mem_img {
             Self::restore_space_state(sh, mi);
