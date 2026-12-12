@@ -872,6 +872,9 @@ impl<'a> Writer<'a> {
         let Some(screen) = self.sh.console.screen.clone() else {
             return false;
         };
+        // Pseudo-rectangles first (a new size before the pixels at it),
+        // then the pixels.
+        let mut head: Vec<u8> = Vec::new();
         let mut rects: Vec<u8> = Vec::new();
         let mut count: u16 = 0;
         let since = if self.full { u64::MAX } else { self.shown_gen };
@@ -916,9 +919,9 @@ impl<'a> Writer<'a> {
                         Some((r, s, _)) => (r, s),
                         None => (0, 0),
                     };
-                    self.ext_size_rect(&mut rects, reason, status);
+                    self.ext_size_rect(&mut head, reason, status);
                 } else {
-                    rect_header(&mut rects, 0, 0, w, h, ENC_DESKTOP_SIZE);
+                    rect_header(&mut head, 0, 0, w, h, ENC_DESKTOP_SIZE);
                 }
                 count += 1;
                 self.full = true;
@@ -971,7 +974,7 @@ impl<'a> Writer<'a> {
             && wait.is_none_or(|(w, h, until)| screen.size() == (w, h) || Instant::now() >= until)
         {
             self.size_reply = None;
-            self.ext_size_rect(&mut rects, reason, status);
+            self.ext_size_rect(&mut head, reason, status);
             count += 1;
         }
         if count == 0 {
@@ -979,6 +982,7 @@ impl<'a> Writer<'a> {
         }
         self.out.extend_from_slice(&[0, 0]);
         self.out.extend_from_slice(&count.to_be_bytes());
+        self.out.extend_from_slice(&head);
         self.out.extend_from_slice(&rects);
         true
     }
