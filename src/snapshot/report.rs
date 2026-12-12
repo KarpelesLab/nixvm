@@ -234,6 +234,20 @@ pub fn report(r: impl Read) -> Result<Report, SnapshotError> {
                 signal: None,
             });
         }
+        // PID 1 about to die of a signal (taken as it was to act on it).
+        if pid == 1
+            && p.exit.is_none()
+            && let Some(sig) = out
+                .manifest
+                .reason
+                .strip_prefix("signal ")
+                .and_then(|s| s.parse().ok())
+        {
+            p.exit = Some(Exit {
+                code: None,
+                signal: Some(sig),
+            });
+        }
         out.processes.push(p);
     }
     out.processes.sort_by_key(|p| p.pid);
