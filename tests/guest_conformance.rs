@@ -5,7 +5,15 @@
 //! otherwise, printing why. The same programs run on an aarch64 guest too when
 //! a cross compiler is installed (`aarch64-linux-gnu-gcc`, or whatever
 //! `NIXVM_AARCH64_CC` names). See `tests/guest/README.md`.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+//!
+//! On a Mac (arm64) only the aarch64 (and 32-bit ARM) guests run: with
+//! `run-elf` signed with the hypervisor entitlement, the aarch64 ones on
+//! Hypervisor.framework. `scripts/hvf-itest.sh guest_conformance` builds
+//! them (Apple's clang over an Alpine musl sysroot) and signs the runner.
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -125,6 +133,10 @@ impl Toolchain {
 fn built() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
+        if !cfg!(target_os = "linux") {
+            eprintln!("the x86-64 guests are built on an x86-64 Linux host, skipping them");
+            return None;
+        }
         build_with(
             &Toolchain::plain("gcc"),
             "guest_root",
@@ -543,11 +555,29 @@ fn many_threads_keep_their_tls_entries() {
     }
 }
 
-/// On an aarch64 guest, which runs on the interpreter on this host.
+/// On an aarch64 guest, which runs on the interpreter on this host (on a
+/// Mac, on HVF when `run-elf` is signed for it).
 #[test]
 fn programs_pass_on_an_aarch64_guest() {
     let Some(root) = built_aarch64() else { return };
     conformance_of(env!("CARGO_BIN_EXE_run-elf"), root, PROGRAMS, &[], "300");
+}
+
+/// On an aarch64 guest with several CPUs, on a Mac: HVF's SMP scheduler,
+/// each worker thread with its own `hv_vcpu` (`NIXVM_HVF=1`; the
+/// interpreter's SMP runs are the x86-64 ones' on Linux).
+#[test]
+fn programs_pass_on_an_aarch64_guest_with_several_cpus() {
+    if !cfg!(target_os = "macos") || std::env::var_os("NIXVM_HVF").is_none() {
+        eprintln!("not a Mac with NIXVM_HVF=1, skipping the SMP aarch64 guest");
+        return;
+    }
+    let Some(root) = built_aarch64() else { return };
+    let env = [("NIXVM_CPUS", "3")];
+    let runner = env!("CARGO_BIN_EXE_run-elf");
+    let out = text(&run_on(runner, root, "sigshare", &[], &env, "60"));
+    assert!(out.contains("backend hvf"), "not on HVF:\n{out}");
+    conformance_of(runner, root, PROGRAMS, &env, "300");
 }
 
 /// As 32-bit ARM (AArch32) programs on an aarch64 guest, on rsemu's

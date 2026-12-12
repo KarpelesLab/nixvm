@@ -15,12 +15,13 @@
 # the armv7 guests build too (clang over Alpine's armv7 sysroot).
 #
 # Usage: scripts/hvf-itest.sh [--features F] [test ...] [-- <test filter/args>]
-#   test     integration test names (default: snapshot resize)
+#   test     integration test names (default: snapshot resize guest_conformance)
 #   F        cargo features (default: rsemu, for the rsemu cases)
 # Examples:
-#   scripts/hvf-itest.sh                                   # snapshot + resize
+#   scripts/hvf-itest.sh                                   # all three
 #   scripts/hvf-itest.sh snapshot -- arm::quiescing        # one test
 #   scripts/hvf-itest.sh --features rsemu,cli snapshot
+#   scripts/hvf-itest.sh --features fstool,targz alpine_boot  # fetches Alpine
 #
 # Each binary's output goes to target/hvf-itest/<test>.log as well; a line
 # saying "skipping" there means a case did not run. Exits non-zero if any
@@ -48,7 +49,7 @@ while [[ $# -gt 0 ]]; do
     *) tests+=("$a") ;;
   esac
 done
-if [[ ${#tests[@]} == 0 ]]; then tests=(snapshot resize); fi
+if [[ ${#tests[@]} == 0 ]]; then tests=(snapshot resize guest_conformance); fi
 
 out=target/hvf-itest
 mkdir -p "$out"
@@ -78,22 +79,50 @@ export NIXVM_AARCH64_CC="$cc"
 # For the armv7 guests: clang links them with `-fuse-ld=lld`.
 export PATH="$gcc_ld:$PATH"
 
+# alpine_boot boots Alpine's aarch64 minirootfs: the one CI pins, by digest
+# (.github/workflows/ci.yml), unless NIXVM_ALPINE_TAR names another.
+if [[ " ${tests[*]} " == *" alpine_boot "* && -z "${NIXVM_ALPINE_TAR:-}" ]]; then
+  alpine_version=3.20.10
+  alpine_sha256=61ac877fdbcee6914731bc22a4ed5668ea3470f201f97a7078931c48b71bbeec
+  targz="$out/alpine-minirootfs-$alpine_version-aarch64.tar.gz"
+  if [[ ! -f "$targz" ]]; then
+    curl -fsSL --retry 5 -o "$targz.part" \
+      "https://dl-cdn.alpinelinux.org/alpine/v${alpine_version%.*}/releases/aarch64/alpine-minirootfs-$alpine_version-aarch64.tar.gz"
+    mv "$targz.part" "$targz"
+  fi
+  echo "$alpine_sha256  $targz" | shasum -a 256 -c - >/dev/null
+  gzip -dc "$targz" >"$out/alpine-aarch64.tar"
+  export NIXVM_ALPINE_TAR="$PWD/$out/alpine-aarch64.tar"
+  export NIXVM_ALPINE_TARGZ="$PWD/$targz"
+fi
+
 failed=()
 for t in "${tests[@]}"; do
   echo "==> building --test $t (features: $features)"
-  bin=$(cargo test --test "$t" --features "$features" --no-run --message-format=json \
-    | python3 -c "import sys,json
+  cargo test --test "$t" --features "$features" --no-run --message-format=json \
+    >"$out/$t.build.json"
+  bin=$(python3 -c "import sys,json
 for line in sys.stdin:
     try: o=json.loads(line)
     except Exception: continue
     if o.get('profile',{}).get('test') and o.get('target',{}).get('name')=='$t' and o.get('executable'):
-        print(o['executable'])" | head -1)
+        print(o['executable'])" <"$out/$t.build.json" | head -1)
   if [[ -z "${bin:-}" || ! -x "$bin" ]]; then
     echo "could not locate the $t test binary" >&2
     exit 1
   fi
   echo "==> codesigning $bin"
   codesign --sign - --force --entitlements tests/hvf.entitlements "$bin"
+  # The binaries some tests start (guest_conformance's run-elf, `nixvm
+  # restore`), which cargo built alongside.
+  for runner in $(python3 -c "import sys,json
+for line in open(sys.argv[1]):
+    try: o=json.loads(line)
+    except Exception: continue
+    if 'bin' in o.get('target',{}).get('kind',[]) and o.get('executable'):
+        print(o['executable'])" "$out/$t.build.json"); do
+    codesign --sign - --force --entitlements tests/hvf.entitlements "$runner"
+  done
   echo "==> running $t (NIXVM_HVF=1)"
   if NIXVM_HVF=1 "$bin" --nocapture ${filter[@]+"${filter[@]}"} 2>&1 | tee "$out/$t.log"; then
     :

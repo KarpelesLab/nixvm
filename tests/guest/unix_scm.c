@@ -330,7 +330,13 @@ static void test_limits(void)
   c->cmsg_len = CMSG_LEN(60 * sizeof(int));
   memcpy(CMSG_DATA(c), many, 60 * sizeof(int));
   errno = 0;
+#ifdef __GLIBC__
   CHECK(sendmsg(sv[0], &m, 0) == -1 && errno == EINVAL);
+#else
+  /* musl copies the control data through a 1 KiB buffer, and refuses more
+   * with ENOMEM itself, before the kernel sees it. */
+  CHECK(sendmsg(sv[0], &m, 0) == -1 && (errno == EINVAL || errno == ENOMEM));
+#endif
 
   /* A bad descriptor fails the whole send; nothing is queued. */
   int bad[2] = {p[1], 999};
