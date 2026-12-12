@@ -882,7 +882,7 @@ fn ipc_round_trips(name: &str, want: &str) {
 fn event_descriptors_restore() {
     ipc_round_trips(
         "snap_events",
-        "seen 0x1e eventfd 7 sem 3 oneshot 1 0 timer_not_early 1 signal 10 child 4\nagain 1 data 1\n",
+        "seen 0x1e eventfd 7 sem 3 oneshot 1 0 timer_not_early 1 signal 10 child 4\nagain 1 data 1\ninotify -1 1\n",
     );
 }
 

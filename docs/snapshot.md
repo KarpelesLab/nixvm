@@ -578,7 +578,7 @@ area in § 9.
 | fcntl owner (`F_SETOWN[_EX]`), `F_SETSIG`, lease, `F_NOTIFY`, write hint | `FdMetaImage` | done |
 | unlinked-but-open files (orphans), `O_TMPFILE` | the hidden name (its contents are in its filesystem's tree, as any file's) | done |
 | record locks, OFD locks (by description), `flock`, memfd seals; a waiter (`F_SETLKW`, `flock`) | `FilesImage` lock tables; the waiter re-issues its call | done |
-| inotify | nixvm's is a stub (an eventfd that never fires) | refused as an eventfd (area: ipc) |
+| inotify | nixvm's is a stub that never reports an event (no watches kept): restored as that stub (`EventFdImage::inotify`, area ipc). Real watches, when they exist: by path | done (stub) |
 
 ### Filesystems (area: filesystems)
 

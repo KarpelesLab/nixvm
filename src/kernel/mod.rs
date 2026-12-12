@@ -8389,7 +8389,7 @@ impl Kernel {
         const IN_NONBLOCK: u64 = 0o4000; // == O_NONBLOCK
         const IN_CLOEXEC: u64 = 0o2000000; // == O_CLOEXEC
         let idx = pf.eventfds.len();
-        pf.eventfds.push(EventFdInst::default());
+        pf.eventfds.push(EventFdInst::inotify_stub());
         if flags & IN_NONBLOCK != 0 {
             pf.set_nonblock(&Fd::Eventfd(idx), true);
         }

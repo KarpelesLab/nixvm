@@ -11,7 +11,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <errno.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
 #include <sys/signalfd.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
@@ -50,6 +53,9 @@ int main(void) {
     int tf = timerfd_create(CLOCK_MONOTONIC, 0);
     int sf = signalfd(-1, &m, 0);
     int inner = epoll_create1(0);
+    int in = inotify_init1(IN_NONBLOCK);
+    mkdir("/tmp/inw", 0700);
+    inotify_add_watch(in, "/tmp/inw", IN_CREATE);
 
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -119,5 +125,8 @@ int main(void) {
     struct epoll_event e;
     int n = epoll_wait(ep, &e, 1, 100);
     printf("again %d data %llu\n", n, n == 1 ? (unsigned long long)e.data.u64 : 0ULL);
+    char ib[64];
+    int ir = read(in, ib, sizeof ib);
+    printf("inotify %d %d\n", ir, ir < 0 && errno == EAGAIN);
     return 6;
 }

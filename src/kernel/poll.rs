@@ -85,6 +85,19 @@ pub(super) struct EventFdInst {
     count: u64,
     semaphore: bool,
     nonblock: bool,
+    /// The `inotify_init1` stub's: an eventfd that never fires, kept apart
+    /// so a snapshot says what it is.
+    inotify: bool,
+}
+
+impl EventFdInst {
+    /// What `inotify_init1` makes: one that never fires.
+    pub(super) fn inotify_stub() -> Self {
+        Self {
+            inotify: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// One `timerfd_create` timer. `expiry_ns` is the absolute host-clock deadline
@@ -1122,6 +1135,7 @@ impl Kernel {
             count: initval,
             semaphore: flags & EFD_SEMAPHORE != 0,
             nonblock: flags & EFD_NONBLOCK != 0,
+            inotify: false,
         });
         let fd = cx.cur.fds.alloc(Fd::Eventfd(idx));
         cx.cur.fds.set_cloexec(fd, flags & 0o2000000 != 0); // EFD_CLOEXEC
@@ -1426,6 +1440,7 @@ impl PollFds {
             count: e.count,
             semaphore: e.semaphore,
             nonblock: e.nonblock,
+            inotify: e.inotify,
         }
     }
 
@@ -1434,6 +1449,7 @@ impl PollFds {
             count: e.count,
             semaphore: e.semaphore,
             nonblock: e.nonblock,
+            inotify: e.inotify,
         });
         self.eventfds.len() - 1
     }

@@ -1281,6 +1281,9 @@ record! {
         1 => count: u64,
         2 => semaphore: bool,
         3 => nonblock: bool,
+        /// nixvm's `inotify` descriptor (a stub that never reports an
+        /// event), not an eventfd.
+        4 => inotify: bool,
     }
 }
 
