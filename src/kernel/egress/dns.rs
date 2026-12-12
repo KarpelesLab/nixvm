@@ -4,6 +4,7 @@
 //! Everything is bounds-checked; anything unexpected is "not a query" or
 //! "not an answer", never a panic.
 
+use std::fmt::Write as _;
 use std::net::IpAddr;
 
 use super::Resolution;
@@ -136,7 +137,9 @@ pub(super) fn name_text(labels: &[&[u8]]) -> String {
             match b {
                 b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => s.push(char::from(b)),
                 b'A'..=b'Z' => s.push(char::from(b.to_ascii_lowercase())),
-                _ => s.push_str(&format!("\\{b:03}")),
+                _ => {
+                    let _ = write!(s, "\\{b:03}");
+                }
             }
         }
     }
@@ -422,7 +425,7 @@ pub(crate) mod tests {
         let r = answer(&q, Resolution::Addresses(addrs.clone()), UDP_PLAIN).unwrap();
         assert!(r.len() <= UDP_PLAIN);
         assert_eq!(r[2] & 0x02, 0x02, "TC");
-        assert!(rcode_and_addrs(&r).1.is_empty());
+        assert_eq!(rcode_and_addrs(&r).1, Vec::<IpAddr>::new());
         let r = answer(&q, Resolution::Addresses(addrs), 65535).unwrap();
         assert_eq!(rcode_and_addrs(&r).1.len(), 40);
     }

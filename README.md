@@ -210,6 +210,39 @@ Useful environment variables (both harnesses):
   `ENETUNREACH`: a guest gets the internet, not the host's LAN or a cloud
   metadata service.
 
+## The network, by host name: `--allow-host`
+
+`--allow-host NAME` (repeatable; `*.example.com` allows every name under
+`example.com`, not the name itself) gives the guest the host's network for
+those names only, on `nixvm run` and the one-shot commands:
+
+```sh
+nixvm run --image alpine:3.20 --allow-host dl-cdn.alpinelinux.org -- apk update
+```
+
+- **DNS**: only allowed names resolve; any other is `NXDOMAIN`. nixvm sees
+  every query the guest sends (UDP or TCP, to port 53 of any address) and
+  remembers the addresses each allowed name resolved to.
+- **TCP** reaches only those addresses, and each connection's first bytes
+  must name an allowed host that resolved to the address it went to: the
+  TLS ClientHello's server name (SNI) or the HTTP/1.x `Host` header. Up to
+  16 KiB is held back to read it; after that the connection passes through
+  untouched. Another name, or none (another protocol, a ClientHello without
+  SNI or with ECH), resets the connection; an address no allowed name
+  resolved to is `ECONNREFUSED`.
+- **UDP** carries DNS for allowed names only (`EPERM` for anything else); no
+  ICMP.
+
+This is exact for names, not for what a TLS connection carries: a server
+that serves several sites may still honour an HTTP `Host` inside TLS that
+differs from the SNI (domain fronting). In the library it is
+`Network::allowlist(NameAllowlist::new().allow("example.com")?)`, and
+`NameAllowlist::wrap` puts it over any `Egress`. An `Egress` of your own gets
+the same hooks: `Egress::resolve` answers the guest's DNS,
+`Egress::udp_allowed` decides each UDP datagram, and every byte of a TCP
+connection goes through its `HostConn::send`, where an error resets the
+guest's connection for good.
+
 ## Root images from a registry, and a persistent root
 
 nixvm ships no images of its own: a guest root is an image from any OCI

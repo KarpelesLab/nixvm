@@ -18,7 +18,7 @@ const SERVER: [u8; 4] = [203, 0, 113, 7];
 /// The guest's resolver.
 const RESOLVER: [u8; 4] = [1, 1, 1, 1];
 
-/// The native backend, with `*.test` names resolving to [`SERVER`] and
+/// The native backend, with the test's names resolving to [`SERVER`] and
 /// connections to it going to `port` on this host's loopback.
 #[derive(Debug)]
 struct Mapped(u16);
@@ -34,7 +34,7 @@ impl Egress for Mapped {
         HostEgress.open_udp()
     }
     fn resolve(&self, name: &str, _: u16) -> Resolution {
-        if name.ends_with(".test") {
+        if name == "allowed.test" || name == "other.test" {
             Resolution::Addresses(vec![IpAddr::from(SERVER)])
         } else {
             Resolution::Pass

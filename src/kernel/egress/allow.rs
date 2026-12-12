@@ -73,15 +73,12 @@ impl NameAllowlist {
     pub fn allow(mut self, pattern: impl AsRef<str>) -> Result<Self, PatternError> {
         let p = pattern.as_ref();
         let bad = || PatternError(p.to_string());
-        match p.strip_prefix("*.") {
-            Some(rest) => {
-                let name = sniff::host_name(rest.as_bytes()).ok_or_else(bad)?;
-                self.suffixes.insert(format!(".{name}"));
-            }
-            None => {
-                let name = sniff::host_name(p.as_bytes()).ok_or_else(bad)?;
-                self.exact.insert(name);
-            }
+        if let Some(rest) = p.strip_prefix("*.") {
+            let name = sniff::host_name(rest.as_bytes()).ok_or_else(bad)?;
+            self.suffixes.insert(format!(".{name}"));
+        } else {
+            let name = sniff::host_name(p.as_bytes()).ok_or_else(bad)?;
+            self.exact.insert(name);
         }
         Ok(self)
     }

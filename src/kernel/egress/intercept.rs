@@ -216,11 +216,19 @@ struct DnsTcp {
     to_guest: VecDeque<u8>,
     /// The resolver closed its side.
     up_eof: bool,
-    /// The guest shut its write side; forwarded once `to_up` is out.
-    shut: bool,
-    shut_sent: bool,
+    /// The guest's write side.
+    shut: Shut,
     /// The connection failed; every later call says so.
     failed: Option<io::ErrorKind>,
+}
+
+/// Where the guest's `shutdown(SHUT_WR)` stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shut {
+    Open,
+    /// Asked; forwarded once what waits for the resolver is out.
+    Pending,
+    Sent,
 }
 
 impl DnsTcp {
@@ -239,8 +247,7 @@ impl DnsTcp {
             from_up: Vec::new(),
             to_guest: VecDeque::new(),
             up_eof: false,
-            shut: false,
-            shut_sent: false,
+            shut: Shut::Open,
             failed: None,
         }
     }
@@ -295,9 +302,9 @@ impl DnsTcp {
                 Err(e) => return Err(self.fail(e.kind())),
             }
         }
-        if self.shut && self.to_up.is_empty() && !self.shut_sent {
+        if self.shut == Shut::Pending && self.to_up.is_empty() {
             up.shutdown_write();
-            self.shut_sent = true;
+            self.shut = Shut::Sent;
         }
         let mut buf = [0u8; 16 * 1024];
         while !self.up_eof && self.to_guest.len() < TCP_BACKLOG {
@@ -324,7 +331,7 @@ impl DnsTcp {
 
     /// Whether the guest has read all it will get.
     fn at_eof(&self) -> bool {
-        self.to_guest.is_empty() && (self.up_eof || (self.up.is_none() && self.shut))
+        self.to_guest.is_empty() && (self.up_eof || (self.up.is_none() && self.shut != Shut::Open))
     }
 }
 
@@ -363,7 +370,9 @@ impl HostConn for DnsTcp {
     }
 
     fn shutdown_write(&mut self) {
-        self.shut = true;
+        if self.shut == Shut::Open {
+            self.shut = Shut::Pending;
+        }
         let _ = self.pump();
     }
 
@@ -556,7 +565,7 @@ mod tests {
         );
         let second = dns::take_frame(&mut got).unwrap();
         assert_eq!(second, query(2, "other.test", A, false), "forwarded");
-        assert!(got.is_empty());
+        assert_eq!(got, Vec::<u8>::new());
     }
 
     #[test]

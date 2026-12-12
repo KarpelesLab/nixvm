@@ -23,6 +23,7 @@
 
 use std::process::ExitCode;
 
+use nixvm::kernel::egress::NameAllowlist;
 use nixvm::{Arch, Sandbox};
 
 /// The platform of the release archive this binary ships in (`linux-x86_64`,
@@ -143,6 +144,21 @@ fn cmd_update(args: &[String]) -> ExitCode {
     }
 }
 
+/// `--allow-host NAME`: `name` added to `list` (a new one if none yet).
+fn allow_host(
+    list: Option<NameAllowlist>,
+    name: Option<&String>,
+) -> Result<NameAllowlist, ExitCode> {
+    let Some(name) = name else {
+        eprintln!("nixvm: --allow-host needs a host name (example.com, *.example.com)");
+        return Err(ExitCode::FAILURE);
+    };
+    list.unwrap_or_default().allow(name).map_err(|e| {
+        eprintln!("nixvm: --allow-host: {e}");
+        ExitCode::FAILURE
+    })
+}
+
 fn main() -> ExitCode {
     // The library reads no environment itself: hand it our NIXVM_* settings
     // (NIXVM_NET, NIXVM_CPUS, NIXVM_LIMIT_*, traces, ...).
@@ -181,6 +197,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut display_png: Option<String> = None;
     let mut url_files: Vec<(String, String)> = Vec::new();
     let mut max_fetch: Option<u64> = None;
+    let mut allow: Option<NameAllowlist> = None;
     let mut i = 0;
     // Parse options until the `--` separator, then the rest is the command.
     let command: Vec<String> = loop {
@@ -315,6 +332,13 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 max_fetch = Some(v);
                 i += 2;
             }
+            Some("--allow-host") => {
+                match allow_host(allow.take(), args.get(i + 1)) {
+                    Ok(list) => allow = Some(list),
+                    Err(code) => return code,
+                }
+                i += 2;
+            }
             Some("--user" | "-u") => {
                 let Some(user) = args.get(i + 1) else {
                     eprintln!("nixvm: --user needs a user (name, uid, user:group)");
@@ -328,6 +352,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
+    if let Some(list) = allow {
+        builder = builder.network(nixvm::Network::allowlist(list));
+    }
     if !url_files.is_empty() {
         builder = match open_url_files(builder, &url_files, max_fetch) {
             Ok(b) => b,
@@ -602,6 +629,7 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
     let mut max_fetch = oneshot::DEFAULT_MAX_FETCH;
     let mut cpus = None;
     let mut azusa = Azusa::default();
+    let mut allow: Option<NameAllowlist> = None;
     let mut i = 0;
     // nixvm's own options come first; the tool's (single-dash) follow.
     while let Some(a) = args.get(i) {
@@ -670,6 +698,10 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
                 i += 1;
                 continue;
             }
+            "--allow-host" => match allow_host(allow.take(), args.get(i + 1)) {
+                Ok(list) => allow = Some(list),
+                Err(code) => return code,
+            },
             _ => break,
         }
         i += 2;
@@ -704,6 +736,10 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
     };
     let job = match cpus {
         Some(n) => job.ncpus(n),
+        None => job,
+    };
+    let job = match allow {
+        Some(list) => job.allowlist(list),
         None => job,
     };
     warn_if_no_kvm(azusa.arch);
@@ -938,6 +974,7 @@ fn print_usage() {
          nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>]\n              \
                    [--no-host-pkg] [--nvidia] [-- <cmd> [args...]]\n    \
          nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd>\n    \
+         nixvm run ... [--allow-host <name>]... -- <cmd>\n    \
          nixvm pull <name> [--arch <arch>]\n    \
          nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>]\n              \
                    [--max-input <size>] [--max-output <size>]\n              \
@@ -964,6 +1001,11 @@ fn print_usage() {
          --image runs a Docker/OCI image (a registry name such as alpine:3.20, or a\n\
          `docker save` / OCI layout archive) as `docker run` would: arguments\n\
          replace its Cmd. Set NIXVM_NET=host for network access.\n\
+         --allow-host NAME (repeatable; *.example.com for every name under it)\n\
+         gives the guest the network for those host names only: only they\n\
+         resolve, and a TCP connection must go to an address one resolved to\n\
+         and name it (TLS SNI, HTTP Host) first; no other UDP. Also for\n\
+         convert/magick/ffprobe.\n\
          --azusa runs an AzusaOS userland: signed packages at /pkg/main (cached in\n\
          ~/.nixvm/apkg), a root set up by AzusaOS's makeroot.sh; --azusa-root DIR\n\
          keeps that root in DIR. On a host running the apkg daemon, its own\n\

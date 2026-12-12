@@ -84,6 +84,7 @@ pub struct Job {
     also: Vec<String>,
     frames: bool,
     network: bool,
+    allowlist: Option<crate::kernel::egress::NameAllowlist>,
     timeout: Duration,
     mem_bytes: u64,
     ncpus: Option<usize>,
@@ -112,6 +113,7 @@ impl std::fmt::Debug for Job {
             .field("also", &self.also)
             .field("frames", &self.frames)
             .field("network", &self.network)
+            .field("allowlist", &self.allowlist)
             .field("timeout", &self.timeout)
             .field("mem_bytes", &self.mem_bytes)
             .field("ncpus", &self.ncpus)
@@ -223,6 +225,7 @@ impl Job {
             also: Vec::new(),
             frames: false,
             network: false,
+            allowlist: None,
             timeout: DEFAULT_TIMEOUT,
             mem_bytes: DEFAULT_MEM,
             ncpus: None,
@@ -311,6 +314,15 @@ impl Job {
     #[must_use]
     pub fn network(mut self, yes: bool) -> Self {
         self.network = yes;
+        self
+    }
+
+    /// Let the guest reach only the host names `list` allows
+    /// ([`Network::allowlist`]), whether or not [`network`](Self::network)
+    /// is on.
+    #[must_use]
+    pub fn allowlist(mut self, list: crate::kernel::egress::NameAllowlist) -> Self {
+        self.allowlist = Some(list);
         self
     }
 
@@ -425,10 +437,10 @@ impl Job {
         let (cap_out, cap_err) = (Capture::new(), Capture::new());
         let mut builder = Sandbox::builder()
             .no_work_dir()
-            .network(if self.network {
-                Network::Host
-            } else {
-                Network::None
+            .network(match (&self.allowlist, self.network) {
+                (Some(list), _) => Network::allowlist(list.clone()),
+                (None, true) => Network::Host,
+                (None, false) => Network::None,
             })
             .wall_time(self.timeout)
             .mem_bytes(self.mem_bytes)
