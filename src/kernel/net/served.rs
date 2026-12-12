@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 
-use super::{Addr, Kind, Sock, Ucred, unix_key};
+use super::{Addr, Kind, Pair, Sock, Ucred, unix_key};
 use crate::abi::errno::Errno;
 use crate::kernel::fd::{Fd, FileOffset};
 use crate::kernel::{Kernel, err};
@@ -48,6 +48,48 @@ impl Kernel {
     /// A negative errno: `EADDRINUSE` if `path` exists, or whatever creating
     /// a node there fails with.
     pub fn served_listen(&self, path: &str) -> Result<usize, i64> {
+        self.listen_at(path, true)
+    }
+
+    /// A listening `AF_UNIX` socket at `path` (made as [`Self::served_listen`]
+    /// makes its own) for a guest process to accept on: the descriptor a
+    /// server started with `-listenfd` (Xwayland) is handed. Connections
+    /// queue on it from the moment it exists, so clients can connect before
+    /// the server runs.
+    ///
+    /// # Errors
+    /// As [`Self::served_listen`].
+    pub fn served_listen_fd(&self, path: &str) -> Result<ServedFd, i64> {
+        let idx = self.listen_at(path, false)?;
+        Ok(ServedFd(Fd::Socket { sock: idx, end: 0 }))
+    }
+
+    /// A connected stream socket pair between nixvm and a guest process:
+    /// nixvm's end as a connection handle (for [`Self::served_recv`],
+    /// [`Self::served_send`] and [`Self::served_close`], like an accepted
+    /// one), and the guest's end as a descriptor to hand it — a server's
+    /// connection to nixvm made before it starts (Xwayland's `-wm` and
+    /// `WAYLAND_SOCKET`).
+    pub fn served_socketpair(&self) -> (usize, ServedFd) {
+        let mut net = self.net.lock().unwrap();
+        let idx = net.socks.len();
+        net.socks
+            .push(Sock::new(0, super::AF_UNIX, Kind::Pair(Pair::new()), false));
+        (idx, ServedFd(Fd::Socket { sock: idx, end: 0 }))
+    }
+
+    /// Start the first process with `fd` open as descriptor `n` (without
+    /// `FD_CLOEXEC`), before [`Kernel::run`]: what a server it starts
+    /// inherits (see [`Self::served_listen_fd`]).
+    pub fn served_seed_fd(&mut self, n: i32, fd: ServedFd) {
+        if let Some(old) = self.seed.fds.insert(n, fd.0) {
+            self.served_drop_fd(ServedFd(old));
+        }
+    }
+
+    /// Make the listener at `path`: its socket's index, holding the one
+    /// reference a new socket starts with.
+    fn listen_at(&self, path: &str, nonblock: bool) -> Result<usize, i64> {
         let key = {
             let mut vfs = self.vfs.lock().unwrap();
             vfs.enter(HOST_NS, "/");
@@ -68,7 +110,7 @@ impl Kernel {
                 backlog: VecDeque::new(),
                 cred: Ucred::default(),
             },
-            true,
+            nonblock,
         );
         listener.unix_bound_key = Some(key.clone());
         net.socks.push(listener);
