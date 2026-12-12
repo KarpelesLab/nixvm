@@ -69,7 +69,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::protect::{Op, Protected};
-use super::{Attrs, DirEntry, MountFs, NodeKind, PageSource, SetTime};
+use super::{Attrs, DirEntry, IoctlHandler, MountFs, NodeKind, PageSource, SetTime};
 use crate::limits::Quota;
 
 mod host;
@@ -358,6 +358,8 @@ pub struct Passthrough {
     root_path_only: std::sync::atomic::AtomicBool,
     /// Files the host lets no one open for writing (see [`Writers`]), open.
     writers: Writers,
+    /// What answers the filesystem's own ioctls (see [`Self::ioctls`]).
+    ioctls: Option<HostIoctls>,
 }
 
 /// Regular files whose mode has no owner write bit, held open for writing.
@@ -407,6 +409,11 @@ impl Writers {
         }
     }
 }
+
+/// What answers the guest's ioctls on a mapping's files ([`Passthrough::ioctls`]),
+/// given the host node the guest's descriptor names, open read-only (`None`
+/// if it couldn't be opened), and the mapped directory.
+pub type HostIoctls = fn(Option<fs::File>, &Path) -> Arc<dyn IoctlHandler>;
 
 /// Which nodes of a read-only mapping never change ([`Passthrough::unchanging`]):
 /// given a node's path, one name per component, and its kind (`None`: there
@@ -546,6 +553,7 @@ impl Passthrough {
             walks: std::sync::Mutex::default(),
             root_path_only: std::sync::atomic::AtomicBool::new(false),
             writers: Writers::default(),
+            ioctls: None,
         }
     }
 
@@ -565,6 +573,7 @@ impl Passthrough {
             walks: std::sync::Mutex::default(),
             root_path_only: std::sync::atomic::AtomicBool::new(false),
             writers: Writers::default(),
+            ioctls: None,
         }
     }
 
@@ -592,6 +601,18 @@ impl Passthrough {
     #[must_use]
     pub fn unchanging(mut self, unchanging: Unchanging) -> Self {
         self.unchanging = Some(unchanging);
+        self
+    }
+
+    /// Answer the guest's ioctls on this mapping's files and directories
+    /// with `ioctls` ([`MountFs::ioctl_handler`]): it is given the host node,
+    /// open read-only (walked as any other access is, confined to the
+    /// mapping), and decides what of the request, if anything, reaches the
+    /// host — the apkg daemon's queries on its `/pkg/main`, say. Without
+    /// this, no ioctl on a mapped file reaches the host.
+    #[must_use]
+    pub fn ioctls(mut self, ioctls: HostIoctls) -> Self {
+        self.ioctls = Some(ioctls);
         self
     }
 
@@ -1480,6 +1501,17 @@ impl MountFs for Passthrough {
 
     fn page_source(&mut self, rel: &str) -> Option<Arc<dyn PageSource>> {
         self.unchanging_file(rel).map(|f| f as Arc<dyn PageSource>)
+    }
+
+    fn ioctl_handler(&mut self, rel: &str) -> Option<Arc<dyn IoctlHandler>> {
+        let ioctls = self.ioctls?;
+        let node = if Self::split_rel(rel).ok()?.is_empty() {
+            // The root itself, open for reading (a walk's is `O_PATH`).
+            fs::File::open(&self.root).ok()
+        } else {
+            self.open_read(rel).ok().map(|(fd, _)| fs::File::from(fd))
+        };
+        Some(ioctls(node, &self.root))
     }
 
     fn seek_data(&mut self, rel: &str, off: u64, size: u64, hole: bool) -> io::Result<u64> {

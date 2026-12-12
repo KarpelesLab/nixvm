@@ -29,15 +29,26 @@
 //! ([`PageSource::inode`](crate::fs::PageSource::inode)), so a link
 //! repointed between the two can't mix one version's pages with another's.
 //!
+//! apkg's queries (`apkg-ctl`, the ioctl protocol of the `apkg` crate's
+//! `docs/ioctl.md`) on the guest's `/pkg/main` are the daemon's to answer:
+//! those requests alone — type `'a'`, read and write, numbers 1 to 4, a
+//! buffer of 64 to 16383 bytes — are sent on the host node the guest's
+//! descriptor names, with a copy of the guest's buffer, never anything else
+//! of the guest's; any other ioctl stays the guest kernel's (`ENOTTY`). A
+//! daemon that doesn't know them (an older one) answers `ENOTTY`, as does
+//! an overlay over its mount, so then they are retried on `/pkg/.main-ro`,
+//! the package tree under such an overlay, as the protocol says to.
+//!
 //! The daemon dying mid-run makes the guest's next reads of what it hasn't
 //! read yet fail (`ENOTCONN`, or `SIGBUS` on a mapping's page); a wedged
 //! daemon blocks the guest thread reading it, as it would any host process.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::Arch;
-use crate::fs::{NodeKind, Passthrough};
+use crate::fs::{IoctlHandler, NodeKind, Passthrough};
 
 /// Where the apkg daemon mounts the packages on the host.
 pub const HOST_PKG_MAIN: &str = "/pkg/main";
@@ -183,7 +194,84 @@ pub(crate) fn full_name(dir: &Path, name: &str) -> std::io::Result<String> {
 /// `dir` as the guest's `/pkg/main`: read-only, and all of it unchanging
 /// (see the [module docs](self)).
 pub(crate) fn mount(dir: &Path) -> Passthrough {
-    Passthrough::read_only(dir).unchanging(unchanging)
+    Passthrough::read_only(dir)
+        .unchanging(unchanging)
+        .ioctls(queries)
+}
+
+const ENOTTY: i32 = 25;
+
+/// apkg's queries on `node`, a host node of the mount at `root`
+/// ([`Passthrough::ioctls`]): see the [module docs](self).
+fn queries(node: Option<std::fs::File>, root: &Path) -> Arc<dyn IoctlHandler> {
+    // `<base>/.<db>-ro`, the package tree under an overlay at `<base>/<db>`.
+    let ro = root
+        .parent()
+        .zip(root.file_name())
+        .map(|(base, db)| base.join(format!(".{}-ro", db.to_string_lossy())));
+    Arc::new(Queries { node, ro })
+}
+
+/// Whether `cmd`, with a buffer of `len` bytes, is one of apkg's queries:
+/// `_IOWR('a', nr, char[size])`, `nr` from 1 to 4, `size` from 64 to 16383,
+/// the buffer that size. Nothing else goes to the host.
+fn is_query(cmd: u32, len: usize) -> bool {
+    let size = ((cmd >> 16) & 0x3fff) as usize;
+    cmd >> 30 == 3
+        && (cmd >> 8) & 0xff == u32::from(b'a')
+        && (1..=4).contains(&(cmd & 0xff))
+        && (64..=apkg::provides::MAX_BUF).contains(&size)
+        && len == size
+}
+
+/// [`queries`]' handler.
+#[derive(Debug)]
+struct Queries {
+    /// The guest's node on the host, open.
+    node: Option<std::fs::File>,
+    /// Where to retry what the mount answers `ENOTTY`.
+    ro: Option<PathBuf>,
+}
+
+impl IoctlHandler for Queries {
+    fn ioctl(&self, cmd: u32, input: &[u8]) -> Result<Vec<u8>, i32> {
+        if !is_query(cmd, input.len()) {
+            return Err(ENOTTY);
+        }
+        let mut buf = input.to_vec();
+        match self
+            .node
+            .as_ref()
+            .map_or(Err(ENOTTY), |f| forward(f, cmd, &mut buf))
+        {
+            Err(ENOTTY) => {}
+            r => return r.map(|()| buf),
+        }
+        let ro = self.ro.as_ref().ok_or(ENOTTY)?;
+        let dir = std::fs::File::open(ro).map_err(|_| ENOTTY)?;
+        buf.copy_from_slice(input);
+        forward(&dir, cmd, &mut buf).map(|()| buf)
+    }
+}
+
+/// `ioctl(file, cmd, buf)` on the host, `buf` the request's whole buffer.
+#[cfg(any(target_os = "linux", nixvm_linux))]
+fn forward(file: &std::fs::File, cmd: u32, buf: &mut [u8]) -> Result<(), i32> {
+    use std::os::fd::AsRawFd;
+    debug_assert_eq!(buf.len(), ((cmd >> 16) & 0x3fff) as usize);
+    // SAFETY: `file` is open for the call.
+    let fd = unsafe { oscall::BorrowedHandle::borrow_raw(file.as_raw_fd()) };
+    // SAFETY: the request reads and writes exactly its size's bytes, which
+    // is `buf`'s length (checked by `is_query`).
+    unsafe { oscall::io::unix::ioctl(fd, cmd.into(), buf.as_mut_ptr().cast()) }
+        .map(drop)
+        .map_err(|e| std::io::Error::from(e).raw_os_error().unwrap_or(5))
+}
+
+/// No apkg daemon to ask off Linux.
+#[cfg(not(any(target_os = "linux", nixvm_linux)))]
+fn forward(_file: &std::fs::File, _cmd: u32, _buf: &mut [u8]) -> Result<(), i32> {
+    Err(ENOTTY)
 }
 
 /// What of the host's `/pkg/main` is taken as never changing while
@@ -215,6 +303,32 @@ mod tests {
         assert!(!apkg_mount_in(
             "43 30 0:39 / /pkg/main/x ro - fuse.apkg apkg ro\n"
         ));
+    }
+
+    #[test]
+    fn only_apkg_queries_go_to_the_host() {
+        let q = |nr: u32, size: u32| (3 << 30) | (size << 16) | (u32::from(b'a') << 8) | nr;
+        for nr in 1..=4 {
+            assert!(is_query(q(nr, 64), 64));
+            assert!(is_query(q(nr, 16383), 16383));
+        }
+        assert!(!is_query(q(0, 64), 64));
+        assert!(!is_query(q(5, 64), 64));
+        assert!(!is_query(q(1, 63), 63), "too small");
+        assert!(!is_query(q(1, 64), 32), "not the buffer's size");
+        assert!(!is_query(q(1, 64) & !(1 << 31), 64), "write only");
+        assert!(!is_query(q(1, 64) & !(1 << 30), 64), "read only");
+        assert!(!is_query(q(1, 64) & !0xff00 | 0x5400, 64), "another type");
+        assert!(!is_query(0x5413, 0), "TIOCGWINSZ");
+
+        // Refused before anything is sent: no node, no overlay tree.
+        let h = queries(None, Path::new("/nonexistent-nixvm/pkg/main"));
+        assert_eq!(h.ioctl(0x5413, &[]), Err(ENOTTY));
+        assert_eq!(h.ioctl(q(1, 64), &[0; 64]), Err(ENOTTY));
+        // A host file that isn't the daemon's knows no query either.
+        let me = std::fs::File::open(std::env::current_exe().unwrap()).ok();
+        let h = queries(me, Path::new("/nonexistent-nixvm/pkg/main"));
+        assert_eq!(h.ioctl(q(1, 64), &[0; 64]), Err(ENOTTY));
     }
 
     #[test]
