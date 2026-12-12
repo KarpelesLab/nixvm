@@ -46,7 +46,7 @@ use super::sys::{
 };
 use super::vm::{ensure_pool, vm};
 use crate::vcpu::ctrl::{VECTORS_VA, vectors};
-use crate::vcpu::{Exit, GuestMemory, PtFormat, Vcpu, VcpuError};
+use crate::vcpu::{Exit, GuestMemory, PauthKeys, PtFormat, Vcpu, VcpuError};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -82,6 +82,14 @@ const TCR_EL1: u64 = 16 // T0SZ
     | 0b10 << 30 // TG1: 4 KiB
     | 0b101 << 32 // IPS
     | 1 << 36; // AS: 16-bit ASIDs
+/// `SCTLR_EL1.EnIA`, `EnIB`, `EnDA`, `EnDB`: the `PAC*`/`AUT*` instructions
+/// sign and authenticate with the four keys (clear, they leave pointers as
+/// they are).
+const SCTLR_PAUTH: u64 = 1 << 31 | 1 << 30 | 1 << 27 | 1 << 13;
+/// `TCR_EL1.TBI0` and `TBID0`: the top byte of a data address is ignored
+/// (and, for instruction addresses, part of the pointer-authentication code),
+/// as XNU sets them for user code.
+const TCR_DARWIN: u64 = 1 << 37 | 1 << 51;
 /// `MAIR_EL1`: attribute 0 (every descriptor's `AttrIndx`) is normal memory,
 /// inner and outer write-back non-transient, read- and write-allocate.
 const MAIR_EL1: u64 = 0xFF;
@@ -109,9 +117,13 @@ struct Regs {
     pstate: u64,
     sp: u64,
     tpidr: u64,
+    /// `TPIDRRO_EL0`: EL0 reads it, only the kernel sets it.
+    tpidrro: u64,
     fpcr: u64,
     fpsr: u64,
     v: [u128; 32],
+    /// Pointer authentication for EL0, with these keys ([`Vcpu::set_pauth`]).
+    pauth: Option<PauthKeys>,
 }
 
 impl Regs {
@@ -122,9 +134,11 @@ impl Regs {
             pstate: 0,
             sp,
             tpidr: 0,
+            tpidrro: 0,
             fpcr: 0,
             fpsr: 0,
             v: [0; 32],
+            pauth: None,
         }
     }
 }
@@ -230,6 +244,9 @@ struct Slot {
     flushed: u64,
     /// The `MDSCR_EL1` loaded (software step on or off).
     mdscr: u64,
+    /// The pointer-authentication setting loaded (`SCTLR_EL1`, `TCR_EL1`
+    /// and the keys).
+    pauth: Option<PauthKeys>,
 }
 
 impl Slot {
@@ -255,6 +272,7 @@ impl Slot {
             ttbr1: 0,
             flushed: 0,
             mdscr: 0,
+            pauth: None,
         };
         for (reg, val) in [
             (HV_SYS_REG_SCTLR_EL1, SCTLR_EL1),
@@ -335,6 +353,7 @@ impl Slot {
         if dirty.sys {
             let _ = self.set_sys(HV_SYS_REG_SP_EL0, r.sp);
             let _ = self.set_sys(HV_SYS_REG_TPIDR_EL0, r.tpidr);
+            let _ = self.set_sys(HV_SYS_REG_TPIDRRO_EL0, r.tpidrro);
         }
         if dirty.simd {
             self.set(HV_REG_FPCR, r.fpcr);
@@ -379,6 +398,31 @@ impl Slot {
         }
     }
 
+    /// Load pointer authentication as `want` has it: the enable bits, Darwin's
+    /// top-byte-ignore, and the keys.
+    fn load_pauth(&mut self, want: Option<PauthKeys>) -> Result<(), VcpuError> {
+        let (sctlr, tcr) = match want {
+            Some(_) => (SCTLR_EL1 | SCTLR_PAUTH, TCR_EL1 | TCR_DARWIN),
+            None => (SCTLR_EL1, TCR_EL1),
+        };
+        self.set_sys(HV_SYS_REG_SCTLR_EL1, sctlr)?;
+        self.set_sys(HV_SYS_REG_TCR_EL1, tcr)?;
+        if let Some(k) = want {
+            for (lo, key) in [
+                (sys::HV_SYS_REG_APIAKEYLO_EL1, k.ia),
+                (sys::HV_SYS_REG_APIBKEYLO_EL1, k.ib),
+                (sys::HV_SYS_REG_APDAKEYLO_EL1, k.da),
+                (sys::HV_SYS_REG_APDBKEYLO_EL1, k.db),
+                (sys::HV_SYS_REG_APGAKEYLO_EL1, k.ga),
+            ] {
+                self.set_sys(lo, key as u64)?;
+                self.set_sys(lo + 1, (key >> 64) as u64)?;
+            }
+        }
+        self.pauth = want;
+        Ok(())
+    }
+
     /// Arm the guest's virtual timer to end the run after `quantum`.
     fn arm_timer(&self, quantum: Duration) {
         let deadline = now_ticks().wrapping_add(ns_to_ticks(quantum));
@@ -400,6 +444,21 @@ impl Drop for Slot {
 thread_local! {
     /// This thread's `hv_vcpu`, created on its first guest run.
     static SLOT: RefCell<Option<Slot>> = const { RefCell::new(None) };
+}
+
+/// The guest's `ID_AA64ISAR1_EL1`, read off this thread's `hv_vcpu` (made
+/// now if the thread has none).
+pub(super) fn id_aa64isar1() -> Result<u64, VcpuError> {
+    SLOT.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if cell.is_none() {
+            *cell = Some(Slot::new()?);
+        }
+        Ok(cell
+            .as_ref()
+            .expect("slot just made")
+            .get_sys(sys::HV_SYS_REG_ID_AA64ISAR1_EL1))
+    })
 }
 
 fn check(ret: i32, what: &str) -> Result<(), VcpuError> {
@@ -576,6 +635,12 @@ impl HvfVcpu {
         if slot.ttbr1 != self.ttbr1 {
             slot.set_sys(HV_SYS_REG_TTBR1_EL1, self.ttbr1)?;
             slot.ttbr1 = self.ttbr1;
+            self.flush = true;
+        }
+        let pauth = self.regs.get_mut().pauth;
+        if slot.pauth != pauth {
+            slot.load_pauth(pauth)?;
+            // Top-byte-ignore changes how addresses translate.
             self.flush = true;
         }
         if slot.ttbr0 != self.ttbr0 {
@@ -1035,6 +1100,26 @@ impl Vcpu for HvfVcpu {
         self.ensure(Stale::SYS);
         self.regs.get_mut().tpidr = value;
         self.dirty.sys = true;
+    }
+
+    fn set_tls_ro(&mut self, value: u64) -> bool {
+        self.ensure(Stale::SYS);
+        self.regs.get_mut().tpidrro = value;
+        self.dirty.sys = true;
+        true
+    }
+
+    fn tls_ro(&self) -> u64 {
+        // EL0 can't write it: what the host set is what it is.
+        self.regs.borrow().tpidrro
+    }
+
+    fn set_pauth(&mut self, keys: Option<PauthKeys>) -> bool {
+        if keys.is_some() && !super::pauth_supported() {
+            return false;
+        }
+        self.regs.get_mut().pauth = keys;
+        true
     }
 
     fn tpidr(&self) -> Option<u64> {

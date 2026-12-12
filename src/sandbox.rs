@@ -976,8 +976,13 @@ impl Sandbox {
             .map_err(|e| Error::Config(format!("guest memory: {e:?}")))?;
         let spec = ProcessSpec::new(argv.clone(), env);
         // Dynamic executables name their linker in PT_INTERP; load it alongside.
+        // An arm64e Darwin program authenticates pointers with its keys.
+        let mut arm64e = false;
         let img = if darwin {
-            self.load_darwin(&mut mounts, &mut mem, &elf, &path, &spec)?
+            let (img, e) =
+                self.load_darwin(&mut mounts, &mut mem, &elf, &path, &spec, backend.pauth())?;
+            arm64e = e;
+            img
         } else if let Some(interp) = interp_path(&elf) {
             let interp_elf = mounts.read_file(&interp).ok_or_else(|| {
                 Error::Config(format!(
@@ -997,6 +1002,9 @@ impl Sandbox {
         let phase = Phase::start("vcpu");
         let mut vcpu = backend.new_vcpu(img.entry, img.stack_pointer)?;
         Self::check_aarch32(&elf, vcpu.as_mut(), &path)?;
+        if arm64e {
+            Self::darwin_pauth(vcpu.as_mut())?;
+        }
         phase.end();
 
         let mut kernel = Kernel::new(arch, mounts);
@@ -1361,7 +1369,8 @@ impl Sandbox {
         }
     }
 
-    /// Load Darwin program `file` as PID 1.
+    /// Load Darwin program `file` as PID 1 (an arm64e slice if `pauth`):
+    /// the image, and whether it is arm64e.
     fn load_darwin(
         &self,
         mounts: &mut MountTable,
@@ -1369,17 +1378,31 @@ impl Sandbox {
         file: &[u8],
         path: &str,
         spec: &ProcessSpec,
-    ) -> Result<crate::loader::LoadedImage, Error> {
+        pauth: bool,
+    ) -> Result<(crate::loader::LoadedImage, bool), Error> {
         #[cfg(feature = "darwin")]
         {
-            crate::darwin::load_pid1(mounts, mem, file, path, spec, self.config.ncpus)
+            crate::darwin::load_pid1(mounts, mem, file, path, spec, self.config.ncpus, pauth)
                 .map_err(Error::Config)
         }
         #[cfg(not(feature = "darwin"))]
         {
-            let _ = (mounts, mem, file, path, spec, &self.config);
+            let _ = (mounts, mem, file, path, spec, &self.config, pauth);
             Err(Error::Config("built without the `darwin` feature".into()))
         }
+    }
+
+    /// Turn pointer authentication on for an arm64e Darwin PID 1, with a new
+    /// process's keys.
+    fn darwin_pauth(vcpu: &mut dyn vcpu::Vcpu) -> Result<(), Error> {
+        #[cfg(feature = "darwin")]
+        if vcpu.set_pauth(Some(crate::darwin::process_keys())) {
+            return Ok(());
+        }
+        let _ = vcpu;
+        Err(Error::Config(
+            "an arm64e program needs pointer authentication, which this vcpu lacks".into(),
+        ))
     }
 
     /// Put the vcpu of 32-bit ARM program `elf` in AArch32 state, or refuse

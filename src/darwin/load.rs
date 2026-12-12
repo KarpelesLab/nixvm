@@ -42,9 +42,11 @@ pub const COMMPAGE_LEN: u64 = 0x4000;
 /// Darwin/arm64's page size (16 KiB), which the commpage reports and
 /// segments are aligned to.
 pub const DARWIN_PAGE: u64 = 0x4000;
-/// The shared region (`SHARED_REGION_BASE_ARM64`/`_SIZE_ARM64`): where the
-/// dyld shared cache is mapped. Kept free of anything else.
-pub const SHARED_REGION_ARM64: (u64, u64) = (0x1_8000_0000, 0x1_0000_0000);
+/// The shared region: where the dyld shared cache is mapped, from
+/// `SHARED_REGION_BASE_ARM64`. Kept free of anything else. 8 GiB: XNU's
+/// `SHARED_REGION_SIZE_ARM64` says 6, but a macOS 26 cache spans 7.2 (its
+/// header's `sharedRegionSize`) plus up to 512 MiB of slide.
+pub const SHARED_REGION_ARM64: (u64, u64) = (0x1_8000_0000, 0x2_0000_0000);
 /// The main thread's stack reservation (`DFLSSIZ`, 8 MiB); only the top is
 /// mapped up front, the rest grows on demand.
 const STACK_SIZE: u64 = 8 * 1024 * 1024;
@@ -108,12 +110,13 @@ pub struct Loaded {
     pub dyld: Option<u64>,
 }
 
-/// The CPUs a program may be run as, best first: an arm64 slice, then (where
-/// the CPU authenticates pointers) an arm64e one; or x86-64.
+/// The CPUs a program may be run as, best first: where the CPU authenticates
+/// pointers an arm64e slice, then an arm64 one (XNU's grading on arm64e
+/// hardware); elsewhere only arm64. Or x86-64.
 #[must_use]
 pub fn accepted(arch: crate::abi::Arch, pauth: bool) -> &'static [Cpu] {
     match (arch, pauth) {
-        (crate::abi::Arch::Aarch64, true) => &[Cpu::Arm64, Cpu::Arm64e],
+        (crate::abi::Arch::Aarch64, true) => &[Cpu::Arm64e, Cpu::Arm64],
         (crate::abi::Arch::Aarch64, false) => &[Cpu::Arm64],
         (crate::abi::Arch::X86_64, _) => &[Cpu::X86_64],
     }

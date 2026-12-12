@@ -110,6 +110,18 @@ pub const HV_SYS_REG_CNTV_CTL_EL0: hv_sys_reg_t = 0xdf19; // 3 3 14 3 1
 pub const HV_SYS_REG_CNTV_CVAL_EL0: hv_sys_reg_t = 0xdf1a; // 3 3 14 3 2
 pub const HV_SYS_REG_SP_EL1: hv_sys_reg_t = 0xe208; // 3 4 4 1 0
 pub const HV_SYS_REG_MDSCR_EL1: hv_sys_reg_t = 0x8012; // 2 0 0 2 2
+pub const HV_SYS_REG_ID_AA64ISAR1_EL1: hv_sys_reg_t = 0xc031; // 3 0 0 6 1
+// The pointer-authentication keys: 3 0 2 1 0..3, 3 0 2 2 0..1, 3 0 2 3 0..1.
+pub const HV_SYS_REG_APIAKEYLO_EL1: hv_sys_reg_t = 0xc108;
+pub const HV_SYS_REG_APIAKEYHI_EL1: hv_sys_reg_t = 0xc109;
+pub const HV_SYS_REG_APIBKEYLO_EL1: hv_sys_reg_t = 0xc10a;
+pub const HV_SYS_REG_APIBKEYHI_EL1: hv_sys_reg_t = 0xc10b;
+pub const HV_SYS_REG_APDAKEYLO_EL1: hv_sys_reg_t = 0xc110;
+pub const HV_SYS_REG_APDAKEYHI_EL1: hv_sys_reg_t = 0xc111;
+pub const HV_SYS_REG_APDBKEYLO_EL1: hv_sys_reg_t = 0xc112;
+pub const HV_SYS_REG_APDBKEYHI_EL1: hv_sys_reg_t = 0xc113;
+pub const HV_SYS_REG_APGAKEYLO_EL1: hv_sys_reg_t = 0xc118;
+pub const HV_SYS_REG_APGAKEYHI_EL1: hv_sys_reg_t = 0xc119;
 
 #[link(name = "Hypervisor", kind = "framework")]
 unsafe extern "C" {

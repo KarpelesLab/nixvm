@@ -198,6 +198,31 @@ pub struct VdsoCal {
     pub base_wall_ns: u64,
 }
 
+/// The five arm64 pointer-authentication keys (`APIAKey`, `APIBKey`,
+/// `APDAKey`, `APDBKey`, `APGAKey`, each `Hi << 64 | Lo`) a task's EL0 code
+/// signs and authenticates with (see [`Vcpu::set_pauth`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PauthKeys {
+    pub ia: u128,
+    pub ib: u128,
+    pub da: u128,
+    pub db: u128,
+    pub ga: u128,
+}
+
+/// Which pointer-authentication key a pointer is signed with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PacKey {
+    /// `IA`: code pointers.
+    Ia = 0,
+    /// `IB`: return addresses.
+    Ib = 1,
+    /// `DA`: data pointers.
+    Da = 2,
+    /// `DB`.
+    Db = 3,
+}
+
 /// Something that interrupts a vcpu running on another host thread, so it
 /// returns [`Exit::Interrupted`] promptly (see [`Vcpu::kicker`]). Calling it
 /// when the vcpu isn't running is harmless: at worst its next run returns at
@@ -366,6 +391,17 @@ pub trait Vcpu: Send {
     /// `TPIDRRO_EL0`, as [`Vcpu::set_tls_ro`] left it; 0 elsewhere.
     fn tls_ro(&self) -> u64 {
         0
+    }
+
+    /// Turn arm64 pointer authentication on for the thread's EL0 code with
+    /// `keys` (`SCTLR_EL1.EnIA/EnIB/EnDA/EnDB`, top-byte-ignore for data as
+    /// Darwin has it), or off (`None`: the `PAC*`/`AUT*` instructions leave
+    /// pointers as they are). What a Darwin arm64e task runs with. Whether
+    /// the backend can: only one whose CPU authenticates pointers
+    /// ([`Backend::pauth`]). A [`Vcpu::fork`] keeps the keys; a
+    /// [`Vcpu::reset`] turns it off.
+    fn set_pauth(&mut self, _keys: Option<PauthKeys>) -> bool {
+        false
     }
 
     /// x86-64 `GS.base` (`arch_prctl(ARCH_SET_GS)`; Wine keeps its TEB there).
@@ -653,12 +689,37 @@ pub trait Backend {
     fn guest_cpu(&self) -> CpuFeatures {
         self.cpu_features()
     }
+
+    /// Whether this backend's aarch64 vcpus authenticate pointers
+    /// (FEAT_PAuth, [`Vcpu::set_pauth`]): what arm64e code needs.
+    fn pauth(&self) -> bool {
+        false
+    }
 }
 
 // Always built on macOS/arm64; running it needs a binary codesigned with the
 // hypervisor entitlement, which `select` probes for at runtime.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod hvf;
+
+/// Sign each `(value, modifier)` of `pairs` with `key` of `keys`, as a task's
+/// EL0 `PAC*` instruction would with those keys ([`Vcpu::set_pauth`]): on the
+/// CPU, the only place the algorithm is (Apple's cores have their own). For
+/// pointers the kernel makes for a task, such as the shared cache's.
+///
+/// # Errors
+/// No CPU here authenticates pointers, or the one that does couldn't run.
+pub fn pac_sign(keys: PauthKeys, key: PacKey, pairs: &[(u64, u64)]) -> Result<Vec<u64>, String> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        hvf::pac::sign(keys, key, pairs)
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        let _ = (keys, key, pairs);
+        Err("no CPU here authenticates pointers".into())
+    }
+}
 
 #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
 pub mod kvm;
@@ -691,7 +752,7 @@ fn rsemu_wanted(guest: Arch, aarch32: bool) -> bool {
 
 /// Whether `NIXVM_INTERP` asks for a software CPU (`1`, `nixvm`, `rsemu`)
 /// instead of the hardware probes.
-fn interp_forced() -> bool {
+pub(crate) fn interp_forced() -> bool {
     crate::env::var("NIXVM_INTERP").is_some_and(|v| matches!(v.as_str(), "1" | "nixvm" | "rsemu"))
 }
 

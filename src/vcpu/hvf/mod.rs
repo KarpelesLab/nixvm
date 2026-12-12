@@ -16,6 +16,7 @@
 //! [`HvfBackend::new`] and the caller falls back to the interpreter.
 //! `scripts/hvf-test.sh` signs the test binary and runs the tests below.
 
+pub(crate) mod pac;
 mod sys;
 mod vcpu;
 mod vm;
@@ -53,6 +54,18 @@ impl Backend for HvfBackend {
     fn new_vcpu(&self, entry: u64, stack: u64) -> Result<Box<dyn Vcpu>, VcpuError> {
         vcpu::HvfVcpu::new(entry, stack)
     }
+
+    fn pauth(&self) -> bool {
+        pauth_supported()
+    }
+}
+
+/// Whether the guest CPU authenticates pointers: `ID_AA64ISAR1_EL1.APA` or
+/// `.API` (an architected or an implementation-defined algorithm, the latter
+/// Apple's) is non-zero. Asked of the hardware once.
+pub(crate) fn pauth_supported() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| vcpu::id_aa64isar1().is_ok_and(|isar1| (isar1 >> 4) & 0xff != 0))
 }
 
 #[cfg(test)]
@@ -327,6 +340,54 @@ mod tests {
             crate::vcpu::interp::el0_id_register(0xC000),
             "MIDR_EL1"
         );
+    }
+
+    /// With keys, `PACIA` signs (and `AUTIA` takes the signature off again),
+    /// the pointer signer computes the very same signature, and EL0 reads the
+    /// `TPIDRRO_EL0` the host set; without, `PACIA` leaves the pointer be.
+    #[test]
+    #[ignore = "requires the hypervisor entitlement + codesign; run scripts/hvf-test.sh"]
+    fn pointer_authentication_signs_with_the_keys_given() {
+        let Some(backend) = backend() else { return };
+        assert!(backend.pauth(), "Apple silicon authenticates pointers");
+        let ptr = 0x1_2345_6780u64;
+        let mut code = mov(0, ptr);
+        code.extend(mov(1, 42));
+        code.extend([
+            0xDAC1_0020, // pacia x0, x1
+            0xAA00_03E2, // mov x2, x0
+            0xDAC1_1022, // autia x2, x1
+            0xD53B_D063, // mrs x3, tpidrro_el0
+            SVC,
+        ]);
+        let keys = crate::vcpu::PauthKeys {
+            ia: 0x0123_4567_89ab_cdef_0f1e_2d3c_4b5a_6978,
+            ib: 1,
+            da: 2,
+            db: 3,
+            ga: 4,
+        };
+        let mut mem = guest(&code, Prot::rx());
+        let mut v = backend.new_vcpu(BASE, BASE + 0x8000).unwrap();
+        assert!(v.set_pauth(Some(keys)));
+        assert!(v.set_tls_ro(0xfeed));
+        assert_eq!(v.run(&mut mem).unwrap(), Exit::Syscall);
+        let signed = v.reg(0);
+        assert_ne!(signed, ptr, "signed");
+        assert_eq!(
+            signed & 0x0000_FFFF_FFFF_FFFF,
+            ptr,
+            "the code is in the top bits"
+        );
+        assert_eq!(v.reg(2), ptr, "authenticated");
+        assert_eq!(v.reg(3), 0xfeed, "TPIDRRO_EL0");
+        let by_signer = crate::vcpu::pac_sign(keys, crate::vcpu::PacKey::Ia, &[(ptr, 42)]).unwrap();
+        assert_eq!(by_signer, [signed], "the signer agrees with the task");
+
+        let mut mem = guest(&code, Prot::rx());
+        let mut v = backend.new_vcpu(BASE, BASE + 0x8000).unwrap();
+        assert_eq!(v.run(&mut mem).unwrap(), Exit::Syscall);
+        assert_eq!(v.reg(0), ptr, "no keys: PACIA leaves it");
     }
 
     /// SIMD state set by the host is what the guest computes with, and what

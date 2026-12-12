@@ -12,6 +12,7 @@
 //! the ABI's facts ([`abi`]) and the program loader ([`load`]).
 
 pub mod abi;
+pub mod cache;
 pub mod load;
 pub mod macho;
 
@@ -26,13 +27,22 @@ pub fn trace_enabled() -> bool {
     *ON.get_or_init(|| crate::env::is_set("NIXVM_DARWIN_TRACE"))
 }
 
-/// The CPU backend a Darwin program of `arch` runs on: rsemu's AArch64 core
-/// for arm64 (its vcpus have the `TPIDRRO_EL0` Darwin's thread pointer is
-/// in). Other backends come later (docs/darwin.md).
+/// The CPU backend a Darwin program of `arch` runs on. On a macOS arm64 host
+/// that may create a VM, Hypervisor.framework: the host's own cores, with the
+/// pointer authentication arm64e code needs. Elsewhere (or with
+/// `NIXVM_INTERP` asking for a software CPU) rsemu's AArch64 core, which runs
+/// arm64 programs only. Other backends come later (docs/darwin.md).
 ///
 /// # Errors
 /// What can't run it here, for the user.
 pub fn backend(arch: crate::abi::Arch) -> Result<Box<dyn crate::vcpu::Backend>, String> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if arch == crate::abi::Arch::Aarch64
+        && !crate::vcpu::interp_forced()
+        && let Ok(b) = crate::vcpu::hvf::HvfBackend::new()
+    {
+        return Ok(Box::new(b));
+    }
     match arch {
         #[cfg(feature = "rsemu")]
         crate::abi::Arch::Aarch64 => crate::vcpu::rsemu::RsemuBackend::new(arch)
@@ -40,8 +50,8 @@ pub fn backend(arch: crate::abi::Arch) -> Result<Box<dyn crate::vcpu::Backend>, 
             .map_err(|e| e.to_string()),
         #[cfg(not(feature = "rsemu"))]
         crate::abi::Arch::Aarch64 => Err(
-            "arm64 Darwin programs run on rsemu's CPU core: this nixvm was built without the \
-             `rsemu` feature"
+            "arm64 Darwin programs run on rsemu's CPU core (or HVF on a Mac): this nixvm was \
+             built without the `rsemu` feature"
                 .into(),
         ),
         crate::abi::Arch::X86_64 => {
@@ -50,12 +60,45 @@ pub fn backend(arch: crate::abi::Arch) -> Result<Box<dyn crate::vcpu::Backend>, 
     }
 }
 
+/// The pointer-authentication keys of a new arm64e process, as XNU keys
+/// them: the A keys and the data B key (its "JOP" keys, `jop_pid`) are those
+/// of the shared region, the same in every process that maps it — the
+/// pointers the kernel signs in the shared cache's data are good in all of
+/// them — while the instruction B key (return addresses, `rop_pid`) is the
+/// process's own, fresh at each exec (and kept by a fork). nixvm has one
+/// shared region per host process.
+#[must_use]
+pub fn process_keys() -> crate::vcpu::PauthKeys {
+    let mut k = shared_region_keys();
+    k.ib = random_key();
+    k
+}
+
+/// The shared region's keys: [`process_keys`] without the process's own.
+#[must_use]
+pub fn shared_region_keys() -> crate::vcpu::PauthKeys {
+    static KEYS: std::sync::OnceLock<crate::vcpu::PauthKeys> = std::sync::OnceLock::new();
+    *KEYS.get_or_init(|| crate::vcpu::PauthKeys {
+        ia: random_key(),
+        ib: random_key(),
+        da: random_key(),
+        db: random_key(),
+        ga: random_key(),
+    })
+}
+
+fn random_key() -> u128 {
+    u128::from(crate::entropy::u64()) << 64 | u128::from(crate::entropy::u64())
+}
+
 /// Load the Darwin program `file` (at `path` in `mounts`) as PID 1: its
-/// dynamic linker read from the same root, for a CPU without pointer
-/// authentication.
+/// dynamic linker read from the same root. `pauth` says whether the CPU
+/// authenticates pointers, so an arm64e slice may run. Returns the image and
+/// whether it is arm64e (its vcpu then wants [`process_keys`]).
 ///
 /// # Errors
-/// A message for the user: no arm64 slice, no dynamic linker, a bad image.
+/// A message for the user: no slice this CPU runs, no dynamic linker, a bad
+/// image.
 pub fn load_pid1(
     mounts: &mut crate::fs::MountTable,
     mem: &mut crate::vcpu::GuestMemory,
@@ -63,18 +106,19 @@ pub fn load_pid1(
     path: &str,
     spec: &crate::loader::ProcessSpec,
     ncpus: usize,
-) -> Result<crate::loader::LoadedImage, String> {
+    pauth: bool,
+) -> Result<(crate::loader::LoadedImage, bool), String> {
     let arch = load::arch_of(file).ok_or_else(|| format!("{path}: no Mach-O slice nixvm runs"))?;
-    let accept = load::accepted(arch, false);
+    let accept = load::accepted(arch, pauth);
     let exe = macho::select(file, accept)
         .and_then(|s| macho::MachO::parse(s.data))
         .map_err(|e| {
-            let pauth =
+            let wants_pauth =
                 matches!(e, macho::MachoError::NoSlice(ref have) if have.contains("arm64e"));
-            if pauth {
+            if wants_pauth && !pauth {
                 format!(
                     "{path}: {e} — arm64e code needs pointer authentication (FEAT_PAuth), \
-                     which this CPU backend doesn't have yet"
+                     which this CPU backend doesn't have (HVF on a Mac has it)"
                 )
             } else {
                 format!("{path}: {e}")
@@ -88,6 +132,6 @@ pub fn load_pid1(
     };
     let ncpus = u32::try_from(ncpus).unwrap_or(1);
     load::load(mem, file, dyld.as_deref(), accept, path, spec, ncpus)
-        .map(|l| l.image)
+        .map(|l| (l.image, l.cpu == macho::Cpu::Arm64e))
         .map_err(|e| format!("{path}: {e}"))
 }
