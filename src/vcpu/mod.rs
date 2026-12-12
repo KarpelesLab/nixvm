@@ -342,6 +342,20 @@ pub trait Vcpu: Send {
     /// Thread pointer (arm64 `TPIDR_EL0` / x86-64 `FS.base`), set by TLS syscalls.
     fn set_tls(&mut self, value: u64);
 
+    /// The thread register the guest itself writes at EL0, which the kernel
+    /// has no record of — what a snapshot reads (docs/snapshot.md): arm64
+    /// `TPIDR_EL0` (`msr tpidr_el0`; [`Vcpu::set_tls`] writes it too), or in
+    /// AArch32 state `TPIDRURW` (`mcr p15, 0, rN, c13, c0, 2`). `None` for a
+    /// backend without one (x86-64, whose `FS.base` the kernel keeps).
+    fn tpidr(&self) -> Option<u64> {
+        None
+    }
+
+    /// Write [`Vcpu::tpidr`]'s register. Whether the backend has it.
+    fn set_tpidr(&mut self, _value: u64) -> bool {
+        false
+    }
+
     /// x86-64 `GS.base` (`arch_prctl(ARCH_SET_GS)`; Wine keeps its TEB there).
     /// Whether the backend has it: the others ignore it and answer `false`.
     fn set_gs_base(&mut self, _value: u64) -> bool {
@@ -525,7 +539,8 @@ pub trait Vcpu: Send {
     ///   pairs, and so takes a seventh word, reads `r6` with
     ///   [`Vcpu::reg`]), [`Vcpu::set_syscall_ret`] writes `r0` and steps past
     ///   the `svc` (2 bytes in Thumb state, 4 in ARM state).
-    /// * [`Vcpu::set_tls`] writes `TPIDRURO` (`set_tls`, `__ARM_NR_set_tls`).
+    /// * [`Vcpu::set_tls`] writes `TPIDRURO` (`set_tls`, `__ARM_NR_set_tls`),
+    ///   [`Vcpu::tpidr`] is `TPIDRURW`.
     /// * [`Vcpu::simd_state`] is the VFP state as Linux's `vfp_sigframe`
     ///   payload holds it: `d0`–`d31` (32 × 8 bytes) then `FPSCR` (u32).
     fn set_aarch32(&mut self, on: bool) -> bool {
@@ -556,8 +571,9 @@ pub trait Vcpu: Send {
     /// backend given them carries on the same.
     ///
     /// A system call the kernel trapped but didn't answer (one that blocked)
-    /// is rewound: the pc back on the `syscall` instruction, the number back
-    /// in `rax`, as Linux restarts a call (`-ERESTARTSYS`). Running the vcpu
+    /// is rewound: the pc back on the `syscall` (`svc`) instruction, the
+    /// number back in `rax` (`x8`, AArch32 `r7`), as Linux restarts a call
+    /// (`-ERESTARTSYS`). Running the vcpu
     /// again then issues the call again, which is what it does anyway after
     /// a block. One that was answered but not yet returned from (a hardware
     /// backend's pending `sysretq`) is completed.
@@ -594,11 +610,12 @@ pub trait Backend {
     /// The aarch64 CPU an aarch64 guest on this backend is told it runs on:
     /// the one source of its `AT_HWCAP`/`AT_HWCAP2`, its EL0 ID-register
     /// reads and its `/proc/cpuinfo` features. Defaults to nixvm's
-    /// interpreter's ([`CpuFeatures::INTERP`]); a backend that executes fewer
+    /// interpreter's ([`CpuFeatures::model`]: [`CpuFeatures::INTERP`], or
+    /// the baseline with `NIXVM_CPU=baseline`); a backend that executes fewer
     /// features must narrow it, or a guest picking code paths from it gets
     /// `SIGILL`. Unused for an x86-64 guest.
     fn cpu_features(&self) -> CpuFeatures {
-        CpuFeatures::INTERP
+        CpuFeatures::model()
     }
 
     /// The CPU a guest on this backend can find out it runs on by asking the

@@ -151,6 +151,38 @@ impl CpuFeatures {
         x86: X86Cpuid::INTERP,
     };
 
+    /// What every nixvm aarch64 backend runs: rsemu's Neoverse-N1 part —
+    /// Armv8.0 FP and Advanced SIMD (no half precision), CRC32 and LSE
+    /// atomics; no crypto, dot product, `DIT`, nothing in `ID_AA64ISAR1_EL1`
+    /// or `ID_AA64MMFR2_EL1`. The CPU model `NIXVM_CPU=baseline` gives an
+    /// aarch64 guest on nixvm's interpreter or HVF ([`CpuFeatures::model`]),
+    /// so that a snapshot of it restores on any backend (docs/snapshot.md),
+    /// as [`X86Cpuid::BASELINE`] is for x86-64.
+    pub const BASELINE: Self = Self {
+        midr: Self::INTERP.midr,
+        // `EL0`=`EL1`=1, `FP`=`AdvSIMD`=0 (present, no half precision).
+        id_aa64pfr0: 0x11,
+        // `CRC32`=1, `Atomic`=2.
+        id_aa64isar0: 1 << 16 | 2 << 20,
+        id_aa64isar1: 0,
+        id_aa64mmfr2: 0,
+        x86: X86Cpuid::INTERP,
+    };
+
+    /// The aarch64 CPU nixvm's interpreter and HVF tell a guest about:
+    /// [`CpuFeatures::INTERP`], or [`CpuFeatures::BASELINE`]'s ID registers
+    /// with `NIXVM_CPU=baseline` (for snapshots that restore on every
+    /// backend). The x86 words are [`X86Cpuid::INTERP`] either way (KVM reads
+    /// `NIXVM_CPU` itself).
+    #[must_use]
+    pub fn model() -> Self {
+        if crate::env::var("NIXVM_CPU").as_deref() == Some("baseline") {
+            Self::BASELINE
+        } else {
+            Self::INTERP
+        }
+    }
+
     /// A CPU with the given `MIDR_EL1`, `ID_AA64PFR0_EL1` and
     /// `ID_AA64ISAR0_EL1`, and nothing in `ID_AA64ISAR1_EL1`/
     /// `ID_AA64MMFR2_EL1`.
@@ -371,6 +403,88 @@ pub(crate) fn x86_missing(saw: &X86Cpuid, has: &X86Cpuid) -> Vec<String> {
     out
 }
 
+/// The aarch64 features `saw` has and `has` lacks: each user-visible ID
+/// register field at a higher level in `saw`, by name (`ID_AA64ISAR0_EL1.AES
+/// = 2 (have 0)`). `FP` and `AdvSIMD` are signed (0xf: not implemented); the
+/// exception-level fields of `ID_AA64PFR0_EL1` describe the machine, not
+/// instructions, and don't count, nor does `MIDR_EL1`.
+pub(crate) fn aarch64_missing(saw: &CpuFeatures, has: &CpuFeatures) -> Vec<String> {
+    const PFR0: &[(u32, &str)] = &[(16, "FP"), (20, "AdvSIMD"), (48, "DIT")];
+    const ISAR0: &[(u32, &str)] = &[
+        (4, "AES"),
+        (8, "SHA1"),
+        (12, "SHA2"),
+        (16, "CRC32"),
+        (20, "Atomic"),
+        (28, "RDM"),
+        (32, "SHA3"),
+        (36, "SM3"),
+        (40, "SM4"),
+        (44, "DP"),
+        (48, "FHM"),
+        (52, "TS"),
+        (60, "RNDR"),
+    ];
+    const ISAR1: &[(u32, &str)] = &[
+        (0, "DPB"),
+        (4, "APA"),
+        (8, "API"),
+        (12, "JSCVT"),
+        (16, "FCMA"),
+        (20, "LRCPC"),
+        (24, "GPA"),
+        (28, "GPI"),
+        (32, "FRINTTS"),
+        (36, "SB"),
+        (44, "BF16"),
+        (48, "DGH"),
+        (52, "I8MM"),
+    ];
+    const MMFR2: &[(u32, &str)] = &[(32, "AT")];
+    let regs = [
+        ("ID_AA64PFR0_EL1", saw.id_aa64pfr0, has.id_aa64pfr0, PFR0),
+        (
+            "ID_AA64ISAR0_EL1",
+            saw.id_aa64isar0,
+            has.id_aa64isar0,
+            ISAR0,
+        ),
+        (
+            "ID_AA64ISAR1_EL1",
+            saw.id_aa64isar1,
+            has.id_aa64isar1,
+            ISAR1,
+        ),
+        (
+            "ID_AA64MMFR2_EL1",
+            saw.id_aa64mmfr2,
+            has.id_aa64mmfr2,
+            MMFR2,
+        ),
+    ];
+    let mut out = Vec::new();
+    for (reg, s, h, names) in regs {
+        for shift in (0..64).step_by(4) {
+            let name = names.iter().find(|(b, _)| *b == shift).map(|(_, n)| *n);
+            if reg == "ID_AA64PFR0_EL1" && name.is_none() {
+                continue;
+            }
+            let signed = matches!(name, Some("FP" | "AdvSIMD"));
+            let (a, b) = if signed {
+                (sfield(s, shift), sfield(h, shift))
+            } else {
+                (field(s, shift) as i64, field(h, shift) as i64)
+            };
+            if a > b {
+                let what =
+                    name.map_or_else(|| format!("[{}:{shift}]", shift + 3), |n| format!(".{n}"));
+                out.push(format!("{reg}{what} = {a} (have {b})"));
+            }
+        }
+    }
+    out
+}
+
 const X86_LEAF1_EDX: &[(u32, &str)] = &[
     (0, "fpu"),
     (1, "vme"),
@@ -578,5 +692,39 @@ pub(crate) mod tests {
         // No FP at all: 0xf in `FP` and `AdvSIMD`.
         let none = CpuFeatures::new(0, 0xff_0011, 0);
         assert_eq!(none.hwcaps(), (1 << 11, 0));
+    }
+
+    /// The baseline is in every model, and the interpreter's extras are named.
+    #[test]
+    fn aarch64_missing_compares_fields() {
+        let (base, interp) = (CpuFeatures::BASELINE, CpuFeatures::INTERP);
+        assert_eq!(aarch64_missing(&base, &interp), Vec::<String>::new());
+        assert_eq!(aarch64_missing(&base, &base), Vec::<String>::new());
+        let m = aarch64_missing(&interp, &base);
+        for f in [
+            "ID_AA64PFR0_EL1.FP = 1 (have 0)",
+            "ID_AA64PFR0_EL1.DIT = 1 (have 0)",
+            "ID_AA64ISAR0_EL1.AES = 2 (have 0)",
+            "ID_AA64ISAR1_EL1.BF16 = 1 (have 0)",
+            "ID_AA64MMFR2_EL1.AT = 1 (have 0)",
+        ] {
+            assert!(m.iter().any(|x| x == f), "{f} in {m:?}");
+        }
+        assert!(
+            !m.iter()
+                .any(|x| x.contains("CRC32") || x.contains("Atomic"))
+        );
+        // `FP` is signed: none at all (0xf) is less than the base (0).
+        let no_fp = CpuFeatures::new(0, 0xff_0011, 0);
+        assert_eq!(aarch64_missing(&no_fp, &base), Vec::<String>::new());
+        assert_eq!(
+            aarch64_missing(&base, &no_fp),
+            [
+                "ID_AA64PFR0_EL1.FP = 0 (have -1)",
+                "ID_AA64PFR0_EL1.AdvSIMD = 0 (have -1)",
+                "ID_AA64ISAR0_EL1.CRC32 = 1 (have 0)",
+                "ID_AA64ISAR0_EL1.Atomic = 2 (have 0)",
+            ]
+        );
     }
 }

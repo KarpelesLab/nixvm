@@ -33,6 +33,8 @@ use crate::snapshot::{
 use crate::vcpu::mem::{PAGE_SIZE, SnapshotRun};
 use crate::vcpu::{Backend, GuestMemory, Prot, Quiesced, Vcpu, VcpuError};
 
+mod arm;
+
 /// The user-visible `RFLAGS` bits a snapshot keeps: CF, PF, AF, ZF, SF, TF,
 /// DF, OF, NT, AC, ID.
 const USER_RFLAGS: u64 = 0x24_4dd5;
@@ -356,7 +358,6 @@ fn cpu_id_image(c: &crate::vcpu::CpuFeatures) -> img::CpuIdImage {
 /// The features `saw` names that `has` lacks, by name; empty when `has` has
 /// them all.
 fn missing_cpu_features(arch: Arch, saw: &img::CpuIdImage, has: &img::CpuIdImage) -> Vec<String> {
-    let mut out = Vec::new();
     if arch == Arch::X86_64 {
         let x86 = |c: &img::CpuIdImage| crate::vcpu::features::X86Cpuid {
             leaf1_ecx: c.x86_leaf1_ecx,
@@ -366,29 +367,21 @@ fn missing_cpu_features(arch: Arch, saw: &img::CpuIdImage, has: &img::CpuIdImage
             ext1_ecx: c.x86_ext1_ecx,
             ext1_edx: c.x86_ext1_edx,
         };
-        out = crate::vcpu::features::x86_missing(&x86(saw), &x86(has));
+        crate::vcpu::features::x86_missing(&x86(saw), &x86(has))
     } else {
-        let regs = [
-            ("ID_AA64PFR0_EL1", saw.id_aa64pfr0, has.id_aa64pfr0),
-            ("ID_AA64ISAR0_EL1", saw.id_aa64isar0, has.id_aa64isar0),
-            ("ID_AA64ISAR1_EL1", saw.id_aa64isar1, has.id_aa64isar1),
-            ("ID_AA64MMFR2_EL1", saw.id_aa64mmfr2, has.id_aa64mmfr2),
-        ];
-        // Each 4-bit field is a level: the higher, the more is there.
-        for (name, s, h) in regs {
-            for f in 0..16 {
-                let (a, b) = ((s >> (f * 4)) & 0xf, (h >> (f * 4)) & 0xf);
-                if a > b {
-                    out.push(format!("{name}[{}:{}] = {a} (have {b})", f * 4 + 3, f * 4));
-                }
-            }
-        }
+        let a64 = |c: &img::CpuIdImage| {
+            let mut f = crate::vcpu::CpuFeatures::new(c.midr, c.id_aa64pfr0, c.id_aa64isar0);
+            f.id_aa64isar1 = c.id_aa64isar1;
+            f.id_aa64mmfr2 = c.id_aa64mmfr2;
+            f
+        };
+        crate::vcpu::features::aarch64_missing(&a64(saw), &a64(has))
     }
-    out
 }
 
-/// A vcpu's registers, as a snapshot records them (it has been quiesced).
-fn cpu_image(arch: Arch, v: &dyn Vcpu) -> CpuImage {
+/// A vcpu's registers, as a snapshot records them (it has been quiesced);
+/// `fs_base` is the kernel's record of its thread pointer.
+fn cpu_image(arch: Arch, v: &dyn Vcpu, fs_base: u64) -> CpuImage {
     match arch {
         Arch::X86_64 => {
             let mut xsave = v.simd_state();
@@ -411,20 +404,21 @@ fn cpu_image(arch: Arch, v: &dyn Vcpu) -> CpuImage {
                 ..CpuImage::default()
             }
         }
-        Arch::Aarch64 => CpuImage {
-            arch: "aarch64".into(),
-            x: (0..31).map(|i| v.reg(i)).collect(),
-            sp: v.sp(),
-            pc: v.pc(),
-            pstate: v.rflags(),
-            fpsimd: Bytes(v.simd_state()),
-            ..CpuImage::default()
-        },
+        Arch::Aarch64 => arm::cpu_image(v, fs_base),
     }
 }
 
 /// Put a snapshot's registers into a fresh vcpu.
-fn load_cpu(arch: Arch, v: &mut dyn Vcpu, c: &CpuImage, fs_base: u64) -> Result<(), SnapshotError> {
+fn load_cpu(
+    arch: Arch,
+    v: &mut dyn Vcpu,
+    c: &CpuImage,
+    fs_base: u64,
+    backend: &str,
+) -> Result<(), SnapshotError> {
+    if arch == Arch::Aarch64 {
+        return arm::load_cpu(v, c, fs_base, backend);
+    }
     if c.arch != arch_name(arch) {
         return Err(corrupt(format!(
             "a task's registers are {}'s in an {} machine",
@@ -479,9 +473,7 @@ fn load_cpu(arch: Arch, v: &mut dyn Vcpu, c: &CpuImage, fs_base: u64) -> Result<
             }
             Ok(())
         }
-        Arch::Aarch64 => Err(SnapshotError::Incompatible(
-            "aarch64 guests can't be restored yet".into(),
-        )),
+        Arch::Aarch64 => unreachable!("handled above"),
     }
 }
 
@@ -604,9 +596,6 @@ impl Kernel {
     /// What the machine holds that snapshots don't cover yet, if anything:
     /// checked before anything is written.
     fn snapshot_blocker(&self) -> Option<String> {
-        if self.arch != Arch::X86_64 {
-            return Some("an aarch64 guest (only x86-64 so far)".into());
-        }
         if self.interactive {
             return Some("an interactive terminal".into());
         }
@@ -1004,7 +993,7 @@ impl Kernel {
             let cpu = if zombie {
                 CpuImage::default()
             } else {
-                cpu_image(self.arch, p.vcpu.as_deref().expect("checked"))
+                cpu_image(self.arch, p.vcpu.as_deref().expect("checked"), i.fs_base)
             };
             let futex = match i.futex_wait {
                 Some(futex::FutexKey::Private(_, addr)) => Some((addr, i.futex_bitset)),
@@ -1123,6 +1112,7 @@ impl Kernel {
             mem_bytes = mem.phys_len();
             let runs = mem.snapshot_runs().map_err(unsupported)?;
             let a = &sh.mmap_areas[slot];
+            let (arm32, sigpage) = arm::space_marks(&mem);
             spaces_out[idx as usize] = Some(img::SpaceImage {
                 regions: runs
                     .iter()
@@ -1140,6 +1130,8 @@ impl Kernel {
                     free: a.free.clone(),
                     top: a.top,
                 },
+                arm32,
+                sigpage,
             });
             space_arcs[idx as usize] = Some((Arc::clone(&sh.spaces[slot]), runs));
         }
@@ -1319,9 +1311,21 @@ impl Kernel {
                     .into(),
             ));
         }
+        let c = next()?;
+        if c.kind != kind::MACHINE {
+            return Err(corrupt("no machine state after the manifest"));
+        }
+        let machine: MachineImage = decode_compat(
+            &c.data,
+            "machine state",
+            img::MACHINE_COMPAT,
+            |m: &MachineImage| m.compat,
+        )?;
+        // A 32-bit ARM task needs a backend that runs AArch32 code.
+        let aarch32 = machine.tasks.iter().any(|t| arm::is_aarch32(&t.cpu));
         let backend = match opts.backend {
             Some(b) => b,
-            None => crate::vcpu::select(arch).map_err(|e| {
+            None => crate::vcpu::select_for(arch, aarch32).map_err(|e| {
                 SnapshotError::Incompatible(format!("no backend for its guest: {e}"))
             })?,
         };
@@ -1349,16 +1353,6 @@ impl Kernel {
             ));
         }
 
-        let c = next()?;
-        if c.kind != kind::MACHINE {
-            return Err(corrupt("no machine state after the manifest"));
-        }
-        let machine: MachineImage = decode_compat(
-            &c.data,
-            "machine state",
-            img::MACHINE_COMPAT,
-            |m: &MachineImage| m.compat,
-        )?;
         // Its CPUs and memory: as it had them, or as asked; the most they
         // can be changed to while it runs is what it had room for, or what's
         // asked if more.
@@ -1534,6 +1528,7 @@ impl Kernel {
             if let [start, brk, limit] = s.heap[..] {
                 mem.heap = crate::vcpu::mem::Heap { start, brk, limit };
             }
+            arm::restore_space(&mut mem, s);
             spaces.push(mem);
         }
         while c.kind == kind::PAGES {
@@ -1906,11 +1901,15 @@ impl Kernel {
                 }
             }
             info.life = lives.entry(t.tgid).or_default().clone();
+            let (pc, sp) = match self.arch {
+                Arch::X86_64 => (t.cpu.rip, t.cpu.gpr.get(4).copied().unwrap_or(0)),
+                Arch::Aarch64 => (t.cpu.pc, t.cpu.sp),
+            };
             let mut vcpu = backend
-                .new_vcpu(t.cpu.rip, t.cpu.gpr.get(4).copied().unwrap_or(0))
+                .new_vcpu(pc, sp)
                 .map_err(|e| SnapshotError::Incompatible(format!("a vcpu: {e}")))?;
             if !zombie {
-                load_cpu(self.arch, vcpu.as_mut(), &t.cpu, t.fs_base)?;
+                load_cpu(self.arch, vcpu.as_mut(), &t.cpu, t.fs_base, backend.name())?;
                 if !calibrated {
                     // The vDSO's clock, for this backend.
                     sh.spaces[mm].lock().unwrap().calibrate_vdso(vcpu.as_ref());

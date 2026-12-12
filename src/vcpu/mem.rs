@@ -1847,7 +1847,10 @@ impl GuestMemory {
         if !self.ldt.is_empty() {
             return Err("a local descriptor table (modify_ldt)".into());
         }
-        if self.ia32 || self.arm32 || self.vdso32 != 0 || self.sigpage != 0 {
+        // A 32-bit ARM program's `[vectors]` and `[sigpage]` are pages like
+        // any other here; the snapshot records `arm32` and where the sigpage
+        // is beside the runs.
+        if self.ia32 || self.vdso32 != 0 {
             return Err("a 32-bit program".into());
         }
         let n = self.mapped.len();

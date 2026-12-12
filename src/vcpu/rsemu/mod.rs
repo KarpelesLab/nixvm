@@ -677,6 +677,35 @@ impl Vcpu for RsemuVcpu {
         self.with_sysregs(|r| r.tpidr_el0 = value);
     }
 
+    fn tpidr(&self) -> Option<u64> {
+        on_a32!(self, a => Some(a.tpidrurw()));
+        Some(self.cpu.sysregs().tpidr_el0)
+    }
+
+    fn set_tpidr(&mut self, value: u64) -> bool {
+        on_a32!(self, a => {
+            a.set_tpidrurw(value);
+            true
+        });
+        self.with_sysregs(|r| r.tpidr_el0 = value);
+        true
+    }
+
+    /// A trapped `svc`'s pc is already back on the instruction (see
+    /// `exit_of`, and `A32::exit_of`): forgetting that it was trapped makes
+    /// the next run issue it again, as a blocked one is. Both cores stop
+    /// only between instructions, in user mode (EL0, AArch32 User). The
+    /// AArch32 core's exclusive monitor is cleared, as every return from the
+    /// kernel clears it (a restored task's next store-exclusive fails and
+    /// its loop retries, which Linux allows at any exception return).
+    fn quiesce(&mut self) -> super::Quiesced {
+        self.in_syscall = false;
+        if let Some(a) = &self.a32 {
+            a.left();
+        }
+        super::Quiesced::Ready
+    }
+
     fn set_single_step(&mut self, on: bool) {
         self.single_step = on;
     }
@@ -949,6 +978,32 @@ mod tests {
         assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
         let key = (0xD538_0003u32 >> 5) & 0xFFFF;
         assert_eq!(Some(vcpu.reg(3)), crate::vcpu::interp::el0_id_register(key));
+    }
+
+    /// rsemu's part is the baseline aarch64 CPU model (`NIXVM_CPU=baseline`):
+    /// a snapshot of a guest told of it restores here.
+    #[test]
+    fn the_cores_cpu_is_the_baseline() {
+        assert_eq!(features(), CpuFeatures::BASELINE);
+        assert_eq!(
+            crate::vcpu::features::aarch64_missing(&CpuFeatures::BASELINE, &features()),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A blocked `svc` is rewound by `quiesce` (the pc stays on it, the
+    /// trap is forgotten): running again issues it again, in both states.
+    #[test]
+    fn quiesce_rewinds_a_trapped_svc() {
+        let (mut mem, mut vcpu) = guest(&[0xD280_0548, SVC, SVC]); // mov x8, #42
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        let at = vcpu.pc();
+        assert_eq!(vcpu.quiesce(), crate::vcpu::Quiesced::Ready);
+        assert_eq!((vcpu.pc(), vcpu.syscall_nr()), (at, 42));
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        assert_eq!(vcpu.pc(), at, "the same svc, issued again");
+        vcpu.set_tpidr(0x1234);
+        assert_eq!(vcpu.tpidr(), Some(0x1234));
     }
 
     /// The guest is offered only what the core decodes: `ID_AA64ISAR0_EL1`

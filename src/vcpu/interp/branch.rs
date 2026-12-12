@@ -272,12 +272,12 @@ impl Aarch64Interp {
 /// What an EL0 `MRS` of the CPU identification register `key`
 /// (`op0:op1:CRn:CRm:op2`) reads under Linux, which traps and emulates those
 /// reads (`HWCAP_CPUID`): the CPU this interpreter models
-/// ([`CpuFeatures::INTERP`](crate::vcpu::CpuFeatures::INTERP)), whose
+/// ([`CpuFeatures::model`](crate::vcpu::CpuFeatures::model)), whose
 /// features are the ones the loader advertises for it. `None` outside the ID
 /// space. Shared with the hardware backend, so a guest sees the same CPU on
 /// both.
 pub(crate) fn el0_id_register(key: u32) -> Option<u64> {
-    crate::vcpu::CpuFeatures::INTERP.el0_id_register(key)
+    crate::vcpu::CpuFeatures::model().el0_id_register(key)
 }
 
 // System-register keys: `op0:op1:CRn:CRm:op2` (instruction bits 20:5).

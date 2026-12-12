@@ -507,8 +507,26 @@ impl Vcpu for Aarch64Interp {
         self.tpidr = value;
     }
 
+    fn tpidr(&self) -> Option<u64> {
+        Some(self.tpidr)
+    }
+
+    fn set_tpidr(&mut self, value: u64) -> bool {
+        self.tpidr = value;
+        true
+    }
+
     fn set_single_step(&mut self, on: bool) {
         self.single_step = on;
+    }
+
+    /// A trapped `svc` leaves the pc on it (the result moves it past), so a
+    /// blocked call is already rewound; the interpreter only ever stops
+    /// between instructions, and its exclusive monitor is closed at every
+    /// run's start anyway.
+    fn quiesce(&mut self) -> super::Quiesced {
+        self.excl_monitor = false;
+        super::Quiesced::Ready
     }
 
     fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {

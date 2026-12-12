@@ -663,6 +663,17 @@ impl A32 {
         let _ = self.cpu.set_tpidruro(value as u32);
     }
 
+    /// `TPIDRURW`, the thread register User mode writes itself.
+    pub(super) fn tpidrurw(&self) -> u64 {
+        self.cpu.cp15v7().map_or(0, |cp| u64::from(cp.tpidrurw()))
+    }
+
+    pub(super) fn set_tpidrurw(&self, value: u64) {
+        if let Some(cp) = self.cpu.cp15v7() {
+            cp.set_tpidrurw(value as u32);
+        }
+    }
+
     /// `d0`–`d31` then `FPSCR`: Linux's `vfp_sigframe` payload.
     pub(super) fn vfp_state(&self) -> Vec<u8> {
         let vfp = self.cpu.vfp().unwrap_or_default();

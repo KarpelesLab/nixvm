@@ -968,6 +968,36 @@ impl Vcpu for HvfVcpu {
         self.dirty.sys = true;
     }
 
+    fn tpidr(&self) -> Option<u64> {
+        self.ensure(Stale::SYS);
+        Some(self.regs.borrow().tpidr)
+    }
+
+    fn set_tpidr(&mut self, value: u64) -> bool {
+        self.set_tls(value);
+        true
+    }
+
+    /// A trapped `svc` leaves `pc` on it until its result is written (see
+    /// `user_exception`), so forgetting the trap makes the next run issue
+    /// it again, as a blocked one is; every exit is at an EL0 boundary (a
+    /// stop in the vector page is run on to EL0 first). The registers are
+    /// read back from the `hv_vcpu` that last ran it, which must be this
+    /// thread's (the schedulers [`Vcpu::detach`] a vcpu that goes home).
+    fn quiesce(&mut self) -> crate::vcpu::Quiesced {
+        if self.stale.get() != Stale::NONE {
+            let here = SLOT.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.owner == self.id));
+            if !here {
+                return crate::vcpu::Quiesced::Unsupported(
+                    "an HVF vcpu whose registers are on another thread (no Vcpu::detach)",
+                );
+            }
+            self.ensure(Stale::ALL);
+        }
+        self.in_syscall = false;
+        crate::vcpu::Quiesced::Ready
+    }
+
     fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
         // Just the registers: the child gets an `hv_vcpu` from whichever thread
         // runs it, and its own address space at its first `reconcile`.

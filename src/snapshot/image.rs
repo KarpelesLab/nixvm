@@ -294,7 +294,9 @@ record! {
     /// A task's registers, in architectural terms (never a backend's): any
     /// backend restores them.
     pub struct CpuImage {
-        /// `x86_64` or `aarch64`.
+        /// `x86_64`, `aarch64`, or `arm` for a 32-bit ARM (AArch32) task of an
+        /// aarch64 machine, whose registers are in the aarch64 fields (see
+        /// each).
         1 => arch: String,
         /// x86-64: `rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15`.
         2 => gpr: Vec<u64>,
@@ -307,13 +309,21 @@ record! {
         7 => xsave: Bytes,
         /// x86-64: the GDT TLS descriptors (`set_thread_area`).
         8 => tls_desc: Vec<u64>,
-        /// aarch64: `x0..x30`.
+        /// aarch64: `x0..x30`; arm: `r0..r14`.
         20 => x: Vec<u64>,
+        /// aarch64: `SP_EL0`; arm: `r13` (also `x[13]`).
         21 => sp: u64,
+        /// arm: `r15`, without the Thumb bit (that is `CPSR.T`).
         22 => pc: u64,
+        /// aarch64: `PSTATE`'s user bits (`NZCV`, `DIT`); arm: the `CPSR`
+        /// (`NZCVQ`, `IT`, `GE`, `E`, `T`; mode User).
         23 => pstate: u64,
-        /// aarch64: the `fpsimd_context` payload (FPSR, FPCR, V0-V31).
+        /// aarch64: the `fpsimd_context` payload (FPSR, FPCR, V0-V31); arm:
+        /// the `vfp_sigframe` payload (D0-D31, FPSCR).
         24 => fpsimd: Bytes,
+        /// aarch64: `TPIDR_EL0`; arm: `TPIDRURW`. (`TPIDRRO_EL0` is 0 for an
+        /// aarch64 task, as under Linux; an arm task's `TPIDRURO` is its
+        /// `set_tls` value, [`TaskImage::fs_base`].)
         25 => tpidr: u64,
     }
 }
@@ -327,6 +337,11 @@ record! {
         2 => heap: Vec<u64>,
         /// The anonymous-`mmap` arena.
         3 => arena: ArenaImage,
+        /// A 32-bit ARM program's (an AArch32 task's): its `[vectors]` page
+        /// (the kuser helpers) is in `regions` and its pages as it was.
+        20 => arm32: bool,
+        /// Where its `[sigpage]` is (0: none).
+        21 => sigpage: u64,
     }
 }
 
