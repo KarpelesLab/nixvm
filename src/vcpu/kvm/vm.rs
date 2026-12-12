@@ -410,6 +410,12 @@ impl Vm {
                 (1, _) => (x.leaf1_ecx, x.leaf1_edx) = (e.ecx, e.edx),
                 (7, 0) => (x.leaf7_ebx, x.leaf7_ecx) = (e.ebx, e.ecx),
                 (0x8000_0001, _) => (x.ext1_ecx, x.ext1_edx) = (e.ecx, e.edx),
+                // The components the guest's `XCR0` enables: what the CPU
+                // supports of those nixvm sets.
+                (0xD, 0) => {
+                    x.xcr0 = (u64::from(e.edx) << 32 | u64::from(e.eax)) & super::vcpu::XCR0_AVX;
+                }
+                (0xD, 1) => x.leafd1_eax = e.eax,
                 _ => {}
             }
         }
@@ -418,7 +424,9 @@ impl Vm {
 }
 
 /// Narrow `cpuid`'s feature words to `to`'s (leaf 7's `EDX`, which `to`
-/// doesn't name, to nothing).
+/// doesn't name, to nothing), and leaf `0xD`'s state components and
+/// `XSAVE` variants (`IA32_XSS`'s with `XSAVES`; a component's own
+/// subleaf with it).
 fn mask_cpuid(cpuid: &mut sys::kvm_cpuid2, to: &crate::vcpu::features::X86Cpuid) {
     let n = (cpuid.nent as usize).min(cpuid.entries.len());
     for e in &mut cpuid.entries[..n] {
@@ -436,7 +444,54 @@ fn mask_cpuid(cpuid: &mut sys::kvm_cpuid2, to: &crate::vcpu::features::X86Cpuid)
                 e.ecx &= to.ext1_ecx;
                 e.edx &= to.ext1_edx;
             }
+            (0xD, 0) => {
+                e.eax &= to.xcr0 as u32;
+                e.edx &= (to.xcr0 >> 32) as u32;
+            }
+            (0xD, 1) => {
+                e.eax &= to.leafd1_eax;
+                if to.leafd1_eax & 1 << 3 == 0 {
+                    (e.ecx, e.edx) = (0, 0);
+                }
+            }
+            (0xD, i @ 2..=63) if to.xcr0 >> i & 1 == 0 => {
+                (e.eax, e.ebx, e.ecx, e.edx) = (0, 0, 0, 0);
+            }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vcpu::features::X86Cpuid;
+
+    /// The baseline model hides the `XSAVE` variants and state components
+    /// the interpreter lacks (a host with AVX-512 and `XSAVEC`, say), so
+    /// glibc's loader doesn't save with `XSAVEC` on KVM and SIGILL after a
+    /// restore on the interpreter.
+    #[test]
+    fn the_baseline_model_masks_leaf_0xd() {
+        let mut c = Box::new(sys::kvm_cpuid2::default());
+        let leaf = |function, index, eax, ebx, ecx, edx| sys::kvm_cpuid_entry2 {
+            function,
+            index,
+            eax,
+            ebx,
+            ecx,
+            edx,
+            ..Default::default()
+        };
+        c.entries[0] = leaf(0xD, 0, 0x2e7, 0xa88, 0xa88, 0);
+        c.entries[1] = leaf(0xD, 1, 0xf, 0x988, 0x1900, 0);
+        c.entries[2] = leaf(0xD, 2, 0x100, 0x240, 0, 0);
+        c.entries[3] = leaf(0xD, 5, 0x40, 0x440, 0, 0);
+        c.nent = 4;
+        mask_cpuid(&mut c, &X86Cpuid::BASELINE);
+        assert_eq!(c.entries[0].eax, 0b111);
+        assert_eq!((c.entries[1].eax, c.entries[1].ecx), (0, 0));
+        assert_eq!(c.entries[2].eax, 0x100, "AVX's subleaf stays");
+        assert_eq!(c.entries[3].eax, 0, "AVX-512's goes");
     }
 }

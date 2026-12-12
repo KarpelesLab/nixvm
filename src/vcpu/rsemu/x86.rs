@@ -152,6 +152,10 @@ pub(crate) fn features() -> CpuFeatures {
     x86.leaf7_ecx = 0;
     x86.ext1_ecx = ext1_ecx;
     x86.ext1_edx = ext1_edx;
+    // `XSAVEOPT`, `XSAVEC` and `XGETBV` 1 come with `XSAVE`; x87, SSE and
+    // (with it) AVX state.
+    x86.leafd1_eax = if f.xsave { 0b111 } else { 0 };
+    x86.xcr0 = if f.avx { 0b111 } else { 0b11 };
     CpuFeatures::INTERP.with_x86(x86)
 }
 

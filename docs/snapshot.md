@@ -221,11 +221,16 @@ any snapshot of its architecture.
 A guest picks code paths from what the CPU says it has (glibc's `ifunc`s read
 `CPUID`; arm64 code reads `AT_HWCAP` and the ID registers). The manifest
 records **what the guest could find out** (`Backend::guest_cpu`: for KVM the
-`CPUID` it passes through, not only what nixvm advertises in `AT_HWCAP`).
+`CPUID` it passes through, not only what nixvm advertises in `AT_HWCAP`):
+for x86-64 the feature words of leaves 1, 7 and `0x8000_0001`, and leaf
+`0xD`'s — the `XSAVE` variants of subleaf 1 (`XSAVEOPT`, `XSAVEC`, which
+glibc's loader saves registers with, `XGETBV1`, `XSAVES`) and the `XCR0`
+state components.
 A restore onto a backend lacking any of it is refused (naming the bits) unless
 forced. To make machines migratable everywhere, `NIXVM_CPU=baseline` gives a
 KVM guest the **baseline CPU model** (`X86Cpuid::BASELINE`: what every nixvm
-x86-64 backend runs — x86-64-v3 without RDRAND/RDTSCP), the same idea as
+x86-64 backend runs — x86-64-v3 without RDRAND/RDTSCP, plain `XSAVE`, x87,
+SSE and AVX state), the same idea as
 QEMU's `-cpu` models for migration pools. For aarch64 the manifest holds
 the ID registers the guest reads (`MIDR`, `ID_AA64PFR0/ISAR0/ISAR1/MMFR2`),
 compared field by field (the signed `FP`/`AdvSIMD` as signed; the exception

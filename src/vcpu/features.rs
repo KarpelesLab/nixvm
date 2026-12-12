@@ -60,6 +60,13 @@ pub struct X86Cpuid {
     pub ext1_ecx: u32,
     /// Leaf `0x8000_0001` `EDX`: `SYSCALL`, NX, `RDTSCP`, long mode.
     pub ext1_edx: u32,
+    /// Leaf `0xD` subleaf 1 `EAX`: `XSAVEOPT`, `XSAVEC` (glibc's lazy
+    /// binding saves registers with it when it's there), `XGETBV` with
+    /// `ECX` = 1, `XSAVES`.
+    pub leafd1_eax: u32,
+    /// The `XSAVE` state components the guest's `XCR0` enables (x87, SSE,
+    /// AVX, …), as leaf `0xD` subleaf 0 reports them.
+    pub xcr0: u64,
 }
 
 impl X86Cpuid {
@@ -68,6 +75,8 @@ impl X86Cpuid {
     /// model `NIXVM_CPU=baseline` gives a KVM guest, so that a snapshot of
     /// it restores on any backend (docs/snapshot.md).
     pub const BASELINE: Self = Self {
+        // (No `XSAVEOPT`/`XSAVEC`/`XSAVES`, and x87|SSE|AVX state: the
+        // interpreter's, from `..`.)
         leaf1_ecx: Self::INTERP.leaf1_ecx & !(1 << 30),
         ext1_edx: Self::INTERP.ext1_edx & !(1 << 27),
         ..Self::INTERP
@@ -115,6 +124,10 @@ impl X86Cpuid {
         ext1_ecx: 1 | 1 << 5,
         // SYSCALL, NX, RDTSCP, LM.
         ext1_edx: 1 << 11 | 1 << 20 | 1 << 27 | 1 << 29,
+        // Plain `XSAVE`/`XRSTOR` only.
+        leafd1_eax: 0,
+        // x87, SSE, AVX.
+        xcr0: 0b111,
     };
 }
 
@@ -217,7 +230,8 @@ impl CpuFeatures {
     /// The `flags` line of an x86 `/proc/cpuinfo`: the name of every
     /// feature [`Self::x86`] reports, in Linux's order (`x86_cap_flags`:
     /// leaf 1 `EDX`, `0x8000_0001` `EDX`, Linux's own synthetic flags, leaf
-    /// 1 `ECX`, `0x8000_0001` `ECX`, leaf 7 `EBX`, leaf 7 `ECX`).
+    /// 1 `ECX`, `0x8000_0001` `ECX`, leaf 7 `EBX`, leaf `0xD` subleaf 1
+    /// `EAX`, leaf 7 `ECX`).
     #[must_use]
     pub fn x86_flags(&self) -> String {
         let c = &self.x86;
@@ -246,6 +260,7 @@ impl CpuFeatures {
         word(c.leaf1_ecx, X86_LEAF1_ECX);
         word(c.ext1_ecx, X86_EXT1_ECX);
         word(c.leaf7_ebx, X86_LEAF7_EBX);
+        word(c.leafd1_eax, X86_LEAFD1_EAX);
         word(c.leaf7_ecx, X86_LEAF7_ECX);
         out.join(" ")
     }
@@ -386,12 +401,27 @@ pub(crate) fn x86_missing(saw: &X86Cpuid, has: &X86Cpuid) -> Vec<String> {
         ("7:ECX", saw.leaf7_ecx & !has.leaf7_ecx, X86_LEAF7_ECX),
         ("80000001:ECX", saw.ext1_ecx & !has.ext1_ecx, X86_EXT1_ECX),
         (
+            "D.1:EAX",
+            saw.leafd1_eax & !has.leafd1_eax & 0xf,
+            X86_LEAFD1_EAX,
+        ),
+        (
             "80000001:EDX",
             saw.ext1_edx & !has.ext1_edx & EXT1_EDX,
             X86_EXT1_EDX,
         ),
     ];
     let mut out = Vec::new();
+    // State components first: an `XSAVE` area the restored guest's would
+    // be laid out for.
+    for bit in (0..64).filter(|b| (saw.xcr0 & !has.xcr0) >> b & 1 == 1) {
+        out.push(
+            X86_XCR0
+                .iter()
+                .find(|(b, _)| *b == bit)
+                .map_or_else(|| format!("XCR0 bit {bit}"), |(_, n)| format!("XCR0.{n}")),
+        );
+    }
     for (word, bits, names) in words {
         for bit in (0..32).filter(|b| bits >> b & 1 == 1) {
             out.push(names.iter().find(|(b, _)| *b == bit).map_or_else(
@@ -550,6 +580,26 @@ const X86_LEAF7_EBX: &[(u32, &str)] = &[
     (29, "sha_ni"),
 ];
 const X86_LEAF7_ECX: &[(u32, &str)] = &[(9, "vaes"), (10, "vpclmulqdq"), (22, "rdpid")];
+const X86_LEAFD1_EAX: &[(u32, &str)] = &[
+    (0, "xsaveopt"),
+    (1, "xsavec"),
+    (2, "xgetbv1"),
+    (3, "xsaves"),
+];
+/// `XCR0`'s state components, by the names Linux's `xfeature_names` uses.
+const X86_XCR0: &[(u32, &str)] = &[
+    (0, "x87"),
+    (1, "sse"),
+    (2, "avx"),
+    (3, "bndregs"),
+    (4, "bndcsr"),
+    (5, "opmask"),
+    (6, "zmm_hi256"),
+    (7, "hi16_zmm"),
+    (9, "pkru"),
+    (17, "amx_tilecfg"),
+    (18, "amx_tiledata"),
+];
 
 /// The unsigned 4-bit ID field at `shift`.
 const fn field(reg: u64, shift: u32) -> u64 {
@@ -626,10 +676,38 @@ pub(crate) mod tests {
         assert_eq!((ebx, ecx), (c.leaf7_ebx, c.leaf7_ecx));
         let (_, _, ecx, edx) = cpuid_on(&backend, 0x8000_0001, 0);
         assert_eq!((ecx, edx), (c.ext1_ecx, c.ext1_edx));
+        let (eax, _, _, edx) = cpuid_on(&backend, 0xD, 0);
+        assert_eq!(u64::from(edx) << 32 | u64::from(eax), c.xcr0);
+        assert_eq!(cpuid_on(&backend, 0xD, 1).0, c.leafd1_eax);
         assert_eq!(
             CpuFeatures::INTERP.x86_hwcaps(),
             (u64::from(c.leaf1_edx), 0)
         );
+    }
+
+    /// What a KVM guest may have used that the interpreter lacks includes
+    /// the `XSAVE` variants and state components (leaf `0xD`).
+    #[test]
+    fn missing_x86_features_include_leaf_0xd() {
+        let mut kvm = X86Cpuid::INTERP;
+        kvm.leafd1_eax = 0xf;
+        kvm.xcr0 = 0b1110_0111;
+        let missing = x86_missing(&kvm, &X86Cpuid::INTERP);
+        assert_eq!(
+            missing,
+            [
+                "XCR0.opmask",
+                "XCR0.zmm_hi256",
+                "XCR0.hi16_zmm",
+                "xsaveopt",
+                "xsavec",
+                "xgetbv1",
+                "xsaves"
+            ]
+        );
+        assert!(x86_missing(&X86Cpuid::INTERP, &kvm).is_empty());
+        let flags = CpuFeatures::INTERP.with_x86(kvm).x86_flags();
+        assert!(flags.contains(" xsaveopt xsavec xgetbv1 xsaves"), "{flags}");
     }
 
     #[test]
