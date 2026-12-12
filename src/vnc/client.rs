@@ -123,8 +123,7 @@ enum Msg {
     Encodings(Vec<i32>),
     Update { incremental: bool },
     DesktopSize(u32, u32),
-    CutText(String),
-    ExtClip(u32, Vec<u8>),
+    ExtClip(u32),
     Audio(bool),
     AudioFormat(u8, u8, u32),
 }
@@ -264,18 +263,43 @@ fn serve_client(sh: &Arc<Shared>, mut s: Stream, audio: &Arc<AudioQueue>) -> io:
     let (tx, rx) = mpsc::sync_channel(256);
     let rd = s.try_clone()?;
     let sh2 = Arc::clone(sh);
+    let last_clip = LastClip::default();
+    let last = Arc::clone(&last_clip);
     let reader = std::thread::Builder::new()
         .name("vnc-read".into())
         .spawn(move || {
             let mut input = InputState::default();
-            let _ = read_loop(&sh2, rd, &tx, &mut input);
+            let _ = read_loop(&sh2, rd, &tx, &mut input, &last);
             input.release_all(&sh2);
         })?;
-    let mut w = Writer::new(sh, s.try_clone()?, Arc::clone(audio), (w, h));
+    let mut w = Writer::new(sh, s.try_clone()?, Arc::clone(audio), (w, h), last_clip);
     let r = w.run(&rx);
     s.shutdown();
     let _ = reader.join();
     r
+}
+
+/// The clipboard text last traded with a viewer, either way: what it gave
+/// isn't sent back to it.
+type LastClip = Arc<Mutex<Option<String>>>;
+
+/// Text from the viewer becomes the guest's clipboard right away, from the
+/// reader, so that it's there before any key that comes after it (a paste).
+fn give_clipboard(sh: &Shared, last: &Mutex<Option<String>>, text: String) {
+    if let Some(c) = &sh.console.clipboard {
+        let mut l = last.lock().unwrap();
+        c.set(&text);
+        *l = Some(text);
+    }
+}
+
+/// The text of an extended clipboard Provide's payload.
+fn provided_text(data: &[u8]) -> Option<String> {
+    let plain = encode::unzlib(data, MAX_CLIP + 4)?;
+    let n = u32::from_be_bytes(plain.get(..4)?.try_into().ok()?) as usize;
+    let text = &plain[4..4 + n.min(plain.len() - 4)];
+    let text = String::from_utf8_lossy(text);
+    Some(text.trim_end_matches('\0').replace("\r\n", "\n"))
 }
 
 /// Read the viewer's messages until it goes.
@@ -284,6 +308,7 @@ fn read_loop(
     s: Stream,
     tx: &SyncSender<Msg>,
     input: &mut InputState,
+    last_clip: &Mutex<Option<String>>,
 ) -> io::Result<()> {
     let mut r = BufReader::new(s);
     let send = |m: Msg| tx.send(m).map_err(|_| bad("writer gone"));
@@ -337,11 +362,19 @@ fn read_loop(
                 r.read_exact(&mut data)?;
                 if len >= 0 {
                     let text: String = data.iter().map(|&b| char::from(b)).collect();
-                    send(Msg::CutText(text.replace("\r\n", "\n")))?;
+                    give_clipboard(sh, last_clip, text.replace("\r\n", "\n"));
                 } else if n >= 4 {
                     let flags = u32::from_be_bytes(data[..4].try_into().unwrap());
-                    data.drain(..4);
-                    send(Msg::ExtClip(flags, data))?;
+                    let actions = CLIP_CAPS | CLIP_REQUEST | CLIP_PEEK | CLIP_NOTIFY;
+                    if flags & actions == 0 && flags & CLIP_PROVIDE != 0 {
+                        if flags & CLIP_TEXT != 0
+                            && let Some(text) = provided_text(&data[4..])
+                        {
+                            give_clipboard(sh, last_clip, text);
+                        }
+                    } else {
+                        send(Msg::ExtClip(flags))?;
+                    }
                 }
             }
             150 => {
@@ -579,8 +612,7 @@ struct Writer<'a> {
     /// status, and until when to wait for the size asked for.
     size_reply: Option<SizeReply>,
     clip_gen: u64,
-    /// The text last traded with this viewer, either way.
-    last_clip: Option<String>,
+    last_clip: LastClip,
     audio_on: bool,
     /// The viewer's sound format: sample format, channels, rate.
     audio_fmt: (u8, u8, u32),
@@ -588,7 +620,13 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn new(sh: &'a Shared, s: Stream, audio: Arc<AudioQueue>, size: (u32, u32)) -> Self {
+    fn new(
+        sh: &'a Shared,
+        s: Stream,
+        audio: Arc<AudioQueue>,
+        size: (u32, u32),
+        last_clip: LastClip,
+    ) -> Self {
         let clip_gen = sh.console.clipboard.as_ref().map_or(0, |c| c.generation());
         Self {
             sh,
@@ -610,7 +648,7 @@ impl<'a> Writer<'a> {
             want_update: false,
             size_reply: None,
             clip_gen,
-            last_clip: None,
+            last_clip,
             audio_on: false,
             audio_fmt: (3, 2, 44100),
             out: Vec::new(),
@@ -683,8 +721,7 @@ impl<'a> Writer<'a> {
                         Some((1, 0, Some((w, h, Instant::now() + Duration::from_secs(1)))));
                 }
             }
-            Msg::CutText(text) => self.set_clipboard(text),
-            Msg::ExtClip(flags, data) => self.ext_clip_msg(flags, &data),
+            Msg::ExtClip(flags) => self.ext_clip_msg(flags),
             Msg::Audio(on) => {
                 if self.sh.console.audio_out.is_none() {
                     return;
@@ -752,15 +789,7 @@ impl<'a> Writer<'a> {
         self.out.extend_from_slice(body);
     }
 
-    fn set_clipboard(&mut self, text: String) {
-        if let Some(c) = &self.sh.console.clipboard {
-            c.set(&text);
-            self.clip_gen = c.generation();
-            self.last_clip = Some(text);
-        }
-    }
-
-    fn ext_clip_msg(&mut self, flags: u32, data: &[u8]) {
+    fn ext_clip_msg(&mut self, flags: u32) {
         if flags & CLIP_CAPS != 0 {
             self.client_clip = flags;
         } else if flags & CLIP_REQUEST != 0 {
@@ -776,20 +805,8 @@ impl<'a> Writer<'a> {
                 .is_some_and(|c| c.get().is_some());
             let f = CLIP_NOTIFY | if has { CLIP_TEXT } else { 0 };
             self.server_cut(&f.to_be_bytes(), true);
-        } else if flags & CLIP_NOTIFY != 0 {
-            if flags & CLIP_TEXT != 0 {
-                self.server_cut(&(CLIP_REQUEST | CLIP_TEXT).to_be_bytes(), true);
-            }
-        } else if flags & CLIP_PROVIDE != 0
-            && flags & CLIP_TEXT != 0
-            && let Some(plain) = encode::unzlib(data, MAX_CLIP + 4)
-            && plain.len() >= 4
-        {
-            let n = u32::from_be_bytes(plain[..4].try_into().unwrap()) as usize;
-            let text = &plain[4..4 + n.min(plain.len() - 4)];
-            let text = String::from_utf8_lossy(text);
-            let text = text.trim_end_matches('\0').replace("\r\n", "\n");
-            self.set_clipboard(text);
+        } else if flags & CLIP_NOTIFY != 0 && flags & CLIP_TEXT != 0 {
+            self.server_cut(&(CLIP_REQUEST | CLIP_TEXT).to_be_bytes(), true);
         }
     }
 
@@ -817,21 +834,25 @@ impl<'a> Writer<'a> {
 
     /// Tell the viewer when the guest's clipboard changed.
     fn clipboard(&mut self) {
-        let Some(c) = &self.sh.console.clipboard else {
+        let Some(c) = self.sh.console.clipboard.clone() else {
             return;
         };
-        let g = c.generation();
-        if g == self.clip_gen {
-            return;
-        }
-        self.clip_gen = g;
-        let Some(text) = c.get() else {
-            return;
+        let text = {
+            let mut last = self.last_clip.lock().unwrap();
+            let g = c.generation();
+            if g == self.clip_gen {
+                return;
+            }
+            self.clip_gen = g;
+            let Some(text) = c.get() else {
+                return;
+            };
+            if last.as_ref() == Some(&text) {
+                return; // what this viewer gave, or was last told
+            }
+            *last = Some(text.clone());
+            text
         };
-        if self.last_clip.as_ref() == Some(&text) {
-            return; // what this viewer gave, or was last told
-        }
-        self.last_clip = Some(text.clone());
         if self.ext_clip {
             if self.client_clip & CLIP_NOTIFY != 0 {
                 self.server_cut(&(CLIP_NOTIFY | CLIP_TEXT).to_be_bytes(), true);
