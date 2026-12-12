@@ -97,7 +97,7 @@ int main(void) {
         steps++;
         msleep(5);
     }
-    printf("stepped: %d moved=%d\n", steps, first != last);
+    printf("stepped: %d moved=%d status=%#x\n", steps, first != last, st);
 #endif
     ptrace(PTRACE_CONT, c, 0, 0);
     waitpid(c, &st, 0);

@@ -743,6 +743,12 @@ impl X86Vcpu {
         if let Some(e) = exit
             && let Some(exit) = self.exit_of(e, mem)
         {
+            // A memory fault didn't complete the instruction: the step stays
+            // armed for when it runs again (`Vcpu::set_single_step`), as
+            // after a copy-on-write fault the kernel resolves.
+            if matches!(exit, Exit::MemFault { .. }) {
+                self.single_step = true;
+            }
             return exit;
         }
         Exit::DebugTrap {

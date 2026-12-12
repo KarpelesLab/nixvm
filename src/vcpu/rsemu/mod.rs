@@ -431,6 +431,11 @@ impl RsemuVcpu {
         if let Some(e) = exit
             && let Some(exit) = self.exit_of(e, mem)
         {
+            // A memory fault didn't complete the instruction: the step stays
+            // armed for when it runs again (`Vcpu::set_single_step`).
+            if matches!(exit, Exit::MemFault { .. }) {
+                self.single_step = true;
+            }
             return exit;
         }
         Exit::DebugTrap {
