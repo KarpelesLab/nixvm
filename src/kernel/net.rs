@@ -158,6 +158,59 @@ impl Net {
     /// Something that can change `sock`'s readiness just happened to it: data
     /// arrived, an end closed or shut down, a connection was queued on it.
     /// Stamped with the event clock ([`Sock::last_event`]).
+    /// Send a device event to every `NETLINK_KOBJECT_UEVENT` socket that
+    /// joined a group: to group 1 as the kernel sends it (`header`, then
+    /// the properties), to group 2 as udev rebroadcasts it (libudev's
+    /// `monitor_netlink_header`, then the properties).
+    pub(super) fn uevent_broadcast(
+        &mut self,
+        header: &str,
+        props: &[String],
+        subsystem: &str,
+        devtype: &str,
+    ) {
+        let mut body = Vec::new();
+        for p in props {
+            body.extend_from_slice(p.as_bytes());
+            body.push(0);
+        }
+        let mut kernel = header.as_bytes().to_vec();
+        kernel.push(0);
+        kernel.extend_from_slice(&body);
+        let mut udev = Vec::with_capacity(40 + body.len());
+        udev.extend_from_slice(b"libudev\0");
+        udev.extend_from_slice(&0xfeed_cafe_u32.to_be_bytes());
+        for v in [40u32, 40, body.len() as u32] {
+            udev.extend_from_slice(&v.to_ne_bytes());
+        }
+        udev.extend_from_slice(&murmur2(subsystem.as_bytes()).to_be_bytes());
+        udev.extend_from_slice(&murmur2(devtype.as_bytes()).to_be_bytes());
+        udev.extend_from_slice(&[0u8; 8]);
+        udev.extend_from_slice(&body);
+        let mut any = Vec::new();
+        for (i, s) in self.socks.iter_mut().enumerate() {
+            if let Kind::Netlink(nl) = &mut s.kind
+                && nl.protocol == NETLINK_KOBJECT_UEVENT
+            {
+                if nl.groups & 1 != 0 {
+                    nl.uevents.push_back((1, kernel.clone()));
+                }
+                if nl.groups & 2 != 0 {
+                    nl.uevents.push_back((2, udev.clone()));
+                }
+                while nl.uevents.len() > 256 {
+                    nl.uevents.pop_front();
+                }
+                if nl.groups & 3 != 0 {
+                    any.push(i);
+                }
+            }
+        }
+        for i in any {
+            self.note_event(i);
+        }
+    }
+
     pub(super) fn note_event(&mut self, sock: usize) {
         self.io_events
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1126,6 +1179,14 @@ struct Netlink {
     /// Fully encoded (`nlmsghdr`-framed, `NLMSG_ALIGN`-ed) response messages
     /// awaiting `recv`; each entry is one complete message.
     queue: VecDeque<Vec<u8>>,
+    /// The multicast groups `bind` joined (`nl_groups`): a uevent socket's
+    /// 1 (the kernel's events) and 2 (udev's).
+    groups: u32,
+    /// Device events for a uevent socket, each one datagram, with the group
+    /// it was sent to.
+    uevents: VecDeque<(u32, Vec<u8>)>,
+    /// The group of the uevent last received: the sender's `nl_groups`.
+    last_group: u32,
 }
 
 /// A decoded `sockaddr`: an AF_UNIX path, or an AF_INET/AF_INET6 endpoint.
@@ -2815,10 +2876,16 @@ impl Kernel {
         } else {
             requested
         };
+        let groups = if addrlen >= 12 {
+            mem.read_u32(addr + 8).unwrap_or(0)
+        } else {
+            0
+        };
         let Kind::Netlink(nl) = &mut net.socks[sock].kind else {
             return err(Errno::EINVAL);
         };
         nl.pid = pid;
+        nl.groups = groups;
         0
     }
 
@@ -3026,6 +3093,15 @@ impl Kernel {
                 self.note_unsupported("setsockopt", (level << 32) | optname);
             }
             return err(Errno::ENOPROTOOPT);
+        }
+        // A udev monitor's filter (`SO_ATTACH_FILTER`, `SO_DETACH_FILTER`)
+        // on a uevent socket: the only events are nixvm's own device events,
+        // which libudev checks against its filters again as it receives them.
+        if level == SOL_SOCKET
+            && matches!(optname, 26 | 27)
+            && matches!(&net.socks[sock].kind, Kind::Netlink(nl) if nl.protocol == NETLINK_KOBJECT_UEVENT)
+        {
+            return 0;
         }
         if let Some(errno) = super::sockopt::refused(level, optname) {
             return err(errno);
@@ -3561,7 +3637,14 @@ impl Kernel {
             }
             // Netlink replies are queued synchronously by the request: readable
             // only with one waiting (a uevent socket never is), always writable.
-            Some(Kind::Netlink(nl)) => POLLOUT | if nl.queue.is_empty() { 0 } else { POLLIN },
+            Some(Kind::Netlink(nl)) => {
+                POLLOUT
+                    | if nl.queue.is_empty() && nl.uevents.is_empty() {
+                        0
+                    } else {
+                        POLLIN
+                    }
+            }
             _ => POLLOUT,
         }
     }
@@ -4117,10 +4200,22 @@ impl Kernel {
         // caller's capacity in and the written length out, exactly as recvmsg
         // wants.
         if hdr.name != 0 && hdr.namelen > 0 {
-            let domain = self
-                .sock_of(cx, fd)
-                .map_or(AF_INET, |(s, _)| net.socks[s].domain);
-            write_source(mem, hdr.name, msg + 8, domain, src.as_ref());
+            let sock = self.sock_of(cx, fd).map(|(s, _)| s);
+            let domain = sock.map_or(AF_INET, |s| net.socks[s].domain);
+            match sock.map(|s| &net.socks[s].kind) {
+                // A device event's sender: the group it went to.
+                Some(Kind::Netlink(nl))
+                    if nl.protocol == NETLINK_KOBJECT_UEVENT && nl.last_group != 0 =>
+                {
+                    let mut b = [0u8; 12];
+                    b[0..2].copy_from_slice(&AF_NETLINK.to_le_bytes());
+                    b[8..12].copy_from_slice(&nl.last_group.to_le_bytes());
+                    let cap = mem.read_u32(msg + 8).unwrap_or(0) as usize;
+                    let _ = mem.write(hdr.name, &b[..b.len().min(cap)]);
+                    let _ = mem.write(msg + 8, &12u32.to_le_bytes());
+                }
+                _ => write_source(mem, hdr.name, msg + 8, domain, src.as_ref()),
+            }
         }
         // Emit any SCM_RIGHTS ancillary data into msg_control (offset 40 =
         // msg_controllen), setting msg_flags (offset 48).
@@ -4138,6 +4233,17 @@ impl Kernel {
                     _ => None,
                 };
                 (so.passcred(), so.passpidfd(), sender)
+            }
+            // A device event comes from root (the kernel, or udevd).
+            Some((s, _)) if matches!(&net.socks[s].kind, Kind::Netlink(nl) if nl.protocol == NETLINK_KOBJECT_UEVENT) =>
+            {
+                let root = Ucred {
+                    pid: 0,
+                    uid: 0,
+                    gid: 0,
+                    life: None,
+                };
+                (net.socks[s].passcred(), false, Some(Some(root)))
             }
             _ => (false, false, None),
         };
@@ -4642,6 +4748,15 @@ impl Kernel {
         let Kind::Netlink(nl) = &mut net.socks[sock].kind else {
             unreachable!("checked by caller")
         };
+        // A device event: one datagram per receive.
+        if let Some((group, data)) = nl.uevents.front() {
+            let (group, data) = (*group, data.clone());
+            nl.last_group = group;
+            if flags & MSG_PEEK == 0 {
+                nl.uevents.pop_front();
+            }
+            return Some(data);
+        }
         let limit = if flags & MSG_TRUNC != 0 {
             want.max(TRUNC_PACKET)
         } else {
@@ -5850,6 +5965,29 @@ pub(super) fn is_iface_ioctl(req: u32) -> bool {
             | 0x8933
             | 0x8942
     )
+}
+
+/// `MurmurHash2` (seed 0), as libudev hashes a subsystem or devtype for its
+/// socket filters.
+fn murmur2(key: &[u8]) -> u32 {
+    const M: u32 = 0x5bd1_e995;
+    let mut h = key.len() as u32;
+    let mut chunks = key.chunks_exact(4);
+    for c in &mut chunks {
+        let mut k = u32::from_le_bytes([c[0], c[1], c[2], c[3]]).wrapping_mul(M);
+        k ^= k >> 24;
+        h = h.wrapping_mul(M) ^ k.wrapping_mul(M);
+    }
+    let rest = chunks.remainder();
+    if !rest.is_empty() {
+        for (i, b) in rest.iter().enumerate() {
+            h ^= u32::from(*b) << (8 * i);
+        }
+        h = h.wrapping_mul(M);
+    }
+    h ^= h >> 13;
+    h = h.wrapping_mul(M);
+    h ^ (h >> 15)
 }
 
 /// Write a `struct sockaddr_nl` (`nl_family`, 2 bytes pad, `nl_pid`,
