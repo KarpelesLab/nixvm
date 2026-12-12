@@ -401,6 +401,41 @@ mod tests {
         assert_eq!(child_saw, 2222);
     }
 
+    /// A vcpu that runs on thread A, then on thread B, then on A again
+    /// carries on from what it did on B: A's `hv_vcpu`, which ran nothing in
+    /// between, still holds its registers from before, and must reload them.
+    #[test]
+    #[ignore = "requires the hypervisor entitlement + codesign; run scripts/hvf-test.sh"]
+    fn a_vcpu_back_on_a_thread_it_left_has_the_registers_it_got_elsewhere() {
+        let Some(backend) = backend() else { return };
+        // add x1, x1, #1 ; svc ; b .-8
+        let mut mem = guest(&[0x9100_0421, SVC, 0x17FF_FFFE], Prot::rx());
+        let mut v = backend.new_vcpu(BASE, BASE + 0x8000).unwrap();
+        let step = |v: &mut Box<dyn crate::vcpu::Vcpu>, mem: &mut GuestMemory| {
+            assert_eq!(v.run(mem).unwrap(), Exit::Syscall);
+            v.set_syscall_ret(0);
+            let x1 = v.reg(1);
+            v.detach();
+            x1
+        };
+        assert_eq!(step(&mut v, &mut mem), 1);
+        let (mut v, mut mem) = std::thread::spawn(move || {
+            let mut v = v;
+            let mut mem = mem;
+            let x1 = {
+                assert_eq!(v.run(&mut mem).unwrap(), Exit::Syscall);
+                v.set_syscall_ret(0);
+                v.reg(1)
+            };
+            assert_eq!(x1, 2, "on the other thread");
+            v.detach();
+            (v, mem)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(step(&mut v, &mut mem), 3, "back on the first thread");
+    }
+
     /// Two vcpus of one address space on two host threads run at once.
     #[test]
     #[ignore = "requires the hypervisor entitlement + codesign; run scripts/hvf-test.sh"]

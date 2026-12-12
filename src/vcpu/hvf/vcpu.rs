@@ -212,7 +212,10 @@ struct Slot {
     vcpu: hv_vcpu_t,
     /// Framework-owned exit record, updated by each `hv_vcpu_run`.
     exit: *const hv_vcpu_exit_t,
-    /// The [`HvfVcpu::id`] whose registers are loaded, 0 for none.
+    /// Unique among this process's slots; never 0 ([`HvfVcpu::last_slot`]).
+    uid: u64,
+    /// The [`HvfVcpu::id`] whose registers are loaded, 0 for none — current
+    /// only if that vcpu ran nowhere else since ([`HvfVcpu::holds`]).
     owner: u64,
     /// The `TTBR0_EL1` loaded.
     ttbr0: u64,
@@ -239,6 +242,7 @@ impl Slot {
         let slot = Self {
             vcpu,
             exit,
+            uid: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             owner: 0,
             ttbr0: 0,
             ttbr1: 0,
@@ -428,7 +432,8 @@ fn timebase() -> (u64, u64) {
     })
 }
 
-/// Distinguishes [`HvfVcpu`]s for [`Slot::owner`].
+/// Distinguishes [`HvfVcpu`]s for [`Slot::owner`], and [`Slot`]s for
+/// [`HvfVcpu::last_slot`].
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Bumped whenever the host changes page tables or code under some guest. A
@@ -474,6 +479,11 @@ pub struct HvfVcpu {
     regs: RefCell<Regs>,
     /// What changed since the registers were loaded into a slot.
     dirty: Dirty,
+    /// The [`Slot::uid`] of the slot that last ran it, 0 for none: a slot
+    /// still naming this vcpu its owner holds its registers only if it is
+    /// that one — not if the vcpu has run on another thread since and come
+    /// back.
+    last_slot: u64,
     /// What of `regs` the slot that last ran the vcpu still holds newer
     /// values of. Never set once the vcpu could have moved threads.
     stale: Cell<Stale>,
@@ -526,6 +536,7 @@ impl HvfVcpu {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             regs: RefCell::new(regs),
             dirty: Dirty::ALL,
+            last_slot: 0,
             stale: Cell::new(Stale::NONE),
             in_syscall: false,
             flush: true,
@@ -539,13 +550,16 @@ impl HvfVcpu {
 
     /// Run on this thread's slot until an [`Exit`].
     fn run_slot(&mut self, slot: &mut Slot) -> Result<Exit, VcpuError> {
-        if slot.owner != self.id {
+        if !self.holds(slot) {
             if self.stale.get() != Stale::NONE {
                 return Err(VcpuError::Backend(
                     "an HVF vcpu moved threads without Vcpu::detach".into(),
                 ));
             }
+            // Whatever `slot`'s `hv_vcpu` holds is another vcpu's, or this
+            // one's from before it ran elsewhere: load all of it.
             slot.owner = self.id;
+            self.last_slot = slot.uid;
             self.dirty = Dirty::ALL;
         }
         if slot.ttbr1 != self.ttbr1 {
@@ -559,6 +573,10 @@ impl HvfVcpu {
             slot.set_sys(HV_SYS_REG_TTBR0_EL1, self.ttbr0)?;
             slot.ttbr0 = self.ttbr0;
         }
+        // Stopped at EL1 (in the vector page or the flush stub) by the timer
+        // or a kick, and carrying on from there: the user `PC`/`PSTATE` are
+        // in `ELR_EL1`/`SPSR_EL1`, not in `regs`.
+        let mut at_el1 = false;
         loop {
             // Load what the host changed (all of it for a vcpu new to this
             // slot); after an exit handled here, that's the user `PC`/`CPSR` —
@@ -568,7 +586,11 @@ impl HvfVcpu {
             if slot.flushed != generation {
                 self.flush = true;
             }
-            if self.flush {
+            // A flush asked for (by another thread) while this vcpu is stopped
+            // at EL1 waits for its next entry: going through the flush stub
+            // now would `eret` to the stale `regs.pc` and drop the exception
+            // the vector page was taking (or the flush stub's own `eret`).
+            if self.flush && !at_el1 {
                 slot.flushed = generation;
                 // Enter through the flush stub, which `eret`s to the user context.
                 dirty.pc = false;
@@ -597,6 +619,9 @@ impl HvfVcpu {
             let ex = unsafe { *slot.exit };
             match ex.reason {
                 sys::HV_EXIT_REASON_EXCEPTION => {
+                    // Out of the vector page (its `hvc`) or at EL0: the user
+                    // `PC`/`PSTATE` are read back, and an entry writes them.
+                    at_el1 = false;
                     if let Some(exit) = self.exception(slot, ex.exception)? {
                         return Ok(exit);
                     }
@@ -606,6 +631,7 @@ impl HvfVcpu {
                     // or in the flush stub): carry on — it's a few instructions
                     // from EL0 or the host.
                     if slot.get(HV_REG_CPSR) & 0xF != 0 {
+                        at_el1 = true;
                         continue;
                     }
                     self.kicked.store(false, Ordering::SeqCst);
@@ -780,6 +806,12 @@ impl HvfVcpu {
         }
     }
 
+    /// Whether `slot`'s `hv_vcpu` holds this vcpu's registers as it left
+    /// them: it ran there last, and nowhere since.
+    fn holds(&self, slot: &Slot) -> bool {
+        slot.owner == self.id && slot.uid == self.last_slot
+    }
+
     /// Read the stale parts of `want` from `slot` (this vcpu's, on this thread).
     fn fetch_from(&self, slot: &Slot, want: Stale) {
         let missing = self.stale.get().and(want);
@@ -803,7 +835,7 @@ impl HvfVcpu {
             let cell = cell.borrow();
             let slot = cell
                 .as_ref()
-                .filter(|s| s.owner == self.id)
+                .filter(|s| self.holds(s))
                 .expect("HVF registers read off the thread that ran the vcpu (no Vcpu::detach)");
             self.fetch_from(slot, want);
         });
@@ -986,7 +1018,7 @@ impl Vcpu for HvfVcpu {
     /// thread's (the schedulers [`Vcpu::detach`] a vcpu that goes home).
     fn quiesce(&mut self) -> crate::vcpu::Quiesced {
         if self.stale.get() != Stale::NONE {
-            let here = SLOT.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.owner == self.id));
+            let here = SLOT.with(|cell| cell.borrow().as_ref().is_some_and(|s| self.holds(s)));
             if !here {
                 return crate::vcpu::Quiesced::Unsupported(
                     "an HVF vcpu whose registers are on another thread (no Vcpu::detach)",
