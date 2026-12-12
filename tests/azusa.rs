@@ -36,7 +36,7 @@ fn open(test: &str) -> Option<Azusa> {
 fn open_for(test: &str, arch: nixvm::Arch) -> Option<Azusa> {
     open_opts(
         test,
-        azusa::OpenOptions {
+        &azusa::OpenOptions {
             arch,
             ..azusa::OpenOptions::default()
         },
@@ -44,14 +44,14 @@ fn open_for(test: &str, arch: nixvm::Arch) -> Option<Azusa> {
 }
 
 /// [`open`] with `opts`.
-fn open_opts(test: &str, opts: azusa::OpenOptions) -> Option<Azusa> {
+fn open_opts(test: &str, opts: &azusa::OpenOptions) -> Option<Azusa> {
     let arch = opts.arch;
     if std::env::var_os("NIXVM_AZUSA_TESTS").is_some_and(|v| v == "0") {
         eprintln!("{test}: NIXVM_AZUSA_TESTS=0; skipping");
         return None;
     }
     azusa::apkg::set_quiet(true);
-    match azusa::open_with(&cache_dir(), &opts) {
+    match azusa::open_with(&cache_dir(), opts) {
         Ok(az) => Some(az),
         Err(e) if unreachable(&e) && !cached(arch) => {
             eprintln!(
@@ -572,7 +572,7 @@ fn check_apkg_queries(out: &str, probe: Probe, platform: &str, other: Option<&st
 fn apkg_queries_answer_in_the_guest() {
     let Some(az) = open_opts(
         "apkg_queries_answer_in_the_guest",
-        azusa::OpenOptions {
+        &azusa::OpenOptions {
             host_pkg: azusa::host::HostPkg::Off,
             ..azusa::OpenOptions::default()
         },
@@ -590,7 +590,7 @@ fn apkg_queries_answer_in_the_guest() {
 fn an_i386_programs_apkg_queries_are_answered() {
     let Some(az) = open_opts(
         "an_i386_programs_apkg_queries_are_answered",
-        azusa::OpenOptions {
+        &azusa::OpenOptions {
             host_pkg: azusa::host::HostPkg::Off,
             ..azusa::OpenOptions::default()
         },
@@ -633,7 +633,7 @@ fn apkg_queries_answer_through_the_hosts_pkg_main() {
     }
     let Some(az) = open_opts(
         test,
-        azusa::OpenOptions {
+        &azusa::OpenOptions {
             host_pkg: azusa::host::HostPkg::On,
             ..azusa::OpenOptions::default()
         },
