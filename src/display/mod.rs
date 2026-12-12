@@ -24,7 +24,7 @@
 //! (a clipboard between guest clients), `zxdg_decoration_manager_v1`,
 //! `wp_viewporter`, and — when the VM has a GPU — `zwp_linux_dmabuf_v1`
 //! (v4), so GL clients show what they render on the virtual GPU (see
-//! `dmabuf`). The window policy is a kiosk's: toplevels fill the
+//! `dmabuf`), and to Xwayland alone `xwayland_shell_v1`. The window policy is a kiosk's: toplevels fill the
 //! display, the newest on top with the keyboard; a dialog (a toplevel with
 //! a parent) is centered at its own size.
 //!

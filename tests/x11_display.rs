@@ -2,9 +2,10 @@
 //! Xwayland, rootless, with nixvm as its window manager (`--x11`). A raw-wire
 //! X client (`tests/guest/x11_client.c`, no Xlib) maps a window, which a VNC
 //! viewer (`tests/rfb`) sees filling the screen; keys typed in the viewer
-//! reach it; the dialog it opens shows centered at its own size; text it
-//! copies (large: INCR) reaches the viewer as cut text, and the viewer's
-//! (large too) reaches it when it pastes. Then real X apps from the root:
+//! reach it; the dialog it opens shows centered at its own size, an
+//! override-redirect window where X put it; text it copies (large: INCR)
+//! reaches the viewer as cut text, and the viewer's (large too) reaches it
+//! when it pastes. Then real X apps from the root:
 //! xterm, which reads a line typed in the viewer, and xeyes on screen.
 //!
 //! Needs a guest root with Xwayland, named by `NIXVM_X11_ROOT` (an Alpine
@@ -178,6 +179,18 @@ fn an_x_client(ncpus: usize) {
             && at(dx + 120, dy + 79) == COLOR
             && at(dx, dy + 80) == COLOR
             && at(5, 5) == COLOR
+    });
+
+    // O maps an override-redirect window: where X put it, above the rest.
+    press(&mut c, u32::from(b'o'));
+    until_shown(&mut c, &run, "the override-redirect window", |fb| {
+        let at = |x: usize, y: usize| fb[y * W + x];
+        at(10, 20) == DIALOG
+            && at(59, 59) == DIALOG
+            && at(9, 20) == COLOR
+            && at(60, 59) == COLOR
+            && at(10, 60) == COLOR
+            && at(dx, dy) == DIALOG
     });
 
     // X to the viewer: C makes the client own the CLIPBOARD (INCR).

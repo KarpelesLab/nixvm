@@ -7,13 +7,15 @@
 //   x11_client RRGGBB DIALOG_RRGGBB COPY PASTE_LEN PASTE_SEED
 //
 // On the D key it maps a 120x80 dialog (transient for the window, of type
-// _NET_WM_WINDOW_TYPE_DIALOG) in DIALOG_RRGGBB; on the C key it takes the
+// _NET_WM_WINDOW_TYPE_DIALOG) in DIALOG_RRGGBB; on the O key a 50x40
+// override-redirect window (a menu, say) at 10,20 in that color too; on
+// the C key it takes the
 // CLIPBOARD, offering COPY (the text "big:N" stands for N bytes of
 // pattern, sent INCR when large); on the V key it pastes the CLIPBOARD
 // and passes if it reads PASTE_LEN bytes of the pattern starting at
 // PASTE_SEED (see `pattern`), however it comes (whole or INCR).
 //
-// Prints MAPPED, KEY <keycode>, DIALOG, OWNER, SENT <n>, then PASS (exit 0)
+// Prints MAPPED, KEY <keycode>, DIALOG, POPUP, OWNER, SENT <n>, then PASS (exit 0)
 // or FAIL <why> (exit 1).
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -161,18 +163,20 @@ static void change_property(uint32_t win, uint32_t prop, uint32_t type, uint8_t 
     end();
 }
 
-static uint32_t window(uint32_t color, int w, int h) {
+static uint32_t window(uint32_t color, int x, int y, int w, int h, int override) {
     uint32_t win = new_id();
     begin(1, 0);
     w32(win);
     w32(root);
-    w16(0); w16(0);
+    w16((uint16_t)x); w16((uint16_t)y);
     w16((uint16_t)w); w16((uint16_t)h);
     w16(0);
     w16(1);       // InputOutput
     w32(0);       // CopyFromParent visual
-    w32(2 | 0x800); // background pixel, event mask
+    w32(2 | (override ? 0x200 : 0) | 0x800); // background pixel, override-redirect, event mask
     w32(color);
+    if (override)
+        w32(1);
     w32(1 | 0x400000); // KeyPress, PropertyChange
     end();
     return win;
@@ -319,7 +323,7 @@ int main(int argc, char **argv) {
     WM_STATE = intern("WM_STATE");
     uint32_t type = intern("_NET_WM_WINDOW_TYPE"), dialog_type = intern("_NET_WM_WINDOW_TYPE_DIALOG");
 
-    main_win = window(color, 200, 150);
+    main_win = window(color, 0, 0, 200, 150, 0);
     change_property(main_win, 39, 31, 8, "x11_client", 10); // WM_NAME
     map(main_win);
     printf("MAPPED\n");
@@ -334,12 +338,15 @@ int main(int argc, char **argv) {
             printf("KEY %d\n", key);
             fflush(stdout);
             if (key == 40) { // d
-                uint32_t d = window(dialog_color, 120, 80);
+                uint32_t d = window(dialog_color, 0, 0, 120, 80, 0);
                 change_property(d, 68, 33, 32, &main_win, 1); // WM_TRANSIENT_FOR
                 change_property(d, type, 4, 32, &dialog_type, 1);
                 change_property(d, 39, 31, 8, "dialog", 6);
                 map(d);
                 printf("DIALOG\n");
+            } else if (key == 32) { // o
+                map(window(dialog_color, 10, 20, 50, 40, 1));
+                printf("POPUP\n");
             } else if (key == 54) { // c
                 begin(22, 0);
                 w32(main_win);

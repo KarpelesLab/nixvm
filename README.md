@@ -87,7 +87,7 @@ See [ROADMAP.md](ROADMAP.md) for the phased plan and what's next.
 | **Networking** | in-VM AF_UNIX + AF_INET/AF_INET6 loopback (TCP stream + UDP datagram), plus **host-passthrough egress** (opt-in `NIXVM_NET=host`, native only): guest TCP/UDP to routable addresses is bridged to real host sockets, so **`apk update && apk add` work over the real internet on x86-64**. DNS via a host UDP socket + injected `/etc/resolv.conf`. `--allow-host NAME` narrows it to host names (DNS, TLS SNI, HTTP `Host`; see below). A browser (WebSocket/pktkit) transport and a `smoltcp` NAT stack are the follow-ups. |
 | **I/O multiplexing** | `poll`/`ppoll`/`select`/`pselect6`, `epoll_create1`/`ctl`/`wait`/`pwait2`, `eventfd2`, `timerfd_*` |
 | **Docker/OCI images** | pull from any registry (Docker Hub, GHCR, Quay, GCR, a mirror; anonymous or with credentials) or load a `docker save` / OCI layout archive, flatten the layers (whiteouts, opaque dirs) and run the entrypoint as `docker run` would — no daemon. CLI, library and wasm ([details](#run-docker-images)) |
-| **GUI apps** | a built-in Wayland compositor (`--display WxH`): foot, GTK 3, weston clients and Chromium run with no compositor in the guest ([details](#gui-apps-the-built-in-wayland-display)) |
+| **GUI apps** | a built-in Wayland compositor (`--display WxH`): foot, GTK 3, weston clients and Chromium run with no compositor in the guest, and X11 apps through the root's Xwayland (`--x11`) ([details](#gui-apps-the-built-in-wayland-display)) |
 | **Browser demo (wasm)** | working — [**live demo**](https://karpeleslab.github.io/nixvm/): `wasm32-unknown-unknown` + interpreter, built and deployed to GitHub Pages by CI on every push to `main` ([details](#try-it-in-your-browser)) |
 
 The syscall dispatch table in `src/kernel/mod.rs` is broad: process/thread
@@ -700,6 +700,34 @@ GPU-to-GPU and the frame is read back only when it is taken (and only what
 changed) — es2gears at 1024×768 runs at ~2500 frames/s instead of ~580
 when every commit was read back (`NIXVM_DISPLAY_GL=0` keeps the CPU
 compositor). See the GPU section of ROADMAP.md.
+
+### X11 apps
+
+`--x11` runs X11 apps on the same display, through the root's own Xwayland
+(Alpine: `apk add xwayland`), rootless, with nixvm as its window manager —
+the way wlroots and weston host Xwayland:
+
+```sh
+target/release/nixvm run --root ./alpine-with-xwayland --display 1024x768 \
+    --vnc --x11 -- xterm
+```
+
+nixvm makes the X socket (`/tmp/.X11-unix/X0`) and sets `DISPLAY=:0`, then
+runs the command under `/bin/sh`, which starts Xwayland in the background
+first (`ps` shows it); it lives as long as the guest. Each X window is a
+surface of its own on the compositor, under the same policy as Wayland
+windows: a toplevel fills the display, newest on top with the keyboard
+(X input focus follows); a dialog — a transient window, a dialog type, or a
+fixed size — is centered at its size; menus, tooltips and override-redirect
+windows stay where X puts them, above the rest. The X `CLIPBOARD` and the
+compositor's selection are one (large texts go INCR), so copy and paste
+work between X apps, Wayland apps and a VNC viewer. With a GPU
+(`--features gpu`, `NIXVM_GPU=egl`) Xwayland renders with glamor on it and
+GLX apps (glxgears) use virgl. xeyes, xterm, xclock and glxgears run; a
+root for them: `apk add xwayland xterm xeyes font-misc-misc mesa-dri-gallium
+mesa-demos` (run `mkfontdir` on the font directories if the packages'
+scripts didn't). `NIXVM_X11_LOG=1` shows Xwayland's own messages,
+`NIXVM_XWM_DEBUG=1` the window manager's.
 
 As a library, `Sandbox::builder().display(w, h)` and `Sandbox::display()`
 give a [`display::Display`](src/display/mod.rs) handle: `frame()` hands over
