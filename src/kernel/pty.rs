@@ -37,6 +37,7 @@ const ECHOE: u32 = 0o000020; // visual erase (BS SP BS)
 const ECHOK: u32 = 0o000040; // line-kill echoes a newline
 const ECHOCTL: u32 = 0o001000; // echo control chars as ^X
 const ECHOKE: u32 = 0o004000; // line-kill erases the line visually
+const TOSTOP: u32 = 0o000400; // background writes stop (SIGTTOU)
 // c_cc indices.
 const VINTR: usize = 0;
 const VQUIT: usize = 1;
@@ -112,9 +113,12 @@ pub(super) struct Pty {
     master_nonblock: bool,
     slave_nonblock: bool,
     /// Foreground process group (`tcsetpgrp`/`TIOCSPGRP`), the target of
-    /// `ISIG`-generated signals. Defaults to the pgid of the process that opens
-    /// the slave; `0` = none set (no signals delivered).
+    /// `ISIG`-generated signals: the controlling session's leader's group
+    /// when it acquires the terminal; `0` = none (no signals delivered).
     fg_pgrp: i32,
+    /// The session this is the controlling terminal of (see
+    /// [`super::ctty`]); `0` = none.
+    session: i32,
 }
 
 impl Pty {
@@ -132,6 +136,7 @@ impl Pty {
             master_nonblock: false,
             slave_nonblock: false,
             fg_pgrp: 0,
+            session: 0,
         }
     }
 
@@ -359,16 +364,36 @@ impl Ptys {
             .get(n)
             .is_some_and(|p| p.master_open && !p.locked)
     }
-    /// Open a slave, defaulting the foreground process group to the opener's
-    /// `pgid` if none has been set — so a shell that opens its controlling
-    /// terminal receives `^C` etc. even before it calls `tcsetpgrp`.
-    pub(super) fn open_slave(&mut self, n: usize, opener_pgid: i32) {
+    /// Open a slave (another fd refers to it). Whether the opener takes it
+    /// as its controlling terminal is [`super::Kernel::tty_open_acquire`]'s.
+    pub(super) fn open_slave(&mut self, n: usize) {
         if let Some(p) = self.table.get_mut(n) {
             p.slave_refs += 1;
-            if p.fg_pgrp == 0 {
-                p.fg_pgrp = opener_pgid;
-            }
         }
+    }
+
+    /// The pty that is session `sid`'s controlling terminal.
+    pub(super) fn ctty_of(&self, sid: i32) -> Option<usize> {
+        if sid == 0 {
+            return None;
+        }
+        self.table.iter().position(|p| p.session == sid)
+    }
+    /// The session pty `n` controls (`0`: none).
+    pub(super) fn session(&self, n: usize) -> i32 {
+        self.table.get(n).map_or(0, |p| p.session)
+    }
+    /// Make pty `n` session `sid`'s controlling terminal with `pgrp` in the
+    /// foreground (`0, 0`: nobody's).
+    pub(super) fn set_ctty(&mut self, n: usize, sid: i32, pgrp: i32) {
+        if let Some(p) = self.table.get_mut(n) {
+            p.session = sid;
+            p.fg_pgrp = pgrp;
+        }
+    }
+    /// Whether background writes stop (`TOSTOP`).
+    pub(super) fn tostop(&self, n: usize) -> bool {
+        self.table.get(n).is_some_and(|p| p.lflag() & TOSTOP != 0)
     }
 
     /// `TIOCGPGRP`/`TIOCSPGRP` (`tcgetpgrp`/`tcsetpgrp`): the foreground pgroup.
@@ -386,6 +411,9 @@ impl Ptys {
             p.master_refs = p.master_refs.saturating_sub(1);
             if p.master_refs == 0 {
                 p.master_open = false;
+                // Hung up: no longer anyone's terminal.
+                p.session = 0;
+                p.fg_pgrp = 0;
             }
         }
     }
@@ -610,6 +638,7 @@ impl Ptys {
                     master_nonblock: p.master_nonblock,
                     slave_nonblock: p.slave_nonblock,
                     fg_pgrp: p.fg_pgrp,
+                    session: p.session,
                 })
                 .collect(),
             console: self
@@ -641,6 +670,7 @@ impl Ptys {
             pty.master_nonblock = p.master_nonblock;
             pty.slave_nonblock = p.slave_nonblock;
             pty.fg_pgrp = p.fg_pgrp;
+            pty.session = p.session;
             self.table.push(pty);
         }
         if let Some((t, w)) = &im.console {
@@ -678,7 +708,7 @@ mod tests {
     fn canonical_line_discipline_echoes_and_buffers() {
         let mut t = Ptys::default();
         let n = t.alloc();
-        t.open_slave(n, 0); // pretend the slave is open
+        t.open_slave(n); // pretend the slave is open
         // Master writes "hi" then Enter: nothing readable by the slave until \n,
         // and each char is echoed back to the master (ECHO on by default).
         t.master_write(n, b"hi");
@@ -693,7 +723,7 @@ mod tests {
     fn raw_mode_passes_bytes_through_without_echo() {
         let mut t = Ptys::default();
         let n = t.alloc();
-        t.open_slave(n, 0);
+        t.open_slave(n);
         // Clear ICANON and ECHO (raw-ish).
         let mut tm = t.get_termios(n).unwrap();
         let lflag = u32::from_le_bytes(tm[12..16].try_into().unwrap()) & !(ICANON | ECHO);
@@ -712,7 +742,7 @@ mod tests {
     fn erase_removes_the_last_char() {
         let mut t = Ptys::default();
         let n = t.alloc();
-        t.open_slave(n, 0);
+        t.open_slave(n);
         t.master_write(n, b"ax\x7fb\n"); // 'a','x', DEL erases 'x', 'b', Enter
         assert_eq!(t.slave_read(n, 64).unwrap(), b"ab\n");
     }
@@ -721,7 +751,8 @@ mod tests {
     fn isig_control_chars_generate_signals_and_flush_the_line() {
         let mut t = Ptys::default();
         let n = t.alloc();
-        t.open_slave(n, 42); // fg_pgrp defaults to the opener's pgid
+        t.open_slave(n);
+        t.set_ctty(n, 7, 42); // a session took it, its group 42 in the foreground
         assert_eq!(t.fg_pgrp(n), 42);
         // Type a partial line, then ^C: SIGINT is generated, the pending line is
         // discarded (so the slave never sees "ab"), and ^C is echoed as "^C".
@@ -744,7 +775,7 @@ mod tests {
     fn isig_off_passes_control_chars_through() {
         let mut t = Ptys::default();
         let n = t.alloc();
-        t.open_slave(n, 1);
+        t.open_slave(n);
         // Clear ISIG: ^C is now ordinary input, no signal.
         let mut tm = t.get_termios(n).unwrap();
         let lflag = u32::from_le_bytes(tm[12..16].try_into().unwrap()) & !ISIG;
@@ -759,7 +790,7 @@ mod tests {
     fn vkill_erases_the_whole_pending_line() {
         let mut t = Ptys::default();
         let n = t.alloc();
-        t.open_slave(n, 0);
+        t.open_slave(n);
         // "abc", then ^U (VKILL, 0x15) wipes the line, then "xy", Enter.
         t.master_write(n, b"abc\x15xy\n");
         assert_eq!(t.slave_read(n, 64).unwrap(), b"xy\n");
@@ -769,7 +800,7 @@ mod tests {
     fn echoctl_renders_control_chars_as_caret() {
         let mut t = Ptys::default();
         let n = t.alloc();
-        t.open_slave(n, 0);
+        t.open_slave(n);
         // Default termios has ICANON|ECHO|ECHOCTL. ^A (0x01) echoes as "^A"; the
         // completing \n echoes as \r\n (ONLCR). ^A is not an ISIG char.
         t.master_write(n, b"\x01\n");
@@ -781,7 +812,7 @@ mod tests {
     fn echoctl_off_echoes_control_chars_raw() {
         let mut t = Ptys::default();
         let n = t.alloc();
-        t.open_slave(n, 0);
+        t.open_slave(n);
         let mut tm = t.get_termios(n).unwrap();
         let lflag = u32::from_le_bytes(tm[12..16].try_into().unwrap()) & !ECHOCTL;
         tm[12..16].copy_from_slice(&lflag.to_le_bytes());
@@ -794,7 +825,7 @@ mod tests {
     fn ocrnl_maps_output_cr_to_nl() {
         let mut t = Ptys::default();
         let n = t.alloc();
-        t.open_slave(n, 0);
+        t.open_slave(n);
         // Set OPOST|OCRNL, clear ONLCR.
         let mut tm = t.get_termios(n).unwrap();
         let oflag = (u32::from_le_bytes(tm[4..8].try_into().unwrap()) | OPOST | OCRNL) & !ONLCR;
@@ -808,7 +839,7 @@ mod tests {
     fn inlcr_and_igncr_input_cr_nl_mapping() {
         let mut t = Ptys::default();
         let n = t.alloc();
-        t.open_slave(n, 0);
+        t.open_slave(n);
         // INLCR (NL->CR), clear ICRNL, no echo: '\n' becomes '\r' (does not end
         // the line); a following ICRNL '\r' would end it, but here we terminate
         // with a raw '\r' after re-enabling ICRNL.
@@ -838,7 +869,7 @@ mod tests {
     fn flush_discards_input_and_output_queues() {
         let mut t = Ptys::default();
         let n = t.alloc();
-        t.open_slave(n, 0);
+        t.open_slave(n);
         // Clear ECHO so the input write does not also queue echo into output.
         let mut tm = t.get_termios(n).unwrap();
         let lflag = u32::from_le_bytes(tm[12..16].try_into().unwrap()) & !ECHO;
@@ -876,7 +907,7 @@ mod tests {
     fn master_sees_eof_when_all_slaves_close() {
         let mut t = Ptys::default();
         let n = t.alloc();
-        t.open_slave(n, 0);
+        t.open_slave(n);
         t.close_slave(n);
         assert_eq!(
             t.master_read(n, 64).unwrap(),

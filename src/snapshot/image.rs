@@ -1497,6 +1497,8 @@ record! {
         10 => master_nonblock: bool,
         11 => slave_nonblock: bool,
         12 => fg_pgrp: i32,
+        /// The session it is the controlling terminal of (0: none).
+        13 => session: i32,
     }
 }
 

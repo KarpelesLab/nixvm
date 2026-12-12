@@ -34,6 +34,7 @@ mod caps;
 mod cgroup;
 mod compat;
 mod cputimer;
+mod ctty;
 #[cfg(feature = "darwin")]
 mod darwin;
 mod devices;
@@ -6549,7 +6550,7 @@ impl Kernel {
                 mem.unlock_all();
                 0
             }
-            Sysno::Ioctl => self.sys_ioctl(cx, args[0], args[1], args[2], mem),
+            Sysno::Ioctl => self.sys_ioctl(sh, cx, args[0], args[1], args[2], mem),
             Sysno::Fcntl => self.sys_fcntl(sh, cx, args[0], args[1], args[2], mem),
             Sysno::Flock => self.sys_flock(sh, cx, args[0], args[1]),
             Sysno::Futex => self.sys_futex(sh, cx, args, mem),
@@ -8964,6 +8965,8 @@ impl Kernel {
         for fd in to_close {
             self.bump_pipe(&fd, false);
         }
+        // A session leader's terminal is hung up (`ctty`).
+        self.session_leader_exit(sh, cx);
         // `cx.cur` is this task, taken out of the table for its slice.
         self.exit_task(sh, cx, cause, mem)
     }
@@ -9071,6 +9074,10 @@ impl Kernel {
         // The slave's output waits for the master to read it. A full terminal
         // takes what fits (a short write is normal here) or makes the writer wait.
         let count = if let Some(Fd::PtySlave(n)) = f {
+            // A background group's write with `TOSTOP` (`ctty`).
+            if let Some(r) = self.tty_write_check(cx, n) {
+                return r;
+            }
             let ptys = self.ptys.lock().unwrap();
             let room = ptys.slave_room(n) as u64;
             if room == 0 {
@@ -9102,33 +9109,13 @@ impl Kernel {
             }
         };
         let (sigs, pgrp) = signals;
-        if !sigs.is_empty() && pgrp != 0 {
+        if !sigs.is_empty() && pgrp > 0 {
             let mut sh = self.shared.lock().unwrap();
             for sig in sigs {
-                self.signal_pgrp(&mut sh, cx, pgrp, sig);
+                self.kernel_signal_pgrp(&mut sh, cx, pgrp, u64::from(sig));
             }
         }
         data.len() as i64
-    }
-
-    /// Post signal `sig` to every task in process group `pgrp` (the pty
-    /// foreground-group `^C`/`^\`/`^Z` path) and un-park them so a blocked
-    /// `read`/`wait` re-checks. The signalling task's own `cur` is out of
-    /// `sh.procs` during its slice, so it is handled separately.
-    #[allow(clippy::unused_self)]
-    fn signal_pgrp(&self, sh: &mut Shared, cx: &mut ServiceCtx, pgrp: i32, sig: u32) {
-        if sig == 0 || u64::from(sig) > signal::NSIG {
-            return;
-        }
-        let sig = u64::from(sig);
-        if pgid_of(&cx.cur) == pgrp {
-            cx.cur.raise(sig);
-        }
-        for slot in sh.procs.iter_mut().flatten() {
-            if pgid_of(&slot.info) == pgrp && slot.info.raise(sig) {
-                slot.info.parked = false;
-            }
-        }
     }
 
     /// The `Fd::Eventfd` arm of [`Self::sys_write`]/[`Self::sys_writev`]: add to
@@ -9403,6 +9390,10 @@ impl Kernel {
         // behavior. Without VMIN/VTIME, a VMIN=0 read blocked forever instead of
         // returning after the VTIME timeout (a whole-VM hang for a lone reader).
         if let Some(Fd::PtySlave(n)) = f {
+            // A background group's read (`ctty`).
+            if let Some(r) = self.tty_check_io(cx, n, ctty::SIGTTIN) {
+                return r;
+            }
             let (canon, vmin, vtime_ds) = self.ptys.lock().unwrap().slave_read_params(n);
             if !canon {
                 return self.read_pty_slave_noncanon(cx, n, vmin, vtime_ds, buf, count, mem);
@@ -11020,6 +11011,7 @@ impl Kernel {
     /// strands an event loop, exactly like the `F_SETFL` gap did).
     fn sys_ioctl(
         &self,
+        sh: &mut Shared,
         cx: &mut ServiceCtx,
         fd: u64,
         request: u64,
@@ -11050,17 +11042,47 @@ impl Kernel {
         // Pty ends answer their own termios/winsize/TIOCGPTN/TIOCSPTLCK/FIONREAD/
         // FIONBIO against the in-VM pty, never the host tty.
         if let Fd::PtyMaster(n) | Fd::PtySlave(n) = f {
+            const TCSETS: u32 = 0x5402;
+            const TCSETSW: u32 = 0x5403;
+            const TCSETSF: u32 = 0x5404;
+            const TCXONC: u32 = 0x540A;
+            const TCFLSH: u32 = 0x540B;
             const TIOCSCTTY: u32 = 0x540E;
-            if req == TIOCSCTTY {
-                // `login_tty` (forkpty: every terminal emulator): the pty
-                // becomes the caller's controlling terminal, and its
-                // foreground group the caller's — not that of whoever opened
-                // the slave first (forkpty's parent). Sessions don't track a
-                // controlling terminal here, so only the group is kept.
-                self.ptys.lock().unwrap().set_fg_pgrp(n, pgid_of(&cx.cur));
-                return 0;
-            }
+            const TIOCGPGRP: u32 = 0x540F;
+            const TIOCSPGRP: u32 = 0x5410;
+            const TIOCNOTTY: u32 = 0x5422;
+            const TIOCGSID: u32 = 0x5429;
             let master = matches!(f, Fd::PtyMaster(_));
+            // The controlling terminal and its foreground group (`ctty`).
+            let owner = |r: i64, mem: &mut GuestMemory| {
+                if r < 0 {
+                    r
+                } else if mem.write(arg, &(r as i32).to_le_bytes()).is_ok() {
+                    0
+                } else {
+                    err(Errno::EFAULT)
+                }
+            };
+            match req {
+                TIOCSCTTY => return self.tiocsctty(cx, n, arg),
+                TIOCNOTTY => return self.tiocnotty(sh, cx, n),
+                TIOCGPGRP => return owner(self.tty_get_owner(cx, n, master, false), mem),
+                TIOCGSID => return owner(self.tty_get_owner(cx, n, master, true), mem),
+                TIOCSPGRP => {
+                    return match mem.read_u32(arg) {
+                        Ok(v) => self.tiocspgrp(sh, cx, n, v as i32),
+                        Err(_) => err(Errno::EFAULT),
+                    };
+                }
+                _ => {}
+            }
+            // Changing a terminal's settings is job-controlled (`SIGTTOU`).
+            let plain = termios2_request(req).map_or(req, |(p, _)| p);
+            if matches!(plain, TCSETS | TCSETSW | TCSETSF | TCFLSH | TCXONC)
+                && let Some(r) = self.tty_check_change(sh, cx, n, ctty::SIGTTOU)
+            {
+                return r;
+            }
             if let Some((plain, get)) = termios2_request(req) {
                 let r = self.pty_ioctl(n, master, plain, arg, mem);
                 return if r == 0 && get {
@@ -11342,8 +11364,6 @@ impl Kernel {
         const TIOCSWINSZ: u32 = 0x5414;
         const TIOCGPTN: u32 = 0x8004_5430;
         const TIOCSPTLCK: u32 = 0x4004_5431;
-        const TIOCGPGRP: u32 = 0x540F;
-        const TIOCSPGRP: u32 = 0x5410;
         const FIONREAD: u32 = 0x541B;
         const FIONBIO: u32 = 0x5421;
         const TCSBRK: u32 = 0x5409; // tcdrain (arg!=0) / tcsendbreak
@@ -11392,23 +11412,6 @@ impl Kernel {
                 ptys.set_lock(n, mem.read_u32(arg).is_ok_and(|v| v != 0));
                 0
             }
-            // `tcgetpgrp`/`tcsetpgrp`: the foreground process group, the target
-            // of `ISIG`-generated signals. Both ends share one value.
-            TIOCGPGRP => {
-                let pgrp = ptys.fg_pgrp(n);
-                if mem.write(arg, &pgrp.to_le_bytes()).is_ok() {
-                    0
-                } else {
-                    err(Errno::EFAULT)
-                }
-            }
-            TIOCSPGRP => match mem.read_u32(arg) {
-                Ok(v) => {
-                    ptys.set_fg_pgrp(n, v as i32);
-                    0
-                }
-                Err(_) => err(Errno::EFAULT),
-            },
             FIONREAD => {
                 let bytes = if is_master {
                     ptys.master_avail(n)
@@ -11443,10 +11446,8 @@ impl Kernel {
             }
             // `tcdrain`/`tcsendbreak` (output reaches the master queue instantly,
             // nothing to wait for) and `tcflow` (no software flow control is
-            // modelled): accept every selector as a success no-op. So is
-            // `TIOCNOTTY` (stop being the session's controlling terminal;
-            // `TIOCSCTTY` is answered before this, in `sys_ioctl`).
-            TCSBRK | TCSBRKP | TCXONC | 0x5422 => 0,
+            // modelled): accept every selector as a success no-op.
+            TCSBRK | TCSBRKP | TCXONC => 0,
             // `TIOCOUTQ`: bytes still queued to transmit. Output is flushed to the
             // master immediately, so nothing is ever pending.
             TIOCOUTQ => {
@@ -11616,29 +11617,24 @@ impl Kernel {
         // boot-time placeholder. Refresh procfs's `self/` view before the fd is
         // created so the following read/readdir renders the running process.
 
-        // `/dev/tty` is the caller's controlling terminal: the pty its stdio
-        // is attached to, else the console when there is one (the CLI's host
-        // terminal, the interactive embedder's), else none — ENXIO, as for a
-        // Linux process without a controlling terminal.
+        // `/dev/tty` is the caller's controlling terminal (`ctty`): its
+        // session's pty, or the console (the CLI's host terminal, the
+        // interactive embedder's) for the boot session, else none — ENXIO,
+        // as for a Linux process without a controlling terminal.
         if abs == "/dev/tty" {
             const O_CLOEXEC: u64 = 0o2000000;
-            // (A terminal emulator's child takes its pty after `setsid`,
-            // before moving it onto its stdio: any slave it has open counts,
-            // stdio's first.)
-            let slave = |f: &Fd| match f {
-                Fd::PtySlave(p) => Some(*p),
-                _ => None,
-            };
-            let pty = (0..3)
-                .find_map(|n| cx.cur.fds.get(n).and_then(slave))
-                .or_else(|| cx.cur.fds.iter().find_map(|(_, f)| slave(f)));
-            let fd = if let Some(p) = pty {
-                self.ptys.lock().unwrap().open_slave(p, pgid_of(&cx.cur));
-                cx.cur.fds.alloc(Fd::PtySlave(p))
-            } else if self.interactive || self.host_tty {
-                cx.cur.fds.alloc(Fd::Tty)
-            } else {
-                return err(Errno::ENXIO);
+            let mut ptys = self.ptys.lock().unwrap();
+            let fd = match self.ctty_in(&ptys, &cx.cur) {
+                ctty::Ctty::Pty(p) => {
+                    ptys.open_slave(p);
+                    drop(ptys);
+                    cx.cur.fds.alloc(Fd::PtySlave(p))
+                }
+                ctty::Ctty::Console => {
+                    drop(ptys);
+                    cx.cur.fds.alloc(Fd::Tty)
+                }
+                ctty::Ctty::None => return err(Errno::ENXIO),
             };
             cx.cur.fds.set_cloexec(fd, flags & O_CLOEXEC != 0);
             return i64::from(fd);
@@ -11680,7 +11676,8 @@ impl Kernel {
             if !ptys.slave_openable(n) {
                 return err(Errno::ENXIO);
             }
-            ptys.open_slave(n, pgid_of(&cx.cur));
+            ptys.open_slave(n);
+            self.tty_open_acquire(&mut ptys, &cx.cur, n, flags);
             if flags & O_NONBLOCK != 0 {
                 ptys.set_nonblock(n, false, true);
             }
@@ -11821,7 +11818,9 @@ impl Kernel {
             }
             Fd::Stdin | Fd::Stdout | Fd::Stderr | Fd::Tty => fd.clone(),
             Fd::PtySlave(p) => {
-                self.ptys.lock().unwrap().open_slave(*p, pgid_of(&cx.cur));
+                let mut ptys = self.ptys.lock().unwrap();
+                ptys.open_slave(*p);
+                self.tty_open_acquire(&mut ptys, &cx.cur, *p, flags);
                 fd.clone()
             }
             _ => return err(Errno::ENXIO),
@@ -18620,10 +18619,21 @@ mod tests {
         mem.write(t + 12, &0u32.to_le_bytes()).unwrap();
         assert_eq!(call(&k, &mut cx, &mut mem, &mut v, Sysno::Ioctl, tcgets), 0);
         assert_eq!(mem.read_u32(t + 12).unwrap(), lflag & !0o10);
-        // Stdio on a pty: /dev/tty is that pty's slave.
-        cx.cur.fds.insert(0, Fd::PtySlave(0));
+        // A session whose terminal is a pty: /dev/tty is that pty's slave
+        // (a pty on stdio alone doesn't make it one).
+        let n = k.ptys.lock().unwrap().alloc();
+        cx.cur.fds.insert(0, Fd::PtySlave(n));
+        cx.cur.sid = 7;
+        cx.cur.pid = 7;
+        cx.cur.tgid = 7;
+        assert_eq!(
+            call(&k, &mut cx, &mut mem, &mut v, Sysno::Openat, open),
+            err(Errno::ENXIO),
+            "a new session has no terminal"
+        );
+        k.ptys.lock().unwrap().set_ctty(n, 7, 7);
         let fd = call(&k, &mut cx, &mut mem, &mut v, Sysno::Openat, open);
-        assert!(matches!(cx.cur.fds.get(fd as i32), Some(Fd::PtySlave(0))));
+        assert!(matches!(cx.cur.fds.get(fd as i32), Some(Fd::PtySlave(p)) if *p == n));
     }
 
     #[test]

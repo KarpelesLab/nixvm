@@ -314,7 +314,9 @@ fn weston_runs_on_the_kms_display_with_libinput() {
 
 /// Xorg with its modesetting driver and the libinput input driver (found
 /// through udev) on the KMS display, from Alpine's packages: an xterm
-/// shows, and a command typed into it (the pointer over it for focus) runs.
+/// shows with an interactive shell in it (its pty its controlling
+/// terminal, job control on: busybox ash reads `$ENV` and says so), and a
+/// command typed at its prompt (the pointer over it for focus) runs.
 #[cfg(all(feature = "oci", feature = "fetch"))]
 #[test]
 fn xorg_modesetting_and_xterm_run_on_the_kms_display() {
@@ -327,14 +329,17 @@ fn xorg_modesetting_and_xterm_run_on_the_kms_display() {
         Xorg :0 vt1 -noreset -nolisten tcp -sharevts -novtswitch -logfile /out/Xorg.log \
             >/out/xorg.out 2>&1 &
         sleep 5
-        DISPLAY=:0 xterm -geometry 80x24+100+100 -e sh -c 'echo ready; read l; eval \"$l\"; sleep 9' \
-            >/out/xterm.out 2>&1 &
+        printf '%s\n' 'case $- in *i*) touch /tmp/interactive;; esac' \
+            'case $- in *m*) touch /tmp/jobctl;; esac' >/tmp/rc
+        DISPLAY=:0 ENV=/tmp/rc SHELL=/bin/sh xterm -geometry 80x24+100+100 >/out/xterm.out 2>&1 &
         i=0
         while [ ! -e /tmp/typed ]; do
             sleep 1; i=$((i+1))
             [ $i -lt 300 ] || { tail -40 /out/Xorg.log; exit 1; }
         done
         echo TYPED
+        [ -e /tmp/interactive ] && echo INTERACTIVE
+        [ -e /tmp/jobctl ] && echo JOBCTL
         grep -q 'modeset(0)' /out/Xorg.log && echo MODESETTING
         grep -q 'libinput.*nixvm keyboard' /out/Xorg.log && echo LIBINPUT
         kill %1 %2";
@@ -369,6 +374,9 @@ fn xorg_modesetting_and_xterm_run_on_the_kms_display() {
     }
     let code = run.join().expect("the VM thread").expect("the VM ran");
     let text = String::from_utf8_lossy(&out.contents()).into_owned();
-    assert!(text.contains("TYPED\nMODESETTING\nLIBINPUT"), "{text}");
+    assert!(
+        text.contains("TYPED\nINTERACTIVE\nJOBCTL\nMODESETTING\nLIBINPUT"),
+        "{text}"
+    );
     assert!(code == 0 || code == 143, "{code}: {text}");
 }
