@@ -1381,6 +1381,11 @@ impl Kernel {
     }
 }
 
+/// The affinity mask of CPUs `0..n`.
+fn cpu_mask(n: usize) -> u64 {
+    if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+}
+
 /// `[effective, permitted, inheritable]` for a task.
 fn task_caps(p: &ProcInfo) -> [u64; 3] {
     [p.caps.effective, p.caps.permitted, p.caps.inheritable]
@@ -1389,10 +1394,19 @@ fn task_caps(p: &ProcInfo) -> [u64; 3] {
 impl Kernel {
     /// The CPUs the VM has, as an affinity mask.
     pub(super) fn online_cpus(&self) -> u64 {
-        if self.ncpus >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << self.ncpus) - 1
+        cpu_mask(self.resources.cpus())
+    }
+
+    /// CPUs `n..` went offline: a task whose `sched_setaffinity` mask now
+    /// has no CPU online may run on any CPU again, as Linux's
+    /// `select_fallback_rq` resets it to every possible one.
+    pub(super) fn offline_affinity(&self, n: usize) {
+        let online = cpu_mask(n);
+        let mut sh = self.shared.lock().unwrap();
+        for p in sh.procs.iter_mut().flatten() {
+            if p.info.affinity & online == 0 {
+                p.info.affinity = 0;
+            }
         }
     }
 
@@ -1447,9 +1461,11 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> i64 {
         let online = self.online_cpus();
+        // A mask left with no CPU online (they went offline) is as good as
+        // all of them: Linux's fallback resets it so.
         let bits = match with_task(sh, cx, pid, |p| p.affinity) {
-            Ok(0) => online,
-            Ok(a) => a & online,
+            Ok(a) if a & online != 0 => a & online,
+            Ok(_) => online,
             Err(e) => return e,
         };
         // Linux wants room for `nr_cpu_ids`, in whole longs.

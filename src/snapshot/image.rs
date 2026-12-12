@@ -49,6 +49,15 @@ record! {
         12 => reason: String,
         /// For a snapshot taken as PID 1 exited: its exit status.
         13 => exit_code: Option<i32>,
+        /// The most CPUs it could have had online ([`crate::resources`]);
+        /// 0 (older snapshots): [`Self::ncpus`].
+        14 => max_cpus: u32,
+        /// Guest RAM as the guest was told it (`MemTotal`), in bytes; 0
+        /// (older snapshots): [`Self::mem_bytes`].
+        15 => memory: u64,
+        /// The most its RAM could have grown to, in bytes; 0 (older
+        /// snapshots): no more than it had.
+        16 => max_memory: u64,
     }
 }
 

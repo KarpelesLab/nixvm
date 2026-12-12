@@ -62,11 +62,7 @@ const QUEUE_ATTRS: &[(&str, &str)] = &[
 /// Render a CPU index set the way `sysfs` bitmap-list files do: `"0\n"` for a
 /// single CPU, `"0-N\n"` for a contiguous range starting at 0.
 fn cpu_range(ncpu: usize) -> String {
-    if ncpu <= 1 {
-        "0\n".to_string()
-    } else {
-        format!("0-{}\n", ncpu - 1)
-    }
+    crate::resources::cpu_list(ncpu)
 }
 
 /// Incrementally builds the static tree, handing out distinct small inodes in
@@ -117,6 +113,9 @@ pub struct SysFs {
     disks: Option<super::blockdev::SharedDisks>,
     /// The tree for this VM's logical-CPU count (see [`SysFs::new`]).
     tree: &'static BTreeMap<String, Node>,
+    /// The VM's CPUs and memory as they are now (see
+    /// [`SysFs::with_resources`]).
+    res: Option<crate::resources::Resources>,
 }
 
 /// A node of the part of the tree made from the VM's disks.
@@ -148,7 +147,56 @@ impl SysFs {
         Self {
             disks: None,
             tree: Self::tree(ncpu.max(1)),
+            res: None,
         }
+    }
+
+    /// Build a sysfs for `res`'s CPUs and memory as they change while the
+    /// VM runs ([`crate::resources`]): `possible` and `present` (and the
+    /// `cpuN` directories) are the CPUs the VM can have, `online` (and each
+    /// `cpuN/online`) those it has now.
+    #[must_use]
+    pub fn with_resources(res: crate::resources::Resources) -> Self {
+        Self {
+            disks: None,
+            tree: Self::tree(res.max_cpus()),
+            res: Some(res),
+        }
+    }
+
+    /// The bytes of `rel` if they change as the VM runs.
+    fn live(&self, rel: &str) -> Option<Vec<u8>> {
+        let res = self.res.as_ref()?;
+        let online = res.cpus();
+        let text = match rel {
+            "devices/system/cpu/online" | "devices/system/node/node0/cpulist" => {
+                crate::resources::cpu_list(online)
+            }
+            "devices/system/node/node0/meminfo" => {
+                let ram = res.memory_usage();
+                if ram.total == 0 {
+                    return None;
+                }
+                let kb = |b: u64| b / 1024;
+                format!(
+                    "Node 0 MemTotal:       {:8} kB\n\
+                     Node 0 MemFree:        {:8} kB\n\
+                     Node 0 MemUsed:        {:8} kB\n",
+                    kb(ram.total),
+                    kb(ram.free),
+                    kb(ram.total - ram.free)
+                )
+            }
+            _ => {
+                let n: usize = rel
+                    .strip_prefix("devices/system/cpu/cpu")?
+                    .strip_suffix("/online")?
+                    .parse()
+                    .ok()?;
+                format!("{}\n", u8::from(n < online))
+            }
+        };
+        Some(text.into_bytes())
     }
 
     /// `rel` in the part of the tree made from the VM's disks, if it's there:
@@ -450,7 +498,10 @@ impl MountFs for SysFs {
         let node = self.tree.get(rel)?;
         let (kind, mode, size) = match node {
             Node::Dir { .. } => (NodeKind::Dir, S_IFDIR | 0o755, 0),
-            Node::File { data, .. } => (NodeKind::File, S_IFREG | 0o444, data.len() as u64),
+            Node::File { data, .. } => {
+                let len = self.live(rel).map_or(data.len(), |d| d.len());
+                (NodeKind::File, S_IFREG | 0o444, len as u64)
+            }
         };
         Some(Attrs {
             kind,
@@ -475,8 +526,10 @@ impl MountFs for SysFs {
             buf[..n].copy_from_slice(&data[off..off + n]);
             return Ok(n);
         }
+        let live = self.live(rel);
         match self.tree.get(rel) {
             Some(Node::File { data, .. }) => {
+                let data = live.as_deref().unwrap_or(data.as_slice());
                 let off = off as usize;
                 if off >= data.len() {
                     return Ok(0);
@@ -845,5 +898,28 @@ mod tests {
         let mut buf = [0u8; 32];
         let n = fs.read_at("power/state", 0, &mut buf).unwrap();
         assert!(String::from_utf8_lossy(&buf[..n]).contains("mem"));
+    }
+
+    #[test]
+    fn cpu_files_follow_the_cpus_online() {
+        let res = crate::resources::Resources::new(2, 0).with_max_cpus(4);
+        let mut fs = SysFs::with_resources(res.clone());
+        let read = |fs: &mut SysFs, p: &str| {
+            let mut buf = [0u8; 64];
+            let n = fs.read_at(p, 0, &mut buf).unwrap();
+            assert_eq!(fs.stat(p).unwrap().size, n as u64, "{p}");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        };
+        assert_eq!(read(&mut fs, "devices/system/cpu/possible"), "0-3\n");
+        assert_eq!(read(&mut fs, "devices/system/cpu/present"), "0-3\n");
+        assert_eq!(read(&mut fs, "devices/system/cpu/online"), "0-1\n");
+        assert_eq!(read(&mut fs, "devices/system/cpu/cpu3/online"), "0\n");
+        res.set_cpus(4).unwrap();
+        assert_eq!(read(&mut fs, "devices/system/cpu/online"), "0-3\n");
+        assert_eq!(read(&mut fs, "devices/system/cpu/cpu3/online"), "1\n");
+        res.set_cpus(1).unwrap();
+        assert_eq!(read(&mut fs, "devices/system/cpu/online"), "0\n");
+        assert_eq!(read(&mut fs, "devices/system/node/node0/cpulist"), "0\n");
+        assert_eq!(read(&mut fs, "devices/system/cpu/cpu1/online"), "0\n");
     }
 }

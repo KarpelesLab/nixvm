@@ -236,6 +236,15 @@ impl PhysMem {
         self.region.fill(pa as usize, FRAME_SZ, 0);
     }
 
+    /// Give the host memory of `[pa, pa + len)` back (best-effort): frames
+    /// taken out of circulation. Their contents are lost; a frame is zeroed
+    /// as it's handed out again anyway.
+    pub fn discard(&self, pa: u64, len: u64) {
+        if self.in_bounds(pa, len as usize) {
+            self.region.discard(pa as usize, len as usize);
+        }
+    }
+
     /// Copy the frame at `src` over the frame at `dst` — the byte move a
     /// copy-on-write fault makes when it privatizes a shared frame. Both must be
     /// frame-aligned. A no-op copy onto itself is allowed.
@@ -603,6 +612,20 @@ pub struct FrameAllocator {
     /// The frames of files no mapping holds any more, kept to be used again
     /// (see [`Kept`]).
     kept: Kept,
+    /// Frames `[top, refcount.len())` were never put in circulation: the
+    /// part of the pool reserved for growing the guest's memory later
+    /// ([`Self::set_capacity`]). Their metadata is never touched, so a large
+    /// reservation costs nothing until it is used.
+    top: usize,
+    /// Frames below [`Self::top`] taken out of circulation by shrinking the
+    /// guest's memory ([`Self::set_capacity`]): free, but not in the free
+    /// list, and given back to the host.
+    parked: Vec<u32>,
+    /// The guest RAM the frames in circulation stand for, in bytes, as the
+    /// guest is told (`MemTotal`); 0 when the pool wasn't sized from one.
+    pub ram: u64,
+    /// The most [`Self::ram`] may grow to: what the pool was reserved for.
+    pub max_ram: u64,
 }
 
 /// Which file a [`FrameAllocator::keep`] keeps the frames of: where it was
@@ -753,13 +776,24 @@ impl FrameAllocator {
     /// and must describe the same pool.
     #[must_use]
     pub fn new(nframes: u64) -> Self {
+        Self::new_partial(nframes, nframes)
+    }
+
+    /// [`Self::new`] for a pool of `nframes` frames of which only the first
+    /// `online` are in circulation; the rest are there for the guest's memory
+    /// to grow into ([`Self::set_capacity`]).
+    #[must_use]
+    pub fn new_partial(nframes: u64, online: u64) -> Self {
         let nframes = nframes as usize;
+        let online = (online as usize).clamp(1, nframes.max(1));
         assert!(nframes >= 1, "pool must have at least the null frame");
+        // Zeroed allocations: pages of these past `online` stay untouched
+        // (and so cost no host memory) until the pool grows into them.
         let mut refcount = vec![0u32; nframes];
         refcount[0] = PINNED; // frame 0 is the null-frame guard, never handed out
         // Push high→low so `alloc` (pop) hands out ascending frame numbers, which
         // makes test expectations and dumps easier to read. Frame 0 is excluded.
-        let free_list: Vec<u32> = (1..nframes as u32).rev().collect();
+        let free_list: Vec<u32> = (1..online as u32).rev().collect();
         Self {
             refcount,
             free_list,
@@ -774,10 +808,103 @@ impl FrameAllocator {
             due: Arc::new(AtomicU64::new(0)),
             cache: FileCache::default(),
             kept: Kept {
-                cap: keep_cap(nframes as u64),
+                cap: keep_cap(online as u64),
                 ..Kept::default()
             },
+            top: online,
+            parked: Vec::new(),
+            ram: 0,
+            max_ram: 0,
         }
+    }
+
+    /// Frames in circulation: the pool's, less those held back for growth
+    /// or taken out by a shrink (see [`Self::set_capacity`]).
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.top - self.parked.len()
+    }
+
+    /// Frames the pool has in all, in circulation or not: the most
+    /// [`Self::set_capacity`] can grow to.
+    #[must_use]
+    pub fn max_capacity(&self) -> usize {
+        self.refcount.len()
+    }
+
+    /// Put `frames` frames in circulation (capped at [`Self::max_capacity`]),
+    /// as memory hot-plug adds RAM to a running Linux and hot-unplug takes it
+    /// away. Growing hands out frames held back for it. Shrinking takes only
+    /// free frames out, giving their host memory back (`phys`, best-effort):
+    /// first what is free, then what the page cache and kept files give up;
+    /// if that isn't enough — the guest really uses more than `frames` —
+    /// nothing is taken out, and `Err` says how many frames short it was
+    /// (Linux's offlining of memory in use fails with `EBUSY` too).
+    ///
+    /// # Errors
+    /// The frames in use don't fit in `frames`, even with the caches dropped.
+    pub fn set_capacity(&mut self, frames: usize, phys: &PhysMem) -> Result<(), usize> {
+        let frames = frames.clamp(1, self.refcount.len());
+        let cap = self.capacity();
+        if frames >= cap {
+            let mut add = frames - cap;
+            while add > 0 {
+                let f = if let Some(f) = self.parked.pop() {
+                    f
+                } else if self.top < self.refcount.len() {
+                    self.top += 1;
+                    (self.top - 1) as u32
+                } else {
+                    break;
+                };
+                self.free_list.push(f);
+                add -= 1;
+            }
+            self.kept.cap = keep_cap(self.capacity() as u64);
+            return Ok(());
+        }
+        let need = cap - frames;
+        // What must stay free besides: the reserve, and the room the page
+        // cache's pages take.
+        let spare = |a: &Self| {
+            a.free_list
+                .len()
+                .saturating_sub(a.reserve + a.cache.pages as usize)
+        };
+        if spare(self) < need && self.kept.pages > 0 {
+            self.drop_kept(|_| true, (need - spare(self)) as u64);
+        }
+        if spare(self) < need && self.cache.pages > 0 {
+            self.reclaim(0, (need - spare(self)) as u64);
+        }
+        if spare(self) < need {
+            return Err(need - spare(self));
+        }
+        // The highest-numbered free frames go, so what stays in use is dense
+        // and what goes back to the host comes in long runs.
+        self.free_list.sort_unstable_by(|a, b| b.cmp(a));
+        let gone: Vec<u32> = self.free_list.drain(..need).collect();
+        let mut run: Option<(u64, u64)> = None;
+        for &f in gone.iter().rev() {
+            let pa = u64::from(f) * FRAME;
+            run = match run {
+                Some((start, len)) if start + len == pa => Some((start, len + FRAME)),
+                Some((start, len)) => {
+                    phys.discard(start, len);
+                    Some((pa, FRAME))
+                }
+                None => Some((pa, FRAME)),
+            };
+        }
+        if let Some((start, len)) = run {
+            phys.discard(start, len);
+        }
+        self.parked.extend(gone);
+        self.kept.cap = keep_cap(self.capacity() as u64);
+        if self.kept.pages > self.kept.cap {
+            self.drop_kept(|_| true, self.kept.pages - self.kept.cap);
+        }
+        Ok(())
     }
 
     /// The memory cgroups from `slot` up to the root (which isn't included:
@@ -940,7 +1067,7 @@ impl FrameAllocator {
             }
             missed += 1;
             self.make_room(1);
-            if self.cache.pages as usize + self.allocated + self.reserve >= self.refcount.len()
+            if self.cache.pages as usize + self.allocated + self.reserve >= self.capacity()
                 || !self.charge_page(slot, false)
             {
                 continue;

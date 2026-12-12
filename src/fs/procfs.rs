@@ -453,6 +453,24 @@ Cached:           512000 kB\n\
 SwapTotal:             0 kB\n\
 SwapFree:              0 kB\n";
 
+/// `meminfo` for the guest's RAM as `ram` tells it.
+fn meminfo_body(ram: crate::resources::MemoryUsage) -> String {
+    let kb = |b: u64| b / 1024;
+    format!(
+        "MemTotal:       {:8} kB\n\
+         MemFree:        {:8} kB\n\
+         MemAvailable:   {:8} kB\n\
+         Buffers:               0 kB\n\
+         Cached:         {:8} kB\n\
+         SwapTotal:             0 kB\n\
+         SwapFree:              0 kB\n",
+        kb(ram.total),
+        kb(ram.free),
+        kb(ram.available),
+        kb(ram.cached)
+    )
+}
+
 const VERSION: &str = "Linux version 6.1.0-nixvm (nixvm@nixvm) (gcc) #1 SMP nixvm\n";
 
 const UPTIME: &str = "0.00 0.00\n";
@@ -916,6 +934,9 @@ pub struct ProcFs {
     data: ProcData,
     /// The VM's disks, for `partitions` and `diskstats`.
     disks: Option<super::blockdev::SharedDisks>,
+    /// The VM's CPUs and memory as they are now, for `cpuinfo`, `stat` and
+    /// `meminfo` (see [`ProcFs::with_resources`]).
+    res: Option<crate::resources::Resources>,
 }
 
 impl Default for ProcFs {
@@ -935,7 +956,25 @@ impl ProcFs {
                 ..ProcData::default()
             },
             disks: None,
+            res: None,
         }
+    }
+
+    /// Build a procfs whose `cpuinfo`/`stat` render the CPUs `res` has
+    /// online and whose `meminfo` tells its memory, as they change while the
+    /// VM runs ([`crate::resources`]).
+    #[must_use]
+    pub fn with_resources(res: crate::resources::Resources) -> Self {
+        let mut fs = Self::new(res.cpus());
+        fs.res = Some(res);
+        fs
+    }
+
+    /// The CPUs online.
+    fn nproc(&self) -> usize {
+        self.res
+            .as_ref()
+            .map_or(self.data.nproc, crate::resources::Resources::cpus)
     }
 
     /// Install the running-process data backing the `self/` files (and the
@@ -1140,7 +1179,7 @@ impl ProcFs {
             }
             "cpuinfo" => {
                 let d = &self.data;
-                let body = cpuinfo_body(d.nproc, d.arch, d.compat32, &d.cpu);
+                let body = cpuinfo_body(self.nproc(), d.arch, d.compat32, &d.cpu);
                 return Some(body.into_bytes());
             }
             "partitions" | "diskstats" if self.disks.is_some() => {
@@ -1152,7 +1191,16 @@ impl ProcFs {
                 };
                 return Some(body.into_bytes());
             }
-            "stat" => return Some(stat_body(self.data.nproc).into_bytes()),
+            "stat" => return Some(stat_body(self.nproc()).into_bytes()),
+            "meminfo" => {
+                let ram = self
+                    .res
+                    .as_ref()
+                    .map(crate::resources::Resources::memory_usage);
+                if let Some(ram) = ram.filter(|r| r.total != 0) {
+                    return Some(meminfo_body(ram).into_bytes());
+                }
+            }
             _ => {}
         }
         if let Some(bytes) = static_content(rel) {
@@ -2993,5 +3041,22 @@ mod tests {
             .collect();
         assert!(root_names.contains(&"kallsyms".to_string()));
         assert!(root_names.contains(&"vmstat".to_string()));
+    }
+
+    #[test]
+    fn cpus_and_memory_follow_the_resources() {
+        let res = crate::resources::Resources::new(1, 64 << 20)
+            .with_max_cpus(3)
+            .with_max_memory(256 << 20);
+        let mut fs = ProcFs::with_resources(res.clone());
+        let text = |fs: &mut ProcFs, p: &str| String::from_utf8(read_all(fs, p)).unwrap();
+        assert_eq!(text(&mut fs, "cpuinfo").matches("processor\t:").count(), 1);
+        assert!(text(&mut fs, "meminfo").starts_with("MemTotal:          65536 kB\n"));
+        res.set_cpus(3).unwrap();
+        res.set_memory(128 << 20).unwrap();
+        assert_eq!(text(&mut fs, "cpuinfo").matches("processor\t:").count(), 3);
+        let stat = text(&mut fs, "stat");
+        assert_eq!(stat.lines().filter(|l| l.starts_with("cpu2 ")).count(), 1);
+        assert!(text(&mut fs, "meminfo").starts_with("MemTotal:         131072 kB\n"));
     }
 }

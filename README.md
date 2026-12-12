@@ -169,7 +169,10 @@ Useful environment variables (both harnesses):
   `nixvm` CLI's `--cpus N` (on `run` and the one-shot commands) and
   `SandboxBuilder::ncpus` override it. The guest sees `N` CPUs everywhere it
   looks: `nproc`, `sched_getaffinity`, `/proc/cpuinfo`,
-  `/sys/devices/system/cpu/online`.
+  `/sys/devices/system/cpu/online`. An embedder can change the CPUs and
+  memory of a running VM with `Sandbox::resources()` (`set_cpus`,
+  `set_memory`), up to the maxima given at boot
+  (`SandboxBuilder::max_cpus`, `max_mem_bytes`); see `nixvm::resources`.
 - `NIXVM_TRACE=1` — log every dispatched syscall (`pid`, `pc`, name, raw
   number, args) to stderr.
 - `NIXVM_TIMING=1` — print where a run's time went to stderr: the package

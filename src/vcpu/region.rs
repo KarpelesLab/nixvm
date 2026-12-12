@@ -74,6 +74,30 @@ mod sys {
         let _ = (ptr, len);
     }
 
+    /// Best-effort: let the host take the memory of `[ptr, ptr+len)` back
+    /// (`MADV_FREE`); its contents are unspecified afterwards. Only whole
+    /// host pages within the range are given back.
+    #[cfg(any(target_os = "linux", nixvm_linux, target_os = "macos"))]
+    pub fn discard(ptr: *mut u8, len: usize) {
+        let page = oscall::mem::page_size();
+        let start = ptr.addr().next_multiple_of(page);
+        let end = (ptr.addr() + len) / page * page;
+        if end > start {
+            // SAFETY: whole pages of a private anonymous mapping of ours
+            // that hold nothing anyone needs (the caller's frames are free).
+            let _ = unsafe {
+                oscall::mem::advise(
+                    ptr.wrapping_add(start - ptr.addr()),
+                    end - start,
+                    oscall::mem::Advice::Discard,
+                )
+            };
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", nixvm_linux, target_os = "macos")))]
+    pub fn discard(_ptr: *mut u8, _len: usize) {}
+
     /// # Safety
     /// `[ptr, ptr+len)` must be a whole mapping from [`map`] nothing still uses.
     #[cfg(any(target_os = "linux", nixvm_linux, target_os = "macos"))]
@@ -284,6 +308,21 @@ impl Region {
         );
         // SAFETY: the range is checked in-bounds above.
         unsafe { ptr::write_bytes(self.ptr.add(off), val, len) };
+    }
+
+    /// Give the host memory of the `len` bytes at `off` back (best-effort;
+    /// a no-op where the host can't be told): they read as zeroes or as
+    /// before until next written.
+    ///
+    /// # Panics
+    /// If `[off, off + len)` is out of range.
+    pub fn discard(&self, off: usize, len: usize) {
+        assert!(
+            off.checked_add(len).is_some_and(|end| end <= self.len),
+            "region discard out of bounds"
+        );
+        #[cfg(any(unix, nixvm_linux))]
+        sys::discard(self.ptr.wrapping_add(off), len);
     }
 
     /// Copy `len` bytes at offset `off` from `src` into `self`.

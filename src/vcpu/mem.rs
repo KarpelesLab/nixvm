@@ -434,22 +434,43 @@ impl GuestMemory {
     /// unbounded; the pool bounds the actual committed working set.
     #[must_use]
     pub fn new_split(base: u64, vsize: u64, phys_bytes: u64) -> Self {
+        Self::new_growable(base, vsize, phys_bytes, phys_bytes)
+    }
+
+    /// The frames a pool holding `phys_bytes` of guest RAM has: the committed
+    /// working set — one frame per *touched* page — plus interior page tables
+    /// (a PT per 512 touched pages; the /16 allowance is generous headroom for
+    /// sparse mappings and a fork's second tree), the control block, the null
+    /// frame, and slack. This is bounded by physical RAM, NOT the (much
+    /// larger) virtual extent — untouched `MAP_NORESERVE` reservations cost no
+    /// frame.
+    #[must_use]
+    pub(crate) fn pool_frames(phys_bytes: u64) -> u64 {
+        let phys_pages = phys_bytes.next_multiple_of(HOST_PAGE as u64) / PAGE_SIZE;
+        phys_pages + phys_pages / 16 + ctrl::CTRL_FRAMES + 128
+    }
+
+    /// [`GuestMemory::new_split`] with room to grow: the pool is reserved for
+    /// `max_phys_bytes` of guest RAM, of which `phys_bytes` is in use from the
+    /// start; [`crate::resources::Resources::set_memory`] moves it anywhere up
+    /// to the reservation while the guest runs. The reservation is host
+    /// address space only (and KVM maps it whole, once): what isn't in use
+    /// costs no host memory.
+    #[must_use]
+    pub fn new_growable(base: u64, vsize: u64, phys_bytes: u64, max_phys_bytes: u64) -> Self {
         assert_eq!(base % PAGE_SIZE, 0, "base must be page-aligned");
         let size = vsize.max(PAGE_SIZE).next_multiple_of(HOST_PAGE as u64);
         let npages = (size / PAGE_SIZE) as usize;
-        let phys_bytes = phys_bytes.min(crate::limits::guest_memory_ceiling());
+        let ceiling = crate::limits::guest_memory_ceiling();
+        let phys_bytes = phys_bytes.min(ceiling);
+        let max_phys_bytes = max_phys_bytes.clamp(phys_bytes, ceiling.max(phys_bytes));
 
-        // Pool budget: the physical RAM (`phys_bytes`) holds the committed working
-        // set — one frame per *touched* page — plus interior page tables (a PT per
-        // 512 touched pages; the /16 allowance is generous headroom for sparse
-        // mappings and a fork's second tree), the control block, the null frame,
-        // and slack. This is bounded by physical RAM, NOT the (much larger)
-        // virtual extent — untouched `MAP_NORESERVE` reservations cost no frame.
-        let phys_pages = phys_bytes.next_multiple_of(HOST_PAGE as u64) / PAGE_SIZE;
-        let pool_frames = phys_pages + phys_pages / 16 + ctrl::CTRL_FRAMES + 128;
+        let pool_frames = Self::pool_frames(max_phys_bytes);
         let phys = Arc::new(PhysMem::new((pool_frames * PAGE_SIZE) as usize));
 
-        let mut fa = FrameAllocator::new(phys.nframes());
+        let mut fa = FrameAllocator::new_partial(phys.nframes(), Self::pool_frames(phys_bytes));
+        fa.ram = phys_bytes;
+        fa.max_ram = max_phys_bytes;
         // Well inside the slack the pool was given above, so a guest still gets
         // all of the RAM it was promised.
         fa.set_reserve(64);

@@ -119,8 +119,8 @@ impl Kernel {
         };
         let fs: Box<dyn crate::fs::MountFs> = match fstype.as_str() {
             "tmpfs" | "ramfs" => Box::new(crate::fs::TmpFs::new()),
-            "proc" => Box::new(crate::fs::ProcFs::new(self.ncpus)),
-            "sysfs" => Box::new(crate::fs::SysFs::new(self.ncpus)),
+            "proc" => Box::new(crate::fs::ProcFs::with_resources(self.resources.clone())),
+            "sysfs" => Box::new(crate::fs::SysFs::with_resources(self.resources.clone())),
             "devtmpfs" => Box::new(crate::fs::DevFs::new()),
             "cgroup2" => {
                 self.cgroup_mounted

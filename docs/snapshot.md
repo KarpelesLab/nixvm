@@ -305,7 +305,7 @@ CLI:
 nixvm run --snapshot-on-exit FILE ... -- CMD    snapshot as PID 1 exits
 nixvm snapshot info FILE                        manifest, mounts, tasks, fds
 nixvm snapshot extract FILE GUEST_PATH [OUT]    a file from an in-memory fs
-nixvm restore [--interp] [--cpus N] [--force] FILE
+nixvm restore [--interp] [--cpus N] [--mem SIZE] [--force] FILE
 ```
 
 **Asking a running `nixvm` for a snapshot** (area **api**, designed, not
@@ -444,24 +444,37 @@ area in § 9.
 
 ## 7. Changing CPUs and memory
 
-**At restore** (done for CPUs; memory follows the pool size):
+Both go through `nixvm::Resources` (`src/resources.rs`): `set_cpus(n)` and
+`set_memory(bytes)`, from any thread, on a running machine or before it
+boots. As on Linux, the most CPUs (`possible`/`present`) and the RAM the pool
+is reserved for are fixed at boot (`SandboxBuilder::max_cpus`,
+`max_mem_bytes`; by default what it boots with, so a one-CPU machine keeps
+the serial scheduler); within them:
 
-* `RestoreOptions::ncpus` picks the scheduler (serial or SMP) and the worker
-  count; `/proc` and `/sys` are made for the new count, so
-  `/proc/cpuinfo`, `sysconf(_SC_NPROCESSORS_ONLN)` and
-  `sched_getaffinity` agree. A task's affinity mask that names CPUs beyond the
-  new count must be narrowed (todo: as Linux does on CPU hot-unplug, a mask
-  left empty becomes all CPUs).
-* `RestoreOptions::mem_bytes` sizes the RAM pool; the snapshot's resident
-  pages must fit (todo: refuse clearly when they don't, rather than at the
-  first page that fails).
+* CPUs: `cpu/online`, `cpuN/online`, `/proc/cpuinfo`, `/proc/stat`,
+  `sched_getaffinity` (so `_SC_NPROCESSORS_ONLN`) follow the online count;
+  the SMP scheduler starts a CPU's worker the first time it's online and
+  kicks the tasks on CPUs taken offline back to the run queue; an affinity
+  mask left with no CPU online becomes all CPUs.
+* Memory: growing hands out frames of the reservation (host address space
+  until used; KVM maps it once). Shrinking takes free frames only, dropping
+  the page cache first, and gives their host memory back; if the guest uses
+  more than the new size it is refused (`ResizeError::MemoryInUse`) and
+  nothing changes — no task is killed for a resize. `/proc/meminfo`,
+  `sysinfo` and `node0/meminfo` report the real size and use.
 
-**Live** (later): CPU hotplug as Linux shows it — `/sys/devices/system/cpu/online`
-and `cpuinfo` change, `sched_getaffinity` widens/narrows, the SMP scheduler
-grows or shrinks its worker pool between slices (a quiesce point, § 2.1, is
-exactly where to do it). Memory: raise or lower the pool's limit and the root
-memory cgroup's `memory.max` (shrinking below what's resident behaves as
-`memory.max` does: reclaim, then OOM).
+**Against a snapshot**: a snapshot holds off resizes while it's taken
+(`Resources::hold`), so it never sees half of one; a resize asked for
+meanwhile is made once it's done.
+
+**At restore**: the manifest saves `ncpus`, `max_cpus`, `memory` and
+`max_memory` (keys 5, 14–16; an older snapshot without the new keys
+restores as before: `max_cpus` = `ncpus`, RAM = its pool size).
+`RestoreOptions::ncpus`/`mem_bytes` (`nixvm restore --cpus N --mem SIZE`)
+replace the online count and RAM; the maximum is what the snapshot had room
+for, or the new value if larger. The restored kernel's
+`Kernel::resources()` resizes it further while it runs. The snapshot's
+resident pages must fit the RAM asked for (todo: refuse clearly up front).
 
 ## 8. Failure reports (apkg-build)
 

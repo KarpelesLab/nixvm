@@ -2102,9 +2102,11 @@ pub struct Kernel {
     /// The first process's heap window ([`Kernel::set_heap`]), put in its
     /// memory when it boots.
     seed_heap: crate::vcpu::mem::Heap,
-    /// Number of virtual CPUs: how many host worker threads run guest compute
-    /// in parallel. `1` uses the single-threaded cooperative scheduler.
-    ncpus: usize,
+    /// The VM's CPUs and memory, which its embedder may change while it runs
+    /// ([`crate::resources`]): how many host worker threads run guest compute
+    /// in parallel. One CPU, with no more possible, uses the single-threaded
+    /// cooperative scheduler.
+    resources: crate::resources::Resources,
     /// Every field mutated during syscall servicing, behind the coarse kernel
     /// lock. Servicing acquires this once per service step and holds it for the
     /// whole step — the behavior-preserving big kernel lock.
@@ -2862,7 +2864,7 @@ impl Kernel {
                 .unwrap_or(1024),
             seed: ProcInfo::default(),
             seed_heap: crate::vcpu::mem::Heap::default(),
-            ncpus: 1,
+            resources: crate::resources::Resources::default(),
             interactive: false,
             host_tty: false,
             vfs: Mutex::new(mounts),
@@ -3133,7 +3135,21 @@ impl Kernel {
     /// thread (a big-kernel-lock model that maps cleanly onto KVM/HVF later).
     pub fn set_ncpus(&mut self, n: usize) {
         // Each is a host thread; far more than any machine has helps nobody.
-        self.ncpus = n.clamp(1, 256);
+        self.resources = crate::resources::Resources::new(n, self.resources.memory());
+    }
+
+    /// Run with `resources` (shared with the embedder, which may change them
+    /// while the VM runs: see [`crate::resources`]): replaces
+    /// [`Kernel::set_ncpus`]. The guest's memory is the one [`Kernel::run`]
+    /// is given; a size set in `resources` before is applied to it.
+    pub fn set_resources(&mut self, resources: crate::resources::Resources) {
+        self.resources = resources;
+    }
+
+    /// The VM's CPUs and memory (see [`Kernel::set_resources`]).
+    #[must_use]
+    pub fn resources(&self) -> &crate::resources::Resources {
+        &self.resources
     }
 
     /// Run the machine: `vcpu`/`mem` become the initial process (pid 1), then
@@ -3141,7 +3157,8 @@ impl Kernel {
     /// exit code.
     pub fn run(&mut self, vcpu: Box<dyn Vcpu>, mut mem: GuestMemory) -> Result<i32, VcpuError> {
         mem.heap = self.seed_heap;
-        let ncpus = self.ncpus;
+        let smp = self.resources.max_cpus() > 1;
+        self.resources.attach(&mem.allocator(), &mem.phys_arc());
         let mut info = std::mem::take(&mut self.seed);
         let mut vcpu = vcpu;
         info.auxv = Self::start_first(vcpu.as_mut(), &mut mem, &mut info);
@@ -3169,11 +3186,12 @@ impl Kernel {
                 info,
             }));
         }
-        let code = if ncpus > 1 {
+        let code = if smp {
             self.schedule_smp()
         } else {
             self.schedule_serial()
         };
+        self.resources.detach();
         stats::report(self.arch);
         code
     }
@@ -3526,6 +3544,8 @@ impl Kernel {
     /// wants to interleave guest execution with feeding input (e.g. a terminal).
     pub fn boot(&mut self, vcpu: Box<dyn Vcpu>, mut mem: GuestMemory) {
         mem.heap = self.seed_heap;
+        // Its memory can be resized as it's pumped (its CPUs can't: one).
+        self.resources.attach(&mem.allocator(), &mem.phys_arc());
         let mut info = std::mem::take(&mut self.seed);
         let sh = self.shared.get_mut().unwrap();
         info.pid = 1;
@@ -4418,17 +4438,25 @@ impl Kernel {
         }
         // What a worker hands back: its slice's end, or that it panicked
         // running the slot's slice (and lost the vcpu).
+        // `Resize`: the embedder changed the CPUs online (see
+        // [`crate::resources`]).
         enum Done {
             Slice(usize, Box<dyn Vcpu>, SliceOutcome),
             Panicked(usize),
+            Resize,
         }
 
-        let nworkers = self.ncpus;
+        // The CPUs online now, of the most there can be. A worker thread is
+        // started for a CPU the first time it's online, and stays (idle while
+        // its CPU is offline) until the run ends.
+        let max_workers = self.resources.max_cpus();
+        let mut nworkers = self.resources.cpus();
+        let mut resized = self.resources.generation();
         // `slice_cap` is fixed for the run; snapshot it so workers need no lock
         // to read it.
         let slice_cap = self.slice_cap;
         // One queue per worker (home affinity, see the doc comment).
-        let queues: Vec<Arc<(Mutex<VecDeque<Work>>, Condvar)>> = (0..nworkers)
+        let queues: Vec<Arc<(Mutex<VecDeque<Work>>, Condvar)>> = (0..max_workers)
             .map(|_| Arc::new((Mutex::new(VecDeque::new()), Condvar::new())))
             .collect();
         let (done_tx, done_rx) = mpsc::channel::<Done>();
@@ -4447,8 +4475,8 @@ impl Kernel {
         let kernel: &Kernel = self;
 
         std::thread::scope(|scope| {
-            for home in &queues {
-                let q = Arc::clone(home);
+            let spawn_worker = |w: usize| {
+                let q = Arc::clone(&queues[w]);
                 let out = done_tx.clone();
                 let first_panic = &first_panic;
                 scope.spawn(move || {
@@ -4493,8 +4521,20 @@ impl Kernel {
                         }
                     }
                 });
+            };
+            let mut spawned = 0;
+            while spawned < nworkers {
+                spawn_worker(spawned);
+                spawned += 1;
             }
-            drop(done_tx);
+            // A change of the CPUs online wakes the scheduler up below.
+            let wake = std::sync::Mutex::new(done_tx.clone());
+            self.resources.set_wake(Some(Box::new(move || {
+                let _ = wake
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send(Done::Resize);
+            })));
 
             // Route a run to its worker (see `ProcInfo::home_cpu`).
             let push_run = |w: usize, i: usize, serial: u64, vcpu, space| {
@@ -4507,7 +4547,7 @@ impl Kernel {
             // The workers running a slice now. One at a time each, so the
             // tasks that share a CPU are picked by virtual runtime, not
             // queued in turn.
-            let mut busy = vec![false; nworkers];
+            let mut busy = vec![false; max_workers];
 
             // A task that blocked records the progress epoch at which it did; it
             // is not re-dispatched until the epoch advances (some other slice
@@ -4534,6 +4574,23 @@ impl Kernel {
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 loop {
                     self.run_services();
+                    // The embedder changed the CPUs online: start the workers
+                    // of new ones, and send the tasks running on those gone
+                    // offline back here, to go on where they're online.
+                    if self.resources.generation() != resized {
+                        resized = self.resources.generation();
+                        nworkers = self.resources.cpus().clamp(1, max_workers);
+                        while spawned < nworkers {
+                            spawn_worker(spawned);
+                            spawned += 1;
+                        }
+                        for d in dispatched.values().filter(|d| d.worker >= nworkers) {
+                            d.kick.kick();
+                        }
+                        self.offline_affinity(nworkers);
+                        epoch += 1;
+                        stalled = false;
+                    }
                     // A snapshot is wanted: dispatch nothing more, call the
                     // runs that are out home, and take it once all are.
                     let quiescing = self.snap.pending();
@@ -4663,16 +4720,18 @@ impl Kernel {
                     let Ok(done) = done_rx.recv() else {
                         break Err(VcpuError::Backend("the CPU threads are gone".into()));
                     };
-                    inflight -= 1;
                     let (i, vcpu, out) = match done {
                         Done::Slice(i, vcpu, out) => (i, vcpu, out),
                         Done::Panicked(i) => {
+                            inflight -= 1;
                             if let Some(d) = dispatched.remove(&i) {
                                 busy[d.worker] = false;
                             }
                             break Err(VcpuError::Backend("a CPU thread panicked".into()));
                         }
+                        Done::Resize => continue,
                     };
+                    inflight -= 1;
                     let mut sh = self.shared.lock().unwrap();
                     let run = dispatched.remove(&i);
                     if let Some(d) = &run {
@@ -4764,6 +4823,7 @@ impl Kernel {
                 self.cpu_failed.store(true, Ordering::Relaxed);
                 Err(VcpuError::Backend("the SMP scheduler panicked".into()))
             });
+            self.resources.set_wake(None);
             let failed = self.cpu_failed.load(Ordering::Relaxed);
             // Cut the runs still out short, so the drain below doesn't wait
             // on them: a compute-bound task would otherwise only come back at
@@ -4783,16 +4843,20 @@ impl Kernel {
             // `None` slot. After a panic the kernel lock may be poisoned; what it
             // guards is past saving, but the vcpus still go home.
             while inflight > 0 {
-                if let Ok(Done::Slice(i, vcpu, _)) = done_rx.recv() {
-                    let ran = dispatched.remove(&i).map(|d| d.serial);
-                    let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let Some(p) = sh.procs[i].as_mut()
-                        && Some(p.info.serial) == ran
-                        && p.vcpu.is_none()
-                    {
-                        p.vcpu = Some(vcpu);
-                        p.info.kick = Kicker::default();
+                match done_rx.recv() {
+                    Ok(Done::Slice(i, vcpu, _)) => {
+                        let ran = dispatched.remove(&i).map(|d| d.serial);
+                        let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(p) = sh.procs[i].as_mut()
+                            && Some(p.info.serial) == ran
+                            && p.vcpu.is_none()
+                        {
+                            p.vcpu = Some(vcpu);
+                            p.info.kick = Kicker::default();
+                        }
                     }
+                    Ok(Done::Resize) => continue,
+                    Ok(Done::Panicked(_)) | Err(_) => {}
                 }
                 inflight -= 1;
             }
@@ -5110,7 +5174,7 @@ impl Kernel {
             stopped = matches!(cx.cur.run, RunState::Stopped(_) | RunState::Traced)
                 || cx.cur.held()
                 || (self.rt_seen.load(std::sync::atomic::Ordering::Relaxed)
-                    && sh.preempts(&cx.cur, self.ncpus));
+                    && sh.preempts(&cx.cur, self.resources.cpus()));
             cx.cur.kick = std::mem::take(&mut proc.info.kick);
             proc.info = cx.cur;
             // Blocked in a syscall: asleep, as the serial scheduler marks it
@@ -6420,7 +6484,7 @@ impl Kernel {
             Sysno::SchedGetPriorityMax => self.sys_sched_priority_bound(args[0], true),
             Sysno::SchedGetPriorityMin => self.sys_sched_priority_bound(args[0], false),
             Sysno::Getrusage => self.sys_getrusage(cx, args[0], args[1], mem),
-            Sysno::Sysinfo => sys_misc::sys_sysinfo(args[0], mem),
+            Sysno::Sysinfo => sys_misc::sys_sysinfo(args[0], self.resources.memory_usage(), mem),
             Sysno::Times => self.sys_times(cx, args[0], mem),
             Sysno::Getcpu => sys_misc::sys_getcpu(cx.cur.cpu, args[0], args[1], mem),
             Sysno::Capget => self.sys_capget(sh, cx, args[0], args[1], mem),

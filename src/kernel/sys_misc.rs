@@ -866,10 +866,14 @@ impl Kernel {
     }
 }
 
-/// `sysinfo(buf)` — write a `struct sysinfo` with 2 GiB total RAM, one process,
-/// and `mem_unit = 1`.
-pub(super) fn sys_sysinfo(buf: u64, mem: &mut GuestMemory) -> i64 {
-    let data = encode_sysinfo();
+/// `sysinfo(buf)` — write a `struct sysinfo` with the guest's RAM as `ram`
+/// tells it, one process, and `mem_unit = 1`.
+pub(super) fn sys_sysinfo(
+    buf: u64,
+    ram: crate::resources::MemoryUsage,
+    mem: &mut GuestMemory,
+) -> i64 {
+    let data = encode_sysinfo(ram);
     if mem.write(buf, &data).is_err() {
         return err(Errno::EFAULT);
     }
@@ -945,17 +949,22 @@ pub(super) fn write_rlimit(mem: &mut GuestMemory, addr: u64, cur: u64, max: u64)
     }
 }
 
-/// Encode a 64-bit `struct sysinfo` (112 bytes): 2 GiB total RAM at offset 32,
-/// `procs = 1` at offset 80, `mem_unit = 1` at offset 104; everything else 0.
-fn encode_sysinfo() -> [u8; 112] {
+/// Encode a 64-bit `struct sysinfo` (112 bytes): the RAM at offsets 32
+/// (total) and 40 (free), `procs = 1` at offset 80, `mem_unit = 1` at offset
+/// 104; everything else 0. RAM not known (no pool) is 2 GiB, three quarters
+/// free.
+fn encode_sysinfo(ram: crate::resources::MemoryUsage) -> [u8; 112] {
     const TOTAL_RAM: u64 = 2 * 1024 * 1024 * 1024;
+    let (total, free) = if ram.total == 0 {
+        (TOTAL_RAM, TOTAL_RAM * 3 / 4)
+    } else {
+        (ram.total, ram.free)
+    };
     let mut b = [0u8; 112];
     // uptime (offset 0): seconds the VM has been running.
     b[0..8].copy_from_slice(&(crate::clock::now_monotonic().as_secs() as i64).to_le_bytes());
-    b[32..40].copy_from_slice(&TOTAL_RAM.to_le_bytes()); // totalram
-    // freeram (offset 40): report most of RAM free — 0 would make memory-sizing
-    // programs (JVMs, databases) think the machine is out of memory.
-    b[40..48].copy_from_slice(&(TOTAL_RAM * 3 / 4).to_le_bytes());
+    b[32..40].copy_from_slice(&total.to_le_bytes()); // totalram
+    b[40..48].copy_from_slice(&free.to_le_bytes()); // freeram
     b[80..82].copy_from_slice(&1u16.to_le_bytes()); // procs
     b[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
     b
@@ -982,7 +991,7 @@ mod tests {
     fn sysinfo_writes_totalram() {
         let (_k, mut mem) = setup();
         let buf = 0x1_0000;
-        assert_eq!(sys_sysinfo(buf, &mut mem), 0);
+        assert_eq!(sys_sysinfo(buf, Default::default(), &mut mem), 0);
         assert_eq!(mem.read_u64(buf + 32).unwrap(), 2 * 1024 * 1024 * 1024);
         assert_eq!(mem.read_u32(buf + 104).unwrap(), 1);
     }

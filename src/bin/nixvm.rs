@@ -1115,6 +1115,14 @@ fn cmd_restore(args: &[String]) -> ExitCode {
                 opts = opts.ncpus(n);
                 i += 1;
             }
+            "--mem" => {
+                let Some(v) = args.get(i + 1).and_then(|s| parse_size(s)) else {
+                    eprintln!("nixvm restore: --mem needs a size (e.g. 512M, 2G)");
+                    return ExitCode::FAILURE;
+                };
+                opts = opts.mem_bytes(v);
+                i += 1;
+            }
             p if path.is_none() && !p.starts_with("--") => path = Some(p.to_string()),
             other => {
                 eprintln!("nixvm restore: unexpected `{other}`");
@@ -1124,7 +1132,7 @@ fn cmd_restore(args: &[String]) -> ExitCode {
         i += 1;
     }
     let Some(path) = path else {
-        eprintln!("usage: nixvm restore [--interp] [--cpus <n>] [--force] <file>");
+        eprintln!("usage: nixvm restore [--interp] [--cpus <n>] [--mem <size>] [--force] <file>");
         return ExitCode::FAILURE;
     };
     let file = match std::fs::File::open(&path) {
@@ -1196,7 +1204,7 @@ fn print_usage() {
          nixvm run --snapshot-on-exit <file> ... -- <cmd> [args...]\n    \
          nixvm snapshot info <file>\n    \
          nixvm snapshot extract <file> <guest path> [<host file>]\n    \
-         nixvm restore [--interp] [--cpus <n>] [--force] <file>\n    \
+         nixvm restore [--interp] [--cpus <n>] [--mem <size>] [--force] <file>\n    \
          nixvm version\n    \
          nixvm update [--check]\n\n\
          The current directory is exposed inside the sandbox at /work.\n\

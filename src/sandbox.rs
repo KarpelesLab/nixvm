@@ -141,9 +141,17 @@ pub struct Config {
     /// Explicit init binary for [`RunMode::Booted`] (default `/sbin/init`).
     pub init: Option<String>,
     /// Number of virtual CPUs (host worker threads); `1` is single-threaded.
+    /// What the VM boots with: [`Sandbox::resources`] changes it as it runs.
     pub ncpus: usize,
-    /// Guest memory ceiling in bytes.
+    /// The most CPUs the VM can be given while it runs
+    /// ([`SandboxBuilder::max_cpus`]); `None` is [`Config::ncpus`].
+    pub max_cpus: Option<usize>,
+    /// Guest memory ceiling in bytes. What the VM boots with:
+    /// [`Sandbox::resources`] changes it as it runs.
     pub mem_bytes: u64,
+    /// The most guest memory the VM can be given while it runs
+    /// ([`SandboxBuilder::max_mem_bytes`]); `None` is [`Config::mem_bytes`].
+    pub max_mem_bytes: Option<u64>,
     /// VM-wide resource ceilings.
     pub limits: crate::limits::Limits,
     /// Guest architecture (defaults to the host's native arch). Unless set
@@ -244,7 +252,9 @@ impl Default for SandboxBuilder {
                 ncpus: crate::env::var("NIXVM_CPUS")
                     .and_then(|s| s.trim().parse::<usize>().ok())
                     .map_or(1, |n| n.max(1)),
+                max_cpus: None,
                 mem_bytes: DEFAULT_MEM_BYTES,
+                max_mem_bytes: None,
                 limits: crate::limits::Limits::for_this_host(),
                 arch,
                 arch_explicit: false,
@@ -422,6 +432,16 @@ impl SandboxBuilder {
         self
     }
 
+    /// Reserve room for the guest's memory to grow to `bytes` while it runs
+    /// ([`Resources::set_memory`](crate::resources::Resources::set_memory)
+    /// on [`Sandbox::resources`]). The reservation is host address space,
+    /// not memory: only what the guest is given costs anything.
+    #[must_use]
+    pub fn max_mem_bytes(mut self, bytes: u64) -> Self {
+        self.config.max_mem_bytes = Some(bytes);
+        self
+    }
+
     /// Set the VM-wide resource ceilings. The default is
     /// [`Limits::for_this_host`](crate::limits::Limits::for_this_host).
     #[must_use]
@@ -566,6 +586,16 @@ impl SandboxBuilder {
         self
     }
 
+    /// Let the VM have up to `n` CPUs while it runs
+    /// ([`Resources::set_cpus`](crate::resources::Resources::set_cpus) on
+    /// [`Sandbox::resources`]): the guest's `possible` CPUs. More than one
+    /// runs the SMP scheduler, even while only one CPU is online.
+    #[must_use]
+    pub fn max_cpus(mut self, n: usize) -> Self {
+        self.config.max_cpus = Some(n.max(1));
+        self
+    }
+
     /// Set the guest architecture (and the default root image's). Without
     /// this, the architecture follows the PID-1 binary's ELF header.
     #[must_use]
@@ -641,8 +671,13 @@ impl SandboxBuilder {
     /// Finish building.
     #[must_use]
     pub fn build(self) -> Sandbox {
+        let c = &self.config;
+        let resources = crate::resources::Resources::new(c.ncpus, c.mem_bytes)
+            .with_max_cpus(c.max_cpus.unwrap_or(c.ncpus))
+            .with_max_memory(c.max_mem_bytes.unwrap_or(c.mem_bytes));
         Sandbox {
             config: self.config,
+            resources,
         }
     }
 
@@ -662,6 +697,7 @@ impl SandboxBuilder {
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     config: Config,
+    resources: crate::resources::Resources,
 }
 
 impl Sandbox {
@@ -673,6 +709,15 @@ impl Sandbox {
     #[must_use]
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The VM's CPUs and memory: a handle to change them from another
+    /// thread while [`Sandbox::run`] runs (see [`crate::resources`]). Set
+    /// before a run, they are what it boots with. Clones of this sandbox
+    /// share it.
+    #[must_use]
+    pub fn resources(&self) -> crate::resources::Resources {
+        self.resources.clone()
     }
 
     /// The guest's display, if it has one ([`SandboxBuilder::display`]): a
@@ -854,7 +899,7 @@ impl Sandbox {
         if let Some(policy) = &self.config.syscall_policy {
             kernel.set_syscall_policy(policy);
         }
-        kernel.set_ncpus(self.config.ncpus);
+        kernel.set_resources(self.resources.clone());
         let notices = self.install_io(&mut kernel, terminal);
         kernel.set_cwd(cwd);
         kernel.set_creds(uid, gid, &groups);
@@ -1138,7 +1183,7 @@ impl Sandbox {
 
         let mut kernel = Kernel::new(arch, self.build_mounts(self.resolve_lower()?));
         kernel.set_cpu_features(cpu);
-        kernel.set_ncpus(self.config.ncpus);
+        kernel.set_resources(self.resources.clone());
         let _ = self.install_io(&mut kernel, true);
         kernel.set_cwd(self.config.cwd.as_deref().unwrap_or("/work"));
         kernel.set_cmdline(argv);
@@ -1157,13 +1202,19 @@ impl Sandbox {
     fn guest_memory(&self) -> GuestMemory {
         if self.config.nvidia.is_some() {
             const NVIDIA_VSIZE: u64 = 1 << 46;
-            GuestMemory::new_split(
+            GuestMemory::new_growable(
                 crate::vcpu::mem::DEFAULT_GUEST_BASE,
                 NVIDIA_VSIZE,
-                self.config.mem_bytes.div_ceil(4096) * 4096,
+                self.resources.memory(),
+                self.resources.max_memory(),
             )
         } else {
-            GuestMemory::with_default_layout(self.config.mem_bytes)
+            GuestMemory::new_growable(
+                crate::vcpu::mem::DEFAULT_GUEST_BASE,
+                crate::vcpu::mem::DEFAULT_GUEST_VSIZE,
+                self.resources.memory(),
+                self.resources.max_memory(),
+            )
         }
     }
 
@@ -1288,8 +1339,14 @@ impl Sandbox {
             dev = dev.with_nvidia(host);
         }
         mounts.mount("/dev", Box::new(dev));
-        mounts.mount("/proc", Box::new(ProcFs::new(self.config.ncpus)));
-        mounts.mount("/sys", Box::new(SysFs::new(self.config.ncpus)));
+        mounts.mount(
+            "/proc",
+            Box::new(ProcFs::with_resources(self.resources.clone())),
+        );
+        mounts.mount(
+            "/sys",
+            Box::new(SysFs::with_resources(self.resources.clone())),
+        );
         mounts.mount(
             "/sys/fs/cgroup",
             Box::new(crate::fs::CgroupFs::new(

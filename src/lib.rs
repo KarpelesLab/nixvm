@@ -62,6 +62,7 @@ pub mod oci;
 #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
 pub mod oneshot;
 pub mod policy;
+pub mod resources;
 pub mod sandbox;
 pub mod snapshot;
 pub mod timing;
@@ -75,6 +76,7 @@ pub mod vm;
 pub mod wasm;
 
 pub use abi::Arch;
+pub use resources::{ResizeError, Resources};
 pub use sandbox::{Capture, Config, Network, RunOutcome, Sandbox};
 
 /// The crate's top-level error.

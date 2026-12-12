@@ -73,9 +73,12 @@ pub struct RestoreOptions {
     /// The backend to run it on; `None`: the best one there is for the
     /// guest's architecture ([`crate::vcpu::select`]).
     pub backend: Option<Box<dyn Backend>>,
-    /// Virtual CPUs; `None`: as many as it had.
+    /// Virtual CPUs online; `None`: as many as it had. The most it can be
+    /// given while it runs ([`crate::resources`], through
+    /// [`Kernel::resources`]) is what it had room for, or this if more.
     pub ncpus: Option<usize>,
-    /// Guest RAM in bytes; `None`: as much as it had.
+    /// Guest RAM in bytes; `None`: as much as it had. The most it can grow
+    /// to while it runs is what it had room for, or this if more.
     pub mem_bytes: Option<u64>,
     /// Restore even onto a CPU lacking a feature the guest could see, or
     /// with the monotonic clock behind where it was (the guest may then
@@ -95,6 +98,13 @@ impl RestoreOptions {
     #[must_use]
     pub fn ncpus(mut self, n: usize) -> Self {
         self.ncpus = Some(n);
+        self
+    }
+
+    /// Give the restored machine `bytes` of RAM.
+    #[must_use]
+    pub fn mem_bytes(mut self, bytes: u64) -> Self {
+        self.mem_bytes = Some(bytes);
         self
     }
 
@@ -722,6 +732,9 @@ impl Kernel {
     /// Take the snapshot: the machine is stopped (no CPU runs guest code).
     #[allow(clippy::too_many_lines)]
     fn snapshot_now(&self, w: &mut dyn Write, opts: &SnapshotOptions) -> Result<(), SnapshotError> {
+        // A resize asked for while it's taken waits for it to be done; one
+        // under way is done first. Never half of one.
+        let _no_resize = self.resources.hold();
         if let Some(b) = self.snapshot_blocker() {
             return Err(unsupported(b));
         }
@@ -1139,8 +1152,11 @@ impl Kernel {
             created_ns: crate::clock::now_unix().as_nanos() as u64,
             arch: arch_name(self.arch).into(),
             backend: self.backend_name.into(),
-            ncpus: self.ncpus as u32,
+            ncpus: self.resources.cpus() as u32,
             mem_bytes,
+            max_cpus: self.resources.max_cpus() as u32,
+            memory: self.resources.memory(),
+            max_memory: self.resources.max_memory(),
             cpu: cpu_id_image(&self.guest_cpu),
             clock: img::ClockImage {
                 monotonic_ns: crate::clock::now_monotonic().as_nanos() as u64,
@@ -1206,11 +1222,20 @@ impl Kernel {
     /// Run a restored machine: the scheduler drives its tasks until PID 1
     /// exits, as [`Kernel::run`] does a new one's. Returns PID 1's exit code.
     pub fn resume(&mut self) -> Result<i32, VcpuError> {
-        let code = if self.ncpus > 1 {
+        let smp = self.resources.max_cpus() > 1;
+        let pool = self.shared.get_mut().unwrap().spaces.first().map(|s| {
+            let m = s.lock().unwrap();
+            (m.allocator(), m.phys_arc())
+        });
+        if let Some((fa, phys)) = pool {
+            self.resources.attach(&fa, &phys);
+        }
+        let code = if smp {
             self.schedule_smp()
         } else {
             self.schedule_serial()
         };
+        self.resources.detach();
         super::stats::report(self.arch);
         code
     }
@@ -1306,7 +1331,22 @@ impl Kernel {
             img::MACHINE_COMPAT,
             |m: &MachineImage| m.compat,
         )?;
+        // Its CPUs and memory: as it had them, or as asked; the most they
+        // can be changed to while it runs is what it had room for, or what's
+        // asked if more.
         let ncpus = opts.ncpus.unwrap_or(manifest.ncpus as usize).clamp(1, 256);
+        let max_cpus = (manifest.max_cpus as usize).max(manifest.ncpus as usize);
+        let ram = opts
+            .mem_bytes
+            .unwrap_or(if manifest.memory != 0 {
+                manifest.memory
+            } else {
+                manifest.mem_bytes
+            })
+            .max(16 << 20);
+        let resources = crate::resources::Resources::new(ncpus, ram)
+            .with_max_cpus(max_cpus.max(ncpus))
+            .with_max_memory(manifest.max_memory.max(ram));
 
         // The filesystems, then the mount table over them.
         let nfs = machine.filesystems as usize;
@@ -1387,8 +1427,8 @@ impl Kernel {
                         .remove(&m.fs)
                         .ok_or_else(|| corrupt("a tmpfs mounted twice"))?,
                 ),
-                "proc" => Box::new(crate::fs::ProcFs::new(ncpus)),
-                "sysfs" => Box::new(crate::fs::SysFs::new(ncpus)),
+                "proc" => Box::new(crate::fs::ProcFs::with_resources(resources.clone())),
+                "sysfs" => Box::new(crate::fs::SysFs::with_resources(resources.clone())),
                 "devtmpfs" => Box::new(crate::fs::DevFs::new()),
                 "cgroup2" => Box::new(crate::fs::CgroupFs::new(
                     Arc::clone(&cgroups),
@@ -1422,13 +1462,17 @@ impl Kernel {
         }
 
         let mut kernel = Kernel::new(arch, mounts);
-        kernel.set_ncpus(ncpus);
+        kernel.set_resources(resources.clone());
         kernel.set_cpu_features(backend.cpu_features());
         kernel.set_guest_cpu(backend.name(), cpu);
 
         // Address spaces, all over one pool of RAM.
-        let mem_bytes = opts.mem_bytes.unwrap_or(manifest.mem_bytes).max(16 << 20);
-        let mut base = GuestMemory::with_default_layout(mem_bytes);
+        let mut base = GuestMemory::new_growable(
+            crate::vcpu::mem::DEFAULT_GUEST_BASE,
+            crate::vcpu::mem::DEFAULT_GUEST_VSIZE,
+            resources.memory(),
+            resources.max_memory(),
+        );
         base.set_guest_arch(arch)
             .map_err(|e| corrupt(format!("guest memory: {e:?}")))?;
         let mut spaces: Vec<GuestMemory> = Vec::new();
