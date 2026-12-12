@@ -150,6 +150,8 @@ record! {
         14 => pids_wrapped: bool,
         /// The host and domain names (`sethostname`), once looked at.
         15 => uts: Option<(String, String)>,
+        /// The sockets and network state; `None` (an older snapshot): none.
+        16 => net: Option<NetImage>,
     }
 }
 
@@ -488,5 +490,205 @@ record! {
     /// The end chunk: how many chunks came before it.
     pub struct End {
         1 => chunks: u64,
+    }
+}
+
+record! {
+    /// The socket table and the network's own state (area network). A
+    /// descriptor on a socket is an [`FdImage`] of kind `socket` whose
+    /// `index` is the socket's slot here and `pos` the end (`0`, or `1` for
+    /// a connection's accepting side).
+    pub struct NetImage {
+        /// Sockets by slot (slots keep their numbers: `socket:[N]`, and
+        /// what refers to one by slot); `None` for one that's gone.
+        1 => socks: Vec<Option<SockImage>>,
+        /// Listening sockets by routing key (`"0/tcp4:80"`), in the order a
+        /// `SO_REUSEPORT` group hands out connections.
+        2 => listeners: Vec<(String, Vec<u64>)>,
+        3 => next_listener: u64,
+        /// Bound datagram sockets by routing key (`"0/udp4:53"`).
+        4 => dgram_ports: Vec<(String, Vec<u64>)>,
+        5 => ping_ident: u16,
+        /// Network namespaces whose `lo` was set up or down.
+        6 => lo_state: Vec<(u32, bool)>,
+        7 => event_clock: u64,
+        8 => autobind_next: u32,
+        /// The egress backend the machine had, if any.
+        9 => egress: Option<EgressImage>,
+    }
+}
+
+record! {
+    /// One socket.
+    pub struct SockImage {
+        /// `AF_*`.
+        1 => domain: u16,
+        /// `idle`, `listener`, `pair` (a connection, both ends), `dgram`,
+        /// `netlink`, or `host` (a connection bridged to the host: restored
+        /// reset).
+        2 => kind: String,
+        3 => netns: u32,
+        4 => nonblock: bool,
+        5 => opts: SockOptsImage,
+        /// Open references (descriptors) while it isn't a connection.
+        6 => refs: u64,
+        7 => edge_seq: u64,
+        8 => last_event: u64,
+        9 => seqpacket: bool,
+        /// `idle`: the address it's bound to; `listener`: the one it listens on.
+        10 => addr: Option<AddrImage>,
+        /// `listener`: the connections waiting for `accept` (slots).
+        11 => backlog: Vec<u64>,
+        /// `listener`: who called `listen`.
+        12 => cred: Option<CredImage>,
+        13 => pair: Option<PairImage>,
+        14 => dgram: Option<DgramImage>,
+        15 => netlink: Option<NetlinkImage>,
+        16 => host: Option<HostSockImage>,
+    }
+}
+
+record! {
+    /// A socket's options (`setsockopt`) and pending error.
+    pub struct SockOptsImage {
+        1 => reuseaddr: bool,
+        2 => reuseport: bool,
+        3 => keepalive: bool,
+        4 => broadcast: bool,
+        5 => nodelay: bool,
+        6 => v6only: bool,
+        7 => linger_on: bool,
+        8 => linger_secs: i32,
+        /// `SO_RCVTIMEO`/`SO_SNDTIMEO`: `struct timeval`, as set.
+        9 => rcvtimeo: Bytes,
+        10 => sndtimeo: Bytes,
+        11 => rcvbuf: u32,
+        12 => sndbuf: u32,
+        13 => tos: u32,
+        /// `SO_ERROR`.
+        14 => error: i32,
+        /// Every other option set, by `[level, optname]`, as set.
+        15 => extra: Vec<(Vec<u64>, Bytes)>,
+    }
+}
+
+record! {
+    /// A socket address: an `AF_UNIX` name, or an inet one.
+    pub struct AddrImage {
+        1 => unix: Option<String>,
+        2 => inet: Option<InetImage>,
+    }
+}
+
+record! {
+    /// An `AF_INET`/`AF_INET6` address and port.
+    pub struct InetImage {
+        1 => v6: bool,
+        2 => port: u16,
+        /// 16 bytes (an IPv4 address in the first 4).
+        3 => ip: Bytes,
+    }
+}
+
+record! {
+    /// The process a socket's peer credentials name.
+    pub struct CredImage {
+        1 => pid: i32,
+        2 => uid: u32,
+        3 => gid: u32,
+    }
+}
+
+record! {
+    /// A connection inside the machine: both ends, each field a pair
+    /// `[end 0, end 1]` (end 0 connected, end 1 accepted).
+    pub struct PairImage {
+        /// What's queued toward each end.
+        1 => to: Vec<Bytes>,
+        2 => refs: Vec<u64>,
+        3 => shut_wr: Vec<bool>,
+        4 => shut_rd: Vec<bool>,
+        5 => nonblock: Vec<bool>,
+        6 => addrs: Vec<Option<InetImage>>,
+        7 => v6_view: Vec<bool>,
+        8 => connect_pending: Vec<bool>,
+        9 => cred: Vec<CredImage>,
+        10 => sender: Vec<CredImage>,
+    }
+}
+
+record! {
+    /// A datagram socket (UDP, ICMP).
+    pub struct DgramImage {
+        1 => local: Option<InetImage>,
+        2 => peer: Option<InetImage>,
+        3 => queue: Vec<DatagramImage>,
+        4 => queued_bytes: u64,
+        /// It had a host socket (egress): one is opened afresh on restore
+        /// (on another host port; what was in flight is lost, as UDP allows).
+        5 => host: bool,
+        /// An ICMP socket: raw, and its echo identifier.
+        6 => icmp: Option<(bool, u16)>,
+        /// Multicast groups joined.
+        7 => groups: Vec<InetImage>,
+    }
+}
+
+record! {
+    /// A queued datagram.
+    pub struct DatagramImage {
+        1 => from: AddrImage,
+        2 => payload: Bytes,
+    }
+}
+
+record! {
+    /// An `AF_NETLINK` socket.
+    pub struct NetlinkImage {
+        1 => pid: u32,
+        2 => sotype: u64,
+        3 => protocol: u64,
+        /// Replies not read yet.
+        4 => queue: Vec<Bytes>,
+    }
+}
+
+record! {
+    /// A connection that was bridged to the host. It can't move with the
+    /// machine: restored, it is reset (the guest's next call on it fails
+    /// with `ECONNRESET`, `poll` says `POLLERR|POLLHUP`), after what it had
+    /// received and the guest hadn't read yet.
+    pub struct HostSockImage {
+        1 => peer: InetImage,
+        2 => wr_shut: bool,
+        3 => nonblock: bool,
+        4 => connecting: bool,
+        /// Received, not read yet by the guest.
+        5 => unread: Bytes,
+    }
+}
+
+record! {
+    /// The egress backend ([`crate::kernel::egress::EgressState`]).
+    pub struct EgressImage {
+        /// `host` for nixvm's own; empty for the embedder's, which a restore
+        /// must be given.
+        1 => backend: String,
+        /// The allowlist over it: its patterns, and whether it lets through
+        /// connections that name no host.
+        2 => allowlist: Option<(Vec<String>, bool)>,
+        /// What allowed names resolved to.
+        3 => remembered: Vec<RememberedImage>,
+    }
+}
+
+record! {
+    /// An address an allowed name resolved to.
+    pub struct RememberedImage {
+        1 => name: String,
+        /// 4 or 16 bytes.
+        2 => addr: Bytes,
+        3 => expires_in_ns: u64,
+        4 => used_ago_ns: u64,
     }
 }

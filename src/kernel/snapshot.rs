@@ -82,8 +82,17 @@ pub struct RestoreOptions {
     pub mem_bytes: Option<u64>,
     /// Restore even onto a CPU lacking a feature the guest could see, or
     /// with the monotonic clock behind where it was (the guest may then
-    /// crash, or see time go backwards).
+    /// crash, or see time go backwards). Also: restore a machine that had an
+    /// embedder's network backend without one (loopback only).
     pub force: bool,
+    /// The network backend the restored machine reaches out through
+    /// ([`super::egress`]). `None`: the one it had, made again — nixvm's
+    /// host network, and an allowlist over it with the addresses its names
+    /// resolved to; a machine that had an embedder's own backend can't
+    /// make it, and is refused unless given one (or forced). Given one, it
+    /// replaces what the machine had, taking what the snapshot remembered
+    /// ([`super::egress::Egress::load_state`]).
+    pub egress: Option<Box<dyn super::egress::Egress>>,
 }
 
 impl RestoreOptions {
@@ -114,6 +123,13 @@ impl RestoreOptions {
         self.force = yes;
         self
     }
+
+    /// Reach out through `egress` (see the field of that name).
+    #[must_use]
+    pub fn egress(mut self, egress: Box<dyn super::egress::Egress>) -> Self {
+        self.egress = Some(egress);
+        self
+    }
 }
 
 impl std::fmt::Debug for RestoreOptions {
@@ -123,6 +139,7 @@ impl std::fmt::Debug for RestoreOptions {
             .field("ncpus", &self.ncpus)
             .field("mem_bytes", &self.mem_bytes)
             .field("force", &self.force)
+            .field("egress", &self.egress)
             .finish()
     }
 }
@@ -680,7 +697,8 @@ impl Kernel {
             | Fd::PipeRead(_, None)
             | Fd::PipeWrite(_, None) => None,
             Fd::PipeRead(..) | Fd::PipeWrite(..) => Some("a named FIFO".into()),
-            Fd::Socket { .. } => Some("a socket".into()),
+            // The socket table says what it holds (`Net::snapshot_blocker`).
+            Fd::Socket { .. } => None,
             Fd::Eventfd(_) => Some("an eventfd".into()),
             Fd::Signalfd(_) => Some("a signalfd".into()),
             Fd::Timerfd(_) => Some("a timerfd".into()),
@@ -806,6 +824,9 @@ impl Kernel {
             }
             mem.snapshot_runs().map_err(unsupported)?;
         }
+        if let Some(why) = self.net.lock().unwrap().snapshot_blocker() {
+            return Err(unsupported(why));
+        }
 
         // Nothing stands in the way: bring the tasks to a stop.
         Self::quiesce_tasks(&mut sh)?;
@@ -873,6 +894,12 @@ impl Kernel {
                         (if read { "pipe-r" } else { "pipe-w" }).clone_into(&mut f.kind);
                         let n = pipe_map.len() as u64;
                         f.index = *pipe_map.entry(*i).or_insert(n);
+                    }
+                    // Its slot in `MachineImage::net`, and which end.
+                    Fd::Socket { sock, end } => {
+                        "socket".clone_into(&mut f.kind);
+                        f.index = *sock as u64;
+                        f.pos = *end as u64;
                     }
                     other => return Err(unsupported(format!("a {other:?} descriptor"))),
                 }
@@ -1143,6 +1170,7 @@ impl Kernel {
                 .uts_namespaces
                 .get(&0)
                 .map(|u| (u.hostname.clone(), u.domainname.clone())),
+            net: Some(self.net.lock().unwrap().snapshot_image()),
         };
         drop(sh);
 
@@ -1347,6 +1375,7 @@ impl Kernel {
         let resources = crate::resources::Resources::new(ncpus, ram)
             .with_max_cpus(max_cpus.max(ncpus))
             .with_max_memory(manifest.max_memory.max(ram));
+        let egress = Self::restore_egress(&machine, opts.egress, opts.force)?;
 
         // The filesystems, then the mount table over them.
         let nfs = machine.filesystems as usize;
@@ -1523,11 +1552,51 @@ impl Kernel {
         }
 
         kernel.load_machine(&machine, spaces, backend.as_ref())?;
+        kernel.net.get_mut().unwrap().reattach(egress);
         Ok(Restored {
             kernel,
             backend,
             manifest,
         })
+    }
+
+    /// The network backend a restored machine gets (area network): the one
+    /// the restorer gave (taking what the snapshot remembered), else the
+    /// one it had, made again. A machine that had an embedder's own backend
+    /// is refused without one, unless forced (then it's loopback only).
+    fn restore_egress(
+        m: &MachineImage,
+        given: Option<Box<dyn super::egress::Egress>>,
+        force: bool,
+    ) -> Result<Option<Box<dyn super::egress::Egress>>, SnapshotError> {
+        let state =
+            match m.net.as_ref().and_then(|n| n.egress.as_ref()) {
+                Some(e) => Some(super::net::egress_state(e).map_err(|e| {
+                    SnapshotError::Incompatible(format!("its network allowlist: {e}"))
+                })?),
+                None => None,
+            };
+        if let Some(e) = given {
+            if let Some(s) = &state {
+                e.load_state(s);
+            }
+            return Ok(Some(e));
+        }
+        let Some(state) = state else {
+            return Ok(None);
+        };
+        match super::egress::from_state(&state) {
+            Some(e) => Ok(Some(e)),
+            None if force => Ok(None),
+            None => Err(SnapshotError::Incompatible(format!(
+                "it had a network backend {} (give one in RestoreOptions::egress, or restore \
+                 with force for loopback only)",
+                match state.backend.as_deref() {
+                    Some(b) => format!("(`{b}`) this nixvm can't make"),
+                    None => "of its embedder's".into(),
+                }
+            ))),
+        }
     }
 
     /// Put a snapshot's tasks, descriptors and pipes into this new machine.
@@ -1539,6 +1608,14 @@ impl Kernel {
         backend: &dyn Backend,
     ) -> Result<(), SnapshotError> {
         let now_unix = poll::now_ns();
+        // Sockets.
+        let nsocks = match &m.net {
+            Some(n) => {
+                self.net.get_mut().unwrap().load_image(n)?;
+                n.socks.len()
+            }
+            None => 0,
+        };
         // Pipes.
         {
             let pipes = self.pipes.get_mut().unwrap();
@@ -1603,6 +1680,18 @@ impl Kernel {
                     },
                     "pipe-r" => Fd::PipeRead(pipe()?, None),
                     "pipe-w" => Fd::PipeWrite(pipe()?, None),
+                    "socket" => {
+                        let sock = f.index as usize;
+                        let live = sock < nsocks
+                            && m.net.as_ref().is_some_and(|n| n.socks[sock].is_some());
+                        if !live || f.pos > 1 {
+                            return Err(corrupt("a descriptor of no socket"));
+                        }
+                        Fd::Socket {
+                            sock,
+                            end: f.pos as usize,
+                        }
+                    }
                     other => {
                         return Err(SnapshotError::Incompatible(format!(
                             "a descriptor of kind `{other}`"
@@ -1908,6 +1997,7 @@ fn describe_fd(fd: &Fd) -> String {
         Fd::Dir { path, .. } => format!("{path} (directory)"),
         Fd::PipeRead(i, _) => format!("pipe:[{i}] (read end)"),
         Fd::PipeWrite(i, _) => format!("pipe:[{i}] (write end)"),
+        Fd::Socket { sock, .. } => format!("socket:[{sock}]"),
         other => format!("{other:?}"),
     }
 }

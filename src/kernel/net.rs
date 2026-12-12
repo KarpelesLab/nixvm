@@ -34,6 +34,8 @@ use super::{Fd, Kernel, ServiceCtx, err};
 
 mod served;
 pub use served::{ServedFd, ServedRecv};
+mod snapshot;
+pub(crate) use snapshot::egress_state;
 
 /// One received message. Returned by [`Kernel::recv_message`].
 struct RecvMsg {
@@ -756,6 +758,10 @@ struct HostSock {
     /// destructive) and the guest hasn't read yet: later reads return them
     /// first, and they count for `POLLIN` and `FIONREAD`.
     peeked: Vec<u8>,
+    /// The machine was restored from a snapshot since this connection was
+    /// made, which reset it (`conn` is an [`super::egress::ResetConn`]):
+    /// once `peeked` is read, `poll` says `POLLERR|POLLHUP`.
+    reset: bool,
 }
 
 // Only `peer` is meaningful in a dump; the boxed conn and flags are noise.
@@ -2716,6 +2722,7 @@ impl Kernel {
                     connecting: pending,
                     linger_until: None,
                     peeked: Vec::new(),
+                    reset: false,
                 });
                 match (pending, nonblock) {
                     (false, _) => 0,
@@ -3592,6 +3599,13 @@ impl Kernel {
         let mut mask = if h.wr_shut { 0 } else { POLLOUT };
         if !h.peeked.is_empty() || h.conn.poll_readable() {
             mask |= POLLIN;
+        }
+        if h.reset && h.peeked.is_empty() {
+            // Reset by a restore: what Linux shows of a connection the peer
+            // reset (once what had arrived before is read).
+            const POLLERR: u32 = 0x8;
+            const POLLHUP: u32 = 0x10;
+            mask |= POLLIN | POLLOUT | POLLERR | POLLHUP;
         }
         Some(mask)
     }

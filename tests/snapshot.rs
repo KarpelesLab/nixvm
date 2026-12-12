@@ -30,7 +30,14 @@ fn built() -> Option<&'static Path> {
     DIR.get_or_init(|| {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("snapshot_guests");
         std::fs::create_dir_all(&dir).unwrap();
-        for name in ["snap_basic", "snap_threads", "snap_block", "snap_refuse"] {
+        for name in [
+            "snap_basic",
+            "snap_threads",
+            "snap_block",
+            "snap_refuse",
+            "snap_net",
+            "snap_egress",
+        ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])
                 .arg(dir.join(name))
@@ -618,6 +625,164 @@ fn a_snapshot_restores_in_another_process() {
         text.contains("pid 1") && text.contains("/tmp/data.txt"),
         "{text}"
     );
+}
+
+/// Sockets inside the machine carry on across a snapshot: a TCP server and
+/// client mid-conversation, a connection waiting to be accepted that sent
+/// and half-closed, IPv6, queued UDP datagrams with their sources, socket
+/// options — on every backend, serial and SMP.
+#[test]
+fn sockets_restore_in_process_and_across_backends() {
+    let Some(elf) = program("snap_net") else {
+        return;
+    };
+    let (code, out) = run_plain(&elf, backend("interp").unwrap(), 1);
+    assert_eq!(code, 0, "{out}");
+    for line in [
+        "s1 peek: 9 hellolate",
+        "s1: hellolate",
+        "c1: world",
+        "c1 opts: nodelay=1 rcvbuf=131072",
+        "c1 rcvtimeo: 7.250000",
+        "l: reuseaddr=1 acceptconn=1 port=7777",
+        "s2: peer is c2: 1",
+        "s2: 7 pending",
+        "s2 eof: 0",
+        "c2: 3 bye",
+        "s6: 3 six",
+        "s6 again: -1 EAGAIN",
+        "s6 nonblock: 1",
+        "u1: 2 d1 from 7779",
+        "u1: 3 dg2 from 7779",
+        "u1: 0  from 7779",
+        "u1: -1  from -11",
+        "c3 connect: 0",
+        "s3: 5 again",
+    ] {
+        assert!(out.contains(line), "no `{line}` in:\n{out}");
+    }
+    for from in backends() {
+        round_trip("snap_net", from, 1, &backends());
+    }
+    round_trip("snap_net", "kvm", 2, &["kvm", "interp"]);
+    round_trip("snap_net", "interp", 2, &["interp"]);
+}
+
+/// The test's egress: the guest's 203.0.113.7:443 is `port` on this host's
+/// loopback.
+#[derive(Debug)]
+struct ToLocal(u16);
+
+impl nixvm::kernel::egress::Egress for ToLocal {
+    fn connect_tcp(
+        &self,
+        ip: [u8; 16],
+        v6: bool,
+        port: u16,
+    ) -> std::io::Result<Box<dyn nixvm::kernel::egress::HostConn>> {
+        assert!(!v6 && ip[..4] == [203, 0, 113, 7] && port == 443);
+        let mut lo = [0u8; 16];
+        lo[..4].copy_from_slice(&[127, 0, 0, 1]);
+        nixvm::kernel::egress::HostEgress.connect_tcp(lo, false, self.0)
+    }
+    fn open_udp(&self) -> std::io::Result<Box<dyn nixvm::kernel::egress::HostDgram>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// A listener on this host's loopback that greets each connection once it
+/// said "hi", then holds it open until the listener is dropped.
+fn greeter() -> (
+    u16,
+    std::thread::JoinHandle<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    use std::io::Read;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (done, stop) = std::sync::mpsc::channel::<()>();
+    let t = std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        let mut hi = [0u8; 2];
+        c.read_exact(&mut hi).unwrap();
+        assert_eq!(&hi, b"hi");
+        c.write_all(b"greeting").unwrap();
+        let _ = stop.recv();
+    });
+    (port, t, done)
+}
+
+/// A connection to the host can't move with the machine: restored, it's
+/// reset — what had arrived reads first, then `POLLERR|POLLHUP` and
+/// `ECONNRESET`, never a hang. A machine that had an embedder's backend
+/// needs one to restore (or force), and in-VM sockets beside it carry on.
+#[test]
+fn a_host_connection_is_reset_on_restore() {
+    let Some(elf) = program("snap_egress") else {
+        return;
+    };
+    let want = "read: 8 greeting\npoll: 1 err=1 hup=1\nread again: -1 ECONNRESET\n\
+                write: -1 ECONNRESET\nloopback: 4 self\n";
+    let mut cases: Vec<(&str, usize)> = backends().into_iter().map(|b| (b, 1)).collect();
+    cases.extend([("kvm", 2), ("interp", 2)]);
+    for (from, ncpus) in cases {
+        let Some(b) = backend(from) else { continue };
+        let (port, host, done) = greeter();
+        let Boot {
+            mut kernel,
+            vcpu,
+            mem,
+            out,
+            _backend,
+        } = boot(&elf, b, ncpus);
+        kernel.set_egress(Box::new(ToLocal(port)));
+        let handle = kernel.snapshot_handle();
+        let snap = Out::default();
+        std::thread::scope(|s| {
+            let run = s.spawn(|| kernel.run(vcpu, mem));
+            wait_ready(&out);
+            handle
+                .request(Box::new(snap.clone()), SnapshotOptions::default(), true)
+                .expect("snapshot");
+            let r = run.join().unwrap();
+            assert!(matches!(r, Err(VcpuError::Stopped)), "{r:?}");
+        });
+        drop(kernel);
+        let _ = done.send(());
+        host.join().unwrap();
+        let snap = snap.0.lock().unwrap().clone();
+
+        // The embedder's backend can't be made again: refused without one.
+        let err = Kernel::restore(
+            &snap[..],
+            RestoreOptions::default().backend(backend(from).unwrap()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, SnapshotError::Incompatible(m) if m.contains("network backend")),
+            "{err}"
+        );
+        for target in backends() {
+            let Some(b) = backend(target) else { continue };
+            // The interpreter's CPU check needs forcing (see `round_trip`).
+            let opts = RestoreOptions::default()
+                .backend(b)
+                .force(from == "interp" && target != "interp")
+                .egress(Box::new(ToLocal(1)));
+            let (code, got) = restore_and_run_with(&snap, opts);
+            assert_eq!(
+                (code, got.as_str()),
+                (0, want),
+                "{from} x{ncpus} -> {target}"
+            );
+            eprintln!("snap_egress: {from} x{ncpus} -> {target}: ok");
+        }
+        // Forced without a backend: loopback only, the same reset.
+        let opts = RestoreOptions::default()
+            .backend(backend("interp").unwrap())
+            .force(true);
+        assert_eq!(restore_and_run_with(&snap, opts), (0, want.to_string()));
+    }
 }
 
 /// The fixture: a snapshot written by nixvm 0.0.16 of `snap_tiny` asleep.

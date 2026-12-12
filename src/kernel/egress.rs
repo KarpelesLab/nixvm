@@ -261,6 +261,113 @@ pub trait Egress: Send + Debug {
     fn link(&self) -> Option<Link> {
         None
     }
+    /// What a snapshot of the machine keeps of this backend
+    /// (docs/snapshot.md): which backend it is, when a restore can make it
+    /// again by itself ([`EgressState::backend`]), and what it learnt that
+    /// the guest relies on (an allowlist's resolved addresses). The default
+    /// says it's the embedder's own, which a restore must be given
+    /// ([`RestoreOptions::egress`](crate::kernel::RestoreOptions::egress())).
+    /// A wrapper adds its part to its backend's.
+    fn save_state(&self) -> EgressState {
+        EgressState::default()
+    }
+    /// Take back what [`Self::save_state`] gave, in a restored machine
+    /// (into a backend made afresh, or the one the restorer supplied). The
+    /// default ignores it. A wrapper passes it on to its backend.
+    fn load_state(&self, state: &EgressState) {
+        let _ = state;
+    }
+}
+
+/// What a snapshot keeps of an [`Egress`] ([`Egress::save_state`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EgressState {
+    /// The backend, when a restore can make it again by itself: `"host"`
+    /// for [`HostEgress`](crate::kernel::egress::HostEgress). `None`: the
+    /// embedder's own, which the restorer must supply.
+    pub backend: Option<String>,
+    /// The allowlist over it ([`NameAllowlist::wrap`]), if any.
+    pub allowlist: Option<NameAllowlist>,
+    /// What allowed names resolved to, still remembered.
+    pub remembered: Vec<Remembered>,
+}
+
+/// An address an allowed name resolved to, as an [`Allowlisted`] backend
+/// remembers it (see [`EgressState`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Remembered {
+    /// The name (lower-case, no trailing dot).
+    pub name: String,
+    /// The address it resolved to.
+    pub addr: std::net::IpAddr,
+    /// How long it stays remembered from when the state was saved.
+    pub expires_in: std::time::Duration,
+    /// How long before the state was saved it was last resolved or used.
+    pub used_ago: std::time::Duration,
+}
+
+impl Remembered {
+    /// `name` resolved to `addr`, remembered for `expires_in` more.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        addr: std::net::IpAddr,
+        expires_in: std::time::Duration,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            addr,
+            expires_in,
+            used_ago: std::time::Duration::ZERO,
+        }
+    }
+}
+
+/// Make the backend `state` names afresh (with what it remembered), for a
+/// restored machine; `None` for one only its embedder can make.
+#[must_use]
+pub fn from_state(state: &EgressState) -> Option<Box<dyn Egress>> {
+    let base: Box<dyn Egress> = match state.backend.as_deref() {
+        #[cfg(not(target_arch = "wasm32"))]
+        Some("host") => Box::new(HostEgress),
+        _ => return None,
+    };
+    let e: Box<dyn Egress> = match &state.allowlist {
+        Some(list) => Box::new(list.wrap(base)),
+        None => base,
+    };
+    e.load_state(state);
+    Some(e)
+}
+
+/// A connection that was bridged to the host when the machine was
+/// snapshotted: it can't move with the machine, so the restored guest finds
+/// it reset (`ECONNRESET` once, then end of file; every send fails).
+#[derive(Debug, Default)]
+pub(crate) struct ResetConn {
+    reported: bool,
+}
+
+impl HostConn for ResetConn {
+    fn recv(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        if std::mem::replace(&mut self.reported, true) {
+            Ok(0)
+        } else {
+            Err(io::ErrorKind::ConnectionReset.into())
+        }
+    }
+    fn send(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::ConnectionReset.into())
+    }
+    fn shutdown_write(&mut self) {}
+    fn poll_readable(&mut self) -> bool {
+        true
+    }
+    fn poll_connect(&mut self) -> io::Result<bool> {
+        Err(io::ErrorKind::ConnectionReset.into())
+    }
 }
 
 /// Whether egress refuses destination `ip` (`v6`: an IPv6 address, else
@@ -349,6 +456,14 @@ impl Egress for Guarded {
 
     fn udp_allowed(&self, ip: [u8; 16], v6: bool, port: u16) -> bool {
         self.0.udp_allowed(ip, v6, port)
+    }
+
+    fn save_state(&self) -> EgressState {
+        self.0.save_state()
+    }
+
+    fn load_state(&self, state: &EgressState) {
+        self.0.load_state(state);
     }
 }
 
@@ -451,6 +566,13 @@ mod native {
                 let v6 = host_routes(true).then_some((GUEST_V6, 64));
                 (v4.is_some() || v6.is_some()).then_some(Link { mtu: 1500, v4, v6 })
             })
+        }
+
+        fn save_state(&self) -> super::EgressState {
+            super::EgressState {
+                backend: Some("host".into()),
+                ..super::EgressState::default()
+            }
         }
     }
 

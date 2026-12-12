@@ -125,6 +125,23 @@ impl NameAllowlist {
         self.exact.is_empty() && self.suffixes.is_empty()
     }
 
+    /// The patterns on the list, as [`Self::allow`] takes them (names, then
+    /// `*.` ones), in order.
+    #[must_use]
+    pub fn patterns(&self) -> Vec<String> {
+        self.exact
+            .iter()
+            .cloned()
+            .chain(self.suffixes.iter().map(|s| format!("*{s}")))
+            .collect()
+    }
+
+    /// Whether [`Self::allow_by_address`] is on.
+    #[must_use]
+    pub fn allows_by_address(&self) -> bool {
+        self.by_address
+    }
+
     /// This list over `inner`, the backend that carries what it lets through.
     #[must_use]
     pub fn wrap(&self, inner: Box<dyn Egress>) -> Allowlisted {
@@ -355,6 +372,55 @@ impl Egress for Allowlisted {
 
     fn udp_allowed(&self, ip: [u8; 16], v6: bool, port: u16) -> bool {
         port == 53 && self.inner.udp_allowed(ip, v6, port)
+    }
+
+    fn save_state(&self) -> super::EgressState {
+        let mut s = self.inner.save_state();
+        s.allowlist = Some((*self.list).clone());
+        let now = clock_now();
+        let seen = locked(&self.seen);
+        for (addr, names) in &seen.names {
+            for (name, stamp) in names {
+                if stamp.expires > now {
+                    let mut r = super::Remembered::new(name.clone(), *addr, stamp.expires - now);
+                    r.used_ago = now.saturating_sub(stamp.used);
+                    s.remembered.push(r);
+                }
+            }
+        }
+        // Stable, for snapshots that compare equal.
+        s.remembered
+            .sort_by(|a, b| (&a.name, a.addr).cmp(&(&b.name, b.addr)));
+        s
+    }
+
+    /// Remember again what `state` says allowed names resolved to (those
+    /// this list allows; a name taken off it stays forgotten), each for as
+    /// long as it had left, and then hand `state` to the backend.
+    fn load_state(&self, state: &super::EgressState) {
+        let now = clock_now();
+        let mut seen = locked(&self.seen);
+        for r in &state.remembered {
+            if !self.list.allows(&r.name) || r.expires_in.is_zero() {
+                continue;
+            }
+            let names = seen.names.entry(canonical(r.addr)).or_default();
+            let fresh = !names.contains_key(&r.name);
+            let stamp = names.entry(r.name.clone()).or_insert(Stamp {
+                expires: now,
+                used: now,
+            });
+            stamp.expires = stamp.expires.max(now + r.expires_in.min(TTL_CEILING));
+            stamp.used = now.saturating_sub(r.used_ago);
+            if fresh {
+                seen.count += 1;
+            }
+        }
+        if seen.count > MAX_SEEN {
+            seen.evict(now);
+        }
+        drop(seen);
+        self.inner.load_state(state);
     }
 }
 

@@ -68,6 +68,14 @@ impl Egress for Intercept {
     fn udp_allowed(&self, ip: [u8; 16], v6: bool, port: u16) -> bool {
         lock(&self.0).udp_allowed(ip, v6, port)
     }
+
+    fn save_state(&self) -> super::EgressState {
+        lock(&self.0).save_state()
+    }
+
+    fn load_state(&self, state: &super::EgressState) {
+        lock(&self.0).load_state(state);
+    }
 }
 
 /// Whether `e` ends a connection (anything but "not now").
