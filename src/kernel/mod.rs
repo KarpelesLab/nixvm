@@ -36,9 +36,11 @@ mod compat;
 mod cputimer;
 #[cfg(feature = "darwin")]
 mod darwin;
+mod devices;
 #[cfg(feature = "gpu")]
 mod drm;
 pub mod egress;
+pub mod evdev;
 mod fcntl;
 mod fd;
 mod fs_ext;
@@ -46,6 +48,7 @@ mod futex;
 mod hostio;
 mod hwbp;
 mod ipc;
+pub mod kms;
 mod mem_syscalls;
 mod mqueue;
 mod net;
@@ -81,6 +84,7 @@ mod xattr;
 pub mod snapshot;
 pub use snapshot::{RestoreOptions, Restored, SnapshotHandle, SnapshotOptions};
 
+pub use devices::ConsoleDevices;
 pub use fd::{Fd, FdTable, FifoOpen, FileOffset};
 pub use net::{ServedFd, ServedRecv};
 
@@ -2149,6 +2153,12 @@ pub struct Kernel {
     /// ([`Kernel::attach_gpu`]).
     #[cfg(feature = "gpu")]
     gpu: std::sync::OnceLock<crate::gpu::GpuDevice>,
+    /// The nodes attached devices add to `/dev` and `/sys`
+    /// ([`Kernel::add_dev_nodes`]).
+    devnodes: Mutex<crate::fs::devnodes::DevNodes>,
+    /// The KMS display and input devices, once attached
+    /// ([`Kernel::attach_console_devices`]).
+    console_devs: std::sync::OnceLock<devices::ConsoleDevices>,
     /// The host's NVIDIA driver, once given ([`Kernel::attach_nvidia`]).
     #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
     nvidia: std::sync::OnceLock<nvidia::NvState>,
@@ -2899,6 +2909,8 @@ impl Kernel {
             services: Mutex::new(Vec::new()),
             #[cfg(feature = "gpu")]
             gpu: std::sync::OnceLock::new(),
+            devnodes: Mutex::new(crate::fs::devnodes::DevNodes::default()),
+            console_devs: std::sync::OnceLock::new(),
             #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
             nvidia: std::sync::OnceLock::new(),
             has_services: std::sync::atomic::AtomicBool::new(false),
@@ -9016,6 +9028,7 @@ impl Kernel {
             Some(Fd::PtyMaster(..) | Fd::PtySlave(..)) => {
                 self.write_pty_fd(cx, fd, buf, count, mem)
             }
+            Some(Fd::Device(d)) => d.clone().write(cx, buf, count, mem),
             _ => self.write_shared_fd(cx, fd, buf, count, mem),
         }
     }
@@ -9332,6 +9345,10 @@ impl Kernel {
                 self.read_pollfd_fd(&mut pf, cx, fd, buf, count, mem)
             }
             Some(Fd::PtyMaster(..) | Fd::PtySlave(..)) => self.read_pty_fd(cx, fd, buf, count, mem),
+            Some(Fd::Device(d)) => {
+                let d = d.clone();
+                d.read(cx, buf, count, mem)
+            }
             // A pidfd carries no data — `read` is EINVAL (it is only pollable).
             Some(Fd::Pidfd(..) | Fd::Namespace { .. }) => err(Errno::EINVAL),
             // Nor does an NVIDIA device (the driver has no `read`): its events
@@ -11031,6 +11048,13 @@ impl Kernel {
             }
             return self.pty_ioctl(n, master, req, arg, mem);
         }
+        // The KMS display's (`'d'`), the input devices' (`'E'`), a dma-buf's
+        // (`'b'`); the generic ones (`FIONBIO`, …) below.
+        if let Fd::Device(d) = &f
+            && matches!((req >> 8) & 0xff, 0x64 | 0x45 | 0x62)
+        {
+            return d.ioctl(cx, req, arg, mem);
+        }
         // The GPU's render node answers its DRM ioctls.
         #[cfg(feature = "gpu")]
         if let Fd::Drm(file) = &f
@@ -11435,6 +11459,7 @@ impl Kernel {
                 self.host_out
                     .set_nonblock(Self::host_stream(f).unwrap_or(0), nb);
             }
+            Fd::Device(d) => d.set_nonblock(nb),
             _ => {}
         }
     }
@@ -11454,6 +11479,7 @@ impl Kernel {
             Fd::Stdout | Fd::Stderr | Fd::Tty => {
                 self.host_out.nonblock(Self::host_stream(f).unwrap_or(0))
             }
+            Fd::Device(d) => d.nonblock(),
             _ => false,
         }
     }
@@ -11597,6 +11623,9 @@ impl Kernel {
         if abs == crate::gpu::nodes::RENDER_NODE
             && let Some(fd) = self.open_render_node(cx, flags)
         {
+            return fd;
+        }
+        if let Some(fd) = self.open_console_device(cx, &abs, flags) {
             return fd;
         }
         #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
@@ -12066,6 +12095,9 @@ impl Kernel {
             }
             return newpos;
         }
+        if let Some(Fd::Device(d)) = cx.cur.fds.get(fd as i32) {
+            return d.lseek(offset, whence);
+        }
         // A dma-buf seeks only to say how big it is (`SEEK_END`), or back to
         // the start.
         #[cfg(feature = "gpu")]
@@ -12212,6 +12244,7 @@ impl Kernel {
                 inode: f.inode(),
                 ..stat::char_device_attrs()
             },
+            Some(Fd::Device(d)) => d.attrs(),
             // The render node: a character device, 226:128.
             #[cfg(feature = "gpu")]
             Some(Fd::Drm(_)) => Attrs {
@@ -13012,6 +13045,8 @@ impl Kernel {
         // A GPU buffer object: the render node at the offset `MAP` gave.
         #[cfg(feature = "gpu")]
         let mut drm_obj = None;
+        // The KMS display's dumb buffers, a dma-buf of one.
+        let mut dev_obj = None;
         // An NVIDIA device: its memory, through the proxy.
         #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
         let mut nv_file = None;
@@ -13023,6 +13058,13 @@ impl Kernel {
                         return err(Errno::EINVAL);
                     }
                     nv_file = Some(file.clone());
+                    None
+                }
+                Some(Fd::Device(d)) => {
+                    let Some(m) = d.mapping(offset, len) else {
+                        return err(Errno::EINVAL);
+                    };
+                    dev_obj = Some((m, d.path()));
                     None
                 }
                 #[cfg(feature = "gpu")]
@@ -13131,6 +13173,21 @@ impl Kernel {
         #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
         if let Some(file) = nv_file {
             return self.nvidia_mmap(cx, &file, base, len, prot, offset, mem);
+        }
+        if let Some(((obj, pgoff), name)) = dev_obj {
+            let map = crate::vcpu::filemap::FileMap {
+                obj: Some(obj),
+                pgoff,
+                shared,
+                maywrite: true,
+                name: name.into(),
+                dev: 6,
+                ino: 0x4456_f000,
+            };
+            if mem.map_file(base, len, prot, map).is_err() {
+                return err(Errno::ENOMEM);
+            }
+            return base as i64;
         }
         #[cfg(feature = "gpu")]
         if let Some((obj, pgoff)) = drm_obj {

@@ -501,7 +501,7 @@ mod dmabuf;
 #[cfg(feature = "gpu")]
 mod gl;
 mod keymap;
-mod png;
+pub(crate) mod png;
 mod protocol;
 mod render;
 mod seat;

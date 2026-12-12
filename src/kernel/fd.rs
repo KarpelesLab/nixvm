@@ -190,6 +190,9 @@ pub enum Fd {
     /// A dma-buf: a GPU buffer object exported from a render node.
     #[cfg(feature = "gpu")]
     DmaBuf(super::drm::DmaBuf),
+    /// The KMS display, an input device, or a dma-buf exported from the
+    /// display (`/dev/dri/card0`, `/dev/input/eventN`).
+    Device(super::devices::DevFile),
     /// A GPU fence (`sync_file`), as an execbuffer returns it.
     #[cfg(feature = "gpu")]
     SyncFile(super::drm::SyncFile),

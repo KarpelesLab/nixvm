@@ -273,10 +273,8 @@ impl Kernel {
     /// `EBUSY` if a GPU is already attached.
     pub fn attach_gpu(&self, dev: GpuDevice) -> Result<(), i64> {
         self.gpu.set(dev).map_err(|_| err(Errno::EBUSY))?;
-        let mut vfs = self.vfs.lock().unwrap();
-        vfs.enter(0, "/");
-        for (point, fs) in nodes::mounts() {
-            vfs.mount(point, fs);
+        for (point, n) in nodes::nodes() {
+            self.add_dev_nodes(point, n);
         }
         Ok(())
     }

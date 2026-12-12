@@ -6,12 +6,11 @@
 //! `/sys/dev/char/226:128` → `/sys/devices/pci0000:00/0000:00:02.0/drm/
 //! renderD128`, reads `device/subsystem` (a link ending in `pci`), the PCI
 //! function's `vendor`/`device`/… files, and lists `device/drm`. These are
-//! small fixed trees mounted at their places when a GPU is attached
-//! ([`mounts`]), so a guest without one sees exactly what it did before.
+//! small fixed trees added at their places when a GPU is attached
+//! ([`nodes`], [`crate::fs::devnodes`]), so a guest without one sees exactly
+//! what it did before.
 
-use std::io;
-
-use crate::fs::{Attrs, DirEntry, MountFs, NodeKind};
+use crate::fs::devnodes::DevNode;
 
 /// `DRM_MAJOR`.
 pub const DRM_MAJOR: u64 = 226;
@@ -31,152 +30,6 @@ pub const fn render_rdev() -> u64 {
     ((DRM_MAJOR & 0xfff) << 8) | (RENDER_MINOR & 0xff)
 }
 
-#[derive(Debug, Clone)]
-enum Node {
-    Dir,
-    File(Vec<u8>),
-    Link(&'static str),
-    Char(u64),
-}
-
-/// A fixed tree of nodes, by mount-relative path.
-#[derive(Debug)]
-pub struct Tree {
-    nodes: Vec<(String, Node)>,
-    base_inode: u64,
-}
-
-impl Tree {
-    fn new(base_inode: u64, nodes: Vec<(&str, Node)>) -> Self {
-        let mut v: Vec<(String, Node)> = vec![(String::new(), Node::Dir)];
-        v.extend(nodes.into_iter().map(|(p, n)| (p.to_string(), n)));
-        Self {
-            nodes: v,
-            base_inode,
-        }
-    }
-
-    fn find(&self, rel: &str) -> Option<(usize, &Node)> {
-        self.nodes
-            .iter()
-            .enumerate()
-            .find(|(_, (p, _))| p == rel)
-            .map(|(i, (_, n))| (i, n))
-    }
-}
-
-fn enoent() -> io::Error {
-    io::Error::from_raw_os_error(2)
-}
-
-impl MountFs for Tree {
-    fn fs_type(&self) -> &'static str {
-        if self.base_inode == DEV_INODES {
-            "devtmpfs"
-        } else {
-            "sysfs"
-        }
-    }
-
-    fn stat(&mut self, rel: &str) -> Option<Attrs> {
-        let (i, n) = self.find(rel)?;
-        let (kind, mode, size, rdev) = match n {
-            Node::Dir => (NodeKind::Dir, 0o040_755, 0, 0),
-            Node::File(d) => (NodeKind::File, 0o100_444, d.len() as u64, 0),
-            Node::Link(t) => (NodeKind::Symlink, 0o120_777, t.len() as u64, 0),
-            Node::Char(r) => (NodeKind::CharDevice, 0o020_666, 0, *r),
-        };
-        Some(Attrs {
-            kind,
-            size,
-            mode,
-            uid: 0,
-            gid: 0,
-            atime: 0,
-            mtime: 0,
-            inode: self.base_inode + i as u64,
-            nlink: 1,
-            rdev,
-            dev: 0,
-            blocks: None,
-        })
-    }
-
-    fn read_at(&mut self, rel: &str, off: u64, buf: &mut [u8]) -> io::Result<usize> {
-        match self.find(rel) {
-            Some((_, Node::File(d))) => {
-                let off = (off as usize).min(d.len());
-                let n = buf.len().min(d.len() - off);
-                buf[..n].copy_from_slice(&d[off..off + n]);
-                Ok(n)
-            }
-            Some((_, Node::Dir)) => Err(io::Error::from_raw_os_error(21)),
-            Some((_, Node::Char(_))) => Ok(0),
-            Some((_, Node::Link(_))) => Err(io::Error::from_raw_os_error(22)),
-            None => Err(enoent()),
-        }
-    }
-
-    fn readdir(&mut self, rel: &str) -> io::Result<Vec<DirEntry>> {
-        match self.find(rel) {
-            Some((_, Node::Dir)) => {}
-            Some(_) => return Err(io::Error::from_raw_os_error(20)),
-            None => return Err(enoent()),
-        }
-        let prefix = if rel.is_empty() {
-            String::new()
-        } else {
-            format!("{rel}/")
-        };
-        Ok(self
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (p, n))| {
-                let name = p.strip_prefix(&prefix)?;
-                if name.is_empty() || name.contains('/') || p.is_empty() {
-                    return None;
-                }
-                Some(DirEntry {
-                    name: name.to_string(),
-                    kind: match n {
-                        Node::Dir => NodeKind::Dir,
-                        Node::File(_) => NodeKind::File,
-                        Node::Link(_) => NodeKind::Symlink,
-                        Node::Char(_) => NodeKind::CharDevice,
-                    },
-                    inode: self.base_inode + i as u64,
-                })
-            })
-            .collect())
-    }
-
-    fn readlink(&mut self, rel: &str) -> io::Result<String> {
-        match self.find(rel) {
-            Some((_, Node::Link(t))) => Ok((*t).to_string()),
-            Some(_) => Err(io::Error::from_raw_os_error(22)),
-            None => Err(enoent()),
-        }
-    }
-
-    // The render node is opened for writing; the kernel never writes to it
-    // through the filesystem (ioctls carry everything), so accept and drop.
-    fn write_at(&mut self, rel: &str, _off: u64, buf: &[u8]) -> io::Result<usize> {
-        match self.find(rel) {
-            Some((_, Node::Char(_))) => Ok(buf.len()),
-            Some(_) => Err(io::Error::from_raw_os_error(30)),
-            None => Err(enoent()),
-        }
-    }
-
-    fn read_only(&self) -> bool {
-        false
-    }
-}
-
-const DEV_INODES: u64 = 0x4752_0000;
-const SYS_INODES: u64 = 0x4752_1000;
-
 /// The PCI function's first 64 bytes of config space: what libdrm reads
 /// when it wants the revision too.
 fn pci_config() -> Vec<u8> {
@@ -190,104 +43,100 @@ fn pci_config() -> Vec<u8> {
     c
 }
 
-fn text(s: &str) -> Node {
-    Node::File(s.as_bytes().to_vec())
+fn text(s: &str) -> DevNode {
+    DevNode::text(s)
 }
 
-/// The trees to mount for a GPU, with their guest mount points.
+/// `(path, node)` pairs with owned paths.
+fn tree(nodes: Vec<(&str, DevNode)>) -> Vec<(String, DevNode)> {
+    nodes.into_iter().map(|(p, n)| (p.to_string(), n)).collect()
+}
+
+/// The nodes a GPU adds, by mount point (see [`crate::fs::devnodes`]).
 #[must_use]
-pub fn mounts() -> Vec<(&'static str, Box<dyn MountFs>)> {
-    let dev = Tree::new(
-        DEV_INODES,
-        vec![
-            ("renderD128", Node::Char(render_rdev())),
-            ("by-path", Node::Dir),
-            (
-                "by-path/pci-0000:00:02.0-render",
-                Node::Link("../renderD128"),
-            ),
-        ],
-    );
-    let dev_char = Tree::new(
-        SYS_INODES,
-        vec![(
-            "226:128",
-            Node::Link("../../devices/pci0000:00/0000:00:02.0/drm/renderD128"),
-        )],
-    );
+pub fn nodes() -> Vec<(&'static str, Vec<(String, DevNode)>)> {
+    let dev = tree(vec![
+        ("renderD128", DevNode::Char(render_rdev())),
+        ("by-path", DevNode::Dir),
+        (
+            "by-path/pci-0000:00:02.0-render",
+            DevNode::link("../renderD128"),
+        ),
+    ]);
+    let dev_char = tree(vec![(
+        "226:128",
+        DevNode::link("../../devices/pci0000:00/0000:00:02.0/drm/renderD128"),
+    )]);
     let uevent = format!(
         "DRIVER=virtio-pci\nPCI_CLASS=30000\nPCI_ID={PCI_VENDOR:04X}:{PCI_DEVICE:04X}\n\
          PCI_SUBSYS_ID={PCI_VENDOR:04X}:1100\nPCI_SLOT_NAME={PCI_SLOT}\n"
     );
-    let devices = Tree::new(
-        SYS_INODES + 0x100,
-        vec![
-            (PCI_SLOT, Node::Dir),
-            ("0000:00:02.0/vendor", text("0x1af4\n")),
-            ("0000:00:02.0/device", text("0x1050\n")),
-            ("0000:00:02.0/subsystem_vendor", text("0x1af4\n")),
-            ("0000:00:02.0/subsystem_device", text("0x1100\n")),
-            ("0000:00:02.0/revision", text("0x01\n")),
-            ("0000:00:02.0/class", text("0x030000\n")),
-            ("0000:00:02.0/boot_vga", text("1\n")),
-            ("0000:00:02.0/config", Node::File(pci_config())),
-            ("0000:00:02.0/uevent", Node::File(uevent.into_bytes())),
-            ("0000:00:02.0/subsystem", Node::Link("../../../bus/pci")),
-            ("0000:00:02.0/drm", Node::Dir),
-            ("0000:00:02.0/drm/renderD128", Node::Dir),
-            ("0000:00:02.0/drm/renderD128/dev", text("226:128\n")),
-            (
-                "0000:00:02.0/drm/renderD128/uevent",
-                text("MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n"),
-            ),
-            (
-                "0000:00:02.0/drm/renderD128/device",
-                Node::Link("../../../0000:00:02.0"),
-            ),
-            (
-                "0000:00:02.0/drm/renderD128/subsystem",
-                Node::Link("../../../../../class/drm"),
-            ),
-        ],
-    );
-    let bus = Tree::new(
-        SYS_INODES + 0x200,
-        vec![
-            ("devices", Node::Dir),
-            (
-                "devices/0000:00:02.0",
-                Node::Link("../../../devices/pci0000:00/0000:00:02.0"),
-            ),
-            ("drivers", Node::Dir),
-        ],
-    );
-    let class = Tree::new(
-        SYS_INODES + 0x300,
-        vec![
-            (
-                "renderD128",
-                Node::Link("../../devices/pci0000:00/0000:00:02.0/drm/renderD128"),
-            ),
-            ("version", text("drm 1.1.0 20060810\n")),
-        ],
-    );
+    let devices = tree(vec![
+        (PCI_SLOT, DevNode::Dir),
+        ("0000:00:02.0/vendor", text("0x1af4\n")),
+        ("0000:00:02.0/device", text("0x1050\n")),
+        ("0000:00:02.0/subsystem_vendor", text("0x1af4\n")),
+        ("0000:00:02.0/subsystem_device", text("0x1100\n")),
+        ("0000:00:02.0/revision", text("0x01\n")),
+        ("0000:00:02.0/class", text("0x030000\n")),
+        ("0000:00:02.0/boot_vga", text("1\n")),
+        ("0000:00:02.0/config", DevNode::File(pci_config())),
+        ("0000:00:02.0/uevent", DevNode::File(uevent.into_bytes())),
+        ("0000:00:02.0/subsystem", DevNode::link("../../../bus/pci")),
+        ("0000:00:02.0/drm", DevNode::Dir),
+        ("0000:00:02.0/drm/renderD128", DevNode::Dir),
+        ("0000:00:02.0/drm/renderD128/dev", text("226:128\n")),
+        (
+            "0000:00:02.0/drm/renderD128/uevent",
+            text("MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n"),
+        ),
+        (
+            "0000:00:02.0/drm/renderD128/device",
+            DevNode::link("../../../0000:00:02.0"),
+        ),
+        (
+            "0000:00:02.0/drm/renderD128/subsystem",
+            DevNode::link("../../../../../class/drm"),
+        ),
+    ]);
+    let bus = tree(vec![
+        ("devices", DevNode::Dir),
+        (
+            "devices/0000:00:02.0",
+            DevNode::link("../../../devices/pci0000:00/0000:00:02.0"),
+        ),
+        ("drivers", DevNode::Dir),
+    ]);
+    let class = tree(vec![
+        (
+            "renderD128",
+            DevNode::link("../../devices/pci0000:00/0000:00:02.0/drm/renderD128"),
+        ),
+        ("version", text("drm 1.1.0 20060810\n")),
+    ]);
     vec![
-        ("/dev/dri", Box::new(dev) as Box<dyn MountFs>),
-        ("/sys/dev/char", Box::new(dev_char)),
-        ("/sys/devices/pci0000:00", Box::new(devices)),
-        ("/sys/bus/pci", Box::new(bus)),
-        ("/sys/class/drm", Box::new(class)),
+        ("/dev/dri", dev),
+        ("/sys/dev/char", dev_char),
+        ("/sys/devices/pci0000:00", devices),
+        ("/sys/bus/pci", bus),
+        ("/sys/class/drm", class),
     ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::devnodes::DevNodes;
+    use crate::fs::{MountFs, NodeKind};
 
     #[test]
     fn trees_answer_what_libdrm_reads() {
-        let mut m = mounts();
-        let (_, dev) = &mut m[0];
+        let mut reg = DevNodes::default();
+        let mut m: Vec<_> = nodes()
+            .into_iter()
+            .map(|(p, n)| reg.add(p, n).unwrap())
+            .collect();
+        let dev = &mut m[0];
         let a = dev.stat("renderD128").unwrap();
         assert_eq!(a.kind, NodeKind::CharDevice);
         assert_eq!(a.rdev, 0xe280);
@@ -298,7 +147,7 @@ mod tests {
             .map(|e| e.name)
             .collect();
         assert_eq!(names, ["renderD128", "by-path"]);
-        let (_, devices) = &mut m[2];
+        let devices = &mut m[2];
         let mut buf = [0u8; 16];
         let n = devices.read_at("0000:00:02.0/vendor", 0, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"0x1af4\n");

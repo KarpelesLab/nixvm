@@ -976,6 +976,9 @@ impl Kernel {
         if self.interactive {
             return Some("an interactive terminal".into());
         }
+        if self.console_devs.get().is_some() {
+            return Some("the KMS display and input devices (/dev/dri/card0, /dev/input)".into());
+        }
         if self.has_services.load(std::sync::atomic::Ordering::Relaxed) {
             return Some("a display or other built-in service".into());
         }

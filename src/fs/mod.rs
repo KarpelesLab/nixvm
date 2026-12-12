@@ -27,6 +27,7 @@ pub mod apkgfs;
 pub mod blockdev;
 pub mod cgroupfs;
 pub mod devfs;
+pub mod devnodes;
 #[cfg(feature = "fstool")]
 pub mod fstoolfs;
 pub mod mount;

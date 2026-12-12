@@ -407,6 +407,8 @@ impl Kernel {
             // not ready is remembered for the idle scheduler to wait on.
             #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
             Fd::Nvidia(ref f) => self.nvidia_ready(f) | POLLOUT,
+            // The display's events, an input device's.
+            Fd::Device(ref d) => d.poll(),
             // A dma-buf's implicit fences are always signalled.
             #[cfg(feature = "gpu")]
             Fd::DmaBuf(_) => POLLIN | POLLOUT,

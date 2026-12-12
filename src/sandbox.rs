@@ -210,6 +210,9 @@ pub struct Config {
     /// Whether the display also runs X11 apps, through the guest's Xwayland
     /// (see [`SandboxBuilder::x11`]).
     pub x11: bool,
+    /// The KMS display and input devices the guest gets, if any (see
+    /// [`SandboxBuilder::kms`]).
+    pub kms: Option<crate::kernel::ConsoleDevices>,
     /// The virtual GPU the guest gets (see [`SandboxBuilder::gpu`]); `None`
     /// leaves it to `NIXVM_GPU`.
     #[cfg(feature = "gpu")]
@@ -285,6 +288,7 @@ impl Default for SandboxBuilder {
                 user: None,
                 display: None,
                 x11: false,
+                kms: None,
                 #[cfg(feature = "gpu")]
                 gpu: None,
                 snapshot_on_exit: None,
@@ -716,6 +720,20 @@ impl SandboxBuilder {
         self
     }
 
+    /// Give the guest a KMS display and input devices — `/dev/dri/card0`
+    /// with one connector preferring `width` × `height`, a keyboard
+    /// `/dev/input/event0` and an absolute pointer `event1` — for an X
+    /// server or Wayland compositor of its own to drive (see
+    /// [`crate::kernel::kms`]). The guest's environment gets an
+    /// `XDG_RUNTIME_DIR` unless it sets one. Show it and send it input
+    /// through [`Sandbox::kms`]. Instead of [`Self::display`]: one or the
+    /// other makes the picture.
+    #[must_use]
+    pub fn kms(mut self, width: u32, height: u32) -> Self {
+        self.config.kms = Some(crate::kernel::ConsoleDevices::new(width, height));
+        self
+    }
+
     /// Give the guest the virtual GPU `dev` (`/dev/dri/renderD128`) instead
     /// of whatever `NIXVM_GPU` asks for.
     #[cfg(feature = "gpu")]
@@ -834,16 +852,26 @@ impl Sandbox {
     /// to serve from another thread while [`Sandbox::run`] runs; `None` if
     /// the VM has no screen.
     ///
-    /// Today that is the built-in display ([`SandboxBuilder::display`]).
-    /// The emulated devices a guest's own X server or Wayland compositor
-    /// drives (DRM/KMS, evdev, ALSA) plug in here as they come: a console's
-    /// parts may come from different devices.
+    /// That is the built-in display ([`SandboxBuilder::display`]), or the
+    /// KMS display and input devices a guest's own X server or Wayland
+    /// compositor drives ([`SandboxBuilder::kms`]).
     #[must_use]
     pub fn console(&self) -> Option<crate::console::Console> {
+        if let Some(devs) = &self.config.kms {
+            return Some(devs.console());
+        }
         self.config
             .display
             .as_ref()
             .map(crate::display::Display::console)
+    }
+
+    /// The guest's KMS display and input devices, if it has them
+    /// ([`SandboxBuilder::kms`]): its [`console`](crate::kernel::ConsoleDevices::console)
+    /// is what a frontend serves.
+    #[must_use]
+    pub fn kms(&self) -> Option<crate::kernel::ConsoleDevices> {
+        self.config.kms.clone()
     }
 
     /// Boot the container and run PID 1 on the host's terminal, returning its
@@ -959,8 +987,15 @@ impl Sandbox {
         if mounts.stat(&cwd).is_none() {
             mkdir_all(&mut mounts, &cwd);
         }
+        if self.config.display.is_some() && self.config.kms.is_some() {
+            return Err(Error::Config(
+                "a KMS display and the built-in display both make the picture: choose one".into(),
+            ));
+        }
         if self.config.display.is_some() {
             display_env(&mut mounts, &mut env, uid, gid);
+        } else if self.config.kms.is_some() {
+            runtime_dir_env(&mut mounts, &mut env, uid, gid);
         }
         let x11 = self.config.x11 && self.config.display.is_some();
         let argv = if x11 {
@@ -1083,6 +1118,11 @@ impl Sandbox {
         }
         self.install_network(&mut kernel);
         self.install_gpu(&kernel);
+        if let Some(devs) = &self.config.kms {
+            kernel
+                .attach_console_devices(devs)
+                .map_err(|e| Error::Config(format!("the KMS display: errno {}", -e)))?;
+        }
         self.install_nvidia(&kernel, arch, backend.name())?;
         mem.calibrate_vdso(vcpu.as_ref());
         let phase = Phase::start("guest run");
@@ -1926,6 +1966,13 @@ fn display_env(mounts: &mut MountTable, env: &mut Vec<String>, uid: u32, gid: u3
             crate::display::DEFAULT_SOCKET
         ));
     }
+    runtime_dir_env(mounts, env, uid, gid);
+}
+
+/// An `XDG_RUNTIME_DIR` (made, `0700` and owned by the user PID 1 runs
+/// as), unless the environment sets one: what a compositor needs.
+fn runtime_dir_env(mounts: &mut MountTable, env: &mut Vec<String>, uid: u32, gid: u32) {
+    let has = |env: &[String], key: &str| env.iter().any(|e| e.split('=').next() == Some(key));
     if !has(env, "XDG_RUNTIME_DIR") {
         let dir = format!("/run/user/{uid}");
         let _ = mounts.mkdir("/run", 0o755);

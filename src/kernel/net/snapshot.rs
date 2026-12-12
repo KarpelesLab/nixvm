@@ -537,6 +537,9 @@ impl Net {
                         sotype: l.sotype,
                         protocol: l.protocol,
                         queue: l.queue.iter().map(|b| b.0.clone()).collect(),
+                        // Device events only come with the console devices,
+                        // which a machine to snapshot can't have.
+                        ..Netlink::default()
                     })
                 }
                 "host" => {

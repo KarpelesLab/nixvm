@@ -200,6 +200,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut display_png: Option<String> = None;
     let mut x11 = false;
     let mut vnc = VncArgs::default();
+    let mut kms_png: Option<String> = None;
     let mut url_files: Vec<(String, String)> = Vec::new();
     let mut max_fetch: Option<u64> = None;
     let mut allow: Option<NameAllowlist> = None;
@@ -385,6 +386,22 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 }
                 i += 2;
             }
+            Some("--kms") => {
+                let Some((w, h)) = args.get(i + 1).and_then(|s| parse_dims(s)) else {
+                    eprintln!("nixvm: --kms needs a size (e.g. 1024x768)");
+                    return ExitCode::FAILURE;
+                };
+                builder = builder.kms(w, h);
+                i += 2;
+            }
+            Some("--kms-png") => {
+                let Some(path) = args.get(i + 1) else {
+                    eprintln!("nixvm: --kms-png needs a path");
+                    return ExitCode::FAILURE;
+                };
+                kms_png = Some(path.clone());
+                i += 2;
+            }
             Some("--display-png") => {
                 let Some(path) = args.get(i + 1) else {
                     eprintln!("nixvm: --display-png needs a path");
@@ -483,7 +500,12 @@ fn cmd_run(args: &[String]) -> ExitCode {
     if x11 {
         builder = builder.x11();
     }
-    if (display_png.is_some() || vnc.addr.is_some()) && builder.clone().build().display().is_none()
+    // --vnc with no screen of its own gets the built-in display (with
+    // --kms, the KMS display is what it serves).
+    let probe = builder.clone().build();
+    if (display_png.is_some() || vnc.addr.is_some())
+        && probe.display().is_none()
+        && probe.kms().is_none()
     {
         builder = builder.display(1024, 768);
     }
@@ -499,6 +521,13 @@ fn cmd_run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(path) = kms_png {
+        let Some(devs) = sandbox.kms() else {
+            eprintln!("nixvm: --kms-png needs --kms WxH");
+            return ExitCode::FAILURE;
+        };
+        snapshot_kms(devs.screen, path);
+    }
     let _control = match serve_control(control.as_deref(), sandbox.controller()) {
         Ok(c) => c,
         Err(code) => return code,
@@ -1034,6 +1063,27 @@ fn snapshot_display(display: nixvm::display::Display, path: String) {
             }
             let tmp = format!("{path}.tmp");
             if std::fs::write(&tmp, display.png()).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+                written = generation;
+            }
+        }
+    });
+}
+
+/// Write the KMS display's frame to `path` as a PNG whenever it changes (at
+/// most once a second).
+fn snapshot_kms(screen: nixvm::kernel::kms::Kms, path: String) {
+    use nixvm::console::Screen;
+    std::thread::spawn(move || {
+        let mut written = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let generation = screen.generation();
+            if generation == written {
+                continue;
+            }
+            let Some(png) = screen.png() else { continue };
+            let tmp = format!("{path}.tmp");
+            if std::fs::write(&tmp, png).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
                 written = generation;
             }
         }
@@ -1777,7 +1827,7 @@ fn print_usage() {
          nixvm run [--mem <size>] [--cpus <n>] [--workdir <dir>] [--root <dir>]\n              \
                    [--arch <arch>] [--env KEY=VAL]... [--display WxH [--display-png PATH] [--x11]]\n              \
                    [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F]]\n              \
-                   -- <cmd> [args...]\n    \
+                   [--kms WxH [--kms-png PATH]] -- <cmd> [args...]\n    \
          nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>]\n              \
                    [--env KEY=VAL]... [--nvidia] [-- <args>...]\n    \
          nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>]\n              \
@@ -1821,6 +1871,10 @@ fn print_usage() {
          clipboard) on ADDR: host:port, :port or a Unix socket path; default\n\
          127.0.0.1:5900. An address other machines can reach needs a password;\n\
          VNC's is weak and nothing is encrypted: prefer an SSH tunnel.\n\
+         --kms WxH gives it a KMS display (/dev/dri/card0), a keyboard and a\n\
+         pointer (/dev/input/event0, event1) for its own X server or Wayland\n\
+         compositor (LIBSEAT_BACKEND=noop weston --renderer=pixman, Xorg);\n\
+         --kms-png PATH saves its frame there.\n\
          The guest architecture follows the command's ELF binary (an x86_64\n\
          root runs as x86_64 on any host); --arch aarch64|x86_64 pins it.\n\
          --arch armv7 (armhf, arm) or armv6 runs 32-bit ARM: an --image's\n\
