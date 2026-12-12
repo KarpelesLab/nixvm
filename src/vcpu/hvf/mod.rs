@@ -465,4 +465,78 @@ mod tests {
         assert_eq!(exit, Exit::Interrupted);
         assert_eq!(pc, BASE, "at a user instruction boundary");
     }
+
+    /// One kick that comes before the run begins is kept for it: the run,
+    /// with no quantum, ends at once instead of spinning forever. And the
+    /// kick is spent: the run after it is not cut short by it.
+    #[test]
+    #[ignore = "requires the hypervisor entitlement + codesign; run scripts/hvf-test.sh"]
+    fn a_kick_before_the_run_is_not_lost() {
+        let Some(_backend) = backend() else { return };
+        let mut mem = guest(&[SPIN], Prot::rx());
+        let mut v = super::vcpu::HvfVcpu::unpreempted(BASE, BASE + 0x8000);
+        let kick = v.kicker().expect("HVF can kick");
+        kick();
+        let t0 = std::time::Instant::now();
+        assert_eq!(v.run(&mut mem).unwrap(), Exit::Interrupted);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(v.pc(), BASE);
+        // Spent: the next run goes on until a new kick, from another thread.
+        v.detach();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let exit = v.run(&mut mem).unwrap();
+            tx.send(exit).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the spent kick ended the next run too"
+        );
+        kick();
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(Exit::Interrupted),
+            "one kick of a running vcpu stops it"
+        );
+        runner.join().unwrap();
+    }
+
+    /// Kicks racing runs that start and end over and over (a thread
+    /// signalled as it goes in and out of the guest) are never lost: every
+    /// kick ends the run it lands in or the next one.
+    #[test]
+    #[ignore = "requires the hypervisor entitlement + codesign; run scripts/hvf-test.sh"]
+    fn kicks_racing_runs_are_never_lost() {
+        let Some(_backend) = backend() else { return };
+        let mut mem = guest(&[SPIN], Prot::rx());
+        let mut v = super::vcpu::HvfVcpu::unpreempted(BASE, BASE + 0x8000);
+        let kick = v.kicker().expect("HVF can kick");
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done) = std::sync::mpsc::channel::<Exit>();
+        let runs = 500u64;
+        let runner = std::thread::spawn(move || {
+            while go_rx.recv().is_ok() {
+                let exit = v.run(&mut mem).unwrap();
+                assert_eq!(v.pc(), BASE);
+                done_tx.send(exit).unwrap();
+            }
+        });
+        for i in 0..runs {
+            go.send(()).unwrap();
+            // Sometimes before the run is in, sometimes after.
+            if i % 3 != 0 {
+                std::thread::sleep(std::time::Duration::from_micros(i % 7 * 20));
+            }
+            kick();
+            // An unpreempted run that lost its kick would spin forever.
+            assert_eq!(
+                done.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(Exit::Interrupted),
+                "round {i}: a kick was lost"
+            );
+        }
+        drop(go);
+        runner.join().unwrap();
+    }
 }
