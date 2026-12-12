@@ -361,7 +361,21 @@ impl Kernel {
         match fd {
             // Host stdin readiness isn't tracked; assume data may be waiting.
             Fd::Stdin => POLLIN,
-            Fd::Stdout | Fd::Stderr => POLLOUT,
+            // The host streams: writable while their buffer has room.
+            Fd::Stdout => {
+                if self.host_out.writable(0) {
+                    POLLOUT
+                } else {
+                    0
+                }
+            }
+            Fd::Stderr => {
+                if self.host_out.writable(1) {
+                    POLLOUT
+                } else {
+                    0
+                }
+            }
             // Regular files/dirs never block in this kernel; the console
             // terminal is treated alike (input readiness isn't tracked).
             Fd::File { .. } | Fd::Dir { .. } | Fd::ProcMem { .. } | Fd::Tty => POLLIN | POLLOUT,

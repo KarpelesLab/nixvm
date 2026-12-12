@@ -17,7 +17,6 @@ use crate::abi::Arch;
 use crate::abi::errno::Errno;
 use crate::fs::{MountTable, NodeKind};
 use crate::vcpu::GuestMemory;
-use std::io::Write;
 
 /// The most one `splice`/`tee` moves into a pipe: the default pipe capacity.
 const PIPE_BUF_CAP: usize = 65536;
@@ -188,22 +187,18 @@ impl Kernel {
                     w
                 }
                 Fd::Stdout | Fd::Stderr | Fd::Tty => {
-                    let mut sh = self.shared.lock().unwrap();
                     let mut pipes = self.pipes.lock().unwrap();
                     if let PipeState::Done(r) = Self::pipe_src_state(&pipes, cx, i, nb_in) {
                         return r;
                     }
                     let n = (len as usize).min(pipes[i].buf.len());
-                    let data: Vec<u8> = pipes[i].buf.drain(..n).collect();
-                    let sink: &mut dyn Write = if matches!(fout, Fd::Stdout | Fd::Tty) {
-                        &mut sh.stdout
-                    } else {
-                        &mut sh.stderr
-                    };
-                    match sink.write_all(&data) {
-                        Ok(()) => n as i64,
-                        Err(_) => err(Errno::EIO),
+                    let data: Vec<u8> = pipes[i].buf.iter().take(n).copied().collect();
+                    let s = usize::from(matches!(fout, Fd::Stderr));
+                    let w = self.write_host_out_some(cx, s, &data);
+                    if w > 0 {
+                        pipes[i].buf.drain(..w as usize);
                     }
+                    w
                 }
                 // A tty/eventfd/… destination has no splice support here.
                 _ => err(Errno::EINVAL),

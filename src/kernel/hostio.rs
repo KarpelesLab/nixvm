@@ -13,10 +13,18 @@
 //! guest hadn't taken yet is saved with the machine
 //! ([`HostStdin::unread`]) and read first after a restore.
 //!
-//! In the browser (no threads) the read is made in place, as it always was.
+//! Writes to the host stdout and stderr ([`HostOut`]) likewise: a guest
+//! write goes into a bounded buffer and returns, and a helper thread hands
+//! it to the host, so a host stream that blocks (a full pipe) holds the
+//! guest's writer — it blocks, or gets `EAGAIN`, once the buffer is full —
+//! and never the scheduler. What's buffered when a snapshot is taken is
+//! saved with the machine and written first after a restore.
+//!
+//! In the browser (no threads) reads and writes are made in place, as they
+//! always were.
 
 use std::collections::VecDeque;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::snapshot::SnapCtl;
@@ -243,6 +251,333 @@ fn helper(inner: &Inner) {
     }
 }
 
+// ---- stdout and stderr -----------------------------------------------------
+
+/// How many bytes written to one host stream (stdout or stderr) may wait
+/// for the host: a pipe's worth, Linux's default pipe size. A guest write
+/// past it blocks (or is `EAGAIN` with `O_NONBLOCK`) until the host takes
+/// some.
+pub(super) const OUT_CAPACITY: usize = 64 << 10;
+
+/// What a guest write to the host stdout or stderr got.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum OutWrite {
+    /// This many bytes were taken (at least 1): the host gets them in order.
+    Taken(usize),
+    /// None: the stream's buffer is full until the host takes some.
+    Full,
+    /// The host stream failed (a closed pipe): nothing more goes to it.
+    Error,
+}
+
+#[derive(Default)]
+struct OutState {
+    /// Each stream's sink (0 stdout, 1 stderr), while the helper isn't
+    /// writing to it.
+    sinks: [Option<Box<dyn Write + Send>>; 2],
+    /// What's written and not yet taken by the host, in the order the guest
+    /// wrote it: (stream, bytes, how much of them the host has).
+    queue: VecDeque<(usize, Vec<u8>, usize)>,
+    /// Bytes in `queue` per stream (not yet taken by the host).
+    queued: [usize; 2],
+    /// A stream whose sink failed: what's left of it is dropped.
+    failed: [bool; 2],
+    /// `O_NONBLOCK` on each stream (all the guest's descriptors of it share
+    /// it, as they share an open file description).
+    nonblock: [bool; 2],
+    /// The helper thread runs.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    helper: bool,
+    /// The helper is writing the queue's front.
+    writing: bool,
+    /// The owner is gone: the helper ends once the queue is written.
+    closed: bool,
+    /// A restored machine's output the host hadn't taken: queued before
+    /// anything else once the machine runs (by then its sinks are set).
+    held: Vec<(usize, Vec<u8>)>,
+}
+
+struct OutInner {
+    st: Mutex<OutState>,
+    cv: Condvar,
+    /// The scheduler's idle sleep, woken when the host takes some.
+    waker: Mutex<Option<Arc<SnapCtl>>>,
+}
+
+/// The guest's stdout and stderr, written to the host off-thread: a write
+/// the host stream can't take now (a full pipe) never holds the scheduler.
+/// A guest write is taken into a bounded buffer and returns; a helper
+/// thread hands the buffer to the host in order. What's in it when a
+/// snapshot is taken is saved ([`HostOut::unwritten`]) and written first
+/// after a restore.
+pub(super) struct HostOut {
+    inner: Arc<OutInner>,
+}
+
+impl HostOut {
+    pub(super) fn new(stdout: Box<dyn Write + Send>, stderr: Box<dyn Write + Send>) -> Self {
+        Self {
+            inner: Arc::new(OutInner {
+                st: Mutex::new(OutState {
+                    sinks: [Some(stdout), Some(stderr)],
+                    ..OutState::default()
+                }),
+                cv: Condvar::new(),
+                waker: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// Wake `ctl`'s idle scheduler when the host takes some.
+    pub(super) fn set_waker(&self, ctl: Arc<SnapCtl>) {
+        *self.inner.waker.lock().unwrap() = Some(ctl);
+    }
+
+    /// Replace stream `s`'s sink (0 stdout, 1 stderr), once what's queued
+    /// for the old one is written.
+    pub(super) fn set_sink(&self, s: usize, w: Box<dyn Write + Send>) {
+        self.drain();
+        let mut st = self.inner.st.lock().unwrap();
+        st.sinks[s] = Some(w);
+        st.failed[s] = false;
+    }
+
+    /// Stream `s`'s `O_NONBLOCK`.
+    pub(super) fn nonblock(&self, s: usize) -> bool {
+        self.inner.st.lock().unwrap().nonblock[s]
+    }
+
+    pub(super) fn set_nonblock(&self, s: usize, nb: bool) {
+        self.inner.st.lock().unwrap().nonblock[s] = nb;
+    }
+
+    /// Whether a write to stream `s` would take something now (or fail at
+    /// once): `poll`'s `POLLOUT`.
+    pub(super) fn writable(&self, s: usize) -> bool {
+        let st = self.inner.st.lock().unwrap();
+        st.failed[s] || st.queued[s] < OUT_CAPACITY
+    }
+
+    /// The host is still to take some: the scheduler must look again rather
+    /// than call a writer waiting for room stuck.
+    pub(super) fn busy(&self) -> bool {
+        !self.inner.st.lock().unwrap().queue.is_empty()
+    }
+
+    /// The guest writes `data` to stream `s`: as much of it as there's room
+    /// for is taken.
+    pub(super) fn write(&self, s: usize, data: &[u8]) -> OutWrite {
+        if !self.inner.st.lock().unwrap().held.is_empty() {
+            self.release();
+        }
+        let mut st = self.inner.st.lock().unwrap();
+        if st.failed[s] {
+            return OutWrite::Error;
+        }
+        if data.is_empty() {
+            return OutWrite::Taken(0);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // No threads: write in place, as it always was.
+            let Some(sink) = st.sinks[s].as_mut() else {
+                return OutWrite::Error;
+            };
+            return match sink.write_all(data).and_then(|()| sink.flush()) {
+                Ok(()) => OutWrite::Taken(data.len()),
+                Err(_) => {
+                    st.failed[s] = true;
+                    OutWrite::Error
+                }
+            };
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let room = OUT_CAPACITY.saturating_sub(st.queued[s]);
+            if room == 0 {
+                return OutWrite::Full;
+            }
+            let n = room.min(data.len());
+            Self::push(&mut st, s, &data[..n]);
+            if !st.helper {
+                st.helper = true;
+                let inner = Arc::clone(&self.inner);
+                let spawned = std::thread::Builder::new()
+                    .name("nixvm-stdout".into())
+                    .spawn(move || out_helper(&inner));
+                if spawned.is_err() {
+                    st.helper = false;
+                    st.failed[s] = true;
+                    return OutWrite::Error;
+                }
+            }
+            self.inner.cv.notify_all();
+            OutWrite::Taken(n)
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn push(st: &mut OutState, s: usize, data: &[u8]) {
+        st.queued[s] += data.len();
+        // Runs of writes to one stream go out as one host write (but not
+        // into the one the helper is writing: what's there is spoken for).
+        let in_flight = st.writing && st.queue.len() == 1;
+        if let Some(back) = st.queue.back_mut()
+            && back.0 == s
+            && back.1.len() < OUT_CAPACITY
+            && !in_flight
+        {
+            back.1.extend_from_slice(data);
+        } else {
+            st.queue.push_back((s, data.to_vec(), 0));
+        }
+    }
+
+    /// Wait until the host has taken everything written (or failed): at the
+    /// end of a run, so nothing the guest wrote is left behind.
+    pub(super) fn drain(&self) {
+        let mut st = self.inner.st.lock().unwrap();
+        while !st.queue.is_empty() && st.helper {
+            st = self.inner.cv.wait(st).unwrap();
+        }
+    }
+
+    /// What the guest wrote and the host hasn't taken yet, in order, as
+    /// (stream, bytes). What's in a host write under way counts as taken:
+    /// the host has it (and this machine's run hands it over whatever a
+    /// snapshot does).
+    pub(super) fn unwritten(&self) -> Vec<(usize, Vec<u8>)> {
+        let st = self.inner.st.lock().unwrap();
+        let skip = usize::from(st.writing);
+        st.held
+            .iter()
+            .cloned()
+            .chain(
+                st.queue
+                    .iter()
+                    .skip(skip)
+                    .map(|(s, b, done)| (*s, b[*done..].to_vec())),
+            )
+            .filter(|(_, b)| !b.is_empty())
+            .collect()
+    }
+
+    /// Forget what the host hasn't taken (the machine moved on elsewhere,
+    /// with it in its snapshot): only the part the helper is writing now
+    /// still goes.
+    pub(super) fn discard(&self) {
+        let mut st = self.inner.st.lock().unwrap();
+        let keep = usize::from(st.writing);
+        while st.queue.len() > keep {
+            if let Some((s, b, done)) = st.queue.pop_back() {
+                st.queued[s] -= b.len() - done;
+            }
+        }
+        self.inner.cv.notify_all();
+    }
+
+    /// Hold `chunks` (a restored machine's [`HostOut::unwritten`]): they go
+    /// out first once the machine runs ([`HostOut::release`]), to the sinks
+    /// it has by then.
+    pub(super) fn preload(&self, chunks: Vec<(usize, Vec<u8>)>) {
+        self.inner.st.lock().unwrap().held = chunks;
+    }
+
+    /// Queue what [`HostOut::preload`] held, ahead of anything written.
+    pub(super) fn release(&self) {
+        let held = std::mem::take(&mut self.inner.st.lock().unwrap().held);
+        for (s, b) in held {
+            let s = s & 1;
+            let mut done = 0;
+            while done < b.len() {
+                match self.write(s, &b[done..]) {
+                    OutWrite::Taken(n) => done += n,
+                    OutWrite::Full => self.wait_for_room(s),
+                    OutWrite::Error => break,
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn wait_for_room(&self, s: usize) {
+        let mut st = self.inner.st.lock().unwrap();
+        while st.queued[s] >= OUT_CAPACITY && !st.failed[s] && st.helper {
+            st = self.inner.cv.wait(st).unwrap();
+        }
+    }
+}
+
+impl Drop for HostOut {
+    fn drop(&mut self) {
+        // The helper writes what's left, then ends.
+        let mut st = self.inner.st.lock().unwrap();
+        st.closed = true;
+        self.inner.cv.notify_all();
+    }
+}
+
+/// The stdout/stderr helper thread: hand the queue to the host in order.
+#[cfg(not(target_arch = "wasm32"))]
+fn out_helper(inner: &OutInner) {
+    loop {
+        let (s, mut sink, data) = {
+            let mut st = inner.st.lock().unwrap();
+            loop {
+                if let Some((s, b, done)) = st.queue.front() {
+                    let (s, data) = (*s, b[*done..].to_vec());
+                    if let Some(sink) = st.sinks[s].take() {
+                        st.writing = true;
+                        break (s, sink, data);
+                    }
+                    // (A sink being replaced: wait for it.)
+                } else if st.closed {
+                    st.helper = false;
+                    inner.cv.notify_all();
+                    return;
+                }
+                st = inner.cv.wait(st).unwrap();
+            }
+        };
+        // One host write (as much as it takes), then the bookkeeping.
+        let got = match sink.write(&data) {
+            Ok(0) => Err(()),
+            Ok(n) => {
+                if n == data.len() {
+                    sink.flush().map(|()| n).map_err(|_| ())
+                } else {
+                    Ok(n)
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(0),
+            Err(_) => Err(()),
+        };
+        {
+            let mut st = inner.st.lock().unwrap();
+            st.sinks[s] = Some(sink);
+            st.writing = false;
+            if let Ok(n) = got {
+                st.queued[s] -= n;
+                if let Some(front) = st.queue.front_mut() {
+                    front.2 += n;
+                    if front.2 >= front.1.len() {
+                        st.queue.pop_front();
+                    }
+                }
+            } else {
+                // The stream is gone: drop what's left of it.
+                st.failed[s] = true;
+                st.queue.retain(|(q, ..)| *q != s);
+                st.queued[s] = 0;
+            }
+            inner.cv.notify_all();
+        }
+        if let Some(w) = inner.waker.lock().unwrap().as_ref() {
+            w.poke();
+        }
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -310,5 +645,80 @@ mod tests {
         assert_eq!(s.unread(), b"ab");
         assert_eq!(s.read(8, &|| false), HostRead::Data(b"ab".to_vec()));
         assert_eq!(s.read(8, &|| false), HostRead::Data(b"cd".to_vec()));
+    }
+
+    /// A sink that takes nothing until it's let go.
+    type Gated = (Mutex<(bool, Vec<u8>)>, Condvar);
+    #[derive(Clone, Default)]
+    struct Held(Arc<Gated>);
+    impl Write for Held {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let mut st = self.0.0.lock().unwrap();
+            while !st.0 {
+                st = self.0.1.wait(st).unwrap();
+            }
+            st.1.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn output_the_host_doesnt_take_fills_a_bounded_buffer_and_is_kept() {
+        let held = Held::default();
+        let o = HostOut::new(Box::new(held.clone()), Box::new(held.clone()));
+        assert_eq!(o.write(0, b"first"), OutWrite::Taken(5));
+        // The helper is stuck writing "first": that counts as the host's.
+        while !o.inner.st.lock().unwrap().writing {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(o.write(1, b"err"), OutWrite::Taken(3));
+        let big = vec![b'x'; OUT_CAPACITY];
+        assert_eq!(o.write(0, &big), OutWrite::Taken(OUT_CAPACITY - 5));
+        assert_eq!(o.write(0, b"more"), OutWrite::Full);
+        assert!(!o.writable(0));
+        assert!(o.writable(1));
+        assert!(o.busy());
+        let un = o.unwritten();
+        assert_eq!(un.len(), 2);
+        assert_eq!(un[0], (1, b"err".to_vec()));
+        assert_eq!(un[1].1.len(), OUT_CAPACITY - 5);
+        // Let go: everything comes out, in order.
+        held.0.0.lock().unwrap().0 = true;
+        held.0.1.notify_all();
+        o.drain();
+        let got = held.0.0.lock().unwrap().1.clone();
+        assert_eq!(&got[..8], b"firsterr");
+        assert_eq!(got.len(), 8 + OUT_CAPACITY - 5);
+        assert!(o.writable(0) && !o.busy());
+    }
+
+    #[test]
+    fn a_failed_host_stream_fails_writes_and_restored_output_comes_first() {
+        let o = HostOut::new(Box::new(Broken), Box::new(std::io::sink()));
+        assert_eq!(o.write(0, b"x"), OutWrite::Taken(1));
+        o.drain();
+        assert_eq!(o.write(0, b"y"), OutWrite::Error);
+        assert_eq!(o.write(1, b"fine"), OutWrite::Taken(4));
+        let held = Held::default();
+        held.0.0.lock().unwrap().0 = true;
+        let o = HostOut::new(Box::new(held.clone()), Box::new(held.clone()));
+        o.preload(vec![(0, b"old ".to_vec()), (1, b"err ".to_vec())]);
+        assert_eq!(o.unwritten().len(), 2);
+        assert_eq!(o.write(0, b"new"), OutWrite::Taken(3));
+        o.drain();
+        assert_eq!(held.0.0.lock().unwrap().1, b"old err new");
     }
 }

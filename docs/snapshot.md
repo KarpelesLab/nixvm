@@ -106,9 +106,26 @@ keeps its input), and a source with data ready answers in place (a new read
 waits up to 20 ms for it, cut short by a snapshot request), so piped input
 costs no scheduler round trip. What it had read and the guest hadn't taken
 yet is saved (`MachineImage::stdin_unread`, key 50) and read first after a
-restore. Host sockets (egress) were already non-blocking. Writes to a host
-stdout/stderr that blocks (a full pipe) still hold the thread until they
-return.
+restore. Host sockets (egress) were already non-blocking.
+
+**Host output never holds it up either**: a guest write to the host's
+stdout or stderr goes into a bounded buffer (`hostio::HostOut`, 64 KiB per
+stream, a pipe's worth) and returns; a helper thread hands the buffer to
+the host in the order written (stdout and stderr interleaved as written).
+A host stream that blocks (a full pipe nobody reads) blocks only its
+writers: once the buffer is full a write blocks (re-traps, carrying on
+from what was taken, like a pipe write: `io_progress`), or with
+`O_NONBLOCK` takes what fits and then gets `EAGAIN`, and `poll` says
+`POLLOUT` only while there's room. The run's end waits for the host to
+take everything. What the guest wrote and the host hadn't taken when a
+snapshot is taken is saved (`MachineImage::out_unwritten`, key 60, and the
+streams' `O_NONBLOCK`, key 61) and written first after a restore, to the
+restorer's stdout and stderr; a host write already under way counts as the
+host's (a run stopped for migration still finishes it, the snapshot
+doesn't repeat it), so the two runs' output together is the guest's, each
+byte once (`a_blocked_host_stdout_holds_neither_the_machine_nor_its_bytes`,
+every backend, serial and SMP). In the browser (no threads) writes are
+made in place.
 
 ### 2.2 Bringing each task to a restartable point
 
@@ -589,6 +606,7 @@ area in § 9.
 | fd table (shared by identity), `FD_CLOEXEC` | `FdTableImage` | done |
 | stdio (`stdin/stdout/stderr`) | re-attached to the restorer's stdio | done |
 | host stdin nixvm read for the guest that it hadn't taken yet | `MachineImage::stdin_unread` (key 50), read first after the restore | done |
+| guest output the host hadn't taken yet (a blocked host stdout/stderr), their `O_NONBLOCK` | `MachineImage::out_unwritten`, `out_nonblock` (keys 60, 61), written first after the restore | done |
 | open file descriptions: path, offset, append, access mode (shared by identity across dup/fork) | `OfdImage`, re-pinned open | done |
 | directory streams (`getdents` position) | `FdImage` path + pos | done |
 | status flags | `O_APPEND` with the description; `O_NONBLOCK` with the pipe/socket/… it's on (a regular file's has no effect and isn't kept by nixvm) | done |
@@ -778,7 +796,7 @@ past a screen).
 | **debug** | ptrace, debug registers | `src/kernel/{ptrace,hwbp}.rs` |
 | **security** | seccomp | `src/kernel/seccomp.rs` |
 | **api** | control socket, `snapshot take`, `restore -` from stdin, Sandbox-level restore, snapshot-on-signal-death/limit, live CPU/memory changes, `snapshot info --json`/`ls` — done (round 2); pre-copy migration: future | `src/bin/nixvm.rs`, `src/sandbox.rs`, `src/sandbox/{control,restore}.rs`, `src/snapshot/report.rs`, `src/kernel/snapshot.rs` (request side), `tests/snapshot_cli.rs` |
-| **io** | host-blocking reads made re-trapping so a request never waits on the host — stdin done (round 2); egress was non-blocking already | `src/kernel/hostio.rs`, `src/kernel/mod.rs` (stdin) |
+| **io** | host-blocking reads and writes made re-trapping so a request never waits on the host — stdin done (round 2), stdout/stderr done; egress was non-blocking already | `src/kernel/hostio.rs`, `src/kernel/mod.rs` (stdin) |
 | **format** | zstd codec, a signed/digested trailer, new fixtures as the format grows | `src/snapshot/` |
 
 Every area: add its state to `image.rs` (new keys), capture it with the

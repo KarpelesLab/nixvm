@@ -2220,6 +2220,9 @@ pub struct Kernel {
     /// The guest's stdin when it's the host's (not the interactive
     /// terminal), read off this thread (see [`hostio`]).
     stdin: hostio::HostStdin,
+    /// The guest's stdout and stderr, written to the host off the
+    /// scheduler's thread.
+    host_out: hostio::HostOut,
     /// The backend the guest runs on and the CPU it can see there, as a
     /// snapshot records them ([`Kernel::set_guest_cpu`]).
     backend_name: &'static str,
@@ -2231,8 +2234,6 @@ pub struct Kernel {
 /// so a field here is reached as `sh.<field>` instead of `self.<field>`.
 #[allow(clippy::struct_excessive_bools)] // independent one-shot flags, not a state enum
 pub(super) struct Shared {
-    stdout: Box<dyn Write + Send>,
-    stderr: Box<dyn Write + Send>,
     /// Buffered terminal input for interactive mode (see [`Kernel::feed_stdin`]).
     stdin_buf: VecDeque<u8>,
     /// Whether interactive stdin has been closed (EOF / Ctrl-D).
@@ -2839,6 +2840,9 @@ impl Kernel {
         let snap: Arc<snapshot::SnapCtl> = Arc::default();
         let stdin = hostio::HostStdin::new(Box::new(std::io::stdin()));
         stdin.set_waker(Arc::clone(&snap));
+        let host_out =
+            hostio::HostOut::new(Box::new(std::io::stdout()), Box::new(std::io::stderr()));
+        host_out.set_waker(Arc::clone(&snap));
         Self {
             pids: pids.clone(),
             users: users.clone(),
@@ -2910,11 +2914,10 @@ impl Kernel {
             locks: Mutex::new(fcntl::FileLocks::default()),
             snap,
             stdin,
+            host_out,
             backend_name: "unknown",
             guest_cpu: crate::vcpu::CpuFeatures::INTERP,
             shared: Mutex::new(Shared {
-                stdout: Box::new(std::io::stdout()),
-                stderr: Box::new(std::io::stderr()),
                 memfd_seq: 0,
                 unsupported: BTreeMap::new(),
                 procs: Vec::new(),
@@ -2955,11 +2958,11 @@ impl Kernel {
 
     /// Redirect the sink backing guest fd 1 (`stdout`).
     pub fn set_stdout(&mut self, w: Box<dyn Write + Send>) {
-        self.shared.get_mut().unwrap().stdout = w;
+        self.host_out.set_sink(0, w);
     }
     /// Redirect the sink backing guest fd 2 (`stderr`).
     pub fn set_stderr(&mut self, w: Box<dyn Write + Send>) {
-        self.shared.get_mut().unwrap().stderr = w;
+        self.host_out.set_sink(1, w);
     }
     /// Redirect the source backing guest fd 0 (`stdin`).
     pub fn set_stdin(&mut self, r: Box<dyn Read + Send>) {
@@ -3222,6 +3225,11 @@ impl Kernel {
             self.schedule_serial()
         };
         self.resources.detach();
+        // Everything the guest wrote reaches the host before the run ends
+        // (unless it was stopped to carry on elsewhere, with it).
+        if !self.stopped_for_snapshot() {
+            self.host_out.drain();
+        }
         stats::report(self.arch);
         code
     }
@@ -3253,7 +3261,7 @@ impl Kernel {
     /// takes input from the user whenever they give it), or a GPU a task
     /// waits on.
     fn host_io_pending(&self) -> bool {
-        self.host_polled_io() || self.host_waited_io() || self.stdin.busy()
+        self.host_polled_io() || self.host_waited_io() || self.stdin.busy() || self.host_out.busy()
     }
 
     /// The part of [`Kernel::host_io_pending`] nothing wakes the scheduler
@@ -3632,8 +3640,13 @@ impl Kernel {
 
     fn pump_inner(&self) -> Result<Pumped, VcpuError> {
         self.snap.set_running(true);
+        self.host_out.release();
         let r = self.pump_loop();
         self.snap.set_running(false);
+        // Everything the guest wrote reaches the host before the run ends.
+        if matches!(r, Ok(Pumped::Exited(_)) | Err(_)) {
+            self.host_out.drain();
+        }
         r
     }
 
@@ -5677,11 +5690,8 @@ impl Kernel {
                 self.sys_memfd_create(&mut sh, &mut vfs, cx, args[0], args[1], mem)
             }
             Sysno::Sendfile => {
-                let mut sh = self.shared.lock().unwrap();
                 let mut vfs = self.vfs_for(cx);
-                self.sys_sendfile(
-                    &mut sh, &mut vfs, cx, args[0], args[1], args[2], args[3], mem,
-                )
+                self.sys_sendfile(&mut vfs, cx, args[0], args[1], args[2], args[3], mem)
             }
             // vfs-only (the FS hot path): a single `vfs` lock for the whole group.
             Sysno::Openat
@@ -8969,10 +8979,7 @@ impl Kernel {
             Some(Fd::PtyMaster(..) | Fd::PtySlave(..)) => {
                 self.write_pty_fd(cx, fd, buf, count, mem)
             }
-            _ => {
-                let mut sh = self.shared.lock().unwrap();
-                self.write_shared_fd(&mut sh, cx, fd, buf, count, mem)
-            }
+            _ => self.write_shared_fd(cx, fd, buf, count, mem),
         }
     }
 
@@ -9169,34 +9176,92 @@ impl Kernel {
     }
 
     /// The non-`File`, non-`Socket`, non-`PipeWrite`, non-`Eventfd` arms of
-    /// [`Self::sys_write`] (stdout/stderr), backed by `shared`. Sockets go
-    /// through [`Self::write_socket_fd`] under `net`; pipes through
+    /// [`Self::sys_write`] (stdout/stderr). Sockets go through
+    /// [`Self::write_socket_fd`] under `net`; pipes through
     /// [`Self::write_pipe_fd`] under `pipes`; eventfds through
     /// [`Self::write_pollfd_fd`] under `pollfds`.
-    #[allow(clippy::unused_self)]
     fn write_shared_fd(
         &self,
-        sh: &mut Shared,
         cx: &mut ServiceCtx,
         fd: u64,
         buf: u64,
         count: u64,
         mem: &GuestMemory,
     ) -> i64 {
-        let Ok(data) = mem.read_vec(buf, count as usize) else {
-            return err(Errno::EFAULT);
+        let count = count.min(MAX_RW_COUNT);
+        let Some(s) = cx.cur.fds.get(fd as i32).and_then(Self::host_stream) else {
+            return err(Errno::EBADF);
         };
-        // fd 1/2 fall back to the host sinks only when still the standard stream.
-        match cx.cur.fds.get(fd as i32).cloned() {
-            Some(Fd::Stdout | Fd::Tty) => match sh.stdout.write_all(&data) {
-                Ok(()) => count as i64,
-                Err(_) => err(Errno::EIO),
-            },
-            Some(Fd::Stderr) => match sh.stderr.write_all(&data) {
-                Ok(()) => count as i64,
-                Err(_) => err(Errno::EIO),
-            },
-            _ => err(Errno::EBADF),
+        let done = cx.cur.io_progress.min(count);
+        let Ok(data) = mem.read_vec(buf + done, (count - done) as usize) else {
+            cx.cur.io_progress = 0;
+            return if done > 0 {
+                done as i64
+            } else {
+                err(Errno::EFAULT)
+            };
+        };
+        self.write_host_out(cx, s, done, &data)
+    }
+
+    /// Which host stream (0 stdout, 1 stderr) a descriptor writes to.
+    fn host_stream(f: &Fd) -> Option<usize> {
+        match f {
+            Fd::Stdout | Fd::Tty => Some(0),
+            Fd::Stderr => Some(1),
+            _ => None,
+        }
+    }
+
+    /// A write of `done` + `data` bytes to host stream `s`, `done` of them
+    /// taken by an earlier try of the same call: as a pipe write, it takes
+    /// everything before it returns (blocking, and carrying on where it got
+    /// to, while the host is behind), or with `O_NONBLOCK` what fits
+    /// (`EAGAIN` for nothing).
+    fn write_host_out(&self, cx: &mut ServiceCtx, s: usize, done: u64, data: &[u8]) -> i64 {
+        let total = done + data.len() as u64;
+        let got = match self.host_out.write(s, data) {
+            hostio::OutWrite::Taken(n) => n as u64,
+            hostio::OutWrite::Full => 0,
+            hostio::OutWrite::Error => {
+                cx.cur.io_progress = 0;
+                return if done > 0 {
+                    done as i64
+                } else {
+                    err(Errno::EIO)
+                };
+            }
+        };
+        let done = done + got;
+        if done >= total {
+            cx.cur.io_progress = 0;
+            return total as i64;
+        }
+        if self.host_out.nonblock(s) {
+            cx.cur.io_progress = 0;
+            return if done > 0 {
+                done as i64
+            } else {
+                err(Errno::EAGAIN)
+            };
+        }
+        cx.cur.io_progress = done;
+        cx.block = true;
+        0
+    }
+
+    /// Up to `data`'s length to host stream `s`, as `sendfile`/`splice`
+    /// move it: what fits now (a short count), blocking (or `EAGAIN`) only
+    /// when nothing does.
+    fn write_host_out_some(&self, cx: &mut ServiceCtx, s: usize, data: &[u8]) -> i64 {
+        match self.host_out.write(s, data) {
+            hostio::OutWrite::Taken(n) => n as i64,
+            hostio::OutWrite::Error => err(Errno::EIO),
+            hostio::OutWrite::Full if self.host_out.nonblock(s) => err(Errno::EAGAIN),
+            hostio::OutWrite::Full => {
+                cx.block = true;
+                0
+            }
         }
     }
 
@@ -9969,7 +10034,6 @@ impl Kernel {
     #[allow(clippy::too_many_arguments)]
     fn sys_sendfile(
         &self,
-        sh: &mut Shared,
         vfs: &mut MountTable,
         cx: &mut ServiceCtx,
         out_fd: u64,
@@ -10026,14 +10090,10 @@ impl Kernel {
                     Err(e) => io_errno(&e),
                 }
             }
-            Some(Fd::Stdout | Fd::Tty) => sh
-                .stdout
-                .write_all(&buf)
-                .map_or(err(Errno::EIO), |()| buf.len() as i64),
-            Some(Fd::Stderr) => sh
-                .stderr
-                .write_all(&buf)
-                .map_or(err(Errno::EIO), |()| buf.len() as i64),
+            Some(f @ (Fd::Stdout | Fd::Tty | Fd::Stderr)) => {
+                let s = Self::host_stream(&f).unwrap_or(0);
+                self.write_host_out_some(cx, s, &buf)
+            }
             // Destination is a pipe: its buffer lives in `pipes`, taken *after*
             // sh, vfs (and it never coexists with `net` here) — pipes is last.
             Some(f) if f.pipe_out().is_some() => {
@@ -10499,7 +10559,31 @@ impl Kernel {
             }
             return total;
         }
-        let mut sh = self.shared.lock().unwrap();
+        if let Some(s) = cx.cur.fds.get(fd as i32).and_then(Self::host_stream) {
+            // One resumable write of the whole vector, as to a pipe.
+            if iovcnt > 1024 {
+                return err(Errno::EINVAL);
+            }
+            let mut data = Vec::new();
+            let mut remaining = MAX_RW_COUNT;
+            for i in 0..iovcnt {
+                let ent = iov + i * 16;
+                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+                    return err(Errno::EFAULT);
+                };
+                let len = len.min(remaining);
+                if len == 0 {
+                    continue;
+                }
+                remaining -= len;
+                let Ok(mut chunk) = mem.read_vec(base, len as usize) else {
+                    return err(Errno::EFAULT);
+                };
+                data.append(&mut chunk);
+            }
+            let done = cx.cur.io_progress.min(data.len() as u64);
+            return self.write_host_out(cx, s, done, &data[done as usize..]);
+        }
         let mut total = 0i64;
         for i in 0..iovcnt {
             let ent = iov + i * 16;
@@ -10517,7 +10601,7 @@ impl Kernel {
                 total += r;
                 continue;
             }
-            let r = self.write_shared_fd(&mut sh, cx, fd, base, len, mem);
+            let r = self.write_shared_fd(cx, fd, base, len, mem);
             if r < 0 {
                 return if total > 0 { total } else { r };
             }
@@ -11310,6 +11394,10 @@ impl Kernel {
             Fd::PipeRead(_, Some(o)) | Fd::PipeWrite(_, Some(o)) => o.set_nonblock(nb),
             Fd::PipeRead(i, None) => self.pipes.lock().unwrap()[*i].read_nonblock = nb,
             Fd::PipeWrite(i, None) => self.pipes.lock().unwrap()[*i].write_nonblock = nb,
+            Fd::Stdout | Fd::Stderr | Fd::Tty => {
+                self.host_out
+                    .set_nonblock(Self::host_stream(f).unwrap_or(0), nb);
+            }
             _ => {}
         }
     }
@@ -11326,6 +11414,9 @@ impl Kernel {
             Fd::PipeRead(_, Some(o)) | Fd::PipeWrite(_, Some(o)) => o.nonblock(),
             Fd::PipeRead(i, None) => self.pipes.lock().unwrap()[*i].read_nonblock,
             Fd::PipeWrite(i, None) => self.pipes.lock().unwrap()[*i].write_nonblock,
+            Fd::Stdout | Fd::Stderr | Fd::Tty => {
+                self.host_out.nonblock(Self::host_stream(f).unwrap_or(0))
+            }
             _ => false,
         }
     }
@@ -15420,6 +15511,8 @@ mod tests {
             ),
             7
         );
+        // (Written off-thread: wait for the host to have it.)
+        k.host_out.drain();
         assert_eq!(&*cap.lock().unwrap(), b"foobar!");
     }
 

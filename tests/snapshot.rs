@@ -60,6 +60,7 @@ fn built() -> Option<&'static Path> {
             "snap_events",
             "snap_fault",
             "snap_oom",
+            "snap_out",
             "snap_unix",
             "snap_pty",
             "snap_ipc",
@@ -2141,5 +2142,144 @@ fn pid_1_killed_for_memory_leaves_a_failure_snapshot() {
         assert_eq!(code, 128 + 9, "{from}: {rest}");
         assert!(!rest.contains("survived"));
         eprintln!("snap_oom: {from} -> {from}: ok{how}");
+    }
+}
+
+/// A host stream that takes nothing until it's opened (a pipe nobody
+/// reads yet).
+type Gate = (Mutex<(bool, Vec<u8>)>, std::sync::Condvar);
+
+#[derive(Clone, Default)]
+struct Valve(Arc<Gate>);
+
+impl Write for Valve {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let (m, cv) = &*self.0;
+        let mut st = m.lock().unwrap();
+        while !st.0 {
+            st = cv.wait(st).unwrap();
+        }
+        st.1.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Valve {
+    fn open(&self) {
+        let (m, cv) = &*self.0;
+        m.lock().unwrap().0 = true;
+        cv.notify_all();
+    }
+    fn bytes(&self) -> Vec<u8> {
+        self.0.0.lock().unwrap().1.clone()
+    }
+}
+
+/// What `snap_out` writes, given what its nonblocking phase took.
+fn snap_out_stream(took: usize, summary: &str) -> Vec<u8> {
+    let mut v = b"start\n".to_vec();
+    v.extend((0..took).map(|j| b'a' + (j / 1000 % 26) as u8));
+    v.extend((0..100_000).map(|k| b'0' + (k % 10) as u8));
+    v.extend_from_slice(summary.as_bytes());
+    v
+}
+
+/// A guest writing to a host stdout nobody reads doesn't hold the machine:
+/// its nonblocking writes get `EAGAIN` once the buffer is full (and `poll`
+/// says so), its blocking one waits, and a snapshot is taken meanwhile.
+/// Restored, what the host hadn't taken comes out first: the two runs'
+/// output together is the program's, in order, each byte once.
+#[test]
+fn a_blocked_host_stdout_holds_neither_the_machine_nor_its_bytes() {
+    let Some(elf) = program("snap_out") else {
+        return;
+    };
+    let mut configs: Vec<(&str, usize)> = backends().into_iter().map(|b| (b, 1)).collect();
+    configs.extend([("kvm", 2), ("interp", 2)]);
+    for (from, ncpus) in configs {
+        let Some(b) = backend(from) else { continue };
+        let Boot {
+            mut kernel,
+            vcpu,
+            mem,
+            out: _,
+            _backend,
+        } = boot(&elf, b, ncpus);
+        let valve = Valve::default();
+        kernel.set_stdout(Box::new(valve.clone()));
+        kernel.set_stderr(Box::new(valve.clone()));
+        let handle = kernel.snapshot_handle();
+        let snap = Out::default();
+        std::thread::scope(|s| {
+            let run = s.spawn(|| kernel.run(vcpu, mem));
+            // Let it fill the buffer and block; the request is served all
+            // the same (the scheduler isn't stuck in a host write).
+            std::thread::sleep(Duration::from_millis(1500));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let h = handle.clone();
+            let sink = snap.clone();
+            s.spawn(move || {
+                let _ = tx.send(h.request(Box::new(sink), SnapshotOptions::default(), true));
+            });
+            let r = rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the snapshot was taken with the host stdout blocked");
+            r.expect("snapshot");
+            let r = run.join().unwrap();
+            assert!(matches!(r, Err(VcpuError::Stopped)), "{r:?}");
+        });
+        // What the host was taking as it stopped still goes out here; the
+        // rest went with the snapshot.
+        valve.open();
+        drop(kernel);
+        let mut before = valve.bytes();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_millis(20));
+            let now = valve.bytes();
+            if now != before {
+                before = now;
+            }
+        }
+        let bytes = snap.0.lock().unwrap().clone();
+        for to in backends() {
+            let Some((opts, how)) = restore_opts(&bytes, from, to) else {
+                continue;
+            };
+            let (code, rest) = restore_and_run_with(&bytes, opts);
+            assert_eq!(code, 0, "{from} x{ncpus} -> {to}");
+            let summary = rest
+                .rsplit_once('\n')
+                .and_then(|(head, _)| head.rsplit_once('\n'))
+                .map(|(_, line)| format!("\n{line}\n"))
+                .unwrap_or_default();
+            assert!(
+                summary.contains("eagain 1 poll 0 nb 1; blocking: 100000"),
+                "{from} x{ncpus} -> {to}: {summary}"
+            );
+            let took: usize = summary
+                .split("took ")
+                .nth(1)
+                .and_then(|t| t.split(' ').next())
+                .and_then(|t| t.parse().ok())
+                .expect("took");
+            assert!(took > 0 && took < 64 << 10, "{took}");
+            let mut all = before.clone();
+            all.extend_from_slice(rest.as_bytes());
+            assert!(
+                all == snap_out_stream(took, &summary),
+                "{from} x{ncpus} -> {to}: {} bytes before, {} after",
+                before.len(),
+                rest.len()
+            );
+            eprintln!(
+                "snap_out: {from} x{ncpus} -> {to}: ok{how} ({} bytes out before, {} after)",
+                before.len(),
+                rest.len()
+            );
+        }
     }
 }

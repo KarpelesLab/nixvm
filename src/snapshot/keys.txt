@@ -47,6 +47,8 @@ MachineImage 49 ptys
 MachineImage 50 stdin_unread
 MachineImage 51 sysv
 MachineImage 52 mqueues
+MachineImage 60 out_unwritten
+MachineImage 61 out_nonblock
 TaskStateImage 0 compat
 TaskStateImage 1 tasks
 TaskStateImage 2 seccomp_filters

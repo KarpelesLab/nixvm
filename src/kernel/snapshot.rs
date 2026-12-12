@@ -928,6 +928,11 @@ impl Kernel {
         }
         self.snap.pending.store(false, Ordering::Release);
         let stop = req.stop && result.is_ok();
+        // The machine carries on elsewhere, with what the host hadn't taken
+        // of its output in the snapshot: it's written there, not here.
+        if stop {
+            self.host_out.discard();
+        }
         if req.at_exit {
             st.at_exit_result = Some(result);
             st.at_exit_in_flight = false;
@@ -1485,6 +1490,14 @@ impl Kernel {
             net: ipc_part.net,
             time_used: self.time_used(),
             stdin_unread: Bytes(self.stdin.unread()),
+            out_unwritten: self
+                .host_out
+                .unwritten()
+                .into_iter()
+                .map(|(s, b)| (s as u32 + 1, Bytes(b)))
+                .collect(),
+            out_nonblock: u32::from(self.host_out.nonblock(0))
+                | u32::from(self.host_out.nonblock(1)) << 1,
         };
         drop(sh);
 
@@ -1635,12 +1648,20 @@ impl Kernel {
         if let Some((fa, phys)) = pool {
             self.resources.attach(&fa, &phys);
         }
+        // What the host hadn't taken of the guest's output before the
+        // snapshot goes out first, to the stdout and stderr given since.
+        self.host_out.release();
         let code = if smp {
             self.schedule_smp()
         } else {
             self.schedule_serial()
         };
         self.resources.detach();
+        // Everything the guest wrote reaches the host before the run ends
+        // (unless it was stopped to carry on elsewhere, with it).
+        if !self.stopped_for_snapshot() {
+            self.host_out.drain();
+        }
         super::stats::report(self.arch);
         code
     }
@@ -2366,6 +2387,16 @@ impl Kernel {
         sh.memfd_seq = m.memfd_seq;
         sh.stdin_closed = m.stdin_closed;
         self.stdin.preload(&m.stdin_unread.0);
+        // What the host hadn't taken of the guest's output: first out.
+        let out: Vec<(usize, Vec<u8>)> = m
+            .out_unwritten
+            .iter()
+            .filter(|(s, _)| matches!(s, 1 | 2))
+            .map(|(s, b)| (*s as usize - 1, b.0.clone()))
+            .collect();
+        self.host_out.preload(out);
+        self.host_out.set_nonblock(0, m.out_nonblock & 1 != 0);
+        self.host_out.set_nonblock(1, m.out_nonblock & 2 != 0);
         if let Some((hostname, domainname)) = &m.uts {
             sh.uts_namespaces.insert(
                 0,

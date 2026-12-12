@@ -196,6 +196,12 @@ record! {
         /// What nixvm had read of the host's stdin for the guest and the
         /// guest hadn't taken yet: read first after a restore.
         50 => stdin_unread: Bytes,
+        /// What the guest wrote to the host's stdout (stream 1) and stderr
+        /// (2) that the host hadn't taken yet, in the order written: written
+        /// first after a restore.
+        60 => out_unwritten: Vec<(u32, Bytes)>,
+        /// `O_NONBLOCK` on the host stdout (bit 0) and stderr (bit 1).
+        61 => out_nonblock: u32,
     }
 }
 
