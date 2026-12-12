@@ -3,7 +3,10 @@
 // host), says "hi", waits until the host's greeting has arrived without
 // reading it, prints "ready" and sleeps; the test snapshots it there. A
 // restored machine finds the connection reset: the greeting still reads
-// first, then poll says POLLERR|POLLHUP and the calls fail with ECONNRESET.
+// first, then poll says POLLERR|POLLHUP and the next call fails with
+// ECONNRESET; that reports the error (SO_ERROR reads 0 after, poll drops
+// POLLERR), and then reads see end of file and writes fail with EPIPE, as
+// after a reset on Linux.
 // A loopback pair made beside it carries on untouched.
 #include <arpa/inet.h>
 #include <errno.h>
@@ -65,6 +68,15 @@ int main(void) {
     printf("poll: %d err=%d hup=%d\n", r, !!(p.revents & POLLERR), !!(p.revents & POLLHUP));
     n = read(fd, b, sizeof b);
     printf("read again: %zd %s\n", n, err(n));
+    int soerr = -1;
+    socklen_t sl = sizeof soerr;
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+    p.revents = 0;
+    r = poll(&p, 1, 1000);
+    printf("so_error: %d, poll: err=%d hup=%d\n", soerr, !!(p.revents & POLLERR),
+           !!(p.revents & POLLHUP));
+    n = read(fd, b, sizeof b);
+    printf("read at eof: %zd %s\n", n, err(n));
     n = write(fd, "more", 4);
     printf("write: %zd %s\n", n, err(n));
     n = recv(lo, b, sizeof b, MSG_DONTWAIT);

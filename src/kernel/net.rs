@@ -3605,10 +3605,14 @@ impl Kernel {
         }
         if h.reset && h.peeked.is_empty() {
             // Reset by a restore: what Linux shows of a connection the peer
-            // reset (once what had arrived before is read).
+            // reset (once what had arrived before is read); `POLLERR` while
+            // its error hasn't been reported.
             const POLLERR: u32 = 0x8;
             const POLLHUP: u32 = 0x10;
-            mask |= POLLIN | POLLOUT | POLLERR | POLLHUP;
+            mask |= POLLIN | POLLOUT | POLLHUP;
+            if net.socks[sock].opts.error != 0 {
+                mask |= POLLERR;
+            }
         }
         Some(mask)
     }
@@ -4558,6 +4562,17 @@ impl Kernel {
             net.socks[sock].edge_seq += 1;
             return Ok(out);
         }
+        // Reset by a restore, what had arrived read: the reset's error once
+        // (Linux's `sock_error`, which clears it: `SO_ERROR` reads 0
+        // after), then end of file.
+        if h.reset && h.peeked.is_empty() {
+            let e = std::mem::take(&mut net.socks[sock].opts.error);
+            return if e == 0 {
+                Ok(Vec::new())
+            } else {
+                Err(-i64::from(e))
+            };
+        }
         let nonblock = h.nonblock || force_nonblock;
         if peek {
             // A peek sees all that has arrived, as Linux's receive queue
@@ -4898,8 +4913,15 @@ impl Kernel {
             }
             return data.len() as i64;
         }
+        // Reset by a restore: the reset's error once (and cleared), then
+        // `EPIPE`, as `tcp_sendmsg` after a reset.
+        if matches!(&net.socks[sock].kind, Kind::Host(h) if h.reset)
+            && net.socks[sock].opts.error != 0
+        {
+            return -i64::from(std::mem::take(&mut net.socks[sock].opts.error));
+        }
         if let Kind::Host(h) = &mut net.socks[sock].kind {
-            if h.wr_shut {
+            if h.wr_shut || h.reset {
                 if !nosignal {
                     self.raise_sigpipe(cx);
                 }
