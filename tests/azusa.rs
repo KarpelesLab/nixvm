@@ -871,3 +871,43 @@ fn a_file_made_read_only_is_written_through_the_descriptor_that_made_it() {
         assert!(out.contains(want), "{want}: {out}");
     }
 }
+
+/// Issue #34: `sed -i` on a file bigger than its 4 KiB buffer in a host
+/// directory. GNU sed 4.7 (arm64's) makes its temporary file `0600` under
+/// `umask 0700`, so `0000`, and writes it before `fchmod`ing it to the
+/// input's mode; x86-64's 4.8 is checked as well.
+#[test]
+fn sed_in_place_edits_a_big_file_in_a_host_directory() {
+    let test = "sed_in_place_edits_a_big_file_in_a_host_directory";
+    for arch in [nixvm::Arch::X86_64, nixvm::Arch::Aarch64] {
+        let Some(az) = open_for(test, arch) else {
+            return;
+        };
+        let host = TempDir::new(&format!("{test}-{arch:?}"));
+        std::fs::create_dir_all(&host.0).unwrap();
+        let line = "the quick brown fox jumps over the lazy dog\n";
+        std::fs::write(host.0.join("big.h"), line.repeat(1000)).unwrap();
+        let dir = host.0.clone();
+        let (code, out) = run_with(
+            &az,
+            &Root::Tmpfs,
+            "cd /data && sed --version | head -n1 && sed -i 's/fox/cat/' big.h && \
+             grep -c cat big.h && ls -l big.h",
+            |b| {
+                b.mount("/data", move || {
+                    Box::new(nixvm::fs::Passthrough::new(dir.clone()))
+                })
+            },
+        );
+        assert_eq!(code, 0, "{arch:?}: {out}");
+        assert!(out.contains("GNU sed"), "{out}");
+        assert!(out.contains("\n1000\n"), "{out}");
+        let edited = std::fs::read_to_string(host.0.join("big.h")).unwrap();
+        assert_eq!(edited, line.replace("fox", "cat").repeat(1000));
+        let names: Vec<_> = std::fs::read_dir(&host.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["big.h"], "sed's temporary file is left behind");
+    }
+}
