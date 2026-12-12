@@ -84,7 +84,7 @@ fn main() {
     // arm64 page tables: what HVF's MMU walks (the interpreter reads either).
     mem.set_guest_arch(Arch::Aarch64)
         .expect("a fresh pool takes any format");
-    let spec = ProcessSpec { argv, envp };
+    let spec = ProcessSpec::new(argv, envp);
     let loaded = if let Some(interp) = interp_path(&elf) {
         eprintln!("run-elf: dynamic executable, interpreter {interp}");
         let Some(interp_elf) = mounts.read_file(&interp) else {

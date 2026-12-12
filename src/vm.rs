@@ -490,10 +490,7 @@ impl Vm {
         let mut mem = GuestMemory::new_split(GUEST_BASE, vsize.max(mem_bytes), mem_bytes);
         // Page tables in the guest's own format, for its hardware MMU.
         mem.set_guest_arch(arch).map_err(|e| format!("{e:?}"))?;
-        let spec = ProcessSpec {
-            argv: argv.clone(),
-            envp: env,
-        };
+        let spec = ProcessSpec::new(argv.clone(), env);
         // The backend first: PID 1's hwcaps describe the CPU it runs on.
         let arm32 = crate::loader::is_arm32(&elf);
         let backend = select_backend(arch, arm32)?;

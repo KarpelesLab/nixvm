@@ -6849,10 +6849,14 @@ impl Kernel {
         // An i386 or ARM caller's arrays hold 32-bit pointers
         // (`compat_sys_execve`).
         let w = if cx.ia32 || cx.arm32 { 4 } else { 8 };
-        let argv = read_string_array(mem, argv_ptr, w);
-        let envp = read_string_array(mem, envp_ptr, w);
+        let stack = cx.cur.rlimits.soft(sys_misc::RLIMIT_STACK);
+        let (argv, envp) = match read_exec_args(mem, rel.as_bytes(), argv_ptr, envp_ptr, w, stack) {
+            Ok(args) => args,
+            Err(e) => return err(e),
+        };
         if self.trace {
-            self.trace_line(format!("[exec] pid={} {abs:?} {argv:?}", cx.cur.pid));
+            let shown: Vec<_> = argv.iter().map(|a| String::from_utf8_lossy(a)).collect();
+            self.trace_line(format!("[exec] pid={} {abs:?} {shown:?}", cx.cur.pid));
         }
         let r = self.exec_image(sh, &mut vfs, cx, &abs, argv, envp, vcpu, mem);
         drop(vfs);
@@ -6890,8 +6894,11 @@ impl Kernel {
         // An i386 or ARM caller's arrays hold 32-bit pointers
         // (`compat_sys_execve`).
         let w = if cx.ia32 || cx.arm32 { 4 } else { 8 };
-        let argv = read_string_array(mem, argv_ptr, w);
-        let envp = read_string_array(mem, envp_ptr, w);
+        let stack = cx.cur.rlimits.soft(sys_misc::RLIMIT_STACK);
+        let (argv, envp) = match read_exec_args(mem, rel.as_bytes(), argv_ptr, envp_ptr, w, stack) {
+            Ok(args) => args,
+            Err(e) => return err(e),
+        };
         // sh held (dispatch_shared) → acquire vfs in the mandated order.
         let mut vfs = self.vfs_for(cx);
         let r = self.exec_image(sh, &mut vfs, cx, &abs, argv, envp, vcpu, mem);
@@ -6972,8 +6979,8 @@ impl Kernel {
         vfs: &mut MountTable,
         cx: &mut ServiceCtx,
         abs: &str,
-        argv: Vec<String>,
-        envp: Vec<String>,
+        argv: Vec<Vec<u8>>,
+        envp: Vec<Vec<u8>>,
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> Option<i64> {
@@ -7021,9 +7028,9 @@ impl Kernel {
             let Some(interp_abs) = self.resolve_exec(vfs, cx, interp) else {
                 return Some(err(Errno::ENOENT));
             };
-            let mut next = vec![interp.to_string()];
-            next.extend(arg.map(str::to_string));
-            next.push(abs.clone());
+            let mut next = vec![interp.as_bytes().to_vec()];
+            next.extend(arg.map(|a| a.as_bytes().to_vec()));
+            next.push(abs.clone().into_bytes());
             next.extend(argv.into_iter().skip(1));
             argv = next;
             abs = interp_abs;
@@ -13385,29 +13392,122 @@ fn read_path(mem: &GuestMemory, ptr: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Read a NULL-terminated array of C-string pointers (argv/envp).
-fn read_string_array(mem: &GuestMemory, mut ptr: u64, w: u64) -> Vec<String> {
+/// The longest one `execve` argument or environment string may be, its NUL
+/// included (Linux's `MAX_ARG_STRLEN`, 32 pages).
+const MAX_ARG_STRLEN: u64 = 32 * PAGE_SIZE;
+
+/// The bytes `execve`'s strings and their pointers may take (Linux's
+/// `bprm_stack_limits`): a quarter of the stack rlimit, at most 3/4 of the
+/// default 8 MiB stack, at least `ARG_MAX` (32 pages).
+fn exec_arg_limit(stack_rlimit: u64) -> u64 {
+    const STK_LIM: u64 = 8 * 1024 * 1024;
+    const ARG_MAX: u64 = 32 * PAGE_SIZE;
+    (STK_LIM / 4 * 3).min(stack_rlimit / 4).max(ARG_MAX)
+}
+
+/// Read `execve`'s `argv` and `envp` as Linux's `do_execveat_common` does:
+/// every string as raw bytes, each at most [`MAX_ARG_STRLEN`] long and all
+/// of them (with `filename` and a pointer apiece) within [`exec_arg_limit`],
+/// else `E2BIG`; an unreadable pointer or string is `EFAULT`. Arrays hold
+/// `w`-byte pointers (4 for an i386 or ARM caller, `compat_sys_execve`); a
+/// null array is empty. An empty `argv` gets an empty `argv[0]`, as on Linux.
+fn read_exec_args(
+    mem: &GuestMemory,
+    filename: &[u8],
+    argv_ptr: u64,
+    envp_ptr: u64,
+    w: u64,
+    stack_rlimit: u64,
+) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), Errno> {
+    let limit = exec_arg_limit(stack_rlimit);
+    // Linux counts both arrays, then fails with E2BIG if their pointers alone
+    // fill the limit; stopping the count there gives the same answer without
+    // walking (and holding) an arbitrarily long array.
+    let max_ptrs = limit / 8;
+    let argv = read_ptr_array(mem, argv_ptr, w, max_ptrs)?;
+    let envp = read_ptr_array(mem, envp_ptr, w, max_ptrs - argv.len() as u64)?;
+    let ptr_size = (argv.len().max(1) + envp.len()) as u64 * 8;
+    if limit <= ptr_size {
+        return Err(Errno::E2BIG);
+    }
+    let mut room = limit - ptr_size;
+    room = room
+        .checked_sub(filename.len() as u64 + 1)
+        .ok_or(Errno::E2BIG)?;
+    let envp = read_string_array(mem, &envp, &mut room)?;
+    let mut argv = read_string_array(mem, &argv, &mut room)?;
+    if argv.is_empty() {
+        room.checked_sub(1).ok_or(Errno::E2BIG)?;
+        argv.push(Vec::new());
+    }
+    Ok((argv, envp))
+}
+
+/// The pointers of a NULL-terminated array of `w`-byte pointers at `ptr`
+/// (none for a null `ptr`): `EFAULT` if it can't be read, `E2BIG` past `max`.
+fn read_ptr_array(mem: &GuestMemory, mut ptr: u64, w: u64, max: u64) -> Result<Vec<u64>, Errno> {
     let mut out = Vec::new();
     if ptr == 0 {
-        return out;
+        return Ok(out);
     }
-    while out.len() < 4096 {
+    loop {
         let p = if w == 4 {
             mem.read_u32(ptr).map(u64::from)
         } else {
             mem.read_u64(ptr)
         };
-        let Ok(p) = p else { break };
-        if p == 0 {
-            break;
+        match p {
+            Err(_) => return Err(Errno::EFAULT),
+            Ok(0) => return Ok(out),
+            Ok(_) if out.len() as u64 >= max => return Err(Errno::E2BIG),
+            Ok(p) => out.push(p),
         }
-        let Ok(bytes) = mem.read_cstr(p, 4096) else {
-            break;
-        };
-        out.push(String::from_utf8_lossy(&bytes).into_owned());
-        ptr += w;
+        ptr = ptr.checked_add(w).ok_or(Errno::EFAULT)?;
     }
-    out
+}
+
+/// Read the NUL-terminated strings at `ptrs` (argv/envp) as raw bytes,
+/// charging each one's length and NUL to `room`: `E2BIG` for a string longer
+/// than [`MAX_ARG_STRLEN`] or one that doesn't fit, `EFAULT` for one that
+/// can't be read.
+fn read_string_array(
+    mem: &GuestMemory,
+    ptrs: &[u64],
+    room: &mut u64,
+) -> Result<Vec<Vec<u8>>, Errno> {
+    let mut out = Vec::with_capacity(ptrs.len());
+    for &p in ptrs {
+        let s = read_arg_string(mem, p)?;
+        *room = room.checked_sub(s.len() as u64 + 1).ok_or(Errno::E2BIG)?;
+        out.push(s);
+    }
+    Ok(out)
+}
+
+/// One `execve` string at `p`, without its NUL (Linux's `strnlen_user` with
+/// `MAX_ARG_STRLEN`): read a page at a time, never past the page holding
+/// the NUL.
+fn read_arg_string(mem: &GuestMemory, p: u64) -> Result<Vec<u8>, Errno> {
+    let mut out = Vec::new();
+    let mut at = p;
+    let mut buf = [0u8; PAGE_SIZE as usize];
+    loop {
+        // The rest of this page, or of the longest string allowed.
+        let left = MAX_ARG_STRLEN - out.len() as u64;
+        let n = (PAGE_SIZE - at % PAGE_SIZE).min(left) as usize;
+        let chunk = &mut buf[..n];
+        mem.read(at, chunk).map_err(|_| Errno::EFAULT)?;
+        if let Some(nul) = chunk.iter().position(|&b| b == 0) {
+            out.extend_from_slice(&chunk[..nul]);
+            return Ok(out);
+        }
+        out.extend_from_slice(chunk);
+        if out.len() as u64 >= MAX_ARG_STRLEN {
+            // No NUL within MAX_ARG_STRLEN bytes: too long.
+            return Err(Errno::E2BIG);
+        }
+        at = at.checked_add(n as u64).ok_or(Errno::EFAULT)?;
+    }
 }
 
 /// The parent directory of an absolute path (`/` for a top-level entry).
@@ -13515,10 +13615,10 @@ fn charge_vruntime(p: &mut ProcInfo, cpu_delta_ns: u128) {
 
 /// Join `argv` into the NUL-separated, NUL-terminated blob the kernel exposes
 /// as `/proc/self/cmdline` (each argument followed by a `\0`).
-fn cmdline_bytes(argv: &[String]) -> Vec<u8> {
+fn cmdline_bytes(argv: &[impl AsRef<[u8]>]) -> Vec<u8> {
     let mut out = Vec::new();
     for a in argv {
-        out.extend_from_slice(a.as_bytes());
+        out.extend_from_slice(a.as_ref());
         out.push(0);
     }
     out
@@ -18411,5 +18511,130 @@ mod tests {
             0
         );
         assert_eq!(mem.read_u32(a).unwrap(), 0);
+    }
+
+    /// Guest memory for the `execve` argument tests: 8 MiB mapped at 1 MiB,
+    /// the page above it left unmapped.
+    fn arg_mem() -> GuestMemory {
+        let mut mem = GuestMemory::new(0x10_0000, 16 * 1024 * 1024);
+        mem.map(0x10_0000, 8 * 1024 * 1024, Prot::rw()).unwrap();
+        mem
+    }
+
+    /// The end of `arg_mem`'s mapping: the first unmapped byte.
+    const ARG_MEM_END: u64 = 0x10_0000 + 8 * 1024 * 1024;
+
+    /// Lay `strings` out (each NUL-terminated) from `at`, then a NULL-ended
+    /// array of `w`-byte pointers to them: the array's address.
+    fn put_strings(mem: &mut GuestMemory, mut at: u64, strings: &[&[u8]], w: u64) -> u64 {
+        let mut ptrs = Vec::new();
+        for s in strings {
+            ptrs.push(at);
+            mem.write(at, s).unwrap();
+            mem.write(at + s.len() as u64, &[0]).unwrap();
+            at += s.len() as u64 + 1;
+        }
+        let array = at.next_multiple_of(8);
+        for (i, p) in ptrs.iter().chain([&0]).enumerate() {
+            mem.write(array + i as u64 * w, &p.to_le_bytes()[..w as usize])
+                .unwrap();
+        }
+        array
+    }
+
+    const STACK_8M: u64 = 8 * 1024 * 1024;
+
+    #[test]
+    fn exec_strings_are_whole_up_to_max_arg_strlen() {
+        let mut mem = arg_mem();
+        // A 131000-byte argument and one of exactly MAX_ARG_STRLEN with its NUL.
+        let long = vec![b'a'; 131_000];
+        let longest = vec![b'b'; MAX_ARG_STRLEN as usize - 1];
+        let argv = put_strings(&mut mem, 0x10_0000, &[b"sh", &long, &longest], 8);
+        let (a, e) = read_exec_args(&mem, b"/bin/sh", argv, 0, 8, STACK_8M).unwrap();
+        assert_eq!(a, vec![b"sh".to_vec(), long, longest]);
+        assert!(e.is_empty());
+        // One byte more, or 129 KiB, is E2BIG.
+        for n in [MAX_ARG_STRLEN as usize, 129 * 1024] {
+            let mut mem = arg_mem();
+            let argv = put_strings(&mut mem, 0x10_0000, &[b"sh", &vec![b'c'; n]], 8);
+            let r = read_exec_args(&mem, b"/bin/sh", argv, 0, 8, STACK_8M);
+            assert_eq!(r, Err(Errno::E2BIG), "{n} bytes");
+            // The same in the environment.
+            let r = read_exec_args(&mem, b"/bin/sh", 0, argv, 8, STACK_8M);
+            assert_eq!(r, Err(Errno::E2BIG), "{n} bytes in envp");
+        }
+    }
+
+    #[test]
+    fn exec_strings_keep_their_bytes() {
+        let mut mem = arg_mem();
+        let raw: &[u8] = b"caf\xe9 \xff\xfe\x80";
+        let argv = put_strings(&mut mem, 0x10_0000, &[b"prog", raw], 8);
+        let envp = put_strings(&mut mem, 0x20_0000, &[b"X=\xc3\x28"], 8);
+        let (a, e) = read_exec_args(&mem, b"prog", argv, envp, 8, STACK_8M).unwrap();
+        assert_eq!(a, vec![b"prog".to_vec(), raw.to_vec()]);
+        assert_eq!(e, vec![b"X=\xc3\x28".to_vec()]);
+        // A 32-bit caller's arrays hold 4-byte pointers.
+        let argv = put_strings(&mut mem, 0x30_0000, &[b"a", b"b\xff"], 4);
+        let (a, _) = read_exec_args(&mem, b"a", argv, 0, 4, STACK_8M).unwrap();
+        assert_eq!(a, vec![b"a".to_vec(), b"b\xff".to_vec()]);
+    }
+
+    #[test]
+    fn exec_unreadable_pointers_are_efault() {
+        let mut mem = arg_mem();
+        // A string pointer into unmapped memory.
+        let argv = 0x10_0000;
+        mem.write_u64(argv, 0x7000_0000).unwrap();
+        mem.write_u64(argv + 8, 0).unwrap();
+        let r = read_exec_args(&mem, b"p", argv, 0, 8, STACK_8M);
+        assert_eq!(r, Err(Errno::EFAULT));
+        let r = read_exec_args(&mem, b"p", 0, argv, 8, STACK_8M);
+        assert_eq!(r, Err(Errno::EFAULT));
+        // The array itself unmapped.
+        let r = read_exec_args(&mem, b"p", 0x7000_0000, 0, 8, STACK_8M);
+        assert_eq!(r, Err(Errno::EFAULT));
+        // An array running off the end of the mapping without its NULL.
+        mem.write_u64(ARG_MEM_END - 8, 0x10_1000).unwrap();
+        let r = read_exec_args(&mem, b"p", ARG_MEM_END - 8, 0, 8, STACK_8M);
+        assert_eq!(r, Err(Errno::EFAULT));
+        // A string whose NUL is the mapping's last byte is whole; one that
+        // runs off the end without one is EFAULT.
+        let s = ARG_MEM_END - 5000;
+        mem.write(s, &[b'z'; 4999]).unwrap();
+        mem.write(ARG_MEM_END - 1, &[0]).unwrap();
+        mem.write_u64(argv, s).unwrap();
+        let (a, _) = read_exec_args(&mem, b"p", argv, 0, 8, STACK_8M).unwrap();
+        assert_eq!(a, vec![vec![b'z'; 4999]]);
+        mem.write(ARG_MEM_END - 1, b"z").unwrap();
+        let r = read_exec_args(&mem, b"p", argv, 0, 8, STACK_8M);
+        assert_eq!(r, Err(Errno::EFAULT));
+    }
+
+    #[test]
+    fn exec_args_are_bounded_by_total_size_not_count() {
+        let mut mem = arg_mem();
+        // Far more than 4096 strings is fine while they fit.
+        let many: Vec<Vec<u8>> = (0..10_000).map(|i| format!("{i}").into_bytes()).collect();
+        let refs: Vec<&[u8]> = many.iter().map(Vec::as_slice).collect();
+        let argv = put_strings(&mut mem, 0x10_0000, &refs, 8);
+        let (a, _) = read_exec_args(&mem, b"p", argv, 0, 8, STACK_8M).unwrap();
+        assert_eq!(a, many);
+        // 20 strings of 120 KiB are 2.4 MiB: past ARG_MAX's 2 MiB (8 MiB / 4)...
+        let mut mem = arg_mem();
+        let big = vec![b'x'; 120 * 1024];
+        let argv = put_strings(&mut mem, 0x10_0000, &[big.as_slice(); 20], 8);
+        let r = read_exec_args(&mem, b"p", argv, 0, 8, STACK_8M);
+        assert_eq!(r, Err(Errno::E2BIG));
+        // ...but within a 16 MiB stack's 4 MiB.
+        let (a, _) = read_exec_args(&mem, b"p", argv, 0, 8, 2 * STACK_8M).unwrap();
+        assert_eq!(a.len(), 20);
+        // The limit is at most 3/4 of 8 MiB, and at least 32 pages.
+        assert_eq!(exec_arg_limit(u64::MAX), 6 * 1024 * 1024);
+        assert_eq!(exec_arg_limit(4096), 32 * PAGE_SIZE);
+        // An empty argv gets an empty argv[0], as on Linux.
+        let (a, _) = read_exec_args(&mem, b"p", 0, 0, 8, STACK_8M).unwrap();
+        assert_eq!(a, vec![Vec::<u8>::new()]);
     }
 }

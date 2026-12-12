@@ -50,7 +50,7 @@ fn main() {
     // The address space every embedder gets (`Sandbox`, `Vm`), over a
     // `MEM_BYTES` pool of RAM.
     let mut mem = GuestMemory::with_default_layout(MEM_BYTES);
-    let spec = ProcessSpec { argv, envp };
+    let spec = ProcessSpec::new(argv, envp);
     let img = match load_static(&mut mem, &elf, &spec) {
         Ok(i) => i,
         Err(e) => {

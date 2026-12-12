@@ -800,10 +800,7 @@ impl Sandbox {
         // Page tables in the guest's own format, for its hardware MMU.
         mem.set_guest_arch(arch)
             .map_err(|e| Error::Config(format!("guest memory: {e:?}")))?;
-        let spec = ProcessSpec {
-            argv: argv.clone(),
-            envp: env,
-        };
+        let spec = ProcessSpec::new(argv.clone(), env);
         // Dynamic executables name their linker in PT_INTERP; load it alongside.
         let img = if let Some(interp) = interp_path(&elf) {
             let interp_elf = mounts.read_file(&interp).ok_or_else(|| {
@@ -1090,10 +1087,7 @@ impl Sandbox {
         } else {
             self.config.command.clone()
         };
-        let spec = ProcessSpec {
-            argv: argv.clone(),
-            envp: self.env(),
-        };
+        let spec = ProcessSpec::new(argv.clone(), self.env());
         let backend = self.backend(arch, elf)?;
         let cpu = backend.cpu_features();
         let img = load_static_for_cpu(&mut mem, elf, &spec, &cpu)?;

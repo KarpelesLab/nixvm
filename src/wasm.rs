@@ -1023,15 +1023,15 @@ mod browser {
         } else {
             argv
         };
-        let spec = ProcessSpec {
+        let spec = ProcessSpec::new(
             argv,
-            envp: vec![
-                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
-                "HOME=/root".to_string(),
-                "TERM=xterm".to_string(),
-                "PWD=/".to_string(),
+            [
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "HOME=/root",
+                "TERM=xterm",
+                "PWD=/",
             ],
-        };
+        );
         let img = match load_static(&mut mem, elf, &spec) {
             Ok(i) => i,
             Err(e) => {

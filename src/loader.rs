@@ -243,11 +243,28 @@ pub struct LoadedImage {
     pub abi32: Option<Abi32>,
 }
 
-/// What the guest should be started with.
+/// What the guest should be started with. Arguments and environment strings
+/// are raw bytes, as on Linux: they need not be UTF-8.
 #[derive(Debug, Clone)]
 pub struct ProcessSpec {
-    pub argv: Vec<String>,
-    pub envp: Vec<String>,
+    pub argv: Vec<Vec<u8>>,
+    pub envp: Vec<Vec<u8>>,
+}
+
+impl ProcessSpec {
+    /// A spec from any string-like arguments and environment.
+    pub fn new<A, E>(argv: A, envp: E) -> Self
+    where
+        A: IntoIterator,
+        A::Item: Into<Vec<u8>>,
+        E: IntoIterator,
+        E::Item: Into<Vec<u8>>,
+    {
+        Self {
+            argv: argv.into_iter().map(Into::into).collect(),
+            envp: envp.into_iter().map(Into::into).collect(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1084,8 +1101,6 @@ fn build_stack(
     // makes a runtime that probes for its own stack size (JSC walks the mapping)
     // measure the whole reservation and then size structures to it, overflowing.
     let stack_bottom = top - size;
-    let initial = INITIAL_STACK_MAP.min(size);
-    mem.map(top - initial, initial, Prot::rw())?;
 
     let (hwcap, hwcap2, platform_name) = arch_hints(ehdr.machine, cpu);
 
@@ -1095,13 +1110,13 @@ fn build_stack(
     let mut arg_off = Vec::with_capacity(spec.argv.len());
     for a in &spec.argv {
         arg_off.push(blob.len() as u64);
-        blob.extend_from_slice(a.as_bytes());
+        blob.extend_from_slice(a);
         blob.push(0);
     }
     let mut env_off = Vec::with_capacity(spec.envp.len());
     for e in &spec.envp {
         env_off.push(blob.len() as u64);
-        blob.extend_from_slice(e.as_bytes());
+        blob.extend_from_slice(e);
         blob.push(0);
     }
     let platform_off = blob.len() as u64;
@@ -1190,6 +1205,12 @@ fn build_stack(
     if sp < stack_bottom {
         return Err(LoadError::Malformed("initial stack does not fit"));
     }
+    // Map the initial window: at least `INITIAL_STACK_MAP`, and for a large
+    // argv/envp block (up to `ARG_MAX`'s worth) the block plus 128 KiB to run
+    // in, as Linux's `setup_arg_pages` expands the stack by `stack_expand`.
+    let block = top - (sp & !(PAGE_SIZE - 1));
+    let initial = INITIAL_STACK_MAP.max(block + 128 * 1024).min(size);
+    mem.map(top - initial, initial, Prot::rw())?;
 
     // Populate the string/random areas, then the vector.
     mem.write_init(str_base, &blob)?;
