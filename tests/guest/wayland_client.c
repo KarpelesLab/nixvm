@@ -6,6 +6,11 @@
 //
 //   wayland_client [RRGGBB]      (default c03060)
 //   wayland_client gpu RRGGBB    the same window, rendered on the GPU
+//   wayland_client clip RRGGBB COPY PASTE
+//                                the window, and the clipboard: on the C key
+//                                it sets the selection to the text COPY; on
+//                                the V key it pastes the selection, passing
+//                                if it reads PASTE
 //
 // Prints CONFIGURED <w> <h>, COMMITTED, then KEY <code> and PASS.
 //
@@ -53,7 +58,12 @@ enum {
     ID_DMABUF,
     ID_FEEDBACK,
     ID_PARAMS,
+    ID_DDM,
+    ID_DATA_DEVICE,
+    ID_SOURCE,
 };
+
+#define TEXT_MIME "text/plain;charset=utf-8"
 
 #define IOWR(nr, size) ((3u << 30) | ((size) << 16) | ('d' << 8) | (nr))
 #define XR24 0x34325258u
@@ -192,9 +202,10 @@ int main(int argc, char **argv) {
     begin(ID_DISPLAY, 0); // sync
     put(ID_SYNC);
     send_msg(-1);
-    uint32_t g_comp = 0, g_shm = 0, g_wm = 0, g_seat = 0, g_dmabuf = 0;
+    uint32_t g_comp = 0, g_shm = 0, g_wm = 0, g_seat = 0, g_dmabuf = 0, g_ddm = 0;
     int gpu = argc > 2 && !strcmp(argv[1], "gpu");
-    if (gpu)
+    int clip = argc > 4 && !strcmp(argv[1], "clip");
+    if (gpu || clip)
         rgb = strtoul(argv[2], NULL, 16);
     for (;;) {
         next_event();
@@ -210,6 +221,8 @@ int main(int argc, char **argv) {
                 g_seat = ev[0];
             if (!strcmp(name, "zwp_linux_dmabuf_v1"))
                 g_dmabuf = ev[0];
+            if (!strcmp(name, "wl_data_device_manager"))
+                g_ddm = ev[0];
         } else if (ev_obj == ID_SYNC) {
             break;
         } else {
@@ -309,6 +322,20 @@ int main(int argc, char **argv) {
     begin(ID_SEAT, 1); // get_keyboard
     put(ID_KEYBOARD);
     send_msg(-1);
+    if (clip) {
+        if (!g_ddm)
+            die("no wl_data_device_manager");
+        begin(ID_REGISTRY, 0);
+        put(g_ddm);
+        put_str("wl_data_device_manager");
+        put(3);
+        put(ID_DDM);
+        send_msg(-1);
+        begin(ID_DDM, 1); // get_data_device
+        put(ID_DATA_DEVICE);
+        put(ID_SEAT);
+        send_msg(-1);
+    }
     begin(ID_COMPOSITOR, 0); // create_surface
     put(ID_SURFACE);
     send_msg(-1);
@@ -460,9 +487,67 @@ attach:
     printf("COMMITTED\n");
 
     int framed = 0, released = !gpu;
+    // The clipboard: the newest offer, whether it has text, the selection.
+    uint32_t offer = 0, offer_text = 0, selection = 0;
     for (;;) {
         next_event();
-        if (ev_obj == ID_BUFFER && ev_op == 0 && !released) {
+        if (clip && ev_obj == ID_DATA_DEVICE && ev_op == 0) { // data_offer
+            offer = ev[0];
+            offer_text = 0;
+        } else if (clip && offer && ev_obj == offer && ev_op == 0) { // offer
+            offer_text |= !strcmp((char *)&ev[1], TEXT_MIME);
+        } else if (clip && ev_obj == ID_DATA_DEVICE && ev_op == 5) { // selection
+            selection = ev[0] && ev[0] == offer && offer_text ? ev[0] : 0;
+            printf("SELECTION %s\n", selection ? "text" : "none");
+        } else if (clip && ev_obj == ID_SOURCE && ev_op == 1) { // send
+            int fd = take_fd();
+            const char *t = argv[3];
+            if (write(fd, t, strlen(t)) != (ssize_t)strlen(t))
+                die("write the selection");
+            close(fd);
+            printf("SENT\n");
+        } else if (clip && ev_obj == ID_SOURCE && ev_op == 2) {
+            printf("CANCELLED\n");
+        } else if (clip && ev_obj == ID_KEYBOARD && ev_op == 3 && ev[3] == 1 && ev[2] == 46) {
+            begin(ID_DDM, 0); // create_data_source
+            put(ID_SOURCE);
+            send_msg(-1);
+            begin(ID_SOURCE, 0); // offer
+            put_str(TEXT_MIME);
+            send_msg(-1);
+            begin(ID_DATA_DEVICE, 1); // set_selection
+            put(ID_SOURCE);
+            put(ev[0]);
+            send_msg(-1);
+            printf("COPIED\n");
+        } else if (clip && ev_obj == ID_KEYBOARD && ev_op == 3 && ev[3] == 1 && ev[2] == 47) {
+            if (!selection)
+                die("nothing to paste");
+            int p[2];
+            if (pipe(p) < 0)
+                die("pipe");
+            begin(selection, 1); // receive
+            put_str(TEXT_MIME);
+            send_msg(p[1]);
+            close(p[1]);
+            char got[4096];
+            size_t n = 0;
+            for (;;) {
+                ssize_t k = read(p[0], got + n, sizeof got - 1 - n);
+                if (k < 0)
+                    die("read the selection");
+                if (k == 0)
+                    break;
+                n += k;
+            }
+            got[n] = 0;
+            printf("PASTED %s\n", got);
+            int ok = !strcmp(got, argv[4]);
+            printf(ok ? "PASS\n" : "FAIL wrong paste\n");
+            return ok ? 0 : 1;
+        } else if (clip && ev_obj == ID_KEYBOARD && ev_op == 3) {
+            printf("KEY %u %u\n", ev[2], ev[3]);
+        } else if (ev_obj == ID_BUFFER && ev_op == 0 && !released) {
             released = 1;
             printf("RELEASED\n");
         } else if (ev_obj == ID_FRAME && ev_op == 0 && !framed) {
