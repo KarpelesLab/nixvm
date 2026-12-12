@@ -55,7 +55,9 @@ pub trait Screen: Send + Sync {
     fn generation(&self) -> u64;
     /// Show the current frame to `show` if it changed since `since` (a
     /// [`Self::generation`] the caller saw), and return the generation
-    /// shown; `None` if nothing changed or there is no picture yet.
+    /// shown; `None` if nothing changed or there is no picture yet. A
+    /// `since` the screen never had (frontends pass `u64::MAX`) asks for
+    /// the current frame whatever it is.
     fn frame(&self, since: u64, show: &mut dyn FnMut(Frame<'_>)) -> Option<u64>;
     /// The frontend's viewport is now `width` × `height`: a device that can
     /// change mode (a hotplugged connector's preferred mode, the built-in
