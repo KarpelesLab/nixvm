@@ -449,7 +449,8 @@ mod tests {
             tx.send(()).unwrap();
             (exit, v.pc())
         });
-        // Kick until it stops (a kick before it is inside the run may be lost).
+        // Kick until it stops (one before it is inside the run is kept for it,
+        // but kicking on costs nothing).
         let mut stopped = false;
         for _ in 0..200 {
             std::thread::sleep(std::time::Duration::from_millis(10));

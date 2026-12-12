@@ -48,7 +48,7 @@ use super::vm::{ensure_pool, vm};
 use crate::vcpu::ctrl::{VECTORS_VA, vectors};
 use crate::vcpu::{Exit, GuestMemory, PtFormat, Vcpu, VcpuError};
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -493,7 +493,16 @@ pub struct HvfVcpu {
     /// While inside `hv_vcpu_run`, the `hv_vcpu` it runs on, plus one (0:
     /// not running): what [`Vcpu::kicker`]'s handle stops from another thread.
     running: Arc<AtomicU64>,
+    /// Kicked, and no run has ended interrupted since: a kick that finds the
+    /// vcpu out of `hv_vcpu_run` (or stopped in the vector page, which must
+    /// carry on to EL0) ends its next run, after [`KICK_GRACE`].
+    kicked: Arc<AtomicBool>,
 }
+
+/// How long a run kicked before it began (see `HvfVcpu::kicked`) goes on: a
+/// vtimer this short ends it, after the few instructions that take a vcpu
+/// stopped in the vector page back to EL0.
+const KICK_GRACE: Duration = Duration::from_micros(50);
 
 impl HvfVcpu {
     /// Create a vcpu for a fresh thread, entering at `entry` with stack `stack`.
@@ -524,6 +533,7 @@ impl HvfVcpu {
             ttbr1: 0,
             quantum: crate::vcpu::preempt_quantum(),
             running: Arc::new(AtomicU64::new(0)),
+            kicked: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -573,10 +583,15 @@ impl HvfVcpu {
             if let Some(q) = self.quantum {
                 slot.arm_timer(q);
             }
-            self.running.store(slot.vcpu + 1, Ordering::Release);
+            // SeqCst with the kicker's: either it sees this run, or this
+            // sees its kick.
+            self.running.store(slot.vcpu + 1, Ordering::SeqCst);
+            if self.kicked.load(Ordering::SeqCst) {
+                slot.arm_timer(KICK_GRACE);
+            }
             // SAFETY: the slot's vcpu belongs to this thread.
             let ret = unsafe { sys::hv_vcpu_run(slot.vcpu) };
-            self.running.store(0, Ordering::Release);
+            self.running.store(0, Ordering::SeqCst);
             check(ret, "hv_vcpu_run")?;
             // SAFETY: framework-owned storage, written by the run that returned.
             let ex = unsafe { *slot.exit };
@@ -593,6 +608,7 @@ impl HvfVcpu {
                     if slot.get(HV_REG_CPSR) & 0xF != 0 {
                         continue;
                     }
+                    self.kicked.store(false, Ordering::SeqCst);
                     self.exited(slot, false);
                     return Ok(Exit::Interrupted);
                 }
@@ -998,10 +1014,16 @@ impl Vcpu for HvfVcpu {
     /// `hv_vcpus_exit` on whichever thread's `hv_vcpu` runs this task right
     /// now: the run ends with `HV_EXIT_REASON_CANCELED` → [`Exit::Interrupted`],
     /// at an EL0 boundary where the kernel delivers the signal.
+    ///
+    /// The kick is also left in `HvfVcpu::kicked`, so one that comes
+    /// before the run (or while it carries on out of the vector page) isn't
+    /// lost: that run ends at once.
     fn kicker(&self) -> Option<crate::vcpu::Kick> {
         let running = Arc::clone(&self.running);
+        let kicked = Arc::clone(&self.kicked);
         Some(Arc::new(move || {
-            let id = running.load(Ordering::Acquire);
+            kicked.store(true, Ordering::SeqCst);
+            let id = running.load(Ordering::SeqCst);
             if id != 0 {
                 let vcpu = id - 1;
                 // SAFETY: `hv_vcpus_exit` may be called from any thread; a
