@@ -265,6 +265,7 @@ pub(super) enum OutWrite {
     /// This many bytes were taken (at least 1): the host gets them in order.
     Taken(usize),
     /// None: the stream's buffer is full until the host takes some.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Full,
     /// The host stream failed (a closed pipe): nothing more goes to it.
     Error,
