@@ -634,6 +634,7 @@ pub const MAP_ANON: u64 = 0x1000;
 
 /// Linux's signal number for a Darwin one (0 for none: `SIGEMT`, `SIGINFO`).
 #[must_use]
+#[allow(clippy::match_same_arms)] // a table: one arm per signal, named
 pub const fn signal_to_linux(sig: u64) -> u64 {
     match sig {
         0..=6 | 8 | 9 | 11 | 13..=15 => sig,

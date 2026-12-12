@@ -44,7 +44,11 @@ impl Kernel {
             }
             trap::TASK_SELF => kr(u64::from(TASK_SELF_NAME)),
             trap::HOST_SELF => kr(u64::from(HOST_SELF_NAME)),
-            trap::THREAD_SELF => kr(cx.cur.darwin.as_ref().map_or(0, |d| u64::from(d.thread_port))),
+            trap::THREAD_SELF => kr(cx
+                .cur
+                .darwin
+                .as_ref()
+                .map_or(0, |d| u64::from(d.thread_port))),
             trap::MACH_REPLY_PORT => kr(cx.cur.darwin.as_mut().map_or(0, |d| u64::from(d.port()))),
             trap::THREAD_GET_SPECIAL_REPLY_PORT => {
                 let Some(d) = cx.cur.darwin.as_mut() else {
@@ -147,7 +151,11 @@ impl Kernel {
                 self.note_unsupported("Darwin mach_msg", nr);
                 // MACH_SEND_MSG in the options: the send fails; a bare
                 // receive times out rather than waiting for no sender.
-                let options = if nr == trap::MACH_MSG2 { a[1] } else { a[1] & 0xffff_ffff };
+                let options = if nr == trap::MACH_MSG2 {
+                    a[1]
+                } else {
+                    a[1] & 0xffff_ffff
+                };
                 if options & 1 != 0 {
                     kr(kern::MACH_SEND_INVALID_DEST)
                 } else {
@@ -183,7 +191,8 @@ impl Kernel {
         if size == 0 {
             return Call::done(kern::SUCCESS as i64, Post::Mach);
         }
-        let len = size.div_ceil(crate::darwin::load::DARWIN_PAGE) * crate::darwin::load::DARWIN_PAGE;
+        let len =
+            size.div_ceil(crate::darwin::load::DARWIN_PAGE) * crate::darwin::load::DARWIN_PAGE;
         let at = if flags & VM_FLAGS_ANYWHERE != 0 {
             let align = (mask.saturating_add(1)).max(crate::darwin::load::DARWIN_PAGE);
             if !align.is_power_of_two() {

@@ -218,16 +218,18 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> Call {
-        let nr = vcpu.reg(16);
+        // XNU reads the call as an `int`: `w16`.
+        let nr = u64::from(vcpu.reg(16) as u32);
         let args: [u64; 8] = std::array::from_fn(|i| vcpu.reg(i));
         let mut call = if nr == abi::ARM64_PLATFORM_CALL {
             self.darwin_platform(args, vcpu)
-        } else if (nr as i64) < 0 {
-            self.darwin_trap(cx, nr.wrapping_neg(), args, vcpu, mem)
+        } else if (nr as u32 as i32) < 0 {
+            let trap = u64::from((nr as u32 as i32).unsigned_abs());
+            self.darwin_trap(cx, trap, args, vcpu, mem)
         } else if nr == abi::sys::SYSCALL {
             // syscall(2): the number in x0, the arguments after it.
             let shifted = std::array::from_fn(|i| if i < 7 { args[i + 1] } else { 0 });
-            self.darwin_bsd(cx, args[0], shifted, vcpu, mem)
+            self.darwin_bsd(cx, u64::from(args[0] as u32), shifted, vcpu, mem)
         } else {
             self.darwin_bsd(cx, nr, args, vcpu, mem)
         };
@@ -290,17 +292,12 @@ impl Kernel {
                     (abi::kern::SUCCESS, 0, false)
                 }
             }
-            _ if is_err(ret) => match call.post {
-                // The value had already changed: not an error to Darwin.
-                Post::UlockWait if ret == -11 => (0, 0, false),
-                Post::UlockWake if ret == -2 => bsd_err(ret),
-                _ => bsd_err(ret),
-            },
-            Post::Bsd => (ret as u64, 0, false),
-            Post::Zero => (0, 0, false),
-            Post::UlockWait => (ret as u64, 0, false),
+            // The value had already changed: not an error to Darwin.
+            Post::UlockWait if ret == -11 => (0, 0, false),
+            _ if is_err(ret) => bsd_err(ret),
+            Post::Bsd | Post::UlockWait => (ret as u64, 0, false),
             Post::UlockWake if ret == 0 => (abi::errno::ENOENT, 0, true),
-            Post::UlockWake => (0, 0, false),
+            Post::Zero | Post::UlockWake => (0, 0, false),
             _ => self.darwin_convert(cx, call.post, ret, vcpu, mem),
         }
     }
@@ -358,7 +355,8 @@ impl Kernel {
             }
             Post::SigAction { user, scratch } => {
                 if user != 0 {
-                    let (Ok(handler), Ok(mask)) = (mem.read_u64(scratch), mem.read_u64(scratch + 24))
+                    let (Ok(handler), Ok(mask)) =
+                        (mem.read_u64(scratch), mem.read_u64(scratch + 24))
                     else {
                         return efault;
                     };
@@ -475,7 +473,14 @@ impl Kernel {
             } else {
                 last_off(&raw[..stop]).unwrap_or(start)
             };
-            let _ = self.dispatch(cx, Sysno::Lseek, linux_nr(Sysno::Lseek), &[fd, pos, 0, 0, 0, 0], vcpu, mem);
+            let _ = self.dispatch(
+                cx,
+                Sysno::Lseek,
+                linux_nr(Sysno::Lseek),
+                &[fd, pos, 0, 0, 0, 0],
+                vcpu,
+                mem,
+            );
             if out.is_empty() {
                 return (abi::errno::EINVAL, 0, true);
             }
@@ -553,8 +558,8 @@ fn describe(nr: u64, x0: u64) -> (&'static str, String) {
     if nr == abi::ARM64_PLATFORM_CALL {
         return ("platform", "platform_syscall".to_string());
     }
-    if (nr as i64) < 0 {
-        let t = nr.wrapping_neg();
+    if (nr as u32 as i32) < 0 {
+        let t = u64::from((nr as u32 as i32).unsigned_abs());
         let name = abi::trap::name(t).map_or_else(|| format!("trap_{t}"), str::to_lowercase);
         return ("mach", name);
     }
@@ -570,7 +575,12 @@ fn describe(nr: u64, x0: u64) -> (&'static str, String) {
 /// work: docs/darwin.md.)
 fn darwin_termios() -> [u8; 72] {
     let mut t = [0u8; 72];
-    let flags: [u64; 4] = [0x100 | 0x200, 0x1 | 0x2, 0x300 | 0x800, 0x8 | 0x2 | 0x4 | 0x100 | 0x80 | 0x400];
+    let flags: [u64; 4] = [
+        0x100 | 0x200,
+        0x1 | 0x2,
+        0x300 | 0x800,
+        0x8 | 0x2 | 0x4 | 0x100 | 0x80 | 0x400,
+    ];
     for (i, f) in flags.iter().enumerate() {
         t[i * 8..i * 8 + 8].copy_from_slice(&f.to_le_bytes());
     }
@@ -595,14 +605,20 @@ mod tests {
         assert_eq!(linux_nr_for(Arch::Aarch64, Sysno::Write), 64);
         assert_eq!(linux_nr_for(Arch::Aarch64, Sysno::Openat), 56);
         assert_eq!(linux_nr_for(Arch::X86_64, Sysno::Write), 1);
-        assert_eq!(arch::decode(Arch::Aarch64, linux_nr(Sysno::Newfstatat)), Sysno::Newfstatat);
+        assert_eq!(
+            arch::decode(Arch::Aarch64, linux_nr(Sysno::Newfstatat)),
+            Sysno::Newfstatat
+        );
     }
 
     #[test]
     fn calls_are_named_for_the_trace() {
         assert_eq!(describe(4, 0), ("bsd", "write".to_string()));
         assert_eq!(describe(0, 4), ("bsd", "write".to_string()));
-        assert_eq!(describe(28u64.wrapping_neg(), 0), ("mach", "task_self".to_string()));
+        assert_eq!(
+            describe(28u64.wrapping_neg(), 0),
+            ("mach", "task_self".to_string())
+        );
         assert_eq!(describe(9999, 0), ("bsd", "syscall_9999".to_string()));
     }
 

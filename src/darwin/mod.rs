@@ -69,7 +69,8 @@ pub fn load_pid1(
     let exe = macho::select(file, accept)
         .and_then(|s| macho::MachO::parse(s.data))
         .map_err(|e| {
-            let pauth = matches!(e, macho::MachoError::NoSlice(ref have) if have.contains("arm64e"));
+            let pauth =
+                matches!(e, macho::MachoError::NoSlice(ref have) if have.contains("arm64e"));
             if pauth {
                 format!(
                     "{path}: {e} — arm64e code needs pointer authentication (FEAT_PAuth), \
@@ -80,11 +81,9 @@ pub fn load_pid1(
             }
         })?;
     let dyld = match &exe.dylinker {
-        Some(name) => Some(
-            mounts
-                .read_file(name)
-                .ok_or_else(|| format!("{path}: dynamic linker `{name}` not found in the guest root"))?,
-        ),
+        Some(name) => Some(mounts.read_file(name).ok_or_else(|| {
+            format!("{path}: dynamic linker `{name}` not found in the guest root")
+        })?),
         None => None,
     };
     let ncpus = u32::try_from(ncpus).unwrap_or(1);

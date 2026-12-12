@@ -95,14 +95,19 @@ fn toolchain() -> Option<(PathBuf, PathBuf)> {
         .args(["-target", "arm64-apple-macos13", "--print-targets"])
         .output();
     if !probe.is_ok_and(|o| o.status.success()) {
-        eprintln!("{} can't target arm64-apple-macos13; skipping", clang.display());
+        eprintln!(
+            "{} can't target arm64-apple-macos13; skipping",
+            clang.display()
+        );
         return None;
     }
     Some((clang, ld))
 }
 
 fn src(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/darwin").join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/darwin")
+        .join(name)
 }
 
 fn run(cmd: &mut Command) {
@@ -154,27 +159,35 @@ fn thread_image(filetype: u32, base: u64, code: &[u8]) -> Vec<u8> {
     let mut n = 0;
     let p32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
     let p64 = |v: &mut Vec<u8>, x: u64| v.extend_from_slice(&x.to_le_bytes());
-    let segment = |cmds: &mut Vec<u8>, name: &[u8], addr: u64, size: u64, filesize: u64, prot: u32| {
-        p32(cmds, 0x19);
-        p32(cmds, 72);
-        let mut nm = [0u8; 16];
-        nm[..name.len()].copy_from_slice(name);
-        cmds.extend_from_slice(&nm);
-        p64(cmds, addr);
-        p64(cmds, size);
-        p64(cmds, 0);
-        p64(cmds, filesize);
-        p32(cmds, prot);
-        p32(cmds, prot);
-        p32(cmds, 0);
-        p32(cmds, 0);
-    };
+    let segment =
+        |cmds: &mut Vec<u8>, name: &[u8], addr: u64, size: u64, filesize: u64, prot: u32| {
+            p32(cmds, 0x19);
+            p32(cmds, 72);
+            let mut nm = [0u8; 16];
+            nm[..name.len()].copy_from_slice(name);
+            cmds.extend_from_slice(&nm);
+            p64(cmds, addr);
+            p64(cmds, size);
+            p64(cmds, 0);
+            p64(cmds, filesize);
+            p32(cmds, prot);
+            p32(cmds, prot);
+            p32(cmds, 0);
+            p32(cmds, 0);
+        };
     if filetype == 2 {
         segment(&mut cmds, b"__PAGEZERO", 0, base, 0, 0);
         n += 1;
     }
     let filesize = 0x1000 + code.len() as u64;
-    segment(&mut cmds, b"__TEXT", base, filesize.div_ceil(0x4000) * 0x4000, filesize, 5);
+    segment(
+        &mut cmds,
+        b"__TEXT",
+        base,
+        filesize.div_ceil(0x4000) * 0x4000,
+        filesize,
+        5,
+    );
     n += 1;
     // LC_UNIXTHREAD, ARM_THREAD_STATE64: x0-x28, fp, lr, sp, pc, cpsr.
     p32(&mut cmds, 0x5);
@@ -186,7 +199,16 @@ fn thread_image(filetype: u32, base: u64, code: &[u8]) -> Vec<u8> {
     }
     n += 1;
     let mut out = Vec::new();
-    for w in [0xfeed_facf, 0x0100_000c, 0, filetype, n, cmds.len() as u32, 0, 0] {
+    for w in [
+        0xfeed_facf,
+        0x0100_000c,
+        0,
+        filetype,
+        n,
+        cmds.len() as u32,
+        0,
+        0,
+    ] {
         p32(&mut out, w);
     }
     out.extend_from_slice(&cmds);
@@ -222,7 +244,17 @@ fn build_root(clang: &Path, ld: &Path, dir: &Path) -> PathBuf {
         .arg("-o")
         .arg(&obj));
     run(Command::new(ld)
-        .args(["-arch", "arm64", "-platform_version", "macos", "13.0", "13.0", "-e", "_main", "-o"])
+        .args([
+            "-arch",
+            "arm64",
+            "-platform_version",
+            "macos",
+            "13.0",
+            "13.0",
+            "-e",
+            "_main",
+            "-o",
+        ])
         .arg(root.join("bin/probe"))
         .arg(&obj));
     std::fs::write(root.join("etc/darwin-probe"), "probe-data\n").unwrap();
@@ -303,7 +335,10 @@ fn darwin_programs_run_on_rsemu() {
     ];
     let lines: Vec<&str> = out.lines().collect();
     for w in want {
-        assert!(lines.contains(&w), "missing `{w}` in:\n{out}\nstderr: {err}");
+        assert!(
+            lines.contains(&w),
+            "missing `{w}` in:\n{out}\nstderr: {err}"
+        );
     }
     assert_eq!(code, 0, "{out}{err}");
 }

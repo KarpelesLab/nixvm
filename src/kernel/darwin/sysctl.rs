@@ -186,6 +186,7 @@ impl Kernel {
     }
 
     /// The bytes of value `name` (one of [`TABLE`]'s).
+    #[allow(clippy::match_same_arms)] // one arm per kind of value, named
     fn darwin_sysctl_value(
         &self,
         cx: &mut ServiceCtx,
@@ -200,7 +201,11 @@ impl Kernel {
             v.push(0);
             v
         };
-        let ncpus = i32::from(mem.read_vec(COMMPAGE_ARM64 + 0x22, 1).map_or(1, |b| b[0]).max(1));
+        let ncpus = i32::from(
+            mem.read_vec(COMMPAGE_ARM64 + 0x22, 1)
+                .map_or(1, |b| b[0])
+                .max(1),
+        );
         let memsize = mem.read_u64(COMMPAGE_ARM64 + 0x38).unwrap_or(0) as i64;
         match name {
             "kern.ostype" => string("Darwin"),
@@ -211,13 +216,13 @@ impl Kernel {
             )),
             "kern.maxvnodes" => int(263_168),
             "kern.maxproc" => int(4000),
-            "kern.maxfiles" | "kern.maxfilesperproc" => int(
-                cx.cur
-                    .rlimits
-                    .get(super::super::sys_misc::RLIMIT_NOFILE)
-                    .1
-                    .min(i32::MAX as u64) as i32,
-            ),
+            "kern.maxfiles" | "kern.maxfilesperproc" => int(cx
+                .cur
+                .rlimits
+                .get(super::super::sys_misc::RLIMIT_NOFILE)
+                .1
+                .min(i32::MAX as u64)
+                as i32),
             "kern.argmax" => int(1_048_576),
             "kern.maxprocperuid" => int(2666),
             "kern.ngroups" => int(16),
@@ -284,7 +289,14 @@ impl Kernel {
         let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
             return "localhost".into();
         };
-        let r = self.dispatch(cx, Sysno::Uname, super::linux_nr(Sysno::Uname), &[s, 0, 0, 0, 0, 0], vcpu, mem);
+        let r = self.dispatch(
+            cx,
+            Sysno::Uname,
+            super::linux_nr(Sysno::Uname),
+            &[s, 0, 0, 0, 0, 0],
+            vcpu,
+            mem,
+        );
         if super::is_err(r) {
             return "localhost".into();
         }

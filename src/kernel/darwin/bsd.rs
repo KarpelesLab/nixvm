@@ -22,7 +22,7 @@ const fn int(fd: u64) -> u64 {
 
 impl Kernel {
     /// BSD call `nr` with arguments `a`.
-    #[allow(clippy::too_many_lines)] // a flat syscall table
+    #[allow(clippy::too_many_lines, clippy::match_same_arms)] // a flat syscall table
     pub(super) fn darwin_bsd(
         &self,
         cx: &mut ServiceCtx,
@@ -53,7 +53,14 @@ impl Kernel {
             ),
             sys::OPENAT | sys::OPENAT_NOCANCEL => l(
                 Sysno::Openat,
-                [abi::dirfd(a[0]), a[1], abi::open_flags(arch, a[2]), a[3] & 0o7777, 0, 0],
+                [
+                    abi::dirfd(a[0]),
+                    a[1],
+                    abi::open_flags(arch, a[2]),
+                    a[3] & 0o7777,
+                    0,
+                    0,
+                ],
             ),
             sys::CLOSE | sys::CLOSE_NOCANCEL => l(Sysno::Close, [int(a[0]), 0, 0, 0, 0, 0]),
             sys::GETPID => l(Sysno::Getpid, [0; 6]),
@@ -81,7 +88,14 @@ impl Kernel {
             sys::DUP => l(Sysno::Dup, [int(a[0]), 0, 0, 0, 0, 0]),
             sys::DUP2 if a[0] == a[1] => {
                 // dup2(fd, fd) is fd, if it is open.
-                let r = self.dispatch(cx, Sysno::Fcntl, linux_nr(Sysno::Fcntl), &[int(a[0]), 1, 0, 0, 0, 0], vcpu, mem);
+                let r = self.dispatch(
+                    cx,
+                    Sysno::Fcntl,
+                    linux_nr(Sysno::Fcntl),
+                    &[int(a[0]), 1, 0, 0, 0, 0],
+                    vcpu,
+                    mem,
+                );
                 Call::done(if is_err(r) { r } else { a[0] as i64 }, Post::Bsd)
             }
             sys::DUP2 => l(Sysno::Dup3, [int(a[0]), int(a[1]), 0, 0, 0, 0]),
@@ -102,7 +116,14 @@ impl Kernel {
             sys::UNLINK => l(Sysno::Unlinkat, [CWD, a[0], 0, 0, 0, 0]),
             sys::UNLINKAT => l(
                 Sysno::Unlinkat,
-                [abi::dirfd(a[0]), a[1], abi::at_flags(a[2]) & REMOVEDIR, 0, 0, 0],
+                [
+                    abi::dirfd(a[0]),
+                    a[1],
+                    abi::at_flags(a[2]) & REMOVEDIR,
+                    0,
+                    0,
+                    0,
+                ],
             ),
             sys::RENAME => l(Sysno::Renameat, [CWD, a[0], CWD, a[1], 0, 0]),
             sys::RENAMEAT => l(
@@ -114,10 +135,20 @@ impl Kernel {
             sys::LINK => l(Sysno::Linkat, [CWD, a[0], CWD, a[1], 0, 0]),
             sys::LINKAT => l(
                 Sysno::Linkat,
-                [abi::dirfd(a[0]), a[1], abi::dirfd(a[2]), a[3], abi::at_flags(a[4]), 0],
+                [
+                    abi::dirfd(a[0]),
+                    a[1],
+                    abi::dirfd(a[2]),
+                    a[3],
+                    abi::at_flags(a[4]),
+                    0,
+                ],
             ),
             sys::READLINK => l(Sysno::Readlinkat, [CWD, a[0], a[1], a[2], 0, 0]),
-            sys::READLINKAT => l(Sysno::Readlinkat, [abi::dirfd(a[0]), a[1], a[2], a[3], 0, 0]),
+            sys::READLINKAT => l(
+                Sysno::Readlinkat,
+                [abi::dirfd(a[0]), a[1], a[2], a[3], 0, 0],
+            ),
             sys::CHMOD => l(Sysno::Fchmodat, [CWD, a[0], a[1], 0, 0, 0]),
             sys::FCHMOD => l(Sysno::Fchmod, [int(a[0]), a[1], 0, 0, 0, 0]),
             sys::FCHMODAT => l(Sysno::Fchmodat, [abi::dirfd(a[0]), a[1], a[2], 0, 0, 0]),
@@ -172,7 +203,11 @@ impl Kernel {
                 Post::TimeOfDay { user: a[2] },
             ),
             sys::GETRLIMIT => match abi::rlimit_to_linux(a[0]) {
-                Some(r) => Call::linux(Sysno::Getrlimit, [r, a[1], 0, 0, 0, 0], Post::Rlimit { user: a[1] }),
+                Some(r) => Call::linux(
+                    Sysno::Getrlimit,
+                    [r, a[1], 0, 0, 0, 0],
+                    Post::Rlimit { user: a[1] },
+                ),
                 None => Call::fail(Errno::EINVAL),
             },
             sys::SETRLIMIT => match abi::rlimit_to_linux(a[0]) {
@@ -180,16 +215,28 @@ impl Kernel {
                 None => Call::fail(Errno::EINVAL),
             },
             sys::GETDTABLESIZE => Call::done(
-                cx.cur.rlimits.soft(super::super::sys_misc::RLIMIT_NOFILE).min(i32::MAX as u64) as i64,
+                cx.cur
+                    .rlimits
+                    .soft(super::super::sys_misc::RLIMIT_NOFILE)
+                    .min(i32::MAX as u64) as i64,
                 Post::Bsd,
             ),
             sys::GETENTROPY if a[1] > 256 => Call::fail(Errno::EINVAL),
             sys::GETENTROPY => Call::linux(Sysno::Getrandom, [a[0], a[1], 0, 0, 0, 0], Post::Zero),
-            sys::STAT | sys::STAT64 => self.darwin_stat(cx, Sysno::Newfstatat, [CWD, a[0], 0, 0], a[1], vcpu, mem),
-            sys::LSTAT | sys::LSTAT64 => {
-                self.darwin_stat(cx, Sysno::Newfstatat, [CWD, a[0], 0, NOFOLLOW], a[1], vcpu, mem)
+            sys::STAT | sys::STAT64 => {
+                self.darwin_stat(cx, Sysno::Newfstatat, [CWD, a[0], 0, 0], a[1], vcpu, mem)
             }
-            sys::FSTAT | sys::FSTAT64 => self.darwin_stat(cx, Sysno::Fstat, [int(a[0]), 0, 0, 0], a[1], vcpu, mem),
+            sys::LSTAT | sys::LSTAT64 => self.darwin_stat(
+                cx,
+                Sysno::Newfstatat,
+                [CWD, a[0], 0, NOFOLLOW],
+                a[1],
+                vcpu,
+                mem,
+            ),
+            sys::FSTAT | sys::FSTAT64 => {
+                self.darwin_stat(cx, Sysno::Fstat, [int(a[0]), 0, 0, 0], a[1], vcpu, mem)
+            }
             sys::FSTATAT | sys::FSTATAT64 => self.darwin_stat(
                 cx,
                 Sysno::Newfstatat,
@@ -217,7 +264,11 @@ impl Kernel {
             sys::ULOCK_WAIT | sys::ULOCK_WAIT2 => self.darwin_ulock_wait(cx, nr, a, vcpu, mem),
             sys::ULOCK_WAKE => {
                 // ULF_WAKE_ALL, else one; FUTEX_WAKE | FUTEX_PRIVATE_FLAG.
-                let n = if a[0] & 0x100 != 0 { i32::MAX as u64 } else { 1 };
+                let n = if a[0] & 0x100 != 0 {
+                    i32::MAX as u64
+                } else {
+                    1
+                };
                 Call::linux(Sysno::Futex, [a[1], 1 | 128, n, 0, 0, 0], Post::UlockWake)
             }
             sys::SYSCTL => self.darwin_sysctl(cx, a, vcpu, mem),
@@ -289,7 +340,14 @@ impl Kernel {
             return Call::fail(Errno::ENOMEM);
         };
         let fd = int(a[0]);
-        let start = self.dispatch(cx, Sysno::Lseek, linux_nr(Sysno::Lseek), &[fd, 0, 1, 0, 0, 0], vcpu, mem);
+        let start = self.dispatch(
+            cx,
+            Sysno::Lseek,
+            linux_nr(Sysno::Lseek),
+            &[fd, 0, 1, 0, 0, 0],
+            vcpu,
+            mem,
+        );
         if is_err(start) {
             return Call::done(start, Post::Bsd);
         }
@@ -364,18 +422,39 @@ impl Kernel {
         let mmap = linux_nr(Sysno::Mmap);
         let unmap = linux_nr(Sysno::Munmap);
         // PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE.
-        let r = self.dispatch(cx, Sysno::Mmap, mmap, &[0, total, 0, 0x4022, u64::MAX, 0], vcpu, mem);
+        let r = self.dispatch(
+            cx,
+            Sysno::Mmap,
+            mmap,
+            &[0, total, 0, 0x4022, u64::MAX, 0],
+            vcpu,
+            mem,
+        );
         if is_err(r) {
             return Err(r);
         }
         let base = r as u64;
         let at = base.div_ceil(align) * align;
         if at > base {
-            self.dispatch(cx, Sysno::Munmap, unmap, &[base, at - base, 0, 0, 0, 0], vcpu, mem);
+            self.dispatch(
+                cx,
+                Sysno::Munmap,
+                unmap,
+                &[base, at - base, 0, 0, 0, 0],
+                vcpu,
+                mem,
+            );
         }
         let end = base + total;
         if at + len < end {
-            self.dispatch(cx, Sysno::Munmap, unmap, &[at + len, end - at - len, 0, 0, 0, 0], vcpu, mem);
+            self.dispatch(
+                cx,
+                Sysno::Munmap,
+                unmap,
+                &[at + len, end - at - len, 0, 0, 0, 0],
+                vcpu,
+                mem,
+            );
         }
         Ok(at)
     }
