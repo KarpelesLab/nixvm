@@ -7,7 +7,10 @@
 //! offers the frontend's size as its preferred mode and the usual standard
 //! modes besides; when the frontend's viewport changes
 //! ([`Screen::request_size`]) the preferred mode follows and a hotplug
-//! event tells compositors to look again.
+//! event tells compositors to look again. Its EDID (the `EDID` property,
+//! and sysfs `edid`) is a monitor "nixvm" of EDID 1.4 whose preferred
+//! timing is that mode, with the standard modes as established and
+//! standard timings; a new size makes a new one.
 //!
 //! What a client can do is what those servers use: the mode-object queries
 //! (`GETRESOURCES`, `GETCONNECTOR`, `GETENCODER`, `GETCRTC`, the plane and
@@ -190,7 +193,8 @@ impl Mode {
     /// A 60 Hz mode `w` × `h` with reduced-blanking-like timings.
     fn new(w: u32, h: u32, preferred: bool) -> Self {
         let (htotal, vtotal) = (w + 160, h + 35);
-        let clock = (u64::from(htotal) * u64::from(vtotal) * 60).div_ceil(1000);
+        // In kHz, a whole number of the 10 kHz an EDID counts in.
+        let clock = (u64::from(htotal) * u64::from(vtotal) * 60).div_ceil(10_000) * 10;
         let mut b = [0u8; 68];
         put32(&mut b, 0, clock as u32);
         for (off, v) in [
@@ -228,6 +232,150 @@ impl Mode {
     fn h(&self) -> u32 {
         u32::from(le16(&self.0, 14))
     }
+    /// The pixel clock, kHz.
+    fn clock(&self) -> u32 {
+        le32(&self.0, 0)
+    }
+    /// `(hsync_start, hsync_end, htotal, vsync_start, vsync_end, vtotal)`.
+    fn timings(&self) -> [u32; 6] {
+        [6, 8, 10, 16, 18, 20].map(|o| u32::from(le16(&self.0, o)))
+    }
+}
+
+/// The modes [`edid`] lists as standard timings (8 at most): those of
+/// [`STANDARD_MODES`] with an aspect ratio an EDID can say and a width it
+/// can hold, other than the three established ones.
+const EDID_STANDARD: [(u32, u32); 8] = [
+    (1920, 1200),
+    (1920, 1080),
+    (1680, 1050),
+    (1600, 900),
+    (1440, 900),
+    (1280, 1024),
+    (1280, 800),
+    (1280, 720),
+];
+
+/// The connector's EDID 1.4 (`EDID` property, sysfs `edid`): a monitor
+/// named "nixvm" whose preferred (first detailed) timing is `pref`'s, with
+/// 640×480, 800×600 and 1024×768 established and [`EDID_STANDARD`] as
+/// standard timings, its size at 96 dpi, sRGB, and range limits covering
+/// every mode the connector offers.
+fn edid(pref: &Mode, modes: &[Mode]) -> Vec<u8> {
+    let mut e = vec![0u8; 128];
+    e[0..8].copy_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
+    // Manufacturer "NIX" (three 5-bit letters, big-endian), product 1,
+    // week 1 of 2026, EDID 1.4.
+    let pnp = b"NIX"
+        .iter()
+        .fold(0u16, |a, c| a << 5 | u16::from(c - b'A' + 1));
+    e[8..10].copy_from_slice(&pnp.to_be_bytes());
+    e[10..12].copy_from_slice(&1u16.to_le_bytes());
+    (e[16], e[17], e[18], e[19]) = (1, (2026 - 1990) as u8, 1, 4);
+    // Digital, 8 bits per colour.
+    e[20] = 0x80 | 0x20;
+    // Its size: the preferred mode at 96 dpi.
+    let mm = |px: u32| (px * 254).div_ceil(960);
+    let (wmm, hmm) = (mm(pref.w()), mm(pref.h()));
+    e[21] = wmm.div_ceil(10).clamp(1, 255) as u8;
+    e[22] = hmm.div_ceil(10).clamp(1, 255) as u8;
+    // Gamma 2.2; RGB 4:4:4, sRGB, the first detailed timing preferred.
+    e[23] = 120;
+    e[24] = 0x06;
+    // sRGB's chromaticity.
+    e[25..35].copy_from_slice(&[0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54]);
+    // Established: 640×480@60, 800×600@60, 1024×768@60.
+    (e[35], e[36], e[37]) = (0x21, 0x08, 0);
+    for (i, slot) in e[38..54].chunks_exact_mut(2).enumerate() {
+        let Some(&(w, h)) = EDID_STANDARD.get(i) else {
+            slot.copy_from_slice(&[1, 1]);
+            continue;
+        };
+        let aspect: u8 = if w * 10 == h * 16 {
+            0 // 16:10
+        } else if w * 3 == h * 4 {
+            1 // 4:3
+        } else if w * 4 == h * 5 {
+            2 // 5:4
+        } else {
+            3 // 16:9
+        };
+        slot.copy_from_slice(&[(w / 8 - 31) as u8, aspect << 6]);
+    }
+    // The preferred mode, or (too big to say) the largest standard one.
+    let dtd_mode = std::iter::once(*pref)
+        .chain(STANDARD_MODES.iter().map(|&(w, h)| Mode::new(w, h, false)))
+        .find(|m| m.w() < 4096 && m.h() < 4096 && m.clock() / 10 <= 0xffff)
+        .unwrap_or(*pref);
+    e[54..72].copy_from_slice(&detailed_timing(&dtd_mode, wmm, hmm));
+    // The monitor's name.
+    let mut name = [b' '; 13];
+    name[..6].copy_from_slice(b"nixvm\n");
+    e[72..77].copy_from_slice(&[0, 0, 0, 0xfc, 0]);
+    e[77..90].copy_from_slice(&name);
+    // Range limits: 50-70 Hz, and the line rates and clock of every mode.
+    let khz = |m: &Mode| m.clock() / m.timings()[2].max(1);
+    let hmin = modes.iter().map(khz).min().unwrap_or(30).clamp(1, 255);
+    let hmax = modes.iter().map(khz).max().unwrap_or(80).clamp(hmin, 255);
+    let max_clock = modes.iter().map(Mode::clock).max().unwrap_or(0);
+    let clock10 = max_clock.div_ceil(10_000).clamp(1, 255);
+    e[90..108].copy_from_slice(&[
+        0,
+        0,
+        0,
+        0xfd,
+        0,
+        50,
+        70,
+        hmin as u8,
+        hmax as u8,
+        clock10 as u8,
+        // Range limits only; no timing formula.
+        0x01,
+        0x0a,
+        0x20,
+        0x20,
+        0x20,
+        0x20,
+        0x20,
+        0x20,
+    ]);
+    // A dummy descriptor.
+    e[108..126].copy_from_slice(&[0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // No extensions; the checksum.
+    e[126] = 0;
+    let sum = e[..127].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+    e[127] = 0u8.wrapping_sub(sum);
+    e
+}
+
+/// An EDID detailed timing descriptor for `m`, `wmm` × `hmm` mm.
+fn detailed_timing(m: &Mode, wmm: u32, hmm: u32) -> [u8; 18] {
+    let [hss, hse, ht, vss, vse, vt] = m.timings();
+    let (w, h) = (m.w(), m.h());
+    let (hblank, vblank) = (ht - w, vt - h);
+    let (hfp, hsw, vfp, vsw) = (hss - w, hse - hss, vss - h, vse - vss);
+    let lo = |v: u32| (v & 0xff) as u8;
+    let mut d = [0u8; 18];
+    d[0..2].copy_from_slice(&((m.clock() / 10) as u16).to_le_bytes());
+    d[2] = lo(w);
+    d[3] = lo(hblank);
+    d[4] = ((w >> 8 & 0xf) << 4 | (hblank >> 8 & 0xf)) as u8;
+    d[5] = lo(h);
+    d[6] = lo(vblank);
+    d[7] = ((h >> 8 & 0xf) << 4 | (vblank >> 8 & 0xf)) as u8;
+    d[8] = lo(hfp);
+    d[9] = lo(hsw);
+    d[10] = ((vfp & 0xf) << 4 | (vsw & 0xf)) as u8;
+    d[11] =
+        ((hfp >> 8 & 3) << 6 | (hsw >> 8 & 3) << 4 | (vfp >> 4 & 3) << 2 | (vsw >> 4 & 3)) as u8;
+    let (wmm, hmm) = (wmm.min(0xfff), hmm.min(0xfff));
+    d[12] = lo(wmm);
+    d[13] = lo(hmm);
+    d[14] = ((wmm >> 8) << 4 | (hmm >> 8)) as u8;
+    // Digital separate sync, +hsync, -vsync (the mode's flags).
+    d[17] = 0x18 | 0x02;
+    d
 }
 
 /// A buffer object: a dumb buffer's pages, or a GPU buffer imported from
@@ -355,6 +503,9 @@ struct State {
     modes: Vec<Mode>,
     /// Bumped when the connector's modes change (a hotplug to announce).
     epoch: u64,
+    /// The `EDID` property's blob (the kernel's own, replaced as the
+    /// preferred mode changes).
+    edid: u32,
     ms: ModeState,
     fbs: HashMap<u32, Arc<Fb>>,
     blobs: HashMap<u32, Blob>,
@@ -455,10 +606,19 @@ impl Kms {
                 owner: 0,
             },
         );
+        let modes = modes_for(width, height);
+        blobs.insert(
+            FIRST_ID + 2,
+            Blob {
+                data: edid(&modes[0], &modes),
+                owner: 0,
+            },
+        );
         let st = State {
             pref: (width, height),
-            modes: modes_for(width, height),
+            modes,
             epoch: 0,
+            edid: FIRST_ID + 2,
             ms: ModeState {
                 active: false,
                 mode: None,
@@ -471,7 +631,7 @@ impl Kms {
             fbs: HashMap::new(),
             blobs,
             in_formats: (FIRST_ID, FIRST_ID + 1),
-            next_id: FIRST_ID + 2,
+            next_id: FIRST_ID + 3,
             master: None,
             pending: None,
             waits: Vec::new(),
@@ -536,6 +696,11 @@ impl Kms {
             "dpms" => if st.ms.dpms == 0 { "On\n" } else { "Off\n" }
                 .as_bytes()
                 .to_vec(),
+            "edid" => st
+                .blobs
+                .get(&st.edid)
+                .map(|b| b.data.clone())
+                .unwrap_or_default(),
             "modes" => st
                 .modes
                 .iter()
@@ -838,6 +1003,14 @@ impl Screen for Kms {
         st.pref = (w, h);
         st.modes = modes_for(w, h);
         st.epoch += 1;
+        // A new EDID, as a monitor that changed would have.
+        let old = st.edid;
+        st.blobs.remove(&old);
+        let id = st.next_id;
+        st.next_id += 1;
+        let data = edid(&st.modes[0], &st.modes);
+        st.blobs.insert(id, Blob { data, owner: 0 });
+        st.edid = id;
         drop(st);
         self.wake();
     }
@@ -1128,6 +1301,7 @@ impl State {
             &ms.primary
         };
         match prop {
+            P_EDID => u64::from(self.edid),
             P_DPMS => ms.dpms,
             P_CONN_CRTC_ID => {
                 if ms.connected {

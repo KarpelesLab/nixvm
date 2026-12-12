@@ -770,9 +770,10 @@ console.
 `--kms WxH` (`SandboxBuilder::kms`) gives the guest emulated devices for an
 X server or Wayland compositor of its own instead: a KMS display,
 `/dev/dri/card0` (one CRTC, a `Virtual-1` connector preferring `WxH` and
-offering the standard modes, primary and cursor planes; legacy and atomic
-modesetting, dumb buffers, PRIME, flip and vblank events at a virtual 60 Hz),
-a keyboard `/dev/input/event0` and an absolute pointer `/dev/input/event1`
+offering the standard modes, an EDID naming them, primary and cursor
+planes; legacy and atomic modesetting, dumb buffers, PRIME, flip and vblank
+events at a virtual 60 Hz), a keyboard `/dev/input/event0` (with autorepeat:
+`EVIOCGREP`/`EVIOCSREP`) and an absolute pointer `/dev/input/event1`
 (evdev, as libinput and libevdev read them), the sysfs entries and udev
 database libudev looks for, and `/dev/tty0`..`tty7` for an X server to take
 a VT. Its frames go to the same frontends as the built-in display's
