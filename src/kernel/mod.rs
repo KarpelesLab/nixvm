@@ -7384,7 +7384,12 @@ impl Kernel {
             let shown: Vec<_> = argv.iter().map(|a| String::from_utf8_lossy(a)).collect();
             self.trace_line(format!("[exec] pid={} {abs:?} {shown:?}", cx.cur.pid));
         }
-        let r = self.exec_image(sh, &mut vfs, cx, &abs, argv, envp, vcpu, mem);
+        let name = ExecName {
+            filename: rel,
+            comm_from_file: false,
+            inaccessible: false,
+        };
+        let r = self.exec_image(sh, &mut vfs, cx, &abs, &name, argv, envp, vcpu, mem);
         drop(vfs);
         self.exec_result(sh, cx, r, mem)
     }
@@ -7409,12 +7414,23 @@ impl Kernel {
         let Some(rel) = read_path(mem, path_ptr) else {
             return err(Errno::EFAULT);
         };
+        let from_fd = dirfd as i32 != AT_FDCWD as i32 && !rel.starts_with('/');
         let abs = if rel.is_empty() && flags & AT_EMPTY_PATH != 0 {
             match cx.cur.fds.get(dirfd as i32) {
                 Some(Fd::File { path, .. }) => path.clone(),
+                Some(Fd::Dir { .. }) => return err(Errno::EACCES),
                 _ => return err(Errno::EBADF),
             }
+        } else if rel.is_empty() {
+            return err(Errno::ENOENT); // `getname`
         } else {
+            if from_fd {
+                match cx.cur.fds.get(dirfd as i32) {
+                    Some(Fd::Dir { .. }) => {}
+                    Some(_) => return err(Errno::ENOTDIR),
+                    None => return err(Errno::EBADF),
+                }
+            }
             self.resolve_path(cx, dirfd, &rel)
         };
         // An i386 or ARM caller's arrays hold 32-bit pointers
@@ -7436,9 +7452,14 @@ impl Kernel {
                 Ok(args) => args,
                 Err(e) => return err(e),
             };
+        let name = ExecName {
+            filename,
+            comm_from_file: from_fd && rel.is_empty(),
+            inaccessible: from_fd && cx.cur.fds.is_cloexec(dirfd as i32),
+        };
         // sh held (dispatch_shared) → acquire vfs in the mandated order.
         let mut vfs = self.vfs_for(cx);
-        let r = self.exec_image(sh, &mut vfs, cx, &abs, argv, envp, vcpu, mem);
+        let r = self.exec_image(sh, &mut vfs, cx, &abs, &name, argv, envp, vcpu, mem);
         drop(vfs);
         self.exec_result(sh, cx, r, mem)
     }
@@ -7516,6 +7537,7 @@ impl Kernel {
         vfs: &mut MountTable,
         cx: &mut ServiceCtx,
         abs: &str,
+        name: &ExecName,
         argv: Vec<Vec<u8>>,
         envp: Vec<Vec<u8>>,
         vcpu: &mut dyn Vcpu,
@@ -7523,10 +7545,13 @@ impl Kernel {
     ) -> Option<i64> {
         // A `#!` script runs its interpreter instead (Linux's binfmt_script):
         // argv becomes [interpreter, (its optional argument), script path,
-        // argv[1..]]. The interpreter may itself be a script, up to 4 levels
-        // deep (BINPRM_MAX_RECURSION), as on Linux. `comm` stays the script's
-        // name; `/proc/self/exe` is the interpreter that actually runs.
-        let script_name = abs.to_string();
+        // argv[1..]], the script path being the name it was run by
+        // (`bprm->interp`): the path given to `execve`, symlinks and all, not
+        // where they lead. The interpreter may itself be a script, up to 4
+        // levels deep (BINPRM_MAX_RECURSION), as on Linux; it is then run by
+        // the name its `#!` line gave. `comm` stays the name `execve` was
+        // given; `/proc/self/exe` is the interpreter that actually runs.
+        let mut script_name = name.filename.clone();
         let (mut abs, mut argv) = (abs.to_string(), argv);
         let mut depth = 0;
         let elf = loop {
@@ -7563,12 +7588,17 @@ impl Kernel {
             if interp.is_empty() {
                 return Some(err(Errno::ENOEXEC));
             }
+            // A script named by a close-on-exec descriptor would be gone
+            // when its interpreter went to read it.
+            if name.inaccessible {
+                return Some(err(Errno::ENOENT));
+            }
             let Some(interp_abs) = self.resolve_exec(vfs, cx, interp) else {
                 return Some(err(Errno::ENOENT));
             };
             let mut next = vec![interp.as_bytes().to_vec()];
             next.extend(arg.map(|a| a.as_bytes().to_vec()));
-            next.push(abs.clone().into_bytes());
+            next.push(std::mem::replace(&mut script_name, interp.to_string()).into_bytes());
             next.extend(argv.into_iter().skip(1));
             argv = next;
             abs = interp_abs;
@@ -7609,11 +7639,16 @@ impl Kernel {
             None => None,
         };
         // Capture the launch identity for /proc/self/{cmdline,comm} before argv
-        // is moved into the spec: cmdline is argv NUL-joined; comm is the new
-        // program's basename (truncated to 15), which execve resets (a prior
-        // PR_SET_NAME does not survive exec).
+        // is moved into the spec: cmdline is argv NUL-joined; comm is the
+        // basename (truncated to 15) of the name the program was run by, a
+        // symlink's own included, which execve resets (a prior PR_SET_NAME
+        // does not survive exec).
         cx.cur.cmdline = cmdline_bytes(&argv);
-        cx.cur.comm = comm_from_path(&script_name);
+        cx.cur.comm = if name.comm_from_file {
+            comm_from_path(abs) // what runs: a script's interpreter
+        } else {
+            comm_from_path(&name.filename)
+        };
         let spec = ProcessSpec { argv, envp };
         // Point of no return. Record the new program image for `/proc/self/exe`.
         cx.cur.exe = abs.to_string();
@@ -14258,6 +14293,19 @@ fn cmdline_bytes(argv: &[impl AsRef<[u8]>]) -> Vec<u8> {
     out
 }
 
+/// The name a program is run by (`bprm->filename`), as `execve` had it.
+struct ExecName {
+    /// The path as given, or `/dev/fd/N[/path]` for `execveat` from a
+    /// descriptor: what a `#!` interpreter is handed, and `comm`'s source.
+    filename: String,
+    /// `comm` is the name of the file that runs (`execveat` of a
+    /// descriptor's file; for a script, its interpreter's).
+    comm_from_file: bool,
+    /// `filename` names a close-on-exec descriptor, so it's gone in the new
+    /// program and a script can't run (`BINPRM_FLAGS_PATH_INACCESSIBLE`).
+    inaccessible: bool,
+}
+
 /// Derive the initial command name (`comm`) from an executable path: its final
 /// path component, truncated to Linux's 15-byte `TASK_COMM_LEN - 1` limit.
 fn comm_from_path(path: &str) -> String {
@@ -19691,6 +19739,67 @@ mod tests {
         assert_eq!(
             sys(&mut mem, Sysno::Openat, [AT_CWD, 0, 0, 0, 0, 0]),
             efault
+        );
+    }
+
+    /// A `#!` script run from a directory descriptor gets `/dev/fd/N/name`
+    /// (#36), which isn't there once a close-on-exec `N` closes: Linux
+    /// refuses to run the script then (`BINPRM_FLAGS_PATH_INACCESSIBLE`).
+    #[test]
+    fn a_script_by_a_close_on_exec_descriptor_is_enoent() {
+        const O_CREAT_WRONLY: u64 = 0o101;
+        const F_SETFD: u64 = 2;
+        let (k, mut mem, mut v, mut cx) = setup();
+        let (d, s, script, interp, rel, junk) =
+            (0x1_0000, 0x1_0010, 0x1_0020, 0x1_0030, 0x1_0040, 0x1_0100);
+        mem.write_init(d, b"/d\0").unwrap();
+        mem.write_init(s, b"#!/interp\n").unwrap();
+        mem.write_init(script, b"/d/s\0").unwrap();
+        mem.write_init(interp, b"/interp\0").unwrap();
+        mem.write_init(rel, b"s\0").unwrap();
+        mem.write_init(junk, b"not a program").unwrap();
+        let mut sys = |mem: &mut GuestMemory, s, a| call(&k, &mut cx, mem, &mut v, s, a);
+        assert_eq!(
+            sys(&mut mem, Sysno::Mkdirat, [AT_CWD, d, 0o755, 0, 0, 0]),
+            0
+        );
+        for (path, text, len) in [(script, s, 10), (interp, junk, 13)] {
+            let fd = sys(
+                &mut mem,
+                Sysno::Openat,
+                [AT_CWD, path, O_CREAT_WRONLY, 0o755, 0, 0],
+            );
+            assert!(fd >= 3, "{fd}");
+            assert_eq!(
+                sys(&mut mem, Sysno::Write, [fd as u64, text, len, 0, 0, 0]),
+                len as i64
+            );
+            assert_eq!(sys(&mut mem, Sysno::Close, [fd as u64, 0, 0, 0, 0, 0]), 0);
+        }
+        let dfd = sys(&mut mem, Sysno::Openat, [AT_CWD, d, 0, 0, 0, 0]);
+        assert!(dfd >= 3, "{dfd}");
+        let dfd = dfd as u64;
+        // The script runs its interpreter, which is no program.
+        let enoexec = -i64::from(Errno::ENOEXEC.0);
+        assert_eq!(
+            sys(&mut mem, Sysno::Execve, [script, 0, 0, 0, 0, 0]),
+            enoexec
+        );
+        assert_eq!(
+            sys(&mut mem, Sysno::Execveat, [dfd, rel, 0, 0, 0, 0]),
+            enoexec
+        );
+        // From a close-on-exec descriptor it can't: its path would be gone.
+        assert_eq!(sys(&mut mem, Sysno::Fcntl, [dfd, F_SETFD, 1, 0, 0, 0]), 0);
+        let enoent = -i64::from(Errno::ENOENT.0);
+        assert_eq!(
+            sys(&mut mem, Sysno::Execveat, [dfd, rel, 0, 0, 0, 0]),
+            enoent
+        );
+        // An absolute path doesn't go through the descriptor.
+        assert_eq!(
+            sys(&mut mem, Sysno::Execveat, [dfd, script, 0, 0, 0, 0]),
+            enoexec
         );
     }
 }
