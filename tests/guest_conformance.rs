@@ -141,7 +141,7 @@ fn built() -> Option<&'static Path> {
             &Toolchain::plain("gcc"),
             "guest_root",
             PROGRAMS,
-            &["attacks", "policy", "protect"],
+            &["attacks", "policy", "protect", "any_mode"],
         )
     })
     .as_deref()
@@ -740,6 +740,55 @@ fn the_syscall_policy_binds_every_task() {
     ));
     assert!(out.contains("unknown syscall"), "{out}");
     assert!(!out.contains("getpid="), "ran with a broken policy:\n{out}");
+}
+
+/// A file is read and written through the descriptor that created it in a
+/// host directory whatever its mode, the one it was made with (`0000`, as
+/// `sed -i` makes its temporary file under `umask 0700`) or one given after,
+/// as Linux checks permissions only at `open` (issues #30 and #34,
+/// `tests/guest/any_mode.c`); the modes on the host are the guest's.
+#[test]
+fn a_file_of_any_mode_is_used_through_the_descriptor_that_made_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(root) = built() else { return };
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("any_mode_work");
+    for backend in [None, Some("1")] {
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let mut cmd = Command::new("timeout");
+        cmd.args(["--foreground", "60"])
+            .arg(env!("CARGO_BIN_EXE_run-elf-x86"))
+            .arg(root.join("any_mode"))
+            .arg("any_mode")
+            .current_dir(&work)
+            .env("NIXVM_ROOT", root)
+            .env_remove("NIXVM_CPUS")
+            .stdin(Stdio::null());
+        match backend {
+            Some(v) => cmd.env("NIXVM_INTERP", v),
+            None => cmd.env_remove("NIXVM_INTERP"),
+        };
+        let out = text(&cmd.output().expect("run the VM"));
+        assert!(
+            out.lines().any(|l| l == "PASS") && !out.contains("FAIL"),
+            "{backend:?}:\n{out}"
+        );
+        for mode in [0o000, 0o200, 0o400, 0o444, 0o600, 0o100] {
+            for suffix in ["", "w"] {
+                let host = work.join(format!("f{mode:o}{suffix}"));
+                let m = std::fs::metadata(&host).unwrap();
+                assert_eq!(m.permissions().mode() & 0o7777, mode, "{host:?}");
+                assert_eq!(m.len(), 8196, "{host:?}");
+            }
+        }
+        let sed = work.join("sed");
+        assert_eq!(
+            std::fs::metadata(&sed).unwrap().permissions().mode() & 0o7777,
+            0o644
+        );
+        assert_eq!(std::fs::read(&sed).unwrap().len(), 9000);
+    }
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 /// Paths protected in a writable host directory stay unchanged on the host

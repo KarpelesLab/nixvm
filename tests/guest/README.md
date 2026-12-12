@@ -37,4 +37,7 @@ runs both as root on the runner, and they're worth running as an ordinary user t
 program: the Rust test checks that each thing it tries is contained.
 `protect.c` isn't a Linux program either: it checks `Passthrough::protect` in a
 `/work` the Rust test lays out and protects (`NIXVM_PROTECT`), and the test then
-checks the host directory is unchanged.
+checks the host directory is unchanged. `any_mode.c` runs in a `/work` of its
+own too, a host directory: it reads and writes files through the descriptors
+that made them whatever their modes, and the test checks the modes on the
+host (it passes on Linux as any user).
