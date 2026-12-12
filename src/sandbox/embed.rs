@@ -248,6 +248,9 @@ pub struct RunOutcome {
     pub notices: Vec<Notice>,
     /// The CPU backend that ran the guest (`kvm`, `hvf`, `interp`, …).
     pub backend: &'static str,
+    /// With [`SandboxBuilder::snapshot_on_exit`](super::SandboxBuilder::snapshot_on_exit):
+    /// whether the snapshot was written, or why not.
+    pub snapshot: Option<Result<(), String>>,
 }
 
 impl RunOutcome {

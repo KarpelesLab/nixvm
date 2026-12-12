@@ -1133,6 +1133,17 @@ impl Vcpu for X86Vcpu {
         !self.in_syscall
     }
 
+    /// A trapped syscall's pc is already back on the instruction (see
+    /// `exit_of`): forgetting that it was trapped makes the next run issue it
+    /// again, as a blocked one is.
+    fn quiesce(&mut self) -> crate::vcpu::Quiesced {
+        if self.syscall32 || self.user_segments().0 != USER_CS {
+            return crate::vcpu::Quiesced::Unsupported("32-bit (compatibility-mode) code");
+        }
+        self.in_syscall = false;
+        crate::vcpu::Quiesced::Ready
+    }
+
     fn kicker(&self) -> Option<Kick> {
         let kicked = Arc::clone(&self.kicked);
         Some(Arc::new(move || kicked.store(true, Ordering::Relaxed)))

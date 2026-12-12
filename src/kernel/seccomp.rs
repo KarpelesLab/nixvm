@@ -172,6 +172,11 @@ impl Clone for SeccompState {
 }
 
 impl SeccompState {
+    /// Whether the task has no seccomp at all (what a snapshot covers yet).
+    pub(super) fn is_off(&self) -> bool {
+        self.mode == 0 && self.filters.is_empty() && self.wait.is_none() && self.addfd.is_none()
+    }
+
     /// The mode `PR_GET_SECCOMP` reports (0/1/2).
     pub(super) fn mode(&self) -> u8 {
         self.mode

@@ -617,6 +617,13 @@ impl Default for CgroupTree {
 pub type SharedTree = Arc<Mutex<CgroupTree>>;
 
 impl CgroupTree {
+    /// Whether the hierarchy is still just its root, as a new one is (what a
+    /// snapshot covers yet).
+    #[must_use]
+    pub fn is_pristine(&self) -> bool {
+        self.nodes.len() <= 1 && self.ns_roots.is_empty()
+    }
+
     /// A new hierarchy holding only the root.
     #[must_use]
     pub fn shared() -> SharedTree {
@@ -2040,6 +2047,12 @@ impl MountFs for CgroupFs {
 
     fn fs_type(&self) -> &'static str {
         "cgroup2"
+    }
+
+    /// Made afresh over the restored kernel's hierarchy (which the kernel
+    /// checks is the untouched one).
+    fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
+        (self.root == ROOT).then_some(super::SnapRef::Synthetic("cgroup2"))
     }
 
     fn read_only(&self) -> bool {

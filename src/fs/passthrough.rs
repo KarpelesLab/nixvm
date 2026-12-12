@@ -1425,6 +1425,15 @@ impl MountFs for Passthrough {
         "bind"
     }
 
+    /// By path. Not yet with protected paths or unchanging files, which the
+    /// snapshot doesn't record.
+    fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
+        (self.protected.is_empty() && self.unchanging.is_none()).then(|| super::SnapRef::Host {
+            root: self.root.clone(),
+            read_only: self.read_only,
+        })
+    }
+
     fn attach_disk_quota(&mut self, quota: &Arc<Quota>) {
         self.disk = quota.clone();
     }

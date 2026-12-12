@@ -61,6 +61,13 @@ impl Backend for KvmBackend {
     fn new_vcpu(&self, entry: u64, stack: u64) -> Result<Box<dyn Vcpu>, VcpuError> {
         vcpu::KvmVcpu::new(self.vm.clone(), entry, stack)
     }
+
+    /// The `CPUID` words KVM hands the guest: the host's (as KVM supports
+    /// them), or with `NIXVM_CPU=baseline` only those nixvm's interpreter has
+    /// too, so a snapshot of it restores on any backend.
+    fn guest_cpu(&self) -> crate::vcpu::CpuFeatures {
+        self.cpu_features().with_x86(self.vm.guest_cpuid())
+    }
 }
 
 #[cfg(test)]

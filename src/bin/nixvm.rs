@@ -178,6 +178,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("update" | "--update") => cmd_update(&args[1..]),
+        Some("snapshot") => cmd_snapshot(&args[1..]),
+        Some("restore") => cmd_restore(&args[1..]),
         Some("help" | "--help" | "-h") | None => {
             print_usage();
             ExitCode::SUCCESS
@@ -203,6 +205,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let command: Vec<String> = loop {
         match args.get(i).map(String::as_str) {
             Some("--") => break args[i + 1..].to_vec(),
+            Some("--snapshot-on-exit") => {
+                let Some(path) = args.get(i + 1) else {
+                    eprintln!("nixvm: --snapshot-on-exit needs a file to write");
+                    return ExitCode::FAILURE;
+                };
+                builder = builder.snapshot_on_exit(path);
+                i += 2;
+            }
             Some("--mem") => {
                 let Some(v) = args.get(i + 1).and_then(|s| parse_size(s)) else {
                     eprintln!("nixvm: --mem needs a size (e.g. 512M, 2G)");
@@ -962,6 +972,207 @@ fn parse_cpus(s: &str) -> Option<usize> {
         .filter(|n| (1..=MAX_CPUS).contains(n))
 }
 
+/// `nixvm snapshot info|extract`: look into a snapshot without restoring it.
+fn cmd_snapshot(args: &[String]) -> ExitCode {
+    let open = |p: &String| match std::fs::File::open(p) {
+        Ok(f) => Ok(std::io::BufReader::new(f)),
+        Err(e) => {
+            eprintln!("nixvm snapshot: {p}: {e}");
+            Err(ExitCode::FAILURE)
+        }
+    };
+    match (args.first().map(String::as_str), args.get(1)) {
+        (Some("info"), Some(path)) => {
+            let r = match open(path) {
+                Ok(r) => r,
+                Err(c) => return c,
+            };
+            match nixvm::snapshot::info(r) {
+                Ok(info) => {
+                    print_snapshot_info(&info);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("nixvm snapshot: {path}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        (Some("extract"), Some(path)) => {
+            let Some(guest) = args.get(2) else {
+                eprintln!("nixvm snapshot extract: which guest file?");
+                return ExitCode::FAILURE;
+            };
+            let r = match open(path) {
+                Ok(r) => r,
+                Err(c) => return c,
+            };
+            match nixvm::snapshot::extract_file(r, guest) {
+                Ok(Some(bytes)) => {
+                    let wrote = match args.get(3) {
+                        Some(out) => std::fs::write(out, &bytes),
+                        None => std::io::Write::write_all(&mut std::io::stdout(), &bytes),
+                    };
+                    if let Err(e) = wrote {
+                        eprintln!("nixvm snapshot extract: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(None) => {
+                    eprintln!(
+                        "nixvm snapshot extract: the snapshot holds no file {guest} \
+                         (only in-memory filesystems' files are in it)"
+                    );
+                    ExitCode::FAILURE
+                }
+                Err(e) => {
+                    eprintln!("nixvm snapshot extract: {path}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        _ => {
+            eprintln!(
+                "usage: nixvm snapshot info <file> | extract <file> <guest path> [<host file>]"
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `nixvm snapshot info`'s report.
+fn print_snapshot_info(info: &nixvm::snapshot::Info) {
+    use nixvm::snapshot::kind;
+    let m = &info.manifest;
+    println!(
+        "snapshot by {} (container v{})",
+        m.writer, info.container_version
+    );
+    println!(
+        "  taken:   {} s after the epoch, {}",
+        m.created_ns / 1_000_000_000,
+        m.reason
+    );
+    if let Some(code) = m.exit_code {
+        println!("  exit:    PID 1 exiting with {code}");
+    }
+    println!(
+        "  machine: {} on {}, {} CPU(s), {} MiB of RAM",
+        m.arch,
+        m.backend,
+        m.ncpus,
+        m.mem_bytes >> 20
+    );
+    let total = |k: u32| info.chunks.get(&k).map_or(0, |c| c.1);
+    println!(
+        "  holds:   {} KiB of memory pages, {} KiB of file data",
+        total(kind::PAGES) >> 10,
+        total(kind::FILE_DATA) >> 10
+    );
+    println!("mounts:");
+    for mt in &m.mounts {
+        println!("  {:<20} {}", mt.point, mt.fs_type);
+    }
+    println!("tasks:");
+    for t in &m.tasks {
+        let thread = if t.pid == t.tgid {
+            String::new()
+        } else {
+            format!(" (thread of {})", t.tgid)
+        };
+        println!(
+            "  pid {}{thread}, parent {}: {} — {}",
+            t.pid, t.ppid, t.comm, t.state
+        );
+        println!("    cmdline: {}", t.cmdline.join(" "));
+        if !t.exe.is_empty() {
+            println!("    exe:     {}", t.exe);
+        }
+        println!("    cwd:     {}", t.cwd);
+        for (fd, what) in &t.fds {
+            println!("    fd {fd:<3}  {what}");
+        }
+    }
+}
+
+/// `nixvm restore`: carry on a machine from a snapshot, with this process's
+/// stdio.
+fn cmd_restore(args: &[String]) -> ExitCode {
+    let mut opts = nixvm::kernel::RestoreOptions::default();
+    let mut interp = false;
+    let mut path = None;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        match a.as_str() {
+            "--interp" => interp = true,
+            "--force" => opts = opts.force(true),
+            "--cpus" => {
+                let Some(n) = args.get(i + 1).and_then(|s| parse_cpus(s)) else {
+                    eprintln!("nixvm restore: --cpus needs a number");
+                    return ExitCode::FAILURE;
+                };
+                opts = opts.ncpus(n);
+                i += 1;
+            }
+            p if path.is_none() && !p.starts_with("--") => path = Some(p.to_string()),
+            other => {
+                eprintln!("nixvm restore: unexpected `{other}`");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+    let Some(path) = path else {
+        eprintln!("usage: nixvm restore [--interp] [--cpus <n>] [--force] <file>");
+        return ExitCode::FAILURE;
+    };
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => std::io::BufReader::new(f),
+        Err(e) => {
+            eprintln!("nixvm restore: {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if interp {
+        // The architecture is the snapshot's: peek at it first.
+        let arch = match nixvm::snapshot::info(std::io::BufReader::new(
+            std::fs::File::open(&path).expect("opened above"),
+        )) {
+            Ok(i) if i.manifest.arch == "aarch64" => Arch::Aarch64,
+            Ok(_) => Arch::X86_64,
+            Err(e) => {
+                eprintln!("nixvm restore: {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match nixvm::vcpu::interpreter(arch) {
+            Ok(b) => opts = opts.backend(b),
+            Err(e) => {
+                eprintln!("nixvm restore: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let mut restored = match nixvm::kernel::Kernel::restore(file, opts) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("nixvm restore: {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    restored
+        .kernel
+        .set_notice_sink(nixvm::kernel::notice::stderr_sink());
+    match restored.kernel.resume() {
+        Ok(code) => ExitCode::from(u8::try_from(code & 0xff).unwrap_or(1)),
+        Err(e) => {
+            eprintln!("nixvm restore: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "nixvm — a portable Linux syscall sandbox\n\n\
@@ -982,6 +1193,10 @@ fn print_usage() {
          nixvm ffprobe [--timeout <dur>] [--mem <size>] [--cpus <n>] [--max-input <size>]\n              \
                    [--max-fetch <size>] [--] <ffprobe args...>\n    \
          nixvm shell\n    \
+         nixvm run --snapshot-on-exit <file> ... -- <cmd> [args...]\n    \
+         nixvm snapshot info <file>\n    \
+         nixvm snapshot extract <file> <guest path> [<host file>]\n    \
+         nixvm restore [--interp] [--cpus <n>] [--force] <file>\n    \
          nixvm version\n    \
          nixvm update [--check]\n\n\
          The current directory is exposed inside the sandbox at /work.\n\

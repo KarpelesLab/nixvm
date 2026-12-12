@@ -322,6 +322,18 @@ impl FdTable {
     /// ash relies on exactly this for background jobs: it does `close(0);
     /// open("/dev/null")` and *dies* unless the reopen lands on fd 0.
     /// Rewrite the path of every open file and directory.
+    /// Every descriptor, in order, with whether it's close-on-exec.
+    pub(super) fn entries(&self) -> impl Iterator<Item = (i32, &Fd, bool)> + '_ {
+        self.map
+            .iter()
+            .map(|(&n, fd)| (n, fd, self.cloexec.contains(&n)))
+    }
+
+    /// Whether any descriptor has `fcntl` attributes set ([`FdMeta`]).
+    pub(super) fn has_meta(&self) -> bool {
+        !self.meta.is_empty()
+    }
+
     pub fn rewrite_paths(&mut self, rewrite: &dyn Fn(&str) -> String) {
         for fd in self.map.values_mut() {
             if let Fd::File { path, .. } | Fd::Dir { path, .. } = fd {

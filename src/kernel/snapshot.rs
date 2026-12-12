@@ -1,0 +1,1928 @@
+//! Snapshots of the machine (docs/snapshot.md): bringing it to a clean stop,
+//! writing its state, and building a machine from a snapshot.
+//!
+//! A snapshot is only ever taken with no CPU running guest code: either the
+//! scheduler isn't running at all ([`Kernel::snapshot`]), or it stops at a
+//! point between slices where every task is home, at a request made through
+//! a [`SnapshotHandle`] from another thread. There each task is brought to a
+//! restartable point ([`Kernel::quiesce_tasks`]): its vcpu out of the backend
+//! at a user-mode instruction boundary, and a system call it is blocked in
+//! rewound to be issued again, with only what Linux keeps in a
+//! `restart_block` (the time a sleep has left, what a write already wrote)
+//! saved beside it. So the snapshot holds guest-visible state only, in
+//! architecture terms, which any backend restores.
+//!
+//! What isn't covered yet is refused up front ([`Kernel::snapshot_blocker`]),
+//! naming it, before a byte is written: a snapshot never restores wrongly.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::sync::{Arc, Condvar, Mutex};
+
+use super::{
+    Arena, ExitCause, Fd, FdTable, FileOffset, FsCtx, GroupLife, Kernel, Pipe, ProcInfo, Process,
+    QueuedSig, RLimits, RunState, SigAction, SigHand, futex, next_task_serial, poll, sys_misc,
+};
+use crate::abi::Arch;
+use crate::fs::{MountTable, SnapRef};
+use crate::snapshot::image::{self as img, CpuImage, MachineImage, Manifest};
+use crate::snapshot::rec::Bytes;
+use crate::snapshot::{
+    Compression, SnapshotError, SnapshotWriter, container, decode_compat, kind, rec,
+};
+use crate::vcpu::mem::{PAGE_SIZE, SnapshotRun};
+use crate::vcpu::{Backend, GuestMemory, Prot, Quiesced, Vcpu, VcpuError};
+
+/// The user-visible `RFLAGS` bits a snapshot keeps: CF, PF, AF, ZF, SF, TF,
+/// DF, OF, NT, AC, ID.
+const USER_RFLAGS: u64 = 0x24_4dd5;
+
+/// Pages a [`img::PageRun`] or [`img::FileData`] chunk holds at most.
+const PAGES_PER_CHUNK: usize = 64;
+
+/// Filesystem nodes an [`img::FsTree`] chunk holds at most.
+const NODES_PER_CHUNK: usize = 16_384;
+
+/// How many times a snapshot request waits for a vcpu stopped inside a
+/// hardware backend's trampoline before giving up.
+const BUSY_TRIES: u32 = 1000;
+
+/// How a snapshot is taken.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SnapshotOptions {
+    /// Whether chunks are compressed.
+    pub compression: Compression,
+    /// Why it's taken, for the manifest (`request`, `exit`, …).
+    pub reason: String,
+}
+
+impl Default for SnapshotOptions {
+    fn default() -> Self {
+        Self {
+            compression: Compression::Lz4,
+            reason: "request".into(),
+        }
+    }
+}
+
+/// How a snapshot is restored.
+#[non_exhaustive]
+#[derive(Default)]
+pub struct RestoreOptions {
+    /// The backend to run it on; `None`: the best one there is for the
+    /// guest's architecture ([`crate::vcpu::select`]).
+    pub backend: Option<Box<dyn Backend>>,
+    /// Virtual CPUs; `None`: as many as it had.
+    pub ncpus: Option<usize>,
+    /// Guest RAM in bytes; `None`: as much as it had.
+    pub mem_bytes: Option<u64>,
+    /// Restore even onto a CPU lacking a feature the guest could see, or
+    /// with the monotonic clock behind where it was (the guest may then
+    /// crash, or see time go backwards).
+    pub force: bool,
+}
+
+impl RestoreOptions {
+    /// Run the restored machine on `backend`.
+    #[must_use]
+    pub fn backend(mut self, backend: Box<dyn Backend>) -> Self {
+        self.backend = Some(backend);
+        self
+    }
+
+    /// Give the restored machine `n` virtual CPUs.
+    #[must_use]
+    pub fn ncpus(mut self, n: usize) -> Self {
+        self.ncpus = Some(n);
+        self
+    }
+
+    /// Restore despite CPU or clock incompatibilities.
+    #[must_use]
+    pub fn force(mut self, yes: bool) -> Self {
+        self.force = yes;
+        self
+    }
+}
+
+impl std::fmt::Debug for RestoreOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestoreOptions")
+            .field("backend", &self.backend.as_ref().map(|b| b.name()))
+            .field("ncpus", &self.ncpus)
+            .field("mem_bytes", &self.mem_bytes)
+            .field("force", &self.force)
+            .finish()
+    }
+}
+
+/// A machine built from a snapshot: run it with [`Kernel::resume`] (after
+/// giving it stdio, limits, a network, … as for a new one).
+#[non_exhaustive]
+pub struct Restored {
+    pub kernel: Kernel,
+    /// The backend its vcpus are on (keep it alive while it runs).
+    pub backend: Box<dyn Backend>,
+    /// The snapshot's manifest.
+    pub manifest: Manifest,
+}
+
+impl std::fmt::Debug for Restored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Restored")
+            .field("backend", &self.backend.name())
+            .field("manifest", &self.manifest)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A snapshot asked of a running machine.
+struct Request {
+    sink: Box<dyn Write + Send>,
+    opts: SnapshotOptions,
+    /// End the run once it's written.
+    stop: bool,
+    id: u64,
+    busy: u32,
+}
+
+#[derive(Default)]
+struct CtlState {
+    request: Option<Request>,
+    next_id: u64,
+    /// Outcomes of served requests, by id, until their caller takes them.
+    results: BTreeMap<u64, Result<(), SnapshotError>>,
+    /// A snapshot to take when PID 1 exits ([`Kernel::snapshot_at_exit`]).
+    at_exit: Option<(Box<dyn Write + Send>, SnapshotOptions)>,
+    /// What came of it.
+    at_exit_result: Option<Result<(), SnapshotError>>,
+}
+
+/// The machine's snapshot controls, shared with its [`SnapshotHandle`]s.
+#[derive(Default)]
+pub(super) struct SnapCtl {
+    /// A request is waiting for the scheduler (read without the lock).
+    pending: std::sync::atomic::AtomicBool,
+    /// A scheduler is running the machine.
+    running: std::sync::atomic::AtomicBool,
+    /// The run was ended by a snapshot request.
+    stopped: std::sync::atomic::AtomicBool,
+    state: Mutex<CtlState>,
+    cv: Condvar,
+}
+
+impl SnapCtl {
+    /// Whether a request waits.
+    pub(super) fn pending(&self) -> bool {
+        self.pending.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A scheduler starts (`true`) or stops running the machine; when one
+    /// stops, waiting requests fail.
+    pub(super) fn set_running(&self, on: bool) {
+        self.running.store(on, std::sync::atomic::Ordering::Release);
+        if !on {
+            let mut st = self.state.lock().unwrap();
+            if let Some(r) = st.request.take() {
+                st.results.insert(
+                    r.id,
+                    Err(SnapshotError::Busy("the machine stopped first".into())),
+                );
+                self.pending
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+            self.cv.notify_all();
+        }
+    }
+}
+
+/// Asks a machine that's running on another thread for a snapshot
+/// ([`Kernel::snapshot_handle`]).
+#[derive(Clone)]
+pub struct SnapshotHandle(Arc<SnapCtl>);
+
+impl std::fmt::Debug for SnapshotHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotHandle").finish_non_exhaustive()
+    }
+}
+
+impl SnapshotHandle {
+    /// Snapshot the running machine into `sink`, and then let it carry on —
+    /// or, with `stop`, end its run (which returns
+    /// [`VcpuError::Stopped`]): what migrating it away does. Blocks until
+    /// it's written, which takes the machine's CPUs a scheduling quantum or
+    /// so to come home. An error if the machine isn't running.
+    pub fn request(
+        &self,
+        sink: Box<dyn Write + Send>,
+        opts: SnapshotOptions,
+        stop: bool,
+    ) -> Result<(), SnapshotError> {
+        use std::sync::atomic::Ordering;
+        let ctl = &self.0;
+        let mut st = ctl.state.lock().unwrap();
+        if !ctl.running.load(Ordering::Acquire) {
+            return Err(SnapshotError::Busy(
+                "the machine isn't running (snapshot it with Kernel::snapshot)".into(),
+            ));
+        }
+        if st.request.is_some() {
+            return Err(SnapshotError::Busy(
+                "another snapshot is being taken".into(),
+            ));
+        }
+        let id = st.next_id;
+        st.next_id += 1;
+        st.request = Some(Request {
+            sink,
+            opts,
+            stop,
+            id,
+            busy: 0,
+        });
+        ctl.pending.store(true, Ordering::Release);
+        loop {
+            if let Some(r) = st.results.remove(&id) {
+                return r;
+            }
+            st = ctl.cv.wait(st).unwrap();
+        }
+    }
+}
+
+/// `(sig, info)` of a queued signal.
+fn queued_image(sig: u32, q: &QueuedSig) -> img::QueuedSigImage {
+    img::QueuedSigImage {
+        sig,
+        code: q.code,
+        errno: q.errno,
+        pid: q.pid,
+        uid: q.uid,
+        value: q.value,
+    }
+}
+
+fn unsupported(what: impl Into<String>) -> SnapshotError {
+    SnapshotError::Unsupported(what.into())
+}
+
+fn corrupt(what: impl Into<String>) -> SnapshotError {
+    SnapshotError::Corrupt(what.into())
+}
+
+fn arch_name(arch: Arch) -> &'static str {
+    match arch {
+        Arch::X86_64 => "x86_64",
+        Arch::Aarch64 => "aarch64",
+    }
+}
+
+/// What the x86-64 vDSO's image is: a restore needs the same one, since the
+/// guest keeps pointers into it.
+fn vdso_digest(arch: Arch) -> u32 {
+    let mut c = compcol::checksum::Crc32::new();
+    if arch == Arch::X86_64 {
+        c.update(&crate::vcpu::vdso::build_image(crate::vcpu::ctrl::VVAR_VA));
+    } else {
+        c.update(&crate::vcpu::vdso::build_image_aarch64(
+            crate::vcpu::ctrl::VVAR_VA,
+        ));
+    }
+    c.finalize()
+}
+
+fn cpu_id_image(c: &crate::vcpu::CpuFeatures) -> img::CpuIdImage {
+    img::CpuIdImage {
+        midr: c.midr,
+        id_aa64pfr0: c.id_aa64pfr0,
+        id_aa64isar0: c.id_aa64isar0,
+        id_aa64isar1: c.id_aa64isar1,
+        id_aa64mmfr2: c.id_aa64mmfr2,
+        x86_leaf1_ecx: c.x86.leaf1_ecx,
+        x86_leaf1_edx: c.x86.leaf1_edx,
+        x86_leaf7_ebx: c.x86.leaf7_ebx,
+        x86_leaf7_ecx: c.x86.leaf7_ecx,
+        x86_ext1_ecx: c.x86.ext1_ecx,
+        x86_ext1_edx: c.x86.ext1_edx,
+    }
+}
+
+/// The features `saw` names that `has` lacks, by name; empty when `has` has
+/// them all.
+fn missing_cpu_features(arch: Arch, saw: &img::CpuIdImage, has: &img::CpuIdImage) -> Vec<String> {
+    let mut out = Vec::new();
+    if arch == Arch::X86_64 {
+        let words = [
+            ("CPUID.1:ECX", saw.x86_leaf1_ecx, has.x86_leaf1_ecx),
+            ("CPUID.1:EDX", saw.x86_leaf1_edx, has.x86_leaf1_edx),
+            ("CPUID.7:EBX", saw.x86_leaf7_ebx, has.x86_leaf7_ebx),
+            ("CPUID.7:ECX", saw.x86_leaf7_ecx, has.x86_leaf7_ecx),
+            ("CPUID.80000001:ECX", saw.x86_ext1_ecx, has.x86_ext1_ecx),
+            ("CPUID.80000001:EDX", saw.x86_ext1_edx, has.x86_ext1_edx),
+        ];
+        // Bits that describe the OS or the machine, not what code can run:
+        // OSXSAVE, the hypervisor bit; APIC, MCE/MCA, ACPI, … in leaf 1 EDX.
+        let ignore = |w: &str, bit: u32| match w {
+            "CPUID.1:ECX" => matches!(
+                bit,
+                27 | 31 | 3 | 5 | 6 | 7 | 8 | 10 | 14 | 15 | 17 | 18 | 21 | 24
+            ),
+            "CPUID.1:EDX" => !matches!(bit, 0 | 4 | 8 | 15 | 23 | 24 | 25 | 26),
+            _ => false,
+        };
+        for (name, s, h) in words {
+            for bit in 0..32 {
+                if s & !h & (1 << bit) != 0 && !ignore(name, bit) {
+                    out.push(format!("{name} bit {bit}"));
+                }
+            }
+        }
+    } else {
+        let regs = [
+            ("ID_AA64PFR0_EL1", saw.id_aa64pfr0, has.id_aa64pfr0),
+            ("ID_AA64ISAR0_EL1", saw.id_aa64isar0, has.id_aa64isar0),
+            ("ID_AA64ISAR1_EL1", saw.id_aa64isar1, has.id_aa64isar1),
+            ("ID_AA64MMFR2_EL1", saw.id_aa64mmfr2, has.id_aa64mmfr2),
+        ];
+        // Each 4-bit field is a level: the higher, the more is there.
+        for (name, s, h) in regs {
+            for f in 0..16 {
+                let (a, b) = ((s >> (f * 4)) & 0xf, (h >> (f * 4)) & 0xf);
+                if a > b {
+                    out.push(format!("{name}[{}:{}] = {a} (have {b})", f * 4 + 3, f * 4));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A vcpu's registers, as a snapshot records them (it has been quiesced).
+fn cpu_image(arch: Arch, v: &dyn Vcpu) -> CpuImage {
+    match arch {
+        Arch::X86_64 => {
+            let mut xsave = v.simd_state();
+            // The components the guest has (x87, SSE, AVX), in the standard
+            // (not compacted) form, whatever the backend's own XSAVE adds.
+            if xsave.len() >= 528 {
+                let bv = u64::from_le_bytes(xsave[512..520].try_into().unwrap()) & 7;
+                xsave[512..520].copy_from_slice(&bv.to_le_bytes());
+                xsave[520..528].fill(0);
+            }
+            CpuImage {
+                arch: "x86_64".into(),
+                gpr: (0..16).map(|i| v.reg(i)).collect(),
+                rip: v.pc(),
+                rflags: v.rflags() & USER_RFLAGS,
+                gs_base: v.gs_base(),
+                segs: (0..6).map(|s| u32::from(v.segment_selector(s))).collect(),
+                xsave: Bytes(xsave),
+                tls_desc: (0..3).map(|i| v.tls_desc(i)).collect(),
+                ..CpuImage::default()
+            }
+        }
+        Arch::Aarch64 => CpuImage {
+            arch: "aarch64".into(),
+            x: (0..31).map(|i| v.reg(i)).collect(),
+            sp: v.sp(),
+            pc: v.pc(),
+            pstate: v.rflags(),
+            fpsimd: Bytes(v.simd_state()),
+            ..CpuImage::default()
+        },
+    }
+}
+
+/// Put a snapshot's registers into a fresh vcpu.
+fn load_cpu(arch: Arch, v: &mut dyn Vcpu, c: &CpuImage, fs_base: u64) -> Result<(), SnapshotError> {
+    if c.arch != arch_name(arch) {
+        return Err(corrupt(format!(
+            "a task's registers are {}'s in an {} machine",
+            c.arch,
+            arch_name(arch)
+        )));
+    }
+    match arch {
+        Arch::X86_64 => {
+            if c.gpr.len() != 16 || c.segs.len() != 6 {
+                return Err(corrupt("x86-64 registers of the wrong shape"));
+            }
+            for (i, &r) in c.gpr.iter().enumerate() {
+                v.set_reg(i, r);
+            }
+            v.set_pc(c.rip);
+            v.set_rflags(c.rflags & USER_RFLAGS);
+            v.set_tls(fs_base);
+            if c.gs_base != 0 && !v.set_gs_base(c.gs_base) {
+                return Err(SnapshotError::Incompatible(
+                    "the backend has no GS base".into(),
+                ));
+            }
+            if !c.xsave.0.is_empty() {
+                v.set_simd_state(&c.xsave.0);
+            }
+            for (i, &d) in c.tls_desc.iter().enumerate() {
+                if d != 0 && !v.set_tls_desc(i, d) {
+                    return Err(SnapshotError::Incompatible(
+                        "the backend has no TLS descriptors".into(),
+                    ));
+                }
+            }
+            let (cs, ss) = (c.segs[1] as u16, c.segs[2] as u16);
+            if (cs, ss) != (0x33, 0x2b) {
+                return Err(SnapshotError::Incompatible(format!(
+                    "32-bit code segments ({cs:#x}, {ss:#x})"
+                )));
+            }
+            for seg in [0, 3, 5] {
+                let sel = c.segs[seg] as u16;
+                if sel != 0 && !v.load_data_segment(seg, sel) {
+                    return Err(corrupt(format!("data segment {sel:#x}")));
+                }
+            }
+            // `%fs` last: a selector load would reset its base.
+            let fs = c.segs[4] as u16;
+            if fs != 0 {
+                return Err(SnapshotError::Incompatible(format!(
+                    "a %fs selector ({fs:#x})"
+                )));
+            }
+            Ok(())
+        }
+        Arch::Aarch64 => Err(SnapshotError::Incompatible(
+            "aarch64 guests can't be restored yet".into(),
+        )),
+    }
+}
+
+impl Kernel {
+    /// A handle another thread asks this machine for a snapshot with while
+    /// it runs.
+    #[must_use]
+    pub fn snapshot_handle(&self) -> SnapshotHandle {
+        SnapshotHandle(Arc::clone(&self.snap))
+    }
+
+    /// Whether the last run was ended by a snapshot request (and returned
+    /// [`VcpuError::Stopped`]).
+    #[must_use]
+    pub fn stopped_for_snapshot(&self) -> bool {
+        self.snap.stopped.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Take a snapshot into `sink` when PID 1 exits (`exit`/`exit_group`),
+    /// before anything of the machine is torn down — what a failed build
+    /// leaves to be looked at. PID 1 is snapshotted on its way out: restored,
+    /// it exits again. [`Kernel::snapshot_at_exit_result`] says how it went.
+    pub fn snapshot_at_exit(&self, sink: Box<dyn Write + Send>, mut opts: SnapshotOptions) {
+        "exit".clone_into(&mut opts.reason);
+        self.snap.state.lock().unwrap().at_exit = Some((sink, opts));
+    }
+
+    /// How the snapshot [`Kernel::snapshot_at_exit`] asked for went: `None`
+    /// if it wasn't taken (PID 1 didn't exit by a system call).
+    pub fn snapshot_at_exit_result(&self) -> Option<Result<(), SnapshotError>> {
+        self.snap.state.lock().unwrap().at_exit_result.take()
+    }
+
+    /// Whether PID 1 is about to exit with `code` and a snapshot is wanted
+    /// first: then it's made a request, and the exit waits (the call is
+    /// issued again once it's taken).
+    pub(super) fn exit_snapshot_wanted(&self, pid: i32, code: i32) -> bool {
+        if pid != 1 {
+            return false;
+        }
+        let mut st = self.snap.state.lock().unwrap();
+        if st.request.is_some() {
+            return st.at_exit.is_some();
+        }
+        let Some((sink, mut opts)) = st.at_exit.take() else {
+            return false;
+        };
+        opts.reason = format!("exit {code}");
+        let id = st.next_id;
+        st.next_id += 1;
+        st.request = Some(Request {
+            sink,
+            opts,
+            stop: false,
+            id,
+            busy: 0,
+        });
+        // Nobody waits on this one: its outcome goes to `at_exit_result`.
+        st.at_exit_result = None;
+        self.snap
+            .pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    /// The scheduler's side of a request: take it if one waits (every task
+    /// is home). Whether the run is to end now.
+    pub(super) fn serve_snapshot_request(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let mut st = self.snap.state.lock().unwrap();
+        let Some(mut req) = st.request.take() else {
+            self.snap.pending.store(false, Ordering::Release);
+            return false;
+        };
+        drop(st);
+        let result = self.snapshot_now(&mut req.sink, &req.opts);
+        let result = result.and_then(|()| req.sink.flush().map_err(SnapshotError::Io));
+        let mut st = self.snap.state.lock().unwrap();
+        if let Err(SnapshotError::Busy(_)) = &result
+            && req.busy < BUSY_TRIES
+        {
+            // A vcpu stopped inside a trampoline: run on a little, and try
+            // again at the next stop.
+            req.busy += 1;
+            st.request = Some(req);
+            return false;
+        }
+        self.snap.pending.store(false, Ordering::Release);
+        let stop = req.stop && result.is_ok();
+        if req.opts.reason.starts_with("exit") {
+            st.at_exit_result = Some(result);
+        } else {
+            st.results.insert(req.id, result);
+        }
+        self.snap.cv.notify_all();
+        drop(st);
+        // The tasks parked when it was taken look again (their waits were
+        // rewound), and PID 1's exit goes on.
+        self.shared.lock().unwrap().unpark_all();
+        if stop {
+            self.snap.stopped.store(true, Ordering::Release);
+        }
+        stop
+    }
+
+    /// Snapshot the machine into `w`. It must not be running (between
+    /// [`Kernel::pump`] calls, before [`Kernel::run`] or after it returned);
+    /// a running one is asked through [`Kernel::snapshot_handle`]. The
+    /// machine is left as it was and can go on running.
+    pub fn snapshot(&self, w: impl Write, opts: &SnapshotOptions) -> Result<(), SnapshotError> {
+        if self.snap.running.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(SnapshotError::Busy(
+                "the machine is running (ask it through Kernel::snapshot_handle)".into(),
+            ));
+        }
+        let mut w = w;
+        self.snapshot_now(&mut w, opts)
+    }
+
+    /// What the machine holds that snapshots don't cover yet, if anything:
+    /// checked before anything is written.
+    fn snapshot_blocker(&self) -> Option<String> {
+        if self.arch != Arch::X86_64 {
+            return Some("an aarch64 guest (only x86-64 so far)".into());
+        }
+        if self.interactive {
+            return Some("an interactive terminal".into());
+        }
+        if self.has_services.load(std::sync::atomic::Ordering::Relaxed) {
+            return Some("a display or other built-in service".into());
+        }
+        #[cfg(feature = "gpu")]
+        if self.gpu.get().is_some() {
+            return Some("a GPU".into());
+        }
+        #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+        if self.nvidia.get().is_some() {
+            return Some("NVIDIA devices".into());
+        }
+        if !self.time_offsets.lock().unwrap().is_empty() {
+            return Some("time namespaces".into());
+        }
+        if self.pids.lock().unwrap().count() != 0 {
+            return Some("PID namespaces".into());
+        }
+        if !self.cgroups.lock().unwrap().is_pristine() {
+            return Some("cgroups".into());
+        }
+        if !self.orphans.lock().unwrap().is_empty() {
+            return Some("open files that were unlinked".into());
+        }
+        if !self.locks.lock().unwrap().is_clear() {
+            return Some("file locks or seals".into());
+        }
+        if !self.pollfds.lock().unwrap().mq_names.is_empty() {
+            return Some("POSIX message queues".into());
+        }
+        None
+    }
+
+    /// Why task `p` can't be snapshotted yet, if so.
+    fn task_blocker(p: &ProcInfo) -> Option<&'static str> {
+        let zombie = matches!(p.run, RunState::Zombie(_));
+        if p.ptrace.is_some() || p.run == RunState::Traced {
+            return Some("a traced task (ptrace)");
+        }
+        if zombie {
+            return None;
+        }
+        Some(if p.debugregs.is_some() {
+            "debug registers"
+        } else if !p.seccomp.is_off() {
+            "seccomp"
+        } else if !p.ptimers.is_empty() || !p.rlimits.cpu_timers().is_idle() {
+            "POSIX or CPU-time timers"
+        } else if p.ns != super::ns::NsProxy::default() {
+            "namespaces"
+        } else if p.root != "/" {
+            "a chroot"
+        } else if !p.futex_waitv.is_empty() || p.futex_pi {
+            "a futex_waitv or priority-inheritance futex wait"
+        } else if matches!(p.futex_wait, Some(futex::FutexKey::Shared(_))) {
+            "a futex wait on shared memory"
+        } else if p.fifo_wait.is_some() {
+            "an open of a FIFO waiting for its other end"
+        } else if p.sem_wait.is_some() {
+            "a System V semaphore wait"
+        } else if p.cpu_sleep.is_some() {
+            "a sleep on a CPU-time clock"
+        } else if p.restart_block.is_some() || p.signal_resume {
+            "a system call restart in progress"
+        } else if !p.shared_maps.is_empty() {
+            "a shared file mapping"
+        } else if p.frozen {
+            "a frozen cgroup"
+        } else if !p.pr.is_default() || p.mempolicy != (0, 0) || p.ioprio != 0 {
+            "prctl, mempolicy or ioprio settings"
+        } else if p.caps != super::caps::CapSets::full() {
+            "changed capabilities"
+        } else {
+            return None;
+        })
+    }
+
+    /// Why descriptor `fd` can't be snapshotted yet, if so.
+    fn fd_blocker(fd: &Fd) -> Option<String> {
+        match fd {
+            Fd::Stdin | Fd::Stdout | Fd::Stderr | Fd::File { .. } | Fd::Dir { .. } => None,
+            Fd::PipeRead(_, None) | Fd::PipeWrite(_, None) => None,
+            Fd::PipeRead(..) | Fd::PipeWrite(..) => Some("a named FIFO".into()),
+            Fd::Socket { .. } => Some("a socket".into()),
+            Fd::Eventfd(_) => Some("an eventfd".into()),
+            Fd::Signalfd(_) => Some("a signalfd".into()),
+            Fd::Timerfd(_) => Some("a timerfd".into()),
+            Fd::Epoll(_) => Some("an epoll instance".into()),
+            Fd::Pidfd(_) => Some("a pidfd".into()),
+            Fd::PtyMaster(_) | Fd::PtySlave(_) | Fd::Tty => Some("a terminal".into()),
+            other => Some(format!("a descriptor of kind {other:?}")),
+        }
+    }
+
+    /// Bring every task to a restartable point (see the module docs), with
+    /// the shared state locked and every task home.
+    fn quiesce_tasks(&self, sh: &mut super::Shared) -> Result<(), SnapshotError> {
+        for p in sh.procs.iter_mut().flatten() {
+            if matches!(p.info.run, RunState::Zombie(_)) {
+                continue;
+            }
+            let Some(vcpu) = p.vcpu.as_mut() else {
+                return Err(SnapshotError::Busy("a task is out on a CPU".into()));
+            };
+            // Woken from a futex wait but not run since: the wait is over,
+            // and returns 0 (what its next run would have done).
+            if p.info.futex_woken {
+                vcpu.set_syscall_ret(0);
+                p.info.futex_wait = None;
+                p.info.futex_woken = false;
+                p.info.wake_deadline = None;
+                p.info.blocked_step = false;
+                p.info.parked = false;
+            }
+            // `sigsuspend`'s temporary mask goes: the call, issued again,
+            // installs it again (and saves the real one).
+            if let Some(prev) = p.info.sigsuspend_prev.take() {
+                p.info.blocked = prev;
+            }
+            match vcpu.quiesce() {
+                Quiesced::Ready => {}
+                Quiesced::Busy => {
+                    return Err(SnapshotError::Busy(
+                        "a vcpu stopped inside its backend".into(),
+                    ));
+                }
+                Quiesced::Unsupported(why) => return Err(unsupported(why)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Take the snapshot: the machine is stopped (no CPU runs guest code).
+    #[allow(clippy::too_many_lines)]
+    fn snapshot_now(&self, w: &mut dyn Write, opts: &SnapshotOptions) -> Result<(), SnapshotError> {
+        if let Some(b) = self.snapshot_blocker() {
+            return Err(unsupported(b));
+        }
+        // The filesystems first (vfs is taken before `sh`'s state is used,
+        // and released before it is locked, so no lock order is crossed).
+        let (mounts, fs_list) = {
+            let vfs = self.vfs.lock().unwrap();
+            let mounts = vfs.snapshot_mounts().map_err(unsupported)?;
+            let mut fs_list = Vec::new();
+            for (point, fs) in &mounts {
+                let g = fs.lock().unwrap();
+                let kind = match g.snapshot_ref() {
+                    Some(SnapRef::Tmpfs(_)) => "tmpfs".to_string(),
+                    Some(SnapRef::Synthetic(k)) => k.to_string(),
+                    Some(SnapRef::Host { .. }) => "bind".to_string(),
+                    Some(SnapRef::Overlay { .. }) => "overlay".to_string(),
+                    None => {
+                        return Err(unsupported(format!(
+                            "a {} filesystem (at {point})",
+                            g.fs_type()
+                        )));
+                    }
+                };
+                fs_list.push((point.clone(), kind, Arc::clone(fs)));
+            }
+            (mounts, fs_list)
+        };
+        drop(mounts);
+
+        let mut sh = self.shared.lock().unwrap();
+        if !sh.ipc.is_empty() {
+            return Err(unsupported("System V IPC objects"));
+        }
+        if !sh.uts_namespaces.is_empty() || sh.next_ns_id != 0 {
+            return Err(unsupported("a changed hostname or new namespaces"));
+        }
+        if !sh.sealed.is_empty() {
+            return Err(unsupported("sealed memory (mseal)"));
+        }
+        if !sh.stdin_buf.is_empty() {
+            return Err(unsupported("buffered terminal input"));
+        }
+        for p in sh.procs.iter().flatten() {
+            if p.vcpu.is_none() || p.info.in_flight {
+                return Err(SnapshotError::Busy("a task is out on a CPU".into()));
+            }
+            if let Some(why) = Self::task_blocker(&p.info) {
+                return Err(unsupported(format!("{why} (task {})", p.info.pid)));
+            }
+        }
+        for t in sh.file_tables.iter().flatten() {
+            if t.has_meta() {
+                return Err(unsupported(
+                    "fcntl owners, signals or leases on descriptors",
+                ));
+            }
+            for (_, fd, _) in t.entries() {
+                if let Some(why) = Self::fd_blocker(fd) {
+                    return Err(unsupported(why));
+                }
+            }
+        }
+        for space in &sh.spaces {
+            let mem = space.lock().unwrap();
+            if mem.base() != crate::vcpu::mem::DEFAULT_GUEST_BASE
+                || mem.size() != crate::vcpu::mem::DEFAULT_GUEST_VSIZE
+            {
+                return Err(unsupported("a non-default address-space layout"));
+            }
+            mem.snapshot_runs().map_err(unsupported)?;
+        }
+
+        // Nothing stands in the way: bring the tasks to a stop.
+        self.quiesce_tasks(&mut sh)?;
+
+        // Slots, made dense: the snapshot's index of each in-use one.
+        let live: Vec<&Process> = sh.procs.iter().flatten().collect();
+        let mut mm_map: BTreeMap<usize, u32> = BTreeMap::new();
+        let mut files_map: BTreeMap<usize, u32> = BTreeMap::new();
+        let mut fs_map: BTreeMap<usize, u32> = BTreeMap::new();
+        for p in &live {
+            let n = mm_map.len() as u32;
+            mm_map.entry(p.info.mm).or_insert(n);
+            let n = files_map.len() as u32;
+            files_map.entry(p.info.files).or_insert(n);
+            let n = fs_map.len() as u32;
+            fs_map.entry(p.info.fs).or_insert(n);
+        }
+
+        // Descriptor tables, and the open file descriptions and pipes they
+        // refer to.
+        let mut ofds: Vec<img::OfdImage> = Vec::new();
+        let mut ofd_ids: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut pipe_map: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut fd_tables = vec![None; files_map.len()];
+        for (&slot, &idx) in &files_map {
+            let t = sh.file_tables[slot]
+                .as_ref()
+                .ok_or_else(|| SnapshotError::Busy("a descriptor table is checked out".into()))?;
+            let mut fds = Vec::new();
+            for (n, fd, cloexec) in t.entries() {
+                let mut f = img::FdImage {
+                    fd: n,
+                    cloexec,
+                    ..img::FdImage::default()
+                };
+                match fd {
+                    Fd::Stdin => "stdin".clone_into(&mut f.kind),
+                    Fd::Stdout => "stdout".clone_into(&mut f.kind),
+                    Fd::Stderr => "stderr".clone_into(&mut f.kind),
+                    Fd::File {
+                        path,
+                        offset,
+                        readable,
+                        writable,
+                    } => {
+                        "file".clone_into(&mut f.kind);
+                        f.index = *ofd_ids.entry(offset.id()).or_insert_with(|| {
+                            ofds.push(img::OfdImage {
+                                path: path.clone(),
+                                pos: offset.get(),
+                                append: offset.append(),
+                                readable: *readable,
+                                writable: *writable,
+                            });
+                            ofds.len() as u64 - 1
+                        });
+                    }
+                    Fd::Dir { path, pos } => {
+                        "dir".clone_into(&mut f.kind);
+                        f.path.clone_from(path);
+                        f.pos = *pos as u64;
+                    }
+                    Fd::PipeRead(i, None) | Fd::PipeWrite(i, None) => {
+                        let read = matches!(fd, Fd::PipeRead(..));
+                        (if read { "pipe-r" } else { "pipe-w" }).clone_into(&mut f.kind);
+                        let n = pipe_map.len() as u64;
+                        f.index = *pipe_map.entry(*i).or_insert(n);
+                    }
+                    other => return Err(unsupported(format!("a {other:?} descriptor"))),
+                }
+                fds.push(f);
+            }
+            fd_tables[idx as usize] = Some(img::FdTableImage { fds });
+        }
+        let pipes = {
+            let table = self.pipes.lock().unwrap();
+            let mut out = vec![None; pipe_map.len()];
+            for (&i, &idx) in &pipe_map {
+                let p = &table[i];
+                out[idx as usize] = Some(img::PipeImage {
+                    buf: Bytes(p.buf.iter().copied().collect()),
+                    read_nonblock: p.read_nonblock,
+                    write_nonblock: p.write_nonblock,
+                    capacity: p.capacity as u64,
+                    writes: p.writes,
+                    readers: p.readers as u64,
+                    writers: p.writers as u64,
+                });
+            }
+            out
+        };
+        let mut fs_contexts = vec![None; fs_map.len()];
+        for (&slot, &idx) in &fs_map {
+            let c = sh.cwd_tables[slot]
+                .as_ref()
+                .ok_or_else(|| SnapshotError::Busy("a filesystem context is checked out".into()))?;
+            if c.root != "/" {
+                return Err(unsupported("a chroot"));
+            }
+            fs_contexts[idx as usize] = Some(img::FsCtxImage {
+                cwd: c.cwd.clone(),
+                umask: c.umask,
+                root: c.root.clone(),
+            });
+        }
+
+        // Shared signal-handler tables and limit sets, by identity.
+        let mut sighands: Vec<(SigHand, img::SigHandImage)> = Vec::new();
+        let mut rlimits: Vec<(RLimits, img::RLimitsImage)> = Vec::new();
+        let now_unix = poll::now_ns();
+        let mut tasks = Vec::new();
+        let mut summaries = Vec::new();
+        for p in &live {
+            let i = &p.info;
+            let sighand = match sighands.iter().position(|(h, _)| h.same_table(&i.handlers)) {
+                Some(n) => n,
+                None => {
+                    let actions = (1..super::NSIG_SLOTS)
+                        .filter_map(|sig| {
+                            let a = i.handlers.get(sig);
+                            (a != SigAction::default()).then_some(img::SigActionImage {
+                                sig: sig as u32,
+                                handler: a.handler,
+                                flags: a.flags,
+                                restorer: a.restorer,
+                                mask: a.mask,
+                            })
+                        })
+                        .collect();
+                    sighands.push((i.handlers.clone(), img::SigHandImage { actions }));
+                    sighands.len() - 1
+                }
+            };
+            let rlim = match rlimits
+                .iter()
+                .position(|(r, _)| Arc::ptr_eq(&r.0, &i.rlimits.0))
+            {
+                Some(n) => n,
+                None => {
+                    let limits = (0..sys_misc::RLIM_NLIMITS as u64)
+                        .map(|r| i.rlimits.get(r))
+                        .collect();
+                    rlimits.push((
+                        i.rlimits.clone(),
+                        img::RLimitsImage {
+                            limits,
+                            cpu_ns: i.rlimits.cpu_ns() as u64,
+                        },
+                    ));
+                    rlimits.len() - 1
+                }
+            };
+            let mut queued: Vec<img::QueuedSigImage> = i
+                .queued_siginfo
+                .iter()
+                .enumerate()
+                .filter_map(|(sig, q)| q.as_ref().map(|q| queued_image(sig as u32, q)))
+                .collect();
+            for (&sig, q) in &i.rt_queue {
+                queued.extend(q.iter().map(|q| queued_image(sig, q)));
+            }
+            let (state, code, signaled) = match i.run {
+                RunState::Running => ("running", 0, false),
+                RunState::Stopped(s) => ("stopped", s, false),
+                RunState::Zombie(ExitCause::Exited(c)) => ("zombie", c, false),
+                RunState::Zombie(ExitCause::Signaled(s)) => ("zombie", s, true),
+                RunState::Traced => return Err(unsupported("a traced task")),
+            };
+            let zombie = state == "zombie";
+            let cpu = if zombie {
+                CpuImage::default()
+            } else {
+                cpu_image(self.arch, p.vcpu.as_deref().expect("checked"))
+            };
+            let futex = match i.futex_wait {
+                Some(futex::FutexKey::Private(_, addr)) => Some((addr, i.futex_bitset)),
+                _ => None,
+            };
+            let (nr, args, sp, ret) = i.last_syscall;
+            tasks.push(img::TaskImage {
+                pid: i.pid,
+                tgid: i.tgid,
+                ppid: i.ppid,
+                is_thread: i.is_thread,
+                exit_signal: u32::from(i.exit_signal),
+                mm: mm_map[&i.mm],
+                files: files_map[&i.files],
+                fs: fs_map[&i.fs],
+                clear_child_tid: i.clear_child_tid,
+                run: img::RunImage {
+                    state: state.into(),
+                    code,
+                    signaled,
+                    continued: i.continued,
+                    stop_reported: i.stop_reported,
+                },
+                creds: {
+                    let c = &i.creds;
+                    vec![
+                        c.ruid, c.euid, c.suid, c.fsuid, c.rgid, c.egid, c.sgid, c.fsgid,
+                    ]
+                },
+                groups: i.groups.clone(),
+                sighand: sighand as u32,
+                blocked: i.blocked,
+                pending: i.pending,
+                queued,
+                altstack: vec![i.altstack.0, i.altstack.1, i.altstack.2],
+                rlimits: rlim as u32,
+                pgid: i.pgid,
+                sid: i.sid,
+                sched: vec![i.sched_policy, i.sched_priority, i.nice],
+                affinity: i.affinity,
+                comm: i.comm.clone(),
+                exe: i.exe.clone(),
+                cmdline: Bytes(i.cmdline.clone()),
+                auxv: Bytes(i.auxv.clone()),
+                fs_base: i.fs_base,
+                robust_list: i.robust_list,
+                rseq: i.rseq.map(|(a, l, s)| vec![a, u64::from(l), u64::from(s)]),
+                restart: img::RestartImage {
+                    timeout_left_ns: i.wake_deadline.map(|d| d.saturating_sub(now_unix) as u64),
+                    io_progress: i.io_progress,
+                    futex,
+                },
+                cpu,
+                cpu_ns: i.cpu_ns,
+                child_cpu_ns: i.child_cpu_ns,
+                alarm: i.alarm_deadline.map(|d| {
+                    (
+                        d.saturating_sub(now_unix).max(1) as u64,
+                        i.alarm_interval_ns as u64,
+                    )
+                }),
+                personality: i.personality,
+                dumpable: i.dumpable,
+                pdeathsig: i.pdeathsig,
+                no_new_privs: i.no_new_privs,
+                caps: Vec::new(),
+                sigtramp: i.sigtramp,
+                stack_limit: i.stack_limit,
+                mmap_floor: i.mmap_floor,
+                umask: i.umask,
+                last_syscall: [
+                    nr, args[0], args[1], args[2], args[3], args[4], args[5], sp, ret,
+                ]
+                .to_vec(),
+            });
+            // For inspection.
+            let cwd = sh.cwd_tables[i.fs]
+                .as_ref()
+                .map(|c| c.cwd.clone())
+                .unwrap_or_default();
+            let fds = sh.file_tables[i.files]
+                .as_ref()
+                .map(|t| t.entries().map(|(n, fd, _)| (n, describe_fd(fd))).collect())
+                .unwrap_or_default();
+            let doing = if zombie {
+                "zombie".to_string()
+            } else if state == "stopped" {
+                "stopped".to_string()
+            } else if i.blocked_step {
+                format!("in {:?}", crate::abi::arch::decode(self.arch, nr))
+            } else {
+                "running".to_string()
+            };
+            summaries.push(img::TaskSummary {
+                pid: i.pid,
+                tgid: i.tgid,
+                ppid: i.ppid,
+                comm: i.comm.clone(),
+                cmdline: i
+                    .cmdline
+                    .split(|&b| b == 0)
+                    .filter(|a| !a.is_empty())
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect(),
+                exe: i.exe.clone(),
+                cwd,
+                state: doing,
+                fds,
+            });
+        }
+        let mut spaces_out = vec![None; mm_map.len()];
+        let mut space_arcs = vec![None; mm_map.len()];
+        let mut mem_bytes = 0;
+        for (&slot, &idx) in &mm_map {
+            let mem = sh.spaces[slot].lock().unwrap();
+            mem_bytes = mem.phys_len();
+            let runs = mem.snapshot_runs().map_err(unsupported)?;
+            let a = &sh.mmap_areas[slot];
+            spaces_out[idx as usize] = Some(img::SpaceImage {
+                regions: runs
+                    .iter()
+                    .map(|r| img::RegionImage {
+                        start: r.start,
+                        end: r.end,
+                        prot: u32::from(r.prot.0),
+                        file_backed: r.file_backed,
+                    })
+                    .collect(),
+                heap: vec![mem.heap.start, mem.heap.brk, mem.heap.limit],
+                arena: img::ArenaImage {
+                    cursor: a.cursor,
+                    floor: a.floor,
+                    free: a.free.clone(),
+                    top: a.top,
+                },
+            });
+            space_arcs[idx as usize] = Some((Arc::clone(&sh.spaces[slot]), runs));
+        }
+        let machine = MachineImage {
+            compat: img::MACHINE_COMPAT,
+            tasks,
+            spaces: spaces_out,
+            fd_tables,
+            fs_contexts,
+            ofds,
+            pipes,
+            mounts: fs_list
+                .iter()
+                .enumerate()
+                .map(|(n, (point, _, _))| img::MountImage {
+                    point: point.clone(),
+                    fs: n as u32,
+                })
+                .collect(),
+            next_pid: sh.next_pid,
+            sighands: sighands.into_iter().map(|(_, i)| i).collect(),
+            rlimits: rlimits.into_iter().map(|(_, i)| i).collect(),
+            memfd_seq: sh.memfd_seq,
+            stdin_closed: sh.stdin_closed,
+            filesystems: fs_list.len() as u32,
+            pids_wrapped: sh.pids_wrapped,
+        };
+        drop(sh);
+
+        let manifest = Manifest {
+            compat: img::MANIFEST_COMPAT,
+            writer: format!("nixvm {}", env!("CARGO_PKG_VERSION")),
+            created_ns: crate::clock::now_unix().as_nanos() as u64,
+            arch: arch_name(self.arch).into(),
+            backend: self.backend_name.into(),
+            ncpus: self.ncpus as u32,
+            mem_bytes,
+            cpu: cpu_id_image(&self.guest_cpu),
+            clock: img::ClockImage {
+                monotonic_ns: crate::clock::now_monotonic().as_nanos() as u64,
+                realtime_ns: now_unix as u64,
+            },
+            tasks: summaries,
+            mounts: fs_list
+                .iter()
+                .map(|(point, kind, _)| img::MountSummary {
+                    point: point.clone(),
+                    fs_type: kind.clone(),
+                })
+                .collect(),
+            vdso_digest: vdso_digest(self.arch),
+            reason: opts.reason.clone(),
+            exit_code: opts
+                .reason
+                .strip_prefix("exit ")
+                .and_then(|c| c.parse().ok()),
+        };
+
+        // Now write it all, streaming the bulk.
+        let mut out = SnapshotWriter::new(w, opts.compression)?;
+        out.record(kind::MANIFEST, true, &manifest)?;
+        out.record(kind::MACHINE, true, &machine)?;
+        for (index, (point, kind_name, fs)) in fs_list.iter().enumerate() {
+            let g = fs.lock().unwrap();
+            let mut tree = img::FsTree {
+                compat: img::FS_COMPAT,
+                index: index as u32,
+                kind: kind_name.clone(),
+                ..img::FsTree::default()
+            };
+            match g.snapshot_ref() {
+                Some(SnapRef::Tmpfs(t)) => write_tmpfs(&mut out, tree, t, point)?,
+                Some(SnapRef::Overlay { lower, upper }) => {
+                    tree.host_id = host_id(&lower);
+                    tree.host_path = lower.to_string_lossy().into_owned();
+                    tree.read_only = true;
+                    write_tmpfs(&mut out, tree, upper, point)?;
+                }
+                Some(SnapRef::Host { root, read_only }) => {
+                    tree.host_id = host_id(&root);
+                    tree.host_path = root.to_string_lossy().into_owned();
+                    tree.read_only = read_only;
+                    out.record(kind::FS_TREE, true, &tree)?;
+                }
+                Some(SnapRef::Synthetic(_)) => out.record(kind::FS_TREE, true, &tree)?,
+                None => return Err(unsupported(format!("the filesystem at {point}"))),
+            }
+        }
+        for (idx, entry) in space_arcs.into_iter().enumerate() {
+            let Some((space, runs)) = entry else {
+                continue;
+            };
+            let mem = space.lock().unwrap();
+            write_pages(&mut out, idx as u32, &mem, &runs)?;
+        }
+        out.finish()?;
+        Ok(())
+    }
+
+    /// Run a restored machine: the scheduler drives its tasks until PID 1
+    /// exits, as [`Kernel::run`] does a new one's. Returns PID 1's exit code.
+    pub fn resume(&mut self) -> Result<i32, VcpuError> {
+        let code = if self.ncpus > 1 {
+            self.schedule_smp()
+        } else {
+            self.schedule_serial()
+        };
+        super::stats::report(self.arch);
+        code
+    }
+
+    /// Build a machine from the snapshot `r` holds (see [`RestoreOptions`]).
+    #[allow(clippy::too_many_lines)]
+    pub fn restore(r: impl Read, opts: RestoreOptions) -> Result<Restored, SnapshotError> {
+        let mut reader = container::Reader::new(r)?;
+        let mut next = || -> Result<container::Chunk, SnapshotError> {
+            loop {
+                let c = reader
+                    .next_chunk()?
+                    .ok_or_else(|| corrupt("it ends early"))?;
+                if matches!(
+                    c.kind,
+                    kind::MANIFEST
+                        | kind::MACHINE
+                        | kind::FS_TREE
+                        | kind::FILE_DATA
+                        | kind::PAGES
+                        | kind::END
+                ) {
+                    return Ok(c);
+                }
+                if c.critical {
+                    return Err(SnapshotError::Incompatible(format!(
+                        "it holds state of a kind this nixvm doesn't know (chunk {})",
+                        c.kind
+                    )));
+                }
+            }
+        };
+        let c = next()?;
+        if c.kind != kind::MANIFEST {
+            return Err(corrupt("it doesn't start with a manifest"));
+        }
+        let manifest: Manifest =
+            decode_compat(&c.data, "manifest", img::MANIFEST_COMPAT, |m: &Manifest| {
+                m.compat
+            })?;
+        let arch = match manifest.arch.as_str() {
+            "x86_64" => Arch::X86_64,
+            "aarch64" => Arch::Aarch64,
+            other => {
+                return Err(SnapshotError::Incompatible(format!(
+                    "a guest of architecture {other}"
+                )));
+            }
+        };
+        if manifest.vdso_digest != vdso_digest(arch) {
+            return Err(SnapshotError::Incompatible(
+                "it was taken with a different vDSO than this nixvm's, which the guest holds pointers into"
+                    .into(),
+            ));
+        }
+        let backend = match opts.backend {
+            Some(b) => b,
+            None => crate::vcpu::select(arch).map_err(|e| {
+                SnapshotError::Incompatible(format!("no backend for its guest: {e}"))
+            })?,
+        };
+        if backend.guest_arch() != arch {
+            return Err(SnapshotError::Incompatible(format!(
+                "a {} guest on a {} backend",
+                manifest.arch,
+                arch_name(backend.guest_arch())
+            )));
+        }
+        let cpu = backend.guest_cpu();
+        let missing = missing_cpu_features(arch, &manifest.cpu, &cpu_id_image(&cpu));
+        if !missing.is_empty() && !opts.force {
+            return Err(SnapshotError::Incompatible(format!(
+                "the guest could see CPU features the {} backend lacks: {} (restore with force; \
+                 a guest booted with NIXVM_CPU=baseline restores anywhere)",
+                backend.name(),
+                missing.join(", ")
+            )));
+        }
+        let mono = crate::clock::now_monotonic().as_nanos() as u64;
+        if mono < manifest.clock.monotonic_ns && !opts.force {
+            return Err(SnapshotError::Incompatible(
+                "this host's monotonic clock is behind the guest's (restore with force)".into(),
+            ));
+        }
+
+        let c = next()?;
+        if c.kind != kind::MACHINE {
+            return Err(corrupt("no machine state after the manifest"));
+        }
+        let machine: MachineImage = decode_compat(
+            &c.data,
+            "machine state",
+            img::MACHINE_COMPAT,
+            |m: &MachineImage| m.compat,
+        )?;
+        let ncpus = opts.ncpus.unwrap_or(manifest.ncpus as usize).clamp(1, 256);
+
+        // The filesystems, then the mount table over them.
+        let nfs = machine.filesystems as usize;
+        let mut trees: Vec<Option<img::FsTree>> = vec![None; nfs];
+        let mut tmpfs: BTreeMap<u32, crate::fs::TmpFs> = BTreeMap::new();
+        let mut c = next()?;
+        while c.kind == kind::FS_TREE {
+            let t: img::FsTree =
+                decode_compat(&c.data, "filesystem", img::FS_COMPAT, |t: &img::FsTree| {
+                    t.compat
+                })?;
+            let slot = trees
+                .get_mut(t.index as usize)
+                .ok_or_else(|| corrupt("a filesystem out of range"))?;
+            match slot {
+                Some(have) => have.nodes.extend(t.nodes),
+                None => *slot = Some(t),
+            }
+            c = next()?;
+        }
+        for (i, t) in trees.iter().enumerate() {
+            let t = t
+                .as_ref()
+                .ok_or_else(|| corrupt("a filesystem is missing"))?;
+            if !t.host_path.is_empty() {
+                let here = host_id(std::path::Path::new(&t.host_path));
+                if here.is_empty() {
+                    return Err(SnapshotError::Incompatible(format!(
+                        "its host directory {} isn't here",
+                        t.host_path
+                    )));
+                }
+                if here != t.host_id && !opts.force {
+                    return Err(SnapshotError::Incompatible(format!(
+                        "its host directory {} is another one than it was (restore with force)",
+                        t.host_path
+                    )));
+                }
+            }
+            if t.kind == "tmpfs" || t.kind == "overlay" {
+                let fs =
+                    crate::fs::TmpFs::from_snapshot(&t.nodes, t.next_inode).map_err(corrupt)?;
+                tmpfs.insert(i as u32, fs);
+            }
+        }
+        while c.kind == kind::FILE_DATA {
+            let d: img::FileData = rec::from_slice(&c.data)?;
+            tmpfs
+                .get_mut(&d.fs)
+                .ok_or_else(|| corrupt("file data for no tmpfs"))?
+                .restore_file_data(d.ino, d.offset, &d.data.0)
+                .map_err(corrupt)?;
+            c = next()?;
+        }
+        let cgroups = crate::fs::CgroupTree::shared();
+        let mut mounts = MountTable::new();
+        for m in &machine.mounts {
+            let t = trees
+                .get(m.fs as usize)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| corrupt("a mount of no filesystem"))?;
+            let fs: Box<dyn crate::fs::MountFs> = match t.kind.as_str() {
+                "tmpfs" => Box::new(
+                    tmpfs
+                        .remove(&m.fs)
+                        .ok_or_else(|| corrupt("a tmpfs mounted twice"))?,
+                ),
+                "proc" => Box::new(crate::fs::ProcFs::new(ncpus)),
+                "sysfs" => Box::new(crate::fs::SysFs::new(ncpus)),
+                "devtmpfs" => Box::new(crate::fs::DevFs::new()),
+                "cgroup2" => Box::new(crate::fs::CgroupFs::new(
+                    Arc::clone(&cgroups),
+                    crate::fs::cgroupfs::ROOT,
+                )),
+                #[cfg(any(unix, nixvm_linux))]
+                "overlay" => Box::new(crate::fs::Overlay::new(
+                    Box::new(crate::fs::Passthrough::read_only(&t.host_path)),
+                    Box::new(
+                        tmpfs
+                            .remove(&m.fs)
+                            .ok_or_else(|| corrupt("an overlay mounted twice"))?,
+                    ),
+                )),
+                #[cfg(any(unix, nixvm_linux))]
+                "bind" => {
+                    if t.read_only {
+                        Box::new(crate::fs::Passthrough::read_only(&t.host_path))
+                    } else {
+                        Box::new(crate::fs::Passthrough::new(&t.host_path))
+                    }
+                }
+                other => {
+                    return Err(SnapshotError::Incompatible(format!(
+                        "a {other} filesystem (at {})",
+                        m.point
+                    )));
+                }
+            };
+            mounts.mount(m.point.clone(), fs);
+        }
+
+        let mut kernel = Kernel::new(arch, mounts);
+        kernel.set_ncpus(ncpus);
+        kernel.set_cpu_features(backend.cpu_features());
+        kernel.set_guest_cpu(backend.name(), cpu);
+
+        // Address spaces, all over one pool of RAM.
+        let mem_bytes = opts.mem_bytes.unwrap_or(manifest.mem_bytes).max(16 << 20);
+        let mut base = GuestMemory::with_default_layout(mem_bytes);
+        base.set_guest_arch(arch)
+            .map_err(|e| corrupt(format!("guest memory: {e:?}")))?;
+        let mut spaces: Vec<GuestMemory> = Vec::new();
+        for (n, s) in machine.spaces.iter().enumerate() {
+            let s = s
+                .as_ref()
+                .ok_or_else(|| corrupt("an address space is missing"))?;
+            let mut mem = if n == 0 {
+                std::mem::replace(
+                    &mut base,
+                    GuestMemory::new(0, PAGE_SIZE), // placeholder, never used
+                )
+            } else {
+                let mut m = spaces[0]
+                    .try_fork()
+                    .ok_or_else(|| corrupt("out of guest memory"))?;
+                m.exec_reset();
+                m
+            };
+            for r in &s.regions {
+                let run = SnapshotRun {
+                    start: r.start,
+                    end: r.end,
+                    prot: Prot(r.prot as u8),
+                    file_backed: r.file_backed,
+                };
+                mem.restore_run(&run)
+                    .map_err(|e| corrupt(format!("a mapping: {e:?}")))?;
+            }
+            if let [start, brk, limit] = s.heap[..] {
+                mem.heap = crate::vcpu::mem::Heap { start, brk, limit };
+            }
+            spaces.push(mem);
+        }
+        while c.kind == kind::PAGES {
+            let run: img::PageRun = rec::from_slice(&c.data)?;
+            let mem = spaces
+                .get_mut(run.space as usize)
+                .ok_or_else(|| corrupt("pages of no address space"))?;
+            for (k, page) in run.data.0.chunks(PAGE_SIZE as usize).enumerate() {
+                mem.restore_page(run.addr + k as u64 * PAGE_SIZE, page)
+                    .map_err(|e| corrupt(format!("a page: {e:?}")))?;
+            }
+            c = next()?;
+        }
+        if c.kind != kind::END {
+            return Err(corrupt("state out of order"));
+        }
+
+        kernel.load_machine(&machine, spaces, backend.as_ref())?;
+        Ok(Restored {
+            kernel,
+            backend,
+            manifest,
+        })
+    }
+
+    /// Put a snapshot's tasks, descriptors and pipes into this new machine.
+    #[allow(clippy::too_many_lines)]
+    fn load_machine(
+        &mut self,
+        m: &MachineImage,
+        spaces: Vec<GuestMemory>,
+        backend: &dyn Backend,
+    ) -> Result<(), SnapshotError> {
+        let now_unix = poll::now_ns();
+        // Pipes.
+        {
+            let pipes = self.pipes.get_mut().unwrap();
+            for p in &m.pipes {
+                let p = p.as_ref().ok_or_else(|| corrupt("a pipe is missing"))?;
+                let mut pipe = Pipe::new(p.capacity as usize, false, None);
+                pipe.buf = p.buf.0.iter().copied().collect();
+                pipe.read_nonblock = p.read_nonblock;
+                pipe.write_nonblock = p.write_nonblock;
+                pipe.writes = p.writes;
+                pipe.readers = p.readers as usize;
+                pipe.writers = p.writers as usize;
+                pipes.push(pipe);
+            }
+        }
+        // Open file descriptions, pinned open as `open` pins them.
+        let ofds: Vec<(FileOffset, &img::OfdImage)> = {
+            let mut vfs = self.vfs.lock().unwrap();
+            m.ofds
+                .iter()
+                .map(|o| {
+                    let pin = self.pin_open(&mut vfs, &o.path);
+                    let off = FileOffset::pinned(o.pos, pin);
+                    off.set_append(o.append);
+                    (off, o)
+                })
+                .collect()
+        };
+        let mut tables = Vec::new();
+        for t in &m.fd_tables {
+            let t = t
+                .as_ref()
+                .ok_or_else(|| corrupt("a descriptor table is missing"))?;
+            let mut table = FdTable::default();
+            for f in &t.fds {
+                let pipe = || -> Result<usize, SnapshotError> {
+                    let i = f.index as usize;
+                    if i < m.pipes.len() {
+                        Ok(i)
+                    } else {
+                        Err(corrupt("a descriptor of no pipe"))
+                    }
+                };
+                let fd = match f.kind.as_str() {
+                    "stdin" => Fd::Stdin,
+                    "stdout" => Fd::Stdout,
+                    "stderr" => Fd::Stderr,
+                    "file" => {
+                        let (off, o) = ofds
+                            .get(f.index as usize)
+                            .ok_or_else(|| corrupt("a descriptor of no open file"))?;
+                        Fd::File {
+                            path: o.path.clone(),
+                            offset: off.clone(),
+                            readable: o.readable,
+                            writable: o.writable,
+                        }
+                    }
+                    "dir" => Fd::Dir {
+                        path: f.path.clone(),
+                        pos: f.pos as usize,
+                    },
+                    "pipe-r" => Fd::PipeRead(pipe()?, None),
+                    "pipe-w" => Fd::PipeWrite(pipe()?, None),
+                    other => {
+                        return Err(SnapshotError::Incompatible(format!(
+                            "a descriptor of kind `{other}`"
+                        )));
+                    }
+                };
+                table.insert(f.fd, fd);
+                table.set_cloexec(f.fd, f.cloexec);
+            }
+            tables.push(table);
+        }
+        let sighands: Vec<SigHand> = m
+            .sighands
+            .iter()
+            .map(|h| {
+                let table = SigHand::default();
+                for a in &h.actions {
+                    if (1..super::NSIG_SLOTS as u32).contains(&a.sig) {
+                        table.set(
+                            a.sig,
+                            SigAction {
+                                handler: a.handler,
+                                flags: a.flags,
+                                restorer: a.restorer,
+                                mask: a.mask,
+                            },
+                        );
+                    }
+                }
+                table
+            })
+            .collect();
+        let rlimits: Vec<RLimits> = m
+            .rlimits
+            .iter()
+            .map(|r| {
+                let mut limits = sys_misc::default_rlimits();
+                for (n, &l) in r.limits.iter().enumerate().take(limits.len()) {
+                    limits[n] = l;
+                }
+                let set = RLimits::with_limits(limits);
+                set.0
+                    .cpu_ns
+                    .store(r.cpu_ns, std::sync::atomic::Ordering::Relaxed);
+                set
+            })
+            .collect();
+        let mut lives: BTreeMap<i32, GroupLife> = BTreeMap::new();
+
+        let sh = self.shared.get_mut().unwrap();
+        for (n, mem) in spaces.into_iter().enumerate() {
+            let a = m.spaces[n].as_ref().map(|s| &s.arena);
+            sh.mmap_areas.push(Arena {
+                cursor: a.map_or(0, |a| a.cursor),
+                floor: a.map_or(0, |a| a.floor),
+                top: a.map_or(0, |a| a.top),
+                free: a.map(|a| a.free.clone()).unwrap_or_default(),
+            });
+            sh.spaces.push(Arc::new(Mutex::new(mem)));
+        }
+        for t in tables {
+            sh.file_tables.push(Some(t));
+        }
+        for c in &m.fs_contexts {
+            let c = c
+                .as_ref()
+                .ok_or_else(|| corrupt("a filesystem context is missing"))?;
+            sh.cwd_tables.push(Some(FsCtx {
+                cwd: c.cwd.clone(),
+                umask: c.umask,
+                root: if c.root.is_empty() {
+                    "/".into()
+                } else {
+                    c.root.clone()
+                },
+            }));
+        }
+        sh.next_pid = m.next_pid.max(2);
+        sh.pids_wrapped = m.pids_wrapped;
+        sh.memfd_seq = m.memfd_seq;
+        sh.stdin_closed = m.stdin_closed;
+        let mut calibrated = false;
+        for t in &m.tasks {
+            let get = |v: &[u32], n: usize| v.get(n).copied().unwrap_or(0);
+            let mm = t.mm as usize;
+            if mm >= sh.spaces.len()
+                || t.files as usize >= sh.file_tables.len()
+                || t.fs as usize >= sh.cwd_tables.len()
+            {
+                return Err(corrupt("a task of no address space or table"));
+            }
+            let run = match (t.run.state.as_str(), t.run.signaled) {
+                ("running", _) => RunState::Running,
+                ("stopped", _) => RunState::Stopped(t.run.code),
+                ("zombie", false) => RunState::Zombie(ExitCause::Exited(t.run.code)),
+                ("zombie", true) => RunState::Zombie(ExitCause::Signaled(t.run.code)),
+                (other, _) => {
+                    return Err(SnapshotError::Incompatible(format!(
+                        "a task in state `{other}`"
+                    )));
+                }
+            };
+            let zombie = matches!(run, RunState::Zombie(_));
+            let mut info = ProcInfo {
+                fds: FdTable::default(),
+                pid: t.pid,
+                ppid: t.ppid,
+                tgid: t.tgid,
+                is_thread: t.is_thread,
+                exit_signal: t.exit_signal as u8,
+                mm,
+                files: t.files as usize,
+                fs: t.fs as usize,
+                clear_child_tid: t.clear_child_tid,
+                run,
+                continued: t.run.continued,
+                stop_reported: t.run.stop_reported,
+                handlers: sighands
+                    .get(t.sighand as usize)
+                    .ok_or_else(|| corrupt("a task of no signal table"))?
+                    .clone(),
+                rlimits: rlimits
+                    .get(t.rlimits as usize)
+                    .ok_or_else(|| corrupt("a task of no limits"))?
+                    .clone(),
+                blocked: t.blocked,
+                pending: t.pending,
+                pgid: t.pgid,
+                sid: t.sid,
+                comm: t.comm.clone(),
+                exe: t.exe.clone(),
+                cmdline: t.cmdline.0.clone(),
+                auxv: t.auxv.0.clone(),
+                fs_base: t.fs_base,
+                robust_list: t.robust_list,
+                rseq: t.rseq.as_ref().and_then(|v| match v[..] {
+                    [a, l, s] => Some((a, l as u32, s as u32)),
+                    _ => None,
+                }),
+                cpu_ns: t.cpu_ns,
+                child_cpu_ns: t.child_cpu_ns,
+                personality: t.personality,
+                dumpable: t.dumpable,
+                pdeathsig: t.pdeathsig,
+                no_new_privs: t.no_new_privs,
+                sigtramp: t.sigtramp,
+                stack_limit: t.stack_limit,
+                mmap_floor: t.mmap_floor,
+                umask: t.umask,
+                groups: t.groups.clone(),
+                affinity: t.affinity,
+                io_progress: t.restart.io_progress,
+                wake_deadline: t.restart.timeout_left_ns.map(|l| now_unix + u128::from(l)),
+                serial: next_task_serial(),
+                ..ProcInfo::default()
+            };
+            info.creds = super::Creds {
+                ruid: get(&t.creds, 0),
+                euid: get(&t.creds, 1),
+                suid: get(&t.creds, 2),
+                fsuid: get(&t.creds, 3),
+                rgid: get(&t.creds, 4),
+                egid: get(&t.creds, 5),
+                sgid: get(&t.creds, 6),
+                fsgid: get(&t.creds, 7),
+            };
+            if let [base, size, flags] = t.altstack[..] {
+                info.altstack = (base, size, flags);
+            }
+            if let [policy, priority, nice] = t.sched[..] {
+                info.sched_policy = policy;
+                info.sched_priority = priority;
+                info.nice = nice;
+            }
+            if let Some((addr, bitset)) = t.restart.futex {
+                info.futex_wait = Some(futex::FutexKey::Private(mm, addr));
+                info.futex_bitset = bitset;
+            }
+            if let Some((left, interval)) = t.alarm {
+                info.alarm_deadline = Some(now_unix + u128::from(left));
+                info.alarm_interval_ns = u128::from(interval);
+            }
+            if let Some(ls) = t.last_syscall.get(..9) {
+                info.last_syscall = (
+                    ls[0],
+                    [ls[1], ls[2], ls[3], ls[4], ls[5], ls[6]],
+                    ls[7],
+                    ls[8],
+                );
+            }
+            for q in &t.queued {
+                let qs = QueuedSig {
+                    code: q.code,
+                    errno: q.errno,
+                    pid: q.pid,
+                    uid: q.uid,
+                    value: q.value,
+                };
+                if u64::from(q.sig) >= super::SIGRTMIN {
+                    info.rt_queue.entry(q.sig).or_default().push_back(qs);
+                } else if (q.sig as usize) < super::NSIG_SLOTS {
+                    info.queued_siginfo[q.sig as usize] = Some(qs);
+                }
+            }
+            info.life = lives.entry(t.tgid).or_default().clone();
+            let mut vcpu = backend
+                .new_vcpu(t.cpu.rip, t.cpu.gpr.get(4).copied().unwrap_or(0))
+                .map_err(|e| SnapshotError::Incompatible(format!("a vcpu: {e}")))?;
+            if !zombie {
+                load_cpu(self.arch, vcpu.as_mut(), &t.cpu, t.fs_base)?;
+                if !calibrated {
+                    // The vDSO's clock, for this backend.
+                    sh.spaces[mm].lock().unwrap().calibrate_vdso(vcpu.as_ref());
+                    calibrated = true;
+                }
+            }
+            sh.procs.push(Some(Process {
+                vcpu: Some(vcpu),
+                info,
+            }));
+        }
+        // A group whose tasks are all zombies has exited.
+        for (tgid, life) in &lives {
+            let alive = sh
+                .procs
+                .iter()
+                .flatten()
+                .any(|p| p.info.tgid == *tgid && !matches!(p.info.run, RunState::Zombie(_)));
+            if !alive {
+                life.end();
+            }
+        }
+        if !sh.procs.iter().flatten().any(|p| p.info.pid == 1) {
+            return Err(corrupt("it has no PID 1"));
+        }
+        Ok(())
+    }
+}
+
+/// A host directory's identity (device, inode); empty if it isn't there.
+fn host_id(path: &std::path::Path) -> Vec<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_dir)
+            .map(|m| vec![m.dev(), m.ino()])
+            .unwrap_or_default()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Vec::new()
+    }
+}
+
+/// Write an in-memory filesystem's nodes (into `tree`, in as many chunks as
+/// it takes) and its files' pages.
+fn write_tmpfs<W: Write>(
+    out: &mut SnapshotWriter<W>,
+    mut tree: img::FsTree,
+    t: &crate::fs::TmpFs,
+    point: &str,
+) -> Result<(), SnapshotError> {
+    let (nodes, next) = t
+        .snapshot_nodes()
+        .map_err(|e| unsupported(format!("{e} (in {point})")))?;
+    tree.next_inode = next;
+    let mut chunks = nodes.chunks(NODES_PER_CHUNK).peekable();
+    if chunks.peek().is_none() {
+        out.record(kind::FS_TREE, true, &tree)?;
+    }
+    for c in chunks {
+        tree.nodes = c.to_vec();
+        out.record(kind::FS_TREE, true, &tree)?;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for n in nodes.iter().filter(|n| n.kind == "file") {
+        if seen.insert(n.ino) {
+            write_file_pages(out, tree.index, n.ino, t)?;
+        }
+    }
+    Ok(())
+}
+
+/// What `snapshot info` says a descriptor is.
+fn describe_fd(fd: &Fd) -> String {
+    match fd {
+        Fd::Stdin => "stdin".into(),
+        Fd::Stdout => "stdout".into(),
+        Fd::Stderr => "stderr".into(),
+        Fd::File { path, offset, .. } => format!("{path} (at {})", offset.get()),
+        Fd::Dir { path, .. } => format!("{path} (directory)"),
+        Fd::PipeRead(i, _) => format!("pipe:[{i}] (read end)"),
+        Fd::PipeWrite(i, _) => format!("pipe:[{i}] (write end)"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Write the pages `runs` cover that hold something.
+fn write_pages<W: Write>(
+    out: &mut SnapshotWriter<W>,
+    space: u32,
+    mem: &GuestMemory,
+    runs: &[SnapshotRun],
+) -> Result<(), SnapshotError> {
+    let mut pending: Option<img::PageRun> = None;
+    let flush = |out: &mut SnapshotWriter<W>, p: &mut Option<img::PageRun>| {
+        if let Some(run) = p.take() {
+            out.record(kind::PAGES, true, &run)?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    for r in runs {
+        let mut va = r.start;
+        while va < r.end {
+            match mem.resident_page(va) {
+                Some(page) if page.iter().any(|&b| b != 0) => {
+                    let contiguous = pending.as_ref().is_some_and(|p| {
+                        p.addr + p.data.0.len() as u64 == va
+                            && p.data.0.len() < PAGES_PER_CHUNK * PAGE_SIZE as usize
+                    });
+                    if !contiguous {
+                        flush(out, &mut pending)?;
+                        pending = Some(img::PageRun {
+                            space,
+                            addr: va,
+                            data: Bytes(Vec::with_capacity(PAGES_PER_CHUNK * PAGE_SIZE as usize)),
+                        });
+                    }
+                    pending
+                        .as_mut()
+                        .expect("just made")
+                        .data
+                        .0
+                        .extend_from_slice(&page[..]);
+                }
+                _ => flush(out, &mut pending)?,
+            }
+            va += PAGE_SIZE;
+        }
+    }
+    flush(out, &mut pending)?;
+    Ok(())
+}
+
+/// Write the pages tmpfs file `ino` holds.
+fn write_file_pages<W: Write>(
+    out: &mut SnapshotWriter<W>,
+    fs: u32,
+    ino: u64,
+    t: &crate::fs::TmpFs,
+) -> Result<(), SnapshotError> {
+    let mut pending: Option<img::FileData> = None;
+    let mut result = Ok(());
+    t.snapshot_pages(ino, |idx, page| {
+        if result.is_err() {
+            return;
+        }
+        let off = idx * PAGE_SIZE;
+        let contiguous = pending.as_ref().is_some_and(|p| {
+            p.offset + p.data.0.len() as u64 == off
+                && p.data.0.len() < PAGES_PER_CHUNK * PAGE_SIZE as usize
+        });
+        if !contiguous {
+            if let Some(d) = pending.take() {
+                result = out.record(kind::FILE_DATA, true, &d);
+            }
+            pending = Some(img::FileData {
+                fs,
+                ino,
+                offset: off,
+                data: Bytes(Vec::new()),
+            });
+        }
+        pending
+            .as_mut()
+            .expect("just made")
+            .data
+            .0
+            .extend_from_slice(page);
+    });
+    result?;
+    if let Some(d) = pending {
+        out.record(kind::FILE_DATA, true, &d)?;
+    }
+    Ok(())
+}

@@ -36,6 +36,22 @@ pub(super) struct PrctlState {
     tsc: u64,
 }
 
+impl PrctlState {
+    /// Whether every option is still at its default (what a snapshot covers
+    /// yet).
+    pub(super) fn is_default(&self) -> bool {
+        let d = Self::default();
+        (
+            self.timerslack,
+            self.child_subreaper,
+            self.thp_disable,
+            self.mce_kill,
+        ) == (d.timerslack, d.child_subreaper, d.thp_disable, d.mce_kill)
+            && (self.io_flusher, self.mdwe, self.memory_merge, self.tsc)
+                == (d.io_flusher, d.mdwe, d.memory_merge, d.tsc)
+    }
+}
+
 impl Default for PrctlState {
     fn default() -> Self {
         Self {

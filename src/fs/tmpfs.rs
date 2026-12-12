@@ -381,6 +381,160 @@ impl TmpFs {
         }
     }
 
+    /// Every node as a snapshot records it (docs/snapshot.md), and the next
+    /// inode number: a regular file's node per name (hard links share an
+    /// `ino`), its contents to be had from [`Self::snapshot_pages`]. Inode
+    /// numbers are kept, since a program may hold them (`st_ino`).
+    pub fn snapshot_nodes(&self) -> Result<(Vec<crate::snapshot::image::FsNode>, u64), String> {
+        use crate::snapshot::image::FsNode;
+        use crate::snapshot::rec::Bytes;
+        let xattrs = |m: &Meta| -> Vec<(String, Bytes)> {
+            m.xattrs
+                .iter()
+                .map(|(k, v)| (k.clone(), Bytes(v.clone())))
+                .collect()
+        };
+        let node = |path: &str, kind: &str, m: &Meta, mode: u32| FsNode {
+            path: path.to_string(),
+            kind: kind.to_string(),
+            ino: m.inode,
+            mode,
+            uid: m.uid,
+            gid: m.gid,
+            atime: m.atime,
+            mtime: m.mtime,
+            xattrs: xattrs(m),
+            ..FsNode::default()
+        };
+        let mut out = Vec::with_capacity(self.nodes.len());
+        for (path, n) in &self.nodes {
+            out.push(match n {
+                Node::Dir { meta, mode } => node(path, "dir", meta, *mode),
+                Node::Fifo { meta, mode, socket } => {
+                    node(path, if *socket { "socket" } else { "fifo" }, meta, *mode)
+                }
+                Node::Symlink { meta, target } => FsNode {
+                    target: target.clone(),
+                    ..node(path, "symlink", meta, 0o777)
+                },
+                Node::File { ino } => {
+                    let f = self.files.get(ino).ok_or("a dangling tmpfs inode")?;
+                    if f.paged.is_some() {
+                        return Err("a shared-memory file (memfd, /dev/shm)".into());
+                    }
+                    FsNode {
+                        size: f.data.len,
+                        ..node(path, "file", &f.meta, f.mode)
+                    }
+                }
+            });
+        }
+        Ok((out, self.next_inode))
+    }
+
+    /// Hand each page file `ino` holds to `f` (page index, contents); the
+    /// pages it doesn't hold are holes.
+    pub fn snapshot_pages(&self, ino: u64, mut f: impl FnMut(u64, &[u8])) {
+        if let Some(file) = self.files.get(&ino) {
+            for (idx, page) in &file.data.pages {
+                f(*idx, &page[..]);
+            }
+        }
+    }
+
+    /// A tmpfs holding the snapshot's `nodes` (as [`Self::snapshot_nodes`]
+    /// gave them), its files empty of data until
+    /// [`Self::restore_file_data`] fills them.
+    pub fn from_snapshot(
+        nodes: &[crate::snapshot::image::FsNode],
+        next_inode: u64,
+    ) -> Result<Self, String> {
+        let mut fs = Self::new();
+        fs.nodes.clear();
+        let meta = |n: &crate::snapshot::image::FsNode| Meta {
+            inode: n.ino,
+            uid: n.uid,
+            gid: n.gid,
+            atime: n.atime,
+            mtime: n.mtime,
+            xattrs: n
+                .xattrs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.0.clone()))
+                .collect(),
+        };
+        for n in nodes {
+            let node = match n.kind.as_str() {
+                "dir" => Node::Dir {
+                    meta: meta(n),
+                    mode: n.mode,
+                },
+                "fifo" | "socket" => Node::Fifo {
+                    meta: meta(n),
+                    mode: n.mode,
+                    socket: n.kind == "socket",
+                },
+                "symlink" => Node::Symlink {
+                    meta: meta(n),
+                    target: n.target.clone(),
+                },
+                "file" => {
+                    if let Some(f) = fs.files.get_mut(&n.ino) {
+                        f.links += 1;
+                    } else {
+                        fs.files.insert(
+                            n.ino,
+                            FileData {
+                                meta: meta(n),
+                                data: Contents {
+                                    len: n.size,
+                                    pages: BTreeMap::new(),
+                                },
+                                paged: None,
+                                mode: n.mode,
+                                links: 1,
+                                quota: fs.quota.clone(),
+                            },
+                        );
+                    }
+                    Node::File { ino: n.ino }
+                }
+                other => return Err(format!("a tmpfs node of kind `{other}`")),
+            };
+            fs.nodes.insert(n.path.clone(), node);
+        }
+        if !matches!(fs.nodes.get(""), Some(Node::Dir { .. })) {
+            return Err("a tmpfs without a root directory".into());
+        }
+        fs.next_inode = next_inode.max(2);
+        Ok(fs)
+    }
+
+    /// Put a snapshot's pages of file `ino` back, from byte `offset` (a page
+    /// boundary): whole pages, the last one possibly short.
+    pub fn restore_file_data(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<(), String> {
+        let file = self
+            .files
+            .get_mut(&ino)
+            .ok_or_else(|| format!("data for tmpfs inode {ino}, which it doesn't have"))?;
+        if !offset.is_multiple_of(PAGE) {
+            return Err("unaligned tmpfs file data".into());
+        }
+        for (i, chunk) in data.chunks(PAGE as usize).enumerate() {
+            let Some(mut page) = new_page(None) else {
+                return Err("out of memory restoring a tmpfs file".into());
+            };
+            page[..chunk.len()].copy_from_slice(chunk);
+            file.data.pages.insert(offset / PAGE + i as u64, page);
+        }
+        Ok(())
+    }
+
+    /// Whether it holds nothing but its (untouched) root directory.
+    pub(crate) fn is_pristine(&self) -> bool {
+        self.nodes.len() == 1 && self.files.is_empty()
+    }
+
     fn alloc_inode(&mut self) -> u64 {
         let i = self.next_inode;
         self.next_inode += 1;
@@ -607,6 +761,11 @@ impl MountFs for TmpFs {
 
     fn read_only(&self) -> bool {
         false
+    }
+
+    fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
+        // A shared-memory one's files live in guest memory (see `shmem`).
+        (!self.shmem || self.files.is_empty()).then_some(super::SnapRef::Tmpfs(self))
     }
 
     fn stat(&mut self, rel: &str) -> Option<Attrs> {

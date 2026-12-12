@@ -1847,6 +1847,10 @@ impl MountFs for ProcFs {
         "proc"
     }
 
+    fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
+        Some(super::SnapRef::Synthetic("proc"))
+    }
+
     fn attach_disks(&mut self, disks: &super::blockdev::SharedDisks) {
         self.disks = Some(disks.clone());
     }

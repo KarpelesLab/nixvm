@@ -75,6 +75,9 @@ mod unavailable;
 mod userns;
 mod xattr;
 
+pub mod snapshot;
+pub use snapshot::{RestoreOptions, Restored, SnapshotHandle, SnapshotOptions};
+
 pub use fd::{Fd, FdTable, FifoOpen, FileOffset};
 pub use net::{ServedFd, ServedRecv};
 
@@ -2198,6 +2201,13 @@ pub struct Kernel {
     open_pins: Mutex<BTreeMap<(String, u64), std::sync::Weak<orphan::OpenPin>>>,
     /// Record/OFD/`flock` locks and memfd seals (see [`fcntl`]). A leaf lock.
     locks: Mutex<fcntl::FileLocks>,
+    /// Snapshot requests, and whether a scheduler runs the machine (see
+    /// [`snapshot`]).
+    snap: Arc<snapshot::SnapCtl>,
+    /// The backend the guest runs on and the CPU it can see there, as a
+    /// snapshot records them ([`Kernel::set_guest_cpu`]).
+    backend_name: &'static str,
+    guest_cpu: crate::vcpu::CpuFeatures,
 }
 
 /// All kernel state mutated while a syscall is serviced, behind [`Kernel`]'s
@@ -2879,6 +2889,9 @@ impl Kernel {
             orphan_seq: AtomicU64::new(0),
             open_pins: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(fcntl::FileLocks::default()),
+            snap: Arc::default(),
+            backend_name: "unknown",
+            guest_cpu: crate::vcpu::CpuFeatures::INTERP,
             shared: Mutex::new(Shared {
                 stdin: Box::new(std::io::stdin()),
                 stdout: Box::new(std::io::stdout()),
@@ -3102,6 +3115,15 @@ impl Kernel {
     /// loaded for the same CPU ([`crate::loader::load_static_for_cpu`]).
     pub fn set_cpu_features(&mut self, cpu: crate::vcpu::CpuFeatures) {
         self.cpu_features = cpu;
+        self.guest_cpu = cpu;
+    }
+
+    /// Record the backend the guest runs on and the CPU it can find out it
+    /// has there ([`crate::vcpu::Backend::guest_cpu`]): what a snapshot
+    /// says it needs of the machine it's restored on.
+    pub fn set_guest_cpu(&mut self, backend: &'static str, cpu: crate::vcpu::CpuFeatures) {
+        self.backend_name = backend;
+        self.guest_cpu = cpu;
     }
 
     /// Set the number of virtual CPUs (host worker threads that run guest
@@ -3242,9 +3264,20 @@ impl Kernel {
 
     /// Cooperative single-CPU round-robin scheduler.
     fn schedule_serial(&self) -> Result<i32, VcpuError> {
+        self.snap.set_running(true);
+        let r = self.schedule_serial_loop();
+        self.snap.set_running(false);
+        r
+    }
+
+    fn schedule_serial_loop(&self) -> Result<i32, VcpuError> {
         loop {
             if let Some(code) = self.shared.lock().unwrap().pid1_code() {
                 return Ok(code);
+            }
+            // Every task is home between sweeps: a snapshot can be taken.
+            if self.snap.pending() && self.serve_snapshot_request() {
+                return Err(VcpuError::Stopped);
             }
             if self.serial_sweep()? {
                 continue;
@@ -3546,9 +3579,19 @@ impl Kernel {
     }
 
     fn pump_inner(&self) -> Result<Pumped, VcpuError> {
+        self.snap.set_running(true);
+        let r = self.pump_loop();
+        self.snap.set_running(false);
+        r
+    }
+
+    fn pump_loop(&self) -> Result<Pumped, VcpuError> {
         loop {
             if let Some(code) = self.shared.lock().unwrap().pid1_code() {
                 return Ok(Pumped::Exited(code));
+            }
+            if self.snap.pending() && self.serve_snapshot_request() {
+                return Err(VcpuError::Stopped);
             }
             if crate::vcpu::yield_due() {
                 let sh = self.shared.lock().unwrap();
@@ -4357,6 +4400,13 @@ impl Kernel {
     /// slices. In-place servicing makes that automatic within a slice.
     #[allow(clippy::too_many_lines)] // the worker pool + scheduler loop reads best as one unit
     fn schedule_smp(&self) -> Result<i32, VcpuError> {
+        self.snap.set_running(true);
+        let r = self.schedule_smp_pool();
+        self.snap.set_running(false);
+        r
+    }
+
+    fn schedule_smp_pool(&self) -> Result<i32, VcpuError> {
         // Work handed to a worker: run a slice for the task in this slot (by
         // its serial) with this vcpu on this address space. `Stop` drains the
         // pool at shutdown.
@@ -4482,6 +4532,24 @@ impl Kernel {
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 loop {
                     self.run_services();
+                    // A snapshot is wanted: dispatch nothing more, call the
+                    // runs that are out home, and take it once all are.
+                    let quiescing = self.snap.pending();
+                    if quiescing {
+                        for d in dispatched.values() {
+                            d.kick.kick();
+                        }
+                        if inflight == 0 {
+                            if self.serve_snapshot_request() {
+                                break Err(VcpuError::Stopped);
+                            }
+                            // Every task is home, maybe rewound: run them again.
+                            blocked_at.clear();
+                            epoch += 1;
+                            stalled = false;
+                            continue;
+                        }
+                    }
                     // Fill idle workers with runnable tasks (kernel lock held only
                     // for the dispatch decision, not while awaiting results).
                     let dispatch = {
@@ -4492,7 +4560,7 @@ impl Kernel {
                         }
                         self.rebalance_cpu_weights(&mut sh);
                         let mut batch = Vec::new();
-                        while inflight + batch.len() < nworkers {
+                        while !quiescing && inflight + batch.len() < nworkers {
                             let idle = |i: usize, p: &ProcInfo| {
                                 !busy[p.home_cpu(i, nworkers)] && !dispatched.contains_key(&i)
                             };
@@ -8213,6 +8281,11 @@ impl Kernel {
         code: i32,
         mem: &mut GuestMemory,
     ) -> i64 {
+        // A snapshot wanted at PID 1's exit is taken first (the call waits).
+        if self.exit_snapshot_wanted(cx.cur.pid, code & 0xff) {
+            cx.block = true;
+            return 0;
+        }
         self.exit_task(sh, cx, ExitCause::Exited(code & 0xff), mem)
     }
 
@@ -8469,6 +8542,10 @@ impl Kernel {
         code: i32,
         mem: &mut GuestMemory,
     ) -> i64 {
+        if self.exit_snapshot_wanted(cx.cur.pid, code & 0xff) {
+            cx.block = true;
+            return 0;
+        }
         self.exit_group_with(sh, cx, ExitCause::Exited(code & 0xff), mem)
     }
 

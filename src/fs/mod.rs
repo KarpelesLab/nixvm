@@ -419,6 +419,34 @@ pub trait MountFs: std::fmt::Debug + Send {
     fn as_cgroupfs_mut(&mut self) -> Option<&mut CgroupFs> {
         None
     }
+
+    /// How a snapshot records this filesystem (docs/snapshot.md); `None`, the
+    /// default, when it can't yet — the snapshot is then refused, naming it.
+    fn snapshot_ref(&self) -> Option<SnapRef<'_>> {
+        None
+    }
+}
+
+/// How a snapshot records a mounted filesystem ([`MountFs::snapshot_ref`]).
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SnapRef<'a> {
+    /// An in-memory filesystem: its whole contents go in the snapshot.
+    Tmpfs(&'a TmpFs),
+    /// One made afresh on restore, holding nothing of the guest's own: its
+    /// type name (`proc`, `sysfs`, `devtmpfs`, `cgroup2`).
+    Synthetic(&'static str),
+    /// A host directory, restored by path.
+    Host {
+        root: std::path::PathBuf,
+        read_only: bool,
+    },
+    /// A copy-on-write overlay of an in-memory upper (in the snapshot) over
+    /// a read-only host directory (by path).
+    Overlay {
+        lower: std::path::PathBuf,
+        upper: &'a TmpFs,
+    },
 }
 
 fn erofs() -> io::Error {

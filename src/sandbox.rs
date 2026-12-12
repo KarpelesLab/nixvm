@@ -198,6 +198,9 @@ pub struct Config {
     /// leaves it to `NIXVM_GPU`.
     #[cfg(feature = "gpu")]
     pub gpu: Option<crate::gpu::GpuDevice>,
+    /// Where to write a snapshot of the machine as PID 1 exits, if anywhere
+    /// ([`SandboxBuilder::snapshot_on_exit`]).
+    pub snapshot_on_exit: Option<PathBuf>,
     /// Stdio and the notice sink (see [`SandboxBuilder::stdout`] and co).
     pub(crate) io: Io,
 }
@@ -262,6 +265,7 @@ impl Default for SandboxBuilder {
                 display: None,
                 #[cfg(feature = "gpu")]
                 gpu: None,
+                snapshot_on_exit: None,
                 io: Io::default(),
             },
         }
@@ -504,6 +508,18 @@ impl SandboxBuilder {
     #[must_use]
     pub fn root_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.config.root = RootSource::Dir(dir.into());
+        self
+    }
+
+    /// Write a snapshot of the machine to `path` as PID 1 exits, before
+    /// anything of it is torn down (docs/snapshot.md): every process, its
+    /// memory and descriptors, the in-memory filesystems — what a failed run
+    /// leaves to be inspected (`nixvm snapshot info`) or restored. If the
+    /// machine holds state snapshots don't cover yet, the run still goes on
+    /// and [`RunOutcome::snapshot`] says why there is none.
+    #[must_use]
+    pub fn snapshot_on_exit(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config.snapshot_on_exit = Some(path.into());
         self
     }
 
@@ -825,6 +841,15 @@ impl Sandbox {
 
         let mut kernel = Kernel::new(arch, mounts);
         kernel.set_cpu_features(cpu);
+        kernel.set_guest_cpu(backend.name(), backend.guest_cpu());
+        if let Some(path) = &self.config.snapshot_on_exit {
+            let file = std::fs::File::create(path)
+                .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+            kernel.snapshot_at_exit(
+                Box::new(std::io::BufWriter::new(file)),
+                crate::kernel::SnapshotOptions::default(),
+            );
+        }
         kernel.set_limits(self.config.limits);
         if let Some(policy) = &self.config.syscall_policy {
             kernel.set_syscall_policy(policy);
@@ -849,7 +874,17 @@ impl Sandbox {
         let phase = Phase::start("guest run");
         let exit_code = kernel.run(vcpu, mem)?;
         phase.end();
-        let out = self.outcome(&kernel, exit_code, &notices, backend.name());
+        let mut out = self.outcome(&kernel, exit_code, &notices, backend.name());
+        if self.config.snapshot_on_exit.is_some() {
+            out.snapshot = Some(match kernel.snapshot_at_exit_result() {
+                Some(Ok(())) => Ok(()),
+                Some(Err(e)) => Err(e.to_string()),
+                None => Err("PID 1 didn't exit by a system call".into()),
+            });
+            if terminal && let Some(Err(e)) = &out.snapshot {
+                eprintln!("nixvm: no snapshot at exit: {e}");
+            }
+        }
         // On KVM, the host kernel's VM teardown (an RCU barrier) — unless the
         // nixvm command hands it to a throwaway process
         // (`vcpu::kvm::set_detached_teardown`): then a fork and an unmap.
@@ -946,6 +981,7 @@ impl Sandbox {
             unsupported,
             notices,
             backend,
+            snapshot: None,
         }
     }
 

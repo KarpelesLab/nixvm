@@ -416,6 +416,12 @@ impl MountFs for DevFs {
         "devtmpfs"
     }
 
+    /// Made afresh, unless `/dev/shm` holds something or devices were added.
+    fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
+        (self.shm.is_pristine() && self.extra.is_empty())
+            .then_some(super::SnapRef::Synthetic("devtmpfs"))
+    }
+
     fn attach_pages(&mut self, store: &std::sync::Arc<dyn super::PageStore>) {
         self.shm.attach_pages(store);
     }

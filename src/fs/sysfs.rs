@@ -406,6 +406,10 @@ impl MountFs for SysFs {
         "sysfs"
     }
 
+    fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
+        Some(super::SnapRef::Synthetic("sysfs"))
+    }
+
     fn attach_disks(&mut self, disks: &super::blockdev::SharedDisks) {
         self.disks = Some(disks.clone());
     }

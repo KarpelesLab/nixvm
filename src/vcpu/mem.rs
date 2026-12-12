@@ -296,6 +296,17 @@ pub struct GuestMemory {
     sigpage: u64,
 }
 
+/// A run of mapped pages, as a snapshot records an address space
+/// ([`GuestMemory::snapshot_runs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotRun {
+    pub start: u64,
+    pub end: u64,
+    pub prot: Prot,
+    /// Loaded from a file (an ELF segment): `MADV_DONTNEED` keeps it.
+    pub file_backed: bool,
+}
+
 /// What [`GuestMemory::file_fault`] made of a fault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileFault {
@@ -1796,6 +1807,105 @@ impl GuestMemory {
             p = q;
         }
         out
+    }
+
+    /// The address space as a snapshot records it (docs/snapshot.md): runs
+    /// of mapped pages with one protection and file-backed marker, in address
+    /// order — or what it holds that snapshots don't cover yet.
+    pub fn snapshot_runs(&self) -> Result<Vec<SnapshotRun>, String> {
+        const CHUNK: usize = PageVec::<bool>::CHUNK;
+        if !self.files.is_empty() {
+            return Err("a file mapping (mmap of a file, memfd or shared memory)".into());
+        }
+        if self.locks.pages() != 0 || self.locks_future() {
+            return Err("locked memory (mlock)".into());
+        }
+        if !self.fork_policy.is_empty() {
+            return Err("MADV_DONTFORK/MADV_WIPEONFORK pages".into());
+        }
+        if !self.ldt.is_empty() {
+            return Err("a local descriptor table (modify_ldt)".into());
+        }
+        if self.ia32 || self.arm32 || self.vdso32 != 0 || self.sigpage != 0 {
+            return Err("a 32-bit program".into());
+        }
+        let n = self.mapped.len();
+        let mut out: Vec<SnapshotRun> = Vec::new();
+        let mut p = 0;
+        while p < n {
+            if p.is_multiple_of(CHUNK) && self.mapped.uniform_chunk(p / CHUNK) == Some(false) {
+                p += CHUNK;
+                continue;
+            }
+            if !self.mapped[p] {
+                p += 1;
+                continue;
+            }
+            if self.shared_anon[p] {
+                return Err("shared anonymous memory (MAP_SHARED|MAP_ANONYMOUS)".into());
+            }
+            let (prot, fb) = (self.prot[p], self.file_backed[p]);
+            let mut q = p + 1;
+            while q < n {
+                if q.is_multiple_of(CHUNK) && q + CHUNK <= n {
+                    let c = q / CHUNK;
+                    if self.mapped.uniform_chunk(c) == Some(true)
+                        && self.prot.uniform_chunk(c) == Some(prot)
+                        && self.shared_anon.uniform_chunk(c) == Some(false)
+                        && self.file_backed.uniform_chunk(c) == Some(fb)
+                    {
+                        q += CHUNK;
+                        continue;
+                    }
+                }
+                if !self.mapped[q]
+                    || self.prot[q] != prot
+                    || self.file_backed[q] != fb
+                    || self.shared_anon[q]
+                {
+                    break;
+                }
+                q += 1;
+            }
+            out.push(SnapshotRun {
+                start: self.page_base(p),
+                end: self.page_base(q),
+                prot,
+                file_backed: fb,
+            });
+            p = q;
+        }
+        Ok(out)
+    }
+
+    /// The contents of the page at `va` (page-aligned) if it has a frame —
+    /// whatever its protection, without touching it. A mapped page with no
+    /// frame yet reads as zeros, so a snapshot leaves it out.
+    #[must_use]
+    pub fn resident_page(&self, va: u64) -> Option<Box<[u8; PS]>> {
+        self.page_index(va)?;
+        let t = self.space.translate(va, &self.phys)?;
+        let mut page = Box::new([0u8; PS]);
+        self.phys.read(t.paddr - t.paddr % PAGE_SIZE, &mut page[..]);
+        Some(page)
+    }
+
+    /// Recreate a snapshot's run: map it with its protection (the pages are
+    /// zero until [`Self::restore_page`] fills them) and its file-backed
+    /// marker.
+    pub fn restore_run(&mut self, run: &SnapshotRun) -> Result<(), MemError> {
+        let len = run.end.saturating_sub(run.start);
+        self.map(run.start, len, run.prot)?;
+        if run.file_backed {
+            self.mark_file_backed(run.start, len);
+        }
+        Ok(())
+    }
+
+    /// Fill mapped page `va` with a snapshot's contents, whatever its
+    /// protection.
+    pub fn restore_page(&mut self, va: u64, bytes: &[u8]) -> Result<(), MemError> {
+        self.write_init(va, bytes)
     }
 
     /// Ensure the page at `va` has a backing frame installed (demand paging): a

@@ -103,6 +103,7 @@ fn main() {
     }
 
     let mut kernel = Kernel::new(Arch::X86_64, mounts);
+    kernel.set_guest_cpu(backend.name(), backend.guest_cpu());
     kernel.set_notice_sink(nixvm::kernel::notice::stderr_sink());
     // `/proc/self/exe`: the program as the guest sees it, when it's in the
     // guest's root (as the conformance programs are).

@@ -154,6 +154,10 @@ pub enum VcpuError {
     /// The hypervisor rejected an operation.
     Backend(String),
     Mem(MemError),
+    /// Not a failure: the run was stopped, before PID 1 exited, by a
+    /// snapshot request that asked for it (the machine goes on in the
+    /// snapshot; see [`crate::kernel::SnapshotHandle::request`]).
+    Stopped,
 }
 
 impl core::fmt::Display for VcpuError {
@@ -168,6 +172,7 @@ impl core::fmt::Display for VcpuError {
             }
             Self::Backend(m) => write!(f, "vcpu backend error: {m}"),
             Self::Mem(e) => write!(f, "guest memory error: {e:?}"),
+            Self::Stopped => write!(f, "the run was stopped for a snapshot"),
         }
     }
 }
@@ -543,6 +548,37 @@ pub trait Vcpu: Send {
     /// program wrote code to (ARM's `cacheflush`, `__ARM_NR_cacheflush`).
     /// A no-op for backends that keep it coherent on their own.
     fn flush_icache(&mut self, _start: u64, _end: u64) {}
+
+    /// Bring the vcpu, between two of the kernel's slices, to the state a
+    /// snapshot records (docs/snapshot.md): user mode, between two
+    /// instructions, with nothing half-done inside the backend — so that its
+    /// registers, read through the accessors above, say everything, and any
+    /// backend given them carries on the same.
+    ///
+    /// A system call the kernel trapped but didn't answer (one that blocked)
+    /// is rewound: the pc back on the `syscall` instruction, the number back
+    /// in `rax`, as Linux restarts a call (`-ERESTARTSYS`). Running the vcpu
+    /// again then issues the call again, which is what it does anyway after
+    /// a block. One that was answered but not yet returned from (a hardware
+    /// backend's pending `sysretq`) is completed.
+    ///
+    /// The vcpu keeps working afterwards: a machine snapshotted while running
+    /// carries on from here.
+    fn quiesce(&mut self) -> Quiesced {
+        Quiesced::Unsupported("this vcpu backend can't be snapshotted yet")
+    }
+}
+
+/// What [`Vcpu::quiesce`] made of a vcpu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quiesced {
+    /// At a clean user-mode boundary: its registers are its whole state.
+    Ready,
+    /// Not right now (a hardware backend stopped inside one of its
+    /// trampolines): run it a little more and ask again.
+    Busy,
+    /// Never: what it is.
+    Unsupported(&'static str),
 }
 
 /// Constructs [`Vcpu`]s that share one guest address space.
@@ -563,6 +599,17 @@ pub trait Backend {
     /// `SIGILL`. Unused for an x86-64 guest.
     fn cpu_features(&self) -> CpuFeatures {
         CpuFeatures::INTERP
+    }
+
+    /// The CPU a guest on this backend can find out it runs on by asking the
+    /// CPU itself (x86 `CPUID`, aarch64 ID registers) — what a snapshot
+    /// records, since the guest may have picked code paths from any of it,
+    /// and a restore onto a CPU lacking some of it is refused unless forced
+    /// (docs/snapshot.md). [`Backend::cpu_features`] unless the backend
+    /// answers `CPUID` with more than it advertises otherwise (KVM passes the
+    /// host's through).
+    fn guest_cpu(&self) -> CpuFeatures {
+        self.cpu_features()
     }
 }
 

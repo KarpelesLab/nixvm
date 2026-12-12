@@ -2014,6 +2014,53 @@ impl Vcpu for KvmVcpu {
         matches!(ret, Ok(0)) && events[0] == 0 && events[3] == 0
     }
 
+    /// Back in user mode at an instruction boundary, wherever the trampolines
+    /// left it: a blocked `syscall` (parked on the trampoline, its return
+    /// never written) is rewound onto the `syscall` instruction, with the user
+    /// flags `syscall` saved in `r11` and `rax` still the number; an answered
+    /// one whose `sysretq` hasn't run yet is completed. Interrupted inside an
+    /// exception trampoline, or with an event KVM is part-way through
+    /// injecting, it's [`Busy`](crate::vcpu::Quiesced::Busy).
+    fn quiesce(&mut self) -> crate::vcpu::Quiesced {
+        use crate::vcpu::Quiesced;
+        if self.syscall32 || self.fast32 {
+            return Quiesced::Unsupported("32-bit (compatibility-mode) code");
+        }
+        let at_sysret = self.regs.rip == LSTAR_VA + 1;
+        let cpl0 = self.sregs.cs.selector & 3 != 3;
+        if self.in_syscall || (cpl0 && self.regs.rip == LSTAR_VA) {
+            // Trapped (or about to trap: interrupted on the `hlt` itself)
+            // with no result: back onto the 2-byte `syscall`, to issue it
+            // again. `rcx`/`r11` are what `syscall` wrote; it writes them
+            // again.
+            if !cpl0 || !(at_sysret || self.regs.rip == LSTAR_VA) {
+                return Quiesced::Busy;
+            }
+            self.regs.rip = self.regs.rcx.wrapping_sub(2);
+            self.regs.rflags = (self.regs.r11 & 0x00dd_5dd5) | RFLAGS_USER;
+            self.regs_dirty = true;
+            self.sregs.cs = user_cs();
+            self.sregs.ss = user_ss();
+            self.sregs_dirty = true;
+            self.in_syscall = false;
+            return Quiesced::Ready;
+        }
+        if cpl0 {
+            if !at_sysret {
+                return Quiesced::Busy;
+            }
+            // Answered: do the pending `sysretq`.
+            self.settle_syscall_return();
+        }
+        if self.sregs.cs.selector != SEL_UCODE {
+            return Quiesced::Unsupported("32-bit (compatibility-mode) code");
+        }
+        if !self.async_signal_boundary() {
+            return Quiesced::Busy;
+        }
+        Quiesced::Ready
+    }
+
     /// [`preempt::Kick`]: a signal at the thread in `KVM_RUN` with this
     /// vcpu, or `immediate_exit` on its next entry.
     fn kicker(&self) -> Option<crate::vcpu::Kick> {

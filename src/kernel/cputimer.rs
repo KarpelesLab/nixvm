@@ -178,6 +178,12 @@ pub(super) struct Due {
 }
 
 impl CpuTimers {
+    /// Whether no timer is armed or held (what a snapshot covers yet).
+    pub(super) fn is_idle(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.entries.is_empty() && inner.itimers.iter().all(|t| t.expires == 0)
+    }
+
     /// Forget timers whose holder deleted them or is gone (the link is
     /// all that is left of them), and publish the earliest expiries. Called
     /// with the lock held, so a store can't overtake a later one.

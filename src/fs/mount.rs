@@ -176,6 +176,54 @@ impl MountTable {
         Self::default()
     }
 
+    /// The mounts as a snapshot records them (docs/snapshot.md): each mount
+    /// point, in mount order, with its filesystem — or what the table holds
+    /// that snapshots don't cover yet (namespaces, binds, guest mounts,
+    /// mount flags, a `chroot`, files in the shared-memory filesystem).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn snapshot_mounts(
+        &self,
+    ) -> Result<Vec<(String, Arc<Mutex<Box<dyn MountFs>>>)>, String> {
+        if !self.parked.is_empty() || self.current != 0 {
+            return Err("mount namespaces".into());
+        }
+        if !self.root.is_empty() || self.pivots != 0 || self.detached != 0 {
+            return Err("a chroot, pivot_root or detached mount".into());
+        }
+        if let Some(g) = &self.global {
+            let fs = g.lock();
+            if !matches!(fs.snapshot_ref(), Some(super::SnapRef::Tmpfs(t)) if t.is_pristine()) {
+                return Err("memfd or POSIX shared-memory files".into());
+            }
+        }
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        for m in &self.mounts {
+            if m.guest || !m.subdir.is_empty() {
+                return Err(format!(
+                    "a mount made by the guest or a bind mount ({})",
+                    m.point
+                ));
+            }
+            if m.read_only
+                || m.locked
+                || m.pivot_side != 0
+                || m.peer != 0
+                || m.master != 0
+                || m.unbindable
+            {
+                return Err(format!("mount flags or propagation on {}", m.point));
+            }
+            let key = fs_key(m);
+            if seen.contains(&key) {
+                return Err(format!("a filesystem mounted twice ({})", m.point));
+            }
+            seen.push(key);
+            out.push((m.point.clone(), Arc::clone(&m.fs)));
+        }
+        Ok(out)
+    }
+
     /// Answer calls from here on for a task in mount namespace `ns` whose root
     /// directory is `root`. Cheap when nothing changes, as it almost never does.
     pub fn enter(&mut self, ns: u32, root: &str) {

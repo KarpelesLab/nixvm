@@ -81,6 +81,11 @@ pub(super) struct FileLocks {
 }
 
 impl FileLocks {
+    /// Whether no lock or seal is held (what a snapshot covers yet).
+    pub(super) fn is_clear(&self) -> bool {
+        self.is_empty() && self.seals.is_empty()
+    }
+
     fn is_empty(&self) -> bool {
         self.records.is_empty() && self.flocks.is_empty()
     }

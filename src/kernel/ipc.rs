@@ -212,6 +212,11 @@ impl Shared {
 }
 
 impl Ipc {
+    /// Whether no System V IPC object exists (what a snapshot covers yet).
+    pub(super) fn is_empty(&self) -> bool {
+        self.msq.is_empty() && self.sem.is_empty() && self.shm.is_empty() && self.semadj.is_empty()
+    }
+
     fn alloc_id(&mut self) -> (i32, u16) {
         let n = self.next;
         self.next = self.next.wrapping_add(1);

@@ -230,6 +230,10 @@ record! {
         1 => timeout_left_ns: Option<u64>,
         /// Bytes of a blocked pipe write already delivered.
         2 => io_progress: u64,
+        /// A `FUTEX_WAIT` it's parked in: the word's address (in its own
+        /// address space) and the wait's bitset. A requeued waiter's word is
+        /// the one it was requeued to.
+        3 => futex: Option<(u64, u32)>,
     }
 }
 
@@ -268,6 +272,8 @@ record! {
     /// A set of resource limits: `(soft, hard)` by `RLIMIT_*` number.
     pub struct RLimitsImage {
         1 => limits: Vec<(u64, u64)>,
+        /// The thread group's CPU time, ns.
+        2 => cpu_ns: u64,
     }
 }
 
@@ -329,6 +335,7 @@ record! {
         1 => cursor: u64,
         2 => floor: u64,
         3 => free: Vec<(u64, u64)>,
+        4 => top: u64,
     }
 }
 
@@ -384,6 +391,9 @@ record! {
         3 => write_nonblock: bool,
         4 => capacity: u64,
         5 => writes: u64,
+        /// Open read and write ends (descriptors).
+        6 => readers: u64,
+        7 => writers: u64,
     }
 }
 
@@ -419,9 +429,14 @@ record! {
         2 => kind: String,
         3 => nodes: Vec<FsNode>,
         4 => next_inode: u64,
-        /// `bind`: the host directory, and whether it was read-only.
+        /// `bind`: the host directory, and whether it was read-only;
+        /// `overlay`: its lower layer's (its upper is `nodes`).
         5 => host_path: String,
         6 => read_only: bool,
+        /// The host directory's identity when taken (device, inode): a
+        /// restore onto another directory at that path is refused unless
+        /// forced.
+        7 => host_id: Vec<u64>,
     }
 }
 

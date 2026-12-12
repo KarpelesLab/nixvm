@@ -192,6 +192,13 @@ impl Vm {
             )
         };
         check(raw, "KVM_GET_SUPPORTED_CPUID")?;
+        // `NIXVM_CPU=baseline`: a CPU model every backend has (nixvm's
+        // interpreter's feature words), so that a snapshot of the guest
+        // restores anywhere — the guest only ever picks code paths from what
+        // it's told is there.
+        if crate::env::var("NIXVM_CPU").as_deref() == Some("baseline") {
+            mask_cpuid(&mut cpuid, &crate::vcpu::features::X86Cpuid::INTERP);
+        }
 
         Ok(Self {
             _sys_fd: sys_fd,
@@ -392,5 +399,44 @@ impl Vm {
 
     pub fn cpuid(&self) -> &sys::kvm_cpuid2 {
         &self.cpuid
+    }
+
+    /// The feature words of [`Self::cpuid`], as nixvm names them.
+    pub fn guest_cpuid(&self) -> crate::vcpu::features::X86Cpuid {
+        let mut x = crate::vcpu::features::X86Cpuid::INTERP;
+        let c = &self.cpuid;
+        for e in &c.entries[..(c.nent as usize).min(c.entries.len())] {
+            match (e.function, e.index) {
+                (1, _) => (x.leaf1_ecx, x.leaf1_edx) = (e.ecx, e.edx),
+                (7, 0) => (x.leaf7_ebx, x.leaf7_ecx) = (e.ebx, e.ecx),
+                (0x8000_0001, _) => (x.ext1_ecx, x.ext1_edx) = (e.ecx, e.edx),
+                _ => {}
+            }
+        }
+        x
+    }
+}
+
+/// Narrow `cpuid`'s feature words to `to`'s (leaf 7's `EDX`, which `to`
+/// doesn't name, to nothing).
+fn mask_cpuid(cpuid: &mut sys::kvm_cpuid2, to: &crate::vcpu::features::X86Cpuid) {
+    let n = (cpuid.nent as usize).min(cpuid.entries.len());
+    for e in &mut cpuid.entries[..n] {
+        match (e.function, e.index) {
+            (1, _) => {
+                e.ecx &= to.leaf1_ecx;
+                e.edx &= to.leaf1_edx;
+            }
+            (7, 0) => {
+                e.ebx &= to.leaf7_ebx;
+                e.ecx &= to.leaf7_ecx;
+                e.edx = 0;
+            }
+            (0x8000_0001, _) => {
+                e.ecx &= to.ext1_ecx;
+                e.edx &= to.ext1_edx;
+            }
+            _ => {}
+        }
     }
 }

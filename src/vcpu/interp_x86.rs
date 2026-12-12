@@ -4417,6 +4417,16 @@ impl Vcpu for X86Interp {
         Ok(Box::new(child))
     }
 
+    /// A trapped syscall leaves `rip` on the `syscall` (the result moves it
+    /// past), so a blocked one is already rewound; the interpreter only ever
+    /// stops between instructions.
+    fn quiesce(&mut self) -> super::Quiesced {
+        if self.syscall32 || self.mode32 {
+            return super::Quiesced::Unsupported("32-bit (compatibility-mode) code");
+        }
+        super::Quiesced::Ready
+    }
+
     fn reset(&mut self, entry: u64, sp: u64) {
         self.gpr = [0; 16];
         self.xmm = [0; 16];

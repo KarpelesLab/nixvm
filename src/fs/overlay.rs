@@ -502,6 +502,22 @@ impl MountFs for Overlay {
         "overlay"
     }
 
+    /// Its upper layer whole and its lower by reference, when they're a
+    /// tmpfs and a read-only host directory (its whiteouts live in the upper,
+    /// and what it caches of them is made again).
+    fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
+        match (self.lower.snapshot_ref()?, self.upper.snapshot_ref()?) {
+            (
+                super::SnapRef::Host {
+                    root,
+                    read_only: true,
+                },
+                super::SnapRef::Tmpfs(upper),
+            ) if self._lock.is_none() => Some(super::SnapRef::Overlay { lower: root, upper }),
+            _ => None,
+        }
+    }
+
     fn attach_quota(&mut self, quota: &std::sync::Arc<crate::limits::Quota>) {
         self.upper.attach_quota(quota);
     }
