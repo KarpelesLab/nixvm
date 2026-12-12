@@ -190,12 +190,8 @@ impl MountTable {
         if !self.root.is_empty() || self.pivots != 0 || self.detached != 0 {
             return Err("a chroot, pivot_root or detached mount".into());
         }
-        if let Some(g) = &self.global {
-            let fs = g.lock();
-            if !matches!(fs.snapshot_ref(), Some(super::SnapRef::Tmpfs(t)) if t.is_pristine()) {
-                return Err("memfd or POSIX shared-memory files".into());
-            }
-        }
+        // The global filesystem (memfds) is saved with guest memory
+        // (`Self::global_fs`).
         let mut seen = Vec::new();
         let mut out = Vec::new();
         for m in &self.mounts {
@@ -582,6 +578,11 @@ impl MountTable {
             mount.lock().attach_pages(store);
         }
         self.pages = Some(Arc::clone(store));
+    }
+
+    /// The filesystem at [`GLOBAL_DIR`] (where memfds live), if any.
+    pub(crate) fn global_fs(&self) -> Option<Arc<Mutex<Box<dyn MountFs>>>> {
+        self.global.as_ref().map(|m| Arc::clone(&m.fs))
     }
 
     /// Mount `fs` at [`GLOBAL_DIR`], in every namespace at once.

@@ -237,7 +237,11 @@ Chunk kinds (`snapshot::container::kind`), each payload one CBOR record:
 | 2 `MACHINE` | `MachineImage` | tasks, address-space layouts, descriptor tables, open file descriptions, pipes, mounts, … |
 | 4 `FS_TREE` | `FsTree` | one filesystem: its kind, and an in-memory one's nodes (may span chunks) |
 | 5 `FILE_DATA` | `FileData` | ≤ 64 pages of one file, after its tree |
-| 3 `PAGES` | `PageRun` | ≤ 64 consecutive non-zero resident pages of one address space |
+| 32 `MEMORY` | `MemoryImage` | file mappings, shared memory objects, the shared-memory filesystems (memfds, `/dev/shm`), memory policies; only when there are any |
+| 33 `OBJ_PAGES` | `ObjPages` | ≤ 64 pages of a shared-memory object (or a mapped file's pages newer than the file), after `MEMORY` |
+| 35 `FILES` | `FilesImage` | fcntl attributes, unlinked-but-open files, locks, memfd seals; only when there are any |
+| 3 `PAGES` | `PageRun` | ≤ 64 consecutive private pages of one address space, each content once, zero pages never |
+| 34 `PAGE_REFS` | `PageRefs` | pages whose contents are those of a page written before (a fork's copy-on-write sharing, identical pages): restored sharing its frame copy-on-write |
 | `0x7fffffff` `END` | `End` | last; the chunk count. A stream without it was truncated |
 
 **Records** (`snapshot::rec`, declared with the `record!` macro) are CBOR maps
@@ -388,11 +392,16 @@ area in § 9.
 |---|---|---|
 | private anonymous mappings, ELF segments | runs (start, end, prot, file-backed marker) + non-zero resident pages | done |
 | heap (brk window), mmap arena allocator | plain | done |
-| copy-on-write sharing between processes | pages saved per space (sharing lost, same contents) | done (dedupe by content: todo, saves space) |
-| `MAP_SHARED|MAP_ANONYMOUS` across fork | shared page sets by identity | refused (todo) |
-| file mappings (`mmap` of a file, private or shared), page cache dirtiness | by reference to the file + the dirty pages | refused (todo) |
-| memfd, POSIX shm (`/dev/shm`), SysV shm | the shared-memory files' pages | refused (todo) |
-| mlock, `MADV_DONTFORK/WIPEONFORK`, `mseal`, membarrier registrations | plain | refused (todo) |
+| copy-on-write sharing between processes, identical pages | each content written once (`PAGES`), the rest `PAGE_REFS`, restored shared copy-on-write: a restore takes no more memory than the machine did | done |
+| zero pages | never written (read as zero restored) | done |
+| `MAP_SHARED|MAP_ANONYMOUS` across fork | its object (`MemObjImage` `anon`) once, every mapping of it by index | done |
+| file mappings (`mmap` of a file, private or shared), page cache dirtiness | by the file's path; a private mapping's written pages as its own; a dirty object's pages (`OBJ_PAGES`), newer than the file's; the write-back list | done |
+| memfd, POSIX shm (`/dev/shm`) | the shared-memory filesystems' nodes (`ShmFsImage`), each file's contents an object | done |
+| futex waits on shared memory | re-issued (the task's registers), keyed by the frame then | done; a waiter requeued there: refused |
+| SysV shm | — | refused (todo, with SysV IPC: `sh.ipc`) |
+| mlock/`mlockall(MCL_FUTURE)`, `MADV_DONTFORK/WIPEONFORK`, `mseal`, membarrier registrations, `PROT_NONE` guard pages | `SpaceMemImage`; protections in the runs | done |
+| device memory mappings (GPU, NVIDIA) | — | refused (area: devices) |
+| guest RAM needed | `Manifest::resident_bytes` (the pages written, each once): a restore into less is refused up front, naming the size | done |
 | AArch32 tasks' `[vectors]` (kuser helpers) and `[sigpage]` | pages of the space as they were; `SpaceImage.arm32` / `sigpage` | done |
 | LDT, i386 tasks, vDSO32 | | refused (area: x86-compat) |
 | address-space size/layout (NVIDIA's larger one) | layout recorded | refused unless default |
@@ -405,10 +414,11 @@ area in § 9.
 | stdio (`stdin/stdout/stderr`) | re-attached to the restorer's stdio | done |
 | open file descriptions: path, offset, append, access mode (shared by identity across dup/fork) | `OfdImage`, re-pinned open | done |
 | directory streams (`getdents` position) | `FdImage` path + pos | done |
-| `O_NONBLOCK`/other status flags of files, fcntl owner/sig/lease/notify | | refused when set (todo) |
-| unlinked-but-open files (orphans) | hidden name + contents | refused (todo) |
-| record locks, OFD locks, `flock`, memfd seals | lock tables | refused (todo) |
-| inotify | watches by path | refused (todo) |
+| status flags | `O_APPEND` with the description; `O_NONBLOCK` with the pipe/socket/… it's on (a regular file's has no effect and isn't kept by nixvm) | done |
+| fcntl owner (`F_SETOWN[_EX]`), `F_SETSIG`, lease, `F_NOTIFY`, write hint | `FdMetaImage` | done |
+| unlinked-but-open files (orphans), `O_TMPFILE` | the hidden name (its contents are in its filesystem's tree, as any file's) | done |
+| record locks, OFD locks (by description), `flock`, memfd seals; a waiter (`F_SETLKW`, `flock`) | `FilesImage` lock tables; the waiter re-issues its call | done |
+| inotify | nixvm's is a stub (an eventfd that never fires) | refused as an eventfd (area: ipc) |
 
 ### Filesystems (area: filesystems)
 
@@ -500,7 +510,9 @@ restores as before: `max_cpus` = `ncpus`, RAM = its pool size).
 replace the online count and RAM; the maximum is what the snapshot had room
 for, or the new value if larger. The restored kernel's
 `Kernel::resources()` resizes it further while it runs. The snapshot's
-resident pages must fit the RAM asked for (todo: refuse clearly up front).
+resident pages must fit the RAM asked for: the manifest says how much they
+take (`resident_bytes`, key 17), and a restore with less is refused up front
+naming what it needs.
 
 ## 8. Failure reports (apkg-build)
 

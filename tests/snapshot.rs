@@ -37,6 +37,8 @@ fn built() -> Option<&'static Path> {
             "snap_refuse",
             "snap_net",
             "snap_egress",
+            "snap_mem",
+            "snap_files",
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])
@@ -217,13 +219,21 @@ fn wait_ready(out: &Out) {
 /// Run `elf` until it prints `ready`, then snapshot it and stop it: the
 /// snapshot and what it printed before.
 fn snapshot_at_ready(elf: &[u8], backend: Box<dyn Backend>, ncpus: usize) -> (Vec<u8>, String) {
+    snapshot_at_ready_with(elf, backend, Resources::new(ncpus, 256 << 20))
+}
+
+fn snapshot_at_ready_with(
+    elf: &[u8],
+    backend: Box<dyn Backend>,
+    res: Resources,
+) -> (Vec<u8>, String) {
     let Boot {
         mut kernel,
         vcpu,
         mem,
         out,
         _backend,
-    } = boot(elf, backend, ncpus);
+    } = boot_with(elf, backend, res);
     let handle = kernel.snapshot_handle();
     let snap = Out::default();
     std::thread::scope(|s| {
@@ -424,6 +434,174 @@ fn resources_survive_a_snapshot() {
             "{name}"
         );
         eprintln!("{name}: resources kept across the snapshot");
+    }
+}
+
+/// Check that `name`, run without a snapshot, does what its test relies on
+/// (so a round trip can't pass by both runs failing alike).
+fn expect_lines(name: &str, lines: &[&str]) {
+    let Some(elf) = program(name) else { return };
+    let (code, out) = run_plain(&elf, backend("interp").unwrap(), 1);
+    assert_eq!(code, 0, "{out}");
+    for l in lines {
+        assert!(out.contains(l), "{name}: no `{l}` in:\n{out}");
+    }
+}
+
+/// Shared anonymous memory across a fork (with a futex wait on it), a
+/// sealed memfd, a file mapped shared and private, `/dev/shm`, memory
+/// policies and pages with the same contents: each kept by a snapshot,
+/// serial and SMP.
+#[test]
+fn memory_restores_in_process_and_across_backends() {
+    expect_lines(
+        "snap_mem",
+        &[
+            "shared counter 4000, child 3",
+            "memfd: seals 0x6 byte Z size 12388 shrink -1/1 mapped ap",
+            "file: shared S private PS, in the file S f",
+            "devshm: in /dev/shm / in /dev/shm",
+            "wipe-on-fork: child saw 10",
+            "guard page: 0x5e",
+            "mseal 0: mprotect -1/1",
+            "membarrier 0",
+        ],
+    );
+    for from in backends() {
+        round_trip("snap_mem", from, 1, &backends());
+    }
+    round_trip("snap_mem", "kvm", 2, &["kvm", "interp"]);
+    round_trip("snap_mem", "interp", 2, &["interp"]);
+}
+
+/// Locks held with a waiter, an OFD lock, fcntl attributes and an unlinked
+/// open file: each kept by a snapshot, serial and SMP.
+#[test]
+fn files_restore_in_process_and_across_backends() {
+    expect_lines(
+        "snap_files",
+        &[
+            "owner 1234 sig 10",
+            "posix lock write by parent 1; ofd lock read pid -1; flock -1/",
+            "unlinked: unlinked data, name gone",
+            "waiter: setlkw 0 flock 0",
+            "waiter exited 4",
+        ],
+    );
+    for from in backends() {
+        round_trip("snap_files", from, 1, &backends());
+    }
+    round_trip("snap_files", "kvm", 2, &["kvm", "interp"]);
+    round_trip("snap_files", "interp", 2, &["interp"]);
+}
+
+/// `snap_big` with `zero_mb` MiB of zeros and `random_mb` MiB of random
+/// bytes, built now; `None` without gcc.
+fn snap_big(zero_mb: u32, random_mb: u32) -> Option<Vec<u8>> {
+    built()?;
+    let bin = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("snapshot_guests")
+        .join(format!("snap_big_{zero_mb}_{random_mb}"));
+    let ok = Command::new("gcc")
+        .args(["-static", "-O1", "-w"])
+        .arg(format!("-DZERO_MB={zero_mb}"))
+        .arg(format!("-DRANDOM_MB={random_mb}"))
+        .arg("-o")
+        .arg(&bin)
+        .arg("tests/guest/snap_big.c")
+        .status()
+        .ok()?;
+    assert!(ok.success());
+    Some(std::fs::read(&bin).unwrap())
+}
+
+/// A restore into less guest memory than the snapshot's pages need is
+/// refused up front, saying how much it needs; with enough it runs. Zero
+/// pages and pages with the same contents don't count.
+#[test]
+fn a_restore_into_too_little_memory_is_refused() {
+    let Some(elf) = snap_big(64, 48) else { return };
+    let Some(b) = backend("interp") else { return };
+    let (snap, _) = snapshot_at_ready_with(&elf, b, Resources::new(1, 256 << 20));
+    let info = nixvm::snapshot::info(&snap[..]).unwrap();
+    let need = info.manifest.resident_bytes;
+    // The random part, and of the zeros only one page in 64.
+    assert!(
+        (48 << 20..56 << 20).contains(&need),
+        "resident {need} bytes"
+    );
+    let err = Kernel::restore(
+        &snap[..],
+        RestoreOptions::default()
+            .backend(backend("interp").unwrap())
+            .mem_bytes(40 << 20),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, SnapshotError::Incompatible(m) if m.contains("needs at least")),
+        "{err}"
+    );
+    let (code, out) = restore_and_run_with(
+        &snap,
+        RestoreOptions::default()
+            .backend(backend("interp").unwrap())
+            .mem_bytes(80 << 20),
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(out.starts_with("sum "), "{out}");
+}
+
+/// How big and how fast snapshots are: a guest with 1 GiB of mostly-zero
+/// memory and 256 MiB of random bytes (`cargo test --release --test
+/// snapshot -- --ignored --nocapture measure`).
+#[test]
+#[ignore = "a measurement: takes 1.5 GiB of guest memory"]
+fn measure_snapshot_size_and_time() {
+    let Some(elf) = snap_big(1024, 256) else {
+        return;
+    };
+    for name in ["kvm", "interp"] {
+        let Some(b) = backend(name) else { continue };
+        let Boot {
+            mut kernel,
+            vcpu,
+            mem,
+            out,
+            _backend,
+        } = boot_with(&elf, b, Resources::new(1, 2 << 30));
+        let handle = kernel.snapshot_handle();
+        let snap = Out::default();
+        let mut took = Duration::ZERO;
+        std::thread::scope(|s| {
+            let run = s.spawn(|| kernel.run(vcpu, mem));
+            wait_ready(&out);
+            let t0 = Instant::now();
+            handle
+                .request(Box::new(snap.clone()), SnapshotOptions::default(), true)
+                .unwrap();
+            took = t0.elapsed();
+            let _ = run.join();
+        });
+        let bytes = snap.0.lock().unwrap().clone();
+        let info = nixvm::snapshot::info(&bytes[..]).unwrap();
+        let t0 = Instant::now();
+        let mut r = Kernel::restore(
+            &bytes[..],
+            RestoreOptions::default().backend(backend(name).unwrap()),
+        )
+        .unwrap();
+        let restored = t0.elapsed();
+        let o = Out::default();
+        r.kernel.set_stdout(Box::new(o.clone()));
+        assert_eq!(r.kernel.resume().unwrap(), 0);
+        eprintln!(
+            "{name}: snapshot {} KiB in {:.0} ms (resident {} MiB), restored in {:.0} ms; {}",
+            bytes.len() >> 10,
+            took.as_secs_f64() * 1e3,
+            info.manifest.resident_bytes >> 20,
+            restored.as_secs_f64() * 1e3,
+            o.text().trim()
+        );
     }
 }
 

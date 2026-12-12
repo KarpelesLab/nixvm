@@ -58,6 +58,9 @@ record! {
         /// The most its RAM could have grown to, in bytes; 0 (older
         /// snapshots): no more than it had.
         16 => max_memory: u64,
+        /// Guest RAM the restored machine needs at least: the pages the
+        /// snapshot holds, each once (0: not recorded).
+        17 => resident_bytes: u64,
     }
 }
 
@@ -705,5 +708,212 @@ record! {
         2 => addr: Bytes,
         3 => expires_in_ns: u64,
         4 => used_ago_ns: u64,
+    }
+}
+
+// ---- Area memory (docs/snapshot.md, § 6 Memory) ----------------------------
+
+/// The [`MemoryImage`]'s `compat`.
+pub const MEMORY_COMPAT: u32 = 1;
+
+record! {
+    /// What the address spaces map besides private anonymous memory — file
+    /// mappings, shared memory — the shared-memory filesystems (memfds,
+    /// `/dev/shm`), and the address spaces' memory policies. Chunk
+    /// [`super::kind::MEMORY`], written only when any of it is there; its
+    /// objects' pages follow in [`ObjPages`] chunks.
+    pub struct MemoryImage {
+        0 => compat: u32,
+        /// The objects mappings map, referred to by index.
+        1 => objs: Vec<MemObjImage>,
+        /// Per address space (by its index in `MachineImage::spaces`).
+        2 => spaces: Vec<SpaceMemImage>,
+        /// Shared-memory filesystems, whose files' contents are objects.
+        3 => shm_fs: Vec<ShmFsImage>,
+    }
+}
+
+record! {
+    /// One object pages are mapped from.
+    pub struct MemObjImage {
+        /// `anon`: shared anonymous memory (`MAP_SHARED|MAP_ANONYMOUS`), its
+        /// pages all there is; `shm`: a file of a shared-memory filesystem
+        /// (`fs`, `ino`), its pages its contents; `file`: the page cache of
+        /// the file at `path`.
+        1 => kind: String,
+        2 => path: String,
+        /// Its size in bytes.
+        3 => size: u64,
+        /// `shm`: the filesystem (index into `MemoryImage::shm_fs`) and the
+        /// file's inode there.
+        4 => fs: u32,
+        5 => ino: u64,
+        /// `file`: a mapping may have stored into the pages, so those held
+        /// follow (they are newer than the file's own).
+        6 => dirty: bool,
+    }
+}
+
+record! {
+    /// An address space's file mappings and memory policies.
+    pub struct SpaceMemImage {
+        /// Its index in `MachineImage::spaces`.
+        1 => space: u32,
+        2 => vmas: Vec<VmaImage>,
+        /// Writable shared mappings of files kept elsewhere, written back on
+        /// `munmap`/`msync`/exit.
+        3 => shared_maps: Vec<SharedMapImage>,
+        /// `MADV_DONTFORK` (1) / `MADV_WIPEONFORK` (2) pages: address, policy.
+        4 => fork_policy: Vec<(u64, u32)>,
+        /// `mlock`ed ranges `[start, end)`.
+        5 => locked: Vec<(u64, u64)>,
+        /// `mlockall(MCL_FUTURE)`.
+        6 => lock_future: bool,
+        /// `membarrier` registrations (`MEMBARRIER_CMD_REGISTER_*` bits).
+        7 => membarrier: u64,
+        /// `mseal`ed ranges `[start, end)`.
+        8 => sealed: Vec<(u64, u64)>,
+    }
+}
+
+record! {
+    /// One file mapping.
+    pub struct VmaImage {
+        1 => start: u64,
+        2 => pages: u64,
+        /// The object (index into `MemoryImage::objs`).
+        3 => obj: u32,
+        /// The object's page it starts at.
+        4 => pgoff: u64,
+        5 => shared: bool,
+        /// Could be made writable (`VM_MAYWRITE`).
+        6 => maywrite: bool,
+        /// What `/proc/<pid>/maps` calls it, with its device and inode.
+        7 => name: String,
+        8 => dev: u64,
+        9 => ino: u64,
+    }
+}
+
+record! {
+    /// A writable shared file mapping's write-back.
+    pub struct SharedMapImage {
+        1 => base: u64,
+        2 => len: u64,
+        3 => path: String,
+        4 => offset: u64,
+    }
+}
+
+record! {
+    /// A shared-memory filesystem: its nodes (as an [`FsTree`]'s), each
+    /// file's contents an object (a [`MemObjImage`] of kind `shm`).
+    pub struct ShmFsImage {
+        /// `global` (where memfds live) or `devshm` (`/dev/shm` of the
+        /// devtmpfs mounted at `point`).
+        1 => which: String,
+        2 => point: String,
+        3 => nodes: Vec<FsNode>,
+        4 => next_inode: u64,
+    }
+}
+
+record! {
+    /// Pages of an object, from byte `offset` (whole pages; a page not given
+    /// is a hole, or for a `file` object the file's own). Chunk
+    /// [`super::kind::OBJ_PAGES`].
+    pub struct ObjPages {
+        1 => obj: u32,
+        2 => offset: u64,
+        3 => data: Bytes,
+    }
+}
+
+record! {
+    /// Private pages whose contents are those of pages written before:
+    /// restored sharing them copy-on-write, as a fork leaves them. Chunk
+    /// [`super::kind::PAGE_REFS`].
+    pub struct PageRefs {
+        1 => refs: Vec<PageRefImage>,
+    }
+}
+
+record! {
+    /// `pages` pages at `addr` of address space `space` hold what those at
+    /// `src_addr` of `src_space` do.
+    pub struct PageRefImage {
+        1 => space: u32,
+        2 => addr: u64,
+        3 => src_space: u32,
+        4 => src_addr: u64,
+        5 => pages: u64,
+    }
+}
+
+// ---- Area files (docs/snapshot.md, § 6 Descriptors and files) --------------
+
+/// The [`FilesImage`]'s `compat`.
+pub const FILES_COMPAT: u32 = 1;
+
+record! {
+    /// Descriptor attributes, unlinked-but-open files, locks and seals.
+    /// Chunk [`super::kind::FILES`], written only when any is there.
+    pub struct FilesImage {
+        0 => compat: u32,
+        1 => fd_meta: Vec<FdMetaImage>,
+        /// The hidden names of open files that were unlinked (their contents
+        /// are in their filesystems' trees).
+        2 => orphans: Vec<String>,
+        /// The counter hidden names and shared-memory inodes are made from.
+        3 => orphan_seq: u64,
+        4 => records: Vec<RecLockImage>,
+        5 => flocks: Vec<FlockImage>,
+        /// memfd seals by the memfd's path.
+        6 => seals: Vec<(String, u32)>,
+    }
+}
+
+record! {
+    /// A descriptor's `fcntl` attributes.
+    pub struct FdMetaImage {
+        /// Its table (index into `MachineImage::fd_tables`) and number.
+        1 => table: u32,
+        2 => fd: i32,
+        /// `F_SETOWN_EX`: type and id.
+        3 => owner_type: i32,
+        4 => owner: i32,
+        5 => sig: i32,
+        6 => lease: i32,
+        7 => notify: u64,
+        8 => rw_hint: u64,
+    }
+}
+
+record! {
+    /// A POSIX record lock or an OFD lock, on the file with inode `ino` of
+    /// the filesystem mounted at `point`.
+    pub struct RecLockImage {
+        1 => point: String,
+        2 => ino: u64,
+        /// A POSIX lock's thread group.
+        3 => process: i32,
+        /// An OFD lock's open file description (index into
+        /// `MachineImage::ofds`).
+        4 => ofd: Option<u64>,
+        5 => write: bool,
+        6 => start: u64,
+        7 => end: u64,
+        /// The pid `F_GETLK` reports.
+        8 => pid: i32,
+    }
+}
+
+record! {
+    /// A `flock` lock, held by an open file description.
+    pub struct FlockImage {
+        1 => point: String,
+        2 => ino: u64,
+        3 => ofd: u64,
+        4 => exclusive: bool,
     }
 }

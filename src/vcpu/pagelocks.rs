@@ -22,6 +22,11 @@ impl PageLocks {
         self.pages
     }
 
+    /// The locked ranges `[start, end)`, in order.
+    pub(crate) fn ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.ranges.iter().map(|(&s, &e)| (s, e))
+    }
+
     /// How many pages of `[start, end)` are locked.
     pub(crate) fn locked_within(&self, start: usize, end: usize) -> usize {
         let mut n = 0;

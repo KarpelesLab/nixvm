@@ -15,6 +15,9 @@
 //! What isn't covered yet is refused up front (`Kernel::snapshot_blocker`),
 //! naming it, before a byte is written: a snapshot never restores wrongly.
 
+mod files;
+mod memory;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
@@ -619,12 +622,6 @@ impl Kernel {
         if !self.cgroups.lock().unwrap().is_pristine() {
             return Some("cgroups".into());
         }
-        if !self.orphans.lock().unwrap().is_empty() {
-            return Some("open files that were unlinked".into());
-        }
-        if !self.locks.lock().unwrap().is_clear() {
-            return Some("file locks or seals".into());
-        }
         if !self.pollfds.lock().unwrap().mq_names.is_empty() {
             return Some("POSIX message queues".into());
         }
@@ -652,8 +649,6 @@ impl Kernel {
             "a chroot"
         } else if !p.futex_waitv.is_empty() || p.futex_pi {
             "a futex_waitv or priority-inheritance futex wait"
-        } else if matches!(p.futex_wait, Some(futex::FutexKey::Shared(_))) {
-            "a futex wait on shared memory"
         } else if p.fifo_wait.is_some() {
             "an open of a FIFO waiting for its other end"
         } else if p.sem_wait.is_some() {
@@ -662,8 +657,6 @@ impl Kernel {
             "a sleep on a CPU-time clock"
         } else if p.restart_block.is_some() || p.signal_resume {
             "a system call restart in progress"
-        } else if !p.shared_maps.is_empty() {
-            "a shared file mapping"
         } else if p.frozen {
             "a frozen cgroup"
         } else if !p.pr.is_default() || p.mempolicy != (0, 0) || p.ioprio != 0 {
@@ -747,7 +740,7 @@ impl Kernel {
         }
         // The filesystems first (vfs is taken before `sh`'s state is used,
         // and released before it is locked, so no lock order is crossed).
-        let (mounts, fs_list) = {
+        let (mounts, fs_list, shm_fs) = {
             let vfs = self.vfs.lock().unwrap();
             let mounts = vfs.snapshot_mounts().map_err(unsupported)?;
             let mut fs_list = Vec::new();
@@ -767,7 +760,8 @@ impl Kernel {
                 };
                 fs_list.push((point.clone(), kind, Arc::clone(fs)));
             }
-            (mounts, fs_list)
+            let shm_fs = Self::capture_shm_fs(&vfs, &fs_list)?;
+            (mounts, fs_list, shm_fs)
         };
         drop(mounts);
 
@@ -777,9 +771,6 @@ impl Kernel {
         }
         if sh.uts_namespaces.keys().any(|&k| k != 0) || sh.next_ns_id != 0 {
             return Err(unsupported("namespaces"));
-        }
-        if !sh.sealed.is_empty() {
-            return Err(unsupported("sealed memory (mseal)"));
         }
         if !sh.stdin_buf.is_empty() {
             return Err(unsupported("buffered terminal input"));
@@ -793,11 +784,6 @@ impl Kernel {
             }
         }
         for t in sh.file_tables.iter().flatten() {
-            if t.has_meta() {
-                return Err(unsupported(
-                    "fcntl owners, signals or leases on descriptors",
-                ));
-            }
             for (_, fd, _) in t.entries() {
                 if let Some(why) = Self::fd_blocker(fd) {
                     return Err(unsupported(why));
@@ -927,6 +913,10 @@ impl Kernel {
                 root: c.root.clone(),
             });
         }
+
+        // The files and memory areas' state.
+        let files_img = self.capture_files(&sh, &files_map, &ofd_ids)?;
+        let mem_cap = self.capture_memory(&sh, &mm_map, shm_fs)?;
 
         // Shared signal-handler tables and limit sets, by identity.
         let mut sighands: Vec<(SigHand, img::SigHandImage)> = Vec::new();
@@ -1166,6 +1156,23 @@ impl Kernel {
         };
         drop(sh);
 
+        // Which pages to write, each once.
+        let plan = {
+            let guards: Vec<_> = space_arcs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    e.as_ref()
+                        .map(|(s, runs)| (i as u32, s.lock().unwrap(), runs))
+                })
+                .collect();
+            let spaces: Vec<(u32, &GuestMemory, &[SnapshotRun])> = guards
+                .iter()
+                .map(|(i, g, runs)| (*i, &**g, runs.as_slice()))
+                .collect();
+            memory::plan_pages(&spaces)
+        };
+
         let manifest = Manifest {
             compat: img::MANIFEST_COMPAT,
             writer: format!("nixvm {}", env!("CARGO_PKG_VERSION")),
@@ -1196,6 +1203,7 @@ impl Kernel {
                 .reason
                 .strip_prefix("exit ")
                 .and_then(|c| c.parse().ok()),
+            resident_bytes: (plan.pages() + mem_cap.resident_pages()) * PAGE_SIZE,
         };
 
         // Now write it all, streaming the bulk.
@@ -1228,13 +1236,18 @@ impl Kernel {
                 None => return Err(unsupported(format!("the filesystem at {point}"))),
             }
         }
+        Self::write_memory(&mut out, &mem_cap)?;
+        if let Some(f) = &files_img {
+            out.record(kind::FILES, true, f)?;
+        }
         for (idx, entry) in space_arcs.into_iter().enumerate() {
-            let Some((space, runs)) = entry else {
+            let Some((space, _)) = entry else {
                 continue;
             };
             let mem = space.lock().unwrap();
-            write_pages(&mut out, idx as u32, &mem, &runs)?;
+            memory::write_planned_pages(&mut out, &plan, idx as u32, &mem)?;
         }
+        memory::write_page_refs(&mut out, &plan)?;
         out.finish()?;
         Ok(())
     }
@@ -1276,6 +1289,10 @@ impl Kernel {
                         | kind::FS_TREE
                         | kind::FILE_DATA
                         | kind::PAGES
+                        | kind::MEMORY
+                        | kind::OBJ_PAGES
+                        | kind::PAGE_REFS
+                        | kind::FILES
                         | kind::END
                 ) {
                     return Ok(c);
@@ -1437,6 +1454,20 @@ impl Kernel {
                 tmpfs.insert(i as u32, fs);
             }
         }
+        // The memory area's state, which the shared-memory filesystems are
+        // part of.
+        let mem_img: Option<img::MemoryImage> = if c.kind == kind::MEMORY {
+            let m = decode_compat(
+                &c.data,
+                "memory state",
+                img::MEMORY_COMPAT,
+                |m: &img::MemoryImage| m.compat,
+            )?;
+            c = next()?;
+            Some(m)
+        } else {
+            None
+        };
         let cgroups = crate::fs::CgroupTree::shared();
         let mut mounts = MountTable::new();
         for m in &machine.mounts {
@@ -1452,7 +1483,13 @@ impl Kernel {
                 ),
                 "proc" => Box::new(crate::fs::ProcFs::with_resources(resources.clone())),
                 "sysfs" => Box::new(crate::fs::SysFs::with_resources(resources.clone())),
-                "devtmpfs" => Box::new(crate::fs::DevFs::new()),
+                "devtmpfs" => {
+                    let mut d: Box<dyn crate::fs::MountFs> = Box::new(crate::fs::DevFs::new());
+                    if let Some(mi) = &mem_img {
+                        Self::restore_devshm(mi, &m.point, d.as_mut())?;
+                    }
+                    d
+                }
                 "cgroup2" => Box::new(crate::fs::CgroupFs::new(
                     Arc::clone(&cgroups),
                     crate::fs::cgroupfs::ROOT,
@@ -1486,10 +1523,23 @@ impl Kernel {
 
         let mut kernel = Kernel::new(arch, mounts);
         kernel.set_resources(resources.clone());
+        if let Some(mi) = &mem_img {
+            kernel.restore_global_shm(mi)?;
+        }
         kernel.set_cpu_features(backend.cpu_features());
         kernel.set_guest_cpu(backend.name(), cpu);
 
         // Address spaces, all over one pool of RAM.
+        // What it holds must fit, with room for page tables.
+        let need = manifest.resident_bytes;
+        let have = resources.memory();
+        if need != 0 && have < need + need / 64 + (4 << 20) {
+            return Err(SnapshotError::Incompatible(format!(
+                "it needs at least {} MiB of guest memory, more than the {} MiB it's restored with",
+                (need + need / 64 + (4 << 20)).div_ceil(1 << 20),
+                have >> 20
+            )));
+        }
         let mut base = GuestMemory::new_growable(
             crate::vcpu::mem::DEFAULT_GUEST_BASE,
             crate::vcpu::mem::DEFAULT_GUEST_VSIZE,
@@ -1498,6 +1548,28 @@ impl Kernel {
         );
         base.set_guest_arch(arch)
             .map_err(|e| corrupt(format!("guest memory: {e:?}")))?;
+        // Shared memory and mapped files, and their pages.
+        let objs = match &mem_img {
+            Some(mi) => kernel.restore_objs(mi, &base)?,
+            None => Vec::new(),
+        };
+        while c.kind == kind::OBJ_PAGES {
+            let p: img::ObjPages = rec::from_slice(&c.data)?;
+            Self::restore_obj_pages(&objs, &p)?;
+            c = next()?;
+        }
+        let files_img: Option<img::FilesImage> = if c.kind == kind::FILES {
+            let f = decode_compat(
+                &c.data,
+                "file state",
+                img::FILES_COMPAT,
+                |f: &img::FilesImage| f.compat,
+            )?;
+            c = next()?;
+            Some(f)
+        } else {
+            None
+        };
         let mut spaces: Vec<GuestMemory> = Vec::new();
         for (n, s) in machine.spaces.iter().enumerate() {
             let s = s
@@ -1525,6 +1597,9 @@ impl Kernel {
                 mem.restore_run(&run)
                     .map_err(|e| corrupt(format!("a mapping: {e:?}")))?;
             }
+            if let Some(mi) = &mem_img {
+                kernel.restore_space_mem(mi, &objs, n as u32, &mut mem, &s.regions)?;
+            }
             if let [start, brk, limit] = s.heap[..] {
                 mem.heap = crate::vcpu::mem::Heap { start, brk, limit };
             }
@@ -1538,15 +1613,29 @@ impl Kernel {
                 .ok_or_else(|| corrupt("pages of no address space"))?;
             for (k, page) in run.data.0.chunks(PAGE_SIZE as usize).enumerate() {
                 mem.restore_page(run.addr + k as u64 * PAGE_SIZE, page)
-                    .map_err(|e| corrupt(format!("a page: {e:?}")))?;
+                    .map_err(|e| match e {
+                        crate::vcpu::mem::MemError::NoMemory(_) => memory::out_of_memory(),
+                        e => corrupt(format!("a page: {e:?}")),
+                    })?;
             }
+            c = next()?;
+        }
+        while c.kind == kind::PAGE_REFS {
+            let refs: img::PageRefs = rec::from_slice(&c.data)?;
+            memory::restore_page_refs(&mut spaces, &refs)?;
             c = next()?;
         }
         if c.kind != kind::END {
             return Err(corrupt("state out of order"));
         }
 
-        kernel.load_machine(&machine, spaces, backend.as_ref())?;
+        kernel.load_machine(
+            &machine,
+            spaces,
+            backend.as_ref(),
+            mem_img.as_ref(),
+            files_img.as_ref(),
+        )?;
         kernel.net.get_mut().unwrap().reattach(egress);
         Ok(Restored {
             kernel,
@@ -1601,6 +1690,8 @@ impl Kernel {
         m: &MachineImage,
         spaces: Vec<GuestMemory>,
         backend: &dyn Backend,
+        mem_img: Option<&img::MemoryImage>,
+        files_img: Option<&img::FilesImage>,
     ) -> Result<(), SnapshotError> {
         let now_unix = poll::now_ns();
         // Sockets.
@@ -1639,7 +1730,7 @@ impl Kernel {
                 })
                 .collect()
         };
-        let mut tables = Vec::new();
+        let mut tables: Vec<FdTable> = Vec::new();
         for t in &m.fd_tables {
             let t = t
                 .as_ref()
@@ -1697,6 +1788,10 @@ impl Kernel {
                 table.set_cloexec(f.fd, f.cloexec);
             }
             tables.push(table);
+        }
+        if let Some(f) = files_img {
+            let offs: Vec<FileOffset> = ofds.iter().map(|(o, _)| o.clone()).collect();
+            self.restore_files(f, &offs, &mut tables)?;
         }
         let sighands: Vec<SigHand> = m
             .sighands
@@ -1935,6 +2030,9 @@ impl Kernel {
         if !sh.procs.iter().flatten().any(|p| p.info.pid == 1) {
             return Err(corrupt("it has no PID 1"));
         }
+        if let Some(mi) = mem_img {
+            Self::restore_space_state(sh, mi);
+        }
         Ok(())
     }
 }
@@ -1999,53 +2097,6 @@ fn describe_fd(fd: &Fd) -> String {
         Fd::Socket { sock, .. } => format!("socket:[{sock}]"),
         other => format!("{other:?}"),
     }
-}
-
-/// Write the pages `runs` cover that hold something.
-fn write_pages<W: Write>(
-    out: &mut SnapshotWriter<W>,
-    space: u32,
-    mem: &GuestMemory,
-    runs: &[SnapshotRun],
-) -> Result<(), SnapshotError> {
-    let mut pending: Option<img::PageRun> = None;
-    let flush = |out: &mut SnapshotWriter<W>, p: &mut Option<img::PageRun>| {
-        if let Some(run) = p.take() {
-            out.record(kind::PAGES, true, &run)?;
-        }
-        Ok::<(), std::io::Error>(())
-    };
-    for r in runs {
-        let mut va = r.start;
-        while va < r.end {
-            match mem.resident_page(va) {
-                Some(page) if page.iter().any(|&b| b != 0) => {
-                    let contiguous = pending.as_ref().is_some_and(|p| {
-                        p.addr + p.data.0.len() as u64 == va
-                            && p.data.0.len() < PAGES_PER_CHUNK * PAGE_SIZE as usize
-                    });
-                    if !contiguous {
-                        flush(out, &mut pending)?;
-                        pending = Some(img::PageRun {
-                            space,
-                            addr: va,
-                            data: Bytes(Vec::with_capacity(PAGES_PER_CHUNK * PAGE_SIZE as usize)),
-                        });
-                    }
-                    pending
-                        .as_mut()
-                        .expect("just made")
-                        .data
-                        .0
-                        .extend_from_slice(&page[..]);
-                }
-                _ => flush(out, &mut pending)?,
-            }
-            va += PAGE_SIZE;
-        }
-    }
-    flush(out, &mut pending)?;
-    Ok(())
 }
 
 /// Write the pages tmpfs file `ino` holds.

@@ -407,6 +407,37 @@ impl FileObj {
         Ok(inner.pages.get(&idx).copied())
     }
 
+    /// Page `idx`'s frame if it holds one now (reading nothing, taking no
+    /// reference).
+    #[must_use]
+    pub fn held(&self, idx: u64) -> Option<u64> {
+        self.inner.lock().unwrap().pages.get(&idx).copied()
+    }
+
+    /// Every page held, in order, with its contents: what a snapshot saves
+    /// of the object.
+    pub fn snapshot_pages(&self, mut f: impl FnMut(u64, &[u8; PS])) {
+        let pages: Vec<(u64, u64)> = self
+            .inner
+            .lock()
+            .unwrap()
+            .pages
+            .iter()
+            .map(|(&i, &f)| (i, f))
+            .collect();
+        let mut buf = Box::new([0u8; PS]);
+        for (idx, frame) in pages {
+            self.phys.read(frame, &mut buf[..]);
+            f(idx, &buf);
+        }
+    }
+
+    /// How many pages it holds.
+    #[must_use]
+    pub fn held_count(&self) -> u64 {
+        self.inner.lock().unwrap().pages.len() as u64
+    }
+
     /// Whether page `idx` has a frame.
     #[must_use]
     pub fn has_page(&self, idx: u64) -> bool {

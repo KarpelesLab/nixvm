@@ -81,13 +81,89 @@ pub(super) struct FileLocks {
 }
 
 impl FileLocks {
-    /// Whether no lock or seal is held (what a snapshot covers yet).
-    pub(super) fn is_clear(&self) -> bool {
-        self.is_empty() && self.seals.is_empty()
-    }
-
     fn is_empty(&self) -> bool {
         self.records.is_empty() && self.flocks.is_empty()
+    }
+
+    /// The locks and seals as a snapshot records them, an open file
+    /// description named by its index (`ofd` of its identity); an error
+    /// naming what can't be: a lock of a description no descriptor holds.
+    pub(super) fn snapshot_image(
+        &self,
+        ofd: impl Fn(usize) -> Option<u64>,
+        out: &mut crate::snapshot::image::FilesImage,
+    ) -> Result<(), String> {
+        use crate::snapshot::image::{FlockImage, RecLockImage};
+        let lost = || "a lock held by an open file description in flight".to_string();
+        for ((point, ino), v) in &self.records {
+            for l in v {
+                let (process, o) = match l.owner {
+                    Owner::Process(p) => (p, None),
+                    Owner::Ofd(id) => (0, Some(ofd(id).ok_or_else(lost)?)),
+                };
+                out.records.push(RecLockImage {
+                    point: point.clone(),
+                    ino: *ino,
+                    process,
+                    ofd: o,
+                    write: l.write,
+                    start: l.start,
+                    end: l.end,
+                    pid: l.pid,
+                });
+            }
+        }
+        for ((point, ino), v) in &self.flocks {
+            for l in v {
+                out.flocks.push(FlockImage {
+                    point: point.clone(),
+                    ino: *ino,
+                    ofd: ofd(l.ofd).ok_or_else(lost)?,
+                    exclusive: l.exclusive,
+                });
+            }
+        }
+        out.seals = self.seals.iter().map(|(p, &s)| (p.clone(), s)).collect();
+        Ok(())
+    }
+
+    /// Put a snapshot's locks and seals back, `ofd` giving the identity of
+    /// the restored open file description of an index.
+    pub(super) fn restore_image(
+        &mut self,
+        img: &crate::snapshot::image::FilesImage,
+        ofd: impl Fn(u64) -> Option<usize>,
+    ) -> Result<(), String> {
+        let bad = || "a lock of no open file description".to_string();
+        for l in &img.records {
+            let owner = match l.ofd {
+                Some(i) => Owner::Ofd(ofd(i).ok_or_else(bad)?),
+                None => Owner::Process(l.process),
+            };
+            self.records
+                .entry((l.point.clone(), l.ino))
+                .or_default()
+                .push(RecLock {
+                    owner,
+                    write: l.write,
+                    start: l.start,
+                    end: l.end,
+                    pid: l.pid,
+                });
+        }
+        for l in &img.flocks {
+            self.flocks
+                .entry((l.point.clone(), l.ino))
+                .or_default()
+                .push(Flock {
+                    ofd: ofd(l.ofd).ok_or_else(bad)?,
+                    exclusive: l.exclusive,
+                });
+        }
+        for (p, s) in &img.seals {
+            self.seals.insert(p.clone(), *s);
+        }
+        Ok(())
     }
 
     /// The first lock (by another owner) that conflicts with a `write`/read

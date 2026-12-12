@@ -307,6 +307,17 @@ pub struct SnapshotRun {
     pub file_backed: bool,
 }
 
+/// An address space's memory policies ([`GuestMemory::snapshot_policies`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnapshotPolicies {
+    /// `madvise` fork policies: page address, [`FORK_DONT`] or [`FORK_WIPE`].
+    pub fork: Vec<(u64, u8)>,
+    /// `mlock`ed ranges `[start, end)`.
+    pub locked: Vec<(u64, u64)>,
+    /// `mlockall(MCL_FUTURE)` is in force.
+    pub lock_future: bool,
+}
+
 /// What [`GuestMemory::file_fault`] made of a fault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileFault {
@@ -1835,14 +1846,14 @@ impl GuestMemory {
     /// order — or what it holds that snapshots don't cover yet.
     pub fn snapshot_runs(&self) -> Result<Vec<SnapshotRun>, String> {
         const CHUNK: usize = PageVec::<bool>::CHUNK;
-        if !self.files.is_empty() {
-            return Err("a file mapping (mmap of a file, memfd or shared memory)".into());
-        }
-        if self.locks.pages() != 0 || self.locks_future() {
-            return Err("locked memory (mlock)".into());
-        }
-        if !self.fork_policy.is_empty() {
-            return Err("MADV_DONTFORK/MADV_WIPEONFORK pages".into());
+        for vma in self.files.values() {
+            match &vma.map.obj {
+                None => return Err("System V shared memory (shmat)".into()),
+                Some(o) if o.device_pa().is_some() => {
+                    return Err("a mapping of a device's memory".into());
+                }
+                Some(_) => {}
+            }
         }
         if !self.ldt.is_empty() {
             return Err("a local descriptor table (modify_ldt)".into());
@@ -1865,17 +1876,19 @@ impl GuestMemory {
                 p += 1;
                 continue;
             }
-            if self.shared_anon[p] {
-                return Err("shared anonymous memory (MAP_SHARED|MAP_ANONYMOUS)".into());
+            // Shared pages are a file mapping's (whose object the snapshot
+            // holds); any other is aliased frames it can't name.
+            if self.shared_anon[p] && self.file_at(p).is_none() {
+                return Err("shared memory outside a mapping of an object".into());
             }
-            let (prot, fb) = (self.prot[p], self.file_backed[p]);
+            let (prot, fb, sh) = (self.prot[p], self.file_backed[p], self.shared_anon[p]);
             let mut q = p + 1;
             while q < n {
                 if q.is_multiple_of(CHUNK) && q + CHUNK <= n {
                     let c = q / CHUNK;
                     if self.mapped.uniform_chunk(c) == Some(true)
                         && self.prot.uniform_chunk(c) == Some(prot)
-                        && self.shared_anon.uniform_chunk(c) == Some(false)
+                        && self.shared_anon.uniform_chunk(c) == Some(sh)
                         && self.file_backed.uniform_chunk(c) == Some(fb)
                     {
                         q += CHUNK;
@@ -1885,7 +1898,8 @@ impl GuestMemory {
                 if !self.mapped[q]
                     || self.prot[q] != prot
                     || self.file_backed[q] != fb
-                    || self.shared_anon[q]
+                    || self.shared_anon[q] != sh
+                    || (sh && self.file_at(q).is_none())
                 {
                     break;
                 }
@@ -1930,6 +1944,100 @@ impl GuestMemory {
     /// protection.
     pub fn restore_page(&mut self, va: u64, bytes: &[u8]) -> Result<(), MemError> {
         self.write_init(va, bytes)
+    }
+
+    /// The frame behind page `va` if its contents are this address space's
+    /// own, as a snapshot saves them: a private page with a frame — not a
+    /// shared mapping's page (its object's), nor a private file mapping's
+    /// page still the file's (not written since). `None` otherwise.
+    #[must_use]
+    pub fn snapshot_private_frame(&self, va: u64) -> Option<u64> {
+        let p = self.page_index(va)?;
+        if !self.mapped[p] || self.shared_anon[p] {
+            return None;
+        }
+        let frame = self.space.translate(va, &self.phys)?.paddr & !(PAGE_SIZE - 1);
+        if let Some((start, vma)) = self.file_at(p)
+            && let Some(obj) = &vma.map.obj
+            && obj.held(vma.map.pgoff + (p - start) as u64) == Some(frame)
+        {
+            return None;
+        }
+        Some(frame)
+    }
+
+    /// The contents of frame `frame` of the pool.
+    #[must_use]
+    pub fn frame_page(&self, frame: u64) -> Box<[u8; PS]> {
+        let mut page = Box::new([0u8; PS]);
+        self.phys.read(frame, &mut page[..]);
+        page
+    }
+
+    /// The address space's memory policies, as a snapshot keeps them.
+    #[must_use]
+    pub fn snapshot_policies(&self) -> SnapshotPolicies {
+        let fork = self
+            .fork_policy
+            .iter()
+            .map(|(&p, &v)| (self.page_base(p), v))
+            .collect();
+        let locked = self
+            .locks
+            .ranges()
+            .map(|(s, e)| (self.page_base(s), self.page_base(e)))
+            .collect();
+        SnapshotPolicies {
+            fork,
+            locked,
+            lock_future: self.locks.future,
+        }
+    }
+
+    /// Put `frame` (another page's, restored already) at private page `va`,
+    /// shared copy-on-write as a fork leaves it: a restored snapshot's
+    /// page whose contents another page has. The other page must be made
+    /// copy-on-write too ([`Self::cow_protect`]).
+    pub fn restore_share(&mut self, va: u64, frame: u64) -> Result<(), MemError> {
+        let p = self.page_index(va).ok_or(MemError::OutOfBounds(va))?;
+        if !self.mapped[p] || self.shared_anon[p] {
+            return Err(MemError::Unmapped(va));
+        }
+        let mut fa = lock_fa(&self.fa, self.memcg);
+        fa.incref(frame);
+        let leaf = self.prot[p].read_only();
+        match self.space.map(va, frame, leaf, false, &mut fa, &self.phys) {
+            Ok(Some(old)) => {
+                fa.free(old);
+                mark_tlb_dirty!(self);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                fa.free(frame);
+                return Err(MemError::NoMemory(va));
+            }
+        }
+        drop(fa);
+        self.icache_dirty |= self.prot[p].contains(Prot::EXEC);
+        Ok(())
+    }
+
+    /// The frame behind private page `va`, made copy-on-write (its leaf
+    /// read-only) for [`Self::restore_share`] to share it.
+    pub fn cow_protect(&mut self, va: u64) -> Option<u64> {
+        let p = self.page_index(va)?;
+        if !self.mapped[p] || self.shared_anon[p] {
+            return None;
+        }
+        let t = self.space.translate(va, &self.phys)?;
+        if t.prot.contains(Prot::WRITE)
+            && self
+                .space
+                .protect(va, self.prot[p].read_only(), false, &self.phys)
+        {
+            mark_tlb_dirty!(self);
+        }
+        Some(t.paddr & !(PAGE_SIZE - 1))
     }
 
     /// Ensure the page at `va` has a backing frame installed (demand paging): a

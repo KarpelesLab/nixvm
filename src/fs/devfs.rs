@@ -416,10 +416,20 @@ impl MountFs for DevFs {
         "devtmpfs"
     }
 
-    /// Made afresh, unless `/dev/shm` holds something or devices were added.
+    /// Made afresh, unless devices were added; `/dev/shm`'s contents are
+    /// saved with guest memory ([`MountFs::shm_tmpfs`]).
     fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
-        (self.shm.is_pristine() && self.extra.is_empty())
+        self.extra
+            .is_empty()
             .then_some(super::SnapRef::Synthetic("devtmpfs"))
+    }
+
+    fn shm_tmpfs(&self) -> Option<&TmpFs> {
+        Some(&self.shm)
+    }
+
+    fn shm_tmpfs_mut(&mut self) -> Option<&mut TmpFs> {
+        Some(&mut self.shm)
     }
 
     fn attach_pages(&mut self, store: &std::sync::Arc<dyn super::PageStore>) {

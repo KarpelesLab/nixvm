@@ -419,11 +419,14 @@ impl TmpFs {
                 },
                 Node::File { ino } => {
                     let f = self.files.get(ino).ok_or("a dangling tmpfs inode")?;
-                    if f.paged.is_some() {
-                        return Err("a shared-memory file (memfd, /dev/shm)".into());
-                    }
+                    // A shared-memory file's contents are in its page store
+                    // (the kernel saves them with guest memory).
+                    let size = match &f.paged {
+                        Some((id, store)) => store.len(*id),
+                        None => f.data.len,
+                    };
                     FsNode {
-                        size: f.data.len,
+                        size,
                         ..node(path, "file", &f.meta, f.mode)
                     }
                 }
@@ -527,6 +530,48 @@ impl TmpFs {
             page[..chunk.len()].copy_from_slice(chunk);
             file.data.pages.insert(offset / PAGE + i as u64, page);
         }
+        Ok(())
+    }
+
+    /// The files whose contents are in the page store: inode, id there.
+    #[must_use]
+    pub fn paged_files(&self) -> Vec<(u64, u64)> {
+        self.files
+            .iter()
+            .filter_map(|(&ino, f)| f.paged.as_ref().map(|(id, _)| (ino, *id)))
+            .collect()
+    }
+
+    /// Whether it keeps its files' contents in a page store (shared memory).
+    #[must_use]
+    pub fn is_shmem(&self) -> bool {
+        self.shmem
+    }
+
+    /// A shared-memory tmpfs holding a snapshot's `nodes` (see
+    /// [`Self::from_snapshot`]); its files' contents are given back with
+    /// [`Self::restore_paged`] once it has its page store.
+    pub fn shmem_from_snapshot(
+        nodes: &[crate::snapshot::image::FsNode],
+        next_inode: u64,
+    ) -> Result<Self, String> {
+        let mut fs = Self::from_snapshot(nodes, next_inode)?;
+        fs.shmem = true;
+        Ok(fs)
+    }
+
+    /// File `ino`'s contents are page-store object `id` (a restored
+    /// shared-memory file's).
+    pub fn restore_paged(&mut self, ino: u64, id: u64) -> Result<(), String> {
+        let store = self
+            .pages
+            .clone()
+            .ok_or("a shared-memory tmpfs without its page store")?;
+        let f = self
+            .files
+            .get_mut(&ino)
+            .ok_or_else(|| format!("no shared-memory file of inode {ino}"))?;
+        f.paged = Some((id, store));
         Ok(())
     }
 
@@ -738,6 +783,14 @@ impl MountFs for TmpFs {
         if self.shmem && self.pages.is_none() {
             self.pages = Some(Arc::clone(store));
         }
+    }
+
+    fn shm_tmpfs(&self) -> Option<&TmpFs> {
+        self.shmem.then_some(self)
+    }
+
+    fn shm_tmpfs_mut(&mut self) -> Option<&mut TmpFs> {
+        if self.shmem { Some(self) } else { None }
     }
 
     fn page_id(&mut self, rel: &str) -> Option<u64> {

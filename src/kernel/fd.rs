@@ -329,9 +329,9 @@ impl FdTable {
             .map(|(&n, fd)| (n, fd, self.cloexec.contains(&n)))
     }
 
-    /// Whether any descriptor has `fcntl` attributes set ([`FdMeta`]).
-    pub(super) fn has_meta(&self) -> bool {
-        !self.meta.is_empty()
+    /// Every descriptor's `fcntl` attributes that aren't the defaults.
+    pub(super) fn metas(&self) -> impl Iterator<Item = (i32, &FdMeta)> + '_ {
+        self.meta.iter().map(|(&n, m)| (n, m))
     }
 
     pub fn rewrite_paths(&mut self, rewrite: &dyn Fn(&str) -> String) {

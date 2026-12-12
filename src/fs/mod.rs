@@ -227,6 +227,17 @@ pub trait MountFs: std::fmt::Debug + Send {
         None
     }
 
+    /// The shared-memory tmpfs this filesystem is or holds (`/dev/shm` in a
+    /// devtmpfs), for a snapshot to save and restore with guest memory.
+    fn shm_tmpfs(&self) -> Option<&TmpFs> {
+        None
+    }
+
+    /// [`Self::shm_tmpfs`], to restore it.
+    fn shm_tmpfs_mut(&mut self) -> Option<&mut TmpFs> {
+        None
+    }
+
     /// The contents of regular file `rel`, if they never change: its
     /// mappings' pages are then read from it as they're touched (see
     /// [`PageSource`]). `None`, the default, has a mapping read the file

@@ -1,0 +1,93 @@
+// Files across a snapshot (tests/snapshot.rs): a flock and a POSIX record
+// lock the parent holds, with a child blocked waiting for both; an OFD lock;
+// fcntl owner and signal; an open file that was unlinked. Prints "ready"
+// once set up, then sleeps; what it prints after must be the same whether or
+// not it was snapshotted and restored meanwhile.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int setlk(int fd, int cmd, short type, off_t start, off_t len) {
+    struct flock fl = {.l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = len};
+    return fcntl(fd, cmd, &fl);
+}
+
+static struct flock getlk(int fd, int cmd, short type, off_t start, off_t len) {
+    struct flock fl = {.l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = len};
+    fcntl(fd, cmd, &fl);
+    return fl;
+}
+
+int main(void) {
+    int fd = open("/tmp/lockf", O_CREAT | O_RDWR, 0644);
+    if (fd < 0 || write(fd, "0123456789abcdefghijklmnopqrstuvwxyz", 36) != 36)
+        return 90;
+    if (flock(fd, LOCK_EX) || setlk(fd, F_SETLK, F_WRLCK, 0, 10))
+        return 91;
+    int fd2 = open("/tmp/lockf", O_RDWR);
+    if (setlk(fd2, F_OFD_SETLK, F_RDLCK, 20, 5))
+        return 92;
+    if (fcntl(fd, F_SETOWN, 1234) || fcntl(fd, F_SETSIG, SIGUSR1))
+        return 93;
+    int u = open("/tmp/gone", O_CREAT | O_RDWR, 0644);
+    if (u < 0 || write(u, "unlinked data", 13) != 13 || unlink("/tmp/gone"))
+        return 94;
+
+    int go[2];
+    pipe(go);
+    pid_t waiter = fork();
+    if (waiter == 0) {
+        int f = open("/tmp/lockf", O_RDWR);
+        write(go[1], "x", 1);
+        // Blocked here (and then in flock) when snapshotted.
+        int a = setlk(f, F_SETLKW, F_WRLCK, 0, 10);
+        int b = flock(f, LOCK_EX);
+        printf("waiter: setlkw %d flock %d\n", a, b);
+        fflush(stdout);
+        _exit(4);
+    }
+    char x;
+    read(go[0], &x, 1);
+
+    printf("ready\n");
+    fflush(stdout);
+    struct timespec req = {0, 300 * 1000 * 1000};
+    nanosleep(&req, NULL);
+
+    printf("owner %d sig %d\n", fcntl(fd, F_GETOWN), fcntl(fd, F_GETSIG));
+    pid_t me = getpid();
+    pid_t c = fork();
+    if (c == 0) {
+        int f = open("/tmp/lockf", O_RDWR);
+        struct flock a = getlk(f, F_GETLK, F_WRLCK, 0, 10);
+        struct flock b = getlk(f, F_OFD_GETLK, F_WRLCK, 20, 5);
+        int nb = flock(f, LOCK_EX | LOCK_NB);
+        printf("posix lock %s by parent %d; ofd lock %s pid %d; flock %d/%s\n",
+               a.l_type == F_WRLCK ? "write" : "none", a.l_pid == me,
+               b.l_type == F_RDLCK ? "read" : "none", b.l_pid,
+               nb, nb ? strerror(errno) : "-");
+        fflush(stdout);
+        _exit(0);
+    }
+    int st;
+    waitpid(c, &st, 0);
+
+    char buf[32] = {0};
+    pread(u, buf, sizeof buf - 1, 0);
+    struct stat s;
+    printf("unlinked: %s, name %s\n", buf, stat("/tmp/gone", &s) ? "gone" : "there");
+
+    setlk(fd, F_SETLK, F_UNLCK, 0, 10);
+    flock(fd, LOCK_UN);
+    waitpid(waiter, &st, 0);
+    printf("waiter exited %d\n", WEXITSTATUS(st));
+    return 0;
+}

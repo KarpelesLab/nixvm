@@ -60,6 +60,20 @@ pub mod kind {
     pub const FS_TREE: u32 = 4;
     /// Part of a file's contents ([`crate::snapshot::image::FileData`]).
     pub const FILE_DATA: u32 = 5;
+    /// File mappings, shared memory and memory policies of the address
+    /// spaces ([`crate::snapshot::image::MemoryImage`]); only when there are
+    /// any. After the filesystems, before [`PAGES`].
+    pub const MEMORY: u32 = 32;
+    /// Pages of a shared-memory object or a mapped file
+    /// ([`crate::snapshot::image::ObjPages`]), after [`MEMORY`].
+    pub const OBJ_PAGES: u32 = 33;
+    /// Pages with the same contents as pages written before
+    /// ([`crate::snapshot::image::PageRefs`]), after the [`PAGES`].
+    pub const PAGE_REFS: u32 = 34;
+    /// Descriptor attributes, unlinked-but-open files, locks and seals
+    /// ([`crate::snapshot::image::FilesImage`]); only when there are any.
+    /// After [`MEMORY`] and its pages, before [`PAGES`].
+    pub const FILES: u32 = 35;
     /// The end of the snapshot ([`crate::snapshot::image::End`]).
     pub const END: u32 = 0x7fff_ffff;
 }
