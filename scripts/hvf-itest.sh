@@ -90,7 +90,7 @@ if [[ " ${tests[*]} " == *" alpine_boot "* && -z "${NIXVM_ALPINE_TAR:-}" ]]; the
       "https://dl-cdn.alpinelinux.org/alpine/v${alpine_version%.*}/releases/aarch64/alpine-minirootfs-$alpine_version-aarch64.tar.gz"
     mv "$targz.part" "$targz"
   fi
-  echo "$alpine_sha256  $targz" | shasum -a 256 -c - >/dev/null
+  echo "$alpine_sha256  $targz" | LC_ALL=C shasum -a 256 -c - >/dev/null
   gzip -dc "$targz" >"$out/alpine-aarch64.tar"
   export NIXVM_ALPINE_TAR="$PWD/$out/alpine-aarch64.tar"
   export NIXVM_ALPINE_TARGZ="$PWD/$targz"
