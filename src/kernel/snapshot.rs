@@ -5,14 +5,14 @@
 //! scheduler isn't running at all ([`Kernel::snapshot`]), or it stops at a
 //! point between slices where every task is home, at a request made through
 //! a [`SnapshotHandle`] from another thread. There each task is brought to a
-//! restartable point ([`Kernel::quiesce_tasks`]): its vcpu out of the backend
+//! restartable point (`Kernel::quiesce_tasks`): its vcpu out of the backend
 //! at a user-mode instruction boundary, and a system call it is blocked in
 //! rewound to be issued again, with only what Linux keeps in a
 //! `restart_block` (the time a sleep has left, what a write already wrote)
 //! saved beside it. So the snapshot holds guest-visible state only, in
 //! architecture terms, which any backend restores.
 //!
-//! What isn't covered yet is refused up front ([`Kernel::snapshot_blocker`]),
+//! What isn't covered yet is refused up front (`Kernel::snapshot_blocker`),
 //! naming it, before a byte is written: a snapshot never restores wrongly.
 
 use std::collections::BTreeMap;
@@ -180,11 +180,17 @@ impl SnapCtl {
 
     /// Sleep up to `d` with the machine idle, or until a request comes.
     pub(super) fn idle_wait(&self, d: std::time::Duration) {
-        let st = self.state.lock().unwrap();
-        if self.pending() {
-            return;
+        // No threads in the browser: nobody can ask, and nothing can wait.
+        #[cfg(target_arch = "wasm32")]
+        std::thread::sleep(d);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let st = self.state.lock().unwrap();
+            if self.pending() {
+                return;
+            }
+            let _ = self.cv.wait_timeout(st, d);
         }
-        let _ = self.cv.wait_timeout(st, d);
     }
 
     /// A scheduler starts (`true`) or stops running the machine; when one
@@ -672,8 +678,13 @@ impl Kernel {
     /// Why descriptor `fd` can't be snapshotted yet, if so.
     fn fd_blocker(fd: &Fd) -> Option<String> {
         match fd {
-            Fd::Stdin | Fd::Stdout | Fd::Stderr | Fd::File { .. } | Fd::Dir { .. } => None,
-            Fd::PipeRead(_, None) | Fd::PipeWrite(_, None) => None,
+            Fd::Stdin
+            | Fd::Stdout
+            | Fd::Stderr
+            | Fd::File { .. }
+            | Fd::Dir { .. }
+            | Fd::PipeRead(_, None)
+            | Fd::PipeWrite(_, None) => None,
             Fd::PipeRead(..) | Fd::PipeWrite(..) => Some("a named FIFO".into()),
             Fd::Socket { .. } => Some("a socket".into()),
             Fd::Eventfd(_) => Some("an eventfd".into()),
@@ -688,7 +699,7 @@ impl Kernel {
 
     /// Bring every task to a restartable point (see the module docs), with
     /// the shared state locked and every task home.
-    fn quiesce_tasks(&self, sh: &mut super::Shared) -> Result<(), SnapshotError> {
+    fn quiesce_tasks(sh: &mut super::Shared) -> Result<(), SnapshotError> {
         for p in sh.procs.iter_mut().flatten() {
             if matches!(p.info.run, RunState::Zombie(_)) {
                 continue;
@@ -800,7 +811,7 @@ impl Kernel {
         }
 
         // Nothing stands in the way: bring the tasks to a stop.
-        self.quiesce_tasks(&mut sh)?;
+        Self::quiesce_tasks(&mut sh)?;
 
         // Slots, made dense: the snapshot's index of each in-use one.
         let live: Vec<&Process> = sh.procs.iter().flatten().collect();
@@ -912,9 +923,10 @@ impl Kernel {
         let mut summaries = Vec::new();
         for p in &live {
             let i = &p.info;
-            let sighand = match sighands.iter().position(|(h, _)| h.same_table(&i.handlers)) {
-                Some(n) => n,
-                None => {
+            let sighand =
+                if let Some(n) = sighands.iter().position(|(h, _)| h.same_table(&i.handlers)) {
+                    n
+                } else {
                     let actions = (1..super::NSIG_SLOTS)
                         .filter_map(|sig| {
                             let a = i.handlers.get(sig);
@@ -929,26 +941,24 @@ impl Kernel {
                         .collect();
                     sighands.push((i.handlers.clone(), img::SigHandImage { actions }));
                     sighands.len() - 1
-                }
-            };
-            let rlim = match rlimits
+                };
+            let rlim = if let Some(n) = rlimits
                 .iter()
                 .position(|(r, _)| Arc::ptr_eq(&r.0, &i.rlimits.0))
             {
-                Some(n) => n,
-                None => {
-                    let limits = (0..sys_misc::RLIM_NLIMITS as u64)
-                        .map(|r| i.rlimits.get(r))
-                        .collect();
-                    rlimits.push((
-                        i.rlimits.clone(),
-                        img::RLimitsImage {
-                            limits,
-                            cpu_ns: i.rlimits.cpu_ns() as u64,
-                        },
-                    ));
-                    rlimits.len() - 1
-                }
+                n
+            } else {
+                let limits = (0..sys_misc::RLIM_NLIMITS as u64)
+                    .map(|r| i.rlimits.get(r))
+                    .collect();
+                rlimits.push((
+                    i.rlimits.clone(),
+                    img::RLimitsImage {
+                        limits,
+                        cpu_ns: i.rlimits.cpu_ns() as u64,
+                    },
+                ));
+                rlimits.len() - 1
             };
             let mut queued: Vec<img::QueuedSigImage> = i
                 .queued_siginfo
@@ -1336,20 +1346,21 @@ impl Kernel {
                 }
             } else {
                 let d: img::FileData = rec::from_slice(&c.data)?;
-                if !tmpfs.contains_key(&d.fs) {
-                    let t = trees
-                        .get(d.fs as usize)
-                        .and_then(Option::as_ref)
-                        .filter(|t| in_memory(t))
-                        .ok_or_else(|| corrupt("file data for no tmpfs"))?;
-                    let fs =
-                        crate::fs::TmpFs::from_snapshot(&t.nodes, t.next_inode).map_err(corrupt)?;
-                    tmpfs.insert(d.fs, fs);
-                }
-                tmpfs
-                    .get_mut(&d.fs)
-                    .expect("just made")
-                    .restore_file_data(d.ino, d.offset, &d.data.0)
+                let fs = match tmpfs.entry(d.fs) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        let t = trees
+                            .get(d.fs as usize)
+                            .and_then(Option::as_ref)
+                            .filter(|t| in_memory(t))
+                            .ok_or_else(|| corrupt("file data for no tmpfs"))?;
+                        v.insert(
+                            crate::fs::TmpFs::from_snapshot(&t.nodes, t.next_inode)
+                                .map_err(corrupt)?,
+                        )
+                    }
+                };
+                fs.restore_file_data(d.ino, d.offset, &d.data.0)
                     .map_err(corrupt)?;
             }
             c = next()?;

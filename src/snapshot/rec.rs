@@ -13,7 +13,8 @@
 //!   an older reader can't skip safely, and refused by a reader that knows a
 //!   lower one (most changes never bump it).
 //!
-//! [`record!`] declares such a struct and its encoding in one place.
+//! The crate-internal `record!` macro declares such a struct and its encoding
+//! in one place.
 
 use minicbor::data::Type;
 
@@ -108,18 +109,15 @@ impl<T: Field> Field for Vec<T> {
     fn get(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
         let len = d.array()?;
         let mut out = Vec::new();
-        match len {
-            Some(n) => {
-                for _ in 0..n {
-                    out.push(T::get(d)?);
-                }
+        if let Some(n) = len {
+            for _ in 0..n {
+                out.push(T::get(d)?);
             }
-            None => {
-                while d.datatype()? != Type::Break {
-                    out.push(T::get(d)?);
-                }
-                d.set_position(d.position() + 1);
+        } else {
+            while d.datatype()? != Type::Break {
+                out.push(T::get(d)?);
             }
+            d.set_position(d.position() + 1);
         }
         Ok(out)
     }

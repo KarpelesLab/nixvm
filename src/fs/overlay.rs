@@ -504,7 +504,9 @@ impl MountFs for Overlay {
 
     /// Its upper layer whole and its lower by reference, when they're a
     /// tmpfs and a read-only host directory (its whiteouts live in the upper,
-    /// and what it caches of them is made again).
+    /// and what it caches of them is made again). Not a persistent one, whose
+    /// lock (`_lock`, held only to be dropped) says its upper is on the host.
+    #[allow(clippy::used_underscore_binding)]
     fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
         match (self.lower.snapshot_ref()?, self.upper.snapshot_ref()?) {
             (

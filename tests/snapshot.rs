@@ -448,7 +448,7 @@ fn a_snapshot_at_exit_holds_the_machine_as_it_ended() {
     let file = nixvm::snapshot::extract_file(&bytes[..], "/tmp/data.txt")
         .unwrap()
         .unwrap();
-    assert_eq!(file, b"hello tmpfs\nmore\n");
+    assert_eq!(file, b"hello tmpfs\nchild\nmore\n");
     let Some(b) = backend("interp") else { return };
     let (code, rest) = restore_and_run(&bytes, b);
     assert_eq!((code, rest.as_str()), (7, ""));

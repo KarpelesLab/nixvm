@@ -1,14 +1,17 @@
-// Snapshot of a single-process guest (tests/snapshot.rs): heap, a tmpfs file
-// open at an offset, a pipe holding data, and a nanosleep in progress when
-// the snapshot is taken. Prints "ready" once all of that is set up, then
-// sleeps; the test snapshots it during the sleep and restores it, and what
-// it prints after must be what an uninterrupted run prints.
+// Snapshot of a process and its child (tests/snapshot.rs): heap, a tmpfs file
+// open at an offset (shared with the child), a pipe holding data, a child
+// blocked reading another pipe, and a nanosleep in progress when the
+// snapshot is taken. Prints "ready" once all of that is set up, then sleeps;
+// the test snapshots it during the sleep and restores it, and what it prints
+// after must be what an uninterrupted run prints. After the restore it forks
+// again, so new tasks come from restored ones.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 int main(void) {
@@ -23,6 +26,21 @@ int main(void) {
     int p[2];
     if (pipe(p) != 0 || write(p[1], "through the pipe", 16) != 16)
         return 91;
+    int to_child[2];
+    if (pipe(to_child) != 0)
+        return 92;
+    pid_t child = fork();
+    if (child == 0) {
+        close(to_child[1]);
+        char b[16] = {0};
+        ssize_t n = read(to_child[0], b, sizeof b - 1);
+        // Through the descriptor it shares with its parent.
+        write(fd, "child\n", 6);
+        printf("child got %zd: %s (heap byte %u)\n", n, b, buf[12345]);
+        fflush(stdout);
+        _exit(5);
+    }
+    close(to_child[0]);
 
     printf("ready\n");
     fflush(stdout);
@@ -39,6 +57,18 @@ int main(void) {
     char got[32] = {0};
     read(p[0], got, 16);
     printf("pipe: %s\n", got);
+    fflush(stdout);
+
+    write(to_child[1], "wake", 4);
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("child exited %d\n", WEXITSTATUS(status));
+
+    pid_t again = fork();
+    if (again == 0)
+        _exit(9);
+    waitpid(again, &status, 0);
+    printf("new child exited %d\n", WEXITSTATUS(status));
 
     write(fd, "more\n", 5);
     lseek(fd, 0, SEEK_SET);

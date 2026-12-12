@@ -334,7 +334,7 @@ mod tests {
             assert_eq!(got[1].data, page);
             assert_eq!(got[2].data, noise);
             assert!(!got[2].critical);
-            assert!(got[3].data.is_empty());
+            assert_eq!(got[3].data, Vec::<u8>::new());
             assert_eq!(got[4].kind, kind::END);
             assert_eq!(got[4].data, b"end");
         }
