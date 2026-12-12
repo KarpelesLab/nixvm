@@ -547,3 +547,52 @@ pub(super) fn load_shm(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::snapshot::image as img;
+    use crate::snapshot::rec::{self, Bytes};
+
+    /// Every key this area added to the machine state reads back as written,
+    /// beside the other areas' (a key two areas both took would not).
+    #[test]
+    fn the_machine_state_keeps_every_ipc_field() {
+        let m = img::MachineImage {
+            eventfds: vec![img::EventFdImage {
+                count: 3,
+                inotify: true,
+                ..Default::default()
+            }],
+            timerfds: vec![img::TimerFdImage {
+                clock: 1,
+                left_ns: Some(5),
+                ..Default::default()
+            }],
+            signalfds: vec![img::SignalFdImage {
+                mask: 1 << 9,
+                ..Default::default()
+            }],
+            pidfds: vec![img::PidfdImage {
+                pid: 7,
+                ..Default::default()
+            }],
+            epolls: vec![img::EpollImage::default()],
+            fifo_opens: vec![img::FifoOpenImage::default()],
+            ptys: Some(img::PtysImage::default()),
+            sysv: Some(img::SysvImage {
+                next: 4,
+                ..Default::default()
+            }),
+            mqueues: vec![img::MqueueImage {
+                slot: 2,
+                ..Default::default()
+            }],
+            stdin_unread: Bytes(b"typed".to_vec()),
+            ..Default::default()
+        };
+        assert_eq!(
+            rec::from_slice::<img::MachineImage>(&rec::to_vec(&m)).unwrap(),
+            m
+        );
+    }
+}

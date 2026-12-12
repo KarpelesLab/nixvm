@@ -158,7 +158,8 @@ record! {
         15 => uts: Option<(String, String)>,
         /// The sockets and network state; `None` (an older snapshot): none.
         16 => net: Option<NetImage>,
-        // Keys 40-59: IPC and event descriptors (area ipc).
+        // Keys 40-49, 51-59: IPC and event descriptors (area ipc; 50 is
+        // area api's `stdin_unread`).
         /// `eventfd`s, by index (descriptors refer to them).
         40 => eventfds: Vec<EventFdImage>,
         /// `timerfd`s, by index.
@@ -175,10 +176,11 @@ record! {
         /// Every pseudo-terminal slot, in `/dev/pts` order, and the console's
         /// terminal state; `None` when neither was ever used.
         49 => ptys: Option<PtysImage>,
-        /// POSIX message queues (each at its slot).
-        50 => mqueues: Vec<MqueueImage>,
-        /// System V message queues, semaphore sets and `SEM_UNDO`s.
+        /// System V message queues, semaphore sets, shared-memory segments
+        /// and `SEM_UNDO`s.
         51 => sysv: Option<SysvImage>,
+        /// POSIX message queues (each at its slot).
+        52 => mqueues: Vec<MqueueImage>,
         /// What it has used against the embedder's time limits: CPU time
         /// (ns), and wall time since it started (ns) once a limit was
         /// looked at; an older snapshot's: none.
