@@ -120,6 +120,11 @@ rsemu = ["dep:rsemu"]
 # programs on rsemu's AArch64 core. No dependencies of its own; off by
 # default, and a build without it pays nothing on the Linux path.
 darwin = []
+# A VNC server for the VM's console (src/vnc): the guest's screen, keyboard,
+# pointer, clipboard and sound for any VNC viewer (`nixvm run --vnc ADDR`).
+# Host-only (std threads and sockets): nothing on wasm32. ZRLE and the
+# extended clipboard compress with compcol's zlib.
+vnc = ["compcol/zlib"]
 
 [dependencies]
 # The core builds fully offline with no third-party deps. `fstool` is the first

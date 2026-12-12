@@ -75,6 +75,8 @@ pub mod tunnel;
 pub mod update;
 pub mod vcpu;
 pub mod vm;
+#[cfg(all(feature = "vnc", not(target_arch = "wasm32")))]
+pub mod vnc;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 

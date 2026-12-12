@@ -324,6 +324,7 @@ impl crate::console::Controls for Display {
 }
 
 impl crate::console::Clipboard for Display {
+    #[allow(clippy::misnamed_getters)] // the clipboard's generation
     fn generation(&self) -> u64 {
         self.inner.lock().unwrap().clip_gen
     }
