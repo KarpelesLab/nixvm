@@ -57,10 +57,14 @@ fn built() -> Option<&'static Path> {
             "snap_ptrace_step",
             "snap_hwbp",
             "smp_traps",
+<<<<<<< HEAD
             "snap_events",
             "snap_unix",
             "snap_pty",
             "snap_ipc",
+=======
+            "snap_fsref",
+>>>>>>> ad46e71 (snapshot: filesystems by reference (area filesystems))
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])
@@ -172,17 +176,35 @@ fn boot(elf: &[u8], backend: Box<dyn Backend>, ncpus: usize) -> Boot {
 
 /// [`boot`], with the CPUs and memory `res` says (and room to change them).
 fn boot_with(elf: &[u8], backend: Box<dyn Backend>, res: Resources) -> Boot {
+    boot_full(elf, backend, res, &[], Vec::new())
+}
+
+/// [`boot_with`], `args` after `/prog`, and `extra` mounted too (their
+/// mount points made in the root).
+fn boot_full(
+    elf: &[u8],
+    backend: Box<dyn Backend>,
+    res: Resources,
+    args: &[&str],
+    extra: Vec<(&str, Box<dyn MountFs>)>,
+) -> Boot {
     let mut root = TmpFs::new();
     root.create("prog", 0o755).unwrap();
     root.write_at("prog", 0, elf).unwrap();
     root.mkdir("tmp", 0o1777).unwrap();
     root.mkdir("dev", 0o755).unwrap();
     root.mkdir("proc", 0o555).unwrap();
+    for (point, _) in &extra {
+        root.mkdir(point.trim_start_matches('/'), 0o755).unwrap();
+    }
     let mut mounts = MountTable::new();
     mounts.mount("/", Box::new(root));
     mounts.mount("/tmp", Box::new(TmpFs::new()));
     mounts.mount("/dev", Box::new(DevFs::new()));
     mounts.mount("/proc", Box::new(ProcFs::with_resources(res.clone())));
+    for (point, fs) in extra {
+        mounts.mount(point, fs);
+    }
     let mut mem = GuestMemory::new_growable(
         nixvm::vcpu::mem::DEFAULT_GUEST_BASE,
         nixvm::vcpu::mem::DEFAULT_GUEST_VSIZE,
@@ -190,7 +212,11 @@ fn boot_with(elf: &[u8], backend: Box<dyn Backend>, res: Resources) -> Boot {
         res.max_memory(),
     );
     mem.set_guest_arch(Arch::X86_64).unwrap();
-    let spec = ProcessSpec::new(vec!["/prog".to_string()], vec!["PATH=/".to_string()]);
+    let argv: Vec<String> = std::iter::once("/prog")
+        .chain(args.iter().copied())
+        .map(String::from)
+        .collect();
+    let spec = ProcessSpec::new(argv.clone(), vec!["PATH=/".to_string()]);
     let img = load_static_for_cpu(&mut mem, elf, &spec, &backend.cpu_features()).unwrap();
     let vcpu = backend.new_vcpu(img.entry, img.stack_pointer).unwrap();
     let mid = (img.program_break + (img.stack_bottom - img.program_break) / 2) & !(PAGE_SIZE - 1);
@@ -203,7 +229,7 @@ fn boot_with(elf: &[u8], backend: Box<dyn Backend>, res: Resources) -> Boot {
     kernel.set_stdin(Box::new(std::io::empty()));
     kernel.set_cwd("/");
     kernel.set_exe("/prog");
-    kernel.set_cmdline(["/prog"]);
+    kernel.set_cmdline(argv);
     kernel.set_heap(img.program_break, mid);
     kernel.set_mmap_area(img.stack_bottom, mid);
     kernel.set_resources(res);
@@ -268,6 +294,11 @@ fn snapshot_at_ready_with(
 
 /// [`snapshot_at_ready`] for a machine already booted.
 fn snapshot_boot_at_ready(m: Boot) -> (Vec<u8>, String) {
+    snapshot_boot_at_ready_with(m, SnapshotOptions::default())
+}
+
+/// [`snapshot_boot_at_ready`], the snapshot taken with `opts`.
+fn snapshot_boot_at_ready_with(m: Boot, opts: SnapshotOptions) -> (Vec<u8>, String) {
     let Boot {
         mut kernel,
         vcpu,
@@ -281,7 +312,7 @@ fn snapshot_boot_at_ready(m: Boot) -> (Vec<u8>, String) {
         let run = s.spawn(|| kernel.run(vcpu, mem));
         wait_ready(&out);
         handle
-            .request(Box::new(snap.clone()), SnapshotOptions::default(), true)
+            .request(Box::new(snap.clone()), opts, true)
             .expect("snapshot");
         let r = run.join().unwrap();
         assert!(matches!(r, Err(VcpuError::Stopped)), "{r:?}");
@@ -1567,6 +1598,340 @@ fn debug_registers_restore() {
             matches!(&err, SnapshotError::Incompatible(m) if m.contains("debug registers")),
             "{err}"
         );
+    }
+}
+
+/// A scratch directory of this test's, made empty.
+fn scratch_dir(name: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("snapshot_fs")
+        .join(format!("{name}.{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// A squashfs image at `path` holding `files` (name, contents), made with
+/// the host's `tar` and fstool.
+fn make_squashfs(path: &Path, files: &[(&str, &[u8])]) {
+    let src = path.with_extension("src");
+    let _ = std::fs::remove_dir_all(&src);
+    std::fs::create_dir_all(&src).unwrap();
+    for (name, data) in files {
+        std::fs::write(src.join(name), data).unwrap();
+    }
+    let tar = Command::new("tar")
+        .arg("-C")
+        .arg(&src)
+        .args(["-cf", "-", "."])
+        .output()
+        .unwrap();
+    assert!(tar.status.success());
+    let _ = std::fs::remove_file(path);
+    nixvm::fs::FsToolMount::write_squashfs(&tar.stdout, path).unwrap();
+}
+
+/// The filesystems `snap_fsref` reads in [`image_files_and_host_dirs_restore_by_reference`].
+fn fsref_mounts(img: &Path, host: &Path) -> Vec<(&'static str, Box<dyn MountFs>)> {
+    vec![
+        (
+            "/img",
+            Box::new(nixvm::fs::FsToolMount::open_squashfs(img).unwrap()) as Box<dyn MountFs>,
+        ),
+        (
+            "/ov",
+            Box::new(nixvm::fs::Overlay::new(
+                Box::new(nixvm::fs::FsToolMount::open_squashfs(img).unwrap()),
+                Box::new(TmpFs::new()),
+            )),
+        ),
+        ("/host", Box::new(nixvm::fs::Passthrough::read_only(host))),
+    ]
+}
+
+const FSREF_ARGS: &[&str] = &["/img/a.txt", "/ov/b.bin", "/host/c.txt"];
+
+/// Filesystems by reference (docs/snapshot.md § 6, filesystems): an image
+/// file (squashfs) mounted alone and under an overlay, and a host
+/// directory, are recorded by what they are and made again on restore, on
+/// every backend, the guest reading the same through descriptors it held
+/// and by path. `snapshot info` lists them as needs; a restore where the
+/// image changed or the directory is another one is refused naming it
+/// (unless forced); with digests recorded, `verify` checks images whole.
+#[test]
+fn image_files_and_host_dirs_restore_by_reference() {
+    let Some(elf) = program("snap_fsref") else {
+        return;
+    };
+    let dir = scratch_dir("fsref");
+    let img = dir.join("root.sqfs");
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    make_squashfs(
+        &img,
+        &[("a.txt", b"hello from the image\n"), ("b.bin", &big)],
+    );
+    let host = dir.join("host");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(host.join("c.txt"), b"a host file\n").unwrap();
+    let boot_it = |b: Box<dyn Backend>| {
+        boot_full(
+            &elf,
+            b,
+            Resources::new(1, 256 << 20),
+            FSREF_ARGS,
+            fsref_mounts(&img, &host),
+        )
+    };
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem,
+        out,
+        _backend,
+    } = boot_it(backend("interp").unwrap());
+    assert_eq!(kernel.run(vcpu, mem).unwrap(), 0, "{}", out.text());
+    let want = out.text().split_once("ready\n").unwrap().1.to_string();
+    assert_eq!(want.matches("same").count(), 3, "{want}");
+
+    for from in backends() {
+        let Some(b) = backend(from) else { continue };
+        let (snap, _) = snapshot_boot_at_ready(boot_it(b));
+        let info = nixvm::snapshot::info(&snap[..]).unwrap();
+        let needs: Vec<(&str, &str)> = info
+            .manifest
+            .needs
+            .iter()
+            .map(|n| (n.point.as_str(), n.kind.as_str()))
+            .collect();
+        assert_eq!(
+            needs,
+            [("/img", "image"), ("/ov", "image"), ("/host", "bind")],
+            "{:?}",
+            info.manifest.needs
+        );
+        assert!(info.manifest.needs[0].what.contains("root.sqfs"));
+        for target in backends() {
+            let Some((opts, _)) = restore_opts(&snap, from, target) else {
+                continue;
+            };
+            let (code, got) = restore_and_run_with(&snap, opts);
+            assert_eq!(
+                (code, got.as_str()),
+                (0, want.as_str()),
+                "{from} -> {target}"
+            );
+            eprintln!("snap_fsref: {from} -> {target}: ok");
+        }
+    }
+
+    // Taken with the images' digests: `verify` reads them whole; without,
+    // it says there is nothing to check against.
+    let take = |opts: SnapshotOptions| {
+        snapshot_boot_at_ready_with(boot_it(backend("interp").unwrap()), opts).0
+    };
+    let plain = take(SnapshotOptions::default());
+    let digested = take(SnapshotOptions::default().image_digests(true));
+    let verified = |snap: &[u8]| {
+        Kernel::restore(
+            snap,
+            RestoreOptions::default()
+                .backend(backend("interp").unwrap())
+                .verify(true),
+        )
+    };
+    assert!(verified(&digested).is_ok());
+    let err = verified(&plain).unwrap_err();
+    assert!(err.to_string().contains("no digest"), "{err}");
+
+    // The image rewritten (same contents, a new time): refused, naming it;
+    // forced, it restores.
+    std::thread::sleep(Duration::from_millis(20));
+    make_squashfs(
+        &img,
+        &[("a.txt", b"hello from the image\n"), ("b.bin", &big)],
+    );
+    let refused = |snap: &[u8], what: &str| {
+        let err = Kernel::restore(
+            snap,
+            RestoreOptions::default().backend(backend("interp").unwrap()),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, SnapshotError::Incompatible(_)) && msg.contains(what),
+            "{msg}"
+        );
+        msg
+    };
+    let msg = refused(&plain, img.to_str().unwrap());
+    assert!(msg.contains("changed"), "{msg}");
+    let (code, got) = restore_and_run_with(
+        &plain,
+        RestoreOptions::default()
+            .backend(backend("interp").unwrap())
+            .force(true),
+    );
+    assert_eq!((code, got.as_str()), (0, want.as_str()));
+
+    // Gone: refused, naming it.
+    std::fs::remove_file(&img).unwrap();
+    let msg = refused(&plain, img.to_str().unwrap());
+    assert!(msg.contains("isn't here"), "{msg}");
+    make_squashfs(
+        &img,
+        &[("a.txt", b"hello from the image\n"), ("b.bin", &big)],
+    );
+
+    // The host directory replaced by another at the same path: refused,
+    // naming it.
+    std::fs::rename(&host, dir.join("old-host")).unwrap();
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(host.join("c.txt"), b"a host file\n").unwrap();
+    let msg = refused(&plain, host.to_str().unwrap());
+    assert!(msg.contains("another one"), "{msg}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file served over HTTP on loopback, with ranges and an `ETag` the test
+/// can change: `(its URL, the ETag to serve)`.
+#[cfg(feature = "fetch")]
+fn serve_file(data: Vec<u8>) -> (String, Arc<Mutex<String>>) {
+    use std::io::{BufRead, BufReader};
+    let etag = Arc::new(Mutex::new("\"v1\"".to_string()));
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/data.bin", l.local_addr().unwrap());
+    let tag = Arc::clone(&etag);
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { continue };
+            let data = data.clone();
+            let tag = tag.lock().unwrap().clone();
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let mut from = None;
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        from = v.split('-').next().and_then(|n| n.parse::<usize>().ok());
+                    }
+                }
+                let head = match from {
+                    Some(f) => format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {f}-{}/{}\r\n\
+                         Content-Length: {}\r\n",
+                        data.len() - 1,
+                        data.len(),
+                        data.len() - f
+                    ),
+                    None => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", data.len()),
+                };
+                let body = &data[from.unwrap_or(0)..];
+                let _ = write!(
+                    c,
+                    "{head}ETag: {tag}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                );
+                let _ = c.write_all(body);
+            });
+        }
+    });
+    (url, etag)
+}
+
+/// A file of a URL (`urlfs`) is recorded by its URL and validators and
+/// opened again on restore; changed on the server (another `ETag`), the
+/// restore is refused naming the URL, unless forced.
+#[cfg(feature = "fetch")]
+#[test]
+fn url_files_restore_by_reference() {
+    let Some(elf) = program("snap_fsref") else {
+        return;
+    };
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i * 13 % 241) as u8).collect();
+    let (url, etag) = serve_file(data);
+    let client = nixvm::fs::UrlClient::new().address_policy(|_| true);
+    let boot_it = |b: Box<dyn Backend>| {
+        let mut fs = nixvm::fs::UrlFs::new();
+        fs.add("data.bin", client.open(&url).unwrap()).unwrap();
+        boot_full(
+            &elf,
+            b,
+            Resources::new(1, 256 << 20),
+            &["/urls/data.bin"],
+            vec![("/urls", Box::new(fs))],
+        )
+    };
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem,
+        out,
+        _backend,
+    } = boot_it(backend("interp").unwrap());
+    assert_eq!(kernel.run(vcpu, mem).unwrap(), 0, "{}", out.text());
+    let want = out.text().split_once("ready\n").unwrap().1.to_string();
+    assert!(want.contains("200000") && want.contains("same"), "{want}");
+    for from in ["kvm", "interp"] {
+        let Some(b) = backend(from) else { continue };
+        let (snap, _) = snapshot_boot_at_ready(boot_it(b));
+        let info = nixvm::snapshot::info(&snap[..]).unwrap();
+        assert_eq!(info.manifest.needs.len(), 1);
+        assert!(
+            info.manifest.needs[0].what.contains(&url),
+            "{:?}",
+            info.manifest.needs
+        );
+        assert!(info.manifest.needs[0].what.contains("\"v1\""));
+        for target in ["kvm", "interp"] {
+            let opts = |b| {
+                RestoreOptions::default()
+                    .backend(b)
+                    .url_client(client.clone())
+            };
+            let Some(b) = backend(target) else { continue };
+            // The interpreter's guest may have seen CPU features KVM's
+            // baseline lacks: forced past that check only.
+            let forced = match Kernel::restore(&snap[..], opts(b)) {
+                Err(SnapshotError::Incompatible(m)) if m.contains("CPU features") => true,
+                Err(e) => panic!("{from} -> {target}: {e}"),
+                Ok(_) => false,
+            };
+            let opts = opts(backend(target).unwrap()).force(forced);
+            let (code, got) = restore_and_run_with(&snap, opts);
+            assert_eq!(
+                (code, got.as_str()),
+                (0, want.as_str()),
+                "{from} -> {target}"
+            );
+            eprintln!("urlfs: {from} -> {target}: ok");
+        }
+        if from == "interp" {
+            *etag.lock().unwrap() = "\"v2\"".into();
+            let err = Kernel::restore(
+                &snap[..],
+                RestoreOptions::default()
+                    .backend(backend("interp").unwrap())
+                    .url_client(client.clone()),
+            )
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains(&url) && msg.contains("changed"), "{msg}");
+            let (code, got) = restore_and_run_with(
+                &snap,
+                RestoreOptions::default()
+                    .backend(backend("interp").unwrap())
+                    .url_client(client.clone())
+                    .force(true),
+            );
+            assert_eq!((code, got.as_str()), (0, want.as_str()));
+            *etag.lock().unwrap() = "\"v1\"".into();
+        }
     }
 }
 

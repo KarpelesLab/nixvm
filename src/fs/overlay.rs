@@ -502,20 +502,34 @@ impl MountFs for Overlay {
         "overlay"
     }
 
-    /// Its upper layer whole and its lower by reference, when they're a
-    /// tmpfs and a read-only host directory (its whiteouts live in the upper,
-    /// and what it caches of them is made again). Not a persistent one, whose
-    /// lock (`_lock`, held only to be dropped) says its upper is on the host.
+    /// Its upper layer whole and its lower by reference: a tmpfs upper over
+    /// a read-only host directory (the form every nixvm reads) or over any
+    /// filesystem a snapshot records by reference; a persistent overlay
+    /// (its lock, `_lock`, held only to be dropped, says its upper is on the
+    /// host) by its upper's path, over a lower by reference or an empty
+    /// tmpfs.
     #[allow(clippy::used_underscore_binding)]
     fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
-        match (self.lower.snapshot_ref()?, self.upper.snapshot_ref()?) {
-            (
-                super::SnapRef::Host {
+        use super::{FsSource, SnapRef};
+        let lower = match self.lower.snapshot_ref()? {
+            SnapRef::Host { root, read_only } => FsSource::Host { root, read_only },
+            SnapRef::Source(s) => s,
+            SnapRef::Tmpfs(t) if t.is_empty() => FsSource::Empty,
+            _ => return None,
+        };
+        match self.upper.snapshot_ref()? {
+            SnapRef::Tmpfs(upper) if self._lock.is_none() => Some(match lower {
+                FsSource::Host {
                     root,
                     read_only: true,
-                },
-                super::SnapRef::Tmpfs(upper),
-            ) if self._lock.is_none() => Some(super::SnapRef::Overlay { lower: root, upper }),
+                } => SnapRef::Overlay { lower: root, upper },
+                FsSource::Host { .. } => return None,
+                lower => SnapRef::OverlayOf { lower, upper },
+            }),
+            SnapRef::Host {
+                root,
+                read_only: false,
+            } if self._lock.is_some() => Some(SnapRef::Persistent { lower, upper: root }),
             _ => None,
         }
     }

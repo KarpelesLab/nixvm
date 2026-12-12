@@ -458,6 +458,153 @@ pub enum SnapRef<'a> {
         lower: std::path::PathBuf,
         upper: &'a TmpFs,
     },
+    /// A read-only filesystem made again on restore from what it refers to
+    /// (an OCI image by digest, an image file, the AzusaOS packages, URLs),
+    /// checked to be the same.
+    Source(FsSource),
+    /// A copy-on-write overlay of an in-memory upper (in the snapshot) over
+    /// a filesystem by reference.
+    OverlayOf { lower: FsSource, upper: &'a TmpFs },
+    /// A persistent overlay ([`Overlay::persistent`]): its upper a host
+    /// directory (by path and identity, as a bind), over a filesystem by
+    /// reference ([`FsSource::Empty`]: an empty in-memory one).
+    Persistent {
+        lower: FsSource,
+        upper: std::path::PathBuf,
+    },
+}
+
+/// What a read-only filesystem a snapshot records by reference is, and how
+/// to tell on restore that it is still the same ([`SnapRef::Source`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FsSource {
+    /// Nothing: an empty filesystem (a persistent overlay's lower).
+    Empty,
+    /// A host directory.
+    Host {
+        root: std::path::PathBuf,
+        read_only: bool,
+    },
+    /// An OCI image's root, flattened: its manifest's digest (the
+    /// platform's own manifest), the reference it was pulled by (or a local
+    /// image layout or archive) and the platform.
+    Oci {
+        reference: String,
+        digest: String,
+        platform: String,
+    },
+    /// An image file (squashfs, …) by path: its size, its modification
+    /// time, a digest of its first and last 64 KiB, and the digest of its
+    /// whole contents when known (an image cache's file is named by it).
+    ImageFile {
+        format: &'static str,
+        path: std::path::PathBuf,
+        size: u64,
+        mtime_ns: i64,
+        head: String,
+        digest: Option<String>,
+    },
+    /// The AzusaOS packages at `/pkg/main` (see [`ApkgRef`]).
+    Apkg(ApkgRef),
+    /// Files of URLs (`urlfs`), each with what tells its version.
+    Urls(Vec<UrlRef>),
+}
+
+/// The AzusaOS packages a guest saw ([`FsSource::Apkg`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ApkgRef {
+    /// Served by the host's own `/pkg/main` (an apkg daemon's mount): its
+    /// directory. Empty: by nixvm from the package index.
+    pub host_dir: std::path::PathBuf,
+    /// The index's cache directory, platform, release channel, repository.
+    pub cache_dir: std::path::PathBuf,
+    pub platform: String,
+    pub channel: String,
+    pub prefix: String,
+    /// The index's version stamp (empty in host mode).
+    pub version: String,
+    /// The top-level names the guest looked up, each with the package's
+    /// full name it resolved to (empty: nothing there, or `ld.so.cache`),
+    /// in the order they were first resolved.
+    pub names: Vec<(String, String)>,
+}
+
+/// One file of [`FsSource::Urls`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UrlRef {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    /// A digest of its contents, for a file read whole (from a server that
+    /// ignores ranges), whose validators may be missing.
+    pub digest: Option<String>,
+}
+
+impl FsSource {
+    /// Its kind's name, as a snapshot records it: `empty`, `bind`, `oci`,
+    /// `image`, `apkg`, `urlfs`.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Host { .. } => "bind",
+            Self::Oci { .. } => "oci",
+            Self::ImageFile { .. } => "image",
+            Self::Apkg(_) => "apkg",
+            Self::Urls(_) => "urlfs",
+        }
+    }
+}
+
+/// The SHA-256, in hex, of `path`'s length, first 64 KiB and last 64 KiB:
+/// what tells an image file from another of the same size and time without
+/// reading it all ([`FsSource::ImageFile`]).
+///
+/// # Errors
+/// Reading the file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn head_digest(path: &std::path::Path) -> io::Result<String> {
+    use std::io::{Read as _, Seek as _};
+    const PART: u64 = 64 << 10;
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut h = crate::image::Sha256::new();
+    h.update(&len.to_le_bytes());
+    let mut part = Vec::new();
+    (&mut f).take(PART).read_to_end(&mut part)?;
+    h.update(&part);
+    if len > PART {
+        f.seek(std::io::SeekFrom::Start(len.saturating_sub(PART).max(PART)))?;
+        part.clear();
+        f.take(PART).read_to_end(&mut part)?;
+        h.update(&part);
+    }
+    Ok(crate::image::hex(&h.finalize()))
+}
+
+/// The SHA-256 of all of `path`, in hex.
+///
+/// # Errors
+/// Reading the file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file_digest(path: &std::path::Path) -> io::Result<String> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = crate::image::Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(crate::image::hex(&h.finalize()))
 }
 
 fn erofs() -> io::Error {

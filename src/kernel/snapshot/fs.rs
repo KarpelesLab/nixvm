@@ -1,0 +1,550 @@
+//! Filesystems a snapshot records by reference (area filesystems,
+//! docs/snapshot.md § 6): what's read-only and lives outside the machine —
+//! an OCI image's root (by its manifest's digest), an image file (by path,
+//! size, time and the digest of its ends, or of all of it), the AzusaOS
+//! packages at `/pkg/main` (the names the guest looked up and the packages
+//! they led to, and the index's version), files of URLs (by URL and the
+//! validators the server gave) — and a persistent overlay's upper on a host
+//! directory (by path and identity, as a bind). The manifest lists them all
+//! ([`img::NeedSummary`]); a restore makes each again, checking it is what
+//! it was, and refuses naming every one that isn't there or changed
+//! (unless forced).
+
+use std::collections::BTreeMap;
+
+use super::{RestoreOptions, SnapshotError, host_id};
+
+/// What of the [`RestoreOptions`] making filesystems again takes.
+pub(super) struct SourceOpts {
+    force: bool,
+    verify: bool,
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+    url_client: Option<crate::fs::UrlClient>,
+}
+
+impl SourceOpts {
+    pub(super) fn of(o: &RestoreOptions) -> Self {
+        Self {
+            force: o.force,
+            verify: o.verify,
+            #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+            url_client: o.url_client.clone(),
+        }
+    }
+}
+use crate::fs::{FsSource, MountFs, SnapRef};
+use crate::snapshot::image as img;
+
+/// The kind a snapshot gives a mounted filesystem ([`img::FsTree::kind`]).
+/// A tmpfs upper over a read-only host directory stays `overlay`, the form
+/// every nixvm reads; over anything else by reference it is
+/// `overlay+<kind>`, which an older nixvm refuses by name.
+pub(super) fn kind_name(r: &SnapRef<'_>) -> String {
+    match r {
+        SnapRef::Tmpfs(_) => "tmpfs".into(),
+        SnapRef::Synthetic(k) => (*k).to_string(),
+        SnapRef::Host { .. } => "bind".into(),
+        SnapRef::Overlay { .. } => "overlay".into(),
+        SnapRef::Source(s) => s.kind().into(),
+        SnapRef::OverlayOf { lower, .. } => format!("overlay+{}", lower.kind()),
+        SnapRef::Persistent { .. } => "persistent-overlay".into(),
+    }
+}
+
+/// Whether a filesystem of `kind` has an in-memory tree in the snapshot
+/// (its own, or an overlay's upper).
+pub(super) fn in_memory(kind: &str) -> bool {
+    kind == "tmpfs" || kind == "overlay" || kind.starts_with("overlay+")
+}
+
+/// `s` as a snapshot records it.
+pub(super) fn source_image(s: &FsSource) -> img::FsSourceImage {
+    let mut i = img::FsSourceImage {
+        kind: s.kind().into(),
+        ..img::FsSourceImage::default()
+    };
+    match s {
+        FsSource::Host { root, read_only } => {
+            i.path = root.to_string_lossy().into_owned();
+            i.read_only = *read_only;
+        }
+        FsSource::Oci {
+            reference,
+            digest,
+            platform,
+        } => {
+            i.reference.clone_from(reference);
+            i.digest.clone_from(digest);
+            i.platform.clone_from(platform);
+        }
+        FsSource::ImageFile {
+            format,
+            path,
+            size,
+            mtime_ns,
+            head,
+            digest,
+        } => {
+            i.reference = (*format).to_string();
+            i.path = path.to_string_lossy().into_owned();
+            i.size = *size;
+            i.mtime_ns = *mtime_ns;
+            i.head_digest.clone_from(head);
+            i.digest = digest.clone().unwrap_or_default();
+        }
+        FsSource::Apkg(a) => {
+            i.path = a.cache_dir.to_string_lossy().into_owned();
+            i.host_dir = a.host_dir.to_string_lossy().into_owned();
+            i.platform.clone_from(&a.platform);
+            i.channel.clone_from(&a.channel);
+            i.prefix.clone_from(&a.prefix);
+            i.version.clone_from(&a.version);
+            i.names.clone_from(&a.names);
+        }
+        FsSource::Urls(files) => {
+            i.urls = files
+                .iter()
+                .map(|f| img::UrlRefImage {
+                    name: f.name.clone(),
+                    url: f.url.clone(),
+                    size: f.size,
+                    etag: f.etag.clone(),
+                    last_modified: f.last_modified.clone(),
+                    digest: f.digest.clone(),
+                })
+                .collect();
+        }
+        _ => {}
+    }
+    i
+}
+
+/// [`source_image`] with the whole file's digest worked out for an image
+/// file that has none recorded, when asked ([`super::SnapshotOptions`]).
+pub(super) fn source_image_digested(s: &FsSource, digest: bool) -> img::FsSourceImage {
+    let mut i = source_image(s);
+    #[cfg(not(target_arch = "wasm32"))]
+    if digest && i.kind == "image" && i.digest.is_empty() {
+        i.digest = crate::fs::file_digest(std::path::Path::new(&i.path)).unwrap_or_default();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = digest;
+    i
+}
+
+/// What a source is, in words: for the manifest's list of needs, and the
+/// errors of a restore.
+pub(super) fn describe(s: &img::FsSourceImage) -> String {
+    match s.kind.as_str() {
+        "bind" => format!(
+            "the host directory {}{}",
+            s.path,
+            if s.read_only { " (read-only)" } else { "" }
+        ),
+        "oci" => format!(
+            "the OCI image {} (manifest {}, {})",
+            s.reference, s.digest, s.platform
+        ),
+        "image" => format!(
+            "the {} image file {} ({} bytes{})",
+            s.reference,
+            s.path,
+            s.size,
+            if s.digest.is_empty() {
+                String::new()
+            } else {
+                format!(", sha256:{}", s.digest)
+            }
+        ),
+        "apkg" => {
+            let pkgs: Vec<&str> = s
+                .names
+                .iter()
+                .filter(|(_, f)| !f.is_empty())
+                .map(|(_, f)| f.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            format!(
+                "the AzusaOS packages ({}{}) {}",
+                if s.host_dir.is_empty() {
+                    format!("index {} of {}", short(&s.version), s.platform)
+                } else {
+                    format!("the host's {}", s.host_dir)
+                },
+                if s.host_dir.is_empty() {
+                    String::new()
+                } else {
+                    format!(", or the index of {}", s.platform)
+                },
+                if pkgs.is_empty() {
+                    "none looked up".into()
+                } else {
+                    pkgs.join(", ")
+                }
+            )
+        }
+        "urlfs" => {
+            let urls: Vec<String> = s
+                .urls
+                .iter()
+                .map(|u| {
+                    format!(
+                        "{} ({} bytes{})",
+                        u.url,
+                        u.size,
+                        u.etag
+                            .as_deref()
+                            .map(|e| format!(", ETag {e}"))
+                            .or_else(|| {
+                                u.last_modified
+                                    .as_deref()
+                                    .map(|d| format!(", Last-Modified {d}"))
+                            })
+                            .unwrap_or_default()
+                    )
+                })
+                .collect();
+            format!("the URLs {}", urls.join(", "))
+        }
+        "empty" => "nothing".into(),
+        other => format!("a {other} filesystem"),
+    }
+}
+
+/// An index's version stamp, short.
+fn short(v: &str) -> &str {
+    v.get(..16).unwrap_or(v)
+}
+
+/// What a mount of `r` at `point` needs from outside the snapshot, if
+/// anything (the manifest lists it: [`img::Manifest::needs`]).
+pub(super) fn need(point: &str, r: &SnapRef<'_>) -> Option<img::NeedSummary> {
+    let (kind, what) = match r {
+        SnapRef::Tmpfs(_) | SnapRef::Synthetic(_) => return None,
+        SnapRef::Host { root, read_only } => (
+            "bind".to_string(),
+            describe(&source_image(&FsSource::Host {
+                root: root.clone(),
+                read_only: *read_only,
+            })),
+        ),
+        SnapRef::Overlay { lower, .. } => (
+            "bind".to_string(),
+            describe(&source_image(&FsSource::Host {
+                root: lower.clone(),
+                read_only: true,
+            })),
+        ),
+        SnapRef::Source(s) | SnapRef::OverlayOf { lower: s, .. } => {
+            (s.kind().to_string(), describe(&source_image(s)))
+        }
+        SnapRef::Persistent { lower, upper } => (
+            "persistent-overlay".to_string(),
+            format!(
+                "the host directory {} (its upper layer) over {}",
+                upper.display(),
+                describe(&source_image(lower))
+            ),
+        ),
+    };
+    Some(img::NeedSummary {
+        point: point.to_string(),
+        kind,
+        what,
+    })
+}
+
+/// Make again, and check, every filesystem by reference the snapshot's
+/// trees name (a mount's own, or an overlay's lower layer), by tree index.
+/// Every one that isn't there or changed is named in the error, not only
+/// the first.
+pub(super) fn open_sources(
+    trees: &[Option<img::FsTree>],
+    opts: &SourceOpts,
+) -> Result<BTreeMap<u32, Box<dyn MountFs>>, SnapshotError> {
+    let mut out = BTreeMap::new();
+    let mut missing = Vec::new();
+    for (i, t) in trees.iter().enumerate() {
+        let Some(t) = t else { continue };
+        let Some(src) = &t.source else { continue };
+        match open_source(src, opts) {
+            Ok(fs) => {
+                out.insert(i as u32, fs);
+            }
+            Err(why) => missing.push(why),
+        }
+    }
+    if missing.is_empty() {
+        Ok(out)
+    } else {
+        Err(SnapshotError::Incompatible(format!(
+            "it needs what this host doesn't have as it was: {}",
+            missing.join("; ")
+        )))
+    }
+}
+
+/// Make `s` again, checked: what's wrong, in words, if it can't be.
+fn open_source(s: &img::FsSourceImage, opts: &SourceOpts) -> Result<Box<dyn MountFs>, String> {
+    let force = opts.force;
+    match s.kind.as_str() {
+        "empty" => Ok(Box::new(crate::fs::TmpFs::new())),
+        #[cfg(any(unix, nixvm_linux))]
+        "bind" => {
+            let here = host_id(std::path::Path::new(&s.path));
+            if here.is_empty() {
+                return Err(format!("{} isn't here", describe(s)));
+            }
+            Ok(if s.read_only {
+                Box::new(crate::fs::Passthrough::read_only(&s.path))
+            } else {
+                Box::new(crate::fs::Passthrough::new(&s.path))
+            })
+        }
+        #[cfg(feature = "fstool")]
+        "image" => open_image(s, force, opts.verify),
+        #[cfg(feature = "oci")]
+        "oci" => open_oci(s),
+        #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
+        "apkg" => open_apkg(s, force),
+        #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+        "urlfs" => open_urls(s, opts),
+        other => {
+            // (What the kinds this build lacks would have looked at.)
+            let _ = (force, opts.verify);
+            Err(format!(
+                "{} (this nixvm can't make a {other} filesystem: built without its feature?)",
+                describe(s)
+            ))
+        }
+    }
+}
+
+/// An image file, checked by size, time and the digest of its ends (or,
+/// with `verify`, of all of it).
+#[cfg(feature = "fstool")]
+fn open_image(
+    s: &img::FsSourceImage,
+    force: bool,
+    verify: bool,
+) -> Result<Box<dyn MountFs>, String> {
+    let path = std::path::Path::new(&s.path);
+    if s.reference != "squashfs" {
+        return Err(format!("{}: a format this nixvm can't mount", describe(s)));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let m = std::fs::metadata(path).map_err(|e| format!("{} isn't here ({e})", describe(s)))?;
+        let mtime_ns = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
+        let mut changed = Vec::new();
+        if m.len() != s.size {
+            changed.push(format!("its size is {} now", m.len()));
+        }
+        if mtime_ns != s.mtime_ns {
+            changed.push("its modification time differs".to_string());
+        }
+        if changed.is_empty() {
+            match crate::fs::head_digest(path) {
+                Ok(h) if h == s.head_digest => {}
+                Ok(_) => changed.push("its contents differ".into()),
+                Err(e) => return Err(format!("{}: {e}", describe(s))),
+            }
+        }
+        if verify && changed.is_empty() {
+            if s.digest.is_empty() {
+                return Err(format!(
+                    "{}: the snapshot holds no digest of all of it to verify it against (it \
+                     was taken without one: SnapshotOptions::image_digests)",
+                    describe(s)
+                ));
+            }
+            match crate::fs::file_digest(path) {
+                Ok(d) if d == s.digest => {}
+                Ok(d) => changed.push(format!("its contents differ (sha256:{d})")),
+                Err(e) => return Err(format!("{}: {e}", describe(s))),
+            }
+        }
+        if !changed.is_empty() && !force {
+            return Err(format!(
+                "{} changed: {} (restore with force to use it as it is)",
+                describe(s),
+                changed.join(", ")
+            ));
+        }
+    }
+    crate::fs::FsToolMount::open_squashfs(path)
+        .map(|f| Box::new(f) as Box<dyn MountFs>)
+        .map_err(|e| format!("{}: {e}", describe(s)))
+}
+
+/// An OCI image's root, by its manifest's digest: from the local layout or
+/// archive it was loaded from, or pulled by digest (the blob cache answers
+/// what it has, so an image pulled before needs no network).
+#[cfg(feature = "oci")]
+fn open_oci(s: &img::FsSourceImage) -> Result<Box<dyn MountFs>, String> {
+    use crate::oci::{Image, Platform, Reference};
+    let platform = Platform::from_name(&s.platform).unwrap_or(Platform::Amd64);
+    let local = std::path::Path::new(&s.reference);
+    let image = if s.reference.starts_with('/') && local.exists() {
+        if local.is_dir() {
+            Image::from_dir_for(local, platform)
+        } else {
+            std::fs::read(local)
+                .map_err(crate::oci::OciError::from)
+                .and_then(|b| Image::from_archive_for(&b, platform))
+        }
+        .map_err(|e| format!("{}: {e}", describe(s)))?
+    } else {
+        let r = Reference::parse(&s.reference).map_err(|e| format!("{}: {e}", describe(s)))?;
+        let by_digest = format!("{}/{}@{}", r.registry, r.repository, s.digest);
+        pull_oci(&by_digest, platform).map_err(|e| format!("{} can't be had: {e}", describe(s)))?
+    };
+    match image.digest.as_deref() {
+        Some(d) if d == s.digest => {}
+        other => {
+            return Err(format!(
+                "{} is another image now (manifest {})",
+                describe(s),
+                other.unwrap_or("unknown")
+            ));
+        }
+    }
+    image
+        .root_fs(&s.reference)
+        .map(|f| Box::new(f) as Box<dyn MountFs>)
+        .map_err(|e| format!("{}: {e}", describe(s)))
+}
+
+#[cfg(all(feature = "oci", feature = "fetch", not(target_arch = "wasm32")))]
+fn pull_oci(name: &str, p: crate::oci::Platform) -> Result<crate::oci::Image, String> {
+    crate::oci::pull_platform(name, p).map_err(|e| e.to_string())
+}
+
+#[cfg(all(
+    feature = "oci",
+    not(all(feature = "fetch", not(target_arch = "wasm32")))
+))]
+fn pull_oci(_: &str, _: crate::oci::Platform) -> Result<crate::oci::Image, String> {
+    Err("pulling it needs the `fetch` feature".into())
+}
+
+/// The AzusaOS packages: the host's own `/pkg/main` if they were served by
+/// it and it's still there with every name the guest looked up leading
+/// where it did (and `NIXVM_HOST_PKG` doesn't say no), else nixvm's own,
+/// from the index, each name held to the package it led to.
+#[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
+fn open_apkg(s: &img::FsSourceImage, force: bool) -> Result<Box<dyn MountFs>, String> {
+    use crate::azusa::{self, HostPkg};
+    let arch = match s.platform.as_str() {
+        "linux.arm64" => crate::Arch::Aarch64,
+        _ => crate::Arch::X86_64,
+    };
+    let template = crate::fs::ApkgRef {
+        cache_dir: std::path::PathBuf::from(&s.path),
+        platform: s.platform.clone(),
+        channel: s.channel.clone(),
+        prefix: s.prefix.clone(),
+        ..crate::fs::ApkgRef::default()
+    };
+    #[cfg(any(unix, nixvm_linux))]
+    if !s.host_dir.is_empty()
+        && HostPkg::from_env() != HostPkg::Off
+        && azusa::host::detect(arch).is_some_and(|d| d.to_string_lossy() == s.host_dir)
+    {
+        let dir = std::path::Path::new(&s.host_dir);
+        let same = s.names.iter().all(|(name, full)| {
+            if full.is_empty() || name == full {
+                full.is_empty() || dir.join(full).is_dir()
+            } else {
+                azusa::host::full_name(dir, name).is_ok_and(|t| t == *full)
+            }
+        });
+        if same {
+            return Ok(Box::new(azusa::host::mount(dir).snapshot_as_apkg(template)));
+        }
+    }
+    let cache = if std::path::Path::new(&s.path).is_dir() {
+        std::path::PathBuf::from(&s.path)
+    } else {
+        azusa::default_cache_dir()
+    };
+    let opts = azusa::OpenOptions {
+        arch,
+        channel: if s.channel.is_empty() {
+            azusa::apkg::DEFAULT_CHANNEL.into()
+        } else {
+            s.channel.clone()
+        },
+        prefix: if s.prefix.is_empty() {
+            azusa::apkg::DEFAULT_PREFIX.into()
+        } else {
+            s.prefix.clone()
+        },
+        // The index as it is: a newer one is fine, every name is held to
+        // what it was.
+        update_after: None,
+        offline: false,
+        #[cfg(any(unix, nixvm_linux))]
+        host_pkg: HostPkg::Off,
+    };
+    let az = azusa::open_with(&cache, &opts)
+        .map_err(|e| format!("{}: the package index can't be opened: {e}", describe(s)))?;
+    let db = az
+        .db()
+        .ok_or_else(|| format!("{}: no package index", describe(s)))?;
+    let mut fs = crate::fs::ApkgFs::new(db.clone());
+    if let Err(pkg) = fs.pin(&s.names) {
+        if !force {
+            return Err(format!(
+                "{}: the package {pkg} isn't in the index (restore with force to resolve its \
+                 names afresh)",
+                describe(s)
+            ));
+        }
+        fs = crate::fs::ApkgFs::new(db.clone());
+    }
+    Ok(Box::new(fs))
+}
+
+/// Files of URLs, each opened again and checked to be the version it was.
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+fn open_urls(s: &img::FsSourceImage, opts: &SourceOpts) -> Result<Box<dyn MountFs>, String> {
+    let client = opts.url_client.clone().unwrap_or_default();
+    let mut fs = crate::fs::UrlFs::new();
+    let mut bad = Vec::new();
+    for u in &s.urls {
+        let r = crate::fs::UrlRef {
+            name: u.name.clone(),
+            url: u.url.clone(),
+            size: u.size,
+            etag: u.etag.clone(),
+            last_modified: u.last_modified.clone(),
+            digest: u.digest.clone(),
+        };
+        match client.open(&u.url) {
+            Ok(f) => {
+                if let Err(why) = f.same_as(&r)
+                    && !opts.force
+                {
+                    bad.push(format!("the URL {} changed: {why}", u.url));
+                    continue;
+                }
+                let _ = fs.add(u.name.clone(), f);
+            }
+            Err(e) => bad.push(format!("the URL {} can't be opened: {e}", u.url)),
+        }
+    }
+    if bad.is_empty() {
+        Ok(Box::new(fs))
+    } else {
+        Err(format!(
+            "{} (restore with force to use what they are now)",
+            bad.join("; ")
+        ))
+    }
+}

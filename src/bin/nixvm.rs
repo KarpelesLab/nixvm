@@ -1148,6 +1148,12 @@ fn print_snapshot_report(rep: &nixvm::snapshot::report::Report) {
     for (point, kind) in &rep.mounts {
         println!("  {point:<20} {kind}");
     }
+    if !m.needs.is_empty() {
+        println!("needs (from outside the snapshot, to restore):");
+        for n in &m.needs {
+            println!("  {:<20} {}", n.point, n.what);
+        }
+    }
     println!("processes:");
     // As a tree: each under its parent.
     let pids: std::collections::BTreeSet<i32> = rep.processes.iter().map(|p| p.pid).collect();
@@ -1494,6 +1500,7 @@ fn cmd_restore(args: &[String]) -> ExitCode {
         match a.as_str() {
             "--interp" => interp = true,
             "--force" => opts = opts.force(true),
+            "--verify" => opts = opts.verify(true),
             "--no-network" => opts = opts.loopback_only(true),
             "--cpus" => {
                 let Some(n) = args.get(i + 1).and_then(|s| parse_cpus(s)) else {
@@ -1547,7 +1554,7 @@ fn cmd_restore(args: &[String]) -> ExitCode {
     }
     let Some(path) = path else {
         eprintln!(
-            "usage: nixvm restore [--interp] [--cpus <n>] [--mem <size>] [--force]\n                     \
+            "usage: nixvm restore [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify]\n                     \
              [--allow-host <name>]... [--no-network] [--control <socket>]\n                     \
              [--snapshot-on-exit <file>] [--snapshot-on-failure <file>] <file>|-"
         );
@@ -1663,7 +1670,7 @@ fn print_usage() {
          nixvm snapshot extract <file>|- <guest path> [<host file>]\n    \
          nixvm snapshot take --control <socket> [--stop] <file>|-\n    \
          nixvm ctl --control <socket> status | stop | set-cpus <n> | set-memory <size>\n    \
-         nixvm restore [--interp] [--cpus <n>] [--mem <size>] [--force] [--allow-host <name>]...\n              \
+         nixvm restore [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify] [--allow-host <name>]...\n              \
                    [--no-network] [--control <socket>] [--snapshot-on-exit <file>]\n              \
                    [--snapshot-on-failure <file>] <file>|-\n    \
          nixvm version\n    \

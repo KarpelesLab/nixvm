@@ -342,6 +342,12 @@ impl Default for TmpFs {
 }
 
 impl TmpFs {
+    /// Whether it holds nothing but its root directory.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.len() <= 1
+    }
+
     #[must_use]
     pub fn new() -> Self {
         let mut nodes = BTreeMap::new();

@@ -849,9 +849,13 @@ impl Sandbox {
         #[cfg(feature = "oci")]
         let lower = match &image {
             Some(img) => {
-                let tar = img.rootfs_tar()?;
-                let fs = crate::fs::FsToolMount::from_tar(&tar)
-                    .map_err(|e| Error::Config(format!("build the image's root: {e}")))?;
+                let name = match &self.config.root {
+                    RootSource::Oci(name) => name.as_str(),
+                    _ => "",
+                };
+                let fs = img
+                    .root_fs(name)
+                    .map_err(|e| Error::Config(e.to_string()))?;
                 Some(Box::new(fs) as Box<dyn MountFs>)
             }
             None => self.resolve_lower()?,

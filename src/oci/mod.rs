@@ -244,6 +244,37 @@ impl Image {
         flatten(&self.layers)
     }
 
+    /// The root filesystem as a guest mounts it: the layers flattened into
+    /// an in-memory squashfs, read-only. With its manifest's digest known
+    /// (pulled, or loaded from a layout naming it), a snapshot records it by
+    /// that digest and `name` (how it was named: a reference, or a local
+    /// layout or archive), and a restore makes it again from the image.
+    ///
+    /// # Errors
+    /// [`OciError::Layer`] for a layer that isn't a readable tar, or the
+    /// squashfs can't be built.
+    pub fn root_fs(&self, name: &str) -> Result<crate::fs::FsToolMount, OciError> {
+        let tar = self.rootfs_tar()?;
+        let fs = crate::fs::FsToolMount::from_tar(&tar)
+            .map_err(|e| OciError::Layer(format!("build the image's root: {e}")))?;
+        // A local layout or archive by its full path.
+        #[cfg(not(target_arch = "wasm32"))]
+        let name = match std::fs::canonicalize(name) {
+            Ok(p) if !name.is_empty() => p.to_string_lossy().into_owned(),
+            _ => name.to_string(),
+        };
+        #[cfg(target_arch = "wasm32")]
+        let name = name.to_string();
+        Ok(match &self.digest {
+            Some(d) => fs.with_origin(crate::fs::FsSource::Oci {
+                reference: name,
+                digest: d.clone(),
+                platform: self.config.architecture.clone(),
+            }),
+            None => fs,
+        })
+    }
+
     /// Load an image from an archive: `docker save` output (optionally
     /// gzipped) or an OCI image layout as a tar. Where it holds several
     /// platforms, `arch`'s is taken.

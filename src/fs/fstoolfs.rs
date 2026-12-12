@@ -39,6 +39,9 @@ pub struct FsToolMount {
     read_only: bool,
     /// The VM's disk the image is (see [`super::blockdev`]), once mounted.
     disk: Option<u64>,
+    /// What it was made from, for a snapshot to record it by
+    /// ([`FsToolMount::with_origin`]); `None`: it can't be.
+    origin: Option<super::FsSource>,
 }
 
 impl std::fmt::Debug for FsToolMount {
@@ -157,7 +160,31 @@ impl FsToolMount {
             dev: Box::new(dev),
             read_only: true,
             disk: None,
+            origin: image_file("squashfs", path, None),
         })
+    }
+
+    /// Say what this filesystem was made from, for a snapshot to record it
+    /// by and a restore to make it again from ([`super::SnapRef::Source`]):
+    /// an image file opened is recorded by itself already; one built in
+    /// memory (from an OCI image's layers, say) is recorded only when its
+    /// maker says what it is.
+    #[must_use]
+    pub fn with_origin(mut self, origin: super::FsSource) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    /// [`FsToolMount::open_squashfs`], recording the digest of the whole
+    /// file (`sha256` hex) as known (an image cache's file is named by it),
+    /// so a restore can check all of it.
+    ///
+    /// # Errors
+    /// As [`FsToolMount::open_squashfs`].
+    pub fn open_squashfs_with_digest(path: &Path, sha256: &str) -> io::Result<Self> {
+        let mut fs = Self::open_squashfs(path)?;
+        fs.origin = image_file("squashfs", path, Some(sha256.to_string()));
+        Ok(fs)
     }
 
     /// Open a **squashfs** image held entirely in memory, read-only. The image
@@ -176,6 +203,7 @@ impl FsToolMount {
             dev,
             read_only: true,
             disk: None,
+            origin: None,
         })
     }
 
@@ -207,6 +235,7 @@ impl FsToolMount {
             dev,
             read_only: true,
             disk: None,
+            origin: None,
         })
     }
 
@@ -270,6 +299,7 @@ impl FsToolMount {
             dev: Box::new(dev),
             read_only: false,
             disk: None,
+            origin: None,
         })
     }
 
@@ -317,9 +347,47 @@ fn einval() -> io::Error {
     io::Error::from_raw_os_error(22) // EINVAL
 }
 
+/// An image file at `path` as a snapshot records it: its size, time and the
+/// digest of its ends, taken as it's opened (what the filesystem serves).
+#[cfg(not(target_arch = "wasm32"))]
+fn image_file(
+    format: &'static str,
+    path: &Path,
+    digest: Option<String>,
+) -> Option<super::FsSource> {
+    let m = std::fs::metadata(path).ok()?;
+    let mtime_ns = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
+    Some(super::FsSource::ImageFile {
+        format,
+        path: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        size: m.len(),
+        mtime_ns,
+        head: super::head_digest(path).ok()?,
+        digest,
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn image_file(_: &'static str, _: &Path, _: Option<String>) -> Option<super::FsSource> {
+    None
+}
+
 impl MountFs for FsToolMount {
     fn fs_type(&self) -> &'static str {
         "squashfs"
+    }
+
+    /// By what it was made from ([`FsToolMount::with_origin`]), if it's
+    /// read-only and that is known.
+    fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
+        self.origin
+            .clone()
+            .filter(|_| self.read_only)
+            .map(super::SnapRef::Source)
     }
 
     fn attach_disks(&mut self, disks: &super::blockdev::SharedDisks) {

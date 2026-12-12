@@ -456,7 +456,15 @@ impl Azusa {
         match &self.pkgs {
             Pkgs::Db(db) => Box::new(ApkgFs::new(db.clone())),
             #[cfg(any(unix, nixvm_linux))]
-            Pkgs::Host { dir, .. } => Box::new(host::mount(dir)),
+            Pkgs::Host { dir, .. } => {
+                Box::new(host::mount(dir).snapshot_as_apkg(crate::fs::ApkgRef {
+                    cache_dir: self.cache.clone(),
+                    platform: platform(self.arch).to_string(),
+                    channel: apkg::DEFAULT_CHANNEL.to_string(),
+                    prefix: apkg::DEFAULT_PREFIX.to_string(),
+                    ..crate::fs::ApkgRef::default()
+                }))
+            }
             #[cfg(not(any(unix, nixvm_linux)))]
             Pkgs::Host { .. } => unreachable!("no host packages off unix"),
         }

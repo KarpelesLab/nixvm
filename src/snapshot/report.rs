@@ -347,7 +347,7 @@ pub fn ls(r: impl Read, path: &str) -> Result<Option<Vec<Entry>>, SnapshotError>
 
 impl Report {
     /// The report as JSON (an object: `snapshot`, `machine`, `mounts`,
-    /// `processes`), for tools.
+    /// `needs`, `processes`), for tools.
     #[must_use]
     pub fn to_json(&self) -> String {
         let m = &self.manifest;
@@ -382,6 +382,19 @@ impl Report {
             .map(|(p, t)| format!("{{\"point\": {}, \"type\": {}}}", js(p), js(t)))
             .collect();
         let _ = writeln!(j, "  \"mounts\": [{}],", mounts.join(", "));
+        let needs: Vec<String> = m
+            .needs
+            .iter()
+            .map(|n| {
+                format!(
+                    "{{\"point\": {}, \"kind\": {}, \"what\": {}}}",
+                    js(&n.point),
+                    js(&n.kind),
+                    js(&n.what)
+                )
+            })
+            .collect();
+        let _ = writeln!(j, "  \"needs\": [{}],", needs.join(", "));
         j += "  \"processes\": [";
         for (i, p) in self.processes.iter().enumerate() {
             if i > 0 {

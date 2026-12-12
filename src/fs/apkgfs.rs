@@ -78,6 +78,14 @@ pub struct ApkgFs {
     known: HashMap<String, Known>,
     /// Entries memoized in [`ApkgFs::known`], all packages together.
     entries: usize,
+    /// The top-level names that resolved, each with the package's full name
+    /// it resolved to (empty: `ld.so.cache`), in the order they first did:
+    /// what a snapshot records ([`MountFs::snapshot_ref`]).
+    seen: Vec<(String, String)>,
+    /// Names a restore holds to what they resolved to before
+    /// ([`ApkgFs::pin`]): answered before [`ApkgFs::top`]'s memo, and never
+    /// forgotten.
+    pinned: HashMap<String, Top>,
 }
 
 /// What one package's tree was found to hold, memoized. Paths are relative
@@ -135,11 +143,48 @@ impl ApkgFs {
             top: HashMap::new(),
             known: HashMap::new(),
             entries: 0,
+            seen: Vec::new(),
+            pinned: HashMap::new(),
         }
+    }
+
+    /// Hold each top-level name of `names` to the package (full name) it
+    /// resolved to in the machine a snapshot was taken of, whatever the
+    /// index says now (a newer one may name a newer version): the names in
+    /// the order they first resolved, so packages get the inode numbers
+    /// they had where nothing else was looked up first. A full name
+    /// empty is `ld.so.cache`'s (looked up as usual).
+    ///
+    /// # Errors
+    /// The first package the index doesn't have (any more), by its full
+    /// name.
+    pub fn pin(&mut self, names: &[(String, String)]) -> Result<(), String> {
+        for (name, full) in names {
+            if full.is_empty() {
+                continue;
+            }
+            let tree = match self.src.lookup(full) {
+                Ok(Top::Root(t)) => t,
+                Ok(_) => return Err(full.clone()),
+                Err(e) => return Err(format!("{full} ({e})")),
+            };
+            let top = if name == full {
+                Top::Root(tree)
+            } else {
+                let ino = tree.ino();
+                Top::Link(tree, ino)
+            };
+            self.pinned.insert(name.clone(), top);
+            self.seen.push((name.clone(), full.clone()));
+        }
+        Ok(())
     }
 
     /// What the top-level `name` is, memoized.
     fn top(&mut self, name: &str) -> io::Result<Top> {
+        if let Some(t) = self.pinned.get(name) {
+            return Ok(t.clone());
+        }
         if let Some(t) = self.top.get(name) {
             return t.clone().ok_or_else(|| errno(ENOENT));
         }
@@ -147,7 +192,16 @@ impl ApkgFs {
         // Only a definite answer is kept: a download that failed may work
         // the next time.
         match &r {
-            Ok(t) => self.remember_top(name, Some(t.clone())),
+            Ok(t) => {
+                if !self.seen.iter().any(|(n, _)| n == name) {
+                    let full = match t {
+                        Top::Ldso(_) => String::new(),
+                        Top::Root(p) | Top::Link(p, _) => p.name().to_string(),
+                    };
+                    self.seen.push((name.to_string(), full));
+                }
+                self.remember_top(name, Some(t.clone()));
+            }
             Err(e) if e.raw_os_error() == Some(ENOENT) => self.remember_top(name, None),
             Err(_) => {}
         }
@@ -316,6 +370,14 @@ impl MountFs for ApkgFs {
         "fuse.apkg"
     }
 
+    /// The packages it serves (the index) and the names the guest looked
+    /// up in it, with what each resolved to.
+    fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
+        let mut r = self.src.describe()?;
+        r.names.clone_from(&self.seen);
+        Some(super::SnapRef::Source(super::FsSource::Apkg(r)))
+    }
+
     fn stat(&mut self, rel: &str) -> Option<Attrs> {
         let (name, path) = split(rel);
         if name.is_empty() {
@@ -457,12 +519,20 @@ trait Source: Send + Sync + fmt::Debug {
     fn lookup(&self, name: &str) -> io::Result<Top>;
     /// Answer an apkg query (see [`IoctlHandler::ioctl`]).
     fn ioctl(&self, cmd: u32, input: &[u8]) -> Result<Vec<u8>, i32>;
+    /// Which packages these are, for a snapshot; `None`: it can't say.
+    fn describe(&self) -> Option<super::ApkgRef> {
+        None
+    }
 }
 
 /// One package's file tree. Paths are absolute within the package.
 trait Tree: Send + Sync + fmt::Debug {
     /// The package's full name.
     fn name(&self) -> &str;
+    /// The inode of its link (its root's is the next).
+    fn ino(&self) -> u64 {
+        0
+    }
     fn stat(&self, path: &str) -> io::Result<Attrs>;
     fn read_dir(&self, path: &str) -> io::Result<Vec<DirEntry>>;
     fn read_link(&self, path: &str) -> io::Result<String>;
@@ -568,6 +638,18 @@ fn with_compat(db: &::apkg::Db, compat: ::apkg::ArchOs) -> Result<Arc<Vec<u8>>, 
 }
 
 impl Source for DbSource {
+    fn describe(&self) -> Option<super::ApkgRef> {
+        let c = self.db.config();
+        Some(super::ApkgRef {
+            cache_dir: c.path.clone(),
+            platform: c.archos.to_string(),
+            channel: self.db.channel(),
+            prefix: c.prefix.clone(),
+            version: self.db.version(),
+            ..super::ApkgRef::default()
+        })
+    }
+
     fn lookup(&self, name: &str) -> io::Result<Top> {
         use ::apkg::{ArchOs, Lookup};
         // A `.os.arch` suffix of a platform not opened yet downloads that
@@ -642,6 +724,10 @@ fn kind(k: ::apkg::FileKind) -> NodeKind {
 impl Tree for PkgTree {
     fn name(&self) -> &str {
         self.pkg.name()
+    }
+
+    fn ino(&self) -> u64 {
+        self.base
     }
 
     fn stat(&self, path: &str) -> io::Result<Attrs> {

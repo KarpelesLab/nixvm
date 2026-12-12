@@ -16,6 +16,7 @@
 //! naming it, before a byte is written: a snapshot never restores wrongly.
 
 mod files;
+mod fs;
 mod memory;
 
 use std::collections::BTreeMap;
@@ -201,6 +202,11 @@ pub struct SnapshotOptions {
     pub compression: Compression,
     /// Why it's taken, for the manifest (`request`, `exit`, …).
     pub reason: String,
+    /// Record the SHA-256 of all of every image file a filesystem is
+    /// mounted from (not only of its ends, with its size and time), so a
+    /// restore can check all of it ([`RestoreOptions::verify`]). Reads them
+    /// whole as the snapshot is taken.
+    pub image_digests: bool,
 }
 
 impl Default for SnapshotOptions {
@@ -208,7 +214,17 @@ impl Default for SnapshotOptions {
         Self {
             compression: Compression::Lz4,
             reason: "request".into(),
+            image_digests: false,
         }
+    }
+}
+
+impl SnapshotOptions {
+    /// Record image files' digests whole (see the field of that name).
+    #[must_use]
+    pub fn image_digests(mut self, yes: bool) -> Self {
+        self.image_digests = yes;
+        self
     }
 }
 
@@ -244,6 +260,15 @@ pub struct RestoreOptions {
     /// it had (its host connections are reset as on any restore). Ignored
     /// when [`RestoreOptions::egress`] gives a backend.
     pub loopback_only: bool,
+    /// Check every image file a filesystem was mounted from against the
+    /// digest of all of it the snapshot holds
+    /// ([`SnapshotOptions::image_digests`]), reading it whole, rather than
+    /// by its size, time and the digest of its ends.
+    pub verify: bool,
+    /// What opens the files of URLs (`urlfs`) again; `None`: a
+    /// [`crate::fs::UrlClient`] with its defaults.
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+    pub url_client: Option<crate::fs::UrlClient>,
 }
 
 impl RestoreOptions {
@@ -289,6 +314,21 @@ impl RestoreOptions {
         self.loopback_only = yes;
         self
     }
+
+    /// Check image files whole (see the field of that name).
+    #[must_use]
+    pub fn verify(mut self, yes: bool) -> Self {
+        self.verify = yes;
+        self
+    }
+
+    /// Open URLs again with `client` (see the field of that name).
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn url_client(mut self, client: crate::fs::UrlClient) -> Self {
+        self.url_client = Some(client);
+        self
+    }
 }
 
 impl std::fmt::Debug for RestoreOptions {
@@ -300,7 +340,8 @@ impl std::fmt::Debug for RestoreOptions {
             .field("force", &self.force)
             .field("egress", &self.egress)
             .field("loopback_only", &self.loopback_only)
-            .finish()
+            .field("verify", &self.verify)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1028,29 +1069,25 @@ impl Kernel {
         }
         // The filesystems first (vfs is taken before `sh`'s state is used,
         // and released before it is locked, so no lock order is crossed).
-        let (mounts, fs_list, shm_fs, names) = {
+        let (mounts, fs_list, shm_fs, names, needs) = {
             let mut vfs = self.vfs.lock().unwrap();
             let mounts = vfs.snapshot_mounts().map_err(unsupported)?;
             let names = ipc::NodeNames::new(&mut vfs, &mounts);
             let mut fs_list = Vec::new();
+            let mut needs = Vec::new();
             for (point, fs) in &mounts {
                 let g = fs.lock().unwrap();
-                let kind = match g.snapshot_ref() {
-                    Some(SnapRef::Tmpfs(_)) => "tmpfs".to_string(),
-                    Some(SnapRef::Synthetic(k)) => k.to_string(),
-                    Some(SnapRef::Host { .. }) => "bind".to_string(),
-                    Some(SnapRef::Overlay { .. }) => "overlay".to_string(),
-                    None => {
-                        return Err(unsupported(format!(
-                            "a {} filesystem (at {point})",
-                            g.fs_type()
-                        )));
-                    }
+                let Some(r) = g.snapshot_ref() else {
+                    return Err(unsupported(format!(
+                        "a {} filesystem (at {point})",
+                        g.fs_type()
+                    )));
                 };
-                fs_list.push((point.clone(), kind, Arc::clone(fs)));
+                needs.extend(fs::need(point, &r));
+                fs_list.push((point.clone(), fs::kind_name(&r), Arc::clone(fs)));
             }
             let shm_fs = Self::capture_shm_fs(&vfs, &fs_list)?;
-            (mounts, fs_list, shm_fs, names)
+            (mounts, fs_list, shm_fs, names, needs)
         };
         drop(mounts);
 
@@ -1487,6 +1524,7 @@ impl Kernel {
                 + mem_cap.resident_pages()
                 + shm_frames.iter().map(|(_, f)| f.len() as u64).sum::<u64>())
                 * PAGE_SIZE,
+            needs,
         };
 
         // Now write it all, streaming the bulk.
@@ -1519,7 +1557,22 @@ impl Kernel {
                     out.record(kind::FS_TREE, true, &tree)?;
                 }
                 Some(SnapRef::Synthetic(_)) => out.record(kind::FS_TREE, true, &tree)?,
-                None => return Err(unsupported(format!("the filesystem at {point}"))),
+                Some(SnapRef::Source(src)) => {
+                    tree.source = Some(fs::source_image_digested(&src, opts.image_digests));
+                    out.record(kind::FS_TREE, true, &tree)?;
+                }
+                Some(SnapRef::OverlayOf { lower, upper }) => {
+                    tree.source = Some(fs::source_image_digested(&lower, opts.image_digests));
+                    tree.read_only = true;
+                    write_tmpfs(&mut out, tree, upper, point)?;
+                }
+                Some(SnapRef::Persistent { lower, upper }) => {
+                    tree.host_id = host_id(&upper);
+                    tree.host_path = upper.to_string_lossy().into_owned();
+                    tree.source = Some(fs::source_image_digested(&lower, opts.image_digests));
+                    out.record(kind::FS_TREE, true, &tree)?;
+                }
+                _ => return Err(unsupported(format!("the filesystem at {point}"))),
             }
         }
         Self::write_memory(&mut out, &mem_cap)?;
@@ -1570,6 +1623,7 @@ impl Kernel {
     /// Build a machine from the snapshot `r` holds (see [`RestoreOptions`]).
     #[allow(clippy::too_many_lines)]
     pub fn restore(r: impl Read, opts: RestoreOptions) -> Result<Restored, SnapshotError> {
+        let src_opts = fs::SourceOpts::of(&opts);
         let mut reader = container::Reader::new(r)?;
         let mut next = || -> Result<container::Chunk, SnapshotError> {
             loop {
@@ -1695,7 +1749,7 @@ impl Kernel {
         let mut trees: Vec<Option<img::FsTree>> = vec![None; nfs];
         let mut tmpfs: BTreeMap<u32, crate::fs::TmpFs> = BTreeMap::new();
         // Each filesystem's tree comes whole before its files' data.
-        let in_memory = |t: &img::FsTree| t.kind == "tmpfs" || t.kind == "overlay";
+        let in_memory = |t: &img::FsTree| fs::in_memory(&t.kind);
         let mut c = next()?;
         // Timers, seccomp, ptrace (areas core, debug, security), if any.
         let task_state = if c.kind == kind::TASK_STATE {
@@ -1769,6 +1823,9 @@ impl Kernel {
                 tmpfs.insert(i as u32, fs);
             }
         }
+        // What's mounted by reference (images, packages, URLs), each
+        // checked to be what it was.
+        let mut sources = fs::open_sources(&trees, &src_opts)?;
         // The memory area's state, which the shared-memory filesystems are
         // part of.
         let mem_img: Option<img::MemoryImage> = if c.kind == kind::MEMORY {
@@ -1826,6 +1883,34 @@ impl Kernel {
                         Box::new(crate::fs::Passthrough::new(&t.host_path))
                     }
                 }
+                k if k.starts_with("overlay+") => Box::new(crate::fs::Overlay::new(
+                    sources
+                        .remove(&m.fs)
+                        .ok_or_else(|| corrupt("an overlay of nothing, or mounted twice"))?,
+                    Box::new(
+                        tmpfs
+                            .remove(&m.fs)
+                            .ok_or_else(|| corrupt("an overlay mounted twice"))?,
+                    ),
+                )),
+                #[cfg(any(unix, nixvm_linux))]
+                "persistent-overlay" => Box::new(
+                    crate::fs::Overlay::persistent(
+                        sources
+                            .remove(&m.fs)
+                            .ok_or_else(|| corrupt("an overlay of nothing, or mounted twice"))?,
+                        &t.host_path,
+                    )
+                    .map_err(|e| {
+                        SnapshotError::Incompatible(format!(
+                            "its persistent overlay's upper layer {} can't be used: {e}",
+                            t.host_path
+                        ))
+                    })?,
+                ),
+                _ if t.source.is_some() => sources
+                    .remove(&m.fs)
+                    .ok_or_else(|| corrupt("a filesystem mounted twice"))?,
                 other => {
                     return Err(SnapshotError::Incompatible(format!(
                         "a {other} filesystem (at {})",

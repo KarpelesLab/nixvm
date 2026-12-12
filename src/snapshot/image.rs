@@ -63,6 +63,9 @@ record! {
         /// Guest RAM the restored machine needs at least: the pages the
         /// snapshot holds, each once (0: not recorded).
         17 => resident_bytes: u64,
+        /// What a restore needs from outside the snapshot (host directories,
+        /// images, packages, URLs), for `snapshot info` (area filesystems).
+        18 => needs: Vec<NeedSummary>,
     }
 }
 
@@ -534,6 +537,75 @@ record! {
         /// restore onto another directory at that path is refused unless
         /// forced.
         7 => host_id: Vec<u64>,
+        /// A filesystem by reference (area filesystems): for kinds `oci`,
+        /// `image`, `apkg`, `urlfs` the filesystem itself, for
+        /// `overlay+<kind>` and `persistent-overlay` its lower layer (a
+        /// persistent overlay's upper is `host_path`, checked by
+        /// `host_id`).
+        8 => source: Option<FsSourceImage>,
+    }
+}
+
+record! {
+    /// A read-only filesystem by reference ([`FsTree::source`]), with what
+    /// a restore checks it by.
+    pub struct FsSourceImage {
+        /// `empty`, `bind`, `oci`, `image`, `apkg`, `urlfs`.
+        1 => kind: String,
+        /// `bind`: the directory; `image`: the file; `apkg`: the index's
+        /// cache directory.
+        2 => path: String,
+        3 => read_only: bool,
+        /// `oci`: the name it was pulled by (or a local layout or archive);
+        /// `image`: the format (`squashfs`).
+        4 => reference: String,
+        /// `oci`: the platform manifest's digest; `image`: the SHA-256 of
+        /// the whole file, when known.
+        5 => digest: String,
+        /// `oci`: the image's architecture; `apkg`: the packages' platform.
+        6 => platform: String,
+        /// `image`: size, modification time, the digest of its ends.
+        7 => size: u64,
+        8 => mtime_ns: i64,
+        9 => head_digest: String,
+        /// `apkg`: the host's `/pkg/main` it was served by (empty: nixvm's
+        /// own, from the index), the index's version stamp, release
+        /// channel and repository.
+        10 => host_dir: String,
+        11 => version: String,
+        12 => channel: String,
+        13 => prefix: String,
+        /// `apkg`: the top-level names the guest looked up and the full
+        /// package name each resolved to, in the order they first did.
+        14 => names: Vec<(String, String)>,
+        /// `urlfs`: its files.
+        15 => urls: Vec<UrlRefImage>,
+    }
+}
+
+record! {
+    /// One file of a `urlfs`.
+    pub struct UrlRefImage {
+        1 => name: String,
+        2 => url: String,
+        3 => size: u64,
+        4 => etag: Option<String>,
+        5 => last_modified: Option<String>,
+        /// A file read whole (the server ignores ranges): its SHA-256.
+        6 => digest: Option<String>,
+    }
+}
+
+record! {
+    /// Something outside the snapshot a restore needs ([`Manifest::needs`]):
+    /// `snapshot info` lists them, so a restore elsewhere can be prepared.
+    pub struct NeedSummary {
+        /// Where it's mounted.
+        1 => point: String,
+        /// `bind`, `oci`, `image`, `apkg`, `urlfs`, `persistent-overlay`.
+        2 => kind: String,
+        /// What: a path, an image by digest, packages, URLs.
+        3 => what: String,
     }
 }
 

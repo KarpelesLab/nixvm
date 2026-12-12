@@ -296,6 +296,7 @@ impl UrlClient {
             size,
             mtime,
             etag,
+            last_modified,
             if_range,
             data,
         })))
@@ -699,6 +700,8 @@ struct File {
     mtime: i64,
     /// The first response's `ETag`, checked on every later one.
     etag: Option<String>,
+    /// The first response's `Last-Modified`.
+    last_modified: Option<String>,
     /// What `If-Range` carries: a strong `ETag`, else `Last-Modified`.
     if_range: Option<String>,
     data: Data,
@@ -818,6 +821,66 @@ impl UrlFile {
     #[must_use]
     pub fn ranged(&self) -> bool {
         matches!(self.0.data, Data::Ranged(_))
+    }
+
+    /// The first response's `ETag` and `Last-Modified`, as given.
+    #[must_use]
+    pub fn validators(&self) -> (Option<&str>, Option<&str>) {
+        (self.0.etag.as_deref(), self.0.last_modified.as_deref())
+    }
+
+    /// What a snapshot records of it as `name` (see
+    /// [`crate::fs::UrlRef`]): a file read whole is known by its contents'
+    /// digest too.
+    #[must_use]
+    pub fn snapshot_ref(&self, name: &str) -> super::UrlRef {
+        super::UrlRef {
+            name: name.to_string(),
+            url: self.0.url.clone(),
+            size: self.0.size,
+            etag: self.0.etag.clone(),
+            last_modified: self.0.last_modified.clone(),
+            digest: match &self.0.data {
+                Data::Whole(d) => {
+                    let mut h = crate::image::Sha256::new();
+                    h.update(d);
+                    Some(crate::image::hex(&h.finalize()))
+                }
+                Data::Ranged(_) => None,
+            },
+        }
+    }
+
+    /// Whether this (opened again, on restore) is the version `r` (what a
+    /// snapshot recorded) names, else what differs: its size, a validator
+    /// the server gave both times, or the contents of a file read whole.
+    ///
+    /// # Errors
+    /// What changed, in words.
+    pub fn same_as(&self, r: &super::UrlRef) -> Result<(), String> {
+        let now = self.snapshot_ref(&r.name);
+        if now.size != r.size {
+            return Err(format!("its size is {} (was {})", now.size, r.size));
+        }
+        if let (Some(a), Some(b)) = (&r.etag, &now.etag)
+            && a != b
+        {
+            return Err(format!("its ETag is {b} (was {a})"));
+        }
+        if let (Some(a), Some(b)) = (&r.last_modified, &now.last_modified)
+            && a != b
+        {
+            return Err(format!("its Last-Modified is {b} (was {a})"));
+        }
+        if let (Some(a), Some(b)) = (&r.digest, &now.digest)
+            && a != b
+        {
+            return Err("its contents differ".into());
+        }
+        if r.etag.is_none() && r.last_modified.is_none() && r.digest.is_none() {
+            return Err("the server gave nothing that tells its versions apart".into());
+        }
+        Ok(())
     }
 
     /// Read from `off` into `buf`: short only at the end of the file.
@@ -1105,6 +1168,13 @@ fn attrs(kind: NodeKind, size: u64, mode: u32, mtime: i64, inode: u64) -> Attrs 
 impl MountFs for UrlFs {
     fn fs_type(&self) -> &'static str {
         "urlfs"
+    }
+
+    /// Each file by its URL and what tells its version.
+    fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
+        Some(super::SnapRef::Source(super::FsSource::Urls(
+            self.files.iter().map(|(n, f)| f.snapshot_ref(n)).collect(),
+        )))
     }
 
     fn stat(&mut self, rel: &str) -> Option<Attrs> {

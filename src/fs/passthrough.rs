@@ -361,6 +361,9 @@ pub struct Passthrough {
     writers: Writers,
     /// What answers the filesystem's own ioctls (see [`Self::ioctls`]).
     ioctls: Option<HostIoctls>,
+    /// It is the host's own `/pkg/main`, which a snapshot records as the
+    /// AzusaOS packages it saw (see [`Self::snapshot_as_apkg`]).
+    apkg: Option<Box<super::ApkgRef>>,
 }
 
 /// Regular files whose mode has no owner write bit, held open for writing.
@@ -556,7 +559,72 @@ impl Passthrough {
             root_path_only: std::sync::atomic::AtomicBool::new(false),
             writers: Writers::default(),
             ioctls: None,
+            apkg: None,
         }
+    }
+
+    /// Have a snapshot record this mapping (the host's own `/pkg/main`, an
+    /// apkg daemon's mount) as the AzusaOS packages it holds: `pkgs` says
+    /// which (the index a restore without the host's mount uses), and the
+    /// snapshot adds the names the guest looked up and the package each led
+    /// to.
+    #[must_use]
+    pub fn snapshot_as_apkg(mut self, pkgs: super::ApkgRef) -> Self {
+        self.apkg = Some(Box::new(pkgs));
+        self
+    }
+
+    /// The top-level names the guest looked up in a mapping recorded as the
+    /// AzusaOS packages ([`Self::snapshot_as_apkg`]), each with the full
+    /// name it led to: a link's target (as it was found), a package's own
+    /// name, or nothing (`ld.so.cache`, a name not there).
+    fn apkg_names(&self) -> Vec<(String, String)> {
+        let top = |k: &str| k.split('/').next().unwrap_or_default().to_string();
+        let mut names: std::collections::BTreeMap<String, Option<String>> =
+            std::collections::BTreeMap::new();
+        for k in self.memo.stat.keys().chain(self.memo.files.keys()) {
+            names.entry(top(k)).or_default();
+        }
+        for (k, t) in &self.memo.links {
+            if k.contains('/') {
+                names.entry(top(k)).or_default();
+            } else {
+                names.insert(k.clone(), Some(t.clone()));
+            }
+        }
+        {
+            let walks = self.walks();
+            for k in walks.dirs.keys() {
+                names.entry(top(k)).or_default();
+            }
+            for (k, t) in &walks.names {
+                match t {
+                    Some(t) if !k.contains('/') => {
+                        names.insert(k.clone(), Some(t.clone()));
+                    }
+                    _ => {
+                        names.entry(top(k)).or_default();
+                    }
+                }
+            }
+        }
+        names
+            .into_iter()
+            .filter(|(n, _)| !n.is_empty())
+            .map(|(n, t)| {
+                let full = t.unwrap_or_else(|| {
+                    let p = self.root.join(&n);
+                    match std::fs::symlink_metadata(&p) {
+                        Ok(m) if m.file_type().is_symlink() => std::fs::read_link(&p)
+                            .map(|t| t.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        Ok(m) if m.is_dir() => n.clone(),
+                        _ => String::new(),
+                    }
+                });
+                (n, full)
+            })
+            .collect()
     }
 
     /// Map host directory `root` read-only.
@@ -577,6 +645,7 @@ impl Passthrough {
             root_path_only: std::sync::atomic::AtomicBool::new(false),
             writers: Writers::default(),
             ioctls: None,
+            apkg: None,
         }
     }
 
@@ -1425,9 +1494,16 @@ impl MountFs for Passthrough {
         "bind"
     }
 
-    /// By path. Not yet with protected paths or unchanging files, which the
-    /// snapshot doesn't record.
+    /// By path; the host's `/pkg/main` as the packages it holds
+    /// ([`Self::snapshot_as_apkg`]). Not yet with protected paths or other
+    /// unchanging files, which the snapshot doesn't record.
     fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
+        if let Some(pkgs) = self.apkg.as_ref().filter(|_| self.read_only) {
+            let mut r = (**pkgs).clone();
+            r.host_dir.clone_from(&self.root);
+            r.names = self.apkg_names();
+            return Some(super::SnapRef::Source(super::FsSource::Apkg(r)));
+        }
         (self.protected.is_empty() && self.unchanging.is_none()).then(|| super::SnapRef::Host {
             root: self.root.clone(),
             read_only: self.read_only,
