@@ -1291,6 +1291,45 @@ fn timers_caps_and_prctl_restore_in_process_and_across_backends() {
     let (_, plain2) = run_plain(&elf, backend("interp").unwrap(), 2);
     assert!(plain2.contains("affinity: cpu0=0 count=1\n"), "{plain2}");
 
+    // Under the embedder's time limits, what was used is recorded (and
+    // counts as used once restored).
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem,
+        out,
+        _backend,
+    } = boot(&elf, backend("interp").unwrap(), 1);
+    kernel.set_limits(nixvm::limits::Limits {
+        cpu_time: Some(Duration::from_secs(3600)),
+        wall_time: Some(Duration::from_secs(3600)),
+        ..nixvm::limits::Limits::default()
+    });
+    let handle = kernel.snapshot_handle();
+    let snap = Out::default();
+    std::thread::scope(|s| {
+        let run = s.spawn(|| kernel.run(vcpu, mem));
+        wait_ready(&out);
+        std::thread::sleep(Duration::from_millis(50));
+        handle
+            .request(Box::new(snap.clone()), SnapshotOptions::default(), true)
+            .expect("snapshot");
+        let _ = run.join().unwrap();
+    });
+    let bytes = snap.0.lock().unwrap().clone();
+    let mut r = nixvm::snapshot::container::Reader::new(&bytes[..]).unwrap();
+    let machine: nixvm::snapshot::image::MachineImage = loop {
+        let c = r.next_chunk().unwrap().unwrap();
+        if c.kind == nixvm::snapshot::kind::MACHINE {
+            break nixvm::snapshot::rec::from_slice(&c.data).unwrap();
+        }
+    };
+    let (cpu, wall) = machine.time_used;
+    assert!(
+        cpu > 0 && wall.is_some_and(|w| w >= 50_000_000),
+        "{cpu} {wall:?}"
+    );
+
     // Nothing of it: no such chunk.
     let elf = program("snap_basic").unwrap();
     let (snap, _) = snapshot_at_ready(&elf, backend("interp").unwrap(), 1);

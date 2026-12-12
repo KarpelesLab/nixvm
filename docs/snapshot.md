@@ -312,6 +312,7 @@ Chunk kinds (`snapshot::container::kind`), each payload one CBOR record:
 | 2 `MACHINE` | `MachineImage` | tasks, address-space layouts, descriptor tables, open file descriptions, pipes, mounts, … |
 | 4 `FS_TREE` | `FsTree` | one filesystem: its kind, and an in-memory one's nodes (may span chunks) |
 | 5 `FILE_DATA` | `FileData` | ≤ 64 pages of one file, after its tree |
+| 6 `TASK_STATE` | `TaskStateImage` | after the machine state, only when some task has any: timers, prctl, seccomp, ptrace, debug registers (and present whenever a task has fewer than all capabilities), so an older nixvm refuses it rather than drop them |
 | 32 `MEMORY` | `MemoryImage` | file mappings, shared memory objects, the shared-memory filesystems (memfds, `/dev/shm`), memory policies; only when there are any |
 | 33 `OBJ_PAGES` | `ObjPages` | ≤ 64 pages of a shared-memory object (or a mapped file's pages newer than the file), after `MEMORY` |
 | 35 `FILES` | `FilesImage` | fcntl attributes, unlinked-but-open files, locks, memfd seals; only when there are any |
@@ -440,23 +441,28 @@ area in § 9.
 |---|---|---|
 | pid, tgid, ppid, thread flag, exit signal, `clear_child_tid` | plain | done |
 | credentials, groups | plain | done |
-| capabilities | `CapSets` | refused unless full (todo: save) |
+| capabilities (effective, permitted, inheritable, bounding, ambient, securebits) | `TaskImage::caps` | done |
 | signal handlers (shared tables by identity), mask, pending, queued siginfo (std + RT queues), altstack | `SigHandImage`, task fields | done |
 | `sigsuspend` in progress | rewound (§ 2.2) | done |
-| rlimits (shared sets by identity), group CPU time | `RLimitsImage` | done |
+| rlimits (shared sets by identity), group CPU time (so `RLIMIT_CPU` and the CPU clocks carry on from what was used) | `RLimitsImage` | done |
 | `ITIMER_REAL` (`alarm`/`setitimer`) | time left + interval | done |
-| POSIX timers, CPU-time timers, `ITIMER_VIRTUAL/PROF` | time left, clock, sigevent | refused (todo) |
-| pgid, sid, sched policy/priority/nice, affinity | plain | done (affinity masked to the new CPU count: todo) |
+| POSIX timers (`SIGEV_SIGNAL`/`THREAD_ID`/`NONE`, overruns, an orphaned `THREAD_ID` one), on wall/monotonic clocks | `PtimerImage`: time left, interval, clock, sigevent | done |
+| POSIX timers on CPU clocks, `ITIMER_VIRTUAL/PROF` | expiry on the clock's CPU time (saved too), expirations not signalled yet; itimers per limit set | done |
+| pgid, sid, sched policy/priority/nice, affinity | plain; a mask left with no CPU online at the restore may run anywhere (as after a resize) | done |
 | comm, exe, cmdline, auxv, `rseq`, robust list, personality, dumpable, pdeathsig, no_new_privs | plain | done |
 | run state: running, stopped (+ continued/reported latches), zombie (exit cause) | `RunImage` | done |
-| ptrace (tracer, stops), debug registers | — | refused (area: debug) |
-| seccomp filters, notify listeners | filters as BPF bytes | refused (area: security) |
+| ptrace: tracer, options, `SEIZE`/`INTERRUPT`/`LISTEN` latches, the stop (signal, syscall entry/exit, seccomp, event, group) and how far the call it stopped in got, registers the tracer changed, event message, siginfo, injected signal; a pending single step | `PtraceImage`; run state `traced`; the call is issued again on resume and picks up where it was (as any blocked call) | done |
+| x86 debug registers (`DR0`–`DR3`, virtual `DR6`, `DR7`) | `DebugRegsImage`, loaded into the new vcpu; refused at restore by a backend without them (rsemu) | done |
+| seccomp: strict mode, filters (stacked, inherited, `TSYNC`'d: shared by identity), `actions_logged` | `SeccompImage`, programs verbatim (checked again on restore) | done |
+| seccomp user-notification listeners (`NEW_LISTENER` filters, notifications in flight) | — | refused |
 | namespaces (pid, user, mount, uts, ipc, net, time, cgroup), chroot | — | refused except UTS hostname of the initial namespace (area: namespaces) |
 | cgroups (tree, members, limits, freezer) | — | refused unless untouched (area: namespaces) |
-| prctl state, mempolicy, ioprio | — | refused unless default (core) |
+| prctl state (timer slack, child subreaper, THP, MCE, IO flusher, MDWE, KSM, TSC), mempolicy, ioprio | `PrctlImage`, plain | done |
 | futex waits (private), woken latch | restart record / completed | done; shared-memory futexes, `futex_waitv`, PI: refused |
 | nanosleep/poll/epoll/select timeouts | restart record | done |
-| CPU-time `clock_nanosleep`, FIFO open waits, SysV semaphore waits | — | refused |
+| CPU-time `clock_nanosleep` | its target on the clock | done |
+| `restart_syscall` blocks (a sleep a handler cut short), a stop in signal delivery | time left + the call; plain | done |
+| FIFO open waits, SysV semaphore waits | — | refused |
 | vfork | nixvm's vfork copies; nothing to do | done |
 | registers: x86-64, aarch64, AArch32 (§ 3.1) | `CpuImage` | done (tested across the interpreter and rsemu for aarch64, on rsemu for armv7; HVF compile-checked only) |
 | AArch32 exclusive monitor | cleared at quiesce (§ 3.1) | done |
@@ -551,7 +557,7 @@ area in § 9.
 | next pid, pid wrap | done |
 | CPU count, RAM size | recorded; changed at restore (§ 7) |
 | limits (memory, disk, tasks, time ceilings), syscall policy, notice sink | the embedder's, re-supplied at restore |
-| CPU/wall time used against limits | todo (carry as consumed) |
+| CPU/wall time used against limits | done (`MachineImage::time_used`: carried as consumed, against the limits the restorer sets) |
 
 ## 7. Changing CPUs and memory
 

@@ -1171,6 +1171,7 @@ impl Kernel {
                 .get(&0)
                 .map(|u| (u.hostname.clone(), u.domainname.clone())),
             net: Some(self.net.lock().unwrap().snapshot_image()),
+            time_used: self.time_used(),
         };
         drop(sh);
 

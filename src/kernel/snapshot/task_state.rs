@@ -48,6 +48,20 @@ fn online_mask(n: usize) -> u64 {
 }
 
 impl Kernel {
+    /// What the machine has used against the embedder's time limits: CPU
+    /// time, and wall time since it started (if a limit started the clock).
+    pub(super) fn time_used(&self) -> (u64, Option<u64>) {
+        let cpu = self.total_cpu_ns.load(std::sync::atomic::Ordering::Relaxed);
+        let wall = self.started_at.lock().unwrap().map(|s| {
+            crate::clock::now_monotonic()
+                .saturating_sub(s)
+                .as_nanos()
+                .try_into()
+                .unwrap_or(u64::MAX)
+        });
+        (cpu, wall)
+    }
+
     /// The task state of `live` (the machine is stopped), at wall time
     /// `now`; `rlimits` is the snapshot's table of limit sets, which a CPU
     /// timer's clock may add to. `None` when no task has any.
@@ -146,6 +160,15 @@ impl Kernel {
         if let Some(l) = ts.and_then(|t| t.seccomp_logged) {
             self.seccomp_logged
                 .store(l, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Time used against the embedder's limits counts as used.
+        let (cpu_used, wall_used) = m.time_used;
+        self.total_cpu_ns
+            .store(cpu_used, std::sync::atomic::Ordering::Relaxed);
+        if let Some(w) = wall_used {
+            let now = crate::clock::now_monotonic();
+            *self.started_at.get_mut().unwrap() =
+                Some(now.saturating_sub(std::time::Duration::from_nanos(w)));
         }
         let sh = self.shared.get_mut().unwrap();
         // The limit sets, by index: the one a task of it has now, or (a CPU
@@ -264,6 +287,19 @@ impl Kernel {
                     i.ptrace = Some(Box::new(
                         super::super::ptrace::PtraceState::from_image(t).map_err(corrupt)?,
                     ));
+                    // Taken between a `PTRACE_SINGLESTEP` and its trap: the
+                    // step is armed again (`TF` alone isn't every backend's
+                    // way of stepping).
+                    const TF: u64 = 0x100;
+                    let stepping = m.tasks.iter().any(|t| {
+                        t.pid == x.pid && t.cpu.arch == "x86_64" && t.cpu.rflags & TF != 0
+                    });
+                    if stepping
+                        && i.run != RunState::Traced
+                        && let Some(v) = p.vcpu.as_mut()
+                    {
+                        v.set_single_step(true);
+                    }
                 }
                 if let Some(d) = &x.debugregs {
                     let mut d = super::super::hwbp::DebugRegs::from_image(d).map_err(corrupt)?;

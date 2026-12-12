@@ -158,6 +158,10 @@ record! {
         15 => uts: Option<(String, String)>,
         /// The sockets and network state; `None` (an older snapshot): none.
         16 => net: Option<NetImage>,
+        /// What it has used against the embedder's time limits: CPU time
+        /// (ns), and wall time since it started (ns) once a limit was
+        /// looked at; an older snapshot's: none.
+        17 => time_used: (u64, Option<u64>),
     }
 }
 
