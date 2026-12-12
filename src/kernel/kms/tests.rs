@@ -596,3 +596,48 @@ fn nodes_and_udev_data_are_where_libudev_looks() {
     );
     assert_eq!(g.mem.read_u64(ARR + 32).unwrap(), (13 << 8) | 65);
 }
+
+/// A new size from the frontend reaches a udev monitor's socket (the
+/// libudev group) as a `change` event with `HOTPLUG=1`, from root.
+#[test]
+fn a_new_size_is_a_hotplug_uevent() {
+    const AF_NETLINK: u64 = 16;
+    let mut g = G::new();
+    // socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT),
+    // bound to group 2 (udev's).
+    let s = g.sys(Sysno::Socket, [AF_NETLINK, 3 | 0o4000, 15, 0, 0, 0]);
+    assert!(s >= 0, "socket: {s}");
+    let s = s as u64;
+    let mut sa = [0u8; 12];
+    sa[0..2].copy_from_slice(&16u16.to_le_bytes());
+    sa[8..12].copy_from_slice(&2u32.to_le_bytes());
+    g.mem.write(ARGS, &sa).unwrap();
+    assert_eq!(g.sys(Sysno::Bind, [s, ARGS, 12, 0, 0, 0]), 0);
+    // SO_PASSCRED, and a socket filter (accepted on a uevent socket).
+    g.mem.write(ARGS, &1u32.to_le_bytes()).unwrap();
+    assert_eq!(g.sys(Sysno::Setsockopt, [s, 1, 16, ARGS, 4, 0]), 0);
+    let prog = ARGS + 0x40;
+    g.mem.write(prog, &[0u8; 16]).unwrap();
+    assert_eq!(g.sys(Sysno::Setsockopt, [s, 1, 26, prog, 16, 0]), 0);
+    let recv = |g: &mut G| g.sys(Sysno::Recvfrom, [s, ARR, 4096, 0, 0, 0]);
+    assert_eq!(recv(&mut g), crate::kernel::testutil::e(Errno::EAGAIN));
+    g.devs.screen.request_size(640, 480);
+    g.k.run_services();
+    let n = recv(&mut g);
+    assert!(n > 40, "recv: {n}");
+    let msg = g.mem.read_vec(ARR, n as usize).unwrap();
+    assert_eq!(&msg[..8], b"libudev\0");
+    assert_eq!(&msg[8..12], &0xfeed_cafe_u32.to_be_bytes());
+    let props = String::from_utf8_lossy(&msg[40..]).into_owned();
+    for want in [
+        "ACTION=change",
+        "SUBSYSTEM=drm",
+        "HOTPLUG=1",
+        "DEVNAME=/dev/dri/card0",
+    ] {
+        assert!(props.split('\0').any(|p| p == want), "{want}: {props:?}");
+    }
+    // One event per change.
+    g.k.run_services();
+    assert_eq!(recv(&mut g), crate::kernel::testutil::e(Errno::EAGAIN));
+}
