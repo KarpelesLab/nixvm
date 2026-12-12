@@ -627,7 +627,7 @@ force to use it as it is); the URL https://example.com/in.mp4 changed: its ETag 
 | eventfd (count, semaphore mode), timerfd (clock, time left re-armed relative to the restore, interval, unread expirations), signalfd (mask), pidfd (pid, exited), epoll (interest lists: events, data, `EPOLLET` level, `EPOLLONESHOT` disarmed, nested epolls) | `EventFdImage`, `TimerFdImage`, … | done (epoll's ready order is the socket event clock, kept) |
 | ptys: every slot (`/dev/pts/N` unchanged), termios, window size, lock, input / canonical line / output buffers, open counts, nonblock, foreground group; the console's termios and size (`/dev/tty`) | `PtysImage` | done (sessions keep no controlling-terminal link here: nothing more to save) |
 | POSIX message queues (at their slots: name, messages by priority, attributes, `mq_notify`, owner, `RLIMIT_MSGQUEUE` charge) | `MqueueImage` | done |
-| SysV message queues and semaphore sets (ids, keys, permissions, times, last pids), `SEM_UNDO` adjustments, id counter; a task blocked in `semop` | `SysvImage`; the blocked `semop` is re-issued | done (objects in an IPC namespace: refused, area namespaces) |
+| SysV message queues and semaphore sets (ids, keys, permissions, times, last pids), `SEM_UNDO` adjustments, id counter; a task blocked in `semop` | `SysvImage`; the blocked `semop` is re-issued; each object's IPC namespace (`SysvPermImage::ns`) | done |
 
 ### Network (area: network)
 

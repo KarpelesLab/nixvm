@@ -242,13 +242,11 @@ impl Ipc {
             return Ok(None);
         }
         let perm = |p: &Perm| -> Result<SysvPermImage, String> {
-            if p.ns != 0 {
-                return Err("System V IPC objects of an IPC namespace".into());
-            }
             Ok(SysvPermImage {
                 key: p.key,
                 ids: vec![p.uid, p.gid, p.cuid, p.cgid, p.mode],
                 seq: u32::from(p.seq),
+                ns: p.ns,
             })
         };
         let mut msqs = Vec::new();
@@ -359,7 +357,7 @@ impl Ipc {
             im.id,
             ShmSeg {
                 perm: Perm {
-                    ns: 0,
+                    ns: im.perm.ns,
                     key: im.perm.key,
                     uid,
                     gid,
@@ -395,7 +393,7 @@ impl Ipc {
                 return Err("System V IPC permissions of the wrong shape".into());
             };
             Ok(Perm {
-                ns: 0,
+                ns: p.ns,
                 key: p.key,
                 uid,
                 gid,

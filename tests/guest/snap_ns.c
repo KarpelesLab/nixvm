@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/msg.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -71,6 +72,13 @@ static int inner(void) {
         printf("bind socket: %s\n", strerror(errno));
         return 1;
     }
+    // A System V message queue of this IPC namespace, a message in it.
+    struct {
+        long type;
+        char text[8];
+    } m = {7, "queued"};
+    int q = msgget(0x1234, IPC_CREAT | 0600);
+    msgsnd(q, &m, sizeof m.text, 0);
     printf("ready\n");
     fflush(stdout);
     struct timespec req = {0, 300 * 1000 * 1000};
@@ -91,6 +99,10 @@ static int inner(void) {
     socklen_t len = sizeof a;
     getsockname(s, (struct sockaddr *)&a, &len);
     printf("sock port=%d\n", ntohs(a.sin_port));
+    memset(&m, 0, sizeof m);
+    int q2 = msgget(0x1234, 0);
+    long got = msgrcv(q2, &m, sizeof m.text, 0, IPC_NOWAIT);
+    printf("msq same=%d got=%ld type=%ld text=%s\n", q2 == q, got, m.type, m.text);
     // pids.max 4: this process and its parent are 2 of them.
     int forks = 0;
     pid_t kids[8];

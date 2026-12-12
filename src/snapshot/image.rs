@@ -1541,6 +1541,10 @@ record! {
         /// `[uid, gid, cuid, cgid, mode]`.
         2 => ids: Vec<u32>,
         3 => seq: u32,
+        /// The IPC namespace it's in (area namespaces; a machine with
+        /// another one than the initial has a `NAMESPACES` chunk, which an
+        /// older nixvm refuses).
+        4 => ns: u32,
     }
 }
 
