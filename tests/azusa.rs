@@ -34,6 +34,9 @@ fn open(test: &str) -> Option<Azusa> {
 
 /// [`open`] for `arch`'s packages.
 fn open_for(test: &str, arch: nixvm::Arch) -> Option<Azusa> {
+    // Before the defaults are read: `NIXVM_HOST_PKG=0` runs these on
+    // nixvm's own `/pkg/main`.
+    nixvm::env::Env::from_process().install();
     open_opts(
         test,
         &azusa::OpenOptions {
@@ -45,6 +48,7 @@ fn open_for(test: &str, arch: nixvm::Arch) -> Option<Azusa> {
 
 /// [`open`] with `opts`.
 fn open_opts(test: &str, opts: &azusa::OpenOptions) -> Option<Azusa> {
+    nixvm::env::Env::from_process().install();
     let arch = opts.arch;
     if std::env::var_os("NIXVM_AZUSA_TESTS").is_some_and(|v| v == "0") {
         eprintln!("{test}: NIXVM_AZUSA_TESTS=0; skipping");
@@ -601,6 +605,136 @@ fn an_i386_programs_apkg_queries_are_answered() {
     let out = apkg_queries_by(&az, python, BASH, "");
     assert!(out.contains("\npointer 32\n"), "a 32-bit program: {out}");
     check_apkg_queries(&out, BASH, "linux.amd64", None);
+}
+
+/// i386's python, by path on an x86-64 root.
+const PYTHON_386: &str = "/pkg/main/dev-lang.python.core.linux.386/bin/python3";
+
+/// How many i386 (`libc6`, not `libc6,x86-64`) libraries `/pkg/main`'s
+/// merged `ld.so.cache` names, printed as `i386-libs N` (by the x86-64
+/// glibc's `ldconfig`, which prints any loader cache).
+const COUNT_386_LIBS: &str = "echo i386-libs $(/pkg/main/sys-libs.glibc.core.linux.amd64/sbin/ldconfig \
+     -p -C /pkg/main/ld.so.cache | grep -c ' (libc6) => /pkg/main/.*\\.linux\\.386/')";
+
+/// A dynamically linked i386 program from the packages, run by path on an
+/// x86-64 root, finds its loader and its libraries: AzusaOS's i386 loader
+/// reads the i386 cache compiled into it (`azusa.ldso.data.linux.386`),
+/// whoever serves `/pkg/main`. `/pkg/main/ld.so.cache` then names the i386
+/// libraries too, as the apkg daemon's does on a machine that runs them:
+/// nixvm's adds them once i386 packages are in use (not before: a run that
+/// uses none doesn't load their index), the host's daemon at its start.
+#[test]
+fn an_i386_program_finds_its_libraries() {
+    let test = "an_i386_program_finds_its_libraries";
+    let Some(az) = open(test) else {
+        return;
+    };
+    if az.host_dir().is_none() {
+        // Nothing 32-bit yet: the merged cache is x86-64's alone.
+        let (code, out) = run(&az, &Root::Tmpfs, COUNT_386_LIBS);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("i386-libs 0\n"), "{out}");
+    }
+    let (code, out) = run(
+        &az,
+        &Root::Tmpfs,
+        &format!(
+            "LD_DEBUG=libs {PYTHON_386} -c 'import struct, zlib, ctypes; \
+             print(\"py\", struct.calcsize(\"P\") * 8, zlib.crc32(b\"nixvm\"))' 2>/tmp/ld; s=$?; \
+             grep -m1 -o 'search cache=[^ ]*' /tmp/ld; \
+             grep -m1 -o 'trying file=[^ ]*libpython[^ ]*' /tmp/ld; \
+             test $s = 0 || {{ tail -n 20 /tmp/ld; exit $s; }}; \
+             {COUNT_386_LIBS}"
+        ),
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("py 32 "), "a 32-bit python ran: {out}");
+    assert!(
+        out.contains("search cache=/pkg/main/azusa.ldso.data.linux.386/etc/ld.so.cache"),
+        "{out}"
+    );
+    assert!(
+        out.contains("trying file=/pkg/main/dev-lang.python.libs.")
+            && out.contains(".linux.386/lib/libpython"),
+        "libpython from the cache: {out}"
+    );
+    let n: usize = out
+        .lines()
+        .find_map(|l| l.strip_prefix("i386-libs "))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no count: {out}"));
+    match az.host_dir() {
+        None => assert!(n > 100, "i386 libraries once in use: {out}"),
+        // The host daemon's: i386's if it found the host runs them.
+        Some(dir) => eprintln!("{test}: {} names {n} i386 libraries", dir.display()),
+    }
+}
+
+/// apkg's queries from a 32-bit ARM program: AzusaOS's own `apkg-ctl` for
+/// `linux.arm` (a static armv7 build: AzusaOS packages nothing else for
+/// 32-bit ARM, no libraries, so there is no `linux.arm` root) run as an
+/// AArch32 task of an arm64 AzusaOS guest, on rsemu, the way Linux/arm64
+/// runs one. Its `ioctl`s go through the AArch32 system-call table.
+#[test]
+fn a_32_bit_arm_programs_apkg_queries_are_answered() {
+    let test = "a_32_bit_arm_programs_apkg_queries_are_answered";
+    if !cfg!(feature = "rsemu") {
+        eprintln!("{test}: skipping: 32-bit ARM programs need the `rsemu` feature");
+        return;
+    }
+    let Some(az) = open_for(test, nixvm::Arch::Aarch64) else {
+        return;
+    };
+    let ctl = "/pkg/main/azusa.apkg.core.linux.arm/bin/apkg-ctl";
+    // The arm64 root, initialized (made once, before the runs).
+    drop(az.open_root(&Root::Tmpfs).expect("the arm64 root"));
+    let ctl_run = |args: &[&str]| -> (i32, String) {
+        let out = Capture::new();
+        let (root, pkgs) = (az.clone(), az.clone());
+        let mut argv = vec![ctl.to_string()];
+        argv.extend(args.iter().map(|a| (*a).to_string()));
+        let outcome = Sandbox::builder()
+            .no_work_dir()
+            .network(Network::None)
+            .wall_time(Duration::from_secs(300))
+            .mem_bytes(1 << 30)
+            .arch(nixvm::Arch::Aarch64)
+            .mount("/", move || {
+                root.open_root(&Root::Tmpfs).expect("the arm64 root")
+            })
+            .mount(azusa::PKG_MAIN, move || pkgs.pkg_fs())
+            .command(argv)
+            .stdout(out.writer())
+            .stderr(out.writer())
+            .execute()
+            .expect("the run");
+        let text = out.text();
+        eprintln!("--- apkg-ctl {}\n{text}", args.join(" "));
+        (outcome.exit_code, text)
+    };
+    // arm64's database, the guest's.
+    let (code, out) = ctl_run(&["-platform", "linux.arm64", "provides", "bin/make"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("bin/make\tsys-devel.make.core.")
+                && l.contains(".linux.arm64\t100755\t")
+                && l.contains("\tcurrent")),
+        "{out}"
+    );
+    // By default, this program's own platform's (linux.arm, loaded on
+    // demand): its own package.
+    let (code, out) = ctl_run(&["packages", "azusa.apkg.core"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("azusa.apkg.core.") && l.contains(".linux.arm\t")),
+        "{out}"
+    );
+    let (code, out) = ctl_run(&["databases"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("linux.arm64\tmain\t"), "{out}");
+    assert!(out.contains("\tprimary"), "{out}");
 }
 
 /// An arm64 guest's queries ask arm64's database by default.
