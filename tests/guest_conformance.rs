@@ -61,6 +61,7 @@ const PROGRAMS: &[&str] = &[
     "mmap_place",
     "cpu_timers",
     "trailing_slash",
+    "dac",
 ];
 
 /// i386 programs (`gcc -m32 -static`), which the VM runs as ELFCLASS32

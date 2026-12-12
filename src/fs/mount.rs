@@ -1266,6 +1266,104 @@ impl MountTable {
         }
     }
 
+    /// Walk `rel` from directory `start` (the caller's root when `None`, or
+    /// when `rel` is absolute) as a path lookup does, calling `may_search`
+    /// with each directory a name is looked up in — `start` itself, each
+    /// directory component, and those a symlink among them leads through,
+    /// its target's root included. The last component is not looked at.
+    /// Stops at a missing or non-directory component, leaving it to the call
+    /// to report; `false` as soon as `may_search` refuses one.
+    pub fn walk_dirs(
+        &mut self,
+        start: Option<&str>,
+        rel: &str,
+        may_search: &mut dyn FnMut(&Attrs) -> bool,
+    ) -> bool {
+        let root = |root: &str| {
+            if root.is_empty() {
+                "/".to_string()
+            } else {
+                root.to_string()
+            }
+        };
+        let mut done = match start {
+            Some(s) if !rel.starts_with('/') => {
+                let s = normalize(s);
+                self.follow(&s).unwrap_or(s)
+            }
+            _ => root(&self.root),
+        };
+        let Some(mut cur) = self.stat_raw(&done).filter(|a| a.kind == NodeKind::Dir) else {
+            return true;
+        };
+        if done == "/" {
+            done.clear();
+        }
+        let mut rest: Vec<String> = rel
+            .split('/')
+            .rev()
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+            .collect();
+        let mut hops = 0;
+        while let Some(c) = rest.pop() {
+            if !may_search(&cur) {
+                return false;
+            }
+            if c == "." {
+                continue;
+            }
+            if c == ".." {
+                if done.len() > self.root.len() {
+                    done.truncate(done.rfind('/').unwrap_or(0));
+                    match self.stat_raw(if done.is_empty() { "/" } else { &done }) {
+                        Some(a) => cur = a,
+                        None => return true,
+                    }
+                }
+                continue;
+            }
+            if rest.is_empty() {
+                return true;
+            }
+            let cand = format!("{done}/{c}");
+            match self.stat_raw(&cand) {
+                Some(a) if a.kind == NodeKind::Dir => {
+                    done = cand;
+                    cur = a;
+                }
+                Some(a) if a.kind == NodeKind::Symlink => {
+                    hops += 1;
+                    if hops > SYMLINK_MAX {
+                        return true;
+                    }
+                    let Ok(target) = self.readlink(&cand) else {
+                        return true;
+                    };
+                    if target.starts_with('/') {
+                        done = root(&self.root);
+                        match self.stat_raw(&done) {
+                            Some(a) => cur = a,
+                            None => return true,
+                        }
+                        if done == "/" {
+                            done.clear();
+                        }
+                    }
+                    rest.extend(
+                        target
+                            .split('/')
+                            .rev()
+                            .filter(|c| !c.is_empty())
+                            .map(str::to_string),
+                    );
+                }
+                _ => return true,
+            }
+        }
+        true
+    }
+
     pub fn read_at(&mut self, abs_path: &str, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         let (mut fs, rel) = self.resolve(abs_path).ok_or_else(enoent)?;
         fs.read_at(rel, off, buf)

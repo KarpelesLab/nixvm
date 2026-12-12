@@ -1436,8 +1436,10 @@ impl Kernel {
         }
     }
 
-    /// `faccessat(dirfd, path, ...)` / `access(path, ...)` — existence check
-    /// only; there is no permission model yet.
+    /// `faccessat2(dirfd, path, mode, flags)` (and `faccessat`, `access`, with
+    /// no flags): whether the caller could read, write or execute the file —
+    /// as its real ids would, unless `AT_EACCESS` (see `perm.rs`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn sys_faccessat(
         &self,
         vfs: &mut MountTable,
@@ -1445,9 +1447,15 @@ impl Kernel {
         dirfd: i64,
         pathptr: u64,
         mode: u64,
+        flags: u64,
         mem: &GuestMemory,
     ) -> i64 {
-        const X_OK: u64 = 1;
+        const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+        const AT_EACCESS: u64 = 0x200;
+        const AT_EMPTY_PATH: u64 = 0x1000;
+        if mode & !7 != 0 || flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH) != 0 {
+            return err(Errno::EINVAL);
+        }
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
@@ -1455,9 +1463,24 @@ impl Kernel {
             let abs = self.resolve_path(cx, dirfd, &rel);
             self.trace_line(format!("[access] pid={} {abs:?}", cx.cur.pid));
         }
-        let abs = match self.lookup_at(vfs, cx, dirfd, &rel, true) {
-            Ok(p) => p,
-            Err(e) => return e,
+        let who = self.access_who(cx, flags & AT_EACCESS != 0);
+        if !who.exempt()
+            && let Err(e) = self.may_walk(vfs, cx, &who, dirfd, &rel)
+        {
+            return e;
+        }
+        let abs = if rel.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            match cx.cur.fds.get(dirfd as i32) {
+                Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => path.clone(),
+                Some(_) => return 0,
+                None => return err(Errno::EBADF),
+            }
+        } else {
+            let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+            match self.lookup_at(vfs, cx, dirfd, &rel, follow) {
+                Ok(p) => p,
+                Err(e) => return e,
+            }
         };
         let Some(attrs) = vfs.stat(&abs) else {
             if self.has_nondir_component(vfs, &abs) {
@@ -1465,9 +1488,14 @@ impl Kernel {
             }
             return err(Errno::ENOENT);
         };
-        // The VM runs as root, so read/write are always granted; execute still
-        // requires at least one execute bit (even root can't exec a plain file).
-        if mode & X_OK != 0 && attrs.mode & 0o111 == 0 {
+        if !who.exempt()
+            && abs != self.resolve_path(cx, dirfd, &rel)
+            && let Err(e) =
+                self.may_walk(vfs, cx, &who, AT_FDCWD, &Self::as_seen_from_root(cx, &abs))
+        {
+            return e;
+        }
+        if mode != 0 && !Self::may_access(vfs, &who, &attrs, &abs, mode as u32) {
             return err(Errno::EACCES);
         }
         0
@@ -1699,7 +1727,15 @@ mod tests {
         );
         // A directory (0o755) is searchable (X_OK).
         assert_eq!(
-            k.sys_faccessat(&mut k.vfs.lock().unwrap(), &mut cx, AT_FDCWD, path, 1, &mem),
+            k.sys_faccessat(
+                &mut k.vfs.lock().unwrap(),
+                &mut cx,
+                AT_FDCWD,
+                path,
+                1,
+                0,
+                &mem
+            ),
             0
         );
         assert_eq!(

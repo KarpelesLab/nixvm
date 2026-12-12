@@ -53,6 +53,7 @@ mod nvidia;
 mod orphan;
 mod pagecache;
 pub(crate) mod path;
+mod perm;
 mod pidns;
 mod poll;
 mod prctl;
@@ -5181,6 +5182,9 @@ impl Kernel {
         if let Some(failure) = self.fd_limit_error(cx, sys, args) {
             return failure;
         }
+        if let Some(denied) = self.dac_gate(cx, sys, args, mem) {
+            return denied;
+        }
         if let Some(result) = self.ns_path_syscall(cx, sys, args, mem) {
             return result;
         }
@@ -5797,10 +5801,13 @@ impl Kernel {
             Sysno::Mknodat => {
                 self.sys_mknodat(vfs, cx, i64::from(args[0] as i32), args[1], args[2], mem)
             }
-            Sysno::Faccessat | Sysno::Faccessat2 => {
-                self.sys_faccessat(vfs, cx, args[0] as i64, args[1], args[2], mem)
+            Sysno::Faccessat => {
+                self.sys_faccessat(vfs, cx, args[0] as i64, args[1], args[2], 0, mem)
             }
-            Sysno::Access => self.sys_faccessat(vfs, cx, AT_FDCWD, args[0], args[1], mem),
+            Sysno::Faccessat2 => {
+                self.sys_faccessat(vfs, cx, args[0] as i64, args[1], args[2], args[3], mem)
+            }
+            Sysno::Access => self.sys_faccessat(vfs, cx, AT_FDCWD, args[0], args[1], 0, mem),
             Sysno::Msync => self.sys_msync(vfs, cx, args[0], args[1], args[2], mem),
             Sysno::Mount => self.sys_mount(vfs, cx, args, mem),
             // Extended attributes: the path / no-follow / fd / *at spellings all
@@ -7046,10 +7053,21 @@ impl Kernel {
         // (`compat_sys_execve`).
         let w = if cx.ia32 || cx.arm32 { 4 } else { 8 };
         let stack = cx.cur.rlimits.soft(sys_misc::RLIMIT_STACK);
-        let (argv, envp) = match read_exec_args(mem, rel.as_bytes(), argv_ptr, envp_ptr, w, stack) {
-            Ok(args) => args,
-            Err(e) => return err(e),
+        // The name the program gets (`bprm->filename`), which counts against
+        // the limit: a path from a descriptor is `/dev/fd/N/path`, or
+        // `/dev/fd/N` for the descriptor's own file.
+        let filename = if dirfd as i32 == AT_FDCWD as i32 || rel.starts_with('/') {
+            rel.clone()
+        } else if rel.is_empty() {
+            format!("/dev/fd/{}", dirfd as i32)
+        } else {
+            format!("/dev/fd/{}/{rel}", dirfd as i32)
         };
+        let (argv, envp) =
+            match read_exec_args(mem, filename.as_bytes(), argv_ptr, envp_ptr, w, stack) {
+                Ok(args) => args,
+                Err(e) => return err(e),
+            };
         // sh held (dispatch_shared) → acquire vfs in the mandated order.
         let mut vfs = self.vfs_for(cx);
         let r = self.exec_image(sh, &mut vfs, cx, &abs, argv, envp, vcpu, mem);
@@ -7144,12 +7162,13 @@ impl Kernel {
         let (mut abs, mut argv) = (abs.to_string(), argv);
         let mut depth = 0;
         let elf = loop {
-            // Only a regular file with an execute bit runs (root needs one
-            // too): a memfd made with MFD_NOEXEC_SEAL doesn't.
-            match vfs.follow(&abs).and_then(|p| vfs.stat(&p)) {
-                Some(a) if a.kind == NodeKind::File && a.mode & 0o111 != 0 => {}
-                Some(_) => return Some(err(Errno::EACCES)),
-                None => return Some(err(Errno::ENOENT)),
+            // Only a regular file the caller may execute runs (root needs an
+            // execute bit too): a memfd made with MFD_NOEXEC_SEAL doesn't.
+            match vfs.follow(&abs).map(|p| (vfs.stat(&p), p)) {
+                Some((Some(a), p))
+                    if a.kind == NodeKind::File && self.may_exec(vfs, cx, &a, &p) => {}
+                Some((Some(_), _)) => return Some(err(Errno::EACCES)),
+                _ => return Some(err(Errno::ENOENT)),
             }
             let Some(data) = self.read_file(vfs, &abs) else {
                 return Some(err(Errno::ENOENT));
@@ -7204,6 +7223,13 @@ impl Kernel {
                 // The dynamic linker is named by the program, so it's found from
                 // the task's root like any other path the program names.
                 let interp = Self::under_root(&cx.cur.root, &interp);
+                // Opened for execution like the program (`open_exec`).
+                if let Some(p) = vfs.follow(&interp)
+                    && let Some(a) = vfs.stat(&p)
+                    && (a.kind != NodeKind::File || !self.may_exec(vfs, cx, &a, &p))
+                {
+                    return Some(err(Errno::EACCES));
+                }
                 let Some(interp_elf) = self.read_file(vfs, &interp) else {
                     return Some(err(Errno::ENOENT)); // what Linux says for a missing one
                 };

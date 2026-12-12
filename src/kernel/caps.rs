@@ -160,6 +160,12 @@ impl CapSets {
         self.effective >> cap & 1 == 1
     }
 
+    /// `SECBIT_NO_SETUID_FIXUP`: uid changes (and `access`'s switch to the
+    /// real ids) leave the sets alone.
+    pub(super) fn no_setuid_fixup(&self) -> bool {
+        self.securebits & SECBIT_NO_SETUID_FIXUP != 0
+    }
+
     /// `PR_GET_KEEPCAPS`.
     pub(super) fn keep_caps(&self) -> bool {
         self.securebits & SECBIT_KEEP_CAPS != 0
