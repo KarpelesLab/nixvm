@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.15](https://github.com/KarpelesLab/nixvm/compare/v0.0.14...v0.0.15) - 2026-12-11
+
+### Other
+
+- say what managed memory and pageable access do in UVM sharing mode
+- one GPU test at a time; the scheduler thread's CPU
+- the nodes' tree no longer mounts /dev entries; clippy
+- the undocumented control commands pass with their size only
+- cuMemHostRegister of every kind of mapping; managed memory tested
+- block on the driver's event descriptors
+- vm, devfs: clippy without apkg, doc reflow
+- --nvidia with any x86-64 root, the nodes in /dev, Vm options
+- NVIDIA in an Ubuntu image and in an interactive Vm; /dev lists the nodes
+- BootOptions::nvidia for boot_root/boot_azusa/boot_image
+- --nvidia for any x86-64 root, not only --azusa
+- the NVIDIA nodes as /dev's own entries, only with the opt-in
+- clippy, wasm and rustdoc clean
+- the opt-in NVIDIA passthrough, its security cost, requirements
+- nvidia-smi, CUDA, NVENC and NVDEC in an AzusaOS guest
+- NVENC and NVDEC — the commands and classes they use
+- CUDA in the guest — UVM module, 64 TiB, pinned memory
+- unlink("") is ENOENT
+- nixvm run --nvidia: the host's GPU in an AzusaOS guest
+- proxy the host's NVIDIA device files (opt-in)
+- device windows — host memory of a device as guest-physical pages
+- clippy on the x86 vcpu and the parity probes
+- parity probes, and docs/rsemu-parity.md
+- the conformance programs on rsemu's x86 core, 64-bit and i386
+- x86-64 guests on rsemu's x86 core (NIXVM_INTERP=rsemu)
+- the x86-64 CPUID words a backend executes; AT_HWCAP and cpuinfo from them
+- MSG_PEEK on a host-bridged TCP socket keeps the bytes
+- NIXVM_CACHE and its fallbacks, the kvm group warning
+- say when an x86-64 guest runs on the interpreter, and why
+- a private per-user fallback when there's no usable home
+- the conformance step builds 32-bit ARM programs and runs them on rsemu
+- ptrace_restart on 32-bit ARM; the ARM skip list
+- seccomp_notify's KILL_THREAD case on musl; ARM's audit arch
+- an exiting task's clear_child_tid write is never an OOM kill
+- MCAST_JOIN_GROUP and friends take the packed 32-bit group_req
+- threads_mm, rlimits and wine_abi on 32-bit musl
+- run the guest conformance programs as 32-bit ARM ones
+- is_arm32's doc says which backend runs AArch32
+- root_images points at the armv7 boot test
+- 32-bit ARM guests on rsemu, chosen automatically
+- ci, release: ship rsemu and boot Alpine armv7 in CI
+- a 32-bit ARM PID 1 starts on rsemu's backend unasked
+- ARMv7 kuser helpers; drop the rsemu stlex/stlexd emulation
+- drop an exclusive mark whose load may predate a landed store
+- clippy on the AArch32 path (is_multiple_of, precedence)
+- AArch32 tasks on rsemu's A-profile core
+
 ## [0.0.14](https://github.com/KarpelesLab/nixvm/compare/v0.0.13...v0.0.14) - 2026-12-10
 
 ### Other
