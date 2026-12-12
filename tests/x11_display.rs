@@ -83,16 +83,20 @@ fn press(c: &mut Client, sym: u32) {
     c.key(sym, false);
 }
 
+type Run = std::thread::JoinHandle<Result<i32, nixvm::Error>>;
+
 /// A sandbox running `command` with X, served over VNC; the viewer.
-fn start(
+fn start(root: &Path, ncpus: usize, command: &[&str]) -> (Client, Run, vnc::Server) {
+    start_with(root, ncpus, command, |b| b)
+}
+
+/// [`start`], with more of the sandbox set by `more`.
+fn start_with(
     root: &Path,
     ncpus: usize,
     command: &[&str],
-) -> (
-    Client,
-    std::thread::JoinHandle<Result<i32, nixvm::Error>>,
-    vnc::Server,
-) {
+    more: impl FnOnce(nixvm::sandbox::SandboxBuilder) -> nixvm::sandbox::SandboxBuilder,
+) -> (Client, Run, vnc::Server) {
     let mut b = Sandbox::builder()
         .root_dir(root)
         .display(W as u32, H as u32)
@@ -102,7 +106,7 @@ fn start(
     if let Some(dir) = client_dir() {
         b = b.bind_ro(dir, "/opt/x11test");
     }
-    let sandbox = b.build();
+    let sandbox = more(b).build();
     let server = vnc::serve(
         sandbox.console().expect("a console"),
         Listener::bind("127.0.0.1:0").expect("bind"),
@@ -117,12 +121,7 @@ fn start(
 }
 
 /// Update the viewer's picture until `ok` holds of it.
-fn until_shown(
-    c: &mut Client,
-    run: &std::thread::JoinHandle<Result<i32, nixvm::Error>>,
-    what: &str,
-    ok: impl Fn(&[[u8; 3]]) -> bool,
-) {
+fn until_shown(c: &mut Client, run: &Run, what: &str, ok: impl Fn(&[[u8; 3]]) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         c.request(true);
@@ -135,7 +134,7 @@ fn until_shown(
     }
 }
 
-fn wait_exit(run: std::thread::JoinHandle<Result<i32, nixvm::Error>>, what: &str) -> i32 {
+fn wait_exit(run: Run, what: &str) -> i32 {
     let deadline = Instant::now() + Duration::from_secs(90);
     while !run.is_finished() {
         assert!(Instant::now() < deadline, "{what} never happened");
@@ -249,6 +248,46 @@ fn xterm_takes_typed_input() {
     let code = wait_exit(run, "the typed line");
     // xterm exits as its shell does.
     assert_eq!(code, 0, "xterm read the line");
+}
+
+/// glxgears renders on the virtual GPU (Mesa's virgl, through Xwayland's
+/// glamor and DRI3) and shows up over VNC.
+#[cfg(feature = "gpu")]
+#[test]
+fn glxgears_renders_on_the_gpu() {
+    nixvm::env::Env::from_process().install();
+    let Some(root) = root() else { return };
+    if !root.join("usr/bin/glxgears").exists() {
+        eprintln!("no glxgears in the root (Alpine: mesa-demos); skipping");
+        return;
+    }
+    let Some(gpu) = nixvm::gpu::GpuDevice::from_spec("egl", false) else {
+        eprintln!("no host EGL/GLES 3, skipping");
+        return;
+    };
+    let (mut c, run, _server) = start_with(
+        &root,
+        1,
+        &[
+            "/bin/sh",
+            "-c",
+            "timeout 10 glxgears -info >/tmp/info 2>&1; grep -q 'GL_RENDERER.*virgl' /tmp/info",
+        ],
+        |b| b.gpu(gpu),
+    );
+    // The gears: red, green and blue on black.
+    until_shown(&mut c, &run, "the gears", |fb| {
+        let count = |f: fn(&[u8; 3]) -> bool| fb.iter().filter(|p| f(p)).count();
+        let red = count(|p| p[0] > 0x90 && p[1] < 0x40 && p[2] < 0x40);
+        let green = count(|p| p[1] > 0x90 && p[0] < 0x40 && p[2] < 0x40);
+        let blue = count(|p| p[2] > 0x90 && p[0] < 0x60 && p[1] < 0x60);
+        red > 1000 && green > 300 && blue > 300
+    });
+    assert_eq!(
+        wait_exit(run, "glxgears' end"),
+        0,
+        "glxgears rendered on virgl"
+    );
 }
 
 /// xeyes shows up over VNC.
