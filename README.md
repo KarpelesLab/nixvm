@@ -321,6 +321,15 @@ what the guest writes), initialized by AzusaOS's own
 then runs from the root's `PATH` (`sh` is AzusaOS's bash). Set
 `NIXVM_APKG_LOG=1` to see apkg's downloads.
 
+apkg's queries work inside the guest as on an AzusaOS host: `apkg-ctl`
+(`apkg-ctl provides bin/bash`, `apkg-ctl ls -d man/`) and any program
+speaking apkg's ioctl protocol (`docs/ioctl.md` of the `apkg` crate) on a
+descriptor of `/pkg/main` — the root opens, though it still can't be listed
+— from 64-bit and 32-bit programs alike. They ask the guest's platform's
+database by default; one naming another platform loads it. With the host's
+own `/pkg/main` (below), they are passed to the host's daemon, which answers
+them from apkg 0.0.12 on.
+
 The packages are the host's architecture unless `--arch` picks the other:
 `nixvm run --azusa --arch aarch64` boots an arm64 AzusaOS root (on the
 interpreter on an x86-64 host). Its root is made by the x86-64 package's

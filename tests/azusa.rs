@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use nixvm::azusa::{self, Azusa, Root};
 use nixvm::fs::{MountFs, NodeKind};
-use nixvm::sandbox::{Capture, Network, Sandbox};
+use nixvm::sandbox::{Capture, Network, Sandbox, SandboxBuilder};
 
 fn cache_dir() -> PathBuf {
     std::env::var_os("NIXVM_APKG_CACHE").map_or_else(azusa::default_cache_dir, PathBuf::from)
@@ -34,15 +34,23 @@ fn open(test: &str) -> Option<Azusa> {
 
 /// [`open`] for `arch`'s packages.
 fn open_for(test: &str, arch: nixvm::Arch) -> Option<Azusa> {
+    open_opts(
+        test,
+        azusa::OpenOptions {
+            arch,
+            ..azusa::OpenOptions::default()
+        },
+    )
+}
+
+/// [`open`] with `opts`.
+fn open_opts(test: &str, opts: azusa::OpenOptions) -> Option<Azusa> {
+    let arch = opts.arch;
     if std::env::var_os("NIXVM_AZUSA_TESTS").is_some_and(|v| v == "0") {
         eprintln!("{test}: NIXVM_AZUSA_TESTS=0; skipping");
         return None;
     }
     azusa::apkg::set_quiet(true);
-    let opts = azusa::OpenOptions {
-        arch,
-        ..azusa::OpenOptions::default()
-    };
     match azusa::open_with(&cache_dir(), &opts) {
         Ok(az) => Some(az),
         Err(e) if unreachable(&e) && !cached(arch) => {
@@ -142,6 +150,16 @@ fn read(fs: &mut dyn MountFs, rel: &str) -> String {
 
 /// Run `script` with `sh -c` in an AzusaOS root; its exit status and output.
 fn run(az: &Azusa, root: &Root, script: &str) -> (i32, String) {
+    run_with(az, root, script, |b| b)
+}
+
+/// [`run`] in a sandbox `more` adds to.
+fn run_with(
+    az: &Azusa,
+    root: &Root,
+    script: &str,
+    more: impl FnOnce(SandboxBuilder) -> SandboxBuilder,
+) -> (i32, String) {
     let out = Capture::new();
     let builder = Sandbox::builder()
         .no_work_dir()
@@ -150,6 +168,7 @@ fn run(az: &Azusa, root: &Root, script: &str) -> (i32, String) {
         .mem_bytes(2 << 30)
         .stdout(out.writer())
         .stderr(out.writer());
+    let builder = more(builder);
     let outcome = az
         .sandbox(builder, root, vec!["sh".into(), "-c".into(), script.into()])
         .expect("the root")
@@ -335,4 +354,319 @@ fn an_interactive_vm_boots_an_azusa_root() {
     let out = String::from_utf8_lossy(&out);
     assert_eq!(vm.exit_code(), Some(0), "{out}");
     assert!(out.contains("vm=0:"), "{out}");
+}
+
+/// apkg's ioctl queries (`docs/ioctl.md` of the `apkg` crate) from a guest
+/// program: the protocol document's Python client, run by the root's
+/// python, on the `/pkg/main` root and on a file of it. Its output, one
+/// answer a line.
+const APKG_QUERIES: &str = r#"import errno, fcntl, os, struct, sys
+
+# docs/ioctl.md's client, the mount and its descriptor kept open
+MOUNT = "/pkg/main"
+# what to ask: a provided file, a prefix with a few of them
+PROBE = os.environ.get("PROBE", "bin/bash")
+PREFIX = os.environ.get("PREFIX", "bin/ba")
+FD = os.open(MOUNT, os.O_RDONLY | os.O_DIRECTORY)
+
+def apkg_ioctl(nr, query, flags=0, after="", platform="", size=16376, fd=FD):
+    """Send one request; returns (entries, more)."""
+    req = struct.pack("=II", flags, 0) + b"".join(
+        s.encode() + b"\0" for s in (query, after, platform))
+    buf = bytearray(req.ljust(size, b"\0"))
+    fcntl.ioctl(fd, (3 << 30) | (size << 16) | (ord("a") << 8) | nr, buf, True)
+    count, rflags = struct.unpack_from("=II", buf, 0)
+    out, o = [], 8
+    for _ in range(count):
+        length, mode, fsize, l1, l2, l3, eflags = struct.unpack_from("=IIQHHHH", buf, o)
+        s = o + 24
+        strs = []
+        for l in (l1, l2, l3):
+            strs.append(buf[s:s + l].decode())
+            s += l + 1
+        out.append((*strs, mode, fsize, eflags))
+        o += length
+    return out, bool(rflags & 1)
+
+def provided_under(prefix, size=16376):
+    """Every path under `prefix`, with its best provider; and the pages."""
+    after, pages, out = "", 0, []
+    while True:
+        page, more = apkg_ioctl(2, prefix, after=after, size=size)
+        pages += 1
+        out += page
+        if not more or not page:
+            return out, pages
+        after = page[-1][0]
+
+def errno_of(f):
+    try:
+        f()
+    except OSError as e:
+        return errno.errorcode.get(e.errno, e.errno)
+    return "ok"
+
+# the root opens but can't be listed
+print("listdir", errno_of(lambda: os.listdir(MOUNT)))
+print("pointer", struct.calcsize("P") * 8)
+
+for path, pkg, target, mode, size, flags in apkg_ioctl(1, PROBE)[0]:
+    print("provides", path, pkg, oct(mode), size, "current" if flags & 1 else "older")
+print("provides-missing", errno_of(lambda: apkg_ioctl(1, "no/such/file/anywhere")))
+
+# a listing a page of a few entries at a time, resumed, is the one-page one
+whole, n = provided_under(PREFIX)
+paged, pages = provided_under(PREFIX, size=256)
+print("list", len(whole), n, len(paged), pages, whole == paged,
+      [p[0] for p in paged] == sorted(set(p[0] for p in paged)))
+dirs, _ = apkg_ioctl(2, "lib", flags=1)
+print("collapsed", " ".join(sorted(p[0] for p in dirs if p[0].endswith("/"))[:3]))
+
+for name, short, _, _, size, flags in apkg_ioctl(3, "dev-lang.python.core")[0]:
+    if flags & 1:
+        print("package", name, short)
+
+# another file of the mount answers the same
+cache = os.open(MOUNT + "/ld.so.cache", os.O_RDONLY)
+print("on-a-file", apkg_ioctl(1, PROBE, fd=cache)[0][0][1])
+os.close(cache)
+
+# errors
+print("too-small", errno_of(lambda: apkg_ioctl(1, PROBE, size=64)))
+print("bad-platform", errno_of(lambda: apkg_ioctl(1, PROBE, platform="nope")))
+print("not-apkg", errno_of(lambda: fcntl.ioctl(FD, 0x5413, bytearray(8), True)))
+print("unknown-nr", errno_of(lambda: apkg_ioctl(9, "x")))
+
+# another platform's database, loaded on demand
+other = sys.argv[1] if len(sys.argv) > 1 else ""
+if other:
+    print("other", apkg_ioctl(1, "lib/libc.so.6", platform=other)[0][0][1])
+for plat, name, version, _, count, flags in apkg_ioctl(4, "")[0]:
+    print("database", plat, name, "primary" if flags & 1 else "other", count > 0)
+
+# apkg-ctl, if a package has it
+for path, pkg, *_ in apkg_ioctl(1, "bin/apkg-ctl")[0] if errno_of(lambda: apkg_ioctl(1, "bin/apkg-ctl")) == "ok" else []:
+    print("apkg-ctl", MOUNT + "/" + pkg + "/" + path)
+    break
+"#;
+
+/// Run [`APKG_QUERIES`] for `probe` (a file and its package, a prefix with
+/// a few provided paths: [`BASH`]) — asking `other` platform's database, a
+/// 32-bit one, for its libc too — and then `apkg-ctl`, if a package has
+/// it or else [`apkg_ctl`] names one: the output.
+fn apkg_queries(az: &Azusa, probe: Probe, other: &str) -> String {
+    apkg_queries_by(az, PYTHON, probe, other)
+}
+
+/// The root's python.
+const PYTHON: &str = "/pkg/main/dev-lang.python.core/bin/python3";
+
+/// [`apkg_queries`] run by `python`.
+fn apkg_queries_by(az: &Azusa, python: &str, probe: Probe, other: &str) -> String {
+    let Probe { path, prefix, .. } = probe;
+    let ctl = apkg_ctl(az.arch());
+    let script = format!(
+        "PROBE={path} PREFIX={prefix} {python} - {other} \
+         >/tmp/q <<'EOF'\n{APKG_QUERIES}EOF\n\
+         s=$?; cat /tmp/q; test $s = 0 || exit $s\n\
+         ctl=$(sed -n 's/^apkg-ctl //p' /tmp/q)\n\
+         if [ -z \"$ctl\" ] && [ -x /opt/apkg/apkg-ctl ]; then ctl=/opt/apkg/apkg-ctl; fi\n\
+         if [ -n \"$ctl\" ]; then\n\
+         echo \"ctl-provides: $($ctl provides {path})\"\n\
+         echo \"ctl-ls: $($ctl ls -d lib | head -n 2 | tr '\\n' ' ')\"\n\
+         fi\n"
+    );
+    let (code, out) = run_with(az, &Root::Tmpfs, &script, |b| match ctl {
+        Some(ctl) => {
+            let dir = ctl.parent().unwrap().to_path_buf();
+            assert_eq!(ctl.file_name().unwrap(), "apkg-ctl", "{}", ctl.display());
+            b.mount("/opt/apkg", move || {
+                Box::new(nixvm::fs::Passthrough::read_only(dir.clone()))
+            })
+        }
+        None => b,
+    });
+    assert_eq!(code, 0, "{out}");
+    out
+}
+
+/// An `apkg-ctl` to run in a guest of `arch` when no package has one:
+/// `NIXVM_APKG_CTL` (x86-64) or `NIXVM_APKG_CTL_ARM64`, a static build from
+/// the `apkg` crate (`cargo build --release --features bin --bin apkg-ctl
+/// --target x86_64-unknown-linux-musl`, or `aarch64-unknown-linux-musl`).
+fn apkg_ctl(arch: nixvm::Arch) -> Option<PathBuf> {
+    let var = match arch {
+        nixvm::Arch::X86_64 => "NIXVM_APKG_CTL",
+        nixvm::Arch::Aarch64 => "NIXVM_APKG_CTL_ARM64",
+    };
+    std::env::var_os(var).map(PathBuf::from)
+}
+
+/// What to ask [`APKG_QUERIES`]: a provided file, its package's name, a
+/// prefix of a few provided paths.
+#[derive(Clone, Copy)]
+struct Probe {
+    path: &'static str,
+    package: &'static str,
+    prefix: &'static str,
+}
+
+/// On amd64.
+const BASH: Probe = Probe {
+    path: "bin/bash",
+    package: "app-shells.bash.core.",
+    prefix: "bin/ba",
+};
+
+/// What [`apkg_queries`] answers on a guest of `platform`, whoever serves
+/// it.
+fn check_apkg_queries(out: &str, probe: Probe, platform: &str, other: Option<&str>) {
+    let Probe { path, package, .. } = probe;
+    let has = |want: &str| assert!(out.contains(want), "{want}: {out}");
+    has("listdir EPERM");
+    let bash = out
+        .lines()
+        .find(|l| l.starts_with(&format!("provides {path} {package}")))
+        .unwrap_or_else(|| panic!("no bash: {out}"));
+    assert!(
+        bash.contains(&format!(".{platform} 0o100755 ")) && bash.ends_with(" current"),
+        "{bash}"
+    );
+    has("provides-missing ENOENT");
+    // The paged listing is the whole one, in order, in several pages.
+    let list = out.lines().find(|l| l.starts_with("list ")).unwrap();
+    let f: Vec<&str> = list.split(' ').collect();
+    assert_eq!(f[1], f[3], "{list}");
+    assert!(f[1].parse::<usize>().unwrap() > 2, "{list}");
+    assert_eq!(f[2], "1", "{list}");
+    assert!(f[4].parse::<usize>().unwrap() > 1, "several pages: {list}");
+    assert_eq!(&f[5..], ["True", "True"], "{list}");
+    has("collapsed lib");
+    has("package dev-lang.python.core.");
+    has(&format!("on-a-file {package}"));
+    has("too-small ERANGE");
+    has("bad-platform EINVAL");
+    has("not-apkg ENOTTY");
+    has("unknown-nr ENOTTY");
+    has(&format!("database {platform} main primary True"));
+    if let Some(other) = other {
+        has("other sys-libs.glibc.libs.");
+        assert!(
+            out.lines()
+                .any(|l| l.starts_with("other ") && l.ends_with(other)),
+            "{other}: {out}"
+        );
+        has(&format!("database {other} main other True"));
+    }
+    if out.contains("\napkg-ctl ") || out.contains("\nctl-provides: ") {
+        has(&format!("ctl-provides: {path}\t{package}"));
+        has("ctl-ls: lib/\t\t40755\t0\tcurrent");
+    } else {
+        eprintln!("no package provides bin/apkg-ctl, and no NIXVM_APKG_CTL(_ARM64): not run");
+    }
+}
+
+/// apkg's queries on nixvm's own `/pkg/main` (the index's, not the host's):
+/// the guest's platform by default, another one's loaded on demand.
+#[test]
+fn apkg_queries_answer_in_the_guest() {
+    let Some(az) = open_opts(
+        "apkg_queries_answer_in_the_guest",
+        azusa::OpenOptions {
+            host_pkg: azusa::host::HostPkg::Off,
+            ..azusa::OpenOptions::default()
+        },
+    ) else {
+        return;
+    };
+    assert!(az.host_dir().is_none());
+    let out = apkg_queries(&az, BASH, "linux.386");
+    check_apkg_queries(&out, BASH, "linux.amd64", Some("linux.386"));
+}
+
+/// A 32-bit x86 program's queries (i386's python, on an x86-64 guest):
+/// the same `ioctl`, through the compat syscall table.
+#[test]
+fn an_i386_programs_apkg_queries_are_answered() {
+    let Some(az) = open_opts(
+        "an_i386_programs_apkg_queries_are_answered",
+        azusa::OpenOptions {
+            host_pkg: azusa::host::HostPkg::Off,
+            ..azusa::OpenOptions::default()
+        },
+    ) else {
+        return;
+    };
+    let python = "/pkg/main/dev-lang.python.core.linux.386/bin/python3";
+    let out = apkg_queries_by(&az, python, BASH, "");
+    assert!(out.contains("\npointer 32\n"), "a 32-bit program: {out}");
+    check_apkg_queries(&out, BASH, "linux.amd64", None);
+}
+
+/// An arm64 guest's queries ask arm64's database by default.
+#[test]
+fn an_arm64_guests_apkg_queries_ask_arm64s_database() {
+    let Some(az) = open_for(
+        "an_arm64_guests_apkg_queries_ask_arm64s_database",
+        nixvm::Arch::Aarch64,
+    ) else {
+        return;
+    };
+    // arm64's bash predates the paths packages provide: make's.
+    let make = Probe {
+        path: "bin/make",
+        package: "sys-devel.make.core.",
+        prefix: "bin/",
+    };
+    let out = apkg_queries(&az, make, "");
+    check_apkg_queries(&out, make, "linux.arm64", None);
+}
+
+/// The same through the host's `/pkg/main`, when it's a live apkg daemon's
+/// mount whose daemon answers them (0.0.12 and later).
+#[test]
+fn apkg_queries_answer_through_the_hosts_pkg_main() {
+    let test = "apkg_queries_answer_through_the_hosts_pkg_main";
+    if azusa::host::detect(nixvm::Arch::X86_64).is_none() {
+        eprintln!("{test}: skipping: no apkg daemon's mount at /pkg/main");
+        return;
+    }
+    let Some(az) = open_opts(
+        test,
+        azusa::OpenOptions {
+            host_pkg: azusa::host::HostPkg::On,
+            ..azusa::OpenOptions::default()
+        },
+    ) else {
+        return;
+    };
+    assert!(az.host_dir().is_some());
+    let mut fs = az.pkg_fs();
+    let h = fs.ioctl_handler("ld.so.cache").expect("a handler");
+    let mut req = vec![0u8; 4096];
+    req[8..17].copy_from_slice(b"bin/bash\0");
+    let cmd = azusa::apkg::provides::ioc(azusa::apkg::provides::IOC_PROVIDES, 4096);
+    match h.ioctl(cmd, &req) {
+        Ok(reply) => {
+            let (found, _) = azusa::apkg::provides::parse_reply(&reply).expect("a reply");
+            assert!(found[0].package.starts_with("app-shells.bash.core."));
+        }
+        // An older daemon: the guest gets the same answer.
+        Err(25) => {
+            let out = run(
+                &az,
+                &Root::Tmpfs,
+                "/pkg/main/dev-lang.python.core/bin/python3 -c 'import fcntl, os; \
+                 fd = os.open(\"/pkg/main/ld.so.cache\", os.O_RDONLY); \
+                 fcntl.ioctl(fd, 0xc1006101, bytearray(256), True)' 2>&1 | tail -n1",
+            )
+            .1;
+            assert!(out.contains("Errno 25"), "{out}");
+            eprintln!("{test}: skipping the rest: the host's apkg daemon predates the queries");
+            return;
+        }
+        Err(e) => panic!("the host's daemon: errno {e}"),
+    }
+    let out = apkg_queries(&az, BASH, "");
+    check_apkg_queries(&out, BASH, "linux.amd64", None);
 }
