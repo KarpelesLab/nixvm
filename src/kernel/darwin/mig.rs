@@ -335,9 +335,9 @@ impl Kernel {
             // mach_vm_deferred_reclamation_buffer_allocate: libmalloc frees
             // without one.
             4822 => Reply::err(id, KERN_NOT_SUPPORTED),
-            // task_restartable_ranges_register: nixvm never moves a thread
-            // back to a range's start; nothing to keep.
-            8000 => Reply::ok(id),
+            // task_restartable_ranges_register and _synchronize: nixvm
+            // never moves a thread back to a range's start; nothing to keep.
+            8000 | 8001 => Reply::ok(id),
             _ => Reply::err(id, MIG_BAD_ID),
         }
     }
