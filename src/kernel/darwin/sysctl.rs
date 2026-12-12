@@ -363,6 +363,14 @@ fn answer(mem: &mut GuestMemory, oldp: u64, oldlenp: u64, value: &[u8]) -> Call 
     let Ok(room) = mem.read_u64(oldlenp) else {
         return Call::fail(Errno::EFAULT);
     };
+    // A 64-bit number asked for in an `int`: its low half, as XNU's
+    // `sysctl_io_number` answers it (`sysconf` asks so).
+    if len == 8 && room == 4 {
+        if mem.write(oldp, &value[..4]).is_err() || mem.write_u64(oldlenp, 4).is_err() {
+            return Call::fail(Errno::EFAULT);
+        }
+        return Call::done(0, Post::Bsd);
+    }
     let n = room.min(len);
     if mem.write(oldp, &value[..n as usize]).is_err() || mem.write_u64(oldlenp, n).is_err() {
         return Call::fail(Errno::EFAULT);

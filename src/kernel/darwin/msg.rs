@@ -32,6 +32,8 @@ const RCV_LARGE: u64 = 4;
 const RCV_TIMEOUT: u64 = 0x100;
 /// `MACH64_MSG_VECTOR`: `data` is an array of `mach_msg_vector_t`.
 const MSG_VECTOR: u64 = 1 << 32;
+/// What [`Kernel::darwin_msg_receive`] says when it parked the caller.
+const WAITING: u64 = u64::MAX;
 /// The largest message nixvm takes (XNU's `MACH_MSG_SIZE_MAX`-ish bound for
 /// inline data).
 const MAX_SEND: u64 = 64 << 20;
@@ -90,14 +92,26 @@ impl Kernel {
         let Some(space) = cx.cur.darwin.as_ref().map(|d| Arc::clone(&d.space)) else {
             return Call::done(mr::SEND_INVALID_DEST as i64, Post::Mach);
         };
-        if call.options & SEND_MSG != 0 {
+        // A receive that waited runs again: its send went the first time.
+        let rcv_port = space.lock().unwrap().receive_port(call.rcv_name);
+        let waited = call.options & RCV_MSG != 0
+            && rcv_port
+                .as_ref()
+                .is_some_and(|p| cx.cur.futex_wait == Some(p.chan));
+        if call.options & SEND_MSG != 0 && !waited {
             let r = self.darwin_msg_send(cx, &call, &space, vcpu, mem);
             if r != mr::SUCCESS {
                 return Call::done(r as i64, Post::Mach);
             }
+            // A port a kqueue or workloop watches may have a message now.
+            self.darwin_workq_kick(cx, vcpu, mem);
         }
         if call.options & RCV_MSG != 0 {
             let r = self.darwin_msg_receive(cx, &call, &space, vcpu, mem);
+            if r == WAITING {
+                return Call::done(0, Post::Mach);
+            }
+            Self::darwin_unpark(cx);
             return Call::done(r as i64, Post::Mach);
         }
         Call::done(mr::SUCCESS as i64, Post::Mach)
@@ -166,6 +180,18 @@ impl Kernel {
         let (bits, remote, local, id) = (h[0], h[2], h[3], h[5] as i32);
         let complex = bits & MSGH_COMPLEX != 0;
         let body = &raw[HEADER..];
+        if crate::darwin::trace_enabled() {
+            let kobj = space
+                .lock()
+                .unwrap()
+                .send_port(remote)
+                .map(|p| format!("{:?}", p.kobj))
+                .unwrap_or_else(|| "?".into());
+            self.trace_line(format!(
+                "[darwin] pid={} send id {id:#x} to {remote:#x} ({kobj}) bits {bits:#x} reply {local:#x} size {}",
+                cx.cur.pid, call.send_size
+            ));
+        }
         let mut sp = space.lock().unwrap();
         // The destination first: a bad one sends nothing.
         let Ok(Some(dest)) = sp.take(remote, bits & 0x1f) else {
@@ -204,6 +230,7 @@ impl Kernel {
             // on the reply right.
             if let Some((reply_to, answer)) = self.darwin_mig(cx, &dest.port, kmsg, vcpu, mem) {
                 deliver(&reply_to, answer);
+                self.darwin_wake(reply_to.port.chan, i64::from(i32::MAX));
             }
             return mr::SUCCESS;
         }
@@ -211,6 +238,7 @@ impl Kernel {
             return mr::SEND_INVALID_DEST;
         }
         dest.port.queue.lock().unwrap().push_back(kmsg);
+        self.darwin_wake(dest.port.chan, i64::from(i32::MAX));
         mr::SUCCESS
     }
 
@@ -321,12 +349,18 @@ impl Kernel {
             return mr::RCV_INVALID_NAME;
         };
         let Some(kmsg) = port.queue.lock().unwrap().pop_front() else {
-            if call.options & RCV_TIMEOUT == 0 || call.timeout != 0 {
-                // Waiting for a message another thread (or task) sends
-                // comes with threads.
-                self.note_unsupported("Darwin mach_msg blocking receive", 0);
+            // Wait for one: until the timeout (milliseconds, from the first
+            // run) with MACH_RCV_TIMEOUT, else for as long as it takes.
+            let timeout = (call.options & RCV_TIMEOUT != 0).then(|| call.timeout * 1_000_000);
+            if timeout == Some(0) {
+                return mr::RCV_TIMED_OUT;
             }
-            return mr::RCV_TIMED_OUT;
+            let deadline = Self::darwin_deadline(cx, timeout);
+            if Self::darwin_expired(deadline) {
+                return mr::RCV_TIMED_OUT;
+            }
+            Self::darwin_park(cx, port.chan);
+            return WAITING;
         };
         let trailer = trailer_size(call.options);
         let mut sp = space.lock().unwrap();
@@ -447,7 +481,8 @@ impl Kernel {
 }
 
 /// Put `kmsg` on the queue of the port `to` is a right to (a reply to a
-/// kernel request); dropped if it's dead.
+/// kernel request); dropped if it's dead. Its receivers are to be woken
+/// ([`Kernel::darwin_wake`] on the port's channel).
 pub(super) fn deliver(to: &Right, kmsg: Kmsg) {
     if !to.port.dead.load(std::sync::atomic::Ordering::Acquire) {
         to.port.queue.lock().unwrap().push_back(kmsg);

@@ -337,9 +337,7 @@ impl Kernel {
             sys::PSYNCH_CVSIGNAL => self.darwin_cvsignal(cx, a, false),
             sys::PSYNCH_CVBROAD => self.darwin_cvsignal(cx, a, true),
             sys::PSYNCH_CVCLRPREPOST => self.darwin_cvclrprepost(cx, a),
-            // proc_info(PROC_INFO_CALL_SETCONTROL, pid, PROC_SELFSET_THREADNAME,
-            // 0, name, len): pthread_setname_np, the thread's name.
-            sys::PROC_INFO if a[0] == 5 && a[2] == 2 => l(Sysno::Prctl, [15, a[4], 0, 0, 0, 0]),
+            sys::PROC_INFO => self.darwin_proc_info(cx, a, mem),
             // QoS overrides and the like: taken.
             sys::BSDTHREAD_CTL => Call::done(0, Post::Bsd),
             sys::PTHREAD_KILL => {

@@ -203,8 +203,12 @@ impl Kernel {
             // host_check_multiuser_mode: off.
             226 | 229 | 230 => Reply::ok(id).u32(0),
             222 => Reply::ports(id, vec![Some(send_right(&Port::new(Some(Kobj::Inert))))]),
-            // host_get_special_port (host_priv's): none here.
-            412 => Reply::ports(id, vec![None]),
+            // host_get_special_port(node, which): the host port for
+            // HOST_PORT (libdispatch's host_get_host_port), no others.
+            412 => {
+                let right = (arg(req, 1) == 1).then(|| send_right(&super::ipc::host_port()));
+                Reply::ports(id, vec![right])
+            }
             // No I/O Kit, no processor ports.
             204 | 205 => Reply::err(id, KERN_FAILURE),
             _ => Reply::err(id, MIG_BAD_ID),

@@ -78,6 +78,9 @@ pub(super) struct Workloop {
     sync: HashMap<u64, u32>,
     /// Where sync waiters park.
     chan: Option<FutexKey>,
+    /// Its other knotes (`EVFILT_MACHPORT`, timers…): their events go to its
+    /// servicer, with the thread request.
+    kq: super::kqueue::Kq,
 }
 
 /// What applying one change did.
@@ -92,27 +95,45 @@ impl Workloop {
         *self.chan.get_or_insert_with(super::wait::channel)
     }
 
-    /// Whether its thread request wants a thread now.
+    /// Whether it wants a thread now: its thread request, or an event, and
+    /// nobody serving or owning it.
     pub(super) fn wants_thread(&self) -> bool {
-        self.active && self.request.is_some() && self.servicer.is_none() && self.owner == 0
+        self.servicer.is_none()
+            && self.owner == 0
+            && ((self.active && self.request.is_some())
+                || self
+                    .kq
+                    .any(crate::kernel::poll::now_ns(), &HashMap::new(), &|_| true))
     }
 
-    /// Its thread request, handed to a thread (which serves it from now).
-    pub(super) fn take_request(&mut self) -> Option<Kev> {
+    /// What a thread serving it is handed (its thread request, its events);
+    /// it serves it from now.
+    pub(super) fn take_request(&mut self) -> Option<Vec<Kev>> {
         if !self.wants_thread() {
             return None;
         }
-        self.active = false;
         self.servicer = Some(0);
-        let mut k = self.request?;
-        k.flags = ev::ADD | ev::ENABLE | ev::CLEAR;
-        k.data = 0;
-        Some(k)
+        let mut out = Vec::new();
+        if self.active
+            && let Some(mut k) = self.request
+        {
+            k.flags = ev::ADD | ev::ENABLE | ev::CLEAR;
+            k.data = 0;
+            out.push(k);
+        }
+        self.active = false;
+        let now = crate::kernel::poll::now_ns();
+        let room = super::kqueue::WQ_LIST - out.len();
+        out.extend(self.kq.harvest(room, now, &HashMap::new(), &|_| true));
+        Some(out)
     }
 
-    /// The thread request's `pthread_priority_t`.
+    /// The `pthread_priority_t` its thread runs at.
     pub(super) fn priority(&self) -> i32 {
-        self.request.map_or(0, |k| k.qos)
+        self.request
+            .map(|k| k.qos)
+            .filter(|&q| q != 0)
+            .unwrap_or(0x8ff)
     }
 
     /// Apply change `c` for the thread whose port is `me`: what it did, or
@@ -315,10 +336,21 @@ impl Kernel {
         let mut errors = Vec::new();
         let mut wait = None;
         let mut wake = false;
+        let ports = self.darwin_knote_ports(cx, &list);
+        let now = crate::kernel::poll::now_ns();
         let chan = {
             let mut st = state.lock().unwrap();
             let wl = st.wls.entry(id).or_default();
-            for c in &list {
+            for (c, port) in list.iter().zip(ports) {
+                if c.filter != EVFILT_WORKLOOP {
+                    if let Err(e) = wl.kq.apply(c, now, port) {
+                        let mut k = *c;
+                        k.flags |= ev::ERROR;
+                        k.data = e as i64;
+                        errors.push(k);
+                    }
+                    continue;
+                }
                 match wl.apply(id, c, me, mem, &mut wake) {
                     Ok(Applied::Done) => {}
                     Ok(Applied::Wait(ident)) => wait = Some(ident),
@@ -384,9 +416,12 @@ impl Kernel {
         let chan = {
             let mut st = state.lock().unwrap();
             let wl = st.wls.entry(id).or_default();
+            let now = crate::kernel::poll::now_ns();
             for c in &changes {
                 if c.filter == EVFILT_WORKLOOP {
                     let _ = wl.apply(id, c, me, mem, &mut wake);
+                } else {
+                    let _ = wl.kq.apply(c, now, None);
                 }
             }
             wl.servicer = None;

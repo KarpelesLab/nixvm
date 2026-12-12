@@ -104,6 +104,8 @@ pub(super) struct Port {
     /// Its receive right is gone: messages to it are dropped, its send
     /// rights are dead names.
     pub(super) dead: std::sync::atomic::AtomicBool,
+    /// Where threads receiving from it park.
+    pub(super) chan: crate::kernel::futex::FutexKey,
 }
 
 impl Port {
@@ -113,6 +115,7 @@ impl Port {
             queue: Mutex::new(VecDeque::new()),
             context: Mutex::new(0),
             dead: std::sync::atomic::AtomicBool::new(false),
+            chan: super::wait::channel(),
         })
     }
 }
@@ -129,6 +132,19 @@ pub(super) struct Right {
     pub(super) port: Arc<Port>,
     /// `disp::PORT_RECEIVE`, `PORT_SEND` or `PORT_SEND_ONCE`.
     pub(super) kind: u32,
+}
+
+impl Kmsg {
+    /// Its size as received (`msgh_size`: header, descriptors, inline data;
+    /// no trailer).
+    pub(super) fn size(&self) -> usize {
+        let descs: usize = self
+            .descs
+            .iter()
+            .map(|d| if matches!(d, Desc::Port(_)) { 12 } else { 16 })
+            .sum();
+        HEADER + usize::from(self.complex) * 4 + descs + self.data.len()
+    }
 }
 
 /// A queued message: its header's fields and its body with the rights and

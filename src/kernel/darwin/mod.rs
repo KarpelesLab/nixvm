@@ -29,6 +29,7 @@ mod kqueue;
 mod mach;
 mod mig;
 mod msg;
+mod procinfo;
 mod psynch;
 mod region;
 mod sysctl;

@@ -46,13 +46,14 @@ mod filt {
     pub const READ: i16 = -1;
     pub const WRITE: i16 = -2;
     pub const TIMER: i16 = -7;
+    pub const MACHPORT: i16 = -8;
     pub const USER: i16 = -10;
     /// Filters taken but never firing yet: `EVFILT_VNODE`, `_PROC`,
     /// `_SIGNAL`, `_MACHPORT`, `_FS`, `_VM`, `_MEMORYSTATUS` (libdispatch's
     /// memory-pressure source), `_EXCEPT`.
-    pub const INERT: [i16; 8] = [-4, -5, -6, -8, -9, -12, -14, -15];
+    pub const INERT: [i16; 7] = [-4, -5, -6, -9, -12, -14, -15];
     /// Of those, the ones a program may well wait on: worth reporting.
-    pub const MISSED: [i16; 4] = [-4, -5, -6, -8];
+    pub const MISSED: [i16; 3] = [-4, -5, -6];
 }
 
 /// `EV_*`.
@@ -234,7 +235,19 @@ struct Knote {
     /// its period if it repeats.
     due: Option<u128>,
     period: Option<u128>,
+    /// `EVFILT_MACHPORT`: the port whose receive right the ident names
+    /// (`None`: a name nixvm can't watch, a port set; it never fires).
+    port: Option<std::sync::Arc<super::ipc::Port>>,
 }
+
+/// `MACH_RCV_MSG`, in an `EVFILT_MACHPORT` knote's flags: receive the
+/// message with the event.
+const MACH_RCV_MSG: u32 = 0x2;
+/// `MACH_RCV_TOO_LARGE`: what an `EVFILT_MACHPORT` event says instead of
+/// carrying the message (its size in `ext[1]`, the port in `data`), so the
+/// thread receives it itself — what libdispatch does for a message too
+/// large for the event's buffer.
+const MACH_RCV_TOO_LARGE: u32 = 0x1000_4004;
 
 /// A kqueue.
 #[derive(Debug, Default)]
@@ -289,11 +302,17 @@ impl Kq {
         })
     }
 
-    /// Apply change `c`: an error (Darwin's number) if it fails.
-    fn apply(&mut self, c: &Kev, now: u128) -> Result<(), u64> {
+    /// Apply change `c` (`port`: the port an `EVFILT_MACHPORT` change's
+    /// ident names): an error (Darwin's number) if it fails.
+    pub(super) fn apply(
+        &mut self,
+        c: &Kev,
+        now: u128,
+        port: Option<std::sync::Arc<super::ipc::Port>>,
+    ) -> Result<(), u64> {
         if !matches!(
             c.filter,
-            filt::READ | filt::WRITE | filt::TIMER | filt::USER
+            filt::READ | filt::WRITE | filt::TIMER | filt::USER | filt::MACHPORT
         ) && !filt::INERT.contains(&c.filter)
         {
             return Err(if c.filter < 0 && c.filter >= -17 {
@@ -328,6 +347,7 @@ impl Kq {
                     triggered: false,
                     due: None,
                     period: None,
+                    port: None,
                 });
                 self.notes.len() - 1
             }
@@ -367,6 +387,12 @@ impl Kq {
                 k.fflags = c.fflags;
                 arm_timer(k, c.data, now);
             }
+            filt::MACHPORT if c.flags & ev::ADD != 0 => {
+                k.fflags = c.fflags;
+                if port.is_some() {
+                    k.port = port;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -399,6 +425,10 @@ impl Kq {
         match k.filter {
             filt::USER => k.triggered,
             filt::TIMER => k.due.is_some_and(|d| now >= d),
+            filt::MACHPORT => k
+                .port
+                .as_ref()
+                .is_some_and(|p| !p.queue.lock().unwrap().is_empty()),
             filt::READ => {
                 ready.get(&(k.ident as i32)).copied().unwrap_or(0)
                     & (POLLIN | POLLHUP | POLLERR | POLLNVAL)
@@ -414,7 +444,12 @@ impl Kq {
     }
 
     /// Whether anything would fire now that `take` accepts.
-    fn any(&self, now: u128, ready: &HashMap<i32, u32>, take: &dyn Fn(i32) -> bool) -> bool {
+    pub(super) fn any(
+        &self,
+        now: u128,
+        ready: &HashMap<i32, u32>,
+        take: &dyn Fn(i32) -> bool,
+    ) -> bool {
         self.notes
             .iter()
             .any(|k| take(k.qos) && Self::fires(k, now, ready))
@@ -422,7 +457,7 @@ impl Kq {
 
     /// Up to `max` events that fire now (of knotes whose QoS `take` accepts),
     /// each knote updated for having been delivered.
-    fn harvest(
+    pub(super) fn harvest(
         &mut self,
         max: usize,
         now: u128,
@@ -453,6 +488,19 @@ impl Kq {
                     e.data = k.data;
                     if k.flags & ev::CLEAR != 0 {
                         k.triggered = false;
+                    }
+                }
+                filt::MACHPORT => {
+                    let size = k
+                        .port
+                        .as_ref()
+                        .and_then(|p| p.queue.lock().unwrap().front().map(super::ipc::Kmsg::size))
+                        .unwrap_or(0);
+                    e.data = k.ident as i64;
+                    e.ext = [0, 0, 0, 0];
+                    if k.fflags & MACH_RCV_MSG != 0 {
+                        e.fflags = MACH_RCV_TOO_LARGE;
+                        e.ext[1] = size as u64;
                     }
                 }
                 filt::TIMER => {
@@ -590,6 +638,7 @@ impl Kernel {
         }
         // The changes (on a re-run after a wait, there are none: `x2` was
         // cleared when it parked).
+        let ports = self.darwin_knote_ports(cx, &list);
         let mut out = Vec::new();
         let mut first_error = None;
         {
@@ -602,14 +651,14 @@ impl Kernel {
                     None => return Call::fail(Errno::EBADF),
                 }
             };
-            for c in &list {
+            for (c, port) in list.iter().zip(ports) {
                 if c.flags & ev::ADD != 0 && filt::MISSED.contains(&c.filter) {
                     self.note_unsupported(
                         "Darwin kevent filter (never fires)",
                         u64::from(c.filter.unsigned_abs()),
                     );
                 }
-                let r = kq.apply(c, now);
+                let r = kq.apply(c, now, port);
                 if let Err(e) = r {
                     first_error.get_or_insert(e);
                 }
@@ -713,6 +762,28 @@ impl Kernel {
         vcpu.set_reg(2, 0);
         Self::darwin_park(cx, chan);
         Call::done(0, Post::Bsd)
+    }
+
+    /// The port each `EVFILT_MACHPORT` change's ident names (the receive
+    /// right in the caller's space), for its knote to watch.
+    pub(super) fn darwin_knote_ports(
+        &self,
+        cx: &ServiceCtx,
+        list: &[Kev],
+    ) -> Vec<Option<std::sync::Arc<super::ipc::Port>>> {
+        let space = self.darwin_space(cx);
+        list.iter()
+            .map(|c| {
+                if c.filter != filt::MACHPORT || c.flags & ev::ADD == 0 {
+                    return None;
+                }
+                let port = space.as_ref()?.lock().unwrap().receive_port(c.ident as u32);
+                if port.is_none() {
+                    self.note_unsupported("Darwin EVFILT_MACHPORT on a port set", 0);
+                }
+                port
+            })
+            .collect()
     }
 
     /// The poll bits of `fds`, by descriptor.
@@ -857,7 +928,7 @@ impl Kernel {
             let now = poll::now_ns();
             let mut st = d.state.lock().unwrap();
             for c in &changes {
-                let _ = st.wkq.apply(c, now);
+                let _ = st.wkq.apply(c, now, None);
             }
         }
     }
@@ -907,11 +978,11 @@ fn deliverable(st: &mut ProcState, now: u128, ready: &HashMap<i32, u32>) -> Opti
     }
     if let Some((&id, wl)) = st.wls.iter_mut().find(|(_, wl)| wl.wants_thread()) {
         let qos = wl.priority();
-        let k = wl.take_request()?;
+        let events = wl.take_request()?;
         let flags = workq::request_flags(u64::from(qos as u32)) | flag::KEVENT | flag::WORKLOOP;
         return Some(Delivery {
             flags,
-            events: vec![k],
+            events,
             workloop: Some(id),
         });
     }
