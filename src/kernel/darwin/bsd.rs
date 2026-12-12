@@ -314,6 +314,7 @@ impl Kernel {
             sys::GETATTRLISTBULK => self.darwin_getattrlistbulk(cx, a, vcpu, mem),
             sys::GETATTRLIST | sys::FGETATTRLIST => Call::fail(Errno::EOPNOTSUPP),
             sys::EXECVE => l(Sysno::Execve, [a[0], a[1], a[2], 0, 0, 0]),
+            sys::POSIX_SPAWN => self.darwin_posix_spawn(cx, a, mem),
             sys::BSDTHREAD_REGISTER => self.darwin_bsdthread_register(cx, a, mem),
             sys::BSDTHREAD_CREATE => self.darwin_bsdthread_create(cx, a, vcpu, mem),
             sys::BSDTHREAD_TERMINATE => self.darwin_bsdthread_terminate(cx, a, vcpu, mem),
@@ -338,6 +339,52 @@ impl Kernel {
             sys::PSYNCH_CVBROAD => self.darwin_cvsignal(cx, a, true),
             sys::PSYNCH_CVCLRPREPOST => self.darwin_cvclrprepost(cx, a),
             sys::PROC_INFO => self.darwin_proc_info(cx, a, mem),
+            // __mac_syscall("AMFI", AMFI_SYSCALL_CHECK_DYLD_POLICY_SELF,
+            // {input_flags, *output_flags}): what dyld may do for this
+            // process. Not code-signing-restricted here: @-paths, DYLD_*
+            // path variables, fallback paths, printing, insertion failures,
+            // interposing, embedded variables (`AMFI_DYLD_OUTPUT_ALLOW_*`,
+            // bits 0-7); none for a program with a __RESTRICT segment or
+            // encrypted text (input bits).
+            sys::MAC_SYSCALL
+                if a[1] == 90 && mem.read_cstr(a[0], 16).is_ok_and(|p| p == b"AMFI") =>
+            {
+                let (Ok(input), Ok(out)) = (mem.read_u64(a[2]), mem.read_u64(a[2] + 8)) else {
+                    return Call::fail(Errno::EFAULT);
+                };
+                let allow: u64 = if input & 0x3 != 0 { 0 } else { 0xff };
+                if mem.write_u64(out, allow).is_err() {
+                    return Call::fail(Errno::EFAULT);
+                }
+                Call::done(0, Post::Bsd)
+            }
+            // abort_with_payload(namespace, code, payload, size, reason,
+            // flags): the reason in the trace (dyld's "Library not loaded"),
+            // then SIGABRT, as XNU ends the process.
+            sys::ABORT_WITH_PAYLOAD | sys::TERMINATE_WITH_PAYLOAD => {
+                let (reason, sig) = if nr == sys::ABORT_WITH_PAYLOAD {
+                    (a[4], 6)
+                } else {
+                    // terminate_with_payload(pid, …): only the caller's own.
+                    if abi::pid_to_linux(a[0]) != Some(cx.cur.tgid as u64) {
+                        return Call::fail(Errno::EPERM);
+                    }
+                    (a[5], 9)
+                };
+                if crate::darwin::trace_enabled()
+                    && let Ok(r) = mem.read_cstr(reason, 1024)
+                {
+                    self.trace_line(format!(
+                        "[darwin] pid={} ends: {}",
+                        cx.cur.pid,
+                        String::from_utf8_lossy(&r)
+                    ));
+                }
+                l(
+                    Sysno::Tgkill,
+                    [cx.cur.tgid as u64, cx.cur.pid as u64, sig, 0, 0, 0],
+                )
+            }
             // QoS overrides and the like: taken.
             sys::BSDTHREAD_CTL => Call::done(0, Post::Bsd),
             sys::PTHREAD_KILL => {
@@ -725,6 +772,47 @@ impl Kernel {
                 scratch: s + 32,
             },
         )
+    }
+
+    /// `posix_spawn(pid *, path, args_desc *, argv, envp)`: only with
+    /// `POSIX_SPAWN_SETEXEC` and no file actions — the caller becomes the
+    /// program, an `execve` (Python's framework launcher starts so). A new
+    /// process comes with `fork` (later).
+    fn darwin_posix_spawn(&self, cx: &mut ServiceCtx, a: [u64; 8], mem: &GuestMemory) -> Call {
+        let _ = cx;
+        // struct _posix_spawn_args_desc: attr_size, attrp, file_actions_size,
+        // file_actions, …; the attributes start with psa_flags (a short).
+        let desc = a[2];
+        let (flags, actions) = if desc == 0 {
+            (0, 0)
+        } else {
+            let (Ok(attr_size), Ok(attrp), Ok(fa_size), Ok(fa)) = (
+                mem.read_u64(desc),
+                mem.read_u64(desc + 8),
+                mem.read_u64(desc + 16),
+                mem.read_u64(desc + 24),
+            ) else {
+                return Call::fail(Errno::EFAULT);
+            };
+            let flags = if attr_size >= 2 && attrp != 0 {
+                mem.read_u32(attrp).map_or(0, |w| w & 0xffff)
+            } else {
+                0
+            };
+            // _posix_spawn_file_actions: psfa_act_alloc, psfa_act_count, …
+            let count = if fa_size >= 8 && fa != 0 {
+                mem.read_u32(fa + 4).unwrap_or(0)
+            } else {
+                0
+            };
+            (flags, count)
+        };
+        // POSIX_SPAWN_SETEXEC.
+        if flags & 0x40 == 0 || actions != 0 {
+            self.note_unsupported("Darwin posix_spawn of a new process", u64::from(flags));
+            return Call::fail(Errno::ENOSYS);
+        }
+        Call::linux(Sysno::Execve, [a[1], a[3], a[4], 0, 0, 0], Post::Bsd)
     }
 
     /// A `struct timespec *` timeout in nanoseconds (`None`: NULL, wait
