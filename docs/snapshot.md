@@ -31,10 +31,11 @@ is the plan for the rest.
    to carry on (never the syscall engine's scratch state). That is what makes
    a snapshot universal across backends, hosts and nixvm versions.
 2. **Never restore wrongly.** State the snapshot code doesn't cover is refused
-   up front, with an error naming it (`can't snapshot this machine: seccomp
-   (task 1)`), before a byte is written. A restore that can't honour something
-   (a CPU feature the guest saw, a host directory that changed, a record kind
-   it doesn't know) refuses too, unless explicitly forced.
+   up front, with an error naming it (`can't snapshot this machine: a seccomp
+   user-notification listener (task 1)`), before a byte is written. A
+   restore that can't honour something (a CPU feature the guest saw, a host
+   directory that changed, a record kind it doesn't know) refuses too, unless
+   explicitly forced.
 3. **Readable forever.** The format is self-describing CBOR records with
    integer keys in a chunked container; old snapshots are read by new nixvms
    and new snapshots by old ones as far as they can be (§ 4). A fixture

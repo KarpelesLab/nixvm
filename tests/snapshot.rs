@@ -993,8 +993,9 @@ fn unsupported_state_is_refused_and_the_run_goes_on() {
     );
     assert!(sink.is_empty(), "nothing written");
 
-    // A running guest with a seccomp filter: the request (to stop, even) is
-    // refused naming it, and the guest carries on to its end.
+    // A running guest holding a seccomp user-notification listener: the
+    // request (to stop, even) is refused naming it, and the guest carries on
+    // to its end.
     let Some(elf) = program("snap_refuse") else {
         return;
     };
@@ -1016,7 +1017,7 @@ fn unsupported_state_is_refused_and_the_run_goes_on() {
                 .request(Box::new(snap.clone()), SnapshotOptions::default(), true)
                 .unwrap_err();
             assert!(
-                matches!(&err, SnapshotError::Unsupported(m) if m.contains("seccomp")),
+                matches!(&err, SnapshotError::Unsupported(m) if m.contains("seccomp user-notification listener")),
                 "{name}: {err}"
             );
             run.join().unwrap().unwrap()
