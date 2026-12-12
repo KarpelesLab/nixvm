@@ -210,13 +210,12 @@ impl DevNodes {
     /// with the directories leading to each. A path already there is
     /// replaced. Returns the tree to mount at `point` if it is new.
     pub fn add(&mut self, point: &str, nodes: Vec<(String, DevNode)>) -> Option<DevTree> {
-        let (tree, fresh) = match self.trees.iter().find(|(p, _)| p == point) {
-            Some((_, t)) => (Arc::clone(t), false),
-            None => {
-                let t: Nodes = Arc::new(Mutex::new(Vec::new()));
-                self.trees.push((point.to_string(), Arc::clone(&t)));
-                (t, true)
-            }
+        let (tree, fresh) = if let Some((_, t)) = self.trees.iter().find(|(p, _)| p == point) {
+            (Arc::clone(t), false)
+        } else {
+            let t: Nodes = Arc::new(Mutex::new(Vec::new()));
+            self.trees.push((point.to_string(), Arc::clone(&t)));
+            (t, true)
         };
         {
             let mut have = tree.lock().unwrap();

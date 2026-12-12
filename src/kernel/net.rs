@@ -5972,13 +5972,12 @@ pub(super) fn is_iface_ioctl(req: u32) -> bool {
 fn murmur2(key: &[u8]) -> u32 {
     const M: u32 = 0x5bd1_e995;
     let mut h = key.len() as u32;
-    let mut chunks = key.chunks_exact(4);
-    for c in &mut chunks {
-        let mut k = u32::from_le_bytes([c[0], c[1], c[2], c[3]]).wrapping_mul(M);
+    let (chunks, rest) = key.as_chunks::<4>();
+    for c in chunks {
+        let mut k = u32::from_le_bytes(*c).wrapping_mul(M);
         k ^= k >> 24;
         h = h.wrapping_mul(M) ^ k.wrapping_mul(M);
     }
-    let rest = chunks.remainder();
     if !rest.is_empty() {
         for (i, b) in rest.iter().enumerate() {
             h ^= u32::from(*b) << (8 * i);

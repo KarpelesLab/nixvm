@@ -594,7 +594,7 @@ fn nodes_and_udev_data_are_where_libudev_looks() {
         ),
         0
     );
-    assert_eq!(g.mem.read_u64(ARR + 32).unwrap(), (13 << 8) | 65);
+    assert_eq!(g.mem.read_u64(ARR + 32).unwrap(), (13 << 8) | 0x41);
 }
 
 /// A new size from the frontend reaches a udev monitor's socket (the

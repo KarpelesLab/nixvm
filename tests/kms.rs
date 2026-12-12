@@ -218,6 +218,7 @@ fn type_text(devs: &ConsoleDevices, text: &str) {
     }
 }
 
+#[cfg(all(feature = "oci", feature = "fetch"))]
 fn dark(p: [u8; 3]) -> bool {
     p.iter().all(|&c| c < 0x40)
 }

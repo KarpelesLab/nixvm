@@ -29,6 +29,8 @@
 //! cursor plane blended over it, read from the framebuffers' pages (or, for
 //! a GPU buffer, from the host's copy) when the frontend asks for it.
 
+#![allow(clippy::match_same_arms)] // ioctl tables: one arm per request
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -169,6 +171,9 @@ fn put64(b: &mut [u8], off: usize, v: u64) {
 fn put16(b: &mut [u8], off: usize, v: u16) {
     b[off..off + 2].copy_from_slice(&v.to_le_bytes());
 }
+
+/// A rectangle of the screen: `(x, y, w, h)`.
+type Rect = (u32, u32, u32, u32);
 
 /// A `struct drm_mode_modeinfo`, kept as the guest's bytes (clients
 /// compare modes byte for byte).
@@ -364,7 +369,7 @@ struct State {
     base_ns: u64,
     generation: u64,
     /// The damage of recent generations: `None` means all of it.
-    damage: VecDeque<(u64, Option<Vec<(u32, u32, u32, u32)>>)>,
+    damage: VecDeque<(u64, Option<Vec<Rect>>)>,
     /// The frame as last composed, and the generation it shows.
     frame: Vec<u8>,
     frame_size: (u32, u32),
@@ -534,8 +539,11 @@ impl Kms {
             "modes" => st
                 .modes
                 .iter()
-                .map(|m| format!("{}x{}\n", m.w(), m.h()))
-                .collect::<String>()
+                .fold(String::new(), |mut s, m| {
+                    use std::fmt::Write;
+                    let _ = writeln!(s, "{}x{}", m.w(), m.h());
+                    s
+                })
                 .into_bytes(),
             _ => Vec::new(),
         }
@@ -574,7 +582,7 @@ impl Kms {
             let mut rgba = Vec::with_capacity(f.width as usize * f.height as usize * 4);
             for y in 0..f.height as usize {
                 let row = &f.data[y * f.stride as usize..][..f.width as usize * 4];
-                for p in row.chunks_exact(4) {
+                for p in row.as_chunks::<4>().0 {
                     rgba.extend_from_slice(&[p[2], p[1], p[0], 0xff]);
                 }
             }
@@ -742,7 +750,12 @@ fn blit(frame: &mut [u8], stride: usize, size: (u32, u32), fb: &Fb, p: &PlaneSta
     for r in 0..h as usize {
         let src = &px[r * w as usize * 4..(r + 1) * w as usize * 4];
         let dst = &mut frame[(y0 as usize + r) * stride + x0 as usize * 4..][..w as usize * 4];
-        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        for (d, s) in dst
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0)
+        {
             let (b, g, r_, a) = if swap {
                 (s[2], s[1], s[0], s[3])
             } else {
@@ -843,7 +856,9 @@ struct FileInner {
 
 impl std::fmt::Debug for FileInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KmsFile").field("id", &self.id).finish()
+        f.debug_struct("KmsFile")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1247,7 +1262,9 @@ impl State {
                     }
                     *damage = Some(
                         b.data
-                            .chunks_exact(16)
+                            .as_chunks::<16>()
+                            .0
+                            .iter()
                             .map(|c| {
                                 (
                                     le32(c, 0).cast_signed(),
@@ -1304,7 +1321,7 @@ impl State {
     }
 
     /// Make `ms` the state, with the picture's damage.
-    fn apply(&mut self, ms: ModeState, clips: Option<Vec<(i32, i32, i32, i32)>>) {
+    fn apply(&mut self, ms: ModeState, clips: Option<&[(i32, i32, i32, i32)]>) {
         let old = &self.ms;
         let same_fb = |a: &PlaneState, b: &PlaneState| match (&a.fb, &b.fb) {
             (Some(x), Some(y)) => Arc::ptr_eq(x, y),
@@ -1327,7 +1344,7 @@ impl State {
         if !full {
             if !same_fb(&old.primary, &ms.primary) {
                 // A flip: what the client says changed, else all of it.
-                match &clips {
+                match clips {
                     Some(c) if ms.primary.src[0] == 0 && ms.primary.src[1] == 0 => {
                         let (ox, oy) = (ms.primary.dst.0, ms.primary.dst.1);
                         for &(x1, y1, x2, y2) in c {
@@ -1391,6 +1408,7 @@ fn u64s(v: &[u64]) -> Vec<u8> {
 impl Kernel {
     /// Open `card0`: a new file on the attached display. The first opener
     /// is master.
+    #[allow(clippy::unused_self)]
     pub(super) fn open_kms(&self, cx: &mut ServiceCtx, kms: &Kms, flags: u64) -> i64 {
         const O_CLOEXEC: u64 = 0o2_000_000;
         const O_NONBLOCK: u64 = 0o4000;
@@ -1431,11 +1449,8 @@ impl KmsFile {
     /// `poll`: readable with an event waiting.
     pub(super) fn poll(&self) -> u32 {
         self.0.dev.tick();
-        if self.0.st.lock().unwrap().events.is_empty() {
-            0
-        } else {
-            1 // POLLIN
-        }
+        // POLLIN with an event waiting.
+        u32::from(!self.0.st.lock().unwrap().events.is_empty())
     }
 
     /// `read`: whole events, as many as fit.
@@ -1803,15 +1818,12 @@ impl KmsFile {
                 put32(a, 20, st.ms.primary.src[0] >> 16);
                 put32(a, 24, st.ms.primary.src[1] >> 16);
                 put32(a, 28, GAMMA_SIZE);
-                match (st.ms.active, st.ms.mode) {
-                    (true, Some(m)) => {
-                        put32(a, 32, 1);
-                        a[36..104].copy_from_slice(&m.0);
-                    }
-                    _ => {
-                        put32(a, 32, 0);
-                        a[36..104].fill(0);
-                    }
+                if let (true, Some(m)) = (st.ms.active, st.ms.mode) {
+                    put32(a, 32, 1);
+                    a[36..104].copy_from_slice(&m.0);
+                } else {
+                    put32(a, 32, 0);
+                    a[36..104].fill(0);
                 }
                 Ok(true)
             }
@@ -2109,7 +2121,9 @@ impl KmsFile {
                     } else {
                         Some(
                             clips
-                                .chunks_exact(8)
+                                .as_chunks::<8>()
+                                .0
+                                .iter()
                                 .filter_map(|c| {
                                     let (x1, y1, x2, y2) = (
                                         i64::from(le16(c, 0)) + ox,
@@ -2215,7 +2229,7 @@ impl KmsFile {
         st.set_prop(&mut ms, &mut clips, obj, prop, v)?;
         // DPMS off is the CRTC off, as far as the picture goes.
         State::check(&ms)?;
-        st.apply(ms, clips);
+        st.apply(ms, clips.as_deref());
         Ok(())
     }
 
@@ -2606,7 +2620,7 @@ impl KmsFile {
             cx.block = true;
             return Ok(false);
         }
-        st.apply(ms, clips);
+        st.apply(ms, clips.as_deref());
         if touches_crtc {
             let (seq, due) = st.next_vblank(now);
             st.pending = Some(Pending {

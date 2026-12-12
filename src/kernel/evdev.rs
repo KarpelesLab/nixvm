@@ -16,6 +16,8 @@
 //! `REL_HWHEEL`) and their high-resolution counterparts (`*_HI_RES`, 120 to
 //! a click).
 
+#![allow(clippy::match_same_arms)] // ioctl tables: one arm per request
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -376,7 +378,7 @@ impl std::fmt::Debug for ClientInner {
         f.debug_struct("EvdevFile")
             .field("dev", &self.dev)
             .field("id", &self.id)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -421,6 +423,7 @@ impl Drop for ClientInner {
 
 impl Kernel {
     /// Open input device `dev` of `ev`.
+    #[allow(clippy::unused_self)]
     pub(super) fn open_evdev(
         &self,
         cx: &mut ServiceCtx,

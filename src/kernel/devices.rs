@@ -19,6 +19,8 @@
 //!   the guest waits on a vblank or input, and announces a connector whose
 //!   modes changed (see [`Kernel::console_uevent`]).
 
+#![allow(clippy::match_same_arms)] // ioctl tables: one arm per request
+
 use std::sync::Arc;
 
 use super::evdev::{self, Evdev, EvdevFile};
