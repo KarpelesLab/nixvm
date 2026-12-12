@@ -45,6 +45,13 @@ fn an_af_unix_socketpair_is_in_the_image() {
         assert_eq!(kinds, [(1, "pair")]);
         let mut back = Net::default();
         back.load_image(&image).unwrap();
+        back.load_unix(
+            &image,
+            &mut str::to_string,
+            &mut |_| unreachable!(),
+            &|_| None,
+        )
+        .unwrap();
         assert_eq!(back.plain_image(), image);
     }
     for fd in [mem.read_u32(sv).unwrap(), mem.read_u32(sv + 4).unwrap()] {
@@ -96,6 +103,13 @@ fn a_socket_table_reads_back_as_it_was() {
     assert_eq!(kinds, ["listener", "pair", "dgram", "netlink"]);
     let mut back = Net::default();
     back.load_image(&image).unwrap();
+    back.load_unix(
+        &image,
+        &mut str::to_string,
+        &mut |_| unreachable!(),
+        &|_| None,
+    )
+    .unwrap();
     assert_eq!(back.plain_image(), image);
     assert!(back.listeners.keys().any(|k| k.ends_with("tcp4:8080")));
 }
