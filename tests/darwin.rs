@@ -1,0 +1,321 @@
+//! Darwin (Mach-O) guests end to end, on rsemu's AArch64 core: a static
+//! program (`LC_UNIXTHREAD`) and a dynamic one (`LC_MAIN`) started through a
+//! stand-in `dyld`, both making Darwin system calls and Mach traps
+//! themselves (see `tests/darwin/`).
+//!
+//! The programs are built when the test runs, with `clang -target
+//! arm64-apple-macos13` and `ld64.lld` (found on `PATH`, under
+//! `/usr/lib/llvm/*/bin`, or named by `NIXVM_CLANG`/`NIXVM_LD64`); without
+//! them the test says "skipping". A real macOS userland runs the same way
+//! from a root named by `NIXVM_DARWIN_ROOT` (an extracted darwin-jail root,
+//! say): `/bin/echo` there, or "skipping" without one.
+//!
+//! ```text
+//! cargo test --features darwin,rsemu --test darwin -- --nocapture
+//! ```
+#![cfg(all(feature = "darwin", feature = "rsemu"))]
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use nixvm::Sandbox;
+use nixvm::abi::Arch;
+
+/// A writer the test reads back.
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Capture {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Capture {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("nixvm-darwin-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A tool from `env`, `PATH`, or the newest `/usr/lib/llvm/*/bin`.
+fn tool(env: &str, name: &str) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os(env) {
+        return Some(PathBuf::from(p));
+    }
+    let on_path = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+    });
+    if on_path.is_some() {
+        return on_path;
+    }
+    let mut llvm: Vec<PathBuf> = std::fs::read_dir("/usr/lib/llvm")
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join("bin").join(name))
+        .filter(|p| p.is_file())
+        .collect();
+    llvm.sort();
+    llvm.pop()
+}
+
+/// The toolchain, or `None` having said why the test skips.
+fn toolchain() -> Option<(PathBuf, PathBuf)> {
+    let (Some(clang), Some(ld)) = (tool("NIXVM_CLANG", "clang"), tool("NIXVM_LD64", "ld64.lld"))
+    else {
+        eprintln!("no clang and ld64.lld to build arm64 Mach-O test programs; skipping");
+        return None;
+    };
+    // An arm64 Darwin object at all?
+    let probe = Command::new(&clang)
+        .args(["-target", "arm64-apple-macos13", "--print-targets"])
+        .output();
+    if !probe.is_ok_and(|o| o.status.success()) {
+        eprintln!("{} can't target arm64-apple-macos13; skipping", clang.display());
+        return None;
+    }
+    Some((clang, ld))
+}
+
+fn src(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/darwin").join(name)
+}
+
+fn run(cmd: &mut Command) {
+    let out = cmd.output().expect("run the toolchain");
+    assert!(
+        out.status.success(),
+        "{cmd:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Assemble `file` and return its `__text` section's bytes (it must be
+/// position-independent: no relocations).
+fn assemble(clang: &Path, file: &str, dir: &Path) -> Vec<u8> {
+    let obj = dir.join(format!("{file}.o"));
+    run(Command::new(clang)
+        .args(["-target", "arm64-apple-macos13", "-c"])
+        .arg(src(file))
+        .arg("-o")
+        .arg(&obj));
+    let o = std::fs::read(&obj).unwrap();
+    let u32_at = |at: usize| u32::from_le_bytes(o[at..at + 4].try_into().unwrap());
+    let u64_at = |at: usize| u64::from_le_bytes(o[at..at + 8].try_into().unwrap());
+    let ncmds = u32_at(16);
+    let mut at = 32;
+    for _ in 0..ncmds {
+        let (cmd, size) = (u32_at(at), u32_at(at + 4) as usize);
+        if cmd == 0x19 {
+            let nsects = u32_at(at + 64) as usize;
+            for i in 0..nsects {
+                let s = at + 72 + i * 80;
+                if &o[s..s + 6] == b"__text" {
+                    let (len, off, nreloc) = (u64_at(s + 40), u32_at(s + 48), u32_at(s + 60));
+                    assert_eq!(nreloc, 0, "{file} must need no relocations");
+                    return o[off as usize..off as usize + len as usize].to_vec();
+                }
+            }
+        }
+        at += size;
+    }
+    panic!("{file}: no __text section");
+}
+
+/// An arm64 image of `filetype` (2: a program, 7: a dynamic linker) whose
+/// `__TEXT` at `base` holds `code` at offset 0x1000, started there by an
+/// `LC_UNIXTHREAD`.
+fn thread_image(filetype: u32, base: u64, code: &[u8]) -> Vec<u8> {
+    let mut cmds: Vec<u8> = Vec::new();
+    let mut n = 0;
+    let p32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
+    let p64 = |v: &mut Vec<u8>, x: u64| v.extend_from_slice(&x.to_le_bytes());
+    let segment = |cmds: &mut Vec<u8>, name: &[u8], addr: u64, size: u64, filesize: u64, prot: u32| {
+        p32(cmds, 0x19);
+        p32(cmds, 72);
+        let mut nm = [0u8; 16];
+        nm[..name.len()].copy_from_slice(name);
+        cmds.extend_from_slice(&nm);
+        p64(cmds, addr);
+        p64(cmds, size);
+        p64(cmds, 0);
+        p64(cmds, filesize);
+        p32(cmds, prot);
+        p32(cmds, prot);
+        p32(cmds, 0);
+        p32(cmds, 0);
+    };
+    if filetype == 2 {
+        segment(&mut cmds, b"__PAGEZERO", 0, base, 0, 0);
+        n += 1;
+    }
+    let filesize = 0x1000 + code.len() as u64;
+    segment(&mut cmds, b"__TEXT", base, filesize.div_ceil(0x4000) * 0x4000, filesize, 5);
+    n += 1;
+    // LC_UNIXTHREAD, ARM_THREAD_STATE64: x0-x28, fp, lr, sp, pc, cpsr.
+    p32(&mut cmds, 0x5);
+    p32(&mut cmds, 16 + 68 * 4);
+    p32(&mut cmds, 6);
+    p32(&mut cmds, 68);
+    for i in 0..34 {
+        p64(&mut cmds, if i == 32 { base + 0x1000 } else { 0 });
+    }
+    n += 1;
+    let mut out = Vec::new();
+    for w in [0xfeed_facf, 0x0100_000c, 0, filetype, n, cmds.len() as u32, 0, 0] {
+        p32(&mut out, w);
+    }
+    out.extend_from_slice(&cmds);
+    out.resize(0x1000, 0);
+    out.extend_from_slice(code);
+    out
+}
+
+/// A root with the test programs: `/bin/static`, `/bin/probe` and its
+/// `/usr/lib/dyld`, and the files `probe` looks at.
+fn build_root(clang: &Path, ld: &Path, dir: &Path) -> PathBuf {
+    let root = dir.join("root");
+    for d in ["bin", "usr/lib", "etc", "probe-dir", "tmp"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let dyld = thread_image(7, 0, &assemble(clang, "dyld.S", dir));
+    std::fs::write(root.join("usr/lib/dyld"), dyld).unwrap();
+    let st = thread_image(2, 0x1_0000_0000, &assemble(clang, "static.S", dir));
+    std::fs::write(root.join("bin/static"), st).unwrap();
+    let obj = dir.join("probe.o");
+    run(Command::new(clang)
+        .args([
+            "-target",
+            "arm64-apple-macos13",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-fno-stack-check",
+            "-O1",
+            "-c",
+        ])
+        .arg(src("probe.c"))
+        .arg("-o")
+        .arg(&obj));
+    run(Command::new(ld)
+        .args(["-arch", "arm64", "-platform_version", "macos", "13.0", "13.0", "-e", "_main", "-o"])
+        .arg(root.join("bin/probe"))
+        .arg(&obj));
+    std::fs::write(root.join("etc/darwin-probe"), "probe-data\n").unwrap();
+    std::fs::write(root.join("probe-dir/alpha"), "").unwrap();
+    std::fs::write(root.join("probe-dir/beta"), "").unwrap();
+    root
+}
+
+/// Run `argv` in `root` on rsemu: (exit code, stdout, stderr).
+fn boot(root: &Path, argv: &[&str]) -> (i32, String, String) {
+    let (out, err) = (Capture::default(), Capture::default());
+    let outcome = Sandbox::builder()
+        .arch(Arch::Aarch64)
+        .mem_bytes(256 << 20)
+        .root_dir(root)
+        .no_work_dir()
+        .command(argv.iter().copied())
+        .stdout(out.clone())
+        .stderr(err.clone())
+        .execute()
+        .expect("boot the Darwin program");
+    for u in &outcome.unsupported {
+        eprintln!("unsupported: {u:?}");
+    }
+    (outcome.exit_code, out.text(), err.text())
+}
+
+#[test]
+fn darwin_programs_run_on_rsemu() {
+    let Some((clang, ld)) = toolchain() else {
+        return;
+    };
+    let dir = TempDir::new("progs");
+    let root = build_root(&clang, &ld, &dir.0);
+
+    // Static: the carry-flag error convention, no dyld.
+    let (code, out, err) = boot(&root, &["/bin/static"]);
+    assert_eq!((code, out.as_str()), (0, "static hello\n"), "stderr: {err}");
+
+    // Dynamic, through the stand-in dyld: one line per check.
+    let (code, out, err) = boot(&root, &["/bin/probe", "first-arg"]);
+    eprintln!("{out}{err}");
+    let want = [
+        "argc=2",
+        "argv1=first-arg",
+        "apple0=executable_path=/bin/probe",
+        "ptr_munge=1",
+        "ostype=Darwin",
+        "machine=arm64",
+        "ncpu_ok=1",
+        "pagesize=16384",
+        "sysctl_unknown_errno=2",
+        "pid=1",
+        "read=probe-data",
+        "fstat_size=11",
+        "fstat_mode=33188", // 0o100644
+        "getpath=/etc/darwin-probe",
+        "stat_size=11",
+        "enoent=2",
+        "dirents=7",
+        "task_self=259", // 0x103
+        "reply_port_ok=1",
+        "abstime_monotonic=1",
+        "timebase_kr=0",
+        "timebase=1001",
+        "tsd=1",
+        "mmap_aligned=1",
+        "munmap=1",
+        "vm_allocate_kr=0",
+        "vm_aligned=1",
+        "vm_deallocate_kr=0",
+        "pipe=1",
+        "getentropy=1",
+        "sigmask=536870912", // 1 << 29: SIGUSR1 (30)
+        "rlimit_nofile_ok=1",
+        "ulock_wake=2",
+        "hello from darwin",
+    ];
+    let lines: Vec<&str> = out.lines().collect();
+    for w in want {
+        assert!(lines.contains(&w), "missing `{w}` in:\n{out}\nstderr: {err}");
+    }
+    assert_eq!(code, 0, "{out}{err}");
+}
+
+/// A real macOS userland, when one is at hand (`NIXVM_DARWIN_ROOT`): its
+/// `/bin/echo`, through the real dyld and shared cache.
+#[test]
+fn a_macos_root_runs_echo() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    let (code, out, err) = boot(Path::new(&root), &["/bin/echo", "hello"]);
+    assert_eq!((code, out.as_str()), (0, "hello\n"), "stderr: {err}");
+}

@@ -1,0 +1,363 @@
+//! `sysctl` and `sysctlbyname`: the `kern.*` and `hw.*` values libSystem,
+//! `uname` and friends read.
+//!
+//! Each value is known by name; the ones with a fixed MIB (`{CTL_KERN,
+//! KERN_OSTYPE}` = `{1, 1}`, …) by that too. A name without one gets a
+//! made-up MIB under [`AUTO`] that `sysctl.name2oid` ({0, 3}) hands out and
+//! `sysctl` then accepts, as XNU's `OID_AUTO` entries work.
+
+use super::{Call, Kernel, Post, ServiceCtx};
+use crate::abi::arch::Sysno;
+use crate::abi::errno::Errno;
+use crate::darwin::load::COMMPAGE_ARM64;
+use crate::vcpu::{GuestMemory, Vcpu};
+
+/// The first MIB component of a name with no fixed MIB.
+const AUTO: i32 = 0x7000;
+
+/// The Darwin release nixvm reports (macOS Ventura's kernel).
+const OSRELEASE: &str = "22.6.0";
+/// Its build.
+const OSVERSION: &str = "22G120";
+/// The macOS version.
+const PRODUCT_VERSION: &str = "13.6";
+
+/// A value's type, for `sysctl.oidfmt` ({0, 4}).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Int,
+    Quad,
+    Str,
+    Opaque,
+}
+
+/// The names nixvm answers, with their fixed MIBs (empty: none).
+const TABLE: &[(&str, &[i32], Kind)] = &[
+    ("kern.ostype", &[1, 1], Kind::Str),
+    ("kern.osrelease", &[1, 2], Kind::Str),
+    ("kern.osrevision", &[1, 3], Kind::Int),
+    ("kern.version", &[1, 4], Kind::Str),
+    ("kern.maxvnodes", &[1, 5], Kind::Int),
+    ("kern.maxproc", &[1, 6], Kind::Int),
+    ("kern.maxfiles", &[1, 7], Kind::Int),
+    ("kern.argmax", &[1, 8], Kind::Int),
+    ("kern.securelevel", &[1, 9], Kind::Int),
+    ("kern.hostname", &[1, 10], Kind::Str),
+    ("kern.hostid", &[1, 11], Kind::Int),
+    ("kern.clockrate", &[1, 12], Kind::Opaque),
+    ("kern.posix1version", &[1, 17], Kind::Int),
+    ("kern.ngroups", &[1, 18], Kind::Int),
+    ("kern.job_control", &[1, 19], Kind::Int),
+    ("kern.saved_ids", &[1, 20], Kind::Int),
+    ("kern.boottime", &[1, 21], Kind::Opaque),
+    ("kern.nisdomainname", &[1, 22], Kind::Str),
+    ("kern.maxfilesperproc", &[1, 29], Kind::Int),
+    ("kern.maxprocperuid", &[1, 30], Kind::Int),
+    ("kern.usrstack64", &[1, 59], Kind::Quad),
+    ("kern.osversion", &[1, 65], Kind::Str),
+    ("kern.safeboot", &[1, 66], Kind::Int),
+    ("kern.osproductversion", &[], Kind::Str),
+    ("kern.osvariant_status", &[], Kind::Quad),
+    ("kern.secure_kernel", &[], Kind::Int),
+    ("kern.hv_vmm_present", &[], Kind::Int),
+    ("kern.bootargs", &[], Kind::Str),
+    ("hw.machine", &[6, 1], Kind::Str),
+    ("hw.model", &[6, 2], Kind::Str),
+    ("hw.ncpu", &[6, 3], Kind::Int),
+    ("hw.byteorder", &[6, 4], Kind::Int),
+    ("hw.physmem", &[6, 5], Kind::Int),
+    ("hw.usermem", &[6, 6], Kind::Int),
+    ("hw.pagesize", &[6, 7], Kind::Quad),
+    ("hw.memsize", &[6, 24], Kind::Quad),
+    ("hw.availcpu", &[6, 25], Kind::Int),
+    ("hw.activecpu", &[], Kind::Int),
+    ("hw.logicalcpu", &[], Kind::Int),
+    ("hw.logicalcpu_max", &[], Kind::Int),
+    ("hw.physicalcpu", &[], Kind::Int),
+    ("hw.physicalcpu_max", &[], Kind::Int),
+    ("hw.cputype", &[], Kind::Int),
+    ("hw.cpusubtype", &[], Kind::Int),
+    ("hw.cpufamily", &[], Kind::Int),
+    ("hw.cpu64bit_capable", &[], Kind::Int),
+    ("hw.cachelinesize", &[], Kind::Quad),
+    ("hw.l1icachesize", &[], Kind::Quad),
+    ("hw.l1dcachesize", &[], Kind::Quad),
+    ("hw.l2cachesize", &[], Kind::Quad),
+    ("hw.optional.floatingpoint", &[], Kind::Int),
+    ("hw.optional.neon", &[], Kind::Int),
+    ("hw.optional.AdvSIMD", &[], Kind::Int),
+    ("hw.optional.arm64", &[], Kind::Int),
+    ("hw.optional.armv8_crc32", &[], Kind::Int),
+    ("hw.optional.armv8_1_atomics", &[], Kind::Int),
+    ("hw.optional.arm.FEAT_CRC32", &[], Kind::Int),
+    ("hw.optional.arm.FEAT_LSE", &[], Kind::Int),
+    ("hw.optional.arm.FEAT_PAuth", &[], Kind::Int),
+    ("vm.pagesize", &[], Kind::Int),
+];
+
+impl Kernel {
+    /// `sysctl(name, namelen, oldp, oldlenp, newp, newlen)`.
+    pub(super) fn darwin_sysctl(
+        &self,
+        cx: &mut ServiceCtx,
+        a: [u64; 8],
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let n = a[1];
+        if n == 0 || n > 12 {
+            return Call::fail(Errno::EINVAL);
+        }
+        let mut mib = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            match mem.read_u32(a[0] + i * 4) {
+                Ok(v) => mib.push(v as i32),
+                Err(_) => return Call::fail(Errno::EFAULT),
+            }
+        }
+        // The sysctl tree's own nodes.
+        if mib[0] == 0 && mib.len() >= 2 {
+            return match mib[1] {
+                // name2oid: the name is the new value.
+                3 => {
+                    let Ok(raw) = mem.read_vec(a[4], a[5].min(256) as usize) else {
+                        return Call::fail(Errno::EFAULT);
+                    };
+                    let name = raw.split(|&b| b == 0).next().unwrap_or_default();
+                    let name = String::from_utf8_lossy(name);
+                    let Some(oid) = oid_of(&name) else {
+                        return Call::fail(Errno::ENOENT);
+                    };
+                    let bytes: Vec<u8> = oid.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    answer(mem, a[2], a[3], &bytes)
+                }
+                // oidfmt: CTLFLAG_RD | the type, then a format string.
+                4 => {
+                    let Some((_, _, kind)) = entry_of(&mib[2..]) else {
+                        return Call::fail(Errno::ENOENT);
+                    };
+                    let (t, fmt): (u32, &[u8]) = match kind {
+                        Kind::Int => (2, b"I\0"),
+                        Kind::Quad => (4, b"Q\0"),
+                        Kind::Str => (3, b"A\0"),
+                        Kind::Opaque => (5, b"S\0"),
+                    };
+                    let mut bytes = (0x8000_0000u32 | t).to_le_bytes().to_vec();
+                    bytes.extend_from_slice(fmt);
+                    answer(mem, a[2], a[3], &bytes)
+                }
+                _ => Call::fail(Errno::ENOENT),
+            };
+        }
+        let Some((name, _, _)) = entry_of(&mib) else {
+            return Call::fail(Errno::ENOENT);
+        };
+        if a[4] != 0 {
+            return Call::fail(Errno::EPERM);
+        }
+        let value = self.darwin_sysctl_value(cx, name, vcpu, mem);
+        answer(mem, a[2], a[3], &value)
+    }
+
+    /// `sysctlbyname(name, namelen, oldp, oldlenp, newp, newlen)`.
+    pub(super) fn darwin_sysctlbyname(
+        &self,
+        cx: &mut ServiceCtx,
+        a: [u64; 8],
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let Ok(raw) = mem.read_vec(a[0], a[1].min(256) as usize) else {
+            return Call::fail(Errno::EFAULT);
+        };
+        let name = raw.split(|&b| b == 0).next().unwrap_or_default();
+        let name = String::from_utf8_lossy(name).into_owned();
+        let Some((name, _, _)) = TABLE.iter().find(|(n, _, _)| *n == name) else {
+            if crate::darwin::trace_enabled() {
+                self.trace_line(format!("[darwin] sysctl {name:?}: unknown"));
+            }
+            return Call::fail(Errno::ENOENT);
+        };
+        if a[4] != 0 {
+            return Call::fail(Errno::EPERM);
+        }
+        let value = self.darwin_sysctl_value(cx, name, vcpu, mem);
+        answer(mem, a[2], a[3], &value)
+    }
+
+    /// The bytes of value `name` (one of [`TABLE`]'s).
+    fn darwin_sysctl_value(
+        &self,
+        cx: &mut ServiceCtx,
+        name: &str,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Vec<u8> {
+        let int = |v: i32| v.to_le_bytes().to_vec();
+        let quad = |v: i64| v.to_le_bytes().to_vec();
+        let string = |s: &str| {
+            let mut v = s.as_bytes().to_vec();
+            v.push(0);
+            v
+        };
+        let ncpus = i32::from(mem.read_vec(COMMPAGE_ARM64 + 0x22, 1).map_or(1, |b| b[0]).max(1));
+        let memsize = mem.read_u64(COMMPAGE_ARM64 + 0x38).unwrap_or(0) as i64;
+        match name {
+            "kern.ostype" => string("Darwin"),
+            "kern.osrelease" => string(OSRELEASE),
+            "kern.osrevision" => int(199_506),
+            "kern.version" => string(&format!(
+                "Darwin Kernel Version {OSRELEASE}: nixvm; root:xnu/RELEASE_ARM64"
+            )),
+            "kern.maxvnodes" => int(263_168),
+            "kern.maxproc" => int(4000),
+            "kern.maxfiles" | "kern.maxfilesperproc" => int(
+                cx.cur
+                    .rlimits
+                    .get(super::super::sys_misc::RLIMIT_NOFILE)
+                    .1
+                    .min(i32::MAX as u64) as i32,
+            ),
+            "kern.argmax" => int(1_048_576),
+            "kern.maxprocperuid" => int(2666),
+            "kern.ngroups" => int(16),
+            "kern.posix1version" => int(200_112),
+            "kern.job_control" | "kern.saved_ids" | "hw.cpu64bit_capable" => int(1),
+            "kern.hostname" => string(&self.darwin_hostname(cx, vcpu, mem)),
+            "kern.clockrate" => {
+                // struct clockinfo: hz, tick, tickadj, stathz, profhz.
+                [100, 10_000, 0, 100, 100]
+                    .iter()
+                    .flat_map(|v: &i32| v.to_le_bytes())
+                    .collect()
+            }
+            "kern.boottime" => {
+                let up = crate::clock::now_monotonic();
+                let boot = crate::clock::now_unix().saturating_sub(up);
+                let mut tv = (boot.as_secs() as i64).to_le_bytes().to_vec();
+                tv.extend_from_slice(&(i64::from(boot.subsec_micros())).to_le_bytes());
+                tv
+            }
+            "kern.usrstack64" => quad((mem.base() + mem.size()) as i64),
+            "kern.osversion" => string(OSVERSION),
+            "kern.osproductversion" => string(PRODUCT_VERSION),
+            "kern.nisdomainname" | "kern.bootargs" => string(""),
+            "kern.osvariant_status" => quad(0),
+            "hw.machine" => string("arm64"),
+            "hw.model" => string("VirtualMac2,1"),
+            "hw.ncpu" | "hw.availcpu" | "hw.activecpu" | "hw.logicalcpu" | "hw.logicalcpu_max"
+            | "hw.physicalcpu" | "hw.physicalcpu_max" => int(ncpus),
+            "hw.byteorder" => int(1234),
+            "hw.physmem" | "hw.usermem" => int(memsize.min(i64::from(i32::MAX)) as i32),
+            "hw.pagesize" => quad(crate::darwin::load::DARWIN_PAGE as i64),
+            "vm.pagesize" => int(crate::darwin::load::DARWIN_PAGE as i32),
+            "hw.memsize" => quad(memsize),
+            "hw.cputype" => int(crate::darwin::macho::CPU_TYPE_ARM64 as i32),
+            "hw.cpusubtype" => int(0),
+            // CPUFAMILY_ARM_FIRESTORM_ICESTORM: Apple's M1, the family the
+            // arm64 userland was tuned for.
+            "hw.cpufamily" => int(0x1b58_8bb3),
+            "hw.cachelinesize" => quad(64),
+            "hw.l1icachesize" | "hw.l1dcachesize" => quad(65_536),
+            "hw.l2cachesize" => quad(4 * 1024 * 1024),
+            "hw.optional.floatingpoint"
+            | "hw.optional.neon"
+            | "hw.optional.AdvSIMD"
+            | "hw.optional.arm64"
+            | "hw.optional.armv8_crc32"
+            | "hw.optional.armv8_1_atomics"
+            | "hw.optional.arm.FEAT_CRC32"
+            | "hw.optional.arm.FEAT_LSE" => int(1),
+            // kern.securelevel, kern.hostid, kern.safeboot,
+            // kern.secure_kernel, kern.hv_vmm_present, FEAT_PAuth.
+            _ => int(0),
+        }
+    }
+
+    /// The UTS host name, as `uname` reports it to a Linux task.
+    fn darwin_hostname(
+        &self,
+        cx: &mut ServiceCtx,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> String {
+        let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
+            return "localhost".into();
+        };
+        let r = self.dispatch(cx, Sysno::Uname, super::linux_nr(Sysno::Uname), &[s, 0, 0, 0, 0, 0], vcpu, mem);
+        if super::is_err(r) {
+            return "localhost".into();
+        }
+        // struct utsname: six 65-byte fields; the node name is the second.
+        mem.read_cstr(s + 65, 65)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    }
+}
+
+/// The entry a MIB names: a fixed one, or a made-up one under [`AUTO`].
+fn entry_of(mib: &[i32]) -> Option<&'static (&'static str, &'static [i32], Kind)> {
+    if mib.len() == 2 && mib[0] == AUTO {
+        return TABLE.get(usize::try_from(mib[1]).ok()?);
+    }
+    TABLE.iter().find(|(_, m, _)| !m.is_empty() && *m == mib)
+}
+
+/// The MIB of `name`: its fixed one, or a made-up one.
+fn oid_of(name: &str) -> Option<Vec<i32>> {
+    let i = TABLE.iter().position(|(n, _, _)| *n == name)?;
+    let (_, mib, _) = TABLE[i];
+    Some(if mib.is_empty() {
+        vec![AUTO, i as i32]
+    } else {
+        mib.to_vec()
+    })
+}
+
+/// Hand `value` back the `sysctl` way: with no buffer, its size in
+/// `*oldlenp`; else as much as fits in `*oldlenp` bytes (`ENOMEM` when it
+/// doesn't all), and the size it is.
+fn answer(mem: &mut GuestMemory, oldp: u64, oldlenp: u64, value: &[u8]) -> Call {
+    let len = value.len() as u64;
+    if oldlenp == 0 {
+        return Call::done(0, Post::Bsd);
+    }
+    if oldp == 0 {
+        return match mem.write_u64(oldlenp, len) {
+            Ok(()) => Call::done(0, Post::Bsd),
+            Err(_) => Call::fail(Errno::EFAULT),
+        };
+    }
+    let Ok(room) = mem.read_u64(oldlenp) else {
+        return Call::fail(Errno::EFAULT);
+    };
+    let n = room.min(len);
+    if mem.write(oldp, &value[..n as usize]).is_err() || mem.write_u64(oldlenp, n).is_err() {
+        return Call::fail(Errno::EFAULT);
+    }
+    if n < len {
+        Call::fail(Errno::ENOMEM)
+    } else {
+        Call::done(0, Post::Bsd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_mibs_agree() {
+        assert_eq!(oid_of("kern.ostype"), Some(vec![1, 1]));
+        assert_eq!(entry_of(&[6, 1]).unwrap().0, "hw.machine");
+        let auto = oid_of("hw.logicalcpu").unwrap();
+        assert_eq!(auto[0], AUTO);
+        assert_eq!(entry_of(&auto).unwrap().0, "hw.logicalcpu");
+        assert_eq!(oid_of("no.such"), None);
+        for (name, mib, _) in TABLE {
+            if !mib.is_empty() {
+                assert_eq!(entry_of(mib).unwrap().0, *name, "two names for {mib:?}");
+            }
+        }
+    }
+}

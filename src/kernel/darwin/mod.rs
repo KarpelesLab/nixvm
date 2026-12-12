@@ -1,0 +1,618 @@
+//! The Darwin personality's system calls (see `docs/darwin.md`).
+//!
+//! A Darwin task ([`ProcInfo::darwin`](super::ProcInfo)) enters the kernel
+//! like any other — the backend reports an `svc` — and [`Kernel::darwin_enter`]
+//! reads the call Darwin's way (`x16`, `x0`–`x7`) and decides what it is:
+//!
+//! - a call with a Linux equivalent becomes that call (its number for the
+//!   VM's architecture, its arguments translated: flags, `AT_FDCWD`, signal
+//!   numbers, a scratch buffer where the layouts differ), which then runs
+//!   the ordinary way — the embedder's policy, the handler, blocking and
+//!   restarting all as for a Linux task;
+//! - a Darwin-only call (a Mach trap, `sysctl`, the platform calls) is
+//!   answered here;
+//! - anything else fails with `ENOSYS` (`KERN_FAILURE` for a trap), is
+//!   counted in the unsupported-call summary, and is logged under
+//!   `NIXVM_DARWIN_TRACE`.
+//!
+//! [`Kernel::darwin_leave`] then puts the result where Darwin expects it:
+//! `x0` (and `x1`) with `PSTATE.C` clear, or the Darwin error number with
+//! `C` set; a Mach trap's `kern_return_t` in `x0`. Results whose layout
+//! differs (a `stat`, directory entries, a pipe's two descriptors) are
+//! converted on the way.
+
+mod bsd;
+mod mach;
+mod sysctl;
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use super::{Kernel, ServiceCtx};
+use crate::abi::Arch;
+use crate::abi::arch::{self, Sysno};
+use crate::darwin::abi;
+use crate::vcpu::{GuestMemory, Vcpu};
+
+/// A Darwin task's own kernel state.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Task {
+    /// A per-thread scratch area in the task's memory, where a call whose
+    /// Darwin and Linux layouts differ has the Linux handler write (0 until
+    /// first needed).
+    scratch: u64,
+    /// The next Mach port name this thread hands out.
+    next_port: u32,
+    /// This thread's thread port name (`thread_self_trap`).
+    thread_port: u32,
+    /// Its special reply port, once asked for.
+    special_reply: u32,
+}
+
+impl Task {
+    /// The state of a task starting a Darwin program as thread `tid`.
+    pub(super) fn new(tid: i32) -> Self {
+        Self {
+            scratch: 0,
+            next_port: 0x1000 + ((tid as u32 & 0xfff) << 12),
+            thread_port: crate::darwin::load::THREAD_SELF_NAME,
+            special_reply: 0,
+        }
+    }
+
+    /// A fresh port name.
+    fn port(&mut self) -> u32 {
+        self.next_port = self.next_port.wrapping_add(1);
+        (self.next_port << 8) | 0x03
+    }
+}
+
+/// How big a thread's scratch area is: a page of small structures, then a
+/// buffer for directory entries and the like.
+const SCRATCH_LEN: u64 = 0x1_0000;
+/// Where the large buffer starts in it.
+const SCRATCH_BIG: u64 = 0x1000;
+
+/// What happens to a call's result on its way back to the task.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Post {
+    /// A BSD call: the value in `x0` (`x1` = 0), or the error and `C`.
+    Bsd,
+    /// A BSD call whose success always reads 0 (the Linux call returned a
+    /// count Darwin doesn't).
+    Zero,
+    /// A Mach trap: a `kern_return_t` in `x0`. A Linux error is
+    /// `KERN_FAILURE` (`KERN_ABORTED` for an interruption).
+    Mach,
+    /// The value as it is in `x0`, nothing else touched (a fast trap, a
+    /// platform call).
+    Raw,
+    /// A `stat` written to `scratch` in Linux's layout, for `user`.
+    Stat { user: u64, scratch: u64 },
+    /// `getdirentries64`: Linux `dirent64`s at `scratch` for `user`'s
+    /// `size` bytes, `fd` positioned at `start` before the call, and the
+    /// position stored at `basep`.
+    Dirents {
+        fd: u64,
+        user: u64,
+        size: u64,
+        scratch: u64,
+        basep: u64,
+        start: u64,
+    },
+    /// `pipe`: two `int`s at `scratch`, returned in `x0` and `x1`.
+    Pipe { scratch: u64 },
+    /// `fcntl(F_GETFL)`: Linux status flags to Darwin's.
+    OpenFlags,
+    /// `fcntl(F_GETPATH)`: a `readlink` of `/proc/self/fd/N` into `user`
+    /// (`MAXPATHLEN` bytes), NUL-terminated.
+    GetPath { user: u64 },
+    /// `ioctl(TIOCGETA)`: a Linux `termios` at `scratch`; a Darwin one for
+    /// `user`.
+    Termios { user: u64 },
+    /// `sigprocmask`: the old Linux mask at `scratch`, a Darwin `sigset_t`
+    /// for `user` (0: none wanted).
+    SigMask { user: u64, scratch: u64 },
+    /// `sigaction`: the old Linux `k_sigaction` at `scratch`, a Darwin
+    /// `struct sigaction` for `user` (0: none wanted).
+    SigAction { user: u64, scratch: u64 },
+    /// `getrlimit`: Linux's infinity (`~0`) is Darwin's `RLIM_INFINITY`
+    /// (`i64::MAX`), in the `struct rlimit` at `user`.
+    Rlimit { user: u64 },
+    /// `wait4`: the status at `user` carries a Linux signal number.
+    Wait { user: u64 },
+    /// `ulock_wait`: a value that changed before the wait is no error.
+    UlockWait,
+    /// `ulock_wake`: no one woken is `ENOENT`.
+    UlockWake,
+    /// `gettimeofday`'s third argument: `mach_absolute_time` at `user`.
+    TimeOfDay { user: u64 },
+    /// `mach_vm_allocate`/`mach_vm_map` done here: the address to store
+    /// at `user` on success.
+    VmAddress { user: u64 },
+}
+
+/// What [`Kernel::darwin_enter`] made of a call.
+#[derive(Debug, Clone)]
+pub(super) struct Call {
+    /// The Linux call to run: its number (for the VM's architecture) and
+    /// arguments.
+    pub(super) linux: Option<(u64, [u64; 6])>,
+    /// Or its result, already decided (a Linux-style value: `-errno` for an
+    /// error).
+    pub(super) done: Option<i64>,
+    /// What to do with the result.
+    pub(super) post: Post,
+    /// `x16`, as the task gave it.
+    nr: u64,
+    /// The arguments, `x0`–`x7`.
+    args: [u64; 8],
+}
+
+impl Call {
+    fn linux(sys: Sysno, args: [u64; 6], post: Post) -> Self {
+        Self {
+            linux: Some((linux_nr(sys), args)),
+            done: None,
+            post,
+            nr: 0,
+            args: [0; 8],
+        }
+    }
+
+    fn done(ret: i64, post: Post) -> Self {
+        Self {
+            linux: None,
+            done: Some(ret),
+            post,
+            nr: 0,
+            args: [0; 8],
+        }
+    }
+
+    /// A BSD error (a Linux errno, as handlers return them).
+    fn fail(e: crate::abi::errno::Errno) -> Self {
+        Self::done(-i64::from(e.0), Post::Bsd)
+    }
+}
+
+/// The Linux syscall number of `sys` on the VM's architecture (the guest's;
+/// a Darwin arm64 task runs on an aarch64 VM).
+fn linux_nr(sys: Sysno) -> u64 {
+    linux_nr_for(Arch::Aarch64, sys)
+}
+
+/// [`linux_nr`] for `arch`: the reverse of [`arch::decode`], built once.
+fn linux_nr_for(arch: Arch, sys: Sysno) -> u64 {
+    static TABLES: OnceLock<[HashMap<Sysno, u64>; 2]> = OnceLock::new();
+    let tables = TABLES.get_or_init(|| {
+        let build = |a: Arch| {
+            let mut m = HashMap::new();
+            for nr in (0..1024).rev() {
+                let s = arch::decode(a, nr);
+                if !matches!(s, Sysno::Unknown(_) | Sysno::NiSyscall) {
+                    m.insert(s, nr);
+                }
+            }
+            m
+        };
+        [build(Arch::Aarch64), build(Arch::X86_64)]
+    });
+    let t = &tables[usize::from(arch == Arch::X86_64)];
+    t.get(&sys).copied().unwrap_or(u64::MAX)
+}
+
+/// Whether `ret` (a handler's result) is an error.
+const fn is_err(ret: i64) -> bool {
+    ret < 0 && ret >= -4095
+}
+
+/// `PSTATE.C`, in [`Vcpu::rflags`]' `NZCV` word.
+const PSTATE_C: u64 = 1 << 29;
+
+impl Kernel {
+    /// Read the Darwin call the task is making and decide what it is.
+    pub(super) fn darwin_enter(
+        &self,
+        cx: &mut ServiceCtx,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let nr = vcpu.reg(16);
+        let args: [u64; 8] = std::array::from_fn(|i| vcpu.reg(i));
+        let mut call = if nr == abi::ARM64_PLATFORM_CALL {
+            self.darwin_platform(args, vcpu)
+        } else if (nr as i64) < 0 {
+            self.darwin_trap(cx, nr.wrapping_neg(), args, vcpu, mem)
+        } else if nr == abi::sys::SYSCALL {
+            // syscall(2): the number in x0, the arguments after it.
+            let shifted = std::array::from_fn(|i| if i < 7 { args[i + 1] } else { 0 });
+            self.darwin_bsd(cx, args[0], shifted, vcpu, mem)
+        } else {
+            self.darwin_bsd(cx, nr, args, vcpu, mem)
+        };
+        call.nr = nr;
+        call.args = args;
+        call
+    }
+
+    /// Put `ret` (the call's result, Linux-style) where the task expects it,
+    /// converting what [`Call::post`] says, and step past the `svc`.
+    pub(super) fn darwin_leave(
+        &self,
+        cx: &mut ServiceCtx,
+        call: &Call,
+        ret: i64,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) {
+        let (x0, x1, failed) = self.darwin_result(cx, call, ret, vcpu, mem);
+        if crate::darwin::trace_enabled() {
+            self.darwin_trace(cx, call, ret, x0, failed);
+        }
+        vcpu.set_syscall_ret(x0);
+        match call.post {
+            Post::Mach | Post::Raw | Post::VmAddress { .. } => {}
+            _ => {
+                vcpu.set_reg(1, x1);
+                let f = vcpu.rflags();
+                vcpu.set_rflags(if failed { f | PSTATE_C } else { f & !PSTATE_C });
+            }
+        }
+    }
+
+    /// `(x0, x1, error?)` for a call's result.
+    fn darwin_result(
+        &self,
+        cx: &mut ServiceCtx,
+        call: &Call,
+        ret: i64,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> (u64, u64, bool) {
+        let bsd_err = |ret: i64| (abi::errno_from_linux(ret.unsigned_abs()), 0, true);
+        match call.post {
+            Post::Raw => (ret as u64, 0, false),
+            Post::Mach => {
+                if is_err(ret) {
+                    let k = if ret == -4 { 14 } else { abi::kern::FAILURE }; // KERN_ABORTED
+                    (k, 0, false)
+                } else {
+                    (ret as u64, 0, false)
+                }
+            }
+            Post::VmAddress { user } => {
+                if is_err(ret) {
+                    (abi::kern::NO_SPACE, 0, false)
+                } else if mem.write_u64(user, ret as u64).is_err() {
+                    (abi::kern::INVALID_ADDRESS, 0, false)
+                } else {
+                    (abi::kern::SUCCESS, 0, false)
+                }
+            }
+            _ if is_err(ret) => match call.post {
+                // The value had already changed: not an error to Darwin.
+                Post::UlockWait if ret == -11 => (0, 0, false),
+                Post::UlockWake if ret == -2 => bsd_err(ret),
+                _ => bsd_err(ret),
+            },
+            Post::Bsd => (ret as u64, 0, false),
+            Post::Zero => (0, 0, false),
+            Post::UlockWait => (ret as u64, 0, false),
+            Post::UlockWake if ret == 0 => (abi::errno::ENOENT, 0, true),
+            Post::UlockWake => (0, 0, false),
+            _ => self.darwin_convert(cx, call.post, ret, vcpu, mem),
+        }
+    }
+
+    /// The conversions a successful call's result needs.
+    fn darwin_convert(
+        &self,
+        cx: &mut ServiceCtx,
+        post: Post,
+        ret: i64,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> (u64, u64, bool) {
+        let efault = (abi::errno::EFAULT, 0, true);
+        match post {
+            Post::Stat { user, scratch } => {
+                let Ok(l) = mem.read_vec(scratch, 144) else {
+                    return efault;
+                };
+                let d = abi::stat64_from_linux(self.arch, &l);
+                if mem.write(user, &d).is_err() {
+                    return efault;
+                }
+                (0, 0, false)
+            }
+            Post::Pipe { scratch } => match (mem.read_u32(scratch), mem.read_u32(scratch + 4)) {
+                (Ok(a), Ok(b)) => (u64::from(a), u64::from(b), false),
+                _ => efault,
+            },
+            Post::OpenFlags => (abi::open_flags_from_linux(self.arch, ret as u64), 0, false),
+            Post::GetPath { user } => {
+                // readlink wrote `ret` bytes; NUL-terminate them.
+                if mem.write(user + ret as u64, &[0]).is_err() {
+                    return efault;
+                }
+                (0, 0, false)
+            }
+            Post::Termios { user } => {
+                if mem.write(user, &darwin_termios()).is_err() {
+                    return efault;
+                }
+                (0, 0, false)
+            }
+            Post::SigMask { user, scratch } => {
+                if user != 0 {
+                    let Ok(old) = mem.read_u64(scratch) else {
+                        return efault;
+                    };
+                    let set = abi::sigset_from_linux(old);
+                    if mem.write(user, &set.to_le_bytes()).is_err() {
+                        return efault;
+                    }
+                }
+                (0, 0, false)
+            }
+            Post::SigAction { user, scratch } => {
+                if user != 0 {
+                    let (Ok(handler), Ok(mask)) = (mem.read_u64(scratch), mem.read_u64(scratch + 24))
+                    else {
+                        return efault;
+                    };
+                    let mut d = [0u8; 16];
+                    // A handler nixvm doesn't deliver to reads back as set.
+                    d[..8].copy_from_slice(&handler.to_le_bytes());
+                    d[8..12].copy_from_slice(&abi::sigset_from_linux(mask).to_le_bytes());
+                    if mem.write(user, &d).is_err() {
+                        return efault;
+                    }
+                }
+                (0, 0, false)
+            }
+            Post::Rlimit { user } => {
+                for off in [0, 8] {
+                    if mem.read_u64(user + off) == Ok(u64::MAX) {
+                        let _ = mem.write_u64(user + off, i64::MAX as u64);
+                    }
+                }
+                (0, 0, false)
+            }
+            Post::Wait { user } => {
+                if user != 0
+                    && let Ok(status) = mem.read_u32(user)
+                {
+                    let sig = u64::from(status & 0x7f);
+                    let fixed = if sig != 0 && sig != 0x7f {
+                        // Killed by a signal.
+                        (status & !0x7f) | abi::signal_from_linux(sig) as u32
+                    } else if status & 0xff == 0x7f {
+                        // Stopped: the signal is in bits 8-15.
+                        let s = u64::from((status >> 8) & 0xff);
+                        (status & !0xff00) | (abi::signal_from_linux(s) as u32) << 8
+                    } else {
+                        status
+                    };
+                    let _ = mem.write(user, &fixed.to_le_bytes());
+                }
+                (ret as u64, 0, false)
+            }
+            Post::TimeOfDay { user } => {
+                if user != 0 {
+                    let now = crate::clock::now_monotonic().as_nanos() as u64;
+                    let _ = mem.write_u64(user, now);
+                }
+                (0, 0, false)
+            }
+            Post::Dirents {
+                fd,
+                user,
+                size,
+                scratch,
+                basep,
+                start,
+            } => self.darwin_dirents(cx, fd, user, size, scratch, basep, start, ret, vcpu, mem),
+            // Handled in `darwin_result`.
+            Post::Bsd
+            | Post::Zero
+            | Post::Mach
+            | Post::Raw
+            | Post::UlockWait
+            | Post::UlockWake
+            | Post::VmAddress { .. } => (ret as u64, 0, false),
+        }
+    }
+
+    /// Convert `getdents64`'s `n` bytes of Linux entries at `scratch` into
+    /// Darwin's for `user`; where they don't all fit, put the directory's
+    /// position back after the last one that did.
+    #[allow(clippy::too_many_arguments)]
+    fn darwin_dirents(
+        &self,
+        cx: &mut ServiceCtx,
+        fd: u64,
+        user: u64,
+        size: u64,
+        scratch: u64,
+        basep: u64,
+        start: u64,
+        n: i64,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> (u64, u64, bool) {
+        let efault = (abi::errno::EFAULT, 0, true);
+        let Ok(raw) = mem.read_vec(scratch, n as usize) else {
+            return efault;
+        };
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        let mut resume = None;
+        while at + 19 <= raw.len() {
+            let ino = u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+            let off = u64::from_le_bytes(raw[at + 8..at + 16].try_into().unwrap());
+            let reclen = usize::from(u16::from_le_bytes([raw[at + 16], raw[at + 17]]));
+            let kind = raw[at + 18];
+            if reclen == 0 || at + reclen > raw.len() {
+                break;
+            }
+            let name = &raw[at + 19..at + reclen];
+            let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+            let rec = abi::dirent64(ino, off, kind, name);
+            if out.len() + rec.len() > size as usize {
+                resume = Some(at);
+                break;
+            }
+            out.extend_from_slice(&rec);
+            at += reclen;
+        }
+        if let Some(stop) = resume {
+            // Seek to the entry that didn't fit: the previous one's d_off,
+            // or where the read started.
+            let pos = if stop == 0 {
+                start
+            } else {
+                last_off(&raw[..stop]).unwrap_or(start)
+            };
+            let _ = self.dispatch(cx, Sysno::Lseek, linux_nr(Sysno::Lseek), &[fd, pos, 0, 0, 0, 0], vcpu, mem);
+            if out.is_empty() {
+                return (abi::errno::EINVAL, 0, true);
+            }
+        }
+        if mem.write(user, &out).is_err() {
+            return efault;
+        }
+        if basep != 0 {
+            let _ = mem.write_u64(basep, start);
+        }
+        (out.len() as u64, 0, false)
+    }
+
+    /// This thread's scratch area, mapped the first time.
+    fn darwin_scratch(
+        &self,
+        cx: &mut ServiceCtx,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Option<u64> {
+        let have = cx.cur.darwin.as_ref()?.scratch;
+        if have != 0 {
+            return Some(have);
+        }
+        // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS.
+        let a = [0, SCRATCH_LEN, 3, 0x22, u64::MAX, 0];
+        let r = self.dispatch(cx, Sysno::Mmap, linux_nr(Sysno::Mmap), &a, vcpu, mem);
+        if is_err(r) {
+            return None;
+        }
+        cx.cur.darwin.as_mut()?.scratch = r as u64;
+        Some(r as u64)
+    }
+
+    /// One `NIXVM_DARWIN_TRACE` line for a finished call.
+    fn darwin_trace(&self, cx: &ServiceCtx, call: &Call, ret: i64, x0: u64, failed: bool) {
+        let (kind, name) = describe(call.nr, call.args[0]);
+        let how = if call.linux.is_some() {
+            format!(" [linux {ret}]")
+        } else if call.done.is_some() && is_err(ret) && ret == -38 {
+            " [unimplemented]".to_string()
+        } else {
+            String::new()
+        };
+        let result = if failed {
+            format!("error {x0}")
+        } else {
+            format!("{x0:#x}")
+        };
+        let a = &call.args;
+        self.trace_line(format!(
+            "[darwin] pid={} {kind} {name}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}) = {result}{how}",
+            cx.cur.pid, a[0], a[1], a[2], a[3], a[4], a[5]
+        ));
+    }
+}
+
+/// The offset of the last record in a run of Linux `dirent64`s.
+fn last_off(raw: &[u8]) -> Option<u64> {
+    let mut at = 0usize;
+    let mut last = None;
+    while at + 19 <= raw.len() {
+        let reclen = usize::from(u16::from_le_bytes([raw[at + 16], raw[at + 17]]));
+        if reclen == 0 {
+            break;
+        }
+        last = Some(u64::from_le_bytes(raw[at + 8..at + 16].try_into().unwrap()));
+        at += reclen;
+    }
+    last
+}
+
+/// A call's class and name, for the trace.
+fn describe(nr: u64, x0: u64) -> (&'static str, String) {
+    if nr == abi::ARM64_PLATFORM_CALL {
+        return ("platform", "platform_syscall".to_string());
+    }
+    if (nr as i64) < 0 {
+        let t = nr.wrapping_neg();
+        let name = abi::trap::name(t).map_or_else(|| format!("trap_{t}"), str::to_lowercase);
+        return ("mach", name);
+    }
+    let n = if nr == 0 { x0 } else { nr };
+    let name = abi::sys::name(n).map_or_else(|| format!("syscall_{n}"), str::to_lowercase);
+    ("bsd", name)
+}
+
+/// A Darwin `struct termios` for a terminal in its usual cooked mode:
+/// `c_iflag` `ICRNL|IXON`, `c_oflag` `OPOST|ONLCR`, `c_cflag` `CS8|CREAD`,
+/// `c_lflag` `ECHO|ECHOE|ECHOK|ICANON|ISIG|IEXTEN`, the usual control
+/// characters, 38400 baud. (The terminal's real modes come with the tty
+/// work: docs/darwin.md.)
+fn darwin_termios() -> [u8; 72] {
+    let mut t = [0u8; 72];
+    let flags: [u64; 4] = [0x100 | 0x200, 0x1 | 0x2, 0x300 | 0x800, 0x8 | 0x2 | 0x4 | 0x100 | 0x80 | 0x400];
+    for (i, f) in flags.iter().enumerate() {
+        t[i * 8..i * 8 + 8].copy_from_slice(&f.to_le_bytes());
+    }
+    // c_cc[20]: VEOF ^D, VEOL, VEOL2, VERASE ^?, VWERASE ^W, VKILL ^U,
+    // VREPRINT ^R, -, VINTR ^C, VQUIT ^\, VSUSP ^Z, VDSUSP ^Y, VSTART ^Q,
+    // VSTOP ^S, VLNEXT ^V, VDISCARD ^O, VMIN 1, VTIME 0, VSTATUS ^T.
+    let cc: [u8; 20] = [
+        4, 0xff, 0xff, 0x7f, 23, 21, 18, 0, 3, 28, 26, 25, 17, 19, 22, 15, 1, 0, 20, 0,
+    ];
+    t[32..52].copy_from_slice(&cc);
+    t[56..64].copy_from_slice(&38400u64.to_le_bytes());
+    t[64..72].copy_from_slice(&38400u64.to_le_bytes());
+    t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_numbers_reverse_the_decode_table() {
+        assert_eq!(linux_nr_for(Arch::Aarch64, Sysno::Write), 64);
+        assert_eq!(linux_nr_for(Arch::Aarch64, Sysno::Openat), 56);
+        assert_eq!(linux_nr_for(Arch::X86_64, Sysno::Write), 1);
+        assert_eq!(arch::decode(Arch::Aarch64, linux_nr(Sysno::Newfstatat)), Sysno::Newfstatat);
+    }
+
+    #[test]
+    fn calls_are_named_for_the_trace() {
+        assert_eq!(describe(4, 0), ("bsd", "write".to_string()));
+        assert_eq!(describe(0, 4), ("bsd", "write".to_string()));
+        assert_eq!(describe(28u64.wrapping_neg(), 0), ("mach", "task_self".to_string()));
+        assert_eq!(describe(9999, 0), ("bsd", "syscall_9999".to_string()));
+    }
+
+    #[test]
+    fn port_names_are_distinct_per_thread() {
+        let mut a = Task::new(1);
+        let mut b = Task::new(2);
+        let (x, y) = (a.port(), a.port());
+        assert_ne!(x, y);
+        assert_ne!(a.port(), b.port());
+        assert_eq!(x & 0xff, 3);
+    }
+}

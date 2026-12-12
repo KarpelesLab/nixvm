@@ -1,0 +1,236 @@
+//! Mach traps and the arm64 platform calls.
+//!
+//! Only the start of Mach: the traps that name the task's own ports, make
+//! fresh port names, manage memory (`mach_vm_*`), read the time base and
+//! yield. A message (`mach_msg`) to any port finds no one there yet —
+//! `MACH_SEND_INVALID_DEST` — so libSystem's lookups (the bootstrap port,
+//! launchd) fail the way they do in a process with no launchd. The IPC
+//! itself is a later round's (docs/darwin.md).
+
+use super::{Call, Kernel, Post, ServiceCtx};
+use crate::abi::arch::Sysno;
+use crate::darwin::abi::{self, kern, trap};
+use crate::darwin::load::{HOST_SELF_NAME, TASK_SELF_NAME};
+use crate::vcpu::{GuestMemory, Vcpu};
+
+/// `VM_FLAGS_ANYWHERE`: the kernel picks the address.
+const VM_FLAGS_ANYWHERE: u64 = 1;
+
+impl Kernel {
+    /// Mach trap `nr` (positive: the task put `-nr` in `x16`).
+    #[allow(clippy::too_many_lines)] // a flat trap table
+    pub(super) fn darwin_trap(
+        &self,
+        cx: &mut ServiceCtx,
+        nr: u64,
+        a: [u64; 8],
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let ok = || Call::done(kern::SUCCESS as i64, Post::Mach);
+        let kr = |k: u64| Call::done(k as i64, Post::Mach);
+        // Store a port name (or other u32) for the task, as most traps do.
+        let put32 = |mem: &mut GuestMemory, at: u64, v: u32| -> Call {
+            if mem.write(at, &v.to_le_bytes()).is_err() {
+                kr(kern::INVALID_ADDRESS)
+            } else {
+                ok()
+            }
+        };
+        match nr {
+            trap::MACH_ABSOLUTE_TIME | trap::MACH_CONTINUOUS_TIME => {
+                let ns = crate::clock::now_monotonic().as_nanos() as u64;
+                Call::done(ns as i64, Post::Raw)
+            }
+            trap::TASK_SELF => kr(u64::from(TASK_SELF_NAME)),
+            trap::HOST_SELF => kr(u64::from(HOST_SELF_NAME)),
+            trap::THREAD_SELF => kr(cx.cur.darwin.as_ref().map_or(0, |d| u64::from(d.thread_port))),
+            trap::MACH_REPLY_PORT => kr(cx.cur.darwin.as_mut().map_or(0, |d| u64::from(d.port()))),
+            trap::THREAD_GET_SPECIAL_REPLY_PORT => {
+                let Some(d) = cx.cur.darwin.as_mut() else {
+                    return kr(0);
+                };
+                if d.special_reply == 0 {
+                    d.special_reply = d.port();
+                }
+                kr(u64::from(d.special_reply))
+            }
+            trap::MACH_PORT_ALLOCATE => {
+                // (task, right, name *)
+                let name = cx.cur.darwin.as_mut().map_or(0, |d| d.port());
+                put32(mem, a[2], name)
+            }
+            trap::MACH_PORT_CONSTRUCT => {
+                // (task, options *, context, name *)
+                let name = cx.cur.darwin.as_mut().map_or(0, |d| d.port());
+                put32(mem, a[3], name)
+            }
+            trap::MACH_PORT_TYPE => {
+                // MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_RECEIVE
+                put32(mem, a[2], 0x0003_0000)
+            }
+            trap::MACH_PORT_DEALLOCATE
+            | trap::MACH_PORT_MOD_REFS
+            | trap::MACH_PORT_DESTRUCT
+            | trap::MACH_PORT_INSERT_RIGHT
+            | trap::MACH_PORT_INSERT_MEMBER
+            | trap::MACH_PORT_EXTRACT_MEMBER
+            | trap::MACH_PORT_MOVE_MEMBER
+            | trap::MACH_PORT_GUARD
+            | trap::MACH_PORT_UNGUARD
+            | trap::MACH_PORT_REQUEST_NOTIFICATION => ok(),
+            trap::PID_FOR_TASK => {
+                if a[0] != u64::from(TASK_SELF_NAME) {
+                    return kr(kern::FAILURE);
+                }
+                put32(mem, a[1], cx.cur.tgid as u32)
+            }
+            trap::TASK_FOR_PID | trap::TASK_NAME_FOR_PID => kr(kern::FAILURE),
+            trap::MACH_TIMEBASE_INFO => {
+                let (numer, denom) = crate::darwin::TIMEBASE;
+                let mut b = [0u8; 8];
+                b[..4].copy_from_slice(&numer.to_le_bytes());
+                b[4..].copy_from_slice(&denom.to_le_bytes());
+                if mem.write(a[0], &b).is_err() {
+                    return kr(kern::INVALID_ADDRESS);
+                }
+                ok()
+            }
+            trap::MACH_WAIT_UNTIL => {
+                // A deadline in mach_absolute_time units (ns): sleep what is
+                // left of it (worked out again if the sleep is restarted).
+                let now = crate::clock::now_monotonic().as_nanos() as u64;
+                let left = a[0].saturating_sub(now);
+                let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
+                    return kr(kern::RESOURCE_SHORTAGE);
+                };
+                let ts = [left / 1_000_000_000, left % 1_000_000_000];
+                if mem.write_u64(s, ts[0]).is_err() || mem.write_u64(s + 8, ts[1]).is_err() {
+                    return kr(kern::FAILURE);
+                }
+                Call::linux(Sysno::Nanosleep, [s, 0, 0, 0, 0, 0], Post::Mach)
+            }
+            trap::SWTCH_PRI | trap::SWTCH | trap::THREAD_SWITCH => {
+                Call::linux(Sysno::SchedYield, [0; 6], Post::Mach)
+            }
+            trap::MACH_GENERATE_ACTIVITY_ID => {
+                // (target, count, u64 *id)
+                let id = crate::entropy::u64() >> 8;
+                if mem.write_u64(a[2], id).is_err() {
+                    return kr(kern::INVALID_ADDRESS);
+                }
+                ok()
+            }
+            trap::MACH_VM_ALLOCATE => {
+                // (target, mach_vm_address_t *addr, size, flags)
+                self.darwin_vm_allocate(cx, a[1], a[2], 0, a[3], 3, vcpu, mem)
+            }
+            trap::MACH_VM_MAP => {
+                // (target, *addr, size, mask, flags, cur_protection)
+                self.darwin_vm_allocate(cx, a[1], a[2], a[3], a[4], a[5] & 7, vcpu, mem)
+            }
+            trap::MACH_VM_DEALLOCATE => {
+                if a[2] == 0 {
+                    return ok();
+                }
+                Call::linux(Sysno::Munmap, [a[1], a[2], 0, 0, 0, 0], Post::Mach)
+            }
+            trap::MACH_VM_PROTECT => {
+                // (target, addr, size, set_maximum, new_protection): a
+                // maximum isn't kept; the current protection is.
+                if a[3] != 0 {
+                    return ok();
+                }
+                Call::linux(Sysno::Mprotect, [a[1], a[2], a[4] & 7, 0, 0, 0], Post::Mach)
+            }
+            trap::MACH_MSG | trap::MACH_MSG_OVERWRITE | trap::MACH_MSG2 => {
+                self.note_unsupported("Darwin mach_msg", nr);
+                // MACH_SEND_MSG in the options: the send fails; a bare
+                // receive times out rather than waiting for no sender.
+                let options = if nr == trap::MACH_MSG2 { a[1] } else { a[1] & 0xffff_ffff };
+                if options & 1 != 0 {
+                    kr(kern::MACH_SEND_INVALID_DEST)
+                } else {
+                    kr(kern::MACH_RCV_TIMED_OUT)
+                }
+            }
+            trap::SEMAPHORE_SIGNAL | trap::SEMAPHORE_SIGNAL_ALL | trap::SEMAPHORE_SIGNAL_THREAD => {
+                self.note_unsupported("Darwin semaphore trap", nr);
+                ok()
+            }
+            _ => {
+                self.note_unsupported("Darwin Mach trap", nr);
+                kr(kern::FAILURE)
+            }
+        }
+    }
+
+    /// `mach_vm_allocate`/`mach_vm_map`: zeroed memory at `*addr_p` (where
+    /// the kernel likes, 16 KiB-aligned or as `mask` asks, unless the flags
+    /// say fixed).
+    #[allow(clippy::too_many_arguments)]
+    fn darwin_vm_allocate(
+        &self,
+        cx: &mut ServiceCtx,
+        addr_p: u64,
+        size: u64,
+        mask: u64,
+        flags: u64,
+        prot: u64,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        if size == 0 {
+            return Call::done(kern::SUCCESS as i64, Post::Mach);
+        }
+        let len = size.div_ceil(crate::darwin::load::DARWIN_PAGE) * crate::darwin::load::DARWIN_PAGE;
+        let at = if flags & VM_FLAGS_ANYWHERE != 0 {
+            let align = (mask.saturating_add(1)).max(crate::darwin::load::DARWIN_PAGE);
+            if !align.is_power_of_two() {
+                return Call::done(kern::INVALID_ARGUMENT as i64, Post::Mach);
+            }
+            match self.darwin_reserve_aligned(cx, len, align, vcpu, mem) {
+                Ok(at) => at,
+                Err(_) => return Call::done(kern::NO_SPACE as i64, Post::Mach),
+            }
+        } else {
+            let Ok(at) = mem.read_u64(addr_p) else {
+                return Call::done(kern::INVALID_ADDRESS as i64, Post::Mach);
+            };
+            // Without VM_FLAGS_OVERWRITE a fixed allocation mustn't replace
+            // a mapping.
+            if !mem.range_unmapped(at, at.saturating_add(len)) && flags & 0x4000 == 0 {
+                return Call::done(kern::NO_SPACE as i64, Post::Mach);
+            }
+            at
+        };
+        // MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED over the reservation.
+        Call::linux(
+            Sysno::Mmap,
+            [at, len, prot, 0x32, u64::MAX, 0],
+            Post::VmAddress { user: addr_p },
+        )
+    }
+
+    /// The arm64 platform call whose code is in `x3`.
+    pub(super) fn darwin_platform(&self, a: [u64; 8], vcpu: &mut dyn Vcpu) -> Call {
+        match a[3] {
+            abi::PLATFORM_SET_TSD => {
+                if !vcpu.set_tls_ro(a[0]) {
+                    self.note_unsupported("Darwin TSD base (TPIDRRO_EL0) on this CPU", 0);
+                }
+                // The registers come back as they were.
+                Call::done(a[0] as i64, Post::Raw)
+            }
+            abi::PLATFORM_GET_TSD => Call::done(vcpu.tls_ro() as i64, Post::Raw),
+            abi::PLATFORM_ICACHE | abi::PLATFORM_DCACHE => {
+                vcpu.flush_icache(a[0], a[0].saturating_add(a[1]));
+                Call::done(a[0] as i64, Post::Raw)
+            }
+            code => {
+                self.note_unsupported("Darwin platform call", code);
+                Call::done(a[0] as i64, Post::Raw)
+            }
+        }
+    }
+}

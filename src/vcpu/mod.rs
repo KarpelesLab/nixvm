@@ -356,6 +356,18 @@ pub trait Vcpu: Send {
         false
     }
 
+    /// The arm64 read-only thread pointer, `TPIDRRO_EL0`: where a Darwin
+    /// thread's TSD is (Darwin's kernel sets it; EL0 only reads it). Whether
+    /// the backend has it: the others ignore it and answer `false`.
+    fn set_tls_ro(&mut self, _value: u64) -> bool {
+        false
+    }
+
+    /// `TPIDRRO_EL0`, as [`Vcpu::set_tls_ro`] left it; 0 elsewhere.
+    fn tls_ro(&self) -> u64 {
+        0
+    }
+
     /// x86-64 `GS.base` (`arch_prctl(ARCH_SET_GS)`; Wine keeps its TEB there).
     /// Whether the backend has it: the others ignore it and answer `false`.
     fn set_gs_base(&mut self, _value: u64) -> bool {

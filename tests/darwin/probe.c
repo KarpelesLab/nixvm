@@ -1,0 +1,275 @@
+// A Darwin (arm64) program for tests/darwin.rs, built freestanding with
+// `clang -target arm64-apple-macos13` and linked by ld64.lld with an LC_MAIN
+// entry: tests/darwin/dyld.S stands in for dyld and calls main(argc, argv,
+// envp, apple). It makes Darwin's system calls and Mach traps itself (no
+// libSystem) the way libSystem would, and prints one `key=value` line per
+// check for the test to compare.
+//
+// No global pointers (nothing for a dynamic linker to fix up), no library.
+
+typedef unsigned long u64;
+typedef long i64;
+typedef unsigned int u32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+
+struct ret {
+    i64 x0, x1;
+    int carry;
+};
+
+static struct ret sys6(i64 n, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
+    register i64 x16 __asm__("x16") = n;
+    register i64 x0 __asm__("x0") = a0;
+    register i64 x1 __asm__("x1") = a1;
+    register i64 x2 __asm__("x2") = a2;
+    register i64 x3 __asm__("x3") = a3;
+    register i64 x4 __asm__("x4") = a4;
+    register i64 x5 __asm__("x5") = a5;
+    i64 c;
+    __asm__ volatile("svc #0x80\n\tcset %[c], cs"
+                     : "+r"(x0), "+r"(x1), [c] "=r"(c)
+                     : "r"(x16), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    struct ret r = {x0, x1, (int)c};
+    return r;
+}
+
+static i64 sys(i64 n, i64 a0, i64 a1, i64 a2) { return sys6(n, a0, a1, a2, 0, 0, 0).x0; }
+
+// A Mach trap: -n in x16, the kern_return_t (or value) in x0.
+static i64 trap(i64 n, i64 a0, i64 a1, i64 a2, i64 a3) {
+    return sys6(-n, a0, a1, a2, a3, 0, 0).x0;
+}
+
+static u64 slen(const char *s) {
+    u64 n = 0;
+    while (s[n])
+        n++;
+    return n;
+}
+
+static void out(const char *s) { sys(4, 1, (i64)s, (i64)slen(s)); }
+
+static void outn(const char *s, u64 n) { sys(4, 1, (i64)s, (i64)n); }
+
+static void num(u64 v) {
+    char b[24];
+    int i = 23;
+    b[i] = 0;
+    do {
+        b[--i] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    out(b + i);
+}
+
+static void hex(u64 v) {
+    char b[20];
+    int i = 19;
+    b[i] = 0;
+    do {
+        b[--i] = "0123456789abcdef"[v & 15];
+        v >>= 4;
+    } while (v);
+    b[--i] = 'x';
+    b[--i] = '0';
+    out(b + i);
+}
+
+static void kv(const char *k, u64 v) {
+    out(k);
+    out("=");
+    num(v);
+    out("\n");
+}
+
+static void ks(const char *k, const char *v) {
+    out(k);
+    out("=");
+    out(v);
+    out("\n");
+}
+
+static int prefix(const char *s, const char *p) {
+    while (*p)
+        if (*s++ != *p++)
+            return 0;
+    return 1;
+}
+
+static int same(const char *a, const char *b) {
+    while (*a && *a == *b)
+        a++, b++;
+    return *a == *b;
+}
+
+enum {
+    SYS_exit = 1, SYS_read = 3, SYS_write = 4, SYS_open = 5, SYS_close = 6,
+    SYS_getpid = 20, SYS_pipe = 42, SYS_sigprocmask = 48, SYS_munmap = 73,
+    SYS_fcntl = 92, SYS_getrlimit = 194, SYS_mmap = 197, SYS_sysctl = 202,
+    SYS_sysctlbyname = 274, SYS_stat64 = 338, SYS_fstat64 = 339,
+    SYS_getdirentries64 = 344, SYS_getentropy = 500, SYS_ulock_wake = 516,
+};
+
+int main(int argc, char **argv, char **envp, char **apple) {
+    (void)envp;
+    int fails = 0;
+    char buf[1024];
+
+    kv("argc", (u64)argc);
+    ks("argv1", argc > 1 ? argv[1] : "");
+    ks("apple0", apple[0]);
+    int munge = 0;
+    for (char **a = apple; *a; a++)
+        if (prefix(*a, "ptr_munge="))
+            munge = 1;
+    kv("ptr_munge", (u64)munge);
+
+    // sysctl {CTL_KERN, KERN_OSTYPE}, {CTL_HW, HW_MACHINE}: what uname reads.
+    int mib[2] = {1, 1};
+    u64 len = sizeof buf;
+    struct ret r = sys6(SYS_sysctl, (i64)mib, 2, (i64)buf, (i64)&len, 0, 0);
+    ks("ostype", r.carry ? "?" : buf);
+    mib[0] = 6;
+    len = sizeof buf;
+    r = sys6(SYS_sysctl, (i64)mib, 2, (i64)buf, (i64)&len, 0, 0);
+    ks("machine", r.carry ? "?" : buf);
+    int ncpu = 0;
+    len = sizeof ncpu;
+    r = sys6(SYS_sysctlbyname, (i64)"hw.ncpu", 7, (i64)&ncpu, (i64)&len, 0, 0);
+    kv("ncpu_ok", (u64)(!r.carry && ncpu >= 1 && len == 4));
+    u64 page = 0;
+    len = sizeof page;
+    r = sys6(SYS_sysctlbyname, (i64)"hw.pagesize", 11, (i64)&page, (i64)&len, 0, 0);
+    kv("pagesize", r.carry ? 0 : page);
+    r = sys6(SYS_sysctlbyname, (i64)"no.such.name", 12, (i64)&page, (i64)&len, 0, 0);
+    kv("sysctl_unknown_errno", r.carry ? (u64)r.x0 : 0);
+
+    kv("pid", (u64)sys(SYS_getpid, 0, 0, 0));
+
+    // A file: open, read, fstat64, F_GETPATH, close; stat64 by path.
+    r = sys6(SYS_open, (i64)"/etc/darwin-probe", 0, 0, 0, 0, 0);
+    if (r.carry) {
+        fails++;
+    } else {
+        int fd = (int)r.x0;
+        i64 n = sys(SYS_read, fd, (i64)buf, 64);
+        if (n > 0 && buf[n - 1] == '\n')
+            n--;
+        buf[n > 0 ? n : 0] = 0;
+        ks("read", buf);
+        u8 st[144];
+        r = sys6(SYS_fstat64, fd, (i64)st, 0, 0, 0, 0);
+        kv("fstat_size", r.carry ? 0 : *(u64 *)(st + 96));
+        kv("fstat_mode", r.carry ? 0 : *(u16 *)(st + 4));
+        r = sys6(SYS_fcntl, fd, 50 /* F_GETPATH */, (i64)buf, 0, 0, 0);
+        ks("getpath", r.carry ? "?" : buf);
+        sys(SYS_close, fd, 0, 0);
+    }
+    u8 st[144];
+    r = sys6(SYS_stat64, (i64)"/etc/darwin-probe", (i64)st, 0, 0, 0, 0);
+    kv("stat_size", r.carry ? 0 : *(u64 *)(st + 96));
+    r = sys6(SYS_open, (i64)"/no/such/file", 0, 0, 0, 0, 0);
+    kv("enoent", r.carry ? (u64)r.x0 : 0);
+
+    // A directory, read the way libc's readdir does.
+    r = sys6(SYS_open, (i64)"/probe-dir", 0x100000 /* O_DIRECTORY */, 0, 0, 0, 0);
+    if (!r.carry) {
+        int fd = (int)r.x0;
+        int seen = 0;
+        u64 base = 0;
+        for (;;) {
+            i64 n = sys6(SYS_getdirentries64, fd, (i64)buf, sizeof buf, (i64)&base, 0, 0).x0;
+            if (n <= 0)
+                break;
+            for (i64 at = 0; at < n;) {
+                u16 reclen = *(u16 *)(buf + at + 16);
+                const char *name = buf + at + 21;
+                if (same(name, "alpha"))
+                    seen |= 1;
+                if (same(name, "beta"))
+                    seen |= 2;
+                if (same(name, "."))
+                    seen |= 4;
+                at += reclen;
+            }
+        }
+        kv("dirents", (u64)seen);
+        sys(SYS_close, fd, 0, 0);
+    }
+
+    // Mach: the task's own port, a fresh one, the clock.
+    kv("task_self", (u64)trap(28, 0, 0, 0, 0));
+    kv("reply_port_ok", (u64)(trap(26, 0, 0, 0, 0) != 0));
+    u64 t0 = (u64)trap(3, 0, 0, 0, 0);
+    u64 t1 = (u64)trap(3, 0, 0, 0, 0);
+    kv("abstime_monotonic", (u64)(t1 >= t0 && t0 > 0));
+    u32 tb[2] = {0, 0};
+    kv("timebase_kr", (u64)trap(89, (i64)tb, 0, 0, 0));
+    kv("timebase", (u64)tb[0] * 1000 + tb[1]);
+
+    // The TSD base: the platform call sets TPIDRRO_EL0.
+    u64 tsd = (u64)(buf + 64) & ~(u64)7;
+    {
+        register u64 x0 __asm__("x0") = tsd;
+        register u64 x3 __asm__("x3") = 2;
+        register u64 x16 __asm__("x16") = 0x80000000;
+        __asm__ volatile("svc #0x80" : "+r"(x0) : "r"(x3), "r"(x16) : "memory", "cc");
+    }
+    u64 ro;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(ro));
+    kv("tsd", (u64)(ro == tsd));
+
+    // Memory: mmap lands on a 16 KiB page; mach_vm_allocate too.
+    r = sys6(SYS_mmap, 0, 0x8000, 3, 0x1002 /* MAP_ANON|MAP_PRIVATE */, -1, 0);
+    if (r.carry) {
+        kv("mmap", 0);
+    } else {
+        char *p = (char *)r.x0;
+        p[0] = 'x';
+        p[0x7fff] = 'y';
+        kv("mmap_aligned", (u64)((r.x0 & 0x3fff) == 0 && p[0] == 'x'));
+        kv("munmap", (u64)!sys6(SYS_munmap, r.x0, 0x8000, 0, 0, 0, 0).carry);
+    }
+    u64 va = 0;
+    i64 kr = trap(10, trap(28, 0, 0, 0, 0), (i64)&va, 0x10000, 1 /* ANYWHERE */);
+    kv("vm_allocate_kr", (u64)kr);
+    if (kr == 0) {
+        *(volatile char *)va = 1;
+        kv("vm_aligned", (u64)((va & 0x3fff) == 0));
+        kv("vm_deallocate_kr", (u64)trap(12, trap(28, 0, 0, 0, 0), (i64)va, 0x10000, 0));
+    }
+
+    // Two descriptors back in x0 and x1.
+    r = sys6(SYS_pipe, 0, 0, 0, 0, 0, 0);
+    if (!r.carry) {
+        int rd = (int)r.x0, wr = (int)r.x1;
+        sys(SYS_write, wr, (i64)"abc", 3);
+        i64 n = sys(SYS_read, rd, (i64)buf, sizeof buf);
+        kv("pipe", (u64)(n == 3 && buf[0] == 'a' && buf[2] == 'c' && rd != wr));
+        sys(SYS_close, rd, 0, 0);
+        sys(SYS_close, wr, 0, 0);
+    }
+
+    kv("getentropy", (u64)!sys6(SYS_getentropy, (i64)buf, 16, 0, 0, 0, 0).carry);
+
+    // SIGUSR1 is 30 on Darwin: bit 29 of the 32-bit set.
+    u32 set = 1u << 29, cur = 0;
+    sys6(SYS_sigprocmask, 1 /* SIG_BLOCK */, (i64)&set, 0, 0, 0, 0);
+    sys6(SYS_sigprocmask, 1, 0, (i64)&cur, 0, 0, 0);
+    kv("sigmask", (u64)cur);
+
+    u64 rl[2] = {0, 0};
+    r = sys6(SYS_getrlimit, 8 /* RLIMIT_NOFILE */, (i64)rl, 0, 0, 0, 0);
+    kv("rlimit_nofile_ok", (u64)(!r.carry && rl[0] > 0));
+
+    // Nobody waits there: ENOENT.
+    u32 word = 0;
+    r = sys6(SYS_ulock_wake, 1, (i64)&word, 0, 0, 0, 0);
+    kv("ulock_wake", r.carry ? (u64)r.x0 : 0);
+
+    out("hello from darwin\n");
+    (void)hex;
+    return fails;
+}

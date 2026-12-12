@@ -706,6 +706,21 @@ impl Vcpu for RsemuVcpu {
         super::Quiesced::Ready
     }
 
+    fn set_tls_ro(&mut self, value: u64) -> bool {
+        if self.a32.is_some() {
+            return false;
+        }
+        self.with_sysregs(|r| r.tpidrro_el0 = value);
+        true
+    }
+
+    fn tls_ro(&self) -> u64 {
+        if self.a32.is_some() {
+            return 0;
+        }
+        self.cpu.sysregs().tpidrro_el0
+    }
+
     fn set_single_step(&mut self, on: bool) {
         self.single_step = on;
     }

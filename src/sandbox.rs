@@ -850,10 +850,23 @@ impl Sandbox {
         })?;
         phase.end();
 
-        let arch = self.guest_arch(&elf, &path)?;
+        // A Mach-O PID 1 is a Darwin program (docs/darwin.md).
+        #[cfg(feature = "darwin")]
+        let darwin = crate::darwin::macho::is_macho(&elf);
+        #[cfg(not(feature = "darwin"))]
+        let darwin = false;
+        let arch = if darwin {
+            Self::darwin_arch(&elf, &path)?
+        } else {
+            self.guest_arch(&elf, &path)?
+        };
         // The backend first: PID 1's hwcaps describe the CPU it runs on.
         let phase = Phase::start("vm");
-        let backend = self.backend(arch, &elf)?;
+        let backend = if darwin {
+            Self::darwin_backend(arch)?
+        } else {
+            self.backend(arch, &elf)?
+        };
         let cpu = backend.cpu_features();
         phase.end();
         let phase = Phase::start("guest memory and load");
@@ -863,7 +876,9 @@ impl Sandbox {
             .map_err(|e| Error::Config(format!("guest memory: {e:?}")))?;
         let spec = ProcessSpec::new(argv.clone(), env);
         // Dynamic executables name their linker in PT_INTERP; load it alongside.
-        let img = if let Some(interp) = interp_path(&elf) {
+        let img = if darwin {
+            self.load_darwin(&mut mounts, &mut mem, &elf, &path, &spec)?
+        } else if let Some(interp) = interp_path(&elf) {
             let interp_elf = mounts.read_file(&interp).ok_or_else(|| {
                 Error::Config(format!(
                     "{path}: dynamic linker `{interp}` not found in the guest root"
@@ -887,6 +902,10 @@ impl Sandbox {
         let mut kernel = Kernel::new(arch, mounts);
         kernel.set_cpu_features(cpu);
         kernel.set_guest_cpu(backend.name(), backend.guest_cpu());
+        #[cfg(feature = "darwin")]
+        if darwin {
+            kernel.set_darwin();
+        }
         if let Some(path) = &self.config.snapshot_on_exit {
             let file = std::fs::File::create(path)
                 .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
@@ -1282,6 +1301,55 @@ impl Sandbox {
             ));
         }
         Ok(backend)
+    }
+
+    /// The guest architecture of Darwin program `file`.
+    #[cfg_attr(not(feature = "darwin"), allow(clippy::unnecessary_wraps))]
+    fn darwin_arch(file: &[u8], what: &str) -> Result<Arch, Error> {
+        #[cfg(feature = "darwin")]
+        {
+            crate::darwin::load::arch_of(file)
+                .ok_or_else(|| Error::Config(format!("{what}: no Mach-O slice nixvm runs")))
+        }
+        #[cfg(not(feature = "darwin"))]
+        {
+            let _ = (file, what);
+            Ok(Arch::Aarch64)
+        }
+    }
+
+    /// The CPU backend for a Darwin program of `arch`.
+    fn darwin_backend(arch: Arch) -> Result<Box<dyn Backend>, Error> {
+        #[cfg(feature = "darwin")]
+        {
+            crate::darwin::backend(arch).map_err(Error::Config)
+        }
+        #[cfg(not(feature = "darwin"))]
+        {
+            let _ = arch;
+            Err(Error::Config("built without the `darwin` feature".into()))
+        }
+    }
+
+    /// Load Darwin program `file` as PID 1.
+    fn load_darwin(
+        &self,
+        mounts: &mut MountTable,
+        mem: &mut GuestMemory,
+        file: &[u8],
+        path: &str,
+        spec: &ProcessSpec,
+    ) -> Result<crate::loader::LoadedImage, Error> {
+        #[cfg(feature = "darwin")]
+        {
+            crate::darwin::load_pid1(mounts, mem, file, path, spec, self.config.ncpus)
+                .map_err(Error::Config)
+        }
+        #[cfg(not(feature = "darwin"))]
+        {
+            let _ = (mounts, mem, file, path, spec, &self.config);
+            Err(Error::Config("built without the `darwin` feature".into()))
+        }
     }
 
     /// Put the vcpu of 32-bit ARM program `elf` in AArch32 state, or refuse

@@ -34,6 +34,8 @@ mod caps;
 mod cgroup;
 mod compat;
 mod cputimer;
+#[cfg(feature = "darwin")]
+mod darwin;
 #[cfg(feature = "gpu")]
 mod drm;
 pub mod egress;
@@ -695,6 +697,10 @@ struct ProcInfo {
     /// x86: the debug registers a debugger set (see [`hwbp`]); `None` until
     /// it does (or a debug trap sets the virtual `DR6`).
     debugregs: Option<Box<hwbp::DebugRegs>>,
+    /// A Darwin task's state (see [`darwin`]): its system calls are
+    /// Darwin's. `None` for a Linux task.
+    #[cfg(feature = "darwin")]
+    darwin: Option<Box<darwin::Task>>,
 }
 
 /// The subset of `siginfo_t` a queued/sent signal carries beyond its number,
@@ -875,6 +881,8 @@ impl Default for ProcInfo {
             rt_requeue: RT_TAIL,
             rt_slice_ns: 0,
             cpu: 0,
+            #[cfg(feature = "darwin")]
+            darwin: None,
         }
     }
 }
@@ -3096,6 +3104,14 @@ impl Kernel {
 
     /// Set the first process's program path (for `/proc/self/exe`); later
     /// `execve`s update it themselves.
+    /// Make PID 1 a Darwin task: its system calls are Darwin's (see
+    /// [`crate::darwin`]). For a Mach-O program loaded with
+    /// [`crate::darwin::load::load`].
+    #[cfg(feature = "darwin")]
+    pub fn set_darwin(&mut self) {
+        self.seed.darwin = Some(Box::new(darwin::Task::new(1)));
+    }
+
     pub fn set_exe(&mut self, path: impl Into<String>) {
         self.seed.exe = path.into();
     }
@@ -3853,6 +3869,19 @@ impl Kernel {
                 // and left a different syscall number, or a result to return
                 // instead of running the call (again).
                 let (mut raw, mut done) = (vcpu.syscall_nr(), None);
+                // A Darwin task's call, read its way: the Linux call it
+                // amounts to (number and arguments), or its result already.
+                #[cfg(feature = "darwin")]
+                let darwin = if cx.cur.darwin.is_some() {
+                    let call = self.darwin_enter(cx, vcpu, mem);
+                    match call.linux {
+                        Some((nr, _)) => raw = nr,
+                        None => done = call.done,
+                    }
+                    Some(call)
+                } else {
+                    None
+                };
                 // `int $0x80` (or a fast 32-bit entry): the i386 table, in a
                 // 64-bit task too. A tracer and seccomp see the i386 call
                 // (its number, `%ebx`..`%ebp`, `AUDIT_ARCH_I386`); the
@@ -3928,6 +3957,10 @@ impl Kernel {
                 )) = arm
                 {
                     args = crate::abi::arch::arm::widen(signed, how, regs32);
+                }
+                #[cfg(feature = "darwin")]
+                if let Some((_, a)) = darwin.as_ref().and_then(|c| c.linux) {
+                    args = a;
                 }
                 cx.cur.last_syscall = (raw, args, vcpu.sp(), vcpu.syscall_ip());
                 cx.slice_syscalls = cx.slice_syscalls.saturating_add(1);
@@ -4068,7 +4101,19 @@ impl Kernel {
                 // being restarted (RAX must keep the syscall number), or exec'd a
                 // new image (resumes at its entry, no return value).
                 if !cx.block && !cx.exec_ok && !cx.restart_syscall {
-                    vcpu.set_syscall_ret(ret as u64);
+                    #[cfg(feature = "darwin")]
+                    let linux = match &darwin {
+                        Some(call) => {
+                            self.darwin_leave(cx, call, ret, vcpu, mem);
+                            false
+                        }
+                        None => true,
+                    };
+                    #[cfg(not(feature = "darwin"))]
+                    let linux = true;
+                    if linux {
+                        vcpu.set_syscall_ret(ret as u64);
+                    }
                     // A tracer moved where it returns to.
                     if let Some(t) = cx.cur.ptrace.as_mut() {
                         t.return_to(self.arch, vcpu);

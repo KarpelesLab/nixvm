@@ -1,0 +1,588 @@
+//! Darwin's BSD system calls, as the Linux calls they amount to.
+
+use super::{Call, Kernel, Post, SCRATCH_BIG, ServiceCtx, is_err, linux_nr};
+use crate::abi::arch::Sysno;
+use crate::abi::errno::Errno;
+use crate::darwin::abi::{self, sys};
+use crate::vcpu::{GuestMemory, Vcpu};
+
+/// Linux `AT_FDCWD`, as a register.
+const CWD: u64 = abi::LINUX_AT_FDCWD as u64;
+/// Linux `AT_SYMLINK_NOFOLLOW`.
+const NOFOLLOW: u64 = 0x100;
+/// Linux `AT_REMOVEDIR`.
+const REMOVEDIR: u64 = 0x200;
+/// Darwin's `MAXPATHLEN`: what `F_GETPATH`'s buffer holds.
+const MAXPATHLEN: u64 = 1024;
+
+/// `fd` as the `int` it is (sign-extended), the way Linux handlers read it.
+const fn int(fd: u64) -> u64 {
+    fd as i32 as i64 as u64
+}
+
+impl Kernel {
+    /// BSD call `nr` with arguments `a`.
+    #[allow(clippy::too_many_lines)] // a flat syscall table
+    pub(super) fn darwin_bsd(
+        &self,
+        cx: &mut ServiceCtx,
+        nr: u64,
+        a: [u64; 8],
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let arch = self.arch;
+        let l = |s: Sysno, args: [u64; 6]| Call::linux(s, args, Post::Bsd);
+        match nr {
+            sys::EXIT => l(Sysno::ExitGroup, [a[0], 0, 0, 0, 0, 0]),
+            sys::READ | sys::READ_NOCANCEL => l(Sysno::Read, [int(a[0]), a[1], a[2], 0, 0, 0]),
+            sys::WRITE | sys::WRITE_NOCANCEL => l(Sysno::Write, [int(a[0]), a[1], a[2], 0, 0, 0]),
+            sys::READV | sys::READV_NOCANCEL => l(Sysno::Readv, [int(a[0]), a[1], a[2], 0, 0, 0]),
+            sys::WRITEV | sys::WRITEV_NOCANCEL => {
+                l(Sysno::Writev, [int(a[0]), a[1], a[2], 0, 0, 0])
+            }
+            sys::PREAD | sys::PREAD_NOCANCEL => {
+                l(Sysno::Pread64, [int(a[0]), a[1], a[2], a[3], 0, 0])
+            }
+            sys::PWRITE | sys::PWRITE_NOCANCEL => {
+                l(Sysno::Pwrite64, [int(a[0]), a[1], a[2], a[3], 0, 0])
+            }
+            sys::OPEN | sys::OPEN_NOCANCEL => l(
+                Sysno::Openat,
+                [CWD, a[0], abi::open_flags(arch, a[1]), a[2] & 0o7777, 0, 0],
+            ),
+            sys::OPENAT | sys::OPENAT_NOCANCEL => l(
+                Sysno::Openat,
+                [abi::dirfd(a[0]), a[1], abi::open_flags(arch, a[2]), a[3] & 0o7777, 0, 0],
+            ),
+            sys::CLOSE | sys::CLOSE_NOCANCEL => l(Sysno::Close, [int(a[0]), 0, 0, 0, 0, 0]),
+            sys::GETPID => l(Sysno::Getpid, [0; 6]),
+            sys::GETPPID => l(Sysno::Getppid, [0; 6]),
+            sys::GETUID => l(Sysno::Getuid, [0; 6]),
+            sys::GETEUID => l(Sysno::Geteuid, [0; 6]),
+            sys::GETGID => l(Sysno::Getgid, [0; 6]),
+            sys::GETEGID => l(Sysno::Getegid, [0; 6]),
+            sys::SETUID => l(Sysno::Setuid, [a[0], 0, 0, 0, 0, 0]),
+            sys::SETGID => l(Sysno::Setgid, [a[0], 0, 0, 0, 0, 0]),
+            sys::SETEUID => l(Sysno::Setresuid, [u64::MAX, a[0], u64::MAX, 0, 0, 0]),
+            sys::SETEGID => l(Sysno::Setresgid, [u64::MAX, a[0], u64::MAX, 0, 0, 0]),
+            sys::SETREUID => l(Sysno::Setreuid, [a[0], a[1], 0, 0, 0, 0]),
+            sys::SETREGID => l(Sysno::Setregid, [a[0], a[1], 0, 0, 0, 0]),
+            sys::GETGROUPS => l(Sysno::Getgroups, [a[0], a[1], 0, 0, 0, 0]),
+            sys::SETGROUPS => l(Sysno::Setgroups, [a[0], a[1], 0, 0, 0, 0]),
+            sys::GETPGRP => l(Sysno::Getpgid, [0; 6]),
+            sys::GETPGID => l(Sysno::Getpgid, [a[0], 0, 0, 0, 0, 0]),
+            sys::SETPGID => l(Sysno::Setpgid, [a[0], a[1], 0, 0, 0, 0]),
+            sys::SETSID => l(Sysno::Setsid, [0; 6]),
+            sys::GETSID => l(Sysno::Getsid, [a[0], 0, 0, 0, 0, 0]),
+            sys::THREAD_SELFID => l(Sysno::Gettid, [0; 6]),
+            sys::ISSETUGID => Call::done(0, Post::Bsd),
+            sys::UMASK => l(Sysno::Umask, [a[0], 0, 0, 0, 0, 0]),
+            sys::DUP => l(Sysno::Dup, [int(a[0]), 0, 0, 0, 0, 0]),
+            sys::DUP2 if a[0] == a[1] => {
+                // dup2(fd, fd) is fd, if it is open.
+                let r = self.dispatch(cx, Sysno::Fcntl, linux_nr(Sysno::Fcntl), &[int(a[0]), 1, 0, 0, 0, 0], vcpu, mem);
+                Call::done(if is_err(r) { r } else { a[0] as i64 }, Post::Bsd)
+            }
+            sys::DUP2 => l(Sysno::Dup3, [int(a[0]), int(a[1]), 0, 0, 0, 0]),
+            sys::PIPE => match self.darwin_scratch(cx, vcpu, mem) {
+                Some(s) => Call::linux(Sysno::Pipe2, [s, 0, 0, 0, 0, 0], Post::Pipe { scratch: s }),
+                None => Call::fail(Errno::ENOMEM),
+            },
+            sys::CHDIR => l(Sysno::Chdir, [a[0], 0, 0, 0, 0, 0]),
+            sys::FCHDIR => l(Sysno::Fchdir, [int(a[0]), 0, 0, 0, 0, 0]),
+            sys::ACCESS => l(Sysno::Faccessat, [CWD, a[0], a[1], 0, 0, 0]),
+            sys::FACCESSAT => l(
+                Sysno::Faccessat2,
+                [abi::dirfd(a[0]), a[1], a[2], abi::at_flags(a[3]), 0, 0],
+            ),
+            sys::MKDIR => l(Sysno::Mkdirat, [CWD, a[0], a[1], 0, 0, 0]),
+            sys::MKDIRAT => l(Sysno::Mkdirat, [abi::dirfd(a[0]), a[1], a[2], 0, 0, 0]),
+            sys::RMDIR => l(Sysno::Unlinkat, [CWD, a[0], REMOVEDIR, 0, 0, 0]),
+            sys::UNLINK => l(Sysno::Unlinkat, [CWD, a[0], 0, 0, 0, 0]),
+            sys::UNLINKAT => l(
+                Sysno::Unlinkat,
+                [abi::dirfd(a[0]), a[1], abi::at_flags(a[2]) & REMOVEDIR, 0, 0, 0],
+            ),
+            sys::RENAME => l(Sysno::Renameat, [CWD, a[0], CWD, a[1], 0, 0]),
+            sys::RENAMEAT => l(
+                Sysno::Renameat,
+                [abi::dirfd(a[0]), a[1], abi::dirfd(a[2]), a[3], 0, 0],
+            ),
+            sys::SYMLINK => l(Sysno::Symlinkat, [a[0], CWD, a[1], 0, 0, 0]),
+            sys::SYMLINKAT => l(Sysno::Symlinkat, [a[0], abi::dirfd(a[1]), a[2], 0, 0, 0]),
+            sys::LINK => l(Sysno::Linkat, [CWD, a[0], CWD, a[1], 0, 0]),
+            sys::LINKAT => l(
+                Sysno::Linkat,
+                [abi::dirfd(a[0]), a[1], abi::dirfd(a[2]), a[3], abi::at_flags(a[4]), 0],
+            ),
+            sys::READLINK => l(Sysno::Readlinkat, [CWD, a[0], a[1], a[2], 0, 0]),
+            sys::READLINKAT => l(Sysno::Readlinkat, [abi::dirfd(a[0]), a[1], a[2], a[3], 0, 0]),
+            sys::CHMOD => l(Sysno::Fchmodat, [CWD, a[0], a[1], 0, 0, 0]),
+            sys::FCHMOD => l(Sysno::Fchmod, [int(a[0]), a[1], 0, 0, 0, 0]),
+            sys::FCHMODAT => l(Sysno::Fchmodat, [abi::dirfd(a[0]), a[1], a[2], 0, 0, 0]),
+            sys::CHOWN => l(Sysno::Fchownat, [CWD, a[0], a[1], a[2], 0, 0]),
+            sys::LCHOWN => l(Sysno::Fchownat, [CWD, a[0], a[1], a[2], NOFOLLOW, 0]),
+            sys::FCHOWN => l(Sysno::Fchown, [int(a[0]), a[1], a[2], 0, 0, 0]),
+            sys::FCHOWNAT => l(
+                Sysno::Fchownat,
+                [abi::dirfd(a[0]), a[1], a[2], a[3], abi::at_flags(a[4]), 0],
+            ),
+            sys::TRUNCATE => l(Sysno::Truncate, [a[0], a[1], 0, 0, 0, 0]),
+            sys::FTRUNCATE => l(Sysno::Ftruncate, [int(a[0]), a[1], 0, 0, 0, 0]),
+            sys::FSYNC | sys::FSYNC_NOCANCEL => l(Sysno::Fsync, [int(a[0]), 0, 0, 0, 0, 0]),
+            sys::FDATASYNC => l(Sysno::Fdatasync, [int(a[0]), 0, 0, 0, 0, 0]),
+            sys::SYNC => l(Sysno::Sync, [0; 6]),
+            sys::FLOCK => l(Sysno::Flock, [int(a[0]), a[1], 0, 0, 0, 0]),
+            sys::LSEEK => {
+                // SEEK_HOLE and SEEK_DATA are 3 and 4 on Darwin, 4 and 3 on Linux.
+                let whence = match a[2] {
+                    3 => 4,
+                    4 => 3,
+                    w => w,
+                };
+                l(Sysno::Lseek, [int(a[0]), a[1], whence, 0, 0, 0])
+            }
+            sys::MUNMAP => l(Sysno::Munmap, [a[0], a[1], 0, 0, 0, 0]),
+            sys::MPROTECT => l(Sysno::Mprotect, [a[0], a[1], a[2] & 7, 0, 0, 0]),
+            sys::MSYNC | sys::MSYNC_NOCANCEL => {
+                // MS_SYNC is 0x10 on Darwin, 4 on Linux.
+                let f = (a[2] & 3) | if a[2] & 0x10 != 0 { 4 } else { 0 };
+                l(Sysno::Msync, [a[0], a[1], f, 0, 0, 0])
+            }
+            // Advice is only advice (and Darwin's values aren't Linux's).
+            sys::MADVISE => Call::done(0, Post::Bsd),
+            sys::MINCORE => l(Sysno::Mincore, [a[0], a[1], a[2], 0, 0, 0]),
+            sys::MLOCK => l(Sysno::Mlock, [a[0], a[1], 0, 0, 0, 0]),
+            sys::MUNLOCK => l(Sysno::Munlock, [a[0], a[1], 0, 0, 0, 0]),
+            sys::MMAP => self.darwin_mmap(cx, a, vcpu, mem),
+            sys::KILL => match abi::signal_to_linux(a[1]) {
+                0 if a[1] != 0 => Call::fail(Errno::EINVAL),
+                sig => l(Sysno::Kill, [int(a[0]), sig, 0, 0, 0, 0]),
+            },
+            sys::GETRUSAGE => l(Sysno::Getrusage, [int(a[0]), a[1], 0, 0, 0, 0]),
+            sys::WAIT4 | sys::WAIT4_NOCANCEL => Call::linux(
+                Sysno::Wait4,
+                [int(a[0]), a[1], a[2] & 3, a[3], 0, 0],
+                Post::Wait { user: a[1] },
+            ),
+            sys::GETTIMEOFDAY => Call::linux(
+                Sysno::Gettimeofday,
+                [a[0], a[1], 0, 0, 0, 0],
+                Post::TimeOfDay { user: a[2] },
+            ),
+            sys::GETRLIMIT => match abi::rlimit_to_linux(a[0]) {
+                Some(r) => Call::linux(Sysno::Getrlimit, [r, a[1], 0, 0, 0, 0], Post::Rlimit { user: a[1] }),
+                None => Call::fail(Errno::EINVAL),
+            },
+            sys::SETRLIMIT => match abi::rlimit_to_linux(a[0]) {
+                Some(r) => l(Sysno::Setrlimit, [r, a[1], 0, 0, 0, 0]),
+                None => Call::fail(Errno::EINVAL),
+            },
+            sys::GETDTABLESIZE => Call::done(
+                cx.cur.rlimits.soft(super::super::sys_misc::RLIMIT_NOFILE).min(i32::MAX as u64) as i64,
+                Post::Bsd,
+            ),
+            sys::GETENTROPY if a[1] > 256 => Call::fail(Errno::EINVAL),
+            sys::GETENTROPY => Call::linux(Sysno::Getrandom, [a[0], a[1], 0, 0, 0, 0], Post::Zero),
+            sys::STAT | sys::STAT64 => self.darwin_stat(cx, Sysno::Newfstatat, [CWD, a[0], 0, 0], a[1], vcpu, mem),
+            sys::LSTAT | sys::LSTAT64 => {
+                self.darwin_stat(cx, Sysno::Newfstatat, [CWD, a[0], 0, NOFOLLOW], a[1], vcpu, mem)
+            }
+            sys::FSTAT | sys::FSTAT64 => self.darwin_stat(cx, Sysno::Fstat, [int(a[0]), 0, 0, 0], a[1], vcpu, mem),
+            sys::FSTATAT | sys::FSTATAT64 => self.darwin_stat(
+                cx,
+                Sysno::Newfstatat,
+                [abi::dirfd(a[0]), a[1], 0, abi::at_flags(a[3]) & NOFOLLOW],
+                a[2],
+                vcpu,
+                mem,
+            ),
+            sys::GETDIRENTRIES64 => self.darwin_getdirentries(cx, a, vcpu, mem),
+            sys::FCNTL | sys::FCNTL_NOCANCEL => self.darwin_fcntl(cx, a, vcpu, mem),
+            sys::IOCTL => self.darwin_ioctl(cx, a, vcpu, mem),
+            sys::SIGPROCMASK | sys::PTHREAD_SIGMASK => self.darwin_sigprocmask(cx, a, vcpu, mem),
+            sys::SIGACTION => self.darwin_sigaction(cx, a, vcpu, mem),
+            sys::SIGALTSTACK => {
+                // No alternate stack (signal frames come later): report none.
+                if a[1] != 0 {
+                    let mut ss = [0u8; 24];
+                    ss[16..20].copy_from_slice(&4u32.to_le_bytes()); // SS_DISABLE
+                    if mem.write(a[1], &ss).is_err() {
+                        return Call::fail(Errno::EFAULT);
+                    }
+                }
+                Call::done(0, Post::Bsd)
+            }
+            sys::ULOCK_WAIT | sys::ULOCK_WAIT2 => self.darwin_ulock_wait(cx, nr, a, vcpu, mem),
+            sys::ULOCK_WAKE => {
+                // ULF_WAKE_ALL, else one; FUTEX_WAKE | FUTEX_PRIVATE_FLAG.
+                let n = if a[0] & 0x100 != 0 { i32::MAX as u64 } else { 1 };
+                Call::linux(Sysno::Futex, [a[1], 1 | 128, n, 0, 0, 0], Post::UlockWake)
+            }
+            sys::SYSCTL => self.darwin_sysctl(cx, a, vcpu, mem),
+            sys::SYSCTLBYNAME => self.darwin_sysctlbyname(cx, a, vcpu, mem),
+            sys::CSOPS | sys::CSOPS_AUDITTOKEN => {
+                // CS_OPS_STATUS: valid and ad hoc signed, nothing enforced.
+                if a[1] == 0 && a[3] >= 4 {
+                    if mem.write(a[2], &0x0000_0003u32.to_le_bytes()).is_err() {
+                        return Call::fail(Errno::EFAULT);
+                    }
+                    return Call::done(0, Post::Bsd);
+                }
+                Call::fail(Errno::EINVAL)
+            }
+            sys::GETHOSTUUID => {
+                let id = *b"nixvm-darwin-uid";
+                if mem.write(a[0], &id).is_err() {
+                    return Call::fail(Errno::EFAULT);
+                }
+                Call::done(0, Post::Bsd)
+            }
+            // Tracing points; nothing listens.
+            sys::KDEBUG_TRACE | sys::KDEBUG_TRACE64 | sys::KDEBUG_TRACE_STRING => {
+                Call::done(0, Post::Bsd)
+            }
+            _ => {
+                self.note_unsupported("Darwin BSD syscall", nr);
+                Call::fail(Errno::ENOSYS)
+            }
+        }
+    }
+
+    /// `stat` and its kin: the Linux call writes its `struct stat` to the
+    /// scratch area, converted for `user` afterwards. `a` are the Linux
+    /// call's first four arguments, the buffer (index 2, or 1 for `fstat`)
+    /// filled in here.
+    #[allow(clippy::too_many_arguments)]
+    fn darwin_stat(
+        &self,
+        cx: &mut ServiceCtx,
+        sys: Sysno,
+        a: [u64; 4],
+        user: u64,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
+            return Call::fail(Errno::ENOMEM);
+        };
+        let args = if sys == Sysno::Fstat {
+            [a[0], s, 0, 0, 0, 0]
+        } else {
+            [a[0], a[1], s, a[3], 0, 0]
+        };
+        Call::linux(sys, args, Post::Stat { user, scratch: s })
+    }
+
+    /// `getdirentries64(fd, buf, size, basep)`: Linux's `getdents64` into
+    /// the scratch area (no more than Darwin's entries could hold — theirs
+    /// are larger), converted afterwards.
+    fn darwin_getdirentries(
+        &self,
+        cx: &mut ServiceCtx,
+        a: [u64; 8],
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
+            return Call::fail(Errno::ENOMEM);
+        };
+        let fd = int(a[0]);
+        let start = self.dispatch(cx, Sysno::Lseek, linux_nr(Sysno::Lseek), &[fd, 0, 1, 0, 0, 0], vcpu, mem);
+        if is_err(start) {
+            return Call::done(start, Post::Bsd);
+        }
+        let room = a[2].min(super::SCRATCH_LEN - SCRATCH_BIG);
+        Call::linux(
+            Sysno::Getdents64,
+            [fd, s + SCRATCH_BIG, room, 0, 0, 0],
+            Post::Dirents {
+                fd,
+                user: a[1],
+                size: a[2],
+                scratch: s + SCRATCH_BIG,
+                basep: a[3],
+                start: start as u64,
+            },
+        )
+    }
+
+    /// `mmap`, Darwin's flags made Linux's. A mapping the kernel places is
+    /// placed on a 16 KiB boundary, Darwin's page.
+    fn darwin_mmap(
+        &self,
+        cx: &mut ServiceCtx,
+        a: [u64; 8],
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let flags = abi::mmap_flags(a[3]);
+        let fd = if a[3] & abi::MAP_ANON != 0 {
+            u64::MAX
+        } else {
+            int(a[4])
+        };
+        let fixed = flags & 0x10 != 0;
+        let mut args = [a[0], a[1], a[2] & 7, flags, fd, a[5]];
+        if !fixed && a[1] != 0 {
+            match self.darwin_reserve(cx, a[1], vcpu, mem) {
+                Ok(at) => {
+                    args[0] = at;
+                    args[3] |= 0x10; // MAP_FIXED, over the reservation
+                }
+                Err(e) => return Call::done(e, Post::Bsd),
+            }
+        }
+        Call::linux(Sysno::Mmap, args, Post::Bsd)
+    }
+
+    /// Reserve `len` bytes (inaccessible) at a 16 KiB-aligned address the
+    /// kernel picks, for a mapping to go over.
+    pub(super) fn darwin_reserve(
+        &self,
+        cx: &mut ServiceCtx,
+        len: u64,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Result<u64, i64> {
+        self.darwin_reserve_aligned(cx, len, crate::darwin::load::DARWIN_PAGE, vcpu, mem)
+    }
+
+    /// [`Kernel::darwin_reserve`] aligned to `align` (a power of two).
+    pub(super) fn darwin_reserve_aligned(
+        &self,
+        cx: &mut ServiceCtx,
+        len: u64,
+        align: u64,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Result<u64, i64> {
+        let page = crate::vcpu::mem::PAGE_SIZE;
+        let len = len.div_ceil(page) * page;
+        let total = len.checked_add(align).ok_or(-12i64)?;
+        let mmap = linux_nr(Sysno::Mmap);
+        let unmap = linux_nr(Sysno::Munmap);
+        // PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE.
+        let r = self.dispatch(cx, Sysno::Mmap, mmap, &[0, total, 0, 0x4022, u64::MAX, 0], vcpu, mem);
+        if is_err(r) {
+            return Err(r);
+        }
+        let base = r as u64;
+        let at = base.div_ceil(align) * align;
+        if at > base {
+            self.dispatch(cx, Sysno::Munmap, unmap, &[base, at - base, 0, 0, 0, 0], vcpu, mem);
+        }
+        let end = base + total;
+        if at + len < end {
+            self.dispatch(cx, Sysno::Munmap, unmap, &[at + len, end - at - len, 0, 0, 0, 0], vcpu, mem);
+        }
+        Ok(at)
+    }
+
+    /// `fcntl`: the commands that differ, translated; `F_GETPATH` through
+    /// `/proc/self/fd`.
+    fn darwin_fcntl(
+        &self,
+        cx: &mut ServiceCtx,
+        a: [u64; 8],
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let fd = int(a[0]);
+        let l = |cmd: u64, arg: u64| Call::linux(Sysno::Fcntl, [fd, cmd, arg, 0, 0, 0], Post::Bsd);
+        match a[1] {
+            // F_DUPFD, F_GETFD, F_SETFD, F_GETOWN, F_SETOWN: as on Linux.
+            0..=2 | 5 | 6 => l(a[1], a[2]),
+            3 => Call::linux(Sysno::Fcntl, [fd, 3, 0, 0, 0, 0], Post::OpenFlags),
+            4 => l(4, abi::open_flags(self.arch, a[2])),
+            67 => l(1030, a[2]), // F_DUPFD_CLOEXEC
+            50 => {
+                // F_GETPATH
+                let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
+                    return Call::fail(Errno::ENOMEM);
+                };
+                let path = format!("/proc/self/fd/{}\0", a[0] as i32);
+                if mem.write(s, path.as_bytes()).is_err() {
+                    return Call::fail(Errno::EFAULT);
+                }
+                Call::linux(
+                    Sysno::Readlinkat,
+                    [CWD, s, a[2], MAXPATHLEN - 1, 0, 0],
+                    Post::GetPath { user: a[2] },
+                )
+            }
+            // F_FULLFSYNC, F_BARRIERFSYNC.
+            51 | 85 => Call::linux(Sysno::Fsync, [fd, 0, 0, 0, 0, 0], Post::Bsd),
+            // F_RDAHEAD, F_NOCACHE, F_SETNOSIGPIPE, F_GETNOSIGPIPE, F_CHECK_LV:
+            // hints, or nothing to check — but only for an open descriptor.
+            45 | 48 | 73 | 74 | 98 => Call::linux(Sysno::Fcntl, [fd, 1, 0, 0, 0, 0], Post::Zero),
+            cmd => {
+                self.note_unsupported("Darwin fcntl", cmd);
+                Call::fail(Errno::EINVAL)
+            }
+        }
+    }
+
+    /// `ioctl`: the terminal and descriptor requests libSystem makes.
+    fn darwin_ioctl(
+        &self,
+        cx: &mut ServiceCtx,
+        a: [u64; 8],
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let fd = int(a[0]);
+        let l = |req: u64, arg: u64, post| Call::linux(Sysno::Ioctl, [fd, req, arg, 0, 0, 0], post);
+        match a[1] {
+            abi::TIOCGWINSZ => l(0x5413, a[2], Post::Bsd),
+            abi::TIOCSWINSZ => l(0x5414, a[2], Post::Bsd),
+            abi::FIONBIO => l(0x5421, a[2], Post::Bsd),
+            abi::FIONREAD => l(0x541b, a[2], Post::Bsd),
+            abi::FIOCLEX => Call::linux(Sysno::Fcntl, [fd, 2, 1, 0, 0, 0], Post::Bsd),
+            abi::FIONCLEX => Call::linux(Sysno::Fcntl, [fd, 2, 0, 0, 0, 0], Post::Bsd),
+            // A terminal's modes: whether it is one comes from Linux's TCGETS.
+            abi::TIOCGETA | abi::TIOCSETA | abi::TIOCSETAW | abi::TIOCSETAF => {
+                let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
+                    return Call::fail(Errno::ENOMEM);
+                };
+                let post = if a[1] == abi::TIOCGETA {
+                    Post::Termios { user: a[2] }
+                } else {
+                    Post::Zero
+                };
+                l(0x5401, s, post)
+            }
+            req => {
+                self.note_unsupported("Darwin ioctl", req);
+                Call::fail(Errno::ENOTTY)
+            }
+        }
+    }
+
+    /// `sigprocmask(how, set, oset)`: Darwin's 32-bit sets and `SIG_*`
+    /// numbering (1-based) as Linux's.
+    fn darwin_sigprocmask(
+        &self,
+        cx: &mut ServiceCtx,
+        a: [u64; 8],
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
+            return Call::fail(Errno::ENOMEM);
+        };
+        let set = if a[1] == 0 {
+            0
+        } else {
+            let Ok(d) = mem.read_u32(a[1]) else {
+                return Call::fail(Errno::EFAULT);
+            };
+            if mem.write_u64(s, abi::sigset_to_linux(d)).is_err() {
+                return Call::fail(Errno::EFAULT);
+            }
+            s
+        };
+        let how = match a[0] {
+            1..=3 => a[0] - 1,
+            _ if a[1] == 0 => 0,
+            _ => return Call::fail(Errno::EINVAL),
+        };
+        Call::linux(
+            Sysno::RtSigprocmask,
+            [how, set, s + 8, 8, 0, 0],
+            Post::SigMask {
+                user: a[2],
+                scratch: s + 8,
+            },
+        )
+    }
+
+    /// `sigaction(sig, act, oact)`: dispositions `SIG_DFL` and `SIG_IGN` go
+    /// to the kernel; a handler is accepted but not yet delivered to (the
+    /// Darwin signal frame comes later: docs/darwin.md).
+    fn darwin_sigaction(
+        &self,
+        cx: &mut ServiceCtx,
+        a: [u64; 8],
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let sig = abi::signal_to_linux(a[0]);
+        if sig == 0 {
+            // SIGEMT, SIGINFO: nothing on Linux to set; report the default.
+            if a[2] != 0 && mem.write(a[2], &[0u8; 16]).is_err() {
+                return Call::fail(Errno::EFAULT);
+            }
+            return Call::done(if a[0] < 32 && a[0] > 0 { 0 } else { -22 }, Post::Bsd);
+        }
+        let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
+            return Call::fail(Errno::ENOMEM);
+        };
+        let act = if a[1] == 0 {
+            0
+        } else {
+            // struct __sigaction: handler, trampoline, mask (u32), flags (i32).
+            let (Ok(handler), Ok(mask)) = (mem.read_u64(a[1]), mem.read_u32(a[1] + 16)) else {
+                return Call::fail(Errno::EFAULT);
+            };
+            if handler > 1 {
+                self.note_unsupported("Darwin signal handler", sig);
+                return Call::done(0, Post::Bsd);
+            }
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&handler.to_le_bytes());
+            k[24..32].copy_from_slice(&abi::sigset_to_linux(mask).to_le_bytes());
+            if mem.write(s, &k).is_err() {
+                return Call::fail(Errno::EFAULT);
+            }
+            s
+        };
+        Call::linux(
+            Sysno::RtSigaction,
+            [sig, act, s + 32, 8, 0, 0],
+            Post::SigAction {
+                user: a[2],
+                scratch: s + 32,
+            },
+        )
+    }
+
+    /// `ulock_wait(op, addr, value, timeout_us)` (and `ulock_wait2`, whose
+    /// timeout is in nanoseconds): a private futex wait on the 32-bit value
+    /// at `addr`.
+    fn darwin_ulock_wait(
+        &self,
+        cx: &mut ServiceCtx,
+        nr: u64,
+        a: [u64; 8],
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        // UL_COMPARE_AND_WAIT64 and its shared form compare 64 bits, which
+        // futexes don't; those wait on the low word.
+        let ns = if nr == sys::ULOCK_WAIT2 {
+            a[3]
+        } else {
+            a[3].saturating_mul(1000)
+        };
+        let timeout = if ns == 0 {
+            0
+        } else {
+            let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
+                return Call::fail(Errno::ENOMEM);
+            };
+            let ts = [ns / 1_000_000_000, ns % 1_000_000_000];
+            if mem.write_u64(s, ts[0]).is_err() || mem.write_u64(s + 8, ts[1]).is_err() {
+                return Call::fail(Errno::EFAULT);
+            }
+            s
+        };
+        // FUTEX_WAIT | FUTEX_PRIVATE_FLAG.
+        Call::linux(
+            Sysno::Futex,
+            [a[1], 128, a[2] & 0xffff_ffff, timeout, 0, 0],
+            Post::UlockWait,
+        )
+    }
+}
