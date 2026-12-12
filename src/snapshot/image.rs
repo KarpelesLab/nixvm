@@ -139,6 +139,8 @@ record! {
         13 => filesystems: u32,
         /// The task ids handed out have wrapped.
         14 => pids_wrapped: bool,
+        /// The host and domain names (`sethostname`), once looked at.
+        15 => uts: Option<(String, String)>,
     }
 }
 

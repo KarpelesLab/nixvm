@@ -12,6 +12,23 @@ const STACK: u64 = 0x3_0000;
 
 const SYSCALL: [u8; 2] = [0x0F, 0x05];
 
+/// Every feature of the baseline CPU model (`NIXVM_CPU=baseline`), which a
+/// snapshot taken on KVM with it may have used, runs on this core.
+#[test]
+fn the_baseline_cpu_model_is_within_this_core() {
+    let have = features().x86;
+    let base = crate::vcpu::features::X86Cpuid::BASELINE;
+    for (name, want, got) in [
+        ("leaf 1 ECX", base.leaf1_ecx, have.leaf1_ecx),
+        ("leaf 7 EBX", base.leaf7_ebx, have.leaf7_ebx),
+        ("leaf 7 ECX", base.leaf7_ecx, have.leaf7_ecx),
+        ("0x80000001 ECX", base.ext1_ecx, have.ext1_ecx),
+        ("0x80000001 EDX", base.ext1_edx, have.ext1_edx),
+    ] {
+        assert_eq!(want & !got, 0, "{name}: {:#x} missing", want & !got);
+    }
+}
+
 /// An x86-64 address space with `code` at [`CODE`] (read/execute), an
 /// untouched read/write page at [`DATA`] and a stack page below [`STACK`],
 /// and a vcpu at its first instruction.

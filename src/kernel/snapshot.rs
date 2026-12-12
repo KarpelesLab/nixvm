@@ -178,6 +178,15 @@ impl SnapCtl {
         self.pending.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Sleep up to `d` with the machine idle, or until a request comes.
+    pub(super) fn idle_wait(&self, d: std::time::Duration) {
+        let st = self.state.lock().unwrap();
+        if self.pending() {
+            return;
+        }
+        let _ = self.cv.wait_timeout(st, d);
+    }
+
     /// A scheduler starts (`true`) or stops running the machine; when one
     /// stops, waiting requests fail.
     pub(super) fn set_running(&self, on: bool) {
@@ -243,6 +252,8 @@ impl SnapshotHandle {
             busy: 0,
         });
         ctl.pending.store(true, Ordering::Release);
+        // An idle scheduler sleeping toward a timer takes it now.
+        ctl.cv.notify_all();
         loop {
             if let Some(r) = st.results.remove(&id) {
                 return r;
@@ -749,8 +760,8 @@ impl Kernel {
         if !sh.ipc.is_empty() {
             return Err(unsupported("System V IPC objects"));
         }
-        if !sh.uts_namespaces.is_empty() || sh.next_ns_id != 0 {
-            return Err(unsupported("a changed hostname or new namespaces"));
+        if sh.uts_namespaces.keys().any(|&k| k != 0) || sh.next_ns_id != 0 {
+            return Err(unsupported("namespaces"));
         }
         if !sh.sealed.is_empty() {
             return Err(unsupported("sealed memory (mseal)"));
@@ -1121,6 +1132,10 @@ impl Kernel {
             stdin_closed: sh.stdin_closed,
             filesystems: fs_list.len() as u32,
             pids_wrapped: sh.pids_wrapped,
+            uts: sh
+                .uts_namespaces
+                .get(&0)
+                .map(|u| (u.hostname.clone(), u.domainname.clone())),
         };
         drop(sh);
 
@@ -1303,18 +1318,39 @@ impl Kernel {
         let nfs = machine.filesystems as usize;
         let mut trees: Vec<Option<img::FsTree>> = vec![None; nfs];
         let mut tmpfs: BTreeMap<u32, crate::fs::TmpFs> = BTreeMap::new();
+        // Each filesystem's tree comes whole before its files' data.
+        let in_memory = |t: &img::FsTree| t.kind == "tmpfs" || t.kind == "overlay";
         let mut c = next()?;
-        while c.kind == kind::FS_TREE {
-            let t: img::FsTree =
-                decode_compat(&c.data, "filesystem", img::FS_COMPAT, |t: &img::FsTree| {
-                    t.compat
-                })?;
-            let slot = trees
-                .get_mut(t.index as usize)
-                .ok_or_else(|| corrupt("a filesystem out of range"))?;
-            match slot {
-                Some(have) => have.nodes.extend(t.nodes),
-                None => *slot = Some(t),
+        while c.kind == kind::FS_TREE || c.kind == kind::FILE_DATA {
+            if c.kind == kind::FS_TREE {
+                let t: img::FsTree =
+                    decode_compat(&c.data, "filesystem", img::FS_COMPAT, |t: &img::FsTree| {
+                        t.compat
+                    })?;
+                let slot = trees
+                    .get_mut(t.index as usize)
+                    .ok_or_else(|| corrupt("a filesystem out of range"))?;
+                match slot {
+                    Some(have) => have.nodes.extend(t.nodes),
+                    None => *slot = Some(t),
+                }
+            } else {
+                let d: img::FileData = rec::from_slice(&c.data)?;
+                if !tmpfs.contains_key(&d.fs) {
+                    let t = trees
+                        .get(d.fs as usize)
+                        .and_then(Option::as_ref)
+                        .filter(|t| in_memory(t))
+                        .ok_or_else(|| corrupt("file data for no tmpfs"))?;
+                    let fs =
+                        crate::fs::TmpFs::from_snapshot(&t.nodes, t.next_inode).map_err(corrupt)?;
+                    tmpfs.insert(d.fs, fs);
+                }
+                tmpfs
+                    .get_mut(&d.fs)
+                    .expect("just made")
+                    .restore_file_data(d.ino, d.offset, &d.data.0)
+                    .map_err(corrupt)?;
             }
             c = next()?;
         }
@@ -1337,20 +1373,11 @@ impl Kernel {
                     )));
                 }
             }
-            if t.kind == "tmpfs" || t.kind == "overlay" {
+            if in_memory(t) && !tmpfs.contains_key(&(i as u32)) {
                 let fs =
                     crate::fs::TmpFs::from_snapshot(&t.nodes, t.next_inode).map_err(corrupt)?;
                 tmpfs.insert(i as u32, fs);
             }
-        }
-        while c.kind == kind::FILE_DATA {
-            let d: img::FileData = rec::from_slice(&c.data)?;
-            tmpfs
-                .get_mut(&d.fs)
-                .ok_or_else(|| corrupt("file data for no tmpfs"))?
-                .restore_file_data(d.ino, d.offset, &d.data.0)
-                .map_err(corrupt)?;
-            c = next()?;
         }
         let cgroups = crate::fs::CgroupTree::shared();
         let mut mounts = MountTable::new();
@@ -1618,6 +1645,15 @@ impl Kernel {
         sh.pids_wrapped = m.pids_wrapped;
         sh.memfd_seq = m.memfd_seq;
         sh.stdin_closed = m.stdin_closed;
+        if let Some((hostname, domainname)) = &m.uts {
+            sh.uts_namespaces.insert(
+                0,
+                super::ns::UtsNs {
+                    hostname: hostname.clone(),
+                    domainname: domainname.clone(),
+                },
+            );
+        }
         let mut calibrated = false;
         for t in &m.tasks {
             let get = |v: &[u32], n: usize| v.get(n).copied().unwrap_or(0);

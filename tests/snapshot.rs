@@ -1,0 +1,573 @@
+//! Snapshots (docs/snapshot.md): stop a running guest, write it out, and
+//! carry it on — in this process, in another one (`nixvm restore`), and on
+//! another backend; plus stopping and resuming a guest over and over with
+//! blocking system calls in flight, and the fixture that keeps old snapshots
+//! readable.
+//!
+//! The guests are C programs in `tests/guest/snap_*.c`, built with `gcc
+//! -static`; the tests that need them skip themselves (saying so) without
+//! it. KVM tests skip without `/dev/kvm`.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use nixvm::Arch;
+use nixvm::fs::{DevFs, MountFs, MountTable, ProcFs, TmpFs};
+use nixvm::kernel::{Kernel, RestoreOptions, SnapshotOptions};
+use nixvm::loader::{ProcessSpec, load_static_for_cpu};
+use nixvm::snapshot::SnapshotError;
+use nixvm::vcpu::mem::PAGE_SIZE;
+use nixvm::vcpu::{Backend, GuestMemory, VcpuError};
+
+/// The guest programs, built once; `None` (after saying why) without gcc.
+fn built() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("snapshot_guests");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["snap_basic", "snap_threads", "snap_block", "snap_refuse"] {
+            let out = Command::new("gcc")
+                .args(["-static", "-O1", "-w", "-pthread", "-o"])
+                .arg(dir.join(name))
+                .arg(Path::new("tests/guest").join(format!("{name}.c")))
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    eprintln!(
+                        "skipping: can't build {name}: {}",
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                    return None;
+                }
+                Err(e) => {
+                    eprintln!("skipping: no gcc: {e}");
+                    return None;
+                }
+            }
+        }
+        Some(dir)
+    })
+    .as_deref()
+}
+
+fn setup_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // A KVM guest is told only of CPU features every backend has, so its
+    // snapshots restore on the interpreters.
+    ONCE.call_once(|| {
+        nixvm::env::Env::from_process()
+            .with("NIXVM_CPU", "baseline")
+            .install();
+    });
+}
+
+/// A captured output stream.
+#[derive(Clone, Default)]
+struct Out(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Out {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Out {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// A backend by name: `kvm` (`None` without it), `interp`, `rsemu`.
+fn backend(name: &str) -> Option<Box<dyn Backend>> {
+    setup_env();
+    match name {
+        "kvm" => match nixvm::vcpu::select(Arch::X86_64) {
+            Ok(b) if b.name() == "kvm" => Some(b),
+            _ => {
+                eprintln!("skipping the KVM case: no KVM here");
+                None
+            }
+        },
+        "interp" => Some(nixvm::vcpu::interpreter(Arch::X86_64).unwrap()),
+        #[cfg(feature = "rsemu")]
+        "rsemu" => Some(Box::new(
+            nixvm::vcpu::rsemu::RsemuBackend::new(Arch::X86_64).unwrap(),
+        )),
+        _ => None,
+    }
+}
+
+/// The backends to try: every one this build and host have.
+fn backends() -> Vec<&'static str> {
+    let mut v = vec!["kvm", "interp"];
+    if cfg!(feature = "rsemu") {
+        v.push("rsemu");
+    }
+    v
+}
+
+/// A machine ready to run `elf` as PID 1 (`/prog` in a tmpfs root, with a
+/// tmpfs `/tmp`, `/dev` and `/proc`), its stdout and stderr captured.
+struct Boot {
+    kernel: Kernel,
+    vcpu: Box<dyn nixvm::vcpu::Vcpu>,
+    mem: GuestMemory,
+    out: Out,
+    _backend: Box<dyn Backend>,
+}
+
+fn boot(elf: &[u8], backend: Box<dyn Backend>, ncpus: usize) -> Boot {
+    let mut root = TmpFs::new();
+    root.create("prog", 0o755).unwrap();
+    root.write_at("prog", 0, elf).unwrap();
+    root.mkdir("tmp", 0o1777).unwrap();
+    root.mkdir("dev", 0o755).unwrap();
+    root.mkdir("proc", 0o555).unwrap();
+    let mut mounts = MountTable::new();
+    mounts.mount("/", Box::new(root));
+    mounts.mount("/tmp", Box::new(TmpFs::new()));
+    mounts.mount("/dev", Box::new(DevFs::new()));
+    mounts.mount("/proc", Box::new(ProcFs::new(ncpus)));
+    let mut mem = GuestMemory::with_default_layout(256 << 20);
+    mem.set_guest_arch(Arch::X86_64).unwrap();
+    let spec = ProcessSpec::new(vec!["/prog".to_string()], vec!["PATH=/".to_string()]);
+    let img = load_static_for_cpu(&mut mem, elf, &spec, &backend.cpu_features()).unwrap();
+    let vcpu = backend.new_vcpu(img.entry, img.stack_pointer).unwrap();
+    let mid = (img.program_break + (img.stack_bottom - img.program_break) / 2) & !(PAGE_SIZE - 1);
+    let mut kernel = Kernel::new(Arch::X86_64, mounts);
+    kernel.set_cpu_features(backend.cpu_features());
+    kernel.set_guest_cpu(backend.name(), backend.guest_cpu());
+    let out = Out::default();
+    kernel.set_stdout(Box::new(out.clone()));
+    kernel.set_stderr(Box::new(out.clone()));
+    kernel.set_stdin(Box::new(std::io::empty()));
+    kernel.set_cwd("/");
+    kernel.set_exe("/prog");
+    kernel.set_cmdline(["/prog"]);
+    kernel.set_heap(img.program_break, mid);
+    kernel.set_mmap_area(img.stack_bottom, mid);
+    kernel.set_ncpus(ncpus);
+    mem.calibrate_vdso(vcpu.as_ref());
+    Boot {
+        kernel,
+        vcpu,
+        mem,
+        out,
+        _backend: backend,
+    }
+}
+
+fn program(name: &str) -> Option<Vec<u8>> {
+    built().map(|d| std::fs::read(d.join(name)).unwrap())
+}
+
+/// Run a machine to the end: PID 1's exit code and the output.
+fn run_plain(elf: &[u8], backend: Box<dyn Backend>, ncpus: usize) -> (i32, String) {
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem,
+        out,
+        _backend,
+    } = boot(elf, backend, ncpus);
+    let code = kernel.run(vcpu, mem).unwrap();
+    (code, out.text())
+}
+
+/// Wait (up to 30 s) until `out` has printed `ready`.
+fn wait_ready(out: &Out) {
+    let t0 = Instant::now();
+    while !out.text().contains("ready\n") {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the guest never got ready: {}",
+            out.text()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Run `elf` until it prints `ready`, then snapshot it and stop it: the
+/// snapshot and what it printed before.
+fn snapshot_at_ready(elf: &[u8], backend: Box<dyn Backend>, ncpus: usize) -> (Vec<u8>, String) {
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem,
+        out,
+        _backend,
+    } = boot(elf, backend, ncpus);
+    let handle = kernel.snapshot_handle();
+    let snap = Out::default();
+    std::thread::scope(|s| {
+        let run = s.spawn(|| kernel.run(vcpu, mem));
+        wait_ready(&out);
+        handle
+            .request(Box::new(snap.clone()), SnapshotOptions::default(), true)
+            .expect("snapshot");
+        let r = run.join().unwrap();
+        assert!(matches!(r, Err(VcpuError::Stopped)), "{r:?}");
+    });
+    assert!(kernel.stopped_for_snapshot());
+    let bytes = snap.0.lock().unwrap().clone();
+    (bytes, out.text())
+}
+
+/// Restore `snap` onto `backend` and run it to the end.
+fn restore_and_run(snap: &[u8], backend: Box<dyn Backend>) -> (i32, String) {
+    restore_and_run_with(snap, RestoreOptions::default().backend(backend))
+}
+
+fn restore_and_run_with(snap: &[u8], opts: RestoreOptions) -> (i32, String) {
+    let mut r = Kernel::restore(snap, opts).expect("restore");
+    let out = Out::default();
+    r.kernel.set_stdout(Box::new(out.clone()));
+    r.kernel.set_stderr(Box::new(out.clone()));
+    r.kernel.set_stdin(Box::new(std::io::empty()));
+    let code = r.kernel.resume().expect("resume");
+    (code, out.text())
+}
+
+/// Snapshot `name` at its `ready` on `from` (with `ncpus`), restore it on
+/// each of `to`, and check every restored run finishes as an uninterrupted
+/// one does.
+fn round_trip(name: &str, from: &str, ncpus: usize, to: &[&str]) {
+    let Some(elf) = program(name) else { return };
+    let Some(b) = backend(from) else { return };
+    let (code, full) = run_plain(&elf, b, ncpus);
+    let tail = full
+        .split_once("ready\n")
+        .unwrap_or_else(|| panic!("{name} printed no ready: {full}"))
+        .1
+        .to_string();
+    let Some(b) = backend(from) else { return };
+    let (snap, before) = snapshot_at_ready(&elf, b, ncpus);
+    assert!(before.ends_with("ready\n"), "{before}");
+    let info = nixvm::snapshot::info(&snap[..]).unwrap();
+    assert_eq!(info.manifest.arch, "x86_64");
+    assert!(
+        info.manifest
+            .tasks
+            .iter()
+            .any(|t| t.pid == 1 && t.comm == "prog")
+    );
+    for target in to {
+        let Some(b) = backend(target) else { continue };
+        // The interpreter's guest may have used RDRAND/RDTSCP, which rsemu
+        // and the baseline CPU model lack: refused, unless forced (and this
+        // program doesn't use them). Every other pair restores as is.
+        let mut forced = "";
+        let opts = match Kernel::restore(&snap[..], RestoreOptions::default().backend(b)) {
+            Err(SnapshotError::Incompatible(m)) if m.contains("CPU features") => {
+                assert_eq!(from, "interp", "{from} -> {target} refused: {m}");
+                forced = " (forced past the CPU check)";
+                RestoreOptions::default()
+                    .backend(backend(target).unwrap())
+                    .force(true)
+            }
+            Ok(_) => RestoreOptions::default().backend(backend(target).unwrap()),
+            Err(e) => panic!("{from} -> {target}: {e}"),
+        };
+        let (rcode, rout) = restore_and_run_with(&snap, opts);
+        assert_eq!(
+            (rcode, rout.as_str()),
+            (code, tail.as_str()),
+            "{name}: snapshot on {from} ({ncpus} CPU), restored on {target}"
+        );
+        eprintln!("{name}: {from} x{ncpus} -> {target}: ok{forced}");
+    }
+}
+
+#[test]
+fn a_process_restores_in_process_and_across_backends() {
+    for from in backends() {
+        round_trip("snap_basic", from, 1, &backends());
+    }
+}
+
+#[test]
+fn threads_restore_in_process_and_across_backends() {
+    for from in backends() {
+        round_trip("snap_threads", from, 1, &backends());
+    }
+    // Taken from the SMP scheduler, restored on the serial one and back.
+    round_trip("snap_threads", "kvm", 3, &["kvm", "interp"]);
+    round_trip("snap_threads", "interp", 2, &["interp"]);
+}
+
+/// Stopping a machine for a snapshot over and over, and letting it carry on,
+/// changes nothing it can see: blocked reads, futex waits, sleeps, polls, an
+/// SA_RESTART read and a sleep a handler interrupts all end as without.
+#[test]
+fn quiescing_over_and_over_changes_nothing() {
+    let Some(elf) = program("snap_block") else {
+        return;
+    };
+    for (name, ncpus) in [("kvm", 1), ("interp", 1), ("kvm", 2), ("interp", 2)] {
+        let Some(b) = backend(name) else { continue };
+        let (code, want) = run_plain(&elf, b, ncpus);
+        assert_eq!(code, 0, "{want}");
+        for line in [
+            "read: n=4 data",
+            "cond: woken",
+            "sleep: r=0 enough=1",
+            "poll: r=1 revents=1 early=1",
+            "restart: n=5 later handled=1",
+            "eintr: r=-1 EINTR rem_ok=1 handled=1",
+        ] {
+            assert!(want.contains(line), "{name}: no `{line}` in:\n{want}");
+        }
+        let Some(b) = backend(name) else { continue };
+        let Boot {
+            mut kernel,
+            vcpu,
+            mem,
+            out,
+            _backend,
+        } = boot(&elf, b, ncpus);
+        let handle = kernel.snapshot_handle();
+        let mut taken = 0;
+        let code = std::thread::scope(|s| {
+            let run = s.spawn(|| kernel.run(vcpu, mem));
+            wait_ready(&out);
+            while !run.is_finished() {
+                match handle.request(Box::new(std::io::sink()), SnapshotOptions::default(), false) {
+                    Ok(()) => taken += 1,
+                    Err(SnapshotError::Busy(_)) => {} // it ended meanwhile
+                    Err(e) => panic!("{name}: {e}"),
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            run.join().unwrap().unwrap()
+        });
+        assert!(taken >= 8, "only {taken} snapshots taken");
+        assert_eq!((code, out.text()), (0, want.clone()), "{name} x{ncpus}");
+        eprintln!("{name} x{ncpus}: {taken} quiesces, same output");
+    }
+}
+
+/// What snapshots don't cover yet is refused by name, before anything is
+/// written, and the machine carries on.
+#[test]
+fn unsupported_state_is_refused_and_the_run_goes_on() {
+    let Some(elf) = program("snap_block") else {
+        return;
+    };
+    // A fresh machine: the guest's stdio is a terminal-less capture, but
+    // the kernel isn't running, so `snapshot` works directly; an interactive
+    // one is refused.
+    let Some(b) = backend("interp") else { return };
+    let mut m = boot(&elf, b, 1);
+    m.kernel.set_interactive(true);
+    let mut sink = Vec::new();
+    let err = m
+        .kernel
+        .snapshot(&mut sink, &SnapshotOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(&err, SnapshotError::Unsupported(m) if m.contains("interactive")),
+        "{err}"
+    );
+    assert!(sink.is_empty(), "nothing written");
+
+    // A running guest holding an eventfd: the request (to stop, even) is
+    // refused naming it, and the guest carries on to its end.
+    let Some(elf) = program("snap_refuse") else {
+        return;
+    };
+    for name in ["kvm", "interp"] {
+        let Some(b) = backend(name) else { continue };
+        let Boot {
+            mut kernel,
+            vcpu,
+            mem,
+            out,
+            _backend,
+        } = boot(&elf, b, 1);
+        let handle = kernel.snapshot_handle();
+        let snap = Out::default();
+        let code = std::thread::scope(|s| {
+            let run = s.spawn(|| kernel.run(vcpu, mem));
+            wait_ready(&out);
+            let err = handle
+                .request(Box::new(snap.clone()), SnapshotOptions::default(), true)
+                .unwrap_err();
+            assert!(
+                matches!(&err, SnapshotError::Unsupported(m) if m.contains("eventfd")),
+                "{name}: {err}"
+            );
+            run.join().unwrap().unwrap()
+        });
+        assert!(snap.0.lock().unwrap().is_empty(), "nothing written");
+        assert_eq!((code, out.text()), (3, "ready\nstill here 5\n".to_string()));
+        assert!(!kernel.stopped_for_snapshot());
+    }
+}
+
+/// PID 1's exit takes a snapshot first: inspect it, pull a file out of it,
+/// restore it (PID 1 exits again).
+#[test]
+fn a_snapshot_at_exit_holds_the_machine_as_it_ended() {
+    let Some(elf) = program("snap_basic") else {
+        return;
+    };
+    let Some(b) = backend("interp") else { return };
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem,
+        out,
+        _backend,
+    } = boot(&elf, b, 1);
+    let snap = Out::default();
+    kernel.snapshot_at_exit(Box::new(snap.clone()), SnapshotOptions::default());
+    assert_eq!(kernel.run(vcpu, mem).unwrap(), 7);
+    assert!(out.text().contains("heap sum"), "{}", out.text());
+    kernel.snapshot_at_exit_result().unwrap().unwrap();
+    let bytes = snap.0.lock().unwrap().clone();
+    let info = nixvm::snapshot::info(&bytes[..]).unwrap();
+    assert_eq!(info.manifest.exit_code, Some(7));
+    let pid1 = info.manifest.tasks.iter().find(|t| t.pid == 1).unwrap();
+    assert_eq!(pid1.cmdline, ["/prog"]);
+    assert_eq!(pid1.cwd, "/");
+    assert!(pid1.state.to_lowercase().contains("exit"), "{}", pid1.state);
+    assert!(
+        pid1.fds.iter().any(|(_, f)| f.starts_with("/tmp/data.txt")),
+        "{:?}",
+        pid1.fds
+    );
+    let file = nixvm::snapshot::extract_file(&bytes[..], "/tmp/data.txt")
+        .unwrap()
+        .unwrap();
+    assert_eq!(file, b"hello tmpfs\nmore\n");
+    let Some(b) = backend("interp") else { return };
+    let (code, rest) = restore_and_run(&bytes, b);
+    assert_eq!((code, rest.as_str()), (7, ""));
+}
+
+/// A snapshot written to a file restores in another process: `nixvm
+/// restore`, with that process's stdio.
+#[cfg(feature = "cli")]
+#[test]
+fn a_snapshot_restores_in_another_process() {
+    let Some(elf) = program("snap_basic") else {
+        return;
+    };
+    let from = if backend("kvm").is_some() {
+        "kvm"
+    } else {
+        "interp"
+    };
+    let Some(b) = backend(from) else { return };
+    let (code, full) = run_plain(&elf, b, 1);
+    let tail = full.split_once("ready\n").unwrap().1.to_string();
+    let Some(b) = backend(from) else { return };
+    let (snap, _) = snapshot_at_ready(&elf, b, 1);
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("snap_basic.nxs");
+    std::fs::write(&file, &snap).unwrap();
+    for args in [&["restore"][..], &["restore", "--interp"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nixvm"))
+            .args(args)
+            .arg(&file)
+            .env("NIXVM_CPU", "baseline")
+            .output()
+            .unwrap();
+        assert_eq!(
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).as_ref()
+            ),
+            (Some(code), tail.as_str()),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let info = Command::new(env!("CARGO_BIN_EXE_nixvm"))
+        .args(["snapshot", "info"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&info.stdout);
+    assert!(info.status.success(), "{text}");
+    assert!(
+        text.contains("pid 1") && text.contains("/tmp/data.txt"),
+        "{text}"
+    );
+}
+
+/// The fixture: a snapshot written by nixvm 0.0.16 of `snap_tiny` asleep.
+/// Every later nixvm must restore it (if this fails, a change broke reading
+/// old snapshots: make it read them again rather than regenerate this).
+const FIXTURE: &[u8] = include_bytes!("fixtures/snapshot-v1.nxs");
+
+#[test]
+fn the_v1_fixture_still_restores() {
+    let info = nixvm::snapshot::info(FIXTURE).unwrap();
+    assert_eq!(info.container_version, 1);
+    assert_eq!(info.manifest.arch, "x86_64");
+    assert!(info.manifest.writer.starts_with("nixvm "));
+    for name in backends() {
+        let Some(b) = backend(name) else { continue };
+        // Its monotonic clock is the one of the host it was made on.
+        let mut r = Kernel::restore(FIXTURE, RestoreOptions::default().backend(b).force(true))
+            .expect("restore the fixture");
+        let out = Out::default();
+        r.kernel.set_stdout(Box::new(out.clone()));
+        let code = r.kernel.resume().unwrap();
+        assert_eq!((code, out.text().as_str()), (42, "resumed\n"), "on {name}");
+    }
+}
+
+/// Make tests/fixtures/snapshot-v1.nxs (`cargo test --test snapshot -- --ignored
+/// make_fixture`). Only ever for a new fixture: the existing one is what
+/// guards compatibility.
+#[test]
+#[ignore = "writes the committed fixture"]
+fn make_fixture() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let bin = dir.join("snap_tiny");
+    let ok = Command::new("gcc")
+        .args(["-nostdlib", "-static", "-O1", "-fno-stack-protector", "-o"])
+        .arg(&bin)
+        .arg("tests/guest/snap_tiny.c")
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let elf = std::fs::read(&bin).unwrap();
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem,
+        out,
+        _backend,
+    } = boot(&elf, backend("interp").unwrap(), 1);
+    let handle = kernel.snapshot_handle();
+    let snap = Out::default();
+    std::thread::scope(|s| {
+        let run = s.spawn(|| kernel.run(vcpu, mem));
+        let t0 = Instant::now();
+        while !out.text().contains("start\n") {
+            assert!(t0.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        handle
+            .request(Box::new(snap.clone()), SnapshotOptions::default(), true)
+            .unwrap();
+        let _ = run.join();
+    });
+    std::fs::create_dir_all("tests/fixtures").unwrap();
+    std::fs::write("tests/fixtures/snapshot-v1.nxs", &*snap.0.lock().unwrap()).unwrap();
+}
+
+/// `MountFs` is used through the trait above.
+#[allow(dead_code)]
+fn _uses(_: &dyn MountFs) {}

@@ -1,0 +1,530 @@
+# Snapshots, restore and migration
+
+A snapshot is a machine's whole guest-visible state — every task's registers
+and kernel state, its memory, its descriptors, the in-memory filesystems —
+written to a byte stream. Restoring it builds a machine that carries on
+exactly where the first one was: in the same process, in another one, on
+another backend (KVM, nixvm's interpreter, rsemu, HVF), on another host or
+OS, with another number of CPUs or amount of RAM, and with a later nixvm.
+
+Uses:
+
+* **Migration**: stop a machine, stream it to another nixvm, carry on there.
+* **Failure reports** (apkg-build): snapshot a build as it fails, inspect it
+  offline (processes, cwd, command lines, open files, files in `/tmp`), or
+  restore it to poke at it.
+* **Checkpoints**: save a warmed-up machine once, start many from it.
+
+This document is the design. Round 1 implemented the format, the quiesce
+machinery, and a narrow slice of state end to end (x86-64 static guests,
+threads, tmpfs/overlay/bind filesystems, pipes); everything else is refused,
+by name, until an area below covers it. [§ 9](#9-the-plan-areas-and-ownership)
+is the plan for the rest.
+
+## 1. Principles
+
+1. **Guest-visible state only.** A snapshot holds what the guest can observe
+   and nothing of how nixvm happened to implement it: architectural registers
+   (never a backend's internal state), page contents and protections (never
+   frame numbers or page-table layout), descriptors and open file
+   descriptions (never table slot numbers), what a blocked system call needs
+   to carry on (never the syscall engine's scratch state). That is what makes
+   a snapshot universal across backends, hosts and nixvm versions.
+2. **Never restore wrongly.** State the snapshot code doesn't cover is refused
+   up front, with an error naming it (`can't snapshot this machine: an
+   eventfd`), before a byte is written. A restore that can't honour something
+   (a CPU feature the guest saw, a host directory that changed, a record kind
+   it doesn't know) refuses too, unless explicitly forced.
+3. **Readable forever.** The format is self-describing CBOR records with
+   integer keys in a chunked container; old snapshots are read by new nixvms
+   and new snapshots by old ones as far as they can be (§ 4). A fixture
+   committed in `tests/fixtures/` must restore in every later version.
+4. **Streaming.** Neither side holds the whole snapshot: chunks of at most a
+   few hundred KiB are written as the state is walked and applied as read, so
+   a snapshot goes straight to a file, a pipe or a socket.
+
+## 2. Quiesce: stopping at a clean point
+
+A snapshot is only ever taken with **no CPU running guest code and every task
+at a restartable point**: in user mode between two instructions, with no
+system call half-done inside nixvm.
+
+### 2.1 Where the machine stops
+
+nixvm's schedulers already have such points: between two slices every task is
+*home* — its vcpu back in the task table, its descriptor table checked in.
+
+* **Not running** (before `Kernel::run`, after it returned, between two
+  `Kernel::pump` calls): `Kernel::snapshot(writer, opts)` takes it directly.
+* **Running** on the scheduler's thread: another thread calls
+  `kernel.snapshot_handle().request(sink, opts, stop)`. That sets a flag the
+  schedulers look at between slices:
+  * the serial scheduler and the interactive pump take the snapshot at the
+    top of their loop (every task is home there);
+  * the SMP scheduler stops dispatching, **kicks** every vcpu that is out
+    (`Vcpu::kicker`: a signal at the KVM thread, `hv_vcpus_exit` for HVF, a
+    flag rsemu's loop checks; the built-in interpreters return within their
+    step budget anyway), waits for every slice to come home, then takes it;
+  * an idle scheduler sleeping toward a guest timer is woken by the request
+    (`SnapCtl::idle_wait`), so a request is served within about one
+    scheduling quantum (10 ms) of a running guest.
+  The caller blocks until the snapshot is written, then the machine carries
+  on — or, with `stop`, the run ends with `VcpuError::Stopped` (migration).
+* **At PID 1's exit** (`Kernel::snapshot_at_exit`, `Sandbox::snapshot_on_exit`,
+  `nixvm run --snapshot-on-exit`): PID 1's `exit`/`exit_group` is held (the
+  call "blocks"), the request is taken at the next stop, and the exit then
+  goes on. The snapshot therefore holds PID 1 on its way out with everything
+  still alive; restored, it exits again with the same status.
+
+A request is *new syscalls blocked* by construction: no task runs user code
+between the stop and the end of the snapshot.
+
+*Limitation*: a host-blocking read (non-interactive stdin read from the host,
+some host-socket paths) holds the scheduler thread in the host kernel; the
+request is served when it returns. Those paths should become re-trapping
+(area **io**).
+
+### 2.2 Bringing each task to a restartable point
+
+nixvm's kernel models a blocking system call as a *re-trap*: the handler
+sets `block`, the guest pc stays on the `syscall` instruction (the hardware
+backends remember the trap and re-deliver it), and the call is serviced again
+when something might have changed. So a blocked task is already almost
+restartable. Quiescing (`Kernel::quiesce_tasks`) finishes the job, per task:
+
+1. **The vcpu** (`Vcpu::quiesce`, implemented per backend): out of the
+   backend, at a user-mode instruction boundary, its registers its whole
+   state.
+   * A trapped call that was never answered (it blocked) is **rewound** —
+     pc back on the 2-byte `syscall`, `rax` still the number — exactly
+     Linux's `-ERESTARTSYS` rewind. Re-executing it issues the call again.
+     (KVM: from its `hlt; sysretq` trampoline, with the user flags from `r11`;
+     rsemu: forget it was trapped; nixvm's interpreter: already there.)
+   * An answered call whose `sysretq` hasn't run (KVM) is completed.
+   * A KVM vcpu stopped inside an exception trampoline, or with an event
+     being injected, is `Busy`: the request is retried at the next stop.
+2. **Latched wakeups are consumed**: a futex waiter that was woken but not run
+   since completes its call (returns 0), as its next run would have.
+3. **Temporary kernel state is undone**: `sigsuspend`'s temporary mask is put
+   back (re-issuing the call installs it again and saves the real one).
+4. What re-issuing the call can't know is kept beside the registers, as
+   Linux's `restart_block` keeps it — the **restart record**
+   (`image::RestartImage`), in guest terms only:
+   * `timeout_left_ns`: a timed wait's time left (`nanosleep`, `poll`,
+     `epoll_wait`, `futex` with a timeout, `select`…). Restored, the wait
+     carries on to the same remaining time — not the full time again, and no
+     `EINTR` the guest didn't ask for.
+   * `io_progress`: how much of a blocked pipe write was already delivered.
+   * `futex`: the word (and bitset) a `FUTEX_WAIT` is parked on — the
+     requeue target if it was requeued.
+
+   Each blocking call either fits this model or is refused until its area
+   adds a field (see the checklist, § 6).
+
+The machine is left working: a snapshot taken while running doesn't change
+what the guest sees (the test `quiescing_over_and_over_changes_nothing`
+quiesces a guest with threads blocked in `read`, a futex, `nanosleep`,
+`poll`, an `SA_RESTART` read and a handler-interrupted `nanosleep` over and
+over, and checks every call ends as with no snapshot).
+
+### 2.3 Signals and restarts
+
+Rewinding is the same operation Linux does for a signal with no handler, so
+signal semantics need nothing new: a signal arriving after the restore
+interrupts the re-issued call as it would have the original (`SA_RESTART`
+restarts it, otherwise `EINTR` with `nanosleep`'s `rem` from the kept
+deadline). Pending and queued signals, masks and handlers are plain task
+state.
+
+## 3. Universality
+
+### 3.1 CPU state
+
+Registers are saved in architectural terms (`image::CpuImage`), read and
+written only through the `Vcpu` trait's accessors, never a backend's
+structures:
+
+* **x86-64**: `rax..r15`, `rip`, user `RFLAGS` (CF PF AF ZF SF TF DF OF NT AC
+  ID), `FS.base` (the kernel's record), `GS.base`, segment selectors, the
+  standard-format `XSAVE` area cut to the components the guest has (x87, SSE,
+  AVX; `XSTATE_BV & 7`, never compacted), the three GDT TLS descriptors.
+* **aarch64** (defined, not yet implemented): `x0..x30`, `sp`, `pc`,
+  `PSTATE`, the `fpsimd_context` payload (FPSR, FPCR, V0–V31), `TPIDR_EL0`,
+  `TPIDRRO_EL0`; AArch32 state for 32-bit ARM tasks (area **arm**).
+
+Restoring creates each vcpu with `Backend::new_vcpu` and sets the registers
+through the same accessors, so any backend that implements the trait restores
+any snapshot of its architecture.
+
+### 3.2 CPU features
+
+A guest picks code paths from what the CPU says it has (glibc's `ifunc`s read
+`CPUID`; arm64 code reads `AT_HWCAP` and the ID registers). The manifest
+records **what the guest could find out** (`Backend::guest_cpu`: for KVM the
+`CPUID` it passes through, not only what nixvm advertises in `AT_HWCAP`).
+A restore onto a backend lacking any of it is refused (naming the bits) unless
+forced. To make machines migratable everywhere, `NIXVM_CPU=baseline` gives a
+KVM guest the **baseline CPU model** (`X86Cpuid::BASELINE`: what every nixvm
+x86-64 backend runs — x86-64-v3 without RDRAND/RDTSCP), the same idea as
+QEMU's `-cpu` models for migration pools. (aarch64: field-wise comparison of
+the ID registers; HVF/rsemu/interpreter models to be lined up in area **arm**.)
+
+### 3.3 The vDSO and the vvar page
+
+The 64-bit vDSO lives in nixvm's control block, not in the snapshot, and the
+guest holds pointers into it (glibc resolves `__vdso_clock_gettime` once). The
+manifest records a digest of the vDSO image, and a restore with a different
+one is refused. Before the vDSO next changes, carry the old image instead:
+record the image in the snapshot and map *that* (per address space) on
+restore, keeping the vvar layout stable (area **clocks**). The vvar page
+(clock calibration) is never saved: the restoring backend calibrates it
+afresh (KVM: its TSC; interpreters: zero, so the vDSO falls back to the
+system call).
+
+### 3.4 Clocks
+
+* `CLOCK_REALTIME` is the host's, before and after.
+* Timed waits and timers are saved as time *left* and re-armed relative to
+  the restore (§ 2.2): stopped time doesn't count against them, as a
+  suspended Linux machine's `CLOCK_MONOTONIC` doesn't advance.
+* `CLOCK_MONOTONIC` is the host's today. On the same host it continues
+  naturally; on another it could go backwards, so a restore where the host's
+  monotonic clock is behind the snapshot's is refused unless forced.
+  **To do (area clocks)**: a machine-wide monotonic offset applied everywhere
+  the guest reads `CLOCK_MONOTONIC`/`BOOTTIME` (the syscalls, `futex`
+  absolute timeouts, timerfds, POSIX timers, `/proc/uptime`, the vvar base),
+  set at restore so the guest's clock resumes where it stopped. This needs a
+  single kernel clock function first — several call sites read
+  `clock::now_monotonic()` directly today, and offsetting only some of them
+  would be worse than none.
+* CPU-time clocks (`cpu_ns`, the thread group's) are saved.
+
+## 4. The format
+
+```text
+file   = MAGIC version flags chunk* end-chunk
+MAGIC  = "\x89NIXVM-SNAPSHOT\n"            (16 bytes; catches text-mode mangling)
+version, flags = u32 LE each               (container framing; flags must be 0)
+chunk  = header payload
+header = kind u32 | flags u16 (bit 0 critical) | codec u8 (0 stored, 1 LZ4 block)
+         | 0 u8 | raw_len u32 | stored_len u32 | crc32(raw payload) u32
+         | crc32(first 20 header bytes) u32                       (24 bytes)
+```
+
+Chunk kinds (`snapshot::container::kind`), each payload one CBOR record:
+
+| kind | record | what |
+|---|---|---|
+| 1 `MANIFEST` | `Manifest` | first; what the snapshot is of, readable without restoring (`snapshot info`) |
+| 2 `MACHINE` | `MachineImage` | tasks, address-space layouts, descriptor tables, open file descriptions, pipes, mounts, … |
+| 4 `FS_TREE` | `FsTree` | one filesystem: its kind, and an in-memory one's nodes (may span chunks) |
+| 5 `FILE_DATA` | `FileData` | ≤ 64 pages of one file, after its tree |
+| 3 `PAGES` | `PageRun` | ≤ 64 consecutive non-zero resident pages of one address space |
+| `0x7fffffff` `END` | `End` | last; the chunk count. A stream without it was truncated |
+
+**Records** (`snapshot::rec`, declared with the `record!` macro) are CBOR maps
+from small integer keys to values. The rules that make the format forward
+and backward compatible:
+
+* A reader **skips keys it doesn't know** (added by a newer writer) and
+  **defaults keys that are missing** (an older writer's snapshot). So a new
+  field's default must mean "what an older nixvm did".
+* A key keeps its meaning and type **forever**; a field whose meaning changes
+  gets a new key.
+* Each top-level record has `compat` at key 0, bumped only by a change an
+  older reader **can't skip safely**; a reader refuses a record with a
+  `compat` above what it knows (most changes never bump it).
+* A reader skips a chunk kind it doesn't know **unless the chunk is
+  critical** — then the snapshot holds state it can't restore, and it
+  refuses. New kinds of state go in new critical chunks (or new keys in
+  existing records that, missing, mean "none of it").
+* Strings name enumerations (`"file"`, `"pipe-r"`, `"running"`) so a reader
+  can name what it doesn't know in its error, and `snapshot info` reads
+  naturally.
+
+**Integrity**: every chunk's header and payload are CRC-32 checked (a flipped
+bit anywhere is caught — see `truncation_and_corruption_are_caught`); chunk
+sizes are bounded (64 MiB) before anything is allocated. A cryptographic
+digest or signature over the stream can be added as a trailing chunk later
+(area **format**), for snapshots crossing trust boundaries.
+
+**Compression**: LZ4 per chunk where it helps (pages compress well; zero
+pages are never written at all). zstd (compcol has an encoder too) as codec 2
+for archival snapshots is a later option; readers refuse codecs they don't
+know.
+
+**Crates** (pure Rust, `no_std`+alloc, wasm32-clean, no transitive deps):
+
+* **minicbor** for CBOR: small, fast, has `Decoder::skip` for unknown values
+  (any shape, definite or indefinite), and its encoder/decoder are explicit
+  (no serde), which keeps every key visible in one place. ciborium was the
+  alternative: serde-based, heavier, and its derive model hides keys.
+* **compcol** (already a dependency, now unconditional with only `lz4` and
+  `checksum`) for the LZ4 block codec and CRC-32: our own compression
+  collection, so nothing new to audit; lz4_flex would have been the external
+  choice. ruzstd is decode-only; compcol's zstd encoder covers codec 2.
+
+**The fixture** `tests/fixtures/snapshot-v1.nxs` (3 KiB: a libc-free program
+asleep, see `tests/guest/snap_tiny.c`) is restored by
+`the_v1_fixture_still_restores` on every backend. It must keep passing: if a
+change breaks it, make the reader read the old form again rather than
+regenerate the fixture. New fixtures (v2, …) are added beside it when the
+format grows, never replacing it.
+
+## 5. API
+
+Library (`nixvm::kernel`):
+
+```rust
+// A machine that isn't running:
+kernel.snapshot(&mut writer, &SnapshotOptions::default())?;
+// A running one (from any thread); `stop` ends its run after:
+kernel.snapshot_handle().request(Box::new(writer), SnapshotOptions::default(), stop)?;
+// At PID 1's exit:
+kernel.snapshot_at_exit(Box::new(writer), SnapshotOptions::default());
+// Restore and run:
+let mut r = Kernel::restore(reader, RestoreOptions::default()
+    .backend(nixvm::vcpu::interpreter(Arch::X86_64)?)   // or None: the best there is
+    .ncpus(4)                                           // or as it was
+    .force(false))?;
+r.kernel.set_stdout(...);                               // stdio, limits, network: as for a new one
+let code = r.kernel.resume()?;
+```
+
+`Sandbox::builder().snapshot_on_exit(path)` wires the at-exit snapshot into a
+sandbox run (`RunOutcome::snapshot` says whether it was written).
+`nixvm::snapshot::info(reader)` and `extract_file(reader, path)` read a
+snapshot without restoring it.
+
+Sandbox-level `restore` (rebuilding a `Sandbox`'s whole environment — its
+egress, limits, display — from a snapshot) is area **api**.
+
+CLI:
+
+```text
+nixvm run --snapshot-on-exit FILE ... -- CMD    snapshot as PID 1 exits
+nixvm snapshot info FILE                        manifest, mounts, tasks, fds
+nixvm snapshot extract FILE GUEST_PATH [OUT]    a file from an in-memory fs
+nixvm restore [--interp] [--cpus N] [--force] FILE
+```
+
+**Asking a running `nixvm` for a snapshot** (area **api**, designed, not
+built): `nixvm run --control PATH` listens on a Unix socket (`PATH` mode
+0600, the caller's own), and `nixvm snapshot take --control PATH [--stop]
+FILE|-` connects and sends one request line (`snapshot [stop]`); the
+snapshot streams back over the connection (so `-` pipes it anywhere) and the
+socket's peer credentials must match nixvm's user. A signal (`SIGUSR1` →
+snapshot to a file named by `--snapshot-file`) is the simpler fallback for
+scripts. Both are thin layers over `SnapshotHandle::request`.
+
+**Migration** is a snapshot with `stop` over any byte stream:
+
+```text
+nixvm snapshot take --control /run/x.sock --stop - | ssh host nixvm restore -
+```
+
+Stop-and-copy first. Pre-copy (iterative memory transfer while the guest
+runs, then a short stop for the pages dirtied meanwhile) is a later
+optimisation: it needs dirty-page tracking (write-protect on the hardware
+backends, a dirty bitmap in the interpreters) and a `PAGES` stream that can
+be sent in rounds — the format already allows later chunks to overwrite
+earlier pages.
+
+## 6. What state exists, and how each kind is saved
+
+Status: **done** (saved and restored, tested), **refused** (snapshot
+fails naming it), **todo** (not covered; refused until done). Owner: the
+area in § 9.
+
+### Processes and threads (area: core)
+
+| State | How | Status |
+|---|---|---|
+| pid, tgid, ppid, thread flag, exit signal, `clear_child_tid` | plain | done |
+| credentials, groups | plain | done |
+| capabilities | `CapSets` | refused unless full (todo: save) |
+| signal handlers (shared tables by identity), mask, pending, queued siginfo (std + RT queues), altstack | `SigHandImage`, task fields | done |
+| `sigsuspend` in progress | rewound (§ 2.2) | done |
+| rlimits (shared sets by identity), group CPU time | `RLimitsImage` | done |
+| `ITIMER_REAL` (`alarm`/`setitimer`) | time left + interval | done |
+| POSIX timers, CPU-time timers, `ITIMER_VIRTUAL/PROF` | time left, clock, sigevent | refused (todo) |
+| pgid, sid, sched policy/priority/nice, affinity | plain | done (affinity masked to the new CPU count: todo) |
+| comm, exe, cmdline, auxv, `rseq`, robust list, personality, dumpable, pdeathsig, no_new_privs | plain | done |
+| run state: running, stopped (+ continued/reported latches), zombie (exit cause) | `RunImage` | done |
+| ptrace (tracer, stops), debug registers | — | refused (area: debug) |
+| seccomp filters, notify listeners | filters as BPF bytes | refused (area: security) |
+| namespaces (pid, user, mount, uts, ipc, net, time, cgroup), chroot | — | refused except UTS hostname of the initial namespace (area: namespaces) |
+| cgroups (tree, members, limits, freezer) | — | refused unless untouched (area: namespaces) |
+| prctl state, mempolicy, ioprio | — | refused unless default (core) |
+| futex waits (private), woken latch | restart record / completed | done; shared-memory futexes, `futex_waitv`, PI: refused |
+| nanosleep/poll/epoll/select timeouts | restart record | done |
+| CPU-time `clock_nanosleep`, FIFO open waits, SysV semaphore waits | — | refused |
+| vfork | nixvm's vfork copies; nothing to do | done |
+
+### Memory (area: memory)
+
+| State | How | Status |
+|---|---|---|
+| private anonymous mappings, ELF segments | runs (start, end, prot, file-backed marker) + non-zero resident pages | done |
+| heap (brk window), mmap arena allocator | plain | done |
+| copy-on-write sharing between processes | pages saved per space (sharing lost, same contents) | done (dedupe by content: todo, saves space) |
+| `MAP_SHARED|MAP_ANONYMOUS` across fork | shared page sets by identity | refused (todo) |
+| file mappings (`mmap` of a file, private or shared), page cache dirtiness | by reference to the file + the dirty pages | refused (todo) |
+| memfd, POSIX shm (`/dev/shm`), SysV shm | the shared-memory files' pages | refused (todo) |
+| mlock, `MADV_DONTFORK/WIPEONFORK`, `mseal`, membarrier registrations | plain | refused (todo) |
+| LDT, 32-bit tasks (i386, AArch32), vDSO32, sigpage | | refused (area: x86-compat / arm) |
+| address-space size/layout (NVIDIA's larger one) | layout recorded | refused unless default |
+
+### Descriptors and files (area: files)
+
+| State | How | Status |
+|---|---|---|
+| fd table (shared by identity), `FD_CLOEXEC` | `FdTableImage` | done |
+| stdio (`stdin/stdout/stderr`) | re-attached to the restorer's stdio | done |
+| open file descriptions: path, offset, append, access mode (shared by identity across dup/fork) | `OfdImage`, re-pinned open | done |
+| directory streams (`getdents` position) | `FdImage` path + pos | done |
+| `O_NONBLOCK`/other status flags of files, fcntl owner/sig/lease/notify | | refused when set (todo) |
+| unlinked-but-open files (orphans) | hidden name + contents | refused (todo) |
+| record locks, OFD locks, `flock`, memfd seals | lock tables | refused (todo) |
+| inotify | watches by path | refused (todo) |
+
+### Filesystems (area: filesystems)
+
+| Kind | How | Status |
+|---|---|---|
+| tmpfs (incl. `/tmp`, an overlay's upper) | every node (inode numbers kept, hard links, xattrs, times, modes, owners), file pages | done |
+| overlay (tmpfs upper over a read-only host directory) | upper in full, lower by reference | done |
+| bind (host directory, `Passthrough`) | by path + identity (device, inode) checked on restore, `force` to override | done; protected paths / unchanging files refused |
+| proc, sysfs, devtmpfs, cgroup2 | made afresh (sized to the new CPU count) | done (devtmpfs with `/dev/shm` contents or extra devices: refused) |
+| squashfs/ext images (`FsToolMount`) | by path + size + mtime, or content digest | todo |
+| OCI image layers | by image digest; verified (re-pulled) on restore | todo |
+| apkg (`/pkg/main`) | by package name/version list + index signature | todo |
+| urlfs | by URL + validators (ETag/Last-Modified/size) | todo |
+| persistent overlay upper (host directory) | by reference, like bind | todo |
+| mount namespaces, guest mounts, bind mounts, mount flags, propagation, pivot_root | the mount table per namespace | refused (area: namespaces) |
+| the host side changed under a bind | policy: refuse by default; `force` restores on whatever is there now | done (identity only; content check todo) |
+
+### IPC and events (area: ipc)
+
+| State | How | Status |
+|---|---|---|
+| pipes (buffer, capacity, nonblock, reader/writer counts) | `PipeImage` | done |
+| named FIFOs | pipe + the FIFO node | refused (todo) |
+| `AF_UNIX` sockets (stream/dgram/seqpacket, queued data, SCM_RIGHTS in flight, credentials, abstract names) | socket table | refused (todo) |
+| eventfd, timerfd (time left), signalfd, pidfd, epoll (interest lists, ready lists) | their tables | refused (todo) |
+| ptys / `/dev/tty` (termios, buffers, sessions) | pty table | refused (todo) |
+| POSIX message queues, SysV msg/sem/shm | their tables | refused (todo) |
+
+### Network (area: network)
+
+| State | How | Status |
+|---|---|---|
+| in-VM sockets (loopback TCP/UDP, listening, connected pairs inside the machine) | socket state incl. TCP sequence numbers and buffers | refused (todo) |
+| host-backed TCP connections (egress) | can't move with the machine: restored as **reset** (`ECONNRESET` on next use) | todo |
+| listening sockets bound on the host (port forwards) | re-bound on restore; failing that, the restore reports it | todo |
+| UDP sockets to the host | re-created unconnected; datagrams in flight lost (UDP semantics allow it) | todo |
+| DNS/egress allowlists | the embedder's, re-supplied at restore | n/a |
+
+### Devices (area: devices)
+
+| State | Status |
+|---|---|
+| NVIDIA passthrough, GPU (virgl), display service | refused while attached (host state can't move) |
+| `/dev/null`, `/dev/zero`, `/dev/urandom`, … | done (made afresh) |
+| interactive terminal (browser), buffered input | refused (todo: buffer + the terminal's size) |
+
+### Machine (area: core)
+
+| State | Status |
+|---|---|
+| next pid, pid wrap | done |
+| CPU count, RAM size | recorded; changed at restore (§ 7) |
+| limits (memory, disk, tasks, time ceilings), syscall policy, notice sink | the embedder's, re-supplied at restore |
+| CPU/wall time used against limits | todo (carry as consumed) |
+
+## 7. Changing CPUs and memory
+
+**At restore** (done for CPUs; memory follows the pool size):
+
+* `RestoreOptions::ncpus` picks the scheduler (serial or SMP) and the worker
+  count; `/proc` and `/sys` are made for the new count, so
+  `/proc/cpuinfo`, `sysconf(_SC_NPROCESSORS_ONLN)` and
+  `sched_getaffinity` agree. A task's affinity mask that names CPUs beyond the
+  new count must be narrowed (todo: as Linux does on CPU hot-unplug, a mask
+  left empty becomes all CPUs).
+* `RestoreOptions::mem_bytes` sizes the RAM pool; the snapshot's resident
+  pages must fit (todo: refuse clearly when they don't, rather than at the
+  first page that fails).
+
+**Live** (later): CPU hotplug as Linux shows it — `/sys/devices/system/cpu/online`
+and `cpuinfo` change, `sched_getaffinity` widens/narrows, the SMP scheduler
+grows or shrinks its worker pool between slices (a quiesce point, § 2.1, is
+exactly where to do it). Memory: raise or lower the pool's limit and the root
+memory cgroup's `memory.max` (shrinking below what's resident behaves as
+`memory.max` does: reclaim, then OOM).
+
+## 8. Failure reports (apkg-build)
+
+`Sandbox::snapshot_on_exit(path)` (CLI `--snapshot-on-exit`) snapshots the
+machine as PID 1 exits, before teardown: every process still alive, their
+memory, cwd, command lines and open files, and the in-memory filesystems (the
+build tree on an overlay's upper, `/tmp`). Then, offline:
+
+```text
+nixvm snapshot info build.nxs            # tasks: pid, parent, state, cmdline, exe, cwd, fds; mounts
+nixvm snapshot extract build.nxs /tmp/build/config.log -
+nixvm restore build.nxs                  # PID 1 exits again; with a debugger later: inspect live
+```
+
+To do for this use case: snapshot on PID 1's death by a signal too (not only
+`exit`), on a time-limit kill, and "snapshot when any process fails with
+status ≠ 0" (a hook on `wait`); `snapshot ls` of a filesystem tree; a core
+dump (`ELF core`) of a chosen task from a snapshot for gdb.
+
+## 9. The plan: areas and ownership
+
+Round 1 owns the shared pieces; each later area adds coverage for its kind
+of state in files it owns, and only appends to the shared ones (new record
+fields with new keys, new chunk kinds, new arms in the refusal checks).
+Shared files: `src/snapshot/{mod,container,rec}.rs` (format: avoid changes;
+coordinate), `src/snapshot/image.rs` (append fields only), and
+`src/kernel/snapshot.rs` (each area adds its own `fn` for capture and
+restore, in a new `src/kernel/snapshot/<area>.rs` submodule when it grows
+past a screen).
+
+| Area | Covers | Files |
+|---|---|---|
+| **core** | caps, prctl, timers (POSIX, CPU-time, itimers), CPU-time limits carried, affinity narrowing, refusal → support for remaining task fields | `src/kernel/snapshot.rs` (task image), `src/kernel/{ptimer,cputimer,caps,prctl}.rs` |
+| **memory** | shared anon, file mappings (private/shared, by reference + dirty pages), memfd/shm/SysV shm, mlock, madvise policies, page dedupe, mem_bytes checks | `src/vcpu/mem.rs`, `src/vcpu/filemap.rs`, `src/kernel/pagecache.rs`, `src/kernel/mem_syscalls.rs` |
+| **files** | fd status flags, fcntl attributes, orphans, locks/seals, inotify | `src/kernel/{fd,fcntl,orphan}.rs` |
+| **filesystems** | squashfs/ext images, OCI layers by digest, apkg, urlfs, persistent overlays, host-change policy (content checks) | `src/fs/*.rs`, `src/image*`, `src/oci/` |
+| **ipc** | FIFOs, AF_UNIX, eventfd/timerfd/signalfd/pidfd/epoll, ptys, mqueues, SysV IPC | `src/kernel/{poll,pty,mqueue,ipc}.rs`, unix parts of `src/kernel/net.rs` |
+| **network** | in-VM sockets, host connections reset, listeners re-bound | `src/kernel/net.rs`, `src/kernel/net/`, `src/kernel/egress*` |
+| **namespaces** | pid/user/mount/uts/ipc/net/time/cgroup namespaces, mount tables, cgroups | `src/kernel/{ns,pidns,userns,cgroup}.rs`, `src/fs/{mount,cgroupfs}.rs` |
+| **clocks** | monotonic offset everywhere, vDSO image carried in the snapshot | `src/kernel/time.rs`, `src/clock.rs`, `src/vcpu/{vdso,ctrl}.rs` |
+| **arm** | aarch64 `CpuImage` (HVF, interpreter, rsemu), AArch32 tasks, aarch64 CPU models | `src/vcpu/{hvf,interp,rsemu}/`, `src/vcpu/features.rs` |
+| **x86-compat** | i386 tasks, LDT, vDSO32 | `src/vcpu/{kvm,interp_x86}`, `src/vcpu/vdso32*` |
+| **debug** | ptrace, debug registers | `src/kernel/{ptrace,hwbp}.rs` |
+| **security** | seccomp | `src/kernel/seccomp.rs` |
+| **api** | control socket, `snapshot take`, `restore -` from stdin, Sandbox-level restore, snapshot-on-signal-death/limit, live CPU/memory changes, pre-copy migration | `src/bin/nixvm.rs`, `src/sandbox.rs`, `src/kernel/snapshot.rs` (request side) |
+| **io** | host-blocking reads made re-trapping so a request never waits on the host | `src/kernel/mod.rs` (stdin), `src/kernel/egress*` |
+| **format** | zstd codec, a signed/digested trailer, new fixtures as the format grows | `src/snapshot/` |
+
+Every area: add its state to `image.rs` (new keys), capture it with the
+machine stopped, restore it in `load_machine`, remove its refusal, and extend
+`tests/snapshot.rs` with a guest that holds the state across a snapshot,
+restored on every backend.
+
+## 10. Decisions to confirm
+
+* **Strictness of the CPU check**: today any feature bit the guest *could*
+  see and the target lacks refuses the restore (forceable). An alternative is
+  a curated list of bits that matter; stricter is safer.
+* **Monotonic clock across hosts**: refuse (today) until the offset is
+  implemented everywhere, or restore with a jump.
+* **Host directory changed under a bind**: refuse by default (today, by
+  device/inode identity); content checks (a manifest of sizes/mtimes, or
+  hashes) cost time on big trees.
+* **Host TCP connections on restore**: reset (proposed) vs. failing the
+  restore when any is open.
+* **Control interface**: Unix socket (proposed) and/or a signal.

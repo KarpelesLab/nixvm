@@ -197,7 +197,7 @@ impl Vm {
         // restores anywhere — the guest only ever picks code paths from what
         // it's told is there.
         if crate::env::var("NIXVM_CPU").as_deref() == Some("baseline") {
-            mask_cpuid(&mut cpuid, &crate::vcpu::features::X86Cpuid::INTERP);
+            mask_cpuid(&mut cpuid, &crate::vcpu::features::X86Cpuid::BASELINE);
         }
 
         Ok(Self {

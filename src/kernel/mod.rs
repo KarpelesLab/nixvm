@@ -3238,7 +3238,9 @@ impl Kernel {
         if self.nvidia_idle(ns) {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_nanos(ns));
+        // A snapshot request cuts the sleep short: the machine is idle, the
+        // moment to take it.
+        self.snap.idle_wait(std::time::Duration::from_nanos(ns));
     }
 
     /// If any live task holds a timed-wait deadline, sleep the host thread until

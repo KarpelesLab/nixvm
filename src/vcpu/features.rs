@@ -63,6 +63,16 @@ pub struct X86Cpuid {
 }
 
 impl X86Cpuid {
+    /// What every nixvm x86-64 backend runs: nixvm's interpreter's words
+    /// without `RDRAND` and `RDTSCP`, which rsemu's x86 core lacks. The CPU
+    /// model `NIXVM_CPU=baseline` gives a KVM guest, so that a snapshot of
+    /// it restores on any backend (docs/snapshot.md).
+    pub const BASELINE: Self = Self {
+        leaf1_ecx: Self::INTERP.leaf1_ecx & !(1 << 30),
+        ext1_edx: Self::INTERP.ext1_edx & !(1 << 27),
+        ..Self::INTERP
+    };
+
     /// nixvm's own x86-64 interpreter (`interp_x86`'s `CPUID`): x86-64-v3
     /// (AVX2, FMA, F16C, BMI1/2, `LZCNT`, `MOVBE`) plus `RDRAND` and
     /// `RDTSCP`; no AES-NI, `PCLMULQDQ`, SHA, ADX or AVX-512. The default
