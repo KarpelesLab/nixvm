@@ -700,6 +700,7 @@ force to use it as it is); the URL https://example.com/in.mp4 changed: its ETag 
 | State | Status |
 |---|---|
 | NVIDIA passthrough, GPU (virgl), display service | refused while attached (host state can't move) |
+| KMS display, evdev input devices, virtual consoles (`SandboxBuilder::kms`), their descriptors and dma-bufs | refused while attached (todo: modes, framebuffers, planes, queued events) |
 | `/dev/null`, `/dev/zero`, `/dev/urandom`, … | done (made afresh) |
 | interactive terminal (browser), buffered input | refused (todo: buffer + the terminal's size) |
 

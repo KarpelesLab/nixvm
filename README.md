@@ -87,7 +87,7 @@ See [ROADMAP.md](ROADMAP.md) for the phased plan and what's next.
 | **Networking** | in-VM AF_UNIX + AF_INET/AF_INET6 loopback (TCP stream + UDP datagram), plus **host-passthrough egress** (opt-in `NIXVM_NET=host`, native only): guest TCP/UDP to routable addresses is bridged to real host sockets, so **`apk update && apk add` work over the real internet on x86-64**. DNS via a host UDP socket + injected `/etc/resolv.conf`. `--allow-host NAME` narrows it to host names (DNS, TLS SNI, HTTP `Host`; see below). A browser (WebSocket/pktkit) transport and a `smoltcp` NAT stack are the follow-ups. |
 | **I/O multiplexing** | `poll`/`ppoll`/`select`/`pselect6`, `epoll_create1`/`ctl`/`wait`/`pwait2`, `eventfd2`, `timerfd_*` |
 | **Docker/OCI images** | pull from any registry (Docker Hub, GHCR, Quay, GCR, a mirror; anonymous or with credentials) or load a `docker save` / OCI layout archive, flatten the layers (whiteouts, opaque dirs) and run the entrypoint as `docker run` would — no daemon. CLI, library and wasm ([details](#run-docker-images)) |
-| **GUI apps** | a built-in Wayland compositor (`--display WxH`): foot, GTK 3, weston clients and Chromium run with no compositor in the guest, and X11 apps through the root's Xwayland (`--x11`) ([details](#gui-apps-the-built-in-wayland-display)) |
+| **GUI apps** | a built-in Wayland compositor (`--display WxH`): foot, GTK 3, weston clients and Chromium run with no compositor in the guest, and X11 apps through the root's Xwayland (`--x11`) ([details](#gui-apps-the-built-in-wayland-display)); or KMS and evdev devices (`--kms WxH`) for the guest's own weston or Xorg ([details](#gui-the-guests-own-display-server-kms-and-evdev)) |
 | **Browser demo (wasm)** | working — [**live demo**](https://karpeleslab.github.io/nixvm/): `wasm32-unknown-unknown` + interpreter, built and deployed to GitHub Pages by CI on every push to `main` ([details](#try-it-in-your-browser)) |
 
 The syscall dispatch table in `src/kernel/mod.rs` is broad: process/thread
@@ -763,6 +763,38 @@ tunnel (`ssh -L 5900:127.0.0.1:5900 host`). As a library,
 `Sandbox::console()` gives the VM's [`console::Console`](src/console.rs)
 (screen, controls, clipboard, sound) and `nixvm::vnc::serve` serves any
 console.
+
+## GUI: the guest's own display server (KMS and evdev)
+
+`--kms WxH` (`SandboxBuilder::kms`) gives the guest emulated devices for an
+X server or Wayland compositor of its own instead: a KMS display,
+`/dev/dri/card0` (one CRTC, a `Virtual-1` connector preferring `WxH` and
+offering the standard modes, primary and cursor planes; legacy and atomic
+modesetting, dumb buffers, PRIME, flip and vblank events at a virtual 60 Hz),
+a keyboard `/dev/input/event0` and an absolute pointer `/dev/input/event1`
+(evdev, as libinput and libevdev read them), the sysfs entries and udev
+database libudev looks for, and `/dev/tty0`..`tty7` for an X server to take
+a VT. Its frames go to the same frontends as the built-in display's
+(`--vnc`, `Sandbox::console()`; `--kms-png PATH` saves them), and a viewer
+that resizes changes the connector's preferred mode with a hotplug event,
+so compositors that follow hotplug pick the new size.
+
+There is no logind or seatd in the guest, so tell the compositor to open
+the devices itself: `LIBSEAT_BACKEND=noop` for weston and wlroots (sway,
+cage); Xorg as root needs nothing. With software rendering:
+
+```sh
+NIXVM_NET=host nixvm run --image alpine:3.22 --kms 1024x768 --vnc -- sh -c '
+  apk add weston weston-backend-drm weston-shell-desktop weston-terminal font-dejavu xkeyboard-config
+  LIBSEAT_BACKEND=noop weston --backend=drm --renderer=pixman'
+NIXVM_NET=host nixvm run --image alpine:3.22 --kms 1024x768 --vnc -- sh -c '
+  apk add xorg-server xf86-input-libinput xterm font-misc-misc xkeyboard-config xkbcomp
+  Xorg :0 vt1 -sharevts -novtswitch & sleep 3; DISPLAY=:0 xterm'
+```
+
+Both run in `tests/kms.rs` (`NIXVM_OCI_TESTS=1`), with a raw-ioctl client
+(`tests/guest/kms_dumb.c`) that needs no network. A machine with these
+devices can't be snapshotted yet.
 
 ## Embedding: run one command
 

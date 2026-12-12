@@ -310,3 +310,64 @@ fn weston_runs_on_the_kms_display_with_libinput() {
     assert!(text.contains("TYPED\nON-CARD0"), "{text}");
     assert!(code == 0 || code == 143, "{code}: {text}");
 }
+
+/// Xorg with its modesetting driver and the libinput input driver (found
+/// through udev) on the KMS display, from Alpine's packages: an xterm
+/// shows, and a command typed into it (the pointer over it for focus) runs.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn xorg_modesetting_and_xterm_run_on_the_kms_display() {
+    use nixvm::console::Controls;
+    nixvm::env::Env::from_process().install();
+    let Some(image) = alpine() else { return };
+    let script = "apk add --no-progress -q xorg-server xf86-input-libinput xterm font-misc-misc \
+                  font-cursor-misc xkeyboard-config xkbcomp >/tmp/apk.log 2>&1 \
+                  || { cat /tmp/apk.log; exit 1; }
+        Xorg :0 vt1 -noreset -nolisten tcp -sharevts -novtswitch -logfile /out/Xorg.log \
+            >/out/xorg.out 2>&1 &
+        sleep 5
+        DISPLAY=:0 xterm -geometry 80x24+100+100 -e sh -c 'echo ready; read l; eval \"$l\"; sleep 9' \
+            >/out/xterm.out 2>&1 &
+        i=0
+        while [ ! -e /tmp/typed ]; do
+            sleep 1; i=$((i+1))
+            [ $i -lt 300 ] || { tail -40 /out/Xorg.log; exit 1; }
+        done
+        echo TYPED
+        grep -q 'modeset(0)' /out/Xorg.log && echo MODESETTING
+        grep -q 'libinput.*nixvm keyboard' /out/Xorg.log && echo LIBINPUT
+        kill %1 %2";
+    let out = nixvm::sandbox::Capture::new();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("xorg_out");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sandbox = Sandbox::builder()
+        .image(image)
+        .bind(&dir, "/out")
+        .network(nixvm::Network::Host)
+        .kms(1024, 768)
+        .stdout(out.writer())
+        .stderr(out.writer())
+        .command(["/bin/sh", "-c", script])
+        .build();
+    let devs = sandbox.kms().expect("console devices");
+    let run = std::thread::spawn(move || sandbox.run());
+    // The xterm: white at +100+100 on the black root window.
+    wait_for(&devs, &run, "the xterm", 600, |f| {
+        f.1 == 1024 && pixel(f, 300, 300) == [0xff; 3] && dark(pixel(f, 800, 600))
+    });
+    devs.input.input(Input::PointerMove { x: 300.0, y: 300.0 });
+    std::thread::sleep(Duration::from_secs(2));
+    type_text(&devs, "touch /tmp/typed");
+    std::thread::sleep(Duration::from_millis(500));
+    save_png(&devs, "xorg_xterm.png");
+    type_text(&devs, "\n");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !run.is_finished() {
+        assert!(Instant::now() < deadline, "the typed command never ran");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let code = run.join().expect("the VM thread").expect("the VM ran");
+    let text = String::from_utf8_lossy(&out.contents()).into_owned();
+    assert!(text.contains("TYPED\nMODESETTING\nLIBINPUT"), "{text}");
+    assert!(code == 0 || code == 143, "{code}: {text}");
+}

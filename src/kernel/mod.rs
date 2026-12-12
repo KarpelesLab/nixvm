@@ -11599,10 +11599,16 @@ impl Kernel {
         // Linux process without a controlling terminal.
         if abs == "/dev/tty" {
             const O_CLOEXEC: u64 = 0o2000000;
-            let pty = (0..3).find_map(|n| match cx.cur.fds.get(n) {
-                Some(Fd::PtySlave(p)) => Some(*p),
+            // (A terminal emulator's child takes its pty after `setsid`,
+            // before moving it onto its stdio: any slave it has open counts,
+            // stdio's first.)
+            let slave = |f: &Fd| match f {
+                Fd::PtySlave(p) => Some(*p),
                 _ => None,
-            });
+            };
+            let pty = (0..3)
+                .find_map(|n| cx.cur.fds.get(n).and_then(slave))
+                .or_else(|| cx.cur.fds.iter().find_map(|(_, f)| slave(f)));
             let fd = if let Some(p) = pty {
                 self.ptys.lock().unwrap().open_slave(p, pgid_of(&cx.cur));
                 cx.cur.fds.alloc(Fd::PtySlave(p))
