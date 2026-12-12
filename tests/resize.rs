@@ -56,7 +56,7 @@ fn built() -> Option<PathBuf> {
 fn wait_for(path: &Path, guest: &std::thread::JoinHandle<String>) -> bool {
     let start = Instant::now();
     while !path.exists() {
-        if guest.is_finished() || start.elapsed() > Duration::from_secs(900) {
+        if guest.is_finished() || start.elapsed() > Duration::from_mins(15) {
             return false;
         }
         std::thread::sleep(Duration::from_millis(2));

@@ -991,7 +991,10 @@ mod tests {
     fn sysinfo_writes_totalram() {
         let (_k, mut mem) = setup();
         let buf = 0x1_0000;
-        assert_eq!(sys_sysinfo(buf, Default::default(), &mut mem), 0);
+        assert_eq!(
+            sys_sysinfo(buf, crate::resources::MemoryUsage::default(), &mut mem),
+            0
+        );
         assert_eq!(mem.read_u64(buf + 32).unwrap(), 2 * 1024 * 1024 * 1024);
         assert_eq!(mem.read_u32(buf + 104).unwrap(), 1);
     }
