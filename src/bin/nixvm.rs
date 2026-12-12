@@ -1012,7 +1012,7 @@ fn cmd_snapshot(args: &[String]) -> ExitCode {
         ExitCode::FAILURE
     };
     match args.first().map(String::as_str) {
-        Some("take") => return cmd_snapshot_take(&args[1..]),
+        Some("take") => cmd_snapshot_take(&args[1..]),
         Some("info") => {
             let mut json = false;
             let mut path = None;

@@ -37,12 +37,14 @@ pub(super) enum HostRead {
     Eof,
     /// The host read failed.
     Error,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     /// Not yet: the guest's call blocks, and is woken when there's an
     /// answer.
     Pending,
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // independent one-shot flags
 struct State {
     /// The host source, while the helper isn't reading it.
     source: Option<Box<dyn Read + Send>>,
@@ -55,6 +57,7 @@ struct State {
     /// The helper's last read failed (once).
     error: bool,
     /// The helper thread runs.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     helper: bool,
     /// The owner is gone: the helper ends.
     closed: bool,

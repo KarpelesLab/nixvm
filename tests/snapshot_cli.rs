@@ -104,7 +104,7 @@ impl Lines {
             let left = end.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left) {
                 Ok(l) => self.seen.push(l),
-                Err(_) => panic!("no line {want:?}; saw {:?}", self.seen),
+                Err(e) => panic!("no line {want:?} ({e}); saw {:?}", self.seen),
             }
         }
     }

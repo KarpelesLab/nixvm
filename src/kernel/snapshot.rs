@@ -228,6 +228,7 @@ pub(super) struct SnapCtl {
     stopped: std::sync::atomic::AtomicBool,
     /// Host input arrived since the scheduler last slept
     /// ([`SnapCtl::poke`]).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     poked: std::sync::atomic::AtomicBool,
     state: Mutex<CtlState>,
     cv: Condvar,
@@ -279,6 +280,7 @@ impl SnapCtl {
 
     /// Wake a scheduler sleeping with the machine idle
     /// ([`SnapCtl::idle_wait`]) to look again: host input arrived.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn poke(&self) {
         let _st = self.state.lock().unwrap();
         self.poked.store(true, std::sync::atomic::Ordering::Release);

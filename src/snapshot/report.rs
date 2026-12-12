@@ -6,6 +6,7 @@
 //! contents.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::Read;
 
 use super::{SnapshotError, container, decode_compat, image, kind, rec};
@@ -351,9 +352,10 @@ impl Report {
     pub fn to_json(&self) -> String {
         let m = &self.manifest;
         let mut j = String::from("{\n");
-        j += &format!(
+        let _ = writeln!(
+            j,
             "  \"snapshot\": {{\"writer\": {}, \"container_version\": {}, \"created_ns\": {}, \
-             \"reason\": {}, \"exit_code\": {}, \"page_bytes\": {}, \"file_bytes\": {}}},\n",
+             \"reason\": {}, \"exit_code\": {}, \"page_bytes\": {}, \"file_bytes\": {}}},",
             js(&m.writer),
             self.container_version,
             m.created_ns,
@@ -362,9 +364,10 @@ impl Report {
             self.page_bytes,
             self.file_bytes,
         );
-        j += &format!(
+        let _ = writeln!(
+            j,
             "  \"machine\": {{\"arch\": {}, \"backend\": {}, \"cpus\": {}, \"max_cpus\": {}, \
-             \"memory\": {}, \"max_memory\": {}, \"resident_bytes\": {}}},\n",
+             \"memory\": {}, \"max_memory\": {}, \"resident_bytes\": {}}},",
             js(&m.arch),
             js(&m.backend),
             m.ncpus,
@@ -378,7 +381,7 @@ impl Report {
             .iter()
             .map(|(p, t)| format!("{{\"point\": {}, \"type\": {}}}", js(p), js(t)))
             .collect();
-        j += &format!("  \"mounts\": [{}],\n", mounts.join(", "));
+        let _ = writeln!(j, "  \"mounts\": [{}],", mounts.join(", "));
         j += "  \"processes\": [";
         for (i, p) in self.processes.iter().enumerate() {
             if i > 0 {
@@ -402,7 +405,8 @@ impl Report {
                     e.signal.map_or("null".into(), |s| s.to_string())
                 )
             });
-            j += &format!(
+            let _ = write!(
+                j,
                 "\n    {{\"pid\": {}, \"ppid\": {}, \"comm\": {}, \"cmdline\": [{}], \"exe\": {}, \
                  \"cwd\": {}, \"state\": {}, \"syscall\": {}, \"exit\": {}, \"threads\": [{}], \
                  \"fds\": [{}], \"mapped_bytes\": {}, \"resident_bytes\": {}}}",
@@ -437,7 +441,9 @@ fn js(s: &str) -> String {
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
             '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(o, "\\u{:04x}", c as u32);
+            }
             c => o.push(c),
         }
     }

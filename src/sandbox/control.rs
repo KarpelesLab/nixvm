@@ -49,6 +49,7 @@ impl Controller {
     }
 
     /// Wait up to `timeout` for the machine to be running; whether it is.
+    #[must_use]
     pub fn wait_running(&self, timeout: std::time::Duration) -> bool {
         let end = std::time::Instant::now() + timeout;
         loop {
