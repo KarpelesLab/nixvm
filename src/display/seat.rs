@@ -587,6 +587,7 @@ impl Compositor {
                 // The source's client writes the data straight into the
                 // receiver's pipe.
                 match src.filter(|&s| self.selection == Some(s)) {
+                    Some(super::clipboard::OWN_SOURCE) => self.paste_own(kernel, fd),
                     Some(s) if self.object(s.0, s.1).is_some() => {
                         if let Some(c) = self.clients.get_mut(&s.0) {
                             c.send_fd(Ev::new(s.1, 1).string(&mime), fd);
@@ -615,6 +616,12 @@ impl Compositor {
                 Data::Mimes(m) => Some(m.clone()),
                 _ => None,
             },
+            None if self.selection == Some(super::clipboard::OWN_SOURCE) => Some(
+                super::clipboard::OWN_MIMES
+                    .iter()
+                    .map(|m| (*m).to_string())
+                    .collect(),
+            ),
             None => None,
         };
         let sel = self.selection;

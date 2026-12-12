@@ -269,3 +269,89 @@ impl Kernel {
         self.io_events.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
+
+/// The most one [`Kernel::served_pipe_read`] moves.
+const SERVED_PIPE_CHUNK: usize = 1 << 16;
+
+impl Kernel {
+    /// A new pipe for nixvm to trade data with a guest client through: its
+    /// read end and its write end, one reference each. nixvm keeps one end
+    /// ([`Self::served_pipe_read`]/[`Self::served_pipe_write`]) and sends
+    /// the other to the client, the way a Wayland compositor hands a
+    /// clipboard owner the pipe to write its data into.
+    pub fn served_pipe(&self) -> (ServedFd, ServedFd) {
+        let mut pipes = self.pipes.lock().unwrap();
+        let idx = pipes.len();
+        let mut pipe = crate::kernel::Pipe::new(crate::kernel::PIPE_DEFAULT_CAPACITY, false, None);
+        pipe.readers = 1;
+        pipe.writers = 1;
+        pipes.push(pipe);
+        (
+            ServedFd(Fd::PipeRead(idx, None)),
+            ServedFd(Fd::PipeWrite(idx, None)),
+        )
+    }
+
+    /// Move what the pipe `fd` (a read end) holds onto `out`, at most
+    /// `max` bytes past what `out` already has. `Some(true)` once the pipe
+    /// is empty and every write end is closed (end of file), `Some(false)`
+    /// while more may come, `None` if `fd` is no pipe's read end.
+    pub fn served_pipe_read(&self, fd: &ServedFd, out: &mut Vec<u8>, max: usize) -> Option<bool> {
+        let Fd::PipeRead(i, _) = &fd.0 else {
+            return None;
+        };
+        let mut pipes = self.pipes.lock().unwrap();
+        let p = pipes.get_mut(*i)?;
+        let n = p
+            .buf
+            .len()
+            .min(max.saturating_sub(out.len()))
+            .min(SERVED_PIPE_CHUNK);
+        if n > 0 {
+            out.extend(p.buf.drain(..n));
+        }
+        let eof = p.buf.is_empty() && p.writers == 0;
+        drop(pipes);
+        if n > 0 {
+            // A writer waiting for room may go on.
+            self.served_wake();
+        }
+        Some(eof)
+    }
+
+    /// Write as much of `data` into the pipe `fd` (a write end) as it has
+    /// room for, without waiting: how many bytes went in, `None` if no one
+    /// reads the pipe any more or `fd` is no pipe's write end.
+    pub fn served_pipe_write(&self, fd: &ServedFd, data: &[u8]) -> Option<usize> {
+        let i = fd.0.pipe_out()?;
+        let mut pipes = self.pipes.lock().unwrap();
+        let p = pipes.get_mut(i)?;
+        if p.readers == 0 {
+            return None;
+        }
+        let n = p.capacity.saturating_sub(p.buf.len()).min(data.len());
+        if n > 0 {
+            p.push(data[..n].iter().copied());
+        }
+        drop(pipes);
+        if n > 0 {
+            self.served_wake();
+        }
+        Some(n)
+    }
+
+    /// Release `fd` as [`Self::served_drop_fd`] does, and wake the guest's
+    /// waiters on it: a reader of a pipe whose write end this was sees its
+    /// end of file.
+    pub fn served_close_fd(&self, fd: ServedFd) {
+        self.served_drop_fd(fd);
+        self.served_wake();
+    }
+
+    /// Have the guest's waiting tasks look again: something they may wait
+    /// on changed from the host's side.
+    fn served_wake(&self) {
+        self.io_events
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}

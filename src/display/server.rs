@@ -375,6 +375,9 @@ pub struct Compositor {
     pub presented: u64,
     /// The clipboard: the data source (client, object) that holds it.
     pub selection: Option<SurfRef>,
+    /// The clipboard's traffic with the world outside (see
+    /// [`super::clipboard`]).
+    pub clip: super::clipboard::ClipState,
     /// The VM's GPU, once a client has needed it (see [`Self::gpu`]).
     pub gpu: Option<Arc<dyn super::dmabuf::GpuFrames>>,
     /// Where the dmabuf format table goes in the guest, and whether it's
@@ -431,6 +434,7 @@ impl Compositor {
             last_fire_ms: 0,
             presented: 0,
             selection: None,
+            clip: super::clipboard::ClipState::default(),
             gpu: None,
             format_table_path: String::new(),
             format_table_written: false,

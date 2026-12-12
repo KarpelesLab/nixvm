@@ -85,6 +85,12 @@ struct State {
     last_frame_ms: u64,
     /// How many clients are connected.
     clients: usize,
+    /// The guest's clipboard text as last read from its owner, and a count
+    /// bumped each time it changes (see [`crate::console::Clipboard`]).
+    clip_text: Option<String>,
+    clip_gen: u64,
+    /// Text from outside on its way to becoming the guest's selection.
+    clip_set: Option<String>,
 }
 
 /// The compositor as the kernel runs it: the [`Service`] behind a
@@ -137,6 +143,9 @@ impl Display {
             presented: 0,
             last_frame_ms: 0,
             clients: 0,
+            clip_text: None,
+            clip_gen: 0,
+            clip_set: None,
         };
         Self {
             inner: Arc::new(Mutex::new(st)),
@@ -251,6 +260,88 @@ impl Display {
     }
 }
 
+/// The display as a [`crate::console`] device: the picture, the input, the
+/// size a frontend asks for, and the clipboard between the guest's clients
+/// and the frontend's user.
+impl Display {
+    /// The display as a [`crate::console::Console`] for a frontend (a VNC
+    /// server) to serve: screen, controls and clipboard.
+    #[must_use]
+    pub fn console(&self) -> crate::console::Console {
+        let me = Arc::new(self.clone());
+        crate::console::Console {
+            screen: Some(me.clone()),
+            controls: Some(me.clone()),
+            clipboard: Some(me),
+            ..crate::console::Console::default()
+        }
+    }
+}
+
+impl crate::console::Screen for Display {
+    fn size(&self) -> (u32, u32) {
+        Display::size(self)
+    }
+
+    fn generation(&self) -> u64 {
+        Display::generation(self)
+    }
+
+    /// Each call is a presentation, as [`Display::frame`] is, but frontends
+    /// don't take frames from one another: each says which it last saw.
+    fn frame(&self, since: u64, show: &mut dyn FnMut(crate::console::Frame<'_>)) -> Option<u64> {
+        let mut st = self.inner.lock().unwrap();
+        st.presented += 1;
+        st.last_frame_ms = server::now_ms().max(1);
+        if st.generation == since {
+            return None;
+        }
+        st.read_frame();
+        let n = st.width as usize * st.height as usize * 4;
+        if st.pixels.len() < n {
+            return None;
+        }
+        show(crate::console::Frame {
+            data: &st.pixels[..n],
+            width: st.width,
+            height: st.height,
+            stride: st.width * 4,
+            format: crate::console::PixelFormat::Rgba8888,
+            damage: &[],
+        });
+        Some(st.generation)
+    }
+
+    fn request_size(&self, width: u32, height: u32) {
+        self.input(Input::Resize { width, height });
+    }
+}
+
+impl crate::console::Controls for Display {
+    fn input(&self, ev: Input) {
+        Display::input(self, ev);
+    }
+}
+
+impl crate::console::Clipboard for Display {
+    fn generation(&self) -> u64 {
+        self.inner.lock().unwrap().clip_gen
+    }
+
+    fn get(&self) -> Option<String> {
+        self.inner.lock().unwrap().clip_text.clone()
+    }
+
+    /// The text becomes the guest's selection, owned by nixvm, on the
+    /// compositor's next turn.
+    fn set(&self, text: &str) {
+        let mut st = self.inner.lock().unwrap();
+        st.clip_text = Some(text.to_string());
+        st.clip_gen += 1;
+        st.clip_set = Some(text.to_string());
+    }
+}
+
 impl State {
     /// Bring `pixels` up to the compositor's latest frame.
     fn read_frame(&mut self) {
@@ -269,12 +360,13 @@ impl State {
 impl Service for Server {
     fn service(&mut self, kernel: &Kernel) {
         let io = kernel.io_events();
-        let (input, presented, last_frame_ms) = {
+        let (input, presented, last_frame_ms, clip_set) = {
             let mut st = self.shared.lock().unwrap();
             (
                 std::mem::take(&mut st.input),
                 st.presented,
                 st.last_frame_ms,
+                st.clip_set.take(),
             )
         };
         if !self.gl_settled {
@@ -293,6 +385,8 @@ impl Service for Server {
             && !idle_due
             && !comp.scene_dirty
             && !comp.cursor_dirty
+            && clip_set.is_none()
+            && !comp.clip.busy()
         {
             return;
         }
@@ -306,6 +400,11 @@ impl Service for Server {
         }
         comp.presented = presented;
         comp.pump(kernel, self.listener);
+        // Before the input that came after it (a paste key, say).
+        if let Some(text) = clip_set {
+            comp.set_own_selection(&text);
+        }
+        comp.clipboard_turn(kernel);
         for ev in input {
             comp.input(ev);
         }
@@ -313,6 +412,10 @@ impl Service for Server {
         let mut st = self.shared.lock().unwrap();
         let st = &mut *st;
         st.clients = comp.clients.len();
+        if let Some(text) = comp.clip.got.take() {
+            st.clip_text = Some(text);
+            st.clip_gen += 1;
+        }
         if comp.scene_dirty || comp.cursor_dirty {
             st.width = comp.width;
             st.height = comp.height;
@@ -339,6 +442,7 @@ impl Server {
     }
 }
 
+mod clipboard;
 mod compose;
 mod dmabuf;
 #[cfg(feature = "gpu")]
