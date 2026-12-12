@@ -14,7 +14,7 @@
 //! * **tmpfs** — in-memory, for `/tmp` and overlay uppers.
 //! * **procfs / devfs** — synthesized `/proc`, `/sys`, `/dev`.
 //! * **apkg** — the AzusaOS package tree, `/pkg/main` (`apkg` feature).
-//! * **url** — files read from `http(s)://` URLs ([`urlfs`], `fetch` feature).
+//! * **url** — files read from `http(s)://` URLs (`urlfs`, `fetch` feature).
 //!
 //! The trait is *path + offset* rather than open-handle based, so read-only
 //! backends implement just three methods and everything else defaults to

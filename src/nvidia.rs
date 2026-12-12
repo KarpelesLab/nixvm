@@ -21,7 +21,7 @@
 //! `/sys/module/nvidia/version`, `/proc/driver/nvidia/version`), and the
 //! libraries from the AzusaOS packages of exactly that version
 //! ([`libs_package`], [`core_package`]; see
-//! [`crate::azusa::Azusa::nvidia`]).
+//! `Azusa::nvidia`, `apkg` feature).
 //!
 //! Linux on x86-64 with KVM only.
 #![cfg_attr(not(all(nixvm_linux, target_arch = "x86_64")), allow(dead_code))]

@@ -88,8 +88,8 @@ pub struct Step {
 }
 
 /// What a [`Vm`] boots with beyond its root and command
-/// ([`Vm::boot_root_with_options`], [`Vm::boot_azusa_with_options`],
-/// [`Vm::boot_image_with_options`]). Nothing by default.
+/// ([`Vm::boot_root_with_options`], `Vm::boot_azusa_with_options` (`apkg`),
+/// `Vm::boot_image_with_options` (`oci`)). Nothing by default.
 #[derive(Debug, Clone, Default)]
 pub struct BootOptions {
     /// The host's NVIDIA driver, with its userspace half.
