@@ -213,6 +213,25 @@ pub fn from_slice<T: Field>(b: &[u8]) -> Result<T, DecodeError> {
     Ok(v)
 }
 
+/// Whether every value of `keys` is different (a `const fn`, so a record
+/// with two fields on one key, or two chunk kinds on one number, fails to
+/// compile).
+#[must_use]
+pub const fn keys_distinct(keys: &[u64]) -> bool {
+    let mut i = 0;
+    while i < keys.len() {
+        let mut j = i + 1;
+        while j < keys.len() {
+            if keys[i] == keys[j] {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Declare a record: a struct whose fields each have a fixed integer key,
 /// with its [`Field`] encoding (a map, written in key order; unknown keys
 /// skipped and missing ones defaulted when read). Every field type must be
@@ -230,6 +249,27 @@ macro_rules! record {
         pub struct $name {
             $( $(#[$fm])* pub $field: $ty, )*
         }
+
+        impl $name {
+            /// Every key of this record with its field's name, in
+            /// declaration order (for tests that pin the keys in use).
+            #[allow(dead_code)]
+            pub(crate) const KEYS: &'static [(u64, &'static str)] =
+                &[$( ($key, stringify!($field)) ),*];
+        }
+
+        // Two fields sharing a key would silently drop one of them on read
+        // (the first match arm wins): refused at compile time.
+        const _: () = {
+            let keys: &[u64] = &[$( $key ),*];
+            if !$crate::snapshot::rec::keys_distinct(keys) {
+                panic!(concat!(
+                    "two fields of record `",
+                    stringify!($name),
+                    "` share a CBOR key"
+                ));
+            }
+        };
 
         impl $crate::snapshot::rec::Field for $name {
             fn put(&self, e: &mut $crate::snapshot::rec::Enc) {

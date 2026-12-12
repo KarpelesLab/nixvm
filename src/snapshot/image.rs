@@ -1715,3 +1715,82 @@ record! {
         26 => mtime: i64,
     }
 }
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::snapshot::container::kind;
+
+    /// Every key of the records chunks carry, as `Record key name` lines.
+    fn top_level_keys() -> String {
+        let mut out = String::new();
+        let records: &[(&str, &[(u64, &str)])] = &[
+            ("Manifest", Manifest::KEYS),
+            ("MachineImage", MachineImage::KEYS),
+            ("TaskStateImage", TaskStateImage::KEYS),
+            ("MemoryImage", MemoryImage::KEYS),
+            ("FilesImage", FilesImage::KEYS),
+            ("FsTree", FsTree::KEYS),
+            ("FileData", FileData::KEYS),
+            ("PageRun", PageRun::KEYS),
+            ("PageRefs", PageRefs::KEYS),
+            ("ObjPages", ObjPages::KEYS),
+            ("SysvShmPages", SysvShmPages::KEYS),
+            ("NsImage", NsImage::KEYS),
+            ("End", End::KEYS),
+        ];
+        for (name, keys) in records {
+            let mut keys = keys.to_vec();
+            keys.sort_unstable();
+            for (k, f) in keys {
+                out.push_str(&format!("{name} {k} {f}\n"));
+            }
+        }
+        for (n, name) in kind::ALL {
+            out.push_str(&format!("chunk {n} {name}\n"));
+        }
+        out
+    }
+
+    /// The keys in use, pinned: a new key (or chunk kind) is added to
+    /// `keys.txt` in the same change, so two changes taking the same key
+    /// conflict there instead of merging silently. (Two fields of one
+    /// record on one key, or two kinds on one number, don't compile.)
+    #[test]
+    fn every_top_level_key_in_use_is_pinned() {
+        let have = top_level_keys();
+        let want = include_str!("keys.txt");
+        if have != want {
+            panic!(
+                "snapshot keys changed: if this is a new key, put it in \
+                 src/snapshot/keys.txt (never change an existing one). Now:\n{have}"
+            );
+        }
+    }
+
+    /// Every chunk kind declared in `container::kind` is in its `ALL`
+    /// list, so the compile-time uniqueness check sees it.
+    #[test]
+    fn every_chunk_kind_is_listed() {
+        let src = include_str!("container.rs");
+        let body = &src[src.find("pub mod kind {").unwrap()..];
+        let body = &body[..body.find("pub const ALL").unwrap()];
+        let declared: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("pub const "))
+            .filter_map(|l| l.split(':').next())
+            .collect();
+        let listed: Vec<&str> = kind::ALL.iter().map(|(_, n)| *n).collect();
+        for d in &declared {
+            assert!(listed.contains(d), "chunk kind {d} isn't in kind::ALL");
+        }
+        assert_eq!(declared.len(), listed.len());
+    }
+
+    #[test]
+    fn duplicate_keys_are_caught() {
+        assert!(crate::snapshot::rec::keys_distinct(&[0, 1, 2, 50]));
+        assert!(!crate::snapshot::rec::keys_distinct(&[0, 50, 1, 50]));
+        assert!(crate::snapshot::rec::keys_distinct(&[]));
+    }
+}

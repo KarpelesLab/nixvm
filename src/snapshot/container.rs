@@ -88,6 +88,37 @@ pub mod kind {
     pub const NAMESPACES: u32 = 40;
     /// The end of the snapshot ([`crate::snapshot::image::End`]).
     pub const END: u32 = 0x7fff_ffff;
+
+    /// Every chunk kind with its name. A new kind goes here too: two kinds
+    /// on one number fail to compile.
+    pub const ALL: &[(u32, &str)] = &[
+        (MANIFEST, "MANIFEST"),
+        (MACHINE, "MACHINE"),
+        (PAGES, "PAGES"),
+        (FS_TREE, "FS_TREE"),
+        (FILE_DATA, "FILE_DATA"),
+        (TASK_STATE, "TASK_STATE"),
+        (MEMORY, "MEMORY"),
+        (OBJ_PAGES, "OBJ_PAGES"),
+        (PAGE_REFS, "PAGE_REFS"),
+        (FILES, "FILES"),
+        (SYSV_SHM_PAGES, "SYSV_SHM_PAGES"),
+        (NAMESPACES, "NAMESPACES"),
+        (END, "END"),
+    ];
+
+    const _: () = {
+        let mut nums = [0u64; ALL.len()];
+        let mut i = 0;
+        while i < ALL.len() {
+            nums[i] = ALL[i].0 as u64;
+            i += 1;
+        }
+        assert!(
+            crate::snapshot::rec::keys_distinct(&nums),
+            "two snapshot chunk kinds share a number"
+        );
+    };
 }
 
 /// How a chunk's payload is stored.
