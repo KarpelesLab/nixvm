@@ -4,9 +4,12 @@
  * 6 MiB), else E2BIG; an unreadable pointer is EFAULT; and the bytes arrive as
  * they were sent, UTF-8 or not. The program execs itself to see what arrived. */
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -60,6 +63,7 @@ static int child(int argc, char **argv) {
     if (!e || strcmp(e, RAW_ENV + 4)) return 5;
     return 0;
   }
+  if (!strcmp(argv[1], "pad")) return 0;
   if (!strcmp(argv[1], "many")) {
     if (argc != MANY + 2) return 1;
     for (int i = 0; i < MANY; i++) {
@@ -127,6 +131,41 @@ int main(int argc, char **argv) {
   CHECK(execve(self, argv1, argv4) == -1 && errno == EFAULT);
   errno = 0;
   CHECK(execve(self, (char **)8, envp1) == -1 && errno == EFAULT);
+
+  /* execveat from a directory descriptor: the name the program gets is
+   * /dev/fd/N/<path>, and it counts. With the stack rlimit at 512 KiB the
+   * limit is ARG_MAX (128 KiB) exactly; an argument that fills it to the
+   * byte with that name fits, one byte more doesn't. */
+  const char *slash = strrchr(self, '/');
+  char dir[64], name[64];
+  snprintf(dir, sizeof dir, "%.*s", (int)(slash - self), self);
+  snprintf(name, sizeof name, "%s", slash + 1);
+  if (!dir[0]) strcpy(dir, "/");
+  int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+  CHECK(dfd >= 0);
+  char shown[96];
+  int shown_len = snprintf(shown, sizeof shown, "/dev/fd/%d/%s", dfd, name);
+  /* Three pointers; "execargs", "pad" and the pad, each with its NUL; the name. */
+  size_t pad_len = 128 * 1024 - 3 * 8 - 9 - 4 - 1 - (shown_len + 1);
+  char *pad = filled(pad_len + 1, 'p');
+  for (int extra = 0; extra < 2; extra++) {
+    pad[pad_len + extra] = 0;
+    char *argv5[] = {"execargs", "pad", pad, NULL};
+    fflush(stdout);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+      struct rlimit r = {512 * 1024, 512 * 1024};
+      if (setrlimit(RLIMIT_STACK, &r)) _exit(98);
+      syscall(SYS_execveat, dfd, name, argv5, (char *[]){NULL}, 0);
+      _exit(100 + errno);
+    }
+    int st5;
+    CHECK(waitpid(pid, &st5, 0) == pid);
+    printf("execveat with a %zu-byte argument: %d\n", pad_len + extra, WEXITSTATUS(st5));
+    CHECK(WIFEXITED(st5) && WEXITSTATUS(st5) == (extra ? 100 + E2BIG : 0));
+    pad[pad_len + extra] = 'p';
+  }
 
   printf("PASS\n");
   return 0;
