@@ -87,7 +87,10 @@ fn wait_for(
             return f;
         }
         assert!(!run.is_finished(), "the guest exited before {what}");
-        assert!(Instant::now() < deadline, "no {what} after {secs}s");
+        if Instant::now() >= deadline {
+            save_png(devs, "timeout.png");
+            panic!("no {what} after {secs}s");
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -161,4 +164,129 @@ fn a_raw_kms_client_with_several_cpus() {
 fn a_raw_kms_client_on_the_interpreter() {
     nixvm::env::Env::from_process().install();
     dumb_client(|b| b.ncpus(1).prefer_interp(true));
+}
+
+#[cfg(all(feature = "oci", feature = "fetch"))]
+const ALPINE: &str = "docker.io/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f";
+
+/// Alpine by digest, from Docker Hub or its mirror; `None` (having said
+/// why) unless `NIXVM_OCI_TESTS=1`.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn alpine() -> Option<String> {
+    if std::env::var_os("NIXVM_OCI_TESTS").is_none_or(|v| v != "1") {
+        eprintln!("NIXVM_OCI_TESTS not set; skipping the Alpine display server test");
+        return None;
+    }
+    let name = [
+        ALPINE.to_string(),
+        ALPINE.replacen("docker.io", "mirror.gcr.io", 1),
+    ]
+    .into_iter()
+    .find(|n| match nixvm::oci::pull(n, nixvm::Arch::X86_64) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("{n}: {e}");
+            false
+        }
+    })
+    .expect("pull alpine");
+    Some(name)
+}
+
+/// Type `text` (lower case, digits, space, `/`, `.`, `-`, newline).
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn type_text(devs: &ConsoleDevices, text: &str) {
+    const ROWS: [(&str, u32); 4] = [
+        ("1234567890-", 2),
+        ("qwertyuiop", 16),
+        ("asdfghjkl", 30),
+        ("zxcvbnm", 44),
+    ];
+    for c in text.chars() {
+        let code = match c {
+            ' ' => 57,
+            '/' => 53,
+            '.' => 52,
+            '\n' => 28,
+            _ => ROWS
+                .iter()
+                .find_map(|(row, first)| row.find(c).map(|i| first + i as u32))
+                .unwrap_or_else(|| panic!("can't type {c:?}")),
+        };
+        press(devs, code);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn dark(p: [u8; 3]) -> bool {
+    p.iter().all(|&c| c < 0x40)
+}
+
+/// weston on the KMS display, from Alpine's packages: its desktop shows, a
+/// click on the panel's launcher opens a terminal (the pointer, through
+/// libinput), and a command typed there runs (the keyboard).
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn weston_runs_on_the_kms_display_with_libinput() {
+    use nixvm::console::Controls;
+    nixvm::env::Env::from_process().install();
+    let Some(image) = alpine() else { return };
+    let script = "apk add --no-progress -q weston weston-backend-drm weston-shell-desktop \
+                  weston-terminal font-dejavu xkeyboard-config >/tmp/apk.log 2>&1 \
+                  || { cat /tmp/apk.log; exit 1; }
+        export LIBSEAT_BACKEND=noop
+        weston --backend=drm --renderer=pixman --log=/out/weston.log &
+        i=0
+        while [ ! -e /tmp/typed ]; do
+            sleep 1; i=$((i+1))
+            [ $i -lt 300 ] || { tail -40 /out/weston.log; exit 1; }
+        done
+        echo TYPED
+        grep -q 'using /dev/dri/card0' /out/weston.log && echo ON-CARD0
+        kill %1";
+    let out = nixvm::sandbox::Capture::new();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("weston_out");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sandbox = Sandbox::builder()
+        .image(image)
+        .bind(&dir, "/out")
+        .network(nixvm::Network::Host)
+        .kms(1024, 768)
+        .stdout(out.writer())
+        .stderr(out.writer())
+        .command(["/bin/sh", "-c", script])
+        .build();
+    let devs = sandbox.kms().expect("console devices");
+    let run = std::thread::spawn(move || sandbox.run());
+    // The desktop: the panel along the top, the background below it.
+    wait_for(&devs, &run, "weston's desktop", 600, |f| {
+        f.1 == 1024 && dark(pixel(f, 600, 15)) && !dark(pixel(f, 600, 400))
+    });
+    save_png(&devs, "weston_desktop.png");
+    // Click the terminal launcher at the panel's left end.
+    devs.input.input(Input::PointerMove { x: 21.0, y: 15.0 });
+    std::thread::sleep(Duration::from_millis(200));
+    for pressed in [true, false] {
+        devs.input.input(Input::PointerButton {
+            button: 0x110,
+            pressed,
+        });
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    wait_for(&devs, &run, "a terminal window", 120, |f| {
+        dark(pixel(f, 512, 384))
+    });
+    // Let the shell come up, then type.
+    std::thread::sleep(Duration::from_secs(3));
+    type_text(&devs, "touch /tmp/typed\n");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !run.is_finished() {
+        assert!(Instant::now() < deadline, "the typed command never ran");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    save_png(&devs, "weston_terminal.png");
+    let code = run.join().expect("the VM thread").expect("the VM ran");
+    let text = String::from_utf8_lossy(&out.contents()).into_owned();
+    assert!(text.contains("TYPED\nON-CARD0"), "{text}");
+    assert!(code == 0 || code == 143, "{code}: {text}");
 }

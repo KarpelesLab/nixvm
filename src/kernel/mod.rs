@@ -11051,7 +11051,7 @@ impl Kernel {
         // The KMS display's (`'d'`), the input devices' (`'E'`), a dma-buf's
         // (`'b'`); the generic ones (`FIONBIO`, …) below.
         if let Fd::Device(d) = &f
-            && matches!((req >> 8) & 0xff, 0x64 | 0x45 | 0x62)
+            && d.owns_ioctl(req)
         {
             return d.ioctl(cx, req, arg, mem);
         }

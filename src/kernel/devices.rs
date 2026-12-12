@@ -39,6 +39,12 @@ pub enum DevFile {
     DmaBuf(KmsDmaBuf),
     /// `/dev/input/eventN`.
     Evdev(EvdevFile),
+    /// A virtual console, `/dev/tty0` (the current one) or `/dev/ttyN`:
+    /// what an X server opens to take a VT. It has no text of its own (the
+    /// picture is the KMS display's, the keys the input devices'): the VT
+    /// and keyboard-mode ioctls are answered as a console in graphics mode
+    /// would, reads find nothing and writes go nowhere.
+    Vt(u32),
 }
 
 /// The display and input devices a frontend drives: a KMS display with a
@@ -379,6 +385,15 @@ impl Kernel {
         if abs == kms::CARD_NODE {
             return Some(self.open_kms(cx, &devs.screen, flags));
         }
+        if let Some(n) = abs.strip_prefix("/dev/tty")
+            && let Ok(n) = n.parse::<u32>()
+            && n < 8
+        {
+            const O_CLOEXEC: u64 = 0o2_000_000;
+            let fd = cx.cur.fds.alloc(super::Fd::Device(DevFile::Vt(n)));
+            cx.cur.fds.set_cloexec(fd, flags & O_CLOEXEC != 0);
+            return Some(i64::from(fd));
+        }
         let n: usize = abs.strip_prefix("/dev/input/event")?.parse().ok()?;
         (n < evdev::DEVICES.len()).then(|| self.open_evdev(cx, &devs.input, n, flags))
     }
@@ -397,6 +412,7 @@ impl DevFile {
             Self::Kms(f) => f.read(cx, buf, count, mem),
             Self::Evdev(f) => f.read(cx, buf, count, mem),
             Self::DmaBuf(_) => err(Errno::EINVAL),
+            Self::Vt(_) => err(Errno::EAGAIN),
         }
     }
 
@@ -405,6 +421,7 @@ impl DevFile {
         match self {
             Self::Evdev(f) => f.write(cx, buf, count, mem),
             Self::Kms(_) | Self::DmaBuf(_) => err(Errno::EINVAL),
+            Self::Vt(_) => count as i64,
         }
     }
 
@@ -423,6 +440,21 @@ impl DevFile {
             // DMA_BUF_SET_NAME.
             Self::DmaBuf(_) if (req >> 8) & 0xff == u32::from(b'b') && req & 0xff <= 1 => 0,
             Self::DmaBuf(_) => err(Errno::ENOTTY),
+            Self::Vt(n) => vt_ioctl(*n, req, arg, mem),
+        }
+    }
+
+    /// Whether `req` is one of this device's own ioctls (the rest are the
+    /// generic ones every descriptor has, `FIONBIO` and the like).
+    pub(super) fn owns_ioctl(&self, req: u32) -> bool {
+        let ty = (req >> 8) & 0xff;
+        match self {
+            Self::Kms(_) => ty == u32::from(b'd'),
+            Self::Evdev(_) => ty == u32::from(b'E'),
+            Self::DmaBuf(_) => ty == u32::from(b'b'),
+            Self::Vt(_) => {
+                ty == u32::from(b'V') || ty == u32::from(b'K') || (0x5401..=0x540f).contains(&req)
+            }
         }
     }
 
@@ -432,6 +464,7 @@ impl DevFile {
             Self::Kms(f) => f.poll(),
             Self::Evdev(f) => f.poll(),
             Self::DmaBuf(_) => 0x1 | 0x4,
+            Self::Vt(_) => 0x4,
         }
     }
 
@@ -439,7 +472,7 @@ impl DevFile {
         match self {
             Self::Kms(f) => f.set_nonblock(nb),
             Self::Evdev(f) => f.set_nonblock(nb),
-            Self::DmaBuf(_) => {}
+            Self::DmaBuf(_) | Self::Vt(_) => {}
         }
     }
 
@@ -447,7 +480,7 @@ impl DevFile {
         match self {
             Self::Kms(f) => f.nonblock(),
             Self::Evdev(f) => f.nonblock(),
-            Self::DmaBuf(_) => false,
+            Self::DmaBuf(_) | Self::Vt(_) => false,
         }
     }
 
@@ -457,7 +490,7 @@ impl DevFile {
         match self {
             Self::Kms(f) => f.mapping(offset, len),
             Self::DmaBuf(b) => b.mapping(offset, len),
-            Self::Evdev(_) => None,
+            Self::Evdev(_) | Self::Vt(_) => None,
         }
     }
 
@@ -477,6 +510,7 @@ impl DevFile {
             Self::Kms(_) => kms::CARD_NODE.into(),
             Self::Evdev(f) => format!("/dev/input/event{}", f.index()),
             Self::DmaBuf(_) => "/dmabuf:".into(),
+            Self::Vt(n) => format!("/dev/tty{n}"),
         }
     }
 
@@ -498,6 +532,13 @@ impl DevFile {
                 0x4456_f100 + f.index() as u64,
             ),
             Self::DmaBuf(b) => (NodeKind::File, 0o100_600, 0, b.size(), b.inode()),
+            Self::Vt(n) => (
+                NodeKind::CharDevice,
+                0o020_620,
+                makedev(4, u64::from(*n)),
+                0,
+                0x4456_f200 + u64::from(*n),
+            ),
         };
         Attrs {
             kind,
@@ -517,6 +558,55 @@ impl DevFile {
             },
             blocks: None,
         }
+    }
+}
+
+/// A virtual console's ioctl: VT 1 is the active one, in graphics mode
+/// with the keyboard off (`K_OFF`) once the X server asks; termios reads
+/// as a raw 38400-baud line and setting it does nothing.
+fn vt_ioctl(n: u32, req: u32, arg: u64, mem: &mut GuestMemory) -> i64 {
+    let put = |mem: &mut GuestMemory, b: &[u8]| {
+        if mem.write(arg, b).is_err() {
+            err(Errno::EFAULT)
+        } else {
+            0
+        }
+    };
+    match req {
+        // VT_OPENQRY: the first free VT.
+        0x5600 => put(mem, &2u32.to_le_bytes()),
+        // VT_GETMODE: VT_AUTO, no signals.
+        0x5601 => put(mem, &[0u8; 8]),
+        // VT_GETSTATE: v_active, v_signal, v_state (VTs 0..2 in use).
+        0x5603 => {
+            let mut b = [0u8; 6];
+            b[0..2].copy_from_slice(&1u16.to_le_bytes());
+            b[4..6].copy_from_slice(&0b111u16.to_le_bytes());
+            put(mem, &b)
+        }
+        // VT_SETMODE, VT_RELDISP, VT_ACTIVATE, VT_WAITACTIVE, VT_DISALLOCATE,
+        // VT_SETACTIVATE: done at once.
+        0x5602 | 0x5605..=0x5608 | 0x560f => 0,
+        // KDGETMODE: KD_TEXT; KDGKBMODE: K_UNICODE; KDGKBTYPE: KB_101.
+        0x4b3b => put(mem, &0u32.to_le_bytes()),
+        0x4b44 => put(mem, &3u32.to_le_bytes()),
+        0x4b33 => put(mem, &[2]),
+        // KDSETMODE, KDSKBMODE, KDSKBMUTE, KDSETLED, KDGETLED's set twin.
+        0x4b3a | 0x4b45 | 0x4b51 | 0x4b32 => 0,
+        0x4b31 => put(mem, &[0]),
+        // TCGETS: a raw line (CS8 | CREAD | B38400).
+        0x5401 => {
+            let mut t = [0u8; 36];
+            t[8..12].copy_from_slice(&(0o60 | 0o200 | 0o17u32).to_le_bytes());
+            put(mem, &t)
+        }
+        // TCSETS*, TCFLSH, TIOCSCTTY and the rest of the line's.
+        0x5402..=0x540f => 0,
+        _ if (req >> 8) & 0xff == u32::from(b'V') || (req >> 8) & 0xff == u32::from(b'K') => {
+            let _ = n;
+            err(Errno::EINVAL)
+        }
+        _ => err(Errno::ENOTTY),
     }
 }
 

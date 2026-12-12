@@ -651,7 +651,7 @@ impl State {
     /// Damage since generation `since`, or `None` for all of it.
     fn damage_since(&self, since: u64) -> Option<Vec<(u32, u32, u32, u32)>> {
         let first = self.damage.front().map_or(u64::MAX, |d| d.0);
-        if since + 1 < first {
+        if since.saturating_add(1) < first {
             return None;
         }
         let mut out = Vec::new();
@@ -794,10 +794,17 @@ impl Screen for Kms {
         if !st.shown_any || st.generation == since {
             return None;
         }
-        let damage = st.damage_since(since).unwrap_or_default();
+        // A generation the screen never had (0, or a frontend's `u64::MAX`)
+        // asks for all of it.
+        let whole = since == 0 || since > st.generation;
+        let damage = if whole {
+            Vec::new()
+        } else {
+            st.damage_since(since).unwrap_or_default()
+        };
         st.compose();
         let (w, h) = st.frame_size;
-        let damage: &[(u32, u32, u32, u32)] = if since == 0 { &[] } else { &damage };
+        let damage: &[(u32, u32, u32, u32)] = &damage;
         show(Frame {
             data: &st.frame,
             width: w,

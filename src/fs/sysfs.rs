@@ -399,6 +399,15 @@ impl SysFs {
         b.dir("class/tty");
         b.dir("class/mem");
         b.dir("class/block");
+        // Where attached devices go (`crate::fs::devnodes` mounts over
+        // them): listed, so libudev's enumeration of `class` and `bus`
+        // finds them.
+        b.dir("class/drm");
+        b.dir("class/input");
+        b.dir("bus/platform");
+        b.dir("bus/pci");
+        b.dir("devices/platform");
+        b.dir("devices/virtual/input");
 
         // ---- class/net/lo (the loopback interface) ----
         b.dir("class/net/lo");
