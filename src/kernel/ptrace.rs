@@ -273,6 +273,11 @@ pub(super) struct PtraceState {
     /// Resumed by `PTRACE_SINGLESTEP` from a signal or event stop inside a
     /// syscall: arm the step once the syscall has returned.
     step_at_return: bool,
+    /// Resumed by `PTRACE_SINGLESTEP` from the entry (or seccomp) stop of
+    /// a syscall: the step ends as the call returns, with a `SIGTRAP`
+    /// (Linux's `report_single_step` at syscall exit) — after the call has
+    /// run, however long it blocks.
+    step_at_exit: bool,
     /// `PTRACE_INTERRUPT` asked for a stop.
     interrupt: bool,
     /// Seized in a job-control stop: the stop signal, which the first
@@ -353,6 +358,7 @@ impl PtraceState {
             restart: None,
             step: false,
             step_at_return: false,
+            step_at_exit: false,
             interrupt: false,
             group_stop: 0,
             notify: false,
@@ -426,6 +432,7 @@ impl PtraceState {
                 self.sc_exit_done,
                 self.exit_event_done,
                 self.exit_reported,
+                self.step_at_exit,
             ],
             ret_regs: self.ret_regs.map(|r| r.to_vec()),
             event_msg: self.event_msg,
@@ -512,6 +519,7 @@ impl PtraceState {
         t.sc_exit_done = flag(15);
         t.exit_event_done = flag(16);
         t.exit_reported = flag(17);
+        t.step_at_exit = flag(18);
         t.ret_regs = match i.ret_regs.as_deref() {
             None => None,
             Some(&[a, b, c, d]) => Some([a, b, c, d]),
@@ -1995,7 +2003,14 @@ impl Kernel {
             p.raise(sig);
         }
         if step_in_syscall {
-            p.raise(u64::from(SIGTRAP));
+            if matches!(stop.kind, StopKind::Entry | StopKind::Seccomp) {
+                // The call runs first; the trap comes as it returns.
+                if let Some(t) = p.ptrace.as_mut() {
+                    t.step_at_exit = true;
+                }
+            } else {
+                p.raise(u64::from(SIGTRAP));
+            }
         }
     }
 
@@ -2720,6 +2735,12 @@ impl Kernel {
             );
             cx.block = true;
             return Some(Serviced::Blocked);
+        }
+        let t = cx.cur.ptrace.as_mut().unwrap();
+        // Single-stepped from its entry stop: the step ends here, the call
+        // done (its trap is the signal stop just below).
+        if std::mem::take(&mut t.step_at_exit) && traced {
+            cx.cur.raise(u64::from(SIGTRAP));
         }
         let t = cx.cur.ptrace.as_mut().unwrap();
         if !std::mem::replace(&mut t.sc_exit_done, true) && traced && t.syscall_trace {

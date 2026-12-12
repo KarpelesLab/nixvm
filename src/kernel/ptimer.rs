@@ -72,6 +72,17 @@ pub(super) struct PosixTimer {
     /// A `SIGEV_THREAD_ID` timer whose thread has exited: it expires, but
     /// signals no one (Linux finds no task to send to).
     orphaned: bool,
+    /// Armed with `TIMER_ABSTIME` on a wall clock (`CLOCK_REALTIME`,
+    /// `_ALARM`, `CLOCK_TAI`): its expiry is a wall time, which a restore
+    /// keeps (Linux keeps such a timer on the wall clock's base, so a jump
+    /// of the clock moves it; one whose time passed fires at once).
+    abs_wall: bool,
+}
+
+/// Whether `clock` (a `clockid_t`) is a wall clock: an absolute expiry on
+/// it is a wall time.
+fn is_wall_clock(clock: i64) -> bool {
+    matches!(clock, 0 | 8 | 11)
 }
 
 /// A POSIX timer's place on a CPU clock.
@@ -141,6 +152,11 @@ impl PosixTimer {
             value: self.value,
             // Due already: it fires as soon as the task runs again.
             left_ns: self.deadline.map(|d| d.saturating_sub(now) as u64),
+            // (Deadlines are wall times already.)
+            wall_ns: self
+                .deadline
+                .filter(|_| self.abs_wall)
+                .map(|d| u64::try_from(d).unwrap_or(u64::MAX)),
             interval_ns: u64::try_from(self.interval_ns).unwrap_or(u64::MAX),
             overrun_last: self.overrun_last,
             overrun_pending: self.overrun_pending,
@@ -194,12 +210,18 @@ impl PosixTimer {
             notify: i.notify,
             signo: i.signo,
             value: i.value,
-            deadline: i.left_ns.map(|l| now + u128::from(l)),
+            // An absolute wall-clock expiry stays one: at its wall time, at
+            // once if that passed while the machine was stopped.
+            deadline: match (i.wall_ns, i.left_ns) {
+                (Some(w), Some(_)) => Some(u128::from(w)),
+                (_, l) => l.map(|l| now + u128::from(l)),
+            },
             interval_ns: u128::from(i.interval_ns),
             overrun_last: i.overrun_last,
             overrun_pending: i.overrun_pending,
             cpu,
             orphaned: i.orphaned,
+            abs_wall: i.wall_ns.is_some(),
         })
     }
 }
@@ -480,6 +502,7 @@ impl Kernel {
             overrun_pending: 0,
             cpu: None,
             orphaned: false,
+            abs_wall: false,
         };
         // SIGEV_THREAD_ID must name a thread of the caller's own group
         // (`good_sigevent`); the timer lives on (and signals) that thread.
@@ -597,6 +620,7 @@ impl Kernel {
         }
         // A disarmed timer has no interval either (`posix_timer_set_common`).
         t.interval_ns = if value == 0 { 0 } else { interval };
+        t.abs_wall = value != 0 && flags & TIMER_ABSTIME != 0 && is_wall_clock(clock);
         t.deadline = if value == 0 {
             None
         } else if flags & TIMER_ABSTIME != 0 {

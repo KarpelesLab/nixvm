@@ -55,12 +55,15 @@ fn built() -> Option<&'static Path> {
             "snap_seccomp",
             "snap_ptrace",
             "snap_ptrace_step",
+            "snap_ptrace_armed",
             "snap_hwbp",
             "smp_traps",
             "snap_events",
             "snap_fault",
             "snap_oom",
             "snap_out",
+            "snap_sotimeo",
+            "snap_walltimer",
             "snap_unix",
             "snap_pty",
             "snap_ipc",
@@ -1283,7 +1286,8 @@ fn a_host_connection_is_reset_on_restore() {
         return;
     };
     let want = "read: 8 greeting\npoll: 1 err=1 hup=1\nread again: -1 ECONNRESET\n\
-                write: -1 ECONNRESET\nloopback: 4 self\n";
+                so_error: 0, poll: err=0 hup=1\nread at eof: 0 ok\n\
+                write: -1 EPIPE\nloopback: 4 self\n";
     let mut cases: Vec<(&str, usize)> = backends().into_iter().map(|b| (b, 1)).collect();
     cases.extend([("kvm", 2), ("interp", 2)]);
     for (from, ncpus) in cases {
@@ -1563,6 +1567,40 @@ fn a_ptrace_stop_restores_and_the_tracer_carries_on() {
         round_trip(name, "kvm", 2, &["kvm", "interp"]);
         round_trip(name, "interp", 2, &["interp"]);
     }
+}
+
+/// A single step armed but not yet trapped: the tracee was stepped out of
+/// a `nanosleep`'s entry stop and is asleep in it when the snapshot is
+/// taken. Restored, the sleep carries on and the step traps as the call
+/// returns, as on Linux — every backend, serial and SMP.
+#[test]
+fn an_armed_single_step_traps_after_a_restore() {
+    let Some(elf) = program("snap_ptrace_armed") else {
+        return;
+    };
+    let (snap, _) = snapshot_at_ready(&elf, backend("interp").unwrap(), 1);
+    let info = nixvm::snapshot::info(&snap[..]).unwrap();
+    assert!(
+        info.manifest
+            .tasks
+            .iter()
+            .any(|t| t.pid != 1 && t.state.to_lowercase().contains("nanosleep")),
+        "{:?}",
+        info.manifest.tasks
+    );
+    let (_, plain) = run_plain(&elf, backend("interp").unwrap(), 1);
+    assert!(
+        plain.contains(
+            "step trap: stopped=1 sig=5 ret=0 same_rip=1 slept_enough=1
+"
+        ),
+        "{plain}"
+    );
+    for from in backends() {
+        round_trip("snap_ptrace_armed", from, 1, &backends());
+    }
+    round_trip("snap_ptrace_armed", "kvm", 2, &["kvm", "interp"]);
+    round_trip("snap_ptrace_armed", "interp", 2, &["interp"]);
 }
 
 /// A watchpoint a debugger set in the debug registers before the snapshot
@@ -2281,5 +2319,56 @@ fn a_blocked_host_stdout_holds_neither_the_machine_nor_its_bytes() {
                 rest.len()
             );
         }
+    }
+}
+
+/// A socket call blocked with `SO_RCVTIMEO`/`SO_SNDTIMEO` keeps its time
+/// left across a snapshot: it times out when it would have, on the
+/// machine's clock.
+#[test]
+fn socket_timeouts_keep_their_time_left_across_a_snapshot() {
+    ipc_round_trips(
+        "snap_sotimeo",
+        "recv: eagain 1 on time 1\nsend: eagain 1 on time 1\n",
+    );
+}
+
+/// Timers armed for an absolute wall-clock time keep it across a restore
+/// (Linux keeps them on the wall clock): restored after it passed, they
+/// fire at once; a relative one keeps its time left on the machine's
+/// clock; a `TFD_TIMER_CANCEL_ON_SET` timerfd is cancelled, a restore being
+/// a jump of the wall clock as a resume from suspend is.
+#[test]
+fn wall_clock_timers_fire_at_their_wall_time_after_a_restore() {
+    let Some(elf) = program("snap_walltimer") else {
+        return;
+    };
+    let Some(b) = backend("interp") else { return };
+    let (_, plain) = run_plain(&elf, b, 1);
+    assert_eq!(
+        plain,
+        "ready\nabs: at its wall time 1, early on the machine's clock 0\n\
+         timerfd abs: at its wall time 1, early 0\nrel: on the machine's clock 1\n\
+         cancel-on-set: EAGAIN EAGAIN, set again: EAGAIN\n"
+    );
+    let want = "abs: at its wall time 1, early on the machine's clock 1\n\
+                timerfd abs: at its wall time 1, early 1\nrel: on the machine's clock 1\n\
+                cancel-on-set: ECANCELED ECANCELED, set again: EAGAIN\n";
+    let mut configs: Vec<(&str, usize)> = backends().into_iter().map(|b| (b, 1)).collect();
+    configs.push(("kvm", 2));
+    for (from, ncpus) in configs {
+        let Some(b) = backend(from) else { continue };
+        let (snap, _) = snapshot_at_ready(&elf, b, ncpus);
+        // Past the timers' wall time while the machine is stopped.
+        std::thread::sleep(Duration::from_millis(3500));
+        let Some((opts, how)) = restore_opts(&snap, from, from) else {
+            continue;
+        };
+        assert_eq!(
+            restore_and_run_with(&snap, opts),
+            (0, want.to_string()),
+            "{from} x{ncpus}"
+        );
+        eprintln!("snap_walltimer: {from} x{ncpus}: ok{how}");
     }
 }

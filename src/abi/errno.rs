@@ -94,4 +94,5 @@ errnos! {
     ETIMEDOUT = 110,
     ECONNREFUSED = 111,
     ESTALE = 116,
+    ECANCELED = 125,
 }

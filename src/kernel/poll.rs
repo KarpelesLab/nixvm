@@ -104,6 +104,7 @@ impl EventFdInst {
 /// (nanoseconds since the UNIX epoch) of the next expiration, or `None` while
 /// disarmed; `expirations` accumulates until drained by `read`.
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // independent flags, as Linux's ctx has
 pub(super) struct TimerFdInst {
     /// The clock `timerfd_create` was given: what an absolute expiry
     /// (`TFD_TIMER_ABSTIME`) is a time on.
@@ -112,6 +113,25 @@ pub(super) struct TimerFdInst {
     interval_ns: u128,
     expirations: u64,
     nonblock: bool,
+    /// Armed with `TFD_TIMER_ABSTIME` on a wall clock: `expiry_ns` is a
+    /// wall time, kept across a restore.
+    abs_wall: bool,
+    /// `TFD_TIMER_CANCEL_ON_SET` on an absolute wall-clock timer (Linux's
+    /// `might_cancel`).
+    cancel_on_set: bool,
+    /// The wall clock jumped (a restore, as a resume from suspend does):
+    /// reads fail with `ECANCELED` until it's set again.
+    canceled: bool,
+    /// The cancel, not reported yet: the timer is readable (a tick).
+    cancel_pending: bool,
+}
+
+/// Whether a timerfd's clock is a wall clock (`CLOCK_REALTIME`, `_ALARM`).
+fn wall_clock(c: Option<super::time::Clock>) -> bool {
+    matches!(
+        c,
+        Some(super::time::Clock::Realtime | super::time::Clock::RealtimeAlarm)
+    )
 }
 
 /// One registered `epoll_ctl` interest: the requested event mask and the
@@ -443,7 +463,7 @@ impl Kernel {
             }
             Fd::Timerfd(i) => {
                 self.update_timerfd(pf, i);
-                if pf.timerfds[i].expirations > 0 {
+                if pf.timerfds[i].expirations > 0 || pf.timerfds[i].cancel_pending {
                     POLLIN
                 } else {
                     0
@@ -1409,6 +1429,7 @@ impl Kernel {
             interval_ns: 0,
             expirations: 0,
             nonblock: flags & TFD_NONBLOCK != 0,
+            ..TimerFdInst::default()
         });
         let fd = cx.cur.fds.alloc(Fd::Timerfd(idx));
         cx.cur.fds.set_cloexec(fd, flags & 0o2000000 != 0); // TFD_CLOEXEC
@@ -1526,6 +1547,12 @@ impl Kernel {
         };
         pf.timerfds[i].interval_ns = interval_ns;
         pf.timerfds[i].expirations = 0;
+        let wall = wall_clock(pf.timerfds[i].clock) && flags & TFD_TIMER_ABSTIME != 0;
+        let t = &mut pf.timerfds[i];
+        t.abs_wall = wall && value_ns != 0;
+        t.cancel_on_set = wall && flags & TFD_TIMER_CANCEL_ON_SET != 0;
+        t.canceled = false;
+        t.cancel_pending = false;
         0
     }
 
@@ -1570,6 +1597,14 @@ impl Kernel {
             return err(Errno::EINVAL);
         }
         self.update_timerfd(pf, i);
+        // Cancelled by a jump of the wall clock: `ECANCELED` (once there's
+        // a tick to wake a blocking read), the ticks dropped.
+        let t = &mut pf.timerfds[i];
+        if t.canceled && (t.nonblock || t.cancel_pending || t.expirations > 0) {
+            t.cancel_pending = false;
+            t.expirations = 0;
+            return err(Errno::ECANCELED);
+        }
         if pf.timerfds[i].expirations == 0 {
             if pf.timerfds[i].nonblock {
                 return err(Errno::EAGAIN);
@@ -1638,6 +1673,13 @@ impl PollFds {
             interval_ns: u64::try_from(t.interval_ns).unwrap_or(u64::MAX),
             expirations: t.expirations,
             nonblock: t.nonblock,
+            wall_ns: t
+                .expiry_ns
+                .filter(|_| t.abs_wall)
+                .map(|e| u64::try_from(e).unwrap_or(u64::MAX)),
+            cancel_on_set: t.cancel_on_set,
+            canceled: t.canceled,
+            cancel_pending: t.cancel_pending,
         }
     }
 
@@ -1646,10 +1688,21 @@ impl PollFds {
             clock: u64::try_from(t.clock)
                 .ok()
                 .and_then(super::time::Clock::decode),
-            expiry_ns: t.left_ns.map(|l| now + u128::from(l)),
+            // An absolute wall-clock expiry stays one (at once if it
+            // passed while the machine was stopped).
+            expiry_ns: match (t.wall_ns, t.left_ns) {
+                (Some(w), Some(_)) => Some(u128::from(w)),
+                (_, l) => l.map(|l| now + u128::from(l)),
+            },
             interval_ns: u128::from(t.interval_ns),
             expirations: t.expirations,
             nonblock: t.nonblock,
+            abs_wall: t.wall_ns.is_some(),
+            cancel_on_set: t.cancel_on_set,
+            // A restore is a jump of the wall clock, as a resume from
+            // suspend is (`timerfd_resume`): it cancels such a timer.
+            canceled: t.canceled || t.cancel_on_set,
+            cancel_pending: t.cancel_pending || (t.cancel_on_set && !t.canceled),
         });
         self.timerfds.len() - 1
     }

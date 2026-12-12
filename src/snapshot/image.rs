@@ -1194,6 +1194,10 @@ record! {
         11 => orphaned: bool,
         /// On a CPU clock.
         12 => cpu: Option<CpuTimerImage>,
+        /// Armed with `TIMER_ABSTIME` on a wall clock: its expiry, in ns
+        /// since the epoch, kept as a wall time across a restore (an older
+        /// snapshot's, or a relative timer's: none, `left_ns` counts).
+        13 => wall_ns: Option<u64>,
     }
 }
 
@@ -1386,6 +1390,18 @@ record! {
         /// Expirations not read yet.
         4 => expirations: u64,
         5 => nonblock: bool,
+        /// Armed with `TFD_TIMER_ABSTIME` on a wall clock: its expiry, in
+        /// ns since the epoch, kept as a wall time across a restore.
+        6 => wall_ns: Option<u64>,
+        /// `TFD_TIMER_CANCEL_ON_SET` (with an absolute wall-clock time): a
+        /// restore is a jump of the wall clock, which cancels it.
+        7 => cancel_on_set: bool,
+        /// Cancelled by a jump of the wall clock: reads fail with
+        /// `ECANCELED` until it's set again.
+        8 => canceled: bool,
+        /// … and the cancel not reported by a read yet (it makes the timer
+        /// readable).
+        9 => cancel_pending: bool,
     }
 }
 
