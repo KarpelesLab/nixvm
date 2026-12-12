@@ -74,15 +74,31 @@ nixvm's schedulers already have such points: between two slices every task is
   `nixvm run --snapshot-on-exit`): PID 1's `exit`/`exit_group` is held (the
   call "blocks"), the request is taken at the next stop, and the exit then
   goes on. The snapshot therefore holds PID 1 on its way out with everything
-  still alive; restored, it exits again with the same status.
+  still alive; restored, it exits again with the same status. The same for
+  PID 1 about to die of a signal it doesn't handle (the signal is left
+  pending and the task off the CPU until it's taken; restored, it takes it
+  again), and for a VM-wide time limit (the kill waits for the snapshot).
+  `Kernel::snapshot_on_failure` (`--snapshot-on-failure`) takes it only for
+  a failure: an exit status other than 0, a signal, a time limit.
+* **From outside** the process: the control socket (§ 5).
 
 A request is *new syscalls blocked* by construction: no task runs user code
 between the stop and the end of the snapshot.
 
-*Limitation*: a host-blocking read (non-interactive stdin read from the host,
-some host-socket paths) holds the scheduler thread in the host kernel; the
-request is served when it returns. Those paths should become re-trapping
-(area **io**).
+**Host input never holds a request up** (area **io**): a guest `read` of
+its stdin (when that is the host's, not the interactive terminal) is made
+by a helper thread (`kernel::hostio`), and with nothing there yet the call
+*blocks* (re-traps) like any blocking call, so the scheduler, the other
+tasks, a time limit and a snapshot request go on; the helper wakes the
+scheduler (`SnapCtl::poke`) when the host answers. It reads at most what the
+guest asked for, never ahead (a `while read; do nixvm run …; done` loop
+keeps its input), and a source with data ready answers in place (a new read
+waits up to 20 ms for it, cut short by a snapshot request), so piped input
+costs no scheduler round trip. What it had read and the guest hadn't taken
+yet is saved (`MachineImage::stdin_unread`, key 50) and read first after a
+restore. Host sockets (egress) were already non-blocking. Writes to a host
+stdout/stderr that blocks (a full pipe) still hold the thread until they
+return.
 
 ### 2.2 Bringing each task to a restartable point
 
@@ -390,31 +406,77 @@ r.kernel.set_stdout(...);                               // stdio, limits: as for
 let code = r.kernel.resume()?;
 ```
 
-`Sandbox::builder().snapshot_on_exit(path)` wires the at-exit snapshot into a
-sandbox run (`RunOutcome::snapshot` says whether it was written).
-`nixvm::snapshot::info(reader)` and `extract_file(reader, path)` read a
-snapshot without restoring it.
+Kernel-level controls for a run:
 
-Sandbox-level `restore` (rebuilding a `Sandbox`'s whole environment — its
-egress, limits, display — from a snapshot) is area **api**.
+* `SnapshotHandle::stop()` ends a run with no snapshot (it returns
+  `VcpuError::Stopped`), `is_running()` says whether a request can be served.
+* `Kernel::snapshot_at_exit(sink, opts)`: as PID 1 exits by `exit`/
+  `exit_group` **or dies of a signal it doesn't handle**, or before a VM-wide
+  time limit's kill (the kill waits for it). `Kernel::snapshot_on_failure`:
+  the same, only if the run fails (status ≠ 0, a signal, a time limit).
+  The manifest's `reason` says which: `exit 3`, `signal 6`,
+  `wall-time limit`, `cpu-time limit`.
+* `RestoreOptions::loopback_only(true)` drops the snapshot's network.
+
+Sandbox level (`nixvm::sandbox`):
+
+```rust
+let sandbox = Sandbox::builder()/* … */.build();
+let ctl = sandbox.controller();                 // Clone + Send: from any thread
+std::thread::spawn(move || sandbox.execute());
+ctl.wait_running(Duration::from_secs(5));
+ctl.snapshot(file)?;                            // it carries on
+ctl.snapshot_and_stop(socket)?;                 // migration: its run ends
+ctl.resources().set_cpus(4)?;                   // live resize (§ 7)
+ctl.stop()?;
+
+// A failure report: nothing written if the run succeeds.
+Sandbox::builder().snapshot_on_failure("build.nxs")    // or _to(writer)
+    /* … */.execute()?;                         // RunOutcome::snapshot says how it went
+
+// Carry on a snapshot, in this process or another:
+let outcome = Sandbox::restore(reader, RestoreOptions::default().ncpus(2))?
+    .stdin(input).stdout(out)                   // stdio, limits, policy, notices
+    .snapshot_on_failure("again.nxs")
+    .execute()?;                                // or .run() on the host's stdio
+```
+
+`Sandbox::run`/`execute` return `Err(Error::Vcpu(VcpuError::Stopped))` for
+a run stopped from its controller. `nixvm::snapshot::info(reader)`,
+`extract_file(reader, path)`, `report::report(reader)` (processes, threads,
+syscalls, exit statuses, memory, mounts; `Report::to_json`) and
+`report::ls(reader, dir)` read a snapshot without restoring it.
 
 CLI:
 
 ```text
-nixvm run --snapshot-on-exit FILE ... -- CMD    snapshot as PID 1 exits
-nixvm snapshot info FILE                        manifest, mounts, tasks, fds
-nixvm snapshot extract FILE GUEST_PATH [OUT]    a file from an in-memory fs
-nixvm restore [--interp] [--cpus N] [--mem SIZE] [--force] FILE
+nixvm run [--snapshot-on-exit FILE] [--snapshot-on-failure FILE]
+          [--control SOCKET] [--cpus N --max-cpus N] [--mem SIZE --max-mem SIZE] ... -- CMD
+nixvm snapshot info [--json] FILE|-             manifest, mounts, process tree (state, syscall
+                                                each waits in, exit status, cwd, cmdline,
+                                                fds, memory, threads)
+nixvm snapshot ls FILE|- GUEST_DIR              a directory of an in-memory fs (tmpfs,
+                                                an overlay's upper)
+nixvm snapshot extract FILE|- GUEST_PATH [OUT]  a file from an in-memory fs
+nixvm snapshot take --control SOCKET [--stop] FILE|-
+nixvm ctl --control SOCKET status | stop | set-cpus N | set-memory SIZE
+nixvm restore [--interp] [--cpus N] [--mem SIZE] [--force] [--allow-host NAME]...
+              [--no-network] [--control SOCKET] [--snapshot-on-exit FILE]
+              [--snapshot-on-failure FILE] FILE|-
 ```
 
-**Asking a running `nixvm` for a snapshot** (area **api**, designed, not
-built): `nixvm run --control PATH` listens on a Unix socket (`PATH` mode
-0600, the caller's own), and `nixvm snapshot take --control PATH [--stop]
-FILE|-` connects and sends one request line (`snapshot [stop]`); the
-snapshot streams back over the connection (so `-` pipes it anywhere) and the
-socket's peer credentials must match nixvm's user. A signal (`SIGUSR1` →
-snapshot to a file named by `--snapshot-file`) is the simpler fallback for
-scripts. Both are thin layers over `SnapshotHandle::request`.
+**The control socket** (`sandbox::control::ControlSocket`, served by `nixvm
+run --control PATH` and `nixvm restore --control PATH`): a Unix-domain
+socket, mode 0600, removed when the run ends; a connection whose peer
+credentials aren't the socket owner's is dropped. One request per
+connection, a line of text:
+
+| request | answer |
+|---|---|
+| `snapshot` / `snapshot stop` | the snapshot's bytes, then the connection closes (with `stop` the run ends once it's written); or a line `error: …` (a snapshot's first byte, `0x89`, isn't text). A snapshot cut short lacks its end chunk: `snapshot take` checks every chunk as it copies, and removes a file it couldn't finish |
+| `status` | `running yes\|no`, `cpus`, `max-cpus`, `memory`, `max-memory`, `memory-free`, `memory-available`, then `ok` |
+| `set-cpus N`, `set-memory SIZE` | `ok` or `error: …` (through `Resources`, § 7) |
+| `stop` | `ok` once the run has ended |
 
 **Migration** is a snapshot with `stop` over any byte stream:
 
@@ -422,12 +484,23 @@ scripts. Both are thin layers over `SnapshotHandle::request`.
 nixvm snapshot take --control /run/x.sock --stop - | ssh host nixvm restore -
 ```
 
-Stop-and-copy first. Pre-copy (iterative memory transfer while the guest
-runs, then a short stop for the pages dirtied meanwhile) is a later
-optimisation: it needs dirty-page tracking (write-protect on the hardware
-backends, a dirty bitmap in the interpreters) and a `PAGES` stream that can
-be sent in rounds — the format already allows later chunks to overwrite
-earlier pages.
+The receiving `nixvm restore -` reads the snapshot from its stdin, and the
+guest then reads what follows it there (nothing, through `ssh`: end of
+file). The source `nixvm run` exits 0 saying the machine was stopped. Host
+TCP connections are reset on the way (§ 6, network); the restore takes
+`--allow-host`/`--no-network` for the network it carries on with (else the
+one it had, made again), and `--control` to be moved on again.
+
+Stop-and-copy only. **Pre-copy** (future work): send memory while the
+guest runs, then stop it for a short final round of the pages dirtied
+meanwhile. It needs dirty-page tracking (write-protect and fault on the
+hardware backends — KVM's dirty log, HVF's protections — and a dirty bitmap
+in the interpreters' and rsemu's store paths), a `PAGES` stream sent in
+rounds (the format already lets a later chunk overwrite an earlier page;
+a reader applies them in order), and the non-memory state (tasks,
+descriptors, filesystems) in the final round only. The memory resize hooks
+(`Resources`) and the snapshot's page plan (each content once,
+`PAGE_REFS`) are where the rounds would plug in.
 
 ## 6. What state exists, and how each kind is saved
 
@@ -493,6 +566,7 @@ area in § 9.
 |---|---|---|
 | fd table (shared by identity), `FD_CLOEXEC` | `FdTableImage` | done |
 | stdio (`stdin/stdout/stderr`) | re-attached to the restorer's stdio | done |
+| host stdin nixvm read for the guest that it hadn't taken yet | `MachineImage::stdin_unread` (key 50), read first after the restore | done |
 | open file descriptions: path, offset, append, access mode (shared by identity across dup/fork) | `OfdImage`, re-pinned open | done |
 | directory streams (`getdents` position) | `FdImage` path + pos | done |
 | status flags | `O_APPEND` with the description; `O_NONBLOCK` with the pipe/socket/… it's on (a regular file's has no effect and isn't kept by nixvm) | done |
@@ -597,21 +671,49 @@ naming what it needs.
 
 ## 8. Failure reports (apkg-build)
 
-`Sandbox::snapshot_on_exit(path)` (CLI `--snapshot-on-exit`) snapshots the
-machine as PID 1 exits, before teardown: every process still alive, their
-memory, cwd, command lines and open files, and the in-memory filesystems (the
-build tree on an overlay's upper, `/tmp`). Then, offline:
+`SandboxBuilder::snapshot_on_failure(path)` (CLI `--snapshot-on-failure`)
+snapshots the machine when the run fails — PID 1 exits with a status other
+than 0, dies of a signal it doesn't handle, or a wall/CPU time limit ends
+the run — before anything is torn down: every process still alive, their
+memory, cwd, command lines and open files, and the in-memory filesystems
+(the build tree on an overlay's upper, `/tmp`). A run that succeeds writes
+nothing (no file is made). `snapshot_on_exit` takes it in every case.
 
-```text
-nixvm snapshot info build.nxs            # tasks: pid, parent, state, cmdline, exe, cwd, fds; mounts
-nixvm snapshot extract build.nxs /tmp/build/config.log -
-nixvm restore build.nxs                  # PID 1 exits again; with a debugger later: inspect live
+The recipe for a build service:
+
+```rust
+let outcome = Sandbox::builder()
+    .root_dir(&root)                       // the build root (an overlay over it)
+    .shell("cd /build && ./configure && make")
+    .wall_time(Duration::from_secs(3600))
+    .snapshot_on_failure(&report_path)     // only failures leave one
+    .stdout(log.writer()).stderr(log.writer())
+    .execute()?;
+if !outcome.success() {
+    // outcome.snapshot: Some(Ok(())) once written, Some(Err(why)) if the
+    // machine held state snapshots don't cover yet.
+    upload(&report_path);
+}
 ```
 
-To do for this use case: snapshot on PID 1's death by a signal too (not only
-`exit`), on a time-limit kill, and "snapshot when any process fails with
-status ≠ 0" (a hook on `wait`); `snapshot ls` of a filesystem tree; a core
-dump (`ELF core`) of a chosen task from a snapshot for gdb.
+Then, offline, on any host:
+
+```text
+nixvm snapshot info build.nxs            # why (exit 2, signal 11, wall-time limit), the process
+                                         # tree: each one's state and the syscall it waits in,
+                                         # exit status, cmdline, cwd, fds, memory; mounts
+nixvm snapshot info --json build.nxs     # the same for tools
+nixvm snapshot ls build.nxs /build/src   # what the build left in a directory
+nixvm snapshot extract build.nxs /build/config.log -
+nixvm restore build.nxs                  # PID 1 exits again (or takes its signal again)
+```
+
+Limits: a process the out-of-memory killer kills takes its own way out (the
+snapshot is taken when PID 1 then fails because of it); PID 1 dying of a
+fault (`SIGSEGV`, `SIGBUS`, its own out-of-memory kill) isn't snapshotted
+(its vcpu is inside the fault's delivery), and `RunOutcome::snapshot` says
+so. Still to do: "snapshot when any process fails" (a hook on `wait`), and
+a core dump (`ELF core`) of a chosen task from a snapshot, for gdb.
 
 ## 9. The plan: areas and ownership
 
@@ -638,8 +740,8 @@ past a screen).
 | **x86-compat** | i386 tasks, LDT, vDSO32 (done) | `src/vcpu/{kvm,interp_x86}`, `src/vcpu/vdso32*` |
 | **debug** | ptrace, debug registers | `src/kernel/{ptrace,hwbp}.rs` |
 | **security** | seccomp | `src/kernel/seccomp.rs` |
-| **api** | control socket, `snapshot take`, `restore -` from stdin, Sandbox-level restore, snapshot-on-signal-death/limit, live CPU/memory changes, pre-copy migration | `src/bin/nixvm.rs`, `src/sandbox.rs`, `src/kernel/snapshot.rs` (request side) |
-| **io** | host-blocking reads made re-trapping so a request never waits on the host | `src/kernel/mod.rs` (stdin), `src/kernel/egress*` |
+| **api** | control socket, `snapshot take`, `restore -` from stdin, Sandbox-level restore, snapshot-on-signal-death/limit, live CPU/memory changes, `snapshot info --json`/`ls` — done (round 2); pre-copy migration: future | `src/bin/nixvm.rs`, `src/sandbox.rs`, `src/sandbox/{control,restore}.rs`, `src/snapshot/report.rs`, `src/kernel/snapshot.rs` (request side), `tests/snapshot_cli.rs` |
+| **io** | host-blocking reads made re-trapping so a request never waits on the host — stdin done (round 2); egress was non-blocking already | `src/kernel/hostio.rs`, `src/kernel/mod.rs` (stdin) |
 | **format** | zstd codec, a signed/digested trailer, new fixtures as the format grows | `src/snapshot/` |
 
 Every area: add its state to `image.rs` (new keys), capture it with the
@@ -659,4 +761,4 @@ restored on every backend.
   hashes) cost time on big trees.
 * **Host TCP connections on restore**: reset (proposed) vs. failing the
   restore when any is open.
-* **Control interface**: Unix socket (proposed) and/or a signal.
+* **Control interface**: decided — a Unix socket (§ 5); no signal.
