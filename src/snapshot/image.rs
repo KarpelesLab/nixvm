@@ -162,6 +162,9 @@ record! {
         /// (ns), and wall time since it started (ns) once a limit was
         /// looked at; an older snapshot's: none.
         17 => time_used: (u64, Option<u64>),
+        /// What nixvm had read of the host's stdin for the guest and the
+        /// guest hadn't taken yet: read first after a restore.
+        50 => stdin_unread: Bytes,
     }
 }
 

@@ -101,6 +101,10 @@ pub struct RestoreOptions {
     /// replaces what the machine had, taking what the snapshot remembered
     /// ([`super::egress::Egress::load_state`]).
     pub egress: Option<Box<dyn super::egress::Egress>>,
+    /// Give the restored machine no network beyond its loopback, whatever
+    /// it had (its host connections are reset as on any restore). Ignored
+    /// when [`RestoreOptions::egress`] gives a backend.
+    pub loopback_only: bool,
 }
 
 impl RestoreOptions {
@@ -138,6 +142,14 @@ impl RestoreOptions {
         self.egress = Some(egress);
         self
     }
+
+    /// Give the restored machine its loopback only (see the field of that
+    /// name).
+    #[must_use]
+    pub fn loopback_only(mut self, yes: bool) -> Self {
+        self.loopback_only = yes;
+        self
+    }
 }
 
 impl std::fmt::Debug for RestoreOptions {
@@ -148,6 +160,7 @@ impl std::fmt::Debug for RestoreOptions {
             .field("mem_bytes", &self.mem_bytes)
             .field("force", &self.force)
             .field("egress", &self.egress)
+            .field("loopback_only", &self.loopback_only)
             .finish()
     }
 }
@@ -174,12 +187,17 @@ impl std::fmt::Debug for Restored {
 
 /// A snapshot asked of a running machine.
 struct Request {
-    sink: Box<dyn Write + Send>,
+    /// Where it goes; `None`: no snapshot, only `stop`
+    /// ([`SnapshotHandle::stop`]).
+    sink: Option<Box<dyn Write + Send>>,
     opts: SnapshotOptions,
     /// End the run once it's written.
     stop: bool,
     id: u64,
     busy: u32,
+    /// The at-exit (or on-failure) snapshot: its outcome goes to
+    /// `CtlState::at_exit_result`, nobody waits on it.
+    at_exit: bool,
 }
 
 #[derive(Default)]
@@ -190,6 +208,11 @@ struct CtlState {
     results: BTreeMap<u64, Result<(), SnapshotError>>,
     /// A snapshot to take when PID 1 exits ([`Kernel::snapshot_at_exit`]).
     at_exit: Option<(Box<dyn Write + Send>, SnapshotOptions)>,
+    /// Only if the run fails ([`Kernel::snapshot_on_failure`]).
+    at_exit_failure_only: bool,
+    /// The at-exit snapshot is asked for and not taken yet: what was held
+    /// for it (PID 1's exit, a fatal signal, a time-limit kill) stays held.
+    at_exit_in_flight: bool,
     /// What came of it.
     at_exit_result: Option<Result<(), SnapshotError>>,
 }
@@ -203,6 +226,9 @@ pub(super) struct SnapCtl {
     running: std::sync::atomic::AtomicBool,
     /// The run was ended by a snapshot request.
     stopped: std::sync::atomic::AtomicBool,
+    /// Host input arrived since the scheduler last slept
+    /// ([`SnapCtl::poke`]).
+    poked: std::sync::atomic::AtomicBool,
     state: Mutex<CtlState>,
     cv: Condvar,
 }
@@ -221,10 +247,12 @@ impl SnapCtl {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let st = self.state.lock().unwrap();
-            if self.pending() {
+            if self.pending() || self.poked.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 return;
             }
             let _ = self.cv.wait_timeout(st, d);
+            self.poked
+                .store(false, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -235,15 +263,26 @@ impl SnapCtl {
         if !on {
             let mut st = self.state.lock().unwrap();
             if let Some(r) = st.request.take() {
-                st.results.insert(
-                    r.id,
-                    Err(SnapshotError::Busy("the machine stopped first".into())),
-                );
+                let e = Err(SnapshotError::Busy("the machine stopped first".into()));
+                if r.at_exit {
+                    st.at_exit_result = Some(e);
+                    st.at_exit_in_flight = false;
+                } else {
+                    st.results.insert(r.id, e);
+                }
                 self.pending
                     .store(false, std::sync::atomic::Ordering::Release);
             }
             self.cv.notify_all();
         }
+    }
+
+    /// Wake a scheduler sleeping with the machine idle
+    /// ([`SnapCtl::idle_wait`]) to look again: host input arrived.
+    pub(super) fn poke(&self) {
+        let _st = self.state.lock().unwrap();
+        self.poked.store(true, std::sync::atomic::Ordering::Release);
+        self.cv.notify_all();
     }
 }
 
@@ -270,6 +309,29 @@ impl SnapshotHandle {
         opts: SnapshotOptions,
         stop: bool,
     ) -> Result<(), SnapshotError> {
+        self.submit(Some(sink), opts, stop)
+    }
+
+    /// End the running machine's run, with no snapshot: [`Kernel::run`]
+    /// (or [`Kernel::resume`]) returns [`VcpuError::Stopped`] at its next
+    /// stop between slices. Blocks until it has stopped. An error if the
+    /// machine isn't running.
+    pub fn stop(&self) -> Result<(), SnapshotError> {
+        self.submit(None, SnapshotOptions::default(), true)
+    }
+
+    /// Whether a scheduler runs the machine now (a request can be served).
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.0.running.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn submit(
+        &self,
+        sink: Option<Box<dyn Write + Send>>,
+        opts: SnapshotOptions,
+        stop: bool,
+    ) -> Result<(), SnapshotError> {
         use std::sync::atomic::Ordering;
         let ctl = &self.0;
         let mut st = ctl.state.lock().unwrap();
@@ -291,6 +353,7 @@ impl SnapshotHandle {
             stop,
             id,
             busy: 0,
+            at_exit: false,
         });
         ctl.pending.store(true, Ordering::Release);
         // An idle scheduler sleeping toward a timer takes it now.
@@ -508,17 +571,35 @@ impl Kernel {
         self.snap.stopped.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Take a snapshot into `sink` when PID 1 exits (`exit`/`exit_group`),
-    /// before anything of the machine is torn down — what a failed build
-    /// leaves to be looked at. PID 1 is snapshotted on its way out: restored,
-    /// it exits again. [`Kernel::snapshot_at_exit_result`] says how it went.
+    /// Take a snapshot into `sink` when PID 1 exits — by `exit`/`exit_group`,
+    /// or killed by a signal it doesn't handle — or a VM-wide time limit
+    /// ends the run, before anything of the machine is torn down: what a
+    /// failed build leaves to be looked at. PID 1 is snapshotted on its way
+    /// out: restored, it exits (or takes its signal) again.
+    /// [`Kernel::snapshot_at_exit_result`] says how it went.
     pub fn snapshot_at_exit(&self, sink: Box<dyn Write + Send>, mut opts: SnapshotOptions) {
         "exit".clone_into(&mut opts.reason);
-        self.snap.state.lock().unwrap().at_exit = Some((sink, opts));
+        let mut st = self.snap.state.lock().unwrap();
+        st.at_exit = Some((sink, opts));
+        st.at_exit_failure_only = false;
     }
 
-    /// How the snapshot [`Kernel::snapshot_at_exit`] asked for went: `None`
-    /// if it wasn't taken (PID 1 didn't exit by a system call).
+    /// [`Kernel::snapshot_at_exit`], only if the run fails: PID 1 exits with
+    /// a status other than 0, is killed by a signal, or a VM-wide time limit
+    /// (wall or CPU) ends the run. (A task the out-of-memory killer kills
+    /// takes its own way out; PID 1's own failure then is the snapshot's
+    /// moment.) Nothing is written to `sink` if the run succeeds.
+    pub fn snapshot_on_failure(&self, sink: Box<dyn Write + Send>, mut opts: SnapshotOptions) {
+        "failure".clone_into(&mut opts.reason);
+        let mut st = self.snap.state.lock().unwrap();
+        st.at_exit = Some((sink, opts));
+        st.at_exit_failure_only = true;
+    }
+
+    /// How the snapshot [`Kernel::snapshot_at_exit`] (or
+    /// [`Kernel::snapshot_on_failure`]) asked for went: `None` if it wasn't
+    /// taken (PID 1 didn't exit by a system call or a signal, or, on
+    /// failure only, the run succeeded).
     pub fn snapshot_at_exit_result(&self) -> Option<Result<(), SnapshotError>> {
         self.snap.state.lock().unwrap().at_exit_result.take()
     }
@@ -530,28 +611,59 @@ impl Kernel {
         if pid != 1 {
             return false;
         }
-        let mut st = self.snap.state.lock().unwrap();
-        if st.request.is_some() {
-            return st.at_exit.is_some();
-        }
-        let Some((sink, mut opts)) = st.at_exit.take() else {
+        self.hold_for_exit_snapshot(code != 0, || format!("exit {code}"))
+    }
+
+    /// Whether PID 1 is about to die of `sig` (a signal it doesn't handle)
+    /// and a snapshot is wanted first: the signal is then left pending, and
+    /// is acted on once the snapshot is taken.
+    pub(super) fn signal_snapshot_wanted(&self, tgid: i32, sig: u64) -> bool {
+        if tgid != 1 {
             return false;
-        };
-        opts.reason = format!("exit {code}");
+        }
+        self.hold_for_exit_snapshot(true, || format!("signal {sig}"))
+    }
+
+    /// Whether a VM-wide time limit is about to end the run (`what`: `wall`
+    /// or `cpu`) and a snapshot is wanted first: the kill then waits for it.
+    pub(super) fn limit_snapshot_wanted(&self, what: &str) -> bool {
+        self.hold_for_exit_snapshot(true, || format!("{what}-time limit"))
+    }
+
+    /// The at-exit snapshot's trigger: a request is made for it if one is
+    /// wanted (`failed`: the run is failing), and whatever is held for it
+    /// stays held (`true`) until it has been taken.
+    fn hold_for_exit_snapshot(&self, failed: bool, reason: impl FnOnce() -> String) -> bool {
+        let mut st = self.snap.state.lock().unwrap();
+        if st.at_exit_in_flight {
+            return true;
+        }
+        if st.at_exit.is_none() || (st.at_exit_failure_only && !failed) {
+            return false;
+        }
+        // Another request is being served first: hold on, and ask after it.
+        if st.request.is_some() {
+            return true;
+        }
+        let (sink, mut opts) = st.at_exit.take().expect("checked");
+        opts.reason = reason();
         let id = st.next_id;
         st.next_id += 1;
         st.request = Some(Request {
-            sink,
+            sink: Some(sink),
             opts,
             stop: false,
             id,
             busy: 0,
+            at_exit: true,
         });
+        st.at_exit_in_flight = true;
         // Nobody waits on this one: its outcome goes to `at_exit_result`.
         st.at_exit_result = None;
         self.snap
             .pending
             .store(true, std::sync::atomic::Ordering::Release);
+        self.snap.cv.notify_all();
         true
     }
 
@@ -565,8 +677,12 @@ impl Kernel {
             return false;
         };
         drop(st);
-        let result = self.snapshot_now(&mut req.sink, &req.opts);
-        let result = result.and_then(|()| req.sink.flush().map_err(SnapshotError::Io));
+        let result = match req.sink.as_mut() {
+            Some(sink) => self
+                .snapshot_now(sink, &req.opts)
+                .and_then(|()| sink.flush().map_err(SnapshotError::Io)),
+            None => Ok(()),
+        };
         let mut st = self.snap.state.lock().unwrap();
         if let Err(SnapshotError::Busy(_)) = &result
             && req.busy < BUSY_TRIES
@@ -579,11 +695,14 @@ impl Kernel {
         }
         self.snap.pending.store(false, Ordering::Release);
         let stop = req.stop && result.is_ok();
-        if req.opts.reason.starts_with("exit") {
+        if req.at_exit {
             st.at_exit_result = Some(result);
+            st.at_exit_in_flight = false;
         } else {
             st.results.insert(req.id, result);
         }
+        // The sink is done with: a file is closed, a socket sees its end.
+        drop(req);
         self.snap.cv.notify_all();
         drop(st);
         // The tasks parked when it was taken look again (their waits were
@@ -1172,6 +1291,7 @@ impl Kernel {
                 .map(|u| (u.hostname.clone(), u.domainname.clone())),
             net: Some(self.net.lock().unwrap().snapshot_image()),
             time_used: self.time_used(),
+            stdin_unread: Bytes(self.stdin.unread()),
         };
         drop(sh);
 
@@ -1412,7 +1532,11 @@ impl Kernel {
         let resources = crate::resources::Resources::new(ncpus, ram)
             .with_max_cpus(max_cpus.max(ncpus))
             .with_max_memory(manifest.max_memory.max(ram));
-        let egress = Self::restore_egress(&machine, opts.egress, opts.force)?;
+        let egress = if opts.loopback_only && opts.egress.is_none() {
+            None
+        } else {
+            Self::restore_egress(&machine, opts.egress, opts.force)?
+        };
 
         // The filesystems, then the mount table over them.
         let nfs = machine.filesystems as usize;
@@ -1933,6 +2057,7 @@ impl Kernel {
         sh.pids_wrapped = m.pids_wrapped;
         sh.memfd_seq = m.memfd_seq;
         sh.stdin_closed = m.stdin_closed;
+        self.stdin.preload(&m.stdin_unread.0);
         if let Some((hostname, domainname)) = &m.uts {
             sh.uts_namespaces.insert(
                 0,

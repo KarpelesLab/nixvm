@@ -43,6 +43,7 @@ mod fcntl;
 mod fd;
 mod fs_ext;
 mod futex;
+mod hostio;
 mod hwbp;
 mod ipc;
 mod mem_syscalls;
@@ -2216,6 +2217,9 @@ pub struct Kernel {
     /// Snapshot requests, and whether a scheduler runs the machine (see
     /// [`snapshot`]).
     snap: Arc<snapshot::SnapCtl>,
+    /// The guest's stdin when it's the host's (not the interactive
+    /// terminal), read off this thread (see [`hostio`]).
+    stdin: hostio::HostStdin,
     /// The backend the guest runs on and the CPU it can see there, as a
     /// snapshot records them ([`Kernel::set_guest_cpu`]).
     backend_name: &'static str,
@@ -2227,7 +2231,6 @@ pub struct Kernel {
 /// so a field here is reached as `sh.<field>` instead of `self.<field>`.
 #[allow(clippy::struct_excessive_bools)] // independent one-shot flags, not a state enum
 pub(super) struct Shared {
-    stdin: Box<dyn Read + Send>,
     stdout: Box<dyn Write + Send>,
     stderr: Box<dyn Write + Send>,
     /// Buffered terminal input for interactive mode (see [`Kernel::feed_stdin`]).
@@ -2833,6 +2836,9 @@ impl Kernel {
         let cpu_quotas = cgroups.lock().unwrap().quota_gate();
         let net = Net::default();
         let io_events = net.io_events();
+        let snap: Arc<snapshot::SnapCtl> = Arc::default();
+        let stdin = hostio::HostStdin::new(Box::new(std::io::stdin()));
+        stdin.set_waker(Arc::clone(&snap));
         Self {
             pids: pids.clone(),
             users: users.clone(),
@@ -2902,11 +2908,11 @@ impl Kernel {
             orphan_seq: AtomicU64::new(0),
             open_pins: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(fcntl::FileLocks::default()),
-            snap: Arc::default(),
+            snap,
+            stdin,
             backend_name: "unknown",
             guest_cpu: crate::vcpu::CpuFeatures::INTERP,
             shared: Mutex::new(Shared {
-                stdin: Box::new(std::io::stdin()),
                 stdout: Box::new(std::io::stdout()),
                 stderr: Box::new(std::io::stderr()),
                 memfd_seq: 0,
@@ -2957,7 +2963,12 @@ impl Kernel {
     }
     /// Redirect the source backing guest fd 0 (`stdin`).
     pub fn set_stdin(&mut self, r: Box<dyn Read + Send>) {
-        self.shared.get_mut().unwrap().stdin = r;
+        // What was read from the old one and not taken yet (a restored
+        // machine's, from its snapshot) comes first.
+        let unread = self.stdin.unread();
+        self.stdin = hostio::HostStdin::new(r);
+        self.stdin.preload(&unread);
+        self.stdin.set_waker(Arc::clone(&self.snap));
     }
 
     /// Send the kernel's [notices](notice::Notice) — limits reached, guest
@@ -3242,7 +3253,7 @@ impl Kernel {
     /// takes input from the user whenever they give it), or a GPU a task
     /// waits on.
     fn host_io_pending(&self) -> bool {
-        self.host_polled_io() || self.host_waited_io()
+        self.host_polled_io() || self.host_waited_io() || self.stdin.busy()
     }
 
     /// The part of [`Kernel::host_io_pending`] nothing wakes the scheduler
@@ -9406,15 +9417,27 @@ impl Kernel {
                 n as i64
             }
             Some(Fd::Stdin | Fd::Tty) => {
-                let mut tmp = vec![0u8; count.min(1 << 20) as usize];
-                match sh.stdin.read(&mut tmp) {
-                    Ok(n) => {
-                        if mem.write(buf, &tmp[..n]).is_err() {
+                // Off this thread: a read with nothing there blocks (re-traps)
+                // instead of holding the machine in the host kernel.
+                if count == 0 {
+                    return 0;
+                }
+                match self
+                    .stdin
+                    .read(count.min(1 << 20) as usize, &|| self.snap.pending())
+                {
+                    hostio::HostRead::Data(bytes) => {
+                        if mem.write(buf, &bytes).is_err() {
                             return err(Errno::EFAULT);
                         }
-                        n as i64
+                        bytes.len() as i64
                     }
-                    Err(_) => err(Errno::EIO),
+                    hostio::HostRead::Eof => 0,
+                    hostio::HostRead::Error => err(Errno::EIO),
+                    hostio::HostRead::Pending => {
+                        cx.block = true;
+                        0
+                    }
                 }
             }
             _ => err(Errno::EBADF),
@@ -10564,6 +10587,10 @@ impl Kernel {
         let used = self.total_cpu_ns.load(Relaxed);
         let out_of_cpu = cpu.is_some_and(|c| u128::from(used) >= c.as_nanos());
         if !out_of_wall && !out_of_cpu {
+            return;
+        }
+        // A snapshot wanted as the run fails is taken first (the kill waits).
+        if self.limit_snapshot_wanted(if out_of_wall { "wall" } else { "cpu" }) {
             return;
         }
         self.limit_hit.store(true, Relaxed);
