@@ -410,6 +410,21 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_defers_changes_until_it_goes() {
+        let r = Resources::new(1, 0).with_max_cpus(4);
+        let held = r.hold();
+        let resizer = {
+            let r = r.clone();
+            std::thread::spawn(move || r.set_cpus(3))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(r.cpus(), 1, "changed under a hold");
+        drop(held);
+        resizer.join().unwrap().unwrap();
+        assert_eq!(r.cpus(), 3);
+    }
+
+    #[test]
     fn memory_grows_and_shrinks_in_a_running_pool() {
         const MIB: u64 = 1 << 20;
         let mem = GuestMemory::new_growable(0x1000_0000, 256 * MIB, 32 * MIB, 128 * MIB);

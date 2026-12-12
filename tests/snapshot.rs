@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nixvm::Arch;
+use nixvm::Resources;
 use nixvm::fs::{DevFs, MountFs, MountTable, ProcFs, TmpFs};
 use nixvm::kernel::{Kernel, RestoreOptions, SnapshotOptions};
 use nixvm::loader::{ProcessSpec, load_static_for_cpu};
@@ -126,6 +127,11 @@ struct Boot {
 }
 
 fn boot(elf: &[u8], backend: Box<dyn Backend>, ncpus: usize) -> Boot {
+    boot_with(elf, backend, Resources::new(ncpus, 256 << 20))
+}
+
+/// [`boot`], with the CPUs and memory `res` says (and room to change them).
+fn boot_with(elf: &[u8], backend: Box<dyn Backend>, res: Resources) -> Boot {
     let mut root = TmpFs::new();
     root.create("prog", 0o755).unwrap();
     root.write_at("prog", 0, elf).unwrap();
@@ -136,8 +142,13 @@ fn boot(elf: &[u8], backend: Box<dyn Backend>, ncpus: usize) -> Boot {
     mounts.mount("/", Box::new(root));
     mounts.mount("/tmp", Box::new(TmpFs::new()));
     mounts.mount("/dev", Box::new(DevFs::new()));
-    mounts.mount("/proc", Box::new(ProcFs::new(ncpus)));
-    let mut mem = GuestMemory::with_default_layout(256 << 20);
+    mounts.mount("/proc", Box::new(ProcFs::with_resources(res.clone())));
+    let mut mem = GuestMemory::new_growable(
+        nixvm::vcpu::mem::DEFAULT_GUEST_BASE,
+        nixvm::vcpu::mem::DEFAULT_GUEST_VSIZE,
+        res.memory(),
+        res.max_memory(),
+    );
     mem.set_guest_arch(Arch::X86_64).unwrap();
     let spec = ProcessSpec::new(vec!["/prog".to_string()], vec!["PATH=/".to_string()]);
     let img = load_static_for_cpu(&mut mem, elf, &spec, &backend.cpu_features()).unwrap();
@@ -155,7 +166,7 @@ fn boot(elf: &[u8], backend: Box<dyn Backend>, ncpus: usize) -> Boot {
     kernel.set_cmdline(["/prog"]);
     kernel.set_heap(img.program_break, mid);
     kernel.set_mmap_area(img.stack_bottom, mid);
-    kernel.set_ncpus(ncpus);
+    kernel.set_resources(res);
     mem.calibrate_vdso(vcpu.as_ref());
     Boot {
         kernel,
@@ -302,6 +313,111 @@ fn threads_restore_in_process_and_across_backends() {
     // Taken from the SMP scheduler, restored on the serial one and back.
     round_trip("snap_threads", "kvm", 3, &["kvm", "interp"]);
     round_trip("snap_threads", "interp", 2, &["interp"]);
+}
+
+/// A machine resized as it ran is snapshot with its CPUs and memory, and the
+/// room it had to change them; restored, it has them again (or what the
+/// restore asks for), and can still be resized.
+#[test]
+fn resources_survive_a_snapshot() {
+    setup_env();
+    let Some(elf) = program("snap_threads") else {
+        return;
+    };
+    const MIB: u64 = 1 << 20;
+    for name in backends() {
+        let Some(b) = backend(name) else { continue };
+        let (code, want) = run_plain(&elf, backend(name).unwrap(), 1);
+        let res = Resources::new(1, 256 * MIB)
+            .with_max_cpus(3)
+            .with_max_memory(512 * MIB);
+        let Boot {
+            mut kernel,
+            vcpu,
+            mem,
+            out,
+            _backend,
+        } = boot_with(&elf, b, res.clone());
+        let handle = kernel.snapshot_handle();
+        let snap = Out::default();
+        std::thread::scope(|s| {
+            let run = s.spawn(|| kernel.run(vcpu, mem));
+            wait_ready(&out);
+            res.set_cpus(2).unwrap();
+            res.set_memory(384 * MIB).unwrap();
+            // Resizes racing the snapshot: each lands whole, before or after.
+            let racer = s.spawn(|| {
+                for i in 0..200 {
+                    let _ = res.set_cpus(1 + i % 3);
+                }
+                res.set_cpus(2).unwrap();
+            });
+            handle
+                .request(Box::new(snap.clone()), SnapshotOptions::default(), true)
+                .expect("snapshot");
+            racer.join().unwrap();
+            let r = run.join().unwrap();
+            assert!(matches!(r, Err(VcpuError::Stopped)), "{r:?}");
+        });
+        let bytes = snap.0.lock().unwrap().clone();
+        let m = nixvm::snapshot::info(&bytes[..]).unwrap().manifest;
+        assert!((1..=3).contains(&m.ncpus), "{name}: {}", m.ncpus);
+        assert_eq!(
+            (m.max_cpus, m.memory, m.max_memory),
+            (3, 384 * MIB, 512 * MIB),
+            "{name}"
+        );
+
+        // As it was: resizable within the same room.
+        let mut r = Kernel::restore(
+            &bytes[..],
+            RestoreOptions::default().backend(backend(name).unwrap()),
+        )
+        .expect("restore");
+        let rres = r.kernel.resources().clone();
+        assert_eq!(
+            (
+                rres.cpus(),
+                rres.max_cpus(),
+                rres.memory(),
+                rres.max_memory()
+            ),
+            (m.ncpus as usize, 3, 384 * MIB, 512 * MIB),
+            "{name}"
+        );
+        rres.set_cpus(3).unwrap();
+        let o = Out::default();
+        r.kernel.set_stdout(Box::new(o.clone()));
+        r.kernel.set_stderr(Box::new(o.clone()));
+        r.kernel.set_stdin(Box::new(std::io::empty()));
+        let got = r.kernel.resume().expect("resume");
+        assert_eq!(rres.memory(), 384 * MIB, "{name}");
+        let before = out.text();
+        assert_eq!(
+            (got, format!("{before}{}", o.text())),
+            (code, want.clone()),
+            "{name}"
+        );
+
+        // With more than it had room for: that's the new room.
+        let opts = RestoreOptions::default()
+            .backend(backend(name).unwrap())
+            .ncpus(4)
+            .mem_bytes(640 * MIB);
+        let r = Kernel::restore(&bytes[..], opts).expect("restore bigger");
+        let rres = r.kernel.resources();
+        assert_eq!(
+            (
+                rres.cpus(),
+                rres.max_cpus(),
+                rres.memory(),
+                rres.max_memory()
+            ),
+            (4, 4, 640 * MIB, 640 * MIB),
+            "{name}"
+        );
+        eprintln!("{name}: resources kept across the snapshot");
+    }
 }
 
 /// Stopping a machine for a snapshot over and over, and letting it carry on,
@@ -520,6 +636,13 @@ fn the_v1_fixture_still_restores() {
         // Its monotonic clock is the one of the host it was made on.
         let mut r = Kernel::restore(FIXTURE, RestoreOptions::default().backend(b).force(true))
             .expect("restore the fixture");
+        // It predates resizing: its CPUs and RAM are what it had, no room
+        // for more.
+        let res = r.kernel.resources().clone();
+        assert_eq!(info.manifest.max_cpus, 0);
+        assert_eq!(res.max_cpus(), info.manifest.ncpus as usize);
+        assert_eq!(res.cpus(), info.manifest.ncpus as usize);
+        assert_eq!(res.memory(), res.max_memory());
         let out = Out::default();
         r.kernel.set_stdout(Box::new(out.clone()));
         let code = r.kernel.resume().unwrap();
