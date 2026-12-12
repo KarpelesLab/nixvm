@@ -13405,6 +13405,9 @@ fn exec_arg_limit(stack_rlimit: u64) -> u64 {
     (STK_LIM / 4 * 3).min(stack_rlimit / 4).max(ARG_MAX)
 }
 
+/// `execve`'s `argv` and `envp`, as raw bytes.
+type ExecArgs = (Vec<Vec<u8>>, Vec<Vec<u8>>);
+
 /// Read `execve`'s `argv` and `envp` as Linux's `do_execveat_common` does:
 /// every string as raw bytes, each at most [`MAX_ARG_STRLEN`] long and all
 /// of them (with `filename` and a pointer apiece) within [`exec_arg_limit`],
@@ -13418,7 +13421,7 @@ fn read_exec_args(
     envp_ptr: u64,
     w: u64,
     stack_rlimit: u64,
-) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), Errno> {
+) -> Result<ExecArgs, Errno> {
     let limit = exec_arg_limit(stack_rlimit);
     // Linux counts both arrays, then fails with E2BIG if their pointers alone
     // fill the limit; stopping the count there gives the same answer without
@@ -18553,7 +18556,7 @@ mod tests {
         let argv = put_strings(&mut mem, 0x10_0000, &[b"sh", &long, &longest], 8);
         let (a, e) = read_exec_args(&mem, b"/bin/sh", argv, 0, 8, STACK_8M).unwrap();
         assert_eq!(a, vec![b"sh".to_vec(), long, longest]);
-        assert!(e.is_empty());
+        assert_eq!(e, Vec::<Vec<u8>>::new());
         // One byte more, or 129 KiB, is E2BIG.
         for n in [MAX_ARG_STRLEN as usize, 129 * 1024] {
             let mut mem = arg_mem();
