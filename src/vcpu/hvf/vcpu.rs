@@ -94,6 +94,11 @@ const CNTKCTL_EL1: u64 = 1 << 1;
 const CPSR_EL1H: u64 = 0x3C5;
 /// `CNTV_CTL_EL0.ENABLE` with `IMASK` clear.
 const VTIMER_ON: u64 = 1;
+/// `MDSCR_EL1.SS`: software step enabled (for EL0: `KDE` stays clear).
+const MDSCR_SS: u64 = 1;
+/// `PSTATE.SS` (`SPSR` bit 21): the step is active, not yet pending — the
+/// next instruction runs, then the software-step exception is taken.
+const PSTATE_SS: u64 = 1 << 21;
 
 /// The architectural user state of one guest thread.
 #[derive(Clone)]
@@ -223,6 +228,8 @@ struct Slot {
     ttbr1: u64,
     /// The [`FLUSH_GEN`] its last flush covered.
     flushed: u64,
+    /// The `MDSCR_EL1` loaded (software step on or off).
+    mdscr: u64,
 }
 
 impl Slot {
@@ -247,6 +254,7 @@ impl Slot {
             ttbr0: 0,
             ttbr1: 0,
             flushed: 0,
+            mdscr: 0,
         };
         for (reg, val) in [
             (HV_SYS_REG_SCTLR_EL1, SCTLR_EL1),
@@ -494,6 +502,8 @@ pub struct HvfVcpu {
     in_syscall: bool,
     /// Invalidate the VM's TLBs and instruction caches before the next entry.
     flush: bool,
+    /// A software step is armed ([`Vcpu::set_single_step`]).
+    single_step: bool,
     /// The `TTBR0_EL1` of the address space to run, set by `reconcile`.
     ttbr0: u64,
     /// Its pool's `TTBR1_EL1` (the vector page).
@@ -540,6 +550,7 @@ impl HvfVcpu {
             stale: Cell::new(Stale::NONE),
             in_syscall: false,
             flush: true,
+            single_step: false,
             ttbr0: 0,
             ttbr1: 0,
             quantum: crate::vcpu::preempt_quantum(),
@@ -585,6 +596,25 @@ impl HvfVcpu {
             let generation = FLUSH_GEN.load(Ordering::Acquire);
             if slot.flushed != generation {
                 self.flush = true;
+            }
+            // The software step: `MDSCR_EL1.SS`, and `PSTATE.SS` in the user
+            // state the entry writes (or the flush stub `eret`s to).
+            let mdscr = if self.single_step { MDSCR_SS } else { 0 };
+            if slot.mdscr != mdscr {
+                slot.set_sys(HV_SYS_REG_MDSCR_EL1, mdscr)?;
+                slot.mdscr = mdscr;
+            }
+            if !at_el1 {
+                let r = self.regs.get_mut();
+                let pstate = if self.single_step {
+                    r.pstate | PSTATE_SS
+                } else {
+                    r.pstate & !PSTATE_SS
+                };
+                if pstate != r.pstate {
+                    r.pstate = pstate;
+                    dirty.pc = true;
+                }
             }
             // A flush asked for (by another thread) while this vcpu is stopped
             // at EL1 waits for its next entry: going through the flush stub
@@ -728,7 +758,14 @@ impl HvfVcpu {
             0x15 => {
                 self.regs.get_mut().pc = pc.wrapping_sub(4);
                 self.in_syscall = true;
+                // The kernel reports a step over a syscall at its return.
+                self.single_step = false;
                 Exit::Syscall
+            }
+            // The software step: one user instruction done, ELR past it.
+            0x32 => {
+                self.single_step = false;
+                Exit::DebugTrap { pc, dr6: 1 << 14 }
             }
             // Data abort.
             0x24 => {
@@ -1066,6 +1103,10 @@ impl Vcpu for HvfVcpu {
     /// pending.
     fn async_signal_boundary(&self) -> bool {
         !self.in_syscall
+    }
+
+    fn set_single_step(&mut self, on: bool) {
+        self.single_step = on;
     }
 
     fn flush_tlb(&mut self) {

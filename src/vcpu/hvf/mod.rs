@@ -401,6 +401,31 @@ mod tests {
         assert_eq!(child_saw, 2222);
     }
 
+    /// An armed single step runs one user instruction and stops with a
+    /// debug trap past it (what `PTRACE_SINGLESTEP` needs); unarmed, the
+    /// guest runs on.
+    #[test]
+    #[ignore = "requires the hypervisor entitlement + codesign; run scripts/hvf-test.sh"]
+    fn a_single_step_runs_one_instruction() {
+        let Some(backend) = backend() else { return };
+        // add x1, x1, #1 ; add x1, x1, #1 ; add x1, x1, #1 ; svc
+        let mut mem = guest(&[0x9100_0421, 0x9100_0421, 0x9100_0421, SVC], Prot::rx());
+        let mut v = backend.new_vcpu(BASE, BASE + 0x8000).unwrap();
+        for n in 1..=2u64 {
+            v.set_single_step(true);
+            assert_eq!(
+                v.run(&mut mem).unwrap(),
+                Exit::DebugTrap {
+                    pc: BASE + 4 * n,
+                    dr6: 1 << 14
+                }
+            );
+            assert_eq!(v.reg(1), n, "one instruction per step");
+        }
+        assert_eq!(v.run(&mut mem).unwrap(), Exit::Syscall, "unarmed: runs on");
+        assert_eq!(v.reg(1), 3);
+    }
+
     /// A vcpu that runs on thread A, then on thread B, then on A again
     /// carries on from what it did on B: A's `hv_vcpu`, which ran nothing in
     /// between, still holds its registers from before, and must reload them.
