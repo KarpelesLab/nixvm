@@ -424,6 +424,23 @@ pub fn write_vvar(
     phys.write(pa + vvar::BASE_WALL_NS, &base_wall_ns.to_le_bytes());
 }
 
+/// Move the vvar page's `base_mono_ns` by `by_ns`: the vDSO's
+/// `CLOCK_MONOTONIC` moves with it (one aligned 8-byte store, so a reader
+/// sees the old or the new base).
+pub fn shift_vvar_monotonic(phys: &PhysMem, by_ns: i64) {
+    use super::vdso::vvar;
+    let at = frame_pa(VVAR_FIDX) + vvar::BASE_MONO_NS;
+    let mut b = [0u8; 8];
+    phys.read(at, &mut b);
+    let base = u64::from_le_bytes(b).wrapping_add_signed(by_ns);
+    phys.write(at, &base.to_le_bytes());
+}
+
+/// The physical frame of the 64-bit vDSO image.
+pub(crate) fn vdso_frame() -> u64 {
+    frame_pa(VDSO_FIDX)
+}
+
 /// The physical frame of the vvar page, which the 32-bit vDSO maps too
 /// ([`super::mem::GuestMemory::map_vvar`]).
 pub(crate) fn vvar_frame() -> u64 {

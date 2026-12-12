@@ -275,6 +275,12 @@ pub struct GuestMemory {
     /// The frames backing the LDT at [`ctrl::LDT_VA`] in this address space,
     /// for a hardware vcpu: one per page of descriptors.
     ldt_frames: Vec<u64>,
+    /// The frame of the 64-bit vDSO image a restored process carried over
+    /// from the nixvm that took its snapshot, when that differs from this
+    /// one's: mapped at [`ctrl::VDSO_VA`] in place of the control block's
+    /// (the process holds pointers into it), kept by `fork`, dropped by
+    /// `execve`. 0: the current one.
+    vdso_carried: u64,
     /// Where this process's 32-bit vDSO is mapped (0: it has none), whose
     /// `int $0x80` landing pad a fast 32-bit system call returns to.
     vdso32: u64,
@@ -421,16 +427,80 @@ impl GuestMemory {
     /// backend that can't calibrate (the interpreters): the guest then falls
     /// back to the `clock_gettime` syscall.
     pub fn calibrate_vdso(&self, vcpu: &dyn crate::vcpu::Vcpu) {
+        self.calibrate_vdso_at(vcpu, 0);
+    }
+
+    /// [`Self::calibrate_vdso`] for a machine whose monotonic clock is the
+    /// host's moved by `mono_offset_ns` (a restored one's).
+    pub fn calibrate_vdso_at(&self, vcpu: &dyn crate::vcpu::Vcpu, mono_offset_ns: i64) {
         if let Some(c) = vcpu.vdso_calibration() {
             crate::vcpu::ctrl::write_vvar(
                 &self.phys_arc(),
                 c.mult,
                 c.shift,
                 c.base_tsc,
-                c.base_mono_ns,
+                c.base_mono_ns.wrapping_add_signed(mono_offset_ns),
                 c.base_wall_ns,
             );
         }
+    }
+
+    /// The 64-bit vDSO image this address space's processes see at
+    /// [`ctrl::VDSO_VA`] (a carried-over one, or this nixvm's).
+    #[must_use]
+    pub fn vdso_image(&self) -> Vec<u8> {
+        let pa = if self.vdso_carried != 0 {
+            self.vdso_carried
+        } else {
+            ctrl::vdso_frame()
+        };
+        let mut page = vec![0u8; PAGE_SIZE as usize];
+        self.phys.read(pa, &mut page);
+        page
+    }
+
+    /// Give this address space the 64-bit vDSO `image` (one page, from a
+    /// snapshot) in place of this nixvm's, if it differs: the restored
+    /// processes hold pointers into it. `execve` brings back the current one.
+    pub fn carry_vdso(&mut self, image: &[u8]) -> Result<(), MemError> {
+        if image.len() != PAGE_SIZE as usize {
+            return Err(MemError::Unmapped(ctrl::VDSO_VA));
+        }
+        if image == self.vdso_image().as_slice() {
+            return Ok(());
+        }
+        let mut fa = lock_fa(&self.fa, self.memcg);
+        let frame = if self.vdso_carried != 0 {
+            self.vdso_carried
+        } else {
+            let f = fa
+                .alloc(&self.phys)
+                .ok_or(MemError::NoMemory(ctrl::VDSO_VA))?;
+            match self
+                .space
+                .map(ctrl::VDSO_VA, f, Prot::rx(), false, &mut fa, &self.phys)
+            {
+                Ok(Some(old)) => fa.free(old), // the control block's: pinned
+                Ok(None) => {}
+                Err(_) => {
+                    fa.free(f);
+                    return Err(MemError::NoMemory(ctrl::VDSO_VA));
+                }
+            }
+            f
+        };
+        self.phys.write(frame, image);
+        self.vdso_carried = frame;
+        drop(fa);
+        mark_tlb_dirty!(self);
+        self.icache_dirty = true;
+        Ok(())
+    }
+
+    /// Move the vDSO's monotonic clock by `by_ns` (the machine's monotonic
+    /// clock was moved by as much).
+    pub fn shift_vdso_monotonic(&self, by_ns: i64) {
+        crate::vcpu::ctrl::shift_vvar_monotonic(&self.phys, by_ns);
     }
 
     /// Reserve a guest address space whose *virtual* extent (`[base, base+vsize)`)
@@ -521,6 +591,7 @@ impl GuestMemory {
             shrink_seen: SHRINK_EPOCH.load(std::sync::atomic::Ordering::Acquire),
             ldt: Arc::from([]),
             ldt_frames: Vec::new(),
+            vdso_carried: 0,
             vdso32: 0,
             fast32: crate::vcpu::vdso32::FastEntry::Int80,
             ia32: false,
@@ -2754,6 +2825,22 @@ impl GuestMemory {
             // sides.
             ctrl::map_into(&mut self.space, &mut fa, &self.phys);
             ctrl::map_into(&mut child, &mut fa, &self.phys);
+            // A carried-over vDSO stays on both sides: `map_into` replaced
+            // the two leaves without dropping their references (the parent's
+            // own and the one `fork_cow` took for the child), which the
+            // republished leaves hold again.
+            if self.vdso_carried != 0 {
+                for s in [&mut self.space, &mut child] {
+                    let _ = s.map(
+                        ctrl::VDSO_VA,
+                        self.vdso_carried,
+                        Prot::rx(),
+                        false,
+                        &mut fa,
+                        &self.phys,
+                    );
+                }
+            }
             // The kernel stack must be private per address space, not CoW-shared:
             // give the parent and child each a fresh frame (each `install_kstack`
             // releases the CoW-shared kstack `fork_cow` handed it). Its contents
@@ -2854,6 +2941,7 @@ impl GuestMemory {
             shrink_seen: self.shrink_seen,
             ldt: Arc::clone(&self.ldt),
             ldt_frames: child_ldt,
+            vdso_carried: self.vdso_carried,
             vdso32: self.vdso32,
             fast32: self.fast32,
             ia32: self.ia32,
@@ -2870,6 +2958,7 @@ impl GuestMemory {
         self.reset_space();
         self.ldt = Arc::from([]);
         self.ldt_frames.clear();
+        self.vdso_carried = 0;
         self.vdso32 = 0;
         self.ia32 = false;
         self.arm32 = false;
@@ -3227,6 +3316,54 @@ mod tests {
             m.read_u32(0x0_0000),
             Err(MemError::OutOfBounds(_))
         ));
+    }
+
+    /// A restored process keeps the vDSO image it had (an older nixvm's), in
+    /// its children too; `execve` gives it this nixvm's again, and the
+    /// machine's other processes never see it.
+    #[test]
+    fn a_carried_vdso_is_kept_by_fork_and_dropped_by_exec() {
+        let mut m =
+            GuestMemory::new_growable(DEFAULT_GUEST_BASE, DEFAULT_GUEST_VSIZE, 64 << 20, 64 << 20);
+        let current = m.vdso_image();
+        assert_eq!(&current[..4], b"\x7fELF");
+        let free0 = m.allocator().lock().unwrap().free_count();
+        let mut old = current.clone();
+        old[PAGE_SIZE as usize - 1] = 0xAB; // an older nixvm's
+        m.carry_vdso(&old).unwrap();
+        assert_eq!(m.vdso_image(), old);
+        assert_eq!(
+            m.read_vec(ctrl::VDSO_VA + PAGE_SIZE - 1, 1).unwrap(),
+            [0xAB]
+        );
+        assert!(m.can_exec(ctrl::VDSO_VA));
+        // The same image again changes nothing.
+        m.carry_vdso(&old).unwrap();
+        let mut child = m.try_fork().unwrap();
+        assert_eq!(
+            child.read_vec(ctrl::VDSO_VA + PAGE_SIZE - 1, 1).unwrap(),
+            [0xAB]
+        );
+        assert_eq!(
+            m.read_vec(ctrl::VDSO_VA + PAGE_SIZE - 1, 1).unwrap(),
+            [0xAB]
+        );
+        // Another space forked off and exec'd has the current one.
+        child.exec_reset();
+        assert_eq!(child.vdso_image(), current);
+        assert_eq!(child.read_vec(ctrl::VDSO_VA, 4).unwrap(), b"\x7fELF");
+        assert_eq!(
+            child.read_vec(ctrl::VDSO_VA + PAGE_SIZE - 1, 1).unwrap(),
+            [current[PAGE_SIZE as usize - 1]]
+        );
+        child.retire();
+        drop(child);
+        m.exec_reset();
+        assert_eq!(m.vdso_image(), current);
+        // The carried frame went back to the pool with the last mapping.
+        let fa = m.allocator();
+        let free = fa.lock().unwrap().free_count();
+        assert!(free + 4 >= free0, "{free} free, {free0} before");
     }
 
     #[test]

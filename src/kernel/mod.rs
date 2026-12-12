@@ -2033,6 +2033,8 @@ pub struct Kernel {
     rt_seen: std::sync::atomic::AtomicBool,
     /// The offsets of each time namespace that has any.
     time_offsets: Mutex<BTreeMap<u32, userns::TimeNs>>,
+    /// The machine's monotonic clock (see [`time::GuestClock`]).
+    mono: time::GuestClock,
     /// Growth on the host's disk (see [`crate::limits::Limits::disk_bytes`]).
     disk_quota: Arc<crate::limits::Quota>,
     /// The VM's `(cpu, wall)` time ceilings.
@@ -2830,6 +2832,7 @@ impl Kernel {
             cpu_quotas: cpu_quotas.clone(),
             rt_seen: std::sync::atomic::AtomicBool::new(false),
             time_offsets: Mutex::new(BTreeMap::new()),
+            mono: time::GuestClock::default(),
             memory_quota,
             disk_quota,
             time_limits: Mutex::new((limits.cpu_time, limits.wall_time)),
@@ -6484,7 +6487,9 @@ impl Kernel {
             Sysno::SchedGetPriorityMax => self.sys_sched_priority_bound(args[0], true),
             Sysno::SchedGetPriorityMin => self.sys_sched_priority_bound(args[0], false),
             Sysno::Getrusage => self.sys_getrusage(cx, args[0], args[1], mem),
-            Sysno::Sysinfo => sys_misc::sys_sysinfo(args[0], self.resources.memory_usage(), mem),
+            Sysno::Sysinfo => {
+                sys_misc::sys_sysinfo(args[0], self.resources.memory_usage(), self.uptime(cx), mem)
+            }
             Sysno::Times => self.sys_times(cx, args[0], mem),
             Sysno::Getcpu => sys_misc::sys_getcpu(cx.cur.cpu, args[0], args[1], mem),
             Sysno::Capget => self.sys_capget(sh, cx, args[0], args[1], mem),
@@ -13543,10 +13548,7 @@ impl Kernel {
             let dl = if abstime {
                 // `want` is an absolute time on `clock_id`; convert to how long
                 // remains, then to a wall-clock deadline the scheduler tracks.
-                let clock_now = clock
-                    .now(self.time_offsets_for(cx))
-                    .unwrap_or_default()
-                    .as_nanos();
+                let clock_now = self.guest_clock(clock, cx).unwrap_or_default().as_nanos();
                 if want <= clock_now {
                     return 0; // the absolute deadline already passed
                 }

@@ -102,6 +102,7 @@ impl Kernel {
     /// Seed (on the first run of a timed wait) or fetch the wall-clock
     /// deadline of the caller's futex wait. `Err` for a malformed timespec.
     fn futex_deadline(
+        &self,
         cx: &mut ServiceCtx,
         t: Timeout,
         mem: &GuestMemory,
@@ -127,7 +128,11 @@ impl Kernel {
         } else if realtime {
             want
         } else {
-            let mono = crate::clock::now_monotonic().as_nanos();
+            // `CLOCK_MONOTONIC` as the caller reads it (its time namespace).
+            let mono = self
+                .guest_clock(super::time::Clock::Monotonic, cx)
+                .unwrap_or_default()
+                .as_nanos();
             now + want.saturating_sub(mono)
         };
         cx.cur.wake_deadline = Some(dl);
@@ -258,7 +263,7 @@ impl Kernel {
             Self::futex_done(cx);
             return 0;
         }
-        let deadline = match Self::futex_deadline(cx, timeout, mem) {
+        let deadline = match self.futex_deadline(cx, timeout, mem) {
             Ok(d) => d,
             Err(e) => return e,
         };
@@ -485,7 +490,7 @@ impl Kernel {
         let Some(timeout) = timeout else {
             return err(Errno::EAGAIN); // trylock on a held lock
         };
-        let deadline = match Self::futex_deadline(cx, timeout, mem) {
+        let deadline = match self.futex_deadline(cx, timeout, mem) {
             Ok(d) => d,
             Err(e) => return e,
         };
@@ -604,7 +609,7 @@ impl Kernel {
                 Err(e) => return e,
             }
         }
-        let deadline = match Self::futex_deadline(cx, Timeout::Absolute(timeout, clock == 0), mem) {
+        let deadline = match self.futex_deadline(cx, Timeout::Absolute(timeout, clock == 0), mem) {
             Ok(d) => d,
             Err(e) => return e,
         };

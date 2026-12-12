@@ -180,19 +180,21 @@ impl Clock {
         matches!(self, Self::RealtimeAlarm | Self::BoottimeAlarm)
     }
 
-    /// What a clock that isn't a CPU clock reads now, in a time namespace
-    /// with `offsets` (which move `CLOCK_MONOTONIC`'s three and
-    /// `CLOCK_BOOTTIME`'s two). The machine never suspends, so boot time is
-    /// monotonic time. `None` for a CPU clock or a clock device.
-    pub(super) fn now(self, offsets: TimeOffsets) -> Option<Duration> {
-        let mono = crate::clock::now_monotonic;
+    /// What a clock that isn't a CPU clock reads now, given the machine's
+    /// monotonic clock reading `mono` ([`Kernel::guest_monotonic`]), in a
+    /// time namespace with `offsets` (which move `CLOCK_MONOTONIC`'s three
+    /// and `CLOCK_BOOTTIME`'s two). The machine never suspends — a restored
+    /// snapshot's clock carries on from where it stopped, like a paused VM's
+    /// — so boot time is monotonic time. `None` for a CPU clock or a clock
+    /// device.
+    pub(super) fn now(self, mono: Duration, offsets: TimeOffsets) -> Option<Duration> {
         Some(match self {
             Self::Realtime | Self::RealtimeCoarse | Self::RealtimeAlarm => host_now(),
             Self::Tai => host_now() + Duration::from_secs(TAI_OFFSET_S),
             Self::Monotonic | Self::MonotonicRaw | Self::MonotonicCoarse => {
-                super::offset_clock(mono(), offsets.monotonic)
+                super::offset_clock(mono, offsets.monotonic)
             }
-            Self::Boottime | Self::BoottimeAlarm => super::offset_clock(mono(), offsets.boottime),
+            Self::Boottime | Self::BoottimeAlarm => super::offset_clock(mono, offsets.boottime),
             Self::ProcessCpu | Self::ThreadCpu | Self::Cpu(_) | Self::Fd => return None,
         })
     }
@@ -222,7 +224,77 @@ fn from_ns(ns: u128) -> Duration {
     Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
 }
 
+/// The machine's monotonic clock: the host's, moved by an offset a restore
+/// sets so the guest's `CLOCK_MONOTONIC` (and `BOOTTIME`, and the raw and
+/// coarse ones) carries on from the snapshot's reading on any host — one
+/// whose own monotonic clock is behind it included. Zero for a machine that
+/// was booted, not restored. Every guest-visible reading of these clocks goes
+/// through [`Kernel::guest_monotonic`]: the system calls, absolute deadlines
+/// (`clock_nanosleep`, `futex`, timerfds, POSIX timers), `/proc/uptime`,
+/// `sysinfo`, `times`, and the vDSO's vvar page (its `base_mono_ns`).
+#[derive(Debug, Default)]
+pub(super) struct GuestClock {
+    offset_ns: std::sync::atomic::AtomicI64,
+}
+
+impl GuestClock {
+    /// The offset (ns) added to the host's monotonic clock.
+    pub(super) fn offset_ns(&self) -> i64 {
+        self.offset_ns.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn set_offset_ns(&self, ns: i64) {
+        self.offset_ns
+            .store(ns, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The machine's monotonic clock now.
+    pub(super) fn now(&self) -> Duration {
+        super::offset_clock(crate::clock::now_monotonic(), self.offset_ns())
+    }
+
+    /// The offset that makes the clock read `at_ns` now, on this host.
+    pub(super) fn offset_to_read(at_ns: u64) -> i64 {
+        let host = i128::try_from(crate::clock::now_monotonic().as_nanos()).unwrap_or(i128::MAX);
+        let off = i128::from(at_ns) - host;
+        i64::try_from(off).unwrap_or(if off < 0 { i64::MIN } else { i64::MAX })
+    }
+}
+
 impl Kernel {
+    /// The machine's `CLOCK_MONOTONIC` (outside any time namespace): the
+    /// host's, carried on from a restored snapshot's ([`GuestClock`]).
+    pub(super) fn guest_monotonic(&self) -> Duration {
+        self.mono.now()
+    }
+
+    /// What `clock` (not a CPU clock) reads now for the task `cx`: the
+    /// machine's clocks, in its time namespace.
+    pub(super) fn guest_clock(&self, clock: Clock, cx: &ServiceCtx) -> Option<Duration> {
+        clock.now(self.guest_monotonic(), self.time_offsets_for(cx))
+    }
+
+    /// The time since boot as `cx` reads it (`CLOCK_BOOTTIME`, in its time
+    /// namespace): `sysinfo`'s and `/proc/uptime`'s.
+    pub(super) fn uptime(&self, cx: &ServiceCtx) -> Duration {
+        self.guest_clock(Clock::Boottime, cx).unwrap_or_default()
+    }
+
+    /// Move the machine's monotonic clock forward by `d`, as if that much
+    /// more time had gone by (the vDSO's calibration with it). A test hook:
+    /// a snapshot taken after it reads further ahead than this host's own
+    /// monotonic clock, as one from a host up for longer would.
+    #[doc(hidden)]
+    pub fn advance_monotonic_for_test(&self, d: Duration) {
+        let by = i64::try_from(d.as_nanos()).unwrap_or(i64::MAX);
+        self.mono
+            .set_offset_ns(self.mono.offset_ns().saturating_add(by));
+        let sh = self.shared.lock().unwrap();
+        if let Some(space) = sh.spaces.first() {
+            space.lock().unwrap().shift_vdso_monotonic(by);
+        }
+    }
+
     /// Whose time CPU clock `c` reads, as Linux's `pid_for_clock` finds it:
     /// the caller (pid 0), a thread of the caller's own group, or a process
     /// by its leader's pid — or by the caller's own thread id, for
@@ -305,8 +377,7 @@ impl Kernel {
             let of = self.cpu_clock_of(sh, cx, c, true)?;
             return Self::cpu_time_of(sh, cx, of).ok_or(Errno::EINVAL);
         }
-        clock
-            .now(self.time_offsets_for(cx))
+        self.guest_clock(clock, cx)
             .map(|d| d.as_nanos())
             .ok_or(Errno::EINVAL)
     }
@@ -314,7 +385,7 @@ impl Kernel {
     /// `clock_gettime(clk_id, timespec)`. Each Linux clock id is served from
     /// the matching source, so the guest sees genuine wall, monotonic and CPU
     /// time: `CLOCK_MONOTONIC` agrees with the vDSO fast path (both use
-    /// [`crate::clock::now_monotonic`]), and the CPU clocks, which the vDSO
+    /// [`Kernel::guest_monotonic`]), and the CPU clocks, which the vDSO
     /// never fast-paths, read the scheduler's per-task accounting
     /// ([`super::ProcInfo::cpu_ns`]): this task's, its whole group's, or
     /// another task's by a `clock_getcpuclockid` id. An id Linux doesn't
@@ -339,7 +410,7 @@ impl Kernel {
                 Err(e) => return err(e),
             }
         } else {
-            match clock.now(self.time_offsets_for(cx)) {
+            match self.guest_clock(clock, cx) {
                 Some(d) => d,
                 None => return err(Errno::EINVAL),
             }

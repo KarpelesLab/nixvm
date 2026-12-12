@@ -39,6 +39,7 @@ fn built() -> Option<&'static Path> {
             "snap_egress",
             "snap_mem",
             "snap_files",
+            "snap_clock",
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])
@@ -227,13 +228,18 @@ fn snapshot_at_ready_with(
     backend: Box<dyn Backend>,
     res: Resources,
 ) -> (Vec<u8>, String) {
+    snapshot_boot_at_ready(boot_with(elf, backend, res))
+}
+
+/// [`snapshot_at_ready`] for a machine already booted.
+fn snapshot_boot_at_ready(m: Boot) -> (Vec<u8>, String) {
     let Boot {
         mut kernel,
         vcpu,
         mem,
         out,
         _backend,
-    } = boot_with(elf, backend, res);
+    } = m;
     let handle = kernel.snapshot_handle();
     let snap = Out::default();
     std::thread::scope(|s| {
@@ -265,6 +271,33 @@ fn restore_and_run_with(snap: &[u8], opts: RestoreOptions) -> (i32, String) {
     (code, out.text())
 }
 
+/// How to restore `snap`, taken on `from`, onto `target` (`None` without
+/// that backend here), and whether that's forced. The interpreter's guest
+/// may have used RDRAND/RDTSCP, which rsemu and the baseline CPU model lack:
+/// refused, unless forced (and these programs don't use them). Every other
+/// pair restores as is.
+fn restore_opts(snap: &[u8], from: &str, target: &str) -> Option<(RestoreOptions, &'static str)> {
+    let b = backend(target)?;
+    Some(
+        match Kernel::restore(snap, RestoreOptions::default().backend(b)) {
+            Err(SnapshotError::Incompatible(m)) if m.contains("CPU features") => {
+                assert_eq!(from, "interp", "{from} -> {target} refused: {m}");
+                (
+                    RestoreOptions::default()
+                        .backend(backend(target).unwrap())
+                        .force(true),
+                    " (forced past the CPU check)",
+                )
+            }
+            Ok(_) => (
+                RestoreOptions::default().backend(backend(target).unwrap()),
+                "",
+            ),
+            Err(e) => panic!("{from} -> {target}: {e}"),
+        },
+    )
+}
+
 /// Snapshot `name` at its `ready` on `from` (with `ncpus`), restore it on
 /// each of `to`, and check every restored run finishes as an uninterrupted
 /// one does.
@@ -289,21 +322,8 @@ fn round_trip(name: &str, from: &str, ncpus: usize, to: &[&str]) {
             .any(|t| t.pid == 1 && t.comm == "prog")
     );
     for target in to {
-        let Some(b) = backend(target) else { continue };
-        // The interpreter's guest may have used RDRAND/RDTSCP, which rsemu
-        // and the baseline CPU model lack: refused, unless forced (and this
-        // program doesn't use them). Every other pair restores as is.
-        let mut forced = "";
-        let opts = match Kernel::restore(&snap[..], RestoreOptions::default().backend(b)) {
-            Err(SnapshotError::Incompatible(m)) if m.contains("CPU features") => {
-                assert_eq!(from, "interp", "{from} -> {target} refused: {m}");
-                forced = " (forced past the CPU check)";
-                RestoreOptions::default()
-                    .backend(backend(target).unwrap())
-                    .force(true)
-            }
-            Ok(_) => RestoreOptions::default().backend(backend(target).unwrap()),
-            Err(e) => panic!("{from} -> {target}: {e}"),
+        let Some((opts, forced)) = restore_opts(&snap, from, target) else {
+            continue;
         };
         let (rcode, rout) = restore_and_run_with(&snap, opts);
         assert_eq!(
@@ -330,6 +350,112 @@ fn threads_restore_in_process_and_across_backends() {
     // Taken from the SMP scheduler, restored on the serial one and back.
     round_trip("snap_threads", "kvm", 3, &["kvm", "interp"]);
     round_trip("snap_threads", "interp", 2, &["interp"]);
+}
+
+/// What `snap_clock` prints when its clocks behave.
+const CLOCK_LINES: &[&str] = &[
+    "mono: backwards=0 agree=1",
+    "mono: gap_ok=1",
+    "abs: r=0 met=1 prompt=1",
+    "rel: r=0 enough=1 prompt=1",
+    "itimer: alarms=1",
+    "uptime: proc=1 sysinfo=1",
+    "cpu: carried=1 thread=1",
+];
+
+/// `snap_clock`'s uninterrupted run on `name`: its exit code and what it
+/// prints after `ready`, checked.
+fn clock_baseline(elf: &[u8], name: &str, ncpus: usize) -> Option<(i32, String)> {
+    let (code, full) = run_plain(elf, backend(name)?, ncpus);
+    assert_eq!(code, 0, "{name}: {full}");
+    for line in CLOCK_LINES {
+        assert!(full.contains(line), "{name}: no `{line}` in:\n{full}");
+    }
+    Some((code, full.split_once("ready\n").unwrap().1.to_string()))
+}
+
+/// The guest's monotonic clock carries on from the snapshot's reading when
+/// it's restored after the host waited a while: absolute `CLOCK_MONOTONIC`
+/// deadlines and interval timers are met on time by the guest's clock, the
+/// stopped time doesn't show, the vDSO agrees with the system call, and
+/// `/proc/uptime`, `sysinfo` and the CPU-time clocks follow. Every backend
+/// to every backend, serial and SMP.
+#[test]
+fn clocks_carry_on_across_a_snapshot() {
+    let Some(elf) = program("snap_clock") else {
+        return;
+    };
+    for (from, ncpus) in [
+        ("kvm", 1),
+        ("interp", 1),
+        ("rsemu", 1),
+        ("kvm", 2),
+        ("interp", 2),
+    ] {
+        let Some((code, tail)) = clock_baseline(&elf, from, ncpus) else {
+            continue;
+        };
+        let Some(b) = backend(from) else { continue };
+        let (snap, before) = snapshot_at_ready(&elf, b, ncpus);
+        assert!(before.ends_with("ready\n"), "{before}");
+        // Stopped for longer than the guest's own deadlines are away: they
+        // must still be met by its clock, not the host's.
+        std::thread::sleep(Duration::from_secs(3));
+        for to in backends() {
+            let Some((opts, forced)) = restore_opts(&snap, from, to) else {
+                continue;
+            };
+            let (rcode, rout) = restore_and_run_with(&snap, opts);
+            assert_eq!(
+                (rcode, rout.as_str()),
+                (code, tail.as_str()),
+                "snap_clock: {from} x{ncpus} -> {to}"
+            );
+            eprintln!("snap_clock: {from} x{ncpus} -> {to}: ok{forced}");
+        }
+    }
+}
+
+/// A snapshot whose monotonic clock is ahead of this host's (one taken on a
+/// host up for longer) restores without force, and the guest's clock
+/// carries on from it: nothing in the guest notices.
+#[test]
+fn a_snapshot_from_a_host_up_for_longer_restores() {
+    let Some(elf) = program("snap_clock") else {
+        return;
+    };
+    let ahead = Duration::from_hours(30 * 24);
+    for from in backends() {
+        let Some((code, tail)) = clock_baseline(&elf, from, 1) else {
+            continue;
+        };
+        let Some(b) = backend(from) else { continue };
+        let m = boot(&elf, b, 1);
+        // As if the machine had booted on a host up for a month more.
+        m.kernel.advance_monotonic_for_test(ahead);
+        m.mem
+            .shift_vdso_monotonic(i64::try_from(ahead.as_nanos()).unwrap());
+        let (snap, _) = snapshot_boot_at_ready(m);
+        let info = nixvm::snapshot::info(&snap[..]).unwrap();
+        let host = nixvm::clock::now_monotonic().as_nanos() as u64;
+        assert!(
+            info.manifest.clock.monotonic_ns > host + ahead.as_nanos() as u64 / 2,
+            "the snapshot's clock is ahead of this host's"
+        );
+        for to in backends() {
+            let Some((opts, _)) = restore_opts(&snap, from, to) else {
+                continue;
+            };
+            assert!(!opts.force || from == "interp");
+            let (rcode, rout) = restore_and_run_with(&snap, opts);
+            assert_eq!(
+                (rcode, rout.as_str()),
+                (code, tail.as_str()),
+                "snap_clock ahead: {from} -> {to}"
+            );
+            eprintln!("snap_clock ahead: {from} -> {to}: ok");
+        }
+    }
 }
 
 /// A machine resized as it ran is snapshot with its CPUs and memory, and the
@@ -963,6 +1089,46 @@ fn a_host_connection_is_reset_on_restore() {
     }
 }
 
+/// The clocks carry on in another process too (`nixvm restore`), restored
+/// after a wait.
+#[cfg(feature = "cli")]
+#[test]
+fn clocks_carry_on_in_another_process() {
+    let Some(elf) = program("snap_clock") else {
+        return;
+    };
+    let from = if backend("kvm").is_some() {
+        "kvm"
+    } else {
+        "interp"
+    };
+    let Some((code, tail)) = clock_baseline(&elf, from, 1) else {
+        return;
+    };
+    let Some(b) = backend(from) else { return };
+    let (snap, _) = snapshot_at_ready(&elf, b, 1);
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("snap_clock.nxs");
+    std::fs::write(&file, &snap).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    for args in [&["restore"][..], &["restore", "--interp"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nixvm"))
+            .args(args)
+            .arg(&file)
+            .env("NIXVM_CPU", "baseline")
+            .output()
+            .unwrap();
+        assert_eq!(
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).as_ref()
+            ),
+            (Some(code), tail.as_str()),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 /// The fixture: a snapshot written by nixvm 0.0.16 of `snap_tiny` asleep.
 /// Every later nixvm must restore it (if this fails, a change broke reading
 /// old snapshots: make it read them again rather than regenerate this).
@@ -976,7 +1142,8 @@ fn the_v1_fixture_still_restores() {
     assert!(info.manifest.writer.starts_with("nixvm "));
     for name in backends() {
         let Some(b) = backend(name) else { continue };
-        // Its monotonic clock is the one of the host it was made on.
+        // Made on the interpreter: forced past the CPU check (its clock
+        // carries on from its reading, whatever this host's is).
         let mut r = Kernel::restore(FIXTURE, RestoreOptions::default().backend(b).force(true))
             .expect("restore the fixture");
         // It predates resizing: its CPUs and RAM are what it had, no room

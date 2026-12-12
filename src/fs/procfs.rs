@@ -824,6 +824,12 @@ pub struct ProcData {
     /// `sys/vm/mmap_min_addr`; `None` until the kernel has said (Linux's
     /// default is shown then).
     pub mmap_min_addr: Option<u64>,
+    /// The reader's `CLOCK_BOOTTIME` (in its time namespace), for `uptime`;
+    /// `None` until the kernel has said (zero is shown then).
+    pub uptime: Option<std::time::Duration>,
+    /// When the machine booted, in seconds since the epoch: `stat`'s
+    /// `btime`. `None` until the kernel has said (zero is shown then).
+    pub btime: Option<u64>,
 }
 
 impl Default for ProcData {
@@ -868,6 +874,8 @@ impl Default for ProcData {
             seccomp_logged: None,
             mmap_min_addr: None,
             syscall: String::new(),
+            uptime: None,
+            btime: None,
         }
     }
 }
@@ -926,6 +934,9 @@ pub struct ProcSelf {
     pub mmap_min_addr: Option<u64>,
     /// Body of `self/maps`; empty for the fixed text.
     pub maps: String,
+    /// `uptime` and `stat`'s `btime` (see [`ProcData`]).
+    pub uptime: Option<std::time::Duration>,
+    pub btime: Option<u64>,
 }
 
 /// The synthesized `/proc` backend.
@@ -1022,6 +1033,8 @@ impl ProcFs {
         d.syscall = live.syscall;
         d.seccomp_logged = live.seccomp_logged;
         d.mmap_min_addr = live.mmap_min_addr;
+        d.uptime = live.uptime;
+        d.btime = live.btime;
         // (Only rendered when a maps file is opened: kept until the next one.)
         if !live.maps.is_empty() {
             d.maps = live.maps;
@@ -1191,7 +1204,14 @@ impl ProcFs {
                 };
                 return Some(body.into_bytes());
             }
-            "stat" => return Some(stat_body(self.nproc()).into_bytes()),
+            "stat" => {
+                return Some(stat_body(self.nproc(), self.data.btime.unwrap_or(0)).into_bytes());
+            }
+            "uptime" if self.data.uptime.is_some() => {
+                let up = self.data.uptime.unwrap_or_default();
+                let body = format!("{}.{:02} 0.00\n", up.as_secs(), up.subsec_millis() / 10);
+                return Some(body.into_bytes());
+            }
             "meminfo" => {
                 let ram = self
                     .res
@@ -1602,18 +1622,19 @@ fn write_cpuinfo_block(
 }
 
 /// Render `/proc/stat`, with one `cpuN` line per injected core.
-fn stat_body(nproc: usize) -> String {
+fn stat_body(nproc: usize, btime: u64) -> String {
     let mut out = String::from("cpu  0 0 0 0 0 0 0 0 0 0\n");
     for i in 0..nproc.max(1) {
         let _ = writeln!(out, "cpu{i} 0 0 0 0 0 0 0 0 0 0");
     }
-    out.push_str(
+    let _ = write!(
+        out,
         "intr 0\n\
          ctxt 0\n\
-         btime 0\n\
+         btime {btime}\n\
          processes 1\n\
          procs_running 1\n\
-         procs_blocked 0\n",
+         procs_blocked 0\n"
     );
     out
 }
@@ -2278,6 +2299,8 @@ mod tests {
             syscall: String::new(),
             seccomp_logged: None,
             mmap_min_addr: None,
+            uptime: None,
+            btime: None,
         }
     }
 
@@ -2443,6 +2466,8 @@ mod tests {
             seccomp_logged: None,
             mmap_min_addr: None,
             maps: String::new(),
+            uptime: None,
+            btime: None,
         });
         assert_eq!(read_all(&mut fs, "self/auxv").len(), 16);
         assert_eq!(read_all(&mut fs, "self/comm"), b"myprog\n");

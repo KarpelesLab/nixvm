@@ -1345,7 +1345,7 @@ impl Kernel {
             let now = now_ns();
             let clock_now = pf.timerfds[i]
                 .clock
-                .and_then(|c| c.now(self.time_offsets_for(cx)))
+                .and_then(|c| self.guest_clock(c, cx))
                 .map_or(now, |d| d.as_nanos());
             Some(now + value_ns.saturating_sub(clock_now))
         } else {

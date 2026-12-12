@@ -189,33 +189,52 @@ register reads alike, so its snapshots restore on rsemu too.
 
 ### 3.3 The vDSO and the vvar page
 
-The 64-bit vDSO lives in nixvm's control block, not in the snapshot, and the
-guest holds pointers into it (glibc resolves `__vdso_clock_gettime` once). The
-manifest records a digest of the vDSO image, and a restore with a different
-one is refused. Before the vDSO next changes, carry the old image instead:
-record the image in the snapshot and map *that* (per address space) on
-restore, keeping the vvar layout stable (area **clocks**). The vvar page
-(clock calibration) is never saved: the restoring backend calibrates it
-afresh (KVM: its TSC; interpreters: zero, so the vDSO falls back to the
-system call).
+The 64-bit vDSO lives in nixvm's control block, not in guest memory, and the
+guest holds pointers into it (glibc resolves `__vdso_clock_gettime` once). So
+each address space's image (`SpaceImage::vdso`, one page) is in the snapshot,
+and a restore whose own vDSO differs maps the carried image for the restored
+processes in place of its own (`GuestMemory::carry_vdso`): their children
+keep it across `fork`, and a program `execve`d after the restore gets the
+current one. Only the vvar page's layout (`vdso::vvar`) must stay stable
+across nixvm versions for this. An older snapshot without the images restores
+only where the manifest's `vdso_digest` matches. The i386 vDSO32 is an
+ordinary page of its process, saved with its memory (§ 3.5).
+
+The vvar page (clock calibration) is never saved: the restoring backend
+calibrates it afresh (KVM, HVF: their counters; interpreters: zero, so the
+vDSO falls back to the system call), with the restored machine's monotonic
+offset (§ 3.4) in its `base_mono_ns`.
 
 ### 3.4 Clocks
 
-* `CLOCK_REALTIME` is the host's, before and after.
-* Timed waits and timers are saved as time *left* and re-armed relative to
-  the restore (§ 2.2): stopped time doesn't count against them, as a
-  suspended Linux machine's `CLOCK_MONOTONIC` doesn't advance.
-* `CLOCK_MONOTONIC` is the host's today. On the same host it continues
-  naturally; on another it could go backwards, so a restore where the host's
-  monotonic clock is behind the snapshot's is refused unless forced.
-  **To do (area clocks)**: a machine-wide monotonic offset applied everywhere
-  the guest reads `CLOCK_MONOTONIC`/`BOOTTIME` (the syscalls, `futex`
-  absolute timeouts, timerfds, POSIX timers, `/proc/uptime`, the vvar base),
-  set at restore so the guest's clock resumes where it stopped. This needs a
-  single kernel clock function first — several call sites read
-  `clock::now_monotonic()` directly today, and offsetting only some of them
-  would be worse than none.
-* CPU-time clocks (`cpu_ns`, the thread group's) are saved.
+* `CLOCK_REALTIME` (and `TAI`, `gettimeofday`, `time`) is the restoring
+  host's: wall time jumps across a restore, like a laptop resumed from
+  suspend. `/proc/stat`'s `btime` moves with it (boot time is the wall clock
+  less the uptime).
+* `CLOCK_MONOTONIC`, `MONOTONIC_RAW`, `MONOTONIC_COARSE`, `BOOTTIME` are the
+  machine's clock (`time::GuestClock`): the host's monotonic clock plus an
+  offset, 0 for a booted machine. The snapshot records the machine's reading
+  (`ClockImage::monotonic_ns`) and a restore sets the offset so the guest's
+  clock carries on from it — on any host, including one whose own monotonic
+  clock is behind (no refusal, nothing to force). The time a machine spends
+  stopped doesn't count, as for a paused VM (so `BOOTTIME` doesn't jump
+  either). Every guest-visible reading goes through `Kernel::guest_monotonic`:
+  `clock_gettime`, the absolute deadlines (`clock_nanosleep TIMER_ABSTIME`,
+  `futex` absolute timeouts, `timerfd_settime TFD_TIMER_ABSTIME`,
+  `timer_settime TIMER_ABSTIME`), `times`, `sysinfo`'s and `/proc/uptime`'s
+  uptime, and the vvar page's `base_mono_ns` on every backend. Time-namespace
+  offsets apply on top (time namespaces themselves are area **namespaces**).
+* Timed waits and timers are kept inside the kernel as deadlines and saved as
+  time *left* (§ 2.2), re-armed relative to the restore.
+* CPU-time clocks (`CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`,
+  `clock_getcpuclockid` ids, `times`) read the per-task and per-group counters
+  (`cpu_ns`, the group's in its limits set), which are saved.
+* Tests: `clocks_carry_on_across_a_snapshot` (absolute `CLOCK_MONOTONIC`
+  sleep, relative sleep, `ITIMER_REAL`, vDSO against syscall,
+  `/proc/uptime`, `sysinfo`, CPU clocks; restored after 3 s, every backend to
+  every backend, serial and SMP), `a_snapshot_from_a_host_up_for_longer_restores`
+  (the snapshot's clock a month ahead of this host's, via
+  `Kernel::advance_monotonic_for_test`), `clocks_carry_on_in_another_process`.
 
 ## 4. The format
 
@@ -552,7 +571,7 @@ past a screen).
 | **ipc** | FIFOs, AF_UNIX, eventfd/timerfd/signalfd/pidfd/epoll, ptys, mqueues, SysV IPC | `src/kernel/{poll,pty,mqueue,ipc}.rs`, unix parts of `src/kernel/net.rs` |
 | **network** | in-VM sockets, host connections reset, listeners re-bound | `src/kernel/net.rs`, `src/kernel/net/`, `src/kernel/egress*` |
 | **namespaces** | pid/user/mount/uts/ipc/net/time/cgroup namespaces, mount tables, cgroups | `src/kernel/{ns,pidns,userns,cgroup}.rs`, `src/fs/{mount,cgroupfs}.rs` |
-| **clocks** | monotonic offset everywhere, vDSO image carried in the snapshot | `src/kernel/time.rs`, `src/clock.rs`, `src/vcpu/{vdso,ctrl}.rs` |
+| **clocks** | monotonic offset everywhere, vDSO image carried in the snapshot (done) | `src/kernel/time.rs`, `src/clock.rs`, `src/vcpu/{vdso,ctrl}.rs` |
 | **arm** | aarch64 `CpuImage` (HVF, interpreter, rsemu), AArch32 tasks, aarch64 CPU models — done (round 2) | `src/vcpu/{hvf,interp,rsemu}/`, `src/vcpu/features.rs`, `src/kernel/snapshot/arm.rs`, `tests/snapshot_arm/` |
 | **x86-compat** | i386 tasks, LDT, vDSO32 | `src/vcpu/{kvm,interp_x86}`, `src/vcpu/vdso32*` |
 | **debug** | ptrace, debug registers | `src/kernel/{ptrace,hwbp}.rs` |
@@ -571,8 +590,8 @@ restored on every backend.
 * **Strictness of the CPU check**: today any feature bit the guest *could*
   see and the target lacks refuses the restore (forceable). An alternative is
   a curated list of bits that matter; stricter is safer.
-* **Monotonic clock across hosts**: refuse (today) until the offset is
-  implemented everywhere, or restore with a jump.
+* **Monotonic clock across hosts**: decided — an offset, the guest's clock
+  carries on from the snapshot's reading (§ 3.4).
 * **Host directory changed under a bind**: refuse by default (today, by
   device/inode identity); content checks (a manifest of sizes/mtimes, or
   hashes) cost time on big trees.

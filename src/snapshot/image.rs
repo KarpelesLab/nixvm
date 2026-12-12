@@ -42,8 +42,10 @@ record! {
         9 => tasks: Vec<TaskSummary>,
         /// Every mount, for inspection.
         10 => mounts: Vec<MountSummary>,
-        /// What the vDSO the guest has mapped was (a CRC-32 of its image): the
-        /// guest keeps pointers into it, so a restore needs the same one.
+        /// What this nixvm's vDSO was (a CRC-32 of its image). The guest keeps
+        /// pointers into its vDSO: a snapshot carries each address space's
+        /// image ([`SpaceImage::vdso`]); an older one without them restores
+        /// only where this matches.
         11 => vdso_digest: u32,
         /// Why it was taken (`request`, `exit`, …).
         12 => reason: String,
@@ -86,7 +88,8 @@ record! {
 record! {
     /// The guest's clocks at the snapshot.
     pub struct ClockImage {
-        /// Guest `CLOCK_MONOTONIC`, ns.
+        /// Guest `CLOCK_MONOTONIC` (outside any time namespace), ns: a
+        /// restore carries the guest's clock on from it, on any host.
         1 => monotonic_ns: u64,
         /// `CLOCK_REALTIME`, ns since the epoch.
         2 => realtime_ns: u64,
@@ -345,6 +348,11 @@ record! {
         20 => arm32: bool,
         /// Where its `[sigpage]` is (0: none).
         21 => sigpage: u64,
+        /// The 64-bit vDSO image its processes see (one page), which a
+        /// restore maps for them in place of its own when they differ (they
+        /// hold pointers into it). Empty (an older snapshot): the image the
+        /// manifest's `vdso_digest` names, which must then be the restorer's.
+        30 => vdso: Bytes,
     }
 }
 

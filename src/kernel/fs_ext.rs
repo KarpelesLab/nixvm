@@ -607,7 +607,6 @@ impl Kernel {
     /// Build the live `/proc/self` view (comm, cmdline, exe, cwd, pid/ppid, open
     /// fds) for the running task, so procfs renders the real running program
     /// instead of the boot-time placeholder. Called just before a `/proc` read.
-    #[allow(clippy::unused_self)]
     pub(super) fn proc_self_live(&self, cx: &ServiceCtx) -> crate::fs::ProcSelf {
         let fds = cx
             .cur
@@ -616,7 +615,10 @@ impl Kernel {
             .map(|(n, fd)| (n as u32, Self::as_seen_from_root(cx, &fd_link_target(fd))))
             .collect();
         let (uid_map, gid_map, setgroups) = self.proc_identity_files(cx);
+        let boot = self.guest_monotonic();
         crate::fs::ProcSelf {
+            uptime: Some(self.uptime(cx)),
+            btime: Some(crate::clock::now_unix().saturating_sub(boot).as_secs()),
             tasks: Vec::new(),
             uid_map,
             gid_map,

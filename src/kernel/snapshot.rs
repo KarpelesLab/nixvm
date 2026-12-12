@@ -86,9 +86,10 @@ pub struct RestoreOptions {
     /// to while it runs is what it had room for, or this if more.
     pub mem_bytes: Option<u64>,
     /// Restore even onto a CPU lacking a feature the guest could see, or
-    /// with the monotonic clock behind where it was (the guest may then
-    /// crash, or see time go backwards). Also: restore a machine that had an
-    /// embedder's network backend without one (loopback only).
+    /// with a host directory that changed (the guest may then crash).
+    /// Also: restore a machine that had an embedder's network backend
+    /// without one (loopback only). (The guest's monotonic clock carries on
+    /// from the snapshot's on any host, so that never needs forcing.)
     pub force: bool,
     /// The network backend the restored machine reaches out through
     /// ([`super::egress`]). `None`: the one it had, made again — nixvm's
@@ -122,7 +123,7 @@ impl RestoreOptions {
         self
     }
 
-    /// Restore despite CPU or clock incompatibilities.
+    /// Restore despite CPU or host-directory incompatibilities.
     #[must_use]
     pub fn force(mut self, yes: bool) -> Self {
         self.force = yes;
@@ -1122,6 +1123,11 @@ impl Kernel {
                 },
                 arm32,
                 sigpage,
+                vdso: Bytes(if self.arch == Arch::X86_64 {
+                    mem.vdso_image()
+                } else {
+                    Vec::new()
+                }),
             });
             space_arcs[idx as usize] = Some((Arc::clone(&sh.spaces[slot]), runs));
         }
@@ -1186,7 +1192,8 @@ impl Kernel {
             max_memory: self.resources.max_memory(),
             cpu: cpu_id_image(&self.guest_cpu),
             clock: img::ClockImage {
-                monotonic_ns: crate::clock::now_monotonic().as_nanos() as u64,
+                // The machine's, which a restore carries on from.
+                monotonic_ns: self.guest_monotonic().as_nanos() as u64,
                 realtime_ns: now_unix as u64,
             },
             tasks: summaries,
@@ -1322,12 +1329,6 @@ impl Kernel {
                 )));
             }
         };
-        if manifest.vdso_digest != vdso_digest(arch) {
-            return Err(SnapshotError::Incompatible(
-                "it was taken with a different vDSO than this nixvm's, which the guest holds pointers into"
-                    .into(),
-            ));
-        }
         let c = next()?;
         if c.kind != kind::MACHINE {
             return Err(corrupt("no machine state after the manifest"));
@@ -1363,13 +1364,21 @@ impl Kernel {
                 missing.join(", ")
             )));
         }
-        let mono = crate::clock::now_monotonic().as_nanos() as u64;
-        if mono < manifest.clock.monotonic_ns && !opts.force {
+
+        // The vDSO the guest holds pointers into: carried in the snapshot
+        // (mapped for the restored processes below), or, in an older one,
+        // named by its digest, which must then be this nixvm's.
+        let carried =
+            |s: &Option<img::SpaceImage>| s.as_ref().is_some_and(|s| !s.vdso.0.is_empty());
+        if arch == Arch::X86_64
+            && !machine.spaces.iter().all(carried)
+            && manifest.vdso_digest != vdso_digest(arch)
+        {
             return Err(SnapshotError::Incompatible(
-                "this host's monotonic clock is behind the guest's (restore with force)".into(),
+                "it was taken with a different vDSO than this nixvm's, which the guest holds pointers into"
+                    .into(),
             ));
         }
-
         // Its CPUs and memory: as it had them, or as asked; the most they
         // can be changed to while it runs is what it had room for, or what's
         // asked if more.
@@ -1604,6 +1613,10 @@ impl Kernel {
                 mem.heap = crate::vcpu::mem::Heap { start, brk, limit };
             }
             arm::restore_space(&mut mem, s);
+            if !s.vdso.0.is_empty() {
+                mem.carry_vdso(&s.vdso.0)
+                    .map_err(|e| corrupt(format!("its vDSO: {e:?}")))?;
+            }
             spaces.push(mem);
         }
         while c.kind == kind::PAGES {
@@ -1629,6 +1642,14 @@ impl Kernel {
             return Err(corrupt("state out of order"));
         }
 
+        // The guest's monotonic clock carries on from the snapshot's reading,
+        // whatever this host's says (behind it included): stopped time doesn't
+        // count, as for a paused VM. CLOCK_REALTIME is this host's.
+        kernel
+            .mono
+            .set_offset_ns(super::time::GuestClock::offset_to_read(
+                manifest.clock.monotonic_ns,
+            ));
         kernel.load_machine(
             &machine,
             spaces,
@@ -2007,7 +2028,10 @@ impl Kernel {
                 load_cpu(self.arch, vcpu.as_mut(), &t.cpu, t.fs_base, backend.name())?;
                 if !calibrated {
                     // The vDSO's clock, for this backend.
-                    sh.spaces[mm].lock().unwrap().calibrate_vdso(vcpu.as_ref());
+                    sh.spaces[mm]
+                        .lock()
+                        .unwrap()
+                        .calibrate_vdso_at(vcpu.as_ref(), self.mono.offset_ns());
                     calibrated = true;
                 }
             }

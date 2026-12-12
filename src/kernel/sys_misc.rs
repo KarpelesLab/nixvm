@@ -851,7 +851,6 @@ impl Kernel {
     /// (10 ms), as on Linux. `tms_utime` carries the process CPU time (the same
     /// per-task accounting as `getrusage`/`clock_gettime`); system and children
     /// fields are zero.
-    #[allow(clippy::unused_self)]
     pub(super) fn sys_times(&self, cx: &ServiceCtx, buf: u64, mem: &mut GuestMemory) -> i64 {
         const TICK_NS: u128 = 10_000_000; // 1 tick = 10 ms (USER_HZ = 100)
         let mut tms = [0u8; 32];
@@ -862,18 +861,19 @@ impl Kernel {
         if mem.write(buf, &tms).is_err() {
             return err(Errno::EFAULT);
         }
-        (crate::clock::now_monotonic().as_nanos() / TICK_NS) as i64 // real elapsed ticks
+        (self.guest_monotonic().as_nanos() / TICK_NS) as i64 // real elapsed ticks
     }
 }
 
 /// `sysinfo(buf)` — write a `struct sysinfo` with the guest's RAM as `ram`
-/// tells it, one process, and `mem_unit = 1`.
+/// tells it, its `uptime` (`CLOCK_BOOTTIME`), one process, and `mem_unit = 1`.
 pub(super) fn sys_sysinfo(
     buf: u64,
     ram: crate::resources::MemoryUsage,
+    uptime: std::time::Duration,
     mem: &mut GuestMemory,
 ) -> i64 {
-    let data = encode_sysinfo(ram);
+    let data = encode_sysinfo(ram, uptime);
     if mem.write(buf, &data).is_err() {
         return err(Errno::EFAULT);
     }
@@ -953,7 +953,7 @@ pub(super) fn write_rlimit(mem: &mut GuestMemory, addr: u64, cur: u64, max: u64)
 /// (total) and 40 (free), `procs = 1` at offset 80, `mem_unit = 1` at offset
 /// 104; everything else 0. RAM not known (no pool) is 2 GiB, three quarters
 /// free.
-fn encode_sysinfo(ram: crate::resources::MemoryUsage) -> [u8; 112] {
+fn encode_sysinfo(ram: crate::resources::MemoryUsage, uptime: std::time::Duration) -> [u8; 112] {
     const TOTAL_RAM: u64 = 2 * 1024 * 1024 * 1024;
     let (total, free) = if ram.total == 0 {
         (TOTAL_RAM, TOTAL_RAM * 3 / 4)
@@ -961,8 +961,9 @@ fn encode_sysinfo(ram: crate::resources::MemoryUsage) -> [u8; 112] {
         (ram.total, ram.free)
     };
     let mut b = [0u8; 112];
-    // uptime (offset 0): seconds the VM has been running.
-    b[0..8].copy_from_slice(&(crate::clock::now_monotonic().as_secs() as i64).to_le_bytes());
+    // uptime (offset 0): seconds of `CLOCK_BOOTTIME`, as Linux rounds them up.
+    let secs = uptime.as_secs() + u64::from(uptime.subsec_nanos() != 0);
+    b[0..8].copy_from_slice(&(secs as i64).to_le_bytes());
     b[32..40].copy_from_slice(&total.to_le_bytes()); // totalram
     b[40..48].copy_from_slice(&free.to_le_bytes()); // freeram
     b[80..82].copy_from_slice(&1u16.to_le_bytes()); // procs
@@ -992,7 +993,12 @@ mod tests {
         let (_k, mut mem) = setup();
         let buf = 0x1_0000;
         assert_eq!(
-            sys_sysinfo(buf, crate::resources::MemoryUsage::default(), &mut mem),
+            sys_sysinfo(
+                buf,
+                crate::resources::MemoryUsage::default(),
+                std::time::Duration::ZERO,
+                &mut mem
+            ),
             0
         );
         assert_eq!(mem.read_u64(buf + 32).unwrap(), 2 * 1024 * 1024 * 1024);
