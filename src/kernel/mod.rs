@@ -4654,13 +4654,15 @@ impl Kernel {
                 Err(VcpuError::Backend("the SMP scheduler panicked".into()))
             });
             let failed = self.cpu_failed.load(Ordering::Relaxed);
-            if failed {
-                // Cut the others' runs short: each drops its task at its next
-                // step (see `cpu_failed`), and a run that can't be kicked ends
-                // at its preemption quantum.
-                for d in dispatched.values() {
-                    d.kick.kick();
-                }
+            // Cut the runs still out short, so the drain below doesn't wait
+            // on them: a compute-bound task would otherwise only come back at
+            // its preemption quantum — or never, with none
+            // (`NIXVM_QUANTUM_MS=0`). After a panic each drops its task at its
+            // next step (see `cpu_failed`); otherwise the kick ends its slice
+            // as preempted. (A backend that can't be kicked runs a bounded
+            // number of instructions per run: see `Vcpu::kicker`.)
+            for d in dispatched.values() {
+                d.kick.kick();
             }
 
             // Drain any still-in-flight slices so their vcpus are returned and
@@ -13955,21 +13957,40 @@ mod tests {
     /// then halts. Used to drive the scheduler (incl. the SMP path) without a
     /// real interpreter. A `fork` clone carries the remaining script, so a
     /// scripted `clone` syscall produces a child that finishes the rest.
+    ///
+    /// [`SPIN_IN_CHILD`] in the script is a compute-bound run with no
+    /// quantum (a hardware vcpu's with `NIXVM_QUANTUM_MS=0`) in a fork child:
+    /// it only ever ends when kicked. The parent skips it.
     #[derive(Clone)]
     struct ScriptVcpu {
         ops: VecDeque<u64>,
         cur_nr: u64,
+        child: bool,
+        kicked: Arc<std::sync::atomic::AtomicBool>,
     }
+    /// See [`ScriptVcpu`].
+    const SPIN_IN_CHILD: u64 = u64::MAX;
     impl ScriptVcpu {
         fn boxed(ops: impl IntoIterator<Item = u64>) -> Box<dyn Vcpu> {
             Box::new(Self {
                 ops: ops.into_iter().collect(),
                 cur_nr: 0,
+                child: false,
+                kicked: Arc::default(),
             })
         }
     }
     impl Vcpu for ScriptVcpu {
         fn run(&mut self, _m: &mut GuestMemory) -> Result<Exit, VcpuError> {
+            if self.ops.front() == Some(&SPIN_IN_CHILD) {
+                if self.child {
+                    while !self.kicked.swap(false, Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    return Ok(Exit::Interrupted);
+                }
+                self.ops.pop_front();
+            }
             match self.ops.pop_front() {
                 Some(nr) => {
                     self.cur_nr = nr;
@@ -13999,9 +14020,17 @@ mod tests {
         fn set_sp(&mut self, _v: u64) {}
         fn set_tls(&mut self, _v: u64) {}
         fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
-            Ok(Box::new(self.clone()))
+            Ok(Box::new(Self {
+                child: true,
+                kicked: Arc::default(),
+                ..self.clone()
+            }))
         }
         fn reset(&mut self, _e: u64, _s: u64) {}
+        fn kicker(&self) -> Option<crate::vcpu::Kick> {
+            let kicked = Arc::clone(&self.kicked);
+            Some(Arc::new(move || kicked.store(true, Ordering::SeqCst)))
+        }
     }
 
     fn kernel_only() -> Kernel {
@@ -14207,6 +14236,107 @@ mod tests {
             let err = res.expect_err("a panicked run is an error");
             assert!(err.contains("injected SMP worker panic"), "{err}");
         }
+    }
+
+    /// Run `program` on a fresh 4-CPU kernel whose `after`th service step
+    /// panics (0: none) on a thread of its own: what the run returned, or
+    /// `None` if it hung.
+    fn run_smp_bounded(program: Vec<u64>, after: u64) -> Option<Result<i32, String>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut k = kernel_only();
+            k.set_ncpus(4);
+            k.panic_after_steps.store(after, Ordering::Relaxed);
+            let mem = GuestMemory::new(0x1_0000, 16 * PAGE);
+            let res = k.run(ScriptVcpu::boxed(program), mem);
+            drop(k);
+            let _ = tx.send(res.map_err(|e| e.to_string()));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(30)).ok()
+    }
+
+    /// A task computing on another CPU, which only a kick brings back (a
+    /// hardware vcpu with no quantum, `NIXVM_QUANTUM_MS=0`), doesn't keep a
+    /// panicked run from ending: the scheduler kicks every run still out.
+    ///
+    /// The parent's first slice (the default cap is 1024 syscalls) must end
+    /// for the child to be dispatched at all, so the panic comes in its
+    /// second.
+    #[test]
+    fn smp_worker_panic_kicks_a_spinning_cpu_home() {
+        for after in [1100, 1500] {
+            let mut program = vec![NR_CLONE, SPIN_IN_CHILD];
+            program.extend(std::iter::repeat_n(NR_GETPID, 5000));
+            let res = run_smp_bounded(program, after).expect("the run ends rather than hangs");
+            let err = res.expect_err("a panicked run is an error");
+            assert!(err.contains("injected SMP worker panic"), "{err}");
+        }
+    }
+
+    /// Likewise a run that ends well: pid 1 exits while another task spins,
+    /// and the drain of the CPUs' slices gets that one back by kicking it.
+    /// (Past its first slice, as above.)
+    #[test]
+    fn smp_run_end_kicks_a_spinning_task_home() {
+        let mut program = vec![NR_CLONE, SPIN_IN_CHILD];
+        program.extend(std::iter::repeat_n(NR_GETPID, 2000));
+        let res = run_smp_bounded(program, 0).expect("the run ends rather than hangs");
+        assert_eq!(res, Ok(0));
+    }
+
+    /// The KVM half of the two above: a forked child spinning in `jmp $` on
+    /// a KVM vcpu with no preemption quantum (as with `NIXVM_QUANTUM_MS=0`)
+    /// never leaves `KVM_RUN` by itself. When its parent's CPU thread
+    /// panics, the scheduler's kick (a signal at the thread in `KVM_RUN`)
+    /// gets it out, and the run ends with the panic's error.
+    #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+    #[test]
+    fn smp_worker_panic_kicks_a_kvm_vcpu_home_without_a_quantum() {
+        use crate::vcpu::{Backend, Prot};
+        let backend = match crate::vcpu::kvm::KvmBackend::new() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping KVM test: {e}");
+                return;
+            }
+        };
+        let base = 0x1_0000u64;
+        let mut program: Vec<u8> = Vec::new();
+        program.extend_from_slice(&[0xBF, 0x11, 0x00, 0x00, 0x00]); // mov edi, SIGCHLD (fork)
+        program.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi (same stack)
+        program.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
+        program.extend_from_slice(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+        program.extend_from_slice(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+        program.extend_from_slice(&[0xB8, 0x38, 0x00, 0x00, 0x00]); // mov eax, 56 (clone)
+        program.extend_from_slice(&[0x0F, 0x05]); // syscall
+        program.extend_from_slice(&[0x85, 0xC0]); // test eax, eax
+        program.extend_from_slice(&[0x74, 0x09]); // jz spin (the child)
+        program.extend_from_slice(&[0xB8, 0x27, 0x00, 0x00, 0x00]); // loop: mov eax, 39 (getpid)
+        program.extend_from_slice(&[0x0F, 0x05]); // syscall
+        program.extend_from_slice(&[0xEB, 0xF7]); // jmp loop
+        program.extend_from_slice(&[0xEB, 0xFE]); // spin: jmp spin
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            // This thread's vcpus, and their forks, run with no quantum.
+            crate::vcpu::kvm::no_quantum_here();
+            let mut mem = GuestMemory::new(base, 256 * PAGE);
+            mem.map(base, PAGE, Prot::rx()).unwrap();
+            mem.write_init(base, &program).unwrap();
+            let vcpu = backend.new_vcpu(base, base + 0x1_0000).expect("new_vcpu");
+            let mut k = Kernel::new(Arch::X86_64, MountTable::new());
+            k.set_ncpus(2);
+            // Past the parent's first slice (1024 syscalls), so the child
+            // is out spinning.
+            k.panic_after_steps.store(3000, Ordering::Relaxed);
+            let res = k.run(vcpu, mem);
+            drop(k);
+            let _ = tx.send(res.map_err(|e| e.to_string()));
+        });
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the run ends rather than hangs");
+        let err = res.expect_err("a panicked run is an error");
+        assert!(err.contains("injected SMP worker panic"), "{err}");
     }
 
     #[test]
