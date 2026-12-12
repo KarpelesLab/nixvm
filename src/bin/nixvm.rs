@@ -198,6 +198,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut image = false;
     let mut azusa = Azusa::default();
     let mut display_png: Option<String> = None;
+    let mut vnc = VncArgs::default();
     let mut url_files: Vec<(String, String)> = Vec::new();
     let mut max_fetch: Option<u64> = None;
     let mut allow: Option<NameAllowlist> = None;
@@ -351,6 +352,34 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 builder = builder.display(w, h);
                 i += 2;
             }
+            Some("--vnc") => {
+                // The address is optional: a flag or `--` next means the default.
+                let addr = args.get(i + 1).filter(|a| !a.starts_with('-'));
+                vnc.addr = Some(addr.map_or_else(|| DEFAULT_VNC.to_string(), Clone::clone));
+                i += if addr.is_some() { 2 } else { 1 };
+            }
+            Some("--vnc-password") => {
+                let Some(pw) = args.get(i + 1) else {
+                    eprintln!("nixvm: --vnc-password needs a password");
+                    return ExitCode::FAILURE;
+                };
+                vnc.password = Some(pw.clone());
+                i += 2;
+            }
+            Some("--vnc-password-file") => {
+                let Some(path) = args.get(i + 1) else {
+                    eprintln!("nixvm: --vnc-password-file needs a file");
+                    return ExitCode::FAILURE;
+                };
+                match std::fs::read_to_string(path) {
+                    Ok(pw) => vnc.password = Some(pw.lines().next().unwrap_or("").to_string()),
+                    Err(e) => {
+                        eprintln!("nixvm: --vnc-password-file {path}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
             Some("--display-png") => {
                 let Some(path) = args.get(i + 1) else {
                     eprintln!("nixvm: --display-png needs a path");
@@ -446,7 +475,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     }
 
-    if display_png.is_some() && builder.clone().build().display().is_none() {
+    if (display_png.is_some() || vnc.addr.is_some()) && builder.clone().build().display().is_none()
+    {
         builder = builder.display(1024, 768);
     }
     warn_if_no_kvm(guest_arch);
@@ -454,6 +484,13 @@ fn cmd_run(args: &[String]) -> ExitCode {
     if let (Some(path), Some(display)) = (display_png, sandbox.display()) {
         snapshot_display(display, path);
     }
+    let _vnc = match vnc.serve(&sandbox) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("nixvm: --vnc: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let _control = match serve_control(control.as_deref(), sandbox.controller()) {
         Ok(c) => c,
         Err(code) => return code,
@@ -911,6 +948,68 @@ fn parse_dims(s: &str) -> Option<(u32, u32)> {
     let (w, h) = s.split_once(['x', 'X'])?;
     let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
     (w > 0 && h > 0 && w <= 8192 && h <= 8192).then_some((w, h))
+}
+
+/// Where `--vnc` listens when given no address.
+const DEFAULT_VNC: &str = "127.0.0.1:5900";
+
+/// `--vnc [ADDR]`, `--vnc-password[-file]`.
+#[derive(Default)]
+struct VncArgs {
+    addr: Option<String>,
+    password: Option<String>,
+}
+
+/// What [`VncArgs::serve`] keeps alive for the run.
+#[cfg(feature = "vnc")]
+type VncServer = Option<nixvm::vnc::Server>;
+#[cfg(not(feature = "vnc"))]
+type VncServer = ();
+
+impl VncArgs {
+    /// Serve the VM's console over VNC, if asked: refuse an address other
+    /// machines can reach without a password, and say what VNC's security
+    /// is worth.
+    #[cfg(feature = "vnc")]
+    fn serve(self, sandbox: &Sandbox) -> Result<VncServer, String> {
+        let Some(addr) = self.addr else {
+            if self.password.is_some() {
+                return Err("a VNC password without --vnc".into());
+            }
+            return Ok(None);
+        };
+        if !nixvm::vnc::is_local(&addr) && self.password.is_none() {
+            return Err(format!(
+                "{addr} can be reached from other machines: give --vnc-password or \
+                 --vnc-password-file (or listen on 127.0.0.1 or a Unix socket)"
+            ));
+        }
+        if self.password.as_ref().is_some_and(|p| p.len() > 8) {
+            eprintln!("nixvm: --vnc: VNC passwords are 8 bytes; the rest is ignored");
+        }
+        let console = sandbox.console().ok_or("the VM has no screen")?;
+        let listener = nixvm::vnc::Listener::bind(&addr)
+            .map_err(|e| format!("can't listen on {addr}: {e}"))?;
+        let opts = nixvm::vnc::Options {
+            password: self.password,
+            ..nixvm::vnc::Options::default()
+        };
+        let server = nixvm::vnc::serve(console, listener, opts).map_err(|e| e.to_string())?;
+        eprintln!(
+            "nixvm: VNC on {}: VNC authentication is weak and the connection is not \
+             encrypted; reach it from elsewhere through an SSH tunnel",
+            server.addr()
+        );
+        Ok(Some(server))
+    }
+
+    #[cfg(not(feature = "vnc"))]
+    fn serve(self, _: &Sandbox) -> Result<VncServer, String> {
+        if self.addr.is_some() || self.password.is_some() {
+            return Err("this nixvm was built without VNC (the vnc feature)".into());
+        }
+        Ok(())
+    }
 }
 
 /// Write the display's frame to `path` as a PNG whenever it changes (at
@@ -1669,6 +1768,7 @@ fn print_usage() {
          USAGE:\n    \
          nixvm run [--mem <size>] [--cpus <n>] [--workdir <dir>] [--root <dir>]\n              \
                    [--arch <arch>] [--env KEY=VAL]... [--display WxH [--display-png PATH]]\n              \
+                   [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F]]\n              \
                    -- <cmd> [args...]\n    \
          nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>]\n              \
                    [--env KEY=VAL]... [--nvidia] [-- <args>...]\n    \
@@ -1707,6 +1807,10 @@ fn print_usage() {
          --root uses an extracted host rootfs directory as the guest root.\n\
          --display WxH gives the guest a Wayland display nixvm composites itself\n\
          (WAYLAND_DISPLAY is set); --display-png PATH saves its frame there.\n\
+         --vnc [ADDR] serves the display to VNC viewers (screen, keyboard, pointer,\n\
+         clipboard) on ADDR: host:port, :port or a Unix socket path; default\n\
+         127.0.0.1:5900. An address other machines can reach needs a password;\n\
+         VNC's is weak and nothing is encrypted: prefer an SSH tunnel.\n\
          The guest architecture follows the command's ELF binary (an x86_64\n\
          root runs as x86_64 on any host); --arch aarch64|x86_64 pins it.\n\
          --arch armv7 (armhf, arm) or armv6 runs 32-bit ARM: an --image's\n\

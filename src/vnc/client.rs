@@ -1127,7 +1127,7 @@ mod tests {
         let d = changed_tiles(&old, &cur, w, h, &[]);
         assert_eq!(d, vec![(64, 0, 128, 64), (0, 64, 64, 36)]);
         // Damage elsewhere hides the change.
-        assert!(changed_tiles(&old, &cur, w, h, &[(0, 0, 10, 10)]).is_empty());
+        assert_eq!(changed_tiles(&old, &cur, w, h, &[(0, 0, 10, 10)]), vec![]);
     }
 
     #[test]

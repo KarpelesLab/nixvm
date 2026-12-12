@@ -837,9 +837,8 @@ fn extended_clipboard() {
     let f = serve(None, false);
     let mut c = Client::open(f.server.addr(), 8, None, true).unwrap();
     c.set_encodings(&[0, EXT_CLIP]);
-    let caps = match c.until(|g| matches!(g, Got::ExtClip(..))) {
-        Got::ExtClip(flags, _) => flags,
-        _ => unreachable!(),
+    let Got::ExtClip(caps, _) = c.until(|g| matches!(g, Got::ExtClip(..))) else {
+        unreachable!()
     };
     assert_eq!(caps & (1 << 24), 1 << 24, "caps");
     assert_eq!(caps & 1, 1, "text");
@@ -868,13 +867,10 @@ fn extended_clipboard() {
         _ => unreachable!(),
     }
     c.cut_text(&((1u32 << 25) | 1).to_be_bytes(), true);
-    let data = match c.until(|g| matches!(g, Got::ExtClip(..))) {
-        Got::ExtClip(flags, data) => {
-            assert_eq!(flags, (1 << 28) | 1, "provide text");
-            data
-        }
-        _ => unreachable!(),
+    let Got::ExtClip(flags, data) = c.until(|g| matches!(g, Got::ExtClip(..))) else {
+        unreachable!()
     };
+    assert_eq!(flags, (1 << 28) | 1, "provide text");
     let plain = c.inflate_once(&data);
     let n = u32::from_be_bytes(plain[..4].try_into().unwrap()) as usize;
     assert_eq!(&plain[4..4 + n], "line one\r\nline \u{2603}\0".as_bytes());

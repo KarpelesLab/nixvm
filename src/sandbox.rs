@@ -807,6 +807,23 @@ impl Sandbox {
         self.config.display.clone()
     }
 
+    /// The VM's console (its screen, input, clipboard and sound) for a
+    /// frontend such as a VNC server (`nixvm::vnc::serve`, feature `vnc`)
+    /// to serve from another thread while [`Sandbox::run`] runs; `None` if
+    /// the VM has no screen.
+    ///
+    /// Today that is the built-in display ([`SandboxBuilder::display`]).
+    /// The emulated devices a guest's own X server or Wayland compositor
+    /// drives (DRM/KMS, evdev, ALSA) plug in here as they come: a console's
+    /// parts may come from different devices.
+    #[must_use]
+    pub fn console(&self) -> Option<crate::console::Console> {
+        self.config
+            .display
+            .as_ref()
+            .map(crate::display::Display::console)
+    }
+
     /// Boot the container and run PID 1 on the host's terminal, returning its
     /// exit code: what `nixvm run` does.
     ///
