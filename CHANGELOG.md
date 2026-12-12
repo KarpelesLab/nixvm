@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.16](https://github.com/KarpelesLab/nixvm/compare/v0.0.15...v0.0.16) - 2026-12-12
+
+### Other
+
+- the O_PATH root fallback and its flag are Linux-only; idle_sleep's self unused there (clippy)
+- a task being serviced isn't kicked by the signals raised for it
+- the kick asks for the thread's id once, not before every KVM_RUN
+- after a CPU thread's panic, none of the kernel's locks stays poisoned
+- the SMP scheduler kicks every run still out when the run ends
+- a kick before the run, or in the vector page, isn't lost
+- a vcpu can be kicked out of KVM_RUN on demand
+- execveat's /dev/fd/N/<path> name counts against ARG_MAX
+- the dispatcher test drives a small helper (clippy)
+- issue #30's repro, as root and as a user, on tmpfs and a host directory
+- file permission checks for users who aren't root
+- --allow-host follows HTTP keep-alive, learns HTTPS hints, expires by TTL; fronting stated plainly
+- learn HTTPS/SVCB hints; remembered addresses expire by TTL, LRU-bounded
+- follow plain HTTP/1.x request by request; check every request's host
+- AzusaOS's linux.arm has only apkg itself
+- 32-bit programs on AzusaOS roots; linux.arm's apkg-ctl
+- i386 programs find their libraries; a 32-bit ARM program's queries
+- ld.so.cache adds the 32-bit platform's libraries once they're in use
+- no links to feature-gated items, so cargo doc builds without features
+- open_opts borrows its options (clippy)
+- apkg's queries from guest programs; README
+- apkg's queries on the host's /pkg/main go to its daemon
+- apkg 0.0.12; apkg's ioctl queries on /pkg/main
+- the networking row names --allow-host
+- --allow-host NAME on run and the one-shot commands; Network::allowlist
+- resolver hook, UDP by destination, failed connections stay failed, NameAllowlist
+- after a CPU thread's panic, the guest's spaces aren't left poisoned either
+- a panicking SMP CPU thread ends the run with an error
+- wait4/waitid don't reap a zombie an SMP worker still runs
+- net, egress: test that two UDP datagrams in flight both get replies
+- test that a host connect reaches IPv6
+- a destination family tun0 has no address in fails at once
+- name the argv/envp pair a type; clippy
+- execargs, execve's argument limits and raw bytes
+- read argv/envp as Linux does: raw bytes, MAX_ARG_STRLEN, ARG_MAX
+- write a read-only file through the descriptor the guest opened
+
 ## [0.0.15](https://github.com/KarpelesLab/nixvm/compare/v0.0.14...v0.0.15) - 2026-12-11
 
 ### Other
