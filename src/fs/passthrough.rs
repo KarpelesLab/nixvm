@@ -356,6 +356,56 @@ pub struct Passthrough {
     walks: std::sync::Mutex<Walks>,
     /// The mount root could only be opened `O_PATH` (see [`Self::root_fd`]).
     root_path_only: std::sync::atomic::AtomicBool,
+    /// Files the host lets no one open for writing (see [`Writers`]), open.
+    writers: Writers,
+}
+
+/// Regular files whose mode has no owner write bit, held open for writing.
+///
+/// Linux checks permissions at `open`: a descriptor opened for writing stays
+/// writable whatever the file's mode, so a file created `0444` (as Go creates
+/// its module cache) is written through the descriptor that created it. A
+/// passthrough opens the host file again for each write, and the host, as
+/// the unprivileged user nixvm runs as, refuses to open it for writing. So
+/// the descriptor `create` got is kept here, and one obtained later by
+/// lending the owner the write bit for the `open` (see
+/// [`Passthrough::open_for_write`]) too, for the writes that follow.
+///
+/// By the path asked for, with the file's device and inode: an entry is used
+/// only while that path still names that file. At most [`WRITERS`] are kept.
+#[derive(Debug, Default)]
+struct Writers(VecDeque<(String, u64, u64, fs::File)>);
+
+/// The most files [`Writers`] keeps open, per mapping.
+const WRITERS: usize = 16;
+
+impl Writers {
+    fn keep(&mut self, rel: &str, file: &fs::File) {
+        let Ok(m) = file.metadata() else { return };
+        let Ok(file) = file.try_clone() else { return };
+        self.forget(rel);
+        if self.0.len() >= WRITERS {
+            self.0.pop_front();
+        }
+        self.0.push_back((rel.to_string(), m.dev(), m.ino(), file));
+    }
+
+    fn forget(&mut self, rel: &str) {
+        self.0.retain(|(r, ..)| r != rel);
+    }
+
+    /// The file kept for `rel`, if `rel` (`name` in `parent`) still names it.
+    fn get(&mut self, rel: &str, parent: RawFd, name: &CStr) -> Option<fs::File> {
+        let i = self.0.iter().position(|(r, ..)| r == rel)?;
+        let (_, dev, ino, file) = &self.0[i];
+        match lstat_at(parent, name) {
+            Ok(m) if m.dev() == *dev && m.ino() == *ino => file.try_clone().ok(),
+            _ => {
+                self.0.remove(i);
+                None
+            }
+        }
+    }
 }
 
 /// Which nodes of a read-only mapping never change ([`Passthrough::unchanging`]):
@@ -495,6 +545,7 @@ impl Passthrough {
             memo: Memo::default(),
             walks: std::sync::Mutex::default(),
             root_path_only: std::sync::atomic::AtomicBool::new(false),
+            writers: Writers::default(),
         }
     }
 
@@ -513,6 +564,7 @@ impl Passthrough {
             memo: Memo::default(),
             walks: std::sync::Mutex::default(),
             root_path_only: std::sync::atomic::AtomicBool::new(false),
+            writers: Writers::default(),
         }
     }
 
@@ -668,7 +720,62 @@ impl Passthrough {
         // openat's mode is subject to umask; chmod explicitly afterward to
         // match the exact requested bits, as the original `fs::File::create`
         // + `set_permissions` pair did.
-        fs::File::from(fd).set_permissions(fs::Permissions::from_mode(mode & 0o777))
+        let file = fs::File::from(fd);
+        file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        // The guest's descriptor is writable whatever the mode; the host
+        // won't open the file for writing again if it isn't owner-writable.
+        if mode & 0o200 == 0 {
+            self.writers.keep(rel, &file);
+        }
+        Ok(())
+    }
+
+    /// Open `name` in `parent` (the guest's `rel`) for writing, for a write
+    /// through a descriptor the guest already opened for writing, or a
+    /// `truncate` the VFS already allowed.
+    ///
+    /// The guest's permissions were checked at its `open`, as Linux checks
+    /// them; the host checks its own again here, and refuses a file that
+    /// isn't owner-writable to the unprivileged user nixvm runs as. Such a
+    /// file, if that user owns it (so the guest could `chmod` it anyway), is
+    /// opened with the owner's write bit lent for the `open` and its mode put
+    /// back right after; the descriptor stays writable, and is kept
+    /// ([`Writers`]) for the writes that follow.
+    fn open_for_write(&mut self, rel: &str, parent: RawFd, name: &CStr) -> io::Result<fs::File> {
+        if let Some(file) = self.writers.get(rel, parent, name) {
+            return Ok(file);
+        }
+        let open = || {
+            raw_openat(
+                parent,
+                name,
+                sys::O_WRONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
+                0,
+            )
+            .map_err(normalize_errno)
+            .map(fs::File::from)
+        };
+        let denied = match open() {
+            Err(e) if e.raw_os_error() == Some(13) => e, // EACCES
+            other => return other,
+        };
+        let Ok(m) = lstat_at(parent, name) else {
+            return Err(denied);
+        };
+        let mode = m.mode() & 0o7777;
+        if !m.is_file() || mode & 0o200 != 0 {
+            return Err(denied);
+        }
+        // EPERM: someone else's file; the host's answer stands.
+        if raw_fchmodat(parent, name, mode | 0o200).is_err() {
+            return Err(denied);
+        }
+        let opened = open();
+        let restored = raw_fchmodat(parent, name, mode);
+        let file = opened?;
+        restored?;
+        self.writers.keep(rel, &file);
+        Ok(file)
     }
 
     fn mkdir_entry(&mut self, rel: &str, mode: u32) -> io::Result<()> {
@@ -1408,14 +1515,7 @@ impl MountFs for Passthrough {
         self.guard(Op::Write, rel, true, false)?;
         let (parent, name) = self.resolve(rel, true, false)?;
         let cname = cstr(&name)?;
-        let fd = raw_openat(
-            parent.as_raw_fd(),
-            &cname,
-            sys::O_WRONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
-            0,
-        )
-        .map_err(normalize_errno)?;
-        let mut f = fs::File::from(fd);
+        let mut f = self.open_for_write(rel, parent.as_raw_fd(), &cname)?;
         if buf.is_empty() {
             return f.seek(SeekFrom::Start(off)).and_then(|_| f.write(buf));
         }
@@ -1558,6 +1658,8 @@ impl MountFs for Passthrough {
             None
         };
         raw_unlinkat(parent.as_raw_fd(), &cname, 0)?;
+        // A kept descriptor would hold the file's data on the host.
+        self.writers.forget(rel);
         if let Some(m) = last {
             self.refund(&m, u64::MAX);
         }
@@ -1584,14 +1686,7 @@ impl MountFs for Passthrough {
         // waiting for a reader — with it, a FIFO either opens immediately or
         // fails ENXIO, and the type check below then turns any such
         // non-regular target into a deterministic EINVAL instead of a hang.
-        let fd = raw_openat(
-            parent.as_raw_fd(),
-            &cname,
-            sys::O_WRONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
-            0,
-        )
-        .map_err(normalize_errno)?;
-        let file = fs::File::from(fd);
+        let file = self.open_for_write(rel, parent.as_raw_fd(), &cname)?;
         let meta = file.metadata()?;
         if meta.is_dir() {
             // Defensive: opening a directory O_WRONLY already fails EISDIR
@@ -1669,7 +1764,11 @@ impl MountFs for Passthrough {
         let (to_parent, to_name) = self.resolve(to, false, false)?;
         let cfrom = cstr(&from_name)?;
         let cto = cstr(&to_name)?;
-        raw_renameat(from_parent.as_raw_fd(), &cfrom, to_parent.as_raw_fd(), &cto)
+        raw_renameat(from_parent.as_raw_fd(), &cfrom, to_parent.as_raw_fd(), &cto)?;
+        // A file renamed over would be held on the host by a kept descriptor.
+        self.writers.forget(from);
+        self.writers.forget(to);
+        Ok(())
     }
 }
 
@@ -1963,6 +2062,71 @@ mod tests {
             .collect();
         assert!(names.contains(&"f.txt".to_string()) && names.contains(&"sub".to_string()));
         assert_eq!(pt.stat("f.txt").unwrap().size, 9);
+    }
+
+    fn host_mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// Issue #30: Linux checks permissions at `open`, so the descriptor that
+    /// created a `0444` file writes to it (Go's module cache does this), even
+    /// though the host refuses the unprivileged user nixvm runs as a second
+    /// open of it for writing.
+    #[test]
+    fn a_file_created_read_only_is_written_through_its_descriptor() {
+        let tmp = TempDir::new("ro-create");
+        let mut pt = Passthrough::new(tmp.0.clone());
+        pt.create("ro", 0o444).unwrap();
+        assert_eq!(pt.write_at("ro", 0, b"hello").unwrap(), 5);
+        assert_eq!(pt.write_at("ro", 5, b" world").unwrap(), 6);
+        pt.truncate("ro", 5).unwrap();
+        assert_eq!(fs::read(tmp.0.join("ro")).unwrap(), b"hello");
+        assert_eq!(host_mode(&tmp.0.join("ro")), 0o444);
+        assert_eq!(pt.stat("ro").unwrap().mode & 0o7777, 0o444);
+    }
+
+    /// A read-only file the descriptor didn't create (or whose kept
+    /// descriptor is gone) is written as guest root writes it: the owner's
+    /// write bit is lent for the host's `open`, and the mode is left as it was.
+    #[test]
+    fn an_existing_read_only_file_is_written_and_keeps_its_mode() {
+        let tmp = TempDir::new("ro-existing");
+        let mut pt = Passthrough::new(tmp.0.clone());
+        // More files than are kept open, so the first ones are reopened.
+        for i in 0..WRITERS + 4 {
+            pt.create(&format!("f{i}"), 0o400).unwrap();
+        }
+        let host = tmp.0.join("pre");
+        fs::write(&host, b"old contents").unwrap();
+        fs::set_permissions(&host, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::OpenOptions::new().write(true).open(&host).is_ok() {
+            eprintln!("note: the host lets this user write a 0444 file (root?)");
+        }
+        pt.truncate("pre", 0).unwrap();
+        assert_eq!(pt.write_at("pre", 0, b"new").unwrap(), 3);
+        assert_eq!(fs::read(&host).unwrap(), b"new");
+        assert_eq!(host_mode(&host), 0o444);
+        for i in 0..WRITERS + 4 {
+            let name = format!("f{i}");
+            assert_eq!(pt.write_at(&name, 0, name.as_bytes()).unwrap(), name.len());
+            let path = tmp.0.join(&name);
+            assert_eq!(fs::read(&path).unwrap(), name.as_bytes());
+            assert_eq!(host_mode(&path), 0o400);
+        }
+        assert!(pt.writers.0.len() <= WRITERS);
+        // A kept descriptor follows the file, not the name: a new file at
+        // the same path is the one written.
+        pt.unlink("pre").unwrap();
+        pt.create("pre", 0o644).unwrap();
+        pt.write_at("pre", 0, b"fresh").unwrap();
+        assert_eq!(fs::read(&host).unwrap(), b"fresh");
+        pt.rename("f0", "f1").unwrap();
+        pt.write_at("f1", 0, b"F0").unwrap();
+        assert_eq!(fs::read(tmp.0.join("f1")).unwrap(), b"F0");
+        // A directory isn't opened for writing, and keeps its mode.
+        pt.mkdir("d", 0o555).unwrap();
+        assert!(pt.write_at("d", 0, b"x").is_err());
+        assert_eq!(host_mode(&tmp.0.join("d")), 0o555);
     }
 
     #[test]
