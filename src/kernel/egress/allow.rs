@@ -6,6 +6,7 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use super::http1::{self, Http1};
 use super::sniff::{self, Sniff};
 use super::{ConnOption, Datagram, Egress, HostConn, HostDgram, Link, Resolution, dns};
 
@@ -24,8 +25,12 @@ use super::{ConnOption, Datagram, Egress, HostConn, HostDgram, Link, Resolution,
 /// * **TCP** reaches only those addresses, and on each connection the first
 ///   bytes the guest sends must name an allowed host that resolved to that
 ///   address: a TLS ClientHello's server name (SNI), or an HTTP/1.x
-///   request's `Host`. Up to 16 KiB is held back to read it, then the
-///   connection passes through untouched. A connection naming another host,
+///   request's `Host`. Up to 16 KiB is held back to read it, then a TLS
+///   connection passes through untouched. A plain HTTP/1.x one is followed
+///   request by request (keep-alive, pipelining; bodies by `Content-Length`
+///   or chunks), and each later request's host is checked the same way
+///   before any of it goes, until one asks to switch protocols (`Upgrade`):
+///   then it too passes through. A connection naming another host,
 ///   or none (another protocol, no SNI, an encrypted ClientHello), is reset
 ///   — unless [`allow_by_address`](Self::allow_by_address) lets one naming
 ///   none through. A connection to an address none of them resolved to is
@@ -35,8 +40,9 @@ use super::{ConnOption, Datagram, Egress, HostConn, HostDgram, Link, Resolution,
 ///
 /// What it can't see: what an allowed TLS connection carries (an HTTP
 /// request inside it may ask the same server for another host — "domain
-/// fronting" — which only the server can refuse), and later requests on a
-/// reused HTTP/1.x connection.
+/// fronting" — which only the server can refuse), and what follows an
+/// HTTP/1.x `Upgrade` request (if the server declines to switch, later
+/// requests on that connection aren't checked either).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NameAllowlist {
     exact: BTreeSet<String>,
@@ -208,6 +214,7 @@ impl Egress for Allowlisted {
             list: self.list.clone(),
             seen: self.seen.clone(),
             state: State::Sniffing(Vec::new()),
+            out: Vec::new(),
         }))
     }
 
@@ -402,14 +409,16 @@ impl HostConn for DnsFilter {
 enum State {
     /// Reading the first bytes for the name they ask for; nothing sent yet.
     Sniffing(Vec<u8>),
-    /// Allowed: sending what was held back.
-    Flushing(Vec<u8>),
-    /// Allowed, all sent: a plain pass-through.
+    /// Plain HTTP/1.x: every request's host is checked as it comes.
+    Http(Http1),
+    /// Allowed (TLS, or nameless by address): a plain pass-through once
+    /// what's checked is out.
     Open,
 }
 
 /// A TCP connection to an allowed name's address, let through once its
-/// first bytes name an allowed host that resolved to that address.
+/// first bytes name an allowed host that resolved to that address (and, for
+/// plain HTTP, every later request's too).
 #[derive(Debug)]
 struct NamedConn {
     /// `None` once refused.
@@ -418,51 +427,64 @@ struct NamedConn {
     list: Arc<NameAllowlist>,
     seen: Arc<Mutex<Seen>>,
     state: State,
+    /// Checked bytes not sent yet.
+    out: Vec<u8>,
+}
+
+/// Whether a connection (or request) to `addr` naming `s` may go on.
+fn allowed(list: &NameAllowlist, seen: &Mutex<Seen>, addr: IpAddr, s: &Sniff) -> bool {
+    match s {
+        Sniff::Name(n) => list.allows(n) && locked(seen).resolved_to(n, addr),
+        Sniff::NoName | Sniff::NeedMore => list.by_address,
+    }
 }
 
 impl NamedConn {
-    /// Whether a connection whose start says `s` may go on.
-    fn allowed(&self, s: &Sniff) -> bool {
-        match s {
-            Sniff::Name(n) => self.list.allows(n) && locked(&self.seen).resolved_to(n, self.addr),
-            Sniff::NoName | Sniff::NeedMore => self.list.by_address,
-        }
-    }
-
     fn refuse(&mut self) -> io::Error {
         self.inner = None;
         denied("the connection doesn't name an allowed host")
     }
 
-    /// Send what was held back; whether all of it is out.
+    /// Send what was checked; whether all of it is out.
     fn flush(&mut self) -> io::Result<bool> {
-        let State::Flushing(held) = &mut self.state else {
-            return Ok(true);
-        };
         let conn = self.inner.as_mut().ok_or_else(|| denied("refused"))?;
-        while !held.is_empty() {
-            match conn.send(held) {
+        while !self.out.is_empty() {
+            match conn.send(&self.out) {
                 Ok(0) => return Ok(false),
                 Ok(n) => {
-                    held.drain(..n);
+                    self.out.drain(..n);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(e) => return Err(e),
             }
         }
-        self.state = State::Open;
         Ok(true)
     }
 
-    /// Decide on what's held back now: let it through or refuse.
-    fn decide(&mut self, s: &Sniff) -> io::Result<()> {
-        if !self.allowed(s) {
+    /// Decide on the connection's start, `held`, which says `s`: let it
+    /// through (following it request by request if it's plain HTTP) or
+    /// refuse it.
+    fn decide(&mut self, s: &Sniff, held: &[u8]) -> io::Result<()> {
+        if !allowed(&self.list, &self.seen, self.addr, s) {
             return Err(self.refuse());
         }
-        if let State::Sniffing(held) = &mut self.state {
-            self.state = State::Flushing(std::mem::take(held));
+        if matches!(s, Sniff::Name(_)) && held.first().is_some_and(u8::is_ascii_uppercase) {
+            let mut p = Http1::new();
+            if self.feed(&mut p, held).is_err() {
+                return Err(self.refuse());
+            }
+            self.state = State::Http(p);
+        } else {
+            self.out.extend_from_slice(held);
+            self.state = State::Open;
         }
         self.flush().map(|_| ())
+    }
+
+    /// Run `data` through the HTTP parser `p`, checking each request.
+    fn feed(&mut self, p: &mut Http1, data: &[u8]) -> Result<(), http1::Refused> {
+        let (list, seen, addr) = (&self.list, &self.seen, self.addr);
+        p.feed(data, &mut self.out, |s| allowed(list, seen, addr, s))
     }
 }
 
@@ -471,13 +493,24 @@ impl HostConn for NamedConn {
         if self.inner.is_none() {
             return Err(denied("refused"));
         }
+        if !self.flush()? {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         match &mut self.state {
             State::Open => self.inner.as_mut().map_or(Ok(0), |c| c.send(buf)),
-            State::Flushing(_) => {
-                if !self.flush()? {
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
+            State::Http(p) if p.through() => {
+                self.state = State::Open;
                 self.inner.as_mut().map_or(Ok(0), |c| c.send(buf))
+            }
+            State::Http(p) => {
+                let mut p = std::mem::replace(p, Http1::new());
+                let r = self.feed(&mut p, buf);
+                self.state = State::Http(p);
+                if r.is_err() {
+                    return Err(self.refuse());
+                }
+                self.flush()?;
+                Ok(buf.len())
             }
             State::Sniffing(held) => {
                 let take = buf.len().min(sniff::LIMIT - held.len());
@@ -486,7 +519,8 @@ impl HostConn for NamedConn {
                 if s == Sniff::NeedMore && held.len() < sniff::LIMIT {
                     return Ok(take);
                 }
-                self.decide(&s)?;
+                let held = std::mem::take(held);
+                self.decide(&s, &held)?;
                 Ok(take)
             }
         }
@@ -502,9 +536,11 @@ impl HostConn for NamedConn {
 
     fn shutdown_write(&mut self) {
         // The guest has said all it will: decide on what it said.
-        if let State::Sniffing(held) = &self.state {
-            let s = sniff::sniff(held);
-            if self.decide(&s).is_err() {
+        // (A request head not whole yet never goes.)
+        if let State::Sniffing(held) = &mut self.state {
+            let held = std::mem::take(held);
+            let s = sniff::sniff(&held);
+            if self.decide(&s, &held).is_err() {
                 return;
             }
         }
@@ -533,10 +569,12 @@ impl HostConn for NamedConn {
         }
     }
     fn unsent(&mut self) -> Option<usize> {
-        let held = match &self.state {
-            State::Sniffing(h) | State::Flushing(h) => h.len(),
-            State::Open => 0,
-        };
+        let held = self.out.len()
+            + match &self.state {
+                State::Sniffing(h) => h.len(),
+                State::Http(p) => p.held(),
+                State::Open => 0,
+            };
         Some(self.inner.as_mut()?.unsent()? + held)
     }
 }
@@ -684,6 +722,33 @@ mod tests {
             *got.lock().unwrap(),
             b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn every_request_on_a_kept_alive_http_connection_is_checked() {
+        let (e, got) = setup(false);
+        e.resolve("a.test", A);
+        e.resolve("b.test", A);
+        let one = b"GET /1 HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        let two = b"POST /2 HTTP/1.1\r\nHost: b.test\r\nContent-Length: 3\r\n\r\nxyz";
+        // Pipelined in one write, the second's head split over two.
+        let mut c = e.connect_tcp(ADDR, false, 80).unwrap();
+        let mut both = one.to_vec();
+        both.extend_from_slice(&two[..20]);
+        c.send(&both).unwrap();
+        assert_eq!(*got.lock().unwrap(), one, "the second head is held");
+        c.send(&two[20..]).unwrap();
+        assert!(got.lock().unwrap().ends_with(two));
+        got.lock().unwrap().clear();
+        // A later request for a host off the list: reset, none of it sent.
+        c.send(b"GET / HTTP/1.1\r\nHost: off.test\r\n\r\n")
+            .unwrap_err();
+        assert!(got.lock().unwrap().is_empty());
+        assert!(c.send(one).is_err(), "and it stays reset");
+        // TLS is still only its SNI: what follows isn't read.
+        let mut c = e.connect_tcp(ADDR, false, 443).unwrap();
+        c.send(&client_hello_for("a.test")).unwrap();
+        c.send(b"GET / HTTP/1.1\r\nHost: off.test\r\n\r\n").unwrap();
     }
 
     #[test]

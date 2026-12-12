@@ -59,6 +59,7 @@ use std::io;
 
 mod allow;
 pub(crate) mod dns;
+mod http1;
 mod intercept;
 pub(crate) mod sniff;
 

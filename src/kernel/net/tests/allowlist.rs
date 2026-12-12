@@ -143,6 +143,24 @@ fn an_allowlist_reaches_allowed_names_only() {
         );
     }
 
+    // Plain HTTP kept alive: each request's Host is checked. The allowed
+    // ones reach the server; the first naming another host resets the
+    // connection, and the server never sees a byte of it.
+    let fd = g.connect();
+    let (mut peer, _) = listener.accept().unwrap();
+    let ok = b"GET /1 HTTP/1.1\r\nHost: allowed.test\r\n\r\n";
+    let post = b"POST /2 HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 4\r\n\r\nbody";
+    assert_eq!(g.write(fd, ok), ok.len() as i64);
+    assert_eq!(g.write(fd, post), post.len() as i64);
+    let mut got = vec![0u8; ok.len() + post.len()];
+    peer.read_exact(&mut got).unwrap();
+    assert_eq!(got, [&ok[..], &post[..]].concat());
+    let bad = b"GET http://other.test/ HTTP/1.1\r\nHost: other.test\r\n\r\n";
+    assert_eq!(g.write(fd, bad), err(Errno::ECONNRESET));
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut b = [0u8; 16];
+    assert_eq!(peer.read(&mut b).unwrap(), 0, "nothing more, then EOF");
+
     // UDP other than DNS: refused, as by a firewall.
     let fd = g.socket(2);
     write_sockaddr_in(&mut g.mem, SA, SERVER, 443);

@@ -184,14 +184,44 @@ fn http(buf: &[u8]) -> Sniff {
             Sniff::NoName
         };
     };
-    http_head(&buf[..end]).map_or(Sniff::NoName, Sniff::Name)
+    match http_head(&buf[..end]) {
+        Some(Head {
+            host: Some(name), ..
+        }) => Sniff::Name(name),
+        _ => Sniff::NoName,
+    }
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+pub(super) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn http_head(head: &[u8]) -> Option<String> {
+/// How a request's body is delimited (RFC 9112 section 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Body {
+    /// `Content-Length` bytes (none without either header).
+    Length(u64),
+    /// `Transfer-Encoding: chunked`.
+    Chunked,
+}
+
+/// What an HTTP/1.x request head says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Head {
+    /// The host it asks for: its `Host`, or an absolute-form target's.
+    pub host: Option<String>,
+    /// How its body ends.
+    pub body: Body,
+    /// It asks to switch protocols (`Upgrade` with `Connection: upgrade`):
+    /// what follows may be anything.
+    pub upgrade: bool,
+}
+
+/// A request head (`head`, without the blank line ending it), read strictly:
+/// `None` for anything a server might read differently from us — a bare CR
+/// or LF, a folded line, two `Host`s, a body delimited two ways or oddly,
+/// `CONNECT`, a version other than 1.0 or 1.1.
+pub(super) fn http_head(head: &[u8]) -> Option<Head> {
     // Lines end in CRLF; a bare CR or LF is read differently by servers.
     let mut lines = CrLf(head);
     let request = lines.next()?;
@@ -209,47 +239,92 @@ fn http_head(head: &[u8]) -> Option<String> {
         return None;
     }
     let mut host: Option<String> = None;
+    let mut length: Option<u64> = None;
+    let mut chunked = false;
+    let mut upgrade = false;
+    let mut connection_upgrade = false;
     for line in lines {
-        if line.contains(&b'\r') || line.contains(&b'\n') {
-            return None;
-        }
-        // A folded line continues a header: ambiguous, so no name.
-        if line.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
-            return None;
-        }
-        let colon = line.iter().position(|&b| b == b':')?;
-        let (field, value) = (&line[..colon], &line[colon + 1..]);
-        if field.is_empty()
-            || !field
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
-        {
-            return None;
-        }
+        let (field, value) = field_line(line)?;
         if field.eq_ignore_ascii_case(b"host") {
             if host.is_some() {
                 return None; // two Hosts
             }
-            host = Some(authority_host(value.trim_ascii())?);
+            host = Some(authority_host(value)?);
+        } else if field.eq_ignore_ascii_case(b"content-length") {
+            // One, all digits: a list or a repeat may be read either way.
+            if length.is_some()
+                || value.is_empty()
+                || value.len() > 18
+                || !value.iter().all(u8::is_ascii_digit)
+            {
+                return None;
+            }
+            length = Some(std::str::from_utf8(value).ok()?.parse().ok()?);
+        } else if field.eq_ignore_ascii_case(b"transfer-encoding") {
+            // Only plain `chunked`, once, and not in HTTP/1.0.
+            if chunked || !value.eq_ignore_ascii_case(b"chunked") || version == b"HTTP/1.0" {
+                return None;
+            }
+            chunked = true;
+        } else if field.eq_ignore_ascii_case(b"upgrade") {
+            upgrade = true;
+        } else if field.eq_ignore_ascii_case(b"connection") {
+            connection_upgrade |= value
+                .split(|&b| b == b',')
+                .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"upgrade"));
         }
     }
+    let body = match (length, chunked) {
+        (Some(_), true) => return None, // both: a classic smuggling vector
+        (Some(n), false) => Body::Length(n),
+        (None, true) => Body::Chunked,
+        (None, false) => Body::Length(0),
+    };
+    let upgrade = upgrade && connection_upgrade;
     // An absolute-form target names the host itself, before any `Host`.
     let lower = target.to_ascii_lowercase();
     let rest = lower
         .strip_prefix(b"http://")
         .or_else(|| lower.strip_prefix(b"https://"));
-    if let Some(rest) = rest {
+    let host = if let Some(rest) = rest {
         let authority = rest.split(|&b| b == b'/' || b == b'?').next()?;
         let named = authority_host(authority)?;
-        return match host {
-            Some(h) if h != named => None,
-            _ => Some(named),
-        };
-    }
-    if target.first() != Some(&b'/') && target != b"*" {
+        if host.as_ref().is_some_and(|h| *h != named) {
+            return None;
+        }
+        Some(named)
+    } else if target.first() == Some(&b'/') || target == b"*" {
+        host
+    } else {
+        return None;
+    };
+    Some(Head {
+        host,
+        body,
+        upgrade,
+    })
+}
+
+/// A header (or trailer) line as its field name and trimmed value; `None`
+/// if it isn't one, or is folded onto the line before.
+pub(super) fn field_line(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    if line.contains(&b'\r') || line.contains(&b'\n') {
         return None;
     }
-    host
+    // A folded line continues a header: ambiguous.
+    if line.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
+        return None;
+    }
+    let colon = line.iter().position(|&b| b == b':')?;
+    let (field, value) = (&line[..colon], &line[colon + 1..]);
+    if field.is_empty()
+        || !field
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
+    {
+        return None;
+    }
+    Some((field, value.trim_ascii()))
 }
 
 /// The lines of a request head, split at each CRLF.
@@ -459,6 +534,10 @@ pub(crate) mod tests {
             b"GET / HTTP/1.1\r\nHost: a.example:\r\n\r\n",
             b"GET / HTTP/1.1\nHost: a.example\r\n\r\n",
             b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            // A body delimited ambiguously.
+            b"POST / HTTP/1.1\r\nHost: a.example\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a.example\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: identity\r\n\r\n",
         ] {
             assert_eq!(
                 sniff(bad),
