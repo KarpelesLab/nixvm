@@ -17,6 +17,7 @@
 pub mod container;
 pub mod image;
 pub mod rec;
+pub mod report;
 
 pub use container::{Compression, kind};
 

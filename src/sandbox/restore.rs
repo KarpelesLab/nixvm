@@ -130,7 +130,10 @@ impl RestoredSandbox {
     /// runs.
     #[must_use]
     pub fn controller(&self) -> Controller {
-        Controller::new(Arc::clone(&self.slot), self.restored.kernel.resources().clone())
+        Controller::new(
+            Arc::clone(&self.slot),
+            self.restored.kernel.resources().clone(),
+        )
     }
 
     /// The machine's CPUs and memory, to change while it runs.
