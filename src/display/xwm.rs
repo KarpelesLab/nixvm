@@ -125,6 +125,9 @@ const CHUNK: usize = 64 << 10;
 /// The most X selection requests waiting for the Wayland side's text.
 const MAX_WAITING: usize = 64;
 
+/// The most top-level X windows tracked.
+const MAX_WINDOWS: usize = 1 << 16;
+
 /// How an X window is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Kind {
@@ -531,7 +534,7 @@ impl Xwm {
         match code {
             ev::CREATE_NOTIFY => {
                 let (parent, win) = (u32_at(4), u32_at(8));
-                if parent != self.root || win == self.wm_win {
+                if parent != self.root || win == self.wm_win || self.windows.len() >= MAX_WINDOWS {
                     return;
                 }
                 let (x, y, w, h) = (i16_at(12), i16_at(14), u16_at(16), u16_at(18));
@@ -644,15 +647,29 @@ impl Xwm {
             ev::CLIENT_MESSAGE => {
                 let (win, ty) = (u32_at(4), u32_at(8));
                 let d = [u32_at(12), u32_at(16), u32_at(20), u32_at(24), u32_at(28)];
-                self.client_message(comp, win, ty, d);
+                // Xwayland's own (not another client's SendEvent) say which
+                // surface is which window.
+                let synthetic = e[0] & 0x80 != 0;
+                self.client_message(comp, win, ty, d, synthetic);
             }
             _ => {}
         }
     }
 
-    fn client_message(&mut self, comp: &mut Compositor, win: u32, ty: u32, d: [u32; 5]) {
+    fn client_message(
+        &mut self,
+        comp: &mut Compositor,
+        win: u32,
+        ty: u32,
+        d: [u32; 5],
+        synthetic: bool,
+    ) {
         if self.debug {
             eprintln!("xwm: client message {ty} on {win:#x}: {d:?}");
+        }
+        let surface_news = [self.atom(A::WlSurfaceSerial), self.atom(A::WlSurfaceId)];
+        if synthetic && surface_news.contains(&ty) {
+            return;
         }
         if ty == self.atom(A::WlSurfaceSerial) {
             let serial = u64::from(d[1]) << 32 | u64::from(d[0]);
@@ -1336,6 +1353,9 @@ impl Xwm {
         self.sel
             .sends
             .retain(|s| s.requestor != r.requestor || s.prop != r.prop);
+        if self.sel.sends.len() >= MAX_WAITING {
+            self.sel.sends.remove(0);
+        }
         self.sel.sends.push(IncrSend {
             requestor: r.requestor,
             prop: r.prop,
@@ -1372,4 +1392,59 @@ fn decode(p: &Property) -> String {
         t.truncate(end);
     }
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(kind: Kind, req: (i32, i32, u32, u32)) -> Win {
+        Win {
+            req,
+            kind,
+            ..Win::default()
+        }
+    }
+
+    #[test]
+    fn toplevels_fill_dialogs_center_popups_stay() {
+        let (w, h) = (800, 600);
+        assert_eq!(
+            Xwm::geometry(&win(Kind::Toplevel, (5, 5, 100, 100)), w, h),
+            (0, 0, 800, 600)
+        );
+        assert_eq!(
+            Xwm::geometry(&win(Kind::Dialog, (5, 5, 200, 100)), w, h),
+            (300, 250, 200, 100)
+        );
+        // A dialog larger than the display is cut to it.
+        assert_eq!(
+            Xwm::geometry(&win(Kind::Dialog, (0, 0, 1000, 100)), w, h),
+            (0, 250, 800, 100)
+        );
+        assert_eq!(
+            Xwm::geometry(&win(Kind::Popup, (-3, 40, 50, 60)), w, h),
+            (-3, 40, 50, 60)
+        );
+    }
+
+    #[test]
+    fn surface_news_only_from_xwayland_itself() {
+        let mut x = Xwm::new(0);
+        for (i, a) in x.atoms.iter_mut().enumerate() {
+            *a = 1000 + u32::try_from(i).unwrap();
+        }
+        let mut comp = Compositor::new(
+            8,
+            8,
+            std::sync::Arc::new(std::sync::Mutex::new(Box::new(
+                super::super::compose::Software::new(8, 8),
+            ))),
+        );
+        let serial = x.atom(A::WlSurfaceSerial);
+        x.client_message(&mut comp, 0x40_0001, serial, [7, 0, 0, 0, 0], true);
+        assert!(x.serials.is_empty(), "another client's SendEvent");
+        x.client_message(&mut comp, 0x40_0001, serial, [7, 0, 0, 0, 0], false);
+        assert_eq!(x.serials.get(&7), Some(&0x40_0001));
+    }
 }

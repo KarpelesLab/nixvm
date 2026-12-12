@@ -83,6 +83,10 @@ pub struct Conn {
     next_id: u32,
 }
 
+/// The largest reply or event taken (a selection's INCR piece is far
+/// smaller).
+const MAX_MESSAGE: usize = 64 << 20;
+
 fn pad4(n: usize) -> usize {
     (n + 3) & !3
 }
@@ -202,10 +206,16 @@ impl Conn {
         let kind = self.inbuf[0];
         let seq = u16_at(&self.inbuf, 2);
         let extra = if kind == 1 || kind & 0x7f == 35 {
-            u32_at(&self.inbuf, 4) as usize * 4
+            (u32_at(&self.inbuf, 4) as usize).saturating_mul(4)
         } else {
             0
         };
+        if extra > MAX_MESSAGE {
+            // Nothing nixvm asks for is that large: the server is broken.
+            self.refused = Some(format!("a {extra}-byte message"));
+            self.inbuf.clear();
+            return None;
+        }
         let len = 32 + extra;
         if self.inbuf.len() < len {
             return None;
@@ -461,8 +471,11 @@ impl Property {
     pub fn parse(r: &[u8]) -> Self {
         let format = *r.get(1).unwrap_or(&0);
         let n = u32_at(r, 16) as usize;
-        let bytes = n * usize::from(format / 8);
-        let value = r.get(32..32 + bytes).unwrap_or_default().to_vec();
+        let bytes = n.saturating_mul(usize::from(format / 8));
+        let value = r
+            .get(32..32usize.saturating_add(bytes))
+            .unwrap_or_default()
+            .to_vec();
         Self {
             ty: u32_at(r, 8),
             format,
