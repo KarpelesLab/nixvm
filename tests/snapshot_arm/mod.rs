@@ -10,6 +10,13 @@
 //! so and skip. Every guest is told the baseline CPU (`NIXVM_CPU=baseline`,
 //! [`super::setup_env`]), so a snapshot taken on the interpreter restores on
 //! rsemu.
+//!
+//! On a Mac (arm64) with `NIXVM_HVF=1`, Hypervisor.framework is one of the
+//! backends too: snapshots taken there restore on the interpreters and the
+//! other way round, serial and SMP. That needs the test binary signed with
+//! the hypervisor entitlement, and a cross compiler for the guests (Apple's
+//! clang over an Alpine aarch64 musl sysroot): `scripts/hvf-itest.sh` does
+//! both. Without `NIXVM_HVF` the HVF cases say so and skip.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -178,7 +185,8 @@ fn built_armv7() -> Option<&'static Path> {
     .as_deref()
 }
 
-/// An aarch64 backend by name: `interp` or `rsemu`.
+/// An aarch64 backend by name: `interp`, `rsemu`, or `hvf` (see
+/// [`hvf_wanted`]; `None`, after saying so, without it).
 fn backend(name: &str) -> Option<Box<dyn Backend>> {
     setup_env();
     match name {
@@ -187,15 +195,36 @@ fn backend(name: &str) -> Option<Box<dyn Backend>> {
         "rsemu" => Some(Box::new(
             nixvm::vcpu::rsemu::RsemuBackend::new(Arch::Aarch64).unwrap(),
         )),
+        "hvf" if !hvf_wanted() => {
+            eprintln!("skipping the HVF case: not a Mac with NIXVM_HVF=1 (scripts/hvf-itest.sh)");
+            None
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        "hvf" => Some(Box::new(nixvm::vcpu::hvf::HvfBackend::new().expect(
+            "NIXVM_HVF=1 but no HVF: is the test binary signed with tests/hvf.entitlements?",
+        ))),
         _ => None,
     }
 }
 
-/// The aarch64 backends this build has.
+/// Whether the HVF cases run: on macOS/arm64 with `NIXVM_HVF` set, which
+/// says the binary is signed with the hypervisor entitlement (`cargo test`
+/// can't sign it, so an unsigned run leaves them out).
+fn hvf_wanted() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && std::env::var_os("NIXVM_HVF").is_some()
+}
+
+/// The aarch64 backends this build and host have.
 fn backends() -> Vec<&'static str> {
     let mut v = vec!["interp"];
     if cfg!(feature = "rsemu") {
         v.push("rsemu");
+    }
+    if hvf_wanted() {
+        v.push("hvf");
+    } else {
+        eprintln!("skipping the HVF cases: not a Mac with NIXVM_HVF=1 (scripts/hvf-itest.sh)");
     }
     v
 }
@@ -339,6 +368,25 @@ fn aarch64_guests_restore_across_backends() {
         &[("interp", 1), ("rsemu", 2)],
     );
     round_trip(dir, "snap_cpu", "rsemu", 2, &[("interp", 2), ("rsemu", 1)]);
+    if hvf_wanted() {
+        // HVF's SMP scheduler: each worker thread runs its own `hv_vcpu`.
+        round_trip(
+            dir,
+            "snap_threads",
+            "hvf",
+            2,
+            &[("interp", 1), ("rsemu", 2), ("hvf", 1), ("hvf", 2)],
+        );
+        round_trip(
+            dir,
+            "snap_cpu",
+            "hvf",
+            2,
+            &[("interp", 2), ("rsemu", 1), ("hvf", 2)],
+        );
+        round_trip(dir, "snap_threads", "interp", 2, &[("hvf", 2)]);
+        round_trip(dir, "snap_basic", "rsemu", 2, &[("hvf", 2)]);
+    }
 }
 
 /// The interpreter's own CPU (`NIXVM_CPU` unset) has features rsemu's lacks:
@@ -395,6 +443,9 @@ fn quiescing_arm_guests_over_and_over_changes_nothing() {
             cases.push((d, b, 1));
         }
         cases.push((d, "interp", 2));
+        if hvf_wanted() {
+            cases.push((d, "hvf", 2));
+        }
     }
     if cfg!(feature = "rsemu")
         && let Some(d) = built_armv7()

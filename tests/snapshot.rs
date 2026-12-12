@@ -7,7 +7,14 @@
 //! The guests are C programs in `tests/guest/snap_*.c`, built with `gcc
 //! -static`; the tests that need them skip themselves (saying so) without
 //! it. KVM tests skip without `/dev/kvm`.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+//!
+//! On a Mac (arm64) only the aarch64 guests are built (`snapshot_arm`), and
+//! run on Hypervisor.framework as well with `NIXVM_HVF=1` in a binary signed
+//! with the hypervisor entitlement (`scripts/hvf-itest.sh`).
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -28,6 +35,10 @@ use nixvm::vcpu::{Backend, GuestMemory, VcpuError};
 fn built() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
+        if !cfg!(target_os = "linux") {
+            eprintln!("skipping: the x86-64 guests are built on an x86-64 Linux host");
+            return None;
+        }
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("snapshot_guests");
         std::fs::create_dir_all(&dir).unwrap();
         for name in [

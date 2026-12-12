@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Lay out a small armv7 musl sysroot from Alpine's official packages, for
-building the guest conformance programs as 32-bit ARM ones with clang
-(tests/guest_conformance.rs).
+"""Lay out a small armv7 (or aarch64) musl sysroot from Alpine's official
+packages, for building the guest conformance programs as 32-bit ARM ones
+with clang (tests/guest_conformance.rs) — and, with `--arch aarch64`, the
+aarch64 guests on a host with no aarch64 Linux cross gcc (a Mac:
+scripts/hvf-itest.sh).
 
-    scripts/alpine-arm-sysroot.py <output-dir>
+    scripts/alpine-arm-sysroot.py [--arch armv7|aarch64] <output-dir>
 
-Fetches Alpine v3.22's armv7 APKINDEX, checks its RSA signature against the
+Fetches Alpine v3.22's APKINDEX for the architecture, checks its RSA signature against the
 Alpine key pinned below (`openssl` does the RSA), then fetches each package,
 checks its control segment against the index's SHA-1 (`C:`) and its data
 segment against the SHA-256 the control segment names (`datahash`), and
@@ -27,14 +29,23 @@ import tempfile
 import urllib.request
 import zlib
 
-MIRROR = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/armv7"
+MIRRORS = {
+    "armv7": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/armv7",
+    "aarch64": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64",
+}
+MIRROR = MIRRORS["armv7"]
 PACKAGES = ["musl-dev", "linux-headers", "compiler-rt"]
-# What of compiler-rt is kept: the builtins (__aeabi_* and friends), which
-# the static programs link with instead of libgcc.
-BUILTINS = "libclang_rt.builtins-armhf.a"
+# What of compiler-rt is kept: the builtins (__aeabi_* and friends, the
+# 128-bit float helpers), which the static programs link with instead of
+# libgcc.
+BUILTINS_BY_ARCH = {
+    "armv7": "libclang_rt.builtins-armhf.a",
+    "aarch64": "libclang_rt.builtins-aarch64.a",
+}
+BUILTINS = BUILTINS_BY_ARCH["armv7"]
 
-# Alpine's key that signs the armv7 index (alpinelinux.org/keys/, also in
-# every Alpine image's /etc/apk/keys).
+# Alpine's keys that sign the armv7 and aarch64 indexes (alpinelinux.org/keys/,
+# also in every Alpine image's /etc/apk/keys).
 KEYS = {
     "alpine-devel@lists.alpinelinux.org-616adfeb.rsa.pub": """\
 -----BEGIN PUBLIC KEY-----
@@ -50,6 +61,22 @@ mFjx9kNEEmc1E8hl5IR3+3Ry8G5/bTIIruz14jgeY9u5jhL8Vyyvo41jgt9sLHR1
 /J1TxKfkgksYev7PoX6/ZzJ1ksWKZY5NFoDXTNYUgzFUTOoEaOg3BAQKadb3Qbbq
 XIrxmPBdgrn9QI7NCgfnAY3Tb4EEjs3ON/BNyEhUENcXOH6I1NbcuBQ7g9P73kE4
 VORdoc8MdJ5eoKBpO8Ww8HECAwEAAQ==
+-----END PUBLIC KEY-----
+""",
+    "alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub": """\
+-----BEGIN PUBLIC KEY-----
+MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAyduVzi1mWm+lYo2Tqt/0
+XkCIWrDNP1QBMVPrE0/ZlU2bCGSoo2Z9FHQKz/mTyMRlhNqTfhJ5qU3U9XlyGOPJ
+piM+b91g26pnpXJ2Q2kOypSgOMOPA4cQ42PkHBEqhuzssfj9t7x47ppS94bboh46
+xLSDRff/NAbtwTpvhStV3URYkxFG++cKGGa5MPXBrxIp+iZf9GnuxVdST5PGiVGP
+ODL/b69sPJQNbJHVquqUTOh5Ry8uuD2WZuXfKf7/C0jC/ie9m2+0CttNu9tMciGM
+EyKG1/Xhk5iIWO43m4SrrT2WkFlcZ1z2JSf9Pjm4C2+HovYpihwwdM/OdP8Xmsnr
+DzVB4YvQiW+IHBjStHVuyiZWc+JsgEPJzisNY0Wyc/kNyNtqVKpX6dRhMLanLmy+
+f53cCSI05KPQAcGj6tdL+D60uKDkt+FsDa0BTAobZ31OsFVid0vCXtsbplNhW1IF
+HwsGXBTVcfXg44RLyL8Lk/2dQxDHNHzAUslJXzPxaHBLmt++2COa2EI1iWlvtznk
+Ok9WP8SOAIj+xdqoiHcC4j72BOVVgiITIJNHrbppZCq6qPR+fgXmXa+sDcGh30m6
+9Wpbr28kLMSHiENCWTdsFij+NQTd5S47H7XTROHnalYDuF1RpS+DpQidT5tUimaT
+JZDr++FjKrnnijbyNF8b98UCAwEAAQ==
 -----END PUBLIC KEY-----
 """,
 }
@@ -160,9 +187,14 @@ def install(name, version, control_sha1, root):
 
 
 def main():
-    if len(sys.argv) != 2:
+    global MIRROR, BUILTINS
+    args = sys.argv[1:]
+    if len(args) == 3 and args[0] == "--arch" and args[1] in MIRRORS:
+        MIRROR, BUILTINS = MIRRORS[args[1]], BUILTINS_BY_ARCH[args[1]]
+        args = args[2:]
+    if len(args) != 1:
         sys.exit(__doc__)
-    out = sys.argv[1]
+    out = args[0]
     if os.path.exists(os.path.join(out, ".complete")):
         print(out)
         return
