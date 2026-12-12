@@ -11559,6 +11559,7 @@ impl Kernel {
             Arch::Aarch64 => (0o40000, 0o100000),
         };
         const O_ACCMODE: u64 = 0o3;
+        const O_PATH: u64 = 0o10_000_000;
         // The re-run of a FIFO open that waited for the other end: the path
         // was resolved the first time, and the FIFO may be elsewhere by now.
         if let Some(w) = cx.cur.fifo_wait {
@@ -11587,13 +11588,26 @@ impl Kernel {
         // O_NOFOLLOW: if the final component is itself a symlink, fail with ELOOP
         // rather than following it (a security check `open`ers rely on). Checked
         // against the *unfollowed* path; intermediate symlinks still resolve.
+        // With O_PATH it is the link itself that opens: a handle that
+        // `readlinkat(fd, "")` reads and `fstat` sees as the link.
         if flags & o_nofollow != 0
             && !had_slash
             && vfs
                 .stat(&resolved)
                 .is_some_and(|a| a.kind == NodeKind::Symlink)
         {
-            return err(Errno::ELOOP);
+            if flags & O_PATH == 0 {
+                return err(Errno::ELOOP);
+            }
+            const O_CLOEXEC: u64 = 0o2000000;
+            let fd = cx.cur.fds.alloc(Fd::File {
+                path: resolved,
+                offset: FileOffset::pinned(0, None),
+                readable: false,
+                writable: false,
+            });
+            cx.cur.fds.set_cloexec(fd, flags & O_CLOEXEC != 0);
+            return i64::from(fd);
         }
         // The final link chain, hop by hop: one landing on this process's
         // `/proc/self/fd/N` (`/dev/stdout`, `/dev/fd/N`, a log file linked to
