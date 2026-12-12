@@ -566,6 +566,16 @@ impl MountFs for Overlay {
         }
     }
 
+    /// A file still only in the lower layer is the lower layer's, unchanging
+    /// if that says so; a copy-up gives it another inode, which the page
+    /// cache tells apart ([`PageSource::inode`]).
+    fn page_source(&mut self, rel: &str) -> Option<std::sync::Arc<dyn super::PageSource>> {
+        match self.layer(rel)? {
+            Layer::Upper => None,
+            Layer::Lower => self.lower.page_source(rel),
+        }
+    }
+
     fn read_at(&mut self, rel: &str, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         match self.layer(rel) {
             Some(Layer::Upper) => self.upper.read_at(rel, off, buf),

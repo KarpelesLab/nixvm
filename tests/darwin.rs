@@ -307,7 +307,8 @@ fn darwin_programs_run_on_rsemu() {
         "ncpu_ok=1",
         "pagesize=16384",
         "sysctl_unknown_errno=2",
-        "pid=1",
+        // PID 1 is launchd's: the first process is 2 to a Darwin task.
+        "pid=2",
         "read=probe-data",
         "fstat_size=11",
         "fstat_mode=33188", // 0o100644

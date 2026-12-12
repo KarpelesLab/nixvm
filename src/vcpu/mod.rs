@@ -404,6 +404,12 @@ pub trait Vcpu: Send {
         false
     }
 
+    /// The keys [`Vcpu::set_pauth`] turned pointer authentication on with,
+    /// if it is on.
+    fn pauth_keys(&self) -> Option<PauthKeys> {
+        None
+    }
+
     /// x86-64 `GS.base` (`arch_prctl(ARCH_SET_GS)`; Wine keeps its TEB there).
     /// Whether the backend has it: the others ignore it and answer `false`.
     fn set_gs_base(&mut self, _value: u64) -> bool {

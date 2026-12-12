@@ -1,16 +1,11 @@
-//! Mach traps and the arm64 platform calls.
-//!
-//! Only the start of Mach: the traps that name the task's own ports, make
-//! fresh port names, manage memory (`mach_vm_*`), read the time base and
-//! yield. A message (`mach_msg`) to any port finds no one there yet —
-//! `MACH_SEND_INVALID_DEST` — so libSystem's lookups (the bootstrap port,
-//! launchd) fail the way they do in a process with no launchd. The IPC
-//! itself is a later round's (docs/darwin.md).
+//! Mach traps and the arm64 platform calls: the task's own ports, port
+//! rights in its name space ([`super::ipc`]), messages ([`super::msg`]),
+//! memory (`mach_vm_*`), the time base, semaphores and yielding.
 
+use super::ipc::{self, Kobj, right};
 use super::{Call, Kernel, Post, ServiceCtx};
 use crate::abi::arch::Sysno;
 use crate::darwin::abi::{self, kern, trap};
-use crate::darwin::load::{HOST_SELF_NAME, TASK_SELF_NAME};
 use crate::vcpu::{GuestMemory, Vcpu};
 
 /// `VM_FLAGS_ANYWHERE`: the kernel picks the address.
@@ -42,52 +37,143 @@ impl Kernel {
                 let ns = crate::clock::now_monotonic().as_nanos() as u64;
                 Call::done(ns as i64, Post::Raw)
             }
-            trap::TASK_SELF => kr(u64::from(TASK_SELF_NAME)),
-            trap::HOST_SELF => kr(u64::from(HOST_SELF_NAME)),
-            trap::THREAD_SELF => kr(cx
-                .cur
-                .darwin
-                .as_ref()
-                .map_or(0, |d| u64::from(d.thread_port))),
-            trap::MACH_REPLY_PORT => kr(cx.cur.darwin.as_mut().map_or(0, |d| u64::from(d.port()))),
+            // A send right more to the task's, the thread's, the host's
+            // port (mach_host_self's callers deallocate it).
+            trap::TASK_SELF | trap::THREAD_SELF | trap::HOST_SELF => {
+                let Some(d) = cx.cur.darwin.as_ref() else {
+                    return kr(0);
+                };
+                let port = match nr {
+                    trap::TASK_SELF => std::sync::Arc::clone(&d.kport),
+                    trap::THREAD_SELF => std::sync::Arc::clone(&d.thread_kport),
+                    _ => ipc::host_port(),
+                };
+                let name = d
+                    .space
+                    .lock()
+                    .unwrap()
+                    .insert(super::msg::send_right(&port));
+                kr(u64::from(name))
+            }
+            trap::MACH_REPLY_PORT => kr(self
+                .darwin_space(cx)
+                .and_then(|s| s.lock().unwrap().allocate(None, 0, None).ok())
+                .map_or(0, u64::from)),
             trap::THREAD_GET_SPECIAL_REPLY_PORT => {
+                let Some(space) = self.darwin_space(cx) else {
+                    return kr(0);
+                };
+                let mut sp = space.lock().unwrap();
                 let Some(d) = cx.cur.darwin.as_mut() else {
                     return kr(0);
                 };
-                if d.special_reply == 0 {
-                    d.special_reply = d.port();
+                if d.special_reply == 0 || sp.receive_port(d.special_reply).is_none() {
+                    d.special_reply = sp.allocate(None, 0, None).unwrap_or(0);
                 }
                 kr(u64::from(d.special_reply))
             }
             trap::MACH_PORT_ALLOCATE => {
                 // (task, right, name *)
-                let name = cx.cur.darwin.as_mut().map_or(0, |d| d.port());
+                let Some(space) = self.darwin_space(cx) else {
+                    return kr(kern::FAILURE);
+                };
+                let mut sp = space.lock().unwrap();
+                let name = match a[1] {
+                    right::RECEIVE => match sp.allocate(None, 0, None) {
+                        Ok(n) => n,
+                        Err(e) => return kr(e),
+                    },
+                    right::PORT_SET => sp.allocate_other(true),
+                    right::DEAD_NAME => sp.allocate_other(false),
+                    _ => return kr(ipc::kr::INVALID_VALUE),
+                };
                 put32(mem, a[2], name)
             }
             trap::MACH_PORT_CONSTRUCT => {
-                // (task, options *, context, name *)
-                let name = cx.cur.darwin.as_mut().map_or(0, |d| d.port());
+                // (task, mach_port_options_t *, context, name *): the
+                // options' flags first (MPO_INSERT_SEND_RIGHT 0x10).
+                let flags = mem.read_u32(a[1]).unwrap_or(0);
+                let Some(space) = self.darwin_space(cx) else {
+                    return kr(kern::FAILURE);
+                };
+                let mut sp = space.lock().unwrap();
+                let name = match sp.allocate(None, u32::from(flags & 0x10 != 0), None) {
+                    Ok(n) => n,
+                    Err(e) => return kr(e),
+                };
+                if let Some(p) = sp.receive_port(name) {
+                    *p.context.lock().unwrap() = a[2];
+                }
                 put32(mem, a[3], name)
             }
             trap::MACH_PORT_TYPE => {
-                // MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_RECEIVE
-                put32(mem, a[2], 0x0003_0000)
+                // (task, name, mach_port_type_t *)
+                let t = self.darwin_space(cx).and_then(|s| {
+                    s.lock()
+                        .unwrap()
+                        .get(a[1] as u32)
+                        .map(ipc::Entry::type_bits)
+                });
+                match t {
+                    Some(t) => put32(mem, a[2], t),
+                    None => kr(ipc::kr::INVALID_NAME),
+                }
             }
-            trap::MACH_PORT_DEALLOCATE
-            | trap::MACH_PORT_MOD_REFS
-            | trap::MACH_PORT_DESTRUCT
-            | trap::MACH_PORT_INSERT_RIGHT
-            | trap::MACH_PORT_INSERT_MEMBER
+            trap::MACH_PORT_DEALLOCATE => self.darwin_port_op(cx, |sp| sp.deallocate(a[1] as u32)),
+            trap::MACH_PORT_MOD_REFS => self.darwin_port_op(cx, |sp| {
+                sp.mod_refs(a[1] as u32, a[2] & 0xffff_ffff, a[3] as i32)
+            }),
+            trap::MACH_PORT_DESTRUCT => {
+                self.darwin_port_op(cx, |sp| sp.destruct(a[1] as u32, a[2] as i32))
+            }
+            trap::MACH_PORT_INSERT_RIGHT => self.darwin_port_op(cx, |sp| {
+                sp.insert_right(a[1] as u32, a[2] as u32, a[3] as u32)
+            }),
+            trap::MACH_PORT_INSERT_MEMBER
             | trap::MACH_PORT_EXTRACT_MEMBER
             | trap::MACH_PORT_MOVE_MEMBER
             | trap::MACH_PORT_GUARD
-            | trap::MACH_PORT_UNGUARD
-            | trap::MACH_PORT_REQUEST_NOTIFICATION => ok(),
-            trap::PID_FOR_TASK => {
-                if a[0] != u64::from(TASK_SELF_NAME) {
-                    return kr(kern::FAILURE);
+            | trap::MACH_PORT_UNGUARD => {
+                // Port sets aren't kept yet (a receive from a set names no
+                // port), nor guards: the name must be there.
+                self.darwin_port_op(cx, |sp| {
+                    if sp.get(a[1] as u32).is_some() {
+                        ipc::kr::SUCCESS
+                    } else {
+                        ipc::kr::INVALID_NAME
+                    }
+                })
+            }
+            trap::MACH_PORT_REQUEST_NOTIFICATION => {
+                // (task, name, msgid, sync, notify, notify_poly, previous *):
+                // notifications aren't sent yet; there was no previous.
+                put32(mem, a[6], 0)
+            }
+            trap::MACH_PORT_GET_ATTRIBUTES => {
+                // (task, name, flavor, info *, count *): MACH_PORT_LIMITS_INFO
+                // and the rest read as the defaults (zeros but the limit).
+                let count = mem.read_u32(a[4]).unwrap_or(0).min(16);
+                let mut words = vec![0u8; count as usize * 4];
+                if a[2] == 1 && count > 0 {
+                    words[..4].copy_from_slice(&5u32.to_le_bytes());
                 }
-                put32(mem, a[1], cx.cur.tgid as u32)
+                if mem.write(a[3], &words).is_err() {
+                    return kr(kern::INVALID_ADDRESS);
+                }
+                ok()
+            }
+            trap::PID_FOR_TASK => {
+                // (task, pid *): the process a task port is of.
+                let pid = self.darwin_space(cx).and_then(|s| {
+                    match s.lock().unwrap().send_port(a[0] as u32)?.kobj.clone()? {
+                        Kobj::Task(pid) => Some(pid),
+                        _ => None,
+                    }
+                });
+                match pid {
+                    Some(pid) => put32(mem, a[1], abi::pid_from_linux(pid.into()) as u32),
+                    None => kr(kern::FAILURE),
+                }
             }
             trap::TASK_FOR_PID | trap::TASK_NAME_FOR_PID => kr(kern::FAILURE),
             trap::MACH_TIMEBASE_INFO => {
@@ -148,29 +234,76 @@ impl Kernel {
                 Call::linux(Sysno::Mprotect, [a[1], a[2], a[4] & 7, 0, 0, 0], Post::Mach)
             }
             trap::MACH_MSG | trap::MACH_MSG_OVERWRITE | trap::MACH_MSG2 => {
-                self.note_unsupported("Darwin mach_msg", nr);
-                // MACH_SEND_MSG in the options: the send fails; a bare
-                // receive times out rather than waiting for no sender.
-                let options = if nr == trap::MACH_MSG2 {
-                    a[1]
-                } else {
-                    a[1] & 0xffff_ffff
-                };
-                if options & 1 != 0 {
-                    kr(kern::MACH_SEND_INVALID_DEST)
-                } else {
-                    kr(kern::MACH_RCV_TIMED_OUT)
-                }
+                self.darwin_mach_msg(cx, nr, a, vcpu, mem)
             }
-            trap::SEMAPHORE_SIGNAL | trap::SEMAPHORE_SIGNAL_ALL | trap::SEMAPHORE_SIGNAL_THREAD => {
-                self.note_unsupported("Darwin semaphore trap", nr);
-                ok()
-            }
+            trap::SEMAPHORE_SIGNAL
+            | trap::SEMAPHORE_SIGNAL_ALL
+            | trap::SEMAPHORE_SIGNAL_THREAD
+            | trap::SEMAPHORE_WAIT
+            | trap::SEMAPHORE_TIMEDWAIT => self.darwin_semaphore(cx, nr, a[0] as u32),
             _ => {
                 self.note_unsupported("Darwin Mach trap", nr);
                 kr(kern::FAILURE)
             }
         }
+    }
+
+    /// The calling task's port name space.
+    #[allow(clippy::unused_self)]
+    pub(super) fn darwin_space(
+        &self,
+        cx: &ServiceCtx,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<ipc::Space>>> {
+        cx.cur
+            .darwin
+            .as_ref()
+            .map(|d| std::sync::Arc::clone(&d.space))
+    }
+
+    /// A port call on the task's space, its `kern_return_t` the result.
+    fn darwin_port_op(&self, cx: &ServiceCtx, op: impl FnOnce(&mut ipc::Space) -> u64) -> Call {
+        let k = match self.darwin_space(cx) {
+            Some(space) => op(&mut space.lock().unwrap()),
+            None => kern::FAILURE,
+        };
+        Call::done(k as i64, Post::Mach)
+    }
+
+    /// `semaphore_signal(_all)`, `semaphore_wait`, `semaphore_timedwait` on
+    /// the semaphore `name` names. A wait that would block (no other thread
+    /// to signal it yet) ends as if interrupted.
+    fn darwin_semaphore(&self, cx: &ServiceCtx, nr: u64, name: u32) -> Call {
+        let sem = self.darwin_space(cx).and_then(|s| {
+            let sp = s.lock().unwrap();
+            match sp.send_port(name)?.kobj.clone()? {
+                Kobj::Semaphore(c) => Some(c),
+                _ => None,
+            }
+        });
+        let Some(sem) = sem else {
+            return Call::done(kern::INVALID_ARGUMENT as i64, Post::Mach);
+        };
+        let mut count = sem.lock().unwrap();
+        let k = match nr {
+            trap::SEMAPHORE_SIGNAL | trap::SEMAPHORE_SIGNAL_THREAD => {
+                *count += 1;
+                kern::SUCCESS
+            }
+            trap::SEMAPHORE_SIGNAL_ALL => {
+                *count = (*count).max(0);
+                kern::SUCCESS
+            }
+            _ if *count > 0 => {
+                *count -= 1;
+                kern::SUCCESS
+            }
+            trap::SEMAPHORE_TIMEDWAIT => kern::OPERATION_TIMED_OUT,
+            _ => {
+                self.note_unsupported("Darwin semaphore wait that blocks", nr);
+                kern::ABORTED
+            }
+        };
+        Call::done(k as i64, Post::Mach)
     }
 
     /// `mach_vm_allocate`/`mach_vm_map`: zeroed memory at `*addr_p` (where
@@ -191,27 +324,17 @@ impl Kernel {
         if size == 0 {
             return Call::done(kern::SUCCESS as i64, Post::Mach);
         }
-        let len =
-            size.div_ceil(crate::darwin::load::DARWIN_PAGE) * crate::darwin::load::DARWIN_PAGE;
-        let at = if flags & VM_FLAGS_ANYWHERE != 0 {
-            let align = (mask.saturating_add(1)).max(crate::darwin::load::DARWIN_PAGE);
-            if !align.is_power_of_two() {
-                return Call::done(kern::INVALID_ARGUMENT as i64, Post::Mach);
-            }
-            match self.darwin_reserve_aligned(cx, len, align, vcpu, mem) {
-                Ok(at) => at,
-                Err(_) => return Call::done(kern::NO_SPACE as i64, Post::Mach),
-            }
+        let fixed = if flags & VM_FLAGS_ANYWHERE != 0 {
+            0
         } else {
             let Ok(at) = mem.read_u64(addr_p) else {
                 return Call::done(kern::INVALID_ADDRESS as i64, Post::Mach);
             };
-            // Without VM_FLAGS_OVERWRITE a fixed allocation mustn't replace
-            // a mapping.
-            if !mem.range_unmapped(at, at.saturating_add(len)) && flags & 0x4000 == 0 {
-                return Call::done(kern::NO_SPACE as i64, Post::Mach);
-            }
             at
+        };
+        let (at, len) = match self.darwin_vm_place(cx, fixed, size, mask, flags, vcpu, mem) {
+            Ok(p) => p,
+            Err(k) => return Call::done(k as i64, Post::Mach),
         };
         // MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED over the reservation.
         Call::linux(
@@ -219,6 +342,70 @@ impl Kernel {
             [at, len, prot, 0x32, u64::MAX, 0],
             Post::VmAddress { user: addr_p },
         )
+    }
+
+    /// Where a `mach_vm_allocate`/`mach_vm_map` of `size` goes: `fixed`
+    /// unless the flags say anywhere (then a reservation, aligned as `mask`
+    /// asks). The address and the length (in Darwin pages).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn darwin_vm_place(
+        &self,
+        cx: &mut ServiceCtx,
+        fixed: u64,
+        size: u64,
+        mask: u64,
+        flags: u64,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Result<(u64, u64), u64> {
+        let len =
+            size.div_ceil(crate::darwin::load::DARWIN_PAGE) * crate::darwin::load::DARWIN_PAGE;
+        if flags & VM_FLAGS_ANYWHERE != 0 {
+            let align = (mask.saturating_add(1)).max(crate::darwin::load::DARWIN_PAGE);
+            if !align.is_power_of_two() {
+                return Err(kern::INVALID_ARGUMENT);
+            }
+            let at = self
+                .darwin_reserve_aligned(cx, len, align, vcpu, mem)
+                .map_err(|_| kern::NO_SPACE)?;
+            Ok((at, len))
+        } else {
+            // Without VM_FLAGS_OVERWRITE a fixed allocation mustn't replace
+            // a mapping.
+            if !mem.range_unmapped(fixed, fixed.saturating_add(len)) && flags & 0x4000 == 0 {
+                return Err(kern::NO_SPACE);
+            }
+            Ok((fixed, len))
+        }
+    }
+
+    /// `mach_vm_map` (or `_allocate`) done now, for a MIG request: anonymous
+    /// zeroed memory, `prot`; its address.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn darwin_vm_map_now(
+        &self,
+        cx: &mut ServiceCtx,
+        fixed: u64,
+        size: u64,
+        mask: u64,
+        flags: u64,
+        prot: u64,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Result<u64, u64> {
+        let (at, len) = self.darwin_vm_place(cx, fixed, size, mask, flags, vcpu, mem)?;
+        let r = self.dispatch(
+            cx,
+            Sysno::Mmap,
+            super::linux_nr(Sysno::Mmap),
+            &[at, len, prot & 7, 0x32, u64::MAX, 0],
+            vcpu,
+            mem,
+        );
+        if super::is_err(r) {
+            return Err(kern::NO_SPACE);
+        }
+        Ok(at)
     }
 
     /// The arm64 platform call whose code is in `x3`.

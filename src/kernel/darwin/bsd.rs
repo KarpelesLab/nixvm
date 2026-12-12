@@ -63,8 +63,9 @@ impl Kernel {
                 ],
             ),
             sys::CLOSE | sys::CLOSE_NOCANCEL => l(Sysno::Close, [int(a[0]), 0, 0, 0, 0, 0]),
-            sys::GETPID => l(Sysno::Getpid, [0; 6]),
-            sys::GETPPID => l(Sysno::Getppid, [0; 6]),
+            sys::GETPID => Call::linux(Sysno::Getpid, [0; 6], Post::Pid),
+            // The first process's parent is launchd.
+            sys::GETPPID => Call::linux(Sysno::Getppid, [0; 6], Post::Ppid),
             sys::GETUID => l(Sysno::Getuid, [0; 6]),
             sys::GETEUID => l(Sysno::Geteuid, [0; 6]),
             sys::GETGID => l(Sysno::Getgid, [0; 6]),
@@ -77,11 +78,20 @@ impl Kernel {
             sys::SETREGID => l(Sysno::Setregid, [a[0], a[1], 0, 0, 0, 0]),
             sys::GETGROUPS => l(Sysno::Getgroups, [a[0], a[1], 0, 0, 0, 0]),
             sys::SETGROUPS => l(Sysno::Setgroups, [a[0], a[1], 0, 0, 0, 0]),
-            sys::GETPGRP => l(Sysno::Getpgid, [0; 6]),
-            sys::GETPGID => l(Sysno::Getpgid, [a[0], 0, 0, 0, 0, 0]),
-            sys::SETPGID => l(Sysno::Setpgid, [a[0], a[1], 0, 0, 0, 0]),
-            sys::SETSID => l(Sysno::Setsid, [0; 6]),
-            sys::GETSID => l(Sysno::Getsid, [a[0], 0, 0, 0, 0, 0]),
+            sys::GETPGRP => Call::linux(Sysno::Getpgid, [0; 6], Post::Pid),
+            sys::GETPGID => match abi::pid_to_linux(a[0]) {
+                Some(p) => Call::linux(Sysno::Getpgid, [p, 0, 0, 0, 0, 0], Post::Pid),
+                None => Call::fail(Errno::ESRCH),
+            },
+            sys::SETPGID => match (abi::pid_to_linux(a[0]), abi::pid_to_linux(a[1])) {
+                (Some(p), Some(g)) => l(Sysno::Setpgid, [p, g, 0, 0, 0, 0]),
+                _ => Call::fail(Errno::EPERM),
+            },
+            sys::SETSID => Call::linux(Sysno::Setsid, [0; 6], Post::Pid),
+            sys::GETSID => match abi::pid_to_linux(a[0]) {
+                Some(p) => Call::linux(Sysno::Getsid, [p, 0, 0, 0, 0, 0], Post::Pid),
+                None => Call::fail(Errno::ESRCH),
+            },
             sys::THREAD_SELFID => l(Sysno::Gettid, [0; 6]),
             sys::ISSETUGID => Call::done(0, Post::Bsd),
             sys::UMASK => l(Sysno::Umask, [a[0], 0, 0, 0, 0, 0]),
@@ -187,16 +197,21 @@ impl Kernel {
             sys::MLOCK => l(Sysno::Mlock, [a[0], a[1], 0, 0, 0, 0]),
             sys::MUNLOCK => l(Sysno::Munlock, [a[0], a[1], 0, 0, 0, 0]),
             sys::MMAP => self.darwin_mmap(cx, a, vcpu, mem),
-            sys::KILL => match abi::signal_to_linux(a[1]) {
-                0 if a[1] != 0 => Call::fail(Errno::EINVAL),
-                sig => l(Sysno::Kill, [int(a[0]), sig, 0, 0, 0, 0]),
+            sys::KILL => match (abi::signal_to_linux(a[1]), abi::pid_to_linux(a[0])) {
+                (0, _) if a[1] != 0 => Call::fail(Errno::EINVAL),
+                // launchd: there, but not to be signalled.
+                (_, None) => Call::fail(Errno::EPERM),
+                (sig, Some(p)) => l(Sysno::Kill, [int(p), sig, 0, 0, 0, 0]),
             },
             sys::GETRUSAGE => l(Sysno::Getrusage, [int(a[0]), a[1], 0, 0, 0, 0]),
-            sys::WAIT4 | sys::WAIT4_NOCANCEL => Call::linux(
-                Sysno::Wait4,
-                [int(a[0]), a[1], a[2] & 3, a[3], 0, 0],
-                Post::Wait { user: a[1] },
-            ),
+            sys::WAIT4 | sys::WAIT4_NOCANCEL => match abi::pid_to_linux(a[0]) {
+                Some(p) => Call::linux(
+                    Sysno::Wait4,
+                    [int(p), a[1], a[2] & 3, a[3], 0, 0],
+                    Post::Wait { user: a[1] },
+                ),
+                None => Call::fail(Errno::ECHILD),
+            },
             sys::GETTIMEOFDAY => Call::linux(
                 Sysno::Gettimeofday,
                 [a[0], a[1], 0, 0, 0, 0],
@@ -270,6 +285,25 @@ impl Kernel {
                     1
                 };
                 Call::linux(Sysno::Futex, [a[1], 1 | 128, n, 0, 0, 0], Post::UlockWake)
+            }
+            // The pthread features nixvm's kernel has: the workqueue's
+            // dispatch function, fine priorities, bsdthread_ctl, setting a
+            // thread's own QoS, the maintenance and default QoS classes.
+            sys::BSDTHREAD_REGISTER => Call::done(0x4000_001f, Post::Bsd),
+            // QoS overrides and the like: taken.
+            sys::BSDTHREAD_CTL => Call::done(0, Post::Bsd),
+            sys::PTHREAD_KILL => {
+                // (thread port, signal): only the caller's own thread yet.
+                let mine = cx.cur.darwin.as_ref().map(|d| d.thread_port);
+                match abi::signal_to_linux(a[1]) {
+                    0 if a[1] != 0 => Call::fail(Errno::EINVAL),
+                    _ if mine != Some(a[0] as u32) => Call::fail(Errno::ESRCH),
+                    sig => l(Sysno::Tkill, [cx.cur.pid as u64, sig, 0, 0, 0, 0]),
+                }
+            }
+            sys::SHARED_REGION_CHECK_NP => self.darwin_shared_region_check(cx, a, mem),
+            sys::SHARED_REGION_MAP_AND_SLIDE_2_NP => {
+                self.darwin_shared_region_map(cx, a, vcpu, mem)
             }
             sys::SYSCTL => self.darwin_sysctl(cx, a, vcpu, mem),
             sys::SYSCTLBYNAME => self.darwin_sysctlbyname(cx, a, vcpu, mem),
@@ -495,7 +529,20 @@ impl Kernel {
             51 | 85 => Call::linux(Sysno::Fsync, [fd, 0, 0, 0, 0, 0], Post::Bsd),
             // F_RDAHEAD, F_NOCACHE, F_SETNOSIGPIPE, F_GETNOSIGPIPE, F_CHECK_LV:
             // hints, or nothing to check — but only for an open descriptor.
-            45 | 48 | 73 | 74 | 98 => Call::linux(Sysno::Fcntl, [fd, 1, 0, 0, 0, 0], Post::Zero),
+            // F_ADDSIGS, F_ADDFILESIGS, F_ADDFILESIGS_FOR_DYLD_SIM: a code
+            // signature registered — nixvm checks none.
+            45 | 48 | 73 | 74 | 98 | 59 | 61 | 83 => {
+                Call::linux(Sysno::Fcntl, [fd, 1, 0, 0, 0, 0], Post::Zero)
+            }
+            97 => {
+                // F_ADDFILESIGS_RETURN: also says how far the signature
+                // covers the file, in `fs_file_start` (dyld wants all of
+                // it): everything.
+                if mem.write_u64(a[2], i64::MAX as u64).is_err() {
+                    return Call::fail(Errno::EFAULT);
+                }
+                Call::linux(Sysno::Fcntl, [fd, 1, 0, 0, 0, 0], Post::Zero)
+            }
             cmd => {
                 self.note_unsupported("Darwin fcntl", cmd);
                 Call::fail(Errno::EINVAL)
@@ -638,6 +685,35 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> Call {
+        if crate::darwin::trace_enabled() {
+            // The word as it is, and the thread's own name in its TSD
+            // (`_PTHREAD_TSD_SLOT_MACH_THREAD_SELF`), what lock owners are.
+            let now = mem.read_u32(a[1]).unwrap_or(0);
+            let me = mem.read_u64(vcpu.tls_ro() + 24).unwrap_or(0);
+            // The frame-pointer chain's return addresses (their pointer
+            // authentication codes stripped).
+            let mut frames = Vec::new();
+            let mut fp = vcpu.reg(29);
+            for _ in 0..12 {
+                let (Ok(next), Ok(lr)) = (mem.read_u64(fp), mem.read_u64(fp + 8)) else {
+                    break;
+                };
+                frames.push(format!("{:#x}", lr & 0x0000_00ff_ffff_ffff));
+                if next <= fp {
+                    break;
+                }
+                fp = next;
+            }
+            self.trace_line(format!(
+                "[darwin] ulock word {:#x} = {now:#x}, waiting for {:#x}; this thread is {me:#x} \
+                 (pc {:#x}, lr {:#x}, then {})",
+                a[1],
+                a[2],
+                vcpu.pc(),
+                vcpu.reg(30) & 0x0000_00ff_ffff_ffff,
+                frames.join(" ")
+            ));
+        }
         // UL_COMPARE_AND_WAIT64 and its shared form compare 64 bits, which
         // futexes don't; those wait on the low word.
         let ns = if nr == sys::ULOCK_WAIT2 {

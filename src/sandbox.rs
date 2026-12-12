@@ -1525,7 +1525,12 @@ impl Sandbox {
             RootSource::Dir(dir) => {
                 #[cfg(any(unix, nixvm_linux))]
                 {
-                    Ok(Some(Box::new(Passthrough::read_only(dir.clone()))))
+                    let fs = Passthrough::read_only(dir.clone());
+                    // A macOS root's dyld shared cache is read as it's
+                    // touched, slid page by page (docs/darwin.md).
+                    #[cfg(feature = "darwin")]
+                    let fs = fs.unchanging(crate::darwin::cache::is_cache_file);
+                    Ok(Some(Box::new(fs)))
                 }
                 #[cfg(not(any(unix, nixvm_linux)))]
                 {

@@ -37,6 +37,8 @@ use crate::vcpu::mem::{GuestMemory, MemError, PAGE_SIZE, Prot};
 
 /// Where the arm64 commpage is (`_COMM_PAGE64_BASE_ADDRESS`).
 pub const COMMPAGE_ARM64: u64 = 0x0000_000F_FFFF_C000;
+/// The read-only commpage (`_COMM_PAGE64_RO_ADDRESS`).
+pub const COMMPAGE_RO_ARM64: u64 = 0x0000_000F_FFFF_4000;
 /// Its length: one 16 KiB Darwin page.
 pub const COMMPAGE_LEN: u64 = 0x4000;
 /// Darwin/arm64's page size (16 KiB), which the commpage reports and
@@ -281,6 +283,10 @@ fn map_commpage(mem: &mut GuestMemory, ncpus: u32) -> Result<(), LoadError> {
     page[0x24] = 14; // _COMM_PAGE_USER_PAGE_SHIFT_32
     page[0x25] = 14; // _COMM_PAGE_USER_PAGE_SHIFT_64
     page[0x26..0x28].copy_from_slice(&64u16.to_le_bytes()); // cache line size
+    // _COMM_PAGE_CPU_CLUSTERS: one cluster (and _COMM_PAGE_CPU_TO_CLUSTER,
+    // at 0x200, all zeros: every CPU in it). libmalloc sizes its
+    // per-cluster arrays by this; 0 leaves them empty.
+    page[0x2f] = 1;
     page[0x34] = ncpus; // active CPUs
     page[0x35] = ncpus; // physical CPUs
     page[0x36] = ncpus; // logical CPUs
@@ -290,6 +296,10 @@ fn map_commpage(mem: &mut GuestMemory, ncpus: u32) -> Result<(), LoadError> {
     // _COMM_PAGE_USER_TIMEBASE (0x90) stays 0: mach_absolute_time traps.
     mem.map(COMMPAGE_ARM64, COMMPAGE_LEN, Prot::READ)?;
     mem.write_init(COMMPAGE_ARM64, &page)?;
+    // The read-only copy newer libSystems read the page shifts and
+    // `DEV_FIRM` from (at the same offsets).
+    mem.map(COMMPAGE_RO_ARM64, COMMPAGE_LEN, Prot::READ)?;
+    mem.write_init(COMMPAGE_RO_ARM64, &page)?;
     Ok(())
 }
 

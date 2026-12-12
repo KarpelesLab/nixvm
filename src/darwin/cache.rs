@@ -22,6 +22,18 @@
 
 use crate::vcpu::PacKey;
 
+/// Whether `path` (a root's components) is a dyld shared cache file
+/// (`dyld_shared_cache_<arch>[.<n>…]`): one a system update replaces but
+/// nothing writes in place, so its pages may be kept for as long as the
+/// root is used (a [`crate::fs::Passthrough::unchanging`] rule).
+#[must_use]
+pub fn is_cache_file(path: &[String], kind: Option<crate::fs::NodeKind>) -> bool {
+    kind == Some(crate::fs::NodeKind::File)
+        && path
+            .last()
+            .is_some_and(|n| n.starts_with("dyld_shared_cache_"))
+}
+
 /// `DYLD_CACHE_SLIDE_PAGE_ATTR_EXTRA` (v2): the start indexes `page_extras`.
 const V2_EXTRA: u16 = 0x8000;
 /// `DYLD_CACHE_SLIDE_PAGE_ATTR_NO_REBASE` (v2).

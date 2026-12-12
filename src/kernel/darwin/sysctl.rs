@@ -22,6 +22,22 @@ const OSVERSION: &str = "22G120";
 /// The macOS version.
 const PRODUCT_VERSION: &str = "13.6";
 
+/// `kern.version`, and what `host_kernel_version` answers.
+pub(super) fn kernel_version() -> String {
+    format!("Darwin Kernel Version {OSRELEASE}: nixvm; root:xnu/RELEASE_ARM64")
+}
+
+/// The CPU count and memory size a Darwin task is told (what the commpage
+/// says).
+pub(super) fn host_facts(mem: &GuestMemory) -> (u32, u64) {
+    let ncpus = mem
+        .read_vec(COMMPAGE_ARM64 + 0x22, 1)
+        .map_or(1, |b| b[0])
+        .max(1);
+    let memsize = mem.read_u64(COMMPAGE_ARM64 + 0x38).unwrap_or(0);
+    (u32::from(ncpus), memsize)
+}
+
 /// A value's type, for `sysctl.oidfmt` ({0, 4}).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -211,9 +227,7 @@ impl Kernel {
             "kern.ostype" => string("Darwin"),
             "kern.osrelease" => string(OSRELEASE),
             "kern.osrevision" => int(199_506),
-            "kern.version" => string(&format!(
-                "Darwin Kernel Version {OSRELEASE}: nixvm; root:xnu/RELEASE_ARM64"
-            )),
+            "kern.version" => string(&kernel_version()),
             "kern.maxvnodes" => int(263_168),
             "kern.maxproc" => int(4000),
             "kern.maxfiles" | "kern.maxfilesperproc" => int(cx
@@ -237,8 +251,14 @@ impl Kernel {
                     .collect()
             }
             "kern.boottime" => {
-                let up = crate::clock::now_monotonic();
-                let boot = crate::clock::now_unix().saturating_sub(up);
+                // Worked out once: libSystem reads it around a clock read
+                // until two reads agree.
+                static BOOT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+                let boot = *BOOT.get_or_init(|| {
+                    let up = crate::clock::now_monotonic();
+                    let at = crate::clock::now_unix().saturating_sub(up);
+                    std::time::Duration::new(at.as_secs(), at.subsec_micros() * 1000)
+                });
                 let mut tv = (boot.as_secs() as i64).to_le_bytes().to_vec();
                 tv.extend_from_slice(&(i64::from(boot.subsec_micros())).to_le_bytes());
                 tv

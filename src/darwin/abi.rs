@@ -433,6 +433,10 @@ pub mod kern {
     pub const INVALID_RIGHT: u64 = 17;
     /// `KERN_NOT_SUPPORTED`.
     pub const NOT_SUPPORTED: u64 = 46;
+    /// `KERN_ABORTED`.
+    pub const ABORTED: u64 = 14;
+    /// `KERN_OPERATION_TIMED_OUT`.
+    pub const OPERATION_TIMED_OUT: u64 = 49;
     /// `MACH_SEND_INVALID_DEST`: the destination port is dead or null.
     pub const MACH_SEND_INVALID_DEST: u64 = 0x1000_0003;
     /// `MACH_RCV_TIMED_OUT`.
@@ -631,6 +635,38 @@ pub const fn mmap_flags(f: u64) -> u64 {
 
 /// `MAP_ANON`.
 pub const MAP_ANON: u64 = 0x1000;
+
+/// How far a Darwin task's process IDs are from the kernel's: Darwin's PID 1
+/// is launchd, and dyld and libSystem take a process whose `getpid()` is 1
+/// for it (dyld then points standard I/O at `/dev/null` and logs to
+/// `/dev/console`). So a Darwin task sees every process one up — the
+/// sandbox's first process as PID 2, its parent as a launchd at 1 that
+/// signals and waits don't reach.
+pub const PID_SHIFT: i64 = 1;
+
+/// A process ID as a Darwin task sees it, from the kernel's (`0`, and
+/// errors, stay).
+#[must_use]
+pub const fn pid_from_linux(pid: i64) -> i64 {
+    if pid > 0 { pid + PID_SHIFT } else { pid }
+}
+
+/// A Darwin task's process (or `-`group) ID argument as the kernel's: `0`,
+/// `-1` and the like stay; `None` for launchd's (or a group of it), which
+/// no process here is.
+#[must_use]
+pub const fn pid_to_linux(pid: u64) -> Option<u64> {
+    let p = pid as i32 as i64;
+    if p > PID_SHIFT {
+        Some((p - PID_SHIFT) as u64)
+    } else if p < -PID_SHIFT {
+        Some((p + PID_SHIFT) as u64)
+    } else if p > 0 || p < -1 {
+        None
+    } else {
+        Some(p as u64)
+    }
+}
 
 /// Linux's signal number for a Darwin one (0 for none: `SIGEMT`, `SIGINFO`).
 #[must_use]

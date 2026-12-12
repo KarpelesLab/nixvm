@@ -22,8 +22,14 @@
 //! converted on the way.
 
 mod bsd;
+mod ipc;
 mod mach;
+mod mig;
+mod msg;
+mod region;
 mod sysctl;
+
+pub(super) use region::SharedRegion;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -34,15 +40,19 @@ use crate::abi::arch::{self, Sysno};
 use crate::darwin::abi;
 use crate::vcpu::{GuestMemory, Vcpu};
 
-/// A Darwin task's own kernel state.
-#[derive(Clone, Debug, Default)]
+/// A Darwin thread's own kernel state (one per thread: `ProcInfo` is a
+/// thread's), and its task's port name space, shared by the task's threads.
+#[derive(Clone, Debug)]
 pub(super) struct Task {
     /// A per-thread scratch area in the task's memory, where a call whose
     /// Darwin and Linux layouts differ has the Linux handler write (0 until
     /// first needed).
     scratch: u64,
-    /// The next Mach port name this thread hands out.
-    next_port: u32,
+    /// The task's port names ([`ipc`]).
+    space: std::sync::Arc<std::sync::Mutex<ipc::Space>>,
+    /// The task's port and this thread's (kernel objects).
+    kport: std::sync::Arc<ipc::Port>,
+    thread_kport: std::sync::Arc<ipc::Port>,
     /// This thread's thread port name (`thread_self_trap`).
     thread_port: u32,
     /// Its special reply port, once asked for.
@@ -50,20 +60,22 @@ pub(super) struct Task {
 }
 
 impl Task {
-    /// The state of a task starting a Darwin program as thread `tid`.
-    pub(super) fn new(tid: i32) -> Self {
+    /// The state of a task starting a Darwin program as process `pid`,
+    /// thread `tid`.
+    pub(super) fn new(pid: i32, tid: i32) -> Self {
+        let kport = ipc::Port::new(Some(ipc::Kobj::Task(pid)));
+        let thread_kport = ipc::Port::new(Some(ipc::Kobj::Thread(tid)));
         Self {
             scratch: 0,
-            next_port: 0x1000 + ((tid as u32 & 0xfff) << 12),
+            space: std::sync::Arc::new(std::sync::Mutex::new(ipc::Space::new(
+                &kport,
+                &thread_kport,
+            ))),
+            kport,
+            thread_kport,
             thread_port: crate::darwin::load::THREAD_SELF_NAME,
             special_reply: 0,
         }
-    }
-
-    /// A fresh port name.
-    fn port(&mut self) -> u32 {
-        self.next_port = self.next_port.wrapping_add(1);
-        (self.next_port << 8) | 0x03
     }
 }
 
@@ -81,6 +93,10 @@ pub(super) enum Post {
     /// A BSD call whose success always reads 0 (the Linux call returned a
     /// count Darwin doesn't).
     Zero,
+    /// A BSD call returning a process ID: Darwin's ([`abi::pid_from_linux`]).
+    Pid,
+    /// `getppid`: as [`Post::Pid`], and 0 (no parent here) is launchd, 1.
+    Ppid,
     /// A Mach trap: a `kern_return_t` in `x0`. A Linux error is
     /// `KERN_FAILURE` (`KERN_ABORTED` for an interruption).
     Mach,
@@ -250,7 +266,7 @@ impl Kernel {
     ) {
         let (x0, x1, failed) = self.darwin_result(cx, call, ret, vcpu, mem);
         if crate::darwin::trace_enabled() {
-            self.darwin_trace(cx, call, ret, x0, failed);
+            self.darwin_trace(cx, call, ret, x0, failed, mem);
         }
         vcpu.set_syscall_ret(x0);
         match call.post {
@@ -296,6 +312,8 @@ impl Kernel {
             Post::UlockWait if ret == -11 => (0, 0, false),
             _ if is_err(ret) => bsd_err(ret),
             Post::Bsd | Post::UlockWait => (ret as u64, 0, false),
+            Post::Pid => (abi::pid_from_linux(ret) as u64, 0, false),
+            Post::Ppid => (abi::pid_from_linux(ret).max(1) as u64, 0, false),
             Post::UlockWake if ret == 0 => (abi::errno::ENOENT, 0, true),
             Post::Zero | Post::UlockWake => (0, 0, false),
             _ => self.darwin_convert(cx, call.post, ret, vcpu, mem),
@@ -395,7 +413,7 @@ impl Kernel {
                     };
                     let _ = mem.write(user, &fixed.to_le_bytes());
                 }
-                (ret as u64, 0, false)
+                (abi::pid_from_linux(ret) as u64, 0, false)
             }
             Post::TimeOfDay { user } => {
                 if user != 0 {
@@ -415,6 +433,8 @@ impl Kernel {
             // Handled in `darwin_result`.
             Post::Bsd
             | Post::Zero
+            | Post::Pid
+            | Post::Ppid
             | Post::Mach
             | Post::Raw
             | Post::UlockWait
@@ -516,8 +536,21 @@ impl Kernel {
     }
 
     /// One `NIXVM_DARWIN_TRACE` line for a finished call.
-    fn darwin_trace(&self, cx: &ServiceCtx, call: &Call, ret: i64, x0: u64, failed: bool) {
+    fn darwin_trace(
+        &self,
+        cx: &ServiceCtx,
+        call: &Call,
+        ret: i64,
+        x0: u64,
+        failed: bool,
+        mem: &GuestMemory,
+    ) {
         let (kind, name) = describe(call.nr, call.args[0]);
+        // The path a path-taking call names, so the line reads on its own.
+        let path = path_arg(call.nr, &call.args)
+            .and_then(|at| mem.read_cstr(at, 1024).ok())
+            .map(|p| format!(" {:?}", String::from_utf8_lossy(&p)))
+            .unwrap_or_default();
         let how = if call.linux.is_some() {
             format!(" [linux {ret}]")
         } else if call.done.is_some() && is_err(ret) && ret == -38 {
@@ -532,9 +565,36 @@ impl Kernel {
         };
         let a = &call.args;
         self.trace_line(format!(
-            "[darwin] pid={} {kind} {name}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}) = {result}{how}",
+            "[darwin] pid={} {kind} {name}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}){path} = {result}{how}",
             cx.cur.pid, a[0], a[1], a[2], a[3], a[4], a[5]
         ));
+    }
+}
+
+/// Where the path is in the arguments of BSD call `nr`, for the trace.
+fn path_arg(nr: u64, a: &[u64; 8]) -> Option<u64> {
+    use abi::sys;
+    match nr {
+        sys::OPEN
+        | sys::OPEN_NOCANCEL
+        | sys::STAT
+        | sys::STAT64
+        | sys::LSTAT
+        | sys::LSTAT64
+        | sys::ACCESS
+        | sys::READLINK
+        | sys::CHDIR
+        | sys::MKDIR
+        | sys::UNLINK
+        | sys::GETATTRLIST
+        | sys::MAC_SYSCALL => Some(a[0]),
+        sys::OPENAT
+        | sys::OPENAT_NOCANCEL
+        | sys::FSTATAT
+        | sys::FSTATAT64
+        | sys::FACCESSAT
+        | sys::READLINKAT => Some(a[1]),
+        _ => None,
     }
 }
 
@@ -623,12 +683,10 @@ mod tests {
     }
 
     #[test]
-    fn port_names_are_distinct_per_thread() {
-        let mut a = Task::new(1);
-        let mut b = Task::new(2);
-        let (x, y) = (a.port(), a.port());
-        assert_ne!(x, y);
-        assert_ne!(a.port(), b.port());
-        assert_eq!(x & 0xff, 3);
+    fn a_new_task_names_its_own_ports() {
+        let t = Task::new(1, 1);
+        let sp = t.space.lock().unwrap();
+        assert!(sp.get(crate::darwin::load::TASK_SELF_NAME).is_some());
+        assert!(sp.get(t.thread_port).is_some());
     }
 }

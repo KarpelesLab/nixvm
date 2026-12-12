@@ -2209,6 +2209,11 @@ pub struct Kernel {
     /// lock; the counter mints the hidden names.
     orphans: Mutex<BTreeSet<String>>,
     orphan_seq: AtomicU64,
+    /// Darwin's shared region: the dyld shared cache as the first Darwin
+    /// process mapped it, for the others to map too (see `darwin`). A leaf
+    /// lock.
+    #[cfg(feature = "darwin")]
+    darwin_region: Mutex<Option<Arc<darwin::SharedRegion>>>,
     /// Which files some open file description is of (see
     /// [`orphan::OpenPin`]), by identity. A leaf lock.
     open_pins: Mutex<BTreeMap<(String, u64), std::sync::Weak<orphan::OpenPin>>>,
@@ -2910,6 +2915,8 @@ impl Kernel {
             shm,
             orphans: Mutex::new(BTreeSet::new()),
             orphan_seq: AtomicU64::new(0),
+            #[cfg(feature = "darwin")]
+            darwin_region: Mutex::new(None),
             open_pins: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(fcntl::FileLocks::default()),
             snap,
@@ -3123,7 +3130,7 @@ impl Kernel {
     /// [`crate::darwin::load::load`].
     #[cfg(feature = "darwin")]
     pub fn set_darwin(&mut self) {
-        self.seed.darwin = Some(Box::new(darwin::Task::new(1)));
+        self.seed.darwin = Some(Box::new(darwin::Task::new(1, 1)));
     }
 
     pub fn set_exe(&mut self, path: impl Into<String>) {
@@ -11443,6 +11450,11 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
+        // An empty name is no file, as for every path lookup without
+        // AT_EMPTY_PATH (which open(2) hasn't).
+        if rel.is_empty() {
+            return err(Errno::ENOENT);
+        }
         self.open_path(vfs, cx, dirfd, &rel, flags, mode)
     }
 

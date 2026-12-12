@@ -1122,6 +1122,10 @@ impl Vcpu for HvfVcpu {
         true
     }
 
+    fn pauth_keys(&self) -> Option<PauthKeys> {
+        self.regs.borrow().pauth
+    }
+
     fn tpidr(&self) -> Option<u64> {
         self.ensure(Stale::SYS);
         Some(self.regs.borrow().tpidr)
