@@ -1038,9 +1038,6 @@ impl Kernel {
         drop(mounts);
 
         let mut sh = self.shared.lock().unwrap();
-        if sh.ipc.has_shm() {
-            return Err(unsupported("System V shared memory"));
-        }
         if sh.uts_namespaces.keys().any(|&k| k != 0) || sh.next_ns_id != 0 {
             return Err(unsupported("namespaces"));
         }
@@ -1112,7 +1109,7 @@ impl Kernel {
         // Area ipc: the sockets, event descriptors, terminals and queues
         // they refer to (and what's in flight on the sockets).
         let mut ipc_part = MachineImage::default();
-        ipc::capture(self, &sh, &mut cap, &names, &mut ipc_part)?;
+        let shm_frames = ipc::capture(self, &sh, &mut cap, &names, &mm_map, &mut ipc_part)?;
         // A FIFO open waiting for its other end holds its pipe too.
         for p in &live {
             if let Some(w) = p.info.fifo_wait {
@@ -1469,7 +1466,10 @@ impl Kernel {
                 .reason
                 .strip_prefix("exit ")
                 .and_then(|c| c.parse().ok()),
-            resident_bytes: (plan.pages() + mem_cap.resident_pages()) * PAGE_SIZE,
+            resident_bytes: (plan.pages()
+                + mem_cap.resident_pages()
+                + shm_frames.iter().map(|(_, f)| f.len() as u64).sum::<u64>())
+                * PAGE_SIZE,
         };
 
         // Now write it all, streaming the bulk.
@@ -1509,6 +1509,11 @@ impl Kernel {
         if let Some(f) = &files_img {
             out.record(kind::FILES, true, f)?;
         }
+        let pool = space_arcs
+            .iter()
+            .flatten()
+            .next()
+            .map(|(s, _)| Arc::clone(s));
         for (idx, entry) in space_arcs.into_iter().enumerate() {
             let Some((space, _)) = entry else {
                 continue;
@@ -1517,6 +1522,9 @@ impl Kernel {
             memory::write_planned_pages(&mut out, &plan, idx as u32, &mem)?;
         }
         memory::write_page_refs(&mut out, &plan)?;
+        if let Some(pool) = pool {
+            ipc::write_shm_pages(&mut out, &shm_frames, &pool.lock().unwrap())?;
+        }
         out.finish()?;
         Ok(())
     }
@@ -1563,6 +1571,7 @@ impl Kernel {
                         | kind::OBJ_PAGES
                         | kind::PAGE_REFS
                         | kind::FILES
+                        | kind::SYSV_SHM_PAGES
                         | kind::END
                 ) {
                     return Ok(c);
@@ -1928,6 +1937,16 @@ impl Kernel {
             memory::restore_page_refs(&mut spaces, &refs)?;
             c = next()?;
         }
+        // System V shared memory (area ipc), mapped where it's attached.
+        let shm_frames = ipc::restore_shm_frames(&machine, &mut spaces)?;
+        while c.kind == kind::SYSV_SHM_PAGES {
+            let p: img::SysvShmPages = rec::from_slice(&c.data)?;
+            let pool = spaces
+                .first()
+                .ok_or_else(|| corrupt("shared memory with no address space"))?;
+            ipc::fill_shm_pages(&shm_frames, &p, pool)?;
+            c = next()?;
+        }
         if c.kind != kind::END {
             return Err(corrupt("state out of order"));
         }
@@ -1956,6 +1975,7 @@ impl Kernel {
             files_img.as_ref(),
         )?;
         kernel.load_task_state(&machine, task_state.as_ref())?;
+        ipc::load_shm(&mut kernel, &machine, shm_frames)?;
         kernel.net.get_mut().unwrap().reattach(egress);
         Ok(Restored {
             kernel,

@@ -911,8 +911,10 @@ fn ptys_restore() {
 fn fifos_message_queues_and_sysv_ipc_restore() {
     ipc_round_trips(
         "snap_ipc",
-        "reader: 'via fifo2'\nwaiter: semop 0\nfifo: 'fifo data'\n\
-         mq: 'high' prio 5, 'low' prio 1\nmq: reopened by name 1\nmsg: 'one', 'two'\nsem: 0 5\n",
+        "reader: 'via fifo2'\nwaiter: semop 0, sees 'shared seg'\nfifo: 'fifo data'\n\
+         mq: 'high' prio 5, 'low' prio 1\nmq: reopened by name 1\nmsg: 'one', 'two'\nsem: 0 5\n\
+         shm: 'shared seg' 'from the waiter' 'far page' nattch 1 dest 1\n\
+         shm: kept 'kept while detached', gone 1\n",
     );
 }
 

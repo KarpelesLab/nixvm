@@ -339,6 +339,7 @@ Chunk kinds (`snapshot::container::kind`), each payload one CBOR record:
 | 35 `FILES` | `FilesImage` | fcntl attributes, unlinked-but-open files, locks, memfd seals; only when there are any |
 | 3 `PAGES` | `PageRun` | ≤ 64 consecutive private pages of one address space, each content once, zero pages never |
 | 34 `PAGE_REFS` | `PageRefs` | pages whose contents are those of a page written before (a fork's copy-on-write sharing, identical pages): restored sharing its frame copy-on-write |
+| 36 `SYSV_SHM_PAGES` | `SysvShmPages` | ≤ 64 non-zero pages of a System V shared-memory segment, after `PAGE_REFS`; only when there are segments |
 | `0x7fffffff` `END` | `End` | last; the chunk count. A stream without it was truncated |
 
 **Records** (`snapshot::rec`, declared with the `record!` macro) are CBOR maps
@@ -557,7 +558,7 @@ area in § 9.
 | file mappings (`mmap` of a file, private or shared), page cache dirtiness | by the file's path; a private mapping's written pages as its own; a dirty object's pages (`OBJ_PAGES`), newer than the file's; the write-back list | done |
 | memfd, POSIX shm (`/dev/shm`) | the shared-memory filesystems' nodes (`ShmFsImage`), each file's contents an object | done |
 | futex waits on shared memory | re-issued (the task's registers), keyed by the frame then | done; a waiter requeued there: refused |
-| SysV shm | — | refused (todo, with SysV IPC: `sh.ipc`) |
+| SysV shm: segments (id, key, permissions, size, `IPC_RMID` pending, `SHM_LOCK`, times, pids), their pages, and every attachment (address space, address, `SHM_RDONLY`, `mprotect`s): restored with one set of frames mapped into each attacher, so sharing stays sharing | `SysvShmImage` (in `SysvImage`), pages in `SYSV_SHM_PAGES` chunks | done (area ipc) |
 | mlock/`mlockall(MCL_FUTURE)`, `MADV_DONTFORK/WIPEONFORK`, `mseal`, membarrier registrations, `PROT_NONE` guard pages | `SpaceMemImage`; protections in the runs | done |
 | device memory mappings (GPU, NVIDIA) | — | refused (area: devices) |
 | guest RAM needed | `Manifest::resident_bytes` (the pages written, each once): a restore into less is refused up front, naming the size | done |
@@ -608,7 +609,6 @@ area in § 9.
 | ptys: every slot (`/dev/pts/N` unchanged), termios, window size, lock, input / canonical line / output buffers, open counts, nonblock, foreground group; the console's termios and size (`/dev/tty`) | `PtysImage` | done (sessions keep no controlling-terminal link here: nothing more to save) |
 | POSIX message queues (at their slots: name, messages by priority, attributes, `mq_notify`, owner, `RLIMIT_MSGQUEUE` charge) | `MqueueImage` | done |
 | SysV message queues and semaphore sets (ids, keys, permissions, times, last pids), `SEM_UNDO` adjustments, id counter; a task blocked in `semop` | `SysvImage`; the blocked `semop` is re-issued | done (objects in an IPC namespace: refused, area namespaces) |
-| SysV shared memory | | refused (area memory) |
 
 ### Network (area: network)
 

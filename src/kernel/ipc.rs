@@ -27,6 +27,9 @@ use crate::abi::errno::Errno;
 use crate::vcpu::GuestMemory;
 use crate::vcpu::mem::{PAGE_SIZE, Prot};
 
+/// Each System V shared-memory segment's frames, by id (for a snapshot).
+pub(super) type ShmFrames = Vec<(i32, Vec<u64>)>;
+
 const IPC_PRIVATE: i32 = 0;
 const IPC_CREAT: u64 = 0o1000;
 const IPC_EXCL: u64 = 0o2000;
@@ -212,21 +215,30 @@ impl Shared {
 }
 
 impl Ipc {
-    /// Whether a shared-memory segment exists (snapshots of them are the
-    /// memory area's).
-    pub(super) fn has_shm(&self) -> bool {
-        !self.shm.is_empty()
-    }
-
-    /// The message queues, semaphore sets and `SEM_UNDO`s, for a snapshot;
+    /// The message queues, semaphore sets, shared-memory segments and
+    /// `SEM_UNDO`s, for a snapshot;
     /// `None` when there are none. An object of another IPC namespace than
     /// the first is refused.
+    ///
+    /// Shared-memory segments are described with where they're attached
+    /// (`mm_map`: the snapshot's index of each address-space slot, `spaces`
+    /// the address spaces); their frames are returned for their pages to be
+    /// written after.
     pub(super) fn snapshot_image(
         &self,
-    ) -> Result<Option<crate::snapshot::image::SysvImage>, String> {
-        use crate::snapshot::image::{SysvImage, SysvMsqImage, SysvPermImage, SysvSemImage};
+        mm_map: &BTreeMap<usize, u32>,
+        spaces: &[std::sync::Arc<std::sync::Mutex<GuestMemory>>],
+    ) -> Result<Option<(crate::snapshot::image::SysvImage, ShmFrames)>, String> {
+        use crate::snapshot::image::{
+            SysvAttachImage, SysvImage, SysvMsqImage, SysvPermImage, SysvSemImage, SysvShmImage,
+        };
         use crate::snapshot::rec::Bytes;
-        if self.msq.is_empty() && self.sem.is_empty() && self.semadj.is_empty() && self.next == 0 {
+        if self.msq.is_empty()
+            && self.sem.is_empty()
+            && self.shm.is_empty()
+            && self.semadj.is_empty()
+            && self.next == 0
+        {
             return Ok(None);
         }
         let perm = |p: &Perm| -> Result<SysvPermImage, String> {
@@ -262,24 +274,113 @@ impl Ipc {
                 ctime: s.ctime,
             });
         }
-        Ok(Some(SysvImage {
-            msqs,
-            sems,
-            next: self.next,
-            removed: self.removed.iter().copied().collect(),
-            semadj: self
-                .semadj
-                .iter()
-                .map(|(&(tgid, id, num), &adj)| {
-                    vec![
-                        i64::from(tgid),
-                        i64::from(id),
-                        i64::from(num),
-                        i64::from(adj),
-                    ]
-                })
-                .collect(),
-        }))
+        let mut shms = Vec::new();
+        let mut frames = Vec::new();
+        for (&id, g) in &self.shm {
+            let mut attaches = Vec::new();
+            let len = g.frames.len() as u64 * PAGE_SIZE;
+            for &(mm, addr) in &g.attaches {
+                let space = *mm_map
+                    .get(&mm)
+                    .ok_or("a System V segment attached in no address space")?;
+                let mem = spaces[mm].lock().unwrap();
+                let map = mem
+                    .file_maps()
+                    .into_iter()
+                    .find(|(s, e, m)| *s == addr && *e == addr + len && m.obj.is_none());
+                let Some((_, _, map)) = map else {
+                    return Err("a System V shared-memory attachment partly unmapped".into());
+                };
+                attaches.push(SysvAttachImage {
+                    space,
+                    addr,
+                    maywrite: map.maywrite,
+                });
+            }
+            shms.push(SysvShmImage {
+                id,
+                perm: perm(&g.perm)?,
+                size: g.size,
+                pages: g.frames.len() as u64,
+                removed: g.removed,
+                locked: g.locked,
+                times: vec![g.atime, g.dtime, g.ctime],
+                cpid: g.cpid,
+                lpid: g.lpid,
+                attaches,
+            });
+            frames.push((id, g.frames.clone()));
+        }
+        Ok(Some((
+            SysvImage {
+                msqs,
+                sems,
+                shms,
+                next: self.next,
+                removed: self.removed.iter().copied().collect(),
+                semadj: self
+                    .semadj
+                    .iter()
+                    .map(|(&(tgid, id, num), &adj)| {
+                        vec![
+                            i64::from(tgid),
+                            i64::from(id),
+                            i64::from(num),
+                            i64::from(adj),
+                        ]
+                    })
+                    .collect(),
+            },
+            frames,
+        )))
+    }
+
+    /// Whether a mapping without a file object at `addr` in address space
+    /// `mm` is a System V segment's attachment.
+    pub(super) fn is_shm_attach(&self, mm: usize, addr: u64) -> bool {
+        self.shm.values().any(|g| g.attaches.contains(&(mm, addr)))
+    }
+
+    /// Put a restored shared-memory segment in (its frames allocated and
+    /// filled, and mapped where it's attached, by the caller).
+    pub(super) fn restore_shm(
+        &mut self,
+        im: &crate::snapshot::image::SysvShmImage,
+        frames: Vec<u64>,
+        attaches: Vec<(usize, u64)>,
+    ) -> Result<(), String> {
+        let [uid, gid, cuid, cgid, mode] = im.perm.ids[..] else {
+            return Err("System V IPC permissions of the wrong shape".into());
+        };
+        let [atime, dtime, ctime] = im.times[..] else {
+            return Err("a shared-memory segment's times of the wrong shape".into());
+        };
+        self.shm.insert(
+            im.id,
+            ShmSeg {
+                perm: Perm {
+                    ns: 0,
+                    key: im.perm.key,
+                    uid,
+                    gid,
+                    cuid,
+                    cgid,
+                    mode,
+                    seq: im.perm.seq as u16,
+                },
+                size: im.size,
+                frames,
+                attaches,
+                removed: im.removed,
+                locked: im.locked,
+                atime,
+                dtime,
+                ctime,
+                cpid: im.cpid,
+                lpid: im.lpid,
+            },
+        );
+        Ok(())
     }
 
     /// Build the namespace a snapshot holds (into an empty one). The bytes

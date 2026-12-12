@@ -318,10 +318,14 @@ impl Kernel {
                 ..img::SpaceMemImage::default()
             };
             for (start, end, map) in mem.file_maps() {
+                // A System V segment's attachment is area ipc's.
+                if map.obj.is_none() && sh.ipc.is_shm_attach(slot, start) {
+                    continue;
+                }
                 let obj = map
                     .obj
                     .as_ref()
-                    .ok_or_else(|| unsupported("System V shared memory (shmat)"))?;
+                    .ok_or_else(|| unsupported("a mapping with no file"))?;
                 let n = if let Some(n) = cap.objs.iter().position(|o| Arc::ptr_eq(o, obj)) {
                     n
                 } else {

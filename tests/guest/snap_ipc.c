@@ -13,6 +13,7 @@
 #include <sys/ipc.h>
 #include <sys/msg.h>
 #include <sys/sem.h>
+#include <sys/shm.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -53,11 +54,25 @@ int main(void) {
     semctl(sem, 0, SETVAL, 0);
     struct sembuf up1 = {1, 5, SEM_UNDO};
     semop(sem, &up1, 1);
+
+    // Shared memory: one segment attached (and marked for removal, so it
+    // goes with its last detach) that the waiter child shares, and one
+    // detached that keeps its contents.
+    int shm = shmget(IPC_PRIVATE, 3 * 4096, 0600);
+    char *seg = shmat(shm, 0, 0);
+    strcpy(seg, "shared seg");
+    strcpy(seg + 9000, "far page");
+    shmctl(shm, IPC_RMID, 0);
+    int kept = shmget(0x5eed, 4096, IPC_CREAT | 0600);
+    char *k = shmat(kept, 0, 0);
+    strcpy(k, "kept while detached");
+    shmdt(k);
     pid_t waiter = fork();
     if (waiter == 0) {
         struct sembuf down = {0, -1, 0};
         int r = semop(sem, &down, 1);
-        printf("waiter: semop %d\n", r);
+        strcpy(seg + 100, "from the waiter");
+        printf("waiter: semop %d, sees '%s'\n", r, seg);
         fflush(stdout);
         _exit(0);
     }
@@ -101,6 +116,15 @@ int main(void) {
     semop(sem, &up0, 1);
     waitpid(waiter, &st, 0);
     printf("sem: %d %d\n", semctl(sem, 0, GETVAL), semctl(sem, 1, GETVAL));
+
+    struct shmid_ds ds;
+    int st1 = shmctl(shm, IPC_STAT, &ds);
+    printf("shm: '%s' '%s' '%s' nattch %d dest %d\n", seg, seg + 100, seg + 9000,
+           st1 == 0 ? (int)ds.shm_nattch : -1, st1 == 0 && (ds.shm_perm.mode & SHM_DEST) != 0);
+    shmdt(seg);
+    char *k2 = shmat(shmget(0x5eed, 0, 0), 0, SHM_RDONLY);
+    printf("shm: kept '%s', gone %d\n", k2, shmctl(shm, IPC_STAT, &ds) == -1);
+    shmctl(kept, IPC_RMID, 0);
     semctl(sem, 0, IPC_RMID);
     return 10;
 }

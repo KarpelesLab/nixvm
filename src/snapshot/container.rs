@@ -78,6 +78,10 @@ pub mod kind {
     /// ([`crate::snapshot::image::TaskStateImage`]): right after the
     /// machine state, when any task has some.
     pub const TASK_STATE: u32 = 6;
+    /// Pages of a System V shared-memory segment
+    /// ([`crate::snapshot::image::SysvShmPages`]), after [`PAGE_REFS`];
+    /// only when there are segments.
+    pub const SYSV_SHM_PAGES: u32 = 36;
     /// The end of the snapshot ([`crate::snapshot::image::End`]).
     pub const END: u32 = 0x7fff_ffff;
 }

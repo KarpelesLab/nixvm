@@ -1921,7 +1921,9 @@ impl GuestMemory {
         const CHUNK: usize = PageVec::<bool>::CHUNK;
         for vma in self.files.values() {
             match &vma.map.obj {
-                None => return Err("System V shared memory (shmat)".into()),
+                // A System V segment's attachment: the snapshot's System V
+                // state names its frames (and refuses any other).
+                None => {}
                 Some(o) if o.device_pa().is_some() => {
                     return Err("a mapping of a device's memory".into());
                 }
@@ -2040,6 +2042,12 @@ impl GuestMemory {
         let mut page = Box::new([0u8; PS]);
         self.phys.read(frame, &mut page[..]);
         page
+    }
+
+    /// Write `data` (at most a page) at the start of physical frame
+    /// `frame`, one the caller owns: a restored System V segment's.
+    pub fn fill_frame(&self, frame: u64, data: &[u8]) {
+        self.phys.write(frame, &data[..data.len().min(PS)]);
     }
 
     /// The address space's memory policies, as a snapshot keeps them.

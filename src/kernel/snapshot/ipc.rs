@@ -18,8 +18,14 @@ use std::sync::Arc;
 use super::{FdCapture, SnapshotError, corrupt, unsupported};
 use crate::fs::MountTable;
 use crate::kernel::fd::FifoOpen;
+use crate::kernel::ipc::ShmFrames;
 use crate::kernel::{Fd, GroupLife, Kernel, Shared};
+use crate::snapshot::SnapshotWriter;
+use crate::snapshot::container::kind;
 use crate::snapshot::image::{self as img, MachineImage};
+use crate::snapshot::rec::Bytes;
+use crate::vcpu::GuestMemory;
+use crate::vcpu::mem::{PAGE_SIZE, Prot};
 
 /// A mounted filesystem, as the mount table hands it out.
 type MountedFs = Arc<std::sync::Mutex<Box<dyn crate::fs::MountFs>>>;
@@ -147,14 +153,17 @@ impl Capture {
 }
 
 /// Gather this area's state the descriptors (all imaged by now, in `cap`)
-/// refer to, into `m`. The machine is stopped, with `sh` locked.
+/// refer to, into `m`. The machine is stopped, with `sh` locked; `mm_map`
+/// is the snapshot's index of each address-space slot. The System V
+/// shared-memory segments' frames, whose pages [`write_shm_pages`] writes.
 pub(super) fn capture(
     k: &Kernel,
     sh: &Shared,
     cap: &mut FdCapture,
     names: &NodeNames,
+    mm_map: &BTreeMap<usize, u32>,
     m: &mut MachineImage,
-) -> Result<(), SnapshotError> {
+) -> Result<ShmFrames, SnapshotError> {
     // The socket table (area network's), with what's in flight on its
     // `AF_UNIX` sockets.
     {
@@ -216,8 +225,16 @@ pub(super) fn capture(
         m.mqueues = pf.mqueue_images();
     }
     m.ptys = k.ptys.lock().unwrap().snapshot_image();
-    m.sysv = sh.ipc.snapshot_image().map_err(unsupported)?;
-    Ok(())
+    let mut frames = ShmFrames::new();
+    if let Some((im, f)) = sh
+        .ipc
+        .snapshot_image(mm_map, &sh.spaces)
+        .map_err(unsupported)?
+    {
+        m.sysv = Some(im);
+        frames = f;
+    }
+    Ok(frames)
 }
 
 /// What a descriptor made from the snapshot needs from this area's tables.
@@ -367,4 +384,166 @@ pub(super) fn load_sockets(
         .get_mut()
         .unwrap()
         .load_unix(n, &mut |path| vfs.identity(path), dec, &life)
+}
+
+/// Pages a [`img::SysvShmPages`] chunk holds at most.
+const SHM_PAGES_PER_CHUNK: usize = 64;
+
+/// Write the System V shared-memory segments' pages that hold something
+/// (`mem`: any address space, for the pool they're in).
+pub(super) fn write_shm_pages<W: std::io::Write>(
+    out: &mut SnapshotWriter<W>,
+    frames: &ShmFrames,
+    mem: &GuestMemory,
+) -> Result<(), SnapshotError> {
+    let cap = SHM_PAGES_PER_CHUNK * PAGE_SIZE as usize;
+    for (id, fr) in frames {
+        let mut pending: Option<img::SysvShmPages> = None;
+        for (n, &f) in fr.iter().enumerate() {
+            let page = mem.frame_page(f);
+            if page.iter().all(|&b| b == 0) {
+                continue;
+            }
+            let off = n as u64 * PAGE_SIZE;
+            let contiguous = pending
+                .as_ref()
+                .is_some_and(|p| p.offset + p.data.0.len() as u64 == off && p.data.0.len() < cap);
+            if !contiguous {
+                if let Some(p) = pending.take() {
+                    out.record(kind::SYSV_SHM_PAGES, true, &p)?;
+                }
+                pending = Some(img::SysvShmPages {
+                    id: *id,
+                    offset: off,
+                    data: Bytes(Vec::with_capacity(cap)),
+                });
+            }
+            pending
+                .as_mut()
+                .expect("just made")
+                .data
+                .0
+                .extend_from_slice(&page[..]);
+        }
+        if let Some(p) = pending {
+            out.record(kind::SYSV_SHM_PAGES, true, &p)?;
+        }
+    }
+    Ok(())
+}
+
+/// The System V shared-memory segments of `m`, made again over the
+/// restored address spaces (`spaces`, their pages in): each segment's
+/// frames allocated and mapped where it's attached, with the protection
+/// its pages had (`regions`). Their frames, by id, for their pages to be
+/// filled in ([`fill_shm_pages`]) and the segments put in the namespace
+/// ([`load_shm`]).
+pub(super) fn restore_shm_frames(
+    m: &MachineImage,
+    spaces: &mut [GuestMemory],
+) -> Result<BTreeMap<i32, Vec<u64>>, SnapshotError> {
+    let mut out = BTreeMap::new();
+    let Some(sysv) = &m.sysv else {
+        return Ok(out);
+    };
+    for g in &sysv.shms {
+        let pages = usize::try_from(g.pages)
+            .ok()
+            .filter(|&p| p > 0 && p <= 1 << 28)
+            .ok_or_else(|| corrupt("a shared-memory segment's size"))?;
+        let frames = spaces
+            .first()
+            .ok_or_else(|| corrupt("shared memory with no address space"))?
+            .alloc_frames(pages)
+            .ok_or_else(super::memory::out_of_memory)?;
+        let len = g.pages * PAGE_SIZE;
+        for a in &g.attaches {
+            let s = m
+                .spaces
+                .get(a.space as usize)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| corrupt("a segment attached in no address space"))?;
+            let prot_at = |va: u64| {
+                s.regions
+                    .iter()
+                    .find(|r| r.start <= va && va < r.end)
+                    .map(|r| Prot(r.prot as u8))
+            };
+            let prot = prot_at(a.addr).ok_or_else(|| corrupt("a segment attached at no pages"))?;
+            let mem = spaces
+                .get_mut(a.space as usize)
+                .ok_or_else(|| corrupt("a segment attached in no address space"))?;
+            mem.map_frames(a.addr, &frames, prot)
+                .map_err(|_| super::memory::out_of_memory())?;
+            mem.name_range(
+                a.addr,
+                len,
+                crate::vcpu::filemap::FileMap {
+                    obj: None,
+                    pgoff: 0,
+                    shared: true,
+                    maywrite: a.maywrite,
+                    name: format!("/SYSV{:08x} (deleted)", g.perm.key as u32).into(),
+                    dev: 1,
+                    ino: g.id as u64,
+                },
+            )
+            .map_err(|e| corrupt(format!("a segment's mapping: {e:?}")))?;
+            // Parts of it `mprotect`ed otherwise.
+            for r in &s.regions {
+                let (lo, hi) = (r.start.max(a.addr), r.end.min(a.addr + len));
+                if lo < hi && Prot(r.prot as u8) != prot {
+                    mem.protect(lo, hi - lo, Prot(r.prot as u8))
+                        .map_err(|e| corrupt(format!("a segment's protection: {e:?}")))?;
+                }
+            }
+        }
+        out.insert(g.id, frames);
+    }
+    Ok(out)
+}
+
+/// Put an [`img::SysvShmPages`] chunk's pages into their segment.
+pub(super) fn fill_shm_pages(
+    frames: &BTreeMap<i32, Vec<u64>>,
+    p: &img::SysvShmPages,
+    mem: &GuestMemory,
+) -> Result<(), SnapshotError> {
+    let fr = frames
+        .get(&p.id)
+        .ok_or_else(|| corrupt("pages of no shared-memory segment"))?;
+    if !p.offset.is_multiple_of(PAGE_SIZE) {
+        return Err(corrupt("unaligned shared-memory pages"));
+    }
+    for (k, page) in p.data.0.chunks(PAGE_SIZE as usize).enumerate() {
+        let n = (p.offset / PAGE_SIZE) as usize + k;
+        let f = fr
+            .get(n)
+            .ok_or_else(|| corrupt("pages past a shared-memory segment"))?;
+        mem.fill_frame(*f, page);
+    }
+    Ok(())
+}
+
+/// Put the restored segments (their frames from [`restore_shm_frames`])
+/// into the new machine's System V namespace, with their attachments.
+pub(super) fn load_shm(
+    k: &mut Kernel,
+    m: &MachineImage,
+    mut frames: BTreeMap<i32, Vec<u64>>,
+) -> Result<(), SnapshotError> {
+    let Some(sysv) = &m.sysv else { return Ok(()) };
+    let ipc = &mut k.shared.get_mut().unwrap().ipc;
+    for g in &sysv.shms {
+        let fr = frames
+            .remove(&g.id)
+            .ok_or_else(|| corrupt("a shared-memory segment without its frames"))?;
+        let attaches = g
+            .attaches
+            .iter()
+            .map(|a| (a.space as usize, a.addr))
+            .collect();
+        ipc.restore_shm(g, fr, attaches).map_err(corrupt)?;
+    }
+    Ok(())
 }

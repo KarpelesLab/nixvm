@@ -1410,6 +1410,50 @@ record! {
         4 => removed: Vec<i32>,
         /// `SEM_UNDO` adjustments: `[tgid, semid, semnum, adj]`.
         5 => semadj: Vec<Vec<i64>>,
+        /// Shared-memory segments (their pages follow in
+        /// [`SysvShmPages`] chunks).
+        6 => shms: Vec<SysvShmImage>,
+    }
+}
+
+record! {
+    /// A System V shared-memory segment.
+    pub struct SysvShmImage {
+        1 => id: i32,
+        2 => perm: SysvPermImage,
+        /// `shm_segsz`, and the pages it has.
+        3 => size: u64,
+        4 => pages: u64,
+        /// `IPC_RMID` asked for: it goes with its last attachment.
+        5 => removed: bool,
+        /// `SHM_LOCK`ed.
+        6 => locked: bool,
+        /// `[atime, dtime, ctime]`.
+        7 => times: Vec<i64>,
+        8 => cpid: i32,
+        9 => lpid: i32,
+        10 => attaches: Vec<SysvAttachImage>,
+    }
+}
+
+record! {
+    /// Where a System V segment is attached.
+    pub struct SysvAttachImage {
+        /// The address space (index into `MachineImage::spaces`).
+        1 => space: u32,
+        2 => addr: u64,
+        /// Not attached `SHM_RDONLY`.
+        3 => maywrite: bool,
+    }
+}
+
+record! {
+    /// Pages of a System V shared-memory segment (a page not given is
+    /// zeros). Chunk [`super::kind::SYSV_SHM_PAGES`].
+    pub struct SysvShmPages {
+        1 => id: i32,
+        2 => offset: u64,
+        3 => data: Bytes,
     }
 }
 
