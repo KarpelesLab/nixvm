@@ -62,6 +62,7 @@ const PROGRAMS: &[&str] = &[
     "cpu_timers",
     "trailing_slash",
     "dac",
+    "smp_traps",
 ];
 
 /// i386 programs (`gcc -m32 -static`), which the VM runs as ELFCLASS32
@@ -500,6 +501,30 @@ fn a_process_killed_on_many_cpus_is_reaped_once_its_cpus_let_go() {
         let out = text(&run(root, "exit_storm", &[], &env, "300"));
         assert!(out.contains("ncpus=16"), "NIXVM_CPUS not read:\n{out}");
         assert!(out.lines().any(|l| l == "PASS"), "{out}");
+    }
+}
+
+/// Eight threads of one process trapping into the kernel at once (page
+/// faults, `syscall`s, `int $0x80`s, signals) on 4 and 8 CPUs, over and over:
+/// each gets its own frames back. (On KVM, threads of a process shared one
+/// kernel stack for their trap frames; `tests/snapshot.rs` runs the same
+/// program restored, where they also run on their CPUs at once.)
+#[test]
+fn threads_trapping_at_once_on_several_cpus_keep_their_frames() {
+    let Some(root) = built() else { return };
+    for cpus in ["4", "8"] {
+        for _ in 0..4 {
+            let env = [("NIXVM_CPUS", cpus)];
+            let out = text(&run(root, "smp_traps", &["1000"], &env, "120"));
+            assert!(
+                out.contains(&format!("ncpus={cpus}")),
+                "NIXVM_CPUS not read:\n{out}"
+            );
+            assert!(
+                out.lines().any(|l| l == "PASS") && !out.contains("FAIL"),
+                "{cpus} CPUs:\n{out}"
+            );
+        }
     }
 }
 

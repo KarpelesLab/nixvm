@@ -381,6 +381,98 @@ mod tests {
         );
     }
 
+    /// Many vcpus of one address space trapping into the kernel at once, as a
+    /// multithreaded process's threads on several CPUs do: every page fault
+    /// and `int $0x80` comes back with its own thread's frame (`rip`, `rsp`,
+    /// the faulting address), never a sibling's. The CPU pushes each frame on
+    /// the kernel stack its TSS names, and the host reads it after the exit;
+    /// with one stack for the whole address space, a sibling trapping in
+    /// between overwrote it (the thread then resumed at the sibling's `rip`
+    /// on its stack). Each vcpu traps at an address and with a stack of its
+    /// own, alternately with a `#PF` and an `int $0x80`.
+    #[test]
+    fn concurrent_traps_in_one_address_space_keep_their_own_frames() {
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let Some(backend) = backend_or_skip() else {
+            return;
+        };
+        const VCPUS: usize = 8;
+        const ROUNDS: usize = 20_000;
+        let base = 0x1_0000u64;
+        let mut mem = GuestMemory::new(base, 64 * 1024);
+        mem.map(base, PAGE_SIZE, Prot::rwx()).unwrap();
+        // vcpu i's code at base + 0x40 i:
+        //   int $0x80 ; mov eax, [rbx] ; jmp (to the int)
+        // rbx: an unmapped address of its own, so the load page-faults.
+        let mut code = vec![0u8; PAGE_SIZE as usize];
+        for i in 0..VCPUS {
+            let at = i * 0x40;
+            code[at..at + 6].copy_from_slice(&[0xCD, 0x80, 0x8B, 0x03, 0xEB, 0xFA]);
+        }
+        mem.write_init(base, &code).unwrap();
+        let mem = Arc::new(Mutex::new(mem));
+        let entry = move |i: usize| base + (i as u64) * 0x40;
+        let stack = |i: usize| 0x7f00_0000u64 + (i as u64) * 0x1000;
+        let hole = |i: usize| 0x5000_0000u64 + (i as u64) * PAGE_SIZE;
+
+        let barrier = Arc::new(Barrier::new(VCPUS));
+        let handles: Vec<_> = (0..VCPUS)
+            .map(|i| {
+                let mut v = backend.new_vcpu(entry(i), stack(i)).unwrap();
+                v.set_reg(3, hole(i)); // rbx
+                let mem = Arc::clone(&mem);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let mut wrong = Vec::new();
+                    let mut nwrong = 0;
+                    barrier.wait();
+                    let mut traps = 0;
+                    while traps < ROUNDS {
+                        {
+                            let mut m = mem.lock().unwrap();
+                            v.reconcile(&mut m).unwrap();
+                        }
+                        let exit = v.run_bare().expect("KVM run");
+                        let (pc, sp) = (v.pc(), v.sp());
+                        let ok = match exit {
+                            Exit::Interrupted => continue,
+                            Exit::Syscall => {
+                                v.set_syscall_ret(0);
+                                pc == entry(i) + 2 && sp == stack(i)
+                            }
+                            Exit::MemFault { addr, .. } => {
+                                // Round again, from the `int $0x80`.
+                                v.set_pc(entry(i));
+                                addr == hole(i) && pc == entry(i) + 2 && sp == stack(i)
+                            }
+                            _ => false,
+                        };
+                        traps += 1;
+                        if !ok {
+                            nwrong += 1;
+                            if wrong.len() < 4 {
+                                wrong.push(format!("{exit:?} pc={pc:#x} sp={sp:#x}"));
+                            }
+                            // Back on its own track, to go on counting.
+                            v.set_pc(entry(i));
+                            v.set_sp(stack(i));
+                        }
+                    }
+                    (i, nwrong, wrong)
+                })
+            })
+            .collect();
+        let mut bad = Vec::new();
+        for h in handles {
+            let (i, n, wrong) = h.join().unwrap();
+            if n != 0 {
+                bad.push(format!("vcpu {i}: {n} of {ROUNDS}, e.g. {wrong:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "a sibling's frame came back: {bad:#?}");
+    }
+
     /// Time-based preemption on the hardware path: a guest spinning forever in a
     /// `jmp $` self-loop makes no syscall and never faults, so without the
     /// per-thread preemption timer `KVM_RUN` would never return and `run` would

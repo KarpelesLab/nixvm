@@ -45,6 +45,7 @@ fn built() -> Option<&'static Path> {
             "snap_ptrace",
             "snap_ptrace_step",
             "snap_hwbp",
+            "smp_traps",
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])
@@ -502,6 +503,38 @@ fn an_i386_program_restores_on_each_x86_backend() {
     }
     round_trip("snap_ia32", "kvm", 2, &["kvm", "interp", "rsemu"]);
     round_trip("snap_ia32", "interp", 2, &["interp", "kvm", "rsemu"]);
+}
+
+/// Threads of one process restored onto several KVM CPUs, all trapping
+/// into the kernel at once — page faults on fresh pages, `syscall`s, `int
+/// $0x80`s, signals — each get their own trap frames back. (A restored
+/// process's threads run on their CPUs at once; they shared a kernel stack,
+/// and overwrote one another's frames: the program crashed, deadlocked or
+/// saw its siblings' results.) Restored again and again, each with a time
+/// limit, so a deadlock fails rather than hangs.
+#[test]
+fn threads_restored_on_several_kvm_cpus_trap_at_once() {
+    let Some(elf) = program("smp_traps") else {
+        return;
+    };
+    for ncpus in [4, 8] {
+        let Some(b) = backend("kvm") else { return };
+        let (snap, before) = snapshot_at_ready(&elf, b, ncpus);
+        assert!(before.ends_with("ready\n"), "{before}");
+        let snap = Arc::new(snap);
+        for run in 0..8 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let snap = Arc::clone(&snap);
+            std::thread::spawn(move || {
+                let _ = tx.send(restore_and_run(&snap, backend("kvm").unwrap()));
+            });
+            let (code, out) = rx
+                .recv_timeout(Duration::from_secs(120))
+                .unwrap_or_else(|_| panic!("x{ncpus} run {run}: still running after 120 s"));
+            assert_eq!((code, out.as_str()), (0, "PASS\n"), "x{ncpus} run {run}");
+        }
+        eprintln!("smp_traps: restored on {ncpus} KVM CPUs 8 times: ok");
+    }
 }
 
 /// Stopping an i386 program for snapshots over and over, and letting it
