@@ -178,12 +178,6 @@ pub(super) struct Due {
 }
 
 impl CpuTimers {
-    /// Whether no timer is armed or held (what a snapshot covers yet).
-    pub(super) fn is_idle(&self) -> bool {
-        let inner = self.inner.lock().unwrap();
-        inner.entries.is_empty() && inner.itimers.iter().all(|t| t.expires == 0)
-    }
-
     /// Forget timers whose holder deleted them or is gone (the link is
     /// all that is left of them), and publish the earliest expiries. Called
     /// with the lock held, so a store can't overtake a later one.
@@ -354,6 +348,54 @@ impl CpuTimers {
         };
         self.publish(&mut inner);
         was
+    }
+
+    /// For a snapshot: `ITIMER_VIRTUAL` and `ITIMER_PROF` as `(expiry on the
+    /// process's CPU clock, interval)`, `None` if neither is armed.
+    pub(super) fn itimers_image(&self) -> Option<Vec<(u64, u64)>> {
+        let inner = self.inner.lock().unwrap();
+        let v: Vec<(u64, u64)> = inner.itimers.iter().map(|t| (t.expires, t.incr)).collect();
+        v.iter().any(|t| t.0 != 0).then_some(v)
+    }
+
+    /// From a snapshot: the itimers [`Self::itimers_image`] recorded.
+    pub(super) fn load_itimers(&self, v: &[(u64, u64)]) {
+        let mut inner = self.inner.lock().unwrap();
+        for (it, &(expires, incr)) in inner.itimers.iter_mut().zip(v) {
+            *it = ITimer { expires, incr };
+        }
+        self.publish(&mut inner);
+    }
+
+    /// For a snapshot: where the timer `link` names is queued — its target,
+    /// expiry, interval, whether armed, whether `SIGEV_NONE` — if it has
+    /// been set.
+    pub(super) fn entry_image(&self, link: &Arc<Link>) -> Option<(Target, u64, u64, bool, bool)> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .entries
+            .iter()
+            .find(|e| Arc::ptr_eq(&e.link, link))
+            .map(|e| (e.target, e.expires, e.interval, e.armed, e.sigev_none))
+    }
+
+    /// From a snapshot: queue the timer `link` names as
+    /// [`Self::entry_image`] recorded it.
+    pub(super) fn load_entry(
+        &self,
+        link: &Arc<Link>,
+        (target, expires, interval, armed, sigev_none): (Target, u64, u64, bool, bool),
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.push(Entry {
+            link: Arc::clone(link),
+            target,
+            expires,
+            interval,
+            armed,
+            sigev_none,
+        });
+        self.publish(&mut inner);
     }
 
     /// `getitimer(ITIMER_VIRTUAL or ITIMER_PROF)`, as Linux's

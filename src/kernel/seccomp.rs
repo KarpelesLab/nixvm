@@ -172,7 +172,7 @@ impl Clone for SeccompState {
 }
 
 impl SeccompState {
-    /// Whether the task has no seccomp at all (what a snapshot covers yet).
+    /// Whether the task has no seccomp at all (a snapshot then records none).
     pub(super) fn is_off(&self) -> bool {
         self.mode == 0 && self.filters.is_empty() && self.wait.is_none() && self.addfd.is_none()
     }
@@ -223,6 +223,119 @@ impl SeccompState {
     /// The syscall is done (it returned rather than blocking again).
     pub(super) fn syscall_done(&mut self) {
         self.continued = false;
+    }
+
+    /// What a snapshot can't hold of it yet, if anything: a user-notification
+    /// listener (its supervisor's descriptor and the notifications queued
+    /// on it).
+    pub(super) fn snapshot_blocker(&self) -> Option<&'static str> {
+        let listening = self.filters.iter().any(|f| f.listener.is_some());
+        (listening || self.wait.is_some() || self.addfd.is_some() || self.continued)
+            .then_some("a seccomp user-notification listener")
+    }
+
+    /// As a snapshot records it: its filters are put in `table` (once each,
+    /// by identity) and named by their index there.
+    pub(super) fn image(
+        &self,
+        table: &mut Vec<Arc<Filter>>,
+    ) -> crate::snapshot::image::SeccompImage {
+        let filters = self
+            .filters
+            .iter()
+            .map(|f| {
+                let n = table
+                    .iter()
+                    .position(|t| Arc::ptr_eq(t, f))
+                    .unwrap_or_else(|| {
+                        table.push(Arc::clone(f));
+                        table.len() - 1
+                    });
+                n as u32
+            })
+            .collect();
+        crate::snapshot::image::SeccompImage {
+            mode: u32::from(self.mode),
+            filters,
+            count: self.count,
+            synced: self.synced,
+        }
+    }
+
+    /// From a snapshot's record, its filters taken from `table` (made by
+    /// [`Filter::from_image`]).
+    pub(super) fn from_image(
+        i: &crate::snapshot::image::SeccompImage,
+        table: &[Arc<Filter>],
+    ) -> Result<Self, String> {
+        let mode = match i.mode {
+            0 => SECCOMP_MODE_DISABLED,
+            1 => SECCOMP_MODE_STRICT,
+            2 => SECCOMP_MODE_FILTER,
+            m => return Err(format!("seccomp mode {m}")),
+        };
+        let filters = i
+            .filters
+            .iter()
+            .map(|&n| {
+                table
+                    .get(n as usize)
+                    .cloned()
+                    .ok_or_else(|| "a seccomp filter out of range".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // (Filter mode with no filters: an exited task's, which dropped them.)
+        Ok(Self {
+            mode,
+            filters,
+            count: i.count,
+            synced: i.synced,
+            ..Self::default()
+        })
+    }
+}
+
+impl Filter {
+    /// As a snapshot records it: the program verbatim.
+    pub(super) fn image(&self) -> crate::snapshot::image::SeccompFilterImage {
+        let mut prog = Vec::with_capacity(self.prog.len() * 8);
+        for i in &self.prog {
+            prog.extend_from_slice(&i.code.to_le_bytes());
+            prog.extend_from_slice(&[i.jt, i.jf]);
+            prog.extend_from_slice(&i.k.to_le_bytes());
+        }
+        crate::snapshot::image::SeccompFilterImage {
+            prog: crate::snapshot::rec::Bytes(prog),
+            wait_killable: self.wait_killable,
+        }
+    }
+
+    /// From a snapshot's record: the program is checked as an install
+    /// checks it, so a damaged snapshot can't load one that misbehaves.
+    pub(super) fn from_image(
+        i: &crate::snapshot::image::SeccompFilterImage,
+    ) -> Result<Arc<Self>, String> {
+        let raw = &i.prog.0;
+        if !raw.len().is_multiple_of(8) {
+            return Err("a seccomp program of a partial instruction".into());
+        }
+        let prog: Vec<Insn> = raw
+            .chunks(8)
+            .map(|c| Insn {
+                code: u16::from_le_bytes([c[0], c[1]]),
+                jt: c[2],
+                jf: c[3],
+                k: u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+            })
+            .collect();
+        if !validate(&prog) {
+            return Err("a seccomp program that doesn't validate".into());
+        }
+        Ok(Arc::new(Self {
+            prog,
+            wait_killable: i.wait_killable,
+            listener: None,
+        }))
     }
 }
 

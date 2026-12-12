@@ -227,6 +227,15 @@ offset (§ 3.4) in its `base_mono_ns`.
   offsets apply on top (time namespaces themselves are area **namespaces**).
 * Timed waits and timers are kept inside the kernel as deadlines and saved as
   time *left* (§ 2.2), re-armed relative to the restore.
+  With the monotonic offset in place this is the same instant on the guest's
+  clock: a POSIX timer, `ITIMER_REAL` or `restart_syscall` sleep with `L` ns
+  left when the clock read `M` fires when the restored clock reads `M + L`,
+  as it would have without the stop — so `CLOCK_MONOTONIC`/`BOOTTIME`
+  timers (absolute or relative) need nothing more. A `CLOCK_REALTIME`
+  timer armed with `TIMER_ABSTIME` is the one difference: Linux would fire it
+  at its wall time (at once if that passed while stopped); here it keeps its
+  time left, like a relative one (the kernel doesn't keep the flag).
+  CPU-clock timers keep their expiry on their clock, whose time is saved.
 * CPU-time clocks (`CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`,
   `clock_getcpuclockid` ids, `times`) read the per-task and per-group counters
   (`cpu_ns`, the group's in its limits set), which are saved.

@@ -936,3 +936,228 @@ record! {
         4 => exclusive: bool,
     }
 }
+
+/// The [`TaskStateImage`]'s `compat`.
+pub const TASK_STATE_COMPAT: u32 = 1;
+
+record! {
+    /// What tasks hold beyond [`TaskImage`]: timers, `prctl` settings,
+    /// seccomp, ptrace and debug registers (areas core, debug, security).
+    /// Its own critical chunk ([`super::container::kind::TASK_STATE`]),
+    /// right after the machine state and written only when some task has any
+    /// of it: an older nixvm, which would drop it (a seccomp filter, a
+    /// tracer's stop), refuses such a snapshot instead.
+    pub struct TaskStateImage {
+        0 => compat: u32,
+        /// By task, for the tasks with any of it.
+        1 => tasks: Vec<TaskExtraImage>,
+        /// Seccomp filters, by index (tasks list theirs, oldest first): one
+        /// entry per filter, however many tasks it applies to.
+        2 => seccomp_filters: Vec<SeccompFilterImage>,
+        /// `ITIMER_VIRTUAL` and `ITIMER_PROF` of the limit sets that have
+        /// one armed (by index into `MachineImage::rlimits`).
+        3 => itimers: Vec<ItimersImage>,
+        /// `/proc/sys/kernel/seccomp/actions_logged` (`SECCOMP_LOG_*`
+        /// bits), if changed.
+        4 => seccomp_logged: Option<u32>,
+    }
+}
+
+record! {
+    /// One task's state in a [`TaskStateImage`].
+    pub struct TaskExtraImage {
+        1 => pid: i32,
+        /// `prctl` settings; `None`: the defaults.
+        2 => prctl: Option<PrctlImage>,
+        /// `set_mempolicy`: mode and node mask.
+        3 => mempolicy: (u32, u64),
+        /// `ioprio_set`.
+        4 => ioprio: u32,
+        /// POSIX timers it holds.
+        5 => ptimers: Vec<PtimerImage>,
+        /// A `clock_nanosleep` on a CPU clock in progress: the CPU time
+        /// (ns, on the clock it sleeps on) it waits for.
+        6 => cpu_sleep: Option<u128>,
+        /// What `restart_syscall` resumes: a sleep a signal cut short.
+        7 => restart_block: Option<RestartBlockImage>,
+        /// Stopped in signal delivery on its way back to user mode: delivery
+        /// carries on once it's continued.
+        8 => signal_resume: bool,
+        9 => seccomp: Option<SeccompImage>,
+        /// Traced: its tracer, options and the stop it's in.
+        10 => ptrace: Option<PtraceImage>,
+        /// The x86 debug registers a debugger set for it.
+        11 => debugregs: Option<DebugRegsImage>,
+    }
+}
+
+record! {
+    /// A task's `prctl` settings.
+    pub struct PrctlImage {
+        1 => timerslack: u64,
+        2 => child_subreaper: bool,
+        3 => thp_disable: bool,
+        4 => mce_kill: u64,
+        5 => io_flusher: bool,
+        6 => mdwe: u64,
+        7 => memory_merge: bool,
+        8 => tsc: u64,
+    }
+}
+
+record! {
+    /// One POSIX timer (`timer_create`).
+    pub struct PtimerImage {
+        1 => id: i32,
+        2 => tgid: i32,
+        3 => clock: i64,
+        /// `SIGEV_SIGNAL`, `SIGEV_NONE` or `SIGEV_THREAD_ID`.
+        4 => notify: i32,
+        5 => signo: u32,
+        6 => value: u64,
+        /// Armed on a wall or monotonic clock: ns left to its expiry.
+        7 => left_ns: Option<u64>,
+        8 => interval_ns: u64,
+        9 => overrun_last: i32,
+        10 => overrun_pending: i32,
+        /// A `SIGEV_THREAD_ID` timer whose thread has exited.
+        11 => orphaned: bool,
+        /// On a CPU clock.
+        12 => cpu: Option<CpuTimerImage>,
+    }
+}
+
+record! {
+    /// A POSIX timer's place on a CPU clock.
+    pub struct CpuTimerImage {
+        /// A thread's clock (else its process's).
+        1 => thread: bool,
+        /// That thread's or process's id.
+        2 => of: i32,
+        /// The clock's process's limit set (`MachineImage::rlimits`).
+        3 => rlimits: u32,
+        /// Expirations not turned into a signal yet.
+        4 => fired: u32,
+        /// It has been set: queued on the clock with the fields below.
+        5 => queued: bool,
+        /// Its expiry, absolute on the clock's CPU time (0: none).
+        6 => expires: u64,
+        7 => interval: u64,
+        8 => armed: bool,
+        9 => sigev_none: bool,
+    }
+}
+
+record! {
+    /// A limit set's CPU itimers.
+    pub struct ItimersImage {
+        /// Index into `MachineImage::rlimits`.
+        1 => rlimits: u32,
+        /// `ITIMER_VIRTUAL`, `ITIMER_PROF`: expiry on the process's CPU
+        /// time (0: none), and interval.
+        2 => timers: Vec<(u64, u64)>,
+    }
+}
+
+record! {
+    /// What `restart_syscall` resumes.
+    pub struct RestartBlockImage {
+        /// ns left of the sleep.
+        1 => left_ns: u64,
+        /// The call: number, whether AArch32's table (0 or 1), then its six
+        /// arguments.
+        2 => call: Option<Vec<u64>>,
+    }
+}
+
+record! {
+    /// A task's seccomp state.
+    pub struct SeccompImage {
+        /// 0 none, 1 strict, 2 filter.
+        1 => mode: u32,
+        /// Its filters, oldest first (indexes into
+        /// `TaskStateImage::seccomp_filters`).
+        2 => filters: Vec<u32>,
+        /// Filters ever attached (`Seccomp_filters:`).
+        3 => count: u32,
+        4 => synced: u64,
+    }
+}
+
+record! {
+    /// One seccomp filter.
+    pub struct SeccompFilterImage {
+        /// The classic-BPF program, as `struct sock_filter`s (8 bytes each,
+        /// little-endian).
+        1 => prog: Bytes,
+        /// `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`.
+        2 => wait_killable: bool,
+    }
+}
+
+record! {
+    /// A ptrace stop.
+    pub struct PtraceStopImage {
+        /// `signal`, `entry`, `exit`, `seccomp`, `event`, `group`.
+        1 => kind: String,
+        2 => sig: u32,
+        3 => event: u32,
+        /// `before` (in a call that hasn't run), `done` (its result not
+        /// written back yet), `user`.
+        4 => phase: String,
+        5 => reported: bool,
+    }
+}
+
+record! {
+    /// A task's ptrace state: who traces it, the stop it's in, and how far
+    /// the system call it stopped in got (the call itself is issued again,
+    /// as any blocked call is, and picks up there).
+    pub struct PtraceImage {
+        1 => tracer: i32,
+        2 => options: u32,
+        3 => seized: bool,
+        4 => syscall_trace: bool,
+        5 => stop: Option<PtraceStopImage>,
+        6 => queued: Option<PtraceStopImage>,
+        /// The registers at the stop, in the ptrace user layout.
+        7 => regs: Vec<u64>,
+        8 => a64_nr: u64,
+        /// `[regs_dirty, apply_gprs, apply_user, apply_fp, apply_tls,
+        /// compat, aarch32, step, step_at_return, interrupt, notify,
+        /// listening, stop_dequeued, sc_entered, sc_seccomp_done,
+        /// sc_exit_done, exit_event_done, exit_reported]`.
+        9 => flags: Vec<bool>,
+        10 => ret_regs: Option<Vec<u64>>,
+        11 => event_msg: u64,
+        12 => siginfo: Bytes,
+        /// The FP/SIMD registers at the stop (the standard `XSAVE` layout).
+        13 => fp: Bytes,
+        14 => tls: Vec<u64>,
+        15 => orig_x0: u64,
+        16 => set_tls: Option<u64>,
+        /// aarch64: where the call restarts, where it returns to, and the
+        /// `-ERESTART*` it returned.
+        17 => restart: Option<Vec<u64>>,
+        18 => group_stop: u32,
+        /// A signal passed on to deliver: its number and siginfo.
+        19 => inject: Option<(u64, QueuedSigImage)>,
+        20 => sc_nr: Option<u64>,
+        21 => skip_ret: u64,
+        22 => sc_result: Option<i64>,
+        23 => pending_event: Option<(u32, u64)>,
+        24 => seccomp_trace: Option<u32>,
+        25 => execed: Option<i32>,
+        26 => ret_nr: Option<(u64, bool)>,
+    }
+}
+
+record! {
+    /// x86 debug registers (`u_debugreg`).
+    pub struct DebugRegsImage {
+        /// `DR0..DR3`: `[addr, len, type, disabled]`, once written.
+        1 => bps: Vec<Option<Vec<u64>>>,
+        2 => virtual_dr6: u64,
+        3 => dr7: u64,
+    }
+}

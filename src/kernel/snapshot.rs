@@ -37,6 +37,8 @@ use crate::vcpu::mem::{PAGE_SIZE, SnapshotRun};
 use crate::vcpu::{Backend, GuestMemory, Prot, Quiesced, Vcpu, VcpuError};
 
 mod arm;
+mod task_state;
+use task_state::rlimit_index;
 
 /// The user-visible `RFLAGS` bits a snapshot keeps: CF, PF, AF, ZF, SF, TF,
 /// DF, OF, NT, AC, ID.
@@ -641,20 +643,15 @@ impl Kernel {
 
     /// Why task `p` can't be snapshotted yet, if so.
     fn task_blocker(p: &ProcInfo) -> Option<&'static str> {
-        let zombie = matches!(p.run, RunState::Zombie(_));
-        if p.ptrace.is_some() || p.run == RunState::Traced {
-            return Some("a traced task (ptrace)");
-        }
-        if zombie {
+        if matches!(p.run, RunState::Zombie(_)) {
             return None;
         }
-        Some(if p.debugregs.is_some() {
-            "debug registers"
-        } else if !p.seccomp.is_off() {
-            "seccomp"
-        } else if !p.ptimers.is_empty() || !p.rlimits.cpu_timers().is_idle() {
-            "POSIX or CPU-time timers"
-        } else if p.ns != super::ns::NsProxy::default() {
+        // Timers, caps, prctl, seccomp filters, ptrace and debug registers:
+        // `TaskStateImage` (area core, debug, security).
+        if let Some(why) = p.seccomp.snapshot_blocker() {
+            return Some(why);
+        }
+        Some(if p.ns != super::ns::NsProxy::default() {
             "namespaces"
         } else if p.root != "/" {
             "a chroot"
@@ -664,16 +661,8 @@ impl Kernel {
             "an open of a FIFO waiting for its other end"
         } else if p.sem_wait.is_some() {
             "a System V semaphore wait"
-        } else if p.cpu_sleep.is_some() {
-            "a sleep on a CPU-time clock"
-        } else if p.restart_block.is_some() || p.signal_resume {
-            "a system call restart in progress"
         } else if p.frozen {
             "a frozen cgroup"
-        } else if !p.pr.is_default() || p.mempolicy != (0, 0) || p.ioprio != 0 {
-            "prctl, mempolicy or ioprio settings"
-        } else if p.caps != super::caps::CapSets::full() {
-            "changed capabilities"
         } else {
             return None;
         })
@@ -971,24 +960,7 @@ impl Kernel {
                     sighands.push((i.handlers.clone(), img::SigHandImage { actions }));
                     sighands.len() - 1
                 };
-            let rlim = if let Some(n) = rlimits
-                .iter()
-                .position(|(r, _)| Arc::ptr_eq(&r.0, &i.rlimits.0))
-            {
-                n
-            } else {
-                let limits = (0..sys_misc::RLIM_NLIMITS as u64)
-                    .map(|r| i.rlimits.get(r))
-                    .collect();
-                rlimits.push((
-                    i.rlimits.clone(),
-                    img::RLimitsImage {
-                        limits,
-                        cpu_ns: i.rlimits.cpu_ns() as u64,
-                    },
-                ));
-                rlimits.len() - 1
-            };
+            let rlim = rlimit_index(&mut rlimits, &i.rlimits);
             let mut queued: Vec<img::QueuedSigImage> = i
                 .queued_siginfo
                 .iter()
@@ -1003,7 +975,8 @@ impl Kernel {
                 RunState::Stopped(s) => ("stopped", s, false),
                 RunState::Zombie(ExitCause::Exited(c)) => ("zombie", c, false),
                 RunState::Zombie(ExitCause::Signaled(s)) => ("zombie", s, true),
-                RunState::Traced => return Err(unsupported("a traced task")),
+                // In a ptrace stop (`TaskExtraImage::ptrace` says which).
+                RunState::Traced => ("traced", 0, false),
             };
             let zombie = state == "zombie";
             let cpu = if zombie {
@@ -1075,7 +1048,17 @@ impl Kernel {
                 dumpable: i.dumpable,
                 pdeathsig: i.pdeathsig,
                 no_new_privs: i.no_new_privs,
-                caps: Vec::new(),
+                caps: {
+                    let c = &i.caps;
+                    vec![
+                        c.effective,
+                        c.permitted,
+                        c.inheritable,
+                        c.bounding,
+                        c.ambient,
+                        u64::from(c.securebits),
+                    ]
+                },
                 sigtramp: i.sigtramp,
                 stack_limit: i.stack_limit,
                 mmap_floor: i.mmap_floor,
@@ -1096,8 +1079,8 @@ impl Kernel {
                 .unwrap_or_default();
             let doing = if zombie {
                 "zombie".to_string()
-            } else if state == "stopped" {
-                "stopped".to_string()
+            } else if state == "stopped" || state == "traced" {
+                state.to_string()
             } else if i.blocked_step {
                 format!("in {:?}", crate::abi::arch::decode(self.arch, nr))
             } else {
@@ -1120,6 +1103,7 @@ impl Kernel {
                 fds,
             });
         }
+        let task_state = self.task_state_image(&live, now_unix, &mut rlimits);
         let mut spaces_out = vec![None; mm_map.len()];
         let mut space_arcs = vec![None; mm_map.len()];
         let mut mem_bytes = 0;
@@ -1245,6 +1229,9 @@ impl Kernel {
         let mut out = SnapshotWriter::new(w, opts.compression)?;
         out.record(kind::MANIFEST, true, &manifest)?;
         out.record(kind::MACHINE, true, &machine)?;
+        if let Some(ts) = &task_state {
+            out.record(kind::TASK_STATE, true, ts)?;
+        }
         for (index, (point, kind_name, fs)) in fs_list.iter().enumerate() {
             let g = fs.lock().unwrap();
             let mut tree = img::FsTree {
@@ -1321,6 +1308,7 @@ impl Kernel {
                     c.kind,
                     kind::MANIFEST
                         | kind::MACHINE
+                        | kind::TASK_STATE
                         | kind::FS_TREE
                         | kind::FILE_DATA
                         | kind::PAGES
@@ -1432,6 +1420,19 @@ impl Kernel {
         // Each filesystem's tree comes whole before its files' data.
         let in_memory = |t: &img::FsTree| t.kind == "tmpfs" || t.kind == "overlay";
         let mut c = next()?;
+        // Timers, seccomp, ptrace (areas core, debug, security), if any.
+        let task_state = if c.kind == kind::TASK_STATE {
+            let ts: img::TaskStateImage = decode_compat(
+                &c.data,
+                "task state",
+                img::TASK_STATE_COMPAT,
+                |t: &img::TaskStateImage| t.compat,
+            )?;
+            c = next()?;
+            Some(ts)
+        } else {
+            None
+        };
         while c.kind == kind::FS_TREE || c.kind == kind::FILE_DATA {
             if c.kind == kind::FS_TREE {
                 let t: img::FsTree =
@@ -1703,6 +1704,7 @@ impl Kernel {
             mem_img.as_ref(),
             files_img.as_ref(),
         )?;
+        kernel.load_task_state(&machine, task_state.as_ref())?;
         kernel.net.get_mut().unwrap().reattach(egress);
         Ok(Restored {
             kernel,
@@ -1955,6 +1957,8 @@ impl Kernel {
             let run = match (t.run.state.as_str(), t.run.signaled) {
                 ("running", _) => RunState::Running,
                 ("stopped", _) => RunState::Stopped(t.run.code),
+                // Its ptrace stop comes with the task state.
+                ("traced", _) => RunState::Traced,
                 ("zombie", false) => RunState::Zombie(ExitCause::Exited(t.run.code)),
                 ("zombie", true) => RunState::Zombie(ExitCause::Signaled(t.run.code)),
                 (other, _) => {

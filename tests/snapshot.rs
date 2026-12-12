@@ -40,6 +40,11 @@ fn built() -> Option<&'static Path> {
             "snap_mem",
             "snap_files",
             "snap_clock",
+            "snap_core",
+            "snap_seccomp",
+            "snap_ptrace",
+            "snap_ptrace_step",
+            "snap_hwbp",
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])
@@ -1215,6 +1220,183 @@ fn clocks_carry_on_in_another_process() {
             (Some(code), tail.as_str()),
             "{args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// What a run of `name` on `from` printed in full, checked to hold `lines`.
+fn plain_has(name: &str, from: &str, lines: &[&str]) -> Option<String> {
+    let elf = program(name)?;
+    let b = backend(from)?;
+    let (code, out) = run_plain(&elf, b, 1);
+    assert_eq!(code, 0, "{name} on {from}:\n{out}");
+    for line in lines {
+        assert!(
+            out.contains(line),
+            "{name} on {from}: no `{line}` in:\n{out}"
+        );
+    }
+    Some(out)
+}
+
+/// Capabilities dropped from each set, prctl settings, personality, umask,
+/// nice, ioprio, a POSIX timer on CLOCK_MONOTONIC firing after the restore,
+/// a SIGEV_NONE one, a POSIX timer on the process's CPU clock and
+/// ITIMER_PROF expiring on CPU time used after it (the CPU time used before
+/// carried over) — on every backend, serial and SMP. They travel in the
+/// task-state chunk, which an older nixvm refuses rather than drop.
+#[test]
+fn timers_caps_and_prctl_restore_in_process_and_across_backends() {
+    let Some(_) = plain_has(
+        "snap_core",
+        "interp",
+        &[
+            "monotonic timer: code=-2 value=77 id_ok=1 overrun=0",
+            "sigev_none: interval=7 left_ok=1",
+            "monotonic timer disarmed=1",
+            "cpu timer fired=1 prof=1 cputime_ok=1",
+            "caps: eff_raw=0 perm_raw=0 inh_chown=1 bset_time=0 bset_chown=1 keep=1",
+            "prctl: slack=123456 reaper=1 thp=1 nnp=1 dumpable=0 pdeath=12 name=prog",
+            "misc: personality=0x40000 umask=027 nice=5 ioprio=0x4004",
+            "affinity: cpu0=1 count=1",
+        ],
+    ) else {
+        return;
+    };
+    for from in backends() {
+        round_trip("snap_core", from, 1, &backends());
+    }
+    round_trip("snap_core", "kvm", 2, &["kvm", "interp"]);
+    round_trip("snap_core", "interp", 2, &["interp"]);
+
+    // The state is in its own critical chunk.
+    let elf = program("snap_core").unwrap();
+    let (snap, _) = snapshot_at_ready(&elf, backend("interp").unwrap(), 2);
+    let info = nixvm::snapshot::info(&snap[..]).unwrap();
+    assert!(
+        info.chunks
+            .contains_key(&nixvm::snapshot::container::kind::TASK_STATE),
+        "{:?}",
+        info.chunks
+    );
+
+    // Pinned to CPU 1 of two, restored onto one: the mask is left with no
+    // CPU online, so it may run anywhere again (as after a resize).
+    let opts = RestoreOptions::default()
+        .backend(backend("interp").unwrap())
+        .ncpus(1);
+    let (code, out) = restore_and_run_with(&snap, opts);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("affinity: cpu0=1 count=1\n"), "{out}");
+    let (_, plain2) = run_plain(&elf, backend("interp").unwrap(), 2);
+    assert!(plain2.contains("affinity: cpu0=0 count=1\n"), "{plain2}");
+
+    // Nothing of it: no such chunk.
+    let elf = program("snap_basic").unwrap();
+    let (snap, _) = snapshot_at_ready(&elf, backend("interp").unwrap(), 1);
+    let info = nixvm::snapshot::info(&snap[..]).unwrap();
+    assert!(
+        !info
+            .chunks
+            .contains_key(&nixvm::snapshot::container::kind::TASK_STATE)
+    );
+}
+
+/// Seccomp filters (stacked, inherited, saved verbatim) and strict mode are
+/// still enforced after a restore, on every backend, serial and SMP.
+#[test]
+fn seccomp_is_enforced_after_a_restore() {
+    let Some(_) = plain_has(
+        "snap_seccomp",
+        "interp",
+        &[
+            "parent: getppid=-1/11 getuid_ok=1 mode=2",
+            "parent: Seccomp: 2",
+            "parent: Seccomp_filters: 1",
+            "child: getppid=-1/11 getuid=-1/22 getgid=0 mode=2",
+            "child: Seccomp_filters: 2",
+            "child exit=0",
+            "strict: still here",
+            "strict child: signaled=1 sig=9",
+        ],
+    ) else {
+        return;
+    };
+    for from in backends() {
+        round_trip("snap_seccomp", from, 1, &backends());
+    }
+    round_trip("snap_seccomp", "kvm", 2, &["kvm", "interp"]);
+    round_trip("snap_seccomp", "interp", 2, &["interp"]);
+}
+
+/// A tracee in a syscall-entry stop, and one being single-stepped, restore
+/// in their stop with the tracer able to carry on: change the call's result
+/// at its exit stop, step on, let it go — on every backend, serial and SMP.
+#[test]
+fn a_ptrace_stop_restores_and_the_tracer_carries_on() {
+    let Some(_) = plain_has(
+        "snap_ptrace",
+        "interp",
+        &[
+            "stopped: sig=19",
+            "entry stop: rax=-38",
+            "exit stop: sysgood=1 result_is_pid=1",
+            "tracee exit=10",
+        ],
+    ) else {
+        return;
+    };
+    for name in ["snap_ptrace", "snap_ptrace_step"] {
+        // The snapshot holds the tracee in its stop.
+        let elf = program(name).unwrap();
+        let (snap, _) = snapshot_at_ready(&elf, backend("interp").unwrap(), 1);
+        let info = nixvm::snapshot::info(&snap[..]).unwrap();
+        assert!(
+            info.manifest.tasks.iter().any(|t| t.state == "traced"),
+            "{name}: {:?}",
+            info.manifest.tasks
+        );
+        for from in backends() {
+            round_trip(name, from, 1, &backends());
+        }
+        round_trip(name, "kvm", 2, &["kvm", "interp"]);
+        round_trip(name, "interp", 2, &["interp"]);
+    }
+}
+
+/// A watchpoint a debugger set in the debug registers before the snapshot
+/// traps the tracee's write after it (KVM and the interpreter have them);
+/// a backend without debug registers refuses such a snapshot.
+#[test]
+fn debug_registers_restore() {
+    let Some(_) = plain_has(
+        "snap_hwbp",
+        "interp",
+        &[
+            "watch set: 0 0",
+            "watch: stop sig=5 dr6_b0=1 watched=5",
+            "tracee exit=10",
+        ],
+    ) else {
+        return;
+    };
+    for from in ["kvm", "interp"] {
+        round_trip("snap_hwbp", from, 1, &["kvm", "interp"]);
+    }
+    round_trip("snap_hwbp", "kvm", 2, &["kvm", "interp"]);
+    if cfg!(feature = "rsemu") {
+        let elf = program("snap_hwbp").unwrap();
+        let (snap, _) = snapshot_at_ready(&elf, backend("interp").unwrap(), 1);
+        let err = Kernel::restore(
+            &snap[..],
+            RestoreOptions::default()
+                .backend(backend("rsemu").unwrap())
+                .force(true),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, SnapshotError::Incompatible(m) if m.contains("debug registers")),
+            "{err}"
         );
     }
 }

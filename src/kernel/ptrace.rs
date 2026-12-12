@@ -374,6 +374,186 @@ impl PtraceState {
         }
     }
 
+    /// As a snapshot records it.
+    pub(super) fn image(&self) -> crate::snapshot::image::PtraceImage {
+        use crate::snapshot::image::{PtraceImage, PtraceStopImage, QueuedSigImage};
+        use crate::snapshot::rec::Bytes;
+        let stop = |s: &Stop| PtraceStopImage {
+            kind: match s.kind {
+                StopKind::Signal => "signal",
+                StopKind::Entry => "entry",
+                StopKind::Exit => "exit",
+                StopKind::Seccomp => "seccomp",
+                StopKind::Event => "event",
+                StopKind::Group => "group",
+            }
+            .into(),
+            sig: s.sig,
+            event: s.event,
+            phase: match s.phase {
+                Phase::Before => "before",
+                Phase::Done => "done",
+                Phase::User => "user",
+            }
+            .into(),
+            reported: s.reported,
+        };
+        PtraceImage {
+            tracer: self.tracer,
+            options: self.options,
+            seized: self.seized,
+            syscall_trace: self.syscall_trace,
+            stop: self.stop.as_ref().map(stop),
+            queued: self.queued.as_ref().map(stop),
+            regs: self.regs.to_vec(),
+            a64_nr: self.a64_nr,
+            flags: vec![
+                self.regs_dirty,
+                self.apply_gprs,
+                self.apply_user,
+                self.apply_fp,
+                self.apply_tls,
+                self.compat,
+                self.aarch32,
+                self.step,
+                self.step_at_return,
+                self.interrupt,
+                self.notify,
+                self.listening,
+                self.stop_dequeued,
+                self.sc_entered,
+                self.sc_seccomp_done,
+                self.sc_exit_done,
+                self.exit_event_done,
+                self.exit_reported,
+            ],
+            ret_regs: self.ret_regs.map(|r| r.to_vec()),
+            event_msg: self.event_msg,
+            siginfo: Bytes(self.siginfo.to_vec()),
+            fp: Bytes(self.fp.clone()),
+            tls: self.tls.to_vec(),
+            orig_x0: self.orig_x0,
+            set_tls: self.set_tls,
+            restart: self.restart.map(|(a, b, c)| vec![a, b, c as u64]),
+            group_stop: self.group_stop,
+            inject: self.inject.as_ref().map(|(sig, q)| {
+                (
+                    *sig,
+                    QueuedSigImage {
+                        sig: *sig as u32,
+                        code: q.code,
+                        errno: q.errno,
+                        pid: q.pid,
+                        uid: q.uid,
+                        value: q.value,
+                    },
+                )
+            }),
+            sc_nr: self.sc_nr,
+            skip_ret: self.skip_ret,
+            sc_result: self.sc_result,
+            pending_event: self.pending_event,
+            seccomp_trace: self.seccomp_trace,
+            execed: self.execed,
+            ret_nr: self.ret_nr,
+        }
+    }
+
+    /// From a snapshot's record.
+    pub(super) fn from_image(i: &crate::snapshot::image::PtraceImage) -> Result<Self, String> {
+        let stop = |s: &crate::snapshot::image::PtraceStopImage| -> Result<Stop, String> {
+            Ok(Stop {
+                kind: match s.kind.as_str() {
+                    "signal" => StopKind::Signal,
+                    "entry" => StopKind::Entry,
+                    "exit" => StopKind::Exit,
+                    "seccomp" => StopKind::Seccomp,
+                    "event" => StopKind::Event,
+                    "group" => StopKind::Group,
+                    other => return Err(format!("a ptrace stop of kind `{other}`")),
+                },
+                sig: s.sig,
+                event: s.event,
+                phase: match s.phase.as_str() {
+                    "before" => Phase::Before,
+                    "done" => Phase::Done,
+                    "user" => Phase::User,
+                    other => return Err(format!("a ptrace stop in phase `{other}`")),
+                },
+                reported: s.reported,
+            })
+        };
+        let mut t = Self::new(i.tracer);
+        t.options = i.options & O_MASK;
+        t.seized = i.seized;
+        t.syscall_trace = i.syscall_trace;
+        t.stop = i.stop.as_ref().map(stop).transpose()?;
+        t.queued = i.queued.as_ref().map(stop).transpose()?;
+        for (r, &v) in t.regs.iter_mut().zip(&i.regs) {
+            *r = v;
+        }
+        t.a64_nr = i.a64_nr;
+        let flag = |n: usize| i.flags.get(n).copied().unwrap_or(false);
+        t.regs_dirty = flag(0);
+        t.apply_gprs = flag(1);
+        t.apply_user = flag(2);
+        t.apply_fp = flag(3);
+        t.apply_tls = flag(4);
+        t.compat = flag(5);
+        t.aarch32 = flag(6);
+        t.step = flag(7);
+        t.step_at_return = flag(8);
+        t.interrupt = flag(9);
+        t.notify = flag(10);
+        t.listening = flag(11);
+        t.stop_dequeued = flag(12);
+        t.sc_entered = flag(13);
+        t.sc_seccomp_done = flag(14);
+        t.sc_exit_done = flag(15);
+        t.exit_event_done = flag(16);
+        t.exit_reported = flag(17);
+        t.ret_regs = match i.ret_regs.as_deref() {
+            None => None,
+            Some(&[a, b, c, d]) => Some([a, b, c, d]),
+            Some(_) => return Err("ptrace return registers of the wrong shape".into()),
+        };
+        t.event_msg = i.event_msg;
+        let n = i.siginfo.0.len().min(t.siginfo.len());
+        t.siginfo[..n].copy_from_slice(&i.siginfo.0[..n]);
+        t.fp.clone_from(&i.fp.0);
+        for (d, &v) in t.tls.iter_mut().zip(&i.tls) {
+            *d = v;
+        }
+        t.orig_x0 = i.orig_x0;
+        t.set_tls = i.set_tls;
+        t.restart = match i.restart.as_deref() {
+            None => None,
+            Some(&[a, b, c]) => Some((a, b, c as i64)),
+            Some(_) => return Err("a ptrace restart of the wrong shape".into()),
+        };
+        t.group_stop = i.group_stop;
+        t.inject = i.inject.as_ref().map(|(sig, q)| {
+            (
+                *sig,
+                QueuedSig {
+                    code: q.code,
+                    errno: q.errno,
+                    pid: q.pid,
+                    uid: q.uid,
+                    value: q.value,
+                },
+            )
+        });
+        t.sc_nr = i.sc_nr;
+        t.skip_ret = i.skip_ret;
+        t.sc_result = i.sc_result;
+        t.pending_event = i.pending_event;
+        t.seccomp_trace = i.seccomp_trace;
+        t.execed = i.execed;
+        t.ret_nr = i.ret_nr;
+        Ok(t)
+    }
+
     /// What the tracer side owns: changed by the tracer while the task may be
     /// out running on another CPU (see `smp_service_step`'s fold).
     pub(super) fn link(&self) -> (i32, u32, bool, bool, u32, bool) {

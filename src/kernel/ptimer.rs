@@ -101,6 +101,107 @@ impl PosixTimer {
             c.base.cpu_timers().delete(&c.link);
         }
     }
+
+    /// As a snapshot records it, at wall time `now`: a timer on a wall or
+    /// monotonic clock by the time it has left, one on a CPU clock by its
+    /// expiry on that clock (whose CPU time is saved too). `limits` names a
+    /// CPU clock's limit set by its index in the snapshot.
+    pub(super) fn image(
+        &self,
+        now: u128,
+        limits: &mut dyn FnMut(&RLimits) -> u32,
+    ) -> crate::snapshot::image::PtimerImage {
+        use crate::snapshot::image::{CpuTimerImage, PtimerImage};
+        let cpu = self.cpu.as_ref().map(|c| {
+            let (thread, of) = match c.of {
+                CpuOf::Thread(t) => (true, t),
+                CpuOf::Group(g) => (false, g),
+            };
+            let entry = c.base.cpu_timers().entry_image(&c.link);
+            let (_, expires, interval, armed, sigev_none) =
+                entry.unwrap_or((c.target(), 0, 0, false, false));
+            CpuTimerImage {
+                thread,
+                of,
+                rlimits: limits(&c.base),
+                fired: c.link.fired.load(Relaxed),
+                queued: entry.is_some(),
+                expires,
+                interval,
+                armed,
+                sigev_none,
+            }
+        });
+        PtimerImage {
+            id: self.id,
+            tgid: self.tgid,
+            clock: self.clock,
+            notify: self.notify,
+            signo: self.signo,
+            value: self.value,
+            // Due already: it fires as soon as the task runs again.
+            left_ns: self.deadline.map(|d| d.saturating_sub(now) as u64),
+            interval_ns: u64::try_from(self.interval_ns).unwrap_or(u64::MAX),
+            overrun_last: self.overrun_last,
+            overrun_pending: self.overrun_pending,
+            orphaned: self.orphaned,
+            cpu,
+        }
+    }
+
+    /// From a snapshot's record, at wall time `now`, held by task `holder`;
+    /// `limits` are the snapshot's limit sets, by index. A CPU timer is
+    /// queued on its clock again.
+    pub(super) fn from_image(
+        i: &crate::snapshot::image::PtimerImage,
+        now: u128,
+        holder: i32,
+        limits: &[RLimits],
+    ) -> Result<Self, String> {
+        match i.notify {
+            SIGEV_NONE => {}
+            SIGEV_SIGNAL | SIGEV_THREAD_ID if (1..=64).contains(&i.signo) => {}
+            _ => return Err(format!("a POSIX timer notifying by {}", i.notify)),
+        }
+        let cpu = match &i.cpu {
+            None => None,
+            Some(c) => {
+                let base = limits
+                    .get(c.rlimits as usize)
+                    .ok_or("a CPU timer of no limit set")?
+                    .clone();
+                let of = if c.thread {
+                    CpuOf::Thread(c.of)
+                } else {
+                    CpuOf::Group(c.of)
+                };
+                let link = cputimer::Link::new(holder);
+                link.fired.store(c.fired, Relaxed);
+                let t = CpuTimer { of, base, link };
+                if c.queued {
+                    t.base.cpu_timers().load_entry(
+                        &t.link,
+                        (t.target(), c.expires, c.interval, c.armed, c.sigev_none),
+                    );
+                }
+                Some(t)
+            }
+        };
+        Ok(Self {
+            id: i.id,
+            tgid: i.tgid,
+            clock: i.clock,
+            notify: i.notify,
+            signo: i.signo,
+            value: i.value,
+            deadline: i.left_ns.map(|l| now + u128::from(l)),
+            interval_ns: u128::from(i.interval_ns),
+            overrun_last: i.overrun_last,
+            overrun_pending: i.overrun_pending,
+            cpu,
+            orphaned: i.orphaned,
+        })
+    }
 }
 
 impl CpuTimer {

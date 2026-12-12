@@ -237,6 +237,56 @@ impl DebugRegs {
         self.bps.iter().flatten().any(|b| !b.disabled)
     }
 
+    /// As a snapshot records them.
+    pub(super) fn image(&self) -> crate::snapshot::image::DebugRegsImage {
+        crate::snapshot::image::DebugRegsImage {
+            bps: self
+                .bps
+                .iter()
+                .map(|b| {
+                    b.map(|b| {
+                        vec![
+                            b.addr,
+                            u64::from(b.len),
+                            u64::from(b.ty),
+                            u64::from(b.disabled),
+                        ]
+                    })
+                })
+                .collect(),
+            virtual_dr6: self.virtual_dr6,
+            dr7: self.dr7,
+        }
+    }
+
+    /// From a snapshot's record; each breakpoint is checked as a debugger's
+    /// write is. Marked changed, so the vcpu gets them.
+    pub(super) fn from_image(i: &crate::snapshot::image::DebugRegsImage) -> Result<Self, String> {
+        let mut d = Self {
+            virtual_dr6: i.virtual_dr6,
+            dr7: i.dr7,
+            dirty: true,
+            ..Self::default()
+        };
+        for (slot, b) in d.bps.iter_mut().zip(&i.bps) {
+            let Some(b) = b else { continue };
+            let [addr, len, ty, disabled] = b[..] else {
+                return Err("a debug register of the wrong shape".into());
+            };
+            let (Ok(len), Ok(ty)) = (u8::try_from(len), u8::try_from(ty)) else {
+                return Err("a debug register of no known kind".into());
+            };
+            parse(addr, len, ty).map_err(|_| "a debug register Linux wouldn't take")?;
+            *slot = Some(Bp {
+                addr,
+                len,
+                ty,
+                disabled: disabled != 0,
+            });
+        }
+        Ok(d)
+    }
+
     /// A debug trap with hardware `dr6` (`exc_debug_user`): the virtual
     /// `DR6` starts over with its `DR_STEP`, and each enabled breakpoint
     /// that hit adds its bit (`ptrace_triggered`). The `DR6` the signal's

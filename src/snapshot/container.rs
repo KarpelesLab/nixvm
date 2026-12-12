@@ -74,6 +74,10 @@ pub mod kind {
     /// ([`crate::snapshot::image::FilesImage`]); only when there are any.
     /// After [`MEMORY`] and its pages, before [`PAGES`].
     pub const FILES: u32 = 35;
+    /// Tasks' timers, `prctl` settings, seccomp, ptrace and debug registers
+    /// ([`crate::snapshot::image::TaskStateImage`]): right after the
+    /// machine state, when any task has some.
+    pub const TASK_STATE: u32 = 6;
     /// The end of the snapshot ([`crate::snapshot::image::End`]).
     pub const END: u32 = 0x7fff_ffff;
 }

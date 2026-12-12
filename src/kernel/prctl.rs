@@ -37,8 +37,8 @@ pub(super) struct PrctlState {
 }
 
 impl PrctlState {
-    /// Whether every option is still at its default (what a snapshot covers
-    /// yet).
+    /// Whether every option is still at its default (a snapshot then
+    /// records nothing of them).
     pub(super) fn is_default(&self) -> bool {
         let d = Self::default();
         (
@@ -49,6 +49,34 @@ impl PrctlState {
         ) == (d.timerslack, d.child_subreaper, d.thp_disable, d.mce_kill)
             && (self.io_flusher, self.mdwe, self.memory_merge, self.tsc)
                 == (d.io_flusher, d.mdwe, d.memory_merge, d.tsc)
+    }
+
+    /// As a snapshot records it.
+    pub(super) fn image(&self) -> crate::snapshot::image::PrctlImage {
+        crate::snapshot::image::PrctlImage {
+            timerslack: self.timerslack,
+            child_subreaper: self.child_subreaper,
+            thp_disable: self.thp_disable,
+            mce_kill: self.mce_kill,
+            io_flusher: self.io_flusher,
+            mdwe: self.mdwe,
+            memory_merge: self.memory_merge,
+            tsc: self.tsc,
+        }
+    }
+
+    /// From a snapshot's record.
+    pub(super) fn from_image(i: &crate::snapshot::image::PrctlImage) -> Self {
+        Self {
+            timerslack: i.timerslack,
+            child_subreaper: i.child_subreaper,
+            thp_disable: i.thp_disable,
+            mce_kill: i.mce_kill,
+            io_flusher: i.io_flusher,
+            mdwe: i.mdwe,
+            memory_merge: i.memory_merge,
+            tsc: i.tsc,
+        }
     }
 }
 
