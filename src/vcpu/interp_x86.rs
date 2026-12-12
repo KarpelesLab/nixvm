@@ -4417,14 +4417,18 @@ impl Vcpu for X86Interp {
         Ok(Box::new(child))
     }
 
-    /// A trapped syscall leaves `rip` on the `syscall` (the result moves it
-    /// past), so a blocked one is already rewound; the interpreter only ever
-    /// stops between instructions.
+    /// A trapped syscall leaves `rip` on the `syscall` or `int $0x80` (the
+    /// result moves it past; a fast 32-bit entry was made the vDSO's `int
+    /// $0x80`, its sixth argument in `ebp`), so a blocked one is already
+    /// rewound once it's forgotten; the interpreter only ever stops between
+    /// instructions.
     fn quiesce(&mut self) -> super::Quiesced {
-        if self.syscall32 || self.mode32 {
-            return super::Quiesced::Unsupported("32-bit (compatibility-mode) code");
-        }
+        self.syscall32 = false;
         super::Quiesced::Ready
+    }
+
+    fn load_ldt(&mut self, mem: &GuestMemory) {
+        self.sync_ldt(mem);
     }
 
     fn reset(&mut self, entry: u64, sp: u64) {

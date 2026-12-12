@@ -1136,12 +1136,19 @@ impl Vcpu for X86Vcpu {
     /// A trapped syscall's pc is already back on the instruction (see
     /// `exit_of`): forgetting that it was trapped makes the next run issue it
     /// again, as a blocked one is.
+    /// (An `int $0x80` too, and a `sysenter`, made the vDSO's `int $0x80`
+    /// with its sixth argument in `ebp`.)
     fn quiesce(&mut self) -> crate::vcpu::Quiesced {
-        if self.syscall32 || self.user_segments().0 != USER_CS {
-            return crate::vcpu::Quiesced::Unsupported("32-bit (compatibility-mode) code");
-        }
         self.in_syscall = false;
+        self.syscall32 = false;
         crate::vcpu::Quiesced::Ready
+    }
+
+    fn load_ldt(&mut self, mem: &GuestMemory) {
+        self.ldt = Arc::clone(mem.ldt());
+        self.ldt_backed = mem.ldt_backed();
+        // `LDTR` itself is loaded at the next run.
+        self.flush = true;
     }
 
     fn kicker(&self) -> Option<Kick> {

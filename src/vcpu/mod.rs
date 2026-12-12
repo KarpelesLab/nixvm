@@ -580,9 +580,22 @@ pub trait Vcpu: Send {
     ///
     /// The vcpu keeps working afterwards: a machine snapshotted while running
     /// carries on from here.
+    ///
+    /// An i386 system call (`int $0x80`, or a fast entry the backend turned
+    /// into one) is rewound onto the `int $0x80` the same way — for a fast
+    /// one, the vDSO's, before its landing pad, as Linux restarts it — with
+    /// `ebp` the sixth argument: a backend whose fast entry leaves that on
+    /// the user stack ([`Self::syscall_fast32`]) has had `ebp` set from there
+    /// by the kernel first.
     fn quiesce(&mut self) -> Quiesced {
         Quiesced::Unsupported("this vcpu backend can't be snapshotted yet")
     }
+
+    /// Take the process's local descriptor table from `mem` now, so LDT
+    /// selectors load before the vcpu first runs (a restore loads its
+    /// segment registers); otherwise each backend picks it up at its next
+    /// run.
+    fn load_ldt(&mut self, _mem: &GuestMemory) {}
 }
 
 /// What [`Vcpu::quiesce`] made of a vcpu.

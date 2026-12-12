@@ -96,6 +96,36 @@ const CODE: [u8; 0x28] = [
     0x90,
 ];
 
+/// Where `__kernel_vsyscall`'s fast entry is, within the image: two 2-byte
+/// instructions (`mov` into `%ebp`, then `syscall` or `sysenter`), or four
+/// `nop`s.
+pub const FAST_ENTRY: u64 = VSYSCALL + 3;
+
+/// The fast entry's bytes for `entry`.
+fn fast_bytes(entry: FastEntry) -> [u8; 4] {
+    match entry {
+        FastEntry::Int80 => [0x90; 4],
+        FastEntry::Syscall => [0x89, 0xcd, 0x0f, 0x05], // mov %ecx,%ebp; syscall
+        FastEntry::Sysenter => [0x89, 0xe5, 0x0f, 0x34], // mov %esp,%ebp; sysenter
+    }
+}
+
+/// Make the fast entry `at` (the 4 bytes at [`FAST_ENTRY`] of an image,
+/// possibly an older nixvm's) enter as `entry` does, for a process moved
+/// (restored) onto a CPU that enters the kernel another way. `None` if they
+/// aren't a fast entry this knows; else whether they changed.
+#[must_use]
+pub fn repatch_fast_entry(at: &mut [u8; 4], entry: FastEntry) -> Option<bool> {
+    let known = [FastEntry::Int80, FastEntry::Syscall, FastEntry::Sysenter];
+    if !known.iter().any(|&e| fast_bytes(e) == *at) {
+        return None;
+    }
+    let want = fast_bytes(entry);
+    let changed = *at != want;
+    *at = want;
+    Some(changed)
+}
+
 /// The clock functions (assembled from `vdso32_x86.s`), at [`CLOCK`].
 const CLOCK_CODE: &[u8] = &[
     0x55, 0x53, 0x56, 0x57, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x5d, 0x81, 0xc5, 0xb7, 0xeb, 0xff, 0xff,
@@ -265,12 +295,7 @@ pub fn build_image(entry: FastEntry) -> [u8; PAGE] {
 
     let t = TEXT as usize;
     b[t..t + CODE.len()].copy_from_slice(&CODE);
-    let fast: [u8; 4] = match entry {
-        FastEntry::Int80 => [0x90; 4],
-        FastEntry::Syscall => [0x89, 0xcd, 0x0f, 0x05], // mov %ecx,%ebp; syscall
-        FastEntry::Sysenter => [0x89, 0xe5, 0x0f, 0x34], // mov %esp,%ebp; sysenter
-    };
-    b[t + 3..t + 7].copy_from_slice(&fast);
+    b[t + 3..t + 7].copy_from_slice(&fast_bytes(entry));
     let c = CLOCK as usize;
     b[c..c + CLOCK_CODE.len()].copy_from_slice(CLOCK_CODE);
     b
@@ -279,6 +304,22 @@ pub fn build_image(entry: FastEntry) -> [u8; PAGE] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A restored process's fast entry is made the restoring CPU's; bytes
+    /// that aren't one are left alone.
+    #[test]
+    fn the_fast_entry_is_repatched_for_another_cpu() {
+        let amd = build_image(FastEntry::Syscall);
+        let intel = build_image(FastEntry::Sysenter);
+        let at = FAST_ENTRY as usize;
+        let mut b: [u8; 4] = amd[at..at + 4].try_into().unwrap();
+        assert_eq!(repatch_fast_entry(&mut b, FastEntry::Sysenter), Some(true));
+        assert_eq!(b, intel[at..at + 4]);
+        assert_eq!(repatch_fast_entry(&mut b, FastEntry::Sysenter), Some(false));
+        let mut other = [0xcc; 4];
+        assert_eq!(repatch_fast_entry(&mut other, FastEntry::Syscall), None);
+        assert_eq!(other, [0xcc; 4]);
+    }
 
     #[test]
     fn the_landing_pad_follows_the_int80() {

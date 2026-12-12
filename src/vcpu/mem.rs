@@ -277,7 +277,7 @@ pub struct GuestMemory {
     ldt_frames: Vec<u64>,
     /// The frame of the 64-bit vDSO image a restored process carried over
     /// from the nixvm that took its snapshot, when that differs from this
-    /// one's: mapped at [`ctrl::VDSO_VA`] in place of the control block's
+    /// one's: mapped at `AT_SYSINFO_EHDR` in place of the control block's
     /// (the process holds pointers into it), kept by `fork`, dropped by
     /// `execve`. 0: the current one.
     vdso_carried: u64,
@@ -446,7 +446,7 @@ impl GuestMemory {
     }
 
     /// The 64-bit vDSO image this address space's processes see at
-    /// [`ctrl::VDSO_VA`] (a carried-over one, or this nixvm's).
+    /// `AT_SYSINFO_EHDR` (a carried-over one, or this nixvm's).
     #[must_use]
     pub fn vdso_image(&self) -> Vec<u8> {
         let pa = if self.vdso_carried != 0 {
@@ -1926,15 +1926,10 @@ impl GuestMemory {
                 Some(_) => {}
             }
         }
-        if !self.ldt.is_empty() {
-            return Err("a local descriptor table (modify_ldt)".into());
-        }
-        // A 32-bit ARM program's `[vectors]` and `[sigpage]` are pages like
-        // any other here; the snapshot records `arm32` and where the sigpage
-        // is beside the runs.
-        if self.ia32 || self.vdso32 != 0 {
-            return Err("a 32-bit program".into());
-        }
+        // A 32-bit program's state beside its runs: an i386 one's LDT,
+        // vDSO32 and `[vvar]` (`ia32`, `vdso32`, `ldt`); a 32-bit ARM one's
+        // `[vectors]` and `[sigpage]` are pages like any other, the snapshot
+        // records `arm32` and where the sigpage is.
         let n = self.mapped.len();
         let mut out: Vec<SnapshotRun> = Vec::new();
         let mut p = 0;

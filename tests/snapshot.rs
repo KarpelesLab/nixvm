@@ -61,6 +61,15 @@ fn built() -> Option<&'static Path> {
                 }
             }
         }
+        // The i386 one, where gcc can build 32-bit programs.
+        let out = Command::new("gcc")
+            .args(["-m32", "-static", "-O1", "-w", "-pthread", "-o"])
+            .arg(dir.join("snap_ia32"))
+            .arg("tests/guest/snap_ia32.c")
+            .output();
+        if !out.as_ref().is_ok_and(|o| o.status.success()) {
+            let _ = std::fs::remove_file(dir.join("snap_ia32"));
+        }
         Some(dir)
     })
     .as_deref()
@@ -188,7 +197,12 @@ fn boot_with(elf: &[u8], backend: Box<dyn Backend>, res: Resources) -> Boot {
 }
 
 fn program(name: &str) -> Option<Vec<u8>> {
-    built().map(|d| std::fs::read(d.join(name)).unwrap())
+    let path = built()?.join(name);
+    if !path.exists() {
+        eprintln!("skipping: {name} wasn't built (no gcc -m32 with a 32-bit libc?)");
+        return None;
+    }
+    Some(std::fs::read(path).unwrap())
 }
 
 /// Run a machine to the end: PID 1's exit code and the output.
@@ -455,6 +469,80 @@ fn a_snapshot_from_a_host_up_for_longer_restores() {
             );
             eprintln!("snap_clock ahead: {from} -> {to}: ok");
         }
+    }
+}
+
+/// An i386 program (compatibility mode) restores on each x86 backend: its
+/// threads' GDT TLS entries, its LDT in `%fs`, x87/SSE state across an `int
+/// $0x80`, a handler asleep on its 32-bit signal frame through the vDSO's
+/// fast entry (rewound onto the vDSO's `int $0x80`, and repatched for the
+/// restoring CPU's vendor), a futex wait.
+#[test]
+fn an_i386_program_restores_on_each_x86_backend() {
+    let Some(elf) = program("snap_ia32") else {
+        return;
+    };
+    // It's snapshot with its threads where they should be: asleep, waiting.
+    let (snap, _) = snapshot_at_ready(&elf, backend("interp").unwrap(), 1);
+    let tasks = nixvm::snapshot::info(&snap[..]).unwrap().manifest.tasks;
+    let states: Vec<&str> = tasks.iter().map(|t| t.state.as_str()).collect();
+    assert_eq!(tasks.len(), 3, "{states:?}");
+    assert!(
+        states.iter().filter(|s| s.contains("anosleep")).count() == 2
+            && states.iter().any(|s| s.contains("Futex")),
+        "{states:?}"
+    );
+    for from in backends() {
+        round_trip("snap_ia32", from, 1, &backends());
+    }
+    round_trip("snap_ia32", "kvm", 2, &["kvm", "interp", "rsemu"]);
+    round_trip("snap_ia32", "interp", 2, &["interp", "kvm", "rsemu"]);
+}
+
+/// Stopping an i386 program for snapshots over and over, and letting it
+/// carry on, changes nothing it sees: its `int $0x80` and fast-entry calls
+/// rewound and issued again end as without.
+#[test]
+fn an_i386_program_quiesced_over_and_over_changes_nothing() {
+    let Some(elf) = program("snap_ia32") else {
+        return;
+    };
+    for (name, ncpus) in [
+        ("kvm", 1),
+        ("interp", 1),
+        ("rsemu", 1),
+        ("kvm", 2),
+        ("interp", 2),
+    ] {
+        let Some(b) = backend(name) else { continue };
+        let (code, want) = run_plain(&elf, b, ncpus);
+        assert_eq!(code, 0, "{want}");
+        let Some(b) = backend(name) else { continue };
+        let Boot {
+            mut kernel,
+            vcpu,
+            mem,
+            out,
+            _backend,
+        } = boot(&elf, b, ncpus);
+        let handle = kernel.snapshot_handle();
+        let mut taken = 0;
+        let code = std::thread::scope(|s| {
+            let run = s.spawn(|| kernel.run(vcpu, mem));
+            wait_ready(&out);
+            while !run.is_finished() {
+                match handle.request(Box::new(std::io::sink()), SnapshotOptions::default(), false) {
+                    Ok(()) => taken += 1,
+                    Err(SnapshotError::Busy(_)) => {}
+                    Err(e) => panic!("{name}: {e}"),
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            run.join().unwrap().unwrap()
+        });
+        assert!(taken >= 8, "only {taken} snapshots taken");
+        assert_eq!((code, out.text()), (0, want.clone()), "{name} x{ncpus}");
+        eprintln!("snap_ia32 {name} x{ncpus}: {taken} quiesces, same output");
     }
 }
 

@@ -103,7 +103,12 @@ pub const LDT_VA: u64 = CTRL_GPA + 0x10_0000;
 pub fn supervisor_range(addr: u64, len: u64) -> bool {
     let end = addr.saturating_add(len);
     let overlaps = |lo: u64, hi: u64| addr < hi && end > lo;
-    overlaps(CTRL_GPA + GDT_OFF, CTRL_GPA + VDSO_OFF) || overlaps(LDT_VA, LDT_VA + 16 * 4096)
+    overlaps(CTRL_GPA + GDT_OFF, CTRL_GPA + VDSO_OFF)
+        || overlaps(LDT_VA, LDT_VA + 16 * 4096)
+        || overlaps(
+            CTRL_GPA + GDT_POOL_OFF,
+            CTRL_GPA + TSS_POOL_OFF + TSS_POOL_FRAMES * PAGE_SIZE,
+        )
 }
 
 /// Virtual base of the vDSO ELF image (user-readable/executable) — the value the
@@ -268,6 +273,37 @@ pub fn write_gdt_slot(phys: &PhysMem, slot: usize, gdt: &[u64; GDT_ENTRIES]) {
     );
 }
 
+/// Number of private task-state segments, each with its own `RSP0`: a vcpu
+/// on private GDT `slot` runs with TSS `slot % TSS_SLOTS` (see
+/// [`tss_slot_va`]), so two threads of one process running at once on two
+/// host threads take an exception or an `int $0x80` onto different parts of
+/// their shared kernel-stack page instead of overwriting one another's frame
+/// before the host reads it (all the threads of an i386 process have TLS
+/// entries, so run on private GDTs; restored from a snapshot, they all
+/// re-issue their blocked `int $0x80` at once). The shared TSS's frame is
+/// the top 64 bytes of the page, TSS `k`'s the 64 under `k`'s, so they don't
+/// overlap: an exception frame is at most 48 bytes, from a 16-aligned `RSP0`.
+#[cfg_attr(not(all(nixvm_linux, target_arch = "x86_64")), allow(dead_code))] // KVM-only
+pub const TSS_SLOTS: usize = 63;
+/// Bytes between two private TSSs (a TSS is 104).
+const TSS_STRIDE: u64 = 128;
+const TSS_POOL_FRAMES: u64 = (TSS_SLOTS as u64 * TSS_STRIDE).div_ceil(PAGE_SIZE);
+/// Virtual base of the private TSSs (past the private GDTs').
+const TSS_POOL_OFF: u64 = GDT_POOL_OFF + GDT_POOL_FRAMES * PAGE_SIZE;
+/// What a private TSS's frame may take of the kernel stack.
+const TSS_FRAME_BYTES: u64 = 64;
+const _: () = assert!(
+    (TSS_SLOTS as u64 + 1) * TSS_FRAME_BYTES <= PAGE_SIZE,
+    "the TSSs' kernel-stack frames overlap"
+);
+
+/// Linear address of the TSS a vcpu on private GDT `slot` runs with.
+#[must_use]
+#[cfg_attr(not(all(nixvm_linux, target_arch = "x86_64")), allow(dead_code))] // KVM-only
+pub const fn tss_slot_va(slot: usize) -> u64 {
+    CTRL_GPA + TSS_POOL_OFF + (slot % TSS_SLOTS) as u64 * TSS_STRIDE
+}
+
 /// Physical base of the control block's frames in the pool — the first
 /// allocatable frame after the pinned null frame. Held out of circulation by
 /// [`reserve_and_build`].
@@ -278,15 +314,17 @@ pub const CTRL_PHYS_BASE: u64 = PAGE_SIZE;
 /// the private GDTs (see [`gdt_slot_va`]). The
 /// kernel stack is **not** here — it is per address space (see
 /// [`KSTACK_PAGE_VA`] / [`map_kstack`]).
-pub const CTRL_FRAMES: u64 = 11 + GDT_POOL_FRAMES;
+pub const CTRL_FRAMES: u64 = 11 + GDT_POOL_FRAMES + TSS_POOL_FRAMES;
 /// Physical-run index of the vDSO code frame, the vvar frame, the arm64 vector
 /// frame and the first of its three upper-half tables (levels 1, 2, 3).
 const VDSO_FIDX: usize = 5;
 const VVAR_FIDX: usize = 6;
 const VECTORS_FIDX: usize = 7;
 const ARM_KTABLE_FIDX: usize = 8;
-/// Physical-run index of the first private-GDT frame.
+/// Physical-run index of the first private-GDT frame, and of the first
+/// private-TSS frame.
 const GDT_POOL_FIDX: usize = 11;
+const TSS_POOL_FIDX: usize = GDT_POOL_FIDX + GDT_POOL_FRAMES as usize;
 /// Bytes the control block reserves in the pool.
 pub const CTRL_SIZE: u64 = CTRL_FRAMES * PAGE_SIZE;
 
@@ -345,6 +383,13 @@ pub fn reserve_and_build(fa: &mut FrameAllocator, phys: &PhysMem) {
     // The 64-bit TSS: only RSP0 (offset 4) matters.
     phys.write(tss_pa + 4, &KSTACK_TOP.to_le_bytes());
     phys.write(tss_pa + 102, &0x68u16.to_le_bytes()); // iomap base past the TSS
+    // The private TSSs (see [`TSS_SLOTS`]).
+    for k in 0..TSS_SLOTS as u64 {
+        let at = frame_pa(TSS_POOL_FIDX) + k * TSS_STRIDE;
+        let rsp0 = KSTACK_TOP - (k + 1) * TSS_FRAME_BYTES;
+        phys.write(at + 4, &rsp0.to_le_bytes());
+        phys.write(at + 102, &0x68u16.to_le_bytes());
+    }
 
     // IDT entry 14 (#PF) → the fault trampoline (64-bit interrupt gate, CPL0),
     // and each of the other exceptions to a `hlt` of its own. `int3`/`into`
@@ -465,6 +510,11 @@ pub fn map_into(space: &mut AddrSpace, fa: &mut FrameAllocator, phys: &PhysMem) 
     for i in 0..GDT_POOL_FRAMES {
         let va = CTRL_GPA + GDT_POOL_OFF + i * PAGE_SIZE;
         let pa = frame_pa(GDT_POOL_FIDX + i as usize);
+        let _ = space.map(va, pa, Prot::rw(), true, fa, phys);
+    }
+    for i in 0..TSS_POOL_FRAMES {
+        let va = CTRL_GPA + TSS_POOL_OFF + i * PAGE_SIZE;
+        let pa = frame_pa(TSS_POOL_FIDX + i as usize);
         let _ = space.map(va, pa, Prot::rw(), true, fa, phys);
     }
 }

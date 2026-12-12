@@ -836,6 +836,7 @@ impl KvmVcpu {
             self.tls_tag = 0;
             if self.sregs.gdt.base != GDT_BASE {
                 self.sregs.gdt.base = GDT_BASE;
+                self.sregs.tr.base = super::vm::TSS_BASE;
                 self.sregs_dirty = true;
             }
         } else {
@@ -884,7 +885,10 @@ impl KvmVcpu {
             Ok::<usize, VcpuError>(s.slot)
         })?;
         if self.sregs.gdt.base != gdt_slot_va(slot) {
+            // And its own TSS, so its kernel-stack frames don't collide with
+            // another host thread's (see `ctrl::TSS_SLOTS`).
             self.sregs.gdt.base = gdt_slot_va(slot);
+            self.sregs.tr.base = crate::vcpu::ctrl::tss_slot_va(slot);
             self.sregs_dirty = true;
         }
         Ok(())
@@ -2023,8 +2027,21 @@ impl Vcpu for KvmVcpu {
     /// injecting, it's [`Busy`](crate::vcpu::Quiesced::Busy).
     fn quiesce(&mut self) -> crate::vcpu::Quiesced {
         use crate::vcpu::Quiesced;
-        if self.syscall32 || self.fast32 {
-            return Quiesced::Unsupported("32-bit (compatibility-mode) code");
+        if self.syscall32 {
+            // `int $0x80` (or a fast entry made one) is back in user mode
+            // just past the `int $0x80` — a fast one at the vDSO's landing
+            // pad, just past its — with no result: back onto it, to issue
+            // it again (`eax` is still the number; the kernel put a fast
+            // entry's sixth argument in `ebp`).
+            if !self.in_syscall || self.sregs.cs.selector & 3 != 3 {
+                return Quiesced::Busy;
+            }
+            self.regs.rip = self.regs.rip.wrapping_sub(2);
+            self.regs_dirty = true;
+            self.in_syscall = false;
+            self.syscall32 = false;
+            self.fast32 = false;
+            return Quiesced::Ready;
         }
         let at_sysret = self.regs.rip == LSTAR_VA + 1;
         let cpl0 = self.sregs.cs.selector & 3 != 3;
@@ -2052,13 +2069,15 @@ impl Vcpu for KvmVcpu {
             // Answered: do the pending `sysretq`.
             self.settle_syscall_return();
         }
-        if self.sregs.cs.selector != SEL_UCODE {
-            return Quiesced::Unsupported("32-bit (compatibility-mode) code");
-        }
         if !self.async_signal_boundary() {
             return Quiesced::Busy;
         }
         Quiesced::Ready
+    }
+
+    fn load_ldt(&mut self, mem: &GuestMemory) {
+        self.sync_ldt(mem);
+        self.sregs_dirty = true;
     }
 
     /// [`preempt::Kick`]: a signal at the thread in `KVM_RUN` with this

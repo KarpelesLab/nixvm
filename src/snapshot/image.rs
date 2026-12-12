@@ -353,6 +353,17 @@ record! {
         /// hold pointers into it). Empty (an older snapshot): the image the
         /// manifest's `vdso_digest` names, which must then be the restorer's.
         30 => vdso: Bytes,
+        /// An i386 program's (x86-64 compatibility mode): its stack top and
+        /// `TASK_SIZE` are under 4 GiB.
+        31 => ia32: bool,
+        /// Where its 32-bit vDSO is (an ordinary page of its, saved with its
+        /// memory; a restore repatches its fast entry for the restoring
+        /// CPU), with the `[vvar]` page under it, which a restore maps to its
+        /// own; 0: none.
+        32 => vdso32: u64,
+        /// Its local descriptor table (`modify_ldt`), in the CPU's 8-byte
+        /// descriptor format; empty: none.
+        33 => ldt: Vec<u64>,
     }
 }
 

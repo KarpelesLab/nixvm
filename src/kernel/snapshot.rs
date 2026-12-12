@@ -440,15 +440,11 @@ fn load_cpu(
             }
             v.set_pc(c.rip);
             v.set_rflags(c.rflags & USER_RFLAGS);
-            v.set_tls(fs_base);
-            if c.gs_base != 0 && !v.set_gs_base(c.gs_base) {
-                return Err(SnapshotError::Incompatible(
-                    "the backend has no GS base".into(),
-                ));
-            }
             if !c.xsave.0.is_empty() {
                 v.set_simd_state(&c.xsave.0);
             }
+            // The TLS descriptors (and the LDT, loaded by the caller) before
+            // the selectors that name them.
             for (i, &d) in c.tls_desc.iter().enumerate() {
                 if d != 0 && !v.set_tls_desc(i, d) {
                     return Err(SnapshotError::Incompatible(
@@ -456,24 +452,38 @@ fn load_cpu(
                     ));
                 }
             }
+            // The code and stack segments: 64-bit, or an i386 task's
+            // compatibility-mode ones (or an LDT's).
             let (cs, ss) = (c.segs[1] as u16, c.segs[2] as u16);
-            if (cs, ss) != (0x33, 0x2b) {
+            let long_mode = (cs, ss) == (0x33, 0x2b);
+            if !long_mode && !v.set_user_segments(cs, ss) {
                 return Err(SnapshotError::Incompatible(format!(
-                    "32-bit code segments ({cs:#x}, {ss:#x})"
+                    "the code and stack segments ({cs:#x}, {ss:#x}) on this backend"
                 )));
             }
-            for seg in [0, 3, 5] {
+            // 64-bit code's `%fs`/`%gs` bases are its own (`arch_prctl`),
+            // set first (they null the selector); a selector load then sets
+            // its register's base from the descriptor, which is all a 32-bit
+            // task has.
+            if long_mode {
+                if c.segs[4] != 0 {
+                    return Err(SnapshotError::Incompatible(format!(
+                        "a %fs selector ({:#x}) in 64-bit code",
+                        c.segs[4]
+                    )));
+                }
+                v.set_tls(fs_base);
+                if c.gs_base != 0 && !v.set_gs_base(c.gs_base) {
+                    return Err(SnapshotError::Incompatible(
+                        "the backend has no GS base".into(),
+                    ));
+                }
+            }
+            for seg in [0, 3, 4, 5] {
                 let sel = c.segs[seg] as u16;
                 if sel != 0 && !v.load_data_segment(seg, sel) {
                     return Err(corrupt(format!("data segment {sel:#x}")));
                 }
-            }
-            // `%fs` last: a selector load would reset its base.
-            let fs = c.segs[4] as u16;
-            if fs != 0 {
-                return Err(SnapshotError::Incompatible(format!(
-                    "a %fs selector ({fs:#x})"
-                )));
             }
             Ok(())
         }
@@ -716,6 +726,21 @@ impl Kernel {
             // installs it again (and saves the real one).
             if let Some(prev) = p.info.sigsuspend_prev.take() {
                 p.info.blocked = prev;
+            }
+            // A fast i386 system call a backend left with its sixth argument
+            // on the user stack: into `ebp`, where the vDSO's `int $0x80` it
+            // is rewound onto takes it (Linux's `do_fast_syscall_32`).
+            if vcpu.syscall_ia32() && vcpu.syscall_fast32() {
+                let sp = vcpu.sp() & 0xffff_ffff;
+                let arg6 = sh.spaces[p.info.mm].lock().unwrap().read_u32(sp);
+                match arg6 {
+                    Ok(v) => vcpu.set_reg(5, u64::from(v)),
+                    Err(_) => {
+                        return Err(SnapshotError::Busy(
+                            "a fast i386 system call's stack is unreadable".into(),
+                        ));
+                    }
+                }
             }
             match vcpu.quiesce() {
                 Quiesced::Ready => {}
@@ -1128,6 +1153,9 @@ impl Kernel {
                 } else {
                     Vec::new()
                 }),
+                ia32: mem.ia32(),
+                vdso32: mem.vdso32().unwrap_or(0),
+                ldt: mem.ldt().to_vec(),
             });
             space_arcs[idx as usize] = Some((Arc::clone(&sh.spaces[slot]), runs));
         }
@@ -1617,6 +1645,16 @@ impl Kernel {
                 mem.carry_vdso(&s.vdso.0)
                     .map_err(|e| corrupt(format!("its vDSO: {e:?}")))?;
             }
+            // An i386 program's: its 32-bit vDSO is among its pages; its
+            // LDT is its own.
+            mem.set_ia32(s.ia32);
+            mem.set_vdso32(s.vdso32);
+            if !s.ldt.is_empty() {
+                if s.ldt.len() > 8192 {
+                    return Err(corrupt("an LDT of more than 8192 entries"));
+                }
+                mem.set_ldt(Arc::from(s.ldt.as_slice()));
+            }
             spaces.push(mem);
         }
         while c.kind == kind::PAGES {
@@ -1640,6 +1678,14 @@ impl Kernel {
         }
         if c.kind != kind::END {
             return Err(corrupt("state out of order"));
+        }
+        // The `[vvar]` page under a 32-bit vDSO is this machine's clock page
+        // (what the snapshot holds there was the old one's).
+        for (mem, s) in spaces.iter_mut().zip(&machine.spaces) {
+            if let Some(s) = s.as_ref().filter(|s| s.vdso32 != 0) {
+                mem.map_vvar(s.vdso32 - crate::vcpu::vdso32::VVAR_BELOW)
+                    .map_err(|e| corrupt(format!("the [vvar] page: {e:?}")))?;
+            }
         }
 
         // The guest's monotonic clock carries on from the snapshot's reading,
@@ -1894,6 +1940,9 @@ impl Kernel {
             );
         }
         let mut calibrated = false;
+        // Each i386 space's vDSO32 fast entry, made this CPU's: whether it
+        // changed (`None`: not looked at yet).
+        let mut repatched: BTreeMap<usize, bool> = BTreeMap::new();
         for t in &m.tasks {
             let get = |v: &[u32], n: usize| v.get(n).copied().unwrap_or(0);
             let mm = t.mm as usize;
@@ -2025,7 +2074,27 @@ impl Kernel {
                 .new_vcpu(pc, sp)
                 .map_err(|e| SnapshotError::Incompatible(format!("a vcpu: {e}")))?;
             if !zombie {
+                let changed = {
+                    let mut mem = sh.spaces[mm].lock().unwrap();
+                    vcpu.load_ldt(&mem);
+                    if mem.ia32() {
+                        *repatched
+                            .entry(mm)
+                            .or_insert_with(|| repatch_vdso32(&mut mem, vcpu.as_ref()))
+                    } else {
+                        false
+                    }
+                };
                 load_cpu(self.arch, vcpu.as_mut(), &t.cpu, t.fs_base, backend.name())?;
+                // Stopped between the fast entry's two instructions: back
+                // over the first (its `mov` into `%ebp`, now this CPU's), as
+                // the second has changed.
+                let vdso32 = sh.spaces[mm].lock().unwrap().vdso32();
+                if let Some(base) = vdso32.filter(|_| changed)
+                    && t.cpu.rip == base + crate::vcpu::vdso32::FAST_ENTRY + 2
+                {
+                    vcpu.set_pc(base + crate::vcpu::vdso32::FAST_ENTRY);
+                }
                 if !calibrated {
                     // The vDSO's clock, for this backend.
                     sh.spaces[mm]
@@ -2058,6 +2127,28 @@ impl Kernel {
             Self::restore_space_state(sh, mi);
         }
         Ok(())
+    }
+}
+
+/// Make an i386 space's vDSO32 enter the kernel as `vcpu`'s CPU does (a
+/// snapshot from a CPU of the other vendor has the other instruction: an
+/// Intel CPU has no `syscall` in compatibility mode, an AMD one no
+/// `sysenter`), as `execve` would have made it. Whether its fast entry
+/// changed.
+fn repatch_vdso32(mem: &mut GuestMemory, vcpu: &dyn Vcpu) -> bool {
+    let entry = vcpu.fast_syscall32();
+    mem.set_fast32(entry);
+    let Some(base) = mem.vdso32() else {
+        return false;
+    };
+    let at = base + crate::vcpu::vdso32::FAST_ENTRY;
+    let mut b = [0u8; 4];
+    if mem.read(at, &mut b).is_err() {
+        return false;
+    }
+    match crate::vcpu::vdso32::repatch_fast_entry(&mut b, entry) {
+        Some(true) => mem.write_init(at, &b).is_ok(),
+        _ => false,
     }
 }
 

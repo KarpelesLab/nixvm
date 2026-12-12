@@ -150,6 +150,7 @@ structures:
   ID), `FS.base` (the kernel's record), `GS.base`, segment selectors, the
   standard-format `XSAVE` area cut to the components the guest has (x87, SSE,
   AVX; `XSTATE_BV & 7`, never compacted), the three GDT TLS descriptors.
+  i386 tasks (compatibility mode) are the same image (§ 3.5).
 * **aarch64**: `x0..x30`, `SP_EL0`, `pc`, `PSTATE`'s user bits (NZCV,
   DIT), the `fpsimd_context` payload (FPSR, FPCR, V0–V31), `TPIDR_EL0` (read
   with `Vcpu::tpidr`: the guest writes it itself). `TPIDRRO_EL0` is 0 for a
@@ -235,6 +236,52 @@ offset (§ 3.4) in its `base_mono_ns`.
   every backend, serial and SMP), `a_snapshot_from_a_host_up_for_longer_restores`
   (the snapshot's clock a month ahead of this host's, via
   `Kernel::advance_monotonic_for_test`), `clocks_carry_on_in_another_process`.
+
+### 3.5 i386 tasks (x86-64 compatibility mode)
+
+A 32-bit x86 process is an x86-64 task in compatibility mode, so its state
+is the x86-64 `CpuImage` (the 32-bit registers are the low halves; `cs` is
+`__USER32_CS`, `0x23`, or an LDT code segment) plus its address space's:
+
+* **Segments**: the three GDT TLS descriptors (`set_thread_area`, per
+  thread) and the LDT (`modify_ldt`, `SpaceImage::ldt`, per process) are
+  restored before the selectors (`Vcpu::load_ldt` hands the LDT to a fresh
+  vcpu), then `cs`/`ss` (`set_user_segments`) and `es`, `ds`, `fs`, `gs`
+  are loaded, each taking its base from its descriptor.
+* **vDSO32**: an ordinary page of the process (carried with its memory, so a
+  restored process keeps its image); `SpaceImage::vdso32` says where, and its
+  `[vvar]` page under it is mapped to the restoring machine's clock page. Its
+  `__kernel_vsyscall` fast entry is made the restoring CPU's
+  (`vdso32::repatch_fast_entry`): an AMD CPU has `syscall` in compatibility
+  mode and no `sysenter`, an Intel one the other way round, and the
+  interpreters and rsemu are Intel-like. A thread stopped between the entry's
+  two instructions is put back on the first.
+* **System calls** quiesce like 64-bit ones: a blocked `int $0x80` is rewound
+  onto it; a fast entry (which every backend turns into the vDSO's `int
+  $0x80`, returning to its landing pad) is rewound onto the vDSO's `int
+  $0x80`, with the sixth argument read from the user stack into `ebp` (KVM:
+  the kernel does it in `quiesce_tasks`) — Linux's `do_fast_syscall_32`
+  restart.
+* x87/SSE/AVX state is the same `XSAVE` image; 32-bit signal frames are in
+  the guest's memory and the kernel keeps nothing of them beside it.
+
+Backends: KVM, nixvm's x86 interpreter and rsemu all run i386 tasks and
+restore each other's (`an_i386_program_restores_on_each_x86_backend`,
+`an_i386_program_quiesced_over_and_over_changes_nothing`: threads with GDT
+TLS, an LDT segment in `%fs`, x87/SSE across `int $0x80`, a handler asleep
+on its signal frame through the fast entry, a futex wait; serial and SMP).
+Tested on an AMD host (KVM's fast entry `syscall`); an Intel host's
+`sysenter` goes the same way.
+
+*KVM SMP*: two threads of one process taking an exception or an `int $0x80`
+at once on two host threads pushed their frames onto the same spot of their
+shared kernel-stack page, one overwriting the other's before the host read
+it (a restored i386 program, its threads all re-issuing their `int $0x80`,
+crashed nearly every time). A vcpu on a private GDT (every thread with TLS
+descriptors: all of an i386 process's) now runs with a TSS of its host
+thread's (`ctrl::TSS_SLOTS`), whose `RSP0` is its own part of the page.
+64-bit threads without TLS descriptors still share the one TSS (their page
+faults can still collide; per-vcpu kernel stacks are the general fix).
 
 ## 4. The format
 
@@ -422,7 +469,7 @@ area in § 9.
 | device memory mappings (GPU, NVIDIA) | — | refused (area: devices) |
 | guest RAM needed | `Manifest::resident_bytes` (the pages written, each once): a restore into less is refused up front, naming the size | done |
 | AArch32 tasks' `[vectors]` (kuser helpers) and `[sigpage]` | pages of the space as they were; `SpaceImage.arm32` / `sigpage` | done |
-| LDT, i386 tasks, vDSO32 | | refused (area: x86-compat) |
+| LDT, i386 tasks, vDSO32 | `SpaceImage::{ia32, vdso32, ldt}`, the task's `CpuImage` (§ 3.5) | done |
 | address-space size/layout (NVIDIA's larger one) | layout recorded | refused unless default |
 
 ### Descriptors and files (area: files)
@@ -573,7 +620,7 @@ past a screen).
 | **namespaces** | pid/user/mount/uts/ipc/net/time/cgroup namespaces, mount tables, cgroups | `src/kernel/{ns,pidns,userns,cgroup}.rs`, `src/fs/{mount,cgroupfs}.rs` |
 | **clocks** | monotonic offset everywhere, vDSO image carried in the snapshot (done) | `src/kernel/time.rs`, `src/clock.rs`, `src/vcpu/{vdso,ctrl}.rs` |
 | **arm** | aarch64 `CpuImage` (HVF, interpreter, rsemu), AArch32 tasks, aarch64 CPU models — done (round 2) | `src/vcpu/{hvf,interp,rsemu}/`, `src/vcpu/features.rs`, `src/kernel/snapshot/arm.rs`, `tests/snapshot_arm/` |
-| **x86-compat** | i386 tasks, LDT, vDSO32 | `src/vcpu/{kvm,interp_x86}`, `src/vcpu/vdso32*` |
+| **x86-compat** | i386 tasks, LDT, vDSO32 (done) | `src/vcpu/{kvm,interp_x86}`, `src/vcpu/vdso32*` |
 | **debug** | ptrace, debug registers | `src/kernel/{ptrace,hwbp}.rs` |
 | **security** | seccomp | `src/kernel/seccomp.rs` |
 | **api** | control socket, `snapshot take`, `restore -` from stdin, Sandbox-level restore, snapshot-on-signal-death/limit, live CPU/memory changes, pre-copy migration | `src/bin/nixvm.rs`, `src/sandbox.rs`, `src/kernel/snapshot.rs` (request side) |
