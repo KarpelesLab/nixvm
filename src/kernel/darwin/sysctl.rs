@@ -15,16 +15,87 @@ use crate::vcpu::{GuestMemory, Vcpu};
 /// The first MIB component of a name with no fixed MIB.
 const AUTO: i32 = 0x7000;
 
-/// The Darwin release nixvm reports (macOS Ventura's kernel).
-const OSRELEASE: &str = "22.6.0";
-/// Its build.
-const OSVERSION: &str = "22G120";
-/// The macOS version.
-const PRODUCT_VERSION: &str = "13.6";
+/// The release a Darwin task is told: the guest root's own macOS version
+/// (`/System/Library/CoreServices/SystemVersion.plist`), its Darwin release
+/// worked out from it; macOS Ventura's for a root without one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::kernel) struct Versions {
+    /// `kern.osrelease`: the Darwin release (`22.6.0`).
+    release: String,
+    /// `kern.osversion`: the build (`22G120`).
+    build: String,
+    /// `kern.osproductversion`: the macOS version (`13.6`).
+    product: String,
+}
 
-/// `kern.version`, and what `host_kernel_version` answers.
-pub(super) fn kernel_version() -> String {
-    format!("Darwin Kernel Version {OSRELEASE}: nixvm; root:xnu/RELEASE_ARM64")
+impl Versions {
+    /// Ventura's: what a root without a `SystemVersion.plist` is told.
+    fn ventura() -> Self {
+        Self {
+            release: "22.6.0".into(),
+            build: "22G120".into(),
+            product: "13.6".into(),
+        }
+    }
+
+    /// The versions a `SystemVersion.plist` (XML) names.
+    fn from_plist(xml: &str) -> Option<Self> {
+        let value = |key: &str| -> Option<String> {
+            let at = xml.find(&format!("<key>{key}</key>"))?;
+            let rest = &xml[at..];
+            let open = rest.find("<string>")? + "<string>".len();
+            let close = rest[open..].find("</string>")?;
+            Some(rest[open..open + close].trim().to_string())
+        };
+        let product = value("ProductVersion")?;
+        let build = value("ProductBuildVersion").unwrap_or_default();
+        Some(Self {
+            release: darwin_release(&product)?,
+            build,
+            product,
+        })
+    }
+
+    /// `kern.version`, and what `host_kernel_version` answers.
+    pub(super) fn kernel_version(&self) -> String {
+        format!(
+            "Darwin Kernel Version {}: nixvm; root:xnu/RELEASE_ARM64",
+            self.release
+        )
+    }
+}
+
+/// The Darwin release of macOS `product` (`major.minor[.patch]`): macOS
+/// 11–15 are Darwin 20–24, macOS 26 is Darwin 25, and from macOS 27 the two
+/// agree (a Mac running macOS 27.2.1 reports Darwin 27.2.0).
+fn darwin_release(product: &str) -> Option<String> {
+    let mut parts = product.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next().and_then(|m| m.parse().ok()).unwrap_or(0);
+    let darwin = match major {
+        10 => 4 + minor, // 10.x: Darwin x + 4
+        11..=15 => major + 9,
+        26 => 25,
+        _ => major,
+    };
+    let minor = if major == 10 { 0 } else { minor };
+    Some(format!("{darwin}.{minor}.0"))
+}
+
+impl Kernel {
+    /// The release Darwin tasks are told (read from the guest root once).
+    pub(super) fn darwin_versions(&self, cx: &ServiceCtx) -> &Versions {
+        self.darwin_version.get_or_init(|| {
+            let path = Self::under_root(
+                &cx.cur.root,
+                "/System/Library/CoreServices/SystemVersion.plist",
+            );
+            let mut vfs = self.vfs_for(cx);
+            self.read_file(&mut vfs, &path)
+                .and_then(|b| Versions::from_plist(&String::from_utf8_lossy(&b)))
+                .unwrap_or_else(Versions::ventura)
+        })
+    }
 }
 
 /// The CPU count and memory size a Darwin task is told (what the commpage
@@ -225,9 +296,9 @@ impl Kernel {
         let memsize = mem.read_u64(COMMPAGE_ARM64 + 0x38).unwrap_or(0) as i64;
         match name {
             "kern.ostype" => string("Darwin"),
-            "kern.osrelease" => string(OSRELEASE),
+            "kern.osrelease" => string(&self.darwin_versions(cx).release),
             "kern.osrevision" => int(199_506),
-            "kern.version" => string(&kernel_version()),
+            "kern.version" => string(&self.darwin_versions(cx).kernel_version()),
             "kern.maxvnodes" => int(263_168),
             "kern.maxproc" => int(4000),
             "kern.maxfiles" | "kern.maxfilesperproc" => int(cx
@@ -264,8 +335,8 @@ impl Kernel {
                 tv
             }
             "kern.usrstack64" => quad((mem.base() + mem.size()) as i64),
-            "kern.osversion" => string(OSVERSION),
-            "kern.osproductversion" => string(PRODUCT_VERSION),
+            "kern.osversion" => string(&self.darwin_versions(cx).build),
+            "kern.osproductversion" => string(&self.darwin_versions(cx).product),
             "kern.nisdomainname" | "kern.bootargs" => string(""),
             "kern.osvariant_status" => quad(0),
             "hw.machine" => string("arm64"),
@@ -385,6 +456,23 @@ fn answer(mem: &mut GuestMemory, oldp: u64, oldlenp: u64, value: &[u8]) -> Call 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions_come_from_system_version_plist() {
+        let xml = "<dict>\n\t<key>ProductBuildVersion</key>\n\t<string>26B131</string>\n\t\
+                   <key>ProductName</key>\n\t<string>macOS</string>\n\t\
+                   <key>ProductVersion</key>\n\t<string>27.2.1</string>\n</dict>";
+        let v = Versions::from_plist(xml).unwrap();
+        assert_eq!(v.release, "27.2.0");
+        assert_eq!(v.build, "26B131");
+        assert_eq!(v.product, "27.2.1");
+        assert_eq!(darwin_release("13.6").as_deref(), Some("22.6.0"));
+        assert_eq!(darwin_release("15.1").as_deref(), Some("24.1.0"));
+        assert_eq!(darwin_release("26.0").as_deref(), Some("25.0.0"));
+        assert_eq!(darwin_release("10.15.7").as_deref(), Some("19.0.0"));
+        assert!(Versions::from_plist("<dict></dict>").is_none());
+        assert!(Versions::ventura().kernel_version().contains("22.6.0"));
+    }
 
     #[test]
     fn names_and_mibs_agree() {

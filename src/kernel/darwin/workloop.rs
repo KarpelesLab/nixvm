@@ -128,6 +128,11 @@ impl Workloop {
         Some(out)
     }
 
+    /// When its next timer is due.
+    pub(super) fn next_timer(&self) -> Option<u128> {
+        self.kq.next_timer()
+    }
+
     /// The `pthread_priority_t` its thread runs at.
     pub(super) fn priority(&self) -> i32 {
         self.request

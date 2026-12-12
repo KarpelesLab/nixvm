@@ -106,6 +106,81 @@ pub(super) struct Port {
     pub(super) dead: std::sync::atomic::AtomicBool,
     /// Where threads receiving from it park.
     pub(super) chan: crate::kernel::futex::FutexKey,
+    /// Where threads receiving from the port sets it's in park.
+    pub(super) sets: Mutex<Vec<crate::kernel::futex::FutexKey>>,
+    /// A Mach timer port's (`mk_timer_create`) deadline when armed, in
+    /// `mach_absolute_time` units; `None` for any other port.
+    pub(super) timer: Option<Mutex<Option<u64>>>,
+}
+
+/// A port set: ports received from together (`MACH_PORT_RIGHT_PORT_SET`).
+#[derive(Debug)]
+pub(super) struct PortSet {
+    /// Its members, with their names in the task's space.
+    pub(super) members: Mutex<Vec<(u32, Arc<Port>)>>,
+    /// Where threads receiving from it park.
+    pub(super) chan: crate::kernel::futex::FutexKey,
+}
+
+impl PortSet {
+    /// The first member with a message queued: its name and port.
+    pub(super) fn ready(&self) -> Option<(u32, Arc<Port>)> {
+        self.members
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, p)| !p.queue.lock().unwrap().is_empty())
+            .map(|(n, p)| (*n, Arc::clone(p)))
+    }
+}
+
+/// What a receive (or an `EVFILT_MACHPORT` knote) takes messages from: a
+/// port, or a port set.
+#[derive(Debug, Clone)]
+pub(super) enum Source {
+    Port(Arc<Port>),
+    Set(Arc<PortSet>),
+}
+
+impl Source {
+    /// Where its receivers park.
+    pub(super) fn chan(&self) -> crate::kernel::futex::FutexKey {
+        match self {
+            Self::Port(p) => p.chan,
+            Self::Set(s) => s.chan,
+        }
+    }
+
+    /// When the next timer port in it fires (`mach_absolute_time` units).
+    pub(super) fn next_timer(&self) -> Option<u64> {
+        match self {
+            Self::Port(p) => p.timer_deadline(),
+            Self::Set(s) => s
+                .members
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(_, p)| p.timer_deadline())
+                .min(),
+        }
+    }
+
+    /// The port with a message now (a timer that is due has its message
+    /// now), and its name (`name`: the source's own, for a port).
+    pub(super) fn ready(&self, name: u32) -> Option<(u32, Arc<Port>)> {
+        match self {
+            Self::Port(p) => p.poll_timer(),
+            Self::Set(s) => {
+                for (_, p) in s.members.lock().unwrap().iter() {
+                    p.poll_timer();
+                }
+            }
+        }
+        match self {
+            Self::Port(p) => (!p.queue.lock().unwrap().is_empty()).then(|| (name, Arc::clone(p))),
+            Self::Set(s) => s.ready(),
+        }
+    }
 }
 
 impl Port {
@@ -116,7 +191,53 @@ impl Port {
             context: Mutex::new(0),
             dead: std::sync::atomic::AtomicBool::new(false),
             chan: super::wait::channel(),
+            sets: Mutex::new(Vec::new()),
+            timer: None,
         })
+    }
+
+    /// A new Mach timer port (`mk_timer_create`), disarmed.
+    pub(super) fn new_timer() -> Arc<Self> {
+        Arc::new(Self {
+            kobj: None,
+            queue: Mutex::new(VecDeque::new()),
+            context: Mutex::new(0),
+            dead: std::sync::atomic::AtomicBool::new(false),
+            chan: super::wait::channel(),
+            sets: Mutex::new(Vec::new()),
+            timer: Some(Mutex::new(None)),
+        })
+    }
+
+    /// A timer port past its deadline gets its expiry message
+    /// (`mk_timer_expire_msg_t`: a header and 24 zero bytes; one queued at
+    /// most, as XNU's preallocated one) and is disarmed.
+    pub(super) fn poll_timer(&self) {
+        let Some(t) = &self.timer else {
+            return;
+        };
+        let mut armed = t.lock().unwrap();
+        let now = crate::clock::now_monotonic().as_nanos() as u64;
+        if armed.is_some_and(|at| now >= at) {
+            *armed = None;
+            let mut q = self.queue.lock().unwrap();
+            if q.is_empty() {
+                q.push_back(Kmsg {
+                    complex: false,
+                    dest_kind: disp::PORT_SEND,
+                    id: 0,
+                    reply: None,
+                    descs: Vec::new(),
+                    data: vec![0; 24],
+                    sender: [0; 5],
+                });
+            }
+        }
+    }
+
+    /// When an armed timer port fires (`mach_absolute_time` units).
+    pub(super) fn timer_deadline(&self) -> Option<u64> {
+        *self.timer.as_ref()?.lock().unwrap()
     }
 }
 
@@ -235,6 +356,8 @@ pub(super) struct Space {
     /// right gets a name of its own each time).
     by_port: HashMap<usize, u32>,
     next: u32,
+    /// Its port sets, by name.
+    sets: HashMap<u32, Arc<PortSet>>,
 }
 
 /// `kern_return_t`s the port calls give.
@@ -333,11 +456,85 @@ impl Space {
         let mut e = Entry::empty(None);
         if set {
             e.set = true;
+            self.sets.insert(
+                name,
+                Arc::new(PortSet {
+                    members: Mutex::new(Vec::new()),
+                    chan: super::wait::channel(),
+                }),
+            );
         } else {
             e.dead = 1;
         }
         self.names.insert(name, e);
         name
+    }
+
+    /// A receive right to `port` under a fresh name.
+    pub(super) fn insert_receive(&mut self, port: Arc<Port>) -> u32 {
+        let name = self.fresh();
+        self.by_port.insert(key(&port), name);
+        let mut e = Entry::empty(Some(port));
+        e.receive = true;
+        self.names.insert(name, e);
+        name
+    }
+
+    /// What receiving on `name` takes messages from: its port (a receive
+    /// right) or its port set.
+    pub(super) fn source(&self, name: u32) -> Option<Source> {
+        if let Some(s) = self.sets.get(&name) {
+            return Some(Source::Set(Arc::clone(s)));
+        }
+        self.receive_port(name).map(Source::Port)
+    }
+
+    /// Take member `member` (a receive right) out of whatever set it's in,
+    /// and put it in set `set` (0: none) — `mach_port_move_member`; with
+    /// `only_into`, `mach_port_insert_member` (it may be in others too).
+    pub(super) fn move_member(&mut self, member: u32, set: u32, only_into: bool) -> u64 {
+        let Some(port) = self.receive_port(member) else {
+            return kr::INVALID_RIGHT;
+        };
+        let into = if set == 0 {
+            None
+        } else {
+            match self.sets.get(&set) {
+                Some(s) => Some(Arc::clone(s)),
+                None => return kr::INVALID_NAME,
+            }
+        };
+        if !only_into {
+            for s in self.sets.values() {
+                s.members.lock().unwrap().retain(|(n, _)| *n != member);
+                port.sets.lock().unwrap().retain(|c| *c != s.chan);
+            }
+        }
+        if let Some(s) = into {
+            let mut m = s.members.lock().unwrap();
+            if !m.iter().any(|(n, _)| *n == member) {
+                m.push((member, Arc::clone(&port)));
+                port.sets.lock().unwrap().push(s.chan);
+            }
+        }
+        kr::SUCCESS
+    }
+
+    /// `mach_port_extract_member(member, set)`.
+    pub(super) fn extract_member(&mut self, member: u32, set: u32) -> u64 {
+        let Some(s) = self.sets.get(&set) else {
+            return kr::INVALID_NAME;
+        };
+        let mut m = s.members.lock().unwrap();
+        let before = m.len();
+        m.retain(|(n, _)| *n != member);
+        if m.len() == before {
+            return 0x0f; // KERN_NOT_IN_SET
+        }
+        if let Some(p) = self.receive_port(member) {
+            p.sets.lock().unwrap().retain(|c| *c != s.chan);
+        }
+        kr::SUCCESS
     }
 
     /// Take `right` into the space: its name here.

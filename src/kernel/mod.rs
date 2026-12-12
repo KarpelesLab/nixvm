@@ -2224,6 +2224,10 @@ pub struct Kernel {
     /// lock.
     #[cfg(feature = "darwin")]
     darwin_region: Mutex<Option<Arc<darwin::SharedRegion>>>,
+    /// The release Darwin tasks are told: the guest root's macOS version,
+    /// read once (see `darwin`).
+    #[cfg(feature = "darwin")]
+    darwin_version: std::sync::OnceLock<darwin::Versions>,
     /// Which files some open file description is of (see
     /// [`orphan::OpenPin`]), by identity. A leaf lock.
     open_pins: Mutex<BTreeMap<(String, u64), std::sync::Weak<orphan::OpenPin>>>,
@@ -2929,6 +2933,8 @@ impl Kernel {
             orphan_seq: AtomicU64::new(0),
             #[cfg(feature = "darwin")]
             darwin_region: Mutex::new(None),
+            #[cfg(feature = "darwin")]
+            darwin_version: std::sync::OnceLock::new(),
             open_pins: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(fcntl::FileLocks::default()),
             snap,

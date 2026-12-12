@@ -144,7 +144,7 @@ impl Kernel {
     ) -> Option<(Right, Kmsg)> {
         let kobj = port.kobj.clone()?;
         let reply = match &kobj {
-            Kobj::Host => self.darwin_mig_host(&req, mem),
+            Kobj::Host => self.darwin_mig_host(cx, &req, mem),
             Kobj::Task(_) => self.darwin_mig_task(cx, &req, vcpu, mem),
             Kobj::Thread(tid) => self.darwin_mig_thread(cx, *tid, &req),
             Kobj::Clock => match req.id {
@@ -175,7 +175,7 @@ impl Kernel {
     }
 
     /// `mach_host` routines.
-    fn darwin_mig_host(&self, req: &Kmsg, mem: &GuestMemory) -> Reply {
+    fn darwin_mig_host(&self, cx: &ServiceCtx, req: &Kmsg, mem: &GuestMemory) -> Reply {
         let id = req.id;
         match id {
             200 => match host_info(mem, arg(req, 0)) {
@@ -184,7 +184,7 @@ impl Kernel {
             },
             201 => {
                 // host_kernel_version: a kernel_version_t (offset, count, chars).
-                let v = format!("{}\0", super::sysctl::kernel_version());
+                let v = format!("{}\0", self.darwin_versions(cx).kernel_version());
                 let mut b = v.into_bytes();
                 let n = b.len() as u32;
                 b.resize(b.len().div_ceil(4) * 4, 0);
@@ -403,11 +403,14 @@ impl Kernel {
                 let k = sp.mod_refs(name, u64::from(arg(req, 1)), arg(req, 2) as i32);
                 Reply::err(id, k as i32)
             }
-            // set_attributes, set_mscount, set_seqno, insert/extract/move
-            // member, guard/unguard, assert_attributes: taken.
-            3210 | 3212 | 3216 | 3218 | 3226 | 3227 | 3233 | 3234 | 3237 | 3238 | 3242 => {
-                Reply::ok(id)
-            }
+            // move_member(member, after), insert_member(member, set),
+            // extract_member(member, set).
+            3212 => Reply::err(id, sp.move_member(name, arg(req, 1), false) as i32),
+            3226 => Reply::err(id, sp.move_member(name, arg(req, 1), true) as i32),
+            3227 => Reply::err(id, sp.extract_member(name, arg(req, 1)) as i32),
+            // set_attributes, set_mscount, set_seqno, guard/unguard,
+            // assert_attributes: taken.
+            3210 | 3216 | 3218 | 3233 | 3234 | 3237 | 3238 | 3242 => Reply::ok(id),
             // mach_port_request_notification: no previous.
             3213 => Reply::ports(id, vec![None]),
             _ => Reply::err(id, MIG_BAD_ID),

@@ -39,6 +39,7 @@ mod workloop;
 mod workq;
 
 pub(super) use region::SharedRegion;
+pub(super) use sysctl::Versions;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;

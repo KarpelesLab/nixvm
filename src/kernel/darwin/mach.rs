@@ -131,13 +131,18 @@ impl Kernel {
             trap::MACH_PORT_INSERT_RIGHT => self.darwin_port_op(cx, |sp| {
                 sp.insert_right(a[1] as u32, a[2] as u32, a[3] as u32)
             }),
-            trap::MACH_PORT_INSERT_MEMBER
-            | trap::MACH_PORT_EXTRACT_MEMBER
-            | trap::MACH_PORT_MOVE_MEMBER
-            | trap::MACH_PORT_GUARD
-            | trap::MACH_PORT_UNGUARD => {
-                // Port sets aren't kept yet (a receive from a set names no
-                // port), nor guards: the name must be there.
+            // (task, member, set)
+            trap::MACH_PORT_INSERT_MEMBER => {
+                self.darwin_port_op(cx, |sp| sp.move_member(a[1] as u32, a[2] as u32, true))
+            }
+            trap::MACH_PORT_MOVE_MEMBER => {
+                self.darwin_port_op(cx, |sp| sp.move_member(a[1] as u32, a[2] as u32, false))
+            }
+            trap::MACH_PORT_EXTRACT_MEMBER => {
+                self.darwin_port_op(cx, |sp| sp.extract_member(a[1] as u32, a[2] as u32))
+            }
+            trap::MACH_PORT_GUARD | trap::MACH_PORT_UNGUARD => {
+                // Guards aren't kept: the name must be there.
                 self.darwin_port_op(cx, |sp| {
                     if sp.get(a[1] as u32).is_some() {
                         ipc::kr::SUCCESS
@@ -205,6 +210,21 @@ impl Kernel {
             trap::SWTCH_PRI | trap::SWTCH | trap::THREAD_SWITCH => {
                 Call::linux(Sysno::SchedYield, [0; 6], Post::Mach)
             }
+            trap::MK_TIMER_CREATE => {
+                let Some(space) = self.darwin_space(cx) else {
+                    return kr(0);
+                };
+                let name = space.lock().unwrap().insert_receive(ipc::Port::new_timer());
+                kr(u64::from(name))
+            }
+            trap::MK_TIMER_DESTROY => self.darwin_port_op(cx, |sp| sp.destruct(a[0] as u32, 0)),
+            // (name, expire_time) and (name, flags, expire_time, leeway).
+            trap::MK_TIMER_ARM | trap::MK_TIMER_ARM_LEEWAY => {
+                let at = if nr == trap::MK_TIMER_ARM { a[1] } else { a[2] };
+                self.darwin_mk_timer(cx, a[0] as u32, Some(at), 0, mem)
+            }
+            // (name, uint64_t *result_time)
+            trap::MK_TIMER_CANCEL => self.darwin_mk_timer(cx, a[0] as u32, None, a[1], mem),
             trap::HOST_CREATE_MACH_VOUCHER => {
                 // (host, recipes, size, voucher *): a voucher port (one that
                 // carries nothing, nixvm keeping no voucher attributes).
@@ -296,6 +316,40 @@ impl Kernel {
             None => kern::FAILURE,
         };
         Call::done(k as i64, Post::Mach)
+    }
+
+    /// Arm (`at`, in `mach_absolute_time` units) or cancel the timer port
+    /// `name` names; a cancel stores the deadline it had at `result` (if
+    /// not 0). Whoever waits on it looks again.
+    fn darwin_mk_timer(
+        &self,
+        cx: &ServiceCtx,
+        name: u32,
+        at: Option<u64>,
+        result: u64,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let Some(port) = self
+            .darwin_space(cx)
+            .and_then(|s| s.lock().unwrap().receive_port(name))
+        else {
+            return Call::done(kern::INVALID_NAME as i64, Post::Mach);
+        };
+        let Some(timer) = &port.timer else {
+            return Call::done(kern::INVALID_ARGUMENT as i64, Post::Mach);
+        };
+        let before = std::mem::replace(&mut *timer.lock().unwrap(), at);
+        if at.is_none() && result != 0 {
+            let _ = mem.write_u64(result, before.unwrap_or(0));
+        }
+        // Receivers, kqueues and idle workqueue threads work out their
+        // deadlines again.
+        self.darwin_wake_port(&port);
+        if let Some(d) = cx.cur.darwin.as_ref() {
+            let chan = d.state.lock().unwrap().workq.channel();
+            self.darwin_wake(chan, i64::from(i32::MAX));
+        }
+        Call::done(kern::SUCCESS as i64, Post::Mach)
     }
 
     /// The semaphore `name` names in the caller's space.

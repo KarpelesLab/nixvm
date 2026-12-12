@@ -237,7 +237,7 @@ struct Knote {
     period: Option<u128>,
     /// `EVFILT_MACHPORT`: the port whose receive right the ident names
     /// (`None`: a name nixvm can't watch, a port set; it never fires).
-    port: Option<std::sync::Arc<super::ipc::Port>>,
+    port: Option<super::ipc::Source>,
 }
 
 /// `MACH_RCV_MSG`, in an `EVFILT_MACHPORT` knote's flags: receive the
@@ -308,7 +308,7 @@ impl Kq {
         &mut self,
         c: &Kev,
         now: u128,
-        port: Option<std::sync::Arc<super::ipc::Port>>,
+        port: Option<super::ipc::Source>,
     ) -> Result<(), u64> {
         if !matches!(
             c.filter,
@@ -398,12 +398,20 @@ impl Kq {
         Ok(())
     }
 
-    /// When the next enabled timer is due.
+    /// When the next enabled timer (or Mach timer port a knote watches) is
+    /// due.
     pub(super) fn next_timer(&self) -> Option<u128> {
+        let now = poll::now_ns();
+        let mono = crate::clock::now_monotonic().as_nanos() as u64;
         self.notes
             .iter()
             .filter(|k| k.enabled)
-            .filter_map(|k| k.due)
+            .filter_map(|k| {
+                k.due.or_else(|| {
+                    let at = k.port.as_ref()?.next_timer()?;
+                    Some(now + u128::from(at.saturating_sub(mono)))
+                })
+            })
             .min()
     }
 
@@ -428,7 +436,7 @@ impl Kq {
             filt::MACHPORT => k
                 .port
                 .as_ref()
-                .is_some_and(|p| !p.queue.lock().unwrap().is_empty()),
+                .is_some_and(|p| p.ready(k.ident as u32).is_some()),
             filt::READ => {
                 ready.get(&(k.ident as i32)).copied().unwrap_or(0)
                     & (POLLIN | POLLHUP | POLLERR | POLLNVAL)
@@ -491,12 +499,21 @@ impl Kq {
                     }
                 }
                 filt::MACHPORT => {
-                    let size = k
+                    // The port with the message (a set's member) names it.
+                    let (name, size) = k
                         .port
                         .as_ref()
-                        .and_then(|p| p.queue.lock().unwrap().front().map(super::ipc::Kmsg::size))
-                        .unwrap_or(0);
-                    e.data = k.ident as i64;
+                        .and_then(|p| p.ready(k.ident as u32))
+                        .map_or((k.ident as u32, 0), |(n, p)| {
+                            let size = p
+                                .queue
+                                .lock()
+                                .unwrap()
+                                .front()
+                                .map_or(0, super::ipc::Kmsg::size);
+                            (n, size)
+                        });
+                    e.data = i64::from(name);
                     e.ext = [0, 0, 0, 0];
                     if k.fflags & MACH_RCV_MSG != 0 {
                         e.fflags = MACH_RCV_TOO_LARGE;
@@ -770,18 +787,14 @@ impl Kernel {
         &self,
         cx: &ServiceCtx,
         list: &[Kev],
-    ) -> Vec<Option<std::sync::Arc<super::ipc::Port>>> {
+    ) -> Vec<Option<super::ipc::Source>> {
         let space = self.darwin_space(cx);
         list.iter()
             .map(|c| {
                 if c.filter != filt::MACHPORT || c.flags & ev::ADD == 0 {
                     return None;
                 }
-                let port = space.as_ref()?.lock().unwrap().receive_port(c.ident as u32);
-                if port.is_none() {
-                    self.note_unsupported("Darwin EVFILT_MACHPORT on a port set", 0);
-                }
-                port
+                space.as_ref()?.lock().unwrap().source(c.ident as u32)
             })
             .collect()
     }
@@ -906,7 +919,13 @@ impl Kernel {
     /// again: its next timer, or soon if it watches descriptors.
     pub(super) fn darwin_kevent_deadline(st: &ProcState) -> Option<u128> {
         let soon = (!st.wkq.fds().is_empty()).then(|| poll::now_ns() + 10_000_000);
-        match (st.wkq.next_timer(), soon) {
+        let timers = st
+            .wls
+            .values()
+            .filter_map(|wl| wl.next_timer())
+            .chain(st.wkq.next_timer())
+            .min();
+        match (timers, soon) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }

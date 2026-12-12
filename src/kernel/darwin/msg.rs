@@ -93,11 +93,11 @@ impl Kernel {
             return Call::done(mr::SEND_INVALID_DEST as i64, Post::Mach);
         };
         // A receive that waited runs again: its send went the first time.
-        let rcv_port = space.lock().unwrap().receive_port(call.rcv_name);
+        let source = space.lock().unwrap().source(call.rcv_name);
         let waited = call.options & RCV_MSG != 0
-            && rcv_port
+            && source
                 .as_ref()
-                .is_some_and(|p| cx.cur.futex_wait == Some(p.chan));
+                .is_some_and(|s| cx.cur.futex_wait == Some(s.chan()));
         if call.options & SEND_MSG != 0 && !waited {
             let r = self.darwin_msg_send(cx, &call, &space, vcpu, mem);
             if r != mr::SUCCESS {
@@ -230,7 +230,7 @@ impl Kernel {
             // on the reply right.
             if let Some((reply_to, answer)) = self.darwin_mig(cx, &dest.port, kmsg, vcpu, mem) {
                 deliver(&reply_to, answer);
-                self.darwin_wake(reply_to.port.chan, i64::from(i32::MAX));
+                self.darwin_wake_port(&reply_to.port);
             }
             return mr::SUCCESS;
         }
@@ -238,7 +238,7 @@ impl Kernel {
             return mr::SEND_INVALID_DEST;
         }
         dest.port.queue.lock().unwrap().push_back(kmsg);
-        self.darwin_wake(dest.port.chan, i64::from(i32::MAX));
+        self.darwin_wake_port(&dest.port);
         mr::SUCCESS
     }
 
@@ -345,23 +345,45 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> u64 {
-        let Some(port) = space.lock().unwrap().receive_port(call.rcv_name) else {
+        let Some(source) = space.lock().unwrap().source(call.rcv_name) else {
             return mr::RCV_INVALID_NAME;
         };
-        let Some(kmsg) = port.queue.lock().unwrap().pop_front() else {
+        // The port (a set's member) with a message, and its name.
+        let ready = source.ready(call.rcv_name);
+        let taken = ready
+            .as_ref()
+            .and_then(|(_, p)| p.queue.lock().unwrap().pop_front());
+        let Some(kmsg) = taken else {
             // Wait for one: until the timeout (milliseconds, from the first
             // run) with MACH_RCV_TIMEOUT, else for as long as it takes.
             let timeout = (call.options & RCV_TIMEOUT != 0).then(|| call.timeout * 1_000_000);
             if timeout == Some(0) {
                 return mr::RCV_TIMED_OUT;
             }
-            let deadline = Self::darwin_deadline(cx, timeout);
-            if Self::darwin_expired(deadline) {
+            let now = crate::kernel::poll::now_ns();
+            let rerun = cx.cur.futex_wait == Some(source.chan());
+            let until = cx.cur.darwin.as_mut().and_then(|d| {
+                if !rerun {
+                    d.wait_until = timeout.map(|ns| now + u128::from(ns));
+                }
+                d.wait_until
+            });
+            if until.is_some_and(|u| now >= u) {
                 return mr::RCV_TIMED_OUT;
             }
-            Self::darwin_park(cx, port.chan);
+            // Up at the timeout, or when a timer port in it is due.
+            let timer = source.next_timer().map(|at| {
+                let mono = crate::clock::now_monotonic().as_nanos() as u64;
+                now + u128::from(at.saturating_sub(mono))
+            });
+            cx.cur.wake_deadline = match (until, timer) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            Self::darwin_park(cx, source.chan());
             return WAITING;
         };
+        let (local_name, port) = ready.expect("a message came from it");
         let trailer = trailer_size(call.options);
         let mut sp = space.lock().unwrap();
         let mut body = Vec::new();
@@ -442,7 +464,7 @@ impl Kernel {
         let size = (HEADER + body.len()) as u32;
         let mut out = Vec::with_capacity(size as usize + trailer);
         let bits = reply_bits | kmsg.dest_kind << 8 | if kmsg.complex { MSGH_COMPLEX } else { 0 };
-        for w in [bits, size, reply_name, call.rcv_name, 0, kmsg.id as u32] {
+        for w in [bits, size, reply_name, local_name, 0, kmsg.id as u32] {
             out.extend_from_slice(&w.to_le_bytes());
         }
         out.extend_from_slice(&body);
@@ -477,6 +499,17 @@ impl Kernel {
         }
         mem.write(at, data).ok()?;
         Some(at)
+    }
+}
+
+impl Kernel {
+    /// Wake the threads receiving from `port`, or from a set it's in.
+    pub(super) fn darwin_wake_port(&self, port: &Port) {
+        self.darwin_wake(port.chan, i64::from(i32::MAX));
+        let sets = port.sets.lock().unwrap().clone();
+        for chan in sets {
+            self.darwin_wake(chan, i64::from(i32::MAX));
+        }
     }
 }
 
