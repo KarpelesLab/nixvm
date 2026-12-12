@@ -54,7 +54,7 @@ fstool = ["dep:fstool"]
 # decompress the Alpine minirootfs itself instead of relying on the browser's
 # `DecompressionStream` — so it works in any wasm-capable browser and keeps the
 # decompression path in Rust. Pure computation; builds for wasm32.
-targz = ["dep:compcol"]
+targz = ["compcol/std", "compcol/gzip"]
 # Docker/OCI images (src/oci): read an image from a registry or a `docker save`
 # / OCI layout archive, flatten its layers and run it — docker without dockerd.
 # Pulling over the network natively also needs `fetch`; in the browser the
@@ -140,12 +140,19 @@ rsurl = { version = "0.1.22", optional = true, default-features = false, feature
 # — the OS natively, `crypto.getRandomValues` in the browser through its
 # `purecrypto.random_get` import. `oci-net` adds its TLS client and CA roots.
 purecrypto = { version = "0.10.6", default-features = false, features = ["rng"] }
-# Compression collection (gzip decoder), gated behind `targz`. `std` + `gzip`
-# only — a pure-Rust inflate that builds for wasm32. Same crate `fstool` uses.
-compcol = { version = "0.7.9", optional = true, default-features = false, features = [
-    "std",
-    "gzip",
+# Compression collection: always its LZ4 block codec and CRC-32, which the
+# snapshot container (src/snapshot) compresses and checks its chunks with;
+# `targz` adds its gzip decoder (a pure-Rust inflate). Builds for wasm32. Same
+# crate `fstool` uses.
+compcol = { version = "0.7.9", default-features = false, features = [
+    "alloc",
+    "lz4",
+    "checksum",
 ] }
+# CBOR (RFC 8949) for snapshot records (src/snapshot): no_std + alloc, no
+# dependencies of its own, builds for wasm32. Records are maps with integer
+# keys that a reader skips when it doesn't know them (`Decoder::skip`).
+minicbor = { version = "2", default-features = false, features = ["alloc"] }
 # rsemu (the pure-Rust emulator) as a CPU, gated behind `rsemu`: only its
 # AArch64 core, its A-profile (32-bit ARM) core with VFP and its x86 core,
 # driven through their level-3 `ExitingCore` seam (0.0.33 gave the A-profile

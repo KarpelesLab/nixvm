@@ -1,0 +1,272 @@
+//! Snapshots: a running (or stopped) machine's whole state, written to a byte
+//! stream and restored later — in another process, on another backend or
+//! another host (see `docs/snapshot.md` for the design).
+//!
+//! * [`container`] — the file format's framing: a magic header, checked and
+//!   optionally LZ4-compressed chunks, an end marker.
+//! * [`rec`] — the CBOR record encoding every chunk's payload uses, with the
+//!   rules that keep old snapshots readable by newer nixvms and the reverse.
+//! * [`image`] — the state model itself: tasks, address spaces, descriptors,
+//!   filesystems, in architecture- and backend-neutral terms.
+//!
+//! Taking and restoring a snapshot is the kernel's job
+//! ([`crate::kernel::Kernel::snapshot`], [`crate::kernel::Kernel::restore`]);
+//! this module only knows the format, so it builds everywhere, the browser
+//! included.
+
+pub mod container;
+pub mod image;
+pub mod rec;
+
+pub use container::{Compression, kind};
+
+use std::io::{self, Read};
+
+/// Why a snapshot couldn't be taken, read or restored.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SnapshotError {
+    /// Reading or writing the stream failed.
+    Io(io::Error),
+    /// The machine holds state snapshots don't cover yet: what it is. Nothing
+    /// was written that could restore wrongly.
+    Unsupported(String),
+    /// The snapshot is damaged, or isn't one.
+    Corrupt(String),
+    /// The snapshot can't be restored here (a newer format, a CPU lacking a
+    /// feature the guest saw, …): why.
+    Incompatible(String),
+    /// The machine couldn't be brought to a stop in time.
+    Busy(String),
+}
+
+impl std::fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "snapshot I/O: {e}"),
+            Self::Unsupported(m) => write!(f, "can't snapshot this machine: {m}"),
+            Self::Corrupt(m) => write!(f, "bad snapshot: {m}"),
+            Self::Incompatible(m) => write!(f, "can't restore this snapshot here: {m}"),
+            Self::Busy(m) => write!(f, "can't stop the machine for a snapshot: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {}
+
+impl From<io::Error> for SnapshotError {
+    fn from(e: io::Error) -> Self {
+        if e.kind() == io::ErrorKind::InvalidData {
+            Self::Corrupt(e.to_string())
+        } else {
+            Self::Io(e)
+        }
+    }
+}
+
+impl From<rec::DecodeError> for SnapshotError {
+    fn from(e: rec::DecodeError) -> Self {
+        Self::Corrupt(format!("malformed record: {e}"))
+    }
+}
+
+/// Decode a top-level record and check its `compat` against the highest this
+/// nixvm knows.
+pub(crate) fn decode_compat<T: rec::Field>(
+    bytes: &[u8],
+    what: &str,
+    known: u32,
+    compat: impl Fn(&T) -> u32,
+) -> Result<T, SnapshotError> {
+    let v: T = rec::from_slice(bytes)?;
+    let c = compat(&v);
+    if c > known {
+        return Err(SnapshotError::Incompatible(format!(
+            "its {what} needs a newer nixvm (compat {c}, this one reads {known})"
+        )));
+    }
+    Ok(v)
+}
+
+/// What [`info`] finds in a snapshot without restoring it.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct Info {
+    /// The manifest.
+    pub manifest: image::Manifest,
+    /// The container's framing version.
+    pub container_version: u32,
+    /// How many chunks, and their decoded bytes, by kind.
+    pub chunks: std::collections::BTreeMap<u32, (u64, u64)>,
+}
+
+/// Read a snapshot's manifest and walk the rest of it, checking every chunk
+/// (so a damaged snapshot is caught here, not at restore).
+pub fn info(r: impl Read) -> Result<Info, SnapshotError> {
+    let mut reader = container::Reader::new(r)?;
+    let mut out = Info {
+        container_version: reader.version(),
+        ..Info::default()
+    };
+    let mut seen_manifest = false;
+    while let Some(c) = reader.next_chunk()? {
+        let e = out.chunks.entry(c.kind).or_default();
+        e.0 += 1;
+        e.1 += c.data.len() as u64;
+        if c.kind == kind::MANIFEST && !seen_manifest {
+            out.manifest = decode_compat(&c.data, "manifest", image::MANIFEST_COMPAT, |m| {
+                let m: &image::Manifest = m;
+                m.compat
+            })?;
+            seen_manifest = true;
+        }
+    }
+    if !seen_manifest {
+        return Err(SnapshotError::Corrupt("no manifest".into()));
+    }
+    Ok(out)
+}
+
+/// A file's bytes from a snapshot's in-memory filesystems: the file at
+/// `path` (a guest path, as mounted), if the snapshot holds its contents.
+/// What `nixvm snapshot extract` reads a failed build's files with.
+pub fn extract_file(r: impl Read, path: &str) -> Result<Option<Vec<u8>>, SnapshotError> {
+    let mut reader = container::Reader::new(r)?;
+    let mut mounts: Vec<image::MountImage> = Vec::new();
+    // The filesystem and its path in it, and then the file's inode and size.
+    let mut want: Option<(u32, String)> = None;
+    let mut file: Option<(u32, u64, u64)> = None;
+    let mut data = Vec::new();
+    while let Some(c) = reader.next_chunk()? {
+        match c.kind {
+            kind::MACHINE => {
+                let m: image::MachineImage = rec::from_slice(&c.data)?;
+                mounts = m.mounts;
+                // The longest mount point the path is under.
+                want = mounts
+                    .iter()
+                    .filter_map(|m| {
+                        let rest = under_mount(&m.point, path)?;
+                        Some((m.point.len(), m.fs, rest))
+                    })
+                    .max_by_key(|(l, _, _)| *l)
+                    .map(|(_, fs, rest)| (fs, rest));
+            }
+            kind::FS_TREE => {
+                let t: image::FsTree = rec::from_slice(&c.data)?;
+                if let Some((fs, rel)) = &want
+                    && t.index == *fs
+                    && let Some(n) = t.nodes.iter().find(|n| &n.path == rel)
+                {
+                    if n.kind != "file" {
+                        return Ok(None);
+                    }
+                    file = Some((*fs, n.ino, n.size));
+                    data = vec![0; usize::try_from(n.size).unwrap_or(0)];
+                }
+            }
+            kind::FILE_DATA => {
+                let d: image::FileData = rec::from_slice(&c.data)?;
+                if let Some((fs, ino, size)) = file
+                    && d.fs == fs
+                    && d.ino == ino
+                {
+                    let off = usize::try_from(d.offset.min(size)).unwrap_or(0);
+                    let n = d.data.0.len().min(data.len() - off);
+                    data[off..off + n].copy_from_slice(&d.data.0[..n]);
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = mounts;
+    Ok(file.map(|_| data))
+}
+
+/// `path` relative to mount point `point`, if it's under it.
+fn under_mount(point: &str, path: &str) -> Option<String> {
+    if point == "/" {
+        return Some(path.trim_start_matches('/').to_string());
+    }
+    let rest = path.strip_prefix(point)?;
+    if rest.is_empty() {
+        return Some(String::new());
+    }
+    rest.strip_prefix('/').map(str::to_string)
+}
+
+/// Writes a snapshot's chunks as records ([`container::Writer`] plus the
+/// encoding), counting them for the end chunk.
+#[derive(Debug)]
+pub struct SnapshotWriter<W: io::Write> {
+    w: container::Writer<W>,
+}
+
+impl<W: io::Write> SnapshotWriter<W> {
+    /// Start a snapshot on `w`.
+    pub fn new(w: W, compression: Compression) -> io::Result<Self> {
+        Ok(Self {
+            w: container::Writer::new(w, compression)?,
+        })
+    }
+
+    /// Write `rec` as a chunk of `kind`, `critical` if a reader that doesn't
+    /// know `kind` must refuse.
+    pub fn record<T: rec::Field>(&mut self, kind: u32, critical: bool, rec: &T) -> io::Result<()> {
+        self.w.chunk(kind, critical, &rec::to_vec(rec))
+    }
+
+    /// End the snapshot.
+    pub fn finish(self) -> io::Result<W> {
+        let end = image::End {
+            chunks: self.w.chunks(),
+        };
+        self.w.finish(&rec::to_vec(&end))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn info_reads_the_manifest_and_skips_what_it_doesnt_know() {
+        let mut w = SnapshotWriter::new(Vec::new(), Compression::Lz4).unwrap();
+        let m = image::Manifest {
+            compat: image::MANIFEST_COMPAT,
+            writer: "test".into(),
+            arch: "x86_64".into(),
+            ..Default::default()
+        };
+        w.record(kind::MANIFEST, true, &m).unwrap();
+        // A chunk kind from the future, not critical: skipped.
+        w.record(9999, false, &m).unwrap();
+        let bytes = w.finish().unwrap();
+        let i = info(&bytes[..]).unwrap();
+        assert_eq!(i.manifest.writer, "test");
+        assert_eq!(i.chunks[&9999].0, 1);
+    }
+
+    #[test]
+    fn a_manifest_from_an_incompatible_future_is_refused() {
+        let mut w = SnapshotWriter::new(Vec::new(), Compression::None).unwrap();
+        let m = image::Manifest {
+            compat: image::MANIFEST_COMPAT + 1,
+            ..Default::default()
+        };
+        w.record(kind::MANIFEST, true, &m).unwrap();
+        let bytes = w.finish().unwrap();
+        assert!(matches!(
+            info(&bytes[..]),
+            Err(SnapshotError::Incompatible(_))
+        ));
+    }
+
+    #[test]
+    fn under_mount_finds_the_relative_path() {
+        assert_eq!(under_mount("/", "/a/b").as_deref(), Some("a/b"));
+        assert_eq!(under_mount("/tmp", "/tmp/x").as_deref(), Some("x"));
+        assert_eq!(under_mount("/tmp", "/tmpx"), None);
+        assert_eq!(under_mount("/tmp", "/tmp").as_deref(), Some(""));
+    }
+}

@@ -1,0 +1,366 @@
+//! The snapshot container: a magic header, then a stream of checked,
+//! optionally compressed chunks, ending with an end chunk.
+//!
+//! ```text
+//! file   = MAGIC (16 bytes) version (u32 LE) flags (u32 LE) chunk* end-chunk
+//!          (flags: framing features a reader must know; none yet, so 0)
+//! chunk  = header (24 bytes) payload (stored_len bytes)
+//! header = kind      u32 LE   what the payload is (see `kind`)
+//!          flags     u16 LE   bit 0: critical
+//!          codec     u8       0 stored, 1 LZ4 block
+//!          reserved  u8       0
+//!          raw_len   u32 LE   payload length once decoded
+//!          stored_len u32 LE  payload length in the file
+//!          crc       u32 LE   CRC-32 of the decoded payload
+//!          hdr_crc   u32 LE   CRC-32 of the 20 header bytes before it
+//! ```
+//!
+//! Every chunk stands alone: a reader holds one at a time, so neither side
+//! ever needs the whole snapshot in memory, and a snapshot can be written to
+//! (and read from) any byte stream — a pipe, a socket, another host.
+//!
+//! Compatibility rules (docs/snapshot.md):
+//!
+//! * A reader skips a chunk whose kind it doesn't know, unless the chunk is
+//!   marked *critical*: then the snapshot holds state it can't restore, and
+//!   it refuses rather than restore something else.
+//! * The container `version` changes only if this framing does; a reader
+//!   refuses a version newer than its own.
+//! * The last chunk is [`kind::END`]: a stream that stops before it was
+//!   truncated.
+
+use std::io::{self, Read, Write};
+
+/// What a snapshot starts with: `\x89` (not ASCII, not UTF-8), the name, and
+/// a newline, so a text-mode transfer that mangles bytes is caught at once.
+pub const MAGIC: &[u8; 16] = b"\x89NIXVM-SNAPSHOT\n";
+
+/// The container framing's version (not the state's: each record carries its
+/// own). Readers refuse a newer one.
+pub const CONTAINER_VERSION: u32 = 1;
+
+/// The largest decoded chunk a reader accepts: a bound on what a corrupt or
+/// hostile header can make it allocate. Writers keep chunks far smaller.
+pub const MAX_CHUNK: u32 = 64 << 20;
+
+/// Chunk flag: a reader that doesn't know the chunk's kind must refuse the
+/// snapshot instead of skipping it.
+pub const CRITICAL: u16 = 1;
+
+/// Chunk kinds. Numbers are never reused; new kinds get new numbers.
+pub mod kind {
+    /// The manifest ([`crate::snapshot::image::Manifest`]): what the snapshot
+    /// is of, readable without restoring it. Always the first chunk.
+    pub const MANIFEST: u32 = 1;
+    /// The machine's kernel state ([`crate::snapshot::image::MachineImage`]).
+    pub const MACHINE: u32 = 2;
+    /// A run of an address space's pages ([`crate::snapshot::image::PageRun`]).
+    pub const PAGES: u32 = 3;
+    /// One filesystem's tree ([`crate::snapshot::image::FsTree`]).
+    pub const FS_TREE: u32 = 4;
+    /// Part of a file's contents ([`crate::snapshot::image::FileData`]).
+    pub const FILE_DATA: u32 = 5;
+    /// The end of the snapshot ([`crate::snapshot::image::End`]).
+    pub const END: u32 = 0x7fff_ffff;
+}
+
+/// How a chunk's payload is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Codec {
+    /// As is.
+    Stored,
+    /// One LZ4 block (compcol's, the reference format).
+    Lz4,
+}
+
+impl Codec {
+    fn id(self) -> u8 {
+        match self {
+            Self::Stored => 0,
+            Self::Lz4 => 1,
+        }
+    }
+}
+
+/// Whether a [`Writer`] compresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Compression {
+    /// Store every chunk as is.
+    None,
+    /// LZ4 where it makes the chunk smaller: fast enough that a snapshot of a
+    /// running machine is not slowed down by it, and good on page data.
+    #[default]
+    Lz4,
+}
+
+fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut c = compcol::checksum::Crc32::new();
+    for p in parts {
+        c.update(p);
+    }
+    c.finalize()
+}
+
+fn bad(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// Writes a snapshot container to a byte stream.
+#[derive(Debug)]
+pub struct Writer<W: Write> {
+    w: W,
+    compression: Compression,
+    chunks: u64,
+    scratch: Vec<u8>,
+}
+
+impl<W: Write> Writer<W> {
+    /// Start a container on `w`: writes the magic and version.
+    pub fn new(mut w: W, compression: Compression) -> io::Result<Self> {
+        w.write_all(MAGIC)?;
+        w.write_all(&CONTAINER_VERSION.to_le_bytes())?;
+        w.write_all(&0u32.to_le_bytes())?;
+        Ok(Self {
+            w,
+            compression,
+            chunks: 0,
+            scratch: Vec::new(),
+        })
+    }
+
+    /// Write one chunk of `kind` holding `payload` (at most [`MAX_CHUNK`]
+    /// bytes), `critical` if a reader that doesn't know the kind must refuse.
+    pub fn chunk(&mut self, kind: u32, critical: bool, payload: &[u8]) -> io::Result<()> {
+        let raw_len = u32::try_from(payload.len())
+            .ok()
+            .filter(|&n| n <= MAX_CHUNK)
+            .ok_or_else(|| bad("snapshot chunk too large"))?;
+        let mut codec = Codec::Stored;
+        if self.compression == Compression::Lz4 && payload.len() >= 64 {
+            compcol::lz4::block::encode_block(payload, &mut self.scratch);
+            if self.scratch.len() < payload.len() {
+                codec = Codec::Lz4;
+            }
+        }
+        let stored: &[u8] = match codec {
+            Codec::Lz4 => &self.scratch,
+            Codec::Stored => payload,
+        };
+        let mut hdr = [0u8; 24];
+        hdr[0..4].copy_from_slice(&kind.to_le_bytes());
+        let flags = if critical { CRITICAL } else { 0 };
+        hdr[4..6].copy_from_slice(&flags.to_le_bytes());
+        hdr[6] = codec.id();
+        hdr[8..12].copy_from_slice(&raw_len.to_le_bytes());
+        hdr[12..16].copy_from_slice(&(stored.len() as u32).to_le_bytes());
+        hdr[16..20].copy_from_slice(&crc32(&[payload]).to_le_bytes());
+        let hdr_crc = crc32(&[&hdr[..20]]);
+        hdr[20..24].copy_from_slice(&hdr_crc.to_le_bytes());
+        self.w.write_all(&hdr)?;
+        self.w.write_all(stored)?;
+        self.chunks += 1;
+        Ok(())
+    }
+
+    /// How many chunks have been written.
+    #[must_use]
+    pub fn chunks(&self) -> u64 {
+        self.chunks
+    }
+
+    /// End the container with [`kind::END`] (whose payload is `end`) and hand
+    /// the stream back, flushed.
+    pub fn finish(mut self, end: &[u8]) -> io::Result<W> {
+        self.chunk(kind::END, true, end)?;
+        self.w.flush()?;
+        Ok(self.w)
+    }
+}
+
+/// One decoded chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chunk {
+    pub kind: u32,
+    pub critical: bool,
+    pub data: Vec<u8>,
+}
+
+/// Reads a snapshot container from a byte stream, a chunk at a time.
+#[derive(Debug)]
+pub struct Reader<R: Read> {
+    r: R,
+    version: u32,
+    ended: bool,
+}
+
+impl<R: Read> Reader<R> {
+    /// Open a container: checks the magic and that the framing's version is
+    /// one this reader knows.
+    pub fn new(mut r: R) -> io::Result<Self> {
+        let mut head = [0u8; 24];
+        r.read_exact(&mut head)
+            .map_err(|_| bad("not a nixvm snapshot (too short)"))?;
+        if &head[..16] != MAGIC {
+            return Err(bad("not a nixvm snapshot (bad magic)"));
+        }
+        let version = u32::from_le_bytes(head[16..20].try_into().unwrap());
+        if version == 0 || version > CONTAINER_VERSION {
+            return Err(bad(format!(
+                "snapshot container version {version} is newer than this nixvm reads ({CONTAINER_VERSION})"
+            )));
+        }
+        // Bits a reader must understand to read the rest; none are defined.
+        let flags = u32::from_le_bytes(head[20..24].try_into().unwrap());
+        if flags != 0 {
+            return Err(bad(format!(
+                "snapshot uses container features this nixvm doesn't know ({flags:#x})"
+            )));
+        }
+        Ok(Self {
+            r,
+            version,
+            ended: false,
+        })
+    }
+
+    /// The container's framing version.
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// The next chunk, decoded and checked; `None` after the end chunk (which
+    /// is returned first, like any other). A stream that stops before the end
+    /// chunk is an error: the snapshot was truncated.
+    pub fn next_chunk(&mut self) -> io::Result<Option<Chunk>> {
+        if self.ended {
+            return Ok(None);
+        }
+        let mut hdr = [0u8; 24];
+        if let Err(e) = self.r.read_exact(&mut hdr) {
+            return Err(if e.kind() == io::ErrorKind::UnexpectedEof {
+                bad("snapshot truncated (no end chunk)")
+            } else {
+                e
+            });
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(hdr[o..o + 4].try_into().unwrap());
+        if crc32(&[&hdr[..20]]) != u32_at(20) {
+            return Err(bad("snapshot corrupt (chunk header checksum)"));
+        }
+        let kind = u32_at(0);
+        let flags = u16::from_le_bytes([hdr[4], hdr[5]]);
+        let codec = hdr[6];
+        let (raw_len, stored_len, crc) = (u32_at(8), u32_at(12), u32_at(16));
+        if raw_len > MAX_CHUNK || stored_len > MAX_CHUNK {
+            return Err(bad("snapshot corrupt (chunk too large)"));
+        }
+        let mut stored = vec![0u8; stored_len as usize];
+        self.r
+            .read_exact(&mut stored)
+            .map_err(|_| bad("snapshot truncated (in a chunk)"))?;
+        let data = match codec {
+            0 => stored,
+            1 => {
+                let mut out = Vec::with_capacity(raw_len as usize);
+                compcol::lz4::block::decode_block(&stored, &mut out, raw_len as usize)
+                    .map_err(|e| bad(format!("snapshot corrupt (LZ4: {e:?})")))?;
+                out
+            }
+            other => {
+                return Err(bad(format!(
+                    "snapshot chunk compressed with codec {other}, which this nixvm doesn't know"
+                )));
+            }
+        };
+        if data.len() != raw_len as usize || crc32(&[&data]) != crc {
+            return Err(bad("snapshot corrupt (chunk checksum)"));
+        }
+        if kind == kind::END {
+            self.ended = true;
+        }
+        Ok(Some(Chunk {
+            kind,
+            critical: flags & CRITICAL != 0,
+            data,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(compression: Compression, chunks: &[(u32, bool, Vec<u8>)]) -> Vec<u8> {
+        let mut w = Writer::new(Vec::new(), compression).unwrap();
+        for (k, c, d) in chunks {
+            w.chunk(*k, *c, d).unwrap();
+        }
+        w.finish(b"end").unwrap()
+    }
+
+    fn read_all(bytes: &[u8]) -> io::Result<Vec<Chunk>> {
+        let mut r = Reader::new(bytes)?;
+        let mut out = Vec::new();
+        while let Some(c) = r.next_chunk()? {
+            out.push(c);
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn chunks_round_trip_stored_and_compressed() {
+        let page = vec![7u8; 8192];
+        let noise: Vec<u8> = (0..500u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for comp in [Compression::None, Compression::Lz4] {
+            let bytes = write(
+                comp,
+                &[
+                    (kind::MANIFEST, true, b"m".to_vec()),
+                    (kind::PAGES, true, page.clone()),
+                    (kind::FILE_DATA, false, noise.clone()),
+                    (kind::PAGES, true, Vec::new()),
+                ],
+            );
+            if comp == Compression::Lz4 {
+                assert!(bytes.len() < 8192, "a page of one byte compresses");
+            }
+            let got = read_all(&bytes).unwrap();
+            assert_eq!(got.len(), 5);
+            assert_eq!(got[1].data, page);
+            assert_eq!(got[2].data, noise);
+            assert!(!got[2].critical);
+            assert!(got[3].data.is_empty());
+            assert_eq!(got[4].kind, kind::END);
+            assert_eq!(got[4].data, b"end");
+        }
+    }
+
+    #[test]
+    fn truncation_and_corruption_are_caught() {
+        let bytes = write(Compression::Lz4, &[(kind::PAGES, true, vec![1u8; 4096])]);
+        // Cut anywhere: an error, never a short snapshot read as whole.
+        for cut in [10, 24, 30, 40, bytes.len() - 1] {
+            assert!(read_all(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        // Any flipped byte after the magic: an error.
+        for at in 16..bytes.len() {
+            let mut b = bytes.clone();
+            b[at] ^= 0x10;
+            assert!(read_all(&b).is_err(), "flipped byte {at}");
+        }
+        assert!(read_all(b"\x89NIXVM-SNAPSHOX\n\x01\0\0\0\0\0\0\0").is_err());
+    }
+
+    #[test]
+    fn a_newer_container_version_is_refused() {
+        let mut bytes = write(Compression::None, &[]);
+        bytes[16] = 2;
+        let err = Reader::new(&bytes[..]).unwrap_err();
+        assert!(err.to_string().contains("newer"), "{err}");
+    }
+}

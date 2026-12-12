@@ -125,6 +125,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "minicbor"
+version = "2.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7244eafd1e09e7c4e33043881997aa6ab6dffff3ed2cee3395a278980481d6e"
+
+[[package]]
 name = "nixvm"
 version = "0.0.16"
 dependencies = [
@@ -132,6 +138,7 @@ dependencies = [
  "compcol 0.7.9",
  "console_error_panic_hook",
  "fstool",
+ "minicbor",
  "oscall",
  "pktkit",
  "purecrypto",

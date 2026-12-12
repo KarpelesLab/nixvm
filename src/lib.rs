@@ -17,6 +17,7 @@
 //! * `oci`      — Docker/OCI images: pull, flatten, run (`oci` feature).
 //! * `azusa`    — AzusaOS roots from signed apkg packages (`apkg` feature).
 //! * [`sandbox`]— the public [`Sandbox`] builder that wires it all together.
+//! * [`snapshot`] — the snapshot format: save a machine, restore it elsewhere.
 //! * `update`   — `nixvm update`: self-update from GitHub releases (`oci` +
 //!   `fetch` features).
 //!
@@ -62,6 +63,7 @@ pub mod oci;
 pub mod oneshot;
 pub mod policy;
 pub mod sandbox;
+pub mod snapshot;
 pub mod timing;
 #[cfg(feature = "tunnel")]
 pub mod tunnel;
