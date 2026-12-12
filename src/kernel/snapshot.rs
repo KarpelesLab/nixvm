@@ -331,31 +331,15 @@ fn cpu_id_image(c: &crate::vcpu::CpuFeatures) -> img::CpuIdImage {
 fn missing_cpu_features(arch: Arch, saw: &img::CpuIdImage, has: &img::CpuIdImage) -> Vec<String> {
     let mut out = Vec::new();
     if arch == Arch::X86_64 {
-        let words = [
-            ("CPUID.1:ECX", saw.x86_leaf1_ecx, has.x86_leaf1_ecx),
-            ("CPUID.1:EDX", saw.x86_leaf1_edx, has.x86_leaf1_edx),
-            ("CPUID.7:EBX", saw.x86_leaf7_ebx, has.x86_leaf7_ebx),
-            ("CPUID.7:ECX", saw.x86_leaf7_ecx, has.x86_leaf7_ecx),
-            ("CPUID.80000001:ECX", saw.x86_ext1_ecx, has.x86_ext1_ecx),
-            ("CPUID.80000001:EDX", saw.x86_ext1_edx, has.x86_ext1_edx),
-        ];
-        // Bits that describe the OS or the machine, not what code can run:
-        // OSXSAVE, the hypervisor bit; APIC, MCE/MCA, ACPI, … in leaf 1 EDX.
-        let ignore = |w: &str, bit: u32| match w {
-            "CPUID.1:ECX" => matches!(
-                bit,
-                27 | 31 | 3 | 5 | 6 | 7 | 8 | 10 | 14 | 15 | 17 | 18 | 21 | 24
-            ),
-            "CPUID.1:EDX" => !matches!(bit, 0 | 4 | 8 | 15 | 23 | 24 | 25 | 26),
-            _ => false,
+        let x86 = |c: &img::CpuIdImage| crate::vcpu::features::X86Cpuid {
+            leaf1_ecx: c.x86_leaf1_ecx,
+            leaf1_edx: c.x86_leaf1_edx,
+            leaf7_ebx: c.x86_leaf7_ebx,
+            leaf7_ecx: c.x86_leaf7_ecx,
+            ext1_ecx: c.x86_ext1_ecx,
+            ext1_edx: c.x86_ext1_edx,
         };
-        for (name, s, h) in words {
-            for bit in 0..32 {
-                if s & !h & (1 << bit) != 0 && !ignore(name, bit) {
-                    out.push(format!("{name} bit {bit}"));
-                }
-            }
-        }
+        out = crate::vcpu::features::x86_missing(&x86(saw), &x86(has));
     } else {
         let regs = [
             ("ID_AA64PFR0_EL1", saw.id_aa64pfr0, has.id_aa64pfr0),

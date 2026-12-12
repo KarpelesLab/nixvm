@@ -310,6 +310,67 @@ impl CpuFeatures {
 // Linux's `/proc/cpuinfo` names of the `CPUID` feature bits
 // (`arch/x86/include/asm/cpufeatures.h`), for the bits a CPU nixvm offers
 // can have. `OSXSAVE` has no name there.
+/// The `CPUID` feature bits `saw` has and `has` lacks, by their Linux flag
+/// names (`CPUID.<leaf>:<reg> bit N` for one without a name here): what a
+/// guest that saw `saw` may use and a CPU that is `has` can't run. Bits
+/// describing the operating system or the machine rather than instructions
+/// (`OSXSAVE`, the hypervisor bit, APIC, machine-check, …, and AMD's copies
+/// of leaf 1's in leaf `0x8000_0001`) don't count.
+pub(crate) fn x86_missing(saw: &X86Cpuid, has: &X86Cpuid) -> Vec<String> {
+    // Leaf 1 EDX: FPU, TSC, CX8, CMOV, MMX, FXSR, SSE, SSE2 are code paths.
+    const LEAF1_EDX: u32 = 1 | 1 << 4 | 1 << 8 | 1 << 15 | 1 << 23 | 1 << 24 | 1 << 25 | 1 << 26;
+    // Leaf 1 ECX without DTES64, MONITOR, DS-CPL, VMX, SMX, EST, TM2, CNXT-ID,
+    // xTPR, PDCM, PCID, DCA, x2APIC, TSC-deadline, OSXSAVE, hypervisor.
+    const LEAF1_ECX: u32 = !(1 << 2
+        | 1 << 3
+        | 1 << 4
+        | 1 << 5
+        | 1 << 6
+        | 1 << 7
+        | 1 << 8
+        | 1 << 10
+        | 1 << 14
+        | 1 << 15
+        | 1 << 17
+        | 1 << 18
+        | 1 << 21
+        | 1 << 24
+        | 1 << 27
+        | 1 << 31);
+    // Leaf 0x8000_0001 EDX: SYSCALL, NX, MMXEXT, RDTSCP, LM, 3DNow!.
+    const EXT1_EDX: u32 = 1 << 11 | 1 << 20 | 1 << 22 | 1 << 27 | 1 << 29 | 1 << 30 | 1 << 31;
+    let words = [
+        (
+            "1:EDX",
+            saw.leaf1_edx & !has.leaf1_edx & LEAF1_EDX,
+            X86_LEAF1_EDX,
+        ),
+        (
+            "1:ECX",
+            saw.leaf1_ecx & !has.leaf1_ecx & LEAF1_ECX,
+            X86_LEAF1_ECX,
+        ),
+        ("7:EBX", saw.leaf7_ebx & !has.leaf7_ebx, X86_LEAF7_EBX),
+        ("7:ECX", saw.leaf7_ecx & !has.leaf7_ecx, X86_LEAF7_ECX),
+        ("80000001:ECX", saw.ext1_ecx & !has.ext1_ecx, X86_EXT1_ECX),
+        (
+            "80000001:EDX",
+            saw.ext1_edx & !has.ext1_edx & EXT1_EDX,
+            X86_EXT1_EDX,
+        ),
+    ];
+    let mut out = Vec::new();
+    for (word, bits, names) in words {
+        for bit in (0..32).filter(|b| bits >> b & 1 == 1) {
+            out.push(names.iter().find(|(b, _)| *b == bit).map_or_else(
+                || format!("CPUID.{word} bit {bit}"),
+                |(_, n)| (*n).to_string(),
+            ));
+        }
+    }
+    out
+}
+
 const X86_LEAF1_EDX: &[(u32, &str)] = &[
     (0, "fpu"),
     (1, "vme"),
