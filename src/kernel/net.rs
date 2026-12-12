@@ -8320,7 +8320,10 @@ mod tests {
                 ),
                 0
             );
-            assert_eq!(i64::from(mem.read_u32(val).unwrap()), -err(Errno::ETIMEDOUT));
+            assert_eq!(
+                i64::from(mem.read_u32(val).unwrap()),
+                -err(Errno::ETIMEDOUT)
+            );
         }
     }
 

@@ -854,6 +854,30 @@ mod connect_tests {
         );
     }
 
+    /// A connection to an IPv6 address is made over IPv6 (#29). Skipped on a
+    /// host without IPv6 loopback.
+    #[test]
+    fn a_host_connect_reaches_ipv6() {
+        let Ok(l) = TcpListener::bind("[::1]:0") else {
+            eprintln!("skipping: no IPv6 loopback");
+            return;
+        };
+        let ip = std::net::Ipv6Addr::LOCALHOST.octets();
+        let port = l.local_addr().unwrap().port();
+        let mut c = HostEgress.connect_tcp(ip, true, port).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !c.poll_connect().unwrap() {
+            assert!(Instant::now() < deadline, "the connect never completed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (mut peer, from) = l.accept().unwrap();
+        assert!(from.is_ipv6());
+        assert_eq!(c.send(b"v6").unwrap(), 2);
+        let mut b = [0u8; 2];
+        std::io::Read::read_exact(&mut peer, &mut b).unwrap();
+        assert_eq!(&b, b"v6");
+    }
+
     /// A host UDP socket carries IPv6 datagrams as well as IPv4 ones (an IPv4
     /// socket alone dropped them), and answers from either come back. Skipped
     /// on a host without IPv6 loopback.
