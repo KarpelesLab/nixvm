@@ -710,6 +710,32 @@ for the browser (wasm) too, where the embedder draws the frames on a
 `<canvas>` — or, with the GPU on, `present()` blits them onto the WebGL2
 canvas the GPU renders with, and no pixels leave the GPU.
 
+### Over VNC
+
+A build with `--features vnc` serves the display to any VNC viewer — the
+picture, keyboard and pointer, the clipboard both ways (the guest apps'
+`wl_data_device` selection), and the viewer's window size (a viewer that
+resizes resizes the display):
+
+```sh
+target/release/nixvm run --root ./alpine-with-foot --display 1024x768 \
+    --vnc 127.0.0.1:5900 -- foot
+vncviewer 127.0.0.1:5900
+```
+
+`--vnc` takes `host:port`, `:port` or a Unix socket path (default
+`127.0.0.1:5900`). It speaks RFB 3.8 (and 3.3/3.7) with Raw and ZRLE,
+DesktopSize/ExtendedDesktopSize, QEMU extended key events (layout-independent
+keys) and audio, and the extended clipboard (UTF-8). **VNC's security is
+weak**: its password authentication (`--vnc-password`, `--vnc-password-file`)
+is an 8-byte DES challenge a recorded session can be brute-forced from, and
+nothing is encrypted. nixvm refuses an address other machines can reach
+without a password; reach a loopback one from elsewhere through an SSH
+tunnel (`ssh -L 5900:127.0.0.1:5900 host`). As a library,
+`Sandbox::console()` gives the VM's [`console::Console`](src/console.rs)
+(screen, controls, clipboard, sound) and `nixvm::vnc::serve` serves any
+console.
+
 ## Embedding: run one command
 
 `Sandbox::execute()` runs a command for a program embedding nixvm: the guest

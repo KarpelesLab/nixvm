@@ -964,7 +964,7 @@ struct VncArgs {
 #[cfg(feature = "vnc")]
 type VncServer = Option<nixvm::vnc::Server>;
 #[cfg(not(feature = "vnc"))]
-type VncServer = ();
+type VncServer = Option<std::convert::Infallible>;
 
 impl VncArgs {
     /// Serve the VM's console over VNC, if asked: refuse an address other
@@ -1008,7 +1008,7 @@ impl VncArgs {
         if self.addr.is_some() || self.password.is_some() {
             return Err("this nixvm was built without VNC (the vnc feature)".into());
         }
-        Ok(())
+        Ok(None)
     }
 }
 
