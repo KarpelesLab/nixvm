@@ -6,11 +6,12 @@
 //!   what played through the card's `AudioOut` and checks both tones came
 //!   out bit-exact and in order, and feeds the capture through its
 //!   `AudioIn`. Built three ways: x86-64, i386 and i386 with a 64-bit
-//!   `time_t` (the compat layouts), each where the compiler can.
+//!   `time_t` (the compat layouts), each where the compiler can. With the
+//!   `vnc` feature, a VNC viewer (the test's RFB client) hears the tones
+//!   too, bit-exact, through the QEMU audio extension.
 //! * With `NIXVM_OCI_TESTS=1`: Alpine (by digest) and its alsa-utils —
 //!   `aplay -l`, `amixer`, `aplay -D hw:0,0` of a WAV (checked through
-//!   `AudioOut`), `arecord -d 1` (silence) — and a VNC viewer (the test's
-//!   RFB client) hearing `aplay` through the QEMU audio extension.
+//!   `AudioOut`), `arecord -d 1` (silence through the default device).
 //!
 //! Needs `gcc` with static libraries on an x86-64 Linux host for the
 //! first; the network for the second. Each says why it skips.
@@ -24,6 +25,9 @@ use std::time::{Duration, Instant};
 
 use nixvm::Sandbox;
 use nixvm::console::AudioOut;
+
+#[cfg(feature = "vnc")]
+mod rfb;
 
 /// A guest root holding the client, built as each of `flavors` can be
 /// (name, extra gcc flags); `None` without a compiler.
@@ -96,7 +100,43 @@ fn tone_b(i: i32) -> [i16; 2] {
     [v, (v / 2) | 1]
 }
 
-fn client(bin: &str) {
+/// Hear what plays as a VNC viewer does (QEMU audio, S16 stereo 48 kHz),
+/// until `frames` frames that aren't silence came.
+#[cfg(feature = "vnc")]
+fn listen_vnc(addr: &str, frames: usize) -> std::thread::JoinHandle<Vec<i16>> {
+    use std::io::Write;
+    let mut c = rfb::Client::open(addr, 8, None, true).expect("handshake");
+    c.s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    c.set_encodings(&[0, -259]);
+    match c.next() {
+        rfb::Got::Update(r) => assert_eq!(r, vec![(0, 0, 0, 0, -259)], "audio acknowledged"),
+        g => panic!("{g:?}"),
+    }
+    let mut m = vec![255u8, 1, 0, 2, 3, 2];
+    m.extend_from_slice(&48000u32.to_be_bytes());
+    c.s.write_all(&m).unwrap();
+    c.s.write_all(&[255, 1, 0, 0]).unwrap();
+    assert!(matches!(c.next(), rfb::Got::AudioBegin));
+    std::thread::spawn(move || {
+        let mut got = Vec::new();
+        let mut sounding = 0;
+        while sounding < frames {
+            if let rfb::Got::AudioData(d) = c.next() {
+                for f in d.chunks_exact(4) {
+                    let f = [
+                        i16::from_le_bytes([f[0], f[1]]),
+                        i16::from_le_bytes([f[2], f[3]]),
+                    ];
+                    sounding += usize::from(f != [0, 0]);
+                    got.extend(f);
+                }
+            }
+        }
+        got
+    })
+}
+
+fn client(bin: &str, vnc: bool) {
     nixvm::env::Env::from_process().install();
     let Some((root, built)) = root() else { return };
     if !built.contains(&bin) {
@@ -104,16 +144,40 @@ fn client(bin: &str) {
         return;
     }
     let out = nixvm::sandbox::Capture::new();
-    let sandbox = Sandbox::builder()
+    let mut b = Sandbox::builder()
         .root_dir(root)
         .sound()
         .ncpus(2)
         .stdout(out.writer())
-        .command([format!("/{bin}")])
-        .build();
+        .command([format!("/{bin}")]);
+    if vnc {
+        b = b.kms(320, 200);
+    }
+    let sandbox = b.build();
     let sound = sandbox.sound().expect("a sound card");
     let stop = Arc::new(AtomicBool::new(false));
-    let heard = listen(sound.audio_out(), Arc::clone(&stop));
+    #[cfg(feature = "vnc")]
+    let _server;
+    let heard = if vnc {
+        #[cfg(feature = "vnc")]
+        {
+            let console = sandbox.console().expect("a console");
+            assert!(console.audio_out.is_some() && console.audio_in.is_some());
+            let server = nixvm::vnc::serve(
+                console,
+                nixvm::vnc::Listener::bind("127.0.0.1:0").expect("bind"),
+                nixvm::vnc::Options::default(),
+            )
+            .expect("serve");
+            let h = listen_vnc(server.addr(), 72000);
+            _server = server;
+            h
+        }
+        #[cfg(not(feature = "vnc"))]
+        unreachable!()
+    } else {
+        listen(sound.audio_out(), Arc::clone(&stop))
+    };
     let run = std::thread::spawn(move || sandbox.run());
     // Once the client says so, send it something to record: multiples of
     // 7, never 0, 20 ms at a time.
@@ -167,17 +231,24 @@ fn client(bin: &str) {
 
 #[test]
 fn a_raw_alsa_client_plays_and_records() {
-    client("alsa_tone");
+    client("alsa_tone", false);
 }
 
 #[test]
 fn a_raw_alsa_client_in_32_bits() {
-    client("alsa_tone32");
+    client("alsa_tone32", false);
 }
 
 #[test]
 fn a_raw_alsa_client_in_32_bits_with_time64() {
-    client("alsa_tone32t");
+    client("alsa_tone32t", false);
+}
+
+/// The same, heard by a VNC viewer (on a KMS console nothing draws on).
+#[cfg(feature = "vnc")]
+#[test]
+fn the_tones_reach_a_vnc_viewer() {
+    client("alsa_tone", true);
 }
 
 #[cfg(all(feature = "oci", feature = "fetch"))]

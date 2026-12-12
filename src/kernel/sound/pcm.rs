@@ -1190,7 +1190,14 @@ impl PcmFile {
         let state = s.state;
         let tstamp_type = s.tstamp_type;
         let Some(rt) = &mut s.rt else {
-            return Err(EBADFD);
+            // Not set up yet (alsa-lib syncs as it opens): the state, and
+            // pointers at zero.
+            drop(st);
+            let mut z = vec![0u8; size];
+            z[..4].copy_from_slice(&b[..4]);
+            put(&mut z, o[1], u64::from(state), 4);
+            mem.write(arg, &z)?;
+            return Ok(0);
         };
         if flags & 2 == 0 {
             let user = get(&b, o[6], pw);
