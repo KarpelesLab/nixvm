@@ -330,13 +330,28 @@ database by default; one naming another platform loads it. With the host's
 own `/pkg/main` (below), they are passed to the host's daemon, which answers
 them from apkg 0.0.12 on.
 
+32-bit programs run on an x86-64 root by path
+(`/pkg/main/dev-lang.python.core.linux.386/bin/python3`): their loader is
+in the `linux.386` glibc package, and finds their libraries through the
+cache compiled into it, `azusa.ldso.data.linux.386`'s, as on an AzusaOS
+host. `/pkg/main/ld.so.cache`, the merged cache no AzusaOS loader reads
+today, gets the i386 libraries too once the guest uses i386 packages, as
+the apkg daemon's has them on a machine that runs i386 programs: not
+before, so a run that uses none doesn't load (or download) their index.
+The host's own `/pkg/main` (below) has the host daemon's: with the i386
+libraries if it found the host runs i386 programs.
+
 The packages are the host's architecture unless `--arch` picks the other:
 `nixvm run --azusa --arch aarch64` boots an arm64 AzusaOS root (on the
 interpreter on an x86-64 host). Its root is made by the x86-64 package's
 `makeroot.sh` with `amd64` replaced by `arm64`, because the arm64
 `azusa.symlinks.core` still carries an older script written for bash.
-(`OpenOptions::arch` does the same from Rust.) AzusaOS has no 32-bit ARM
-packages, so `--azusa` refuses `--arch armv7`/`armv6`.
+(`OpenOptions::arch` does the same from Rust.) AzusaOS's 32-bit ARM
+(`linux.arm`) packages are only apkg itself, static: no root can be made
+of them, so `--azusa` refuses `--arch armv7`/`armv6`. Its `apkg-ctl`
+(`/pkg/main/azusa.apkg.core.linux.arm/bin/apkg-ctl`) runs in an arm64
+guest started with it (a 32-bit ARM PID 1 starts on rsemu, which runs both;
+see [32-bit ARM](#32-bit-arm-armv7-armv6)).
 
 ### The host's own `/pkg/main`
 
