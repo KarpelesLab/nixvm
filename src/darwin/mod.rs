@@ -84,7 +84,25 @@ pub fn shared_region_keys() -> crate::vcpu::PauthKeys {
         da: random_key(),
         db: random_key(),
         ga: random_key(),
+        rop_only: false,
     })
+}
+
+/// The pointer authentication a new process of `exe` (the program's slice)
+/// run by `dyld` (its dynamic linker's, if one) needs: an arm64e program
+/// its own keys ([`process_keys`]); an arm64 one whose linker is arm64e (on
+/// a Mac, every one: the system's `dyld` and shared cache are arm64e only)
+/// return-address signing alone, as XNU runs it; otherwise none.
+#[must_use]
+pub fn keys_for(exe: macho::Cpu, dyld: Option<macho::Cpu>) -> Option<crate::vcpu::PauthKeys> {
+    match (exe, dyld) {
+        (macho::Cpu::Arm64e, _) => Some(process_keys()),
+        (macho::Cpu::Arm64, Some(macho::Cpu::Arm64e)) => Some(crate::vcpu::PauthKeys {
+            rop_only: true,
+            ..process_keys()
+        }),
+        _ => None,
+    }
 }
 
 fn random_key() -> u128 {
@@ -94,7 +112,7 @@ fn random_key() -> u128 {
 /// Load the Darwin program `file` (at `path` in `mounts`) as PID 1: its
 /// dynamic linker read from the same root. `pauth` says whether the CPU
 /// authenticates pointers, so an arm64e slice may run. Returns the image and
-/// whether it is arm64e (its vcpu then wants [`process_keys`]).
+/// the pointer authentication its vcpu wants ([`keys_for`]).
 ///
 /// # Errors
 /// A message for the user: no slice this CPU runs, no dynamic linker, a bad
@@ -107,7 +125,7 @@ pub fn load_pid1(
     spec: &crate::loader::ProcessSpec,
     ncpus: usize,
     pauth: bool,
-) -> Result<(crate::loader::LoadedImage, bool), String> {
+) -> Result<(crate::loader::LoadedImage, Option<crate::vcpu::PauthKeys>), String> {
     let arch = load::arch_of(file).ok_or_else(|| format!("{path}: no Mach-O slice nixvm runs"))?;
     let accept = load::accepted(arch, pauth);
     let exe = macho::select(file, accept)
@@ -132,6 +150,6 @@ pub fn load_pid1(
     };
     let ncpus = u32::try_from(ncpus).unwrap_or(1);
     load::load(mem, file, dyld.as_deref(), accept, path, spec, ncpus)
-        .map(|l| (l.image, l.cpu == macho::Cpu::Arm64e))
+        .map(|l| (l.image, keys_for(l.cpu, l.dyld_cpu)))
         .map_err(|e| format!("{path}: {e}"))
 }

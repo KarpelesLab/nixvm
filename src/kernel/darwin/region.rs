@@ -230,9 +230,11 @@ impl Kernel {
             })
             .collect();
         // The keys the slid pointers are signed with: the shared region's,
-        // which an arm64e task has (`crate::darwin::process_keys`).
+        // which an arm64e task has (`crate::darwin::process_keys`). An arm64
+        // task, signing return addresses only, takes them unsigned.
         let keys = vcpu
             .pauth_keys()
+            .filter(|k| !k.rop_only)
             .map(|_| crate::darwin::shared_region_keys());
         let mut out = Vec::new();
         let mut next = 0usize;

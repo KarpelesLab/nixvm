@@ -208,6 +208,11 @@ pub struct PauthKeys {
     pub da: u128,
     pub db: u128,
     pub ga: u128,
+    /// Only the instruction B key is in use (return addresses: `PACIBSP`,
+    /// `RETAB`): the others' instructions leave pointers as they are. XNU
+    /// runs an arm64 (not arm64e) process so, its arm64e `dyld` and shared
+    /// cache signing return addresses and nothing else.
+    pub rop_only: bool,
 }
 
 /// Which pointer-authentication key a pointer is signed with.

@@ -108,6 +108,10 @@ pub struct Loaded {
     pub cpu: Cpu,
     /// Where its `mach_header` is.
     pub mach_header: u64,
+    /// The CPU its dynamic linker runs as, if one runs: the best this CPU
+    /// takes, which needn't be the program's (an arm64 program runs with
+    /// the arm64e `dyld` on a Mac, as on XNU).
+    pub dyld_cpu: Option<Cpu>,
     /// Where the dynamic linker's `mach_header` is, if one runs.
     pub dyld: Option<u64>,
 }
@@ -174,6 +178,7 @@ pub fn load(
     map_segments(mem, &exe, 0)?;
     let mut top_of_images = exe_end;
 
+    let mut dyld_cpu = None;
     let (pc, dyld_base) = match (entry, &exe.dylinker) {
         (Entry::Main { .. }, None) => {
             return Err(MachoError::Malformed("LC_MAIN without LC_LOAD_DYLINKER").into());
@@ -182,7 +187,10 @@ pub fn load(
             let bytes = dyld.ok_or_else(|| {
                 LoadError::Unsupported(format!("the dynamic linker {name} wasn't given"))
             })?;
-            let ld = MachO::parse(super::macho::select(bytes, &[exe.cpu])?.data)?;
+            // XNU grades the linker's slices for the CPU, not the program:
+            // an arm64e CPU runs arm64e `dyld` for an arm64 program too.
+            let ld = MachO::parse(super::macho::select(bytes, accept)?.data)?;
+            dyld_cpu = Some(ld.cpu);
             if ld.filetype != MH_DYLINKER {
                 return Err(MachoError::Malformed("the dynamic linker isn't MH_DYLINKER").into());
             }
@@ -238,6 +246,7 @@ pub fn load(
         cpu: exe.cpu,
         mach_header,
         dyld: dyld_base,
+        dyld_cpu,
     })
 }
 

@@ -366,6 +366,7 @@ mod tests {
             da: 2,
             db: 3,
             ga: 4,
+            rop_only: false,
         };
         let mut mem = guest(&code, Prot::rx());
         let mut v = backend.new_vcpu(BASE, BASE + 0x8000).unwrap();

@@ -49,8 +49,9 @@ impl Kernel {
         Ok(DarwinExec { dyld, accept })
     }
 
-    /// Load the program into `mem` (just reset): its image, and whether it
-    /// is arm64e. An error is past the point of no return: the task dies.
+    /// Load the program into `mem` (just reset): its image, and the pointer
+    /// authentication it wants ([`crate::darwin::keys_for`]). An error is
+    /// past the point of no return: the task dies.
     pub(in crate::kernel) fn darwin_exec_load(
         &self,
         mem: &mut GuestMemory,
@@ -58,7 +59,7 @@ impl Kernel {
         prep: &DarwinExec,
         path: &str,
         spec: &ProcessSpec,
-    ) -> Result<(LoadedImage, bool), load::LoadError> {
+    ) -> Result<(LoadedImage, Option<crate::vcpu::PauthKeys>), load::LoadError> {
         let ncpus = u32::try_from(self.resources.cpus()).unwrap_or(1);
         let l = load::load(
             mem,
@@ -69,15 +70,15 @@ impl Kernel {
             spec,
             ncpus,
         )?;
-        Ok((l.image, l.cpu == macho::Cpu::Arm64e))
+        Ok((l.image, crate::darwin::keys_for(l.cpu, l.dyld_cpu)))
     }
 
     /// After the vcpu was reset for the new program: a Darwin task's state
-    /// (a new port name space) and, for arm64e, a new process's keys; for
-    /// any other program, none. Whether the vcpu took the keys.
+    /// (a new port name space) and the keys it wants (or none); for any
+    /// other program, none. Whether the vcpu took the keys.
     pub(in crate::kernel) fn darwin_exec_finish(
         cx: &mut ServiceCtx,
-        darwin: Option<bool>,
+        darwin: Option<Option<crate::vcpu::PauthKeys>>,
         vcpu: &mut dyn Vcpu,
     ) -> bool {
         match darwin {
@@ -85,9 +86,9 @@ impl Kernel {
                 cx.cur.darwin = None;
                 true
             }
-            Some(arm64e) => {
+            Some(keys) => {
                 cx.cur.darwin = Some(Box::new(Task::new(cx.cur.tgid, cx.cur.pid)));
-                !arm64e || vcpu.set_pauth(Some(crate::darwin::process_keys()))
+                keys.is_none() || vcpu.set_pauth(keys)
             }
         }
     }

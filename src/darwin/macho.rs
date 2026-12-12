@@ -83,10 +83,14 @@ impl Cpu {
     #[must_use]
     pub const fn from_header(cputype: u32, cpusubtype: u32) -> Option<Self> {
         match cputype {
-            CPU_TYPE_ARM64 if cpusubtype & !CPU_SUBTYPE_MASK == CPU_SUBTYPE_ARM64E => {
-                Some(Self::Arm64e)
-            }
-            CPU_TYPE_ARM64 => Some(Self::Arm64),
+            CPU_TYPE_ARM64 => match cpusubtype & !CPU_SUBTYPE_MASK {
+                CPU_SUBTYPE_ARM64E => Some(Self::Arm64e),
+                // `_ALL` and `_V8`. Other subtypes are newer ABIs (macOS 27's
+                // dyld carries one, built for CPUs with features this one may
+                // lack): not run.
+                0 | 1 => Some(Self::Arm64),
+                _ => None,
+            },
             CPU_TYPE_X86_64 => Some(Self::X86_64),
             _ => None,
         }

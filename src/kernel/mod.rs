@@ -7766,16 +7766,17 @@ impl Kernel {
         self.pc_gc(mem);
         // An i386 program's vDSO enters the kernel as this CPU does best.
         mem.set_fast32(vcpu.fast_syscall32());
-        // Whether the new program is a Darwin one, and arm64e.
+        // Whether the new program is a Darwin one, and the pointer
+        // authentication it wants.
         #[cfg(feature = "darwin")]
-        let mut darwin_arm64e = None;
+        let mut darwin_keys = None;
         let loaded = match &interp_elf {
             #[cfg(feature = "darwin")]
             _ if darwin_exec.is_some() => {
                 let prep = darwin_exec.as_ref().expect("checked");
                 match self.darwin_exec_load(mem, &elf, prep, abs, &spec) {
-                    Ok((img, arm64e)) => {
-                        darwin_arm64e = Some(arm64e);
+                    Ok((img, keys)) => {
+                        darwin_keys = Some(keys);
                         Ok(img)
                     }
                     Err(_) => return None,
@@ -7796,7 +7797,7 @@ impl Kernel {
         let _ = vcpu.set_aarch32(false);
         vcpu.reset(img.entry, img.stack_pointer);
         #[cfg(feature = "darwin")]
-        if !Self::darwin_exec_finish(cx, darwin_arm64e, vcpu) {
+        if !Self::darwin_exec_finish(cx, darwin_keys, vcpu) {
             return None;
         }
         // The thread pointer starts over too (`tls_thread_flush`).

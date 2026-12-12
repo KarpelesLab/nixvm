@@ -85,7 +85,9 @@ const TCR_EL1: u64 = 16 // T0SZ
 /// `SCTLR_EL1.EnIA`, `EnIB`, `EnDA`, `EnDB`: the `PAC*`/`AUT*` instructions
 /// sign and authenticate with the four keys (clear, they leave pointers as
 /// they are).
-const SCTLR_PAUTH: u64 = 1 << 31 | 1 << 30 | 1 << 27 | 1 << 13;
+const SCTLR_PAUTH: u64 = 1 << 31 | SCTLR_ENIB | 1 << 27 | 1 << 13;
+/// `SCTLR_EL1.EnIB` alone: return addresses only ([`PauthKeys::rop_only`]).
+const SCTLR_ENIB: u64 = 1 << 30;
 /// `TCR_EL1.TBI0` and `TBID0`: the top byte of a data address is ignored
 /// (and, for instruction addresses, part of the pointer-authentication code),
 /// as XNU sets them for user code.
@@ -402,6 +404,7 @@ impl Slot {
     /// top-byte-ignore, and the keys.
     fn load_pauth(&mut self, want: Option<PauthKeys>) -> Result<(), VcpuError> {
         let (sctlr, tcr) = match want {
+            Some(k) if k.rop_only => (SCTLR_EL1 | SCTLR_ENIB, TCR_EL1 | TCR_DARWIN),
             Some(_) => (SCTLR_EL1 | SCTLR_PAUTH, TCR_EL1 | TCR_DARWIN),
             None => (SCTLR_EL1, TCR_EL1),
         };
