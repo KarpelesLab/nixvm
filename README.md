@@ -222,20 +222,38 @@ nixvm run --image alpine:3.20 --allow-host dl-cdn.alpinelinux.org -- apk update
 
 - **DNS**: only allowed names resolve; any other is `NXDOMAIN`. nixvm sees
   every query the guest sends (UDP or TCP, to port 53 of any address) and
-  remembers the addresses each allowed name resolved to.
+  remembers the addresses each allowed name resolved to: `A`/`AAAA`
+  records, and the `ipv4hint`/`ipv6hint` of `HTTPS`/`SVCB` records (those
+  whose target is the name itself or another allowed name; an alias to
+  another name teaches nothing, the client looks that name up, allowed or
+  not, itself). An address is remembered for its DNS TTL, at least 10
+  minutes from when it was last resolved or connected to, at most a day;
+  65,536 (address, name) pairs at most, the least recently used forgotten
+  first. Only new connections look it up: an open one is never cut off.
 - **TCP** reaches only those addresses, and each connection's first bytes
   must name an allowed host that resolved to the address it went to: the
   TLS ClientHello's server name (SNI) or the HTTP/1.x `Host` header. Up to
-  16 KiB is held back to read it; after that the connection passes through
-  untouched. Another name, or none (another protocol, a ClientHello without
-  SNI or with ECH), resets the connection; an address no allowed name
-  resolved to is `ECONNREFUSED`.
+  16 KiB is held back to read it; after that a TLS connection passes
+  through untouched. A plain HTTP/1.x connection is followed request by
+  request (keep-alive and pipelining, bodies by `Content-Length` or
+  chunks), and every request's `Host` (or absolute-form URL) is checked
+  before any of it goes; one asking to switch protocols (`Upgrade`, as a
+  WebSocket does) ends the checking. Another name, or none (another
+  protocol, a ClientHello without SNI or with ECH, ambiguous HTTP framing),
+  resets the connection; an address no allowed name resolved to is
+  `ECONNREFUSED`.
 - **UDP** carries DNS for allowed names only (`EPERM` for anything else); no
   ICMP.
 
-This is exact for names, not for what a TLS connection carries: a server
-that serves several sites may still honour an HTTP `Host` inside TLS that
-differs from the SNI (domain fronting). In the library it is
+What this can't check: **inside TLS, only the server name is seen.** An
+allowed TLS connection can carry HTTP requests for any host the same
+server answers for: a CDN or shared host serving several sites may honour
+an inner `Host` that differs from the SNI ("domain fronting"), and nixvm
+can't see or stop that, since it doesn't decrypt anything. So allowing a
+name served by a large CDN effectively allows whatever else that CDN
+fronts and is willing to route. Likewise, after an HTTP `Upgrade` request
+nothing more on that connection is checked, even if the server declines
+to switch. In the library it is
 `Network::allowlist(NameAllowlist::new().allow("example.com")?)`, and
 `NameAllowlist::wrap` puts it over any `Egress`. An `Egress` of your own gets
 the same hooks: `Egress::resolve` answers the guest's DNS,
