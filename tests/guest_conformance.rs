@@ -33,6 +33,7 @@ const PROGRAMS: &[&str] = &[
     "dualstack",
     "madvise",
     "execthread",
+    "execargs",
     "epoll_et",
     "epoll_order",
     "userns_caps",
