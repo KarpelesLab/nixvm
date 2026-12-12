@@ -201,6 +201,8 @@ impl Kernel {
             // host_check_multiuser_mode: off.
             226 | 229 | 230 => Reply::ok(id).u32(0),
             222 => Reply::ports(id, vec![Some(send_right(&Port::new(Some(Kobj::Inert))))]),
+            // host_get_special_port (host_priv's): none here.
+            412 => Reply::ports(id, vec![None]),
             // No I/O Kit, no processor ports.
             204 | 205 => Reply::err(id, KERN_FAILURE),
             _ => Reply::err(id, MIG_BAD_ID),

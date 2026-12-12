@@ -756,6 +756,48 @@ pub const fn rlimit_to_linux(r: u64) -> Option<u64> {
 /// `sizeof(struct stat64)` on arm64 and x86-64 Darwin.
 pub const STAT64_SIZE: usize = 144;
 
+/// `sizeof(struct statfs64)` (`struct statfs` with 64-bit inodes).
+pub const STATFS64_SIZE: usize = 2168;
+
+/// A Linux `struct statfs` (64-bit: type, bsize, blocks, bfree, bavail,
+/// files, ffree, fsid, namelen, frsize, flags) as a Darwin `struct
+/// statfs64`:
+///
+/// ```text
+///  0 bsize u32 | 4 iosize | 8 blocks | 16 bfree | 24 bavail | 32 files
+/// 40 ffree | 48 fsid[2] | 56 owner | 60 type | 64 flags | 68 fssubtype
+/// 72 fstypename[16] | 88 mntonname[1024] | 1112 mntfromname[1024]
+/// 2136 flags_ext | reserved[7]
+/// ```
+///
+/// The mount point isn't in a `statfs`: it reads `/`.
+#[must_use]
+pub fn statfs64_from_linux(l: &[u8]) -> Vec<u8> {
+    let at = |o: usize| u64::from_le_bytes(l[o..o + 8].try_into().unwrap());
+    let mut d = vec![0u8; STATFS64_SIZE];
+    let bsize = at(8) as u32;
+    d[0..4].copy_from_slice(&bsize.to_le_bytes());
+    d[4..8].copy_from_slice(&bsize.to_le_bytes());
+    for (i, o) in [16, 24, 32, 40, 48].into_iter().enumerate() {
+        d[8 + i * 8..16 + i * 8].copy_from_slice(&at(o).to_le_bytes());
+    }
+    d[48..56].copy_from_slice(&l[56..64]);
+    let (name, kind): (&[u8], u32) = match at(0) {
+        0x0102_1994 => (b"tmpfs", 0x1b),
+        0x1373 => (b"devfs", 0x13),
+        _ => (b"apfs", 0x1a),
+    };
+    d[60..64].copy_from_slice(&kind.to_le_bytes());
+    // MNT_LOCAL, and ST_RDONLY/ST_NOSUID as MNT_RDONLY/MNT_NOSUID.
+    let lf = at(80);
+    let flags = 0x1000 | u32::from(lf & 1 != 0) | if lf & 2 != 0 { 8 } else { 0 };
+    d[64..68].copy_from_slice(&flags.to_le_bytes());
+    d[72..72 + name.len()].copy_from_slice(name);
+    d[88] = b'/';
+    d[1112..1117].copy_from_slice(b"nixvm");
+    d
+}
+
 /// A Linux `struct stat` of `arch` (as `fstat`/`newfstatat` write it) as a
 /// Darwin `struct stat64`:
 ///

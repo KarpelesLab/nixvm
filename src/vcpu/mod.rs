@@ -404,6 +404,11 @@ pub trait Vcpu: Send {
         false
     }
 
+    /// Whether [`Vcpu::set_pauth`] can turn pointer authentication on here.
+    fn pauth_capable(&self) -> bool {
+        false
+    }
+
     /// The keys [`Vcpu::set_pauth`] turned pointer authentication on with,
     /// if it is on.
     fn pauth_keys(&self) -> Option<PauthKeys> {

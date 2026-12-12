@@ -203,6 +203,16 @@ impl Kernel {
             trap::SWTCH_PRI | trap::SWTCH | trap::THREAD_SWITCH => {
                 Call::linux(Sysno::SchedYield, [0; 6], Post::Mach)
             }
+            trap::HOST_CREATE_MACH_VOUCHER => {
+                // (host, recipes, size, voucher *): a voucher port (one that
+                // carries nothing, nixvm keeping no voucher attributes).
+                let Some(space) = self.darwin_space(cx) else {
+                    return kr(kern::FAILURE);
+                };
+                let port = ipc::Port::new(Some(Kobj::Inert));
+                let name = space.lock().unwrap().insert(super::msg::send_right(&port));
+                put32(mem, a[3], name)
+            }
             trap::MACH_GENERATE_ACTIVITY_ID => {
                 // (target, count, u64 *id)
                 let id = crate::entropy::u64() >> 8;

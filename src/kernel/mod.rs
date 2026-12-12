@@ -7642,11 +7642,23 @@ impl Kernel {
             abs = interp_abs;
         };
         let abs = abs.as_str();
+        // A Mach-O program is a Darwin one (docs/darwin.md): checked its way.
+        #[cfg(feature = "darwin")]
+        let darwin_exec = if crate::darwin::macho::is_macho(&elf) {
+            match self.darwin_exec_prepare(vfs, cx, &elf, vcpu) {
+                Ok(prep) => Some(prep),
+                Err(e) => return Some(e),
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "darwin"))]
+        let darwin_exec: Option<()> = None;
         // Everything that can fail is checked *before* the current image is torn
         // down, as Linux does before `begin_new_exec`: a bad file or a missing
         // dynamic linker fails the call and the caller carries on — a shell
         // prints "not found" rather than dying with its address space.
-        if crate::loader::check(&elf, self.arch).is_err() {
+        if darwin_exec.is_none() && crate::loader::check(&elf, self.arch).is_err() {
             return Some(err(Errno::ENOEXEC));
         }
         // A 32-bit ARM program runs only on a CPU that runs AArch32 code
@@ -7654,7 +7666,7 @@ impl Kernel {
         if crate::loader::is_arm32(&elf) && !compat::can_run_aarch32(vcpu) {
             return Some(err(Errno::ENOEXEC));
         }
-        let interp_elf = match interp_path(&elf) {
+        let interp_elf = match interp_path(&elf).filter(|_| darwin_exec.is_none()) {
             Some(interp) => {
                 // The dynamic linker is named by the program, so it's found from
                 // the task's root like any other path the program names.
@@ -7742,7 +7754,21 @@ impl Kernel {
         self.pc_gc(mem);
         // An i386 program's vDSO enters the kernel as this CPU does best.
         mem.set_fast32(vcpu.fast_syscall32());
+        // Whether the new program is a Darwin one, and arm64e.
+        #[cfg(feature = "darwin")]
+        let mut darwin_arm64e = None;
         let loaded = match &interp_elf {
+            #[cfg(feature = "darwin")]
+            _ if darwin_exec.is_some() => {
+                let prep = darwin_exec.as_ref().expect("checked");
+                match self.darwin_exec_load(mem, &elf, prep, abs, &spec) {
+                    Ok((img, arm64e)) => {
+                        darwin_arm64e = Some(arm64e);
+                        Ok(img)
+                    }
+                    Err(_) => return None,
+                }
+            }
             Some(interp_elf) => {
                 load_dynamic_for_cpu(mem, &elf, interp_elf, &spec, &self.cpu_features)
             }
@@ -7757,6 +7783,10 @@ impl Kernel {
         // below, once its pages are mapped).
         let _ = vcpu.set_aarch32(false);
         vcpu.reset(img.entry, img.stack_pointer);
+        #[cfg(feature = "darwin")]
+        if !Self::darwin_exec_finish(cx, darwin_arm64e, vcpu) {
+            return None;
+        }
         // The thread pointer starts over too (`tls_thread_flush`).
         cx.cur.fs_base = 0;
         // The debug registers go with the old image (`flush_thread`).

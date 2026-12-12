@@ -238,6 +238,24 @@ impl Kernel {
             ),
             sys::GETENTROPY if a[1] > 256 => Call::fail(Errno::EINVAL),
             sys::GETENTROPY => Call::linux(Sysno::Getrandom, [a[0], a[1], 0, 0, 0, 0], Post::Zero),
+            sys::STATFS64 | sys::FSTATFS64 => match self.darwin_scratch(cx, vcpu, mem) {
+                Some(s) => {
+                    let (call, first) = if nr == sys::STATFS64 {
+                        (Sysno::Statfs, a[0])
+                    } else {
+                        (Sysno::Fstatfs, int(a[0]))
+                    };
+                    Call::linux(
+                        call,
+                        [first, s, 0, 0, 0, 0],
+                        Post::Statfs {
+                            user: a[1],
+                            scratch: s,
+                        },
+                    )
+                }
+                None => Call::fail(Errno::ENOMEM),
+            },
             sys::STAT | sys::STAT64 => {
                 self.darwin_stat(cx, Sysno::Newfstatat, [CWD, a[0], 0, 0], a[1], vcpu, mem)
             }
@@ -289,6 +307,12 @@ impl Kernel {
             // The pthread features nixvm's kernel has: the workqueue's
             // dispatch function, fine priorities, bsdthread_ctl, setting a
             // thread's own QoS, the maintenance and default QoS classes.
+            // The attribute-list calls aren't there yet: "not supported by
+            // this filesystem", which libSystem (fts, realpath) falls back
+            // from to readdir and stat.
+            sys::GETATTRLISTBULK => self.darwin_getattrlistbulk(cx, a, vcpu, mem),
+            sys::GETATTRLIST | sys::FGETATTRLIST => Call::fail(Errno::EOPNOTSUPP),
+            sys::EXECVE => l(Sysno::Execve, [a[0], a[1], a[2], 0, 0, 0]),
             sys::BSDTHREAD_REGISTER => Call::done(0x4000_001f, Post::Bsd),
             // QoS overrides and the like: taken.
             sys::BSDTHREAD_CTL => Call::done(0, Post::Bsd),

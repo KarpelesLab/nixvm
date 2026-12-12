@@ -21,7 +21,9 @@
 //! differs (a `stat`, directory entries, a pipe's two descriptors) are
 //! converted on the way.
 
+mod attrlist;
 mod bsd;
+mod exec;
 mod ipc;
 mod mach;
 mod mig;
@@ -116,6 +118,8 @@ pub(super) enum Post {
         basep: u64,
         start: u64,
     },
+    /// A Linux `statfs` at `scratch`, a Darwin `statfs64` for `user`.
+    Statfs { user: u64, scratch: u64 },
     /// `pipe`: two `int`s at `scratch`, returned in `x0` and `x1`.
     Pipe { scratch: u64 },
     /// `fcntl(F_GETFL)`: Linux status flags to Darwin's.
@@ -337,6 +341,15 @@ impl Kernel {
                 };
                 let d = abi::stat64_from_linux(self.arch, &l);
                 if mem.write(user, &d).is_err() {
+                    return efault;
+                }
+                (0, 0, false)
+            }
+            Post::Statfs { user, scratch } => {
+                let Ok(l) = mem.read_vec(scratch, 120) else {
+                    return efault;
+                };
+                if mem.write(user, &abi::statfs64_from_linux(&l)).is_err() {
                     return efault;
                 }
                 (0, 0, false)

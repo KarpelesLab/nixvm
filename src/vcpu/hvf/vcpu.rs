@@ -1122,6 +1122,10 @@ impl Vcpu for HvfVcpu {
         true
     }
 
+    fn pauth_capable(&self) -> bool {
+        super::pauth_supported()
+    }
+
     fn pauth_keys(&self) -> Option<PauthKeys> {
         self.regs.borrow().pauth
     }
