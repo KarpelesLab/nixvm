@@ -1405,6 +1405,16 @@ impl MountTable {
         Some(self.mount_ref(i).point.clone())
     }
 
+    /// What answers the filesystem's own `ioctl`s on the node at `abs_path`
+    /// (see [`MountFs::ioctl_handler`]), if its filesystem has any.
+    pub fn ioctl_handler(
+        &mut self,
+        abs_path: &str,
+    ) -> Option<std::sync::Arc<dyn super::IoctlHandler>> {
+        let (mut fs, rel) = self.resolve(abs_path)?;
+        fs.ioctl_handler(rel)
+    }
+
     /// Extended attribute `name` of the node at `abs_path` (see
     /// [`MountFs::getxattr`]). Like the other per-node operations the final
     /// component is not followed — the kernel decides follow vs. no-follow.

@@ -98,6 +98,9 @@ impl<F: MountFs> MountFs for ReadOnly<F> {
     fn check_write(&mut self, _rel: &str) -> io::Result<()> {
         Err(erofs())
     }
+    fn ioctl_handler(&mut self, rel: &str) -> Option<Arc<dyn super::IoctlHandler>> {
+        self.0.ioctl_handler(rel)
+    }
     fn getxattr(&mut self, rel: &str, name: &str) -> io::Result<Vec<u8>> {
         self.0.getxattr(rel, name)
     }
@@ -237,6 +240,9 @@ impl<F: MountFs> MountFs for Shared<F> {
     }
     fn check_write(&mut self, rel: &str) -> io::Result<()> {
         self.lock().check_write(rel)
+    }
+    fn ioctl_handler(&mut self, rel: &str) -> Option<Arc<dyn super::IoctlHandler>> {
+        self.lock().ioctl_handler(rel)
     }
     fn getxattr(&mut self, rel: &str, name: &str) -> io::Result<Vec<u8>> {
         self.lock().getxattr(rel, name)

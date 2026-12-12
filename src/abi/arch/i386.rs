@@ -1084,6 +1084,26 @@ mod tests {
 
     /// `compat_sys_lseek(unsigned int fd, compat_off_t offset, unsigned int
     /// whence)`: a negative offset seeks back, not 4 GiB forward.
+    /// `ioctl` is x86-64's, its request and buffer zero-extended: apkg's
+    /// queries (`_IOWR('a', nr, size)`, the top bits set) reach it intact.
+    #[test]
+    fn ioctl_is_x86_64s_unconverted() {
+        let Entry::Call {
+            nr,
+            signed,
+            args,
+            ptrs,
+            ..
+        } = entry(54)
+        else {
+            panic!()
+        };
+        assert_eq!(nr, 16);
+        assert_eq!(ptrs.len(), 0);
+        let a = widen(signed, args, [3, 0xc040_6101, 0xffff_f000, 0, 0, 0]);
+        assert_eq!(a, [3, 0xc040_6101, 0xffff_f000, 0, 0, 0]);
+    }
+
     #[test]
     fn lseek_sign_extends_its_offset() {
         let Entry::Call { signed, .. } = entry(19) else {

@@ -181,6 +181,31 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// A filesystem's own `ioctl`s on its files and directories
+/// ([`MountFs::ioctl_handler`]): apkg's queries on `/pkg/main`
+/// (`docs/ioctl.md` of the `apkg` crate).
+///
+/// It is called with no lock of the kernel's held (an answer may take a
+/// download), so it must take none.
+pub trait IoctlHandler: Send + Sync + std::fmt::Debug {
+    /// Answer request `cmd` given the caller's buffer `input`
+    /// (`_IOC_SIZE(cmd)` bytes): what to copy back into it (at most
+    /// `input.len()` bytes), or an errno; `ENOTTY` for a request that isn't
+    /// this filesystem's, which the kernel then answers as for any file.
+    ///
+    /// # Errors
+    /// The errno the `ioctl` fails with.
+    fn ioctl(&self, cmd: u32, input: &[u8]) -> Result<Vec<u8>, i32>;
+}
+
+/// Whether `cmd` is one of apkg's query requests as encoded: type `'a'`,
+/// read and write, a buffer of some size (`_IOWR('a', nr, char[size])`) —
+/// the only requests the kernel hands a filesystem's [`IoctlHandler`].
+#[must_use]
+pub fn is_apkg_ioctl(cmd: u32) -> bool {
+    cmd >> 30 == 3 && (cmd >> 8) & 0xff == u32::from(b'a') && (cmd >> 16) & 0x3fff != 0
+}
+
 /// A filesystem backend mounted at some point in the [`MountTable`].
 ///
 /// Only `stat`, `read_at`, and `readdir` are required; every mutating method
@@ -207,6 +232,14 @@ pub trait MountFs: std::fmt::Debug + Send {
     /// [`PageSource`]). `None`, the default, has a mapping read the file
     /// through the filesystem when it's made.
     fn page_source(&mut self, _rel: &str) -> Option<std::sync::Arc<dyn PageSource>> {
+        None
+    }
+
+    /// What answers this filesystem's own `ioctl`s on `rel` (any of its
+    /// files or directories, the root too), if it has any (see
+    /// [`IoctlHandler`]). `None`, the default: every request on its files is
+    /// the kernel's to answer.
+    fn ioctl_handler(&mut self, _rel: &str) -> Option<std::sync::Arc<dyn IoctlHandler>> {
         None
     }
 

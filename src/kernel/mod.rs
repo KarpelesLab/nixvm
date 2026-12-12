@@ -10490,6 +10490,20 @@ impl Kernel {
                 };
             }
         }
+        // A filesystem's own requests on its files: apkg's queries on any
+        // fd of `/pkg/main` (`_IOWR('a', nr, char[size])`). Anything it
+        // doesn't know (`ENOTTY`) is answered below as for any file.
+        if crate::fs::is_apkg_ioctl(req)
+            && let Fd::File { path, .. } | Fd::Dir { path, .. } = &f
+        {
+            // Not held while the filesystem answers (it may download).
+            let handler = self.vfs_for(cx).ioctl_handler(path);
+            if let Some(h) = handler
+                && let Some(r) = fs_ioctl(&*h, req, arg, mem)
+            {
+                return r;
+            }
+        }
         // Interface queries (`SIOCGIF*`) operate on any socket fd.
         if net::is_iface_ioctl(req) {
             return if matches!(f, Fd::Socket { .. }) {
@@ -13016,6 +13030,35 @@ fn host_tty_ioctl(host_fd: i32, req: u32, arg: u64, mem: &mut GuestMemory) -> i6
         return err(Errno::EFAULT);
     }
     0
+}
+
+/// Request `req` on a file whose filesystem answers its own ioctls
+/// ([`crate::fs::IoctlHandler`]): its buffer (`_IOC_SIZE(req)` bytes at
+/// `arg`) handed over, the reply copied back. `None` when the filesystem
+/// doesn't know the request (`ENOTTY`): the kernel's generic answers apply.
+fn fs_ioctl(
+    handler: &dyn crate::fs::IoctlHandler,
+    req: u32,
+    arg: u64,
+    mem: &mut GuestMemory,
+) -> Option<i64> {
+    const ENOTTY: i32 = 25;
+    let size = ((req >> 16) & 0x3fff) as usize;
+    let Ok(input) = mem.read_vec(arg, size) else {
+        return Some(err(Errno::EFAULT));
+    };
+    Some(match handler.ioctl(req, &input) {
+        Ok(reply) => {
+            let n = reply.len().min(size);
+            if mem.write(arg, &reply[..n]).is_ok() {
+                0
+            } else {
+                err(Errno::EFAULT)
+            }
+        }
+        Err(ENOTTY) => return None,
+        Err(e) => -i64::from(e),
+    })
 }
 
 /// `ioctl(fd, req, buf)` on the host, where `buf` is exactly the bytes the
@@ -18672,6 +18715,108 @@ mod tests {
             ),
             -25
         );
+    }
+
+    #[test]
+    fn a_filesystems_own_ioctls_reach_it() {
+        let (mut k, mut mem, mut v, mut cx) = setup();
+        k.vfs
+            .get_mut()
+            .unwrap()
+            .mount("/q", Box::new(testutil::Queried));
+        let mut open = |mem: &mut GuestMemory, path: &[u8], flags: u64| {
+            mem.write_init(0x1_0000, path).unwrap();
+            call(
+                &k,
+                &mut cx,
+                mem,
+                &mut v,
+                Sysno::Openat,
+                [AT_CWD, 0x1_0000, flags, 0, 0, 0],
+            )
+        };
+        // The root opens O_RDONLY | O_DIRECTORY (arm64's), but can't be listed.
+        let root = open(&mut mem, b"/q\0", 0o40_000);
+        assert!(root >= 0, "{root}");
+        let file = open(&mut mem, b"/q/f\0", 0);
+        assert!(file >= 0, "{file}");
+        let (root, file) = (root as u64, file as u64);
+        let mut call = |mem: &mut GuestMemory, s, a| call(&k, &mut cx, mem, &mut v, s, a);
+        assert_eq!(
+            call(&mut mem, Sysno::Getdents64, [root, 0x1_2000, PAGE, 0, 0, 0]),
+            err(Errno::EPERM)
+        );
+        let buf = 0x1_1000;
+        for fd in [root, file] {
+            let mut req = vec![0u8; 64];
+            req[8..16].copy_from_slice(b"bin/sh\0\0");
+            mem.write_init(buf, &req).unwrap();
+            assert_eq!(
+                call(
+                    &mut mem,
+                    Sysno::Ioctl,
+                    [fd, testutil::apkg_req(1, 64), buf, 0, 0, 0]
+                ),
+                0
+            );
+            // The reply, copied over the start of the buffer.
+            assert_eq!(mem.read_vec(buf, 13).unwrap(), b"answer:bin/sh");
+            // The filesystem's errors are the ioctl's.
+            assert_eq!(
+                call(
+                    &mut mem,
+                    Sysno::Ioctl,
+                    [fd, testutil::apkg_req(2, 64), buf, 0, 0, 0]
+                ),
+                err(Errno::ERANGE)
+            );
+            // What it doesn't know is ENOTTY, as is any other type.
+            assert_eq!(
+                call(
+                    &mut mem,
+                    Sysno::Ioctl,
+                    [fd, testutil::apkg_req(9, 64), buf, 0, 0, 0]
+                ),
+                err(Errno::ENOTTY)
+            );
+            let other = testutil::apkg_req(1, 64) & !0xff00 | u64::from(b'b') << 8;
+            assert_eq!(
+                call(&mut mem, Sysno::Ioctl, [fd, other, buf, 0, 0, 0]),
+                err(Errno::ENOTTY)
+            );
+            // A buffer running into unmapped memory is EFAULT (the region
+            // mapped ends at 0x1_4000).
+            assert_eq!(
+                call(
+                    &mut mem,
+                    Sysno::Ioctl,
+                    [fd, testutil::apkg_req(1, 4096), 0x1_3800, 0, 0, 0]
+                ),
+                err(Errno::EFAULT)
+            );
+            // The generic requests still work.
+            assert_eq!(call(&mut mem, Sysno::Ioctl, [fd, 0x5451, 0, 0, 0, 0]), 0);
+        }
+        // A file of another filesystem knows no apkg request.
+        let tmp = open_tmp(&mut mem, &mut call);
+        assert_eq!(
+            call(
+                &mut mem,
+                Sysno::Ioctl,
+                [tmp, testutil::apkg_req(1, 64), buf, 0, 0, 0]
+            ),
+            err(Errno::ENOTTY)
+        );
+    }
+
+    fn open_tmp(
+        mem: &mut GuestMemory,
+        call: &mut impl FnMut(&mut GuestMemory, Sysno, [u64; 6]) -> i64,
+    ) -> u64 {
+        mem.write_init(0x1_0000, b"/t\0").unwrap();
+        let fd = call(mem, Sysno::Openat, [AT_CWD, 0x1_0000, 0o102, 0o644, 0, 0]);
+        assert!(fd >= 0, "{fd}");
+        fd as u64
     }
 
     #[test]

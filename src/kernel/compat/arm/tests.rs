@@ -1207,3 +1207,55 @@ fn a_traced_read_restarts_or_fails_as_its_handler_says() {
         assert_eq!(rd(s::SC_R0), want_r0.unwrap_or(rfd as u32));
     }
 }
+
+/// apkg's queries on `/pkg/main` from an ARM task: `ioctl` (r7 = 54) is
+/// aarch64's, its request and buffer zero-extended.
+#[test]
+fn a_filesystems_own_ioctls_reach_it_from_arm() {
+    use crate::kernel::testutil::{Queried, apkg_req};
+    let (mut k, mut mem, mut v, mut cx) = arm_setup();
+    k.vfs.get_mut().unwrap().mount("/q", Box::new(Queried));
+    put_str(&mut mem, DATA, "/q");
+    // O_RDONLY | O_DIRECTORY (ARM's)
+    let fd = svc(
+        &k,
+        &mut cx,
+        &mut v,
+        &mut mem,
+        322,
+        &[AT_FDCWD, DATA, 0o40_000, 0],
+    );
+    assert!(fd >= 0, "openat: {fd}");
+    let buf = DATA + 0x800;
+    let mut req = vec![0u8; 64];
+    req[8..15].copy_from_slice(b"bin/sh\0");
+    mem.write(buf, &req).unwrap();
+    let r = svc(
+        &k,
+        &mut cx,
+        &mut v,
+        &mut mem,
+        54,
+        &[fd as u64, apkg_req(1, 64), buf],
+    );
+    assert_eq!(r, 0);
+    assert_eq!(mem.read_vec(buf, 13).unwrap(), b"answer:bin/sh");
+    let r = svc(
+        &k,
+        &mut cx,
+        &mut v,
+        &mut mem,
+        54,
+        &[fd as u64, apkg_req(2, 64), buf],
+    );
+    assert_eq!(r, e(Errno::ERANGE));
+    let r = svc(
+        &k,
+        &mut cx,
+        &mut v,
+        &mut mem,
+        54,
+        &[fd as u64, apkg_req(9, 64), buf],
+    );
+    assert_eq!(r, e(Errno::ENOTTY));
+}

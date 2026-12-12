@@ -95,3 +95,71 @@ pub(super) fn put_str(mem: &mut GuestMemory, addr: u64, s: &str) {
 pub(super) fn e(x: crate::abi::errno::Errno) -> i64 {
     -i64::from(x.0)
 }
+
+/// A filesystem answering its own ioctls, as `/pkg/main` does apkg's:
+/// `nr` 1 echoes the query, 2 is `ERANGE`, anything else not its own.
+#[derive(Debug)]
+pub(super) struct Queried;
+
+#[derive(Debug)]
+pub(super) struct Echo;
+
+impl crate::fs::IoctlHandler for Echo {
+    fn ioctl(&self, cmd: u32, input: &[u8]) -> Result<Vec<u8>, i32> {
+        assert_eq!(input.len(), ((cmd >> 16) & 0x3fff) as usize);
+        match cmd & 0xff {
+            1 => {
+                let q = input[8..].split(|&b| b == 0).next().unwrap();
+                Ok([b"answer:".as_slice(), q].concat())
+            }
+            2 => Err(34),
+            _ => Err(25),
+        }
+    }
+}
+
+impl crate::fs::MountFs for Queried {
+    fn stat(&mut self, rel: &str) -> Option<crate::fs::Attrs> {
+        let kind = match rel {
+            "" => crate::fs::NodeKind::Dir,
+            "f" => crate::fs::NodeKind::File,
+            _ => return None,
+        };
+        Some(crate::fs::Attrs {
+            kind,
+            size: 0,
+            mode: if kind == crate::fs::NodeKind::Dir {
+                0o040_555
+            } else {
+                0o100_444
+            },
+            uid: 0,
+            gid: 0,
+            atime: 0,
+            mtime: 0,
+            inode: if kind == crate::fs::NodeKind::Dir {
+                1
+            } else {
+                2
+            },
+            nlink: 1,
+            rdev: 0,
+            dev: 0,
+            blocks: None,
+        })
+    }
+    fn read_at(&mut self, _rel: &str, _off: u64, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Ok(0)
+    }
+    fn readdir(&mut self, _rel: &str) -> std::io::Result<Vec<crate::fs::DirEntry>> {
+        Err(std::io::Error::from_raw_os_error(1)) // EPERM, as apkg's root
+    }
+    fn ioctl_handler(&mut self, _rel: &str) -> Option<std::sync::Arc<dyn crate::fs::IoctlHandler>> {
+        Some(std::sync::Arc::new(Echo))
+    }
+}
+
+/// `_IOWR('a', nr, char[size])`.
+pub(super) fn apkg_req(nr: u32, size: u32) -> u64 {
+    u64::from((3 << 30) | (size << 16) | (u32::from(b'a') << 8) | nr)
+}

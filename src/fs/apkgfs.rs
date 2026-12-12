@@ -12,7 +12,15 @@
 //!   (`dev-lang.python.core/bin/python3`), that package's contents;
 //! * `ld.so.cache` is the merged loader cache of every library package;
 //! * the root itself can't be listed (`EPERM`, as the daemon answers): there
-//!   are tens of thousands of packages, and nothing needs the list.
+//!   are tens of thousands of packages, and nothing needs the list. It can be
+//!   opened, though, for apkg's queries;
+//! * apkg's queries — which packages provide a path, what is provided under a
+//!   prefix, which packages and databases there are (`apkg-ctl`, the ioctl
+//!   protocol of the `apkg` crate's `docs/ioctl.md`) — are answered on any
+//!   file or directory of the mount, the root too, as the daemon does
+//!   ([`MountFs::ioctl_handler`]), by [`apkg::provides::handle_ioctl`].
+//!   A query without a platform asks the mount's own (the guest's); one
+//!   naming another loads that platform's database, downloaded if need be.
 //!
 //! Resolution, signature checks, downloads and the package contents (SquashFS
 //! images, fetched block by block, each block checked against the package's
@@ -29,7 +37,7 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use super::{Attrs, DirEntry, MountFs, NodeKind, PageSource};
+use super::{Attrs, DirEntry, IoctlHandler, MountFs, NodeKind, PageSource};
 use crate::timing::counters::{
     PKG_LOOKUP, PKG_OTHER, PKG_PAGE_AHEAD, PKG_PAGE_READ, PKG_READ, PKG_STAT,
 };
@@ -61,7 +69,7 @@ const LIST_AFTER: u32 = 2;
 
 /// `/pkg/main` backed by an apkg database.
 pub struct ApkgFs {
-    src: Box<dyn Source>,
+    src: Arc<dyn Source>,
     /// Top-level name → what it resolved to (`None`: no such package).
     top: HashMap<String, Option<Top>>,
     /// What is known of each package (by full name) so far.
@@ -116,10 +124,10 @@ impl ApkgFs {
     /// clone: one per mount is fine).
     #[must_use]
     pub fn new(db: ::apkg::Db) -> Self {
-        Self::with_source(Box::new(DbSource(db)))
+        Self::with_source(Arc::new(DbSource(db)))
     }
 
-    fn with_source(src: Box<dyn Source>) -> Self {
+    fn with_source(src: Arc<dyn Source>) -> Self {
         Self {
             src,
             top: HashMap::new(),
@@ -394,6 +402,11 @@ impl MountFs for ApkgFs {
         }
     }
 
+    fn ioctl_handler(&mut self, _rel: &str) -> Option<Arc<dyn IoctlHandler>> {
+        // Any node of the mount answers the same: the database's.
+        Some(Arc::new(Queries(Arc::clone(&self.src))))
+    }
+
     fn getxattr(&mut self, rel: &str, _name: &str) -> io::Result<Vec<u8>> {
         if self.stat(rel).is_none() {
             return Err(errno(ENOENT));
@@ -415,6 +428,16 @@ impl PageSource for Bytes {
     }
 }
 
+/// apkg's queries on the mount ([`ApkgFs::ioctl_handler`]): its source's.
+#[derive(Debug)]
+struct Queries(Arc<dyn Source>);
+
+impl IoctlHandler for Queries {
+    fn ioctl(&self, cmd: u32, input: &[u8]) -> Result<Vec<u8>, i32> {
+        self.0.ioctl(cmd, input)
+    }
+}
+
 /// What a top-level name is.
 #[derive(Clone, Debug)]
 enum Top {
@@ -430,6 +453,8 @@ enum Top {
 trait Source: Send + Sync + fmt::Debug {
     /// Resolve a top-level name.
     fn lookup(&self, name: &str) -> io::Result<Top>;
+    /// Answer an apkg query (see [`IoctlHandler::ioctl`]).
+    fn ioctl(&self, cmd: u32, input: &[u8]) -> Result<Vec<u8>, i32>;
 }
 
 /// One package's file tree. Paths are absolute within the package.
@@ -503,6 +528,29 @@ impl Source for DbSource {
             _ => return Err(errno(ENOENT)),
         })
     }
+
+    fn ioctl(&self, cmd: u32, input: &[u8]) -> Result<Vec<u8>, i32> {
+        // A query on a platform not opened yet downloads its index, as a
+        // lookup with its suffix does: under the cache's lock.
+        let _lock = match query_platform(input) {
+            Some(ao) if ao != self.0.archos() && !self.0.subs().contains(&ao) => Some(
+                lock_cache(&self.0.config().path).map_err(|e| e.raw_os_error().unwrap_or(EIO))?,
+            ),
+            _ => None,
+        };
+        ::apkg::provides::handle_ioctl(&self.0, cmd, input, input.len())
+    }
+}
+
+/// The platform an apkg query names, if it names a valid one: its third
+/// string (after the query and the resume key), from offset 8.
+fn query_platform(input: &[u8]) -> Option<::apkg::ArchOs> {
+    let mut strings = input.get(8..)?.split(|&b| b == 0);
+    let platform = strings.nth(2)?;
+    if platform.is_empty() {
+        return None;
+    }
+    ::apkg::ArchOs::parse(std::str::from_utf8(platform).ok()?)
 }
 
 /// A package of the database. `base` is its symlink's inode; its local
@@ -756,6 +804,18 @@ mod tests {
                 _ => return Err(errno(ENOENT)),
             })
         }
+
+        /// The query and the platform it was asked of, or `ENOTTY`.
+        fn ioctl(&self, cmd: u32, input: &[u8]) -> Result<Vec<u8>, i32> {
+            if !crate::fs::is_apkg_ioctl(cmd) {
+                return Err(25);
+            }
+            let q = input[8..].split(|&b| b == 0).next().unwrap();
+            let p = query_platform(input)
+                .map(|p| p.to_string())
+                .unwrap_or_default();
+            Ok(format!("{}:{}@{p}", cmd & 0xff, String::from_utf8_lossy(q)).into_bytes())
+        }
     }
 
     fn fake() -> (ApkgFs, Arc<FakePkg>) {
@@ -785,7 +845,7 @@ mod tests {
             pkgs: vec![Arc::clone(&new), old],
             lookups: Mutex::new(0),
         };
-        (ApkgFs::with_source(Box::new(db)), new)
+        (ApkgFs::with_source(Arc::new(db)), new)
     }
 
     fn read_all(fs: &mut ApkgFs, rel: &str) -> String {
@@ -1081,5 +1141,76 @@ mod tests {
             fs.unlink("sys-libs.zlib.libs").unwrap_err().raw_os_error(),
             erofs
         );
+    }
+
+    /// A request's buffer: flags, then the query, key and platform.
+    fn request(strings: &[&str]) -> Vec<u8> {
+        let mut b = vec![0u8; 8];
+        for s in strings {
+            b.extend_from_slice(s.as_bytes());
+            b.push(0);
+        }
+        b.resize(64, 0);
+        b
+    }
+
+    #[test]
+    fn queries_are_the_sources_on_any_node() {
+        let (mut fs, _) = fake();
+        let cmd = ::apkg::provides::ioc(::apkg::provides::IOC_PROVIDES, 64);
+        assert_eq!(cmd, 0xc040_6101);
+        assert!(crate::fs::is_apkg_ioctl(cmd));
+        for rel in ["", "ld.so.cache", "sys-libs.zlib.libs/lib/libz.so.1"] {
+            let h = fs.ioctl_handler(rel).expect(rel);
+            assert_eq!(h.ioctl(cmd, &request(&["bin/sh"])).unwrap(), b"1:bin/sh@");
+            assert_eq!(
+                h.ioctl(cmd, &request(&["bin/sh", "", "linux.arm64"]))
+                    .unwrap(),
+                b"1:bin/sh@linux.arm64"
+            );
+        }
+        // The root still can't be listed.
+        assert_eq!(fs.readdir("").unwrap_err().raw_os_error(), Some(EPERM));
+    }
+
+    #[test]
+    fn a_query_names_its_platform_third() {
+        let ao = |s: &[&str]| query_platform(&request(s)).map(|p| p.to_string());
+        assert_eq!(ao(&["bin/sh"]), None);
+        assert_eq!(ao(&["bin/sh", "", ""]), None);
+        assert_eq!(
+            ao(&["bin/", "bin/a", "linux.386"]).as_deref(),
+            Some("linux.386")
+        );
+        assert_eq!(ao(&["", "", "not a platform"]), None);
+        assert_eq!(query_platform(&[0; 4]), None, "shorter than the header");
+    }
+
+    /// The real handler: requests not apkg's, malformed or too small are
+    /// refused before the database is asked anything.
+    #[test]
+    fn the_database_handler_refuses_what_is_not_a_query() {
+        use ::apkg::provides::{IOC_PROVIDES, handle_ioctl, ioc};
+        // Any database will do: none of these reaches it.
+        let dir = std::env::temp_dir().join(format!("nixvm-apkgioc-{}", std::process::id()));
+        let mut cfg = ::apkg::Config::new("main", &dir);
+        cfg.offline = true;
+        cfg.unsigned = Some(dir.join("unsigned"));
+        let _ = std::fs::create_dir_all(dir.join("unsigned"));
+        let Ok(db) = ::apkg::Db::open(cfg) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skipping: no empty offline database could be opened");
+            return;
+        };
+        let src = DbSource(db);
+        let other = 0xc040_6201; // type 'b'
+        assert_eq!(src.ioctl(other, &request(&["x"])), Err(25));
+        let write_only = ioc(IOC_PROVIDES, 64) & !(1 << 31);
+        assert_eq!(src.ioctl(write_only, &request(&["x"])), Err(25));
+        // No NUL after the query.
+        let cmd = ioc(IOC_PROVIDES, 64);
+        assert_eq!(src.ioctl(cmd, &[b'x'; 64]), Err(22));
+        assert_eq!(handle_ioctl(&src.0, cmd, &[b'x'; 64], 64), Err(22));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
