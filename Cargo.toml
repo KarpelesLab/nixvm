@@ -114,6 +114,12 @@ apkg = ["dep:apkg", "fetch"]
 # `NIXVM_INTERP=rsemu`. Pure Rust, no dependencies of its own; builds for
 # wasm32 and the fullrust target.
 rsemu = ["dep:rsemu"]
+# Darwin (XNU) guests (src/darwin, src/kernel/darwin; docs/darwin.md): run
+# Mach-O programs — a macOS userland — as a second guest personality beside
+# Linux, on the same kernel objects (files, fds, processes). Early: arm64
+# programs on rsemu's AArch64 core. No dependencies of its own; off by
+# default, and a build without it pays nothing on the Linux path.
+darwin = []
 
 [dependencies]
 # The core builds fully offline with no third-party deps. `fstool` is the first

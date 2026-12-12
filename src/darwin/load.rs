@@ -1,0 +1,485 @@
+//! Loading a Darwin program: what XNU's `exec_mach_imgact` does before the
+//! first instruction runs.
+//!
+//! The program's segments are mapped at their addresses (no ASLR slide: a
+//! program runs as with `_POSIX_SPAWN_DISABLE_ASLR`), the dynamic linker it
+//! names (`LC_LOAD_DYLINKER`, `/usr/lib/dyld`) is mapped just above it —
+//! slid, as XNU always slides it — and the thread starts at the dynamic
+//! linker's `LC_UNIXTHREAD` pc, or at the program's own when it is static.
+//!
+//! # The stack
+//!
+//! The kernel hands `dyld` (`__dyld_start`) this, at `sp`, 16-byte aligned:
+//!
+//! ```text
+//! sp ->  mach_header *   the program's header (only when a dyld runs)
+//!        argc
+//!        argv[0..argc]   NULL-terminated
+//!        envp[..]        NULL-terminated
+//!        apple[..]       NULL-terminated: "executable_path=…", "ptr_munge=…",
+//!                        "main_stack=…", "stack_guard=…", "malloc_entropy=…",
+//!                        "th_port=…" (and "arm64e_abi=os" for arm64e)
+//!        … the strings, at the top of the stack
+//! ```
+//!
+//! # The commpage
+//!
+//! A read-only page at a fixed address ([`COMMPAGE_ARM64`]) that libSystem
+//! reads instead of making system calls: the CPU's capabilities and count,
+//! the page size, the cache line size, the memory size, and the time base.
+//! nixvm fills the fields libSystem reads at startup; its user time base is
+//! off, so `mach_absolute_time` traps (`-3`), which nixvm answers in
+//! nanoseconds ([`crate::darwin::TIMEBASE`]).
+
+use super::macho::{Cpu, Entry, MH_DYLINKER, MH_EXECUTE, MachO, MachoError};
+use crate::loader::{LoadedImage, ProcessSpec};
+use crate::vcpu::mem::{GuestMemory, MemError, PAGE_SIZE, Prot};
+
+/// Where the arm64 commpage is (`_COMM_PAGE64_BASE_ADDRESS`).
+pub const COMMPAGE_ARM64: u64 = 0x0000_000F_FFFF_C000;
+/// Its length: one 16 KiB Darwin page.
+pub const COMMPAGE_LEN: u64 = 0x4000;
+/// Darwin/arm64's page size (16 KiB), which the commpage reports and
+/// segments are aligned to.
+pub const DARWIN_PAGE: u64 = 0x4000;
+/// The shared region (`SHARED_REGION_BASE_ARM64`/`_SIZE_ARM64`): where the
+/// dyld shared cache is mapped. Kept free of anything else.
+pub const SHARED_REGION_ARM64: (u64, u64) = (0x1_8000_0000, 0x1_0000_0000);
+/// The main thread's stack reservation (`DFLSSIZ`, 8 MiB); only the top is
+/// mapped up front, the rest grows on demand.
+const STACK_SIZE: u64 = 8 * 1024 * 1024;
+/// How much of it is mapped up front.
+const STACK_MAPPED: u64 = 256 * 1024;
+
+/// The Mach port name of a task's own task port, which `task_self_trap`
+/// answers and `th_port=` / `mach_task_self_` hold. (Any name works; this
+/// is the one XNU's first allocation gives.)
+pub const TASK_SELF_NAME: u32 = 0x103;
+/// The name of the main thread's thread port.
+pub const THREAD_SELF_NAME: u32 = 0x203;
+/// The name of the host port (`host_self_trap`).
+pub const HOST_SELF_NAME: u32 = 0x303;
+
+/// Why a Darwin program couldn't be loaded.
+#[derive(Debug)]
+pub enum LoadError {
+    /// The file (or the dynamic linker) isn't a usable Mach-O image.
+    Macho(MachoError),
+    /// Something the loader doesn't handle (yet), such as an x86-64 program.
+    Unsupported(String),
+    /// Guest memory refused a mapping.
+    Mem(MemError),
+}
+
+impl core::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Macho(e) => write!(f, "{e}"),
+            Self::Unsupported(w) => write!(f, "{w}"),
+            Self::Mem(e) => write!(f, "guest memory: {e:?}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+impl From<MachoError> for LoadError {
+    fn from(e: MachoError) -> Self {
+        Self::Macho(e)
+    }
+}
+
+impl From<MemError> for LoadError {
+    fn from(e: MemError) -> Self {
+        Self::Mem(e)
+    }
+}
+
+/// What a loaded Darwin program is, beyond [`LoadedImage`].
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    /// Entry, stack and address-space layout, as for a Linux program.
+    pub image: LoadedImage,
+    /// The CPU the program runs as.
+    pub cpu: Cpu,
+    /// Where its `mach_header` is.
+    pub mach_header: u64,
+    /// Where the dynamic linker's `mach_header` is, if one runs.
+    pub dyld: Option<u64>,
+}
+
+/// The CPUs a program may be run as, best first: an arm64 slice, then (where
+/// the CPU authenticates pointers) an arm64e one; or x86-64.
+#[must_use]
+pub fn accepted(arch: crate::abi::Arch, pauth: bool) -> &'static [Cpu] {
+    match (arch, pauth) {
+        (crate::abi::Arch::Aarch64, true) => &[Cpu::Arm64, Cpu::Arm64e],
+        (crate::abi::Arch::Aarch64, false) => &[Cpu::Arm64],
+        (crate::abi::Arch::X86_64, _) => &[Cpu::X86_64],
+    }
+}
+
+/// The guest architecture a Mach-O file runs as, if it has a slice nixvm
+/// knows: arm64(e) before x86-64.
+#[must_use]
+pub fn arch_of(file: &[u8]) -> Option<crate::abi::Arch> {
+    let all = super::macho::slices(file).ok()?;
+    let cpus: Vec<Cpu> = all.iter().filter_map(super::macho::Slice::cpu).collect();
+    if cpus.iter().any(|c| matches!(c, Cpu::Arm64 | Cpu::Arm64e)) {
+        Some(crate::abi::Arch::Aarch64)
+    } else if cpus.contains(&Cpu::X86_64) {
+        Some(crate::abi::Arch::X86_64)
+    } else {
+        None
+    }
+}
+
+/// Load the Darwin program `file` (thin or fat) into `mem`, with `dyld` (the
+/// dynamic linker's file) when the program names one, for a CPU that runs
+/// `accept` (see [`accepted`]). `path` is the program's path, for
+/// `executable_path=`.
+///
+/// # Errors
+/// A file that isn't a loadable program (no slice for the CPU, no entry,
+/// `LC_MAIN` without a dynamic linker), a missing dynamic linker, an x86-64
+/// program (not yet), or memory that runs out.
+pub fn load(
+    mem: &mut GuestMemory,
+    file: &[u8],
+    dyld: Option<&[u8]>,
+    accept: &[Cpu],
+    path: &str,
+    spec: &ProcessSpec,
+    ncpus: u32,
+) -> Result<Loaded, LoadError> {
+    let exe = MachO::parse(super::macho::select(file, accept)?.data)?;
+    if exe.filetype != MH_EXECUTE {
+        return Err(MachoError::Malformed("not an executable (MH_EXECUTE)").into());
+    }
+    if exe.cpu == Cpu::X86_64 {
+        return Err(LoadError::Unsupported(
+            "x86-64 Darwin programs aren't supported yet (docs/darwin.md)".into(),
+        ));
+    }
+    let entry = exe.entry.ok_or(MachoError::Malformed("no entry point"))?;
+    let mach_header = exe
+        .header_vmaddr()
+        .ok_or(MachoError::Malformed("no segment maps the header"))?;
+    let (_, exe_end) = exe.span().ok_or(MachoError::Malformed("nothing to map"))?;
+    map_segments(mem, &exe, 0)?;
+    let mut top_of_images = exe_end;
+
+    let (pc, dyld_base) = match (entry, &exe.dylinker) {
+        (Entry::Main { .. }, None) => {
+            return Err(MachoError::Malformed("LC_MAIN without LC_LOAD_DYLINKER").into());
+        }
+        (_, Some(name)) => {
+            let bytes = dyld.ok_or_else(|| {
+                LoadError::Unsupported(format!("the dynamic linker {name} wasn't given"))
+            })?;
+            let ld = MachO::parse(super::macho::select(bytes, &[exe.cpu])?.data)?;
+            if ld.filetype != MH_DYLINKER {
+                return Err(MachoError::Malformed("the dynamic linker isn't MH_DYLINKER").into());
+            }
+            let Some(Entry::Thread { pc, .. }) = ld.entry else {
+                return Err(
+                    MachoError::Malformed("the dynamic linker has no LC_UNIXTHREAD").into(),
+                );
+            };
+            let (lo, hi) = ld
+                .span()
+                .ok_or(MachoError::Malformed("empty dynamic linker"))?;
+            // Just above the program, clear of the shared region.
+            let mut base = exe_end.div_ceil(DARWIN_PAGE) * DARWIN_PAGE;
+            let (sr, sr_len) = SHARED_REGION_ARM64;
+            if base < sr + sr_len && base + (hi - lo) > sr {
+                base = sr + sr_len;
+            }
+            let slide = base.wrapping_sub(lo);
+            map_segments(mem, &ld, slide)?;
+            top_of_images = top_of_images.max(hi.wrapping_add(slide));
+            let header = ld
+                .header_vmaddr()
+                .ok_or(MachoError::Malformed("the dynamic linker maps no header"))?;
+            (pc.wrapping_add(slide), Some(header.wrapping_add(slide)))
+        }
+        (Entry::Thread { pc, .. }, None) => (pc, None),
+    };
+
+    map_commpage(mem, ncpus)?;
+
+    let top = mem.base() + mem.size();
+    let stack_bottom = top - STACK_SIZE;
+    mem.map(top - STACK_MAPPED, STACK_MAPPED, Prot::rw())?;
+    let sp = build_stack(
+        mem,
+        spec,
+        path,
+        top,
+        exe.cpu,
+        dyld_base.map(|_| mach_header),
+    )?;
+    let program_break = top_of_images.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+    Ok(Loaded {
+        image: LoadedImage {
+            entry: pc,
+            stack_pointer: sp,
+            program_break,
+            stack_bottom,
+            stack_top: top,
+            compat32: false,
+            abi32: None,
+        },
+        cpu: exe.cpu,
+        mach_header,
+        dyld: dyld_base,
+    })
+}
+
+/// Map `m`'s segments, slid by `slide`, with their initial protection and
+/// their bytes from the file.
+fn map_segments(mem: &mut GuestMemory, m: &MachO<'_>, slide: u64) -> Result<(), LoadError> {
+    for seg in m.mapped_segments() {
+        if seg.vmsize == 0 {
+            continue;
+        }
+        let addr = seg.vmaddr.wrapping_add(slide);
+        if addr % PAGE_SIZE != 0 {
+            return Err(MachoError::Malformed("a segment isn't page-aligned").into());
+        }
+        let len = seg.vmsize.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let prot = Prot((seg.initprot & 7) as u8);
+        mem.map(addr, len, prot)?;
+        if seg.filesize > 0 {
+            let bytes = usize::try_from(seg.fileoff)
+                .ok()
+                .zip(usize::try_from(seg.fileoff + seg.filesize).ok())
+                .and_then(|(a, b)| m.data.get(a..b))
+                .ok_or(MachoError::Truncated)?;
+            mem.write_init(addr, bytes)?;
+            mem.mark_file_backed(addr, seg.filesize);
+        }
+    }
+    Ok(())
+}
+
+/// Fill and map the arm64 commpage (`osfmk/arm/cpu_capabilities.h`).
+fn map_commpage(mem: &mut GuestMemory, ncpus: u32) -> Result<(), LoadError> {
+    let mut page = vec![0u8; COMMPAGE_LEN as usize];
+    let ncpus = ncpus.clamp(1, 255) as u8;
+    // The signature, then the 64-bit capabilities word.
+    page[..15].copy_from_slice(b"commpage 64-bit");
+    // kHasNeon, and the CPU count in bits 16-23 (kNumCPUs).
+    let caps: u64 = 0x100 | u64::from(ncpus) << 16;
+    page[0x10..0x18].copy_from_slice(&caps.to_le_bytes());
+    page[0x1e..0x20].copy_from_slice(&3u16.to_le_bytes()); // _COMM_PAGE_VERSION
+    page[0x20..0x24].copy_from_slice(&(caps as u32).to_le_bytes());
+    // (_COMM_PAGE_NCPUS, 0x22, is that byte of the 32-bit word.)
+    page[0x24] = 14; // _COMM_PAGE_USER_PAGE_SHIFT_32
+    page[0x25] = 14; // _COMM_PAGE_USER_PAGE_SHIFT_64
+    page[0x26..0x28].copy_from_slice(&64u16.to_le_bytes()); // cache line size
+    page[0x34] = ncpus; // active CPUs
+    page[0x35] = ncpus; // physical CPUs
+    page[0x36] = ncpus; // logical CPUs
+    page[0x37] = 14; // kernel page shift
+    let memsize = mem.with_allocator(|fa| fa.free_count() + fa.alloc_count()) as u64 * PAGE_SIZE;
+    page[0x38..0x40].copy_from_slice(&memsize.to_le_bytes());
+    // _COMM_PAGE_USER_TIMEBASE (0x90) stays 0: mach_absolute_time traps.
+    mem.map(COMMPAGE_ARM64, COMMPAGE_LEN, Prot::READ)?;
+    mem.write_init(COMMPAGE_ARM64, &page)?;
+    Ok(())
+}
+
+/// Lay out the initial stack below `top` (see the module docs); returns the
+/// stack pointer.
+fn build_stack(
+    mem: &mut GuestMemory,
+    spec: &ProcessSpec,
+    path: &str,
+    top: u64,
+    cpu: Cpu,
+    mach_header: Option<u64>,
+) -> Result<u64, LoadError> {
+    let mut rand = [0u8; 40];
+    crate::entropy::fill(&mut rand);
+    let word = |i: usize| u64::from_le_bytes(rand[i * 8..i * 8 + 8].try_into().unwrap());
+    let mut apple: Vec<Vec<u8>> = vec![
+        format!("executable_path={path}").into_bytes(),
+        format!("ptr_munge={:#x}", word(0)).into_bytes(),
+        format!(
+            "main_stack={:#x},{:#x},{:#x},{:#x}",
+            top,
+            STACK_SIZE,
+            top - STACK_SIZE,
+            DARWIN_PAGE
+        )
+        .into_bytes(),
+        format!("stack_guard={:#x}", word(1) & !0xff).into_bytes(),
+        format!("malloc_entropy={:#x},{:#x}", word(2), word(3)).into_bytes(),
+        format!("th_port={THREAD_SELF_NAME:#x}").into_bytes(),
+    ];
+    if cpu == Cpu::Arm64e {
+        apple.push(b"arm64e_abi=os".to_vec());
+    }
+    // The strings, highest first: apple, envp, argv.
+    let mut blob: Vec<u8> = Vec::new();
+    let offs = |list: &[Vec<u8>], blob: &mut Vec<u8>| -> Vec<usize> {
+        list.iter()
+            .map(|s| {
+                let o = blob.len();
+                blob.extend_from_slice(s);
+                blob.push(0);
+                o
+            })
+            .collect()
+    };
+    let argv_off = offs(&spec.argv, &mut blob);
+    let envp_off = offs(&spec.envp, &mut blob);
+    let apple_off = offs(&apple, &mut blob);
+    let strings = (top - 16 - blob.len() as u64) & !15;
+    let n = usize::from(mach_header.is_some())
+        + 1
+        + spec.argv.len()
+        + 1
+        + spec.envp.len()
+        + 1
+        + apple.len()
+        + 1;
+    let sp = (strings - (n as u64) * 8) & !15;
+    if top - sp > STACK_MAPPED {
+        return Err(LoadError::Unsupported(
+            "the arguments and environment don't fit the initial stack".into(),
+        ));
+    }
+    let mut words: Vec<u64> = Vec::with_capacity(n);
+    if let Some(mh) = mach_header {
+        words.push(mh);
+    }
+    words.push(spec.argv.len() as u64);
+    for list in [&argv_off, &envp_off, &apple_off] {
+        words.extend(list.iter().map(|&o| strings + o as u64));
+        words.push(0);
+    }
+    let mut bytes = Vec::with_capacity(words.len() * 8);
+    for w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    mem.write_init(sp, &bytes)?;
+    mem.write_init(strings, &blob)?;
+    Ok(sp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::macho::build::{Seg, Start, image};
+    use super::super::macho::{MH_DYLINKER, MH_EXECUTE};
+    use super::*;
+
+    fn mem() -> GuestMemory {
+        let mut m = GuestMemory::new_split(0x1_0000, 1 << 40, 64 << 20);
+        m.set_guest_arch(crate::abi::Arch::Aarch64).unwrap();
+        m
+    }
+
+    #[test]
+    fn a_program_and_its_dyld_load_with_the_startup_stack() {
+        let exe = image(
+            MH_EXECUTE,
+            true,
+            &[Seg {
+                name: "__TEXT",
+                vmaddr: 0x1_0000_0000,
+                vmsize: 0,
+                prot: 5,
+                bytes: &[0xaa; 16],
+            }],
+            &Start::Main(0x1000, "/usr/lib/dyld"),
+        );
+        let dyld = image(
+            MH_DYLINKER,
+            false,
+            &[Seg {
+                name: "__TEXT",
+                vmaddr: 0,
+                vmsize: 0,
+                prot: 5,
+                bytes: &[0xbb; 16],
+            }],
+            &Start::Thread(0x1000),
+        );
+        let mut m = mem();
+        let spec = ProcessSpec::new(["/bin/x", "a"], ["K=V"]);
+        let l = load(&mut m, &exe, Some(&dyld), &[Cpu::Arm64], "/bin/x", &spec, 2).unwrap();
+        assert_eq!(l.mach_header, 0x1_0000_0000);
+        // dyld goes right above the program, slid from 0.
+        let dyld_base = l.dyld.unwrap();
+        assert_eq!(dyld_base, 0x1_0000_4000);
+        assert_eq!(l.image.entry, dyld_base + 0x1000);
+        assert_eq!(m.read_vec(dyld_base + 0x1000, 2).unwrap(), [0xbb, 0xbb]);
+        assert_eq!(m.read_vec(0x1_0000_1000, 2).unwrap(), [0xaa, 0xaa]);
+        // The header is mapped.
+        assert_eq!(m.read_u32(0x1_0000_0000).unwrap(), 0xfeed_facf);
+        // The stack: mh, argc, argv, NULL, envp, NULL, apple…, NULL.
+        let sp = l.image.stack_pointer;
+        assert_eq!(sp % 16, 0);
+        let w = |i: u64| m.read_u64(sp + i * 8).unwrap();
+        let s = |p: u64| String::from_utf8(m.read_cstr(p, 256).unwrap()).unwrap();
+        assert_eq!(w(0), 0x1_0000_0000);
+        assert_eq!(w(1), 2);
+        assert_eq!(s(w(2)), "/bin/x");
+        assert_eq!(s(w(3)), "a");
+        assert_eq!(w(4), 0);
+        assert_eq!(s(w(5)), "K=V");
+        assert_eq!(w(6), 0);
+        assert_eq!(s(w(7)), "executable_path=/bin/x");
+        assert!(s(w(8)).starts_with("ptr_munge=0x"));
+        // The commpage: 16 KiB pages, 2 CPUs.
+        assert_eq!(m.read_vec(COMMPAGE_ARM64 + 0x22, 1).unwrap(), [2]);
+        assert_eq!(m.read_vec(COMMPAGE_ARM64 + 0x25, 1).unwrap(), [14]);
+    }
+
+    #[test]
+    fn a_static_program_starts_at_its_thread_pc_without_a_header_word() {
+        let exe = image(
+            MH_EXECUTE,
+            true,
+            &[Seg {
+                name: "__TEXT",
+                vmaddr: 0x1_0000_0000,
+                vmsize: 0,
+                prot: 5,
+                bytes: &[0; 4],
+            }],
+            &Start::Thread(0x1_0000_1000),
+        );
+        let mut m = mem();
+        let spec = ProcessSpec::new(["/s"], Vec::<String>::new());
+        let l = load(&mut m, &exe, None, &[Cpu::Arm64], "/s", &spec, 1).unwrap();
+        assert_eq!(l.image.entry, 0x1_0000_1000);
+        assert_eq!(l.dyld, None);
+        assert_eq!(m.read_u64(l.image.stack_pointer).unwrap(), 1); // argc
+    }
+
+    #[test]
+    fn lc_main_needs_a_dynamic_linker() {
+        let mut exe = image(
+            MH_EXECUTE,
+            true,
+            &[Seg {
+                name: "__TEXT",
+                vmaddr: 0x1_0000_0000,
+                vmsize: 0,
+                prot: 5,
+                bytes: &[0; 4],
+            }],
+            &Start::Main(0x1000, "/usr/lib/dyld"),
+        );
+        let mut m = mem();
+        let spec = ProcessSpec::new(["/x"], Vec::<String>::new());
+        assert!(load(&mut m, &exe, None, &[Cpu::Arm64], "/x", &spec, 1).is_err());
+        // An arm64e-only file on a CPU without pointer authentication.
+        exe[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let e = load(&mut m, &exe, None, &[Cpu::Arm64], "/x", &spec, 1).unwrap_err();
+        assert!(e.to_string().contains("arm64e"), "{e}");
+    }
+}

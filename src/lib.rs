@@ -44,6 +44,8 @@ pub mod azusa;
 #[cfg(not(target_arch = "wasm32"))]
 mod cachedir;
 pub mod clock;
+#[cfg(feature = "darwin")]
+pub mod darwin;
 pub mod display;
 pub mod entropy;
 pub mod env;
