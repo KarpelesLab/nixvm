@@ -382,7 +382,11 @@ impl Egress for Allowlisted {
         for (addr, names) in &seen.names {
             for (name, stamp) in names {
                 if stamp.expires > now {
-                    let mut r = super::Remembered::new(name.clone(), *addr, stamp.expires - now);
+                    let mut r = super::Remembered::new(
+                        name.clone(),
+                        *addr,
+                        stamp.expires.saturating_sub(now),
+                    );
                     r.used_ago = now.saturating_sub(stamp.used);
                     s.remembered.push(r);
                 }

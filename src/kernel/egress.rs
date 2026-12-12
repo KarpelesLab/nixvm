@@ -284,7 +284,7 @@ pub trait Egress: Send + Debug {
 #[non_exhaustive]
 pub struct EgressState {
     /// The backend, when a restore can make it again by itself: `"host"`
-    /// for [`HostEgress`](crate::kernel::egress::HostEgress). `None`: the
+    /// for nixvm's own host network (`HostEgress`). `None`: the
     /// embedder's own, which the restorer must supply.
     pub backend: Option<String>,
     /// The allowlist over it ([`NameAllowlist::wrap`]), if any.
@@ -329,11 +329,15 @@ impl Remembered {
 /// restored machine; `None` for one only its embedder can make.
 #[must_use]
 pub fn from_state(state: &EgressState) -> Option<Box<dyn Egress>> {
-    let base: Box<dyn Egress> = match state.backend.as_deref() {
-        #[cfg(not(target_arch = "wasm32"))]
-        Some("host") => Box::new(HostEgress),
-        _ => return None,
+    // No host sockets in the browser.
+    #[cfg(target_arch = "wasm32")]
+    let base: Option<Box<dyn Egress>> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let base: Option<Box<dyn Egress>> = match state.backend.as_deref() {
+        Some("host") => Some(Box::new(HostEgress)),
+        _ => None,
     };
+    let base = base?;
     let e: Box<dyn Egress> = match &state.allowlist {
         Some(list) => Box::new(list.wrap(base)),
         None => base,

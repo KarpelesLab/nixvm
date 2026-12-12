@@ -739,6 +739,9 @@ enum Kind {
 }
 
 /// A guest stream socket bridged onto a real host connection.
+// Independent flags of the connection's state (shut, nonblocking,
+// connecting, reset), each changed by a different call.
+#[allow(clippy::struct_excessive_bools)]
 struct HostSock {
     conn: Box<dyn HostConn>,
     /// The routable peer the guest connected to (for `getpeername`).

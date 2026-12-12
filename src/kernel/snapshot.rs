@@ -695,10 +695,10 @@ impl Kernel {
             | Fd::File { .. }
             | Fd::Dir { .. }
             | Fd::PipeRead(_, None)
-            | Fd::PipeWrite(_, None) => None,
-            Fd::PipeRead(..) | Fd::PipeWrite(..) => Some("a named FIFO".into()),
+            | Fd::PipeWrite(_, None)
             // The socket table says what it holds (`Net::snapshot_blocker`).
-            Fd::Socket { .. } => None,
+            | Fd::Socket { .. } => None,
+            Fd::PipeRead(..) | Fd::PipeWrite(..) => Some("a named FIFO".into()),
             Fd::Eventfd(_) => Some("an eventfd".into()),
             Fd::Signalfd(_) => Some("a signalfd".into()),
             Fd::Timerfd(_) => Some("a timerfd".into()),
