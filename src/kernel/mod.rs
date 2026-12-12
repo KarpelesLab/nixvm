@@ -4691,7 +4691,13 @@ impl Kernel {
             }
             if failed {
                 // The run is over; what's left of the kernel is only torn
-                // down, which mustn't panic again on the poisoned lock.
+                // down (and looked at by its embedder), which mustn't panic
+                // again on the locks the panic poisoned.
+                let sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                for space in &sh.spaces {
+                    space.clear_poison();
+                }
+                drop(sh);
                 self.shared.clear_poison();
                 let why = first_panic.get().map_or("unknown", String::as_str);
                 return Err(VcpuError::Backend(format!(
@@ -14111,7 +14117,7 @@ mod tests {
     fn smp_worker_panic_ends_the_run_with_an_error() {
         for after in [1, 7, 40, 200] {
             let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
+            let run = std::thread::spawn(move || {
                 let mut k = kernel_only();
                 k.set_ncpus(4);
                 k.panic_after_steps.store(after, Ordering::Relaxed);
@@ -14120,11 +14126,15 @@ mod tests {
                 let mut program = vec![NR_CLONE, NR_CLONE];
                 program.extend(std::iter::repeat_n(NR_GETPID, 5000));
                 let res = k.run(ScriptVcpu::boxed(program), mem);
+                // What's left can be looked at and torn down.
+                assert!(!k.shared.is_poisoned());
+                drop(k);
                 let _ = tx.send(res.map_err(|e| e.to_string()));
             });
             let res = rx
                 .recv_timeout(std::time::Duration::from_secs(30))
                 .expect("the run ends rather than hangs");
+            run.join().expect("nothing panics after the run");
             let err = res.expect_err("a panicked run is an error");
             assert!(err.contains("injected SMP worker panic"), "{err}");
         }
