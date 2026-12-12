@@ -4871,6 +4871,14 @@ impl Kernel {
                 cur: std::mem::take(&mut proc.info),
                 ..ServiceCtx::default()
             };
+            // Its vcpu is back in the kernel, here: a signal raised for it
+            // meanwhile (by its own syscall, or another task at the stand-in)
+            // is seen on the way back to user mode, and mustn't kick it — a
+            // kick is kept for the next run, which it would end at once, and
+            // a task kicked at every step (a `raise` at each one, say past
+            // `RLIMIT_CPU`) never got back to user code to take the signal.
+            // It's kept aside (in the emptied slot) until the step is over.
+            proc.info.kick = std::mem::take(&mut cx.cur.kick);
             // Leave a stand-in in the slot while the syscall is serviced
             // outside the lock: other workers service theirs concurrently and
             // must still see this task — a parent's `wait4` otherwise found a
@@ -5029,6 +5037,7 @@ impl Kernel {
                 || cx.cur.held()
                 || (self.rt_seen.load(std::sync::atomic::Ordering::Relaxed)
                     && sh.preempts(&cx.cur, self.ncpus));
+            cx.cur.kick = std::mem::take(&mut proc.info.kick);
             proc.info = cx.cur;
             // Blocked in a syscall: asleep, as the serial scheduler marks it
             // (what `/proc/<pid>/stat` shows; the SMP scheduler itself goes
