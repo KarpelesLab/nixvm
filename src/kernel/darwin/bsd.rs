@@ -16,6 +16,23 @@ const REMOVEDIR: u64 = 0x200;
 /// Darwin's `MAXPATHLEN`: what `F_GETPATH`'s buffer holds.
 const MAXPATHLEN: u64 = 1024;
 
+/// `ULF_WAKE_ALL`, `ULF_NO_ERRNO`: `ulock` flags.
+const ULF_WAKE_ALL: u64 = 0x100;
+const ULF_NO_ERRNO: u64 = 0x0100_0000;
+
+/// Whether `ulock` operation `op` is on a word shared between processes
+/// (`UL_COMPARE_AND_WAIT_SHARED`, `UL_UNFAIR_LOCK64_SHARED`,
+/// `UL_COMPARE_AND_WAIT64_SHARED`).
+const fn ulock_shared(op: u64) -> bool {
+    matches!(op & 0xff, 3 | 4 | 6)
+}
+
+/// Whether `ulock` operation `op` compares 64 bits (`UL_UNFAIR_LOCK64_SHARED`,
+/// `UL_COMPARE_AND_WAIT64`, `UL_COMPARE_AND_WAIT64_SHARED`).
+const fn ulock_wide(op: u64) -> bool {
+    matches!(op & 0xff, 4..=6)
+}
+
 /// `fd` as the `int` it is (sign-extended), the way Linux handlers read it.
 const fn int(fd: u64) -> u64 {
     fd as i32 as i64 as u64
@@ -297,13 +314,19 @@ impl Kernel {
             }
             sys::ULOCK_WAIT | sys::ULOCK_WAIT2 => self.darwin_ulock_wait(cx, nr, a, vcpu, mem),
             sys::ULOCK_WAKE => {
-                // ULF_WAKE_ALL, else one; FUTEX_WAKE | FUTEX_PRIVATE_FLAG.
-                let n = if a[0] & 0x100 != 0 {
+                // ULF_WAKE_ALL, else one (ULF_WAKE_THREAD's thread: any
+                // one); FUTEX_WAKE, private unless the operation is a
+                // shared one.
+                let n = if a[0] & ULF_WAKE_ALL != 0 {
                     i32::MAX as u64
                 } else {
                     1
                 };
-                Call::linux(Sysno::Futex, [a[1], 1 | 128, n, 0, 0, 0], Post::UlockWake)
+                let op = 1 | if ulock_shared(a[0]) { 0 } else { 128 };
+                let post = Post::UlockWake {
+                    no_errno: a[0] & ULF_NO_ERRNO != 0,
+                };
+                Call::linux(Sysno::Futex, [a[1], op, n, 0, 0, 0], post)
             }
             // The pthread features nixvm's kernel has: the workqueue's
             // dispatch function, fine priorities, bsdthread_ctl, setting a
@@ -869,8 +892,22 @@ impl Kernel {
                 frames.join(" ")
             ));
         }
-        // UL_COMPARE_AND_WAIT64 and its shared form compare 64 bits, which
-        // futexes don't; those wait on the low word.
+        let (shared, wide) = (ulock_shared(a[0]), ulock_wide(a[0]));
+        let post = Post::UlockWait {
+            addr: a[1],
+            private: !shared,
+            no_errno: a[0] & ULF_NO_ERRNO != 0,
+        };
+        // UL_COMPARE_AND_WAIT64 and its kin compare 64 bits, which futexes
+        // don't: the high word is compared here, the wait is on the low
+        // one (little-endian: at the address).
+        if wide
+            && mem
+                .read_u32(a[1] + 4)
+                .is_ok_and(|hi| u64::from(hi) != a[2] >> 32)
+        {
+            return Call::done(-11, post);
+        }
         let ns = if nr == sys::ULOCK_WAIT2 {
             a[3]
         } else {
@@ -888,11 +925,12 @@ impl Kernel {
             }
             s
         };
-        // FUTEX_WAIT | FUTEX_PRIVATE_FLAG.
+        // FUTEX_WAIT (| FUTEX_PRIVATE_FLAG).
+        let op = if shared { 0 } else { 128 };
         Call::linux(
             Sysno::Futex,
-            [a[1], 128, a[2] & 0xffff_ffff, timeout, 0, 0],
-            Post::UlockWait,
+            [a[1], op, a[2] & 0xffff_ffff, timeout, 0, 0],
+            post,
         )
     }
 }

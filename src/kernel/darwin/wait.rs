@@ -37,13 +37,6 @@ impl Kernel {
         )
     }
 
-    /// An absolute deadline in `mach_absolute_time` units (nanoseconds of
-    /// the monotonic clock), as a wait deadline.
-    pub(super) fn darwin_deadline_at(cx: &mut ServiceCtx, abs: u64) -> u128 {
-        let now = crate::clock::now_monotonic().as_nanos() as u64;
-        Self::darwin_deadline(cx, Some(abs.saturating_sub(now))).unwrap_or_default()
-    }
-
     /// Whether the caller's wait is past `deadline`.
     pub(super) fn darwin_expired(deadline: Option<u128>) -> bool {
         deadline.is_some_and(|d| poll::now_ns() >= d)

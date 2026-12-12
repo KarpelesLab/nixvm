@@ -179,10 +179,18 @@ pub(super) enum Post {
     Rlimit { user: u64 },
     /// `wait4`: the status at `user` carries a Linux signal number.
     Wait { user: u64 },
-    /// `ulock_wait`: a value that changed before the wait is no error.
-    UlockWait,
-    /// `ulock_wake`: no one woken is `ENOENT`.
-    UlockWake,
+    /// `ulock_wait` on the word at `addr` (`private`: not shared between
+    /// processes): a value that changed before the wait is no error; it
+    /// returns how many other threads still wait there (`os_unfair_lock`
+    /// keeps its waiters bit by it); `no_errno` (`ULF_NO_ERRNO`) returns an
+    /// error as `-errno`.
+    UlockWait {
+        addr: u64,
+        private: bool,
+        no_errno: bool,
+    },
+    /// `ulock_wake`: no one woken is `ENOENT` (`-ENOENT` with `no_errno`).
+    UlockWake { no_errno: bool },
     /// `gettimeofday`'s third argument: `mach_absolute_time` at `user`.
     TimeOfDay { user: u64 },
     /// `mach_vm_allocate`/`mach_vm_map` done here: the address to store
@@ -360,13 +368,31 @@ impl Kernel {
                 }
             }
             // The value had already changed: not an error to Darwin.
-            Post::UlockWait if ret == -11 => (0, 0, false),
+            Post::UlockWait { .. } if ret == -11 => (0, 0, false),
+            Post::UlockWait { no_errno: true, .. } | Post::UlockWake { no_errno: true }
+                if is_err(ret) =>
+            {
+                let e = abi::errno_from_linux(ret.unsigned_abs());
+                ((e as i64).wrapping_neg() as u64, 0, false)
+            }
             _ if is_err(ret) => bsd_err(ret),
-            Post::Bsd | Post::UlockWait => (ret as u64, 0, false),
+            Post::UlockWait { addr, private, .. } => {
+                // The other threads parked on the word, as XNU's count.
+                let key = if private {
+                    crate::kernel::futex::FutexKey::Private(cx.cur.mm, addr)
+                } else {
+                    Self::futex_key(cx, mem, addr, false)
+                };
+                (self.darwin_waiters(key) as u64, 0, false)
+            }
+            Post::Bsd => (ret as u64, 0, false),
             Post::Pid => (abi::pid_from_linux(ret) as u64, 0, false),
             Post::Ppid => (abi::pid_from_linux(ret).max(1) as u64, 0, false),
-            Post::UlockWake if ret == 0 => (abi::errno::ENOENT, 0, true),
-            Post::Zero | Post::UlockWake => (0, 0, false),
+            Post::UlockWake { no_errno: true } if ret == 0 => {
+                ((abi::errno::ENOENT as i64).wrapping_neg() as u64, 0, false)
+            }
+            Post::UlockWake { .. } if ret == 0 => (abi::errno::ENOENT, 0, true),
+            Post::Zero | Post::UlockWake { .. } => (0, 0, false),
             _ => self.darwin_convert(cx, call.post, ret, vcpu, mem),
         }
     }
@@ -497,8 +523,8 @@ impl Kernel {
             | Post::Ppid
             | Post::Mach
             | Post::Raw
-            | Post::UlockWait
-            | Post::UlockWake
+            | Post::UlockWait { .. }
+            | Post::UlockWake { .. }
             | Post::Redirect
             | Post::VmAddress { .. } => (ret as u64, 0, false),
         }

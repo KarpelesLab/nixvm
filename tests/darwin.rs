@@ -263,12 +263,26 @@ fn build_root(clang: &Path, ld: &Path, dir: &Path) -> PathBuf {
     root
 }
 
+/// The real-root tests run one at a time: each boots a macOS userland with
+/// its shared cache (a gigabyte of guest memory for the dispatch ones), and
+/// the hypervisor's guest memory is the host process's to share.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Run `argv` in `root` on rsemu: (exit code, stdout, stderr).
 fn boot(root: &Path, argv: &[&str]) -> (i32, String, String) {
+    boot_with(root, argv, 256 << 20)
+}
+
+/// [`boot`] with `mem` bytes of guest memory.
+fn boot_with(root: &Path, argv: &[&str], mem: u64) -> (i32, String, String) {
     let (out, err) = (Capture::default(), Capture::default());
     let outcome = Sandbox::builder()
         .arch(Arch::Aarch64)
-        .mem_bytes(256 << 20)
+        .mem_bytes(mem)
         .root_dir(root)
         .no_work_dir()
         .command(argv.iter().copied())
@@ -355,6 +369,7 @@ fn a_macos_root_runs_echo() {
         return;
     };
     let root = Path::new(&root);
+    let _one = one_at_a_time();
     let (code, out, err) = boot(root, &["/bin/echo", "hello"]);
     assert_eq!((code, out.as_str()), (0, "hello\n"), "stderr: {err}");
     let (code, out, err) = boot(root, &["/bin/ls", "/"]);
@@ -365,4 +380,86 @@ fn a_macos_root_runs_echo() {
     assert!(out.starts_with("Darwin "), "uname -a: {out}");
     let (code, out, err) = boot(root, &["/bin/sh", "-c", "echo $((1+2))"]);
     assert_eq!((code, out.as_str()), (0, "3\n"), "sh: {err}");
+}
+
+/// Tools of a real macOS userland that need threads, blocking waits,
+/// libdispatch, Mach IPC between threads, port sets and Mach timers
+/// (`NIXVM_DARWIN_ROOT`, as [`a_macos_root_runs_echo`]): `sw_vers`
+/// (Foundation, an in-process XPC connection), `date`, `find`, `plutil`
+/// (Swift's async main on a `CFRunLoop`), `perl`.
+#[test]
+fn a_macos_root_runs_dispatch_tools() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    let root = Path::new(&root);
+    let _one = one_at_a_time();
+    let mem = 1 << 30;
+    let (code, out, err) = boot_with(root, &["/usr/bin/sw_vers"], mem);
+    assert_eq!(code, 0, "sw_vers: {err}");
+    assert!(out.contains("ProductVersion:"), "sw_vers: {out}");
+    let (code, out, err) = boot_with(root, &["/bin/date", "+%Y"], mem);
+    assert_eq!(code, 0, "date: {err}");
+    assert!(
+        out.trim().parse::<u32>().is_ok_and(|y| y >= 2024),
+        "date: {out}"
+    );
+    let (code, out, err) = boot_with(root, &["/usr/bin/find", "/bin", "-name", "ls"], mem);
+    assert_eq!((code, out.as_str()), (0, "/bin/ls\n"), "find: {err}");
+    let plist = "/System/Library/CoreServices/SystemVersion.plist";
+    let (code, out, err) = boot_with(root, &["/usr/bin/plutil", "-p", plist], mem);
+    assert_eq!(code, 0, "plutil: {err}");
+    assert!(out.contains("\"ProductVersion\" =>"), "plutil: {out}");
+    let (code, out, err) = boot_with(root, &["/usr/bin/perl", "-e", "print 2"], mem);
+    assert_eq!((code, out.as_str()), (0, "2"), "perl: {err}");
+}
+
+/// `tests/darwin/threads.c` — pthreads with mutexes and condition variables,
+/// `os_unfair_lock`, a timed wait, a read/write lock, and libdispatch's
+/// groups, timers, semaphores, serial queues and `dispatch_apply` — built by
+/// the Mac's own clang (as arm64e and as arm64) and run against its own root
+/// (`NIXVM_DARWIN_ROOT=/` on a Mac; skipping elsewhere).
+#[test]
+fn threads_and_dispatch_run_on_a_macos_root() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    if root != "/" || !cfg!(target_os = "macos") {
+        eprintln!(
+            "threads.c is built against the Mac's own SDK: needs NIXVM_DARWIN_ROOT=/ on a Mac; skipping"
+        );
+        return;
+    }
+    let _one = one_at_a_time();
+    let dir = TempDir::new("threads");
+    let exe = dir.0.join("threads");
+    for arch in ["arm64e", "arm64"] {
+        run(Command::new("clang")
+            .args(["-arch", arch, "-O1", "-o"])
+            .arg(&exe)
+            .arg(src("threads.c")));
+        let (code, out, err) = boot_with(Path::new("/"), &[exe.to_str().unwrap()], 1 << 30);
+        eprintln!("{arch}: {out}{err}");
+        let want = [
+            "threads counter=4000 unfair=4000 joined=60",
+            "timedwait=60",
+            "group wait=0 total=5050",
+            "after+semaphore=0",
+            "serial order=10",
+            "rwlock writes=400",
+            "ping-pong rounds=50",
+            "apply total=28",
+            "done",
+        ];
+        let lines: Vec<&str> = out.lines().collect();
+        for w in want {
+            assert!(
+                lines.contains(&w),
+                "{arch}: missing `{w}` in:\n{out}\nstderr: {err}"
+            );
+        }
+        assert_eq!(code, 0, "{arch}: {out}{err}");
+    }
 }

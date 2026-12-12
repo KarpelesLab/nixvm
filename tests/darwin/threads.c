@@ -91,6 +91,41 @@ int main(void) {
     });
     printf("serial order=%d\n", order);
 
+    // A read/write lock under contention.
+    static pthread_rwlock_t rw = PTHREAD_RWLOCK_INITIALIZER;
+    static long shared_value;
+    dispatch_apply(8, q, ^(size_t i) {
+      for (int k = 0; k < 200; k++) {
+          if ((i + k) % 4 == 0) {
+              pthread_rwlock_wrlock(&rw);
+              shared_value++;
+              pthread_rwlock_unlock(&rw);
+          } else {
+              pthread_rwlock_rdlock(&rw);
+              long v = shared_value;
+              (void)v;
+              pthread_rwlock_unlock(&rw);
+          }
+      }
+    });
+    printf("rwlock writes=%ld\n", shared_value);
+
+    // A Mach semaphore handed between threads.
+    dispatch_semaphore_t ping = dispatch_semaphore_create(0), pong = dispatch_semaphore_create(0);
+    __block int rounds = 0;
+    dispatch_async(q, ^{
+      for (int k = 0; k < 50; k++) {
+          dispatch_semaphore_wait(ping, DISPATCH_TIME_FOREVER);
+          rounds++;
+          dispatch_semaphore_signal(pong);
+      }
+    });
+    for (int k = 0; k < 50; k++) {
+        dispatch_semaphore_signal(ping);
+        dispatch_semaphore_wait(pong, DISPATCH_TIME_FOREVER);
+    }
+    printf("ping-pong rounds=%d\n", rounds);
+
     __block int64_t applied = 0;
     dispatch_apply(8, q, ^(size_t i) {
       __atomic_fetch_add(&applied, (int64_t)i, __ATOMIC_SEQ_CST);
