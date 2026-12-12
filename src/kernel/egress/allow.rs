@@ -5,6 +5,7 @@ use std::fmt;
 use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use super::http1::{self, Http1};
 use super::sniff::{self, Sniff};
@@ -21,7 +22,15 @@ use super::{ConnOption, Datagram, Egress, HostConn, HostDgram, Link, Resolution,
 /// * **DNS**: only names on the list resolve (the backend's own
 ///   [`Egress::resolve`] first, else the guest's resolver over the
 ///   backend's UDP or TCP); every other name is `NXDOMAIN`. The addresses
-///   each allowed name resolved to are remembered.
+///   each allowed name resolved to are remembered: its `A`/`AAAA` records,
+///   and the `ipv4hint`/`ipv6hint` of its `HTTPS`/`SVCB` records in
+///   ServiceMode whose target is the name itself (`.`) or another allowed
+///   name (an AliasMode record carries none: its target is looked up, and
+///   allowed or not, on its own). Each is remembered for its DNS TTL, but
+///   at least 10 minutes from when it was last resolved or connected to and
+///   at most a day; at most 65,536 (address, name) pairs, the least
+///   recently used forgotten first. Only new connections look them up: one
+///   already let through is never cut off.
 /// * **TCP** reaches only those addresses, and on each connection the first
 ///   bytes the guest sends must name an allowed host that resolved to that
 ///   address: a TLS ClientHello's server name (SNI), or an HTTP/1.x
@@ -136,35 +145,129 @@ pub struct Allowlisted {
     seen: Arc<Mutex<Seen>>,
 }
 
-/// How many (address, name) pairs are remembered at most; past it, new
-/// addresses aren't (and can't be reached).
+/// How many (address, name) pairs are remembered at most; past it, the
+/// expired go first, then the least recently used.
 const MAX_SEEN: usize = 65_536;
+/// How long an address stays remembered at least: past its DNS TTL if
+/// that's shorter, and after each connection that names it. Only new
+/// connections look it up; one already let through is never affected.
+const TTL_FLOOR: Duration = Duration::from_mins(10);
+/// How long at most, whatever the TTL.
+const TTL_CEILING: Duration = Duration::from_hours(24);
 
-/// The addresses allowed names resolved to.
+/// When a remembered (address, name) pair expires, and when it was last
+/// learnt or used.
+#[derive(Debug, Clone, Copy)]
+struct Stamp {
+    expires: Duration,
+    used: Duration,
+}
+
+/// The addresses allowed names resolved to, until their DNS TTL (within
+/// [`TTL_FLOOR`] and [`TTL_CEILING`]) runs out; at most [`MAX_SEEN`] pairs.
+/// Times are [`crate::clock::now_monotonic`]'s.
 #[derive(Debug, Default)]
 struct Seen {
-    names: HashMap<IpAddr, BTreeSet<String>>,
+    names: HashMap<IpAddr, HashMap<String, Stamp>>,
     count: usize,
 }
 
+/// The time now, for [`Seen`].
+fn clock_now() -> Duration {
+    crate::clock::now_monotonic()
+}
+
 impl Seen {
-    fn learn(&mut self, name: &str, addrs: &[IpAddr]) {
+    /// `name` resolved to `addrs`, for `ttl` seconds, at `now`.
+    fn learn(&mut self, name: &str, addrs: &[IpAddr], ttl: u32, now: Duration) {
+        let keep = Duration::from_secs(u64::from(ttl)).clamp(TTL_FLOOR, TTL_CEILING);
         for a in addrs {
-            let a = canonical(*a);
-            let set = self.names.entry(a).or_default();
-            if !set.contains(name) && self.count < MAX_SEEN {
-                set.insert(name.to_string());
+            let names = self.names.entry(canonical(*a)).or_default();
+            let stamp = names.entry(name.to_string()).or_insert_with(|| {
                 self.count += 1;
-            }
+                Stamp {
+                    expires: now,
+                    used: now,
+                }
+            });
+            stamp.expires = stamp.expires.max(now + keep);
+            stamp.used = now;
+        }
+        if self.count > MAX_SEEN {
+            self.evict(now);
         }
     }
 
-    fn knows(&self, a: IpAddr) -> bool {
-        self.names.get(&a).is_some_and(|s| !s.is_empty())
+    /// Drop the expired pairs; if still too many, the least recently used
+    /// down to 7/8 of [`MAX_SEEN`] (so this runs rarely).
+    fn evict(&mut self, now: Duration) {
+        self.names.retain(|_, names| {
+            names.retain(|_, s| s.expires > now);
+            !names.is_empty()
+        });
+        self.count = self.names.values().map(HashMap::len).sum();
+        let keep = MAX_SEEN - MAX_SEEN / 8;
+        if self.count <= keep {
+            return;
+        }
+        let mut used: Vec<Duration> = self
+            .names
+            .values()
+            .flat_map(|n| n.values().map(|s| s.used))
+            .collect();
+        let drop = self.count - keep;
+        used.select_nth_unstable(drop - 1);
+        let cut = used[drop - 1];
+        // Everything used before `cut`, and as many used at `cut` as needed.
+        let mut ties = drop - used.iter().filter(|u| **u < cut).count();
+        self.names.retain(|_, names| {
+            names.retain(|_, s| {
+                if s.used < cut {
+                    return false;
+                }
+                if s.used == cut && ties > 0 {
+                    ties -= 1;
+                    return false;
+                }
+                true
+            });
+            !names.is_empty()
+        });
+        self.count -= drop;
     }
 
-    fn resolved_to(&self, name: &str, a: IpAddr) -> bool {
-        self.names.get(&a).is_some_and(|s| s.contains(name))
+    /// Whether some allowed name resolved to `a` and hasn't expired.
+    fn knows(&self, a: IpAddr, now: Duration) -> bool {
+        self.names
+            .get(&a)
+            .is_some_and(|n| n.values().any(|s| s.expires > now))
+    }
+
+    /// Whether `name` resolved to `a` and hasn't expired; if so, a use: it
+    /// stays at least [`TTL_FLOOR`] from now.
+    fn resolved_to(&mut self, name: &str, a: IpAddr, now: Duration) -> bool {
+        let Some(s) = self.names.get_mut(&a).and_then(|n| n.get_mut(name)) else {
+            return false;
+        };
+        if s.expires <= now {
+            return false;
+        }
+        s.expires = s.expires.max(now + TTL_FLOOR);
+        s.used = now;
+        true
+    }
+
+    /// Learn what answer `a` to a query for an allowed name gives: its
+    /// addresses, and the address hints of its `SVCB`/`HTTPS` records (in
+    /// ServiceMode, for the name itself or for another allowed one; an
+    /// AliasMode record has none, its target is looked up by itself).
+    fn learn_answer(&mut self, list: &NameAllowlist, a: &dns::Answer, now: Duration) {
+        self.learn(&a.name, &a.addrs, a.ttl, now);
+        for s in &a.services {
+            if !s.alias && (s.target.is_empty() || s.target == a.name || list.allows(&s.target)) {
+                self.learn(&a.name, &s.hints, s.ttl, now);
+            }
+        }
     }
 }
 
@@ -201,7 +304,7 @@ impl Egress for Allowlisted {
             return Ok(Box::new(DnsFilter::new(self, inner)));
         }
         let addr = ip_of(ip, v6);
-        if !locked(&self.seen).knows(addr) {
+        if !locked(&self.seen).knows(addr, clock_now()) {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 "no allowed name resolved to this address",
@@ -237,12 +340,12 @@ impl Egress for Allowlisted {
         }
         let r = self.inner.resolve(name, qtype);
         match &r {
-            Resolution::Addresses(a) => locked(&self.seen).learn(name, a),
+            Resolution::Addresses(a) => locked(&self.seen).learn(name, a, dns::TTL, clock_now()),
             Resolution::Response(m) => {
                 if let Some(a) = dns::parse_answer(m)
                     && a.name == name
                 {
-                    locked(&self.seen).learn(name, &a.addrs);
+                    locked(&self.seen).learn_answer(&self.list, &a, clock_now());
                 }
             }
             _ => {}
@@ -267,7 +370,12 @@ fn expect(pending: &mut VecDeque<(u16, String)>, id: u16, name: String) {
 }
 
 /// Learn the addresses an answer to one of `pending` gives.
-fn learn_from(pending: &mut VecDeque<(u16, String)>, seen: &Mutex<Seen>, msg: &[u8]) {
+fn learn_from(
+    pending: &mut VecDeque<(u16, String)>,
+    seen: &Mutex<Seen>,
+    list: &NameAllowlist,
+    msg: &[u8],
+) {
     let Some(a) = dns::parse_answer(msg) else {
         return;
     };
@@ -276,7 +384,7 @@ fn learn_from(pending: &mut VecDeque<(u16, String)>, seen: &Mutex<Seen>, msg: &[
         .position(|(id, name)| *id == a.id && *name == a.name)
     {
         pending.remove(i);
-        locked(seen).learn(&a.name, &a.addrs);
+        locked(seen).learn_answer(list, &a, clock_now());
     }
 }
 
@@ -303,7 +411,7 @@ impl HostDgram for DnsOnlyDgram {
     fn recv_from(&mut self) -> io::Result<Option<Datagram>> {
         let d = self.inner.recv_from()?;
         if let Some((_, _, 53, msg)) = &d {
-            learn_from(&mut self.pending, &self.seen, msg);
+            learn_from(&mut self.pending, &self.seen, &self.list, msg);
         }
         Ok(d)
     }
@@ -379,7 +487,7 @@ impl HostConn for DnsFilter {
             self.from_up.extend_from_slice(&buf[..n]);
         }
         while let Some(m) = dns::take_frame(&mut self.from_up) {
-            learn_from(&mut self.pending, &self.seen, &m);
+            learn_from(&mut self.pending, &self.seen, &self.list, &m);
         }
         Ok(n)
     }
@@ -434,7 +542,7 @@ struct NamedConn {
 /// Whether a connection (or request) to `addr` naming `s` may go on.
 fn allowed(list: &NameAllowlist, seen: &Mutex<Seen>, addr: IpAddr, s: &Sniff) -> bool {
     match s {
-        Sniff::Name(n) => list.allows(n) && locked(seen).resolved_to(n, addr),
+        Sniff::Name(n) => list.allows(n) && locked(seen).resolved_to(n, addr, clock_now()),
         Sniff::NoName | Sniff::NeedMore => list.by_address,
     }
 }
@@ -582,7 +690,7 @@ impl HostConn for NamedConn {
 #[cfg(test)]
 mod tests {
     use super::super::dns::tests::{query, rcode_and_addrs};
-    use super::super::qtype::{A, AAAA};
+    use super::super::qtype::{A, AAAA, HTTPS};
     use super::super::sniff::tests::client_hello_for;
     use super::*;
 
@@ -828,5 +936,123 @@ mod tests {
             .unwrap();
         let r = c.send(&dns::framed(&query(2, "no.test", A, false)));
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// A backend answering `HTTPS` queries: each name one record.
+    #[derive(Debug)]
+    struct Hinted;
+    impl Egress for Hinted {
+        fn connect_tcp(&self, _: [u8; 16], _: bool, _: u16) -> io::Result<Box<dyn HostConn>> {
+            Ok(Box::new(Rec(Arc::default())))
+        }
+        fn open_udp(&self) -> io::Result<Box<dyn HostDgram>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn resolve(&self, name: &str, _: u16) -> Resolution {
+            let (prio, target, last) = match name {
+                "h.test" => (1, "", 10),
+                "t.test" => (1, "cdn.test", 11),
+                "u.test" => (1, "evil.test", 12),
+                "al.test" => (0, "evil.test", 13),
+                _ => return Resolution::Pass,
+            };
+            let hints = [
+                IpAddr::from([192, 0, 2, last]),
+                "2001:db8::5".parse().unwrap(),
+            ];
+            Resolution::Response(dns::tests::https_answer(1, name, prio, target, &hints, 300))
+        }
+    }
+
+    fn v4(last: u8) -> [u8; 16] {
+        let mut a = [0u8; 16];
+        a[..4].copy_from_slice(&[192, 0, 2, last]);
+        a
+    }
+
+    #[test]
+    fn https_records_teach_their_hints() {
+        let mut l = NameAllowlist::new();
+        for n in ["h.test", "t.test", "u.test", "al.test", "cdn.test"] {
+            l = l.allow(n).unwrap();
+        }
+        let e = l.wrap(Box::new(Hinted));
+        for n in ["h.test", "t.test", "u.test", "al.test"] {
+            assert!(matches!(e.resolve(n, HTTPS), Resolution::Response(_)));
+        }
+        let now = clock_now();
+        let mut seen = locked(&e.seen);
+        // ServiceMode for the name itself: both hints, for that name.
+        assert!(seen.resolved_to("h.test", ip_of(v4(10), false), now));
+        assert!(seen.resolved_to("h.test", "2001:db8::5".parse().unwrap(), now));
+        assert!(!seen.resolved_to("cdn.test", ip_of(v4(10), false), now));
+        // For another allowed name: learnt, for the name asked about (the
+        // one a client then names in its SNI).
+        assert!(seen.resolved_to("t.test", ip_of(v4(11), false), now));
+        // For a name off the list, or AliasMode: nothing.
+        assert!(!seen.knows(ip_of(v4(12), false), now));
+        assert!(!seen.knows(ip_of(v4(13), false), now));
+        drop(seen);
+        assert!(e.connect_tcp(v4(10), false, 443).is_ok());
+        assert!(e.connect_tcp(v4(12), false, 443).is_err());
+    }
+
+    #[test]
+    fn remembered_addresses_expire_by_ttl_with_a_floor() {
+        let a = IpAddr::from([198, 51, 100, 9]);
+        let t0 = Duration::from_secs(1000);
+        let mut s = Seen::default();
+        // A TTL of 5 s is kept for the floor; one of 2 h for 2 h.
+        s.learn("short.test", &[a], 5, t0);
+        s.learn("long.test", &[a], 7200, t0);
+        let later = t0 + TTL_FLOOR.checked_sub(Duration::from_secs(1)).unwrap();
+        assert!(s.knows(a, later) && s.resolved_to("short.test", a, t0 + Duration::from_secs(6)));
+        // That use moved it on: a floor from then.
+        assert!(s.resolved_to("short.test", a, t0 + TTL_FLOOR));
+        let gone = t0 + TTL_FLOOR * 3;
+        assert!(!s.resolved_to("short.test", a, gone));
+        assert!(s.resolved_to("long.test", a, gone));
+        assert!(!s.knows(a, t0 + Duration::from_secs(7200) + TTL_FLOOR * 3));
+        // A huge TTL is capped.
+        s.learn("huge.test", &[a], u32::MAX, t0);
+        assert!(!s.resolved_to("huge.test", a, t0 + TTL_CEILING + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn the_table_is_bounded_and_drops_the_least_recently_used() {
+        let mut s = Seen::default();
+        let t = |i: u64| Duration::from_secs(i);
+        let addr = |i: u32| IpAddr::from(i.to_be_bytes());
+        // An early address, then kept in use. (TTLs long enough that none
+        // expires here.)
+        let day = 86_400;
+        s.learn("busy.test", &[addr(0)], day, t(0));
+        for i in 1..=MAX_SEEN as u32 {
+            s.learn("x.test", &[addr(i)], day, t(u64::from(i)));
+            if i % 1000 == 0 {
+                assert!(s.resolved_to("busy.test", addr(0), t(u64::from(i))));
+            }
+        }
+        let keep = MAX_SEEN - MAX_SEEN / 8;
+        assert_eq!(s.count, keep);
+        assert_eq!(s.count, s.names.values().map(HashMap::len).sum::<usize>());
+        let now = t(MAX_SEEN as u64);
+        // The newest is there, and the one in use; the oldest unused went.
+        assert!(s.knows(addr(MAX_SEEN as u32), now));
+        assert!(s.knows(addr(0), now));
+        assert!(!s.knows(addr(1), now));
+        // Still learning past the cap: nothing is ever refused for room.
+        s.learn("new.test", &[addr(u32::MAX)], 60, now);
+        assert!(s.resolved_to("new.test", addr(u32::MAX), now));
+        // All learnt at once (ties): exactly enough go.
+        let mut s = Seen::default();
+        s.learn("old.test", &[addr(1)], 1, t(0));
+        let far = t(0) + TTL_CEILING;
+        for i in 2..=MAX_SEEN as u32 + 1 {
+            s.learn("x.test", &[addr(i)], day, far);
+        }
+        assert!(!s.names.contains_key(&addr(1)), "expired");
+        assert_eq!(s.count, keep);
+        assert_eq!(s.count, s.names.values().map(HashMap::len).sum::<usize>());
     }
 }

@@ -15,7 +15,7 @@ const CLASS_IN: u16 = 1;
 /// The `OPT` pseudo-record type (EDNS).
 const TYPE_OPT: u16 = 41;
 /// The TTL of the addresses a [`Resolution::Addresses`] answer carries.
-const TTL: u32 = 60;
+pub(super) const TTL: u32 = 60;
 /// A DNS header's size.
 const HEADER: usize = 12;
 /// What a UDP answer may hold without EDNS.
@@ -266,13 +266,83 @@ fn skip_name(msg: &[u8], mut at: usize) -> Option<usize> {
 
 /// What a resolver's answer says: its ID, its question and the `A`/`AAAA`
 /// addresses among its answer records (a `CNAME` chain's end included: they
-/// are what the question's name leads to).
+/// are what the question's name leads to), and its `SVCB`/`HTTPS` records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Answer {
     pub id: u16,
     pub name: String,
     pub qtype: u16,
     pub addrs: Vec<IpAddr>,
+    /// The smallest TTL of the address records (0 without any), seconds.
+    pub ttl: u32,
+    /// The `SVCB` and `HTTPS` records (RFC 9460) among its answers.
+    pub services: Vec<Service>,
+}
+
+/// An `SVCB` or `HTTPS` record (RFC 9460), as far as addresses go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Service {
+    /// AliasMode (priority 0): `target` stands for the owner name, and the
+    /// record carries no parameters.
+    pub alias: bool,
+    /// The TargetName in presentation form (see [`name_text`]); empty for
+    /// `.`, which in ServiceMode means the owner name itself.
+    pub target: String,
+    /// Its `ipv4hint` and `ipv6hint` addresses.
+    pub hints: Vec<IpAddr>,
+    /// The record's TTL, seconds.
+    pub ttl: u32,
+}
+
+/// `SVCB` and `HTTPS` record types; their `ipv4hint` and `ipv6hint` keys.
+const TYPE_SVCB: u16 = 64;
+const TYPE_HTTPS: u16 = 65;
+const KEY_IPV4HINT: u16 = 4;
+const KEY_IPV6HINT: u16 = 6;
+
+/// An `SVCB`/`HTTPS` record's data; `None` if malformed.
+fn service(data: &[u8], ttl: u32) -> Option<Service> {
+    let priority = u16_at(data, 0)?;
+    // The TargetName: uncompressed (RFC 9460 section 2.2).
+    let mut at = 2;
+    let mut labels: Vec<&[u8]> = Vec::new();
+    loop {
+        let len = usize::from(*data.get(at)?);
+        if len == 0 {
+            at += 1;
+            break;
+        }
+        if len > 63 || at - 2 + len + 1 > MAX_NAME {
+            return None;
+        }
+        labels.push(data.get(at + 1..at + 1 + len)?);
+        at += 1 + len;
+    }
+    let mut hints = Vec::new();
+    while at < data.len() {
+        let key = u16_at(data, at)?;
+        let len = usize::from(u16_at(data, at + 2)?);
+        let value = data.get(at + 4..at + 4 + len)?;
+        at += 4 + len;
+        match key {
+            KEY_IPV4HINT if !value.is_empty() && len % 4 == 0 => {
+                hints.extend(value.as_chunks::<4>().0.iter().map(|c| IpAddr::from(*c)));
+            }
+            KEY_IPV6HINT if !value.is_empty() && len % 16 == 0 => {
+                hints.extend(value.as_chunks::<16>().0.iter().map(|c| IpAddr::from(*c)));
+            }
+            KEY_IPV4HINT | KEY_IPV6HINT => return None,
+            _ => {}
+        }
+    }
+    let alias = priority == 0;
+    Some(Service {
+        alias,
+        target: name_text(&labels),
+        // AliasMode's parameters are to be ignored.
+        hints: if alias { Vec::new() } else { hints },
+        ttl,
+    })
 }
 
 /// Parse `msg` as a response with one question. `None` for anything else.
@@ -303,10 +373,13 @@ pub(super) fn parse_answer(msg: &[u8]) -> Option<Answer> {
     let qtype = u16_at(msg, at)?;
     at += 4;
     let mut addrs = Vec::new();
+    let mut ttl = u32::MAX;
+    let mut services = Vec::new();
     for _ in 0..ancount {
         at = skip_name(msg, at)?;
         let ty = u16_at(msg, at)?;
         let class = u16_at(msg, at + 2)?;
+        let rr_ttl = u32::from(u16_at(msg, at + 4)?) << 16 | u32::from(u16_at(msg, at + 6)?);
         let rdlen = usize::from(u16_at(msg, at + 8)?);
         let data = msg.get(at + 10..at + 10 + rdlen)?;
         at += 10 + rdlen;
@@ -316,14 +389,20 @@ pub(super) fn parse_answer(msg: &[u8]) -> Option<Answer> {
         match (ty, data.len()) {
             (A, 4) => addrs.push(IpAddr::from(<[u8; 4]>::try_from(data).ok()?)),
             (AAAA, 16) => addrs.push(IpAddr::from(<[u8; 16]>::try_from(data).ok()?)),
-            _ => {}
+            (TYPE_SVCB | TYPE_HTTPS, _) => services.extend(service(data, rr_ttl)),
+            _ => continue,
+        }
+        if matches!(ty, A | AAAA) {
+            ttl = ttl.min(rr_ttl);
         }
     }
     Some(Answer {
         id,
         name: name_text(&labels),
         qtype,
+        ttl: if addrs.is_empty() { 0 } else { ttl },
         addrs,
+        services,
     })
 }
 
@@ -374,6 +453,99 @@ pub(crate) mod tests {
     pub(crate) fn rcode_and_addrs(m: &[u8]) -> (u8, Vec<IpAddr>) {
         let a = parse_answer(m).expect("an answer");
         ((m[3] & 0xf), a.addrs)
+    }
+
+    /// An answer to an `HTTPS` query `id` for `name`: one record of
+    /// `priority` for `target` (`""` for `.`) with `hints` (as `ipv4hint`
+    /// and `ipv6hint`), and a TTL of `ttl`.
+    pub(crate) fn https_answer(
+        id: u16,
+        name: &str,
+        priority: u16,
+        target: &str,
+        hints: &[IpAddr],
+        ttl: u32,
+    ) -> Vec<u8> {
+        let q = parse_query(&query(id, name, TYPE_HTTPS, false)).unwrap();
+        let mut m = build(&q, NOERROR, &[], 65535);
+        m[7] = 1;
+        let mut data = priority.to_be_bytes().to_vec();
+        for label in target.split('.').filter(|l| !l.is_empty()) {
+            data.push(label.len() as u8);
+            data.extend_from_slice(label.as_bytes());
+        }
+        data.push(0);
+        data.extend_from_slice(&[0, 1, 0, 3, 2, b'h', b'2']); // alpn=h2
+        for (key, v6) in [(KEY_IPV4HINT, false), (KEY_IPV6HINT, true)] {
+            let v: Vec<u8> = hints
+                .iter()
+                .filter(|a| a.is_ipv6() == v6)
+                .flat_map(|a| match a {
+                    IpAddr::V4(a) => a.octets().to_vec(),
+                    IpAddr::V6(a) => a.octets().to_vec(),
+                })
+                .collect();
+            if !v.is_empty() {
+                data.extend_from_slice(&key.to_be_bytes());
+                data.extend_from_slice(&(v.len() as u16).to_be_bytes());
+                data.extend_from_slice(&v);
+            }
+        }
+        m.extend_from_slice(&[0xc0, 12]);
+        m.extend_from_slice(&TYPE_HTTPS.to_be_bytes());
+        m.extend_from_slice(&CLASS_IN.to_be_bytes());
+        m.extend_from_slice(&ttl.to_be_bytes());
+        m.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        m.extend_from_slice(&data);
+        m
+    }
+
+    #[test]
+    fn https_records_give_their_hints_and_target() {
+        let hints: Vec<IpAddr> = vec!["192.0.2.1".parse().unwrap(), "2001:db8::2".parse().unwrap()];
+        let m = https_answer(3, "svc.test", 1, "", &hints, 300);
+        let a = parse_answer(&m).unwrap();
+        assert_eq!((a.name.as_str(), a.qtype), ("svc.test", TYPE_HTTPS));
+        assert!(a.addrs.is_empty() && a.ttl == 0);
+        assert_eq!(
+            a.services,
+            vec![Service {
+                alias: false,
+                target: String::new(),
+                hints: hints.clone(),
+                ttl: 300
+            }]
+        );
+        // AliasMode: a target, no hints.
+        let m = https_answer(3, "svc.test", 0, "Other.Test", &[], 60);
+        let s = &parse_answer(&m).unwrap().services[0];
+        assert!(s.alias && s.target == "other.test" && s.hints.is_empty());
+        // A malformed hint drops the record, not the answer; a cut answer
+        // doesn't parse.
+        let mut m = https_answer(3, "svc.test", 1, "", &hints[..1], 60);
+        let n = m.len();
+        m[n - 5] = 3; // ipv4hint's length: 3
+        assert_eq!(parse_answer(&m).unwrap().services, Vec::new());
+        let m = https_answer(3, "svc.test", 1, "", &hints, 60);
+        for cut in 0..m.len() {
+            assert!(parse_answer(&m[..cut]).is_none(), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn an_answer_has_its_smallest_address_ttl() {
+        let q = parse_query(&query(1, "t.test", A, false)).unwrap();
+        let mut m = build(
+            &q,
+            NOERROR,
+            &["1.1.1.1".parse().unwrap(), "1.1.1.2".parse().unwrap()],
+            512,
+        );
+        // The second record's TTL: 7.
+        let n = m.len();
+        m[n - 10..n - 6].copy_from_slice(&7u32.to_be_bytes());
+        let a = parse_answer(&m).unwrap();
+        assert_eq!((a.addrs.len(), a.ttl), (2, 7));
     }
 
     #[test]

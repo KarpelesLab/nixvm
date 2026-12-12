@@ -33,11 +33,22 @@ impl Egress for Mapped {
     fn open_udp(&self) -> std::io::Result<Box<dyn HostDgram>> {
         HostEgress.open_udp()
     }
-    fn resolve(&self, name: &str, _: u16) -> Resolution {
-        if name == "allowed.test" || name == "other.test" {
-            Resolution::Addresses(vec![IpAddr::from(SERVER)])
-        } else {
-            Resolution::Pass
+    fn resolve(&self, name: &str, ty: u16) -> Resolution {
+        match name {
+            "allowed.test" | "other.test" => Resolution::Addresses(vec![IpAddr::from(SERVER)]),
+            // Its address only as an HTTPS record's ipv4hint.
+            "hinted.test" if ty == qtype::HTTPS => {
+                Resolution::Response(crate::kernel::egress::dns::tests::https_answer(
+                    1,
+                    name,
+                    1,
+                    "",
+                    &[IpAddr::from(SERVER)],
+                    300,
+                ))
+            }
+            "hinted.test" => Resolution::Addresses(Vec::new()),
+            _ => Resolution::Pass,
         }
     }
 }
@@ -65,9 +76,14 @@ impl Guest {
 
     /// Ask the guest's resolver for `name`: the rcode and addresses.
     fn lookup(&mut self, name: &str) -> (u8, Vec<IpAddr>) {
+        self.lookup_type(name, qtype::A)
+    }
+
+    /// The same for a record type `ty`.
+    fn lookup_type(&mut self, name: &str, ty: u16) -> (u8, Vec<IpAddr>) {
         const MSG_DONTWAIT: u64 = 0x40;
         let fd = self.socket(2);
-        let q = crate::kernel::egress::dns::tests::query(0x4242, name, qtype::A, false);
+        let q = crate::kernel::egress::dns::tests::query(0x4242, name, ty, false);
         self.mem.write(BUF, &q).unwrap();
         write_sockaddr_in(&mut self.mem, SA, RESOLVER, 53);
         let n = self.sys(Sysno::Sendto, [fd, BUF, q.len() as u64, 0, SA, 16]);
@@ -166,4 +182,26 @@ fn an_allowlist_reaches_allowed_names_only() {
     write_sockaddr_in(&mut g.mem, SA, SERVER, 443);
     let r = g.sys(Sysno::Sendto, [fd, BUF, 4, 0, SA, 16]);
     assert_eq!(r, err(Errno::EPERM));
+}
+
+#[test]
+fn an_https_records_hints_are_reachable() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (mut k, mem, v, cx) = setup();
+    let list = NameAllowlist::new().allow("hinted.test").unwrap();
+    k.set_egress(Box::new(list.wrap(Box::new(Mapped(port)))));
+    let mut g = Guest { k, mem, v, cx };
+
+    // No A record: the address is only in the HTTPS record's hint, as a
+    // client supporting them (Chrome, curl) would use it.
+    assert_eq!(g.lookup("hinted.test"), (0, Vec::new()));
+    assert_eq!(g.lookup_type("hinted.test", qtype::HTTPS).0, 0);
+    let hello = crate::kernel::egress::sniff::tests::client_hello_for("hinted.test");
+    let fd = g.connect();
+    let (mut peer, _) = listener.accept().unwrap();
+    assert_eq!(g.write(fd, &hello), hello.len() as i64);
+    let mut got = vec![0u8; hello.len()];
+    peer.read_exact(&mut got).unwrap();
+    assert_eq!(got, hello);
 }
