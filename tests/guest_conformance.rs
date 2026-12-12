@@ -51,6 +51,7 @@ const PROGRAMS: &[&str] = &[
     "wine_abi",
     "compat32",
     "exit_race",
+    "exit_storm",
     "compat32_insn",
     "unix_scm",
     "ptrace_ia32",
@@ -482,6 +483,22 @@ fn threads_of_an_exiting_process_stay_dead_on_several_cpus() {
                 "interp={interp}:\n{out}"
             );
         }
+    }
+}
+
+/// A process killed while its many threads run on many CPUs, then reaped by
+/// its parent at once (issue #31): a dead leader still finishing on its CPU
+/// was reaped from under it, and its CPU's thread panicked ("dispatched task
+/// is in the table") on 40 runs of 45. More CPUs than the guest has threads,
+/// to have every thread out running.
+#[test]
+fn a_process_killed_on_many_cpus_is_reaped_once_its_cpus_let_go() {
+    let Some(root) = built() else { return };
+    for _ in 0..3 {
+        let env = [("NIXVM_CPUS", "16")];
+        let out = text(&run(root, "exit_storm", &[], &env, "300"));
+        assert!(out.contains("ncpus=16"), "NIXVM_CPUS not read:\n{out}");
+        assert!(out.lines().any(|l| l == "PASS"), "{out}");
     }
 }
 

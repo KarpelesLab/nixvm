@@ -17,8 +17,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicU64, AtomicUsize};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 
 use crate::abi::Arch;
 use crate::abi::arch::{self, Sysno};
@@ -1545,6 +1546,9 @@ struct Dispatched {
     epoch: u64,
     /// [`Shared::wakes`] when it was dispatched.
     wakes: u64,
+    /// Its vcpu's [`Kicker`], to cut the run short when the run as a whole
+    /// is over.
+    kick: Kicker,
 }
 
 /// What the SMP scheduler does when every task is blocked and nothing is in
@@ -1581,6 +1585,7 @@ fn run_slice_smp(
     kernel: &Kernel,
     slice_cap: u32,
     i: usize,
+    serial: u64,
     mut vcpu: Box<dyn Vcpu>,
     space: &Arc<Mutex<GuestMemory>>,
 ) -> (usize, Box<dyn Vcpu>, SliceOutcome) {
@@ -1610,7 +1615,7 @@ fn run_slice_smp(
     // any user code runs (see `ProcInfo::signal_resume`).
     let mut resumed = {
         let mut sh = kernel.shared.lock().unwrap();
-        if is_zombie(&sh, i) {
+        if is_dead(&sh, i, serial) {
             return (i, vcpu, SliceOutcome::Ended);
         }
         // A tracer changed its registers while it was stopped in user mode.
@@ -1620,6 +1625,10 @@ fn run_slice_smp(
         sh.procs[i].as_ref().is_some_and(|p| p.info.signal_resume)
     };
     loop {
+        // Another CPU's thread panicked: the run is over.
+        if kernel.cpu_failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return (i, vcpu, SliceOutcome::Ended);
+        }
         // Step start, for CPU-time accounting (charged in `smp_service_step`).
         let step_start = crate::clock::now_monotonic().as_nanos();
         // ---- run phase: no kernel lock held ----
@@ -1648,7 +1657,7 @@ fn run_slice_smp(
             // last look (memory → kernel lock is the lock order).
             if mem.kill_gen != kills {
                 kills = mem.kill_gen;
-                if is_zombie(&kernel.shared.lock().unwrap(), i) {
+                if is_dead(&kernel.shared.lock().unwrap(), i, serial) {
                     return (i, vcpu, SliceOutcome::Ended);
                 }
             }
@@ -1697,10 +1706,11 @@ fn run_slice_smp(
             // Likewise a sibling's `exit_group` while this ran without the
             // lock (a KVM run): the exit is a dead thread's, not to be
             // serviced in the space that exit tore down.
-            if mem.kill_gen != kills && is_zombie(&kernel.shared.lock().unwrap(), i) {
+            if mem.kill_gen != kills && is_dead(&kernel.shared.lock().unwrap(), i, serial) {
                 return (i, vcpu, SliceOutcome::Ended);
             }
-            let step = kernel.smp_service_step(i, exit, vcpu.as_mut(), &mut mem, step_start);
+            let step =
+                kernel.smp_service_step(i, serial, exit, vcpu.as_mut(), &mut mem, step_start);
             // This task's own `execve` is its new image, and its own
             // `exit_group` ends it below.
             image = mem.exec_gen;
@@ -1730,11 +1740,24 @@ fn run_slice_smp(
     }
 }
 
-/// Whether task slot `i` is a zombie: killed, or exited.
-fn is_zombie(sh: &Shared, i: usize) -> bool {
+/// What a caught panic said (its `&str` or `String` payload).
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(no message)".into())
+}
+
+/// Whether the task `serial` dispatched to slot `i` is dead: killed, or
+/// exited — or gone from its slot altogether (reaped, and the slot maybe
+/// taken by another task), which [`Process::settled`] keeps from happening
+/// while it is out on a worker, but which a worker meets by dropping the task
+/// rather than running whatever is in the slot now.
+fn is_dead(sh: &Shared, i: usize, serial: u64) -> bool {
     sh.procs[i]
         .as_ref()
-        .is_some_and(|p| matches!(p.info.run, RunState::Zombie(_)))
+        .is_none_or(|p| p.info.serial != serial || matches!(p.info.run, RunState::Zombie(_)))
 }
 
 /// A guest task (process or thread): its vcpu and per-task state. Its address
@@ -2083,6 +2106,14 @@ pub struct Kernel {
     nvidia: std::sync::OnceLock<nvidia::NvState>,
     /// Whether any service is installed, readable without its lock.
     has_services: std::sync::atomic::AtomicBool,
+    /// An SMP scheduler thread panicked: the run is over, and every other
+    /// CPU's thread drops what it runs at its next step instead of waiting
+    /// on state the panicking one left half-done ([`Kernel::schedule_smp`]).
+    cpu_failed: std::sync::atomic::AtomicBool,
+    /// Test hook: an SMP service step panics (with the kernel lock held, as
+    /// in issue #31) once this many more steps have begun; 0 never.
+    #[cfg(test)]
+    panic_after_steps: AtomicU64,
     /// The pipe subsystem (`pipes`), peeled out of the coarse [`Shared`] lock
     /// onto its own sibling lock (step B4) so a pipe read/write holds only this
     /// lock and other tasks' non-pipe syscalls run concurrently on `shared`
@@ -2797,6 +2828,9 @@ impl Kernel {
             #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
             nvidia: std::sync::OnceLock::new(),
             has_services: std::sync::atomic::AtomicBool::new(false),
+            cpu_failed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            panic_after_steps: AtomicU64::new(0),
             pipes: Mutex::new(Vec::new()),
             pollfds: Mutex::new(PollFds::default()),
             ptys: Mutex::new(pty::Ptys::default()),
@@ -4281,13 +4315,19 @@ impl Kernel {
     /// slices. In-place servicing makes that automatic within a slice.
     #[allow(clippy::too_many_lines)] // the worker pool + scheduler loop reads best as one unit
     fn schedule_smp(&self) -> Result<i32, VcpuError> {
-        // Work handed to a worker: run a slice for this vcpu on this address
-        // space. `Stop` drains the pool at shutdown.
+        // Work handed to a worker: run a slice for the task in this slot (by
+        // its serial) with this vcpu on this address space. `Stop` drains the
+        // pool at shutdown.
         enum Work {
-            Run(usize, Box<dyn Vcpu>, Arc<Mutex<GuestMemory>>),
+            Run(usize, u64, Box<dyn Vcpu>, Arc<Mutex<GuestMemory>>),
             Stop,
         }
-        type Done = (usize, Box<dyn Vcpu>, SliceOutcome);
+        // What a worker hands back: its slice's end, or that it panicked
+        // running the slot's slice (and lost the vcpu).
+        enum Done {
+            Slice(usize, Box<dyn Vcpu>, SliceOutcome),
+            Panicked(usize),
+        }
 
         let nworkers = self.ncpus;
         // `slice_cap` is fixed for the run; snapshot it so workers need no lock
@@ -4298,6 +4338,10 @@ impl Kernel {
             .map(|_| Arc::new((Mutex::new(VecDeque::new()), Condvar::new())))
             .collect();
         let (done_tx, done_rx) = mpsc::channel::<Done>();
+        // What the first thread to panic said, for the run's error: the
+        // panics that follow are mostly others finding the locks it held
+        // poisoned.
+        let first_panic = std::sync::OnceLock::<String>::new();
 
         // Share `&Kernel` across the workers; each services its own guest's
         // syscall in place under the coarse kernel lock (`self.shared`, the "big
@@ -4312,25 +4356,42 @@ impl Kernel {
             for home in &queues {
                 let q = Arc::clone(home);
                 let out = done_tx.clone();
+                let first_panic = &first_panic;
                 scope.spawn(move || {
                     loop {
                         let work = {
                             let (lock, cv) = &*q;
-                            let mut g = lock.lock().unwrap();
+                            let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
                             loop {
                                 if let Some(w) = g.pop_front() {
                                     break w;
                                 }
-                                g = cv.wait(g).unwrap();
+                                g = cv.wait(g).unwrap_or_else(PoisonError::into_inner);
                             }
                         };
                         match work {
                             Work::Stop => break,
-                            Work::Run(id, vcpu, space) => {
-                                let mut done = run_slice_smp(kernel, slice_cap, id, vcpu, &space);
-                                // Back to the scheduler, maybe to another worker
-                                // next: its registers come home first.
-                                done.1.detach();
+                            Work::Run(id, serial, vcpu, space) => {
+                                // A panic here ends the run with an error
+                                // rather than this thread: the scheduler still
+                                // hears of the slice, so it never waits for
+                                // it forever (issue #31).
+                                let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                    let mut done =
+                                        run_slice_smp(kernel, slice_cap, id, serial, vcpu, &space);
+                                    // Back to the scheduler, maybe to another
+                                    // worker next: its registers come home first.
+                                    done.1.detach();
+                                    done
+                                }));
+                                let done = match ran {
+                                    Ok((i, vcpu, outcome)) => Done::Slice(i, vcpu, outcome),
+                                    Err(payload) => {
+                                        let _ = first_panic.set(panic_text(payload.as_ref()));
+                                        kernel.cpu_failed.store(true, Ordering::Relaxed);
+                                        Done::Panicked(id)
+                                    }
+                                };
                                 if out.send(done).is_err() {
                                     break;
                                 }
@@ -4342,9 +4403,11 @@ impl Kernel {
             drop(done_tx);
 
             // Route a run to its worker (see `ProcInfo::home_cpu`).
-            let push_run = |w: usize, i: usize, vcpu, space| {
+            let push_run = |w: usize, i: usize, serial: u64, vcpu, space| {
                 let (lock, cv) = &*queues[w];
-                lock.lock().unwrap().push_back(Work::Run(i, vcpu, space));
+                lock.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_back(Work::Run(i, serial, vcpu, space));
                 cv.notify_one();
             };
             // The workers running a slice now. One at a time each, so the
@@ -4370,209 +4433,246 @@ impl Kernel {
             let mut wakes_seen: u64 = 0;
             let mut inflight = 0usize;
             let mut stalled = false;
-            let outcome = loop {
-                self.run_services();
-                // Fill idle workers with runnable tasks (kernel lock held only
-                // for the dispatch decision, not while awaiting results).
-                let dispatch = {
-                    let mut sh = self.shared.lock().unwrap();
-                    self.enforce_time_limits(&mut sh);
-                    if let Some(code) = sh.pid1_code() {
-                        break Ok(code);
-                    }
-                    self.rebalance_cpu_weights(&mut sh);
-                    let mut batch = Vec::new();
-                    while inflight + batch.len() < nworkers {
-                        let idle = |i: usize, p: &ProcInfo| {
-                            !busy[p.home_cpu(i, nworkers)] && !dispatched.contains_key(&i)
-                        };
-                        let Some(i) = sh.pick_smp_runnable(&blocked_at, epoch, nworkers, &idle)
-                        else {
-                            break;
-                        };
-                        let mm = sh.procs[i].as_ref().unwrap().info.mm;
-                        let space = Arc::clone(&sh.spaces[mm]);
-                        let wakes = sh.wakes;
-                        let p = sh.procs[i].as_mut().unwrap();
-                        let w = p.info.home_cpu(i, nworkers);
-                        p.info.cpu = w as u16;
-                        busy[w] = true;
-                        dispatched.insert(
-                            i,
-                            Dispatched {
-                                serial: p.info.serial,
-                                worker: w,
-                                epoch,
-                                wakes,
-                            },
-                        );
-                        let vcpu = p.vcpu.take().unwrap();
-                        p.info.kick = Kicker(vcpu.kicker());
-                        batch.push((w, i, vcpu, space));
-                    }
-                    batch
-                };
-                for (w, i, vcpu, space) in dispatch {
-                    push_run(w, i, vcpu, space);
-                    inflight += 1;
-                }
-
-                if inflight == 0 {
-                    // Nothing runnable and nothing in flight. Decide under the
-                    // kernel lock, mirroring the serial scheduler's stall logic.
-                    let action = {
-                        let sh = self.shared.lock().unwrap();
-                        if !sh.any_running() {
-                            break Ok(sh.pid1_code().unwrap_or(0));
+            // The scheduler itself panicking (say on a kernel lock a worker's
+            // panic poisoned) ends the run with an error too, after the
+            // workers are stopped below: unwinding out of the scope instead
+            // would wait forever on the idle ones to finish.
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                loop {
+                    self.run_services();
+                    // Fill idle workers with runnable tasks (kernel lock held only
+                    // for the dispatch decision, not while awaiting results).
+                    let dispatch = {
+                        let mut sh = self.shared.lock().unwrap();
+                        self.enforce_time_limits(&mut sh);
+                        if let Some(code) = sh.pid1_code() {
+                            break Ok(code);
                         }
-                        // A pending timed wait (poll/epoll timeout, setTimeout)
-                        // isn't a deadlock — it just needs the wall clock to
-                        // advance. Sleep to the earliest deadline, then force a
-                        // retry so the waiter re-checks its now-passed deadline.
-                        if let Some(dl) = sh.earliest_deadline() {
-                            StallAction::SleepUntil(dl)
-                        } else if self.host_io_pending() {
-                            // A live host connection may still deliver data
-                            // asynchronously (an in-flight HTTP response, a GPU
-                            // event a task waits on). There
-                            // is no host-side wakeup into this cooperative loop,
-                            // so poll for it — a short sleep, then a retry round
-                            // that re-checks socket readiness — rather than
-                            // mistaking the wait for a deadlock.
-                            StallAction::SleepUntil(poll::now_ns() + self.stall_sleep_cap())
-                        } else if !stalled {
-                            // No timer: catch a lost futex wake / a child that
-                            // became a zombie with one forced retry round before
-                            // declaring deadlock.
-                            StallAction::Retry
-                        } else {
-                            StallAction::Deadlock
+                        self.rebalance_cpu_weights(&mut sh);
+                        let mut batch = Vec::new();
+                        while inflight + batch.len() < nworkers {
+                            let idle = |i: usize, p: &ProcInfo| {
+                                !busy[p.home_cpu(i, nworkers)] && !dispatched.contains_key(&i)
+                            };
+                            let Some(i) = sh.pick_smp_runnable(&blocked_at, epoch, nworkers, &idle)
+                            else {
+                                break;
+                            };
+                            let mm = sh.procs[i].as_ref().unwrap().info.mm;
+                            let space = Arc::clone(&sh.spaces[mm]);
+                            let wakes = sh.wakes;
+                            let p = sh.procs[i].as_mut().unwrap();
+                            let w = p.info.home_cpu(i, nworkers);
+                            p.info.cpu = w as u16;
+                            busy[w] = true;
+                            dispatched.insert(
+                                i,
+                                Dispatched {
+                                    serial: p.info.serial,
+                                    worker: w,
+                                    epoch,
+                                    wakes,
+                                    kick: Kicker::default(),
+                                },
+                            );
+                            let vcpu = p.vcpu.take().unwrap();
+                            p.info.kick = Kicker(vcpu.kicker());
+                            if let Some(d) = dispatched.get_mut(&i) {
+                                d.kick = p.info.kick.clone();
+                            }
+                            batch.push((w, i, p.info.serial, vcpu, space));
+                        }
+                        batch
+                    };
+                    for (w, i, serial, vcpu, space) in dispatch {
+                        push_run(w, i, serial, vcpu, space);
+                        inflight += 1;
+                    }
+
+                    if inflight == 0 {
+                        // Nothing runnable and nothing in flight. Decide under the
+                        // kernel lock, mirroring the serial scheduler's stall logic.
+                        let action = {
+                            let sh = self.shared.lock().unwrap();
+                            if !sh.any_running() {
+                                break Ok(sh.pid1_code().unwrap_or(0));
+                            }
+                            // A pending timed wait (poll/epoll timeout, setTimeout)
+                            // isn't a deadlock — it just needs the wall clock to
+                            // advance. Sleep to the earliest deadline, then force a
+                            // retry so the waiter re-checks its now-passed deadline.
+                            if let Some(dl) = sh.earliest_deadline() {
+                                StallAction::SleepUntil(dl)
+                            } else if self.host_io_pending() {
+                                // A live host connection may still deliver data
+                                // asynchronously (an in-flight HTTP response, a GPU
+                                // event a task waits on). There
+                                // is no host-side wakeup into this cooperative loop,
+                                // so poll for it — a short sleep, then a retry round
+                                // that re-checks socket readiness — rather than
+                                // mistaking the wait for a deadlock.
+                                StallAction::SleepUntil(poll::now_ns() + self.stall_sleep_cap())
+                            } else if !stalled {
+                                // No timer: catch a lost futex wake / a child that
+                                // became a zombie with one forced retry round before
+                                // declaring deadlock.
+                                StallAction::Retry
+                            } else {
+                                StallAction::Deadlock
+                            }
+                        };
+                        match action {
+                            StallAction::SleepUntil(dl) => {
+                                let now = poll::now_ns();
+                                if dl > now {
+                                    // Short enough that a VM-wide time limit still
+                                    // fires, and that live host I/O is re-checked.
+                                    let ns = (dl - now).min(self.stall_sleep_cap()) as u64;
+                                    self.idle_sleep(ns);
+                                }
+                                stalled = false;
+                                epoch += 1;
+                            }
+                            StallAction::Retry => {
+                                stalled = true;
+                                epoch += 1;
+                            }
+                            StallAction::Deadlock => {
+                                break Err(VcpuError::Backend(
+                                    "deadlock: every task is blocked".into(),
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Await one slice result (kernel lock released while we wait, so
+                    // other workers keep servicing).
+                    let Ok(done) = done_rx.recv() else {
+                        break Err(VcpuError::Backend("the CPU threads are gone".into()));
+                    };
+                    inflight -= 1;
+                    let (i, vcpu, out) = match done {
+                        Done::Slice(i, vcpu, out) => (i, vcpu, out),
+                        Done::Panicked(i) => {
+                            if let Some(d) = dispatched.remove(&i) {
+                                busy[d.worker] = false;
+                            }
+                            break Err(VcpuError::Backend("a CPU thread panicked".into()));
                         }
                     };
-                    match action {
-                        StallAction::SleepUntil(dl) => {
-                            let now = poll::now_ns();
-                            if dl > now {
-                                // Short enough that a VM-wide time limit still
-                                // fires, and that live host I/O is re-checked.
-                                let ns = (dl - now).min(self.stall_sleep_cap()) as u64;
-                                self.idle_sleep(ns);
+                    let mut sh = self.shared.lock().unwrap();
+                    let run = dispatched.remove(&i);
+                    if let Some(d) = &run {
+                        busy[d.worker] = false;
+                    }
+                    let ran = run.as_ref().map(|d| d.serial);
+                    // A wake (`unpark_all`) from any task since the last result
+                    // is progress, even if the task that woke blocked again.
+                    if sh.wakes != wakes_seen {
+                        wakes_seen = sh.wakes;
+                        epoch += 1;
+                        stalled = false;
+                    }
+                    // The task this ran for exited and was reaped while the result was
+                    // on its way, and the slot may already hold a new task (a fork
+                    // takes the lowest free slot). That one has a vcpu of its own: this
+                    // one goes, and nothing here is about the new task.
+                    if sh.procs[i]
+                        .as_ref()
+                        .is_none_or(|p| Some(p.info.serial) != ran || p.vcpu.is_some())
+                    {
+                        drop(vcpu);
+                        if let SliceOutcome::Err(e) = out {
+                            break Err(e);
+                        }
+                        epoch += 1;
+                        stalled = false;
+                        continue;
+                    }
+                    // Re-attach the vcpu to its task slot — unless the task was
+                    // *reaped while in flight*. A task's own worker services its
+                    // `exit` in place, marking it a `Zombie` under the kernel lock
+                    // before shipping the vcpu back here; in that window a sibling's
+                    // `wait4`/`waitid` (also under the kernel lock) can reap the
+                    // zombie and clear its slot to `None`. The orphaned vcpu is then
+                    // simply dropped: the task is gone. Only a just-exited task can
+                    // hit this (a runnable/blocked task is never a reap target), but
+                    // guarding every arm keeps the invariant local.
+                    let reattach = |sh: &mut Shared, vcpu| {
+                        if let Some(p) = sh.procs[i].as_mut() {
+                            p.vcpu = Some(vcpu);
+                            p.info.kick = Kicker::default();
+                        }
+                    };
+                    match out {
+                        SliceOutcome::Err(e) => {
+                            reattach(&mut sh, vcpu);
+                            break Err(e);
+                        }
+                        SliceOutcome::Blocked(made_progress) => {
+                            reattach(&mut sh, vcpu);
+                            // Its last look at what it waits for was taken while
+                            // it ran, so only progress made before it was
+                            // dispatched is known to have been seen. If any other
+                            // came while it was in flight — another slice's
+                            // result, or a wake by a task on another CPU — it
+                            // parks at its dispatch epoch, which is already past,
+                            // and looks again; parked at the current one, a wake
+                            // landing after its look was lost, and with the
+                            // waker blocked too the machine was taken for
+                            // deadlocked.
+                            let d = run.expect("a dispatched run");
+                            let quiet = epoch == d.epoch && sh.wakes == d.wakes;
+                            if made_progress {
+                                epoch += 1;
+                                stalled = false;
                             }
-                            stalled = false;
-                            epoch += 1;
+                            // Parked at the (post-progress) epoch: it won't re-run
+                            // until some *later* progress advances the epoch.
+                            blocked_at.insert(i, if quiet { epoch } else { d.epoch });
                         }
-                        StallAction::Retry => {
-                            stalled = true;
-                            epoch += 1;
-                        }
-                        StallAction::Deadlock => {
-                            break Err(VcpuError::Backend(
-                                "deadlock: every task is blocked".into(),
-                            ));
-                        }
-                    }
-                    continue;
-                }
-
-                // Await one slice result (kernel lock released while we wait, so
-                // other workers keep servicing).
-                let (i, vcpu, out) = done_rx.recv().expect("workers outlive the scheduler");
-                inflight -= 1;
-                let mut sh = self.shared.lock().unwrap();
-                let run = dispatched.remove(&i);
-                if let Some(d) = &run {
-                    busy[d.worker] = false;
-                }
-                let ran = run.as_ref().map(|d| d.serial);
-                // A wake (`unpark_all`) from any task since the last result
-                // is progress, even if the task that woke blocked again.
-                if sh.wakes != wakes_seen {
-                    wakes_seen = sh.wakes;
-                    epoch += 1;
-                    stalled = false;
-                }
-                // The task this ran for exited and was reaped while the result was
-                // on its way, and the slot may already hold a new task (a fork
-                // takes the lowest free slot). That one has a vcpu of its own: this
-                // one goes, and nothing here is about the new task.
-                if sh.procs[i]
-                    .as_ref()
-                    .is_none_or(|p| Some(p.info.serial) != ran || p.vcpu.is_some())
-                {
-                    drop(vcpu);
-                    if let SliceOutcome::Err(e) = out {
-                        break Err(e);
-                    }
-                    epoch += 1;
-                    stalled = false;
-                    continue;
-                }
-                // Re-attach the vcpu to its task slot — unless the task was
-                // *reaped while in flight*. A task's own worker services its
-                // `exit` in place, marking it a `Zombie` under the kernel lock
-                // before shipping the vcpu back here; in that window a sibling's
-                // `wait4`/`waitid` (also under the kernel lock) can reap the
-                // zombie and clear its slot to `None`. The orphaned vcpu is then
-                // simply dropped: the task is gone. Only a just-exited task can
-                // hit this (a runnable/blocked task is never a reap target), but
-                // guarding every arm keeps the invariant local.
-                let reattach = |sh: &mut Shared, vcpu| {
-                    if let Some(p) = sh.procs[i].as_mut() {
-                        p.vcpu = Some(vcpu);
-                        p.info.kick = Kicker::default();
-                    }
-                };
-                match out {
-                    SliceOutcome::Err(e) => {
-                        reattach(&mut sh, vcpu);
-                        break Err(e);
-                    }
-                    SliceOutcome::Blocked(made_progress) => {
-                        reattach(&mut sh, vcpu);
-                        // Its last look at what it waits for was taken while
-                        // it ran, so only progress made before it was
-                        // dispatched is known to have been seen. If any other
-                        // came while it was in flight — another slice's
-                        // result, or a wake by a task on another CPU — it
-                        // parks at its dispatch epoch, which is already past,
-                        // and looks again; parked at the current one, a wake
-                        // landing after its look was lost, and with the
-                        // waker blocked too the machine was taken for
-                        // deadlocked.
-                        let d = run.expect("a dispatched run");
-                        let quiet = epoch == d.epoch && sh.wakes == d.wakes;
-                        if made_progress {
+                        SliceOutcome::Ended => {
+                            reattach(&mut sh, vcpu);
                             epoch += 1;
                             stalled = false;
                         }
-                        // Parked at the (post-progress) epoch: it won't re-run
-                        // until some *later* progress advances the epoch.
-                        blocked_at.insert(i, if quiet { epoch } else { d.epoch });
-                    }
-                    SliceOutcome::Ended => {
-                        reattach(&mut sh, vcpu);
-                        epoch += 1;
-                        stalled = false;
-                    }
-                    SliceOutcome::Yielded | SliceOutcome::Preempted => {
-                        // Still runnable; make it immediately re-dispatchable.
-                        reattach(&mut sh, vcpu);
-                        blocked_at.remove(&i);
-                        epoch += 1;
-                        stalled = false;
+                        SliceOutcome::Yielded | SliceOutcome::Preempted => {
+                            // Still runnable; make it immediately re-dispatchable.
+                            reattach(&mut sh, vcpu);
+                            blocked_at.remove(&i);
+                            epoch += 1;
+                            stalled = false;
+                        }
                     }
                 }
-            };
+            }))
+            .unwrap_or_else(|payload| {
+                let _ = first_panic.set(panic_text(payload.as_ref()));
+                self.cpu_failed.store(true, Ordering::Relaxed);
+                Err(VcpuError::Backend("the SMP scheduler panicked".into()))
+            });
+            let failed = self.cpu_failed.load(Ordering::Relaxed);
+            if failed {
+                // Cut the others' runs short: each drops its task at its next
+                // step (see `cpu_failed`), and a run that can't be kicked ends
+                // at its preemption quantum.
+                for d in dispatched.values() {
+                    d.kick.kick();
+                }
+            }
 
             // Drain any still-in-flight slices so their vcpus are returned and
             // the workers go idle before we stop them (a slice that errored/
             // exited may have left siblings running). A drained task may already
             // have been reaped (see the re-attach note above), so tolerate a
-            // `None` slot.
+            // `None` slot. After a panic the kernel lock may be poisoned; what it
+            // guards is past saving, but the vcpus still go home.
             while inflight > 0 {
-                if let Ok((i, vcpu, _)) = done_rx.recv() {
+                if let Ok(Done::Slice(i, vcpu, _)) = done_rx.recv() {
                     let ran = dispatched.remove(&i).map(|d| d.serial);
-                    if let Some(p) = self.shared.lock().unwrap().procs[i].as_mut()
+                    let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(p) = sh.procs[i].as_mut()
                         && Some(p.info.serial) == ran
                         && p.vcpu.is_none()
                     {
@@ -4584,8 +4684,19 @@ impl Kernel {
             }
             // One Stop per worker, into its own queue; the scope joins them.
             for q in &queues {
-                q.0.lock().unwrap().push_back(Work::Stop);
+                q.0.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_back(Work::Stop);
                 q.1.notify_one();
+            }
+            if failed {
+                // The run is over; what's left of the kernel is only torn
+                // down, which mustn't panic again on the poisoned lock.
+                self.shared.clear_poison();
+                let why = first_panic.get().map_or("unknown", String::as_str);
+                return Err(VcpuError::Backend(format!(
+                    "a CPU thread panicked, ending the run: {why}"
+                )));
             }
             outcome
         })
@@ -4607,6 +4718,7 @@ impl Kernel {
     fn smp_service_step(
         &self,
         i: usize,
+        serial: u64,
         exit: Exit,
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
@@ -4627,18 +4739,39 @@ impl Kernel {
             // with it by the address-space lock: wait out the other's step
             // if it has them checked out (a step never blocks in place).
             let mut sh = loop {
+                // Another CPU's thread panicked, maybe with these tables
+                // checked out: they won't come back.
+                if self.cpu_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    return SliceStep::Ended;
+                }
                 let sh = self.shared.lock().unwrap();
-                let info = &sh.procs[i]
-                    .as_ref()
-                    .expect("dispatched task is in the table")
-                    .info;
+                #[cfg(test)]
+                {
+                    let left = &self.panic_after_steps;
+                    let n = left.load(Ordering::Relaxed);
+                    if n != 0
+                        && left
+                            .compare_exchange(n, n - 1, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                        && n == 1
+                    {
+                        panic!("injected SMP worker panic");
+                    }
+                }
+                // Gone from the table (see [`is_dead`]): nothing to service.
+                let Some(p) = sh.procs[i].as_ref().filter(|p| p.info.serial == serial) else {
+                    return SliceStep::Ended;
+                };
+                let info = &p.info;
                 if sh.file_tables[info.files].is_some() && sh.cwd_tables[info.fs].is_some() {
                     break sh;
                 }
                 drop(sh);
                 std::thread::yield_now();
             };
-            let mut proc = sh.procs[i].take().expect("dispatched task is in the table");
+            let mut proc = sh.procs[i]
+                .take()
+                .expect("checked above, under the same lock");
             // Own the task's per-step servicing state. `yield_now`/`block`/
             // `exec_ok` start clear so we observe only this step's value (the
             // serial path resets them likewise).
@@ -13967,6 +14100,34 @@ mod tests {
                 .any(|p| p.info.pid == 2),
             "the forked child exists in the process table"
         );
+    }
+
+    /// A CPU thread that panics (here, with the kernel lock held, which
+    /// poisons it for every other one) ends the run with an error naming the
+    /// panic, promptly: issue #31's run hung for good instead, its other
+    /// threads panicking on the poisoned lock and the scheduler waiting on
+    /// them forever.
+    #[test]
+    fn smp_worker_panic_ends_the_run_with_an_error() {
+        for after in [1, 7, 40, 200] {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut k = kernel_only();
+                k.set_ncpus(4);
+                k.panic_after_steps.store(after, Ordering::Relaxed);
+                let mem = GuestMemory::new(0x1_0000, 16 * PAGE);
+                // Four tasks, each with plenty of syscalls left to make.
+                let mut program = vec![NR_CLONE, NR_CLONE];
+                program.extend(std::iter::repeat_n(NR_GETPID, 5000));
+                let res = k.run(ScriptVcpu::boxed(program), mem);
+                let _ = tx.send(res.map_err(|e| e.to_string()));
+            });
+            let res = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the run ends rather than hangs");
+            let err = res.expect_err("a panicked run is an error");
+            assert!(err.contains("injected SMP worker panic"), "{err}");
+        }
     }
 
     #[test]
