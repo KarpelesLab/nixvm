@@ -18,6 +18,7 @@
 mod files;
 mod fs;
 mod memory;
+mod ns;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -944,15 +945,6 @@ impl Kernel {
         if self.nvidia.get().is_some() {
             return Some("NVIDIA devices".into());
         }
-        if !self.time_offsets.lock().unwrap().is_empty() {
-            return Some("time namespaces".into());
-        }
-        if self.pids.lock().unwrap().count() != 0 {
-            return Some("PID namespaces".into());
-        }
-        if !self.cgroups.lock().unwrap().is_pristine() {
-            return Some("cgroups".into());
-        }
         None
     }
 
@@ -966,14 +958,8 @@ impl Kernel {
         if let Some(why) = p.seccomp.snapshot_blocker() {
             return Some(why);
         }
-        Some(if p.ns != super::ns::NsProxy::default() {
-            "namespaces"
-        } else if p.root != "/" {
-            "a chroot"
-        } else if !p.futex_waitv.is_empty() || p.futex_pi {
+        Some(if !p.futex_waitv.is_empty() || p.futex_pi {
             "a futex_waitv or priority-inheritance futex wait"
-        } else if p.frozen {
-            "a frozen cgroup"
         } else {
             return None;
         })
@@ -1069,13 +1055,13 @@ impl Kernel {
         }
         // The filesystems first (vfs is taken before `sh`'s state is used,
         // and released before it is locked, so no lock order is crossed).
-        let (mounts, fs_list, shm_fs, names, needs) = {
+        let (tables, fs_list, shm_fs, names, needs) = {
             let mut vfs = self.vfs.lock().unwrap();
-            let mounts = vfs.snapshot_mounts().map_err(unsupported)?;
-            let names = ipc::NodeNames::new(&mut vfs, &mounts);
+            let tables = vfs.snapshot_tables();
+            let names = ipc::NodeNames::new(&mut vfs, &tables.filesystems);
             let mut fs_list = Vec::new();
             let mut needs = Vec::new();
-            for (point, fs) in &mounts {
+            for (point, fs) in &tables.filesystems {
                 let g = fs.lock().unwrap();
                 let Some(r) = g.snapshot_ref() else {
                     return Err(unsupported(format!(
@@ -1087,14 +1073,10 @@ impl Kernel {
                 fs_list.push((point.clone(), fs::kind_name(&r), Arc::clone(fs)));
             }
             let shm_fs = Self::capture_shm_fs(&vfs, &fs_list)?;
-            (mounts, fs_list, shm_fs, names, needs)
+            (tables, fs_list, shm_fs, names, needs)
         };
-        drop(mounts);
 
         let mut sh = self.shared.lock().unwrap();
-        if sh.uts_namespaces.keys().any(|&k| k != 0) || sh.next_ns_id != 0 {
-            return Err(unsupported("namespaces"));
-        }
         if !sh.stdin_buf.is_empty() {
             return Err(unsupported("buffered terminal input"));
         }
@@ -1201,9 +1183,6 @@ impl Kernel {
             let c = sh.cwd_tables[slot]
                 .as_ref()
                 .ok_or_else(|| SnapshotError::Busy("a filesystem context is checked out".into()))?;
-            if c.root != "/" {
-                return Err(unsupported("a chroot"));
-            }
             fs_contexts[idx as usize] = Some(img::FsCtxImage {
                 cwd: c.cwd.clone(),
                 umask: c.umask,
@@ -1391,6 +1370,7 @@ impl Kernel {
             });
         }
         let task_state = self.task_state_image(&live, now_unix, &mut rlimits);
+        let ns_img = self.capture_ns(&sh, &live, &tables);
         let mut spaces_out = vec![None; mm_map.len()];
         let mut space_arcs = vec![None; mm_map.len()];
         let mut mem_bytes = 0;
@@ -1447,12 +1427,15 @@ impl Kernel {
             fs_contexts,
             ofds,
             pipes,
-            mounts: fs_list
+            // Namespace 0's (all of them, for an older reader, when there's
+            // no other: then `NsImage::mounts` holds every namespace's).
+            mounts: tables
+                .mounts
                 .iter()
-                .enumerate()
-                .map(|(n, (point, _, _))| img::MountImage {
-                    point: point.clone(),
-                    fs: n as u32,
+                .filter(|m| m.ns == 0)
+                .map(|m| img::MountImage {
+                    point: m.point.clone(),
+                    fs: m.fs as u32,
                 })
                 .collect(),
             next_pid: sh.next_pid,
@@ -1534,6 +1517,9 @@ impl Kernel {
         if let Some(ts) = &task_state {
             out.record(kind::TASK_STATE, true, ts)?;
         }
+        if let Some(n) = &ns_img {
+            out.record(kind::NAMESPACES, true, n)?;
+        }
         for (index, (point, kind_name, fs)) in fs_list.iter().enumerate() {
             let g = fs.lock().unwrap();
             let mut tree = img::FsTree {
@@ -1557,6 +1543,10 @@ impl Kernel {
                     out.record(kind::FS_TREE, true, &tree)?;
                 }
                 Some(SnapRef::Synthetic(_)) => out.record(kind::FS_TREE, true, &tree)?,
+                Some(SnapRef::Cgroup { root }) => {
+                    tree.cgroup_root = Some(root);
+                    out.record(kind::FS_TREE, true, &tree)?;
+                }
                 Some(SnapRef::Source(src)) => {
                     tree.source = Some(fs::source_image_digested(&src, opts.image_digests));
                     out.record(kind::FS_TREE, true, &tree)?;
@@ -1635,6 +1625,7 @@ impl Kernel {
                     kind::MANIFEST
                         | kind::MACHINE
                         | kind::TASK_STATE
+                        | kind::NAMESPACES
                         | kind::FS_TREE
                         | kind::FILE_DATA
                         | kind::PAGES
@@ -1764,6 +1755,17 @@ impl Kernel {
         } else {
             None
         };
+        // Namespaces and cgroups (area namespaces), if any.
+        let ns_img = if c.kind == kind::NAMESPACES {
+            let n: img::NsImage =
+                decode_compat(&c.data, "namespaces", img::NS_COMPAT, |n: &img::NsImage| {
+                    n.compat
+                })?;
+            c = next()?;
+            Some(n)
+        } else {
+            None
+        };
         while c.kind == kind::FS_TREE || c.kind == kind::FILE_DATA {
             if c.kind == kind::FS_TREE {
                 let t: img::FsTree =
@@ -1842,7 +1844,29 @@ impl Kernel {
         };
         let cgroups = crate::fs::CgroupTree::shared();
         let mut mounts = MountTable::new();
-        for m in &machine.mounts {
+        // Every namespace's mounts (area namespaces), else namespace 0's.
+        let ns_mounts: Vec<(u32, &str)> = match ns_img.as_ref().filter(|n| !n.mounts.is_empty()) {
+            Some(n) => n.mounts.iter().map(|m| (m.fs, m.point.as_str())).collect(),
+            None => machine
+                .mounts
+                .iter()
+                .map(|m| (m.fs, m.point.as_str()))
+                .collect(),
+        };
+        // Each filesystem once, made where it's first mounted.
+        let mut made: Vec<Option<Box<dyn crate::fs::MountFs>>> = (0..nfs).map(|_| None).collect();
+        let mut seen = vec![false; nfs];
+        for &(index, point) in &ns_mounts {
+            let slot = seen
+                .get_mut(index as usize)
+                .ok_or_else(|| corrupt("a mount of no filesystem"))?;
+            if std::mem::replace(slot, true) {
+                continue;
+            }
+            let m = img::MountImage {
+                point: point.to_string(),
+                fs: index,
+            };
             let t = trees
                 .get(m.fs as usize)
                 .and_then(Option::as_ref)
@@ -1864,7 +1888,7 @@ impl Kernel {
                 }
                 "cgroup2" => Box::new(crate::fs::CgroupFs::new(
                     Arc::clone(&cgroups),
-                    crate::fs::cgroupfs::ROOT,
+                    t.cgroup_root.unwrap_or(crate::fs::cgroupfs::ROOT),
                 )),
                 #[cfg(any(unix, nixvm_linux))]
                 "overlay" => Box::new(crate::fs::Overlay::new(
@@ -1918,7 +1942,28 @@ impl Kernel {
                     )));
                 }
             };
-            mounts.mount(m.point.clone(), fs);
+            made[index as usize] = Some(fs);
+        }
+        match ns_img.as_ref().filter(|n| !n.mounts.is_empty()) {
+            Some(n) => {
+                let counters = |i: usize| n.mount_counters.get(i).copied().unwrap_or(0);
+                mounts
+                    .restore_tables(
+                        made,
+                        &ns::mount_records(&n.mounts),
+                        [counters(0), counters(1), counters(2)],
+                    )
+                    .map_err(corrupt)?;
+            }
+            None => {
+                for m in &machine.mounts {
+                    let fs = made
+                        .get_mut(m.fs as usize)
+                        .and_then(Option::take)
+                        .ok_or_else(|| corrupt("a filesystem mounted twice"))?;
+                    mounts.mount(m.point.clone(), fs);
+                }
+            }
         }
 
         let mut kernel = Kernel::new(arch, mounts);
@@ -2078,6 +2123,7 @@ impl Kernel {
         )?;
         kernel.load_task_state(&machine, task_state.as_ref())?;
         ipc::load_shm(&mut kernel, &machine, shm_frames)?;
+        kernel.load_ns(ns_img.as_ref())?;
         kernel.net.get_mut().unwrap().reattach(egress);
         Ok(Restored {
             kernel,

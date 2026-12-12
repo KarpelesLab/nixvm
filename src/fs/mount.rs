@@ -141,6 +141,36 @@ pub struct MountTable {
     next_resolved: usize,
 }
 
+/// The mount tables as a snapshot records them
+/// ([`MountTable::snapshot_tables`]).
+pub(crate) struct MountTables {
+    /// Each filesystem once: the first mount point it's at, and it.
+    pub filesystems: Vec<(String, Arc<Mutex<Box<dyn MountFs>>>)>,
+    pub mounts: Vec<MountRecord>,
+    /// Only namespace 0, each filesystem mounted once, no flags,
+    /// propagation or pivots: what [`MountTable::mount`] alone makes again.
+    pub plain: bool,
+    /// `pivot_root`s, peer groups, detached mounts so far.
+    pub counters: [u32; 3],
+}
+
+/// One mount of [`MountTables`].
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct MountRecord {
+    pub ns: u32,
+    pub point: String,
+    /// Its filesystem: an index into [`MountTables::filesystems`].
+    pub fs: usize,
+    pub subdir: String,
+    pub guest: bool,
+    pub read_only: bool,
+    pub locked: bool,
+    pub pivot_side: u32,
+    pub peer: u32,
+    pub master: u32,
+    pub unbindable: bool,
+}
+
 /// How many paths [`MountTable::resolved`] keeps.
 const RESOLVED: usize = 8;
 
@@ -176,48 +206,123 @@ impl MountTable {
         Self::default()
     }
 
-    /// The mounts as a snapshot records them (docs/snapshot.md): each mount
-    /// point, in mount order, with its filesystem — or what the table holds
-    /// that snapshots don't cover yet (namespaces, binds, guest mounts,
-    /// mount flags, a `chroot`, files in the shared-memory filesystem).
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn snapshot_mounts(
-        &self,
-    ) -> Result<Vec<(String, Arc<Mutex<Box<dyn MountFs>>>)>, String> {
-        if !self.parked.is_empty() || self.current != 0 {
-            return Err("mount namespaces".into());
-        }
-        if !self.root.is_empty() || self.pivots != 0 || self.detached != 0 {
-            return Err("a chroot, pivot_root or detached mount".into());
-        }
-        // The global filesystem (memfds) is saved with guest memory
-        // (`Self::global_fs`).
-        let mut seen = Vec::new();
-        let mut out = Vec::new();
-        for m in &self.mounts {
-            if m.guest || !m.subdir.is_empty() {
-                return Err(format!(
-                    "a mount made by the guest or a bind mount ({})",
-                    m.point
-                ));
+    /// Every mount of every mount namespace as a snapshot records it
+    /// (docs/snapshot.md, area namespaces): the filesystems (each once,
+    /// however many mounts share it), and each mount with its namespace,
+    /// filesystem, flags and propagation. Namespace 0's mounts come first,
+    /// in mount order.
+    pub(crate) fn snapshot_tables(&self) -> MountTables {
+        let mut nss: Vec<u32> = self.parked.keys().copied().collect();
+        nss.push(self.current);
+        nss.sort_unstable();
+        nss.dedup();
+        let mut out = MountTables {
+            filesystems: Vec::new(),
+            mounts: Vec::new(),
+            plain: self.parked.is_empty() && self.current == 0 && self.pivots == 0,
+            counters: [self.pivots, self.groups, self.detached],
+        };
+        let mut keys: Vec<usize> = Vec::new();
+        for ns in nss {
+            let list = if ns == self.current {
+                &self.mounts
+            } else {
+                &self.parked[&ns]
+            };
+            for m in list {
+                let key = fs_key(m);
+                let fs = if let Some(i) = keys.iter().position(|&k| k == key) {
+                    out.plain = false;
+                    i
+                } else {
+                    keys.push(key);
+                    out.filesystems.push((m.point.clone(), Arc::clone(&m.fs)));
+                    keys.len() - 1
+                };
+                if m.guest
+                    || !m.subdir.is_empty()
+                    || m.read_only
+                    || m.locked
+                    || m.pivot_side != 0
+                    || m.peer != 0
+                    || m.master != 0
+                    || m.unbindable
+                {
+                    out.plain = false;
+                }
+                out.mounts.push(MountRecord {
+                    ns,
+                    point: m.point.clone(),
+                    fs,
+                    subdir: m.subdir.clone(),
+                    guest: m.guest,
+                    read_only: m.read_only,
+                    locked: m.locked,
+                    pivot_side: m.pivot_side,
+                    peer: m.peer,
+                    master: m.master,
+                    unbindable: m.unbindable,
+                });
             }
-            if m.read_only
-                || m.locked
-                || m.pivot_side != 0
-                || m.peer != 0
-                || m.master != 0
-                || m.unbindable
-            {
-                return Err(format!("mount flags or propagation on {}", m.point));
-            }
-            let key = fs_key(m);
-            if seen.contains(&key) {
-                return Err(format!("a filesystem mounted twice ({})", m.point));
-            }
-            seen.push(key);
-            out.push((m.point.clone(), Arc::clone(&m.fs)));
         }
-        Ok(out)
+        out
+    }
+
+    /// Put back the mount tables a snapshot holds ([`Self::snapshot_tables`])
+    /// into this empty table: `filesystems` by index, each mounted where
+    /// `mounts` says, in namespace 0 as the current one.
+    pub(crate) fn restore_tables(
+        &mut self,
+        filesystems: Vec<Option<Box<dyn MountFs>>>,
+        mounts: &[MountRecord],
+        counters: [u32; 3],
+    ) -> Result<(), String> {
+        self.forget_resolved();
+        let mut arcs: Vec<Option<Mount>> = Vec::new();
+        for fs in filesystems {
+            let Some(mut fs) = fs else {
+                arcs.push(None);
+                continue;
+            };
+            if let Some(quota) = &self.quota {
+                fs.attach_quota(quota);
+            }
+            if let Some(quota) = &self.disk_quota {
+                fs.attach_disk_quota(quota);
+            }
+            if let Some(store) = &self.pages {
+                fs.attach_pages(store);
+            }
+            let m = Mount::new(String::new(), fs, false);
+            self.register(&m);
+            arcs.push(Some(m));
+        }
+        for r in mounts {
+            let base = arcs
+                .get(r.fs)
+                .and_then(Option::as_ref)
+                .ok_or("a mount of no filesystem")?;
+            let m = Mount {
+                point: normalize(&r.point),
+                fs: Arc::clone(&base.fs),
+                subdir: r.subdir.clone(),
+                guest: r.guest,
+                read_only: r.read_only,
+                locked: r.locked,
+                pivot_side: r.pivot_side,
+                peer: r.peer,
+                master: r.master,
+                unbindable: r.unbindable,
+            };
+            if r.ns == 0 {
+                self.mounts.push(m);
+            } else {
+                self.parked.entry(r.ns).or_default().push(m);
+            }
+        }
+        self.current = 0;
+        [self.pivots, self.groups, self.detached] = counters;
+        Ok(())
     }
 
     /// Answer calls from here on for a task in mount namespace `ns` whose root

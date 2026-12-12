@@ -543,6 +543,9 @@ record! {
         /// persistent overlay's upper is `host_path`, checked by
         /// `host_id`).
         8 => source: Option<FsSourceImage>,
+        /// `cgroup2`: the cgroup its root is (a cgroup namespace's mount);
+        /// `None`: the hierarchy's root.
+        9 => cgroup_root: Option<u32>,
     }
 }
 
@@ -1565,5 +1568,146 @@ record! {
         4 => pids: Vec<i32>,
         5 => otime: i64,
         6 => ctime: i64,
+    }
+}
+
+/// The [`NsImage`]'s `compat`.
+pub const NS_COMPAT: u32 = 1;
+
+record! {
+    /// Namespaces and cgroups (area namespaces), chunk
+    /// [`super::kind::NAMESPACES`]: only when the machine has any beyond
+    /// the initial ones, a mount table that isn't one plain list, or
+    /// cgroups.
+    pub struct NsImage {
+        0 => compat: u32,
+        /// The id the last new namespace got.
+        1 => next_ns_id: u32,
+        /// Each task's namespaces, by pid: cgroup, ipc, mnt, net, pid,
+        /// pid_for_children, time, time_for_children, user, uts.
+        2 => tasks: Vec<(i32, Vec<u32>)>,
+        /// Hostname and domain name of every UTS namespace but the initial
+        /// one ([`MachineImage::uts`]).
+        3 => uts: Vec<(u32, (String, String))>,
+        4 => pid_ns: Vec<PidNsImage>,
+        5 => user_ns: Vec<UserNsImage>,
+        /// The user namespace owning each namespace of another kind.
+        6 => owners: Vec<(u32, u32)>,
+        7 => time_ns: Vec<TimeNsImage>,
+        /// Every mount of every mount namespace; empty: the one list of
+        /// [`MachineImage::mounts`].
+        8 => mounts: Vec<NsMountImage>,
+        /// `pivot_root`s so far, the last peer group number, mounts
+        /// detached so far.
+        9 => mount_counters: Vec<u32>,
+        10 => cgroups: Option<CgroupImage>,
+    }
+}
+
+record! {
+    /// A PID namespace below the initial one.
+    pub struct PidNsImage {
+        1 => id: u32,
+        2 => parent: u32,
+        /// Global id to the number it has here.
+        3 => local: Vec<(i32, i32)>,
+        /// The numbers gone tasks had here, by global id.
+        4 => gone: Vec<(i32, i32)>,
+        5 => next: i32,
+        6 => init: Option<i32>,
+        7 => dead: bool,
+    }
+}
+
+record! {
+    /// A user namespace below the initial one.
+    pub struct UserNsImage {
+        1 => id: u32,
+        2 => parent: u32,
+        /// `uid_map`, `gid_map` lines (inside, outside, count); `None`: not
+        /// written yet.
+        3 => uids: Option<Vec<Vec<u32>>>,
+        4 => gids: Option<Vec<Vec<u32>>>,
+        5 => setgroups_denied: bool,
+        6 => creator: (u32, u32),
+    }
+}
+
+record! {
+    /// A time namespace's offsets (ns).
+    pub struct TimeNsImage {
+        1 => id: u32,
+        2 => monotonic: i64,
+        3 => boottime: i64,
+        4 => entered: bool,
+    }
+}
+
+record! {
+    /// One mount of a mount namespace.
+    pub struct NsMountImage {
+        1 => ns: u32,
+        2 => point: String,
+        /// The filesystem (an [`FsTree::index`]): mounts of one share it.
+        3 => fs: u32,
+        /// Where in it the mount starts (a bind mount's source).
+        4 => subdir: String,
+        5 => guest: bool,
+        6 => read_only: bool,
+        7 => locked: bool,
+        8 => pivot_side: u32,
+        9 => peer: u32,
+        10 => master: u32,
+        11 => unbindable: bool,
+    }
+}
+
+record! {
+    /// The cgroup hierarchy.
+    pub struct CgroupImage {
+        1 => nodes: Vec<CgNodeImage>,
+        2 => next_id: u32,
+        /// Every task outside the root cgroup: its cgroup, and whether it
+        /// hasn't exited.
+        3 => members: Vec<(i32, (u32, bool))>,
+        /// Each cgroup namespace's root.
+        4 => ns_roots: Vec<(u32, u32)>,
+    }
+}
+
+record! {
+    /// One cgroup: its settings and counters. (Bandwidth periods start
+    /// afresh on restore; memory use is what's charged from then on.)
+    pub struct CgNodeImage {
+        1 => id: u32,
+        2 => name: String,
+        3 => parent: Option<u32>,
+        4 => subtree: u32,
+        5 => threaded: bool,
+        6 => pids_max: Option<u64>,
+        7 => pids_events: u64,
+        8 => shares: u64,
+        9 => idle: bool,
+        /// `cpu.max` quota and period, `cpu.max.burst` (µs).
+        10 => cpu_max: (Option<u64>, (u64, u64)),
+        /// `nr_periods`, `nr_throttled`, `throttled_ns`, `nr_bursts`,
+        /// `burst_ns`.
+        11 => cpu_stats: Vec<u64>,
+        /// `memory.max`, `.high`, `.low`, `.min`.
+        12 => memory: Vec<Option<u64>>,
+        13 => oom_group: bool,
+        14 => io_max: Vec<(u64, Vec<Option<u64>>)>,
+        15 => io_weight: u64,
+        16 => io_weight_dev: Vec<(u64, u64)>,
+        17 => io_stat: Vec<(u64, Vec<u64>)>,
+        18 => oom_events: Vec<u64>,
+        19 => max_depth: Option<u64>,
+        20 => max_descendants: Option<u64>,
+        21 => freeze: bool,
+        22 => tasks: u64,
+        23 => live: u64,
+        24 => dead_cpu_ns: u64,
+        25 => owner: (u32, u32),
+        26 => mtime: i64,
     }
 }

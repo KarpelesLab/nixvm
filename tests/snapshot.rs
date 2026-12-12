@@ -57,14 +57,12 @@ fn built() -> Option<&'static Path> {
             "snap_ptrace_step",
             "snap_hwbp",
             "smp_traps",
-<<<<<<< HEAD
             "snap_events",
             "snap_unix",
             "snap_pty",
             "snap_ipc",
-=======
             "snap_fsref",
->>>>>>> ad46e71 (snapshot: filesystems by reference (area filesystems))
+            "snap_ns",
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])
@@ -1933,6 +1931,21 @@ fn url_files_restore_by_reference() {
             *etag.lock().unwrap() = "\"v1\"".into();
         }
     }
+}
+
+/// A process in new user, mount, UTS, network, IPC, PID, cgroup and time
+/// namespaces, in a cgroup with limits, with mounts of its own (a tmpfs and
+/// a bind mount of it, in its mount namespace): restored on every backend,
+/// serial and SMP, it is still PID 1 of its namespace, root by its uid map,
+/// named as it named itself, its clock offset, its mounts there, its socket
+/// bound, its cgroup's `pids.max` holding it to as many processes.
+#[test]
+fn namespaces_and_cgroups_restore() {
+    for from in backends() {
+        round_trip("snap_ns", from, 1, &backends());
+    }
+    round_trip("snap_ns", "kvm", 2, &["kvm", "interp"]);
+    round_trip("snap_ns", "interp", 2, &["interp"]);
 }
 
 /// The fixture: a snapshot written by nixvm 0.0.16 of `snap_tiny` asleep.

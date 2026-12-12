@@ -465,6 +465,9 @@ pub enum SnapRef<'a> {
     /// A copy-on-write overlay of an in-memory upper (in the snapshot) over
     /// a filesystem by reference.
     OverlayOf { lower: FsSource, upper: &'a TmpFs },
+    /// A `cgroup2` mount of a cgroup namespace: made afresh on restore, at
+    /// cgroup `root` (the hierarchy is in the snapshot).
+    Cgroup { root: u32 },
     /// A persistent overlay ([`Overlay::persistent`]): its upper a host
     /// directory (by path and identity, as a bind), over a filesystem by
     /// reference ([`FsSource::Empty`]: an empty in-memory one).

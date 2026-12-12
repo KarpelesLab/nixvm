@@ -509,7 +509,7 @@ impl Kernel {
     ) -> Result<Vec<Arc<FileObj>>, SnapshotError> {
         self.shm.attach_pool(base);
         let mut vfs = self.vfs.lock().unwrap();
-        let mounts = vfs.snapshot_mounts().map_err(corrupt)?;
+        let mounts = vfs.snapshot_tables().filesystems;
         let mut out = Vec::with_capacity(m.objs.len());
         for o in &m.objs {
             let obj = match o.kind.as_str() {

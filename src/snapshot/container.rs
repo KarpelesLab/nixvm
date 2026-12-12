@@ -82,6 +82,10 @@ pub mod kind {
     /// ([`crate::snapshot::image::SysvShmPages`]), after [`PAGE_REFS`];
     /// only when there are segments.
     pub const SYSV_SHM_PAGES: u32 = 36;
+    /// Namespaces, mount tables beyond one plain table, cgroups
+    /// ([`crate::snapshot::image::NsImage`]): after the task state, before
+    /// the filesystems; only when the machine has any.
+    pub const NAMESPACES: u32 = 40;
     /// The end of the snapshot ([`crate::snapshot::image::End`]).
     pub const END: u32 = 0x7fff_ffff;
 }

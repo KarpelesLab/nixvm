@@ -43,6 +43,7 @@ pub(super) fn kind_name(r: &SnapRef<'_>) -> String {
     match r {
         SnapRef::Tmpfs(_) => "tmpfs".into(),
         SnapRef::Synthetic(k) => (*k).to_string(),
+        SnapRef::Cgroup { .. } => "cgroup2".into(),
         SnapRef::Host { .. } => "bind".into(),
         SnapRef::Overlay { .. } => "overlay".into(),
         SnapRef::Source(s) => s.kind().into(),
@@ -221,7 +222,7 @@ fn short(v: &str) -> &str {
 /// anything (the manifest lists it: [`img::Manifest::needs`]).
 pub(super) fn need(point: &str, r: &SnapRef<'_>) -> Option<img::NeedSummary> {
     let (kind, what) = match r {
-        SnapRef::Tmpfs(_) | SnapRef::Synthetic(_) => return None,
+        SnapRef::Tmpfs(_) | SnapRef::Synthetic(_) | SnapRef::Cgroup { .. } => return None,
         SnapRef::Host { root, read_only } => (
             "bind".to_string(),
             describe(&source_image(&FsSource::Host {

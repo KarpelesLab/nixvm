@@ -624,6 +624,156 @@ impl CgroupTree {
         self.nodes.len() <= 1 && self.ns_roots.is_empty()
     }
 
+    /// The hierarchy as a snapshot records it (docs/snapshot.md, area
+    /// namespaces): every cgroup's settings and counters, the tasks outside
+    /// the root, the cgroup namespaces' roots. Not what's tied to the
+    /// running machine: memory cgroups (the frame allocator's, made again
+    /// on restore), bandwidth periods and I/O budgets in progress.
+    #[must_use]
+    pub fn snapshot_image(&self) -> crate::snapshot::image::CgroupImage {
+        use crate::snapshot::image::{CgNodeImage, CgroupImage};
+        CgroupImage {
+            nodes: self
+                .nodes
+                .iter()
+                .map(|(&id, n)| {
+                    let b = &n.bandwidth;
+                    CgNodeImage {
+                        id,
+                        name: n.name.clone(),
+                        parent: n.parent,
+                        subtree: u32::from(n.subtree),
+                        threaded: n.threaded,
+                        pids_max: n.pids_max,
+                        pids_events: n.pids_events,
+                        shares: n.shares,
+                        idle: n.idle,
+                        cpu_max: (b.quota_us, (b.period_us, b.burst_us)),
+                        cpu_stats: vec![
+                            b.nr_periods,
+                            b.nr_throttled,
+                            u64::try_from(b.throttled_ns).unwrap_or(u64::MAX),
+                            b.nr_bursts,
+                            u64::try_from(b.burst_ns).unwrap_or(u64::MAX),
+                        ],
+                        memory: vec![n.mem_max, n.mem_high, n.mem_low, n.mem_min],
+                        oom_group: n.oom_group,
+                        io_max: n.io_max.iter().map(|(&d, v)| (d, v.to_vec())).collect(),
+                        io_weight: n.io_weight,
+                        io_weight_dev: n.io_weight_dev.iter().map(|(&d, &w)| (d, w)).collect(),
+                        io_stat: n.io_stat.iter().map(|(&d, v)| (d, v.to_vec())).collect(),
+                        oom_events: n.oom_events.to_vec(),
+                        max_depth: n.max_depth,
+                        max_descendants: n.max_descendants,
+                        freeze: n.freeze,
+                        tasks: n.tasks,
+                        live: n.live,
+                        dead_cpu_ns: n.dead_cpu_ns,
+                        owner: (n.uid, n.gid),
+                        mtime: n.mtime,
+                    }
+                })
+                .collect(),
+            next_id: self.next_id,
+            members: self
+                .members
+                .iter()
+                .map(|(&tid, m)| (tid, (m.node, m.live)))
+                .collect(),
+            ns_roots: self.ns_roots.iter().map(|(&a, &b)| (a, b)).collect(),
+        }
+    }
+
+    /// Put back the hierarchy a snapshot holds ([`Self::snapshot_image`])
+    /// in place of this one (a new one). The kernel then gives the memory
+    /// cgroups their slots ([`Self::sync_memcgs`]).
+    ///
+    /// # Errors
+    /// A hierarchy that doesn't hang together (a cgroup of no parent, a
+    /// task in no cgroup).
+    pub fn load_image(&mut self, im: &crate::snapshot::image::CgroupImage) -> Result<(), String> {
+        let mut nodes = BTreeMap::new();
+        for c in &im.nodes {
+            let mut n = Node::new(&c.name, c.parent, c.owner.0, c.owner.1);
+            n.subtree = u8::try_from(c.subtree).map_err(|_| "a cgroup's controllers")?;
+            n.threaded = c.threaded;
+            n.pids_max = c.pids_max;
+            n.pids_events = c.pids_events;
+            n.shares = c.shares;
+            n.idle = c.idle;
+            let (quota_us, (period_us, burst_us)) = c.cpu_max;
+            let stat = |i: usize| c.cpu_stats.get(i).copied().unwrap_or(0);
+            n.bandwidth = Bandwidth {
+                quota_us,
+                period_us: period_us.max(1),
+                burst_us,
+                nr_periods: stat(0),
+                nr_throttled: stat(1),
+                throttled_ns: u128::from(stat(2)),
+                nr_bursts: stat(3),
+                burst_ns: u128::from(stat(4)),
+                ..Bandwidth::default()
+            };
+            if let [max, high, low, min] = c.memory[..] {
+                (n.mem_max, n.mem_high, n.mem_low, n.mem_min) = (max, high, low, min);
+            }
+            n.oom_group = c.oom_group;
+            n.io_max = c
+                .io_max
+                .iter()
+                .filter_map(|(d, v)| Some((*d, <[Option<u64>; 4]>::try_from(v.as_slice()).ok()?)))
+                .collect();
+            n.io_weight = c.io_weight;
+            n.io_weight_dev = c.io_weight_dev.iter().copied().collect();
+            n.io_stat = c
+                .io_stat
+                .iter()
+                .filter_map(|(d, v)| Some((*d, <[u64; 4]>::try_from(v.as_slice()).ok()?)))
+                .collect();
+            if let Ok(e) = <[u64; 3]>::try_from(c.oom_events.as_slice()) {
+                n.oom_events = e;
+            }
+            n.max_depth = c.max_depth;
+            n.max_descendants = c.max_descendants;
+            n.freeze = c.freeze;
+            n.tasks = c.tasks;
+            n.live = c.live;
+            n.dead_cpu_ns = c.dead_cpu_ns;
+            n.mtime = c.mtime;
+            nodes.insert(c.id, n);
+        }
+        if !nodes.contains_key(&ROOT) {
+            return Err("a cgroup hierarchy without its root".into());
+        }
+        let ids: Vec<(u32, Option<u32>, String)> = nodes
+            .iter()
+            .map(|(&id, n)| (id, n.parent, n.name.clone()))
+            .collect();
+        for (id, parent, name) in ids {
+            if let Some(p) = parent {
+                nodes
+                    .get_mut(&p)
+                    .ok_or("a cgroup of no parent")?
+                    .children
+                    .insert(name, id);
+            }
+        }
+        let mut members = BTreeMap::new();
+        for &(tid, (node, live)) in &im.members {
+            if !nodes.contains_key(&node) {
+                return Err("a task in no cgroup".into());
+            }
+            members.insert(tid, Member { node, live });
+        }
+        self.nodes = nodes;
+        self.next_id = im.next_id.max(1);
+        self.members = members;
+        self.ns_roots = im.ns_roots.iter().copied().collect();
+        self.io_limited = self.nodes.values().any(|n| !n.io_max.is_empty());
+        self.update_quota_gate();
+        Ok(())
+    }
+
     /// A new hierarchy holding only the root.
     #[must_use]
     pub fn shared() -> SharedTree {
@@ -2052,7 +2202,11 @@ impl MountFs for CgroupFs {
     /// Made afresh over the restored kernel's hierarchy (which the kernel
     /// checks is the untouched one).
     fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
-        (self.root == ROOT).then_some(super::SnapRef::Synthetic("cgroup2"))
+        Some(if self.root == ROOT {
+            super::SnapRef::Synthetic("cgroup2")
+        } else {
+            super::SnapRef::Cgroup { root: self.root }
+        })
     }
 
     fn read_only(&self) -> bool {

@@ -131,6 +131,75 @@ impl UserNamespaces {
         Ok(())
     }
 
+    /// Every namespace and owner, as a snapshot records them.
+    pub(super) fn snapshot_image(
+        &self,
+    ) -> (Vec<crate::snapshot::image::UserNsImage>, Vec<(u32, u32)>) {
+        let map = |m: &IdMap| {
+            m.0.as_ref().map(|v| {
+                v.iter()
+                    .map(|e| vec![e.inside, e.outside, e.count])
+                    .collect()
+            })
+        };
+        let ns = self
+            .table
+            .iter()
+            .map(|(&id, n)| crate::snapshot::image::UserNsImage {
+                id,
+                parent: n.parent,
+                uids: map(&n.uids),
+                gids: map(&n.gids),
+                setgroups_denied: n.setgroups_denied,
+                creator: (n.creator_uid, n.creator_gid),
+            })
+            .collect();
+        (ns, self.owners.iter().map(|(&a, &b)| (a, b)).collect())
+    }
+
+    /// The namespaces and owners a snapshot holds, into an empty table.
+    pub(super) fn load_image(
+        &mut self,
+        ns: &[crate::snapshot::image::UserNsImage],
+        owners: &[(u32, u32)],
+    ) {
+        let map = |m: &Option<Vec<Vec<u32>>>| {
+            IdMap(m.as_ref().map(|v| {
+                v.iter()
+                    .filter_map(|e| match e[..] {
+                        [inside, outside, count] => Some(Extent {
+                            inside,
+                            outside,
+                            count,
+                        }),
+                        _ => None,
+                    })
+                    .take(MAX_EXTENTS)
+                    .collect()
+            }))
+        };
+        for n in ns {
+            self.table.insert(
+                n.id,
+                UserNs {
+                    parent: n.parent,
+                    uids: map(&n.uids),
+                    gids: map(&n.gids),
+                    setgroups_denied: n.setgroups_denied,
+                    creator_uid: n.creator.0,
+                    creator_gid: n.creator.1,
+                },
+            );
+        }
+        self.owners.extend(owners.iter().copied());
+    }
+
+    /// How many namespaces exist below the initial one, and how many owners
+    /// are recorded.
+    pub(super) fn count(&self) -> usize {
+        self.table.len() + self.owners.len()
+    }
+
     /// Whether `inner` is `outer` or nested inside it.
     #[cfg(test)]
     fn is_within(&self, inner: u32, outer: u32) -> bool {

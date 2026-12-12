@@ -335,6 +335,7 @@ Chunk kinds (`snapshot::container::kind`), each payload one CBOR record:
 | 4 `FS_TREE` | `FsTree` | one filesystem: its kind, and an in-memory one's nodes (may span chunks) |
 | 5 `FILE_DATA` | `FileData` | ≤ 64 pages of one file, after its tree |
 | 6 `TASK_STATE` | `TaskStateImage` | after the machine state, only when some task has any: timers, prctl, seccomp, ptrace, debug registers (and present whenever a task has fewer than all capabilities), so an older nixvm refuses it rather than drop them |
+| 40 `NAMESPACES` | `NsImage` | after the task state, only when the machine has namespaces beyond the initial ones, a mount table that isn't one plain list, or cgroups: each task's namespaces, the PID/user/time/UTS namespaces' state, every mount namespace's mounts, the cgroup hierarchy |
 | 32 `MEMORY` | `MemoryImage` | file mappings, shared memory objects, the shared-memory filesystems (memfds, `/dev/shm`), memory policies; only when there are any |
 | 33 `OBJ_PAGES` | `ObjPages` | ≤ 64 pages of a shared-memory object (or a mapped file's pages newer than the file), after `MEMORY` |
 | 35 `FILES` | `FilesImage` | fcntl attributes, unlinked-but-open files, locks, memfd seals; only when there are any |
@@ -467,7 +468,7 @@ nixvm snapshot ls FILE|- GUEST_DIR              a directory of an in-memory fs (
 nixvm snapshot extract FILE|- GUEST_PATH [OUT]  a file from an in-memory fs
 nixvm snapshot take --control SOCKET [--stop] FILE|-
 nixvm ctl --control SOCKET status | stop | set-cpus N | set-memory SIZE
-nixvm restore [--interp] [--cpus N] [--mem SIZE] [--force] [--allow-host NAME]...
+nixvm restore [--interp] [--cpus N] [--mem SIZE] [--force] [--verify] [--allow-host NAME]...
               [--no-network] [--control SOCKET] [--snapshot-on-exit FILE]
               [--snapshot-on-failure FILE] FILE|-
 ```
@@ -535,8 +536,13 @@ area in § 9.
 | x86 debug registers (`DR0`–`DR3`, virtual `DR6`, `DR7`) | `DebugRegsImage`, loaded into the new vcpu; refused at restore by a backend without them (rsemu) | done |
 | seccomp: strict mode, filters (stacked, inherited, `TSYNC`'d: shared by identity), `actions_logged` | `SeccompImage`, programs verbatim (checked again on restore) | done |
 | seccomp user-notification listeners (`NEW_LISTENER` filters, notifications in flight) | — | refused |
-| namespaces (pid, user, mount, uts, ipc, net, time, cgroup), chroot | — | refused except UTS hostname of the initial namespace (area: namespaces) |
-| cgroups (tree, members, limits, freezer) | — | refused unless untouched (area: namespaces) |
+| namespaces (pid, user, mount, uts, ipc, net, time, cgroup): each task's (and `pid_for_children`, `time_for_children`), the last id given | `NsImage::tasks`, `next_ns_id` | done |
+| PID namespaces: each task's number in each, the numbers gone tasks had, the next number, init, a dead one | `PidNsImage` | done |
+| user namespaces: `uid_map`/`gid_map`, `setgroups`, creator; which user namespace owns each other namespace | `UserNsImage`, `NsImage::owners` | done |
+| UTS namespaces (hostname, domain name) | `MachineImage::uts` (the initial one), `NsImage::uts` | done |
+| time namespaces' offsets (and whether entered); the vDSO's clocks then off, as `timens_offsets` turns them off | `TimeNsImage` | done |
+| chroot | `FsCtxImage::root` | done |
+| cgroups: the hierarchy, each cgroup's controllers and settings (`pids.max`, `cpu.weight`/`idle`/`max`/`max.burst`, `memory.max/high/low/min/oom.group`, `io.max`/`io.weight`, `cgroup.max.depth/descendants`, `cgroup.freeze`, `cgroup.type`), their counters (`pids.events`, `cpu.stat`, `io.stat`, `memory.events`' OOM counts, CPU time of exited tasks), which task is where, the cgroup namespaces' roots and their `cgroup2` mounts | `CgroupImage` | done; a `cpu.max` period in progress starts afresh, and `memory.current` counts what's charged after the restore (restored pages are the root's) |
 | prctl state (timer slack, child subreaper, THP, MCE, IO flusher, MDWE, KSM, TSC), mempolicy, ioprio | `PrctlImage`, plain | done |
 | futex waits (private), woken latch | restart record / completed | done; shared-memory futexes, `futex_waitv`, PI: refused |
 | nanosleep/poll/epoll/select timeouts | restart record | done |
@@ -590,13 +596,25 @@ area in § 9.
 | overlay (tmpfs upper over a read-only host directory) | upper in full, lower by reference | done |
 | bind (host directory, `Passthrough`) | by path + identity (device, inode) checked on restore, `force` to override | done; protected paths / unchanging files refused |
 | proc, sysfs, devtmpfs, cgroup2 | made afresh (sized to the new CPU count) | done (devtmpfs with `/dev/shm` contents or extra devices: refused) |
-| squashfs/ext images (`FsToolMount`) | by path + size + mtime, or content digest | todo |
-| OCI image layers | by image digest; verified (re-pulled) on restore | todo |
-| apkg (`/pkg/main`) | by package name/version list + index signature | todo |
-| urlfs | by URL + validators (ETag/Last-Modified/size) | todo |
-| persistent overlay upper (host directory) | by reference, like bind | todo |
-| mount namespaces, guest mounts, bind mounts, mount flags, propagation, pivot_root | the mount table per namespace | refused (area: namespaces) |
-| the host side changed under a bind | policy: refuse by default; `force` restores on whatever is there now | done (identity only; content check todo) |
+| squashfs images (`FsToolMount::open_squashfs`), alone or under an overlay | `FsSourceImage` `image`: path, size, modification time and the SHA-256 of its length, first and last 64 KiB (taken as it's opened); with `SnapshotOptions::image_digests` the SHA-256 of all of it too, which `RestoreOptions::verify` (`nixvm restore --verify`) checks, reading it whole. A file that isn't there or changed is refused, unless forced | done |
+| OCI image roots (`SandboxBuilder::image`, `oci::Image::root_fs`) | `oci`: the platform manifest's digest and the name it was pulled by (or the local layout or archive's path); restored by pulling `registry/repository@digest` (the blob cache answers what it has: no network for an image pulled before) and checking the digest; an image whose digest isn't known (an in-memory root of nobody's) is refused | done |
+| AzusaOS packages (`/pkg/main`: nixvm's `ApkgFs`, or the host's `/pkg/main`) | `apkg`: the index's cache directory, platform, channel, repository and version stamp, whether it was the host's mount, and every top-level name the guest looked up with the package (full name) it resolved to. Restored on the host's mount when it was, the host has it, `NIXVM_HOST_PKG` doesn't say no and every name still leads where it did; else on nixvm's own, from the index, each name held to its package (`ApkgFs::pin`) whatever the index says now; a package the index doesn't have is refused, unless forced. Inode numbers of packages may differ in another process (apkg hands them out as packages are first looked up) | done |
+| urlfs | `urlfs`: each file's URL, size, `ETag`, `Last-Modified` (and a file read whole: its SHA-256); opened again on restore (`RestoreOptions::url_client` for the client) and refused, naming the URL, if any of them changed or nothing tells versions apart, unless forced | done |
+| persistent overlay (`Overlay::persistent`: upper on a host directory) | `persistent-overlay`: the upper directory by path and identity (as a bind), the lower by reference (or empty); its lock taken again | done |
+| mount namespaces, guest mounts, bind mounts, mount flags (`MS_RDONLY`, locked), propagation (shared, slave, unbindable), `pivot_root`, detached mounts still referenced | `NsImage::mounts`: every mount of every namespace (namespace, point, filesystem by index, source subdirectory, flags, peer group, master); a filesystem mounted several times is written once | done |
+| the host side changed under a bind | policy: refuse by default; `force` restores on whatever is there now | done (identity: device, inode) |
+
+What a restore needs from outside the snapshot — host directories, image
+files, images, packages, URLs — is listed in the manifest
+(`Manifest::needs`, `nixvm snapshot info`'s `needs` and the JSON's), so a
+restore on another host can be prepared; a restore that can't have one
+names every one missing or changed, not only the first:
+
+```text
+can't restore this snapshot here: it needs what this host doesn't have as it was: the squashfs
+image file /srv/root.sqfs (52465664 bytes) changed: its modification time differs (restore with
+force to use it as it is); the URL https://example.com/in.mp4 changed: its ETag is "b" (was "a")
+```
 
 ### IPC and events (area: ipc)
 
@@ -623,7 +641,7 @@ area in § 9.
 | listening sockets bound on the host (port forwards) | nixvm has none (guest listeners are reachable only inside the machine): nothing to re-bind. When port forwarding exists, it must re-bind on restore and refuse (forceable) if the host port is taken | n/a |
 | the egress backend: `Network::Host`, an allowlist over it (patterns, `allow_by_address`), the addresses allowed names resolved to (with the TTL each had left) | `EgressImage`, from `Egress::save_state`; restored by `egress::from_state` (made afresh, remembered addresses loaded), or `RestoreOptions::egress` (the restorer's backend, given the saved state through `Egress::load_state`). An embedder's own backend (`Network::Egress`, the browser tunnel) can't be made: the restore is **refused** without one, unless forced (then loopback only) | done |
 | `AF_UNIX` sockets | in the same table (area ipc; see IPC above) | done |
-| sockets in another network namespace | — | refused with namespaces (area namespaces) |
+| sockets in another network namespace | `SockImage::netns`, `lo` per namespace; the tasks' network namespaces (area namespaces) | done |
 
 ### Devices (area: devices)
 
@@ -740,10 +758,10 @@ past a screen).
 | **core** | caps, prctl, timers (POSIX, CPU-time, itimers), CPU-time limits carried, affinity narrowing, refusal → support for remaining task fields | `src/kernel/snapshot.rs` (task image), `src/kernel/{ptimer,cputimer,caps,prctl}.rs` |
 | **memory** | shared anon, file mappings (private/shared, by reference + dirty pages), memfd/shm/SysV shm, mlock, madvise policies, page dedupe, mem_bytes checks | `src/vcpu/mem.rs`, `src/vcpu/filemap.rs`, `src/kernel/pagecache.rs`, `src/kernel/mem_syscalls.rs` |
 | **files** | fd status flags, fcntl attributes, orphans, locks/seals, inotify | `src/kernel/{fd,fcntl,orphan}.rs` |
-| **filesystems** | squashfs/ext images, OCI layers by digest, apkg, urlfs, persistent overlays, host-change policy (content checks) | `src/fs/*.rs`, `src/image*`, `src/oci/` |
+| **filesystems** | squashfs images, OCI roots by digest, apkg, urlfs, persistent overlays, what a restore needs listed — done (round 2) | `src/fs/*.rs`, `src/image*`, `src/oci/`, `src/kernel/snapshot/fs.rs`, `tests/snapshot_fs.rs` |
 | **ipc** | FIFOs, AF_UNIX, eventfd/timerfd/signalfd/pidfd/epoll, ptys, mqueues, SysV IPC | `src/kernel/{poll,pty,mqueue,ipc}.rs`, unix parts of `src/kernel/net.rs` |
 | **network** | in-VM sockets, host connections reset, listeners re-bound | `src/kernel/net.rs`, `src/kernel/net/`, `src/kernel/egress*` |
-| **namespaces** | pid/user/mount/uts/ipc/net/time/cgroup namespaces, mount tables, cgroups | `src/kernel/{ns,pidns,userns,cgroup}.rs`, `src/fs/{mount,cgroupfs}.rs` |
+| **namespaces** | pid/user/mount/uts/ipc/net/time/cgroup namespaces, mount tables, cgroups — done (round 2) | `src/kernel/{ns,pidns,userns,cgroup}.rs`, `src/fs/{mount,cgroupfs}.rs`, `src/kernel/snapshot/ns.rs` |
 | **clocks** | monotonic offset everywhere, vDSO image carried in the snapshot (done) | `src/kernel/time.rs`, `src/clock.rs`, `src/vcpu/{vdso,ctrl}.rs` |
 | **arm** | aarch64 `CpuImage` (HVF, interpreter, rsemu), AArch32 tasks, aarch64 CPU models — done (round 2) | `src/vcpu/{hvf,interp,rsemu}/`, `src/vcpu/features.rs`, `src/kernel/snapshot/arm.rs`, `tests/snapshot_arm/` |
 | **x86-compat** | i386 tasks, LDT, vDSO32 (done) | `src/vcpu/{kvm,interp_x86}`, `src/vcpu/vdso32*` |
@@ -765,9 +783,10 @@ restored on every backend.
   a curated list of bits that matter; stricter is safer.
 * **Monotonic clock across hosts**: decided — an offset, the guest's clock
   carries on from the snapshot's reading (§ 3.4).
-* **Host directory changed under a bind**: refuse by default (today, by
-  device/inode identity); content checks (a manifest of sizes/mtimes, or
-  hashes) cost time on big trees.
+* **Host directory changed under a bind**: decided — refuse by default, by
+  device/inode identity (content checks of a tree cost time on big trees);
+  image files by size, time and the digest of their ends, or whole with
+  `--verify`.
 * **Host TCP connections on restore**: reset (proposed) vs. failing the
   restore when any is open.
 * **Control interface**: decided — a Unix socket (§ 5); no signal.

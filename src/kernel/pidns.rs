@@ -103,6 +103,41 @@ impl PidNamespaces {
         self.table.len()
     }
 
+    /// Every namespace, as a snapshot records it.
+    pub(super) fn snapshot_image(&self) -> Vec<crate::snapshot::image::PidNsImage> {
+        self.table
+            .iter()
+            .map(|(&id, n)| crate::snapshot::image::PidNsImage {
+                id,
+                parent: n.parent,
+                local: n.local.iter().map(|(&g, &l)| (g, l)).collect(),
+                gone: n.gone.iter().map(|(&g, &l)| (g, l)).collect(),
+                next: n.next,
+                init: n.init,
+                dead: n.dead,
+            })
+            .collect()
+    }
+
+    /// The namespaces a snapshot holds, into an empty table.
+    pub(super) fn load_image(&mut self, ns: &[crate::snapshot::image::PidNsImage]) {
+        for n in ns {
+            self.table.insert(
+                n.id,
+                PidNs {
+                    parent: n.parent,
+                    local: n.local.iter().copied().collect(),
+                    global: n.local.iter().map(|&(g, l)| (l, g)).collect(),
+                    gone: n.gone.iter().copied().collect(),
+                    gone_by_local: n.gone.iter().map(|&(g, l)| (l, g)).collect(),
+                    next: n.next,
+                    init: n.init,
+                    dead: n.dead,
+                },
+            );
+        }
+    }
+
     /// Give a new task its number in `ns` and in each namespace above it.
     pub(super) fn add_task(&mut self, global: i32, ns: u32) {
         for id in self.chain(ns) {
