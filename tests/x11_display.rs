@@ -39,31 +39,35 @@ fn root() -> Option<PathBuf> {
     Some(root)
 }
 
-/// A directory holding the client, `None` without a compiler.
+/// A directory holding the clients (the X one and the Wayland one of
+/// `tests/display.rs`), `None` without a compiler.
 fn client_dir() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("x11_display_bin");
-        std::fs::create_dir_all(&dir).expect("create the client's directory");
-        let out = Command::new("gcc")
-            .args(["-static", "-O1", "-w", "-o"])
-            .arg(dir.join("x11_client"))
-            .arg("tests/guest/x11_client.c")
-            .output();
-        match out {
-            Ok(o) if o.status.success() => Some(dir),
-            Ok(o) => {
-                eprintln!(
-                    "can't build the client, skipping: {}",
-                    String::from_utf8_lossy(&o.stderr)
-                );
-                None
-            }
-            Err(e) => {
-                eprintln!("no gcc, skipping: {e}");
-                None
+        std::fs::create_dir_all(&dir).expect("create the clients' directory");
+        for name in ["x11_client", "wayland_client"] {
+            let out = Command::new("gcc")
+                .args(["-static", "-O1", "-w", "-o"])
+                .arg(dir.join(name))
+                .arg(format!("tests/guest/{name}.c"))
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    eprintln!(
+                        "can't build {name}, skipping: {}",
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                    return None;
+                }
+                Err(e) => {
+                    eprintln!("no gcc, skipping: {e}");
+                    return None;
+                }
             }
         }
+        Some(dir)
     })
     .as_deref()
 }
@@ -222,6 +226,43 @@ fn an_x_client_shows_types_opens_a_dialog_and_shares_the_clipboard() {
 fn an_x_client_with_several_cpus() {
     nixvm::env::Env::from_process().install();
     an_x_client(4);
+}
+
+/// X and Wayland windows stack together, the newest on top with the
+/// keyboard: a Wayland window mapped after an X one covers it and gets the
+/// key; when it goes, the X window is on top again and gets the next.
+#[test]
+fn x_and_wayland_windows_share_the_stack_and_the_keyboard() {
+    nixvm::env::Env::from_process().install();
+    let Some(root) = root() else { return };
+    if client_dir().is_none() {
+        return;
+    }
+    let (mut c, run, _server) = start(
+        &root,
+        1,
+        &[
+            "/bin/sh",
+            "-c",
+            "timeout 60 /opt/x11test/x11_client c03060 3060c0 x 1 0 >/tmp/x.log & \
+             until grep -q MAPPED /tmp/x.log; do sleep 0.1; done; sleep 0.5; \
+             /opt/x11test/wayland_client 60c030 >/dev/null; wait",
+        ],
+    );
+    const WAYLAND: [u8; 3] = [0x60, 0xc0, 0x30];
+    until_shown(&mut c, &run, "the Wayland window over the X one", |fb| {
+        fb.iter().all(|p| *p == WAYLAND)
+    });
+    // The Wayland client exits on its key; then the X window has the keyboard.
+    press(&mut c, u32::from(b'q'));
+    until_shown(&mut c, &run, "the X window again", |fb| {
+        fb.iter().all(|p| *p == COLOR)
+    });
+    press(&mut c, u32::from(b'd'));
+    let (dx, dy) = ((W - 120) / 2, (H - 80) / 2);
+    until_shown(&mut c, &run, "the X client's dialog", |fb| {
+        fb[dy * W + dx] == DIALOG
+    });
 }
 
 /// xterm (a real X app, from the root) reads a line typed in the viewer.
