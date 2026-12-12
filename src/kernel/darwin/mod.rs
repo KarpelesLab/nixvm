@@ -25,11 +25,17 @@ mod attrlist;
 mod bsd;
 mod exec;
 mod ipc;
+mod kqueue;
 mod mach;
 mod mig;
 mod msg;
+mod psynch;
 mod region;
 mod sysctl;
+mod thread;
+mod wait;
+mod workloop;
+mod workq;
 
 pub(super) use region::SharedRegion;
 
@@ -59,6 +65,32 @@ pub(super) struct Task {
     thread_port: u32,
     /// Its special reply port, once asked for.
     special_reply: u32,
+    /// What the task's threads share beyond the port names.
+    state: std::sync::Arc<std::sync::Mutex<ProcState>>,
+    /// A workqueue thread's own (`None` for any other thread).
+    wq: Option<workq::WqThread>,
+    /// When the wait the thread is in times out (`kevent`'s timeout, from
+    /// its first run).
+    wait_until: Option<u128>,
+    /// The workloop sync knote (workloop, ident) the thread waits on.
+    wl_wait: Option<(u64, u64)>,
+}
+
+/// A Darwin process's state its threads share.
+#[derive(Debug, Default)]
+pub(super) struct ProcState {
+    /// What libpthread registered.
+    pthread: Option<thread::Pthread>,
+    /// The workqueue (libdispatch's thread pool).
+    workq: workq::Workq,
+    /// Condition variables with waiters (`psynch`).
+    cvs: psynch::Cvs,
+    /// kqueues, by descriptor.
+    kqs: std::collections::HashMap<i32, kqueue::Kq>,
+    /// The workqueue kqueue (libdispatch's).
+    wkq: kqueue::Kq,
+    /// Workloops (`kevent_id`), by id.
+    wls: std::collections::HashMap<u64, workloop::Workloop>,
 }
 
 impl Task {
@@ -77,6 +109,10 @@ impl Task {
             thread_kport,
             thread_port: crate::darwin::load::THREAD_SELF_NAME,
             special_reply: 0,
+            state: std::sync::Arc::default(),
+            wq: None,
+            wait_until: None,
+            wl_wait: None,
         }
     }
 }
@@ -150,6 +186,9 @@ pub(super) enum Post {
     /// `mach_vm_allocate`/`mach_vm_map` done here: the address to store
     /// at `user` on success.
     VmAddress { user: u64 },
+    /// The thread was sent somewhere else (a workqueue thread's next
+    /// upcall): its registers are as they were set, nothing to write.
+    Redirect,
 }
 
 /// What [`Kernel::darwin_enter`] made of a call.
@@ -268,6 +307,12 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) {
+        if matches!(call.post, Post::Redirect) {
+            if crate::darwin::trace_enabled() {
+                self.darwin_trace(cx, call, ret, vcpu.reg(0), false, mem);
+            }
+            return;
+        }
         let (x0, x1, failed) = self.darwin_result(cx, call, ret, vcpu, mem);
         if crate::darwin::trace_enabled() {
             self.darwin_trace(cx, call, ret, x0, failed, mem);
@@ -452,6 +497,7 @@ impl Kernel {
             | Post::Raw
             | Post::UlockWait
             | Post::UlockWake
+            | Post::Redirect
             | Post::VmAddress { .. } => (ret as u64, 0, false),
         }
     }

@@ -355,7 +355,9 @@ impl Kernel {
         for d in kmsg.descs {
             match d {
                 Desc::Port(r) => {
-                    let kind = r.as_ref().map_or(0, |r| r.kind);
+                    // A null port keeps a send right's type, as XNU's
+                    // replies do (MIG clients check it).
+                    let kind = r.as_ref().map_or(disp::PORT_SEND, |r| r.kind);
                     let name = r.map_or(0, |r| sp.insert(r));
                     body.extend_from_slice(&name.to_le_bytes());
                     body.extend_from_slice(&[0; 6]);

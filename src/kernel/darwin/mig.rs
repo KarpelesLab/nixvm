@@ -257,9 +257,7 @@ impl Kernel {
             3418 => {
                 // semaphore_create(policy, value)
                 let value = i64::from(arg(req, 1) as i32);
-                let sem = Port::new(Some(Kobj::Semaphore(Arc::new(std::sync::Mutex::new(
-                    value,
-                )))));
+                let sem = Port::new(Some(Kobj::Semaphore(super::ipc::Semaphore::new(value))));
                 Reply::ports(id, vec![Some(send_right(&sem))])
             }
             3419 => Reply::ok(id), // semaphore_destroy

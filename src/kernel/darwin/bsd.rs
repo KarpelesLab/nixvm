@@ -1,5 +1,6 @@
 //! Darwin's BSD system calls, as the Linux calls they amount to.
 
+use super::kqueue::Layout;
 use super::{Call, Kernel, Post, SCRATCH_BIG, ServiceCtx, is_err, linux_nr};
 use crate::abi::arch::Sysno;
 use crate::abi::errno::Errno;
@@ -313,16 +314,46 @@ impl Kernel {
             sys::GETATTRLISTBULK => self.darwin_getattrlistbulk(cx, a, vcpu, mem),
             sys::GETATTRLIST | sys::FGETATTRLIST => Call::fail(Errno::EOPNOTSUPP),
             sys::EXECVE => l(Sysno::Execve, [a[0], a[1], a[2], 0, 0, 0]),
-            sys::BSDTHREAD_REGISTER => Call::done(0x4000_001f, Post::Bsd),
+            sys::BSDTHREAD_REGISTER => self.darwin_bsdthread_register(cx, a, mem),
+            sys::BSDTHREAD_CREATE => self.darwin_bsdthread_create(cx, a, vcpu, mem),
+            sys::BSDTHREAD_TERMINATE => self.darwin_bsdthread_terminate(cx, a, vcpu, mem),
+            sys::WORKQ_OPEN => Call::done(0, Post::Bsd),
+            sys::WORKQ_KERNRETURN => self.darwin_workq(cx, a, vcpu, mem),
+            // Signals aren't sent to threads that ask not to get them, nixvm
+            // keeping no such state: taken.
+            sys::DISABLE_THREADSIGNAL => Call::done(0, Post::Bsd),
+            sys::PSYNCH_CVWAIT => self.darwin_cvwait(cx, a),
+            sys::KQUEUE => self.darwin_kqueue(cx, vcpu, mem),
+            sys::KEVENT => {
+                let t = self.darwin_timespec(a[5], mem);
+                self.darwin_kevent(cx, Layout::Kevent, a, 0, t, vcpu, mem)
+            }
+            sys::KEVENT64 => {
+                let t = self.darwin_timespec(a[6], mem);
+                self.darwin_kevent(cx, Layout::Kevent64, a, a[5], t, vcpu, mem)
+            }
+            sys::KEVENT_QOS => self.darwin_kevent(cx, Layout::Qos, a, a[7], None, vcpu, mem),
+            sys::KEVENT_ID => self.darwin_kevent_id(cx, a, vcpu, mem),
+            sys::PSYNCH_CVSIGNAL => self.darwin_cvsignal(cx, a, false),
+            sys::PSYNCH_CVBROAD => self.darwin_cvsignal(cx, a, true),
+            sys::PSYNCH_CVCLRPREPOST => self.darwin_cvclrprepost(cx, a),
+            // proc_info(PROC_INFO_CALL_SETCONTROL, pid, PROC_SELFSET_THREADNAME,
+            // 0, name, len): pthread_setname_np, the thread's name.
+            sys::PROC_INFO if a[0] == 5 && a[2] == 2 => l(Sysno::Prctl, [15, a[4], 0, 0, 0, 0]),
             // QoS overrides and the like: taken.
             sys::BSDTHREAD_CTL => Call::done(0, Post::Bsd),
             sys::PTHREAD_KILL => {
-                // (thread port, signal): only the caller's own thread yet.
-                let mine = cx.cur.darwin.as_ref().map(|d| d.thread_port);
-                match abi::signal_to_linux(a[1]) {
-                    0 if a[1] != 0 => Call::fail(Errno::EINVAL),
-                    _ if mine != Some(a[0] as u32) => Call::fail(Errno::ESRCH),
-                    sig => l(Sysno::Tkill, [cx.cur.pid as u64, sig, 0, 0, 0, 0]),
+                // (thread port, signal): the thread the port names.
+                match (
+                    abi::signal_to_linux(a[1]),
+                    self.darwin_thread_of(cx, a[0] as u32),
+                ) {
+                    (0, _) if a[1] != 0 => Call::fail(Errno::EINVAL),
+                    (_, None) => Call::fail(Errno::ESRCH),
+                    (sig, Some(tid)) => l(
+                        Sysno::Tgkill,
+                        [cx.cur.tgid as u64, tid as u64, sig, 0, 0, 0],
+                    ),
                 }
             }
             sys::SHARED_REGION_CHECK_NP => self.darwin_shared_region_check(cx, a, mem),
@@ -696,6 +727,20 @@ impl Kernel {
                 scratch: s + 32,
             },
         )
+    }
+
+    /// A `struct timespec *` timeout in nanoseconds (`None`: NULL, wait
+    /// forever).
+    #[allow(clippy::unused_self)]
+    fn darwin_timespec(&self, at: u64, mem: &GuestMemory) -> Option<u64> {
+        if at == 0 {
+            return None;
+        }
+        let (s, n) = (
+            mem.read_u64(at).unwrap_or(0),
+            mem.read_u64(at + 8).unwrap_or(0),
+        );
+        Some(s.saturating_mul(1_000_000_000).saturating_add(n))
     }
 
     /// `ulock_wait(op, addr, value, timeout_us)` (and `ulock_wait2`, whose

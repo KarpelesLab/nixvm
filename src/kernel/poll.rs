@@ -364,6 +364,20 @@ impl Kernel {
         self.fd_ready_at(net, pipes, pf, cx, fd_num, 0)
     }
 
+    /// The readiness (`POLLIN`, `POLLOUT`, `POLLERR`, `POLLHUP`, `POLLNVAL`)
+    /// of each of the caller's `fds` now, as `poll` sees it: for a Darwin
+    /// kqueue's `EVFILT_READ`/`EVFILT_WRITE`. Takes `net`, `pipes` and
+    /// `pollfds` (the caller holds none of them, nor anything after them).
+    #[cfg(feature = "darwin")]
+    pub(super) fn fds_readiness(&self, cx: &mut ServiceCtx, fds: &[i32]) -> Vec<u32> {
+        let mut net = self.net.lock().unwrap();
+        let pipes = self.pipes.lock().unwrap();
+        let mut pf = self.pollfds.lock().unwrap();
+        fds.iter()
+            .map(|&fd| self.fd_ready(&mut net, &pipes, &mut pf, cx, fd))
+            .collect()
+    }
+
     /// [`Kernel::fd_ready`] for an fd `depth` epoll instances down (an
     /// epoll watched by an epoll…): an epoll fd's readiness is its own scan.
     fn fd_ready_at(

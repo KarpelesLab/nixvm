@@ -1,0 +1,399 @@
+//! Workloops: the kqueues `kevent_id` names, by which libdispatch runs its
+//! serial queues (each a workloop, its address the workloop's id) and hands
+//! a queue between threads (`dispatch_sync`), as XNU's `EVFILT_WORKLOOP`
+//! (`bsd/kern/kern_event.c`, `filt_wl*`) has it:
+//!
+//! - the *thread request* knote (`NOTE_WL_THREAD_REQUEST`, its ident the
+//!   workloop's id): attaching or touching it asks for a thread to drain the
+//!   queue; a workqueue thread gets it as its one event
+//!   (`WQ_FLAG_THREAD_WORKLOOP`, the workloop's id just before the event
+//!   list) and is the workloop's *servicer* until it comes back
+//!   (`WQOPS_THREAD_WORKLOOP_RETURN`, with the changes it leaves); a request
+//!   isn't served while there is a servicer or an *owner* (a thread that
+//!   holds the queue in a `dispatch_sync`, `NOTE_WL_DISCOVER_OWNER`);
+//! - *sync* knotes (their ident a waiting thread's port): `NOTE_WL_SYNC_WAIT`
+//!   blocks the caller until a `NOTE_WL_SYNC_WAKE` of the same knote (which
+//!   may come first) or its deletion;
+//! - every change may carry a *debounce* (`ext[1]` an address, `ext[2]` a
+//!   mask, `ext[3]` the value expected there): a word that moved on fails it
+//!   with `ESTALE` (the word's value in `ext[3]`), or skips it silently under
+//!   `NOTE_WL_IGNORE_ESTALE`.
+//!
+//! No priority inheritance or QoS overrides (`NOTE_WL_UPDATE_QOS` is taken
+//! and ignored), no sync IPC (`NOTE_WL_SYNC_IPC` answers `ENOENT`, which
+//! libdispatch takes as "nothing to do").
+
+use std::collections::HashMap;
+
+use super::kqueue::{Kev, Layout};
+use super::{Call, Kernel, Post, ServiceCtx};
+use crate::abi::errno::Errno;
+use crate::darwin::abi::errno as derr;
+use crate::kernel::futex::FutexKey;
+use crate::vcpu::{GuestMemory, Vcpu};
+
+/// `EVFILT_WORKLOOP`.
+pub(super) const EVFILT_WORKLOOP: i16 = -17;
+
+mod note {
+    pub const THREAD_REQUEST: u32 = 0x1;
+    pub const SYNC_WAIT: u32 = 0x4;
+    pub const SYNC_WAKE: u32 = 0x8;
+    pub const SYNC_IPC: u32 = 0x8000_0000;
+    pub const COMMANDS: u32 = 0x8000_000f;
+    pub const END_OWNERSHIP: u32 = 0x20;
+    pub const DISCOVER_OWNER: u32 = 0x80;
+    pub const IGNORE_ESTALE: u32 = 0x100;
+    pub const UPDATES: u32 = 0x1f0;
+}
+
+mod ev {
+    pub const ADD: u16 = 0x1;
+    pub const DELETE: u16 = 0x2;
+    pub const ENABLE: u16 = 0x4;
+    pub const DISABLE: u16 = 0x8;
+    pub const CLEAR: u16 = 0x20;
+    pub const ERROR: u16 = 0x4000;
+}
+
+/// `ext[]` slots: the debounce address, mask and value.
+const ADDR: usize = 1;
+const MASK: usize = 2;
+const VALUE: usize = 3;
+
+/// `ESTALE` (Darwin's number).
+const ESTALE: u64 = 70;
+
+/// A workloop.
+#[derive(Debug, Default)]
+pub(super) struct Workloop {
+    /// Its thread request knote, and whether it is active (wants a thread).
+    request: Option<Kev>,
+    active: bool,
+    /// A thread is draining it (its port name; `Some(0)` until known).
+    pub(super) servicer: Option<u32>,
+    /// The thread holding it in a `dispatch_sync` (port name; 0: none).
+    owner: u32,
+    /// Sync knotes, by ident: their `NOTE_WL_*` command bits.
+    sync: HashMap<u64, u32>,
+    /// Where sync waiters park.
+    chan: Option<FutexKey>,
+}
+
+/// What applying one change did.
+enum Applied {
+    Done,
+    /// The caller waits on this sync knote.
+    Wait(u64),
+}
+
+impl Workloop {
+    fn channel(&mut self) -> FutexKey {
+        *self.chan.get_or_insert_with(super::wait::channel)
+    }
+
+    /// Whether its thread request wants a thread now.
+    pub(super) fn wants_thread(&self) -> bool {
+        self.active && self.request.is_some() && self.servicer.is_none() && self.owner == 0
+    }
+
+    /// Its thread request, handed to a thread (which serves it from now).
+    pub(super) fn take_request(&mut self) -> Option<Kev> {
+        if !self.wants_thread() {
+            return None;
+        }
+        self.active = false;
+        self.servicer = Some(0);
+        let mut k = self.request?;
+        k.flags = ev::ADD | ev::ENABLE | ev::CLEAR;
+        k.data = 0;
+        Some(k)
+    }
+
+    /// The thread request's `pthread_priority_t`.
+    pub(super) fn priority(&self) -> i32 {
+        self.request.map_or(0, |k| k.qos)
+    }
+
+    /// Apply change `c` for the thread whose port is `me`: what it did, or
+    /// its error (with the change as it is to be returned).
+    fn apply(
+        &mut self,
+        id: u64,
+        c: &Kev,
+        me: u32,
+        mem: &GuestMemory,
+        wake: &mut bool,
+    ) -> Result<Applied, (u64, Kev)> {
+        let mut c = *c;
+        let cmd = c.fflags & note::COMMANDS;
+        if cmd == note::SYNC_IPC {
+            return Err((derr::ENOENT, c));
+        }
+        if !matches!(
+            cmd,
+            note::THREAD_REQUEST | note::SYNC_WAIT | note::SYNC_WAKE
+        ) {
+            return Err((derr::EINVAL, c));
+        }
+        // The debounce: the word, compared with what the change expects
+        // (and returned in its place).
+        let mut stale = false;
+        let mut loaded = None;
+        if c.ext[ADDR] != 0 {
+            let Ok(v) = mem.read_u64(c.ext[ADDR]) else {
+                return Err((derr::EFAULT, c));
+            };
+            stale = v & c.ext[MASK] != c.ext[VALUE] & c.ext[MASK];
+            loaded = Some(v);
+            c.ext[VALUE] = v;
+        }
+        let ignore = c.fflags & note::IGNORE_ESTALE != 0;
+        let fail_stale = |c: Kev| -> Result<Applied, (u64, Kev)> {
+            if ignore {
+                Ok(Applied::Done)
+            } else {
+                Err((ESTALE, c))
+            }
+        };
+        let is_request = cmd == note::THREAD_REQUEST;
+        let exists = if is_request {
+            self.request.is_some()
+        } else {
+            self.sync.contains_key(&c.ident)
+        };
+        if c.flags & ev::DELETE != 0 {
+            if !exists {
+                return if c.flags & ev::ADD != 0 {
+                    Ok(Applied::Done)
+                } else {
+                    Err((derr::ENOENT, c))
+                };
+            }
+            if stale {
+                return fail_stale(c);
+            }
+            self.own(&c, loaded, me);
+            if is_request {
+                self.request = None;
+                self.active = false;
+            } else if let Some(bits) = self.sync.remove(&c.ident)
+                && bits & (note::SYNC_WAIT | note::SYNC_WAKE) == note::SYNC_WAIT
+            {
+                // A waiter not woken yet is let go.
+                *wake = true;
+            }
+            return Ok(Applied::Done);
+        }
+        if !exists {
+            if c.flags & ev::ADD == 0 {
+                return Err((derr::ENOENT, c));
+            }
+            if is_request != (c.ident == id) {
+                return Err((derr::EINVAL, c));
+            }
+            if !is_request && (c.flags & ev::DISABLE == 0 || c.fflags & note::END_OWNERSHIP != 0) {
+                return Err((derr::EINVAL, c));
+            }
+            if stale {
+                return fail_stale(c);
+            }
+            self.own(&c, loaded, me);
+            if is_request {
+                self.request = Some(c);
+                self.active = true;
+                return Ok(Applied::Done);
+            }
+            self.sync.insert(c.ident, cmd);
+            if cmd == note::SYNC_WAKE {
+                *wake = true;
+                return Ok(Applied::Done);
+            }
+            return Ok(Applied::Wait(c.ident));
+        }
+        // A touch: thread requests update themselves, sync knotes each other.
+        if !is_request && (c.flags & (ev::ENABLE | ev::DELETE)) == ev::ENABLE {
+            return Err((derr::EINVAL, c));
+        }
+        if stale {
+            return fail_stale(c);
+        }
+        self.own(&c, loaded, me);
+        if is_request {
+            if let Some(r) = self.request.as_mut() {
+                r.fflags = (r.fflags & !note::UPDATES) | c.fflags;
+                r.qos = c.qos;
+                r.udata = c.udata;
+                r.ext = c.ext;
+            }
+            self.active = true;
+            return Ok(Applied::Done);
+        }
+        let bits = self.sync.entry(c.ident).or_default();
+        *bits |= cmd;
+        if cmd == note::SYNC_WAKE {
+            *wake = true;
+            Ok(Applied::Done)
+        } else if *bits & note::SYNC_WAKE != 0 {
+            Ok(Applied::Done)
+        } else {
+            Ok(Applied::Wait(c.ident))
+        }
+    }
+
+    /// Ownership as change `c` has it (`loaded`: the debounce word).
+    fn own(&mut self, c: &Kev, loaded: Option<u64>, me: u32) {
+        let mut owner = self.owner;
+        if c.fflags & note::DISCOVER_OWNER != 0
+            && let Some(v) = loaded
+        {
+            let name = (v as u32) & !3;
+            if name != 0 {
+                owner = name;
+            }
+        }
+        if c.fflags & note::END_OWNERSHIP != 0 && owner == me {
+            owner = 0;
+        }
+        if self.servicer == Some(owner) {
+            owner = 0;
+        }
+        self.owner = owner;
+    }
+}
+
+impl Kernel {
+    /// `kevent_id(id, changelist, nchanges, eventlist, nevents, data_out,
+    /// data_available, flags)`: changes to workloop `id`.
+    pub(super) fn darwin_kevent_id(
+        &self,
+        cx: &mut ServiceCtx,
+        a: [u64; 8],
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let Some(d) = cx.cur.darwin.as_ref() else {
+            return Call::fail(Errno::EINVAL);
+        };
+        let state = std::sync::Arc::clone(&d.state);
+        let me = d.thread_port;
+        let id = a[0];
+        let (nchanges, events, nevents, flags) = (a[2] as u32, a[3], a[4] as u32, a[7]);
+        // Back from a sync wait (the changes were applied: `x2` is 0).
+        if nchanges == 0
+            && let Some((wid, ident)) = d.wl_wait
+            && wid == id
+        {
+            let mut st = state.lock().unwrap();
+            let wl = st.wls.entry(id).or_default();
+            let woken = wl.sync.get(&ident).is_none_or(|b| b & note::SYNC_WAKE != 0);
+            if woken {
+                drop(st);
+                if let Some(d) = cx.cur.darwin.as_mut() {
+                    d.wl_wait = None;
+                }
+                Self::darwin_unpark(cx);
+                return Call::done(0, Post::Bsd);
+            }
+            let chan = wl.channel();
+            drop(st);
+            Self::darwin_park(cx, chan);
+            return Call::done(0, Post::Bsd);
+        }
+        let Some(list) = super::kqueue::read_list(mem, a[1], u64::from(nchanges), Layout::Qos)
+        else {
+            return Call::fail(Errno::EFAULT);
+        };
+        if crate::darwin::trace_enabled() {
+            for c in &list {
+                self.trace_line(format!(
+                    "[darwin] pid={} workloop {id:#x} change {c:x?} (flags {flags:#x})",
+                    cx.cur.pid
+                ));
+            }
+        }
+        let mut errors = Vec::new();
+        let mut wait = None;
+        let mut wake = false;
+        let chan = {
+            let mut st = state.lock().unwrap();
+            let wl = st.wls.entry(id).or_default();
+            for c in &list {
+                match wl.apply(id, c, me, mem, &mut wake) {
+                    Ok(Applied::Done) => {}
+                    Ok(Applied::Wait(ident)) => wait = Some(ident),
+                    Err((e, mut k)) => {
+                        k.flags |= ev::ERROR;
+                        k.data = e as i64;
+                        errors.push(k);
+                    }
+                }
+            }
+            wl.channel()
+        };
+        if wake {
+            self.darwin_wake(chan, i64::from(i32::MAX));
+        }
+        // A thread request may now be served.
+        self.darwin_workq_kick(cx, vcpu, mem);
+        if !errors.is_empty() {
+            Self::darwin_unpark(cx);
+            if nevents == 0 {
+                let e = errors[0].data as u64;
+                return Call::done(-super::kqueue::darwin_to_linux_errno(e), Post::Bsd);
+            }
+            errors.truncate(nevents as usize);
+            if !super::kqueue::write_list(mem, events, &errors, Layout::Qos) {
+                return Call::fail(Errno::EFAULT);
+            }
+            return Call::done(errors.len() as i64, Post::Bsd);
+        }
+        if let Some(ident) = wait {
+            if let Some(d) = cx.cur.darwin.as_mut() {
+                d.wl_wait = Some((id, ident));
+            }
+            // Applied: the wait's re-runs mustn't apply them again.
+            vcpu.set_reg(2, 0);
+            Self::darwin_park(cx, chan);
+            return Call::done(0, Post::Bsd);
+        }
+        Self::darwin_unpark(cx);
+        Call::done(0, Post::Bsd)
+    }
+
+    /// A workloop's servicer coming back (`WQOPS_THREAD_WORKLOOP_RETURN`):
+    /// the `n` changes at `list` it leaves, then it serves it no longer.
+    pub(super) fn darwin_workloop_return(
+        &self,
+        cx: &mut ServiceCtx,
+        id: u64,
+        list: u64,
+        n: u64,
+        mem: &mut GuestMemory,
+    ) {
+        let Some(d) = cx.cur.darwin.as_ref() else {
+            return;
+        };
+        let (state, me) = (std::sync::Arc::clone(&d.state), d.thread_port);
+        let changes = if list != 0 && n != 0 {
+            super::kqueue::read_list(mem, list, n.min(64), Layout::Qos).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut wake = false;
+        let chan = {
+            let mut st = state.lock().unwrap();
+            let wl = st.wls.entry(id).or_default();
+            for c in &changes {
+                if c.filter == EVFILT_WORKLOOP {
+                    let _ = wl.apply(id, c, me, mem, &mut wake);
+                }
+            }
+            wl.servicer = None;
+            wl.channel()
+        };
+        if wake {
+            self.darwin_wake(chan, i64::from(i32::MAX));
+        }
+    }
+}

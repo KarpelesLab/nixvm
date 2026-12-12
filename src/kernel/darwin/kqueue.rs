@@ -1,0 +1,1046 @@
+//! kqueues: `kqueue`, `kevent`, `kevent64`, `kevent_qos`, and the process's
+//! workqueue kqueue, whose events go to workqueue threads ([`super::workq`]).
+//!
+//! A kqueue is kept here, per process: its knotes (an `(ident, filter)` each)
+//! with their state. The filters:
+//!
+//! - `EVFILT_USER`: triggered by `NOTE_TRIGGER`, its flags combined by the
+//!   `NOTE_FF*` operations;
+//! - `EVFILT_TIMER`: relative (milliseconds, or `NOTE_SECONDS`/`USECONDS`/
+//!   `NSECONDS`/`MACHTIME`) or absolute (`NOTE_ABSOLUTE`: `mach_absolute_time`
+//!   with `NOTE_MACHTIME`, the wall clock otherwise), periodic unless
+//!   `EV_ONESHOT`; `data` is how many times it fired;
+//! - `EVFILT_READ`/`EVFILT_WRITE` on a descriptor: what `poll` says of it.
+//!
+//! `EV_ADD`/`EV_DELETE`/`EV_ENABLE`/`EV_DISABLE`/`EV_ONESHOT`/`EV_CLEAR`/
+//! `EV_DISPATCH`/`EV_RECEIPT` and error events behave as XNU's. A kqueue
+//! descriptor is a Linux eventfd standing in for it (so `close`, `dup` and
+//! `fork` have something to act on), the kqueue itself known by the
+//! descriptor's number.
+//!
+//! A `kevent` that waits parks ([`super::wait`]) until another thread's
+//! `NOTE_TRIGGER` wakes it, the next timer is due, its timeout passes, or the
+//! scheduler has parked tasks look again (a descriptor that became ready is
+//! seen then).
+//!
+//! The workqueue kqueue (`kevent_qos(-1, …, KEVENT_FLAG_WORKQ)`) is
+//! libdispatch's: its events are handed to workqueue threads, on their stack,
+//! as XNU does (`WQ_FLAG_THREAD_KEVENT`): those registered at the event
+//! manager's priority to one manager thread at a time
+//! (`WQ_FLAG_THREAD_EVENT_MANAGER`), the others to a thread at their QoS. An
+//! idle workqueue thread parks until the next timer.
+
+use std::collections::HashMap;
+
+use super::workloop::Workloop;
+use super::workq::{self, WqThread, flag};
+use super::{Call, Kernel, Post, ProcState, ServiceCtx};
+use crate::abi::errno::Errno;
+use crate::darwin::abi::errno as derr;
+use crate::kernel::futex::FutexKey;
+use crate::kernel::poll;
+use crate::vcpu::{GuestMemory, Vcpu};
+
+/// `EVFILT_*`.
+mod filt {
+    pub const READ: i16 = -1;
+    pub const WRITE: i16 = -2;
+    pub const TIMER: i16 = -7;
+    pub const USER: i16 = -10;
+    /// Filters taken but never firing yet: `EVFILT_VNODE`, `_PROC`,
+    /// `_SIGNAL`, `_MACHPORT`, `_FS`, `_VM`, `_MEMORYSTATUS` (libdispatch's
+    /// memory-pressure source), `_EXCEPT`.
+    pub const INERT: [i16; 8] = [-4, -5, -6, -8, -9, -12, -14, -15];
+    /// Of those, the ones a program may well wait on: worth reporting.
+    pub const MISSED: [i16; 4] = [-4, -5, -6, -8];
+}
+
+/// `EV_*`.
+mod ev {
+    pub const ADD: u16 = 0x1;
+    pub const DELETE: u16 = 0x2;
+    pub const ENABLE: u16 = 0x4;
+    pub const DISABLE: u16 = 0x8;
+    pub const ONESHOT: u16 = 0x10;
+    pub const CLEAR: u16 = 0x20;
+    pub const RECEIPT: u16 = 0x40;
+    pub const DISPATCH: u16 = 0x80;
+    pub const UDATA_SPECIFIC: u16 = 0x100;
+    pub const ERROR: u16 = 0x4000;
+    pub const EOF: u16 = 0x8000;
+    /// What a knote keeps of the flags it was added with.
+    pub const KEPT: u16 = ONESHOT | CLEAR | DISPATCH | UDATA_SPECIFIC;
+}
+
+/// `NOTE_*`.
+mod note {
+    pub const TRIGGER: u32 = 0x0100_0000;
+    pub const FFAND: u32 = 0x4000_0000;
+    pub const FFOR: u32 = 0x8000_0000;
+    pub const FFCOPY: u32 = 0xc000_0000;
+    pub const FFCTRLMASK: u32 = 0xc000_0000;
+    pub const FFLAGSMASK: u32 = 0x00ff_ffff;
+    pub const SECONDS: u32 = 0x1;
+    pub const USECONDS: u32 = 0x2;
+    pub const NSECONDS: u32 = 0x4;
+    pub const ABSOLUTE: u32 = 0x8;
+    pub const MACHTIME: u32 = 0x100;
+}
+
+/// `KEVENT_FLAG_*`.
+mod kf {
+    pub const IMMEDIATE: u64 = 0x1;
+    pub const ERROR_EVENTS: u64 = 0x2;
+    pub const WORKQ: u64 = 0x20;
+}
+
+/// `POLLIN`, `POLLOUT`, `POLLERR`, `POLLHUP`, `POLLNVAL`.
+const POLLIN: u32 = 0x1;
+const POLLOUT: u32 = 0x4;
+const POLLERR: u32 = 0x8;
+const POLLHUP: u32 = 0x10;
+const POLLNVAL: u32 = 0x20;
+
+/// How many events a workqueue thread is handed at once
+/// (`WQ_KEVENT_LIST_LEN`).
+pub(super) const WQ_LIST: usize = 16;
+
+/// `_PTHREAD_PRIORITY_EVENT_MANAGER_FLAG`.
+const PP_EVENT_MANAGER: i32 = 0x0200_0000;
+
+/// The kevent structure a call uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Layout {
+    /// `struct kevent` (`kevent`): 32 bytes.
+    Kevent,
+    /// `struct kevent64_s` (`kevent64`): 48 bytes.
+    Kevent64,
+    /// `struct kevent_qos_s` (`kevent_qos`, `kevent_id`, workqueue
+    /// threads): 72 bytes.
+    Qos,
+}
+
+/// An event, in any of the layouts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Kev {
+    pub(super) ident: u64,
+    pub(super) filter: i16,
+    pub(super) flags: u16,
+    pub(super) fflags: u32,
+    pub(super) data: i64,
+    pub(super) udata: u64,
+    pub(super) qos: i32,
+    pub(super) ext: [u64; 4],
+}
+
+fn u64_at(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+fn u16_at(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+}
+
+impl Layout {
+    pub(super) const fn size(self) -> usize {
+        match self {
+            Self::Kevent => 32,
+            Self::Kevent64 => 48,
+            Self::Qos => 72,
+        }
+    }
+
+    fn read(self, b: &[u8]) -> Kev {
+        let mut k = Kev {
+            ident: u64_at(b, 0),
+            filter: u16_at(b, 8) as i16,
+            flags: u16_at(b, 10),
+            ..Kev::default()
+        };
+        match self {
+            Self::Kevent => {
+                k.fflags = u32_at(b, 12);
+                k.data = u64_at(b, 16) as i64;
+                k.udata = u64_at(b, 24);
+            }
+            Self::Kevent64 => {
+                k.fflags = u32_at(b, 12);
+                k.data = u64_at(b, 16) as i64;
+                k.udata = u64_at(b, 24);
+                k.ext[0] = u64_at(b, 32);
+                k.ext[1] = u64_at(b, 40);
+            }
+            Self::Qos => {
+                k.qos = u32_at(b, 12) as i32;
+                k.udata = u64_at(b, 16);
+                k.fflags = u32_at(b, 24);
+                k.data = u64_at(b, 32) as i64;
+                for i in 0..4 {
+                    k.ext[i] = u64_at(b, 40 + i * 8);
+                }
+            }
+        }
+        k
+    }
+
+    pub(super) fn write(self, k: &Kev) -> Vec<u8> {
+        let mut b = vec![0u8; self.size()];
+        b[0..8].copy_from_slice(&k.ident.to_le_bytes());
+        b[8..10].copy_from_slice(&k.filter.to_le_bytes());
+        b[10..12].copy_from_slice(&k.flags.to_le_bytes());
+        match self {
+            Self::Kevent | Self::Kevent64 => {
+                b[12..16].copy_from_slice(&k.fflags.to_le_bytes());
+                b[16..24].copy_from_slice(&k.data.to_le_bytes());
+                b[24..32].copy_from_slice(&k.udata.to_le_bytes());
+                if self == Self::Kevent64 {
+                    b[32..40].copy_from_slice(&k.ext[0].to_le_bytes());
+                    b[40..48].copy_from_slice(&k.ext[1].to_le_bytes());
+                }
+            }
+            Self::Qos => {
+                b[12..16].copy_from_slice(&k.qos.to_le_bytes());
+                b[16..24].copy_from_slice(&k.udata.to_le_bytes());
+                b[24..28].copy_from_slice(&k.fflags.to_le_bytes());
+                b[32..40].copy_from_slice(&k.data.to_le_bytes());
+                for i in 0..4 {
+                    b[40 + i * 8..48 + i * 8].copy_from_slice(&k.ext[i].to_le_bytes());
+                }
+            }
+        }
+        b
+    }
+}
+
+/// A registered event source.
+#[derive(Debug, Clone)]
+struct Knote {
+    ident: u64,
+    filter: i16,
+    udata: u64,
+    qos: i32,
+    /// The flags it keeps ([`ev::KEPT`]), plus `EV_ADD` as XNU reports it.
+    flags: u16,
+    /// `EVFILT_USER`'s flags; a timer's unit and mode.
+    fflags: u32,
+    data: i64,
+    ext: [u64; 4],
+    enabled: bool,
+    /// `EVFILT_USER`: triggered.
+    triggered: bool,
+    /// `EVFILT_TIMER`: when it is next due (in [`poll::now_ns`] time), and
+    /// its period if it repeats.
+    due: Option<u128>,
+    period: Option<u128>,
+}
+
+/// A kqueue.
+#[derive(Debug, Default)]
+pub(super) struct Kq {
+    notes: Vec<Knote>,
+    /// Where `kevent` callers park.
+    chan: Option<FutexKey>,
+}
+
+/// A timer's unit, in nanoseconds.
+fn timer_unit(fflags: u32) -> u128 {
+    if fflags & note::SECONDS != 0 {
+        1_000_000_000
+    } else if fflags & note::USECONDS != 0 {
+        1_000
+    } else if fflags & (note::NSECONDS | note::MACHTIME) != 0 {
+        1
+    } else {
+        1_000_000
+    }
+}
+
+/// Arm timer `k` for `data` (in its unit) from `now`.
+fn arm_timer(k: &mut Knote, data: i64, now: u128) {
+    let unit = timer_unit(k.fflags);
+    let n = u128::from(data.max(0) as u64) * unit;
+    if k.fflags & note::ABSOLUTE != 0 {
+        k.due = Some(if k.fflags & note::MACHTIME != 0 {
+            let mono = crate::clock::now_monotonic().as_nanos();
+            (now + n).saturating_sub(mono)
+        } else {
+            n
+        });
+        k.period = None;
+    } else {
+        k.due = Some(now + n);
+        k.period = (k.flags & ev::ONESHOT == 0 && n > 0).then_some(n);
+    }
+}
+
+impl Kq {
+    /// Where this kqueue's waiters park.
+    pub(super) fn channel(&mut self) -> FutexKey {
+        *self.chan.get_or_insert_with(super::wait::channel)
+    }
+
+    fn find(&self, c: &Kev) -> Option<usize> {
+        self.notes.iter().position(|k| {
+            k.ident == c.ident
+                && k.filter == c.filter
+                && (c.flags & ev::UDATA_SPECIFIC == 0 || k.udata == c.udata)
+        })
+    }
+
+    /// Apply change `c`: an error (Darwin's number) if it fails.
+    fn apply(&mut self, c: &Kev, now: u128) -> Result<(), u64> {
+        if !matches!(
+            c.filter,
+            filt::READ | filt::WRITE | filt::TIMER | filt::USER
+        ) && !filt::INERT.contains(&c.filter)
+        {
+            return Err(if c.filter < 0 && c.filter >= -17 {
+                derr::ENOTSUP
+            } else {
+                derr::EINVAL
+            });
+        }
+        let at = self.find(c);
+        if c.flags & ev::DELETE != 0 {
+            return match at {
+                Some(i) => {
+                    self.notes.remove(i);
+                    Ok(())
+                }
+                None => Err(derr::ENOENT),
+            };
+        }
+        let i = match at {
+            Some(i) => i,
+            None if c.flags & ev::ADD != 0 => {
+                self.notes.push(Knote {
+                    ident: c.ident,
+                    filter: c.filter,
+                    udata: c.udata,
+                    qos: c.qos,
+                    flags: ev::ADD,
+                    fflags: 0,
+                    data: 0,
+                    ext: c.ext,
+                    enabled: true,
+                    triggered: false,
+                    due: None,
+                    period: None,
+                });
+                self.notes.len() - 1
+            }
+            None => return Err(derr::ENOENT),
+        };
+        let k = &mut self.notes[i];
+        if c.flags & ev::ADD != 0 {
+            k.flags = ev::ADD | (c.flags & ev::KEPT);
+            k.udata = c.udata;
+            k.qos = c.qos;
+            k.ext = c.ext;
+            k.enabled = true;
+        }
+        if c.flags & ev::ENABLE != 0 {
+            k.enabled = true;
+        }
+        if c.flags & ev::DISABLE != 0 {
+            k.enabled = false;
+        }
+        match c.filter {
+            filt::USER => {
+                let f = c.fflags & note::FFLAGSMASK;
+                k.fflags = match c.fflags & note::FFCTRLMASK {
+                    note::FFAND => k.fflags & f,
+                    note::FFOR => k.fflags | f,
+                    note::FFCOPY => f,
+                    _ => k.fflags,
+                };
+                if c.flags & ev::ADD != 0 || c.fflags & note::FFCTRLMASK != 0 {
+                    k.data = c.data;
+                }
+                if c.fflags & note::TRIGGER != 0 {
+                    k.triggered = true;
+                }
+            }
+            filt::TIMER if c.flags & ev::ADD != 0 => {
+                k.fflags = c.fflags;
+                arm_timer(k, c.data, now);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// When the next enabled timer is due.
+    pub(super) fn next_timer(&self) -> Option<u128> {
+        self.notes
+            .iter()
+            .filter(|k| k.enabled)
+            .filter_map(|k| k.due)
+            .min()
+    }
+
+    /// The descriptors its knotes watch.
+    fn fds(&self) -> Vec<i32> {
+        self.notes
+            .iter()
+            .filter(|k| k.enabled && matches!(k.filter, filt::READ | filt::WRITE))
+            .map(|k| k.ident as i32)
+            .collect()
+    }
+
+    /// Whether knote `k` would fire now (`ready`: its descriptor's poll
+    /// bits).
+    fn fires(k: &Knote, now: u128, ready: &HashMap<i32, u32>) -> bool {
+        if !k.enabled {
+            return false;
+        }
+        match k.filter {
+            filt::USER => k.triggered,
+            filt::TIMER => k.due.is_some_and(|d| now >= d),
+            filt::READ => {
+                ready.get(&(k.ident as i32)).copied().unwrap_or(0)
+                    & (POLLIN | POLLHUP | POLLERR | POLLNVAL)
+                    != 0
+            }
+            filt::WRITE => {
+                ready.get(&(k.ident as i32)).copied().unwrap_or(0)
+                    & (POLLOUT | POLLHUP | POLLERR | POLLNVAL)
+                    != 0
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether anything would fire now that `take` accepts.
+    fn any(&self, now: u128, ready: &HashMap<i32, u32>, take: &dyn Fn(i32) -> bool) -> bool {
+        self.notes
+            .iter()
+            .any(|k| take(k.qos) && Self::fires(k, now, ready))
+    }
+
+    /// Up to `max` events that fire now (of knotes whose QoS `take` accepts),
+    /// each knote updated for having been delivered.
+    fn harvest(
+        &mut self,
+        max: usize,
+        now: u128,
+        ready: &HashMap<i32, u32>,
+        take: &dyn Fn(i32) -> bool,
+    ) -> Vec<Kev> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.notes.len() && out.len() < max {
+            let k = &mut self.notes[i];
+            if !take(k.qos) || !Self::fires(k, now, ready) {
+                i += 1;
+                continue;
+            }
+            let mut e = Kev {
+                ident: k.ident,
+                filter: k.filter,
+                flags: k.flags,
+                fflags: 0,
+                data: 0,
+                udata: k.udata,
+                qos: k.qos,
+                ext: k.ext,
+            };
+            match k.filter {
+                filt::USER => {
+                    e.fflags = k.fflags;
+                    e.data = k.data;
+                    if k.flags & ev::CLEAR != 0 {
+                        k.triggered = false;
+                    }
+                }
+                filt::TIMER => {
+                    let due = k.due.unwrap_or(now);
+                    let fired = match k.period {
+                        Some(p) => {
+                            let n = 1 + (now - due) / p;
+                            k.due = Some(due + n * p);
+                            n
+                        }
+                        None => {
+                            k.due = None;
+                            1
+                        }
+                    };
+                    e.data = fired.min(i64::MAX as u128) as i64;
+                }
+                _ => {
+                    let r = ready.get(&(k.ident as i32)).copied().unwrap_or(0);
+                    if r & POLLNVAL != 0 {
+                        e.flags |= ev::ERROR;
+                        e.data = derr::EBADF as i64;
+                    } else if r & POLLHUP != 0 {
+                        e.flags |= ev::EOF;
+                    } else {
+                        e.data = 1;
+                    }
+                }
+            }
+            out.push(e);
+            if k.flags & ev::ONESHOT != 0 {
+                self.notes.remove(i);
+                continue;
+            }
+            if k.flags & ev::DISPATCH != 0 {
+                k.enabled = false;
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Whether a knote registered at QoS `qos` is the event manager's.
+fn is_manager(qos: i32) -> bool {
+    qos == 0 || qos & PP_EVENT_MANAGER != 0
+}
+
+/// Read `n` kevents of `layout` at `at`.
+pub(super) fn read_list(mem: &GuestMemory, at: u64, n: u64, layout: Layout) -> Option<Vec<Kev>> {
+    let size = layout.size();
+    let n = usize::try_from(n).ok()?.min(4096);
+    let raw = mem.read_vec(at, n * size).ok()?;
+    Some(raw.chunks(size).map(|c| layout.read(c)).collect())
+}
+
+/// Write `evs` at `at` in `layout`.
+pub(super) fn write_list(mem: &mut GuestMemory, at: u64, evs: &[Kev], layout: Layout) -> bool {
+    let mut raw = Vec::with_capacity(evs.len() * layout.size());
+    for e in evs {
+        raw.extend(layout.write(e));
+    }
+    mem.write(at, &raw).is_ok()
+}
+
+impl Kernel {
+    /// `kqueue()`: a descriptor standing for a new kqueue.
+    pub(super) fn darwin_kqueue(
+        &self,
+        cx: &mut ServiceCtx,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let Some(state) = cx
+            .cur
+            .darwin
+            .as_ref()
+            .map(|d| std::sync::Arc::clone(&d.state))
+        else {
+            return Call::fail(Errno::EINVAL);
+        };
+        // eventfd2(0, EFD_CLOEXEC): kqueues aren't inherited across exec.
+        let sys = crate::abi::arch::Sysno::Eventfd2;
+        let fd = self.dispatch(
+            cx,
+            sys,
+            super::linux_nr(sys),
+            &[0, 0o2_000_000, 0, 0, 0, 0],
+            vcpu,
+            mem,
+        );
+        if super::is_err(fd) {
+            return Call::done(fd, Post::Bsd);
+        }
+        state.lock().unwrap().kqs.insert(fd as i32, Kq::default());
+        Call::done(fd, Post::Bsd)
+    }
+
+    /// `kevent` (`layout` `Kevent`), `kevent64` and `kevent_qos`: apply the
+    /// changes, then return the events that fire (waiting for one up to the
+    /// timeout, `None` forever, unless `KEVENT_FLAG_IMMEDIATE`).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(super) fn darwin_kevent(
+        &self,
+        cx: &mut ServiceCtx,
+        layout: Layout,
+        a: [u64; 8],
+        flags: u64,
+        timeout: Option<u64>,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let Some(state) = cx
+            .cur
+            .darwin
+            .as_ref()
+            .map(|d| std::sync::Arc::clone(&d.state))
+        else {
+            return Call::fail(Errno::EINVAL);
+        };
+        let kqfd = a[0] as i32;
+        let workq = kqfd == -1 && flags & kf::WORKQ != 0;
+        let (changes, nchanges, events, nevents) = (a[1], a[2] as u32, a[3], a[4] as u32);
+        let Some(list) = read_list(mem, changes, u64::from(nchanges), layout) else {
+            return Call::fail(Errno::EFAULT);
+        };
+        let now = poll::now_ns();
+        if crate::darwin::trace_enabled() {
+            for c in &list {
+                self.trace_line(format!(
+                    "[darwin] pid={} kevent change {c:x?} (kq {kqfd}, flags {flags:#x})",
+                    cx.cur.pid
+                ));
+            }
+        }
+        // The changes (on a re-run after a wait, there are none: `x2` was
+        // cleared when it parked).
+        let mut out = Vec::new();
+        let mut first_error = None;
+        {
+            let mut st = state.lock().unwrap();
+            let kq = if workq {
+                &mut st.wkq
+            } else {
+                match st.kqs.get_mut(&kqfd) {
+                    Some(kq) => kq,
+                    None => return Call::fail(Errno::EBADF),
+                }
+            };
+            for c in &list {
+                if c.flags & ev::ADD != 0 && filt::MISSED.contains(&c.filter) {
+                    self.note_unsupported(
+                        "Darwin kevent filter (never fires)",
+                        u64::from(c.filter.unsigned_abs()),
+                    );
+                }
+                let r = kq.apply(c, now);
+                if let Err(e) = r {
+                    first_error.get_or_insert(e);
+                }
+                if r.is_err() || c.flags & ev::RECEIPT != 0 {
+                    out.push(Kev {
+                        flags: c.flags | ev::ERROR,
+                        data: r.err().unwrap_or(0) as i64,
+                        ..*c
+                    });
+                }
+            }
+        }
+        if !list.is_empty() && workq {
+            self.darwin_workq_kick(cx, vcpu, mem);
+        } else if !list.is_empty() {
+            // A trigger may be what another thread's `kevent` waits for.
+            let chan = state.lock().unwrap().kqs.get_mut(&kqfd).map(Kq::channel);
+            if let Some(chan) = chan {
+                self.darwin_wake(chan, i64::from(i32::MAX));
+            }
+        }
+        if !out.is_empty() || flags & kf::ERROR_EVENTS != 0 {
+            if out.is_empty() {
+                Self::darwin_unpark(cx);
+                return Call::done(0, Post::Bsd);
+            }
+            if nevents == 0 {
+                Self::darwin_unpark(cx);
+                let e = first_error.unwrap_or(derr::EINVAL);
+                return Call::done(-(darwin_to_linux_errno(e)), Post::Bsd);
+            }
+            out.truncate(nevents as usize);
+            Self::darwin_unpark(cx);
+            if !write_list(mem, events, &out, layout) {
+                return Call::fail(Errno::EFAULT);
+            }
+            return Call::done(out.len() as i64, Post::Bsd);
+        }
+        if nevents == 0 {
+            Self::darwin_unpark(cx);
+            return Call::done(0, Post::Bsd);
+        }
+        // The events.
+        let fds = {
+            let st = state.lock().unwrap();
+            let kq = if workq {
+                Some(&st.wkq)
+            } else {
+                st.kqs.get(&kqfd)
+            };
+            kq.map(Kq::fds).unwrap_or_default()
+        };
+        let ready = self.darwin_fd_readiness(cx, &fds);
+        let (got, chan, next) = {
+            let mut st = state.lock().unwrap();
+            let kq = if workq {
+                &mut st.wkq
+            } else {
+                match st.kqs.get_mut(&kqfd) {
+                    Some(kq) => kq,
+                    None => return Call::fail(Errno::EBADF),
+                }
+            };
+            let got = kq.harvest(nevents as usize, now, &ready, &|_| true);
+            (got, kq.channel(), kq.next_timer())
+        };
+        if !got.is_empty() {
+            Self::darwin_unpark(cx);
+            if !write_list(mem, events, &got, layout) {
+                return Call::fail(Errno::EFAULT);
+            }
+            return Call::done(got.len() as i64, Post::Bsd);
+        }
+        if workq || flags & kf::IMMEDIATE != 0 || timeout == Some(0) {
+            Self::darwin_unpark(cx);
+            return Call::done(0, Post::Bsd);
+        }
+        // Wait: until the timeout (worked out on the first run), the next
+        // timer, or a wake.
+        let rerun = cx.cur.futex_wait == Some(chan);
+        let until = cx.cur.darwin.as_mut().and_then(|d| {
+            if !rerun {
+                d.wait_until = timeout.map(|ns| now + u128::from(ns));
+            }
+            d.wait_until
+        });
+        if until.is_some_and(|u| now >= u) {
+            Self::darwin_unpark(cx);
+            return Call::done(0, Post::Bsd);
+        }
+        cx.cur.wake_deadline = match (until, next) {
+            (Some(u), Some(n)) => Some(u.min(n)),
+            (u, n) => u.or(n),
+        };
+        // A descriptor becoming ready wakes nobody here: look again soon.
+        if !fds.is_empty() {
+            let soon = now + 10_000_000;
+            cx.cur.wake_deadline = Some(cx.cur.wake_deadline.map_or(soon, |d| d.min(soon)));
+        }
+        // The changes are applied: the re-run mustn't apply them again.
+        vcpu.set_reg(2, 0);
+        Self::darwin_park(cx, chan);
+        Call::done(0, Post::Bsd)
+    }
+
+    /// The poll bits of `fds`, by descriptor.
+    fn darwin_fd_readiness(&self, cx: &mut ServiceCtx, fds: &[i32]) -> HashMap<i32, u32> {
+        if fds.is_empty() {
+            return HashMap::new();
+        }
+        let r = self.fds_readiness(cx, fds);
+        fds.iter().copied().zip(r).collect()
+    }
+
+    /// The workqueue kqueue or a workloop changed: hand what fires (or the
+    /// thread request) to a thread — an idle one woken, or a new one — and
+    /// make sure a thread will be there for the next timer.
+    pub(super) fn darwin_workq_kick(
+        &self,
+        cx: &mut ServiceCtx,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) {
+        let Some(state) = cx
+            .cur
+            .darwin
+            .as_ref()
+            .map(|d| std::sync::Arc::clone(&d.state))
+        else {
+            return;
+        };
+        let fds = state.lock().unwrap().wkq.fds();
+        let ready = self.darwin_fd_readiness(cx, &fds);
+        let now = poll::now_ns();
+        enum Do {
+            Nothing,
+            Wake(FutexKey),
+            Spawn(Delivery),
+        }
+        let what = {
+            let mut st = state.lock().unwrap();
+            let busy = st.workq.manager_busy;
+            let take = |q: i32| !is_manager(q) || !busy;
+            let wanted =
+                st.wkq.any(now, &ready, &take) || st.wls.values().any(Workloop::wants_thread);
+            if wanted {
+                if st.workq.idle > 0 {
+                    Do::Wake(st.workq.channel())
+                } else if st.workq.threads < workq::MAX_THREADS {
+                    match deliverable(&mut st, now, &ready) {
+                        Some(d) => {
+                            st.workq.threads += 1;
+                            Do::Spawn(d)
+                        }
+                        None => Do::Nothing,
+                    }
+                } else {
+                    Do::Nothing
+                }
+            } else if st.wkq.next_timer().is_some()
+                && st.workq.idle == 0
+                && !busy
+                && st.workq.threads < workq::MAX_THREADS
+            {
+                // Nobody to see the timer: a manager with nothing to do
+                // yet, which comes back and waits for it.
+                st.workq.threads += 1;
+                st.workq.manager_busy = true;
+                Do::Spawn(Delivery {
+                    flags: flag::NEWSPI | flag::KEVENT | flag::EVENT_MANAGER,
+                    events: Vec::new(),
+                    workloop: None,
+                })
+            } else {
+                Do::Nothing
+            }
+        };
+        match what {
+            Do::Nothing => {}
+            Do::Wake(chan) => {
+                self.darwin_wake(chan, 1);
+            }
+            Do::Spawn(d) => {
+                let manager = d.flags & flag::EVENT_MANAGER != 0;
+                if self.darwin_wq_thread(cx, &d, vcpu, mem).is_err() {
+                    let mut st = state.lock().unwrap();
+                    st.workq.threads -= 1;
+                    if manager {
+                        st.workq.manager_busy = false;
+                    }
+                    if let Some(wl) = d.workloop.and_then(|id| st.wls.get_mut(&id)) {
+                        wl.servicer = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// What workqueue thread `wq`, coming back, is handed now: kevents or a
+    /// workloop's thread request (their upcall flags, the events written on
+    /// its stack and their count), if any.
+    pub(super) fn darwin_kevent_for_thread(
+        &self,
+        st: &mut ProcState,
+        cx: &mut ServiceCtx,
+        wq: &mut WqThread,
+        mem: &mut GuestMemory,
+    ) -> Option<(u64, u64, u64)> {
+        let fds = st.wkq.fds();
+        let ready = self.darwin_fd_readiness(cx, &fds);
+        let now = poll::now_ns();
+        let d = deliverable(st, now, &ready)?;
+        wq.manager = d.flags & flag::EVENT_MANAGER != 0;
+        wq.workloop = d.workloop;
+        if let Some(wl) = d.workloop.and_then(|id| st.wls.get_mut(&id)) {
+            wl.servicer = Some(cx.cur.darwin.as_ref().map_or(0, |t| t.thread_port));
+        }
+        let (list, n) = d.write(wq.pthread, mem)?;
+        Some((d.flags, list, n))
+    }
+
+    /// When an idle workqueue thread has to look at the workqueue kqueue
+    /// again: its next timer, or soon if it watches descriptors.
+    pub(super) fn darwin_kevent_deadline(st: &ProcState) -> Option<u128> {
+        let soon = (!st.wkq.fds().is_empty()).then(|| poll::now_ns() + 10_000_000);
+        match (st.wkq.next_timer(), soon) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The changes a kevent thread hands back (`WQOPS_THREAD_KEVENT_RETURN`:
+    /// `n` `kevent_qos_s` at `list`).
+    pub(super) fn darwin_kevent_apply_returned(
+        &self,
+        cx: &mut ServiceCtx,
+        list: u64,
+        n: u64,
+        mem: &mut GuestMemory,
+    ) {
+        let Some(changes) = read_list(mem, list, n.min(WQ_LIST as u64), Layout::Qos) else {
+            return;
+        };
+        if let Some(d) = cx.cur.darwin.as_ref() {
+            let now = poll::now_ns();
+            let mut st = d.state.lock().unwrap();
+            for c in &changes {
+                let _ = st.wkq.apply(c, now);
+            }
+        }
+    }
+}
+
+/// What a workqueue thread is handed: its upcall flags, its events, and
+/// the workloop it serves (if it does).
+#[derive(Debug)]
+pub(super) struct Delivery {
+    pub(super) flags: u64,
+    pub(super) events: Vec<Kev>,
+    pub(super) workloop: Option<u64>,
+}
+
+impl Delivery {
+    /// Write the events (and a workloop's id just before them) below the
+    /// thread's `pthread_t` at `pthread`: where they are and how many.
+    pub(super) fn write(&self, pthread: u64, mem: &mut GuestMemory) -> Option<(u64, u64)> {
+        if self.events.is_empty() {
+            return Some((0, 0));
+        }
+        let list = pthread - (WQ_LIST * Layout::Qos.size()) as u64;
+        if !write_list(mem, list, &self.events, Layout::Qos) {
+            return None;
+        }
+        if let Some(id) = self.workloop
+            && mem.write_u64(list - 8, id).is_err()
+        {
+            return None;
+        }
+        Some((list, self.events.len() as u64))
+    }
+}
+
+/// What a workqueue thread may be handed now: the manager's events if no
+/// thread is the manager (this one becomes it), else a workloop's thread
+/// request, else other events of one QoS.
+fn deliverable(st: &mut ProcState, now: u128, ready: &HashMap<i32, u32>) -> Option<Delivery> {
+    if !st.workq.manager_busy && st.wkq.any(now, ready, &is_manager) {
+        let events = st.wkq.harvest(WQ_LIST, now, ready, &is_manager);
+        st.workq.manager_busy = true;
+        return Some(Delivery {
+            flags: flag::NEWSPI | flag::KEVENT | flag::EVENT_MANAGER,
+            events,
+            workloop: None,
+        });
+    }
+    if let Some((&id, wl)) = st.wls.iter_mut().find(|(_, wl)| wl.wants_thread()) {
+        let qos = wl.priority();
+        let k = wl.take_request()?;
+        let flags = workq::request_flags(u64::from(qos as u32)) | flag::KEVENT | flag::WORKLOOP;
+        return Some(Delivery {
+            flags,
+            events: vec![k],
+            workloop: Some(id),
+        });
+    }
+    let qos = st
+        .wkq
+        .notes
+        .iter()
+        .find(|k| !is_manager(k.qos) && Kq::fires(k, now, ready))
+        .map(|k| k.qos)?;
+    let events = st.wkq.harvest(WQ_LIST, now, ready, &|q| q == qos);
+    let flags = workq::request_flags(qos as u32 as u64) | flag::KEVENT;
+    Some(Delivery {
+        flags,
+        events,
+        workloop: None,
+    })
+}
+
+/// A Darwin error number as the Linux one the result path converts back.
+pub(super) fn darwin_to_linux_errno(e: u64) -> i64 {
+    match e {
+        derr::ENOENT => 2,
+        derr::EBADF => 9,
+        derr::ENOTSUP => 95,
+        derr::EFAULT => 14,
+        70 => 116, // ESTALE
+        _ => 22,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kev(ident: u64, filter: i16, flags: u16, fflags: u32, data: i64) -> Kev {
+        Kev {
+            ident,
+            filter,
+            flags,
+            fflags,
+            data,
+            ..Kev::default()
+        }
+    }
+
+    #[test]
+    fn layouts_round_trip() {
+        let k = Kev {
+            ident: 7,
+            filter: filt::TIMER,
+            flags: ev::ADD | ev::ONESHOT,
+            fflags: note::NSECONDS,
+            data: 1234,
+            udata: 0xdead,
+            qos: 0x8ff,
+            ext: [1, 2, 3, 4],
+        };
+        assert_eq!(Layout::Qos.read(&Layout::Qos.write(&k)), k);
+        let k64 = Kev {
+            qos: 0,
+            ext: [1, 2, 0, 0],
+            ..k
+        };
+        assert_eq!(Layout::Kevent64.read(&Layout::Kevent64.write(&k64)), k64);
+        let k32 = Kev { ext: [0; 4], ..k64 };
+        assert_eq!(Layout::Kevent.read(&Layout::Kevent.write(&k32)), k32);
+    }
+
+    #[test]
+    fn user_events_trigger_and_clear() {
+        let mut q = Kq::default();
+        let none = HashMap::new();
+        q.apply(&kev(1, filt::USER, ev::ADD | ev::CLEAR, 0, 0), 0)
+            .unwrap();
+        assert!(q.harvest(8, 0, &none, &|_| true).is_empty());
+        q.apply(
+            &kev(1, filt::USER, 0, note::TRIGGER | note::FFCOPY | 5, 0),
+            0,
+        )
+        .unwrap();
+        let got = q.harvest(8, 0, &none, &|_| true);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].fflags, 5);
+        // EV_CLEAR: delivered once.
+        assert!(q.harvest(8, 0, &none, &|_| true).is_empty());
+        assert_eq!(
+            q.apply(&kev(2, filt::USER, 0, note::TRIGGER, 0), 0),
+            Err(derr::ENOENT)
+        );
+        q.apply(&kev(1, filt::USER, ev::DELETE, 0, 0), 0).unwrap();
+        assert!(q.notes.is_empty());
+    }
+
+    #[test]
+    fn timers_fire_when_due() {
+        let mut q = Kq::default();
+        let none = HashMap::new();
+        // 5 ms, repeating.
+        q.apply(&kev(3, filt::TIMER, ev::ADD, 0, 5), 1_000).unwrap();
+        assert_eq!(q.next_timer(), Some(5_001_000));
+        assert!(q.harvest(8, 2_000_000, &none, &|_| true).is_empty());
+        let got = q.harvest(8, 16_001_000, &none, &|_| true);
+        assert_eq!(got[0].data, 3);
+        assert_eq!(q.next_timer(), Some(20_001_000));
+        // One-shot, in nanoseconds: gone once delivered.
+        q.apply(
+            &kev(4, filt::TIMER, ev::ADD | ev::ONESHOT, note::NSECONDS, 10),
+            0,
+        )
+        .unwrap();
+        let got = q.harvest(8, 100, &none, &|_| true);
+        assert_eq!(got.len(), 1);
+        assert_eq!(q.notes.len(), 1);
+    }
+
+    #[test]
+    fn descriptors_fire_as_poll_says() {
+        let mut q = Kq::default();
+        q.apply(&kev(5, filt::READ, ev::ADD | ev::DISPATCH, 0, 0), 0)
+            .unwrap();
+        let mut ready = HashMap::new();
+        ready.insert(5, POLLOUT);
+        assert!(q.harvest(8, 0, &ready, &|_| true).is_empty());
+        ready.insert(5, POLLIN);
+        assert_eq!(q.harvest(8, 0, &ready, &|_| true).len(), 1);
+        // EV_DISPATCH: disabled until enabled again.
+        assert!(q.harvest(8, 0, &ready, &|_| true).is_empty());
+        q.apply(&kev(5, filt::READ, ev::ENABLE, 0, 0), 0).unwrap();
+        assert_eq!(q.harvest(8, 0, &ready, &|_| true).len(), 1);
+        assert_eq!(q.apply(&kev(5, -4, ev::ADD, 0, 0), 0), Err(derr::ENOTSUP));
+    }
+}

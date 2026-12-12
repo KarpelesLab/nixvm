@@ -71,11 +71,27 @@ pub(super) enum Kobj {
     /// The bootstrap port: there is no launchd; every lookup fails.
     Bootstrap,
     /// A semaphore (`semaphore_create`).
-    Semaphore(Arc<Mutex<i64>>),
+    Semaphore(Arc<Semaphore>),
     /// A clock (`host_get_clock_service`).
     Clock,
     /// A voucher, or anything else the kernel names but serves nothing on.
     Inert,
+}
+
+/// A Mach semaphore: its count, and where its waiters park.
+#[derive(Debug)]
+pub(super) struct Semaphore {
+    pub(super) count: Mutex<i64>,
+    pub(super) chan: crate::kernel::futex::FutexKey,
+}
+
+impl Semaphore {
+    pub(super) fn new(value: i64) -> Arc<Self> {
+        Arc::new(Self {
+            count: Mutex::new(value),
+            chan: super::wait::channel(),
+        })
+    }
 }
 
 /// A port: a queue, or a kernel object.

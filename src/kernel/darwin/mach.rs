@@ -2,6 +2,8 @@
 //! rights in its name space ([`super::ipc`]), messages ([`super::msg`]),
 //! memory (`mach_vm_*`), the time base, semaphores and yielding.
 
+use std::sync::Arc;
+
 use super::ipc::{self, Kobj, right};
 use super::{Call, Kernel, Post, ServiceCtx};
 use crate::abi::arch::Sysno;
@@ -246,11 +248,28 @@ impl Kernel {
             trap::MACH_MSG | trap::MACH_MSG_OVERWRITE | trap::MACH_MSG2 => {
                 self.darwin_mach_msg(cx, nr, a, vcpu, mem)
             }
-            trap::SEMAPHORE_SIGNAL
-            | trap::SEMAPHORE_SIGNAL_ALL
-            | trap::SEMAPHORE_SIGNAL_THREAD
-            | trap::SEMAPHORE_WAIT
-            | trap::SEMAPHORE_TIMEDWAIT => self.darwin_semaphore(cx, nr, a[0] as u32),
+            trap::SEMAPHORE_SIGNAL | trap::SEMAPHORE_SIGNAL_ALL | trap::SEMAPHORE_SIGNAL_THREAD => {
+                self.darwin_semaphore(cx, nr, a[0] as u32)
+            }
+            trap::SEMAPHORE_WAIT => self.darwin_semaphore_wait(cx, a[0] as u32, None),
+            trap::SEMAPHORE_TIMEDWAIT => {
+                // (semaphore, sec, nsec): relative.
+                let ns = u64::from(a[1] as u32) * 1_000_000_000 + u64::from(a[2] as u32);
+                self.darwin_semaphore_wait(cx, a[0] as u32, Some(ns))
+            }
+            trap::SEMAPHORE_WAIT_SIGNAL | trap::SEMAPHORE_TIMEDWAIT_SIGNAL => {
+                // (wait, signal[, sec, nsec]): the signal goes first (once:
+                // not again when the wait runs again).
+                if cx.cur.futex_wait.is_none() && a[1] as u32 != 0 {
+                    let r = self.darwin_semaphore(cx, trap::SEMAPHORE_SIGNAL, a[1] as u32);
+                    if r.done != Some(kern::SUCCESS as i64) {
+                        return r;
+                    }
+                }
+                let t = (nr == trap::SEMAPHORE_TIMEDWAIT_SIGNAL)
+                    .then(|| u64::from(a[2] as u32) * 1_000_000_000 + u64::from(a[3] as u32));
+                self.darwin_semaphore_wait(cx, a[0] as u32, t)
+            }
             _ => {
                 self.note_unsupported("Darwin Mach trap", nr);
                 kr(kern::FAILURE)
@@ -279,41 +298,59 @@ impl Kernel {
         Call::done(k as i64, Post::Mach)
     }
 
-    /// `semaphore_signal(_all)`, `semaphore_wait`, `semaphore_timedwait` on
-    /// the semaphore `name` names. A wait that would block (no other thread
-    /// to signal it yet) ends as if interrupted.
-    fn darwin_semaphore(&self, cx: &ServiceCtx, nr: u64, name: u32) -> Call {
-        let sem = self.darwin_space(cx).and_then(|s| {
+    /// The semaphore `name` names in the caller's space.
+    fn darwin_semaphore_of(&self, cx: &ServiceCtx, name: u32) -> Option<Arc<ipc::Semaphore>> {
+        self.darwin_space(cx).and_then(|s| {
             let sp = s.lock().unwrap();
             match sp.send_port(name)?.kobj.clone()? {
                 Kobj::Semaphore(c) => Some(c),
                 _ => None,
             }
-        });
-        let Some(sem) = sem else {
+        })
+    }
+
+    /// `semaphore_signal`, `semaphore_signal_thread` (any thread: one),
+    /// `semaphore_signal_all` (every thread waiting) on the semaphore `name`
+    /// names.
+    pub(super) fn darwin_semaphore(&self, cx: &ServiceCtx, nr: u64, name: u32) -> Call {
+        let Some(sem) = self.darwin_semaphore_of(cx, name) else {
             return Call::done(kern::INVALID_ARGUMENT as i64, Post::Mach);
         };
-        let mut count = sem.lock().unwrap();
-        let k = match nr {
-            trap::SEMAPHORE_SIGNAL | trap::SEMAPHORE_SIGNAL_THREAD => {
-                *count += 1;
-                kern::SUCCESS
+        if nr == trap::SEMAPHORE_SIGNAL_ALL {
+            let waiting = self.darwin_waiters(sem.chan);
+            if waiting > 0 {
+                *sem.count.lock().unwrap() += waiting as i64;
+                self.darwin_wake(sem.chan, waiting as i64);
             }
-            trap::SEMAPHORE_SIGNAL_ALL => {
-                *count = (*count).max(0);
-                kern::SUCCESS
-            }
-            _ if *count > 0 => {
-                *count -= 1;
-                kern::SUCCESS
-            }
-            trap::SEMAPHORE_TIMEDWAIT => kern::OPERATION_TIMED_OUT,
-            _ => {
-                self.note_unsupported("Darwin semaphore wait that blocks", nr);
-                kern::ABORTED
-            }
+        } else {
+            *sem.count.lock().unwrap() += 1;
+            self.darwin_wake(sem.chan, 1);
+        }
+        Call::done(kern::SUCCESS as i64, Post::Mach)
+    }
+
+    /// `semaphore_wait`/`semaphore_timedwait` (`timeout` in ns, relative):
+    /// take one from the count, waiting until there is one.
+    fn darwin_semaphore_wait(&self, cx: &mut ServiceCtx, name: u32, timeout: Option<u64>) -> Call {
+        let Some(sem) = self.darwin_semaphore_of(cx, name) else {
+            Self::darwin_unpark(cx);
+            return Call::done(kern::INVALID_ARGUMENT as i64, Post::Mach);
         };
-        Call::done(k as i64, Post::Mach)
+        let deadline = Self::darwin_deadline(cx, timeout);
+        {
+            let mut count = sem.count.lock().unwrap();
+            if *count > 0 {
+                *count -= 1;
+                Self::darwin_unpark(cx);
+                return Call::done(kern::SUCCESS as i64, Post::Mach);
+            }
+        }
+        if timeout == Some(0) || Self::darwin_expired(deadline) {
+            Self::darwin_unpark(cx);
+            return Call::done(kern::OPERATION_TIMED_OUT as i64, Post::Mach);
+        }
+        Self::darwin_park(cx, sem.chan);
+        Call::done(kern::SUCCESS as i64, Post::Mach)
     }
 
     /// `mach_vm_allocate`/`mach_vm_map`: zeroed memory at `*addr_p` (where
