@@ -1746,6 +1746,19 @@ struct Process {
     info: ProcInfo,
 }
 
+impl Process {
+    /// Whether no CPU holds this task any more, so its slot may be freed:
+    /// it isn't being serviced on an SMP worker (`in_flight`), nor
+    /// dispatched to one that hasn't given its vcpu back yet. A task killed
+    /// from elsewhere (another thread's `exit_group`, a `SIGKILL` from
+    /// another process) is a zombie at once, while its worker may still be
+    /// running it: reaped then, its worker came back to an empty slot — or
+    /// to a newly forked task in it (issue #31).
+    fn settled(&self) -> bool {
+        !self.info.in_flight && self.vcpu.is_some()
+    }
+}
+
 /// How long a task that charged `pages` past `memory.high` sleeps, with the
 /// worst cgroup up its chain `overage` over (`calculate_overage`'s fraction,
 /// `<< 20`): Linux's `calculate_high_delay`, quadratic in the overage and
@@ -2350,8 +2363,7 @@ impl Shared {
                 // (Not one dispatched to an SMP worker either, whose slot
                 // has no vcpu until it comes back.)
                 if !matches!(p.info.run, RunState::Zombie(_))
-                    || p.info.in_flight
-                    || p.vcpu.is_none()
+                    || !p.settled()
                     || p.info.exit_awaits_tracer()
                 {
                     return None;
@@ -7320,13 +7332,15 @@ impl Kernel {
                 has_child = true;
                 match p.info.run {
                     // A task still finishing its exit on another CPU (its
-                    // stand-in marked by `exit_group`) isn't reapable yet:
-                    // reaping it frees its slot, which its check-in would then
-                    // take back from whatever was forked into it. Nor is one
-                    // whose tracer hasn't yet heard of its exit.
+                    // stand-in marked by `exit_group`, or dispatched to a
+                    // worker that hasn't given its vcpu back: see
+                    // [`Process::settled`]) isn't reapable yet: reaping it
+                    // frees its slot, which its check-in would then take back
+                    // from whatever was forked into it. Nor is one whose
+                    // tracer hasn't yet heard of its exit.
                     RunState::Zombie(code)
                         if zombie.is_none()
-                            && !p.info.in_flight
+                            && p.settled()
                             && (p.info.tracer() == 0 || p.info.tracer() == cur) =>
                     {
                         zombie = Some((p.info.pid, code, p.info.reaped_cpu_ns()));
@@ -7484,7 +7498,7 @@ impl Kernel {
                     RunState::Zombie(code)
                         if zombie.is_none()
                             && options & WEXITED != 0
-                            && !p.info.in_flight
+                            && p.settled()
                             && (p.info.tracer() == 0 || p.info.tracer() == cur) =>
                     {
                         zombie = Some((p.info.pid, code, p.info.reaped_cpu_ns()));
