@@ -27,10 +27,14 @@
 //! `dmabuf`). The window policy is a kiosk's: toplevels fill the
 //! display, the newest on top with the keyboard; a dialog (a toplevel with
 //! a parent) is centered at its own size.
+//!
+//! X11 apps run on it too, through the guest's own Xwayland, rootless, with
+//! nixvm as its window manager ([`Display::attach_x11`]; see `xwayland` and
+//! `xwm`): X windows follow the same policy and share the clipboard.
 
 use std::sync::{Arc, Mutex};
 
-use crate::kernel::{Kernel, Service};
+use crate::kernel::{Kernel, ServedFd, Service};
 
 /// Where the display listens unless told otherwise.
 pub const DEFAULT_SOCKET: &str = "/tmp/wayland-0";
@@ -105,6 +109,8 @@ struct Server {
     /// that was settled (it is once a client has connected).
     gl_wanted: bool,
     gl_settled: bool,
+    /// The X window manager, with an X server (see [`Display::attach_x11`]).
+    xwm: Option<xwm::Xwm>,
 }
 
 /// How often frame callbacks fire when no embedder takes frames (ms).
@@ -160,6 +166,31 @@ impl Display {
     /// A negative errno if the socket can't be made (see
     /// [`Kernel::served_listen`]) or the keymap written.
     pub fn attach(&self, kernel: &Kernel, socket: &str) -> Result<(), i64> {
+        self.attach_inner(kernel, socket, false).map(drop)
+    }
+
+    /// Serve the guest as [`Self::attach`] does, and be the window manager
+    /// of an Xwayland the guest runs on it: make the X display's socket
+    /// ([`X11_SOCKET`], display [`X11_DISPLAY`]; its directory must exist)
+    /// and Xwayland's connections to the compositor and to the window
+    /// manager. Returns the descriptors PID 1 must start with
+    /// ([`Kernel::served_seed_fd`]) for Xwayland to be started on them —
+    /// the listening socket, the window manager's connection and the
+    /// compositor's, in that order — the way [`x11_command`]'s shell does.
+    ///
+    /// # Errors
+    /// As [`Self::attach`], and a negative errno if the X socket can't be
+    /// made.
+    pub fn attach_x11(&self, kernel: &Kernel, socket: &str) -> Result<Vec<(i32, ServedFd)>, i64> {
+        self.attach_inner(kernel, socket, true)
+    }
+
+    fn attach_inner(
+        &self,
+        kernel: &Kernel,
+        socket: &str,
+        x11: bool,
+    ) -> Result<Vec<(i32, ServedFd)>, i64> {
         let (w, h) = self.size();
         let shared = Arc::clone(&self.inner.lock().unwrap().compose);
         let mut comp = server::Compositor::new(w, h, shared);
@@ -169,6 +200,20 @@ impl Display {
         comp.format_table_path = format!("{socket}.formats");
         kernel.served_write_file(&comp.keymap_path, &km, 0o444)?;
         let listener = kernel.served_listen(socket)?;
+        let mut fds = Vec::new();
+        let mut xwm = None;
+        if x11 {
+            let listen = kernel.served_listen_fd(xwayland::SOCKET)?;
+            let (wm, wm_fd) = kernel.served_socketpair();
+            let (wl, wl_fd) = kernel.served_socketpair();
+            comp.xwl.client = Some(comp.add_client(wl));
+            xwm = Some(xwm::Xwm::new(wm));
+            fds = vec![
+                (xwayland::FD_LISTEN, listen),
+                (xwayland::FD_WM, wm_fd),
+                (xwayland::FD_WAYLAND, wl_fd),
+            ];
+        }
         kernel.add_service(Box::new(Server {
             shared: Arc::clone(&self.inner),
             comp,
@@ -177,8 +222,9 @@ impl Display {
             // `NIXVM_DISPLAY_GL=0` keeps the CPU compositor with a GPU.
             gl_wanted: crate::env::var("NIXVM_DISPLAY_GL").is_none_or(|v| v != "0"),
             gl_settled: false,
+            xwm,
         }));
-        Ok(())
+        Ok(fds)
     }
 
     /// The display's size in pixels.
@@ -409,6 +455,12 @@ impl Service for Server {
         for ev in input {
             comp.input(ev);
         }
+        if let Some(x) = &mut self.xwm {
+            x.turn(kernel, comp);
+            if x.dead {
+                self.xwm = None;
+            }
+        }
         comp.flush(kernel);
         let mut st = self.shared.lock().unwrap();
         let st = &mut *st;
@@ -456,3 +508,8 @@ mod seat;
 mod server;
 mod shell;
 mod wire;
+mod xproto;
+pub(crate) mod xwayland;
+mod xwm;
+
+pub use xwayland::{DISPLAY as X11_DISPLAY, SOCKET as X11_SOCKET, wrap_command as x11_command};

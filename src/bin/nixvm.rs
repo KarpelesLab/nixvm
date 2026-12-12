@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! nixvm run [--mem <bytes>] [--cpus <n>] [--workdir <dir>] [--root <dir>] [--arch <arch>] -- <cmd> [args...]
-//! nixvm run --root <dir> --display 1024x768 [--display-png <path>] -- <gui app> [args...]
+//! nixvm run --root <dir> --display 1024x768 [--display-png <path>] [--x11] -- <gui app> [args...]
 //! nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>] [-- <args>...]
 //! nixvm run --image <name> --arch armv7|armv6 [-- <args>...]   (32-bit ARM)
 //! nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>] [--no-host-pkg] [-- <cmd> [args...]]
@@ -198,6 +198,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut image = false;
     let mut azusa = Azusa::default();
     let mut display_png: Option<String> = None;
+    let mut x11 = false;
     let mut vnc = VncArgs::default();
     let mut url_files: Vec<(String, String)> = Vec::new();
     let mut max_fetch: Option<u64> = None;
@@ -352,6 +353,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 builder = builder.display(w, h);
                 i += 2;
             }
+            Some("--x11") => {
+                x11 = true;
+                i += 1;
+            }
             Some("--vnc") => {
                 // The address is optional: a flag or `--` next means the default.
                 let addr = args.get(i + 1).filter(|a| !a.starts_with('-'));
@@ -475,6 +480,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     }
 
+    if x11 {
+        builder = builder.x11();
+    }
     if (display_png.is_some() || vnc.addr.is_some()) && builder.clone().build().display().is_none()
     {
         builder = builder.display(1024, 768);
@@ -1767,7 +1775,7 @@ fn print_usage() {
         "nixvm — a portable Linux syscall sandbox\n\n\
          USAGE:\n    \
          nixvm run [--mem <size>] [--cpus <n>] [--workdir <dir>] [--root <dir>]\n              \
-                   [--arch <arch>] [--env KEY=VAL]... [--display WxH [--display-png PATH]]\n              \
+                   [--arch <arch>] [--env KEY=VAL]... [--display WxH [--display-png PATH] [--x11]]\n              \
                    [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F]]\n              \
                    -- <cmd> [args...]\n    \
          nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>]\n              \
@@ -1807,6 +1815,8 @@ fn print_usage() {
          --root uses an extracted host rootfs directory as the guest root.\n\
          --display WxH gives the guest a Wayland display nixvm composites itself\n\
          (WAYLAND_DISPLAY is set); --display-png PATH saves its frame there.\n\
+         --x11 runs X11 apps on it too: the root's Xwayland, with nixvm as its\n\
+         window manager (DISPLAY=:0 is set).\n\
          --vnc [ADDR] serves the display to VNC viewers (screen, keyboard, pointer,\n\
          clipboard) on ADDR: host:port, :port or a Unix socket path; default\n\
          127.0.0.1:5900. An address other machines can reach needs a password;\n\

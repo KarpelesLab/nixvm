@@ -608,6 +608,10 @@ impl Compositor {
                 }
             }
             Role::Cursor => self.cursor_dirty = true,
+            Role::Xwl(xid) => {
+                let xid = *xid;
+                self.xwl_refresh(xid);
+            }
             Role::Sub(_) | Role::None => {}
         }
         if needs_enter {

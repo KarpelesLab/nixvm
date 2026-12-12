@@ -126,6 +126,7 @@ impl Compositor {
     fn destroy_surface(&mut self, cid: u32, sid: u32) {
         let s = (cid, sid);
         self.unmap(s);
+        self.xwl_surface_gone(s);
         if let Some(Surface {
             role: Role::Sub(sub),
             ..

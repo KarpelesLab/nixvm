@@ -53,6 +53,14 @@ pub struct ClipState {
     writes: Vec<(ServedFd, usize)>,
     /// Text read from a client and not yet handed to the display.
     pub got: Option<String>,
+    /// The selection's text, once known: nixvm's own, or what its owner
+    /// gave when asked.
+    pub text: Option<Vec<u8>>,
+    /// Bumped each time the selection changes hands.
+    pub serial: u64,
+    /// The selection is nixvm's on behalf of the X clipboard (see
+    /// [`super::xwm`]): it came from there.
+    pub from_x: bool,
 }
 
 impl ClipState {
@@ -60,6 +68,11 @@ impl ClipState {
     /// keep coming to move it).
     pub fn busy(&self) -> bool {
         self.read.is_some() || !self.writes.is_empty()
+    }
+
+    /// Whether the selection's text is on its way from its owner.
+    pub fn reading(&self) -> bool {
+        self.read.is_some()
     }
 }
 
@@ -80,11 +93,22 @@ impl Compositor {
             self.send(old.0, Ev::new(old.1, 2)); // wl_data_source.cancelled
         }
         self.clip.own = text.as_bytes().to_vec();
+        self.clip.text = Some(self.clip.own.clone());
+        self.clip.serial += 1;
+        self.clip.from_x = false;
         self.selection = Some(OWN_SOURCE);
         self.clip.seen = Some(OWN_SOURCE);
         if let Some(f) = self.kb_focus {
             self.send_selection(f.0);
         }
+    }
+
+    /// Make nixvm the selection's owner with `text` from the X clipboard:
+    /// as [`Self::set_own_selection`], and the world outside hears of it.
+    pub fn set_x_selection(&mut self, text: &str) {
+        self.set_own_selection(text);
+        self.clip.from_x = true;
+        self.clip.got = Some(text.to_string());
     }
 
     /// A client pastes nixvm's text into `fd`.
@@ -101,6 +125,9 @@ impl Compositor {
     pub fn clipboard_turn(&mut self, kernel: &Kernel) {
         if self.selection != self.clip.seen {
             self.clip.seen = self.selection;
+            self.clip.serial += 1;
+            self.clip.from_x = false;
+            self.clip.text = None;
             if let Some(r) = self.clip.read.take() {
                 kernel.served_close_fd(r.fd);
             }
@@ -118,6 +145,9 @@ impl Compositor {
                     // no text, not an empty one.
                     if !r.buf.is_empty() || self.selection == Some(r.src) {
                         self.clip.got = Some(String::from_utf8_lossy(&r.buf).into_owned());
+                    }
+                    if self.selection == Some(r.src) {
+                        self.clip.text = Some(r.buf);
                     }
                 }
             }

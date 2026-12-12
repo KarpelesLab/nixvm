@@ -51,6 +51,8 @@ pub enum Iface {
     LinuxDmabuf,
     DmabufParams,
     DmabufFeedback,
+    XwaylandShell,
+    XwaylandSurface,
 }
 
 /// The globals, in registry order: interface, its name, highest version.
@@ -67,6 +69,8 @@ pub const GLOBALS: &[(Iface, &str, u32)] = &[
     (Iface::XdgOutputManager, "zxdg_output_manager_v1", 3),
     // Only offered while the VM has a GPU (see `Compositor::offers`).
     (Iface::LinuxDmabuf, "zwp_linux_dmabuf_v1", 4),
+    // Only offered to Xwayland (see `Compositor::offers`).
+    (Iface::XwaylandShell, "xwayland_shell_v1", 1),
 ];
 
 /// A client's shared-memory pool: the file it passed, read at commit.
@@ -181,6 +185,8 @@ pub enum Role {
     Sub(SubInfo),
     Toplevel(TopInfo),
     Popup(PopupInfo),
+    /// Shows an X window (by id) for Xwayland (see [`super::xwayland`]).
+    Xwl(u32),
 }
 
 #[derive(Debug)]
@@ -384,6 +390,8 @@ pub struct Compositor {
     /// there yet.
     pub format_table_path: String,
     pub format_table_written: bool,
+    /// Xwayland's windows (see [`super::xwayland`]).
+    pub xwl: super::xwayland::XwlState,
 }
 
 /// The compositor, as the display's service and its embedder share it.
@@ -438,6 +446,7 @@ impl Compositor {
             gpu: None,
             format_table_path: String::new(),
             format_table_written: false,
+            xwl: super::xwayland::XwlState::default(),
         }
     }
 
@@ -541,32 +550,7 @@ impl Compositor {
                 kernel.served_close(conn);
                 continue;
             }
-            let cid = self.next_client;
-            self.next_client += 1;
-            let mut objects = HashMap::new();
-            objects.insert(
-                1,
-                Object {
-                    iface: Iface::Display,
-                    version: 1,
-                    data: Data::None,
-                },
-            );
-            self.clients.insert(
-                cid,
-                Client {
-                    conn,
-                    inbuf: Vec::new(),
-                    infds: VecDeque::new(),
-                    out: Vec::new(),
-                    outfds: Vec::new(),
-                    objects,
-                    surfaces: HashMap::new(),
-                    frames: Vec::new(),
-                    doomed: false,
-                    next_id: SERVER_IDS,
-                },
-            );
+            self.add_client(conn);
         }
         let ids: Vec<u32> = self.clients.keys().copied().collect();
         for cid in ids {
@@ -584,6 +568,37 @@ impl Compositor {
                 self.disconnect(kernel, cid);
             }
         }
+    }
+
+    /// Take connection `conn` as a new client; its id.
+    pub fn add_client(&mut self, conn: usize) -> u32 {
+        let cid = self.next_client;
+        self.next_client += 1;
+        let mut objects = HashMap::new();
+        objects.insert(
+            1,
+            Object {
+                iface: Iface::Display,
+                version: 1,
+                data: Data::None,
+            },
+        );
+        self.clients.insert(
+            cid,
+            Client {
+                conn,
+                inbuf: Vec::new(),
+                infds: VecDeque::new(),
+                out: Vec::new(),
+                outfds: Vec::new(),
+                objects,
+                surfaces: HashMap::new(),
+                frames: Vec::new(),
+                doomed: false,
+                next_id: SERVER_IDS,
+            },
+        );
+        cid
     }
 
     fn handle_requests(&mut self, kernel: &Kernel, cid: u32) {
@@ -684,6 +699,8 @@ impl Compositor {
             Iface::LinuxDmabuf => self.req_dmabuf(kernel, cid, obj, version, op, a),
             Iface::DmabufParams => self.req_params(kernel, cid, obj, op, a),
             Iface::DmabufFeedback => self.req_dmabuf_feedback(cid, obj, op),
+            Iface::XwaylandShell => self.req_xwayland_shell(cid, obj, op, a),
+            Iface::XwaylandSurface => self.req_xwayland_surface(cid, obj, op, a),
             Iface::Callback => Err(ProtoError::new(
                 obj,
                 wire::ERR_INVALID_METHOD,
@@ -712,9 +729,14 @@ impl Compositor {
         Ok(())
     }
 
-    /// Whether global `iface` is offered now: the dmabuf one only with a GPU.
-    fn offers(&mut self, kernel: &Kernel, iface: Iface) -> bool {
-        iface != Iface::LinuxDmabuf || self.gpu(kernel).is_some()
+    /// Whether global `iface` is offered to client `cid` now: the dmabuf
+    /// one only with a GPU, Xwayland's only to Xwayland.
+    fn offers(&mut self, kernel: &Kernel, cid: u32, iface: Iface) -> bool {
+        match iface {
+            Iface::LinuxDmabuf => self.gpu(kernel).is_some(),
+            Iface::XwaylandShell => self.is_xwayland(cid),
+            _ => true,
+        }
     }
 
     fn req_display(
@@ -739,7 +761,7 @@ impl Compositor {
                 let id = a.uint()?;
                 self.create(cid, id, Iface::Registry, 1, Data::None)?;
                 for (i, (iface, name, version)) in GLOBALS.iter().enumerate() {
-                    if !self.offers(kernel, *iface) {
+                    if !self.offers(kernel, cid, *iface) {
                         continue;
                     }
                     let gname = u32::try_from(i + 1).unwrap_or(0);
@@ -772,7 +794,8 @@ impl Compositor {
                 format!("no global {name}"),
             ));
         };
-        if gname != iface_name || version == 0 || version > max || !self.offers(kernel, iface) {
+        if gname != iface_name || version == 0 || version > max || !self.offers(kernel, cid, iface)
+        {
             return Err(ProtoError::new(
                 1,
                 wire::ERR_INVALID_OBJECT,
@@ -839,6 +862,9 @@ impl Compositor {
         }
         if matches!(self.cursor, Cursor::Surface((c2, _), ..) if c2 == cid) {
             self.cursor = Cursor::Default;
+        }
+        if self.xwl.client == Some(cid) {
+            self.xwl = super::xwayland::XwlState::default();
         }
         if self.selection.is_some_and(|s| s.0 == cid) {
             self.selection = None;
@@ -919,6 +945,7 @@ impl Compositor {
                 let (px, py) = self.geometry_origin((s.0, p.parent), depth + 1);
                 (px + p.rect.0, py + p.rect.1)
             }
+            Role::Xwl(xid) => self.xwl.views.get(xid).map_or((0, 0), |v| (v.x, v.y)),
             _ => (0, 0),
         }
     }

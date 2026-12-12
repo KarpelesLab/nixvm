@@ -142,7 +142,7 @@ impl Compositor {
             match &self.surface((s.0, cur))?.role {
                 Role::Sub(sub) => cur = sub.parent,
                 Role::Popup(p) => cur = p.parent,
-                Role::Toplevel(_) => return Some((s.0, cur)),
+                Role::Toplevel(_) | Role::Xwl(_) => return Some((s.0, cur)),
                 _ => return None,
             }
         }

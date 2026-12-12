@@ -206,6 +206,9 @@ pub struct Config {
     /// The built-in Wayland display the guest gets, if any (see
     /// [`SandboxBuilder::display`]).
     pub display: Option<crate::display::Display>,
+    /// Whether the display also runs X11 apps, through the guest's Xwayland
+    /// (see [`SandboxBuilder::x11`]).
+    pub x11: bool,
     /// The virtual GPU the guest gets (see [`SandboxBuilder::gpu`]); `None`
     /// leaves it to `NIXVM_GPU`.
     #[cfg(feature = "gpu")]
@@ -280,6 +283,7 @@ impl Default for SandboxBuilder {
                 entrypoint: None,
                 user: None,
                 display: None,
+                x11: false,
                 #[cfg(feature = "gpu")]
                 gpu: None,
                 snapshot_on_exit: None,
@@ -694,6 +698,23 @@ impl SandboxBuilder {
         self
     }
 
+    /// Run X11 apps on the display too (a 1024×768 one if none was asked
+    /// for): the guest's own Xwayland (which the root must have, as
+    /// `/usr/bin/Xwayland`), rootless, with nixvm as its window manager —
+    /// X windows follow the display's window policy and share its
+    /// clipboard. nixvm makes the X socket (`/tmp/.X11-unix/X0`), sets
+    /// `DISPLAY=:0` unless it is set, and runs the command under `/bin/sh`,
+    /// which starts Xwayland in the background first (see
+    /// [`crate::display::x11_command`]).
+    #[must_use]
+    pub fn x11(mut self) -> Self {
+        if self.config.display.is_none() {
+            self = self.display(1024, 768);
+        }
+        self.config.x11 = true;
+        self
+    }
+
     /// Give the guest the virtual GPU `dev` (`/dev/dri/renderD128`) instead
     /// of whatever `NIXVM_GPU` asks for.
     #[cfg(feature = "gpu")]
@@ -940,6 +961,12 @@ impl Sandbox {
         if self.config.display.is_some() {
             display_env(&mut mounts, &mut env, uid, gid);
         }
+        let x11 = self.config.x11 && self.config.display.is_some();
+        let argv = if x11 {
+            x11_env(&mut mounts, &mut env, argv).map_err(Error::Config)?
+        } else {
+            argv
+        };
         let phase = Phase::start("pid 1 lookup and read");
         let argv = crate::vm::resolve_script(&mut mounts, argv).map_err(Error::Config)?;
         let path = argv[0].clone();
@@ -1043,9 +1070,15 @@ impl Sandbox {
         kernel.set_heap(img.program_break, mid);
         kernel.set_mmap_area(img.stack_bottom, mid);
         if let Some(display) = &self.config.display {
-            display
-                .attach(&kernel, crate::display::DEFAULT_SOCKET)
-                .map_err(|e| Error::Config(format!("the display's socket: errno {}", -e)))?;
+            let socket = crate::display::DEFAULT_SOCKET;
+            let err = |e: i64| Error::Config(format!("the display's sockets: errno {}", -e));
+            if x11 {
+                for (n, fd) in display.attach_x11(&kernel, socket).map_err(err)? {
+                    kernel.served_seed_fd(n, fd);
+                }
+            } else {
+                display.attach(&kernel, socket).map_err(err)?;
+            }
         }
         self.install_network(&mut kernel);
         self.install_gpu(&kernel);
@@ -1900,6 +1933,32 @@ fn display_env(mounts: &mut MountTable, env: &mut Vec<String>, uid: u32, gid: u3
         let _ = mounts.set_owner(&dir, Some(uid), Some(gid));
         env.push(format!("XDG_RUNTIME_DIR={dir}"));
     }
+}
+
+/// What a guest running X11 apps needs: `DISPLAY` (unless set), the X
+/// sockets' directory, and Xwayland — started by the shell `argv` now runs
+/// under (see [`crate::display::x11_command`]).
+fn x11_env(
+    mounts: &mut MountTable,
+    env: &mut Vec<String>,
+    argv: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let xwayland = ["/usr/bin/Xwayland", "/usr/local/bin/Xwayland"]
+        .into_iter()
+        .find(|p| mounts.stat(p).is_some())
+        .ok_or(
+            "--x11 needs Xwayland in the guest root (/usr/bin/Xwayland; Alpine: apk add xwayland)",
+        )?;
+    if mounts.stat("/bin/sh").is_none() {
+        return Err("--x11 needs /bin/sh in the guest root, to start Xwayland".into());
+    }
+    let _ = mounts.mkdir("/tmp", 0o1777);
+    let _ = mounts.mkdir("/tmp/.X11-unix", 0o1777);
+    if !env.iter().any(|e| e.split('=').next() == Some("DISPLAY")) {
+        env.push(format!("DISPLAY={}", crate::display::X11_DISPLAY));
+    }
+    let log = crate::env::var("NIXVM_X11_LOG").is_some_and(|v| v != "0");
+    Ok(crate::display::x11_command(xwayland, argv, log))
 }
 
 fn preconfigure(mounts: &mut MountTable, network: bool) {
