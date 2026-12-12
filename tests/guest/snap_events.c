@@ -2,7 +2,8 @@
 // over an eventfd (edge-triggered, a count waiting), a periodic timerfd not
 // yet fired, a signalfd with a signal pending, a pidfd of a child still
 // asleep, and a second epoll instance whose oneshot watch on a
-// semaphore-mode eventfd has fired. Prints
+// semaphore-mode eventfd has fired, and epolls inside an epoll (one with
+// an event inside, one whose only watch is that spent oneshot). Prints
 // "ready" once set up, then sleeps (the snapshot is taken then); what it
 // prints after must be the same restored as not.
 #define _GNU_SOURCE
@@ -12,6 +13,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <errno.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
@@ -73,6 +75,13 @@ int main(void) {
     // The oneshot watch is reported once now, and is off after.
     struct epoll_event e2;
     int first = epoll_wait(inner, &e2, 1, 0);
+    // Nested: `outer` watches `inner` (nothing to report now) and `nest`,
+    // which watches an eventfd with a count.
+    int outer = epoll_create1(0), nest = epoll_create1(0);
+    int ev2 = eventfd(2, EFD_NONBLOCK);
+    add(nest, ev2, EPOLLIN, 7);
+    add(outer, inner, EPOLLIN, 8);
+    add(outer, nest, EPOLLIN, 9);
 
     printf("ready\n");
     fflush(stdout);
@@ -125,6 +134,17 @@ int main(void) {
     struct epoll_event e;
     int n = epoll_wait(ep, &e, 1, 100);
     printf("again %d data %llu\n", n, n == 1 ? (unsigned long long)e.data.u64 : 0ULL);
+    struct epoll_event ne[4];
+    int nn = epoll_wait(outer, ne, 4, 0);
+    struct pollfd pn = {.fd = nest, .events = POLLIN};
+    poll(&pn, 1, 0);
+    read(ev2, &v, 8);
+    int nn2 = epoll_wait(outer, ne + 1, 3, 0);
+    struct epoll_event le = {.events = EPOLLIN};
+    int loop = epoll_ctl(nest, EPOLL_CTL_ADD, outer, &le);
+    printf("nested %d data %llu poll %#x drained %d loop %d %d\n", nn,
+           nn == 1 ? (unsigned long long)ne[0].data.u64 : 0ULL, pn.revents, nn2, loop,
+           loop < 0 && errno == ELOOP);
     char ib[64];
     int ir = read(in, ib, sizeof ib);
     printf("inotify %d %d\n", ir, ir < 0 && errno == EAGAIN);

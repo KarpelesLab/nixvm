@@ -44,6 +44,7 @@ const PROGRAMS: &[&str] = &[
     "execargs",
     "epoll_et",
     "epoll_order",
+    "epoll_nested",
     "userns_caps",
     "sandbox_fs",
     "ptrace",

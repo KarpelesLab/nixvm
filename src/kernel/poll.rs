@@ -144,6 +144,25 @@ struct EpollWatch {
     owner: i32,
 }
 
+/// How many epoll instances deep nesting may go: Linux's `EP_MAX_NESTS`
+/// (an `EPOLL_CTL_ADD` making a longer chain fails with `ELOOP`).
+const EPOLL_MAX_NESTS: u32 = 4;
+
+const EPOLLET: u32 = 0x8000_0000;
+const EPOLLONESHOT: u32 = 0x4000_0000;
+
+/// One watch of an [`Kernel::epoll_scan`].
+struct EpollScan {
+    fd: i32,
+    w: EpollWatch,
+    /// Its readiness, cut to the events asked for.
+    ready: u32,
+    /// Its edge-trigger level now.
+    level: u64,
+    /// Whether `epoll_wait` reports it now.
+    deliver: bool,
+}
+
 /// One `epoll_create1` instance: fd -> interest, keyed by the watched fd
 /// number (fd numbers are per-process, but an epoll instance only ever
 /// watches fds from the process that created it, so this is unambiguous).
@@ -322,6 +341,20 @@ impl Kernel {
         cx: &mut ServiceCtx,
         fd_num: i32,
     ) -> u32 {
+        self.fd_ready_at(net, pipes, pf, cx, fd_num, 0)
+    }
+
+    /// [`Kernel::fd_ready`] for an fd `depth` epoll instances down (an
+    /// epoll watched by an epoll…): an epoll fd's readiness is its own scan.
+    fn fd_ready_at(
+        &self,
+        net: &mut Net,
+        pipes: &[Pipe],
+        pf: &mut PollFds,
+        cx: &mut ServiceCtx,
+        fd_num: i32,
+        depth: u32,
+    ) -> u32 {
         let Some(fd) = cx.cur.fds.get(fd_num).cloned() else {
             return POLLNVAL;
         };
@@ -424,8 +457,23 @@ impl Kernel {
             Fd::Mqueue { q, .. } => pf.mq_ready(q),
             // A seccomp listener: notifications to receive, to answer.
             Fd::SeccompNotify(ref l) => l.listener().poll(),
-            // Nested epoll readiness is not modeled.
-            Fd::Namespace { .. } | Fd::Epoll(_) => 0,
+            // An epoll instance is readable while an `epoll_wait` on it
+            // would return something (Linux: its ready list isn't empty);
+            // never writable. Loops can't be made (`EPOLL_CTL_ADD` refuses
+            // them), and the depth bound keeps a scan finite regardless.
+            Fd::Epoll(j) => {
+                if depth < EPOLL_MAX_NESTS + 1
+                    && self
+                        .epoll_scan(net, pipes, pf, cx, j, depth + 1)
+                        .iter()
+                        .any(|c| c.deliver)
+                {
+                    POLLIN
+                } else {
+                    0
+                }
+            }
+            Fd::Namespace { .. } => 0,
             // Pseudo-terminal ends — `ptys` is the innermost lock (after
             // pollfds), so acquiring it here keeps the order consistent.
             Fd::PtyMaster(i) => self.ptys.lock().unwrap().master_ready(i),
@@ -822,6 +870,15 @@ impl Kernel {
                 if pf.epolls[idx].interest.contains_key(&target) {
                     return err(Errno::EEXIST);
                 }
+                // An epoll in an epoll: not itself, no loop, not too deep.
+                if let Some(Fd::Epoll(to)) = cx.cur.fds.get(target) {
+                    if *to == idx {
+                        return err(Errno::EINVAL);
+                    }
+                    if Self::epoll_loop_check(pf, cx, idx, *to) {
+                        return err(Errno::ELOOP);
+                    }
+                }
                 let Some((events, data)) = self.read_epoll_event(mem, event_ptr) else {
                     return err(Errno::EFAULT);
                 };
@@ -897,22 +954,70 @@ impl Kernel {
         let mut net = self.net.lock().unwrap();
         let pipes = self.pipes.lock().unwrap();
         let mut pf = self.pollfds.lock().unwrap();
-        const EPOLLET: u32 = 0x8000_0000;
-        const EPOLLONESHOT: u32 = 0x4000_0000;
-        let watches: Vec<(i32, EpollWatch)> = pf.epolls[idx]
+        let computed = self.epoll_scan(&mut net, &pipes, &mut pf, cx, idx, 0);
+        for c in computed {
+            if n >= maxevents {
+                break;
+            }
+            // Edge-triggered: always record the level (even when not ready)
+            // so a drain-then-post re-arms.
+            if c.w.events & EPOLLET != 0
+                && let Some(e) = pf.epolls[idx].interest.get_mut(&c.fd)
+            {
+                e.last_level = c.level;
+            }
+            if !c.deliver {
+                continue;
+            }
+            let addr = events_ptr + n * stride;
+            if !self.write_epoll_event(mem, addr, c.ready, c.w.data) {
+                return err(Errno::EFAULT);
+            }
+            n += 1;
+            let now = net.tick();
+            if let Some(e) = pf.epolls[idx].interest.get_mut(&c.fd) {
+                e.reported = now;
+                // EPOLLONESHOT: disable the watch until EPOLL_CTL_MOD re-arms it.
+                if c.w.events & EPOLLONESHOT != 0 {
+                    e.disarmed = true;
+                }
+            }
+        }
+
+        if n > 0 {
+            return n as i64;
+        }
+        self.block_or_timeout(cx, timeout_ms);
+        0
+    }
+
+    /// One scan of epoll instance `idx`'s interest list, in ready-list
+    /// order, changing nothing: each watch with its readiness, its
+    /// edge-trigger level and whether `epoll_wait` would report it now.
+    /// `depth` is how many epolls up this one is being looked at from (0:
+    /// the `epoll_wait`ed one).
+    fn epoll_scan(
+        &self,
+        net: &mut Net,
+        pipes: &[Pipe],
+        pf: &mut PollFds,
+        cx: &mut ServiceCtx,
+        idx: usize,
+        depth: u32,
+    ) -> Vec<EpollScan> {
+        let Some(ep) = pf.epolls.get(idx) else {
+            return Vec::new();
+        };
+        let watches: Vec<(i32, EpollWatch)> = ep
             .interest
             .iter()
             .filter(|(_, w)| !w.disarmed) // an EPOLLONESHOT watch that already fired
             .map(|(&fd, &w)| (fd, w))
             .collect();
-        // Compute readiness (and, for edge-triggering, the fd's "level") first —
-        // `fd_ready` needs `&mut pf` (it advances timerfds), so it can't run while
-        // an `&mut` into the same `pf.epolls[idx].interest` is held for the
-        // edge-trigger bookkeeping below.
-        let mut computed: Vec<(i32, EpollWatch, u32, u64, u64)> = Vec::with_capacity(watches.len());
+        let mut computed: Vec<(EpollScan, u64)> = Vec::with_capacity(watches.len());
         for (fd, w) in watches {
             let ready =
-                self.fd_ready(&mut net, &pipes, &mut pf, cx, fd) & (w.events | POLLERR | POLLHUP);
+                self.fd_ready_at(net, pipes, pf, cx, fd, depth) & (w.events | POLLERR | POLLHUP);
             // Edge level: a counter fd's count (so a fresh post is a new edge even
             // when it stays signalled); the readiness mask for everything else.
             let level = match cx.cur.fds.get(fd) {
@@ -936,54 +1041,93 @@ impl Kernel {
                 _ => 0,
             }
             .max(w.reported);
-            computed.push((fd, w, ready, level, since));
-        }
-        // Oldest first, as Linux's FIFO ready list hands them out (stable, so
-        // ties keep fd order).
-        computed.sort_by_key(|c| c.4);
-        for (fd, w, ready, level, _) in computed {
-            if n >= maxevents {
-                break;
-            }
-            // Edge-triggered (`EPOLLET`): report only when the fd's level *changed*
-            // since the previous scan, not on the raw level. A persistently-ready
-            // fd (libuv's async eventfd, left signalled) otherwise re-fires on
-            // every wait, so `epoll_pwait2` never blocks and the loop spins; the
-            // level comparison still catches each new post. Always record the
-            // level (even when not ready) so a drain-then-post re-arms.
+            // Edge-triggered (`EPOLLET`): report only when the fd's level
+            // *changed* since the previous scan, not on the raw level. A
+            // persistently-ready fd (libuv's async eventfd, left signalled)
+            // otherwise re-fires on every wait, so `epoll_pwait2` never
+            // blocks and the loop spins; the level comparison still catches
+            // each new post.
             let deliver = if w.events & EPOLLET != 0 {
-                if let Some(e) = pf.epolls[idx].interest.get_mut(&fd) {
-                    e.last_level = level;
-                }
                 ready != 0 && level != w.last_level
             } else {
                 ready != 0
             };
-            if !deliver {
-                continue;
-            }
-            let addr = events_ptr + n * stride;
-            if !self.write_epoll_event(mem, addr, ready, w.data) {
-                return err(Errno::EFAULT);
-            }
-            n += 1;
-            let now = net.tick();
-            if let Some(e) = pf.epolls[idx].interest.get_mut(&fd) {
-                e.reported = now;
-            }
-            // EPOLLONESHOT: disable the watch until EPOLL_CTL_MOD re-arms it.
-            if w.events & EPOLLONESHOT != 0
-                && let Some(e) = pf.epolls[idx].interest.get_mut(&fd)
-            {
-                e.disarmed = true;
-            }
+            computed.push((
+                EpollScan {
+                    fd,
+                    w,
+                    ready,
+                    level,
+                    deliver,
+                },
+                since,
+            ));
         }
+        // Oldest first, as Linux's FIFO ready list hands them out (stable, so
+        // ties keep fd order).
+        computed.sort_by_key(|c| c.1);
+        computed.into_iter().map(|c| c.0).collect()
+    }
 
-        if n > 0 {
-            return n as i64;
+    /// Whether `EPOLL_CTL_ADD` of epoll instance `to` into `into` would make
+    /// a loop or a chain deeper than Linux allows (`ep_loop_check`: the
+    /// epolls below `to`, plus the link, plus the epolls above `into`, at
+    /// most [`EPOLL_MAX_NESTS`] links). Nesting is resolved through the
+    /// caller's descriptors, as the interest lists are keyed by its fds.
+    fn epoll_loop_check(pf: &PollFds, cx: &ServiceCtx, into: usize, to: usize) -> bool {
+        // Height below `i`, or None on reaching `into` (a loop) or going
+        // past the limit.
+        fn down(
+            i: usize,
+            depth: u32,
+            into: usize,
+            children: &dyn Fn(usize) -> Vec<usize>,
+        ) -> Option<u32> {
+            let mut h = 0;
+            for c in children(i) {
+                if c == into || depth > EPOLL_MAX_NESTS {
+                    return None;
+                }
+                h = h.max(down(c, depth + 1, into, children)? + 1);
+                if h > EPOLL_MAX_NESTS {
+                    return None;
+                }
+            }
+            Some(h)
         }
-        self.block_or_timeout(cx, timeout_ms);
-        0
+        // Height above `i`: the longest chain of epolls watching it (no
+        // loops exist: every link was checked as it was made).
+        fn up(i: usize, depth: u32, parents: &dyn Fn(usize) -> Vec<usize>) -> u32 {
+            if depth > EPOLL_MAX_NESTS {
+                return depth;
+            }
+            parents(i)
+                .into_iter()
+                .map(|p| up(p, depth + 1, parents) + 1)
+                .max()
+                .unwrap_or(0)
+        }
+        // The epoll instances one instance watches directly.
+        let children = |i: usize| -> Vec<usize> {
+            pf.epolls.get(i).map_or_else(Vec::new, |ep| {
+                ep.interest
+                    .keys()
+                    .filter_map(|fd| match cx.cur.fds.get(*fd) {
+                        Some(Fd::Epoll(j)) => Some(*j),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        };
+        let parents = |i: usize| -> Vec<usize> {
+            (0..pf.epolls.len())
+                .filter(|&p| children(p).contains(&i))
+                .collect()
+        };
+        let Some(depth) = down(to, 0, into, &children) else {
+            return true;
+        };
+        depth + 1 + up(into, 0, &parents) > EPOLL_MAX_NESTS
     }
 
     /// `epoll_pwait2(epfd, events, maxevents, timeout, sigmask, sigsetsize)` —

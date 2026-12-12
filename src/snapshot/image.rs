@@ -1723,6 +1723,7 @@ mod key_tests {
 
     /// Every key of the records chunks carry, as `Record key name` lines.
     fn top_level_keys() -> String {
+        use std::fmt::Write as _;
         let mut out = String::new();
         let records: &[(&str, &[(u64, &str)])] = &[
             ("Manifest", Manifest::KEYS),
@@ -1743,11 +1744,11 @@ mod key_tests {
             let mut keys = keys.to_vec();
             keys.sort_unstable();
             for (k, f) in keys {
-                out.push_str(&format!("{name} {k} {f}\n"));
+                let _ = writeln!(out, "{name} {k} {f}");
             }
         }
         for (n, name) in kind::ALL {
-            out.push_str(&format!("chunk {n} {name}\n"));
+            let _ = writeln!(out, "chunk {n} {name}");
         }
         out
     }
@@ -1760,12 +1761,11 @@ mod key_tests {
     fn every_top_level_key_in_use_is_pinned() {
         let have = top_level_keys();
         let want = include_str!("keys.txt");
-        if have != want {
-            panic!(
-                "snapshot keys changed: if this is a new key, put it in \
-                 src/snapshot/keys.txt (never change an existing one). Now:\n{have}"
-            );
-        }
+        assert!(
+            have == want,
+            "snapshot keys changed: if this is a new key, put it in \
+             src/snapshot/keys.txt (never change an existing one). Now:\n{have}"
+        );
     }
 
     /// Every chunk kind declared in `container::kind` is in its `ALL`
