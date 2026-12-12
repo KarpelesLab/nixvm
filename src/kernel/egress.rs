@@ -922,6 +922,55 @@ mod connect_tests {
         got.sort();
         assert_eq!(got, [(false, b"back4".to_vec()), (true, b"back6".to_vec())]);
     }
+
+    /// Two datagrams in flight to one server, in each family, leave from one
+    /// host port and both replies come back, in order (#28: glibc's resolver
+    /// sends a lookup's A and AAAA queries back to back). The IPv6 half is
+    /// skipped on a host without IPv6 loopback.
+    #[test]
+    fn host_udp_keeps_two_replies_in_flight() {
+        use std::net::{SocketAddr, UdpSocket};
+        let mut d = HostEgress.open_udp().unwrap();
+        for server in ["127.0.0.1:0", "[::1]:0"] {
+            let Ok(server) = UdpSocket::bind(server) else {
+                eprintln!("skipping the IPv6 half: no IPv6 loopback");
+                continue;
+            };
+            let at = server.local_addr().unwrap();
+            let (ip, v6) = match at {
+                SocketAddr::V4(a) => {
+                    let mut ip = [0u8; 16];
+                    ip[..4].copy_from_slice(&a.ip().octets());
+                    (ip, false)
+                }
+                SocketAddr::V6(a) => (a.ip().octets(), true),
+            };
+            for q in [&b"query A"[..], b"query AAAA"] {
+                assert_eq!(d.send_to(q, ip, v6, at.port()).unwrap(), q.len());
+            }
+            let mut b = [0u8; 64];
+            let mut sources = Vec::new();
+            for _ in 0..2 {
+                let (n, from) = server.recv_from(&mut b).unwrap();
+                sources.push(from);
+                server.send_to(&[b"re: ", &b[..n]].concat(), from).unwrap();
+            }
+            assert_eq!(sources[0], sources[1], "one host port for both");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut got = Vec::new();
+            while got.len() < 2 {
+                assert!(Instant::now() < deadline, "replies lost: {got:?}");
+                match d.recv_from().unwrap() {
+                    Some((from, from_v6, port, data)) => {
+                        assert_eq!((from, from_v6, port), (ip, v6, at.port()));
+                        got.push(data);
+                    }
+                    None => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            assert_eq!(got, [&b"re: query A"[..], b"re: query AAAA"]);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -8062,6 +8062,149 @@ mod tests {
         assert_eq!(got, b"HTTP/1.1 200 OK\r\nServer: x\r\n");
     }
 
+    /// A host datagram socket that answers each datagram sent with a copy of
+    /// it, from where it was sent, once asked for replies: every datagram of a
+    /// burst is in flight before the first reply comes back.
+    #[derive(Debug, Default)]
+    struct EchoDgram(std::collections::VecDeque<super::super::egress::Datagram>);
+    impl HostDgram for EchoDgram {
+        fn send_to(
+            &mut self,
+            b: &[u8],
+            ip: [u8; 16],
+            v6: bool,
+            port: u16,
+        ) -> std::io::Result<usize> {
+            self.0.push_back((ip, v6, port, b.to_vec()));
+            Ok(b.len())
+        }
+        fn recv_from(&mut self) -> std::io::Result<Option<super::super::egress::Datagram>> {
+            Ok(self.0.pop_front())
+        }
+    }
+    #[derive(Debug)]
+    struct EchoEgress;
+    impl Egress for EchoEgress {
+        fn connect_tcp(&self, _: [u8; 16], _: bool, _: u16) -> std::io::Result<Box<dyn HostConn>> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+        fn open_udp(&self) -> std::io::Result<Box<dyn HostDgram>> {
+            Ok(Box::new(EchoDgram::default()))
+        }
+    }
+
+    /// Two datagrams sent through egress before any reply is read both get
+    /// their replies, in order, from the address they went to: by `sendto`
+    /// and `recvfrom`, and on a connected socket by `sendmmsg` and
+    /// `recvmmsg`, as glibc's resolver sends a lookup's A and AAAA queries
+    /// (issue #28).
+    #[test]
+    fn two_datagrams_in_flight_through_egress_both_get_replies() {
+        let (mut k, mut mem, mut v, mut cx) = setup();
+        k.set_egress(Box::new(EchoEgress));
+        let (sa, from, from_len, buf) = (0x1_2000, 0x1_2100, 0x1_2180, 0x1_3000);
+        let mut b = [0u8; 16];
+        b[0..2].copy_from_slice(&AF_INET.to_le_bytes());
+        b[2..4].copy_from_slice(&53u16.to_be_bytes());
+        b[4..8].copy_from_slice(&[1, 1, 1, 1]);
+        mem.write(sa, &b).unwrap();
+        let mut sys =
+            |mem: &mut GuestMemory, cx: &mut ServiceCtx, n, a| call(&k, cx, mem, &mut v, n, a);
+        let queries: [&[u8]; 2] = [b"query A", b"query AAAA"];
+
+        // sendto twice, then recvfrom twice.
+        let fd = sys(
+            &mut mem,
+            &mut cx,
+            Sysno::Socket,
+            [u64::from(AF_INET), SOCK_DGRAM, 0, 0, 0, 0],
+        ) as u64;
+        for q in queries {
+            mem.write(buf, q).unwrap();
+            let n = sys(
+                &mut mem,
+                &mut cx,
+                Sysno::Sendto,
+                [fd, buf, q.len() as u64, 0, sa, 16],
+            );
+            assert_eq!(n, q.len() as i64);
+        }
+        for q in queries {
+            mem.write(from_len, &16u32.to_le_bytes()).unwrap();
+            let n = sys(
+                &mut mem,
+                &mut cx,
+                Sysno::Recvfrom,
+                [fd, buf, 512, MSG_DONTWAIT, from, from_len],
+            );
+            assert_eq!(n, q.len() as i64, "the reply to {q:?}");
+            assert_eq!(mem.read_vec(buf, q.len()).unwrap(), q);
+            assert_eq!(mem.read_vec(from, 8).unwrap(), b[..8], "its source");
+        }
+        let n = sys(
+            &mut mem,
+            &mut cx,
+            Sysno::Recvfrom,
+            [fd, buf, 512, MSG_DONTWAIT, 0, 0],
+        );
+        assert_eq!(n, -i64::from(Errno::EAGAIN.0), "no more replies");
+
+        // connect, sendmmsg both, recvmmsg both.
+        let fd = sys(
+            &mut mem,
+            &mut cx,
+            Sysno::Socket,
+            [u64::from(AF_INET), SOCK_DGRAM, 0, 0, 0, 0],
+        ) as u64;
+        assert_eq!(
+            sys(&mut mem, &mut cx, Sysno::Connect, [fd, sa, 16, 0, 0, 0]),
+            0
+        );
+        // Two `mmsghdr`s of 64 bytes, each with one iovec of its own.
+        let (vec, iovs, data) = (0x1_3400u64, 0x1_3500u64, 0x1_3600u64);
+        let write_vec = |mem: &mut GuestMemory, lens: [usize; 2]| {
+            for (i, len) in lens.into_iter().enumerate() {
+                let (ent, iov, dat) = (
+                    vec + 64 * i as u64,
+                    iovs + 16 * i as u64,
+                    data + 0x200 * i as u64,
+                );
+                mem.write(iov, &dat.to_le_bytes()).unwrap();
+                mem.write(iov + 8, &(len as u64).to_le_bytes()).unwrap();
+                for (o, val) in [
+                    (0u64, 0u64),
+                    (8, 0),
+                    (16, iov),
+                    (24, 1),
+                    (32, 0),
+                    (40, 0),
+                    (48, 0),
+                ] {
+                    mem.write(ent + o, &val.to_le_bytes()).unwrap();
+                }
+            }
+        };
+        write_vec(&mut mem, [queries[0].len(), queries[1].len()]);
+        for (i, q) in queries.iter().enumerate() {
+            mem.write(data + 0x200 * i as u64, q).unwrap();
+        }
+        let n = sys(&mut mem, &mut cx, Sysno::Sendmmsg, [fd, vec, 2, 0, 0, 0]);
+        assert_eq!(n, 2, "both datagrams sent");
+        write_vec(&mut mem, [512, 512]);
+        let n = sys(
+            &mut mem,
+            &mut cx,
+            Sysno::Recvmmsg,
+            [fd, vec, 2, MSG_DONTWAIT, 0, 0],
+        );
+        assert_eq!(n, 2, "both replies received");
+        for (i, q) in queries.iter().enumerate() {
+            let ent = vec + 64 * i as u64;
+            assert_eq!(mem.read_u32(ent + 56).unwrap() as usize, q.len());
+            assert_eq!(mem.read_vec(data + 0x200 * i as u64, q.len()).unwrap(), *q);
+        }
+    }
+
     /// Loopback stays in the VM and non-public destinations are refused,
     /// for TCP and UDP, IPv4 and IPv4-mapped IPv6, whatever egress is
     /// installed: the backend never hears of them.
