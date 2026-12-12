@@ -28,7 +28,7 @@ for a in "$@"; do
 done
 
 echo "==> building lib test binary"
-bin=$(cargo test --lib --no-run --message-format=json "${build_args[@]}" 2>/dev/null \
+bin=$(cargo test --lib --no-run --message-format=json ${build_args[@]+"${build_args[@]}"} 2>/dev/null \
   | python3 -c "import sys,json
 for line in sys.stdin:
     try: o=json.loads(line)
@@ -47,4 +47,4 @@ codesign --sign - --force --entitlements tests/hvf.entitlements "$bin"
 echo "==> running HVF tests (NIXVM_HVF=1)"
 # They may run in parallel: each guest pool has its own window of the process's
 # one IPA space, and each test thread its own hv_vcpu.
-NIXVM_HVF=1 "$bin" --ignored "${filter[@]}"
+NIXVM_HVF=1 "$bin" --ignored ${filter[@]+"${filter[@]}"}
