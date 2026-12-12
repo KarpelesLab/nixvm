@@ -54,11 +54,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+pub mod control;
 mod embed;
+mod restore;
+pub use control::Controller;
 pub use embed::{
     Capture, EgressFactory, FsFactory, LimitHit, Mount, Network, RunOutcome, Unsupported,
 };
-use embed::{FromShared, Io, ToShared};
+use embed::{FromShared, Io, SharedWriter, ToShared};
+pub use restore::RestoredSandbox;
 
 use crate::Error;
 use crate::abi::Arch;
@@ -209,6 +213,9 @@ pub struct Config {
     /// Where to write a snapshot of the machine as PID 1 exits, if anywhere
     /// ([`SandboxBuilder::snapshot_on_exit`]).
     pub snapshot_on_exit: Option<PathBuf>,
+    /// Where to write a snapshot of the machine if the run fails
+    /// ([`SandboxBuilder::snapshot_on_failure`]).
+    pub(crate) snapshot_on_failure: Option<SnapSink>,
     /// Stdio and the notice sink (see [`SandboxBuilder::stdout`] and co).
     pub(crate) io: Io,
 }
@@ -276,6 +283,7 @@ impl Default for SandboxBuilder {
                 #[cfg(feature = "gpu")]
                 gpu: None,
                 snapshot_on_exit: None,
+                snapshot_on_failure: None,
                 io: Io::default(),
             },
         }
@@ -543,6 +551,32 @@ impl SandboxBuilder {
         self
     }
 
+    /// Write a snapshot of the machine to `path` if the run fails — PID 1
+    /// exits with a status other than 0, is killed by a signal it doesn't
+    /// handle, or a VM-wide time limit ([`SandboxBuilder::wall_time`],
+    /// [`crate::limits::Limits::cpu_time`]) ends the run — taken before
+    /// anything of the machine is torn down: the failed build, every
+    /// process still there, its files in `/tmp` and on the overlay, to be
+    /// looked at offline (`nixvm snapshot info`, `ls`, `extract`) or
+    /// restored. Nothing is written (the file isn't made) if the run
+    /// succeeds. [`RunOutcome::snapshot`] says how it went. (A process the
+    /// out-of-memory killer kills takes its own way out; the snapshot is
+    /// taken when PID 1 fails because of it. PID 1 itself dying of a fault
+    /// — `SIGSEGV`, its own out-of-memory kill — isn't snapshotted.)
+    #[must_use]
+    pub fn snapshot_on_failure(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config.snapshot_on_failure = Some(SnapSink::Path(path.into()));
+        self
+    }
+
+    /// [`SandboxBuilder::snapshot_on_failure`] into `w` (clones of the
+    /// builder share it: each failed run writes a snapshot into it).
+    #[must_use]
+    pub fn snapshot_on_failure_to(mut self, w: impl std::io::Write + Send + 'static) -> Self {
+        self.config.snapshot_on_failure = Some(SnapSink::Writer(Arc::new(Mutex::new(w))));
+        self
+    }
+
     /// Use a host directory as the guest root, read-write: the guest's
     /// changes land on the host ([`RootSource::DirWritable`]).
     #[must_use]
@@ -678,6 +712,7 @@ impl SandboxBuilder {
         Sandbox {
             config: self.config,
             resources,
+            slot: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -698,6 +733,8 @@ impl SandboxBuilder {
 pub struct Sandbox {
     config: Config,
     resources: crate::resources::Resources,
+    /// The running machine's snapshot handle, while it runs.
+    slot: control::Slot,
 }
 
 impl Sandbox {
@@ -718,6 +755,47 @@ impl Sandbox {
     #[must_use]
     pub fn resources(&self) -> crate::resources::Resources {
         self.resources.clone()
+    }
+
+    /// A handle to snapshot, stop or resize this sandbox's run from another
+    /// thread while [`Sandbox::run`] (or [`Sandbox::execute`]) runs. Clones
+    /// of this sandbox share it.
+    #[must_use]
+    pub fn controller(&self) -> Controller {
+        Controller::new(Arc::clone(&self.slot), self.resources.clone())
+    }
+
+    /// Snapshot the running sandbox into `w` from another thread (see
+    /// [`Controller::snapshot`]); it carries on.
+    pub fn snapshot(
+        &self,
+        w: impl std::io::Write + Send + 'static,
+    ) -> Result<(), crate::snapshot::SnapshotError> {
+        self.controller().snapshot(w)
+    }
+
+    /// Build a sandbox from the snapshot `r` holds, to carry on its machine
+    /// where it was (docs/snapshot.md): in this process or another, on any
+    /// backend, with the CPUs, memory and network `opts` give it. Give the
+    /// result its stdio, limits, … and run it.
+    ///
+    /// ```no_run
+    /// use nixvm::kernel::RestoreOptions;
+    /// use nixvm::sandbox::{Capture, Sandbox};
+    ///
+    /// let out = Capture::new();
+    /// let file = std::io::BufReader::new(std::fs::File::open("build.nxs")?);
+    /// let outcome = Sandbox::restore(file, RestoreOptions::default().ncpus(2))?
+    ///     .stdout(out.writer())
+    ///     .execute()?;
+    /// println!("{} -> {}", out.text(), outcome.exit_code);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn restore(
+        r: impl std::io::Read,
+        opts: crate::kernel::RestoreOptions,
+    ) -> Result<RestoredSandbox, crate::snapshot::SnapshotError> {
+        RestoredSandbox::restore(r, opts)
     }
 
     /// The guest's display, if it has one ([`SandboxBuilder::display`]): a
@@ -918,8 +996,16 @@ impl Sandbox {
         if let Some(policy) = &self.config.syscall_policy {
             kernel.set_syscall_policy(policy);
         }
+        if let Some(sink) = &self.config.snapshot_on_failure
+            && self.config.snapshot_on_exit.is_none()
+        {
+            kernel.snapshot_on_failure(
+                sink.writer(true)?,
+                crate::kernel::SnapshotOptions::default(),
+            );
+        }
         kernel.set_resources(self.resources.clone());
-        let notices = self.install_io(&mut kernel, terminal);
+        let notices = install_io(&self.config.io, &mut kernel, terminal);
         kernel.set_cwd(cwd);
         kernel.set_creds(uid, gid, &groups);
         kernel.set_exe(&path); // /proc/self/exe for pid 1
@@ -936,19 +1022,31 @@ impl Sandbox {
         self.install_nvidia(&kernel, arch, backend.name())?;
         mem.calibrate_vdso(vcpu.as_ref());
         let phase = Phase::start("guest run");
-        let exit_code = kernel.run(vcpu, mem)?;
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(kernel.snapshot_handle());
+        let exit_code = kernel.run(vcpu, mem);
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let exit_code = exit_code?;
         phase.end();
-        let mut out = self.outcome(&kernel, exit_code, &notices, backend.name());
-        if self.config.snapshot_on_exit.is_some() {
-            out.snapshot = Some(match kernel.snapshot_at_exit_result() {
-                Some(Ok(())) => Ok(()),
-                Some(Err(e)) => Err(e.to_string()),
-                None => Err("PID 1 didn't exit by a system call".into()),
-            });
-            if terminal && let Some(Err(e)) = &out.snapshot {
-                eprintln!("nixvm: no snapshot at exit: {e}");
-            }
-        }
+        let mut out = outcome(
+            &self.config.io,
+            &kernel,
+            exit_code,
+            &notices,
+            backend.name(),
+        );
+        out.snapshot = finish_exit_snapshot(
+            &kernel,
+            &out,
+            self.config.snapshot_on_exit.is_some(),
+            self.config.snapshot_on_failure.is_some(),
+            terminal,
+        );
         // On KVM, the host kernel's VM teardown (an RCU barrier) — unless the
         // nixvm command hands it to a throwaway process
         // (`vcpu::kvm::set_detached_teardown`): then a fork and an unmap.
@@ -957,96 +1055,6 @@ impl Sandbox {
         drop(backend);
         phase.end();
         Ok(out)
-    }
-
-    /// Give `kernel` the builder's stdio and a notice sink that keeps what it
-    /// sees (but traces) in the returned list and forwards it to the
-    /// builder's callback — else, on the `terminal`, to stderr.
-    fn install_io(&self, kernel: &mut Kernel, terminal: bool) -> Arc<Mutex<Vec<Notice>>> {
-        let io = &self.config.io;
-        match &io.stdin {
-            Some(r) => kernel.set_stdin(Box::new(FromShared(Arc::clone(r)))),
-            None if !terminal => kernel.set_stdin(Box::new(std::io::empty())),
-            None => {}
-        }
-        match &io.stdout {
-            Some(w) => kernel.set_stdout(Box::new(ToShared(Arc::clone(w)))),
-            None if !terminal => kernel.set_stdout(Box::new(std::io::sink())),
-            None => {}
-        }
-        match &io.stderr {
-            Some(w) => kernel.set_stderr(Box::new(ToShared(Arc::clone(w)))),
-            None if !terminal => kernel.set_stderr(Box::new(std::io::sink())),
-            None => {}
-        }
-        // Terminal ioctls reach the host tty only when the guest's stdio is
-        // the host's own.
-        kernel.set_host_tty(
-            terminal && io.stdin.is_none() && io.stdout.is_none() && io.stderr.is_none(),
-        );
-        let kept = Arc::new(Mutex::new(Vec::new()));
-        let forward: Option<NoticeSink> = io
-            .notices
-            .clone()
-            .or_else(|| terminal.then(crate::kernel::notice::stderr_sink));
-        let keep = Arc::clone(&kept);
-        kernel.set_notice_sink(Arc::new(move |n: &Notice| {
-            if !matches!(n, Notice::Trace(_)) {
-                keep.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(n.clone());
-            }
-            if let Some(f) = &forward {
-                f(n);
-            }
-        }));
-        kept
-    }
-
-    /// How the run went, once [`Kernel::run`] returned `exit_code`.
-    fn outcome(
-        &self,
-        kernel: &Kernel,
-        exit_code: i32,
-        notices: &Mutex<Vec<Notice>>,
-        backend: &'static str,
-    ) -> RunOutcome {
-        for w in [&self.config.io.stdout, &self.config.io.stderr]
-            .into_iter()
-            .flatten()
-        {
-            let _ = w
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .flush();
-        }
-        let notices = std::mem::take(
-            &mut *notices
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        let signal = kernel.pid1_signal();
-        let mut unsupported: Vec<Unsupported> = kernel
-            .unsupported()
-            .into_iter()
-            .map(|(nr, count)| Unsupported::Syscall { nr, count })
-            .collect();
-        unsupported.extend(kernel.unsupported_subcommands().into_iter().map(
-            |((syscall, sub), count)| Unsupported::Subcommand {
-                syscall,
-                sub,
-                count,
-            },
-        ));
-        RunOutcome {
-            exit_code,
-            signal,
-            limit: RunOutcome::limit_from_notices(&notices, signal),
-            unsupported,
-            notices,
-            backend,
-            snapshot: None,
-        }
     }
 
     /// Whether the guest gets more than its loopback.
@@ -1203,7 +1211,7 @@ impl Sandbox {
         let mut kernel = Kernel::new(arch, self.build_mounts(self.resolve_lower()?));
         kernel.set_cpu_features(cpu);
         kernel.set_resources(self.resources.clone());
-        let _ = self.install_io(&mut kernel, true);
+        let _ = install_io(&self.config.io, &mut kernel, true);
         kernel.set_cwd(self.config.cwd.as_deref().unwrap_or("/work"));
         kernel.set_cmdline(argv);
         kernel.set_heap(img.program_break, mid);
@@ -1494,6 +1502,178 @@ impl Sandbox {
             }
         }
     }
+}
+
+/// Give `kernel` the builder's stdio and a notice sink that keeps what it
+/// sees (but traces) in the returned list and forwards it to the
+/// builder's callback — else, on the `terminal`, to stderr.
+pub(crate) fn install_io(io: &Io, kernel: &mut Kernel, terminal: bool) -> Arc<Mutex<Vec<Notice>>> {
+    match &io.stdin {
+        Some(r) => kernel.set_stdin(Box::new(FromShared(Arc::clone(r)))),
+        None if !terminal => kernel.set_stdin(Box::new(std::io::empty())),
+        None => {}
+    }
+    match &io.stdout {
+        Some(w) => kernel.set_stdout(Box::new(ToShared(Arc::clone(w)))),
+        None if !terminal => kernel.set_stdout(Box::new(std::io::sink())),
+        None => {}
+    }
+    match &io.stderr {
+        Some(w) => kernel.set_stderr(Box::new(ToShared(Arc::clone(w)))),
+        None if !terminal => kernel.set_stderr(Box::new(std::io::sink())),
+        None => {}
+    }
+    // Terminal ioctls reach the host tty only when the guest's stdio is
+    // the host's own.
+    kernel
+        .set_host_tty(terminal && io.stdin.is_none() && io.stdout.is_none() && io.stderr.is_none());
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let forward: Option<NoticeSink> = io
+        .notices
+        .clone()
+        .or_else(|| terminal.then(crate::kernel::notice::stderr_sink));
+    let keep = Arc::clone(&kept);
+    kernel.set_notice_sink(Arc::new(move |n: &Notice| {
+        if !matches!(n, Notice::Trace(_)) {
+            keep.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(n.clone());
+        }
+        if let Some(f) = &forward {
+            f(n);
+        }
+    }));
+    kept
+}
+
+/// How the run went, once [`Kernel::run`] returned `exit_code`.
+pub(crate) fn outcome(
+    io: &Io,
+    kernel: &Kernel,
+    exit_code: i32,
+    notices: &Mutex<Vec<Notice>>,
+    backend: &'static str,
+) -> RunOutcome {
+    for w in [&io.stdout, &io.stderr].into_iter().flatten() {
+        let _ = w
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .flush();
+    }
+    let notices = std::mem::take(
+        &mut *notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let signal = kernel.pid1_signal();
+    let mut unsupported: Vec<Unsupported> = kernel
+        .unsupported()
+        .into_iter()
+        .map(|(nr, count)| Unsupported::Syscall { nr, count })
+        .collect();
+    unsupported.extend(kernel.unsupported_subcommands().into_iter().map(
+        |((syscall, sub), count)| Unsupported::Subcommand {
+            syscall,
+            sub,
+            count,
+        },
+    ));
+    RunOutcome {
+        exit_code,
+        signal,
+        limit: RunOutcome::limit_from_notices(&notices, signal),
+        unsupported,
+        notices,
+        backend,
+        snapshot: None,
+    }
+}
+/// Where a snapshot the run takes by itself (on exit, on failure) goes.
+#[derive(Clone)]
+pub(crate) enum SnapSink {
+    /// A file, made when the snapshot is written.
+    Path(PathBuf),
+    /// The embedder's writer.
+    Writer(SharedWriter),
+}
+
+impl std::fmt::Debug for SnapSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Path(p) => f.debug_tuple("Path").field(p).finish(),
+            Self::Writer(_) => f.write_str("Writer"),
+        }
+    }
+}
+
+impl SnapSink {
+    /// The kernel's sink: a file made now, or (`lazy`) only once something
+    /// is written to it.
+    pub(crate) fn writer(&self, lazy: bool) -> Result<Box<dyn std::io::Write + Send>, Error> {
+        Ok(match self {
+            Self::Path(p) if lazy => Box::new(LazyFile {
+                path: p.clone(),
+                file: None,
+            }),
+            Self::Path(p) => {
+                let file = std::fs::File::create(p)
+                    .map_err(|e| Error::Config(format!("{}: {e}", p.display())))?;
+                Box::new(std::io::BufWriter::new(file))
+            }
+            Self::Writer(w) => Box::new(ToShared(Arc::clone(w))),
+        })
+    }
+}
+
+/// A file made on the first write.
+struct LazyFile {
+    path: PathBuf,
+    file: Option<std::io::BufWriter<std::fs::File>>,
+}
+
+impl std::io::Write for LazyFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.file.is_none() {
+            self.file = Some(std::io::BufWriter::new(std::fs::File::create(&self.path)?));
+        }
+        self.file.as_mut().expect("made").write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), std::io::Write::flush)
+    }
+}
+
+/// [`RunOutcome::snapshot`] for a run that asked for one at exit
+/// (`on_exit`) or on failure (`on_failure`), once it's over.
+pub(crate) fn finish_exit_snapshot(
+    kernel: &Kernel,
+    out: &RunOutcome,
+    on_exit: bool,
+    on_failure: bool,
+    terminal: bool,
+) -> Option<Result<(), String>> {
+    if !on_exit && !on_failure {
+        return None;
+    }
+    let r = match kernel.snapshot_at_exit_result() {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => Err(e.to_string()),
+        // On failure only, and it didn't fail: none wanted.
+        None if !on_exit && out.success() && out.limit.is_none() => return None,
+        None if on_exit => Err("PID 1 didn't exit by a system call or a signal".into()),
+        None => Err(format!(
+            "the run failed in a way that isn't snapshotted (exit code {}{})",
+            out.exit_code,
+            match out.signal {
+                Some(s) => format!(", PID 1 died of signal {s} in a fault"),
+                None => String::new(),
+            }
+        )),
+    };
+    if terminal && let Err(e) = &r {
+        eprintln!("nixvm: no snapshot: {e}");
+    }
+    Some(r)
 }
 
 /// `user[:group]` → (uid, gid, home, supplementary groups), names looked up
