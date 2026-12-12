@@ -10,7 +10,9 @@
 //!   full name of the version it resolves to (the latest, or the active
 //!   release channel's pin) — and, traversed as a directory
 //!   (`dev-lang.python.core/bin/python3`), that package's contents;
-//! * `ld.so.cache` is the merged loader cache of every library package;
+//! * `ld.so.cache` is the merged loader cache of every library package —
+//!   with the 32-bit platform's too (`linux.386` for x86-64) once the guest
+//!   uses its packages, as the daemon's has on a machine that runs them;
 //! * the root itself can't be listed (`EPERM`, as the daemon answers): there
 //!   are tens of thousands of packages, and nothing needs the list. It can be
 //!   opened, though, for apkg's queries;
@@ -35,7 +37,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::{Attrs, DirEntry, IoctlHandler, MountFs, NodeKind, PageSource};
 use crate::timing::counters::{
@@ -124,7 +126,7 @@ impl ApkgFs {
     /// clone: one per mount is fine).
     #[must_use]
     pub fn new(db: ::apkg::Db) -> Self {
-        Self::with_source(Arc::new(DbSource(db)))
+        Self::with_source(Arc::new(DbSource::new(db)))
     }
 
     fn with_source(src: Arc<dyn Source>) -> Self {
@@ -499,8 +501,71 @@ pub(crate) fn lock_cache(dir: &std::path::Path) -> io::Result<std::fs::File> {
     Ok(f)
 }
 
+/// The database as a [`Source`].
 #[derive(Debug)]
-struct DbSource(::apkg::Db);
+struct DbSource {
+    db: ::apkg::Db,
+    /// `ld.so.cache` with the 32-bit platform's libraries too, once made
+    /// ([`DbSource::ldso_cache`]).
+    with_compat: OnceLock<Arc<Vec<u8>>>,
+}
+
+impl DbSource {
+    fn new(db: ::apkg::Db) -> Self {
+        Self {
+            db,
+            with_compat: OnceLock::new(),
+        }
+    }
+
+    /// The merged `ld.so.cache` this mount serves (decided when the guest
+    /// first looks at it, then kept for the mount's life).
+    ///
+    /// The apkg daemon adds the libraries of the platform whose binaries
+    /// the machine also runs (`ArchOs::compat`: `linux.386` on amd64,
+    /// `linux.arm` on arm64; `Config::ldso_extra`), loading that platform's
+    /// index at startup. Every guest runs them, but opening (or first
+    /// downloading) that index for each run would cost every run, for a
+    /// file AzusaOS's own loaders don't read (theirs is
+    /// `azusa.ldso.data.<platform>/etc/ld.so.cache`, compiled in). So they
+    /// are added once 32-bit packages are in use: once the database has
+    /// that platform's index loaded, which looking up a 32-bit program's
+    /// loader (in a `….linux.386` package) did before it could read any
+    /// cache. A guest that read the cache before that keeps what it read.
+    fn ldso_cache(&self) -> Arc<Vec<u8>> {
+        if let Some(c) = self.with_compat.get() {
+            return Arc::clone(c);
+        }
+        let Some(compat) = compat_in_use(&self.db) else {
+            return self.db.ldso_cache();
+        };
+        match with_compat(&self.db, compat) {
+            Ok(c) => Arc::clone(self.with_compat.get_or_init(|| c)),
+            // Only indexes already on disk are read: this fails only if the
+            // cache directory went from under the database.
+            Err(_) => self.db.ldso_cache(),
+        }
+    }
+}
+
+/// The 32-bit platform whose libraries `db`'s `ld.so.cache` should include
+/// too: its index is loaded, and the cache doesn't have them already.
+fn compat_in_use(db: &::apkg::Db) -> Option<::apkg::ArchOs> {
+    db.archos()
+        .compat()
+        .filter(|c| !db.config().ldso_extra.contains(c) && db.subs().contains(c))
+}
+
+/// `db`'s `ld.so.cache` with `compat`'s libraries: from a second database
+/// on the same cache directory, configured to add them (apkg's own merge,
+/// in which they never replace the primary platform's). Offline: both
+/// indexes are there already.
+fn with_compat(db: &::apkg::Db, compat: ::apkg::ArchOs) -> Result<Arc<Vec<u8>>, ::apkg::Error> {
+    let mut cfg = db.config().clone();
+    cfg.ldso_extra.push(compat);
+    cfg.offline = true;
+    Ok(::apkg::Db::open(cfg)?.ldso_cache())
+}
 
 impl Source for DbSource {
     fn lookup(&self, name: &str) -> io::Result<Top> {
@@ -508,13 +573,13 @@ impl Source for DbSource {
         // A `.os.arch` suffix of a platform not opened yet downloads that
         // platform's index: under the cache's lock.
         let _lock = match ArchOs::split_suffix(name) {
-            Some((_, ao)) if !self.0.subs().contains(&ao) => {
-                Some(lock_cache(&self.0.config().path)?)
+            Some((_, ao)) if !self.db.subs().contains(&ao) => {
+                Some(lock_cache(&self.db.config().path)?)
             }
             _ => None,
         };
-        Ok(match self.0.lookup(name).map_err(|e| to_io(&e))? {
-            Lookup::LdsoCache => Top::Ldso(self.0.ldso_cache()),
+        Ok(match self.db.lookup(name).map_err(|e| to_io(&e))? {
+            Lookup::LdsoCache => Top::Ldso(self.ldso_cache()),
             Lookup::PackageRoot(p) => {
                 // A package's own nodes follow its symlink's inode.
                 let base = p.start_ino();
@@ -533,12 +598,12 @@ impl Source for DbSource {
         // A query on a platform not opened yet downloads its index, as a
         // lookup with its suffix does: under the cache's lock.
         let _lock = match query_platform(input) {
-            Some(ao) if ao != self.0.archos() && !self.0.subs().contains(&ao) => Some(
-                lock_cache(&self.0.config().path).map_err(|e| e.raw_os_error().unwrap_or(EIO))?,
+            Some(ao) if ao != self.db.archos() && !self.db.subs().contains(&ao) => Some(
+                lock_cache(&self.db.config().path).map_err(|e| e.raw_os_error().unwrap_or(EIO))?,
             ),
             _ => None,
         };
-        ::apkg::provides::handle_ioctl(&self.0, cmd, input, input.len())
+        ::apkg::provides::handle_ioctl(&self.db, cmd, input, input.len())
     }
 }
 
@@ -1202,7 +1267,7 @@ mod tests {
             eprintln!("skipping: no empty offline database could be opened");
             return;
         };
-        let src = DbSource(db);
+        let src = DbSource::new(db);
         let other = 0xc040_6201; // type 'b'
         assert_eq!(src.ioctl(other, &request(&["x"])), Err(25));
         let write_only = ioc(IOC_PROVIDES, 64) & !(1 << 31);
@@ -1210,7 +1275,51 @@ mod tests {
         // No NUL after the query.
         let cmd = ioc(IOC_PROVIDES, 64);
         assert_eq!(src.ioctl(cmd, &[b'x'; 64]), Err(22));
-        assert_eq!(handle_ioctl(&src.0, cmd, &[b'x'; 64], 64), Err(22));
+        assert_eq!(handle_ioctl(&src.db, cmd, &[b'x'; 64], 64), Err(22));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The 32-bit platform's libraries join `ld.so.cache` once its index is
+    /// loaded, not before (opening it costs every run), and not twice.
+    #[test]
+    fn ld_so_cache_adds_the_32_bit_libraries_once_they_are_in_use() {
+        ::apkg::set_quiet(true);
+        let ao = |s| ::apkg::ArchOs::parse(s).unwrap();
+        let dir = std::env::temp_dir().join(format!("nixvm-apkgcompat-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("unsigned"));
+        let open = |extra: &[::apkg::ArchOs]| {
+            let mut cfg = ::apkg::Config::new("main", &dir);
+            cfg.archos = ao("linux.amd64");
+            cfg.offline = true;
+            cfg.unsigned = Some(dir.join("unsigned"));
+            cfg.ldso_extra = extra.to_vec();
+            ::apkg::Db::open(cfg)
+        };
+        let Ok(db) = open(&[]) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skipping: no empty offline database could be opened");
+            return;
+        };
+        let src = DbSource::new(db.clone());
+        assert_eq!(compat_in_use(&db), None);
+        let _ = src.ldso_cache();
+        assert!(src.with_compat.get().is_none(), "nothing 32-bit in use");
+        // A `….linux.386` lookup (or query) loads that index.
+        db.sub(ao("linux.386"))
+            .expect("an empty linux.386 database");
+        assert_eq!(compat_in_use(&db), Some(ao("linux.386")));
+        let _ = src.ldso_cache();
+        assert!(src.with_compat.get().is_some(), "made with linux.386's");
+        // A database that adds them itself is left to.
+        let db = open(&[ao("linux.386")]).unwrap();
+        assert_eq!(compat_in_use(&db), None);
+        // arm64's is 32-bit ARM's.
+        let mut cfg = db.config().clone();
+        cfg.archos = ao("linux.arm64");
+        cfg.ldso_extra.clear();
+        let db = ::apkg::Db::open(cfg).unwrap();
+        db.sub(ao("linux.arm")).unwrap();
+        assert_eq!(compat_in_use(&db), Some(ao("linux.arm")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
