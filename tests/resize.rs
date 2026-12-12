@@ -6,8 +6,15 @@
 //! rsemu's x86 core in a build with the `rsemu` feature.
 //!
 //! Needs `gcc` with static libraries on an x86-64 Linux host; it skips itself
-//! otherwise, printing why.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+//! otherwise, printing why. On a Mac (arm64) the guest is an aarch64 one,
+//! built by the compiler `NIXVM_AARCH64_CC` names, run on Hypervisor.framework
+//! (with `NIXVM_HVF=1`, in a binary signed with the hypervisor entitlement:
+//! `scripts/hvf-itest.sh` does both), nixvm's interpreter and rsemu's
+//! AArch64 core.
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 
 use nixvm::resources::{ResizeError, Resources};
 use nixvm::sandbox::Capture;
@@ -17,6 +24,26 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
+
+/// The guest's architecture: the host's.
+const ARCH: Arch = if cfg!(target_arch = "x86_64") {
+    Arch::X86_64
+} else {
+    Arch::Aarch64
+};
+
+/// The guest's C compiler: `gcc`, or on a Mac the aarch64 Linux cross
+/// compiler `NIXVM_AARCH64_CC` names (`None`, after saying so, without one).
+fn compiler() -> Option<String> {
+    if cfg!(target_os = "linux") {
+        return Some("gcc".into());
+    }
+    let cc = std::env::var("NIXVM_AARCH64_CC").ok();
+    if cc.is_none() {
+        eprintln!("no NIXVM_AARCH64_CC, skipping (scripts/hvf-itest.sh sets one)");
+    }
+    cc
+}
 
 /// What the guest expects at each phase: (CPUs online, memory). Keep in
 /// step with `PLAN` in `tests/guest/resize.c`.
@@ -30,9 +57,10 @@ const PLAN: &[(usize, u64)] = &[
 
 /// `tests/guest/resize.c`, built into a root of its own.
 fn built() -> Option<PathBuf> {
+    let cc = compiler()?;
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("resize-root");
     std::fs::create_dir_all(&root).ok()?;
-    let out = Command::new("gcc")
+    let out = Command::new(&cc)
         .args(["-static", "-O1", "-w", "-pthread", "-o"])
         .arg(root.join("resize"))
         .arg("tests/guest/resize.c")
@@ -47,7 +75,7 @@ fn built() -> Option<PathBuf> {
             None
         }
         Err(e) => {
-            eprintln!("no gcc, skipping: {e}");
+            eprintln!("no {cc}, skipping: {e}");
             None
         }
     }
@@ -75,7 +103,7 @@ fn run(tag: &str, prefer_interp: bool) -> (String, &'static str) {
     std::fs::create_dir_all(&work).unwrap();
     let out = Capture::new();
     let sandbox = Sandbox::builder()
-        .arch(Arch::X86_64)
+        .arch(ARCH)
         .prefer_interp(prefer_interp)
         .root_dir(&root)
         .work_dir(&work)
@@ -160,6 +188,9 @@ fn cpus_and_memory_change_under_a_running_guest() {
     if matches!(nixvm::vcpu::kvm_status(), nixvm::vcpu::KvmStatus::Usable) {
         assert_eq!(backend, "kvm");
     }
+    if cfg!(target_os = "macos") && std::env::var_os("NIXVM_HVF").is_some() {
+        assert!(backend == "hvf" || backend == "none", "{backend}");
+    }
     let backend = passes("interp", true);
     assert!(
         backend.starts_with("interp") || backend == "none",
@@ -173,6 +204,6 @@ fn cpus_and_memory_change_under_a_running_guest() {
         nixvm::env::Env::new().install();
         assert!(backend == "rsemu" || backend == "none", "{backend}");
     } else {
-        eprintln!("built without the rsemu feature, skipping rsemu's x86 core");
+        eprintln!("built without the rsemu feature, skipping rsemu's core");
     }
 }

@@ -161,8 +161,11 @@ static void check(int phase) {
 
     long onln = sysconf(_SC_NPROCESSORS_ONLN);
     CHECK(onln == cpus, "_SC_NPROCESSORS_ONLN %ld, want %d", onln, cpus);
+#ifdef __GLIBC__
+    // glibc reads cpu/possible; musl counts the affinity mask, as for ONLN.
     long conf = sysconf(_SC_NPROCESSORS_CONF);
     CHECK(conf == MAX_CPUS, "_SC_NPROCESSORS_CONF %ld, want %d", conf, MAX_CPUS);
+#endif
     cpu_set_t set;
     CHECK(sched_getaffinity(0, sizeof set, &set) == 0, "sched_getaffinity: %s", strerror(errno));
     CHECK(CPU_COUNT(&set) == cpus, "affinity has %d CPUs, want %d", CPU_COUNT(&set), cpus);
