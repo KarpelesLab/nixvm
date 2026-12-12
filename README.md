@@ -590,7 +590,8 @@ architecture runs as the other one on the interpreter (`--arch` picks).
 ARM build (`linux/arm/v7`, `linux/arm/v6`), for `run --image` and `pull`
 alike: its programs run as 32-bit tasks of an aarch64 guest, on rsemu's
 AArch32 core ([below](#32-bit-arm-armv7-armv6)). `--azusa` refuses them:
-AzusaOS has no 32-bit ARM packages.
+AzusaOS's `linux.arm` database has only apkg itself (`apkg-ctl`), no
+root to boot.
 
 ```sh
 cargo build --release --features oci,fetch,rsemu
