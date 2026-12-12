@@ -5470,6 +5470,10 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> i64 {
+        // Names are read before anything else is looked at (`getname`).
+        if let Some(failure) = Self::empty_path_error(sys, args, mem) {
+            return failure;
+        }
         if let Some(failure) = self.fd_limit_error(cx, sys, args) {
             return failure;
         }
@@ -5502,6 +5506,29 @@ impl Kernel {
             return self.dispatch_in_pid_ns(cx, sys, raw, args, vcpu, mem);
         }
         self.dispatch_impl(cx, sys, raw, args, vcpu, mem)
+    }
+
+    /// `ENOENT` if a path argument of `sys` is the empty string and the
+    /// call's flags don't make it name a descriptor (Linux's `getname_flags`
+    /// without `LOOKUP_EMPTY`), for every call and guest ABI at once. A NULL
+    /// or unreadable pointer is left to the call: `EFAULT`, or what NULL means
+    /// to it (`utimensat`, `statx`).
+    fn empty_path_error(sys: Sysno, args: &[u64; 6], mem: &GuestMemory) -> Option<i64> {
+        for a in path::path_args(sys, args).into_iter().flatten() {
+            let ptr = args[a.arg];
+            if ptr == 0 {
+                return None;
+            }
+            if a.empty_ok {
+                continue;
+            }
+            let mut first = [0u8; 1];
+            mem.read(ptr, &mut first).ok()?; // EFAULT, from the call
+            if first[0] == 0 {
+                return Some(err(Errno::ENOENT));
+            }
+        }
+        None
     }
 
     /// Whether syscall `sys` would open more descriptors than allowed: the
@@ -5954,9 +5981,15 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> i64 {
         match sys {
-            Sysno::Openat => {
-                self.sys_openat(vfs, cx, args[0] as i64, args[1], args[2], args[3], mem)
-            }
+            Sysno::Openat => self.sys_openat(
+                vfs,
+                cx,
+                i64::from(args[0] as i32),
+                args[1],
+                args[2],
+                args[3],
+                mem,
+            ),
             Sysno::Open => self.sys_openat(vfs, cx, AT_FDCWD, args[0], args[1], args[2], mem),
             Sysno::Openat2 => self.sys_openat2(
                 vfs,
@@ -5995,18 +6028,32 @@ impl Kernel {
             Sysno::Linkat => self.sys_linkat(
                 vfs,
                 cx,
-                args[0] as i64,
+                i64::from(args[0] as i32),
                 args[1],
-                args[2] as i64,
+                i64::from(args[2] as i32),
                 args[3],
                 args[4],
                 mem,
             ),
-            Sysno::Statx => self.sys_statx(vfs, cx, args[0] as i64, args[1], args[2], args[4], mem),
+            Sysno::Statx => self.sys_statx(
+                vfs,
+                cx,
+                i64::from(args[0] as i32),
+                args[1],
+                args[2],
+                args[4],
+                mem,
+            ),
             Sysno::Fstat => self.sys_fstat(vfs, cx, args[0], args[1], mem),
-            Sysno::Newfstatat => {
-                self.sys_newfstatat(vfs, cx, args[0] as i64, args[1], args[2], args[3], mem)
-            }
+            Sysno::Newfstatat => self.sys_newfstatat(
+                vfs,
+                cx,
+                i64::from(args[0] as i32),
+                args[1],
+                args[2],
+                args[3],
+                mem,
+            ),
             Sysno::Stat => self.sys_newfstatat(vfs, cx, AT_FDCWD, args[0], args[1], 0, mem),
             Sysno::Lstat => {
                 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
@@ -6027,19 +6074,35 @@ impl Kernel {
             Sysno::Chdir => self.sys_chdir(vfs, cx, args[0], mem),
             Sysno::Fchdir => self.sys_fchdir(vfs, cx, args[0]),
             Sysno::Statfs => self.sys_statfs(vfs, cx, args[0], args[1], mem),
-            Sysno::Readlinkat => {
-                self.sys_readlinkat(vfs, cx, args[0] as i64, args[1], args[2], args[3], mem)
-            }
+            Sysno::Readlinkat => self.sys_readlinkat(
+                vfs,
+                cx,
+                i64::from(args[0] as i32),
+                args[1],
+                args[2],
+                args[3],
+                mem,
+            ),
             Sysno::Readlink => {
                 self.sys_readlinkat(vfs, cx, AT_FDCWD, args[0], args[1], args[2], mem)
             }
-            Sysno::Symlinkat => self.sys_symlinkat(vfs, cx, args[0], args[1] as i64, args[2], mem),
-            Sysno::Symlink => self.sys_symlinkat(vfs, cx, args[0], AT_FDCWD, args[1], mem),
-            Sysno::Mkdirat => self.sys_mkdirat(vfs, cx, args[0] as i64, args[1], args[2], mem),
-            Sysno::Mkdir => self.sys_mkdirat(vfs, cx, AT_FDCWD, args[0], args[1], mem),
-            Sysno::Utimensat => {
-                self.sys_utimensat(vfs, cx, args[0] as i64, args[1], args[2], args[3], mem)
+            Sysno::Symlinkat => {
+                self.sys_symlinkat(vfs, cx, args[0], i64::from(args[1] as i32), args[2], mem)
             }
+            Sysno::Symlink => self.sys_symlinkat(vfs, cx, args[0], AT_FDCWD, args[1], mem),
+            Sysno::Mkdirat => {
+                self.sys_mkdirat(vfs, cx, i64::from(args[0] as i32), args[1], args[2], mem)
+            }
+            Sysno::Mkdir => self.sys_mkdirat(vfs, cx, AT_FDCWD, args[0], args[1], mem),
+            Sysno::Utimensat => self.sys_utimensat(
+                vfs,
+                cx,
+                i64::from(args[0] as i32),
+                args[1],
+                args[2],
+                args[3],
+                mem,
+            ),
             // The pre-`utimensat` x86-64 spellings: `utime` takes a `struct
             // utimbuf` (whole seconds), `utimes`/`futimesat` a `timeval[2]`.
             Sysno::Utime => self.sys_utimes_legacy(vfs, cx, AT_FDCWD, args[0], args[1], true, mem),
@@ -6093,11 +6156,17 @@ impl Kernel {
                 self.sys_mknodat(vfs, cx, i64::from(args[0] as i32), args[1], args[2], mem)
             }
             Sysno::Faccessat => {
-                self.sys_faccessat(vfs, cx, args[0] as i64, args[1], args[2], 0, mem)
+                self.sys_faccessat(vfs, cx, i64::from(args[0] as i32), args[1], args[2], 0, mem)
             }
-            Sysno::Faccessat2 => {
-                self.sys_faccessat(vfs, cx, args[0] as i64, args[1], args[2], args[3], mem)
-            }
+            Sysno::Faccessat2 => self.sys_faccessat(
+                vfs,
+                cx,
+                i64::from(args[0] as i32),
+                args[1],
+                args[2],
+                args[3],
+                mem,
+            ),
             Sysno::Access => self.sys_faccessat(vfs, cx, AT_FDCWD, args[0], args[1], 0, mem),
             Sysno::Msync => self.sys_msync(vfs, cx, args[0], args[1], args[2], mem),
             Sysno::Mount => self.sys_mount(vfs, cx, args, mem),
@@ -6166,9 +6235,15 @@ impl Kernel {
     ) -> i64 {
         const AT_REMOVEDIR: u64 = 0x200;
         match sys {
-            Sysno::Unlinkat => {
-                self.sys_unlink_keep_open(sh, vfs, cx, args[0] as i64, args[1], args[2], mem)
-            }
+            Sysno::Unlinkat => self.sys_unlink_keep_open(
+                sh,
+                vfs,
+                cx,
+                i64::from(args[0] as i32),
+                args[1],
+                args[2],
+                mem,
+            ),
             Sysno::Unlink => self.sys_unlink_keep_open(sh, vfs, cx, AT_FDCWD, args[0], 0, mem),
             Sysno::Rmdir => self.sys_unlinkat(vfs, cx, AT_FDCWD, args[0], AT_REMOVEDIR, mem),
             // renameat has no flags; renameat2's flags are arg 4.
@@ -6176,9 +6251,9 @@ impl Kernel {
                 sh,
                 vfs,
                 cx,
-                args[0] as i64,
+                i64::from(args[0] as i32),
                 args[1],
-                args[2] as i64,
+                i64::from(args[2] as i32),
                 args[3],
                 if sys == Sysno::Renameat2 { args[4] } else { 0 },
                 mem,
@@ -6363,7 +6438,7 @@ impl Kernel {
             Sysno::Execveat => self.sys_execveat(
                 sh,
                 cx,
-                args[0] as i64,
+                i64::from(args[0] as i32),
                 args[1],
                 args[2],
                 args[3],
@@ -10039,8 +10114,13 @@ impl Kernel {
         let (Some(orel), Some(nrel)) = (read_path(mem, oldp), read_path(mem, newp)) else {
             return err(Errno::EFAULT);
         };
-        if orel.is_empty() && flags & AT_EMPTY_PATH == 0 {
-            return err(Errno::ENOENT);
+        if orel.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return err(Errno::ENOENT);
+            }
+            if let Err(e) = Self::empty_path_target(cx, olddirfd) {
+                return e;
+            }
         }
         // AT_SYMLINK_FOLLOW links the symlink's target instead of the link
         // (as does a trailing slash, to a directory — EPERM below).
@@ -12211,6 +12291,20 @@ impl Kernel {
         match Self::strip_root(root, &base) {
             Some(inside) => Self::under_root(root, &path::normalize(&format!("{inside}/{p}"))),
             None => path::normalize(&format!("{base}/{p}")),
+        }
+    }
+
+    /// What an empty path with `AT_EMPTY_PATH` names: `dirfd`'s file, or the
+    /// cwd for `AT_FDCWD`. `EBADF` for a closed descriptor, `ENOENT` for one
+    /// with no path (a pipe, a socket).
+    fn empty_path_target(cx: &ServiceCtx, dirfd: i64) -> Result<String, i64> {
+        if dirfd as i32 == AT_FDCWD as i32 {
+            return Ok(cx.cur.cwd.clone());
+        }
+        match cx.cur.fds.get(dirfd as i32) {
+            Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Ok(path.clone()),
+            Some(_) => Err(err(Errno::ENOENT)),
+            None => Err(err(Errno::EBADF)),
         }
     }
 
@@ -19491,5 +19585,112 @@ mod tests {
         // An empty argv gets an empty argv[0], as on Linux.
         let (a, _) = read_exec_args(&mem, b"p", 0, 0, 8, STACK_8M).unwrap();
         assert_eq!(a, vec![Vec::<u8>::new()]);
+    }
+
+    /// `""` is `ENOENT` for every path-taking call (#35), checked before the
+    /// call looks at anything else, unless `AT_EMPTY_PATH` makes it the
+    /// descriptor (or the cwd); `utimensat`'s NULL path is still `futimens`.
+    #[test]
+    fn an_empty_path_names_nothing() {
+        const AT_EMPTY_PATH: u64 = 0x1000;
+        const AT_EACCESS: u64 = 0x200;
+        const O_CREAT_WRONLY: u64 = 0o101;
+        const NO_ID: u64 = 0xffff_ffff;
+        let (k, mut mem, mut v, mut cx) = setup();
+        let enoent = -i64::from(Errno::ENOENT.0);
+        let (empty, f, g, name, buf) = (0x1_0000, 0x1_0010, 0x1_0020, 0x1_0030, 0x1_1000);
+        mem.write_init(empty, b"\0").unwrap();
+        mem.write_init(f, b"/f\0").unwrap();
+        mem.write_init(g, b"/g\0").unwrap();
+        mem.write_init(name, b"user.x\0").unwrap();
+        let mut sys = |mem: &mut GuestMemory, s, a| call(&k, &mut cx, mem, &mut v, s, a);
+        let fd = sys(
+            &mut mem,
+            Sysno::Openat,
+            [AT_CWD, f, O_CREAT_WRONLY, 0o755, 0, 0],
+        );
+        assert!(fd >= 3, "{fd}");
+        let fd = fd as u64;
+        // A 32-bit `int` dirfd, as `syscall(2)` passes AT_FDCWD.
+        let cwd32 = AT_CWD & 0xffff_ffff;
+        for (s, a) in [
+            (Sysno::Open, [empty, 0, 0, 0, 0, 0]),
+            (Sysno::Openat, [AT_CWD, empty, 0, 0, 0, 0]),
+            (Sysno::Openat, [fd, empty, O_CREAT_WRONLY, 0o644, 0, 0]),
+            (Sysno::Creat, [empty, 0o644, 0, 0, 0, 0]),
+            (Sysno::Access, [empty, 1, 0, 0, 0, 0]),
+            (Sysno::Faccessat, [AT_CWD, empty, 1, 0, 0, 0]),
+            (Sysno::Faccessat2, [cwd32, empty, 1, AT_EACCESS, 0, 0]),
+            (Sysno::Stat, [empty, buf, 0, 0, 0, 0]),
+            (Sysno::Newfstatat, [AT_CWD, empty, buf, 0, 0, 0]),
+            (Sysno::Statx, [AT_CWD, empty, 0, 0x7ff, buf, 0]),
+            (Sysno::Statfs, [empty, buf, 0, 0, 0, 0]),
+            (Sysno::Readlink, [empty, buf, 64, 0, 0, 0]),
+            (Sysno::Readlinkat, [AT_CWD, empty, buf, 64, 0, 0]),
+            (Sysno::Readlinkat, [fd, empty, buf, 64, 0, 0]),
+            (Sysno::Chdir, [empty, 0, 0, 0, 0, 0]),
+            (Sysno::Mkdirat, [AT_CWD, empty, 0o755, 0, 0, 0]),
+            (Sysno::Mknodat, [AT_CWD, empty, 0o10644, 0, 0, 0]),
+            (Sysno::Unlinkat, [AT_CWD, empty, 0, 0, 0, 0]),
+            (Sysno::Rmdir, [empty, 0, 0, 0, 0, 0]),
+            (Sysno::Renameat2, [AT_CWD, empty, AT_CWD, g, 0, 0]),
+            (Sysno::Renameat2, [AT_CWD, f, AT_CWD, empty, 0, 0]),
+            (Sysno::Linkat, [AT_CWD, empty, AT_CWD, g, 0, 0]),
+            (Sysno::Linkat, [AT_CWD, f, AT_CWD, empty, AT_EMPTY_PATH, 0]),
+            (Sysno::Symlinkat, [empty, AT_CWD, g, 0, 0, 0]),
+            (Sysno::Symlinkat, [f, AT_CWD, empty, 0, 0, 0]),
+            (Sysno::Fchmodat, [AT_CWD, empty, 0o644, 0, 0, 0]),
+            (Sysno::Fchmodat2, [AT_CWD, empty, 0o644, 0, 0, 0]),
+            (Sysno::Fchownat, [AT_CWD, empty, NO_ID, NO_ID, 0, 0]),
+            (Sysno::Utimensat, [AT_CWD, empty, 0, 0, 0, 0]),
+            (Sysno::Truncate, [empty, 0, 0, 0, 0, 0]),
+            (Sysno::Getxattr, [empty, name, buf, 64, 0, 0]),
+            (Sysno::Execve, [empty, 0, 0, 0, 0, 0]),
+            (Sysno::Execveat, [fd, empty, 0, 0, 0, 0]),
+        ] {
+            assert_eq!(sys(&mut mem, s, a), enoent, "{s:?} {a:x?}");
+        }
+        // Nothing was made, moved or removed.
+        let st = |mem: &mut GuestMemory,
+                  sys: &mut dyn FnMut(&mut GuestMemory, Sysno, [u64; 6]) -> i64,
+                  p| { sys(mem, Sysno::Newfstatat, [AT_CWD, p, buf, 0, 0, 0]) };
+        assert_eq!(st(&mut mem, &mut sys, f), 0);
+        assert_eq!(st(&mut mem, &mut sys, g), enoent);
+        // With AT_EMPTY_PATH: the descriptor, or the cwd for AT_FDCWD.
+        for (s, a) in [
+            (Sysno::Newfstatat, [fd, empty, buf, AT_EMPTY_PATH, 0, 0]),
+            (Sysno::Newfstatat, [cwd32, empty, buf, AT_EMPTY_PATH, 0, 0]),
+            (Sysno::Statx, [fd, empty, AT_EMPTY_PATH, 0x7ff, buf, 0]),
+            (Sysno::Faccessat2, [fd, empty, 1, AT_EMPTY_PATH, 0, 0]),
+            (Sysno::Faccessat2, [cwd32, empty, 0, AT_EMPTY_PATH, 0, 0]),
+            (Sysno::Fchownat, [fd, empty, NO_ID, NO_ID, AT_EMPTY_PATH, 0]),
+            (
+                Sysno::Fchownat,
+                [AT_CWD, empty, NO_ID, NO_ID, AT_EMPTY_PATH, 0],
+            ),
+            (Sysno::Fchmodat2, [fd, empty, 0o755, AT_EMPTY_PATH, 0, 0]),
+            (Sysno::Utimensat, [fd, empty, 0, AT_EMPTY_PATH, 0, 0]),
+            (Sysno::Utimensat, [fd, 0, 0, 0, 0, 0]),
+        ] {
+            assert_eq!(sys(&mut mem, s, a), 0, "{s:?} {a:x?}");
+        }
+        // A closed descriptor is EBADF, as is any for readlinkat("").
+        let ebadf = -i64::from(Errno::EBADF.0);
+        let r = sys(
+            &mut mem,
+            Sysno::Faccessat2,
+            [99, empty, 0, AT_EMPTY_PATH, 0, 0],
+        );
+        assert_eq!(r, ebadf);
+        assert_eq!(
+            sys(&mut mem, Sysno::Readlinkat, [99, empty, buf, 64, 0, 0]),
+            ebadf
+        );
+        // A NULL path is EFAULT where it isn't the descriptor.
+        let efault = -i64::from(Errno::EFAULT.0);
+        assert_eq!(
+            sys(&mut mem, Sysno::Openat, [AT_CWD, 0, 0, 0, 0, 0]),
+            efault
+        );
     }
 }

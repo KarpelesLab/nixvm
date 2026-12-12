@@ -75,6 +75,9 @@ impl Kernel {
             let Some(source) = read_path(mem, a[0]) else {
                 return err(Errno::EFAULT);
             };
+            if source.is_empty() {
+                return err(Errno::ENOENT); // `kern_path("")`
+            }
             let source =
                 match self.follow_or_eloop(vfs, cx, &self.resolve_path(cx, AT_FDCWD, &source)) {
                     Ok(p) => p,
@@ -238,6 +241,9 @@ impl Kernel {
         else {
             return err(Errno::EFAULT);
         };
+        if new_root.is_empty() || put_old.is_empty() {
+            return err(Errno::ENOENT); // `getname`
+        }
         let mut vfs = self.vfs_for(cx);
         let follow = |this: &Self, vfs: &mut MountTable, p: &str| {
             this.follow_or_eloop(vfs, cx, &this.resolve_path(cx, AT_FDCWD, p))
@@ -318,6 +324,9 @@ impl Kernel {
         let Some(rel) = read_path(mem, target) else {
             return err(Errno::EFAULT);
         };
+        if rel.is_empty() {
+            return err(Errno::ENOENT); // `getname`
+        }
         let abs = self.resolve_path(cx, AT_FDCWD, &rel);
         let mut vfs = self.vfs_for(cx);
         let unmounted = vfs.unmount(&abs, flags & MNT_DETACH != 0);
@@ -896,6 +905,30 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
+        // An empty name is `dirfd` itself (`LOOKUP_EMPTY`, always, here):
+        // a symlink opened `O_PATH | O_NOFOLLOW` reads; anything else (the
+        // cwd included) is `ENOENT`, not `EINVAL`.
+        if rel.is_empty() {
+            if dirfd as i32 == AT_FDCWD as i32 {
+                return err(Errno::ENOENT);
+            }
+            let path = match cx.cur.fds.get(dirfd as i32) {
+                Some(Fd::File { path, .. }) => path.clone(),
+                Some(_) => return err(Errno::ENOENT),
+                None => return err(Errno::EBADF),
+            };
+            return match vfs.readlink(&path) {
+                Ok(t) => {
+                    let bytes = t.as_bytes();
+                    let n = bytes.len().min(bufsz as usize);
+                    if mem.write(buf, &bytes[..n]).is_err() {
+                        return err(Errno::EFAULT);
+                    }
+                    n as i64
+                }
+                Err(_) => err(Errno::ENOENT),
+            };
+        }
         // "link/" names the directory the link leads to, which isn't a link
         // (EINVAL from the backend), and a non-directory there is ENOTDIR.
         let abs = match self.lookup_at(vfs, cx, dirfd, &rel, false) {
@@ -1248,7 +1281,9 @@ impl Kernel {
             return err(Errno::EFAULT);
         };
         if rel.is_empty() {
-            return if flags & AT_EMPTY_PATH != 0 {
+            return if flags & AT_EMPTY_PATH != 0 && dirfd as i32 == AT_FDCWD as i32 {
+                self.sys_fchmodat(vfs, cx, dirfd, pathptr, mode, mem) // the cwd
+            } else if flags & AT_EMPTY_PATH != 0 {
                 self.sys_fchmod(vfs, cx, dirfd as u64, mode)
             } else {
                 err(Errno::ENOENT)
@@ -1311,12 +1346,28 @@ impl Kernel {
         mem: &GuestMemory,
     ) -> i64 {
         const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+        const AT_EMPTY_PATH: u64 = 0x1000;
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+            return err(Errno::EINVAL);
+        }
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        let abs = match self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0) {
-            Ok(p) => p,
-            Err(e) => return e,
+        // `AT_EMPTY_PATH` with an empty name: `dirfd` itself (`fchown`), or
+        // the cwd for `AT_FDCWD`. Without the flag it never gets here.
+        let abs = if rel.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return err(Errno::ENOENT);
+            }
+            if dirfd != AT_FDCWD {
+                return self.sys_fchown(vfs, cx, dirfd as u64, uid, gid);
+            }
+            cx.cur.cwd.clone()
+        } else {
+            match self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0) {
+                Ok(p) => p,
+                Err(e) => return e,
+            }
         };
         match vfs.set_owner(&abs, decode_id(uid), decode_id(gid)) {
             Ok(()) => {
@@ -1471,11 +1522,20 @@ impl Kernel {
         {
             return e;
         }
-        let abs = if rel.is_empty() && flags & AT_EMPTY_PATH != 0 {
-            match cx.cur.fds.get(dirfd as i32) {
-                Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => path.clone(),
-                Some(_) => return 0,
-                None => return err(Errno::EBADF),
+        let abs = if rel.is_empty() {
+            // `""` names nothing (`ENOENT`, dash's `[ -x "" ]`) but with
+            // `AT_EMPTY_PATH`: then `dirfd`, or the cwd for `AT_FDCWD`.
+            if flags & AT_EMPTY_PATH == 0 {
+                return err(Errno::ENOENT);
+            }
+            if dirfd as i32 == AT_FDCWD as i32 {
+                cx.cur.cwd.clone()
+            } else {
+                match cx.cur.fds.get(dirfd as i32) {
+                    Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => path.clone(),
+                    Some(_) => return 0,
+                    None => return err(Errno::EBADF),
+                }
             }
         } else {
             let follow = flags & AT_SYMLINK_NOFOLLOW == 0;

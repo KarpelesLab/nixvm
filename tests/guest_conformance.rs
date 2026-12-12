@@ -69,6 +69,7 @@ const PROGRAMS: &[&str] = &[
     "mmap_place",
     "cpu_timers",
     "trailing_slash",
+    "empty_path",
     "dac",
     "smp_traps",
 ];
