@@ -26,6 +26,8 @@ const MIG_BAD_ID: i32 = -303;
 const KERN_INVALID_ARGUMENT: i32 = 4;
 const KERN_FAILURE: i32 = 5;
 const KERN_INVALID_ADDRESS: i32 = 1;
+/// `KERN_NOT_SUPPORTED`.
+const KERN_NOT_SUPPORTED: i32 = 46;
 /// `BOOTSTRAP_UNKNOWN_SERVICE`: what a lookup in a bootstrap with no
 /// launchd behind it finds.
 const BOOTSTRAP_UNKNOWN_SERVICE: i32 = 1102;
@@ -330,6 +332,12 @@ impl Kernel {
             // mach_vm_region(_recurse): nixvm doesn't walk regions for
             // tasks yet.
             4815 | 4816 => Reply::err(id, KERN_INVALID_ADDRESS),
+            // mach_vm_deferred_reclamation_buffer_allocate: libmalloc frees
+            // without one.
+            4822 => Reply::err(id, KERN_NOT_SUPPORTED),
+            // task_restartable_ranges_register: nixvm never moves a thread
+            // back to a range's start; nothing to keep.
+            8000 => Reply::ok(id),
             _ => Reply::err(id, MIG_BAD_ID),
         }
     }

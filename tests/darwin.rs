@@ -344,14 +344,25 @@ fn darwin_programs_run_on_rsemu() {
     assert_eq!(code, 0, "{out}{err}");
 }
 
-/// A real macOS userland, when one is at hand (`NIXVM_DARWIN_ROOT`): its
-/// `/bin/echo`, through the real dyld and shared cache.
+/// A real macOS userland, when one is at hand (`NIXVM_DARWIN_ROOT`; `/` on
+/// a Mac, run codesigned under `scripts/hvf-itest.sh` so it's HVF): its
+/// `/bin/echo`, `ls /`, `uname -a` and `sh -c`, through the real dyld and
+/// shared cache.
 #[test]
 fn a_macos_root_runs_echo() {
     let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
         eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
         return;
     };
-    let (code, out, err) = boot(Path::new(&root), &["/bin/echo", "hello"]);
+    let root = Path::new(&root);
+    let (code, out, err) = boot(root, &["/bin/echo", "hello"]);
     assert_eq!((code, out.as_str()), (0, "hello\n"), "stderr: {err}");
+    let (code, out, err) = boot(root, &["/bin/ls", "/"]);
+    assert_eq!(code, 0, "ls: {err}");
+    assert!(out.lines().any(|l| l == "usr"), "ls /: {out}");
+    let (code, out, err) = boot(root, &["/usr/bin/uname", "-a"]);
+    assert_eq!(code, 0, "uname: {err}");
+    assert!(out.starts_with("Darwin "), "uname -a: {out}");
+    let (code, out, err) = boot(root, &["/bin/sh", "-c", "echo $((1+2))"]);
+    assert_eq!((code, out.as_str()), (0, "3\n"), "sh: {err}");
 }

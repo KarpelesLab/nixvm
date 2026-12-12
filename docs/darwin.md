@@ -14,18 +14,38 @@ ABI facts come from public documentation and Apple's open-source XNU, dyld
 and libSystem trees (apple-oss-distributions); nixvm's implementation is its
 own. Nothing from a macOS image is committed to this repository.
 
-## Where it stands (round 1, December 2026)
+## Where it stands (round 2, December 2026)
+
+**On a Mac, a real macOS userland runs**: with the host's own macOS 26
+(Darwin 27) install as a read-only root, on Hypervisor.framework, through
+the real `dyld`, the real arm64e shared cache (slid by nixvm, its
+authenticated pointers signed on the CPU) and libSystem's initialization:
+
+```text
+nixvm run --root / -- /bin/echo hello          # hello, exit 0
+nixvm run --root / -- /bin/ls /                # the listing, exit 0 (ls -la too)
+nixvm run --root / -- /usr/bin/uname -a        # Darwin nixvm 22.6.0 … arm64, exit 0
+nixvm run --root / -- /bin/sh -c 'echo $((1+2))'   # 3, exit 0 (sh execs bash)
+```
+
+(A build with `--features darwin,rsemu`, codesigned with
+`tests/hvf.entitlements`; `NIXVM_DARWIN_ROOT=/ scripts/hvf-itest.sh
+--features darwin,rsemu darwin` runs these four as a test.)
 
 | | |
 | --- | --- |
 | Mach-O | thin and fat (`FAT_MAGIC`, `FAT_MAGIC_64`) files; arm64, arm64e and x86-64 slices told apart; `LC_SEGMENT_64`, `LC_MAIN`, `LC_UNIXTHREAD`, `LC_LOAD_DYLINKER` (`src/darwin/macho.rs`) |
 | Loader | program at its own addresses (no ASLR), `dyld` slid just above it, 16 KiB-page commpage at `0xFFFFFC000`, dyld's startup stack (`src/darwin/load.rs`) |
-| Entry | arm64 `svc #0x80`, `x16` the call, `PSTATE.C` errors, two-register returns; on rsemu's AArch64 core (`src/kernel/darwin/`) |
+| Entry | arm64 `svc #0x80`, `x16` the call, `PSTATE.C` errors, two-register returns; on HVF (a Mac) or rsemu's AArch64 core (`src/kernel/darwin/`) |
+| CPU | HVF: `TPIDRRO_EL0`, pointer authentication with per-process keys (`EnIA`/`EnIB`/`EnDA`/`EnDB`, `TBI0`/`TBID0` as XNU), arm64e slices preferred; rsemu: arm64 only |
+| Shared region | `shared_region_check_np`, `shared_region_map_and_slide_2_np`: one region per VM, slide info v2/v3/v5 applied page by page as pages are first touched, authenticated pointers signed by the CPU (`src/darwin/cache.rs`, `src/kernel/darwin/region.rs`) |
+| Mach IPC | per-task port name spaces (receive, send, send-once, dead names), `mach_msg`/`mach_msg2` with inline data, port, OOL and OOL-port descriptors, reply ports, audit trailers; a kernel MIG server for the host, task, thread, clock, semaphore and bootstrap ports (`ipc.rs`, `msg.rs`, `mig.rs`) |
+| Processes | `execve` of Mach-O programs (and from Darwin to ELF); PIDs shown one up (PID 1 is launchd's) |
 | BSD calls | ~120 numbers: files (`open`/`openat`/`read`/`write`/`pread`/`stat64`/`fstat64`/`lstat64`/`fstatat64`/`getdirentries64`/`readlink`/…), descriptors (`dup`/`dup2`/`pipe`/`fcntl` incl. `F_GETPATH`/`ioctl` tty basics), memory (`mmap` 16 KiB-aligned, `munmap`, `mprotect`, `msync`), identity, `kill`, `wait4`, `sigprocmask`, `sigaction` (`SIG_DFL`/`SIG_IGN`), `getrlimit`, `gettimeofday`, `getentropy`, `ulock_wait`/`ulock_wake`, `sysctl`/`sysctlbyname`, `csops`, `issetugid`, `thread_selfid` |
 | Mach traps | `task_self`, `thread_self`, `host_self`, `mach_reply_port`, `thread_get_special_reply_port`, port allocate/construct/deallocate (names only), `mach_vm_allocate`/`_map`/`_deallocate`/`_protect`, `mach_absolute_time`, `mach_timebase_info`, `mach_wait_until`, `swtch_pri`/`thread_switch`, `pid_for_task`; `mach_msg` fails (`MACH_SEND_INVALID_DEST`) |
 | Platform calls | `thread_set_tsd_base` (`TPIDRRO_EL0`), cache maintenance |
 | Tested by | `tests/darwin.rs`: a static `LC_UNIXTHREAD` program and an `LC_MAIN` program run through a stand-in dyld (`tests/darwin/dyld.S`), built at test time with `clang -target arm64-apple-macos13` + `ld64.lld`, checking ~35 calls' results; `NIXVM_DARWIN_ROOT=<extracted root>` runs a real `/bin/echo` |
-| Not yet | a real macOS userland (below: the image, PAuth, the shared cache), threads, signals with handlers, `fork`/`exec`/`posix_spawn`, Mach IPC, kqueue, x86-64 Darwin, HVF |
+| Not yet | threads (`bsdthread_create`, workqueues), signals with handlers, `fork`/`posix_spawn`, messages between tasks, blocking receives, port sets, kqueue, `proc_info`, `getattrlist`, sockets, x86-64 Darwin, PAuth on rsemu |
 
 Run one:
 
@@ -99,11 +119,12 @@ system-call surface:
   first use) and the result is converted into the caller's buffer.
 - **Darwin-only calls** — Mach traps, `sysctl`, the platform calls,
   `csops`, `getentropy`'s limits — are answered in `src/kernel/darwin/`.
-- **Exec between personalities** is refused for now: `execve` of a Mach-O
-  file from a Linux task fails with `ENOEXEC` (the ELF checks reject it),
-  and a Darwin task's `execve` isn't translated yet. Later: exec switches
-  `ProcInfo::darwin` with the image, so a Darwin shell can run Linux tools
-  and back.
+- **Exec switches personality with the image**: `execve` of a Mach-O file
+  (from either kind of task) is checked and loaded the Darwin way on the
+  kernel's exec path and gives the task a new `ProcInfo::darwin` (a new
+  port name space, and an arm64e program a new process's keys); a Darwin
+  task's `execve` of an ELF file drops it. So a Darwin shell can run Linux
+  tools and back (`kernel/darwin/exec.rs`).
 - **Snapshots** of a Darwin task are not supported yet (the snapshot format
   doesn't record the personality).
 
@@ -111,9 +132,9 @@ system-call surface:
 
 | Program | Backend | Status |
 | --- | --- | --- |
+| arm64, arm64e | HVF (macOS arm64 host) | runs: preferred whenever the binary is codesigned for the hypervisor (`darwin::backend`); `NIXVM_INTERP` picks rsemu instead |
 | arm64 | rsemu's AArch64 core (any host) | runs; `TPIDRRO_EL0` set by the kernel (`Vcpu::set_tls_ro`) |
 | arm64 | nixvm's aarch64 interpreter | not used: it reads `TPIDRRO_EL0` as 0, and new CPU work belongs in rsemu |
-| arm64 | HVF (macOS arm64 host) | next: `hv_vcpu_set_sys_reg(TPIDRRO_EL0)`; real PAuth on Apple silicon |
 | arm64e | rsemu | needs FEAT_PAuth from rsemu (below) |
 | x86-64 | KVM (Linux x86-64 host), rsemu x86 / nixvm x86 interpreter | later: `syscall` with the class in `rax` (`0x2000000` BSD, `0x1000000` Mach, `0x3000000` machdep, `CF` errors), `gs`-based TSD (`thread_fast_set_cthread_self`), the x86-64 commpage at `0x7FFFFFE00000` |
 
@@ -123,40 +144,46 @@ Linux x86-64 host** (the `ventura-i386` image of darwin-jail is that
 userland); it needs the x86-64 entry, commpage and TSD, but no new CPU
 features.
 
-### Pointer authentication (arm64e)
+### HVF
 
-Apple's own arm64 binaries and the arm64 shared cache are **arm64e**: they
-sign return addresses and function pointers (`pacibsp`/`retab`,
-`blraa`/`braa`, `ldraa`, `autda`, `pacda`…). The `HINT`-space forms
-(`paciasp`, `autiasp`, `pacibsp`, `autibsp`, `xpaclri`) are NOPs on a CPU
-without FEAT_PAuth, but `retab`, `braa`/`brab`/`blraa`/`blrab`/`braaz`,
-`eretaa`, `ldraa`/`ldrab`, `pacia`/`pacda`/`autia`/`autda` (register forms),
-`pacga` and `xpaci`/`xpacd` are UNDEFINED there. arm64e code can't run on a
-CPU without PAuth, and nixvm doesn't add instructions to CPUs: **the ask is
-for rsemu** (below). On HVF, Apple silicon has it; macOS runs guests with
-the arm64e ABI enabled per process (`arm64e_abi=os` in `apple[]`, and the
-keys the kernel programs).
+A Darwin task runs on the same `HvfVcpu` a Linux one does (its EL0 code on
+the host's cores, every exception out through the vector page), with:
 
-The loader prefers an `arm64` slice and takes `arm64e` only where the CPU
-authenticates pointers (`load::accepted`); an arm64e-only file on rsemu is
-refused with a message naming PAuth.
+- `TPIDRRO_EL0` in the vcpu's registers (`thread_set_tsd_base`);
+- **pointer authentication**: `Vcpu::set_pauth(keys)` sets
+  `SCTLR_EL1.EnIA/EnIB/EnDA/EnDB`, `TCR_EL1.TBI0/TBID0` (XNU's user
+  settings) and the five keys through `hv_vcpu_set_sys_reg`. The keys are
+  XNU's policy (`ml_task_set_rop_pid`/`jop_pid`): the A keys and the data
+  B key belong to the shared region — the same in every process, so the
+  pointers signed in the shared cache authenticate everywhere — and the
+  instruction B key (return addresses) is the process's own, fresh at each
+  exec, kept across `fork` and by threads (`darwin::process_keys`). An arm64
+  (non-e) program runs with authentication off, as XNU runs it.
+- **16 KiB pages where the ABI shows them**: the commpage's page shifts,
+  `hw.pagesize`, `host_page_size`, `vm_page_size`, and 16 KiB-aligned
+  `mmap`/`mach_vm_*` placement. The stage-1 tables stay 4 KiB-granule
+  (nixvm's own, as for Linux guests): segments, the cache's mappings and
+  every Darwin mapping are 16 KiB-aligned anyway, and finer `mprotect`
+  is only more permissive.
+- the commpage at `0xFFFFFC000` and its read-only twin at `0xFFFFF4000`
+  (page shifts, CPU counts, one CPU cluster — libmalloc sizes per-cluster
+  arrays by it).
 
-**rsemu ask (FEAT_PAuth, and FEAT_PAuth2/FPAC as Apple implements them):**
-the A64 core to implement, behind a feature bit reported in
-`ID_AA64ISAR1_EL1` (`APA`/`API`/`GPA`/`GPI`):
-- the key registers `APIAKey{Lo,Hi}_EL1`, `APIBKey*`, `APDAKey*`,
-  `APDBKey*`, `APGAKey*`, writable from EL1 (and settable by the embedder:
-  nixvm sets them as XNU would, per process), and `SCTLR_EL1.EnIA/EnIB/EnDA/EnDB`;
-- `PAC*`/`AUT*`/`XPAC*` (HINT and register forms), `PACGA`, the combined
-  branches (`BRAA`, `BRAAZ`, `BRAB`, `BRABZ`, `BLRAA*`, `BLRAB*`, `RETAA`,
-  `RETAB`, `ERETAA`, `ERETAB`), `LDRAA`/`LDRAB` (with writeback);
-- a PAC computation — QARMA5 or the `IMPLEMENTATION DEFINED` algorithm
-  option (`APA`=0, `API`≠0) — with the authentication failure behaviour of
-  FEAT_FPAC (a fault on failed `AUT*`, `ESR` EC `0x1C`), which is what
-  Apple's cores do; and TBI-aware placement of the PAC in bits
-  `[54:48]`/`[63:56]` for a 48-bit VA.
-The exact algorithm doesn't matter to nixvm (only signing and
-authenticating agree), so the cheapest correct one is fine.
+Signing pointers for a task — the shared cache's, at slide time — needs
+the PAC algorithm, which on Apple silicon is Apple's own: nixvm never
+computes it in software. `vcpu::pac_sign` runs `PACIA`/`PACIB`/`PACDA`/
+`PACDB` over a batch on a small guest of its own (one code page, one
+buffer, its own `hv_vcpu` on a thread of its own) with the keys asked
+for; the HVF test `pointer_authentication_signs_with_the_keys_given`
+checks that what it computes is what a task's own `PACIA` computes.
+
+**rsemu and PAuth** (rsemu-cpu-arm 0.3, not on crates.io yet): its A64 core
+gets FEAT_PAuth/PAuth2/FPAC (QARMA5) with `set_pauth_keys`/
+`set_pauth_enables`. The seams are ready: `RsemuVcpu::set_pauth` sets the
+keys and enables (`Config::max()`), `Backend::pauth` says yes, and
+`pac_sign` gets an rsemu arm (a scratch core with the keys) — rsemu's
+algorithm is then the one both sides use. Until its MMU honours TBI, data
+accesses through tagged pointers would fault there.
 
 ### The Mach-O loader
 
@@ -195,46 +222,105 @@ than XNU, which nothing correct depends on.
 
 ### dyld and the shared cache
 
-dyld 4 (Ventura) maps the shared cache before anything else:
-`shared_region_check_np` (294) asks whether the process's shared region
-already holds one; if not, dyld opens the cache files itself and maps them
-with `shared_region_map_and_slide_2_np` (536): an array of
-`shared_file_np { fd, mappings_count, slide }` and
-`shared_file_mapping_slide_np { address, size, file_offset, slide_info_addr,
-slide_info_size, max_prot, init_prot }`. The kernel maps each mapping
-(copy-on-write from the file) and applies the **slide info** to the data
-pages — v2 (arm64: delta-chained pointers whose high bits must be stripped
-*even at slide 0*), v3 (arm64e: authenticated pointers, signed by the
-kernel with the process's keys), v5 (newer arm64e). So the plan is:
+dyld 4 maps the shared cache before anything else: `shared_region_check_np`
+(294) asks whether the process's shared region already holds one; if not,
+dyld opens the cache files itself (macOS 26: 82 files under the OS
+cryptex, `dyld_shared_cache_arm64e` and `.01`…`.81`) and maps them with
+`shared_region_map_and_slide_2_np` (536): `shared_file_np { fd,
+mappings_count, slide }` and `shared_file_mapping_slide_np { address, size,
+file_offset, slide_size, slide_start, max_prot, init_prot }`, the slide
+info's address being where the same file's read-only mapping puts it. The
+last "file" (fd -1) is dyld's dynamic config data, from its own memory.
 
-- a per-VM shared-region object per architecture (like XNU's, shared by
-  every process of that arch), mapped into each Darwin task's address space
-  at `0x180000000`;
-- `shared_region_map_and_slide_2_np` mapping from the cache files through
-  nixvm's page cache, with the slide applied page by page on first touch
-  (or eagerly, as a first cut); v2 first (arm64 caches, and x86-64's), v3
-  with PAuth;
-- `shared_region_check_np` answering the region's base once mapped, so
-  later processes (and `posix_spawn`) reuse it.
+What nixvm does (`src/kernel/darwin/region.rs`):
 
-Until then both answer `ENOSYS`, and a real dyld stops there.
+- **One region per VM** (`Kernel::darwin_region`), made by the first
+  process that maps it; every later Darwin process gets the same mappings
+  at its first `shared_region_check_np`, as XNU maps the region at exec.
+  The cache sits at its link address, slid by 0 (nixvm gives no ASLR).
+- Read-only and executable mappings map the file's own page cache.
+- Each **slid** mapping is an object of its own whose pages come from a
+  `PageSource` that reads the file and applies the slide info to each
+  16 KiB page as it is first touched — by the task or by the kernel
+  reading through the mapping — never all at once: a macOS 26 cache slides
+  570 MB, of which `/bin/echo` touches a few hundred pages. The object is
+  the VM's; each process's writes are copy-on-write over it.
+- Slide info **v2** (arm64, x86-64 caches), **v3** (arm64e, macOS 11–13) and
+  **v5** (arm64e, macOS 14+) are applied as XNU's
+  `vm_shared_region_slide_page_v2/3/5` do (`src/darwin/cache.rs`). An
+  authenticated pointer's target, diversity and address blend are worked
+  out there; the signing is the CPU's (`pac_sign`, the shared region's keys
+  — those of every arm64e process). For tasks without authentication the
+  targets go in unsigned, as XNU does for arm64 processes.
+
+**Why the kernel slides and not dyld.** dyld can map a cache privately and
+rebase it itself (`DYLD_SHARED_REGION=private`), which would sign with the
+process's own keys in-process; but only when the process's environment
+says so (a visible `DYLD_*` variable, allowed by AMFI flags), and it
+rebases all 570 MB eagerly in every process. Sliding in the kernel, lazily,
+once per VM, with the signing done by the CPU, is what XNU does and costs
+a process only the pages it touches.
+
+The host root's cache files are read as pages are touched: a read-only
+`--root`'s passthrough marks `dyld_shared_cache_*` files unchanging
+(`darwin::cache::is_cache_file`), and the root overlay hands its lower
+layer's page source through.
+
+`map_with_linking_np` (dyld's kernel-side fixups for the main program)
+answers `ENOSYS`; dyld then fixes the program up itself.
+
+### Mach IPC
+
+`src/kernel/darwin/ipc.rs`, `msg.rs`, `mig.rs`:
+
+- A **port** is a queue, or a kernel object (`Kobj`: a task, a thread, the
+  host, a semaphore, a clock, the bootstrap port, an inert voucher). A
+  task's **name space** (`Space`, shared by its threads) maps names to
+  rights: receive, counted send references (one name per port), send-once
+  (a name each), dead names, port sets (names only, for now).
+- `mach_msg` (31), `mach_msg_overwrite` (32) and `mach_msg2` (47, scalar
+  and vector forms) send and receive: the header's rights are taken out of
+  the sender (`MOVE`/`COPY`/`MAKE_SEND(_ONCE)`), complex bodies carry port,
+  guarded-port, OOL and OOL-port descriptors (OOL memory copied into a
+  fresh mapping of the receiver), the received header names the reply
+  right, and the trailer is the one asked for (up to the audit token).
+- A message to a kernel port is a **MIG request**, served at once; its
+  reply goes to the request's reply right and is received in the same
+  call. Served now: `host_info` (basic, sched, priority, preferred arch…),
+  `host_kernel_version`, `_host_page_size`, `host_get_clock_service`,
+  `host_statistics(64)`, `task_info` (dyld info, audit and security
+  tokens, flags, basic info), `task_get/set_special_port`,
+  `semaphore_create/destroy`, `mach_ports_lookup`, `task_threads`,
+  `mach_vm_allocate`/`mach_vm_map` (anonymous), `thread_info`, policy
+  calls, the `mach_port_*` routines libSystem sends as messages,
+  `clock_get_time`. The bootstrap port answers every request with
+  `BOOTSTRAP_UNKNOWN_SERVICE`: there is no launchd, and lookups fail
+  gracefully.
+- Traps: the port traps act on the space, `task_self`/`thread_self`/
+  `host_self` hand out a send reference each, semaphores count
+  (`semaphore_wait` on zero can't block yet: there is no one to signal it).
+
+Not yet: messages between tasks (with `fork`/`posix_spawn`), a receive
+that waits (it times out), port sets, notifications (no-more-senders,
+dead-name), vouchers.
+
+### Process IDs
+
+dyld and libSystem take a process whose `getpid()` is 1 for launchd (dyld
+then points standard I/O at `/dev/null` and logs to `/dev/console`). A
+Darwin task sees every process ID one up (`abi::PID_SHIFT`): the sandbox's
+first process is 2, its parent a launchd at 1 that `kill` and `wait4`
+don't reach.
 
 ### System calls: the plan by area
 
 Done in round 1 is listed above. What libSystem and simple tools need next,
 by area — each a separable piece of work under `src/kernel/darwin/`:
 
-1. **Shared region** (`shared_region_check_np`, `shared_region_map_and_slide_2_np`,
-   slide info v2/v3/v5) — the gate to any real binary.
-2. **Mach IPC**: a per-task port name space in shared kernel state
-   (rights, send-once, dead names, port sets), `mach_msg`/`mach_msg2` with
-   inline and out-of-line data and port descriptors, and an in-kernel MIG
-   server for the routines libSystem calls at startup: `task_info`,
-   `task_get_special_port` (the bootstrap port: `MACH_PORT_NULL` or a dead
-   port, so launchd lookups fail gracefully), `host_info`/`host_page_size`,
-   `host_get_clock_service`, `thread_info`, `mach_port_*` via messages,
-   `task_set_special_port`, `vm_region`; semaphores (`semaphore_*`), voucher
-   stubs, `mk_timer`.
+1. *(done, round 2)* **Shared region**.
+2. *(started, round 2)* **Mach IPC**: what's left is messages between
+   tasks, blocking receives, port sets, notifications, `mach_vm_region`,
+   `mk_timer`, vouchers.
 3. **Threads and dispatch**: `bsdthread_register` (the pthread feature
    reply), `bsdthread_create`/`terminate` onto `clone` (thread port, TSD,
    stack from `pthread_t`), `thread_selfid`, `__pthread_kill`, psynch
@@ -268,7 +354,8 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
 10. **x86-64 Darwin** on KVM (and rsemu x86): the `syscall` entry with
     class bits and `CF`, `thread_fast_set_cthread_self` (machdep 3) setting
     `gs`, the x86-64 commpage, x86 `LC_UNIXTHREAD` (`x86_THREAD_STATE64`).
-11. **HVF** on macOS arm64 hosts: `TPIDRRO_EL0`, PAuth keys, arm64e.
+11. *(done, round 2)* **HVF** on macOS arm64 hosts: `TPIDRRO_EL0`, PAuth
+    keys, arm64e.
 12. **Filesystem layout**: the image root as `/`, `/private/{tmp,var,etc}`
     with `/tmp`, `/var`, `/etc` the symlinks into it (the image has them),
     `/System/Volumes/…` and `/System/Cryptexes/OS` paths dyld looks at, a
@@ -295,10 +382,10 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
 ### Milestones
 
 1. *(done)* Mach-O + loader + arm64 entry on rsemu; synthetic programs.
-2. Shared region (v2 slide info) + the Mach IPC startup subset: a real
-   `dyld` reaches `main` of an arm64 (non-e) program — needs a root with an
-   arm64 cache, or PAuth.
+2. *(done, round 2, on HVF)* Shared region + the Mach IPC startup subset:
+   the real `dyld` runs `/bin/echo`, `ls /`, `uname -a` and `sh -c` from a
+   Mac's own macOS root.
 3. x86-64 Darwin on KVM: `/bin/echo hello`, `/bin/ls /`, `/usr/bin/uname -a`
    from the Intel image, through the real dyld.
-4. PAuth in rsemu (or HVF): the same on arm64e.
+4. PAuth in rsemu: the same off a Mac.
 5. Threads, signals, kqueue, `posix_spawn`: `sh -c`, `find`, `python3`.
