@@ -979,6 +979,9 @@ impl Kernel {
         if self.console_devs.get().is_some() {
             return Some("the KMS display and input devices (/dev/dri/card0, /dev/input)".into());
         }
+        if self.sound.get().is_some() {
+            return Some("the sound card (/dev/snd)".into());
+        }
         if self.has_services.load(std::sync::atomic::Ordering::Relaxed) {
             return Some("a display or other built-in service".into());
         }

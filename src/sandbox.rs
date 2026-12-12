@@ -213,6 +213,9 @@ pub struct Config {
     /// The KMS display and input devices the guest gets, if any (see
     /// [`SandboxBuilder::kms`]).
     pub kms: Option<crate::kernel::ConsoleDevices>,
+    /// The sound card the guest gets, if any (see
+    /// [`SandboxBuilder::sound`]).
+    pub sound: Option<crate::kernel::sound::Sound>,
     /// The virtual GPU the guest gets (see [`SandboxBuilder::gpu`]); `None`
     /// leaves it to `NIXVM_GPU`.
     #[cfg(feature = "gpu")]
@@ -289,6 +292,7 @@ impl Default for SandboxBuilder {
                 display: None,
                 x11: false,
                 kms: None,
+                sound: None,
                 #[cfg(feature = "gpu")]
                 gpu: None,
                 snapshot_on_exit: None,
@@ -734,6 +738,18 @@ impl SandboxBuilder {
         self
     }
 
+    /// Give the guest a sound card — ALSA's `/dev/snd/controlC0` and a PCM
+    /// device to play to (`pcmC0D0p`) and record from (`pcmC0D0c`), found
+    /// through `/proc/asound`, sysfs and udev as a real card is (see
+    /// [`crate::kernel::sound`]). What plays and what to record go through
+    /// [`Sandbox::sound`], and the [`Sandbox::console`] a frontend serves
+    /// carries them. Not implied by a display: ask for it.
+    #[must_use]
+    pub fn sound(mut self) -> Self {
+        self.config.sound = Some(crate::kernel::sound::Sound::new());
+        self
+    }
+
     /// Give the guest the virtual GPU `dev` (`/dev/dri/renderD128`) instead
     /// of whatever `NIXVM_GPU` asks for.
     #[cfg(feature = "gpu")]
@@ -855,15 +871,32 @@ impl Sandbox {
     /// That is the built-in display ([`SandboxBuilder::display`]), or the
     /// KMS display and input devices a guest's own X server or Wayland
     /// compositor drives ([`SandboxBuilder::kms`]).
+    ///
+    /// With a sound card ([`SandboxBuilder::sound`]) the console carries
+    /// its sound both ways.
     #[must_use]
     pub fn console(&self) -> Option<crate::console::Console> {
-        if let Some(devs) = &self.config.kms {
-            return Some(devs.console());
+        let mut console = if let Some(devs) = &self.config.kms {
+            devs.console()
+        } else {
+            self.config
+                .display
+                .as_ref()
+                .map(crate::display::Display::console)?
+        };
+        if let Some(sound) = &self.config.sound {
+            console.audio_out = Some(sound.audio_out());
+            console.audio_in = Some(sound.audio_in());
         }
-        self.config
-            .display
-            .as_ref()
-            .map(crate::display::Display::console)
+        Some(console)
+    }
+
+    /// The guest's sound card, if it has one ([`SandboxBuilder::sound`]):
+    /// what it plays ([`crate::console::AudioOut`]) and what it records
+    /// ([`crate::console::AudioIn`]).
+    #[must_use]
+    pub fn sound(&self) -> Option<crate::kernel::sound::Sound> {
+        self.config.sound.clone()
     }
 
     /// The guest's KMS display and input devices, if it has them
@@ -1122,6 +1155,11 @@ impl Sandbox {
             kernel
                 .attach_console_devices(devs)
                 .map_err(|e| Error::Config(format!("the KMS display: errno {}", -e)))?;
+        }
+        if let Some(sound) = &self.config.sound {
+            kernel
+                .attach_sound(sound)
+                .map_err(|e| Error::Config(format!("the sound card: errno {}", -e)))?;
         }
         self.install_nvidia(&kernel, arch, backend.name())?;
         mem.calibrate_vdso(vcpu.as_ref());

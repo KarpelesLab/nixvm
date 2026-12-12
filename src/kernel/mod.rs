@@ -70,6 +70,7 @@ mod pty;
 mod seccomp;
 mod signal;
 mod sockopt;
+pub mod sound;
 mod splice;
 mod stat;
 pub(crate) mod stats;
@@ -2159,6 +2160,8 @@ pub struct Kernel {
     /// The KMS display and input devices, once attached
     /// ([`Kernel::attach_console_devices`]).
     console_devs: std::sync::OnceLock<devices::ConsoleDevices>,
+    /// The sound card, once attached ([`Kernel::attach_sound`]).
+    sound: std::sync::OnceLock<sound::Sound>,
     /// The host's NVIDIA driver, once given ([`Kernel::attach_nvidia`]).
     #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
     nvidia: std::sync::OnceLock<nvidia::NvState>,
@@ -2915,6 +2918,7 @@ impl Kernel {
             gpu: std::sync::OnceLock::new(),
             devnodes: Mutex::new(crate::fs::devnodes::DevNodes::default()),
             console_devs: std::sync::OnceLock::new(),
+            sound: std::sync::OnceLock::new(),
             #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
             nvidia: std::sync::OnceLock::new(),
             has_services: std::sync::atomic::AtomicBool::new(false),
@@ -11639,6 +11643,9 @@ impl Kernel {
             return fd;
         }
         if let Some(fd) = self.open_console_device(cx, &abs, flags) {
+            return fd;
+        }
+        if let Some(fd) = self.open_sound_device(cx, &abs, flags) {
             return fd;
         }
         #[cfg(all(nixvm_linux, target_arch = "x86_64"))]

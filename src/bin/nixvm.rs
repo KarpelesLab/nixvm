@@ -394,6 +394,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 builder = builder.kms(w, h);
                 i += 2;
             }
+            Some("--sound") => {
+                builder = builder.sound();
+                i += 1;
+            }
             Some("--kms-png") => {
                 let Some(path) = args.get(i + 1) else {
                     eprintln!("nixvm: --kms-png needs a path");
@@ -1827,7 +1831,7 @@ fn print_usage() {
          nixvm run [--mem <size>] [--cpus <n>] [--workdir <dir>] [--root <dir>]\n              \
                    [--arch <arch>] [--env KEY=VAL]... [--display WxH [--display-png PATH] [--x11]]\n              \
                    [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F]]\n              \
-                   [--kms WxH [--kms-png PATH]] -- <cmd> [args...]\n    \
+                   [--kms WxH [--kms-png PATH]] [--sound] -- <cmd> [args...]\n    \
          nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>]\n              \
                    [--env KEY=VAL]... [--nvidia] [-- <args>...]\n    \
          nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>]\n              \
@@ -1875,6 +1879,8 @@ fn print_usage() {
          pointer (/dev/input/event0, event1) for its own X server or Wayland\n\
          compositor (LIBSEAT_BACKEND=noop weston --renderer=pixman, Xorg);\n\
          --kms-png PATH saves its frame there.\n\
+         --sound gives it a sound card (ALSA: /dev/snd/controlC0, pcmC0D0p,\n\
+         pcmC0D0c) whose playback and capture --vnc carries (QEMU audio).\n\
          The guest architecture follows the command's ELF binary (an x86_64\n\
          root runs as x86_64 on any host); --arch aarch64|x86_64 pins it.\n\
          --arch armv7 (armhf, arm) or armv6 runs 32-bit ARM: an --image's\n\

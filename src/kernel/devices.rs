@@ -47,6 +47,8 @@ pub enum DevFile {
     /// and keyboard-mode ioctls are answered as a console in graphics mode
     /// would, reads find nothing and writes go nowhere.
     Vt(u32),
+    /// `/dev/snd/*` (see [`super::sound`]).
+    Sound(super::sound::SndFile),
 }
 
 /// The display and input devices a frontend drives: a KMS display with a
@@ -415,15 +417,23 @@ impl DevFile {
             Self::Evdev(f) => f.read(cx, buf, count, mem),
             Self::DmaBuf(_) => err(Errno::EINVAL),
             Self::Vt(_) => err(Errno::EAGAIN),
+            Self::Sound(f) => f.read(cx, buf, count, mem),
         }
     }
 
     /// `write`.
-    pub(super) fn write(&self, cx: &ServiceCtx, buf: u64, count: u64, mem: &GuestMemory) -> i64 {
+    pub(super) fn write(
+        &self,
+        cx: &mut ServiceCtx,
+        buf: u64,
+        count: u64,
+        mem: &GuestMemory,
+    ) -> i64 {
         match self {
             Self::Evdev(f) => f.write(cx, buf, count, mem),
             Self::Kms(_) | Self::DmaBuf(_) => err(Errno::EINVAL),
             Self::Vt(_) => count as i64,
+            Self::Sound(f) => f.write(cx, buf, count, mem),
         }
     }
 
@@ -443,6 +453,7 @@ impl DevFile {
             Self::DmaBuf(_) if (req >> 8) & 0xff == u32::from(b'b') && req & 0xff <= 1 => 0,
             Self::DmaBuf(_) => err(Errno::ENOTTY),
             Self::Vt(n) => vt_ioctl(*n, req, arg, mem),
+            Self::Sound(f) => f.ioctl(cx, req, arg, mem),
         }
     }
 
@@ -457,6 +468,7 @@ impl DevFile {
             Self::Vt(_) => {
                 ty == u32::from(b'V') || ty == u32::from(b'K') || (0x5401..=0x540f).contains(&req)
             }
+            Self::Sound(f) => f.owns_ioctl(req),
         }
     }
 
@@ -467,6 +479,7 @@ impl DevFile {
             Self::Evdev(f) => f.poll(),
             Self::DmaBuf(_) => 0x1 | 0x4,
             Self::Vt(_) => 0x4,
+            Self::Sound(f) => f.poll(),
         }
     }
 
@@ -474,6 +487,7 @@ impl DevFile {
         match self {
             Self::Kms(f) => f.set_nonblock(nb),
             Self::Evdev(f) => f.set_nonblock(nb),
+            Self::Sound(f) => f.set_nonblock(nb),
             Self::DmaBuf(_) | Self::Vt(_) => {}
         }
     }
@@ -482,6 +496,7 @@ impl DevFile {
         match self {
             Self::Kms(f) => f.nonblock(),
             Self::Evdev(f) => f.nonblock(),
+            Self::Sound(f) => f.nonblock(),
             Self::DmaBuf(_) | Self::Vt(_) => false,
         }
     }
@@ -492,6 +507,7 @@ impl DevFile {
         match self {
             Self::Kms(f) => f.mapping(offset, len),
             Self::DmaBuf(b) => b.mapping(offset, len),
+            Self::Sound(f) => f.mapping(offset, len),
             Self::Evdev(_) | Self::Vt(_) => None,
         }
     }
@@ -513,11 +529,15 @@ impl DevFile {
             Self::Evdev(f) => format!("/dev/input/event{}", f.index()),
             Self::DmaBuf(_) => "/dmabuf:".into(),
             Self::Vt(n) => format!("/dev/tty{n}"),
+            Self::Sound(f) => f.path(),
         }
     }
 
     /// `fstat`.
     pub(super) fn attrs(&self) -> Attrs {
+        if let Self::Sound(f) = self {
+            return f.attrs();
+        }
         let (kind, mode, rdev, size, inode) = match self {
             Self::Kms(_) => (
                 NodeKind::CharDevice,
@@ -541,6 +561,7 @@ impl DevFile {
                 0,
                 0x4456_f200 + u64::from(*n),
             ),
+            Self::Sound(_) => unreachable!("answered above"),
         };
         Attrs {
             kind,
