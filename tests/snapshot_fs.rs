@@ -9,7 +9,11 @@
 //! `NIXVM_OCI_TESTS=1` (as `tests/oci_images.rs`); the AzusaOS ones need the
 //! package database (cached, or the network) and skip themselves, saying
 //! so, without it (`NIXVM_AZUSA_TESTS=0` skips them outright).
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    any(all(feature = "oci", feature = "fetch"), feature = "apkg")
+))]
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

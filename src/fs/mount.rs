@@ -145,7 +145,7 @@ pub struct MountTable {
 /// ([`MountTable::snapshot_tables`]).
 pub(crate) struct MountTables {
     /// Each filesystem once: the first mount point it's at, and it.
-    pub filesystems: Vec<(String, Arc<Mutex<Box<dyn MountFs>>>)>,
+    pub filesystems: Vec<(String, SharedFs)>,
     pub mounts: Vec<MountRecord>,
     /// Only namespace 0, each filesystem mounted once, no flags,
     /// propagation or pivots: what [`MountTable::mount`] alone makes again.
@@ -153,6 +153,9 @@ pub(crate) struct MountTables {
     /// `pivot_root`s, peer groups, detached mounts so far.
     pub counters: [u32; 3],
 }
+
+/// A mounted filesystem, shared by its mounts.
+pub(crate) type SharedFs = Arc<Mutex<Box<dyn MountFs>>>;
 
 /// One mount of [`MountTables`].
 #[allow(clippy::struct_excessive_bools)]

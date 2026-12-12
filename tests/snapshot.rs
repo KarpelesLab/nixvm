@@ -1599,6 +1599,7 @@ fn debug_registers_restore() {
     }
 }
 
+#[cfg(feature = "fstool")]
 /// A scratch directory of this test's, made empty.
 fn scratch_dir(name: &str) -> PathBuf {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -1609,6 +1610,7 @@ fn scratch_dir(name: &str) -> PathBuf {
     d
 }
 
+#[cfg(feature = "fstool")]
 /// A squashfs image at `path` holding `files` (name, contents), made with
 /// the host's `tar` and fstool.
 fn make_squashfs(path: &Path, files: &[(&str, &[u8])]) {
@@ -1629,6 +1631,7 @@ fn make_squashfs(path: &Path, files: &[(&str, &[u8])]) {
     nixvm::fs::FsToolMount::write_squashfs(&tar.stdout, path).unwrap();
 }
 
+#[cfg(feature = "fstool")]
 /// The filesystems `snap_fsref` reads in [`image_files_and_host_dirs_restore_by_reference`].
 fn fsref_mounts(img: &Path, host: &Path) -> Vec<(&'static str, Box<dyn MountFs>)> {
     vec![
@@ -1647,6 +1650,7 @@ fn fsref_mounts(img: &Path, host: &Path) -> Vec<(&'static str, Box<dyn MountFs>)
     ]
 }
 
+#[cfg(feature = "fstool")]
 const FSREF_ARGS: &[&str] = &["/img/a.txt", "/ov/b.bin", "/host/c.txt"];
 
 /// Filesystems by reference (docs/snapshot.md § 6, filesystems): an image
@@ -1656,6 +1660,7 @@ const FSREF_ARGS: &[&str] = &["/img/a.txt", "/ov/b.bin", "/host/c.txt"];
 /// and by path. `snapshot info` lists them as needs; a restore where the
 /// image changed or the directory is another one is refused naming it
 /// (unless forced); with digests recorded, `verify` checks images whole.
+#[cfg(feature = "fstool")]
 #[test]
 fn image_files_and_host_dirs_restore_by_reference() {
     let Some(elf) = program("snap_fsref") else {

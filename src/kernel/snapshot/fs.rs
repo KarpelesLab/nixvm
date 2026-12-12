@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{RestoreOptions, SnapshotError, host_id};
+use super::{RestoreOptions, SnapshotError};
 
 /// What of the [`RestoreOptions`] making filesystems again takes.
 pub(super) struct SourceOpts {
@@ -123,6 +123,7 @@ pub(super) fn source_image(s: &FsSource) -> img::FsSourceImage {
 /// [`source_image`] with the whole file's digest worked out for an image
 /// file that has none recorded, when asked ([`super::SnapshotOptions`]).
 pub(super) fn source_image_digested(s: &FsSource, digest: bool) -> img::FsSourceImage {
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut i = source_image(s);
     #[cfg(not(target_arch = "wasm32"))]
     if digest && i.kind == "image" && i.digest.is_empty() {
@@ -293,7 +294,7 @@ fn open_source(s: &img::FsSourceImage, opts: &SourceOpts) -> Result<Box<dyn Moun
         "empty" => Ok(Box::new(crate::fs::TmpFs::new())),
         #[cfg(any(unix, nixvm_linux))]
         "bind" => {
-            let here = host_id(std::path::Path::new(&s.path));
+            let here = super::host_id(std::path::Path::new(&s.path));
             if here.is_empty() {
                 return Err(format!("{} isn't here", describe(s)));
             }
