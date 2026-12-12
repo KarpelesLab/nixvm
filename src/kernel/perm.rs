@@ -815,166 +815,111 @@ mod tests {
         assert_eq!(me.may_link(&attrs(F, 0o4666, 0, 0)), Err(err(Errno::EPERM)));
     }
 
+    /// A kernel to drive through the dispatcher, a path at a time.
+    struct T {
+        k: Kernel,
+        mem: GuestMemory,
+        v: super::super::testutil::DummyVcpu,
+        cx: ServiceCtx,
+    }
+
+    impl T {
+        const P: u64 = super::super::testutil::BASE;
+        const BUF: u64 = super::super::testutil::BASE + 0x400;
+
+        fn sys(&mut self, s: Sysno, a: [u64; 6]) -> i64 {
+            super::super::testutil::call(&self.k, &mut self.cx, &mut self.mem, &mut self.v, s, a)
+        }
+
+        /// `s` with `path` as its second argument (after `AT_FDCWD`).
+        fn at(&mut self, s: Sysno, path: &str, rest: [u64; 4]) -> i64 {
+            super::super::testutil::put_str(&mut self.mem, Self::P, path);
+            let [a, b, c, d] = rest;
+            self.sys(s, [AT_FDCWD as u64, Self::P, a, b, c, d])
+        }
+
+        fn create(&mut self, path: &str, mode: u64) {
+            let fd = self.at(Sysno::Openat, path, [0o101, mode, 0, 0]);
+            assert!(fd >= 0, "{path}: {fd}");
+            self.sys(Sysno::Close, [fd as u64, 0, 0, 0, 0, 0]);
+        }
+    }
+
     /// Through the dispatcher: what root makes, a user dropped to uid 1000
     /// can't get at, and root itself only can't execute.
     #[test]
     fn path_calls_are_checked_for_a_user_and_not_for_root() {
-        use super::super::testutil::{BASE, call, e, put_str, setup};
-        const FD: u64 = AT_FDCWD as u64;
-        const O_CREAT: u64 = 0o100;
+        use super::super::testutil::{e, put_str, setup};
         const O_WRONLY: u64 = 1;
+        const O_CREAT_WRONLY: u64 = 0o101;
         const O_PATH: u64 = 0o10_000_000;
-        let (k, mut mem, mut v, mut cx) = setup();
-        let (p1, p2) = (BASE, BASE + 0x200);
-        let mut sys =
-            |cx: &mut ServiceCtx, mem: &mut GuestMemory, s, a| call(&k, cx, mem, &mut v, s, a);
-        let path = |mem: &mut GuestMemory, a: &str| {
-            put_str(mem, p1, a);
-            p1
-        };
-        let new =
-            |cx: &mut ServiceCtx,
-             mem: &mut GuestMemory,
-             sys: &mut dyn FnMut(&mut ServiceCtx, &mut GuestMemory, Sysno, [u64; 6]) -> i64,
-             p: u64,
-             mode: u64| {
-                let fd = sys(
-                    cx,
-                    mem,
-                    Sysno::Openat,
-                    [FD, p, O_CREAT | O_WRONLY, mode, 0, 0],
-                );
-                assert!(fd >= 0);
-                sys(cx, mem, Sysno::Close, [fd as u64, 0, 0, 0, 0, 0]);
-            };
-        cx.cur.umask = 0;
+        let (k, mem, v, cx) = setup();
+        let mut t = T { k, mem, v, cx };
+        t.cx.cur.umask = 0;
         // (A fresh tmpfs's root is 1777.)
-        let p = path(&mut mem, "/");
-        assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Fchmodat, [FD, p, 0o755, 0, 0, 0]),
-            0
-        );
-        let p = path(&mut mem, "/secret");
-        new(&mut cx, &mut mem, &mut sys, p, 0o600);
-        let p = path(&mut mem, "/plain");
-        new(&mut cx, &mut mem, &mut sys, p, 0o644);
-        let p = path(&mut mem, "/closed");
-        assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Mkdirat, [FD, p, 0o700, 0, 0, 0]),
-            0
-        );
-        let p = path(&mut mem, "/closed/inner");
-        new(&mut cx, &mut mem, &mut sys, p, 0o644);
-        let p = path(&mut mem, "/tmp");
-        assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Mkdirat, [FD, p, 0o1777, 0, 0, 0]),
-            0
-        );
-        let p = path(&mut mem, "/tmp/roots");
-        new(&mut cx, &mut mem, &mut sys, p, 0o666);
+        assert_eq!(t.at(Sysno::Fchmodat, "/", [0o755, 0, 0, 0]), 0);
+        t.create("/secret", 0o600);
+        t.create("/plain", 0o644);
+        assert_eq!(t.at(Sysno::Mkdirat, "/closed", [0o700, 0, 0, 0]), 0);
+        t.create("/closed/inner", 0o644);
+        assert_eq!(t.at(Sysno::Mkdirat, "/tmp", [0o1777, 0, 0, 0]), 0);
+        t.create("/tmp/roots", 0o666);
         // Root: everything but executing a file with no execute bit.
-        let p = path(&mut mem, "/plain");
         assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Faccessat, [FD, p, 1, 0, 0, 0]),
+            t.at(Sysno::Faccessat, "/plain", [1, 0, 0, 0]),
             e(Errno::EACCES)
         );
-        assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Faccessat, [FD, p, 6, 0, 0, 0]),
-            0
-        );
-        let p = path(&mut mem, "/closed");
-        assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Faccessat, [FD, p, 1, 0, 0, 0]),
-            0
-        );
+        assert_eq!(t.at(Sysno::Faccessat, "/plain", [6, 0, 0, 0]), 0);
+        assert_eq!(t.at(Sysno::Faccessat, "/closed", [1, 0, 0, 0]), 0);
 
+        assert_eq!(t.sys(Sysno::Setresuid, [1000, 1000, 1000, 0, 0, 0]), 0);
         assert_eq!(
-            sys(
-                &mut cx,
-                &mut mem,
-                Sysno::Setresuid,
-                [1000, 1000, 1000, 0, 0, 0]
-            ),
-            0
-        );
-        let p = path(&mut mem, "/secret");
-        assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Openat, [FD, p, 0, 0, 0, 0]),
+            t.at(Sysno::Openat, "/secret", [0, 0, 0, 0]),
             e(Errno::EACCES)
         );
-        assert!(sys(&mut cx, &mut mem, Sysno::Openat, [FD, p, O_PATH, 0, 0, 0]) >= 0);
+        assert!(t.at(Sysno::Openat, "/secret", [O_PATH, 0, 0, 0]) >= 0);
         assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Faccessat, [FD, p, 4, 0, 0, 0]),
+            t.at(Sysno::Faccessat, "/secret", [4, 0, 0, 0]),
+            e(Errno::EACCES)
+        );
+        assert_eq!(t.at(Sysno::Faccessat, "/secret", [0, 0, 0, 0]), 0);
+        assert!(t.at(Sysno::Openat, "/plain", [0, 0, 0, 0]) >= 0);
+        assert_eq!(
+            t.at(Sysno::Openat, "/plain", [O_WRONLY, 0, 0, 0]),
             e(Errno::EACCES)
         );
         assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Faccessat, [FD, p, 0, 0, 0, 0]),
-            0
-        );
-        let p = path(&mut mem, "/plain");
-        assert!(sys(&mut cx, &mut mem, Sysno::Openat, [FD, p, 0, 0, 0, 0]) >= 0);
-        assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Openat, [FD, p, O_WRONLY, 0, 0, 0]),
-            e(Errno::EACCES)
-        );
-        let p = path(&mut mem, "/closed/inner");
-        assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Openat, [FD, p, 0, 0, 0, 0]),
+            t.at(Sysno::Openat, "/closed/inner", [0, 0, 0, 0]),
             e(Errno::EACCES)
         );
         assert_eq!(
-            sys(
-                &mut cx,
-                &mut mem,
-                Sysno::Newfstatat,
-                [FD, p, BASE + 0x400, 0, 0, 0]
-            ),
-            e(Errno::EACCES)
-        );
-        let p = path(&mut mem, "/new");
-        assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Mkdirat, [FD, p, 0o755, 0, 0, 0]),
+            t.at(Sysno::Newfstatat, "/closed/inner", [T::BUF, 0, 0, 0]),
             e(Errno::EACCES)
         );
         assert_eq!(
-            sys(
-                &mut cx,
-                &mut mem,
-                Sysno::Openat,
-                [FD, p, O_CREAT | O_WRONLY, 0o644, 0, 0]
-            ),
+            t.at(Sysno::Mkdirat, "/new", [0o755, 0, 0, 0]),
             e(Errno::EACCES)
         );
-        let p = path(&mut mem, "/plain");
         assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Unlinkat, [FD, p, 0, 0, 0, 0]),
+            t.at(Sysno::Openat, "/new", [O_CREAT_WRONLY, 0o644, 0, 0]),
+            e(Errno::EACCES)
+        );
+        assert_eq!(
+            t.at(Sysno::Unlinkat, "/plain", [0, 0, 0, 0]),
             e(Errno::EACCES)
         );
         // In a sticky directory: its own file is made, written and goes; root's stays.
-        let p = path(&mut mem, "/tmp/mine");
-        let fd = sys(
-            &mut cx,
-            &mut mem,
-            Sysno::Openat,
-            [FD, p, O_CREAT | O_WRONLY, 0o444, 0, 0],
-        );
+        let fd = t.at(Sysno::Openat, "/tmp/mine", [O_CREAT_WRONLY, 0o444, 0, 0]);
         assert!(fd >= 0);
-        put_str(&mut mem, p2, "hi");
+        put_str(&mut t.mem, T::BUF, "hi");
+        assert_eq!(t.sys(Sysno::Write, [fd as u64, T::BUF, 2, 0, 0, 0]), 2);
         assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Write, [fd as u64, p2, 2, 0, 0, 0]),
-            2
-        );
-        assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Openat, [FD, p, O_WRONLY, 0, 0, 0]),
+            t.at(Sysno::Openat, "/tmp/mine", [O_WRONLY, 0, 0, 0]),
             e(Errno::EACCES)
         );
+        assert_eq!(t.at(Sysno::Unlinkat, "/tmp/mine", [0, 0, 0, 0]), 0);
         assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Unlinkat, [FD, p, 0, 0, 0, 0]),
-            0
-        );
-        let p = path(&mut mem, "/tmp/roots");
-        assert_eq!(
-            sys(&mut cx, &mut mem, Sysno::Unlinkat, [FD, p, 0, 0, 0, 0]),
+            t.at(Sysno::Unlinkat, "/tmp/roots", [0, 0, 0, 0]),
             e(Errno::EPERM)
         );
     }
