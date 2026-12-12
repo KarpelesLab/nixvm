@@ -1919,15 +1919,16 @@ impl GuestMemory {
     /// order — or what it holds that snapshots don't cover yet.
     pub fn snapshot_runs(&self) -> Result<Vec<SnapshotRun>, String> {
         const CHUNK: usize = PageVec::<bool>::CHUNK;
+        // A mapping with no object is a System V segment's attachment: the
+        // snapshot's System V state names its frames (and refuses any other).
         for vma in self.files.values() {
-            match &vma.map.obj {
-                // A System V segment's attachment: the snapshot's System V
-                // state names its frames (and refuses any other).
-                None => {}
-                Some(o) if o.device_pa().is_some() => {
-                    return Err("a mapping of a device's memory".into());
-                }
-                Some(_) => {}
+            if vma
+                .map
+                .obj
+                .as_ref()
+                .is_some_and(|o| o.device_pa().is_some())
+            {
+                return Err("a mapping of a device's memory".into());
             }
         }
         // A 32-bit program's state beside its runs: an i386 one's LDT,
