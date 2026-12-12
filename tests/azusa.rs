@@ -804,3 +804,70 @@ fn apkg_queries_answer_through_the_hosts_pkg_main() {
     let out = apkg_queries(&az, BASH, "");
     check_apkg_queries(&out, BASH, "linux.amd64", None);
 }
+
+/// Issue #30's repro, as root and as a user in a directory of its own, on a
+/// tmpfs and on a host directory: a file made 0444 with `O_CREAT|O_WRONLY` is
+/// written through the descriptor that made it; opened again for writing,
+/// root may and the user may not.
+const READ_ONLY_CREATE: &str = r#"
+import os
+
+def repro(d, who):
+    p = os.path.join(d, "ro.txt")
+    fd = os.open(p, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o444)
+    n = os.write(fd, b"hello")
+    os.close(fd)
+    try:
+        os.close(os.open(p, os.O_WRONLY))
+        again = "reopened"
+    except PermissionError:
+        again = "EACCES"
+    with open(p, "rb") as f:
+        data = f.read().decode()
+    mode = oct(os.stat(p).st_mode & 0o777)
+    os.unlink(p)
+    print(who, d, n, data, mode, again, flush=True)
+
+# A user the host directory can belong to: its owner, unless that's root.
+st = os.stat("/data")
+uid, gid = (st.st_uid, st.st_gid) if st.st_uid else (1000, 1000)
+for d in ["/tmp", "/data"]:
+    repro(d, "root")
+    sub = os.path.join(d, "user")
+    os.mkdir(sub, 0o755)
+    os.chown(sub, uid, gid)
+    pid = os.fork()
+    if pid == 0:
+        os.setgroups([])
+        os.setresgid(gid, gid, gid)
+        os.setresuid(uid, uid, uid)
+        repro(sub, "user")
+        os._exit(0)
+    os.waitpid(pid, 0)
+    os.rmdir(sub)
+"#;
+
+#[test]
+fn a_file_made_read_only_is_written_through_the_descriptor_that_made_it() {
+    let test = "a_file_made_read_only_is_written_through_the_descriptor_that_made_it";
+    let Some(az) = open(test) else { return };
+    let host = std::env::temp_dir().join(format!("nixvm-{test}-{}", std::process::id()));
+    std::fs::create_dir_all(&host).unwrap();
+    let dir = host.clone();
+    let script = format!("{PYTHON} - <<'EOF'\n{READ_ONLY_CREATE}EOF\n");
+    let (code, out) = run_with(&az, &Root::Tmpfs, &script, |b| {
+        b.mount("/data", move || {
+            Box::new(nixvm::fs::Passthrough::new(dir.clone()))
+        })
+    });
+    let _ = std::fs::remove_dir_all(&host);
+    assert_eq!(code, 0, "{out}");
+    for want in [
+        "root /tmp 5 hello 0o444 reopened",
+        "user /tmp/user 5 hello 0o444 EACCES",
+        "root /data 5 hello 0o444 reopened",
+        "user /data/user 5 hello 0o444 EACCES",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+}
