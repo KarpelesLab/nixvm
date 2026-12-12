@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ucontext.h>
+#if defined(__arm__)
+#include <sys/auxv.h>
+#endif
 
 static sigjmp_buf jb;
 static volatile int got_sig, got_code;
@@ -131,6 +134,49 @@ int main(void) {
   reset();
   if (!sigsetjmp(jb, 1)) __asm__ volatile("hlt");
   expect(got_sig == SIGSEGV && got_code == 0x80, "hlt is SIGSEGV SI_KERNEL");
+#endif
+
+#if defined(__arm__)
+  /* The CPU described is the CPU there is: what /proc/cpuinfo and AT_HWCAP
+   * say decides NEON the way nettle's fat-arm decides it (a " neon " in
+   * Features, or a CPU architecture of 8 or more, where Advanced SIMD is part
+   * of the architecture) and V8's does, and when they promise it a NEON
+   * instruction must run. A Debian armhf sqv died of SIGILL in a NEON
+   * vld1.8 that "CPU architecture: 8" had turned on (#37). */
+  {
+    int neon = (getauxval(AT_HWCAP) >> 12) & 1, arch = 0;
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    char line[512];
+    while (f && fgets(line, sizeof line, f)) {
+      char *colon = strchr(line, ':');
+      if (!colon) continue;
+      if (!strncmp(line, "CPU architecture", 16)) arch = atoi(colon + 1);
+      if (!strncmp(line, "Features", 8)) {
+        char *nl = strchr(colon, '\n');
+        if (nl) *nl = ' ';
+        if (strstr(colon, " neon ")) neon = 1;
+      }
+    }
+    if (f) fclose(f);
+    expect(arch >= 6, "/proc/cpuinfo has a CPU architecture");
+    if (arch >= 8) neon = 1;
+    if (neon) {
+      reset();
+      uint64_t word = 0x0123456789abcdefULL;
+      if (!sigsetjmp(jb, 1)) {
+        /* vld1.8 {d0}, [r0], by its encoding: the program is built without
+         * NEON. */
+#if defined(__thumb__)
+        __asm__ volatile("mov r0, %0\n\t.inst.w 0xf920070f" : : "r"(&word) : "r0", "d0", "memory");
+#else
+        __asm__ volatile("mov r0, %0\n\t.inst 0xf420070f" : : "r"(&word) : "r0", "d0", "memory");
+#endif
+      }
+      expect(got_sig == 0, "the NEON that cpuinfo and AT_HWCAP promise runs");
+    } else {
+      printf("ok: no NEON promised (CPU architecture %d)\n", arch);
+    }
+  }
 #endif
 
   /* And the program is still whole. */

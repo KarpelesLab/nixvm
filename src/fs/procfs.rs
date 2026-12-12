@@ -1579,18 +1579,23 @@ fn write_cpuinfo_block(
     cpu: &crate::vcpu::CpuFeatures,
 ) {
     if arch == crate::abi::Arch::Aarch64 && compat32 {
-        // arm64's `c_show` for a `PER_LINUX32` reader: the model name with
-        // `COMPAT_ELF_PLATFORM`, and the AArch32 features.
+        // arm64's `c_show` for a `PER_LINUX32` reader, with the AArch32
+        // features; but the CPU a 32-bit task runs on is rsemu's ARMv7-A
+        // core (a Cortex-A9 without NEON), so the block describes that one,
+        // as a 32-bit kernel on it would: `CPU architecture: 8` is read as
+        // "NEON is there" whatever `Features` says (nettle's fat-arm, V8),
+        // and a NEON path dies of SIGILL (#37). `uname -m` and `AT_PLATFORM`
+        // stay arm64's `armv8l`/`v8l`: they come from the kernel.
         let _ = write!(
             out,
             "processor\t: {i}\n\
-             model name\t: ARMv8 Processor rev 0 (v8l)\n\
+             model name\t: ARMv7 Processor rev 0 (v7l)\n\
              BogoMIPS\t: 100.00\n\
              Features\t: {}\n\
              CPU implementer\t: 0x41\n\
-             CPU architecture: 8\n\
+             CPU architecture: 7\n\
              CPU variant\t: 0x0\n\
-             CPU part\t: 0xd08\n\
+             CPU part\t: 0xc09\n\
              CPU revision\t: 0\n\n",
             arm32_features()
         );
@@ -2858,8 +2863,10 @@ mod tests {
         assert!(text.contains("Features") || text.contains("flags"));
     }
 
-    /// A `PER_LINUX32` reader on arm64 sees the 32-bit CPU: the model name
-    /// with `v8l`, and the AArch32 features a 32-bit ARM program is given.
+    /// A `PER_LINUX32` reader on arm64 sees the 32-bit CPU: an ARMv7 one
+    /// (`CPU architecture: 8` would mean NEON to nettle and V8, which rsemu's
+    /// core lacks: #37), and the AArch32 features a 32-bit ARM program is
+    /// given.
     #[test]
     fn compat_cpuinfo_lists_the_aarch32_features() {
         let mut fs = ProcFs::new(2);
@@ -2867,10 +2874,13 @@ mod tests {
         fs.data.compat32 = true;
         let text = String::from_utf8(read_all(&mut fs, "cpuinfo")).unwrap();
         assert_eq!(
-            text.matches("model name\t: ARMv8 Processor rev 0 (v8l)\n")
+            text.matches("model name\t: ARMv7 Processor rev 0 (v7l)\n")
                 .count(),
             2
         );
+        assert_eq!(text.matches("CPU architecture: 7\n").count(), 2);
+        assert!(!text.contains("CPU architecture: 8"));
+        assert!(!text.contains("neon"));
         let line = text.lines().find(|l| l.starts_with("Features")).unwrap();
         assert_eq!(
             line,

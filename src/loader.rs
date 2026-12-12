@@ -1001,7 +1001,8 @@ pub const fn hwcaps(arch: crate::abi::Arch, cpu: &CpuFeatures) -> (u64, u64) {
 /// [`hwcaps`] for a 32-bit program, and its `AT_PLATFORM`: an i386 one has
 /// the x86-64 CPUID word and `i686`, an ARM one arm64's `compat_elf_hwcap`
 /// and `v8l` (its `/proc/cpuinfo` lists the 32-bit names: `half thumb
-/// fastmult vfp edsp vfpv3 tls vfpv4 idiva idivt lpae evtstrm`).
+/// fastmult vfp edsp vfpv3 tls vfpv4 idiva idivt lpae evtstrm`, on an
+/// ARMv7 CPU: no NEON).
 #[must_use]
 pub const fn compat_hwcaps(abi: Abi32) -> (u64, u64, &'static str) {
     match abi {

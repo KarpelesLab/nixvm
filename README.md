@@ -639,7 +639,9 @@ programs".
   32-bit ARM program gets `ENOEXEC` for it; start it with
   `NIXVM_INTERP=rsemu`, whose cores run both.
 - **Not supported**: NEON (Advanced SIMD; `/proc/cpuinfo` and `AT_HWCAP` don't
-  offer it, so armhf builds that probe for it take their scalar paths), and
+  offer it, and `/proc/cpuinfo` says `CPU architecture: 7`, since 8 implies
+  NEON to probes like nettle's, so armhf builds that probe for it take their
+  scalar paths), and
   the ARMv8 AArch32 instructions (`lda`/`stl` and the other load-acquire /
   store-release forms, the crypto and CRC32 extensions): a program built for
   ARMv8-A AArch32 gets `SIGILL`. rsemu interprets every instruction, so a
