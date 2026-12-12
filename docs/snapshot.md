@@ -96,10 +96,12 @@ restartable. Quiescing (`Kernel::quiesce_tasks`) finishes the job, per task:
    backend, at a user-mode instruction boundary, its registers its whole
    state.
    * A trapped call that was never answered (it blocked) is **rewound** —
-     pc back on the 2-byte `syscall`, `rax` still the number — exactly
-     Linux's `-ERESTARTSYS` rewind. Re-executing it issues the call again.
-     (KVM: from its `hlt; sysretq` trampoline, with the user flags from `r11`;
-     rsemu: forget it was trapped; nixvm's interpreter: already there.)
+     pc back on the 2-byte `syscall` (the `svc`: 4 bytes, 2 in Thumb), `rax`
+     (`x8`, AArch32 `r7`) still the number — exactly Linux's `-ERESTARTSYS`
+     rewind. Re-executing it issues the call again. (KVM: from its `hlt;
+     sysretq` trampoline, with the user flags from `r11`; rsemu, both ARM
+     cores, and HVF: forget it was trapped, the pc is still on it; nixvm's
+     interpreters: already there.)
    * An answered call whose `sysretq` hasn't run (KVM) is completed.
    * A KVM vcpu stopped inside an exception trampoline, or with an event
      being injected, is `Busy`: the request is retried at the next stop.
@@ -148,9 +150,19 @@ structures:
   ID), `FS.base` (the kernel's record), `GS.base`, segment selectors, the
   standard-format `XSAVE` area cut to the components the guest has (x87, SSE,
   AVX; `XSTATE_BV & 7`, never compacted), the three GDT TLS descriptors.
-* **aarch64** (defined, not yet implemented): `x0..x30`, `sp`, `pc`,
-  `PSTATE`, the `fpsimd_context` payload (FPSR, FPCR, V0–V31), `TPIDR_EL0`,
-  `TPIDRRO_EL0`; AArch32 state for 32-bit ARM tasks (area **arm**).
+* **aarch64**: `x0..x30`, `SP_EL0`, `pc`, `PSTATE`'s user bits (NZCV,
+  DIT), the `fpsimd_context` payload (FPSR, FPCR, V0–V31), `TPIDR_EL0` (read
+  with `Vcpu::tpidr`: the guest writes it itself). `TPIDRRO_EL0` is 0 for a
+  64-bit task, as under Linux, and isn't recorded. (`src/kernel/snapshot/arm.rs`.)
+* **AArch32** (a 32-bit ARM task of an aarch64 machine; `CpuImage.arch` =
+  `arm`, in the aarch64 fields): `r0..r14`, `r15`, the `CPSR` (flags, Q, GE,
+  the IT state of an `IT` block it stopped in, E, T), the `vfp_sigframe`
+  payload (D0–D31, FPSCR), `TPIDRURW`; `TPIDRURO` is the task's `set_tls`
+  value (`fs_base`). The exclusive monitor isn't saved: quiescing clears it,
+  as any return from the kernel does, so a `strex` paired with a `ldrex`
+  from before the snapshot fails once and its loop retries. Only a backend
+  that runs AArch32 code (rsemu) restores such a task; another refuses it
+  by name, and a restore that names no backend picks rsemu.
 
 Restoring creates each vcpu with `Backend::new_vcpu` and sets the registers
 through the same accessors, so any backend that implements the trait restores
@@ -166,8 +178,14 @@ A restore onto a backend lacking any of it is refused (naming the bits) unless
 forced. To make machines migratable everywhere, `NIXVM_CPU=baseline` gives a
 KVM guest the **baseline CPU model** (`X86Cpuid::BASELINE`: what every nixvm
 x86-64 backend runs — x86-64-v3 without RDRAND/RDTSCP), the same idea as
-QEMU's `-cpu` models for migration pools. (aarch64: field-wise comparison of
-the ID registers; HVF/rsemu/interpreter models to be lined up in area **arm**.)
+QEMU's `-cpu` models for migration pools. For aarch64 the manifest holds
+the ID registers the guest reads (`MIDR`, `ID_AA64PFR0/ISAR0/ISAR1/MMFR2`),
+compared field by field (the signed `FP`/`AdvSIMD` as signed; the exception
+level fields and `MIDR` don't count), and a refusal names the fields
+(`ID_AA64ISAR0_EL1.AES = 2 (have 0)`). `NIXVM_CPU=baseline` gives an aarch64
+guest on nixvm's interpreter or HVF `CpuFeatures::BASELINE` — rsemu's part:
+Armv8.0 FP/AdvSIMD, CRC32, LSE — in its hwcaps, `cpuinfo` and EL0 ID
+register reads alike, so its snapshots restore on rsemu too.
 
 ### 3.3 The vDSO and the vvar page
 
@@ -361,6 +379,8 @@ area in § 9.
 | nanosleep/poll/epoll/select timeouts | restart record | done |
 | CPU-time `clock_nanosleep`, FIFO open waits, SysV semaphore waits | — | refused |
 | vfork | nixvm's vfork copies; nothing to do | done |
+| registers: x86-64, aarch64, AArch32 (§ 3.1) | `CpuImage` | done (tested across the interpreter and rsemu for aarch64, on rsemu for armv7; HVF compile-checked only) |
+| AArch32 exclusive monitor | cleared at quiesce (§ 3.1) | done |
 
 ### Memory (area: memory)
 
@@ -373,7 +393,8 @@ area in § 9.
 | file mappings (`mmap` of a file, private or shared), page cache dirtiness | by reference to the file + the dirty pages | refused (todo) |
 | memfd, POSIX shm (`/dev/shm`), SysV shm | the shared-memory files' pages | refused (todo) |
 | mlock, `MADV_DONTFORK/WIPEONFORK`, `mseal`, membarrier registrations | plain | refused (todo) |
-| LDT, 32-bit tasks (i386, AArch32), vDSO32, sigpage | | refused (area: x86-compat / arm) |
+| AArch32 tasks' `[vectors]` (kuser helpers) and `[sigpage]` | pages of the space as they were; `SpaceImage.arm32` / `sigpage` | done |
+| LDT, i386 tasks, vDSO32 | | refused (area: x86-compat) |
 | address-space size/layout (NVIDIA's larger one) | layout recorded | refused unless default |
 
 ### Descriptors and files (area: files)
@@ -520,7 +541,7 @@ past a screen).
 | **network** | in-VM sockets, host connections reset, listeners re-bound | `src/kernel/net.rs`, `src/kernel/net/`, `src/kernel/egress*` |
 | **namespaces** | pid/user/mount/uts/ipc/net/time/cgroup namespaces, mount tables, cgroups | `src/kernel/{ns,pidns,userns,cgroup}.rs`, `src/fs/{mount,cgroupfs}.rs` |
 | **clocks** | monotonic offset everywhere, vDSO image carried in the snapshot | `src/kernel/time.rs`, `src/clock.rs`, `src/vcpu/{vdso,ctrl}.rs` |
-| **arm** | aarch64 `CpuImage` (HVF, interpreter, rsemu), AArch32 tasks, aarch64 CPU models | `src/vcpu/{hvf,interp,rsemu}/`, `src/vcpu/features.rs` |
+| **arm** | aarch64 `CpuImage` (HVF, interpreter, rsemu), AArch32 tasks, aarch64 CPU models — done (round 2) | `src/vcpu/{hvf,interp,rsemu}/`, `src/vcpu/features.rs`, `src/kernel/snapshot/arm.rs`, `tests/snapshot_arm/` |
 | **x86-compat** | i386 tasks, LDT, vDSO32 | `src/vcpu/{kvm,interp_x86}`, `src/vcpu/vdso32*` |
 | **debug** | ptrace, debug registers | `src/kernel/{ptrace,hwbp}.rs` |
 | **security** | seccomp | `src/kernel/seccomp.rs` |

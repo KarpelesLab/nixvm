@@ -859,3 +859,7 @@ fn make_fixture() {
 /// `MountFs` is used through the trait above.
 #[allow(dead_code)]
 fn _uses(_: &dyn MountFs) {}
+
+/// aarch64 and 32-bit ARM guests (area arm).
+#[path = "snapshot_arm/mod.rs"]
+mod arm;
