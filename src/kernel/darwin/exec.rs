@@ -76,6 +76,9 @@ impl Kernel {
     /// After the vcpu was reset for the new program: a Darwin task's state
     /// (a new port name space) and the keys it wants (or none); for any
     /// other program, none. Whether the vcpu took the keys.
+    // `None`: not a Darwin program; `Some(keys)`: one, with the pointer
+    // authentication it wants (or none).
+    #[allow(clippy::option_option)]
     pub(in crate::kernel) fn darwin_exec_finish(
         cx: &mut ServiceCtx,
         darwin: Option<Option<crate::vcpu::PauthKeys>>,

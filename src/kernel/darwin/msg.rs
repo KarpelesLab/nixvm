@@ -185,8 +185,7 @@ impl Kernel {
                 .lock()
                 .unwrap()
                 .send_port(remote)
-                .map(|p| format!("{:?}", p.kobj))
-                .unwrap_or_else(|| "?".into());
+                .map_or_else(|| "?".into(), |p| format!("{:?}", p.kobj));
             self.trace_line(format!(
                 "[darwin] pid={} send id {id:#x} to {remote:#x} ({kobj}) bits {bits:#x} reply {local:#x} size {}",
                 cx.cur.pid, call.send_size

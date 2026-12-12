@@ -142,6 +142,7 @@ impl Kernel {
     /// `psynch_cvclrprepost(cv, cvgen, cvugen, cvsgen, prepocnt, preposeq,
     /// flags)`: every waiter has gone (`L` = `S`): forget the variable, so
     /// one made again at its address starts afresh.
+    #[allow(clippy::unused_self)]
     pub(super) fn darwin_cvclrprepost(&self, cx: &ServiceCtx, a: [u64; 8]) -> Call {
         if let Some(d) = cx.cur.darwin.as_ref() {
             let mut st = d.state.lock().unwrap();

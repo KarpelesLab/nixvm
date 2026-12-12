@@ -178,8 +178,8 @@ impl Layout {
                 k.udata = u64_at(b, 16);
                 k.fflags = u32_at(b, 24);
                 k.data = u64_at(b, 32) as i64;
-                for i in 0..4 {
-                    k.ext[i] = u64_at(b, 40 + i * 8);
+                for (i, e) in k.ext.iter_mut().enumerate() {
+                    *e = u64_at(b, 40 + i * 8);
                 }
             }
         }
@@ -206,8 +206,8 @@ impl Layout {
                 b[16..24].copy_from_slice(&k.udata.to_le_bytes());
                 b[24..28].copy_from_slice(&k.fflags.to_le_bytes());
                 b[32..40].copy_from_slice(&k.data.to_le_bytes());
-                for i in 0..4 {
-                    b[40 + i * 8..48 + i * 8].copy_from_slice(&k.ext[i].to_le_bytes());
+                for (i, e) in k.ext.iter().enumerate() {
+                    b[40 + i * 8..48 + i * 8].copy_from_slice(&e.to_le_bytes());
                 }
             }
         }
@@ -522,16 +522,13 @@ impl Kq {
                 }
                 filt::TIMER => {
                     let due = k.due.unwrap_or(now);
-                    let fired = match k.period {
-                        Some(p) => {
-                            let n = 1 + (now - due) / p;
-                            k.due = Some(due + n * p);
-                            n
-                        }
-                        None => {
-                            k.due = None;
-                            1
-                        }
+                    let fired = if let Some(p) = k.period {
+                        let n = 1 + (now - due) / p;
+                        k.due = Some(due + n * p);
+                        n
+                    } else {
+                        k.due = None;
+                        1
                     };
                     e.data = fired.min(i64::MAX as u128) as i64;
                 }
@@ -922,7 +919,7 @@ impl Kernel {
         let timers = st
             .wls
             .values()
-            .filter_map(|wl| wl.next_timer())
+            .filter_map(Workloop::next_timer)
             .chain(st.wkq.next_timer())
             .min();
         match (timers, soon) {
@@ -933,6 +930,7 @@ impl Kernel {
 
     /// The changes a kevent thread hands back (`WQOPS_THREAD_KEVENT_RETURN`:
     /// `n` `kevent_qos_s` at `list`).
+    #[allow(clippy::unused_self)]
     pub(super) fn darwin_kevent_apply_returned(
         &self,
         cx: &mut ServiceCtx,
@@ -1012,7 +1010,7 @@ fn deliverable(st: &mut ProcState, now: u128, ready: &HashMap<i32, u32>) -> Opti
         .find(|k| !is_manager(k.qos) && Kq::fires(k, now, ready))
         .map(|k| k.qos)?;
     let events = st.wkq.harvest(WQ_LIST, now, ready, &|q| q == qos);
-    let flags = workq::request_flags(qos as u32 as u64) | flag::KEVENT;
+    let flags = workq::request_flags(u64::from(qos as u32)) | flag::KEVENT;
     Some(Delivery {
         flags,
         events,
@@ -1035,6 +1033,12 @@ pub(super) fn darwin_to_linux_errno(e: u64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Kq {
+        fn apply_t(&mut self, c: &Kev, now: u128) -> Result<(), u64> {
+            self.apply(c, now, None)
+        }
+    }
 
     fn kev(ident: u64, filter: i16, flags: u16, fflags: u32, data: i64) -> Kev {
         Kev {
@@ -1074,10 +1078,10 @@ mod tests {
     fn user_events_trigger_and_clear() {
         let mut q = Kq::default();
         let none = HashMap::new();
-        q.apply(&kev(1, filt::USER, ev::ADD | ev::CLEAR, 0, 0), 0)
+        q.apply_t(&kev(1, filt::USER, ev::ADD | ev::CLEAR, 0, 0), 0)
             .unwrap();
-        assert!(q.harvest(8, 0, &none, &|_| true).is_empty());
-        q.apply(
+        assert_eq!(q.harvest(8, 0, &none, &|_| true), []);
+        q.apply_t(
             &kev(1, filt::USER, 0, note::TRIGGER | note::FFCOPY | 5, 0),
             0,
         )
@@ -1086,12 +1090,12 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].fflags, 5);
         // EV_CLEAR: delivered once.
-        assert!(q.harvest(8, 0, &none, &|_| true).is_empty());
+        assert_eq!(q.harvest(8, 0, &none, &|_| true), []);
         assert_eq!(
-            q.apply(&kev(2, filt::USER, 0, note::TRIGGER, 0), 0),
+            q.apply_t(&kev(2, filt::USER, 0, note::TRIGGER, 0), 0),
             Err(derr::ENOENT)
         );
-        q.apply(&kev(1, filt::USER, ev::DELETE, 0, 0), 0).unwrap();
+        q.apply_t(&kev(1, filt::USER, ev::DELETE, 0, 0), 0).unwrap();
         assert!(q.notes.is_empty());
     }
 
@@ -1100,14 +1104,15 @@ mod tests {
         let mut q = Kq::default();
         let none = HashMap::new();
         // 5 ms, repeating.
-        q.apply(&kev(3, filt::TIMER, ev::ADD, 0, 5), 1_000).unwrap();
+        q.apply_t(&kev(3, filt::TIMER, ev::ADD, 0, 5), 1_000)
+            .unwrap();
         assert_eq!(q.next_timer(), Some(5_001_000));
-        assert!(q.harvest(8, 2_000_000, &none, &|_| true).is_empty());
+        assert_eq!(q.harvest(8, 2_000_000, &none, &|_| true), []);
         let got = q.harvest(8, 16_001_000, &none, &|_| true);
         assert_eq!(got[0].data, 3);
         assert_eq!(q.next_timer(), Some(20_001_000));
         // One-shot, in nanoseconds: gone once delivered.
-        q.apply(
+        q.apply_t(
             &kev(4, filt::TIMER, ev::ADD | ev::ONESHOT, note::NSECONDS, 10),
             0,
         )
@@ -1120,17 +1125,23 @@ mod tests {
     #[test]
     fn descriptors_fire_as_poll_says() {
         let mut q = Kq::default();
-        q.apply(&kev(5, filt::READ, ev::ADD | ev::DISPATCH, 0, 0), 0)
+        q.apply_t(&kev(5, filt::READ, ev::ADD | ev::DISPATCH, 0, 0), 0)
             .unwrap();
         let mut ready = HashMap::new();
         ready.insert(5, POLLOUT);
-        assert!(q.harvest(8, 0, &ready, &|_| true).is_empty());
+        assert_eq!(q.harvest(8, 0, &ready, &|_| true), []);
         ready.insert(5, POLLIN);
         assert_eq!(q.harvest(8, 0, &ready, &|_| true).len(), 1);
         // EV_DISPATCH: disabled until enabled again.
-        assert!(q.harvest(8, 0, &ready, &|_| true).is_empty());
-        q.apply(&kev(5, filt::READ, ev::ENABLE, 0, 0), 0).unwrap();
+        assert_eq!(q.harvest(8, 0, &ready, &|_| true), []);
+        q.apply_t(&kev(5, filt::READ, ev::ENABLE, 0, 0), 0).unwrap();
         assert_eq!(q.harvest(8, 0, &ready, &|_| true).len(), 1);
-        assert_eq!(q.apply(&kev(5, -4, ev::ADD, 0, 0), 0), Err(derr::ENOTSUP));
+        // EVFILT_VNODE is taken (it never fires yet); a filter nixvm has
+        // nothing for (EVFILT_NW_CHANNEL) isn't.
+        assert_eq!(q.apply_t(&kev(5, -4, ev::ADD, 0, 0), 0), Ok(()));
+        assert_eq!(
+            q.apply_t(&kev(5, -16, ev::ADD, 0, 0), 0),
+            Err(derr::ENOTSUP)
+        );
     }
 }

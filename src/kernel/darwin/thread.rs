@@ -76,6 +76,7 @@ pub(super) const PRIORITY_DEFAULT: u64 = 0x8ff;
 impl Kernel {
     /// `bsdthread_register(threadstart, wqthread, pthsize, data, datasize,
     /// dispatchqueue_offset)`: the features.
+    #[allow(clippy::unused_self)]
     pub(super) fn darwin_bsdthread_register(
         &self,
         cx: &mut ServiceCtx,
