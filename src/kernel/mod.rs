@@ -1741,6 +1741,37 @@ fn run_slice_smp(
     }
 }
 
+/// A lock whose poison can be looked at and cleared, whatever it guards
+/// (see [`Kernel::clear_poison`]).
+trait Poisonable {
+    #[cfg(test)]
+    fn is_poisoned(&self) -> bool;
+    fn clear_poison(&self);
+}
+
+impl<T: ?Sized> Poisonable for Mutex<T> {
+    #[cfg(test)]
+    fn is_poisoned(&self) -> bool {
+        Mutex::is_poisoned(self)
+    }
+    fn clear_poison(&self) {
+        Mutex::clear_poison(self);
+    }
+}
+
+/// Test hook: the lock the injected panic holds (see
+/// `Kernel::panic_holding`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+enum PanicHolding {
+    Shared,
+    Vfs,
+    Net,
+    Pipes,
+    Pollfds,
+}
+
 /// What a caught panic said (its `&str` or `String` payload).
 fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
     payload
@@ -2112,9 +2143,13 @@ pub struct Kernel {
     /// on state the panicking one left half-done ([`Kernel::schedule_smp`]).
     cpu_failed: std::sync::atomic::AtomicBool,
     /// Test hook: an SMP service step panics (with the kernel lock held, as
-    /// in issue #31) once this many more steps have begun; 0 never.
+    /// in issue #31, or another: [`Self::panic_holding`]) once this many more
+    /// steps have begun; 0 never.
     #[cfg(test)]
     panic_after_steps: AtomicU64,
+    /// Test hook: which lock [`Self::panic_after_steps`]'s panic holds.
+    #[cfg(test)]
+    panic_holding: std::sync::atomic::AtomicU8,
     /// The pipe subsystem (`pipes`), peeled out of the coarse [`Shared`] lock
     /// onto its own sibling lock (step B4) so a pipe read/write holds only this
     /// lock and other tasks' non-pipe syscalls run concurrently on `shared`
@@ -2832,6 +2867,8 @@ impl Kernel {
             cpu_failed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             panic_after_steps: AtomicU64::new(0),
+            #[cfg(test)]
+            panic_holding: std::sync::atomic::AtomicU8::new(PanicHolding::Shared as u8),
             pipes: Mutex::new(Vec::new()),
             pollfds: Mutex::new(PollFds::default()),
             ptys: Mutex::new(pty::Ptys::default()),
@@ -4696,12 +4733,7 @@ impl Kernel {
                 // The run is over; what's left of the kernel is only torn
                 // down (and looked at by its embedder), which mustn't panic
                 // again on the locks the panic poisoned.
-                let sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                for space in &sh.spaces {
-                    space.clear_poison();
-                }
-                drop(sh);
-                self.shared.clear_poison();
+                self.clear_poison();
                 let why = first_panic.get().map_or("unknown", String::as_str);
                 return Err(VcpuError::Backend(format!(
                     "a CPU thread panicked, ending the run: {why}"
@@ -4709,6 +4741,49 @@ impl Kernel {
             }
             outcome
         })
+    }
+
+    /// The kernel's own locks, each with its name: what a panicking CPU
+    /// thread may have left poisoned ([`Self::clear_poison`]).
+    fn own_locks(&self) -> [(&'static str, &dyn Poisonable); 20] {
+        [
+            ("pids", &*self.pids),
+            ("users", &*self.users),
+            ("cgroups", &*self.cgroups),
+            ("time_offsets", &self.time_offsets),
+            ("time_limits", &self.time_limits),
+            ("started_at", &self.started_at),
+            ("denials", &self.denials),
+            ("early_notices", &self.early_notices),
+            ("shared", &self.shared),
+            ("vfs", &self.vfs),
+            ("net", &self.net),
+            ("services", &self.services),
+            ("pipes", &self.pipes),
+            ("pollfds", &self.pollfds),
+            ("ptys", &self.ptys),
+            ("unsupported_sub", &self.unsupported_sub),
+            ("page_cache", &self.page_cache),
+            ("orphans", &self.orphans),
+            ("open_pins", &self.open_pins),
+            ("locks", &self.locks),
+        ]
+    }
+
+    /// After a CPU thread's panic ended the run: take the poison off every
+    /// lock it may have held — the kernel's own ([`Self::own_locks`]) and
+    /// the guest's address spaces — so tearing the kernel down, and its
+    /// embedder looking at what's left (`denials`, `unsupported`), don't
+    /// panic again. What they guard may be half-updated, but nothing runs
+    /// the guest any more.
+    fn clear_poison(&self) {
+        for (_, lock) in self.own_locks() {
+            lock.clear_poison();
+        }
+        let sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        for space in &sh.spaces {
+            space.clear_poison();
+        }
     }
 
     /// Service one guest exit for task `i` **in place** on an SMP worker: swap
@@ -4764,6 +4839,14 @@ impl Kernel {
                             .is_ok()
                         && n == 1
                     {
+                        let held = self.panic_holding.load(Ordering::Relaxed);
+                        // Only that one (the lock order allows it either way).
+                        let _sh = (held == PanicHolding::Shared as u8).then_some(sh);
+                        let _vfs = (held == PanicHolding::Vfs as u8).then(|| self.vfs.lock());
+                        let _net = (held == PanicHolding::Net as u8).then(|| self.net.lock());
+                        let _pipes = (held == PanicHolding::Pipes as u8).then(|| self.pipes.lock());
+                        let _pollfds =
+                            (held == PanicHolding::Pollfds as u8).then(|| self.pollfds.lock());
                         panic!("injected SMP worker panic");
                     }
                 }
@@ -14235,6 +14318,59 @@ mod tests {
             run.join().expect("nothing panics after the run");
             let err = res.expect_err("a panicked run is an error");
             assert!(err.contains("injected SMP worker panic"), "{err}");
+        }
+    }
+
+    /// Whichever lock the panicking CPU thread held — the kernel lock, or
+    /// one of those peeled off it (vfs, net, pipes, pollfds) — none is left
+    /// poisoned once the run has ended, nor any address space: the embedder
+    /// can still look at the kernel and tear it down.
+    #[test]
+    fn smp_worker_panic_leaves_no_lock_poisoned() {
+        for held in [
+            PanicHolding::Shared,
+            PanicHolding::Vfs,
+            PanicHolding::Net,
+            PanicHolding::Pipes,
+            PanicHolding::Pollfds,
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let run = std::thread::spawn(move || {
+                let mut k = kernel_only();
+                k.set_ncpus(4);
+                k.panic_after_steps.store(40, Ordering::Relaxed);
+                k.panic_holding.store(held as u8, Ordering::Relaxed);
+                let mem = GuestMemory::new(0x1_0000, 16 * PAGE);
+                let mut program = vec![NR_CLONE, NR_CLONE];
+                program.extend(std::iter::repeat_n(NR_GETPID, 5000));
+                let res = k.run(ScriptVcpu::boxed(program), mem);
+                let poisoned: Vec<_> = k
+                    .own_locks()
+                    .into_iter()
+                    .filter(|(_, l)| l.is_poisoned())
+                    .map(|(name, _)| name)
+                    .collect();
+                assert!(poisoned.is_empty(), "{held:?}: {poisoned:?} poisoned");
+                assert!(
+                    k.shared
+                        .lock()
+                        .unwrap()
+                        .spaces
+                        .iter()
+                        .all(|s| !s.is_poisoned()),
+                    "{held:?}: an address space is poisoned"
+                );
+                // What an embedder looks at after a run.
+                let _ = (k.denials(), k.unsupported(), k.unsupported_subcommands());
+                drop(k);
+                let _ = tx.send(res.map_err(|e| e.to_string()));
+            });
+            let res = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the run ends rather than hangs");
+            run.join().expect("nothing panics after the run");
+            let err = res.expect_err("a panicked run is an error");
+            assert!(err.contains("injected SMP worker panic"), "{held:?}: {err}");
         }
     }
 
