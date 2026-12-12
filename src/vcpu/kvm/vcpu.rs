@@ -198,6 +198,19 @@ mod preempt {
 
     thread_local! {
         static THREAD: RefCell<Option<Thread>> = const { RefCell::new(None) };
+        /// This thread's id, once asked (`gettid` is a system call, and
+        /// [`Kick::entering`] wants it before every `KVM_RUN`).
+        static TID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The calling thread's id.
+    fn tid() -> u32 {
+        TID.with(|t| {
+            if t.get() == 0 {
+                t.set(sys::gettid());
+            }
+            t.get()
+        })
     }
 
     /// Before vcpu `id` enters `KVM_RUN` on this thread: the signal mask it
@@ -213,8 +226,7 @@ mod preempt {
                 let old = sys::block_signal(PREEMPT_SIG)
                     .and_then(|old| sys::block_signal(KICK_SIG).map(|_| old))
                     .ok();
-                let timer =
-                    old.and_then(|_| sys::ThreadTimer::new(PREEMPT_SIG, sys::gettid()).ok());
+                let timer = old.and_then(|_| sys::ThreadTimer::new(PREEMPT_SIG, tid()).ok());
                 Thread {
                     timer,
                     run_mask: old.map(|old| {
@@ -292,7 +304,7 @@ mod preempt {
         /// The calling thread is about to enter `KVM_RUN` with this vcpu:
         /// whether a kick is in already (the run is then to end at once).
         pub fn entering(&self) -> bool {
-            self.tid.store(sys::gettid(), Ordering::SeqCst);
+            self.tid.store(tid(), Ordering::SeqCst);
             self.kicked.load(Ordering::SeqCst)
         }
 
