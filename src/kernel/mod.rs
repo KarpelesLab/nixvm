@@ -4247,6 +4247,9 @@ impl Kernel {
                     if self.deliver_fault_signal(cx, fault, vcpu, mem) {
                         return Serviced::Resume;
                     }
+                    if self.fault_snapshot_wanted(cx, 7, addr, vcpu.pc()) {
+                        return Serviced::Blocked;
+                    }
                     self.die_of_signal(cx, 7, mem); // SIGBUS
                     return Serviced::Ended;
                 }
@@ -4296,6 +4299,9 @@ impl Kernel {
                     // The guest's RAM is used up: Linux's out-of-memory kill
                     // (of the task asking, as with `oom_kill_allocating_task`),
                     // not a segfault the program would be blamed for.
+                    if self.fault_snapshot_wanted(cx, 9, addr, vcpu.pc()) {
+                        return Serviced::Blocked;
+                    }
                     self.oom_kill_for_fault(cx, addr, mem);
                     Serviced::Ended
                 } else if vcpu.shadow_stale(mem, addr) {
@@ -4333,6 +4339,8 @@ impl Kernel {
                 ) {
                     // The guest caught it (JIT trap handler): run the handler.
                     Serviced::Resume
+                } else if self.fault_snapshot_wanted(cx, SIGSEGV as u32, addr, vcpu.pc()) {
+                    Serviced::Blocked
                 } else {
                     let what = format!(
                         "memory fault at {addr:#x} (write={write}, pc={:#x})",
@@ -4355,6 +4363,9 @@ impl Kernel {
                 if self.deliver_fault_signal(cx, fault, vcpu, mem) {
                     return Serviced::Resume; // guest's SIGILL handler (JIT trap)
                 }
+                if self.fault_snapshot_wanted(cx, SIGILL as u32, pc, pc) {
+                    return Serviced::Blocked;
+                }
                 let bytes = mem.read_vec(pc, 16).unwrap_or_default();
                 let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
                 let what = format!("illegal instruction at {pc:#x} [{}]", hex.join(" "));
@@ -4370,6 +4381,9 @@ impl Kernel {
                 if self.deliver_fault_signal(cx, fault, vcpu, mem) {
                     return Serviced::Resume;
                 }
+                if self.fault_snapshot_wanted(cx, SIGFPE as u32, pc, pc) {
+                    return Serviced::Blocked;
+                }
                 let what =
                     format!("arithmetic exception (vector {vector}, si_code {code}) at {pc:#x}");
                 self.report_fault(cx, SIGFPE as u32, what, vcpu, mem);
@@ -4383,6 +4397,10 @@ impl Kernel {
                 }
                 if self.deliver_fault_signal(cx, fault, vcpu, mem) {
                     return Serviced::Resume;
+                }
+                // (`si_addr` is 0 for a general protection fault.)
+                if self.fault_snapshot_wanted(cx, SIGSEGV as u32, 0, pc) {
+                    return Serviced::Blocked;
                 }
                 let what = format!("general protection fault at {pc:#x}");
                 self.report_fault(cx, SIGSEGV as u32, what, vcpu, mem);
@@ -4431,6 +4449,9 @@ impl Kernel {
                 }
                 if self.deliver_fault_signal(cx, fault, vcpu, mem) {
                     return Serviced::Resume;
+                }
+                if self.fault_snapshot_wanted(cx, SIGBUS as u32, addr, vcpu.pc()) {
+                    return Serviced::Blocked;
                 }
                 let what = format!(
                     "alignment fault at {addr:#x} (write={write}, pc={:#x})",

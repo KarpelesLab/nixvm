@@ -81,6 +81,15 @@ nixvm's schedulers already have such points: between two slices every task is
   again), and for a VM-wide time limit (the kill waits for the snapshot).
   `Kernel::snapshot_on_failure` (`--snapshot-on-failure`) takes it only for
   a failure: an exit status other than 0, a signal, a time limit.
+  **PID 1 dying of a fault** (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, or its
+  own out-of-memory kill, `SIGKILL`) with no handler for it is held the same
+  way: left on the faulting instruction, its registers those of the fault
+  (what a core dump holds), off the CPU until the snapshot is taken; then it
+  runs the instruction again, faults again and dies. The manifest's
+  `fault_addr` and `fault_pc` (keys 19, 20) say where; restored, it faults
+  again (`a_fault_that_kills_pid_1_leaves_a_failure_snapshot`,
+  `pid_1_killed_for_memory_leaves_a_failure_snapshot`: every backend, serial
+  and SMP).
 * **From outside** the process: the control socket (§ 5).
 
 A request is *new syscalls blocked* by construction: no task runs user code
@@ -737,9 +746,10 @@ nixvm restore build.nxs                  # PID 1 exits again (or takes its signa
 
 Limits: a process the out-of-memory killer kills takes its own way out (the
 snapshot is taken when PID 1 then fails because of it); PID 1 dying of a
-fault (`SIGSEGV`, `SIGBUS`, its own out-of-memory kill) isn't snapshotted
-(its vcpu is inside the fault's delivery), and `RunOutcome::snapshot` says
-so. Still to do: "snapshot when any process fails" (a hook on `wait`), and
+fault (`SIGSEGV`, `SIGBUS`, its own out-of-memory kill) is snapshotted on the
+faulting instruction (`snapshot info` prints `fault: PID 1 at <pc>, address
+<addr>`). A `SIGTRAP` (`int3`, a single step) with no debugger isn't: the
+instruction is behind it. Still to do: "snapshot when any process fails" (a hook on `wait`), and
 a core dump (`ELF core`) of a chosen task from a snapshot, for gdb.
 
 ## 9. The plan: areas and ownership

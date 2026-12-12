@@ -1131,6 +1131,12 @@ fn print_snapshot_report(rep: &nixvm::snapshot::report::Report) {
     if let Some(code) = m.exit_code {
         println!("  exit:    PID 1 exiting with {code}");
     }
+    if let (Some(addr), Some(pc)) = (m.fault_addr, m.fault_pc) {
+        println!(
+            "  fault:   PID 1 at {pc:#x}, address {addr:#x} ({})",
+            m.reason
+        );
+    }
     println!(
         "  machine: {} on {}, {} CPU(s) (of {}), {} MiB of RAM",
         m.arch,

@@ -2679,6 +2679,12 @@ impl GuestMemory {
             return false;
         }
         let va = self.base + (p as u64) * PAGE_SIZE;
+        // Not backed at all (demand paging found no frame for it): nothing to
+        // copy, and nothing resolved — reporting success here retried the
+        // store forever instead of the out-of-memory kill.
+        if self.space.translate(va, &self.phys).is_none() {
+            return false;
+        }
         self.icache_dirty |= self.prot[p].contains(Prot::EXEC);
         let mut fa = lock_fa(&self.fa, self.memcg);
         // Out of frames is a real fault: reporting success here would retry the

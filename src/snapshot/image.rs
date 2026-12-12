@@ -66,6 +66,11 @@ record! {
         /// What a restore needs from outside the snapshot (host directories,
         /// images, packages, URLs), for `snapshot info` (area filesystems).
         18 => needs: Vec<NeedSummary>,
+        /// For a snapshot taken as PID 1 died of a fault (`reason` names the
+        /// signal): the faulting address (`si_addr`).
+        19 => fault_addr: Option<u64>,
+        /// … and the faulting instruction, where PID 1's pc is.
+        20 => fault_pc: Option<u64>,
     }
 }
 

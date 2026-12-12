@@ -355,12 +355,15 @@ impl Report {
         let _ = writeln!(
             j,
             "  \"snapshot\": {{\"writer\": {}, \"container_version\": {}, \"created_ns\": {}, \
-             \"reason\": {}, \"exit_code\": {}, \"page_bytes\": {}, \"file_bytes\": {}}},",
+             \"reason\": {}, \"exit_code\": {}, \"fault_addr\": {}, \"fault_pc\": {}, \
+             \"page_bytes\": {}, \"file_bytes\": {}}},",
             js(&m.writer),
             self.container_version,
             m.created_ns,
             js(&m.reason),
             m.exit_code.map_or("null".into(), |c| c.to_string()),
+            m.fault_addr.map_or("null".into(), |c| c.to_string()),
+            m.fault_pc.map_or("null".into(), |c| c.to_string()),
             self.page_bytes,
             self.file_bytes,
         );

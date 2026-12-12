@@ -562,7 +562,8 @@ impl SandboxBuilder {
     /// succeeds. [`RunOutcome::snapshot`] says how it went. (A process the
     /// out-of-memory killer kills takes its own way out; the snapshot is
     /// taken when PID 1 fails because of it. PID 1 itself dying of a fault
-    /// — `SIGSEGV`, its own out-of-memory kill — isn't snapshotted.)
+    /// — `SIGSEGV`, `SIGBUS`, its own out-of-memory kill — is snapshotted
+    /// on the faulting instruction, the fault's address in the manifest.)
     #[must_use]
     pub fn snapshot_on_failure(mut self, path: impl Into<PathBuf>) -> Self {
         self.config.snapshot_on_failure = Some(SnapSink::Path(path.into()));
@@ -1669,7 +1670,7 @@ pub(crate) fn finish_exit_snapshot(
             "the run failed in a way that isn't snapshotted (exit code {}{})",
             out.exit_code,
             match out.signal {
-                Some(s) => format!(", PID 1 died of signal {s} in a fault"),
+                Some(s) => format!(", PID 1 died of signal {s}"),
                 None => String::new(),
             }
         )),

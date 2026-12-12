@@ -17,6 +17,8 @@ Manifest 15 memory
 Manifest 16 max_memory
 Manifest 17 resident_bytes
 Manifest 18 needs
+Manifest 19 fault_addr
+Manifest 20 fault_pc
 MachineImage 0 compat
 MachineImage 1 tasks
 MachineImage 2 spaces

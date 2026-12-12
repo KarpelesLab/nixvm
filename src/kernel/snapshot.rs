@@ -208,6 +208,8 @@ pub struct SnapshotOptions {
     /// restore can check all of it ([`RestoreOptions::verify`]). Reads them
     /// whole as the snapshot is taken.
     pub image_digests: bool,
+    /// PID 1 died of a fault: the address and the faulting instruction.
+    fault: Option<(u64, u64)>,
 }
 
 impl Default for SnapshotOptions {
@@ -216,6 +218,7 @@ impl Default for SnapshotOptions {
             compression: Compression::Lz4,
             reason: "request".into(),
             image_digests: false,
+            fault: None,
         }
     }
 }
@@ -811,7 +814,7 @@ impl Kernel {
         if pid != 1 {
             return false;
         }
-        self.hold_for_exit_snapshot(code != 0, || format!("exit {code}"))
+        self.hold_for_exit_snapshot(code != 0, || format!("exit {code}"), None)
     }
 
     /// Whether PID 1 is about to die of `sig` (a signal it doesn't handle)
@@ -821,19 +824,48 @@ impl Kernel {
         if tgid != 1 {
             return false;
         }
-        self.hold_for_exit_snapshot(true, || format!("signal {sig}"))
+        self.hold_for_exit_snapshot(true, || format!("signal {sig}"), None)
+    }
+
+    /// Whether PID 1 is about to die of a fault — `sig` (`SIGSEGV`,
+    /// `SIGBUS`, `SIGILL`, `SIGFPE`, or `SIGKILL` for its own out-of-memory
+    /// kill) at `addr`, the faulting instruction at `pc` — and a snapshot is
+    /// wanted first. Then the task is left as a core dump would see it: on
+    /// the faulting instruction, its registers those of the fault, nothing
+    /// pending; it's taken off the CPU, and runs that instruction (and
+    /// faults, and dies) again once the snapshot is taken — as a restore of
+    /// it does.
+    pub(super) fn fault_snapshot_wanted(
+        &self,
+        cx: &mut super::ServiceCtx,
+        sig: u32,
+        addr: u64,
+        pc: u64,
+    ) -> bool {
+        if cx.cur.tgid != 1
+            || !self.hold_for_exit_snapshot(true, || format!("signal {sig}"), Some((addr, pc)))
+        {
+            return false;
+        }
+        cx.yield_now = true;
+        true
     }
 
     /// Whether a VM-wide time limit is about to end the run (`what`: `wall`
     /// or `cpu`) and a snapshot is wanted first: the kill then waits for it.
     pub(super) fn limit_snapshot_wanted(&self, what: &str) -> bool {
-        self.hold_for_exit_snapshot(true, || format!("{what}-time limit"))
+        self.hold_for_exit_snapshot(true, || format!("{what}-time limit"), None)
     }
 
     /// The at-exit snapshot's trigger: a request is made for it if one is
     /// wanted (`failed`: the run is failing), and whatever is held for it
     /// stays held (`true`) until it has been taken.
-    fn hold_for_exit_snapshot(&self, failed: bool, reason: impl FnOnce() -> String) -> bool {
+    fn hold_for_exit_snapshot(
+        &self,
+        failed: bool,
+        reason: impl FnOnce() -> String,
+        fault: Option<(u64, u64)>,
+    ) -> bool {
         let mut st = self.snap.state.lock().unwrap();
         if st.at_exit_in_flight {
             return true;
@@ -847,6 +879,7 @@ impl Kernel {
         }
         let (sink, mut opts) = st.at_exit.take().expect("checked");
         opts.reason = reason();
+        opts.fault = fault;
         let id = st.next_id;
         st.next_id += 1;
         st.request = Some(Request {
@@ -1503,6 +1536,8 @@ impl Kernel {
                 .reason
                 .strip_prefix("exit ")
                 .and_then(|c| c.parse().ok()),
+            fault_addr: opts.fault.map(|f| f.0),
+            fault_pc: opts.fault.map(|f| f.1),
             resident_bytes: (plan.pages()
                 + mem_cap.resident_pages()
                 + shm_frames.iter().map(|(_, f)| f.len() as u64).sum::<u64>())

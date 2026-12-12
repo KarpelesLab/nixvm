@@ -58,6 +58,8 @@ fn built() -> Option<&'static Path> {
             "snap_hwbp",
             "smp_traps",
             "snap_events",
+            "snap_fault",
+            "snap_oom",
             "snap_unix",
             "snap_pty",
             "snap_ipc",
@@ -2032,3 +2034,112 @@ fn _uses(_: &dyn MountFs) {}
 /// aarch64 and 32-bit ARM guests (area arm).
 #[path = "snapshot_arm/mod.rs"]
 mod arm;
+
+/// A failure snapshot of a machine whose PID 1 dies of a fault (`what`:
+/// the program) on `from` with `ncpus`: the run's exit code and the
+/// snapshot.
+fn fault_snapshot(elf: &[u8], from: &str, ncpus: usize, mem: u64) -> Option<(i32, Vec<u8>)> {
+    let b = backend(from)?;
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem: guest,
+        out,
+        _backend,
+    } = boot_with(elf, b, Resources::new(ncpus, mem));
+    let snap = Out::default();
+    kernel.snapshot_on_failure(Box::new(snap.clone()), SnapshotOptions::default());
+    let code = kernel.run(vcpu, guest).unwrap();
+    assert!(out.text().starts_with("ready\n"), "{}", out.text());
+    assert!(!out.text().contains("survived"), "{}", out.text());
+    kernel
+        .snapshot_at_exit_result()
+        .expect("a snapshot")
+        .expect("taken");
+    let bytes = snap.0.lock().unwrap().clone();
+    Some((code, bytes))
+}
+
+/// PID 1 dying of a fault leaves a failure snapshot: PID 1 on the faulting
+/// instruction (as a core dump has it), the signal and the fault's address
+/// in the manifest, its child and files there. Restored on any backend it
+/// faults again, at the same instruction, and dies of the same signal.
+#[test]
+fn a_fault_that_kills_pid_1_leaves_a_failure_snapshot() {
+    let Some(elf) = program("snap_fault") else {
+        return;
+    };
+    let mut configs: Vec<(&str, usize)> = backends().into_iter().map(|b| (b, 1)).collect();
+    configs.extend([("kvm", 2), ("interp", 2)]);
+    for (from, ncpus) in configs {
+        let Some((code, bytes)) = fault_snapshot(&elf, from, ncpus, 256 << 20) else {
+            continue;
+        };
+        assert_eq!(code, 128 + 11, "{from} x{ncpus}");
+        let info = nixvm::snapshot::info(&bytes[..]).unwrap();
+        let m = &info.manifest;
+        assert_eq!(m.reason, "signal 11", "{from} x{ncpus}");
+        assert_eq!(m.fault_addr, Some(0x1234), "{from} x{ncpus}");
+        let pc = m.fault_pc.expect("the faulting instruction");
+        let rep = nixvm::snapshot::report::report(&bytes[..]).unwrap();
+        let p1 = rep.processes.iter().find(|p| p.pid == 1).unwrap();
+        assert_eq!(p1.exit.and_then(|e| e.signal), Some(11));
+        assert!(rep.processes.iter().any(|p| p.ppid == 1), "the child");
+        let file = nixvm::snapshot::extract_file(&bytes[..], "/tmp/fault.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(file, b"before the fault\n");
+        // Restored, it runs the store again: the same fault, at the same
+        // instruction (a failure snapshot of the restored run says so).
+        for to in backends() {
+            let Some((opts, how)) = restore_opts(&bytes, from, to) else {
+                continue;
+            };
+            let mut r = Kernel::restore(&bytes[..], opts).expect("restore");
+            let out = Out::default();
+            r.kernel.set_stdout(Box::new(out.clone()));
+            r.kernel.set_stderr(Box::new(out.clone()));
+            r.kernel.set_stdin(Box::new(std::io::empty()));
+            let again = Out::default();
+            r.kernel
+                .snapshot_on_failure(Box::new(again.clone()), SnapshotOptions::default());
+            let code = r.kernel.resume().expect("resume");
+            assert_eq!(code, 128 + 11, "{from} x{ncpus} -> {to}");
+            assert!(!out.text().contains("survived"));
+            r.kernel.snapshot_at_exit_result().unwrap().unwrap();
+            let again = again.0.lock().unwrap().clone();
+            let m2 = nixvm::snapshot::info(&again[..]).unwrap().manifest;
+            assert_eq!(
+                (m2.reason.as_str(), m2.fault_addr, m2.fault_pc),
+                ("signal 11", Some(0x1234), Some(pc)),
+                "{from} x{ncpus} -> {to}"
+            );
+            eprintln!("snap_fault: {from} x{ncpus} -> {to}: ok{how}");
+        }
+    }
+}
+
+/// PID 1's own out-of-memory kill is a failure snapshot too (`signal 9`,
+/// at the page it wanted), and restored it runs out of memory again.
+#[test]
+fn pid_1_killed_for_memory_leaves_a_failure_snapshot() {
+    let Some(elf) = program("snap_oom") else {
+        return;
+    };
+    for from in backends() {
+        let Some((code, bytes)) = fault_snapshot(&elf, from, 1, 64 << 20) else {
+            continue;
+        };
+        assert_eq!(code, 128 + 9, "{from}");
+        let m = nixvm::snapshot::info(&bytes[..]).unwrap().manifest;
+        assert_eq!(m.reason, "signal 9", "{from}");
+        assert!(m.fault_addr.is_some() && m.fault_pc.is_some(), "{from}");
+        let Some((opts, how)) = restore_opts(&bytes, from, from) else {
+            continue;
+        };
+        let (code, rest) = restore_and_run_with(&bytes, opts);
+        assert_eq!(code, 128 + 9, "{from}: {rest}");
+        assert!(!rest.contains("survived"));
+        eprintln!("snap_oom: {from} -> {from}: ok{how}");
+    }
+}
