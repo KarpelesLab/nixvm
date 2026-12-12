@@ -355,6 +355,7 @@ pub struct Passthrough {
     /// What walks found at unchanging paths, by the path walked.
     walks: std::sync::Mutex<Walks>,
     /// The mount root could only be opened `O_PATH` (see [`Self::root_fd`]).
+    #[cfg(any(target_os = "linux", nixvm_linux))]
     root_path_only: std::sync::atomic::AtomicBool,
     /// Files the host lets no one open for writing (see [`Writers`]), open.
     writers: Writers,
@@ -551,6 +552,7 @@ impl Passthrough {
             unchanging: None,
             memo: Memo::default(),
             walks: std::sync::Mutex::default(),
+            #[cfg(any(target_os = "linux", nixvm_linux))]
             root_path_only: std::sync::atomic::AtomicBool::new(false),
             writers: Writers::default(),
             ioctls: None,
@@ -571,6 +573,7 @@ impl Passthrough {
             unchanging: None,
             memo: Memo::default(),
             walks: std::sync::Mutex::default(),
+            #[cfg(any(target_os = "linux", nixvm_linux))]
             root_path_only: std::sync::atomic::AtomicBool::new(false),
             writers: Writers::default(),
             ioctls: None,
@@ -896,6 +899,7 @@ impl Passthrough {
     /// `O_PATH` on Linux instead — enough to walk from, `stat` and look
     /// names up in, though not to list.
     fn root_fd(&self) -> io::Result<OwnedFd> {
+        #[cfg(any(target_os = "linux", nixvm_linux))]
         use std::sync::atomic::Ordering::Relaxed;
         let open = |flags| {
             fs::OpenOptions::new()

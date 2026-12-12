@@ -3207,6 +3207,10 @@ impl Kernel {
 
     /// Sleep `ns` with nothing to run — waiting on the host descriptors a
     /// task waits on, if any, so that their events end it early.
+    #[cfg_attr(
+        not(all(nixvm_linux, target_arch = "x86_64")),
+        allow(clippy::unused_self)
+    )]
     fn idle_sleep(&self, ns: u64) {
         #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
         if self.nvidia_idle(ns) {
