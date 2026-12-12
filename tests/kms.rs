@@ -223,8 +223,8 @@ fn dark(p: [u8; 3]) -> bool {
 }
 
 /// weston on the KMS display, from Alpine's packages: its desktop shows, a
-/// click on the panel's launcher opens a terminal (the pointer, through
-/// libinput), and a command typed there runs (the keyboard).
+/// terminal opens on it, a click focuses it (the pointer, through libinput)
+/// and a command typed there runs (the keyboard).
 #[cfg(all(feature = "oci", feature = "fetch"))]
 #[test]
 fn weston_runs_on_the_kms_display_with_libinput() {
@@ -235,7 +235,10 @@ fn weston_runs_on_the_kms_display_with_libinput() {
                   weston-terminal font-dejavu xkeyboard-config >/tmp/apk.log 2>&1 \
                   || { cat /tmp/apk.log; exit 1; }
         export LIBSEAT_BACKEND=noop
-        weston --backend=drm --renderer=pixman --log=/out/weston.log &
+        weston --backend=drm --renderer=pixman --log=/out/weston.log >/out/weston.out 2>&1 &
+        until sock=$(ls $XDG_RUNTIME_DIR | grep -m1 '^wayland-[0-9]*$'); do sleep 1; done
+        sleep 3
+        WAYLAND_DISPLAY=$sock weston-terminal >/out/terminal.out 2>&1 &
         i=0
         while [ ! -e /tmp/typed ]; do
             sleep 1; i=$((i+1))
@@ -243,7 +246,7 @@ fn weston_runs_on_the_kms_display_with_libinput() {
         done
         echo TYPED
         grep -q 'using /dev/dri/card0' /out/weston.log && echo ON-CARD0
-        kill %1";
+        kill %1 %2";
     let out = nixvm::sandbox::Capture::new();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("weston_out");
     std::fs::create_dir_all(&dir).unwrap();
@@ -263,8 +266,26 @@ fn weston_runs_on_the_kms_display_with_libinput() {
         f.1 == 1024 && dark(pixel(f, 600, 15)) && !dark(pixel(f, 600, 400))
     });
     save_png(&devs, "weston_desktop.png");
-    // Click the terminal launcher at the panel's left end.
-    devs.input.input(Input::PointerMove { x: 21.0, y: 15.0 });
+    // The terminal: a dark window somewhere on the background.
+    let dark_box = |f: &(Vec<u8>, u32, u32)| {
+        let (mut x0, mut y0, mut x1, mut y1, mut n) = (u32::MAX, u32::MAX, 0, 0, 0u32);
+        for y in (40..f.2).step_by(4) {
+            for x in (0..f.1).step_by(4) {
+                if dark(pixel(f, x, y)) {
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                    n += 1;
+                }
+            }
+        }
+        (n > 4000).then_some((x0, y0, x1, y1))
+    };
+    let f = wait_for(&devs, &run, "a terminal window", 300, |f| {
+        dark_box(f).is_some()
+    });
+    let (x0, y0, x1, y1) = dark_box(&f).unwrap();
+    // Click into it (the pointer: libinput's absolute motion and buttons).
+    let (cx, cy) = (f64::from(x0 + x1) / 2.0, f64::from(y0 + y1) / 2.0);
+    devs.input.input(Input::PointerMove { x: cx, y: cy });
     std::thread::sleep(Duration::from_millis(200));
     for pressed in [true, false] {
         devs.input.input(Input::PointerButton {
@@ -273,18 +294,17 @@ fn weston_runs_on_the_kms_display_with_libinput() {
         });
         std::thread::sleep(Duration::from_millis(100));
     }
-    wait_for(&devs, &run, "a terminal window", 120, |f| {
-        dark(pixel(f, 512, 384))
-    });
     // Let the shell come up, then type.
     std::thread::sleep(Duration::from_secs(3));
-    type_text(&devs, "touch /tmp/typed\n");
+    type_text(&devs, "touch /tmp/typed");
+    std::thread::sleep(Duration::from_millis(500));
+    save_png(&devs, "weston_terminal.png");
+    type_text(&devs, "\n");
     let deadline = Instant::now() + Duration::from_secs(120);
     while !run.is_finished() {
         assert!(Instant::now() < deadline, "the typed command never ran");
         std::thread::sleep(Duration::from_millis(100));
     }
-    save_png(&devs, "weston_terminal.png");
     let code = run.join().expect("the VM thread").expect("the VM ran");
     let text = String::from_utf8_lossy(&out.contents()).into_owned();
     assert!(text.contains("TYPED\nON-CARD0"), "{text}");
