@@ -240,7 +240,7 @@ fn xterm_takes_typed_input() {
     );
     // xterm's black fills the screen, its text in white.
     until_shown(&mut c, &run, "xterm's text", |fb| {
-        fb[(H - 1) * W + (W - 1)] == [0, 0, 0] && fb.iter().any(|p| *p == [0xff, 0xff, 0xff])
+        fb[(H - 1) * W + (W - 1)] == [0, 0, 0] && fb.contains(&[0xff, 0xff, 0xff])
     });
     for b in b"hello\r" {
         press(&mut c, if *b == b'\r' { 0xff0d } else { u32::from(*b) });

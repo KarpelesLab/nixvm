@@ -477,7 +477,12 @@ impl Property {
         if self.format != 32 {
             return Vec::new();
         }
-        self.value.chunks_exact(4).map(|c| u32_at(c, 0)).collect()
+        self.value
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect()
     }
 
     /// Its value as text (Latin-1 for `STRING`, else UTF-8).

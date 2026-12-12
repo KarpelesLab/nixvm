@@ -691,10 +691,10 @@ impl Xwm {
             if changed && w.managed {
                 self.place(comp, win);
             }
-        } else if ty == self.atom(A::NetActiveWindow) {
-            if self.windows.get(&win).is_some_and(|w| w.managed) {
-                comp.xwl_raise(win);
-            }
+        } else if ty == self.atom(A::NetActiveWindow)
+            && self.windows.get(&win).is_some_and(|w| w.managed)
+        {
+            comp.xwl_raise(win);
         }
     }
 
@@ -1074,37 +1074,36 @@ impl Xwm {
         }
         self.focused = want;
         let active = self.atom(A::NetActiveWindow);
-        match want.and_then(|w| self.windows.get(&w).map(|x| (w, x))) {
-            Some((win, w)) => {
-                let take = w.protocols.contains(&self.atom(A::WmTakeFocus));
-                if !w.no_input {
-                    self.req(req::set_input_focus(win, 0));
-                }
-                if take {
-                    let ev = xproto::client_message(
-                        win,
-                        self.atom(A::WmProtocols),
-                        [self.atom(A::WmTakeFocus), 0, 0, 0, 0],
-                    );
-                    self.req(req::send_event(false, win, 0, &ev));
-                }
-                self.req(req::change_property32(
-                    self.root,
-                    active,
-                    atom::WINDOW,
-                    &[win],
-                ));
-            }
-            None => {
-                self.req(req::set_input_focus(0, 0));
-                self.req(req::change_property32(
-                    self.root,
-                    active,
-                    atom::WINDOW,
-                    &[0],
-                ));
-            }
+        let Some((win, w)) = want.and_then(|w| self.windows.get(&w).map(|x| (w, x))) else {
+            self.req(req::set_input_focus(0, 0));
+            self.req(req::change_property32(
+                self.root,
+                active,
+                atom::WINDOW,
+                &[0],
+            ));
+            return;
+        };
+        // ICCCM: the input hint says whether to set the focus, WM_TAKE_FOCUS
+        // whether to ask the client to.
+        let take = w.protocols.contains(&self.atom(A::WmTakeFocus));
+        if !w.no_input {
+            self.req(req::set_input_focus(win, 0));
         }
+        if take {
+            let ev = xproto::client_message(
+                win,
+                self.atom(A::WmProtocols),
+                [self.atom(A::WmTakeFocus), 0, 0, 0, 0],
+            );
+            self.req(req::send_event(false, win, 0, &ev));
+        }
+        self.req(req::change_property32(
+            self.root,
+            active,
+            atom::WINDOW,
+            &[win],
+        ));
     }
 
     fn sync_stacking(&mut self, comp: &Compositor) {

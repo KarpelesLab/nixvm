@@ -124,6 +124,7 @@ pub enum RootSource {
 const DEFAULT_MEM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// A fully-specified sandbox run.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct Config {
     /// argv of the command to run inside the sandbox.
