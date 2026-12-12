@@ -7,7 +7,7 @@
 //! chunk  = header (24 bytes) payload (stored_len bytes)
 //! header = kind      u32 LE   what the payload is (see `kind`)
 //!          flags     u16 LE   bit 0: critical
-//!          codec     u8       0 stored, 1 LZ4 block
+//!          codec     u8       0 stored, 1 LZ4 block, 2 zstd frame
 //!          reserved  u8       0
 //!          raw_len   u32 LE   payload length once decoded
 //!          stored_len u32 LE  payload length in the file
@@ -28,8 +28,20 @@
 //!   refuses a version newer than its own.
 //! * The last chunk is [`kind::END`]: a stream that stops before it was
 //!   truncated.
+//!
+//! A snapshot may end with a digest ([`kind::DIGEST`], just before the end
+//! chunk): the SHA-256 of every byte before it, from the magic on. A writer
+//! that adds one says so in the manifest (the first chunk, so a reader
+//! knows before it reads on), and a [`Reader`] then hashes what it reads and
+//! refuses a stream whose digest doesn't match or is missing. An older
+//! reader skips the chunk (it isn't critical).
 
 use std::io::{self, Read, Write};
+
+use purecrypto::hash::{Digest, Sha256};
+
+use super::image::{DigestImage, Manifest};
+use super::rec::{self, Bytes};
 
 /// What a snapshot starts with: `\x89` (not ASCII, not UTF-8), the name, and
 /// a newline, so a text-mode transfer that mangles bytes is caught at once.
@@ -86,6 +98,10 @@ pub mod kind {
     /// ([`crate::snapshot::image::NsImage`]): after the task state, before
     /// the filesystems; only when the machine has any.
     pub const NAMESPACES: u32 = 40;
+    /// The SHA-256 of the stream before it
+    /// ([`crate::snapshot::image::DigestImage`]): just before [`END`], when
+    /// the manifest says there is one.
+    pub const DIGEST: u32 = 7;
     /// The end of the snapshot ([`crate::snapshot::image::End`]).
     pub const END: u32 = 0x7fff_ffff;
 
@@ -104,6 +120,7 @@ pub mod kind {
         (FILES, "FILES"),
         (SYSV_SHM_PAGES, "SYSV_SHM_PAGES"),
         (NAMESPACES, "NAMESPACES"),
+        (DIGEST, "DIGEST"),
         (END, "END"),
     ];
 
@@ -129,6 +146,8 @@ pub enum Codec {
     Stored,
     /// One LZ4 block (compcol's, the reference format).
     Lz4,
+    /// One zstd frame (RFC 8878).
+    Zstd,
 }
 
 impl Codec {
@@ -136,6 +155,7 @@ impl Codec {
         match self {
             Self::Stored => 0,
             Self::Lz4 => 1,
+            Self::Zstd => 2,
         }
     }
 }
@@ -150,6 +170,32 @@ pub enum Compression {
     /// running machine is not slowed down by it, and good on page data.
     #[default]
     Lz4,
+    /// zstd where it makes the chunk smaller: slower to write, smaller (an
+    /// archived failure report, a checkpoint kept for long). Each chunk is
+    /// one frame, decoded on its own.
+    Zstd,
+}
+
+/// A running SHA-256 of a stream (its state isn't worth printing).
+#[derive(Clone)]
+struct Hasher(Sha256);
+
+impl std::fmt::Debug for Hasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hasher(sha256)")
+    }
+}
+
+impl Hasher {
+    fn new() -> Self {
+        Self(Sha256::new())
+    }
+    fn update(&mut self, b: &[u8]) {
+        self.0.update(b);
+    }
+    fn finalize(self) -> [u8; 32] {
+        self.0.finalize()
+    }
 }
 
 fn crc32(parts: &[&[u8]]) -> u32 {
@@ -171,20 +217,39 @@ pub struct Writer<W: Write> {
     compression: Compression,
     chunks: u64,
     scratch: Vec<u8>,
+    /// Everything written so far, hashed, when the stream ends with a
+    /// digest.
+    digest: Option<Hasher>,
 }
 
 impl<W: Write> Writer<W> {
     /// Start a container on `w`: writes the magic and version.
-    pub fn new(mut w: W, compression: Compression) -> io::Result<Self> {
-        w.write_all(MAGIC)?;
-        w.write_all(&CONTAINER_VERSION.to_le_bytes())?;
-        w.write_all(&0u32.to_le_bytes())?;
-        Ok(Self {
+    pub fn new(w: W, compression: Compression) -> io::Result<Self> {
+        Self::with_digest(w, compression, false)
+    }
+
+    /// [`Writer::new`], and with `digest` the stream's SHA-256 goes in a
+    /// [`kind::DIGEST`] chunk before the end ([`Writer::finish`]).
+    pub fn with_digest(w: W, compression: Compression, digest: bool) -> io::Result<Self> {
+        let mut out = Self {
             w,
             compression,
             chunks: 0,
             scratch: Vec::new(),
-        })
+            digest: digest.then(Hasher::new),
+        };
+        let mut head = [0u8; 24];
+        head[..16].copy_from_slice(MAGIC);
+        head[16..20].copy_from_slice(&CONTAINER_VERSION.to_le_bytes());
+        out.put(&head)?;
+        Ok(out)
+    }
+
+    fn put(&mut self, b: &[u8]) -> io::Result<()> {
+        if let Some(h) = self.digest.as_mut() {
+            h.update(b);
+        }
+        self.w.write_all(b)
     }
 
     /// Write one chunk of `kind` holding `payload` (at most [`MAX_CHUNK`]
@@ -195,14 +260,28 @@ impl<W: Write> Writer<W> {
             .filter(|&n| n <= MAX_CHUNK)
             .ok_or_else(|| bad("snapshot chunk too large"))?;
         let mut codec = Codec::Stored;
-        if self.compression == Compression::Lz4 && payload.len() >= 64 {
-            compcol::lz4::block::encode_block(payload, &mut self.scratch);
-            if self.scratch.len() < payload.len() {
-                codec = Codec::Lz4;
+        if payload.len() >= 64 {
+            match self.compression {
+                Compression::None => {}
+                Compression::Lz4 => {
+                    compcol::lz4::block::encode_block(payload, &mut self.scratch);
+                    if self.scratch.len() < payload.len() {
+                        codec = Codec::Lz4;
+                    }
+                }
+                Compression::Zstd => {
+                    if let Ok(z) = compcol::vec::compress_to_vec::<compcol::zstd::Zstd>(payload)
+                        && z.len() < payload.len()
+                    {
+                        self.scratch = z;
+                        codec = Codec::Zstd;
+                    }
+                }
             }
         }
+        let scratch = std::mem::take(&mut self.scratch);
         let stored: &[u8] = match codec {
-            Codec::Lz4 => &self.scratch,
+            Codec::Lz4 | Codec::Zstd => &scratch,
             Codec::Stored => payload,
         };
         let mut hdr = [0u8; 24];
@@ -215,8 +294,9 @@ impl<W: Write> Writer<W> {
         hdr[16..20].copy_from_slice(&crc32(&[payload]).to_le_bytes());
         let hdr_crc = crc32(&[&hdr[..20]]);
         hdr[20..24].copy_from_slice(&hdr_crc.to_le_bytes());
-        self.w.write_all(&hdr)?;
-        self.w.write_all(stored)?;
+        let r = self.put(&hdr).and_then(|()| self.put(stored));
+        self.scratch = scratch;
+        r?;
         self.chunks += 1;
         Ok(())
     }
@@ -230,6 +310,13 @@ impl<W: Write> Writer<W> {
     /// End the container with [`kind::END`] (whose payload is `end`) and hand
     /// the stream back, flushed.
     pub fn finish(mut self, end: &[u8]) -> io::Result<W> {
+        if let Some(h) = self.digest.take() {
+            let d = DigestImage {
+                alg: "sha256".into(),
+                digest: Bytes(h.finalize().to_vec()),
+            };
+            self.chunk(kind::DIGEST, false, &rec::to_vec(&d))?;
+        }
         self.chunk(kind::END, true, end)?;
         self.w.flush()?;
         Ok(self.w)
@@ -250,6 +337,14 @@ pub struct Reader<R: Read> {
     r: R,
     version: u32,
     ended: bool,
+    /// The container's head and the first chunk's bytes, until it's known
+    /// whether the stream has a digest to check.
+    head: Option<Vec<u8>>,
+    /// What's been read so far, hashed, when the manifest says the stream
+    /// ends with a digest.
+    hasher: Option<Hasher>,
+    /// The digest, once checked.
+    verified: Option<[u8; 32]>,
 }
 
 impl<R: Read> Reader<R> {
@@ -279,7 +374,23 @@ impl<R: Read> Reader<R> {
             r,
             version,
             ended: false,
+            head: Some(head.to_vec()),
+            hasher: None,
+            verified: None,
         })
+    }
+
+    /// The stream's SHA-256, once a [`kind::DIGEST`] chunk has been read
+    /// and matched what came before it.
+    #[must_use]
+    pub fn verified_digest(&self) -> Option<[u8; 32]> {
+        self.verified
+    }
+
+    /// Whether the stream must end with a digest (its manifest says so).
+    #[must_use]
+    pub fn expects_digest(&self) -> bool {
+        self.hasher.is_some() || self.verified.is_some()
     }
 
     /// The container's framing version.
@@ -318,14 +429,28 @@ impl<R: Read> Reader<R> {
         self.r
             .read_exact(&mut stored)
             .map_err(|_| bad("snapshot truncated (in a chunk)"))?;
+        // The digest covers what came before its own chunk.
+        let before = (kind == kind::DIGEST)
+            .then(|| self.hasher.clone().map(Hasher::finalize))
+            .flatten();
+        if let Some(h) = self.hasher.as_mut() {
+            h.update(&hdr);
+            h.update(&stored);
+        }
+        let first = self.head.take();
         let data = match codec {
-            0 => stored,
+            0 => stored.clone(),
             1 => {
                 let mut out = Vec::with_capacity(raw_len as usize);
                 compcol::lz4::block::decode_block(&stored, &mut out, raw_len as usize)
                     .map_err(|e| bad(format!("snapshot corrupt (LZ4: {e:?})")))?;
                 out
             }
+            2 => compcol::vec::decompress_to_vec_capped::<compcol::zstd::Zstd>(
+                &stored,
+                u64::from(raw_len),
+            )
+            .map_err(|e| bad(format!("snapshot corrupt (zstd: {e:?})")))?,
             other => {
                 return Err(bad(format!(
                     "snapshot chunk compressed with codec {other}, which this nixvm doesn't know"
@@ -335,7 +460,39 @@ impl<R: Read> Reader<R> {
         if data.len() != raw_len as usize || crc32(&[&data]) != crc {
             return Err(bad("snapshot corrupt (chunk checksum)"));
         }
+        // The first chunk is the manifest: whether a digest ends the
+        // stream, so whether to hash it from the start.
+        if let Some(mut head) = first
+            && kind == kind::MANIFEST
+            && rec::from_slice::<Manifest>(&data).is_ok_and(|m| m.digest)
+        {
+            let mut h = Hasher::new();
+            head.extend_from_slice(&hdr);
+            head.extend_from_slice(&stored);
+            h.update(&head);
+            self.hasher = Some(h);
+        }
+        if kind == kind::DIGEST && self.expects_digest() {
+            let d: DigestImage = rec::from_slice(&data)
+                .map_err(|e| bad(format!("snapshot corrupt (digest: {e})")))?;
+            if d.alg != "sha256" {
+                return Err(bad(format!(
+                    "snapshot digest by `{}`, which this nixvm doesn't know",
+                    d.alg
+                )));
+            }
+            match before {
+                Some(b) if b[..] == d.digest.0[..] => {
+                    self.verified = Some(b);
+                    self.hasher = None;
+                }
+                _ => return Err(bad("snapshot corrupt (its SHA-256 digest doesn't match)")),
+            }
+        }
         if kind == kind::END {
+            if self.hasher.is_some() {
+                return Err(bad("snapshot corrupt (its digest is missing)"));
+            }
             self.ended = true;
         }
         Ok(Some(Chunk {
@@ -373,7 +530,7 @@ mod tests {
         let noise: Vec<u8> = (0..500u32)
             .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
             .collect();
-        for comp in [Compression::None, Compression::Lz4] {
+        for comp in [Compression::None, Compression::Lz4, Compression::Zstd] {
             let bytes = write(
                 comp,
                 &[
@@ -383,7 +540,7 @@ mod tests {
                     (kind::PAGES, true, Vec::new()),
                 ],
             );
-            if comp == Compression::Lz4 {
+            if comp != Compression::None {
                 assert!(bytes.len() < 8192, "a page of one byte compresses");
             }
             let got = read_all(&bytes).unwrap();

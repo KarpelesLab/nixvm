@@ -28,6 +28,9 @@ pub struct Report {
     pub page_bytes: u64,
     /// Bytes of file contents (in-memory filesystems).
     pub file_bytes: u64,
+    /// The snapshot's SHA-256, checked as it was read: `None` if it has
+    /// none.
+    pub digest: Option<[u8; 32]>,
 }
 
 /// One process of a [`Report`].
@@ -84,6 +87,16 @@ pub struct Entry {
     pub mtime: i64,
     /// A symlink's target.
     pub target: String,
+}
+
+/// `b` in lowercase hex.
+#[must_use]
+pub fn hex(b: &[u8]) -> String {
+    use std::fmt::Write as _;
+    b.iter().fold(String::new(), |mut s, x| {
+        let _ = write!(s, "{x:02x}");
+        s
+    })
 }
 
 /// Read a snapshot (`r`) for a report: every chunk is checked on the way.
@@ -252,6 +265,7 @@ pub fn report(r: impl Read) -> Result<Report, SnapshotError> {
         out.processes.push(p);
     }
     out.processes.sort_by_key(|p| p.pid);
+    out.digest = reader.verified_digest();
     Ok(out)
 }
 
@@ -356,7 +370,7 @@ impl Report {
             j,
             "  \"snapshot\": {{\"writer\": {}, \"container_version\": {}, \"created_ns\": {}, \
              \"reason\": {}, \"exit_code\": {}, \"fault_addr\": {}, \"fault_pc\": {}, \
-             \"page_bytes\": {}, \"file_bytes\": {}}},",
+             \"page_bytes\": {}, \"file_bytes\": {}, \"sha256\": {}}},",
             js(&m.writer),
             self.container_version,
             m.created_ns,
@@ -366,6 +380,7 @@ impl Report {
             m.fault_pc.map_or("null".into(), |c| c.to_string()),
             self.page_bytes,
             self.file_bytes,
+            self.digest.map_or("null".into(), |d| js(&hex(&d))),
         );
         let _ = writeln!(
             j,

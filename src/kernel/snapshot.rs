@@ -208,6 +208,9 @@ pub struct SnapshotOptions {
     /// restore can check all of it ([`RestoreOptions::verify`]). Reads them
     /// whole as the snapshot is taken.
     pub image_digests: bool,
+    /// End the snapshot with a SHA-256 digest of it all, which a restore
+    /// and `snapshot info` check (and a damaged or altered snapshot fails).
+    pub digest: bool,
     /// PID 1 died of a fault: the address and the faulting instruction.
     fault: Option<(u64, u64)>,
 }
@@ -218,6 +221,7 @@ impl Default for SnapshotOptions {
             compression: Compression::Lz4,
             reason: "request".into(),
             image_digests: false,
+            digest: false,
             fault: None,
         }
     }
@@ -1549,6 +1553,7 @@ impl Kernel {
                 .reason
                 .strip_prefix("exit ")
                 .and_then(|c| c.parse().ok()),
+            digest: opts.digest,
             fault_addr: opts.fault.map(|f| f.0),
             fault_pc: opts.fault.map(|f| f.1),
             resident_bytes: (plan.pages()
@@ -1559,7 +1564,7 @@ impl Kernel {
         };
 
         // Now write it all, streaming the bulk.
-        let mut out = SnapshotWriter::new(w, opts.compression)?;
+        let mut out = SnapshotWriter::with_digest(w, opts.compression, opts.digest)?;
         out.record(kind::MANIFEST, true, &manifest)?;
         out.record(kind::MACHINE, true, &machine)?;
         if let Some(ts) = &task_state {

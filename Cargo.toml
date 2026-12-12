@@ -146,13 +146,15 @@ rsurl = { version = "0.1.22", optional = true, default-features = false, feature
 # — the OS natively, `crypto.getRandomValues` in the browser through its
 # `purecrypto.random_get` import. `oci-net` adds its TLS client and CA roots.
 purecrypto = { version = "0.10.6", default-features = false, features = ["rng"] }
-# Compression collection: always its LZ4 block codec and CRC-32, which the
-# snapshot container (src/snapshot) compresses and checks its chunks with;
+# Compression collection: always its LZ4 block codec, zstd (encoder and
+# decoder, pure Rust) and CRC-32, which the snapshot container (src/snapshot)
+# compresses and checks its chunks with;
 # `targz` adds its gzip decoder (a pure-Rust inflate). Builds for wasm32. Same
 # crate `fstool` uses.
 compcol = { version = "0.7.9", default-features = false, features = [
     "alloc",
     "lz4",
+    "zstd",
     "checksum",
 ] }
 # CBOR (RFC 8949) for snapshot records (src/snapshot): no_std + alloc, no

@@ -1099,7 +1099,7 @@ fn cmd_snapshot(args: &[String]) -> ExitCode {
                 "usage: nixvm snapshot info [--json] <file>\n       \
                  nixvm snapshot ls <file> <guest dir>\n       \
                  nixvm snapshot extract <file> <guest path> [<host file>]\n       \
-                 nixvm snapshot take --control <socket> [--stop] <file>|-"
+                 nixvm snapshot take --control <socket> [--stop] [--zstd] [--digest] <file>|-"
             );
             ExitCode::FAILURE
         }
@@ -1130,6 +1130,9 @@ fn print_snapshot_report(rep: &nixvm::snapshot::report::Report) {
     );
     if let Some(code) = m.exit_code {
         println!("  exit:    PID 1 exiting with {code}");
+    }
+    if let Some(d) = rep.digest {
+        println!("  sha256:  {} (checked)", nixvm::snapshot::report::hex(&d));
     }
     if let (Some(addr), Some(pc)) = (m.fault_addr, m.fault_pc) {
         println!(
@@ -1269,6 +1272,7 @@ fn cmd_snapshot_take(args: &[String]) -> ExitCode {
     use std::io::{BufRead, Read, Write};
     let mut control = None;
     let mut stop = false;
+    let (mut zstd, mut digest) = (false, false);
     let mut out = None;
     let mut i = 0;
     while let Some(a) = args.get(i) {
@@ -1281,6 +1285,8 @@ fn cmd_snapshot_take(args: &[String]) -> ExitCode {
                 Err(c) => return c,
             },
             "--stop" => stop = true,
+            "--zstd" => zstd = true,
+            "--digest" => digest = true,
             p if out.is_none() => out = Some(p.to_string()),
             other => {
                 eprintln!("nixvm snapshot take: unexpected `{other}`");
@@ -1290,14 +1296,22 @@ fn cmd_snapshot_take(args: &[String]) -> ExitCode {
         i += 1;
     }
     let (Some(control), Some(out)) = (control, out) else {
-        eprintln!("usage: nixvm snapshot take --control <socket> [--stop] <file>|-");
+        eprintln!(
+            "usage: nixvm snapshot take --control <socket> [--stop] [--zstd] [--digest] <file>|-"
+        );
         return ExitCode::FAILURE;
     };
     let fail = |m: String| {
         eprintln!("nixvm snapshot take: {m}");
         ExitCode::FAILURE
     };
-    let line = if stop { "snapshot stop" } else { "snapshot" };
+    let mut line = String::from("snapshot");
+    for (on, word) in [(stop, " stop"), (zstd, " zstd"), (digest, " digest")] {
+        if on {
+            line.push_str(word);
+        }
+    }
+    let line = line.as_str();
     let conn = match nixvm::sandbox::control::request(&control, line) {
         Ok(c) => c,
         Err(e) => return fail(format!("{control}: {e}")),
@@ -1674,7 +1688,7 @@ fn print_usage() {
          nixvm snapshot info [--json] <file>|-\n    \
          nixvm snapshot ls <file>|- <guest dir>\n    \
          nixvm snapshot extract <file>|- <guest path> [<host file>]\n    \
-         nixvm snapshot take --control <socket> [--stop] <file>|-\n    \
+         nixvm snapshot take --control <socket> [--stop] [--zstd] [--digest] <file>|-\n    \
          nixvm ctl --control <socket> status | stop | set-cpus <n> | set-memory <size>\n    \
          nixvm restore [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify] [--allow-host <name>]...\n              \
                    [--no-network] [--control <socket>] [--snapshot-on-exit <file>]\n              \

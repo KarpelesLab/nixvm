@@ -99,6 +99,8 @@ pub struct Info {
     pub container_version: u32,
     /// How many chunks, and their decoded bytes, by kind.
     pub chunks: std::collections::BTreeMap<u32, (u64, u64)>,
+    /// The snapshot's SHA-256, checked: `None` if it has none.
+    pub digest: Option<[u8; 32]>,
 }
 
 /// Read a snapshot's manifest and walk the rest of it, checking every chunk
@@ -125,6 +127,7 @@ pub fn info(r: impl Read) -> Result<Info, SnapshotError> {
     if !seen_manifest {
         return Err(SnapshotError::Corrupt("no manifest".into()));
     }
+    out.digest = reader.verified_digest();
     Ok(out)
 }
 
@@ -206,8 +209,14 @@ pub struct SnapshotWriter<W: io::Write> {
 impl<W: io::Write> SnapshotWriter<W> {
     /// Start a snapshot on `w`.
     pub fn new(w: W, compression: Compression) -> io::Result<Self> {
+        Self::with_digest(w, compression, false)
+    }
+
+    /// [`SnapshotWriter::new`], ending with a SHA-256 digest of the stream
+    /// with `digest` (its manifest must say so: [`image::Manifest::digest`]).
+    pub fn with_digest(w: W, compression: Compression, digest: bool) -> io::Result<Self> {
         Ok(Self {
-            w: container::Writer::new(w, compression)?,
+            w: container::Writer::with_digest(w, compression, digest)?,
         })
     }
 

@@ -2372,3 +2372,134 @@ fn wall_clock_timers_fire_at_their_wall_time_after_a_restore() {
         eprintln!("snap_walltimer: {from} x{ncpus}: ok{how}");
     }
 }
+
+/// The chunk codecs a snapshot's stream uses, from its chunk headers.
+fn codecs(snap: &[u8]) -> Vec<u8> {
+    let mut at = 24;
+    let mut out = Vec::new();
+    while at + 24 <= snap.len() {
+        let h = &snap[at..at + 24];
+        out.push(h[6]);
+        at += 24 + u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
+    }
+    out
+}
+
+/// Make tests/fixtures/snapshot-v2.nxs (`cargo test --test snapshot --
+/// --ignored make_fixture_v2`): the program of the v1 fixture, its chunks
+/// compressed with zstd, ending with a SHA-256 digest. Only ever for a new
+/// fixture: the committed one is what guards compatibility.
+#[test]
+#[ignore = "writes the committed fixture"]
+fn make_fixture_v2() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let bin = dir.join("snap_tiny");
+    let ok = Command::new("gcc")
+        .args(["-nostdlib", "-static", "-O1", "-fno-stack-protector", "-o"])
+        .arg(&bin)
+        .arg("tests/guest/snap_tiny.c")
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let elf = std::fs::read(&bin).unwrap();
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem,
+        out,
+        _backend,
+    } = boot(&elf, backend("interp").unwrap(), 1);
+    let handle = kernel.snapshot_handle();
+    let snap = Out::default();
+    let mut opts = SnapshotOptions::default();
+    opts.compression = nixvm::snapshot::Compression::Zstd;
+    opts.digest = true;
+    std::thread::scope(|s| {
+        let run = s.spawn(|| kernel.run(vcpu, mem));
+        let t0 = Instant::now();
+        while !out.text().contains("start\n") {
+            assert!(t0.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        handle.request(Box::new(snap.clone()), opts, true).unwrap();
+        let _ = run.join();
+    });
+    std::fs::write("tests/fixtures/snapshot-v2.nxs", &*snap.0.lock().unwrap()).unwrap();
+}
+
+const FIXTURE_V2: &[u8] = include_bytes!("fixtures/snapshot-v2.nxs");
+
+/// The second fixture (zstd chunks, a SHA-256 digest at its end) restores
+/// on every backend, its digest checked; altered, it's refused.
+#[test]
+fn the_v2_fixture_still_restores() {
+    assert!(codecs(FIXTURE_V2).contains(&2), "zstd chunks");
+    let info = nixvm::snapshot::info(FIXTURE_V2).unwrap();
+    assert!(info.manifest.digest);
+    let digest = info.digest.expect("a checked digest");
+    let rep = nixvm::snapshot::report::report(FIXTURE_V2).unwrap();
+    assert_eq!(rep.digest, Some(digest));
+    assert!(
+        rep.to_json()
+            .contains(&nixvm::snapshot::report::hex(&digest))
+    );
+    for name in backends() {
+        let Some(b) = backend(name) else { continue };
+        let mut r = Kernel::restore(FIXTURE_V2, RestoreOptions::default().backend(b).force(true))
+            .expect("restore the fixture");
+        let out = Out::default();
+        r.kernel.set_stdout(Box::new(out.clone()));
+        let code = r.kernel.resume().unwrap();
+        assert_eq!((code, out.text().as_str()), (42, "resumed\n"), "on {name}");
+    }
+    // Its last chunk before the end is the digest: without it, or with a
+    // byte of a stored chunk changed (its checksums made to match, as
+    // someone altering it would), it's refused.
+    let mut chunks = Vec::new();
+    let mut at = 24;
+    while at + 24 <= FIXTURE_V2.len() {
+        let h = &FIXTURE_V2[at..at + 24];
+        let len = 24 + u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
+        chunks.push((at, len, u32::from_le_bytes(h[0..4].try_into().unwrap())));
+        at += len;
+    }
+    let (dat, dlen, dkind) = chunks[chunks.len() - 2];
+    assert_eq!(dkind, nixvm::snapshot::kind::DIGEST);
+    let mut cut = FIXTURE_V2[..dat].to_vec();
+    cut.extend_from_slice(&FIXTURE_V2[dat + dlen..]);
+    let e = Kernel::restore(&cut[..], RestoreOptions::default().force(true)).err();
+    assert!(
+        matches!(&e, Some(SnapshotError::Corrupt(m)) if m.contains("digest is missing")),
+        "{e:?}"
+    );
+    // A stored chunk: its payload's byte flipped, both checksums redone.
+    let (sat, slen, _) = *chunks
+        .iter()
+        .find(|(a, l, _)| FIXTURE_V2[a + 6] == 0 && *l > 24 + 8)
+        .expect("a stored chunk");
+    let mut bad = FIXTURE_V2.to_vec();
+    bad[sat + 24 + 4] ^= 0x55;
+    let crc = |b: &[u8]| {
+        let mut c = 0xffff_ffffu32;
+        for &x in b {
+            c ^= u32::from(x);
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    (c >> 1) ^ 0xedb8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    };
+    let p = crc(&bad[sat + 24..sat + slen]);
+    bad[sat + 16..sat + 20].copy_from_slice(&p.to_le_bytes());
+    let h = crc(&bad[sat..sat + 20]);
+    bad[sat + 20..sat + 24].copy_from_slice(&h.to_le_bytes());
+    let e = nixvm::snapshot::info(&bad[..]).err();
+    assert!(
+        matches!(&e, Some(SnapshotError::Corrupt(m)) if m.contains("SHA-256")),
+        "{e:?}"
+    );
+}

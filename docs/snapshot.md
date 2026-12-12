@@ -354,7 +354,7 @@ file   = MAGIC version flags chunk* end-chunk
 MAGIC  = "\x89NIXVM-SNAPSHOT\n"            (16 bytes; catches text-mode mangling)
 version, flags = u32 LE each               (container framing; flags must be 0)
 chunk  = header payload
-header = kind u32 | flags u16 (bit 0 critical) | codec u8 (0 stored, 1 LZ4 block)
+header = kind u32 | flags u16 (bit 0 critical) | codec u8 (0 stored, 1 LZ4 block, 2 zstd frame)
          | 0 u8 | raw_len u32 | stored_len u32 | crc32(raw payload) u32
          | crc32(first 20 header bytes) u32                       (24 bytes)
 ```
@@ -375,6 +375,7 @@ Chunk kinds (`snapshot::container::kind`), each payload one CBOR record:
 | 3 `PAGES` | `PageRun` | ≤ 64 consecutive private pages of one address space, each content once, zero pages never |
 | 34 `PAGE_REFS` | `PageRefs` | pages whose contents are those of a page written before (a fork's copy-on-write sharing, identical pages): restored sharing its frame copy-on-write |
 | 36 `SYSV_SHM_PAGES` | `SysvShmPages` | ≤ 64 non-zero pages of a System V shared-memory segment, after `PAGE_REFS`; only when there are segments |
+| 7 `DIGEST` | `DigestImage` | just before `END`, when the manifest says so (`Manifest::digest`, key 21): the SHA-256 of every byte before it; not critical |
 | `0x7fffffff` `END` | `End` | last; the chunk count. A stream without it was truncated |
 
 **Records** (`snapshot::rec`, declared with the `record!` macro) are CBOR maps
@@ -399,14 +400,25 @@ and backward compatible:
 
 **Integrity**: every chunk's header and payload are CRC-32 checked (a flipped
 bit anywhere is caught — see `truncation_and_corruption_are_caught`); chunk
-sizes are bounded (64 MiB) before anything is allocated. A cryptographic
-digest or signature over the stream can be added as a trailing chunk later
-(area **format**), for snapshots crossing trust boundaries.
+sizes are bounded (64 MiB) before anything is allocated. A snapshot taken
+with `SnapshotOptions::digest` (`nixvm snapshot take --digest`) also ends
+with a `DIGEST` chunk: the SHA-256 (purecrypto's) of the whole stream before
+it, from the magic on. Its manifest says so (`Manifest::digest`), so a
+reader knows from the first chunk to hash what it reads; it then refuses a
+stream whose digest doesn't match (a payload changed with its CRCs redone)
+or is missing, whether it restores it, reads its `info`/report, or
+extracts a file. `snapshot info` prints the digest it checked
+(`sha256: … (checked)`, `"sha256"` in `--json`), which a recipient can
+compare with one sent apart from the snapshot. An older nixvm skips the
+chunk (not critical) and restores the snapshot unchecked. A signature can
+go in a later chunk the same way.
 
 **Compression**: LZ4 per chunk where it helps (pages compress well; zero
-pages are never written at all). zstd (compcol has an encoder too) as codec 2
-for archival snapshots is a later option; readers refuse codecs they don't
-know.
+pages are never written at all), by default; or zstd (codec 2,
+`Compression::Zstd`, `nixvm snapshot take --zstd`), slower to write and
+smaller, for snapshots that are kept (each chunk one frame, decoded on its
+own, at most its declared size: a decompression bomb stops there). Readers
+refuse codecs they don't know.
 
 **Crates** (pure Rust, `no_std`+alloc, wasm32-clean, no transitive deps):
 
@@ -414,14 +426,20 @@ know.
   (any shape, definite or indefinite), and its encoder/decoder are explicit
   (no serde), which keeps every key visible in one place. ciborium was the
   alternative: serde-based, heavier, and its derive model hides keys.
-* **compcol** (already a dependency, now unconditional with only `lz4` and
-  `checksum`) for the LZ4 block codec and CRC-32: our own compression
+* **compcol** (already a dependency, unconditional with `lz4`, `zstd` and
+  `checksum`) for the LZ4 block codec, zstd and CRC-32: our own compression
   collection, so nothing new to audit; lz4_flex would have been the external
-  choice. ruzstd is decode-only; compcol's zstd encoder covers codec 2.
+  choice. Its zstd has both halves in pure Rust (`no_std` + alloc, built for
+  wasm32 like the rest), so codec 2 needs no new crate: ruzstd would have
+  given only the decoder, and the C zstd isn't an option (wasm32, no C).
+* **purecrypto** (already a dependency) for the digest's SHA-256.
 
-**The fixture** `tests/fixtures/snapshot-v1.nxs` (3 KiB: a libc-free program
+**The fixtures** `tests/fixtures/snapshot-v1.nxs` (3 KiB: a libc-free program
 asleep, see `tests/guest/snap_tiny.c`) is restored by
-`the_v1_fixture_still_restores` on every backend. It must keep passing: if a
+`the_v1_fixture_still_restores` on every backend; `snapshot-v2.nxs` (the
+same program, zstd chunks, a digest: `make_fixture_v2`) by
+`the_v2_fixture_still_restores`, which also checks that it's refused with
+its digest removed or a chunk altered. It must keep passing: if a
 change breaks it, make the reader read the old form again rather than
 regenerate the fixture. New fixtures (v2, …) are added beside it when the
 format grows, never replacing it.
@@ -499,7 +517,7 @@ nixvm snapshot info [--json] FILE|-             manifest, mounts, process tree (
 nixvm snapshot ls FILE|- GUEST_DIR              a directory of an in-memory fs (tmpfs,
                                                 an overlay's upper)
 nixvm snapshot extract FILE|- GUEST_PATH [OUT]  a file from an in-memory fs
-nixvm snapshot take --control SOCKET [--stop] FILE|-
+nixvm snapshot take --control SOCKET [--stop] [--zstd] [--digest] FILE|-
 nixvm ctl --control SOCKET status | stop | set-cpus N | set-memory SIZE
 nixvm restore [--interp] [--cpus N] [--mem SIZE] [--force] [--verify] [--allow-host NAME]...
               [--no-network] [--control SOCKET] [--snapshot-on-exit FILE]
@@ -514,7 +532,7 @@ connection, a line of text:
 
 | request | answer |
 |---|---|
-| `snapshot` / `snapshot stop` | the snapshot's bytes, then the connection closes (with `stop` the run ends once it's written); or a line `error: …` (a snapshot's first byte, `0x89`, isn't text). A snapshot cut short lacks its end chunk: `snapshot take` checks every chunk as it copies, and removes a file it couldn't finish |
+| `snapshot` / `snapshot stop` (then `zstd`, `digest` if wanted) | the snapshot's bytes, then the connection closes (with `stop` the run ends once it's written); or a line `error: …` (a snapshot's first byte, `0x89`, isn't text). A snapshot cut short lacks its end chunk: `snapshot take` checks every chunk as it copies, and removes a file it couldn't finish |
 | `status` | `running yes\|no`, `cpus`, `max-cpus`, `memory`, `max-memory`, `memory-free`, `memory-available`, then `ok` |
 | `set-cpus N`, `set-memory SIZE` | `ok` or `error: …` (through `Resources`, § 7) |
 | `stop` | `ok` once the run has ended |
@@ -804,7 +822,7 @@ past a screen).
 | **security** | seccomp | `src/kernel/seccomp.rs` |
 | **api** | control socket, `snapshot take`, `restore -` from stdin, Sandbox-level restore, snapshot-on-signal-death/limit, live CPU/memory changes, `snapshot info --json`/`ls` — done (round 2); pre-copy migration: future | `src/bin/nixvm.rs`, `src/sandbox.rs`, `src/sandbox/{control,restore}.rs`, `src/snapshot/report.rs`, `src/kernel/snapshot.rs` (request side), `tests/snapshot_cli.rs` |
 | **io** | host-blocking reads and writes made re-trapping so a request never waits on the host — stdin done (round 2), stdout/stderr done; egress was non-blocking already | `src/kernel/hostio.rs`, `src/kernel/mod.rs` (stdin) |
-| **format** | zstd codec, a signed/digested trailer, new fixtures as the format grows | `src/snapshot/` |
+| **format** | zstd codec, digest trailer, fixture v2 (done); a signed trailer, new fixtures as the format grows | `src/snapshot/` |
 
 Every area: add its state to `image.rs` (new keys), capture it with the
 machine stopped, restore it in `load_machine`, remove its refusal, and extend

@@ -19,6 +19,7 @@ Manifest 17 resident_bytes
 Manifest 18 needs
 Manifest 19 fault_addr
 Manifest 20 fault_pc
+Manifest 21 digest
 MachineImage 0 compat
 MachineImage 1 tasks
 MachineImage 2 spaces
@@ -113,4 +114,5 @@ chunk 34 PAGE_REFS
 chunk 35 FILES
 chunk 36 SYSV_SHM_PAGES
 chunk 40 NAMESPACES
+chunk 7 DIGEST
 chunk 2147483647 END

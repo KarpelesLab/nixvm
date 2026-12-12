@@ -80,6 +80,18 @@ impl Controller {
             .request(Box::new(w), SnapshotOptions::default(), true)
     }
 
+    /// [`Controller::snapshot`] or, with `stop`,
+    /// [`Controller::snapshot_and_stop`], taken as `opts` says (zstd, a
+    /// digest).
+    pub fn snapshot_with(
+        &self,
+        w: impl Write + Send + 'static,
+        opts: SnapshotOptions,
+        stop: bool,
+    ) -> Result<(), SnapshotError> {
+        self.handle()?.request(Box::new(w), opts, stop)
+    }
+
     /// End the run with no snapshot (it returns
     /// [`VcpuError::Stopped`](crate::vcpu::VcpuError::Stopped)).
     pub fn stop(&self) -> Result<(), SnapshotError> {
@@ -135,7 +147,8 @@ mod socket {
     ///
     /// * `snapshot` / `snapshot stop`: the snapshot streams back over the
     ///   connection, which then closes (with `stop`, the run ends once it's
-    ///   written). If it can't be taken, the answer is a line `error: …`
+    ///   written). `zstd` and `digest` after it: compressed with zstd,
+    ///   ending with a SHA-256 digest. If it can't be taken, the answer is a line `error: …`
     ///   instead (a snapshot starts with a byte that isn't text).
     /// * `status`: lines `running yes|no`, `cpus N`, `max-cpus N`,
     ///   `memory BYTES`, `max-memory BYTES`, then `ok`.
@@ -212,18 +225,23 @@ mod socket {
         let mut out = conn;
         let words: Vec<&str> = line.split_whitespace().collect();
         let reply = match words.as_slice() {
-            ["snapshot"] | ["snapshot", "stop"] => {
-                let stop = words.len() == 2;
+            ["snapshot", opts @ ..]
+                if opts
+                    .iter()
+                    .all(|o| matches!(*o, "stop" | "zstd" | "digest")) =>
+            {
+                let stop = opts.contains(&"stop");
+                let mut so = crate::kernel::SnapshotOptions::default();
+                if opts.contains(&"zstd") {
+                    so.compression = crate::snapshot::Compression::Zstd;
+                }
+                so.digest = opts.contains(&"digest");
                 let wrote = Arc::new(AtomicBool::new(false));
                 let w = FirstByte {
                     conn: out.try_clone().ok(),
                     wrote: Arc::clone(&wrote),
                 };
-                let r = if stop {
-                    ctl.snapshot_and_stop(w)
-                } else {
-                    ctl.snapshot(w)
-                };
+                let r = ctl.snapshot_with(w, so, stop);
                 match r {
                     Ok(()) => return,
                     // Cut short after it started: the stream lacks its end,

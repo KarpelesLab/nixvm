@@ -71,6 +71,19 @@ record! {
         19 => fault_addr: Option<u64>,
         /// … and the faulting instruction, where PID 1's pc is.
         20 => fault_pc: Option<u64>,
+        /// The snapshot ends with a [`DigestImage`] of all it holds: a
+        /// reader checks it, and refuses the snapshot without it.
+        21 => digest: bool,
+    }
+}
+
+record! {
+    /// The SHA-256 of a snapshot's every byte before this chunk
+    /// ([`crate::snapshot::kind::DIGEST`]).
+    pub struct DigestImage {
+        /// `sha256`.
+        1 => alg: String,
+        2 => digest: Bytes,
     }
 }
 
