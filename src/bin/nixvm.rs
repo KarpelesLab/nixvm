@@ -1006,7 +1006,7 @@ impl VncArgs {
     #[cfg(not(feature = "vnc"))]
     fn serve(self, _: &Sandbox) -> Result<VncServer, String> {
         if self.addr.is_some() || self.password.is_some() {
-            return Err("this nixvm was built without VNC (the vnc feature)".into());
+            return Err("--vnc: this nixvm was built without the `vnc` feature".into());
         }
         Ok(None)
     }

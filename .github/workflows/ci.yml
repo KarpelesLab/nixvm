@@ -84,6 +84,12 @@ jobs:
       - name: Test (rsemu CPU cores)
         run: 'cargo test --features rsemu --lib vcpu::'
 
+      - name: Clippy (VNC server, warnings denied)
+        run: cargo clippy --all-targets --features vnc -- -D warnings
+
+      - name: Test (VNC server)
+        run: cargo test --features vnc --test vnc
+
       - name: Clippy (tunnel networking, warnings denied)
         run: cargo clippy --all-targets --features tunnel -- -D warnings
 
@@ -375,7 +381,7 @@ jobs:
 
       # What release-binaries.yml ships for Linux: the static binaries.
       - name: Build the release binaries
-        run: cargo build --release --bins --features oci,fetch,apkg,rsemu
+        run: cargo build --release --bins --features oci,fetch,apkg,rsemu,vnc
 
       - name: The binaries are static and run
         run: |
