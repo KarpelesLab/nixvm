@@ -24,6 +24,7 @@ use super::net::Net;
 use super::{Fd, Kernel, Pipe, ServiceCtx, err};
 use crate::abi::Arch;
 use crate::abi::errno::Errno;
+use crate::snapshot::image as img;
 use crate::vcpu::GuestMemory;
 
 const POLLIN: u32 = 0x0001;
@@ -1412,6 +1413,160 @@ impl Kernel {
             return err(Errno::EFAULT);
         }
         8
+    }
+}
+
+/// Snapshots (docs/snapshot.md, area ipc): the event descriptors' state in
+/// guest terms, and back. A timer's deadline is kept as the time left, so it
+/// is re-armed relative to the restore, as timed waits are.
+impl PollFds {
+    pub(super) fn eventfd_image(&self, i: usize) -> img::EventFdImage {
+        let e = &self.eventfds[i];
+        img::EventFdImage {
+            count: e.count,
+            semaphore: e.semaphore,
+            nonblock: e.nonblock,
+        }
+    }
+
+    pub(super) fn push_eventfd(&mut self, e: &img::EventFdImage) -> usize {
+        self.eventfds.push(EventFdInst {
+            count: e.count,
+            semaphore: e.semaphore,
+            nonblock: e.nonblock,
+        });
+        self.eventfds.len() - 1
+    }
+
+    /// Timer `i` (brought up to date with `now`, the host's ns since the
+    /// epoch, first).
+    pub(super) fn timerfd_image(&mut self, i: usize, now: u128) -> img::TimerFdImage {
+        let t = &mut self.timerfds[i];
+        if let Some(expiry) = t.expiry_ns
+            && now >= expiry
+        {
+            if let Some(periods) = (now - expiry).checked_div(t.interval_ns) {
+                let elapsed = periods + 1;
+                t.expirations = t
+                    .expirations
+                    .saturating_add(u64::try_from(elapsed).unwrap_or(u64::MAX));
+                t.expiry_ns = Some(expiry + elapsed * t.interval_ns);
+            } else {
+                t.expirations = t.expirations.saturating_add(1);
+                t.expiry_ns = None;
+            }
+        }
+        img::TimerFdImage {
+            clock: t.clock.map_or(-1, clock_id),
+            left_ns: t
+                .expiry_ns
+                .map(|e| u64::try_from(e.saturating_sub(now)).unwrap_or(u64::MAX)),
+            interval_ns: u64::try_from(t.interval_ns).unwrap_or(u64::MAX),
+            expirations: t.expirations,
+            nonblock: t.nonblock,
+        }
+    }
+
+    pub(super) fn push_timerfd(&mut self, t: &img::TimerFdImage, now: u128) -> usize {
+        self.timerfds.push(TimerFdInst {
+            clock: u64::try_from(t.clock)
+                .ok()
+                .and_then(super::time::Clock::decode),
+            expiry_ns: t.left_ns.map(|l| now + u128::from(l)),
+            interval_ns: u128::from(t.interval_ns),
+            expirations: t.expirations,
+            nonblock: t.nonblock,
+        });
+        self.timerfds.len() - 1
+    }
+
+    pub(super) fn signalfd_image(&self, i: usize) -> img::SignalFdImage {
+        let s = &self.signalfds[i];
+        img::SignalFdImage {
+            mask: s.mask,
+            nonblock: s.nonblock,
+        }
+    }
+
+    pub(super) fn push_signalfd(&mut self, s: &img::SignalFdImage) -> usize {
+        self.signalfds.push(SignalFdInst {
+            mask: s.mask,
+            nonblock: s.nonblock,
+        });
+        self.signalfds.len() - 1
+    }
+
+    pub(super) fn pidfd_image(&self, i: usize) -> img::PidfdImage {
+        let p = &self.pidfds[i];
+        img::PidfdImage {
+            pid: p.target_pid,
+            exited: p.exited,
+            nonblock: p.nonblock,
+        }
+    }
+
+    pub(super) fn push_pidfd(&mut self, p: &img::PidfdImage) -> usize {
+        self.pidfds.push(PidfdInst {
+            target_pid: p.pid,
+            exited: p.exited,
+            nonblock: p.nonblock,
+        });
+        self.pidfds.len() - 1
+    }
+
+    pub(super) fn epoll_image(&self, i: usize) -> img::EpollImage {
+        img::EpollImage {
+            watches: self.epolls[i]
+                .interest
+                .iter()
+                .map(|(&fd, w)| img::EpollWatchImage {
+                    fd,
+                    events: w.events,
+                    data: w.data,
+                    last_level: w.last_level,
+                    disarmed: w.disarmed,
+                    reported: w.reported,
+                    owner: w.owner,
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn push_epoll(&mut self, e: &img::EpollImage) -> usize {
+        self.epolls.push(EpollInst {
+            interest: e
+                .watches
+                .iter()
+                .map(|w| {
+                    (
+                        w.fd,
+                        EpollWatch {
+                            events: w.events,
+                            data: w.data,
+                            last_level: w.last_level,
+                            disarmed: w.disarmed,
+                            reported: w.reported,
+                            owner: w.owner,
+                        },
+                    )
+                })
+                .collect(),
+        });
+        self.epolls.len() - 1
+    }
+}
+
+/// The `clockid_t` of a clock a timerfd can be made on.
+fn clock_id(c: super::time::Clock) -> i32 {
+    use super::time::Clock;
+    match c {
+        Clock::Realtime => 0,
+        Clock::Monotonic => 1,
+        Clock::Boottime => 7,
+        Clock::RealtimeAlarm => 8,
+        Clock::BoottimeAlarm => 9,
+        // No other clock makes a timerfd.
+        _ => -1,
     }
 }
 

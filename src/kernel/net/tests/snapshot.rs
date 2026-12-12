@@ -1,10 +1,26 @@
-//! The socket table in a snapshot (`net::snapshot`): what it refuses, and
-//! that an image read back into an empty table gives the same image.
+//! The socket table in a snapshot (`net::snapshot`): that an image read
+//! back into an empty table gives the same image.
 
 use super::{Net, Sysno, call, setup, write_sockaddr_in};
+use crate::snapshot::image as img;
+
+impl Net {
+    /// The image of a table with no descriptors in flight, its routing keys
+    /// as they are.
+    pub(super) fn plain_image(&mut self) -> img::NetImage {
+        self.snapshot_image(
+            &|k| img::UnixKeyImage {
+                raw: k.to_string(),
+                path: String::new(),
+            },
+            &mut |fd| panic!("a descriptor in flight: {fd:?}"),
+        )
+        .unwrap()
+    }
+}
 
 #[test]
-fn an_af_unix_socket_is_refused_until_it_is_closed() {
+fn an_af_unix_socketpair_is_in_the_image() {
     let (k, mut mem, mut v, mut cx) = setup();
     let sv = 0x1_0000;
     let r = call(
@@ -16,10 +32,21 @@ fn an_af_unix_socket_is_refused_until_it_is_closed() {
         [1, 1, 0, sv, 0, 0],
     );
     assert_eq!(r, 0);
-    assert_eq!(
-        k.net.lock().unwrap().snapshot_blocker().as_deref(),
-        Some("an AF_UNIX socket")
-    );
+    {
+        let mut net = k.net.lock().unwrap();
+        assert_eq!(net.snapshot_blocker(), None);
+        let image = net.plain_image();
+        let kinds: Vec<_> = image
+            .socks
+            .iter()
+            .flatten()
+            .map(|s| (s.domain, s.kind.as_str()))
+            .collect();
+        assert_eq!(kinds, [(1, "pair")]);
+        let mut back = Net::default();
+        back.load_image(&image).unwrap();
+        assert_eq!(back.plain_image(), image);
+    }
     for fd in [mem.read_u32(sv).unwrap(), mem.read_u32(sv + 4).unwrap()] {
         let r = call(
             &k,
@@ -59,7 +86,7 @@ fn a_socket_table_reads_back_as_it_was() {
 
     let mut net = k.net.lock().unwrap();
     assert_eq!(net.snapshot_blocker(), None);
-    let image = net.snapshot_image();
+    let image = net.plain_image();
     let kinds: Vec<_> = image
         .socks
         .iter()
@@ -69,6 +96,6 @@ fn a_socket_table_reads_back_as_it_was() {
     assert_eq!(kinds, ["listener", "pair", "dgram", "netlink"]);
     let mut back = Net::default();
     back.load_image(&image).unwrap();
-    assert_eq!(back.snapshot_image(), image);
+    assert_eq!(back.plain_image(), image);
     assert!(back.listeners.keys().any(|k| k.ends_with("tcp4:8080")));
 }

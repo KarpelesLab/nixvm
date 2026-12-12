@@ -18,17 +18,25 @@
 //! it and the addresses its allowed names resolved to) and made again on
 //! restore; an embedder's own backend must be handed to the restore.
 //!
-//! `AF_UNIX` sockets are area ipc's: refused here until it covers them.
+//! `AF_UNIX` sockets (area ipc) are in the same table, with what only they
+//! have: `SCM_RIGHTS` descriptors in flight (encoded and decoded by the
+//! caller, with the rest of the machine's descriptors, as they reference
+//! open file descriptions like any other), credentials, seqpacket message
+//! boundaries, names. A routing key that names a file is kept as the file's
+//! path and made again on restore. In-flight descriptors and the processes
+//! credentials name are put back once the restored machine has its
+//! descriptor tables and tasks ([`Net::load_unix`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 use std::time::Duration;
 
 use super::{
-    AF_INET6, AF_UNIX, Addr, Datagram, Dgram, HostSock, Icmp, InetAddr, Kind, Net, Netlink, Pair,
-    Sock, SockOpts, Ucred,
+    AF_INET6, Addr, Datagram, Dgram, HostSock, Icmp, InetAddr, Kind, Net, Netlink, Pair, Sock,
+    SockOpts, Ucred,
 };
 use crate::kernel::egress::{self, Egress, EgressState, Remembered};
+use crate::kernel::{Fd, GroupLife};
 use crate::snapshot::SnapshotError;
 use crate::snapshot::image as img;
 use crate::snapshot::rec::Bytes;
@@ -84,11 +92,12 @@ fn cred_image(c: &Ucred) -> img::CredImage {
         pid: c.pid,
         uid: c.uid,
         gid: c.gid,
+        has_process: c.life.is_some(),
     }
 }
 
-/// Peer credentials as they were (the process they name, if it's still
-/// there, is the restored one with that pid: no pidfd is made from them).
+/// Peer credentials as they were, before the restored machine has its
+/// tasks ([`Net::load_unix`] links them to the process they name).
 fn cred_of(c: &img::CredImage) -> Ucred {
     Ucred {
         pid: c.pid,
@@ -230,44 +239,25 @@ impl Net {
         if !self.pending_put.is_empty() || !self.orphans.is_empty() || self.gc_wanted {
             return Some("sockets being released".into());
         }
-        if !self.dgram_paths.is_empty() {
-            return Some("an AF_UNIX socket".into());
-        }
-        for (n, s) in self.socks.iter().enumerate() {
-            if is_gone(s) {
-                continue;
-            }
-            if s.domain == AF_UNIX {
-                return Some("an AF_UNIX socket".into());
-            }
-            if s.inflight != [0, 0] {
-                return Some(format!("a socket passed in a message (socket:[{n}])"));
-            }
-            match &s.kind {
-                Kind::Pair(p) if p.msgs.is_some() || p.scm.iter().any(|q| !q.is_empty()) => {
-                    return Some("a socket with descriptors in flight".into());
-                }
-                Kind::Dgram(d)
-                    if d.pair_peer.is_some()
-                        || d.peer_cred.is_some()
-                        || d.queue
-                            .iter()
-                            .any(|q| !q.fds.is_empty() || q.cred.is_some()) =>
-                {
-                    return Some("a datagram socket with ancillary data".into());
-                }
-                _ => {}
-            }
-        }
         None
     }
 
     /// The socket table and network state, for a snapshot (the machine is
     /// stopped). What host connections had received and the guest hadn't
     /// read is pulled off them now — the guest finds it there to read first
-    /// either way, here or in a restored machine.
-    pub(in crate::kernel) fn snapshot_image(&mut self) -> img::NetImage {
+    /// either way, here or in a restored machine. `unix_key` says how an
+    /// `AF_UNIX` routing key is found again; `enc` encodes a descriptor in
+    /// flight.
+    ///
+    /// # Errors
+    /// A descriptor in flight that can't be encoded.
+    pub(in crate::kernel) fn snapshot_image(
+        &mut self,
+        unix_key: &dyn Fn(&str) -> img::UnixKeyImage,
+        enc: &mut dyn FnMut(&Fd) -> Result<img::FdImage, SnapshotError>,
+    ) -> Result<img::NetImage, SnapshotError> {
         let mut socks = Vec::with_capacity(self.socks.len());
+        let mut unix_keys = BTreeMap::new();
         for s in &mut self.socks {
             if is_gone(s) {
                 socks.push(None);
@@ -282,8 +272,15 @@ impl Net {
                 edge_seq: s.edge_seq,
                 last_event: s.last_event,
                 seqpacket: s.seqpacket,
+                inflight: s.inflight.iter().map(|&n| n as u64).collect(),
+                unix_name: s.unix_name.clone(),
+                unix_bound_key: s.unix_bound_key.clone(),
+                rights_off: s.rights_off.to_vec(),
                 ..img::SockImage::default()
             };
+            if let Some(k) = &s.unix_bound_key {
+                unix_keys.entry(k.clone()).or_insert_with(|| unix_key(k));
+            }
             let kind = match &mut s.kind {
                 Kind::Idle { bound } => {
                     i.addr = bound.as_ref().map(addr_image);
@@ -315,6 +312,24 @@ impl Net {
                         connect_pending: p.connect_pending.to_vec(),
                         cred: p.cred.iter().map(cred_image).collect(),
                         sender: p.sender.iter().map(cred_image).collect(),
+                        scm: p
+                            .scm
+                            .iter()
+                            .map(|q| {
+                                q.iter()
+                                    .map(|(pos, fds)| {
+                                        let fds =
+                                            fds.iter().map(&mut *enc).collect::<Result<_, _>>()?;
+                                        Ok((*pos as u64, fds))
+                                    })
+                                    .collect::<Result<_, SnapshotError>>()
+                            })
+                            .collect::<Result<_, _>>()?,
+                        msgs: p.msgs.as_ref().map(|m| {
+                            m.iter()
+                                .map(|q| q.iter().map(|&(l, f)| (l as u64, f)).collect())
+                                .collect()
+                        }),
                     });
                     "pair"
                 }
@@ -327,15 +342,21 @@ impl Net {
                         queue: d
                             .queue
                             .iter()
-                            .map(|q| img::DatagramImage {
-                                from: addr_image(&q.from),
-                                payload: Bytes(q.payload.clone()),
+                            .map(|q| {
+                                Ok(img::DatagramImage {
+                                    from: addr_image(&q.from),
+                                    payload: Bytes(q.payload.clone()),
+                                    fds: q.fds.iter().map(&mut *enc).collect::<Result<_, _>>()?,
+                                    cred: q.cred.as_ref().map(cred_image),
+                                })
                             })
-                            .collect(),
+                            .collect::<Result<_, SnapshotError>>()?,
                         queued_bytes: d.queued_bytes as u64,
                         host: d.host.is_some(),
                         icmp: d.icmp.map(|c| (c.raw, c.ident)),
                         groups: d.groups.iter().copied().map(inet_image).collect(),
+                        pair_peer: d.pair_peer.map(|p| p as u64),
+                        peer_cred: d.peer_cred.as_ref().map(cred_image),
                     });
                     "dgram"
                 }
@@ -376,8 +397,21 @@ impl Net {
                 .map(|(k, v)| (k.clone(), v.iter().map(|&i| i as u64).collect()))
                 .collect()
         };
-        img::NetImage {
+        for k in self.listeners.keys().chain(self.dgram_paths.keys()) {
+            unix_keys.entry(k.clone()).or_insert_with(|| unix_key(k));
+        }
+        Ok(img::NetImage {
             socks,
+            dgram_paths: self
+                .dgram_paths
+                .iter()
+                .map(|(k, &i)| (k.clone(), i as u64))
+                .collect(),
+            // Only the keys that name files need making again.
+            unix_paths: unix_keys
+                .into_iter()
+                .filter(|(_, k)| !k.path.is_empty())
+                .collect(),
             listeners: keyed(&self.listeners),
             next_listener: self.next_listener as u64,
             dgram_ports: keyed(&self.dgram_ports),
@@ -386,7 +420,7 @@ impl Net {
             event_clock: self.event_clock,
             autobind_next: self.autobind_next,
             egress: self.egress.as_ref().map(|e| egress_image(&e.save_state())),
-        }
+        })
     }
 
     /// Fill this (new, empty) table from a snapshot's. Host sockets come
@@ -397,11 +431,6 @@ impl Net {
     /// A socket this nixvm can't restore, or an inconsistent image.
     pub(in crate::kernel) fn load_image(&mut self, m: &img::NetImage) -> Result<(), SnapshotError> {
         for s in m.socks.iter().flatten() {
-            if s.domain == AF_UNIX {
-                return Err(SnapshotError::Incompatible(
-                    "an AF_UNIX socket (this nixvm can't restore those)".into(),
-                ));
-            }
             if !matches!(
                 s.kind.as_str(),
                 "idle" | "listener" | "pair" | "dgram" | "netlink" | "host"
@@ -463,6 +492,10 @@ impl Net {
                     pair.connect_pending = pair_of(&p.connect_pending);
                     pair.cred = pair_of(&p.cred).map(|c| cred_of(&c));
                     pair.sender = pair_of(&p.sender).map(|c| cred_of(&c));
+                    pair.msgs = p.msgs.as_ref().map(|m| {
+                        let m: [Vec<(u64, bool)>; 2] = pair_of(m);
+                        m.map(|q| q.iter().map(|&(l, f)| (l as usize, f)).collect())
+                    });
                     Kind::Pair(pair)
                 }
                 "dgram" => {
@@ -486,6 +519,8 @@ impl Net {
                         queued_bytes: d.queued_bytes as usize,
                         icmp: d.icmp.map(|(raw, ident)| Icmp { raw, ident }),
                         groups: d.groups.iter().map(inet_of).collect::<Result<_, _>>()?,
+                        pair_peer: d.pair_peer.map(slot).transpose()?,
+                        peer_cred: d.peer_cred.as_ref().map(cred_of),
                         ..Dgram::default()
                     };
                     // Marked for `reattach`: a host socket to open again.
@@ -528,6 +563,10 @@ impl Net {
             sock.edge_seq = s.edge_seq;
             sock.last_event = s.last_event;
             sock.seqpacket = s.seqpacket;
+            sock.inflight = pair_of(&s.inflight).map(|n| n as usize);
+            sock.unix_name.clone_from(&s.unix_name);
+            sock.unix_bound_key.clone_from(&s.unix_bound_key);
+            sock.rights_off = pair_of(&s.rights_off);
             if let Kind::Host(h) = &sock.kind
                 && !h.connecting
             {
@@ -548,6 +587,11 @@ impl Net {
         };
         self.listeners = keyed(&m.listeners)?;
         self.dgram_ports = keyed(&m.dgram_ports)?;
+        self.dgram_paths = m
+            .dgram_paths
+            .iter()
+            .map(|(k, i)| Ok((k.clone(), slot(*i)?)))
+            .collect::<Result<_, String>>()?;
         self.socks = socks;
         self.next_listener = m.next_listener as usize;
         self.ping_ident = m.ping_ident;
@@ -586,6 +630,98 @@ impl Net {
                 d.host = host;
             }
         }
+    }
+}
+
+impl Net {
+    /// The second half of restoring the socket table ([`Self::load_image`]
+    /// made it), once the new machine has its descriptor tables and tasks:
+    /// the `SCM_RIGHTS` descriptors in flight (`dec` makes one), the
+    /// processes credentials name (`life`: a thread group's liveness, if
+    /// it's in the machine), and the routing keys that name files, made
+    /// again from their paths (`file_key`).
+    ///
+    /// # Errors
+    /// A descriptor in flight that can't be made.
+    pub(in crate::kernel) fn load_unix(
+        &mut self,
+        m: &img::NetImage,
+        file_key: &mut dyn FnMut(&str) -> String,
+        dec: &mut dyn FnMut(&img::FdImage) -> Result<Fd, SnapshotError>,
+        life: &dyn Fn(i32) -> Option<GroupLife>,
+    ) -> Result<(), SnapshotError> {
+        let link = |u: &mut Ucred, c: &img::CredImage| {
+            if c.has_process {
+                u.life = Some(life(c.pid).unwrap_or_else(|| {
+                    // Gone since: a pidfd made for it finds it exited.
+                    let l = GroupLife::default();
+                    l.end();
+                    l
+                }));
+            }
+        };
+        for (n, s) in m.socks.iter().enumerate() {
+            let Some(s) = s else { continue };
+            let Some(sock) = self.socks.get_mut(n) else {
+                continue;
+            };
+            match &mut sock.kind {
+                Kind::Listener { cred, .. } => {
+                    if let Some(c) = &s.cred {
+                        link(cred, c);
+                    }
+                }
+                Kind::Pair(p) => {
+                    let Some(pi) = &s.pair else { continue };
+                    for e in 0..2 {
+                        if let Some(c) = pi.cred.get(e) {
+                            link(&mut p.cred[e], c);
+                        }
+                        if let Some(c) = pi.sender.get(e) {
+                            link(&mut p.sender[e], c);
+                        }
+                        for (pos, fds) in pi.scm.get(e).map_or(&[][..], Vec::as_slice) {
+                            let fds = fds.iter().map(&mut *dec).collect::<Result<_, _>>()?;
+                            p.scm[e].push_back((*pos as usize, fds));
+                        }
+                    }
+                }
+                Kind::Dgram(d) => {
+                    let Some(di) = &s.dgram else { continue };
+                    if let (Some(u), Some(c)) = (&mut d.peer_cred, &di.peer_cred) {
+                        link(u, c);
+                    }
+                    for (q, qi) in d.queue.iter_mut().zip(&di.queue) {
+                        q.fds = qi.fds.iter().map(&mut *dec).collect::<Result<_, _>>()?;
+                        if let Some(c) = &qi.cred {
+                            let mut u = cred_of(c);
+                            link(&mut u, c);
+                            q.cred = Some(u);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Keys naming files: made again where the files are now.
+        for (old, k) in &m.unix_paths {
+            let new = file_key(&k.path);
+            if &new == old {
+                continue;
+            }
+            if let Some(v) = self.listeners.remove(old) {
+                self.listeners.entry(new.clone()).or_default().extend(v);
+            }
+            if let Some(v) = self.dgram_paths.remove(old) {
+                self.dgram_paths.insert(new.clone(), v);
+            }
+            for s in &mut self.socks {
+                if s.unix_bound_key.as_ref() == Some(old) {
+                    s.unix_bound_key = Some(new.clone());
+                }
+            }
+        }
+        Ok(())
     }
 }
 

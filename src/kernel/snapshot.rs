@@ -39,6 +39,145 @@ use crate::vcpu::{Backend, GuestMemory, Prot, Quiesced, Vcpu, VcpuError};
 mod arm;
 mod task_state;
 use task_state::rlimit_index;
+mod ipc;
+
+/// What descriptors refer to — open file descriptions, pipes, and the IPC
+/// area's tables — gathered as their images are made.
+#[derive(Default)]
+struct FdCapture {
+    ofds: Vec<img::OfdImage>,
+    ofd_ids: BTreeMap<usize, u64>,
+    pipe_map: BTreeMap<usize, u64>,
+    ipc: ipc::Capture,
+}
+
+impl FdCapture {
+    /// A descriptor's image (its number and `FD_CLOEXEC` left for the
+    /// caller): what it is, and what it refers to.
+    fn image(&mut self, fd: &Fd) -> Result<img::FdImage, SnapshotError> {
+        let mut f = img::FdImage::default();
+        match fd {
+            Fd::Stdin => "stdin".clone_into(&mut f.kind),
+            Fd::Stdout => "stdout".clone_into(&mut f.kind),
+            Fd::Stderr => "stderr".clone_into(&mut f.kind),
+            Fd::File {
+                path,
+                offset,
+                readable,
+                writable,
+            } => {
+                "file".clone_into(&mut f.kind);
+                let ofds = &mut self.ofds;
+                f.index = *self.ofd_ids.entry(offset.id()).or_insert_with(|| {
+                    ofds.push(img::OfdImage {
+                        path: path.clone(),
+                        pos: offset.get(),
+                        append: offset.append(),
+                        readable: *readable,
+                        writable: *writable,
+                    });
+                    ofds.len() as u64 - 1
+                });
+            }
+            Fd::Dir { path, pos } => {
+                "dir".clone_into(&mut f.kind);
+                f.path.clone_from(path);
+                f.pos = *pos as u64;
+            }
+            Fd::PipeRead(i, open) | Fd::PipeWrite(i, open) => {
+                let read = matches!(fd, Fd::PipeRead(..));
+                (if read { "pipe-r" } else { "pipe-w" }).clone_into(&mut f.kind);
+                f.index = self.pipe(*i);
+                if let Some(o) = open {
+                    f.fifo_open = Some(self.ipc.fifo_open(o));
+                }
+            }
+            // Its slot in `MachineImage::net`, and which end.
+            Fd::Socket { sock, end } => {
+                "socket".clone_into(&mut f.kind);
+                f.index = *sock as u64;
+                f.pos = *end as u64;
+            }
+            other => {
+                if !self.ipc.fd(other, &mut f) {
+                    return Err(unsupported(format!("a {other:?} descriptor")));
+                }
+            }
+        }
+        Ok(f)
+    }
+
+    /// Pipe `i`'s index in the snapshot.
+    fn pipe(&mut self, i: usize) -> u64 {
+        let n = self.pipe_map.len() as u64;
+        *self.pipe_map.entry(i).or_insert(n)
+    }
+}
+
+/// What descriptors made from a snapshot refer to.
+struct FdLoad<'a> {
+    ofds: Vec<(FileOffset, &'a img::OfdImage)>,
+    pipes: usize,
+    /// Which socket slots hold a socket.
+    socks: Vec<bool>,
+    ipc: ipc::Load,
+}
+
+impl FdLoad<'_> {
+    /// The descriptor an image names.
+    fn fd(&self, f: &img::FdImage) -> Result<Fd, SnapshotError> {
+        let pipe = || -> Result<usize, SnapshotError> {
+            let i = f.index as usize;
+            if i < self.pipes {
+                Ok(i)
+            } else {
+                Err(corrupt("a descriptor of no pipe"))
+            }
+        };
+        let fifo = || f.fifo_open.map(|n| self.ipc.fifo_open(n)).transpose();
+        Ok(match f.kind.as_str() {
+            "stdin" => Fd::Stdin,
+            "stdout" => Fd::Stdout,
+            "stderr" => Fd::Stderr,
+            "file" => {
+                let (off, o) = self
+                    .ofds
+                    .get(f.index as usize)
+                    .ok_or_else(|| corrupt("a descriptor of no open file"))?;
+                Fd::File {
+                    path: o.path.clone(),
+                    offset: off.clone(),
+                    readable: o.readable,
+                    writable: o.writable,
+                }
+            }
+            "dir" => Fd::Dir {
+                path: f.path.clone(),
+                pos: f.pos as usize,
+            },
+            "pipe-r" => Fd::PipeRead(pipe()?, fifo()?),
+            "pipe-w" => Fd::PipeWrite(pipe()?, fifo()?),
+            "socket" => {
+                let sock = f.index as usize;
+                if !self.socks.get(sock).copied().unwrap_or(false) || f.pos > 1 {
+                    return Err(corrupt("a descriptor of no socket"));
+                }
+                Fd::Socket {
+                    sock,
+                    end: f.pos as usize,
+                }
+            }
+            other => match self.ipc.fd(f)? {
+                Some(fd) => fd,
+                None => {
+                    return Err(SnapshotError::Incompatible(format!(
+                        "a descriptor of kind `{other}`"
+                    )));
+                }
+            },
+        })
+    }
+}
 
 /// The user-visible `RFLAGS` bits a snapshot keeps: CF, PF, AF, ZF, SF, TF,
 /// DF, OF, NT, AC, ID.
@@ -756,9 +895,6 @@ impl Kernel {
         if !self.cgroups.lock().unwrap().is_pristine() {
             return Some("cgroups".into());
         }
-        if !self.pollfds.lock().unwrap().mq_names.is_empty() {
-            return Some("POSIX message queues".into());
-        }
         None
     }
 
@@ -778,10 +914,6 @@ impl Kernel {
             "a chroot"
         } else if !p.futex_waitv.is_empty() || p.futex_pi {
             "a futex_waitv or priority-inheritance futex wait"
-        } else if p.fifo_wait.is_some() {
-            "an open of a FIFO waiting for its other end"
-        } else if p.sem_wait.is_some() {
-            "a System V semaphore wait"
         } else if p.frozen {
             "a frozen cgroup"
         } else {
@@ -797,17 +929,20 @@ impl Kernel {
             | Fd::Stderr
             | Fd::File { .. }
             | Fd::Dir { .. }
-            | Fd::PipeRead(_, None)
-            | Fd::PipeWrite(_, None)
-            // The socket table says what it holds (`Net::snapshot_blocker`).
-            | Fd::Socket { .. } => None,
-            Fd::PipeRead(..) | Fd::PipeWrite(..) => Some("a named FIFO".into()),
-            Fd::Eventfd(_) => Some("an eventfd".into()),
-            Fd::Signalfd(_) => Some("a signalfd".into()),
-            Fd::Timerfd(_) => Some("a timerfd".into()),
-            Fd::Epoll(_) => Some("an epoll instance".into()),
-            Fd::Pidfd(_) => Some("a pidfd".into()),
-            Fd::PtyMaster(_) | Fd::PtySlave(_) | Fd::Tty => Some("a terminal".into()),
+            | Fd::PipeRead(..)
+            | Fd::PipeWrite(..)
+            // Area ipc's (a socket other than `AF_UNIX` is refused as its
+            // image is made).
+            | Fd::Socket { .. }
+            | Fd::Eventfd(_)
+            | Fd::Signalfd(_)
+            | Fd::Timerfd(_)
+            | Fd::Epoll(_)
+            | Fd::Pidfd(_)
+            | Fd::PtyMaster(_)
+            | Fd::PtySlave(_)
+            | Fd::Tty
+            | Fd::Mqueue { .. } => None,
             other => Some(format!("a descriptor of kind {other:?}")),
         }
     }
@@ -876,9 +1011,10 @@ impl Kernel {
         }
         // The filesystems first (vfs is taken before `sh`'s state is used,
         // and released before it is locked, so no lock order is crossed).
-        let (mounts, fs_list, shm_fs) = {
-            let vfs = self.vfs.lock().unwrap();
+        let (mounts, fs_list, shm_fs, names) = {
+            let mut vfs = self.vfs.lock().unwrap();
             let mounts = vfs.snapshot_mounts().map_err(unsupported)?;
+            let names = ipc::NodeNames::new(&mut vfs, &mounts);
             let mut fs_list = Vec::new();
             for (point, fs) in &mounts {
                 let g = fs.lock().unwrap();
@@ -897,13 +1033,13 @@ impl Kernel {
                 fs_list.push((point.clone(), kind, Arc::clone(fs)));
             }
             let shm_fs = Self::capture_shm_fs(&vfs, &fs_list)?;
-            (mounts, fs_list, shm_fs)
+            (mounts, fs_list, shm_fs, names)
         };
         drop(mounts);
 
         let mut sh = self.shared.lock().unwrap();
-        if !sh.ipc.is_empty() {
-            return Err(unsupported("System V IPC objects"));
+        if sh.ipc.has_shm() {
+            return Err(unsupported("System V shared memory"));
         }
         if sh.uts_namespaces.keys().any(|&k| k != 0) || sh.next_ns_id != 0 {
             return Err(unsupported("namespaces"));
@@ -958,9 +1094,7 @@ impl Kernel {
 
         // Descriptor tables, and the open file descriptions and pipes they
         // refer to.
-        let mut ofds: Vec<img::OfdImage> = Vec::new();
-        let mut ofd_ids: BTreeMap<usize, u64> = BTreeMap::new();
-        let mut pipe_map: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut cap = FdCapture::default();
         let mut fd_tables = vec![None; files_map.len()];
         for (&slot, &idx) in &files_map {
             let t = sh.file_tables[slot]
@@ -968,56 +1102,29 @@ impl Kernel {
                 .ok_or_else(|| SnapshotError::Busy("a descriptor table is checked out".into()))?;
             let mut fds = Vec::new();
             for (n, fd, cloexec) in t.entries() {
-                let mut f = img::FdImage {
-                    fd: n,
-                    cloexec,
-                    ..img::FdImage::default()
-                };
-                match fd {
-                    Fd::Stdin => "stdin".clone_into(&mut f.kind),
-                    Fd::Stdout => "stdout".clone_into(&mut f.kind),
-                    Fd::Stderr => "stderr".clone_into(&mut f.kind),
-                    Fd::File {
-                        path,
-                        offset,
-                        readable,
-                        writable,
-                    } => {
-                        "file".clone_into(&mut f.kind);
-                        f.index = *ofd_ids.entry(offset.id()).or_insert_with(|| {
-                            ofds.push(img::OfdImage {
-                                path: path.clone(),
-                                pos: offset.get(),
-                                append: offset.append(),
-                                readable: *readable,
-                                writable: *writable,
-                            });
-                            ofds.len() as u64 - 1
-                        });
-                    }
-                    Fd::Dir { path, pos } => {
-                        "dir".clone_into(&mut f.kind);
-                        f.path.clone_from(path);
-                        f.pos = *pos as u64;
-                    }
-                    Fd::PipeRead(i, None) | Fd::PipeWrite(i, None) => {
-                        let read = matches!(fd, Fd::PipeRead(..));
-                        (if read { "pipe-r" } else { "pipe-w" }).clone_into(&mut f.kind);
-                        let n = pipe_map.len() as u64;
-                        f.index = *pipe_map.entry(*i).or_insert(n);
-                    }
-                    // Its slot in `MachineImage::net`, and which end.
-                    Fd::Socket { sock, end } => {
-                        "socket".clone_into(&mut f.kind);
-                        f.index = *sock as u64;
-                        f.pos = *end as u64;
-                    }
-                    other => return Err(unsupported(format!("a {other:?} descriptor"))),
-                }
+                let mut f = cap.image(fd)?;
+                f.fd = n;
+                f.cloexec = cloexec;
                 fds.push(f);
             }
             fd_tables[idx as usize] = Some(img::FdTableImage { fds });
         }
+        // Area ipc: the sockets, event descriptors, terminals and queues
+        // they refer to (and what's in flight on the sockets).
+        let mut ipc_part = MachineImage::default();
+        ipc::capture(self, &sh, &mut cap, &names, &mut ipc_part)?;
+        // A FIFO open waiting for its other end holds its pipe too.
+        for p in &live {
+            if let Some(w) = p.info.fifo_wait {
+                cap.pipe(w.pipe);
+            }
+        }
+        let FdCapture {
+            ofds,
+            ofd_ids,
+            pipe_map,
+            ..
+        } = cap;
         let pipes = {
             let table = self.pipes.lock().unwrap();
             let mut out = vec![None; pipe_map.len()];
@@ -1031,6 +1138,9 @@ impl Kernel {
                     writes: p.writes,
                     readers: p.readers as u64,
                     writers: p.writers as u64,
+                    fifo: p.fifo.map(|n| names.node(n)).transpose()?,
+                    read_opens: p.read_opens,
+                    write_opens: p.write_opens,
                 });
             }
             out
@@ -1155,6 +1265,11 @@ impl Kernel {
                     timeout_left_ns: i.wake_deadline.map(|d| d.saturating_sub(now_unix) as u64),
                     io_progress: i.io_progress,
                     futex,
+                    fifo_wait: i.fifo_wait.map(|w| img::FifoWaitImage {
+                        pipe: pipe_map[&w.pipe],
+                        write: w.write,
+                        seen: w.seen,
+                    }),
                 },
                 cpu,
                 cpu_ns: i.cpu_ns,
@@ -1265,6 +1380,15 @@ impl Kernel {
             space_arcs[idx as usize] = Some((Arc::clone(&sh.spaces[slot]), runs));
         }
         let machine = MachineImage {
+            eventfds: ipc_part.eventfds,
+            timerfds: ipc_part.timerfds,
+            signalfds: ipc_part.signalfds,
+            pidfds: ipc_part.pidfds,
+            epolls: ipc_part.epolls,
+            fifo_opens: ipc_part.fifo_opens,
+            ptys: ipc_part.ptys,
+            mqueues: ipc_part.mqueues,
+            sysv: ipc_part.sysv,
             compat: img::MACHINE_COMPAT,
             tasks,
             spaces: spaces_out,
@@ -1291,7 +1415,7 @@ impl Kernel {
                 .uts_namespaces
                 .get(&0)
                 .map(|u| (u.hostname.clone(), u.domainname.clone())),
-            net: Some(self.net.lock().unwrap().snapshot_image()),
+            net: ipc_part.net,
             time_used: self.time_used(),
             stdin_unread: Bytes(self.stdin.unread()),
         };
@@ -1891,19 +2015,30 @@ impl Kernel {
     ) -> Result<(), SnapshotError> {
         let now_unix = poll::now_ns();
         // Sockets.
-        let nsocks = match &m.net {
+        let socks: Vec<bool> = match &m.net {
             Some(n) => {
                 self.net.get_mut().unwrap().load_image(n)?;
-                n.socks.len()
+                n.socks.iter().map(Option::is_some).collect()
             }
-            None => 0,
+            None => Vec::new(),
         };
         // Pipes.
         {
-            let pipes = self.pipes.get_mut().unwrap();
+            let mut fifos = Vec::new();
             for p in &m.pipes {
                 let p = p.as_ref().ok_or_else(|| corrupt("a pipe is missing"))?;
-                let mut pipe = Pipe::new(p.capacity as usize, false, None);
+                fifos.push(
+                    p.fifo
+                        .as_ref()
+                        .map(|n| ipc::fifo_node(self, n))
+                        .transpose()?,
+                );
+            }
+            let pipes = self.pipes.get_mut().unwrap();
+            for (p, fifo) in m.pipes.iter().flatten().zip(fifos) {
+                let mut pipe = Pipe::new(p.capacity as usize, false, fifo);
+                pipe.read_opens = p.read_opens;
+                pipe.write_opens = p.write_opens;
                 pipe.buf = p.buf.0.iter().copied().collect();
                 pipe.read_nonblock = p.read_nonblock;
                 pipe.write_nonblock = p.write_nonblock;
@@ -1926,6 +2061,13 @@ impl Kernel {
                 })
                 .collect()
         };
+        // Area ipc's tables (but sockets, which come once the tasks are).
+        let fd_load = FdLoad {
+            ofds,
+            pipes: m.pipes.len(),
+            socks,
+            ipc: ipc::load_tables(self, m)?,
+        };
         let mut tables: Vec<FdTable> = Vec::new();
         for t in &m.fd_tables {
             let t = t
@@ -1933,60 +2075,14 @@ impl Kernel {
                 .ok_or_else(|| corrupt("a descriptor table is missing"))?;
             let mut table = FdTable::default();
             for f in &t.fds {
-                let pipe = || -> Result<usize, SnapshotError> {
-                    let i = f.index as usize;
-                    if i < m.pipes.len() {
-                        Ok(i)
-                    } else {
-                        Err(corrupt("a descriptor of no pipe"))
-                    }
-                };
-                let fd = match f.kind.as_str() {
-                    "stdin" => Fd::Stdin,
-                    "stdout" => Fd::Stdout,
-                    "stderr" => Fd::Stderr,
-                    "file" => {
-                        let (off, o) = ofds
-                            .get(f.index as usize)
-                            .ok_or_else(|| corrupt("a descriptor of no open file"))?;
-                        Fd::File {
-                            path: o.path.clone(),
-                            offset: off.clone(),
-                            readable: o.readable,
-                            writable: o.writable,
-                        }
-                    }
-                    "dir" => Fd::Dir {
-                        path: f.path.clone(),
-                        pos: f.pos as usize,
-                    },
-                    "pipe-r" => Fd::PipeRead(pipe()?, None),
-                    "pipe-w" => Fd::PipeWrite(pipe()?, None),
-                    "socket" => {
-                        let sock = f.index as usize;
-                        let live = sock < nsocks
-                            && m.net.as_ref().is_some_and(|n| n.socks[sock].is_some());
-                        if !live || f.pos > 1 {
-                            return Err(corrupt("a descriptor of no socket"));
-                        }
-                        Fd::Socket {
-                            sock,
-                            end: f.pos as usize,
-                        }
-                    }
-                    other => {
-                        return Err(SnapshotError::Incompatible(format!(
-                            "a descriptor of kind `{other}`"
-                        )));
-                    }
-                };
+                let fd = fd_load.fd(f)?;
                 table.insert(f.fd, fd);
                 table.set_cloexec(f.fd, f.cloexec);
             }
             tables.push(table);
         }
         if let Some(f) = files_img {
-            let offs: Vec<FileOffset> = ofds.iter().map(|(o, _)| o.clone()).collect();
+            let offs: Vec<FileOffset> = fd_load.ofds.iter().map(|(o, _)| o.clone()).collect();
             self.restore_files(f, &offs, &mut tables)?;
         }
         let sighands: Vec<SigHand> = m
@@ -2026,6 +2122,13 @@ impl Kernel {
             })
             .collect();
         let mut lives: BTreeMap<i32, GroupLife> = BTreeMap::new();
+        let fifo_nodes: Vec<Option<(u64, u64)>> = self
+            .pipes
+            .get_mut()
+            .unwrap()
+            .iter()
+            .map(|p| p.fifo)
+            .collect();
 
         let sh = self.shared.get_mut().unwrap();
         for (n, mem) in spaces.into_iter().enumerate() {
@@ -2167,6 +2270,20 @@ impl Kernel {
                 info.sched_priority = priority;
                 info.nice = nice;
             }
+            if let Some(w) = &t.restart.fifo_wait {
+                let pipe = w.pipe as usize;
+                let node = fifo_nodes
+                    .get(pipe)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| corrupt("a FIFO open waiting on no FIFO"))?;
+                info.fifo_wait = Some(super::FifoWait {
+                    pipe,
+                    node,
+                    write: w.write,
+                    seen: w.seen,
+                });
+            }
             if let Some((addr, bitset)) = t.restart.futex {
                 info.futex_wait = Some(futex::FutexKey::Private(mm, addr));
                 info.futex_bitset = bitset;
@@ -2258,6 +2375,7 @@ impl Kernel {
         if let Some(mi) = mem_img {
             Self::restore_space_state(sh, mi);
         }
+        ipc::load_sockets(self, m, &lives, &mut |f| fd_load.fd(f))?;
         Ok(())
     }
 }

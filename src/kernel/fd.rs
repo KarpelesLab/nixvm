@@ -255,6 +255,12 @@ impl FifoOpen {
     pub fn rdwr(&self) -> bool {
         self.0.rdwr
     }
+
+    /// Which open this is: the same for every descriptor sharing it.
+    #[must_use]
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
 }
 
 impl Fd {

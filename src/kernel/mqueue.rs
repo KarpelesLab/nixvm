@@ -509,6 +509,90 @@ impl Kernel {
     }
 }
 
+/// Snapshots (docs/snapshot.md, area ipc): each live queue at its slot.
+impl PollFds {
+    /// Every queue still alive (named, or open).
+    pub(super) fn mqueue_images(&self) -> Vec<crate::snapshot::image::MqueueImage> {
+        use crate::snapshot::rec::Bytes;
+        self.mqueues
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.dead && (m.linked || m.hold.strong_count() > 0))
+            .map(|(slot, m)| crate::snapshot::image::MqueueImage {
+                slot: slot as u64,
+                name: self
+                    .mq_names
+                    .iter()
+                    .find(|&(_, &q)| q == slot)
+                    .map(|(n, _)| n.clone()),
+                msgs: m.msgs.iter().map(|(p, d)| (*p, Bytes(d.clone()))).collect(),
+                maxmsg: m.maxmsg,
+                msgsize: m.msgsize,
+                mode: m.mode,
+                notify: m
+                    .notify
+                    .map(|(pid, sig, v)| vec![pid as u64, u64::from(sig), v]),
+                uid: m.uid,
+                charge: m.charge,
+            })
+            .collect()
+    }
+
+    /// Put a snapshot's queue at its slot (freed ones fill the gaps). The
+    /// bytes its messages hold.
+    pub(super) fn restore_mqueue(
+        &mut self,
+        im: &crate::snapshot::image::MqueueImage,
+    ) -> Result<u64, String> {
+        let slot = usize::try_from(im.slot).map_err(|_| "a queue slot out of range")?;
+        if slot > 1 << 20 {
+            return Err("a queue slot out of range".into());
+        }
+        while self.mqueues.len() <= slot {
+            self.mqueues.push(MqInst {
+                msgs: Vec::new(),
+                maxmsg: 0,
+                msgsize: 0,
+                mode: 0,
+                notify: None,
+                linked: false,
+                hold: std::sync::Weak::new(),
+                uid: 0,
+                charge: 0,
+                dead: true,
+            });
+        }
+        let notify = match im.notify.as_deref() {
+            None => None,
+            Some(&[pid, sig, v]) => Some((pid as i32, sig as u32, v)),
+            Some(_) => return Err("a queue's notification of the wrong shape".into()),
+        };
+        self.mqueues[slot] = MqInst {
+            msgs: im.msgs.iter().map(|(p, d)| (*p, d.0.clone())).collect(),
+            maxmsg: im.maxmsg,
+            msgsize: im.msgsize,
+            mode: im.mode,
+            notify,
+            linked: im.name.is_some(),
+            hold: std::sync::Weak::new(),
+            uid: im.uid,
+            charge: im.charge,
+            dead: false,
+        };
+        if let Some(n) = &im.name {
+            self.mq_names.insert(n.clone(), slot);
+        }
+        Ok(im.msgs.iter().map(|(_, d)| d.0.len() as u64).sum())
+    }
+
+    /// The token a descriptor on queue `q` holds (all of a queue's share
+    /// one).
+    pub(super) fn mq_hold(&mut self, q: usize) -> Option<std::sync::Arc<()>> {
+        let m = self.mqueues.get_mut(q).filter(|m| !m.dead)?;
+        Some(m.hold())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::testutil::{BASE, call, e, put_str, setup};

@@ -31,8 +31,8 @@ is the plan for the rest.
    to carry on (never the syscall engine's scratch state). That is what makes
    a snapshot universal across backends, hosts and nixvm versions.
 2. **Never restore wrongly.** State the snapshot code doesn't cover is refused
-   up front, with an error naming it (`can't snapshot this machine: an
-   eventfd`), before a byte is written. A restore that can't honour something
+   up front, with an error naming it (`can't snapshot this machine: seccomp
+   (task 1)`), before a byte is written. A restore that can't honour something
    (a CPU feature the guest saw, a host directory that changed, a record kind
    it doesn't know) refuses too, unless explicitly forced.
 3. **Readable forever.** The format is self-describing CBOR records with
@@ -135,6 +135,10 @@ restartable. Quiescing (`Kernel::quiesce_tasks`) finishes the job, per task:
    * `io_progress`: how much of a blocked pipe write was already delivered.
    * `futex`: the word (and bitset) a `FUTEX_WAIT` is parked on — the
      requeue target if it was requeued.
+   * `fifo_wait`: a named FIFO's `open` waiting for the other end — the
+     FIFO's pipe (which already counts it as an end) and the other end's
+     open count it waits to see move; re-issued, the `open` carries on from
+     there rather than opening anew.
 
    Each blocking call either fits this model or is refused until its area
    adds a field (see the checklist, § 6).
@@ -536,7 +540,7 @@ area in § 9.
 | nanosleep/poll/epoll/select timeouts | restart record | done |
 | CPU-time `clock_nanosleep` | its target on the clock | done |
 | `restart_syscall` blocks (a sleep a handler cut short), a stop in signal delivery | time left + the call; plain | done |
-| FIFO open waits, SysV semaphore waits | — | refused |
+| FIFO open waits, SysV semaphore waits | restart record / re-issued (area ipc) | done |
 | vfork | nixvm's vfork copies; nothing to do | done |
 | registers: x86-64, aarch64, AArch32 (§ 3.1) | `CpuImage` | done (tested across the interpreter and rsemu for aarch64, on rsemu for armv7; HVF compile-checked only) |
 | AArch32 exclusive monitor | cleared at quiesce (§ 3.1) | done |
@@ -597,11 +601,14 @@ area in § 9.
 | State | How | Status |
 |---|---|---|
 | pipes (buffer, capacity, nonblock, reader/writer counts) | `PipeImage` | done |
-| named FIFOs | pipe + the FIFO node | refused (todo) |
-| `AF_UNIX` sockets (stream/dgram/seqpacket, queued data, SCM_RIGHTS in flight, credentials, abstract names) | socket table | refused (todo) |
-| eventfd, timerfd (time left), signalfd, pidfd, epoll (interest lists, ready lists) | their tables | refused (todo) |
-| ptys / `/dev/tty` (termios, buffers, sessions) | pty table | refused (todo) |
-| POSIX message queues, SysV msg/sem/shm | their tables | refused (todo) |
+| named FIFOs: the pipe (by its node, as mount point + inode), each `open` of it (nonblock, `O_RDWR`, shared by `dup`s), open counts | `PipeImage::fifo`, `FifoOpenImage` | done |
+| a FIFO `open` waiting for its other end | restart record (`FifoWaitImage`): the pipe and the count it waits to see move | done |
+| `AF_UNIX` sockets: stream, dgram, seqpacket (message boundaries), `socketpair`s, path and abstract names (path keys re-made from the path on restore), autobind counter, listeners with pending connections, queued data, `SCM_RIGHTS` in flight (as descriptor images, so they reference the same open file descriptions, pipes, sockets…), `SCM_CREDENTIALS` / `SO_PASSCRED`, peer credentials, shutdown state, socket options, `SO_PASSRIGHTS` | the socket table (`NetImage`, area network's), with `AF_UNIX` keys 20-29: in-flight descriptors, names, credentials linked to the restored processes |  done |
+| eventfd (count, semaphore mode), timerfd (clock, time left re-armed relative to the restore, interval, unread expirations), signalfd (mask), pidfd (pid, exited), epoll (interest lists: events, data, `EPOLLET` level, `EPOLLONESHOT` disarmed, nested epolls) | `EventFdImage`, `TimerFdImage`, … | done (epoll's ready order is the socket event clock, kept) |
+| ptys: every slot (`/dev/pts/N` unchanged), termios, window size, lock, input / canonical line / output buffers, open counts, nonblock, foreground group; the console's termios and size (`/dev/tty`) | `PtysImage` | done (sessions keep no controlling-terminal link here: nothing more to save) |
+| POSIX message queues (at their slots: name, messages by priority, attributes, `mq_notify`, owner, `RLIMIT_MSGQUEUE` charge) | `MqueueImage` | done |
+| SysV message queues and semaphore sets (ids, keys, permissions, times, last pids), `SEM_UNDO` adjustments, id counter; a task blocked in `semop` | `SysvImage`; the blocked `semop` is re-issued | done (objects in an IPC namespace: refused, area namespaces) |
+| SysV shared memory | | refused (area memory) |
 
 ### Network (area: network)
 
@@ -614,7 +621,7 @@ area in § 9.
 | UDP / ICMP sockets with a host socket | a new host socket is opened on restore (its **host** port is not the old one; the guest's own address and port are kept); datagrams waiting on the host socket are moved into the guest's queue when the snapshot is taken, ones still in flight are lost (UDP allows it) | done |
 | listening sockets bound on the host (port forwards) | nixvm has none (guest listeners are reachable only inside the machine): nothing to re-bind. When port forwarding exists, it must re-bind on restore and refuse (forceable) if the host port is taken | n/a |
 | the egress backend: `Network::Host`, an allowlist over it (patterns, `allow_by_address`), the addresses allowed names resolved to (with the TTL each had left) | `EgressImage`, from `Egress::save_state`; restored by `egress::from_state` (made afresh, remembered addresses loaded), or `RestoreOptions::egress` (the restorer's backend, given the saved state through `Egress::load_state`). An embedder's own backend (`Network::Egress`, the browser tunnel) can't be made: the restore is **refused** without one, unless forced (then loopback only) | done |
-| `AF_UNIX` sockets | — | refused (area ipc) |
+| `AF_UNIX` sockets | in the same table (area ipc; see IPC above) | done |
 | sockets in another network namespace | — | refused with namespaces (area namespaces) |
 
 ### Devices (area: devices)

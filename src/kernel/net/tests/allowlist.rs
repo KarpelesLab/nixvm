@@ -227,7 +227,7 @@ fn an_allowlists_resolved_addresses_survive_a_snapshot() {
     assert_eq!(g.lookup("allowed.test"), (0, vec![IpAddr::from(SERVER)]));
 
     // Through the snapshot's own form of it.
-    let image = g.k.net.lock().unwrap().snapshot_image();
+    let image = g.k.net.lock().unwrap().plain_image();
     let saved = image.egress.expect("the egress is saved");
     assert_eq!(
         saved.allowlist,

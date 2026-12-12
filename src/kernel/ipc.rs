@@ -212,9 +212,143 @@ impl Shared {
 }
 
 impl Ipc {
-    /// Whether no System V IPC object exists (what a snapshot covers yet).
-    pub(super) fn is_empty(&self) -> bool {
-        self.msq.is_empty() && self.sem.is_empty() && self.shm.is_empty() && self.semadj.is_empty()
+    /// Whether a shared-memory segment exists (snapshots of them are the
+    /// memory area's).
+    pub(super) fn has_shm(&self) -> bool {
+        !self.shm.is_empty()
+    }
+
+    /// The message queues, semaphore sets and `SEM_UNDO`s, for a snapshot;
+    /// `None` when there are none. An object of another IPC namespace than
+    /// the first is refused.
+    pub(super) fn snapshot_image(
+        &self,
+    ) -> Result<Option<crate::snapshot::image::SysvImage>, String> {
+        use crate::snapshot::image::{SysvImage, SysvMsqImage, SysvPermImage, SysvSemImage};
+        use crate::snapshot::rec::Bytes;
+        if self.msq.is_empty() && self.sem.is_empty() && self.semadj.is_empty() && self.next == 0 {
+            return Ok(None);
+        }
+        let perm = |p: &Perm| -> Result<SysvPermImage, String> {
+            if p.ns != 0 {
+                return Err("System V IPC objects of an IPC namespace".into());
+            }
+            Ok(SysvPermImage {
+                key: p.key,
+                ids: vec![p.uid, p.gid, p.cuid, p.cgid, p.mode],
+                seq: u32::from(p.seq),
+            })
+        };
+        let mut msqs = Vec::new();
+        for (&id, q) in &self.msq {
+            msqs.push(SysvMsqImage {
+                id,
+                perm: perm(&q.perm)?,
+                msgs: q.msgs.iter().map(|(t, d)| (*t, Bytes(d.clone()))).collect(),
+                qbytes: q.qbytes,
+                times: vec![q.stime, q.rtime, q.ctime],
+                lspid: q.lspid,
+                lrpid: q.lrpid,
+            });
+        }
+        let mut sems = Vec::new();
+        for (&id, s) in &self.sem {
+            sems.push(SysvSemImage {
+                id,
+                perm: perm(&s.perm)?,
+                vals: s.vals.clone(),
+                pids: s.pids.clone(),
+                otime: s.otime,
+                ctime: s.ctime,
+            });
+        }
+        Ok(Some(SysvImage {
+            msqs,
+            sems,
+            next: self.next,
+            removed: self.removed.iter().copied().collect(),
+            semadj: self
+                .semadj
+                .iter()
+                .map(|(&(tgid, id, num), &adj)| {
+                    vec![
+                        i64::from(tgid),
+                        i64::from(id),
+                        i64::from(num),
+                        i64::from(adj),
+                    ]
+                })
+                .collect(),
+        }))
+    }
+
+    /// Build the namespace a snapshot holds (into an empty one). The bytes
+    /// its messages hold.
+    pub(super) fn restore_image(
+        &mut self,
+        im: &crate::snapshot::image::SysvImage,
+    ) -> Result<u64, String> {
+        use crate::snapshot::image::SysvPermImage;
+        let perm = |p: &SysvPermImage| -> Result<Perm, String> {
+            let [uid, gid, cuid, cgid, mode] = p.ids[..] else {
+                return Err("System V IPC permissions of the wrong shape".into());
+            };
+            Ok(Perm {
+                ns: 0,
+                key: p.key,
+                uid,
+                gid,
+                cuid,
+                cgid,
+                mode,
+                seq: p.seq as u16,
+            })
+        };
+        let mut bytes = 0;
+        for q in &im.msqs {
+            let [stime, rtime, ctime] = q.times[..] else {
+                return Err("a message queue's times of the wrong shape".into());
+            };
+            bytes += q.msgs.iter().map(|(_, d)| d.0.len() as u64).sum::<u64>();
+            self.msq.insert(
+                q.id,
+                MsgQueue {
+                    perm: perm(&q.perm)?,
+                    msgs: q.msgs.iter().map(|(t, d)| (*t, d.0.clone())).collect(),
+                    qbytes: q.qbytes,
+                    stime,
+                    rtime,
+                    ctime,
+                    lspid: q.lspid,
+                    lrpid: q.lrpid,
+                },
+            );
+        }
+        for s in &im.sems {
+            if s.vals.len() != s.pids.len() || s.vals.is_empty() || s.vals.len() as u64 > SEMMSL {
+                return Err("a semaphore set of the wrong shape".into());
+            }
+            self.sem.insert(
+                s.id,
+                SemSet {
+                    perm: perm(&s.perm)?,
+                    vals: s.vals.clone(),
+                    pids: s.pids.clone(),
+                    otime: s.otime,
+                    ctime: s.ctime,
+                },
+            );
+        }
+        self.next = im.next;
+        self.removed = im.removed.iter().copied().collect();
+        for a in &im.semadj {
+            let [tgid, id, num, adj] = a[..] else {
+                return Err("a SEM_UNDO of the wrong shape".into());
+            };
+            self.semadj
+                .insert((tgid as i32, id as i32, num as u16), adj as i32);
+        }
+        Ok(bytes)
     }
 
     fn alloc_id(&mut self) -> (i32, u16) {

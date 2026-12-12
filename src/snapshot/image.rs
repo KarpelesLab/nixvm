@@ -158,6 +158,27 @@ record! {
         15 => uts: Option<(String, String)>,
         /// The sockets and network state; `None` (an older snapshot): none.
         16 => net: Option<NetImage>,
+        // Keys 40-59: IPC and event descriptors (area ipc).
+        /// `eventfd`s, by index (descriptors refer to them).
+        40 => eventfds: Vec<EventFdImage>,
+        /// `timerfd`s, by index.
+        41 => timerfds: Vec<TimerFdImage>,
+        /// `signalfd`s, by index.
+        42 => signalfds: Vec<SignalFdImage>,
+        /// pidfds, by index.
+        43 => pidfds: Vec<PidfdImage>,
+        /// `epoll` instances, by index.
+        44 => epolls: Vec<EpollImage>,
+        /// Named-FIFO opens (open file descriptions), by index (descriptors
+        /// refer to them).
+        48 => fifo_opens: Vec<FifoOpenImage>,
+        /// Every pseudo-terminal slot, in `/dev/pts` order, and the console's
+        /// terminal state; `None` when neither was ever used.
+        49 => ptys: Option<PtysImage>,
+        /// POSIX message queues (each at its slot).
+        50 => mqueues: Vec<MqueueImage>,
+        /// System V message queues, semaphore sets and `SEM_UNDO`s.
+        51 => sysv: Option<SysvImage>,
         /// What it has used against the embedder's time limits: CPU time
         /// (ns), and wall time since it started (ns) once a limit was
         /// looked at; an older snapshot's: none.
@@ -260,6 +281,8 @@ record! {
         /// address space) and the wait's bitset. A requeued waiter's word is
         /// the one it was requeued to.
         3 => futex: Option<(u64, u32)>,
+        /// An `open` of a named FIFO waiting for its other end (area ipc).
+        10 => fifo_wait: Option<FifoWaitImage>,
     }
 }
 
@@ -426,6 +449,16 @@ record! {
         /// `dir`: its path and `getdents` position.
         5 => path: String,
         6 => pos: u64,
+        // Keys 20-29: area ipc. More `kind`s: `eventfd`, `timerfd`,
+        // `signalfd`, `pidfd`, `epoll` (`index` into their lists),
+        // `pty-master`/`pty-slave` (`index` the pty), `tty`, `mqueue`
+        // (`index` the queue's slot); `pipe-*` of a named FIFO have a
+        // `fifo_open`.
+        /// A named FIFO's `pipe-*`: its open (index into
+        /// `MachineImage::fifo_opens`).
+        21 => fifo_open: Option<u64>,
+        /// `mqueue`: the descriptor's `O_ACCMODE | O_NONBLOCK`.
+        22 => flags: u64,
     }
 }
 
@@ -451,6 +484,11 @@ record! {
         /// Open read and write ends (descriptors).
         6 => readers: u64,
         7 => writers: u64,
+        /// The named FIFO this pipe is (area ipc); `None` for `pipe2`'s.
+        10 => fifo: Option<NodeImage>,
+        /// How many times its read and write ends were opened.
+        11 => read_opens: u64,
+        12 => write_opens: u64,
     }
 }
 
@@ -559,6 +597,13 @@ record! {
         8 => autobind_next: u32,
         /// The egress backend the machine had, if any.
         9 => egress: Option<EgressImage>,
+        // Keys 20-29: `AF_UNIX` (area ipc).
+        /// Bound `AF_UNIX` datagram sockets by routing key.
+        20 => dgram_paths: Vec<(String, u64)>,
+        /// The routing keys above (and in `listeners` and
+        /// `SockImage::unix_bound_key`) that name a file, by the file's
+        /// path: such a key is made again from the path on restore.
+        21 => unix_paths: Vec<(String, UnixKeyImage)>,
     }
 }
 
@@ -589,6 +634,16 @@ record! {
         14 => dgram: Option<DgramImage>,
         15 => netlink: Option<NetlinkImage>,
         16 => host: Option<HostSockImage>,
+        // Keys 20-29: `AF_UNIX` (area ipc).
+        /// References of each end that are `SCM_RIGHTS` descriptors in
+        /// flight.
+        20 => inflight: Vec<u64>,
+        /// The `AF_UNIX` name it's bound to, as given (an abstract one with
+        /// its leading NUL), and the routing key it's bound under.
+        21 => unix_name: Option<String>,
+        22 => unix_bound_key: Option<String>,
+        /// `SO_PASSRIGHTS` turned off, per end.
+        23 => rights_off: Vec<bool>,
     }
 }
 
@@ -640,6 +695,9 @@ record! {
         1 => pid: i32,
         2 => uid: u32,
         3 => gid: u32,
+        /// It names a process (a pidfd can be made for it: `SO_PEERPIDFD`,
+        /// `SCM_PIDFD`); older snapshots: no.
+        20 => has_process: bool,
     }
 }
 
@@ -658,6 +716,13 @@ record! {
         8 => connect_pending: Vec<bool>,
         9 => cred: Vec<CredImage>,
         10 => sender: Vec<CredImage>,
+        // Keys 20-29: `AF_UNIX` (area ipc).
+        /// `SCM_RIGHTS` groups riding each end's data: bytes queued ahead
+        /// of each group, and its descriptors.
+        20 => scm: Vec<Vec<(u64, Vec<FdImage>)>>,
+        /// `SOCK_SEQPACKET`: each end's queued messages (length, carries
+        /// the next `scm` group); `None` for a byte stream.
+        21 => msgs: Option<Vec<Vec<(u64, bool)>>>,
     }
 }
 
@@ -675,6 +740,11 @@ record! {
         6 => icmp: Option<(bool, u16)>,
         /// Multicast groups joined.
         7 => groups: Vec<InetImage>,
+        // Keys 20-29: `AF_UNIX` (area ipc).
+        /// The socket an `AF_UNIX` one is connected to (its slot).
+        20 => pair_peer: Option<u64>,
+        /// A `socketpair`'s maker, for `SO_PEERCRED`.
+        21 => peer_cred: Option<CredImage>,
     }
 }
 
@@ -683,6 +753,11 @@ record! {
     pub struct DatagramImage {
         1 => from: AddrImage,
         2 => payload: Bytes,
+        // Keys 20-29: `AF_UNIX` (area ipc).
+        /// `SCM_RIGHTS` descriptors in flight with it.
+        20 => fds: Vec<FdImage>,
+        /// `SCM_CREDENTIALS` it carries.
+        21 => cred: Option<CredImage>,
     }
 }
 
@@ -1166,5 +1241,208 @@ record! {
         1 => bps: Vec<Option<Vec<u64>>>,
         2 => virtual_dr6: u64,
         3 => dr7: u64,
+    }
+}
+
+// ---- Area ipc: IPC and event descriptors ----
+
+record! {
+    /// A filesystem node, as a mount point and an inode number there: its
+    /// device-and-inode identity in terms that survive a restore.
+    pub struct NodeImage {
+        1 => mount: String,
+        2 => ino: u64,
+    }
+}
+
+record! {
+    /// One `open` of a named FIFO (shared by its `dup`s).
+    pub struct FifoOpenImage {
+        1 => node: NodeImage,
+        2 => nonblock: bool,
+        3 => rdwr: bool,
+    }
+}
+
+record! {
+    /// A named-FIFO `open` waiting for its other end: the FIFO's pipe (index
+    /// into `MachineImage::pipes`), whether it opens the write end, and the
+    /// other end's open count when it began waiting.
+    pub struct FifoWaitImage {
+        1 => pipe: u64,
+        2 => write: bool,
+        3 => seen: u64,
+    }
+}
+
+record! {
+    /// An `eventfd`.
+    pub struct EventFdImage {
+        1 => count: u64,
+        2 => semaphore: bool,
+        3 => nonblock: bool,
+    }
+}
+
+record! {
+    /// A `timerfd`: its clock and, while armed, the time to its next
+    /// expiration (re-armed relative to the restore, as timed waits are).
+    pub struct TimerFdImage {
+        /// The `clockid_t` it was made on (-1: none recorded).
+        1 => clock: i32,
+        2 => left_ns: Option<u64>,
+        3 => interval_ns: u64,
+        /// Expirations not read yet.
+        4 => expirations: u64,
+        5 => nonblock: bool,
+    }
+}
+
+record! {
+    /// A `signalfd`.
+    pub struct SignalFdImage {
+        1 => mask: u64,
+        2 => nonblock: bool,
+    }
+}
+
+record! {
+    /// A pidfd.
+    pub struct PidfdImage {
+        1 => pid: i32,
+        2 => exited: bool,
+        3 => nonblock: bool,
+    }
+}
+
+record! {
+    /// An `epoll` instance: its interest list.
+    pub struct EpollImage {
+        1 => watches: Vec<EpollWatchImage>,
+    }
+}
+
+record! {
+    /// One `epoll_ctl` registration.
+    pub struct EpollWatchImage {
+        /// The descriptor number watched, in the fd table of `owner`.
+        1 => fd: i32,
+        2 => events: u32,
+        3 => data: u64,
+        /// `EPOLLET`: the level the last scan saw.
+        4 => last_level: u64,
+        /// `EPOLLONESHOT` fired: off until re-armed.
+        5 => disarmed: bool,
+        6 => reported: u64,
+        /// The thread group the descriptor number belongs to.
+        7 => owner: i32,
+    }
+}
+
+record! {
+    /// Where an `AF_UNIX` name routes: an abstract name (kept as is) or a
+    /// file's, found again by its path.
+    pub struct UnixKeyImage {
+        1 => raw: String,
+        /// A name that's a file: its absolute path (the key is made again
+        /// from it on restore).
+        2 => path: String,
+    }
+}
+
+record! {
+    /// The pseudo-terminals, and the console's terminal state.
+    pub struct PtysImage {
+        1 => ptys: Vec<PtyImage>,
+        /// The console's `termios` and `winsize`, once looked at.
+        2 => console: Option<(Bytes, Bytes)>,
+    }
+}
+
+record! {
+    /// One pseudo-terminal.
+    pub struct PtyImage {
+        /// `struct termios` (36 bytes) and `struct winsize` (8 bytes).
+        1 => termios: Bytes,
+        2 => winsize: Bytes,
+        3 => locked: bool,
+        /// Input ready for the slave, and the canonical line in progress.
+        4 => input: Bytes,
+        5 => canon: Bytes,
+        /// Output ready for the master.
+        6 => output: Bytes,
+        7 => master_open: bool,
+        8 => master_refs: u64,
+        9 => slave_refs: u64,
+        10 => master_nonblock: bool,
+        11 => slave_nonblock: bool,
+        12 => fg_pgrp: i32,
+    }
+}
+
+record! {
+    /// A POSIX message queue.
+    pub struct MqueueImage {
+        1 => slot: u64,
+        /// Its name, while it has one.
+        2 => name: Option<String>,
+        /// Messages, highest priority first: `(priority, data)`.
+        3 => msgs: Vec<(u32, Bytes)>,
+        4 => maxmsg: u64,
+        5 => msgsize: u64,
+        6 => mode: u32,
+        /// `mq_notify`: `[pid, signal, value]`.
+        7 => notify: Option<Vec<u64>>,
+        8 => uid: u32,
+        9 => charge: u64,
+    }
+}
+
+record! {
+    /// The System V IPC namespace (shared memory is the memory area's).
+    pub struct SysvImage {
+        1 => msqs: Vec<SysvMsqImage>,
+        2 => sems: Vec<SysvSemImage>,
+        3 => next: u32,
+        4 => removed: Vec<i32>,
+        /// `SEM_UNDO` adjustments: `[tgid, semid, semnum, adj]`.
+        5 => semadj: Vec<Vec<i64>>,
+    }
+}
+
+record! {
+    /// `struct ipc64_perm`.
+    pub struct SysvPermImage {
+        1 => key: i32,
+        /// `[uid, gid, cuid, cgid, mode]`.
+        2 => ids: Vec<u32>,
+        3 => seq: u32,
+    }
+}
+
+record! {
+    /// A System V message queue.
+    pub struct SysvMsqImage {
+        1 => id: i32,
+        2 => perm: SysvPermImage,
+        /// `(type, data)`, oldest first.
+        3 => msgs: Vec<(i64, Bytes)>,
+        4 => qbytes: u64,
+        /// `[stime, rtime, ctime]`.
+        5 => times: Vec<i64>,
+        6 => lspid: i32,
+        7 => lrpid: i32,
+    }
+}
+
+record! {
+    /// A System V semaphore set.
+    pub struct SysvSemImage {
+        1 => id: i32,
+        2 => perm: SysvPermImage,
+        3 => vals: Vec<i32>,
+        4 => pids: Vec<i32>,
+        5 => otime: i64,
+        6 => ctime: i64,
     }
 }

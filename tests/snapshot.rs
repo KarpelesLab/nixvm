@@ -46,6 +46,10 @@ fn built() -> Option<&'static Path> {
             "snap_ptrace_step",
             "snap_hwbp",
             "smp_traps",
+            "snap_events",
+            "snap_unix",
+            "snap_pty",
+            "snap_ipc",
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])
@@ -859,6 +863,59 @@ fn measure_snapshot_size_and_time() {
     }
 }
 
+/// IPC and event state (area ipc): each guest holds its kind of state across
+/// the snapshot, taken on every backend (and on SMP), restored on every one.
+/// `want`: what it prints after `ready` (as on Linux), so a restored run that
+/// matches an uninterrupted one is a run that worked.
+fn ipc_round_trips(name: &str, want: &str) {
+    let Some(elf) = program(name) else { return };
+    let (_, out) = run_plain(&elf, backend("interp").unwrap(), 1);
+    assert_eq!(out.split_once("ready\n").map(|t| t.1), Some(want), "{name}");
+    for from in backends() {
+        round_trip(name, from, 1, &backends());
+    }
+    round_trip(name, "kvm", 2, &["kvm", "interp"]);
+    round_trip(name, "interp", 2, &["interp"]);
+}
+
+#[test]
+fn event_descriptors_restore() {
+    ipc_round_trips(
+        "snap_events",
+        "seen 0x1e eventfd 7 sem 3 oneshot 1 0 timer_not_early 1 signal 10 child 4\nagain 1 data 1\n",
+    );
+}
+
+#[test]
+fn unix_sockets_restore_with_descriptors_in_flight() {
+    ipc_round_trips(
+        "snap_unix",
+        "dgram: 2 'd1' cred 1, 6 'dgram2'\n\
+         seqpacket: 1 'm' trunc 1, 4 'msg2'\n\
+         listener: 'hello listener', new connect 0 'again'\n\
+         abstract: 9 'abs dgram' from 'snapb', then 'more'\n\
+         child go: got 3 'fds' pipe 'piped' file 'file data' peer_is_parent 1; exit 0\n",
+    );
+}
+
+#[test]
+fn ptys_restore() {
+    ipc_round_trips(
+        "snap_pty",
+        "raw: in 4 'abc' cr 1, out 4 lf_only 1, icanon 0 echo 0, 33x77, same name 1\n\
+         cooked: 8 'partial' echo 9\n",
+    );
+}
+
+#[test]
+fn fifos_message_queues_and_sysv_ipc_restore() {
+    ipc_round_trips(
+        "snap_ipc",
+        "reader: 'via fifo2'\nwaiter: semop 0\nfifo: 'fifo data'\n\
+         mq: 'high' prio 5, 'low' prio 1\nmq: reopened by name 1\nmsg: 'one', 'two'\nsem: 0 5\n",
+    );
+}
+
 /// Stopping a machine for a snapshot over and over, and letting it carry on,
 /// changes nothing it can see: blocked reads, futex waits, sleeps, polls, an
 /// SA_RESTART read and a sleep a handler interrupts all end as without.
@@ -934,7 +991,7 @@ fn unsupported_state_is_refused_and_the_run_goes_on() {
     );
     assert!(sink.is_empty(), "nothing written");
 
-    // A running guest holding an eventfd: the request (to stop, even) is
+    // A running guest with a seccomp filter: the request (to stop, even) is
     // refused naming it, and the guest carries on to its end.
     let Some(elf) = program("snap_refuse") else {
         return;
@@ -957,7 +1014,7 @@ fn unsupported_state_is_refused_and_the_run_goes_on() {
                 .request(Box::new(snap.clone()), SnapshotOptions::default(), true)
                 .unwrap_err();
             assert!(
-                matches!(&err, SnapshotError::Unsupported(m) if m.contains("eventfd")),
+                matches!(&err, SnapshotError::Unsupported(m) if m.contains("seccomp")),
                 "{name}: {err}"
             );
             run.join().unwrap().unwrap()

@@ -583,6 +583,78 @@ impl Ptys {
     }
 }
 
+/// Snapshots (docs/snapshot.md, area ipc): every slot, so `/dev/pts/N`
+/// names the same terminal after a restore.
+impl Ptys {
+    /// The table's state, or `None` if it was never used.
+    pub(super) fn snapshot_image(&self) -> Option<crate::snapshot::image::PtysImage> {
+        use crate::snapshot::image::{PtyImage, PtysImage};
+        use crate::snapshot::rec::Bytes;
+        if self.table.is_empty() && self.console.is_none() {
+            return None;
+        }
+        Some(PtysImage {
+            ptys: self
+                .table
+                .iter()
+                .map(|p| PtyImage {
+                    termios: Bytes(p.termios.to_vec()),
+                    winsize: Bytes(p.winsize.to_vec()),
+                    locked: p.locked,
+                    input: Bytes(p.input.iter().copied().collect()),
+                    canon: Bytes(p.canon.clone()),
+                    output: Bytes(p.output.iter().copied().collect()),
+                    master_open: p.master_open,
+                    master_refs: p.master_refs as u64,
+                    slave_refs: p.slave_refs as u64,
+                    master_nonblock: p.master_nonblock,
+                    slave_nonblock: p.slave_nonblock,
+                    fg_pgrp: p.fg_pgrp,
+                })
+                .collect(),
+            console: self
+                .console
+                .map(|(t, w)| (Bytes(t.to_vec()), Bytes(w.to_vec()))),
+        })
+    }
+
+    /// Build the table a snapshot holds (into an empty one).
+    pub(super) fn restore_image(
+        &mut self,
+        im: &crate::snapshot::image::PtysImage,
+    ) -> Result<(), String> {
+        fn fixed<const N: usize>(b: &[u8], what: &str) -> Result<[u8; N], String> {
+            b.try_into()
+                .map_err(|_| format!("a terminal's {what} of {} bytes", b.len()))
+        }
+        for p in &im.ptys {
+            let mut pty = Pty::new();
+            pty.termios = fixed(&p.termios.0, "termios")?;
+            pty.winsize = fixed(&p.winsize.0, "winsize")?;
+            pty.locked = p.locked;
+            pty.input = p.input.0.iter().copied().collect();
+            pty.canon.clone_from(&p.canon.0);
+            pty.output = p.output.0.iter().copied().collect();
+            pty.master_open = p.master_open;
+            pty.master_refs = p.master_refs as usize;
+            pty.slave_refs = p.slave_refs as usize;
+            pty.master_nonblock = p.master_nonblock;
+            pty.slave_nonblock = p.slave_nonblock;
+            pty.fg_pgrp = p.fg_pgrp;
+            self.table.push(pty);
+        }
+        if let Some((t, w)) = &im.console {
+            self.console = Some((fixed(&t.0, "termios")?, fixed(&w.0, "winsize")?));
+        }
+        Ok(())
+    }
+
+    /// How many slots there are.
+    pub(super) fn len(&self) -> usize {
+        self.table.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
