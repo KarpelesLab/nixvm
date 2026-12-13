@@ -212,6 +212,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut allow: Option<NameAllowlist> = None;
     let mut control = Control::default();
     let mut no_network = false;
+    let mut no_workdir = false;
+    let mut workdir = None;
     let mut i = 0;
     // Parse options until the `--` separator, then the rest is the command.
     let command: Vec<String> = loop {
@@ -276,8 +278,12 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     eprintln!("nixvm: --workdir needs a path");
                     return ExitCode::FAILURE;
                 };
-                builder = builder.work_dir(dir);
+                workdir = Some(dir);
                 i += 2;
+            }
+            Some("--no-workdir") => {
+                no_workdir = true;
+                i += 1;
             }
             Some(flag @ ("--qcow2" | "--root-qcow2" | "--overlay-qcow2")) => {
                 let mut fields = args.get(i + 1).map_or("", String::as_str).split(':');
@@ -489,6 +495,15 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
+    if no_workdir && workdir.is_some() {
+        eprintln!("nixvm run: --no-workdir conflicts with --workdir");
+        return ExitCode::FAILURE;
+    }
+    if no_workdir {
+        builder = builder.no_work_dir();
+    } else if let Some(dir) = workdir {
+        builder = builder.work_dir(dir);
+    }
     if no_network {
         if allow.is_some() {
             eprintln!("nixvm run: --no-network conflicts with --allow-host");
@@ -1796,7 +1811,7 @@ fn print_usage() {
     eprintln!(
         "nixvm — a portable Linux syscall sandbox\n\n\
          USAGE:\n    \
-         nixvm run [--mem <size>] [--cpus <n>] [--workdir <dir>] [--root <dir>]\n              \
+         nixvm run [--mem <size>] [--cpus <n>] [--workdir <dir> | --no-workdir] [--root <dir>]\n              \
                    [--arch <arch>] [--env KEY=VAL]... [--display WxH [--display-png PATH] [--x11]]\n              \
                    [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F]]\n              \
                    [--kms WxH [--kms-png PATH]] [--sound] -- <cmd> [args...]\n    \
@@ -1844,6 +1859,7 @@ fn print_usage() {
          --image. --root-qcow2 FILE[:MAX] boots an existing ext4 disk read-write.\n\
          These need fstool. Keep disks and their parents outside guest shares.\n\
          --root uses an extracted host rootfs directory as the guest root.\n\
+         --no-workdir omits the default writable host directory at /work.\n\
          --display WxH gives the guest a Wayland display nixvm composites itself\n\
          (WAYLAND_DISPLAY is set); --display-png PATH saves its frame there.\n\
          --x11 runs X11 apps on it too: the root's Xwayland, with nixvm as its\n\

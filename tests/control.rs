@@ -249,6 +249,30 @@ fn socket_serves_events_graphics_and_terminal() {
 }
 
 #[test]
+fn no_workdir_omits_the_implicit_host_mount() {
+    let Some(dir) = fixture::guest_dir("control") else {
+        return;
+    };
+    let run = |args: &[&str]| {
+        Command::new(NIXVM)
+            .current_dir(dir)
+            .args(["run", "--no-network", "--no-workdir"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&["--root", ".", "--", "/attached"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"ready\n");
+    let output = run(&["--", "/work/attached"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("/work/attached"));
+    let output = run(&["--workdir", ".", "--", "/work/attached"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("conflicts"));
+}
+
+#[test]
 fn invalid_control_fd_is_a_clean_diagnostic() {
     for value in ["-1", "0", "2", "2147483647", "nonnumeric"] {
         let output = Command::new(NIXVM)
