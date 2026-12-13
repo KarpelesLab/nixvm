@@ -21,12 +21,12 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use nixvm::Arch;
 use nixvm::fs::{DevFs, MountFs, MountTable, ProcFs, TmpFs};
 use nixvm::kernel::{Kernel, RestoreOptions, SnapshotOptions};
 use nixvm::loader::{ProcessSpec, is_arm32, load_static_for_cpu};
+#[cfg(feature = "rsemu")]
 use nixvm::snapshot::SnapshotError;
 use nixvm::vcpu::mem::PAGE_SIZE;
 use nixvm::vcpu::{Backend, GuestMemory, VcpuError};
@@ -469,32 +469,7 @@ fn quiescing_arm_guests_over_and_over_changes_nothing() {
         ] {
             assert!(want.contains(line), "{what}: no `{line}` in:\n{want}");
         }
-        let Some(b) = backend(name) else { continue };
-        let Boot {
-            mut kernel,
-            vcpu,
-            mem,
-            out,
-            _backend,
-        } = boot(&elf, b, ncpus);
-        let handle = kernel.snapshot_handle();
-        let mut taken = 0;
-        let code = std::thread::scope(|s| {
-            let run = s.spawn(|| kernel.run(vcpu, mem));
-            wait_ready(&out);
-            while !run.is_finished() {
-                match handle.request(Box::new(std::io::sink()), SnapshotOptions::default(), false) {
-                    Ok(()) => taken += 1,
-                    Err(SnapshotError::Busy(_)) => {} // it ended meanwhile
-                    Err(e) => panic!("{what}: {e}"),
-                }
-                std::thread::sleep(Duration::from_millis(3));
-            }
-            run.join().unwrap().unwrap()
-        });
-        assert!(taken >= 8, "{what}: only {taken} snapshots taken");
-        assert_eq!((code, out.text()), (0, want.clone()), "{what}");
-        eprintln!("{what}: {taken} quiesces, same output");
+        super::check_quiesces(&what, &want, || boot(&elf, backend(name).unwrap(), ncpus));
     }
 }
 

@@ -648,14 +648,14 @@ fn threads_restored_on_several_kvm_cpus_trap_at_once() {
 }
 
 /// Take live snapshots throughout one run without stopping the guest.
-fn run_with_quiesces(elf: &[u8], b: Box<dyn Backend>, ncpus: usize) -> (i32, Out, usize) {
+fn run_with_quiesces(guest: Boot) -> (i32, Out, usize) {
     let Boot {
         mut kernel,
         vcpu,
         mem,
         out,
         _backend,
-    } = boot(elf, b, ncpus);
+    } = guest;
     let handle = kernel.snapshot_handle();
     let mut taken = 0;
     let code = std::thread::scope(|s| {
@@ -672,6 +672,20 @@ fn run_with_quiesces(elf: &[u8], b: Box<dyn Backend>, ncpus: usize) -> (i32, Out
         run.join().unwrap().unwrap()
     });
     (code, out, taken)
+}
+
+/// The guest sleeps for a fixed time. A busy host may fit fewer than
+/// eight snapshots in that window. Every run must be interrupted repeatedly
+/// and give exactly the same result as the uninterrupted guest.
+fn check_quiesces(what: &str, want: &str, start: impl Fn() -> Boot) {
+    let mut taken = 0;
+    while taken < 8 {
+        let (code, out, count) = run_with_quiesces(start());
+        assert!(count >= 2, "{what}: only {count} snapshots taken");
+        assert_eq!((code, out.text().as_str()), (0, want), "{what}");
+        taken += count;
+    }
+    eprintln!("{what}: {taken} quiesces, same output");
 }
 
 /// Stopping an i386 program for snapshots over and over, and letting it
@@ -693,7 +707,7 @@ fn an_i386_program_quiesced_over_and_over_changes_nothing() {
         let (code, want) = run_plain(&elf, b, ncpus);
         assert_eq!(code, 0, "{want}");
         let Some(b) = backend(name) else { continue };
-        let (code, out, taken) = run_with_quiesces(&elf, b, ncpus);
+        let (code, out, taken) = run_with_quiesces(boot(&elf, b, ncpus));
         // How many fit before the guest ends depends on the host's load (10-12
         // when idle); what matters is that several did and changed nothing.
         assert!(taken >= 2, "only {taken} snapshots taken");
@@ -1052,17 +1066,9 @@ fn quiescing_over_and_over_changes_nothing() {
         ] {
             assert!(want.contains(line), "{name}: no `{line}` in:\n{want}");
         }
-        // The guest sleeps for a fixed time. On a busy host fewer snapshots
-        // fit in that window, so keep exercising it until we have eight.
-        // Every run must be interrupted repeatedly and match the plain run.
-        let mut taken = 0;
-        while taken < 8 {
-            let (code, out, count) = run_with_quiesces(&elf, backend(name).unwrap(), ncpus);
-            assert!(count >= 2, "{name} x{ncpus}: only {count} snapshots taken");
-            assert_eq!((code, out.text()), (0, want.clone()), "{name} x{ncpus}");
-            taken += count;
-        }
-        eprintln!("{name} x{ncpus}: {taken} quiesces, same output");
+        check_quiesces(&format!("{name} x{ncpus}"), &want, || {
+            boot(&elf, backend(name).unwrap(), ncpus)
+        });
     }
 }
 
