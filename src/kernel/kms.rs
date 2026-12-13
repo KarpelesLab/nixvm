@@ -1855,7 +1855,19 @@ impl KmsFile {
                 put32(a, 0, (self.0.id as u32) | 0x100);
                 Ok(true)
             }
-            nr::AUTH_MAGIC | nr::MODESET_CTL => Ok(false),
+            // Master only (`EACCES`), and 0 is no magic (`EINVAL`): libdrm's
+            // `drmIsMaster` tells master by which (wlroots asks it of a
+            // second open before it drops master there).
+            nr::AUTH_MAGIC => {
+                if dev.0.st.lock().unwrap().master != Some(self.0.id) {
+                    Err(EACCES)
+                } else if le32(a, 0) == 0 {
+                    Err(EINVAL)
+                } else {
+                    Ok(false)
+                }
+            }
+            nr::MODESET_CTL => Ok(false),
             nr::IRQ_BUSID | nr::GEM_FLINK | nr::GEM_OPEN => Err(EINVAL),
             nr::SET_VERSION => {
                 // struct drm_set_version: di_major, di_minor, dd_major, dd_minor.

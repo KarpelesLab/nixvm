@@ -10,7 +10,9 @@
 //!   `LIBSEAT_BACKEND=noop`; the test sees weston's desktop, types into the
 //!   terminal (libinput reading the evdev devices) and checks the command
 //!   it typed ran; a click on the panel's launcher starts another terminal,
-//!   whose prompt shows and takes a command.
+//!   whose prompt shows and takes a command. Xorg (modesetting, libinput)
+//!   with an interactive shell in xterm; weston and Xorg (`xrandr --auto`)
+//!   following a new size; cage and sway (wlroots) running foot.
 //!
 //! Needs `gcc` with static libraries on an x86-64 Linux host for the first;
 //! the network for the second. Each says why it skips.
@@ -607,5 +609,89 @@ fn xorg_follows_a_new_size_through_xrandr() {
     assert!(
         text.contains("current 800 x 600") && text.contains("current 1280 x 720"),
         "{text}"
+    );
+}
+
+/// A wlroots compositor from Alpine's packages on the KMS display: `cmd`
+/// (with foot as its client) shows foot's dark window, takes a new size
+/// from the frontend, and a command typed into foot runs.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn wlroots_runs_foot(name: &str, packages: &str, cmd: &str) {
+    use nixvm::console::Controls;
+    nixvm::env::Env::from_process().install();
+    let Some(image) = alpine() else { return };
+    let script = format!(
+        "apk add --no-progress -q {packages} foot font-dejavu xkeyboard-config \
+         >/tmp/apk.log 2>&1 || {{ cat /tmp/apk.log; exit 1; }}
+        export LIBSEAT_BACKEND=noop WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
+        {cmd} >/out/{name}.log 2>&1 &
+        i=0
+        while [ ! -e /tmp/typed ]; do
+            sleep 1; i=$((i+1))
+            [ $i -lt 300 ] || {{ tail -40 /out/{name}.log; exit 1; }}
+        done
+        echo TYPED
+        kill %1"
+    );
+    let out = nixvm::sandbox::Capture::new();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}_out"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sandbox = Sandbox::builder()
+        .image(image)
+        .bind(&dir, "/out")
+        .network(nixvm::Network::Host)
+        .kms(1024, 768)
+        .stdout(out.writer())
+        .stderr(out.writer())
+        .command(["/bin/sh", "-c", &script])
+        .build();
+    let devs = sandbox.kms().expect("console devices");
+    let run = std::thread::spawn(move || sandbox.run());
+    // foot's window: dark, filling (most of) the screen.
+    wait_for(&devs, &run, &format!("foot on {name}"), 600, |f| {
+        f.1 == 1024
+            && [(512, 384), (300, 600), (800, 200)]
+                .iter()
+                .all(|&(x, y)| dark(pixel(f, x, y)))
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    // A new size: the output follows it (the hotplug), foot with it.
+    devs.screen.request_size(800, 600);
+    wait_for_size(&devs, &run, name, (800, 600));
+    wait_for(&devs, &run, "foot redrawn", 60, |f| {
+        dark(pixel(f, 780, 580))
+    });
+    devs.input.input(Input::PointerMove { x: 400.0, y: 300.0 });
+    std::thread::sleep(Duration::from_millis(300));
+    type_text(&devs, "touch /tmp/typed");
+    std::thread::sleep(Duration::from_millis(500));
+    save_png(&devs, &format!("{name}_foot.png"));
+    type_text(&devs, "\n");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !run.is_finished() {
+        assert!(Instant::now() < deadline, "the typed command never ran");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let code = run.join().expect("the VM thread").expect("the VM ran");
+    let text = String::from_utf8_lossy(&out.contents()).into_owned();
+    assert!(text.contains("TYPED"), "{text}");
+    assert!(code == 0 || code == 143, "{code}: {text}");
+}
+
+/// cage (a wlroots kiosk) runs foot.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn cage_runs_on_the_kms_display() {
+    wlroots_runs_foot("cage", "cage", "cage -- foot");
+}
+
+/// sway, with a configuration that starts foot.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn sway_runs_on_the_kms_display() {
+    wlroots_runs_foot(
+        "sway",
+        "sway",
+        "echo 'exec foot' >/tmp/sway.conf; sway -c /tmp/sway.conf",
     );
 }

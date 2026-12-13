@@ -792,3 +792,19 @@ fn the_keyboard_repeats_as_set() {
     assert!(values[1..values.len() - 1].iter().all(|&v| v == 2));
     assert!(values.len() >= 4, "{values:?}");
 }
+
+/// libdrm's `drmIsMaster`: `AUTH_MAGIC` of 0 is `EINVAL` for the master,
+/// `EACCES` for anyone else (wlroots drops master on an fd it thinks has
+/// it).
+#[test]
+fn auth_magic_tells_the_master() {
+    let mut g = G::new();
+    let master = g.open(CARD_NODE, 2);
+    let other = g.open(CARD_NODE, 2);
+    let auth = (1 << 30) | (4 << 16) | (u32::from(b'd') << 8) | nr::AUTH_MAGIC;
+    assert_eq!(g.ioctl(master, auth, &[0; 4]).0, -i64::from(EINVAL));
+    assert_eq!(g.ioctl(other, auth, &[0; 4]).0, -i64::from(EACCES));
+    let drop_master = u32::from(b'd') << 8 | nr::DROP_MASTER;
+    assert_eq!(g.ioctl(other, drop_master, &[]).0, -i64::from(EINVAL));
+    assert_eq!(g.ioctl(master, drop_master, &[]).0, 0);
+}
