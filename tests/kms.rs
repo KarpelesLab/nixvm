@@ -9,7 +9,8 @@
 //!   packages, `weston --backend=drm --renderer=pixman` on the display with
 //!   `LIBSEAT_BACKEND=noop`; the test sees weston's desktop, types into the
 //!   terminal (libinput reading the evdev devices) and checks the command
-//!   it typed ran.
+//!   it typed ran; a click on the panel's launcher starts another terminal,
+//!   whose prompt shows and takes a command.
 //!
 //! Needs `gcc` with static libraries on an x86-64 Linux host for the first;
 //! the network for the second. Each says why it skips.
@@ -378,5 +379,113 @@ fn xorg_modesetting_and_xterm_run_on_the_kms_display() {
         text.contains("TYPED\nINTERACTIVE\nJOBCTL\nMODESETTING\nLIBINPUT"),
         "{text}"
     );
+    assert!(code == 0 || code == 143, "{code}: {text}");
+}
+
+/// The bounds of the dark pixels below the panel (a terminal window's
+/// inside), if there are enough of them.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn dark_box(f: &(Vec<u8>, u32, u32)) -> Option<(u32, u32, u32, u32)> {
+    let (mut x0, mut y0, mut x1, mut y1, mut n) = (u32::MAX, u32::MAX, 0, 0, 0u32);
+    for y in (40..f.2).step_by(4) {
+        for x in (0..f.1).step_by(4) {
+            if dark(pixel(f, x, y)) {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                n += 1;
+            }
+        }
+    }
+    (n > 4000).then_some((x0, y0, x1, y1))
+}
+
+/// weston's panel launcher (its default one, weston-terminal): a click on
+/// it starts a terminal (weston-desktop-shell forks and execs it), whose
+/// shell prompts, and a command typed at the prompt runs.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn weston_panel_launcher_starts_a_terminal() {
+    use nixvm::console::Controls;
+    nixvm::env::Env::from_process().install();
+    let Some(image) = alpine() else { return };
+    // (busybox's `pgrep -x` matches argv[0], here a path: not used.)
+    let script = "apk add --no-progress -q weston weston-backend-drm weston-shell-desktop \
+                  weston-terminal font-dejavu xkeyboard-config >/tmp/apk.log 2>&1 \
+                  || { cat /tmp/apk.log; exit 1; }
+        export LIBSEAT_BACKEND=noop
+        weston --backend=drm --renderer=pixman --log=/out/weston.log >/out/weston.out 2>&1 &
+        i=0
+        until pgrep weston-terminal >/dev/null; do
+            sleep 1; i=$((i+1))
+            [ $i -lt 300 ] || { tail -40 /out/weston.log; cat /out/weston.out; exit 1; }
+        done
+        echo LAUNCHED
+        while [ ! -e /tmp/typed ]; do
+            sleep 1; i=$((i+1))
+            [ $i -lt 400 ] || { tail -40 /out/weston.log; exit 1; }
+        done
+        echo TYPED
+        kill %1";
+    let out = nixvm::sandbox::Capture::new();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("weston_launcher_out");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sandbox = Sandbox::builder()
+        .image(image)
+        .bind(&dir, "/out")
+        .network(nixvm::Network::Host)
+        .kms(1024, 768)
+        .stdout(out.writer())
+        .stderr(out.writer())
+        .command(["/bin/sh", "-c", script])
+        .build();
+    let devs = sandbox.kms().expect("console devices");
+    let run = std::thread::spawn(move || sandbox.run());
+    wait_for(&devs, &run, "weston's desktop", 600, |f| {
+        f.1 == 1024 && dark(pixel(f, 600, 15)) && !dark(pixel(f, 600, 400))
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(dark_box(&frame(&devs.screen).unwrap()).is_none());
+    // The launcher: the first icon on the panel, 10 px in, centred on it.
+    devs.input.input(Input::PointerMove { x: 26.0, y: 16.0 });
+    std::thread::sleep(Duration::from_millis(300));
+    for pressed in [true, false] {
+        devs.input.input(Input::PointerButton {
+            button: 0x110,
+            pressed,
+        });
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A terminal window shows, its shell's prompt in the top left: light
+    // pixels in its first line.
+    let prompted = |f: &(Vec<u8>, u32, u32)| {
+        dark_box(f).is_some_and(|(x0, y0, _, _)| {
+            (y0 + 4..y0 + 20).any(|y| (x0 + 4..x0 + 40).any(|x| pixel(f, x, y)[0] > 0x80))
+        })
+    };
+    let f = wait_for(&devs, &run, "the launched terminal's prompt", 120, prompted);
+    save_png(&devs, "weston_launched.png");
+    // Focus it and type at the prompt.
+    let (x0, y0, x1, y1) = dark_box(&f).unwrap();
+    devs.input.input(Input::PointerMove {
+        x: f64::from(x0 + x1) / 2.0,
+        y: f64::from(y0 + y1) / 2.0,
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    for pressed in [true, false] {
+        devs.input.input(Input::PointerButton {
+            button: 0x110,
+            pressed,
+        });
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    type_text(&devs, "touch /tmp/typed\n");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !run.is_finished() {
+        assert!(Instant::now() < deadline, "the typed command never ran");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let code = run.join().expect("the VM thread").expect("the VM ran");
+    let text = String::from_utf8_lossy(&out.contents()).into_owned();
+    assert!(text.contains("LAUNCHED\nTYPED"), "{text}");
     assert!(code == 0 || code == 143, "{code}: {text}");
 }
