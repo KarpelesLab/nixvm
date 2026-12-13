@@ -570,10 +570,11 @@ fn programs_pass_on_an_aarch64_guest() {
 /// On an aarch64 guest with several CPUs, on a Mac: HVF's SMP scheduler,
 /// each worker thread with its own `hv_vcpu` (`NIXVM_HVF=1`; the
 /// interpreter's SMP runs are the x86-64 ones' on Linux).
+#[cfg(target_os = "macos")]
 #[test]
 fn programs_pass_on_an_aarch64_guest_with_several_cpus() {
-    if !cfg!(target_os = "macos") || std::env::var_os("NIXVM_HVF").is_none() {
-        eprintln!("not a Mac with NIXVM_HVF=1, skipping the SMP aarch64 guest");
+    if std::env::var_os("NIXVM_HVF").is_none() {
+        eprintln!("NIXVM_HVF not set, skipping the SMP aarch64 guest");
         return;
     }
     let Some(root) = built_aarch64() else { return };

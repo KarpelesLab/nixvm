@@ -276,6 +276,8 @@ struct OutState {
     /// Each stream's sink (0 stdout, 1 stderr), while the helper isn't
     /// writing to it.
     sinks: [Option<Box<dyn Write + Send>>; 2],
+    /// In-memory captures for Vm::pump must run on the pumping thread.
+    inline: [bool; 2],
     /// What's written and not yet taken by the host, in the order the guest
     /// wrote it: (stream, bytes, how much of them the host has).
     queue: VecDeque<(usize, Vec<u8>, usize)>,
@@ -336,10 +338,11 @@ impl HostOut {
 
     /// Replace stream `s`'s sink (0 stdout, 1 stderr), once what's queued
     /// for the old one is written.
-    pub(super) fn set_sink(&self, s: usize, w: Box<dyn Write + Send>) {
+    pub(super) fn set_sink(&self, s: usize, w: Box<dyn Write + Send>, inline: bool) {
         self.drain();
         let mut st = self.inner.st.lock().unwrap();
         st.sinks[s] = Some(w);
+        st.inline[s] = inline;
         st.failed[s] = false;
     }
 
@@ -378,22 +381,8 @@ impl HostOut {
         if data.is_empty() {
             return OutWrite::Taken(0);
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            // No threads: write in place, as it always was.
-            let Some(sink) = st.sinks[s].as_mut() else {
-                return OutWrite::Error;
-            };
-            return match sink.write_all(data).and_then(|()| sink.flush()) {
-                Ok(()) => OutWrite::Taken(data.len()),
-                Err(_) => {
-                    st.failed[s] = true;
-                    OutWrite::Error
-                }
-            };
-        }
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        if !st.inline[s] {
             let room = OUT_CAPACITY.saturating_sub(st.queued[s]);
             if room == 0 {
                 return OutWrite::Full;
@@ -413,7 +402,18 @@ impl HostOut {
                 }
             }
             self.inner.cv.notify_all();
-            OutWrite::Taken(n)
+            return OutWrite::Taken(n);
+        }
+        // wasm has no helper threads. On native targets, Vm's capture
+        // also needs to set the calling vCPU's thread-local yield deadline.
+        let Some(sink) = st.sinks[s].as_mut() else {
+            return OutWrite::Error;
+        };
+        if sink.write_all(data).and_then(|()| sink.flush()).is_ok() {
+            OutWrite::Taken(data.len())
+        } else {
+            st.failed[s] = true;
+            OutWrite::Error
         }
     }
 

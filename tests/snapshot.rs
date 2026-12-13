@@ -640,6 +640,33 @@ fn threads_restored_on_several_kvm_cpus_trap_at_once() {
     }
 }
 
+/// Take live snapshots throughout one run without stopping the guest.
+fn run_with_quiesces(elf: &[u8], b: Box<dyn Backend>, ncpus: usize) -> (i32, Out, usize) {
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem,
+        out,
+        _backend,
+    } = boot(elf, b, ncpus);
+    let handle = kernel.snapshot_handle();
+    let mut taken = 0;
+    let code = std::thread::scope(|s| {
+        let run = s.spawn(|| kernel.run(vcpu, mem));
+        wait_ready(&out);
+        while !run.is_finished() {
+            match handle.request(Box::new(std::io::sink()), SnapshotOptions::default(), false) {
+                Ok(()) => taken += 1,
+                Err(SnapshotError::Busy(_)) => {}
+                Err(e) => panic!("{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        run.join().unwrap().unwrap()
+    });
+    (code, out, taken)
+}
+
 /// Stopping an i386 program for snapshots over and over, and letting it
 /// carry on, changes nothing it sees: its `int $0x80` and fast-entry calls
 /// rewound and issued again end as without.
@@ -659,28 +686,7 @@ fn an_i386_program_quiesced_over_and_over_changes_nothing() {
         let (code, want) = run_plain(&elf, b, ncpus);
         assert_eq!(code, 0, "{want}");
         let Some(b) = backend(name) else { continue };
-        let Boot {
-            mut kernel,
-            vcpu,
-            mem,
-            out,
-            _backend,
-        } = boot(&elf, b, ncpus);
-        let handle = kernel.snapshot_handle();
-        let mut taken = 0;
-        let code = std::thread::scope(|s| {
-            let run = s.spawn(|| kernel.run(vcpu, mem));
-            wait_ready(&out);
-            while !run.is_finished() {
-                match handle.request(Box::new(std::io::sink()), SnapshotOptions::default(), false) {
-                    Ok(()) => taken += 1,
-                    Err(SnapshotError::Busy(_)) => {}
-                    Err(e) => panic!("{name}: {e}"),
-                }
-                std::thread::sleep(Duration::from_millis(3));
-            }
-            run.join().unwrap().unwrap()
-        });
+        let (code, out, taken) = run_with_quiesces(&elf, b, ncpus);
         // How many fit before the guest ends depends on the host's load (10-12
         // when idle); what matters is that several did and changed nothing.
         assert!(taken >= 2, "only {taken} snapshots taken");
@@ -1039,31 +1045,16 @@ fn quiescing_over_and_over_changes_nothing() {
         ] {
             assert!(want.contains(line), "{name}: no `{line}` in:\n{want}");
         }
-        let Some(b) = backend(name) else { continue };
-        let Boot {
-            mut kernel,
-            vcpu,
-            mem,
-            out,
-            _backend,
-        } = boot(&elf, b, ncpus);
-        let handle = kernel.snapshot_handle();
+        // The guest sleeps for a fixed time. On a busy host fewer snapshots
+        // fit in that window, so keep exercising it until we have eight.
+        // Every run must be interrupted repeatedly and match the plain run.
         let mut taken = 0;
-        let code = std::thread::scope(|s| {
-            let run = s.spawn(|| kernel.run(vcpu, mem));
-            wait_ready(&out);
-            while !run.is_finished() {
-                match handle.request(Box::new(std::io::sink()), SnapshotOptions::default(), false) {
-                    Ok(()) => taken += 1,
-                    Err(SnapshotError::Busy(_)) => {} // it ended meanwhile
-                    Err(e) => panic!("{name}: {e}"),
-                }
-                std::thread::sleep(Duration::from_millis(3));
-            }
-            run.join().unwrap().unwrap()
-        });
-        assert!(taken >= 8, "only {taken} snapshots taken");
-        assert_eq!((code, out.text()), (0, want.clone()), "{name} x{ncpus}");
+        while taken < 8 {
+            let (code, out, count) = run_with_quiesces(&elf, backend(name).unwrap(), ncpus);
+            assert!(count >= 2, "{name} x{ncpus}: only {count} snapshots taken");
+            assert_eq!((code, out.text()), (0, want.clone()), "{name} x{ncpus}");
+            taken += count;
+        }
         eprintln!("{name} x{ncpus}: {taken} quiesces, same output");
     }
 }

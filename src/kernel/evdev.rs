@@ -185,19 +185,19 @@ impl Evdev {
         u64::try_from(crate::clock::now_monotonic().as_nanos()).unwrap_or(u64::MAX)
     }
 
-    /// A key went down (`Some`) or one went up (`None`): start repeating
-    /// it after the delay, or stop (`input_start_autorepeat`,
-    /// `input_stop_autorepeat`).
-    fn autorepeat(&self, key: Option<u16>) {
-        let [delay, period] = self.0.st.lock().unwrap().devs[KEYBOARD].rep;
+    /// Serialize key transitions with repeat delivery. Otherwise a repeat
+    /// that already checked the held bit could arrive after key-up and
+    /// mark the released key down again.
+    fn key(&self, code: u16, pressed: bool) {
         let mut rep = self.0.rep.lock().unwrap();
-        *rep = key
-            .filter(|_| delay > 0 && period > 0)
-            .map(|k| (k, Self::host_ns() + u64::from(delay) * 1_000_000));
+        self.send(KEYBOARD, &[(EV_KEY, code, i32::from(pressed))]);
+        let [delay, period] = self.0.st.lock().unwrap().devs[KEYBOARD].rep;
+        *rep = (pressed && delay > 0 && period > 0)
+            .then(|| (code, Self::host_ns() + u64::from(delay) * 1_000_000));
         drop(rep);
         self.0.rep_cv.notify_all();
         #[cfg(not(target_arch = "wasm32"))]
-        if key.is_some() && !self.0.rep_thread.swap(true, Ordering::AcqRel) {
+        if pressed && !self.0.rep_thread.swap(true, Ordering::AcqRel) {
             let weak = Arc::downgrade(&self.0);
             let _ = std::thread::Builder::new()
                 .name("nixvm-evdev-repeat".into())
@@ -238,7 +238,6 @@ impl Evdev {
             // The next one a period on (or from now, if this one was late).
             let next = (due + u64::from(period) * 1_000_000).max(now);
             *rep = Some((key, next));
-            drop(rep);
             ev.send_sync(KEYBOARD, &[(EV_KEY, key, 2)], 1);
         }
     }
@@ -439,8 +438,7 @@ impl Controls for Evdev {
                 if let Ok(k) = u16::try_from(code)
                     && KEYS.contains(&k)
                 {
-                    self.send(KEYBOARD, &[(EV_KEY, k, i32::from(pressed))]);
-                    self.autorepeat(pressed.then_some(k));
+                    self.key(k, pressed);
                 }
             }
             Input::PointerLeave | Input::Resize { .. } => {}
@@ -921,28 +919,38 @@ mod tests {
             code: 30,
             pressed: true,
         });
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert_eq!(events(), [(EV_KEY, 30, 1), (EV_SYN, 0, 0)], "the delay");
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let got = events();
-        let repeats = got.iter().filter(|e| **e == (EV_KEY, 30, 2)).count();
-        assert!((3..=12).contains(&repeats), "{got:?}");
-        assert_eq!(got[2..4], [(EV_KEY, 30, 2), (EV_SYN, 0, 1)]);
+        // Measure the events themselves. The test thread can be descheduled
+        // for longer than the delay, even on a short sleep.
+        let start = std::time::Instant::now();
+        while c.st.lock().unwrap().queue.len() < 8 {
+            assert!(start.elapsed().as_secs() < 10, "no repeats: {:?}", events());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         ev.input(Input::Key {
             code: 30,
             pressed: false,
         });
-        let n = events().len();
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(events().len(), n, "released: no more");
-        assert_eq!(events()[n - 2], (EV_KEY, 30, 0));
+        let got = events();
+        let n = got.len();
+        assert_eq!(got[..2], [(EV_KEY, 30, 1), (EV_SYN, 0, 0)]);
+        assert_eq!(got[n - 2..], [(EV_KEY, 30, 0), (EV_SYN, 0, 0)]);
+        for packet in got[2..n - 2].chunks(2) {
+            assert_eq!(packet, [(EV_KEY, 30, 2), (EV_SYN, 0, 1)]);
+        }
+        {
+            let st = c.st.lock().unwrap();
+            let down = st.queue[0].mono_ns;
+            assert!(st.queue[2].mono_ns >= down + 100_000_000, "initial delay");
+            assert!(st.queue[6].mono_ns >= down + 140_000_000, "two periods");
+        }
+        assert!(ev.0.rep.lock().unwrap().is_none(), "released: no more");
         // Repeat off (a zero period): a held key comes once.
         ev.0.st.lock().unwrap().devs[KEYBOARD].rep = [100, 0];
         ev.input(Input::Key {
             code: 31,
             pressed: true,
         });
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(ev.0.rep.lock().unwrap().is_none(), "repeat disabled");
         assert_eq!(events().len(), n + 2);
     }
 }

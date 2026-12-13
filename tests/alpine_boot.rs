@@ -52,14 +52,13 @@ fn boots_alpine_and_runs_shell_commands() {
     let boot = drain(&mut vm);
     eprintln!("--- boot output ---\n{boot}");
 
-    // Type a command; the echoed output must come back.
-    vm.write_stdin(b"echo hello-from-alpine\n");
-    let out = drain(&mut vm);
-    eprintln!("--- after echo ---\n{out}");
-    assert!(
-        out.contains("hello-from-alpine"),
-        "shell should echo the command output, got: {out:?}"
-    );
+    // Once sh is reading again, this step must already contain both
+    // streams. A later pump may never happen until the next keystroke.
+    vm.write_stdin(b"echo hello-from-alpine; echo diagnostic >&2\n");
+    let step = vm.pump().expect("pump");
+    assert!(vm.awaiting_input(), "{step:?}");
+    assert_eq!(step.stdout, b"hello-from-alpine\n");
+    assert_eq!(step.stderr, b"diagnostic\n");
 
     // A second command, then exit. The rootfs may be either guest arch (the
     // env var picks it), so accept the machine name of both.

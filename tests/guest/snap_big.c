@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <time.h>
 
 #ifndef ZERO_MB
@@ -24,12 +25,14 @@ int main(void) {
     memset(z, 0, zn);
     for (size_t i = 0; i < zn; i += 64 * 4096)
         z[i] = (unsigned char)(i >> 18);
-    unsigned long x = 88172645463325252UL;
-    for (size_t i = 0; i < rn / 8; i++) {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        r[i] = x;
+    // Fill the same number of incompressible pages without interpreting
+    // millions of rounds of a PRNG before the host can take its snapshot.
+    for (size_t i = 0; i < rn;) {
+        size_t n = rn - i < (1UL << 20) ? rn - i : (1UL << 20);
+        ssize_t got = getrandom((unsigned char *)r + i, n, 0);
+        if (got <= 0)
+            return 91;
+        i += (size_t)got;
     }
     printf("ready\n");
     fflush(stdout);

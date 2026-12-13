@@ -3010,11 +3010,22 @@ impl Kernel {
 
     /// Redirect the sink backing guest fd 1 (`stdout`).
     pub fn set_stdout(&mut self, w: Box<dyn Write + Send>) {
-        self.host_out.set_sink(0, w);
+        self.host_out.set_sink(0, w, false);
     }
     /// Redirect the sink backing guest fd 2 (`stderr`).
     pub fn set_stderr(&mut self, w: Box<dyn Write + Send>) {
-        self.host_out.set_sink(1, w);
+        self.host_out.set_sink(1, w, false);
+    }
+
+    /// Vm's in-memory sinks must receive each write before pump returns.
+    /// Only use for captures that never wait for a reader.
+    pub(crate) fn set_output_capture(
+        &mut self,
+        out: Box<dyn Write + Send>,
+        err: Box<dyn Write + Send>,
+    ) {
+        self.host_out.set_sink(0, out, true);
+        self.host_out.set_sink(1, err, true);
     }
     /// Redirect the source backing guest fd 0 (`stdin`).
     pub fn set_stdin(&mut self, r: Box<dyn Read + Send>) {

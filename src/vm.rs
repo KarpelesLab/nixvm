@@ -531,8 +531,10 @@ impl Vm {
         let mut kernel = Kernel::new(arch, mounts);
         kernel.set_cpu_features(cpu);
         kernel.set_interactive(true);
-        kernel.set_stdout(Box::new(CaptureSink(stdout.clone())));
-        kernel.set_stderr(Box::new(CaptureSink(stderr.clone())));
+        kernel.set_output_capture(
+            Box::new(CaptureSink(stdout.clone())),
+            Box::new(CaptureSink(stderr.clone())),
+        );
         // The shell starts at `/` so the demo's hard-coded `/ $` prompt is
         // accurate and a bare `ls` lists the populated root (Alpine's /root
         // home is empty, which made `ls` look like it did nothing); an image
