@@ -504,6 +504,7 @@ record! {
         /// `pipe-w`.
         3 => kind: String,
         /// `file`: its open file description; `pipe-*`: its pipe.
+        /// `namespace`: the guest namespace ID, with its kind in `path`.
         4 => index: u64,
         /// `dir`: its path and `getdents` position.
         5 => path: String,
@@ -605,6 +606,8 @@ record! {
         /// A qcow2 disk is reopened as a fresh writable child of the
         /// frozen checkpoint. Older readers refuse the unknown tree kind.
         10 => qcow2: Option<Qcow2Image>,
+        /// `nsfs`: the pinned namespace's proc name and guest ID.
+        11 => namespace: Option<(String, u32)>,
     }
 }
 

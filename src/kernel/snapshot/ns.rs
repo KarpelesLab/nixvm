@@ -17,6 +17,21 @@ use super::{Kernel, Process, SnapshotError, corrupt};
 use crate::fs::mount::{MountRecord, MountTables};
 use crate::snapshot::image as img;
 
+/// Both an open namespace descriptor and an nsfs mount pin the original
+/// namespace. Reopening the old proc path could select a different task.
+pub(super) fn pinned(
+    name: &str,
+    id: u64,
+    last: u32,
+) -> Result<super::super::ns::NamespaceFile, SnapshotError> {
+    use super::super::ns::{NamespaceFile, NsKind};
+    let kind = NsKind::from_file_name(name).ok_or_else(|| corrupt("unknown namespace kind"))?;
+    if id > u64::from(last) {
+        return Err(corrupt("namespace ID outside the saved range"));
+    }
+    Ok(NamespaceFile(kind, id as u32))
+}
+
 /// A task's namespaces as [`img::NsImage::tasks`] lists them.
 fn ns_ids(n: &super::super::ns::NsProxy) -> Vec<u32> {
     vec![

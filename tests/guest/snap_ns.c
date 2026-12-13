@@ -79,10 +79,32 @@ static int inner(void) {
     } m = {7, "queued"};
     int q = msgget(0x1234, IPC_CREAT | 0600);
     msgsnd(q, &m, sizeof m.text, 0);
+
+    // Leave the original network namespace pinned by a descriptor and
+    // an nsfs mount while /proc/self/ns/net names a different one.
+    const char *pin = "/mnt/a/network";
+    close(open(pin, O_CREAT | O_WRONLY, 0600));
+    int saved = open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
+    struct stat original;
+    if (saved < 0 || fstat(saved, &original) ||
+        mount("/proc/self/ns/net", pin, NULL, MS_BIND, NULL) || unshare(CLONE_NEWNET))
+        return 2;
     printf("ready\n");
     fflush(stdout);
     struct timespec req = {0, 300 * 1000 * 1000};
     nanosleep(&req, 0);
+
+    struct stat current, joined;
+    int pinned = open(pin, O_RDONLY);
+    if (pinned < 0 || fcntl(saved, F_GETFD) != FD_CLOEXEC ||
+        stat("/proc/self/ns/net", &current) || current.st_ino == original.st_ino ||
+        umount2(pin, MNT_DETACH) || setns(pinned, CLONE_NEWNET) ||
+        stat("/proc/self/ns/net", &joined) || joined.st_ino != original.st_ino ||
+        unshare(CLONE_NEWNET) || setns(saved, CLONE_NEWNET) ||
+        stat("/proc/self/ns/net", &joined) || joined.st_ino != original.st_ino)
+        return 3;
+    close(saved);
+    close(pinned);
 
     char buf[256], buf2[256];
     printf("pid=%d ppid=%d uid=%d gid=%d\n", getpid(), getppid(), getuid(), getgid());
@@ -179,5 +201,5 @@ int main(void) {
     get("/tmp/cg/box/cpu.max", buf, sizeof buf);
     printf("outer: child=%d status=%d pids.max=%s cpu.max=%s\n", child,
            WIFEXITED(st) ? WEXITSTATUS(st) : -1, pm, buf);
-    return 0;
+    return st != 0;
 }

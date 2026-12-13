@@ -463,6 +463,9 @@ pub enum SnapRef<'a> {
     /// One made afresh on restore, holding nothing of the guest's own: its
     /// type name (`proc`, `sysfs`, `devtmpfs`, `cgroup2`).
     Synthetic(&'static str),
+    /// An nsfs mount pins a particular guest namespace independently of
+    /// the task whose proc entry originally named it.
+    Namespace { kind: &'static str, id: u32 },
     /// A host directory, restored by path.
     Host {
         root: std::path::PathBuf,

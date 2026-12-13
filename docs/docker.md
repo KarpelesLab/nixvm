@@ -93,7 +93,9 @@ The guest tools use their normal Go scheduling and preemption settings.
   list of comparisons. It enforces those rules on guest devices. It never
   executes the supplied program or submits it to the host kernel. Each
   cgroup supports one immutable policy, subject to all its ancestors.
-  Snapshots are refused while these policies are active.
+  Snapshots preserve the policies, open program descriptors, namespace
+  handles and namespace bind mounts. Older readers that cannot enforce
+  the saved device policies refuse to restore the VM.
 
 ## Scope
 

@@ -80,6 +80,7 @@ FsTree 7 host_id
 FsTree 8 source
 FsTree 9 cgroup_root
 FsTree 10 qcow2
+FsTree 11 namespace
 FileData 1 fs
 FileData 2 ino
 FileData 3 offset

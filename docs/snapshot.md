@@ -610,6 +610,7 @@ area in § 9.
 | seccomp: strict mode, filters (stacked, inherited, `TSYNC`'d: shared by identity), `actions_logged` | `SeccompImage`, programs verbatim (checked again on restore) | done |
 | seccomp user-notification listeners (`NEW_LISTENER` filters, notifications in flight) | — | refused |
 | namespaces (pid, user, mount, uts, ipc, net, time, cgroup): each task's (and `pid_for_children`, `time_for_children`), the last id given | `NsImage::tasks`, `next_ns_id` | done |
+| open namespace descriptors and namespace bind mounts | `FdImage` kind `namespace` stores the proc name and namespace ID. `FsTree` kind `nsfs` keeps the same pair in key 11. Both pin the original target across PID reuse and `setns`. | done |
 | PID namespaces: each task's number in each, the numbers gone tasks had, the next number, init, a dead one | `PidNsImage` | done |
 | user namespaces: `uid_map`/`gid_map`, `setgroups`, creator; which user namespace owns each other namespace | `UserNsImage`, `NsImage::owners` | done |
 | UTS namespaces (hostname, domain name) | `MachineImage::uts` (the initial one), `NsImage::uts` | done |

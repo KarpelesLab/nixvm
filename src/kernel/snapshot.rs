@@ -104,6 +104,11 @@ impl FdCapture {
                 f.index = *sock as u64;
                 f.pos = *end as u64;
             }
+            Fd::Namespace { kind, id } => {
+                "namespace".clone_into(&mut f.kind);
+                kind.file_name().clone_into(&mut f.path);
+                f.index = u64::from(*id);
+            }
             other => {
                 if !self.ipc.fd(other, &mut f) {
                     return Err(unsupported(format!("a {other:?} descriptor")));
@@ -126,6 +131,7 @@ struct FdLoad<'a> {
     pipes: usize,
     /// Which socket slots hold a socket.
     socks: Vec<bool>,
+    last_ns_id: u32,
     ipc: ipc::Load,
 }
 
@@ -178,6 +184,11 @@ impl FdLoad<'_> {
                     sock,
                     end: f.pos as usize,
                 }
+            }
+            "namespace" => {
+                let super::ns::NamespaceFile(kind, id) =
+                    ns::pinned(&f.path, f.index, self.last_ns_id)?;
+                Fd::Namespace { kind, id }
             }
             other => match self.ipc.fd(f)? {
                 Some(fd) => fd,
@@ -1118,6 +1129,7 @@ impl Kernel {
             | Fd::Timerfd(_)
             | Fd::Epoll(_)
             | Fd::Pidfd(_)
+            | Fd::Namespace { .. }
             | Fd::PtyMaster(_)
             | Fd::PtySlave(_)
             | Fd::Tty
@@ -1749,6 +1761,10 @@ impl Kernel {
                     out.record(kind::FS_TREE, true, &tree)?;
                 }
                 Some(SnapRef::Synthetic(_)) => out.record(kind::FS_TREE, true, &tree)?,
+                Some(SnapRef::Namespace { kind, id }) => {
+                    tree.namespace = Some((kind.into(), id));
+                    out.record(kind::FS_TREE, true, &tree)?;
+                }
                 Some(SnapRef::Cgroup { root }) => {
                     tree.cgroup_root = Some(root);
                     out.record(kind::FS_TREE, true, &tree)?;
@@ -2075,6 +2091,7 @@ impl Kernel {
             None
         };
         let cgroups = crate::fs::CgroupTree::shared();
+        let last_ns_id = ns_img.as_ref().map_or(0, |n| n.next_ns_id);
         let mut mounts = MountTable::new();
         // Every namespace's mounts (area namespaces), else namespace 0's.
         let ns_mounts: Vec<(u32, &str)> = match ns_img.as_ref().filter(|n| !n.mounts.is_empty()) {
@@ -2110,6 +2127,13 @@ impl Kernel {
                         .ok_or_else(|| corrupt("a tmpfs mounted twice"))?,
                 ),
                 "proc" => Box::new(crate::fs::ProcFs::with_resources(resources.clone())),
+                "nsfs" => {
+                    let (name, id) = t
+                        .namespace
+                        .as_ref()
+                        .ok_or_else(|| corrupt("missing nsfs target"))?;
+                    Box::new(ns::pinned(name, u64::from(*id), last_ns_id)?)
+                }
                 "sysfs" => Box::new(crate::fs::SysFs::with_resources(resources.clone())),
                 "devtmpfs" => {
                     let mut d: Box<dyn crate::fs::MountFs> = Box::new(crate::fs::DevFs::new());
@@ -2352,6 +2376,7 @@ impl Kernel {
             backend.as_ref(),
             mem_img.as_ref(),
             files_img.as_ref(),
+            last_ns_id,
         )?;
         kernel.load_task_state(&machine, task_state.as_ref())?;
         ipc::load_shm(&mut kernel, &machine, shm_frames)?;
@@ -2424,6 +2449,7 @@ impl Kernel {
         backend: &dyn Backend,
         mem_img: Option<&img::MemoryImage>,
         files_img: Option<&img::FilesImage>,
+        last_ns_id: u32,
     ) -> Result<(), SnapshotError> {
         let now_unix = poll::now_ns();
         // Sockets.
@@ -2478,6 +2504,7 @@ impl Kernel {
             ofds,
             pipes: m.pipes.len(),
             socks,
+            last_ns_id,
             ipc: ipc::load_tables(self, m)?,
         };
         let mut tables: Vec<FdTable> = Vec::new();
@@ -2904,6 +2931,7 @@ fn describe_fd(fd: &Fd) -> String {
         Fd::PipeRead(i, _) => format!("pipe:[{i}] (read end)"),
         Fd::PipeWrite(i, _) => format!("pipe:[{i}] (write end)"),
         Fd::Socket { sock, .. } => format!("socket:[{sock}]"),
+        Fd::Namespace { kind, id } => kind.link(*id),
         other => format!("{other:?}"),
     }
 }

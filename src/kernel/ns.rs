@@ -149,6 +149,12 @@ impl crate::fs::MountFs for NamespaceFile {
     fn namespace(&self) -> Option<(&'static str, u32)> {
         Some((self.0.file_name(), self.1))
     }
+    fn snapshot_ref(&self) -> Option<crate::fs::SnapRef<'_>> {
+        Some(crate::fs::SnapRef::Namespace {
+            kind: self.0.file_name(),
+            id: self.1,
+        })
+    }
     fn read_at(&mut self, _: &str, _: u64, _: &mut [u8]) -> std::io::Result<usize> {
         Err(std::io::Error::from_raw_os_error(Errno::EINVAL.0))
     }

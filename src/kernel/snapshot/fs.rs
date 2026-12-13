@@ -45,6 +45,7 @@ pub(super) fn kind_name(r: &SnapRef<'_>) -> String {
         SnapRef::Qcow2 { .. } => "qcow2".into(),
         SnapRef::Tmpfs(_) => "tmpfs".into(),
         SnapRef::Synthetic(k) => (*k).to_string(),
+        SnapRef::Namespace { .. } => "nsfs".into(),
         SnapRef::Cgroup { .. } => "cgroup2".into(),
         SnapRef::Host { .. } => "bind".into(),
         SnapRef::Overlay { .. } => "overlay".into(),
@@ -225,7 +226,10 @@ fn short(v: &str) -> &str {
 /// anything (the manifest lists it: [`img::Manifest::needs`]).
 pub(super) fn need(point: &str, r: &SnapRef<'_>) -> Option<img::NeedSummary> {
     let (kind, what) = match r {
-        SnapRef::Tmpfs(_) | SnapRef::Synthetic(_) | SnapRef::Cgroup { .. } => return None,
+        SnapRef::Tmpfs(_)
+        | SnapRef::Synthetic(_)
+        | SnapRef::Cgroup { .. }
+        | SnapRef::Namespace { .. } => return None,
         #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
         SnapRef::Qcow2 { lower } => {
             let src = lower.as_ref()?;
