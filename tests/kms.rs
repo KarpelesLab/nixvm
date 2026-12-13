@@ -526,6 +526,7 @@ fn weston_follows_a_new_size() {
         kill %1";
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("weston_hotplug_out");
     std::fs::create_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_file(dir.join("done"));
     let sandbox = Sandbox::builder()
         .image(image)
         .bind(&dir, "/out")
@@ -583,6 +584,7 @@ fn xorg_follows_a_new_size_through_xrandr() {
     let out = nixvm::sandbox::Capture::new();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("xorg_hotplug_out");
     std::fs::create_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_file(dir.join("done"));
     let sandbox = Sandbox::builder()
         .image(image)
         .bind(&dir, "/out")

@@ -291,7 +291,7 @@ fn edid(pref: &Mode, modes: &[Mode]) -> Vec<u8> {
     e[25..35].copy_from_slice(&[0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54]);
     // Established: 640×480@60, 800×600@60, 1024×768@60.
     (e[35], e[36], e[37]) = (0x21, 0x08, 0);
-    for (i, slot) in e[38..54].chunks_exact_mut(2).enumerate() {
+    for (i, slot) in e[38..54].as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let Some(&(w, h)) = EDID_STANDARD.get(i) else {
             slot.copy_from_slice(&[1, 1]);
             continue;

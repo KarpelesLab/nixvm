@@ -705,7 +705,7 @@ pub(crate) mod tests {
                 "xsaves"
             ]
         );
-        assert!(x86_missing(&X86Cpuid::INTERP, &kvm).is_empty());
+        assert_eq!(x86_missing(&X86Cpuid::INTERP, &kvm), Vec::<String>::new());
         let flags = CpuFeatures::INTERP.with_x86(kvm).x86_flags();
         assert!(flags.contains(" xsaveopt xsavec xgetbv1 xsaves"), "{flags}");
     }

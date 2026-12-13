@@ -799,8 +799,8 @@ NIXVM_NET=host nixvm run --image alpine:3.22 --kms 1024x768 --vnc -- sh -c '
 wlroots compositors need software rendering too: `LIBSEAT_BACKEND=noop
 WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1 cage -- foot` (or `sway`).
 All of these run in `tests/kms.rs` (`NIXVM_OCI_TESTS=1`: weston, its panel
-launcher and a resize; Xorg with xterm and `xrandr`; cage and sway), with a raw-ioctl client
-(`tests/guest/kms_dumb.c`) that needs no network. A machine with these
+launcher and a resize; Xorg with xterm and `xrandr`; cage and sway), with
+a raw-ioctl client (`tests/guest/kms_dumb.c`) that needs no network. A machine with these
 devices can't be snapshotted yet.
 
 ## Sound: an ALSA card
