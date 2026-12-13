@@ -24,6 +24,9 @@ fn retry<T>(mut op: impl FnMut() -> oscall::Result<T>) -> io::Result<T> {
     }
 }
 
+/// Keep a local owner of each socket until the recipient acknowledges
+/// receipt. In particular, avoid relying solely on in-flight rights for
+/// the lifetime of Unix sockets on Darwin.
 pub(super) fn send_fds(mut conn: &UnixStream, fds: &[OwnedFd]) -> io::Result<()> {
     let count = u32::try_from(fds.len()).map_err(|_| ErrorKind::InvalidInput)?;
     conn.write_all(&count.to_le_bytes())?;
@@ -168,25 +171,33 @@ mod tests {
         sender
             .set_write_timeout(Some(Duration::from_secs(120)))
             .unwrap();
-        let fds: Vec<OwnedFd> = (0..2 * BATCH + 3)
+        // Check both queued data and traffic sent to the new owner.
+        let (fds, peers): (Vec<OwnedFd>, Vec<_>) = (0..2 * BATCH + 3)
             .map(|i| {
                 let (rx, mut tx) = UnixStream::pair().unwrap();
+                rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 tx.write_all(&[i as u8]).unwrap();
-                rx.into()
+                (rx.into(), tx)
             })
-            .collect();
+            .unzip();
         send_fds(&sender, &[]).unwrap();
         send_fds(&sender, &fds).unwrap();
         sender.write_all(b"next").unwrap();
-        drop(fds);
         assert!(recv_fds(&receiver).unwrap().is_empty());
         let received = recv_fds(&receiver).unwrap();
+        // As in a VM handoff, release the donor only after adoption.
+        drop(fds);
         assert_eq!(received.len(), 2 * BATCH + 3);
-        for (i, fd) in received.into_iter().enumerate() {
+        for (i, (fd, mut peer)) in received.into_iter().zip(peers).enumerate() {
             assert!(!oscall::io::is_inheritable(BorrowedHandle::from(fd.as_fd())).unwrap());
-            let mut byte = [0];
-            UnixStream::from(fd).read_exact(&mut byte).unwrap();
-            assert_eq!(byte[0], i as u8);
+            let index = i as u8;
+            peer.write_all(&[!index]).unwrap();
+            let mut data = [0; 2];
+            let mut stream = UnixStream::from(fd);
+            stream.read_exact(&mut data).unwrap();
+            assert_eq!(data, [index, !index]);
+            drop(peer);
+            assert_closed(stream);
         }
         let mut next = [0; 4];
         receiver.read_exact(&mut next).unwrap();
@@ -213,11 +224,12 @@ mod tests {
                 )
                 .unwrap();
             }
-            drop((sender, fd));
+            drop(sender);
             assert_eq!(
                 recv_fds(&receiver).unwrap_err().kind(),
                 ErrorKind::InvalidData
             );
+            drop(fd);
             assert_closed(peer);
         }
         for bytes in [&[1, 0][..], &u32::MAX.to_le_bytes()] {
@@ -259,8 +271,10 @@ mod tests {
         let (child, channel) = spawn(&mut cmd).unwrap();
         assert!(!oscall::io::is_inheritable(BorrowedHandle::from(channel.as_fd())).unwrap());
         let (mut peer, fd) = UnixStream::pair().unwrap();
-        send_fds(&channel, &[fd.into()]).unwrap();
+        let channels = [fd.into()];
+        send_fds(&channel, &channels).unwrap();
         let output = child.wait_with_output().unwrap();
+        drop(channels);
         assert!(output.status.success(), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stdout).contains("console"));
         let mut data = [0; 5];

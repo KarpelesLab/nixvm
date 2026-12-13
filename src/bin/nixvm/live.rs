@@ -166,13 +166,9 @@ impl Server {
             expect(&conn, HELLO)?;
             let sink = BufWriter::with_capacity(128 << 10, conn.try_clone()?);
             let endpoint = endpoint.try_clone_to_owned()?;
-            let ancillary = vec![candidate.parent];
-            let ancillary = ancillary
-                .into_iter()
-                .chain(graphics::begin()?)
-                .collect::<Vec<_>>();
+            let mut ancillary = vec![candidate.parent];
+            ancillary.extend(graphics::begin()?);
             handoff_io::send_fds(&conn, &ancillary)?;
-            drop(ancillary);
             let transfer = Arc::new(Transfer {
                 signals: candidate.worker.is_some().then(Mutex::default),
                 elapsed: Mutex::new((Instant::now(), Duration::ZERO)),
@@ -193,6 +189,9 @@ impl Server {
                 }
                 io::Error::other(e)
             })?;
+            // The receiver has explicitly reported readiness. Until now
+            // the supervisor channel could still be in a socket queue.
+            drop(ancillary);
             let ram = if transfer.shared.load(Ordering::Relaxed) {
                 "shared"
             } else {

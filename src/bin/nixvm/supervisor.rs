@@ -35,6 +35,14 @@ pub(super) enum Successor {
     Replaced,
 }
 
+// The helper sockets have no other references during the two hops
+// from supervisor to donor to receiver. Keep them alive until the donor
+// confirms that the receiver has adopted them or aborts the transfer.
+struct Pending {
+    worker: Worker,
+    _channels: [OwnedFd; 2],
+}
+
 pub(super) struct Candidate {
     pub pid: u32,
     pub handoff: UnixStream,
@@ -99,7 +107,7 @@ impl Worker {
         })
     }
 
-    fn start(&self) -> io::Result<Option<Worker>> {
+    fn start(&self) -> io::Result<Option<Pending>> {
         let mut requests = &self.requests;
         let len = read_u32(requests)? as usize;
         if !(3..=MAX_COMMAND).contains(&len) {
@@ -130,7 +138,10 @@ impl Worker {
             worker.abort();
             return Err(e);
         }
-        Ok(Some(worker))
+        Ok(Some(Pending {
+            worker,
+            _channels: fds,
+        }))
     }
 
     pub fn abort(mut self) {
@@ -139,7 +150,7 @@ impl Worker {
     }
 
     fn requests(&self, signals: &Signals) -> io::Result<Option<Worker>> {
-        let mut candidate: Option<Self> = None;
+        let mut candidate: Option<Pending> = None;
         let fd = oscall::BorrowedHandle::from(self.requests.as_fd());
         let mut entries = [
             poll_entry(&fd, Interest::READABLE),
@@ -155,7 +166,7 @@ impl Worker {
             while let Some(sig) = signals.try_next() {
                 let _ = send_signal(self.child.id(), sig.as_raw());
                 if let Some(next) = &candidate {
-                    let _ = send_signal(next.child.id(), sig.as_raw());
+                    let _ = send_signal(next.worker.child.id(), sig.as_raw());
                 }
             }
             if entries[0].readiness().is_empty() {
@@ -166,12 +177,12 @@ impl Worker {
                 // In case of a crash during takeover, the receiver can run
                 // only if the old owner already sent GO. Otherwise the EOF
                 // on the separate handoff channel makes it exit.
-                return Ok(candidate);
+                return Ok(candidate.map(|p| p.worker));
             }
             match tag[0] {
                 b'N' if candidate.is_none() => candidate = self.start()?,
-                b'A' if candidate.is_some() => candidate.take().unwrap().abort(),
-                b'C' if candidate.is_some() => return Ok(candidate),
+                b'A' if candidate.is_some() => candidate.take().unwrap().worker.abort(),
+                b'C' if candidate.is_some() => return Ok(candidate.map(|p| p.worker)),
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             }
         }
