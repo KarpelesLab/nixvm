@@ -128,6 +128,7 @@ fn st_dev(attrs: &Attrs) -> u64 {
 pub fn fs_magic(fs_type: &str) -> u64 {
     match fs_type {
         "proc" => 0x9fa0,
+        "nsfs" => 0x6e73_6673,
         "sysfs" => 0x6265_6572,
         "cgroup2" => 0x6367_7270,
         "overlay" => 0x794c_7630,

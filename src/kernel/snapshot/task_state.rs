@@ -316,6 +316,17 @@ impl Kernel {
                 }
             }
         }
+        // PR_SET_CHILD_SUBREAPER is shared even if no thread had any
+        // non-default prctl state at capture time.
+        let mut reapers = std::collections::BTreeMap::new();
+        for p in sh.procs.iter_mut().flatten() {
+            let flag = &mut p.info.pr.child_subreaper;
+            *flag = Arc::clone(
+                reapers
+                    .entry(p.info.tgid)
+                    .or_insert_with(|| Arc::clone(flag)),
+            );
+        }
         // A task in a ptrace stop has its tracer and the stop.
         for p in sh.procs.iter().flatten() {
             if p.info.run == RunState::Traced && p.info.ptrace.is_none() {

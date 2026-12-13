@@ -92,9 +92,37 @@ static int init_main(int outer_pid) {
   pid_t v = fork(); if (!v) { pause(); _exit(1); }
   fflush(stdout); _exit(fails ? 100 : 42);
 }
+static void *set_reaper(void *unused) {
+  return prctl(PR_SET_CHILD_SUBREAPER, 1) ? (void *)1 : NULL;
+}
+/* A container shim can set the flag on a worker and fork on another thread. */
+static int test_reaper(void) {
+  pthread_t th;
+  void *ret;
+  int on = 0, p[2];
+  if (pthread_create(&th, 0, set_reaper, 0) || pthread_join(th, &ret) || ret) return 1;
+  if (prctl(PR_GET_CHILD_SUBREAPER, &on) || !on || pipe(p)) return 2;
+  pid_t c = fork();
+  if (!c) {
+    if (prctl(PR_GET_CHILD_SUBREAPER, &on) || on) _exit(3);
+    pid_t g = fork();
+    if (!g) {
+      close(p[1]);
+      char b;
+      _exit(read(p[0], &b, 1) == 1 ? 42 : 4);
+    }
+    _exit(g <= 0);
+  }
+  if (c < 0 || status_of(c)) return 5;
+  if (write(p[1], "x", 1) != 1) return 6;
+  return status_of(-1) == (42 << 8) ? 0 : 7;
+}
 int main(void) {
   int outer = getpid();
   fflush(stdout); pid_t c;
+  c = fork();
+  if (!c) _exit(test_reaper());
+  CHECK(c > 0 && status_of(c) == 0, "a worker can set subreaper for its whole process");
   /* unshare doesn't move the caller; its next child starts the namespace. */
   int ps[2]; pipe(ps); c = fork();
   if (!c) {

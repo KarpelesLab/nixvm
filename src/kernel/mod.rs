@@ -6301,7 +6301,7 @@ impl Kernel {
             ),
             Sysno::Access => self.sys_faccessat(vfs, cx, AT_FDCWD, args[0], args[1], 0, mem),
             Sysno::Msync => self.sys_msync(vfs, cx, args[0], args[1], args[2], mem),
-            Sysno::Mount => self.sys_mount(vfs, cx, args, mem),
+            Sysno::Mount => self.sys_mount(vfs, cx, args, mem, None),
             // Extended attributes: the path / no-follow / fd / *at spellings all
             // lower onto one handler per operation (see `xattr.rs`).
             Sysno::Getxattr | Sysno::Lgetxattr | Sysno::Fgetxattr => {
@@ -7185,7 +7185,7 @@ impl Kernel {
         // child subreaper is a property of the process, not inherited.
         info.pdeathsig = 0;
         if !is_thread {
-            info.pr.child_subreaper = false;
+            info.pr.child_subreaper = Arc::default();
         }
         // A child inherits the parent's *process group*, so resolve the `pgid == 0`
         // ("group leader = self") sentinel to the parent's effective pgid here.
@@ -8848,7 +8848,12 @@ impl Kernel {
                 let Some(p) = sh.procs.iter().flatten().find(|p| p.info.pid == up) else {
                     break;
                 };
-                if p.info.pr.child_subreaper && !matches!(p.info.run, RunState::Zombie(_)) {
+                if p.info
+                    .pr
+                    .child_subreaper
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    && !matches!(p.info.run, RunState::Zombie(_))
+                {
                     found = up;
                     break;
                 }
@@ -8927,7 +8932,9 @@ impl Kernel {
             // not keep its dead parent's pid as `getppid()`, and its eventual
             // zombie must be reaped rather than stranding forever. A child that
             // armed PR_SET_PDEATHSIG gets that signal now that its parent died.
-            if slot.info.ppid == me && slot.info.pid != me && new_parent != me {
+            // Children name the leader even if another thread forked
+            // them or ran exit_group on behalf of the whole process.
+            if slot.info.ppid == tgid && slot.info.tgid != tgid && new_parent != tgid {
                 slot.info.ppid = new_parent;
                 let ds = slot.info.pdeathsig;
                 if (1..=64).contains(&ds) && slot.info.raise(ds) {
@@ -11732,6 +11739,16 @@ impl Kernel {
         if self.trace {
             self.trace_line(format!("[open] pid={} {abs:?}", cx.cur.pid));
         }
+        if let Some((name, id)) = vfs.namespace_at(&abs)
+            && let Some(kind) = ns::NsKind::from_file_name(name)
+        {
+            if flags & o_directory != 0 || had_slash {
+                return err(Errno::ENOTDIR);
+            }
+            let fd = cx.cur.fds.alloc(Fd::Namespace { kind, id });
+            cx.cur.fds.set_cloexec(fd, flags & 0o2000000 != 0);
+            return i64::from(fd);
+        }
         // O_PATH is a reference to the node. It must neither open a
         // device nor wait for a peer on a FIFO (containerd pins the node
         // before opening the data channel through /proc/self/fd).
@@ -12423,10 +12440,7 @@ impl Kernel {
                 | Fd::SeccompNotify(_)
                 | Fd::PtyMaster(_),
             ) => stat::char_device_attrs(),
-            Some(Fd::Namespace { kind, id }) => Attrs {
-                inode: kind.inode(*id),
-                ..stat::char_device_attrs()
-            },
+            Some(Fd::Namespace { kind, id }) => kind.attrs(*id),
             // A named FIFO's descriptor is its node, wherever that's been
             // renamed to since: its device and inode (pipe2's have neither).
             Some(f @ (Fd::PipeRead(..) | Fd::PipeWrite(..))) => {

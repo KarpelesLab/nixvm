@@ -70,7 +70,7 @@ impl NsKind {
         }
     }
 
-    fn from_file_name(name: &str) -> Option<Self> {
+    pub(super) fn from_file_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.file_name() == name)
     }
 
@@ -116,6 +116,44 @@ impl NsKind {
     /// The target of a `/proc/<pid>/ns` link: `uts:[4026531838]`.
     pub(crate) fn link(self, id: u32) -> String {
         format!("{}:[{}]", self.link_name(), self.inode(id))
+    }
+}
+
+/// A bind of a proc namespace symlink pins the namespace itself. Neither
+/// a later PID reuse nor changing the caller's namespace retargets this file.
+#[derive(Debug)]
+pub(super) struct NamespaceFile(pub(super) NsKind, pub(super) u32);
+
+impl NsKind {
+    pub(super) fn attrs(self, id: u32) -> crate::fs::Attrs {
+        crate::fs::Attrs {
+            kind: crate::fs::NodeKind::File,
+            mode: 0o100_444,
+            inode: self.inode(id),
+            dev: 4,
+            ..super::stat::char_device_attrs()
+        }
+    }
+}
+
+impl crate::fs::MountFs for NamespaceFile {
+    fn stat(&mut self, rel: &str) -> Option<crate::fs::Attrs> {
+        rel.is_empty().then(|| self.0.attrs(self.1))
+    }
+    fn own_dev(&self) -> Option<u64> {
+        Some(4)
+    }
+    fn fs_type(&self) -> &'static str {
+        "nsfs"
+    }
+    fn namespace(&self) -> Option<(&'static str, u32)> {
+        Some((self.0.file_name(), self.1))
+    }
+    fn read_at(&mut self, _: &str, _: u64, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::from_raw_os_error(Errno::EINVAL.0))
+    }
+    fn readdir(&mut self, _: &str) -> std::io::Result<Vec<crate::fs::DirEntry>> {
+        Err(std::io::Error::from_raw_os_error(Errno::ENOTDIR.0))
     }
 }
 
@@ -438,6 +476,7 @@ impl Kernel {
         const AT_FDCWD: i64 = -100;
         const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
         let (dirfd, ptr) = match sys {
+            Sysno::Mount if args[3] & 4096 != 0 && args[3] & 32 == 0 => (AT_FDCWD, args[0]),
             Sysno::Open | Sysno::Stat | Sysno::Lstat | Sysno::Readlink | Sysno::Access => {
                 (AT_FDCWD, args[0])
             }
@@ -480,11 +519,15 @@ impl Kernel {
             Ok(id) => id,
             Err(e) => return Some(e),
         };
-        let attrs = || crate::fs::Attrs {
-            inode: kind.inode(id),
-            ..super::stat::char_device_attrs()
-        };
+        let attrs = || kind.attrs(id);
         Some(match sys {
+            Sysno::Mount => self.sys_mount(
+                &mut self.vfs_for(cx),
+                cx,
+                args,
+                mem,
+                Some(NamespaceFile(kind, id)),
+            ),
             Sysno::Open | Sysno::Openat | Sysno::Openat2 => {
                 let flags = match sys {
                     Sysno::Open => args[1],

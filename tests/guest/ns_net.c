@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/un.h>
@@ -39,6 +41,24 @@ int main(void) {
   unlink("/tmp/nsp"); struct sockaddr_un pu; int plen = unix_addr(&pu, "/tmp/nsp", 0); int ps = socket(AF_UNIX, SOCK_STREAM, 0); CHECK(!bind(ps, (void *)&pu, plen) && !listen(ps, 8), "path unix listener");
   int sp[2]; socketpair(AF_UNIX, SOCK_STREAM, 0, sp);
   int keep = open("/proc/self/ns/net", O_RDONLY); CHECK(keep >= 0, "keep a handle on the first namespace");
+  /* Pin a different network namespace, then reopen it after its creator exits. */
+  const char *pin = "/tmp/ns-net-pin";
+  close(open(pin, O_CREAT | O_WRONLY, 0600));
+  pid_t maker = fork();
+  if (!maker) {
+    if (unshare(CLONE_NEWNET)) _exit(1);
+    _exit(mount("/proc/self/ns/net", pin, NULL, MS_BIND, NULL) != 0);
+  }
+  int result;
+  CHECK(maker > 0 && waitpid(maker, &result, 0) == maker && result == 0, "bind a network namespace");
+  int pinned = open(pin, O_RDONLY | O_CLOEXEC);
+  struct stat initial, other, joined;
+  CHECK(pinned >= 0 && !fstatfs(pinned, &fs) && fs.f_type == 0x6e736673, "nsfs identity");
+  CHECK(!fstat(keep, &initial) && !fstat(pinned, &other) && other.st_ino != initial.st_ino, "pinned namespace survives creator exit");
+  CHECK(!umount2(pin, MNT_DETACH) && !unlink(pin), "release namespace mount");
+  CHECK(!setns(pinned, CLONE_NEWNET) && !stat("/proc/self/ns/net", &joined) && joined.st_ino == other.st_ino, "join by descriptor after unmount");
+  CHECK(!setns(keep, CLONE_NEWNET), "return to the original network namespace");
+  close(pinned);
   int p[2]; pipe(p); fflush(stdout); pid_t c = fork();
   if (!c) {
     CHECK(!unshare(CLONE_NEWNET), "unshare net");

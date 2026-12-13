@@ -12,19 +12,23 @@ use super::{Kernel, ServiceCtx, err};
 use crate::abi::Arch;
 use crate::abi::errno::Errno;
 use crate::vcpu::GuestMemory;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// The last capability Linux defines (`CAP_CHECKPOINT_RESTORE`).
 const CAP_LAST_CAP: u64 = super::caps::CAP_LAST_CAP as u64;
 
 /// Per-task `prctl` state without a better home.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools)] // independent per-option latches
 pub(super) struct PrctlState {
     /// Timer slack in ns (default 50 µs).
     timerslack: u64,
     /// `PR_SET_CHILD_SUBREAPER`: orphaned descendants are reparented here
     /// rather than to init. Not inherited across `fork`.
-    pub(super) child_subreaper: bool,
+    pub(super) child_subreaper: Arc<AtomicBool>,
     thp_disable: bool,
     /// `PR_MCE_KILL` policy (`PR_MCE_KILL_DEFAULT` = 2).
     mce_kill: u64,
@@ -43,10 +47,10 @@ impl PrctlState {
         let d = Self::default();
         (
             self.timerslack,
-            self.child_subreaper,
+            self.child_subreaper.load(Ordering::Relaxed),
             self.thp_disable,
             self.mce_kill,
-        ) == (d.timerslack, d.child_subreaper, d.thp_disable, d.mce_kill)
+        ) == (d.timerslack, false, d.thp_disable, d.mce_kill)
             && (self.io_flusher, self.mdwe, self.memory_merge, self.tsc)
                 == (d.io_flusher, d.mdwe, d.memory_merge, d.tsc)
     }
@@ -55,7 +59,7 @@ impl PrctlState {
     pub(super) fn image(&self) -> crate::snapshot::image::PrctlImage {
         crate::snapshot::image::PrctlImage {
             timerslack: self.timerslack,
-            child_subreaper: self.child_subreaper,
+            child_subreaper: self.child_subreaper.load(Ordering::Relaxed),
             thp_disable: self.thp_disable,
             mce_kill: self.mce_kill,
             io_flusher: self.io_flusher,
@@ -69,7 +73,7 @@ impl PrctlState {
     pub(super) fn from_image(i: &crate::snapshot::image::PrctlImage) -> Self {
         Self {
             timerslack: i.timerslack,
-            child_subreaper: i.child_subreaper,
+            child_subreaper: Arc::new(AtomicBool::new(i.child_subreaper)),
             thp_disable: i.thp_disable,
             mce_kill: i.mce_kill,
             io_flusher: i.io_flusher,
@@ -84,7 +88,7 @@ impl Default for PrctlState {
     fn default() -> Self {
         Self {
             timerslack: 50_000,
-            child_subreaper: false,
+            child_subreaper: Arc::default(),
             thp_disable: false,
             mce_kill: 2,
             io_flusher: false,
@@ -326,10 +330,14 @@ impl Kernel {
                 }
             }
             PR_SET_CHILD_SUBREAPER => {
-                pr.child_subreaper = a2 != 0;
+                pr.child_subreaper.store(a2 != 0, Ordering::Relaxed);
                 0
             }
-            PR_GET_CHILD_SUBREAPER => put_i32(mem, a2, i32::from(pr.child_subreaper)),
+            PR_GET_CHILD_SUBREAPER => put_i32(
+                mem,
+                a2,
+                i32::from(pr.child_subreaper.load(Ordering::Relaxed)),
+            ),
             PR_GET_TID_ADDRESS => {
                 if mem.write_u64(a2, cx.cur.clear_child_tid).is_ok() {
                     0

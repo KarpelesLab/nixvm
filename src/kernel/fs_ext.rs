@@ -34,6 +34,7 @@ impl Kernel {
         cx: &mut ServiceCtx,
         a: &[u64; 6],
         mem: &GuestMemory,
+        namespace: Option<super::ns::NamespaceFile>,
     ) -> i64 {
         const MS_REMOUNT: u64 = 32;
         const MS_BIND: u64 = 4096;
@@ -70,6 +71,13 @@ impl Kernel {
                 Ok(()) => 0,
                 Err(e) => io_errno(&e),
             };
+        }
+        if let Some(namespace) = namespace {
+            if vfs.stat(&abs).is_some_and(|a| a.kind == NodeKind::Dir) {
+                return err(Errno::ENOTDIR);
+            }
+            vfs.mount_guest(&abs, Box::new(namespace));
+            return 0;
         }
         if flags & (MS_BIND | MS_MOVE) != 0 {
             let Some(source) = read_path(mem, a[0]) else {
@@ -135,7 +143,7 @@ impl Kernel {
             }
             "devpts" | "mqueue" | "securityfs" | "debugfs" | "tracefs" | "bpf" | "fusectl"
             | "configfs" | "pstore" | "efivarfs" | "binfmt_misc" | "hugetlbfs" | "autofs"
-            | "rpc_pipefs" | "nsfs" => return 0,
+            | "rpc_pipefs" => return 0,
             // cgroup v1 isn't offered either: there's one v2 hierarchy, as on a
             // system booted with cgroup_no_v1=all.
             _ => return err(Errno::ENODEV),
@@ -329,6 +337,14 @@ impl Kernel {
         }
         let abs = self.resolve_path(cx, AT_FDCWD, &rel);
         let mut vfs = self.vfs_for(cx);
+        let abs = if flags & 8 == 0 {
+            match self.follow_or_eloop(&mut vfs, cx, &abs) {
+                Ok(p) => p,
+                Err(e) => return e,
+            }
+        } else {
+            abs
+        };
         let unmounted = vfs.unmount(&abs, flags & MNT_DETACH != 0);
         if unmounted.is_ok() {
             // Files found there may be other files under the same names now.
@@ -477,6 +493,16 @@ impl Kernel {
         let path = match cx.cur.fds.get(fd as i32) {
             None => return err(Errno::EBADF),
             Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Some(path.clone()),
+            Some(Fd::Namespace { .. }) => {
+                return if mem
+                    .write(buf, &stat::encode_statfs(stat::fs_magic("nsfs")))
+                    .is_ok()
+                {
+                    0
+                } else {
+                    err(Errno::EFAULT)
+                };
+            }
             Some(_) => None,
         };
         write_statfs_or_fault(mem, buf, &mut self.vfs_for(cx), path.as_deref())

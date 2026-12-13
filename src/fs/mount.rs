@@ -603,6 +603,12 @@ impl MountTable {
         Some((cg.tree().clone(), node, file))
     }
 
+    /// A namespace file bound to a guest path (e.g. /run/docker/netns/...).
+    pub(crate) fn namespace_at(&mut self, path: &str) -> Option<(&'static str, u32)> {
+        let (fs, rel) = self.resolve(path)?;
+        if rel.is_empty() { fs.namespace() } else { None }
+    }
+
     /// The type of the filesystem `abs_path` is on (`"tmpfs"`, `"proc"`, ...).
     pub fn fs_type_at(&mut self, abs_path: &str) -> Option<&'static str> {
         let s = self.lookup(abs_path);

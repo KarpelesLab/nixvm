@@ -284,6 +284,11 @@ pub trait MountFs: std::fmt::Debug + Send {
         "tmpfs"
     }
 
+    /// The guest namespace pinned by this nsfs mount, if any.
+    fn namespace(&self) -> Option<(&'static str, u32)> {
+        None
+    }
+
     fn read_only(&self) -> bool {
         true
     }
