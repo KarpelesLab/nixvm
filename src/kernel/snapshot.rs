@@ -1129,16 +1129,9 @@ impl Kernel {
             let Some(vcpu) = p.vcpu.as_mut() else {
                 return Err(SnapshotError::Busy("a task is out on a CPU".into()));
             };
-            // Woken from a futex wait but not run since: the wait is over,
-            // and returns 0 (what its next run would have done).
-            if p.info.futex_woken {
-                vcpu.set_syscall_ret(0);
-                p.info.futex_wait = None;
-                p.info.futex_woken = false;
-                p.info.wake_deadline = None;
-                p.info.blocked_step = false;
-                p.info.parked = false;
-            }
+            // Keep a pending futex wake with the wait. A previous snapshot
+            // may already have rewound the caller to the user instruction.
+            // Writing a return value there would overwrite the syscall number.
             // `sigsuspend`'s temporary mask goes: the call, issued again,
             // installs it again (and saves the real one).
             if let Some(prev) = p.info.sigsuspend_prev.take() {
@@ -1460,6 +1453,7 @@ impl Kernel {
                     timeout_left_ns: i.wake_deadline.map(|d| d.saturating_sub(now_unix) as u64),
                     io_progress: i.io_progress,
                     futex,
+                    futex_woken: i.futex_woken,
                     fifo_wait: i.fifo_wait.map(|w| img::FifoWaitImage {
                         pipe: pipe_map[&w.pipe],
                         write: w.write,
@@ -2667,6 +2661,7 @@ impl Kernel {
                 groups: t.groups.clone(),
                 affinity: t.affinity,
                 io_progress: t.restart.io_progress,
+                futex_woken: t.restart.futex_woken,
                 wake_deadline: t.restart.timeout_left_ns.map(|l| now_unix + u128::from(l)),
                 serial: next_task_serial(),
                 ..ProcInfo::default()
@@ -2939,4 +2934,74 @@ fn write_file_pages<W: Write>(
         out.record(kind::FILE_DATA, true, &d)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_futex_wake_between_snapshots_survives_a_second_rewind() {
+        check_wake(crate::vcpu::interpreter(Arch::X86_64).unwrap().as_ref());
+        #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+        if let Ok(kvm) = crate::vcpu::kvm::KvmBackend::new() {
+            check_wake(&kvm);
+        }
+    }
+
+    fn check_wake(backend: &dyn Backend) {
+        use crate::vcpu::mem::{DEFAULT_GUEST_BASE, DEFAULT_GUEST_VSIZE};
+        let entry = 0x1_0000;
+        let word = entry + PAGE_SIZE;
+        let mut mem = GuestMemory::new_split(DEFAULT_GUEST_BASE, DEFAULT_GUEST_VSIZE, 16 << 20);
+        mem.set_guest_arch(Arch::X86_64).unwrap();
+        mem.map(entry, PAGE_SIZE, Prot::rx()).unwrap();
+        mem.map(word, PAGE_SIZE, Prot::rw()).unwrap();
+        // syscall; mov edi, eax; mov eax, SYS_exit; syscall
+        mem.write_init(entry, &[0x0f, 5, 0x89, 0xc7, 0xb8, 60, 0, 0, 0, 0x0f, 5])
+            .unwrap();
+        let mut vcpu = backend.new_vcpu(entry, word + PAGE_SIZE).unwrap();
+        vcpu.set_reg(0, 202); // SYS_futex
+        vcpu.set_reg(7, word);
+        vcpu.set_reg(6, 128); // FUTEX_WAIT_PRIVATE
+        assert!(matches!(
+            vcpu.run(&mut mem).unwrap(),
+            crate::vcpu::Exit::Syscall
+        ));
+        let mut mounts = MountTable::new();
+        mounts.mount("/", Box::new(crate::fs::TmpFs::new()));
+        let mut k = Kernel::new(Arch::X86_64, mounts);
+        k.set_resources(crate::Resources::new(1, 16 << 20));
+        k.set_guest_cpu(backend.name(), backend.guest_cpu());
+        k.set_cpu_features(backend.cpu_features());
+        k.boot(vcpu, mem);
+        let key = futex::FutexKey::Private(0, word);
+        {
+            let sh = k.shared.get_mut().unwrap();
+            let waiter = &mut sh.procs[0].as_mut().unwrap().info;
+            waiter.futex_wait = Some(key);
+            waiter.futex_bitset = u32::MAX;
+            waiter.parked = true;
+        }
+        let opts = SnapshotOptions::default();
+        k.snapshot(std::io::sink(), &opts).unwrap();
+        // A sibling changes the word and wakes us before we run again.
+        // Losing the wake would now cause EAGAIN on the reissued wait.
+        {
+            let sh = k.shared.get_mut().unwrap();
+            sh.spaces[0]
+                .lock()
+                .unwrap()
+                .write(word, &1u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(Kernel::futex_wake_key(sh, key, 1, u32::MAX), 1);
+        }
+        let mut bytes = Vec::new();
+        k.snapshot(&mut bytes, &opts).unwrap();
+        assert_eq!(k.resume().unwrap(), 0, "source on {}", backend.name());
+        let opts =
+            RestoreOptions::default().backend(crate::vcpu::interpreter(Arch::X86_64).unwrap());
+        let mut restored = Kernel::restore(&bytes[..], opts).unwrap();
+        assert_eq!(restored.kernel.resume().unwrap(), 0, "restored");
+    }
 }

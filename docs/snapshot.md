@@ -148,8 +148,9 @@ restartable. Quiescing (`Kernel::quiesce_tasks`) finishes the job, per task:
    * An answered call whose `sysretq` hasn't run (KVM) is completed.
    * A KVM vcpu stopped inside an exception trampoline, or with an event
      being injected, is `Busy`: the request is retried at the next stop.
-2. **Latched wakeups are consumed**: a futex waiter that was woken but not run
-   since completes its call (returns 0), as its next run would have.
+2. **Pending futex wakeups survive repeated stops.** If a sibling wakes a
+   waiter between two snapshots, the wait returns zero the next time it
+   runs, even if the word has changed. The syscall number stays intact.
 3. **Temporary kernel state is undone**: `sigsuspend`'s temporary mask is put
    back (re-issuing the call installs it again and saves the real one).
 4. What re-issuing the call can't know is kept beside the registers, as
@@ -162,6 +163,7 @@ restartable. Quiescing (`Kernel::quiesce_tasks`) finishes the job, per task:
    * `io_progress`: how much of a blocked pipe write was already delivered.
    * `futex`: the word (and bitset) a `FUTEX_WAIT` is parked on — the
      requeue target if it was requeued.
+   * `futex_woken` records whether a wake has already selected this task.
    * `fifo_wait`: a named FIFO's `open` waiting for the other end — the
      FIFO's pipe (which already counts it as an end) and the other end's
      open count it waits to see move; re-issued, the `open` carries on from
@@ -616,7 +618,7 @@ area in § 9.
 | chroot | `FsCtxImage::root` | done |
 | cgroups: the hierarchy, each cgroup's controllers and settings (`pids.max`, `cpu.weight`/`idle`/`max`/`max.burst`, `memory.max/high/low/min/oom.group`, `io.max`/`io.weight`, `cgroup.max.depth/descendants`, `cgroup.freeze`, `cgroup.type`), their counters (`pids.events`, `cpu.stat`, `io.stat`, `memory.events`' OOM counts, CPU time of exited tasks), which task is where, the cgroup namespaces' roots and their `cgroup2` mounts | `CgroupImage` | done; a `cpu.max` period in progress starts afresh, and `memory.current` counts what's charged after the restore (restored pages are the root's) |
 | prctl state (timer slack, child subreaper, THP, MCE, IO flusher, MDWE, KSM, TSC), mempolicy, ioprio | `PrctlImage`, plain | done |
-| futex waits (private), woken latch | restart record / completed | done; shared-memory futexes, `futex_waitv`, PI: refused |
+| private futex waits and pending wakeups | restart record | done. `futex_waitv` and PI waits are refused |
 | nanosleep/poll/epoll/select timeouts | restart record | done |
 | CPU-time `clock_nanosleep` | its target on the clock | done |
 | `restart_syscall` blocks (a sleep a handler cut short), a stop in signal delivery | time left + the call; plain | done |

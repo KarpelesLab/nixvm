@@ -334,6 +334,9 @@ record! {
         /// address space) and the wait's bitset. A requeued waiter's word is
         /// the one it was requeued to.
         3 => futex: Option<(u64, u32)>,
+        /// A wake already selected this task. Its reissued wait succeeds
+        /// even if the futex word has changed in the meantime.
+        4 => futex_woken: bool,
         /// An `open` of a named FIFO waiting for its other end (area ipc).
         10 => fifo_wait: Option<FifoWaitImage>,
     }
