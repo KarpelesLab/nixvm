@@ -29,7 +29,7 @@
 //! [`kind::PAGE_REFS`]) written only when there is any, so an older nixvm
 //! refuses a snapshot holding it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -97,7 +97,7 @@ impl MemCapture {
 #[derive(Default)]
 pub(super) struct PagePlan {
     /// Pages written: address space, address, frame — in order.
-    unique: Vec<(u32, u64, u64)>,
+    pub(super) unique: Vec<(u32, u64, u64)>,
     /// Runs of pages whose contents are another's: space, address, source
     /// space, source address, pages.
     refs: Vec<img::PageRefImage>,
@@ -118,7 +118,7 @@ fn hash_page(page: &[u8]) -> u64 {
 
 /// Plan the private pages of `spaces` (snapshot index, memory, runs), each
 /// address space's in address order (see the module docs).
-pub(super) fn plan_pages(spaces: &[(u32, &GuestMemory, &[SnapshotRun])]) -> PagePlan {
+pub(super) fn plan_pages(spaces: &[(u32, &GuestMemory, &[SnapshotRun])], shared: bool) -> PagePlan {
     let mut plan = PagePlan::default();
     // Frame → the page first seen with it (`None`: it's all zeros).
     let mut by_frame: HashMap<u64, Option<(u32, u64)>> = HashMap::new();
@@ -151,10 +151,22 @@ pub(super) fn plan_pages(spaces: &[(u32, &GuestMemory, &[SnapshotRun])]) -> Page
                 let Some(frame) = mem.snapshot_private_frame(here) else {
                     continue;
                 };
+                // The receiver installs its own clock page below the
+                // 32-bit vDSO. This pinned frame belongs to the monitor.
+                if shared && frame == crate::vcpu::ctrl::vvar_frame() {
+                    continue;
+                }
                 if let Some(seen) = by_frame.get(&frame) {
                     if let Some(src) = *seen {
                         push_ref(&mut plan, space, here, src);
                     }
+                    continue;
+                }
+                if shared {
+                    // The existing frame already holds the right bytes.
+                    // Never read, hash or merge distinct resident frames.
+                    by_frame.insert(frame, Some((space, here)));
+                    plan.unique.push((space, here, frame));
                     continue;
                 }
                 let page = mem.frame_page(frame);
@@ -225,6 +237,68 @@ pub(super) fn write_page_refs<W: Write>(
                 refs: refs.to_vec(),
             },
         )?;
+    }
+    Ok(())
+}
+
+/// Limit contiguous runs of physical frame addresses in a local handoff.
+pub(super) const FRAMES_PER_RUN: usize = 8192;
+
+/// A shared pool keeps every resident page, including clean file-cache
+/// pages and zero-filled pages. Sparse holes still have no frame.
+pub(super) fn capture_objects(
+    cap: &MemCapture,
+    runs: &mut Vec<img::FrameRun>,
+) -> Result<(), SnapshotError> {
+    let mut seen = HashSet::with_capacity(cap.objs.len());
+    for (n, (obj, image)) in cap.objs.iter().zip(&cap.image.objs).enumerate() {
+        if !seen.insert(Arc::as_ptr(obj)) {
+            return Err(unsupported("duplicate owner of shared object frames"));
+        }
+        if obj.size() != image.size
+            || (image.kind == "file" && obj.take_dirty(false) != image.dirty)
+        {
+            return Err(unsupported("a memory object changed during handoff"));
+        }
+        let target = u32::try_from(n).map_err(|_| unsupported("too many memory objects"))?;
+        obj.snapshot_frames(|index, frame| {
+            if let Some(run) = runs.last_mut()
+                && run.kind == 1
+                && run.target == target
+                && run.frames.len() < FRAMES_PER_RUN
+                && run.addr / PAGE_SIZE + run.frames.len() as u64 == index
+            {
+                run.frames.push(frame);
+            } else {
+                runs.push(img::FrameRun {
+                    kind: 1,
+                    target,
+                    addr: index * PAGE_SIZE,
+                    frames: vec![frame],
+                });
+            }
+        })
+        .map_err(unsupported)?;
+    }
+    Ok(())
+}
+
+/// Install the object owners before mapping any of their pages. The pool
+/// has already checked and reserved every physical frame in the transfer.
+pub(super) fn restore_objects(
+    objs: &[Arc<FileObj>],
+    runs: &[img::FrameRun],
+) -> Result<(), SnapshotError> {
+    for run in runs.iter().filter(|r| r.kind == 1) {
+        let obj = objs
+            .get(run.target as usize)
+            .ok_or_else(|| corrupt("frames of no memory object"))?;
+        if !run.addr.is_multiple_of(PAGE_SIZE) || !(1..=FRAMES_PER_RUN).contains(&run.frames.len())
+        {
+            return Err(corrupt("invalid memory object frame run"));
+        }
+        obj.adopt_frames(run.addr / PAGE_SIZE, &run.frames)
+            .map_err(corrupt)?;
     }
     Ok(())
 }
@@ -418,15 +492,20 @@ impl Kernel {
         Ok(cap)
     }
 
-    /// Write the memory area's state, then its objects' pages.
+    /// Write the memory area's state. When the receiver has the same RAM,
+    /// [`capture_objects`] already supplied the object pages by reference.
     pub(super) fn write_memory<W: Write>(
         out: &mut SnapshotWriter<W>,
         cap: &MemCapture,
+        shared: bool,
     ) -> Result<(), SnapshotError> {
         if cap.is_empty() {
             return Ok(());
         }
         out.record(kind::MEMORY, true, &cap.image)?;
+        if shared {
+            return Ok(());
+        }
         let chunk = PAGES_PER_CHUNK * PAGE_SIZE as usize;
         for (n, (obj, i)) in cap.objs.iter().zip(&cap.image.objs).enumerate() {
             // A file's pages only when they may be newer than the file's —
@@ -501,16 +580,18 @@ impl Kernel {
 
     /// Make the objects of `m` again, in the frame pool of `base`, their
     /// shared-memory files given their contents' objects. Their pages
-    /// follow ([`Self::restore_obj_pages`]).
+    /// follow through [`Self::restore_obj_pages`] or [`restore_objects`].
     pub(super) fn restore_objs(
         &self,
         m: &img::MemoryImage,
         base: &GuestMemory,
+        shared: bool,
     ) -> Result<Vec<Arc<FileObj>>, SnapshotError> {
         self.shm.attach_pool(base);
         let mut vfs = self.vfs.lock().unwrap();
         let mounts = vfs.snapshot_tables().filesystems;
         let mut out = Vec::with_capacity(m.objs.len());
+        let mut seen = HashSet::new();
         for o in &m.objs {
             let obj = match o.kind.as_str() {
                 "anon" => FileObj::new(base.phys_arc(), base.allocator(), o.size, true),
@@ -548,6 +629,12 @@ impl Kernel {
                             o.path
                         ))
                     })?;
+                    if shared && (obj.is_shmem() || obj.size() != o.size) {
+                        return Err(SnapshotError::Incompatible(format!(
+                            "mapped file {} changed during handoff",
+                            o.path
+                        )));
+                    }
                     if o.dirty {
                         obj.mark_dirty();
                     }
@@ -559,6 +646,9 @@ impl Kernel {
                     )));
                 }
             };
+            if shared && !seen.insert(Arc::as_ptr(&obj)) {
+                return Err(corrupt("duplicate owner of shared object frames"));
+            }
             out.push(obj);
         }
         Ok(out)
@@ -707,4 +797,152 @@ pub(super) fn out_of_memory() -> SnapshotError {
     SnapshotError::Incompatible(
         "it doesn't fit in the guest memory it's restored into (restore with more)".into(),
     )
+}
+
+#[cfg(all(test, any(nixvm_linux, target_os = "macos")))]
+mod tests {
+    use super::{
+        FileMap, FileObj, GuestMemory, Kernel, MemCapture, PAGE_SIZE, Prot, SnapshotWriter,
+        capture_objects, img, kind, restore_objects,
+    };
+    use crate::snapshot::{Compression, container::Reader, rec};
+    use std::sync::Arc;
+
+    fn write(cap: &MemCapture, shared: bool) -> Vec<u32> {
+        let mut writer = SnapshotWriter::new(Vec::new(), Compression::None).unwrap();
+        Kernel::write_memory(&mut writer, cap, shared).unwrap();
+        let bytes = writer.finish().unwrap();
+        let mut reader = Reader::new(bytes.as_slice()).unwrap();
+        let mut kinds = Vec::new();
+        while let Some(c) = reader.next_chunk().unwrap() {
+            kinds.push(c.kind);
+        }
+        kinds
+    }
+
+    #[test]
+    fn shared_ram_keeps_sparse_objects_clean_cache_and_dirty_zero_pages() {
+        const RAM: u64 = 8 << 20;
+        let donor = GuestMemory::new_growable_shared(0, RAM, RAM, RAM);
+        let size = 4 * PAGE_SIZE + 7;
+        let new = |anon| FileObj::new(donor.phys_arc(), donor.allocator(), size, anon);
+        let mut cap = MemCapture::default();
+        let anon = new(true);
+        anon.fill(0, b"start", 0).unwrap();
+        anon.fill(1, &[], 0).unwrap();
+        anon.fill(4, b"end", 0).unwrap();
+        let clean = new(false);
+        clean.fill(0, b"cache", 0).unwrap();
+        let dirty = new(false);
+        dirty.fill(1, &[], 0).unwrap();
+        dirty.mark_dirty();
+        cap.objs = vec![anon, clean, dirty];
+        cap.image.objs = cap
+            .objs
+            .iter()
+            .map(|obj| img::MemObjImage {
+                size,
+                kind: if obj.is_shmem() { "anon" } else { "file" }.into(),
+                dirty: obj.take_dirty(false),
+                ..img::MemObjImage::default()
+            })
+            .collect();
+
+        let mut runs = Vec::new();
+        capture_objects(&cap, &mut runs).unwrap();
+        let layout: Vec<_> = runs
+            .iter()
+            .map(|r| (r.kind, r.target, r.addr, r.frames.len()))
+            .collect();
+        assert_eq!(
+            layout,
+            [
+                (1, 0, 0, 2),
+                (1, 0, 4 * PAGE_SIZE, 1),
+                (1, 1, 0, 1),
+                (1, 2, PAGE_SIZE, 1)
+            ]
+        );
+        assert_eq!(write(&cap, true), [kind::MEMORY, kind::END]);
+        assert_eq!(
+            write(&cap, false),
+            [
+                kind::MEMORY,
+                kind::OBJ_PAGES,
+                kind::OBJ_PAGES,
+                kind::OBJ_PAGES,
+                kind::END
+            ]
+        );
+
+        let runs: Vec<img::FrameRun> = rec::from_slice(&rec::to_vec(&runs)).unwrap();
+        let frames = runs
+            .iter()
+            .flat_map(|r| r.frames.iter().copied())
+            .collect::<Vec<_>>();
+        let fd = donor.shared_fd().unwrap().try_clone_to_owned().unwrap();
+        let mut mem = GuestMemory::from_shared(0, RAM, RAM, RAM, fd, &frames).unwrap();
+        let new = |anon| FileObj::new(mem.phys_arc(), mem.allocator(), size, anon);
+        let objs = [new(true), new(false), new(false)];
+        restore_objects(&objs, &runs).unwrap();
+        assert_eq!(objs[0].held(2), None);
+        assert_eq!(objs[0].held(4), Some(frames[2]));
+        assert_eq!(objs[1].held(0), Some(frames[3]));
+        assert_eq!(objs[2].held(1), Some(frames[4]));
+        assert!(frames.iter().all(|&f| mem.frame_refcount(f) == 1));
+
+        let addr = 0x1_0000;
+        mem.map_file(
+            addr,
+            PAGE_SIZE,
+            Prot::rw(),
+            FileMap {
+                obj: Some(Arc::clone(&objs[0])),
+                pgoff: 0,
+                shared: true,
+                maywrite: true,
+                dev: 0,
+                ino: 0,
+                name: "".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(mem.frame_refcount(frames[0]), 2);
+        assert_eq!(mem.read_vec(addr, 5).unwrap(), b"start");
+        mem.publish_shared();
+        mem.write(addr, b"alias").unwrap();
+        assert_eq!(&donor.frame_page(frames[0])[..5], b"alias");
+        let mut got = [0; 5];
+        assert_eq!(objs[0].read(0, &mut got), 5);
+        assert_eq!(&got, b"alias");
+        mem.unmap(addr, PAGE_SIZE).unwrap();
+        drop(objs);
+        assert!(frames.iter().all(|&f| mem.frame_refcount(f) == 0));
+    }
+
+    #[test]
+    fn shared_ram_rejects_unknown_misaligned_or_overlapping_object_frames() {
+        let mem = GuestMemory::new(PAGE_SIZE, 8 << 20);
+        let objs = [FileObj::new(
+            mem.phys_arc(),
+            mem.allocator(),
+            PAGE_SIZE,
+            true,
+        )];
+        let mut run = img::FrameRun {
+            kind: 1,
+            target: 0,
+            addr: 0,
+            frames: mem.alloc_frames(1).unwrap(),
+        };
+        for (target, addr) in [(1, 0), (0, 1), (0, PAGE_SIZE)] {
+            run.target = target;
+            run.addr = addr;
+            assert!(restore_objects(&objs, std::slice::from_ref(&run)).is_err());
+        }
+        run.addr = 0;
+        restore_objects(&objs, std::slice::from_ref(&run)).unwrap();
+        assert!(restore_objects(&objs, &[run]).is_err());
+        assert_eq!(objs[0].held_count(), 1);
+    }
 }

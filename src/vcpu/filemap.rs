@@ -414,6 +414,43 @@ impl FileObj {
         self.inner.lock().unwrap().pages.get(&idx).copied()
     }
 
+    /// Visit the held (page index, physical frame) pairs in order while the
+    /// guest is stopped. A local handoff never faults in or reads a page.
+    pub(crate) fn snapshot_frames(
+        &self,
+        mut visit: impl FnMut(u64, u64),
+    ) -> Result<(), &'static str> {
+        let inner = self.inner.lock().unwrap();
+        if self.device.is_some() {
+            return Err("a device mapping in shared RAM");
+        }
+        if let Some((&last, _)) = inner.pages.last_key_value()
+            && !Self::within(&inner, last)
+        {
+            return Err("a page past the end of a memory object");
+        }
+        for (&index, &frame) in &inner.pages {
+            visit(index, frame);
+        }
+        Ok(())
+    }
+
+    /// Take ownership of frames already validated and reserved in the new
+    /// pool. Each reservation is the object's reference. Mappings acquire
+    /// their own references later through `get`.
+    pub(crate) fn adopt_frames(&self, first: u64, frames: &[u64]) -> Result<(), &'static str> {
+        let mut inner = self.inner.lock().unwrap();
+        let end = first
+            .checked_add(frames.len() as u64)
+            .filter(|&end| end <= inner.size.div_ceil(PAGE_SIZE))
+            .ok_or("frames past the end of a memory object")?;
+        if self.device.is_some() || inner.pages.range(first..end).next().is_some() {
+            return Err("frames overlapping existing object pages");
+        }
+        inner.pages.extend((first..end).zip(frames.iter().copied()));
+        Ok(())
+    }
+
     /// Every page held, in order, with its contents: what a snapshot saves
     /// of the object.
     pub fn snapshot_pages(&self, mut f: impl FnMut(u64, &[u8; PS])) {

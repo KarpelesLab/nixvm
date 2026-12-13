@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use super::memory::FRAMES_PER_RUN;
 use super::{FdCapture, SnapshotError, corrupt, unsupported};
 use crate::fs::MountTable;
 use crate::kernel::fd::FifoOpen;
@@ -389,6 +390,44 @@ pub(super) fn load_sockets(
 /// Pages a [`img::SysvShmPages`] chunk holds at most.
 const SHM_PAGES_PER_CHUNK: usize = 64;
 
+/// A System V segment owns one frame per page even while detached.
+/// A local handoff sends just their physical addresses in segment order.
+pub(super) fn capture_segments(
+    frames: &ShmFrames,
+    runs: &mut Vec<img::FrameRun>,
+) -> Result<(), SnapshotError> {
+    for (id, pages) in frames {
+        if pages.is_empty() || pages.len() > 1 << 28 {
+            return Err(unsupported("invalid shared-memory segment size"));
+        }
+        for (index, chunk) in pages.chunks(FRAMES_PER_RUN).enumerate() {
+            runs.push(img::FrameRun {
+                kind: 2,
+                target: id.cast_unsigned(),
+                addr: (index * FRAMES_PER_RUN) as u64 * PAGE_SIZE,
+                frames: chunk.to_vec(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Reassemble each segment's frame list in order. The restored pool owns
+/// the reservations until each segment takes over its initial references.
+fn segment_frames(runs: &[img::FrameRun]) -> Result<BTreeMap<i32, Vec<u64>>, SnapshotError> {
+    let mut segments = BTreeMap::<i32, Vec<u64>>::new();
+    for run in runs.iter().filter(|r| r.kind == 2) {
+        let pages = segments.entry(run.target.cast_signed()).or_default();
+        if run.addr != pages.len() as u64 * PAGE_SIZE
+            || !(1..=FRAMES_PER_RUN).contains(&run.frames.len())
+        {
+            return Err(corrupt("invalid shared-memory segment frame run"));
+        }
+        pages.extend_from_slice(&run.frames);
+    }
+    Ok(segments)
+}
+
 /// Write the System V shared-memory segments' pages that hold something
 /// (`mem`: any address space, for the pool they're in).
 pub(super) fn write_shm_pages<W: std::io::Write>(
@@ -434,28 +473,34 @@ pub(super) fn write_shm_pages<W: std::io::Write>(
 
 /// The System V shared-memory segments of `m`, made again over the
 /// restored address spaces (`spaces`, their pages in): each segment's
-/// frames allocated and mapped where it's attached, with the protection
-/// its pages had (`regions`). Their frames, by id, for their pages to be
-/// filled in ([`fill_shm_pages`]) and the segments put in the namespace
-/// ([`load_shm`]).
+/// frames mapped where it's attached, with the protection its pages had
+/// (`regions`). A shared pool already holds the pages named in `runs`.
+/// Otherwise allocate fresh frames for [`fill_shm_pages`]. Return the
+/// frames by segment id for [`load_shm`].
 pub(super) fn restore_shm_frames(
     m: &MachineImage,
     spaces: &mut [GuestMemory],
+    runs: Option<&[img::FrameRun]>,
 ) -> Result<BTreeMap<i32, Vec<u64>>, SnapshotError> {
     let mut out = BTreeMap::new();
-    let Some(sysv) = &m.sysv else {
-        return Ok(out);
-    };
-    for g in &sysv.shms {
+    let mut shared = segment_frames(runs.unwrap_or_default())?;
+    for g in m.sysv.iter().flat_map(|s| &s.shms) {
         let pages = usize::try_from(g.pages)
             .ok()
             .filter(|&p| p > 0 && p <= 1 << 28)
             .ok_or_else(|| corrupt("a shared-memory segment's size"))?;
-        let frames = spaces
+        let pool = spaces
             .first()
-            .ok_or_else(|| corrupt("shared memory with no address space"))?
-            .alloc_frames(pages)
-            .ok_or_else(super::memory::out_of_memory)?;
+            .ok_or_else(|| corrupt("shared memory with no address space"))?;
+        let frames = if runs.is_some() {
+            shared
+                .remove(&g.id)
+                .filter(|fr| fr.len() == pages && g.size.div_ceil(PAGE_SIZE) == g.pages)
+                .ok_or_else(|| corrupt("incomplete shared-memory segment frame list"))?
+        } else {
+            pool.alloc_frames(pages)
+                .ok_or_else(super::memory::out_of_memory)?
+        };
         let len = g.pages * PAGE_SIZE;
         for a in &g.attaches {
             let s = m
@@ -499,6 +544,9 @@ pub(super) fn restore_shm_frames(
             }
         }
         out.insert(g.id, frames);
+    }
+    if !shared.is_empty() {
+        return Err(corrupt("frames of no shared-memory segment"));
     }
     Ok(out)
 }
@@ -550,8 +598,114 @@ pub(super) fn load_shm(
 
 #[cfg(test)]
 mod tests {
+    use super::{FRAMES_PER_RUN, PAGE_SIZE, capture_segments, segment_frames};
     use crate::snapshot::image as img;
     use crate::snapshot::rec::{self, Bytes};
+
+    #[test]
+    fn shared_ram_segment_runs_are_bounded_and_gap_free() {
+        let frames = vec![(
+            9,
+            (0..=FRAMES_PER_RUN)
+                .map(|n| (n as u64 + 1) * PAGE_SIZE)
+                .collect(),
+        )];
+        let mut runs = Vec::new();
+        capture_segments(&frames, &mut runs).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].frames.len(), FRAMES_PER_RUN);
+        assert_eq!(runs[1].frames.len(), 1);
+        assert_eq!(runs[1].addr, FRAMES_PER_RUN as u64 * PAGE_SIZE);
+        assert_eq!(segment_frames(&runs).unwrap()[&9], frames[0].1);
+        runs[1].addr += PAGE_SIZE;
+        assert!(segment_frames(&runs).is_err());
+        runs[1].addr = 0;
+        assert!(segment_frames(&runs).is_err());
+    }
+
+    #[cfg(any(nixvm_linux, target_os = "macos"))]
+    #[test]
+    fn shared_ram_segments_keep_detached_frames_and_share_each_attachment() {
+        use super::{GuestMemory, Prot, restore_shm_frames};
+        const RAM: u64 = 8 << 20;
+        let donor = GuestMemory::new_growable_shared(0, RAM, RAM, RAM);
+        let frames = vec![
+            (7, donor.alloc_frames(2).unwrap()),
+            (12, donor.alloc_frames(1).unwrap()),
+        ];
+        let first = frames[0].1[0];
+        let detached = frames[1].1[0];
+        donor.fill_frame(first, b"hello");
+        donor.fill_frame(detached, b"kept");
+        let mut runs = Vec::new();
+        capture_segments(&frames, &mut runs).unwrap();
+        let fd = donor.shared_fd().unwrap().try_clone_to_owned().unwrap();
+        let offsets = [first, frames[0].1[1], detached];
+        let mut spaces = [GuestMemory::from_shared(0, RAM, RAM, RAM, fd, &offsets).unwrap()];
+        let a = 0x1_0000;
+        let b = 0x1_4000;
+        let attach = |addr| img::SysvAttachImage {
+            space: 0,
+            addr,
+            maywrite: true,
+        };
+        let image = img::MachineImage {
+            spaces: vec![Some(img::SpaceImage {
+                regions: vec![img::RegionImage {
+                    start: a,
+                    end: b + 2 * PAGE_SIZE,
+                    prot: u32::from(Prot::rw().0),
+                    file_backed: false,
+                }],
+                ..img::SpaceImage::default()
+            })],
+            sysv: Some(img::SysvImage {
+                shms: vec![
+                    img::SysvShmImage {
+                        id: 7,
+                        size: PAGE_SIZE + 1,
+                        pages: 2,
+                        attaches: vec![attach(a), attach(b)],
+                        ..img::SysvShmImage::default()
+                    },
+                    img::SysvShmImage {
+                        id: 12,
+                        size: PAGE_SIZE,
+                        pages: 1,
+                        ..img::SysvShmImage::default()
+                    },
+                ],
+                ..img::SysvImage::default()
+            }),
+            ..img::MachineImage::default()
+        };
+        assert!(restore_shm_frames(&image, &mut spaces, Some(&runs[1..])).is_err());
+        assert!(
+            restore_shm_frames(&img::MachineImage::default(), &mut spaces, Some(&runs)).is_err()
+        );
+
+        let restored = restore_shm_frames(&image, &mut spaces, Some(&runs)).unwrap();
+        assert_eq!(restored[&7], frames[0].1);
+        assert_eq!(restored[&12], frames[1].1);
+        let mem = &mut spaces[0];
+        assert_eq!(mem.frame_refcount(first), 3);
+        assert_eq!(mem.frame_refcount(detached), 1);
+        assert_eq!(&mem.frame_page(detached)[..4], b"kept");
+        assert_eq!(mem.read_vec(a, 5).unwrap(), b"hello");
+        mem.publish_shared();
+        mem.write(b, b"alias").unwrap();
+        assert_eq!(mem.read_vec(a, 5).unwrap(), b"alias");
+        assert_eq!(&donor.frame_page(first)[..5], b"alias");
+        for addr in [a, b] {
+            mem.unmap(addr, 2 * PAGE_SIZE).unwrap();
+        }
+        assert_eq!(mem.frame_refcount(first), 1);
+        for pages in restored.values() {
+            mem.release_frames(pages);
+        }
+        assert_eq!(mem.frame_refcount(first), 0);
+        assert_eq!(mem.frame_refcount(detached), 0);
+    }
 
     /// Every key this area added to the machine state reads back as written,
     /// beside the other areas' (a key two areas both took would not).

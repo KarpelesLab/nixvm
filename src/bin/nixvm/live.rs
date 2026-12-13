@@ -143,7 +143,7 @@ impl Server {
         // The scheduler can return from run() before this control thread
         // wakes. Hold the slot until the child has been recorded.
         let mut slot = self.successor.lock().unwrap();
-        let result = (|| -> io::Result<()> {
+        let result = (|| -> io::Result<&'static str> {
             configure(&conn)?;
             expect(&conn, HELLO)?;
             let sink = BufWriter::with_capacity(128 << 10, conn.try_clone()?);
@@ -152,6 +152,7 @@ impl Server {
                 conn,
                 install: Mutex::new(target.install),
                 active: self.active.clone(),
+                shared: AtomicBool::new(false),
             });
             ctl.handoff(sink, transfer.clone()).map_err(|e| {
                 // A receiver rejecting the image early can break the
@@ -163,16 +164,24 @@ impl Server {
                     return io::Error::other(reason);
                 }
                 io::Error::other(e)
+            })?;
+            Ok(if transfer.shared.load(Ordering::Relaxed) {
+                "shared"
+            } else {
+                "streamed"
             })
         })();
-        if let Err(e) = result {
+        let ram = result.map_err(|e| {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("handoff failed: {e}"));
-        }
+            format!("handoff failed: {e}")
+        })?;
         let pid = child.id();
         *slot = Some(child);
-        Ok(format!("version {}\nhost-pid {pid}\n", target.version))
+        Ok(format!(
+            "version {}\nhost-pid {pid}\nram-transfer {ram}\n",
+            target.version
+        ))
     }
 }
 
@@ -254,6 +263,7 @@ struct Transfer {
     endpoint: OwnedFd,
     install: Mutex<Option<Install>>,
     active: Arc<AtomicBool>,
+    shared: AtomicBool,
 }
 
 impl std::fmt::Debug for Transfer {
@@ -263,6 +273,12 @@ impl std::fmt::Debug for Transfer {
 }
 
 impl Handoff for Transfer {
+    fn begin_shared(&self, mut sockets: Vec<OwnedFd>, ram: OwnedFd) -> io::Result<()> {
+        self.shared.store(true, Ordering::Relaxed);
+        sockets.push(ram);
+        self.begin(sockets)
+    }
+
     fn begin(&self, mut sockets: Vec<OwnedFd>) -> io::Result<()> {
         sockets.push(self.endpoint.try_clone()?);
         handoff_io::send_fds(&self.conn, &sockets)

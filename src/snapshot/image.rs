@@ -24,6 +24,23 @@ record! {
         2 => cpu_ns: u64,
         3 => elapsed_ns: Option<u64>,
         4 => disk_bytes: u64,
+        /// Identity of the shared RAM descriptor, after the
+        /// network descriptors. Absent in a streamed handoff.
+        5 => ram_id: Option<u128>,
+    }
+}
+
+record! {
+    /// Consecutive virtual pages backed by existing frames in a local
+    /// RAM descriptor. Physical frame addresses are byte offsets.
+    pub struct FrameRun {
+        /// 0 for private pages, 1 for objects, 2 for System V segments.
+        1 => kind: u32,
+        /// Address space index, object index or System V ID.
+        2 => target: u32,
+        /// Virtual address or byte offset in the object or segment.
+        3 => addr: u64,
+        4 => frames: Vec<u64>,
     }
 }
 
@@ -1939,6 +1956,7 @@ mod key_tests {
             ("SysvShmPages", SysvShmPages::KEYS),
             ("NsImage", NsImage::KEYS),
             ("HandoffImage", HandoffImage::KEYS),
+            ("FrameRun", FrameRun::KEYS),
             ("End", End::KEYS),
         ];
         for (name, keys) in records {

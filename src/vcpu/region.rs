@@ -16,12 +16,14 @@
 //!
 //! Concurrency: a hardware backend maps this memory into a guest and the guest
 //! may mutate it directly, concurrently with host-side reads/writes. The kernel
-//! serializes both behind the per-address-space `Mutex` (the big-kernel-lock
-//! model), so only one actor touches a region at a time — which is what makes
-//! the `Send` impl below sound.
+//! serializes accesses to each frame. During a local handoff the donor is
+//! stopped and the receiver edits a private overlay until it owns the VM.
 
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(any(unix, nixvm_linux))]
+mod shared;
 
 /// Host page size on Apple Silicon and the alignment `hv_vm_map` requires of the
 /// host pointer, guest IPA, and length. Used as the region's alignment on every
@@ -47,6 +49,8 @@ pub struct Region {
     /// drop. Unused on the `alloc_zeroed` fallback path.
     #[cfg(any(unix, nixvm_linux))]
     map: (*mut u8, usize),
+    #[cfg(any(unix, nixvm_linux))]
+    backing: shared::Backing,
 }
 
 /// The three host calls the mapping needs: [`oscall`] where it reaches (Linux
@@ -154,10 +158,9 @@ mod sys {
     }
 }
 
-// SAFETY: `Region` owns its allocation uniquely; the raw pointer is never
-// aliased by another `Region`. Guest/host access is serialized by the owning
-// address space's `Mutex`, so moving a `Region` between threads (as the SMP
-// scheduler does with a locked `GuestMemory`) races with nothing.
+// SAFETY: `Region` owns its mapping. The kernel serializes guest/host access
+// to each frame, including across a handoff where two processes temporarily
+// map the same backing. Moving a region between threads races with nothing.
 unsafe impl Send for Region {}
 
 impl Region {
@@ -185,6 +188,7 @@ impl Region {
             ptr: base,
             len,
             map: (raw, map_len),
+            backing: shared::Backing::default(),
         }
     }
 
@@ -218,7 +222,9 @@ impl Region {
     }
 
     /// The raw host pointer, for a hardware backend to `hv_vm_map`. Valid and
-    /// `HOST_PAGE`-aligned for the region's lifetime.
+    /// `HOST_PAGE`-aligned for the region's lifetime. During staging this
+    /// points to donor RAM, bypassing the private overlay. A backend can
+    /// register this address but must not access it until publication.
     #[must_use]
     pub fn as_ptr(&self) -> *mut u8 {
         self.ptr
@@ -241,7 +247,16 @@ impl Region {
                 .is_some_and(|end| end <= self.len),
             "region write out of bounds"
         );
-        // SAFETY: the destination range is checked in-bounds above; `buf` is a
+        #[cfg(any(unix, nixvm_linux))]
+        if let Some(mut stage) = self.staging() {
+            stage.write(off, buf);
+            return;
+        }
+        self.write_mapped(off, buf);
+    }
+
+    fn write_mapped(&self, off: usize, buf: &[u8]) {
+        // SAFETY: callers check the destination is in bounds; `buf` is a
         // distinct allocation, so source and destination do not overlap.
         unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), self.ptr.add(off), buf.len()) };
     }
@@ -256,7 +271,16 @@ impl Region {
                 .is_some_and(|end| end <= self.len),
             "region read out of bounds"
         );
-        // SAFETY: the source range is checked in-bounds above; `buf` is a
+        #[cfg(any(unix, nixvm_linux))]
+        if let Some(stage) = self.staging() {
+            stage.read(off, buf);
+            return;
+        }
+        self.read_mapped(off, buf);
+    }
+
+    fn read_mapped(&self, off: usize, buf: &mut [u8]) {
+        // SAFETY: callers check the source is in bounds; `buf` is a
         // distinct allocation, so source and destination do not overlap.
         unsafe { ptr::copy_nonoverlapping(self.ptr.add(off), buf.as_mut_ptr(), buf.len()) };
     }
@@ -283,6 +307,12 @@ impl Region {
             off.is_multiple_of(8) && off.checked_add(8).is_some_and(|end| end <= self.len),
             "region atomic u64 store out of bounds or misaligned"
         );
+        #[cfg(any(unix, nixvm_linux))]
+        if let Some(mut stage) = self.staging() {
+            // Only the locked overlay can observe these writes until publish.
+            stage.write(off, &val.to_ne_bytes());
+            return;
+        }
         // SAFETY: `off` is 8-aligned and in-bounds and `ptr` is 16 KiB-aligned, so
         // `ptr + off` is a valid, naturally-aligned `*AtomicU64` into this region's
         // allocation (the cast_ptr_alignment lint can't see the runtime alignment
@@ -306,6 +336,11 @@ impl Region {
             off.checked_add(len).is_some_and(|end| end <= self.len),
             "region fill out of bounds"
         );
+        #[cfg(any(unix, nixvm_linux))]
+        if let Some(mut stage) = self.staging() {
+            stage.fill(off, len, val);
+            return;
+        }
         // SAFETY: the range is checked in-bounds above.
         unsafe { ptr::write_bytes(self.ptr.add(off), val, len) };
     }
@@ -322,7 +357,11 @@ impl Region {
             "region discard out of bounds"
         );
         #[cfg(any(unix, nixvm_linux))]
-        sys::discard(self.ptr.wrapping_add(off), len);
+        if self.shared_fd().is_some() {
+            self.discard_shared(off, len);
+        } else {
+            sys::discard(self.ptr.wrapping_add(off), len);
+        }
     }
 
     /// Copy `len` bytes at offset `off` from `src` into `self`.
@@ -338,9 +377,13 @@ impl Region {
             end.is_some_and(|e| e <= self.len && e <= src.len),
             "region copy out of bounds"
         );
-        // SAFETY: the range is in-bounds for both allocations; `self` and `src`
-        // are distinct regions (the caller forks a fresh one), so no overlap.
-        unsafe { ptr::copy_nonoverlapping(src.ptr.add(off), self.ptr.add(off), len) };
+        // Either region may have staged pages or share the same backing.
+        let mut buf = [0; super::mem::PAGE_SIZE as usize];
+        for pos in (off..off + len).step_by(buf.len()) {
+            let n = buf.len().min(off + len - pos);
+            src.read(pos, &mut buf[..n]);
+            self.write(pos, &buf[..n]);
+        }
     }
 }
 
@@ -429,7 +472,7 @@ impl std::fmt::Debug for HostSpan {
 impl Drop for Region {
     #[cfg(any(unix, nixvm_linux))]
     fn drop(&mut self) {
-        // SAFETY: `map` is the exact base/len returned by `mmap` in `new`,
+        // SAFETY: `map` is the exact base/len of the owned mapping,
         // unmapped exactly once here.
         unsafe { sys::unmap(self.map.0, self.map.1) };
     }

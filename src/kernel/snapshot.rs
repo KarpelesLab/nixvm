@@ -19,6 +19,7 @@ mod files;
 mod fs;
 mod memory;
 mod ns;
+mod ram;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -223,6 +224,15 @@ const BUSY_TRIES: u32 = 1000;
 pub trait Handoff: Send + Sync + std::fmt::Debug {
     /// Pass live host sockets before the first byte of the snapshot.
     fn begin(&self, sockets: Vec<std::os::fd::OwnedFd>) -> std::io::Result<()>;
+    /// With shared RAM the final descriptor after the sockets is the pool.
+    fn begin_shared(
+        &self,
+        mut sockets: Vec<std::os::fd::OwnedFd>,
+        ram: std::os::fd::OwnedFd,
+    ) -> std::io::Result<()> {
+        sockets.push(ram);
+        self.begin(sockets)
+    }
     /// Wait for successful restore and authorize the receiver to run.
     fn commit(&self) -> std::io::Result<()>;
 }
@@ -277,6 +287,8 @@ impl SnapshotOptions {
 #[derive(Default)]
 pub struct RestoreOptions {
     #[cfg(any(unix, nixvm_linux))]
+    ram_backing: ram::Backing,
+    #[cfg(any(unix, nixvm_linux))]
     handoff: Option<Vec<std::os::fd::OwnedFd>>,
     /// The backend to run it on; `None`: the best one there is for the
     /// guest's architecture ([`crate::vcpu::select`]).
@@ -318,12 +330,26 @@ pub struct RestoreOptions {
 }
 
 impl RestoreOptions {
+    /// Request descriptor-backed RAM so the restored guest can be updated
+    /// on the same host without streaming its resident pages.
+    #[cfg(any(unix, nixvm_linux))]
+    #[must_use]
+    pub fn shared_ram(mut self, enabled: bool) -> Self {
+        self.ram_backing = if enabled {
+            ram::Backing::Shareable
+        } else {
+            ram::Backing::Private
+        };
+        self
+    }
+
     /// Adopt live connections from a trusted, local VM process.
     #[cfg(any(unix, nixvm_linux))]
     #[doc(hidden)]
     #[must_use]
     pub fn handoff(mut self, sockets: Vec<std::os::fd::OwnedFd>) -> Self {
         self.handoff = Some(sockets);
+        self.ram_backing = ram::Backing::Shareable;
         self
     }
 
@@ -1693,6 +1719,27 @@ impl Kernel {
         };
         drop(sh);
 
+        let pool = space_arcs
+            .iter()
+            .flatten()
+            .next()
+            .map(|(s, _)| Arc::clone(s));
+        #[cfg(any(unix, nixvm_linux))]
+        let backing = if handoff && let Some(pool) = &pool {
+            let mem = pool.lock().unwrap();
+            mem.shared_fd()
+                .map(|fd| fd.try_clone_to_owned().map(|fd| (fd, mem.ram_id())))
+                .transpose()
+                .map_err(SnapshotError::Io)?
+        } else {
+            None
+        };
+        #[cfg(any(unix, nixvm_linux))]
+        let ram_id = backing.as_ref().map(|(_, id)| *id);
+        #[cfg(not(any(unix, nixvm_linux)))]
+        let ram_id = None;
+        let shared = ram_id.is_some();
+
         // Which pages to write, each once.
         let plan = {
             let guards: Vec<_> = space_arcs
@@ -1707,8 +1754,14 @@ impl Kernel {
                 .iter()
                 .map(|(i, g, runs)| (*i, &**g, runs.as_slice()))
                 .collect();
-            memory::plan_pages(&spaces)
+            memory::plan_pages(&spaces, shared)
         };
+        let mut frames = Vec::new();
+        if shared {
+            frames = ram::private_runs(&plan);
+            memory::capture_objects(&mem_cap, &mut frames)?;
+            ipc::capture_segments(&shm_frames, &mut frames)?;
+        }
 
         // Roll persistent volumes only after every refusal above. A disk
         // checkpoint remains valid even if writing the VM stream then fails.
@@ -1765,17 +1818,25 @@ impl Kernel {
             digest: opts.digest,
             fault_addr: opts.fault.map(|f| f.0),
             fault_pc: opts.fault.map(|f| f.1),
-            resident_bytes: (plan.pages()
-                + mem_cap.resident_pages()
-                + shm_frames.iter().map(|(_, f)| f.len() as u64).sum::<u64>())
-                * PAGE_SIZE,
+            resident_bytes: if shared {
+                ram::resident_bytes(&frames)
+            } else {
+                (plan.pages()
+                    + mem_cap.resident_pages()
+                    + shm_frames.iter().map(|(_, f)| f.len() as u64).sum::<u64>())
+                    * PAGE_SIZE
+            },
             needs,
         };
 
         // Now write it all, streaming the bulk.
         #[cfg(any(unix, nixvm_linux))]
         if let Some(h) = &opts.handoff {
-            h.begin(sockets).map_err(SnapshotError::Io)?;
+            match backing {
+                Some((fd, _)) => h.begin_shared(sockets, fd),
+                None => h.begin(sockets),
+            }
+            .map_err(SnapshotError::Io)?;
         }
         let mut out = SnapshotWriter::with_digest(w, opts.compression, opts.digest)?;
         out.record(kind::MANIFEST, true, &manifest)?;
@@ -1783,7 +1844,8 @@ impl Kernel {
         // snapshot whose sockets travel outside the byte stream.
         if handoff {
             let state = img::HandoffImage {
-                compat: 1,
+                compat: if shared { 2 } else { 1 },
+                ram_id,
                 paused: self.snap.state.lock().unwrap().paused,
                 cpu_ns: self.total_cpu_ns.load(std::sync::atomic::Ordering::Relaxed),
                 elapsed_ns: self.started_at.lock().unwrap().map(|start| {
@@ -1794,6 +1856,9 @@ impl Kernel {
                 disk_bytes: self.disk_quota.used(),
             };
             out.record(kind::HANDOFF, true, &state)?;
+            for run in frames {
+                out.record(kind::FRAME_RUN, true, &run)?;
+            }
         }
         out.record(kind::MACHINE, true, &machine)?;
         if let Some(ts) = &task_state {
@@ -1856,24 +1921,21 @@ impl Kernel {
                 _ => return Err(unsupported(format!("the filesystem at {point}"))),
             }
         }
-        Self::write_memory(&mut out, &mem_cap)?;
+        Self::write_memory(&mut out, &mem_cap, shared)?;
         if let Some(f) = &files_img {
             out.record(kind::FILES, true, f)?;
         }
-        let pool = space_arcs
-            .iter()
-            .flatten()
-            .next()
-            .map(|(s, _)| Arc::clone(s));
-        for (idx, entry) in space_arcs.into_iter().enumerate() {
-            let Some((space, _)) = entry else {
-                continue;
-            };
-            let mem = space.lock().unwrap();
-            memory::write_planned_pages(&mut out, &plan, idx as u32, &mem)?;
+        if !shared {
+            for (idx, entry) in space_arcs.into_iter().enumerate() {
+                let Some((space, _)) = entry else {
+                    continue;
+                };
+                let mem = space.lock().unwrap();
+                memory::write_planned_pages(&mut out, &plan, idx as u32, &mem)?;
+            }
         }
         memory::write_page_refs(&mut out, &plan)?;
-        if let Some(pool) = pool {
+        if !shared && let Some(pool) = pool {
             ipc::write_shm_pages(&mut out, &shm_frames, &pool.lock().unwrap())?;
         }
         let sink = out.finish()?;
@@ -1883,6 +1945,9 @@ impl Kernel {
         #[cfg(any(unix, nixvm_linux))]
         if let Some(h) = &opts.handoff {
             h.commit().map_err(SnapshotError::Io)?;
+            // The resize lock is still held. Retire the old pool before
+            // a pending shrink could discard frames the successor owns.
+            self.resources.detach();
         }
         #[cfg(feature = "tunnel")]
         if let Some(link) = migrating {
@@ -1897,6 +1962,10 @@ impl Kernel {
         let smp = self.resources.max_cpus() > 1;
         let pool = self.shared.get_mut().unwrap().spaces.first().map(|s| {
             let m = s.lock().unwrap();
+            // The receiver reaches resume only after the source commits.
+            // Apply its private setup writes before any backend runs.
+            #[cfg(any(unix, nixvm_linux))]
+            m.publish_shared();
             (m.allocator(), m.phys_arc())
         });
         if let Some((fa, phys)) = pool {
@@ -1934,7 +2003,7 @@ impl Kernel {
                 let c = reader
                     .next_chunk()?
                     .ok_or_else(|| corrupt("it ends early"))?;
-                if (local && c.kind == kind::HANDOFF)
+                if (local && matches!(c.kind, kind::HANDOFF | kind::FRAME_RUN))
                     || matches!(
                         c.kind,
                         kind::MANIFEST
@@ -1980,7 +2049,9 @@ impl Kernel {
             }
         };
         #[cfg(any(unix, nixvm_linux))]
-        let handoff = if opts.handoff.is_some() {
+        let mut endpoints = opts.handoff;
+        #[cfg(any(unix, nixvm_linux))]
+        let handoff = if endpoints.is_some() {
             let c = next()?;
             if c.kind != kind::HANDOFF || !c.critical || !manifest.digest {
                 return Err(corrupt("expected a local handoff with a digest"));
@@ -1988,13 +2059,47 @@ impl Kernel {
             Some(decode_compat(
                 &c.data,
                 "handoff",
-                1,
+                2,
                 |h: &img::HandoffImage| h.compat,
             )?)
         } else {
             None
         };
-        let c = next()?;
+        #[cfg(any(unix, nixvm_linux))]
+        let backing = if let Some(state) = &handoff
+            && state.ram_id.is_some()
+        {
+            let fd = endpoints
+                .as_mut()
+                .and_then(Vec::pop)
+                .ok_or_else(|| corrupt("missing shared RAM descriptor"))?;
+            if state.compat != 2 {
+                return Err(corrupt("invalid shared RAM handoff version"));
+            }
+            Some(fd)
+        } else {
+            None
+        };
+        #[cfg(any(unix, nixvm_linux))]
+        let shared = backing.is_some();
+        #[cfg(not(any(unix, nixvm_linux)))]
+        let shared = false;
+        let mut frames = Vec::new();
+        let mut c = next()?;
+        if shared {
+            while c.kind == kind::FRAME_RUN {
+                if !c.critical {
+                    return Err(corrupt("non-critical shared RAM frame run"));
+                }
+                let run = rec::from_slice(&c.data)?;
+                ram::validate(&run)?;
+                frames.push(run);
+                c = next()?;
+            }
+            if ram::resident_bytes(&frames) != manifest.resident_bytes {
+                return Err(corrupt("wrong shared RAM frame count"));
+            }
+        }
         if c.kind != kind::MACHINE {
             return Err(corrupt("no machine state after the manifest"));
         }
@@ -2323,27 +2428,35 @@ impl Kernel {
         // What it holds must fit, with room for page tables.
         let need = manifest.resident_bytes;
         let have = resources.memory();
-        if need != 0 && have < need + need / 64 + (4 << 20) {
+        // The shared allocator checks exact frame occupancy and reserves
+        // space for tables. Only streamed restores need an estimate.
+        if !shared && need != 0 && have < need + need / 64 + (4 << 20) {
             return Err(SnapshotError::Incompatible(format!(
                 "it needs at least {} MiB of guest memory, more than the {} MiB it's restored with",
                 (need + need / 64 + (4 << 20)).div_ceil(1 << 20),
                 have >> 20
             )));
         }
-        let mut base = GuestMemory::new_growable(
-            crate::vcpu::mem::DEFAULT_GUEST_BASE,
-            crate::vcpu::mem::DEFAULT_GUEST_VSIZE,
-            resources.memory(),
-            resources.max_memory(),
-        );
+        let mut base = ram::pool(
+            &resources,
+            #[cfg(any(unix, nixvm_linux))]
+            opts.ram_backing,
+            #[cfg(any(unix, nixvm_linux))]
+            backing.map(|fd| (fd, frames.as_slice())),
+        )?;
+        #[cfg(any(unix, nixvm_linux))]
+        if shared && handoff.as_ref().and_then(|h| h.ram_id) != Some(base.ram_id()) {
+            return Err(corrupt("wrong shared RAM descriptor"));
+        }
         base.set_guest_arch(arch)
             .map_err(|e| corrupt(format!("guest memory: {e:?}")))?;
         // Shared memory and mapped files, and their pages.
         let objs = match &mem_img {
-            Some(mi) => kernel.restore_objs(mi, &base)?,
+            Some(mi) => kernel.restore_objs(mi, &base, shared)?,
             None => Vec::new(),
         };
-        while c.kind == kind::OBJ_PAGES {
+        memory::restore_objects(&objs, &frames)?;
+        while !shared && c.kind == kind::OBJ_PAGES {
             let p: img::ObjPages = rec::from_slice(&c.data)?;
             Self::restore_obj_pages(&objs, &p)?;
             c = next()?;
@@ -2410,7 +2523,9 @@ impl Kernel {
             }
             spaces.push(mem);
         }
-        while c.kind == kind::PAGES {
+        #[cfg(any(unix, nixvm_linux))]
+        ram::restore_private(&mut spaces, &frames)?;
+        while !shared && c.kind == kind::PAGES {
             let run: img::PageRun = rec::from_slice(&c.data)?;
             let mem = spaces
                 .get_mut(run.space as usize)
@@ -2430,8 +2545,9 @@ impl Kernel {
             c = next()?;
         }
         // System V shared memory (area ipc), mapped where it's attached.
-        let shm_frames = ipc::restore_shm_frames(&machine, &mut spaces)?;
-        while c.kind == kind::SYSV_SHM_PAGES {
+        let shm_frames =
+            ipc::restore_shm_frames(&machine, &mut spaces, shared.then_some(frames.as_slice()))?;
+        while !shared && c.kind == kind::SYSV_SHM_PAGES {
             let p: img::SysvShmPages = rec::from_slice(&c.data)?;
             let pool = spaces
                 .first()
@@ -2472,7 +2588,7 @@ impl Kernel {
         kernel.load_ns(ns_img.as_ref())?;
         kernel.net.get_mut().unwrap().reattach(egress);
         #[cfg(any(unix, nixvm_linux))]
-        if let Some((fds, state)) = opts.handoff.zip(handoff) {
+        if let Some((fds, state)) = endpoints.zip(handoff) {
             let saved = machine
                 .net
                 .as_ref()

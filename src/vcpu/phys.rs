@@ -37,6 +37,8 @@ use super::mem::PAGE_SIZE;
 use super::pagetable::PtFormat;
 use super::region::{HostSpan, Region};
 use std::collections::{BTreeMap, HashMap};
+#[cfg(any(unix, nixvm_linux))]
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -102,8 +104,40 @@ impl PhysMem {
     #[must_use]
     pub fn new(size: usize) -> Self {
         let size = size.next_multiple_of(FRAME_SZ).max(FRAME_SZ);
-        let region = Region::new(size);
-        // `Region::new` rounds up to a host page (16 KiB), a multiple of the
+        Self::from_region(Region::new(size))
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    pub(super) fn new_shared(size: usize) -> Self {
+        let Ok(region) = Region::new_shared(size) else {
+            return Self::new(size);
+        };
+        // Frame zero is the permanently reserved null guard. Bind this
+        // backing to its frame map even on hosts where POSIX shm objects
+        // all report dev=ino=0. No guest virtual page maps the guard.
+        let mut id = [0; 16];
+        crate::entropy::fill(&mut id);
+        region.write(0, &id);
+        Self::from_region(region)
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    pub(super) fn stage_shared(fd: OwnedFd, size: usize) -> std::io::Result<Self> {
+        Region::stage_shared(fd, size).map(Self::from_region)
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    pub(super) fn shared_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.region.shared_fd()
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    pub(super) fn publish_shared(&self) {
+        self.region.publish();
+    }
+
+    fn from_region(region: Region) -> Self {
+        // The backing is rounded up to a host page (16 KiB), a multiple of the
         // 4 KiB frame, so the whole allocation is frame-addressable.
         Self {
             size: region.len(),
@@ -612,14 +646,22 @@ pub struct FrameAllocator {
     /// The frames of files no mapping holds any more, kept to be used again
     /// (see [`Kept`]).
     kept: Kept,
-    /// Frames `[top, refcount.len())` were never put in circulation: the
-    /// part of the pool reserved for growing the guest's memory later
-    /// ([`Self::set_capacity`]). Their metadata is never touched, so a large
-    /// reservation costs nothing until it is used.
+    /// Frames `[top, refcount.len())`, except for `ahead`, are held back for
+    /// growing the guest's memory later ([`Self::set_capacity`]). Their
+    /// metadata stays untouched until they come into circulation.
     top: usize,
-    /// Frames below [`Self::top`] taken out of circulation by shrinking the
-    /// guest's memory ([`Self::set_capacity`]): free, but not in the free
-    /// list, and given back to the host.
+    /// A shrunk donor may still use high frames. On import bring those
+    /// into circulation early, in place of as many free low frames. Keep
+    /// their numbers in descending order so growth can skip them, even
+    /// after their last owner has returned them to the free list.
+    ahead: Vec<u32>,
+    /// One bit per frame while staging a handoff. A private page consumes
+    /// its reservation once. The other reservations become the references
+    /// held by file objects and System V segments.
+    #[cfg(any(unix, nixvm_linux))]
+    imports: Vec<u64>,
+    /// Frames taken out of circulation by shrinking the guest's memory or
+    /// importing a shrunk pool. They are free but outside the free list.
     parked: Vec<u32>,
     /// The guest RAM the frames in circulation stand for, in bytes, as the
     /// guest is told (`MemTotal`); 0 when the pool wasn't sized from one.
@@ -812,6 +854,9 @@ impl FrameAllocator {
                 ..Kept::default()
             },
             top: online,
+            ahead: Vec::new(),
+            #[cfg(any(unix, nixvm_linux))]
+            imports: Vec::new(),
             parked: Vec::new(),
             ram: 0,
             max_ram: 0,
@@ -822,7 +867,7 @@ impl FrameAllocator {
     /// or taken out by a shrink (see [`Self::set_capacity`]).
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.top - self.parked.len()
+        self.top + self.ahead.len() - self.parked.len()
     }
 
     /// Frames the pool has in all, in circulation or not: the most
@@ -830,6 +875,64 @@ impl FrameAllocator {
     #[must_use]
     pub fn max_capacity(&self) -> usize {
         self.refcount.len()
+    }
+
+    /// Adopt a list of distinct offsets on a fresh allocator, after
+    /// pinning the control frames but before allocating anything. No data
+    /// is copied or zeroed. A failed import discards the entire allocator.
+    #[cfg(any(unix, nixvm_linux))]
+    pub(super) fn import_frames(mut self, frames: &[u64]) -> Result<Self, String> {
+        if frames.len() > self.free_list.len().saturating_sub(self.reserve) {
+            return Err("imported frames exceed the active RAM capacity".into());
+        }
+        if frames.is_empty() {
+            return Ok(self);
+        }
+        self.imports = vec![0; self.refcount.len().div_ceil(64)];
+        for &pa in frames {
+            let f = self
+                .frame_of(pa)
+                .ok_or_else(|| format!("invalid RAM frame {pa:#x}"))?;
+            if self.refcount[f] != 0 {
+                return Err(format!("pinned or duplicate RAM frame {pa:#x}"));
+            }
+            self.refcount[f] = 1;
+            self.imports[f / 64] |= 1 << (f % 64);
+            if f >= self.top {
+                self.ahead.push(f as u32);
+            }
+        }
+        self.allocated = frames.len();
+        self.free_list.retain(|&f| self.refcount[f as usize] == 0);
+        self.ahead.sort_unstable_by(|a, b| b.cmp(a));
+        self.parked.extend(self.free_list.drain(..self.ahead.len()));
+        Ok(self)
+    }
+
+    /// Whether this frame has an unconsumed initial reference.
+    #[cfg(any(unix, nixvm_linux))]
+    pub(super) fn is_import(&self, pa: u64) -> bool {
+        self.frame_of(pa).is_some_and(|f| {
+            self.refcount[f] == 1
+                && self
+                    .imports
+                    .get(f / 64)
+                    .is_some_and(|word| word & (1 << (f % 64)) != 0)
+        })
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    pub(super) fn consume_import(&mut self, pa: u64) {
+        if let Some(f) = self.frame_of(pa)
+            && let Some(word) = self.imports.get_mut(f / 64)
+        {
+            *word &= !(1 << (f % 64));
+        }
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    pub(super) fn finish_import(&mut self) {
+        self.imports = Vec::new();
     }
 
     /// Put `frames` frames in circulation (capped at [`Self::max_capacity`]),
@@ -851,11 +954,16 @@ impl FrameAllocator {
             while add > 0 {
                 let f = if let Some(f) = self.parked.pop() {
                     f
-                } else if self.top < self.refcount.len() {
+                } else {
+                    while self.ahead.last().is_some_and(|&f| f as usize == self.top) {
+                        self.ahead.pop();
+                        self.top += 1;
+                    }
+                    if self.top >= self.refcount.len() {
+                        break;
+                    }
                     self.top += 1;
                     (self.top - 1) as u32
-                } else {
-                    break;
                 };
                 self.free_list.push(f);
                 add -= 1;
@@ -1509,7 +1617,7 @@ impl FrameAllocator {
         if !pa.is_multiple_of(FRAME) {
             return None;
         }
-        let f = (pa / FRAME) as usize;
+        let f = usize::try_from(pa / FRAME).ok()?;
         (f < self.refcount.len()).then_some(f)
     }
 
@@ -1635,6 +1743,10 @@ impl FrameAllocator {
         }
         self.refcount[f] = rc - 1;
         if rc == 1 {
+            #[cfg(any(unix, nixvm_linux))]
+            if !self.imports.is_empty() {
+                self.consume_import(pa);
+            }
             self.allocated -= 1;
             self.free_list.push(f as u32);
             let owner = std::mem::take(&mut self.owner[f]);
@@ -1676,6 +1788,11 @@ impl FrameAllocator {
             .expect("reserve range overflows")
             .div_ceil(FRAME) as usize;
         assert!(end <= self.refcount.len(), "reserve past end of pool");
+        // A handoff pins the control frames before importing data. Avoid
+        // scanning the entire free list again when building those tables.
+        if self.refcount[first..end].iter().all(|&rc| rc == PINNED) {
+            return;
+        }
         for f in first..end {
             if self.refcount[f] != PINNED && self.refcount[f] >= 1 {
                 // Was a live allocation; drop it from the live count as it becomes

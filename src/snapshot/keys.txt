@@ -111,6 +111,11 @@ HandoffImage 1 paused
 HandoffImage 2 cpu_ns
 HandoffImage 3 elapsed_ns
 HandoffImage 4 disk_bytes
+HandoffImage 5 ram_id
+FrameRun 1 kind
+FrameRun 2 target
+FrameRun 3 addr
+FrameRun 4 frames
 End 1 chunks
 chunk 1 MANIFEST
 chunk 2 MACHINE
@@ -125,5 +130,6 @@ chunk 35 FILES
 chunk 36 SYSV_SHM_PAGES
 chunk 40 NAMESPACES
 chunk 41 HANDOFF
+chunk 42 FRAME_RUN
 chunk 7 DIGEST
 chunk 2147483647 END

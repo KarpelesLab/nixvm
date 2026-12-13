@@ -36,6 +36,8 @@ use super::pagetable::{AddrSpace, Enc, PtFormat};
 use super::pagevec::PageVec;
 use super::phys::{FrameAllocator, PhysMem};
 use super::region::HOST_PAGE;
+#[cfg(any(unix, nixvm_linux))]
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
 /// Guest page size advertised to the guest (`AT_PAGESZ`, `sysconf(_SC_PAGESIZE)`).
@@ -383,11 +385,19 @@ const fn round_up(v: u64, align: u64) -> u64 {
 /// address. Every address space gets its own so concurrent `#PF`s under SMP push
 /// their exception frames onto distinct pages.
 fn install_kstack(space: &mut AddrSpace, fa: &mut FrameAllocator, phys: &PhysMem) -> u64 {
-    let frame = fa.alloc(phys).expect("kstack: frame pool exhausted");
+    try_install_kstack(space, fa, phys).expect("kstack: frame pool exhausted")
+}
+
+fn try_install_kstack(
+    space: &mut AddrSpace,
+    fa: &mut FrameAllocator,
+    phys: &PhysMem,
+) -> Option<u64> {
+    let frame = fa.alloc(phys)?;
     if let Some(old) = ctrl::map_kstack(space, fa, phys, frame) {
         fa.free(old);
     }
-    frame
+    Some(frame)
 }
 
 impl GuestMemory {
@@ -540,28 +550,139 @@ impl GuestMemory {
     /// costs no host memory.
     #[must_use]
     pub fn new_growable(base: u64, vsize: u64, phys_bytes: u64, max_phys_bytes: u64) -> Self {
+        Self::new_pool(base, vsize, phys_bytes, max_phys_bytes, PhysMem::new)
+    }
+
+    /// As [`Self::new_growable`], requesting transferable RAM for a managed
+    /// VM. If the host cannot provide it, keep the regular private pool and
+    /// let the updater fall back to a conventional snapshot.
+    #[cfg(any(unix, nixvm_linux))]
+    #[must_use]
+    pub fn new_growable_shared(
+        base: u64,
+        vsize: u64,
+        phys_bytes: u64,
+        max_phys_bytes: u64,
+    ) -> Self {
+        Self::new_pool(base, vsize, phys_bytes, max_phys_bytes, PhysMem::new_shared)
+    }
+
+    fn new_pool(
+        base: u64,
+        vsize: u64,
+        phys_bytes: u64,
+        max_phys_bytes: u64,
+        allocate: fn(usize) -> PhysMem,
+    ) -> Self {
         assert_eq!(base % PAGE_SIZE, 0, "base must be page-aligned");
         let size = vsize.max(PAGE_SIZE).next_multiple_of(HOST_PAGE as u64);
-        let npages = (size / PAGE_SIZE) as usize;
         let ceiling = crate::limits::guest_memory_ceiling();
         let phys_bytes = phys_bytes.min(ceiling);
         let max_phys_bytes = max_phys_bytes.clamp(phys_bytes, ceiling.max(phys_bytes));
 
         let pool_frames = Self::pool_frames(max_phys_bytes);
-        let phys = Arc::new(PhysMem::new((pool_frames * PAGE_SIZE) as usize));
+        let phys = allocate((pool_frames * PAGE_SIZE) as usize);
+        let fa = Self::pool_allocator(&phys, phys_bytes, max_phys_bytes);
+        Self::bootstrap(base, size, phys, fa).expect("pool too small for initial page tables")
+    }
 
+    fn pool_allocator(phys: &PhysMem, phys_bytes: u64, max_phys_bytes: u64) -> FrameAllocator {
         let mut fa = FrameAllocator::new_partial(phys.nframes(), Self::pool_frames(phys_bytes));
         fa.ram = phys_bytes;
         fa.max_ram = max_phys_bytes;
         // Well inside the slack the pool was given above, so a guest still gets
         // all of the RAM it was promised.
         fa.set_reserve(64);
-        ctrl::reserve_and_build(&mut fa, &phys);
-        let mut space = AddrSpace::new(&mut fa, &phys).expect("pool too small for a PML4");
-        ctrl::map_into(&mut space, &mut fa, &phys);
-        let kstack_pa = install_kstack(&mut space, &mut fa, &phys);
+        fa
+    }
 
-        Self {
+    /// Stage a stopped donor's RAM for a same-host handoff. `frames` names
+    /// each distinct live data frame once, by its byte offset in the pool.
+    /// The donor keeps its own tables until [`Self::publish_shared`]. Dropping
+    /// the staged pool instead leaves the donor's RAM completely unchanged.
+    #[cfg(any(unix, nixvm_linux))]
+    pub fn from_shared(
+        base: u64,
+        vsize: u64,
+        phys_bytes: u64,
+        max_phys_bytes: u64,
+        fd: OwnedFd,
+        frames: &[u64],
+    ) -> Result<Self, String> {
+        let size = vsize
+            .checked_next_multiple_of(HOST_PAGE as u64)
+            .filter(|&n| {
+                n != 0
+                    && base.is_multiple_of(PAGE_SIZE)
+                    && base.checked_add(n).is_some_and(|end| end <= ctrl::CTRL_GPA)
+                    && usize::try_from(n / PAGE_SIZE).is_ok()
+            })
+            .ok_or("invalid shared RAM virtual extent")?;
+        // The free list uses u32 frame numbers. Check the requested size
+        // before any rounding, then the full pool including slack.
+        if phys_bytes == 0
+            || phys_bytes > max_phys_bytes
+            || max_phys_bytes > crate::limits::guest_memory_ceiling()
+            || max_phys_bytes > u64::from(u32::MAX) * PAGE_SIZE
+        {
+            return Err("invalid shared RAM capacity".into());
+        }
+        let nframes =
+            Self::pool_frames(max_phys_bytes).next_multiple_of(HOST_PAGE as u64 / PAGE_SIZE);
+        if nframes > u64::from(u32::MAX) {
+            return Err("shared RAM has too many frames".into());
+        }
+        let len = usize::try_from(nframes * PAGE_SIZE).map_err(|_| "shared RAM is too large")?;
+        let phys = PhysMem::stage_shared(fd, len).map_err(|e| format!("staging RAM: {e}"))?;
+        let mut fa = Self::pool_allocator(&phys, phys_bytes, max_phys_bytes);
+        fa.reserve(ctrl::CTRL_PHYS_BASE, ctrl::CTRL_SIZE);
+        let fa = fa.import_frames(frames)?;
+
+        // Leave the pool ID in the reserved null guard. Control pages
+        // (including partially written descriptor tables and per-CPU stacks)
+        // and fresh page-table frames must not inherit any donor bytes.
+        for pa in (ctrl::CTRL_PHYS_BASE..ctrl::CTRL_PHYS_BASE + ctrl::CTRL_SIZE).step_by(PS) {
+            phys.zero_frame(pa);
+        }
+        Self::bootstrap(base, size, phys, fa)
+            .ok_or_else(|| "insufficient RAM for the restored page tables".into())
+    }
+
+    /// The transferable RAM backing for duplication into a same-host
+    /// handoff. Never resize the backing or modify it through this handle.
+    #[cfg(any(unix, nixvm_linux))]
+    #[must_use]
+    pub fn shared_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.phys.shared_fd()
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    pub(crate) fn ram_id(&self) -> u128 {
+        let mut id = [0; 16];
+        self.phys.read(0, &mut id);
+        u128::from_le_bytes(id)
+    }
+
+    /// Publish a staged restore once the donor has yielded the pool and
+    /// before any guest CPU can access it. All spaces share one publication.
+    #[cfg(any(unix, nixvm_linux))]
+    pub fn publish_shared(&self) {
+        lock_fa(&self.fa, self.memcg).finish_import();
+        self.phys.publish_shared();
+    }
+
+    fn bootstrap(base: u64, size: u64, phys: PhysMem, mut fa: FrameAllocator) -> Option<Self> {
+        let npages = (size / PAGE_SIZE) as usize;
+        let phys = Arc::new(phys);
+        ctrl::reserve_and_build(&mut fa, &phys);
+        let mut space = AddrSpace::new(&mut fa, &phys)?;
+        ctrl::map_into(&mut space, &mut fa, &phys);
+        let kstack_pa = try_install_kstack(&mut space, &mut fa, &phys)?;
+        if fa.take_exhausted() {
+            return None;
+        }
+
+        Some(Self {
             base,
             size,
             phys,
@@ -598,7 +719,7 @@ impl GuestMemory {
             ia32: false,
             arm32: false,
             sigpage: 0,
-        }
+        })
     }
 
     /// Build this space's page tables for a guest of `arch` from now on (its
@@ -2071,6 +2192,40 @@ impl GuestMemory {
         }
     }
 
+    /// Install a reserved donor frame as the first mapping of a private
+    /// page, consuming its initial reference. Any further copy-on-write
+    /// mappings use [`Self::cow_protect`] and [`Self::restore_share`].
+    #[cfg(any(unix, nixvm_linux))]
+    pub fn restore_import(&mut self, va: u64, frame: u64) -> Result<(), MemError> {
+        let p = self.page_index(va).ok_or(MemError::OutOfBounds(va))?;
+        if !self.mapped[p] || self.shared_anon[p] {
+            return Err(MemError::Unmapped(va));
+        }
+        // map_file can eagerly install a file object's clean leaf. The
+        // donor's private copy must replace that leaf, but never another
+        // private page already restored at this address.
+        if !va.is_multiple_of(PAGE_SIZE) || self.snapshot_private_frame(va).is_some() {
+            return Err(MemError::Host(format!(
+                "invalid RAM import address {va:#x}"
+            )));
+        }
+        let mut fa = lock_fa(&self.fa, self.memcg);
+        if !fa.is_import(frame) {
+            return Err(MemError::Host(format!("unreserved RAM frame {frame:#x}")));
+        }
+        if let Some(old) = self
+            .space
+            .map(va, frame, self.prot[p], false, &mut fa, &self.phys)
+            .map_err(|_| MemError::NoMemory(va))?
+        {
+            fa.free(old);
+            mark_tlb_dirty!(self);
+        }
+        fa.consume_import(frame);
+        self.icache_dirty |= self.prot[p].contains(Prot::EXEC);
+        Ok(())
+    }
+
     /// Put `frame` (another page's, restored already) at private page `va`,
     /// shared copy-on-write as a fork leaves it: a restored snapshot's
     /// page whose contents another page has. The other page must be made
@@ -3066,6 +3221,9 @@ impl GuestMemory {
         Ok(out)
     }
 }
+
+#[cfg(all(test, any(nixvm_linux, target_os = "macos")))]
+mod handoff_tests;
 
 #[cfg(test)]
 mod tests {

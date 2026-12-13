@@ -600,6 +600,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
         builder = builder.display(1024, 768);
     }
     warn_if_no_kvm(guest_arch);
+    #[cfg(any(unix, nixvm_linux))]
+    let builder = builder.shared_ram(!matches!(control, Control::None));
     let sandbox = builder.build();
     if let (Some(path), Some(display)) = (display_png, sandbox.display()) {
         snapshot_display(display, path);
@@ -1817,6 +1819,8 @@ fn cmd_restore(args: &[String]) -> ExitCode {
             }
         }
     }
+    #[cfg(any(unix, nixvm_linux))]
+    let opts = opts.shared_ram(!matches!(control, Control::None));
     let mut restored = match Sandbox::restore(&mut stream, opts) {
         Ok(r) => r,
         Err(e) => {

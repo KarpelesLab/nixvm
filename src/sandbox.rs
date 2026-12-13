@@ -157,6 +157,8 @@ pub struct Config {
     /// The most guest memory the VM can be given while it runs
     /// ([`SandboxBuilder::max_mem_bytes`]); `None` is [`Config::mem_bytes`].
     pub max_mem_bytes: Option<u64>,
+    #[cfg(any(unix, nixvm_linux))]
+    shared_ram: bool,
     /// VM-wide resource ceilings.
     pub limits: crate::limits::Limits,
     /// Guest architecture (defaults to the host's native arch). Unless set
@@ -310,6 +312,8 @@ impl Default for SandboxBuilder {
                 max_cpus: None,
                 mem_bytes: DEFAULT_MEM_BYTES,
                 max_mem_bytes: None,
+                #[cfg(any(unix, nixvm_linux))]
+                shared_ram: false,
                 limits: crate::limits::Limits::for_this_host(),
                 arch,
                 arch_explicit: false,
@@ -343,6 +347,15 @@ impl Default for SandboxBuilder {
 }
 
 impl SandboxBuilder {
+    /// Request descriptor-backed guest RAM for same-host live updates.
+    /// Falls back to private RAM and streamed transfer when unavailable.
+    #[cfg(any(unix, nixvm_linux))]
+    #[must_use]
+    pub fn shared_ram(mut self, enabled: bool) -> Self {
+        self.config.shared_ram = enabled;
+        self
+    }
+
     /// Set the command (argv) to run in the sandbox.
     #[must_use]
     pub fn command<I, S>(mut self, argv: I) -> Self
@@ -1453,6 +1466,15 @@ impl Sandbox {
     /// CUDA reserves its unified address range at 1 TiB and up, past nixvm's
     /// usual 1 TiB (and the top of the 47-bit half is nixvm's control block).
     fn guest_memory(&self) -> GuestMemory {
+        #[cfg(any(unix, nixvm_linux))]
+        if self.config.shared_ram && self.config.nvidia.is_none() {
+            return GuestMemory::new_growable_shared(
+                crate::vcpu::mem::DEFAULT_GUEST_BASE,
+                crate::vcpu::mem::DEFAULT_GUEST_VSIZE,
+                self.resources.memory(),
+                self.resources.max_memory(),
+            );
+        }
         if self.config.nvidia.is_some() {
             const NVIDIA_VSIZE: u64 = 1 << 46;
             GuestMemory::new_growable(
