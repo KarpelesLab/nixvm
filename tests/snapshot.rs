@@ -340,6 +340,7 @@ fn restore_and_run(snap: &[u8], backend: Box<dyn Backend>) -> (i32, String) {
 
 fn restore_and_run_with(snap: &[u8], opts: RestoreOptions) -> (i32, String) {
     let mut r = Kernel::restore(snap, opts).expect("restore");
+    r.kernel.set_notice_sink(nixvm::kernel::notice::stderr_sink());
     let out = Out::default();
     r.kernel.set_stdout(Box::new(out.clone()));
     r.kernel.set_stderr(Box::new(out.clone()));

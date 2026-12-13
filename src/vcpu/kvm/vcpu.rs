@@ -334,9 +334,8 @@ const DR6_CLEAR: u64 = 0xFFFF_0FF0;
 /// `DR6.BS`: a single-step trap.
 const DR6_BS: u64 = 1 << 14;
 
-/// The exception whose own trampoline `hlt` a vcpu at `rip` just ran.
-fn exception_vector(rip: u64) -> Option<u64> {
-    let at = rip.wrapping_sub(1);
+/// The exception whose trampoline starts at `at`.
+fn exception_vector(at: u64) -> Option<u64> {
     EXC_VECTORS.into_iter().find(|&v| exc_tramp_va(v) == at)
 }
 
@@ -1133,6 +1132,19 @@ impl KvmVcpu {
     fn run_loop(&mut self, mem: Option<&GuestMemory>) -> Result<Exit, VcpuError> {
         loop {
             let reason = self.run_once()?;
+            // A kick can catch an IDT entry after the CPU pushed its frame
+            // but before the gate's single HLT. The stack belongs to this
+            // worker. Finish that instruction and take the frame now, before
+            // another task on this worker can overwrite it.
+            if reason == sys::KVM_EXIT_INTR && self.sregs.cs.selector & 3 == 0 {
+                let at = self.regs.rip;
+                if at == FAULT_TRAMP_VA
+                    || at == exc_tramp_va(INT80_VECTOR)
+                    || exception_vector(at).is_some()
+                {
+                    continue;
+                }
+            }
             // Debug watchpoint hit: log the write (value + faulting pc) and
             // resume — the write already completed (a data #DB is a trap).
             if reason == sys::KVM_EXIT_DEBUG {
@@ -1278,14 +1290,12 @@ impl KvmVcpu {
                 self.fast32 = true;
                 Ok(Exit::Syscall)
             }
-            // Another exception's own trampoline.
-            sys::KVM_EXIT_HLT if exception_vector(self.regs.rip).is_some() => {
-                Ok(self.exception_exit(exception_vector(self.regs.rip).unwrap_or(6)))
-            }
-            // The trampoline's `hlt` — a guest `syscall`. (With no in-kernel
-            // irqchip, `hlt` exits straight to userspace and the next KVM_RUN
-            // resumes after it, at the `sysretq`.)
-            sys::KVM_EXIT_HLT => Ok(Exit::Syscall),
+            // Another exception's own trampoline, or a guest `syscall`.
+            // For the latter the next KVM_RUN resumes at the `sysretq`.
+            sys::KVM_EXIT_HLT => match exception_vector(self.regs.rip.wrapping_sub(1)) {
+                Some(vector) => Ok(self.exception_exit(vector)),
+                None => Ok(Exit::Syscall),
+            },
             sys::KVM_EXIT_MMIO => {
                 // SAFETY: the union's `mmio` arm is the one the kernel wrote
                 // for this exit reason; all fields are plain old data.
@@ -2097,5 +2107,68 @@ impl Drop for KvmVcpu {
         // SAFETY: `self.fd` is taken once, here, and never touched after.
         let fd = unsafe { ManuallyDrop::take(&mut self.fd) };
         self.vm.recycle_vcpu(fd, self.run);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vcpu::{Prot, mem::PAGE_SIZE};
+
+    #[test]
+    fn a_kick_at_an_idt_gate_consumes_the_frame_before_yielding() {
+        let vm = match Vm::new() {
+            Ok(vm) => Arc::new(vm),
+            Err(e) => {
+                eprintln!("skipping KVM test: {e}");
+                return;
+            }
+        };
+        let base = 0x1_0000;
+        let sp = base + 0x8000;
+        let mut mem = GuestMemory::new(base, 64 * 1024);
+        mem.map(base, PAGE_SIZE, Prot::rwx()).unwrap();
+        // mov eax, [rax] (null), int $0x80, ud2.
+        mem.write_init(base, &[0x8b, 0x00, 0xcd, 0x80, 0x0f, 0x0b])
+            .unwrap();
+        let mut v = KvmVcpu::create(vm).unwrap();
+        v.quantum = None;
+        for (offset, gate, expected, pc) in [
+            (
+                0,
+                FAULT_TRAMP_VA,
+                Exit::MemFault {
+                    addr: 0,
+                    write: false,
+                },
+                base,
+            ),
+            (2, exc_tramp_va(INT80_VECTOR), Exit::Syscall, base + 4),
+            (
+                4,
+                exc_tramp_va(6),
+                Exit::IllegalInstruction { pc: base + 4 },
+                base + 4,
+            ),
+        ] {
+            v.reset(base + offset, sp);
+            v.reconcile(&mut mem).unwrap();
+            // Let the CPU build a real exception frame. Rewind the one-byte
+            // HLT, then force EINTR exactly between the push and the HLT.
+            loop {
+                let reason = v.run_once().unwrap();
+                if reason != sys::KVM_EXIT_INTR {
+                    assert_eq!(reason, sys::KVM_EXIT_HLT);
+                    break;
+                }
+            }
+            assert_eq!(v.regs.rip, gate + 1);
+            v.regs.rip = gate;
+            v.regs_dirty = true;
+            v.kick.kick();
+            assert_eq!(v.run_bare().unwrap(), expected);
+            assert_eq!((v.pc(), v.sp()), (pc, sp));
+            assert_eq!(v.sregs.cs.selector & 3, 3);
+        }
     }
 }
