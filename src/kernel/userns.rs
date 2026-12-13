@@ -326,10 +326,10 @@ impl UserNamespaces {
     fn write_setgroups(&mut self, ns: u32, text: &str) -> Result<(), Errno> {
         let entry = self.table.get_mut(&ns).ok_or(Errno::EPERM)?;
         match text.trim() {
-            "deny" => entry.setgroups_denied = true,
-            // Once a gid_map exists, or after denying, it can't be allowed again.
+            // Installing the GID map commits the namespace's policy.
+            "deny" if entry.gids.0.is_none() => entry.setgroups_denied = true,
             "allow" if !entry.setgroups_denied && entry.gids.0.is_none() => {}
-            "allow" => return Err(Errno::EPERM),
+            "allow" | "deny" => return Err(Errno::EPERM),
             _ => return Err(Errno::EINVAL),
         }
         Ok(())
@@ -739,6 +739,7 @@ impl Kernel {
         };
         let written = match file {
             "timens_offsets" => self.write_time_offsets(cx, &text, mem),
+            "setgroups" if !self.ns_capable(cx, ns.user, CAP_SYS_ADMIN) => Err(Errno::EPERM),
             "setgroups" => self.users.lock().unwrap().write_setgroups(ns.user, &text),
             _ => {
                 let kind = if file == "uid_map" {
@@ -979,6 +980,61 @@ mod tests {
         assert!(t.setgroups_refused(1));
         assert_eq!(t.write_map(1, IdKind::Gid, "0 1000 1\n", false), Ok(()));
         assert_eq!(t.write_setgroups(1, "allow"), Err(Errno::EPERM));
+    }
+
+    #[test]
+    fn setgroups_policy_requires_privilege_over_the_target_namespace() {
+        use super::super::testutil::{BASE, call, e, put_str, setup};
+        use super::super::{ProcInfo, Process};
+        let (k, mut mem, mut v, mut cx) = setup();
+        k.vfs_for(&cx)
+            .mount("/view", Box::new(crate::fs::ProcFs::default()));
+        let mut info = ProcInfo {
+            pid: 2,
+            tgid: 2,
+            ..ProcInfo::default()
+        };
+        info.ns.user = 2;
+        k.shared
+            .lock()
+            .unwrap()
+            .procs
+            .push(Some(Process { vcpu: None, info }));
+        {
+            let mut users = k.users.lock().unwrap();
+            users.create(1, 0, 1000, 1000).unwrap();
+            users.create(2, 0, 1001, 1001).unwrap();
+        }
+        put_str(&mut mem, BASE, "/view/2/setgroups");
+        let fd = call(
+            &k,
+            &mut cx,
+            &mut mem,
+            &mut v,
+            Sysno::Open,
+            [BASE, 1, 0, 0, 0, 0],
+        );
+        assert!(fd >= 0);
+        put_str(&mut mem, BASE, "deny");
+        let args = [fd as u64, BASE, 4, 0, 0, 0];
+        cx.cur.ns.user = 1;
+        assert_eq!(
+            call(&k, &mut cx, &mut mem, &mut v, Sysno::Write, args),
+            e(Errno::EPERM)
+        );
+        assert!(!k.users.lock().unwrap().setgroups_refused(2));
+        cx.cur.ns.user = 0;
+        assert_eq!(call(&k, &mut cx, &mut mem, &mut v, Sysno::Write, args), 4);
+        assert!(k.users.lock().unwrap().setgroups_refused(2));
+    }
+
+    #[test]
+    fn a_gid_map_freezes_the_setgroups_policy() {
+        let mut t = UserNamespaces::default();
+        t.create(1, 0, 1000, 1000).unwrap();
+        t.write_map(1, IdKind::Gid, "0 1000 1\n", true).unwrap();
+        assert_eq!(t.write_setgroups(1, "deny"), Err(Errno::EPERM));
+        assert!(!t.setgroups_refused(1));
     }
 
     #[test]
