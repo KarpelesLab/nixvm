@@ -2021,6 +2021,10 @@ impl Kernel {
     /// Run a restored machine: the scheduler drives its tasks until PID 1
     /// exits, as [`Kernel::run`] does a new one's. Returns PID 1's exit code.
     pub fn resume(&mut self) -> Result<i32, VcpuError> {
+        self.resume_ready(|| {})
+    }
+
+    pub(crate) fn resume_ready(&mut self, published: impl FnOnce()) -> Result<i32, VcpuError> {
         #[cfg(any(unix, nixvm_linux))]
         self.vfs.lock().unwrap().publish_tmpfs();
         if let Some(devs) = self.console_devices() {
@@ -2041,6 +2045,7 @@ impl Kernel {
         // What the host hadn't taken of the guest's output before the
         // snapshot goes out first, to the stdout and stderr given since.
         self.host_out.release();
+        published();
         let code = if smp {
             self.schedule_smp()
         } else {

@@ -127,7 +127,7 @@ impl Server {
         match child {
             None => run_result(what, result),
             Some(Successor::Replaced) => ExitCode::SUCCESS,
-            Some(Successor::First(worker)) => match worker.supervise() {
+            Some(Successor::First(worker, signals)) => match worker.supervise(&signals) {
                 Ok(status) => ExitCode::from(supervisor::exit_code(status)),
                 Err(e) => fail(e),
             },
@@ -160,6 +160,7 @@ impl Server {
         // The scheduler can return from run() before this control thread
         // wakes. Hold the slot until the child has been recorded.
         let mut slot = self.successor.lock().unwrap();
+        let mut signals = None;
         let result = (|| -> io::Result<(&'static str, u128)> {
             configure(&conn)?;
             expect(&conn, HELLO)?;
@@ -173,6 +174,7 @@ impl Server {
             handoff_io::send_fds(&conn, &ancillary)?;
             drop(ancillary);
             let transfer = Arc::new(Transfer {
+                signals: candidate.worker.is_some().then(Mutex::default),
                 elapsed: Mutex::new((Instant::now(), Duration::ZERO)),
                 endpoint,
                 conn,
@@ -196,6 +198,9 @@ impl Server {
             } else {
                 "streamed"
             };
+            if let Some(slot) = &transfer.signals {
+                signals = slot.lock().unwrap().take();
+            }
             let pause = transfer.elapsed.lock().unwrap().1.as_micros();
             Ok((ram, pause))
         })();
@@ -217,11 +222,12 @@ impl Server {
             Ok(info) => info,
         };
         let pid = candidate.pid;
-        *slot = Some(
-            candidate
-                .worker
-                .map_or(Successor::Replaced, Successor::First),
-        );
+        *slot = Some(match candidate.worker {
+            Some(worker) => {
+                Successor::First(worker, signals.expect("subscription installed before GO"))
+            }
+            None => Successor::Replaced,
+        });
         Ok(format!(
             "version {}\nhost-pid {pid}\nsupervisor-pid {}\nram-transfer {ram}\npause-us {pause}\n",
             target.version,
@@ -310,6 +316,7 @@ struct Target {
 }
 
 struct Transfer {
+    signals: Option<Mutex<Option<oscall::process::Signals>>>,
     elapsed: Mutex<(Instant, Duration)>,
     conn: UnixStream,
     endpoint: OwnedFd,
@@ -344,6 +351,9 @@ impl Handoff for Transfer {
         if let Some(reason) = readiness(&self.conn)? {
             return Err(io::Error::other(reason));
         }
+        if let Some(slot) = &self.signals {
+            *slot.lock().unwrap() = Some(Worker::listen()?);
+        }
         if let Some(install) = self.install.lock().unwrap().take() {
             install().map_err(io::Error::other)?;
         }
@@ -352,8 +362,20 @@ impl Handoff for Transfer {
             self.active.store(true, Ordering::Release);
             return Err(e);
         }
+        // Ownership changed irrevocably at GO. Measure through publication
+        // on the receiver, but never roll back if this final notice is lost.
         let mut timing = self.elapsed.lock().unwrap();
-        timing.1 = timing.0.elapsed();
+        let released = timing.0.elapsed();
+        timing.1 = if self
+            .conn
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .is_ok()
+            && expect(&self.conn, b"R").is_ok()
+        {
+            timing.0.elapsed()
+        } else {
+            released
+        };
         // This process will stay around to wait for the successor. The
         // usual CLI teardown forks an unreaped child until process exit.
         #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
@@ -506,7 +528,9 @@ fn restore(
     let options = RunOptions {
         on_exit: (!exit.is_empty()).then(|| exit.to_owned()),
         on_failure: (!failure.is_empty()).then(|| failure.to_owned()),
-        ..RunOptions::default()
+        // A restore --interp parent sets this only on its first worker.
+        // Later workers are launched by that same original process.
+        interp: std::env::var_os("NIXVM_INTERP").is_some_and(|v| v == "1"),
     };
     let vm = options.configure(vm);
     if let Some(fd) = graphics_fd {
@@ -514,15 +538,22 @@ fn restore(
     }
     let server = Server::with_parent(endpoint, options, false, parent);
     let guard = server.serve(vm.controller(), last)?;
-    let result = vm.run_after(|| {
-        let mut conn = channel.take().unwrap();
-        conn.write_all(b"ready\n")?;
-        expect(&conn, b"G")?;
-        drop(conn);
-        server.active.store(true, Ordering::Release);
-        graphics::activate();
-        Ok(())
-    });
+    let mut resumed = conn.try_clone()?;
+    let result = vm.run_with_handoff(
+        || {
+            let mut conn = channel.take().unwrap();
+            conn.write_all(b"ready\n")?;
+            expect(&conn, b"G")
+        },
+        || {
+            server.active.store(true, Ordering::Release);
+            graphics::activate();
+            if supervisor.is_some() {
+                let _ = resumed.write_all(b"R");
+            }
+            drop(resumed);
+        },
+    );
     if channel.is_some()
         && let Err(e) = result
     {

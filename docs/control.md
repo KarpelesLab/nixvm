@@ -157,7 +157,13 @@ in `status`. The update reply tells you how RAM moved.
    process permission to run. A paused guest stays paused. Standard
    streams, network policy and exit snapshot settings carry over.
 
-The pause still includes walking page mappings, transferring filesystem
+The `pause-us` field measures microseconds from the final stop of all
+vCPUs through the replacement's acknowledgement just before scheduling.
+It excludes download, startup and the wait to reach a safe stopping
+point. A paused VM stays paused. If the acknowledgement is lost, the
+value ends at the sender's authorization to run.
+
+The pause includes walking page mappings, transferring filesystem
 and device state, and rebuilding page tables. Allow memory for those
 structures in both processes. Remote peers can still time out.
 [Snapshot restrictions](snapshot.md#6-what-state-exists-and-how-each-kind-is-saved)

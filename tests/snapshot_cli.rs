@@ -355,8 +355,18 @@ fn control_socket_snapshots_resizes_and_migrates_a_running_machine() {
     bytes.extend_from_slice(b"four\n");
     input.write_all(&bytes).unwrap();
     output.wait_for("got: four");
-    let updated = ctl(&sock2, &["update", "restart"]);
-    assert_eq!(status_value(&updated, "ram-transfer"), "shared");
+    for _ in 0..2 {
+        let updated = ctl(&sock2, &["update", "restart"]);
+        assert_eq!(status_value(&updated, "ram-transfer"), "shared");
+        let worker = status_value(&updated, "host-pid");
+        let cpu_fds = std::fs::read_dir(format!("/proc/{worker}/fd")).unwrap();
+        assert!(
+            !cpu_fds
+                .flatten()
+                .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+                .any(|p| p.to_string_lossy().contains("kvm"))
+        );
+    }
     input.write_all(b"five\n").unwrap();
     drop(input);
     assert!(piped.wait().unwrap().success());
@@ -681,7 +691,7 @@ fn live_update_preserves_the_running_machine() {
 }
 
 /// Check the kernel's actual mapping, independent of the update reply.
-fn ram_inode(pid: &str) -> String {
+fn shared_inode(pid: &str, sizes: std::ops::Range<u64>) -> String {
     std::fs::read_to_string(format!("/proc/{pid}/maps"))
         .unwrap()
         .lines()
@@ -689,13 +699,13 @@ fn ram_inode(pid: &str) -> String {
             let mut cols = line.split_whitespace();
             let (start, end) = cols.next()?.split_once('-')?;
             let size = u64::from_str_radix(end, 16).ok()? - u64::from_str_radix(start, 16).ok()?;
-            if size < 128 << 20 || cols.next()? != "rw-s" || cols.next()? != "00000000" {
+            if !sizes.contains(&size) || cols.next()? != "rw-s" || cols.next()? != "00000000" {
                 return None;
             }
             let (device, inode) = (cols.next()?, cols.next()?);
             (inode != "0").then(|| format!("{device}/{inode}"))
         })
-        .expect("shared mapping of guest RAM")
+        .expect("shared mapping of the expected size")
 }
 
 #[test]
@@ -733,14 +743,23 @@ fn repeated_updates_keep_the_ram_mapping_and_guest_page_ownership() {
     let mut lines = Lines::of(&mut vm);
     lines.wait_for("ready");
     let mut pid = vm.id().to_string();
-    let ram = ram_inode(&pid);
+    // The RAM mapping includes some page table overhead. The separate
+    // sparse tmpfs pool must not be mistaken for that mapping.
+    let pools = |pid: &str| {
+        (
+            shared_inode(pid, (128 << 20)..(256 << 20)),
+            shared_inode(pid, (8 << 30)..(9 << 30)),
+        )
+    };
+    let backing = pools(&pid);
+    assert_ne!(backing.0, backing.1);
     for size in ["128M", "64M"] {
         ctl(&sock, &["set-memory", size]);
         let reply = ctl(&sock, &["update", "restart"]);
         assert_eq!(status_value(&reply, "ram-transfer"), "shared");
         let next = status_value(&reply, "host-pid");
         assert_ne!(next, pid);
-        assert_eq!(ram_inode(&next), ram);
+        assert_eq!(pools(&next), backing);
         pid = next;
     }
     input.write_all(b"go\n").unwrap();
@@ -751,6 +770,12 @@ fn repeated_updates_keep_the_ram_mapping_and_guest_page_ownership() {
 
 #[test]
 fn supervisor_forwards_termination_to_the_current_worker() {
+    for handoffs in [1, 3] {
+        terminate_worker(handoffs);
+    }
+}
+
+fn terminate_worker(handoffs: usize) {
     let Some(dir) = guest_dir() else { return };
     let sock = scratch("terminate.sock");
     let mut vm = Command::new(NIXVM)
@@ -765,10 +790,12 @@ fn supervisor_forwards_termination_to_the_current_worker() {
         .unwrap();
     let mut lines = Lines::of(&mut vm);
     lines.wait_for("ready");
-    for _ in 0..3 {
+    for _ in 1..handoffs {
         ctl(&sock, &["update", "restart"]);
     }
-    let worker = status_value(&ctl(&sock, &["status"]), "host-pid");
+    // Signal the original PID as soon as the command returns. It may
+    // still be releasing the source VM after the first handoff.
+    let worker = status_value(&ctl(&sock, &["update", "restart"]), "host-pid");
     oscall::process::unix::send_signal(vm.id(), 15).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while vm.try_wait().unwrap().is_none() && Instant::now() < deadline {

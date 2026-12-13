@@ -31,7 +31,7 @@ pub(super) struct Worker {
 
 #[derive(Debug)]
 pub(super) enum Successor {
-    First(Worker),
+    First(Worker, Signals),
     Replaced,
 }
 
@@ -177,10 +177,19 @@ impl Worker {
         }
     }
 
-    pub fn supervise(mut self) -> io::Result<ExitStatus> {
-        let signals = Signals::new(&[Signal::INTERRUPT, Signal::TERMINATE, Signal::HANGUP])?;
+    /// Subscribe before sending GO. The supervisor can still be tearing
+    /// down a large VM when the controlling process sends its first signal.
+    pub fn listen() -> io::Result<Signals> {
+        Ok(Signals::new(&[
+            Signal::INTERRUPT,
+            Signal::TERMINATE,
+            Signal::HANGUP,
+        ])?)
+    }
+
+    pub fn supervise(mut self, signals: &Signals) -> io::Result<ExitStatus> {
         loop {
-            let next = self.requests(&signals)?;
+            let next = self.requests(signals)?;
             let status = self.child.wait()?;
             match next {
                 Some(w) => self = w,

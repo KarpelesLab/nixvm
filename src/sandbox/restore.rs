@@ -166,19 +166,31 @@ impl RestoredSandbox {
     /// Returning an error from the barrier leaves all guest CPUs stopped.
     #[doc(hidden)]
     pub fn run_after(self, ready: impl FnOnce() -> std::io::Result<()>) -> Result<i32, Error> {
-        Ok(self.carry_on(true, ready)?.exit_code)
+        self.run_with_handoff(ready, || {})
+    }
+
+    /// Notify the sender after the receiver publishes its staged writes
+    /// and immediately before the scheduler starts.
+    #[doc(hidden)]
+    pub fn run_with_handoff(
+        self,
+        ready: impl FnOnce() -> std::io::Result<()>,
+        published: impl FnOnce(),
+    ) -> Result<i32, Error> {
+        Ok(self.carry_on(true, ready, published)?.exit_code)
     }
 
     /// Carry on for an embedder: nothing of the host process used that
     /// wasn't given (as [`Sandbox::execute`](super::Sandbox::execute)).
     pub fn execute(self) -> Result<RunOutcome, Error> {
-        self.carry_on(false, || Ok(()))
+        self.carry_on(false, || Ok(()), || {})
     }
 
     fn carry_on(
         self,
         terminal: bool,
         ready: impl FnOnce() -> std::io::Result<()>,
+        published: impl FnOnce(),
     ) -> Result<RunOutcome, Error> {
         let Self {
             restored,
@@ -212,7 +224,7 @@ impl RestoredSandbox {
         *slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(kernel.snapshot_handle());
-        let code = kernel.resume();
+        let code = kernel.resume_ready(published);
         *slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
