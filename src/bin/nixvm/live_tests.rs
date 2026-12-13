@@ -32,11 +32,9 @@ fn tcp_across_rollback_and_replacement() {
     let mut args = std::env::args();
     if args.any(|a| a == "__receive-update") {
         nixvm::env::Env::from_process().install();
-        assert_eq!(
-            receive_inner(&args.collect::<Vec<_>>()).unwrap(),
-            ExitCode::SUCCESS
-        );
-        return;
+        // Behave like the CLI even on a deliberately rejected transfer.
+        let code = receive(&args.collect::<Vec<_>>());
+        std::process::exit(i32::from(code != ExitCode::SUCCESS));
     }
     let dir = std::env::temp_dir().join(format!("nixvm-takeover-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -101,17 +99,26 @@ fn tcp_across_rollback_and_replacement() {
             assert_eq!(buf, [input + 1]);
         };
         round(b'a');
-        let reject = target(Some(Box::new(|| Err("test install refusal".into()))));
-        let error = server.replace(&ctl, 1, reject).unwrap_err();
-        assert!(error.contains("test install refusal"), "{error}");
+        // Refusal while still streaming the image must give the controller
+        // the receiver's diagnosis. The guest still owns the connection.
+        let moved = dir.with_extension("moved");
+        std::fs::rename(&dir, &moved).unwrap();
+        let error = server.replace(&ctl, 1, target(None)).unwrap_err();
+        std::fs::rename(moved, &dir).unwrap();
+        assert!(error.contains("host directory"), "{error}");
         assert!(ctl.is_running() && server.active());
         round(b'b');
-        server.replace(&ctl, 2, target(None)).unwrap();
+        let reject = target(Some(Box::new(|| Err("test install refusal".into()))));
+        let error = server.replace(&ctl, 2, reject).unwrap_err();
+        assert!(error.contains("test install refusal"), "{error}");
+        assert!(ctl.is_running() && server.active());
+        round(b'c');
+        server.replace(&ctl, 3, target(None)).unwrap();
         assert!(matches!(
             worker.join().unwrap(),
             Err(nixvm::Error::Vcpu(nixvm::vcpu::VcpuError::Stopped))
         ));
-        round(b'c');
+        round(b'd');
         let mut started = server.successor.lock().unwrap().take().unwrap();
         assert!(started.wait().unwrap().success());
     });

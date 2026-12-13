@@ -16,6 +16,7 @@ use nixvm::sandbox::control::{ControlConnection, ControlSocket, Controller, Live
 
 const HELLO: &[u8] = b"nixvm live update 1\n";
 const TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_DIAGNOSTIC: usize = 2048;
 
 pub(super) fn command(args: &[String]) -> ExitCode {
     let mut control = Control::default();
@@ -152,7 +153,17 @@ impl Server {
                 install: Mutex::new(target.install),
                 active: self.active.clone(),
             });
-            ctl.handoff(sink, transfer).map_err(io::Error::other)
+            ctl.handoff(sink, transfer.clone()).map_err(|e| {
+                // A receiver rejecting the image early can break the
+                // snapshot writer before we reach the readiness barrier.
+                // Check for a queued diagnostic without delaying rollback.
+                if transfer.conn.set_nonblocking(true).is_ok()
+                    && let Ok(Some(reason)) = readiness(&transfer.conn)
+                {
+                    return io::Error::other(reason);
+                }
+                io::Error::other(e)
+            })
         })();
         if let Err(e) = result {
             let _ = child.kill();
@@ -258,7 +269,9 @@ impl Handoff for Transfer {
     }
 
     fn commit(&self) -> io::Result<()> {
-        expect(&self.conn, b"ready\n")?;
+        if let Some(reason) = readiness(&self.conn)? {
+            return Err(io::Error::other(reason));
+        }
         if let Some(install) = self.install.lock().unwrap().take() {
             install().map_err(io::Error::other)?;
         }
@@ -267,6 +280,10 @@ impl Handoff for Transfer {
             self.active.store(true, Ordering::Release);
             return Err(e);
         }
+        // This process will stay around to wait for the successor. The
+        // usual CLI teardown forks an unreaped child until process exit.
+        #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+        nixvm::vcpu::kvm::set_detached_teardown(false);
         Ok(())
     }
 }
@@ -283,6 +300,40 @@ fn expect(mut conn: &UnixStream, token: &[u8]) -> io::Result<()> {
         return Err(io::Error::other("incompatible or rejected handoff"));
     }
     Ok(())
+}
+
+// The receiver can refuse a restore while the source is still writing.
+// Send a bounded diagnostic in one message on the reverse channel.
+fn reject(mut conn: &UnixStream, err: &dyn std::fmt::Display) {
+    let text = err.to_string();
+    let len = text.len().min(MAX_DIAGNOSTIC);
+    let mut msg = Vec::with_capacity(8 + len);
+    msg.extend_from_slice(b"error\n");
+    msg.extend_from_slice(&(len as u16).to_le_bytes());
+    msg.extend_from_slice(&text.as_bytes()[..len]);
+    let _ = conn.write_all(&msg);
+}
+
+fn readiness(mut conn: &UnixStream) -> io::Result<Option<String>> {
+    let mut tag = [0; 6];
+    conn.read_exact(&mut tag)?;
+    match &tag {
+        b"ready\n" => Ok(None),
+        b"error\n" => {
+            let mut len = [0; 2];
+            conn.read_exact(&mut len)?;
+            let mut msg = [0; MAX_DIAGNOSTIC];
+            let bytes = msg
+                .get_mut(..usize::from(u16::from_le_bytes(len)))
+                .ok_or(io::ErrorKind::InvalidData)?;
+            conn.read_exact(bytes)?;
+            Ok(Some(format!(
+                "replacement: {}",
+                String::from_utf8_lossy(bytes)
+            )))
+        }
+        _ => Err(io::Error::other("incompatible or rejected handoff")),
+    }
 }
 
 pub(super) fn run(
@@ -327,7 +378,22 @@ fn receive_inner(args: &[String]) -> io::Result<ExitCode> {
     let mut conn = management::inherited(fd)?;
     configure(&conn)?;
     conn.write_all(HELLO)?;
-    let mut sockets = handoff_io::recv_fds(&conn)?;
+    let mut channel = Some(conn);
+    let result = restore(&mut channel, last, exit, failure);
+    if let (Some(conn), Err(e)) = (channel, &result) {
+        reject(&conn, e);
+    }
+    result
+}
+
+fn restore(
+    channel: &mut Option<UnixStream>,
+    last: u64,
+    exit: &str,
+    failure: &str,
+) -> io::Result<ExitCode> {
+    let conn = channel.as_ref().unwrap();
+    let mut sockets = handoff_io::recv_fds(conn)?;
     let control = sockets
         .pop()
         .ok_or_else(|| io::Error::other("missing control socket"))?;
@@ -337,23 +403,29 @@ fn receive_inner(args: &[String]) -> io::Result<ExitCode> {
         (Endpoint::Connected(UnixStream::from(control)), Some(last))
     };
     let opts = RestoreOptions::default().handoff(sockets);
-    let vm = Sandbox::restore(BufReader::with_capacity(128 << 10, &conn), opts)
+    let vm = Sandbox::restore(BufReader::with_capacity(128 << 10, conn), opts)
         .map_err(io::Error::other)?;
     let options = RunOptions {
-        on_exit: (!exit.is_empty()).then(|| exit.clone()),
-        on_failure: (!failure.is_empty()).then(|| failure.clone()),
+        on_exit: (!exit.is_empty()).then(|| exit.to_owned()),
+        on_failure: (!failure.is_empty()).then(|| failure.to_owned()),
         ..RunOptions::default()
     };
     let vm = options.configure(vm);
     let server = Server::new(endpoint, options, false);
     let guard = server.serve(vm.controller(), last)?;
     let result = vm.run_after(|| {
+        let mut conn = channel.take().unwrap();
         conn.write_all(b"ready\n")?;
         expect(&conn, b"G")?;
         drop(conn);
         server.active.store(true, Ordering::Release);
         Ok(())
     });
+    if channel.is_some()
+        && let Err(e) = result
+    {
+        return Err(io::Error::other(e));
+    }
     Ok(server.finish(guard, "nixvm update", result))
 }
 

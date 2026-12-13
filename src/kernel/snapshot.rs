@@ -3103,7 +3103,10 @@ mod tests {
         let dir = std::env::current_dir().unwrap();
         let metadata = dir.metadata().unwrap();
         assert_eq!(host_id(&dir), vec![metadata.dev(), metadata.ino()]);
-        assert!(host_id(&std::env::current_exe().unwrap()).is_empty());
+        assert_eq!(
+            host_id(&std::env::current_exe().unwrap()),
+            Vec::<u64>::new()
+        );
     }
 
     #[test]

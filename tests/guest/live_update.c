@@ -12,7 +12,7 @@ int main(void) {
         return 1;
     if (write(fd, "!", 1) != 1)
         return 2;
-    for (char c = 'a'; c <= 'c'; ++c) {
+    for (char c = 'a'; c <= 'd'; ++c) {
         char input;
         if (read(fd, &input, 1) != 1 || input != c)
             return 3;
