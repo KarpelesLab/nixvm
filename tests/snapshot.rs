@@ -59,6 +59,7 @@ fn built() -> Option<&'static Path> {
             "snap_clock",
             "snap_core",
             "snap_seccomp",
+            "snap_devices",
             "snap_ptrace",
             "snap_ptrace_step",
             "snap_ptrace_armed",
@@ -1999,6 +2000,66 @@ fn url_files_restore_by_reference() {
             );
             assert_eq!((code, got.as_str()), (0, want.as_str()));
             *etag.lock().unwrap() = "\"v1\"".into();
+        }
+    }
+}
+
+#[test]
+fn cgroup_device_restrictions_and_program_descriptors_restore() {
+    use nixvm::snapshot::{Compression, container, image, kind, rec};
+
+    let Some(elf) = program("snap_devices") else {
+        return;
+    };
+    for root_only in [true, false] {
+        let boot = boot_full(
+            &elf,
+            backend("interp").unwrap(),
+            Resources::new(1, 256 << 20),
+            if root_only { &["root"] } else { &[] },
+            vec![],
+        );
+        let (snap, before) = snapshot_boot_at_ready(boot);
+        assert_eq!(before, "ready\n");
+        let (code, text) = restore_and_run(&snap, backend("interp").unwrap());
+        assert_eq!((code, text.as_str()), (0, "device policy preserved\n"));
+        if !root_only {
+            continue;
+        }
+
+        // Reframe intentionally inconsistent state with valid checksums.
+        // Compatibility and completeness checks must hold even with force.
+        for edit in ["omit namespace", "drop filter", "downgrade"] {
+            let mut reader = container::Reader::new(&snap[..]).unwrap();
+            let mut writer = container::Writer::new(Vec::new(), Compression::None).unwrap();
+            let damaged = loop {
+                let mut chunk = reader.next_chunk().unwrap().unwrap();
+                if chunk.kind == kind::END {
+                    break writer.finish(&chunk.data).unwrap();
+                }
+                if chunk.kind == kind::NAMESPACES {
+                    assert!(chunk.critical);
+                    let mut ns: image::NsImage = rec::from_slice(&chunk.data).unwrap();
+                    assert_eq!(ns.compat, 2);
+                    match edit {
+                        "omit namespace" => continue,
+                        "drop filter" => ns.cgroups.as_mut().unwrap().nodes[0].devices = None,
+                        _ => ns.compat = 1,
+                    }
+                    chunk.data = rec::to_vec(&ns);
+                }
+                writer
+                    .chunk(chunk.kind, chunk.critical, &chunk.data)
+                    .unwrap();
+            };
+            let opts = RestoreOptions::default()
+                .backend(backend("interp").unwrap())
+                .force(true);
+            let err = Kernel::restore(&damaged[..], opts).expect_err("accepted a broken policy");
+            assert!(
+                matches!(err, SnapshotError::Corrupt(ref s) if s.contains("cgroup device")),
+                "{edit}: {err}"
+            );
         }
     }
 }

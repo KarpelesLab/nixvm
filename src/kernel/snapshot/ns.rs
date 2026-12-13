@@ -95,6 +95,16 @@ pub(super) fn mount_records(m: &[img::NsMountImage]) -> Vec<MountRecord> {
         .collect()
 }
 
+/// The machine record and the namespace record must agree on exactly
+/// which cgroups carry device restrictions.
+pub(super) fn device_cgroups(ns: Option<&img::NsImage>) -> impl Iterator<Item = u32> {
+    ns.and_then(|ns| ns.cgroups.as_ref())
+        .into_iter()
+        .flat_map(|tree| &tree.nodes)
+        .filter(|n| n.devices.is_some())
+        .map(|n| n.id)
+}
+
 impl Kernel {
     /// The namespaces and cgroups of the machine (stopped, `sh` locked),
     /// `None` if it has nothing beyond the initial namespaces, one plain
@@ -123,7 +133,9 @@ impl Kernel {
         }
         let (user_ns, owners) = users.snapshot_image();
         Some(img::NsImage {
-            compat: img::NS_COMPAT,
+            // An older restore must refuse to run a restricted task if
+            // it would skip the policy field on its cgroup or an ancestor.
+            compat: if cgroups.has_device_filters() { 2 } else { 1 },
             next_ns_id: sh.next_ns_id,
             tasks: live
                 .iter()

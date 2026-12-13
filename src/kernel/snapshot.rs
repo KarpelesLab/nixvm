@@ -62,6 +62,10 @@ impl FdCapture {
             Fd::Stdin => "stdin".clone_into(&mut f.kind),
             Fd::Stdout => "stdout".clone_into(&mut f.kind),
             Fd::Stderr => "stderr".clone_into(&mut f.kind),
+            Fd::DeviceFilter(policy) => {
+                "cgroup-device".clone_into(&mut f.kind);
+                f.device_filter = Some(policy.clone());
+            }
             Fd::File {
                 path,
                 offset,
@@ -128,6 +132,12 @@ struct FdLoad<'a> {
 impl FdLoad<'_> {
     /// The descriptor an image names.
     fn fd(&self, f: &img::FdImage) -> Result<Fd, SnapshotError> {
+        if (f.kind == "cgroup-device") != f.device_filter.is_some() {
+            return Err(corrupt("inconsistent cgroup device descriptor"));
+        }
+        if let Some(policy) = &f.device_filter {
+            return Ok(Fd::DeviceFilter(policy.clone()));
+        }
         let pipe = || -> Result<usize, SnapshotError> {
             let i = f.index as usize;
             if i < self.pipes {
@@ -1045,10 +1055,6 @@ impl Kernel {
     /// What the machine holds that snapshots don't cover yet, if anything:
     /// checked before anything is written.
     fn snapshot_blocker(&self) -> Option<String> {
-        // Restoring a snapshot must never discard device restrictions.
-        if self.cgroups.lock().unwrap().has_device_filters() {
-            return Some("a cgroup device filter".into());
-        }
         if self.interactive {
             return Some("an interactive terminal".into());
         }
@@ -1099,6 +1105,7 @@ impl Kernel {
             Fd::Stdin
             | Fd::Stdout
             | Fd::Stderr
+            | Fd::DeviceFilter(_)
             | Fd::File { .. }
             | Fd::Dir { .. }
             | Fd::PipeRead(..)
@@ -1586,6 +1593,7 @@ impl Kernel {
                 img::MACHINE_COMPAT
             },
             sessions,
+            device_cgroups: ns::device_cgroups(ns_img.as_ref()).collect(),
             tasks,
             spaces: spaces_out,
             fd_tables,
@@ -1979,11 +1987,17 @@ impl Kernel {
                 decode_compat(&c.data, "namespaces", img::NS_COMPAT, |n: &img::NsImage| {
                     n.compat
                 })?;
+            if !machine.device_cgroups.is_empty() && (!c.critical || n.compat < 2) {
+                return Err(corrupt("unguarded cgroup device policies"));
+            }
             c = next()?;
             Some(n)
         } else {
             None
         };
+        if !ns::device_cgroups(ns_img.as_ref()).eq(machine.device_cgroups.iter().copied()) {
+            return Err(corrupt("missing or inconsistent cgroup device policies"));
+        }
         while c.kind == kind::FS_TREE || c.kind == kind::FILE_DATA {
             if c.kind == kind::FS_TREE {
                 let t: img::FsTree =
@@ -2884,6 +2898,7 @@ fn describe_fd(fd: &Fd) -> String {
         Fd::Stdin => "stdin".into(),
         Fd::Stdout => "stdout".into(),
         Fd::Stderr => "stderr".into(),
+        Fd::DeviceFilter(_) => "anon_inode:bpf-prog".into(),
         Fd::File { path, offset, .. } => format!("{path} (at {})", offset.get()),
         Fd::Dir { path, .. } => format!("{path} (directory)"),
         Fd::PipeRead(i, _) => format!("pipe:[{i}] (read end)"),

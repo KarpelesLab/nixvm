@@ -4,9 +4,10 @@
 
 use super::CgroupTree;
 use crate::fs::blockdev;
+use crate::snapshot::rec::{Dec, DecodeError, Enc, Field};
 use std::sync::Arc;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct Rule {
     kind: Option<u32>,
     access: u32,
@@ -15,7 +16,7 @@ struct Rule {
     allow: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceFilter(Arc<[Rule]>);
 
 const EXIT: u64 = 0x95;
@@ -30,6 +31,32 @@ const HEADER: [u64; 6] = [
 
 impl DeviceFilter {
     pub(crate) const MAX_INSNS: usize = 512;
+    // A test and verdict pair per conditional, then one default verdict.
+    const MAX_RULES: usize = (Self::MAX_INSNS - HEADER.len() - 2) / 3 + 1;
+
+    /// Check both the loader's comparisons and a snapshot's typed rules.
+    /// Nothing can follow the unconditional default. Charge the shortest
+    /// program that could have produced these rules against the same limit.
+    fn checked(rules: Vec<Rule>) -> Option<Self> {
+        if rules.is_empty() || rules.len() > Self::MAX_RULES {
+            return None;
+        }
+        let mut cost = HEADER.len();
+        for (i, rule) in rules.iter().enumerate() {
+            if !matches!(rule.kind, None | Some(1 | 2)) || !(1..=7).contains(&rule.access) {
+                return None;
+            }
+            let tests = usize::from(rule.kind.is_some())
+                + usize::from(rule.major.is_some())
+                + usize::from(rule.minor.is_some())
+                + 3 * usize::from(rule.access != 7);
+            if (tests == 0) != (i + 1 == rules.len()) {
+                return None;
+            }
+            cost += tests + 2;
+        }
+        (cost <= Self::MAX_INSNS).then(|| Self(rules.into()))
+    }
 
     /// Only accept complete rules ending in a constant verdict. Every
     /// mismatch must skip exactly to the start of the following rule.
@@ -100,7 +127,7 @@ impl DeviceFilter {
             rules.push(rule);
             rest = next;
         }
-        (!rules.is_empty()).then(|| Self(rules.into()))
+        Self::checked(rules)
     }
 
     fn allows(&self, kind: u32, dev: u64, access: u32) -> bool {
@@ -113,6 +140,45 @@ impl DeviceFilter {
                     && r.minor.is_none_or(|m| m == blockdev::minor(dev))
             })
             .is_some_and(|r| r.allow)
+    }
+}
+
+/// Snapshots store only validated comparisons, never guest instructions.
+/// Each field is mandatory, with explicit nulls for wildcards. In particular
+/// a missing kind, major or minor cannot silently broaden an allow rule.
+impl Field for DeviceFilter {
+    fn put(&self, e: &mut Enc) {
+        let _ = e.array(self.0.len() as u64);
+        for rule in self.0.iter() {
+            let _ = e.array(5);
+            rule.kind.put(e);
+            rule.access.put(e);
+            rule.major.put(e);
+            rule.minor.put(e);
+            rule.allow.put(e);
+        }
+    }
+
+    fn get(d: &mut Dec<'_>) -> Result<Self, DecodeError> {
+        let invalid = || DecodeError::message("invalid cgroup device policy");
+        let n = d.array()?.ok_or_else(invalid)?;
+        if !(1..=Self::MAX_RULES as u64).contains(&n) {
+            return Err(invalid());
+        }
+        let mut rules = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            if d.array()? != Some(5) {
+                return Err(invalid());
+            }
+            rules.push(Rule {
+                kind: Field::get(d)?,
+                access: Field::get(d)?,
+                major: Field::get(d)?,
+                minor: Field::get(d)?,
+                allow: Field::get(d)?,
+            });
+        }
+        Self::checked(rules).ok_or_else(invalid)
     }
 }
 
@@ -177,6 +243,10 @@ mod tests {
             EXIT,
         ]);
         let f = decode(&code).unwrap();
+        let saved = crate::snapshot::rec::to_vec(&f);
+        let restored: DeviceFilter = crate::snapshot::rec::from_slice(&saved).unwrap();
+        assert_eq!(restored, f);
+        let f = restored;
         let null = blockdev::makedev(1, 3);
         assert!(f.allows(2, null, 2));
         assert!(!f.allows(2, null, 4));
@@ -202,5 +272,104 @@ mod tests {
         }
         assert!(DeviceFilter::decode(&[0; 9]).is_none());
         assert!(decode(&[0xb7, EXIT]).is_some());
+    }
+
+    #[test]
+    fn snapshot_device_rules_are_bounded_and_require_a_final_default() {
+        use crate::snapshot::rec::{from_slice, to_vec};
+        let default = || Rule {
+            kind: None,
+            access: 7,
+            major: None,
+            minor: None,
+            allow: false,
+        };
+        let conditional = || Rule {
+            kind: Some(2),
+            allow: true,
+            ..default()
+        };
+        let reject = |rules: Vec<Rule>| {
+            let bytes = to_vec(&DeviceFilter(rules.into()));
+            assert!(from_slice::<DeviceFilter>(&bytes).is_err());
+        };
+        reject(vec![]);
+        reject(vec![conditional()]);
+        reject(vec![default(), default()]);
+        reject(vec![
+            Rule {
+                kind: Some(4),
+                ..conditional()
+            },
+            default(),
+        ]);
+        for access in [0, 8, u32::MAX] {
+            reject(vec![
+                Rule {
+                    access,
+                    ..conditional()
+                },
+                default(),
+            ]);
+        }
+        reject(
+            (0..DeviceFilter::MAX_RULES)
+                .map(|_| conditional())
+                .chain([default()])
+                .collect(),
+        );
+        // Fewer rules can still exceed the instruction budget.
+        reject(
+            (0..100)
+                .map(|_| Rule {
+                    access: 2,
+                    ..conditional()
+                })
+                .chain([default()])
+                .collect(),
+        );
+        // Missing wildcard field, invalid verdict, or an unbounded array.
+        for data in [
+            &[0x81, 0x84, 0xf6, 7, 0xf6, 0xf5][..],
+            &[0x81, 0x85, 0xf6, 7, 0xf6, 0xf6, 1],
+            &[0x9f, 0xff],
+        ] {
+            assert!(from_slice::<DeviceFilter>(data).is_err());
+        }
+    }
+
+    #[test]
+    fn snapshot_preserves_ancestor_denials_and_rejects_broken_chains() {
+        let mut t = CgroupTree::default();
+        let parent = t.mkdir(super::super::ROOT, "box", 0, 0).unwrap();
+        let child = t.mkdir(parent, "leaf", 0, 0).unwrap();
+        t.migrate(&[(8, true)], child);
+        t.attach_device_filter(parent, decode(&[0xb4, EXIT]).unwrap())
+            .unwrap();
+        t.attach_device_filter(child, decode(&[0x1_0000_00b4, EXIT]).unwrap())
+            .unwrap();
+        let saved = t.snapshot_image();
+        let mut restored = CgroupTree::default();
+        restored.load_image(&saved).unwrap();
+        assert!(!restored.device_allowed(8, 2, blockdev::makedev(1, 3), 2));
+        assert!(restored.device_allowed(9, 2, blockdev::makedev(1, 3), 2));
+
+        let mut broken = saved.clone();
+        broken.nodes[1].parent = Some(child);
+        assert!(restored.load_image(&broken).is_err());
+        broken = saved.clone();
+        broken.nodes[2].parent = None;
+        assert!(restored.load_image(&broken).is_err());
+        broken = saved.clone();
+        broken.nodes.push(saved.nodes[1].clone());
+        broken.nodes.last_mut().unwrap().devices = None;
+        assert!(restored.load_image(&broken).is_err());
+        broken = saved.clone();
+        broken.members.clear();
+        assert!(restored.load_image(&broken).is_err());
+        broken = saved;
+        broken.members.push((8, (super::super::ROOT, true)));
+        assert!(restored.load_image(&broken).is_err());
+        assert!(!restored.device_allowed(8, 2, blockdev::makedev(1, 3), 2));
     }
 }

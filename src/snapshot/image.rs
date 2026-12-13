@@ -223,6 +223,9 @@ record! {
         62 => exec_env: Vec<String>,
         /// Host ends of pipe and terminal sessions, available for reattachment.
         63 => sessions: Vec<SessionImage>,
+        /// Cgroups with attached device policies, in ID order. Cross-check
+        /// against the namespace record so omission of that chunk is fatal.
+        64 => device_cgroups: Vec<u32>,
     }
 }
 
@@ -515,6 +518,8 @@ record! {
         21 => fifo_open: Option<u64>,
         /// `mqueue`: the descriptor's `O_ACCMODE | O_NONBLOCK`.
         22 => flags: u64,
+        /// `cgroup-device`: the immutable policy this descriptor holds.
+        30 => device_filter: Option<crate::fs::cgroupfs::DeviceFilter>,
     }
 }
 
@@ -1722,8 +1727,9 @@ record! {
     }
 }
 
-/// The [`NsImage`]'s `compat`.
-pub const NS_COMPAT: u32 = 1;
+/// The highest [`NsImage`] compatibility level understood. Level 2
+/// requires restoring the cgroup hierarchy's device restrictions.
+pub const NS_COMPAT: u32 = 2;
 
 record! {
     /// Namespaces and cgroups (area namespaces), chunk
@@ -1862,6 +1868,8 @@ record! {
         24 => dead_cpu_ns: u64,
         25 => owner: (u32, u32),
         26 => mtime: i64,
+        /// First matching comparison wins, including the final default.
+        27 => devices: Option<crate::fs::cgroupfs::DeviceFilter>,
     }
 }
 

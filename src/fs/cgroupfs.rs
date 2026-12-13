@@ -626,7 +626,7 @@ impl CgroupTree {
     /// snapshot covers yet).
     #[must_use]
     pub fn is_pristine(&self) -> bool {
-        self.nodes.len() <= 1 && self.ns_roots.is_empty()
+        self.nodes.len() <= 1 && self.ns_roots.is_empty() && !self.has_device_filters()
     }
 
     /// The hierarchy as a snapshot records it (docs/snapshot.md, area
@@ -676,6 +676,7 @@ impl CgroupTree {
                         dead_cpu_ns: n.dead_cpu_ns,
                         owner: (n.uid, n.gid),
                         mtime: n.mtime,
+                        devices: n.devices.clone(),
                     }
                 })
                 .collect(),
@@ -699,6 +700,15 @@ impl CgroupTree {
     pub fn load_image(&mut self, im: &crate::snapshot::image::CgroupImage) -> Result<(), String> {
         let mut nodes = BTreeMap::new();
         for c in &im.nodes {
+            // IDs are allocated after the parent and never reused. These
+            // checks keep a malformed hierarchy from changing or looping
+            // the chain used to enforce inherited device policies.
+            if c.id >= im.next_id
+                || (c.id == ROOT) != c.parent.is_none()
+                || c.parent.is_some_and(|p| p >= c.id)
+            {
+                return Err("invalid cgroup identity or parent".into());
+            }
             let mut n = Node::new(&c.name, c.parent, c.owner.0, c.owner.1);
             n.subtree = u8::try_from(c.subtree).map_err(|_| "a cgroup's controllers")?;
             n.threaded = c.threaded;
@@ -745,7 +755,10 @@ impl CgroupTree {
             n.live = c.live;
             n.dead_cpu_ns = c.dead_cpu_ns;
             n.mtime = c.mtime;
-            nodes.insert(c.id, n);
+            n.devices.clone_from(&c.devices);
+            if nodes.insert(c.id, n).is_some() {
+                return Err("duplicate cgroup ID".into());
+            }
         }
         if !nodes.contains_key(&ROOT) {
             return Err("a cgroup hierarchy without its root".into());
@@ -755,12 +768,15 @@ impl CgroupTree {
             .map(|(&id, n)| (id, n.parent, n.name.clone()))
             .collect();
         for (id, parent, name) in ids {
-            if let Some(p) = parent {
-                nodes
+            if let Some(p) = parent
+                && nodes
                     .get_mut(&p)
                     .ok_or("a cgroup of no parent")?
                     .children
-                    .insert(name, id);
+                    .insert(name, id)
+                    .is_some()
+            {
+                return Err("duplicate cgroup name".into());
             }
         }
         let mut members = BTreeMap::new();
@@ -768,10 +784,34 @@ impl CgroupTree {
             if !nodes.contains_key(&node) {
                 return Err("a task in no cgroup".into());
             }
-            members.insert(tid, Member { node, live });
+            if members.insert(tid, Member { node, live }).is_some() {
+                return Err("a task in multiple cgroups".into());
+            }
+        }
+        if nodes.values().any(|n| n.devices.is_some()) {
+            // Missing membership otherwise puts a task in the root, where
+            // it would escape a subtree's device restrictions. Count leaves
+            // before parents. Only root members are implicit in a snapshot.
+            let mut counts = BTreeMap::<u32, (u64, u64)>::new();
+            for member in members.values() {
+                let count = counts.entry(member.node).or_default();
+                count.0 += 1;
+                count.1 += u64::from(member.live);
+            }
+            for (&id, n) in nodes.iter().rev() {
+                if let Some(parent) = n.parent {
+                    let actual = counts.remove(&id).unwrap_or_default();
+                    if actual != (n.tasks, n.live) {
+                        return Err("inconsistent cgroup device policy membership".into());
+                    }
+                    let count = counts.entry(parent).or_default();
+                    count.0 += actual.0;
+                    count.1 += actual.1;
+                }
+            }
         }
         self.nodes = nodes;
-        self.next_id = im.next_id.max(1);
+        self.next_id = im.next_id;
         self.members = members;
         self.ns_roots = im.ns_roots.iter().copied().collect();
         self.io_limited = self.nodes.values().any(|n| !n.io_max.is_empty());
@@ -1494,7 +1534,7 @@ impl CgroupTree {
             }
         }
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = id.checked_add(1).ok_or(EAGAIN)?;
         self.nodes
             .insert(id, Node::new(name, Some(parent), uid, gid));
         let p = self.nodes.get_mut(&parent).expect("checked");

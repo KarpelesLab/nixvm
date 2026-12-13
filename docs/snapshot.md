@@ -613,7 +613,7 @@ area in § 9.
 | PID namespaces: each task's number in each, the numbers gone tasks had, the next number, init, a dead one | `PidNsImage` | done |
 | user namespaces: `uid_map`/`gid_map`, `setgroups`, creator; which user namespace owns each other namespace | `UserNsImage`, `NsImage::owners` | done |
 | UTS namespaces (hostname, domain name) | `MachineImage::uts` (the initial one), `NsImage::uts` | done |
-| Active cgroup v2 device policies, including those installed by [Docker](docker.md) | A snapshot would lose the guest's device restrictions. | refused |
+| Active cgroup v2 device policies, including those installed by [Docker](docker.md), and open policy descriptors | `CgNodeImage::devices`, `FdImage::device_filter`. The snapshot stores bounded rule lists and a final default verdict. Restore validates each comparison and preserves ancestor restrictions. | done. Attached policies require namespace compatibility level 2. Older readers refuse them. |
 | time namespaces' offsets (and whether entered); the vDSO's clocks then off, as `timens_offsets` turns them off | `TimeNsImage` | done |
 | chroot | `FsCtxImage::root` | done |
 | cgroups: the hierarchy, each cgroup's controllers and settings (`pids.max`, `cpu.weight`/`idle`/`max`/`max.burst`, `memory.max/high/low/min/oom.group`, `io.max`/`io.weight`, `cgroup.max.depth/descendants`, `cgroup.freeze`, `cgroup.type`), their counters (`pids.events`, `cpu.stat`, `io.stat`, `memory.events`' OOM counts, CPU time of exited tasks), which task is where, the cgroup namespaces' roots and their `cgroup2` mounts | `CgroupImage` | done; a `cpu.max` period in progress starts afresh, and `memory.current` counts what's charged after the restore (restored pages are the root's) |

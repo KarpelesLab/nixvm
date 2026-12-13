@@ -52,6 +52,7 @@ MachineImage 60 out_unwritten
 MachineImage 61 out_nonblock
 MachineImage 62 exec_env
 MachineImage 63 sessions
+MachineImage 64 device_cgroups
 TaskStateImage 0 compat
 TaskStateImage 1 tasks
 TaskStateImage 2 seccomp_filters
