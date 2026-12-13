@@ -22,6 +22,7 @@
 //! converted on the way.
 
 mod attrlist;
+pub(super) mod bootstrap;
 mod bsd;
 mod exec;
 mod ipc;
@@ -29,6 +30,7 @@ mod kqueue;
 mod mach;
 mod mig;
 mod msg;
+mod notify;
 mod process;
 mod procinfo;
 mod psynch;
@@ -93,12 +95,48 @@ pub(super) struct Task {
     /// How many times each (Darwin) signal was sent to the process, for
     /// `EVFILT_SIGNAL`.
     sigs: std::sync::Arc<SigCounts>,
+    /// Its special and registered ports (the process's, kept across exec).
+    ports: std::sync::Arc<std::sync::Mutex<TaskPorts>>,
 }
 
-/// A process as `EVFILT_PROC` sees it: its wait status once it has ended.
+/// The send rights the kernel keeps for a task: its special ports
+/// (`task_set_special_port`: the bootstrap port and the others a program
+/// may set) and its registered ports (`mach_ports_register`). A forked
+/// child gets copies, and they stay across exec, as XNU's `ipc_task_init`
+/// inherits them — how a parent hands a child its first port.
+#[derive(Debug, Default)]
+pub(super) struct TaskPorts {
+    /// By `TASK_*_PORT` number; the bootstrap port (4) is the VM's until a
+    /// task sets one.
+    special: HashMap<u32, ipc::Right>,
+    /// `TASK_PORT_REGISTER_MAX` of them.
+    registered: [Option<ipc::Right>; 3],
+}
+
+impl TaskPorts {
+    /// A forked child's: copies of each.
+    fn inherited(&self) -> Self {
+        Self {
+            special: self
+                .special
+                .iter()
+                .map(|(&w, r)| (w, r.copy_send()))
+                .collect(),
+            registered: std::array::from_fn(|i| {
+                self.registered[i].as_ref().map(ipc::Right::copy_send)
+            }),
+        }
+    }
+}
+
+/// A process as `EVFILT_PROC` sees it: how many times it forked and
+/// exec'd, its wait status once it has ended, and the kqueues watching.
 #[derive(Debug, Default)]
 pub(super) struct ProcWatch {
     exit: std::sync::Mutex<Option<u32>>,
+    forks: std::sync::atomic::AtomicU32,
+    execs: std::sync::atomic::AtomicU32,
+    watchers: notify::Watchers,
 }
 
 impl ProcWatch {
@@ -106,17 +144,34 @@ impl ProcWatch {
     pub(super) fn exited(&self) -> Option<u32> {
         *self.exit.lock().unwrap()
     }
+
+    /// How many times it forked, and exec'd.
+    pub(super) fn counts(&self) -> (u32, u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.forks.load(Relaxed), self.execs.load(Relaxed))
+    }
+
+    /// It forked (`fork` from a Darwin program), or exec'd.
+    pub(super) fn note(&self, exec: bool) {
+        let c = if exec { &self.execs } else { &self.forks };
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.watchers.wake_later();
+    }
 }
 
 /// Signals sent to a process, counted by Darwin number (`EVFILT_SIGNAL`
-/// counts them whether caught, ignored or blocked).
+/// counts them whether caught, ignored or blocked), and the kqueues
+/// watching.
 #[derive(Debug, Default)]
-pub(super) struct SigCounts([std::sync::atomic::AtomicU32; 32]);
+pub(super) struct SigCounts {
+    counts: [std::sync::atomic::AtomicU32; 32],
+    watchers: notify::Watchers,
+}
 
 impl SigCounts {
     /// How many times Darwin signal `sig` was sent.
     pub(super) fn get(&self, sig: u64) -> u32 {
-        self.0
+        self.counts
             .get(sig as usize)
             .map_or(0, |c| c.load(std::sync::atomic::Ordering::Relaxed))
     }
@@ -126,14 +181,34 @@ impl Task {
     /// (Linux) signal `sig` was sent to this thread's process.
     pub(in crate::kernel) fn count_signal(&self, sig: u64) {
         let d = abi::signal_from_linux(sig) as usize;
-        if let Some(c) = self.sigs.0.get(d) {
+        if let Some(c) = self.sigs.counts.get(d) {
             c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.sigs.watchers.wake_later();
         }
     }
 
-    /// The process ended, with (Linux) wait status `status`.
-    pub(in crate::kernel) fn process_exited(&self, status: u32) {
+    /// A thread port may have been sent to another task.
+    pub(in crate::kernel) fn thread_exited(&self) {
+        self.thread_kport.destroy_receive();
+    }
+
+    /// The process ended, with (Linux) wait status `status`: its watchers
+    /// see it, and every right it held goes (its ports die, its send rights
+    /// are released, the notifications asked for go). `sh` is held.
+    pub(in crate::kernel) fn process_exited(&self, sh: &mut super::Shared, status: u32) {
         *self.watch.exit.lock().unwrap() = Some(status);
+        self.watch.watchers.wake_later();
+        self.release_rights();
+        Kernel::darwin_flush_wakes_locked(sh);
+    }
+
+    /// Release the rights the task holds: its name space's, its special
+    /// and registered ports.
+    fn release_rights(&self) {
+        let ports = std::mem::take(&mut *self.ports.lock().unwrap());
+        drop(ports);
+        self.kport.destroy_receive();
+        self.space.lock().unwrap().destroy();
     }
 }
 
@@ -181,6 +256,7 @@ impl Task {
             spawning: None,
             watch: std::sync::Arc::default(),
             sigs: std::sync::Arc::default(),
+            ports: std::sync::Arc::default(),
         }
     }
 }
@@ -919,8 +995,23 @@ mod tests {
     #[test]
     fn a_new_task_names_its_own_ports() {
         let t = Task::new(1, 1);
-        let sp = t.space.lock().unwrap();
+        let mut sp = t.space.lock().unwrap();
         assert!(sp.get(crate::darwin::load::TASK_SELF_NAME).is_some());
         assert!(sp.get(t.thread_port).is_some());
+    }
+
+    #[test]
+    fn exported_thread_and_task_ports_die_with_their_owners() {
+        let owner = Task::new(1, 1);
+        let client = Task::new(2, 2);
+        let mut sp = client.space.lock().unwrap();
+        let task = sp.insert(owner.kport.send_right());
+        let thread = sp.insert(owner.thread_kport.send_right());
+        owner.thread_exited();
+        assert_eq!(sp.get(thread).unwrap().type_bits(), ipc::ptype::DEAD_NAME);
+        assert_eq!(sp.get(task).unwrap().type_bits(), ipc::ptype::SEND);
+        owner.release_rights();
+        assert_eq!(sp.get(task).unwrap().type_bits(), ipc::ptype::DEAD_NAME);
+        assert!(sp.send_port(task).is_none());
     }
 }

@@ -3,7 +3,8 @@
 
 use std::sync::Arc;
 
-use super::ipc::{Desc, HEADER, Kmsg, MSGH_COMPLEX, Port, Right, Space, desc, disp};
+use super::ipc::{Desc, HEADER, Kmsg, MSGH_COMPLEX, Port, Space, desc, disp};
+use super::notify;
 use super::{Call, Kernel, Post, ServiceCtx};
 use crate::darwin::abi::trap;
 use crate::vcpu::{GuestMemory, Vcpu};
@@ -193,6 +194,12 @@ impl Kernel {
         }
         let mut sp = space.lock().unwrap();
         // The destination first: a bad one sends nothing.
+        if !send_disposition(bits & 0x1f) {
+            return mr::SEND_INVALID_DEST;
+        }
+        if local != 0 && !send_disposition((bits >> 8) & 0x1f) {
+            return mr::SEND_INVALID_REPLY;
+        }
         let Ok(Some(dest)) = sp.take(remote, bits & 0x1f) else {
             return mr::SEND_INVALID_DEST;
         };
@@ -212,6 +219,7 @@ impl Kernel {
         let kmsg = Kmsg {
             complex,
             dest_kind: dest.kind,
+            dest: None,
             id,
             reply,
             descs,
@@ -227,17 +235,20 @@ impl Kernel {
         if dest.port.kobj.is_some() {
             // A request to the kernel: its reply (if it has one) goes back
             // on the reply right.
-            if let Some((reply_to, answer)) = self.darwin_mig(cx, &dest.port, kmsg, vcpu, mem) {
-                deliver(&reply_to, answer);
-                self.darwin_wake_port(&reply_to.port);
+            let port = Arc::clone(&dest.port);
+            drop(dest);
+            if let Some((reply_to, answer)) = self.darwin_mig(cx, &port, kmsg, vcpu, mem) {
+                notify::enqueue(reply_to, answer);
             }
+            self.darwin_flush_wakes();
             return mr::SUCCESS;
         }
-        if dest.port.dead.load(std::sync::atomic::Ordering::Acquire) {
+        if dest.port.is_dead() {
             return mr::SEND_INVALID_DEST;
         }
-        dest.port.queue.lock().unwrap().push_back(kmsg);
-        self.darwin_wake_port(&dest.port);
+        // (A port dying just now drops it, as one dying after the send.)
+        notify::enqueue(dest, kmsg);
+        self.darwin_flush_wakes();
         mr::SUCCESS
     }
 
@@ -326,7 +337,14 @@ impl Kernel {
                                 .map_err(|_| mr::SEND_INVALID_RIGHT)?,
                         );
                     }
-                    descs.push(Desc::OolPorts(rights, disposition));
+                    // The receiver sees the kind of right, never the
+                    // sender's COPY or MAKE operation.
+                    let kind = match disposition {
+                        disp::COPY_SEND | disp::MAKE_SEND => disp::PORT_SEND,
+                        disp::MAKE_SEND_ONCE => disp::PORT_SEND_ONCE,
+                        kind => kind,
+                    };
+                    descs.push(Desc::OolPorts(rights, kind));
                     at += 16;
                 }
                 _ => return Err(mr::SEND_INVALID_TYPE),
@@ -404,10 +422,14 @@ impl Kernel {
             }
             return mr::RCV_TOO_LARGE;
         }
-        let reply_name = kmsg.reply.clone().map_or(0, |r| sp.insert(r));
+        let mut kmsg = kmsg;
+        // The right it came through is used (a send-once right) or released
+        // (a send right) now that it's received.
+        drop(kmsg.dest.take());
         let reply_bits = kmsg.reply.as_ref().map_or(0, |r| r.kind);
+        let reply_name = kmsg.reply.take().map_or(0, |r| sp.insert(r));
         let mut fault = false;
-        for d in kmsg.descs {
+        for d in std::mem::take(&mut kmsg.descs) {
             match d {
                 Desc::Port(r) => {
                     // A null port keeps a send right's type, as XNU's
@@ -502,23 +524,25 @@ impl Kernel {
 }
 
 impl Kernel {
-    /// Wake the threads receiving from `port`, or from a set it's in.
+    /// Wake the threads receiving from `port`, or from a set it's in, or
+    /// watching it.
     pub(super) fn darwin_wake_port(&self, port: &Port) {
-        self.darwin_wake(port.chan, i64::from(i32::MAX));
-        let sets = port.sets.lock().unwrap().clone();
-        for chan in sets {
-            self.darwin_wake(chan, i64::from(i32::MAX));
-        }
+        notify::wake_port(port);
+        self.darwin_flush_wakes();
     }
 }
 
-/// Put `kmsg` on the queue of the port `to` is a right to (a reply to a
-/// kernel request); dropped if it's dead. Its receivers are to be woken
-/// ([`Kernel::darwin_wake`] on the port's channel).
-pub(super) fn deliver(to: &Right, kmsg: Kmsg) {
-    if !to.port.dead.load(std::sync::atomic::Ordering::Acquire) {
-        to.port.queue.lock().unwrap().push_back(kmsg);
-    }
+/// Header ports must convey send or send-once rights. A receive right
+/// can only travel in the body.
+fn send_disposition(d: u32) -> bool {
+    matches!(
+        d,
+        disp::MOVE_SEND
+            | disp::COPY_SEND
+            | disp::MAKE_SEND
+            | disp::MAKE_SEND_ONCE
+            | disp::MOVE_SEND_ONCE
+    )
 }
 
 /// The trailer a receive asks for (`MACH_RCV_TRAILER_ELEMENTS` in its
@@ -550,14 +574,6 @@ fn make_trailer(size: usize, sender: [u32; 5]) -> Vec<u8> {
     t.resize(68, 0);
     t.truncate(size);
     t
-}
-
-/// A kernel port's right for a reply: what `take` gives a send right as.
-pub(super) fn send_right(port: &Arc<Port>) -> Right {
-    Right {
-        port: Arc::clone(port),
-        kind: disp::PORT_SEND,
-    }
 }
 
 #[cfg(test)]

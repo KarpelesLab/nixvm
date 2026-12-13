@@ -45,6 +45,9 @@ pub mod evdev;
 mod fcntl;
 mod fd;
 mod fs_ext;
+// Generic (inotify can use it too), but only `EVFILT_VNODE` watches yet.
+#[cfg(feature = "darwin")]
+mod fsnotify;
 mod futex;
 mod hostio;
 mod hwbp;
@@ -2233,6 +2236,12 @@ pub struct Kernel {
     /// read once (see `darwin`).
     #[cfg(feature = "darwin")]
     darwin_version: std::sync::OnceLock<darwin::Versions>,
+    /// The VM's bootstrap port and named services.
+    #[cfg(feature = "darwin")]
+    darwin_bootstrap: std::sync::OnceLock<darwin::bootstrap::Bootstrap>,
+    /// Who watches which filesystem nodes for changes (`EVFILT_VNODE`).
+    #[cfg(feature = "darwin")]
+    fsnotify: fsnotify::FsNotify,
     /// Which files some open file description is of (see
     /// [`orphan::OpenPin`]), by identity. A leaf lock.
     open_pins: Mutex<BTreeMap<(String, u64), std::sync::Weak<orphan::OpenPin>>>,
@@ -2941,6 +2950,10 @@ impl Kernel {
             darwin_region: Mutex::new([None, None]),
             #[cfg(feature = "darwin")]
             darwin_version: std::sync::OnceLock::new(),
+            #[cfg(feature = "darwin")]
+            darwin_bootstrap: std::sync::OnceLock::new(),
+            #[cfg(feature = "darwin")]
+            fsnotify: fsnotify::FsNotify::default(),
             open_pins: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(fcntl::FileLocks::default()),
             snap,
@@ -4053,6 +4066,14 @@ impl Kernel {
                 } else {
                     None
                 };
+                // While anything watches files for changes: what this call
+                // will change if it succeeds.
+                #[cfg(feature = "darwin")]
+                let changes = if verdict.is_none() && ia32.is_none() && arm.is_none() {
+                    self.fsnotify_before(cx, sys, &args, mem)
+                } else {
+                    Vec::new()
+                };
                 let t0 = stats::start();
                 let mut ret = match (verdict, ia32, arm) {
                     (Some(r), _, _) => r,
@@ -4063,6 +4084,8 @@ impl Kernel {
                     (None, _, _) => self.dispatch(cx, sys, raw, &args, vcpu, mem),
                 };
                 stats::syscall(raw, t0);
+                #[cfg(feature = "darwin")]
+                self.fsnotify_after(cx, sys, changes, ret);
                 // A sleep that `restart_syscall` resumes: the call to run again.
                 if let Some(b) = cx.cur.restart_block.as_mut()
                     && b.call.is_none()
@@ -4174,6 +4197,11 @@ impl Kernel {
                         t.return_to(self.arch, vcpu);
                     }
                 }
+                // What a Darwin call queued (a reply, a notification), or
+                // any call did that a Darwin process watches (a signal sent
+                // to it), wakes its waiters.
+                #[cfg(feature = "darwin")]
+                self.darwin_flush_wakes();
                 let delivered = if cx.block && cx.cur.seccomp.killable_wait() {
                     self.deliver_fatal_signals(cx, vcpu, mem)
                 } else {
@@ -7912,6 +7940,10 @@ impl Kernel {
                 continue;
             }
             p.run = RunState::Zombie(ExitCause::Signaled(9)); // SIGKILL
+            #[cfg(feature = "darwin")]
+            if let Some(d) = p.darwin.as_ref() {
+                d.thread_exited();
+            }
             seccomp::release(p);
             p.parked = false;
             if p.pid == tgid {
@@ -8643,6 +8675,10 @@ impl Kernel {
         // The timers on its CPU clock expire no more, and those it holds go
         // to another thread (or, the process's last, with it).
         cx.cur.rlimits.cpu_timers().thread_gone(cx.cur.pid);
+        #[cfg(feature = "darwin")]
+        if let Some(d) = cx.cur.darwin.as_ref() {
+            d.thread_exited();
+        }
         ptimer::exit_timers(sh, cx);
         // Flush any un-munmap'd writable shared file mappings first. `sh` is
         // held; scope `vfs` to just the flush (sh→vfs order), dropping it before
@@ -8713,7 +8749,7 @@ impl Kernel {
             // A Darwin process's watchers (`EVFILT_PROC`) see it end.
             #[cfg(feature = "darwin")]
             if let Some(d) = cx.cur.darwin.as_ref() {
-                d.process_exited(cause.wait_status());
+                d.process_exited(sh, cause.wait_status());
             }
         }
         cx.cur.run = RunState::Zombie(cause);
@@ -8870,6 +8906,9 @@ impl Kernel {
                 }
             }
         }
+        // A Darwin parent's `EVFILT_SIGNAL` saw the `SIGCHLD`.
+        #[cfg(feature = "darwin")]
+        Self::darwin_flush_wakes_locked(sh);
         0
     }
 
@@ -8931,6 +8970,10 @@ impl Kernel {
             }
             killed |= p.info.mm == cx.cur.mm;
             p.info.run = RunState::Zombie(cause);
+            #[cfg(feature = "darwin")]
+            if let Some(d) = p.info.darwin.as_ref() {
+                d.thread_exited();
+            }
             seccomp::release(&mut p.info);
             if p.info.tracer() != 0 {
                 tracers.push(p.info.tracer());
@@ -11978,6 +12021,10 @@ impl Kernel {
             Some(f) => {
                 self.bump_pipe(&f, false);
                 self.epoll_forget(cx, fd);
+                #[cfg(feature = "darwin")]
+                if let Some(d) = cx.cur.darwin.as_ref() {
+                    d.fd_closed(fd);
+                }
                 0
             }
             None => err(Errno::EBADF),
@@ -12051,6 +12098,10 @@ impl Kernel {
         if let Some(old) = cx.cur.fds.close(newfd as i32) {
             self.bump_pipe(&old, false);
             self.epoll_forget(cx, newfd as i32);
+            #[cfg(feature = "darwin")]
+            if let Some(d) = cx.cur.darwin.as_ref() {
+                d.fd_closed(newfd as i32);
+            }
         }
         self.bump_pipe(&fd, true);
         cx.cur.fds.insert(newfd as i32, fd);

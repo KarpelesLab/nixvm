@@ -7,7 +7,7 @@
 //! space holding its own task and thread ports (under the names the parent
 //! knew them by, so libSystem's cached `mach_task_self_` and the thread's
 //! TSD slot stay right until its `atfork` handlers look again), the
-//! bootstrap port (the VM's one), libpthread's registration (the same
+//! parent's special and registered ports, libpthread's registration (the same
 //! image), and nothing of the parent's workqueue, kqueues or workloops
 //! (XNU's child has none: kqueues aren't inherited). libSystem's `fork`
 //! wrapper tells the child by `x1` = 1 (the parent gets 0 there and the
@@ -128,6 +128,7 @@ impl Task {
             spawning: None,
             watch: Arc::default(),
             sigs: Arc::default(),
+            ports: Arc::new(Mutex::new(self.ports.lock().unwrap().inherited())),
         }
     }
 }
@@ -197,7 +198,14 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Call {
         match self.darwin_new_process(cx, None, vcpu, mem) {
-            Ok(pid) => Call::done(pid, Post::Pid),
+            Ok(pid) => {
+                // EVFILT_PROC's NOTE_FORK (a fork, not a spawn: XNU's
+                // posix_spawn makes its child without one).
+                if let Some(d) = cx.cur.darwin.as_ref() {
+                    d.watch.note(false);
+                }
+                Call::done(pid, Post::Pid)
+            }
             Err(e) => Call::done(e, Post::Bsd),
         }
     }

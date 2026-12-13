@@ -50,11 +50,7 @@ impl Kernel {
                     trap::THREAD_SELF => std::sync::Arc::clone(&d.thread_kport),
                     _ => ipc::host_port(),
                 };
-                let name = d
-                    .space
-                    .lock()
-                    .unwrap()
-                    .insert(super::msg::send_right(&port));
+                let name = d.space.lock().unwrap().insert(port.send_right());
                 kr(u64::from(name))
             }
             trap::MACH_REPLY_PORT => kr(self
@@ -152,19 +148,53 @@ impl Kernel {
                 })
             }
             trap::MACH_PORT_REQUEST_NOTIFICATION => {
-                // (task, name, msgid, sync, notify, notify_poly, previous *):
-                // notifications aren't sent yet; there was no previous.
-                put32(mem, a[6], 0)
+                // (task, name, msgid, sync, notify, notify_poly, previous *)
+                if a[4] as u32 != 0
+                    && !matches!(
+                        a[5] as u32,
+                        ipc::disp::MAKE_SEND_ONCE | ipc::disp::MOVE_SEND_ONCE
+                    )
+                {
+                    return kr(ipc::kr::INVALID_CAPABILITY);
+                }
+                let Some(space) = self.darwin_space(cx) else {
+                    return kr(kern::FAILURE);
+                };
+                let mut sp = space.lock().unwrap();
+                let notify = match sp.take(a[4] as u32, a[5] as u32) {
+                    Ok(r) => r,
+                    Err(k) => return kr(k),
+                };
+                match sp.request_notification(a[1] as u32, a[2] as i32, a[3] as u32, notify) {
+                    Ok(previous) => {
+                        let name = previous.map_or(0, |r| sp.insert(r));
+                        put32(mem, a[6], name)
+                    }
+                    Err(k) => kr(k),
+                }
             }
             trap::MACH_PORT_GET_ATTRIBUTES => {
-                // (task, name, flavor, info *, count *): MACH_PORT_LIMITS_INFO
-                // and the rest read as the defaults (zeros but the limit).
-                let count = mem.read_u32(a[4]).unwrap_or(0).min(16);
-                let mut words = vec![0u8; count as usize * 4];
-                if a[2] == 1 && count > 0 {
-                    words[..4].copy_from_slice(&5u32.to_le_bytes());
-                }
-                if mem.write(a[3], &words).is_err() {
+                // (task, name, flavor, info *, count *)
+                let count = mem.read_u32(a[4]).unwrap_or(0);
+                let Some(space) = self.darwin_space(cx) else {
+                    return kr(kern::FAILURE);
+                };
+                let words = super::mig::port_attributes(
+                    &mut space.lock().unwrap(),
+                    a[1] as u32,
+                    a[2] as u32,
+                    count,
+                );
+                let words = match words {
+                    Ok(w) => w,
+                    Err(k) => return kr(k),
+                };
+                let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                if mem.write(a[3], &raw).is_err()
+                    || mem
+                        .write(a[4], &(words.len() as u32).to_le_bytes())
+                        .is_err()
+                {
                     return kr(kern::INVALID_ADDRESS);
                 }
                 ok()
@@ -182,7 +212,17 @@ impl Kernel {
                     None => kr(kern::FAILURE),
                 }
             }
-            trap::TASK_FOR_PID | trap::TASK_NAME_FOR_PID => kr(kern::FAILURE),
+            trap::TASK_FOR_PID | trap::TASK_NAME_FOR_PID => {
+                // (target, pid, task *): the caller's own task only (no
+                // process may reach into another here).
+                let own =
+                    abi::pid_to_linux(a[1] & 0xffff_ffff).is_some_and(|p| p as i32 == cx.cur.tgid);
+                let Some(d) = cx.cur.darwin.as_ref().filter(|_| own) else {
+                    return kr(kern::FAILURE);
+                };
+                let name = d.space.lock().unwrap().insert(d.kport.send_right());
+                put32(mem, a[2], name)
+            }
             trap::MACH_TIMEBASE_INFO => {
                 let (numer, denom) = crate::darwin::TIMEBASE;
                 let mut b = [0u8; 8];
@@ -251,7 +291,7 @@ impl Kernel {
                     return kr(kern::FAILURE);
                 };
                 let port = ipc::Port::new(Some(Kobj::Inert));
-                let name = space.lock().unwrap().insert(super::msg::send_right(&port));
+                let name = space.lock().unwrap().insert(port.send_right());
                 put32(mem, a[3], name)
             }
             trap::MACH_GENERATE_ACTIVITY_ID => {

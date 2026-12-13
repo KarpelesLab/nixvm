@@ -86,11 +86,22 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
     ) -> bool {
         // A `posix_spawn` child got this far: its caller goes on.
-        let mut watch = None;
+        let mut kept = None;
         if let Some(old) = cx.cur.darwin.as_mut() {
             super::process::spawn_exec_done(sh, old);
-            watch = Some(std::sync::Arc::clone(&old.watch));
+            kept = Some((
+                std::sync::Arc::clone(&old.watch),
+                std::sync::Arc::clone(&old.ports),
+            ));
+            // The old image's port names go (XNU's exec makes a new task):
+            // its rights are released now.
+            old.thread_exited();
+            old.kport.destroy_receive();
+            old.space.lock().unwrap().destroy();
+            // EVFILT_PROC's NOTE_EXEC.
+            old.watch.note(true);
         }
+        Kernel::darwin_flush_wakes_locked(sh);
         match darwin {
             None => {
                 cx.cur.darwin = None;
@@ -98,9 +109,11 @@ impl Kernel {
             }
             Some(keys) => {
                 let mut task = Task::new(cx.cur.tgid, cx.cur.pid);
-                // Watchers of the process go on watching it.
-                if let Some(w) = watch {
+                // Watchers of the process go on watching it; its special
+                // and registered ports stay.
+                if let Some((w, p)) = kept {
                     task.watch = w;
+                    task.ports = p;
                 }
                 cx.cur.darwin = Some(Box::new(task));
                 keys.is_none() || vcpu.set_pauth(keys)

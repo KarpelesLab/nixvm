@@ -11,10 +11,17 @@
 //!   with `NOTE_MACHTIME`, the wall clock otherwise), periodic unless
 //!   `EV_ONESHOT`; `data` is how many times it fired;
 //! - `EVFILT_READ`/`EVFILT_WRITE` on a descriptor: what `poll` says of it;
-//! - `EVFILT_PROC`: `NOTE_EXIT` (with `NOTE_EXITSTATUS`, the wait status in
+//! - `EVFILT_PROC`: `NOTE_FORK`, `NOTE_EXEC` and `NOTE_EXIT` (with `NOTE_EXITSTATUS`, the wait status in
 //!   `data`) when the process ends — `EV_EOF`, and the knote goes;
 //! - `EVFILT_SIGNAL`: each signal sent to the process (caught, ignored or
-//!   blocked), `data` how many since the last event.
+//!   blocked), `data` how many since the last event;
+//! - `EVFILT_VNODE`: what happens to the file or directory a descriptor is
+//!   open on (`NOTE_WRITE`, `EXTEND`, `ATTRIB`, `LINK`, `DELETE`, `RENAME`),
+//!   through the kernel's change notifications (`kernel::fsnotify`).
+//!
+//! Waiters are woken when what a knote watches happens (a message on its
+//! port, the process forking, exec'ing or ending, a signal, a change to the
+//! file); only descriptors' readiness is looked at again every 10 ms.
 //!
 //! `EV_ADD`/`EV_DELETE`/`EV_ENABLE`/`EV_DISABLE`/`EV_ONESHOT`/`EV_CLEAR`/
 //! `EV_DISPATCH`/`EV_RECEIPT` and error events behave as XNU's. A kqueue
@@ -54,11 +61,10 @@ mod filt {
     pub const USER: i16 = -10;
     pub const PROC: i16 = -5;
     pub const SIGNAL: i16 = -6;
-    /// Filters taken but never firing yet: `EVFILT_VNODE`, `_FS`, `_VM`,
-    /// `_MEMORYSTATUS` (libdispatch's memory-pressure source), `_EXCEPT`.
-    pub const INERT: [i16; 5] = [-4, -9, -12, -14, -15];
-    /// Of those, the ones a program may well wait on: worth reporting.
-    pub const MISSED: [i16; 1] = [-4];
+    pub const VNODE: i16 = -4;
+    /// Filters taken but never firing: `EVFILT_FS`, `_VM`, `_MEMORYSTATUS`
+    /// (libdispatch's memory-pressure source), `_EXCEPT`.
+    pub const INERT: [i16; 4] = [-9, -12, -14, -15];
 }
 
 /// `EV_*`.
@@ -93,6 +99,8 @@ mod note {
     pub const MACHTIME: u32 = 0x100;
     /// `EVFILT_PROC`'s.
     pub const EXIT: u32 = 0x8000_0000;
+    pub const FORK: u32 = 0x4000_0000;
+    pub const EXEC: u32 = 0x2000_0000;
     pub const EXITSTATUS: u32 = 0x0400_0000;
 }
 
@@ -247,8 +255,10 @@ struct Knote {
     /// receive right the ident names; `None`: a name nixvm can't watch),
     /// `EVFILT_PROC`'s process, `EVFILT_SIGNAL`'s counts.
     watch: Option<Watch>,
-    /// `EVFILT_SIGNAL`: the count last reported.
+    /// `EVFILT_SIGNAL`: the count last reported; `EVFILT_PROC`: the forks
+    /// and execs.
     seen: u32,
+    seen_exec: u32,
 }
 
 /// What a knote watches outside its kqueue.
@@ -257,6 +267,7 @@ pub(super) enum Watch {
     Port(super::ipc::Source),
     Proc(std::sync::Arc<super::ProcWatch>),
     Signals(std::sync::Arc<super::SigCounts>),
+    Vnode(std::sync::Arc<crate::kernel::fsnotify::NodeWatch>),
 }
 
 /// `MACH_RCV_MSG`, in an `EVFILT_MACHPORT` knote's flags: receive the
@@ -307,7 +318,28 @@ fn arm_timer(k: &mut Knote, data: i64, now: u128) {
     }
 }
 
+impl super::Task {
+    /// A reused descriptor number must not inherit a kqueue or its watches.
+    pub(in crate::kernel) fn fd_closed(&self, fd: i32) {
+        let mut state = self.state.lock().unwrap();
+        state.kqs.remove(&fd);
+        for q in state.kqs.values_mut() {
+            q.forget_fd(fd);
+        }
+        state.wkq.forget_fd(fd);
+        for wl in state.wls.values_mut() {
+            wl.kq.forget_fd(fd);
+        }
+    }
+}
+
 impl Kq {
+    fn forget_fd(&mut self, fd: i32) {
+        self.notes.retain(|k| {
+            k.ident != fd as u64 || !matches!(k.filter, filt::READ | filt::WRITE | filt::VNODE)
+        });
+    }
+
     /// Where this kqueue's waiters park.
     pub(super) fn channel(&mut self) -> FutexKey {
         *self.chan.get_or_insert_with(super::wait::channel)
@@ -334,6 +366,7 @@ impl Kq {
                 | filt::MACHPORT
                 | filt::PROC
                 | filt::SIGNAL
+                | filt::VNODE
         ) && !filt::INERT.contains(&c.filter)
         {
             return Err(if c.filter < 0 && c.filter >= -17 {
@@ -347,6 +380,9 @@ impl Kq {
         // watched.
         if c.filter == filt::PROC && c.flags & ev::ADD != 0 && at.is_none() && watch.is_none() {
             return Err(derr::ESRCH);
+        }
+        if c.filter == filt::VNODE && c.flags & ev::ADD != 0 && watch.is_none() {
+            return Err(derr::EBADF);
         }
         if c.flags & ev::DELETE != 0 {
             return match at {
@@ -375,6 +411,7 @@ impl Kq {
                     period: None,
                     watch: None,
                     seen: 0,
+                    seen_exec: 0,
                 });
                 self.notes.len() - 1
             }
@@ -414,9 +451,25 @@ impl Kq {
                 k.fflags = c.fflags;
                 arm_timer(k, c.data, now);
             }
-            filt::MACHPORT | filt::PROC if c.flags & ev::ADD != 0 => {
+            filt::VNODE if c.flags & ev::ADD != 0 => {
+                k.fflags = c.fflags;
+                // Re-adding a knote updates its mask. Keep pending events.
+                if k.watch.is_none() {
+                    k.watch = watch;
+                }
+            }
+            filt::MACHPORT if c.flags & ev::ADD != 0 => {
                 k.fflags = c.fflags;
                 if watch.is_some() {
+                    k.watch = watch;
+                }
+            }
+            filt::PROC if c.flags & ev::ADD != 0 => {
+                k.fflags = c.fflags;
+                if let Some(Watch::Proc(w)) = &watch {
+                    if !matches!(k.watch, Some(Watch::Proc(_))) {
+                        (k.seen, k.seen_exec) = w.counts();
+                    }
                     k.watch = watch;
                 }
             }
@@ -454,15 +507,11 @@ impl Kq {
     }
 
     /// Whether it has knotes nothing wakes a waiter for, to be looked at
-    /// again now and then: descriptors, processes, signals.
+    /// again now and then: descriptors.
     pub(super) fn polled(&self) -> bool {
-        self.notes.iter().any(|k| {
-            k.enabled
-                && matches!(
-                    k.filter,
-                    filt::READ | filt::WRITE | filt::PROC | filt::SIGNAL
-                )
-        })
+        self.notes
+            .iter()
+            .any(|k| k.enabled && matches!(k.filter, filt::READ | filt::WRITE))
     }
 
     /// The descriptors its knotes watch.
@@ -487,8 +536,12 @@ impl Kq {
                 Some(Watch::Port(p)) => p.ready(k.ident as u32).is_some(),
                 _ => false,
             },
+            filt::VNODE => match &k.watch {
+                Some(Watch::Vnode(w)) => w.pending(k.fflags) != 0,
+                _ => false,
+            },
             filt::PROC => match &k.watch {
-                Some(Watch::Proc(w)) => k.fflags & note::EXIT != 0 && w.exited().is_some(),
+                Some(Watch::Proc(w)) => proc_events(k, w, w.counts()) != 0,
                 _ => false,
             },
             filt::SIGNAL => match &k.watch {
@@ -582,17 +635,33 @@ impl Kq {
                     }
                 }
                 filt::PROC => {
-                    let status = match &k.watch {
-                        Some(Watch::Proc(w)) => w.exited().unwrap_or(0),
-                        _ => 0,
+                    let Some(Watch::Proc(w)) = &k.watch else {
+                        i += 1;
+                        continue;
                     };
-                    e.fflags = note::EXIT | (k.fflags & note::EXITSTATUS);
-                    if k.fflags & note::EXITSTATUS != 0 {
-                        e.data = i64::from(darwin_status(status));
+                    let counts = w.counts();
+                    e.fflags = proc_events(k, w, counts);
+                    (k.seen, k.seen_exec) = counts;
+                    if e.fflags & note::EXIT != 0 {
+                        e.fflags |= k.fflags & note::EXITSTATUS;
+                        if k.fflags & note::EXITSTATUS != 0 {
+                            e.data = i64::from(darwin_status(w.exited().unwrap_or(0)));
+                        }
+                        // The process is gone: so is the knote.
+                        e.flags |= ev::EOF | ev::ONESHOT;
+                        k.flags |= ev::ONESHOT;
                     }
-                    // The process is gone: so is the knote.
-                    e.flags |= ev::EOF | ev::ONESHOT;
-                    k.flags |= ev::ONESHOT;
+                }
+                filt::VNODE => {
+                    if let Some(Watch::Vnode(w)) = &k.watch {
+                        // Level-triggered unless cleared, as XNU's
+                        // `filt_vnode`.
+                        e.fflags = if k.flags & (ev::CLEAR | ev::ONESHOT | ev::DISPATCH) != 0 {
+                            w.take(k.fflags)
+                        } else {
+                            w.pending(k.fflags)
+                        };
+                    }
                 }
                 filt::SIGNAL => {
                     let now_count = match &k.watch {
@@ -640,7 +709,22 @@ impl Kq {
     }
 }
 
-/// Whether a knote registered at QoS `qos` is the event manager's.
+/// What an `EVFILT_PROC` knote has to report of the process `w` watches:
+/// the `NOTE_*` events it asked for that happened since it last reported.
+fn proc_events(k: &Knote, w: &super::ProcWatch, (forks, execs): (u32, u32)) -> u32 {
+    let mut f = 0;
+    if k.fflags & note::FORK != 0 && forks != k.seen {
+        f |= note::FORK;
+    }
+    if k.fflags & note::EXEC != 0 && execs != k.seen_exec {
+        f |= note::EXEC;
+    }
+    if k.fflags & note::EXIT != 0 && w.exited().is_some() {
+        f |= note::EXIT;
+    }
+    f
+}
+
 /// A (Linux) wait status with Darwin's signal numbers.
 fn darwin_status(status: u32) -> u32 {
     let sig = status & 0x7f;
@@ -651,6 +735,7 @@ fn darwin_status(status: u32) -> u32 {
     }
 }
 
+/// Whether a knote registered at QoS `qos` is the event manager's.
 fn is_manager(qos: i32) -> bool {
     qos == 0 || qos & PP_EVENT_MANAGER != 0
 }
@@ -744,7 +829,12 @@ impl Kernel {
         }
         // The changes (on a re-run after a wait, there are none: `x2` was
         // cleared when it parked).
-        let ports = self.darwin_knote_watches(cx, &list);
+        let kq_chan = if workq {
+            None
+        } else {
+            state.lock().unwrap().kqs.get_mut(&kqfd).map(Kq::channel)
+        };
+        let ports = self.darwin_knote_watches(cx, &list, kq_chan);
         let mut out = Vec::new();
         let mut first_error = None;
         {
@@ -758,12 +848,6 @@ impl Kernel {
                 }
             };
             for (c, port) in list.iter().zip(ports) {
-                if c.flags & ev::ADD != 0 && filt::MISSED.contains(&c.filter) {
-                    self.note_unsupported(
-                        "Darwin kevent filter (never fires)",
-                        u64::from(c.filter.unsigned_abs()),
-                    );
-                }
                 let r = kq.apply(c, now, port);
                 if let Err(e) = r {
                     first_error.get_or_insert(e);
@@ -859,8 +943,7 @@ impl Kernel {
             (Some(u), Some(n)) => Some(u.min(n)),
             (u, n) => u.or(n),
         };
-        // A descriptor becoming ready (a process ending, a signal) wakes
-        // nobody here: look again soon.
+        // A descriptor becoming ready wakes nobody here: look again soon.
         let polled = {
             let st = state.lock().unwrap();
             if workq {
@@ -882,15 +965,28 @@ impl Kernel {
     /// What each change's ident names for its knote to watch: an
     /// `EVFILT_MACHPORT`'s port (the receive right in the caller's space),
     /// an `EVFILT_PROC`'s process (a Darwin one), an `EVFILT_SIGNAL`'s
-    /// process (the caller's).
-    pub(super) fn darwin_knote_watches(&self, cx: &ServiceCtx, list: &[Kev]) -> Vec<Option<Watch>> {
+    /// process (the caller's). What they watch wakes the process's idle
+    /// workqueue threads when it happens, and `kq_chan` (a kqueue's
+    /// waiters) if it's given.
+    pub(super) fn darwin_knote_watches(
+        &self,
+        cx: &ServiceCtx,
+        list: &[Kev],
+        kq_chan: Option<FutexKey>,
+    ) -> Vec<Option<Watch>> {
         let space = self.darwin_space(cx);
+        let wq_chan = cx
+            .cur
+            .darwin
+            .as_ref()
+            .map(|d| d.state.lock().unwrap().workq.channel());
+        let chans: Vec<FutexKey> = wq_chan.into_iter().chain(kq_chan).collect();
         list.iter()
             .map(|c| {
                 if c.flags & ev::ADD == 0 {
                     return None;
                 }
-                match c.filter {
+                let w = match c.filter {
                     filt::MACHPORT => space
                         .as_ref()?
                         .lock()
@@ -903,8 +999,20 @@ impl Kernel {
                         .darwin
                         .as_ref()
                         .map(|d| Watch::Signals(std::sync::Arc::clone(&d.sigs))),
+                    filt::VNODE => self
+                        .fsnotify_fd_node(cx, c.ident as i32)
+                        .map(|node| Watch::Vnode(self.fsnotify.watch(node))),
                     _ => None,
+                }?;
+                for &k in &chans {
+                    match &w {
+                        Watch::Port(src) => src.watch(k),
+                        Watch::Proc(p) => p.watchers.add(k),
+                        Watch::Signals(s) => s.watchers.add(k),
+                        Watch::Vnode(v) => v.wake_too(k),
+                    }
                 }
+                Some(w)
             })
             .collect()
     }
@@ -1082,7 +1190,7 @@ impl Kernel {
         let Some(changes) = read_list(mem, list, n.min(WQ_LIST as u64), Layout::Qos) else {
             return;
         };
-        let watches = self.darwin_knote_watches(cx, &changes);
+        let watches = self.darwin_knote_watches(cx, &changes, None);
         if let Some(d) = cx.cur.darwin.as_ref() {
             let now = poll::now_ns();
             let mut st = d.state.lock().unwrap();
@@ -1164,6 +1272,7 @@ fn deliverable(st: &mut ProcState, now: u128, ready: &HashMap<i32, u32>) -> Opti
 pub(super) fn darwin_to_linux_errno(e: u64) -> i64 {
     match e {
         derr::ENOENT => 2,
+        derr::ESRCH => 3,
         derr::EBADF => 9,
         derr::ENOTSUP => 95,
         derr::EFAULT => 14,
@@ -1278,9 +1387,9 @@ mod tests {
         assert_eq!(q.harvest(8, 0, &ready, &|_| true), []);
         q.apply_t(&kev(5, filt::READ, ev::ENABLE, 0, 0), 0).unwrap();
         assert_eq!(q.harvest(8, 0, &ready, &|_| true).len(), 1);
-        // EVFILT_VNODE is taken (it never fires yet); a filter nixvm has
-        // nothing for (EVFILT_NW_CHANNEL) isn't.
-        assert_eq!(q.apply_t(&kev(5, -4, ev::ADD, 0, 0), 0), Ok(()));
+        // EVFILT_FS is taken (it never fires); a filter nixvm has nothing
+        // for (EVFILT_NW_CHANNEL) isn't.
+        assert_eq!(q.apply_t(&kev(5, -9, ev::ADD, 0, 0), 0), Ok(()));
         assert_eq!(
             q.apply_t(&kev(5, -16, ev::ADD, 0, 0), 0),
             Err(derr::ENOTSUP)

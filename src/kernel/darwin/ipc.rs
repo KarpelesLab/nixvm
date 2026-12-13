@@ -16,12 +16,23 @@
 //! is a message to the host port and a reply on the caller's reply port,
 //! received in the same `mach_msg` call.
 //!
-//! A task's name space is shared by its threads (`Task::space`). Messages
-//! between tasks need the other task's space, which comes with
-//! `fork`/`posix_spawn` (later); for now every port lives in one task.
+//! Ports are the VM's, not a task's: a task's name space (`Task::space`,
+//! shared by its threads) names them, and a right moves from one task's
+//! space to another's in a message, so processes talk as on XNU. Each port
+//! counts the send rights to it wherever they are — under names, in
+//! messages in transit, held by the kernel (a task's special and registered
+//! ports) — and the send rights ever made from its receive right; a
+//! [`Right`] in transit is a value that releases itself when dropped (a
+//! message destroyed, a task gone). From that come the port notifications
+//! ([`super::notify`]): no more senders, dead names, a port destroyed, a
+//! send-once right dropped unused, a name deleted.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+use super::notify;
+use crate::kernel::futex::FutexKey;
 
 /// `MACH_MSG_TYPE_*` dispositions.
 pub(super) mod disp {
@@ -58,6 +69,8 @@ pub(super) mod ptype {
     pub const SEND_ONCE: u32 = 1 << 18;
     pub const PORT_SET: u32 = 1 << 19;
     pub const DEAD_NAME: u32 = 1 << 20;
+    /// `MACH_PORT_TYPE_DNREQUEST`: a dead-name request is registered.
+    pub const DNREQUEST: u32 = 1 << 31;
 }
 
 /// What a kernel port stands for.
@@ -68,7 +81,8 @@ pub(super) enum Kobj {
     /// A thread (its kernel thread ID).
     Thread(i32),
     Host,
-    /// The bootstrap port: there is no launchd; every lookup fails.
+    /// The bootstrap port: the VM's stand-in for launchd
+    /// ([`super::bootstrap`]).
     Bootstrap,
     /// A semaphore (`semaphore_create`).
     Semaphore(Arc<Semaphore>),
@@ -82,7 +96,7 @@ pub(super) enum Kobj {
 #[derive(Debug)]
 pub(super) struct Semaphore {
     pub(super) count: Mutex<i64>,
-    pub(super) chan: crate::kernel::futex::FutexKey,
+    pub(super) chan: FutexKey,
 }
 
 impl Semaphore {
@@ -94,6 +108,37 @@ impl Semaphore {
     }
 }
 
+/// What a port keeps of the rights to it, and the notifications asked of
+/// it.
+#[derive(Debug, Default)]
+pub(super) struct Rights {
+    /// Send rights to it, wherever they are (a name holding any number of
+    /// references is one).
+    pub(super) srights: u32,
+    /// Send rights made from its receive right (`MAKE_SEND`).
+    pub(super) mscount: u32,
+    /// Send-once rights made from its receive right and not yet used or
+    /// dropped.
+    pub(super) sorights: u32,
+    /// A no-more-senders request: the make-send count it wants reached,
+    /// and the send-once right it goes to.
+    pub(super) nsrequest: Option<(u32, Right)>,
+    /// A port-destroyed request: where its receive right goes instead of
+    /// dying.
+    pub(super) pdrequest: Option<Right>,
+    /// Dead-name requests on names for it.
+    pub(super) dnrequests: Vec<Arc<DnRequest>>,
+}
+
+/// A dead-name request: a task's name for a port, and the send-once right
+/// the notification goes to (taken when it goes, or when the name is
+/// deleted first: then a port-deleted notification).
+#[derive(Debug)]
+pub(super) struct DnRequest {
+    pub(super) name: u32,
+    pub(super) notify: Mutex<Option<Right>>,
+}
+
 /// A port: a queue, or a kernel object.
 #[derive(Debug)]
 pub(super) struct Port {
@@ -103,14 +148,18 @@ pub(super) struct Port {
     pub(super) context: Mutex<u64>,
     /// Its receive right is gone: messages to it are dropped, its send
     /// rights are dead names.
-    pub(super) dead: std::sync::atomic::AtomicBool,
+    pub(super) dead: AtomicBool,
     /// Where threads receiving from it park.
-    pub(super) chan: crate::kernel::futex::FutexKey,
-    /// Where threads receiving from the port sets it's in park.
-    pub(super) sets: Mutex<Vec<crate::kernel::futex::FutexKey>>,
+    pub(super) chan: FutexKey,
+    /// Where threads receiving from the port sets it's in, and kqueue
+    /// waiters and workqueue threads watching it (or a set it's in), park:
+    /// woken when it has a message.
+    pub(super) sets: Mutex<Vec<FutexKey>>,
     /// A Mach timer port's (`mk_timer_create`) deadline when armed, in
     /// `mach_absolute_time` units; `None` for any other port.
     pub(super) timer: Option<Mutex<Option<u64>>>,
+    /// The rights to it and the notifications asked of it.
+    pub(super) rights: Mutex<Rights>,
 }
 
 /// A port set: ports received from together (`MACH_PORT_RIGHT_PORT_SET`).
@@ -119,7 +168,9 @@ pub(super) struct PortSet {
     /// Its members, with their names in the task's space.
     pub(super) members: Mutex<Vec<(u32, Arc<Port>)>>,
     /// Where threads receiving from it park.
-    pub(super) chan: crate::kernel::futex::FutexKey,
+    pub(super) chan: FutexKey,
+    /// Kqueue waiters watching it: each member wakes them too.
+    pub(super) watchers: Mutex<Vec<FutexKey>>,
 }
 
 impl PortSet {
@@ -142,12 +193,34 @@ pub(super) enum Source {
     Set(Arc<PortSet>),
 }
 
+/// Add `key` to `list` unless it's there.
+fn add_key(list: &Mutex<Vec<FutexKey>>, key: FutexKey) {
+    let mut l = list.lock().unwrap();
+    if !l.contains(&key) {
+        l.push(key);
+    }
+}
+
 impl Source {
     /// Where its receivers park.
-    pub(super) fn chan(&self) -> crate::kernel::futex::FutexKey {
+    pub(super) fn chan(&self) -> FutexKey {
         match self {
             Self::Port(p) => p.chan,
             Self::Set(s) => s.chan,
+        }
+    }
+
+    /// Have a message to it (to a member, for a set) wake `key` too: a
+    /// kqueue's waiters, a workqueue's idle threads.
+    pub(super) fn watch(&self, key: FutexKey) {
+        match self {
+            Self::Port(p) => add_key(&p.sets, key),
+            Self::Set(s) => {
+                add_key(&s.watchers, key);
+                for (_, p) in s.members.lock().unwrap().iter() {
+                    add_key(&p.sets, key);
+                }
+            }
         }
     }
 
@@ -185,28 +258,30 @@ impl Source {
 
 impl Port {
     pub(super) fn new(kobj: Option<Kobj>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::bare(kobj, None))
+    }
+
+    fn bare(kobj: Option<Kobj>, timer: Option<Mutex<Option<u64>>>) -> Self {
+        Self {
             kobj,
             queue: Mutex::new(VecDeque::new()),
             context: Mutex::new(0),
-            dead: std::sync::atomic::AtomicBool::new(false),
+            dead: AtomicBool::new(false),
             chan: super::wait::channel(),
             sets: Mutex::new(Vec::new()),
-            timer: None,
-        })
+            timer,
+            rights: Mutex::new(Rights::default()),
+        }
     }
 
     /// A new Mach timer port (`mk_timer_create`), disarmed.
     pub(super) fn new_timer() -> Arc<Self> {
-        Arc::new(Self {
-            kobj: None,
-            queue: Mutex::new(VecDeque::new()),
-            context: Mutex::new(0),
-            dead: std::sync::atomic::AtomicBool::new(false),
-            chan: super::wait::channel(),
-            sets: Mutex::new(Vec::new()),
-            timer: Some(Mutex::new(None)),
-        })
+        Arc::new(Self::bare(None, Some(Mutex::new(None))))
+    }
+
+    /// Whether its receive right is gone.
+    pub(super) fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
     }
 
     /// A timer port past its deadline gets its expiry message
@@ -222,15 +297,7 @@ impl Port {
             *armed = None;
             let mut q = self.queue.lock().unwrap();
             if q.is_empty() {
-                q.push_back(Kmsg {
-                    complex: false,
-                    dest_kind: disp::PORT_SEND,
-                    id: 0,
-                    reply: None,
-                    descs: Vec::new(),
-                    data: vec![0; 24],
-                    sender: [0; 5],
-                });
+                q.push_back(Kmsg::new(0, vec![0; 24], disp::PORT_SEND));
             }
         }
     }
@@ -238,6 +305,96 @@ impl Port {
     /// When an armed timer port fires (`mach_absolute_time` units).
     pub(super) fn timer_deadline(&self) -> Option<u64> {
         *self.timer.as_ref()?.lock().unwrap()
+    }
+
+    /// A new send right to it, copied from one held (or the kernel's own,
+    /// for a kernel port).
+    pub(super) fn send_right(self: &Arc<Self>) -> Right {
+        self.rights.lock().unwrap().srights += 1;
+        Right::new(Arc::clone(self), disp::PORT_SEND)
+    }
+
+    /// A send right made from its receive right (`MAKE_SEND`).
+    pub(super) fn make_send(self: &Arc<Self>) -> Right {
+        let mut r = self.rights.lock().unwrap();
+        r.srights += 1;
+        r.mscount = r.mscount.wrapping_add(1);
+        drop(r);
+        Right::new(Arc::clone(self), disp::PORT_SEND)
+    }
+
+    /// A send-once right made from its receive right (`MAKE_SEND_ONCE`).
+    pub(super) fn make_send_once(self: &Arc<Self>) -> Right {
+        self.rights.lock().unwrap().sorights += 1;
+        Right::new(Arc::clone(self), disp::PORT_SEND_ONCE)
+    }
+
+    /// One send right fewer: with none left, the no-more-senders
+    /// notification asked for goes.
+    pub(super) fn release_send(&self) {
+        let fire = {
+            let mut r = self.rights.lock().unwrap();
+            r.srights = r.srights.saturating_sub(1);
+            if r.srights == 0 && !self.is_dead() {
+                r.nsrequest.take().map(|(_, to)| (to, r.mscount))
+            } else {
+                None
+            }
+        };
+        if let Some((to, mscount)) = fire {
+            notify::no_senders(to, mscount);
+        }
+    }
+
+    /// A send-once right to it dropped unused: a send-once notification
+    /// goes to it (through that right), as XNU's `ipc_notify_send_once`.
+    fn release_send_once(self: &Arc<Self>) {
+        if !self.is_dead() && self.kobj.is_none() {
+            // The notification itself takes over the outstanding right.
+            notify::send_once(Right::new(Arc::clone(self), disp::PORT_SEND_ONCE));
+        } else {
+            self.used_send_once();
+        }
+    }
+
+    /// A send-once right to it was used (a message went through it).
+    pub(super) fn used_send_once(&self) {
+        let mut r = self.rights.lock().unwrap();
+        r.sorights = r.sorights.saturating_sub(1);
+    }
+
+    /// Its receive right is destroyed: with a port-destroyed request it
+    /// goes there instead (with its queue); otherwise the port dies — its
+    /// messages are destroyed, the dead-name requests on it fire, and the
+    /// rights to it become dead names.
+    pub(super) fn destroy_receive(self: &Arc<Self>) {
+        let mut r = self.rights.lock().unwrap();
+        if self.is_dead() {
+            return;
+        }
+        if let Some(to) = r.pdrequest.take() {
+            drop(r);
+            notify::port_destroyed(to, Right::new(Arc::clone(self), disp::PORT_RECEIVE));
+            return;
+        }
+        // Serialize death with registering or cancelling a request. Each
+        // name with a request at this instant gets one extra dead uref.
+        self.dead.store(true, Ordering::Release);
+        let dns = std::mem::take(&mut r.dnrequests);
+        let ns = r.nsrequest.take();
+        drop(r);
+        // Outside the locks: dropping them releases the rights they carry.
+        let queued = std::mem::take(&mut *self.queue.lock().unwrap());
+        drop(queued);
+        drop(ns);
+        for d in dns {
+            let to = d.notify.lock().unwrap().take();
+            if let Some(to) = to {
+                notify::dead_name(to, d.name);
+            }
+        }
+        // Whoever receives from it, or watches it, looks again.
+        notify::wake_port(self);
     }
 }
 
@@ -247,15 +404,102 @@ pub(super) fn host_port() -> Arc<Port> {
     Arc::clone(HOST.get_or_init(|| Port::new(Some(Kobj::Host))))
 }
 
-/// A right in transit, or held.
-#[derive(Debug, Clone)]
+/// A right held outside any name: in a message in transit, or by the
+/// kernel. Dropping it releases it (a send right one fewer, a send-once
+/// right's notification, a receive right's port destroyed) unless it was
+/// [settled](Right::settle) — moved under a name, or used.
+#[derive(Debug)]
 pub(super) struct Right {
     pub(super) port: Arc<Port>,
     /// `disp::PORT_RECEIVE`, `PORT_SEND` or `PORT_SEND_ONCE`.
     pub(super) kind: u32,
+    armed: bool,
+}
+
+impl Right {
+    /// A right already counted by the port (made, copied or taken out of a
+    /// name).
+    pub(super) fn new(port: Arc<Port>, kind: u32) -> Self {
+        Self {
+            port,
+            kind,
+            armed: true,
+        }
+    }
+
+    /// It has found a holder (a name took it over, or a message went
+    /// through it): dropping it releases nothing. Its port.
+    pub(super) fn settle(mut self) -> Arc<Port> {
+        self.armed = false;
+        Arc::clone(&self.port)
+    }
+
+    /// Another send right to its port (as `COPY_SEND` makes).
+    pub(super) fn copy_send(&self) -> Self {
+        self.port.send_right()
+    }
+}
+
+impl Drop for Right {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match self.kind {
+            disp::PORT_SEND => self.port.release_send(),
+            disp::PORT_SEND_ONCE => self.port.release_send_once(),
+            _ => self.port.destroy_receive(),
+        }
+    }
+}
+
+/// The destination right stays counted while a message is queued. A
+/// send-once right has already been used, even if the message is discarded.
+/// The queue belongs to the port, so keep only a weak reference back to it.
+#[derive(Debug)]
+pub(super) struct Destination {
+    port: Weak<Port>,
+    once: bool,
+}
+
+impl Destination {
+    pub(super) fn new(to: Right) -> Self {
+        let once = to.kind == disp::PORT_SEND_ONCE;
+        Self {
+            port: Arc::downgrade(&to.settle()),
+            once,
+        }
+    }
+}
+
+impl Drop for Destination {
+    fn drop(&mut self) {
+        if let Some(p) = self.port.upgrade() {
+            if self.once {
+                p.used_send_once();
+            } else {
+                p.release_send();
+            }
+        }
+    }
 }
 
 impl Kmsg {
+    /// A simple message with id `id` and inline `data`, received as sent
+    /// through a right of kind `dest_kind`.
+    pub(super) fn new(id: i32, data: Vec<u8>, dest_kind: u32) -> Self {
+        Self {
+            complex: false,
+            dest_kind,
+            dest: None,
+            id,
+            reply: None,
+            descs: Vec::new(),
+            data,
+            sender: [0; 5],
+        }
+    }
+
     /// Its size as received (`msgh_size`: header, descriptors, inline data;
     /// no trailer).
     pub(super) fn size(&self) -> usize {
@@ -277,6 +521,9 @@ pub(super) struct Kmsg {
     /// The kind of right it was sent with (`disp::PORT_SEND` or
     /// `PORT_SEND_ONCE`): its receiver's `msgh_local_port` disposition.
     pub(super) dest_kind: u32,
+    /// That right, held until the message is received (a send right then
+    /// released, a send-once right used), or destroyed with it.
+    pub(super) dest: Option<Destination>,
     pub(super) id: i32,
     /// The reply right (the sender's `msgh_local_port`).
     pub(super) reply: Option<Right>,
@@ -300,15 +547,18 @@ pub(super) enum Desc {
 }
 
 /// One name of a task's space: the rights it holds there.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct Entry {
     pub(super) port: Option<Arc<Port>>,
     pub(super) receive: bool,
-    /// Send-right user references.
+    /// Send-right user references (all of them one send right of the
+    /// port's count).
     pub(super) send: u32,
     pub(super) send_once: u32,
     pub(super) dead: u32,
     pub(super) set: bool,
+    /// Its dead-name request, if one is registered.
+    pub(super) dn: Option<Arc<DnRequest>>,
 }
 
 impl Entry {
@@ -320,6 +570,7 @@ impl Entry {
             send_once: 0,
             dead: 0,
             set: false,
+            dn: None,
         }
     }
 
@@ -339,6 +590,9 @@ impl Entry {
         }
         if self.dead > 0 {
             t |= ptype::DEAD_NAME;
+        }
+        if self.dn.is_some() {
+            t |= ptype::DNREQUEST;
         }
         t
     }
@@ -363,6 +617,8 @@ pub(super) struct Space {
 /// `kern_return_t`s the port calls give.
 pub(super) mod kr {
     pub const SUCCESS: u64 = 0;
+    pub const INVALID_ARGUMENT: u64 = 4;
+    pub const RIGHT_EXISTS: u64 = 12;
     pub const NAME_EXISTS: u64 = 13;
     pub const INVALID_NAME: u64 = 15;
     pub const INVALID_RIGHT: u64 = 17;
@@ -379,20 +635,15 @@ impl Space {
     /// A space holding the task's, the main thread's and the host's ports
     /// at the names the loader told the task (`load::TASK_SELF_NAME`...).
     pub(super) fn new(task: &Arc<Port>, thread: &Arc<Port>) -> Self {
-        let mut s = Self {
-            next: 0x1000,
-            ..Self::default()
-        };
+        let mut s = Self::default();
+        s.next = 0x1000;
         use crate::darwin::load::{HOST_SELF_NAME, TASK_SELF_NAME, THREAD_SELF_NAME};
         for (name, port) in [
             (TASK_SELF_NAME, Arc::clone(task)),
             (THREAD_SELF_NAME, Arc::clone(thread)),
             (HOST_SELF_NAME, host_port()),
         ] {
-            s.by_port.insert(key(&port), name);
-            let mut e = Entry::empty(Some(port));
-            e.send = 1;
-            s.names.insert(name, e);
+            s.put(name, port.send_right());
         }
         s
     }
@@ -424,8 +675,32 @@ impl Space {
         }
     }
 
-    pub(super) fn get(&self, name: u32) -> Option<&Entry> {
+    /// The rights `name` holds, a name whose port died seen as the dead
+    /// name it now is.
+    pub(super) fn get(&mut self, name: u32) -> Option<&Entry> {
+        self.check(name);
         self.names.get(&name)
+    }
+
+    /// If `name`'s port died, it's a dead name now: its send and send-once
+    /// references are dead-name ones (one more for a dead-name
+    /// notification that went), as XNU's `ipc_right_check` makes them.
+    fn check(&mut self, name: u32) {
+        let Some(e) = self.names.get_mut(&name) else {
+            return;
+        };
+        if e.receive || !e.port.as_ref().is_some_and(|p| p.is_dead()) {
+            return;
+        }
+        let port = e.port.take().expect("checked");
+        let fired = e.dn.take().is_some();
+        e.dead += e.send + e.send_once + u32::from(fired);
+        e.send = 0;
+        e.send_once = 0;
+        if self.by_port.get(&key(&port)) == Some(&name) {
+            self.by_port.remove(&key(&port));
+        }
+        self.forget_if_unused(name);
     }
 
     /// The task's port for kernel object `kobj` of its own (the task's,
@@ -443,6 +718,36 @@ impl Space {
             .map(|(&n, _)| n)
     }
 
+    /// Put `right` under `name` (free, or this port's name here already).
+    fn put(&mut self, name: u32, right: Right) {
+        let k = key(&right.port);
+        let e = self
+            .names
+            .entry(name)
+            .or_insert_with(|| Entry::empty(Some(Arc::clone(&right.port))));
+        match right.kind {
+            disp::PORT_SEND_ONCE => {
+                e.send_once += 1;
+                right.settle();
+            }
+            disp::PORT_RECEIVE => {
+                e.receive = true;
+                self.by_port.insert(k, name);
+                right.settle();
+            }
+            _ => {
+                e.send = e.send.saturating_add(1);
+                self.by_port.insert(k, name);
+                if e.send == 1 {
+                    // The name holds the port's count of it now.
+                    right.settle();
+                }
+                // Otherwise the name had one: this one merges into it
+                // (dropped, one fewer).
+            }
+        }
+    }
+
     /// A new port with its receive right (and `send` send rights) under a
     /// fresh name, or under `want` if it's given and free.
     pub(super) fn allocate(
@@ -458,11 +763,10 @@ impl Space {
             None => self.fresh(),
         };
         let port = Port::new(kobj);
-        self.by_port.insert(key(&port), name);
-        let mut e = Entry::empty(Some(port));
-        e.receive = true;
-        e.send = send;
-        self.names.insert(name, e);
+        self.put(name, Right::new(Arc::clone(&port), disp::PORT_RECEIVE));
+        for _ in 0..send {
+            self.put(name, port.make_send());
+        }
         Ok(name)
     }
 
@@ -477,6 +781,7 @@ impl Space {
                 Arc::new(PortSet {
                     members: Mutex::new(Vec::new()),
                     chan: super::wait::channel(),
+                    watchers: Mutex::new(Vec::new()),
                 }),
             );
         } else {
@@ -486,13 +791,10 @@ impl Space {
         name
     }
 
-    /// A receive right to `port` under a fresh name.
+    /// A receive right to `port` (a new one) under a fresh name.
     pub(super) fn insert_receive(&mut self, port: Arc<Port>) -> u32 {
         let name = self.fresh();
-        self.by_port.insert(key(&port), name);
-        let mut e = Entry::empty(Some(port));
-        e.receive = true;
-        self.names.insert(name, e);
+        self.put(name, Right::new(port, disp::PORT_RECEIVE));
         name
     }
 
@@ -521,19 +823,27 @@ impl Space {
             }
         };
         if !only_into {
-            for s in self.sets.values() {
-                s.members.lock().unwrap().retain(|(n, _)| *n != member);
-                port.sets.lock().unwrap().retain(|c| *c != s.chan);
-            }
+            self.leave_sets(member, &port);
         }
         if let Some(s) = into {
             let mut m = s.members.lock().unwrap();
             if !m.iter().any(|(n, _)| *n == member) {
                 m.push((member, Arc::clone(&port)));
-                port.sets.lock().unwrap().push(s.chan);
+                add_key(&port.sets, s.chan);
+                for w in s.watchers.lock().unwrap().iter() {
+                    add_key(&port.sets, *w);
+                }
             }
         }
         kr::SUCCESS
+    }
+
+    /// Take `member` (`port`) out of every set it's in.
+    fn leave_sets(&self, member: u32, port: &Arc<Port>) {
+        for s in self.sets.values() {
+            s.members.lock().unwrap().retain(|(n, _)| *n != member);
+            port.sets.lock().unwrap().retain(|c| *c != s.chan);
+        }
     }
 
     /// `mach_port_extract_member(member, set)`.
@@ -555,9 +865,8 @@ impl Space {
 
     /// Take `right` into the space: its name here.
     pub(super) fn insert(&mut self, right: Right) -> u32 {
-        if right.port.dead.load(std::sync::atomic::Ordering::Acquire)
-            && right.kind != disp::PORT_RECEIVE
-        {
+        if right.port.is_dead() && right.kind != disp::PORT_RECEIVE {
+            right.settle();
             let name = self.fresh();
             let mut e = Entry::empty(None);
             e.dead = 1;
@@ -566,28 +875,15 @@ impl Space {
         }
         if right.kind == disp::PORT_SEND_ONCE {
             let name = self.fresh();
-            let mut e = Entry::empty(Some(right.port));
-            e.send_once = 1;
-            self.names.insert(name, e);
+            self.put(name, right);
             return name;
         }
         let k = key(&right.port);
         let name = match self.by_port.get(&k) {
             Some(&n) if self.names.contains_key(&n) => n,
-            _ => {
-                let n = self.fresh();
-                self.by_port.insert(k, n);
-                self.names
-                    .insert(n, Entry::empty(Some(Arc::clone(&right.port))));
-                n
-            }
+            _ => self.fresh(),
         };
-        let e = self.names.get_mut(&name).expect("just named");
-        if right.kind == disp::PORT_RECEIVE {
-            e.receive = true;
-        } else {
-            e.send = e.send.saturating_add(1);
-        }
+        self.put(name, right);
         name
     }
 
@@ -597,40 +893,47 @@ impl Space {
         if name == 0 || name == u32::MAX {
             return Ok(None);
         }
+        self.check(name);
         let e = self.names.get_mut(&name).ok_or(kr::INVALID_NAME)?;
         let Some(port) = e.port.clone() else {
             // A dead name: what it sends is a dead right.
             return if e.dead > 0 {
+                if matches!(disposition, disp::MOVE_SEND | disp::MOVE_SEND_ONCE) {
+                    e.dead -= 1;
+                    self.forget_if_unused(name);
+                }
                 Ok(None)
             } else {
                 Err(kr::INVALID_RIGHT)
             };
         };
-        let kind = match disposition {
-            disp::COPY_SEND if e.send > 0 => disp::PORT_SEND,
-            disp::MOVE_SEND if e.send > 0 => {
+        let right = match disposition {
+            disp::COPY_SEND if e.send > 0 => port.send_right(),
+            disp::MOVE_SEND if e.send > 1 => {
                 e.send -= 1;
-                disp::PORT_SEND
+                port.send_right()
             }
-            disp::MAKE_SEND if e.receive => disp::PORT_SEND,
-            disp::MAKE_SEND_ONCE if e.receive => disp::PORT_SEND_ONCE,
+            disp::MOVE_SEND if e.send == 1 => {
+                // The name's send right itself leaves.
+                e.send = 0;
+                Right::new(Arc::clone(&port), disp::PORT_SEND)
+            }
+            disp::MAKE_SEND if e.receive => port.make_send(),
+            disp::MAKE_SEND_ONCE if e.receive => port.make_send_once(),
             disp::MOVE_SEND_ONCE if e.send_once > 0 => {
                 e.send_once -= 1;
-                disp::PORT_SEND_ONCE
+                Right::new(Arc::clone(&port), disp::PORT_SEND_ONCE)
             }
             disp::MOVE_RECEIVE if e.receive => {
                 e.receive = false;
-                disp::PORT_RECEIVE
+                self.leave_sets(name, &port);
+                Right::new(Arc::clone(&port), disp::PORT_RECEIVE)
             }
             // (A send right asked to be copied as send-once, and the like.)
             _ => return Err(kr::INVALID_RIGHT),
         };
-        let unused = e.unused();
-        if unused {
-            self.names.remove(&name);
-            self.by_port.remove(&key(&port));
-        }
-        Ok(Some(Right { port, kind }))
+        self.forget_if_unused(name);
+        Ok(Some(right))
     }
 
     /// The port `name` holds the receive right of.
@@ -643,57 +946,118 @@ impl Space {
     pub(super) fn send_port(&self, name: u32) -> Option<Arc<Port>> {
         let e = self.names.get(&name)?;
         if e.send > 0 || e.send_once > 0 {
-            e.port.clone()
+            e.port.clone().filter(|p| !p.is_dead())
         } else {
             None
         }
     }
 
+    /// `name`'s send references become `n`: with none left the name no
+    /// longer holds a send right (one fewer for the port).
+    fn set_send(&mut self, name: u32, n: u32) {
+        let Some(e) = self.names.get_mut(&name) else {
+            return;
+        };
+        let had = e.send > 0;
+        e.send = n;
+        if had && n == 0 {
+            let port = e.port.clone();
+            if !e.receive
+                && let Some(p) = &port
+                && self.by_port.get(&key(p)) == Some(&name)
+            {
+                self.by_port.remove(&key(p));
+            }
+            if let Some(p) = port {
+                p.release_send();
+            }
+        }
+    }
+
+    /// `name`'s receive right is destroyed (`mach_port_mod_refs(RECEIVE,
+    /// -1)`, `mach_port_destruct`, `mach_port_destroy`).
+    fn drop_receive(&mut self, name: u32) {
+        let Some(e) = self.names.get_mut(&name) else {
+            return;
+        };
+        if !e.receive {
+            return;
+        }
+        e.receive = false;
+        if let Some(p) = e.port.clone() {
+            self.leave_sets(name, &p);
+            p.destroy_receive();
+        }
+        // Its send rights under the same name are dead names now.
+        self.check(name);
+    }
+
     /// `mach_port_mod_refs(name, right, delta)`.
     pub(super) fn mod_refs(&mut self, name: u32, which: u64, delta: i32) -> u64 {
+        self.check(name);
         let Some(e) = self.names.get_mut(&name) else {
             return kr::INVALID_NAME;
         };
-        let adjust = |v: &mut u32| -> u64 {
-            let n = i64::from(*v) + i64::from(delta);
+        let adjust = |v: u32| -> Result<u32, u64> {
+            let n = i64::from(v) + i64::from(delta);
             if n < 0 {
-                return kr::INVALID_VALUE;
+                return Err(kr::INVALID_VALUE);
             }
             if n > i64::from(u16::MAX) {
-                return kr::UREFS_OVERFLOW;
+                return Err(kr::UREFS_OVERFLOW);
             }
-            *v = n as u32;
-            kr::SUCCESS
+            Ok(n as u32)
         };
         let r = match which {
             right::SEND => {
                 if e.send == 0 && delta != 0 {
                     return kr::INVALID_RIGHT;
                 }
-                adjust(&mut e.send)
+                match adjust(e.send) {
+                    Ok(n) => {
+                        self.set_send(name, n);
+                        kr::SUCCESS
+                    }
+                    Err(k) => k,
+                }
             }
             right::SEND_ONCE => {
                 if e.send_once == 0 {
                     return kr::INVALID_RIGHT;
                 }
-                adjust(&mut e.send_once)
+                match delta {
+                    0 => kr::SUCCESS,
+                    -1 => {
+                        e.send_once -= 1;
+                        if let Some(p) = e.port.clone() {
+                            p.release_send_once();
+                        }
+                        kr::SUCCESS
+                    }
+                    _ => kr::INVALID_VALUE,
+                }
             }
             right::DEAD_NAME => {
                 if e.dead == 0 {
                     return kr::INVALID_RIGHT;
                 }
-                adjust(&mut e.dead)
+                match adjust(e.dead) {
+                    Ok(n) => {
+                        e.dead = n;
+                        kr::SUCCESS
+                    }
+                    Err(k) => k,
+                }
             }
             right::RECEIVE => {
                 if !e.receive {
                     return kr::INVALID_RIGHT;
                 }
+                if !(-1..=0).contains(&delta) {
+                    return kr::INVALID_VALUE;
+                }
                 if delta < 0 {
-                    e.receive = false;
-                    if let Some(p) = &e.port {
-                        p.dead.store(true, std::sync::atomic::Ordering::Release);
-                        p.queue.lock().unwrap().clear();
-                    }
+                    self.drop_receive(name);
                 }
                 kr::SUCCESS
             }
@@ -703,6 +1067,7 @@ impl Space {
                 }
                 if delta < 0 {
                     e.set = false;
+                    self.sets.remove(&name);
                 }
                 kr::SUCCESS
             }
@@ -715,13 +1080,18 @@ impl Space {
     /// `mach_port_deallocate(name)`: one send, send-once or dead-name
     /// reference fewer.
     pub(super) fn deallocate(&mut self, name: u32) -> u64 {
+        self.check(name);
         let Some(e) = self.names.get_mut(&name) else {
             return kr::INVALID_NAME;
         };
         if e.send > 0 {
-            e.send -= 1;
+            let n = e.send - 1;
+            self.set_send(name, n);
         } else if e.send_once > 0 {
             e.send_once -= 1;
+            if let Some(p) = e.port.clone() {
+                p.release_send_once();
+            }
         } else if e.dead > 0 {
             e.dead -= 1;
         } else {
@@ -734,18 +1104,18 @@ impl Space {
     /// `mach_port_destruct(name, srdelta, guard)`: the receive right goes
     /// (the port dies), and `srdelta` send rights with it.
     pub(super) fn destruct(&mut self, name: u32, srdelta: i32) -> u64 {
-        let Some(e) = self.names.get_mut(&name) else {
+        let Some(e) = self.names.get(&name) else {
             return kr::INVALID_NAME;
         };
         if !e.receive {
             return kr::INVALID_RIGHT;
         }
-        e.receive = false;
-        e.send = (i64::from(e.send) + i64::from(srdelta)).max(0) as u32;
-        if let Some(p) = &e.port {
-            p.dead.store(true, std::sync::atomic::Ordering::Release);
-            p.queue.lock().unwrap().clear();
+        if srdelta > 0 || srdelta.unsigned_abs() > e.send {
+            return kr::INVALID_VALUE;
         }
+        let send = e.send - srdelta.unsigned_abs();
+        self.set_send(name, send);
+        self.drop_receive(name);
         self.forget_if_unused(name);
         kr::SUCCESS
     }
@@ -753,54 +1123,262 @@ impl Space {
     /// `mach_port_insert_right(name, poly, disposition)`: give the task (it's
     /// this space) a right to the port `poly` names, under `name`.
     pub(super) fn insert_right(&mut self, name: u32, poly: u32, disposition: u32) -> u64 {
-        if name != poly {
-            // Rights under another name: only for a port it doesn't hold.
-            let right = match self.take(poly, disposition) {
-                Ok(Some(r)) => r,
-                Ok(None) => return kr::INVALID_CAPABILITY,
-                Err(e) => return e,
-            };
-            if self.names.contains_key(&name) || self.by_port.contains_key(&key(&right.port)) {
+        if name == 0 || name == u32::MAX {
+            return kr::INVALID_VALUE;
+        }
+        let right = match self.take(poly, disposition) {
+            Ok(Some(r)) => r,
+            Ok(None) => return kr::INVALID_CAPABILITY,
+            Err(e) => return e,
+        };
+        self.insert_right_at(name, right)
+    }
+
+    /// Put `right` under `name`, as `mach_port_insert_right` does: a name
+    /// free (and the port named nowhere else here), or this port's name.
+    pub(super) fn insert_right_at(&mut self, name: u32, right: Right) -> u64 {
+        if name == 0 || name == u32::MAX {
+            return kr::INVALID_VALUE;
+        }
+        self.check(name);
+        let here = self.by_port.get(&key(&right.port)).copied();
+        match self.names.get(&name) {
+            // The name is another port's.
+            Some(e)
+                if e.send_once != 0
+                    || right.kind == disp::PORT_SEND_ONCE
+                    || !e.port.as_ref().is_some_and(|p| Arc::ptr_eq(p, &right.port)) =>
+            {
                 return kr::NAME_EXISTS;
             }
-            self.by_port.insert(key(&right.port), name);
-            let mut e = Entry::empty(Some(right.port));
-            match right.kind {
-                disp::PORT_SEND_ONCE => e.send_once = 1,
-                disp::PORT_RECEIVE => e.receive = true,
-                _ => e.send = 1,
+            // The port has another name here (only a send-once right gets
+            // a name of its own).
+            None if here.is_some() && right.kind != disp::PORT_SEND_ONCE => {
+                return kr::RIGHT_EXISTS;
             }
-            self.names.insert(name, e);
-            return kr::SUCCESS;
+            _ => {}
         }
-        let Some(e) = self.names.get_mut(&name) else {
-            return kr::INVALID_NAME;
-        };
-        match disposition {
-            disp::MAKE_SEND if e.receive => e.send = e.send.saturating_add(1),
-            disp::COPY_SEND | disp::MOVE_SEND if e.send > 0 => {
-                if disposition == disp::COPY_SEND {
-                    e.send = e.send.saturating_add(1);
-                }
-            }
-            disp::MAKE_SEND_ONCE if e.receive => e.send_once = e.send_once.saturating_add(1),
-            _ => return kr::INVALID_RIGHT,
-        }
+        self.put(name, right);
         kr::SUCCESS
     }
 
-    fn forget_if_unused(&mut self, name: u32) {
-        if let Some(e) = self.names.get(&name)
-            && e.unused()
+    /// Ask for notification `msgid` about `name` (`sync` as
+    /// `mach_port_request_notification` takes it), sent through `notify` (a
+    /// send-once right; `None` cancels): the previous request's right.
+    pub(super) fn request_notification(
+        &mut self,
+        name: u32,
+        msgid: i32,
+        sync: u32,
+        notify: Option<Right>,
+    ) -> Result<Option<Right>, u64> {
+        if notify
+            .as_ref()
+            .is_some_and(|r| r.kind != disp::PORT_SEND_ONCE)
         {
-            if let Some(p) = &e.port {
-                let k = key(p);
-                if self.by_port.get(&k) == Some(&name) {
-                    self.by_port.remove(&k);
-                }
-            }
-            self.names.remove(&name);
+            return Err(kr::INVALID_CAPABILITY);
         }
+        self.check(name);
+        let e = self.names.get_mut(&name).ok_or(kr::INVALID_NAME)?;
+        match msgid {
+            // A send-possible request is a dead-name request too (XNU keeps
+            // them in the same table, and a port's death answers both with
+            // a dead-name notification); queues here have no limit, so
+            // the send-possible notification itself never has to go.
+            notify::id::DEAD_NAME | notify::id::SEND_POSSIBLE => {
+                let Some(port) = e.port.clone() else {
+                    // Dead already: at once if `sync` says so (the name one
+                    // reference more for it), else refused.
+                    if e.dead == 0 {
+                        return Err(kr::INVALID_RIGHT);
+                    }
+                    if sync == 0 {
+                        return Err(kr::INVALID_ARGUMENT);
+                    }
+                    if let Some(to) = notify {
+                        e.dead += 1;
+                        notify::dead_name(to, name);
+                    }
+                    return Ok(None);
+                };
+                if e.send == 0 && e.send_once == 0 && !e.receive {
+                    return Err(kr::INVALID_RIGHT);
+                }
+                let mut rights = port.rights.lock().unwrap();
+                if port.is_dead() {
+                    // It died between check() and taking the lock. Retry
+                    // as a dead name, including the old request's uref.
+                    drop(rights);
+                    return self.request_notification(name, msgid, sync, notify);
+                }
+                let previous = e.dn.take().and_then(|d| {
+                    rights.dnrequests.retain(|r| !Arc::ptr_eq(r, &d));
+                    d.notify.lock().unwrap().take()
+                });
+                if let Some(to) = notify {
+                    let d = Arc::new(DnRequest {
+                        name,
+                        notify: Mutex::new(Some(to)),
+                    });
+                    e.dn = Some(Arc::clone(&d));
+                    rights.dnrequests.push(d);
+                }
+                Ok(previous)
+            }
+            notify::id::NO_SENDERS => {
+                let Some(port) = e.port.clone().filter(|_| e.receive) else {
+                    return Err(kr::INVALID_RIGHT);
+                };
+                let mut r = port.rights.lock().unwrap();
+                let previous = r.nsrequest.take().map(|(_, to)| to);
+                if let Some(to) = notify {
+                    if r.srights == 0 && r.mscount >= sync {
+                        let mscount = r.mscount;
+                        drop(r);
+                        notify::no_senders(to, mscount);
+                    } else {
+                        r.nsrequest = Some((sync, to));
+                    }
+                }
+                Ok(previous)
+            }
+            notify::id::PORT_DESTROYED => {
+                let Some(port) = e.port.clone().filter(|_| e.receive) else {
+                    return Err(kr::INVALID_RIGHT);
+                };
+                if sync != 0 {
+                    return Err(kr::INVALID_VALUE);
+                }
+                let mut r = port.rights.lock().unwrap();
+                let previous = r.pdrequest.take();
+                r.pdrequest = notify;
+                Ok(previous)
+            }
+            _ => Err(kr::INVALID_VALUE),
+        }
+    }
+
+    /// The port `name` holds the receive right of: its receive status
+    /// (`mach_port_status_t`'s words).
+    pub(super) fn receive_status(&mut self, name: u32) -> Result<[u32; 10], u64> {
+        let port = self.receive_port(name).ok_or(kr::INVALID_RIGHT)?;
+        let set = self
+            .sets
+            .iter()
+            .find(|(_, s)| {
+                s.members
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, p)| Arc::ptr_eq(p, &port))
+            })
+            .map_or(0, |(&n, _)| n);
+        let queued = port.queue.lock().unwrap().len() as u32;
+        let r = port.rights.lock().unwrap();
+        // pset, seqno, mscount, qlimit, msgcount, sorights, srights,
+        // pdrequest, nsrequest, flags.
+        Ok([
+            set,
+            0,
+            r.mscount,
+            5,
+            queued,
+            r.sorights,
+            u32::from(r.srights > 0),
+            u32::from(r.pdrequest.is_some()),
+            u32::from(r.nsrequest.is_some()),
+            0,
+        ])
+    }
+
+    /// `name` holds nothing any more: it goes, and a dead-name request on
+    /// it with it (a port-deleted notification).
+    fn forget_if_unused(&mut self, name: u32) {
+        if !self.names.get(&name).is_some_and(Entry::unused) {
+            return;
+        }
+        let e = self.names.remove(&name).expect("checked");
+        if let Some(p) = &e.port {
+            let k = key(p);
+            if self.by_port.get(&k) == Some(&name) {
+                self.by_port.remove(&k);
+            }
+        }
+        cancel_dn(e);
+    }
+
+    /// `mach_port_destroy` removes all rights under one name.
+    pub(super) fn destroy_name(&mut self, name: u32) -> u64 {
+        let Some(e) = self.names.remove(&name) else {
+            return kr::INVALID_NAME;
+        };
+        if e.set {
+            self.sets.remove(&name);
+        }
+        if let Some(port) = &e.port {
+            if e.receive {
+                self.leave_sets(name, port);
+            }
+            if self.by_port.get(&key(port)) == Some(&name) {
+                self.by_port.remove(&key(port));
+            }
+        }
+        e.release();
+        kr::SUCCESS
+    }
+
+    /// The task is gone (or exec'd a new image): every right it holds is
+    /// released — receive rights destroyed (their ports die), send rights
+    /// one fewer, send-once rights dropped (their notifications), dead-name
+    /// requests cancelled (port-deleted).
+    pub(super) fn destroy(&mut self) {
+        self.by_port.clear();
+        self.sets.clear();
+        for (_, e) in self.names.drain() {
+            e.release();
+        }
+    }
+}
+
+impl Entry {
+    fn release(self) {
+        if let Some(p) = &self.port {
+            if self.receive {
+                p.destroy_receive();
+            }
+            if self.send > 0 {
+                p.release_send();
+            }
+            for _ in 0..self.send_once {
+                p.release_send_once();
+            }
+        }
+        cancel_dn(self);
+    }
+}
+
+impl Drop for Space {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+/// An entry going away with a dead-name request: the request is
+/// cancelled, its right told the name is deleted.
+fn cancel_dn(e: Entry) {
+    let Some(d) = e.dn else {
+        return;
+    };
+    if let Some(p) = &e.port {
+        let mut rights = p.rights.lock().unwrap();
+        if p.is_dead() {
+            return; // Death took the request and will deliver DEAD_NAME.
+        }
+        rights.dnrequests.retain(|r| !Arc::ptr_eq(r, &d));
+    }
+    let to = d.notify.lock().unwrap().take();
+    if let Some(to) = to {
+        notify::port_deleted(to, d.name);
     }
 }
 
@@ -824,6 +1402,11 @@ mod tests {
         )
     }
 
+    fn srights(s: &Space, name: u32) -> u32 {
+        let p = s.names.get(&name).unwrap().port.clone().unwrap();
+        p.rights.lock().unwrap().srights
+    }
+
     #[test]
     fn rights_come_and_go_by_name() {
         let mut s = space(1);
@@ -831,17 +1414,24 @@ mod tests {
         assert_eq!(s.get(n).unwrap().type_bits(), ptype::RECEIVE);
         assert_eq!(s.insert_right(n, n, disp::MAKE_SEND), kr::SUCCESS);
         assert_eq!(s.get(n).unwrap().type_bits(), ptype::RECEIVE | ptype::SEND);
+        assert_eq!(srights(&s, n), 1);
         // A send-once right made for a message, and taken back in elsewhere.
         let once = s.take(n, disp::MAKE_SEND_ONCE).unwrap().unwrap();
         let m = s.insert(once);
         assert_ne!(m, n, "a send-once right has a name of its own");
         assert_eq!(s.deallocate(m), kr::SUCCESS);
         assert!(s.get(m).is_none());
+        // Dropped unused: a send-once notification on the port.
+        let p = s.receive_port(n).unwrap();
+        assert_eq!(p.queue.lock().unwrap().pop_front().unwrap().id, 71);
         // A second send right to the same port is the same name.
         let send = s.take(n, disp::COPY_SEND).unwrap().unwrap();
+        assert_eq!(srights(&s, n), 2, "one under the name, one in transit");
         assert_eq!(s.insert(send), n);
         assert_eq!(s.get(n).unwrap().send, 2);
+        assert_eq!(srights(&s, n), 1, "merged into the name's");
         assert_eq!(s.mod_refs(n, right::SEND, -2), kr::SUCCESS);
+        assert_eq!(srights(&s, n), 0);
         assert_eq!(s.destruct(n, 0), kr::SUCCESS);
         assert!(s.get(n).is_none(), "nothing left under the name");
         assert_eq!(s.deallocate(n), kr::INVALID_NAME);
@@ -849,7 +1439,7 @@ mod tests {
 
     #[test]
     fn the_task_and_host_ports_are_there_from_the_start() {
-        let s = space(7);
+        let mut s = space(7);
         let t = s.get(crate::darwin::load::TASK_SELF_NAME).unwrap();
         assert!(matches!(t.port.as_ref().unwrap().kobj, Some(Kobj::Task(7))));
         assert_eq!(t.type_bits(), ptype::SEND);
@@ -867,5 +1457,133 @@ mod tests {
         assert_eq!(s.destruct(n, 0), kr::SUCCESS);
         let d = s.insert(r);
         assert_eq!(s.get(d).unwrap().type_bits(), ptype::DEAD_NAME);
+    }
+
+    #[test]
+    fn rights_cross_spaces_and_die_with_them() {
+        let (mut a, mut b) = (space(1), space(2));
+        let port = a.allocate(None, 0, None).unwrap();
+        let notify = a.allocate(None, 0, None).unwrap();
+        // b gets a send right; a asks to hear when b's last one goes.
+        let r = a.take(port, disp::MAKE_SEND).unwrap().unwrap();
+        let in_b = b.insert(r);
+        let to = a.take(notify, disp::MAKE_SEND_ONCE).unwrap().unwrap();
+        assert!(
+            a.request_notification(port, notify::id::NO_SENDERS, 1, Some(to))
+                .unwrap()
+                .is_none()
+        );
+        // a's own port for b's: a dead-name request on it.
+        let bport = b.allocate(None, 0, None).unwrap();
+        let r = b.take(bport, disp::MAKE_SEND).unwrap().unwrap();
+        let in_a = a.insert(r);
+        let to = a.take(notify, disp::MAKE_SEND_ONCE).unwrap().unwrap();
+        assert!(
+            a.request_notification(in_a, notify::id::DEAD_NAME, 0, Some(to))
+                .unwrap()
+                .is_none()
+        );
+        assert_ne!(in_b, 0);
+        // b goes: no senders left of a's port, b's port dead.
+        b.destroy();
+        let q = a.receive_port(notify).unwrap();
+        let mut ids: Vec<i32> = q.queue.lock().unwrap().iter().map(|m| m.id).collect();
+        // Unrelated names are released in arbitrary order.
+        ids.sort_unstable();
+        assert_eq!(ids, [notify::id::NO_SENDERS, notify::id::DEAD_NAME]);
+        let e = a.get(in_a).unwrap();
+        assert_eq!(e.type_bits(), ptype::DEAD_NAME);
+        assert_eq!(e.dead, 2, "one for the right, one for the notification");
+    }
+
+    #[test]
+    fn a_destroyed_port_goes_where_it_was_asked() {
+        let mut a = space(1);
+        let port = a.allocate(None, 0, None).unwrap();
+        let notify = a.allocate(None, 0, None).unwrap();
+        let to = a.take(notify, disp::MAKE_SEND_ONCE).unwrap().unwrap();
+        a.request_notification(port, notify::id::PORT_DESTROYED, 0, Some(to))
+            .unwrap();
+        let p = a.receive_port(port).unwrap();
+        assert_eq!(a.mod_refs(port, right::RECEIVE, -1), kr::SUCCESS);
+        assert!(!p.is_dead(), "its receive right went to the notify port");
+        let q = a.receive_port(notify).unwrap();
+        let m = q.queue.lock().unwrap().pop_front().unwrap();
+        assert_eq!(m.id, notify::id::PORT_DESTROYED);
+        let Some(Desc::Port(Some(r))) = m.descs.into_iter().next() else {
+            panic!("no receive right");
+        };
+        assert_eq!(r.kind, disp::PORT_RECEIVE);
+        let back = a.insert(r);
+        assert!(a.receive_port(back).is_some());
+    }
+
+    #[test]
+    fn a_deleted_name_cancels_its_dead_name_request() {
+        let mut a = space(1);
+        let port = a.allocate(None, 0, None).unwrap();
+        let notify = a.allocate(None, 0, None).unwrap();
+        let once = a.take(port, disp::MAKE_SEND_ONCE).unwrap().unwrap();
+        let so = a.insert(once);
+        let to = a.take(notify, disp::MAKE_SEND_ONCE).unwrap().unwrap();
+        a.request_notification(so, notify::id::DEAD_NAME, 0, Some(to))
+            .unwrap();
+        assert_eq!(a.deallocate(so), kr::SUCCESS);
+        let q = a.receive_port(notify).unwrap();
+        let m = q.queue.lock().unwrap().pop_front().unwrap();
+        assert_eq!(m.id, notify::id::PORT_DELETED);
+        assert_eq!(&m.data[8..12], &so.to_le_bytes());
+        let p = a.receive_port(port).unwrap();
+        assert_eq!(
+            p.queue.lock().unwrap().pop_front().unwrap().id,
+            notify::id::SEND_ONCE
+        );
+    }
+
+    #[test]
+    fn a_discarded_notification_cannot_notify_again() {
+        let p = Port::new(None);
+        let held = p.make_send_once();
+        drop(p.make_send_once());
+        assert_eq!(p.rights.lock().unwrap().sorights, 2);
+        let msg = p.queue.lock().unwrap().pop_front().unwrap();
+        assert_eq!(msg.id, notify::id::SEND_ONCE);
+        drop(msg);
+        assert_eq!(p.queue.lock().unwrap().len(), 0);
+        assert_eq!(p.rights.lock().unwrap().sorights, 1);
+        p.destroy_receive();
+        drop(held);
+        assert_eq!(p.rights.lock().unwrap().sorights, 0);
+    }
+
+    #[test]
+    fn queued_sends_count_until_delivery_and_cancellation_returns_the_right() {
+        let mut s = space(1);
+        let name = s.allocate(None, 0, None).unwrap();
+        let p = s.receive_port(name).unwrap();
+        let listener = Port::new(None);
+        notify::enqueue(p.make_send(), Kmsg::new(100, vec![], 0));
+        s.request_notification(
+            name,
+            notify::id::NO_SENDERS,
+            1,
+            Some(listener.make_send_once()),
+        )
+        .unwrap();
+        assert_eq!(listener.queue.lock().unwrap().len(), 0);
+        let right = s
+            .request_notification(name, notify::id::NO_SENDERS, 0, None)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&listener, &right.port));
+        let msg = p.queue.lock().unwrap().pop_front().unwrap();
+        drop(msg);
+        assert_eq!(listener.queue.lock().unwrap().len(), 0);
+        // No sender remains. Re-registering now must fire immediately.
+        s.request_notification(name, notify::id::NO_SENDERS, 1, Some(right))
+            .unwrap();
+        let m = listener.queue.lock().unwrap().pop_front().unwrap();
+        assert_eq!(m.id, notify::id::NO_SENDERS);
+        assert_eq!(&m.data[8..], &1u32.to_le_bytes());
     }
 }

@@ -110,6 +110,7 @@ enum {
     SYS_fcntl = 92, SYS_getrlimit = 194, SYS_mmap = 197, SYS_sysctl = 202,
     SYS_sysctlbyname = 274, SYS_stat64 = 338, SYS_fstat64 = 339,
     SYS_getdirentries64 = 344, SYS_getentropy = 500, SYS_ulock_wake = 516,
+    SYS_kqueue = 362, SYS_kevent = 363,
 };
 
 int main(int argc, char **argv, char **envp, char **apple) {
@@ -199,8 +200,32 @@ int main(int argc, char **argv, char **envp, char **apple) {
         sys(SYS_close, fd, 0, 0);
     }
 
+    // EVFILT_VNODE on a new file, independent of a Mac SDK or real dyld.
+    i64 q = sys(SYS_kqueue, 0, 0, 0);
+    i64 watched = sys(SYS_open, (i64)"/watched", 0x202 /* O_CREAT | O_RDWR */, 0600);
+    struct {
+        u64 ident;
+        short filter;
+        u16 flags;
+        u32 fflags;
+        i64 data;
+        u64 udata;
+    } change = {watched, -4, 0x21 /* ADD | CLEAR */, 6 /* WRITE | EXTEND */, 0, 0}, event;
+    i64 zero[2] = {0, 0};
+    r = sys6(SYS_kevent, q, (i64)&change, 1, 0, 0, 0);
+    if (!r.carry && sys(SYS_write, watched, (i64)"x", 1) == 1) {
+        r = sys6(SYS_kevent, q, 0, 0, (i64)&event, 1, (i64)zero);
+        kv("vnode", !r.carry && r.x0 == 1 && event.ident == watched ? event.fflags : 0);
+    }
+    sys(SYS_close, watched, 0, 0);
+    sys(SYS_close, q, 0, 0);
+
     // Mach: the task's own port, a fresh one, the clock.
-    kv("task_self", (u64)trap(28, 0, 0, 0, 0));
+    i64 task = trap(28, 0, 0, 0, 0);
+    kv("task_self", (u64)task);
+    u32 found = 0;
+    i64 pid = sys(SYS_getpid, 0, 0, 0);
+    kv("task_for_pid", trap(45, task, pid, (i64)&found, 0) == 0 && found == task);
     kv("reply_port_ok", (u64)(trap(26, 0, 0, 0, 0) != 0));
     u64 t0 = (u64)trap(3, 0, 0, 0, 0);
     u64 t1 = (u64)trap(3, 0, 0, 0, 0);
