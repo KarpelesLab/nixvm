@@ -2203,6 +2203,14 @@ impl Kernel {
         if domain != AF_UNIX
             && (base_type == SOCK_RAW || (base_type == SOCK_DGRAM && protocol == icmp_proto))
         {
+            // A datagram ping socket handles echo messages only. A raw
+            // socket additionally requires privilege in the user namespace
+            // owning the network namespace where this socket is created.
+            if base_type == SOCK_RAW
+                && !self.capable_over(cx, cx.cur.ns.net, super::caps::CAP_NET_RAW)
+            {
+                return err(Errno::EPERM);
+            }
             if protocol != icmp_proto {
                 return err(Errno::EPROTONOSUPPORT);
             }
@@ -3542,6 +3550,13 @@ impl Kernel {
         if !matches!(net.socks[sock].kind, Kind::Dgram(_)) {
             return err(Errno::EINVAL); // real errno: EOPNOTSUPP/EISCONN
         }
+        self.send_inet_dgram(net, sock, data, dest)
+    }
+
+    /// A connected UDP or ping socket can outlive a change of link state.
+    /// Check the route in its original namespace on every send, whether
+    /// the destination was supplied now or at connect time.
+    fn send_inet_dgram(&self, net: &mut Net, sock: usize, data: &[u8], dest: InetAddr) -> i64 {
         if let Some(e) = net.loopback_unreachable(sock, &dest) {
             return e;
         }
@@ -5013,7 +5028,10 @@ impl Kernel {
             return data.len() as i64;
         }
         if matches!(net.socks[sock].kind, Kind::Netlink(_)) {
-            let privileged = self.capable_over(cx, cx.cur.ns.net, super::caps::CAP_NET_ADMIN);
+            // A route socket can be inherited or retained across setns.
+            // Its requests still target the socket's network namespace.
+            let privileged =
+                self.capable_over(cx, net.socks[sock].netns, super::caps::CAP_NET_ADMIN);
             return self.handle_netlink_request(net, sock, data, privileged);
         }
         if matches!(net.socks[sock].kind, Kind::Dgram(_)) {
@@ -5029,28 +5047,7 @@ impl Kernel {
             let Some(peer) = peer else {
                 return err(Errno::ENOTCONN);
             };
-            if matches!(
-                net.socks[sock].kind,
-                Kind::Dgram(Dgram { icmp: Some(_), .. })
-            ) {
-                return self.icmp_send(net, sock, data, peer);
-            }
-            // A connected socket's routable peer is reached through egress,
-            // exactly like a `sendto` to it.
-            if peer.is_multicast() {
-                return self.multicast_send(net, sock, data, peer);
-            }
-            if !peer.valid_bind() {
-                return self.host_udp_send(net, sock, data, peer);
-            }
-            let src = self.ensure_dgram_bound(net, sock);
-            let key = route_key(net.socks[sock].netns, "udp", peer);
-            if let Some(tgt) = net.pick_dgram_target(&key, src.port)
-                && let Kind::Dgram(td) = &mut net.socks[tgt].kind
-            {
-                td.enqueue(src, data.to_vec());
-            }
-            return data.len() as i64;
+            return self.send_inet_dgram(net, sock, data, peer);
         }
         // Reset by a restore: the reset's error once (and cleared), then
         // `EPIPE`, as `tcp_sendmsg` after a reset.

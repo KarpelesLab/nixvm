@@ -30,6 +30,7 @@ pub(super) const CAP_SETUID: u32 = 7;
 pub(super) const CAP_SETPCAP: u32 = 8;
 const CAP_LINUX_IMMUTABLE: u32 = 9;
 pub(super) const CAP_NET_ADMIN: u32 = 12;
+pub(super) const CAP_NET_RAW: u32 = 13;
 pub(super) const CAP_IPC_LOCK: u32 = 14;
 pub(super) const CAP_SYS_RAWIO: u32 = 17;
 pub(super) const CAP_SYS_CHROOT: u32 = 18;

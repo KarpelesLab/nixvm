@@ -6,6 +6,22 @@ use crate::kernel::egress::{self, default_resolver};
 use crate::snapshot::rec;
 
 #[test]
+fn unprivileged_ping_uses_datagram_sockets() {
+    let (k, mut mem, mut v, mut cx) = setup();
+    cx.cur.caps.effective = 0;
+    let (sa, buf) = (0x1_1000, 0x1_2000);
+    write_sockaddr_in(&mut mem, sa, [127, 0, 0, 1], 0);
+    mem.write(buf, &[8, 0, 0, 0, 0, 0, 0, 1]).unwrap();
+    let mut sys = |n, a| call(&k, &mut cx, &mut mem, &mut v, n, a);
+    assert_eq!(sys(Sysno::Socket, [2, 3, 1, 0, 0, 0]), err(Errno::EPERM));
+    assert_eq!(sys(Sysno::Socket, [10, 3, 58, 0, 0, 0]), err(Errno::EPERM));
+    let fd = sys(Sysno::Socket, [2, 2, 1, 0, 0, 0]) as u64;
+    assert_eq!(sys(Sysno::Sendto, [fd, buf, 8, 0, sa, 16]), 8);
+    assert_eq!(sys(Sysno::Recvfrom, [fd, buf, 32, 0x40, 0, 0]), 8);
+    assert_eq!(mem.read_vec(buf, 1).unwrap(), [0]); // echo reply
+}
+
+#[test]
 fn changing_the_backend_revokes_live_tcp_and_udp_but_leaves_local_fds_alone() {
     let (mut k, mut mem, mut v, mut cx) = setup();
     let witness = Witness::default();

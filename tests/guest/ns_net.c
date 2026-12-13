@@ -22,8 +22,52 @@ static int unix_addr(struct sockaddr_un *u, const char *name, int abs) { memset(
 static void lo_up(void) {} /* on real Linux see below */
 #include <net/if.h>
 #include <sys/ioctl.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 static void bring_lo_up(void) { int s = socket(AF_INET, SOCK_DGRAM, 0); struct ifreq r = {0}; strcpy(r.ifr_name, "lo"); ioctl(s, SIOCGIFFLAGS, &r); r.ifr_flags |= IFF_UP; ioctl(s, SIOCSIFFLAGS, &r); close(s); }
+
+/* Return the kernel's acknowledgement for a route socket's own lo. */
+static int route_lo(int fd, int up) {
+  struct { struct nlmsghdr h; struct ifinfomsg i; } req = {
+    .h = {sizeof req, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, 1, 0},
+    .i = {.ifi_index = 1, .ifi_flags = up ? IFF_UP : 0, .ifi_change = IFF_UP}
+  };
+  struct { struct nlmsghdr h; struct nlmsgerr e; char rest[128]; } reply;
+  if (send(fd, &req, sizeof req, 0) != sizeof req ||
+      recv(fd, &reply, sizeof reply, MSG_DONTWAIT) < NLMSG_LENGTH(sizeof(struct nlmsgerr)) ||
+      reply.h.nlmsg_type != NLMSG_ERROR) return -1;
+  return -reply.e.error;
+}
+
+static void network_permissions(void) {
+  int parent = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+  CHECK(parent >= 0, "route socket in original network namespace");
+  CHECK(!setresuid(65534, 65534, 65534), "drop privileges");
+  CHECK(socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) < 0 && errno == EPERM,
+        "raw ICMP requires CAP_NET_RAW");
+  CHECK(!unshare(CLONE_NEWUSER), "new user namespace");
+  CHECK(socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6) < 0 && errno == EPERM,
+        "new user namespace cannot open raw sockets on its parent's network");
+  CHECK(!unshare(CLONE_NEWNET), "new network owned by new user namespace");
+  int raw = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+  CHECK(raw >= 0, "raw ICMP allowed in owned network namespace");
+  close(raw);
+  int local = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+  CHECK(!route_lo(local, 1), "bring up the new network's loopback");
+  CHECK(route_lo(parent, 1) == EPERM, "inherited route socket checks its own namespace");
+  int udp = socket(AF_INET, SOCK_DGRAM, 0);
+  struct sockaddr_in peer = in4(7231);
+  CHECK(!connect(udp, (void *)&peer, sizeof peer), "connect UDP on loopback");
+  CHECK(!route_lo(local, 0), "lower the owned loopback");
+  CHECK(write(udp, "x", 1) < 0 && errno == ENETUNREACH, "connected UDP observes lo down");
+  CHECK(!route_lo(local, 1) && write(udp, "x", 1) == 1, "same UDP socket observes lo up again");
+}
+
 int main(void) {
+  pid_t test = fork();
+  if (!test) { network_permissions(); _exit(fails); }
+  int status;
+  CHECK(test > 0 && waitpid(test, &status, 0) == test && !status, "network capability scope");
   int proc = open("/proc", O_PATH | O_DIRECTORY);
   struct statfs fs;
   CHECK(proc >= 0 && !fstatfs(proc, &fs) && fs.f_type == 0x9fa0, "proc directory fd reports PROC_SUPER_MAGIC");
