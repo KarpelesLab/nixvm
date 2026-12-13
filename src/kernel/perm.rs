@@ -540,7 +540,7 @@ impl Kernel {
         }
         let mut magic = false;
         let target = if is_link && !excl {
-            let Some(t) = vfs.follow_until(abs, &mut |p| {
+            let Some(t) = vfs.follow_until_proc(abs, &mut |p| {
                 magic = self.own_fd_link(cx, p).is_some();
                 magic
             }) else {

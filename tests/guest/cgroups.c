@@ -181,6 +181,21 @@ static const char *my_cgroup(void) {
 }
 
 int main(void) {
+  int original = atoi(get("/proc/self", "oom_score_adj"));
+  CHECK(put("/proc/self", "oom_score_adj", "1001") < 0 && errno == EINVAL);
+  CHECK(put("/proc/self", "oom_score_adj", "125") == 0);
+  pid_t kid = fork();
+  if (!kid) {
+    if (atoi(get("/proc/self", "oom_score_adj")) != 125) _exit(1);
+    if (put("/proc/self", "oom_score_adj", "250")) _exit(2);
+    _exit(atoi(get("/proc/self", "oom_score_adj")) != 250);
+  }
+  int status;
+  CHECK(kid > 0 && waitpid(kid, &status, 0) == kid && status == 0);
+  CHECK(atoi(get("/proc/self", "oom_score_adj")) == 125);
+  char score[32];
+  snprintf(score, sizeof score, "%d", original);
+  CHECK(put("/proc/self", "oom_score_adj", score) == 0);
   struct statfs sf;
   CHECK(statfs("/sys/fs/cgroup", &sf) == 0 && sf.f_type == 0x63677270);
   puts("cgroup2 at /sys/fs/cgroup: ok");

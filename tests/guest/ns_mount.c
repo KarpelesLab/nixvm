@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,14 +79,47 @@ static int t_pivot(void) {
   CHECK(!umount2("/old", MNT_DETACH), "detach the old root"); CHECK(!exists("/old/etc") && !exists("/old/tmp"), "old root is gone"); CHECK(has_mount("/old/tmp") == 0, "mountinfo agrees");
   return fails;
 }
+/* Image unpackers unshare their fs context but share open fds with
+ * the thread that is still recording metadata outside the new root. */
+static int t_shared_files(void) {
+  int file = open(B "/shared", O_RDWR | O_CREAT | O_TRUNC, 0600);
+  CHECK(file >= 0 && !chdir(B), "open metadata before pivot");
+  fflush(stdout);
+  pid_t pid = syscall(SYS_clone, CLONE_FILES | CLONE_FS | SIGCHLD, 0, 0, 0, 0);
+  if (!pid) {
+    if (unshare(CLONE_NEWNS) || mount(0, "/", 0, MS_REC | MS_PRIVATE, 0)) _exit(2);
+    if (mount("tmpfs", "new", "tmpfs", 0, 0) || mkdir("new/old", 0755)) _exit(3);
+    if (syscall(SYS_pivot_root, "new", "new/old") || chdir("/") || umount2("/old", MNT_DETACH)) _exit(4);
+    if (exists(B "/shared") || write(file, "A", 1) != 1) _exit(5);
+    _exit(0);
+  }
+  int status = 0;
+  CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0, "pivot with shared fds (%d)", status);
+  char b[128];
+  CHECK(getcwd(b, sizeof b) && !strcmp(b, B), "unshare mount implies private cwd");
+  CHECK(write(file, "B", 1) == 1 && !strcmp(get("shared", b), "AB"), "same open file and offset after pivot");
+  close(file);
+  return fails;
+}
 static int t_pivot_dotdot(void) {
   unshare(CLONE_NEWNS); mount(0, "/", 0, MS_REC | MS_PRIVATE, 0); mount("tmpfs", B "/new", "tmpfs", 0, 0); put(B "/new/mark", "m"); chdir(B "/new");
   CHECK(!syscall(SYS_pivot_root, ".", "."), "pivot_root(., .) (%d)", errno); CHECK(!umount2(".", MNT_DETACH), "detach what's stacked on top"); chdir("/"); CHECK(exists("/mark"), "the new root is what's left"); CHECK(!exists("/etc") && !exists("/tmp"), "nothing of the old one");
   return fails;
 }
+static void *join_mount(void *arg) {
+  int fd = *(int *)arg;
+  if (setns(fd, CLONE_NEWNS) != -1 || errno != EINVAL) return (void *)1;
+  if (unshare(CLONE_FS) || setns(fd, CLONE_NEWNS)) return (void *)2;
+  return exists(B "/m/only-here") ? (void *)3 : NULL;
+}
 static int t_setns_helper(void) {
   int keep = open("/proc/self/ns/mnt", O_RDONLY); CHECK(keep >= 0, "handle on the first namespace"); unshare(CLONE_NEWNS); mount(0, "/", 0, MS_REC | MS_PRIVATE, 0); mount("tmpfs", B "/m", "tmpfs", 0, 0); put(B "/m/only-here", "x"); chdir(B "/m");
   int of = open(B "/m/only-here", O_RDWR), od = open(B "/m", O_RDONLY | O_DIRECTORY); CHECK(of >= 0 && od >= 0, "open a file and a directory there");
+  pthread_t helper;
+  void *ret = NULL;
+  CHECK(!pthread_create(&helper, NULL, join_mount, &keep) && !pthread_join(helper, &ret) && !ret,
+        "mount setns requires a private fs_struct, even on a helper thread");
+  CHECK(exists("only-here"), "the calling thread keeps its mount and cwd");
   CHECK(!setns(keep, CLONE_NEWNS), "setns back"); CHECK(!exists(B "/m/only-here"), "that mount isn't in this namespace"); char b[200]; CHECK(getcwd(b, sizeof b) && !strcmp(b, "/"), "and the cwd is reset to the root (%s)", b);
   /* What was open stays the file it was opened on, as on Linux. */
   char r[8] = {0}; CHECK(pread(of, r, sizeof r - 1, 0) == 1 && r[0] == 'x', "the open file still reads its contents (%s)", r);
@@ -149,7 +183,7 @@ int main(void) {
   in_child(t_bind); CHECK(!exists(B "/dst/f"), "binds stayed in their namespace"); CHECK(exists(B "/src/f"), "the file itself persists, it's the same filesystem");
   in_child(t_chroot); CHECK(exists(B "/secret"), "the jail didn't affect this process");
   in_child(t_chroot_fd); in_child(t_pivot); in_child(t_pivot_dotdot); CHECK(exists(B "/marker"), "pivots stayed in their namespaces");
-  in_child(t_setns_helper); in_child(t_unix); in_child(t_propagation);
+  in_child(t_shared_files); in_child(t_setns_helper); in_child(t_unix); in_child(t_propagation);
   /* Clone */
   fflush(stdout); pid_t c = syscall(SYS_clone, CLONE_NEWNS | SIGCHLD, 0, 0, 0, 0); if (!c) { mount(0, "/", 0, MS_REC | MS_PRIVATE, 0); mount("tmpfs", B "/m", "tmpfs", 0, 0); put(B "/m/via-clone", "x"); _exit(exists(B "/m/via-clone") ? 0 : 1); } waitpid(c, &st, 0); CHECK(WIFEXITED(st) && !WEXITSTATUS(st) && !exists(B "/m/via-clone"), "clone(CLONE_NEWNS) works the same (%#x)", st);
   puts(fails ? "SOME FAILED" : "PASS"); return fails != 0;

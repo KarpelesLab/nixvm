@@ -202,6 +202,8 @@ const ROOT_FILES: &[&str] = &[
 /// What `/proc/<pid>` shows about another task, as the reader numbers it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcTask {
+    /// This guest thread group's OOM adjustment.
+    pub oom_score_adj: i32,
     pub pid: u32,
     pub ppid: u32,
     /// The task tracing it (`TracerPid`), 0 for none.
@@ -258,6 +260,8 @@ impl ProcTask {
     /// The contents of `name` under its directory, for the files it has.
     fn file(&self, name: &str) -> Option<Vec<u8>> {
         Some(match name {
+            "oom_score" => OOM_SCORE.as_bytes().to_vec(),
+            "oom_score_adj" => format!("{}\n", self.oom_score_adj).into_bytes(),
             "comm" => format!("{}\n", self.comm).into_bytes(),
             "cmdline" => self.cmdline.clone(),
             "cgroup" => self.cgroup.clone().into_bytes(),
@@ -315,6 +319,8 @@ const TASK_FILES: &[&str] = &[
     "comm",
     "gid_map",
     "maps",
+    "oom_score",
+    "oom_score_adj",
     "setgroups",
     "stat",
     "status",
@@ -1092,7 +1098,12 @@ impl ProcFs {
             }
             name => {
                 let body = task.file(name)?;
-                (NodeKind::File, S_IFREG | 0o444, body.len() as u64, 5)
+                let mode = if name == "oom_score_adj" {
+                    0o644
+                } else {
+                    0o444
+                };
+                (NodeKind::File, S_IFREG | mode, body.len() as u64, 5)
             }
         };
         Some(Attrs {
@@ -1151,6 +1162,11 @@ impl ProcFs {
     /// regular file (a directory, a symlink, or unknown).
     fn content(&self, rel: &str) -> Option<Vec<u8>> {
         match rel {
+            "self/oom_score_adj" => {
+                if let Some(task) = self.data.tasks.iter().find(|p| p.pid == self.data.pid) {
+                    return task.file("oom_score_adj");
+                }
+            }
             "mounts" | "self/mounts" if !self.data.mounts.is_empty() => {
                 return Some(mounts_body(&self.data.mounts).into_bytes());
             }
@@ -2012,7 +2028,12 @@ impl MountFs for ProcFs {
             (NodeKind::Symlink, S_IFLNK | 0o777, 0)
         } else {
             let data = self.content(rel)?;
-            (NodeKind::File, S_IFREG | 0o444, data.len() as u64)
+            let mode = if rel == "self/oom_score_adj" {
+                0o644
+            } else {
+                0o444
+            };
+            (NodeKind::File, S_IFREG | mode, data.len() as u64)
         };
         let (uid, gid) = if rel == "self" || rel.starts_with("self/") {
             self.data.owner
@@ -2314,6 +2335,7 @@ mod tests {
         fs.data.pid = 1;
         fs.data.tasks = vec![ProcTask {
             pid: 7,
+            oom_score_adj: 0,
             ppid: 1,
             tracer: 0,
             comm: "worker".to_string(),

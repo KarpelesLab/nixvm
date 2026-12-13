@@ -302,6 +302,7 @@ record! {
         42 => mmap_floor: u64,
         43 => umask: u32,
         44 => last_syscall: Vec<u64>,
+        45 => oom_score_adj: i32,
     }
 }
 

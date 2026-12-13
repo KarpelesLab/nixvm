@@ -1431,6 +1431,7 @@ impl Kernel {
                 pgid: i.pgid,
                 sid: i.sid,
                 sched: vec![i.sched_policy, i.sched_priority, i.nice],
+                oom_score_adj: i.oom_score_adj.load(std::sync::atomic::Ordering::Relaxed),
                 affinity: i.affinity,
                 comm: i.comm.clone(),
                 exe: i.exe.clone(),
@@ -2563,6 +2564,7 @@ impl Kernel {
         // Each i386 space's vDSO32 fast entry, made this CPU's: whether it
         // changed (`None`: not looked at yet).
         let mut repatched: BTreeMap<usize, bool> = BTreeMap::new();
+        let mut oom_scores = BTreeMap::new();
         for t in &m.tasks {
             let get = |v: &[u32], n: usize| v.get(n).copied().unwrap_or(0);
             let mm = t.mm as usize;
@@ -2588,6 +2590,9 @@ impl Kernel {
             let zombie = matches!(run, RunState::Zombie(_));
             let mut info = ProcInfo {
                 fds: FdTable::default(),
+                oom_score_adj: Arc::clone(oom_scores.entry(t.tgid).or_insert_with(|| {
+                    Arc::new(std::sync::atomic::AtomicI32::new(t.oom_score_adj))
+                })),
                 pid: t.pid,
                 ppid: t.ppid,
                 tgid: t.tgid,

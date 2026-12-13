@@ -286,7 +286,16 @@ impl Kernel {
                     .unwrap_or(0)
             }
         };
-        let Some(victim) = tasks.iter().max_by_key(|p| (size(p), p.pid)).map(|p| p.pid) else {
+        // Guest OOM adjustments bias the choice, never the hard limit.
+        let score = |p: &ProcInfo| {
+            let adj = p.oom_score_adj.load(std::sync::atomic::Ordering::Relaxed);
+            i128::from(size(p)) + i128::from(adj) * i128::from(self.resources.memory()) / 1000
+        };
+        let Some(victim) = tasks
+            .iter()
+            .max_by_key(|p| (score(p), p.pid))
+            .map(|p| p.pid)
+        else {
             tree.record_oom_attempt(slot);
             return Shrink::Done;
         };

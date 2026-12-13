@@ -517,6 +517,8 @@ struct ProcInfo {
     sched_policy: i32,
     sched_priority: i32,
     nice: i32,
+    /// Guest OOM priority, shared by a thread group and inherited on fork.
+    oom_score_adj: Arc<std::sync::atomic::AtomicI32>,
     affinity: u64,
     /// A real-time task's place among those of its priority: the least runs
     /// first (Linux's per-priority FIFO list). Reassigned when it is queued
@@ -888,6 +890,7 @@ impl Default for ProcInfo {
             sched_policy: 0, // SCHED_OTHER
             sched_priority: 0,
             nice: 0,
+            oom_score_adj: Arc::default(),
             affinity: 0, // 0 = "all CPUs" (default; never a real mask)
             rt_seq: 0,
             rt_requeue: RT_TAIL,
@@ -7162,6 +7165,11 @@ impl Kernel {
         info.rt_slice_ns = 0;
         if flags & CLONE_THREAD == 0 {
             info.child_cpu_ns = 0;
+            info.oom_score_adj = Arc::new(std::sync::atomic::AtomicI32::new(
+                cx.cur
+                    .oom_score_adj
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ));
         }
         // The robust-futex head is per thread and reset for every new task
         // (the new thread's libc registers its own); an rseq registration
@@ -11696,7 +11704,7 @@ impl Kernel {
         // `/proc/self/fd/N` (`/dev/stdout`, `/dev/fd/N`, a log file linked to
         // `/dev/stderr`) is a magic link that reopens descriptor N itself.
         let mut magic = None;
-        let followed = vfs.follow_until(&resolved, &mut |p| {
+        let followed = vfs.follow_until_proc(&resolved, &mut |p| {
             magic = self.own_fd_link(cx, p);
             magic.is_some()
         });
@@ -11708,6 +11716,31 @@ impl Kernel {
         }
         if self.trace {
             self.trace_line(format!("[open] pid={} {abs:?}", cx.cur.pid));
+        }
+        // O_PATH is a reference to the node. It must neither open a
+        // device nor wait for a peer on a FIFO (containerd pins the node
+        // before opening the data channel through /proc/self/fd).
+        if flags & O_PATH != 0 {
+            let Some(attrs) = vfs.stat(&abs) else {
+                return err(Errno::ENOENT);
+            };
+            let node = if attrs.kind == NodeKind::Dir {
+                Fd::Dir { path: abs, pos: 0 }
+            } else {
+                if had_slash || flags & o_directory != 0 {
+                    return err(Errno::ENOTDIR);
+                }
+                let pin = self.pin_open(vfs, &abs);
+                Fd::File {
+                    path: abs,
+                    offset: FileOffset::pinned(0, pin),
+                    readable: false,
+                    writable: false,
+                }
+            };
+            let fd = cx.cur.fds.alloc(node);
+            cx.cur.fds.set_cloexec(fd, flags & 0o2000000 != 0);
+            return i64::from(fd);
         }
         // A `/proc` open (of a file to read or a directory to list) must see this
         // task's live identity — its program name, cmdline, and open fds — not the
@@ -11842,7 +11875,7 @@ impl Kernel {
             return self.open_fifo(cx, (attrs.dev, attrs.inode), flags);
         }
         // A socket's name is for `connect`, not `open` (an `O_PATH` handle aside).
-        if attrs.kind == NodeKind::Socket && flags & 0o10_000_000 == 0 {
+        if attrs.kind == NodeKind::Socket {
             return err(Errno::ENXIO);
         }
         let fd = if attrs.kind == NodeKind::Dir {
@@ -11865,9 +11898,7 @@ impl Kernel {
 
     /// The descriptor `abs` names when it's this process's
     /// `/proc/{self,thread-self,<pid>}/fd/N`.
-    fn own_fd_link(&self, cx: &ServiceCtx, abs: &str) -> Option<i32> {
-        let inside = Self::as_seen_from_root(cx, abs);
-        let rest = inside.strip_prefix("/proc/")?;
+    fn own_fd_link(&self, cx: &ServiceCtx, rest: &str) -> Option<i32> {
         let (who, tail) = rest.split_once('/')?;
         if who != "self"
             && who != "thread-self"
@@ -11875,6 +11906,16 @@ impl Kernel {
         {
             return None;
         }
+        // Canonicalizing thread-self gives <tgid>/task/<tid>.
+        let tail = if let Some(task) = tail.strip_prefix("task/") {
+            let (tid, tail) = task.split_once('/')?;
+            if tid.parse::<i32>().ok()? != self.visible_pid(cx, cx.cur.pid) {
+                return None;
+            }
+            tail
+        } else {
+            tail
+        };
         tail.strip_prefix("fd/")?.parse().ok()
     }
 
@@ -12862,7 +12903,7 @@ impl Kernel {
         for _ in 0..40 {
             let mut magic = None;
             let followed = vfs
-                .follow_until(&path, &mut |p| {
+                .follow_until_proc(&path, &mut |p| {
                     magic = self.own_fd_link(cx, p);
                     magic.is_some()
                 })
@@ -12930,6 +12971,14 @@ impl Kernel {
     /// Resolve an `execve` target: absolute-ize, then follow symlinks.
     fn resolve_exec(&self, vfs: &mut MountTable, cx: &mut ServiceCtx, p: &str) -> Option<String> {
         let abs = self.resolve_path(cx, AT_FDCWD, p);
+        // Use the current descriptor table even immediately after fork
+        // and dup3. The printable target of a sealed memfd has no pathname.
+        if let Some(fd) = vfs.proc_path(&abs).and_then(|p| self.own_fd_link(cx, p)) {
+            return match cx.cur.fds.get(fd) {
+                Some(Fd::File { path, .. }) => Some(path.clone()),
+                _ => None,
+            };
+        }
         // `/proc/self/exe` (and `/proc/<pid>/exe`) is a magic symlink to the
         // running program — a common way to re-exec oneself. The mount table
         // has no such node, so resolve it from the live per-task path.

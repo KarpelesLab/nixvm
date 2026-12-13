@@ -651,12 +651,17 @@ impl Kernel {
         count: u64,
         mem: &GuestMemory,
     ) -> Option<i64> {
-        let Some(super::Fd::File { path, .. }) = cx.cur.fds.get(fd as i32) else {
+        let Some(super::Fd::File {
+            path,
+            writable: true,
+            ..
+        }) = cx.cur.fds.get(fd as i32)
+        else {
             return None;
         };
         // (What the task sees is the end of the path: no "/proc/" in it, none
         // there.)
-        if !path.contains("/proc/") {
+        if !path.contains("/proc/") || self.vfs_for(cx).fs_type_at(path) != Some("proc") {
             return None;
         }
         let inside = Self::as_seen_from_root(cx, path);
@@ -672,7 +677,10 @@ impl Kernel {
             return Some(self.write_mmap_min_addr(cx, buf, count, mem));
         }
         let (who, file) = rest.split_once('/')?;
-        if !matches!(file, "uid_map" | "gid_map" | "setgroups" | "timens_offsets") {
+        if !matches!(
+            file,
+            "uid_map" | "gid_map" | "setgroups" | "timens_offsets" | "oom_score_adj"
+        ) {
             return None;
         }
         let Ok(bytes) = mem.read_vec(buf, count.min(32 * 1024) as usize) else {
@@ -690,6 +698,32 @@ impl Kernel {
             (global != cx.cur.pid && global != cx.cur.tgid).then_some(global)
         };
         let mut sh = self.shared.lock().unwrap();
+        if file == "oom_score_adj" {
+            let task = match target {
+                None => &cx.cur,
+                Some(pid) => match sh.procs.iter().flatten().find(|p| p.info.pid == pid) {
+                    Some(p) if self.may_ptrace(cx, &p.info) => &p.info,
+                    Some(_) => return Some(err(Errno::EPERM)),
+                    None => return Some(err(Errno::ESRCH)),
+                },
+            };
+            let Some(score) = text
+                .trim()
+                .parse::<i32>()
+                .ok()
+                .filter(|s| (-1000..=1000).contains(s))
+            else {
+                return Some(err(Errno::EINVAL));
+            };
+            use std::sync::atomic::Ordering;
+            if score < task.oom_score_adj.load(Ordering::Relaxed)
+                && !self.ns_capable(cx, 0, super::caps::CAP_SYS_RESOURCE)
+            {
+                return Some(err(Errno::EACCES));
+            }
+            task.oom_score_adj.store(score, Ordering::Relaxed);
+            return Some(count as i64);
+        }
         let ns = match target {
             None => cx.cur.ns,
             Some(pid) => {

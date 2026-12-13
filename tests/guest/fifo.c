@@ -1,6 +1,7 @@
 /* Named FIFOs (mkfifo), as Linux's fifo_open has them: every open of the node
  * shares one pipe, found by the node itself — so a FIFO renamed or moved
  * while open is still the same pipe — and the opens wait for each other. */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -32,6 +33,18 @@ int main(void) {
   CHECK(mkfifo(f, 0600) == 0);
   struct stat st;
   CHECK(stat(f, &st) == 0 && S_ISFIFO(st.st_mode));
+  /* Pin a name without joining either side of the FIFO, as containerd does. */
+  int ref = open(f, O_PATH | O_CLOEXEC);
+  CHECK(ref >= 0 && (fcntl(ref, F_GETFL) & O_PATH));
+  CHECK(!fstat(ref, &st) && S_ISFIFO(st.st_mode));
+  CHECK(read(ref, buf, 1) < 0 && errno == EBADF);
+  CHECK(open(f, O_NONBLOCK | O_WRONLY) < 0 && errno == ENXIO);
+  char link[64];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", ref);
+  int live = open(link, O_RDWR);
+  CHECK(live >= 0 && write(live, "X", 1) == 1 && read(live, buf, 1) == 1 && buf[0] == 'X');
+  close(live);
+  close(ref);
 
   /* A blocking writer waits for a reader; the reader gets its bytes, then EOF. */
   pid_t p = fork();

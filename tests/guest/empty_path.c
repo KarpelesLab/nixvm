@@ -51,6 +51,15 @@ int main(void) {
   {
     unsigned long long how[3] = {O_RDONLY, 0, 0};
     FAILS(syscall(SYS_openat2, AT_FDCWD, "", how, sizeof how), ENOENT);
+    how[0] = O_PATH;
+    how[2] = 2; /* RESOLVE_NO_MAGICLINKS */
+    int dir = syscall(SYS_openat2, AT_FDCWD, "/proc/thread-self/fd/", how, sizeof how);
+    CHECK(dir >= 0);
+    char n[32];
+    snprintf(n, sizeof n, "%d", fd);
+    FAILS(syscall(SYS_openat2, dir, n, how, sizeof how), ELOOP);
+    FAILS(syscall(SYS_openat2, AT_FDCWD, "/proc/self/exe", how, sizeof how), ELOOP);
+    close(dir);
   }
 #endif
 

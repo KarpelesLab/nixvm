@@ -21,6 +21,15 @@ int main(void) {
   /* A pipe's read end, reopened for writing, is a writer of the same pipe. */
   int p[2];
   CHECK(pipe(p) == 0);
+  pid_t child = fork();
+  if (!child) _exit(read(p[0], buf, 1) != 1);
+  CHECK(child > 0);
+  snprintf(path, sizeof path, "/proc/%d/fd/%d", child, p[0]);
+  CHECK(readlink(path, buf, sizeof buf) >= 6 && !memcmp(buf, "pipe:[", 6));
+  CHECK(write(p[1], "x", 1) == 1);
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && status == 0);
+  CHECK(readlink(path, buf, sizeof buf) < 0 && errno == ENOENT);
   snprintf(path, sizeof path, "/proc/self/fd/%d", p[0]);
   int w = open(path, O_WRONLY);
   CHECK(w >= 0);

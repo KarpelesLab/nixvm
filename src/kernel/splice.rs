@@ -678,7 +678,15 @@ impl RestrictedWalk {
             let is_final = todo.is_empty();
             match vfs.stat(&cand_path) {
                 Some(a) if a.kind == NodeKind::Symlink && (!is_final || self.follow_final) => {
-                    if self.no_symlinks || (self.no_magiclinks && cand_path.starts_with("/proc/")) {
+                    // proc's thread-self is an ordinary relative symlink.
+                    // The links to objects held by a task (fd/N, exe, ...)
+                    // are magic even when procfs is bind-mounted elsewhere.
+                    if self.no_symlinks
+                        || ((self.no_magiclinks || self.beneath || self.in_root)
+                            && vfs.proc_path(&cand_path).is_some_and(|name| {
+                                !matches!(name, "thread-self" | "self" | "mounts")
+                            }))
+                    {
                         return Err(err(Errno::ELOOP));
                     }
                     hops += 1;

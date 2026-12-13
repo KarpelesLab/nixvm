@@ -1219,6 +1219,12 @@ impl Kernel {
         if flags & !valid != 0 {
             return err(Errno::EINVAL);
         }
+        // A private mount namespace always gets its own cwd and root.
+        let flags = if flags & (CLONE_NEWNS | CLONE_NEWUSER) != 0 {
+            flags | CLONE_FS
+        } else {
+            flags
+        };
         let tgid = cx.cur.tgid;
         // The SMP scheduler keeps a copy of the caller in `procs` while its
         // syscall is serviced, so the caller itself has to be excluded here.
@@ -1288,6 +1294,18 @@ impl Kernel {
             // locked as it stands.
             let inherited_from_above = cx.cur.ns.user != self.users.lock().unwrap().owner(old_mnt);
             vfs.copy_namespace(old_mnt, cx.cur.ns.mnt, inherited_from_above);
+            drop(vfs);
+            // A thread can pivot its new namespace without unsharing its
+            // fd table. A sibling must still be able to use the same fds.
+            if flags & CLONE_FILES == 0
+                && sh
+                    .procs
+                    .iter()
+                    .flatten()
+                    .any(|p| p.info.pid != cx.cur.pid && p.info.files == cx.cur.files)
+            {
+                self.carry_open_files(sh, cx, old_mnt);
+            }
         }
         // A private fd table: the shared slot (checked out into `cur.fds` for
         // this slice) gets a copy for the siblings; this task moves to a fresh

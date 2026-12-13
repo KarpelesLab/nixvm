@@ -420,6 +420,10 @@ static int exec_child(int how, int fd) {
     char *argv[] = {"memfd", "child", 0};
     char *envp[] = {0};
     if (how == 0) fexecve(fd, argv, envp);
+    else if (how == 2) {
+      CHECK(dup2(fd, 42) == 42);
+      execve("/proc/self/fd/42", argv, envp);
+    }
     else syscall(SYS_execveat, fd, "", argv, envp, AT_EMPTY_PATH);
     _exit(errno == EACCES ? 13 : 99);
   }
@@ -442,6 +446,7 @@ static void executing(void) {
   CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) == 0);
   CHECK(exec_child(0, fd) == 42); /* fexecve, even with MFD_CLOEXEC */
   CHECK(exec_child(1, fd) == 42); /* execveat(fd, "", AT_EMPTY_PATH) */
+  CHECK(exec_child(2, fd) == 42); /* runc's sealed copy after fork + dup */
   close(fd);
 
   /* MFD_NOEXEC_SEAL: not executable, and sealed so it can't become so. */
@@ -454,6 +459,7 @@ static void executing(void) {
   errno = 0;
   CHECK(fchmod(fd, 0777) == -1 && errno == EPERM);
   CHECK(exec_child(0, fd) == 13);
+  CHECK(exec_child(2, fd) == 13);
   /* MFD_NOEXEC_SEAL makes the memfd sealable. */
   CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == 0);
   close(fd);

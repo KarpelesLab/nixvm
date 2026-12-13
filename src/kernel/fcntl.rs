@@ -533,6 +533,11 @@ impl Kernel {
             F_GETFL => {
                 let access = match &f {
                     Fd::File {
+                        readable: false,
+                        writable: false,
+                        ..
+                    } => 0o10_000_000, // O_PATH
+                    Fd::File {
                         readable, writable, ..
                     } => {
                         let acc = match (readable, writable) {

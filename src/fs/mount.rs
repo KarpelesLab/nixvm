@@ -449,7 +449,11 @@ impl MountTable {
         }];
         if recursive {
             for m in &self.mounts {
-                if m.point != source && path_has_prefix(&m.point, &source) && !m.unbindable {
+                if m.point != source
+                    && path_has_prefix(&m.point, &source)
+                    && !m.unbindable
+                    && detached_root(&m.point).is_none()
+                {
                     new.push(Mount {
                         point: normalize(&format!("{target}/{}", relative_to(&m.point, &source))),
                         guest: true,
@@ -526,7 +530,9 @@ impl MountTable {
             .ok_or_else(einval)?;
         let (mut kept, mut old) = (Vec::new(), Vec::new());
         for (i, mut m) in std::mem::take(&mut self.mounts).into_iter().enumerate() {
-            if i >= top && path_has_prefix(&m.point, &new_root) {
+            if detached_root(&m.point).is_some() {
+                kept.push(m);
+            } else if i >= top && path_has_prefix(&m.point, &new_root) {
                 m.point = normalize(&format!("/{}", relative_to(&m.point, &new_root)));
                 kept.push(m);
             } else {
@@ -602,6 +608,14 @@ impl MountTable {
         let s = self.lookup(abs_path);
         let i = self.resolved[s].mount?;
         Some(self.mount_ref(i).lock().fs_type())
+    }
+
+    /// The name within procfs, including through a bind mount. An ordinary
+    /// file overmounted on a proc path must never acquire proc semantics.
+    pub(crate) fn proc_path(&mut self, abs: &str) -> Option<&str> {
+        let s = self.lookup(abs);
+        let r = &self.resolved[s];
+        (self.mount_ref(r.mount?).lock().fs_type() == "proc").then_some(r.rel.as_str())
     }
 
     /// Call a volume operation on a disk mount or the writable upper of
@@ -1103,14 +1117,16 @@ impl MountTable {
             .rposition(|m| m.point == point)
             .ok_or_else(einval)?;
         let side = self.mounts[i].pivot_side;
-        let has_children = self
-            .mounts
-            .iter()
-            .any(|m| m.point != point && m.pivot_side == side && path_has_prefix(&m.point, &point));
+        let child = |m: &Mount| {
+            m.point != point
+                && m.pivot_side == side
+                && detached_root(&m.point).is_none()
+                && path_has_prefix(&m.point, &point)
+        };
+        let has_children = self.mounts.iter().any(child);
         if has_children && !detach {
             return Err(io::Error::from_raw_os_error(16)); // EBUSY
         }
-        let side = self.mounts[i].pivot_side;
         let gone = self.mounts.remove(i);
         if !detach {
             return Ok(None);
@@ -1121,7 +1137,7 @@ impl MountTable {
         let hidden = format!("/{DETACHED_MARK}{}", self.detached);
         self.detached += 1;
         for m in &mut self.mounts {
-            if m.point != point && m.pivot_side == side && path_has_prefix(&m.point, &point) {
+            if child(m) {
                 m.point = normalize(&format!("{hidden}/{}", relative_to(&m.point, &point)));
             }
         }
@@ -1142,6 +1158,17 @@ impl MountTable {
     /// to use from now on is returned in its place (`None`: nothing there to
     /// carry). [`Self::collect_detached`] drops them once unused.
     pub fn carry_from(&mut self, from: u32, paths: &[String]) -> Vec<Option<String>> {
+        self.carry_shared(from, paths, &[])
+    }
+
+    /// An fd table shared across a mount namespace change must keep
+    /// resolving its open files in every namespace that uses the table.
+    pub(crate) fn carry_shared(
+        &mut self,
+        from: u32,
+        paths: &[String],
+        peers: &[u32],
+    ) -> Vec<Option<String>> {
         self.forget_resolved();
         if from == self.current {
             return paths.iter().cloned().map(Some).collect();
@@ -1163,6 +1190,10 @@ impl MountTable {
         let mut out = Vec::with_capacity(paths.len());
         for path in paths {
             let path = normalize(path);
+            if path_has_prefix(&path, GLOBAL_DIR) {
+                out.push(Some(path));
+                continue;
+            }
             let Some(i) = owner(&path) else {
                 out.push(None);
                 continue;
@@ -1172,6 +1203,8 @@ impl MountTable {
                 self.detached += 1;
                 added.push(Mount {
                     point: hidden.clone(),
+                    peer: 0,
+                    master: 0,
                     ..source[i].clone()
                 });
                 hidden
@@ -1180,6 +1213,11 @@ impl MountTable {
                 "{hidden}/{}",
                 relative_to(&path, &source[i].point)
             ))));
+        }
+        for peer in peers {
+            if let Some(mounts) = self.parked.get_mut(peer) {
+                mounts.extend(added.iter().cloned());
+            }
         }
         self.mounts.extend(added);
         out
@@ -1202,6 +1240,9 @@ impl MountTable {
         self.forget_resolved();
         self.mounts
             .retain(|m| detached_root(&m.point).is_none_or(|r| !dead.iter().any(|d| d == r)));
+        for mounts in self.parked.values_mut() {
+            mounts.retain(|m| detached_root(&m.point).is_none_or(|r| !dead.iter().any(|d| d == r)));
+        }
     }
 
     /// Index of the longest-prefix mount owning `abs_path`.
@@ -1261,6 +1302,25 @@ impl MountTable {
         abs_path: &str,
         stop: &mut dyn FnMut(&str) -> bool,
     ) -> Option<String> {
+        self.follow_checked(abs_path, &mut |_, path| stop(path))
+    }
+
+    /// Like follow_until, but only consider links belonging to procfs.
+    pub(crate) fn follow_until_proc(
+        &mut self,
+        abs_path: &str,
+        stop: &mut dyn FnMut(&str) -> bool,
+    ) -> Option<String> {
+        self.follow_checked(abs_path, &mut |fs, path| {
+            fs.proc_path(path).is_some_and(&mut *stop)
+        })
+    }
+
+    fn follow_checked(
+        &mut self,
+        abs_path: &str,
+        stop: &mut dyn FnMut(&mut Self, &str) -> bool,
+    ) -> Option<String> {
         let mut p = normalize(abs_path);
         for _ in 0..SYMLINK_MAX {
             // The link's directories resolved first: a relative target is read
@@ -1268,7 +1328,7 @@ impl MountTable {
             // holds `ld-linux-x86-64.so.2 -> ../lib/x86_64-linux-gnu/…`, whose
             // `..` is `/usr`, not `/`.
             p = self.canonical(&p);
-            if stop(&p) {
+            if stop(self, &p) {
                 return Some(p);
             }
             match self.stat_raw(&p) {
@@ -1783,7 +1843,9 @@ impl PathMove {
     /// Where `path` is now.
     #[must_use]
     pub fn translate(&self, path: &str) -> String {
-        if path_has_prefix(path, &self.from) {
+        if detached_root(path).is_some() || path_has_prefix(path, GLOBAL_DIR) {
+            path.to_string()
+        } else if path_has_prefix(path, &self.from) {
             normalize(&format!("{}/{}", self.to, relative_to(path, &self.from)))
         } else {
             path.to_string()
@@ -1830,7 +1892,9 @@ impl PivotMap {
     /// Where `path`, from before the pivot, is now.
     #[must_use]
     pub fn translate(&self, path: &str) -> String {
-        if path_has_prefix(path, &self.new_root) {
+        if detached_root(path).is_some() || path_has_prefix(path, GLOBAL_DIR) {
+            path.to_string()
+        } else if path_has_prefix(path, &self.new_root) {
             normalize(&format!("/{}", relative_to(path, &self.new_root)))
         } else {
             normalize(&format!("{}/{}", self.put_old, path))

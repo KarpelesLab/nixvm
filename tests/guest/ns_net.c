@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -20,6 +22,17 @@ static void lo_up(void) {} /* on real Linux see below */
 #include <sys/ioctl.h>
 static void bring_lo_up(void) { int s = socket(AF_INET, SOCK_DGRAM, 0); struct ifreq r = {0}; strcpy(r.ifr_name, "lo"); ioctl(s, SIOCGIFFLAGS, &r); r.ifr_flags |= IFF_UP; ioctl(s, SIOCSIFFLAGS, &r); close(s); }
 int main(void) {
+  int proc = open("/proc", O_PATH | O_DIRECTORY);
+  struct statfs fs;
+  CHECK(proc >= 0 && !fstatfs(proc, &fs) && fs.f_type == 0x9fa0, "proc directory fd reports PROC_SUPER_MAGIC");
+  close(proc);
+  char name[96];
+  snprintf(name, sizeof name, "/proc/self/task/%ld/ns/net", syscall(SYS_gettid));
+  int thread = open(name, O_RDONLY | O_CLOEXEC);
+  CHECK(thread >= 0 && fcntl(thread, F_GETFD) == FD_CLOEXEC && !setns(thread, CLONE_NEWNET), "thread namespace handle");
+  close(thread);
+  snprintf(name, sizeof name, "/proc/99999/task/%ld/ns/net", syscall(SYS_gettid));
+  CHECK(open(name, O_RDONLY) == -1 && errno == ENOENT, "reject incorrect thread group");
   int srv = socket(AF_INET, SOCK_STREAM, 0), one = 1; struct sockaddr_in a = in4(7200); CHECK(!bind(srv, (void *)&a, sizeof a) && !listen(srv, 8), "listener in the first namespace");
   int u = socket(AF_INET, SOCK_DGRAM, 0); struct sockaddr_in ua = in4(7201); bind(u, (void *)&ua, sizeof ua);
   struct sockaddr_un au; int alen = unix_addr(&au, "abs-sock", 1); int us = socket(AF_UNIX, SOCK_STREAM, 0); CHECK(!bind(us, (void *)&au, alen) && !listen(us, 8), "abstract unix listener");

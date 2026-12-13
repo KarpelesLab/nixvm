@@ -415,7 +415,20 @@ impl Kernel {
         paths.sort();
         paths.dedup();
         let mut vfs = self.vfs_for(cx);
-        let carried = vfs.carry_from(old, &paths);
+        let mut peers: Vec<_> = sh
+            .procs
+            .iter()
+            .flatten()
+            .filter(|p| {
+                p.info.pid != cx.cur.pid
+                    && p.info.files == cx.cur.files
+                    && p.info.ns.mnt != cx.cur.ns.mnt
+            })
+            .map(|p| p.info.ns.mnt)
+            .collect();
+        peers.sort_unstable();
+        peers.dedup();
+        let carried = vfs.carry_shared(old, &paths, &peers);
         let moved: std::collections::BTreeMap<String, String> = paths
             .into_iter()
             .zip(carried)
@@ -463,7 +476,7 @@ impl Kernel {
     ) -> i64 {
         let path = match cx.cur.fds.get(fd as i32) {
             None => return err(Errno::EBADF),
-            Some(super::Fd::File { path, .. }) => Some(path.clone()),
+            Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Some(path.clone()),
             Some(_) => None,
         };
         write_statfs_or_fault(mem, buf, &mut self.vfs_for(cx), path.as_deref())
@@ -475,15 +488,14 @@ impl Kernel {
     /// symlink target for descriptor `n` from the running task's live fd table
     /// (the path for a file/dir, an `anon_inode:`/`pipe:`/`socket:` name
     /// otherwise). `None` if the path isn't such a link or the fd is closed.
-    #[allow(clippy::unused_self)]
-    fn proc_fd_link(&self, cx: &ServiceCtx, abs: &str) -> Option<String> {
+    pub(super) fn proc_fd_link(&self, cx: &ServiceCtx, abs: &str) -> Option<String> {
         let rest = abs.strip_prefix("/proc/")?;
         let (who, tail) = rest.split_once('/')?;
         let me = self.visible_pid(cx, cx.cur.tgid).to_string();
         if who != "self" && who != "thread-self" && who != me {
             // Another process's program, for a reader that may trace it (a
             // debugger attaching by pid finds the binary there).
-            if tail != "exe" {
+            if tail != "exe" && !tail.starts_with("fd/") {
                 return None;
             }
             let pid: i32 = who.parse().ok()?;
@@ -494,10 +506,19 @@ impl Kernel {
                 .flatten()
                 .map(|p| &p.info)
                 .find(|i| !i.is_thread && self.visible_pid(cx, i.tgid) == pid)?;
-            if info.exe.is_empty() || !self.may_ptrace(cx, info) {
+            if !self.may_ptrace(cx, info) || matches!(info.run, super::RunState::Zombie(_)) {
                 return None;
             }
-            return Some(Self::as_seen_from_root(cx, &info.exe));
+            if tail == "exe" {
+                return (!info.exe.is_empty()).then(|| Self::as_seen_from_root(cx, &info.exe));
+            }
+            let fd: i32 = tail.strip_prefix("fd/")?.parse().ok()?;
+            let table = if info.files == cx.cur.files {
+                &cx.cur.fds
+            } else {
+                sh.file_tables.get(info.files)?.as_ref()?
+            };
+            return Some(Self::as_seen_from_root(cx, &fd_link_target(table.get(fd)?)));
         }
         // `/proc/self/{exe,cwd,root}` resolve to *live* per-task state, not
         // procfs's static snapshot — programs read these to locate themselves.
@@ -537,6 +558,9 @@ impl Kernel {
             let pid = self.visible_pid(cx, info.tgid);
             (pid != 0).then(|| crate::fs::ProcTask {
                 pid: pid as u32,
+                oom_score_adj: info
+                    .oom_score_adj
+                    .load(std::sync::atomic::Ordering::Relaxed),
                 ppid: self.visible_pid(cx, info.ppid) as u32,
                 tracer: self.visible_pid(cx, info.tracer()) as u32,
                 comm: info.comm.clone(),
@@ -933,16 +957,9 @@ impl Kernel {
             Ok(p) => p,
             Err(e) => return e,
         };
-        // /proc/self/fd/<n> (and /proc/<pid>/fd/<n> for this task) must resolve
-        // against the *live* fd table, not procfs's static snapshot — programs
-        // canonicalize a path by opening it and reading this link (realpath).
-        let target = if let Some(t) = self.proc_fd_link(cx, &abs) {
-            t
-        } else {
-            match vfs.readlink(&abs) {
-                Ok(t) => t,
-                Err(e) => return io_errno(&e),
-            }
+        let target = match vfs.readlink(&abs) {
+            Ok(t) => t,
+            Err(e) => return io_errno(&e),
         };
         let bytes = target.as_bytes();
         let n = bytes.len().min(bufsz as usize);

@@ -309,12 +309,22 @@ impl Shared {
 pub(super) fn parse_ns_path(path: &str) -> Option<(NsTarget, NsKind)> {
     let rest = &path[path.rfind("/proc/")? + "/proc/".len()..];
     let (who, rest) = rest.split_once('/')?;
+    let (target, rest) = if let Some(task) = rest.strip_prefix("task/") {
+        let (tid, tail) = task.split_once('/')?;
+        let group = match who {
+            "self" => None,
+            pid => Some(pid.parse().ok()?),
+        };
+        (NsTarget::Thread(group, tid.parse().ok()?), tail)
+    } else {
+        let target = match who {
+            "self" | "thread-self" => NsTarget::Current,
+            pid => NsTarget::Pid(pid.parse().ok()?),
+        };
+        (target, rest)
+    };
     let name = rest.strip_prefix("ns/")?;
     let kind = NsKind::from_file_name(name)?;
-    let target = match who {
-        "self" | "thread-self" => NsTarget::Current,
-        pid => NsTarget::Pid(pid.parse().ok()?),
-    };
     Some((target, kind))
 }
 
@@ -323,29 +333,36 @@ pub(super) fn parse_ns_path(path: &str) -> Option<(NsTarget, NsKind)> {
 pub(super) enum NsTarget {
     Current,
     Pid(i32),
+    /// /proc/<tgid>/task/<tid>, with None for /proc/self/task.
+    Thread(Option<i32>, i32),
 }
 
 impl Kernel {
     /// The namespace id of `kind` for `target`, or `ENOENT` if there's no such
     /// process. A process that has exited has no namespaces left to open.
     fn ns_of_target(&self, cx: &ServiceCtx, target: NsTarget, kind: NsKind) -> Result<u32, i64> {
-        let pid = match target {
+        let global = |id| self.global_pid(cx, id).ok_or_else(|| err(Errno::ENOENT));
+        let (pid, group) = match target {
             NsTarget::Current => return Ok(cx.cur.ns.get(kind)),
-            NsTarget::Pid(local) => self
-                .global_pid(cx, local)
-                .ok_or_else(|| err(Errno::ENOENT))?,
+            NsTarget::Pid(local) => (global(local)?, None),
+            NsTarget::Thread(tgid, tid) => {
+                (global(tid)?, Some(tgid.map_or(Ok(cx.cur.tgid), global)?))
+            }
         };
-        if pid == cx.cur.pid || pid == cx.cur.tgid {
+        if pid == cx.cur.pid && group.is_none_or(|g| g == cx.cur.tgid) {
             return Ok(cx.cur.ns.get(kind));
         }
         let sh = self.shared.lock().unwrap();
-        let task = sh
-            .procs
-            .iter()
-            .flatten()
-            .find(|p| p.info.pid == pid && !matches!(p.info.run, RunState::Zombie(_)));
-        task.map(|p| p.info.ns.get(kind))
-            .ok_or_else(|| err(Errno::ENOENT))
+        let task = sh.procs.iter().flatten().find(|p| {
+            p.info.pid == pid
+                && group.is_none_or(|g| g == p.info.tgid)
+                && !matches!(p.info.run, RunState::Zombie(_))
+        });
+        let task = task.ok_or_else(|| err(Errno::ENOENT))?;
+        if task.info.tgid != cx.cur.tgid && !self.may_ptrace(cx, &task.info) {
+            return Err(err(Errno::EACCES));
+        }
+        Ok(task.info.ns.get(kind))
     }
 
     /// Bring procfs up to date for this task ahead of a read or listing of a
@@ -439,7 +456,25 @@ impl Kernel {
             return None;
         }
         self.refresh_procfs(cx, &abs, mem);
-        let inside = Self::as_seen_from_root(cx, &abs);
+        let inside = format!("/proc/{}", self.vfs_for(cx).proc_path(&abs)?);
+        // Look up another task's descriptors before taking the VFS lock
+        // for readlink. The task list always precedes it in the lock order.
+        if matches!(sys, Sysno::Readlink | Sysno::Readlinkat)
+            && !Self::trailing_slash(&raw)
+            && let Some(link) = self.proc_fd_link(cx, &inside)
+        {
+            let (buf, size) = if sys == Sysno::Readlink {
+                (args[1], args[2])
+            } else {
+                (args[2], args[3])
+            };
+            let n = link.len().min(size as usize);
+            return Some(if mem.write(buf, &link.as_bytes()[..n]).is_ok() {
+                n as i64
+            } else {
+                err(Errno::EFAULT)
+            });
+        }
         let (target, kind) = parse_ns_path(&inside)?;
         let id = match self.ns_of_target(cx, target, kind) {
             Ok(id) => id,
@@ -451,7 +486,20 @@ impl Kernel {
         };
         Some(match sys {
             Sysno::Open | Sysno::Openat | Sysno::Openat2 => {
-                i64::from(cx.cur.fds.alloc(Fd::Namespace { kind, id }))
+                let flags = match sys {
+                    Sysno::Open => args[1],
+                    // Let the regular openat2 path enforce resolution restrictions.
+                    Sysno::Openat2
+                        if args[3] != 24 || mem.read_u64(args[2].wrapping_add(16)).ok()? != 0 =>
+                    {
+                        return None;
+                    }
+                    Sysno::Openat2 => mem.read_u64(args[2]).ok()?,
+                    _ => args[2],
+                };
+                let fd = cx.cur.fds.alloc(Fd::Namespace { kind, id });
+                cx.cur.fds.set_cloexec(fd, flags & 0o2000000 != 0);
+                i64::from(fd)
             }
             Sysno::Readlink | Sysno::Readlinkat => {
                 let (buf, size) = if sys == Sysno::Readlink {
@@ -563,11 +611,18 @@ impl Kernel {
                 && p.info.pid != cx.cur.pid
                 && !matches!(p.info.run, RunState::Zombie(_))
         });
+        // Mount setns changes root and cwd. A thread may do this after
+        // unshare(CLONE_FS), but a process sharing fs_struct may not.
+        let shared_fs = sh.procs.iter().flatten().any(|p| {
+            p.info.fs == cx.cur.fs
+                && p.info.pid != cx.cur.pid
+                && !matches!(p.info.run, RunState::Zombie(_))
+        });
         // The user namespace the caller will be in, where it needs privilege too.
         let mut user_after = cx.cur.ns.user;
         for &(kind, id) in &targets {
             if kind == NsKind::User {
-                if id == cx.cur.ns.user || others_share_tgid {
+                if id == cx.cur.ns.user || others_share_tgid || shared_fs {
                     return err(Errno::EINVAL);
                 }
                 if !self.ns_capable(cx, id, CAP_SYS_ADMIN) {
@@ -576,7 +631,7 @@ impl Kernel {
                 user_after = id;
                 continue;
             }
-            if kind == NsKind::Mnt && others_share_tgid {
+            if kind == NsKind::Mnt && shared_fs {
                 return err(Errno::EINVAL);
             }
             let chroot_ok = kind != NsKind::Mnt || self.ns_capable(cx, user_after, CAP_SYS_CHROOT);
