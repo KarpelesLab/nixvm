@@ -134,6 +134,12 @@ impl RestoredSandbox {
         self
     }
 
+    /// The restored graphic devices, available before the VM resumes.
+    #[must_use]
+    pub fn console(&self) -> Option<crate::console::Console> {
+        self.restored.kernel.snapshot_handle().console()
+    }
+
     /// A handle to snapshot, stop or resize it from another thread while it
     /// runs.
     #[must_use]

@@ -66,6 +66,26 @@ pub(super) struct MemCapture {
 }
 
 impl MemCapture {
+    /// A KMS dumb buffer can outlive its mappings. Keep it in the same
+    /// object table as any VMAs and transfer its pages exactly once.
+    pub(super) fn graphics_object(&mut self, obj: &Arc<FileObj>) -> Result<u32, SnapshotError> {
+        if !obj.is_shmem() || obj.device_pa().is_some() {
+            return Err(unsupported("a display buffer outside guest RAM"));
+        }
+        if let Some(i) = self.objs.iter().position(|o| Arc::ptr_eq(obj, o)) {
+            return Ok(i as u32);
+        }
+        let i =
+            u32::try_from(self.objs.len()).map_err(|_| unsupported("too many memory objects"))?;
+        self.image.objs.push(img::MemObjImage {
+            kind: "anon".into(),
+            size: obj.size(),
+            ..img::MemObjImage::default()
+        });
+        self.objs.push(Arc::clone(obj));
+        Ok(i)
+    }
+
     /// Whether there's anything to write.
     fn is_empty(&self) -> bool {
         self.image.objs.is_empty()

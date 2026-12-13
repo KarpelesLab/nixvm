@@ -106,6 +106,14 @@ impl Kernel {
     /// # Errors
     /// `EBUSY` if console devices are already attached.
     pub fn attach_console_devices(&self, devs: &ConsoleDevices) -> Result<(), i64> {
+        self.attach_console_at(devs, None)
+    }
+
+    pub(super) fn attach_console_at(
+        &self,
+        devs: &ConsoleDevices,
+        saved: Option<(u64, u64)>,
+    ) -> Result<(), i64> {
         self.console_devs
             .set(devs.clone())
             .map_err(|_| err(Errno::EBUSY))?;
@@ -113,10 +121,11 @@ impl Kernel {
         devs.screen.attach(off, Arc::clone(&self.io_events));
         devs.input.attach(off, Arc::clone(&self.io_events));
         self.console_nodes(devs);
+        let (epoch, seqnum) = saved.unwrap_or_else(|| (devs.screen.epoch(), 0));
         self.add_service(Box::new(ConsoleService {
             screen: devs.screen.clone(),
-            epoch: devs.screen.epoch(),
-            seqnum: 0,
+            epoch,
+            seqnum,
         }));
         Ok(())
     }
@@ -633,13 +642,17 @@ fn vt_ioctl(n: u32, req: u32, arg: u64, mem: &mut GuestMemory) -> i64 {
 /// The devices' turn between slices: being installed keeps the scheduler
 /// polling while the guest waits on a vblank or input (nothing else wakes
 /// it), and a connector whose modes changed is announced.
-struct ConsoleService {
+pub(super) struct ConsoleService {
     screen: Kms,
-    epoch: u64,
-    seqnum: u64,
+    pub(super) epoch: u64,
+    pub(super) seqnum: u64,
 }
 
 impl Service for ConsoleService {
+    fn snapshot_service(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn service(&mut self, kernel: &Kernel) {
         use crate::console::Screen;
         let _ = self.screen.generation(); // completes what is due

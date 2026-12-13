@@ -98,6 +98,10 @@ fn enoent() -> io::Error {
 }
 
 impl MountFs for DevTree {
+    fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
+        Some(super::SnapRef::Synthetic("console-nodes"))
+    }
+
     fn fs_type(&self) -> &'static str {
         if self.devtmpfs { "devtmpfs" } else { "sysfs" }
     }

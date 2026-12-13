@@ -102,6 +102,8 @@ pub mod kind {
     pub const HANDOFF: u32 = 41;
     /// Physical frame offsets for a live update using shared guest RAM.
     pub const FRAME_RUN: u32 = 42;
+    /// Display, input and graphics device descriptors.
+    pub const GRAPHICS: u32 = 50;
     /// The SHA-256 of the stream before it
     /// ([`crate::snapshot::image::DigestImage`]): just before [`END`], when
     /// the manifest says there is one.
@@ -126,6 +128,7 @@ pub mod kind {
         (NAMESPACES, "NAMESPACES"),
         (HANDOFF, "HANDOFF"),
         (FRAME_RUN, "FRAME_RUN"),
+        (GRAPHICS, "GRAPHICS"),
         (DIGEST, "DIGEST"),
         (END, "END"),
     ];

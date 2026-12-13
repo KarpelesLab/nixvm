@@ -23,6 +23,8 @@
 
 #![allow(clippy::match_same_arms)] // ioctl tables: one arm per request
 
+pub(super) mod snapshot;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -134,6 +136,8 @@ struct Shared {
 }
 
 struct EvInner {
+    /// Keep an entire frontend packet on one side of a snapshot.
+    delivery: Mutex<()>,
     st: Mutex<Shared>,
     screen: Arc<dyn Screen>,
     clock_off: AtomicI64,
@@ -169,6 +173,7 @@ impl Evdev {
         let mut st = Shared::default();
         st.devs[KEYBOARD].rep = [250, 33];
         Self(Arc::new(EvInner {
+            delivery: Mutex::new(()),
             st: Mutex::new(st),
             screen,
             clock_off: AtomicI64::new(0),
@@ -196,8 +201,14 @@ impl Evdev {
             .then(|| (code, Self::host_ns() + u64::from(delay) * 1_000_000));
         drop(rep);
         self.0.rep_cv.notify_all();
+        if pressed {
+            self.start_repeat();
+        }
+    }
+
+    fn start_repeat(&self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if pressed && !self.0.rep_thread.swap(true, Ordering::AcqRel) {
+        if !self.0.rep_thread.swap(true, Ordering::AcqRel) {
             let weak = Arc::downgrade(&self.0);
             let _ = std::thread::Builder::new()
                 .name("nixvm-evdev-repeat".into())
@@ -408,6 +419,7 @@ impl Evdev {
 
 impl Controls for Evdev {
     fn input(&self, ev: Input) {
+        let _delivery = self.0.delivery.lock().unwrap();
         match ev {
             Input::PointerMove { x, y } => {
                 let (w, h) = self.0.screen.size();

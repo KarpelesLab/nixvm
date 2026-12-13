@@ -81,6 +81,7 @@ FsTree 8 source
 FsTree 9 cgroup_root
 FsTree 10 qcow2
 FsTree 11 namespace
+FsTree 12 guest_layers
 FileData 1 fs
 FileData 2 ino
 FileData 3 offset
@@ -116,6 +117,11 @@ FrameRun 1 kind
 FrameRun 2 target
 FrameRun 3 addr
 FrameRun 4 frames
+GraphicsImage 0 compat
+GraphicsImage 1 kms
+GraphicsImage 2 input
+GraphicsImage 3 hotplug
+GraphicsImage 4 display
 End 1 chunks
 chunk 1 MANIFEST
 chunk 2 MACHINE
@@ -131,5 +137,6 @@ chunk 36 SYSV_SHM_PAGES
 chunk 40 NAMESPACES
 chunk 41 HANDOFF
 chunk 42 FRAME_RUN
+chunk 50 GRAPHICS
 chunk 7 DIGEST
 chunk 2147483647 END

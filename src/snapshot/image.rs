@@ -640,6 +640,9 @@ record! {
         10 => qcow2: Option<Qcow2Image>,
         /// `nsfs`: the pinned namespace's proc name and guest ID.
         11 => namespace: Option<(String, u32)>,
+        /// For guest-overlay, lower directories in priority order, then
+        /// the upper directory when read_only is false.
+        12 => guest_layers: Vec<(u32, String)>,
     }
 }
 
@@ -1957,6 +1960,10 @@ mod key_tests {
             ("NsImage", NsImage::KEYS),
             ("HandoffImage", HandoffImage::KEYS),
             ("FrameRun", FrameRun::KEYS),
+            (
+                "GraphicsImage",
+                crate::kernel::snapshot::graphics::Image::KEYS,
+            ),
             ("End", End::KEYS),
         ];
         for (name, keys) in records {

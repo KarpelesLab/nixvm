@@ -100,6 +100,13 @@ pub use net::{ServedFd, ServedRecv};
 /// its clients, say. It must not block, and it is called with no kernel
 /// lock held.
 pub trait Service: Send {
+    /// Allow built-in services with a snapshot codec to identify themselves.
+    /// Unknown services always block snapshots.
+    #[doc(hidden)]
+    fn snapshot_service(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     /// Do whatever is due: answer connections, deliver events.
     fn service(&mut self, kernel: &Kernel);
 }

@@ -39,6 +39,8 @@
 
 #![allow(clippy::match_same_arms)] // ioctl tables: one arm per request
 
+pub(super) mod snapshot;
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -539,6 +541,9 @@ struct State {
 
 struct KmsInner {
     st: Mutex<State>,
+    /// A frontend may advance vblank while the guest is stopped. Serialize
+    /// the transfer from the outbox to file queues with snapshot capture.
+    delivery: Mutex<()>,
     /// Added to the host's monotonic clock: the guest's `CLOCK_MONOTONIC`.
     clock_off: AtomicI64,
     /// Ticked when the guest has something new to look at (an event): the
@@ -655,6 +660,7 @@ impl Kms {
         };
         let k = Self(Arc::new(KmsInner {
             st: Mutex::new(st),
+            delivery: Mutex::new(()),
             clock_off: AtomicI64::new(0),
             wake: Mutex::new(None),
             next_file: AtomicU64::new(1),
@@ -761,6 +767,7 @@ impl Kms {
     /// go to their files) and vblank waits. Returns whether any event was
     /// queued.
     fn tick(&self) -> bool {
+        let _delivery = self.0.delivery.lock().unwrap();
         let now = self.now_ns();
         let out = {
             let mut st = self.0.st.lock().unwrap();

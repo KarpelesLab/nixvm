@@ -169,6 +169,68 @@ fn a_raw_kms_client_on_the_interpreter() {
     dumb_client(|b| b.ncpus(1).prefer_interp(true));
 }
 
+#[test]
+fn restore_preserves_scanout_buffer_aliases_and_queued_input() {
+    use nixvm::kernel::RestoreOptions;
+    use nixvm::sandbox::Capture;
+    nixvm::env::Env::from_process().install();
+    let Some(root) = root() else { return };
+    let vm = Sandbox::builder()
+        .root_dir(root)
+        .kms(320, 200)
+        .ncpus(2)
+        .command(["/kms_dumb"])
+        .build();
+    let devs = vm.kms().unwrap();
+    let ctl = vm.controller();
+    let run = std::thread::spawn(move || vm.run());
+    let original = wait_for(&devs, &run, "scanout", 60, |f| {
+        pixel(f, 160, 10) == [0, 255, 0] && pixel(f, 160, 190) == [255; 3]
+    });
+    let first = Capture::new();
+    assert_eq!(ctl.snapshot_blocker().unwrap(), None);
+    ctl.snapshot_and_stop(first.writer()).unwrap();
+    let _ = run.join().unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let run = std::thread::spawn(move || {
+        let restored = Sandbox::restore(&first.contents()[..], RestoreOptions::default()).unwrap();
+        tx.send(restored.controller()).unwrap();
+        restored.run()
+    });
+    let ctl = rx.recv().unwrap();
+    assert!(ctl.wait_running(Duration::from_secs(30)));
+    let console = ctl.console().unwrap();
+    assert_eq!(frame(console.screen.unwrap().as_ref()).unwrap(), original);
+    ctl.pause().unwrap();
+    for pressed in [true, false] {
+        console
+            .controls
+            .as_ref()
+            .unwrap()
+            .input(Input::Key { code: 30, pressed });
+    }
+    let second = Capture::new();
+    ctl.snapshot_and_stop(second.writer()).unwrap();
+    let _ = run.join().unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let run = std::thread::spawn(move || {
+        let restored = Sandbox::restore(&second.contents()[..], RestoreOptions::default()).unwrap();
+        tx.send(restored.controller()).unwrap();
+        restored.run()
+    });
+    let ctl = rx.recv().unwrap();
+    assert!(ctl.wait_running(Duration::from_secs(30)));
+    let screen = ctl.console().unwrap().screen.unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while frame(screen.as_ref()).is_none_or(|f| pixel(&f, 160, 100) != [255, 0, 0]) {
+        assert!(Instant::now() < end && !run.is_finished(), "no repaint");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(run.join().unwrap().unwrap(), 0);
+}
+
 #[cfg(all(feature = "oci", feature = "fetch"))]
 const ALPINE: &str = "docker.io/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f";
 

@@ -17,6 +17,7 @@
 
 mod files;
 mod fs;
+pub(crate) mod graphics;
 mod memory;
 mod ns;
 mod ram;
@@ -25,6 +26,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 
+use super::kms;
 use super::{
     Arena, ExitCause, Fd, FdTable, FileOffset, FsCtx, GroupLife, Kernel, Pipe, ProcInfo, Process,
     QueuedSig, RLimits, RunState, SigAction, SigHand, futex, next_task_serial, poll, sys_misc,
@@ -52,6 +54,7 @@ struct FdCapture {
     ofd_ids: BTreeMap<usize, u64>,
     pipe_map: BTreeMap<usize, u64>,
     ipc: ipc::Capture,
+    graphics: kms::snapshot::Files,
 }
 
 impl FdCapture {
@@ -63,6 +66,7 @@ impl FdCapture {
             Fd::Stdin => "stdin".clone_into(&mut f.kind),
             Fd::Stdout => "stdout".clone_into(&mut f.kind),
             Fd::Stderr => "stderr".clone_into(&mut f.kind),
+            Fd::Device(dev) => graphics::descriptor(&mut self.graphics, dev, &mut f)?,
             Fd::DeviceFilter(policy) => {
                 "cgroup-device".clone_into(&mut f.kind);
                 f.device_filter = Some(policy.clone());
@@ -134,6 +138,7 @@ struct FdLoad<'a> {
     socks: Vec<bool>,
     last_ns_id: u32,
     ipc: ipc::Load,
+    graphics: graphics::Load,
 }
 
 impl FdLoad<'_> {
@@ -155,6 +160,7 @@ impl FdLoad<'_> {
         };
         let fifo = || f.fifo_open.map(|n| self.ipc.fifo_open(n)).transpose();
         Ok(match f.kind.as_str() {
+            "kms" | "kms-buffer" | "evdev" | "vt" => Fd::Device(self.graphics.descriptor(f)?),
             "stdin" => Fd::Stdin,
             "stdout" => Fd::Stdout,
             "stderr" => Fd::Stderr,
@@ -1121,14 +1127,13 @@ impl Kernel {
         if self.interactive {
             return Some("an interactive terminal".into());
         }
-        if self.console_devs.get().is_some() {
-            return Some("the KMS display and input devices (/dev/dri/card0, /dev/input)".into());
-        }
         if self.sound.get().is_some() {
             return Some("the sound card (/dev/snd)".into());
         }
-        if self.has_services.load(std::sync::atomic::Ordering::Relaxed) {
-            return Some("a display or other built-in service".into());
+        if self.has_services.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(reason) = graphics::blocker(self)
+        {
+            return Some(reason);
         }
         #[cfg(feature = "gpu")]
         if self.gpu.get().is_some() {
@@ -1168,6 +1173,7 @@ impl Kernel {
             Fd::Stdin
             | Fd::Stdout
             | Fd::Stderr
+            | Fd::Device(_)
             | Fd::DeviceFilter(_)
             | Fd::File { .. }
             | Fd::Dir { .. }
@@ -1400,6 +1406,7 @@ impl Kernel {
         let FdCapture {
             ofds,
             ofd_ids,
+            graphics,
             pipe_map,
             ..
         } = cap;
@@ -1437,7 +1444,8 @@ impl Kernel {
 
         // The files and memory areas' state.
         let files_img = self.capture_files(&sh, &files_map, &ofd_ids)?;
-        let mem_cap = self.capture_memory(&sh, &mm_map, shm_fs)?;
+        let mut mem_cap = self.capture_memory(&sh, &mm_map, shm_fs)?;
+        let video = graphics::capture(self, graphics, &mut mem_cap)?;
 
         // Shared signal-handler tables and limit sets, by identity.
         let mut sighands: Vec<(SigHand, img::SigHandImage)> = Vec::new();
@@ -1867,6 +1875,9 @@ impl Kernel {
         if let Some(n) = &ns_img {
             out.record(kind::NAMESPACES, true, n)?;
         }
+        if let Some(state) = &video {
+            out.record(kind::GRAPHICS, true, state)?;
+        }
         for (index, (point, kind_name, fs)) in fs_list.iter().enumerate() {
             let g = fs.lock().unwrap();
             let mut tree = img::FsTree {
@@ -1959,6 +1970,9 @@ impl Kernel {
     /// Run a restored machine: the scheduler drives its tasks until PID 1
     /// exits, as [`Kernel::run`] does a new one's. Returns PID 1's exit code.
     pub fn resume(&mut self) -> Result<i32, VcpuError> {
+        if let Some(devs) = self.console_devices() {
+            devs.input.resume_input();
+        }
         let smp = self.resources.max_cpus() > 1;
         let pool = self.shared.get_mut().unwrap().spaces.first().map(|s| {
             let m = s.lock().unwrap();
@@ -2010,6 +2024,7 @@ impl Kernel {
                             | kind::MACHINE
                             | kind::TASK_STATE
                             | kind::NAMESPACES
+                            | kind::GRAPHICS
                             | kind::FS_TREE
                             | kind::FILE_DATA
                             | kind::PAGES
@@ -2208,6 +2223,18 @@ impl Kernel {
         if !ns::device_cgroups(ns_img.as_ref()).eq(machine.device_cgroups.iter().copied()) {
             return Err(corrupt("missing or inconsistent cgroup device policies"));
         }
+        let video = if c.kind == kind::GRAPHICS {
+            let state = decode_compat(
+                &c.data,
+                "graphics",
+                graphics::COMPAT,
+                |g: &graphics::Image| g.compat,
+            )?;
+            c = next()?;
+            Some(state)
+        } else {
+            None
+        };
         while c.kind == kind::FS_TREE || c.kind == kind::FILE_DATA {
             if c.kind == kind::FS_TREE {
                 let t: img::FsTree =
@@ -2287,6 +2314,7 @@ impl Kernel {
         let cgroups = crate::fs::CgroupTree::shared();
         let last_ns_id = ns_img.as_ref().map_or(0, |n| n.next_ns_id);
         let mut mounts = MountTable::new();
+        let mut nodes = crate::fs::devnodes::DevNodes::default();
         // Every namespace's mounts (area namespaces), else namespace 0's.
         let ns_mounts: Vec<(u32, &str)> = match ns_img.as_ref().filter(|n| !n.mounts.is_empty()) {
             Some(n) => n.mounts.iter().map(|m| (m.fs, m.point.as_str())).collect(),
@@ -2328,6 +2356,11 @@ impl Kernel {
                         .ok_or_else(|| corrupt("missing nsfs target"))?;
                     Box::new(ns::pinned(name, u64::from(*id), last_ns_id)?)
                 }
+                "console-nodes" if video.as_ref().is_some_and(|v| v.kms.is_some()) => Box::new(
+                    nodes
+                        .add(&m.point, Vec::new())
+                        .ok_or_else(|| corrupt("duplicate display mount"))?,
+                ),
                 "sysfs" => Box::new(crate::fs::SysFs::with_resources(resources.clone())),
                 "devtmpfs" => {
                     let mut d: Box<dyn crate::fs::MountFs> = Box::new(crate::fs::DevFs::new());
@@ -2417,6 +2450,7 @@ impl Kernel {
         }
 
         let mut kernel = Kernel::new(arch, mounts);
+        *kernel.devnodes.get_mut().unwrap() = nodes;
         kernel.set_resources(resources.clone());
         if let Some(mi) = &mem_img {
             kernel.restore_global_shm(mi)?;
@@ -2575,6 +2609,7 @@ impl Kernel {
             .set_offset_ns(super::time::GuestClock::offset_to_read(
                 manifest.clock.monotonic_ns,
             ));
+        let video = graphics::restore(&kernel, video.as_ref(), &objs)?;
         kernel.load_machine(
             &machine,
             spaces,
@@ -2582,6 +2617,7 @@ impl Kernel {
             mem_img.as_ref(),
             files_img.as_ref(),
             last_ns_id,
+            video,
         )?;
         kernel.load_task_state(&machine, task_state.as_ref())?;
         ipc::load_shm(&mut kernel, &machine, shm_frames)?;
@@ -2669,7 +2705,7 @@ impl Kernel {
     }
 
     /// Put a snapshot's tasks, descriptors and pipes into this new machine.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn load_machine(
         &mut self,
         m: &MachineImage,
@@ -2678,6 +2714,7 @@ impl Kernel {
         mem_img: Option<&img::MemoryImage>,
         files_img: Option<&img::FilesImage>,
         last_ns_id: u32,
+        graphics: graphics::Load,
     ) -> Result<(), SnapshotError> {
         let now_unix = poll::now_ns();
         // Sockets.
@@ -2734,6 +2771,7 @@ impl Kernel {
             socks,
             last_ns_id,
             ipc: ipc::load_tables(self, m)?,
+            graphics,
         };
         let mut tables: Vec<FdTable> = Vec::new();
         for t in &m.fd_tables {
