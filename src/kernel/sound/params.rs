@@ -90,6 +90,7 @@ pub const INFO_PAUSE: u32 = 0x8_0000;
 
 /// An interval of `u32`s (`struct snd_interval`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // the kernel's bitfield
 pub struct Interval {
     pub min: u32,
     pub max: u32,
@@ -259,15 +260,14 @@ impl Interval {
 const EINVAL: i32 = 22;
 
 fn div32(a: u32, b: u32) -> (u32, u32) {
-    if b == 0 {
-        (u32::MAX, 0)
-    } else {
-        (a / b, a % b)
+    match (a.checked_div(b), a.checked_rem(b)) {
+        (Some(q), Some(r)) => (q, r),
+        _ => (u32::MAX, 0),
     }
 }
 
 fn mul(a: u32, b: u32) -> u32 {
-    a.checked_mul(b).unwrap_or(u32::MAX)
+    a.saturating_mul(b)
 }
 
 fn muldiv32(a: u32, b: u32, c: u32) -> (u32, u32) {
@@ -628,7 +628,7 @@ struct Rule {
 
 /// The rules, in the order the kernel adds them.
 fn rules(hw: &Hardware) -> Vec<Rule> {
-    use Func::*;
+    use Func::{BufferBytesMax, Div, Format, Mul, MulDivK, MulKDiv, SampleBits, Subformats};
     let r = |var, func, deps| Rule { var, func, deps };
     vec![
         r(FORMAT, Format, &[SAMPLE_BITS]),

@@ -80,8 +80,10 @@ fn listen(out: Arc<dyn AudioOut>, stop: Arc<AtomicBool>) -> std::thread::JoinHan
                 let n = out.read(&mut buf);
                 got.extend(
                     buf[..n]
-                        .chunks_exact(2)
-                        .map(|b| i16::from_le_bytes([b[0], b[1]])),
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| i16::from_le_bytes(*b)),
                 );
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -122,7 +124,7 @@ fn listen_vnc(addr: &str, frames: usize) -> std::thread::JoinHandle<Vec<i16>> {
         let mut sounding = 0;
         while sounding < frames {
             if let rfb::Got::AudioData(d) = c.next() {
-                for f in d.chunks_exact(4) {
+                for f in d.as_chunks::<4>().0 {
                     let f = [
                         i16::from_le_bytes([f[0], f[1]]),
                         i16::from_le_bytes([f[2], f[3]]),
@@ -211,8 +213,10 @@ fn client(bin: &str, vnc: bool) {
     assert!(text.ends_with("PASS\n"), "{text}");
     // Silence aside (the underrun's), tone A then tone B, every frame.
     let frames: Vec<[i16; 2]> = samples
-        .chunks_exact(2)
-        .map(|f| [f[0], f[1]])
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
         .filter(|f| *f != [0, 0])
         .collect();
     let want: Vec<[i16; 2]> = (0..48000)
@@ -308,7 +312,7 @@ fn wav(secs: u32) -> Vec<u8> {
 #[cfg(all(feature = "oci", feature = "fetch"))]
 fn wav_frame(i: u32) -> [i16; 2] {
     let v = (((i % 441) as i32 - 220) * 100 + 1) as i16;
-    [v, v / 3 | 1]
+    [v, (v / 3) | 1]
 }
 
 /// Run `script` on Alpine with a sound card and `dir` at `/work`: its exit
@@ -339,8 +343,10 @@ fn alpine_run(image: String, dir: &Path, script: &str) -> (i32, String, Vec<[i16
                     if f.rate == 44100 && f.channels == 2 {
                         got.lock().unwrap().extend(
                             buf[..n]
-                                .chunks_exact(2)
-                                .map(|b| i16::from_le_bytes([b[0], b[1]])),
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|b| i16::from_le_bytes(*b)),
                         );
                     }
                 }
@@ -355,8 +361,10 @@ fn alpine_run(image: String, dir: &Path, script: &str) -> (i32, String, Vec<[i16
     let frames = got
         .lock()
         .unwrap()
-        .chunks_exact(2)
-        .map(|f| [f[0], f[1]])
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
         .filter(|f| *f != [0, 0])
         .collect();
     (code, text, frames)

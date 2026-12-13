@@ -88,6 +88,7 @@ See [ROADMAP.md](ROADMAP.md) for the phased plan and what's next.
 | **I/O multiplexing** | `poll`/`ppoll`/`select`/`pselect6`, `epoll_create1`/`ctl`/`wait`/`pwait2`, `eventfd2`, `timerfd_*` |
 | **Docker/OCI images** | pull from any registry (Docker Hub, GHCR, Quay, GCR, a mirror; anonymous or with credentials) or load a `docker save` / OCI layout archive, flatten the layers (whiteouts, opaque dirs) and run the entrypoint as `docker run` would — no daemon. CLI, library and wasm ([details](#run-docker-images)) |
 | **GUI apps** | a built-in Wayland compositor (`--display WxH`): foot, GTK 3, weston clients and Chromium run with no compositor in the guest, and X11 apps through the root's Xwayland (`--x11`) ([details](#gui-apps-the-built-in-wayland-display)); or KMS and evdev devices (`--kms WxH`) for the guest's own weston or Xorg ([details](#gui-the-guests-own-display-server-kms-and-evdev)) |
+| **Sound** | an ALSA card (`--sound`): `/dev/snd` control, PCM and timer devices with the kernel ioctl ABI; aplay, amixer, arecord and PulseAudio play and record, heard over VNC ([details](#sound-an-alsa-card)) |
 | **Browser demo (wasm)** | working — [**live demo**](https://karpeleslab.github.io/nixvm/): `wasm32-unknown-unknown` + interpreter, built and deployed to GitHub Pages by CI on every push to `main` ([details](#try-it-in-your-browser)) |
 
 The syscall dispatch table in `src/kernel/mod.rs` is broad: process/thread
@@ -795,6 +796,42 @@ NIXVM_NET=host nixvm run --image alpine:3.22 --kms 1024x768 --vnc -- sh -c '
 Both run in `tests/kms.rs` (`NIXVM_OCI_TESTS=1`), with a raw-ioctl client
 (`tests/guest/kms_dumb.c`) that needs no network. A machine with these
 devices can't be snapshotted yet.
+
+## Sound: an ALSA card
+
+`--sound` (`SandboxBuilder::sound`) gives the guest a sound card, `nixvm`,
+with either display or none: ALSA's control device `/dev/snd/controlC0`
+(a Master playback volume and switch, a Capture volume and switch), one PCM
+device to play to (`pcmC0D0p`) and record from (`pcmC0D0c`), and the PCM
+streams' period timers (`/dev/snd/timer`), with the kernel's own ioctl ABI
+(64-bit, and i386 and armhf tasks with either `time_t`), found through
+`/proc/asound`, sysfs and the udev database. It takes 8-bit, 16-bit,
+24-bit, 32-bit and float samples, one to eight channels, any rate from
+8 kHz to 192 kHz, read/write or mmap access, as alsa-lib and PulseAudio
+use it; a stream plays in real time whether or not anyone
+listens, underruns as hardware does, and records silence when nothing is
+sent.
+
+What plays goes to the console at the stream's own rate as 16-bit mono or
+stereo (more channels folded into two; the card doesn't resample — the
+VNC server converts to what each viewer asked for), the latest half
+second kept: `--vnc` viewers that speak the QEMU audio extension hear it,
+and `Sandbox::console()`'s `audio_out` (or `Sandbox::sound()`) reads it.
+The extension has no way back, so what a stream records comes from the
+library: `audio_in`'s `write`, in the format `format()` says (the capture
+stream's rate, one or two channels).
+
+```sh
+NIXVM_NET=host nixvm run --image alpine:3.22 --sound --kms 1024x768 --vnc -- sh -c '
+  apk add alsa-utils; aplay -l; speaker-test -c 2 -t wav -l 1'
+```
+
+`tests/sound.rs` runs a raw-ioctl client (`tests/guest/alsa_tone.c`: tones
+played with `WRITEI` and through the mapped buffer, an underrun, capture)
+as an x86-64 and two i386 programs and checks the samples bit-exact through
+`AudioOut` and a VNC viewer; with `NIXVM_OCI_TESTS=1`, Alpine's `aplay`,
+`amixer` and `arecord`, and PulseAudio's `paplay`. A machine with a sound
+card can't be snapshotted yet.
 
 ## Embedding: run one command
 

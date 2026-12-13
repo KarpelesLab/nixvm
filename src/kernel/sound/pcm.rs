@@ -550,15 +550,15 @@ impl PcmFile {
                 _ => return Err(EBADFD),
             }
         };
-        if count % fb != 0 {
+        if !count.is_multiple_of(fb) {
             return Err(EINVAL);
         }
-        let n = self.xfer(Xfer::Interleaved(buf), count / fb, mem)?;
+        let n = self.xfer(&Xfer::Interleaved(buf), count / fb, mem)?;
         Ok(n * fb)
     }
 
     /// Move up to `frames` frames between the caller and the buffer.
-    fn xfer(&self, at: Xfer, frames: u64, mem: &mut Mem<'_>) -> Result<u64, i32> {
+    fn xfer(&self, at: &Xfer, frames: u64, mem: &mut Mem<'_>) -> Result<u64, i32> {
         let dir = self.0.dir;
         let now = super::host_now();
         let mut st = self.lock();
@@ -599,7 +599,7 @@ impl PcmFile {
         while done < n {
             let pos = appl + done;
             let run = (rt.buffer_size - pos % rt.buffer_size).min(n - done);
-            match &at {
+            match at {
                 Xfer::Interleaved(addr) => {
                     let user = addr + done * fb as u64;
                     let off = rt.offset(pos, 0);
@@ -907,7 +907,7 @@ impl PcmFile {
                     let raw = mem.read(ptr, ch * w)?;
                     Xfer::Split((0..ch).map(|c| get(&raw, c * w, w)).collect())
                 };
-                let n = self.xfer(at, frames, mem)?;
+                let n = self.xfer(&at, frames, mem)?;
                 mem.write(arg, &n.to_le_bytes()[..w])?;
                 Ok(0)
             }
@@ -1245,7 +1245,7 @@ fn boundary32(buffer_size: u64) -> u64 {
     if buffer_size == 0 || buffer_size > border {
         return buffer_size.max(1);
     }
-    let order = (63 - border.leading_zeros()) - (63 - buffer_size.leading_zeros());
+    let order = border.ilog2() - buffer_size.ilog2();
     let b = buffer_size << order;
     if b <= border { b } else { b / 2 }
 }

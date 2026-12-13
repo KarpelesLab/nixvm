@@ -3,21 +3,24 @@
 //!
 //! Card 0 ("nixvm") has a control device and one PCM device with a
 //! playback and a capture substream, as the kernel's ALSA core presents
-//! them to alsa-lib's `hw` plugin (and so to `aplay`, `amixer`,
-//! PulseAudio and PipeWire):
+//! them to alsa-lib's `hw` plugin (and so to `aplay`, `amixer` and
+//! PulseAudio):
 //!
-//! * `/dev/snd/controlC0` (116:0) — [`ctl`]: card info, the PCM device,
-//!   a Master playback volume and switch and a Capture volume and switch;
-//! * `/dev/snd/pcmC0D0p` (116:16) and `pcmC0D0c` (116:24) — [`pcm`]: the
+//! * `/dev/snd/controlC0` (116:0, the `ctl` module): card info, the PCM
+//!   device, a Master playback volume and switch and a Capture volume and
+//!   switch;
+//! * `/dev/snd/pcmC0D0p` (116:16) and `pcmC0D0c` (116:24, `pcm`): the
 //!   streams, refined (`HW_REFINE`) exactly as Linux does it ([`params`]):
 //!   8-bit, 16-bit, 24-bit, 32-bit and float samples, one to eight
 //!   channels, any rate from 8 to 192 kHz, read/write or mmap,
 //!   interleaved or not;
+//! * `/dev/snd/timer` (116:33, `timer`): the streams' period timers, which
+//!   alsa-lib's period events tick on (PulseAudio asks for them in a VM);
 //! * what finds them: `/proc/asound` (`cards`, `devices`, `pcm`,
 //!   `version`, `card0/…`), sysfs (`/sys/class/sound/{card0,controlC0,
-//!   pcmC0D0p,pcmC0D0c}` under a platform device, `/sys/dev/char/116:*`)
-//!   and udev's database (`/run/udev/data/c116:*`, `+sound:card0` with
-//!   `SOUND_INITIALIZED`).
+//!   pcmC0D0p,pcmC0D0c,timer}`, the card under a platform device,
+//!   `/sys/dev/char/116:*`) and udev's database (`/run/udev/data/c116:*`,
+//!   `+sound:card0` with `SOUND_INITIALIZED`).
 //!
 //! What plays reaches the console at the stream's own rate, 16-bit, mono
 //! or stereo (more channels folded into two): the device doesn't resample
@@ -27,9 +30,9 @@
 //! stream's rate and one or two channels ([`AudioIn::format`]), and
 //! records silence when nothing comes.
 //!
-//! The `/dev/snd/timer` and sequencer devices aren't there: the `hw`
-//! plugin doesn't need them (alsa-lib's `dmix`, which does, isn't this
-//! card's default: an unknown driver's `default` is `plughw`).
+//! The global timers and the sequencer aren't there: the `hw` plugin
+//! doesn't need them (alsa-lib's `dmix`, which takes a global timer, isn't
+//! this card's default: an unknown driver's `default` is `plughw`).
 
 pub mod params;
 

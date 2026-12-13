@@ -274,7 +274,7 @@ impl TimerFile {
             // STATUS, in the task's layout.
             0x14 => {
                 let tw = match (compat, size) {
-                    (false, 96) | (true, 96) => 8,
+                    (_, 96) => 8,
                     (true, 88) => 4,
                     _ => return Err(ENOTTY),
                 };
@@ -294,7 +294,7 @@ impl TimerFile {
                 mem.write(arg, &b).map(|()| 0)
             }
             // START, CONTINUE; STOP, PAUSE.
-            0xa0 | 0xa2 | 0xa1 | 0xa3 => {
+            0xa0..=0xa3 => {
                 let mut t = self.0.st.lock().unwrap();
                 if t.stream.is_none() {
                     return Err(EBADFD);

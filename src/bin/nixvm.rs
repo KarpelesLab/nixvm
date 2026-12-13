@@ -1880,7 +1880,7 @@ fn print_usage() {
          compositor (LIBSEAT_BACKEND=noop weston --renderer=pixman, Xorg);\n\
          --kms-png PATH saves its frame there.\n\
          --sound gives it a sound card (ALSA: /dev/snd/controlC0, pcmC0D0p,\n\
-         pcmC0D0c) whose playback and capture --vnc carries (QEMU audio).\n\
+         pcmC0D0c, timer) whose playback --vnc viewers hear (QEMU audio).\n\
          The guest architecture follows the command's ELF binary (an x86_64\n\
          root runs as x86_64 on any host); --arch aarch64|x86_64 pins it.\n\
          --arch armv7 (armhf, arm) or armv6 runs 32-bit ARM: an --image's\n\

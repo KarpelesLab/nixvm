@@ -15,7 +15,8 @@
 //! [`crate::console::Screen::request_size`]), QEMU Extended Key Events (raw
 //! scancodes: layout-independent keys, preferred when the viewer offers
 //! them), QEMU Audio (the guest's sound, [`crate::console::AudioOut`], as
-//! PCM) and Extended Clipboard (UTF-8 text) beside plain cut text
+//! PCM; the extension carries sound one way only, so a console's
+//! [`crate::console::AudioIn`] is left to the embedder) and Extended Clipboard (UTF-8 text) beside plain cut text
 //! (Latin-1). The pointer is drawn into the picture. Updates are what
 //! changed since the viewer's last, found by comparing 64×64 tiles
 //! (narrowed to the device's damage when it reports any).
