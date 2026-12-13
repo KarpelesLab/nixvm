@@ -596,7 +596,8 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   read/write lock, libdispatch groups, `dispatch_after`, semaphores, a
   serial queue, `dispatch_apply`), `signals.c` (handlers with `siginfo` and
   the interrupted pc, `setitimer` and `sigsuspend`, a read restarted by
-  `SA_RESTART` and one interrupted without, `sigaltstack`, `siglongjmp`,
+  `SA_RESTART` and one interrupted without, `sigaltstack`, `siglongjmp`, a
+  `SIGSEGV` caught with its address,
   `sigpending`/`sigwait`, `usleep`, children killed by signals, `SIGCHLD`)
   and `procs.c` (`fork`, `posix_spawn` with file actions and attributes,
   `posix_spawnp`, a failing spawn, `CLOEXEC_DEFAULT`, `waitid`, a process

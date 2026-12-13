@@ -532,7 +532,8 @@ fn a_macos_root_runs_the_command_line_tools() {
 }
 
 /// `tests/darwin/signals.c` (handlers, `setitimer`, `SA_RESTART`,
-/// `sigaltstack`, `siglongjmp`, `sigwait`, signal-killed children) and
+/// `sigaltstack`, `siglongjmp`, a fault caught, `sigwait`, signal-killed
+/// children) and
 /// `tests/darwin/procs.c` (`fork`, `posix_spawn` with file actions and
 /// attributes, `waitid`, process groups, `EVFILT_PROC` and `EVFILT_SIGNAL`
 /// directly and as libdispatch sources), built by the Mac's own clang as
@@ -565,6 +566,7 @@ fn signals_and_processes_run_on_a_macos_root() {
                 "sigaltstack=0",
                 "onstack=1 after=0",
                 "longjmp=31 unblocked=1",
+                "fault sig=1 addr=0x10 maperr=1",
                 "pending=1 sigwait=0 sig=31",
                 "usleep ok=1",
                 "child 1 signaled=1 sig=15",

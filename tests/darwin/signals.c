@@ -44,6 +44,15 @@ static void alt_handler(int sig) {
 
 static void jump_handler(int sig) { siglongjmp(jb, sig); }
 
+static volatile uintptr_t fault_addr;
+static volatile int fault_code;
+static void segv_handler(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    fault_addr = (uintptr_t)si->si_addr;
+    fault_code = si->si_code;
+    siglongjmp(jb, sig);
+}
+
 static void arm(long usec) {
     struct itimerval it = {{0, 0}, {usec / 1000000, (int)(usec % 1000000)}};
     setitimer(ITIMER_REAL, &it, NULL);
@@ -129,6 +138,20 @@ int main(void) {
     sigset_t now;
     sigprocmask(SIG_BLOCK, NULL, &now);
     printf("longjmp=%d unblocked=%d\n", j, !sigismember(&now, SIGUSR2));
+
+    // A fault caught: its address, then out by siglongjmp.
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = segv_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    j = sigsetjmp(jb, 1);
+    if (j == 0) {
+        *(volatile int *)(uintptr_t)0x10 = 1;
+        printf("fault missed\n");
+    }
+    printf("fault sig=%d addr=%#lx maperr=%d\n", j == SIGSEGV || j == SIGBUS,
+           (unsigned long)fault_addr, fault_code == SEGV_MAPERR || fault_code == BUS_ADRERR);
 
     // sigpending and sigwait.
     sigset_t w;
