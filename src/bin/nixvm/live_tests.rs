@@ -128,8 +128,10 @@ fn check_transfer(shared: bool, mode: &str) {
             Err(nixvm::Error::Vcpu(nixvm::vcpu::VcpuError::Stopped))
         ));
         round(b'd');
-        let mut started = server.successor.lock().unwrap().take().unwrap();
-        assert!(started.wait().unwrap().success());
+        let Some(Successor::First(started)) = server.successor.lock().unwrap().take() else {
+            panic!()
+        };
+        assert!(started.supervise().unwrap().success());
     });
     drop(peer);
     std::fs::remove_dir_all(dir).unwrap();

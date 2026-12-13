@@ -639,12 +639,24 @@ fn live_update_preserves_the_running_machine() {
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
-        let next = status_value(&String::from_utf8(out.stdout).unwrap(), "host-pid");
+        let reply = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(status_value(&reply, "supervisor-pid"), run.id().to_string());
+        assert!(status_value(&reply, "pause-us").parse::<u64>().unwrap() > 0);
+        let next = status_value(&reply, "host-pid");
         assert_ne!(pid, next);
         pid = next;
         assert_eq!(std::fs::metadata(&sock).unwrap().ino(), ino);
         let status = ctl(&sock, &["status"]);
         assert_eq!(status_value(&status, "host-pid"), pid);
+        assert_eq!(
+            status_value(&status, "supervisor-pid"),
+            run.id().to_string()
+        );
+        let proc_status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        assert!(proc_status.lines().any(|l| {
+            l.strip_prefix("PPid:")
+                .is_some_and(|p| p.trim() == run.id().to_string())
+        }));
         assert_eq!(
             status_value(&status, "paused"),
             if paused { "yes" } else { "no" }
@@ -735,4 +747,39 @@ fn repeated_updates_keep_the_ram_mapping_and_guest_page_ownership() {
     drop(input);
     assert!(vm.wait().unwrap().success());
     assert_eq!(lines.rest(), ["ready", "objects ok"]);
+}
+
+#[test]
+fn supervisor_forwards_termination_to_the_current_worker() {
+    let Some(dir) = guest_dir() else { return };
+    let sock = scratch("terminate.sock");
+    let mut vm = Command::new(NIXVM)
+        .args(["run", "--control"])
+        .arg(&sock)
+        .args(["--no-network", "--mem", "64M", "--workdir"])
+        .arg(dir)
+        .args(["--", "/work/snap_stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = Lines::of(&mut vm);
+    lines.wait_for("ready");
+    for _ in 0..3 {
+        ctl(&sock, &["update", "restart"]);
+    }
+    let worker = status_value(&ctl(&sock, &["status"]), "host-pid");
+    oscall::process::unix::send_signal(vm.id(), 15).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while vm.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if vm.try_wait().unwrap().is_none() {
+        let _ = oscall::process::unix::send_signal(worker.parse().unwrap(), 9);
+        let _ = vm.kill();
+    }
+    let status = vm.wait().unwrap();
+    let _ = std::fs::remove_file(sock);
+    assert_eq!(status.code(), Some(143));
+    assert!(!Path::new(&format!("/proc/{worker}")).exists());
 }

@@ -101,3 +101,114 @@ fn the_kms_display_over_vnc() {
     let code = run.join().expect("the VM thread").expect("the VM ran");
     assert_eq!(code, 0);
 }
+
+/// A file restore chooses its own listener. Two updates later, the original
+/// authenticated RFB connection and its ZRLE stream must still work, including
+/// keyboard input to the current VM.
+#[cfg(feature = "cli")]
+#[test]
+fn restored_vnc_viewer_survives_two_live_updates() {
+    use nixvm::sandbox::Capture;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Stdio};
+
+    struct Vm(Child);
+    impl Drop for Vm {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    nixvm::env::Env::from_process().install();
+    let Some(root) = root() else { return };
+    let stdout = Capture::new();
+    let vm = Sandbox::builder()
+        .root_dir(root)
+        .kms(320, 200)
+        .stdout(stdout.writer())
+        .command(["/kms_dumb"])
+        .build();
+    let ctl = vm.controller();
+    let run = std::thread::spawn(move || vm.run());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !stdout.contents().ends_with(b"READY\n") {
+        assert!(!run.is_finished() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let image = dir.join("vnc_kms.nvm");
+    let path = dir.join(format!("vnc-kms-{}.sock", std::process::id()));
+    ctl.snapshot_and_stop(std::fs::File::create(&image).unwrap())
+        .unwrap();
+    let _ = run.join().unwrap();
+
+    const NIXVM: &str = env!("CARGO_BIN_EXE_nixvm");
+    let mut vm = Vm(Command::new(NIXVM)
+        .args([
+            "restore",
+            "--vnc",
+            "127.0.0.1:0",
+            "--vnc-password",
+            "secret",
+            "--control",
+        ])
+        .arg(&path)
+        .arg(&image)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap());
+    let mut stderr = BufReader::new(vm.0.stderr.take().unwrap());
+    let mut line = String::new();
+    let addr = loop {
+        line.clear();
+        assert_ne!(stderr.read_line(&mut line).unwrap(), 0, "no VNC listener");
+        eprint!("{line}");
+        if let Some(a) = line.strip_prefix("nixvm: VNC on ") {
+            break a.split_once(": ").unwrap().0;
+        }
+    };
+    let mut c = Client::open(addr, 8, Some("secret"), true).expect("handshake");
+    let log = std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            eprintln!("{line}");
+        }
+    });
+    c.set_encodings(&[16, 0]);
+    let mut pids = Vec::new();
+    for i in 0..=2 {
+        c.request(false);
+        c.update();
+        assert_eq!(c.fb[10 * 320 + 160], [0, 255, 0]);
+        assert_eq!(c.fb[190 * 320 + 160], [255; 3]);
+        if i == 2 {
+            break;
+        }
+        let res = Command::new(NIXVM)
+            .args(["ctl", "--control"])
+            .arg(&path)
+            .args(["update", "restart"])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let msg = String::from_utf8(res.stdout).unwrap();
+        let pid = msg
+            .lines()
+            .find_map(|s| s.strip_prefix("host-pid "))
+            .unwrap();
+        pids.push(pid.parse::<u32>().unwrap());
+    }
+    assert_ne!(pids[0], pids[1]);
+    c.key(u32::from(b'a'), true);
+    c.key(u32::from(b'a'), false);
+    until(&mut c, &log, "the repaint on the replacement VM", |c| {
+        c.fb.iter().all(|p| *p == [0, 0, 0xff])
+    });
+    assert!(vm.0.wait().unwrap().success());
+    log.join().unwrap();
+    std::fs::remove_file(image).unwrap();
+}

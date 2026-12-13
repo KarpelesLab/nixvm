@@ -177,6 +177,9 @@ pub use socket::{ControlConnection, ControlSocket, request};
 #[doc(hidden)]
 pub trait LiveUpdate: std::fmt::Debug + Send + Sync {
     fn update(&self, ctl: &Controller, action: &str, id: u64) -> Result<String, String>;
+    fn supervisor_pid(&self) -> u32 {
+        std::process::id()
+    }
     /// Only the current owner may accept clients or close the endpoint.
     fn active(&self) -> bool;
 }

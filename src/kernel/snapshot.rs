@@ -228,6 +228,8 @@ const BUSY_TRIES: u32 = 1000;
 #[cfg(any(unix, nixvm_linux))]
 #[doc(hidden)]
 pub trait Handoff: Send + Sync + std::fmt::Debug {
+    /// All guest CPUs are stopped. This may repeat after a busy retry.
+    fn quiesced(&self) {}
     /// Pass live host sockets before the first byte of the snapshot.
     fn begin(&self, sockets: Vec<std::os::fd::OwnedFd>) -> std::io::Result<()>;
     /// With shared RAM the final descriptor after the sockets is the pool.
@@ -1305,6 +1307,10 @@ impl Kernel {
         opts: &SnapshotOptions,
         stop_request: Option<bool>,
     ) -> Result<(), SnapshotError> {
+        #[cfg(any(unix, nixvm_linux))]
+        if let Some(handoff) = &opts.handoff {
+            handoff.quiesced();
+        }
         // A resize asked for while it's taken waits for it to be done; one
         // under way is done first. Never half of one.
         let _no_resize = self.resources.hold();

@@ -469,7 +469,7 @@ impl Peer {
                 let u = r.memory_usage();
                 return Ok(format!(
                     "running {}\npaused {}\ncpus {}\nmax-cpus {}\nmemory {}\nmax-memory {}\n\
-                     memory-free {}\nmemory-available {}\nhost-pid {}\nversion {}\n",
+                     memory-free {}\nmemory-available {}\nhost-pid {}\nsupervisor-pid {}\nversion {}\n",
                     yes(ctl.is_running()),
                     yes(ctl.is_paused()),
                     r.cpus(),
@@ -479,6 +479,10 @@ impl Peer {
                     u.free,
                     u.available,
                     std::process::id(),
+                    self.hub
+                        .updates
+                        .as_ref()
+                        .map_or_else(std::process::id, |u| u.supervisor_pid()),
                     env!("CARGO_PKG_VERSION"),
                 ));
             }

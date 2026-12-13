@@ -46,7 +46,7 @@ pub(super) fn blocker(kernel: &Kernel) -> Option<String> {
         {
             continue;
         }
-        return Some("a built-in service with no graphics snapshot support".into());
+        return Some("a built-in display or other service with no snapshot support".into());
     }
     None
 }
@@ -68,7 +68,7 @@ pub(super) fn capture(
             image.hotplug = Some((s.epoch, s.seqnum));
         } else {
             return Err(unsupported(
-                "a built-in service with no graphics snapshot support",
+                "a built-in display or other service with no snapshot support",
             ));
         }
     }

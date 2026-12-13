@@ -4,10 +4,16 @@
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::{Child, Command, ExitCode};
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[path = "supervisor.rs"]
+mod supervisor;
+#[cfg(feature = "vnc")]
+use super::graphics;
+use supervisor::{Parent, Successor, Worker};
 
 use super::{Control, RunOptions, VERSION, handoff_io, management, run_result};
 use nixvm::Sandbox;
@@ -63,7 +69,8 @@ struct Server {
     options: RunOptions,
     active: Arc<AtomicBool>,
     updating: Mutex<()>,
-    successor: Mutex<Option<Child>>,
+    parent: Option<Parent>,
+    successor: Mutex<Option<Successor>>,
 }
 
 enum Guard {
@@ -88,7 +95,17 @@ impl Server {
     }
 
     fn new(endpoint: Endpoint, options: RunOptions, active: bool) -> Arc<Self> {
+        Self::with_parent(endpoint, options, active, None)
+    }
+
+    fn with_parent(
+        endpoint: Endpoint,
+        options: RunOptions,
+        active: bool,
+        parent: Option<Parent>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            parent,
             endpoint,
             options,
             active: Arc::new(AtomicBool::new(active)),
@@ -108,17 +125,13 @@ impl Server {
         let child = self.successor.lock().unwrap().take();
         drop(guard);
         drop(self);
-        let Some(mut child) = child else {
-            return run_result(what, result);
-        };
-        match child.wait() {
-            Ok(status) => ExitCode::from(
-                status
-                    .code()
-                    .and_then(|n| u8::try_from(n).ok())
-                    .unwrap_or(1),
-            ),
-            Err(e) => fail(e),
+        match child {
+            None => run_result(what, result),
+            Some(Successor::Replaced) => ExitCode::SUCCESS,
+            Some(Successor::First(worker)) => match worker.supervise() {
+                Ok(status) => ExitCode::from(supervisor::exit_code(status)),
+                Err(e) => fail(e),
+            },
         }
     }
 
@@ -132,23 +145,38 @@ impl Server {
         };
         let mut cmd = target.command;
         cmd.arg("__receive-update")
+            .arg(self.supervisor_pid().to_string())
             .arg(last.to_string())
             .arg(self.options.on_exit.as_deref().unwrap_or(""))
             .arg(self.options.on_failure.as_deref().unwrap_or(""));
         if self.options.interp {
             cmd.env("NIXVM_INTERP", "1");
         }
-        let (mut child, conn) =
-            handoff_io::spawn(&mut cmd).map_err(|e| format!("starting replacement: {e}"))?;
+        let candidate = match &self.parent {
+            None => Worker::spawn(&mut cmd),
+            Some(parent) => parent.spawn(&cmd),
+        }
+        .map_err(|e| format!("starting replacement: {e}"))?;
+        let conn = candidate.handoff;
         // The scheduler can return from run() before this control thread
         // wakes. Hold the slot until the child has been recorded.
         let mut slot = self.successor.lock().unwrap();
-        let result = (|| -> io::Result<&'static str> {
+        let result = (|| -> io::Result<(&'static str, u128)> {
             configure(&conn)?;
             expect(&conn, HELLO)?;
             let sink = BufWriter::with_capacity(128 << 10, conn.try_clone()?);
+            let endpoint = endpoint.try_clone_to_owned()?;
+            let ancillary = vec![candidate.parent];
+            #[cfg(feature = "vnc")]
+            let ancillary = ancillary
+                .into_iter()
+                .chain(graphics::begin()?)
+                .collect::<Vec<_>>();
+            handoff_io::send_fds(&conn, &ancillary)?;
+            drop(ancillary);
             let transfer = Arc::new(Transfer {
-                endpoint: endpoint.try_clone_to_owned()?,
+                elapsed: Mutex::new((Instant::now(), Duration::ZERO)),
+                endpoint,
                 conn,
                 install: Mutex::new(target.install),
                 active: self.active.clone(),
@@ -165,27 +193,53 @@ impl Server {
                 }
                 io::Error::other(e)
             })?;
-            Ok(if transfer.shared.load(Ordering::Relaxed) {
+            let ram = if transfer.shared.load(Ordering::Relaxed) {
                 "shared"
             } else {
                 "streamed"
-            })
+            };
+            let pause = transfer.elapsed.lock().unwrap().1.as_micros();
+            Ok((ram, pause))
         })();
-        let ram = result.map_err(|e| {
-            let _ = child.kill();
-            let _ = child.wait();
-            format!("handoff failed: {e}")
-        })?;
-        let pid = child.id();
-        *slot = Some(child);
+        #[cfg(feature = "vnc")]
+        graphics::finish(result.is_ok());
+        if let Some(parent) = &self.parent
+            && let Err(e) = parent.complete(result.is_ok())
+        {
+            // After GO, the successor owns the VM. Closing the parent
+            // channel also lets the supervisor discover the transition.
+            eprintln!("nixvm update: notifying supervisor: {e}");
+        }
+        let (ram, pause) = match result {
+            Err(e) => {
+                if let Some(worker) = candidate.worker {
+                    worker.abort();
+                }
+                return Err(format!("handoff failed: {e}"));
+            }
+            Ok(info) => info,
+        };
+        let pid = candidate.pid;
+        *slot = Some(
+            candidate
+                .worker
+                .map_or(Successor::Replaced, Successor::First),
+        );
         Ok(format!(
-            "version {}\nhost-pid {pid}\nram-transfer {ram}\n",
-            target.version
+            "version {}\nhost-pid {pid}\nsupervisor-pid {}\nram-transfer {ram}\npause-us {pause}\n",
+            target.version,
+            self.supervisor_pid()
         ))
     }
 }
 
 impl LiveUpdate for Server {
+    fn supervisor_pid(&self) -> u32 {
+        self.parent
+            .as_ref()
+            .map_or_else(std::process::id, |p| p.pid)
+    }
+
     fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
     }
@@ -259,6 +313,7 @@ struct Target {
 }
 
 struct Transfer {
+    elapsed: Mutex<(Instant, Duration)>,
     conn: UnixStream,
     endpoint: OwnedFd,
     install: Mutex<Option<Install>>,
@@ -273,6 +328,10 @@ impl std::fmt::Debug for Transfer {
 }
 
 impl Handoff for Transfer {
+    fn quiesced(&self) {
+        self.elapsed.lock().unwrap().0 = Instant::now();
+    }
+
     fn begin_shared(&self, mut sockets: Vec<OwnedFd>, ram: OwnedFd) -> io::Result<()> {
         self.shared.store(true, Ordering::Relaxed);
         sockets.push(ram);
@@ -296,6 +355,8 @@ impl Handoff for Transfer {
             self.active.store(true, Ordering::Release);
             return Err(e);
         }
+        let mut timing = self.elapsed.lock().unwrap();
+        timing.1 = timing.0.elapsed();
         // This process will stay around to wait for the successor. The
         // usual CLI teardown forks an unreaped child until process exit.
         #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
@@ -382,6 +443,13 @@ pub(super) fn receive(args: &[String]) -> ExitCode {
 }
 
 fn receive_inner(args: &[String]) -> io::Result<ExitCode> {
+    // Accept the original unsupervised protocol during a rolling upgrade.
+    let (supervisor, args) = match args {
+        [pid, rest @ ..] if rest.len() == 4 => {
+            (Some(pid.parse::<u32>().map_err(io::Error::other)?), rest)
+        }
+        _ => (None, args),
+    };
     let [last, exit, failure, fd] = args else {
         return Err(io::Error::other("expected a private handoff channel"));
     };
@@ -395,7 +463,7 @@ fn receive_inner(args: &[String]) -> io::Result<ExitCode> {
     configure(&conn)?;
     conn.write_all(HELLO)?;
     let mut channel = Some(conn);
-    let result = restore(&mut channel, last, exit, failure);
+    let result = restore(&mut channel, last, exit, failure, supervisor);
     if let (Some(conn), Err(e)) = (channel, &result) {
         reject(&conn, e);
     }
@@ -407,8 +475,26 @@ fn restore(
     last: u64,
     exit: &str,
     failure: &str,
+    supervisor: Option<u32>,
 ) -> io::Result<ExitCode> {
     let conn = channel.as_ref().unwrap();
+    let mut ancillary = if supervisor.is_some() {
+        handoff_io::recv_fds(conn)?
+    } else {
+        vec![]
+    }
+    .into_iter();
+    let parent = supervisor
+        .map(|pid| -> io::Result<_> {
+            let requests = ancillary.next().ok_or(io::ErrorKind::InvalidData)?.into();
+            Ok(Parent { pid, requests })
+        })
+        .transpose()?;
+    #[cfg(feature = "vnc")]
+    let graphics_fd = ancillary.next();
+    if ancillary.next().is_some() {
+        return Err(io::Error::other("unsupported extra handoff descriptors"));
+    }
     let mut sockets = handoff_io::recv_fds(conn)?;
     let control = sockets
         .pop()
@@ -427,7 +513,11 @@ fn restore(
         ..RunOptions::default()
     };
     let vm = options.configure(vm);
-    let server = Server::new(endpoint, options, false);
+    #[cfg(feature = "vnc")]
+    if let Some(fd) = graphics_fd {
+        graphics::adopt(fd, &vm)?;
+    }
+    let server = Server::with_parent(endpoint, options, false, parent);
     let guard = server.serve(vm.controller(), last)?;
     let result = vm.run_after(|| {
         let mut conn = channel.take().unwrap();
@@ -435,6 +525,8 @@ fn restore(
         expect(&conn, b"G")?;
         drop(conn);
         server.active.store(true, Ordering::Release);
+        #[cfg(feature = "vnc")]
+        graphics::activate();
         Ok(())
     });
     if channel.is_some()

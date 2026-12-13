@@ -27,6 +27,9 @@ use std::process::ExitCode;
 use nixvm::kernel::egress::NameAllowlist;
 use nixvm::{Arch, Sandbox};
 
+#[cfg(all(feature = "vnc", any(unix, nixvm_linux)))]
+#[path = "nixvm/graphics.rs"]
+mod graphics;
 #[cfg(any(unix, nixvm_linux))]
 #[path = "nixvm/handoff_io.rs"]
 mod handoff_io;
@@ -425,33 +428,11 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 x11 = true;
                 i += 1;
             }
-            Some("--vnc") => {
-                // The address is optional: a flag or `--` next means the default.
-                let addr = args.get(i + 1).filter(|a| !a.starts_with('-'));
-                vnc.addr = Some(addr.map_or_else(|| DEFAULT_VNC.to_string(), Clone::clone));
-                i += if addr.is_some() { 2 } else { 1 };
-            }
-            Some("--vnc-password") => {
-                let Some(pw) = args.get(i + 1) else {
-                    eprintln!("nixvm: --vnc-password needs a password");
-                    return ExitCode::FAILURE;
-                };
-                vnc.password = Some(pw.clone());
-                i += 2;
-            }
-            Some("--vnc-password-file") => {
-                let Some(path) = args.get(i + 1) else {
-                    eprintln!("nixvm: --vnc-password-file needs a file");
-                    return ExitCode::FAILURE;
-                };
-                match std::fs::read_to_string(path) {
-                    Ok(pw) => vnc.password = Some(pw.lines().next().unwrap_or("").to_string()),
-                    Err(e) => {
-                        eprintln!("nixvm: --vnc-password-file {path}: {e}");
-                        return ExitCode::FAILURE;
-                    }
+            Some("--vnc" | "--vnc-password" | "--vnc-password-file") => {
+                match vnc.parse(args, i, false) {
+                    Ok(n) => i += n,
+                    Err(code) => return code,
                 }
-                i += 2;
             }
             Some("--kms") => {
                 let Some((w, h)) = args.get(i + 1).and_then(|s| parse_dims(s)) else {
@@ -599,6 +580,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     {
         builder = builder.display(1024, 768);
     }
+    drop(probe);
     warn_if_no_kvm(guest_arch);
     #[cfg(any(unix, nixvm_linux))]
     let builder = builder.shared_ram(!matches!(control, Control::None));
@@ -606,7 +588,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     if let (Some(path), Some(display)) = (display_png, sandbox.display()) {
         snapshot_display(display, path);
     }
-    let _vnc = match vnc.serve(&sandbox) {
+    let _vnc = match vnc.serve(sandbox.console(), &control) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("nixvm: --vnc: {e}");
@@ -1093,11 +1075,41 @@ type VncServer = Option<nixvm::vnc::Server>;
 type VncServer = Option<std::convert::Infallible>;
 
 impl VncArgs {
+    fn parse(&mut self, args: &[String], i: usize, reserve_last: bool) -> Result<usize, ExitCode> {
+        let option = args[i].as_str();
+        let value = args.get(i + 1);
+        if option == "--vnc" {
+            // A final positional argument may be the snapshot itself.
+            let addr =
+                value.filter(|v| !(v.starts_with('-') || reserve_last && i + 2 == args.len()));
+            self.addr = Some(addr.map_or_else(|| DEFAULT_VNC.to_string(), Clone::clone));
+            return Ok(if addr.is_some() { 2 } else { 1 });
+        }
+        let Some(value) = value else {
+            eprintln!("nixvm: {option} needs a value");
+            return Err(ExitCode::FAILURE);
+        };
+        self.password = Some(if option == "--vnc-password-file" {
+            let pw = std::fs::read_to_string(value).map_err(|e| {
+                eprintln!("nixvm: --vnc-password-file {value}: {e}");
+                ExitCode::FAILURE
+            })?;
+            pw.lines().next().unwrap_or("").to_owned()
+        } else {
+            value.clone()
+        });
+        Ok(2)
+    }
+
     /// Serve the VM's console over VNC, if asked: refuse an address other
     /// machines can reach without a password, and say what VNC's security
     /// is worth.
     #[cfg(feature = "vnc")]
-    fn serve(self, sandbox: &Sandbox) -> Result<VncServer, String> {
+    fn serve(
+        self,
+        console: Option<nixvm::console::Console>,
+        control: &Control,
+    ) -> Result<VncServer, String> {
         let Some(addr) = self.addr else {
             if self.password.is_some() {
                 return Err("a VNC password without --vnc".into());
@@ -1113,7 +1125,15 @@ impl VncArgs {
         if self.password.as_ref().is_some_and(|p| p.len() > 8) {
             eprintln!("nixvm: --vnc: VNC passwords are 8 bytes; the rest is ignored");
         }
-        let console = sandbox.console().ok_or("the VM has no screen")?;
+        let console = console.ok_or("the VM has no screen")?;
+        #[cfg(any(unix, nixvm_linux))]
+        let console = if matches!(control, Control::None) {
+            console
+        } else {
+            graphics::bridge(console).map_err(|e| e.to_string())?
+        };
+        #[cfg(not(any(unix, nixvm_linux)))]
+        let _ = control;
         let listener = nixvm::vnc::Listener::bind(&addr)
             .map_err(|e| format!("can't listen on {addr}: {e}"))?;
         let opts = nixvm::vnc::Options {
@@ -1130,7 +1150,7 @@ impl VncArgs {
     }
 
     #[cfg(not(feature = "vnc"))]
-    fn serve(self, _: &Sandbox) -> Result<VncServer, String> {
+    fn serve(self, _: Option<nixvm::console::Console>, _: &Control) -> Result<VncServer, String> {
         if self.addr.is_some() || self.password.is_some() {
             return Err("--vnc: this nixvm was built without the `vnc` feature".into());
         }
@@ -1674,6 +1694,7 @@ fn cmd_restore(args: &[String]) -> ExitCode {
     let mut opts = nixvm::kernel::RestoreOptions::default();
     let mut interp = false;
     let mut path = None;
+    let mut vnc = VncArgs::default();
     let mut control = Control::default();
     let mut allow: Option<NameAllowlist> = None;
     let mut on_exit: Option<String> = None;
@@ -1681,6 +1702,12 @@ fn cmd_restore(args: &[String]) -> ExitCode {
     let mut i = 0;
     while let Some(a) = args.get(i) {
         match a.as_str() {
+            "--vnc" | "--vnc-password" | "--vnc-password-file" => {
+                match vnc.parse(args, i, path.is_none()) {
+                    Ok(n) => i += n - 1,
+                    Err(code) => return code,
+                }
+            }
             "--interp" => interp = true,
             "--force" => opts = opts.force(true),
             "--verify" => opts = opts.verify(true),
@@ -1736,7 +1763,7 @@ fn cmd_restore(args: &[String]) -> ExitCode {
     }
     let Some(path) = path else {
         eprintln!(
-            "usage: nixvm restore [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify]\n                     \
+            "usage: nixvm restore [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F]] [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify]\n                     \
              [--allow-host <name>]... [--no-network] [--control <socket> | --control-fd <fd>]\n                     \
              [--snapshot-on-exit <file>] [--snapshot-on-failure <file>] <file>|-"
         );
@@ -1841,6 +1868,13 @@ fn cmd_restore(args: &[String]) -> ExitCode {
         on_failure,
         interp,
     };
+    let _vnc = match vnc.serve(restored.console(), &control) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("nixvm restore: --vnc: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     restored = options.configure(restored);
     managed_run(
         "nixvm restore",
@@ -1914,7 +1948,7 @@ fn print_usage() {
                    processes | signal PID SIGNUM | snapshot-status | update [check | restart]\n              \
                    network [args...] | events | console [args...] | vnc | disks | disk-snapshot MOUNT\n              \
                    sessions | attach PID | shell | exec [-d] [-t|-T] [--] <cmd> [args...]\n    \
-         nixvm restore [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify] [--allow-host <name>]...\n              \
+         nixvm restore [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F]] [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify] [--allow-host <name>]...\n              \
                    [--no-network] [--control <socket> | --control-fd <fd>] [--snapshot-on-exit <file>]\n              \
                    [--snapshot-on-failure <file>] <file>|-\n    \
          nixvm version\n    \
