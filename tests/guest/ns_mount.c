@@ -26,6 +26,10 @@ static int t_private(void) {
   mount(0, "/", 0, MS_REC | MS_PRIVATE, 0);
   CHECK(!mount("tmpfs", B "/m", "tmpfs", 0, 0), "mount a tmpfs inside");
   put(B "/m/inner", "x"); CHECK(exists(B "/m/inner"), "visible here"); CHECK(has_mount(B "/m") == 1, "mountinfo lists it");
+  struct stat s;
+  CHECK(!mount("tmpfs", B "/m2", "tmpfs", MS_RDONLY, "mode=0755"), "mount tmpfs read-only");
+  CHECK(!stat(B "/m2", &s) && (s.st_mode & 07777) == 0755, "read-only tmpfs has its requested mode");
+  CHECK(open(B "/m2/test", O_CREAT | O_WRONLY, 0600) < 0 && errno == EROFS, "read-only from first mount");
   return fails;
 }
 static int t_bind(void) {
@@ -34,6 +38,7 @@ static int t_bind(void) {
   CHECK(!mount(B "/src", B "/dst", 0, MS_BIND, 0), "bind a directory"); CHECK(!strcmp(get(B "/dst/f", b), "data"), "reads through it");
   put(B "/dst/g", "two"); CHECK(!strcmp(get(B "/src/g", b), "two"), "writes show at the source");
   CHECK(!mount(0, B "/dst", 0, MS_REMOUNT | MS_BIND | MS_RDONLY, 0), "remount bind read-only");
+  CHECK(open(B "/dst/f", O_WRONLY) < 0 && errno == EROFS, "writable open of an existing file refused");
   CHECK(open(B "/dst/h", O_CREAT | O_WRONLY, 0644) < 0 && errno == EROFS, "writes refused: EROFS (%d)", errno);
   CHECK(unlink(B "/dst/f") < 0 && errno == EROFS, "unlink refused"); CHECK(mkdir(B "/dst/d", 0755) < 0 && errno == EROFS, "mkdir refused"); CHECK(rename(B "/dst/f", B "/dst/f2") < 0 && errno == EROFS, "rename refused");
   put(B "/src/f3", "ok"); CHECK(!strcmp(get(B "/dst/f3", b), "ok"), "the source stays writable, and the mount shows it");

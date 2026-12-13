@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -214,6 +215,16 @@ int main(void) {
   char self[256], lim[256], p[256];
   path(self, "self");
   CHECK(mkdir(self, 0755) == 0);
+  {
+    int dir = open(self, O_RDONLY | O_DIRECTORY);
+    int rd = openat(dir, "cgroup.procs", O_RDONLY);
+    int ref = openat(dir, "cgroup.procs", O_PATH);
+    CHECK(rd >= 0 && ref >= 0);
+    CHECK(write(rd, "0", 1) == -1 && errno == EBADF);
+    CHECK(write(ref, "0", 1) == -1 && errno == EBADF);
+    CHECK(!strcmp(get(self, "cgroup.procs"), ""));
+    close(rd); close(ref); close(dir);
+  }
   CHECK(put(self, "cgroup.procs", "0") == 0);
   char want[300];
   snprintf(want, sizeof want, "%s/self", base + strlen("/sys/fs/cgroup"));
@@ -240,6 +251,17 @@ int main(void) {
   CHECK(!strcmp(get(lim, "pids.max"), "max\n"));
   CHECK(put(lim, "pids.max", "2") == 0);
   CHECK(put(lim, "pids.max", "lots") == -1 && errno == EINVAL);
+  {
+    /* Like busybox cat: cgroup controls expose data despite st_size 0. */
+    int dir = open(lim, O_RDONLY | O_DIRECTORY);
+    int src = openat(dir, "pids.max", O_RDONLY), out[2];
+    char b[4] = {0};
+    CHECK(src >= 0 && pipe(out) == 0);
+    CHECK(sendfile(out[1], src, NULL, 4096) == 2);
+    CHECK(sendfile(out[1], src, NULL, 4096) == 0);
+    CHECK(read(out[0], b, sizeof b) == 2 && !strcmp(b, "2\n"));
+    close(out[0]); close(out[1]); close(src); close(dir);
+  }
   int fds[2];
   CHECK(pipe(fds) == 0);
   pid_t c = fork();

@@ -10229,9 +10229,14 @@ impl Kernel {
         if !readable {
             return err(Errno::EBADF); // source opened O_WRONLY
         }
-        // No more than the source holds past `start` (callers commonly pass
-        // SIZE_MAX), and no more than MAX_RW_COUNT.
-        let avail = vfs.stat(&path).map_or(0, |a| a.size.saturating_sub(start));
+        // Cgroup controls report st_size 0 even while providing data.
+        // Read one bounded chunk and let the backend report EOF. BusyBox
+        // cat uses sendfile for these, including inside a cgroup namespace.
+        let avail = if vfs.fs_type_at(&path) == Some("cgroup2") {
+            8192
+        } else {
+            vfs.stat(&path).map_or(0, |a| a.size.saturating_sub(start))
+        };
         let mut buf = vec![0u8; count.min(avail).min(MAX_RW_COUNT) as usize];
         let n = match self.vfs_read(vfs, &path, start, &mut buf) {
             Ok(n) => n,
@@ -10335,6 +10340,9 @@ impl Kernel {
         let in_pos = in_pos.get();
         if !in_r {
             return err(Errno::EBADF); // source opened O_WRONLY
+        }
+        if vfs.fs_type_at(&in_path) == Some("cgroup2") {
+            return err(Errno::EOPNOTSUPP);
         }
         let in_off = if off_in_p != 0 {
             mem.read_u64(off_in_p).unwrap_or(in_pos)

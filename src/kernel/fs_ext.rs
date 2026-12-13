@@ -128,7 +128,7 @@ impl Kernel {
                 Err(_) => return err(Errno::EFAULT),
             }
         };
-        let fs: Box<dyn crate::fs::MountFs> = match fstype.as_str() {
+        let mut fs: Box<dyn crate::fs::MountFs> = match fstype.as_str() {
             "tmpfs" | "ramfs" => Box::new(crate::fs::TmpFs::new()),
             "proc" => Box::new(crate::fs::ProcFs::with_resources(self.resources.clone())),
             "sysfs" => Box::new(crate::fs::SysFs::with_resources(self.resources.clone())),
@@ -148,10 +148,10 @@ impl Kernel {
             // system booted with cgroup_no_v1=all.
             _ => return err(Errno::ENODEV),
         };
-        vfs.mount_guest(&abs, fs);
         if matches!(fstype.as_str(), "tmpfs" | "ramfs") {
-            self.tmpfs_root(vfs, cx, &abs, a[4], mem);
+            self.tmpfs_root(fs.as_mut(), cx, a[4], mem);
         }
+        vfs.mount_guest_with_mode(&abs, fs, flags & MS_RDONLY != 0);
         0
     }
 
@@ -159,9 +159,8 @@ impl Kernel {
     /// and `gid=` its options give (Linux's `shmem_fill_super`).
     fn tmpfs_root(
         &self,
-        vfs: &mut MountTable,
+        fs: &mut dyn crate::fs::MountFs,
         cx: &ServiceCtx,
-        abs: &str,
         data: u64,
         mem: &GuestMemory,
     ) {
@@ -192,10 +191,10 @@ impl Kernel {
             )
         };
         if uid != 0 || gid != 0 {
-            let _ = vfs.set_owner(abs, Some(uid), Some(gid));
+            let _ = fs.set_owner("", Some(uid), Some(gid));
         }
         // Linux's default for a tmpfs root is 1777.
-        let _ = vfs.set_mode(abs, mode.unwrap_or(0o1777) & 0o7777);
+        let _ = fs.set_mode("", mode.unwrap_or(0o1777) & 0o7777);
     }
 
     /// `chroot(path)`: make `path` this task's root. Later paths resolve below it,

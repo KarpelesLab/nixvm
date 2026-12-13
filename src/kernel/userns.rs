@@ -661,8 +661,17 @@ impl Kernel {
         };
         // (What the task sees is the end of the path: no "/proc/" in it, none
         // there.)
-        if !path.contains("/proc/") || self.vfs_for(cx).fs_type_at(path) != Some("proc") {
+        if !path.contains("/proc/") {
             return None;
+        }
+        {
+            let mut vfs = self.vfs_for(cx);
+            if vfs.fs_type_at(path) != Some("proc") {
+                return None;
+            }
+            if let Err(e) = vfs.check_write(path) {
+                return Some(super::io_errno(&e));
+            }
         }
         let inside = Self::as_seen_from_root(cx, path);
         // The proc mount can be anywhere; a container mid-setup has it at /oldroot/proc.

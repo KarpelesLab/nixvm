@@ -841,7 +841,17 @@ impl MountTable {
 
     /// Mount `fs` at `point` on the guest's behalf (`mount(2)`); it stacks
     /// over whatever was there and can be removed with [`Self::unmount`].
-    pub fn mount_guest(&mut self, point: &str, mut fs: Box<dyn MountFs>) {
+    pub fn mount_guest(&mut self, point: &str, fs: Box<dyn MountFs>) {
+        self.mount_guest_with_mode(point, fs, false);
+    }
+
+    /// Set the mount mode before propagation so peers get the same restrictions.
+    pub(crate) fn mount_guest_with_mode(
+        &mut self,
+        point: &str,
+        mut fs: Box<dyn MountFs>,
+        read_only: bool,
+    ) {
         self.forget_resolved();
         if let Some(quota) = &self.quota {
             fs.attach_quota(quota);
@@ -852,7 +862,8 @@ impl MountTable {
         if let Some(store) = &self.pages {
             fs.attach_pages(store);
         }
-        let m = Mount::new(normalize(point), fs, true);
+        let mut m = Mount::new(normalize(point), fs, true);
+        m.read_only = read_only;
         self.register(&m);
         self.attach(vec![m]);
     }
@@ -1653,10 +1664,14 @@ impl MountTable {
     /// [`MountFs::check_write`]).
     pub fn check_write(&mut self, abs_path: &str) -> io::Result<()> {
         // No mount there: the open fails on its own.
-        let Some((mut fs, rel)) = self.resolve(abs_path) else {
+        let s = self.lookup(abs_path);
+        let Some(i) = self.resolved[s].mount else {
             return Ok(());
         };
-        fs.check_write(rel)
+        if self.mount_ref(i).read_only {
+            return Err(io::Error::from_raw_os_error(30)); // EROFS
+        }
+        self.mount_ref(i).lock().check_write(&self.resolved[s].rel)
     }
 
     pub fn write_at(&mut self, abs_path: &str, off: u64, buf: &[u8]) -> io::Result<usize> {

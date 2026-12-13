@@ -306,15 +306,21 @@ impl Kernel {
         }
     }
 
-    /// If `fd` is a file in a `cgroup2` mount: its cgroup and name.
+    /// Control writes require a writable fd and mount, including for files
+    /// whose writes are handled here before ordinary filesystem dispatch.
     pub(super) fn cgroup_file_of(&self, cx: &ServiceCtx, fd: u64) -> Option<(u32, String)> {
-        let Some(Fd::File { path, .. }) = cx.cur.fds.get(fd as i32) else {
+        let Some(Fd::File {
+            path,
+            writable: true,
+            ..
+        }) = cx.cur.fds.get(fd as i32)
+        else {
             return None;
         };
-        match self.vfs_for(cx).cgroup_at(path) {
-            Some((_, node, Some(f))) => Some((node, f)),
-            _ => None,
-        }
+        let mut vfs = self.vfs_for(cx);
+        let at = vfs.cgroup_at(path)?;
+        vfs.check_write(path).ok()?;
+        Some((at.1, at.2?))
     }
 
     /// Whether cgroup file `name` is one whose writes change how tasks are
