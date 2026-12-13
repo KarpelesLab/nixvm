@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
 use std::os::fd::AsFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -52,6 +52,9 @@ impl ControlSocket {
             .ok_or_else(|| io::Error::other("expected a pathname control socket"))?
             .to_owned();
         let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.file_type().is_socket() {
+            return Err(io::Error::other("control path is no longer a socket"));
+        }
         let owner = meta.uid();
         let hub = Arc::new(Hub {
             updates: ctl.updates.clone(),
@@ -63,7 +66,11 @@ impl ControlSocket {
             listener: None,
             connections: ControlConnection(Arc::clone(&hub)),
         };
-        std::fs::set_permissions(&server.path, std::fs::Permissions::from_mode(0o600))?;
+        // A replacement inherits a live listener. Leave the original
+        // owner's filesystem entry untouched until the handoff commits.
+        if hub.active() {
+            std::fs::set_permissions(&server.path, std::fs::Permissions::from_mode(0o600))?;
+        }
         listener.set_nonblocking(true)?;
         server.listener = Some(thread::Builder::new().name("nixvm-control".into()).spawn(
             move || {

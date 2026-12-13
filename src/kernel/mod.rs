@@ -2074,6 +2074,8 @@ pub struct Kernel {
     time_limits: Mutex<(Option<std::time::Duration>, Option<std::time::Duration>)>,
     /// When the scheduler first ran, what the wall-clock ceiling counts from.
     started_at: Mutex<Option<std::time::Duration>>,
+    /// Time already charged to the wall limit by previous host processes.
+    prior_wall: std::time::Duration,
     /// CPU time used by every task so far, what the CPU ceiling measures.
     total_cpu_ns: AtomicU64,
     /// Whether a time ceiling has been reached and the guest killed.
@@ -2906,6 +2908,7 @@ impl Kernel {
             disk_quota,
             time_limits: Mutex::new((limits.cpu_time, limits.wall_time)),
             started_at: Mutex::new(None),
+            prior_wall: std::time::Duration::ZERO,
             total_cpu_ns: AtomicU64::new(0),
             limit_hit: std::sync::atomic::AtomicBool::new(false),
             policy: match &policy {
@@ -11042,7 +11045,8 @@ impl Kernel {
         }
         let now = crate::clock::now_monotonic();
         let start = *self.started_at.lock().unwrap().get_or_insert(now);
-        let out_of_wall = wall.is_some_and(|w| now.saturating_sub(start) >= w);
+        let out_of_wall =
+            wall.is_some_and(|w| self.prior_wall.saturating_add(now.saturating_sub(start)) >= w);
         let used = self.total_cpu_ns.load(Relaxed);
         let out_of_cpu = cpu.is_some_and(|c| u128::from(used) >= c.as_nanos());
         if !out_of_wall && !out_of_cpu {

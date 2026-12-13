@@ -218,7 +218,6 @@ fn main() -> ExitCode {
 struct RunOptions {
     on_exit: Option<String>,
     on_failure: Option<String>,
-    from_stdin: bool,
     interp: bool,
 }
 
@@ -1750,18 +1749,32 @@ fn cmd_restore(args: &[String]) -> ExitCode {
             opts = opts.egress(make());
         }
     }
-    let input: Box<dyn Read + Send> = if path == "-" {
+    let mut input: Box<dyn Read + Send> = if path == "-" {
+        // On Unix, read exactly through END on a duplicate of fd 0.
+        // A buffered reader could take the guest's first bytes into the
+        // old process and leave them behind on a later live update.
+        #[cfg(any(unix, nixvm_linux))]
+        {
+            use std::os::fd::AsFd;
+            match std::io::stdin().as_fd().try_clone_to_owned() {
+                Ok(fd) => Box::new(std::fs::File::from(fd)),
+                Err(e) => {
+                    eprintln!("nixvm restore: stdin: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        #[cfg(not(any(unix, nixvm_linux)))]
         Box::new(std::io::stdin())
     } else {
         match std::fs::File::open(&path) {
-            Ok(f) => Box::new(f),
+            Ok(f) => Box::new(std::io::BufReader::with_capacity(1 << 16, f)),
             Err(e) => {
                 eprintln!("nixvm restore: {path}: {e}");
                 return ExitCode::FAILURE;
             }
         }
     };
-    let mut input = std::io::BufReader::with_capacity(1 << 16, input);
     // The manifest first (the architecture, for --interp), read again by
     // the restore.
     let mut rec = Recorder {
@@ -1810,14 +1823,17 @@ fn cmd_restore(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // From stdin: the guest reads what follows the snapshot.
+    // On Unix, the regular host stdin helper sees what follows the
+    // snapshot at the shared file offset, even across a process change.
+    #[cfg(any(unix, nixvm_linux))]
+    drop(stream);
+    #[cfg(not(any(unix, nixvm_linux)))]
     if path == "-" {
         restored = restored.stdin(stream);
     }
     let options = RunOptions {
         on_exit,
         on_failure,
-        from_stdin: path == "-",
         interp,
     };
     restored = options.configure(restored);
@@ -1857,7 +1873,7 @@ fn managed_run(
         return live::run(what, control, ctl, options, run);
     }
     #[cfg(not(any(unix, nixvm_linux)))]
-    let _ = (control, ctl, options.from_stdin, options.interp);
+    let _ = (control, ctl, options.interp);
     run_result(what, run())
 }
 

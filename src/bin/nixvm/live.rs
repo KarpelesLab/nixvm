@@ -122,11 +122,6 @@ impl Server {
     }
 
     fn replace(&self, ctl: &Controller, id: u64, target: Target) -> Result<String, String> {
-        if self.options.from_stdin {
-            return Err(
-                "cannot transfer a restore reading both snapshot and guest input from stdin".into(),
-            );
-        }
         if let Some(reason) = ctl.snapshot_blocker()? {
             return Err(reason);
         }
@@ -352,11 +347,14 @@ fn receive_inner(args: &[String]) -> io::Result<ExitCode> {
     let vm = options.configure(vm);
     let server = Server::new(endpoint, options, false);
     let guard = server.serve(vm.controller(), last)?;
-    conn.write_all(b"ready\n")?;
-    expect(&conn, b"G")?;
-    drop(conn);
-    server.active.store(true, Ordering::Release);
-    Ok(server.finish(guard, "nixvm update", vm.run()))
+    let result = vm.run_after(|| {
+        conn.write_all(b"ready\n")?;
+        expect(&conn, b"G")?;
+        drop(conn);
+        server.active.store(true, Ordering::Release);
+        Ok(())
+    });
+    Ok(server.finish(guard, "nixvm update", result))
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]

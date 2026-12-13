@@ -338,6 +338,28 @@ fn control_socket_snapshots_resizes_and_migrates_a_running_machine() {
     let st = restored.wait().unwrap();
     assert!(st.success());
     assert_eq!(lines2.rest(), ["got: three"]);
+
+    // A snapshot and the first guest input share one pipe. A later
+    // handoff while waiting on that pipe must keep reading at its offset.
+    let mut piped = Command::new(NIXVM)
+        .args(["restore", "--interp", "--control"])
+        .arg(&sock2)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = piped.stdin.take().unwrap();
+    let mut output = Lines::of(&mut piped);
+    let mut bytes = std::fs::read(&snap).unwrap();
+    bytes.extend_from_slice(b"four\n");
+    input.write_all(&bytes).unwrap();
+    output.wait_for("got: four");
+    ctl(&sock2, &["update", "restart"]);
+    input.write_all(b"five\n").unwrap();
+    drop(input);
+    assert!(piped.wait().unwrap().success());
+    assert_eq!(output.rest(), ["got: four", "got: five", "eof"]);
     let _ = std::fs::remove_file(&snap);
 }
 

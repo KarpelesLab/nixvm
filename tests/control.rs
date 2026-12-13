@@ -171,8 +171,9 @@ fn inherited_control_multiplexes_exec_and_snapshots() {
     assert_eq!(c.response(16, "ready"), ready.as_bytes());
     wire::send(&mut c.out, 16, "cancel", &[]).unwrap();
     c.response(16, "error");
-    c.command(17, "thaw");
-    c.command(18, "stop");
+    assert!(c.command(17, "status").contains("paused yes"));
+    c.command(18, "thaw");
+    c.command(19, "stop");
     assert!(vm.0.wait().unwrap().success());
 }
 

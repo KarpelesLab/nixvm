@@ -1787,8 +1787,8 @@ impl Kernel {
                 paused: self.snap.state.lock().unwrap().paused,
                 cpu_ns: self.total_cpu_ns.load(std::sync::atomic::Ordering::Relaxed),
                 elapsed_ns: self.started_at.lock().unwrap().map(|start| {
-                    crate::clock::now_monotonic()
-                        .saturating_sub(start)
+                    self.prior_wall
+                        .saturating_add(crate::clock::now_monotonic().saturating_sub(start))
                         .as_nanos() as u64
                 }),
                 disk_bytes: self.disk_quota.used(),
@@ -2481,10 +2481,8 @@ impl Kernel {
             kernel
                 .total_cpu_ns
                 .store(state.cpu_ns, std::sync::atomic::Ordering::Relaxed);
-            *kernel.started_at.get_mut().unwrap() = state.elapsed_ns.map(|elapsed| {
-                crate::clock::now_monotonic()
-                    .saturating_sub(std::time::Duration::from_nanos(elapsed))
-            });
+            // A monotonic clock can have a process-local origin.
+            kernel.prior_wall = std::time::Duration::from_nanos(state.elapsed_ns.unwrap_or(0));
             kernel
                 .disk_quota
                 .force_charge(state.disk_bytes.saturating_sub(kernel.disk_quota.used()));
@@ -2989,7 +2987,7 @@ fn repatch_vdso32(mem: &mut GuestMemory, vcpu: &dyn Vcpu) -> bool {
 
 /// A host directory's identity (device, inode); empty if it isn't there.
 fn host_id(path: &std::path::Path) -> Vec<u64> {
-    #[cfg(unix)]
+    #[cfg(any(unix, nixvm_linux))]
     {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(path)
@@ -2998,7 +2996,7 @@ fn host_id(path: &std::path::Path) -> Vec<u64> {
             .map(|m| vec![m.dev(), m.ino()])
             .unwrap_or_default()
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, nixvm_linux)))]
     {
         let _ = path;
         Vec::new()
@@ -3097,6 +3095,16 @@ fn write_file_pages<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, nixvm_linux))]
+    #[test]
+    fn host_directory_identity_is_available_on_every_passthrough_host() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::current_dir().unwrap();
+        let metadata = dir.metadata().unwrap();
+        assert_eq!(host_id(&dir), vec![metadata.dev(), metadata.ino()]);
+        assert!(host_id(&std::env::current_exe().unwrap()).is_empty());
+    }
 
     #[test]
     fn a_futex_wake_between_snapshots_survives_a_second_rewind() {

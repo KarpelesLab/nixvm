@@ -153,16 +153,27 @@ impl RestoredSandbox {
     /// Carry on with the host process's stdio (unless set), kernel notices
     /// on stderr: what `nixvm restore` does. PID 1's exit code.
     pub fn run(self) -> Result<i32, Error> {
-        Ok(self.carry_on(true)?.exit_code)
+        self.run_after(|| Ok(()))
+    }
+
+    /// Complete fallible setup before acknowledging a process handoff.
+    /// Returning an error from the barrier leaves all guest CPUs stopped.
+    #[doc(hidden)]
+    pub fn run_after(self, ready: impl FnOnce() -> std::io::Result<()>) -> Result<i32, Error> {
+        Ok(self.carry_on(true, ready)?.exit_code)
     }
 
     /// Carry on for an embedder: nothing of the host process used that
     /// wasn't given (as [`Sandbox::execute`](super::Sandbox::execute)).
     pub fn execute(self) -> Result<RunOutcome, Error> {
-        self.carry_on(false)
+        self.carry_on(false, || Ok(()))
     }
 
-    fn carry_on(self, terminal: bool) -> Result<RunOutcome, Error> {
+    fn carry_on(
+        self,
+        terminal: bool,
+        ready: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<RunOutcome, Error> {
         let Self {
             restored,
             io,
@@ -191,6 +202,7 @@ impl RestoredSandbox {
             (None, None) => {}
         }
         let notices = install_io(&io, &mut kernel, terminal);
+        ready().map_err(|e| Error::Config(format!("handoff: {e}")))?;
         *slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(kernel.snapshot_handle());
