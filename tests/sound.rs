@@ -311,34 +311,15 @@ fn wav_frame(i: u32) -> [i16; 2] {
     [v, v / 3 | 1]
 }
 
-/// Alpine's alsa-utils on the card: `aplay -l`, `amixer`, a WAV played
-/// to `hw:0,0` (heard bit-exact through `AudioOut`), `arecord` of
-/// silence through the default device.
+/// Run `script` on Alpine with a sound card and `dir` at `/work`: its exit
+/// code, what it printed, and the 44.1 kHz stereo frames that played
+/// (silence aside).
 #[cfg(all(feature = "oci", feature = "fetch"))]
-#[test]
-fn alsa_utils_play_and_record() {
-    nixvm::env::Env::from_process().install();
-    let Some(image) = alpine() else { return };
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alsa_utils");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("tone.wav"), wav(2)).unwrap();
-    let script = "apk add --no-progress -q alsa-utils >/tmp/apk.log 2>&1 \
-                  || { cat /tmp/apk.log; exit 1; }
-        set -e
-        aplay -l
-        amixer -c 0 scontrols
-        amixer -c 0 sset Master 80%
-        amixer -c 0 sget Master
-        amixer -c 0 sset Master 100%
-        aplay -D hw:0,0 /work/tone.wav
-        arecord -d 1 -f S16_LE -c 2 -r 48000 -t raw /tmp/rec.raw
-        echo REC $(wc -c </tmp/rec.raw) $(od -An -v -tx1 /tmp/rec.raw | tr -d ' \\n' | tr -d 0 | wc -c)
-        cat /proc/asound/cards
-        echo DONE";
+fn alpine_run(image: String, dir: &Path, script: &str) -> (i32, String, Vec<[i16; 2]>) {
     let out = nixvm::sandbox::Capture::new();
     let sandbox = Sandbox::builder()
         .image(image)
-        .bind(&dir, "/work")
+        .bind(dir, "/work")
         .network(nixvm::Network::Host)
         .sound()
         .stdout(out.writer())
@@ -371,6 +352,41 @@ fn alsa_utils_play_and_record() {
     stop.store(true, Ordering::Relaxed);
     listener.join().unwrap();
     let text = String::from_utf8_lossy(&out.contents()).into_owned();
+    let frames = got
+        .lock()
+        .unwrap()
+        .chunks_exact(2)
+        .map(|f| [f[0], f[1]])
+        .filter(|f| *f != [0, 0])
+        .collect();
+    (code, text, frames)
+}
+
+/// Alpine's alsa-utils on the card: `aplay -l`, `amixer`, a WAV played
+/// to `hw:0,0` (heard bit-exact through `AudioOut`), `arecord` of
+/// silence through the default device.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn alsa_utils_play_and_record() {
+    nixvm::env::Env::from_process().install();
+    let Some(image) = alpine() else { return };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alsa_utils");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tone.wav"), wav(2)).unwrap();
+    let script = "apk add --no-progress -q alsa-utils >/tmp/apk.log 2>&1 \
+                  || { cat /tmp/apk.log; exit 1; }
+        set -e
+        aplay -l
+        amixer -c 0 scontrols
+        amixer -c 0 sset Master 80%
+        amixer -c 0 sget Master
+        amixer -c 0 sset Master 100%
+        aplay -D hw:0,0 /work/tone.wav
+        arecord -d 1 -f S16_LE -c 2 -r 48000 -t raw /tmp/rec.raw
+        echo REC $(wc -c </tmp/rec.raw) $(od -An -v -tx1 /tmp/rec.raw | tr -d ' \\n' | tr -d 0 | wc -c)
+        cat /proc/asound/cards
+        echo DONE";
+    let (code, text, frames) = alpine_run(image, &dir, script);
     assert_eq!(code, 0, "{text}");
     assert!(
         text.contains("card 0: nixvm [nixvm], device 0: nixvm PCM"),
@@ -385,13 +401,63 @@ fn alsa_utils_play_and_record() {
     );
     assert!(text.contains("nixvm virtual sound card"), "{text}");
     assert!(text.ends_with("DONE\n"), "{text}");
-    let samples = got.lock().unwrap();
-    let frames: Vec<[i16; 2]> = samples
-        .chunks_exact(2)
-        .map(|f| [f[0], f[1]])
-        .filter(|f| *f != [0, 0])
-        .collect();
     let want: Vec<[i16; 2]> = (0..44100 * 2).map(wav_frame).collect();
     assert_eq!(frames.len(), want.len());
     assert!(frames == want, "the WAV came out changed");
+}
+
+/// PulseAudio on the card (found through udev, period-scheduled as in any
+/// VM: the PCM's timer): `paplay` of the WAV, heard through `AudioOut`,
+/// and a source to record from.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn pulseaudio_plays_through_the_card() {
+    nixvm::env::Env::from_process().install();
+    let Some(image) = alpine() else { return };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pulseaudio");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tone.wav"), wav(2)).unwrap();
+    let script = "apk add --no-progress -q pulseaudio pulseaudio-utils pulseaudio-alsa \
+                  >/tmp/apk.log 2>&1 || { cat /tmp/apk.log; exit 1; }
+        export XDG_RUNTIME_DIR=/tmp/xdg
+        mkdir -p $XDG_RUNTIME_DIR
+        pulseaudio -n -L module-udev-detect -L module-native-protocol-unix \
+            --exit-idle-time=-1 --daemonize=no >/tmp/pa.log 2>&1 &
+        i=0
+        until pactl info >/dev/null 2>&1; do
+            sleep 1; i=$((i+1)); [ $i -lt 60 ] || { cat /tmp/pa.log; exit 1; }
+        done
+        sleep 1
+        pactl list short sinks
+        pactl list short sources
+        paplay /work/tone.wav || { cat /tmp/pa.log; exit 1; }
+        parecord --raw --format=s16le --channels=2 --rate=44100 /tmp/rec.raw &
+        sleep 1; kill %2; wait %2
+        echo REC $(wc -c </tmp/rec.raw)
+        kill %1
+        echo DONE";
+    let (code, text, frames) = alpine_run(image, &dir, script);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("alsa_output.platform-nixvm-sound.stereo-fallback"),
+        "{text}"
+    );
+    assert!(
+        text.contains("alsa_input.platform-nixvm-sound.stereo-fallback"),
+        "{text}"
+    );
+    assert!(text.ends_with("DONE\n"), "{text}");
+    assert!(!text.contains("REC 0\n"), "something recorded: {text}");
+    // PulseAudio at 100% and 44.1 kHz passes the samples through as they
+    // are.
+    let want: Vec<[i16; 2]> = (0..44100 * 2).map(wav_frame).collect();
+    eprintln!("{} frames heard of {}", frames.len(), want.len());
+    let start = frames
+        .iter()
+        .position(|f| *f == want[0])
+        .expect("the WAV's first frame");
+    assert!(
+        frames[start..].starts_with(&want),
+        "the WAV came out changed"
+    );
 }

@@ -404,6 +404,7 @@ impl SysFs {
         // finds them.
         b.dir("class/drm");
         b.dir("class/input");
+        b.dir("class/sound");
         b.dir("bus/platform");
         b.dir("bus/pci");
         b.dir("devices/platform");

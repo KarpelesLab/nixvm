@@ -37,6 +37,7 @@ mod convert;
 mod ctl;
 mod nodes;
 mod pcm;
+mod timer;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -44,6 +45,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 pub use ctl::CtlFile;
 pub use pcm::PcmFile;
+pub use timer::TimerFile;
 
 use super::{Errno, Kernel, Service, ServiceCtx, err};
 use crate::console::{AudioFormat, AudioIn, AudioOut};
@@ -63,11 +65,13 @@ pub const SOUND_MAJOR: u64 = 116;
 const CONTROL_MINOR: u64 = 0;
 const PLAYBACK_MINOR: u64 = 16;
 const CAPTURE_MINOR: u64 = 24;
+const TIMER_MINOR: u64 = 33;
 
 /// The device nodes.
 pub const CONTROL_NODE: &str = "/dev/snd/controlC0";
 pub const PLAYBACK_NODE: &str = "/dev/snd/pcmC0D0p";
 pub const CAPTURE_NODE: &str = "/dev/snd/pcmC0D0c";
+pub const TIMER_NODE: &str = "/dev/snd/timer";
 
 /// How much sound the console keeps either way, in milliseconds.
 const KEEP_MS: usize = 500;
@@ -85,6 +89,8 @@ struct State {
     mixer: ctl::Mixer,
     /// Control files, for their events.
     ctls: Vec<Weak<ctl::CtlInner>>,
+    /// Timer files, for their ticks.
+    timers: Vec<Weak<timer::TimerInner>>,
 }
 
 /// Sound on its way between the device and the console.
@@ -228,7 +234,7 @@ impl Sound {
         let mut st = self.0.st.lock().unwrap();
         let mut wake = false;
         for dir in [pcm::PLAYBACK, pcm::CAPTURE] {
-            st.advance(self, dir, now);
+            wake |= st.advance(self, dir, now);
             let s = &mut st.streams[dir];
             let ready = s.ready(dir);
             if s.state != s.seen_state || (ready && !s.seen_ready) {
@@ -294,6 +300,8 @@ pub enum SndFile {
     Ctl(CtlFile),
     /// `/dev/snd/pcmC0D0p` or `pcmC0D0c`.
     Pcm(PcmFile),
+    /// `/dev/snd/timer`.
+    Timer(TimerFile),
 }
 
 /// A result as the syscall returns it (waiting if it says so).
@@ -327,6 +335,11 @@ impl SndFile {
                     .map(|()| ev.len() as i64)
                     .map_err(|_| 14)
             }),
+            Self::Timer(f) => f.read(count).and_then(|ev| {
+                mem.write(buf, &ev)
+                    .map(|()| ev.len() as i64)
+                    .map_err(|_| 14)
+            }),
             Self::Pcm(f) => {
                 let mut m = pcm::Mem {
                     mem: pcm::MemRef::Rw(mem),
@@ -347,7 +360,7 @@ impl SndFile {
         mem: &GuestMemory,
     ) -> i64 {
         let r = match self {
-            Self::Ctl(_) => Err(22),
+            Self::Ctl(_) | Self::Timer(_) => Err(22),
             Self::Pcm(f) => {
                 let mut m = pcm::Mem {
                     mem: pcm::MemRef::Ro(mem),
@@ -375,6 +388,7 @@ impl SndFile {
         let r = match self {
             Self::Ctl(f) => f.ioctl(compat, req, arg, &mut m),
             Self::Pcm(f) => f.ioctl(compat, req, arg, &mut m),
+            Self::Timer(f) => f.ioctl(compat, req, arg, &mut m),
         };
         ret(cx, r)
     }
@@ -385,6 +399,7 @@ impl SndFile {
         match self {
             Self::Ctl(_) => ty == u32::from(b'U'),
             Self::Pcm(_) => ty == u32::from(b'A'),
+            Self::Timer(_) => ty == u32::from(b'T'),
         }
     }
 
@@ -393,6 +408,7 @@ impl SndFile {
         match self {
             Self::Ctl(f) => f.poll(),
             Self::Pcm(f) => f.poll(),
+            Self::Timer(f) => f.poll(),
         }
     }
 
@@ -400,6 +416,7 @@ impl SndFile {
         match self {
             Self::Ctl(f) => f.set_nonblock(nb),
             Self::Pcm(f) => f.set_nonblock(nb),
+            Self::Timer(f) => f.set_nonblock(nb),
         }
     }
 
@@ -407,13 +424,14 @@ impl SndFile {
         match self {
             Self::Ctl(f) => f.nonblock(),
             Self::Pcm(f) => f.nonblock(),
+            Self::Timer(f) => f.nonblock(),
         }
     }
 
     /// A PCM's data buffer, for `mmap`.
     pub(super) fn mapping(&self, offset: u64, len: u64) -> Option<(Arc<FileObj>, u64)> {
         match self {
-            Self::Ctl(_) => None,
+            Self::Ctl(_) | Self::Timer(_) => None,
             Self::Pcm(f) => f.mapping(offset, len),
         }
     }
@@ -423,6 +441,7 @@ impl SndFile {
             Self::Ctl(_) => CONTROL_MINOR,
             Self::Pcm(f) if f.dir() == pcm::PLAYBACK => PLAYBACK_MINOR,
             Self::Pcm(_) => CAPTURE_MINOR,
+            Self::Timer(_) => TIMER_MINOR,
         }
     }
 
@@ -432,6 +451,7 @@ impl SndFile {
             Self::Ctl(_) => CONTROL_NODE.into(),
             Self::Pcm(f) if f.dir() == pcm::PLAYBACK => PLAYBACK_NODE.into(),
             Self::Pcm(_) => CAPTURE_NODE.into(),
+            Self::Timer(_) => TIMER_NODE.into(),
         }
     }
 
@@ -509,6 +529,7 @@ impl Kernel {
         let sound = self.sound.get()?;
         let file = match abs {
             CONTROL_NODE => SndFile::Ctl(sound.open_ctl()),
+            TIMER_NODE => SndFile::Timer(sound.open_timer()),
             PLAYBACK_NODE | CAPTURE_NODE => {
                 let dir = if abs == PLAYBACK_NODE {
                     pcm::PLAYBACK

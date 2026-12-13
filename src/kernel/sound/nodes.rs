@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::pcm::{CAPTURE, PLAYBACK};
 use super::{
     CAPTURE_MINOR, CARD_ID, CARD_LONGNAME, CARD_NAME, CONTROL_MINOR, DRIVER, PLAYBACK_MINOR,
-    SOUND_MAJOR, Sound, makedev,
+    SOUND_MAJOR, Sound, TIMER_MINOR, makedev,
 };
 use crate::fs::devnodes::DevNode;
 use crate::kernel::Kernel;
@@ -101,6 +101,26 @@ impl Kernel {
             "by-path/platform-nixvm-sound".into(),
             DevNode::link("../controlC0"),
         ));
+        dev_snd.push((
+            "timer".into(),
+            DevNode::Char(makedev(SOUND_MAJOR, TIMER_MINOR)),
+        ));
+        let virtual_sound = vec![
+            (
+                "timer/dev".to_string(),
+                text(&format!("{SOUND_MAJOR}:{TIMER_MINOR}\n")),
+            ),
+            (
+                "timer/uevent".into(),
+                text(&format!(
+                    "MAJOR={SOUND_MAJOR}\nMINOR={TIMER_MINOR}\nDEVNAME=snd/timer\n"
+                )),
+            ),
+            (
+                "timer/subsystem".into(),
+                DevNode::link("../../../../class/sound"),
+            ),
+        ];
         let mut platform: Vec<(String, DevNode)> = vec![
             (
                 "driver".into(),
@@ -128,7 +148,14 @@ impl Kernel {
             "card0".to_string(),
             DevNode::link("../../devices/platform/nixvm-sound/sound/card0"),
         )];
-        let mut dev_char = Vec::new();
+        let mut dev_char = vec![(
+            format!("{SOUND_MAJOR}:{TIMER_MINOR}"),
+            DevNode::link("../../devices/virtual/sound/timer"),
+        )];
+        class_sound.push((
+            "timer".into(),
+            DevNode::link("../../devices/virtual/sound/timer"),
+        ));
         for (name, minor) in devs {
             let at = format!("sound/card0/{name}");
             platform.extend([
@@ -199,7 +226,8 @@ impl Kernel {
                 text(&format!(
                     "{CONTROL_MINOR:3}: [ 0]   : control\n\
                      {PLAYBACK_MINOR:3}: [ 0- 0]: digital audio playback\n\
-                     {CAPTURE_MINOR:3}: [ 0- 0]: digital audio capture\n"
+                     {CAPTURE_MINOR:3}: [ 0- 0]: digital audio capture\n\
+                     {TIMER_MINOR:3}:        : timer\n"
                 )),
             ),
             (
@@ -227,6 +255,7 @@ impl Kernel {
             ("/dev/snd", dev_snd),
             ("/sys/dev/char", dev_char),
             ("/sys/devices/platform", platform),
+            ("/sys/devices/virtual/sound", virtual_sound),
             ("/sys/class/sound", class_sound),
             ("/sys/bus/platform", bus),
             ("/proc/asound", asound),
@@ -262,7 +291,7 @@ impl Kernel {
             "CURRENT_TAGS=:seat:uaccess:",
         ]);
         let mut files = vec![("/run/udev/data/+sound:card0".to_string(), card_db)];
-        for minor in [CONTROL_MINOR, PLAYBACK_MINOR, CAPTURE_MINOR] {
+        for minor in [CONTROL_MINOR, PLAYBACK_MINOR, CAPTURE_MINOR, TIMER_MINOR] {
             files.push((
                 format!("/run/udev/data/c{SOUND_MAJOR}:{minor}"),
                 dev_db.clone(),

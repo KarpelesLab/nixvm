@@ -309,13 +309,14 @@ impl State {
     /// Move stream `dir`'s hardware pointer up to host time `now`, handing
     /// what it passes to the console (playback) or taking it from there
     /// (capture).
-    pub(super) fn advance(&mut self, sound: &Sound, dir: usize, now: u64) {
+    /// Whether a timer ([`super::timer`]) ticked.
+    pub(super) fn advance(&mut self, sound: &Sound, dir: usize, now: u64) -> bool {
         let gain = self.mixer.gain(dir);
         let s = &mut self.streams[dir];
         if !s.running(dir) {
-            return;
+            return false;
         }
-        let Some(rt) = &mut s.rt else { return };
+        let Some(rt) = &mut s.rt else { return false };
         let mut to = clock_frames(rt, now).max(rt.hw_ptr);
         let mut next = s.state;
         if dir == PLAYBACK {
@@ -367,9 +368,20 @@ impl State {
         }
         rt.tstamp_ns = now;
         rt.avail_max = rt.avail_max.max(rt.avail(dir));
+        let periods = to / rt.period_size - from / rt.period_size;
+        let mut ticked = false;
+        if periods > 0 && !self.timers.is_empty() {
+            let resolution =
+                (u128::from(rt.period_size) * 1_000_000_000 / u128::from(rt.rate.max(1))) as u32;
+            let at = sound.guest_ns(now, 1);
+            for t in self.timers.iter().filter_map(std::sync::Weak::upgrade) {
+                ticked |= t.periods(dir, periods, at, resolution);
+            }
+        }
         if next != s.state {
             s.stop(next, now);
         }
+        ticked
     }
 }
 
@@ -480,7 +492,9 @@ impl PcmFile {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         let sound = self.sound();
         let mut st = sound.0.st.lock().unwrap();
-        st.advance(sound, self.0.dir, super::host_now());
+        if st.advance(sound, self.0.dir, super::host_now()) {
+            sound.wake();
+        }
         st
     }
 
