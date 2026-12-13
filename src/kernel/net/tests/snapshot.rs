@@ -8,12 +8,17 @@ impl Net {
     /// The image of a table with no descriptors in flight, its routing keys
     /// as they are.
     pub(super) fn plain_image(&mut self) -> img::NetImage {
+        self.test_image(false)
+    }
+
+    pub(super) fn test_image(&mut self, handoff: bool) -> img::NetImage {
         self.snapshot_image(
             &|k| img::UnixKeyImage {
                 raw: k.to_string(),
                 path: String::new(),
             },
             &mut |fd| panic!("a descriptor in flight: {fd:?}"),
+            handoff,
         )
         .unwrap()
     }

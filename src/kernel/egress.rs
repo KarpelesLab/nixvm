@@ -54,7 +54,7 @@
 //!   [`Egress::open_udp`] fails lets no UDP out at all (DNS its `resolve`
 //!   answers still works).
 
-#[cfg(feature = "tunnel")]
+#[cfg(any(feature = "tunnel", unix, nixvm_linux))]
 use crate::snapshot::image::{TunnelTcpImage, TunnelUdpImage};
 use std::fmt::Debug;
 use std::io;
@@ -95,9 +95,15 @@ pub(crate) fn default_resolver(online: bool) -> &'static str {
 ///   `PermissionDenied` from `send` is how a backend refuses a connection
 ///   once it has seen the start of what the guest sends.
 pub trait HostConn: Send + Debug {
-    /// Save a stream owned by a packet tunnel. Native sockets have no
-    /// transferable TCP state. Wrappers include any bytes they hold back.
-    #[cfg(feature = "tunnel")]
+    /// Borrow a live native socket while the machine is stopped.
+    #[cfg(any(unix, nixvm_linux))]
+    #[doc(hidden)]
+    fn handoff_tcp(&self) -> io::Result<&std::net::TcpStream> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Save any bytes the wrappers hold back, and a packet tunnel's
+    /// transport state. A native transport travels as a separate descriptor.
+    #[cfg(any(feature = "tunnel", unix, nixvm_linux))]
     #[doc(hidden)]
     fn snapshot_tcp(&self) -> io::Result<Option<TunnelTcpImage>> {
         Ok(None)
@@ -167,12 +173,18 @@ pub type Datagram = ([u8; 16], bool, u16, Vec<u8>);
 
 /// A host-side datagram socket for UDP egress (the DNS path, chiefly).
 pub trait HostDgram: Send + Debug {
-    #[cfg(feature = "tunnel")]
+    /// Borrow the native IPv4 and optional IPv6 sockets while stopped.
+    #[cfg(any(unix, nixvm_linux))]
+    #[doc(hidden)]
+    fn handoff_udp(&self) -> io::Result<(&std::net::UdpSocket, Option<&std::net::UdpSocket>)> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    #[cfg(any(feature = "tunnel", unix, nixvm_linux))]
     #[doc(hidden)]
     fn snapshot_udp(&self) -> Option<TunnelUdpImage> {
         None
     }
-    #[cfg(feature = "tunnel")]
+    #[cfg(any(feature = "tunnel", unix, nixvm_linux))]
     #[doc(hidden)]
     fn restore_udp(&mut self, _saved: &TunnelUdpImage) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
@@ -237,6 +249,30 @@ pub mod qtype {
 /// by the whole VM. The native implementation is [`HostEgress`]. With the
 /// `tunnel` feature, a pktkit user-space stack provides an IP packet link.
 pub trait Egress: Send + Debug {
+    /// Reapply this backend's policy and buffered state to a native stream.
+    #[cfg(any(unix, nixvm_linux))]
+    #[doc(hidden)]
+    fn adopt_tcp(
+        &self,
+        _ip: [u8; 16],
+        _v6: bool,
+        _port: u16,
+        _saved: &TunnelTcpImage,
+        _stream: std::net::TcpStream,
+    ) -> io::Result<Box<dyn HostConn>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    #[doc(hidden)]
+    fn adopt_udp(
+        &self,
+        _v4: std::net::UdpSocket,
+        _v6: Option<std::net::UdpSocket>,
+    ) -> io::Result<Box<dyn HostDgram>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// The packet tunnel driving this backend, also through wrappers.
     #[cfg(feature = "tunnel")]
     fn tunnel(&self) -> Option<crate::tunnel::Tunnel> {
@@ -482,6 +518,28 @@ fn refusal() -> io::Error {
 pub struct Guarded(pub Box<dyn Egress>);
 
 impl Egress for Guarded {
+    #[cfg(any(unix, nixvm_linux))]
+    fn adopt_tcp(
+        &self,
+        ip: [u8; 16],
+        v6: bool,
+        port: u16,
+        saved: &TunnelTcpImage,
+        stream: std::net::TcpStream,
+    ) -> io::Result<Box<dyn HostConn>> {
+        if refused(ip, v6) {
+            return Err(refusal());
+        }
+        self.0.adopt_tcp(ip, v6, port, saved, stream)
+    }
+    #[cfg(any(unix, nixvm_linux))]
+    fn adopt_udp(
+        &self,
+        v4: std::net::UdpSocket,
+        v6: Option<std::net::UdpSocket>,
+    ) -> io::Result<Box<dyn HostDgram>> {
+        Ok(Box::new(GuardedDgram(self.0.adopt_udp(v4, v6)?)))
+    }
     #[cfg(feature = "tunnel")]
     fn tunnel(&self) -> Option<crate::tunnel::Tunnel> {
         self.0.tunnel()
@@ -540,11 +598,15 @@ impl Egress for Guarded {
 struct GuardedDgram(Box<dyn HostDgram>);
 
 impl HostDgram for GuardedDgram {
-    #[cfg(feature = "tunnel")]
+    #[cfg(any(unix, nixvm_linux))]
+    fn handoff_udp(&self) -> io::Result<(&std::net::UdpSocket, Option<&std::net::UdpSocket>)> {
+        self.0.handoff_udp()
+    }
+    #[cfg(any(feature = "tunnel", unix, nixvm_linux))]
     fn snapshot_udp(&self) -> Option<TunnelUdpImage> {
         self.0.snapshot_udp()
     }
-    #[cfg(feature = "tunnel")]
+    #[cfg(any(feature = "tunnel", unix, nixvm_linux))]
     fn restore_udp(&mut self, saved: &TunnelUdpImage) -> io::Result<()> {
         self.0.restore_udp(saved)
     }
@@ -598,6 +660,31 @@ mod native {
     }
 
     impl Egress for HostEgress {
+        #[cfg(any(unix, nixvm_linux))]
+        fn adopt_tcp(
+            &self,
+            _: [u8; 16],
+            _: bool,
+            _: u16,
+            _: &super::TunnelTcpImage,
+            stream: TcpStream,
+        ) -> io::Result<Box<dyn HostConn>> {
+            Ok(Box::new(TcpConn {
+                state: ConnState::Up(stream),
+                options: Vec::new(),
+                shut_write: false,
+            }))
+        }
+
+        #[cfg(any(unix, nixvm_linux))]
+        fn adopt_udp(
+            &self,
+            v4: UdpSocket,
+            v6: Option<UdpSocket>,
+        ) -> io::Result<Box<dyn HostDgram>> {
+            Ok(Box::new(UdpConn { v4, v6 }))
+        }
+
         fn connect_tcp(&self, ip: [u8; 16], v6: bool, port: u16) -> io::Result<Box<dyn HostConn>> {
             // The handshake happens on a thread of its own and the connection
             // reports it through `poll_connect`: a blocking connect here froze
@@ -776,6 +863,17 @@ mod native {
     }
 
     impl HostConn for TcpConn {
+        #[cfg(any(unix, nixvm_linux))]
+        fn handoff_tcp(&self) -> io::Result<&TcpStream> {
+            match &self.state {
+                ConnState::Up(stream) => Ok(stream),
+                _ => Err(io::ErrorKind::Unsupported.into()),
+            }
+        }
+        #[cfg(any(unix, nixvm_linux))]
+        fn snapshot_tcp(&self) -> io::Result<Option<super::TunnelTcpImage>> {
+            Ok(Some(super::TunnelTcpImage::default()))
+        }
         fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             match self.stream() {
                 Some(s) => s.read(buf),
@@ -862,6 +960,21 @@ mod native {
     }
 
     impl HostDgram for UdpConn {
+        #[cfg(any(unix, nixvm_linux))]
+        fn handoff_udp(&self) -> io::Result<(&UdpSocket, Option<&UdpSocket>)> {
+            Ok((&self.v4, self.v6.as_ref()))
+        }
+        #[cfg(any(unix, nixvm_linux))]
+        fn snapshot_udp(&self) -> Option<super::TunnelUdpImage> {
+            Some(super::TunnelUdpImage::default())
+        }
+        #[cfg(any(unix, nixvm_linux))]
+        fn restore_udp(&mut self, saved: &super::TunnelUdpImage) -> io::Result<()> {
+            if !saved.peers.is_empty() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(())
+        }
         fn send_to(&mut self, buf: &[u8], ip: [u8; 16], v6: bool, port: u16) -> io::Result<usize> {
             let dest = match sockaddr(ip, v6, port) {
                 SocketAddr::V6(a) => match a.ip().to_ipv4_mapped() {

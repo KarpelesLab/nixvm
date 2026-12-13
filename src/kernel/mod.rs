@@ -2889,7 +2889,7 @@ impl Kernel {
         let net = Net::default();
         let io_events = net.io_events();
         let snap: Arc<snapshot::SnapCtl> = Arc::default();
-        let stdin = hostio::HostStdin::new(Box::new(std::io::stdin()));
+        let stdin = hostio::HostStdin::standard();
         stdin.set_waker(Arc::clone(&snap));
         let host_out =
             hostio::HostOut::new(Box::new(std::io::stdout()), Box::new(std::io::stderr()));

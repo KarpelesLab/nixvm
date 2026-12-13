@@ -163,17 +163,17 @@ pub(super) fn capture(
     names: &NodeNames,
     mm_map: &BTreeMap<usize, u32>,
     m: &mut MachineImage,
+    handoff: bool,
 ) -> Result<ShmFrames, SnapshotError> {
     // The socket table (area network's), with what's in flight on its
     // `AF_UNIX` sockets.
     {
         let key = |raw: &str| names.unix_key(raw);
-        m.net = Some(
-            k.net
-                .lock()
-                .unwrap()
-                .snapshot_image(&key, &mut |fd| cap.image(fd))?,
-        );
+        m.net = Some(k.net.lock().unwrap().snapshot_image(
+            &key,
+            &mut |fd| cap.image(fd),
+            handoff,
+        )?);
     }
     // Named-FIFO opens.
     let mut opens: Vec<_> = cap.ipc.fifo_opens.values().collect();

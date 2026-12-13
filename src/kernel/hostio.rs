@@ -1,5 +1,5 @@
 //! Reads from host sources that can block a host thread (the guest's stdin
-//! when it isn't the interactive terminal), done off the scheduler's thread
+//! including a host terminal), done off the scheduler's thread
 //! so that a guest waiting for input never holds the machine in the host
 //! kernel: a snapshot request, a time limit, the other tasks all go on
 //! while it waits (docs/snapshot.md § 2.1).
@@ -51,11 +51,60 @@ pub(super) enum HostRead {
     Pending,
 }
 
+enum Source {
+    Reader(Box<dyn Read + Send>),
+    #[cfg(any(unix, nixvm_linux))]
+    Descriptor(Box<dyn oscall::AsHandle + Send>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Source {
+    fn read(&mut self, inner: &Inner, bytes: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(not(any(unix, nixvm_linux)))]
+        let _ = inner;
+        match self {
+            Self::Reader(reader) => reader.read(bytes),
+            #[cfg(any(unix, nixvm_linux))]
+            Self::Descriptor(fd) => {
+                use oscall::event::{Interest, Readiness, poll, unix::poll_entry};
+
+                // Lazily allocate one private pipe per active stdin. Dropping
+                // its writer wakes poll even if the terminal never gets input.
+                let wake = {
+                    let mut st = inner.st.lock().unwrap();
+                    if st.closed || st.want.is_none() {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                    if st.interrupt.is_none() {
+                        let (rx, tx) = oscall::io::pipe()?;
+                        st.interrupt = Some((Arc::new(rx), tx));
+                    }
+                    Arc::clone(&st.interrupt.as_ref().unwrap().0)
+                };
+                let mut entries = [
+                    poll_entry(&**fd, Interest::READABLE),
+                    poll_entry(&*wake, Interest::READABLE),
+                ];
+                poll(&mut entries, None)?;
+                if entries[1].readiness() != Readiness::empty() {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                // Bypass std::io::Stdin's shared read-ahead buffer. The
+                // replacement process must get every byte we didn't request.
+                Ok(oscall::io::read(&**fd, bytes)?)
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 #[allow(clippy::struct_excessive_bools)] // independent one-shot flags
 struct State {
     /// The host source, while the helper isn't reading it.
-    source: Option<Box<dyn Read + Send>>,
+    source: Option<Source>,
+    /// Closing the writer cancels the helper's wait for stdin.
+    #[cfg(any(unix, nixvm_linux))]
+    interrupt: Option<(Arc<oscall::OwnedHandle>, oscall::OwnedHandle)>,
     /// A read the helper is to make (or is making): at most this many bytes.
     want: Option<usize>,
     /// Bytes read and not taken by the guest yet.
@@ -84,7 +133,21 @@ pub(super) struct HostStdin {
 }
 
 impl HostStdin {
+    pub(super) fn standard() -> Self {
+        #[cfg(any(unix, nixvm_linux))]
+        {
+            let fd = oscall::io::stdin().expect("Unix stdin is descriptor 0");
+            Self::from_source(Source::Descriptor(Box::new(fd)))
+        }
+        #[cfg(not(any(unix, nixvm_linux)))]
+        Self::new(Box::new(std::io::stdin()))
+    }
+
     pub(super) fn new(source: Box<dyn Read + Send>) -> Self {
+        Self::from_source(Source::Reader(source))
+    }
+
+    fn from_source(source: Source) -> Self {
         Self {
             inner: Arc::new(Inner {
                 st: Mutex::new(State {
@@ -105,6 +168,30 @@ impl HostStdin {
     /// Bytes read from the host and not taken by the guest yet.
     pub(super) fn unread(&self) -> Vec<u8> {
         self.inner.st.lock().unwrap().buf.iter().copied().collect()
+    }
+
+    /// Called with the guest stopped for a live handoff. Cancel any queued
+    /// request and wait for the helper to publish data it already consumed.
+    /// A custom reader or a read already in the OS may be uninterruptible.
+    #[cfg(any(unix, nixvm_linux))]
+    pub(super) fn quiesce(&self) -> std::io::Result<()> {
+        let mut st = self.inner.st.lock().unwrap();
+        let want = st.want.take();
+        st.interrupt = None;
+        let (mut st, _) = self
+            .inner
+            .cv
+            .wait_timeout_while(st, std::time::Duration::from_secs(1), |st| {
+                st.source.is_none()
+            })
+            .unwrap();
+        if st.source.is_none() {
+            // Abandon this handoff. The outstanding read still belongs to
+            // the original VM and its result will wake the scheduler.
+            st.want = want;
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
     }
 
     /// Put `bytes` before whatever the source has: they're read first.
@@ -134,7 +221,7 @@ impl HostStdin {
         {
             // No threads: read in place.
             let _ = snap_pending;
-            let Some(src) = st.source.as_mut() else {
+            let Some(Source::Reader(src)) = st.source.as_mut() else {
                 return HostRead::Error;
             };
             let mut tmp = vec![0u8; count];
@@ -204,6 +291,10 @@ impl Drop for HostStdin {
     fn drop(&mut self) {
         let mut st = self.inner.st.lock().unwrap();
         st.closed = true;
+        #[cfg(any(unix, nixvm_linux))]
+        {
+            st.interrupt = None;
+        }
         self.inner.cv.notify_all();
     }
 }
@@ -232,7 +323,7 @@ fn helper(inner: &Inner) {
             }
         };
         let mut tmp = vec![0u8; want];
-        let got = src.read(&mut tmp);
+        let got = src.read(inner, &mut tmp);
         {
             let mut st = inner.st.lock().unwrap();
             st.source = Some(src);
@@ -659,6 +750,65 @@ mod tests {
         assert_eq!(s.unread(), b"ab");
         assert_eq!(s.read(8, &|| false), HostRead::Data(b"ab".to_vec()));
         assert_eq!(s.read(8, &|| false), HostRead::Data(b"cd".to_vec()));
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    fn wait_for_helper(s: &HostStdin, ready: impl Fn(&State) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !ready(&s.inner.st.lock().unwrap()) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    #[test]
+    fn handoff_stops_pending_pipe_input_and_retry_never_reads_ahead() {
+        let (rx, tx) = oscall::io::pipe().unwrap();
+        let peer = oscall::io::duplicate(&rx).unwrap();
+        let s = HostStdin::from_source(Source::Descriptor(Box::new(rx)));
+        for _ in 0..2 {
+            assert_eq!(s.read(8, &|| true), HostRead::Pending);
+            wait_for_helper(&s, |st| st.interrupt.is_some());
+            s.quiesce().unwrap();
+            assert!(!s.busy());
+            assert_eq!(s.unread(), b"");
+        }
+
+        // A replacement can read from the same pipe. If the original VM
+        // resumes instead, it must consume just the byte the guest asks for.
+        assert_eq!(oscall::io::write(&tx, b"abcd").unwrap(), 4);
+        drop(tx);
+        let mut data = [0; 2];
+        assert_eq!(oscall::io::read(&peer, &mut data[..1]).unwrap(), 1);
+        assert_eq!(data[0], b'a');
+        assert_eq!(s.read(1, &|| false), HostRead::Data(b"b".to_vec()));
+        assert_eq!(oscall::io::read(&peer, &mut data).unwrap(), 2);
+        assert_eq!(&data, b"cd");
+        assert_eq!(s.read(8, &|| false), HostRead::Eof);
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    #[test]
+    fn handoff_times_out_on_blocked_custom_reader_and_keeps_its_result() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = HostStdin::new(Box::new(Gate(rx)));
+        assert_eq!(s.read(8, &|| true), HostRead::Pending);
+        wait_for_helper(&s, |st| st.source.is_none());
+        assert_eq!(
+            s.quiesce().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(s.busy());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                wait_for_helper(&s, |st| st.want.is_none());
+                tx.send(b"xyz".to_vec()).unwrap();
+            });
+            s.quiesce().unwrap();
+        });
+        assert_eq!(s.unread(), b"xyz");
+        assert_eq!(s.read(8, &|| false), HostRead::Data(b"xyz".to_vec()));
     }
 
     /// A sink that takes nothing until it's let go.

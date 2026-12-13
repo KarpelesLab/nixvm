@@ -106,6 +106,11 @@ NsImage 7 time_ns
 NsImage 8 mounts
 NsImage 9 mount_counters
 NsImage 10 cgroups
+HandoffImage 0 compat
+HandoffImage 1 paused
+HandoffImage 2 cpu_ns
+HandoffImage 3 elapsed_ns
+HandoffImage 4 disk_bytes
 End 1 chunks
 chunk 1 MANIFEST
 chunk 2 MACHINE
@@ -119,5 +124,6 @@ chunk 34 PAGE_REFS
 chunk 35 FILES
 chunk 36 SYSV_SHM_PAGES
 chunk 40 NAMESPACES
+chunk 41 HANDOFF
 chunk 7 DIGEST
 chunk 2147483647 END

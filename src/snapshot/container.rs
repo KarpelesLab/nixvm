@@ -98,6 +98,8 @@ pub mod kind {
     /// ([`crate::snapshot::image::NsImage`]): after the task state, before
     /// the filesystems; only when the machine has any.
     pub const NAMESPACES: u32 = 40;
+    /// Only for a live local update, immediately after the manifest.
+    pub const HANDOFF: u32 = 41;
     /// The SHA-256 of the stream before it
     /// ([`crate::snapshot::image::DigestImage`]): just before [`END`], when
     /// the manifest says there is one.
@@ -120,6 +122,7 @@ pub mod kind {
         (FILES, "FILES"),
         (SYSV_SHM_PAGES, "SYSV_SHM_PAGES"),
         (NAMESPACES, "NAMESPACES"),
+        (HANDOFF, "HANDOFF"),
         (DIGEST, "DIGEST"),
         (END, "END"),
     ];

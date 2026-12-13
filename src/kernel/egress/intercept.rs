@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::dns;
 use super::{ConnOption, Datagram, Egress, HostConn, HostDgram, Link, Resolution};
-#[cfg(feature = "tunnel")]
+#[cfg(any(feature = "tunnel", unix, nixvm_linux))]
 use crate::snapshot::image::{DnsStreamImage, TunnelTcpImage, TunnelUdpImage};
-#[cfg(feature = "tunnel")]
+#[cfg(any(feature = "tunnel", unix, nixvm_linux))]
 use crate::snapshot::rec::Bytes;
 
 /// The backend, shared with the connections and sockets that consult it.
@@ -35,24 +35,17 @@ impl Intercept {
     }
 }
 
-impl Egress for Intercept {
-    #[cfg(feature = "tunnel")]
-    fn tunnel(&self) -> Option<crate::tunnel::Tunnel> {
-        lock(&self.0).tunnel()
-    }
-
-    #[cfg(feature = "tunnel")]
-    fn restore_tcp(
+#[cfg(any(feature = "tunnel", unix, nixvm_linux))]
+impl Intercept {
+    fn wrap_tcp(
         &self,
-        ip: [u8; 16],
-        v6: bool,
         port: u16,
         saved: &TunnelTcpImage,
+        mut conn: Box<dyn HostConn>,
     ) -> io::Result<Box<dyn HostConn>> {
         if (port == DNS) != saved.dns.is_some() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut conn = lock(&self.0).restore_tcp(ip, v6, port, saved)?;
         if let Some(i) = &saved.dns {
             let mut dns = DnsTcp::new(self.0.clone(), Ok(conn));
             dns.from_guest.clone_from(&i.from_guest.0);
@@ -70,6 +63,49 @@ impl Egress for Intercept {
             conn = Box::new(dns);
         }
         Ok(Box::new(Latch(Some(conn))))
+    }
+}
+
+impl Egress for Intercept {
+    #[cfg(feature = "tunnel")]
+    fn tunnel(&self) -> Option<crate::tunnel::Tunnel> {
+        lock(&self.0).tunnel()
+    }
+
+    #[cfg(feature = "tunnel")]
+    fn restore_tcp(
+        &self,
+        ip: [u8; 16],
+        v6: bool,
+        port: u16,
+        saved: &TunnelTcpImage,
+    ) -> io::Result<Box<dyn HostConn>> {
+        let conn = lock(&self.0).restore_tcp(ip, v6, port, saved)?;
+        self.wrap_tcp(port, saved, conn)
+    }
+    #[cfg(any(unix, nixvm_linux))]
+    fn adopt_tcp(
+        &self,
+        ip: [u8; 16],
+        v6: bool,
+        port: u16,
+        saved: &TunnelTcpImage,
+        stream: std::net::TcpStream,
+    ) -> io::Result<Box<dyn HostConn>> {
+        let conn = lock(&self.0).adopt_tcp(ip, v6, port, saved, stream)?;
+        self.wrap_tcp(port, saved, conn)
+    }
+    #[cfg(any(unix, nixvm_linux))]
+    fn adopt_udp(
+        &self,
+        v4: std::net::UdpSocket,
+        v6: Option<std::net::UdpSocket>,
+    ) -> io::Result<Box<dyn HostDgram>> {
+        Ok(Box::new(DnsDgram {
+            egress: self.0.clone(),
+            inner: Some(lock(&self.0).adopt_udp(v4, v6)?),
+            answers: VecDeque::new(),
+        }))
     }
 
     fn connect_tcp(&self, ip: [u8; 16], v6: bool, port: u16) -> io::Result<Box<dyn HostConn>> {
@@ -148,7 +184,14 @@ fn reset() -> io::Error {
 }
 
 impl HostConn for Latch {
-    #[cfg(feature = "tunnel")]
+    #[cfg(any(unix, nixvm_linux))]
+    fn handoff_tcp(&self) -> io::Result<&std::net::TcpStream> {
+        self.0
+            .as_ref()
+            .ok_or(io::ErrorKind::Unsupported)?
+            .handoff_tcp()
+    }
+    #[cfg(any(feature = "tunnel", unix, nixvm_linux))]
     fn snapshot_tcp(&self) -> io::Result<Option<TunnelTcpImage>> {
         self.0.as_ref().map_or(Ok(None), |c| c.snapshot_tcp())
     }
@@ -201,12 +244,50 @@ struct DnsDgram {
 const MAX_ANSWERS: usize = 64;
 
 impl HostDgram for DnsDgram {
-    #[cfg(feature = "tunnel")]
-    fn snapshot_udp(&self) -> Option<TunnelUdpImage> {
-        self.inner.as_ref()?.snapshot_udp()
+    #[cfg(any(unix, nixvm_linux))]
+    fn handoff_udp(&self) -> io::Result<(&std::net::UdpSocket, Option<&std::net::UdpSocket>)> {
+        self.inner
+            .as_ref()
+            .ok_or(io::ErrorKind::Unsupported)?
+            .handoff_udp()
     }
-    #[cfg(feature = "tunnel")]
+    #[cfg(any(feature = "tunnel", unix, nixvm_linux))]
+    fn snapshot_udp(&self) -> Option<TunnelUdpImage> {
+        let mut image = self.inner.as_ref()?.snapshot_udp()?;
+        image.answers = self
+            .answers
+            .iter()
+            .map(|(ip, v6, port, buf)| {
+                (
+                    crate::snapshot::image::InetImage {
+                        ip: Bytes(ip.to_vec()),
+                        v6: *v6,
+                        port: *port,
+                    },
+                    Bytes(buf.clone()),
+                )
+            })
+            .collect();
+        Some(image)
+    }
+    #[cfg(any(feature = "tunnel", unix, nixvm_linux))]
     fn restore_udp(&mut self, saved: &TunnelUdpImage) -> io::Result<()> {
+        if saved.answers.len() > MAX_ANSWERS {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.answers = saved
+            .answers
+            .iter()
+            .map(|(from, buf)| {
+                let ip = from
+                    .ip
+                    .0
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                Ok((ip, from.v6, from.port, buf.0.clone()))
+            })
+            .collect::<io::Result<_>>()?;
         self.inner
             .as_mut()
             .ok_or(io::ErrorKind::Unsupported)?
@@ -399,7 +480,14 @@ impl DnsTcp {
 }
 
 impl HostConn for DnsTcp {
-    #[cfg(feature = "tunnel")]
+    #[cfg(any(unix, nixvm_linux))]
+    fn handoff_tcp(&self) -> io::Result<&std::net::TcpStream> {
+        self.up
+            .as_ref()
+            .ok_or(io::ErrorKind::Unsupported)?
+            .handoff_tcp()
+    }
+    #[cfg(any(feature = "tunnel", unix, nixvm_linux))]
     fn snapshot_tcp(&self) -> io::Result<Option<TunnelTcpImage>> {
         let Some(up) = &self.up else { return Ok(None) };
         let Some(mut image) = up.snapshot_tcp()? else {

@@ -7,7 +7,10 @@
 //! the sources, options, netlink replies not read yet. Slots keep their
 //! numbers, so descriptors, backlogs and routing keys need no renumbering.
 //!
-//! What is bridged to the host can't move with the machine. A host TCP
+//! For a local update, the handoff channel carries native socket descriptors.
+//! The image stores filter state and leaves the OS queues untouched.
+//!
+//! A portable snapshot cannot carry those descriptors. A host TCP
 //! connection is restored **reset**: what had arrived and the guest hadn't
 //! read stays readable first (it is pulled off the host connection when the
 //! snapshot is taken), then the guest's next call fails with `ECONNRESET`
@@ -28,6 +31,9 @@
 //! path and made again on restore. In-flight descriptors and the processes
 //! credentials name are put back once the restored machine has its
 //! descriptor tables and tasks ([`Net::load_unix`]).
+
+#[cfg(any(unix, nixvm_linux))]
+mod handoff;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
@@ -262,19 +268,29 @@ impl Net {
         &mut self,
         unix_key: &dyn Fn(&str) -> img::UnixKeyImage,
         enc: &mut dyn FnMut(&Fd) -> Result<img::FdImage, SnapshotError>,
+        handoff: bool,
     ) -> Result<img::NetImage, SnapshotError> {
         #[cfg(feature = "tunnel")]
         if let Some(tunnel) = self.tunnel() {
-            return tunnel.paused(|| self.snapshot_body(unix_key, enc))?;
+            return tunnel.paused(|| self.snapshot_body(unix_key, enc, handoff))?;
         }
-        self.snapshot_body(unix_key, enc)
+        self.snapshot_body(unix_key, enc, handoff)
     }
 
     fn snapshot_body(
         &mut self,
         unix_key: &dyn Fn(&str) -> img::UnixKeyImage,
         enc: &mut dyn FnMut(&Fd) -> Result<img::FdImage, SnapshotError>,
+        handoff: bool,
     ) -> Result<img::NetImage, SnapshotError> {
+        #[cfg(feature = "tunnel")]
+        let pktkit = self.tunnel().is_some();
+        #[cfg(any(unix, nixvm_linux))]
+        let native = handoff
+            && self
+                .egress
+                .as_ref()
+                .is_some_and(|e| e.save_state().backend.as_deref() == Some("host"));
         let mut socks = Vec::with_capacity(self.socks.len());
         let mut unix_keys = BTreeMap::new();
         for s in &mut self.socks {
@@ -353,8 +369,17 @@ impl Net {
                     "pair"
                 }
                 Kind::Dgram(d) => {
-                    // What the host socket has waiting comes in first.
-                    drain_host_dgram(d);
+                    #[cfg(any(unix, nixvm_linux))]
+                    let transfer = if native && d.host.is_some() {
+                        Some(handoff::udp_image(d)?)
+                    } else {
+                        None
+                    };
+                    #[cfg(not(any(unix, nixvm_linux)))]
+                    let transfer = None;
+                    if transfer.is_none() {
+                        drain_host_dgram(d);
+                    }
                     i.dgram = Some(img::DgramImage {
                         local: d.local.map(inet_image),
                         peer: d.peer.map(inet_image),
@@ -372,8 +397,13 @@ impl Net {
                             .collect::<Result<_, SnapshotError>>()?,
                         queued_bytes: d.queued_bytes as u64,
                         host: d.host.is_some(),
+                        handoff: transfer,
                         #[cfg(feature = "tunnel")]
-                        tunnel: d.host.as_ref().and_then(|h| h.snapshot_udp()),
+                        tunnel: d
+                            .host
+                            .as_ref()
+                            .filter(|_| pktkit)
+                            .and_then(|h| h.snapshot_udp()),
                         #[cfg(not(feature = "tunnel"))]
                         tunnel: None,
                         icmp: d.icmp.map(|c| (c.raw, c.ident)),
@@ -394,16 +424,28 @@ impl Net {
                 }
                 Kind::Host(h) => {
                     #[cfg(feature = "tunnel")]
-                    let tunnel = h.conn.snapshot_tcp().map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::WouldBlock {
-                            SnapshotError::Busy(e.to_string())
-                        } else {
-                            SnapshotError::Io(e)
-                        }
-                    })?;
+                    let tunnel = if pktkit {
+                        h.conn.snapshot_tcp().map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::WouldBlock {
+                                SnapshotError::Busy(e.to_string())
+                            } else {
+                                SnapshotError::Io(e)
+                            }
+                        })?
+                    } else {
+                        None
+                    };
                     #[cfg(not(feature = "tunnel"))]
                     let tunnel = None;
-                    if tunnel.is_none() && !h.connecting && !h.reset {
+                    #[cfg(any(unix, nixvm_linux))]
+                    let transfer = if native && !h.reset {
+                        Some(handoff::tcp_image(h)?)
+                    } else {
+                        None
+                    };
+                    #[cfg(not(any(unix, nixvm_linux)))]
+                    let transfer = None;
+                    if transfer.is_none() && tunnel.is_none() && !h.connecting && !h.reset {
                         let mut buf = vec![0u8; 64 * 1024];
                         while h.peeked.len() < MAX_UNREAD && h.conn.poll_readable() {
                             match h.conn.recv(&mut buf) {
@@ -418,6 +460,8 @@ impl Net {
                         nonblock: h.nonblock,
                         connecting: h.connecting,
                         unread: Bytes(h.peeked.clone()),
+                        handoff: transfer,
+                        handoff_reset: handoff && h.reset,
                         tunnel,
                     });
                     "host"
@@ -563,7 +607,7 @@ impl Net {
                         ..Dgram::default()
                     };
                     // Marked for `reattach`: a host socket to open again.
-                    dgram.host = d.host.then(|| Box::new(Detached) as _);
+                    dgram.host = (d.host && d.handoff.is_none()).then(|| Box::new(Detached) as _);
                     Kind::Dgram(dgram)
                 }
                 "netlink" => {

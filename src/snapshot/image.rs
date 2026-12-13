@@ -16,6 +16,18 @@ pub const MACHINE_COMPAT: u32 = 2;
 pub const FS_COMPAT: u32 = 1;
 
 record! {
+    /// State carried only by a same-host process update. The host socket
+    /// descriptors accompany the image on the private control channel.
+    pub struct HandoffImage {
+        0 => compat: u32,
+        1 => paused: bool,
+        2 => cpu_ns: u64,
+        3 => elapsed_ns: Option<u64>,
+        4 => disk_bytes: u64,
+    }
+}
+
+record! {
     /// What a snapshot is of: enough to list and inspect it without
     /// restoring it (`nixvm snapshot info`). Chunk [`super::kind::MANIFEST`].
     pub struct Manifest {
@@ -899,6 +911,8 @@ record! {
         7 => groups: Vec<InetImage>,
         /// Connected UDP endpoints, preserving each peer's wire port.
         8 => tunnel: Option<TunnelUdpImage>,
+        /// Local update only. The UDP socket(s) arrive out of band.
+        9 => handoff: Option<NativeUdpImage>,
         // Keys 20-29: `AF_UNIX` (area ipc).
         /// The socket an `AF_UNIX` one is connected to (its slot).
         20 => pair_peer: Option<u64>,
@@ -942,6 +956,27 @@ record! {
         /// Received, not read yet by the guest.
         5 => unread: Bytes,
         6 => tunnel: Option<TunnelTcpImage>,
+        /// Local update only. The TCP socket arrives out of band.
+        7 => handoff: Option<NativeTcpImage>,
+        /// A connection already reset before a local update has no socket.
+        8 => handoff_reset: bool,
+    }
+}
+
+record! {
+    pub struct NativeTcpImage {
+        1 => local: String,
+        2 => peer: String,
+        /// The same DNS, HTTP and TLS wrappers as for packet tunnels.
+        3 => filters: TunnelTcpImage,
+    }
+}
+
+record! {
+    pub struct NativeUdpImage {
+        /// Addresses in descriptor order (IPv4, then IPv6 if opened).
+        1 => local: Vec<String>,
+        2 => filters: TunnelUdpImage,
     }
 }
 
@@ -1000,6 +1035,8 @@ record! {
         1 => peers: Vec<(InetImage, u16)>,
         /// DNS queries awaiting answers on an allowlisted connection.
         2 => pending: Vec<(u16, String)>,
+        /// Synthetic answers held in the DNS interceptor.
+        3 => answers: Vec<(InetImage, Bytes)>,
     }
 }
 
@@ -1901,6 +1938,7 @@ mod key_tests {
             ("ObjPages", ObjPages::KEYS),
             ("SysvShmPages", SysvShmPages::KEYS),
             ("NsImage", NsImage::KEYS),
+            ("HandoffImage", HandoffImage::KEYS),
             ("End", End::KEYS),
         ];
         for (name, keys) in records {

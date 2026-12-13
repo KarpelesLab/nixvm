@@ -216,6 +216,17 @@ const NODES_PER_CHUNK: usize = 16_384;
 /// hardware backend's trampoline before giving up.
 const BUSY_TRIES: u32 = 1000;
 
+/// The two barriers of a local process handoff. Both calls run while
+/// every guest CPU is stopped. An error leaves the source in charge.
+#[cfg(any(unix, nixvm_linux))]
+#[doc(hidden)]
+pub trait Handoff: Send + Sync + std::fmt::Debug {
+    /// Pass live host sockets before the first byte of the snapshot.
+    fn begin(&self, sockets: Vec<std::os::fd::OwnedFd>) -> std::io::Result<()>;
+    /// Wait for successful restore and authorize the receiver to run.
+    fn commit(&self) -> std::io::Result<()>;
+}
+
 /// How a snapshot is taken.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -234,6 +245,8 @@ pub struct SnapshotOptions {
     pub digest: bool,
     /// PID 1 died of a fault: the address and the faulting instruction.
     fault: Option<(u64, u64)>,
+    #[cfg(any(unix, nixvm_linux))]
+    pub(crate) handoff: Option<Arc<dyn Handoff>>,
 }
 
 impl Default for SnapshotOptions {
@@ -244,6 +257,8 @@ impl Default for SnapshotOptions {
             image_digests: false,
             digest: false,
             fault: None,
+            #[cfg(any(unix, nixvm_linux))]
+            handoff: None,
         }
     }
 }
@@ -261,6 +276,8 @@ impl SnapshotOptions {
 #[non_exhaustive]
 #[derive(Default)]
 pub struct RestoreOptions {
+    #[cfg(any(unix, nixvm_linux))]
+    handoff: Option<Vec<std::os::fd::OwnedFd>>,
     /// The backend to run it on; `None`: the best one there is for the
     /// guest's architecture ([`crate::vcpu::select`]).
     pub backend: Option<Box<dyn Backend>>,
@@ -301,6 +318,15 @@ pub struct RestoreOptions {
 }
 
 impl RestoreOptions {
+    /// Adopt live connections from a trusted, local VM process.
+    #[cfg(any(unix, nixvm_linux))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn handoff(mut self, sockets: Vec<std::os::fd::OwnedFd>) -> Self {
+        self.handoff = Some(sockets);
+        self
+    }
+
     /// Run the restored machine on `backend`.
     #[must_use]
     pub fn backend(mut self, backend: Box<dyn Backend>) -> Self {
@@ -1318,7 +1344,24 @@ impl Kernel {
         #[cfg(feature = "tunnel")]
         let link = tunnel.as_ref().map(crate::tunnel::Tunnel::checkpoint);
         let mut ipc_part = MachineImage::default();
-        let shm_frames = ipc::capture(self, &sh, &mut cap, &names, &mm_map, &mut ipc_part)?;
+        #[cfg(any(unix, nixvm_linux))]
+        let handoff = opts.handoff.is_some();
+        #[cfg(not(any(unix, nixvm_linux)))]
+        let handoff = false;
+        #[cfg(any(unix, nixvm_linux))]
+        let sockets = if handoff {
+            // No old helper may consume stdin or duplicate output after
+            // the new process starts using the same stdio descriptions.
+            if self.host_out.busy() {
+                return Err(SnapshotError::Busy("host output is still draining".into()));
+            }
+            self.stdin.quiesce().map_err(SnapshotError::Io)?;
+            self.net.lock().unwrap().handoff_fds()?
+        } else {
+            Vec::new()
+        };
+        let shm_frames =
+            ipc::capture(self, &sh, &mut cap, &names, &mm_map, &mut ipc_part, handoff)?;
         #[cfg(feature = "tunnel")]
         let migrating = link.filter(|_| stop_request == Some(true));
         let sessions = self.attached.image(|index| cap.pipe(index))?;
@@ -1730,8 +1773,28 @@ impl Kernel {
         };
 
         // Now write it all, streaming the bulk.
+        #[cfg(any(unix, nixvm_linux))]
+        if let Some(h) = &opts.handoff {
+            h.begin(sockets).map_err(SnapshotError::Io)?;
+        }
         let mut out = SnapshotWriter::with_digest(w, opts.compression, opts.digest)?;
         out.record(kind::MANIFEST, true, &manifest)?;
+        // Ordinary restores, including older readers, must reject a
+        // snapshot whose sockets travel outside the byte stream.
+        if handoff {
+            let state = img::HandoffImage {
+                compat: 1,
+                paused: self.snap.state.lock().unwrap().paused,
+                cpu_ns: self.total_cpu_ns.load(std::sync::atomic::Ordering::Relaxed),
+                elapsed_ns: self.started_at.lock().unwrap().map(|start| {
+                    crate::clock::now_monotonic()
+                        .saturating_sub(start)
+                        .as_nanos() as u64
+                }),
+                disk_bytes: self.disk_quota.used(),
+            };
+            out.record(kind::HANDOFF, true, &state)?;
+        }
         out.record(kind::MACHINE, true, &machine)?;
         if let Some(ts) = &task_state {
             out.record(kind::TASK_STATE, true, ts)?;
@@ -1817,6 +1880,10 @@ impl Kernel {
         if stop_request.is_some() {
             sink.flush().map_err(SnapshotError::Io)?;
         }
+        #[cfg(any(unix, nixvm_linux))]
+        if let Some(h) = &opts.handoff {
+            h.commit().map_err(SnapshotError::Io)?;
+        }
         #[cfg(feature = "tunnel")]
         if let Some(link) = migrating {
             link.retire();
@@ -1857,28 +1924,34 @@ impl Kernel {
     #[allow(clippy::too_many_lines)]
     pub fn restore(r: impl Read, opts: RestoreOptions) -> Result<Restored, SnapshotError> {
         let src_opts = fs::SourceOpts::of(&opts);
+        #[cfg(any(unix, nixvm_linux))]
+        let local = opts.handoff.is_some();
+        #[cfg(not(any(unix, nixvm_linux)))]
+        let local = false;
         let mut reader = container::Reader::new(r)?;
         let mut next = || -> Result<container::Chunk, SnapshotError> {
             loop {
                 let c = reader
                     .next_chunk()?
                     .ok_or_else(|| corrupt("it ends early"))?;
-                if matches!(
-                    c.kind,
-                    kind::MANIFEST
-                        | kind::MACHINE
-                        | kind::TASK_STATE
-                        | kind::NAMESPACES
-                        | kind::FS_TREE
-                        | kind::FILE_DATA
-                        | kind::PAGES
-                        | kind::MEMORY
-                        | kind::OBJ_PAGES
-                        | kind::PAGE_REFS
-                        | kind::FILES
-                        | kind::SYSV_SHM_PAGES
-                        | kind::END
-                ) {
+                if (local && c.kind == kind::HANDOFF)
+                    || matches!(
+                        c.kind,
+                        kind::MANIFEST
+                            | kind::MACHINE
+                            | kind::TASK_STATE
+                            | kind::NAMESPACES
+                            | kind::FS_TREE
+                            | kind::FILE_DATA
+                            | kind::PAGES
+                            | kind::MEMORY
+                            | kind::OBJ_PAGES
+                            | kind::PAGE_REFS
+                            | kind::FILES
+                            | kind::SYSV_SHM_PAGES
+                            | kind::END
+                    )
+                {
                     return Ok(c);
                 }
                 if c.critical {
@@ -1905,6 +1978,21 @@ impl Kernel {
                     "a guest of architecture {other}"
                 )));
             }
+        };
+        #[cfg(any(unix, nixvm_linux))]
+        let handoff = if opts.handoff.is_some() {
+            let c = next()?;
+            if c.kind != kind::HANDOFF || !c.critical || !manifest.digest {
+                return Err(corrupt("expected a local handoff with a digest"));
+            }
+            Some(decode_compat(
+                &c.data,
+                "handoff",
+                1,
+                |h: &img::HandoffImage| h.compat,
+            )?)
+        } else {
+            None
         };
         let c = next()?;
         if c.kind != kind::MACHINE {
@@ -2383,6 +2471,31 @@ impl Kernel {
         ipc::load_shm(&mut kernel, &machine, shm_frames)?;
         kernel.load_ns(ns_img.as_ref())?;
         kernel.net.get_mut().unwrap().reattach(egress);
+        #[cfg(any(unix, nixvm_linux))]
+        if let Some((fds, state)) = opts.handoff.zip(handoff) {
+            let saved = machine
+                .net
+                .as_ref()
+                .ok_or_else(|| corrupt("missing network state in handoff"))?;
+            kernel.net.get_mut().unwrap().restore_handoff(saved, fds)?;
+            kernel
+                .total_cpu_ns
+                .store(state.cpu_ns, std::sync::atomic::Ordering::Relaxed);
+            *kernel.started_at.get_mut().unwrap() = state.elapsed_ns.map(|elapsed| {
+                crate::clock::now_monotonic()
+                    .saturating_sub(std::time::Duration::from_nanos(elapsed))
+            });
+            kernel
+                .disk_quota
+                .force_charge(state.disk_bytes.saturating_sub(kernel.disk_quota.used()));
+            if state.paused {
+                kernel.snap.state.lock().unwrap().paused = true;
+                kernel
+                    .snap
+                    .pending
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
         #[cfg(feature = "tunnel")]
         if let Some(net) = &machine.net {
             kernel.net.get_mut().unwrap().restore_tunnel(net)?;

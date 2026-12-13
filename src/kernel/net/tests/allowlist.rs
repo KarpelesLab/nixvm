@@ -6,7 +6,7 @@
 use super::{DummyVcpu, Errno, ServiceCtx, call, err, setup, write_sockaddr_in};
 use crate::abi::arch::Sysno;
 use crate::kernel::egress::{
-    Egress, HostConn, HostDgram, HostEgress, NameAllowlist, Resolution, qtype,
+    Egress, EgressState, HostConn, HostDgram, HostEgress, NameAllowlist, Resolution, qtype,
 };
 use crate::vcpu::mem::GuestMemory;
 use std::io::Read;
@@ -21,14 +21,36 @@ const RESOLVER: [u8; 4] = [1, 1, 1, 1];
 /// The native backend, with the test's names resolving to [`SERVER`] and
 /// connections to it going to `port` on this host's loopback.
 #[derive(Debug)]
-struct Mapped(u16);
+struct Mapped {
+    port: u16,
+    native: bool,
+}
+
+impl Mapped {
+    fn custom(port: u16) -> Self {
+        Self {
+            port,
+            native: false,
+        }
+    }
+}
 
 impl Egress for Mapped {
+    // A handoff keeps the mapped sockets themselves and resumes on the
+    // native backend. Other tests exercise custom backend replacement.
+    fn save_state(&self) -> EgressState {
+        if self.native {
+            HostEgress.save_state()
+        } else {
+            EgressState::default()
+        }
+    }
+
     fn connect_tcp(&self, ip: [u8; 16], v6: bool, port: u16) -> std::io::Result<Box<dyn HostConn>> {
         assert!(!v6 && ip[..4] == SERVER && port == 443, "{ip:?} {port}");
         let mut lo = [0u8; 16];
         lo[..4].copy_from_slice(&[127, 0, 0, 1]);
-        HostEgress.connect_tcp(lo, false, self.0)
+        HostEgress.connect_tcp(lo, false, self.port)
     }
     fn open_udp(&self) -> std::io::Result<Box<dyn HostDgram>> {
         HostEgress.open_udp()
@@ -123,7 +145,7 @@ fn an_allowlist_reaches_allowed_names_only() {
     let port = listener.local_addr().unwrap().port();
     let (mut k, mem, v, cx) = setup();
     let list = NameAllowlist::new().allow("allowed.test").unwrap();
-    k.set_egress(Box::new(list.wrap(Box::new(Mapped(port)))));
+    k.set_egress(Box::new(list.wrap(Box::new(Mapped::custom(port)))));
     let mut g = Guest { k, mem, v, cx };
 
     // DNS: the allowed name resolves; another is NXDOMAIN.
@@ -190,7 +212,7 @@ fn an_https_records_hints_are_reachable() {
     let port = listener.local_addr().unwrap().port();
     let (mut k, mem, v, cx) = setup();
     let list = NameAllowlist::new().allow("hinted.test").unwrap();
-    k.set_egress(Box::new(list.wrap(Box::new(Mapped(port)))));
+    k.set_egress(Box::new(list.wrap(Box::new(Mapped::custom(port)))));
     let mut g = Guest { k, mem, v, cx };
 
     // No A record: the address is only in the HTTPS record's hint, as a
@@ -222,7 +244,7 @@ fn an_allowlists_resolved_addresses_survive_a_snapshot() {
         .allow("*.wild.test")
         .unwrap()
         .allow_by_address(true);
-    k.set_egress(Box::new(list.wrap(Box::new(Mapped(port)))));
+    k.set_egress(Box::new(list.wrap(Box::new(Mapped::custom(port)))));
     let mut g = Guest { k, mem, v, cx };
     assert_eq!(g.lookup("allowed.test"), (0, vec![IpAddr::from(SERVER)]));
 
@@ -243,7 +265,7 @@ fn an_allowlists_resolved_addresses_survive_a_snapshot() {
     );
 
     // The restorer's backend, told what was remembered.
-    let restored = list.wrap(Box::new(Mapped(port)));
+    let restored = list.wrap(Box::new(Mapped::custom(port)));
     restored.load_state(&state);
     let (mut k2, mem, v, cx) = setup();
     k2.set_egress(Box::new(restored));
@@ -258,7 +280,7 @@ fn an_allowlists_resolved_addresses_survive_a_snapshot() {
 
     // One that wasn't: nothing resolved there as far as it knows.
     let (mut k3, mem, v, cx) = setup();
-    k3.set_egress(Box::new(list.wrap(Box::new(Mapped(port)))));
+    k3.set_egress(Box::new(list.wrap(Box::new(Mapped::custom(port)))));
     let mut g3 = Guest { k: k3, mem, v, cx };
     let fd = g3.socket(1);
     write_sockaddr_in(&mut g3.mem, SA, SERVER, 443);
@@ -274,4 +296,98 @@ fn an_allowlists_resolved_addresses_survive_a_snapshot() {
     assert_eq!(again.allowlist, host.allowlist);
     assert_eq!(again.remembered.len(), 1);
     assert_eq!(again.remembered[0].name, "allowed.test");
+}
+
+#[cfg(any(unix, nixvm_linux))]
+#[test]
+fn handoff_keeps_the_open_tcp_stream_and_allowlist_filters() {
+    use super::handoff::{checkpoint, restore};
+    use std::io::Write;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (mut k, mem, v, cx) = setup();
+    let list = NameAllowlist::new().allow("allowed.test").unwrap();
+    let mapped = Mapped {
+        port: listener.local_addr().unwrap().port(),
+        native: true,
+    };
+    k.set_egress(Box::new(list.wrap(Box::new(mapped))));
+    let mut g = Guest { k, mem, v, cx };
+    assert_eq!(g.lookup("allowed.test"), (0, vec![IpAddr::from(SERVER)]));
+    let fd = g.connect();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    // Leave a synthesized DNS response unread in the interceptor.
+    let dns = g.socket(2);
+    let q = crate::kernel::egress::dns::tests::query(42, "other.test", qtype::A, false);
+    g.mem.write(BUF, &q).unwrap();
+    write_sockaddr_in(&mut g.mem, SA, RESOLVER, 53);
+    assert_eq!(
+        g.sys(Sysno::Sendto, [dns, BUF, q.len() as u64, 0, SA, 16]),
+        q.len() as i64
+    );
+
+    // Mid-header, then mid-body. A failed attempt cannot empty the source
+    // buffers or consume the data which arrived at the host.
+    let head = b"POST / HTTP/1.1\r\nHost: allow";
+    let rest = b"ed.test\r\nContent-Length: 4\r\n\r\nab";
+    assert_eq!(g.write(fd, head), head.len() as i64);
+    peer.write_all(b"before").unwrap();
+    {
+        let mut net = g.k.net.lock().unwrap();
+        let (image, mut fds) = checkpoint(&mut net);
+        assert_eq!(fds.len(), 3);
+        fds.swap(0, 1);
+        assert!(restore(&image, fds).is_err());
+        let (image, fds) = checkpoint(&mut net);
+        let stream = image
+            .socks
+            .iter()
+            .flatten()
+            .find_map(|s| s.host.as_ref())
+            .unwrap();
+        assert!(stream.unread.0.is_empty() && stream.tunnel.is_none());
+        assert!(stream.handoff.is_some());
+        *net = restore(&image, fds).unwrap();
+    }
+    let n = g.sys(Sysno::Recvfrom, [dns, BUF, 512, 0x40, 0, 0]);
+    assert!(n > 0);
+    let reply = g.mem.read_vec(BUF, n as usize).unwrap();
+    assert_eq!(
+        crate::kernel::egress::dns::tests::rcode_and_addrs(&reply).0,
+        3
+    );
+
+    assert_eq!(g.write(fd, rest), rest.len() as i64);
+    {
+        let mut net = g.k.net.lock().unwrap();
+        let (image, fds) = checkpoint(&mut net);
+        peer.write_all(b" during").unwrap();
+        *net = restore(&image, fds).unwrap();
+    }
+    assert_eq!(g.write(fd, b"cd"), 2);
+    let expected = [&head[..], &rest[..], b"cd"].concat();
+    let mut received = vec![0; expected.len()];
+    peer.read_exact(&mut received).unwrap();
+    assert_eq!(received, expected);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got = Vec::new();
+    while got.len() < 13 {
+        assert!(Instant::now() < deadline);
+        let n = g.sys(Sysno::Recvfrom, [fd, BUF, 32, 0x40, 0, 0]);
+        if n == err(Errno::EAGAIN) {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        assert!(n > 0);
+        got.extend(g.mem.read_vec(BUF, n as usize).unwrap());
+    }
+    assert_eq!(got, b"before during");
+    assert_eq!(
+        g.write(fd, b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n"),
+        err(Errno::ECONNRESET)
+    );
+    assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0);
 }

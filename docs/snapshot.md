@@ -709,6 +709,27 @@ force to use it as it is); the URL https://example.com/in.mp4 changed: its ETag 
 
 ### Network (area: network)
 
+A **same-host update** can keep native TCP streams and UDP sockets open.
+The stopped sender passes one descriptor per TCP stream and one per open
+UDP address family over the local update channel. These refer to the same
+host sockets, so the peer, source ports, half-closes, socket options and
+kernel queues survive the process change. While the receiver prepares,
+neither process reads or writes them. If the update fails, the sender can
+resume with its original sockets. Peers can still time out while the VM
+is stopped.
+
+For this transfer only, `HostSockImage` key 7 and `DgramImage` key 9 carry
+endpoint identities and the DNS, TLS and HTTP filter state, including
+pending answers and partial requests. TCP key 8 marks a connection already
+reset before the update. The receiver checks descriptor count, endpoints
+and the saved egress policy before resuming. A native connect still on a
+helper thread, a lingering close, a custom backend or a socket without
+transferable state causes the update to fail. A pktkit tunnel uses its
+usual saved state.
+
+Ordinary snapshot files carry no host descriptors. Their restore behavior
+is listed below.
+
 | State | How | Status |
 |---|---|---|
 | in-VM `AF_INET`/`AF_INET6` sockets: bound/idle, listening (backlog with the connections not yet accepted), connections inside the machine (what's queued each way, half-closes, per-end `O_NONBLOCK`, addresses, IPv4-mapped views, a pending nonblocking connect), UDP (queued datagrams with their sources, connected peer, multicast groups), ping/raw ICMP, socket options (`SO_REUSEADDR/PORT`, `TCP_NODELAY`, buffers, timeouts, linger, keepalive, `SO_ERROR`, every other option stored), the port tables and `SO_REUSEPORT` rotation | `NetImage` (`MachineImage::net`), slots keep their numbers; descriptors are `FdImage` kind `socket` (slot, end) | done |

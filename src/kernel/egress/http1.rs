@@ -54,7 +54,7 @@ impl Http1 {
     /// Preserve request boundaries across migration, including a checked
     /// request whose body hasn't finished yet. Never restart mid-body as
     /// a fresh request or switch a partially parsed request to passthrough.
-    #[cfg(feature = "tunnel")]
+    #[cfg(any(feature = "tunnel", unix, nixvm_linux))]
     pub(super) fn snapshot(&self) -> (&'static str, u64, Vec<u8>) {
         let (phase, n) = match self.st {
             St::Head => ("head", 0),
@@ -68,7 +68,7 @@ impl Http1 {
         (phase, n, self.buf.clone())
     }
 
-    #[cfg(feature = "tunnel")]
+    #[cfg(any(feature = "tunnel", unix, nixvm_linux))]
     pub(super) fn restore(phase: &str, n: u64, buf: &[u8]) -> std::io::Result<Self> {
         let st = match phase {
             "head" if buf.len() < LIMIT && sniff::find(buf, b"\r\n\r\n").is_none() => St::Head,

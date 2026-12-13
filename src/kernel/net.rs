@@ -6057,6 +6057,8 @@ mod tests {
     mod allowlist;
     #[cfg(not(target_arch = "wasm32"))]
     mod control;
+    #[cfg(any(unix, nixvm_linux))]
+    mod handoff;
     mod snapshot;
     #[cfg(feature = "tunnel")]
     mod tunnel;
