@@ -7185,6 +7185,13 @@ impl Kernel {
         info.robust_list = 0;
         if flags & CLONE_VM != 0 {
             info.rseq = None;
+            // copy_process clears the alternate signal stack when the
+            // address space is shared, except for vfork. Otherwise thread
+            // runtimes see an installed stack and concurrent SA_ONSTACK
+            // handlers overwrite each other's saved registers.
+            if !is_vfork {
+                info.altstack = (0, 0, SS_DISABLE);
+            }
         }
         // The parent-death signal is cleared for a fork child, and being a
         // child subreaper is a property of the process, not inherited.
