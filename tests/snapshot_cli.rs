@@ -567,3 +567,80 @@ fn a_real_cpu_kvm_snapshot_is_refused_on_the_interpreter() {
     );
     let _ = std::fs::remove_file(&snap);
 }
+
+/// The listener, stdio and VM move twice, including an already paused
+/// guest. The foreground command must still return the guest's exit code.
+#[test]
+fn live_update_preserves_the_running_machine() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(dir) = guest_dir() else { return };
+    let sock = scratch("update.sock");
+    let snap = scratch("update.nxs");
+    let mut run = Command::new(NIXVM)
+        .args(["run", "--control"])
+        .arg(&sock)
+        .args([
+            "--cpus",
+            "2",
+            "--max-cpus",
+            "4",
+            "--mem",
+            "128M",
+            "--max-mem",
+            "256M",
+        ])
+        .arg("--snapshot-on-failure")
+        .arg(&snap)
+        .arg("--workdir")
+        .arg(dir)
+        .args(["--", "/work/snap_stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = run.stdin.take().unwrap();
+    let mut lines = Lines::of(&mut run);
+    lines.wait_for("ready");
+    let ino = std::fs::metadata(&sock).unwrap().ino();
+    let mut pid = run.id().to_string();
+    ctl(&sock, &["set-memory", "192M"]);
+    ctl(&sock, &["network", "allow", "*.example.org"]);
+    let net = ctl(&sock, &["network"]);
+    for (paused, input) in [(false, "one"), (true, "two")] {
+        if paused {
+            ctl(&sock, &["pause"]);
+        }
+        let out = Command::new(NIXVM)
+            .args(["update", "--restart", "--control"])
+            .arg(&sock)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let next = status_value(&String::from_utf8(out.stdout).unwrap(), "host-pid");
+        assert_ne!(pid, next);
+        pid = next;
+        assert_eq!(std::fs::metadata(&sock).unwrap().ino(), ino);
+        let status = ctl(&sock, &["status"]);
+        assert_eq!(status_value(&status, "host-pid"), pid);
+        assert_eq!(
+            status_value(&status, "paused"),
+            if paused { "yes" } else { "no" }
+        );
+        assert_eq!(status_value(&status, "cpus"), "2");
+        assert_eq!(status_value(&status, "max-cpus"), "4");
+        assert_eq!(status_value(&status, "memory"), (192 << 20).to_string());
+        assert_eq!(ctl(&sock, &["network"]), net);
+        writeln!(stdin, "{input}").unwrap();
+        if paused {
+            ctl(&sock, &["resume"]);
+        }
+        lines.wait_for(&format!("got: {input}"));
+    }
+    stdin.write_all(b"fail\n").unwrap();
+    assert_eq!(run.wait().unwrap().code(), Some(3));
+    assert_eq!(lines.rest(), ["ready", "got: one", "got: two", "failing"]);
+    let image = report::report(std::fs::File::open(&snap).unwrap()).unwrap();
+    assert!(image.processes.iter().any(|task| task.cwd == "/tmp/build"));
+    assert!(!sock.exists());
+    std::fs::remove_file(snap).unwrap();
+}

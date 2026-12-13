@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use super::{Controller, wire};
+use super::{Controller, LiveUpdate, wire};
 use crate::kernel::SnapshotOptions;
 
 const MAX_CLIENTS: usize = 64;
@@ -40,9 +40,23 @@ impl ControlSocket {
     pub fn bind(path: impl Into<PathBuf>, ctl: Controller) -> io::Result<Self> {
         let path = path.into();
         let listener = UnixListener::bind(&path)?;
+        Self::from_listener(listener, ctl)
+    }
+
+    /// Serve an already bound pathname listener, including a listener
+    /// passed by a previous instance during a local update.
+    pub fn from_listener(listener: UnixListener, ctl: Controller) -> io::Result<Self> {
+        let path = listener
+            .local_addr()?
+            .as_pathname()
+            .ok_or_else(|| io::Error::other("expected a pathname control socket"))?
+            .to_owned();
         let meta = std::fs::symlink_metadata(&path)?;
         let owner = meta.uid();
-        let hub = Arc::new(Hub::default());
+        let hub = Arc::new(Hub {
+            updates: ctl.updates.clone(),
+            ..Hub::default()
+        });
         let mut server = Self {
             path,
             ino: (meta.dev(), meta.ino()),
@@ -54,11 +68,15 @@ impl ControlSocket {
         server.listener = Some(thread::Builder::new().name("nixvm-control".into()).spawn(
             move || {
                 while !hub.closing.load(Ordering::Acquire) {
+                    if !hub.active() {
+                        thread::park_timeout(Duration::from_millis(10));
+                        continue;
+                    }
                     match listener.accept() {
                         Ok((conn, _)) => {
                             let sock = oscall::net::BorrowedSocket::from(conn.as_fd());
                             if oscall::net::unix::peer_cred(&sock).is_ok_and(|c| c.uid == owner) {
-                                let _ = hub.accept(conn, ctl.clone());
+                                let _ = hub.accept(conn, ctl.clone(), None);
                             }
                         }
                         Err(_) => thread::park_timeout(Duration::from_millis(10)),
@@ -83,7 +101,9 @@ impl Drop for ControlSocket {
             listener.thread().unpark();
             let _ = listener.join();
         }
-        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.ino) {
+        if self.connections.0.active()
+            && std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.ino)
+        {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -98,18 +118,38 @@ pub struct ControlConnection(Arc<Hub>);
 impl ControlConnection {
     /// Start a server on an already connected stream (e.g. a socket pair).
     pub fn serve(conn: UnixStream, ctl: Controller) -> io::Result<Self> {
-        let hub = Arc::new(Hub::default());
-        hub.accept(conn, ctl)?;
+        Self::start(conn, ctl, None)
+    }
+
+    /// Continue an inherited, already negotiated v1 connection.
+    #[doc(hidden)]
+    pub fn resume(conn: UnixStream, ctl: Controller, last: u64) -> io::Result<Self> {
+        Self::start(conn, ctl, Some(last))
+    }
+
+    fn start(conn: UnixStream, ctl: Controller, last: Option<u64>) -> io::Result<Self> {
+        let hub = Arc::new(Hub {
+            updates: ctl.updates.clone(),
+            inherited: true,
+            ..Hub::default()
+        });
+        hub.accept(conn, ctl, last)?;
         Ok(Self(hub))
     }
 }
 
 impl Drop for ControlConnection {
     fn drop(&mut self) {
-        self.0.notify("shutdown");
+        self.0.closing.store(true, Ordering::Release);
+        let transferred = self.0.inherited && !self.0.active();
+        if !transferred {
+            self.0.notify("shutdown");
+        }
         let clients = self.0.clients.lock().unwrap();
-        for client in clients.values() {
-            let _ = client.conn.shutdown(Shutdown::Read);
+        if !transferred {
+            for client in clients.values() {
+                let _ = client.conn.shutdown(Shutdown::Read);
+            }
         }
         // Allow a final "stop" or "snapshot stop" acknowledgement to reach
         // the controller even when the main thread exits immediately.
@@ -118,14 +158,18 @@ impl Drop for ControlConnection {
             .done
             .wait_timeout_while(clients, Duration::from_millis(250), |c| !c.is_empty())
             .unwrap();
-        for client in clients.values() {
-            let _ = client.conn.shutdown(Shutdown::Both);
+        if !transferred {
+            for client in clients.values() {
+                let _ = client.conn.shutdown(Shutdown::Both);
+            }
         }
     }
 }
 
 #[derive(Debug, Default)]
 struct Hub {
+    updates: Option<Arc<dyn LiveUpdate>>,
+    inherited: bool,
     closing: AtomicBool,
     serial: AtomicU64,
     clients: Mutex<BTreeMap<u64, Client>>,
@@ -139,7 +183,16 @@ struct Client {
 }
 
 impl Hub {
-    fn accept(self: &Arc<Self>, conn: UnixStream, ctl: Controller) -> io::Result<()> {
+    fn active(&self) -> bool {
+        self.updates.as_ref().is_none_or(|u| u.active())
+    }
+
+    fn accept(
+        self: &Arc<Self>,
+        conn: UnixStream,
+        ctl: Controller,
+        last: Option<u64>,
+    ) -> io::Result<()> {
         conn.set_nonblocking(false)?;
         conn.set_write_timeout(Some(WRITE_TIMEOUT))?;
         let id = self.serial.fetch_add(1, Ordering::Relaxed);
@@ -163,7 +216,23 @@ impl Hub {
         thread::Builder::new()
             .name("nixvm-control-conn".into())
             .spawn(move || {
-                let _ = client.serve(conn);
+                if let Some(last) = last {
+                    while !client.hub.active() {
+                        if client.hub.closing.load(Ordering::Acquire) {
+                            return;
+                        }
+                        thread::park_timeout(Duration::from_millis(10));
+                    }
+                    if let Ok(input) = conn.try_clone() {
+                        let _ = client.session(
+                            BufReader::new(input),
+                            &Output(Arc::new(Mutex::new(conn))),
+                            last,
+                        );
+                    }
+                } else {
+                    let _ = client.serve(conn);
+                }
             })?;
         Ok(())
     }
@@ -223,7 +292,7 @@ impl Peer {
         match words.as_slice() {
             ["hello", "1"] => {
                 out.write_all(b"nixvm 1\n")?;
-                self.session(reader, &Output(Arc::new(Mutex::new(out))))
+                self.session(reader, &Output(Arc::new(Mutex::new(out))), 0)
             }
             ["snapshot", args @ ..] => {
                 let wrote = Arc::new(AtomicBool::new(false));
@@ -245,9 +314,13 @@ impl Peer {
         }
     }
 
-    fn session(&self, mut reader: BufReader<UnixStream>, out: &Output) -> io::Result<()> {
+    fn session(
+        &self,
+        mut reader: BufReader<UnixStream>,
+        out: &Output,
+        mut last: u64,
+    ) -> io::Result<()> {
         let mut streams = streams::Streams::default();
-        let mut last = 0;
         loop {
             let frame = wire::read(&mut reader)?;
             let id = frame.id;
@@ -269,6 +342,34 @@ impl Peer {
                 let words: Vec<_> = fields.next().unwrap().split_whitespace().collect();
                 let params: Vec<_> = fields.collect();
                 match words.as_slice() {
+                    ["update", args @ ..] if params.is_empty() => {
+                        let updater = self
+                            .hub
+                            .updates
+                            .as_ref()
+                            .ok_or("live updates unavailable")?;
+                        let action = match args {
+                            [] => "update",
+                            ["check"] => "check",
+                            ["restart"] => "restart",
+                            _ => return Err("expected update [check|restart]".into()),
+                        };
+                        if self.hub.inherited
+                            && action != "check"
+                            && (!reader.buffer().is_empty()
+                                || streams.active()
+                                || self
+                                    .hub
+                                    .clients
+                                    .lock()
+                                    .unwrap()
+                                    .values()
+                                    .any(|c| c.events.is_some()))
+                        {
+                            return Err("finish streams and pending requests and unsubscribe before updating".into());
+                        }
+                        return updater.update(&self.ctl, action, id).map(Some);
+                    }
                     ["exec" | "attach" | "vnc", ..] => {
                         return streams.open(id, &words, &params, &self.ctl, out.clone());
                     }
@@ -302,6 +403,9 @@ impl Peer {
                 Ok(None) => {}
                 Ok(Some(text)) => out.reply(id, Ok(text))?,
                 Err(e) => out.reply(id, Err(e))?,
+            }
+            if self.hub.inherited && !self.hub.active() {
+                return Ok(());
             }
         }
     }
@@ -337,7 +441,12 @@ impl Peer {
                 let console = ctl.console();
                 let screen = console.as_ref().is_some_and(|c| c.screen.is_some());
                 return Ok(format!(
-                    "protocol 1\ncommands status capabilities pause resume stop set-cpus set-memory snapshot snapshot-status processes signal network console exec sessions attach subscribe unsubscribe{}{}\nnetwork-commands status none host allow dns link\nconsole {}\nvnc {}\n",
+                    "protocol 1\ncommands status capabilities pause resume stop set-cpus set-memory snapshot snapshot-status processes signal network console exec sessions attach subscribe unsubscribe{}{}{}\nnetwork-commands status none host allow dns link\nconsole {}\nvnc {}\n",
+                    if self.hub.updates.is_some() {
+                        " update"
+                    } else {
+                        ""
+                    },
                     if cfg!(feature = "vnc") { " vnc" } else { "" },
                     if cfg!(feature = "fstool") {
                         " disks disk-snapshot"
@@ -353,7 +462,7 @@ impl Peer {
                 let u = r.memory_usage();
                 return Ok(format!(
                     "running {}\npaused {}\ncpus {}\nmax-cpus {}\nmemory {}\nmax-memory {}\n\
-                     memory-free {}\nmemory-available {}\n",
+                     memory-free {}\nmemory-available {}\nhost-pid {}\nversion {}\n",
                     yes(ctl.is_running()),
                     yes(ctl.is_paused()),
                     r.cpus(),
@@ -362,6 +471,8 @@ impl Peer {
                     r.max_memory(),
                     u.free,
                     u.available,
+                    std::process::id(),
+                    env!("CARGO_PKG_VERSION"),
                 ));
             }
             #[cfg(feature = "fstool")]

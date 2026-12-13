@@ -28,11 +28,42 @@ pub(crate) type Slot = Arc<Mutex<Option<SnapshotHandle>>>;
 pub struct Controller {
     slot: Slot,
     resources: Resources,
+    #[cfg(any(unix, nixvm_linux))]
+    updates: Option<Arc<dyn LiveUpdate>>,
 }
 
 impl Controller {
     pub(crate) fn new(slot: Slot, resources: Resources) -> Self {
-        Self { slot, resources }
+        Self {
+            slot,
+            resources,
+            #[cfg(any(unix, nixvm_linux))]
+            updates: None,
+        }
+    }
+
+    /// Enable the CLI's local process update protocol on this server only.
+    #[cfg(any(unix, nixvm_linux))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_updates(mut self, updates: Arc<dyn LiveUpdate>) -> Self {
+        self.updates = Some(updates);
+        self
+    }
+
+    /// Stop only once the replacement has accepted the full snapshot.
+    #[cfg(any(unix, nixvm_linux))]
+    #[doc(hidden)]
+    pub fn handoff(
+        &self,
+        w: impl Write + Send + 'static,
+        transfer: Arc<dyn crate::kernel::snapshot::Handoff>,
+    ) -> Result<(), SnapshotError> {
+        let mut opts = SnapshotOptions::default();
+        "update".clone_into(&mut opts.reason);
+        opts.digest = true;
+        opts.handoff = Some(transfer);
+        self.snapshot_with(w, opts, true)
     }
 
     pub(crate) fn handle(&self) -> Result<SnapshotHandle, SnapshotError> {
@@ -139,3 +170,13 @@ mod socket;
 pub mod wire;
 #[cfg(any(unix, nixvm_linux))]
 pub use socket::{ControlConnection, ControlSocket, request};
+
+/// The host CLI owns its executable, control endpoint and successor.
+/// Embedders have no process-management commands by default.
+#[cfg(any(unix, nixvm_linux))]
+#[doc(hidden)]
+pub trait LiveUpdate: std::fmt::Debug + Send + Sync {
+    fn update(&self, ctl: &Controller, action: &str, id: u64) -> Result<String, String>;
+    /// Only the current owner may accept clients or close the endpoint.
+    fn active(&self) -> bool;
+}

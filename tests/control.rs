@@ -123,7 +123,11 @@ fn inherited_control_multiplexes_exec_and_snapshots() {
         image.extend(f.payload);
     }
     nixvm::snapshot::info(image.as_slice()).unwrap();
-    assert!(c.command(7, "status").contains("paused yes"));
+    // No reconnect or second hello. This very connection continues on a
+    // new host process, still paused, with its original request sequence.
+    let next = c.command(7, "update restart");
+    assert!(next.contains("host-pid "));
+    assert!(!next.contains(&format!("host-pid {}\n", vm.0.id())));
     c.request(8, "exec\0/work/attached\0pipe");
     assert!(c.response(8, "ready").starts_with(b"pid "));
     wire::send(&mut c.out, 8, "data", b"xyz\x00\xff\n").unwrap();
@@ -243,7 +247,13 @@ fn socket_serves_events_graphics_and_terminal() {
         c.response(7, "error");
     }
     assert!(c.command(8, "snapshot-status").contains("available no"));
-    c.command(9, "stop");
+    c.request(9, "update restart");
+    assert!(String::from_utf8_lossy(&c.response(9, "error")).contains("display"));
+    assert!(
+        c.command(10, "status")
+            .contains(&format!("host-pid {}\n", vm.0.id()))
+    );
+    c.command(11, "stop");
     assert!(vm.0.wait().unwrap().success());
     assert!(!path.exists());
 }

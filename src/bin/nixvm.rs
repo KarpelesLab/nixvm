@@ -27,6 +27,12 @@ use nixvm::kernel::egress::NameAllowlist;
 use nixvm::{Arch, Sandbox};
 
 #[cfg(any(unix, nixvm_linux))]
+#[path = "nixvm/handoff_io.rs"]
+mod handoff_io;
+#[cfg(any(unix, nixvm_linux))]
+#[path = "nixvm/live.rs"]
+mod live;
+#[cfg(any(unix, nixvm_linux))]
 #[path = "nixvm/management.rs"]
 mod management;
 #[cfg(any(unix, nixvm_linux))]
@@ -56,6 +62,13 @@ fn version_line() -> String {
 /// `nixvm update [--check]`: on demand only (nixvm never checks by itself).
 /// Replaces this executable with the latest release's, verified first.
 fn cmd_update(args: &[String]) -> ExitCode {
+    #[cfg(any(unix, nixvm_linux))]
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--control" | "--control-fd"))
+    {
+        return live::command(args);
+    }
     let mut check = false;
     for a in args {
         match a.as_str() {
@@ -175,6 +188,8 @@ fn main() -> ExitCode {
     nixvm::vcpu::kvm::set_detached_teardown(true);
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        #[cfg(any(unix, nixvm_linux))]
+        Some("__receive-update") => live::receive(&args[1..]),
         Some("run") => cmd_run(&args[1..]),
         Some("pull") => cmd_pull(&args[1..]),
         Some(tool @ ("convert" | "magick" | "ffprobe")) => cmd_oneshot(tool, &args[1..]),
@@ -199,7 +214,16 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Debug, Default)]
+struct RunOptions {
+    on_exit: Option<String>,
+    on_failure: Option<String>,
+    from_stdin: bool,
+    interp: bool,
+}
+
 fn cmd_run(args: &[String]) -> ExitCode {
+    let mut options = RunOptions::default();
     let mut builder = Sandbox::builder();
     let mut image = false;
     let mut azusa = Azusa::default();
@@ -224,6 +248,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     eprintln!("nixvm: --snapshot-on-exit needs a file to write");
                     return ExitCode::FAILURE;
                 };
+                options.on_exit = Some(path.clone());
                 builder = builder.snapshot_on_exit(path);
                 i += 2;
             }
@@ -232,6 +257,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     eprintln!("nixvm: --snapshot-on-failure needs a file to write");
                     return ExitCode::FAILURE;
                 };
+                options.on_failure = Some(path.clone());
                 builder = builder.snapshot_on_failure(path);
                 i += 2;
             }
@@ -592,11 +618,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
         };
         snapshot_kms(devs.screen, path);
     }
-    let _control = match control.serve(sandbox.controller()) {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
-    run_result("nixvm", sandbox.run())
+    let ctl = sandbox.controller();
+    managed_run("nixvm", control, ctl, options, move || sandbox.run())
 }
 
 /// Warn, once, on stderr when an x86-64 guest is about to run on the
@@ -1487,9 +1510,6 @@ impl Control {
         eprintln!("nixvm: control sockets need Unix-domain sockets");
         Err(ExitCode::FAILURE)
     }
-    fn serve(self, _ctl: nixvm::sandbox::Controller) -> Result<Option<()>, ExitCode> {
-        Ok(None)
-    }
 }
 
 /// `nixvm snapshot take --control PATH [--stop] FILE|-`: ask a running
@@ -1794,17 +1814,51 @@ fn cmd_restore(args: &[String]) -> ExitCode {
     if path == "-" {
         restored = restored.stdin(stream);
     }
-    if let Some(p) = on_exit {
-        restored = restored.snapshot_on_exit(p);
-    }
-    if let Some(p) = on_failure {
-        restored = restored.snapshot_on_failure(p);
-    }
-    let _control = match control.serve(restored.controller()) {
-        Ok(c) => c,
-        Err(code) => return code,
+    let options = RunOptions {
+        on_exit,
+        on_failure,
+        from_stdin: path == "-",
+        interp,
     };
-    run_result("nixvm restore", restored.run())
+    restored = options.configure(restored);
+    managed_run(
+        "nixvm restore",
+        control,
+        restored.controller(),
+        options,
+        move || restored.run(),
+    )
+}
+
+impl RunOptions {
+    fn configure(
+        &self,
+        mut vm: nixvm::sandbox::RestoredSandbox,
+    ) -> nixvm::sandbox::RestoredSandbox {
+        if let Some(p) = &self.on_exit {
+            vm = vm.snapshot_on_exit(p);
+        }
+        if let Some(p) = &self.on_failure {
+            vm = vm.snapshot_on_failure(p);
+        }
+        vm
+    }
+}
+
+fn managed_run(
+    what: &str,
+    control: Control,
+    ctl: nixvm::sandbox::Controller,
+    options: RunOptions,
+    run: impl FnOnce() -> Result<i32, nixvm::Error>,
+) -> ExitCode {
+    #[cfg(any(unix, nixvm_linux))]
+    if !matches!(control, Control::None) {
+        return live::run(what, control, ctl, options, run);
+    }
+    #[cfg(not(any(unix, nixvm_linux)))]
+    let _ = (control, ctl, options.from_stdin, options.interp);
+    run_result(what, run())
 }
 
 fn print_usage() {
@@ -1836,14 +1890,15 @@ fn print_usage() {
          nixvm snapshot take (--control <socket> | --control-fd <fd>) [--stop] [--zstd] [--digest] [--image-digests] <file>|-\n    \
          nixvm ctl (--control <socket> | --control-fd <fd>) <command> [args...]\n              \
                    status | capabilities | pause | resume | stop | set-cpus N | set-memory SIZE\n              \
-                   processes | signal PID SIGNUM | snapshot-status\n              \
+                   processes | signal PID SIGNUM | snapshot-status | update [check | restart]\n              \
                    network [args...] | events | console [args...] | vnc | disks | disk-snapshot MOUNT\n              \
                    sessions | attach PID | shell | exec [-d] [-t|-T] [--] <cmd> [args...]\n    \
          nixvm restore [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify] [--allow-host <name>]...\n              \
                    [--no-network] [--control <socket> | --control-fd <fd>] [--snapshot-on-exit <file>]\n              \
                    [--snapshot-on-failure <file>] <file>|-\n    \
          nixvm version\n    \
-         nixvm update [--check]\n\n\
+         nixvm update [--check]\n    \
+         nixvm update (--control <socket> | --control-fd <fd>) [--check | --restart]\n\n\
          The current directory is exposed inside the sandbox at /work.\n\
          --cpus N runs the guest on N virtual CPUs (host threads; nproc shows N);\n\
          the default is NIXVM_CPUS, else 1. --max-cpus/--max-mem leave room to\n\

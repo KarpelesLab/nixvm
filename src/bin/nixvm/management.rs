@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use nixvm::sandbox::control::{ControlConnection, ControlSocket, Controller, wire};
+use nixvm::sandbox::control::wire;
 
 #[cfg(any(nixvm_linux, target_os = "macos"))]
 #[path = "terminal_mode.rs"]
@@ -35,11 +35,6 @@ pub(super) enum Control {
     Stream(UnixStream),
 }
 
-pub(super) enum Guard {
-    Path { _server: ControlSocket },
-    Stream { _server: ControlConnection },
-}
-
 impl Control {
     pub(super) fn parse(&mut self, args: &[String], i: usize) -> Result<(), ExitCode> {
         let fail = |msg: &str| {
@@ -63,23 +58,6 @@ impl Control {
         Ok(())
     }
 
-    pub(super) fn serve(self, ctl: Controller) -> Result<Option<Guard>, ExitCode> {
-        match self {
-            Self::None => return Ok(None),
-            Self::Path(path) => ControlSocket::bind(&path, ctl)
-                .map(|s| Guard::Path { _server: s })
-                .map_err(|e| format!("--control {path}: {e}")),
-            Self::Stream(conn) => ControlConnection::serve(conn, ctl)
-                .map(|s| Guard::Stream { _server: s })
-                .map_err(|e| format!("--control-fd: {e}")),
-        }
-        .map(Some)
-        .map_err(|e| {
-            eprintln!("nixvm: {e}");
-            ExitCode::FAILURE
-        })
-    }
-
     fn connect(self) -> io::Result<UnixStream> {
         match self {
             Self::None => Err(io::Error::other(
@@ -101,7 +79,7 @@ impl Control {
 /// Adopt an inherited descriptor at argument parsing time, before the VM
 /// starts. Reject invalid fds, stdin/out/err and private (CLOEXEC) handles
 /// opened by this process; never manufacture an OwnedFd from unchecked input.
-fn inherited(fd: i32) -> io::Result<UnixStream> {
+pub(super) fn inherited(fd: i32) -> io::Result<UnixStream> {
     const F_GETFD: i32 = 1;
     #[cfg(nixvm_linux)]
     // SAFETY: F_GETFD only checks a descriptor number, including a bad one.
@@ -170,7 +148,7 @@ pub(super) fn cmd_ctl(args: &[String]) -> ExitCode {
             "usage: nixvm ctl (--control PATH | --control-fd FD) \
             status | capabilities | pause | resume | stop | set-cpus N | set-memory SIZE | \
             network [ARGS] | console [ARGS] | vnc | events | processes | signal PID SIGNUM | \
-            snapshot-status | disks | disk-snapshot MOUNT | sessions | attach PID | shell | exec [-d] [-t|-T] [--] CMD [ARGS]"
+            snapshot-status | update [check|restart] | disks | disk-snapshot MOUNT | sessions | attach PID | shell | exec [-d] [-t|-T] [--] CMD [ARGS]"
         );
         return ExitCode::FAILURE;
     }
@@ -183,7 +161,7 @@ pub(super) fn cmd_ctl(args: &[String]) -> ExitCode {
     }
 }
 
-fn dispatch(control: Control, words: &[&str]) -> io::Result<u8> {
+pub(super) fn dispatch(control: Control, words: &[&str]) -> io::Result<u8> {
     let terminal = io::stdin().is_terminal();
     let events = words == ["events"];
     let command = match words {

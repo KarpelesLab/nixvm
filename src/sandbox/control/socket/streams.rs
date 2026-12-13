@@ -236,6 +236,12 @@ impl Drop for Active {
 pub(super) struct Streams(BTreeMap<u64, Active>);
 
 impl Streams {
+    pub(super) fn active(&self) -> bool {
+        self.0
+            .values()
+            .any(|a| !a.stream.done.load(Ordering::Acquire))
+    }
+
     pub(super) fn open(
         &mut self,
         id: u64,
