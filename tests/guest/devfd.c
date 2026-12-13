@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,10 +26,17 @@ int main(void) {
   CHECK(pipe(p) == 0);
   CHECK(syscall(SYS_copy_file_range, p[0], NULL, p[1], NULL, 1, 0) == -1 && errno == EINVAL);
   pid_t child = fork();
-  if (!child) _exit(read(p[0], buf, 1) != 1);
+  if (!child) {
+    /* Keep checking out this process's file table on another vCPU. */
+    close(p[1]);
+    struct pollfd in = { .fd = p[0], .events = POLLIN };
+    while (poll(&in, 1, 0) == 0) syscall(SYS_getpid);
+    _exit(read(p[0], buf, 1) != 1);
+  }
   CHECK(child > 0);
   snprintf(path, sizeof path, "/proc/%d/fd/%d", child, p[0]);
-  CHECK(readlink(path, buf, sizeof buf) >= 6 && !memcmp(buf, "pipe:[", 6));
+  for (int i = 0; i < 128; ++i)
+    CHECK(readlink(path, buf, sizeof buf) >= 6 && !memcmp(buf, "pipe:[", 6));
   CHECK(write(p[1], "x", 1) == 1);
   int status;
   CHECK(waitpid(child, &status, 0) == child && status == 0);

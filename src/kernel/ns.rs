@@ -498,10 +498,17 @@ impl Kernel {
         let inside = format!("/proc/{}", self.vfs_for(cx).proc_path(&abs)?);
         // Look up another task's descriptors before taking the VFS lock
         // for readlink. The task list always precedes it in the lock order.
-        if matches!(sys, Sysno::Readlink | Sysno::Readlinkat)
-            && !Self::trailing_slash(&raw)
-            && let Some(link) = self.proc_fd_link(cx, &inside)
-        {
+        let link =
+            if matches!(sys, Sysno::Readlink | Sysno::Readlinkat) && !Self::trailing_slash(&raw) {
+                let link = self.proc_fd_link(cx, &inside);
+                if cx.block {
+                    return Some(0);
+                }
+                link
+            } else {
+                None
+            };
+        if let Some(link) = link {
             let (buf, size) = if sys == Sysno::Readlink {
                 (args[1], args[2])
             } else {

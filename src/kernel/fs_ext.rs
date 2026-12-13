@@ -512,8 +512,9 @@ impl Kernel {
     /// If `abs` is `/proc/self/fd/<n>` or `/proc/<this-pid>/fd/<n>`, return the
     /// symlink target for descriptor `n` from the running task's live fd table
     /// (the path for a file/dir, an `anon_inode:`/`pipe:`/`socket:` name
-    /// otherwise). `None` if the path isn't such a link or the fd is closed.
-    pub(super) fn proc_fd_link(&self, cx: &ServiceCtx, abs: &str) -> Option<String> {
+    /// otherwise). Another task's table may be checked out on an SMP
+    /// worker. In that case block the call so the scheduler retries it.
+    pub(super) fn proc_fd_link(&self, cx: &mut ServiceCtx, abs: &str) -> Option<String> {
         let rest = abs.strip_prefix("/proc/")?;
         let (who, tail) = rest.split_once('/')?;
         let me = self.visible_pid(cx, cx.cur.tgid).to_string();
@@ -524,6 +525,9 @@ impl Kernel {
                 return None;
             }
             let pid: i32 = who.parse().ok()?;
+            if pid <= 0 {
+                return None; // invisible tasks have visible_pid == 0
+            }
             let sh = self.shared.lock().unwrap();
             let info = sh
                 .procs
@@ -540,8 +544,12 @@ impl Kernel {
             let fd: i32 = tail.strip_prefix("fd/")?.parse().ok()?;
             let table = if info.files == cx.cur.files {
                 &cx.cur.fds
+            } else if let Some(table) = sh.file_tables.get(info.files)? {
+                table
             } else {
-                sh.file_tables.get(info.files)?.as_ref()?
+                // Checking a table back in doesn't wake a parked reader.
+                cx.retry_busy();
+                return None;
             };
             return Some(Self::as_seen_from_root(cx, &fd_link_target(table.get(fd)?)));
         }
