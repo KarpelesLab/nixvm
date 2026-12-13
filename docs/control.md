@@ -14,7 +14,7 @@ is opt-in. Both `run` and `restore` accept one of these options.
 
 **Give this access only to trusted controllers.** The peer can inspect
 guest data, run guest programs, enable host networking, read the console,
-and stop or snapshot the machine. No further password is requested,
+stop or snapshot the machine and install a nixvm update. No further password is requested,
 including when opening a VNC session through this connection.
 
 ## Try it
@@ -77,7 +77,8 @@ Use the wire protocol below to reuse a descriptor across commands.
 | Command | Result |
 |---|---|
 | `capabilities` | Protocol version, commands, network subcommands and availability of the console and VNC |
-| `status` | Running and paused flags, online and maximum CPUs, current and maximum RAM, free and available bytes |
+| `status` | Running and paused flags, online and maximum CPUs, current and maximum RAM, free and available bytes, host PID and nixvm version |
+| `update [check\|restart]` | [Update a running VM](#update-a-running-vm), check for a release, or transfer to another process running the current executable |
 | `pause`, `resume` | Park all guest CPUs or let them run again. Aliases are `freeze` and `thaw`. Host clocks and I/O continue. Management remains available. |
 | `set-cpus N`, `set-memory SIZE` | Increase or decrease within boot limits. RAM sizes accept bytes or binary K/M/G suffixes. A failed shrink leaves RAM size unchanged. |
 | `processes` or `ps` | Tab-separated PID, PPID, process group, session ID, UID, state and command in the initial PID namespace |
@@ -103,6 +104,64 @@ PATH FILE` to start another run. A machine snapshot can refer to external
 files, including frozen qcow2 backing layers. Keep them available to the
 restoring machine. See [snapshot limitations](snapshot.md) for unsupported
 devices and platforms.
+
+## Update a running VM
+
+Start with a Unix CLI build that advertises `update` in `capabilities`.
+An older server needs a one-time manual upgrade before it can accept
+this command. For the example above, run
+
+```sh
+nixvm update --control "$HOME/vm.sock" --check
+nixvm update --control "$HOME/vm.sock"
+nixvm ctl --control "$HOME/vm.sock" status
+```
+
+The running server checks the latest GitHub release for its own platform.
+`--check` reports `version` and `latest` without installing anything.
+An update to a newer release requires an official build and a writable
+installation directory. Protect that directory and the server's launch
+environment, including any `NIXVM_UPDATE_API` override. The controller
+cannot specify an executable or download URL. The command affects one
+running VM and the binary on disk. Other running VMs continue as before.
+
+To try the transfer offline, including on a source build, run
+`nixvm update --control "$HOME/vm.sock" --restart`. This launches the
+current executable again. A successful replacement reports its `version`
+and `host-pid`. Both fields are also in `status`.
+
+1. The server stages the archive, checks it against the release's
+   `SHA256SUMS`, verifies the candidate's version and launches it. The
+   guest keeps running through the initial handshake.
+2. The server parks all vCPUs and streams a checksummed snapshot over a
+   private Unix socket. It passes the control socket and [live network
+   descriptors](snapshot.md#network-area-network) over the same channel.
+   The transfer needs no snapshot file. Keep external mounts and backing
+   images available.
+3. After the new process restores the machine and reports readiness,
+   the server atomically installs the staged binary and gives the new
+   process permission to run. A paused guest stays paused. Standard
+   streams, network policy and exit snapshot settings carry over.
+
+Allow RAM for both processes during the transfer. The pause includes
+copying memory and restoring it, so remote peers can still time out.
+[Snapshot restrictions](snapshot.md#6-what-state-exists-and-how-each-kind-is-saved)
+apply. Unsupported devices or sockets can prevent an update. If setup,
+transfer or installation fails, the original VM keeps its sockets and
+returns to its previous running or paused state. If the channel fails
+between installation and the final signal, the binary on disk may already
+be newer. Once the replacement takes over, the old VM is discarded.
+Each previous process waits for its successor so the original foreground
+command returns the guest's exit status. Use the control channel or the
+current `host-pid` to manage the VM.
+
+The equivalent `ctl` commands and protocol v1 request bodies are `update`,
+`update check` and `update restart`. For a pathname socket, reconnect at
+the same path after takeover. Use `sessions` and `attach PID` to reconnect
+to a guest shell. With `--control-fd N`, finish or detach streams,
+unsubscribe from events and wait for all replies before requesting the
+update. Wait for its reply before sending the next request. Keep the
+same connection and increase the request ID without a second `hello`.
 
 ## A supervisor using a socket pair
 

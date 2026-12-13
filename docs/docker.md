@@ -82,9 +82,20 @@ The test checks the guest PIDs and frozen state, unpauses the container,
 verifies the new limits and contacts the original loopback listeners.
 Look for `Resumed Docker containers` followed by `PASS Docker inside nixvm`.
 
-This exercises nixvm snapshots independently of Docker's checkpoint API.
-The script keeps the same temporary Alpine root for both processes and
-removes it and the snapshot at the end. For a durable snapshot keep its
+To exercise the [live update protocol](control.md#update-a-running-vm)
+with the same containers and checks, run
+
+```sh
+NIXVM_DOCKER_CPUS=4 scripts/docker-in-nixvm.sh "$archive" --restart
+```
+
+This starts another copy of the current binary, transfers the VM over a
+private socket and sends the continuation message through the guest's
+original stdin. It requires no download and leaves the executable unchanged.
+
+Both tests exercise nixvm snapshots independently of Docker's checkpoint
+API. The script keeps the same temporary Alpine root for both processes
+and cleans up the root and any snapshot at the end. For a durable snapshot keep its
 [referenced filesystems](snapshot.md) available. Protect the snapshot
 and control socket as carefully as the running daemon.
 

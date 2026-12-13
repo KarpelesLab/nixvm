@@ -126,6 +126,20 @@ the executable (only `nixvm`: `run-elf` / `run-elf-x86` aren't touched).
 `nixvm update --check` only reports. nixvm never checks for updates on its
 own, and builds from source don't update themselves.
 
+On Unix, a guest started with `--control` or `--control-fd` can
+[update in place](docs/control.md#update-a-running-vm). The running nixvm
+downloads and starts the replacement before pausing the guest. It then
+transfers the guest's state and live TCP and UDP sockets on the same host.
+
+```sh
+nixvm update --control "$HOME/vm.sock" --check
+nixvm update --control "$HOME/vm.sock"
+nixvm ctl --control "$HOME/vm.sock" status
+```
+
+Use `nixvm update --control "$HOME/vm.sock" --restart` to exercise the
+same transfer offline with the current executable, including a source build.
+
 On macOS/arm64, aarch64 guests run on Hypervisor.framework once the binary is
 codesigned with the `com.apple.security.hypervisor` entitlement (the released
 macOS binaries are); an unsigned one quietly uses the interpreter:

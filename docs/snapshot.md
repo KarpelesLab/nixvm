@@ -376,6 +376,7 @@ Chunk kinds (`snapshot::container::kind`), each payload one CBOR record:
 | 5 `FILE_DATA` | `FileData` | ≤ 64 pages of one file, after its tree |
 | 6 `TASK_STATE` | `TaskStateImage` | after the machine state, only when some task has any: timers, prctl, seccomp, ptrace, debug registers (and present whenever a task has fewer than all capabilities), so an older nixvm refuses it rather than drop them |
 | 40 `NAMESPACES` | `NsImage` | after the task state, only when the machine has namespaces beyond the initial ones, a mount table that isn't one plain list, or cgroups: each task's namespaces, the PID/user/time/UTS namespaces' state, every mount namespace's mounts, the cgroup hierarchy |
+| 41 `HANDOFF` | `HandoffImage` | critical, only during a same-host update. Records pause state, CPU and wall time consumed and disk quota usage. Requires a digest and a separate channel for descriptors. |
 | 32 `MEMORY` | `MemoryImage` | file mappings, shared memory objects, the shared-memory filesystems (memfds, `/dev/shm`), memory policies; only when there are any |
 | 33 `OBJ_PAGES` | `ObjPages` | ≤ 64 pages of a shared-memory object (or a mapped file's pages newer than the file), after `MEMORY` |
 | 35 `FILES` | `FilesImage` | fcntl attributes, unlinked-but-open files, locks, memfd seals; only when there are any |
@@ -571,6 +572,11 @@ one it had, made again), and `--control` to be moved on again.
 Embedders using the [pktkit tunnel](network.md#migrating-a-pktkit-tunnel)
 can carry live streams across the move by routing the saved lease to the
 restored machine.
+
+For a [live update on the same host](control.md#update-a-running-vm),
+use `nixvm update --control /run/x.sock`. The two processes transfer
+the original host sockets together with the VM state. This also lets the
+source resume with those sockets if the receiver rejects the transfer.
 
 Stop-and-copy only. **Pre-copy** (future work): send memory while the
 guest runs, then stop it for a short final round of the pages dirtied

@@ -19,6 +19,7 @@
 //! nixvm shell
 //! nixvm version
 //! nixvm update [--check]
+//! nixvm update (--control PATH | --control-fd N) [--check | --restart]
 //! ```
 
 use std::process::ExitCode;

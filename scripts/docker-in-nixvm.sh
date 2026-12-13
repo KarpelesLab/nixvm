@@ -2,8 +2,8 @@
 # Offline Docker integration test for Linux/x86-64. Only the guest runs
 # Docker. Use the same Alpine minirootfs as the x86-64 CI job.
 set -euo pipefail
-if [[ $# -lt 1 || $# -gt 2 || ( $# == 2 && ${2-} != --shell && ${2-} != --snapshot ) || $(uname -sm) != 'Linux x86_64' ]]; then
-    echo "Usage on x86-64 Linux: $0 alpine-minirootfs-3.20.10-x86_64.tar.gz [--shell|--snapshot]" >&2
+if [[ $# -lt 1 || $# -gt 2 || ( $# == 2 && ${2-} != --shell && ${2-} != --snapshot && ${2-} != --restart ) || $(uname -sm) != 'Linux x86_64' ]]; then
+    echo "Usage on x86-64 Linux: $0 alpine-minirootfs-3.20.10-x86_64.tar.gz [--shell|--snapshot|--restart]" >&2
     exit 2
 fi
 nixvm=${NIXVM:-target/release/nixvm}
@@ -221,9 +221,12 @@ GUEST
 # Disable ambient GPU passthrough even if the caller uses it in other VMs.
 unset NIXVM_NVIDIA NIXVM_GPU
 cpus=${NIXVM_DOCKER_CPUS:-2}
-vm=(timeout --foreground -k 5 "${NIXVM_DOCKER_TIMEOUT:-240}" "$nixvm")
+# A timeout during a restart must also stop the replacement process.
+timeout_opts=(--foreground)
+if [[ ${2-} == --restart ]]; then timeout_opts=(); fi
+vm=(timeout "${timeout_opts[@]}" -k 5 "${NIXVM_DOCKER_TIMEOUT:-240}" "$nixvm")
 run=(run --no-workdir --no-network --root "$root" --mem 3G --cpus "$cpus" --env LD_LIBRARY_PATH=/lib64)
-if [[ ${2-} != --snapshot ]]; then
+if [[ ${2-} != --snapshot && ${2-} != --restart ]]; then
     "${vm[@]}" "${run[@]}" -- /bin/sh /test-docker "${@:2}"
     exit
 fi
@@ -247,9 +250,18 @@ until grep -qx 'Ready to snapshot Docker' "$work/source.log"; do
     kill -0 "$runner" 2>/dev/null || exit 1
     sleep 0.1
 done
-"${vm[@]}" snapshot take --stop --control "$sock" "$work/docker.nxs"
+if [[ $2 == --restart ]]; then
+    # The new process inherits the guest's stdin. The original invocation
+    # stays in the foreground and reports the final guest exit status.
+    "${vm[@]}" update --control "$sock" --restart
+    echo restored >&3
+else
+    "${vm[@]}" snapshot take --stop --control "$sock" "$work/docker.nxs"
+fi
 wait "$runner"
 trap 'rm -rf -- "$work"' EXIT
 exec 3>&-
 cat "$work/source.log"
-"${vm[@]}" restore --no-network "$work/docker.nxs" <<<restored
+if [[ $2 == --snapshot ]]; then
+    "${vm[@]}" restore --no-network "$work/docker.nxs" <<<restored
+fi
