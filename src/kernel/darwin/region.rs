@@ -159,6 +159,22 @@ impl PageSource for SlidSource {
     }
 }
 
+/// Which of the VM's two shared regions a task uses: XNU keeps an arm64e
+/// process's region (its authenticated pointers signed with the region's
+/// keys) apart from an arm64 one's (the same pointers unsigned — such a
+/// task's `blraa` doesn't authenticate, `EnIA` being off), by CPU subtype.
+const SIGNED: usize = 1;
+const PLAIN: usize = 0;
+
+/// The region `vcpu`'s task belongs in.
+fn region_kind(vcpu: &dyn Vcpu) -> usize {
+    if vcpu.pauth_keys().is_some_and(|k| !k.rop_only) {
+        SIGNED
+    } else {
+        PLAIN
+    }
+}
+
 impl Kernel {
     /// `shared_region_check_np(uint64_t *start)`: where the shared region's
     /// cache is, mapping it into this process first if it isn't yet (XNU
@@ -167,13 +183,15 @@ impl Kernel {
         &self,
         cx: &mut ServiceCtx,
         a: [u64; 8],
+        vcpu: &dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> Call {
         // -1 (`DYLD_VM_END_MWL`): dyld is done with `map_with_linking_np`.
         if a[0] == u64::MAX {
             return Call::done(0, Post::Bsd);
         }
-        let Some(region) = self.darwin_region.lock().unwrap().clone() else {
+        let kind = region_kind(vcpu);
+        let Some(region) = self.darwin_region.lock().unwrap()[kind].clone() else {
             return Call::fail(Errno::EINVAL);
         };
         // (NULL: dyld letting go of a region it won't use.)
@@ -199,7 +217,8 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> Call {
-        if let Some(region) = self.darwin_region.lock().unwrap().clone() {
+        let kind = region_kind(vcpu);
+        if let Some(region) = self.darwin_region.lock().unwrap()[kind].clone() {
             // Another process was first: this one gets the same.
             return match self.darwin_region_enter(cx, &region, mem) {
                 Ok(()) => Call::done(0, Post::Bsd),
@@ -232,10 +251,7 @@ impl Kernel {
         // The keys the slid pointers are signed with: the shared region's,
         // which an arm64e task has (`crate::darwin::process_keys`). An arm64
         // task, signing return addresses only, takes them unsigned.
-        let keys = vcpu
-            .pauth_keys()
-            .filter(|k| !k.rop_only)
-            .map(|_| crate::darwin::shared_region_keys());
+        let keys = (kind == SIGNED).then(crate::darwin::shared_region_keys);
         let mut out = Vec::new();
         let mut next = 0usize;
         for f in files.chunks(12) {
@@ -260,7 +276,8 @@ impl Kernel {
         };
         let region = Arc::new(SharedRegion { base, maps: out });
         {
-            let mut slot = self.darwin_region.lock().unwrap();
+            let mut regions = self.darwin_region.lock().unwrap();
+            let slot = &mut regions[kind];
             if slot.is_none() {
                 *slot = Some(Arc::clone(&region));
             }

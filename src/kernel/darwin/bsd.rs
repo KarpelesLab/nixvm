@@ -438,7 +438,7 @@ impl Kernel {
                     ),
                 }
             }
-            sys::SHARED_REGION_CHECK_NP => self.darwin_shared_region_check(cx, a, mem),
+            sys::SHARED_REGION_CHECK_NP => self.darwin_shared_region_check(cx, a, vcpu, mem),
             sys::SHARED_REGION_MAP_AND_SLIDE_2_NP => {
                 self.darwin_shared_region_map(cx, a, vcpu, mem)
             }

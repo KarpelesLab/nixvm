@@ -2222,11 +2222,12 @@ pub struct Kernel {
     /// lock; the counter mints the hidden names.
     orphans: Mutex<BTreeSet<String>>,
     orphan_seq: AtomicU64,
-    /// Darwin's shared region: the dyld shared cache as the first Darwin
-    /// process mapped it, for the others to map too (see `darwin`). A leaf
-    /// lock.
+    /// Darwin's shared regions: the dyld shared cache as the first Darwin
+    /// process mapped it, for the others to map too (see `darwin`) — one
+    /// with its authenticated pointers unsigned (arm64 tasks), one signed
+    /// (arm64e). A leaf lock.
     #[cfg(feature = "darwin")]
-    darwin_region: Mutex<Option<Arc<darwin::SharedRegion>>>,
+    darwin_region: Mutex<[Option<Arc<darwin::SharedRegion>>; 2]>,
     /// The release Darwin tasks are told: the guest root's macOS version,
     /// read once (see `darwin`).
     #[cfg(feature = "darwin")]
@@ -2936,7 +2937,7 @@ impl Kernel {
             orphans: Mutex::new(BTreeSet::new()),
             orphan_seq: AtomicU64::new(0),
             #[cfg(feature = "darwin")]
-            darwin_region: Mutex::new(None),
+            darwin_region: Mutex::new([None, None]),
             #[cfg(feature = "darwin")]
             darwin_version: std::sync::OnceLock::new(),
             open_pins: Mutex::new(BTreeMap::new()),
@@ -5414,22 +5415,28 @@ impl Kernel {
             pid: cx.cur.pid,
             signal,
             what,
-            context: Self::fault_context(vcpu, mem),
+            context: Self::fault_context(self.arch, vcpu, mem),
         });
     }
 
     /// Registers, code at the pc and the top of the stack, as dump lines.
-    fn fault_context(vcpu: &dyn Vcpu, mem: &GuestMemory) -> Vec<String> {
+    fn fault_context(arch: Arch, vcpu: &dyn Vcpu, mem: &GuestMemory) -> Vec<String> {
         let mut lines = Vec::with_capacity(3);
         const NAMES: [&str; 16] = [
             "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11",
             "r12", "r13", "r14", "r15",
         ];
-        let line: Vec<String> = NAMES
-            .iter()
-            .enumerate()
-            .map(|(i, n)| format!("{n}={:#x}", vcpu.reg(i)))
-            .collect();
+        let line: Vec<String> = if arch == Arch::Aarch64 && !vcpu.aarch32() {
+            (0..31)
+                .map(|i| format!("x{i}={:#x}", vcpu.reg(i)))
+                .collect()
+        } else {
+            NAMES
+                .iter()
+                .enumerate()
+                .map(|(i, n)| format!("{n}={:#x}", vcpu.reg(i)))
+                .collect()
+        };
         lines.push(format!("regs: {}", line.join(" ")));
         let pc = vcpu.pc();
         if let Ok(b) = mem.read_vec(pc, 16) {

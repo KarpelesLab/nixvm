@@ -501,6 +501,36 @@ fn a_macos_root_runs_pipelines() {
     );
 }
 
+/// The Command Line Tools' shims (`NIXVM_DARWIN_ROOT=/` on a Mac with the
+/// CLT installed; skipping elsewhere): `/usr/bin/make`, `python3` and `git`
+/// find the real tool through `xcrun` and exec it — an arm64 program, on
+/// the shared region whose authenticated pointers are unsigned.
+#[test]
+fn a_macos_root_runs_the_command_line_tools() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    let root = Path::new(&root);
+    if !root
+        .join("Library/Developer/CommandLineTools/usr/bin/make")
+        .exists()
+    {
+        eprintln!("no Command Line Tools in the root; skipping");
+        return;
+    }
+    let _one = one_at_a_time();
+    let mem = 1 << 30;
+    let (code, out, err) = boot_with(root, &["/usr/bin/make", "--version"], mem);
+    assert_eq!(code, 0, "make: {err}");
+    assert!(out.starts_with("GNU Make"), "make: {out}");
+    let (code, out, err) = boot_with(root, &["/usr/bin/python3", "-c", "print(1)"], mem);
+    assert_eq!((code, out.as_str()), (0, "1\n"), "python3: {err}");
+    let (code, out, err) = boot_with(root, &["/usr/bin/git", "--version"], mem);
+    assert_eq!(code, 0, "git: {err}");
+    assert!(out.starts_with("git version"), "git: {out}");
+}
+
 /// `tests/darwin/signals.c` (handlers, `setitimer`, `SA_RESTART`,
 /// `sigaltstack`, `siglongjmp`, `sigwait`, signal-killed children) and
 /// `tests/darwin/procs.c` (`fork`, `posix_spawn` with file actions and
