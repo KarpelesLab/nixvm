@@ -14,52 +14,55 @@ ABI facts come from public documentation and Apple's open-source XNU, dyld
 and libSystem trees (apple-oss-distributions); nixvm's implementation is its
 own. Nothing from a macOS image is committed to this repository.
 
-## Where it stands (round 3, December 2026)
+## Where it stands (round 4, December 2026)
 
 **On a Mac, a real macOS userland runs**: with the host's own macOS 27.2
 (Darwin 27.2) install as a read-only root, on Hypervisor.framework, through
 the real `dyld`, the real arm64e shared cache (slid by nixvm, its
 authenticated pointers signed on the CPU) and libSystem's initialization —
-and, since round 3, with threads, libdispatch, Foundation and Swift
-concurrency:
+with threads, libdispatch, Foundation and Swift concurrency (round 3), and
+since round 4 signals with handlers, `fork`, `posix_spawn` and shells
+running pipelines:
 
 ```text
 nixvm run --root / -- /bin/echo hello          # hello, exit 0
-nixvm run --root / -- /bin/ls /                # the listing, exit 0 (ls -la too)
+nixvm run --root / -- /bin/ls -la /            # the listing, owners by name
 nixvm run --root / -- /usr/bin/uname -a        # Darwin nixvm 27.2.0 … arm64, exit 0
-nixvm run --root / -- /bin/sh -c 'echo $((1+2))'   # 3, exit 0 (sh execs bash)
+nixvm run --root / -- /bin/sh -c 'ls /bin | wc -l'          # 37
+nixvm run --root / -- /bin/sh -c 'echo hi | tr a-z A-Z'     # HI
+nixvm run --root / -- /bin/bash -c 'for i in 1 2 3; do echo $i; done | sort -r'
+nixvm run --root / -- /bin/bash -c 'sleep 0.2 & (exit 3) & wait %2; echo $?; wait'
+nixvm run --root / -- /usr/bin/env             # the environment
 nixvm run --root / -- /usr/bin/sw_vers         # ProductName: macOS … (Foundation, XPC in-process)
 nixvm run --root / -- /bin/date                # the date, exit 0
 nixvm run --root / -- /usr/bin/find /bin -name ls          # /bin/ls
 nixvm run --root / -- /usr/bin/plutil -p /System/Library/CoreServices/SystemVersion.plist
                                                # the dictionary (Swift async main on a CFRunLoop)
 nixvm run --root / -- /usr/bin/perl -e 'print 2'           # 2
-nixvm run --root / -- /Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9 -c 'print(1)'
-                                               # 1 (the CLT's Python; /usr/bin/python3 is a shim, below)
+nixvm run --root / -- /usr/bin/make --version  # GNU Make 3.81 (an xcrun shim: the CLT's arm64 make)
+nixvm run --root / -- /usr/bin/python3 -c 'print(1)'       # 1 (the shim, then the CLT's Python)
+nixvm run --root / -- /usr/bin/git --version   # git version 2.39.5 (Apple Git-154)
 nixvm run --root / -- ./threads                # tests/darwin/threads.c: pthreads + libdispatch
+nixvm run --root / -- ./signals                # tests/darwin/signals.c
+nixvm run --root / -- ./procs                  # tests/darwin/procs.c
 ```
 
 (A build with `--features darwin,rsemu`, codesigned with
 `tests/hvf.entitlements`; `NIXVM_DARWIN_ROOT=/ scripts/hvf-itest.sh
 --features darwin,rsemu darwin` runs these as tests: `a_macos_root_runs_echo`,
-`a_macos_root_runs_dispatch_tools`, and `threads_and_dispatch_run_on_a_macos_root`,
-which builds `tests/darwin/threads.c` with the Mac's clang as arm64e and as
-arm64.)
+`a_macos_root_runs_dispatch_tools`, `a_macos_root_runs_pipelines`,
+`a_macos_root_runs_the_command_line_tools`,
+`threads_and_dispatch_run_on_a_macos_root` and
+`signals_and_processes_run_on_a_macos_root`, the last two building
+`tests/darwin/*.c` with the Mac's clang as arm64e and as arm64.)
 
 What doesn't run yet, and why:
 
-- `/usr/bin/python3`, `/usr/bin/git` (the Command Line Tools' `xcrun`
-  shims; `/usr/bin/xcrun` itself runs): `dyld` restarts in the shared
-  cache's own `dyld` for them, through a pointer in that `dyld`'s data that
-  fails to authenticate (`blraa`; this CPU has no `FEAT_FPACCOMBINE`, so it
-  shows as a fault at the poisoned address). Something about how that part
-  of the cache is slid and signed — next to look at.
-- `ls -la` shows owners as numbers on a Mac's own `/`: a guest running as
-  root reads `/etc/master.passwd`, which the host keeps from the (non-root)
-  user nixvm runs as. An extracted root doesn't have this.
 - Two real-root VMs at once in one host process: a second one's `dyld`
   sometimes finds no shared cache (`dyld cache '(null)' not loaded`); the
   tests run one at a time. Not understood yet.
+- Messages between processes (a port right sent to another task), port
+  death notifications, `EVFILT_VNODE`: below.
 
 | | |
 | --- | --- |
@@ -67,18 +70,19 @@ What doesn't run yet, and why:
 | Loader | program at its own addresses (no ASLR), `dyld` slid just above it, 16 KiB-page commpage at `0xFFFFFC000`, dyld's startup stack (`src/darwin/load.rs`) |
 | Entry | arm64 `svc #0x80`, `x16` the call, `PSTATE.C` errors, two-register returns; on HVF (a Mac) or rsemu's AArch64 core (`src/kernel/darwin/`) |
 | CPU | HVF: `TPIDRRO_EL0`, pointer authentication with per-process keys (`EnIA`/`EnIB`/`EnDA`/`EnDB`, `TBI0`/`TBID0` as XNU), arm64e slices preferred; an arm64 program runs with the arm64e `dyld` and only the B key on (return addresses), as XNU; rsemu: arm64 only |
-| Shared region | `shared_region_check_np`, `shared_region_map_and_slide_2_np`: one region per VM, slide info v2/v3/v5 applied page by page as pages are first touched, authenticated pointers signed by the CPU (`src/darwin/cache.rs`, `src/kernel/darwin/region.rs`) |
+| Shared region | `shared_region_check_np`, `shared_region_map_and_slide_2_np`: two regions per VM (arm64e tasks': authenticated pointers signed by the CPU; arm64 tasks': the same pointers unsigned), slide info v2/v3/v5 applied page by page as pages are first touched (`src/darwin/cache.rs`, `src/kernel/darwin/region.rs`) |
 | Mach IPC | per-task port name spaces (receive, send, send-once, dead names), `mach_msg`/`mach_msg2` with inline data, port, OOL and OOL-port descriptors, reply ports, audit trailers; a kernel MIG server for the host, task, thread, clock, semaphore and bootstrap ports (`ipc.rs`, `msg.rs`, `mig.rs`) |
-| Processes | `execve` of Mach-O programs (and from Darwin to ELF); PIDs shown one up (PID 1 is launchd's) |
+| Processes | `fork`, `vfork` (the child told by `x1` = 1), `posix_spawn`/`posix_spawnp` of a new process (file actions `open`/`close`/`dup2`/`inherit`/`chdir`/`fchdir`; `SETPGROUP`, `SETSID`, `SETSIGMASK`, `SETSIGDEF`, `CLOEXEC_DEFAULT`, `SETEXEC`; exec errors returned to the caller), `execve` of Mach-O programs from any task (and from Darwin to ELF), `wait4`/`waitid` with Darwin statuses, process groups and sessions; a forked process gets its own port name space (its task and thread ports under the names the parent knew), the VM's bootstrap port, libpthread's registration, no kqueues; PIDs shown one up (PID 1 is launchd's) (`kernel/darwin/process.rs`) |
+| Signals | `sigaction` with libSystem's trampoline (`sa_tramp`), XNU's arm64 frame (`siginfo`, `ucontext`, `mcontext64`: exception, thread and NEON state) and the trampoline's call (`handler`, `infostyle`, `sig`, `siginfo`, `ucontext`, token), `__sigreturn` with its token, `SA_SIGINFO`/`SA_RESTART`/`SA_ONSTACK`/`SA_NODEFER`/`SA_RESETHAND`, `sigaltstack`, `sigsuspend`, `sigwait`, `sigpending`, `kill`/`__pthread_kill`/`raise`, `setitimer`/`getitimer`, `__semwait_signal` (`nanosleep`), fault signals; delivery, masks and default actions are the kernel's (`kernel/darwin/signal.rs`) |
 | Threads | `bsdthread_register` (libpthread's entry points, `pthread_t` size, TSD and thread-self offsets; the features: dispatch function, fine priorities, `bsdthread_ctl`, maintenance/default QoS, kevent and workloop workqueues), `bsdthread_create` (a clone at `thread_start` with the registers and TSD libpthread's contract says), `bsdthread_terminate`, `__pthread_kill` (the thread a port names), `proc_info` thread names (`kernel/darwin/thread.rs`) |
 | Waits | real blocking on nixvm's futex machinery: `ulock_wait`/`ulock_wait2`/`ulock_wake` (compare-and-wait, unfair locks with their waiters count, 64-bit and shared words, `ULF_NO_ERRNO`), `psynch_cv*` (libpthread's condition variables), Mach semaphores (`semaphore_wait`/`timedwait`/`signal`/`signal_all`/`wait_signal`), `mach_msg` receives (with `MACH_RCV_TIMEOUT`), `kevent`, `mach_wait_until`, `clock_sleep_trap` (`wait.rs`, `psynch.rs`) |
 | Workqueue | `workq_open`, `workq_kernreturn` (`REQTHREADS`, `THREAD_RETURN`, `THREAD_KEVENT_RETURN`, `THREAD_WORKLOOP_RETURN`, `SETUP_DISPATCH`, …): threads at `start_wqthread`, parked when idle and handed the next request (`workq.rs`) |
-| kqueue | `kqueue`, `kevent`, `kevent64`, `kevent_qos` with `EVFILT_USER`, `EVFILT_TIMER`, `EVFILT_READ`/`WRITE`, `EVFILT_MACHPORT` (ports and port sets); the workqueue kqueue's events go to workqueue threads (one event manager at a time); `kevent_id` workloops: thread requests, sync wait/wake, debounce (`ESTALE`), ownership (`kqueue.rs`, `workloop.rs`) |
-| BSD calls | ~130 numbers: files (`open`/`openat`/`read`/`write`/`pread`/`stat64`/`fstat64`/`lstat64`/`fstatat64`/`getdirentries64`/`readlink`/…), descriptors (`dup`/`dup2`/`pipe`/`fcntl` incl. `F_GETPATH`/`ioctl` tty basics), memory (`mmap` 16 KiB-aligned, `munmap`, `mprotect`, `msync`), identity, `kill`, `wait4`, `sigprocmask`, `sigaction` (`SIG_DFL`/`SIG_IGN`), `getrlimit`, `gettimeofday`, `getentropy`, `sysctl`/`sysctlbyname` (the release from the root's `SystemVersion.plist`), `proc_info` (the caller's BSD info, unique identifiers, path), `csops`, `issetugid`, `thread_selfid`, `__mac_syscall("AMFI")` (dyld's policy), `posix_spawn` with `POSIX_SPAWN_SETEXEC`, `abort_with_payload` |
+| kqueue | `kqueue`, `kevent`, `kevent64`, `kevent_qos` with `EVFILT_USER`, `EVFILT_TIMER`, `EVFILT_READ`/`WRITE`, `EVFILT_MACHPORT` (ports and port sets), `EVFILT_PROC` (`NOTE_EXIT`, `NOTE_EXITSTATUS`), `EVFILT_SIGNAL`; the workqueue kqueue's events go to workqueue threads (one event manager at a time); `kevent_id` workloops: thread requests, sync wait/wake, debounce (`ESTALE`), ownership (`kqueue.rs`, `workloop.rs`) |
+| BSD calls | ~150 numbers: files (`open`/`openat`/`read`/`write`/`pread`/`stat64`/`fstat64`/`lstat64`/`fstatat64`/`getdirentries64`/`readlink`/…), descriptors (`dup`/`dup2`/`pipe`/`fcntl` incl. `F_GETPATH`/`ioctl` tty basics), memory (`mmap` 16 KiB-aligned, `munmap`, `mprotect`, `msync`), identity, the process and signal calls above, `getrlimit`, `gettimeofday`, `getentropy`, `sysctl`/`sysctlbyname` (the release from the root's `SystemVersion.plist`), `proc_info` (the caller's BSD info, unique identifiers, path), `csops`, `issetugid`, `thread_selfid`, `__mac_syscall("AMFI")` (dyld's policy), `abort_with_payload` |
 | Mach traps | `task_self`, `thread_self`, `host_self`, `mach_reply_port`, `thread_get_special_reply_port`, port allocate/construct/deallocate, port set members (insert/move/extract), `mach_msg`/`mach_msg2`, `mk_timer_*` (timer ports), semaphores, `mach_vm_allocate`/`_map`/`_deallocate`/`_protect`, `mach_absolute_time`, `mach_timebase_info`, `mach_wait_until`, `clock_sleep_trap`, `swtch_pri`/`thread_switch`, `pid_for_task` |
 | Platform calls | `thread_set_tsd_base` (`TPIDRRO_EL0`), cache maintenance |
-| Tested by | `tests/darwin.rs`: a static `LC_UNIXTHREAD` program and an `LC_MAIN` program run through a stand-in dyld (`tests/darwin/dyld.S`), built at test time with `clang -target arm64-apple-macos13` + `ld64.lld`, checking ~35 calls' results; `NIXVM_DARWIN_ROOT=<root>` runs real tools, and on a Mac (`/`) `tests/darwin/threads.c` |
-| Not yet | signals with handlers, `fork`/`posix_spawn` of a new process, messages between tasks, notifications (no-more-senders, dead-name, send-once), `EVFILT_PROC`/`SIGNAL`/`VNODE` (taken, never fire), psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, `getattrlist`, sockets, x86-64 Darwin, PAuth on rsemu |
+| Tested by | `tests/darwin.rs`: a static `LC_UNIXTHREAD` program and an `LC_MAIN` program run through a stand-in dyld (`tests/darwin/dyld.S`), built at test time with `clang -target arm64-apple-macos13` + `ld64.lld`, checking ~35 calls' results; `NIXVM_DARWIN_ROOT=<root>` runs real tools and shell pipelines, and on a Mac (`/`) `tests/darwin/threads.c`, `signals.c` and `procs.c` |
+| Not yet | messages between tasks (port rights sent to another process), notifications (no-more-senders, dead-name, send-once), `EVFILT_VNODE` (taken, never fires), `NOTE_FORK`/`NOTE_EXEC`, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `POSIX_SPAWN_RESETIDS`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, `getattrlist`, sockets, x86-64 Darwin, PAuth on rsemu |
 
 Run one:
 
@@ -131,8 +135,9 @@ system-call surface:
 
 - **`ProcInfo::darwin`** (`Option<Box<darwin::Task>>`): `None` for a Linux
   task. It carries what only a Darwin task has: its Mach port names, its
-  thread port, a per-thread scratch area. A `fork`/`clone` copies it with
-  the rest of `ProcInfo`.
+  thread port, a per-thread scratch area. A new thread shares its
+  process's port names and state; a forked process gets its own
+  (Processes, below).
 - **Entry.** The backend reports an `svc` (any immediate) as for Linux. In
   `Kernel::service_exit` a Darwin task's call goes to
   `Kernel::darwin_enter`, which reads `x16`/`x0`–`x7` and returns either the
@@ -267,10 +272,16 @@ last "file" (fd -1) is dyld's dynamic config data, from its own memory.
 
 What nixvm does (`src/kernel/darwin/region.rs`):
 
-- **One region per VM** (`Kernel::darwin_region`), made by the first
-  process that maps it; every later Darwin process gets the same mappings
-  at its first `shared_region_check_np`, as XNU maps the region at exec.
-  The cache sits at its link address, slid by 0 (nixvm gives no ASLR).
+- **Two regions per VM** (`Kernel::darwin_region`), each made by the
+  first process of its kind that maps it; every later Darwin process of
+  that kind gets the same mappings at its first `shared_region_check_np`,
+  as XNU maps the region at exec. The kinds are XNU's (it keys regions by
+  CPU subtype): an arm64e task's region has its authenticated pointers
+  signed; an arm64 task's has them unsigned — such a task runs with `EnIA`
+  off, so its `blraa` (in the shared cache's code, which is arm64e) branches
+  to the pointer as it is. (The Command Line Tools' tools are arm64: an
+  arm64e `xcrun` shim exec'ing one needs both.) The cache sits at its link
+  address, slid by 0 (nixvm gives no ASLR).
 - Read-only and executable mappings map the file's own page cache.
 - Each **slid** mapping is an object of its own whose pages come from a
   `PageSource` that reads the file and applies the slide info to each
@@ -342,7 +353,8 @@ when due (looked at by whoever receives from them, who wakes for the next
 deadline). A null port in a MIG reply keeps its send type (MIG clients
 check it); `host_get_special_port(HOST_PORT)` is the host port.
 
-Not yet: messages between tasks (with `fork`/`posix_spawn`), notifications
+Not yet: messages between tasks (a forked process has its own space, and
+nothing sends a right from one to another yet), notifications
 (no-more-senders, dead-name, send-once), vouchers; the bootstrap port
 answers launchd's XPC routines with "unknown service", so programs that
 need a daemon (cfprefsd, …) take their in-process fallbacks.
@@ -405,6 +417,101 @@ need a daemon (cfprefsd, …) take their in-process fallbacks.
   libdispatch receives it itself — so messages are never copied into event
   buffers.
 
+### Signals
+
+`src/kernel/darwin/signal.rs`. Which signals are pending, blocked, caught
+or ignored, and when one is delivered (at a system call's end, or a fault),
+is the kernel's own machinery's, in Linux numbers; Darwin's numbers,
+`sigset_t`s and `sigaction` flags are translated at the boundary
+(`abi::signal_to_linux`, `sa_flags_to_linux`, `si_code_from_linux`).
+
+- **`sigaction`**: libSystem passes `struct __sigaction` with `sa_tramp`,
+  its `_sigtramp` (signed: its code is stripped). The handler is recorded
+  as a Linux one whose restorer is the trampoline. The old action reads
+  back Darwin's way, flags included.
+- **The frame** is XNU's `sendsig` for arm64 (`bsd/dev/arm/unix_signal.c`):
+  below a 128-byte red zone (or at the top of the alternate stack, for an
+  `SA_ONSTACK` handler not already on it), 16-aligned, `struct
+  user_sigframe64` — a 104-byte `siginfo` (Darwin signal number, `si_code`
+  — 0 for a signal a process sent, as XNU leaves it — the sender's PID,
+  `si_addr` the fault address or the pc), the 56-byte `ucontext`
+  (`uc_onstack`, the mask to restore, the stack, `uc_mcsize` 816,
+  `uc_mcontext`), and the 816-byte `mcontext64` (exception state with the
+  fault's address and syndrome; the thread state `x0`–`x28`, `fp`, `lr`,
+  `sp`, `pc`, `cpsr`; the NEON state). The trampoline starts with `x0` the
+  handler, `x1` `UC_TRAD` or `UC_FLAVOR` (`SA_SIGINFO`), `x2` the signal,
+  `x3`/`x4` the `siginfo` and `ucontext`, `x5` the token.
+- **Pointer authentication**: XNU signs the thread state it writes with the
+  process's keys (`machine_thread_state_convert_to_user`), unless the thread
+  has no JOP, when it says `__DARWIN_ARM_THREAD_STATE64_FLAGS_NO_PTRAUTH`
+  and writes plain values. nixvm writes every frame that second way:
+  libSystem's accessors (`__darwin_arm_thread_state64_get_pc`/`set_pc_fptr`
+  and the rest) honour the flag, so a handler that reads or moves the pc
+  works either way, and nothing has to sign with the process's keys in the
+  kernel. `sigreturn` takes a state with the flag as it is and strips the
+  codes from one a program signed (an IB-signed `lr` kept).
+- **`__sigreturn(uctx, infostyle, token)`** restores the registers, NEON
+  state and mask from the `ucontext` the trampoline hands back.
+  `UC_SET_ALT_STACK`/`UC_RESET_ALT_STACK` (`siglongjmp` leaving a handler on
+  the alternate stack) need nothing: whether a thread is on its alternate
+  stack is where its stack pointer is. **The token**: each thread has a
+  random value; the frame's token is the `ucontext` address XORed with it,
+  and once a process's first `sigaction` with a handler asked for it
+  (`SA_VALIDATE_SIGRETURN_FROM_SIGTRAMP`, which libSystem sets), a
+  `sigreturn` with a different one fails (`EINVAL`), as XNU's
+  `ps_sigreturn_validation` decides.
+- `sigaltstack` (Darwin's `stack_t`: `ss_sp`, `ss_size`, `ss_flags`;
+  `MINSIGSTKSZ` 32 KiB), `sigsuspend` (the mask by value), `__sigwait`,
+  `sigpending`, `setitimer`/`getitimer` (Darwin's `timeval` has an `int`
+  `tv_usec`), `__semwait_signal` as libSystem's `nanosleep` uses it (a
+  sleep that ends `ETIMEDOUT`, or `EINTR`), `kill`, `__pthread_kill`
+  (`raise`); `SA_RESTART` restarts a call by its `svc` again, as on Linux.
+
+### Processes
+
+`src/kernel/darwin/process.rs`.
+
+- **`fork`** is the kernel's (`do_clone`: memory copy-on-write — the shared
+  region's mappings with it — descriptors copied), then a Darwin state of
+  the child's own: a fresh port name space with its task and thread ports
+  under the names the parent's thread knew them by (libSystem's cached
+  `mach_task_self_` and the TSD's thread port stay right until its `atfork`
+  handlers look again), the VM's bootstrap port, libpthread's
+  registration, and none of the parent's workqueue, kqueues or workloops
+  (XNU's child has no kqueues). libSystem's wrapper tells the child by
+  `x1` = 1 (`x0` 0); the parent gets 0 there and the child's PID. `vfork`
+  is `fork` (the kernel gives a vfork child a copy, as QEMU does).
+- **`posix_spawn` of a new process** forks the same way, but the child
+  starts back at the caller's `svc` with `x16` a number only a spawn child
+  answers (`SPAWN_CONTINUE`), which does in the child what XNU does before
+  the new image runs: `SETSID`, `SETPGROUP`, the file actions in order
+  (`open` at its descriptor, `close`, `dup2` — onto itself clearing
+  close-on-exec — `inherit`, `chdir`, `fchdir`), `CLOEXEC_DEFAULT` (all but
+  the actions' descriptors closed at exec), `SETSIGMASK`, `SETSIGDEF`; then
+  the `execve`, through the embedder's policy as any other. The caller
+  waits until the child has exec'd (its PID then goes to `*pid`) or
+  failed: then the error is the caller's, and the child ends at once with
+  no `SIGCHLD` and is reaped, so the caller sees no child — what XNU's
+  `posix_spawn` reports. libSystem's `posix_spawnp` walks `PATH` itself.
+  (`SETEXEC` is an `execve`.)
+- `wait4` statuses and `waitid`'s `siginfo` carry Darwin's signal numbers;
+  `waitid`'s options are translated (`WEXITED` 4, `WSTOPPED` 8,
+  `WCONTINUED` 0x10, `WNOWAIT` 0x20). Process groups and sessions
+  (`setpgid`, `getpgid`, `setsid`, `getsid`, `kill(-pgrp)`) are the
+  kernel's, PIDs shifted.
+- **kqueue**: `EVFILT_PROC` watches a Darwin process (`NOTE_EXIT`, and its
+  wait status with `NOTE_EXITSTATUS`; the knote goes with `EV_EOF`, as
+  XNU's); `EVFILT_SIGNAL` counts the signals sent to the process (caught,
+  ignored or blocked, as XNU counts them). A waiter on them looks again
+  every 10 ms, as one on descriptors does. libdispatch's
+  `DISPATCH_SOURCE_TYPE_PROC` and `_SIGNAL` work through them.
+- **The user database**: a guest running as root reads `/etc/master.passwd`
+  (`getpwuid`), which a Mac keeps from the user nixvm runs as. On such a
+  root (unreadable `master.passwd`, readable `passwd`) nixvm puts a stand-in
+  in the root's writable layer, made from `/etc/passwd` with no password
+  hashes, `0600` and root's as the guest sees it, so `ls -l` and `id` show
+  names (`darwin::stand_in_master_passwd`).
+
 ### Process IDs
 
 dyld and libSystem take a process whose `getpid()` is 1 for launchd (dyld
@@ -427,14 +534,14 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
    `kevent_id` workloops. Left: psynch mutexes and read/write locks (unused
    by this macOS's libpthread), workqueue narrowing, idle-thread timeouts,
    cooperative workqueues, QoS overrides.
-4. *(mostly done, round 3)* **kqueue/kevent/kevent64**: `EVFILT_USER`,
-   `TIMER`, `READ`/`WRITE` (through `poll`'s readiness; a waiter looks again
-   every 10 ms rather than being woken by the descriptor), `MACHPORT`. Left:
-   `PROC`, `SIGNAL`, `VNODE` (taken, never fire).
-5. **Signals**: Darwin signal frames (`ucontext`/`mcontext` with
-   `__darwin_arm_thread_state64`, the trampoline from `sigaction`'s
-   `sa_tramp`), `sigreturn` (184) with its token, `sigaltstack`, signal
-   numbers in `siginfo`, `wait4` statuses (done).
+4. *(mostly done, rounds 3 and 4)* **kqueue/kevent/kevent64**:
+   `EVFILT_USER`, `TIMER`, `READ`/`WRITE` (through `poll`'s readiness; a
+   waiter looks again every 10 ms rather than being woken by the
+   descriptor), `MACHPORT`, `PROC` (`NOTE_EXIT`), `SIGNAL`. Left: `VNODE`
+   (taken, never fires), `NOTE_FORK`/`NOTE_EXEC`.
+5. *(done, round 4)* **Signals**: above. Left: `SIGEMT`/`SIGINFO` (no Linux
+   signal carries them: `sigaction` reports the default, `kill` refuses
+   them), signing the frame's thread state with the process's keys.
 6. **Files and structs**: `getattrlist`/`getattrlistbulk`/`fgetattrlist`,
    `statfs64`/`getfsstat64` (`struct statfs` with `f_mntonname`), `fsgetpath`,
    `pathconf`, `xattr` calls (Darwin's `position`/`options`), `chflags`,
@@ -447,9 +554,9 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
    (Done in round 3: the caller's `PROC_PIDTBSDINFO`/`SHORTBSDINFO`/
    `UNIQIDENTIFIERINFO`/`PATHINFO`, and the version strings from the root's
    `SystemVersion.plist`.)
-8. **Processes**: `fork` (child sees `x1` = 1), `vfork`, `execve` (Mach-O,
-   and across personalities), `posix_spawn` with its attributes and file
-   actions, `waitid`, `getrusage` (done), `setpriority`, `process_policy`.
+8. *(mostly done, round 4)* **Processes**: above. Left: messages and port
+   rights between processes (the child's special ports from the parent's),
+   `POSIX_SPAWN_RESETIDS`, fileports, `setpriority`, `process_policy`.
 9. **Networking**: sockets with `sockaddr` `sa_len` bytes, Darwin socket
    options and `MSG_*`/`SOCK_*` values, `connectx`, `recvmsg_x`, `necp`
    stubs, and `mDNSResponder` absence (DNS through `/etc/resolv.conf`).
@@ -482,10 +589,20 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   darwin,rsemu --test darwin` (on a Mac: `NIXVM_DARWIN_ROOT=/
   scripts/hvf-itest.sh --features darwin,rsemu darwin`) runs `echo`, `ls /`,
   `uname -a`, `sh -c`, then `sw_vers`, `date`, `find`, `plutil` and `perl`,
-  and on a Mac builds `tests/darwin/threads.c` (pthreads, `os_unfair_lock`,
-  condition variables with a timeout, a read/write lock, libdispatch groups,
-  `dispatch_after`, semaphores, a serial queue, `dispatch_apply`) as arm64e
-  and arm64 and runs it. The real-root tests run one at a time.
+  shell pipelines and background jobs (`sh`, `bash`, `ls | wc`, `tr`,
+  `sort`, `env`, `wait`), the Command Line Tools' shims (`make`, `python3`,
+  `git`) when installed, and on a Mac builds `tests/darwin/threads.c`
+  (pthreads, `os_unfair_lock`, condition variables with a timeout, a
+  read/write lock, libdispatch groups, `dispatch_after`, semaphores, a
+  serial queue, `dispatch_apply`), `signals.c` (handlers with `siginfo` and
+  the interrupted pc, `setitimer` and `sigsuspend`, a read restarted by
+  `SA_RESTART` and one interrupted without, `sigaltstack`, `siglongjmp`,
+  `sigpending`/`sigwait`, `usleep`, children killed by signals, `SIGCHLD`)
+  and `procs.c` (`fork`, `posix_spawn` with file actions and attributes,
+  `posix_spawnp`, a failing spawn, `CLOEXEC_DEFAULT`, `waitid`, a process
+  group killed, `EVFILT_PROC`/`EVFILT_SIGNAL` directly and as dispatch
+  sources) as arm64e and arm64 and runs them. The real-root tests run one
+  at a time.
 
 ### Milestones
 
@@ -499,5 +616,8 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
 5. *(done, round 3, on HVF)* Threads, waits, libdispatch, kqueues,
    workloops, port sets, timer ports: `sw_vers`, `date`, `find`, `plutil`,
    `perl`, the CLT's `python3.9`, and `tests/darwin/threads.c`.
-6. Signals with handlers, `fork`/`posix_spawn`, messages between tasks:
-   shells running pipelines of Darwin tools, `xcrun` shims, `make`.
+6. *(done, round 4, on HVF)* Signals with handlers, `fork`/`posix_spawn`:
+   shells running pipelines of Darwin tools and background jobs, the
+   `xcrun` shims (`make`, `python3`, `git`), `tests/darwin/signals.c` and
+   `procs.c`.
+7. Messages and port rights between processes, port notifications.
