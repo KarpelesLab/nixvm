@@ -537,8 +537,11 @@ impl Kernel {
     /// worker. In that case block the call so the scheduler retries it.
     pub(super) fn proc_fd_link(&self, cx: &mut ServiceCtx, abs: &str) -> Option<String> {
         let rest = abs.strip_prefix("/proc/")?;
-        let (who, tail) = rest.split_once('/')?;
         let me = self.visible_pid(cx, cx.cur.tgid).to_string();
+        if rest == "self" {
+            return Some(me);
+        }
+        let (who, tail) = rest.split_once('/')?;
         if who != "self" && who != "thread-self" && who != me {
             // Another process's program, for a reader that may trace it (a
             // debugger attaching by pid finds the binary there).
@@ -556,7 +559,7 @@ impl Kernel {
                 .flatten()
                 .map(|p| &p.info)
                 .find(|i| !i.is_thread && self.visible_pid(cx, i.tgid) == pid)?;
-            if !self.may_ptrace(cx, info) || matches!(info.run, super::RunState::Zombie(_)) {
+            if !self.may_trace_proc(cx, info) || matches!(info.run, super::RunState::Zombie(_)) {
                 return None;
             }
             if tail == "exe" {
@@ -599,19 +602,27 @@ impl Kernel {
         &self,
         cx: &ServiceCtx,
         maps_of: Option<u32>,
-    ) -> Vec<crate::fs::ProcTask> {
+        protected: Option<u32>,
+    ) -> Result<Vec<crate::fs::ProcTask>, i64> {
         use super::RunState;
         let sh = self.shared.lock().unwrap();
         let describe = |info: &super::ProcInfo| {
+            let pid = self.visible_pid(cx, info.tgid) as u32;
+            if pid == 0 {
+                return Ok(None);
+            }
+            let traceable = self.may_trace_proc(cx, info);
+            if protected == Some(pid) && !traceable {
+                return Err(err(Errno::EACCES));
+            }
             let (owner, status_ids, id_files) = {
                 let users = self.users.lock().unwrap();
                 let (owner, ids) = Self::task_ids(&users, cx.cur.ns.user, info);
                 let (u, g, s) = users.identity_files(info.ns.user);
                 (owner, ids, [u, g, s])
             };
-            let pid = self.visible_pid(cx, info.tgid);
-            (pid != 0).then(|| crate::fs::ProcTask {
-                pid: pid as u32,
+            Ok(Some(crate::fs::ProcTask {
+                pid,
                 oom_score_adj: info
                     .oom_score_adj
                     .load(std::sync::atomic::Ordering::Relaxed),
@@ -634,39 +645,41 @@ impl Kernel {
                 id_files,
                 cgroup: self.cgroup_line(cx, info.pid),
                 sandbox: sandbox_of(info),
-                syscall: if info.parked || info.run != RunState::Running {
+                syscall: if !traceable {
+                    String::new()
+                } else if info.parked || info.run != RunState::Running {
                     syscall_line(info)
                 } else {
                     "running\n".to_string()
                 },
-                auxv: if self.may_ptrace(cx, info) {
+                auxv: if traceable {
                     info.auxv.clone()
                 } else {
                     Vec::new()
                 },
-                // Its mappings, read from its address space when that is free
-                // (a stopped tracee's is; a running one's may be busy). Only
-                // when they are what's being read: rendering every traceable
-                // task's on each /proc access made all of them take seconds
-                // among Chromium's processes, whose reservations are huge.
-                maps: if maps_of == Some(pid as u32)
+                // Memory sorts before the task list. Retry the syscall
+                // if a concurrent reader holds it instead of reporting EOF.
+                maps: if maps_of == Some(pid)
                     && info.mm != cx.cur.mm
-                    && self.may_ptrace(cx, info)
+                    && traceable
+                    && let Some(space) = sh.spaces.get(info.mm)
                 {
-                    sh.spaces
-                        .get(info.mm)
-                        .and_then(|space| space.try_lock().ok().map(|m| Self::render_maps(cx, &m)))
-                        .unwrap_or_default()
+                    let m = space.try_lock().map_err(|_| err(Errno::EAGAIN))?;
+                    Self::render_maps(cx, &m)
                 } else {
                     String::new()
                 },
-            })
+            }))
         };
-        let others = sh.procs.iter().flatten().map(|p| &p.info);
-        others
+        sh.procs
+            .iter()
+            .flatten()
+            .map(|p| &p.info)
+            // SMP leaves an in-flight stand-in for the current task.
+            .filter(|info| info.pid != cx.cur.pid)
             .chain([&cx.cur])
             .filter(|info| !info.is_thread)
-            .filter_map(describe)
+            .filter_map(|info| describe(info).transpose())
             .collect()
     }
 

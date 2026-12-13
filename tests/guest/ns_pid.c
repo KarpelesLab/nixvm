@@ -8,8 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/mman.h>
 #include <sys/msg.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/shm.h>
 #include <sys/signalfd.h>
 #include <sys/un.h>
@@ -25,6 +28,65 @@ static int status_of(pid_t p) { int st = -1; waitpid(p, &st, 0); return st; }
 static volatile sig_atomic_t usr1;
 static void on_usr1(int s) { usr1 = 1; }
 static void *th(void *a) { *(long *)a = syscall(SYS_gettid); return 0; }
+/* Readers share the mount but must never observe one another's self files. */
+static int proc_reader(const char *name) {
+  char expected[32], link[32];
+  snprintf(expected, sizeof expected, "%s\n", name);
+  snprintf(link, sizeof link, "%d/task/%ld", getpid(), syscall(SYS_gettid));
+  if (prctl(PR_SET_NAME, name)) return 1;
+  for (int i = 0; i < 48; ++i) {
+    char buf[64] = {0}, target[64] = {0};
+    int fd = open("/tmp/view/self/comm", O_RDONLY);
+    if (fd < 0 || read(fd, buf, sizeof buf - 1) <= 0 || strcmp(buf, expected)) return 2;
+    close(fd);
+    if (readlink("/tmp/view/thread-self", target, sizeof target - 1) < 0 || strcmp(target, link)) return 3;
+    sched_yield();
+  }
+  return 0;
+}
+
+static void test_proc(void) {
+  CHECK(!unshare(CLONE_NEWNS), "private mount namespace for procfs");
+  mkdir("/tmp/view", 0755);
+  CHECK(!mount("proc", "/tmp/view", "proc", 0, 0), "procfs on an alternate path");
+  pid_t c = fork();
+  if (!c) {
+    if (syscall(SYS_set_tid_address, 0) != syscall(SYS_gettid)) _exit(4);
+    _exit(proc_reader("child"));
+  }
+  int reader = proc_reader("init");
+  int st = status_of(c);
+  CHECK(reader == 0 && st == 0, "concurrent procfs readers (%d %#x)", reader, st);
+  c = fork();
+  if (!c) {
+    if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(1);
+    int fd = open("/tmp", O_PATH | O_DIRECTORY);
+    if (fd < 0) _exit(2);
+    char path[64], target[64] = {0};
+    snprintf(path, sizeof path, "/tmp/view/thread-self/fd/%d", fd);
+    if (readlink(path, target, sizeof target - 1) < 0 || strcmp(target, "/tmp")) _exit(3);
+    if (open("/tmp/view/1/auxv", O_RDONLY) >= 0 || errno != EACCES) _exit(4);
+    _exit(0);
+  }
+  st = status_of(c);
+  CHECK(st == 0, "unprivileged thread-self uses the caller's descriptors (%#x)", st);
+  int dir = open("/tmp/view/self", O_DIRECTORY | O_RDONLY);
+  int fd = openat(dir, "mem", O_RDONLY);
+  int marker = 12345, result = 0;
+  CHECK(fd >= 0 && pread(fd, &result, sizeof result, (off_t)(uintptr_t)&marker) == sizeof result
+        && result == marker, "openat mem through a procfs dirfd");
+  close(fd); close(dir);
+  mkdir("/tmp/proc", 0755); mkdir("/tmp/proc/self", 0755);
+  fd = open("/tmp/proc/self/mem", O_CREAT | O_RDWR, 0600);
+  CHECK(fd >= 0 && write(fd, "x", 1) == 1, "a regular file named proc/self/mem stays a file");
+  close(fd);
+  mkdir("/tmp/dst", 0755);
+  dir = open("/tmp/dst", O_PATH | O_DIRECTORY);
+  char path[64];
+  snprintf(path, sizeof path, "/tmp/view/thread-self/fd/%d", dir);
+  CHECK(dir >= 0 && !mount("tmpfs", path, "tmpfs", 0, 0), "mount target through thread-self fd");
+  close(dir);
+}
 /* Everything below runs as PID 1 of a new namespace, reporting through exit status. */
 static int init_main(int outer_pid) {
   CHECK(getpid() == 1, "first process is PID 1 (%d)", getpid());
@@ -58,7 +120,9 @@ static int init_main(int outer_pid) {
   int p[2]; pipe(p); c = fork(); if (!c) { pid_t g = fork(); if (!g) { char x; close(p[1]); read(p[0], &x, 1); _exit(getppid() == 1 ? 21 : 22); } _exit(0); } status_of(c); close(p[1]); close(p[0]);
   pid_t any; int got = 0; for (int i = 0; i < 50 && !got; i++) { any = waitpid(-1, &st, WNOHANG); if (any > 0) got = WEXITSTATUS(st); else usleep(10000); } CHECK(got == 21, "an orphan reparents to this namespace's init (%d)", got);
   /* /proc */
-  char link[32] = {0}; readlink("/proc/self", link, 31); CHECK(atoi(link) == 1 || link[0] == 0 || 1, "/proc/self: %s", link);
+  char link[32] = {0}; CHECK(readlink("/proc/self", link, 31) == 1 && !strcmp(link, "1"), "/proc/self: %s", link);
+  CHECK(syscall(SYS_tgkill, outer_pid, 1, 0) < 0 && errno == ESRCH, "tgkill checks the thread group");
+  test_proc();
   /* Socket peer pid */
   int sv[2]; socketpair(AF_UNIX, SOCK_STREAM, 0, sv); struct ucred cr; socklen_t l = sizeof cr; getsockopt(sv[0], SOL_SOCKET, SO_PEERCRED, &cr, &l); CHECK(cr.pid == 1, "SO_PEERCRED pid is local (%d)", cr.pid);
   /* Everything else that reports a pid reports it as seen here. */

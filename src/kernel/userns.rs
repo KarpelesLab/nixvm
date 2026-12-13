@@ -659,23 +659,14 @@ impl Kernel {
         else {
             return None;
         };
-        // (What the task sees is the end of the path: no "/proc/" in it, none
-        // there.)
-        if !path.contains("/proc/") {
-            return None;
-        }
-        {
+        let rest = {
             let mut vfs = self.vfs_for(cx);
-            if vfs.fs_type_at(path) != Some("proc") {
-                return None;
-            }
+            let rest = vfs.proc_path(path)?.to_owned();
             if let Err(e) = vfs.check_write(path) {
                 return Some(super::io_errno(&e));
             }
-        }
-        let inside = Self::as_seen_from_root(cx, path);
-        // The proc mount can be anywhere; a container mid-setup has it at /oldroot/proc.
-        let rest = &inside[inside.rfind("/proc/")? + "/proc/".len()..];
+            rest
+        };
         if let Some(name @ ("hostname" | "domainname")) = rest.strip_prefix("sys/kernel/") {
             return Some(self.write_uts_file(cx, name == "domainname", buf, count, mem));
         }
@@ -711,7 +702,7 @@ impl Kernel {
             let task = match target {
                 None => &cx.cur,
                 Some(pid) => match sh.procs.iter().flatten().find(|p| p.info.pid == pid) {
-                    Some(p) if self.may_ptrace(cx, &p.info) => &p.info,
+                    Some(p) if self.may_trace_proc(cx, &p.info) => &p.info,
                     Some(_) => return Some(err(Errno::EPERM)),
                     None => return Some(err(Errno::ESRCH)),
                 },

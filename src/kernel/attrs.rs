@@ -1170,6 +1170,11 @@ impl Kernel {
             cx.cur.robust_list = a[0];
             return 0;
         }
+        if let Some(target) = super::procx::find_proc(sh, cx, a[0] as i32)
+            && !self.may_ptrace(cx, target)
+        {
+            return err(Errno::EPERM);
+        }
         let head = match with_task(sh, cx, a[0], |p| p.robust_list) {
             Ok(h) => h,
             Err(e) => return e,

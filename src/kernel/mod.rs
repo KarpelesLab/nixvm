@@ -1943,6 +1943,9 @@ pub(super) struct ServiceCtx {
     /// The current task's per-process state (was `Kernel::cur`). Swapped/`take`n
     /// out of [`Kernel::procs`] for the slice and written back when it ends.
     cur: ProcInfo,
+    /// Live procfs data prepared before locking the VFS. Another CPU can
+    /// service a different reader between any two acquisitions of that lock.
+    proc_view: Option<crate::fs::mount::SharedFs>,
     /// Set by a handler when the syscall would block (re-trap it later). (Was
     /// `Kernel::block`.)
     block: bool,
@@ -2012,6 +2015,7 @@ impl ServiceCtx {
     pub(super) fn for_test() -> Self {
         Self {
             cur: ProcInfo::default(),
+            proc_view: None,
             block: false,
             scm_rights: false,
             yield_now: false,
@@ -5609,6 +5613,7 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> i64 {
+        cx.proc_view = None;
         // Names are read before anything else is looked at (`getname`).
         if let Some(failure) = Self::empty_path_error(sys, args, mem) {
             return failure;
@@ -5622,7 +5627,9 @@ impl Kernel {
         if let Some(result) = self.ns_path_syscall(cx, sys, args, mem) {
             return result;
         }
-        self.refresh_procfs_for_fd(cx, sys, args, mem);
+        if let Some(result) = self.refresh_procfs_for_fd(cx, sys, args, mem) {
+            return result;
+        }
         if let Some(result) = self.proc_mem_syscall(cx, sys, args, mem) {
             return result;
         }
@@ -6720,15 +6727,25 @@ impl Kernel {
             // `kill(-pgrp)` the guest passed zero-extended as `0xFFFF_FFFF`.
             Sysno::Kill => self.sys_kill(sh, cx, i64::from(args[0] as i32), args[1]),
             Sysno::Tkill => self.sys_tkill(sh, cx, i64::from(args[0] as i32), args[1]),
-            Sysno::Tgkill => self.sys_tkill(sh, cx, i64::from(args[1] as i32), args[2]),
+            Sysno::Tgkill | Sysno::RtTgsigqueueinfo => {
+                let (group, tid) = (args[0] as i32, args[1] as i32);
+                if group <= 0 || tid <= 0 {
+                    return err(Errno::EINVAL);
+                }
+                if procx::find_proc(sh, cx, tid).is_none_or(|p| p.tgid != group) {
+                    return err(Errno::ESRCH);
+                }
+                if sys == Sysno::Tgkill {
+                    self.sys_tkill(sh, cx, i64::from(tid), args[2])
+                } else {
+                    self.sys_rt_sigqueueinfo(sh, cx, i64::from(tid), args[2], args[3], mem)
+                }
+            }
             // sigqueue/pthread_sigqueue: deliver the signal and carry its
             // siginfo (si_code/si_value) so an SA_SIGINFO handler sees the real
             // payload. tgsigqueueinfo targets a tid (args: tgid, tid, sig, uinfo).
             Sysno::RtSigqueueinfo => {
                 self.sys_rt_sigqueueinfo(sh, cx, i64::from(args[0] as i32), args[1], args[2], mem)
-            }
-            Sysno::RtTgsigqueueinfo => {
-                self.sys_rt_sigqueueinfo(sh, cx, i64::from(args[1] as i32), args[2], args[3], mem)
             }
             // getpid = thread-group id; gettid = this task's id.
             Sysno::Getpid => i64::from(cx.cur.tgid),
@@ -12928,6 +12945,7 @@ impl Kernel {
     fn vfs_for(&self, cx: &ServiceCtx) -> std::sync::MutexGuard<'_, MountTable> {
         let mut vfs = self.vfs.lock().unwrap();
         vfs.enter(cx.cur.ns.mnt, &cx.cur.root);
+        vfs.proc_view.clone_from(&cx.proc_view);
         vfs
     }
 
@@ -13058,7 +13076,10 @@ impl Kernel {
         // `/proc/self/exe` (and `/proc/<pid>/exe`) is a magic symlink to the
         // running program — a common way to re-exec oneself. The mount table
         // has no such node, so resolve it from the live per-task path.
-        if abs == "/proc/self/exe" || abs == format!("/proc/{}/exe", cx.cur.pid) {
+        if vfs.proc_path(&abs).is_some_and(|path| {
+            matches!(path, "self/exe" | "thread-self/exe")
+                || path == format!("{}/exe", self.visible_pid(cx, cx.cur.tgid))
+        }) {
             return (!cx.cur.exe.is_empty()).then(|| cx.cur.exe.clone());
         }
         self.follow_symlinks(vfs, &abs)

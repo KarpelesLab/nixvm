@@ -1855,16 +1855,35 @@ impl Kernel {
         0
     }
 
-    /// Linux's `__ptrace_may_access` for an attach: the same user (real ids
-    /// against the target's real, effective and saved ones) and a dumpable
-    /// target, or `CAP_SYS_PTRACE` over the target's user namespace.
+    /// Process syscalls check real credentials (PTRACE_MODE_REALCREDS).
     pub(super) fn may_ptrace(&self, cx: &ServiceCtx, target: &ProcInfo) -> bool {
+        self.trace_access(cx, target, false)
+    }
+
+    /// procfs checks filesystem credentials (PTRACE_MODE_FSCREDS).
+    pub(super) fn may_trace_proc(&self, cx: &ServiceCtx, target: &ProcInfo) -> bool {
+        self.trace_access(cx, target, true)
+    }
+
+    fn trace_access(&self, cx: &ServiceCtx, target: &ProcInfo, fs: bool) -> bool {
         const CAP_SYS_PTRACE: u32 = 19;
+        if cx.cur.tgid == target.tgid || self.ns_capable(cx, target.ns.user, CAP_SYS_PTRACE) {
+            return true;
+        }
+        // Linux's commoncap check requires the target's permitted set
+        // to be a subset in the *same* user namespace. In particular,
+        // matching namespace-local uid 0 in two namespaces proves nothing.
         let (c, t) = (&cx.cur.creds, &target.creds);
-        let same_user = [t.euid, t.suid, t.ruid].iter().all(|&u| u == c.ruid)
-            && [t.egid, t.sgid, t.rgid].iter().all(|&g| g == c.rgid);
-        let capable = self.ns_capable(cx, target.ns.user, CAP_SYS_PTRACE);
-        capable || (same_user && target.dumpable == 1)
+        let (uid, gid, caps) = if fs {
+            (c.fsuid, c.fsgid, cx.cur.caps.effective)
+        } else {
+            (c.ruid, c.rgid, cx.cur.caps.permitted)
+        };
+        cx.cur.ns.user == target.ns.user
+            && target.caps.permitted & !caps == 0
+            && target.dumpable == 1
+            && [t.euid, t.suid, t.ruid].iter().all(|&u| u == uid)
+            && [t.egid, t.sgid, t.rgid].iter().all(|&g| g == gid)
     }
 
     /// `SIGCONT` reached `p`: a seized tracee traps again

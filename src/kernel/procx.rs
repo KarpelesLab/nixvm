@@ -8,9 +8,8 @@
 //! theft. Python's asyncio (`PidfdChildWatcher`), systemd, and glibc's
 //! `pidfd_spawn` build on exactly these.
 //!
-//! The VM is a single-user root machine, so the `PTRACE_MODE_ATTACH` checks
-//! these calls make on Linux always pass; what remains are the existence and
-//! argument checks, which are kept faithful.
+//! Process inspection checks the caller's current credentials against the
+//! target at use time, including when the caller inherited a pidfd.
 
 use super::{Fd, GroupLife, Kernel, ProcInfo, RunState, ServiceCtx, Shared, err};
 use crate::abi::errno::Errno;
@@ -28,7 +27,7 @@ const UIO_MAXIOV: u64 = 1024;
 
 /// The task `pid` names: the caller itself, or a live table entry (a zombie
 /// still counts until reaped, as on Linux).
-fn find_proc<'a>(sh: &'a Shared, cx: &'a ServiceCtx, pid: i32) -> Option<&'a ProcInfo> {
+pub(super) fn find_proc<'a>(sh: &'a Shared, cx: &'a ServiceCtx, pid: i32) -> Option<&'a ProcInfo> {
     if cx.cur.pid == pid {
         return Some(&cx.cur);
     }
@@ -166,6 +165,11 @@ impl Kernel {
         let Some(p) = find_proc(sh, cx, pid) else {
             return err(Errno::ESRCH);
         };
+        // A pidfd inherited from an ancestor cannot address a task
+        // outside the sender's PID namespace.
+        if self.visible_pid(cx, p.pid) == 0 {
+            return err(Errno::EINVAL);
+        }
         let target = if scope == PIDFD_SIGNAL_PROCESS_GROUP {
             -i64::from(super::pgid_of(p))
         } else {
@@ -211,6 +215,9 @@ impl Kernel {
         if matches!(p.run, RunState::Zombie(_)) {
             return err(Errno::ESRCH);
         }
+        if !self.may_ptrace(cx, p) {
+            return err(Errno::EPERM);
+        }
         let files = p.files;
         let got = if files == cx.cur.files {
             cx.cur.fds.get(targetfd as i32).cloned()
@@ -219,7 +226,10 @@ impl Kernel {
                 Some(Some(t)) => t.get(targetfd as i32).cloned(),
                 // The target is mid-slice on another CPU with its table checked
                 // out: try again shortly.
-                Some(None) => return err(Errno::EAGAIN),
+                Some(None) => {
+                    cx.retry_busy();
+                    return 0;
+                }
                 None => None,
             }
         };
@@ -258,6 +268,9 @@ impl Kernel {
         ) else {
             return err(Errno::ESRCH);
         };
+        if !self.may_ptrace(cx, a) || !self.may_ptrace(cx, b) {
+            return err(Errno::EPERM);
+        }
         // An fd's identity: a regular file by its open file description (shared
         // by dups and fork children), anything else by the object it names.
         let fd_key = |p: &ProcInfo, fd: u64| -> Option<String> {
@@ -324,6 +337,9 @@ impl Kernel {
         if matches!(p.run, RunState::Zombie(_)) {
             return err(Errno::ESRCH);
         }
+        if !self.may_ptrace(cx, p) {
+            return err(Errno::EPERM);
+        }
         let mm = p.mm;
         // Same address space: both sides are `mem`.
         if mm == cx.cur.mm {
@@ -372,8 +388,12 @@ impl Kernel {
             Ok((pid, _)) => pid,
             Err(e) => return e,
         };
-        if find_proc(sh, cx, pid).is_none_or(|p| matches!(p.run, RunState::Zombie(_))) {
+        let Some(p) = find_proc(sh, cx, pid).filter(|p| !matches!(p.run, RunState::Zombie(_)))
+        else {
             return err(Errno::ESRCH);
+        };
+        if !self.may_trace_proc(cx, p) {
+            return err(Errno::EPERM);
         }
         match read_iovs(mem, iov, vlen) {
             Ok(v) => v.iter().map(|&(_, l)| l as i64).sum(),
@@ -426,28 +446,6 @@ impl Kernel {
         use crate::abi::arch::Sysno;
         let on_mem_fd = || matches!(cx.cur.fds.get(args[0] as i32), Some(Fd::ProcMem { .. }));
         match sys {
-            Sysno::Open | Sysno::Openat | Sysno::Openat2 => {
-                const AT_FDCWD: i64 = -100;
-                let (dirfd, ptr) = if sys == Sysno::Open {
-                    (AT_FDCWD, args[0])
-                } else {
-                    (args[0] as i64, args[1])
-                };
-                let raw = super::read_path(mem, ptr)?;
-                if !raw.ends_with("/mem") {
-                    return None;
-                }
-                let flags = match sys {
-                    Sysno::Open => args[1],
-                    Sysno::Openat => args[2],
-                    _ => mem.read_u64(args[2]).ok()?,
-                };
-                let abs = self.resolve_path(cx, dirfd, &raw);
-                let inside = Self::as_seen_from_root(cx, &abs);
-                let rest = &inside[inside.rfind("/proc/")? + "/proc/".len()..];
-                let who = rest.strip_suffix("/mem")?;
-                Some(self.open_proc_mem(cx, who, flags))
-            }
             Sysno::Read | Sysno::Pread64 | Sysno::Write | Sysno::Pwrite64 if on_mem_fd() => {
                 let Some(Fd::ProcMem {
                     pid,
@@ -489,48 +487,39 @@ impl Kernel {
     }
 
     /// Open `/proc/<who>/mem`.
-    fn open_proc_mem(&self, cx: &mut ServiceCtx, who: &str, flags: u64) -> i64 {
+    pub(super) fn open_proc_mem(&self, cx: &mut ServiceCtx, who: &str, flags: u64) -> i64 {
         const O_ACCMODE: u64 = 3;
         const O_CLOEXEC: u64 = 0o2000000;
-        // `<pid>`, `<pid>/task/<tid>`, `self`, `thread-self`.
-        let local = who.rsplit('/').next().unwrap_or(who);
-        let global = match local {
-            "self" => Some(cx.cur.tgid),
-            "thread-self" => Some(cx.cur.pid),
-            n => n.parse().ok().and_then(|l| self.global_pid(cx, l)),
+        // A task path is scoped by its process. Both numbers belong to
+        // the reader's PID namespace.
+        let resolve = |n: &str| self.global_pid(cx, n.parse().ok()?);
+        let (pid, group) = match who {
+            "self" => (Some(cx.cur.tgid), None),
+            "thread-self" => (Some(cx.cur.pid), None),
+            _ => match who.split_once("/task/") {
+                Some(("self", tid)) => (resolve(tid), Some(cx.cur.tgid)),
+                Some((group, tid)) => {
+                    let Some(group) = resolve(group) else {
+                        return err(Errno::ENOENT);
+                    };
+                    (resolve(tid), Some(group))
+                }
+                None => (resolve(who), None),
+            },
         };
-        let Some(global) = global else {
-            return err(Errno::ENOENT);
-        };
-        let target = {
+        let (tgid, mm, dead) = {
             let sh = self.shared.lock().unwrap();
-            let Some(p) = find_proc(&sh, cx, global) else {
+            let Some(p) = pid
+                .and_then(|id| find_proc(&sh, cx, id))
+                .filter(|p| group.is_none_or(|g| g == p.tgid))
+            else {
                 return err(Errno::ENOENT);
             };
-            (
-                p.tgid,
-                p.mm,
-                p.creds,
-                p.dumpable,
-                matches!(p.run, RunState::Zombie(_)),
-                p.ns.user,
-            )
-        };
-        let (tgid, mm, creds, dumpable, dead, userns) = target;
-        // CAP_SYS_PTRACE over the target's user namespace.
-        const CAP_SYS_PTRACE: u32 = 19;
-        if tgid != cx.cur.tgid && !self.ns_capable(cx, userns, CAP_SYS_PTRACE) {
-            let me = &cx.cur.creds;
-            let same_user = [creds.ruid, creds.euid, creds.suid]
-                .iter()
-                .all(|&u| u == me.fsuid)
-                && [creds.rgid, creds.egid, creds.sgid]
-                    .iter()
-                    .all(|&g| g == me.fsgid);
-            if !same_user || dumpable != 1 {
+            if !self.may_trace_proc(cx, p) {
                 return err(Errno::EACCES);
             }
-        }
+            (p.tgid, p.mm, matches!(p.run, RunState::Zombie(_)))
+        };
         let fd = Fd::ProcMem {
             // A zombie has no memory: its descriptor reads nothing.
             pid: if dead { 0 } else { tgid },
@@ -720,6 +709,150 @@ mod tests {
             ..ProcInfo::default()
         };
         sh.procs.push(Some(Process { vcpu: None, info }));
+    }
+
+    #[test]
+    fn inspection_checks_the_user_namespace_and_current_credentials() {
+        use super::super::testutil::put_str;
+        let (k, mut mem, mut v, mut cx) = setup();
+        add_child(&k, b"x");
+        k.vfs_for(&cx)
+            .mount("/view", Box::new(crate::fs::ProcFs::default()));
+        let fd = call(
+            &k,
+            &mut cx,
+            &mut mem,
+            &mut v,
+            Sysno::PidfdOpen,
+            [2, 0, 0, 0, 0, 0],
+        );
+        assert!(fd >= 0);
+        // The caller has a pidfd and uid 0, but its credentials now
+        // belong to a different user namespace.
+        k.users.lock().unwrap().create(1, 0, 1000, 1000).unwrap();
+        cx.cur.ns.user = 1;
+        for (sys, args) in [
+            (Sysno::PidfdGetfd, [fd as u64, 0, 0, 0, 0, 0]),
+            (Sysno::PidfdSendSignal, [fd as u64, 0, 0, 0, 0, 0]),
+            (Sysno::Kcmp, [1, 2, 1, 0, 0, 0]),
+            (Sysno::ProcessVmReadv, [2, BASE, 1, BASE, 1, 0]),
+            (Sysno::ProcessVmWritev, [2, BASE, 1, BASE, 1, 0]),
+            (Sysno::GetRobustList, [2, BASE, BASE + 8, 0, 0, 0]),
+        ] {
+            assert_eq!(
+                call(&k, &mut cx, &mut mem, &mut v, sys, args),
+                e(Errno::EPERM),
+                "{sys:?}"
+            );
+        }
+        for file in ["maps", "auxv", "syscall", "mem", "ns/mnt"] {
+            put_str(&mut mem, BASE, &format!("/view/2/{file}"));
+            assert_eq!(
+                call(
+                    &k,
+                    &mut cx,
+                    &mut mem,
+                    &mut v,
+                    Sysno::Open,
+                    [BASE, 0, 0, 0, 0, 0]
+                ),
+                e(Errno::EACCES),
+                "{file}"
+            );
+        }
+        put_str(&mut mem, BASE, "/view/self/task/2/mem");
+        assert_eq!(
+            call(
+                &k,
+                &mut cx,
+                &mut mem,
+                &mut v,
+                Sysno::Open,
+                [BASE, 0, 0, 0, 0, 0]
+            ),
+            e(Errno::ENOENT)
+        );
+        // Ordinary process metadata is still visible in the same PID namespace.
+        put_str(&mut mem, BASE, "/view/2/status");
+        assert!(
+            call(
+                &k,
+                &mut cx,
+                &mut mem,
+                &mut v,
+                Sysno::Open,
+                [BASE, 0, 0, 0, 0, 0]
+            ) >= 0
+        );
+    }
+
+    #[test]
+    fn maps_retries_when_a_different_cpu_holds_the_space() {
+        use super::super::testutil::put_str;
+        let (k, mut mem, mut v, mut cx) = setup();
+        add_child(&k, b"x");
+        k.vfs_for(&cx)
+            .mount("/view", Box::new(crate::fs::ProcFs::default()));
+        let space = k.shared.lock().unwrap().spaces[1].clone();
+        let busy = space.lock().unwrap();
+        put_str(&mut mem, BASE, "/view/2/maps");
+        let args = [BASE, 0, 0, 0, 0, 0];
+        call(&k, &mut cx, &mut mem, &mut v, Sysno::Open, args);
+        assert!(cx.block && cx.yield_now);
+        drop(busy);
+        cx.block = false;
+        cx.yield_now = false;
+        let fd = call(&k, &mut cx, &mut mem, &mut v, Sysno::Open, args);
+        assert!(fd >= 0 && !cx.block);
+        assert!(
+            call(
+                &k,
+                &mut cx,
+                &mut mem,
+                &mut v,
+                Sysno::Read,
+                [fd as u64, BASE, 128, 0, 0, 0]
+            ) > 0
+        );
+    }
+
+    #[test]
+    fn inherited_process_group_cannot_signal_an_outer_namespace() {
+        let (k, mut mem, mut v, mut cx) = setup();
+        add_child(&k, b"x");
+        k.shared.lock().unwrap().procs[0]
+            .as_mut()
+            .unwrap()
+            .info
+            .pgid = 2;
+        cx.cur.pgid = 2;
+        {
+            let mut pids = k.pids.lock().unwrap();
+            pids.create(1, 0).unwrap();
+            pids.add_task(cx.cur.pid, 1);
+        }
+        cx.cur.ns.pid = 1;
+        cx.cur.blocked = 1 << 9;
+        assert_eq!(
+            call(
+                &k,
+                &mut cx,
+                &mut mem,
+                &mut v,
+                Sysno::Kill,
+                [0, 10, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert!(cx.cur.pending & (1 << 9) != 0);
+        assert_eq!(
+            k.shared.lock().unwrap().procs[0]
+                .as_ref()
+                .unwrap()
+                .info
+                .pending,
+            0
+        );
     }
 
     #[test]

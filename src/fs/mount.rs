@@ -132,6 +132,9 @@ pub struct MountTable {
     quota: Option<std::sync::Arc<crate::limits::Quota>>,
     /// What every mounted filesystem charges growth on the host's disk to.
     disk_quota: Option<std::sync::Arc<crate::limits::Quota>>,
+    /// This syscall's procfs renderer. Mounted filesystems are shared by
+    /// readers, even across namespaces, so their live process data isn't.
+    pub(crate) proc_view: Option<SharedFs>,
     /// The VM's disks (see [`super::blockdev`]).
     disks: super::blockdev::SharedDisks,
     /// What shared-memory filesystems keep their files' contents in.
@@ -345,6 +348,7 @@ impl MountTable {
     /// Answer calls from here on for a task in mount namespace `ns` whose root
     /// directory is `root`. Cheap when nothing changes, as it almost never does.
     pub fn enter(&mut self, ns: u32, root: &str) {
+        self.proc_view = None;
         if self.current != ns {
             self.forget_resolved();
             let incoming = self.parked.remove(&ns).unwrap_or_default();
@@ -651,6 +655,18 @@ impl MountTable {
         Some(self.mount_ref(i).lock().fs_type())
     }
 
+    /// Identify a proc lookup before the task's live links are installed.
+    /// Preserve `thread-self` here: resolving it against boot data could
+    /// make an unprivileged process check permissions against PID 1.
+    pub(crate) fn proc_lookup_path(&mut self, abs: &str) -> Option<String> {
+        let m = self.mount_ref(self.best_mount(abs)?);
+        if m.lock().fs_type() == "proc" {
+            Some(m.fs_path(rel_below(abs, &m.point)))
+        } else {
+            self.proc_path(abs).map(str::to_owned)
+        }
+    }
+
     /// The name within procfs, including through a bind mount. An ordinary
     /// file overmounted on a proc path must never acquire proc semantics.
     pub(crate) fn proc_path(&mut self, abs: &str) -> Option<&str> {
@@ -864,6 +880,19 @@ impl MountTable {
         } else {
             &self.mounts[i]
         }
+    }
+
+    /// Substitute the current reader's private view for a proc mount,
+    /// including any bind mounts of its subtrees.
+    fn fs_for_reader(&self, i: usize) -> MutexGuard<'_, Box<dyn MountFs>> {
+        let fs = self.mount_ref(i).lock();
+        if let Some(view) = &self.proc_view
+            && fs.fs_type() == "proc"
+        {
+            drop(fs);
+            return view.lock().unwrap();
+        }
+        fs
     }
 
     /// The device of mount `i`'s filesystem.
@@ -1323,7 +1352,7 @@ impl MountTable {
     fn resolve(&mut self, abs_path: &str) -> Option<(MutexGuard<'_, Box<dyn MountFs>>, &str)> {
         let s = self.lookup(abs_path);
         let r = &self.resolved[s];
-        Some((self.mount_ref(r.mount?).lock(), &r.rel))
+        Some((self.fs_for_reader(r.mount?), &r.rel))
     }
 
     /// `abs_path` with its final component's symlink chain followed — inside
@@ -1417,7 +1446,7 @@ impl MountTable {
     fn stat_slot(&self, s: usize) -> Option<Attrs> {
         let r = &self.resolved[s];
         let i = r.mount?;
-        let mut a = self.mount_ref(i).lock().stat(&r.rel)?;
+        let mut a = self.fs_for_reader(i).stat(&r.rel)?;
         a.dev = self.dev_of(i);
         Some(a)
     }
@@ -1428,7 +1457,7 @@ impl MountTable {
         let rel = self
             .mount_ref(i)
             .fs_path(&relative_to(abs_path, &self.mount_ref(i).point));
-        let mut a = self.mount_ref(i).lock().stat(&rel)?;
+        let mut a = self.fs_for_reader(i).stat(&rel)?;
         a.dev = self.dev_of(i);
         Some(a)
     }
@@ -1497,7 +1526,7 @@ impl MountTable {
                             let i = self.best_mount(&cand)?;
                             let m = &self.mount_ref(i);
                             let rel = m.fs_path(&relative_to(&cand, &m.point));
-                            m.lock().readlink(&rel).ok()
+                            self.fs_for_reader(i).readlink(&rel).ok()
                         })
                         .flatten()
                     else {

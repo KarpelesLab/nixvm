@@ -353,7 +353,7 @@ impl Kernel {
                     .map(|g| g as u64)
                     .ok_or_else(|| err(Errno::ESRCH)),
                 l => this
-                    .global_pid(cx, -l)
+                    .global_pid(cx, l.checked_neg().ok_or_else(|| err(Errno::ESRCH))?)
                     .map(|g| i64::from(-g) as u64)
                     .ok_or_else(|| err(Errno::ESRCH)),
             }
@@ -379,8 +379,8 @@ impl Kernel {
             Sysno::Gettid => return i64::from(self.visible_pid(cx, cx.cur.pid)),
             Sysno::Getppid => return i64::from(self.visible_pid(cx, cx.cur.ppid)),
             Sysno::Getpgrp => return i64::from(self.visible_pid(cx, pgid_of(&cx.cur))),
-            Sysno::Setsid | Sysno::Getpgid | Sysno::Getsid => {
-                if sys != Sysno::Setsid {
+            Sysno::Setsid | Sysno::Getpgid | Sysno::Getsid | Sysno::SetTidAddress => {
+                if matches!(sys, Sysno::Getpgid | Sysno::Getsid) {
                     map_arg!(positive, 0);
                 }
                 let ret = self.dispatch_impl(cx, sys, raw, &a, vcpu, mem);
@@ -396,7 +396,10 @@ impl Kernel {
                 }
                 map_arg!(target, 0);
             }
-            Sysno::Tgkill | Sysno::RtTgsigqueueinfo => map_arg!(positive, 1),
+            Sysno::Tgkill | Sysno::RtTgsigqueueinfo => {
+                map_arg!(positive, 0);
+                map_arg!(positive, 1);
+            }
             // What wait returns is translated inside it: a reaped child no longer
             // has a number by the time this would see it.
             Sysno::Wait4 => map_arg!(target, 0),
@@ -411,6 +414,9 @@ impl Kernel {
             }
             Sysno::PidfdOpen
             | Sysno::Prlimit64
+            | Sysno::GetRobustList
+            | Sysno::SchedGetattr
+            | Sysno::SchedSetattr
             | Sysno::SchedGetaffinity
             | Sysno::SchedSetaffinity
             | Sysno::SchedGetscheduler
@@ -473,7 +479,7 @@ impl Kernel {
             let local = |g: i32| pids.recorded_to_local(g, cx.cur.ns.pid);
             match global.cmp(&0) {
                 std::cmp::Ordering::Greater => local(global),
-                std::cmp::Ordering::Less => -local(-global),
+                std::cmp::Ordering::Less => -global.checked_neg().map_or(0, local),
                 std::cmp::Ordering::Equal => 0,
             }
         };
@@ -493,7 +499,7 @@ impl Kernel {
             match local {
                 0 => 0,
                 l if l > 0 => g(l),
-                l => -g(-l),
+                l => -l.checked_neg().map_or(0, g),
             }
         };
         // IPC commands may carry IPC_64 (0x100); fcntl's are whole numbers.

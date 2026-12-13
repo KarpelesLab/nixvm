@@ -342,10 +342,9 @@ impl Shared {
 
 /// What a guest path is, if it names a namespace link: `/proc/<pid>/ns/<kind>`.
 ///
-/// A proc mount can be anywhere, as `/oldroot/proc` is partway through setting up a
-/// container, so what counts is the last `/proc/` in the path.
+/// The mount table has already mapped the real proc mount to `/proc`.
 pub(super) fn parse_ns_path(path: &str) -> Option<(NsTarget, NsKind)> {
-    let rest = &path[path.rfind("/proc/")? + "/proc/".len()..];
+    let rest = path.strip_prefix("/proc/")?;
     let (who, rest) = rest.split_once('/')?;
     let (target, rest) = if let Some(task) = rest.strip_prefix("task/") {
         let (tid, tail) = task.split_once('/')?;
@@ -397,53 +396,62 @@ impl Kernel {
                 && !matches!(p.info.run, RunState::Zombie(_))
         });
         let task = task.ok_or_else(|| err(Errno::ENOENT))?;
-        if task.info.tgid != cx.cur.tgid && !self.may_ptrace(cx, &task.info) {
+        if !self.may_trace_proc(cx, &task.info) {
             return Err(err(Errno::EACCES));
         }
         Ok(task.info.ns.get(kind))
     }
 
-    /// Bring procfs up to date for this task ahead of a read or listing of a
-    /// `/proc` file it has open: what it opened shows this task, but another
-    /// task may have looked at procfs since.
+    /// An open proc file is read in the current caller's view. File
+    /// descriptors can also arrive through inheritance and SCM_RIGHTS.
     pub(super) fn refresh_procfs_for_fd(
         &self,
-        cx: &ServiceCtx,
+        cx: &mut ServiceCtx,
         sys: crate::abi::arch::Sysno,
         args: &[u64; 6],
         mem: &GuestMemory,
-    ) {
+    ) -> Option<i64> {
         use crate::abi::arch::Sysno;
-        if !matches!(
-            sys,
+        let fd = match sys {
             Sysno::Read
-                | Sysno::Readv
-                | Sysno::Pread64
-                | Sysno::Preadv
-                | Sysno::Preadv2
-                | Sysno::Getdents
-                | Sysno::Getdents64
-        ) {
-            return;
-        }
-        let path = match cx.cur.fds.get(args[0] as i32) {
-            Some(Fd::File { path, .. } | Fd::Dir { path, .. }) if path.contains("/proc") => {
-                path.clone()
-            }
-            _ => return,
+            | Sysno::Readv
+            | Sysno::Pread64
+            | Sysno::Preadv
+            | Sysno::Preadv2
+            | Sysno::Getdents
+            | Sysno::Getdents64
+            | Sysno::Fstat
+            | Sysno::Lseek
+            | Sysno::Splice
+            | Sysno::CopyFileRange => args[0],
+            Sysno::Sendfile => args[1],
+            _ => return None,
         };
-        self.refresh_procfs(cx, &path, mem);
+        let (Fd::File { path, .. } | Fd::Dir { path, .. }) = cx.cur.fds.get(fd as i32)? else {
+            return None;
+        };
+        let inside = format!("/proc/{}", self.vfs_for(cx).proc_path(path)?);
+        self.refresh_procfs(cx, &inside, mem)
     }
 
-    /// Bring procfs up to date for this task, ahead of a lookup of `path` in
-    /// it. The other tasks have to be read before taking `vfs`, which sorts
-    /// after `shared`. Rendering an address space walks all of it (a .NET
-    /// process has 256 GiB of reservations), so only a maps file's is: this
-    /// task's, or the one task's whose file it is.
-    fn refresh_procfs(&self, cx: &ServiceCtx, path: &str, mem: &GuestMemory) {
+    /// Prepare a private procfs renderer for this syscall before taking
+    /// the VFS lock for I/O. The task list sorts before the VFS. Releasing
+    /// and reacquiring that lock mustn't switch views to another reader's.
+    fn refresh_procfs(&self, cx: &mut ServiceCtx, path: &str, mem: &GuestMemory) -> Option<i64> {
         let maps = path.ends_with("/maps") || path.ends_with("/smaps");
-        let maps_of = maps.then(|| maps_pid(path)).flatten();
-        let tasks = self.visible_tasks(cx, maps_of);
+        let protected = matches!(
+            path.rsplit('/').next()?,
+            "maps" | "smaps" | "auxv" | "syscall" | "exe"
+        ) || path.contains("/fd/");
+        let pid = maps_pid(path);
+        let tasks = match self.visible_tasks(cx, pid.filter(|_| maps), pid.filter(|_| protected)) {
+            Ok(tasks) => tasks,
+            Err(e) if e == err(Errno::EAGAIN) => {
+                cx.retry_busy();
+                return Some(0);
+            }
+            Err(e) => return Some(e),
+        };
         let tids = self.visible_thread_ids(cx);
         let mut live = self.proc_self_live(cx);
         live.tasks = tasks;
@@ -457,9 +465,15 @@ impl Kernel {
             live.hostname.clone_from(&uts.hostname);
             live.domainname.clone_from(&uts.domainname);
         }
-        let mut vfs = self.vfs_for(cx);
-        live.mounts = vfs.listing();
-        vfs.with_procfs(|procfs| procfs.update_self(live.clone()));
+        let mut view = crate::fs::ProcFs::with_resources(self.resources.clone());
+        {
+            let vfs = self.vfs_for(cx);
+            live.mounts = vfs.listing();
+            crate::fs::MountFs::attach_disks(&mut view, &vfs.disks());
+        }
+        view.update_self(live);
+        cx.proc_view = Some(std::sync::Arc::new(std::sync::Mutex::new(Box::new(view))));
+        None
     }
 
     /// Answer a syscall aimed at a `/proc/<pid>/ns/<kind>` link, if this is one.
@@ -475,12 +489,27 @@ impl Kernel {
         use crate::abi::arch::Sysno;
         const AT_FDCWD: i64 = -100;
         const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+        // Either mount(2) operand can walk through /proc/thread-self/fd/N.
+        // Install the caller's live links before resolving either operand.
+        if matches!(sys, Sysno::Mount | Sysno::PivotRoot)
+            && let Some(result) = self.refresh_procfs(cx, "/proc", mem)
+        {
+            return Some(result);
+        }
         let (dirfd, ptr) = match sys {
             Sysno::Mount if args[3] & 4096 != 0 && args[3] & 32 == 0 => (AT_FDCWD, args[0]),
-            Sysno::Open | Sysno::Stat | Sysno::Lstat | Sysno::Readlink | Sysno::Access => {
-                (AT_FDCWD, args[0])
-            }
+            Sysno::Open
+            | Sysno::Stat
+            | Sysno::Lstat
+            | Sysno::Readlink
+            | Sysno::Access
+            | Sysno::Execve
+            | Sysno::Chdir
+            | Sysno::Chroot
+            | Sysno::Statfs
+            | Sysno::Umount2 => (AT_FDCWD, args[0]),
             Sysno::Openat
+            | Sysno::Execveat
             | Sysno::Openat2
             | Sysno::Readlinkat
             | Sysno::Newfstatat
@@ -491,10 +520,13 @@ impl Kernel {
         };
         let raw = super::read_path(mem, ptr)?;
         let abs = self.resolve_path(cx, dirfd, &raw);
-        if !abs.contains("/proc") {
-            return None;
+        // A bind mount (or a fresh proc mount) can have any name. A
+        // directory named "proc" can equally well be on another filesystem.
+        let inside = format!("/proc/{}", self.vfs_for(cx).proc_lookup_path(&abs)?);
+        if let Some(result) = self.refresh_procfs(cx, &inside, mem) {
+            return Some(result);
         }
-        self.refresh_procfs(cx, &abs, mem);
+        // Intermediate links such as thread-self now use the live task.
         let inside = format!("/proc/{}", self.vfs_for(cx).proc_path(&abs)?);
         // Look up another task's descriptors before taking the VFS lock
         // for readlink. The task list always precedes it in the lock order.
@@ -520,6 +552,21 @@ impl Kernel {
             } else {
                 err(Errno::EFAULT)
             });
+        }
+        if matches!(sys, Sysno::Open | Sysno::Openat | Sysno::Openat2)
+            && let Some(who) = inside.strip_prefix("/proc/")?.strip_suffix("/mem")
+        {
+            let flags = match sys {
+                Sysno::Open => args[1],
+                Sysno::Openat => args[2],
+                Sysno::Openat2
+                    if args[3] == 24 && mem.read_u64(args[2].wrapping_add(16)).ok()? == 0 =>
+                {
+                    mem.read_u64(args[2]).ok()?
+                }
+                _ => return None,
+            };
+            return Some(self.open_proc_mem(cx, who, flags));
         }
         let (target, kind) = parse_ns_path(&inside)?;
         let id = match self.ns_of_target(cx, target, kind) {
@@ -765,7 +812,7 @@ impl Kernel {
 /// names, by the number the reader knows it by; `None` for `self` and
 /// `thread-self`, or a path of another shape.
 fn maps_pid(path: &str) -> Option<u32> {
-    let rest = &path[path.rfind("/proc/")? + "/proc/".len()..];
+    let rest = path.strip_prefix("/proc/")?;
     rest.split('/').next()?.parse().ok()
 }
 
@@ -775,12 +822,36 @@ mod tests {
     fn a_maps_path_names_its_task() {
         assert_eq!(super::maps_pid("/proc/42/maps"), Some(42));
         assert_eq!(super::maps_pid("/proc/42/task/43/smaps"), Some(42));
-        assert_eq!(super::maps_pid("/chroot/proc/7/maps"), Some(7));
+        assert_eq!(super::maps_pid("/proc/x/proc/7/maps"), None);
         assert_eq!(super::maps_pid("/proc/self/maps"), None);
         assert_eq!(super::maps_pid("/proc/thread-self/maps"), None);
     }
 
     use super::*;
+
+    #[test]
+    fn procfs_view_survives_an_interleaved_read_by_another_cpu() {
+        let (k, mem, _, mut outer) = super::super::testutil::setup();
+        let mut inner = ServiceCtx::for_test();
+        outer.cur.comm = "outer".into();
+        inner.cur.pid = 7;
+        inner.cur.tgid = 7;
+        inner.cur.comm = "inner".into();
+        inner.cur.ns.pid = 1;
+        {
+            let mut pids = k.pids.lock().unwrap();
+            pids.create(1, 0).unwrap();
+            pids.add_task(7, 1);
+        }
+        let path = "/view/1/comm";
+        k.vfs_for(&outer)
+            .mount("/view", Box::new(crate::fs::ProcFs::default()));
+        assert_eq!(k.refresh_procfs(&mut outer, "/proc/1/comm", &mem), None);
+        assert_eq!(k.refresh_procfs(&mut inner, "/proc/1/comm", &mem), None);
+        // Both readers see themselves as PID 1.
+        assert_eq!(k.vfs_for(&outer).read_file(path).unwrap(), b"outer\n");
+        assert_eq!(k.vfs_for(&inner).read_file(path).unwrap(), b"inner\n");
+    }
 
     #[test]
     fn paths_naming_a_namespace_link_are_recognized() {
@@ -794,11 +865,8 @@ mod tests {
             parse_ns_path("/proc/42/ns/pid_for_children"),
             Some((NsTarget::Pid(42), NsKind::PidForChildren))
         );
-        assert_eq!(
-            parse_ns_path("/oldroot/proc/self/ns/uts"),
-            Some((cur, NsKind::Uts))
-        );
         for other in [
+            "/proc/nonexistent/proc/self/ns/uts",
             "/proc/self/ns",
             "/proc/self/ns/nope",
             "/proc/x/ns/uts",
