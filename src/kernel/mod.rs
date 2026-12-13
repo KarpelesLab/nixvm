@@ -5673,6 +5673,7 @@ impl Kernel {
         const F_DUPFD_CLOEXEC: u64 = 1030;
         let wanted = match sys {
             Sysno::Pipe | Sysno::Pipe2 | Sysno::Socketpair => 2,
+            Sysno::Bpf if args[0] == 5 => 1,
             Sysno::Open
             | Sysno::Openat
             | Sysno::Openat2
@@ -6882,6 +6883,7 @@ impl Kernel {
                 }
                 0
             }
+            Sysno::Bpf => self.device_bpf(cx, args, mem),
             Sysno::InotifyRmWatch => 0,
             Sysno::Setgroups => self.sys_setgroups(cx, args[0], args[1], mem),
             Sysno::Getgroups => self.sys_getgroups(cx, args[0], args[1], mem),
@@ -9451,7 +9453,7 @@ impl Kernel {
                 d.read(cx, buf, count, mem)
             }
             // A pidfd carries no data — `read` is EINVAL (it is only pollable).
-            Some(Fd::Pidfd(..) | Fd::Namespace { .. }) => err(Errno::EINVAL),
+            Some(Fd::Pidfd(..) | Fd::Namespace { .. } | Fd::DeviceFilter(_)) => err(Errno::EINVAL),
             // Nor does an NVIDIA device (the driver has no `read`): its events
             // are polled for, then fetched with `NV_ESC_RM_GET_EVENT_DATA`.
             #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
@@ -10297,6 +10299,19 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> i64 {
         let (fd_in, off_in_p, fd_out, off_out_p, len) = (a[0], a[1], a[2], a[3], a[4]);
+        // Go's io.Copy falls back to streaming on EINVAL for non-regular
+        // files. EBADF instead tells it to close the stream immediately.
+        let (Some(input), Some(output)) =
+            (cx.cur.fds.get(fd_in as i32), cx.cur.fds.get(fd_out as i32))
+        else {
+            return err(Errno::EBADF);
+        };
+        if matches!(input, Fd::Dir { .. }) || matches!(output, Fd::Dir { .. }) {
+            return err(Errno::EISDIR);
+        }
+        if !matches!(input, Fd::File { .. }) || !matches!(output, Fd::File { .. }) {
+            return err(Errno::EINVAL);
+        }
         // As Linux: a destination opened O_APPEND is EBADF.
         if cx.cur.fds.is_append(fd_out as i32) {
             return err(Errno::EBADF);
@@ -11742,6 +11757,30 @@ impl Kernel {
             cx.cur.fds.set_cloexec(fd, flags & 0o2000000 != 0);
             return i64::from(fd);
         }
+        // Device policy follows the node through symlinks and bind mounts.
+        // O_PATH above acquires no access to the device.
+        if let Some(node) = vfs.stat(&abs)
+            && matches!(node.kind, NodeKind::CharDevice | NodeKind::BlockDevice)
+        {
+            let kind = if node.kind == NodeKind::CharDevice {
+                2
+            } else {
+                1
+            };
+            let access = match flags & O_ACCMODE {
+                0 => 2,
+                1 => 4,
+                _ => 6,
+            };
+            if !self
+                .cgroups
+                .lock()
+                .unwrap()
+                .device_allowed(cx.cur.pid, kind, node.rdev, access)
+            {
+                return err(Errno::EPERM);
+            }
+        }
         // A `/proc` open (of a file to read or a directory to list) must see this
         // task's live identity — its program name, cmdline, and open fds — not the
         // boot-time placeholder. Refresh procfs's `self/` view before the fd is
@@ -12379,6 +12418,7 @@ impl Kernel {
                 | Fd::Signalfd(_)
                 | Fd::Timerfd(_)
                 | Fd::Pidfd(_)
+                | Fd::DeviceFilter(_)
                 | Fd::Epoll(_)
                 | Fd::SeccompNotify(_)
                 | Fd::PtyMaster(_),

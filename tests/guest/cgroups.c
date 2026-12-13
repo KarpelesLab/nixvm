@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <fcntl.h>
+#include <linux/bpf.h>
 #include <linux/sched.h>
 #include <sched.h>
 #include <signal.h>
@@ -774,6 +775,49 @@ int main(void) {
   close(dfd);
   CHECK(rmdir(into) == 0);
   puts("CLONE_INTO_CGROUP: ok");
+
+  /* A device rule sticks to its cgroup after the loader closes the fd.
+   * It applies in child cgroups, including via an O_PATH reference. */
+  char devices[256], leaf[256];
+  path(devices, "devices");
+  path(leaf, "devices/leaf");
+  CHECK(mkdir(devices, 0755) == 0 && mkdir(leaf, 0755) == 0);
+  int target = open(devices, O_RDONLY | O_DIRECTORY);
+  CHECK(target >= 0);
+  struct bpf_insn deny[] = {
+    {.code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = 0},
+    {.code = BPF_JMP | BPF_EXIT},
+  };
+  union bpf_attr attr = {.prog_type = BPF_PROG_TYPE_CGROUP_DEVICE, .insn_cnt = 2,
+                         .insns = (unsigned long)deny, .license = (unsigned long)"GPL"};
+  int filter = syscall(SYS_bpf, BPF_PROG_LOAD, &attr, sizeof attr);
+  CHECK(filter >= 0 && fcntl(filter, F_GETFD) == FD_CLOEXEC);
+  attr = (union bpf_attr){.target_fd = target, .attach_bpf_fd = filter,
+                         .attach_type = BPF_CGROUP_DEVICE, .attach_flags = BPF_F_ALLOW_MULTI};
+  CHECK(syscall(SYS_bpf, BPF_PROG_ATTACH, &attr, sizeof attr) == 0);
+  close(filter);
+  unsigned int id = 0;
+  attr = (union bpf_attr){.query = {.target_fd = target, .attach_type = BPF_CGROUP_DEVICE,
+                                   .prog_cnt = 1, .prog_ids = (unsigned long)&id}};
+  CHECK(!syscall(SYS_bpf, BPF_PROG_QUERY, &attr, sizeof attr) && attr.query.prog_cnt == 1 && id);
+  close(target);
+  c = fork();
+  if (!c) {
+    if (put(leaf, "cgroup.procs", "0")) _exit(1);
+    if (open("/dev/null", O_WRONLY) >= 0 || errno != EPERM) _exit(2);
+    int ref = open("/dev/zero", O_PATH);
+    if (ref < 0) _exit(3);
+    char magic[64];
+    snprintf(magic, sizeof magic, "/proc/self/fd/%d", ref);
+    if (open(magic, O_RDONLY) >= 0 || errno != EPERM) _exit(4);
+    _exit(0);
+  }
+  CHECK(c > 0 && waitpid(c, &st, 0) == c && st == 0);
+  int outside = open("/dev/null", O_WRONLY);
+  CHECK(outside >= 0);
+  close(outside);
+  CHECK(!rmdir(leaf) && !rmdir(devices));
+  puts("cgroup device filter: ok");
 
   /* A cgroup namespace is rooted where it's made, and a cgroup2 mount made
    * in it shows the tree from there. */

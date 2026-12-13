@@ -579,3 +579,102 @@ impl Kernel {
         if tree.exists(root) { root } else { ROOT }
     }
 }
+
+impl Kernel {
+    /// A narrow guest-only subset of bpf(2) for cgroup device rules.
+    /// Device creation is already refused for all guest mknod calls.
+    pub(super) fn device_bpf(
+        &self,
+        cx: &mut ServiceCtx,
+        args: &[u64; 6],
+        mem: &mut GuestMemory,
+    ) -> i64 {
+        use crate::fs::cgroupfs::DeviceFilter;
+        const PROG_LOAD: u64 = 5;
+        const PROG_ATTACH: u64 = 8;
+        const PROG_QUERY: u64 = 16;
+        const CGROUP_DEVICE: u32 = 6;
+        const DEVICE_PROG: u32 = 15;
+        let min = match args[0] {
+            PROG_LOAD => 24,
+            PROG_ATTACH => 16,
+            PROG_QUERY => 28,
+            _ => return err(Errno::ENOSYS),
+        };
+        if !cx.cur.host_capable(super::caps::CAP_SYS_ADMIN) {
+            return err(Errno::EPERM);
+        }
+        if args[2] < min || args[2] > 4096 {
+            return err(Errno::EINVAL);
+        }
+        let a = args[1];
+        let Ok(attr) = mem.read_vec(a, args[2] as usize) else {
+            return err(Errno::EFAULT);
+        };
+        let word = |at: usize| u32::from_le_bytes(attr[at..at + 4].try_into().unwrap());
+        let ptr = |at: usize| u64::from_le_bytes(attr[at..at + 8].try_into().unwrap());
+        if args[0] == PROG_LOAD {
+            if word(0) != DEVICE_PROG {
+                return err(Errno::ENOSYS);
+            }
+            let count = word(4) as usize;
+            if count == 0 || count > DeviceFilter::MAX_INSNS {
+                return err(Errno::EINVAL);
+            }
+            let Ok(bytes) = mem.read_vec(ptr(8), count * 8) else {
+                return err(Errno::EFAULT);
+            };
+            let Some(filter) = DeviceFilter::decode(&bytes) else {
+                return err(Errno::EINVAL);
+            };
+            let fd = cx.cur.fds.alloc(Fd::DeviceFilter(filter));
+            cx.cur.fds.set_cloexec(fd, true);
+            return i64::from(fd);
+        }
+        let query = args[0] == PROG_QUERY;
+        if word(if query { 4 } else { 8 }) != CGROUP_DEVICE {
+            return err(Errno::ENOSYS);
+        }
+        let node = match self.cgroup_of_fd(cx, u64::from(word(0))) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        if query {
+            if word(8) != 0 {
+                return err(Errno::EINVAL);
+            }
+            let present = self.cgroups.lock().unwrap().device_filter(node).is_some();
+            if mem
+                .write(a.wrapping_add(24), &u32::from(present).to_le_bytes())
+                .is_err()
+            {
+                return err(Errno::EFAULT);
+            }
+            if present && ptr(16) != 0 {
+                if word(24) == 0 {
+                    return err(Errno::ENOSPC);
+                }
+                if mem
+                    .write(ptr(16), &node.wrapping_add(1).to_le_bytes())
+                    .is_err()
+                {
+                    return err(Errno::EFAULT);
+                }
+            }
+            return 0;
+        }
+        // Only a single, immutable policy per cgroup. Never overwrite
+        // or detach an existing restriction.
+        if !matches!(word(12), 0 | 2) {
+            return err(Errno::EINVAL);
+        }
+        let Some(Fd::DeviceFilter(policy)) = cx.cur.fds.get(word(4) as i32) else {
+            return err(Errno::EBADF);
+        };
+        self.cgroups
+            .lock()
+            .unwrap()
+            .attach_device_filter(node, policy.clone())
+            .map_or_else(err, |()| 0)
+    }
+}

@@ -1199,7 +1199,11 @@ impl MountTable {
                 continue;
             };
             let hidden = carried.entry(i).or_insert_with(|| {
-                let hidden = format!("/{DETACHED_MARK}{}", self.detached);
+                // A peer still in the source namespace must see its original
+                // mount path through /proc/self/fd (e.g. /sys/fs/cgroup).
+                let point = &source[i].point;
+                let name = detached_root(point).map_or(point.as_str(), |r| &point[r.len()..]);
+                let hidden = normalize(&format!("/{DETACHED_MARK}{}{name}", self.detached));
                 self.detached += 1;
                 added.push(Mount {
                     point: hidden.clone(),

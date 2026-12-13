@@ -523,7 +523,7 @@ impl Kernel {
                     0
                 }
             }
-            Fd::Namespace { .. } => 0,
+            Fd::Namespace { .. } | Fd::DeviceFilter(_) => 0,
             // Pseudo-terminal ends — `ptys` is the innermost lock (after
             // pollfds), so acquiring it here keeps the order consistent.
             Fd::PtyMaster(i) => self.ptys.lock().unwrap().master_ready(i),

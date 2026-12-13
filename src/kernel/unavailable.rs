@@ -37,10 +37,9 @@ impl Kernel {
             | Sysno::IoUringSetup
             | Sysno::IoUringEnter
             | Sysno::IoUringRegister
-            // No PMU, no eBPF, no userfaultfd, no fanotify: each is a
+            // No PMU, no userfaultfd, no fanotify: each is a
             // `cond_syscall` that answers ENOSYS when its Kconfig is off.
             | Sysno::PerfEventOpen
-            | Sysno::Bpf
             | Sysno::Userfaultfd
             | Sysno::FanotifyInit
             | Sysno::FanotifyMark

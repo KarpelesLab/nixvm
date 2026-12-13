@@ -1,12 +1,14 @@
 /* /proc/self/fd/N (and /dev/stdout, /dev/fd/N, which lead there) is a magic
  * link: opening it opens descriptor N's file again, not the name readlink
  * shows. Container images point their log files at /dev/stdout this way. */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -21,6 +23,7 @@ int main(void) {
   /* A pipe's read end, reopened for writing, is a writer of the same pipe. */
   int p[2];
   CHECK(pipe(p) == 0);
+  CHECK(syscall(SYS_copy_file_range, p[0], NULL, p[1], NULL, 1, 0) == -1 && errno == EINVAL);
   pid_t child = fork();
   if (!child) _exit(read(p[0], buf, 1) != 1);
   CHECK(child > 0);
@@ -54,6 +57,7 @@ int main(void) {
   /* /dev/stdout is the process's stdout, whatever that is: here a pipe to
    * the parent. */
   CHECK(pipe(p) == 0);
+  CHECK(syscall(SYS_copy_file_range, p[0], NULL, p[1], NULL, 1, 0) == -1 && errno == EINVAL);
   pid_t c = fork();
   if (!c) {
     dup2(p[1], 1);

@@ -19,6 +19,9 @@
 //!
 //! The tree's lock is a leaf: nothing is locked while holding it.
 
+mod device;
+pub use device::DeviceFilter;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
@@ -382,6 +385,7 @@ fn nice_shares(nice: i64) -> u64 {
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // independent per-cgroup settings
 struct Node {
+    devices: Option<DeviceFilter>,
     name: String,
     parent: Option<u32>,
     children: BTreeMap<String, u32>,
@@ -473,6 +477,7 @@ impl Node {
 
     fn new(name: &str, parent: Option<u32>, uid: u32, gid: u32) -> Self {
         Self {
+            devices: None,
             name: name.to_string(),
             parent,
             children: BTreeMap::new(),

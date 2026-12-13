@@ -707,7 +707,10 @@ impl Kernel {
                     None => return Some(err(Errno::ESRCH)),
                 },
             };
+            // nsexec includes the terminating NUL in the write count.
             let Some(score) = text
+                .strip_suffix('\0')
+                .unwrap_or(&text)
                 .trim()
                 .parse::<i32>()
                 .ok()

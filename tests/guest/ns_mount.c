@@ -38,7 +38,9 @@ static int t_bind(void) {
   CHECK(unlink(B "/dst/f") < 0 && errno == EROFS, "unlink refused"); CHECK(mkdir(B "/dst/d", 0755) < 0 && errno == EROFS, "mkdir refused"); CHECK(rename(B "/dst/f", B "/dst/f2") < 0 && errno == EROFS, "rename refused");
   put(B "/src/f3", "ok"); CHECK(!strcmp(get(B "/dst/f3", b), "ok"), "the source stays writable, and the mount shows it");
   CHECK(!umount(B "/dst"), "unmount it"); CHECK(!exists(B "/dst/f"), "gone");
-  put(B "/file1", "filedata"); put(B "/file2", "other"); CHECK(!mount(B "/file1", B "/file2", 0, MS_BIND, 0), "bind a file onto a file"); CHECK(!strcmp(get(B "/file2", b), "filedata"), "it reads the source"); umount(B "/file2");
+  put(B "/file1", "filedata"); put(B "/file2", "other"); CHECK(!mount(B "/file1", B "/file2", 0, MS_BIND, 0), "bind a file onto a file"); CHECK(!strcmp(get(B "/file2", b), "filedata"), "it reads the source");
+  CHECK(!mount(0, B "/file2", 0, MS_PRIVATE | MS_REC, 0), "private propagation on a file bind mount");
+  umount(B "/file2");
   /* Recursive */
   mount("tmpfs", B "/src/sub", "tmpfs", 0, 0); put(B "/src/sub/deep", "d");
   CHECK(!mount(B "/src", B "/dst", 0, MS_BIND, 0), "non-recursive bind"); CHECK(!exists(B "/dst/sub/deep"), "doesn't bring submounts"); umount(B "/dst");

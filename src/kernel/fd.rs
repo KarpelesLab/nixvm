@@ -162,6 +162,8 @@ pub enum Fd {
     /// Becomes `POLLIN`-readable when the referenced process exits; `read` on it
     /// is `EINVAL` (matching Linux — a pidfd carries no data).
     Pidfd(usize),
+    /// An immutable guest cgroup device policy, awaiting attachment.
+    DeviceFilter(crate::fs::cgroupfs::DeviceFilter),
     /// A namespace, from opening `/proc/<pid>/ns/<kind>`: what `setns` takes.
     Namespace {
         kind: NsKind,

@@ -1047,6 +1047,10 @@ impl Kernel {
     /// What the machine holds that snapshots don't cover yet, if anything:
     /// checked before anything is written.
     fn snapshot_blocker(&self) -> Option<String> {
+        // Restoring a snapshot must never discard device restrictions.
+        if self.cgroups.lock().unwrap().has_device_filters() {
+            return Some("a cgroup device filter".into());
+        }
         if self.interactive {
             return Some("an interactive terminal".into());
         }

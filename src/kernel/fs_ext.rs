@@ -58,7 +58,7 @@ impl Kernel {
         }
         match vfs.stat(&abs) {
             Some(st) if st.kind == NodeKind::Dir => {}
-            Some(_) if flags & MS_BIND != 0 => {}
+            Some(_) if flags & (MS_BIND | MS_PROPAGATION | MS_REMOUNT | MS_MOVE) != 0 => {}
             Some(_) => return err(Errno::ENOTDIR),
             None => return err(Errno::ENOENT),
         }
@@ -1677,6 +1677,7 @@ fn fd_link_target(fd: &Fd) -> String {
         Fd::Timerfd(_) => "anon_inode:[timerfd]".to_string(),
         Fd::Pidfd(_) => "anon_inode:[pidfd]".to_string(),
         Fd::Namespace { kind, id } => kind.link(*id),
+        Fd::DeviceFilter(_) => "anon_inode:bpf-prog".into(),
         Fd::Epoll(_) => "anon_inode:[eventpoll]".to_string(),
         Fd::PtyMaster(_) => "/dev/ptmx".to_string(),
         Fd::PtySlave(i) => format!("/dev/pts/{i}"),
