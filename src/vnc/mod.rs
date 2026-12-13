@@ -28,7 +28,7 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-#[cfg(unix)]
+#[cfg(any(unix, nixvm_linux))]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -70,7 +70,7 @@ pub enum Listener {
     /// A TCP socket.
     Tcp(TcpListener),
     /// A Unix socket (its path is removed when the server stops).
-    #[cfg(unix)]
+    #[cfg(any(unix, nixvm_linux))]
     Unix(UnixListener, std::path::PathBuf),
 }
 
@@ -81,7 +81,7 @@ impl Listener {
     /// # Errors
     /// The address doesn't parse or can't be bound.
     pub fn bind(addr: &str) -> io::Result<Self> {
-        #[cfg(unix)]
+        #[cfg(any(unix, nixvm_linux))]
         if addr.contains('/') {
             let path = std::path::PathBuf::from(addr);
             return Ok(Self::Unix(UnixListener::bind(&path)?, path));
@@ -96,7 +96,7 @@ impl Listener {
             Self::Tcp(l) => l
                 .local_addr()
                 .map_or_else(|e| e.to_string(), |a| a.to_string()),
-            #[cfg(unix)]
+            #[cfg(any(unix, nixvm_linux))]
             Self::Unix(_, p) => p.display().to_string(),
         }
     }
@@ -104,7 +104,7 @@ impl Listener {
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         match self {
             Self::Tcp(l) => l.set_nonblocking(on),
-            #[cfg(unix)]
+            #[cfg(any(unix, nixvm_linux))]
             Self::Unix(l, _) => l.set_nonblocking(on),
         }
     }
@@ -117,7 +117,7 @@ impl Listener {
                 let _ = s.set_nodelay(true);
                 Ok(Stream::Tcp(s))
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, nixvm_linux))]
             Self::Unix(l, _) => {
                 let (s, _) = l.accept()?;
                 s.set_nonblocking(false)?;
@@ -172,7 +172,7 @@ pub fn is_local(addr: &str) -> bool {
 /// A connection to a viewer.
 pub(crate) enum Stream {
     Tcp(TcpStream),
-    #[cfg(unix)]
+    #[cfg(any(unix, nixvm_linux))]
     Unix(UnixStream),
 }
 
@@ -180,7 +180,7 @@ impl Stream {
     fn try_clone(&self) -> io::Result<Self> {
         Ok(match self {
             Self::Tcp(s) => Self::Tcp(s.try_clone()?),
-            #[cfg(unix)]
+            #[cfg(any(unix, nixvm_linux))]
             Self::Unix(s) => Self::Unix(s.try_clone()?),
         })
     }
@@ -188,7 +188,7 @@ impl Stream {
     fn shutdown(&self) {
         let _ = match self {
             Self::Tcp(s) => s.shutdown(std::net::Shutdown::Both),
-            #[cfg(unix)]
+            #[cfg(any(unix, nixvm_linux))]
             Self::Unix(s) => s.shutdown(std::net::Shutdown::Both),
         };
     }
@@ -196,7 +196,7 @@ impl Stream {
     fn set_write_timeout(&self, t: Option<Duration>) {
         let _ = match self {
             Self::Tcp(s) => s.set_write_timeout(t),
-            #[cfg(unix)]
+            #[cfg(any(unix, nixvm_linux))]
             Self::Unix(s) => s.set_write_timeout(t),
         };
     }
@@ -204,7 +204,7 @@ impl Stream {
     fn set_read_timeout(&self, t: Option<Duration>) {
         let _ = match self {
             Self::Tcp(s) => s.set_read_timeout(t),
-            #[cfg(unix)]
+            #[cfg(any(unix, nixvm_linux))]
             Self::Unix(s) => s.set_read_timeout(t),
         };
     }
@@ -214,7 +214,7 @@ impl io::Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Tcp(s) => s.read(buf),
-            #[cfg(unix)]
+            #[cfg(any(unix, nixvm_linux))]
             Self::Unix(s) => s.read(buf),
         }
     }
@@ -224,7 +224,7 @@ impl io::Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Tcp(s) => s.write(buf),
-            #[cfg(unix)]
+            #[cfg(any(unix, nixvm_linux))]
             Self::Unix(s) => s.write(buf),
         }
     }
@@ -232,7 +232,7 @@ impl io::Write for Stream {
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Tcp(s) => s.flush(),
-            #[cfg(unix)]
+            #[cfg(any(unix, nixvm_linux))]
             Self::Unix(s) => s.flush(),
         }
     }
@@ -251,6 +251,23 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    fn new(console: Console, opts: Options) -> io::Result<Arc<Self>> {
+        if console.screen.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a VNC server needs a console with a screen",
+            ));
+        }
+        Ok(Arc::new(Self {
+            console,
+            opts,
+            stop: AtomicBool::new(false),
+            next_id: AtomicU64::new(1),
+            auth_failures: AtomicU64::new(0),
+            clients: Mutex::new(Vec::new()),
+        }))
+    }
+
     /// Hang up on every viewer but `keep` (a viewer that wants the desktop
     /// to itself: its ClientInit's shared flag was 0).
     fn evict_others(&self, keep: u64) {
@@ -314,28 +331,38 @@ impl Drop for Server {
     }
 }
 
+/// Run one RFB session on an already authorized management channel. This
+/// opens no listener. Access control belongs to the caller.
+#[cfg(any(unix, nixvm_linux))]
+pub fn serve_stream(console: Console, stream: UnixStream) -> io::Result<()> {
+    let shared = Shared::new(console, Options::default())?;
+    let audio = if shared.console.audio_out.is_some() {
+        let sh = Arc::clone(&shared);
+        Some(
+            std::thread::Builder::new()
+                .name("vnc-stream-audio".into())
+                .spawn(move || client::audio_pump(&sh))?,
+        )
+    } else {
+        None
+    };
+    let result = client::session(&shared, Stream::Unix(stream));
+    shared.stop.store(true, Ordering::Relaxed);
+    if let Some(thread) = audio {
+        let _ = thread.join();
+    }
+    result
+}
+
 /// Serve `console` to VNC viewers connecting to `listener`, from threads of
 /// the server's own, until the returned [`Server`] is stopped or dropped.
 ///
 /// # Errors
 /// The console has no screen, or the listener can't be polled.
 pub fn serve(console: Console, listener: Listener, opts: Options) -> io::Result<Server> {
-    if console.screen.is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a VNC server needs a console with a screen",
-        ));
-    }
+    let shared = Shared::new(console, opts)?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr();
-    let shared = Arc::new(Shared {
-        console,
-        opts,
-        stop: AtomicBool::new(false),
-        next_id: AtomicU64::new(1),
-        auth_failures: AtomicU64::new(0),
-        clients: Mutex::new(Vec::new()),
-    });
     let mut threads = Vec::new();
     let sh = Arc::clone(&shared);
     threads.push(
@@ -373,7 +400,7 @@ fn accept_loop(shared: &Arc<Shared>, listener: &Listener) {
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, nixvm_linux))]
     if let Listener::Unix(_, path) = listener {
         let _ = std::fs::remove_file(path);
     }

@@ -133,7 +133,7 @@ pub(crate) fn run(sh: &Arc<Shared>, stream: Stream) {
     let _ = session(sh, stream);
 }
 
-fn session(sh: &Arc<Shared>, mut s: Stream) -> io::Result<()> {
+pub(super) fn session(sh: &Arc<Shared>, mut s: Stream) -> io::Result<()> {
     s.set_write_timeout(Some(Duration::from_secs(30)));
     s.set_read_timeout(Some(Duration::from_secs(30)));
     let shared_flag = handshake(sh, &mut s)?;

@@ -66,6 +66,16 @@ pub(crate) mod sniff;
 pub use allow::{Allowlisted, NameAllowlist, PatternError};
 pub(crate) use intercept::Intercept;
 
+/// Resolver contents for a guest without its own configuration. A live
+/// policy change can recognize and update the same defaults.
+pub(crate) fn default_resolver(online: bool) -> &'static str {
+    if online {
+        "nameserver 1.1.1.1\nnameserver 8.8.8.8\n"
+    } else {
+        "nameserver 127.0.0.11\n"
+    }
+}
+
 /// A live host-side stream connection a guest TCP socket is bridged onto.
 ///
 /// # Guarantees

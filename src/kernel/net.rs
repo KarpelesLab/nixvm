@@ -1,9 +1,8 @@
 //! Local (in-kernel) sockets: `socketpair`, AF_UNIX stream sockets, and an
 //! AF_INET/AF_INET6 loopback (TCP stream + UDP datagram) — all serviced
-//! entirely inside nixvm with no host networking. External/internet traffic
-//! is out of scope (it needs a userspace IP stack); this layer only connects
-//! endpoints that both live in this VM, and only over the loopback addresses
-//! `127.0.0.1`/`0.0.0.0` (v4) and `::1`/`::` (v6).
+//! entirely inside nixvm. An optional [egress backend](super::egress)
+//! handles traffic beyond the VM. The controller can change that backend
+//! while running, revoking every socket that held the previous one.
 //!
 //! A connected stream socket is a [`Pair`]: two byte buffers, one per
 //! direction, with a small open-fd refcount per end — a bidirectional pipe.
@@ -32,6 +31,7 @@ use crate::vcpu::GuestMemory;
 use super::egress::{Egress, Guarded, HostConn, HostDgram, Link};
 use super::{Fd, Kernel, ServiceCtx, err};
 
+mod control;
 mod served;
 pub use served::{ServedFd, ServedRecv};
 mod snapshot;
@@ -80,7 +80,7 @@ impl Net {
 
     /// Install `egress`, behind [`Guarded`]: loopback never leaves the VM
     /// and non-public addresses are refused, whatever the backend.
-    pub(super) fn set_egress(&mut self, egress: Box<dyn Egress>) {
+    fn install_egress(&mut self, egress: Box<dyn Egress>) {
         self.egress = Some(Box::new(super::egress::Intercept::new(Box::new(Guarded(
             egress,
         )))));
@@ -88,7 +88,8 @@ impl Net {
 
     /// The egress backend's guest interface (`tun0`), while it is up.
     pub(super) fn link(&self) -> Option<Link> {
-        self.egress.as_ref().and_then(|e| e.link())
+        let egress = self.egress.as_ref()?;
+        self.link_override.or_else(|| egress.link())
     }
 
     /// Set the `O_NONBLOCK` state of socket `sock` (end `end`) — the `fcntl`
@@ -116,12 +117,6 @@ impl Net {
         })
     }
 
-    /// Whether any live host-bridged connection exists: a TCP egress socket, or
-    /// a UDP socket with a host peer. While one is open the guest may be blocked
-    /// awaiting network data that arrives asynchronously, so an otherwise all-
-    /// parked machine is not a deadlock — the scheduler polls for host readiness
-    /// rather than erroring out (there is no host-side wakeup into the
-    /// cooperative loop, so it must look for itself).
     /// Note data moving through `sock` (and, for a connected datagram
     /// socketpair end, into its peer's queue) — see [`Sock::edge_seq`].
     pub(super) fn bump_edge(&mut self, sock: usize) {
@@ -230,11 +225,14 @@ impl Net {
         self.socks.get(sock).map_or(0, |s| s.edge_seq)
     }
 
+    /// A socket that can still receive data asynchronously keeps the
+    /// idle scheduler polling for host readiness.
     pub(super) fn has_pending_host_io(&self) -> bool {
         self.socks.iter().any(|s| {
             matches!(
                 &s.kind,
-                Kind::Host(_) | Kind::Dgram(Dgram { host: Some(_), .. })
+                Kind::Host(HostSock { reset: false, .. })
+                    | Kind::Dgram(Dgram { host: Some(_), .. })
             )
         })
     }
@@ -250,6 +248,8 @@ impl Errno {
     const EPROTONOSUPPORT: Errno = Errno(93);
     /// A routable connect with no egress backend installed (loopback-only VM).
     const ENETUNREACH: Errno = Errno(101);
+    /// A datagram endpoint lost its host backing during reconfiguration.
+    const ENETRESET: Errno = Errno(102);
     /// A nonblocking TCP `connect` that has been started but not yet completed.
     const EINPROGRESS: Errno = Errno(115);
     /// A second nonblocking `connect` while the first is still in progress.
@@ -552,6 +552,9 @@ pub(super) struct Net {
     /// connections to *routable* addresses onto real host sockets. Installed
     /// by [`Kernel::set_egress`].
     egress: Option<Box<dyn Egress>>,
+    /// Guest-visible tun0 configuration chosen by the controller. Retained
+    /// while offline, exposed only when an egress backend is active.
+    link_override: Option<Link>,
     /// Last echo identifier handed to a ping socket.
     ping_ident: u16,
     /// Network namespaces whose `lo` has been set up or down. Unlisted, `lo` is
@@ -587,6 +590,7 @@ impl std::fmt::Debug for Net {
             .field("dgram_ports", &self.dgram_ports)
             .field("dgram_paths", &self.dgram_paths)
             .field("egress", &self.egress.is_some())
+            .field("link_override", &self.link_override)
             .field("ping_ident", &self.ping_ident)
             .field("lo_state", &self.lo_state)
             .field("event_clock", &self.event_clock)
@@ -814,8 +818,8 @@ struct HostSock {
     /// destructive) and the guest hasn't read yet: later reads return them
     /// first, and they count for `POLLIN` and `FIONREAD`.
     peeked: Vec<u8>,
-    /// The machine was restored from a snapshot since this connection was
-    /// made, which reset it (`conn` is an [`super::egress::ResetConn`]):
+    /// Restore or network reconfiguration reset this connection
+    /// (`conn` is an [`super::egress::ResetConn`]):
     /// once `peeked` is read, `poll` says `POLLERR|POLLHUP`.
     reset: bool,
 }
@@ -1348,30 +1352,32 @@ impl Net {
         self.lo_state.insert(ns, up);
     }
 
-    /// What connects socket `sock` to the outside world. Only sockets in the VM's
-    /// first network namespace have this: a new namespace is loopback only.
-    fn egress_for(&self, sock: usize) -> Option<&dyn Egress> {
-        if self.socks[sock].netns != 0 {
-            return None;
-        }
-        self.egress.as_deref()
-    }
-
-    /// [`Self::egress_for`], if it carries `dest`'s family: a backend that
+    /// Only the first network namespace has egress. A backend that
     /// shows the guest a link (`tun0`) carries only the families that link
     /// has an address in (an IPv4-mapped destination counts as IPv4). One it
     /// can't carry has no route, and fails at once with `ENETUNREACH`, so a
     /// client moves on to its next address: handed to the backend, a connect
     /// to it could only hang until it timed out. A backend with no link
     /// decides for itself.
-    fn egress_to(&self, sock: usize, dest: &InetAddr) -> Option<&dyn Egress> {
-        let egress = self.egress_for(sock)?;
-        let v6 = dest.v6 && dest.unmapped().is_none();
-        match egress.link() {
+    fn egress_for(&self, ns: u32, v6: bool) -> Option<&dyn Egress> {
+        if ns != 0 {
+            return None;
+        }
+        let egress = self.egress.as_deref()?;
+        match self.link() {
             Some(link) if v6 && link.v6.is_none() => None,
             Some(link) if !v6 && link.v4.is_none() => None,
             _ => Some(egress),
         }
+    }
+
+    fn egress_to(&self, sock: usize, dest: &InetAddr) -> Option<&dyn Egress> {
+        self.egress_for(self.socks[sock].netns, dest.v6 && dest.unmapped().is_none())
+    }
+
+    fn open_icmp(&self, ns: u32, domain: u16) -> Option<Box<dyn HostDgram>> {
+        let v6 = domain == AF_INET6;
+        self.egress_for(ns, v6)?.open_icmp(v6).ok()
     }
 
     /// Adjust the open-fd refcount of the socket end `fd` refers to (a no-op for
@@ -2209,11 +2215,7 @@ impl Kernel {
             // other ICMP) whether or not it has sent; without one, only
             // loopback echoes are answered.
             // Only the VM's first network namespace is connected to anything.
-            let host = net
-                .egress
-                .as_ref()
-                .filter(|_| cx.cur.ns.net == 0)
-                .and_then(|e| e.open_icmp(domain == AF_INET6).ok());
+            let host = net.open_icmp(cx.cur.ns.net, domain);
             let idx = net.socks.len();
             net.socks.push(Sock::new(
                 cx.cur.ns.net,
@@ -3552,9 +3554,6 @@ impl Kernel {
         // A routable destination (DNS, chiefly) goes out through a real host
         // UDP socket when egress is enabled; without egress it's unreachable.
         if !dest.valid_bind() {
-            if net.egress_to(sock, &dest).is_none() {
-                return err(Errno::ENETUNREACH);
-            }
             return self.host_udp_send(net, sock, data, dest);
         }
         let src = self.ensure_dgram_bound(net, sock);
@@ -3597,6 +3596,13 @@ impl Kernel {
         const POLLIN: u32 = 0x1;
         const POLLOUT: u32 = 0x4;
         const POLLHUP: u32 = 0x10;
+        if let Some(s) = net.socks.get(sock)
+            && s.opts.error != 0
+            && matches!(s.kind, Kind::Dgram(_))
+        {
+            const POLLERR: u32 = 0x8;
+            return POLLOUT | POLLERR;
+        }
         // Host-bridged sockets (egress TCP, host-backed UDP) get a precise answer.
         if let Some(m) = self.host_socket_readiness(net, sock) {
             return m;
@@ -3707,6 +3713,9 @@ impl Kernel {
     /// backend's ICMP endpoint.
     #[allow(clippy::unused_self)]
     fn icmp_send(&self, net: &mut Net, sock: usize, data: &[u8], dest: InetAddr) -> i64 {
+        if !dest.valid_bind() && net.egress_to(sock, &dest).is_none() {
+            return err(Errno::ENETUNREACH);
+        }
         let Kind::Dgram(d) = &mut net.socks[sock].kind else {
             return err(Errno::EINVAL);
         };
@@ -3765,16 +3774,21 @@ impl Kernel {
     /// lazily on first use), for egress to a routable address.
     #[allow(clippy::unused_self)]
     fn host_udp_send(&self, net: &mut Net, sock: usize, data: &[u8], dest: InetAddr) -> i64 {
+        // A connected UDP socket can outlive its peer's route. Check every
+        // send, including write() and sendmsg() without a destination.
+        let Some(egress) = net.egress_to(sock, &dest) else {
+            return err(Errno::ENETUNREACH);
+        };
         if let Kind::Dgram(d) = &net.socks[sock].kind
             && d.host.is_none()
         {
-            match net.egress_for(sock).map(Egress::open_udp) {
-                Some(Ok(h)) => {
+            match egress.open_udp() {
+                Ok(h) => {
                     if let Kind::Dgram(d) = &mut net.socks[sock].kind {
                         d.host = Some(h);
                     }
                 }
-                _ => return err(Errno::ENETUNREACH),
+                Err(_) => return err(Errno::ENETUNREACH),
             }
         }
         let Kind::Dgram(d) = &mut net.socks[sock].kind else {
@@ -3890,6 +3904,9 @@ impl Kernel {
             return n;
         }
         let nonblock = net.socks[sock].nonblock || flags & MSG_DONTWAIT != 0;
+        if let Err(e) = net.take_dgram_error(sock) {
+            return e;
+        }
         let Some(Datagram {
             from,
             payload: data,
@@ -4481,6 +4498,7 @@ impl Kernel {
             }
             Kind::Dgram(_) => {
                 let nonblock = net.socks[sock].nonblock || flags & MSG_DONTWAIT != 0;
+                net.take_dgram_error(sock)?;
                 match self.recv_dgram_msg(net, sock, flags) {
                     Some(dg) => {
                         let mf = if dg.payload.len() as u64 > cap {
@@ -4590,6 +4608,9 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> i64 {
         if matches!(net.socks[sock].kind, Kind::Dgram(_)) {
+            if let Err(e) = net.take_dgram_error(sock) {
+                return e;
+            }
             let nonblock = net.socks[sock].nonblock;
             let Some(Datagram {
                 payload: data, fds, ..
@@ -6013,6 +6034,8 @@ fn write_netlink_sockaddr(mem: &mut GuestMemory, addr: u64, addrlen_ptr: u64, pi
 mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod allowlist;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod control;
     mod snapshot;
 
     use super::*;
@@ -8136,6 +8159,9 @@ mod tests {
         }
         fn open_udp(&self) -> std::io::Result<Box<dyn HostDgram>> {
             Ok(Box::new(WitnessDgram(self.0.clone())))
+        }
+        fn open_icmp(&self, _: bool) -> std::io::Result<Box<dyn HostDgram>> {
+            self.open_udp()
         }
     }
 

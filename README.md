@@ -214,6 +214,37 @@ Useful environment variables (both harnesses):
   `ENETUNREACH`: a guest gets the internet, not the host's LAN or a cloud
   metadata service.
 
+## Control a running guest
+
+Use a private socket directory outside the guest's mounts. Start a
+long-running program in a populated Linux root.
+
+```sh
+nixvm run --root ./alpine --control "$HOME/vm.sock" --no-network \
+    --cpus 1 --max-cpus 4 --mem 256M --max-mem 1G -- /bin/sleep 3600
+```
+
+From a second terminal, open a shell in the same guest or run an individual
+command. The shell has its own terminal. Press **Ctrl-]** to detach and
+use `sessions` and `attach PID` to reconnect.
+
+```sh
+nixvm ctl --control "$HOME/vm.sock" shell
+nixvm ctl --control "$HOME/vm.sock" exec -- /bin/sh -c 'pwd && id'
+nixvm ctl --control "$HOME/vm.sock" pause
+nixvm ctl --control "$HOME/vm.sock" network allow example.org
+nixvm ctl --control "$HOME/vm.sock" set-cpus 2
+nixvm ctl --control "$HOME/vm.sock" set-memory 512M
+nixvm ctl --control "$HOME/vm.sock" resume
+```
+
+A supervisor can pass a connected Unix stream using `--control-fd N` to
+`run` or `restore`. Treat the connection as full administrative access to
+the guest. The [management protocol](docs/control.md) covers persistent
+connections, notifications, command I/O, console and VNC streams, and
+snapshots. See [network changes](docs/network.md) and
+[auto-growing ext4 on qcow2](docs/qcow2.md) for the runtime options.
+
 ## The network, by host name: `--allow-host`
 
 `--allow-host NAME` (repeatable; `*.example.com` allows every name under
@@ -224,6 +255,12 @@ those names only, on `nixvm run` and the one-shot commands:
 nixvm run --image alpine:3.20 --allow-host dl-cdn.alpinelinux.org -- apk update
 ```
 
+For a running guest, `nixvm ctl --control PATH network allow example.org`
+replaces the allowlist. Use `network none` to disconnect the guest or
+`network host` to lift the allowlist. Changing policy resets external
+connections. See [live network control](docs/network.md) for DNS, link
+addresses, MTU and the behavior of existing sockets.
+
 - **DNS**: only allowed names resolve; any other is `NXDOMAIN`. nixvm sees
   every query the guest sends (UDP or TCP, to port 53 of any address) and
   remembers the addresses each allowed name resolved to: `A`/`AAAA`
@@ -233,7 +270,7 @@ nixvm run --image alpine:3.20 --allow-host dl-cdn.alpinelinux.org -- apk update
   not, itself). An address is remembered for its DNS TTL, at least 10
   minutes from when it was last resolved or connected to, at most a day;
   65,536 (address, name) pairs at most, the least recently used forgotten
-  first. Only new connections look it up: an open one is never cut off.
+  first. Expiration affects new connections only.
 - **TCP** reaches only those addresses, and each connection's first bytes
   must name an allowed host that resolved to the address it went to: the
   TLS ClientHello's server name (SNI) or the HTTP/1.x `Host` header. Up to

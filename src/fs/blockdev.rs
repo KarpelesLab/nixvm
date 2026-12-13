@@ -84,6 +84,14 @@ impl Disks {
         dev
     }
 
+    /// Reflect an auto-growing volume in /proc/partitions and sysfs.
+    #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+    pub(crate) fn resize(&mut self, dev: u64, bytes: u64) {
+        if let Some(d) = self.list.iter_mut().find(|d| d.dev == dev) {
+            d.bytes = bytes;
+        }
+    }
+
     /// Count an I/O of `bytes` to disk `dev` (`/proc/diskstats`).
     pub fn account(&mut self, dev: u64, write: bool, bytes: u64) {
         if let Some(d) = self.list.iter_mut().find(|d| d.dev == dev) {

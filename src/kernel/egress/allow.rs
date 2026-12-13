@@ -29,8 +29,8 @@ use super::{ConnOption, Datagram, Egress, HostConn, HostDgram, Link, Resolution,
 ///   allowed or not, on its own). Each is remembered for its DNS TTL, but
 ///   at least 10 minutes from when it was last resolved or connected to and
 ///   at most a day; at most 65,536 (address, name) pairs, the least
-///   recently used forgotten first. Only new connections look them up: one
-///   already let through is never cut off.
+///   recently used forgotten first. Expiration affects new connections only.
+///   Replacing the policy at runtime resets existing external connections.
 /// * **TCP** reaches only those addresses, and on each connection the first
 ///   bytes the guest sends must name an allowed host that resolved to that
 ///   address: a TLS ClientHello's server name (SNI), or an HTTP/1.x

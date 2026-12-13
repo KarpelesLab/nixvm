@@ -50,6 +50,8 @@ MachineImage 51 sysv
 MachineImage 52 mqueues
 MachineImage 60 out_unwritten
 MachineImage 61 out_nonblock
+MachineImage 62 exec_env
+MachineImage 63 sessions
 TaskStateImage 0 compat
 TaskStateImage 1 tasks
 TaskStateImage 2 seccomp_filters
@@ -76,6 +78,7 @@ FsTree 6 read_only
 FsTree 7 host_id
 FsTree 8 source
 FsTree 9 cgroup_root
+FsTree 10 qcow2
 FileData 1 fs
 FileData 2 ino
 FileData 3 offset

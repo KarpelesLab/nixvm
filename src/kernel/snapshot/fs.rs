@@ -41,6 +41,8 @@ use crate::snapshot::image as img;
 /// `overlay+<kind>`, which an older nixvm refuses by name.
 pub(super) fn kind_name(r: &SnapRef<'_>) -> String {
     match r {
+        #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+        SnapRef::Qcow2 { .. } => "qcow2".into(),
         SnapRef::Tmpfs(_) => "tmpfs".into(),
         SnapRef::Synthetic(k) => (*k).to_string(),
         SnapRef::Cgroup { .. } => "cgroup2".into(),
@@ -224,6 +226,11 @@ fn short(v: &str) -> &str {
 pub(super) fn need(point: &str, r: &SnapRef<'_>) -> Option<img::NeedSummary> {
     let (kind, what) = match r {
         SnapRef::Tmpfs(_) | SnapRef::Synthetic(_) | SnapRef::Cgroup { .. } => return None,
+        #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+        SnapRef::Qcow2 { lower } => {
+            let src = lower.as_ref()?;
+            (src.kind().to_string(), describe(&source_image(src)))
+        }
         SnapRef::Host { root, read_only } => (
             "bind".to_string(),
             describe(&source_image(&FsSource::Host {
@@ -269,8 +276,24 @@ pub(super) fn open_sources(
     let mut missing = Vec::new();
     for (i, t) in trees.iter().enumerate() {
         let Some(t) = t else { continue };
-        let Some(src) = &t.source else { continue };
-        match open_source(src, opts) {
+        let opened = if t.kind == "qcow2" {
+            #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+            {
+                let disk = t
+                    .qcow2
+                    .as_ref()
+                    .ok_or_else(|| super::corrupt("missing qcow2 checkpoint"))?;
+                open_qcow2(disk, opts)
+            }
+            #[cfg(not(all(feature = "fstool", not(target_arch = "wasm32"))))]
+            {
+                Err("qcow2 requires a native build with the fstool feature".into())
+            }
+        } else {
+            let Some(src) = &t.source else { continue };
+            open_source(src, opts)
+        };
+        match opened {
             Ok(fs) => {
                 out.insert(i as u32, fs);
             }
@@ -336,53 +359,67 @@ fn open_image(
         return Err(format!("{}: a format this nixvm can't mount", describe(s)));
     }
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        let m = std::fs::metadata(path).map_err(|e| format!("{} isn't here ({e})", describe(s)))?;
-        let mtime_ns = m
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
-        let mut changed = Vec::new();
-        if m.len() != s.size {
-            changed.push(format!("its size is {} now", m.len()));
-        }
-        if mtime_ns != s.mtime_ns {
-            changed.push("its modification time differs".to_string());
-        }
-        if changed.is_empty() {
-            match crate::fs::head_digest(path) {
-                Ok(h) if h == s.head_digest => {}
-                Ok(_) => changed.push("its contents differ".into()),
-                Err(e) => return Err(format!("{}: {e}", describe(s))),
-            }
-        }
-        if verify && changed.is_empty() {
-            if s.digest.is_empty() {
-                return Err(format!(
-                    "{}: the snapshot holds no digest of all of it to verify it against (it \
-                     was taken without one: SnapshotOptions::image_digests)",
-                    describe(s)
-                ));
-            }
-            match crate::fs::file_digest(path) {
-                Ok(d) if d == s.digest => {}
-                Ok(d) => changed.push(format!("its contents differ (sha256:{d})")),
-                Err(e) => return Err(format!("{}: {e}", describe(s))),
-            }
-        }
-        if !changed.is_empty() && !force {
-            return Err(format!(
-                "{} changed: {} (restore with force to use it as it is)",
-                describe(s),
-                changed.join(", ")
-            ));
-        }
-    }
+    verify_image(s, force, verify)?;
+    #[cfg(target_arch = "wasm32")]
+    let _ = (force, verify);
     crate::fs::FsToolMount::open_squashfs(path)
         .map(|f| Box::new(f) as Box<dyn MountFs>)
         .map_err(|e| format!("{}: {e}", describe(s)))
 }
+
+#[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+fn verify_image(s: &img::FsSourceImage, force: bool, verify: bool) -> Result<(), String> {
+    let path = std::path::Path::new(&s.path);
+    let m = std::fs::metadata(path).map_err(|e| format!("{} isn't here ({e})", describe(s)))?;
+    let mtime_ns = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
+    let mut changed = Vec::new();
+    if m.len() != s.size {
+        changed.push(format!("its size is {} now", m.len()));
+    }
+    if mtime_ns != s.mtime_ns {
+        changed.push("its modification time differs".to_string());
+    }
+    if changed.is_empty() {
+        match crate::fs::head_digest(path) {
+            Ok(h) if h == s.head_digest => {}
+            Ok(_) => changed.push("its contents differ".into()),
+            Err(e) => return Err(format!("{}: {e}", describe(s))),
+        }
+    }
+    if verify && changed.is_empty() {
+        if s.digest.is_empty() {
+            return Err(format!(
+                "{}: the snapshot holds no digest of all of it to verify it against (it \
+                     was taken without one: SnapshotOptions::image_digests)",
+                describe(s)
+            ));
+        }
+        match crate::fs::file_digest(path) {
+            Ok(d) if d == s.digest => {}
+            Ok(d) => changed.push(format!("its contents differ (sha256:{d})")),
+            Err(e) => return Err(format!("{}: {e}", describe(s))),
+        }
+    }
+    if !changed.is_empty() && !force {
+        return Err(format!(
+            "{} changed: {} (restore with force to use it as it is)",
+            describe(s),
+            changed.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+mod qcow2;
+#[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+pub(super) use qcow2::checkpoint;
+#[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+use qcow2::open_qcow2;
 
 /// An OCI image's root, by its manifest's digest: from the local layout or
 /// archive it was loaded from, or pulled by digest (the blob cache answers

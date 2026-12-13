@@ -355,7 +355,7 @@ pub struct Passthrough {
     charged: std::collections::HashMap<(u64, u64), u64>,
     /// Which regular files never change, by their path as walked (see
     /// [`Self::unchanging`]); `None`: none is said to.
-    unchanging: Option<Unchanging>,
+    unchanging: Option<UnchangingFiles>,
     /// What was found of the unchanging files, by the path asked for.
     memo: Memo,
     /// What walks found at unchanging paths, by the path walked.
@@ -436,6 +436,15 @@ pub type HostIoctls = fn(Option<fs::File>, &Path) -> Arc<dyn IoctlHandler>;
 /// given a node's path, one name per component, and its kind (`None`: there
 /// is nothing there).
 pub type Unchanging = fn(&[String], Option<NodeKind>) -> bool;
+
+#[derive(Debug, Clone, Copy)]
+enum UnchangingFiles {
+    Custom(Unchanging),
+    /// An optimization built into the sandbox's read-only root. A Linux
+    /// guest can restore on a build without this cache.
+    #[cfg(feature = "darwin")]
+    DarwinCache,
+}
 
 /// The `stat`s and open files of an unchanging mapping's files
 /// ([`Passthrough::unchanging`]), kept: every operation of a passthrough
@@ -685,7 +694,13 @@ impl Passthrough {
     /// ```
     #[must_use]
     pub fn unchanging(mut self, unchanging: Unchanging) -> Self {
-        self.unchanging = Some(unchanging);
+        self.unchanging = Some(UnchangingFiles::Custom(unchanging));
+        self
+    }
+
+    #[cfg(feature = "darwin")]
+    pub(crate) fn with_darwin_cache(mut self) -> Self {
+        self.unchanging = Some(UnchangingFiles::DarwinCache);
         self
     }
 
@@ -975,7 +990,11 @@ impl Passthrough {
 
     /// The unchanging function, if this mapping has one and is read-only.
     fn unchanging_fn(&self) -> Option<Unchanging> {
-        self.unchanging.filter(|_| self.read_only)
+        match self.unchanging.filter(|_| self.read_only)? {
+            UnchangingFiles::Custom(f) => Some(f),
+            #[cfg(feature = "darwin")]
+            UnchangingFiles::DarwinCache => Some(crate::darwin::cache::is_cache_file),
+        }
     }
 
     /// Regular file `rel`, open, if it's an unchanging one
@@ -1581,10 +1600,11 @@ impl MountFs for Passthrough {
             r.names = self.apkg_names();
             return Some(super::SnapRef::Source(super::FsSource::Apkg(r)));
         }
-        (self.protected.is_empty() && self.unchanging.is_none()).then(|| super::SnapRef::Host {
-            root: self.root.clone(),
-            read_only: self.read_only,
-        })
+        (self.protected.is_empty() && !matches!(self.unchanging, Some(UnchangingFiles::Custom(_))))
+            .then(|| super::SnapRef::Host {
+                root: self.root.clone(),
+                read_only: self.read_only,
+            })
     }
 
     fn attach_disk_quota(&mut self, quota: &Arc<Quota>) {
@@ -2037,7 +2057,7 @@ fn enospc() -> io::Error {
 /// Whether the host filesystem holding `path` is down to its last 5% of space
 /// (at most 1 GiB of that) or inodes. If it can't be told, it's assumed fine: the
 /// host will still report a truly full disk itself.
-fn host_is_low_on_space(path: &Path) -> bool {
+pub(super) fn host_is_low_on_space(path: &Path) -> bool {
     let Some(HostSpace {
         total,
         avail,

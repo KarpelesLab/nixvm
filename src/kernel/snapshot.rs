@@ -388,9 +388,16 @@ struct Request {
     at_exit: bool,
 }
 
+/// Run only at a scheduler boundary, with every vCPU checked in.
+type SchedulerJob = Box<dyn FnOnce(&Kernel) + Send>;
+
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct CtlState {
     request: Option<Request>,
+    writing: bool,
+    jobs: std::collections::VecDeque<SchedulerJob>,
+    paused: bool,
     next_id: u64,
     /// Outcomes of served requests, by id, until their caller takes them.
     results: BTreeMap<u64, Result<(), SnapshotError>>,
@@ -408,6 +415,7 @@ struct CtlState {
 /// The machine's snapshot controls, shared with its [`SnapshotHandle`]s.
 #[derive(Default)]
 pub(super) struct SnapCtl {
+    pub(super) console: std::sync::OnceLock<crate::console::Console>,
     /// A request is waiting for the scheduler (read without the lock).
     pending: std::sync::atomic::AtomicBool,
     /// A scheduler is running the machine.
@@ -451,6 +459,11 @@ impl SnapCtl {
         self.running.store(on, std::sync::atomic::Ordering::Release);
         if !on {
             let mut st = self.state.lock().unwrap();
+            // Closing the reply channels wakes all blocked control clients.
+            st.jobs.clear();
+            st.paused = false;
+            self.pending
+                .store(false, std::sync::atomic::Ordering::Release);
             if let Some(r) = st.request.take() {
                 let e = Err(SnapshotError::Busy("the machine stopped first".into()));
                 if r.at_exit {
@@ -459,8 +472,6 @@ impl SnapCtl {
                 } else {
                     st.results.insert(r.id, e);
                 }
-                self.pending
-                    .store(false, std::sync::atomic::Ordering::Release);
             }
             self.cv.notify_all();
         }
@@ -488,6 +499,47 @@ impl std::fmt::Debug for SnapshotHandle {
 }
 
 impl SnapshotHandle {
+    /// Serialize short kernel operations with vCPU execution and snapshots.
+    /// The scheduler never waits on a caller to collect its result.
+    pub(crate) fn on_scheduler<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Kernel) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut st = self.0.state.lock().unwrap();
+        if !self.is_running() {
+            return Err("the machine isn't running".into());
+        }
+        if st.jobs.len() >= 128 {
+            return Err("too many pending control requests".into());
+        }
+        st.jobs.push_back(Box::new(move |kernel| {
+            let _ = tx.send(f(kernel));
+        }));
+        self.0
+            .pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.0.cv.notify_all();
+        drop(st);
+        rx.recv()
+            .map_err(|_| "the machine stopped first".to_string())?
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) -> Result<(), String> {
+        self.on_scheduler(move |k| {
+            k.snap.state.lock().unwrap().paused = paused;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.0.state.lock().unwrap().paused
+    }
+
+    pub(crate) fn console(&self) -> Option<crate::console::Console> {
+        self.0.console.get().cloned()
+    }
+
     /// Snapshot the running machine into `sink`, and then let it carry on —
     /// or, with `stop`, end its run (which returns
     /// [`VcpuError::Stopped`]): what migrating it away does. Blocks until
@@ -530,7 +582,7 @@ impl SnapshotHandle {
                 "the machine isn't running (snapshot it with Kernel::snapshot)".into(),
             ));
         }
-        if st.request.is_some() {
+        if st.request.is_some() || st.writing {
             return Err(SnapshotError::Busy(
                 "another snapshot is being taken".into(),
             ));
@@ -912,52 +964,70 @@ impl Kernel {
     /// is home). Whether the run is to end now.
     pub(super) fn serve_snapshot_request(&self) -> bool {
         use std::sync::atomic::Ordering;
-        let mut st = self.snap.state.lock().unwrap();
-        let Some(mut req) = st.request.take() else {
-            self.snap.pending.store(false, Ordering::Release);
-            return false;
-        };
-        drop(st);
-        let result = match req.sink.as_mut() {
-            Some(sink) => self
-                .snapshot_now(sink, &req.opts)
-                .and_then(|()| sink.flush().map_err(SnapshotError::Io)),
-            None => Ok(()),
-        };
-        let mut st = self.snap.state.lock().unwrap();
-        if let Err(SnapshotError::Busy(_)) = &result
-            && req.busy < BUSY_TRIES
-        {
-            // A vcpu stopped inside a trampoline: run on a little, and try
-            // again at the next stop.
-            req.busy += 1;
-            st.request = Some(req);
-            return false;
+        loop {
+            let mut st = self.snap.state.lock().unwrap();
+            // While paused we can still accept a snapshot, stop, or another
+            // management request. Never sleep holding a lock the caller needs.
+            let mut req = loop {
+                if let Some(req) = st.request.take() {
+                    st.writing = true;
+                    break req;
+                }
+                if let Some(job) = st.jobs.pop_front() {
+                    drop(st);
+                    job(self);
+                    st = self.snap.state.lock().unwrap();
+                } else if st.paused {
+                    st = self.snap.cv.wait(st).unwrap();
+                } else {
+                    self.snap.pending.store(false, Ordering::Release);
+                    return false;
+                }
+            };
+            drop(st);
+            let result = match req.sink.as_mut() {
+                Some(sink) => self
+                    .snapshot_now(sink, &req.opts)
+                    .and_then(|()| sink.flush().map_err(SnapshotError::Io)),
+                None => Ok(()),
+            };
+            let mut st = self.snap.state.lock().unwrap();
+            st.writing = false;
+            if let Err(SnapshotError::Busy(_)) = &result
+                && req.busy < BUSY_TRIES
+                && !st.paused
+            {
+                // A vcpu stopped inside a trampoline: run on a little, and try
+                // again at the next stop.
+                req.busy += 1;
+                st.request = Some(req);
+                return false;
+            }
+            let stop = req.stop && result.is_ok();
+            // The machine carries on elsewhere, with what the host hadn't taken
+            // of its output in the snapshot: it's written there, not here.
+            if stop {
+                self.host_out.discard();
+            }
+            if req.at_exit {
+                st.at_exit_result = Some(result);
+                st.at_exit_in_flight = false;
+            } else {
+                st.results.insert(req.id, result);
+            }
+            // The sink is done with: a file is closed, a socket sees its end.
+            drop(req);
+            self.snap.cv.notify_all();
+            drop(st);
+            // The tasks parked when it was taken look again (their waits were
+            // rewound), and PID 1's exit goes on.
+            self.shared.lock().unwrap().unpark_all();
+            if stop {
+                self.snap.stopped.store(true, Ordering::Release);
+                return true;
+            }
+            // Handle a pause or queued job without releasing a vCPU in between.
         }
-        self.snap.pending.store(false, Ordering::Release);
-        let stop = req.stop && result.is_ok();
-        // The machine carries on elsewhere, with what the host hadn't taken
-        // of its output in the snapshot: it's written there, not here.
-        if stop {
-            self.host_out.discard();
-        }
-        if req.at_exit {
-            st.at_exit_result = Some(result);
-            st.at_exit_in_flight = false;
-        } else {
-            st.results.insert(req.id, result);
-        }
-        // The sink is done with: a file is closed, a socket sees its end.
-        drop(req);
-        self.snap.cv.notify_all();
-        drop(st);
-        // The tasks parked when it was taken look again (their waits were
-        // rewound), and PID 1's exit goes on.
-        self.shared.lock().unwrap().unpark_all();
-        if stop {
-            self.snap.stopped.store(true, Ordering::Release);
-        }
-        stop
     }
 
     /// Snapshot the machine into `w`. It must not be running (between
@@ -1004,6 +1074,10 @@ impl Kernel {
     fn task_blocker(p: &ProcInfo) -> Option<&'static str> {
         if matches!(p.run, RunState::Zombie(_)) {
             return None;
+        }
+        #[cfg(feature = "darwin")]
+        if p.darwin.is_some() {
+            return Some("a Darwin task");
         }
         // Timers, caps, prctl, seccomp filters, ptrace and debug registers:
         // `TaskStateImage` (area core, debug, security).
@@ -1097,38 +1171,13 @@ impl Kernel {
     }
 
     /// Take the snapshot: the machine is stopped (no CPU runs guest code).
-    #[allow(clippy::too_many_lines)]
-    fn snapshot_now(&self, w: &mut dyn Write, opts: &SnapshotOptions) -> Result<(), SnapshotError> {
-        // A resize asked for while it's taken waits for it to be done; one
-        // under way is done first. Never half of one.
-        let _no_resize = self.resources.hold();
+    /// Non-mutating preflight, shared with snapshot-status. Check the
+    /// machine before any writable image is advanced to a new layer.
+    fn check_snapshot(&self) -> Result<(), SnapshotError> {
         if let Some(b) = self.snapshot_blocker() {
             return Err(unsupported(b));
         }
-        // The filesystems first (vfs is taken before `sh`'s state is used,
-        // and released before it is locked, so no lock order is crossed).
-        let (tables, fs_list, shm_fs, names, needs) = {
-            let mut vfs = self.vfs.lock().unwrap();
-            let tables = vfs.snapshot_tables();
-            let names = ipc::NodeNames::new(&mut vfs, &tables.filesystems);
-            let mut fs_list = Vec::new();
-            let mut needs = Vec::new();
-            for (point, fs) in &tables.filesystems {
-                let g = fs.lock().unwrap();
-                let Some(r) = g.snapshot_ref() else {
-                    return Err(unsupported(format!(
-                        "a {} filesystem (at {point})",
-                        g.fs_type()
-                    )));
-                };
-                needs.extend(fs::need(point, &r));
-                fs_list.push((point.clone(), fs::kind_name(&r), Arc::clone(fs)));
-            }
-            let shm_fs = Self::capture_shm_fs(&vfs, &fs_list)?;
-            (tables, fs_list, shm_fs, names, needs)
-        };
-
-        let mut sh = self.shared.lock().unwrap();
+        let sh = self.shared.lock().unwrap();
         if !sh.stdin_buf.is_empty() {
             return Err(unsupported("buffered terminal input"));
         }
@@ -1160,6 +1209,52 @@ impl Kernel {
             return Err(unsupported(why));
         }
 
+        Ok(())
+    }
+
+    pub(crate) fn check_snapshot_support(&self) -> Option<String> {
+        if let Err(e) = self.check_snapshot() {
+            return Some(e.to_string());
+        }
+        let vfs = self.vfs.lock().unwrap();
+        for (point, fs) in &vfs.snapshot_tables().filesystems {
+            let g = fs.lock().unwrap();
+            if g.snapshot_ref().is_none() {
+                return Some(format!("a {} filesystem (at {point})", g.fs_type()));
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn snapshot_now(&self, w: &mut dyn Write, opts: &SnapshotOptions) -> Result<(), SnapshotError> {
+        // A resize asked for while it's taken waits for it to be done; one
+        // under way is done first. Never half of one.
+        let _no_resize = self.resources.hold();
+        self.check_snapshot()?;
+        // Drop the mount table lock before taking the shared lock again.
+        let (tables, fs_list, shm_fs, names, needs) = {
+            let mut vfs = self.vfs.lock().unwrap();
+            let tables = vfs.snapshot_tables();
+            let names = ipc::NodeNames::new(&mut vfs, &tables.filesystems);
+            let mut fs_list = Vec::new();
+            let mut needs = Vec::new();
+            for (point, fs) in &tables.filesystems {
+                let g = fs.lock().unwrap();
+                let Some(r) = g.snapshot_ref() else {
+                    return Err(unsupported(format!(
+                        "a {} filesystem (at {point})",
+                        g.fs_type()
+                    )));
+                };
+                needs.extend(fs::need(point, &r));
+                fs_list.push((point.clone(), fs::kind_name(&r), Arc::clone(fs)));
+            }
+            let shm_fs = Self::capture_shm_fs(&vfs, &fs_list)?;
+            (tables, fs_list, shm_fs, names, needs)
+        };
+
+        let mut sh = self.shared.lock().unwrap();
         // Nothing stands in the way: bring the tasks to a stop.
         Self::quiesce_tasks(&mut sh)?;
 
@@ -1198,6 +1293,7 @@ impl Kernel {
         // they refer to (and what's in flight on the sockets).
         let mut ipc_part = MachineImage::default();
         let shm_frames = ipc::capture(self, &sh, &mut cap, &names, &mm_map, &mut ipc_part)?;
+        let sessions = self.attached.image(|index| cap.pipe(index))?;
         // A FIFO open waiting for its other end holds its pipe too.
         for p in &live {
             if let Some(w) = p.info.fifo_wait {
@@ -1472,7 +1568,13 @@ impl Kernel {
             ptys: ipc_part.ptys,
             mqueues: ipc_part.mqueues,
             sysv: ipc_part.sysv,
-            compat: img::MACHINE_COMPAT,
+            // Older readers cannot service the extra host pipe or PTY ends.
+            compat: if sessions.is_empty() {
+                1
+            } else {
+                img::MACHINE_COMPAT
+            },
+            sessions,
             tasks,
             spaces: spaces_out,
             fd_tables,
@@ -1504,6 +1606,7 @@ impl Kernel {
             net: ipc_part.net,
             time_used: self.time_used(),
             stdin_unread: Bytes(self.stdin.unread()),
+            exec_env: self.exec_env.clone(),
             out_unwritten: self
                 .host_out
                 .unwritten()
@@ -1530,6 +1633,27 @@ impl Kernel {
                 .map(|(i, g, runs)| (*i, &**g, runs.as_slice()))
                 .collect();
             memory::plan_pages(&spaces)
+        };
+
+        // Roll persistent volumes only after every refusal above. A disk
+        // checkpoint remains valid even if writing the VM stream then fails.
+        #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+        let (needs, mut checkpoints) = {
+            let mut needs = needs;
+            let mut checkpoints = BTreeMap::new();
+            for (i, (point, kind, mount)) in fs_list.iter().enumerate() {
+                if kind == "qcow2" {
+                    let mut g = mount.lock().unwrap();
+                    let disk = fs::checkpoint(g.as_mut(), opts.image_digests)?;
+                    needs.extend(disk.layers.iter().map(|layer| img::NeedSummary {
+                        point: point.clone(),
+                        kind: "qcow2".into(),
+                        what: fs::describe(layer),
+                    }));
+                    checkpoints.insert(i, disk);
+                }
+            }
+            (needs, checkpoints)
         };
 
         let manifest = Manifest {
@@ -1608,6 +1732,11 @@ impl Kernel {
                 Some(SnapRef::Synthetic(_)) => out.record(kind::FS_TREE, true, &tree)?,
                 Some(SnapRef::Cgroup { root }) => {
                     tree.cgroup_root = Some(root);
+                    out.record(kind::FS_TREE, true, &tree)?;
+                }
+                #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+                Some(SnapRef::Qcow2 { .. }) => {
+                    tree.qcow2 = checkpoints.remove(&index);
                     out.record(kind::FS_TREE, true, &tree)?;
                 }
                 Some(SnapRef::Source(src)) => {
@@ -2003,7 +2132,7 @@ impl Kernel {
                         ))
                     })?,
                 ),
-                _ if t.source.is_some() => sources
+                _ if t.source.is_some() || t.kind == "qcow2" => sources
                     .remove(&m.fs)
                     .ok_or_else(|| corrupt("a filesystem mounted twice"))?,
                 other => {
@@ -2196,6 +2325,14 @@ impl Kernel {
         ipc::load_shm(&mut kernel, &machine, shm_frames)?;
         kernel.load_ns(ns_img.as_ref())?;
         kernel.net.get_mut().unwrap().reattach(egress);
+        // A restore can still fail after opening disk branches (for
+        // example on a bad stream digest). Keep them only on success.
+        #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+        for (_, fs) in kernel.vfs.get_mut().unwrap().snapshot_tables().filesystems {
+            if let Some(disk) = fs.lock().unwrap().as_qcow2_mut() {
+                disk.accept_restore();
+            }
+        }
         Ok(Restored {
             kernel,
             backend,
@@ -2402,6 +2539,7 @@ impl Kernel {
         sh.memfd_seq = m.memfd_seq;
         sh.stdin_closed = m.stdin_closed;
         self.stdin.preload(&m.stdin_unread.0);
+        self.exec_env.clone_from(&m.exec_env);
         // What the host hadn't taken of the guest's output: first out.
         let out: Vec<(usize, Vec<u8>)> = m
             .out_unwritten
@@ -2639,6 +2777,7 @@ impl Kernel {
             Self::restore_space_state(sh, mi);
         }
         ipc::load_sockets(self, m, &lives, &mut |f| fd_load.fd(f))?;
+        self.attached.restore(m).map_err(corrupt)?;
         Ok(())
     }
 }

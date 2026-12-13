@@ -502,6 +502,11 @@ impl MountFs for Overlay {
         "overlay"
     }
 
+    #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+    fn as_qcow2_mut(&mut self) -> Option<&mut super::FsToolMount> {
+        self.upper.as_qcow2_mut()
+    }
+
     /// Its upper layer whole and its lower by reference: a tmpfs upper over
     /// a read-only host directory (the form every nixvm reads) or over any
     /// filesystem a snapshot records by reference; a persistent overlay
@@ -518,6 +523,10 @@ impl MountFs for Overlay {
             _ => return None,
         };
         match self.upper.snapshot_ref()? {
+            #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+            SnapRef::Qcow2 { lower: None } if self._lock.is_none() => {
+                Some(SnapRef::Qcow2 { lower: Some(lower) })
+            }
             SnapRef::Tmpfs(upper) if self._lock.is_none() => Some(match lower {
                 FsSource::Host {
                     root,

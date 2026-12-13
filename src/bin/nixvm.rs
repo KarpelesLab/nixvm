@@ -26,6 +26,12 @@ use std::process::ExitCode;
 use nixvm::kernel::egress::NameAllowlist;
 use nixvm::{Arch, Sandbox};
 
+#[cfg(any(unix, nixvm_linux))]
+#[path = "nixvm/management.rs"]
+mod management;
+#[cfg(any(unix, nixvm_linux))]
+use management::{Control, cmd_ctl};
+
 /// The platform of the release archive this binary ships in (`linux-x86_64`,
 /// `linux-aarch64`, `macos-universal`), set by the release workflow
 /// (.github/workflows/release-binaries.yml) at compile time; `None` for a
@@ -204,7 +210,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut url_files: Vec<(String, String)> = Vec::new();
     let mut max_fetch: Option<u64> = None;
     let mut allow: Option<NameAllowlist> = None;
-    let mut control: Option<String> = None;
+    let mut control = Control::default();
+    let mut no_network = false;
     let mut i = 0;
     // Parse options until the `--` separator, then the rest is the command.
     let command: Vec<String> = loop {
@@ -226,10 +233,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 builder = builder.snapshot_on_failure(path);
                 i += 2;
             }
-            Some("--control") => {
-                match control_path(args, i, "run") {
-                    Ok(p) => control = Some(p),
-                    Err(c) => return c,
+            Some("--control" | "--control-fd") => {
+                if let Err(c) = control.parse(args, i) {
+                    return c;
                 }
                 i += 2;
             }
@@ -271,6 +277,35 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 builder = builder.work_dir(dir);
+                i += 2;
+            }
+            Some(flag @ ("--qcow2" | "--root-qcow2" | "--overlay-qcow2")) => {
+                let mut fields = args.get(i + 1).map_or("", String::as_str).split(':');
+                let path = fields.next().unwrap_or_default();
+                let guest = if flag == "--qcow2" {
+                    fields.next().unwrap_or_default()
+                } else {
+                    "/"
+                };
+                let max = fields.next().map(|n| parse_size(n).filter(|b| *b > 0));
+                if path.is_empty()
+                    || !guest.starts_with('/')
+                    || matches!(max, Some(None))
+                    || fields.next().is_some()
+                {
+                    let spec = if flag == "--qcow2" {
+                        "FILE:/GUEST[:MAX]"
+                    } else {
+                        "FILE[:MAX]"
+                    };
+                    eprintln!("nixvm: {flag} needs {spec} (e.g. MAX of 4G)");
+                    return ExitCode::FAILURE;
+                }
+                builder = if flag == "--overlay-qcow2" {
+                    builder.overlay_qcow2(path, max.flatten())
+                } else {
+                    builder.mount_qcow2(guest, path, max.flatten())
+                };
                 i += 2;
             }
             Some("--root") => {
@@ -430,6 +465,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 max_fetch = Some(v);
                 i += 2;
             }
+            Some("--no-network") => {
+                no_network = true;
+                i += 1;
+            }
             Some("--allow-host") => {
                 match allow_host(allow.take(), args.get(i + 1)) {
                     Ok(list) => allow = Some(list),
@@ -450,7 +489,13 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
-    if let Some(list) = allow {
+    if no_network {
+        if allow.is_some() {
+            eprintln!("nixvm run: --no-network conflicts with --allow-host");
+            return ExitCode::FAILURE;
+        }
+        builder = builder.network(nixvm::Network::None);
+    } else if let Some(list) = allow {
         builder = builder.network(nixvm::Network::allowlist(list));
     }
     if !url_files.is_empty() {
@@ -532,7 +577,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         };
         snapshot_kms(devs.screen, path);
     }
-    let _control = match serve_control(control.as_deref(), sandbox.controller()) {
+    let _control = match control.serve(sandbox.controller()) {
         Ok(c) => c,
         Err(code) => return code,
     };
@@ -1260,7 +1305,7 @@ fn cmd_snapshot(args: &[String]) -> ExitCode {
                 "usage: nixvm snapshot info [--json] <file>\n       \
                  nixvm snapshot ls <file> <guest dir>\n       \
                  nixvm snapshot extract <file> <guest path> [<host file>]\n       \
-                 nixvm snapshot take --control <socket> [--stop] [--zstd] [--digest] <file>|-"
+                 nixvm snapshot take (--control <socket> | --control-fd <fd>) [--stop] [--zstd] [--digest] [--image-digests] <file>|-"
             );
             ExitCode::FAILURE
         }
@@ -1417,37 +1462,44 @@ fn print_ls_entry(e: &nixvm::snapshot::report::Entry) {
     );
 }
 
-/// The `--control` socket's path from `args[i + 1]`.
-fn control_path(args: &[String], i: usize, what: &str) -> Result<String, ExitCode> {
-    args.get(i + 1).cloned().ok_or_else(|| {
-        eprintln!("nixvm {what}: --control needs the control socket's path");
-        ExitCode::FAILURE
-    })
+#[cfg(not(any(unix, nixvm_linux)))]
+#[derive(Default)]
+struct Control;
+
+#[cfg(not(any(unix, nixvm_linux)))]
+impl Control {
+    fn parse(&mut self, _args: &[String], _i: usize) -> Result<(), ExitCode> {
+        eprintln!("nixvm: control sockets need Unix-domain sockets");
+        Err(ExitCode::FAILURE)
+    }
+    fn serve(self, _ctl: nixvm::sandbox::Controller) -> Result<Option<()>, ExitCode> {
+        Ok(None)
+    }
 }
 
 /// `nixvm snapshot take --control PATH [--stop] FILE|-`: ask a running
 /// `nixvm` for a snapshot through its control socket, into `FILE` (or
 /// stdout); with `--stop` its run ends once it's written (migration).
-#[cfg(unix)]
+#[cfg(any(unix, nixvm_linux))]
 fn cmd_snapshot_take(args: &[String]) -> ExitCode {
     use std::io::{BufRead, Read, Write};
-    let mut control = None;
+    let mut control = Control::default();
     let mut stop = false;
-    let (mut zstd, mut digest) = (false, false);
+    let (mut zstd, mut digest, mut image_digests) = (false, false, false);
     let mut out = None;
     let mut i = 0;
     while let Some(a) = args.get(i) {
         match a.as_str() {
-            "--control" => match control_path(args, i, "snapshot take") {
-                Ok(p) => {
-                    control = Some(p);
-                    i += 1;
+            "--control" | "--control-fd" => {
+                if let Err(c) = control.parse(args, i) {
+                    return c;
                 }
-                Err(c) => return c,
-            },
+                i += 1;
+            }
             "--stop" => stop = true,
             "--zstd" => zstd = true,
             "--digest" => digest = true,
+            "--image-digests" => image_digests = true,
             p if out.is_none() => out = Some(p.to_string()),
             other => {
                 eprintln!("nixvm snapshot take: unexpected `{other}`");
@@ -1456,9 +1508,9 @@ fn cmd_snapshot_take(args: &[String]) -> ExitCode {
         }
         i += 1;
     }
-    let (Some(control), Some(out)) = (control, out) else {
+    let Some(out) = out else {
         eprintln!(
-            "usage: nixvm snapshot take --control <socket> [--stop] [--zstd] [--digest] <file>|-"
+            "usage: nixvm snapshot take (--control <socket> | --control-fd <fd>) [--stop] [--zstd] [--digest] [--image-digests] <file>|-"
         );
         return ExitCode::FAILURE;
     };
@@ -1467,20 +1519,25 @@ fn cmd_snapshot_take(args: &[String]) -> ExitCode {
         ExitCode::FAILURE
     };
     let mut line = String::from("snapshot");
-    for (on, word) in [(stop, " stop"), (zstd, " zstd"), (digest, " digest")] {
+    for (on, word) in [
+        (stop, " stop"),
+        (zstd, " zstd"),
+        (digest, " digest"),
+        (image_digests, " image-digests"),
+    ] {
         if on {
             line.push_str(word);
         }
     }
     let line = line.as_str();
-    let conn = match nixvm::sandbox::control::request(&control, line) {
+    let conn = match control.request(line) {
         Ok(c) => c,
-        Err(e) => return fail(format!("{control}: {e}")),
+        Err(e) => return fail(e.to_string()),
     };
     let mut conn = std::io::BufReader::with_capacity(1 << 16, conn);
     let first = match conn.fill_buf() {
         Ok(b) => b.first().copied(),
-        Err(e) => return fail(format!("{control}: {e}")),
+        Err(e) => return fail(e.to_string()),
     };
     match first {
         None => return fail("no answer from the machine".into()),
@@ -1516,7 +1573,7 @@ fn cmd_snapshot_take(args: &[String]) -> ExitCode {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, nixvm_linux)))]
 fn cmd_snapshot_take(_args: &[String]) -> ExitCode {
     eprintln!("nixvm snapshot take: control sockets are Unix-domain sockets");
     ExitCode::FAILURE
@@ -1536,102 +1593,10 @@ impl<R: std::io::Read, W: std::io::Write> std::io::Read for Tee<R, W> {
     }
 }
 
-/// `nixvm ctl --control PATH status|stop|set-cpus N|set-memory SIZE`.
-#[cfg(unix)]
-fn cmd_ctl(args: &[String]) -> ExitCode {
-    use std::io::Read;
-    let mut control = None;
-    let mut words = Vec::new();
-    let mut i = 0;
-    while let Some(a) = args.get(i) {
-        match a.as_str() {
-            "--control" => match control_path(args, i, "ctl") {
-                Ok(p) => {
-                    control = Some(p);
-                    i += 1;
-                }
-                Err(c) => return c,
-            },
-            w => words.push(w.to_string()),
-        }
-        i += 1;
-    }
-    let ok = match words
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["status" | "stop"] => true,
-        ["set-cpus", n] => parse_cpus(n).is_some(),
-        ["set-memory", s] => parse_size(s).is_some(),
-        _ => false,
-    };
-    let Some(control) = control.filter(|_| ok) else {
-        eprintln!(
-            "usage: nixvm ctl --control <socket> status | stop | set-cpus <n> | set-memory <size>"
-        );
-        return ExitCode::FAILURE;
-    };
-    let mut conn = match nixvm::sandbox::control::request(&control, &words.join(" ")) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("nixvm ctl: {control}: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut answer = String::new();
-    if let Err(e) = conn.read_to_string(&mut answer) {
-        eprintln!("nixvm ctl: {control}: {e}");
-        return ExitCode::FAILURE;
-    }
-    let mut code = ExitCode::FAILURE;
-    for l in answer.lines() {
-        if l == "ok" {
-            code = ExitCode::SUCCESS;
-        } else if let Some(e) = l.strip_prefix("error: ") {
-            eprintln!("nixvm ctl: {e}");
-        } else {
-            println!("{l}");
-        }
-    }
-    code
-}
-
-#[cfg(not(unix))]
+#[cfg(not(any(unix, nixvm_linux)))]
 fn cmd_ctl(_args: &[String]) -> ExitCode {
     eprintln!("nixvm ctl: control sockets are Unix-domain sockets");
     ExitCode::FAILURE
-}
-
-/// Serve `ctl` on the `--control` socket at `path`, if one was asked for
-/// (removed when the returned guard goes).
-#[cfg(unix)]
-fn serve_control(
-    path: Option<&str>,
-    ctl: nixvm::sandbox::Controller,
-) -> Result<Option<nixvm::sandbox::control::ControlSocket>, ExitCode> {
-    let Some(path) = path else { return Ok(None) };
-    nixvm::sandbox::control::ControlSocket::bind(path, ctl)
-        .map(Some)
-        .map_err(|e| {
-            eprintln!("nixvm: --control {path}: {e}");
-            ExitCode::FAILURE
-        })
-}
-
-#[cfg(not(unix))]
-fn serve_control(
-    path: Option<&str>,
-    _ctl: nixvm::sandbox::Controller,
-) -> Result<Option<()>, ExitCode> {
-    match path {
-        Some(_) => {
-            eprintln!("nixvm: --control: control sockets are Unix-domain sockets");
-            Err(ExitCode::FAILURE)
-        }
-        None => Ok(None),
-    }
 }
 
 /// A run's end: the exit code, or a message for a run that failed or was
@@ -1672,7 +1637,7 @@ fn cmd_restore(args: &[String]) -> ExitCode {
     let mut opts = nixvm::kernel::RestoreOptions::default();
     let mut interp = false;
     let mut path = None;
-    let mut control: Option<String> = None;
+    let mut control = Control::default();
     let mut allow: Option<NameAllowlist> = None;
     let mut on_exit: Option<String> = None;
     let mut on_failure: Option<String> = None;
@@ -1699,13 +1664,12 @@ fn cmd_restore(args: &[String]) -> ExitCode {
                 opts = opts.mem_bytes(v);
                 i += 1;
             }
-            "--control" => match control_path(args, i, "restore") {
-                Ok(p) => {
-                    control = Some(p);
-                    i += 1;
+            "--control" | "--control-fd" => {
+                if let Err(c) = control.parse(args, i) {
+                    return c;
                 }
-                Err(c) => return c,
-            },
+                i += 1;
+            }
             "--allow-host" => {
                 match allow_host(allow.take(), args.get(i + 1)) {
                     Ok(list) => allow = Some(list),
@@ -1736,12 +1700,16 @@ fn cmd_restore(args: &[String]) -> ExitCode {
     let Some(path) = path else {
         eprintln!(
             "usage: nixvm restore [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify]\n                     \
-             [--allow-host <name>]... [--no-network] [--control <socket>]\n                     \
+             [--allow-host <name>]... [--no-network] [--control <socket> | --control-fd <fd>]\n                     \
              [--snapshot-on-exit <file>] [--snapshot-on-failure <file>] <file>|-"
         );
         return ExitCode::FAILURE;
     };
     if let Some(list) = allow {
+        if opts.loopback_only {
+            eprintln!("nixvm restore: --no-network conflicts with --allow-host");
+            return ExitCode::FAILURE;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let nixvm::Network::Egress(make) = nixvm::Network::allowlist(list) {
             opts = opts.egress(make());
@@ -1817,7 +1785,7 @@ fn cmd_restore(args: &[String]) -> ExitCode {
     if let Some(p) = on_failure {
         restored = restored.snapshot_on_failure(p);
     }
-    let _control = match serve_control(control.as_deref(), restored.controller()) {
+    let _control = match control.serve(restored.controller()) {
         Ok(c) => c,
         Err(code) => return code,
     };
@@ -1837,7 +1805,7 @@ fn print_usage() {
          nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>]\n              \
                    [--no-host-pkg] [--nvidia] [-- <cmd> [args...]]\n    \
          nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd>\n    \
-         nixvm run ... [--allow-host <name>]... -- <cmd>\n    \
+         nixvm run ... [--no-network | --allow-host <name>...] -- <cmd>\n    \
          nixvm pull <name> [--arch <arch>]\n    \
          nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>]\n              \
                    [--max-input <size>] [--max-output <size>]\n              \
@@ -1846,14 +1814,18 @@ fn print_usage() {
                    [--max-fetch <size>] [--] <ffprobe args...>\n    \
          nixvm shell\n    \
          nixvm run [--snapshot-on-exit <file>] [--snapshot-on-failure <file>]\n              \
-                   [--control <socket>] [--max-cpus <n>] [--max-mem <size>] ... -- <cmd>\n    \
+                   [--control <socket> | --control-fd <fd>] [--max-cpus <n>] [--max-mem <size>] ... -- <cmd>\n    \
          nixvm snapshot info [--json] <file>|-\n    \
          nixvm snapshot ls <file>|- <guest dir>\n    \
          nixvm snapshot extract <file>|- <guest path> [<host file>]\n    \
-         nixvm snapshot take --control <socket> [--stop] [--zstd] [--digest] <file>|-\n    \
-         nixvm ctl --control <socket> status | stop | set-cpus <n> | set-memory <size>\n    \
+         nixvm snapshot take (--control <socket> | --control-fd <fd>) [--stop] [--zstd] [--digest] [--image-digests] <file>|-\n    \
+         nixvm ctl (--control <socket> | --control-fd <fd>) <command> [args...]\n              \
+                   status | capabilities | pause | resume | stop | set-cpus N | set-memory SIZE\n              \
+                   processes | signal PID SIGNUM | snapshot-status\n              \
+                   network [args...] | events | console [args...] | vnc | disks | disk-snapshot MOUNT\n              \
+                   sessions | attach PID | shell | exec [-d] [-t|-T] [--] <cmd> [args...]\n    \
          nixvm restore [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify] [--allow-host <name>]...\n              \
-                   [--no-network] [--control <socket>] [--snapshot-on-exit <file>]\n              \
+                   [--no-network] [--control <socket> | --control-fd <fd>] [--snapshot-on-exit <file>]\n              \
                    [--snapshot-on-failure <file>] <file>|-\n    \
          nixvm version\n    \
          nixvm update [--check]\n\n\
@@ -1861,11 +1833,16 @@ fn print_usage() {
          --cpus N runs the guest on N virtual CPUs (host threads; nproc shows N);\n\
          the default is NIXVM_CPUS, else 1. --max-cpus/--max-mem leave room to\n\
          grow it while it runs (nixvm ctl set-cpus/set-memory).\n\
-         --control PATH serves a Unix socket (mode 0600) to snapshot, stop or\n\
-         resize the running machine: `nixvm snapshot take --control PATH --stop - |\n\
+         --control PATH serves a Unix socket (mode 0600). --control-fd N serves\n\
+         a connected Unix stream passed by a trusted supervisor. See docs/control.md.\n\
+         `nixvm snapshot take --control PATH --stop - |\n\
          ssh host nixvm restore -` moves it to another host. --snapshot-on-failure\n\
          FILE snapshots it if PID 1 fails (status != 0, a signal, a time limit), for\n\
          `nixvm snapshot info|ls|extract` or `nixvm restore`.\n\
+         --qcow2 FILE:/GUEST[:MAX] mounts writable ext4, creating an auto-growing\n\
+         qcow2 if absent. --overlay-qcow2 FILE[:MAX] persists changes to --root or\n\
+         --image. --root-qcow2 FILE[:MAX] boots an existing ext4 disk read-write.\n\
+         These need fstool. Keep disks and their parents outside guest shares.\n\
          --root uses an extracted host rootfs directory as the guest root.\n\
          --display WxH gives the guest a Wayland display nixvm composites itself\n\
          (WAYLAND_DISPLAY is set); --display-png PATH saves its frame there.\n\

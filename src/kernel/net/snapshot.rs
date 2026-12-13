@@ -32,8 +32,8 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use super::{
-    AF_INET6, Addr, Datagram, Dgram, HostSock, Icmp, InetAddr, Kind, Net, Netlink, Pair, Sock,
-    SockOpts, Ucred,
+    Addr, Datagram, Dgram, HostSock, Icmp, InetAddr, Kind, Net, Netlink, Pair, Sock, SockOpts,
+    Ucred,
 };
 use crate::kernel::egress::{self, Egress, EgressState, Remembered};
 use crate::kernel::{Fd, GroupLife};
@@ -420,6 +420,7 @@ impl Net {
             event_clock: self.event_clock,
             autobind_next: self.autobind_next,
             egress: self.egress.as_ref().map(|e| egress_image(&e.save_state())),
+            link_override: self.link_override.map(super::control::link_image),
         })
     }
 
@@ -599,6 +600,11 @@ impl Net {
         self.next_listener = m.next_listener as usize;
         self.ping_ident = m.ping_ident;
         self.lo_state = m.lo_state.iter().copied().collect();
+        self.link_override = m
+            .link_override
+            .as_ref()
+            .map(|(mtu, addrs)| super::control::parse_link(*mtu, addrs))
+            .transpose()?;
         self.event_clock = m.event_clock;
         self.autobind_next = m.autobind_next;
         Ok(())
@@ -610,10 +616,10 @@ impl Net {
     /// carries on without (only loopback reaches it).
     pub(in crate::kernel) fn reattach(&mut self, egress: Option<Box<dyn Egress>>) {
         if let Some(e) = egress {
-            self.set_egress(e);
+            self.install_egress(e);
         }
         for n in 0..self.socks.len() {
-            let v6 = self.socks[n].domain == AF_INET6;
+            let domain = self.socks[n].domain;
             let netns = self.socks[n].netns;
             let Kind::Dgram(d) = &self.socks[n].kind else {
                 continue;
@@ -621,14 +627,14 @@ impl Net {
             if d.host.is_none() {
                 continue;
             }
-            let icmp = d.icmp.is_some();
-            let host = self.egress.as_ref().filter(|_| netns == 0).and_then(|e| {
-                if icmp {
-                    e.open_icmp(v6).ok()
-                } else {
-                    e.open_udp().ok()
-                }
-            });
+            let host = if d.icmp.is_some() {
+                self.open_icmp(netns, domain)
+            } else {
+                self.egress
+                    .as_ref()
+                    .filter(|_| netns == 0)
+                    .and_then(|e| e.open_udp().ok())
+            };
             if let Kind::Dgram(d) = &mut self.socks[n].kind {
                 d.host = host;
             }

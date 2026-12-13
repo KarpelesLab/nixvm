@@ -604,6 +604,18 @@ impl MountTable {
         Some(self.mount_ref(i).lock().fs_type())
     }
 
+    /// Call a volume operation on a disk mount or the writable upper of
+    /// a persistent overlay without giving up the mount's lock.
+    #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+    pub(crate) fn with_qcow2<T>(
+        &mut self,
+        path: &str,
+        f: impl FnOnce(&mut super::FsToolMount) -> T,
+    ) -> Option<T> {
+        let (mut fs, _) = self.resolve(path)?;
+        fs.as_qcow2_mut().map(f)
+    }
+
     /// The hierarchy a `cgroup2` mount shows, if there is one.
     #[must_use]
     pub fn cgroup_tree(&self) -> Option<super::cgroupfs::SharedTree> {

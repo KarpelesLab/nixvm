@@ -46,7 +46,7 @@ kvm = []    # KVM, Linux/x86-64 (x86-64 guests); arm64 KVM is Phase 10
 # Software CPU interpreter — the no-acceleration fallback (Phase 10).
 interp = []
 # Real on-disk filesystem images (ext2/3/4) via our `fstool` crate, for the
-# read-only guest root. Off by default so the core stays dependency-free and
+# image root or writable qcow2 disks. Off by default so the core stays lean and
 # wasm-buildable; only mounting a real image needs it.
 fstool = ["dep:fstool"]
 # In-process gzip decompression of a `.tar.gz` root image, via the `compcol`
@@ -133,10 +133,11 @@ vnc = ["compcol/zlib"]
 # `gzip` lets us repack an Alpine .tar.gz minirootfs into an ext4 root image.
 # Since 0.4.28 each filesystem is its own feature (a `default-features = false`
 # build gets none and doesn't compile); enable the ones nixvm reads/builds:
-# ext2/3/4 root images, squashfs (the repacked overlay lower), tar.
-fstool = { version = "0.5.8", optional = true, default-features = false, features = [
+# ext2/3/4 images, qcow2, squashfs (the repacked overlay lower), tar.
+fstool = { version = "0.6.0", optional = true, default-features = false, features = [
     "gzip",
     "ext",
+    "qcow2",
     "squashfs",
     "tar",
 ] }

@@ -219,6 +219,19 @@ fn control_socket_snapshots_resizes_and_migrates_a_running_machine() {
         .unwrap();
     assert!(!out.status.success());
 
+    // Live network configuration can be changed while all vCPUs are
+    // paused, and the first snapshot must retain the result.
+    ctl(&sock, &["pause"]);
+    ctl(&sock, &["network", "allow", "example.org", "*.example.org"]);
+    ctl(&sock, &["network", "link", "1450", "10.7.0.3/24"]);
+    ctl(&sock, &["network", "dns", "9.9.9.9"]);
+    let policy = ctl(&sock, &["network"]);
+    assert_eq!(status_value(&policy, "network"), "allow");
+    assert!(policy.contains("allow-host *.example.org\n"));
+    assert_eq!(status_value(&policy, "link"), "1450 10.7.0.3/24");
+    assert_eq!(status_value(&policy, "dns"), "9.9.9.9");
+    ctl(&sock, &["resume"]);
+
     // A live snapshot, the guest blocked in a read of its stdin: served
     // promptly, never waiting for input.
     let t0 = Instant::now();
@@ -316,6 +329,11 @@ fn control_socket_snapshots_resizes_and_migrates_a_running_machine() {
     assert_eq!(status_value(&ctl(&sock2, &["status"]), "cpus"), "2");
     stdin2.write_all(b"three\n").unwrap();
     lines2.wait_for("got: three");
+    assert_eq!(ctl(&sock2, &["network", "status"]), policy);
+    ctl(&sock2, &["network", "none"]);
+    assert_eq!(status_value(&ctl(&sock2, &["network"]), "network"), "none");
+    ctl(&sock2, &["network", "host"]);
+    assert_eq!(status_value(&ctl(&sock2, &["network"]), "network"), "host");
     ctl(&sock2, &["stop"]);
     let st = restored.wait().unwrap();
     assert!(st.success());

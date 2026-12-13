@@ -179,6 +179,8 @@ pub struct Config {
     pub binds: Vec<Bind>,
     /// Filesystems of the embedder's, at guest paths (after the binds).
     pub mounts: Vec<Mount>,
+    /// Native ext4 volumes, opened afresh for each run.
+    qcow2: Vec<Qcow2Mount>,
     /// Files read from URLs, at guest paths ([`SandboxBuilder::url_file`]).
     #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     pub url_files: Vec<(String, crate::fs::UrlFile)>,
@@ -228,6 +230,42 @@ pub struct Config {
     pub(crate) snapshot_on_failure: Option<SnapSink>,
     /// Stdio and the notice sink (see [`SandboxBuilder::stdout`] and co).
     pub(crate) io: Io,
+}
+
+#[derive(Debug, Clone)]
+struct Qcow2Mount {
+    guest: String,
+    path: PathBuf,
+    max_bytes: Option<u64>,
+    overlay: bool,
+}
+
+impl Qcow2Mount {
+    fn open(&self) -> Result<Box<dyn MountFs>, Error> {
+        #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+        {
+            let fs = if self.guest == "/" && !self.overlay {
+                crate::fs::FsToolMount::open_existing_qcow2(&self.path, self.max_bytes)
+            } else {
+                crate::fs::FsToolMount::open_qcow2(&self.path, self.max_bytes)
+            }
+            .map_err(|e| {
+                Error::Config(format!(
+                    "qcow2 {} at {}: {e}",
+                    self.path.display(),
+                    self.guest
+                ))
+            })?;
+            Ok(Box::new(fs))
+        }
+        #[cfg(not(all(feature = "fstool", not(target_arch = "wasm32"))))]
+        {
+            let _ = (&self.path, self.max_bytes);
+            Err(Error::Config(
+                "qcow2 requires a native build with the fstool feature".into(),
+            ))
+        }
+    }
 }
 
 /// A host directory shared into the sandbox at a guest mount point.
@@ -280,6 +318,7 @@ impl Default for SandboxBuilder {
                 prefer_interp: false,
                 binds: Vec::new(),
                 mounts: Vec::new(),
+                qcow2: Vec::new(),
                 #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
                 url_files: Vec::new(),
                 network: None,
@@ -543,6 +582,7 @@ impl SandboxBuilder {
     #[must_use]
     pub fn mounts_at(&self, guest: &str) -> bool {
         self.config.mounts.iter().any(|m| m.guest == guest)
+            || self.config.qcow2.iter().any(|m| m.guest == guest)
     }
 
     /// Use a host directory (an extracted rootfs) read-only as the guest root.
@@ -596,6 +636,45 @@ impl SandboxBuilder {
     #[must_use]
     pub fn root_dir_writable(mut self, dir: impl Into<PathBuf>) -> Self {
         self.config.root = RootSource::DirWritable(dir.into());
+        self
+    }
+
+    /// Mount a persistent writable ext4 disk. A new file is formatted
+    /// as a growing qcow2 volume. At `/` an existing bootable disk is
+    /// required. The optional cap is in virtual bytes, including ext4's
+    /// metadata. See docs/qcow2.md. Requires the native `fstool` feature.
+    #[must_use]
+    pub fn mount_qcow2(
+        mut self,
+        guest: impl Into<String>,
+        path: impl Into<PathBuf>,
+        max_bytes: Option<u64>,
+    ) -> Self {
+        self.config.qcow2.push(Qcow2Mount {
+            guest: guest.into(),
+            path: path.into(),
+            max_bytes,
+            overlay: false,
+        });
+        self
+    }
+
+    /// Boot a prepopulated whole ext4 qcow2 disk read-write.
+    #[must_use]
+    pub fn root_qcow2(self, path: impl Into<PathBuf>, max_bytes: Option<u64>) -> Self {
+        self.mount_qcow2("/", path, max_bytes)
+    }
+
+    /// Persist changes to the configured read-only root in an auto-growing
+    /// ext4 qcow2 upper. The root itself stays unchanged.
+    #[must_use]
+    pub fn overlay_qcow2(mut self, path: impl Into<PathBuf>, max_bytes: Option<u64>) -> Self {
+        self.config.qcow2.push(Qcow2Mount {
+            guest: "/".into(),
+            path: path.into(),
+            max_bytes,
+            overlay: true,
+        });
         self
     }
 
@@ -964,7 +1043,7 @@ impl Sandbox {
         #[cfg(not(feature = "oci"))]
         let lower = self.resolve_lower()?;
         let phase = Phase::start("mounts");
-        let mut mounts = self.build_mounts(lower);
+        let mut mounts = self.build_mounts(lower)?;
         preconfigure(&mut mounts, self.network_enabled());
         phase.end();
 
@@ -1074,7 +1153,7 @@ impl Sandbox {
         // Page tables in the guest's own format, for its hardware MMU.
         mem.set_guest_arch(arch)
             .map_err(|e| Error::Config(format!("guest memory: {e:?}")))?;
-        let spec = ProcessSpec::new(argv.clone(), env);
+        let spec = ProcessSpec::new(argv.clone(), env.iter().map(String::as_bytes));
         // Dynamic executables name their linker in PT_INTERP; load it alongside.
         // A Darwin program may authenticate pointers, with its keys.
         let mut pauth = None;
@@ -1108,6 +1187,7 @@ impl Sandbox {
         phase.end();
 
         let mut kernel = Kernel::new(arch, mounts);
+        kernel.set_control_context(env, self.console());
         kernel.set_cpu_features(cpu);
         kernel.set_guest_cpu(backend.name(), backend.guest_cpu());
         #[cfg(feature = "darwin")]
@@ -1354,7 +1434,7 @@ impl Sandbox {
         let mut vcpu = backend.new_vcpu(img.entry, img.stack_pointer)?;
         Self::check_aarch32(elf, vcpu.as_mut(), "ELF image")?;
 
-        let mut kernel = Kernel::new(arch, self.build_mounts(self.resolve_lower()?));
+        let mut kernel = Kernel::new(arch, self.build_mounts(self.resolve_lower()?)?);
         kernel.set_cpu_features(cpu);
         kernel.set_resources(self.resources.clone());
         let _ = install_io(&self.config.io, &mut kernel, true);
@@ -1555,17 +1635,47 @@ impl Sandbox {
     /// instances share one read-only lower — or a bare tmpfs when the root is
     /// [`RootSource::Empty`]. `/tmp` is its own tmpfs; `/dev`, `/proc`, `/sys`
     /// are synthetic; `/work` and any binds are host passthroughs ("holes").
-    fn build_mounts(&self, lower: Option<Box<dyn MountFs>>) -> MountTable {
+    fn build_mounts(&self, lower: Option<Box<dyn MountFs>>) -> Result<MountTable, Error> {
         let mut mounts = MountTable::new();
-        match lower {
-            #[cfg(any(unix, nixvm_linux))]
-            Some(lower) if matches!(self.config.root, RootSource::DirWritable(_)) => {
-                mounts.mount("/", lower);
+        let mut points = std::collections::BTreeSet::new();
+        for m in &self.config.qcow2 {
+            if !m.guest.starts_with('/')
+                || (m.guest != "/"
+                    && m.guest[1..]
+                        .split('/')
+                        .any(|c| matches!(c, "" | "." | "..")))
+                || !points.insert(&m.guest)
+            {
+                return Err(Error::Config(format!(
+                    "invalid or duplicate qcow2 mount point {:?}",
+                    m.guest
+                )));
             }
-            Some(lower) => {
-                mounts.mount("/", Box::new(Overlay::new(lower, Box::new(TmpFs::new()))));
+        }
+        if let Some(m) = self.config.qcow2.iter().find(|m| m.guest == "/") {
+            if matches!(self.config.root, RootSource::DirWritable(_))
+                || (!m.overlay && lower.is_some())
+            {
+                return Err(Error::Config("qcow2 root conflicts with another root, use overlay_qcow2 with a read-only lower".into()));
             }
-            None => mounts.mount("/", Box::new(TmpFs::new())),
+            let disk = m.open()?;
+            if m.overlay {
+                let base = lower.unwrap_or_else(|| Box::new(TmpFs::new()));
+                mounts.mount("/", Box::new(Overlay::new(base, disk)));
+            } else {
+                mounts.mount("/", disk);
+            }
+        } else {
+            match lower {
+                #[cfg(any(unix, nixvm_linux))]
+                Some(lower) if matches!(self.config.root, RootSource::DirWritable(_)) => {
+                    mounts.mount("/", lower);
+                }
+                Some(lower) => {
+                    mounts.mount("/", Box::new(Overlay::new(lower, Box::new(TmpFs::new()))));
+                }
+                None => mounts.mount("/", Box::new(TmpFs::new())),
+            }
         }
         mounts.mount("/tmp", Box::new(TmpFs::new()));
         let mut dev = DevFs::new();
@@ -1607,6 +1717,11 @@ impl Sandbox {
                 mounts.mount(b.guest.clone(), Box::new(pt));
             }
         }
+        for m in self.config.qcow2.iter().filter(|m| m.guest != "/") {
+            let disk = m.open()?;
+            mkdir_all(&mut mounts, &m.guest);
+            mounts.mount(m.guest.clone(), disk);
+        }
         for m in &self.config.mounts {
             mkdir_all(&mut mounts, &m.guest);
             mounts.mount(m.guest.clone(), (m.fs)());
@@ -1616,7 +1731,7 @@ impl Sandbox {
             mkdir_all(&mut mounts, &dir);
             mounts.mount(dir, Box::new(fs));
         }
-        mounts
+        Ok(mounts)
     }
 
     /// Resolve the overlay's read-only lower layer from the configured
@@ -1642,7 +1757,7 @@ impl Sandbox {
                     // A macOS root's dyld shared cache is read as it's
                     // touched, slid page by page (docs/darwin.md).
                     #[cfg(feature = "darwin")]
-                    let fs = fs.unchanging(crate::darwin::cache::is_cache_file);
+                    let fs = fs.with_darwin_cache();
                     Ok(Some(Box::new(fs)))
                 }
                 #[cfg(not(any(unix, nixvm_linux)))]
@@ -2054,11 +2169,7 @@ fn preconfigure(mounts: &mut MountTable, network: bool) {
     // With host egress the guest resolver must reach a real (routable)
     // nameserver; the loopback-only default (Docker's embedded 127.0.0.11) would
     // get ENETUNREACH. A root that ships its own resolv.conf is never clobbered.
-    let resolv = if network {
-        "nameserver 1.1.1.1\nnameserver 8.8.8.8\n"
-    } else {
-        "nameserver 127.0.0.11\n"
-    };
+    let resolv = crate::kernel::egress::default_resolver(network);
     let files: &[(&str, &str)] = &[
         ("/etc/hostname", "nixvm\n"),
         (
@@ -2335,7 +2446,7 @@ mod tests {
     #[test]
     fn preconfigure_seeds_etc_and_defaults_to_shell() {
         let sb = Sandbox::builder().build();
-        let mut mounts = sb.build_mounts(sb.resolve_lower().unwrap());
+        let mut mounts = sb.build_mounts(sb.resolve_lower().unwrap()).unwrap();
         preconfigure(&mut mounts, false);
         assert!(
             mounts.stat("/etc/hostname").is_some(),

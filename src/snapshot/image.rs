@@ -11,7 +11,7 @@ use super::rec::{Bytes, record};
 /// reads (see [`super::rec`]).
 pub const MANIFEST_COMPAT: u32 = 1;
 /// The [`MachineImage`]'s `compat`.
-pub const MACHINE_COMPAT: u32 = 1;
+pub const MACHINE_COMPAT: u32 = 2;
 /// The [`FsTree`]'s `compat`.
 pub const FS_COMPAT: u32 = 1;
 
@@ -219,6 +219,25 @@ record! {
         60 => out_unwritten: Vec<(u32, Bytes)>,
         /// `O_NONBLOCK` on the host stdout (bit 0) and stderr (bit 1).
         61 => out_nonblock: u32,
+        /// Launch environment for new attached processes.
+        62 => exec_env: Vec<String>,
+        /// Host ends of pipe and terminal sessions, available for reattachment.
+        63 => sessions: Vec<SessionImage>,
+    }
+}
+
+record! {
+    /// A command created by the control interface. Its guest descriptors
+    /// are in the normal fd tables. The management connection stays behind.
+    pub struct SessionImage {
+        1 => pid: i32,
+        2 => pty: Option<u64>,
+        3 => pipes: Option<(u64, u64)>,
+        4 => input: Bytes,
+        5 => output: Bytes,
+        6 => closed: bool,
+        7 => sent_eof: bool,
+        8 => resize: Option<(u16, u16)>,
     }
 }
 
@@ -574,6 +593,19 @@ record! {
         /// `cgroup2`: the cgroup its root is (a cgroup namespace's mount);
         /// `None`: the hierarchy's root.
         9 => cgroup_root: Option<u32>,
+        /// A qcow2 disk is reopened as a fresh writable child of the
+        /// frozen checkpoint. Older readers refuse the unknown tree kind.
+        10 => qcow2: Option<Qcow2Image>,
+    }
+}
+
+record! {
+    pub struct Qcow2Image {
+        /// Frozen image followed by its backing files, nearest first.
+        1 => layers: Vec<FsSourceImage>,
+        2 => max_bytes: Option<u64>,
+        /// A persistent overlay's read-only lower, if any.
+        3 => lower: Option<FsSourceImage>,
     }
 }
 
@@ -702,6 +734,9 @@ record! {
         8 => autobind_next: u32,
         /// The egress backend the machine had, if any.
         9 => egress: Option<EgressImage>,
+        /// Controller override of the guest's tun0 MTU and CIDR addresses.
+        /// Absent in older snapshots, which use the backend's default.
+        10 => link_override: Option<(u32, Vec<String>)>,
         // Keys 20-29: `AF_UNIX` (area ipc).
         /// Bound `AF_UNIX` datagram sockets by routing key.
         20 => dgram_paths: Vec<(String, u64)>,
@@ -1503,6 +1538,8 @@ record! {
         12 => fg_pgrp: i32,
         /// The session it is the controlling terminal of (0: none).
         13 => session: i32,
+        /// Length of each complete canonical line, including empty EOF records.
+        14 => lines: Vec<u32>,
     }
 }
 

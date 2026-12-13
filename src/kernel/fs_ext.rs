@@ -450,8 +450,7 @@ impl Kernel {
         if vfs.stat(&abs).is_none() {
             return err(Errno::ENOENT);
         }
-        let magic = stat::fs_magic(vfs.fs_type_at(&abs).unwrap_or("tmpfs"));
-        write_statfs_or_fault(mem, buf, magic)
+        write_statfs_or_fault(mem, buf, vfs, Some(&abs))
     }
 
     /// `fstatfs(fd, buf)` — as `statfs`, keyed by an open fd.
@@ -467,8 +466,7 @@ impl Kernel {
             Some(super::Fd::File { path, .. }) => Some(path.clone()),
             Some(_) => None,
         };
-        let fs_type = path.and_then(|p| self.vfs_for(cx).fs_type_at(&p));
-        write_statfs_or_fault(mem, buf, stat::fs_magic(fs_type.unwrap_or("tmpfs")))
+        write_statfs_or_fault(mem, buf, &mut self.vfs_for(cx), path.as_deref())
     }
 
     /// `readlinkat(dirfd, path, buf, bufsz)` — copy the link target (truncated
@@ -1580,8 +1578,37 @@ fn decode_id(v: u64) -> Option<u32> {
 }
 
 /// Write a `struct statfs` at `addr`, or return `-EFAULT`.
-fn write_statfs_or_fault(mem: &mut GuestMemory, addr: u64, magic: u64) -> i64 {
-    let buf = stat::encode_statfs(magic);
+fn write_statfs_or_fault(
+    mem: &mut GuestMemory,
+    addr: u64,
+    vfs: &mut MountTable,
+    path: Option<&str>,
+) -> i64 {
+    let fs_type = path.and_then(|p| vfs.fs_type_at(p)).unwrap_or("tmpfs");
+    #[cfg_attr(
+        not(all(feature = "fstool", not(target_arch = "wasm32"))),
+        allow(unused_mut)
+    )]
+    let mut buf = stat::encode_statfs(stat::fs_magic(fs_type));
+    #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+    if let Some(stats) = path.and_then(|p| vfs.with_qcow2(p, crate::fs::FsToolMount::capacity)) {
+        let Ok(stats) = stats else {
+            return err(Errno::EIO);
+        };
+        let bs = u64::from(stats.block_size);
+        for (offset, value) in [
+            (8, bs),
+            (16, stats.blocks),
+            (24, stats.blocks_free),
+            (32, stats.blocks_avail),
+            (40, stats.inodes),
+            (48, stats.inodes_free),
+            (64, u64::from(stats.name_max)),
+            (72, bs),
+        ] {
+            buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+    }
     if mem.write(addr, &buf).is_err() {
         err(Errno::EFAULT)
     } else {

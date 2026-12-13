@@ -432,6 +432,12 @@ pub trait MountFs: std::fmt::Debug + Send {
         None
     }
 
+    /// The writable qcow2 volume serving this mount or its overlay upper.
+    #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+    fn as_qcow2_mut(&mut self) -> Option<&mut FsToolMount> {
+        None
+    }
+
     /// How a snapshot records this filesystem (docs/snapshot.md); `None`, the
     /// default, when it can't yet — the snapshot is then refused, naming it.
     fn snapshot_ref(&self) -> Option<SnapRef<'_>> {
@@ -443,6 +449,10 @@ pub trait MountFs: std::fmt::Debug + Send {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SnapRef<'a> {
+    /// A persistent ext4 disk, possibly an overlay upper. Its writable
+    /// session is split only after the snapshot's preflight succeeds.
+    #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+    Qcow2 { lower: Option<FsSource> },
     /// An in-memory filesystem: its whole contents go in the snapshot.
     Tmpfs(&'a TmpFs),
     /// One made afresh on restore, holding nothing of the guest's own: its

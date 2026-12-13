@@ -29,6 +29,8 @@ use crate::loader::{ProcessSpec, interp_path, load_dynamic_for_cpu, load_static_
 use crate::vcpu::mem::{PAGE_SIZE, Prot};
 use crate::vcpu::{Exit, GuestMemory, Vcpu, VcpuError};
 
+mod attached;
+pub use attached::ExecSession;
 mod attrs;
 mod caps;
 mod cgroup;
@@ -1261,6 +1263,7 @@ const CLONE_ALL_FLAGS: u64 = CLONE_VM
 /// packs the termination signal into the low byte of `flags` and (for
 /// `CLONE_PIDFD`) reuses the `parent_tid` pointer as the pidfd output; `clone3`
 /// carries both as their own fields. Both are lowered to this.
+#[derive(Default)]
 struct CloneArgs {
     /// The clone flags with the exit-signal byte masked off.
     flags: u64,
@@ -2250,6 +2253,9 @@ pub struct Kernel {
     /// Snapshot requests, and whether a scheduler runs the machine (see
     /// [`snapshot`]).
     snap: Arc<snapshot::SnapCtl>,
+    attached: attached::Sessions,
+    /// PID 1's launch environment for subsequent management execs.
+    exec_env: Vec<String>,
     /// The guest's stdin when it's the host's (not the interactive
     /// terminal), read off this thread (see [`hostio`]).
     stdin: hostio::HostStdin,
@@ -2957,6 +2963,8 @@ impl Kernel {
             open_pins: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(fcntl::FileLocks::default()),
             snap,
+            attached: attached::Sessions::default(),
+            exec_env: Vec::new(),
             stdin,
             host_out,
             backend_name: "unknown",
@@ -3289,6 +3297,9 @@ impl Kernel {
     /// Give every installed service its turn. Never nests: a service that
     /// is already running (on another CPU's thread) is skipped.
     fn run_services(&self) {
+        if self.attached.active() {
+            self.service_sessions();
+        }
         if !self.has_services.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -3305,7 +3316,11 @@ impl Kernel {
     /// takes input from the user whenever they give it), or a GPU a task
     /// waits on.
     fn host_io_pending(&self) -> bool {
-        self.host_polled_io() || self.host_waited_io() || self.stdin.busy() || self.host_out.busy()
+        self.attached.active()
+            || self.host_polled_io()
+            || self.host_waited_io()
+            || self.stdin.busy()
+            || self.host_out.busy()
     }
 
     /// The part of [`Kernel::host_io_pending`] nothing wakes the scheduler
@@ -4745,7 +4760,7 @@ impl Kernel {
                     }
                     // A snapshot is wanted: dispatch nothing more, call the
                     // runs that are out home, and take it once all are.
-                    let quiescing = self.snap.pending();
+                    let mut quiescing = self.snap.pending();
                     if quiescing {
                         for d in dispatched.values() {
                             d.kick.kick();
@@ -4758,7 +4773,13 @@ impl Kernel {
                             blocked_at.clear();
                             epoch += 1;
                             stalled = false;
-                            continue;
+                            if !self.snap.pending() {
+                                continue;
+                            }
+                            // A snapshot may have been requeued because a vCPU
+                            // was inside a backend trampoline. Give it a slice
+                            // to get out before retrying, as in the serial loop.
+                            quiescing = false;
                         }
                     }
                     // Fill idle workers with runnable tasks (kernel lock held only
@@ -6558,14 +6579,18 @@ impl Kernel {
             Sysno::Getcwd => self.sys_getcwd(cx, args[0], args[1], mem),
             Sysno::Fstatfs => self.sys_fstatfs(cx, args[0], args[1], mem),
             Sysno::Umask => Self::sys_umask(cx, args[0]),
-            // Sync family that takes an fd: nothing is durably backed, so there's
-            // nothing to flush — but a bad fd must still report EBADF (real
-            // fsync/fdatasync/syncfs/sync_file_range validate the descriptor).
+            // An ext4 session stages filesystem metadata as well as file
+            // contents. Flush the whole volume for any file on that disk.
             Sysno::Fsync | Sysno::Fdatasync | Sysno::Syncfs | Sysno::SyncFileRange => {
-                if cx.cur.fds.get(args[0] as i32).is_some() {
-                    0
-                } else {
-                    err(Errno::EBADF)
+                match cx.cur.fds.get(args[0] as i32) {
+                    None => err(Errno::EBADF),
+                    #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+                    Some(Fd::File { path, .. }) => self
+                        .vfs_for(cx)
+                        .with_qcow2(path, crate::fs::FsToolMount::sync)
+                        .and_then(Result::err)
+                        .map_or(0, |e| io_errno(&e)),
+                    Some(_) => 0,
                 }
             }
             Sysno::Getrandom => self.sys_getrandom(args[0], args[1], args[2], mem),
@@ -6830,16 +6855,20 @@ impl Kernel {
             // The process's LDT, from either entry (CONFIG_MODIFY_LDT_SYSCALL).
             Sysno::ModifyLdt => Self::sys_modify_ldt(args[0], args[1], args[2], mem),
             Sysno::GetThreadArea if cx.ia32 => Self::sys_get_thread_area(args[0], vcpu, mem),
-            // Succeed as root / no-op: uid queries, signal setup, robust list,
-            // permission/ownership/timestamp changes, socket options, clock
-            // adjustment (TIME_OK), and scheduling/process-attr setters — none
-            // modeled yet.
-            // Sync setters: no-ops.
-            // Sync family: nothing is durably backed (in-memory / host
-            // passthrough), so there's nothing to flush. `sync()` takes no fd;
-            // the fd-taking members (fsync/fdatasync/syncfs/sync_file_range) are
-            // handled separately below so a bad fd reports EBADF.
-            Sysno::Sync | Sysno::InotifyRmWatch => 0,
+            Sysno::Sync => {
+                // sync(2) covers all mounts and has no error return.
+                #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+                {
+                    let tables = self.vfs_for(cx).snapshot_tables();
+                    for (_, fs) in tables.filesystems {
+                        if let Some(disk) = fs.lock().unwrap().as_qcow2_mut() {
+                            let _ = disk.sync();
+                        }
+                    }
+                }
+                0
+            }
+            Sysno::InotifyRmWatch => 0,
             Sysno::Setgroups => self.sys_setgroups(cx, args[0], args[1], mem),
             Sysno::Getgroups => self.sys_getgroups(cx, args[0], args[1], mem),
             Sysno::Syslog => self.sys_syslog(cx, args[0], args[1], args[2], mem),

@@ -5,7 +5,8 @@
 //! mount the same immutable image cheaply, layering a per-instance writable
 //! upper (RAM tmpfs, or an ext4 image) on top via [`Overlay`](super::Overlay).
 //! An in-memory ext4 constructor ([`FsToolMount::format_ram`]) backs the
-//! writable-overlay option and the hermetic tests.
+//! writable-overlay option and the hermetic tests. Native builds can also
+//! mount a persistent, growing ext4 volume with [`FsToolMount::open_qcow2`].
 //!
 //! fstool's open handles borrow the filesystem *and* the device for their
 //! lifetime, so every [`MountFs`] operation opens, does the I/O, and drops the
@@ -30,11 +31,31 @@ use fstool::block::{BlockDevice, FileBackend, MemoryBackend};
 use fstool::fs::{EntryKind, FileMeta, FileSource, Filesystem, OpenFlags, ext, squashfs};
 use fstool::repack;
 
-use super::{Attrs, DirEntry, MountFs, NodeKind};
+use super::{Attrs, DirEntry, MountFs, NodeKind, SetTime};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod qcow2;
+
+// A file-backed ext4 needs the concrete driver to settle/restart its
+// external journal at a snapshot boundary.
+trait Driver: Filesystem + Send {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ext4(&mut self) -> Option<&mut ext::Ext> {
+        None
+    }
+}
+
+impl Driver for squashfs::Squashfs {}
+impl Driver for ext::Ext {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ext4(&mut self) -> Option<&mut ext::Ext> {
+        Some(self)
+    }
+}
 
 /// A mounted real filesystem: an fstool [`Filesystem`] over a block device.
 pub struct FsToolMount {
-    fs: Box<dyn Filesystem + Send>,
+    fs: Box<dyn Driver>,
     dev: Box<dyn BlockDevice + Send>,
     read_only: bool,
     /// The VM's disk the image is (see [`super::blockdev`]), once mounted.
@@ -42,6 +63,8 @@ pub struct FsToolMount {
     /// What it was made from, for a snapshot to record it by
     /// ([`FsToolMount::with_origin`]); `None`: it can't be.
     origin: Option<super::FsSource>,
+    #[cfg(not(target_arch = "wasm32"))]
+    qcow: Option<Box<qcow2::Session>>,
 }
 
 impl std::fmt::Debug for FsToolMount {
@@ -64,6 +87,7 @@ fn to_io(e: fstool::Error) -> io::Error {
         // genuine bad-argument cases; ENOENT is the correct call for the
         // former and a defensible default for the latter (callers that care
         // about the EISDIR/ENOTDIR/EINVAL distinction use `classify` first).
+        fstool::Error::InvalidArgument(ref msg) if no_space(msg) => enospc(),
         fstool::Error::InvalidArgument(_) => enoent(),
         // The format lacks a feature this build of fstool implements.
         fstool::Error::Unsupported(_) => enosys(),
@@ -160,6 +184,8 @@ impl FsToolMount {
             dev: Box::new(dev),
             read_only: true,
             disk: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            qcow: None,
             origin: image_file("squashfs", path, None),
         })
     }
@@ -203,6 +229,8 @@ impl FsToolMount {
             dev,
             read_only: true,
             disk: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            qcow: None,
             origin: None,
         })
     }
@@ -235,6 +263,8 @@ impl FsToolMount {
             dev,
             read_only: true,
             disk: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            qcow: None,
             origin: None,
         })
     }
@@ -299,8 +329,31 @@ impl FsToolMount {
             dev: Box::new(dev),
             read_only: false,
             disk: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            qcow: None,
             origin: None,
         })
+    }
+
+    fn check_new_name(&mut self, rel: &str) -> io::Result<()> {
+        if self.read_only {
+            return Err(erofs());
+        }
+        // fstool's tree-building API accepts duplicate directory entries.
+        // Reject an existing name before allocating another inode.
+        if self.stat(rel).is_some() {
+            return Err(io::Error::from_raw_os_error(17));
+        }
+        Ok(())
+    }
+
+    fn update_attrs(&mut self, rel: &str, attrs: fstool::fs::SetAttrs) -> io::Result<()> {
+        if self.read_only {
+            return Err(erofs());
+        }
+        self.fs
+            .set_attrs(&mut *self.dev, Path::new(&abs(rel)), attrs)
+            .map_err(to_io)
     }
 
     /// Disambiguate a failed operation at `abs_path` into a POSIX-correct
@@ -323,6 +376,14 @@ impl FsToolMount {
             (WantKind::Symlink, _, false) => einval(),
         }
     }
+}
+
+fn no_space(msg: &str) -> bool {
+    msg.contains("no free data blocks") || msg.contains("out of inodes")
+}
+
+fn enospc() -> io::Error {
+    io::Error::from_raw_os_error(28)
 }
 
 fn erofs() -> io::Error {
@@ -350,7 +411,7 @@ fn einval() -> io::Error {
 /// An image file at `path` as a snapshot records it: its size, time and the
 /// digest of its ends, taken as it's opened (what the filesystem serves).
 #[cfg(not(target_arch = "wasm32"))]
-fn image_file(
+pub(crate) fn image_file(
     format: &'static str,
     path: &Path,
     digest: Option<String>,
@@ -378,22 +439,44 @@ fn image_file(_: &'static str, _: &Path, _: Option<String>) -> Option<super::FsS
 
 impl MountFs for FsToolMount {
     fn fs_type(&self) -> &'static str {
-        "squashfs"
+        if self.read_only { "squashfs" } else { "ext4" }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn as_qcow2_mut(&mut self) -> Option<&mut Self> {
+        self.qcow.as_ref()?;
+        Some(self)
     }
 
     /// By what it was made from ([`FsToolMount::with_origin`]), if it's
     /// read-only and that is known.
     fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.qcow.is_some() {
+            return Some(super::SnapRef::Qcow2 { lower: None });
+        }
         self.origin
             .clone()
             .filter(|_| self.read_only)
             .map(super::SnapRef::Source)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn attach_disk_quota(&mut self, quota: &std::sync::Arc<crate::limits::Quota>) {
+        if let Some(qcow) = &mut self.qcow {
+            qcow.set_quota(quota);
+        }
+    }
+
     fn attach_disks(&mut self, disks: &super::blockdev::SharedDisks) {
         if self.disk.is_none() {
             let bytes = self.dev.total_size();
-            self.disk = Some(disks.lock().unwrap().add(bytes, self.read_only));
+            let dev = disks.lock().unwrap().add(bytes, self.read_only);
+            self.disk = Some(dev);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(qcow) = &self.qcow {
+                qcow.attach(disks, dev);
+            }
         }
     }
 
@@ -440,13 +523,13 @@ impl MountFs for FsToolMount {
             mode: type_bits(kind) | (u32::from(a.mode) & 0o7_777),
             uid: a.uid,
             gid: a.gid,
-            atime: i64::from(a.mtime),
+            atime: i64::from(a.atime),
             mtime: i64::from(a.mtime),
             inode: u64::from(a.inode),
             nlink: a.nlink,
             rdev: u64::from(a.rdev),
             dev: 0,
-            blocks: None,
+            blocks: Some(a.blocks),
         })
     }
 
@@ -489,6 +572,12 @@ impl MountFs for FsToolMount {
         if self.read_only {
             return Err(erofs());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _charge = self
+            .qcow
+            .as_mut()
+            .map(|q| q.charge(buf.len() as u64))
+            .transpose()?;
         let mut h = self
             .fs
             .open_file_rw(
@@ -503,13 +592,23 @@ impl MountFs for FsToolMount {
             )
             .map_err(to_io)?;
         h.seek(SeekFrom::Start(off))?;
-        h.write(buf)
+        let written = h.write(buf).map_err(|err| {
+            if no_space(&err.to_string()) {
+                enospc()
+            } else {
+                err
+            }
+        })?;
+        // A handle can still owe the inode its new length. Report this
+        // error to the guest instead of leaving it to a best-effort Drop.
+        h.flush()?;
+        Ok(written)
     }
 
     fn create(&mut self, rel: &str, mode: u32) -> io::Result<()> {
-        if self.read_only {
-            return Err(erofs());
-        }
+        self.check_new_name(rel)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let _charge = self.qcow.as_mut().map(|q| q.charge(4096)).transpose()?;
         self.fs
             .create_file(
                 &mut *self.dev,
@@ -521,9 +620,9 @@ impl MountFs for FsToolMount {
     }
 
     fn mkdir(&mut self, rel: &str, mode: u32) -> io::Result<()> {
-        if self.read_only {
-            return Err(erofs());
-        }
+        self.check_new_name(rel)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let _charge = self.qcow.as_mut().map(|q| q.charge(4096)).transpose()?;
         self.fs
             .create_dir(
                 &mut *self.dev,
@@ -564,10 +663,61 @@ impl MountFs for FsToolMount {
         Ok(target.to_string_lossy().into_owned())
     }
 
+    fn set_mode(&mut self, rel: &str, mode: u32) -> io::Result<()> {
+        self.update_attrs(
+            rel,
+            fstool::fs::SetAttrs {
+                mode: Some((mode & 0o7777) as u16),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn set_owner(&mut self, rel: &str, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
+        self.update_attrs(
+            rel,
+            fstool::fs::SetAttrs {
+                uid,
+                gid,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn set_times(&mut self, rel: &str, atime: SetTime, mtime: SetTime) -> io::Result<()> {
+        let now = crate::clock::now_unix().as_secs();
+        let secs = |t| match t {
+            SetTime::Omit => None,
+            SetTime::Now => Some(u32::try_from(now).unwrap_or(u32::MAX)),
+            SetTime::Set { sec, .. } => Some(sec.clamp(0, i64::from(u32::MAX)) as u32),
+        };
+        self.update_attrs(
+            rel,
+            fstool::fs::SetAttrs {
+                atime: secs(atime),
+                mtime: secs(mtime),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn link(&mut self, old_rel: &str, new_rel: &str) -> io::Result<()> {
+        self.check_new_name(new_rel)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let _charge = self.qcow.as_mut().map(|q| q.charge(4096)).transpose()?;
+        self.fs
+            .hardlink(
+                &mut *self.dev,
+                Path::new(&abs(old_rel)),
+                Path::new(&abs(new_rel)),
+            )
+            .map_err(to_io)
+    }
+
     fn symlink(&mut self, target: &str, linkpath: &str) -> io::Result<()> {
-        if self.read_only {
-            return Err(erofs());
-        }
+        self.check_new_name(linkpath)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let _charge = self.qcow.as_mut().map(|q| q.charge(4096)).transpose()?;
         self.fs
             .create_symlink(
                 &mut *self.dev,

@@ -97,6 +97,10 @@ pub(super) struct Pty {
     /// after the input line discipline; canonical lines only appear once
     /// complete).
     input: VecDeque<u8>,
+    /// Remaining lengths of complete canonical records. Ctrl-D on an
+    /// empty line must satisfy one read with zero bytes, even before more
+    /// data arrives.
+    lines: VecDeque<usize>,
     /// The in-progress canonical line, not yet visible to the slave.
     canon: Vec<u8>,
     /// Terminal output, ready for the *master* to read (slave writes + echo,
@@ -128,6 +132,7 @@ impl Pty {
             winsize: [0u8; WINSIZE_LEN],
             locked: true,
             input: VecDeque::new(),
+            lines: VecDeque::new(),
             canon: Vec::new(),
             output: VecDeque::new(),
             master_open: true,
@@ -209,12 +214,15 @@ impl Pty {
     /// (CR→NL, echo, canonical buffering with erase, and `ISIG` signal chars) and
     /// feed the slave. Returns the signals the `ISIG` chars generated, for the
     /// caller to deliver to [`Pty::fg_pgrp`].
+    fn master_room(&self) -> usize {
+        let queued = self.input.len() + self.canon.len() + self.lines.len();
+        MAX_QUEUED.saturating_sub(queued.max(self.output.len())) / 2
+    }
+
     fn master_write(&mut self, data: &[u8]) -> Vec<u32> {
         // A terminal nobody reads drops further input, as Linux's N_TTY does.
         // Echo goes to the output queue, so it's bounded here too.
-        let queued = self.input.len() + self.canon.len();
-        let room = MAX_QUEUED.saturating_sub(queued.max(self.output.len()));
-        let data = &data[..data.len().min(room / 2)];
+        let data = &data[..data.len().min(self.master_room())];
         let (canon, echo) = (self.lflag() & ICANON != 0, self.lflag() & ECHO != 0);
         let isig = self.lflag() & ISIG != 0;
         let (icrnl, inlcr, igncr) = (
@@ -296,6 +304,7 @@ impl Pty {
                     // End-of-file / end-of-line: flush the pending line (an EOF on
                     // an empty line yields a zero-length read = EOF for the slave).
                     let line: Vec<u8> = std::mem::take(&mut self.canon);
+                    self.lines.push_back(line.len());
                     self.input.extend(line);
                     continue;
                 }
@@ -305,6 +314,7 @@ impl Pty {
                 self.canon.push(b);
                 if b == b'\n' {
                     let line: Vec<u8> = std::mem::take(&mut self.canon);
+                    self.lines.push_back(line.len());
                     self.input.extend(line);
                 }
             } else {
@@ -436,6 +446,10 @@ impl Ptys {
 
     // ---- data path -------------------------------------------------------
 
+    pub(super) fn master_room(&self, n: usize) -> usize {
+        self.table.get(n).map_or(0, Pty::master_room)
+    }
+
     /// Master write (terminal input). Returns `(signals, fg_pgrp)` — the signals
     /// the `ISIG` chars generated and the process group to deliver them to.
     pub(super) fn master_write(&mut self, n: usize, data: &[u8]) -> (Vec<u32>, i32) {
@@ -465,6 +479,7 @@ impl Ptys {
         if let Some(p) = self.table.get_mut(n) {
             if input {
                 p.input.clear();
+                p.lines.clear();
                 p.canon.clear();
             }
             if output {
@@ -512,6 +527,14 @@ impl Ptys {
     /// block; `Some(vec)` may be empty on EOF (master closed).
     pub(super) fn slave_read(&mut self, n: usize, cap: usize) -> Option<Vec<u8>> {
         let p = self.table.get_mut(n)?;
+        if let Some(left) = p.lines.front_mut() {
+            let k = cap.min(*left);
+            *left -= k;
+            if *left == 0 && cap != 0 {
+                p.lines.pop_front();
+            }
+            return Some(p.input.drain(..k).collect());
+        }
         if p.input.is_empty() {
             return if p.master_open {
                 None
@@ -548,7 +571,7 @@ impl Ptys {
         const HUP: u32 = 0x10;
         self.table.get(n).map_or(0, |p| {
             let mut m = OUT;
-            if !p.input.is_empty() {
+            if !p.input.is_empty() || !p.lines.is_empty() {
                 m |= IN;
             }
             if !p.master_open {
@@ -572,7 +595,14 @@ impl Ptys {
     }
     pub(super) fn set_termios(&mut self, n: usize, t: [u8; TERMIOS_LEN]) {
         if let Some(p) = self.table.get_mut(n) {
+            let canon = p.lflag() & ICANON != 0;
             p.termios = t;
+            if canon && p.lflag() & ICANON == 0 {
+                p.lines.clear();
+                p.input.extend(p.canon.drain(..));
+            } else if !canon && p.lflag() & ICANON != 0 && !p.input.is_empty() {
+                p.lines.push_back(p.input.len());
+            }
         }
     }
     pub(super) fn get_winsize(&self, n: usize) -> Option<[u8; WINSIZE_LEN]> {
@@ -630,6 +660,7 @@ impl Ptys {
                     winsize: Bytes(p.winsize.to_vec()),
                     locked: p.locked,
                     input: Bytes(p.input.iter().copied().collect()),
+                    lines: p.lines.iter().map(|&n| n as u32).collect(),
                     canon: Bytes(p.canon.clone()),
                     output: Bytes(p.output.iter().copied().collect()),
                     master_open: p.master_open,
@@ -662,6 +693,17 @@ impl Ptys {
             pty.winsize = fixed(&p.winsize.0, "winsize")?;
             pty.locked = p.locked;
             pty.input = p.input.0.iter().copied().collect();
+            pty.lines = p.lines.iter().map(|&n| n as usize).collect();
+            if pty.lines.is_empty() && pty.lflag() & ICANON != 0 && !pty.input.is_empty() {
+                // Older snapshots recorded all complete input as one buffer.
+                pty.lines.push_back(pty.input.len());
+            }
+            if !pty.lines.is_empty()
+                && pty.lines.iter().try_fold(0usize, |n, &l| n.checked_add(l))
+                    != Some(pty.input.len())
+            {
+                return Err("invalid terminal line lengths".into());
+            }
             pty.canon.clone_from(&p.canon.0);
             pty.output = p.output.0.iter().copied().collect();
             pty.master_open = p.master_open;
@@ -702,6 +744,22 @@ mod tests {
         let p = t.table.get(n).unwrap();
         assert!(p.input.len() + p.canon.len() <= MAX_QUEUED);
         assert!(p.output.len() <= 2 * MAX_QUEUED);
+    }
+
+    #[test]
+    fn canonical_eof_is_a_single_read_and_survives_snapshot() {
+        let mut t = Ptys::default();
+        let n = t.alloc();
+        t.master_write(n, b"abc\x04\x04next\n");
+        let image = t.snapshot_image().unwrap();
+        let mut t = Ptys::default();
+        t.restore_image(&image).unwrap();
+        assert_eq!(t.slave_read(n, 2).unwrap(), b"ab");
+        assert_eq!(t.slave_read(n, 64).unwrap(), b"c");
+        assert_ne!(t.slave_ready(n) & 1, 0);
+        assert_eq!(t.slave_read(n, 64).unwrap(), b"");
+        assert_eq!(t.slave_read(n, 64).unwrap(), b"next\n");
+        assert!(t.slave_read(n, 64).is_none());
     }
 
     #[test]

@@ -132,6 +132,7 @@ pub fn fs_magic(fs_type: &str) -> u64 {
         "cgroup2" => 0x6367_7270,
         "overlay" => 0x794c_7630,
         "squashfs" => 0x7371_7368,
+        "ext4" => 0xef53,
         _ => 0x0102_1994, // TMPFS_MAGIC
     }
 }

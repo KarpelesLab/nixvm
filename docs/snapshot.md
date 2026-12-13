@@ -480,7 +480,10 @@ Kernel-level controls for a run:
   the same, only if the run fails (status ≠ 0, a signal, a time limit).
   The manifest's `reason` says which: `exit 3`, `signal 6`,
   `wall-time limit`, `cpu-time limit`.
-* `RestoreOptions::loopback_only(true)` drops the snapshot's network.
+* `RestoreOptions::loopback_only(true)` drops the snapshot's network unless
+  a replacement backend is supplied. An explicit `RestoreOptions::egress`
+  replaces the saved policy, including any allowlist. See
+  [snapshots and custom backends](network.md#snapshots-and-custom-backends).
 
 Sandbox level (`nixvm::sandbox`):
 
@@ -515,7 +518,7 @@ CLI:
 
 ```text
 nixvm run [--snapshot-on-exit FILE] [--snapshot-on-failure FILE]
-          [--control SOCKET] [--cpus N --max-cpus N] [--mem SIZE --max-mem SIZE] ... -- CMD
+          [--control SOCKET | --control-fd FD] [--cpus N --max-cpus N] [--mem SIZE --max-mem SIZE] ... -- CMD
 nixvm snapshot info [--json] FILE|-             manifest, mounts, process tree (state, syscall
                                                 each waits in, exit status, cwd, cmdline,
                                                 fds, memory, threads)
@@ -523,22 +526,31 @@ nixvm snapshot ls FILE|- GUEST_DIR              a directory of an in-memory fs (
                                                 an overlay's upper)
 nixvm snapshot extract FILE|- GUEST_PATH [OUT]  a file from an in-memory fs
 nixvm snapshot take --control SOCKET [--stop] [--zstd] [--digest] FILE|-
-nixvm ctl --control SOCKET status | stop | set-cpus N | set-memory SIZE
+nixvm ctl --control SOCKET status | snapshot-status | pause | resume | stop | set-cpus N | set-memory SIZE
 nixvm restore [--interp] [--cpus N] [--mem SIZE] [--force] [--verify] [--allow-host NAME]...
-              [--no-network] [--control SOCKET] [--snapshot-on-exit FILE]
+              [--no-network] [--control SOCKET | --control-fd FD] [--snapshot-on-exit FILE]
               [--snapshot-on-failure FILE] FILE|-
 ```
 
-**The control socket** (`sandbox::control::ControlSocket`, served by `nixvm
-run --control PATH` and `nixvm restore --control PATH`): a Unix-domain
-socket, mode 0600, removed when the run ends; a connection whose peer
-credentials aren't the socket owner's is dropped. One request per
-connection, a line of text:
+**The control socket** is available on both `run` and `restore`.
+`--control PATH` serves a Unix socket in mode 0600, checks the peer UID
+and removes the socket on exit. `--control-fd N` takes an inherited,
+connected Unix stream. See [management protocol v1](control.md) for
+persistent sessions, event subscriptions, guest terminals, graphics,
+network access and disk management. The original one-shot commands use
+one line per connection.
+
+Live `exec` sessions keep their guest PIDs, terminal or pipe state and
+queued bytes in the snapshot. Host connections close independently. On
+the restored VM use `nixvm ctl --control PATH sessions` and then
+`nixvm ctl --control PATH attach PID`. Snapshots with live sessions
+require machine-state compatibility level 2. Without sessions the writer
+continues to use level 1.
 
 | request | answer |
 |---|---|
 | `snapshot` / `snapshot stop` (then `zstd`, `digest` if wanted) | the snapshot's bytes, then the connection closes (with `stop` the run ends once it's written); or a line `error: …` (a snapshot's first byte, `0x89`, isn't text). A snapshot cut short lacks its end chunk: `snapshot take` checks every chunk as it copies, and removes a file it couldn't finish |
-| `status` | `running yes\|no`, `cpus`, `max-cpus`, `memory`, `max-memory`, `memory-free`, `memory-available`, then `ok` |
+| `status` | `running yes\|no`, `paused yes\|no`, `cpus`, `max-cpus`, `memory`, `max-memory`, `memory-free`, `memory-available`, then `ok` |
 | `set-cpus N`, `set-memory SIZE` | `ok` or `error: …` (through `Resources`, § 7) |
 | `stop` | `ok` once the run has ended |
 
@@ -657,6 +669,7 @@ area in § 9.
 | OCI image roots (`SandboxBuilder::image`, `oci::Image::root_fs`) | `oci`: the platform manifest's digest and the name it was pulled by (or the local layout or archive's path); restored by pulling `registry/repository@digest` (the blob cache answers what it has: no network for an image pulled before) and checking the digest; an image whose digest isn't known (an in-memory root of nobody's) is refused | done |
 | AzusaOS packages (`/pkg/main`: nixvm's `ApkgFs`, or the host's `/pkg/main`) | `apkg`: the index's cache directory, platform, channel, repository and version stamp, whether it was the host's mount, and every top-level name the guest looked up with the package (full name) it resolved to. Restored on the host's mount when it was, the host has it, `NIXVM_HOST_PKG` doesn't say no and every name still leads where it did; else on nixvm's own, from the index, each name held to its package (`ApkgFs::pin`) whatever the index says now; a package the index doesn't have is refused, unless forced. Inode numbers of packages may differ in another process (apkg hands them out as packages are first looked up) | done |
 | urlfs | `urlfs`: each file's URL, size, `ETag`, `Last-Modified` (and a file read whole: its SHA-256); opened again on restore (`RestoreOptions::url_client` for the client) and refused, naming the URL, if any of them changed or nothing tells versions apart, unless forced | done |
+| [ext4 on qcow2](qcow2.md) as a mount, root or overlay upper | The VM continues on a new child. A `qcow2` tree records the frozen image and its backing chain by reference with the same checks as squashfs. Every restore creates a separate writable child with the original growth cap. Use `snapshot take --image-digests` for full-file verification at restore. | done |
 | persistent overlay (`Overlay::persistent`: upper on a host directory) | `persistent-overlay`: the upper directory by path and identity (as a bind), the lower by reference (or empty); its lock taken again | done |
 | mount namespaces, guest mounts, bind mounts, mount flags (`MS_RDONLY`, locked), propagation (shared, slave, unbindable), `pivot_root`, detached mounts still referenced | `NsImage::mounts`: every mount of every namespace (namespace, point, filesystem by index, source subdirectory, flags, peer group, master); a filesystem mounted several times is written once | done |
 | the host side changed under a bind | policy: refuse by default; `force` restores on whatever is there now | done (identity: device, inode) |
@@ -683,6 +696,7 @@ force to use it as it is); the URL https://example.com/in.mp4 changed: its ETag 
 | `AF_UNIX` sockets: stream, dgram, seqpacket (message boundaries), `socketpair`s, path and abstract names (path keys re-made from the path on restore), autobind counter, listeners with pending connections, queued data, `SCM_RIGHTS` in flight (as descriptor images, so they reference the same open file descriptions, pipes, sockets…), `SCM_CREDENTIALS` / `SO_PASSCRED`, peer credentials, shutdown state, socket options, `SO_PASSRIGHTS` | the socket table (`NetImage`, area network's), with `AF_UNIX` keys 20-29: in-flight descriptors, names, credentials linked to the restored processes |  done |
 | eventfd (count, semaphore mode), timerfd (clock, time left re-armed relative to the restore, interval, unread expirations), signalfd (mask), pidfd (pid, exited), epoll (interest lists: events, data, `EPOLLET` level, `EPOLLONESHOT` disarmed, nested epolls — readable while their ready list isn't empty, as on Linux; loops and chains past `EP_MAX_NESTS` refused with `ELOOP`) | `EventFdImage`, `TimerFdImage`, … | done (epoll's ready order is the socket event clock, kept) |
 | ptys: every slot (`/dev/pts/N` unchanged), termios, window size, lock, input / canonical line / output buffers, open counts, nonblock, foreground group, the session it is the controlling terminal of; the console's termios and size (`/dev/tty`) | `PtysImage` | done |
+| control connection's live `exec` sessions, including queued input and output | `SessionImage` | restored detached and available for reattachment |
 | POSIX message queues (at their slots: name, messages by priority, attributes, `mq_notify`, owner, `RLIMIT_MSGQUEUE` charge) | `MqueueImage` | done |
 | SysV message queues and semaphore sets (ids, keys, permissions, times, last pids), `SEM_UNDO` adjustments, id counter; a task blocked in `semop` | `SysvImage`; the blocked `semop` is re-issued; each object's IPC namespace (`SysvPermImage::ns`) | done |
 
@@ -692,6 +706,7 @@ force to use it as it is); the URL https://example.com/in.mp4 changed: its ETag 
 |---|---|---|
 | in-VM `AF_INET`/`AF_INET6` sockets: bound/idle, listening (backlog with the connections not yet accepted), connections inside the machine (what's queued each way, half-closes, per-end `O_NONBLOCK`, addresses, IPv4-mapped views, a pending nonblocking connect), UDP (queued datagrams with their sources, connected peer, multicast groups), ping/raw ICMP, socket options (`SO_REUSEADDR/PORT`, `TCP_NODELAY`, buffers, timeouts, linger, keepalive, `SO_ERROR`, every other option stored), the port tables and `SO_REUSEPORT` rotation | `NetImage` (`MachineImage::net`), slots keep their numbers; descriptors are `FdImage` kind `socket` (slot, end) | done |
 | `AF_NETLINK` sockets (replies not read yet), `lo` up/down per namespace | `NetImage` | done |
+| [Live link configuration](network.md) | `NetImage` key 10 stores the MTU and CIDR addresses. Without an override the restored backend supplies its default link. The resolver file travels with the guest filesystem. | done |
 | a timed socket call (`SO_RCVTIMEO`/`SO_SNDTIMEO`) | restart record (time left; `socket_timeouts_keep_their_time_left_across_a_snapshot`) | done |
 | host-backed TCP connections (egress) | can't move with the machine: what had arrived and the guest hadn't read is pulled off the host connection when the snapshot is taken and reads first; then **reset**, as Linux shows a connection its peer reset: `poll` says `POLLIN|POLLOUT|POLLERR|POLLHUP`, `SO_ERROR` is `ECONNRESET`, and the next read or send fails with `ECONNRESET`, which reports the error (as `sock_error` does: `SO_ERROR` reads 0 after, `poll` drops `POLLERR`); then reads see end of file and sends fail with `EPIPE` (`SIGPIPE`); one still connecting fails its `connect` | done |
 | UDP / ICMP sockets with a host socket | a new host socket is opened on restore (its **host** port is not the old one; the guest's own address and port are kept); datagrams waiting on the host socket are moved into the guest's queue when the snapshot is taken, ones still in flight are lost (UDP allows it) | done |
