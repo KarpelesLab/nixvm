@@ -5856,6 +5856,7 @@ impl Kernel {
             | Sysno::Access
             | Sysno::Msync
             | Sysno::Mount
+            | Sysno::MountSetattr
             | Sysno::Getxattr
             | Sysno::Lgetxattr
             | Sysno::Fgetxattr
@@ -6314,6 +6315,7 @@ impl Kernel {
             Sysno::Access => self.sys_faccessat(vfs, cx, AT_FDCWD, args[0], args[1], 0, mem),
             Sysno::Msync => self.sys_msync(vfs, cx, args[0], args[1], args[2], mem),
             Sysno::Mount => self.sys_mount(vfs, cx, args, mem, None),
+            Sysno::MountSetattr => self.sys_mount_setattr(vfs, cx, args, mem),
             // Extended attributes: the path / no-follow / fd / *at spellings all
             // lower onto one handler per operation (see `xattr.rs`).
             Sysno::Getxattr | Sysno::Lgetxattr | Sysno::Fgetxattr => {

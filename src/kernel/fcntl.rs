@@ -41,7 +41,7 @@ const F_SEAL_WRITE: u32 = 0x08;
 const F_SEAL_FUTURE_WRITE: u32 = 0x10;
 const F_SEAL_EXEC: u32 = 0x20;
 
-/// A file's identity (as in the page cache).
+/// The mount path and inode recorded for a file lock.
 type FileKey = (String, u64);
 
 /// Who holds a record lock.
@@ -296,7 +296,7 @@ fn read_flock(
 impl Kernel {
     /// The lock key of the file at `path`.
     fn lock_key(vfs: &mut MountTable, path: &str) -> Option<FileKey> {
-        Self::pc_key(vfs, path)
+        Self::path_key(vfs, path)
     }
 
     /// Release the locks closing descriptor `f` drops: the process's POSIX

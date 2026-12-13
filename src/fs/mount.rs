@@ -515,15 +515,40 @@ impl MountTable {
         Ok(())
     }
 
+    /// The top mount at this point and, for AT_RECURSIVE, its children.
+    /// Earlier entries at and below the point belong to covered layers.
+    fn mount_targets(&self, point: &str, recursive: bool) -> io::Result<Vec<usize>> {
+        let point = normalize(point);
+        let top = self.top_at(&point).ok_or_else(einval)?;
+        let mut targets = vec![top];
+        if recursive {
+            targets.extend((top + 1..self.mounts.len()).filter(|&i| {
+                path_has_prefix(&self.mounts[i].point, &point) && self.mounts[i].point != point
+            }));
+        }
+        Ok(targets)
+    }
+
     /// Set whether writes through the mount at `point` are refused.
     pub fn set_read_only(&mut self, point: &str, read_only: bool) -> io::Result<()> {
-        let point = normalize(point);
-        let i = self.top_at(&point).ok_or_else(einval)?;
-        let m = &mut self.mounts[i];
-        if m.lock_read_only && !read_only {
+        self.set_tree_read_only(point, read_only, false)
+    }
+
+    /// Change a bind tree atomically. A locked read-only child prevents
+    /// making any part of the requested tree writable.
+    pub(crate) fn set_tree_read_only(
+        &mut self,
+        point: &str,
+        read_only: bool,
+        recursive: bool,
+    ) -> io::Result<()> {
+        let targets = self.mount_targets(point, recursive)?;
+        if !read_only && targets.iter().any(|&i| self.mounts[i].lock_read_only) {
             return Err(io::Error::from_raw_os_error(1)); // EPERM
         }
-        m.read_only = read_only;
+        for i in targets {
+            self.mounts[i].read_only = read_only;
+        }
         Ok(())
     }
 
@@ -845,9 +870,9 @@ impl MountTable {
     /// Give a newly mounted filesystem its device: the disk it registers, if
     /// it's on one, or a fresh anonymous device.
     fn register(&mut self, m: &Mount) {
-        if self.devs.contains_key(&fs_key(m)) {
-            return;
-        }
+        // Called exactly once for each new filesystem. A previous mount
+        // may have been freed and its Arc address reused. In that case
+        // replace the stale device number to keep mapped files distinct.
         let mut fs = m.lock();
         fs.attach_disks(&self.disks);
         let dev = fs
@@ -1123,19 +1148,7 @@ impl MountTable {
         kind: Propagation,
         recursive: bool,
     ) -> io::Result<()> {
-        let point = normalize(point);
-        let Some(top) = self.top_at(&point) else {
-            return Err(einval());
-        };
-        let targets: Vec<usize> = (top..self.mounts.len())
-            .filter(|&i| {
-                i == top
-                    || (recursive
-                        && path_has_prefix(&self.mounts[i].point, &point)
-                        && self.mounts[i].point != point)
-            })
-            .collect();
-        for i in targets {
+        for i in self.mount_targets(point, recursive)? {
             match kind {
                 Propagation::Shared => {
                     if self.mounts[i].peer == 0 {
@@ -2457,6 +2470,24 @@ mod tests {
         t.pivot_root("/b", "/b").unwrap();
         t.unmount("/", true).unwrap();
         assert_eq!(route(&mut t, "/a"), "new-root:a");
+    }
+
+    #[test]
+    fn recursive_mount_changes_validate_every_layer_before_mutating() {
+        let mut t = MountTable::new();
+        t.mount("/", tagged("root"));
+        t.mount_guest("/tree", tagged("tree"));
+        t.mount_guest_with_mode("/tree/child", tagged("child"), true);
+        t.copy_namespace(0, 1, true);
+        t.enter(1, "/");
+        t.set_tree_read_only("/tree", true, true).unwrap();
+        let e = t.set_tree_read_only("/tree", false, true).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(1));
+        assert!(t.mounts[t.top_at("/tree").unwrap()].read_only);
+        assert!(t.mounts[t.top_at("/tree/child").unwrap()].read_only);
+        t.mount_guest("/tree", tagged("top"));
+        t.set_tree_read_only("/tree", false, true).unwrap();
+        assert!(!t.mounts[t.top_at("/tree").unwrap()].read_only);
     }
 
     #[test]

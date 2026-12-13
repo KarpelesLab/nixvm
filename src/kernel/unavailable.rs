@@ -61,7 +61,6 @@ impl Kernel {
             | Sysno::Fsconfig
             | Sysno::Fsmount
             | Sysno::Fspick
-            | Sysno::MountSetattr
             | Sysno::Statmount
             | Sysno::Listmount
             // Landlock not compiled in: `landlock_create_ruleset(NULL, 0,

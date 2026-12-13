@@ -52,7 +52,7 @@ impl Kernel {
         vfs: &mut MountTable,
         path: &str,
     ) -> Option<std::sync::Arc<OpenPin>> {
-        let key = Self::pc_key(vfs, path)?;
+        let key = Self::path_key(vfs, path)?;
         let mut pins = self.open_pins.lock().unwrap();
         if let Some(pin) = pins.get(&key).and_then(std::sync::Weak::upgrade) {
             return Some(pin);
@@ -64,7 +64,7 @@ impl Kernel {
 
     /// Whether some open file description, anywhere, is of the file at `path`.
     fn pinned(&self, vfs: &mut MountTable, path: &str) -> bool {
-        let Some(key) = Self::pc_key(vfs, path) else {
+        let Some(key) = Self::path_key(vfs, path) else {
             return false;
         };
         let mut pins = self.open_pins.lock().unwrap();

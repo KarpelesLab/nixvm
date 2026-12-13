@@ -7,12 +7,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifndef SYS_mount_setattr
+#define SYS_mount_setattr 442
+#endif
 static int fails;
 #define CHECK(c, ...) do { int ok_ = (c); printf("%s: ", ok_ ? "ok  " : "FAIL"); printf(__VA_ARGS__); puts(""); fflush(stdout); if (!ok_) fails++; } while (0)
 static int exists(const char *p) { struct stat s; return !stat(p, &s); }
@@ -38,6 +42,19 @@ static int t_bind(void) {
   CHECK(!mount(B "/src", B "/dst", 0, MS_BIND, 0), "bind a directory"); CHECK(!strcmp(get(B "/dst/f", b), "data"), "reads through it");
   put(B "/dst/g", "two"); CHECK(!strcmp(get(B "/src/g", b), "two"), "writes show at the source");
   CHECK(!mount(0, B "/dst", 0, MS_REMOUNT | MS_BIND | MS_RDONLY, 0), "remount bind read-only");
+  int source = open(B "/src/f", O_RDWR), alias = open(B "/dst/f", O_RDONLY);
+  char *rw = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, source, 0);
+  const volatile char *ro = mmap(0, 4096, PROT_READ, MAP_SHARED, alias, 0);
+  CHECK(rw != MAP_FAILED && ro != MAP_FAILED, "map both names of a bound file");
+  if (rw != MAP_FAILED && ro != MAP_FAILED) {
+    rw[0] = 'D';
+    CHECK(ro[0] == 'D' && !strcmp(get(B "/dst/f", b), "Data"), "the read-only bind sees shared stores");
+    CHECK(pwrite(source, "d", 1, 0) == 1 && ro[0] == 'd', "a write through the source updates both mappings");
+    CHECK(mprotect((void *)ro, 4096, PROT_READ | PROT_WRITE) < 0 && errno == EACCES,
+          "a read-only bind mapping cannot gain write access");
+    munmap((void *)ro, 4096); munmap(rw, 4096);
+  }
+  close(source); close(alias);
   CHECK(open(B "/dst/f", O_WRONLY) < 0 && errno == EROFS, "writable open of an existing file refused");
   CHECK(open(B "/dst/h", O_CREAT | O_WRONLY, 0644) < 0 && errno == EROFS, "writes refused: EROFS (%d)", errno);
   CHECK(unlink(B "/dst/f") < 0 && errno == EROFS, "unlink refused"); CHECK(mkdir(B "/dst/d", 0755) < 0 && errno == EROFS, "mkdir refused"); CHECK(rename(B "/dst/f", B "/dst/f2") < 0 && errno == EROFS, "rename refused");
@@ -50,6 +67,25 @@ static int t_bind(void) {
   mount("tmpfs", B "/src/sub", "tmpfs", 0, 0); put(B "/src/sub/deep", "d");
   CHECK(!mount(B "/src", B "/dst", 0, MS_BIND, 0), "non-recursive bind"); CHECK(!exists(B "/dst/sub/deep"), "doesn't bring submounts"); umount(B "/dst");
   CHECK(!mount(B "/src", B "/dst", 0, MS_BIND | MS_REC, 0), "MS_REC bind"); CHECK(exists(B "/dst/sub/deep"), "brings submounts");
+  /* mount_setattr can protect submounts without changing the source. */
+  int tree = open(B "/dst", O_PATH | O_DIRECTORY);
+  unsigned long long attrs[4] = {1, 0, 0, 0}; /* MOUNT_ATTR_RDONLY */
+  CHECK(tree >= 0 && !syscall(SYS_mount_setattr, tree, "", AT_EMPTY_PATH | 0x8000,
+                              attrs, sizeof attrs), "set read-only recursively through a mount fd");
+  CHECK(open(B "/dst/sub/deep", O_WRONLY | O_TRUNC) < 0 && errno == EROFS,
+        "read-only applies to the nested bind too");
+  put(B "/src/sub/deep", "outside");
+  CHECK(!strcmp(get(B "/dst/sub/deep", b), "outside"), "nested source stays writable");
+  attrs[0] = 0; attrs[1] = 1;
+  CHECK(!syscall(SYS_mount_setattr, AT_FDCWD, B "/dst", 0, attrs, sizeof attrs),
+        "clear read-only on just the parent");
+  CHECK(open(B "/dst/sub/deep", O_WRONLY) < 0 && errno == EROFS,
+        "shallow change preserves nested restriction");
+  CHECK(!syscall(SYS_mount_setattr, AT_FDCWD, B "/dst", 0x8000, attrs, sizeof attrs),
+        "clear read-only recursively");
+  put(B "/dst/sub/deep", "inside");
+  CHECK(!strcmp(get(B "/src/sub/deep", b), "inside"), "nested writes restored");
+  close(tree);
   CHECK(umount(B "/dst") < 0 && errno == EBUSY, "plain umount with something below: EBUSY (%d)", errno); CHECK(!umount2(B "/dst", MNT_DETACH), "MNT_DETACH takes it all"); CHECK(!exists(B "/dst/sub/deep"), "really gone");
   /* Move */
   mount("tmpfs", B "/m", "tmpfs", 0, 0); put(B "/m/a", "a"); CHECK(!mount(B "/m", B "/m2", 0, MS_MOVE, 0), "MS_MOVE"); CHECK(exists(B "/m2/a") && !exists(B "/m/a"), "moved"); umount(B "/m2");
@@ -91,6 +127,9 @@ static int t_pivot(void) {
 static int t_shared_files(void) {
   int file = open(B "/shared", O_RDWR | O_CREAT | O_TRUNC, 0600);
   CHECK(file >= 0 && !chdir(B), "open metadata before pivot");
+  CHECK(!ftruncate(file, 4096), "size the metadata file");
+  const volatile char *map = mmap(0, 4096, PROT_READ, MAP_SHARED, file, 0);
+  CHECK(map != MAP_FAILED, "map metadata before another thread changes its mount namespace");
   fflush(stdout);
   pid_t pid = syscall(SYS_clone, CLONE_FILES | CLONE_FS | SIGCHLD, 0, 0, 0, 0);
   if (!pid) {
@@ -105,6 +144,10 @@ static int t_shared_files(void) {
   char b[128];
   CHECK(getcwd(b, sizeof b) && !strcmp(b, B), "unshare mount implies private cwd");
   CHECK(write(file, "B", 1) == 1 && !strcmp(get("shared", b), "AB"), "same open file and offset after pivot");
+  if (map != MAP_FAILED) {
+    CHECK(map[0] == 'A' && map[1] == 'B', "the original mapping sees writes through carried descriptors");
+    munmap((void *)map, 4096);
+  }
   close(file);
   return fails;
 }

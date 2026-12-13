@@ -497,7 +497,7 @@ impl Kernel {
         const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
         // Either mount(2) operand can walk through /proc/thread-self/fd/N.
         // Install the caller's live links before resolving either operand.
-        if matches!(sys, Sysno::Mount | Sysno::PivotRoot)
+        if matches!(sys, Sysno::Mount | Sysno::MountSetattr | Sysno::PivotRoot)
             && let Some(result) = self.refresh_procfs(cx, "/proc", mem)
         {
             return Some(result);

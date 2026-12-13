@@ -198,6 +198,101 @@ impl Kernel {
         let _ = fs.set_mode("", mode.unwrap_or(0o1777) & 0o7777);
     }
 
+    /// `mount_setattr(2)` applies a mount attribute to one mount or
+    /// recursively to a tree. Docker uses this for recursive read-only binds.
+    pub(super) fn sys_mount_setattr(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        args: &[u64; 6],
+        mem: &GuestMemory,
+    ) -> i64 {
+        use crate::fs::Propagation;
+        const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+        const AT_NO_AUTOMOUNT: u64 = 0x800;
+        const AT_EMPTY_PATH: u64 = 0x1000;
+        const AT_RECURSIVE: u64 = 0x8000;
+        const MOUNT_ATTR_RDONLY: u64 = 1;
+        const ATTR_SIZE: u64 = 32;
+        let (dirfd, flags, attr, size) = (i64::from(args[0] as i32), args[2], args[3], args[4]);
+        if !self.may_administer(cx, cx.cur.ns.mnt) {
+            return err(Errno::EPERM);
+        }
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_RECURSIVE) != 0
+            || size < ATTR_SIZE
+        {
+            return err(Errno::EINVAL);
+        }
+        if size > 4096 {
+            return err(Errno::E2BIG);
+        }
+        let Ok(bytes) = mem.read_vec(attr, size as usize) else {
+            return err(Errno::EFAULT);
+        };
+        if bytes[ATTR_SIZE as usize..].iter().any(|&v| v != 0) {
+            return err(Errno::E2BIG);
+        }
+        let field = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        let (set, clear) = (field(0), field(8));
+        // Never report success for mount restrictions that the VFS
+        // cannot enforce, or for an unsupported id-mapped mount.
+        if (set | clear) & !MOUNT_ATTR_RDONLY != 0 {
+            return err(Errno::EINVAL);
+        }
+        let propagation = match field(16) {
+            0 => None,
+            0x10_0000 => Some(Propagation::Shared),
+            0x8_0000 => Some(Propagation::Slave),
+            0x4_0000 => Some(Propagation::Private),
+            0x2_0000 => Some(Propagation::Unbindable),
+            _ => return err(Errno::EINVAL),
+        };
+        let Some(rel) = read_path(mem, args[1]) else {
+            return err(Errno::EFAULT);
+        };
+        let abs = if rel.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return err(Errno::ENOENT);
+            }
+            match Self::empty_path_target(cx, dirfd) {
+                Ok(p) => p,
+                Err(e) => return e,
+            }
+        } else {
+            if !rel.starts_with('/') && dirfd != AT_FDCWD {
+                match cx.cur.fds.get(dirfd as i32) {
+                    Some(Fd::Dir { .. }) => {}
+                    Some(_) => return err(Errno::ENOTDIR),
+                    None => return err(Errno::EBADF),
+                }
+            }
+            let abs = self.resolve_path(cx, dirfd, &rel);
+            if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                abs
+            } else {
+                match self.follow_or_eloop(vfs, cx, &abs) {
+                    Ok(p) => p,
+                    Err(e) => return e,
+                }
+            }
+        };
+        if vfs.stat(&abs).is_none() {
+            return err(Errno::ENOENT);
+        }
+        let recursive = flags & AT_RECURSIVE != 0;
+        if set | clear != 0
+            && let Err(e) = vfs.set_tree_read_only(&abs, set != 0, recursive)
+        {
+            return io_errno(&e);
+        }
+        if let Some(kind) = propagation
+            && let Err(e) = vfs.set_propagation(&abs, kind, recursive)
+        {
+            return io_errno(&e);
+        }
+        0
+    }
+
     /// `chroot(path)`: make `path` this task's root. Later paths resolve below it,
     /// including absolute symlinks, and `..` stops there. Root only.
     pub(super) fn sys_chroot(

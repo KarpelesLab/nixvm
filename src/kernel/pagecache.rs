@@ -16,10 +16,8 @@
 //! process-shared object living in a file: musl/glibc named semaphores and
 //! POSIX shared memory in `/dev/shm` (Python `multiprocessing` locks, queues,
 //! `shared_memory`), SQLite's WAL index, LMDB. Pages are keyed by the file's
-//! identity — `(mount point, inode)` — not its path, so a rename (or an unlink
-//! of a still-mapped file) keeps the pages. The path-keyed in-memory
-//! filesystems copy on `link`, so a hard link is a different file here; that
-//! remains a limitation.
+//! identity — `(device, inode)` — so a rename, a bind mount, and carrying
+//! an open descriptor into a new mount namespace all keep the same pages.
 //!
 //! Frames are allocated from the shared pool, filled from the file before a
 //! mapping maps them, and owned by the [`FileObj`] (one reference) while also
@@ -103,8 +101,9 @@ const MAX_UNMAPPED: usize = 256;
 /// the frame pool's to keep or reclaim (see [`Kernel::pc_shed`]).
 const UNMAPPED_HELD: u64 = 256;
 
-/// A file's identity: the mount point serving it and its inode there.
-type FileKey = (String, u64);
+/// A filesystem has one device across all its mounts. Unrelated mounts
+/// can occupy the same path in different namespaces and reuse inode numbers.
+type FileKey = (u64, u64);
 
 /// The shared-file page cache.
 #[derive(Debug, Default)]
@@ -297,8 +296,8 @@ impl Kernel {
         Ok(())
     }
 
-    /// The cache key of the file at `path`, if it exists.
-    pub(super) fn pc_key(vfs: &mut MountTable, path: &str) -> Option<FileKey> {
+    /// The mount path and inode used for open-file pins and serialized locks.
+    pub(super) fn path_key(vfs: &mut MountTable, path: &str) -> Option<(String, u64)> {
         let ino = vfs.stat(path)?.inode;
         Some((vfs.mount_point_of(path)?, ino))
     }
@@ -332,12 +331,11 @@ impl Kernel {
     ) -> Result<Arc<FileObj>, i64> {
         let attrs = vfs.stat(path).ok_or_else(|| err(Errno::ENOENT))?;
         let size = attrs.size;
-        let key = Self::pc_key(vfs, path).ok_or_else(|| err(Errno::ENOENT))?;
-        let key_ino = key.1;
+        let key = (attrs.dev, attrs.inode);
         let keep = KeepKey {
-            point: Arc::from(key.0.as_str()),
+            point: Arc::from(vfs.mount_point_of(path).ok_or_else(|| err(Errno::ENOENT))?),
             dev: attrs.dev,
-            ino: key.1,
+            ino: attrs.inode,
             size,
             epoch: fa.lock().unwrap().keep_epoch(),
         };
@@ -357,7 +355,7 @@ impl Kernel {
         if !obj.has_source()
             && let Some(src) = src
                 .or_else(|| vfs.page_source(path))
-                .filter(|s| s.inode().is_none_or(|ino| ino == key_ino))
+                .filter(|s| s.inode().is_none_or(|ino| ino == attrs.inode))
         {
             obj.set_source(src);
         }
@@ -443,8 +441,13 @@ impl Kernel {
         if self.page_cache.lock().unwrap().files.is_empty() {
             return None;
         }
-        let key = Self::pc_key(vfs, path)?;
-        self.page_cache.lock().unwrap().files.get(&key).cloned()
+        let attrs = vfs.stat(path)?;
+        self.page_cache
+            .lock()
+            .unwrap()
+            .files
+            .get(&(attrs.dev, attrs.inode))
+            .cloned()
     }
 
     /// Whether the page cache holds pages of the file at `path`.
@@ -622,6 +625,34 @@ mod tests {
 
     const AT_FDCWD: u64 = (-100i64) as u64;
     const MAP_SHARED: u64 = 1;
+
+    #[test]
+    fn bind_aliases_share_pages_and_same_path_overmounts_start_fresh() {
+        let (k, mem, _, cx) = setup();
+        let mut vfs = k.vfs_for(&cx);
+        let path = "/data/db";
+        vfs.mount_guest("/data", Box::new(TmpFs::new()));
+        vfs.create(path, 0o600).unwrap();
+        let file = k.file_obj(&mut vfs, &mem, path).unwrap();
+        let original = vfs.stat(path).unwrap();
+        vfs.bind("/data", "/alias", false).unwrap();
+        let bound = k.file_obj(&mut vfs, &mem, "/alias/db").unwrap();
+        assert!(Arc::ptr_eq(&file, &bound));
+
+        // Reusing the path and inode on an independent mount must not
+        // give that filesystem the old file's still-mapped pages.
+        vfs.copy_namespace(0, 1, false);
+        vfs.enter(1, "/");
+        vfs.mount_guest("/data", Box::new(TmpFs::new()));
+        vfs.create(path, 0o600).unwrap();
+        let other = vfs.stat(path).unwrap();
+        assert_eq!(original.inode, other.inode);
+        assert_ne!(original.dev, other.dev);
+        assert!(!Arc::ptr_eq(
+            &file,
+            &k.file_obj(&mut vfs, &mem, path).unwrap()
+        ));
+    }
 
     #[test]
     fn shared_file_mappings_share_pages_and_stay_coherent_with_io() {
