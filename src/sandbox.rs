@@ -1051,6 +1051,10 @@ impl Sandbox {
         let darwin = crate::darwin::macho::is_macho(&elf);
         #[cfg(not(feature = "darwin"))]
         let darwin = false;
+        #[cfg(feature = "darwin")]
+        if darwin {
+            crate::darwin::stand_in_master_passwd(&mut mounts);
+        }
         let arch = if darwin {
             Self::darwin_arch(&elf, &path)?
         } else {

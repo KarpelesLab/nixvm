@@ -60,6 +60,53 @@ pub fn backend(arch: crate::abi::Arch) -> Result<Box<dyn crate::vcpu::Backend>, 
     }
 }
 
+/// `/etc/master.passwd` from `/etc/passwd` (`name:pw:uid:gid:gecos:home:
+/// shell`): `name:*:uid:gid::0:0:gecos:home:shell`, no password hashes.
+#[must_use]
+pub fn master_passwd_from(passwd: &str) -> String {
+    let mut out = String::new();
+    for line in passwd.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if line.starts_with('#') || f.len() != 7 {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        out.push_str(&format!(
+            "{}:*:{}:{}::0:0:{}:{}:{}\n",
+            f[0], f[2], f[3], f[4], f[5], f[6]
+        ));
+    }
+    out
+}
+
+/// A Darwin root whose `/etc/master.passwd` nixvm can't read (a Mac's own
+/// `/`, which keeps it from the user nixvm runs as) gets a stand-in made from
+/// `/etc/passwd`, `0600` and root's, as the guest sees it: a guest running
+/// as root reads the user database there (`getpwuid`), so `ls -l` shows
+/// names. It goes in the root's writable layer; an unreadable root keeps
+/// its own.
+pub fn stand_in_master_passwd(mounts: &mut crate::fs::MountTable) {
+    let Some(target) = mounts.follow("/etc/master.passwd") else {
+        return;
+    };
+    if mounts.read_file(&target).is_some() {
+        return;
+    }
+    let Some(passwd) = mounts.read_file("/etc/passwd") else {
+        return;
+    };
+    let text = master_passwd_from(&String::from_utf8_lossy(&passwd));
+    let _ = mounts.unlink(&target);
+    if mounts.create(&target, 0o600).is_err()
+        || mounts.write_at(&target, 0, text.as_bytes()).is_err()
+    {
+        return;
+    }
+    let _ = mounts.set_mode(&target, 0o600);
+    let _ = mounts.set_owner(&target, Some(0), Some(0));
+}
+
 /// The pointer-authentication keys of a new arm64e process, as XNU keys
 /// them: the A keys and the data B key (its "JOP" keys, `jop_pid`) are those
 /// of the shared region, the same in every process that maps it — the
@@ -152,4 +199,16 @@ pub fn load_pid1(
     load::load(mem, file, dyld.as_deref(), accept, path, spec, ncpus)
         .map(|l| (l.image, keys_for(l.cpu, l.dyld_cpu)))
         .map_err(|e| format!("{path}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn master_passwd_is_made_from_passwd() {
+        let p = "# note\nroot:*:0:0:System Administrator:/var/root:/bin/sh\nbad line\n";
+        assert_eq!(
+            super::master_passwd_from(p),
+            "# note\nroot:*:0:0::0:0:System Administrator:/var/root:/bin/sh\nbad line\n"
+        );
+    }
 }
