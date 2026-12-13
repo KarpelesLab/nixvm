@@ -6058,6 +6058,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod control;
     mod snapshot;
+    #[cfg(feature = "tunnel")]
+    mod tunnel;
 
     use super::*;
     use crate::abi::Arch;

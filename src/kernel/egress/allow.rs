@@ -10,6 +10,10 @@ use std::time::Duration;
 use super::http1::{self, Http1};
 use super::sniff::{self, Sniff};
 use super::{ConnOption, Datagram, Egress, HostConn, HostDgram, Link, Resolution, dns};
+#[cfg(feature = "tunnel")]
+use crate::snapshot::image::{DnsStreamImage, NamedStreamImage, TunnelTcpImage, TunnelUdpImage};
+#[cfg(feature = "tunnel")]
+use crate::snapshot::rec::Bytes;
 
 /// The host names a guest may reach, by name: `example.com` exactly, or
 /// `*.example.com` for any name under it (not `example.com` itself).
@@ -313,6 +317,45 @@ fn denied(what: &str) -> io::Error {
 }
 
 impl Egress for Allowlisted {
+    #[cfg(feature = "tunnel")]
+    fn tunnel(&self) -> Option<crate::tunnel::Tunnel> {
+        self.inner.tunnel()
+    }
+
+    #[cfg(feature = "tunnel")]
+    fn restore_tcp(
+        &self,
+        ip: [u8; 16],
+        v6: bool,
+        port: u16,
+        saved: &TunnelTcpImage,
+    ) -> io::Result<Box<dyn HostConn>> {
+        let inner = self.inner.restore_tcp(ip, v6, port, saved)?;
+        if port == 53 {
+            let f = saved.filter.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+            let mut dns = DnsFilter::new(self, inner);
+            dns.pending = f.pending.iter().cloned().collect();
+            dns.from_guest.clone_from(&f.from_guest.0);
+            dns.to_up.clone_from(&f.to_up.0);
+            dns.from_up.clone_from(&f.from_up.0);
+            return Ok(Box::new(dns));
+        }
+        let f = saved.named.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+        let state = match f.phase.as_str() {
+            "sniffing" if f.held.0.len() <= sniff::LIMIT => State::Sniffing(f.held.0.clone()),
+            "open" => State::Open,
+            phase => State::Http(Http1::restore(phase, f.remaining, &f.held.0)?),
+        };
+        Ok(Box::new(NamedConn {
+            inner: Some(inner),
+            addr: ip_of(ip, v6),
+            list: self.list.clone(),
+            seen: self.seen.clone(),
+            state,
+            out: f.queued.0.clone(),
+        }))
+    }
+
     fn connect_tcp(&self, ip: [u8; 16], v6: bool, port: u16) -> io::Result<Box<dyn HostConn>> {
         if port == 53 {
             // DNS over TCP to the guest's resolver: queries for allowed
@@ -469,6 +512,23 @@ struct DnsOnlyDgram {
 }
 
 impl HostDgram for DnsOnlyDgram {
+    #[cfg(feature = "tunnel")]
+    fn snapshot_udp(&self) -> Option<TunnelUdpImage> {
+        let mut image = self.inner.snapshot_udp()?;
+        image.pending = self.pending.iter().cloned().collect();
+        Some(image)
+    }
+    #[cfg(feature = "tunnel")]
+    fn restore_udp(&mut self, saved: &TunnelUdpImage) -> io::Result<()> {
+        if saved.pending.len() > MAX_PENDING
+            || saved.pending.iter().any(|(_, n)| !self.list.allows(n))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.pending = saved.pending.iter().cloned().collect();
+        self.inner.restore_udp(saved)
+    }
+
     fn send_to(&mut self, buf: &[u8], ip: [u8; 16], v6: bool, port: u16) -> io::Result<usize> {
         let q = (port == 53).then(|| dns::parse_query(buf)).flatten();
         let Some(q) = q.filter(|q| self.list.allows(&q.name)) else {
@@ -532,6 +592,20 @@ impl DnsFilter {
 }
 
 impl HostConn for DnsFilter {
+    #[cfg(feature = "tunnel")]
+    fn snapshot_tcp(&self) -> io::Result<Option<TunnelTcpImage>> {
+        let Some(mut image) = self.inner.snapshot_tcp()? else {
+            return Ok(None);
+        };
+        image.filter = Some(DnsStreamImage {
+            from_guest: Bytes(self.from_guest.clone()),
+            to_up: Bytes(self.to_up.clone()),
+            from_up: Bytes(self.from_up.clone()),
+            pending: self.pending.iter().cloned().collect(),
+            ..Default::default()
+        });
+        Ok(Some(image))
+    }
     fn send(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.flush()?;
         if self.to_up.len() + self.from_guest.len() > 2 * 65_538 {
@@ -667,6 +741,27 @@ impl NamedConn {
 }
 
 impl HostConn for NamedConn {
+    #[cfg(feature = "tunnel")]
+    fn snapshot_tcp(&self) -> io::Result<Option<TunnelTcpImage>> {
+        let Some(inner) = &self.inner else {
+            return Ok(None);
+        };
+        let Some(mut image) = inner.snapshot_tcp()? else {
+            return Ok(None);
+        };
+        let (phase, remaining, held) = match &self.state {
+            State::Sniffing(bytes) => ("sniffing", 0, bytes.clone()),
+            State::Open => ("open", 0, Vec::new()),
+            State::Http(h) => h.snapshot(),
+        };
+        image.named = Some(NamedStreamImage {
+            phase: phase.into(),
+            remaining,
+            held: Bytes(held),
+            queued: Bytes(self.out.clone()),
+        });
+        Ok(Some(image))
+    }
     fn send(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.inner.is_none() {
             return Err(denied("refused"));

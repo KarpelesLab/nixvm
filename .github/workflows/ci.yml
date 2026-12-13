@@ -94,7 +94,7 @@ jobs:
         run: cargo clippy --all-targets --features tunnel -- -D warnings
 
       - name: Test (tunnel networking)
-        run: cargo test --features tunnel --lib tunnel
+        run: cargo test --features tunnel --lib --test snapshot tunnel
 
   # Boots a real Alpine root image on each execution path. tests/alpine_boot.rs
   # skips itself without an image, so nothing else in CI runs these tests. KVM

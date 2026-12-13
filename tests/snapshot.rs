@@ -16,6 +16,10 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 
+#[cfg(feature = "tunnel")]
+#[path = "snapshot/tunnel.rs"]
+mod tunnel;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,6 +52,8 @@ fn built() -> Option<&'static Path> {
             "snap_refuse",
             "snap_net",
             "snap_egress",
+            #[cfg(feature = "tunnel")]
+            "snap_tunnel",
             "snap_mem",
             "snap_files",
             "snap_clock",

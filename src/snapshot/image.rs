@@ -738,6 +738,8 @@ record! {
         /// Controller override of the guest's tun0 MTU and CIDR addresses.
         /// Absent in older snapshots, which use the backend's default.
         10 => link_override: Option<(u32, Vec<String>)>,
+        /// A virtual packet link. Its sockets carry their own stream images.
+        11 => tunnel: Option<TunnelImage>,
         // Keys 20-29: `AF_UNIX` (area ipc).
         /// Bound `AF_UNIX` datagram sockets by routing key.
         20 => dgram_paths: Vec<(String, u64)>,
@@ -881,6 +883,8 @@ record! {
         6 => icmp: Option<(bool, u16)>,
         /// Multicast groups joined.
         7 => groups: Vec<InetImage>,
+        /// Connected UDP endpoints, preserving each peer's wire port.
+        8 => tunnel: Option<TunnelUdpImage>,
         // Keys 20-29: `AF_UNIX` (area ipc).
         /// The socket an `AF_UNIX` one is connected to (its slot).
         20 => pair_peer: Option<u64>,
@@ -914,10 +918,8 @@ record! {
 }
 
 record! {
-    /// A connection that was bridged to the host. It can't move with the
-    /// machine: restored, it is reset (the guest's next call on it fails
-    /// with `ECONNRESET`, `poll` says `POLLERR|POLLHUP`), after what it had
-    /// received and the guest hadn't read yet.
+    /// An external connection. Native host sockets reset on restore.
+    /// A packet tunnel can carry its TCP state with the guest.
     pub struct HostSockImage {
         1 => peer: InetImage,
         2 => wr_shut: bool,
@@ -925,14 +927,72 @@ record! {
         4 => connecting: bool,
         /// Received, not read yet by the guest.
         5 => unread: Bytes,
+        6 => tunnel: Option<TunnelTcpImage>,
+    }
+}
+
+record! {
+    /// State outside pktkit's TCP streams, including packets awaiting delivery.
+    pub struct TunnelImage {
+        /// No MTU means the link was down.
+        1 => mtu: Option<u16>,
+        2 => ipv4: Option<(Bytes, u8)>,
+        3 => ipv6: Option<(Bytes, u8)>,
+        4 => ip_id: u16,
+        5 => outbound: Vec<Bytes>,
+    }
+}
+
+record! {
+    pub struct TunnelTcpImage {
+        /// Opaque pktkit TcpConn checkpoint with its own version and checksum.
+        1 => stream: Bytes,
+        /// What a readiness probe had already consumed.
+        2 => pending: Bytes,
+        3 => eof: bool,
+        /// The outer DNS interceptor, then any inner allowlist filter.
+        4 => dns: Option<DnsStreamImage>,
+        5 => filter: Option<DnsStreamImage>,
+        6 => named: Option<NamedStreamImage>,
+    }
+}
+
+record! {
+    pub struct DnsStreamImage {
+        1 => from_guest: Bytes,
+        2 => to_up: Bytes,
+        3 => from_up: Bytes,
+        4 => to_guest: Bytes,
+        5 => raw: bool,
+        6 => up_eof: bool,
+        7 => shut: u8,
+        8 => pending: Vec<(u16, String)>,
+    }
+}
+
+record! {
+    pub struct NamedStreamImage {
+        /// Sniffing, allowed, or a state of HTTP/1 request framing.
+        1 => phase: String,
+        2 => remaining: u64,
+        3 => held: Bytes,
+        4 => queued: Bytes,
+    }
+}
+
+record! {
+    pub struct TunnelUdpImage {
+        /// Remote endpoint in the guest's family and our local wire port.
+        1 => peers: Vec<(InetImage, u16)>,
+        /// DNS queries awaiting answers on an allowlisted connection.
+        2 => pending: Vec<(u16, String)>,
     }
 }
 
 record! {
     /// The egress backend ([`crate::kernel::egress::EgressState`]).
     pub struct EgressImage {
-        /// `host` for nixvm's own; empty for the embedder's, which a restore
-        /// must be given.
+        /// `host` or `pktkit` for nixvm's own, empty for an embedder's backend.
         1 => backend: String,
         /// The allowlist over it: its patterns, and whether it lets through
         /// connections that name no host.

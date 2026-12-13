@@ -258,9 +258,9 @@ pub struct RestoreOptions {
     pub force: bool,
     /// The network backend the restored machine reaches out through
     /// ([`super::egress`]). `None`: the one it had, made again — nixvm's
-    /// host network, and an allowlist over it with the addresses its names
-    /// resolved to; a machine that had an embedder's own backend can't
-    /// make it, and is refused unless given one (or forced). Given one, it
+    /// host network or packet tunnel, and any allowlist over it with the
+    /// addresses its names resolved to. A custom backend must be supplied
+    /// again, unless restoring offline. Given one, it
     /// replaces what the machine had, taking what the snapshot remembered
     /// ([`super::egress::Egress::load_state`]).
     pub egress: Option<Box<dyn super::egress::Egress>>,
@@ -986,9 +986,7 @@ impl Kernel {
             };
             drop(st);
             let result = match req.sink.as_mut() {
-                Some(sink) => self
-                    .snapshot_now(sink, &req.opts)
-                    .and_then(|()| sink.flush().map_err(SnapshotError::Io)),
+                Some(sink) => self.snapshot_now(sink, &req.opts, Some(req.stop)),
                 None => Ok(()),
             };
             let mut st = self.snap.state.lock().unwrap();
@@ -1041,7 +1039,7 @@ impl Kernel {
             ));
         }
         let mut w = w;
-        self.snapshot_now(&mut w, opts)
+        self.snapshot_now(&mut w, opts, None)
     }
 
     /// What the machine holds that snapshots don't cover yet, if anything:
@@ -1231,7 +1229,12 @@ impl Kernel {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn snapshot_now(&self, w: &mut dyn Write, opts: &SnapshotOptions) -> Result<(), SnapshotError> {
+    fn snapshot_now(
+        &self,
+        w: &mut dyn Write,
+        opts: &SnapshotOptions,
+        stop_request: Option<bool>,
+    ) -> Result<(), SnapshotError> {
         // A resize asked for while it's taken waits for it to be done; one
         // under way is done first. Never half of one.
         let _no_resize = self.resources.hold();
@@ -1295,8 +1298,17 @@ impl Kernel {
         }
         // Area ipc: the sockets, event descriptors, terminals and queues
         // they refer to (and what's in flight on the sockets).
+        // Stop packet delivery while capturing the virtual network. On a
+        // migration keep it stopped until the sink has accepted the image,
+        // so no packet in the outbound queue can be sent by both machines.
+        #[cfg(feature = "tunnel")]
+        let tunnel = self.tunnel();
+        #[cfg(feature = "tunnel")]
+        let link = tunnel.as_ref().map(crate::tunnel::Tunnel::checkpoint);
         let mut ipc_part = MachineImage::default();
         let shm_frames = ipc::capture(self, &sh, &mut cap, &names, &mm_map, &mut ipc_part)?;
+        #[cfg(feature = "tunnel")]
+        let migrating = link.filter(|_| stop_request == Some(true));
         let sessions = self.attached.image(|index| cap.pipe(index))?;
         // A FIFO open waiting for its other end holds its pipe too.
         for p in &live {
@@ -1782,7 +1794,14 @@ impl Kernel {
         if let Some(pool) = pool {
             ipc::write_shm_pages(&mut out, &shm_frames, &pool.lock().unwrap())?;
         }
-        out.finish()?;
+        let sink = out.finish()?;
+        if stop_request.is_some() {
+            sink.flush().map_err(SnapshotError::Io)?;
+        }
+        #[cfg(feature = "tunnel")]
+        if let Some(link) = migrating {
+            link.retire();
+        }
         Ok(())
     }
 
@@ -2330,6 +2349,10 @@ impl Kernel {
         ipc::load_shm(&mut kernel, &machine, shm_frames)?;
         kernel.load_ns(ns_img.as_ref())?;
         kernel.net.get_mut().unwrap().reattach(egress);
+        #[cfg(feature = "tunnel")]
+        if let Some(net) = &machine.net {
+            kernel.net.get_mut().unwrap().restore_tunnel(net)?;
+        }
         // A restore can still fail after opening disk branches (for
         // example on a bad stream digest). Keep them only on success.
         #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]

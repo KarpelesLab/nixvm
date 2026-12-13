@@ -566,6 +566,9 @@ file). The source `nixvm run` exits 0 saying the machine was stopped. Host
 TCP connections are reset on the way (§ 6, network); the restore takes
 `--allow-host`/`--no-network` for the network it carries on with (else the
 one it had, made again), and `--control` to be moved on again.
+Embedders using the [pktkit tunnel](network.md#migrating-a-pktkit-tunnel)
+can carry live streams across the move by routing the saved lease to the
+restored machine.
 
 Stop-and-copy only. **Pre-copy** (future work): send memory while the
 guest runs, then stop it for a short final round of the pages dirtied
@@ -708,11 +711,12 @@ force to use it as it is); the URL https://example.com/in.mp4 changed: its ETag 
 | in-VM `AF_INET`/`AF_INET6` sockets: bound/idle, listening (backlog with the connections not yet accepted), connections inside the machine (what's queued each way, half-closes, per-end `O_NONBLOCK`, addresses, IPv4-mapped views, a pending nonblocking connect), UDP (queued datagrams with their sources, connected peer, multicast groups), ping/raw ICMP, socket options (`SO_REUSEADDR/PORT`, `TCP_NODELAY`, buffers, timeouts, linger, keepalive, `SO_ERROR`, every other option stored), the port tables and `SO_REUSEPORT` rotation | `NetImage` (`MachineImage::net`), slots keep their numbers; descriptors are `FdImage` kind `socket` (slot, end) | done |
 | `AF_NETLINK` sockets (replies not read yet), `lo` up/down per namespace | `NetImage` | done |
 | [Live link configuration](network.md) | `NetImage` key 10 stores the MTU and CIDR addresses. Without an override the restored backend supplies its default link. The resolver file travels with the guest filesystem. | done |
+| [pktkit tunnel](network.md#migrating-a-pktkit-tunnel) | `NetImage` key 11 holds the link and outbound packets. `HostSockImage` key 6 holds each TCP checkpoint, buffered bytes and filter state. `DgramImage` key 8 tracks UDP endpoints and pending DNS. The embedder resumes packet delivery on the same lease. | done |
 | a timed socket call (`SO_RCVTIMEO`/`SO_SNDTIMEO`) | restart record (time left; `socket_timeouts_keep_their_time_left_across_a_snapshot`) | done |
 | host-backed TCP connections (egress) | can't move with the machine: what had arrived and the guest hadn't read is pulled off the host connection when the snapshot is taken and reads first; then **reset**, as Linux shows a connection its peer reset: `poll` says `POLLIN|POLLOUT|POLLERR|POLLHUP`, `SO_ERROR` is `ECONNRESET`, and the next read or send fails with `ECONNRESET`, which reports the error (as `sock_error` does: `SO_ERROR` reads 0 after, `poll` drops `POLLERR`); then reads see end of file and sends fail with `EPIPE` (`SIGPIPE`); one still connecting fails its `connect` | done |
 | UDP / ICMP sockets with a host socket | a new host socket is opened on restore (its **host** port is not the old one; the guest's own address and port are kept); datagrams waiting on the host socket are moved into the guest's queue when the snapshot is taken, ones still in flight are lost (UDP allows it) | done |
 | listening sockets bound on the host (port forwards) | nixvm has none (guest listeners are reachable only inside the machine): nothing to re-bind. When port forwarding exists, it must re-bind on restore and refuse (forceable) if the host port is taken | n/a |
-| the egress backend: `Network::Host`, an allowlist over it (patterns, `allow_by_address`), the addresses allowed names resolved to (with the TTL each had left) | `EgressImage`, from `Egress::save_state`; restored by `egress::from_state` (made afresh, remembered addresses loaded), or `RestoreOptions::egress` (the restorer's backend, given the saved state through `Egress::load_state`). An embedder's own backend (`Network::Egress`, the browser tunnel) can't be made: the restore is **refused** without one, unless forced (then loopback only) | done |
+| the egress backend, allowlist and remembered addresses with remaining TTL | `EgressImage` stores `Egress::save_state`. A default restore recreates host and pktkit backends through `egress::from_state`. An explicit `RestoreOptions::egress` replacement receives the saved state through `Egress::load_state`. Other custom backends need a replacement or an offline restore. | done |
 | `AF_UNIX` sockets | in the same table (area ipc; see IPC above) | done |
 | sockets in another network namespace | `SockImage::netns`, `lo` per namespace; the tasks' network namespaces (area namespaces) | done |
 

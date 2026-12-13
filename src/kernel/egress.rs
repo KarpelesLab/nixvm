@@ -54,6 +54,8 @@
 //!   [`Egress::open_udp`] fails lets no UDP out at all (DNS its `resolve`
 //!   answers still works).
 
+#[cfg(feature = "tunnel")]
+use crate::snapshot::image::{TunnelTcpImage, TunnelUdpImage};
 use std::fmt::Debug;
 use std::io;
 
@@ -93,6 +95,13 @@ pub(crate) fn default_resolver(online: bool) -> &'static str {
 ///   `PermissionDenied` from `send` is how a backend refuses a connection
 ///   once it has seen the start of what the guest sends.
 pub trait HostConn: Send + Debug {
+    /// Save a stream owned by a packet tunnel. Native sockets have no
+    /// transferable TCP state. Wrappers include any bytes they hold back.
+    #[cfg(feature = "tunnel")]
+    #[doc(hidden)]
+    fn snapshot_tcp(&self) -> io::Result<Option<TunnelTcpImage>> {
+        Ok(None)
+    }
     /// Read into `buf`. `Ok(0)` is EOF (peer closed); `WouldBlock` means "no
     /// data yet, retry" — never a host-thread park.
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize>;
@@ -158,6 +167,16 @@ pub type Datagram = ([u8; 16], bool, u16, Vec<u8>);
 
 /// A host-side datagram socket for UDP egress (the DNS path, chiefly).
 pub trait HostDgram: Send + Debug {
+    #[cfg(feature = "tunnel")]
+    #[doc(hidden)]
+    fn snapshot_udp(&self) -> Option<TunnelUdpImage> {
+        None
+    }
+    #[cfg(feature = "tunnel")]
+    #[doc(hidden)]
+    fn restore_udp(&mut self, _saved: &TunnelUdpImage) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     /// Send `buf` to `(ip, v6, port)`.
     fn send_to(&mut self, buf: &[u8], ip: [u8; 16], v6: bool, port: u16) -> io::Result<usize>;
     /// Receive the next datagram, or `None` if none is ready (non-blocking).
@@ -215,9 +234,27 @@ pub mod qtype {
 }
 
 /// Opens host-side connections for the guest. One installed instance is shared
-/// by the whole VM. The native impl is [`HostEgress`]; a browser transport
-/// (WebSocket relay / pktkit) will be another implementor.
+/// by the whole VM. The native implementation is [`HostEgress`]. With the
+/// `tunnel` feature, a pktkit user-space stack provides an IP packet link.
 pub trait Egress: Send + Debug {
+    /// The packet tunnel driving this backend, also through wrappers.
+    #[cfg(feature = "tunnel")]
+    fn tunnel(&self) -> Option<crate::tunnel::Tunnel> {
+        None
+    }
+
+    /// Rebuild a virtual connection, preserving the wrapping policy.
+    #[cfg(feature = "tunnel")]
+    #[doc(hidden)]
+    fn restore_tcp(
+        &self,
+        _ip: [u8; 16],
+        _v6: bool,
+        _port: u16,
+        _saved: &TunnelTcpImage,
+    ) -> io::Result<Box<dyn HostConn>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     /// Open a stream connection to `(ip, v6, port)`. May block briefly, or
     /// return with the handshake still in flight (see
     /// [`HostConn::poll_connect`]). A `NetworkUnreachable` error means there is
@@ -294,7 +331,8 @@ pub trait Egress: Send + Debug {
 #[non_exhaustive]
 pub struct EgressState {
     /// The backend, when a restore can make it again by itself: `"host"`
-    /// for nixvm's own host network (`HostEgress`). `None`: the
+    /// for nixvm's own host network (`HostEgress`), `"pktkit"` for
+    /// its user-space packet tunnel. `None`: the
     /// embedder's own, which the restorer must supply.
     pub backend: Option<String>,
     /// The allowlist over it ([`NameAllowlist::wrap`]), if any.
@@ -339,12 +377,11 @@ impl Remembered {
 /// restored machine; `None` for one only its embedder can make.
 #[must_use]
 pub fn from_state(state: &EgressState) -> Option<Box<dyn Egress>> {
-    // No host sockets in the browser.
-    #[cfg(target_arch = "wasm32")]
-    let base: Option<Box<dyn Egress>> = None;
-    #[cfg(not(target_arch = "wasm32"))]
     let base: Option<Box<dyn Egress>> = match state.backend.as_deref() {
+        #[cfg(not(target_arch = "wasm32"))]
         Some("host") => Some(Box::new(HostEgress)),
+        #[cfg(feature = "tunnel")]
+        Some("pktkit") => Some(crate::tunnel::Tunnel::new().egress()),
         _ => None,
     };
     let base = base?;
@@ -445,6 +482,23 @@ fn refusal() -> io::Error {
 pub struct Guarded(pub Box<dyn Egress>);
 
 impl Egress for Guarded {
+    #[cfg(feature = "tunnel")]
+    fn tunnel(&self) -> Option<crate::tunnel::Tunnel> {
+        self.0.tunnel()
+    }
+    #[cfg(feature = "tunnel")]
+    fn restore_tcp(
+        &self,
+        ip: [u8; 16],
+        v6: bool,
+        port: u16,
+        saved: &TunnelTcpImage,
+    ) -> io::Result<Box<dyn HostConn>> {
+        if refused(ip, v6) {
+            return Err(refusal());
+        }
+        self.0.restore_tcp(ip, v6, port, saved)
+    }
     fn connect_tcp(&self, ip: [u8; 16], v6: bool, port: u16) -> io::Result<Box<dyn HostConn>> {
         if refused(ip, v6) {
             return Err(refusal());
@@ -486,6 +540,14 @@ impl Egress for Guarded {
 struct GuardedDgram(Box<dyn HostDgram>);
 
 impl HostDgram for GuardedDgram {
+    #[cfg(feature = "tunnel")]
+    fn snapshot_udp(&self) -> Option<TunnelUdpImage> {
+        self.0.snapshot_udp()
+    }
+    #[cfg(feature = "tunnel")]
+    fn restore_udp(&mut self, saved: &TunnelUdpImage) -> io::Result<()> {
+        self.0.restore_udp(saved)
+    }
     fn send_to(&mut self, buf: &[u8], ip: [u8; 16], v6: bool, port: u16) -> io::Result<usize> {
         if refused(ip, v6) {
             return Err(refusal());

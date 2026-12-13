@@ -28,8 +28,9 @@ nixvm ctl --control /run/nixvm.sock network host
 | `network link MTU CIDR [CIDR]` | Set the guest-visible `tun0` MTU and addresses, one per family. |
 | `network link default` | Use the backend’s link settings again. |
 
-The policy changes above replace the backend. A sandbox running with
-an embedder’s backend reports `network custom`. Selecting `host` or
+The policy changes above replace the backend. The built-in packet tunnel
+reports `network pktkit`. Other embedder backends report `network custom`.
+Selecting `host` or
 `allow` switches it to native host networking. The management connection
 can grant access even to a guest booted offline, so give it only to a
 trusted supervisor.
@@ -91,3 +92,45 @@ pass `Box::new(list.wrap(transport))` as the replacement. A bare transport
 has no automatic name filter. The replacement receives the saved state
 through `Egress::load_state`, and the allowlist wrapper retains remembered
 addresses only for names it permits.
+
+## Migrating a pktkit tunnel
+
+With the `tunnel` feature, installing `Tunnel::egress()` makes the VM own
+the TCP/IP state. A snapshot includes the IPv4 and IPv6 leases, MTU,
+outbound packets, live TCP streams and handshakes, unread and unacknowledged
+bytes, timers and UDP peer ports. Guest receive queues retain datagrams
+and ICMP replies. The built-in allowlist also saves partially checked
+HTTP and TLS headers, request framing and DNS queries awaiting replies.
+
+Use a save-and-stop request for migration. The scheduler pauses packet
+delivery while saving and silently retires the source link after the
+snapshot writer flushes successfully. A failed write or a save without
+stopping leaves the original link active. For a manual `Kernel::snapshot`,
+stop the external packet pump before saving and call `tunnel.retire()`
+after success, before dropping the original VM.
+
+```rust
+let restored = Sandbox::restore(reader, RestoreOptions::default())?;
+let tunnel = restored.tunnel().expect("snapshot used pktkit");
+let lease = tunnel.lease();
+// Route the saved lease to this link. Resume injecting incoming packets
+// and draining take_outbound() on the transport while the VM runs.
+let outcome = restored.execute()?;
+```
+
+`Kernel::restore` exposes the same handle through `restored.kernel.tunnel()`.
+An embedder can supply an unused tunnel via `RestoreOptions::egress` with
+the same policy. A conflicting lease is refused. Reapplying the same
+lease with `Tunnel::up` is harmless. Selecting a different backend or
+changing the allowlist discards pending outbound packets and resets the
+external streams. Builds without the feature need a replacement backend
+or an offline restore.
+
+The embedder owns the packet transport, including any WebSocket, routing
+and external NAT state. Keep those routes and the peer alive during the
+move. Run only one copy of the VM on the link. A peer that has timed out
+or moved past the saved TCP sequence numbers cannot be rewound. Packets
+already handed to the transport and incomplete IP fragments are outside
+the snapshot. UDP still allows loss in transit. Native host TCP sockets
+still reset on restore. Protect snapshots as sensitive data and restore
+only trusted files.

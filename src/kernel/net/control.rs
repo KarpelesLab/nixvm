@@ -281,6 +281,7 @@ impl Net {
         let state = self.egress.as_ref().map(|e| e.save_state());
         let mode = match &state {
             None => "none",
+            Some(s) if s.backend.as_deref() == Some("pktkit") => "pktkit",
             Some(s) if s.backend.as_deref() != Some("host") => "custom",
             Some(s) if s.allowlist.is_some() => "allow",
             Some(_) => "host",

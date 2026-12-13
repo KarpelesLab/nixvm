@@ -36,6 +36,12 @@ use pktkit::vclient::{Client, ClientConfig, TcpConn, UdpConn};
 use pktkit::{IpPrefix, L3Device, Packet, Protocol, transport_checksum};
 
 use crate::kernel::egress::{Datagram, Egress, HostConn, HostDgram, Link};
+use crate::snapshot::image::{TunnelTcpImage, TunnelUdpImage};
+use crate::snapshot::rec::Bytes;
+
+mod snapshot;
+mod udp;
+use udp::{Peer, Ports};
 
 /// Most packets buffered for the transport before new ones are dropped: a
 /// transport that stopped draining (a dead WebSocket) must not grow this
@@ -64,6 +70,9 @@ type Outbound = Arc<Mutex<VecDeque<Vec<u8>>>>;
 pub struct Tunnel {
     inner: Arc<Mutex<Inner>>,
     outbound: Outbound,
+    /// Stop transport callbacks across a save or restore. pktkit's own
+    /// timers are paused separately while copying the streams.
+    io: Arc<Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -76,6 +85,8 @@ struct Inner {
     icmp: Vec<(bool, Weak<IcmpQueue>)>,
     /// IPv4 identification for the ICMP packets we build.
     ip_id: u16,
+    ports: Arc<Mutex<Ports>>,
+    used: bool,
 }
 
 /// Inbound ICMP packets waiting for one guest socket.
@@ -107,30 +118,43 @@ impl Tunnel {
         Box::new(self.clone())
     }
 
-    /// Bring the link up with the addresses in `lease`. Replaces any previous
-    /// link: connections opened on it are gone (the remote end no longer
-    /// routes to them), and the next guest connect uses the new addresses.
+    /// Bring the link up with the addresses in `lease`. Reapplying the
+    /// same lease preserves open connections, including restored streams.
+    /// A different lease replaces the link and its connections.
     pub fn up(&self, lease: Lease) {
+        let _io = self.io.lock().unwrap();
+        self.install(lease);
+    }
+
+    fn install(&self, lease: Lease) {
         let mtu = lease.mtu.max(576);
         let mut inner = self.inner.lock().unwrap();
-        inner.v4 = lease
-            .v4
-            .map(|(ip, bits)| self.client(IpPrefix::new(IpAddr::V4(ip), bits), mtu));
-        inner.v6 = lease
-            .v6
-            .map(|(ip, bits)| self.client(IpPrefix::new(IpAddr::V6(ip), bits), mtu));
+        if inner.lease == Some(Lease { mtu, ..lease }) {
+            return;
+        }
+        inner.detach();
+        self.outbound.lock().unwrap().clear();
+        inner.v4 = lease.v4.map(|(ip, bits)| {
+            self.client(
+                IpPrefix::new(IpAddr::V4(ip), bits),
+                mtu,
+                inner.ports.clone(),
+            )
+        });
+        inner.v6 = lease.v6.map(|(ip, bits)| {
+            self.client(
+                IpPrefix::new(IpAddr::V6(ip), bits),
+                mtu,
+                inner.ports.clone(),
+            )
+        });
         inner.lease = Some(Lease { mtu, ..lease });
     }
 
     /// Take the link down (the transport closed). Guest connects fail with
-    /// `ENETUNREACH` again; existing connections stall and time out.
+    /// `ENETUNREACH` again. Existing connections are reset.
     pub fn down(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        for c in inner.v4.take().into_iter().chain(inner.v6.take()) {
-            let _ = c.close();
-        }
-        inner.lease = None;
-        self.outbound.lock().unwrap().clear();
+        self.retire();
     }
 
     /// The current lease, while the link is up.
@@ -142,7 +166,8 @@ impl Tunnel {
     /// A packet received from the transport. Malformed packets and packets
     /// for a family the link doesn't have are dropped.
     pub fn inject(&self, packet: &[u8]) {
-        let (client, mtu) = {
+        let _io = self.io.lock().unwrap();
+        let (client, mtu, ports) = {
             let inner = self.inner.lock().unwrap();
             let Some(lease) = inner.lease else { return };
             let client = match packet.first().map(|b| b >> 4) {
@@ -150,17 +175,20 @@ impl Tunnel {
                 Some(6) => inner.v6.clone(),
                 _ => None,
             };
-            (client, lease.mtu)
+            (client, lease.mtu, inner.ports.clone())
         };
+        let Some(client) = client else { return };
         if is_icmp(packet) {
             self.deliver_icmp(packet);
             return;
         }
-        let Some(client) = client else { return };
         // Clamp the MSS a peer's SYN-ACK advertises, so what we send it fits
         // the link too (our own SYN is clamped on the way out).
         let mut packet = packet.to_vec();
         clamp_mss(&mut packet, mtu);
+        if !Ports::translate(&ports, Packet::from_mut(&mut packet), true) {
+            return;
+        }
         let _ = client.send(Packet::from_slice(&packet));
     }
 
@@ -241,6 +269,7 @@ impl Tunnel {
     /// Packets to send over the transport, oldest first.
     #[must_use]
     pub fn take_outbound(&self) -> Vec<Vec<u8>> {
+        let _io = self.io.lock().unwrap();
         self.outbound.lock().unwrap().drain(..).collect()
     }
 
@@ -253,6 +282,7 @@ impl Tunnel {
     /// Run the TCP timers (retransmission, persist, keepalive, TIME-WAIT,
     /// delayed ACKs). Call about every 100 ms while the link is up.
     pub fn tick(&self) {
+        let _io = self.io.lock().unwrap();
         let clients: Vec<Arc<Client>> = {
             let inner = self.inner.lock().unwrap();
             inner.v4.iter().chain(inner.v6.iter()).cloned().collect()
@@ -264,12 +294,15 @@ impl Tunnel {
 
     /// A pktkit client for `prefix` whose output lands in our outbound queue,
     /// MSS-clamped to `mtu`.
-    fn client(&self, prefix: IpPrefix, mtu: u16) -> Arc<Client> {
-        let client = Client::new(ClientConfig::default().prefix(prefix));
+    fn client(&self, prefix: IpPrefix, mtu: u16, ports: Arc<Mutex<Ports>>) -> Arc<Client> {
+        let client = Client::new(ClientConfig::default().prefix(prefix).mtu(u32::from(mtu)));
         let out = Arc::clone(&self.outbound);
         client.set_handler(Arc::new(move |pkt: &Packet| {
             let mut bytes = pkt.as_bytes().to_vec();
             clamp_mss(&mut bytes, mtu);
+            if !Ports::translate(&ports, Packet::from_mut(&mut bytes), false) {
+                return Ok(());
+            }
             let mut q = out.lock().unwrap();
             if q.len() < MAX_OUTBOUND {
                 q.push_back(bytes);
@@ -280,10 +313,10 @@ impl Tunnel {
     }
 
     /// The client for destinations of family `v6`, if the link has one.
-    fn client_for(&self, v6: bool) -> io::Result<Arc<Client>> {
-        let inner = self.inner.lock().unwrap();
+    fn client_for(&self, v6: bool) -> io::Result<(Arc<Client>, Arc<Mutex<Ports>>)> {
+        let mut inner = self.inner.lock().unwrap();
         let client = if v6 { &inner.v6 } else { &inner.v4 };
-        client.clone().ok_or_else(|| {
+        let client = client.clone().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NetworkUnreachable,
                 if inner.lease.is_some() {
@@ -292,7 +325,9 @@ impl Tunnel {
                     "network link is down"
                 },
             )
-        })
+        })?;
+        inner.used = true;
+        Ok((client, inner.ports.clone()))
     }
 }
 
@@ -310,14 +345,47 @@ fn sockaddr(ip: [u8; 16], v6: bool, port: u16) -> SocketAddr {
 }
 
 impl Egress for Tunnel {
-    fn connect_tcp(&self, ip: [u8; 16], v6: bool, port: u16) -> io::Result<Box<dyn HostConn>> {
-        let dest = sockaddr(ip, v6, port);
-        let conn = self
-            .client_for(dest.is_ipv6())?
-            .dial_tcp_nonblocking(dest)?;
+    fn tunnel(&self) -> Option<Tunnel> {
+        Some(self.clone())
+    }
+
+    fn save_state(&self) -> crate::kernel::egress::EgressState {
+        crate::kernel::egress::EgressState {
+            backend: Some("pktkit".into()),
+            ..Default::default()
+        }
+    }
+
+    fn restore_tcp(
+        &self,
+        ip: [u8; 16],
+        v6: bool,
+        port: u16,
+        saved: &TunnelTcpImage,
+    ) -> io::Result<Box<dyn HostConn>> {
+        let peer = sockaddr(ip, v6, port);
+        let (client, _) = self.client_for(peer.is_ipv6())?;
+        let conn = client.restore_tcp(&saved.stream.0)?;
+        if conn.peer_addr() != peer || saved.pending.0.len() > 65536 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         conn.set_nonblocking(true);
         Ok(Box::new(TunnelConn {
             conn,
+            client: Arc::downgrade(&client),
+            pending: saved.pending.0.clone(),
+            eof: saved.eof,
+        }))
+    }
+
+    fn connect_tcp(&self, ip: [u8; 16], v6: bool, port: u16) -> io::Result<Box<dyn HostConn>> {
+        let dest = sockaddr(ip, v6, port);
+        let (client, _) = self.client_for(dest.is_ipv6())?;
+        let conn = client.dial_tcp_nonblocking(dest)?;
+        conn.set_nonblocking(true);
+        Ok(Box::new(TunnelConn {
+            conn,
+            client: Arc::downgrade(&client),
             pending: Vec::new(),
             eof: false,
         }))
@@ -401,6 +469,8 @@ impl HostDgram for TunnelIcmp {
 /// A guest TCP connection terminated in the tunnel's TCP stack.
 struct TunnelConn {
     conn: TcpConn,
+    /// An obsolete link's sockets must remain reset on the new link.
+    client: Weak<Client>,
     /// Bytes already pulled out of the stack by a readiness check, delivered
     /// ahead of anything else (the stack has no peek).
     pending: Vec<u8>,
@@ -435,6 +505,17 @@ impl TunnelConn {
 }
 
 impl HostConn for TunnelConn {
+    fn snapshot_tcp(&self) -> io::Result<Option<TunnelTcpImage>> {
+        if self.client.strong_count() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(TunnelTcpImage {
+            stream: Bytes(self.conn.snapshot()?),
+            pending: Bytes(self.pending.clone()),
+            eof: self.eof,
+            ..Default::default()
+        }))
+    }
     fn set_option(&mut self, opt: crate::kernel::egress::ConnOption) {
         if let crate::kernel::egress::ConnOption::NoDelay(on) = opt {
             let _ = self.conn.set_nodelay(on);
@@ -484,7 +565,7 @@ impl HostConn for TunnelConn {
 /// guest named it (so a reply's source is reported in the same form).
 struct TunnelDgram {
     tunnel: Tunnel,
-    socks: HashMap<([u8; 16], bool, u16), UdpConn>,
+    socks: HashMap<([u8; 16], bool, u16), Peer>,
 }
 
 impl std::fmt::Debug for TunnelDgram {
@@ -500,12 +581,24 @@ impl std::fmt::Debug for TunnelDgram {
 const MAX_UDP_PEERS: usize = 64;
 
 impl HostDgram for TunnelDgram {
+    fn snapshot_udp(&self) -> Option<TunnelUdpImage> {
+        Some(self.save_peers())
+    }
+
+    fn restore_udp(&mut self, saved: &TunnelUdpImage) -> io::Result<()> {
+        self.restore_peers(saved)
+    }
+
     fn send_to(&mut self, buf: &[u8], ip: [u8; 16], v6: bool, port: u16) -> io::Result<usize> {
         let key = (ip, v6, port);
+        if let Some(peer) = self.socks.get(&key)
+            && !peer.current(&self.tunnel)
+        {
+            self.socks.remove(&key);
+        }
         if !self.socks.contains_key(&key) {
             let dest = sockaddr(ip, v6, port);
-            let conn = self.tunnel.client_for(dest.is_ipv6())?.dial_udp(dest)?;
-            conn.set_nonblocking(true);
+            let conn = Peer::dial(&self.tunnel, dest, None)?;
             if self.socks.len() >= MAX_UDP_PEERS
                 && let Some(old) = self.socks.keys().next().copied()
             {
@@ -513,13 +606,13 @@ impl HostDgram for TunnelDgram {
             }
             self.socks.insert(key, conn);
         }
-        self.socks[&key].send(buf)
+        self.socks[&key].conn.send(buf)
     }
 
     fn recv_from(&mut self) -> io::Result<Option<Datagram>> {
         let mut buf = vec![0u8; 65_536];
         for (&(ip, v6, port), conn) in &self.socks {
-            if let Ok(n) = conn.recv(&mut buf) {
+            if let Ok(n) = conn.conn.recv(&mut buf) {
                 buf.truncate(n);
                 return Ok(Some((ip, v6, port, buf)));
             }

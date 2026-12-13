@@ -51,6 +51,42 @@ pub(super) struct Http1 {
 pub(super) struct Refused;
 
 impl Http1 {
+    /// Preserve request boundaries across migration, including a checked
+    /// request whose body hasn't finished yet. Never restart mid-body as
+    /// a fresh request or switch a partially parsed request to passthrough.
+    #[cfg(feature = "tunnel")]
+    pub(super) fn snapshot(&self) -> (&'static str, u64, Vec<u8>) {
+        let (phase, n) = match self.st {
+            St::Head => ("head", 0),
+            St::Body(n) => ("body", n),
+            St::ChunkSize => ("chunk-size", 0),
+            St::ChunkData(n) => ("chunk-data", n),
+            St::ChunkEnd(n) => ("chunk-end", u64::from(n)),
+            St::Trailer(n) => ("trailer", n as u64),
+            St::Through => ("through", 0),
+        };
+        (phase, n, self.buf.clone())
+    }
+
+    #[cfg(feature = "tunnel")]
+    pub(super) fn restore(phase: &str, n: u64, buf: &[u8]) -> std::io::Result<Self> {
+        let st = match phase {
+            "head" if buf.len() < LIMIT && sniff::find(buf, b"\r\n\r\n").is_none() => St::Head,
+            "body" if n > 0 => St::Body(n),
+            "chunk-size" if buf.len() <= LINE => St::ChunkSize,
+            "chunk-data" if n > 0 => St::ChunkData(n),
+            "chunk-end" if n < 2 => St::ChunkEnd(n as u8),
+            "trailer" if n <= LIMIT as u64 && buf.len() <= LINE => St::Trailer(n as usize),
+            "through" => St::Through,
+            _ => return Err(std::io::ErrorKind::InvalidData.into()),
+        };
+        Ok(Self {
+            st,
+            buf: buf.to_vec(),
+            scanned: buf.len(),
+        })
+    }
+
     pub(super) fn new() -> Self {
         Self {
             st: St::Head,

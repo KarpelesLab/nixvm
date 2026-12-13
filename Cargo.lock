@@ -171,9 +171,9 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pktkit"
-version = "0.1.11"
+version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0fc41843a9637a92a213db5684a1a8a44afffcdb932ce4157fd9c0b1eda57bf"
+checksum = "2d547be88f81dfa094c2f16b2b892ddcdfd13752bc318c7b56b4c083fa9ee8bf"
 
 [[package]]
 name = "proc-macro2"

@@ -10,6 +10,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::dns;
 use super::{ConnOption, Datagram, Egress, HostConn, HostDgram, Link, Resolution};
+#[cfg(feature = "tunnel")]
+use crate::snapshot::image::{DnsStreamImage, TunnelTcpImage, TunnelUdpImage};
+#[cfg(feature = "tunnel")]
+use crate::snapshot::rec::Bytes;
 
 /// The backend, shared with the connections and sockets that consult it.
 type Shared = Arc<Mutex<Box<dyn Egress>>>;
@@ -32,6 +36,42 @@ impl Intercept {
 }
 
 impl Egress for Intercept {
+    #[cfg(feature = "tunnel")]
+    fn tunnel(&self) -> Option<crate::tunnel::Tunnel> {
+        lock(&self.0).tunnel()
+    }
+
+    #[cfg(feature = "tunnel")]
+    fn restore_tcp(
+        &self,
+        ip: [u8; 16],
+        v6: bool,
+        port: u16,
+        saved: &TunnelTcpImage,
+    ) -> io::Result<Box<dyn HostConn>> {
+        if (port == DNS) != saved.dns.is_some() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut conn = lock(&self.0).restore_tcp(ip, v6, port, saved)?;
+        if let Some(i) = &saved.dns {
+            let mut dns = DnsTcp::new(self.0.clone(), Ok(conn));
+            dns.from_guest.clone_from(&i.from_guest.0);
+            dns.to_up.clone_from(&i.to_up.0);
+            dns.from_up.clone_from(&i.from_up.0);
+            dns.to_guest = i.to_guest.0.iter().copied().collect();
+            dns.raw = i.raw;
+            dns.up_eof = i.up_eof;
+            dns.shut = match i.shut {
+                0 => Shut::Open,
+                1 => Shut::Pending,
+                2 => Shut::Sent,
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            };
+            conn = Box::new(dns);
+        }
+        Ok(Box::new(Latch(Some(conn))))
+    }
+
     fn connect_tcp(&self, ip: [u8; 16], v6: bool, port: u16) -> io::Result<Box<dyn HostConn>> {
         let up = lock(&self.0).connect_tcp(ip, v6, port);
         if port == DNS {
@@ -108,6 +148,10 @@ fn reset() -> io::Error {
 }
 
 impl HostConn for Latch {
+    #[cfg(feature = "tunnel")]
+    fn snapshot_tcp(&self) -> io::Result<Option<TunnelTcpImage>> {
+        self.0.as_ref().map_or(Ok(None), |c| c.snapshot_tcp())
+    }
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let r = self.0.as_mut().ok_or_else(reset)?.recv(buf);
         self.check(r)
@@ -157,6 +201,17 @@ struct DnsDgram {
 const MAX_ANSWERS: usize = 64;
 
 impl HostDgram for DnsDgram {
+    #[cfg(feature = "tunnel")]
+    fn snapshot_udp(&self) -> Option<TunnelUdpImage> {
+        self.inner.as_ref()?.snapshot_udp()
+    }
+    #[cfg(feature = "tunnel")]
+    fn restore_udp(&mut self, saved: &TunnelUdpImage) -> io::Result<()> {
+        self.inner
+            .as_mut()
+            .ok_or(io::ErrorKind::Unsupported)?
+            .restore_udp(saved)
+    }
     fn send_to(&mut self, buf: &[u8], ip: [u8; 16], v6: bool, port: u16) -> io::Result<usize> {
         if port == DNS
             && let Some(q) = dns::parse_query(buf)
@@ -344,6 +399,28 @@ impl DnsTcp {
 }
 
 impl HostConn for DnsTcp {
+    #[cfg(feature = "tunnel")]
+    fn snapshot_tcp(&self) -> io::Result<Option<TunnelTcpImage>> {
+        let Some(up) = &self.up else { return Ok(None) };
+        let Some(mut image) = up.snapshot_tcp()? else {
+            return Ok(None);
+        };
+        image.dns = Some(DnsStreamImage {
+            from_guest: Bytes(self.from_guest.clone()),
+            to_up: Bytes(self.to_up.clone()),
+            from_up: Bytes(self.from_up.clone()),
+            to_guest: Bytes(self.to_guest.iter().copied().collect()),
+            raw: self.raw,
+            up_eof: self.up_eof,
+            shut: match self.shut {
+                Shut::Open => 0,
+                Shut::Pending => 1,
+                Shut::Sent => 2,
+            },
+            pending: Vec::new(),
+        });
+        Ok(Some(image))
+    }
     fn send(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.to_up.len() + self.from_guest.len() >= TCP_BACKLOG {
             self.pump()?;

@@ -17,6 +17,8 @@
 //! backend is saved as what it is (nixvm's host network, an allowlist over
 //! it and the addresses its allowed names resolved to) and made again on
 //! restore; an embedder's own backend must be handed to the restore.
+//! A pktkit tunnel is different. Its TCP state, UDP peers and undelivered
+//! packets belong to the VM and resume on the restored link.
 //!
 //! `AF_UNIX` sockets (area ipc) are in the same table, with what only they
 //! have: `SCM_RIGHTS` descriptors in flight (encoded and decoded by the
@@ -234,6 +236,11 @@ fn is_gone(s: &Sock) -> bool {
 }
 
 impl Net {
+    #[cfg(feature = "tunnel")]
+    fn tunnel(&self) -> Option<crate::tunnel::Tunnel> {
+        self.egress.as_ref()?.tunnel()
+    }
+
     /// What in the socket table a snapshot can't hold yet, if anything.
     pub(in crate::kernel) fn snapshot_blocker(&self) -> Option<String> {
         if !self.pending_put.is_empty() || !self.orphans.is_empty() || self.gc_wanted {
@@ -252,6 +259,18 @@ impl Net {
     /// # Errors
     /// A descriptor in flight that can't be encoded.
     pub(in crate::kernel) fn snapshot_image(
+        &mut self,
+        unix_key: &dyn Fn(&str) -> img::UnixKeyImage,
+        enc: &mut dyn FnMut(&Fd) -> Result<img::FdImage, SnapshotError>,
+    ) -> Result<img::NetImage, SnapshotError> {
+        #[cfg(feature = "tunnel")]
+        if let Some(tunnel) = self.tunnel() {
+            return tunnel.paused(|| self.snapshot_body(unix_key, enc))?;
+        }
+        self.snapshot_body(unix_key, enc)
+    }
+
+    fn snapshot_body(
         &mut self,
         unix_key: &dyn Fn(&str) -> img::UnixKeyImage,
         enc: &mut dyn FnMut(&Fd) -> Result<img::FdImage, SnapshotError>,
@@ -353,6 +372,10 @@ impl Net {
                             .collect::<Result<_, SnapshotError>>()?,
                         queued_bytes: d.queued_bytes as u64,
                         host: d.host.is_some(),
+                        #[cfg(feature = "tunnel")]
+                        tunnel: d.host.as_ref().and_then(|h| h.snapshot_udp()),
+                        #[cfg(not(feature = "tunnel"))]
+                        tunnel: None,
                         icmp: d.icmp.map(|c| (c.raw, c.ident)),
                         groups: d.groups.iter().copied().map(inet_image).collect(),
                         pair_peer: d.pair_peer.map(|p| p as u64),
@@ -370,7 +393,17 @@ impl Net {
                     "netlink"
                 }
                 Kind::Host(h) => {
-                    if !h.connecting && !h.reset {
+                    #[cfg(feature = "tunnel")]
+                    let tunnel = h.conn.snapshot_tcp().map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::WouldBlock {
+                            SnapshotError::Busy(e.to_string())
+                        } else {
+                            SnapshotError::Io(e)
+                        }
+                    })?;
+                    #[cfg(not(feature = "tunnel"))]
+                    let tunnel = None;
+                    if tunnel.is_none() && !h.connecting && !h.reset {
                         let mut buf = vec![0u8; 64 * 1024];
                         while h.peeked.len() < MAX_UNREAD && h.conn.poll_readable() {
                             match h.conn.recv(&mut buf) {
@@ -385,6 +418,7 @@ impl Net {
                         nonblock: h.nonblock,
                         connecting: h.connecting,
                         unread: Bytes(h.peeked.clone()),
+                        tunnel,
                     });
                     "host"
                 }
@@ -421,6 +455,10 @@ impl Net {
             autobind_next: self.autobind_next,
             egress: self.egress.as_ref().map(|e| egress_image(&e.save_state())),
             link_override: self.link_override.map(super::control::link_image),
+            #[cfg(feature = "tunnel")]
+            tunnel: self.tunnel().map(|t| t.image()),
+            #[cfg(not(feature = "tunnel"))]
+            tunnel: None,
         })
     }
 
@@ -639,6 +677,70 @@ impl Net {
                 d.host = host;
             }
         }
+    }
+
+    /// External sockets start out detached. Resume their saved flows only
+    /// when both the transport and the effective policy are unchanged.
+    #[cfg(feature = "tunnel")]
+    pub(in crate::kernel) fn restore_tunnel(
+        &mut self,
+        m: &img::NetImage,
+    ) -> Result<(), SnapshotError> {
+        let (Some(tunnel), Some(e), Some(state)) = (self.tunnel(), &self.egress, &m.egress) else {
+            return Ok(());
+        };
+        if state.backend != "pktkit" {
+            return Ok(());
+        }
+        let link = m
+            .tunnel
+            .as_ref()
+            .ok_or_else(|| SnapshotError::Corrupt("missing pktkit link".into()))?;
+        let same_policy = egress_state(state)
+            .map_err(SnapshotError::Corrupt)?
+            .allowlist
+            == e.save_state().allowlist;
+        tunnel.restore(link, same_policy, || {
+            for (sock, saved) in self.socks.iter_mut().zip(&m.socks) {
+                let Some(saved) = saved.as_ref().filter(|s| s.netns == 0) else {
+                    continue;
+                };
+                match &mut sock.kind {
+                    Kind::Host(h) => {
+                        if let Some(i) = saved.host.as_ref().and_then(|s| s.tunnel.as_ref()) {
+                            let p = h.peer;
+                            h.conn = e.restore_tcp(p.ip, p.v6, p.port, i).map_err(|e| {
+                                SnapshotError::Corrupt(format!("pktkit TCP stream: {e}"))
+                            })?;
+                            h.reset = false;
+                            sock.opts.error = saved.opts.error;
+                        }
+                    }
+                    Kind::Dgram(d) => {
+                        if let Some(i) = saved.dgram.as_ref().and_then(|s| s.tunnel.as_ref()) {
+                            let h = d.host.as_mut().ok_or_else(|| {
+                                SnapshotError::Corrupt("missing pktkit UDP socket".into())
+                            })?;
+                            h.restore_udp(i).map_err(|e| {
+                                SnapshotError::Corrupt(format!("pktkit UDP socket: {e}"))
+                            })?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(feature = "tunnel")]
+impl crate::kernel::Kernel {
+    /// The installed pktkit link. After restoring, resume the packet
+    /// transport with this handle and the same addresses and routes.
+    #[must_use]
+    pub fn tunnel(&self) -> Option<crate::tunnel::Tunnel> {
+        self.net.lock().unwrap().tunnel()
     }
 }
 

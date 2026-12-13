@@ -58,6 +58,14 @@ impl RestoredSandbox {
         &self.restored.manifest
     }
 
+    /// The restored pktkit link. Resume the external packet transport
+    /// using this handle, preserving the saved address lease and routes.
+    #[cfg(feature = "tunnel")]
+    #[must_use]
+    pub fn tunnel(&self) -> Option<crate::tunnel::Tunnel> {
+        self.restored.kernel.tunnel()
+    }
+
     /// The backend its CPUs run on (`kvm`, `interp`, `rsemu`, …).
     #[must_use]
     pub fn backend(&self) -> &'static str {
