@@ -7807,7 +7807,7 @@ impl Kernel {
         let _ = vcpu.set_aarch32(false);
         vcpu.reset(img.entry, img.stack_pointer);
         #[cfg(feature = "darwin")]
-        if !Self::darwin_exec_finish(cx, darwin_keys, vcpu) {
+        if !Self::darwin_exec_finish(sh, cx, darwin_keys, vcpu) {
             return None;
         }
         // The thread pointer starts over too (`tls_thread_flush`).

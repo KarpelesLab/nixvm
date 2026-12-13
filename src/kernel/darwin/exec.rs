@@ -80,10 +80,15 @@ impl Kernel {
     // authentication it wants (or none).
     #[allow(clippy::option_option)]
     pub(in crate::kernel) fn darwin_exec_finish(
+        sh: &mut crate::kernel::Shared,
         cx: &mut ServiceCtx,
         darwin: Option<Option<crate::vcpu::PauthKeys>>,
         vcpu: &mut dyn Vcpu,
     ) -> bool {
+        // A `posix_spawn` child got this far: its caller goes on.
+        if let Some(old) = cx.cur.darwin.as_mut() {
+            super::process::spawn_exec_done(sh, old);
+        }
         match darwin {
             None => {
                 cx.cur.darwin = None;

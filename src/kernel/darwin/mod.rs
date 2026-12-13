@@ -29,9 +29,11 @@ mod kqueue;
 mod mach;
 mod mig;
 mod msg;
+mod process;
 mod procinfo;
 mod psynch;
 mod region;
+mod signal;
 mod sysctl;
 mod thread;
 mod wait;
@@ -39,6 +41,7 @@ mod workloop;
 mod workq;
 
 pub(super) use region::SharedRegion;
+pub(super) use signal::SigFacts;
 pub(super) use sysctl::Versions;
 
 use std::collections::HashMap;
@@ -76,6 +79,14 @@ pub(super) struct Task {
     wait_until: Option<u128>,
     /// The workloop sync knote (workloop, ident) the thread waits on.
     wl_wait: Option<(u64, u64)>,
+    /// The value this thread's `sigreturn` tokens are made with (0 until
+    /// the first signal).
+    sig_token: u64,
+    /// A `posix_spawn` child's work before its exec (`None` once done, and
+    /// in any other task).
+    spawn: Option<Box<process::SpawnPlan>>,
+    /// A `posix_spawn` caller waiting for its child to exec.
+    spawning: Option<process::Spawning>,
 }
 
 /// A Darwin process's state its threads share.
@@ -93,6 +104,8 @@ pub(super) struct ProcState {
     wkq: kqueue::Kq,
     /// Workloops (`kevent_id`), by id.
     wls: std::collections::HashMap<u64, workloop::Workloop>,
+    /// Whether `sigreturn` checks its token.
+    sigreturn: signal::Validation,
 }
 
 impl Task {
@@ -115,6 +128,9 @@ impl Task {
             wq: None,
             wait_until: None,
             wl_wait: None,
+            sig_token: 0,
+            spawn: None,
+            spawning: None,
         }
     }
 }
@@ -179,6 +195,17 @@ pub(super) enum Post {
     Rlimit { user: u64 },
     /// `wait4`: the status at `user` carries a Linux signal number.
     Wait { user: u64 },
+    /// `waitid`: a Linux `siginfo` at `scratch`, Darwin's for `user`.
+    Waitid { user: u64, scratch: u64 },
+    /// `sigwait`: the (Linux) signal taken, Darwin's at `user`; 0 returned.
+    SigWait { user: u64 },
+    /// `setitimer`/`getitimer`: a Linux `itimerval` at `scratch`, Darwin's
+    /// for `user` (0: none wanted).
+    Itimer { user: u64, scratch: u64 },
+    /// `__semwait_signal` as a sleep: done sleeping is `ETIMEDOUT`.
+    SemwaitSignal,
+    /// A `posix_spawn` child's exec: failing, it tells its parent and ends.
+    SpawnExec,
     /// `ulock_wait` on the word at `addr` (`private`: not shared between
     /// processes): a value that changed before the wait is no error; it
     /// returns how many other threads still wait there (`os_unfair_lock`
@@ -317,6 +344,10 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) {
+        if matches!(call.post, Post::SpawnExec) && is_err(ret) {
+            self.darwin_spawn_failed(cx, ret, vcpu);
+            return;
+        }
         if matches!(call.post, Post::Redirect) {
             if crate::darwin::trace_enabled() {
                 self.darwin_trace(cx, call, ret, vcpu.reg(0), false, mem);
@@ -393,6 +424,8 @@ impl Kernel {
             }
             Post::UlockWake { .. } if ret == 0 => (abi::errno::ENOENT, 0, true),
             Post::Zero | Post::UlockWake { .. } => (0, 0, false),
+            // A sleep that ran its course.
+            Post::SemwaitSignal => (abi::errno::ETIMEDOUT, 0, true),
             _ => self.darwin_convert(cx, call.post, ret, vcpu, mem),
         }
     }
@@ -464,10 +497,15 @@ impl Kernel {
                     else {
                         return efault;
                     };
+                    let Ok(flags) = mem.read_u64(scratch + 8) else {
+                        return efault;
+                    };
+                    // struct sigaction: handler, mask, flags.
                     let mut d = [0u8; 16];
-                    // A handler nixvm doesn't deliver to reads back as set.
                     d[..8].copy_from_slice(&handler.to_le_bytes());
                     d[8..12].copy_from_slice(&abi::sigset_from_linux(mask).to_le_bytes());
+                    let flags = abi::sa_flags_from_linux(flags) as u32;
+                    d[12..16].copy_from_slice(&flags.to_le_bytes());
                     if mem.write(user, &d).is_err() {
                         return efault;
                     }
@@ -501,6 +539,63 @@ impl Kernel {
                 }
                 (abi::pid_from_linux(ret) as u64, 0, false)
             }
+            Post::Waitid { user, scratch } => {
+                if user != 0 {
+                    let Ok(l) = mem.read_vec(scratch, 128) else {
+                        return efault;
+                    };
+                    let w = |o: usize| u32::from_le_bytes(l[o..o + 4].try_into().unwrap());
+                    let mut d = [0u8; 104];
+                    if w(0) != 0 {
+                        let code = w(8);
+                        // CLD_KILLED, CLD_DUMPED, CLD_STOPPED, CLD_TRAPPED:
+                        // the status is a signal.
+                        let status = if (2..=5).contains(&code) {
+                            abi::signal_from_linux(u64::from(w(24))) as u32
+                        } else {
+                            w(24)
+                        };
+                        let fields = [
+                            abi::signal_from_linux(u64::from(w(0))) as u32,
+                            w(4),
+                            code,
+                            abi::pid_from_linux(i64::from(w(16) as i32)) as u32,
+                            w(20),
+                            status,
+                        ];
+                        for (i, v) in fields.iter().enumerate() {
+                            d[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    if mem.write(user, &d).is_err() {
+                        return efault;
+                    }
+                }
+                (0, 0, false)
+            }
+            Post::SigWait { user } => {
+                let sig = abi::signal_from_linux(ret as u64) as u32;
+                if user != 0 && mem.write(user, &sig.to_le_bytes()).is_err() {
+                    return efault;
+                }
+                (0, 0, false)
+            }
+            Post::Itimer { user, scratch } => {
+                if user != 0 {
+                    let Ok(l) = mem.read_vec(scratch, 32) else {
+                        return efault;
+                    };
+                    let mut d = [0u8; 32];
+                    for o in [0usize, 16] {
+                        d[o..o + 8].copy_from_slice(&l[o..o + 8]);
+                        d[o + 8..o + 12].copy_from_slice(&l[o + 8..o + 12]);
+                    }
+                    if mem.write(user, &d).is_err() {
+                        return efault;
+                    }
+                }
+                (0, 0, false)
+            }
             Post::TimeOfDay { user } => {
                 if user != 0 {
                     let now = crate::clock::now_monotonic().as_nanos() as u64;
@@ -526,6 +621,8 @@ impl Kernel {
             | Post::UlockWait { .. }
             | Post::UlockWake { .. }
             | Post::Redirect
+            | Post::SemwaitSignal
+            | Post::SpawnExec
             | Post::VmAddress { .. } => (ret as u64, 0, false),
         }
     }

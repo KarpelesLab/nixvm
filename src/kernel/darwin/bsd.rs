@@ -1,6 +1,7 @@
 //! Darwin's BSD system calls, as the Linux calls they amount to.
 
 use super::kqueue::Layout;
+use super::process;
 use super::{Call, Kernel, Post, SCRATCH_BIG, ServiceCtx, is_err, linux_nr};
 use crate::abi::arch::Sysno;
 use crate::abi::errno::Errno;
@@ -225,7 +226,14 @@ impl Kernel {
             sys::WAIT4 | sys::WAIT4_NOCANCEL => match abi::pid_to_linux(a[0]) {
                 Some(p) => Call::linux(
                     Sysno::Wait4,
-                    [int(p), a[1], a[2] & 3, a[3], 0, 0],
+                    [
+                        int(p),
+                        a[1],
+                        abi::wait_options_to_linux(a[2] & 0x13),
+                        a[3],
+                        0,
+                        0,
+                    ],
                     Post::Wait { user: a[1] },
                 ),
                 None => Call::fail(Errno::ECHILD),
@@ -301,17 +309,18 @@ impl Kernel {
             sys::IOCTL => self.darwin_ioctl(cx, a, vcpu, mem),
             sys::SIGPROCMASK | sys::PTHREAD_SIGMASK => self.darwin_sigprocmask(cx, a, vcpu, mem),
             sys::SIGACTION => self.darwin_sigaction(cx, a, vcpu, mem),
-            sys::SIGALTSTACK => {
-                // No alternate stack (signal frames come later): report none.
-                if a[1] != 0 {
-                    let mut ss = [0u8; 24];
-                    ss[16..20].copy_from_slice(&4u32.to_le_bytes()); // SS_DISABLE
-                    if mem.write(a[1], &ss).is_err() {
-                        return Call::fail(Errno::EFAULT);
-                    }
-                }
-                Call::done(0, Post::Bsd)
+            sys::SIGALTSTACK => self.darwin_sigaltstack(cx, a, vcpu, mem),
+            sys::SIGRETURN => self.darwin_sigreturn(cx, a, vcpu, mem),
+            sys::SIGSUSPEND | sys::SIGSUSPEND_NOCANCEL => self.darwin_sigsuspend(cx, a, vcpu, mem),
+            sys::SIGWAIT => self.darwin_sigwait(cx, a, vcpu, mem),
+            sys::SIGPENDING => self.darwin_sigpending(cx, a, vcpu, mem),
+            sys::SETITIMER => self.darwin_itimer(cx, true, a, vcpu, mem),
+            sys::GETITIMER => self.darwin_itimer(cx, false, a, vcpu, mem),
+            sys::SEMWAIT_SIGNAL | sys::SEMWAIT_SIGNAL_NOCANCEL => {
+                self.darwin_semwait_signal(cx, a, vcpu, mem)
             }
+            sys::FORK | sys::VFORK => self.darwin_fork(cx, vcpu, mem),
+            sys::WAITID | sys::WAITID_NOCANCEL => self.darwin_waitid(cx, a, vcpu, mem),
             sys::ULOCK_WAIT | sys::ULOCK_WAIT2 => self.darwin_ulock_wait(cx, nr, a, vcpu, mem),
             sys::ULOCK_WAKE => {
                 // ULF_WAKE_ALL, else one (ULF_WAKE_THREAD's thread: any
@@ -337,7 +346,12 @@ impl Kernel {
             sys::GETATTRLISTBULK => self.darwin_getattrlistbulk(cx, a, vcpu, mem),
             sys::GETATTRLIST | sys::FGETATTRLIST => Call::fail(Errno::EOPNOTSUPP),
             sys::EXECVE => l(Sysno::Execve, [a[0], a[1], a[2], 0, 0, 0]),
-            sys::POSIX_SPAWN => self.darwin_posix_spawn(cx, a, mem),
+            sys::POSIX_SPAWN => self.darwin_posix_spawn(cx, a, vcpu, mem),
+            process::SPAWN_CONTINUE
+                if cx.cur.darwin.as_ref().is_some_and(|d| d.spawn.is_some()) =>
+            {
+                self.darwin_spawn_continue(cx, vcpu, mem)
+            }
             sys::BSDTHREAD_REGISTER => self.darwin_bsdthread_register(cx, a, mem),
             sys::BSDTHREAD_CREATE => self.darwin_bsdthread_create(cx, a, vcpu, mem),
             sys::BSDTHREAD_TERMINATE => self.darwin_bsdthread_terminate(cx, a, vcpu, mem),
@@ -745,97 +759,6 @@ impl Kernel {
                 scratch: s + 8,
             },
         )
-    }
-
-    /// `sigaction(sig, act, oact)`: dispositions `SIG_DFL` and `SIG_IGN` go
-    /// to the kernel; a handler is accepted but not yet delivered to (the
-    /// Darwin signal frame comes later: docs/darwin.md).
-    fn darwin_sigaction(
-        &self,
-        cx: &mut ServiceCtx,
-        a: [u64; 8],
-        vcpu: &mut dyn Vcpu,
-        mem: &mut GuestMemory,
-    ) -> Call {
-        let sig = abi::signal_to_linux(a[0]);
-        if sig == 0 {
-            // SIGEMT, SIGINFO: nothing on Linux to set; report the default.
-            if a[2] != 0 && mem.write(a[2], &[0u8; 16]).is_err() {
-                return Call::fail(Errno::EFAULT);
-            }
-            return Call::done(if a[0] < 32 && a[0] > 0 { 0 } else { -22 }, Post::Bsd);
-        }
-        let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
-            return Call::fail(Errno::ENOMEM);
-        };
-        let act = if a[1] == 0 {
-            0
-        } else {
-            // struct __sigaction: handler, trampoline, mask (u32), flags (i32).
-            let (Ok(handler), Ok(mask)) = (mem.read_u64(a[1]), mem.read_u32(a[1] + 16)) else {
-                return Call::fail(Errno::EFAULT);
-            };
-            if handler > 1 {
-                self.note_unsupported("Darwin signal handler", sig);
-                return Call::done(0, Post::Bsd);
-            }
-            let mut k = [0u8; 32];
-            k[..8].copy_from_slice(&handler.to_le_bytes());
-            k[24..32].copy_from_slice(&abi::sigset_to_linux(mask).to_le_bytes());
-            if mem.write(s, &k).is_err() {
-                return Call::fail(Errno::EFAULT);
-            }
-            s
-        };
-        Call::linux(
-            Sysno::RtSigaction,
-            [sig, act, s + 32, 8, 0, 0],
-            Post::SigAction {
-                user: a[2],
-                scratch: s + 32,
-            },
-        )
-    }
-
-    /// `posix_spawn(pid *, path, args_desc *, argv, envp)`: only with
-    /// `POSIX_SPAWN_SETEXEC` and no file actions — the caller becomes the
-    /// program, an `execve` (Python's framework launcher starts so). A new
-    /// process comes with `fork` (later).
-    fn darwin_posix_spawn(&self, cx: &mut ServiceCtx, a: [u64; 8], mem: &GuestMemory) -> Call {
-        let _ = cx;
-        // struct _posix_spawn_args_desc: attr_size, attrp, file_actions_size,
-        // file_actions, …; the attributes start with psa_flags (a short).
-        let desc = a[2];
-        let (flags, actions) = if desc == 0 {
-            (0, 0)
-        } else {
-            let (Ok(attr_size), Ok(attrp), Ok(fa_size), Ok(fa)) = (
-                mem.read_u64(desc),
-                mem.read_u64(desc + 8),
-                mem.read_u64(desc + 16),
-                mem.read_u64(desc + 24),
-            ) else {
-                return Call::fail(Errno::EFAULT);
-            };
-            let flags = if attr_size >= 2 && attrp != 0 {
-                mem.read_u32(attrp).map_or(0, |w| w & 0xffff)
-            } else {
-                0
-            };
-            // _posix_spawn_file_actions: psfa_act_alloc, psfa_act_count, …
-            let count = if fa_size >= 8 && fa != 0 {
-                mem.read_u32(fa + 4).unwrap_or(0)
-            } else {
-                0
-            };
-            (flags, count)
-        };
-        // POSIX_SPAWN_SETEXEC.
-        if flags & 0x40 == 0 || actions != 0 {
-            self.note_unsupported("Darwin posix_spawn of a new process", u64::from(flags));
-            return Call::fail(Errno::ENOSYS);
-        }
-        Call::linux(Sysno::Execve, [a[1], a[3], a[4], 0, 0, 0], Post::Bsd)
     }
 
     /// A `struct timespec *` timeout in nanoseconds (`None`: NULL, wait

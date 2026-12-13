@@ -397,6 +397,22 @@ impl Space {
         s
     }
 
+    /// A forked process's space: [`Space::new`]'s, the thread's port under
+    /// `thread_name` (the forking thread's name for its own port).
+    pub(super) fn forked(task: &Arc<Port>, thread: &Arc<Port>, thread_name: u32) -> Self {
+        let mut s = Self::new(task, thread);
+        use crate::darwin::load::THREAD_SELF_NAME;
+        if thread_name != THREAD_SELF_NAME
+            && thread_name != 0
+            && !s.names.contains_key(&thread_name)
+            && let Some(e) = s.names.remove(&THREAD_SELF_NAME)
+        {
+            s.by_port.insert(key(thread), thread_name);
+            s.names.insert(thread_name, e);
+        }
+        s
+    }
+
     /// A fresh name.
     fn fresh(&mut self) -> u32 {
         loop {

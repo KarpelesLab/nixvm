@@ -522,6 +522,7 @@ pub mod errno {
     pub const ENOTTY: u64 = 25;
     pub const ERANGE: u64 = 34;
     pub const ENOTSUP: u64 = 45;
+    pub const ETIMEDOUT: u64 = 60;
     pub const ENOSYS: u64 = 78;
     pub const ENOATTR: u64 = 93;
 }
@@ -735,6 +736,80 @@ pub const fn sigset_from_linux(set: u64) -> u32 {
             out |= 1 << (d - 1);
         }
         d += 1;
+    }
+    out
+}
+
+/// The `sigaction` flags both kernels have, Darwin's bit then Linux's:
+/// `SA_ONSTACK`, `SA_RESTART`, `SA_RESETHAND`, `SA_NOCLDSTOP`, `SA_NODEFER`,
+/// `SA_NOCLDWAIT`, `SA_SIGINFO`.
+const SA_FLAGS: [(u64, u64); 7] = [
+    (0x01, 0x0800_0000),
+    (0x02, 0x1000_0000),
+    (0x04, 0x8000_0000),
+    (0x08, 0x1),
+    (0x10, 0x4000_0000),
+    (0x20, 0x2),
+    (0x40, 0x4),
+];
+
+/// `SA_VALIDATE_SIGRETURN_FROM_SIGTRAMP`: `sigreturn` checks its token.
+pub const SA_VALIDATE_SIGRETURN: u64 = 0x400;
+
+/// Darwin `sigaction` flags as Linux's (the rest dropped).
+#[must_use]
+pub const fn sa_flags_to_linux(f: u64) -> u64 {
+    let mut out = 0;
+    let mut i = 0;
+    while i < SA_FLAGS.len() {
+        if f & SA_FLAGS[i].0 != 0 {
+            out |= SA_FLAGS[i].1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Linux `sigaction` flags as Darwin's (the rest dropped).
+#[must_use]
+pub const fn sa_flags_from_linux(f: u64) -> u64 {
+    let mut out = 0;
+    let mut i = 0;
+    while i < SA_FLAGS.len() {
+        if f & SA_FLAGS[i].1 != 0 {
+            out |= SA_FLAGS[i].0;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A Linux `si_code` as XNU gives it: the kernel's own (`SEGV_MAPERR`,
+/// `CLD_EXITED`, …) are the same numbers; a signal a process sent (`kill`,
+/// `tkill`, `sigqueue`: `SI_USER` and its kin, 0 or below) carries 0 — XNU
+/// sets no code for those, whatever `SI_USER` (`0x10001`) says.
+#[must_use]
+pub const fn si_code_from_linux(code: i32) -> i32 {
+    if code > 0 { code } else { 0 }
+}
+
+/// Darwin's `waitid`/`wait4` options as Linux's: `WNOHANG` (1), `WUNTRACED`
+/// (2, Linux's `WSTOPPED` too), `WEXITED` (4), `WSTOPPED` (8), `WCONTINUED`
+/// (0x10), `WNOWAIT` (0x20).
+#[must_use]
+pub const fn wait_options_to_linux(o: u64) -> u64 {
+    let mut out = o & 1;
+    if o & (2 | 8) != 0 {
+        out |= 2;
+    }
+    if o & 4 != 0 {
+        out |= 4;
+    }
+    if o & 0x10 != 0 {
+        out |= 8;
+    }
+    if o & 0x20 != 0 {
+        out |= 0x0100_0000;
     }
     out
 }

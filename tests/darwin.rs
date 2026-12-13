@@ -463,3 +463,119 @@ fn threads_and_dispatch_run_on_a_macos_root() {
         assert_eq!(code, 0, "{arch}: {out}{err}");
     }
 }
+
+/// Shells running pipelines and background jobs on a real macOS root
+/// (`NIXVM_DARWIN_ROOT`, as [`a_macos_root_runs_echo`]): `fork`, `execve`
+/// of Mach-O programs from a Darwin process, pipes between processes,
+/// `wait4`, signals (`SIGCHLD`) and process groups.
+#[test]
+fn a_macos_root_runs_pipelines() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    let root = Path::new(&root);
+    let _one = one_at_a_time();
+    let mem = 1 << 30;
+    let (code, out, err) = boot_with(root, &["/bin/sh", "-c", "ls /bin | wc -l"], mem);
+    assert_eq!(code, 0, "ls | wc: {err}");
+    assert!(
+        out.trim().parse::<u32>().is_ok_and(|n| n > 10),
+        "ls | wc: {out}"
+    );
+    let (code, out, err) = boot_with(root, &["/bin/sh", "-c", "echo hi | tr a-z A-Z"], mem);
+    assert_eq!((code, out.as_str()), (0, "HI\n"), "tr: {err}");
+    let (code, out, err) = boot_with(root, &["/usr/bin/env"], mem);
+    assert_eq!(code, 0, "env: {err}");
+    assert!(out.lines().any(|l| l.starts_with("PATH=")), "env: {out}");
+    let script = "for i in 1 2 3; do echo $i; done | sort -r";
+    let (code, out, err) = boot_with(root, &["/bin/bash", "-c", script], mem);
+    assert_eq!((code, out.as_str()), (0, "3\n2\n1\n"), "bash: {err}");
+    let script = "sleep 0.2 & a=$!; (echo bg; exit 3) & b=$!; \
+                  wait $b; echo \"b=$?\"; wait $a; echo \"a=$?\"; echo end";
+    let (code, out, err) = boot_with(root, &["/bin/bash", "-c", script], mem);
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "bg\nb=3\na=0\nend\n"),
+        "jobs: {err}"
+    );
+}
+
+/// `tests/darwin/signals.c` (handlers, `setitimer`, `SA_RESTART`,
+/// `sigaltstack`, `siglongjmp`, `sigwait`, signal-killed children) and
+/// `tests/darwin/procs.c` (`fork`, `posix_spawn` with file actions and
+/// attributes, `waitid`, process groups), built by the Mac's own clang as
+/// arm64e and as arm64 and run against its own root (`NIXVM_DARWIN_ROOT=/`
+/// on a Mac; skipping elsewhere).
+#[test]
+fn signals_and_processes_run_on_a_macos_root() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    if root != "/" || !cfg!(target_os = "macos") {
+        eprintln!(
+            "signals.c is built against the Mac's own SDK: needs NIXVM_DARWIN_ROOT=/ on a Mac; skipping"
+        );
+        return;
+    }
+    let _one = one_at_a_time();
+    let dir = TempDir::new("signals");
+    let cases: [(&str, &[&str]); 2] = [
+        (
+            "signals",
+            &[
+                "raise got=1 sig=30 pc=1",
+                "kill got=2 code=0 pid_ok=1",
+                "oact siginfo=1 same=1",
+                "alarm got=1 sig=14 suspend=-1 eintr=1",
+                "restart read=1 c=x",
+                "norestart read=-1 eintr=1",
+                "sigaltstack=0",
+                "onstack=1 after=0",
+                "longjmp=31 unblocked=1",
+                "pending=1 sigwait=0 sig=31",
+                "usleep ok=1",
+                "child 1 signaled=1 sig=15",
+                "child 1 signaled=1 sig=30",
+                "child 1 signaled=1 sig=9",
+                "child exited=1 code=7",
+                "sigchld got=1 sig=20",
+                "done",
+            ],
+        ),
+        (
+            "procs",
+            &[
+                "closed",
+                "fork ppid_ok=1 pid_new=1 wait=1 code=3",
+                "spawn r=0 code=4 out=spawned pgrp_own=1 ppid_ok=1 fd5=1",
+                "spawnp r=0 out=via path",
+                "spawn_enoent=1 nochild=1",
+                "cloexec_default r=0",
+                "waitid r=0 pid_ok=1 code=1 status=9",
+                "pgrp_kill signaled=1 sig=15 getpgid_ok=1",
+                "done",
+            ],
+        ),
+    ];
+    for (name, want) in cases {
+        let exe = dir.0.join(name);
+        for arch in ["arm64e", "arm64"] {
+            run(Command::new("clang")
+                .args(["-arch", arch, "-O1", "-o"])
+                .arg(&exe)
+                .arg(src(&format!("{name}.c"))));
+            let (code, out, err) = boot_with(Path::new("/"), &[exe.to_str().unwrap()], 1 << 30);
+            eprintln!("{name} {arch}: {out}{err}");
+            let lines: Vec<&str> = out.lines().collect();
+            for w in want {
+                assert!(
+                    lines.contains(w),
+                    "{name} {arch}: missing `{w}` in:\n{out}\nstderr: {err}"
+                );
+            }
+            assert_eq!(code, 0, "{name} {arch}: {out}{err}");
+        }
+    }
+}

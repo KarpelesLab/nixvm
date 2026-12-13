@@ -32,7 +32,7 @@ mod arm;
 pub(super) use arm::Vfp32;
 
 /// `sigaction` flag: `sa_restorer` holds the handler's return trampoline.
-const SA_RESTORER: u64 = 0x0400_0000;
+pub(super) const SA_RESTORER: u64 = 0x0400_0000;
 
 /// The mode-specific `siginfo_t` fields [`Kernel::push_sigframe`] writes past
 /// the common `si_signo`/`si_errno`/`si_code` header. A fault sets `addr`
@@ -1485,6 +1485,19 @@ impl Kernel {
         if self.arch == Arch::Aarch64 && vcpu.aarch32() {
             return self.push_sigframe_arm(cx, sig, &si, restore_mask, vcpu, mem);
         }
+        // A Darwin task gets XNU's frame and its trampoline.
+        #[cfg(feature = "darwin")]
+        if self.arch == Arch::Aarch64 && cx.cur.darwin.is_some() {
+            let facts = super::darwin::SigFacts {
+                code: si.code as i32,
+                errno: si.errno,
+                pid: si.pid as i32,
+                uid: si.uid as u32,
+                value: si.value,
+                fault: si.fault.then_some((si.addr, si.esr)),
+            };
+            return self.darwin_push_sigframe(cx, sig, &facts, restore_mask, vcpu, mem);
+        }
         if self.arch == Arch::Aarch64 {
             return self.push_sigframe_aarch64(cx, sig, si, restore_mask, vcpu, mem);
         }
@@ -1639,7 +1652,7 @@ impl Kernel {
     /// own signal could never re-enter, and (with our redelivery loop)
     /// deadlocks. `SA_RESETHAND` (one-shot) resets the disposition to SIG_DFL
     /// on entry, so a second delivery takes the default action (`signal()`).
-    fn enter_handler_mask(cx: &mut ServiceCtx, sig: u64) {
+    pub(super) fn enter_handler_mask(cx: &mut ServiceCtx, sig: u64) {
         let act = cx.cur.handlers.get(sig as usize);
         cx.cur.blocked |= act.mask;
         if act.flags & SA_NODEFER == 0 {
