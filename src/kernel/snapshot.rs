@@ -1473,6 +1473,7 @@ impl Kernel {
                     io_progress: i.io_progress,
                     futex,
                     futex_woken: i.futex_woken,
+                    retry_pc: i.retry_pc,
                     fifo_wait: i.fifo_wait.map(|w| img::FifoWaitImage {
                         pipe: pipe_map[&w.pipe],
                         write: w.write,
@@ -2703,6 +2704,7 @@ impl Kernel {
                 affinity: t.affinity,
                 io_progress: t.restart.io_progress,
                 futex_woken: t.restart.futex_woken,
+                retry_pc: t.restart.retry_pc,
                 wake_deadline: t.restart.timeout_left_ns.map(|l| now_unix + u128::from(l)),
                 serial: next_task_serial(),
                 ..ProcInfo::default()
@@ -3025,6 +3027,7 @@ mod tests {
             waiter.futex_wait = Some(key);
             waiter.futex_bitset = u32::MAX;
             waiter.parked = true;
+            waiter.retry_pc = Some(entry);
         }
         let opts = SnapshotOptions::default();
         k.snapshot(std::io::sink(), &opts).unwrap();
@@ -3045,6 +3048,8 @@ mod tests {
         let opts =
             RestoreOptions::default().backend(crate::vcpu::interpreter(Arch::X86_64).unwrap());
         let mut restored = Kernel::restore(&bytes[..], opts).unwrap();
+        let sh = restored.kernel.shared.get_mut().unwrap();
+        assert_eq!(sh.procs[0].as_ref().unwrap().info.retry_pc, Some(entry));
         assert_eq!(restored.kernel.resume().unwrap(), 0, "restored");
     }
 }

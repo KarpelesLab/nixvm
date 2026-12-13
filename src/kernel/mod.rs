@@ -563,6 +563,10 @@ struct ProcInfo {
     cpu_sleep: Option<u128>,
     /// Its last step ended blocked in a syscall (see [`Kernel::charge_step`]).
     blocked_step: bool,
+    /// User instruction a blocked syscall must trap on again. A snapshot
+    /// can put the vcpu back there before a kick interrupts it. Unlike
+    /// `parked`, this survives a wake and intervening preemptions.
+    retry_pc: Option<u64>,
     /// Bytes a blocked pipe or socket write has already queued, so the re-run of
     /// the syscall continues rather than starting over. 0 outside such a write.
     io_progress: u64,
@@ -845,6 +849,7 @@ impl Default for ProcInfo {
             wake_deadline: None,
             cpu_sleep: None,
             blocked_step: false,
+            retry_pc: None,
             io_progress: 0,
             last_syscall: (0, [0; 6], 0, 0),
             fifo_wait: None,
@@ -3967,6 +3972,7 @@ impl Kernel {
         }
         match exit {
             Exit::Syscall => {
+                cx.cur.retry_pc = None;
                 cx.block = false;
                 cx.exec_ok = false;
                 cx.restartable = true; // syscalls are restartable unless they opt out
@@ -4284,6 +4290,10 @@ impl Kernel {
                 if let RunState::Zombie(_) = cx.cur.run {
                     Serviced::Ended
                 } else if cx.block {
+                    cx.cur.retry_pc = Some(match self.arch {
+                        Arch::X86_64 => vcpu.syscall_ip().wrapping_sub(2),
+                        Arch::Aarch64 => vcpu.pc(),
+                    });
                     Serviced::Blocked
                 } else if cx.exec_ok {
                     Serviced::Resume // resume the new image at its entry
@@ -4308,6 +4318,15 @@ impl Kernel {
                 if (cx.cur.pending & !cx.cur.blocked != 0 || Self::ptrace_wants_boundary(&cx.cur))
                     && (resumed || vcpu.async_signal_boundary())
                 {
+                    // At a rewound call the signal must interrupt the wait.
+                    // Running its handler here would consume it and issue the
+                    // call anew, losing EINTR, time remaining or partial I/O.
+                    if !resumed
+                        && cx.cur.retry_pc == Some(vcpu.pc())
+                        && self.first_handled_signal(cx).is_some()
+                    {
+                        return Serviced::Resume;
+                    }
                     cx.restart_syscall = false;
                     cx.block = false;
                     // `PTRACE_INTERRUPT` of a task computing in user mode.
@@ -18801,6 +18820,47 @@ mod tests {
         assert_eq!(cx.cur.pending, 0);
         let mctx = vcpu.sp() + 128 + 176;
         assert_eq!(mem.read_u64(mctx + 264).unwrap(), 0x1_1230, "saved pc");
+    }
+
+    /// Quiescing rewinds a blocked syscall to a user instruction. A kick
+    /// before it traps again must let the syscall handle its own signal.
+    #[test]
+    fn preempted_sleep_retries_before_delivering_a_signal() {
+        use crate::vcpu::Backend;
+        let backend = crate::vcpu::interp::InterpBackend::new(Arch::Aarch64).unwrap();
+        let mut vcpu = backend.new_vcpu(0x1_1230, 0x1_3000).unwrap();
+        let (k, mut mem, _v, mut cx) = setup();
+        cx.cur.handlers.set(
+            14,
+            SigAction {
+                handler: 0x2_0000,
+                flags: 0x0400_0000,
+                restorer: 0x2_1000,
+                mask: 0,
+            },
+        );
+        mem.write_init(0x1_0000, &60u64.to_le_bytes()).unwrap();
+        vcpu.set_reg(8, 101); // nanosleep
+        vcpu.set_reg(0, 0x1_0000);
+        vcpu.set_reg(1, 0x1_0010);
+        let r = k.service(&mut cx, Exit::Syscall, vcpu.as_mut(), &mut mem);
+        assert!(matches!(r, Serviced::Blocked));
+        cx.cur.pending = 1 << 13;
+        for _ in 0..2 {
+            assert!(matches!(vcpu.quiesce(), crate::vcpu::Quiesced::Ready));
+            let r = k.service(&mut cx, Exit::Interrupted, vcpu.as_mut(), &mut mem);
+            assert!(matches!(r, Serviced::Resume));
+            assert_eq!(vcpu.pc(), 0x1_1230);
+            assert_eq!(cx.cur.pending, 1 << 13);
+        }
+        let r = k.service(&mut cx, Exit::Syscall, vcpu.as_mut(), &mut mem);
+        assert!(matches!(r, Serviced::Resume));
+        assert_eq!(vcpu.pc(), 0x2_0000);
+        assert_eq!(cx.cur.pending, 0);
+        assert!(mem.read_u64(0x1_0010).unwrap() > 0, "time remaining");
+        let mctx = vcpu.sp() + 128 + 176;
+        assert_eq!(mem.read_u64(mctx + 8).unwrap() as i64, err(Errno::EINTR));
+        assert_eq!(mem.read_u64(mctx + 264).unwrap(), 0x1_1234, "past svc");
     }
 
     /// A parked task whose timed wait expired is runnable again even while

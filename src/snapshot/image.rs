@@ -340,6 +340,9 @@ record! {
         /// A wake already selected this task. Its reissued wait succeeds
         /// even if the futex word has changed in the meantime.
         4 => futex_woken: bool,
+        /// User PC where a blocked call must re-enter the kernel before
+        /// delivering a pending signal to its handler.
+        5 => retry_pc: Option<u64>,
         /// An `open` of a named FIFO waiting for its other end (area ipc).
         10 => fifo_wait: Option<FifoWaitImage>,
     }
