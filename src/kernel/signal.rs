@@ -28,6 +28,15 @@ use crate::vcpu::mem::{PAGE_SIZE, Prot};
 
 mod arm;
 
+const SS_ONSTACK: u64 = 1;
+
+/// A signal interrupting another handler continues below the active
+/// frame. Restarting at the stack top would destroy the return context.
+fn on_altstack(stack: (u64, u64, u64), sp: u64) -> bool {
+    let (base, size, flags) = stack;
+    flags & SS_DISABLE == 0 && size != 0 && sp > base && sp - base <= size
+}
+
 #[cfg(test)]
 pub(super) use arm::Vfp32;
 
@@ -423,9 +432,16 @@ impl Kernel {
         cx: &mut ServiceCtx,
         ss: u64,
         old_ss: u64,
+        cur_sp: u64,
         mem: &mut GuestMemory,
     ) -> i64 {
-        let (sp, size, flags) = cx.cur.altstack;
+        let (sp, size, mut flags) = cx.cur.altstack;
+        if on_altstack(cx.cur.altstack, cur_sp) {
+            if ss != 0 {
+                return err(Errno::EPERM);
+            }
+            flags |= SS_ONSTACK;
+        }
         if old_ss != 0 {
             let mut buf = [0u8; 24];
             buf[0..8].copy_from_slice(&sp.to_le_bytes());
@@ -1520,10 +1536,18 @@ impl Kernel {
         // The mode it was in: 32-bit code (`__USER32_CS`) can take a signal too.
         let (user_cs, user_ss) = vcpu.user_segments();
         let (alt_sp, alt_size, alt_flags) = cx.cur.altstack;
-        let base = if act.flags & SA_ONSTACK != 0 && alt_flags & SS_DISABLE == 0 && alt_size != 0 {
-            alt_sp + alt_size
+        let on_alt = on_altstack(cx.cur.altstack, cur_sp);
+        let base = if act.flags & SA_ONSTACK != 0
+            && alt_flags & SS_DISABLE == 0
+            && alt_size != 0
+            && !on_alt
+        {
+            let Some(top) = alt_sp.checked_add(alt_size) else {
+                return false;
+            };
+            top
         } else {
-            cur_sp - 128 // red zone
+            cur_sp.saturating_sub(128) // red zone
         };
 
         // FPU state, as `copy_fpstate_to_sigframe` writes it: the XSAVE area
@@ -1535,7 +1559,10 @@ impl Kernel {
         let simd = vcpu.simd_state();
         let (fpstate, below, xstate) = if simd.len() >= crate::vcpu::X86_XSAVE_SIZE {
             let size = crate::vcpu::X86_XSAVE_SIZE as u64;
-            let fp = (base - size - 4) & !63;
+            let Some(top) = base.checked_sub(size + 4) else {
+                return false;
+            };
+            let fp = top & !63;
             let mut img = simd[..size as usize].to_vec();
             let xfeatures = u64::from_le_bytes(img[512..520].try_into().unwrap());
             img[464..468].copy_from_slice(&FP_XSTATE_MAGIC1.to_le_bytes());
@@ -1554,7 +1581,12 @@ impl Kernel {
         // Frame layout: reserve the whole frame, then 16-align so that at the
         // handler's first instruction rsp+8 is 16-aligned (as after a `call`).
         let frame_size = UC_OFF + UCONTEXT_SIZE + SIGINFO_SIZE;
-        let frame = ((below - frame_size) & !15) - 8;
+        let Some(frame) = below
+            .checked_sub(frame_size)
+            .and_then(|p| (p & !15).checked_sub(8))
+        else {
+            return false;
+        };
 
         // Saved register file → uc_mcontext.gregs.
         let mut wrote_ok = true;
@@ -1567,7 +1599,7 @@ impl Kernel {
         put(UC_OFF, 0x6 | u64::from(xstate));
         put(UC_OFF + 8, 0); // uc_link
         put(UC_OFF + 16, alt_sp); // uc_stack.ss_sp
-        put(UC_OFF + 24, alt_flags); // ss_flags (+ padded size)
+        put(UC_OFF + 24, alt_flags | u64::from(on_alt)); // ss_flags (+ padded size)
         put(UC_OFF + 32, alt_size); // ss_size
         for (i, &gpr) in Self::GREG_TO_GPR.iter().enumerate() {
             #[allow(clippy::match_same_arms)]
@@ -1778,16 +1810,30 @@ impl Kernel {
         let (alt_sp, alt_size, alt_flags) = cx.cur.altstack;
         // aarch64 has no ABI red zone: build directly below the current sp (or on
         // the alternate stack if the handler asked for one and it's enabled).
-        let base = if act.flags & SA_ONSTACK != 0 && alt_flags & SS_DISABLE == 0 && alt_size != 0 {
-            alt_sp + alt_size
+        let on_alt = on_altstack(cx.cur.altstack, cur_sp);
+        let base = if act.flags & SA_ONSTACK != 0
+            && alt_flags & SS_DISABLE == 0
+            && alt_size != 0
+            && !on_alt
+        {
+            let Some(top) = alt_sp.checked_add(alt_size) else {
+                return false;
+            };
+            top
         } else {
             cur_sp
         };
 
         // As `get_sigframe`: the 16-byte frame record (fp, lr) first, then the
         // `rt_sigframe` 16-aligned below it.
-        let frame_record = (base - 16) & !15;
-        let frame = (frame_record - AA64_SIGFRAME_SIZE) & !15;
+        let Some(top) = base.checked_sub(16) else {
+            return false;
+        };
+        let frame_record = top & !15;
+        let Some(bottom) = frame_record.checked_sub(AA64_SIGFRAME_SIZE) else {
+            return false;
+        };
+        let frame = bottom & !15;
         let uc = frame + AA64_SIGINFO_SIZE;
         let mctx = uc + AA64_UC_MCONTEXT_OFF; // struct sigcontext
 
@@ -1813,7 +1859,7 @@ impl Kernel {
         put(uc, 0); // uc_flags
         put(uc + 8, 0); // uc_link
         put(uc + 16, alt_sp); // uc_stack.ss_sp
-        put(uc + 24, alt_flags); // ss_flags (+ pad)
+        put(uc + 24, alt_flags | u64::from(on_alt)); // ss_flags (+ pad)
         put(uc + 32, alt_size); // ss_size
         put(uc + 40, restore_mask); // uc_sigmask
         // uc_mcontext (struct sigcontext): fault_address@0, regs[0..31]@8, sp@256,

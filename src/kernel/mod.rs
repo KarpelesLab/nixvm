@@ -6702,7 +6702,7 @@ impl Kernel {
             }
             Sysno::RtSigsuspend if args[1] != 8 => err(Errno::EINVAL),
             Sysno::RtSigaction => self.sys_rt_sigaction(cx, args[0], args[1], args[2], mem),
-            Sysno::Sigaltstack => self.sys_sigaltstack(cx, args[0], args[1], mem),
+            Sysno::Sigaltstack => self.sys_sigaltstack(cx, args[0], args[1], vcpu.sp(), mem),
             Sysno::RtSigreturn => {
                 // Nothing to resume by `restart_syscall` from here on.
                 cx.cur.restart_block = None;
