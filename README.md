@@ -624,6 +624,10 @@ eprintln!("{} bytes fetched", client.fetched());
 
 ## Run Docker images
 
+To run **Docker Engine inside a guest**, see [Docker inside nixvm](docs/docker.md).
+The example starts a disposable, offline daemon and can open a guest shell
+with a local BusyBox image ready to run.
+
 Docker without dockerd: nixvm pulls an image (or reads a `docker save` /
 OCI layout archive), flattens its layers into a read-only root under a
 writable layer, and runs its entrypoint with its environment, working
@@ -961,8 +965,11 @@ error in the guest. Defaults come from `Limits::for_this_host()`, and can be set
 listed under Phase 9 in [ROADMAP.md](ROADMAP.md). CPU and run time have no default limit,
 since nothing can guess what a job needs: set them for untrusted work.
 
-Inside the VM, namespaces work as on Linux, including unprivileged user namespaces, so
-tools like bubblewrap run in a guest.
+The guest kernel implements Linux namespaces, including unprivileged user
+namespaces. Tools like bubblewrap and [Docker Engine](docs/docker.md) can run
+inside the VM. Use a separate VM for each trust domain. For an offline guest,
+use `--no-workdir --no-network` to omit the default writable host share at
+`/work` and disable network egress.
 
 On top of that, the embedder can refuse syscalls to the whole guest, whatever it does
 inside: `SandboxBuilder::syscall_policy`, or `NIXVM_DENY_SYSCALLS=@mount,ptrace:kill`
