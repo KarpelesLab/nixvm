@@ -341,7 +341,7 @@ impl Kernel {
         let mut errors = Vec::new();
         let mut wait = None;
         let mut wake = false;
-        let ports = self.darwin_knote_ports(cx, &list);
+        let ports = self.darwin_knote_watches(cx, &list);
         let now = crate::kernel::poll::now_ns();
         let chan = {
             let mut st = state.lock().unwrap();

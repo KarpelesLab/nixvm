@@ -8709,6 +8709,11 @@ impl Kernel {
             .any(|p| p.info.tgid == tgid && !matches!(p.info.run, RunState::Zombie(_)))
         {
             self.release_process_locks(sh, tgid);
+            // A Darwin process's watchers (`EVFILT_PROC`) see it end.
+            #[cfg(feature = "darwin")]
+            if let Some(d) = cx.cur.darwin.as_ref() {
+                d.process_exited(cause.wait_status());
+            }
         }
         cx.cur.run = RunState::Zombie(cause);
         // The signal a terminating child sends its parent. A plain fork uses

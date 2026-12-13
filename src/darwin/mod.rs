@@ -64,6 +64,7 @@ pub fn backend(arch: crate::abi::Arch) -> Result<Box<dyn crate::vcpu::Backend>, 
 /// shell`): `name:*:uid:gid::0:0:gecos:home:shell`, no password hashes.
 #[must_use]
 pub fn master_passwd_from(passwd: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::new();
     for line in passwd.lines() {
         let f: Vec<&str> = line.split(':').collect();
@@ -72,10 +73,11 @@ pub fn master_passwd_from(passwd: &str) -> String {
             out.push('\n');
             continue;
         }
-        out.push_str(&format!(
-            "{}:*:{}:{}::0:0:{}:{}:{}\n",
+        let _ = writeln!(
+            out,
+            "{}:*:{}:{}::0:0:{}:{}:{}",
             f[0], f[2], f[3], f[4], f[5], f[6]
-        ));
+        );
     }
     out
 }

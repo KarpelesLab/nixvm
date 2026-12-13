@@ -2,6 +2,7 @@
 // fork, posix_spawn with file actions and attributes, waitid, process
 // groups; one line per check, built with the Mac's own clang and run
 // against the host's macOS root.
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -9,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -126,6 +128,67 @@ int main(int argc, char **argv) {
     waitpid(pid, &st, 0);
     printf("pgrp_kill signaled=%d sig=%d getpgid_ok=%d\n", WIFSIGNALED(st), WTERMSIG(st),
            getpgid(0) == getpgrp());
+
+    // kqueue: a child's exit (EVFILT_PROC) and signals sent (EVFILT_SIGNAL).
+    int kq = kqueue();
+    pid = fork();
+    if (pid == 0) {
+        usleep(30000);
+        _exit(5);
+    }
+    struct kevent kev[2];
+    EV_SET(&kev[0], pid, EVFILT_PROC, EV_ADD, NOTE_EXIT | NOTE_EXITSTATUS, 0, NULL);
+    signal(SIGUSR1, SIG_IGN);
+    EV_SET(&kev[1], SIGUSR1, EVFILT_SIGNAL, EV_ADD, 0, 0, NULL);
+    kevent(kq, kev, 2, NULL, 0, NULL);
+    kill(getpid(), SIGUSR1);
+    kill(getpid(), SIGUSR1);
+    int seen_proc = 0, seen_sig = 0, status = -1;
+    long count = 0;
+    struct timespec ts = {2, 0};
+    while (!(seen_proc && seen_sig)) {
+        struct kevent out;
+        if (kevent(kq, NULL, 0, &out, 1, &ts) <= 0) break;
+        if (out.filter == EVFILT_PROC) {
+            seen_proc = (out.fflags & NOTE_EXIT) != 0;
+            status = (int)out.data;
+        } else if (out.filter == EVFILT_SIGNAL) {
+            seen_sig = 1;
+            count = out.data;
+        }
+    }
+    waitpid(pid, &st, 0);
+    printf("kq proc=%d code=%d signal=%d count=%ld\n", seen_proc, WEXITSTATUS(status), seen_sig,
+           count);
+
+    // The same through libdispatch's sources (the workqueue kqueue).
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block int dsig = 0, dproc = 0;
+    dispatch_queue_t q = dispatch_queue_create("procs", NULL);
+    dispatch_source_t ss = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR2, 0, q);
+    signal(SIGUSR2, SIG_IGN);
+    dispatch_source_set_event_handler(ss, ^{
+      dsig += (int)dispatch_source_get_data(ss);
+      dispatch_semaphore_signal(done);
+    });
+    dispatch_resume(ss);
+    pid = fork();
+    if (pid == 0) {
+        usleep(30000);
+        _exit(6);
+    }
+    dispatch_source_t ps = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, pid, DISPATCH_PROC_EXIT, q);
+    dispatch_source_set_event_handler(ps, ^{
+      dproc = 1;
+      dispatch_semaphore_signal(done);
+    });
+    dispatch_resume(ps);
+    usleep(10000);
+    kill(getpid(), SIGUSR2);
+    long t1 = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+    long t2 = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+    waitpid(pid, &st, 0);
+    printf("dispatch signal=%d proc=%d timeouts=%d\n", dsig, dproc, (t1 != 0) + (t2 != 0));
 
     printf("done\n");
     return 0;

@@ -87,6 +87,54 @@ pub(super) struct Task {
     spawn: Option<Box<process::SpawnPlan>>,
     /// A `posix_spawn` caller waiting for its child to exec.
     spawning: Option<process::Spawning>,
+    /// What other processes' `EVFILT_PROC` knotes watch of this one (the
+    /// process's, kept across exec).
+    watch: std::sync::Arc<ProcWatch>,
+    /// How many times each (Darwin) signal was sent to the process, for
+    /// `EVFILT_SIGNAL`.
+    sigs: std::sync::Arc<SigCounts>,
+}
+
+/// A process as `EVFILT_PROC` sees it: its wait status once it has ended.
+#[derive(Debug, Default)]
+pub(super) struct ProcWatch {
+    exit: std::sync::Mutex<Option<u32>>,
+}
+
+impl ProcWatch {
+    /// Its (Linux) wait status, if it has ended.
+    pub(super) fn exited(&self) -> Option<u32> {
+        *self.exit.lock().unwrap()
+    }
+}
+
+/// Signals sent to a process, counted by Darwin number (`EVFILT_SIGNAL`
+/// counts them whether caught, ignored or blocked).
+#[derive(Debug, Default)]
+pub(super) struct SigCounts([std::sync::atomic::AtomicU32; 32]);
+
+impl SigCounts {
+    /// How many times Darwin signal `sig` was sent.
+    pub(super) fn get(&self, sig: u64) -> u32 {
+        self.0
+            .get(sig as usize)
+            .map_or(0, |c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Task {
+    /// (Linux) signal `sig` was sent to this thread's process.
+    pub(in crate::kernel) fn count_signal(&self, sig: u64) {
+        let d = abi::signal_from_linux(sig) as usize;
+        if let Some(c) = self.sigs.0.get(d) {
+            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The process ended, with (Linux) wait status `status`.
+    pub(in crate::kernel) fn process_exited(&self, status: u32) {
+        *self.watch.exit.lock().unwrap() = Some(status);
+    }
 }
 
 /// A Darwin process's state its threads share.
@@ -131,6 +179,8 @@ impl Task {
             sig_token: 0,
             spawn: None,
             spawning: None,
+            watch: std::sync::Arc::default(),
+            sigs: std::sync::Arc::default(),
         }
     }
 }

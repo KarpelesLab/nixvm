@@ -534,7 +534,8 @@ fn a_macos_root_runs_the_command_line_tools() {
 /// `tests/darwin/signals.c` (handlers, `setitimer`, `SA_RESTART`,
 /// `sigaltstack`, `siglongjmp`, `sigwait`, signal-killed children) and
 /// `tests/darwin/procs.c` (`fork`, `posix_spawn` with file actions and
-/// attributes, `waitid`, process groups), built by the Mac's own clang as
+/// attributes, `waitid`, process groups, `EVFILT_PROC` and `EVFILT_SIGNAL`
+/// directly and as libdispatch sources), built by the Mac's own clang as
 /// arm64e and as arm64 and run against its own root (`NIXVM_DARWIN_ROOT=/`
 /// on a Mac; skipping elsewhere).
 #[test]
@@ -585,6 +586,8 @@ fn signals_and_processes_run_on_a_macos_root() {
                 "cloexec_default r=0",
                 "waitid r=0 pid_ok=1 code=1 status=9",
                 "pgrp_kill signaled=1 sig=15 getpgid_ok=1",
+                "kq proc=1 code=5 signal=1 count=2",
+                "dispatch signal=1 proc=1 timeouts=0",
                 "done",
             ],
         ),

@@ -86,8 +86,10 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
     ) -> bool {
         // A `posix_spawn` child got this far: its caller goes on.
+        let mut watch = None;
         if let Some(old) = cx.cur.darwin.as_mut() {
             super::process::spawn_exec_done(sh, old);
+            watch = Some(std::sync::Arc::clone(&old.watch));
         }
         match darwin {
             None => {
@@ -95,7 +97,12 @@ impl Kernel {
                 true
             }
             Some(keys) => {
-                cx.cur.darwin = Some(Box::new(Task::new(cx.cur.tgid, cx.cur.pid)));
+                let mut task = Task::new(cx.cur.tgid, cx.cur.pid);
+                // Watchers of the process go on watching it.
+                if let Some(w) = watch {
+                    task.watch = w;
+                }
+                cx.cur.darwin = Some(Box::new(task));
                 keys.is_none() || vcpu.set_pauth(keys)
             }
         }

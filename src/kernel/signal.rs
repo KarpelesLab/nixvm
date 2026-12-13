@@ -307,6 +307,11 @@ impl super::ProcInfo {
     /// Make `sig` pending unless [`Self::discards`] says it's thrown away.
     /// Returns whether it is now pending.
     pub(super) fn raise(&mut self, sig: u64) -> bool {
+        // A Darwin process's `EVFILT_SIGNAL` sees every signal sent.
+        #[cfg(feature = "darwin")]
+        if let Some(d) = self.darwin.as_ref() {
+            d.count_signal(sig);
+        }
         if !(1..=NSIG).contains(&sig) || self.discards(sig) {
             return false;
         }

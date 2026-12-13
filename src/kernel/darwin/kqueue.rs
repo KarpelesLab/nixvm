@@ -10,7 +10,11 @@
 //!   `NSECONDS`/`MACHTIME`) or absolute (`NOTE_ABSOLUTE`: `mach_absolute_time`
 //!   with `NOTE_MACHTIME`, the wall clock otherwise), periodic unless
 //!   `EV_ONESHOT`; `data` is how many times it fired;
-//! - `EVFILT_READ`/`EVFILT_WRITE` on a descriptor: what `poll` says of it.
+//! - `EVFILT_READ`/`EVFILT_WRITE` on a descriptor: what `poll` says of it;
+//! - `EVFILT_PROC`: `NOTE_EXIT` (with `NOTE_EXITSTATUS`, the wait status in
+//!   `data`) when the process ends — `EV_EOF`, and the knote goes;
+//! - `EVFILT_SIGNAL`: each signal sent to the process (caught, ignored or
+//!   blocked), `data` how many since the last event.
 //!
 //! `EV_ADD`/`EV_DELETE`/`EV_ENABLE`/`EV_DISABLE`/`EV_ONESHOT`/`EV_CLEAR`/
 //! `EV_DISPATCH`/`EV_RECEIPT` and error events behave as XNU's. A kqueue
@@ -48,12 +52,13 @@ mod filt {
     pub const TIMER: i16 = -7;
     pub const MACHPORT: i16 = -8;
     pub const USER: i16 = -10;
-    /// Filters taken but never firing yet: `EVFILT_VNODE`, `_PROC`,
-    /// `_SIGNAL`, `_MACHPORT`, `_FS`, `_VM`, `_MEMORYSTATUS` (libdispatch's
-    /// memory-pressure source), `_EXCEPT`.
-    pub const INERT: [i16; 7] = [-4, -5, -6, -9, -12, -14, -15];
+    pub const PROC: i16 = -5;
+    pub const SIGNAL: i16 = -6;
+    /// Filters taken but never firing yet: `EVFILT_VNODE`, `_FS`, `_VM`,
+    /// `_MEMORYSTATUS` (libdispatch's memory-pressure source), `_EXCEPT`.
+    pub const INERT: [i16; 5] = [-4, -9, -12, -14, -15];
     /// Of those, the ones a program may well wait on: worth reporting.
-    pub const MISSED: [i16; 3] = [-4, -5, -6];
+    pub const MISSED: [i16; 1] = [-4];
 }
 
 /// `EV_*`.
@@ -86,6 +91,9 @@ mod note {
     pub const NSECONDS: u32 = 0x4;
     pub const ABSOLUTE: u32 = 0x8;
     pub const MACHTIME: u32 = 0x100;
+    /// `EVFILT_PROC`'s.
+    pub const EXIT: u32 = 0x8000_0000;
+    pub const EXITSTATUS: u32 = 0x0400_0000;
 }
 
 /// `KEVENT_FLAG_*`.
@@ -235,9 +243,20 @@ struct Knote {
     /// its period if it repeats.
     due: Option<u128>,
     period: Option<u128>,
-    /// `EVFILT_MACHPORT`: the port whose receive right the ident names
-    /// (`None`: a name nixvm can't watch, a port set; it never fires).
-    port: Option<super::ipc::Source>,
+    /// What it watches beyond itself: `EVFILT_MACHPORT`'s port (whose
+    /// receive right the ident names; `None`: a name nixvm can't watch),
+    /// `EVFILT_PROC`'s process, `EVFILT_SIGNAL`'s counts.
+    watch: Option<Watch>,
+    /// `EVFILT_SIGNAL`: the count last reported.
+    seen: u32,
+}
+
+/// What a knote watches outside its kqueue.
+#[derive(Debug, Clone)]
+pub(super) enum Watch {
+    Port(super::ipc::Source),
+    Proc(std::sync::Arc<super::ProcWatch>),
+    Signals(std::sync::Arc<super::SigCounts>),
 }
 
 /// `MACH_RCV_MSG`, in an `EVFILT_MACHPORT` knote's flags: receive the
@@ -302,17 +321,19 @@ impl Kq {
         })
     }
 
-    /// Apply change `c` (`port`: the port an `EVFILT_MACHPORT` change's
-    /// ident names): an error (Darwin's number) if it fails.
-    pub(super) fn apply(
-        &mut self,
-        c: &Kev,
-        now: u128,
-        port: Option<super::ipc::Source>,
-    ) -> Result<(), u64> {
+    /// Apply change `c` (`watch`: what an `EVFILT_MACHPORT`, `_PROC` or
+    /// `_SIGNAL` change's ident names): an error (Darwin's number) if it
+    /// fails.
+    pub(super) fn apply(&mut self, c: &Kev, now: u128, watch: Option<Watch>) -> Result<(), u64> {
         if !matches!(
             c.filter,
-            filt::READ | filt::WRITE | filt::TIMER | filt::USER | filt::MACHPORT
+            filt::READ
+                | filt::WRITE
+                | filt::TIMER
+                | filt::USER
+                | filt::MACHPORT
+                | filt::PROC
+                | filt::SIGNAL
         ) && !filt::INERT.contains(&c.filter)
         {
             return Err(if c.filter < 0 && c.filter >= -17 {
@@ -322,6 +343,11 @@ impl Kq {
             });
         }
         let at = self.find(c);
+        // A process that isn't there (or isn't a Darwin one) can't be
+        // watched.
+        if c.filter == filt::PROC && c.flags & ev::ADD != 0 && at.is_none() && watch.is_none() {
+            return Err(derr::ESRCH);
+        }
         if c.flags & ev::DELETE != 0 {
             return match at {
                 Some(i) => {
@@ -347,7 +373,8 @@ impl Kq {
                     triggered: false,
                     due: None,
                     period: None,
-                    port: None,
+                    watch: None,
+                    seen: 0,
                 });
                 self.notes.len() - 1
             }
@@ -387,10 +414,18 @@ impl Kq {
                 k.fflags = c.fflags;
                 arm_timer(k, c.data, now);
             }
-            filt::MACHPORT if c.flags & ev::ADD != 0 => {
+            filt::MACHPORT | filt::PROC if c.flags & ev::ADD != 0 => {
                 k.fflags = c.fflags;
-                if port.is_some() {
-                    k.port = port;
+                if watch.is_some() {
+                    k.watch = watch;
+                }
+            }
+            filt::SIGNAL if c.flags & ev::ADD != 0 => {
+                if let Some(Watch::Signals(counts)) = &watch {
+                    if !matches!(k.watch, Some(Watch::Signals(_))) {
+                        k.seen = counts.get(c.ident);
+                    }
+                    k.watch = watch;
                 }
             }
             _ => {}
@@ -408,11 +443,26 @@ impl Kq {
             .filter(|k| k.enabled)
             .filter_map(|k| {
                 k.due.or_else(|| {
-                    let at = k.port.as_ref()?.next_timer()?;
+                    let Some(Watch::Port(p)) = &k.watch else {
+                        return None;
+                    };
+                    let at = p.next_timer()?;
                     Some(now + u128::from(at.saturating_sub(mono)))
                 })
             })
             .min()
+    }
+
+    /// Whether it has knotes nothing wakes a waiter for, to be looked at
+    /// again now and then: descriptors, processes, signals.
+    pub(super) fn polled(&self) -> bool {
+        self.notes.iter().any(|k| {
+            k.enabled
+                && matches!(
+                    k.filter,
+                    filt::READ | filt::WRITE | filt::PROC | filt::SIGNAL
+                )
+        })
     }
 
     /// The descriptors its knotes watch.
@@ -433,10 +483,18 @@ impl Kq {
         match k.filter {
             filt::USER => k.triggered,
             filt::TIMER => k.due.is_some_and(|d| now >= d),
-            filt::MACHPORT => k
-                .port
-                .as_ref()
-                .is_some_and(|p| p.ready(k.ident as u32).is_some()),
+            filt::MACHPORT => match &k.watch {
+                Some(Watch::Port(p)) => p.ready(k.ident as u32).is_some(),
+                _ => false,
+            },
+            filt::PROC => match &k.watch {
+                Some(Watch::Proc(w)) => k.fflags & note::EXIT != 0 && w.exited().is_some(),
+                _ => false,
+            },
+            filt::SIGNAL => match &k.watch {
+                Some(Watch::Signals(c)) => c.get(k.ident) != k.seen,
+                _ => false,
+            },
             filt::READ => {
                 ready.get(&(k.ident as i32)).copied().unwrap_or(0)
                     & (POLLIN | POLLHUP | POLLERR | POLLNVAL)
@@ -500,11 +558,13 @@ impl Kq {
                 }
                 filt::MACHPORT => {
                     // The port with the message (a set's member) names it.
-                    let (name, size) = k
-                        .port
-                        .as_ref()
-                        .and_then(|p| p.ready(k.ident as u32))
-                        .map_or((k.ident as u32, 0), |(n, p)| {
+                    let port = match &k.watch {
+                        Some(Watch::Port(p)) => Some(p),
+                        _ => None,
+                    };
+                    let (name, size) = port.and_then(|p| p.ready(k.ident as u32)).map_or(
+                        (k.ident as u32, 0),
+                        |(n, p)| {
                             let size = p
                                 .queue
                                 .lock()
@@ -512,13 +572,35 @@ impl Kq {
                                 .front()
                                 .map_or(0, super::ipc::Kmsg::size);
                             (n, size)
-                        });
+                        },
+                    );
                     e.data = i64::from(name);
                     e.ext = [0, 0, 0, 0];
                     if k.fflags & MACH_RCV_MSG != 0 {
                         e.fflags = MACH_RCV_TOO_LARGE;
                         e.ext[1] = size as u64;
                     }
+                }
+                filt::PROC => {
+                    let status = match &k.watch {
+                        Some(Watch::Proc(w)) => w.exited().unwrap_or(0),
+                        _ => 0,
+                    };
+                    e.fflags = note::EXIT | (k.fflags & note::EXITSTATUS);
+                    if k.fflags & note::EXITSTATUS != 0 {
+                        e.data = i64::from(darwin_status(status));
+                    }
+                    // The process is gone: so is the knote.
+                    e.flags |= ev::EOF | ev::ONESHOT;
+                    k.flags |= ev::ONESHOT;
+                }
+                filt::SIGNAL => {
+                    let now_count = match &k.watch {
+                        Some(Watch::Signals(c)) => c.get(k.ident),
+                        _ => k.seen,
+                    };
+                    e.data = i64::from(now_count.wrapping_sub(k.seen));
+                    k.seen = now_count;
                 }
                 filt::TIMER => {
                     let due = k.due.unwrap_or(now);
@@ -559,6 +641,16 @@ impl Kq {
 }
 
 /// Whether a knote registered at QoS `qos` is the event manager's.
+/// A (Linux) wait status with Darwin's signal numbers.
+fn darwin_status(status: u32) -> u32 {
+    let sig = status & 0x7f;
+    if sig != 0 && sig != 0x7f {
+        (status & !0x7f) | crate::darwin::abi::signal_from_linux(u64::from(sig)) as u32
+    } else {
+        status
+    }
+}
+
 fn is_manager(qos: i32) -> bool {
     qos == 0 || qos & PP_EVENT_MANAGER != 0
 }
@@ -652,7 +744,7 @@ impl Kernel {
         }
         // The changes (on a re-run after a wait, there are none: `x2` was
         // cleared when it parked).
-        let ports = self.darwin_knote_ports(cx, &list);
+        let ports = self.darwin_knote_watches(cx, &list);
         let mut out = Vec::new();
         let mut first_error = None;
         {
@@ -767,8 +859,17 @@ impl Kernel {
             (Some(u), Some(n)) => Some(u.min(n)),
             (u, n) => u.or(n),
         };
-        // A descriptor becoming ready wakes nobody here: look again soon.
-        if !fds.is_empty() {
+        // A descriptor becoming ready (a process ending, a signal) wakes
+        // nobody here: look again soon.
+        let polled = {
+            let st = state.lock().unwrap();
+            if workq {
+                st.wkq.polled()
+            } else {
+                st.kqs.get(&kqfd).is_some_and(Kq::polled)
+            }
+        };
+        if polled {
             let soon = now + 10_000_000;
             cx.cur.wake_deadline = Some(cx.cur.wake_deadline.map_or(soon, |d| d.min(soon)));
         }
@@ -778,22 +879,63 @@ impl Kernel {
         Call::done(0, Post::Bsd)
     }
 
-    /// The port each `EVFILT_MACHPORT` change's ident names (the receive
-    /// right in the caller's space), for its knote to watch.
-    pub(super) fn darwin_knote_ports(
-        &self,
-        cx: &ServiceCtx,
-        list: &[Kev],
-    ) -> Vec<Option<super::ipc::Source>> {
+    /// What each change's ident names for its knote to watch: an
+    /// `EVFILT_MACHPORT`'s port (the receive right in the caller's space),
+    /// an `EVFILT_PROC`'s process (a Darwin one), an `EVFILT_SIGNAL`'s
+    /// process (the caller's).
+    pub(super) fn darwin_knote_watches(&self, cx: &ServiceCtx, list: &[Kev]) -> Vec<Option<Watch>> {
         let space = self.darwin_space(cx);
         list.iter()
             .map(|c| {
-                if c.filter != filt::MACHPORT || c.flags & ev::ADD == 0 {
+                if c.flags & ev::ADD == 0 {
                     return None;
                 }
-                space.as_ref()?.lock().unwrap().source(c.ident as u32)
+                match c.filter {
+                    filt::MACHPORT => space
+                        .as_ref()?
+                        .lock()
+                        .unwrap()
+                        .source(c.ident as u32)
+                        .map(Watch::Port),
+                    filt::PROC => self.darwin_proc_watch(cx, c.ident).map(Watch::Proc),
+                    filt::SIGNAL => cx
+                        .cur
+                        .darwin
+                        .as_ref()
+                        .map(|d| Watch::Signals(std::sync::Arc::clone(&d.sigs))),
+                    _ => None,
+                }
             })
             .collect()
+    }
+
+    /// The watch of process `pid` (Darwin's number), if it is a live Darwin
+    /// process.
+    fn darwin_proc_watch(
+        &self,
+        cx: &ServiceCtx,
+        pid: u64,
+    ) -> Option<std::sync::Arc<super::ProcWatch>> {
+        let pid = crate::darwin::abi::pid_to_linux(pid)? as i32;
+        if pid <= 0 {
+            return None;
+        }
+        if pid == cx.cur.tgid {
+            return cx
+                .cur
+                .darwin
+                .as_ref()
+                .map(|d| std::sync::Arc::clone(&d.watch));
+        }
+        let sh = self.shared.lock().unwrap();
+        sh.procs
+            .iter()
+            .flatten()
+            .find(|p| {
+                p.info.tgid == pid && !matches!(p.info.run, crate::kernel::RunState::Zombie(_))
+            })
+            .and_then(|p| p.info.darwin.as_ref())
+            .map(|d| std::sync::Arc::clone(&d.watch))
     }
 
     /// The poll bits of `fds`, by descriptor.
@@ -915,7 +1057,7 @@ impl Kernel {
     /// When an idle workqueue thread has to look at the workqueue kqueue
     /// again: its next timer, or soon if it watches descriptors.
     pub(super) fn darwin_kevent_deadline(st: &ProcState) -> Option<u128> {
-        let soon = (!st.wkq.fds().is_empty()).then(|| poll::now_ns() + 10_000_000);
+        let soon = st.wkq.polled().then(|| poll::now_ns() + 10_000_000);
         let timers = st
             .wls
             .values()
@@ -930,7 +1072,6 @@ impl Kernel {
 
     /// The changes a kevent thread hands back (`WQOPS_THREAD_KEVENT_RETURN`:
     /// `n` `kevent_qos_s` at `list`).
-    #[allow(clippy::unused_self)]
     pub(super) fn darwin_kevent_apply_returned(
         &self,
         cx: &mut ServiceCtx,
@@ -941,11 +1082,12 @@ impl Kernel {
         let Some(changes) = read_list(mem, list, n.min(WQ_LIST as u64), Layout::Qos) else {
             return;
         };
+        let watches = self.darwin_knote_watches(cx, &changes);
         if let Some(d) = cx.cur.darwin.as_ref() {
             let now = poll::now_ns();
             let mut st = d.state.lock().unwrap();
-            for c in &changes {
-                let _ = st.wkq.apply(c, now, None);
+            for (c, w) in changes.iter().zip(watches) {
+                let _ = st.wkq.apply(c, now, w);
             }
         }
     }

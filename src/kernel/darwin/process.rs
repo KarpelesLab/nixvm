@@ -126,6 +126,8 @@ impl Task {
             sig_token: 0,
             spawn: None,
             spawning: None,
+            watch: Arc::default(),
+            sigs: Arc::default(),
         }
     }
 }
