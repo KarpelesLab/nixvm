@@ -131,6 +131,10 @@ On Unix, a guest started with `--control` or `--control-fd` can
 downloads and starts the replacement before pausing the guest. On Linux
 and macOS it can pass the guest RAM mapping and live TCP and UDP sockets
 as file descriptors. Look for `ram-transfer shared` in the update reply.
+The original PID supervises successive workers. Managed guests can also
+retain [VNC viewers](docs/graphics.md) and pass tmpfs and writable overlay
+pages by descriptor. See the [update benchmark](docs/update-benchmark.md)
+for pause measurements and the 100-update test.
 
 ```sh
 nixvm update --control "$HOME/vm.sock" --check
@@ -643,6 +647,8 @@ To run **Docker Engine inside a guest**, see [Docker inside nixvm](docs/docker.m
 The example starts a disposable, offline daemon. Use `--shell` to try a
 local BusyBox image or [`--snapshot`](docs/docker.md#save-and-resume-a-live-docker-daemon)
 to save and resume the VM with two containers, one paused.
+The daemon uses `overlay2`. Try [guest bridge networking](docs/network.md#guest-bridges-and-containers)
+or keep [named volumes on qcow2](docs/docker.md#keep-named-docker-volumes-across-boots).
 
 Docker without dockerd: nixvm pulls an image (or reads a `docker save` /
 OCI layout archive), flattens its layers into a read-only root under a

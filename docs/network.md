@@ -72,7 +72,8 @@ The addresses are nominal, as with the default host backend. Outgoing
 sockets still use the host’s actual routes. A family omitted from the
 link has no route through it. MTUs range from 68 to 65535, with a minimum
 of 1280 for IPv6. An override can be set while offline and applies when
-egress becomes active. Only the initial network namespace gets egress.
+egress becomes active. The initial network namespace owns the backend.
+Other namespaces need a route through it to use egress.
 
 ## Snapshots and custom backends
 
@@ -134,3 +135,57 @@ already handed to the transport and incomplete IP fragments are outside
 the snapshot. UDP still allows loss in transit. Native host TCP sockets
 still reset on restore. Protect snapshots as sensitive data and restore
 only trusted files.
+
+## Guest bridges and containers
+
+The guest can create bridges and veth pairs through Linux route netlink.
+A new network namespace starts with its own loopback. A process with
+`CAP_NET_ADMIN` can attach one end of a veth to a bridge and move the
+other into a namespace it administers, using a network namespace file
+descriptor. `ip addr`, `ip route`, interface ioctls and the guest's
+`/proc/net/dev` and `/proc/net/route` show the resulting configuration.
+Link indices, addresses, routes and bridge membership survive snapshots
+and in-place updates, along with queued connections and datagrams.
+
+Connected IPv4 and IPv6 prefixes and explicit routes use longest-prefix
+matching. Unicast TCP, UDP and ICMP echo reach live peers on the same
+bridge or directly connected veth. Two bridges are isolated even if both
+have gateways. A loopback bind stays inside that namespace. A wildcard
+bind accepts traffic to its local addresses. Taking down a veth or
+detaching its port disconnects the affected streams.
+
+A route via a reachable gateway in the initial namespace enables outbound
+masquerading through the VM's existing transport. A guest stream or UDP
+endpoint gets its own backend socket, which supplies the outgoing address
+and port and returns replies to the right namespace. The destination
+guard, allowlist, live policy changes and `--no-network` apply to these
+connections as well. Internal bridge traffic still works offline.
+
+### Docker
+
+Include `docker-proxy` in the guest alongside the daemon. Keep Docker's
+default bridge and start the daemon with the following network options.
+
+```sh
+dockerd --iptables=false --ip6tables=false --ip-forward=false \
+  --ip-masq=false --userland-proxy=true
+```
+
+These settings leave routing and masquerading to nixvm. Docker's guest
+proxy handles `-p`. For example, `-p 127.0.0.1:8080:80` publishes a
+container's port 80 on the **VM's** loopback port 8080. This does not
+open a host socket. An explicit wildcard bind also accepts clients on
+the VM's bridge addresses. Restrict the bind address for services that
+should only be reachable from the initial namespace.
+
+The implementation routes sockets at connection and datagram delivery
+time. It does not provide raw Ethernet frames, an ARP daemon, spanning
+tree, VLAN switching, arbitrary packet filters or guest iptables rules.
+Use container IPs for peer traffic. UDP multicast stays in each
+namespace. Run the offline integration check on a Linux x86-64 KVM host
+with the [Docker test prerequisites](docker.md), `docker-proxy`, and
+`cc` with static libc for the guest UDP echo helper.
+
+```sh
+scripts/docker-in-nixvm.sh alpine-minirootfs-3.20.10-x86_64.tar.gz --bridge
+```

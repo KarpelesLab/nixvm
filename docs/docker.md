@@ -28,8 +28,8 @@ daemon running and the image already imported, run this on the host.
 NIXVM_DOCKER_TIMEOUT=900 scripts/docker-in-nixvm.sh "$archive" --shell
 ```
 
-Run these commands **in the guest shell**. Exiting the shell discards the
-VM, including its containers and Docker data.
+Run these commands **in the guest shell**. By default, exiting the shell
+discards the VM, including its containers and Docker data.
 
 ```sh
 docker version
@@ -65,7 +65,67 @@ another nixvm binary or
 seconds (default 240, including shell time). The guest gets 3 GiB of RAM
 and two vCPUs. To exercise more CPUs, run
 `NIXVM_DOCKER_CPUS=4 scripts/docker-in-nixvm.sh "$archive"`.
+Set `NIXVM_DOCKER_MEMORY` to change the RAM size, for example `1G`.
 The guest tools use their normal Go scheduling and preemption settings.
+
+## Connect containers over a bridge
+
+Run the [bridge test](network.md#guest-bridges-and-containers) with
+`docker-proxy` on the host PATH and a C compiler with static libraries.
+The test runs the proxy inside the VM. Two containers on the default
+bridge can exchange traffic. A container on a separate bridge cannot
+reach the first bridge directly. The test also publishes TCP and UDP
+ports on guest loopback and checks that they disappear at teardown.
+
+```sh
+scripts/docker-in-nixvm.sh "$archive" --bridge
+```
+
+## Keep named Docker volumes across boots
+
+Build with `fstool` and put the disk in a private host directory. Run the
+same command on the host each time you want to start a new Docker VM with
+the saved volumes.
+
+```sh
+cargo build --locked --release --features fstool --bin nixvm
+mkdir -p -m 700 "$HOME/.local/state/nixvm"
+export NIXVM_DOCKER_VOLUMES="$HOME/.local/state/nixvm/volumes.qcow2"
+scripts/docker-in-nixvm.sh "$archive" --shell
+```
+
+In the first guest shell create and populate a volume.
+
+```sh
+docker volume create notes
+docker run --rm --network=none --pull=never --cap-drop=ALL \
+  --mount type=volume,src=notes,dst=/data local:nixvm \
+  /bin/sh -c 'echo saved > /data/note'
+exit
+```
+
+Start the shell again with the same host environment. Inside it, read the
+data with a new container.
+
+```sh
+docker run --rm --network=none --pull=never --cap-drop=ALL \
+  --mount type=volume,src=notes,dst=/data,readonly local:nixvm \
+  /bin/busybox cat /data/note
+exit
+```
+
+Only `/var/lib/docker/volumes` persists, including the volume metadata.
+Images, container filesystems and the daemon configuration start fresh.
+The script mounts [auto-growing ext4 on qcow2](qcow2.md) and makes
+`/var/lib/docker` a shared recursive bind before starting the daemon so
+Docker keeps the volume submount visible. `NIXVM_DOCKER_VOLUME_MAX` sets
+the virtual disk cap, default `8G`. Use the same cap on subsequent boots.
+Stop writers before exiting and use one VM per disk.
+
+For an automated test, run `scripts/docker-in-nixvm.sh "$archive" --volumes`.
+It uses a separate temporary disk, writes a labeled volume, then checks
+its label, contents and read-only bind in a second VM. It removes the
+temporary disk at the end.
 
 ## Save and resume a live Docker daemon
 
@@ -92,6 +152,14 @@ NIXVM_DOCKER_CPUS=4 scripts/docker-in-nixvm.sh "$archive" --restart
 This starts another copy of the current binary, transfers the VM over a
 private socket and sends the continuation message through the guest's
 original stdin. It requires no download and leaves the executable unchanged.
+Set `NIXVM_DOCKER_RESTARTS=3` to repeat the transfer three times.
+Each restart prints the controller's reply. Eligible tmpfs files and
+writable in-memory overlay layers share a sparse backing descriptor across
+processes. The update sends page locations instead of file contents for
+those files. Ordinary snapshots still include the file data.
+
+The [update benchmark](update-benchmark.md) runs the same checks with
+another container actively exchanging TCP data throughout the updates.
 
 Both tests exercise nixvm snapshots independently of Docker's checkpoint
 API. The script keeps the same temporary Alpine root for both processes
@@ -107,9 +175,10 @@ and control socket as carefully as the running daemon.
 * The daemon listens on a guest Unix socket. Treat access to it as
   administrative access to the VM. Keep the socket out of inner containers
   and keep secrets out of the guest. See [Docker Engine security](https://docs.docker.com/engine/security/).
-* The daemon uses the [VFS storage driver](https://docs.docker.com/engine/storage/drivers/vfs-driver/)
-  with the containerd image store disabled and the cgroupfs driver. Bridge
-  creation, forwarding and firewall setup are disabled. Two containers use
+* The daemon uses [overlay2](https://docs.docker.com/engine/storage/drivers/overlayfs-driver/)
+  with the containerd image store disabled and the cgroupfs driver.
+  Set `NIXVM_DOCKER_DRIVER=vfs` to select the original VFS driver.
+  The standard test disables Docker bridge and firewall setup. Two containers use
   [none networking](https://docs.docker.com/engine/network/drivers/none/)
   and listen on the same loopback port. Each receives its own response.
   The outer guest cannot connect. A third container explicitly joins the
@@ -146,10 +215,19 @@ Docker Engine 29.5.2, containerd 2.3.2 and runc 1.4.3 on x86-64 KVM
 with one, two, four and eight vCPUs and on the x86-64 interpreter with
 two and four vCPUs.
 
+Guest overlay mounts support ordered lower directories and an optional
+writable upper with a separate work directory on the same filesystem.
+Use ordinary guest tmpfs, a writable guest root with an in-memory upper,
+or a qcow2 disk for the layers. Nested guest overlay mounts, rootless
+mounts, host passthrough layers, escaped layer paths and advanced
+overlayfs options are unsupported. Whiteouts use reserved
+`.nixvm-overlay.*` markers inside the layer. Keep the layer directories
+private to this daemon and unchanged while mounted.
+
 Docker may warn that swap limits are unavailable or IPv4 forwarding is
-disabled. The test checks the memory limit independently and uses only
-guest loopback and Unix sockets. Other runtime versions, architectures,
-rootless Docker, overlay2, network bridges, published ports and builds
+disabled. The test checks the memory limit independently. The bridge
+test exercises routing and port publishing entirely within the VM.
+Other runtime versions, architectures, rootless Docker and image builds
 are outside this test.
 
 Use one disposable VM per trust domain and keep host resource limits in

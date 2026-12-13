@@ -174,6 +174,14 @@ jobs:
             exit 1
           fi
 
+      - name: Keep a busy TCP connection through 100 live updates
+        if: matrix.backend == 'kvm'
+        timeout-minutes: 10
+        run: |
+          cargo build --locked --bin nixvm
+          NIXVM=target/debug/nixvm python3 scripts/benchmark-updates.py \
+            --iterations 100 --cpus 2 --touch-mib 8
+
       # On KVM here, unlike the `test` job, whose runner has no access to /dev/kvm,
       # and on an aarch64 guest (the interpreter), built with a cross compiler.
       - name: Install an aarch64 cross compiler, a 32-bit libc (for ia32) and clang/lld (for 32-bit ARM)

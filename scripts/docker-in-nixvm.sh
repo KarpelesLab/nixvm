@@ -2,8 +2,8 @@
 # Offline Docker integration test for Linux/x86-64. Only the guest runs
 # Docker. Use the same Alpine minirootfs as the x86-64 CI job.
 set -euo pipefail
-if [[ $# -lt 1 || $# -gt 2 || ( $# == 2 && ${2-} != --shell && ${2-} != --snapshot && ${2-} != --restart ) || $(uname -sm) != 'Linux x86_64' ]]; then
-    echo "Usage on x86-64 Linux: $0 alpine-minirootfs-3.20.10-x86_64.tar.gz [--shell|--snapshot|--restart]" >&2
+if [[ $# -lt 1 || $# -gt 2 || ( $# == 2 && ${2-} != --shell && ${2-} != --snapshot && ${2-} != --restart && ${2-} != --volumes && ${2-} != --bridge ) || $(uname -sm) != 'Linux x86_64' ]]; then
+    echo "Usage on x86-64 Linux: $0 alpine-minirootfs-3.20.10-x86_64.tar.gz [--shell|--snapshot|--restart|--volumes|--bridge]" >&2
     exit 2
 fi
 nixvm=${NIXVM:-target/release/nixvm}
@@ -19,7 +19,19 @@ tar -C "$root" --no-same-owner -xzf "$work/alpine.tar.gz"
 mkdir -p "$root"/{usr/local/bin,lib64}
 # Copy only trusted installed executables and their dynamic libraries.
 # Do not share /usr, /run, a host Docker configuration or a daemon socket.
-for name in docker dockerd containerd containerd-shim-runc-v2 runc; do
+tools=(docker dockerd containerd containerd-shim-runc-v2 runc)
+image_files=(bin/busybox bin/sh lib/ld-musl-x86_64.so.1)
+if [[ ${2-} == --restart && -n ${NIXVM_DOCKER_BENCHMARK:-} ]]; then
+    cp -- "$NIXVM_DOCKER_BENCHMARK" "$root/update-load"
+    image_files+=(update-load)
+fi
+if [[ ${2-} == --bridge ]]; then
+    tools+=(docker-proxy)
+    cc -static -O2 -Wall -Wextra "$(dirname "$0")/docker-bridge-udp.c" -o "$root/udp-echo"
+    image_files+=(udp-echo)
+    cp "$(dirname "$0")/docker-bridge-test.sh" "$root/bridge-test"
+fi
+for name in "${tools[@]}"; do
     exe=$(type -P "$name") || { echo "Missing $name" >&2; exit 1; }
     cp -L "$exe" "$root/usr/local/bin/$name"
     libs=$(LC_ALL=C ldd "$exe" 2>&1 || true)
@@ -30,7 +42,7 @@ for name in docker dockerd containerd containerd-shim-runc-v2 runc; do
         cp -L "$path" "$root/lib64/"
     done < <(awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' <<<"$libs")
 done
-tar -C "$root" -cf "$root/image.tar" bin/busybox bin/sh lib/ld-musl-x86_64.so.1
+tar -C "$root" -cf "$root/image.tar" "${image_files[@]}"
 
 cat > "$root/test-docker" <<'GUEST'
 set -eu
@@ -38,9 +50,21 @@ cd /
 test ! -e /work
 test ! -e /run/docker.sock
 export DOCKER_HOST=unix:///run/docker.sock
-dockerd --host="$DOCKER_HOST" --storage-driver=vfs --feature containerd-snapshotter=false \
-    --iptables=false --ip6tables=false --bridge=none --ip-masq=false --ip-forward=false \
-    --userland-proxy=false --exec-opt native.cgroupdriver=cgroupfs >/tmp/daemon.log 2>&1 &
+if [ "${PERSIST_VOLUMES:-}" = 1 ]; then
+    # dockerd would otherwise bind only its data root over itself,
+    # hiding the volume mount underneath. Keep the whole subtree.
+    mount --rbind /var/lib/docker /var/lib/docker
+    mount --make-shared /var/lib/docker
+fi
+bridge=--bridge=none
+proxy=false
+if [ "${1:-}" = --bridge ]; then
+    bridge=
+    proxy=true
+fi
+dockerd --host="$DOCKER_HOST" --storage-driver="$STORAGE_DRIVER" --feature containerd-snapshotter=false \
+    --iptables=false --ip6tables=false $bridge --ip-masq=false --ip-forward=false \
+    --userland-proxy="$proxy" --exec-opt native.cgroupdriver=cgroupfs >/tmp/daemon.log 2>&1 &
 server=$!
 finish() {
     result=$?
@@ -49,12 +73,45 @@ finish() {
     exit "$result"
 }
 trap finish EXIT
-until grep -q 'API listen on' /tmp/daemon.log; do kill -0 "$server"; sleep 1; done
+until grep -q 'API listen on' /tmp/daemon.log 2>/dev/null; do kill -0 "$server"; sleep 1; done
 docker version --format 'Docker Engine {{.Server.Version}}'
+driver=$(docker info --format '{{.Driver}}')
+echo "Storage driver $driver"
+test "$driver" = "$STORAGE_DRIVER"
 docker import /image.tar local:nixvm
+if [ "${1:-}" = --bridge ]; then
+    . /bridge-test
+    exit
+fi
 if [ "${1:-}" = --shell ]; then
     echo 'Guest shell. Try docker run --rm --network=none --pull=never --read-only --cap-drop=ALL --security-opt no-new-privileges=true local:nixvm /bin/busybox id'
     /bin/sh
+    exit
+fi
+if [ "${1:-}" = --write-volume ]; then
+    docker volume create --label boot=first persistent
+    docker run --rm --network=none --pull=never --cap-drop=ALL \
+        --security-opt no-new-privileges=true --mount type=volume,src=persistent,dst=/data \
+        local:nixvm /bin/sh -ec '
+            echo disposable >/scratch
+            /bin/busybox rm /bin/sh
+            test ! -e /bin/sh
+            /bin/busybox dd if=/dev/zero of=/data/blob bs=64k count=48
+            echo "first boot" >>/data/blob
+        '
+    exit
+fi
+if [ "${1:-}" = --read-volume ]; then
+    test "$(docker volume inspect --format '{{.Labels.boot}}' persistent)" = first
+    docker run --rm --network=none --pull=never --cap-drop=ALL --read-only \
+        --security-opt no-new-privileges=true --mount type=volume,src=persistent,dst=/data,readonly \
+        local:nixvm /bin/sh -ec '
+            test ! -e /scratch
+            test "$(/bin/busybox wc -c </data/blob)" = 3145739
+            test "$(/bin/busybox tail -c 11 /data/blob)" = "first boot"
+            if (echo broken >>/data/blob) 2>/dev/null; then exit 20; fi
+        '
+    echo 'PASS Docker volume across two VM boots'
     exit
 fi
 echo outer >/private-marker
@@ -171,6 +228,11 @@ if [ "${1:-}" = --snapshot ]; then
     cg=/sys/fs/cgroup/docker/$(docker inspect --format '{{.Id}}' right)
     grep -qx 'frozen 1' "$cg/cgroup.events"
     pids=$(docker inspect --format '{{.State.Pid}}' left right)
+    if [ -x /update-load ]; then
+        docker run --rm -i --network=none --pull=never --read-only --tmpfs /tmp \
+            --user 65534:65534 --cap-drop=ALL --security-opt no-new-privileges=true \
+            local:nixvm /update-load "$BENCH_MIB"
+    fi
     echo 'Ready to snapshot Docker'
     read -r token
     test "$token" = restored
@@ -221,11 +283,37 @@ GUEST
 # Disable ambient GPU passthrough even if the caller uses it in other VMs.
 unset NIXVM_NVIDIA NIXVM_GPU
 cpus=${NIXVM_DOCKER_CPUS:-2}
+memory=${NIXVM_DOCKER_MEMORY:-3G}
+restarts=${NIXVM_DOCKER_RESTARTS:-1}
+driver=${NIXVM_DOCKER_DRIVER:-overlay2}
+if [[ $driver != overlay2 && $driver != vfs ]]; then
+    echo 'NIXVM_DOCKER_DRIVER must be overlay2 or vfs' >&2
+    exit 2
+fi
+if [[ ${2-} == --restart && ! $restarts =~ ^[1-9][0-9]*$ ]]; then
+    echo 'NIXVM_DOCKER_RESTARTS must be a positive integer' >&2
+    exit 2
+fi
 # A timeout during a restart must also stop the replacement process.
 timeout_opts=(--foreground)
 if [[ ${2-} == --restart ]]; then timeout_opts=(); fi
 vm=(timeout "${timeout_opts[@]}" -k 5 "${NIXVM_DOCKER_TIMEOUT:-240}" "$nixvm")
-run=(run --no-workdir --no-network --root "$root" --mem 3G --cpus "$cpus" --env LD_LIBRARY_PATH=/lib64)
+run=(run --no-workdir --no-network --root "$root" --mem "$memory" --cpus "$cpus" --env LD_LIBRARY_PATH=/lib64)
+run+=(--env "STORAGE_DRIVER=$driver")
+if [[ ${2-} == --restart && -n ${NIXVM_DOCKER_BENCHMARK:-} ]]; then
+    run+=(--env "BENCH_MIB=${NIXVM_BENCH_MIB:-64}")
+fi
+if [[ ${2-} == --volumes ]]; then
+    mkdir -p "$root/var/lib/docker/volumes"
+    run+=(--env PERSIST_VOLUMES=1 --qcow2 "$work/volumes.qcow2:/var/lib/docker/volumes:128M")
+    "${vm[@]}" "${run[@]}" -- /bin/sh /test-docker --write-volume
+    "${vm[@]}" "${run[@]}" -- /bin/sh /test-docker --read-volume
+    exit
+fi
+if [[ ${2-} == --shell && -n ${NIXVM_DOCKER_VOLUMES:-} ]]; then
+    mkdir -p "$root/var/lib/docker/volumes"
+    run+=(--env PERSIST_VOLUMES=1 --qcow2 "$NIXVM_DOCKER_VOLUMES:/var/lib/docker/volumes:${NIXVM_DOCKER_VOLUME_MAX:-8G}")
+fi
 if [[ ${2-} != --snapshot && ${2-} != --restart ]]; then
     "${vm[@]}" "${run[@]}" -- /bin/sh /test-docker "${@:2}"
     exit
@@ -236,6 +324,7 @@ fi
 sock=$work/control
 mkfifo "$work/input"
 exec 3<>"$work/input"
+: >"$work/source.log"
 "${vm[@]}" "${run[@]}" --control "$sock" -- /bin/sh /test-docker --snapshot \
     <&3 >"$work/source.log" &
 runner=$!
@@ -246,6 +335,11 @@ finish_source() {
     rm -rf -- "$work"
 }
 trap finish_source EXIT
+if [[ -x "$root/update-load" ]]; then
+    python3 "$(dirname "$0")/benchmark-updates.py" --iterations "$restarts" \
+        --attached "$sock" "$work/input" "$work/source.log"
+    restarts=0
+fi
 until grep -qx 'Ready to snapshot Docker' "$work/source.log"; do
     kill -0 "$runner" 2>/dev/null || exit 1
     sleep 0.1
@@ -253,7 +347,9 @@ done
 if [[ $2 == --restart ]]; then
     # The new process inherits the guest's stdin. The original invocation
     # stays in the foreground and reports the final guest exit status.
-    "${vm[@]}" update --control "$sock" --restart
+    for ((i=0; i<restarts; i++)); do
+        "${vm[@]}" update --control "$sock" --restart
+    done
     echo restored >&3
 else
     "${vm[@]}" snapshot take --stop --control "$sock" "$work/docker.nxs"
@@ -261,7 +357,7 @@ fi
 wait "$runner"
 trap 'rm -rf -- "$work"' EXIT
 exec 3>&-
-cat "$work/source.log"
+if [[ -x "$root/update-load" ]]; then cat "$work/source.log" >&2; else cat "$work/source.log"; fi
 if [[ $2 == --snapshot ]]; then
     "${vm[@]}" restore --no-network "$work/docker.nxs" <<<restored
 fi
