@@ -7,7 +7,12 @@
 //! offers the frontend's size as its preferred mode and the usual standard
 //! modes besides; when the frontend's viewport changes
 //! ([`Screen::request_size`]) the preferred mode follows and a hotplug
-//! event tells compositors to look again. Its EDID (the `EDID` property,
+//! event tells compositors to look again — as a monitor swap: the
+//! connector reads disconnected (no modes) until a client has looked (or a
+//! second has passed), then connected with the new modes, a second
+//! hotplug. (weston ignores a connected head's new modes; a reconnected one
+//! it enables at its preferred mode. Xorg's RandR and wlroots see either.)
+//! Its EDID (the `EDID` property,
 //! and sysfs `edid`) is a monitor "nixvm" of EDID 1.4 whose preferred
 //! timing is that mode, with the standard modes as established and
 //! standard timings; a new size makes a new one.
@@ -264,7 +269,7 @@ const EDID_STANDARD: [(u32, u32); 8] = [
 fn edid(pref: &Mode, modes: &[Mode]) -> Vec<u8> {
     let mut e = vec![0u8; 128];
     e[0..8].copy_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
-    // Manufacturer "NIX" (three 5-bit letters, big-endian), product 1,
+    // Manufacturer "NXV", an unassigned PnP id (three 5-bit letters, big-endian), product 1,
     // week 1 of 2026, EDID 1.4.
     let pnp = b"NIX"
         .iter()
@@ -506,6 +511,9 @@ struct State {
     /// The `EDID` property's blob (the kernel's own, replaced as the
     /// preferred mode changes).
     edid: u32,
+    /// The connector reads disconnected after a new size, since this
+    /// (device clock, ns), and since when a client has seen it so.
+    unplugged: Option<(u64, Option<u64>)>,
     ms: ModeState,
     fbs: HashMap<u32, Arc<Fb>>,
     blobs: HashMap<u32, Blob>,
@@ -619,6 +627,7 @@ impl Kms {
             modes,
             epoch: 0,
             edid: FIRST_ID + 2,
+            unplugged: None,
             ms: ModeState {
                 active: false,
                 mode: None,
@@ -677,7 +686,34 @@ impl Kms {
     /// The connector's modes changed this many times: the services send a
     /// hotplug event when it moves.
     pub(super) fn epoch(&self) -> u64 {
+        self.replug();
         self.0.st.lock().unwrap().epoch
+    }
+
+    /// Plug the connector back in once a client has seen it out (and had a
+    /// moment to act on it), or a second after it went: another hotplug.
+    fn replug(&self) {
+        const SETTLE_NS: u64 = 100_000_000;
+        const MAX_NS: u64 = 1_000_000_000;
+        let now = self.now_ns();
+        let mut st = self.0.st.lock().unwrap();
+        if let Some((since, seen)) = st.unplugged
+            && (seen.is_some_and(|s| now >= s + SETTLE_NS) || now >= since + MAX_NS)
+        {
+            st.unplugged = None;
+            st.epoch += 1;
+            drop(st);
+            self.wake();
+        }
+    }
+
+    /// Plug the connector back in now (tests).
+    #[cfg(test)]
+    pub(super) fn replug_now(&self) {
+        let mut st = self.0.st.lock().unwrap();
+        if st.unplugged.take().is_some() {
+            st.epoch += 1;
+        }
     }
 
     /// The connector's `status`, `modes`, `enabled` and `dpms` as sysfs
@@ -685,7 +721,14 @@ impl Kms {
     pub(super) fn sysfs_attr(&self, name: &str) -> Vec<u8> {
         let st = self.0.st.lock().unwrap();
         match name {
-            "status" => b"connected\n".to_vec(),
+            "status" => if st.unplugged.is_some() {
+                "disconnected\n"
+            } else {
+                "connected\n"
+            }
+            .as_bytes()
+            .to_vec(),
+            "modes" | "edid" if st.unplugged.is_some() => Vec::new(),
             "enabled" => if st.ms.connected {
                 "enabled\n"
             } else {
@@ -1011,6 +1054,7 @@ impl Screen for Kms {
         let data = edid(&st.modes[0], &st.modes);
         st.blobs.insert(id, Blob { data, owner: 0 });
         st.edid = id;
+        st.unplugged = Some((self.now_ns(), None));
         drop(st);
         self.wake();
     }
@@ -1301,6 +1345,7 @@ impl State {
             &ms.primary
         };
         match prop {
+            P_EDID if self.unplugged.is_some() => 0,
             P_EDID => u64::from(self.edid),
             P_DPMS => ms.dpms,
             P_CONN_CRTC_ID => {
@@ -2018,8 +2063,21 @@ impl KmsFile {
                     return Err(ENOENT);
                 }
                 let atomic = self.0.st.lock().unwrap().atomic;
-                let st = dev.0.st.lock().unwrap();
-                let modes: Vec<u8> = st.modes.iter().flat_map(|m| m.0).collect();
+                let now = dev.now_ns();
+                let mut st = dev.0.st.lock().unwrap();
+                // Unplugged: no modes, and a client has now seen it so.
+                let plugged = match &mut st.unplugged {
+                    Some((_, seen)) => {
+                        seen.get_or_insert(now);
+                        false
+                    }
+                    None => true,
+                };
+                let modes: Vec<u8> = if plugged {
+                    st.modes.iter().flat_map(|m| m.0).collect()
+                } else {
+                    Vec::new()
+                };
                 let props: Vec<u32> = props_of(CONNECTOR)
                     .unwrap()
                     .iter()
@@ -2041,8 +2099,9 @@ impl KmsFile {
                 put32(a, 44, if st.ms.connected { ENCODER } else { 0 });
                 put32(a, 52, 15); // DRM_MODE_CONNECTOR_VIRTUAL
                 put32(a, 56, 1);
-                put32(a, 60, 1); // connected
-                let (w, h) = st.pref;
+                // DRM_MODE_CONNECTED / DISCONNECTED.
+                put32(a, 60, if plugged { 1 } else { 2 });
+                let (w, h) = if plugged { st.pref } else { (0, 0) };
                 put32(a, 64, w * 254 / 960);
                 put32(a, 68, h * 254 / 960);
                 put32(a, 72, 1); // DRM_MODE_SUBPIXEL_UNKNOWN

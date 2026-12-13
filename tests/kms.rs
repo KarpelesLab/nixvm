@@ -489,3 +489,123 @@ fn weston_panel_launcher_starts_a_terminal() {
     assert!(text.contains("LAUNCHED\nTYPED"), "{text}");
     assert!(code == 0 || code == 143, "{code}: {text}");
 }
+
+/// Wait for the frame to be `w` × `h`.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn wait_for_size(
+    devs: &ConsoleDevices,
+    run: &std::thread::JoinHandle<impl Send>,
+    who: &str,
+    (w, h): (u32, u32),
+) {
+    wait_for(devs, run, &format!("{who} at {w}x{h}"), 120, |f| {
+        (f.1, f.2) == (w, h)
+    });
+}
+
+/// A new size from the frontend (`Screen::request_size`, as a VNC viewer
+/// resizing asks) reaches weston's DRM backend through the hotplug event:
+/// its output takes the new preferred mode.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn weston_follows_a_new_size() {
+    nixvm::env::Env::from_process().install();
+    let Some(image) = alpine() else { return };
+    let script = "apk add --no-progress -q weston weston-backend-drm weston-shell-desktop \
+                  font-dejavu xkeyboard-config >/tmp/apk.log 2>&1 \
+                  || { cat /tmp/apk.log; exit 1; }
+        export LIBSEAT_BACKEND=noop
+        weston --backend=drm --renderer=pixman --log=/out/weston.log >/out/weston.out 2>&1 &
+        i=0
+        while [ ! -e /out/done ]; do
+            sleep 1; i=$((i+1))
+            [ $i -lt 400 ] || { tail -40 /out/weston.log; exit 1; }
+        done
+        kill %1";
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("weston_hotplug_out");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sandbox = Sandbox::builder()
+        .image(image)
+        .bind(&dir, "/out")
+        .network(nixvm::Network::Host)
+        .kms(1024, 768)
+        .command(["/bin/sh", "-c", script])
+        .build();
+    let devs = sandbox.kms().expect("console devices");
+    let run = std::thread::spawn(move || sandbox.run());
+    wait_for(&devs, &run, "weston's desktop", 600, |f| {
+        f.1 == 1024 && dark(pixel(f, 600, 15)) && !dark(pixel(f, 600, 400))
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    for size in [(800, 600), (1280, 720)] {
+        devs.screen.request_size(size.0, size.1);
+        wait_for_size(&devs, &run, "weston", size);
+        // Its desktop, panel and all, drawn at that size.
+        wait_for(&devs, &run, "weston's desktop redrawn", 60, |f| {
+            dark(pixel(f, size.0 - 100, 15)) && !dark(pixel(f, size.0 / 2, size.1 - 100))
+        });
+    }
+    save_png(&devs, "weston_hotplug.png");
+    std::fs::write(dir.join("done"), b"").unwrap();
+    let code = run.join().expect("the VM thread").expect("the VM ran");
+    assert!(code == 0 || code == 143, "{code}");
+}
+
+/// Xorg's modesetting driver hears of a new size through the hotplug
+/// event: RandR's preferred mode is the new one, and `xrandr --auto` sets
+/// it.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn xorg_follows_a_new_size_through_xrandr() {
+    nixvm::env::Env::from_process().install();
+    let Some(image) = alpine() else { return };
+    let script = "apk add --no-progress -q xorg-server xf86-input-libinput xrandr xterm \
+                  font-misc-misc font-cursor-misc xkeyboard-config xkbcomp >/tmp/apk.log 2>&1 \
+                  || { cat /tmp/apk.log; exit 1; }
+        Xorg :0 vt1 -noreset -nolisten tcp -sharevts -novtswitch -logfile /out/Xorg.log \
+            >/out/xorg.out 2>&1 &
+        sleep 5
+        export DISPLAY=:0
+        xterm -geometry 80x24+10+10 &
+        for want in 800x600 1280x720; do
+            i=0
+            until xrandr | grep -q \"^ *$want .*+\"; do
+                sleep 1; i=$((i+1))
+                [ $i -lt 120 ] || { xrandr; tail -20 /out/Xorg.log; exit 1; }
+            done
+            xrandr --output Virtual-1 --auto
+            xrandr | grep -m1 current
+        done
+        while [ ! -e /out/done ]; do sleep 1; done
+        kill %1 %2";
+    let out = nixvm::sandbox::Capture::new();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("xorg_hotplug_out");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sandbox = Sandbox::builder()
+        .image(image)
+        .bind(&dir, "/out")
+        .network(nixvm::Network::Host)
+        .kms(1024, 768)
+        .stdout(out.writer())
+        .stderr(out.writer())
+        .command(["/bin/sh", "-c", script])
+        .build();
+    let devs = sandbox.kms().expect("console devices");
+    let run = std::thread::spawn(move || sandbox.run());
+    wait_for(&devs, &run, "the xterm", 600, |f| {
+        f.1 == 1024 && pixel(f, 100, 100) == [0xff; 3]
+    });
+    for size in [(800, 600), (1280, 720)] {
+        devs.screen.request_size(size.0, size.1);
+        wait_for_size(&devs, &run, "Xorg", size);
+    }
+    save_png(&devs, "xorg_hotplug.png");
+    std::fs::write(dir.join("done"), b"").unwrap();
+    let code = run.join().expect("the VM thread").expect("the VM ran");
+    let text = String::from_utf8_lossy(&out.contents()).into_owned();
+    assert!(code == 0 || code == 143, "{code}: {text}");
+    assert!(
+        text.contains("current 800 x 600") && text.contains("current 1280 x 720"),
+        "{text}"
+    );
+}

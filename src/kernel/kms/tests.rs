@@ -579,8 +579,14 @@ fn nodes_and_udev_data_are_where_libudev_looks() {
         g.read_file("/run/udev/data/c226:0")
             .contains("E:ID_SEAT=seat0\n")
     );
-    // The connector follows the frontend's size.
+    // The connector follows the frontend's size: unplugged, then back.
     g.devs.screen.request_size(800, 600);
+    assert_eq!(
+        g.read_file("/sys/class/drm/card0-Virtual-1/status"),
+        "disconnected\n"
+    );
+    assert_eq!(g.read_file("/sys/class/drm/card0-Virtual-1/modes"), "");
+    g.devs.screen.replug_now();
     assert!(
         g.read_file("/sys/class/drm/card0-Virtual-1/modes")
             .starts_with("800x600\n3840x2160\n")
@@ -725,6 +731,7 @@ fn the_connector_has_an_edid_that_follows_its_size() {
     check_edid(&e, 64, 48);
     assert_eq!(g.read_bytes("/sys/class/drm/card0-Virtual-1/edid"), e);
     g.devs.screen.request_size(1280, 1024);
+    g.devs.screen.replug_now();
     let (id2, e2) = g.edid_blob(fd);
     assert_ne!(id, id2, "a new blob");
     check_edid(&e2, 1280, 1024);

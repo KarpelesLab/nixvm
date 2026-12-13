@@ -778,8 +778,10 @@ events at a virtual 60 Hz), a keyboard `/dev/input/event0` (with autorepeat:
 database libudev looks for, and `/dev/tty0`..`tty7` for an X server to take
 a VT. Its frames go to the same frontends as the built-in display's
 (`--vnc`, `Sandbox::console()`; `--kms-png PATH` saves them), and a viewer
-that resizes changes the connector's preferred mode with a hotplug event,
-so compositors that follow hotplug pick the new size.
+that resizes changes the connector's preferred mode, as a monitor swap
+(disconnected, then connected with the new modes, each a hotplug event):
+weston and wlroots compositors take the new size, and Xorg's RandR offers
+it as the preferred mode (`xrandr --auto`).
 
 There is no logind or seatd in the guest, so tell the compositor to open
 the devices itself: `LIBSEAT_BACKEND=noop` for weston and wlroots (sway,
