@@ -157,7 +157,7 @@ fn a_link_change_discards_stale_udp_peers() {
     assert_eq!(t.lease(), Some(lease));
     assert_eq!(t.take_outbound().len(), 1);
     t.down();
-    assert!(sock.snapshot_udp().unwrap().peers.is_empty());
+    assert_eq!(sock.snapshot_udp().unwrap().peers, []);
     t.up(lease);
     sock.send_to(b"again", ip, false, 1200).unwrap();
     assert_eq!(t.take_outbound().len(), 1);

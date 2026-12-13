@@ -271,13 +271,17 @@ jobs:
 
       # AzusaOS: /pkg/main from the signed package database, the root made by
       # makeroot.sh in the guest, then bash, coreutils and python from it.
-      # Its packages are x86-64 builds. Then the one-shot convert/ffprobe runs
-      # (tests/oneshot.rs), a hostile command among them.
+      # The ARM apkg-ctl test needs rsemu. The host integration test needs
+      # a running apkg daemon with /pkg/main mounted on the runner.
       - name: Run the AzusaOS tests
         if: matrix.backend == 'kvm'
         run: |
           set -o pipefail
-          cargo test --features apkg --test azusa --test oneshot -- --nocapture 2>&1 | tee azusa.log
+          args=()
+          if ! mountpoint -q /pkg/main; then
+            args+=(--skip apkg_queries_answer_through_the_hosts_pkg_main)
+          fi
+          cargo test --features apkg,rsemu --test azusa --test oneshot -- --nocapture "${args[@]}" 2>&1 | tee azusa.log
           if grep -q 'skipping' azusa.log; then
             echo '::error::an AzusaOS test skipped itself'
             exit 1
