@@ -194,6 +194,12 @@ impl Kernel {
         }
         let mut sp = space.lock().unwrap();
         // The destination first: a bad one sends nothing.
+        if !send_disposition(bits & 0x1f) {
+            return mr::SEND_INVALID_DEST;
+        }
+        if local != 0 && !send_disposition((bits >> 8) & 0x1f) {
+            return mr::SEND_INVALID_REPLY;
+        }
         let Ok(Some(dest)) = sp.take(remote, bits & 0x1f) else {
             return mr::SEND_INVALID_DEST;
         };
@@ -331,7 +337,14 @@ impl Kernel {
                                 .map_err(|_| mr::SEND_INVALID_RIGHT)?,
                         );
                     }
-                    descs.push(Desc::OolPorts(rights, disposition));
+                    // The receiver sees the kind of right, never the
+                    // sender's COPY or MAKE operation.
+                    let kind = match disposition {
+                        disp::COPY_SEND | disp::MAKE_SEND => disp::PORT_SEND,
+                        disp::MAKE_SEND_ONCE => disp::PORT_SEND_ONCE,
+                        kind => kind,
+                    };
+                    descs.push(Desc::OolPorts(rights, kind));
                     at += 16;
                 }
                 _ => return Err(mr::SEND_INVALID_TYPE),
@@ -412,12 +425,7 @@ impl Kernel {
         let mut kmsg = kmsg;
         // The right it came through is used (a send-once right) or released
         // (a send right) now that it's received.
-        if let Some(d) = kmsg.dest.take()
-            && d.kind == disp::PORT_SEND_ONCE
-        {
-            d.port.used_send_once();
-            d.settle();
-        }
+        drop(kmsg.dest.take());
         let reply_bits = kmsg.reply.as_ref().map_or(0, |r| r.kind);
         let reply_name = kmsg.reply.take().map_or(0, |r| sp.insert(r));
         let mut fault = false;
@@ -522,6 +530,19 @@ impl Kernel {
         notify::wake_port(port);
         self.darwin_flush_wakes();
     }
+}
+
+/// Header ports must convey send or send-once rights. A receive right
+/// can only travel in the body.
+fn send_disposition(d: u32) -> bool {
+    matches!(
+        d,
+        disp::MOVE_SEND
+            | disp::COPY_SEND
+            | disp::MAKE_SEND
+            | disp::MAKE_SEND_ONCE
+            | disp::MOVE_SEND_ONCE
+    )
 }
 
 /// The trailer a receive asks for (`MACH_RCV_TRAILER_ELEMENTS` in its

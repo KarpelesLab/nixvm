@@ -122,6 +122,28 @@ int main(int argc, char **argv) {
         return child(ports[0]);
     }
 
+    // The VM's bootstrap server. The child looks up a service by name
+    // without a registered port or a custom bootstrap port.
+    name_t service = "local.nixvm.test";
+    mach_port_t server = new_port(), found = MACH_PORT_NULL;
+    mach_port_insert_right(task, server, server, MACH_MSG_TYPE_MAKE_SEND);
+    int missing = bootstrap_look_up(bootstrap_port, service, &found) == BOOTSTRAP_UNKNOWN_SERVICE;
+    kern_return_t registered = bootstrap_register(bootstrap_port, service, server);
+    pid_t client = fork();
+    if (client == 0) {
+        if (bootstrap_look_up(bootstrap_port, service, &found)) _exit(30);
+        _exit(send_text(found, MACH_MSG_TYPE_COPY_SEND, MACH_PORT_NULL, "service") != KERN_SUCCESS);
+    }
+    if (client < 0) return 31;
+    rcv_t in;
+    int reached = recv(server, &in, 2000) == KERN_SUCCESS && !strcmp(in.t.text, "service");
+    int status_client = -1;
+    waitpid(client, &status_client, 0);
+    mach_port_destroy(task, server);
+    int gone = bootstrap_look_up(bootstrap_port, service, &found) == BOOTSTRAP_UNKNOWN_SERVICE;
+    printf("service missing=%d register=%d reached=%d code=%d gone=%d\n", missing, registered,
+           reached, WIFEXITED(status_client) ? WEXITSTATUS(status_client) : -1, gone);
+
     // task_for_pid: the caller's own task, nobody else's.
     mach_port_t t = MACH_PORT_NULL;
     kern_return_t kr = task_for_pid(task, getpid(), &t);

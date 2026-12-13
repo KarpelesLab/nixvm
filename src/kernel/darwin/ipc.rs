@@ -29,7 +29,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use super::notify;
 use crate::kernel::futex::FutexKey;
@@ -137,9 +137,6 @@ pub(super) struct Rights {
 pub(super) struct DnRequest {
     pub(super) name: u32,
     pub(super) notify: Mutex<Option<Right>>,
-    /// The port died and the notification went: the name holds one more
-    /// dead-name reference for it, as XNU's does.
-    pub(super) fired: AtomicBool,
 }
 
 /// A port: a queue, or a kernel object.
@@ -352,12 +349,11 @@ impl Port {
     /// A send-once right to it dropped unused: a send-once notification
     /// goes to it (through that right), as XNU's `ipc_notify_send_once`.
     fn release_send_once(self: &Arc<Self>) {
-        {
-            let mut r = self.rights.lock().unwrap();
-            r.sorights = r.sorights.saturating_sub(1);
-        }
         if !self.is_dead() && self.kobj.is_none() {
+            // The notification itself takes over the outstanding right.
             notify::send_once(Right::new(Arc::clone(self), disp::PORT_SEND_ONCE));
+        } else {
+            self.used_send_once();
         }
     }
 
@@ -372,22 +368,21 @@ impl Port {
     /// messages are destroyed, the dead-name requests on it fire, and the
     /// rights to it become dead names.
     pub(super) fn destroy_receive(self: &Arc<Self>) {
-        if self.is_dead() || self.kobj.is_some() {
+        let mut r = self.rights.lock().unwrap();
+        if self.is_dead() {
             return;
         }
-        let pd = self.rights.lock().unwrap().pdrequest.take();
-        if let Some(to) = pd {
+        if let Some(to) = r.pdrequest.take() {
+            drop(r);
             notify::port_destroyed(to, Right::new(Arc::clone(self), disp::PORT_RECEIVE));
             return;
         }
-        let (dns, ns) = {
-            let mut r = self.rights.lock().unwrap();
-            (std::mem::take(&mut r.dnrequests), r.nsrequest.take())
-        };
-        for d in &dns {
-            d.fired.store(true, Ordering::Release);
-        }
+        // Serialize death with registering or cancelling a request. Each
+        // name with a request at this instant gets one extra dead uref.
         self.dead.store(true, Ordering::Release);
+        let dns = std::mem::take(&mut r.dnrequests);
+        let ns = r.nsrequest.take();
+        drop(r);
         // Outside the locks: dropping them releases the rights they carry.
         let queued = std::mem::take(&mut *self.queue.lock().unwrap());
         drop(queued);
@@ -458,6 +453,37 @@ impl Drop for Right {
     }
 }
 
+/// The destination right stays counted while a message is queued. A
+/// send-once right has already been used, even if the message is discarded.
+/// The queue belongs to the port, so keep only a weak reference back to it.
+#[derive(Debug)]
+pub(super) struct Destination {
+    port: Weak<Port>,
+    once: bool,
+}
+
+impl Destination {
+    pub(super) fn new(to: Right) -> Self {
+        let once = to.kind == disp::PORT_SEND_ONCE;
+        Self {
+            port: Arc::downgrade(&to.settle()),
+            once,
+        }
+    }
+}
+
+impl Drop for Destination {
+    fn drop(&mut self) {
+        if let Some(p) = self.port.upgrade() {
+            if self.once {
+                p.used_send_once();
+            } else {
+                p.release_send();
+            }
+        }
+    }
+}
+
 impl Kmsg {
     /// A simple message with id `id` and inline `data`, received as sent
     /// through a right of kind `dest_kind`.
@@ -497,7 +523,7 @@ pub(super) struct Kmsg {
     pub(super) dest_kind: u32,
     /// That right, held until the message is received (a send right then
     /// released, a send-once right used), or destroyed with it.
-    pub(super) dest: Option<Right>,
+    pub(super) dest: Option<Destination>,
     pub(super) id: i32,
     /// The reply right (the sender's `msgh_local_port`).
     pub(super) reply: Option<Right>,
@@ -667,7 +693,7 @@ impl Space {
             return;
         }
         let port = e.port.take().expect("checked");
-        let fired = e.dn.take().is_some_and(|d| d.fired.load(Ordering::Acquire));
+        let fired = e.dn.take().is_some();
         e.dead += e.send + e.send_once + u32::from(fired);
         e.send = 0;
         e.send_once = 0;
@@ -920,7 +946,7 @@ impl Space {
     pub(super) fn send_port(&self, name: u32) -> Option<Arc<Port>> {
         let e = self.names.get(&name)?;
         if e.send > 0 || e.send_once > 0 {
-            e.port.clone()
+            e.port.clone().filter(|p| !p.is_dead())
         } else {
             None
         }
@@ -1027,6 +1053,9 @@ impl Space {
                 if !e.receive {
                     return kr::INVALID_RIGHT;
                 }
+                if !(-1..=0).contains(&delta) {
+                    return kr::INVALID_VALUE;
+                }
                 if delta < 0 {
                     self.drop_receive(name);
                 }
@@ -1081,7 +1110,10 @@ impl Space {
         if !e.receive {
             return kr::INVALID_RIGHT;
         }
-        let send = (i64::from(e.send) + i64::from(srdelta)).max(0) as u32;
+        if srdelta > 0 || srdelta.unsigned_abs() > e.send {
+            return kr::INVALID_VALUE;
+        }
+        let send = e.send - srdelta.unsigned_abs();
         self.set_send(name, send);
         self.drop_receive(name);
         self.forget_if_unused(name);
@@ -1112,7 +1144,11 @@ impl Space {
         let here = self.by_port.get(&key(&right.port)).copied();
         match self.names.get(&name) {
             // The name is another port's.
-            Some(e) if !e.port.as_ref().is_some_and(|p| Arc::ptr_eq(p, &right.port)) => {
+            Some(e)
+                if e.send_once != 0
+                    || right.kind == disp::PORT_SEND_ONCE
+                    || !e.port.as_ref().is_some_and(|p| Arc::ptr_eq(p, &right.port)) =>
+            {
                 return kr::NAME_EXISTS;
             }
             // The port has another name here (only a send-once right gets
@@ -1168,31 +1204,24 @@ impl Space {
                 if e.send == 0 && e.send_once == 0 && !e.receive {
                     return Err(kr::INVALID_RIGHT);
                 }
+                let mut rights = port.rights.lock().unwrap();
+                if port.is_dead() {
+                    // It died between check() and taking the lock. Retry
+                    // as a dead name, including the old request's uref.
+                    drop(rights);
+                    return self.request_notification(name, msgid, sync, notify);
+                }
                 let previous = e.dn.take().and_then(|d| {
-                    port.rights
-                        .lock()
-                        .unwrap()
-                        .dnrequests
-                        .retain(|r| !Arc::ptr_eq(r, &d));
+                    rights.dnrequests.retain(|r| !Arc::ptr_eq(r, &d));
                     d.notify.lock().unwrap().take()
                 });
                 if let Some(to) = notify {
                     let d = Arc::new(DnRequest {
                         name,
                         notify: Mutex::new(Some(to)),
-                        fired: AtomicBool::new(false),
                     });
                     e.dn = Some(Arc::clone(&d));
-                    port.rights.lock().unwrap().dnrequests.push(d);
-                    // It may have died just now.
-                    if port.is_dead() {
-                        let late = e.dn.take();
-                        if let Some(to) = late.and_then(|d| d.notify.lock().unwrap().take()) {
-                            e.dead += 1;
-                            notify::dead_name(to, name);
-                        }
-                        self.check(name);
-                    }
+                    rights.dnrequests.push(d);
                 }
                 Ok(previous)
             }
@@ -1278,6 +1307,26 @@ impl Space {
         cancel_dn(e);
     }
 
+    /// `mach_port_destroy` removes all rights under one name.
+    pub(super) fn destroy_name(&mut self, name: u32) -> u64 {
+        let Some(e) = self.names.remove(&name) else {
+            return kr::INVALID_NAME;
+        };
+        if e.set {
+            self.sets.remove(&name);
+        }
+        if let Some(port) = &e.port {
+            if e.receive {
+                self.leave_sets(name, port);
+            }
+            if self.by_port.get(&key(port)) == Some(&name) {
+                self.by_port.remove(&key(port));
+            }
+        }
+        e.release();
+        kr::SUCCESS
+    }
+
     /// The task is gone (or exec'd a new image): every right it holds is
     /// released — receive rights destroyed (their ports die), send rights
     /// one fewer, send-once rights dropped (their notifications), dead-name
@@ -1285,21 +1334,26 @@ impl Space {
     pub(super) fn destroy(&mut self) {
         self.by_port.clear();
         self.sets.clear();
-        let names = std::mem::take(&mut self.names);
-        for (_, e) in names {
-            if let Some(p) = &e.port {
-                if e.receive {
-                    p.destroy_receive();
-                }
-                if e.send > 0 && !p.is_dead() {
-                    p.release_send();
-                }
-                for _ in 0..e.send_once {
-                    p.release_send_once();
-                }
-            }
-            cancel_dn(e);
+        for (_, e) in self.names.drain() {
+            e.release();
         }
+    }
+}
+
+impl Entry {
+    fn release(self) {
+        if let Some(p) = &self.port {
+            if self.receive {
+                p.destroy_receive();
+            }
+            if self.send > 0 {
+                p.release_send();
+            }
+            for _ in 0..self.send_once {
+                p.release_send_once();
+            }
+        }
+        cancel_dn(self);
     }
 }
 
@@ -1316,11 +1370,11 @@ fn cancel_dn(e: Entry) {
         return;
     };
     if let Some(p) = &e.port {
-        p.rights
-            .lock()
-            .unwrap()
-            .dnrequests
-            .retain(|r| !Arc::ptr_eq(r, &d));
+        let mut rights = p.rights.lock().unwrap();
+        if p.is_dead() {
+            return; // Death took the request and will deliver DEAD_NAME.
+        }
+        rights.dnrequests.retain(|r| !Arc::ptr_eq(r, &d));
     }
     let to = d.notify.lock().unwrap().take();
     if let Some(to) = to {
@@ -1433,7 +1487,9 @@ mod tests {
         // b goes: no senders left of a's port, b's port dead.
         b.destroy();
         let q = a.receive_port(notify).unwrap();
-        let ids: Vec<i32> = q.queue.lock().unwrap().iter().map(|m| m.id).collect();
+        let mut ids: Vec<i32> = q.queue.lock().unwrap().iter().map(|m| m.id).collect();
+        // Unrelated names are released in arbitrary order.
+        ids.sort_unstable();
         assert_eq!(ids, [notify::id::NO_SENDERS, notify::id::DEAD_NAME]);
         let e = a.get(in_a).unwrap();
         assert_eq!(e.type_bits(), ptype::DEAD_NAME);
@@ -1482,5 +1538,52 @@ mod tests {
             p.queue.lock().unwrap().pop_front().unwrap().id,
             notify::id::SEND_ONCE
         );
+    }
+
+    #[test]
+    fn a_discarded_notification_cannot_notify_again() {
+        let p = Port::new(None);
+        let held = p.make_send_once();
+        drop(p.make_send_once());
+        assert_eq!(p.rights.lock().unwrap().sorights, 2);
+        let msg = p.queue.lock().unwrap().pop_front().unwrap();
+        assert_eq!(msg.id, notify::id::SEND_ONCE);
+        drop(msg);
+        assert_eq!(p.queue.lock().unwrap().len(), 0);
+        assert_eq!(p.rights.lock().unwrap().sorights, 1);
+        p.destroy_receive();
+        drop(held);
+        assert_eq!(p.rights.lock().unwrap().sorights, 0);
+    }
+
+    #[test]
+    fn queued_sends_count_until_delivery_and_cancellation_returns_the_right() {
+        let mut s = space(1);
+        let name = s.allocate(None, 0, None).unwrap();
+        let p = s.receive_port(name).unwrap();
+        let listener = Port::new(None);
+        notify::enqueue(p.make_send(), Kmsg::new(100, vec![], 0));
+        s.request_notification(
+            name,
+            notify::id::NO_SENDERS,
+            1,
+            Some(listener.make_send_once()),
+        )
+        .unwrap();
+        assert_eq!(listener.queue.lock().unwrap().len(), 0);
+        let right = s
+            .request_notification(name, notify::id::NO_SENDERS, 0, None)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&listener, &right.port));
+        let msg = p.queue.lock().unwrap().pop_front().unwrap();
+        drop(msg);
+        assert_eq!(listener.queue.lock().unwrap().len(), 0);
+        // No sender remains. Re-registering now must fire immediately.
+        s.request_notification(name, notify::id::NO_SENDERS, 1, Some(right))
+            .unwrap();
+        let m = listener.queue.lock().unwrap().pop_front().unwrap();
+        assert_eq!(m.id, notify::id::NO_SENDERS);
+        assert_eq!(&m.data[8..], &1u32.to_le_bytes());
     }
 }

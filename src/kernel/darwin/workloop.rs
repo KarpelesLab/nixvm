@@ -80,7 +80,7 @@ pub(super) struct Workloop {
     chan: Option<FutexKey>,
     /// Its other knotes (`EVFILT_MACHPORT`, timers…): their events go to its
     /// servicer, with the thread request.
-    kq: super::kqueue::Kq,
+    pub(super) kq: super::kqueue::Kq,
 }
 
 /// What applying one change did.

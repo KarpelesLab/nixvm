@@ -7,7 +7,7 @@
 //! space holding its own task and thread ports (under the names the parent
 //! knew them by, so libSystem's cached `mach_task_self_` and the thread's
 //! TSD slot stay right until its `atfork` handlers look again), the
-//! bootstrap port (the VM's one), libpthread's registration (the same
+//! parent's special and registered ports, libpthread's registration (the same
 //! image), and nothing of the parent's workqueue, kqueues or workloops
 //! (XNU's child has none: kqueues aren't inherited). libSystem's `fork`
 //! wrapper tells the child by `x1` = 1 (the parent gets 0 there and the

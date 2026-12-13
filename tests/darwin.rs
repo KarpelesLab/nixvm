@@ -330,7 +330,9 @@ fn darwin_programs_run_on_rsemu() {
         "stat_size=11",
         "enoent=2",
         "dirents=7",
+        "vnode=6",
         "task_self=259", // 0x103
+        "task_for_pid=1",
         "reply_port_ok=1",
         "abstime_monotonic=1",
         "timebase_kr=0",
@@ -536,10 +538,11 @@ fn a_macos_root_runs_the_command_line_tools() {
 /// children),
 /// `tests/darwin/procs.c` (`fork`, `posix_spawn` with file actions and
 /// attributes, `waitid`, process groups, `EVFILT_PROC` and `EVFILT_SIGNAL`
-/// directly and as libdispatch sources) and `tests/darwin/ports.c` (port
+/// directly and as libdispatch sources), `tests/darwin/ports.c` (port
 /// rights handed to children through registered and bootstrap ports,
 /// messages both ways, the port notifications, libdispatch's Mach sources),
-/// built by the Mac's own clang as
+/// and `tests/darwin/events.c` (file and directory changes, fork, exec
+/// and exit), built by the Mac's own clang as
 /// arm64e and as arm64 and run against its own root (`NIXVM_DARWIN_ROOT=/`
 /// on a Mac; skipping elsewhere).
 #[test]
@@ -556,7 +559,7 @@ fn signals_and_processes_run_on_a_macos_root() {
     }
     let _one = one_at_a_time();
     let dir = TempDir::new("signals");
-    let cases: [(&str, &[&str]); 3] = [
+    let cases: [(&str, &[&str]); 4] = [
         (
             "signals",
             &[
@@ -599,6 +602,7 @@ fn signals_and_processes_run_on_a_macos_root() {
         (
             "ports",
             &[
+                "service missing=1 register=0 reached=1 code=0 gone=1",
                 "task_for_pid self=1 other_fails=1",
                 "spawn_registered r=0 hello=1 req=0 pong=1 refs=1 code=0",
                 "dead_name got=1 name_ok=1 type_dead=1 refs=2",
@@ -607,6 +611,15 @@ fn signals_and_processes_run_on_a_macos_root() {
                 "send_once req=0 got=1 deleted=1",
                 "dispatch recv=1 dead=1 timeout=0 code=0",
                 "done",
+            ],
+        ),
+        (
+            "events",
+            &[
+                "vnode create=1 quiet=1 combined=1 clear=1 overwrite=1 link=1 rename=1",
+                "proc fork=1 exec=1 exit=1 code=7 child_write=1",
+                "vnode deleted=1 directory=1 closed=1",
+                "dispatch vnode=1",
             ],
         ),
     ];

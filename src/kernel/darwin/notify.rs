@@ -2,8 +2,8 @@
 //! kernel makes.
 //!
 //! A notification is a message the kernel sends through a send-once right
-//! a task gave it (`mach_port_request_notification`, [`super::ipc::Space::
-//! request_notification`]): a port's last send right gone (`NO_SENDERS`,
+//! a task gave it through [`super::ipc::Space::request_notification`]:
+//! a port's last send right gone (`NO_SENDERS`,
 //! with the make-send count), a port dead (`DEAD_NAME`, with the
 //! requester's name for it), a receive right destroyed with a request on
 //! it (`PORT_DESTROYED`, carrying the receive right), a send-once right
@@ -21,8 +21,8 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use super::ipc::{Desc, Kmsg, Port, Right};
 use super::Kernel;
+use super::ipc::{Desc, Destination, Kmsg, Port, Right};
 use crate::kernel::futex::FutexKey;
 
 /// `MACH_NOTIFY_*` message IDs.
@@ -95,7 +95,7 @@ impl Watchers {
 pub(super) fn enqueue(to: Right, mut kmsg: Kmsg) -> bool {
     let port = Arc::clone(&to.port);
     kmsg.dest_kind = to.kind;
-    kmsg.dest = Some(to);
+    kmsg.dest = Some(Destination::new(to));
     let mut q = port.queue.lock().unwrap();
     // Checked under the queue's lock: a port dying takes its queue after it
     // is marked dead, so nothing is queued on it after that.

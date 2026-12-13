@@ -15,11 +15,11 @@
 //! as they are.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::fd::Fd;
-use super::{Kernel, ServiceCtx};
+use super::{Kernel, ServiceCtx, parent_of};
 use crate::abi::arch::Sysno;
 use crate::fs::{MountTable, NodeKind};
 use crate::kernel::futex::FutexKey;
@@ -48,8 +48,10 @@ pub(crate) type NodeKey = (u64, u64);
 
 /// One watch on a node: what happened since it was last looked at, and who
 /// to wake.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct NodeWatch {
+    /// Each live watch holds one reference, including after a rename.
+    _live: Arc<()>,
     events: AtomicU32,
     wake: Mutex<Vec<FutexKey>>,
 }
@@ -77,30 +79,33 @@ impl NodeWatch {
 /// The VM's watches, by node.
 #[derive(Debug, Default)]
 pub(crate) struct FsNotify {
-    /// Whether any watch may be alive (cleared once the table is found
-    /// empty).
-    any: AtomicBool,
+    /// Shared only with live watches. Dropping the last watch switches off
+    /// change tracking without waiting for another write to that inode.
+    live: Arc<()>,
     watches: Mutex<HashMap<NodeKey, Vec<Weak<NodeWatch>>>>,
 }
 
 impl FsNotify {
     /// A new watch on `node` (it lasts as long as the `Arc` does).
     pub(crate) fn watch(&self, node: NodeKey) -> Arc<NodeWatch> {
-        let w = Arc::new(NodeWatch::default());
+        let w = Arc::new(NodeWatch {
+            _live: Arc::clone(&self.live),
+            events: AtomicU32::new(0),
+            wake: Mutex::default(),
+        });
         let mut t = self.watches.lock().unwrap();
         t.retain(|_, l| {
             l.retain(|w| w.strong_count() > 0);
             !l.is_empty()
         });
         t.entry(node).or_default().push(Arc::downgrade(&w));
-        self.any.store(true, Ordering::Release);
         w
     }
 
     /// Whether anything watches (so calls that change files are worth
     /// looking at).
     pub(crate) fn active(&self) -> bool {
-        self.any.load(Ordering::Acquire)
+        Arc::strong_count(&self.live) > 1
     }
 
     /// `events` happened to `node`: the channels to wake.
@@ -119,9 +124,6 @@ impl FsNotify {
             if l.is_empty() {
                 t.remove(&node);
             }
-        }
-        if t.is_empty() {
-            self.any.store(false, Ordering::Release);
         }
         wake
     }
@@ -146,14 +148,6 @@ const AT_SYMLINK_FOLLOW: u64 = 0x400;
 const O_CREAT: u64 = 0x40;
 const O_TRUNC: u64 = 0x200;
 
-/// The directory `abs` (an absolute path) is in.
-fn parent(abs: &str) -> &str {
-    match abs.rfind('/') {
-        Some(0) | None => "/",
-        Some(i) => &abs[..i],
-    }
-}
-
 impl Kernel {
     /// What call `sys` will change if it succeeds, while anything watches.
     pub(super) fn fsnotify_before(
@@ -166,14 +160,12 @@ impl Kernel {
         if !self.fsnotify.active() {
             return Vec::new();
         }
-        let mut vfs = self.vfs_for(cx);
-        let mut out = Vec::new();
         let mut c = Changes {
             k: self,
-            vfs: &mut vfs,
+            vfs: None,
             cx,
             mem,
-            out: &mut out,
+            out: Vec::new(),
         };
         let dirfd = |v: u64| v as i64;
         match sys {
@@ -182,16 +174,17 @@ impl Kernel {
             | Sysno::Writev
             | Sysno::Pwritev
             | Sysno::Pwritev2
-            | Sysno::Ftruncate
             | Sysno::Fallocate
             | Sysno::Sendfile => c.fd(a[0], ev::WRITE, true),
+            Sysno::Ftruncate => c.fd(a[0], ev::WRITE | ev::ATTRIB, true),
             Sysno::CopyFileRange => c.fd(a[2], ev::WRITE, true),
             Sysno::Fchmod | Sysno::Fchown | Sysno::Fsetxattr | Sysno::Fremovexattr => {
                 c.fd(a[0], ev::ATTRIB, false);
             }
             Sysno::Utimensat if a[1] == 0 => c.fd(a[0], ev::ATTRIB, false),
             Sysno::Utimensat | Sysno::Fchownat => {
-                let follow = a[if sys == Sysno::Utimensat { 3 } else { 4 }] & AT_SYMLINK_NOFOLLOW == 0;
+                let follow =
+                    a[if sys == Sysno::Utimensat { 3 } else { 4 }] & AT_SYMLINK_NOFOLLOW == 0;
                 c.path(dirfd(a[0]), a[1], follow, ev::ATTRIB);
             }
             Sysno::Fchmodat | Sysno::Fchmodat2 => {
@@ -211,7 +204,12 @@ impl Kernel {
             Sysno::Renameat | Sysno::Renameat2 => c.rename(dirfd(a[0]), a[1], dirfd(a[2]), a[3]),
             Sysno::Rename => c.rename(AT_FDCWD, a[0], AT_FDCWD, a[1]),
             Sysno::Linkat => {
-                c.path(dirfd(a[0]), a[1], a[4] & AT_SYMLINK_FOLLOW != 0, ev::LINK | ev::ATTRIB);
+                c.path(
+                    dirfd(a[0]),
+                    a[1],
+                    a[4] & AT_SYMLINK_FOLLOW != 0,
+                    ev::LINK | ev::ATTRIB,
+                );
                 c.entry_in(dirfd(a[2]), a[3], ev::WRITE);
             }
             Sysno::Link => {
@@ -229,20 +227,43 @@ impl Kernel {
             Sysno::Creat => c.open(AT_FDCWD, a[0], O_CREAT | O_TRUNC),
             _ => {}
         }
-        out
+        c.out
     }
 
     /// The call is done (`ret`, `block`: whether it waits to run again):
     /// if it succeeded, what it changed is posted, and its watchers woken.
-    pub(super) fn fsnotify_after(&self, cx: &ServiceCtx, pending: Vec<Pending>, ret: i64, block: bool) {
-        if pending.is_empty() || block || (-4095..0).contains(&ret) {
+    pub(super) fn fsnotify_after(
+        &self,
+        cx: &ServiceCtx,
+        sys: Sysno,
+        pending: Vec<Pending>,
+        ret: i64,
+    ) {
+        if pending.is_empty() || cx.block || (-4095..0).contains(&ret) {
+            return;
+        }
+        if ret == 0
+            && matches!(
+                sys,
+                Sysno::Write
+                    | Sysno::Pwrite64
+                    | Sysno::Writev
+                    | Sysno::Pwritev
+                    | Sysno::Pwritev2
+                    | Sysno::Sendfile
+                    | Sysno::CopyFileRange
+            )
+        {
             return;
         }
         let mut wake = Vec::new();
         for p in pending {
             let mut events = p.events;
             if let Some((path, before)) = &p.grows
-                && self.vfs_for(cx).stat(path).is_some_and(|a| a.size > *before)
+                && self
+                    .vfs_for(cx)
+                    .stat(path)
+                    .is_some_and(|a| a.size > *before)
             {
                 events |= ev::EXTEND;
             }
@@ -258,11 +279,10 @@ impl Kernel {
 
     /// The node descriptor `fd` is open on.
     pub(super) fn fsnotify_fd_node(&self, cx: &ServiceCtx, fd: i32) -> Option<NodeKey> {
-        let path = match cx.cur.fds.get(fd)? {
-            Fd::File { path, .. } | Fd::Dir { path, .. } => path.clone(),
-            _ => return None,
+        let (Fd::File { path, .. } | Fd::Dir { path, .. }) = cx.cur.fds.get(fd)? else {
+            return None;
         };
-        let a = self.vfs_for(cx).stat(&path)?;
+        let a = self.vfs_for(cx).stat(path)?;
         Some((a.dev, a.inode))
     }
 }
@@ -270,15 +290,20 @@ impl Kernel {
 /// Working out a call's changes.
 struct Changes<'a> {
     k: &'a Kernel,
-    vfs: &'a mut MountTable,
+    vfs: Option<std::sync::MutexGuard<'a, MountTable>>,
     cx: &'a ServiceCtx,
     mem: &'a GuestMemory,
-    out: &'a mut Vec<Pending>,
+    out: Vec<Pending>,
 }
 
 impl Changes<'_> {
+    // While a watch exists, unrelated syscalls still take no VFS lock.
+    fn vfs(&mut self) -> &mut MountTable {
+        self.vfs.get_or_insert_with(|| self.k.vfs_for(self.cx))
+    }
+
     fn push(&mut self, abs: &str, events: u32, grows: bool) {
-        if let Some(a) = self.vfs.stat(abs) {
+        if let Some(a) = self.vfs().stat(abs) {
             self.out.push(Pending {
                 node: (a.dev, a.inode),
                 events,
@@ -294,14 +319,14 @@ impl Changes<'_> {
         if rel.is_empty() {
             return None;
         }
-        self.k.lookup_at(self.vfs, self.cx, dirfd, &rel, follow).ok()
+        let (k, cx) = (self.k, self.cx);
+        k.lookup_at(self.vfs(), cx, dirfd, &rel, follow).ok()
     }
 
     /// The file descriptor `fd` is open on.
     fn fd(&mut self, fd: u64, events: u32, grows: bool) {
         if let Some(Fd::File { path, .. } | Fd::Dir { path, .. }) = self.cx.cur.fds.get(fd as i32) {
-            let path = path.clone();
-            self.push(&path, events, grows);
+            self.push(path, events, grows);
         }
     }
 
@@ -322,8 +347,7 @@ impl Changes<'_> {
     /// The directory a new (or removed) entry's name is in.
     fn entry_in(&mut self, dirfd: i64, ptr: u64, events: u32) {
         if let Some(abs) = self.resolve(dirfd, ptr, false) {
-            let dir = parent(&abs).to_owned();
-            self.push(&dir, events, false);
+            self.push(parent_of(&abs), events, false);
         }
     }
 
@@ -331,8 +355,11 @@ impl Changes<'_> {
     fn remove(&mut self, dirfd: i64, ptr: u64, dir: bool) {
         if let Some(abs) = self.resolve(dirfd, ptr, false) {
             self.push(&abs, ev::DELETE, false);
-            let p = parent(&abs).to_owned();
-            self.push(&p, ev::WRITE | if dir { ev::LINK } else { 0 }, false);
+            self.push(
+                parent_of(&abs),
+                ev::WRITE | if dir { ev::LINK } else { 0 },
+                false,
+            );
         }
     }
 
@@ -345,14 +372,24 @@ impl Changes<'_> {
         ) else {
             return;
         };
-        let is_dir = self.vfs.stat(&from).is_some_and(|a| a.kind == NodeKind::Dir);
+        let Some(a) = self.vfs().stat(&from) else {
+            return;
+        };
+        if self
+            .vfs()
+            .stat(&to)
+            .is_some_and(|b| (a.dev, a.inode) == (b.dev, b.inode))
+        {
+            return;
+        }
+        let is_dir = a.kind == NodeKind::Dir;
         self.push(&from, ev::RENAME, false);
         self.push(&to, ev::DELETE, false);
-        let link = if is_dir { ev::LINK } else { 0 };
-        let (pf, pt) = (parent(&from).to_owned(), parent(&to).to_owned());
-        self.push(&pf, ev::WRITE | link, false);
+        let (pf, pt) = (parent_of(&from), parent_of(&to));
+        let link = if is_dir && pf != pt { ev::LINK } else { 0 };
+        self.push(pf, ev::WRITE | link, false);
         if pt != pf {
-            self.push(&pt, ev::WRITE | link, false);
+            self.push(pt, ev::WRITE | link, false);
         }
     }
 
@@ -365,13 +402,12 @@ impl Changes<'_> {
         let Some(abs) = self.resolve(dirfd, ptr, true) else {
             return;
         };
-        if self.vfs.stat(&abs).is_some() {
+        if self.vfs().stat(&abs).is_some() {
             if flags & O_TRUNC != 0 {
                 self.push(&abs, ev::WRITE | ev::ATTRIB, false);
             }
         } else if flags & O_CREAT != 0 {
-            let p = parent(&abs).to_owned();
-            self.push(&p, ev::WRITE, false);
+            self.push(parent_of(&abs), ev::WRITE, false);
         }
     }
 }
@@ -388,22 +424,19 @@ mod tests {
         let other = n.watch((1, 3));
         w.wake_too(FutexKey::Shared(7));
         assert!(n.active());
-        assert_eq!(n.post((1, 2), ev::WRITE | ev::EXTEND), [FutexKey::Shared(7)]);
+        assert_eq!(
+            n.post((1, 2), ev::WRITE | ev::EXTEND),
+            [FutexKey::Shared(7)]
+        );
         assert_eq!(w.pending(ev::WRITE), ev::WRITE);
         assert_eq!(w.take(ev::WRITE | ev::DELETE), ev::WRITE);
         assert_eq!(w.take(ev::WRITE), 0);
         assert_eq!(w.pending(!0), ev::EXTEND, "events not asked for stay");
         assert_eq!(other.pending(!0), 0);
         drop((w, other));
-        assert!(n.post((1, 2), ev::DELETE).is_empty());
-        assert!(n.post((1, 3), ev::DELETE).is_empty());
+        assert!(!n.active(), "dropping the watches switches off tracking");
+        assert_eq!(n.post((1, 2), ev::DELETE), []);
+        assert_eq!(n.post((1, 3), ev::DELETE), []);
         assert!(!n.active(), "nothing watches any more");
-    }
-
-    #[test]
-    fn parents_are_lexical() {
-        assert_eq!(parent("/a/b/c"), "/a/b");
-        assert_eq!(parent("/a"), "/");
-        assert_eq!(parent("/"), "/");
     }
 }

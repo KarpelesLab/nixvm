@@ -95,6 +95,8 @@ impl Kernel {
             ));
             // The old image's port names go (XNU's exec makes a new task):
             // its rights are released now.
+            old.thread_exited();
+            old.kport.destroy_receive();
             old.space.lock().unwrap().destroy();
             // EVFILT_PROC's NOTE_EXEC.
             old.watch.note(true);

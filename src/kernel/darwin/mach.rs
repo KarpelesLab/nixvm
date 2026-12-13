@@ -50,11 +50,7 @@ impl Kernel {
                     trap::THREAD_SELF => std::sync::Arc::clone(&d.thread_kport),
                     _ => ipc::host_port(),
                 };
-                let name = d
-                    .space
-                    .lock()
-                    .unwrap()
-                    .insert(port.send_right());
+                let name = d.space.lock().unwrap().insert(port.send_right());
                 kr(u64::from(name))
             }
             trap::MACH_REPLY_PORT => kr(self
@@ -153,6 +149,14 @@ impl Kernel {
             }
             trap::MACH_PORT_REQUEST_NOTIFICATION => {
                 // (task, name, msgid, sync, notify, notify_poly, previous *)
+                if a[4] as u32 != 0
+                    && !matches!(
+                        a[5] as u32,
+                        ipc::disp::MAKE_SEND_ONCE | ipc::disp::MOVE_SEND_ONCE
+                    )
+                {
+                    return kr(ipc::kr::INVALID_CAPABILITY);
+                }
                 let Some(space) = self.darwin_space(cx) else {
                     return kr(kern::FAILURE);
                 };
@@ -187,7 +191,9 @@ impl Kernel {
                 };
                 let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                 if mem.write(a[3], &raw).is_err()
-                    || mem.write(a[4], &(words.len() as u32).to_le_bytes()).is_err()
+                    || mem
+                        .write(a[4], &(words.len() as u32).to_le_bytes())
+                        .is_err()
                 {
                     return kr(kern::INVALID_ADDRESS);
                 }
@@ -209,8 +215,8 @@ impl Kernel {
             trap::TASK_FOR_PID | trap::TASK_NAME_FOR_PID => {
                 // (target, pid, task *): the caller's own task only (no
                 // process may reach into another here).
-                let own = abi::pid_to_linux(a[1] & 0xffff_ffff)
-                    .is_some_and(|p| p as i32 == cx.cur.tgid);
+                let own =
+                    abi::pid_to_linux(a[1] & 0xffff_ffff).is_some_and(|p| p as i32 == cx.cur.tgid);
                 let Some(d) = cx.cur.darwin.as_ref().filter(|_| own) else {
                     return kr(kern::FAILURE);
                 };

@@ -36,7 +36,7 @@ const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 const CPU_SUBTYPE_ARM64E: u32 = 2;
 
 /// A reply under construction.
-pub(super) struct Reply {
+struct Reply {
     id: i32,
     ret: i32,
     out: Vec<u8>,
@@ -45,7 +45,7 @@ pub(super) struct Reply {
 }
 
 impl Reply {
-    pub(super) fn ok(id: i32) -> Self {
+    fn ok(id: i32) -> Self {
         Self {
             id,
             ret: 0,
@@ -53,13 +53,13 @@ impl Reply {
             ports: None,
         }
     }
-    pub(super) fn err(id: i32, ret: i32) -> Self {
+    fn err(id: i32, ret: i32) -> Self {
         Self {
             ret,
             ..Self::ok(id)
         }
     }
-    pub(super) fn u32(mut self, v: u32) -> Self {
+    fn u32(mut self, v: u32) -> Self {
         self.out.extend_from_slice(&v.to_le_bytes());
         self
     }
@@ -77,7 +77,7 @@ impl Reply {
         r
     }
     /// A complex reply returning `rights` (a send right each, or null).
-    pub(super) fn ports(id: i32, rights: Vec<Option<Right>>) -> Self {
+    fn ports(id: i32, rights: Vec<Option<Right>>) -> Self {
         Self {
             ports: Some(rights.into_iter().map(Desc::Port).collect()),
             ..Self::ok(id)
@@ -107,7 +107,7 @@ impl Reply {
             complex,
             dest_kind: disp::PORT_SEND_ONCE,
             dest: None,
-            id: self.id + 100,
+            id: self.id.wrapping_add(100),
             reply: None,
             descs,
             data,
@@ -159,7 +159,16 @@ impl Kernel {
                 }
                 _ => Reply::err(req.id, MIG_BAD_ID),
             },
-            Kobj::Bootstrap => self.darwin_mig_bootstrap(cx, &mut req),
+            Kobj::Bootstrap => {
+                if let Some(answer) = self
+                    .darwin_bootstrap
+                    .get_or_init(Default::default)
+                    .serve(&req)
+                {
+                    return Some((req.reply.take()?, answer));
+                }
+                Reply::err(req.id, 1102) // BOOTSTRAP_UNKNOWN_SERVICE
+            }
             Kobj::Semaphore(_) | Kobj::Inert => Reply::err(req.id, MIG_BAD_ID),
         };
         if reply.ret == MIG_BAD_ID {
@@ -245,9 +254,12 @@ impl Kernel {
                         let ports = d.ports.lock().unwrap();
                         match ports.special.get(&which) {
                             Some(r) => Some(r.copy_send()),
-                            None if which == TASK_BOOTSTRAP_PORT => {
-                                Some(self.darwin_bootstrap().send_right())
-                            }
+                            None if which == TASK_BOOTSTRAP_PORT => Some(
+                                self.darwin_bootstrap
+                                    .get_or_init(Default::default)
+                                    .port
+                                    .send_right(),
+                            ),
                             None => None,
                         }
                     }
@@ -263,7 +275,9 @@ impl Kernel {
                     return Reply::err(id, KERN_INVALID_ARGUMENT);
                 }
                 let right = match req.descs.first_mut() {
-                    Some(Desc::Port(r)) => r.take(),
+                    Some(Desc::Port(r)) if r.as_ref().is_none_or(|r| r.kind == disp::PORT_SEND) => {
+                        r.take()
+                    }
                     _ => return Reply::err(id, KERN_INVALID_ARGUMENT),
                 };
                 if crate::darwin::trace_enabled() {
@@ -299,7 +313,7 @@ impl Kernel {
                         Desc::Ool(_) => {}
                     }
                 }
-                if rights.len() > 3 {
+                if rights.len() > 3 || rights.iter().flatten().any(|r| r.kind != disp::PORT_SEND) {
                     return Reply::err(id, KERN_INVALID_ARGUMENT);
                 }
                 let Some(d) = cx.cur.darwin.as_ref() else {
@@ -509,6 +523,7 @@ impl Kernel {
                 }
                 Reply::ok(id)
             }
+            3205 => Reply::err(id, sp.destroy_name(name) as i32),
             3206 => {
                 let k = sp.deallocate(name);
                 Reply::err(id, k as i32)
@@ -606,12 +621,6 @@ impl Kernel {
             }
             _ => return None,
         })
-    }
-
-    /// The bootstrap port: one for the whole VM ([`super::bootstrap`]).
-    pub(super) fn darwin_bootstrap(&self) -> Arc<Port> {
-        static BOOTSTRAP: std::sync::OnceLock<Arc<Port>> = std::sync::OnceLock::new();
-        Arc::clone(BOOTSTRAP.get_or_init(|| Port::new(Some(Kobj::Bootstrap))))
     }
 }
 

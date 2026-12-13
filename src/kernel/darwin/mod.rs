@@ -22,7 +22,7 @@
 //! converted on the way.
 
 mod attrlist;
-mod bootstrap;
+pub(super) mod bootstrap;
 mod bsd;
 mod exec;
 mod ipc;
@@ -187,6 +187,11 @@ impl Task {
         }
     }
 
+    /// A thread port may have been sent to another task.
+    pub(in crate::kernel) fn thread_exited(&self) {
+        self.thread_kport.destroy_receive();
+    }
+
     /// The process ended, with (Linux) wait status `status`: its watchers
     /// see it, and every right it held goes (its ports die, its send rights
     /// are released, the notifications asked for go). `sh` is held.
@@ -202,6 +207,7 @@ impl Task {
     fn release_rights(&self) {
         let ports = std::mem::take(&mut *self.ports.lock().unwrap());
         drop(ports);
+        self.kport.destroy_receive();
         self.space.lock().unwrap().destroy();
     }
 }
@@ -992,5 +998,20 @@ mod tests {
         let mut sp = t.space.lock().unwrap();
         assert!(sp.get(crate::darwin::load::TASK_SELF_NAME).is_some());
         assert!(sp.get(t.thread_port).is_some());
+    }
+
+    #[test]
+    fn exported_thread_and_task_ports_die_with_their_owners() {
+        let owner = Task::new(1, 1);
+        let client = Task::new(2, 2);
+        let mut sp = client.space.lock().unwrap();
+        let task = sp.insert(owner.kport.send_right());
+        let thread = sp.insert(owner.thread_kport.send_right());
+        owner.thread_exited();
+        assert_eq!(sp.get(thread).unwrap().type_bits(), ipc::ptype::DEAD_NAME);
+        assert_eq!(sp.get(task).unwrap().type_bits(), ipc::ptype::SEND);
+        owner.release_rights();
+        assert_eq!(sp.get(task).unwrap().type_bits(), ipc::ptype::DEAD_NAME);
+        assert!(sp.send_port(task).is_none());
     }
 }
