@@ -113,10 +113,15 @@ HandoffImage 2 cpu_ns
 HandoffImage 3 elapsed_ns
 HandoffImage 4 disk_bytes
 HandoffImage 5 ram_id
+HandoffImage 6 tmpfs_id
 FrameRun 1 kind
 FrameRun 2 target
 FrameRun 3 addr
 FrameRun 4 frames
+FileSlots 1 fs
+FileSlots 2 ino
+FileSlots 3 offset
+FileSlots 4 slots
 GraphicsImage 0 compat
 GraphicsImage 1 kms
 GraphicsImage 2 input
@@ -137,6 +142,7 @@ chunk 36 SYSV_SHM_PAGES
 chunk 40 NAMESPACES
 chunk 41 HANDOFF
 chunk 42 FRAME_RUN
+chunk 43 FILE_SLOTS
 chunk 50 GRAPHICS
 chunk 7 DIGEST
 chunk 2147483647 END

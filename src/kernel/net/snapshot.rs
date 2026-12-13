@@ -242,6 +242,26 @@ fn is_gone(s: &Sock) -> bool {
 }
 
 impl Net {
+    /// Descriptors in transit pin their namespaces until the receiving
+    /// process gets the message, even if the sender has already exited.
+    pub(crate) fn visit_queued_fds(&self, mut visit: impl FnMut(&Fd)) {
+        for socket in &self.socks {
+            match &socket.kind {
+                Kind::Pair(pair) => {
+                    for (_, fds) in pair.scm.iter().flatten() {
+                        fds.iter().for_each(&mut visit);
+                    }
+                }
+                Kind::Dgram(dgram) => {
+                    for message in &dgram.queue {
+                        message.fds.iter().for_each(&mut visit);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     #[cfg(feature = "tunnel")]
     fn tunnel(&self) -> Option<crate::tunnel::Tunnel> {
         self.egress.as_ref()?.tunnel()

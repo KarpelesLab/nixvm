@@ -1290,11 +1290,19 @@ impl Kernel {
         if let Err(e) = self.check_snapshot() {
             return Some(e.to_string());
         }
+        let live = fs::live_mounts(self);
         let vfs = self.vfs.lock().unwrap();
-        for (point, fs) in &vfs.snapshot_tables().filesystems {
+        let tables = vfs.live_tables(live);
+        for (point, fs) in &tables.filesystems {
             let g = fs.lock().unwrap();
-            if g.snapshot_ref().is_none() {
-                return Some(format!("a {} filesystem (at {point})", g.fs_type()));
+            match g.snapshot_ref() {
+                None => return Some(format!("a {} filesystem (at {point})", g.fs_type())),
+                Some(SnapRef::GuestOverlay { layers, .. })
+                    if tables.overlay_layers(layers).is_none() =>
+                {
+                    return Some(format!("a detached overlay layer (at {point})"));
+                }
+                _ => {}
             }
         }
         None
@@ -1317,8 +1325,9 @@ impl Kernel {
         self.check_snapshot()?;
         // Drop the mount table lock before taking the shared lock again.
         let (tables, fs_list, shm_fs, names, needs) = {
+            let live = fs::live_mounts(self);
             let mut vfs = self.vfs.lock().unwrap();
-            let tables = vfs.snapshot_tables();
+            let tables = vfs.live_tables(live);
             let names = ipc::NodeNames::new(&mut vfs, &tables.filesystems);
             let mut fs_list = Vec::new();
             let mut needs = Vec::new();
@@ -1330,6 +1339,13 @@ impl Kernel {
                         g.fs_type()
                     )));
                 };
+                if let SnapRef::GuestOverlay { layers, .. } = &r
+                    && tables.overlay_layers(layers).is_none()
+                {
+                    return Err(unsupported(format!(
+                        "a detached overlay layer (at {point})"
+                    )));
+                }
                 needs.extend(fs::need(point, &r));
                 fs_list.push((point.clone(), fs::kind_name(&r), Arc::clone(fs)));
             }
@@ -1387,7 +1403,7 @@ impl Kernel {
         #[cfg(not(any(unix, nixvm_linux)))]
         let handoff = false;
         #[cfg(any(unix, nixvm_linux))]
-        let sockets = if handoff {
+        let mut sockets = if handoff {
             // No old helper may consume stdin or duplicate output after
             // the new process starts using the same stdio descriptions.
             if self.host_out.busy() {
@@ -1754,6 +1770,18 @@ impl Kernel {
         #[cfg(not(any(unix, nixvm_linux)))]
         let ram_id = None;
         let shared = ram_id.is_some();
+        #[cfg(any(unix, nixvm_linux))]
+        let tmpfs_id = if handoff {
+            let vfs = self.vfs.lock().unwrap();
+            if let Some(fd) = vfs.tmpfs_fd() {
+                sockets.push(fd.try_clone_to_owned().map_err(SnapshotError::Io)?);
+            }
+            vfs.tmpfs_id()
+        } else {
+            None
+        };
+        #[cfg(not(any(unix, nixvm_linux)))]
+        let tmpfs_id: Option<u128> = None;
 
         // Which pages to write, each once.
         let plan = {
@@ -1859,7 +1887,14 @@ impl Kernel {
         // snapshot whose sockets travel outside the byte stream.
         if handoff {
             let state = img::HandoffImage {
-                compat: if shared { 2 } else { 1 },
+                compat: if tmpfs_id.is_some() {
+                    3
+                } else if shared {
+                    2
+                } else {
+                    1
+                },
+                tmpfs_id,
                 ram_id,
                 paused: self.snap.state.lock().unwrap().paused,
                 cpu_ns: self.total_cpu_ns.load(std::sync::atomic::Ordering::Relaxed),
@@ -1894,12 +1929,14 @@ impl Kernel {
                 ..img::FsTree::default()
             };
             match g.snapshot_ref() {
-                Some(SnapRef::Tmpfs(t)) => write_tmpfs(&mut out, tree, t, point)?,
+                Some(SnapRef::Tmpfs(t)) => {
+                    write_tmpfs(&mut out, tree, t, point, tmpfs_id.is_some())?;
+                }
                 Some(SnapRef::Overlay { lower, upper }) => {
                     tree.host_id = host_id(&lower);
                     tree.host_path = lower.to_string_lossy().into_owned();
                     tree.read_only = true;
-                    write_tmpfs(&mut out, tree, upper, point)?;
+                    write_tmpfs(&mut out, tree, upper, point, tmpfs_id.is_some())?;
                 }
                 Some(SnapRef::Host { root, read_only }) => {
                     tree.host_id = host_id(&root);
@@ -1928,7 +1965,14 @@ impl Kernel {
                 Some(SnapRef::OverlayOf { lower, upper }) => {
                     tree.source = Some(fs::source_image_digested(&lower, opts.image_digests));
                     tree.read_only = true;
-                    write_tmpfs(&mut out, tree, upper, point)?;
+                    write_tmpfs(&mut out, tree, upper, point, tmpfs_id.is_some())?;
+                }
+                Some(SnapRef::GuestOverlay { layers, read_only }) => {
+                    tree.guest_layers = tables
+                        .overlay_layers(layers)
+                        .ok_or_else(|| unsupported("a detached overlay layer"))?;
+                    tree.read_only = read_only;
+                    out.record(kind::FS_TREE, true, &tree)?;
                 }
                 Some(SnapRef::Persistent { lower, upper }) => {
                     tree.host_id = host_id(&upper);
@@ -1977,6 +2021,8 @@ impl Kernel {
     /// Run a restored machine: the scheduler drives its tasks until PID 1
     /// exits, as [`Kernel::run`] does a new one's. Returns PID 1's exit code.
     pub fn resume(&mut self) -> Result<i32, VcpuError> {
+        #[cfg(any(unix, nixvm_linux))]
+        self.vfs.lock().unwrap().publish_tmpfs();
         if let Some(devs) = self.console_devices() {
             devs.input.resume_input();
         }
@@ -2024,7 +2070,7 @@ impl Kernel {
                 let c = reader
                     .next_chunk()?
                     .ok_or_else(|| corrupt("it ends early"))?;
-                if (local && matches!(c.kind, kind::HANDOFF | kind::FRAME_RUN))
+                if (local && matches!(c.kind, kind::HANDOFF | kind::FRAME_RUN | kind::FILE_SLOTS))
                     || matches!(
                         c.kind,
                         kind::MANIFEST
@@ -2081,7 +2127,7 @@ impl Kernel {
             Some(decode_compat(
                 &c.data,
                 "handoff",
-                2,
+                3,
                 |h: &img::HandoffImage| h.compat,
             )?)
         } else {
@@ -2095,10 +2141,29 @@ impl Kernel {
                 .as_mut()
                 .and_then(Vec::pop)
                 .ok_or_else(|| corrupt("missing shared RAM descriptor"))?;
-            if state.compat != 2 {
+            if state.compat < 2 {
                 return Err(corrupt("invalid shared RAM handoff version"));
             }
             Some(fd)
+        } else {
+            None
+        };
+        #[cfg(any(unix, nixvm_linux))]
+        let tmp_pool = if let Some(state) = &handoff
+            && let Some(id) = state.tmpfs_id
+        {
+            if state.compat != 3 {
+                return Err(corrupt("invalid shared tmpfs handoff version"));
+            }
+            let fd = endpoints
+                .as_mut()
+                .and_then(Vec::pop)
+                .ok_or_else(|| corrupt("missing shared tmpfs descriptor"))?;
+            let pool = crate::fs::TmpPool::stage(fd).map_err(SnapshotError::Io)?;
+            if pool.id() != id {
+                return Err(corrupt("wrong shared tmpfs descriptor"));
+            }
+            Some(pool)
         } else {
             None
         };
@@ -2242,7 +2307,7 @@ impl Kernel {
         } else {
             None
         };
-        while c.kind == kind::FS_TREE || c.kind == kind::FILE_DATA {
+        while matches!(c.kind, kind::FS_TREE | kind::FILE_DATA | kind::FILE_SLOTS) {
             if c.kind == kind::FS_TREE {
                 let t: img::FsTree =
                     decode_compat(&c.data, "filesystem", img::FS_COMPAT, |t: &img::FsTree| {
@@ -2256,12 +2321,21 @@ impl Kernel {
                     None => *slot = Some(t),
                 }
             } else {
-                let d: img::FileData = rec::from_slice(&c.data)?;
-                let fs = match tmpfs.entry(d.fs) {
+                let (index, data, slots) = if c.kind == kind::FILE_SLOTS {
+                    if !c.critical {
+                        return Err(corrupt("non-critical file slots"));
+                    }
+                    let d: img::FileSlots = rec::from_slice(&c.data)?;
+                    (d.fs, None, Some(d))
+                } else {
+                    let d: img::FileData = rec::from_slice(&c.data)?;
+                    (d.fs, Some(d), None)
+                };
+                let fs = match tmpfs.entry(index) {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(v) => {
                         let t = trees
-                            .get(d.fs as usize)
+                            .get(index as usize)
                             .and_then(Option::as_ref)
                             .filter(|t| in_memory(t))
                             .ok_or_else(|| corrupt("file data for no tmpfs"))?;
@@ -2271,8 +2345,22 @@ impl Kernel {
                         )
                     }
                 };
-                fs.restore_file_data(d.ino, d.offset, &d.data.0)
-                    .map_err(corrupt)?;
+                if let Some(d) = data {
+                    fs.restore_file_data(d.ino, d.offset, &d.data.0)
+                        .map_err(corrupt)?;
+                }
+                #[cfg(any(unix, nixvm_linux))]
+                if let Some(d) = slots {
+                    tmp_pool
+                        .as_ref()
+                        .ok_or_else(|| corrupt("file slots without a shared pool"))?
+                        .import(fs, d.ino, d.offset, &d.slots)
+                        .map_err(corrupt)?;
+                }
+                #[cfg(not(any(unix, nixvm_linux)))]
+                if slots.is_some() {
+                    return Err(corrupt("unexpected file slots"));
+                }
             }
             c = next()?;
         }
@@ -2333,6 +2421,7 @@ impl Kernel {
         };
         // Each filesystem once, made where it's first mounted.
         let mut made: Vec<Option<Box<dyn crate::fs::MountFs>>> = (0..nfs).map(|_| None).collect();
+        let mut overlays = Vec::new();
         let mut seen = vec![false; nfs];
         for &(index, point) in &ns_mounts {
             let slot = seen
@@ -2350,6 +2439,14 @@ impl Kernel {
                 .and_then(Option::as_ref)
                 .ok_or_else(|| corrupt("a mount of no filesystem"))?;
             let fs: Box<dyn crate::fs::MountFs> = match t.kind.as_str() {
+                "guest-overlay" => {
+                    overlays.push(crate::fs::mount::GuestOverlayMount {
+                        index: index as usize,
+                        layers: t.guest_layers.clone(),
+                        read_only: t.read_only,
+                    });
+                    continue;
+                }
                 "tmpfs" => Box::new(
                     tmpfs
                         .remove(&m.fs)
@@ -2442,6 +2539,7 @@ impl Kernel {
                         made,
                         &ns::mount_records(&n.mounts),
                         [counters(0), counters(1), counters(2)],
+                        overlays,
                     )
                     .map_err(corrupt)?;
             }
@@ -2454,6 +2552,13 @@ impl Kernel {
                     mounts.mount(m.point.clone(), fs);
                 }
             }
+        }
+
+        #[cfg(any(unix, nixvm_linux))]
+        if let Some(pool) = tmp_pool {
+            mounts.attach_tmp_pool(pool);
+        } else if matches!(opts.ram_backing, ram::Backing::Shareable) {
+            mounts.share_tmpfs();
         }
 
         let mut kernel = Kernel::new(arch, mounts);
@@ -3172,6 +3277,7 @@ fn write_tmpfs<W: Write>(
     mut tree: img::FsTree,
     t: &crate::fs::TmpFs,
     point: &str,
+    shared_files: bool,
 ) -> Result<(), SnapshotError> {
     let (nodes, next) = t
         .snapshot_nodes()
@@ -3187,9 +3293,37 @@ fn write_tmpfs<W: Write>(
     }
     let mut seen = std::collections::BTreeSet::new();
     for n in nodes.iter().filter(|n| n.kind == "file") {
-        if seen.insert(n.ino) {
-            write_file_pages(out, tree.index, n.ino, t)?;
+        if !seen.insert(n.ino) {
+            continue;
         }
+        #[cfg(any(unix, nixvm_linux))]
+        if shared_files && let Some(pages) = t.snapshot_slots(n.ino) {
+            let mut pages = pages.into_iter().peekable();
+            while let Some((idx, slot)) = pages.next() {
+                let mut slots = vec![slot];
+                while slots.len() < memory::FRAMES_PER_RUN
+                    && pages
+                        .peek()
+                        .is_some_and(|(next, _)| *next == idx + slots.len() as u64)
+                {
+                    slots.push(pages.next().unwrap().1);
+                }
+                out.record(
+                    kind::FILE_SLOTS,
+                    true,
+                    &img::FileSlots {
+                        fs: tree.index,
+                        ino: n.ino,
+                        offset: idx * PAGE_SIZE,
+                        slots,
+                    },
+                )?;
+            }
+            continue;
+        }
+        #[cfg(not(any(unix, nixvm_linux)))]
+        let _ = shared_files;
+        write_file_pages(out, tree.index, n.ino, t)?;
     }
     Ok(())
 }

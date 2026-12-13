@@ -378,6 +378,8 @@ Chunk kinds (`snapshot::container::kind`), each payload one CBOR record:
 | 40 `NAMESPACES` | `NsImage` | after the task state, only when the machine has namespaces beyond the initial ones, a mount table that isn't one plain list, or cgroups: each task's namespaces, the PID/user/time/UTS namespaces' state, every mount namespace's mounts, the cgroup hierarchy |
 | 41 `HANDOFF` | `HandoffImage` | critical, only during a same-host update. Records pause state, CPU and wall time consumed and disk quota usage. Requires a digest and a separate channel for descriptors. |
 | 42 `FRAME_RUN` | `FrameRun` | critical, immediately after a shared-RAM `HANDOFF`. Maps consecutive private, object or System V pages to physical frame offsets in the supplied descriptor. |
+| 43 `FILE_SLOTS` | `FileSlots` | critical, local handoff only. Maps a run of pages from one tmpfs inode to slots in the shared file pool. |
+| 50 `GRAPHICS` | `GraphicsImage` | critical when present. Display devices, client and input state. See [graphics snapshots](graphics.md). |
 | 32 `MEMORY` | `MemoryImage` | file mappings, shared memory objects, the shared-memory filesystems (memfds, `/dev/shm`), memory policies; only when there are any |
 | 33 `OBJ_PAGES` | `ObjPages` | ≤ 64 pages of a shared-memory object (or a mapped file's pages newer than the file), after `MEMORY` |
 | 35 `FILES` | `FilesImage` | fcntl attributes, unlinked-but-open files, locks, memfd seals; only when there are any |
@@ -654,8 +656,17 @@ receiver applies the changed frames and resumes. Dropping a rejected
 receiver discards its overlay. Both processes must trust one another
 and keep the backing size fixed.
 
+At compatibility level 3 a managed VM can pass a second anonymous
+mapping for ordinary tmpfs and writable in-memory overlay files. Its
+descriptor follows the network sockets and precedes any RAM descriptor.
+The receiver checks the pool header and identity, then claims each
+`FILE_SLOTS` entry once. Hard links refer to the same inode. Holes stay
+sparse. Writes during restore stay private until takeover. A file with
+any pages outside this pool travels in `FILE_DATA` instead. The pool
+reserves 8 GiB of sparse virtual address space on 64-bit hosts.
+
 Ordinary snapshot files remain self-contained with respect to guest
-RAM. The table below describes their page encoding.
+RAM and tmpfs. The table below describes their page encoding.
 
 | State | How | Status |
 |---|---|---|

@@ -1753,6 +1753,10 @@ impl Sandbox {
             mkdir_all(&mut mounts, &dir);
             mounts.mount(dir, Box::new(fs));
         }
+        #[cfg(any(unix, nixvm_linux))]
+        if self.config.shared_ram {
+            mounts.share_tmpfs();
+        }
         Ok(mounts)
     }
 

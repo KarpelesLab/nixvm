@@ -128,8 +128,9 @@ running VM and the binary on disk. Other running VMs continue as before.
 To try the transfer offline, including on a source build, run
 `nixvm update --control "$HOME/vm.sock" --restart`. This launches the
 current executable again. A successful replacement reports its `version`
-and `host-pid`. Both fields are also in `status`. The update reply tells
-you how RAM moved.
+and `host-pid` (the worker executing the guest). The `supervisor-pid`
+identifies the original foreground command. All three fields are also
+in `status`. The update reply tells you how RAM moved.
 
 * `ram-transfer shared` means the replacement mapped the same physical
   RAM pool. On Linux and macOS, `run` and `restore` automatically request
@@ -146,8 +147,9 @@ you how RAM moved.
    guest keeps running through the initial handshake.
 2. The server parks all vCPUs and streams checksummed VM state over a
    private Unix socket. It passes the control socket, [live network
-   descriptors](snapshot.md#network-area-network) and any [shared RAM
-   descriptor](snapshot.md#memory-area-memory) over the same channel.
+   descriptors](snapshot.md#network-area-network), display bridge and
+   [shared RAM and tmpfs descriptors](snapshot.md#memory-area-memory)
+   over the same channel.
    The transfer needs no snapshot file. Keep external mounts and backing
    images available.
 3. After the new process restores the machine and reports readiness,
@@ -164,9 +166,15 @@ transfer or installation fails, the original VM keeps its sockets and
 returns to its previous running or paused state. If the channel fails
 between installation and the final signal, the binary on disk may already
 be newer. Once the replacement takes over, the old VM is discarded.
-Each previous process waits for its successor so the original foreground
-command returns the guest's exit status. Use the control channel or the
-current `host-pid` to manage the VM.
+
+After its first update the original CLI supervises the guest. It starts
+each new worker as a direct child, reaps replaced workers and returns the
+final guest exit code. Send SIGINT, SIGHUP or SIGTERM to the stable
+`supervisor-pid` to forward the signal to the VM. A worker killed by a
+signal produces exit code 128 plus the signal number. The supervisor
+also keeps existing [VNC connections](graphics.md) alive. A VM started
+by an older CLI gains a supervisor at the first worker supporting this
+protocol. Earlier CLI processes continue waiting as before.
 
 The equivalent `ctl` commands and protocol v1 request bodies are `update`,
 `update check` and `update restart`. For a pathname socket, reconnect at

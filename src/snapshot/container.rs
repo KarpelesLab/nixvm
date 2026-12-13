@@ -102,6 +102,8 @@ pub mod kind {
     pub const HANDOFF: u32 = 41;
     /// Physical frame offsets for a live update using shared guest RAM.
     pub const FRAME_RUN: u32 = 42;
+    /// File page offsets into a shared tmpfs pool for a live local update.
+    pub const FILE_SLOTS: u32 = 43;
     /// Display, input and graphics device descriptors.
     pub const GRAPHICS: u32 = 50;
     /// The SHA-256 of the stream before it
@@ -128,6 +130,7 @@ pub mod kind {
         (NAMESPACES, "NAMESPACES"),
         (HANDOFF, "HANDOFF"),
         (FRAME_RUN, "FRAME_RUN"),
+        (FILE_SLOTS, "FILE_SLOTS"),
         (GRAPHICS, "GRAPHICS"),
         (DIGEST, "DIGEST"),
         (END, "END"),

@@ -35,6 +35,32 @@ impl SourceOpts {
 use crate::fs::{FsSource, MountFs, SnapRef};
 use crate::snapshot::image as img;
 
+/// References held by tasks and descriptors. The mount table also follows
+/// namespace bind mounts from these roots before enumerating filesystems.
+pub(super) fn live_mounts(k: &super::Kernel) -> std::collections::BTreeSet<u32> {
+    use crate::kernel::{Fd, ns::NsKind};
+    let sh = k.shared.lock().unwrap();
+    let mut live = std::collections::BTreeSet::from([0]);
+    live.extend(sh.procs.iter().flatten().map(|p| p.info.ns.mnt));
+    let mut pin = |fd: &Fd| {
+        if let Fd::Namespace {
+            kind: NsKind::Mnt,
+            id,
+        } = fd
+        {
+            live.insert(*id);
+        }
+    };
+    for table in sh.file_tables.iter().flatten() {
+        for (_, fd, _) in table.entries() {
+            pin(fd);
+        }
+    }
+    drop(sh);
+    k.net.lock().unwrap().visit_queued_fds(pin);
+    live
+}
+
 /// The kind a snapshot gives a mounted filesystem ([`img::FsTree::kind`]).
 /// A tmpfs upper over a read-only host directory stays `overlay`, the form
 /// every nixvm reads; over anything else by reference it is
@@ -51,6 +77,7 @@ pub(super) fn kind_name(r: &SnapRef<'_>) -> String {
         SnapRef::Overlay { .. } => "overlay".into(),
         SnapRef::Source(s) => s.kind().into(),
         SnapRef::OverlayOf { lower, .. } => format!("overlay+{}", lower.kind()),
+        SnapRef::GuestOverlay { .. } => "guest-overlay".into(),
         SnapRef::Persistent { .. } => "persistent-overlay".into(),
     }
 }
@@ -227,6 +254,7 @@ fn short(v: &str) -> &str {
 pub(super) fn need(point: &str, r: &SnapRef<'_>) -> Option<img::NeedSummary> {
     let (kind, what) = match r {
         SnapRef::Tmpfs(_)
+        | SnapRef::GuestOverlay { .. }
         | SnapRef::Synthetic(_)
         | SnapRef::Cgroup { .. }
         | SnapRef::Namespace { .. } => return None,
@@ -589,5 +617,67 @@ fn open_urls(s: &img::FsSourceImage, opts: &SourceOpts) -> Result<Box<dyn MountF
             "{} (restore with force to use what they are now)",
             bad.join("; ")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::live_mounts;
+    use crate::abi::Arch;
+    use crate::fs::{MountTable, TmpFs};
+    use crate::kernel::{
+        Fd, Kernel,
+        fd::FdTable,
+        ns::{NamespaceFile, NsKind},
+    };
+
+    #[test]
+    fn removed_container_mounts_expire_only_after_the_last_namespace_reference() {
+        let mut vfs = MountTable::new();
+        vfs.mount("/", Box::new(TmpFs::new()));
+        for path in ["/lower", "/upper", "/work", "/merged"] {
+            vfs.mkdir(path, 0o700).unwrap();
+        }
+        vfs.copy_namespace(0, 1, false);
+        vfs.copy_namespace(0, 2, false);
+        vfs.enter(1, "");
+        let overlay = vfs
+            .guest_overlay(&["/lower".into()], Some(("/upper", "/work")))
+            .unwrap();
+        vfs.mount_guest("/merged", Box::new(overlay));
+        vfs.enter(2, "");
+        vfs.mount_guest("/pin", Box::new(NamespaceFile(NsKind::Mnt, 1)));
+        vfs.enter(0, "");
+        let k = Kernel::new(Arch::X86_64, vfs);
+        let mut table = FdTable::default();
+        table.alloc(Fd::Namespace {
+            kind: NsKind::Mnt,
+            id: 2,
+        });
+        k.shared.lock().unwrap().file_tables.push(Some(table));
+        let mounted = || {
+            let live = live_mounts(&k);
+            k.vfs
+                .lock()
+                .unwrap()
+                .live_tables(live)
+                .mounts
+                .iter()
+                .any(|m| m.point == "/merged")
+        };
+        assert!(
+            mounted(),
+            "namespace FD and transitive namespace bind pin the overlay"
+        );
+        k.shared.lock().unwrap().file_tables.pop();
+        // Docker removed the first container's layers. Its parked mount
+        // table may linger internally until the next collection pass.
+        k.vfs.lock().unwrap().rmdir("/upper").unwrap();
+        assert!(!mounted());
+        assert_eq!(
+            k.vfs.lock().unwrap().namespace_count(),
+            3,
+            "non-mutating preflight"
+        );
     }
 }

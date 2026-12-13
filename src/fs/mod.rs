@@ -57,6 +57,8 @@ pub use passthrough::Passthrough;
 pub use procfs::{ProcFs, ProcSelf, ProcTask, Sandbox};
 pub use sysfs::SysFs;
 pub use tmpfs::TmpFs;
+#[cfg(any(unix, nixvm_linux))]
+pub(crate) use tmpfs::TmpPool;
 #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub use urlfs::{UrlClient, UrlFile, UrlFs};
 pub use wrap::{ReadOnly, Shared};
@@ -258,6 +260,11 @@ pub trait MountFs: std::fmt::Debug + Send {
     /// Charge this filesystem's in-memory contents to `quota` from now on. A
     /// backend holding no host memory for the guest doesn't need this.
     fn attach_quota(&mut self, _quota: &std::sync::Arc<crate::limits::Quota>) {}
+
+    /// Give writable tmpfs files the VM's transferable page backing.
+    #[cfg(any(unix, nixvm_linux))]
+    #[doc(hidden)]
+    fn attach_tmp_pool(&mut self, _pool: &std::sync::Arc<tmpfs::TmpPool>) {}
 
     /// Charge growth on the host's disk to `quota` from now on. A backend that
     /// doesn't write to the host doesn't need this.
@@ -484,6 +491,12 @@ pub enum SnapRef<'a> {
     /// A copy-on-write overlay of an in-memory upper (in the snapshot) over
     /// a filesystem by reference.
     OverlayOf { lower: FsSource, upper: &'a TmpFs },
+    /// Guest-mounted overlay. Each layer pins a directory on a mounted
+    /// filesystem. The local keys become filesystem indices on the wire.
+    GuestOverlay {
+        layers: &'a [(usize, String)],
+        read_only: bool,
+    },
     /// A `cgroup2` mount of a cgroup namespace: made afresh on restore, at
     /// cgroup `root` (the hierarchy is in the snapshot).
     Cgroup { root: u32 },

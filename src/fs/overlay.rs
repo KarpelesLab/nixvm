@@ -35,6 +35,8 @@ use std::io;
 
 use super::{Attrs, DirEntry, MountFs, NodeKind};
 
+pub(super) mod guest;
+
 /// High bit set on an upper-layer inode so it can never collide with a
 /// lower-layer one. The upper (tmpfs, inodes from 2) and the lower (squashfs,
 /// its own image inodes) each start numbering low, so without this an
@@ -84,6 +86,9 @@ pub struct Overlay {
     marks: BTreeMap<String, DirMarks>,
     /// A persistent upper's lock, held for as long as this overlay exists.
     _lock: Option<std::fs::File>,
+    /// For guest mounts, lower directories in priority order, then the
+    /// upper directory if present. Each layer holds the owning Arc.
+    guest: Option<guest::Layers>,
 }
 
 impl Overlay {
@@ -107,6 +112,7 @@ impl Overlay {
             lower,
             marks: BTreeMap::new(),
             _lock: lock,
+            guest: None,
         };
         // The merged root is the upper's, which must look like the lower's —
         // its mode and times (it stays root's: a host directory's owner isn't
@@ -516,6 +522,12 @@ impl MountFs for Overlay {
     #[allow(clippy::used_underscore_binding)]
     fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
         use super::{FsSource, SnapRef};
+        if let Some(guest) = &self.guest {
+            return Some(SnapRef::GuestOverlay {
+                layers: &guest.layers,
+                read_only: guest.read_only,
+            });
+        }
         let lower = match self.lower.snapshot_ref()? {
             SnapRef::Host { root, read_only } => FsSource::Host { root, read_only },
             SnapRef::Source(s) => s,
@@ -547,6 +559,11 @@ impl MountFs for Overlay {
         self.upper.attach_quota(quota);
     }
 
+    #[cfg(any(unix, nixvm_linux))]
+    fn attach_tmp_pool(&mut self, pool: &std::sync::Arc<super::TmpPool>) {
+        self.upper.attach_tmp_pool(pool);
+    }
+
     fn attach_disk_quota(&mut self, quota: &std::sync::Arc<crate::limits::Quota>) {
         self.upper.attach_disk_quota(quota);
     }
@@ -565,7 +582,7 @@ impl MountFs for Overlay {
     }
 
     fn read_only(&self) -> bool {
-        false
+        self.guest.as_ref().is_some_and(|g| g.read_only)
     }
 
     fn stat(&mut self, rel: &str) -> Option<Attrs> {

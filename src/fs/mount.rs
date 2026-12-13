@@ -130,6 +130,8 @@ pub struct MountTable {
     groups: u32,
     /// What every mounted filesystem charges its in-memory contents to.
     quota: Option<std::sync::Arc<crate::limits::Quota>>,
+    #[cfg(any(unix, nixvm_linux))]
+    tmp_pool: Option<Arc<super::TmpPool>>,
     /// What every mounted filesystem charges growth on the host's disk to.
     disk_quota: Option<std::sync::Arc<crate::limits::Quota>>,
     /// This syscall's procfs renderer. Mounted filesystems are shared by
@@ -167,6 +169,29 @@ pub(crate) struct MountTables {
 
 /// A mounted filesystem, shared by its mounts.
 pub(crate) type SharedFs = Arc<Mutex<Box<dyn MountFs>>>;
+
+impl MountTables {
+    /// Resolve a guest overlay's pinned filesystems to their snapshot
+    /// indices. A detached layer with no other mount cannot be rebuilt.
+    pub(crate) fn overlay_layers(&self, layers: &[(usize, String)]) -> Option<Vec<(u32, String)>> {
+        layers
+            .iter()
+            .map(|(key, path)| {
+                let index = self
+                    .filesystems
+                    .iter()
+                    .position(|(_, fs)| Arc::as_ptr(fs) as usize == *key)?;
+                Some((index as u32, path.clone()))
+            })
+            .collect()
+    }
+}
+
+pub(crate) struct GuestOverlayMount {
+    pub index: usize,
+    pub layers: Vec<(u32, String)>,
+    pub read_only: bool,
+}
 
 /// One mount of [`MountTables`].
 #[allow(clippy::struct_excessive_bools)]
@@ -228,10 +253,37 @@ impl MountTable {
     /// filesystem, flags and propagation. Namespace 0's mounts come first,
     /// in mount order.
     pub(crate) fn snapshot_tables(&self) -> MountTables {
-        let mut nss: Vec<u32> = self.parked.keys().copied().collect();
-        nss.push(self.current);
-        nss.sort_unstable();
-        nss.dedup();
+        let mut nss: std::collections::BTreeSet<u32> = self.parked.keys().copied().collect();
+        nss.insert(self.current);
+        self.tables_for(nss)
+    }
+
+    /// Namespace copies are normally collected lazily under pressure.
+    /// Omit unreachable ones before snapshotting: a removed container's
+    /// old namespace can still name an overlay whose layers were deleted.
+    pub(crate) fn live_tables(&self, mut nss: std::collections::BTreeSet<u32>) -> MountTables {
+        let mut todo: Vec<u32> = nss.iter().copied().collect();
+        while let Some(ns) = todo.pop() {
+            let list = if ns == self.current {
+                &self.mounts
+            } else if let Some(list) = self.parked.get(&ns) {
+                list
+            } else {
+                nss.remove(&ns);
+                continue;
+            };
+            for mount in list {
+                if let Some(("mnt", id)) = mount.lock().namespace()
+                    && nss.insert(id)
+                {
+                    todo.push(id);
+                }
+            }
+        }
+        self.tables_for(nss)
+    }
+
+    fn tables_for(&self, nss: std::collections::BTreeSet<u32>) -> MountTables {
         let mut out = MountTables {
             filesystems: Vec::new(),
             mounts: Vec::new(),
@@ -294,6 +346,7 @@ impl MountTable {
         filesystems: Vec<Option<Box<dyn MountFs>>>,
         mounts: &[MountRecord],
         counters: [u32; 3],
+        overlays: Vec<GuestOverlayMount>,
     ) -> Result<(), String> {
         self.forget_resolved();
         let mut arcs: Vec<Option<Mount>> = Vec::new();
@@ -314,6 +367,28 @@ impl MountTable {
             let m = Mount::new(String::new(), fs, false);
             self.register(&m);
             arcs.push(Some(m));
+        }
+        // Resolve the original directories only after all of the base
+        // filesystems exist. Binds and different namespaces keep sharing
+        // those exact objects, including any writable overlay upper.
+        for view in overlays {
+            let mut dirs = Vec::new();
+            for (index, path) in view.layers {
+                let source = arcs
+                    .get(index as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or("missing or cyclic guest overlay layer")?;
+                dirs.push((Arc::clone(&source.fs), path));
+            }
+            let fs = super::Overlay::guest(dirs, view.read_only)
+                .map_err(|e| format!("invalid guest overlay: {e}"))?;
+            let m = Mount::new(String::new(), Box::new(fs), true);
+            self.register(&m);
+            let slot = arcs
+                .get_mut(view.index)
+                .filter(|m| m.is_none())
+                .ok_or("duplicate guest overlay")?;
+            *slot = Some(m);
         }
         for r in mounts {
             let base = arcs
@@ -786,6 +861,42 @@ impl MountTable {
         self.quota = Some(quota.clone());
     }
 
+    /// Make ordinary tmpfs and writable overlay pages transferable on
+    /// this VM. If the host cannot allocate a pool, keep streaming them.
+    #[cfg(any(unix, nixvm_linux))]
+    pub(crate) fn share_tmpfs(&mut self) {
+        if self.tmp_pool.is_none()
+            && let Ok(pool) = super::TmpPool::new()
+        {
+            self.attach_tmp_pool(pool);
+        }
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    pub(crate) fn attach_tmp_pool(&mut self, pool: Arc<super::TmpPool>) {
+        for (_, fs) in self.snapshot_tables().filesystems {
+            fs.lock().unwrap().attach_tmp_pool(&pool);
+        }
+        self.tmp_pool = Some(pool);
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    pub(crate) fn tmpfs_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.tmp_pool.as_ref().map(|pool| pool.fd())
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    pub(crate) fn tmpfs_id(&self) -> Option<u128> {
+        self.tmp_pool.as_ref().map(|pool| pool.id())
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    pub(crate) fn publish_tmpfs(&self) {
+        if let Some(pool) = &self.tmp_pool {
+            pool.publish();
+        }
+    }
+
     /// Keep shared-memory filesystems' file contents in `store`, now and for
     /// anything mounted later.
     pub fn attach_pages(&mut self, store: &Arc<dyn super::PageStore>) {
@@ -845,6 +956,10 @@ impl MountTable {
     /// callers may pass e.g. `"/dev/"` or `"/dev/../dev"` and still get the
     /// expected `"/dev"` mount point.
     pub fn mount(&mut self, point: impl Into<String>, mut fs: Box<dyn MountFs>) {
+        #[cfg(any(unix, nixvm_linux))]
+        if let Some(pool) = &self.tmp_pool {
+            fs.attach_tmp_pool(pool);
+        }
         self.forget_resolved();
         if let Some(quota) = &self.quota {
             fs.attach_quota(quota);
@@ -941,6 +1056,68 @@ impl MountTable {
         self.mount_guest_with_mode(point, fs, false);
     }
 
+    /// Pin a guest directory to its original filesystem, as for a bind.
+    /// A submount hidden by this translation might otherwise expose data
+    /// outside a container's view of the source.
+    fn overlay_dir(&mut self, path: &str, writable: bool) -> io::Result<(SharedFs, String)> {
+        let s = self.lookup(path);
+        let r = &self.resolved[s];
+        let m = self.mount_ref(r.mount.ok_or_else(enoent)?);
+        if writable && (m.read_only || m.lock_read_only || m.lock().read_only()) {
+            return Err(io::Error::from_raw_os_error(30));
+        }
+        if m.unbindable
+            || self
+                .mounts
+                .iter()
+                .any(|sub| sub.point != r.canon && path_has_prefix(&sub.point, &r.canon))
+        {
+            return Err(io::Error::from_raw_os_error(22));
+        }
+        match m.lock().stat(&r.rel) {
+            Some(a) if a.kind == NodeKind::Dir => {}
+            Some(_) => return Err(io::Error::from_raw_os_error(20)),
+            None => return Err(enoent()),
+        }
+        Ok((Arc::clone(&m.fs), r.rel.clone()))
+    }
+
+    pub(crate) fn guest_overlay(
+        &mut self,
+        lower: &[String],
+        upper_work: Option<(&str, &str)>,
+    ) -> io::Result<super::Overlay> {
+        let mut dirs = lower
+            .iter()
+            .map(|path| self.overlay_dir(path, false))
+            .collect::<io::Result<Vec<_>>>()?;
+        if let Some((upper, work)) = upper_work {
+            let upper = self.overlay_dir(upper, true)?;
+            let work = self.overlay_dir(work, true)?;
+            if !Arc::ptr_eq(&upper.0, &work.0) {
+                return Err(io::Error::from_raw_os_error(18)); // EXDEV
+            }
+            dirs.push(upper);
+            if dirs.iter().any(|(fs, path)| {
+                Arc::ptr_eq(fs, &work.0) && super::overlay::guest::overlap(path, &work.1)
+            }) {
+                return Err(io::Error::from_raw_os_error(22));
+            }
+        }
+        let overlay = super::Overlay::guest(dirs, upper_work.is_none())?;
+        if let Some((_, work)) = upper_work {
+            // Linux creates this private scratch directory. overlay2
+            // explicitly chowns it after a successful mount.
+            let scratch = format!("{work}/work");
+            match self.stat(&scratch) {
+                None => self.mkdir(&scratch, 0o700)?,
+                Some(a) if a.kind == NodeKind::Dir => {}
+                Some(_) => return Err(io::Error::from_raw_os_error(22)),
+            }
+        }
+        Ok(overlay)
+    }
+
     /// Set the mount mode before propagation so peers get the same restrictions.
     pub(crate) fn mount_guest_with_mode(
         &mut self,
@@ -949,6 +1126,10 @@ impl MountTable {
         read_only: bool,
     ) {
         self.forget_resolved();
+        #[cfg(any(unix, nixvm_linux))]
+        if let Some(pool) = &self.tmp_pool {
+            fs.attach_tmp_pool(pool);
+        }
         if let Some(quota) = &self.quota {
             fs.attach_quota(quota);
         }
@@ -2456,8 +2637,13 @@ mod tests {
         // the master's locked mounts after restoring the mount table.
         let snap = t.snapshot_tables();
         let mut t = MountTable::new();
-        t.restore_tables(vec![Some(tagged("root"))], &snap.mounts, snap.counters)
-            .unwrap();
+        t.restore_tables(
+            vec![Some(tagged("root"))],
+            &snap.mounts,
+            snap.counters,
+            vec![],
+        )
+        .unwrap();
         t.mount_guest_with_mode("/a", tagged("a"), true);
         t.enter(1, "/");
         for path in ["/a", "/copy/a"] {

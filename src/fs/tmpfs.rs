@@ -19,6 +19,11 @@ use std::sync::Arc;
 use super::{Attrs, DirEntry, MountFs, NodeKind, PageStore, SetTime};
 use crate::limits::Quota;
 
+#[cfg(any(unix, nixvm_linux))]
+mod shared;
+#[cfg(any(unix, nixvm_linux))]
+pub use shared::TmpPool;
+
 /// Unix mode type bits.
 const S_IFDIR: u32 = 0o040_000;
 const S_IFREG: u32 = 0o100_000;
@@ -68,7 +73,30 @@ impl FileData {
 const PAGE: u64 = 4096;
 
 /// One page of a file's contents.
-type Page = Box<[u8; PAGE as usize]>;
+#[derive(Debug)]
+enum Page {
+    Heap(Box<[u8; PAGE as usize]>),
+    #[cfg(any(unix, nixvm_linux))]
+    Shared(shared::Slot),
+}
+
+impl Page {
+    fn read(&self, off: usize, out: &mut [u8]) {
+        match self {
+            Self::Heap(page) => out.copy_from_slice(&page[off..off + out.len()]),
+            #[cfg(any(unix, nixvm_linux))]
+            Self::Shared(slot) => slot.read(off, out),
+        }
+    }
+
+    fn write(&mut self, off: usize, bytes: &[u8]) {
+        match self {
+            Self::Heap(page) => page[off..off + bytes.len()].copy_from_slice(bytes),
+            #[cfg(any(unix, nixvm_linux))]
+            Self::Shared(slot) => slot.write(off, bytes),
+        }
+    }
+}
 
 /// A regular file's contents: its size and the pages written so far. A page
 /// never written (a hole, as `ftruncate` past the end or a write beyond it
@@ -79,6 +107,8 @@ type Page = Box<[u8; PAGE as usize]>;
 struct Contents {
     len: u64,
     pages: BTreeMap<u64, Page>,
+    #[cfg(any(unix, nixvm_linux))]
+    pool: Option<Arc<TmpPool>>,
 }
 
 /// A new page holding `fill` (a whole page), or zeros; `None` if there's no
@@ -90,10 +120,20 @@ fn new_page(fill: Option<&[u8]>) -> Option<Page> {
         Some(bytes) => v.extend_from_slice(bytes),
         None => v.resize(PAGE as usize, 0),
     }
-    v.into_boxed_slice().try_into().ok()
+    v.into_boxed_slice().try_into().ok().map(Page::Heap)
 }
 
 impl Contents {
+    fn page(&self, fill: Option<&[u8]>) -> Option<Page> {
+        #[cfg(any(unix, nixvm_linux))]
+        if let Some(pool) = &self.pool
+            && let Some(slot) = pool.allocate(fill)
+        {
+            return Some(Page::Shared(slot));
+        }
+        new_page(fill)
+    }
+
     /// The memory the pages hold, which is what the file is charged.
     fn held(&self) -> u64 {
         self.pages.len() as u64 * PAGE
@@ -120,7 +160,7 @@ impl Contents {
             buf[done..hole].fill(0);
             let at = (start % PAGE) as usize;
             let chunk = (PAGE as usize - at).min(n - hole);
-            buf[hole..hole + chunk].copy_from_slice(&page[at..at + chunk]);
+            page.read(at, &mut buf[hole..hole + chunk]);
             done = hole + chunk;
         }
         buf[done..n].fill(0);
@@ -155,7 +195,7 @@ impl Contents {
                     let at = (start - off) as usize;
                     &buf[at..at + PAGE as usize]
                 });
-                let Some(page) = new_page(whole) else {
+                let Some(page) = self.page(whole) else {
                     quota.release(missing * PAGE);
                     return Err(enospc());
                 };
@@ -179,7 +219,7 @@ impl Contents {
             let at = (start % PAGE) as usize;
             let from = (start - off) as usize;
             let chunk = (PAGE as usize - at).min(buf.len() - from);
-            page[at..at + chunk].copy_from_slice(&buf[from..from + chunk]);
+            page.write(at, &buf[from..from + chunk]);
         }
         self.len = self.len.max(end);
         Ok(())
@@ -203,7 +243,7 @@ impl Contents {
             if self.pages.contains_key(&idx) {
                 continue;
             }
-            let Some(page) = new_page(None) else {
+            let Some(page) = self.page(None) else {
                 quota.release(bytes);
                 return Err(enospc());
             };
@@ -231,7 +271,10 @@ impl Contents {
         for (&idx, page) in self.pages.range_mut(off / PAGE..end.div_ceil(PAGE)) {
             let (lo, hi) = (off.max(idx * PAGE), end.min((idx + 1) * PAGE));
             if lo < hi {
-                page[(lo % PAGE) as usize..][..(hi - lo) as usize].fill(0);
+                page.write(
+                    (lo % PAGE) as usize,
+                    &[0; PAGE as usize][..(hi - lo) as usize],
+                );
             }
         }
     }
@@ -247,7 +290,7 @@ impl Contents {
             if at != 0
                 && let Some(page) = self.pages.get_mut(&(len / PAGE))
             {
-                page[at..].fill(0);
+                page.write(at, &[0; PAGE as usize][at..]);
             }
         }
         self.len = len;
@@ -323,6 +366,8 @@ enum Node {
 
 #[derive(Debug)]
 pub struct TmpFs {
+    #[cfg(any(unix, nixvm_linux))]
+    pool: Option<Arc<TmpPool>>,
     /// Shared memory (`/dev/shm`, memfds): regular files keep their contents
     /// in [`Self::pages`], once the kernel has given it one.
     shmem: bool,
@@ -368,6 +413,8 @@ impl TmpFs {
         );
         Self {
             shmem: false,
+            #[cfg(any(unix, nixvm_linux))]
+            pool: None,
             pages: None,
             nodes,
             files: BTreeMap::new(),
@@ -446,7 +493,9 @@ impl TmpFs {
     pub fn snapshot_pages(&self, ino: u64, mut f: impl FnMut(u64, &[u8])) {
         if let Some(file) = self.files.get(&ino) {
             for (idx, page) in &file.data.pages {
-                f(*idx, &page[..]);
+                let mut buf = [0; PAGE as usize];
+                page.read(0, &mut buf);
+                f(*idx, &buf);
             }
         }
     }
@@ -497,7 +546,7 @@ impl TmpFs {
                                 meta: meta(n),
                                 data: Contents {
                                     len: n.size,
-                                    pages: BTreeMap::new(),
+                                    ..Contents::default()
                                 },
                                 paged: None,
                                 mode: n.mode,
@@ -533,7 +582,7 @@ impl TmpFs {
             let Some(mut page) = new_page(None) else {
                 return Err("out of memory restoring a tmpfs file".into());
             };
-            page[..chunk.len()].copy_from_slice(chunk);
+            page.write(0, chunk);
             file.data.pages.insert(offset / PAGE + i as u64, page);
         }
         Ok(())
@@ -617,7 +666,11 @@ impl TmpFs {
             ino,
             FileData {
                 meta,
-                data: Contents::default(),
+                data: Contents {
+                    #[cfg(any(unix, nixvm_linux))]
+                    pool: self.pool.clone(),
+                    ..Contents::default()
+                },
                 paged,
                 mode,
                 links: 1,
@@ -785,6 +838,11 @@ fn now_ts() -> i64 {
 }
 
 impl MountFs for TmpFs {
+    #[cfg(any(unix, nixvm_linux))]
+    fn attach_tmp_pool(&mut self, pool: &Arc<TmpPool>) {
+        self.share_files(pool);
+    }
+
     fn attach_pages(&mut self, store: &Arc<dyn PageStore>) {
         if self.shmem && self.pages.is_none() {
             self.pages = Some(Arc::clone(store));

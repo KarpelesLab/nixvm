@@ -15,6 +15,8 @@ use crate::vcpu::GuestMemory;
 use super::fd::FdTable;
 use super::{AT_FDCWD, Fd, Kernel, ServiceCtx, Shared, err, io_errno, read_path, stat};
 
+mod overlay;
+
 /// `unlinkat` flag: remove a directory, like `rmdir(2)`.
 const AT_REMOVEDIR: u64 = 0x200;
 
@@ -129,6 +131,9 @@ impl Kernel {
             }
         };
         let mut fs: Box<dyn crate::fs::MountFs> = match fstype.as_str() {
+            "overlay" => {
+                return self.mount_overlay(vfs, cx, mem, &abs, flags & MS_RDONLY != 0, a[4]);
+            }
             "tmpfs" | "ramfs" => Box::new(crate::fs::TmpFs::new()),
             "proc" => Box::new(crate::fs::ProcFs::with_resources(self.resources.clone())),
             "sysfs" => Box::new(crate::fs::SysFs::with_resources(self.resources.clone())),

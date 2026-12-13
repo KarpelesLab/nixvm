@@ -24,9 +24,9 @@ record! {
         2 => cpu_ns: u64,
         3 => elapsed_ns: Option<u64>,
         4 => disk_bytes: u64,
-        /// Identity of the shared RAM descriptor, after the
-        /// network descriptors. Absent in a streamed handoff.
+        /// Last descriptor after the sockets and optional tmpfs pool.
         5 => ram_id: Option<u128>,
+        6 => tmpfs_id: Option<u128>,
     }
 }
 
@@ -749,6 +749,16 @@ record! {
         2 => ino: u64,
         3 => offset: u64,
         4 => data: Bytes,
+    }
+}
+
+record! {
+    /// A run of logical pages in a file backed by the local shared pool.
+    pub struct FileSlots {
+        1 => fs: u32,
+        2 => ino: u64,
+        3 => offset: u64,
+        4 => slots: Vec<u64>,
     }
 }
 
@@ -1999,6 +2009,7 @@ mod key_tests {
             ("NsImage", NsImage::KEYS),
             ("HandoffImage", HandoffImage::KEYS),
             ("FrameRun", FrameRun::KEYS),
+            ("FileSlots", FileSlots::KEYS),
             (
                 "GraphicsImage",
                 crate::kernel::snapshot::graphics::Image::KEYS,
