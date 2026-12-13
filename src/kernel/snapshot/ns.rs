@@ -64,6 +64,7 @@ pub(super) fn mount_images(t: &MountTables) -> Vec<img::NsMountImage> {
             read_only: m.read_only,
             locked: m.locked,
             lock_read_only: m.lock_read_only,
+            lock_from_master: m.lock_from_master,
             pivot_side: m.pivot_side,
             peer: m.peer,
             master: m.master,
@@ -85,6 +86,7 @@ pub(super) fn mount_records(m: &[img::NsMountImage]) -> Vec<MountRecord> {
             locked: m.locked,
             // Older snapshots used a single lock for both restrictions.
             lock_read_only: m.lock_read_only || (m.locked && m.read_only),
+            lock_from_master: m.lock_from_master || (m.locked && m.master != 0),
             pivot_side: m.pivot_side,
             peer: m.peer,
             master: m.master,

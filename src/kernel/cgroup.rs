@@ -10,7 +10,7 @@
 
 use super::{Fd, GuestMemory, Kernel, ProcInfo, RunState, ServiceCtx, Shared, err, poll};
 use crate::abi::errno::Errno;
-use crate::fs::cgroupfs::{CgroupTree, KERNEL_FILES, ROOT, SCHED_FILES, SchedState};
+use crate::fs::cgroupfs::{CgroupTree, KERNEL_FILES, SCHED_FILES, SchedState};
 
 const SIGKILL_BIT: u64 = 1 << (9 - 1);
 
@@ -99,11 +99,15 @@ impl Kernel {
         thread: bool,
     ) -> Result<(), i64> {
         let mut tree = self.cgroups.lock().unwrap();
-        if let Some(node) = into
-            && thread
-        {
-            tree.check_thread_attach(cx.cur.pid, node)
-                .map_err(|e| err(Errno(e)))?;
+        if let Some(node) = into {
+            // A directory descriptor (even O_PATH) does not confer the
+            // right to move a new task into the directory's cgroup.
+            Self::check_cgroup_move(cx, &tree, tree.node_of(cx.cur.pid), node)?;
+            Self::check_cgroup_write(cx, &tree, node)?;
+            if thread {
+                tree.check_thread_attach(cx.cur.pid, node)
+                    .map_err(|e| err(Errno(e)))?;
+            }
         }
         let node = into.unwrap_or_else(|| tree.node_of(cx.cur.pid));
         tree.can_fork(node, into.is_some())
@@ -331,14 +335,23 @@ impl Kernel {
 
     /// The cgroup a `clone3` `CLONE_INTO_CGROUP` descriptor names.
     pub(super) fn cgroup_of_fd(&self, cx: &ServiceCtx, fd: u64) -> Result<u32, i64> {
-        let path = match cx.cur.fds.get(fd as i32) {
+        self.cgroup_directory(cx, fd, true)
+    }
+
+    fn cgroup_directory(&self, cx: &ServiceCtx, fd: u64, write: bool) -> Result<u32, i64> {
+        let fd = i32::try_from(fd).map_err(|_| err(Errno::EBADF))?;
+        let path = match cx.cur.fds.get(fd) {
             Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => path.clone(),
             _ => return Err(err(Errno::EBADF)),
         };
-        match self.vfs_for(cx).cgroup_at(&path) {
-            Some((_, node, None)) => Ok(node),
-            _ => Err(err(Errno::EBADF)),
+        let mut vfs = self.vfs_for(cx);
+        let Some((_, node, None)) = vfs.cgroup_at(&path) else {
+            return Err(err(Errno::EBADF));
+        };
+        if write {
+            vfs.check_write(&path).map_err(|e| super::io_errno(&e))?;
         }
+        Ok(node)
     }
 
     /// Work out what readers of the cgroup files see, from the caller's point
@@ -449,6 +462,33 @@ impl Kernel {
         Some(result.map_or_else(|e| e, |()| count as i64))
     }
 
+    /// A delegated cgroup's owner may write its `cgroup.procs`.
+    fn check_cgroup_write(cx: &ServiceCtx, tree: &CgroupTree, node: u32) -> Result<(), i64> {
+        if !Self::capable(cx, super::caps::CAP_DAC_OVERRIDE)
+            && tree.owner(node).0 != cx.cur.creds.fsuid
+        {
+            return Err(err(Errno::EACCES));
+        }
+        Ok(())
+    }
+
+    /// Moving a task (including at birth) requires access to both ends in
+    /// the caller's namespace and write permission at their common ancestor.
+    fn check_cgroup_move(
+        cx: &ServiceCtx,
+        tree: &CgroupTree,
+        from: u32,
+        node: u32,
+    ) -> Result<(), i64> {
+        let root = tree
+            .live_ns_root(cx.cur.ns.cgroup)
+            .ok_or_else(|| err(Errno::ENOENT))?;
+        if !tree.is_within(node, root) || !tree.is_within(from, root) {
+            return Err(err(Errno::ENOENT));
+        }
+        Self::check_cgroup_write(cx, tree, tree.common_ancestor(from, node))
+    }
+
     /// Move the process (or, for `cgroup.threads`, the thread) whose id is
     /// `text` (0 for the caller) into cgroup `node`.
     fn cgroup_move(
@@ -473,27 +513,13 @@ impl Kernel {
         let tgid = task.tgid;
         let mut tree = self.cgroups.lock().unwrap();
         sync_exits(&mut tree, &tasks);
-        let from = tree.node_of(target);
-        // Both ends must be in the writer's cgroup namespace.
-        let root = tree.ns_root(cx.cur.ns.cgroup);
-        if !tree.is_within(node, root) || !tree.is_within(from, root) {
-            return Err(err(Errno::ENOENT));
-        }
+        Self::check_cgroup_move(cx, &tree, tree.node_of(target), node)?;
         if thread {
             // A thread moves on its own only within its resource domain.
             tree.check_thread_attach(target, node)
                 .map_err(|e| err(Errno(e)))?;
         } else {
             tree.check_attach(node).map_err(|e| err(Errno(e)))?;
-        }
-        // The writer needs the right to move tasks out of where they are too:
-        // write access to the common ancestor's `cgroup.procs` (cgroup v2's
-        // delegation rule), which a delegated cgroup's owner has below it.
-        let ancestor = tree.common_ancestor(from, node);
-        if !Self::capable(cx, super::caps::CAP_DAC_OVERRIDE)
-            && tree.owner(ancestor).0 != cx.cur.creds.euid
-        {
-            return Err(err(Errno::EACCES));
         }
         let moving: Vec<(i32, bool)> = tasks
             .iter()
@@ -579,10 +605,15 @@ impl Kernel {
     }
 
     /// The root a new `cgroup2` mount shows: the mounter's namespace's.
-    pub(super) fn cgroup_mount_root(&self, cx: &ServiceCtx) -> u32 {
-        let tree = self.cgroups.lock().unwrap();
-        let root = tree.ns_root(cx.cur.ns.cgroup);
-        if tree.exists(root) { root } else { ROOT }
+    pub(super) fn cgroup_mount_root(&self, cx: &ServiceCtx) -> Result<u32, i64> {
+        if !self.may_administer(cx, cx.cur.ns.cgroup) {
+            return Err(err(Errno::EPERM));
+        }
+        self.cgroups
+            .lock()
+            .unwrap()
+            .live_ns_root(cx.cur.ns.cgroup)
+            .ok_or_else(|| err(Errno::ENOENT))
     }
 }
 
@@ -641,7 +672,7 @@ impl Kernel {
         if word(if query { 4 } else { 8 }) != CGROUP_DEVICE {
             return err(Errno::ENOSYS);
         }
-        let node = match self.cgroup_of_fd(cx, u64::from(word(0))) {
+        let node = match self.cgroup_directory(cx, u64::from(word(0)), !query) {
             Ok(n) => n,
             Err(e) => return e,
         };

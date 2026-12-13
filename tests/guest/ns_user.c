@@ -91,6 +91,17 @@ static int t_locked(void) {
   CHECK(!mount("tmpfs", "/tmp/lk/hid", "tmpfs", 0, 0), "stack on a locked mount");
   CHECK(!mount("/tmp/lk/hid", "/tmp/rebind", 0, MS_MOVE, 0), "move just the stacked mount");
   CHECK(access("/tmp/lk/hid/secret", F_OK) < 0, "moving the top leaves the inherited cover in place");
+  CHECK(!mount("tmpfs", "/tmp/lk", "tmpfs", 0, 0), "stack a new tree over an inherited subtree");
+  CHECK(access("/tmp/lk/hid", F_OK) < 0, "the new tree hides the older submount");
+  CHECK(!umount2("/tmp/lk", MNT_DETACH), "detach only the new tree");
+  CHECK(!access("/tmp/lk/hid", F_OK) && access("/tmp/lk/hid/secret", F_OK) < 0,
+        "the inherited subtree and its lock survive");
+  CHECK(umount2("/tmp/lk/hid", MNT_DETACH) < 0 && errno == EINVAL, "the old submount stays locked");
+  CHECK(mount("none", "/tmp/lk/a", "cgroup2", 0, 0) < 0 && errno == EPERM,
+        "a new user namespace can't mount the parent's cgroup hierarchy");
+  CHECK(!unshare(CLONE_NEWCGROUP) && !mount("none", "/tmp/lk/a", "cgroup2", 0, 0),
+        "can mount its own cgroup namespace");
+  CHECK(!umount("/tmp/lk/a"), "remove the private cgroup mount");
   CHECK(!mount("tmpfs", "/tmp/lk/a", "tmpfs", 0, 0), "can stack new mounts on them"); CHECK(!umount("/tmp/lk/a"), "and remove those");
   return fails;
 }

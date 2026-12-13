@@ -134,12 +134,13 @@ impl Kernel {
             "sysfs" => Box::new(crate::fs::SysFs::with_resources(self.resources.clone())),
             "devtmpfs" => Box::new(crate::fs::DevFs::new()),
             "cgroup2" => {
+                let root = match self.cgroup_mount_root(cx) {
+                    Ok(root) => root,
+                    Err(e) => return e,
+                };
                 self.cgroup_mounted
                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                Box::new(crate::fs::CgroupFs::new(
-                    self.cgroups.clone(),
-                    self.cgroup_mount_root(cx),
-                ))
+                Box::new(crate::fs::CgroupFs::new(self.cgroups.clone(), root))
             }
             "devpts" | "mqueue" | "securityfs" | "debugfs" | "tracefs" | "bpf" | "fusectl"
             | "configfs" | "pstore" | "efivarfs" | "binfmt_misc" | "hugetlbfs" | "autofs"
@@ -296,6 +297,11 @@ impl Kernel {
                 cwds.push(p.info.fs);
             }
         }
+        // Threads sharing a table should move it exactly once.
+        files.sort_unstable();
+        files.dedup();
+        cwds.sort_unstable();
+        cwds.dedup();
         for f in files {
             if let Some(Some(table)) = sh.file_tables.get_mut(f) {
                 table.rewrite_paths(&|p| map.translate(p));
@@ -304,6 +310,7 @@ impl Kernel {
         for c in cwds {
             if let Some(Some(fs)) = sh.cwd_tables.get_mut(c) {
                 fs.cwd = moved(&fs.cwd);
+                fs.root = moved(&fs.root);
             }
         }
         0
@@ -355,6 +362,15 @@ impl Kernel {
             Err(e) => return io_errno(&e),
         };
         let ns = cx.cur.ns.mnt;
+        // A chroot inside the detached tree still names the original
+        // directory, even if the same path exists on the layer underneath.
+        // The namespace root stays at / when dropping a stacked old root.
+        let move_root = |root: &mut String| {
+            if root != "/" {
+                *root = moved.translate(root);
+            }
+        };
+        move_root(&mut cx.cur.root);
         cx.cur.cwd = moved.translate(&cx.cur.cwd);
         cx.cur.fds.rewrite_paths(&|p| moved.translate(p));
         let (mut files, mut cwds) = (Vec::new(), Vec::new());
@@ -372,6 +388,7 @@ impl Kernel {
         for c in cwds {
             if let Some(Some(fs)) = sh.cwd_tables.get_mut(c) {
                 fs.cwd = moved.translate(&fs.cwd);
+                move_root(&mut fs.root);
             }
         }
         Self::collect_unused_hidden_mounts(sh, cx, &mut vfs);
@@ -388,7 +405,11 @@ impl Kernel {
                 Fd::File { path, .. } | Fd::Dir { path, .. } => Some(path.as_str()),
                 _ => None,
             });
-        let dirs = sh.cwd_tables.iter().flatten().map(|fs| fs.cwd.as_str());
+        let dirs = sh
+            .cwd_tables
+            .iter()
+            .flatten()
+            .flat_map(|fs| [fs.cwd.as_str(), fs.root.as_str()]);
         let map_paths: Vec<String> = sh
             .procs
             .iter()
@@ -405,7 +426,7 @@ impl Kernel {
         let in_use: Vec<&str> = open
             .chain(dirs)
             .chain(map_paths.iter().map(String::as_str))
-            .chain([cx.cur.cwd.as_str()])
+            .chain([cx.cur.cwd.as_str(), cx.cur.root.as_str()])
             .collect();
         vfs.collect_detached(&in_use);
     }

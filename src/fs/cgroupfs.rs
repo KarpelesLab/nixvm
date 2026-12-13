@@ -1340,11 +1340,17 @@ impl CgroupTree {
     /// Cgroup namespace `ns`'s root.
     #[must_use]
     pub fn ns_root(&self, ns: u32) -> u32 {
-        self.ns_roots
-            .get(&ns)
-            .copied()
-            .filter(|n| self.nodes.contains_key(n))
-            .unwrap_or(ROOT)
+        self.live_ns_root(ns).unwrap_or(ROOT)
+    }
+
+    /// Mounts and migrations need a live namespace root. Only the initial
+    /// namespace has an implicit root. Removing a delegated subtree must
+    /// never turn a reference to its namespace into access to the whole tree.
+    pub(crate) fn live_ns_root(&self, ns: u32) -> Option<u32> {
+        if ns == 0 {
+            return Some(ROOT);
+        }
+        self.ns_roots.get(&ns).copied().filter(|n| self.exists(*n))
     }
 
     /// Record a new cgroup namespace rooted at `node`.
@@ -2529,6 +2535,18 @@ mod tests {
         t.rmdir(a).unwrap();
         assert_eq!(t.type_name(d), "domain");
         assert_eq!(t.type_name(b), "domain");
+    }
+
+    #[test]
+    fn removed_namespace_roots_do_not_grant_access_to_the_global_tree() {
+        let tree = CgroupTree::shared();
+        let mut t = tree.lock().unwrap();
+        let node = t.mkdir(ROOT, "sub", 0, 0).unwrap();
+        t.set_ns_root(1, node);
+        assert_eq!(t.live_ns_root(1), Some(node));
+        t.rmdir(node).unwrap();
+        assert_eq!(t.live_ns_root(0), Some(ROOT));
+        assert_eq!(t.live_ns_root(1), None);
     }
 
     #[test]

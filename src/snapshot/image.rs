@@ -1748,6 +1748,7 @@ record! {
         10 => master: u32,
         11 => unbindable: bool,
         12 => lock_read_only: bool,
+        13 => lock_from_master: bool,
     }
 }
 

@@ -794,6 +794,19 @@ int main(void) {
   }
   CHECK(c > 0);
   CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  /* Inheriting a directory fd does not delegate its cgroup or make it a
+   * member of a fresh cgroup namespace rooted in the sibling "self". */
+  for (int in_ns = 0; in_ns < 2; ++in_ns) {
+    c = fork();
+    if (!c) {
+      if (in_ns ? unshare(CLONE_NEWCGROUP) : setuid(1234)) _exit(1);
+      int pid = syscall(SYS_clone3, &ca, sizeof ca);
+      if (!pid) _exit(2);
+      if (pid > 0) { waitpid(pid, 0, 0); _exit(3); }
+      _exit(errno == (in_ns ? ENOENT : EACCES) ? 0 : 4);
+    }
+    CHECK(c > 0 && waitpid(c, &st, 0) == c && st == 0);
+  }
   close(dfd);
   CHECK(rmdir(into) == 0);
   puts("CLONE_INTO_CGROUP: ok");

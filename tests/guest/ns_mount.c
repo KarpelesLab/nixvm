@@ -108,6 +108,31 @@ static int t_shared_files(void) {
   close(file);
   return fails;
 }
+static int t_detached_chroot(void) {
+  CHECK(!unshare(CLONE_NEWNS) && !mount(0, "/", 0, MS_REC | MS_PRIVATE, 0),
+        "private namespace for the chroot");
+  put(B "/m/outside", "outside");
+  CHECK(!mount("tmpfs", B "/m", "tmpfs", 0, 0), "cover the outer directory");
+  put(B "/m/inside", "inside");
+  int ready[2], go[2], status = 0;
+  CHECK(!pipe(ready) && !pipe(go), "coordinate the mount change");
+  pid_t c = fork();
+  if (!c) {
+    close(ready[0]); close(go[1]);
+    /* Leave cwd outside. Only the chroot holds the detached mount. */
+    if (chroot(B "/m") || !exists("/inside")) _exit(1);
+    char x;
+    if (write(ready[1], "r", 1) != 1 || read(go[0], &x, 1) != 1) _exit(2);
+    _exit(exists("/inside") && !exists("/outside") ? 0 : 3);
+  }
+  close(ready[1]); close(go[0]);
+  char x;
+  CHECK(c > 0 && read(ready[0], &x, 1) == 1, "another process is rooted in the mount");
+  CHECK(!umount2(B "/m", MNT_DETACH) && exists(B "/m/outside"), "detach the covering mount");
+  CHECK(write(go[1], "g", 1) == 1 && waitpid(c, &status, 0) == c && !status,
+        "the chroot remains on the detached filesystem (%d)", status);
+  return fails;
+}
 static int t_pivot_dotdot(void) {
   unshare(CLONE_NEWNS); mount(0, "/", 0, MS_REC | MS_PRIVATE, 0); mount("tmpfs", B "/new", "tmpfs", 0, 0); put(B "/new/mark", "m"); chdir(B "/new");
   CHECK(!syscall(SYS_pivot_root, ".", "."), "pivot_root(., .) (%d)", errno); CHECK(!umount2(".", MNT_DETACH), "detach what's stacked on top"); chdir("/"); CHECK(exists("/mark"), "the new root is what's left"); CHECK(!exists("/etc") && !exists("/tmp"), "nothing of the old one");
@@ -190,7 +215,7 @@ int main(void) {
   in_child(t_bind); CHECK(!exists(B "/dst/f"), "binds stayed in their namespace"); CHECK(exists(B "/src/f"), "the file itself persists, it's the same filesystem");
   in_child(t_chroot); CHECK(exists(B "/secret"), "the jail didn't affect this process");
   in_child(t_chroot_fd); in_child(t_pivot); in_child(t_pivot_dotdot); CHECK(exists(B "/marker"), "pivots stayed in their namespaces");
-  in_child(t_shared_files); in_child(t_setns_helper); in_child(t_unix); in_child(t_propagation);
+  in_child(t_detached_chroot); in_child(t_shared_files); in_child(t_setns_helper); in_child(t_unix); in_child(t_propagation);
   /* Clone */
   fflush(stdout); pid_t c = syscall(SYS_clone, CLONE_NEWNS | SIGCHLD, 0, 0, 0, 0); if (!c) { mount(0, "/", 0, MS_REC | MS_PRIVATE, 0); mount("tmpfs", B "/m", "tmpfs", 0, 0); put(B "/m/via-clone", "x"); _exit(exists(B "/m/via-clone") ? 0 : 1); } waitpid(c, &st, 0); CHECK(WIFEXITED(st) && !WEXITSTATUS(st) && !exists(B "/m/via-clone"), "clone(CLONE_NEWNS) works the same (%#x)", st);
   puts(fails ? "SOME FAILED" : "PASS"); return fails != 0;

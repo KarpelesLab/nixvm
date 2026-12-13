@@ -40,6 +40,9 @@ struct Mount {
     /// A bind of an inherited read-only mount can be detached, but it
     /// still cannot be made writable (Linux MNT_LOCK_READONLY).
     lock_read_only: bool,
+    /// Propagation arrives from a more privileged namespace. A bind of
+    /// this slave can be removed, but it still receives locked submounts.
+    lock_from_master: bool,
     /// Which pivot this mount was the old root's side of, 0 if none. After
     /// `pivot_root(".", ".")` an old root is stacked on the new one, and detaching
     /// it must take only its own mounts.
@@ -75,6 +78,7 @@ impl Mount {
             read_only: false,
             locked: false,
             lock_read_only: false,
+            lock_from_master: false,
             pivot_side: 0,
             peer: 0,
             master: 0,
@@ -173,6 +177,7 @@ pub(crate) struct MountRecord {
     pub read_only: bool,
     pub locked: bool,
     pub lock_read_only: bool,
+    pub lock_from_master: bool,
     pub pivot_side: u32,
     pub peer: u32,
     pub master: u32,
@@ -267,6 +272,7 @@ impl MountTable {
                     read_only: m.read_only,
                     locked: m.locked,
                     lock_read_only: m.lock_read_only,
+                    lock_from_master: m.lock_from_master,
                     pivot_side: m.pivot_side,
                     peer: m.peer,
                     master: m.master,
@@ -319,6 +325,7 @@ impl MountTable {
                 read_only: r.read_only,
                 locked: r.locked,
                 lock_read_only: r.lock_read_only,
+                lock_from_master: r.lock_from_master,
                 pivot_side: r.pivot_side,
                 peer: r.peer,
                 master: r.master,
@@ -409,14 +416,14 @@ impl MountTable {
         };
         if lock_inherited {
             for m in &mut copy {
-                // Allow pivoting away from the root, but preserve its mode.
-                m.locked |= m.point != "/";
+                m.locked = true;
                 m.lock_read_only |= m.read_only;
                 // What was shared reaches it only one way: it's a slave here.
                 if m.peer != 0 {
                     m.master = m.peer;
                     m.peer = 0;
                 }
+                m.lock_from_master = m.master != 0;
             }
         }
         self.parked.insert(new, copy);
@@ -453,7 +460,9 @@ impl MountTable {
             locked: false,
             ..self.mount_ref(i).clone()
         }];
-        for m in &self.mounts {
+        // A mount on top of a directory hides its former submounts. Those
+        // are attached to the lower layer, not to the tree being copied.
+        for m in self.mounts.iter().skip(i.saturating_add(1)) {
             if m.point == source
                 || !path_has_prefix(&m.point, &source)
                 || detached_root(&m.point).is_some()
@@ -483,28 +492,30 @@ impl MountTable {
         self.forget_resolved();
         let from = normalize(from);
         let to = normalize(to);
-        let top = self
-            .mounts
-            .iter()
-            .rposition(|m| m.point == from)
-            .ok_or_else(einval)?;
-        if self.mounts[top].locked {
+        let top = self.top_at(&from).ok_or_else(einval)?;
+        if self.mounts[top].locked || path_has_prefix(&to, &from) {
             return Err(einval());
         }
-        // Leave underlying mounts in place when moving a stacked mount.
-        for m in &mut self.mounts[top..] {
+        // Only move the top layer and its descendants, stacking them above
+        // any mounts already at the destination.
+        let mut moved = Vec::new();
+        for mut m in self.mounts.split_off(top) {
             if path_has_prefix(&m.point, &from) {
                 m.point = normalize(&format!("{to}/{}", relative_to(&m.point, &from)));
+                moved.push(m);
+            } else {
+                self.mounts.push(m);
             }
         }
+        self.mounts.extend(moved);
         Ok(())
     }
 
     /// Set whether writes through the mount at `point` are refused.
     pub fn set_read_only(&mut self, point: &str, read_only: bool) -> io::Result<()> {
         let point = normalize(point);
-        let m = self.mounts.iter_mut().rfind(|m| m.point == point);
-        let m = m.ok_or_else(einval)?;
+        let i = self.top_at(&point).ok_or_else(einval)?;
+        let m = &mut self.mounts[i];
         if m.lock_read_only && !read_only {
             return Err(io::Error::from_raw_os_error(1)); // EPERM
         }
@@ -515,8 +526,14 @@ impl MountTable {
     /// Whether a mount sits at exactly `point`.
     #[must_use]
     pub fn is_mount_point(&self, point: &str) -> bool {
-        let point = normalize(point);
-        self.mounts.iter().any(|m| m.point == point)
+        self.top_at(&normalize(point)).is_some()
+    }
+
+    /// The visible mount at exactly this path. A matching entry beneath an
+    /// overmounted ancestor can't be addressed through the new tree.
+    fn top_at(&self, point: &str) -> Option<usize> {
+        self.best_mount(point)
+            .filter(|&i| i != GLOBAL && self.mounts[i].point == point)
     }
 
     /// `pivot_root`: make `new_root` the root, moving the old root to `put_old`
@@ -526,10 +543,7 @@ impl MountTable {
         self.forget_resolved();
         let new_root = normalize(new_root);
         let put_old = normalize(put_old);
-        if !self.is_mount_point(&new_root)
-            || !path_has_prefix(&put_old, &new_root)
-            || new_root == "/"
-        {
+        if !path_has_prefix(&put_old, &new_root) || new_root == "/" {
             return Err(einval());
         }
         let map = PivotMap {
@@ -539,13 +553,14 @@ impl MountTable {
         // The new root is the mount on top at that path, with what's been mounted
         // on it since. Anything earlier at or below the path is hidden beneath it,
         // and goes with the old root.
-        let top = self
-            .mounts
-            .iter()
-            .rposition(|m| m.point == new_root)
-            .ok_or_else(einval)?;
+        let top = self.top_at(&new_root).ok_or_else(einval)?;
         if self.mounts[top].locked {
             return Err(einval());
+        }
+        // A less privileged namespace may discard the old root as a unit.
+        // Keep any inherited mounts stacked over it locked to that root.
+        if let Some(root) = self.mounts.iter_mut().find(|m| m.point == "/") {
+            root.locked = false;
         }
         self.pivots += 1;
         let (mut kept, mut old) = (Vec::new(), Vec::new());
@@ -801,7 +816,14 @@ impl MountTable {
         }
         let m = Mount::new(normalize(&point.into()), fs, false);
         self.register(&m);
-        self.mounts.push(m);
+        // Embedder mounts can be supplied in any order. Put parents first
+        // so the last matching mount is the deepest. Guest mounts instead
+        // stack in syscall order and can cover an entire existing subtree.
+        let at = self
+            .mounts
+            .iter()
+            .position(|old| old.point != m.point && path_has_prefix(&old.point, &m.point));
+        self.mounts.insert(at.unwrap_or(self.mounts.len()), m);
     }
 
     /// Give a newly mounted filesystem its device: the disk it registers, if
@@ -929,6 +951,7 @@ impl MountTable {
                     };
                     let point = normalize(&format!("{}/{at_target}", target.point));
                     for (k, m) in tree.iter().enumerate() {
+                        let inherited = target.lock_from_master && masters[k] != 0;
                         copies.push((
                             ns,
                             Mount {
@@ -937,8 +960,9 @@ impl MountTable {
                                     relative_to(&m.point, &top_point)
                                 )),
                                 guest: true,
-                                locked: m.locked || target.locked,
-                                lock_read_only: m.lock_read_only || (target.locked && m.read_only),
+                                locked: m.locked || inherited,
+                                lock_read_only: m.lock_read_only || (inherited && m.read_only),
+                                lock_from_master: m.lock_from_master || inherited,
                                 pivot_side: target.pivot_side,
                                 peer: peers[k],
                                 master: masters[k],
@@ -1005,15 +1029,7 @@ impl MountTable {
     fn propagate_unmount(&mut self, i: usize) {
         self.forget_resolved();
         let gone = self.mounts[i].clone();
-        let parent = self
-            .mounts
-            .iter()
-            .enumerate()
-            .filter(|&(j, m)| {
-                j != i && path_has_prefix(&gone.point, &m.point) && m.point != gone.point
-            })
-            .max_by_key(|&(j, m)| (m.point.len(), j))
-            .map(|(_, m)| m.clone());
+        let parent = Self::owner(&self.mounts[..i], &gone.point).map(|j| self.mounts[j].clone());
         let Some(parent) = parent.filter(|p| p.peer != 0) else {
             return;
         };
@@ -1030,15 +1046,14 @@ impl MountTable {
             };
             let point = normalize(&format!("{}/{below}", target.point));
             let list = self.list_mut(ns);
-            let busy = list
-                .iter()
-                .any(|m| m.point != point && path_has_prefix(&m.point, &point));
-            if busy {
+            let Some(k) = Self::owner(list, &point) else {
                 continue;
-            }
-            if let Some(k) = list
-                .iter()
-                .rposition(|m| m.point == point && Arc::ptr_eq(&m.fs, &gone.fs))
+            };
+            if list[k].point == point
+                && Arc::ptr_eq(&list[k].fs, &gone.fs)
+                && !list[k + 1..]
+                    .iter()
+                    .any(|m| path_has_prefix(&m.point, &point))
             {
                 list.remove(k);
             }
@@ -1080,10 +1095,10 @@ impl MountTable {
         recursive: bool,
     ) -> io::Result<()> {
         let point = normalize(point);
-        let Some(top) = self.mounts.iter().rposition(|m| m.point == point) else {
+        let Some(top) = self.top_at(&point) else {
             return Err(einval());
         };
-        let targets: Vec<usize> = (0..self.mounts.len())
+        let targets: Vec<usize> = (top..self.mounts.len())
             .filter(|&i| {
                 i == top
                     || (recursive
@@ -1102,10 +1117,12 @@ impl MountTable {
                 Propagation::Private => {
                     let m = &mut self.mounts[i];
                     (m.peer, m.master, m.unbindable) = (0, 0, false);
+                    m.lock_from_master = false;
                 }
                 Propagation::Unbindable => {
                     let m = &mut self.mounts[i];
                     (m.peer, m.master, m.unbindable) = (0, 0, true);
+                    m.lock_from_master = false;
                 }
                 Propagation::Slave => {
                     // A shared mount becomes a slave of the group it leaves, if
@@ -1137,7 +1154,7 @@ impl MountTable {
     pub fn unmount(&mut self, point: &str, detach: bool) -> io::Result<Option<PathMove>> {
         self.forget_resolved();
         let point = normalize(point);
-        let Some(i) = self.mounts.iter().rposition(|m| m.point == point) else {
+        let Some(i) = self.top_at(&point) else {
             return Err(einval());
         };
         if self.mounts[i].locked {
@@ -1148,25 +1165,19 @@ impl MountTable {
         if !self.mounts[i].guest && self.current == 0 {
             return Err(io::Error::from_raw_os_error(16)); // EBUSY
         }
-        self.propagate_unmount(i);
-        let i = self
-            .mounts
-            .iter()
-            .rposition(|m| m.point == point)
-            .ok_or_else(einval)?;
-        let side = self.mounts[i].pivot_side;
-        let child = |m: &Mount| {
-            m.point != point
-                && m.pivot_side == side
-                && detached_root(&m.point).is_none()
-                && path_has_prefix(&m.point, &point)
-        };
-        let has_children = self.mounts.iter().any(child);
-        if has_children && !detach {
+        let child =
+            |m: &Mount| detached_root(&m.point).is_none() && path_has_prefix(&m.point, &point);
+        // Earlier descendants are attached to the covered layer. Including
+        // them here would let detaching an overmount remove inherited locks.
+        if !detach && self.mounts[i + 1..].iter().any(child) {
             return Err(io::Error::from_raw_os_error(16)); // EBUSY
         }
-        let gone = self.mounts.remove(i);
+        // A failed unmount must leave peers intact. Propagation can remove a
+        // peer earlier in this same namespace, so find our index again.
+        self.propagate_unmount(i);
+        let i = self.top_at(&point).ok_or_else(einval)?;
         if !detach {
+            self.mounts.remove(i);
             return Ok(None);
         }
         // Linux keeps a detached mount alive for anything still using it. Paths are
@@ -1174,15 +1185,11 @@ impl MountTable {
         // the guest has no NUL in it), for the caller to send those users after it.
         let hidden = format!("/{DETACHED_MARK}{}", self.detached);
         self.detached += 1;
-        for m in &mut self.mounts {
+        for m in &mut self.mounts[i..] {
             if child(m) {
                 m.point = normalize(&format!("{hidden}/{}", relative_to(&m.point, &point)));
             }
         }
-        self.mounts.push(Mount {
-            point: hidden.clone(),
-            ..gone
-        });
         Ok(Some(PathMove {
             from: point,
             to: hidden,
@@ -1214,15 +1221,6 @@ impl MountTable {
         let Some(source) = self.parked.get(&from) else {
             return vec![None; paths.len()];
         };
-        // The longest-prefix mount for each path, among `from`'s.
-        let owner = |path: &str| {
-            source
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| path_has_prefix(path, &m.point))
-                .max_by_key(|(i, m)| (m.point.len(), *i))
-                .map(|(i, _)| i)
-        };
         let mut carried: BTreeMap<usize, String> = BTreeMap::new();
         let mut added = Vec::new();
         let mut out = Vec::with_capacity(paths.len());
@@ -1232,7 +1230,7 @@ impl MountTable {
                 out.push(Some(path));
                 continue;
             }
-            let Some(i) = owner(&path) else {
+            let Some(i) = Self::owner(source, &path) else {
                 out.push(None);
                 continue;
             };
@@ -1287,7 +1285,15 @@ impl MountTable {
         }
     }
 
-    /// Index of the longest-prefix mount owning `abs_path`.
+    /// A later mount over any ancestor hides the earlier tree, including
+    /// its more specific mount points. A detached tree has its own root.
+    fn owner(mounts: &[Mount], path: &str) -> Option<usize> {
+        mounts.iter().rposition(|m| {
+            path_has_prefix(path, &m.point) && (m.point != "/" || detached_root(path).is_none())
+        })
+    }
+
+    /// Index of the visible mount owning `abs_path`.
     ///
     /// `abs_path` must already be normalized (callers go through [`resolve`]
     /// or normalize explicitly, e.g. [`rename`]) so that prefix matching
@@ -1300,19 +1306,11 @@ impl MountTable {
         if self.global.is_some() && path_has_prefix(abs_path, GLOBAL_DIR) {
             return Some(GLOBAL);
         }
-        let mut best: Option<usize> = None;
-        let mut best_len = 0usize;
-        for (i, m) in self.mounts.iter().enumerate() {
-            if path_has_prefix(abs_path, &m.point) && m.point.len() >= best_len {
-                best = Some(i);
-                best_len = m.point.len();
-            }
-        }
-        best
+        Self::owner(&self.mounts, abs_path)
     }
 
     /// Find the backend owning `abs_path` and the path relative to its mount
-    /// point. Returns the longest matching mount.
+    /// point. Returns the visible matching mount.
     ///
     /// `abs_path` is defensively normalized here (collapsing `//`, resolving
     /// `.`/`..` lexically without escaping `/`, and dropping any trailing
@@ -2327,15 +2325,109 @@ mod tests {
     #[test]
     fn longest_prefix_picks_deepest_mount() {
         let mut table = MountTable::new();
+        table.mount("/dev/pts", tagged("pts"));
         table.mount("/", tagged("root"));
         table.mount("/dev", tagged("dev"));
-        table.mount("/dev/pts", tagged("pts"));
 
         assert_eq!(route(&mut table, "/etc/passwd"), "root:etc/passwd");
         assert_eq!(route(&mut table, "/dev/console"), "dev:console");
         assert_eq!(route(&mut table, "/dev/pts/0"), "pts:0");
         // Mount order shouldn't matter for the longest-prefix outcome.
         assert_eq!(route(&mut table, "/dev/pts"), "pts:");
+    }
+
+    #[test]
+    fn a_guest_overmount_covers_prior_submounts_until_it_leaves() {
+        let mut t = MountTable::new();
+        t.mount("/", tagged("root"));
+        t.mount("/a/locked", tagged("locked"));
+        t.copy_namespace(0, 1, true);
+        t.enter(1, "/");
+        for lazy in [false, true] {
+            t.mount_guest("/a", tagged("top"));
+            assert_eq!(route(&mut t, "/a/locked"), "top:locked");
+            assert!(!t.is_mount_point("/a/locked"));
+            assert!(t.set_read_only("/a/locked", true).is_err());
+            t.bind("/a", "/b", false).unwrap();
+            assert_eq!(route(&mut t, "/b/locked"), "top:locked");
+            t.unmount("/b", false).unwrap();
+            t.bind("/a", "/b", true).unwrap();
+            assert_eq!(route(&mut t, "/b/locked"), "top:locked");
+            t.unmount("/b", false).unwrap();
+            t.unmount("/a", lazy).unwrap();
+            assert_eq!(route(&mut t, "/a/locked"), "locked:");
+            assert_eq!(
+                t.unmount("/a/locked", true).unwrap_err().raw_os_error(),
+                Some(22)
+            );
+        }
+    }
+
+    #[test]
+    fn moving_a_mount_stacks_it_above_the_destination() {
+        let mut t = MountTable::new();
+        t.mount("/", tagged("root"));
+        t.mount_guest("/a", tagged("source"));
+        t.mount_guest("/a/sub", tagged("sub"));
+        t.mount_guest("/b", tagged("dest"));
+        t.mount_guest("/b/inner", tagged("inner"));
+        assert!(t.move_mount("/a", "/a/sub").is_err());
+        t.move_mount("/a", "/b").unwrap();
+        assert_eq!(route(&mut t, "/b"), "source:");
+        assert_eq!(route(&mut t, "/b/sub"), "sub:");
+        assert_eq!(route(&mut t, "/b/inner"), "source:inner");
+        let detached = t.unmount("/b", true).unwrap().unwrap();
+        assert_eq!(route(&mut t, &detached.translate("/b/sub")), "sub:");
+        assert_eq!(route(&mut t, "/b/inner"), "inner:");
+    }
+
+    #[test]
+    fn a_busy_unmount_leaves_the_peers_copy_in_place() {
+        let mut t = MountTable::new();
+        t.mount("/", tagged("root"));
+        t.mount_guest("/a", tagged("a"));
+        t.set_propagation("/a", Propagation::Shared, false).unwrap();
+        t.bind("/a", "/b", false).unwrap();
+        t.mount_guest("/a/m", tagged("shared"));
+        t.set_propagation("/a/m", Propagation::Private, false)
+            .unwrap();
+        t.mount_guest("/a/m/n", tagged("child"));
+        assert_eq!(
+            t.unmount("/a/m", false).unwrap_err().raw_os_error(),
+            Some(16)
+        );
+        assert_eq!(route(&mut t, "/b/m"), "shared:");
+        t.unmount("/a/m/n", false).unwrap();
+        t.unmount("/a/m", false).unwrap();
+        assert_eq!(route(&mut t, "/b/m"), "a:m");
+    }
+
+    #[test]
+    fn propagation_into_an_inherited_root_locks_new_read_only_mounts() {
+        let mut t = MountTable::new();
+        t.mount("/", tagged("root"));
+        t.set_propagation("/", Propagation::Shared, false).unwrap();
+        t.copy_namespace(0, 1, true);
+        t.enter(1, "/");
+        t.bind("/", "/copy", false).unwrap();
+        // Both the inherited root and its removable alias still receive
+        // the master's locked mounts after restoring the mount table.
+        let snap = t.snapshot_tables();
+        let mut t = MountTable::new();
+        t.restore_tables(vec![Some(tagged("root"))], &snap.mounts, snap.counters)
+            .unwrap();
+        t.mount_guest_with_mode("/a", tagged("a"), true);
+        t.enter(1, "/");
+        for path in ["/a", "/copy/a"] {
+            assert_eq!(route(&mut t, path), "a:");
+            assert!(t.set_read_only(path, false).is_err());
+            assert!(t.unmount(path, true).is_err());
+        }
+        t.unmount("/copy", true).unwrap();
+        t.mount_guest("/b", tagged("new-root"));
+        t.pivot_root("/b", "/b").unwrap();
+        t.unmount("/", true).unwrap();
+        assert_eq!(route(&mut t, "/a"), "new-root:a");
     }
 
     #[test]
