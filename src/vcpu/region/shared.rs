@@ -144,9 +144,6 @@ impl Region {
             let _ = unsafe { oscall::raw::linux::syscall!(MADVISE, ptr, end - start, MADV_REMOVE) };
         }
     }
-
-    #[cfg(not(nixvm_linux))]
-    pub(super) fn discard_shared(&self, _off: usize, _len: usize) {}
 }
 
 /// Over-reserve address space, then place the mapping inside it. Padding

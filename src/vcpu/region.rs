@@ -358,6 +358,8 @@ impl Region {
         );
         #[cfg(any(unix, nixvm_linux))]
         if self.shared_fd().is_some() {
+            // Only Linux has a discard operation for our shared backing.
+            #[cfg(nixvm_linux)]
             self.discard_shared(off, len);
         } else {
             sys::discard(self.ptr.wrapping_add(off), len);
