@@ -1,4 +1,4 @@
-//! Self-update from GitHub releases, on demand (`nixvm update`).
+//! Self-update from GitHub releases, on demand.
 //!
 //! Official builds are made by the release workflow, which sets
 //! `NIXVM_RELEASE_TARGET` at compile time to the platform of the archive they
@@ -16,9 +16,13 @@
 //! 3. writes that next to the running executable (same permissions, synced
 //!    to disk), runs it with `--version` and requires the exact version line
 //!    it should print (`nixvm <version> (<target>)`);
-//! 4. renames it over the executable: atomic, so the path holds the old
+//! 4. renames it over the executable atomically, so the path holds the old
 //!    binary or the new one, never half of one. The running process keeps
-//!    its own copy; the new one takes effect on the next run.
+//!    its own copy. The new one takes effect on the next run.
+//!
+//! For a live handoff, [`prepare`] stops before step 4. The caller can start
+//! the staged executable and wait for successful restore before calling
+//! [`Prepared::commit`]. Dropping the update discards the staged executable.
 //!
 //! The bytes are installed as shipped, so the macOS binary keeps its
 //! embedded code signature (with the hypervisor entitlement); a fresh file
@@ -28,7 +32,7 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -219,83 +223,193 @@ pub fn fetch_binary(
     Ok(binary.to_vec())
 }
 
-/// Put `binary` in place of the executable at `exe`: write it to a temporary
-/// file next to it (with `exe`'s permissions, synced to disk), check that
-/// `<it> --version` prints exactly `expect`, then rename it over `exe` and
-/// sync the directory. On any failure the temporary file is removed and
-/// `exe` is left as it was.
-pub fn install(exe: &Path, binary: &[u8], expect: &str) -> Result<(), String> {
-    let dir = exe
-        .parent()
-        .ok_or_else(|| format!("{} has no directory", exe.display()))?;
-    let name = exe
-        .file_name()
-        .ok_or_else(|| format!("{} has no file name", exe.display()))?;
-    let meta = fs::metadata(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
-    let tmp = dir.join(format!(
-        ".{}.update-{}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&tmp); // a leftover of an earlier run of this pid
+/// Keep each path's file open to prevent inode reuse. Commit can lock the
+/// original installation without creating a persistent lock file.
+#[derive(Debug)]
+struct TrackedFile {
+    path: PathBuf,
+    file: fs::File,
+    metadata: fs::Metadata,
+}
 
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(any(unix, nixvm_linux))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o700);
-    }
-    let mut file = match opts.open(&tmp) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Err(format!(
-                "can't write to {} (permission denied): run `nixvm update` as a user \
-                 who can replace {}",
-                dir.display(),
-                exe.display()
-            ));
+impl TrackedFile {
+    fn open(exe: &Path) -> Result<Self, String> {
+        let fail = |e| format!("{}: {e}", exe.display());
+        let path = std::path::absolute(exe).map_err(fail)?;
+        let metadata = fs::symlink_metadata(&path).map_err(fail)?;
+        if !metadata.is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
         }
-        Err(e) => return Err(format!("{}: {e}", tmp.display())),
-    };
+        let file = fs::File::open(&path).map_err(fail)?;
+        if !same_file(&file.metadata().map_err(fail)?, &metadata) {
+            return Err(format!("{} changed during update", path.display()));
+        }
+        Ok(Self {
+            path,
+            file,
+            metadata,
+        })
+    }
 
-    let result = (|| {
+    fn stage(self, binary: &[u8], expect: &str) -> Result<Staged, String> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+        let exe = &self.path;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| format!("{} has no directory", exe.display()))?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(any(unix, nixvm_linux))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o700);
+        }
+        // Multiple handoffs can be in flight in a single process. Never
+        // remove a stale name or a sibling update to make room for this one.
+        let (tmp, file) = loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!(".nixvm.update-{}-{n}", std::process::id()));
+            match opts.open(&tmp) {
+                Ok(file) => break (tmp, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    let why = match e.kind() {
+                        std::io::ErrorKind::PermissionDenied => "permission denied",
+                        std::io::ErrorKind::ReadOnlyFilesystem => "read-only filesystem",
+                        _ => return Err(format!("{}: {e}", tmp.display())),
+                    };
+                    return Err(format!(
+                        "can't write to {} ({why}): run `nixvm update` as a user \
+                         who can replace {}",
+                        dir.display(),
+                        exe.display()
+                    ));
+                }
+            }
+        };
+        let metadata = file.metadata().map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("{}: {e}", tmp.display())
+        })?;
+        let mut staged = Staged {
+            dest: self,
+            tmp: Self {
+                path: tmp,
+                file,
+                metadata,
+            },
+        };
+        let tmp = &staged.tmp.path;
+        let file = &mut staged.tmp.file;
         file.write_all(binary)
             .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-        // The old binary's permissions (it was executable: it's running),
-        // never more than rwx for everyone: no set-id bits carried over.
+        // Preserve executable permissions but never carry over set-id bits.
         #[cfg(any(unix, nixvm_linux))]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = (meta.permissions().mode() & 0o777) | 0o100;
+            let mode = (staged.dest.metadata.permissions().mode() & 0o777) | 0o100;
             file.set_permissions(fs::Permissions::from_mode(mode))
                 .map_err(|e| format!("{}: {e}", tmp.display()))?;
         }
-        #[cfg(not(any(unix, nixvm_linux)))]
-        let _ = &meta;
         file.sync_all()
             .map_err(|e| format!("syncing {}: {e}", tmp.display()))?;
-        drop(file);
-
-        // It must run here, and be what it says it is, before it replaces us.
-        let got = test_run(&tmp)?;
+        staged.tmp.metadata = file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        // Executing requires closing the writer. Retain a read handle
+        // throughout validation and the handoff, including cleanup.
+        *file = fs::File::open(tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        staged.tmp.check_unchanged()?;
+        let got = test_run(tmp)?;
         if got != expect {
             return Err(format!(
                 "the downloaded binary reports {got:?}, not {expect:?}; not installing it"
             ));
         }
-        fs::rename(&tmp, exe).map_err(|e| format!("replacing {}: {e}", exe.display()))?;
-        // Make the rename itself durable (best effort: not every OS lets a
-        // directory be synced).
-        if let Ok(d) = fs::File::open(dir) {
+        staged.tmp.check_unchanged()?;
+        staged.dest.check_unchanged()?;
+        Ok(staged)
+    }
+
+    fn check_unchanged(&self) -> Result<(), String> {
+        let path = &self.path;
+        let expected = &self.metadata;
+        let now = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let unchanged = same_file(&now, expected)
+            && now.is_file()
+            && now.len() == expected.len()
+            && now.modified().ok() == expected.modified().ok()
+            && now.permissions() == expected.permissions();
+        #[cfg(any(unix, nixvm_linux))]
+        let unchanged = {
+            use std::os::unix::fs::MetadataExt;
+            unchanged
+                && (now.ctime(), now.ctime_nsec()) == (expected.ctime(), expected.ctime_nsec())
+        };
+        if !unchanged {
+            return Err(format!(
+                "{} changed during update, refusing to install",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(unix, nixvm_linux))]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(any(unix, nixvm_linux)))]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.created().ok() == b.created().ok()
+}
+
+#[derive(Debug)]
+struct Staged {
+    dest: TrackedFile,
+    tmp: TrackedFile,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.tmp.path).is_ok_and(|m| same_file(&m, &self.tmp.metadata)) {
+            let _ = fs::remove_file(&self.tmp.path);
+        }
+    }
+}
+
+impl Staged {
+    fn commit(self) -> Result<(), String> {
+        let exe = &self.dest.path;
+        // Serialize the final check and rename across nixvm processes, never
+        // across network I/O or waiting for a child to restore.
+        self.dest
+            .file
+            .try_lock()
+            .map_err(|e| format!("locking {} for update: {e}", exe.display()))?;
+        self.tmp.check_unchanged()?;
+        self.dest.check_unchanged()?;
+        fs::rename(&self.tmp.path, exe).map_err(|e| format!("replacing {}: {e}", exe.display()))?;
+        // Best effort: some operating systems cannot sync directories.
+        if let Some(dir) = exe.parent()
+            && let Ok(d) = fs::File::open(dir)
+        {
             let _ = d.sync_all();
         }
         Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
     }
-    result
+}
+
+/// Write and sync `binary` beside `exe`, verify its `--version` output against
+/// `expect`, then atomically replace `exe`. Pass the resolved path of a
+/// readable executable in a trusted directory.
+pub fn install(exe: &Path, binary: &[u8], expect: &str) -> Result<(), String> {
+    TrackedFile::open(exe)?.stage(binary, expect)?.commit()
 }
 
 /// The first line `<bin> --version` prints, if it exits successfully within
@@ -361,6 +475,73 @@ pub enum Outcome {
     Installed { latest: Release },
 }
 
+/// A verified release ready to launch. Dropping it without committing
+/// removes the staged executable and leaves the current installation intact.
+#[derive(Debug)]
+#[must_use]
+pub struct Prepared {
+    staged: Staged,
+    version: Version,
+}
+
+impl Prepared {
+    /// Absolute path to the staged executable, valid until commit or drop.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.staged.tmp.path
+    }
+
+    /// The release version verified by running the staged executable.
+    #[must_use]
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    /// Atomically install this release if the original and staged files
+    /// are still unchanged. A failed commit also discards the staged file.
+    pub fn commit(self) -> Result<(), String> {
+        self.staged.commit()
+    }
+}
+
+fn prepare_release(
+    api: &str,
+    target: &str,
+    current: &str,
+    exe: &Path,
+    progress: &mut dyn FnMut(&str),
+) -> Result<(Release, Option<Prepared>), String> {
+    let current = Version::parse(current)
+        .ok_or_else(|| format!("this build's version {current:?} isn't a release version"))?;
+    // Capture before any network operation, but up-to-date checks do not
+    // require a readable or writable installation.
+    let dest = TrackedFile::open(exe);
+    let latest = latest_release(api)?;
+    let version = latest.version;
+    if version <= current {
+        return Ok((latest, None));
+    }
+    let dest = dest?;
+    progress(&format!("updating nixvm {current} to {version}"));
+    let binary = fetch_binary(&latest, target, progress)?;
+    let expect = version_line(&version.to_string(), Some(target));
+    let staged = dest.stage(&binary, &expect)?;
+    Ok((latest, Some(Prepared { staged, version })))
+}
+
+/// Download and verify a newer release, staging it beside `exe` for a live
+/// handoff. Returns `None` if the latest release is at or below `current`.
+/// As with [`install`], pass a resolved executable path in a trusted directory.
+pub fn prepare(
+    api: &str,
+    target: &str,
+    current: &str,
+    exe: &Path,
+    progress: &mut dyn FnMut(&str),
+) -> Result<Option<Prepared>, String> {
+    prepare_release(api, target, current, exe, progress).map(|(_, prepared)| prepared)
+}
+
 /// Update the executable at `exe`, an official build of `target` at version
 /// `current`, to the latest release from the API at `api`, if that's newer.
 pub fn update(
@@ -370,17 +551,13 @@ pub fn update(
     exe: &Path,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Outcome, String> {
-    let current = Version::parse(current)
-        .ok_or_else(|| format!("this build's version {current:?} isn't a release version"))?;
-    let latest = latest_release(api)?;
-    if latest.version <= current {
-        return Ok(Outcome::UpToDate { latest });
+    let (latest, prepared) = prepare_release(api, target, current, exe, progress)?;
+    if let Some(prepared) = prepared {
+        prepared.commit()?;
+        Ok(Outcome::Installed { latest })
+    } else {
+        Ok(Outcome::UpToDate { latest })
     }
-    progress(&format!("updating nixvm {current} to {}", latest.version));
-    let binary = fetch_binary(&latest, target, progress)?;
-    let expect = version_line(&latest.version.to_string(), Some(target));
-    install(exe, &binary, &expect)?;
-    Ok(Outcome::Installed { latest })
 }
 
 /// `GET url`, at most `limit` bytes; anything but a `200` is an error.
@@ -681,6 +858,121 @@ mod tests {
             }
         }));
         FakeGitHub { api, server }
+    }
+
+    #[test]
+    fn prepare_defers_install_until_commit() {
+        let dir = temp_dir("prepare");
+        let exe = dir.join("nixvm");
+        fs::write(&exe, "old").unwrap();
+        let target = "linux-x86_64";
+        let good = fake_binary(&version_line("0.0.12", Some(target)));
+        let archive = release_archive(&good);
+        let sums = format!(
+            "{}  nixvm-v0.0.12-{target}.tar.gz\n",
+            hex(&sha256_bytes(&archive))
+        );
+        let gh = fake_github("v0.0.12", target, archive, sums);
+        let prepare_at =
+            |current: &str| prepare(&gh.api, target, current, &exe, &mut |_| {}).unwrap();
+
+        for current in ["0.0.12", "0.1.0"] {
+            assert!(prepare_at(current).is_none());
+        }
+        assert_eq!(
+            gh.server.take_log(),
+            vec![format!("/repos/{REPO}/releases/latest"); 2]
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let pending = prepare_at("0.0.11").unwrap();
+        assert_eq!(pending.version(), Version(0, 0, 12));
+        assert_eq!(pending.path().parent(), Some(dir.as_path()));
+        assert_eq!(fs::read(pending.path()).unwrap(), good);
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+
+        // A failed restore can be abandoned independently of another handoff.
+        let abandoned = prepare_at("0.0.11").unwrap();
+        let other = abandoned.path().to_owned();
+        assert_ne!(pending.path(), other);
+        drop(abandoned);
+        assert!(!other.exists());
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+
+        pending.commit().unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), good);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Detect a concurrent installation during the download before a
+        // live VM has to stop.
+        let mut changed = false;
+        let err = prepare(&gh.api, target, "0.0.11", &exe, &mut |_| {
+            if !changed {
+                fs::write(&exe, "external").unwrap();
+                changed = true;
+            }
+        })
+        .unwrap_err();
+        assert!(err.contains("changed during update"), "{err}");
+        assert_eq!(fs::read(&exe).unwrap(), b"external");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_checks_both_paths_and_serializes_competing_installs() {
+        let dir = temp_dir("commit");
+        let exe = dir.join("nixvm");
+        fs::write(&exe, "old").unwrap();
+        let stage = |line: &str| {
+            TrackedFile::open(&exe)
+                .unwrap()
+                .stage(&fake_binary(line), line)
+                .unwrap()
+        };
+
+        let stale = stage("candidate");
+        let other = dir.join("other");
+        fs::write(&other, "new").unwrap();
+        fs::rename(&other, &exe).unwrap();
+        assert!(stale.commit().is_err());
+        assert_eq!(fs::read(&exe).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let stale = stage("candidate");
+        fs::write(&stale.tmp.path, "changed").unwrap();
+        assert!(stale.commit().is_err());
+        assert_eq!(fs::read(&exe).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Discarding a replaced staging path must preserve its new occupant.
+        let stale = stage("candidate");
+        let tmp = stale.tmp.path.clone();
+        fs::remove_file(&tmp).unwrap();
+        fs::write(&tmp, "external").unwrap();
+        assert!(stale.commit().is_err());
+        assert_eq!(fs::read(&tmp).unwrap(), b"external");
+        fs::remove_file(tmp).unwrap();
+
+        let a = stage("one");
+        let b = stage("two");
+        let barrier = std::sync::Barrier::new(2);
+        let run = |pending: Staged| {
+            barrier.wait();
+            pending.commit()
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run(a));
+            let second = run(b);
+            (worker.join().unwrap(), second)
+        });
+        assert_ne!(first.is_ok(), second.is_ok());
+        assert_eq!(
+            fs::read(&exe).unwrap(),
+            fake_binary(if first.is_ok() { "one" } else { "two" })
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
