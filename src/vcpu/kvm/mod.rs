@@ -223,7 +223,7 @@ mod tests {
         let mut v = backend
             .new_vcpu(base, base + 0x8000)
             .expect("create KVM vcpu");
-        match v.run(&mut mem).unwrap() {
+        match run_past_preemption(&mut v, &mut mem) {
             Exit::MemFault { addr, .. } => {
                 // The access is to an unmapped page (below the guest region), so
                 // it faults through the guest page tables now enforcing
@@ -256,7 +256,7 @@ mod tests {
                 .unwrap();
             let mut v = backend.new_vcpu(base, base + 0x8000).unwrap();
             assert!(
-                matches!(v.run(&mut mem).unwrap(), Exit::MemFault { .. }),
+                matches!(run_past_preemption(&mut v, &mut mem), Exit::MemFault { .. }),
                 "store into a read-only code page must fault"
             );
         }
@@ -274,7 +274,7 @@ mod tests {
             code.extend_from_slice(&[0xFF, 0xE0]); // jmp rax
             mem.write_init(base, &code).unwrap();
             let mut v = backend.new_vcpu(base, base + 0x1_0000).unwrap();
-            match v.run(&mut mem).unwrap() {
+            match run_past_preemption(&mut v, &mut mem) {
                 Exit::MemFault { addr, .. } => {
                     assert_eq!(
                         addr, data,
