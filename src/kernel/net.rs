@@ -2730,7 +2730,10 @@ impl Kernel {
         if let Kind::Listener { backlog, .. } = &mut net.socks[lidx].kind {
             backlog.push_back(sock);
         }
-        net.note_event(lidx);
+        // An accept and another connect can both happen between epoll
+        // scans. Even with the same readiness mask the listener has a
+        // new arrival, so an edge-triggered accept loop must run again.
+        net.bump_edge(lidx);
         // A nonblocking TCP connect can't report success synchronously: real
         // Linux returns EINPROGRESS and the socket becomes writable (POLLOUT)
         // with SO_ERROR==0 once the handshake finishes. This virtual pair is
