@@ -176,7 +176,7 @@ impl Net {
                     let i = saved
                         .handoff
                         .as_ref()
-                        .filter(|_| sock.netns == 0)
+                        .filter(|_| self.topology.has_gateway(sock.netns))
                         .ok_or_else(|| invalid("missing native TCP state"))?;
                     let p = h.peer;
                     h.conn = egress()?.adopt_tcp(p.ip, p.v6, p.port, &i.filters, fds.tcp(i)?)?;
@@ -194,7 +194,7 @@ impl Net {
                     let i = saved
                         .handoff
                         .as_ref()
-                        .filter(|_| sock.netns == 0 && d.icmp.is_none())
+                        .filter(|_| self.topology.has_gateway(sock.netns) && d.icmp.is_none())
                         .ok_or_else(|| invalid("missing native UDP state"))?;
                     let (v4, v6) = match i.local.as_slice() {
                         [v4] => (fds.udp(v4, false)?, None),

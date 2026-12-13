@@ -477,6 +477,13 @@ impl Kernel {
             live.mounts = vfs.listing();
             crate::fs::MountFs::attach_disks(&mut view, &vfs.disks());
         }
+        if matches!(
+            path,
+            "/proc/net/dev" | "/proc/net/route" | "/proc/sys/net/ipv4/ip_forward"
+        ) {
+            let (devices, routes) = self.net.lock().unwrap().proc_network(cx.cur.ns.net);
+            view.set_network(devices, routes, cx.cur.ns.net == 0);
+        }
         view.update_self(live);
         cx.proc_view = Some(std::sync::Arc::new(std::sync::Mutex::new(Box::new(view))));
         None

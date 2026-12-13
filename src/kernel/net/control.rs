@@ -235,8 +235,39 @@ impl Net {
     /// The socket table owns the host connections and datagram endpoints.
     /// Dropping only the backend would leave them usable indefinitely.
     fn reset_external(&mut self) {
+        self.reset_connections(true);
+    }
+
+    /// Link removal, detachment and route changes must not leave established
+    /// streams as a path between disconnected networks. Keep unrelated sockets
+    /// intact, including host sockets in other namespaces.
+    pub(super) fn reconcile_routes(&mut self) {
+        self.reset_connections(false);
+    }
+
+    fn reset_connections(&mut self, policy_change: bool) {
         for i in 0..self.socks.len() {
             let s = &self.socks[i];
+            if !policy_change {
+                match &s.kind {
+                    Kind::Host(h) if self.egress_to(i, &h.peer).is_none() => {}
+                    Kind::Dgram(d) if d.host.is_some() && !self.topology.has_gateway(s.netns) => {}
+                    Kind::Pair(p) if p.accepting_netns.is_some() && p.shut_wr != [true; 2] => {
+                        let Some(peer) = p.addrs[1] else {
+                            continue;
+                        };
+                        if !matches!(self.topology.path(s.netns,peer),super::bridge::Path::Local{ns,..} if Some(ns)==p.accepting_netns)
+                        {
+                            if let Kind::Pair(p) = &mut self.socks[i].kind {
+                                p.shut_wr = [true; 2];
+                            }
+                            self.bump_edge(i);
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
             let icmp = match &s.kind {
                 Kind::Dgram(d) if d.icmp.is_some() => self.open_icmp(s.netns, s.domain),
                 _ => None,

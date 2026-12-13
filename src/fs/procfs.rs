@@ -89,6 +89,7 @@ const PATHS: &[&str] = &[
     "sys/net/ipv4/tcp_rmem",
     "sys/net/ipv4/tcp_wmem",
     "sys/net/ipv4/ip_local_port_range",
+    "sys/net/ipv4/ip_forward",
     "sys/vm",
     "sys/vm/overcommit_memory",
     "sys/vm/max_map_count",
@@ -423,7 +424,7 @@ const NET_FILES: &[&str] = &[
 const SYS_NET_CORE_FILES: &[&str] = &["somaxconn"];
 
 /// Tunables exposed under `sys/net/ipv4/`.
-const SYS_NET_IPV4_FILES: &[&str] = &["tcp_rmem", "tcp_wmem", "ip_local_port_range"];
+const SYS_NET_IPV4_FILES: &[&str] = &["tcp_rmem", "tcp_wmem", "ip_local_port_range", "ip_forward"];
 
 /// Tunables exposed under `sys/vm/`.
 const SYS_VM_FILES: &[&str] = &["overcommit_memory", "max_map_count", "mmap_min_addr"];
@@ -948,6 +949,7 @@ pub struct ProcSelf {
 /// The synthesized `/proc` backend.
 #[derive(Debug)]
 pub struct ProcFs {
+    network: Option<(String, String, bool)>,
     data: ProcData,
     /// The VM's disks, for `partitions` and `diskstats`.
     disks: Option<super::blockdev::SharedDisks>,
@@ -968,6 +970,7 @@ impl ProcFs {
     #[must_use]
     pub fn new(ncpu: usize) -> Self {
         Self {
+            network: None,
             data: ProcData {
                 nproc: ncpu.max(1),
                 ..ProcData::default()
@@ -985,6 +988,11 @@ impl ProcFs {
         let mut fs = Self::new(res.cpus());
         fs.res = Some(res);
         fs
+    }
+
+    /// Install only the links and routes visible to this syscall's reader.
+    pub(crate) fn set_network(&mut self, devices: String, routes: String, forwarding: bool) {
+        self.network = Some((devices, routes, forwarding));
     }
 
     /// The CPUs online.
@@ -1239,6 +1247,14 @@ impl ProcFs {
             }
             _ => {}
         }
+        if let Some((dev, route, forwarding)) = &self.network {
+            match rel {
+                "net/dev" => return Some([NET_DEV, dev].concat().into_bytes()),
+                "net/route" => return Some([NET_ROUTE, route].concat().into_bytes()),
+                "sys/net/ipv4/ip_forward" if *forwarding => return Some(b"1\n".to_vec()),
+                _ => {}
+            }
+        }
         if let Some(bytes) = static_content(rel) {
             return Some(bytes.to_vec());
         }
@@ -1369,6 +1385,7 @@ fn static_content(rel: &str) -> Option<&'static [u8]> {
         "sys/net/ipv4/tcp_rmem" => TCP_RMEM,
         "sys/net/ipv4/tcp_wmem" => TCP_WMEM,
         "sys/net/ipv4/ip_local_port_range" => IP_LOCAL_PORT_RANGE,
+        "sys/net/ipv4/ip_forward" => "0\n",
         "sys/vm/overcommit_memory" => OVERCOMMIT_MEMORY,
         "sys/vm/max_map_count" => MAX_MAP_COUNT,
         "sys/vm/mmap_min_addr" => "65536\n",

@@ -786,6 +786,8 @@ record! {
         10 => link_override: Option<(u32, Vec<String>)>,
         /// A virtual packet link. Its sockets carry their own stream images.
         11 => tunnel: Option<TunnelImage>,
+        /// Bridges, virtual Ethernet pairs, interface addresses and static routes.
+        12 => topology: Option<NetworkTopologyImage>,
         // Keys 20-29: `AF_UNIX` (area ipc).
         /// Bound `AF_UNIX` datagram sockets by routing key.
         20 => dgram_paths: Vec<(String, u64)>,
@@ -793,6 +795,40 @@ record! {
         /// `SockImage::unix_bound_key`) that name a file, by the file's
         /// path: such a key is made again from the path on restore.
         21 => unix_paths: Vec<(String, UnixKeyImage)>,
+    }
+}
+
+record! {
+    pub struct NetworkTopologyImage {
+        1 => last_index: i32,
+        2 => links: Vec<EthernetImage>,
+        3 => routes: Vec<RouteImage>,
+    }
+}
+
+record! {
+    pub struct EthernetImage {
+        1 => index: i32,
+        2 => netns: u32,
+        3 => name: String,
+        /// Peer index for a veth, zero for a bridge.
+        4 => peer: i32,
+        /// Bridge index for a member port, zero otherwise.
+        5 => master: i32,
+        6 => mac: Bytes,
+        7 => up: bool,
+        8 => mtu: u32,
+        9 => txqlen: u32,
+        /// Four or sixteen address bytes and prefix length.
+        10 => addresses: Vec<(Bytes, u8)>,
+    }
+}
+
+record! {
+    pub struct RouteImage {
+        1 => index: i32,
+        2 => destination: (Bytes, u8),
+        3 => gateway: Option<Bytes>,
     }
 }
 
@@ -905,6 +941,9 @@ record! {
         8 => connect_pending: Vec<bool>,
         9 => cred: Vec<CredImage>,
         10 => sender: Vec<CredImage>,
+        /// For a connection across veth peers. Otherwise both ends are
+        /// in the socket's namespace.
+        11 => accepting_netns: Option<u32>,
         // Keys 20-29: `AF_UNIX` (area ipc).
         /// `SCM_RIGHTS` groups riding each end's data: bytes queued ahead
         /// of each group, and its descriptors.

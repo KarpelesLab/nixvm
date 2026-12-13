@@ -391,3 +391,49 @@ fn handoff_keeps_the_open_tcp_stream_and_allowlist_filters() {
     );
     assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0);
 }
+
+#[test]
+fn a_routed_container_uses_the_same_nat_and_allowlist() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (mut k, mem, v, mut cx) = setup();
+    let list = NameAllowlist::new().allow("allowed.test").unwrap();
+    let mapped = Mapped {
+        port: listener.local_addr().unwrap().port(),
+        native: true,
+    };
+    k.set_egress(Box::new(list.wrap(Box::new(mapped))));
+    super::bridge::setup_bridge(&mut k.net.lock().unwrap());
+    cx.cur.ns.net = 1;
+    let mut g = Guest { k, mem, v, cx };
+    assert_eq!(g.lookup("allowed.test"), (0, vec![IpAddr::from(SERVER)]));
+    assert_eq!(g.lookup("other.test").0, 3);
+    let udp = g.socket(2);
+    write_sockaddr_in(&mut g.mem, SA, SERVER, 443);
+    assert_eq!(
+        g.sys(Sysno::Sendto, [udp, BUF, 4, 0, SA, 16]),
+        err(Errno::EPERM)
+    );
+    let stream = g.connect();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    #[cfg(any(unix, nixvm_linux))]
+    {
+        let mut net = g.k.net.lock().unwrap();
+        let (image, fds) = super::handoff::checkpoint(&mut net);
+        *net = super::handoff::restore(&image, fds).unwrap();
+    }
+
+    let request = b"GET / HTTP/1.1\r\nHost: allowed.test\r\n\r\n";
+    assert_eq!(g.write(stream, request), request.len() as i64);
+    let mut got = vec![0; request.len()];
+    peer.read_exact(&mut got).unwrap();
+    assert_eq!(got, request);
+
+    super::bridge::detach(&mut g.k.net.lock().unwrap());
+    assert_eq!(g.write(stream, request), err(Errno::ECONNRESET));
+    assert_eq!(
+        g.sys(Sysno::Sendto, [udp, BUF, 4, 0, SA, 16]),
+        err(Errno::ENETUNREACH)
+    );
+}

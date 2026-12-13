@@ -1,5 +1,5 @@
 //! Local (in-kernel) sockets: `socketpair`, AF_UNIX stream sockets, and an
-//! AF_INET/AF_INET6 loopback (TCP stream + UDP datagram) — all serviced
+//! AF_INET/AF_INET6 network (loopback, bridges, veth and routes) serviced
 //! entirely inside nixvm. An optional [egress backend](super::egress)
 //! handles traffic beyond the VM. The controller can change that backend
 //! while running, revoking every socket that held the previous one.
@@ -13,10 +13,8 @@
 //!
 //! A `SOCK_DGRAM` socket is a [`Dgram`]: an optional bound local address, an
 //! optional `connect`-ed peer, and a queue of inbound `(source, payload)`
-//! datagrams. `AF_INET`/`AF_INET6` port numbers live in a single namespace per
-//! transport protocol (`tcp4`/`tcp6`/`udp4`/`udp6`), keyed only by family and
-//! port — since only loopback/wildcard binds are accepted, the specific
-//! address never needs to distinguish two sockets on the same port.
+//! datagrams. A route selects the target namespace. Listeners are grouped by
+//! namespace, transport, family and port, then matched by bound address.
 //!
 //! UDP multicast works between the VM's sockets: a datagram to a group reaches
 //! every socket in the network namespace bound to its port that is in the
@@ -31,6 +29,7 @@ use crate::vcpu::GuestMemory;
 use super::egress::{Egress, Guarded, HostConn, HostDgram, Link};
 use super::{Fd, Kernel, ServiceCtx, err};
 
+mod bridge;
 mod control;
 mod served;
 pub use served::{ServedFd, ServedRecv};
@@ -355,6 +354,8 @@ const NETLINK_ROUTE: u64 = 0;
 const NETLINK_KOBJECT_UEVENT: u64 = 15;
 
 const SOL_SOCKET: u64 = 1;
+const SO_ATTACH_FILTER: u64 = 26;
+const SO_DETACH_FILTER: u64 = 27;
 const IPPROTO_IP: u64 = 0;
 const IPPROTO_ICMP: u64 = 1;
 const IPPROTO_TCP: u64 = 6;
@@ -538,6 +539,7 @@ const TUN_IFINDEX: i32 = 2;
 /// The kernel's socket table plus the AF_UNIX/AF_INET(6) address registries.
 #[derive(Default)]
 pub(super) struct Net {
+    topology: bridge::Topology,
     socks: Vec<Sock>,
     /// AF_UNIX path, or `"tcp4:port"`/`"tcp6:port"` -> listening slot.
     listeners: BTreeMap<String, Vec<usize>>,
@@ -593,6 +595,7 @@ impl std::fmt::Debug for Net {
             .field("link_override", &self.link_override)
             .field("ping_ident", &self.ping_ident)
             .field("lo_state", &self.lo_state)
+            .field("topology", &self.topology)
             .field("event_clock", &self.event_clock)
             .field("io_events", &self.io_events)
             .field("pending_put", &self.pending_put)
@@ -730,6 +733,10 @@ struct SockOpts {
 }
 
 impl SockOpts {
+    fn drop_incoming(&self) -> bool {
+        self.extra.contains_key(&(SOL_SOCKET, SO_ATTACH_FILTER))
+    }
+
     /// A stored option's value as an integer: an `int`, or the single byte
     /// some IP options accept instead. `None` if it was never set.
     fn int_opt(&self, key: (u64, u64)) -> Option<i32> {
@@ -856,6 +863,7 @@ struct Pair {
     /// listener's, or one that connected to a `::ffff:` address): they see
     /// its IPv4 addresses as IPv4-mapped ones ([`Pair::addr_seen_by`]).
     v6_view: [bool; 2],
+    accepting_netns: Option<u32>,
     /// In-flight `SCM_RIGHTS` ancillary file descriptors, parallel to `to`:
     /// `scm[e]` rides the byte stream the reader on end `e` consumes. Each entry
     /// is `(pos, fds)` where `pos` is the number of stream bytes still queued
@@ -939,6 +947,7 @@ impl Pair {
             nonblock: [false, false],
             addrs: [None, None],
             v6_view: [false, false],
+            accepting_netns: None,
             scm: [VecDeque::new(), VecDeque::new()],
             connect_pending: [false; 2],
             cred: [Ucred::default(), Ucred::default()],
@@ -1251,10 +1260,25 @@ impl InetAddr {
         }
     }
 
-    /// This is a self-contained VM loopback: only the wildcard or loopback
-    /// address may be bound (or connected to).
+    /// Built-in addresses available without a guest-created link.
     fn valid_bind(&self) -> bool {
         self.is_any() || self.is_loopback()
+    }
+
+    /// A wildcard listener accepts any local address. Connecting to ANY
+    /// itself designates the primary loopback address.
+    fn accepts(self, dest: Self) -> bool {
+        self.is_any()
+            || self.ip
+                == if dest.is_any() {
+                    loopback_ip(dest.v6)
+                } else {
+                    dest.ip
+                }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.is_any() || other.is_any() || self.ip == other.ip
     }
 
     /// `224.0.0.0/4` (v4) or `ff00::/8` (v6).
@@ -1316,7 +1340,10 @@ impl Net {
     /// The network namespace socket `fd` belongs to.
     pub(super) fn netns_of(&self, fd: &Fd) -> Option<u32> {
         match *fd {
-            Fd::Socket { sock, .. } => self.socks.get(sock).map(|s| s.netns),
+            Fd::Socket { sock, end } => self.socks.get(sock).map(|s| match &s.kind {
+                Kind::Pair(p) if end == 1 => p.accepting_netns.unwrap_or(s.netns),
+                _ => s.netns,
+            }),
             _ => None,
         }
     }
@@ -1344,7 +1371,9 @@ impl Net {
     /// first namespace, while the egress backend provides a link.
     pub(super) fn ifaces_of(&self, ns: u32) -> Vec<Iface> {
         let link = self.link().filter(|_| ns == 0);
-        ifaces(link.as_ref(), self.lo_up(ns))
+        let mut out = ifaces(link.as_ref(), self.lo_up(ns));
+        out.extend(self.topology.ifaces(ns));
+        out
     }
 
     /// Set namespace `ns`'s `lo` up or down.
@@ -1352,7 +1381,7 @@ impl Net {
         self.lo_state.insert(ns, up);
     }
 
-    /// Only the first network namespace has egress. A backend that
+    /// Only the initial namespace and its routed guests have egress. A backend that
     /// shows the guest a link (`tun0`) carries only the families that link
     /// has an address in (an IPv4-mapped destination counts as IPv4). One it
     /// can't carry has no route, and fails at once with `ENETUNREACH`, so a
@@ -1360,7 +1389,7 @@ impl Net {
     /// to it could only hang until it timed out. A backend with no link
     /// decides for itself.
     fn egress_for(&self, ns: u32, v6: bool) -> Option<&dyn Egress> {
-        if ns != 0 {
+        if !self.topology.has_gateway(ns) {
             return None;
         }
         let egress = self.egress.as_deref()?;
@@ -1372,7 +1401,11 @@ impl Net {
     }
 
     fn egress_to(&self, sock: usize, dest: &InetAddr) -> Option<&dyn Egress> {
-        self.egress_for(self.socks[sock].netns, dest.v6 && dest.unmapped().is_none())
+        let ns = self.socks[sock].netns;
+        if !matches!(self.topology.path(ns, *dest), bridge::Path::External { .. }) {
+            return None;
+        }
+        self.egress_for(ns, dest.v6 && dest.unmapped().is_none())
     }
 
     fn open_icmp(&self, ns: u32, domain: u16) -> Option<Box<dyn HostDgram>> {
@@ -1696,13 +1729,19 @@ impl Net {
             let (same_addr, listening) = match &s.kind {
                 Kind::Idle {
                     bound: Some(Addr::Inet(b)),
-                } if proto == "tcp" => (route_key(s.netns, "tcp", *b) == key, false),
+                } if proto == "tcp" => (
+                    a.overlaps(*b) && route_key(s.netns, "tcp", *b) == key,
+                    false,
+                ),
                 Kind::Listener {
                     addr: Some(Addr::Inet(b)),
                     ..
-                } if proto == "tcp" => (route_key(s.netns, "tcp", *b) == key, true),
+                } if proto == "tcp" => {
+                    (a.overlaps(*b) && route_key(s.netns, "tcp", *b) == key, true)
+                }
                 Kind::Dgram(d) if proto == "udp" => (
-                    d.local.is_some_and(|b| route_key(s.netns, "udp", b) == key),
+                    d.local
+                        .is_some_and(|b| a.overlaps(b) && route_key(s.netns, "udp", b) == key),
                     false,
                 ),
                 _ => (false, false),
@@ -1724,15 +1763,18 @@ impl Net {
             .is_some_and(|group| {
                 group
                     .iter()
-                    .any(|&i| i != sock && !(reuseport && self.socks[i].opts.reuseport))
+                    .any(|&i| i != sock && !(reuseport && self.socks[i].opts.reuseport) && matches!(self.socks[i].kind,Kind::Listener{addr:Some(Addr::Inet(b)),..} if b.overlaps(a)))
             })
     }
 
     /// The listener a new connection to `key` goes to: the next in turn if a
     /// `SO_REUSEPORT` group is sharing the port.
-    fn pick_listener(&mut self, key: &str) -> Option<usize> {
-        let group = self.listeners.get(key)?;
-        let chosen = *group.get(self.next_listener % group.len())?;
+    fn pick_listener(&mut self, key: &str, target: &Addr) -> Option<usize> {
+        let group: Vec<_>= self.listeners.get(key)?.iter().copied().filter(|&i|match target {
+            Addr::Inet(a)=>matches!(self.socks[i].kind,Kind::Listener{addr:Some(Addr::Inet(b)),..} if b.accepts(*a)),
+            Addr::Unix(_)=>true
+        }).collect();
+        let chosen = *group.get(self.next_listener % group.len().max(1))?;
         self.next_listener = self.next_listener.wrapping_add(1);
         Some(chosen)
     }
@@ -1760,7 +1802,7 @@ impl Net {
     /// The socket a datagram from `src_port` to `key` goes to. A `SO_REUSEPORT`
     /// group spreads by source, so one flow stays on one socket; otherwise the
     /// most recent bind wins, as it does with `SO_REUSEADDR` on Linux.
-    fn pick_dgram_target(&self, key: &str, src_port: u16) -> Option<usize> {
+    fn pick_dgram_target(&self, key: &str, src: InetAddr, dest: InetAddr) -> Option<usize> {
         // A socket bound to a multicast group's address takes only that
         // group's datagrams.
         let group: Vec<usize> = self
@@ -1769,14 +1811,14 @@ impl Net {
             .iter()
             .copied()
             .filter(|&i| {
-                !matches!(&self.socks[i].kind, Kind::Dgram(Dgram { local: Some(l), .. }) if l.is_multicast())
+                matches!(&self.socks[i].kind, Kind::Dgram(Dgram { local: Some(l), peer, .. }) if l.accepts(dest) && peer.is_none_or(|p|p==src))
             })
             .collect();
         if group.is_empty() {
             return None;
         }
         if group.iter().all(|&i| self.socks[i].opts.reuseport) {
-            group.get(usize::from(src_port) % group.len()).copied()
+            group.get(usize::from(src.port) % group.len()).copied()
         } else {
             group.last().copied()
         }
@@ -1835,13 +1877,13 @@ impl Net {
         0
     }
 
-    /// A fresh client-side local address: loopback of `v6`'s family, with a
+    /// A fresh client-side local address: wildcard of `v6`'s family, with a
     /// freshly allocated ephemeral TCP port.
     fn fresh_local(&self, netns: u32, v6: bool) -> InetAddr {
         InetAddr {
             v6,
             port: self.ephemeral_port(netns, "tcp", v6),
-            ip: loopback_ip(v6),
+            ip: [0; 16],
         }
     }
 }
@@ -1904,6 +1946,9 @@ impl Kernel {
         let lo = if dest.v6 { (41, 19) } else { (0, 34) };
         if net.socks[sock].opts.int_opt(lo).unwrap_or(1) != 0 {
             for tgt in net.multicast_receivers(sock, dest) {
+                if net.socks[tgt].opts.drop_incoming() {
+                    continue;
+                }
                 if let Kind::Dgram(td) = &mut net.socks[tgt].kind {
                     td.enqueue(src, data.to_vec());
                 }
@@ -2130,7 +2175,7 @@ impl Kernel {
 
     /// Ensure `SOCK_DGRAM` socket `sock` has a local address, lazily
     /// auto-assigning (and registering in the port table) an ephemeral
-    /// loopback one if it was never `bind`-ed — mirroring the implicit local
+    /// wildcard one if it was never `bind`-ed — mirroring the implicit local
     /// address Linux assigns to an unbound socket on first send.
     #[allow(clippy::unused_self)]
     fn ensure_dgram_bound(&self, net: &mut Net, sock: usize) -> InetAddr {
@@ -2144,7 +2189,7 @@ impl Kernel {
         let local = InetAddr {
             v6,
             port,
-            ip: loopback_ip(v6),
+            ip: [0; 16],
         };
         if let Kind::Dgram(d) = &mut net.socks[sock].kind {
             d.local = Some(local);
@@ -2407,7 +2452,10 @@ impl Kernel {
                 };
                 // A UDP socket may bind a multicast group's address, to receive
                 // only that group's datagrams on the port.
-                if !a.valid_bind() && (proto != "udp" || !a.is_multicast()) {
+                if !a.valid_bind()
+                    && !net.topology.owns(net.socks[sock].netns, a)
+                    && (proto != "udp" || !a.is_multicast())
+                {
                     return err(Errno::EADDRNOTAVAIL);
                 }
                 if a.port == 0 {
@@ -2601,7 +2649,15 @@ impl Kernel {
             }
             return 0;
         }
-        let routable = matches!(&target, Addr::Inet(a) if !a.valid_bind());
+        let netns = net.socks[sock].netns;
+        let (target_ns, source, routable) = match &target {
+            Addr::Unix(_) => (netns, None, false),
+            Addr::Inet(a) => match net.topology.path(netns, *a) {
+                bridge::Path::Local { ns, source } => (ns, Some(source), false),
+                bridge::Path::External { source } => (netns, source, true),
+                bridge::Path::Unreachable => return err(Errno::ENETUNREACH),
+            },
+        };
         if routable {
             let Addr::Inet(dest) = target else {
                 unreachable!("routable implies Inet")
@@ -2649,11 +2705,10 @@ impl Kernel {
         }
         let key = match &target {
             Addr::Unix(p) => unix_key(net.socks[sock].netns, p, cx.unix_identity.as_ref()),
-            Addr::Inet(a) => route_key(net.socks[sock].netns, "tcp", *a),
+            Addr::Inet(a) => route_key(target_ns, "tcp", *a),
         };
-        let netns = net.socks[sock].netns;
-        let picked = net.pick_listener(&key).or_else(|| match &target {
-            Addr::Inet(a) if !a.v6 => net.pick_dual_listener(netns, *a),
+        let picked = net.pick_listener(&key, &target).or_else(|| match &target {
+            Addr::Inet(a) if !a.v6 => net.pick_dual_listener(target_ns, *a),
             _ => None,
         });
         // A name of another type of socket: refused for an abstract name
@@ -2677,6 +2732,9 @@ impl Kernel {
             }
             return err(Errno::ECONNREFUSED);
         };
+        if net.socks[lidx].opts.drop_incoming() {
+            return err(Errno::ECONNREFUSED);
+        }
         if net.socks[lidx].seqpacket != net.socks[sock].seqpacket {
             return wrong_type(abstract_name);
         }
@@ -2686,8 +2744,8 @@ impl Kernel {
         {
             return err(Errno::EAGAIN);
         }
-        let (listener_addr, listener_cred) = match &net.socks[lidx].kind {
-            Kind::Listener { addr, cred, .. } => (addr.clone(), cred.clone()),
+        let listener_cred = match &net.socks[lidx].kind {
+            Kind::Listener { cred, .. } => cred.clone(),
             _ => return err(Errno::ECONNREFUSED),
         };
         // Repurpose the client's idle slot as the connected pair, then queue its
@@ -2705,25 +2763,28 @@ impl Kernel {
             // The connection's family is the target's (an IPv4-mapped one was
             // made plain IPv4 above); an `AF_INET6` end of an IPv4 connection
             // sees its addresses IPv4-mapped.
-            let v6 = matches!(&target, Addr::Inet(a) if a.v6);
-            let mut peer_addr = match listener_addr {
-                Some(Addr::Inet(a)) if a.v6 == v6 => a,
-                Some(Addr::Inet(a)) => InetAddr {
-                    v6,
-                    port: a.port,
-                    ip: loopback_ip(v6),
-                },
-                _ => InetAddr {
-                    v6,
-                    port: 0,
-                    ip: loopback_ip(v6),
-                },
+            let Addr::Inet(mut peer_addr) = target else {
+                unreachable!()
             };
+            let v6 = peer_addr.v6;
             if peer_addr.is_any() {
-                // Report the concrete loopback even if the server bound ANY.
                 peer_addr.ip = loopback_ip(v6);
             }
-            pair.addrs[0] = Some(net.fresh_local(net.socks[sock].netns, v6));
+            let mut client = match net.socks[sock].kind {
+                Kind::Idle {
+                    bound: Some(Addr::Inet(a)),
+                } => a.unmapped().unwrap_or(a),
+                _ => net.fresh_local(netns, v6),
+            };
+            if client.is_any() {
+                client.ip = source.unwrap_or_else(|| loopback_ip(v6));
+                client.v6 = v6;
+            }
+            if target_ns != netns && client.is_loopback() {
+                return err(Errno::ENETUNREACH);
+            }
+            pair.accepting_netns = (target_ns != netns).then_some(target_ns);
+            pair.addrs[0] = Some(client);
             pair.addrs[1] = Some(peer_addr);
             pair.v6_view = [
                 !v6 && domain == AF_INET6,
@@ -2930,7 +2991,18 @@ impl Kernel {
             Kind::Dgram(_) if domain == AF_UNIX => Some(Addr::Unix(
                 net.socks[sock].unix_name.clone().unwrap_or_default(),
             )),
-            Kind::Dgram(d) => d.local.map(Addr::Inet),
+            Kind::Dgram(d) => d.local.map(|mut local| {
+                if local.is_any()
+                    && let Some(peer) = d.peer
+                {
+                    local.ip = net
+                        .topology
+                        .path(net.socks[sock].netns, peer)
+                        .source()
+                        .unwrap_or_else(|| loopback_ip(local.v6));
+                }
+                Addr::Inet(local)
+            }),
             // A host-bridged socket has an ephemeral local address the guest
             // never bound and doesn't inspect; report the wildcard.
             Kind::Host(_) | Kind::Netlink(_) => None,
@@ -3115,6 +3187,42 @@ impl Kernel {
             && matches!(&net.socks[sock].kind, Kind::Netlink(nl) if nl.protocol == NETLINK_KOBJECT_UEVENT)
         {
             return 0;
+        }
+        // Docker reserves a published port with a one-instruction cBPF
+        // reject-all filter until its guest proxy is ready. Keep the filter
+        // on the socket (including across dup and snapshots). Reject every
+        // other program rather than silently accepting unfiltered traffic.
+        if level == SOL_SOCKET
+            && matches!(net.socks[sock].domain, AF_INET | AF_INET6)
+            && matches!(
+                net.socks[sock].kind,
+                Kind::Idle { .. } | Kind::Listener { .. } | Kind::Dgram(Dgram { icmp: None, .. })
+            )
+        {
+            let key = (SOL_SOCKET, SO_ATTACH_FILTER);
+            if optname == SO_ATTACH_FILTER && optlen == 16 {
+                let (Ok(len), Ok(ptr)) =
+                    (mem.read_u32(optval), mem.read_u64(optval.wrapping_add(8)))
+                else {
+                    return err(Errno::EFAULT);
+                };
+                if len as u16 == 1 {
+                    let Ok(insn) = mem.read_u64(ptr) else {
+                        return err(Errno::EFAULT);
+                    };
+                    if insn == 6 {
+                        // BPF_RET | BPF_K, 0
+                        net.socks[sock]
+                            .opts
+                            .extra
+                            .insert(key, insn.to_le_bytes().to_vec());
+                        return 0;
+                    }
+                }
+            }
+            if optname == SO_DETACH_FILTER && net.socks[sock].opts.extra.remove(&key).is_some() {
+                return 0;
+            }
         }
         if let Some(errno) = super::sockopt::refused(level, optname) {
             return err(errno);
@@ -3569,14 +3677,22 @@ impl Kernel {
         if dest.is_multicast() {
             return self.multicast_send(net, sock, data, dest);
         }
-        // A routable destination (DNS, chiefly) goes out through a real host
-        // UDP socket when egress is enabled; without egress it's unreachable.
-        if !dest.valid_bind() {
-            return self.host_udp_send(net, sock, data, dest);
+        let netns = net.socks[sock].netns;
+        let (target_ns, source) = match net.topology.path(netns, dest) {
+            bridge::Path::Local { ns, source } => (ns, source),
+            bridge::Path::External { .. } => return self.host_udp_send(net, sock, data, dest),
+            bridge::Path::Unreachable => return err(Errno::ENETUNREACH),
+        };
+        let mut src = self.ensure_dgram_bound(net, sock);
+        if src.is_any() {
+            src.ip = source;
         }
-        let src = self.ensure_dgram_bound(net, sock);
-        let key = route_key(net.socks[sock].netns, "udp", dest);
-        if let Some(tgt) = net.pick_dgram_target(&key, src.port)
+        if target_ns != netns && src.is_loopback() {
+            return err(Errno::ENETUNREACH);
+        }
+        let key = route_key(target_ns, "udp", dest);
+        if let Some(tgt) = net.pick_dgram_target(&key, src, dest)
+            && !net.socks[tgt].opts.drop_incoming()
             && let Kind::Dgram(td) = &mut net.socks[tgt].kind
         {
             td.enqueue(src, data.to_vec());
@@ -3731,7 +3847,11 @@ impl Kernel {
     /// backend's ICMP endpoint.
     #[allow(clippy::unused_self)]
     fn icmp_send(&self, net: &mut Net, sock: usize, data: &[u8], dest: InetAddr) -> i64 {
-        if !dest.valid_bind() && net.egress_to(sock, &dest).is_none() {
+        let local = matches!(
+            net.topology.path(net.socks[sock].netns, dest),
+            bridge::Path::Local { .. }
+        );
+        if !local && net.egress_to(sock, &dest).is_none() {
             return err(Errno::ENETUNREACH);
         }
         let Kind::Dgram(d) = &mut net.socks[sock].kind else {
@@ -3754,8 +3874,8 @@ impl Kernel {
                 set_icmp4_checksum(&mut msg);
             }
         }
-        if dest.valid_bind() {
-            // Loopback: answer an echo request ourselves (and swallow the rest).
+        if local {
+            // Guest-only traffic: answer an echo request ourselves (and swallow the rest).
             if msg[0] == echo_req {
                 let mut reply = msg;
                 reply[0] = echo_reply;
@@ -3857,7 +3977,9 @@ impl Kernel {
                 _ => break,
             }
         }
-        if let Kind::Dgram(d) = &mut net.socks[sock].kind {
+        if !net.socks[sock].opts.drop_incoming()
+            && let Kind::Dgram(d) = &mut net.socks[sock].kind
+        {
             for (src, payload) in arrived {
                 d.enqueue(src, payload);
             }
@@ -5032,7 +5154,7 @@ impl Kernel {
             // Its requests still target the socket's network namespace.
             let privileged =
                 self.capable_over(cx, net.socks[sock].netns, super::caps::CAP_NET_ADMIN);
-            return self.handle_netlink_request(net, sock, data, privileged);
+            return self.handle_netlink_request(net, sock, data, privileged, cx);
         }
         if matches!(net.socks[sock].kind, Kind::Dgram(_)) {
             // An `AF_UNIX` datagram socket: to its peer, a socketpair's other
@@ -5151,13 +5273,13 @@ impl Kernel {
     /// and the reply message(s) are appended, in order, to the socket's reply
     /// queue for a later `recv` to drain. Returns `data.len()` (the whole
     /// request was consumed), matching a real `write`/`send`.
-    #[allow(clippy::unused_self)]
     fn handle_netlink_request(
         &self,
         net: &mut Net,
         sock: usize,
         data: &[u8],
         privileged: bool,
+        cx: &ServiceCtx,
     ) -> i64 {
         let pid = match &net.socks[sock].kind {
             Kind::Netlink(nl) => nl.pid,
@@ -5191,10 +5313,37 @@ impl Kernel {
             let done = || encode_nlmsg(NLMSG_DONE, 0, nlmsg_seq, pid, &0i32.to_le_bytes());
             let body = &data[offset..(offset + nlmsg_len).min(data.len())];
 
-            let replies: Vec<Vec<u8>> = if matches!(nlmsg_type, RTM_NEWLINK | RTM_SETLINK) && !dump
-            {
-                // `ip link set lo up/down`: struct ifinfomsg's flags and change.
-                let errno = set_link(net, ns, privileged, body);
+            let lookup = |fd| match cx.cur.fds.get(fd) {
+                Some(Fd::Namespace {
+                    kind: super::ns::NsKind::Net,
+                    id,
+                }) if self.capable_over(cx, *id, super::caps::CAP_NET_ADMIN) => Ok(*id),
+                Some(Fd::Namespace {
+                    kind: super::ns::NsKind::Net,
+                    ..
+                }) => Err(Errno::EPERM),
+                Some(_) => Err(Errno::EINVAL),
+                None => Err(Errno::EBADF),
+            };
+            let mut replies: Vec<Vec<u8>> = if matches!(
+                nlmsg_type,
+                RTM_NEWLINK
+                    | RTM_SETLINK
+                    | bridge::RTM_DELLINK
+                    | RTM_NEWADDR
+                    | bridge::RTM_DELADDR
+                    | RTM_NEWROUTE
+                    | bridge::RTM_DELROUTE
+            ) {
+                let result = if privileged {
+                    bridge::mutate(net, ns, nlmsg_type, nlmsg_flags, body, &lookup)
+                } else {
+                    Err(Errno::EPERM)
+                };
+                let errno = result.err().map_or(0, |e| e.0);
+                if errno == 0 {
+                    net.reconcile_routes();
+                }
                 if errno != 0 || want_ack {
                     vec![encode_nlmsgerr(-errno, &orig_hdr, nlmsg_seq, pid)]
                 } else {
@@ -5235,6 +5384,10 @@ impl Kernel {
             } else if nlmsg_type == RTM_GETADDR && dump {
                 let mut r = Vec::new();
                 for i in net.ifaces_of(ns) {
+                    if let Some(d) = &i.device {
+                        r.extend(d.encode_addrs(nlmsg_seq, pid, &i, family));
+                        continue;
+                    }
                     if let Some((ip, len)) = i.v4.filter(|_| wants(AF_INET)) {
                         r.push(build_rtm_newaddr(nlmsg_seq, pid, &i, AF_INET, &ip, len));
                     }
@@ -5247,18 +5400,28 @@ impl Kernel {
             } else if nlmsg_type == RTM_GETROUTE && dump {
                 // The main table: `tun0`'s on-link prefixes and the default
                 // routes through it (loopback routes live in the local table).
-                let mut r = Vec::new();
+                let mut r = net.topology.route_dump(ns, nlmsg_seq, pid, family);
                 if let Some(l) = &link {
                     if let Some((ip, len)) = l.v4.filter(|_| wants(AF_INET)) {
                         let net = mask_prefix(&ip, len);
                         let fam = AF_INET;
-                        r.push(build_rtm_newroute(nlmsg_seq, pid, fam, None, None));
                         r.push(build_rtm_newroute(
                             nlmsg_seq,
                             pid,
                             fam,
+                            TUN_IFINDEX,
+                            None,
+                            None,
+                            None,
+                        ));
+                        r.push(build_rtm_newroute(
+                            nlmsg_seq,
+                            pid,
+                            fam,
+                            TUN_IFINDEX,
                             Some((&net, len)),
                             Some(&ip),
+                            None,
                         ));
                     }
                     if let Some((ip, len)) = l.v6.filter(|_| wants(AF_INET6)) {
@@ -5268,17 +5431,32 @@ impl Kernel {
                             nlmsg_seq,
                             pid,
                             fam,
+                            TUN_IFINDEX,
                             Some((&net, len)),
                             None,
+                            None,
                         ));
-                        r.push(build_rtm_newroute(nlmsg_seq, pid, fam, None, None));
+                        r.push(build_rtm_newroute(
+                            nlmsg_seq,
+                            pid,
+                            fam,
+                            TUN_IFINDEX,
+                            None,
+                            None,
+                            None,
+                        ));
                     }
                 }
                 r.push(done());
                 r
             } else if nlmsg_type == RTM_GETROUTE {
-                // A route lookup (`ip route get`) isn't modelled: no answer.
-                vec![done()]
+                match net.topology.route_get(ns, nlmsg_seq, pid, &body[16..]) {
+                    Ok(reply) if want_ack => {
+                        vec![reply, encode_nlmsgerr(0, &orig_hdr, nlmsg_seq, pid)]
+                    }
+                    Ok(reply) => vec![reply],
+                    Err(e) => vec![encode_nlmsgerr(-e.0, &orig_hdr, nlmsg_seq, pid)],
+                }
             } else if want_ack {
                 vec![encode_nlmsgerr(0, &orig_hdr, nlmsg_seq, pid)]
             } else {
@@ -5289,6 +5467,11 @@ impl Kernel {
                     pid,
                 )]
             };
+            if dump && matches!(nlmsg_type, RTM_GETADDR | RTM_GETLINK | RTM_GETROUTE) {
+                for part in &mut replies {
+                    part[6] |= 2;
+                }
+            }
             if let Kind::Netlink(nl) = &mut net.socks[sock].kind {
                 // Replies wait for a read; a guest that only ever asks gets told.
                 if nl.queue.len() + replies.len() > 4096 {
@@ -5656,7 +5839,8 @@ fn encode_nlmsgerr(error: i32, orig_hdr: &[u8; 16], seq: u32, pid: u32) -> Vec<u
 /// One guest-visible network interface, as netlink dumps and `SIOCGIF*`
 /// ioctls describe it.
 pub(super) struct Iface {
-    name: &'static str,
+    name: String,
+    device: Option<bridge::Device>,
     index: i32,
     /// `ifi_type` / the hardware address family (`ARPHRD_*`).
     hwtype: u16,
@@ -5672,7 +5856,8 @@ pub(super) struct Iface {
 /// `tun0` while the egress backend provides a link (`link`).
 fn ifaces(link: Option<&Link>, lo_up: bool) -> Vec<Iface> {
     let mut v = vec![Iface {
-        name: "lo",
+        name: "lo".into(),
+        device: None,
         index: LOOPBACK_IFINDEX,
         hwtype: ARPHRD_LOOPBACK,
         flags: if lo_up {
@@ -5688,7 +5873,8 @@ fn ifaces(link: Option<&Link>, lo_up: bool) -> Vec<Iface> {
     }];
     if let Some(l) = link {
         v.push(Iface {
-            name: "tun0",
+            name: "tun0".into(),
+            device: None,
             index: TUN_IFINDEX,
             hwtype: ARPHRD_NONE,
             flags: IFF_UP
@@ -5784,6 +5970,8 @@ fn build_rtm_newlink(seq: u32, pid: u32, i: &Iface) -> Vec<u8> {
     payload.extend(encode_rtattr(IFLA_OPERSTATE, &[i.operstate]));
     if i.hwtype == ARPHRD_LOOPBACK {
         payload.extend(encode_rtattr(IFLA_ADDRESS, &[0u8; 6]));
+    } else if let Some(d) = &i.device {
+        d.encode(&mut payload);
     }
     encode_nlmsg(RTM_NEWLINK, 0, seq, pid, &payload)
 }
@@ -5810,27 +5998,29 @@ fn build_rtm_newaddr(seq: u32, pid: u32, i: &Iface, family: u16, ip: &[u8], len:
     encode_nlmsg(RTM_NEWADDR, 0, seq, pid, &payload)
 }
 
-/// `RTM_NEWROUTE` in the main table via `tun0`: to `dst` (network, prefix
+/// `RTM_NEWROUTE` in the main table: to `dst` (network, prefix
 /// length) — an on-link kernel route — or, with `dst` `None`, the default
 /// route. `src` is the preferred source address, if any.
 fn build_rtm_newroute(
     seq: u32,
     pid: u32,
     family: u16,
+    index: i32,
     dst: Option<(&[u8], u8)>,
     src: Option<&[u8]>,
+    gateway: Option<&[u8]>,
 ) -> Vec<u8> {
     let mut payload = vec![0u8; 12]; // struct rtmsg
     payload[0] = family as u8;
     payload[1] = dst.map_or(0, |(_, len)| len); // rtm_dst_len
     payload[4] = RT_TABLE_MAIN;
-    payload[5] = if dst.is_some() {
+    payload[5] = if dst.is_some() && gateway.is_none() {
         RTPROT_KERNEL
     } else {
         RTPROT_STATIC
     };
     // IPv4 routes without a gateway are on-link; IPv6 ones are global.
-    payload[6] = if family == AF_INET {
+    payload[6] = if family == AF_INET && gateway.is_none() {
         RT_SCOPE_LINK
     } else {
         RT_SCOPE_UNIVERSE
@@ -5846,7 +6036,10 @@ fn build_rtm_newroute(
     if let Some(src) = src {
         payload.extend(encode_rtattr(RTA_PREFSRC, src));
     }
-    payload.extend(encode_rtattr(RTA_OIF, &(TUN_IFINDEX as u32).to_le_bytes()));
+    if let Some(gw) = gateway {
+        payload.extend(encode_rtattr(bridge::RTA_GATEWAY, gw));
+    }
+    payload.extend(encode_rtattr(RTA_OIF, &index.to_le_bytes()));
     encode_nlmsg(RTM_NEWROUTE, 0, seq, pid, &payload)
 }
 
@@ -5954,6 +6147,9 @@ pub(super) fn iface_ioctl(
         let up = raw & IFF_UP != 0;
         if i.index == LOOPBACK_IFINDEX {
             net.set_lo(ns, up);
+        } else if i.device.is_some() {
+            net.topology.set_up(i.index, up);
+            net.reconcile_routes();
         } else if !up {
             return err(Errno::EPERM);
         }
@@ -5983,6 +6179,9 @@ pub(super) fn iface_ioctl(
             // sockaddr with sa_family = the ARPHRD type and a zero address.
             let mut sa = [0u8; 16];
             sa[0..2].copy_from_slice(&i.hwtype.to_le_bytes());
+            if let Some(d) = &i.device {
+                sa[2..8].copy_from_slice(&d.mac);
+            }
             mem.write(arg + IFR_UNION, &sa).is_ok()
         }
         _ => return err(Errno::ENOTTY),
@@ -6055,6 +6254,7 @@ fn write_netlink_sockaddr(mem: &mut GuestMemory, addr: u64, addrlen_ptr: u64, pi
 mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod allowlist;
+    mod bridge;
     #[cfg(not(target_arch = "wasm32"))]
     mod control;
     #[cfg(any(unix, nixvm_linux))]

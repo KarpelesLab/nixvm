@@ -344,6 +344,7 @@ impl Net {
                         nonblock: p.nonblock.to_vec(),
                         addrs: p.addrs.iter().map(|a| a.map(inet_image)).collect(),
                         v6_view: p.v6_view.to_vec(),
+                        accepting_netns: p.accepting_netns,
                         connect_pending: p.connect_pending.to_vec(),
                         cred: p.cred.iter().map(cred_image).collect(),
                         sender: p.sender.iter().map(cred_image).collect(),
@@ -494,6 +495,7 @@ impl Net {
             next_listener: self.next_listener as u64,
             dgram_ports: keyed(&self.dgram_ports),
             ping_ident: self.ping_ident,
+            topology: self.topology.image(),
             lo_state: self.lo_state.iter().map(|(&k, &v)| (k, v)).collect(),
             event_clock: self.event_clock,
             autobind_next: self.autobind_next,
@@ -572,6 +574,7 @@ impl Net {
                         addrs[1].as_ref().map(inet_of).transpose()?,
                     ];
                     pair.v6_view = pair_of(&p.v6_view);
+                    pair.accepting_netns = p.accepting_netns;
                     pair.connect_pending = pair_of(&p.connect_pending);
                     pair.cred = pair_of(&p.cred).map(|c| cred_of(&c));
                     pair.sender = pair_of(&p.sender).map(|c| cred_of(&c));
@@ -681,6 +684,7 @@ impl Net {
         self.socks = socks;
         self.next_listener = m.next_listener as usize;
         self.ping_ident = m.ping_ident;
+        self.topology = super::bridge::Topology::restore(m.topology.as_ref())?;
         self.lo_state = m.lo_state.iter().copied().collect();
         self.link_override = m
             .link_override
@@ -714,7 +718,7 @@ impl Net {
             } else {
                 self.egress
                     .as_ref()
-                    .filter(|_| netns == 0)
+                    .filter(|_| self.topology.has_gateway(netns))
                     .and_then(|e| e.open_udp().ok())
             };
             if let Kind::Dgram(d) = &mut self.socks[n].kind {
@@ -746,7 +750,10 @@ impl Net {
             == e.save_state().allowlist;
         tunnel.restore(link, same_policy, || {
             for (sock, saved) in self.socks.iter_mut().zip(&m.socks) {
-                let Some(saved) = saved.as_ref().filter(|s| s.netns == 0) else {
+                let Some(saved) = saved
+                    .as_ref()
+                    .filter(|s| self.topology.has_gateway(s.netns))
+                else {
                     continue;
                 };
                 match &mut sock.kind {
