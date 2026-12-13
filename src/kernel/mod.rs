@@ -3456,6 +3456,11 @@ impl Kernel {
                     self.idle_sleep(self.stall_sleep_cap() as u64);
                     continue;
                 }
+                // The stdout helper can drain a full stream between the
+                // last sweep and the pending-I/O check.
+                if self.host_out.take_writable_event() {
+                    continue;
+                }
                 return Err(VcpuError::Backend(
                     "deadlock: every process is blocked".into(),
                 ));
@@ -4868,7 +4873,7 @@ impl Kernel {
                                 // that re-checks socket readiness — rather than
                                 // mistaking the wait for a deadlock.
                                 StallAction::SleepUntil(poll::now_ns() + self.stall_sleep_cap())
-                            } else if !stalled {
+                            } else if !stalled || self.host_out.take_writable_event() {
                                 // No timer: catch a lost futex wake / a child that
                                 // became a zombie with one forced retry round before
                                 // declaring deadlock.

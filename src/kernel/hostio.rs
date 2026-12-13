@@ -272,6 +272,7 @@ pub(super) enum OutWrite {
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // helper lifecycle and an independent wakeup
 struct OutState {
     /// Each stream's sink (0 stdout, 1 stderr), while the helper isn't
     /// writing to it.
@@ -283,6 +284,8 @@ struct OutState {
     queue: VecDeque<(usize, Vec<u8>, usize)>,
     /// Bytes in `queue` per stream (not yet taken by the host).
     queued: [usize; 2],
+    /// A full stream became writable (or failed) since the last retry.
+    writable_event: bool,
     /// A stream whose sink failed: what's left of it is dropped.
     failed: [bool; 2],
     /// `O_NONBLOCK` on each stream (all the guest's descriptors of it share
@@ -366,6 +369,13 @@ impl HostOut {
     /// than call a writer waiting for room stuck.
     pub(super) fn busy(&self) -> bool {
         !self.inner.st.lock().unwrap().queue.is_empty()
+    }
+
+    /// A writer may have parked just before the helper emptied the queue.
+    /// Give it another turn even if `busy` is already false. Consume the
+    /// event once so an unrelated deadlock is still detected.
+    pub(super) fn take_writable_event(&self) -> bool {
+        std::mem::take(&mut self.inner.st.lock().unwrap().writable_event)
     }
 
     /// The guest writes `data` to stream `s`: as much of it as there's room
@@ -557,6 +567,9 @@ fn out_helper(inner: &OutInner) {
             let mut st = inner.st.lock().unwrap();
             st.sinks[s] = Some(sink);
             st.writing = false;
+            if st.queued[s] >= OUT_CAPACITY && got != Ok(0) {
+                st.writable_event = true;
+            }
             if let Ok(n) = got {
                 st.queued[s] -= n;
                 if let Some(front) = st.queue.front_mut() {
@@ -692,6 +705,7 @@ mod tests {
         assert!(!o.writable(0));
         assert!(o.writable(1));
         assert!(o.busy());
+        assert!(!o.take_writable_event());
         let un = o.unwritten();
         assert_eq!(un.len(), 2);
         assert_eq!(un[0], (1, b"err".to_vec()));
@@ -704,6 +718,10 @@ mod tests {
         assert_eq!(&got[..8], b"firsterr");
         assert_eq!(got.len(), 8 + OUT_CAPACITY - 5);
         assert!(o.writable(0) && !o.busy());
+        // A scheduler racing the last flush sees an empty queue and
+        // still has to retry the guest's blocked write.
+        assert!(o.take_writable_event());
+        assert!(!o.take_writable_event());
     }
 
     #[test]
