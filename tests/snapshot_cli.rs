@@ -479,3 +479,73 @@ fn a_failing_run_leaves_an_inspectable_snapshot() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+/// A guest booted on KVM's own CPU (no `NIXVM_CPU=baseline`) may have
+/// seen — and glibc would use — XSAVEC and the rest of CPUID leaf 0xD,
+/// which nixvm's interpreter lacks: its snapshot is refused there, naming
+/// them, rather than restored to die of SIGILL.
+#[test]
+fn a_real_cpu_kvm_snapshot_is_refused_on_the_interpreter() {
+    let Some(dir) = guest_dir() else { return };
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let flags: Vec<&str> = cpuinfo
+        .lines()
+        .find(|l| l.starts_with("flags"))
+        .map(|l| l.split_whitespace().collect())
+        .unwrap_or_default();
+    if std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_err()
+        || !flags.contains(&"xsavec")
+    {
+        eprintln!("skipping: no KVM, or a CPU without XSAVEC");
+        return;
+    }
+    let sock = scratch("realcpu.sock");
+    let snap = scratch("realcpu.nxs");
+    let mut run = Command::new(NIXVM)
+        .args(["run", "--control"])
+        .arg(&sock)
+        .arg("--workdir")
+        .arg(dir)
+        .args(["--", "/work/snap_stdin"])
+        .env_remove("NIXVM_CPU")
+        .env_remove("NIXVM_INTERP")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = run.stdin.take().unwrap();
+    let mut lines = Lines::of(&mut run);
+    lines.wait_for("ready");
+    wait_socket(&sock);
+    let out = Command::new(NIXVM)
+        .args(["snapshot", "take", "--stop", "--control"])
+        .arg(&sock)
+        .arg(&snap)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    drop(stdin);
+    let _ = run.wait();
+    let restore = Command::new(NIXVM)
+        .args(["restore", "--interp"])
+        .arg(&snap)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&restore.stderr);
+    assert!(!restore.status.success(), "restored: {err}");
+    assert!(
+        err.contains("CPU features") && err.contains("xsavec") && err.contains("xsaveopt"),
+        "{err}"
+    );
+    let _ = std::fs::remove_file(&snap);
+}
