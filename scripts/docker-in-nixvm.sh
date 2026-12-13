@@ -93,6 +93,58 @@ for ns in pid net mnt ipc uts; do
     if grep -Fqx "$(cat "/tmp/$ns")" /tmp/inner.out; then exit 1; fi
 done
 test "$(cat /tmp/private-marker)" = outer
+
+# Start two siblings concurrently. Each exec must join the right container
+# even while another runc is looking up its own /proc/thread-self/fd paths.
+start_container() {
+    docker run -d --name "$1" --hostname "$1" --network=none --pull=never \
+        --read-only --tmpfs /tmp --user 65534:65534 --cap-drop=ALL \
+        --security-opt no-new-privileges=true --pids-limit=32 --memory=128m \
+        local:nixvm /bin/busybox sleep 300
+}
+check_container() {
+    docker exec "$1" /bin/sh -ec '
+        test "$(/bin/busybox hostname)" = "$1"
+        test "$(/bin/busybox id -u)" = 65534
+        test "$(/bin/busybox id -g)" = 65534
+        test "$$" -gt 1
+        test ! -e /private-marker
+        test ! -e /run/docker.sock
+        test ! -e /tmp/private-marker
+        echo "$1" >/tmp/private-marker
+        /bin/busybox grep -Eq "^Seccomp:[[:space:]]+2$" /proc/self/status
+        /bin/busybox grep -Eq "^CapEff:[[:space:]]+0+$" /proc/self/status
+        /bin/busybox grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status
+        test "$(/bin/busybox cat /sys/fs/cgroup/pids.max)" = 32
+        for ns in pid net mnt ipc uts; do
+            ours=$(/bin/busybox readlink "/proc/self/ns/$ns")
+            test "$ours" = "$(/bin/busybox readlink "/proc/1/ns/$ns")"
+            echo "$ours"
+        done
+    ' check "$1" >"/tmp/$1.out"
+}
+start_container left & first=$!
+start_container right & second=$!
+wait "$first"
+wait "$second"
+check_container left & first=$!
+check_container right & second=$!
+wait "$first"
+wait "$second"
+for ns in pid net mnt ipc uts; do
+    a=$(grep "^$ns:" /tmp/left.out)
+    b=$(grep "^$ns:" /tmp/right.out)
+    outer=$(cat "/tmp/$ns")
+    test "$a" != "$b"
+    test "$a" != "$outer"
+    test "$b" != "$outer"
+done
+for name in left right; do
+    test "$(docker exec "$name" /bin/busybox cat /tmp/private-marker)" = "$name"
+done
+test "$(cat /tmp/private-marker)" = outer
+docker stop -t 1 left right
+docker rm left right
 left=$(docker ps --all --quiet)
 test -z "$left"
 echo 'PASS Docker inside nixvm'
@@ -100,11 +152,8 @@ GUEST
 
 # Disable ambient GPU passthrough even if the caller uses it in other VMs.
 unset NIXVM_NVIDIA NIXVM_GPU
-cpus=${NIXVM_DOCKER_CPUS:-1}
-if [[ $cpus != 1 ]]; then
-    echo "Warning: multi-vCPU Docker is experimental and may crash (see docs/docker.md)" >&2
-fi
+cpus=${NIXVM_DOCKER_CPUS:-2}
 timeout --foreground -k 5 "${NIXVM_DOCKER_TIMEOUT:-240}" "$nixvm" run --no-workdir --no-network \
     --root "$root" --mem 3G --cpus "$cpus" \
-    --env GOMAXPROCS=2 --env GODEBUG=asyncpreemptoff=1 --env LD_LIBRARY_PATH=/lib64 \
+    --env LD_LIBRARY_PATH=/lib64 \
     -- /bin/sh /test-docker "${@:2}"

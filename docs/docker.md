@@ -62,8 +62,9 @@ The image contains only the BusyBox executable, the `/bin/sh` link and its
 loader. Call other applets with `/bin/busybox NAME`. Set `NIXVM` to select
 another nixvm binary or
 `NIXVM_DOCKER_TIMEOUT` for the host time limit in seconds (default 240,
-including shell time). The guest gets 3 GiB of RAM. The example sets
-`GOMAXPROCS=2` and disables Go asynchronous preemption for the guest tools.
+including shell time). The guest gets 3 GiB of RAM and two vCPUs. To
+exercise more CPUs, run `NIXVM_DOCKER_CPUS=4 scripts/docker-in-nixvm.sh "$archive"`.
+The guest tools use their normal Go scheduling and preemption settings.
 
 ## Isolation and verification
 
@@ -83,6 +84,11 @@ including shell time). The guest gets 3 GiB of RAM. The example sets
   effective capabilities, and the memory and process limits. Writes to the
   root filesystem and the process limit must fail, as must a new mount.
   It also checks stderr, exit code 37 and automatic container removal.
+* The test then starts two containers concurrently. It uses `docker exec`
+  as UID and GID 65534 and checks that each command joins its own PID 1's
+  namespaces, with the expected hostname, privileges and process limit.
+  Each container writes the same path on its private tmpfs. A second
+  command reads it back before the test stops and removes both containers.
 * nixvm recognizes the cgroup device rules produced by runc as a bounded
   list of comparisons. It enforces those rules on guest devices. It never
   executes the supplied program or submits it to the host kernel. Each
@@ -91,13 +97,9 @@ including shell time). The guest gets 3 GiB of RAM. The example sets
 
 ## Scope
 
-**Use the default of one vCPU.** The example passed on x86-64 KVM and the
-interpreter with Docker Engine 29.5.2, containerd 2.3.2 and runc 1.4.3.
-The `NIXVM_DOCKER_CPUS` override is for testing. Repeated runs with two
-vCPUs exposed intermittent Go runtime crashes in runc on KVM during startup
-or `docker exec`. Docker can then report a missing network namespace. We
-also saw a containerd connection failure on the two-vCPU interpreter.
-The causes of these failures are unresolved.
+The concurrent test passed with Docker Engine 29.5.2, containerd 2.3.2
+and runc 1.4.3 on x86-64 KVM with one, two, four and eight vCPUs, and on
+the x86-64 interpreter with two vCPUs.
 
 Docker may warn that swap limits are unavailable. The test checks the
 memory limit independently. Other runtime versions, architectures,
