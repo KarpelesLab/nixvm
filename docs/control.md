@@ -128,14 +128,26 @@ running VM and the binary on disk. Other running VMs continue as before.
 To try the transfer offline, including on a source build, run
 `nixvm update --control "$HOME/vm.sock" --restart`. This launches the
 current executable again. A successful replacement reports its `version`
-and `host-pid`. Both fields are also in `status`.
+and `host-pid`. Both fields are also in `status`. The update reply tells
+you how RAM moved.
+
+* `ram-transfer shared` means the replacement mapped the same physical
+  RAM pool. On Linux and macOS, `run` and `restore` automatically request
+  this backing when started with `--control` or `--control-fd`. The
+  backing is an anonymous Linux memfd or an unlinked macOS shared memory
+  object. The update sends frame offsets and sharing information.
+* `ram-transfer streamed` means the running VM used private memory.
+  This happens if the host could not create shared RAM at startup.
+  Reserve space for both copies of the guest's resident memory in this
+  case. The replacement will try to use shared backing for future updates.
 
 1. The server stages the archive, checks it against the release's
    `SHA256SUMS`, verifies the candidate's version and launches it. The
    guest keeps running through the initial handshake.
-2. The server parks all vCPUs and streams a checksummed snapshot over a
-   private Unix socket. It passes the control socket and [live network
-   descriptors](snapshot.md#network-area-network) over the same channel.
+2. The server parks all vCPUs and streams checksummed VM state over a
+   private Unix socket. It passes the control socket, [live network
+   descriptors](snapshot.md#network-area-network) and any [shared RAM
+   descriptor](snapshot.md#memory-area-memory) over the same channel.
    The transfer needs no snapshot file. Keep external mounts and backing
    images available.
 3. After the new process restores the machine and reports readiness,
@@ -143,8 +155,9 @@ and `host-pid`. Both fields are also in `status`.
    process permission to run. A paused guest stays paused. Standard
    streams, network policy and exit snapshot settings carry over.
 
-Allow RAM for both processes during the transfer. The pause includes
-copying memory and restoring it, so remote peers can still time out.
+The pause still includes walking page mappings, transferring filesystem
+and device state, and rebuilding page tables. Allow memory for those
+structures in both processes. Remote peers can still time out.
 [Snapshot restrictions](snapshot.md#6-what-state-exists-and-how-each-kind-is-saved)
 apply. Unsupported devices or sockets can prevent an update. If setup,
 transfer or installation fails, the original VM keeps its sockets and

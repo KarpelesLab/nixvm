@@ -355,7 +355,8 @@ fn control_socket_snapshots_resizes_and_migrates_a_running_machine() {
     bytes.extend_from_slice(b"four\n");
     input.write_all(&bytes).unwrap();
     output.wait_for("got: four");
-    ctl(&sock2, &["update", "restart"]);
+    let updated = ctl(&sock2, &["update", "restart"]);
+    assert_eq!(status_value(&updated, "ram-transfer"), "shared");
     input.write_all(b"five\n").unwrap();
     drop(input);
     assert!(piped.wait().unwrap().success());
@@ -665,4 +666,73 @@ fn live_update_preserves_the_running_machine() {
     assert!(image.processes.iter().any(|task| task.cwd == "/tmp/build"));
     assert!(!sock.exists());
     std::fs::remove_file(snap).unwrap();
+}
+
+/// Check the kernel's actual mapping, independent of the update reply.
+fn ram_inode(pid: &str) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/maps"))
+        .unwrap()
+        .lines()
+        .find_map(|line| {
+            let mut cols = line.split_whitespace();
+            let (start, end) = cols.next()?.split_once('-')?;
+            let size = u64::from_str_radix(end, 16).ok()? - u64::from_str_radix(start, 16).ok()?;
+            if size < 128 << 20 || cols.next()? != "rw-s" || cols.next()? != "00000000" {
+                return None;
+            }
+            let (device, inode) = (cols.next()?, cols.next()?);
+            (inode != "0").then(|| format!("{device}/{inode}"))
+        })
+        .expect("shared mapping of guest RAM")
+}
+
+#[test]
+fn repeated_updates_keep_the_ram_mapping_and_guest_page_ownership() {
+    let Some(dir) = guest_dir() else { return };
+    assert!(
+        Command::new("gcc")
+            .args(["-static", "-O1", "tests/guest/snap_ram_objects.c", "-o"])
+            .arg(dir.join("snap_ram_objects"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let sock = scratch("ram.sock");
+    let mut vm = Command::new(NIXVM)
+        .args(["run", "--control"])
+        .arg(&sock)
+        .args([
+            "--no-network",
+            "--cpus",
+            "2",
+            "--mem",
+            "64M",
+            "--max-mem",
+            "128M",
+            "--workdir",
+        ])
+        .arg(dir)
+        .args(["--", "/work/snap_ram_objects"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = vm.stdin.take().unwrap();
+    let mut lines = Lines::of(&mut vm);
+    lines.wait_for("ready");
+    let mut pid = vm.id().to_string();
+    let ram = ram_inode(&pid);
+    for size in ["128M", "64M"] {
+        ctl(&sock, &["set-memory", size]);
+        let reply = ctl(&sock, &["update", "restart"]);
+        assert_eq!(status_value(&reply, "ram-transfer"), "shared");
+        let next = status_value(&reply, "host-pid");
+        assert_ne!(next, pid);
+        assert_eq!(ram_inode(&next), ram);
+        pid = next;
+    }
+    input.write_all(b"go\n").unwrap();
+    drop(input);
+    assert!(vm.wait().unwrap().success());
+    assert_eq!(lines.rest(), ["ready", "objects ok"]);
 }

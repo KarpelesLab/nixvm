@@ -107,3 +107,110 @@ pub(super) fn restore_private(
     }
     Ok(())
 }
+
+#[cfg(all(test, any(nixvm_linux, target_os = "macos")))]
+mod tests {
+    use super::super::{
+        Arch, Handoff, Kernel, MountTable, Prot, RestoreOptions, SnapshotOptions, container, kind,
+    };
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    const RAM: u64 = 64 << 20;
+    const WORKING_SET: u64 = 32 << 20;
+    const ENTRY: u64 = 0x1_0000;
+
+    #[derive(Default, Debug)]
+    struct Transfer(Mutex<Vec<OwnedFd>>);
+
+    impl Handoff for Transfer {
+        fn begin(&self, fds: Vec<OwnedFd>) -> std::io::Result<()> {
+            *self.0.lock().unwrap() = fds;
+            Ok(())
+        }
+
+        fn commit(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn pool() -> GuestMemory {
+        GuestMemory::new_growable_shared(DEFAULT_GUEST_BASE, DEFAULT_GUEST_VSIZE, RAM, RAM)
+    }
+
+    #[test]
+    fn shared_update_stream_has_frame_offsets_and_no_page_data() {
+        let mut mem = pool();
+        let backend = crate::vcpu::interpreter(Arch::X86_64).unwrap();
+        mem.map(ENTRY, PAGE_SIZE, Prot::rx()).unwrap();
+        // exit(42)
+        mem.write_init(ENTRY, &[0xbf, 42, 0, 0, 0, 0xb8, 60, 0, 0, 0, 0x0f, 5])
+            .unwrap();
+        let base = ENTRY + PAGE_SIZE;
+        mem.map(base, WORKING_SET, Prot::rw()).unwrap();
+        for offset in (0..WORKING_SET).step_by(PAGE_SIZE as usize) {
+            mem.write_u64(base + offset, offset).unwrap();
+        }
+        let mut mounts = MountTable::new();
+        mounts.mount("/", Box::new(crate::fs::TmpFs::new()));
+        let mut k = Kernel::new(Arch::X86_64, mounts);
+        k.set_resources(crate::Resources::new(1, RAM));
+        k.set_guest_cpu(backend.name(), backend.guest_cpu());
+        k.set_cpu_features(backend.cpu_features());
+        k.boot(backend.new_vcpu(ENTRY, base + WORKING_SET).unwrap(), mem);
+
+        let transfer = Arc::new(Transfer::default());
+        let opts = SnapshotOptions {
+            handoff: Some(transfer.clone()),
+            digest: true,
+            ..SnapshotOptions::default()
+        };
+        let mut bytes = Vec::new();
+        k.snapshot(&mut bytes, &opts).unwrap();
+        drop(k);
+        let fds = std::mem::take(&mut *transfer.0.lock().unwrap());
+        assert_eq!(fds.len(), 1);
+        let mut reader = container::Reader::new(&bytes[..]).unwrap();
+        let mut count = 0;
+        while let Some(c) = reader.next_chunk().unwrap() {
+            match c.kind {
+                kind::FRAME_RUN => {
+                    let run: img::FrameRun = crate::snapshot::rec::from_slice(&c.data).unwrap();
+                    count += run.frames.len();
+                }
+                kind::PAGES | kind::OBJ_PAGES | kind::SYSV_SHM_PAGES => {
+                    panic!("unexpected RAM payload")
+                }
+                _ => {}
+            }
+        }
+        eprintln!(
+            "{count} resident frames, {} bytes in the handoff stream",
+            bytes.len()
+        );
+        assert_eq!(count as u64, WORKING_SET / PAGE_SIZE + 1);
+        assert!(bytes.len() < 256 * 1024);
+
+        let restore = |opts| Kernel::restore(&bytes[..], opts);
+        let options =
+            || RestoreOptions::default().backend(crate::vcpu::interpreter(Arch::X86_64).unwrap());
+        assert!(restore(options()).is_err());
+        assert!(restore(options().handoff(vec![])).is_err());
+        let wrong = pool().shared_fd().unwrap().try_clone_to_owned().unwrap();
+        let err = restore(options().handoff(vec![wrong])).unwrap_err();
+        assert!(
+            err.to_string().contains("wrong shared RAM descriptor"),
+            "{err}"
+        );
+
+        let mut restored = restore(options().handoff(fds)).unwrap();
+        {
+            let sh = restored.kernel.shared.lock().unwrap();
+            let mem = sh.spaces[0].lock().unwrap();
+            for offset in (0..WORKING_SET).step_by(PAGE_SIZE as usize) {
+                assert_eq!(mem.read_u64(base + offset).unwrap(), offset);
+            }
+        }
+        assert_eq!(restored.kernel.resume().unwrap(), 42);
+    }
+}

@@ -377,6 +377,7 @@ Chunk kinds (`snapshot::container::kind`), each payload one CBOR record:
 | 6 `TASK_STATE` | `TaskStateImage` | after the machine state, only when some task has any: timers, prctl, seccomp, ptrace, debug registers (and present whenever a task has fewer than all capabilities), so an older nixvm refuses it rather than drop them |
 | 40 `NAMESPACES` | `NsImage` | after the task state, only when the machine has namespaces beyond the initial ones, a mount table that isn't one plain list, or cgroups: each task's namespaces, the PID/user/time/UTS namespaces' state, every mount namespace's mounts, the cgroup hierarchy |
 | 41 `HANDOFF` | `HandoffImage` | critical, only during a same-host update. Records pause state, CPU and wall time consumed and disk quota usage. Requires a digest and a separate channel for descriptors. |
+| 42 `FRAME_RUN` | `FrameRun` | critical, immediately after a shared-RAM `HANDOFF`. Maps consecutive private, object or System V pages to physical frame offsets in the supplied descriptor. |
 | 32 `MEMORY` | `MemoryImage` | file mappings, shared memory objects, the shared-memory filesystems (memfds, `/dev/shm`), memory policies; only when there are any |
 | 33 `OBJ_PAGES` | `ObjPages` | ≤ 64 pages of a shared-memory object (or a mapped file's pages newer than the file), after `MEMORY` |
 | 35 `FILES` | `FilesImage` | fcntl attributes, unlinked-but-open files, locks, memfd seals; only when there are any |
@@ -635,6 +636,26 @@ area in § 9.
 | AArch32 exclusive monitor | cleared at quiesce (§ 3.1) | done |
 
 ### Memory (area: memory)
+
+During a [same-host update](control.md#update-a-running-vm), a VM with
+descriptor-backed RAM can transfer the pool itself. The receiver maps
+the same object at offset zero. Its local address can differ. Handoff
+compatibility level 2 includes a pool ID held in the reserved null frame.
+The receiver checks the ID, size and frame ownership before takeover.
+The stream digest covers the frame map and other serialized state. It
+does not hash the shared pool.
+
+Each resident data frame appears once in `FRAME_RUN`. A fork's other
+references use `PAGE_REFS` to preserve copy-on-write. The allocator
+reserves these offsets before rebuilding page tables. During setup,
+the receiver writes to a private overlay and reads unchanged frames
+directly from the pool. After the donor authorizes execution, the
+receiver applies the changed frames and resumes. Dropping a rejected
+receiver discards its overlay. Both processes must trust one another
+and keep the backing size fixed.
+
+Ordinary snapshot files remain self-contained with respect to guest
+RAM. The table below describes their page encoding.
 
 | State | How | Status |
 |---|---|---|

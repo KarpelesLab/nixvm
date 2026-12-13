@@ -128,8 +128,9 @@ own, and builds from source don't update themselves.
 
 On Unix, a guest started with `--control` or `--control-fd` can
 [update in place](docs/control.md#update-a-running-vm). The running nixvm
-downloads and starts the replacement before pausing the guest. It then
-transfers the guest's state and live TCP and UDP sockets on the same host.
+downloads and starts the replacement before pausing the guest. On Linux
+and macOS it can pass the guest RAM mapping and live TCP and UDP sockets
+as file descriptors. Look for `ram-transfer shared` in the update reply.
 
 ```sh
 nixvm update --control "$HOME/vm.sock" --check

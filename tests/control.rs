@@ -126,6 +126,7 @@ fn inherited_control_multiplexes_exec_and_snapshots() {
     // No reconnect or second hello. This very connection continues on a
     // new host process, still paused, with its original request sequence.
     let next = c.command(7, "update restart");
+    assert!(next.contains("ram-transfer shared\n"), "{next}");
     assert!(next.contains("host-pid "));
     assert!(!next.contains(&format!("host-pid {}\n", vm.0.id())));
     c.request(8, "exec\0/work/attached\0pipe");
