@@ -181,8 +181,14 @@ jobs:
         # gcc-multilib (which conflicts with the cross compiler) would also add
         # the /usr/include/asm link that -m32 builds find the x86 headers by.
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-i386 "lib32gcc-$(gcc -dumpversion | cut -d. -f1)-dev" clang lld
+          # Only the Ubuntu archive supplies these packages. An unrelated
+          # runner feed (e.g. packages.microsoft.com) can fail independently.
+          sources=/etc/apt/sources.list.d/ubuntu.sources
+          if [ ! -s "$sources" ]; then sources=/etc/apt/sources.list; fi
+          test -s "$sources"
+          apt=(sudo apt-get -o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          "${apt[@]}" update
+          "${apt[@]}" install -y gcc-aarch64-linux-gnu libc6-dev-i386 "lib32gcc-$(gcc -dumpversion | cut -d. -f1)-dev" clang lld
           [ -e /usr/include/asm ] || sudo ln -s x86_64-linux-gnu/asm /usr/include/asm
 
       # 32-bit ARM ones too: built by clang/lld against Alpine's armv7 musl
