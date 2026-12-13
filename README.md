@@ -625,8 +625,9 @@ eprintln!("{} bytes fetched", client.fetched());
 ## Run Docker images
 
 To run **Docker Engine inside a guest**, see [Docker inside nixvm](docs/docker.md).
-The example starts a disposable, offline daemon and can open a guest shell
-with a local BusyBox image ready to run.
+The example starts a disposable, offline daemon. Use `--shell` to try a
+local BusyBox image or [`--snapshot`](docs/docker.md#save-and-resume-a-live-docker-daemon)
+to save and resume the VM with two containers, one paused.
 
 Docker without dockerd: nixvm pulls an image (or reads a `docker save` /
 OCI layout archive), flattens its layers into a read-only root under a

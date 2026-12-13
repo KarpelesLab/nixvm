@@ -2,8 +2,8 @@
 # Offline Docker integration test for Linux/x86-64. Only the guest runs
 # Docker. Use the same Alpine minirootfs as the x86-64 CI job.
 set -euo pipefail
-if [[ $# -lt 1 || $# -gt 2 || ( $# == 2 && ${2-} != --shell ) || $(uname -sm) != 'Linux x86_64' ]]; then
-    echo "Usage on x86-64 Linux: $0 alpine-minirootfs-3.20.10-x86_64.tar.gz [--shell]" >&2
+if [[ $# -lt 1 || $# -gt 2 || ( $# == 2 && ${2-} != --shell && ${2-} != --snapshot ) || $(uname -sm) != 'Linux x86_64' ]]; then
+    echo "Usage on x86-64 Linux: $0 alpine-minirootfs-3.20.10-x86_64.tar.gz [--shell|--snapshot]" >&2
     exit 2
 fi
 nixvm=${NIXVM:-target/release/nixvm}
@@ -60,9 +60,15 @@ fi
 echo outer >/private-marker
 echo outer >/tmp/private-marker
 for ns in pid net mnt ipc uts; do readlink "/proc/self/ns/$ns" >"/tmp/$ns"; done
+# All mount sources are inside the guest, including the nested mount.
+mkdir -p /tmp/guest-bind/nested
+mount -t tmpfs tmpfs /tmp/guest-bind/nested
+docker volume create offline
 result=0
 docker run --rm --name inner --hostname inner --network=none --pull=never \
     --read-only --tmpfs /tmp --cap-drop=ALL \
+    --mount type=volume,src=offline,dst=/data \
+    --mount type=bind,src=/tmp/guest-bind,dst=/guest \
     --pids-limit=32 --memory=128m --security-opt no-new-privileges=true \
     local:nixvm /bin/sh -ec '
         test "$$" -eq 1
@@ -79,6 +85,10 @@ docker run --rm --name inner --hostname inner --network=none --pull=never \
         if (echo 64 >/sys/fs/cgroup/pids.max) 2>/dev/null; then exit 11; fi
         if /bin/busybox mount -t tmpfs tmpfs /tmp 2>/dev/null; then exit 12; fi
         if (echo x >/test-write) 2>/dev/null; then exit 13; fi
+        umask 000
+        echo persisted >/data/marker
+        echo nested >/guest/nested/marker
+        /bin/busybox chmod 666 /data/marker /guest/nested/marker
         for ns in pid net mnt ipc uts; do /bin/busybox readlink "/proc/self/ns/$ns"; done
         echo inside >/tmp/private-marker
         echo "nested stderr" >&2
@@ -93,14 +103,20 @@ for ns in pid net mnt ipc uts; do
     if grep -Fqx "$(cat "/tmp/$ns")" /tmp/inner.out; then exit 1; fi
 done
 test "$(cat /tmp/private-marker)" = outer
+test "$(cat /tmp/guest-bind/nested/marker)" = nested
 
 # Start two siblings concurrently. Each exec must join the right container
 # even while another runc is looking up its own /proc/thread-self/fd paths.
 start_container() {
     docker run -d --name "$1" --hostname "$1" --network=none --pull=never \
         --read-only --tmpfs /tmp --user 65534:65534 --cap-drop=ALL \
+        --mount type=volume,src=offline,dst=/data,readonly \
+        --mount type=bind,src=/tmp/guest-bind,dst=/guest,readonly \
         --security-opt no-new-privileges=true --pids-limit=32 --memory=128m \
-        local:nixvm /bin/busybox sleep 300
+        local:nixvm /bin/sh -ec '
+            echo "$1" >/tmp/reply
+            while :; do /bin/busybox nc -l -s 127.0.0.1 -p 18080 </tmp/reply; done
+        ' start "$1"
 }
 check_container() {
     docker exec "$1" /bin/sh -ec '
@@ -112,6 +128,13 @@ check_container() {
         test ! -e /run/docker.sock
         test ! -e /tmp/private-marker
         echo "$1" >/tmp/private-marker
+        test "$(/bin/busybox cat /data/marker)" = persisted
+        test "$(/bin/busybox cat /guest/nested/marker)" = nested
+        for path in /data/marker /guest/nested/marker; do
+            if (echo overwrite >"$path") 2>/dev/null; then exit 14; fi
+        done
+        if /bin/busybox ip link set lo down 2>/dev/null; then exit 15; fi
+        test "$(/bin/busybox nc -w 5 127.0.0.1 18080 </dev/null)" = "$1"
         /bin/busybox grep -Eq "^Seccomp:[[:space:]]+2$" /proc/self/status
         /bin/busybox grep -Eq "^CapEff:[[:space:]]+0+$" /proc/self/status
         /bin/busybox grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status
@@ -127,6 +150,7 @@ start_container left & first=$!
 start_container right & second=$!
 wait "$first"
 wait "$second"
+echo 'Checking concurrent Docker containers'
 check_container left & first=$!
 check_container right & second=$!
 wait "$first"
@@ -139,12 +163,56 @@ for ns in pid net mnt ipc uts; do
     test "$a" != "$outer"
     test "$b" != "$outer"
 done
+if nc -w 2 127.0.0.1 18080 </dev/null 2>/dev/null; then exit 16; fi
+if [ "${1:-}" = --snapshot ]; then
+    # Stop with two live listeners, one frozen in its own cgroup.
+    docker update --pids-limit=20 --memory=96m --cpus=0.5 right
+    docker pause right
+    cg=/sys/fs/cgroup/docker/$(docker inspect --format '{{.Id}}' right)
+    grep -qx 'frozen 1' "$cg/cgroup.events"
+    pids=$(docker inspect --format '{{.State.Pid}}' left right)
+    echo 'Ready to snapshot Docker'
+    read -r token
+    test "$token" = restored
+    test "$pids" = "$(docker inspect --format '{{.State.Pid}}' left right)"
+    test "$(docker inspect --format '{{.State.Paused}}' right)" = true
+    grep -qx 'frozen 1' "$cg/cgroup.events"
+    docker unpause right
+    grep -qx 'frozen 0' "$cg/cgroup.events"
+    docker exec right /bin/sh -ec '
+        test "$(/bin/busybox cat /sys/fs/cgroup/pids.max)" = 20
+        test "$(/bin/busybox cat /sys/fs/cgroup/memory.max)" = 100663296
+        test "$(/bin/busybox cat /sys/fs/cgroup/cpu.max)" = "50000 100000"
+        test "$(/bin/busybox nc -w 5 127.0.0.1 18080 </dev/null)" = right
+    '
+    docker update --pids-limit=32 right
+    echo 'Resumed Docker containers'
+fi
+# Join just the network of one sibling. Its listener must be reachable,
+# and its temporary files must still belong to its own mount namespace.
+docker run --rm --network=container:left --pull=never --read-only \
+    --tmpfs /tmp --user 65534:65534 --cap-drop=ALL \
+    --security-opt no-new-privileges=true --pids-limit=32 --memory=128m \
+    local:nixvm /bin/sh -ec '
+        test "$(/bin/busybox readlink /proc/self/ns/net)" = "$1"
+        test ! -e /tmp/reply
+        test "$(/bin/busybox nc -w 5 127.0.0.1 18080 </dev/null)" = left
+    ' check "$(grep '^net:' /tmp/left.out)"
 for name in left right; do
-    test "$(docker exec "$name" /bin/busybox cat /tmp/private-marker)" = "$name"
+    docker exec "$name" /bin/sh -ec '
+        test "$(/bin/busybox cat /tmp/private-marker)" = "$1"
+        test "$(/bin/busybox cat /data/marker)" = persisted
+        if (echo overwrite >/guest/nested/marker) 2>/dev/null; then exit 17; fi
+        /bin/busybox grep -Eq "^Seccomp:[[:space:]]+2$" /proc/self/status
+        /bin/busybox grep -Eq "^CapEff:[[:space:]]+0+$" /proc/self/status
+        test "$(/bin/busybox cat /sys/fs/cgroup/pids.max)" = 32
+    ' check "$name"
 done
 test "$(cat /tmp/private-marker)" = outer
 docker stop -t 1 left right
 docker rm left right
+docker volume rm offline
+umount /tmp/guest-bind/nested
 left=$(docker ps --all --quiet)
 test -z "$left"
 echo 'PASS Docker inside nixvm'
@@ -153,7 +221,35 @@ GUEST
 # Disable ambient GPU passthrough even if the caller uses it in other VMs.
 unset NIXVM_NVIDIA NIXVM_GPU
 cpus=${NIXVM_DOCKER_CPUS:-2}
-timeout --foreground -k 5 "${NIXVM_DOCKER_TIMEOUT:-240}" "$nixvm" run --no-workdir --no-network \
-    --root "$root" --mem 3G --cpus "$cpus" \
-    --env LD_LIBRARY_PATH=/lib64 \
-    -- /bin/sh /test-docker "${@:2}"
+vm=(timeout --foreground -k 5 "${NIXVM_DOCKER_TIMEOUT:-240}" "$nixvm")
+run=(run --no-workdir --no-network --root "$root" --mem 3G --cpus "$cpus" --env LD_LIBRARY_PATH=/lib64)
+if [[ ${2-} != --snapshot ]]; then
+    "${vm[@]}" "${run[@]}" -- /bin/sh /test-docker "${@:2}"
+    exit
+fi
+
+# Give the source a blocking stdin and keep the root available until
+# restore finishes. On failure stop the process before removing its files.
+sock=$work/control
+mkfifo "$work/input"
+exec 3<>"$work/input"
+"${vm[@]}" "${run[@]}" --control "$sock" -- /bin/sh /test-docker --snapshot \
+    <&3 >"$work/source.log" &
+runner=$!
+finish_source() {
+    kill "$runner" 2>/dev/null || :
+    wait "$runner" || :
+    cat "$work/source.log"
+    rm -rf -- "$work"
+}
+trap finish_source EXIT
+until grep -qx 'Ready to snapshot Docker' "$work/source.log"; do
+    kill -0 "$runner" 2>/dev/null || exit 1
+    sleep 0.1
+done
+"${vm[@]}" snapshot take --stop --control "$sock" "$work/docker.nxs"
+wait "$runner"
+trap 'rm -rf -- "$work"' EXIT
+exec 3>&-
+cat "$work/source.log"
+"${vm[@]}" restore --no-network "$work/docker.nxs" <<<restored

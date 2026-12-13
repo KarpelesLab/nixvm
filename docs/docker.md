@@ -61,10 +61,32 @@ exit
 The image contains only the BusyBox executable, the `/bin/sh` link and its
 loader. Call other applets with `/bin/busybox NAME`. Set `NIXVM` to select
 another nixvm binary or
-`NIXVM_DOCKER_TIMEOUT` for the host time limit in seconds (default 240,
-including shell time). The guest gets 3 GiB of RAM and two vCPUs. To
-exercise more CPUs, run `NIXVM_DOCKER_CPUS=4 scripts/docker-in-nixvm.sh "$archive"`.
+`NIXVM_DOCKER_TIMEOUT` for the host time limit per nixvm invocation in
+seconds (default 240, including shell time). The guest gets 3 GiB of RAM
+and two vCPUs. To exercise more CPUs, run
+`NIXVM_DOCKER_CPUS=4 scripts/docker-in-nixvm.sh "$archive"`.
 The guest tools use their normal Go scheduling and preemption settings.
+
+## Save and resume a live Docker daemon
+
+Run the same offline test with a whole-VM checkpoint in the middle.
+
+```sh
+NIXVM_DOCKER_CPUS=4 scripts/docker-in-nixvm.sh "$archive" --snapshot
+```
+
+The script updates one container's PID, memory and CPU limits, pauses it,
+then uses [the control socket](control.md) to save and stop the VM. A new
+nixvm process restores Docker, containerd, the shims and both containers.
+The test checks the guest PIDs and frozen state, unpauses the container,
+verifies the new limits and contacts the original loopback listeners.
+Look for `Resumed Docker containers` followed by `PASS Docker inside nixvm`.
+
+This exercises nixvm snapshots independently of Docker's checkpoint API.
+The script keeps the same temporary Alpine root for both processes and
+removes it and the snapshot at the end. For a durable snapshot keep its
+[referenced filesystems](snapshot.md) available. Protect the snapshot
+and control socket as carefully as the running daemon.
 
 ## Isolation and verification
 
@@ -76,8 +98,12 @@ The guest tools use their normal Go scheduling and preemption settings.
   and keep secrets out of the guest. See [Docker Engine security](https://docs.docker.com/engine/security/).
 * The daemon uses the [VFS storage driver](https://docs.docker.com/engine/storage/drivers/vfs-driver/)
   with the containerd image store disabled and the cgroupfs driver. Bridge
-  creation, forwarding and firewall setup are disabled. The container uses
-  [none networking](https://docs.docker.com/engine/network/drivers/none/).
+  creation, forwarding and firewall setup are disabled. Two containers use
+  [none networking](https://docs.docker.com/engine/network/drivers/none/)
+  and listen on the same loopback port. Each receives its own response.
+  The outer guest cannot connect. A third container explicitly joins the
+  first one's network with `--network=container:left` and can connect
+  while keeping its own private files.
 * The smoke test checks PID 1, a private hostname, separate PID, mount, IPC,
   network and UTS namespace identifiers, and isolation of files and the
   daemon socket. It checks seccomp filter mode, no new privileges, zero
@@ -89,6 +115,11 @@ The guest tools use their normal Go scheduling and preemption settings.
   namespaces, with the expected hostname, privileges and process limit.
   Each container writes the same path on its private tmpfs. A second
   command reads it back before the test stops and removes both containers.
+* A named volume and a guest bind mount retain data written by the first
+  container. The next containers mount them read-only and check that writes
+  fail, including on a nested tmpfs. The test removes the volume at the
+  end. Guest `mount_setattr` supports read-only and propagation changes,
+  including recursive changes. Other mount attributes are rejected.
 * nixvm recognizes the cgroup device rules produced by runc as a bounded
   list of comparisons. It enforces those rules on guest devices. It never
   executes the supplied program or submits it to the host kernel. Each
@@ -99,12 +130,14 @@ The guest tools use their normal Go scheduling and preemption settings.
 
 ## Scope
 
-The concurrent test passed with Docker Engine 29.5.2, containerd 2.3.2
-and runc 1.4.3 on x86-64 KVM with one, two, four and eight vCPUs, and on
-the x86-64 interpreter with two vCPUs.
+The concurrent test, including live snapshot and restore, passed with
+Docker Engine 29.5.2, containerd 2.3.2 and runc 1.4.3 on x86-64 KVM
+with one, two, four and eight vCPUs and on the x86-64 interpreter with
+two and four vCPUs.
 
-Docker may warn that swap limits are unavailable. The test checks the
-memory limit independently. Other runtime versions, architectures,
+Docker may warn that swap limits are unavailable or IPv4 forwarding is
+disabled. The test checks the memory limit independently and uses only
+guest loopback and Unix sockets. Other runtime versions, architectures,
 rootless Docker, overlay2, network bridges, published ports and builds
 are outside this test.
 
