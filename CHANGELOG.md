@@ -7,6 +7,143 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.17](https://github.com/KarpelesLab/nixvm/compare/v0.0.16...v0.0.17) - 2026-12-13
+
+### Other
+
+- Deliver interactive VM output before pump returns and fix CI races
+- Add live VM management, attached shells and growing qcow2 disks
+- finish cross-process Mach IPC, bootstrap services and kqueue notifications
+- Merge master into wip/darwin-round5
+- WIP darwin round 5: Mach IPC between processes, port notifications, bootstrap, VFS change notifications (unfinished, untested)
+- rsemu's XSAVE variants are a known CPU-check gap; a real-CPU KVM snapshot is refused on the interpreter
+- clippy (as_chunks_mut, assert_eq), tests/kms: the hotplug tests clear their done marker; README
+- AUTH_MAGIC is master-only; tests: cage and sway on the KMS display
+- a new size is a monitor swap; tests: weston and Xorg follow it
+- weston's panel launcher starts a terminal whose shell prompts
+- kms, evdev: an EDID for the connector; keyboard autorepeat
+- the CPU check covers leaf 0xD (XSAVEOPT/XSAVEC/XGETBV1/XSAVES, XCR0)
+- O_PATH|O_NOFOLLOW on a symlink opens the link itself
+- controlling terminals per session, job control on ptys
+- a caught fault in tests/darwin/signals.c
+- docs for round 4 (signals, fork and posix_spawn, the two shared regions, EVFILT_PROC/SIGNAL, the user database; what runs on a Mac now)
+- EVFILT_PROC (NOTE_EXIT, NOTE_EXITSTATUS) and EVFILT_SIGNAL fire, directly and through libdispatch's sources
+- a readable stand-in /etc/master.passwd on a root that keeps its own (a Mac's /), made from /etc/passwd without hashes
+- a shared region per pointer-authentication kind (arm64 tasks get the cache's authenticated pointers unsigned): the CLT shims make, python3, git run; arm64 register names in fault reports
+- signals with handlers (XNU's frame, the trampoline, sigreturn and its token, sigaltstack, sigsuspend, sigwait, itimers, nanosleep), fork, vfork, posix_spawn of new processes, waitid
+- the playback stream's period timer ticks once a period
+- clippy, docs (README, snapshot table, VNC's one-way audio), --sound help
+- /dev/snd/timer (the PCM streams' period timers, for alsa-lib's period events); /sys/class/sound listed; tests: PulseAudio
+- SYNC_PTR before hw_params (alsa-lib syncs as it opens); tests: alsa-utils on Alpine, the tones over VNC
+- an ALSA card (/dev/snd control and PCM devices) played and recorded through the console
+- docs for round 3 (threads, waits, the workqueue, kqueues and workloops, port sets, timers; what runs on a Mac and what doesn't yet)
+- clippy and unit-test fixes for round 3
+- ulock flags (NO_ERRNO, shared and 64-bit words, the waiters count), clock_sleep_trap; tests for threads, dispatch and the tools
+- port sets, Mach timer ports, the root's own version strings: plutil and CFRunLoop run
+- AMFI's dyld policy, posix_spawn with POSIX_SPAWN_SETEXEC, abort_with_payload: the CLT python3 runs
+- blocking Mach receives, EVFILT_MACHPORT, proc_info, host_get_special_port: sw_vers, date and perl run
+- threads, blocking waits, workqueues, kqueues and workloops: pthreads and libdispatch run
+- arm64 programs run with the arm64e dyld, signing return addresses only (as XNU)
+- kms, evdev, devices: clippy (as_chunks, Rect, finish_non_exhaustive, ioctl tables)
+- Xorg (modesetting, libinput via udev) and xterm on the KMS display; /dev/tty finds a pty opened after setsid; docs
+- the KMS display over VNC (Sandbox::console with --kms); a new size is a hotplug uevent
+- weston (Alpine by digest, NIXVM_OCI_TESTS) on the KMS display: desktop, a click and typing through libinput
+- uevent sockets: groups from bind, device events one datagram each, root's credentials, udev filters accepted
+- virtual consoles for an X server, sysfs class/bus dirs udev enumerates, weston test, u64::MAX since
+- a raw-ioctl KMS client modesets, flips, reads events and a key; --kms/--kms-png
+- /dev/dri/card0 (KMS display) and /dev/input/event0-1 (evdev) for a guest's own X server or compositor
+- X and Wayland windows share the stack and the keyboard
+- bound what Xwayland's connection may make it hold; only Xwayland's own surface messages count
+- X11 apps on the display (--x11); tests/x11_display: an override-redirect window
+- clippy-clean xwm and xproto
+- glxgears on the virtual GPU through Xwayland's glamor
+- X apps on the built-in display over VNC
+- X11 apps through the guest's Xwayland, with nixvm as window manager
+- served listening sockets, socket pairs and PID 1 descriptors for a guest server
+- task_restartable_ranges_synchronize answers too (objc calls it once register works)
+- docs for round 2 (HVF, the shared region, Mach IPC); the milestone as a test
+- execve of Mach-O programs, getattrlistbulk, statfs64; sh -c and ls run on HVF
+- the shared region, Mach IPC and a MIG server; /bin/echo runs on HVF
+- pointer authentication and TPIDRRO_EL0 for Darwin tasks; a CPU-side pointer signer
+- in the release binaries and CI; its missing-feature message like the others'
+- a since the screen never had asks for the current frame
+- the display over VNC; the CLI builds without vnc
+- the built-in display over VNC, clipboard both ways
+- viewer clipboard text reaches the guest before the keys after it
+- nixvm run --vnc: serve the display over VNC; Sandbox::console
+- an RFB client against a fake console
+- an RFB 3.8 server for a console (feature vnc)
+- the built-in compositor as a console device (screen, controls, clipboard)
+- no dead-code warning on wasm32
+- snapshot format: zstd chunks and a SHA-256 digest trailer; fixture v2
+- ptrace, timers: an armed single step and wall-clock timers across a snapshot
+- a restored host connection reports its reset once, as Linux; socket timeouts across a snapshot tested
+- guest stdout/stderr written off the scheduler's thread, bounded, kept in snapshots
+- a failure snapshot when PID 1 dies of a fault
+- an epoll inside an epoll is readable while it has events; loops refused
+- duplicate CBOR keys and chunk kinds fail to compile; top-level keys pinned in keys.txt
+- a 32-bit ARM task's cpuinfo describes an ARMv7 CPU
+- a #! script gets the name it was run by, not its symlink's target
+- an empty path is ENOENT unless AT_EMPTY_PATH
+- sed -i on a big file in a host directory, x86-64 and arm64 AzusaOS
+- files of any mode used through the descriptor that made them, in a guest on a host directory
+- read and write a file its owner may not, through the guest's descriptor
+- the interface between the VM's screen, input, sound and clipboard devices and outside frontends (VNC)
+- gates (clippy type alias, fstool-gated image test, wasm warnings)
+- System V objects of IPC namespaces (SysvPermImage key 4)
+- namespaces, mount tables and cgroups (area namespaces)
+- an OCI image root by digest, an AzusaOS root in both /pkg/main modes
+- filesystems by reference (area filesystems)
+- snapshot restore: mark address spaces several tasks run in as shared, as clone does
+- shasum under a C locale
+- guest conformance on a Mac (HVF serial and SMP); hvf-itest signs runners
+- single steps (PTRACE_SINGLESTEP)
+- reload a vcpu's registers on a thread it left; no flush stub from EL1
+- the resize test on a Mac, on HVF, the interpreter and rsemu
+- tests for a kick before the run and kicks racing runs
+- HVF as a snapshot backend on a Mac; scripts/hvf-itest.sh
+- POSIX message queues move to MachineImage key 52 (50 is stdin_unread)
+- the refusal test holds a seccomp user-notification listener
+- snapshot_runs: clippy (a SysV attachment's check as one condition)
+- System V shared memory (area ipc)
+- the inotify stub round-trips as itself, not as an eventfd
+- AF_UNIX sockets in the network area's socket table
+- IPC and event state (area ipc)
+- threads of one process trapping at once on several KVM CPUs
+- a TSS and a kernel stack for each host thread (CPU slot), every mode
+- the control socket, migration, Sandbox-level API, failure reports, host stdin off-thread (areas api and io)
+- snapshot api/io: clippy and wasm32 fixes
+- control socket (live snapshot on stdin, resize, migration over a pipe, restored machine controlled), Sandbox controller + restore, snapshot_on_failure
+- --control socket, snapshot take/ls/info --json, ctl, restore - / --control / network / snapshot flags, --snapshot-on-failure, --max-cpus/--max-mem
+- report (processes, syscalls, exit statuses, memory, mounts; JSON) and ls of in-memory directories, read offline
+- Controller (snapshot/stop/resize a run from another thread), control socket, Sandbox::restore, snapshot_on_failure
+- stdin read off the scheduler's thread; stop requests; at-exit snapshot on signals and time limits; snapshot_on_failure
+- a memory fault leaves a single step armed
+- time used against limits carried, pending single step, docs checklist (core, debug, security)
+- timers, caps, prctl, seccomp, ptrace and debug registers (areas core, debug, security)
+- docs/darwin.md, the design; read x16 as XNU does; lint fixes
+- Darwin system calls on the kernel, arm64 on rsemu
+- Mach-O reader, Darwin ABI facts and program loader (feature `darwin`)
+- the i386 quiesce test asks for 2 snapshots, not 8 (load-dependent)
+- i386 tasks (x86-64 compatibility mode) on KVM, the interpreter and rsemu
+- the guest's monotonic clock carries on across a restore; vDSO carried
+- memory and files areas
+- empty argument lists under macOS's bash 3.2 and set -u
+- aarch64 and armv7 guests restored across backends
+- aarch64 and 32-bit ARM tasks
+- snapshot (network): clippy, rustdoc and wasm fixes
+- network tests (socket table round trip, allowlist memory) and checklist
+- inet sockets and the egress backend (area network)
+- resources across a snapshot, and a snapshot never sees half a resize
+- clippy (Duration unit, Default naming)
+- CPUs 1->4->2->3->1 and memory up/down under a running guest
+- change a running VM's CPUs and memory
+- name the CPU features a restore would lack
+- a child process across the snapshot; clippy and doc fixes
+- tests, fixture and design doc
+- take and restore machines (x86-64 slice)
+- the container format and CBOR records
+
 ## [0.0.16](https://github.com/KarpelesLab/nixvm/compare/v0.0.15...v0.0.16) - 2026-12-12
 
 ### Other
