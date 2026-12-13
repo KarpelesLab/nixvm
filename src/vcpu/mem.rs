@@ -558,7 +558,7 @@ impl GuestMemory {
     /// let the updater fall back to a conventional snapshot.
     #[cfg(any(unix, nixvm_linux))]
     #[must_use]
-    pub fn new_growable_shared(
+    pub(crate) fn new_growable_shared(
         base: u64,
         vsize: u64,
         phys_bytes: u64,
@@ -601,7 +601,7 @@ impl GuestMemory {
     /// The donor keeps its own tables until [`Self::publish_shared`]. Dropping
     /// the staged pool instead leaves the donor's RAM completely unchanged.
     #[cfg(any(unix, nixvm_linux))]
-    pub fn from_shared(
+    pub(crate) fn from_shared(
         base: u64,
         vsize: u64,
         phys_bytes: u64,
@@ -652,7 +652,7 @@ impl GuestMemory {
     /// handoff. Never resize the backing or modify it through this handle.
     #[cfg(any(unix, nixvm_linux))]
     #[must_use]
-    pub fn shared_fd(&self) -> Option<BorrowedFd<'_>> {
+    pub(crate) fn shared_fd(&self) -> Option<BorrowedFd<'_>> {
         self.phys.shared_fd()
     }
 
@@ -666,7 +666,7 @@ impl GuestMemory {
     /// Publish a staged restore once the donor has yielded the pool and
     /// before any guest CPU can access it. All spaces share one publication.
     #[cfg(any(unix, nixvm_linux))]
-    pub fn publish_shared(&self) {
+    pub(crate) fn publish_shared(&self) {
         lock_fa(&self.fa, self.memcg).finish_import();
         self.phys.publish_shared();
     }
@@ -2196,7 +2196,7 @@ impl GuestMemory {
     /// page, consuming its initial reference. Any further copy-on-write
     /// mappings use [`Self::cow_protect`] and [`Self::restore_share`].
     #[cfg(any(unix, nixvm_linux))]
-    pub fn restore_import(&mut self, va: u64, frame: u64) -> Result<(), MemError> {
+    pub(crate) fn restore_import(&mut self, va: u64, frame: u64) -> Result<(), MemError> {
         let p = self.page_index(va).ok_or(MemError::OutOfBounds(va))?;
         if !self.mapped[p] || self.shared_anon[p] {
             return Err(MemError::Unmapped(va));

@@ -38,6 +38,11 @@ fn tcp_across_rollback_and_replacement() {
         let code = receive(&args.collect::<Vec<_>>());
         std::process::exit(i32::from(code != ExitCode::SUCCESS));
     }
+    check_transfer(true, "shared");
+    check_transfer(false, "streamed");
+}
+
+fn check_transfer(shared: bool, mode: &str) {
     let dir = std::env::temp_dir().join(format!("nixvm-takeover-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let gcc = Command::new("gcc")
@@ -53,7 +58,7 @@ fn tcp_across_rollback_and_replacement() {
     let port = listener.local_addr().unwrap().port();
     let vm = Sandbox::builder()
         .work_dir(&dir)
-        .shared_ram(true)
+        .shared_ram(shared)
         .command(["/work/test"])
         .network(nixvm::Network::egress(move || Box::new(Loopback(port))))
         .build();
@@ -117,7 +122,7 @@ fn tcp_across_rollback_and_replacement() {
         assert!(ctl.is_running() && server.active());
         round(b'c');
         let reply = server.replace(&ctl, 3, target(None)).unwrap();
-        assert!(reply.contains("ram-transfer shared\n"), "{reply}");
+        assert!(reply.contains(&format!("ram-transfer {mode}\n")), "{reply}");
         assert!(matches!(
             worker.join().unwrap(),
             Err(nixvm::Error::Vcpu(nixvm::vcpu::VcpuError::Stopped))
