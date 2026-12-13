@@ -5208,6 +5208,30 @@ impl Kernel {
                     .collect();
                 r.push(done());
                 r
+            } else if nlmsg_type == RTM_GETLINK {
+                // A point lookup, as used by runc to find lo before
+                // bringing it up, never sees links outside the socket's ns.
+                let index = body
+                    .get(20..24)
+                    .map(|b| i32::from_le_bytes(b.try_into().unwrap()));
+                let name = link_name(body);
+                let link = net.ifaces_of(ns).into_iter().find(|i| {
+                    index == Some(i.index) || (index == Some(0) && name == Some(i.name.as_bytes()))
+                });
+                if let Some(i) = link {
+                    let mut r = vec![build_rtm_newlink(nlmsg_seq, pid, &i)];
+                    if want_ack {
+                        r.push(encode_nlmsgerr(0, &orig_hdr, nlmsg_seq, pid));
+                    }
+                    r
+                } else {
+                    let e = if body.len() < 32 {
+                        Errno::EINVAL
+                    } else {
+                        Errno::ENODEV
+                    };
+                    vec![encode_nlmsgerr(-e.0, &orig_hdr, nlmsg_seq, pid)]
+                }
             } else if nlmsg_type == RTM_GETADDR && dump {
                 let mut r = Vec::new();
                 for i in net.ifaces_of(ns) {
@@ -5697,6 +5721,21 @@ fn mask_prefix<const N: usize>(ip: &[u8; N], len: u8) -> [u8; N] {
     out
 }
 
+/// IFLA_IFNAME after the netlink header and ifinfomsg.
+fn link_name(body: &[u8]) -> Option<&[u8]> {
+    let mut attrs = body.get(32..)?;
+    while attrs.len() >= 4 {
+        let len = usize::from(u16::from_le_bytes([attrs[0], attrs[1]]));
+        let ty = u16::from_le_bytes([attrs[2], attrs[3]]);
+        let data = attrs.get(4..len)?;
+        if ty == IFLA_IFNAME {
+            return data.split(|&b| b == 0).next();
+        }
+        attrs = attrs.get((len + 3) & !3..)?;
+    }
+    None
+}
+
 /// An `RTM_NEWLINK`/`RTM_SETLINK` request (`body` is the whole message) in
 /// namespace `ns`: bring `lo` up or down, the one change modelled. Returns 0
 /// or a positive errno. `tun0` stays up, and the other interfaces don't exist.
@@ -5711,25 +5750,7 @@ fn set_link(net: &mut Net, ns: u32, privileged: bool, body: &[u8]) -> i32 {
     if change == 0 {
         change = u32::MAX; // the old convention: every flag given is meant
     }
-    // An interface named by IFLA_IFNAME instead of its index.
-    let named_lo = || {
-        let mut at = 32;
-        while at + 4 <= body.len() {
-            let len = usize::from(u16::from_le_bytes([body[at], body[at + 1]]));
-            let ty = u16::from_le_bytes([body[at + 2], body[at + 3]]);
-            if len < 4 {
-                break;
-            }
-            if ty == IFLA_IFNAME {
-                return body
-                    .get(at + 4..at + len)
-                    .is_some_and(|n| n.split(|&b| b == 0).next() == Some(b"lo"));
-            }
-            at += (len + 3) & !3;
-        }
-        false
-    };
-    let is_lo = index == LOOPBACK_IFINDEX || (index == 0 && named_lo());
+    let is_lo = index == LOOPBACK_IFINDEX || (index == 0 && link_name(body) == Some(b"lo"));
     let is_tun = index == TUN_IFINDEX && ns == 0 && net.link().is_some();
     if !is_lo && !is_tun {
         return Errno::ENODEV.0;
@@ -7936,6 +7957,64 @@ mod tests {
             off += aligned;
         }
         None
+    }
+
+    #[test]
+    fn netlink_getlink_by_name_or_index() {
+        let (k, mut mem, mut v, mut cx) = setup();
+        let fd = call(
+            &k,
+            &mut cx,
+            &mut mem,
+            &mut v,
+            Sysno::Socket,
+            [
+                u64::from(AF_NETLINK),
+                SOCK_RAW | SOCK_NONBLOCK,
+                NETLINK_ROUTE,
+                0,
+                0,
+                0,
+            ],
+        ) as u64;
+        for (index, name, ty) in [
+            (0, "lo", RTM_NEWLINK),
+            (LOOPBACK_IFINDEX, "", RTM_NEWLINK),
+            (0, "missing", NLMSG_ERROR),
+        ] {
+            let mut payload = vec![0; 16];
+            payload[4..8].copy_from_slice(&index.to_le_bytes());
+            if !name.is_empty() {
+                payload.extend(encode_rtattr(IFLA_IFNAME, format!("{name}\0").as_bytes()));
+            }
+            let req = encode_nlmsg(RTM_GETLINK, NLM_F_REQUEST, 42, 0, &payload);
+            let addr = 0x1_1000;
+            mem.write(addr, &req).unwrap();
+            let len = req.len() as u64;
+            assert_eq!(
+                call(
+                    &k,
+                    &mut cx,
+                    &mut mem,
+                    &mut v,
+                    Sysno::Write,
+                    [fd, addr, len, 0, 0, 0]
+                ),
+                len as i64
+            );
+            let n = call(
+                &k,
+                &mut cx,
+                &mut mem,
+                &mut v,
+                Sysno::Read,
+                [fd, addr, 2048, 0, 0, 0],
+            );
+            assert!(n > 0);
+            let msgs = parse_nlmsgs(&mem.read_vec(addr, n as usize).unwrap());
+            assert_eq!(msgs.len(), 1);
+            assert_eq!((msgs[0].0, msgs[0].1), (ty, 42));
+        }
     }
 
     #[test]
