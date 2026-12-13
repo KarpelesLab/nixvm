@@ -58,11 +58,14 @@ fn check_transfer(shared: bool, mode: &str) {
     let port = listener.local_addr().unwrap().port();
     let vm = Sandbox::builder()
         .work_dir(&dir)
+        .display(320, 200)
         .shared_ram(shared)
         .command(["/work/test"])
         .network(nixvm::Network::egress(move || Box::new(Loopback(port))))
         .build();
     let ctl = vm.controller();
+    let frontend = graphics::bridge(vm.console().unwrap()).unwrap();
+    let screen = frontend.screen.unwrap();
     let (peer, conn) = UnixStream::pair().unwrap();
     let server = Server::new(Endpoint::Connected(conn), RunOptions::default(), true);
     let target = |install| {
@@ -102,6 +105,14 @@ fn check_transfer(shared: bool, mode: &str) {
         socket.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"!");
         let mut round = |input: u8| {
+            // The same frontend must talk to the active worker after both
+            // kinds of rollback and again after the committed transfer.
+            assert_eq!(screen.size(), (320, 200));
+            assert!(
+                screen
+                    .frame(0, &mut |frame| assert_eq!(frame.data.len(), 320 * 200 * 4))
+                    .is_some()
+            );
             socket.write_all(&[input]).unwrap();
             socket.read_exact(&mut buf).unwrap();
             assert_eq!(buf, [input + 1]);

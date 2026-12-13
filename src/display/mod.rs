@@ -99,7 +99,7 @@ struct State {
 
 /// The compositor as the kernel runs it: the [`Service`] behind a
 /// [`Display`].
-struct Server {
+pub(crate) struct Server {
     shared: Arc<Mutex<State>>,
     comp: server::Compositor,
     listener: usize,
@@ -358,6 +358,10 @@ impl crate::console::Screen for Display {
         Some(st.generation)
     }
 
+    fn capture_png(&self) -> Option<Vec<u8>> {
+        (self.clients() > 0).then(|| self.png())
+    }
+
     fn request_size(&self, width: u32, height: u32) {
         self.input(Input::Resize { width, height });
     }
@@ -405,6 +409,10 @@ impl State {
 }
 
 impl Service for Server {
+    fn snapshot_service(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn service(&mut self, kernel: &Kernel) {
         let io = kernel.io_events();
         let (input, presented, last_frame_ms, clip_set) = {
@@ -506,6 +514,7 @@ mod protocol;
 mod render;
 mod seat;
 mod server;
+pub(crate) use server::snapshot::Image as DisplayImage;
 mod shell;
 mod wire;
 mod xproto;

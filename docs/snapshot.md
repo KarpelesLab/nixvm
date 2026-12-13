@@ -775,8 +775,9 @@ is listed below.
 
 | State | Status |
 |---|---|
-| NVIDIA passthrough, GPU (virgl), display service | refused while attached (host state can't move) |
-| KMS display, evdev input devices, virtual consoles (`SandboxBuilder::kms`), their descriptors and dma-bufs | refused while attached (todo: modes, framebuffers, planes, queued events) |
+| NVIDIA passthrough, GPU (virgl), Xwayland integration | refused while attached |
+| KMS display, evdev input devices, virtual consoles (`SandboxBuilder::kms`), their descriptors and software-backed dma-bufs | [saved](graphics.md) in `GRAPHICS` and memory objects, including modes, planes, pending flips, input and event queues |
+| Built-in Wayland software display (`SandboxBuilder::display`) | [saved](graphics.md) in `GRAPHICS`, including connected clients, committed pixels and pending input. The record must fit in 64 MiB. Active clipboard pipe transfers prevent capture. |
 | sound card (`SandboxBuilder::sound`): `/dev/snd` descriptors, stream state and buffers, mixer, timers | refused while attached, by name (todo: parameters, pointers, buffers, mixer values) |
 | `/dev/null`, `/dev/zero`, `/dev/urandom`, … | done (made afresh) |
 | interactive terminal (browser), buffered input | refused (todo: buffer + the terminal's size) |

@@ -1044,6 +1044,10 @@ impl Screen for Kms {
         Some(st.generation)
     }
 
+    fn capture_png(&self) -> Option<Vec<u8>> {
+        self.png()
+    }
+
     fn request_size(&self, width: u32, height: u32) {
         let (w, h) = (width.clamp(1, MAX_DIM), height.clamp(1, MAX_DIM));
         let mut st = self.0.st.lock().unwrap();

@@ -44,9 +44,9 @@ pub struct ClipRead {
 #[derive(Default)]
 pub struct ClipState {
     /// The text nixvm offers while it owns the selection.
-    own: Vec<u8>,
+    pub(super) own: Vec<u8>,
     /// The selection last seen, so a change starts a read.
-    seen: Option<SurfRef>,
+    pub(super) seen: Option<SurfRef>,
     /// The client selection being read, if any.
     read: Option<ClipRead>,
     /// Pastes of nixvm's text: the pipe, how much of the text went in.

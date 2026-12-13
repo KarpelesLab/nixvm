@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 #[path = "supervisor.rs"]
 mod supervisor;
-#[cfg(feature = "vnc")]
 use super::graphics;
 use supervisor::{Parent, Successor, Worker};
 
@@ -167,7 +166,6 @@ impl Server {
             let sink = BufWriter::with_capacity(128 << 10, conn.try_clone()?);
             let endpoint = endpoint.try_clone_to_owned()?;
             let ancillary = vec![candidate.parent];
-            #[cfg(feature = "vnc")]
             let ancillary = ancillary
                 .into_iter()
                 .chain(graphics::begin()?)
@@ -201,7 +199,6 @@ impl Server {
             let pause = transfer.elapsed.lock().unwrap().1.as_micros();
             Ok((ram, pause))
         })();
-        #[cfg(feature = "vnc")]
         graphics::finish(result.is_ok());
         if let Some(parent) = &self.parent
             && let Err(e) = parent.complete(result.is_ok())
@@ -490,7 +487,6 @@ fn restore(
             Ok(Parent { pid, requests })
         })
         .transpose()?;
-    #[cfg(feature = "vnc")]
     let graphics_fd = ancillary.next();
     if ancillary.next().is_some() {
         return Err(io::Error::other("unsupported extra handoff descriptors"));
@@ -513,7 +509,6 @@ fn restore(
         ..RunOptions::default()
     };
     let vm = options.configure(vm);
-    #[cfg(feature = "vnc")]
     if let Some(fd) = graphics_fd {
         graphics::adopt(fd, &vm)?;
     }
@@ -525,7 +520,6 @@ fn restore(
         expect(&conn, b"G")?;
         drop(conn);
         server.active.store(true, Ordering::Release);
-        #[cfg(feature = "vnc")]
         graphics::activate();
         Ok(())
     });

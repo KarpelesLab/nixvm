@@ -59,6 +59,12 @@ pub trait Screen: Send + Sync {
     /// `since` the screen never had (frontends pass `u64::MAX`) asks for
     /// the current frame whatever it is.
     fn frame(&self, since: u64, show: &mut dyn FnMut(Frame<'_>)) -> Option<u64>;
+    /// The current guest picture as a PNG. A frontend periodically saving
+    /// frames should leave the last one in place on `None`, e.g. when a
+    /// display has no connected clients. Optional for custom screens.
+    fn capture_png(&self) -> Option<Vec<u8>> {
+        None
+    }
     /// The frontend's viewport is now `width` × `height`: a device that can
     /// change mode (a hotplugged connector's preferred mode, the built-in
     /// compositor's size) follows it. The default ignores it.

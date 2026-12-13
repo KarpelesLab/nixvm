@@ -57,6 +57,11 @@ pub type Fill<'a> = &'a mut dyn FnMut(usize, &mut [u32]);
 
 /// How a frame gets made. See the module docs.
 pub trait Compositor: Send {
+    /// Committed surface copies from the software renderer.
+    fn snapshot_images(&self) -> Option<&std::collections::HashMap<Key, Image>> {
+        None
+    }
+
     /// What it is, for logs (`software`, `gl`).
     fn name(&self) -> &'static str;
     /// Surface `key`'s buffer is `size` (width, height) and `opaque` or
@@ -195,6 +200,10 @@ impl Software {
 }
 
 impl Compositor for Software {
+    fn snapshot_images(&self) -> Option<&std::collections::HashMap<Key, Image>> {
+        Some(&self.images)
+    }
+
     fn name(&self) -> &'static str {
         "software"
     }

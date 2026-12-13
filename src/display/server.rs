@@ -3,6 +3,8 @@
 //! [`super::protocol`] (core, shm, subsurfaces, outputs), [`super::shell`]
 //! (xdg-shell, decorations) and [`super::seat`] (input).
 
+pub(super) mod snapshot;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 

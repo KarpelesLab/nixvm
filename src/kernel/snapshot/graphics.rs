@@ -5,7 +5,9 @@
 use super::super::devices::{ConsoleDevices, ConsoleService, DevFile};
 use super::super::{Kernel, evdev, kms};
 use super::{SnapshotError, corrupt, img, memory, unsupported};
-use crate::snapshot::rec::{Bytes, record};
+use crate::display::{DisplayImage, Server};
+use crate::kernel::{Fd, ServedFd};
+use crate::snapshot::rec::record;
 use crate::vcpu::filemap::FileObj;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,7 +19,7 @@ record! {
         1 => kms: Option<kms::snapshot::Image>,
         2 => input: Option<evdev::snapshot::Image>,
         3 => hotplug: Option<(u64, u64)>,
-        4 => display: Option<Bytes>,
+        4 => display: Option<DisplayImage>,
     }
 }
 
@@ -39,39 +41,60 @@ pub(super) fn descriptor(
 }
 
 pub(super) fn blocker(kernel: &Kernel) -> Option<String> {
+    let mut display = false;
     for service in &*kernel.services.lock().unwrap() {
-        if service
-            .snapshot_service()
-            .is_some_and(<dyn std::any::Any>::is::<ConsoleService>)
-        {
-            continue;
+        match service.snapshot_service() {
+            Some(s) if s.is::<ConsoleService>() => {}
+            Some(s) if !display && kernel.console_devices().is_none() && s.is::<Server>() => {
+                display = true;
+                if let Some(reason) = s.downcast_ref::<Server>()?.snapshot_blocker() {
+                    return Some(reason);
+                }
+            }
+            _ => return Some("a second display or an unsupported built-in service".into()),
         }
-        return Some("a built-in display or other service with no snapshot support".into());
     }
     None
 }
 
-pub(super) fn capture(
+/// Preserve Wayland's open files before closing the file-description table.
+pub(super) fn services(
     kernel: &Kernel,
-    files: kms::snapshot::Files,
-    memory: &mut memory::MemCapture,
-) -> Result<Option<Image>, SnapshotError> {
+    cap: &mut super::FdCapture,
+) -> Result<Image, SnapshotError> {
     let mut image = Image {
         compat: COMPAT,
         ..Image::default()
     };
     for service in &*kernel.services.lock().unwrap() {
-        if let Some(s) = service
+        let s = service
             .snapshot_service()
-            .and_then(|s| s.downcast_ref::<ConsoleService>())
+            .ok_or_else(|| unsupported("a built-in service"))?;
+        if let Some(console) = s.downcast_ref::<ConsoleService>() {
+            image.hotplug = Some((console.epoch, console.seqnum));
+        } else if let Some(display) = s.downcast_ref::<Server>()
+            && image.display.is_none()
+            && kernel.console_devices().is_none()
         {
-            image.hotplug = Some((s.epoch, s.seqnum));
+            image.display = Some(display.snapshot(&mut |fd| match &fd.0 {
+                f @ Fd::File { .. } => cap.image(f),
+                _ => Err(unsupported("a pending Wayland descriptor transfer")),
+            })?);
         } else {
             return Err(unsupported(
-                "a built-in display or other service with no snapshot support",
+                "a second display or an unsupported built-in service",
             ));
         }
     }
+    Ok(image)
+}
+
+pub(super) fn capture(
+    kernel: &Kernel,
+    mut image: Image,
+    files: kms::snapshot::Files,
+    memory: &mut memory::MemCapture,
+) -> Result<Option<Image>, SnapshotError> {
     if let Some(devs) = kernel.console_devices() {
         image.kms = Some(files.capture(&devs.screen, |obj| memory.graphics_object(obj))?);
         image.input = Some(devs.input.snapshot());
@@ -84,6 +107,7 @@ pub(super) struct Load {
     files: kms::snapshot::Files,
     input: BTreeMap<u64, evdev::EvdevFile>,
     vt: bool,
+    display: Option<DisplayImage>,
 }
 
 impl Load {
@@ -101,13 +125,17 @@ impl Load {
 
 pub(super) fn restore(
     kernel: &Kernel,
-    image: Option<&Image>,
+    image: Option<Image>,
     objects: &[Arc<FileObj>],
 ) -> Result<Load, SnapshotError> {
     let Some(i) = image else {
         return Ok(Load::default());
     };
-    match (&i.kms, &i.input, i.hotplug, &i.display) {
+    match (&i.kms, &i.input, i.hotplug, i.display) {
+        (None, None, None, Some(display)) => Ok(Load {
+            display: Some(display),
+            ..Load::default()
+        }),
         (Some(kms), Some(input), Some((epoch, seq)), None) if seq != u64::MAX => {
             let devs = ConsoleDevices::new(kms.preferred.0, kms.preferred.1);
             kernel
@@ -120,8 +148,37 @@ pub(super) fn restore(
                 files,
                 input,
                 vt: true,
+                display: None,
             })
         }
         _ => Err(corrupt("incomplete or conflicting graphics state")),
     }
+}
+
+pub(super) fn restore_display(
+    kernel: &Kernel,
+    m: &img::MachineImage,
+    fd: &mut super::FdLoad<'_>,
+) -> Result<(), SnapshotError> {
+    if let Some(display) = fd.graphics.display.take() {
+        let display = display.restore(
+            kernel,
+            &|idx, kind| {
+                let i = usize::try_from(idx).map_err(|_| corrupt("invalid display socket"))?;
+                m.net
+                    .as_ref()
+                    .and_then(|n| n.socks.get(i))
+                    .and_then(Option::as_ref)
+                    .filter(|s| s.domain == 1 && s.kind == kind)
+                    .map(|_| i)
+                    .ok_or_else(|| corrupt("missing Wayland socket"))
+            },
+            &|f| match fd.fd(f)? {
+                f @ Fd::File { .. } => Ok(ServedFd(f)),
+                _ => Err(corrupt("invalid Wayland descriptor")),
+            },
+        )?;
+        let _ = kernel.snap.console.set(display.console());
+    }
+    Ok(())
 }

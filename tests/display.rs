@@ -153,3 +153,127 @@ fn a_bad_request_is_a_protocol_error() {
     let code = sandbox.run().expect("the VM ran");
     assert_eq!(code, 0, "the client got the error, then EOF");
 }
+
+/// A committed surface survives wl_buffer release. The serving end of its
+/// AF_UNIX connection, pending host input and frame callbacks resume together.
+#[test]
+fn restore_preserves_a_live_wayland_window_and_input() {
+    use nixvm::kernel::RestoreOptions;
+    use nixvm::sandbox::Capture;
+
+    nixvm::env::Env::from_process().install();
+    let Some(root) = root() else { return };
+    let sandbox = Sandbox::builder()
+        .root_dir(root)
+        .ncpus(2)
+        .display(320, 240)
+        .command(["/wayland_client", "c03060"])
+        .build();
+    let display = sandbox.display().unwrap();
+    let ctl = sandbox.controller();
+    let run = std::thread::spawn(move || sandbox.run());
+    let end = Instant::now() + Duration::from_secs(60);
+    let expected = loop {
+        if let Some((pixels, _, _)) = frame(&display)
+            && pixels.as_chunks::<4>().0.iter().all(|p| *p == COLOR)
+        {
+            break pixels;
+        }
+        assert!(Instant::now() < end && !run.is_finished(), "no window");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    ctl.pause().unwrap();
+    for pressed in [true, false] {
+        display.input(Input::Key { code: 30, pressed });
+    }
+    let image = Capture::new();
+    assert_eq!(ctl.snapshot_blocker().unwrap(), None);
+    ctl.snapshot_and_stop(image.writer()).unwrap();
+    let _ = run.join().unwrap();
+
+    let run = std::thread::spawn(move || {
+        let vm = Sandbox::restore(&image.contents()[..], RestoreOptions::default()).unwrap();
+        let screen = vm.console().unwrap().screen.unwrap();
+        let mut painted = false;
+        screen.frame(0, &mut |f| {
+            assert_eq!((f.width, f.height), (320, 240));
+            assert!(f.data == expected, "surface pixels changed");
+            painted = true;
+        });
+        assert!(painted);
+        vm.run()
+    });
+    while !run.is_finished() {
+        assert!(
+            Instant::now() < end,
+            "queued input did not reach the client"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(run.join().unwrap().unwrap(), 0);
+}
+
+/// Even a build without VNC can keep its PNG writer and a connected GUI
+/// client across a managed handoff.
+#[cfg(feature = "cli")]
+#[test]
+fn a_managed_png_follows_wayland_resize_after_update() {
+    use std::process::Child;
+    struct Vm(Child);
+    impl Drop for Vm {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    const NIXVM: &str = env!("CARGO_BIN_EXE_nixvm");
+    let Some(root) = root() else { return };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let png = dir.join(format!("wayland-{}.png", std::process::id()));
+    let sock = dir.join(format!("wayland-{}.sock", std::process::id()));
+    let mut vm = Vm(Command::new(NIXVM)
+        .args(["run", "--root"])
+        .arg(root)
+        .args(["--display", "320x240", "--display-png"])
+        .arg(&png)
+        .arg("--control")
+        .arg(&sock)
+        .args(["--", "/wayland_client", "c03060"])
+        .spawn()
+        .unwrap());
+    let ctl = |args: &[&str]| {
+        let res = Command::new(NIXVM)
+            .args(["ctl", "--control"])
+            .arg(&sock)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    };
+    let end = Instant::now() + Duration::from_secs(60);
+    let mut picture = |width: u32| {
+        loop {
+            if let Ok(bytes) = std::fs::read(&png)
+                && bytes.get(16..20) == Some(&width.to_be_bytes()[..])
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < end && vm.0.try_wait().unwrap().is_none(),
+                "no {width}-pixel picture"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    picture(320);
+    ctl(&["update", "restart"]);
+    ctl(&["console", "resize", "400", "300"]);
+    picture(400);
+    ctl(&["console", "key", "30", "down"]);
+    assert!(vm.0.wait().unwrap().success());
+    std::fs::remove_file(png).unwrap();
+}

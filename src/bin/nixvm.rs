@@ -27,7 +27,7 @@ use std::process::ExitCode;
 use nixvm::kernel::egress::NameAllowlist;
 use nixvm::{Arch, Sandbox};
 
-#[cfg(all(feature = "vnc", any(unix, nixvm_linux)))]
+#[cfg(any(unix, nixvm_linux))]
 #[path = "nixvm/graphics.rs"]
 mod graphics;
 #[cfg(any(unix, nixvm_linux))]
@@ -585,23 +585,26 @@ fn cmd_run(args: &[String]) -> ExitCode {
     #[cfg(any(unix, nixvm_linux))]
     let builder = builder.shared_ram(!matches!(control, Control::None));
     let sandbox = builder.build();
-    if let (Some(path), Some(display)) = (display_png, sandbox.display()) {
-        snapshot_display(display, path);
-    }
-    let _vnc = match vnc.serve(sandbox.console(), &control) {
+    let png = if sandbox.kms().is_some() {
+        if let (Some(path), Some(display)) = (display_png, sandbox.display()) {
+            // Two displays are supported for local runs only.
+            snapshot_screen(std::sync::Arc::new(display), path);
+        }
+        kms_png
+    } else {
+        if kms_png.is_some() {
+            eprintln!("nixvm: --kms-png needs --kms WxH");
+            return ExitCode::FAILURE;
+        }
+        display_png
+    };
+    let _vnc = match vnc.frontends(sandbox.console(), &control, png) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("nixvm: --vnc: {e}");
+            eprintln!("nixvm: {e}");
             return ExitCode::FAILURE;
         }
     };
-    if let Some(path) = kms_png {
-        let Some(devs) = sandbox.kms() else {
-            eprintln!("nixvm: --kms-png needs --kms WxH");
-            return ExitCode::FAILURE;
-        };
-        snapshot_kms(devs.screen, path);
-    }
     let ctl = sandbox.controller();
     managed_run("nixvm", control, ctl, options, move || sandbox.run())
 }
@@ -1068,7 +1071,7 @@ struct VncArgs {
     password: Option<String>,
 }
 
-/// What [`VncArgs::serve`] keeps alive for the run.
+/// What [`VncArgs::frontends`] keeps alive for the run.
 #[cfg(feature = "vnc")]
 type VncServer = Option<nixvm::vnc::Server>;
 #[cfg(not(feature = "vnc"))]
@@ -1101,15 +1104,38 @@ impl VncArgs {
         Ok(2)
     }
 
+    /// Keep both host frontends alive across a managed VM handoff.
+    fn frontends(
+        self,
+        console: Option<nixvm::console::Console>,
+        control: &Control,
+        png: Option<String>,
+    ) -> Result<VncServer, String> {
+        #[cfg(any(unix, nixvm_linux))]
+        let console = if matches!(control, Control::None) || (png.is_none() && self.addr.is_none())
+        {
+            console
+        } else {
+            console
+                .map(graphics::bridge)
+                .transpose()
+                .map_err(|e| format!("graphics channel: {e}"))?
+        };
+        #[cfg(not(any(unix, nixvm_linux)))]
+        let _ = control;
+        if let Some(path) = png
+            && let Some(screen) = console.as_ref().and_then(|c| c.screen.clone())
+        {
+            snapshot_screen(screen, path);
+        }
+        self.serve(console).map_err(|e| format!("--vnc: {e}"))
+    }
+
     /// Serve the VM's console over VNC, if asked: refuse an address other
     /// machines can reach without a password, and say what VNC's security
     /// is worth.
     #[cfg(feature = "vnc")]
-    fn serve(
-        self,
-        console: Option<nixvm::console::Console>,
-        control: &Control,
-    ) -> Result<VncServer, String> {
+    fn serve(self, console: Option<nixvm::console::Console>) -> Result<VncServer, String> {
         let Some(addr) = self.addr else {
             if self.password.is_some() {
                 return Err("a VNC password without --vnc".into());
@@ -1126,14 +1152,6 @@ impl VncArgs {
             eprintln!("nixvm: --vnc: VNC passwords are 8 bytes; the rest is ignored");
         }
         let console = console.ok_or("the VM has no screen")?;
-        #[cfg(any(unix, nixvm_linux))]
-        let console = if matches!(control, Control::None) {
-            console
-        } else {
-            graphics::bridge(console).map_err(|e| e.to_string())?
-        };
-        #[cfg(not(any(unix, nixvm_linux)))]
-        let _ = control;
         let listener = nixvm::vnc::Listener::bind(&addr)
             .map_err(|e| format!("can't listen on {addr}: {e}"))?;
         let opts = nixvm::vnc::Options {
@@ -1150,7 +1168,7 @@ impl VncArgs {
     }
 
     #[cfg(not(feature = "vnc"))]
-    fn serve(self, _: Option<nixvm::console::Console>, _: &Control) -> Result<VncServer, String> {
+    fn serve(self, _: Option<nixvm::console::Console>) -> Result<VncServer, String> {
         if self.addr.is_some() || self.password.is_some() {
             return Err("--vnc: this nixvm was built without the `vnc` feature".into());
         }
@@ -1158,30 +1176,8 @@ impl VncArgs {
     }
 }
 
-/// Write the display's frame to `path` as a PNG whenever it changes (at
-/// most once a second) while a client is connected, so a long-running app
-/// can be looked at — and the last such frame stays there after the run.
-fn snapshot_display(display: nixvm::display::Display, path: String) {
-    std::thread::spawn(move || {
-        let mut written = 0;
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            let generation = display.generation();
-            if generation == written || display.clients() == 0 {
-                continue;
-            }
-            let tmp = format!("{path}.tmp");
-            if std::fs::write(&tmp, display.png()).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-                written = generation;
-            }
-        }
-    });
-}
-
-/// Write the KMS display's frame to `path` as a PNG whenever it changes (at
-/// most once a second).
-fn snapshot_kms(screen: nixvm::kernel::kms::Kms, path: String) {
-    use nixvm::console::Screen;
+/// Keep the latest client picture in the PNG file, even after the run.
+fn snapshot_screen(screen: std::sync::Arc<dyn nixvm::console::Screen>, path: String) {
     std::thread::spawn(move || {
         let mut written = 0;
         loop {
@@ -1190,7 +1186,9 @@ fn snapshot_kms(screen: nixvm::kernel::kms::Kms, path: String) {
             if generation == written {
                 continue;
             }
-            let Some(png) = screen.png() else { continue };
+            let Some(png) = screen.capture_png() else {
+                continue;
+            };
             let tmp = format!("{path}.tmp");
             if std::fs::write(&tmp, png).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
                 written = generation;
@@ -1868,10 +1866,10 @@ fn cmd_restore(args: &[String]) -> ExitCode {
         on_failure,
         interp,
     };
-    let _vnc = match vnc.serve(restored.console(), &control) {
+    let _vnc = match vnc.frontends(restored.console(), &control, None) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("nixvm restore: --vnc: {e}");
+            eprintln!("nixvm restore: {e}");
             return ExitCode::FAILURE;
         }
     };

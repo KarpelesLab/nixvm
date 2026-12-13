@@ -248,14 +248,14 @@ fn socket_serves_events_graphics_and_terminal() {
         wire::send(&mut c.out, 7, "cancel", &[]).unwrap();
         c.response(7, "error");
     }
-    assert!(c.command(8, "snapshot-status").contains("available no"));
-    c.request(9, "update restart");
-    assert!(String::from_utf8_lossy(&c.response(9, "error")).contains("display"));
-    assert!(
-        c.command(10, "status")
-            .contains(&format!("host-pid {}\n", vm.0.id()))
-    );
-    c.command(11, "stop");
+    assert!(c.command(8, "snapshot-status").contains("available yes"));
+    let updated = c.command(9, "update restart");
+    assert!(updated.contains("host-pid "));
+    assert!(!updated.contains(&format!("host-pid {}\n", vm.0.id())));
+    drop(c);
+    let mut c = Client::new(UnixStream::connect(&path).unwrap());
+    assert!(c.command(1, "console").contains("width 320"));
+    c.command(2, "stop");
     assert!(vm.0.wait().unwrap().success());
     assert!(!path.exists());
 }

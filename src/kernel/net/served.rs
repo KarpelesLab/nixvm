@@ -28,7 +28,7 @@ const HOST_NS: u32 = 0;
 /// message from a guest client, or made by nixvm to send to one. It owns one
 /// backing reference, released by [`Kernel::served_drop_fd`] (or by sending it).
 #[derive(Debug)]
-pub struct ServedFd(Fd);
+pub struct ServedFd(pub(crate) Fd);
 
 /// What [`Kernel::served_recv`] found on a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

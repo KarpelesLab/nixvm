@@ -24,6 +24,7 @@ const KEY: u8 = 9;
 const CLIP_GEN: u8 = 10;
 const CLIP_GET: u8 = 11;
 const CLIP_SET: u8 = 12;
+const PNG: u8 = 13;
 
 const MAX_TEXT: usize = 8 << 20;
 const MAX_PIXELS: usize = 8192 * 8192 * 4;
@@ -78,9 +79,13 @@ fn start(socket: UnixStream, console: Console, initial: State) -> io::Result<()>
     std::thread::Builder::new()
         .name("nixvm-screen".into())
         .spawn(move || {
-            let _ = serve(&socket, &console, &gate);
-            *gate.0.lock().unwrap() = State::Failed;
-            gate.1.notify_all();
+            if serve(&socket, &console, &gate).is_err() {
+                *gate.0.lock().unwrap() = State::Failed;
+                gate.1.notify_all();
+                // The control copy of the descriptor would otherwise leave
+                // a viewer blocked forever after a worker-side I/O failure.
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
         })?;
     *worker = Some(control);
     Ok(())
@@ -128,11 +133,15 @@ pub(super) fn finish(committed: bool) {
     let mut lock = WORKER.lock().unwrap();
     if let Some(worker) = &*lock {
         let (mutex, cv) = &*worker.gate;
-        *mutex.lock().unwrap() = if committed {
-            State::Retired
-        } else {
-            State::Running
-        };
+        let mut state = mutex.lock().unwrap();
+        if *state == State::Paused {
+            *state = if committed {
+                State::Retired
+            } else {
+                State::Running
+            };
+        }
+        drop(state);
         cv.notify_all();
         if committed {
             *lock = None;
@@ -207,6 +216,7 @@ fn serve(mut socket: &UnixStream, c: &Console, gate: &(Mutex<State>, Condvar)) -
             Err(e) => return Err(e),
         }
         socket.set_read_timeout(Some(TIMEOUT))?;
+        socket.set_write_timeout(Some(TIMEOUT))?;
         let (a, b, data) = receive(socket, MAX_TEXT)?;
         let mut value = 0;
         let mut answer = Vec::new();
@@ -231,6 +241,7 @@ fn serve(mut socket: &UnixStream, c: &Console, gate: &(Mutex<State>, Condvar)) -
                 send(socket, format, generation.unwrap_or(0), size, &answer)?;
                 continue;
             }
+            PNG => answer = screen.capture_png().unwrap_or_default(),
             RESIZE => screen.request_size(a as u32, b as u32),
             CLIP_GEN => value = c.clipboard.as_ref().map_or(0, |clip| clip.generation()),
             CLIP_GET => {
@@ -285,8 +296,13 @@ impl Frontend {
         send(&socket, kind, a, b, data).ok()?;
         let mut op = [0];
         (&*socket).read_exact(&mut op).ok()?;
-        let (value, size, bytes) =
-            receive(&socket, if kind == FRAME { MAX_PIXELS } else { MAX_TEXT }).ok()?;
+        let limit = match kind {
+            FRAME => MAX_PIXELS,
+            // Filter bytes and stored deflate headers add < 64 KiB at 8192².
+            PNG => MAX_PIXELS + (64 << 10),
+            _ => MAX_TEXT,
+        };
+        let (value, size, bytes) = receive(&socket, limit).ok()?;
         Some((op[0], value, size, bytes))
     }
     fn value(&self, kind: u8) -> u64 {
@@ -321,6 +337,10 @@ impl Screen for Frontend {
             damage: &[],
         });
         Some(generation)
+    }
+    fn capture_png(&self) -> Option<Vec<u8>> {
+        let (_, _, _, png) = self.call(PNG, 0, 0, &[])?;
+        (!png.is_empty()).then_some(png)
     }
     fn request_size(&self, w: u32, h: u32) {
         let _ = self.call(RESIZE, w.into(), h.into(), &[]);

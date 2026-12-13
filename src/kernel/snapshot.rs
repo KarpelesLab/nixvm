@@ -1409,6 +1409,7 @@ impl Kernel {
                 cap.pipe(w.pipe);
             }
         }
+        let services = graphics::services(self, &mut cap)?;
         let FdCapture {
             ofds,
             ofd_ids,
@@ -1451,7 +1452,7 @@ impl Kernel {
         // The files and memory areas' state.
         let files_img = self.capture_files(&sh, &files_map, &ofd_ids)?;
         let mut mem_cap = self.capture_memory(&sh, &mm_map, shm_fs)?;
-        let video = graphics::capture(self, graphics, &mut mem_cap)?;
+        let video = graphics::capture(self, services, graphics, &mut mem_cap)?;
 
         // Shared signal-handler tables and limit sets, by identity.
         let mut sighands: Vec<(SigHand, img::SigHandImage)> = Vec::new();
@@ -2615,7 +2616,7 @@ impl Kernel {
             .set_offset_ns(super::time::GuestClock::offset_to_read(
                 manifest.clock.monotonic_ns,
             ));
-        let video = graphics::restore(&kernel, video.as_ref(), &objs)?;
+        let video = graphics::restore(&kernel, video, &objs)?;
         kernel.load_machine(
             &machine,
             spaces,
@@ -2771,7 +2772,7 @@ impl Kernel {
                 .collect()
         };
         // Area ipc's tables (but sockets, which come once the tasks are).
-        let fd_load = FdLoad {
+        let mut fd_load = FdLoad {
             ofds,
             pipes: m.pipes.len(),
             socks,
@@ -2779,6 +2780,7 @@ impl Kernel {
             ipc: ipc::load_tables(self, m)?,
             graphics,
         };
+        graphics::restore_display(self, m, &mut fd_load)?;
         let mut tables: Vec<FdTable> = Vec::new();
         for t in &m.fd_tables {
             let t = t

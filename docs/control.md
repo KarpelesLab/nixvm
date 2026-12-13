@@ -93,7 +93,7 @@ Use the wire protocol below to reuse a descriptor across commands.
 | `console key CODE down\|up`, `console button CODE down\|up` | Send Linux evdev key or button codes in decimal |
 | `console move X Y`, `console scroll DX DY`, `console leave` | Move the pointer, scroll in pixels, or leave the screen |
 | `console clipboard get`, `console clipboard set TEXT` | Read or write UTF-8 clipboard contents |
-| `vnc` | Serve one RFB session over stdin/stdout. Requires the `vnc` feature and a screen configured at boot, such as `--display 1024x768` or `--kms 1024x768`. No separate listener is needed. |
+| `vnc` | Serve one RFB session over stdin/stdout. Requires the `vnc` feature and a screen configured at boot, such as `--display 1024x768` or `--kms 1024x768`. No separate listener is needed. For connected viewers that should survive live updates, use [a dedicated VNC listener](graphics.md). |
 | `events` | Print management notifications until the connection closes |
 | `stop` | End the run |
 
