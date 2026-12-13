@@ -79,6 +79,18 @@ static int t_locked(void) {
   mount(0, "/", 0, MS_REC | MS_PRIVATE, 0);
   CHECK(umount("/tmp/lk/hid") < 0 && errno == EINVAL, "can't uncover what an inherited mount hides: EINVAL (%d)", errno); CHECK(access("/tmp/lk/hid/secret", F_OK) < 0, "still hidden");
   CHECK(mount(0, "/tmp/lk2", 0, MS_REMOUNT, 0) < 0 && errno == EPERM, "can't make an inherited read-only mount writable: EPERM (%d)", errno);
+  CHECK(!mkdir("/tmp/rebind", 0755), "a target in the child");
+  CHECK(!mount("/tmp/lk2", "/tmp/rebind", 0, MS_BIND, 0), "bind the read-only mount");
+  CHECK(mount(0, "/tmp/rebind", 0, MS_REMOUNT | MS_BIND, 0) < 0 && errno == EPERM, "the copy must stay read-only too");
+  CHECK(!umount("/tmp/rebind"), "can remove the copy");
+  CHECK(mount("/tmp/lk", "/tmp/rebind", 0, MS_BIND, 0) < 0 && errno == EINVAL, "a bind can't omit a locked submount");
+  CHECK(!mount("/tmp/lk", "/tmp/rebind", 0, MS_BIND | MS_REC, 0), "recursive bind keeps the covering mount");
+  CHECK(umount("/tmp/rebind/hid") < 0 && errno == EINVAL, "the copied submount stays locked");
+  CHECK(access("/tmp/rebind/hid/secret", F_OK) < 0, "still covered in the copy");
+  CHECK(!umount2("/tmp/rebind", MNT_DETACH), "can remove the tree together");
+  CHECK(!mount("tmpfs", "/tmp/lk/hid", "tmpfs", 0, 0), "stack on a locked mount");
+  CHECK(!mount("/tmp/lk/hid", "/tmp/rebind", 0, MS_MOVE, 0), "move just the stacked mount");
+  CHECK(access("/tmp/lk/hid/secret", F_OK) < 0, "moving the top leaves the inherited cover in place");
   CHECK(!mount("tmpfs", "/tmp/lk/a", "tmpfs", 0, 0), "can stack new mounts on them"); CHECK(!umount("/tmp/lk/a"), "and remove those");
   return fails;
 }

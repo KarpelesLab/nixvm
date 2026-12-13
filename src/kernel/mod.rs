@@ -11882,6 +11882,23 @@ impl Kernel {
         }
 
         let found = vfs.stat(&abs);
+        // Name lookup errors take precedence over write access to the
+        // mount. In particular, exclusive creation of an existing name
+        // reports EEXIST even on a read-only bind.
+        if let Some(node) = &found {
+            if had_slash && node.kind != NodeKind::Dir {
+                return err(Errno::ENOTDIR);
+            }
+            if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+                return err(Errno::EEXIST);
+            }
+        } else if flags & O_CREAT == 0 {
+            return if self.has_nondir_component(vfs, &abs) {
+                err(Errno::ENOTDIR)
+            } else {
+                err(Errno::ENOENT)
+            };
+        }
         // Opening for writing (or truncating) a file the backend keeps
         // read-only — a protected path in a host directory — fails here, as
         // Linux fails it at open rather than at each write. Only a regular
@@ -11896,25 +11913,10 @@ impl Kernel {
         }
         match found {
             None => {
-                if flags & O_CREAT != 0 {
-                    if let Err(e) = vfs.create(&abs, (mode & 0o7777) as u32 & !cx.cur.umask) {
-                        return io_errno(&e);
-                    }
-                    self.own_new_node(vfs, cx, &abs);
-                } else if self.has_nondir_component(vfs, &abs) {
-                    return err(Errno::ENOTDIR);
-                } else {
-                    return err(Errno::ENOENT);
+                if let Err(e) = vfs.create(&abs, (mode & 0o7777) as u32 & !cx.cur.umask) {
+                    return io_errno(&e);
                 }
-            }
-            // A trailing slash on a non-directory is ENOTDIR ("file/").
-            Some(a) if had_slash && a.kind != NodeKind::Dir => {
-                return err(Errno::ENOTDIR);
-            }
-            // O_CREAT|O_EXCL demands the file not already exist (atomic create —
-            // the standard lock-file / mkstemp idiom); anything else is EEXIST.
-            Some(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => {
-                return err(Errno::EEXIST);
+                self.own_new_node(vfs, cx, &abs);
             }
             // (O_TRUNC means nothing to a FIFO.)
             Some(a) if flags & O_TRUNC != 0 && a.kind == NodeKind::File => {

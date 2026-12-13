@@ -37,6 +37,9 @@ struct Mount {
     read_only: bool,
     /// Came from a more privileged user namespace: can't be undone individually.
     locked: bool,
+    /// A bind of an inherited read-only mount can be detached, but it
+    /// still cannot be made writable (Linux MNT_LOCK_READONLY).
+    lock_read_only: bool,
     /// Which pivot this mount was the old root's side of, 0 if none. After
     /// `pivot_root(".", ".")` an old root is stacked on the new one, and detaching
     /// it must take only its own mounts.
@@ -71,6 +74,7 @@ impl Mount {
             guest,
             read_only: false,
             locked: false,
+            lock_read_only: false,
             pivot_side: 0,
             peer: 0,
             master: 0,
@@ -168,6 +172,7 @@ pub(crate) struct MountRecord {
     pub guest: bool,
     pub read_only: bool,
     pub locked: bool,
+    pub lock_read_only: bool,
     pub pivot_side: u32,
     pub peer: u32,
     pub master: u32,
@@ -261,6 +266,7 @@ impl MountTable {
                     guest: m.guest,
                     read_only: m.read_only,
                     locked: m.locked,
+                    lock_read_only: m.lock_read_only,
                     pivot_side: m.pivot_side,
                     peer: m.peer,
                     master: m.master,
@@ -312,6 +318,7 @@ impl MountTable {
                 guest: r.guest,
                 read_only: r.read_only,
                 locked: r.locked,
+                lock_read_only: r.lock_read_only,
                 pivot_side: r.pivot_side,
                 peer: r.peer,
                 master: r.master,
@@ -401,12 +408,11 @@ impl MountTable {
             self.parked.get(&from).cloned().unwrap_or_default()
         };
         if lock_inherited {
-            // The root itself isn't locked, so that it can be pivoted away from.
-            for m in copy.iter_mut().filter(|m| m.point != "/") {
-                m.locked = true;
-            }
-            // And what was shared reaches it only one way: it's a slave there.
             for m in &mut copy {
+                // Allow pivoting away from the root, but preserve its mode.
+                m.locked |= m.point != "/";
+                m.lock_read_only |= m.read_only;
+                // What was shared reaches it only one way: it's a slave here.
                 if m.peer != 0 {
                     m.master = m.peer;
                     m.peer = 0;
@@ -447,21 +453,26 @@ impl MountTable {
             locked: false,
             ..self.mount_ref(i).clone()
         }];
-        if recursive {
-            for m in &self.mounts {
-                if m.point != source
-                    && path_has_prefix(&m.point, &source)
-                    && !m.unbindable
-                    && detached_root(&m.point).is_none()
-                {
-                    new.push(Mount {
-                        point: normalize(&format!("{target}/{}", relative_to(&m.point, &source))),
-                        guest: true,
-                        locked: false,
-                        ..m.clone()
-                    });
-                }
+        for m in &self.mounts {
+            if m.point == source
+                || !path_has_prefix(&m.point, &source)
+                || detached_root(&m.point).is_some()
+            {
+                continue;
             }
+            // Omitting a locked submount would reveal what it covers.
+            // Recursive copies must keep those submounts locked as well.
+            if !recursive || m.unbindable {
+                if m.locked {
+                    return Err(einval());
+                }
+                continue;
+            }
+            new.push(Mount {
+                point: normalize(&format!("{target}/{}", relative_to(&m.point, &source))),
+                guest: true,
+                ..m.clone()
+            });
         }
         self.attach(new);
         Ok(())
@@ -472,10 +483,16 @@ impl MountTable {
         self.forget_resolved();
         let from = normalize(from);
         let to = normalize(to);
-        if !self.mounts.iter().any(|m| m.point == from && !m.locked) {
+        let top = self
+            .mounts
+            .iter()
+            .rposition(|m| m.point == from)
+            .ok_or_else(einval)?;
+        if self.mounts[top].locked {
             return Err(einval());
         }
-        for m in &mut self.mounts {
+        // Leave underlying mounts in place when moving a stacked mount.
+        for m in &mut self.mounts[top..] {
             if path_has_prefix(&m.point, &from) {
                 m.point = normalize(&format!("{to}/{}", relative_to(&m.point, &from)));
             }
@@ -488,7 +505,7 @@ impl MountTable {
         let point = normalize(point);
         let m = self.mounts.iter_mut().rfind(|m| m.point == point);
         let m = m.ok_or_else(einval)?;
-        if m.locked && m.read_only && !read_only {
+        if m.lock_read_only && !read_only {
             return Err(io::Error::from_raw_os_error(1)); // EPERM
         }
         m.read_only = read_only;
@@ -519,7 +536,6 @@ impl MountTable {
             new_root: new_root.clone(),
             put_old: normalize(&format!("/{}", relative_to(&put_old, &new_root))),
         };
-        self.pivots += 1;
         // The new root is the mount on top at that path, with what's been mounted
         // on it since. Anything earlier at or below the path is hidden beneath it,
         // and goes with the old root.
@@ -528,6 +544,10 @@ impl MountTable {
             .iter()
             .rposition(|m| m.point == new_root)
             .ok_or_else(einval)?;
+        if self.mounts[top].locked {
+            return Err(einval());
+        }
+        self.pivots += 1;
         let (mut kept, mut old) = (Vec::new(), Vec::new());
         for (i, mut m) in std::mem::take(&mut self.mounts).into_iter().enumerate() {
             if detached_root(&m.point).is_some() {
@@ -917,7 +937,8 @@ impl MountTable {
                                     relative_to(&m.point, &top_point)
                                 )),
                                 guest: true,
-                                locked: false,
+                                locked: m.locked || target.locked,
+                                lock_read_only: m.lock_read_only || (target.locked && m.read_only),
                                 pivot_side: target.pivot_side,
                                 peer: peers[k],
                                 master: masters[k],

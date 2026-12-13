@@ -1747,6 +1747,7 @@ record! {
         9 => peer: u32,
         10 => master: u32,
         11 => unbindable: bool,
+        12 => lock_read_only: bool,
     }
 }
 
