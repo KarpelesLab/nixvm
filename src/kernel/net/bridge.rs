@@ -385,11 +385,6 @@ impl Topology {
         let attrs = Attrs::parse(b.get(8..).ok_or(Errno::EINVAL)?)?;
         let v6 = family(b[0])?;
         let index = number(&b[4..8])? as i32;
-        let d = self
-            .links
-            .get_mut(&index)
-            .filter(|d| d.ns == ns)
-            .ok_or(Errno::ENODEV)?;
         let ip = ip_bytes(
             attrs
                 .get(IFA_LOCAL)
@@ -397,6 +392,31 @@ impl Topology {
                 .ok_or(Errno::EINVAL)?,
             v6,
         )?;
+        // Loopback belongs to every namespace independently of the
+        // bridge table. bubblewrap assigns its conventional address
+        // before RTM_NEWLINK brings it up. set_lo publishes both fixed
+        // addresses at that point. Never add aliases or peer routes here.
+        if index == super::LOOPBACK_IFINDEX {
+            let canonical = super::loopback_ip(v6);
+            let peer = attrs
+                .get(IFA_ADDRESS)
+                .map(|p| ip_bytes(p, v6))
+                .transpose()?;
+            return if ty == RTM_NEWADDR
+                && ip == canonical
+                && b[1] == if v6 { 128 } else { 8 }
+                && peer.is_none_or(|p| p == canonical)
+            {
+                Ok(())
+            } else {
+                Err(Errno::EOPNOTSUPP)
+            };
+        }
+        let d = self
+            .links
+            .get_mut(&index)
+            .filter(|d| d.ns == ns)
+            .ok_or(Errno::ENODEV)?;
         let prefix = Prefix { ip, v6, bits: b[1] };
         let a = prefix.address();
         if b[1] > if v6 { 128 } else { 32 }

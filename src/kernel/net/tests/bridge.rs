@@ -1,7 +1,8 @@
 //! Socket dispatch over links created by the same rtnetlink requests Docker
 //! uses. The tests never need a network device on the host.
 use super::super::{
-    IFA_LOCAL, IFLA_IFNAME, RTA_OIF, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, bridge, encode_rtattr,
+    IFA_ADDRESS, IFA_LOCAL, IFLA_IFNAME, LOOPBACK_IFINDEX, RTA_OIF, RTM_NEWADDR, RTM_NEWLINK,
+    RTM_NEWROUTE, bridge, encode_rtattr,
 };
 use super::{Errno, Net, Sysno, call, err, setup, write_sockaddr_in};
 
@@ -19,6 +20,27 @@ fn addr(net: &mut Net, ns: u32, index: i32, ip: [u8; 4]) {
     a.extend(index.to_le_bytes());
     a.extend(encode_rtattr(IFA_LOCAL, &ip));
     create(net, ns, RTM_NEWADDR, &a);
+}
+
+#[test]
+fn bubblewrap_can_prepare_loopback_before_bringing_it_up() {
+    let mut net = Net::default();
+    let ns = 13;
+    let mut msg = vec![0; 16];
+    msg.extend([2, 8, 128, 254]);
+    msg.extend(LOOPBACK_IFINDEX.to_le_bytes());
+    msg.extend(encode_rtattr(IFA_LOCAL, &[127, 0, 0, 1]));
+    msg.extend(encode_rtattr(IFA_ADDRESS, &[127, 0, 0, 1]));
+    let assign = |net: &mut Net, body: &[u8]| {
+        bridge::mutate(net, ns, RTM_NEWADDR, 0x605, body, &|_| Err(Errno::EBADF))
+    };
+    assign(&mut net, &msg).unwrap();
+    assert!(!net.lo_up(ns));
+    assert!(net.lo_up(0));
+    *msg.last_mut().unwrap() = 2;
+    assert!(assign(&mut net, &msg).is_err());
+    msg[28] = 10;
+    assert!(assign(&mut net, &msg).is_err());
 }
 
 /// Two guest namespaces on a bridge, with a default route through the VM.

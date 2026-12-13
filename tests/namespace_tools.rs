@@ -104,7 +104,12 @@ fn real_namespace_tools_work() {
     for (cmd, expect) in cmds {
         let out = run(&mut vm, cmd);
         eprintln!("$ {cmd}\n{out}");
-        if !out.contains(expect) {
+        // The shell status marker itself ends in "1\n" on failure.
+        // Match command output independently of the exit code.
+        if !out
+            .split_once("__DONE__0\n")
+            .is_some_and(|(stdout, _)| stdout.contains(expect))
+        {
             failures.push((*cmd).to_string());
         }
     }
