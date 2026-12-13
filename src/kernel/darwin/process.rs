@@ -128,6 +128,7 @@ impl Task {
             spawning: None,
             watch: Arc::default(),
             sigs: Arc::default(),
+            ports: Arc::new(Mutex::new(self.ports.lock().unwrap().inherited())),
         }
     }
 }
@@ -197,7 +198,14 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Call {
         match self.darwin_new_process(cx, None, vcpu, mem) {
-            Ok(pid) => Call::done(pid, Post::Pid),
+            Ok(pid) => {
+                // EVFILT_PROC's NOTE_FORK (a fork, not a spawn: XNU's
+                // posix_spawn makes its child without one).
+                if let Some(d) = cx.cur.darwin.as_ref() {
+                    d.watch.note(false);
+                }
+                Call::done(pid, Post::Pid)
+            }
             Err(e) => Call::done(e, Post::Bsd),
         }
     }

@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use super::ipc::{Desc, Kmsg, Kobj, Port, Right, disp};
-use super::msg::send_right;
+use super::notify::NDR;
 use super::{Kernel, ServiceCtx};
 use crate::vcpu::{GuestMemory, Vcpu};
 
@@ -28,18 +28,15 @@ const KERN_FAILURE: i32 = 5;
 const KERN_INVALID_ADDRESS: i32 = 1;
 /// `KERN_NOT_SUPPORTED`.
 const KERN_NOT_SUPPORTED: i32 = 46;
-/// `BOOTSTRAP_UNKNOWN_SERVICE`: what a lookup in a bootstrap with no
-/// launchd behind it finds.
-const BOOTSTRAP_UNKNOWN_SERVICE: i32 = 1102;
-/// `NDR_record`: little-endian integers, IEEE floats, ASCII.
-const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
+/// `TASK_BOOTSTRAP_PORT`.
+const TASK_BOOTSTRAP_PORT: u32 = 4;
 /// `CPU_TYPE_ARM64` and `CPU_SUBTYPE_ARM64E` (the host's preferred user
 /// architecture).
 const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 const CPU_SUBTYPE_ARM64E: u32 = 2;
 
 /// A reply under construction.
-struct Reply {
+pub(super) struct Reply {
     id: i32,
     ret: i32,
     out: Vec<u8>,
@@ -48,7 +45,7 @@ struct Reply {
 }
 
 impl Reply {
-    fn ok(id: i32) -> Self {
+    pub(super) fn ok(id: i32) -> Self {
         Self {
             id,
             ret: 0,
@@ -56,13 +53,13 @@ impl Reply {
             ports: None,
         }
     }
-    fn err(id: i32, ret: i32) -> Self {
+    pub(super) fn err(id: i32, ret: i32) -> Self {
         Self {
             ret,
             ..Self::ok(id)
         }
     }
-    fn u32(mut self, v: u32) -> Self {
+    pub(super) fn u32(mut self, v: u32) -> Self {
         self.out.extend_from_slice(&v.to_le_bytes());
         self
     }
@@ -80,7 +77,7 @@ impl Reply {
         r
     }
     /// A complex reply returning `rights` (a send right each, or null).
-    fn ports(id: i32, rights: Vec<Option<Right>>) -> Self {
+    pub(super) fn ports(id: i32, rights: Vec<Option<Right>>) -> Self {
         Self {
             ports: Some(rights.into_iter().map(Desc::Port).collect()),
             ..Self::ok(id)
@@ -109,6 +106,7 @@ impl Reply {
         Kmsg {
             complex,
             dest_kind: disp::PORT_SEND_ONCE,
+            dest: None,
             id: self.id + 100,
             reply: None,
             descs,
@@ -143,9 +141,13 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Option<(Right, Kmsg)> {
         let kobj = port.kobj.clone()?;
+        let mut req = req;
         let reply = match &kobj {
             Kobj::Host => self.darwin_mig_host(cx, &req, mem),
-            Kobj::Task(_) => self.darwin_mig_task(cx, &req, vcpu, mem),
+            // Another task's port (one sent in a message): nixvm serves a
+            // task only its own routines.
+            Kobj::Task(pid) if *pid != cx.cur.tgid => Reply::err(req.id, KERN_INVALID_ARGUMENT),
+            Kobj::Task(_) => self.darwin_mig_task(cx, &mut req, vcpu, mem),
             Kobj::Thread(tid) => self.darwin_mig_thread(cx, *tid, &req),
             Kobj::Clock => match req.id {
                 // clock_get_time: a mach_timespec_t (seconds, nanoseconds).
@@ -157,8 +159,7 @@ impl Kernel {
                 }
                 _ => Reply::err(req.id, MIG_BAD_ID),
             },
-            // Every lookup, check-in or XPC request: there's no one here.
-            Kobj::Bootstrap => Reply::err(req.id, BOOTSTRAP_UNKNOWN_SERVICE),
+            Kobj::Bootstrap => self.darwin_mig_bootstrap(cx, &mut req),
             Kobj::Semaphore(_) | Kobj::Inert => Reply::err(req.id, MIG_BAD_ID),
         };
         if reply.ret == MIG_BAD_ID {
@@ -170,7 +171,7 @@ impl Kernel {
                 cx.cur.pid, req.id, reply.ret
             ));
         }
-        let to = req.reply?;
+        let to = req.reply.take()?;
         Some((to, reply.into_kmsg()))
     }
 
@@ -193,7 +194,7 @@ impl Kernel {
                 r
             }
             202 => Reply::ok(id).u64(crate::darwin::load::DARWIN_PAGE),
-            206 => Reply::ports(id, vec![Some(send_right(&Port::new(Some(Kobj::Clock))))]),
+            206 => Reply::ports(id, vec![Some(Port::new(Some(Kobj::Clock)).send_right())]),
             // host_statistics, host_statistics64: as zeros (nothing to say).
             216 | 219 => {
                 let n = arg(req, 1).min(64);
@@ -202,11 +203,11 @@ impl Kernel {
             // host_get_atm_diagnostic_flag, host_get_multiuser_config_flags,
             // host_check_multiuser_mode: off.
             226 | 229 | 230 => Reply::ok(id).u32(0),
-            222 => Reply::ports(id, vec![Some(send_right(&Port::new(Some(Kobj::Inert))))]),
+            222 => Reply::ports(id, vec![Some(Port::new(Some(Kobj::Inert)).send_right())]),
             // host_get_special_port(node, which): the host port for
             // HOST_PORT (libdispatch's host_get_host_port), no others.
             412 => {
-                let right = (arg(req, 1) == 1).then(|| send_right(&super::ipc::host_port()));
+                let right = (arg(req, 1) == 1).then(|| super::ipc::host_port().send_right());
                 Reply::ports(id, vec![right])
             }
             // No I/O Kit, no processor ports.
@@ -220,7 +221,7 @@ impl Kernel {
     fn darwin_mig_task(
         &self,
         cx: &mut ServiceCtx,
-        req: &Kmsg,
+        req: &mut Kmsg,
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> Reply {
@@ -233,23 +234,94 @@ impl Kernel {
             },
             3409 => {
                 // task_get_special_port(which)
-                let Some(space) = space else {
+                let Some(d) = cx.cur.darwin.as_ref() else {
                     return Reply::err(id, KERN_FAILURE);
                 };
-                let _ = space;
-                let right = match arg(req, 0) {
-                    1 | 3 => cx.cur.darwin.as_ref().map(|d| send_right(&d.kport)),
-                    2 => Some(send_right(&super::ipc::host_port())),
-                    4 => Some(send_right(&self.darwin_bootstrap())),
-                    _ => None,
+                let which = arg(req, 0);
+                let right = match which {
+                    1 | 3 => Some(d.kport.send_right()),
+                    2 => Some(super::ipc::host_port().send_right()),
+                    _ => {
+                        let ports = d.ports.lock().unwrap();
+                        match ports.special.get(&which) {
+                            Some(r) => Some(r.copy_send()),
+                            None if which == TASK_BOOTSTRAP_PORT => {
+                                Some(self.darwin_bootstrap().send_right())
+                            }
+                            None => None,
+                        }
+                    }
                 };
                 Reply::ports(id, vec![right])
             }
-            // task_set_special_port, task_set_exception_ports,
-            // task_policy_set, task_set_mach_voucher, the dyld image-info
-            // registrations, task_set_exc_guard_behavior,
+            3410 => {
+                // task_set_special_port(which, port): kept for the task and
+                // the children it forks or spawns (a null port: back to the
+                // default).
+                let which = arg(req, 0);
+                if matches!(which, 1..=3) {
+                    return Reply::err(id, KERN_INVALID_ARGUMENT);
+                }
+                let right = match req.descs.first_mut() {
+                    Some(Desc::Port(r)) => r.take(),
+                    _ => return Reply::err(id, KERN_INVALID_ARGUMENT),
+                };
+                if crate::darwin::trace_enabled() {
+                    self.trace_line(format!(
+                        "[darwin] pid={} task_set_special_port({which}, {})",
+                        cx.cur.pid,
+                        right.is_some()
+                    ));
+                }
+                let Some(d) = cx.cur.darwin.as_ref() else {
+                    return Reply::err(id, KERN_FAILURE);
+                };
+                let old = {
+                    let mut ports = d.ports.lock().unwrap();
+                    match right {
+                        Some(r) => ports.special.insert(which, r),
+                        None => ports.special.remove(&which),
+                    }
+                };
+                drop(old);
+                Reply::ok(id)
+            }
+            3403 => {
+                // mach_ports_register: at most TASK_PORT_REGISTER_MAX ports,
+                // kept for the task and its children. libSystem sends them
+                // as three port descriptors (`mach_ports_register3`); an
+                // out-of-line array is taken too.
+                let mut rights = Vec::new();
+                for d in &mut req.descs {
+                    match d {
+                        Desc::Port(r) => rights.push(r.take()),
+                        Desc::OolPorts(r, _) => rights.append(r),
+                        Desc::Ool(_) => {}
+                    }
+                }
+                if rights.len() > 3 {
+                    return Reply::err(id, KERN_INVALID_ARGUMENT);
+                }
+                let Some(d) = cx.cur.darwin.as_ref() else {
+                    return Reply::err(id, KERN_FAILURE);
+                };
+                let mut rights = rights.into_iter();
+                let old: Vec<_> = {
+                    let mut ports = d.ports.lock().unwrap();
+                    ports
+                        .registered
+                        .iter_mut()
+                        .map(|slot| std::mem::replace(slot, rights.next().flatten()))
+                        .collect()
+                };
+                drop(old);
+                Reply::ok(id)
+            }
+            // task_set_exception_ports, task_policy_set,
+            // task_set_mach_voucher, the dyld image-info registrations,
+            // task_set_exc_guard_behavior,
             // task_register_hardened_exception_handler: taken.
-            3410 | 3413 | 3420 | 3440 | 3444..=3448 | 3453 | 3465 => Reply::ok(id),
+            3413 | 3420 | 3440 | 3444..=3448 | 3453 | 3465 => Reply::ok(id),
             3421 => {
                 // task_policy_get(flavor, count, get_default): zeros.
                 let n = arg(req, 1).min(32);
@@ -262,27 +334,37 @@ impl Kernel {
                 // semaphore_create(policy, value)
                 let value = i64::from(arg(req, 1) as i32);
                 let sem = Port::new(Some(Kobj::Semaphore(super::ipc::Semaphore::new(value))));
-                Reply::ports(id, vec![Some(send_right(&sem))])
+                Reply::ports(id, vec![Some(sem.send_right())])
             }
             3419 => Reply::ok(id), // semaphore_destroy
             3404 => {
-                // mach_ports_lookup: no registered ports.
-                Reply {
-                    ports: Some(vec![Desc::OolPorts(Vec::new(), disp::PORT_SEND)]),
-                    ..Reply::ok(id).u32(0)
-                }
+                // mach_ports_lookup (`mach_ports_lookup3`): the registered
+                // ports, all TASK_PORT_REGISTER_MAX of them (null ones too),
+                // as three port descriptors.
+                let Some(d) = cx.cur.darwin.as_ref() else {
+                    return Reply::err(id, KERN_FAILURE);
+                };
+                let rights: Vec<Option<Right>> = d
+                    .ports
+                    .lock()
+                    .unwrap()
+                    .registered
+                    .iter()
+                    .map(|r| r.as_ref().map(Right::copy_send))
+                    .collect();
+                Reply::ports(id, rights)
             }
             3402 => {
                 // task_threads: this thread's port.
                 let Some(space) = space else {
                     return Reply::err(id, KERN_FAILURE);
                 };
-                let sp = space.lock().unwrap();
+                let mut sp = space.lock().unwrap();
                 let me = cx.cur.darwin.as_ref().map_or(0, |d| d.thread_port);
                 let port = sp.get(me).and_then(|e| e.port.clone());
                 Reply {
                     ports: Some(vec![Desc::OolPorts(
-                        port.iter().map(|p| Some(send_right(p))).collect(),
+                        port.iter().map(|p| Some(p.send_right())).collect(),
                         disp::PORT_SEND,
                     )]),
                     ..Reply::ok(id).u32(u32::from(port.is_some()))
@@ -346,7 +428,7 @@ impl Kernel {
 
     /// `mach_port` routines (the ones libSystem sends as messages rather
     /// than traps).
-    fn darwin_mig_port(&self, cx: &mut ServiceCtx, req: &Kmsg) -> Reply {
+    fn darwin_mig_port(&self, cx: &mut ServiceCtx, req: &mut Kmsg) -> Reply {
         let id = req.id;
         let Some(space) = cx.cur.darwin.as_ref().map(|d| Arc::clone(&d.space)) else {
             return Reply::err(id, KERN_FAILURE);
@@ -373,14 +455,46 @@ impl Kernel {
                 Reply::ok(id).u32(refs)
             }
             3217 => {
-                // mach_port_get_attributes(name, flavor, count): zeros, but a
-                // queue limit for MACH_PORT_LIMITS_INFO.
-                let n = arg(req, 2).min(16);
-                let mut words = vec![0u32; n as usize];
-                if arg(req, 1) == 1 && n > 0 {
-                    words[0] = 5; // MACH_PORT_QLIMIT_DEFAULT
+                // mach_port_get_attributes(name, flavor, count)
+                match port_attributes(&mut sp, name, arg(req, 1), arg(req, 2)) {
+                    Ok(words) => {
+                        let n = words.len() as u32;
+                        Reply::ok(id).ints(&words, n)
+                    }
+                    Err(k) => Reply::err(id, k as i32),
                 }
-                Reply::ok(id).ints(&words, n)
+            }
+            3213 => {
+                // mach_port_request_notification(name, msgid, sync,
+                // notify): the previous request's right.
+                let notify = match req.descs.first_mut() {
+                    Some(Desc::Port(r)) => r.take(),
+                    _ => None,
+                };
+                match sp.request_notification(name, arg(req, 1) as i32, arg(req, 2), notify) {
+                    Ok(previous) => Reply::ports(id, vec![previous]),
+                    Err(k) => Reply::err(id, k as i32),
+                }
+            }
+            3214 => {
+                // mach_port_insert_right(name, poly)
+                let taken = match req.descs.first_mut() {
+                    Some(Desc::Port(r)) => r.take(),
+                    _ => None,
+                };
+                match taken {
+                    Some(r) => Reply::err(id, sp.insert_right_at(name, r) as i32),
+                    None => Reply::err(id, super::ipc::kr::INVALID_CAPABILITY as i32),
+                }
+            }
+            3215 => {
+                // mach_port_extract_right(name, msgt_name): the right, out
+                // of the task's space.
+                match sp.take(name, arg(req, 1)) {
+                    Ok(right @ Some(_)) => Reply::ports(id, vec![right]),
+                    Ok(None) => Reply::err(id, super::ipc::kr::INVALID_RIGHT as i32),
+                    Err(k) => Reply::err(id, k as i32),
+                }
             }
             3228 => {
                 let ctx = sp
@@ -411,8 +525,6 @@ impl Kernel {
             // set_attributes, set_mscount, set_seqno, guard/unguard,
             // assert_attributes: taken.
             3210 | 3216 | 3218 | 3233 | 3234 | 3237 | 3238 | 3242 => Reply::ok(id),
-            // mach_port_request_notification: no previous.
-            3213 => Reply::ports(id, vec![None]),
             _ => Reply::err(id, MIG_BAD_ID),
         }
     }
@@ -496,10 +608,33 @@ impl Kernel {
         })
     }
 
-    /// The bootstrap port: one for the whole VM (no launchd behind it).
+    /// The bootstrap port: one for the whole VM ([`super::bootstrap`]).
     pub(super) fn darwin_bootstrap(&self) -> Arc<Port> {
         static BOOTSTRAP: std::sync::OnceLock<Arc<Port>> = std::sync::OnceLock::new();
         Arc::clone(BOOTSTRAP.get_or_init(|| Port::new(Some(Kobj::Bootstrap))))
+    }
+}
+
+/// `mach_port_get_attributes(name, flavor)`'s words (at most `count`).
+pub(super) fn port_attributes(
+    sp: &mut super::ipc::Space,
+    name: u32,
+    flavor: u32,
+    count: u32,
+) -> Result<Vec<u32>, u64> {
+    let count = count.min(16) as usize;
+    match flavor {
+        // MACH_PORT_LIMITS_INFO: the queue limit (MACH_PORT_QLIMIT_DEFAULT).
+        1 => Ok(vec![5; count.min(1)]),
+        // MACH_PORT_RECEIVE_STATUS: a mach_port_status_t.
+        2 => {
+            if count < 10 {
+                return Err(KERN_FAILURE as u64);
+            }
+            Ok(sp.receive_status(name)?.to_vec())
+        }
+        // MACH_PORT_DNREQUESTS_SIZE and the rest: zeros.
+        _ => Ok(vec![0; count]),
     }
 }
 

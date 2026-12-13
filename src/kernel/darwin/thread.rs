@@ -193,7 +193,7 @@ impl Kernel {
         }
         let tid = tid as i32;
         let port = ipc::Port::new(Some(Kobj::Thread(tid)));
-        let name = space.lock().unwrap().insert(super::msg::send_right(&port));
+        let name = space.lock().unwrap().insert(port.send_right());
         if start.thread_self != 0 {
             let _ = mem.write_u64(start.tsd + start.thread_self, u64::from(name));
         }
