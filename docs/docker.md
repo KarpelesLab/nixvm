@@ -34,19 +34,33 @@ VM, including its containers and Docker data.
 ```sh
 docker version
 docker run --rm --network=none --pull=never --read-only --tmpfs /tmp \
-  --cap-drop=ALL --security-opt no-new-privileges=true \
+  --user 65534:65534 --cap-drop=ALL --security-opt no-new-privileges=true \
   --pids-limit=32 --memory=128m local:nixvm /bin/sh -c '
     echo "PID $$"
     /bin/busybox id
     /bin/busybox cat /sys/fs/cgroup/pids.max
   '
 docker ps -a
+```
+
+To start a second container and run a command in it, stay in the guest
+shell. Both examples use a numeric user because the image has no passwd
+file.
+
+```sh
+docker run -d --name example --network=none --pull=never --read-only \
+  --tmpfs /tmp --user 65534:65534 --cap-drop=ALL \
+  --security-opt no-new-privileges=true --pids-limit=32 --memory=128m \
+  local:nixvm /bin/busybox sleep 60
+docker exec example /bin/busybox id
+docker stop -t 1 example
+docker rm example
 exit
 ```
 
 The image contains only the BusyBox executable, the `/bin/sh` link and its
 loader. Call other applets with `/bin/busybox NAME`. Set `NIXVM` to select
-another nixvm binary, `NIXVM_DOCKER_CPUS` for the vCPU count (default 1), or
+another nixvm binary or
 `NIXVM_DOCKER_TIMEOUT` for the host time limit in seconds (default 240,
 including shell time). The guest gets 3 GiB of RAM. The example sets
 `GOMAXPROCS=2` and disables Go asynchronous preemption for the guest tools.
@@ -77,11 +91,18 @@ including shell time). The guest gets 3 GiB of RAM. The example sets
 
 ## Scope
 
-Tested with Docker Engine 29.5.2, containerd 2.3.2 and runc 1.4.3 on the
-x86-64 interpreter with one and two vCPUs. Docker may warn that swap limits
-are unavailable. The test checks the memory limit independently. Other
-runtime versions, architectures, rootless Docker, overlay2, network bridges,
-published ports and builds are outside this test.
+**Use the default of one vCPU.** The example passed on x86-64 KVM and the
+interpreter with Docker Engine 29.5.2, containerd 2.3.2 and runc 1.4.3.
+The `NIXVM_DOCKER_CPUS` override is for testing. Repeated runs with two
+vCPUs exposed intermittent Go runtime crashes in runc on KVM during startup
+or `docker exec`. Docker can then report a missing network namespace. We
+also saw a containerd connection failure on the two-vCPU interpreter.
+The causes of these failures are unresolved.
+
+Docker may warn that swap limits are unavailable. The test checks the
+memory limit independently. Other runtime versions, architectures,
+rootless Docker, overlay2, network bridges, published ports and builds
+are outside this test.
 
 Use one disposable VM per trust domain and keep host resource limits in
 place. This is experimental compatibility coverage. It does not establish

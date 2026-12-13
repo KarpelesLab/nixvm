@@ -100,7 +100,11 @@ GUEST
 
 # Disable ambient GPU passthrough even if the caller uses it in other VMs.
 unset NIXVM_NVIDIA NIXVM_GPU
+cpus=${NIXVM_DOCKER_CPUS:-1}
+if [[ $cpus != 1 ]]; then
+    echo "Warning: multi-vCPU Docker is experimental and may crash (see docs/docker.md)" >&2
+fi
 timeout --foreground -k 5 "${NIXVM_DOCKER_TIMEOUT:-240}" "$nixvm" run --no-workdir --no-network \
-    --root "$root" --mem 3G --cpus "${NIXVM_DOCKER_CPUS:-1}" \
+    --root "$root" --mem 3G --cpus "$cpus" \
     --env GOMAXPROCS=2 --env GODEBUG=asyncpreemptoff=1 --env LD_LIBRARY_PATH=/lib64 \
     -- /bin/sh /test-docker "${@:2}"
