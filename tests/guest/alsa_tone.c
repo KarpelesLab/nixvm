@@ -10,7 +10,8 @@
 //   periods, 4 of them), writes tone A (one second, every frame non-zero)
 //   with blocking WRITEI, checking STATUS (running, timestamps moving,
 //   the trigger time) and SYNC_PTR on the way, drains, and checks the
-//   second took a second.
+//   second took a second, and that the stream's period timer
+//   (/dev/snd/timer) ticked for each of its 100 periods.
 // * An underrun: one period with start threshold 1, then nothing: XRUN
 //   and EPIPE.
 // * Playback, mmap access: the status and control records don't map, the
@@ -213,6 +214,28 @@ static void rw_playback(int fd) {
     struct snd_pcm_status st;
     CHECK(ioctl(fd, SNDRV_PCM_IOCTL_STATUS, &st) == 0);
     CHECK(st.state == SNDRV_PCM_STATE_PREPARED && st.avail == 1920);
+    // The stream's period timer, as alsa-lib opens it for period events.
+    int timer = open("/dev/snd/timer", O_RDONLY | O_NONBLOCK);
+    CHECK(timer >= 0);
+    int tread = 1;
+    CHECK(ioctl(timer, SNDRV_TIMER_IOCTL_TREAD, &tread) == 0);
+    struct snd_timer_select sel;
+    memset(&sel, 0, sizeof(sel));
+    sel.id.dev_class = SNDRV_TIMER_CLASS_GLOBAL;
+    CHECK(ioctl(timer, SNDRV_TIMER_IOCTL_SELECT, &sel) < 0 && errno == ENODEV);
+    sel.id.dev_class = SNDRV_TIMER_CLASS_PCM;
+    sel.id.subdevice = SNDRV_PCM_STREAM_PLAYBACK;
+    CHECK(ioctl(timer, SNDRV_TIMER_IOCTL_SELECT, &sel) == 0);
+    struct snd_timer_params tp;
+    memset(&tp, 0, sizeof(tp));
+    tp.flags = SNDRV_TIMER_PSFLG_AUTO;
+    tp.ticks = 1;
+    tp.filter = 1 << SNDRV_TIMER_EVENT_TICK;
+    CHECK(ioctl(timer, SNDRV_TIMER_IOCTL_PARAMS, &tp) == 0);
+    CHECK(ioctl(timer, SNDRV_TIMER_IOCTL_START) == 0);
+    struct snd_timer_info ti;
+    CHECK(ioctl(timer, SNDRV_TIMER_IOCTL_INFO, &ti) == 0);
+    CHECK(ti.resolution == 10000000);
 
     double t0 = now();
     int done = 0, statuses = 0;
@@ -256,6 +279,17 @@ static void rw_playback(int fd) {
     CHECK(st.hw_ptr == 48000 && st.appl_ptr == 48000);
     printf("tone A took %.3f s\n", took);
     CHECK(took > 0.95 && took < 3.0);
+    // A tick for each of the second's 100 periods.
+    unsigned ticks = 0;
+    struct snd_timer_tread ev;
+    while (read(timer, &ev, sizeof(ev)) == sizeof(ev)) {
+        CHECK(ev.event == SNDRV_TIMER_EVENT_TICK);
+        ticks += ev.val;
+    }
+    CHECK(errno == EAGAIN);
+    printf("%u period ticks\n", ticks);
+    CHECK(ticks == 100);
+    close(timer);
 }
 
 static void underrun(int fd) {
