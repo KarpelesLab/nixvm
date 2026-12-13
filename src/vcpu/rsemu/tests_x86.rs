@@ -24,9 +24,11 @@ fn the_baseline_cpu_model_is_within_this_core() {
         ("leaf 7 ECX", base.leaf7_ecx, have.leaf7_ecx),
         ("0x80000001 ECX", base.ext1_ecx, have.ext1_ecx),
         ("0x80000001 EDX", base.ext1_edx, have.ext1_edx),
+        ("0xD.1 EAX", base.leafd1_eax, have.leafd1_eax),
     ] {
         assert_eq!(want & !got, 0, "{name}: {:#x} missing", want & !got);
     }
+    assert_eq!(base.xcr0 & !have.xcr0, 0, "XCR0 components");
 }
 
 /// An x86-64 address space with `code` at [`CODE`] (read/execute), an
@@ -199,6 +201,9 @@ fn the_advertised_cpu_is_the_cores() {
     assert_eq!((ebx, ecx), (c.leaf7_ebx, c.leaf7_ecx));
     let (_, _, ecx, edx) = cpuid_on(&backend, 0x8000_0001, 0);
     assert_eq!((ecx, edx), (c.ext1_ecx, c.ext1_edx));
+    let (eax, _, _, edx) = cpuid_on(&backend, 0xD, 0);
+    assert_eq!(u64::from(edx) << 32 | u64::from(eax), c.xcr0);
+    assert_eq!(cpuid_on(&backend, 0xD, 1).0, c.leafd1_eax);
     // x86-64-v3, OSXSAVE included; no AES-NI, PCLMULQDQ, RDRAND or RDTSCP.
     assert_eq!(c.leaf1_ecx >> 27 & 1, 1, "OSXSAVE");
     assert_eq!(c.leaf7_ebx >> 5 & 1, 1, "AVX2");

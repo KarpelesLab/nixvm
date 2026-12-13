@@ -87,6 +87,18 @@ int main(void) {
   FAILS(readlinkat(dfd, "", buf, sizeof buf), ENOENT);
   FAILS(readlinkat(fd, "", buf, sizeof buf), ENOENT);
   FAILS(readlinkat(1000, "", buf, sizeof buf), EBADF);
+  /* A symlink opened O_PATH|O_NOFOLLOW is the link itself (without O_PATH,
+   * O_NOFOLLOW refuses it): readlinkat(fd, "") reads it, fstat sees a
+   * link, and it's not for reading. */
+  FAILS(open("lf", O_RDONLY | O_NOFOLLOW), ELOOP);
+  int lfd = open("lf", O_PATH | O_NOFOLLOW);
+  CHECK(lfd >= 0);
+  memset(buf, 0, sizeof buf);
+  CHECK(readlinkat(lfd, "", buf, sizeof buf) == 1 && strcmp(buf, "f") == 0);
+  CHECK(fstat(lfd, &st) == 0 && S_ISLNK(st.st_mode));
+  CHECK(fstatat(lfd, "", &st, AT_EMPTY_PATH) == 0 && S_ISLNK(st.st_mode));
+  FAILS(read(lfd, buf, sizeof buf), EBADF);
+  close(lfd);
 
   /* Directories and names. */
   FAILS(chdir(""), ENOENT);

@@ -170,10 +170,7 @@ impl Kernel {
             ("drm/card0/card0-Virtual-1/enabled".into(), attr("enabled")),
             ("drm/card0/card0-Virtual-1/dpms".into(), attr("dpms")),
             ("drm/card0/card0-Virtual-1/modes".into(), attr("modes")),
-            (
-                "drm/card0/card0-Virtual-1/edid".into(),
-                DevNode::File(Vec::new()),
-            ),
+            ("drm/card0/card0-Virtual-1/edid".into(), attr("edid")),
             (
                 "drm/card0/card0-Virtual-1/uevent".into(),
                 text("DEVTYPE=drm_connector\n"),

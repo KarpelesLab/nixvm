@@ -57,6 +57,7 @@ const PROGRAMS: &[&str] = &[
     "threadwait",
     "connect_again",
     "pty",
+    "ctty",
     "wine_abi",
     "compat32",
     "exit_race",

@@ -221,11 +221,16 @@ any snapshot of its architecture.
 A guest picks code paths from what the CPU says it has (glibc's `ifunc`s read
 `CPUID`; arm64 code reads `AT_HWCAP` and the ID registers). The manifest
 records **what the guest could find out** (`Backend::guest_cpu`: for KVM the
-`CPUID` it passes through, not only what nixvm advertises in `AT_HWCAP`).
+`CPUID` it passes through, not only what nixvm advertises in `AT_HWCAP`):
+for x86-64 the feature words of leaves 1, 7 and `0x8000_0001`, and leaf
+`0xD`'s — the `XSAVE` variants of subleaf 1 (`XSAVEOPT`, `XSAVEC`, which
+glibc's loader saves registers with, `XGETBV1`, `XSAVES`) and the `XCR0`
+state components.
 A restore onto a backend lacking any of it is refused (naming the bits) unless
 forced. To make machines migratable everywhere, `NIXVM_CPU=baseline` gives a
 KVM guest the **baseline CPU model** (`X86Cpuid::BASELINE`: what every nixvm
-x86-64 backend runs — x86-64-v3 without RDRAND/RDTSCP), the same idea as
+x86-64 backend runs — x86-64-v3 without RDRAND/RDTSCP, plain `XSAVE`, x87,
+SSE and AVX state), the same idea as
 QEMU's `-cpu` models for migration pools. For aarch64 the manifest holds
 the ID registers the guest reads (`MIDR`, `ID_AA64PFR0/ISAR0/ISAR1/MMFR2`),
 compared field by field (the signed `FP`/`AdvSIMD` as signed; the exception
@@ -677,7 +682,7 @@ force to use it as it is); the URL https://example.com/in.mp4 changed: its ETag 
 | a FIFO `open` waiting for its other end | restart record (`FifoWaitImage`): the pipe and the count it waits to see move | done |
 | `AF_UNIX` sockets: stream, dgram, seqpacket (message boundaries), `socketpair`s, path and abstract names (path keys re-made from the path on restore), autobind counter, listeners with pending connections, queued data, `SCM_RIGHTS` in flight (as descriptor images, so they reference the same open file descriptions, pipes, sockets…), `SCM_CREDENTIALS` / `SO_PASSCRED`, peer credentials, shutdown state, socket options, `SO_PASSRIGHTS` | the socket table (`NetImage`, area network's), with `AF_UNIX` keys 20-29: in-flight descriptors, names, credentials linked to the restored processes |  done |
 | eventfd (count, semaphore mode), timerfd (clock, time left re-armed relative to the restore, interval, unread expirations), signalfd (mask), pidfd (pid, exited), epoll (interest lists: events, data, `EPOLLET` level, `EPOLLONESHOT` disarmed, nested epolls — readable while their ready list isn't empty, as on Linux; loops and chains past `EP_MAX_NESTS` refused with `ELOOP`) | `EventFdImage`, `TimerFdImage`, … | done (epoll's ready order is the socket event clock, kept) |
-| ptys: every slot (`/dev/pts/N` unchanged), termios, window size, lock, input / canonical line / output buffers, open counts, nonblock, foreground group; the console's termios and size (`/dev/tty`) | `PtysImage` | done (sessions keep no controlling-terminal link here: nothing more to save) |
+| ptys: every slot (`/dev/pts/N` unchanged), termios, window size, lock, input / canonical line / output buffers, open counts, nonblock, foreground group, the session it is the controlling terminal of; the console's termios and size (`/dev/tty`) | `PtysImage` | done |
 | POSIX message queues (at their slots: name, messages by priority, attributes, `mq_notify`, owner, `RLIMIT_MSGQUEUE` charge) | `MqueueImage` | done |
 | SysV message queues and semaphore sets (ids, keys, permissions, times, last pids), `SEM_UNDO` adjustments, id counter; a task blocked in `semop` | `SysvImage`; the blocked `semop` is re-issued; each object's IPC namespace (`SysvPermImage::ns`) | done |
 

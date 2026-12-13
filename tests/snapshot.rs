@@ -341,17 +341,44 @@ fn restore_and_run_with(snap: &[u8], opts: RestoreOptions) -> (i32, String) {
     (code, out.text())
 }
 
+/// The CPU features a guest on `from` may have seen that `target` (KVM:
+/// the baseline model these tests boot it with) doesn't say it has: the
+/// interpreter's RDRAND/RDTSCP, which rsemu and the baseline lack; rsemu's
+/// XSAVEOPT/XSAVEC/XGETBV1, which the interpreter and the baseline lack
+/// (KVM's CPU runs them all the same). Empty: restores as is.
+fn cpu_gap(from: &str, target: &str) -> &'static [&'static str] {
+    match (from, target) {
+        ("interp", "kvm" | "rsemu") => &["rdrand", "rdtscp"],
+        ("rsemu", "kvm" | "interp") => &["xsaveopt", "xsavec", "xgetbv1"],
+        _ => &[],
+    }
+}
+
+/// Whether a restore of a snapshot from `from` onto `target` has to be
+/// forced past the CPU check (see [`cpu_gap`]).
+fn needs_force(from: &str, target: &str) -> bool {
+    !cpu_gap(from, target).is_empty()
+}
+
 /// How to restore `snap`, taken on `from`, onto `target` (`None` without
-/// that backend here), and whether that's forced. The interpreter's guest
-/// may have used RDRAND/RDTSCP, which rsemu and the baseline CPU model lack:
-/// refused, unless forced (and these programs don't use them). Every other
-/// pair restores as is.
+/// that backend here), and whether that's forced. A refusal names only
+/// the features of [`cpu_gap`] — none of which these static programs run
+/// (glibc's XSAVEC trampoline is for lazy binding, which they don't do) —
+/// and is forced; every other pair restores as is.
 fn restore_opts(snap: &[u8], from: &str, target: &str) -> Option<(RestoreOptions, &'static str)> {
     let b = backend(target)?;
     Some(
         match Kernel::restore(snap, RestoreOptions::default().backend(b)) {
             Err(SnapshotError::Incompatible(m)) if m.contains("CPU features") => {
-                assert_eq!(from, "interp", "{from} -> {target} refused: {m}");
+                let gap = cpu_gap(from, target);
+                let named = m
+                    .split_once("lacks: ")
+                    .and_then(|(_, r)| r.split_once(" ("))
+                    .map_or("", |(l, _)| l);
+                assert!(
+                    !gap.is_empty() && named.split(", ").all(|f| gap.contains(&f)),
+                    "{from} -> {target} refused: {m}"
+                );
                 (
                     RestoreOptions::default()
                         .backend(backend(target).unwrap())
@@ -542,7 +569,7 @@ fn a_snapshot_from_a_host_up_for_longer_restores() {
             let Some((opts, _)) = restore_opts(&snap, from, to) else {
                 continue;
             };
-            assert!(!opts.force || from == "interp");
+            assert!(!opts.force || needs_force(from, to));
             let (rcode, rout) = restore_and_run_with(&snap, opts);
             assert_eq!(
                 (rcode, rout.as_str()),
@@ -1329,10 +1356,10 @@ fn a_host_connection_is_reset_on_restore() {
         );
         for target in backends() {
             let Some(b) = backend(target) else { continue };
-            // The interpreter's CPU check needs forcing (see `round_trip`).
+            // Forced past the CPU check where it refuses (see `cpu_gap`).
             let opts = RestoreOptions::default()
                 .backend(b)
-                .force(from == "interp" && target != "interp")
+                .force(needs_force(from, target))
                 .egress(Box::new(ToLocal(1)));
             let (code, got) = restore_and_run_with(&snap, opts);
             assert_eq!(

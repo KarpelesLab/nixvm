@@ -359,7 +359,7 @@ const CR0_LONG: u64 = 0x8005_0033;
 const CR4_LONG: u64 = 0x620 | 0x4_0000;
 
 /// `XCR0` value: enable x87 (bit 0), SSE (bit 1) and AVX (bit 2) xsave state.
-const XCR0_AVX: u64 = 0x7;
+pub(super) const XCR0_AVX: u64 = 0x7;
 /// `EFER`: SCE (`syscall`) | LME | LMA | **NXE** (bit 11) — NXE lets the page
 /// tables' `NX` bit take effect, so non-executable pages actually fault.
 const EFER_LONG: u64 = 0xD01;

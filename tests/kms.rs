@@ -9,7 +9,10 @@
 //!   packages, `weston --backend=drm --renderer=pixman` on the display with
 //!   `LIBSEAT_BACKEND=noop`; the test sees weston's desktop, types into the
 //!   terminal (libinput reading the evdev devices) and checks the command
-//!   it typed ran.
+//!   it typed ran; a click on the panel's launcher starts another terminal,
+//!   whose prompt shows and takes a command. Xorg (modesetting, libinput)
+//!   with an interactive shell in xterm; weston and Xorg (`xrandr --auto`)
+//!   following a new size; cage and sway (wlroots) running foot.
 //!
 //! Needs `gcc` with static libraries on an x86-64 Linux host for the first;
 //! the network for the second. Each says why it skips.
@@ -314,7 +317,9 @@ fn weston_runs_on_the_kms_display_with_libinput() {
 
 /// Xorg with its modesetting driver and the libinput input driver (found
 /// through udev) on the KMS display, from Alpine's packages: an xterm
-/// shows, and a command typed into it (the pointer over it for focus) runs.
+/// shows with an interactive shell in it (its pty its controlling
+/// terminal, job control on: busybox ash reads `$ENV` and says so), and a
+/// command typed at its prompt (the pointer over it for focus) runs.
 #[cfg(all(feature = "oci", feature = "fetch"))]
 #[test]
 fn xorg_modesetting_and_xterm_run_on_the_kms_display() {
@@ -327,14 +332,17 @@ fn xorg_modesetting_and_xterm_run_on_the_kms_display() {
         Xorg :0 vt1 -noreset -nolisten tcp -sharevts -novtswitch -logfile /out/Xorg.log \
             >/out/xorg.out 2>&1 &
         sleep 5
-        DISPLAY=:0 xterm -geometry 80x24+100+100 -e sh -c 'echo ready; read l; eval \"$l\"; sleep 9' \
-            >/out/xterm.out 2>&1 &
+        printf '%s\n' 'case $- in *i*) touch /tmp/interactive;; esac' \
+            'case $- in *m*) touch /tmp/jobctl;; esac' >/tmp/rc
+        DISPLAY=:0 ENV=/tmp/rc SHELL=/bin/sh xterm -geometry 80x24+100+100 >/out/xterm.out 2>&1 &
         i=0
         while [ ! -e /tmp/typed ]; do
             sleep 1; i=$((i+1))
             [ $i -lt 300 ] || { tail -40 /out/Xorg.log; exit 1; }
         done
         echo TYPED
+        [ -e /tmp/interactive ] && echo INTERACTIVE
+        [ -e /tmp/jobctl ] && echo JOBCTL
         grep -q 'modeset(0)' /out/Xorg.log && echo MODESETTING
         grep -q 'libinput.*nixvm keyboard' /out/Xorg.log && echo LIBINPUT
         kill %1 %2";
@@ -369,6 +377,323 @@ fn xorg_modesetting_and_xterm_run_on_the_kms_display() {
     }
     let code = run.join().expect("the VM thread").expect("the VM ran");
     let text = String::from_utf8_lossy(&out.contents()).into_owned();
-    assert!(text.contains("TYPED\nMODESETTING\nLIBINPUT"), "{text}");
+    assert!(
+        text.contains("TYPED\nINTERACTIVE\nJOBCTL\nMODESETTING\nLIBINPUT"),
+        "{text}"
+    );
     assert!(code == 0 || code == 143, "{code}: {text}");
+}
+
+/// The bounds of the dark pixels below the panel (a terminal window's
+/// inside), if there are enough of them.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn dark_box(f: &(Vec<u8>, u32, u32)) -> Option<(u32, u32, u32, u32)> {
+    let (mut x0, mut y0, mut x1, mut y1, mut n) = (u32::MAX, u32::MAX, 0, 0, 0u32);
+    for y in (40..f.2).step_by(4) {
+        for x in (0..f.1).step_by(4) {
+            if dark(pixel(f, x, y)) {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                n += 1;
+            }
+        }
+    }
+    (n > 4000).then_some((x0, y0, x1, y1))
+}
+
+/// weston's panel launcher (its default one, weston-terminal): a click on
+/// it starts a terminal (weston-desktop-shell forks and execs it), whose
+/// shell prompts, and a command typed at the prompt runs.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn weston_panel_launcher_starts_a_terminal() {
+    use nixvm::console::Controls;
+    nixvm::env::Env::from_process().install();
+    let Some(image) = alpine() else { return };
+    // (busybox's `pgrep -x` matches argv[0], here a path: not used.)
+    let script = "apk add --no-progress -q weston weston-backend-drm weston-shell-desktop \
+                  weston-terminal font-dejavu xkeyboard-config >/tmp/apk.log 2>&1 \
+                  || { cat /tmp/apk.log; exit 1; }
+        export LIBSEAT_BACKEND=noop
+        weston --backend=drm --renderer=pixman --log=/out/weston.log >/out/weston.out 2>&1 &
+        i=0
+        until pgrep weston-terminal >/dev/null; do
+            sleep 1; i=$((i+1))
+            [ $i -lt 300 ] || { tail -40 /out/weston.log; cat /out/weston.out; exit 1; }
+        done
+        echo LAUNCHED
+        while [ ! -e /tmp/typed ]; do
+            sleep 1; i=$((i+1))
+            [ $i -lt 400 ] || { tail -40 /out/weston.log; exit 1; }
+        done
+        echo TYPED
+        kill %1";
+    let out = nixvm::sandbox::Capture::new();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("weston_launcher_out");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sandbox = Sandbox::builder()
+        .image(image)
+        .bind(&dir, "/out")
+        .network(nixvm::Network::Host)
+        .kms(1024, 768)
+        .stdout(out.writer())
+        .stderr(out.writer())
+        .command(["/bin/sh", "-c", script])
+        .build();
+    let devs = sandbox.kms().expect("console devices");
+    let run = std::thread::spawn(move || sandbox.run());
+    wait_for(&devs, &run, "weston's desktop", 600, |f| {
+        f.1 == 1024 && dark(pixel(f, 600, 15)) && !dark(pixel(f, 600, 400))
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(dark_box(&frame(&devs.screen).unwrap()).is_none());
+    // The launcher: the first icon on the panel, 10 px in, centred on it.
+    devs.input.input(Input::PointerMove { x: 26.0, y: 16.0 });
+    std::thread::sleep(Duration::from_millis(300));
+    for pressed in [true, false] {
+        devs.input.input(Input::PointerButton {
+            button: 0x110,
+            pressed,
+        });
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A terminal window shows, its shell's prompt in the top left: light
+    // pixels in its first line.
+    let prompted = |f: &(Vec<u8>, u32, u32)| {
+        dark_box(f).is_some_and(|(x0, y0, _, _)| {
+            (y0 + 4..y0 + 20).any(|y| (x0 + 4..x0 + 40).any(|x| pixel(f, x, y)[0] > 0x80))
+        })
+    };
+    let f = wait_for(&devs, &run, "the launched terminal's prompt", 120, prompted);
+    save_png(&devs, "weston_launched.png");
+    // Focus it and type at the prompt.
+    let (x0, y0, x1, y1) = dark_box(&f).unwrap();
+    devs.input.input(Input::PointerMove {
+        x: f64::from(x0 + x1) / 2.0,
+        y: f64::from(y0 + y1) / 2.0,
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    for pressed in [true, false] {
+        devs.input.input(Input::PointerButton {
+            button: 0x110,
+            pressed,
+        });
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    type_text(&devs, "touch /tmp/typed\n");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !run.is_finished() {
+        assert!(Instant::now() < deadline, "the typed command never ran");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let code = run.join().expect("the VM thread").expect("the VM ran");
+    let text = String::from_utf8_lossy(&out.contents()).into_owned();
+    assert!(text.contains("LAUNCHED\nTYPED"), "{text}");
+    assert!(code == 0 || code == 143, "{code}: {text}");
+}
+
+/// Wait for the frame to be `w` × `h`.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn wait_for_size(
+    devs: &ConsoleDevices,
+    run: &std::thread::JoinHandle<impl Send>,
+    who: &str,
+    (w, h): (u32, u32),
+) {
+    wait_for(devs, run, &format!("{who} at {w}x{h}"), 120, |f| {
+        (f.1, f.2) == (w, h)
+    });
+}
+
+/// A new size from the frontend (`Screen::request_size`, as a VNC viewer
+/// resizing asks) reaches weston's DRM backend through the hotplug event:
+/// its output takes the new preferred mode.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn weston_follows_a_new_size() {
+    nixvm::env::Env::from_process().install();
+    let Some(image) = alpine() else { return };
+    let script = "apk add --no-progress -q weston weston-backend-drm weston-shell-desktop \
+                  font-dejavu xkeyboard-config >/tmp/apk.log 2>&1 \
+                  || { cat /tmp/apk.log; exit 1; }
+        export LIBSEAT_BACKEND=noop
+        weston --backend=drm --renderer=pixman --log=/out/weston.log >/out/weston.out 2>&1 &
+        i=0
+        while [ ! -e /out/done ]; do
+            sleep 1; i=$((i+1))
+            [ $i -lt 400 ] || { tail -40 /out/weston.log; exit 1; }
+        done
+        kill %1";
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("weston_hotplug_out");
+    std::fs::create_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_file(dir.join("done"));
+    let sandbox = Sandbox::builder()
+        .image(image)
+        .bind(&dir, "/out")
+        .network(nixvm::Network::Host)
+        .kms(1024, 768)
+        .command(["/bin/sh", "-c", script])
+        .build();
+    let devs = sandbox.kms().expect("console devices");
+    let run = std::thread::spawn(move || sandbox.run());
+    wait_for(&devs, &run, "weston's desktop", 600, |f| {
+        f.1 == 1024 && dark(pixel(f, 600, 15)) && !dark(pixel(f, 600, 400))
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    for size in [(800, 600), (1280, 720)] {
+        devs.screen.request_size(size.0, size.1);
+        wait_for_size(&devs, &run, "weston", size);
+        // Its desktop, panel and all, drawn at that size.
+        wait_for(&devs, &run, "weston's desktop redrawn", 60, |f| {
+            dark(pixel(f, size.0 - 100, 15)) && !dark(pixel(f, size.0 / 2, size.1 - 100))
+        });
+    }
+    save_png(&devs, "weston_hotplug.png");
+    std::fs::write(dir.join("done"), b"").unwrap();
+    let code = run.join().expect("the VM thread").expect("the VM ran");
+    assert!(code == 0 || code == 143, "{code}");
+}
+
+/// Xorg's modesetting driver hears of a new size through the hotplug
+/// event: RandR's preferred mode is the new one, and `xrandr --auto` sets
+/// it.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn xorg_follows_a_new_size_through_xrandr() {
+    nixvm::env::Env::from_process().install();
+    let Some(image) = alpine() else { return };
+    let script = "apk add --no-progress -q xorg-server xf86-input-libinput xrandr xterm \
+                  font-misc-misc font-cursor-misc xkeyboard-config xkbcomp >/tmp/apk.log 2>&1 \
+                  || { cat /tmp/apk.log; exit 1; }
+        Xorg :0 vt1 -noreset -nolisten tcp -sharevts -novtswitch -logfile /out/Xorg.log \
+            >/out/xorg.out 2>&1 &
+        sleep 5
+        export DISPLAY=:0
+        xterm -geometry 80x24+10+10 &
+        for want in 800x600 1280x720; do
+            i=0
+            until xrandr | grep -q \"^ *$want .*+\"; do
+                sleep 1; i=$((i+1))
+                [ $i -lt 120 ] || { xrandr; tail -20 /out/Xorg.log; exit 1; }
+            done
+            xrandr --output Virtual-1 --auto
+            xrandr | grep -m1 current
+        done
+        while [ ! -e /out/done ]; do sleep 1; done
+        kill %1 %2";
+    let out = nixvm::sandbox::Capture::new();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("xorg_hotplug_out");
+    std::fs::create_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_file(dir.join("done"));
+    let sandbox = Sandbox::builder()
+        .image(image)
+        .bind(&dir, "/out")
+        .network(nixvm::Network::Host)
+        .kms(1024, 768)
+        .stdout(out.writer())
+        .stderr(out.writer())
+        .command(["/bin/sh", "-c", script])
+        .build();
+    let devs = sandbox.kms().expect("console devices");
+    let run = std::thread::spawn(move || sandbox.run());
+    wait_for(&devs, &run, "the xterm", 600, |f| {
+        f.1 == 1024 && pixel(f, 100, 100) == [0xff; 3]
+    });
+    for size in [(800, 600), (1280, 720)] {
+        devs.screen.request_size(size.0, size.1);
+        wait_for_size(&devs, &run, "Xorg", size);
+    }
+    save_png(&devs, "xorg_hotplug.png");
+    std::fs::write(dir.join("done"), b"").unwrap();
+    let code = run.join().expect("the VM thread").expect("the VM ran");
+    let text = String::from_utf8_lossy(&out.contents()).into_owned();
+    assert!(code == 0 || code == 143, "{code}: {text}");
+    assert!(
+        text.contains("current 800 x 600") && text.contains("current 1280 x 720"),
+        "{text}"
+    );
+}
+
+/// A wlroots compositor from Alpine's packages on the KMS display: `cmd`
+/// (with foot as its client) shows foot's dark window, takes a new size
+/// from the frontend, and a command typed into foot runs.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn wlroots_runs_foot(name: &str, packages: &str, cmd: &str) {
+    use nixvm::console::Controls;
+    nixvm::env::Env::from_process().install();
+    let Some(image) = alpine() else { return };
+    let script = format!(
+        "apk add --no-progress -q {packages} foot font-dejavu xkeyboard-config \
+         >/tmp/apk.log 2>&1 || {{ cat /tmp/apk.log; exit 1; }}
+        export LIBSEAT_BACKEND=noop WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
+        {cmd} >/out/{name}.log 2>&1 &
+        i=0
+        while [ ! -e /tmp/typed ]; do
+            sleep 1; i=$((i+1))
+            [ $i -lt 300 ] || {{ tail -40 /out/{name}.log; exit 1; }}
+        done
+        echo TYPED
+        kill %1"
+    );
+    let out = nixvm::sandbox::Capture::new();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}_out"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sandbox = Sandbox::builder()
+        .image(image)
+        .bind(&dir, "/out")
+        .network(nixvm::Network::Host)
+        .kms(1024, 768)
+        .stdout(out.writer())
+        .stderr(out.writer())
+        .command(["/bin/sh", "-c", &script])
+        .build();
+    let devs = sandbox.kms().expect("console devices");
+    let run = std::thread::spawn(move || sandbox.run());
+    // foot's window: dark, filling (most of) the screen.
+    wait_for(&devs, &run, &format!("foot on {name}"), 600, |f| {
+        f.1 == 1024
+            && [(512, 384), (300, 600), (800, 200)]
+                .iter()
+                .all(|&(x, y)| dark(pixel(f, x, y)))
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    // A new size: the output follows it (the hotplug), foot with it.
+    devs.screen.request_size(800, 600);
+    wait_for_size(&devs, &run, name, (800, 600));
+    wait_for(&devs, &run, "foot redrawn", 60, |f| {
+        dark(pixel(f, 780, 580))
+    });
+    devs.input.input(Input::PointerMove { x: 400.0, y: 300.0 });
+    std::thread::sleep(Duration::from_millis(300));
+    type_text(&devs, "touch /tmp/typed");
+    std::thread::sleep(Duration::from_millis(500));
+    save_png(&devs, &format!("{name}_foot.png"));
+    type_text(&devs, "\n");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !run.is_finished() {
+        assert!(Instant::now() < deadline, "the typed command never ran");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let code = run.join().expect("the VM thread").expect("the VM ran");
+    let text = String::from_utf8_lossy(&out.contents()).into_owned();
+    assert!(text.contains("TYPED"), "{text}");
+    assert!(code == 0 || code == 143, "{code}: {text}");
+}
+
+/// cage (a wlroots kiosk) runs foot.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn cage_runs_on_the_kms_display() {
+    wlroots_runs_foot("cage", "cage", "cage -- foot");
+}
+
+/// sway, with a configuration that starts foot.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+#[test]
+fn sway_runs_on_the_kms_display() {
+    wlroots_runs_foot(
+        "sway",
+        "sway",
+        "echo 'exec foot' >/tmp/sway.conf; sway -c /tmp/sway.conf",
+    );
 }

@@ -770,15 +770,18 @@ console.
 `--kms WxH` (`SandboxBuilder::kms`) gives the guest emulated devices for an
 X server or Wayland compositor of its own instead: a KMS display,
 `/dev/dri/card0` (one CRTC, a `Virtual-1` connector preferring `WxH` and
-offering the standard modes, primary and cursor planes; legacy and atomic
-modesetting, dumb buffers, PRIME, flip and vblank events at a virtual 60 Hz),
-a keyboard `/dev/input/event0` and an absolute pointer `/dev/input/event1`
+offering the standard modes, an EDID naming them, primary and cursor
+planes; legacy and atomic modesetting, dumb buffers, PRIME, flip and vblank
+events at a virtual 60 Hz), a keyboard `/dev/input/event0` (with autorepeat:
+`EVIOCGREP`/`EVIOCSREP`) and an absolute pointer `/dev/input/event1`
 (evdev, as libinput and libevdev read them), the sysfs entries and udev
 database libudev looks for, and `/dev/tty0`..`tty7` for an X server to take
 a VT. Its frames go to the same frontends as the built-in display's
 (`--vnc`, `Sandbox::console()`; `--kms-png PATH` saves them), and a viewer
-that resizes changes the connector's preferred mode with a hotplug event,
-so compositors that follow hotplug pick the new size.
+that resizes changes the connector's preferred mode, as a monitor swap
+(disconnected, then connected with the new modes, each a hotplug event):
+weston and wlroots compositors take the new size, and Xorg's RandR offers
+it as the preferred mode (`xrandr --auto`).
 
 There is no logind or seatd in the guest, so tell the compositor to open
 the devices itself: `LIBSEAT_BACKEND=noop` for weston and wlroots (sway,
@@ -793,8 +796,11 @@ NIXVM_NET=host nixvm run --image alpine:3.22 --kms 1024x768 --vnc -- sh -c '
   Xorg :0 vt1 -sharevts -novtswitch & sleep 3; DISPLAY=:0 xterm'
 ```
 
-Both run in `tests/kms.rs` (`NIXVM_OCI_TESTS=1`), with a raw-ioctl client
-(`tests/guest/kms_dumb.c`) that needs no network. A machine with these
+wlroots compositors need software rendering too: `LIBSEAT_BACKEND=noop
+WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1 cage -- foot` (or `sway`).
+All of these run in `tests/kms.rs` (`NIXVM_OCI_TESTS=1`: weston, its panel
+launcher and a resize; Xorg with xterm and `xrandr`; cage and sway), with
+a raw-ioctl client (`tests/guest/kms_dumb.c`) that needs no network. A machine with these
 devices can't be snapshotted yet.
 
 ## Sound: an ALSA card

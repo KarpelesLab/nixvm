@@ -611,6 +611,8 @@ fn cpu_id_image(c: &crate::vcpu::CpuFeatures) -> img::CpuIdImage {
         x86_leaf7_ecx: c.x86.leaf7_ecx,
         x86_ext1_ecx: c.x86.ext1_ecx,
         x86_ext1_edx: c.x86.ext1_edx,
+        x86_leafd1_eax: c.x86.leafd1_eax,
+        x86_xcr0: c.x86.xcr0,
     }
 }
 
@@ -625,6 +627,8 @@ fn missing_cpu_features(arch: Arch, saw: &img::CpuIdImage, has: &img::CpuIdImage
             leaf7_ecx: c.x86_leaf7_ecx,
             ext1_ecx: c.x86_ext1_ecx,
             ext1_edx: c.x86_ext1_edx,
+            leafd1_eax: c.x86_leafd1_eax,
+            xcr0: c.x86_xcr0,
         };
         crate::vcpu::features::x86_missing(&x86(saw), &x86(has))
     } else {

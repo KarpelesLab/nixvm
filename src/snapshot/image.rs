@@ -103,6 +103,10 @@ record! {
         9 => x86_leaf7_ecx: u32,
         10 => x86_ext1_ecx: u32,
         11 => x86_ext1_edx: u32,
+        /// Leaf `0xD` subleaf 1 `EAX` (`XSAVEOPT`, `XSAVEC`, …) and the
+        /// `XCR0` components (0 in a snapshot from before they were kept).
+        12 => x86_leafd1_eax: u32,
+        13 => x86_xcr0: u64,
     }
 }
 
@@ -1497,6 +1501,8 @@ record! {
         10 => master_nonblock: bool,
         11 => slave_nonblock: bool,
         12 => fg_pgrp: i32,
+        /// The session it is the controlling terminal of (0: none).
+        13 => session: i32,
     }
 }
 

@@ -15,12 +15,17 @@
 //! whatever its size; scrolling gives wheel clicks (`REL_WHEEL`,
 //! `REL_HWHEEL`) and their high-resolution counterparts (`*_HI_RES`, 120 to
 //! a click).
+//!
+//! The keyboard repeats (`EV_REP`), as Linux's input core does for it: a
+//! key held down past the delay (250 ms) comes again as value 2 every
+//! period (33 ms) until it, or any key, is released or another is
+//! pressed; `EVIOCSREP` sets both, a zero turning repeat off.
 
 #![allow(clippy::match_same_arms)] // ioctl tables: one arm per request
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use super::{Errno, Fd, Kernel, ServiceCtx, err};
 use crate::console::{Controls, Input, Screen};
@@ -73,6 +78,7 @@ const ABS_MAX_CODE: usize = 0x3f;
 const MSC_MAX: usize = 0x07;
 const LED_MAX: usize = 0x0f;
 const SND_MAX: usize = 0x07;
+const REP_MAX: usize = 0x01;
 const FF_MAX: usize = 0x7f;
 const SW_MAX: usize = 0x10;
 const PROP_MAX: usize = 0x1f;
@@ -133,6 +139,11 @@ struct EvInner {
     clock_off: AtomicI64,
     wake: Mutex<Option<Arc<AtomicU64>>>,
     next_client: AtomicU64,
+    /// The key repeating, and when next (host monotonic ns); its thread
+    /// waits on `rep_cv`, started at the first key.
+    rep: Mutex<Option<(u16, u64)>>,
+    rep_cv: Condvar,
+    rep_thread: AtomicBool,
 }
 
 /// The input devices: what the guest reads from `/dev/input/event*`, and
@@ -163,7 +174,73 @@ impl Evdev {
             clock_off: AtomicI64::new(0),
             wake: Mutex::new(None),
             next_client: AtomicU64::new(1),
+            rep: Mutex::new(None),
+            rep_cv: Condvar::new(),
+            rep_thread: AtomicBool::new(false),
         }))
+    }
+
+    /// Host monotonic ns, which repeats are timed on.
+    fn host_ns() -> u64 {
+        u64::try_from(crate::clock::now_monotonic().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// A key went down (`Some`) or one went up (`None`): start repeating
+    /// it after the delay, or stop (`input_start_autorepeat`,
+    /// `input_stop_autorepeat`).
+    fn autorepeat(&self, key: Option<u16>) {
+        let [delay, period] = self.0.st.lock().unwrap().devs[KEYBOARD].rep;
+        let mut rep = self.0.rep.lock().unwrap();
+        *rep = key
+            .filter(|_| delay > 0 && period > 0)
+            .map(|k| (k, Self::host_ns() + u64::from(delay) * 1_000_000));
+        drop(rep);
+        self.0.rep_cv.notify_all();
+        #[cfg(not(target_arch = "wasm32"))]
+        if key.is_some() && !self.0.rep_thread.swap(true, Ordering::AcqRel) {
+            let weak = Arc::downgrade(&self.0);
+            let _ = std::thread::Builder::new()
+                .name("nixvm-evdev-repeat".into())
+                .spawn(move || Self::repeat_loop(&weak));
+        }
+    }
+
+    /// The repeat thread: sends the held key again (value 2) each period
+    /// once due, until the devices are gone.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn repeat_loop(weak: &Weak<EvInner>) {
+        while let Some(inner) = weak.upgrade() {
+            let ev = Self(inner);
+            let mut rep = ev.0.rep.lock().unwrap();
+            let Some((key, due)) = *rep else {
+                // (Waking now and then to see whether the devices went.)
+                let _ =
+                    ev.0.rep_cv
+                        .wait_timeout(rep, std::time::Duration::from_secs(1));
+                continue;
+            };
+            let now = Self::host_ns();
+            if now < due {
+                let wait = std::time::Duration::from_nanos(due - now)
+                    .min(std::time::Duration::from_secs(1));
+                let _ = ev.0.rep_cv.wait_timeout(rep, wait);
+                continue;
+            }
+            let (held, period) = {
+                let st = ev.0.st.lock().unwrap();
+                let d = &st.devs[KEYBOARD];
+                (d.keys[usize::from(key) / 8] >> (key % 8) & 1 == 1, d.rep[1])
+            };
+            if !held || period == 0 {
+                *rep = None;
+                continue;
+            }
+            // The next one a period on (or from now, if this one was late).
+            let next = (due + u64::from(period) * 1_000_000).max(now);
+            *rep = Some((key, next));
+            drop(rep);
+            ev.send_sync(KEYBOARD, &[(EV_KEY, key, 2)], 1);
+        }
     }
 
     /// Run on the guest's clock and tick `wake` when input arrives.
@@ -184,6 +261,7 @@ impl Evdev {
             EV_SND => SND_MAX,
             EV_FF => FF_MAX,
             EV_SW => SW_MAX,
+            EV_REP => REP_MAX,
             _ => return None,
         };
         let mut b = vec![0u8; max / 8 + 1];
@@ -191,6 +269,8 @@ impl Evdev {
             (KEYBOARD, EV_SYN) => vec![EV_SYN, EV_KEY, EV_LED, EV_REP],
             (KEYBOARD, EV_KEY) => KEYS.collect(),
             (KEYBOARD, EV_LED) => vec![0, 1, 2],
+            // REP_DELAY, REP_PERIOD.
+            (KEYBOARD, EV_REP) => vec![0, 1],
             (POINTER, EV_SYN) => vec![EV_SYN, EV_KEY, EV_REL, EV_ABS],
             (POINTER, EV_KEY) => (BTN_LEFT..=BTN_EXTRA).collect(),
             (POINTER, EV_REL) => vec![REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES],
@@ -244,6 +324,12 @@ impl Evdev {
 
     /// Hand `events` (closed by a `SYN_REPORT`) to device `dev`'s readers.
     fn send(&self, dev: usize, events: &[(u16, u16, i32)]) {
+        self.send_sync(dev, events, 0);
+    }
+
+    /// [`Self::send`], the `SYN_REPORT` carrying `sync` (1 after a repeat,
+    /// as Linux's).
+    fn send_sync(&self, dev: usize, events: &[(u16, u16, i32)], sync: i32) {
         if events.is_empty() {
             return;
         }
@@ -256,7 +342,7 @@ impl Evdev {
             value,
         };
         let mut packet: Vec<Event> = events.iter().map(mk).collect();
-        packet.push(mk(&(EV_SYN, SYN_REPORT, 0)));
+        packet.push(mk(&(EV_SYN, SYN_REPORT, sync)));
         let clients: Vec<Arc<ClientInner>> = {
             let mut st = self.0.st.lock().unwrap();
             let d = &mut st.devs[dev];
@@ -354,6 +440,7 @@ impl Controls for Evdev {
                     && KEYS.contains(&k)
                 {
                     self.send(KEYBOARD, &[(EV_KEY, k, i32::from(pressed))]);
+                    self.autorepeat(pressed.then_some(k));
                 }
             }
             Input::PointerLeave | Input::Resize { .. } => {}
@@ -804,5 +891,58 @@ mod tests {
         });
         assert_eq!(c.st.lock().unwrap().queue.len(), 10);
         assert_eq!(ev.0.st.lock().unwrap().devs[KEYBOARD].keys[3], 1 << 6);
+    }
+
+    /// A key held down repeats (value 2, each `SYN_REPORT` 1) after the
+    /// delay, every period, until released; then nothing more comes.
+    #[test]
+    fn a_held_key_repeats_until_released() {
+        let ev = Evdev::new(Arc::new(Fixed));
+        let c = Arc::new(ClientInner {
+            ev: ev.clone(),
+            dev: KEYBOARD,
+            id: 1,
+            st: Mutex::new(ClientState::default()),
+            nonblock: AtomicBool::new(true),
+        });
+        ev.0.st.lock().unwrap().devs[KEYBOARD]
+            .clients
+            .push(Arc::downgrade(&c));
+        ev.0.st.lock().unwrap().devs[KEYBOARD].rep = [100, 20];
+        let events = || -> Vec<(u16, u16, i32)> {
+            c.st.lock()
+                .unwrap()
+                .queue
+                .iter()
+                .map(|e| (e.ty, e.code, e.value))
+                .collect()
+        };
+        ev.input(Input::Key {
+            code: 30,
+            pressed: true,
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(events(), [(EV_KEY, 30, 1), (EV_SYN, 0, 0)], "the delay");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let got = events();
+        let repeats = got.iter().filter(|e| **e == (EV_KEY, 30, 2)).count();
+        assert!((3..=12).contains(&repeats), "{got:?}");
+        assert_eq!(got[2..4], [(EV_KEY, 30, 2), (EV_SYN, 0, 1)]);
+        ev.input(Input::Key {
+            code: 30,
+            pressed: false,
+        });
+        let n = events().len();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(events().len(), n, "released: no more");
+        assert_eq!(events()[n - 2], (EV_KEY, 30, 0));
+        // Repeat off (a zero period): a held key comes once.
+        ev.0.st.lock().unwrap().devs[KEYBOARD].rep = [100, 0];
+        ev.input(Input::Key {
+            code: 31,
+            pressed: true,
+        });
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(events().len(), n + 2);
     }
 }

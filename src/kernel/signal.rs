@@ -2016,6 +2016,11 @@ fn apply_stop_cont(info: &mut super::ProcInfo, sig: u64) -> Option<i32> {
         }
     } else if is_stop_signal(sig) {
         info.pending &= !CONT_SIG_BIT; // a pending SIGCONT is cancelled by a stop
+    } else if sig == SIGKILL && matches!(info.run, RunState::Stopped(_)) {
+        // `SIGKILL` wakes a stopped task to die (no "continued" event): it
+        // was left stopped, so one stopped inside a call never went.
+        info.run = RunState::Running;
+        info.parked = false;
     }
     None
 }

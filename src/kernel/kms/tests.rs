@@ -579,8 +579,14 @@ fn nodes_and_udev_data_are_where_libudev_looks() {
         g.read_file("/run/udev/data/c226:0")
             .contains("E:ID_SEAT=seat0\n")
     );
-    // The connector follows the frontend's size.
+    // The connector follows the frontend's size: unplugged, then back.
     g.devs.screen.request_size(800, 600);
+    assert_eq!(
+        g.read_file("/sys/class/drm/card0-Virtual-1/status"),
+        "disconnected\n"
+    );
+    assert_eq!(g.read_file("/sys/class/drm/card0-Virtual-1/modes"), "");
+    g.devs.screen.replug_now();
     assert!(
         g.read_file("/sys/class/drm/card0-Virtual-1/modes")
             .starts_with("800x600\n3840x2160\n")
@@ -640,4 +646,165 @@ fn a_new_size_is_a_hotplug_uevent() {
     // One event per change.
     g.k.run_services();
     assert_eq!(recv(&mut g), crate::kernel::testutil::e(Errno::EAGAIN));
+}
+
+impl G {
+    /// The connector's `EDID` property's blob, through the ioctls.
+    fn edid_blob(&mut self, fd: i64) -> (u32, Vec<u8>) {
+        let mut op = vec![0u8; 32];
+        put64(&mut op, 0, ARR);
+        put64(&mut op, 8, ARR + 0x100);
+        put32(&mut op, 16, 32);
+        put32(&mut op, 20, CONNECTOR);
+        put32(&mut op, 24, OBJ_CONNECTOR);
+        let (r, out) = self.ioctl(fd, iowr(nr::OBJ_GETPROPERTIES, 32), &op);
+        assert_eq!(r, 0);
+        let n = le32(&out, 16) as usize;
+        let i = (0..n)
+            .position(|i| self.mem.read_u32(ARR + i as u64 * 4).unwrap() == P_EDID)
+            .expect("an EDID property");
+        let id = self.mem.read_u64(ARR + 0x100 + i as u64 * 8).unwrap() as u32;
+        let mut gb = vec![0u8; 16];
+        put32(&mut gb, 0, id);
+        put32(&mut gb, 4, 256);
+        put64(&mut gb, 8, ARR + 0x400);
+        let (r, out) = self.ioctl(fd, iowr(nr::GETPROPBLOB, 16), &gb);
+        assert_eq!(r, 0);
+        let len = le32(&out, 4) as usize;
+        (id, self.mem.read_vec(ARR + 0x400, len).unwrap())
+    }
+
+    fn read_bytes(&mut self, path: &str) -> Vec<u8> {
+        let fd = self.open(path, 0);
+        assert!(fd >= 0, "{path}: {fd}");
+        let n = self.sys(Sysno::Read, [fd as u64, ARR, 512, 0, 0, 0]);
+        assert!(n >= 0, "{path}: {n}");
+        self.sys(Sysno::Close, [fd as u64, 0, 0, 0, 0, 0]);
+        self.mem.read_vec(ARR, n as usize).unwrap()
+    }
+}
+
+/// Checks an EDID 1.4 base block: header, version, checksum, the monitor
+/// name, the range limits, the standard timings, and the preferred (first
+/// detailed) timing.
+fn check_edid(e: &[u8], w: u32, h: u32) {
+    assert_eq!(e.len(), 128);
+    assert_eq!(e[..8], [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
+    assert_eq!((e[18], e[19]), (1, 4), "EDID 1.4");
+    assert_eq!(e.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0, "checksum");
+    assert_eq!(e[24] & 2, 2, "the first detailed timing is preferred");
+    let d = &e[54..72];
+    let hact = u32::from(d[2]) | u32::from(d[4] >> 4) << 8;
+    let vact = u32::from(d[5]) | u32::from(d[7] >> 4) << 8;
+    assert_eq!((hact, vact), (w, h));
+    let clock = u32::from(le16(d, 0)) * 10;
+    assert_eq!(clock, Mode::new(w, h, true).clock(), "the mode's clock");
+    let descs: Vec<&[u8]> = e[72..126].chunks(18).collect();
+    let name = descs.iter().find(|d| d[3] == 0xfc).expect("a name");
+    assert_eq!(&name[5..11], b"nixvm\n");
+    let range = descs.iter().find(|d| d[3] == 0xfd).expect("range limits");
+    assert!(range[5] <= 60 && range[6] >= 60);
+    for s in e[38..54].chunks(2).filter(|s| s != &[1, 1]) {
+        let sw = (u32::from(s[0]) + 31) * 8;
+        let sh = match s[1] >> 6 {
+            0 => sw * 10 / 16,
+            1 => sw * 3 / 4,
+            2 => sw * 4 / 5,
+            _ => sw * 9 / 16,
+        };
+        assert!(
+            STANDARD_MODES.contains(&(sw, sh)),
+            "standard timing {sw}x{sh}"
+        );
+        assert_eq!(s[1] & 0x3f, 0, "60 Hz");
+    }
+}
+
+/// The connector has an EDID (its property's blob, and sysfs `edid`) whose
+/// preferred timing is the preferred mode, named "nixvm"; a new size makes
+/// a new one.
+#[test]
+fn the_connector_has_an_edid_that_follows_its_size() {
+    let mut g = G::new();
+    let fd = g.open(CARD_NODE, 2);
+    let (id, e) = g.edid_blob(fd);
+    check_edid(&e, 64, 48);
+    assert_eq!(g.read_bytes("/sys/class/drm/card0-Virtual-1/edid"), e);
+    g.devs.screen.request_size(1280, 1024);
+    g.devs.screen.replug_now();
+    let (id2, e2) = g.edid_blob(fd);
+    assert_ne!(id, id2, "a new blob");
+    check_edid(&e2, 1280, 1024);
+    assert_eq!(e2[21], 34, "34 cm wide at 96 dpi");
+    assert_eq!(g.read_bytes("/sys/class/drm/card0-Virtual-1/edid"), e2);
+    // The old blob is gone.
+    let mut gb = vec![0u8; 16];
+    put32(&mut gb, 0, id);
+    assert_eq!(
+        g.ioctl(fd, iowr(nr::GETPROPBLOB, 16), &gb).0,
+        crate::kernel::testutil::e(Errno::ENOENT)
+    );
+    // Bigger than a detailed timing holds: the largest standard mode is.
+    let big = Kms::new(8000, 6000).sysfs_attr("edid");
+    check_edid(&big, 3840, 2160);
+}
+
+/// The keyboard says it repeats (`EVIOCGBIT(EV_REP)`), `EVIOCGREP`/
+/// `EVIOCSREP` read and set the delay and period, and a key held through
+/// the console's controls repeats.
+#[test]
+fn the_keyboard_repeats_as_set() {
+    let mut g = G::new();
+    let kbd = g.open("/dev/input/event0", 0o4000);
+    let ior = |nr: u32, size: u32| (2 << 30) | (size << 16) | (u32::from(b'E') << 8) | nr;
+    let iow = |nr: u32, size: u32| (1 << 30) | (size << 16) | (u32::from(b'E') << 8) | nr;
+    let ioctl =
+        |g: &mut G, req: u32| g.sys(Sysno::Ioctl, [kbd as u64, u64::from(req), ARGS, 0, 0, 0]);
+    assert_eq!(ioctl(&mut g, ior(0x20 + 0x14, 8)), 8);
+    assert_eq!(g.mem.read_u32(ARGS).unwrap(), 3, "REP_DELAY, REP_PERIOD");
+    assert_eq!(ioctl(&mut g, ior(0x03, 8)), 0);
+    assert_eq!(g.mem.read_vec(ARGS, 8).unwrap(), words(&[250, 33]));
+    g.mem.write(ARGS, &words(&[100, 20])).unwrap();
+    assert_eq!(ioctl(&mut g, iow(0x03, 8)), 0);
+    g.mem.write(ARGS, &[0u8; 8]).unwrap();
+    assert_eq!(ioctl(&mut g, ior(0x03, 8)), 0);
+    assert_eq!(g.mem.read_vec(ARGS, 8).unwrap(), words(&[100, 20]));
+    // Held, KEY_A comes again as value 2 once the delay is past.
+    g.devs.input.input(Input::Key {
+        code: 30,
+        pressed: true,
+    });
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    g.devs.input.input(Input::Key {
+        code: 30,
+        pressed: false,
+    });
+    let n = g.sys(Sysno::Read, [kbd as u64, ARR, 24 * 40, 0, 0, 0]);
+    assert!(n > 0, "read: {n}");
+    let ev = g.mem.read_vec(ARR, n as usize).unwrap();
+    let values: Vec<i32> = ev
+        .chunks(24)
+        .filter(|e| le16(e, 16) == 1)
+        .map(|e| le32(e, 20).cast_signed())
+        .collect();
+    assert_eq!(values.first(), Some(&1));
+    assert_eq!(values.last(), Some(&0));
+    assert!(values[1..values.len() - 1].iter().all(|&v| v == 2));
+    assert!(values.len() >= 4, "{values:?}");
+}
+
+/// libdrm's `drmIsMaster`: `AUTH_MAGIC` of 0 is `EINVAL` for the master,
+/// `EACCES` for anyone else (wlroots drops master on an fd it thinks has
+/// it).
+#[test]
+fn auth_magic_tells_the_master() {
+    let mut g = G::new();
+    let master = g.open(CARD_NODE, 2);
+    let other = g.open(CARD_NODE, 2);
+    let auth = (1 << 30) | (4 << 16) | (u32::from(b'd') << 8) | nr::AUTH_MAGIC;
+    assert_eq!(g.ioctl(master, auth, &[0; 4]).0, -i64::from(EINVAL));
+    assert_eq!(g.ioctl(other, auth, &[0; 4]).0, -i64::from(EACCES));
+    let drop_master = u32::from(b'd') << 8 | nr::DROP_MASTER;
+    assert_eq!(g.ioctl(other, drop_master, &[]).0, -i64::from(EINVAL));
+    assert_eq!(g.ioctl(master, drop_master, &[]).0, 0);
 }
