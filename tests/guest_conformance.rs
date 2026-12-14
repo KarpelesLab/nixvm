@@ -97,23 +97,6 @@ const SKIP_ARM: &[(&str, &str)] = &[
     ),
 ];
 
-/// Programs not run on rsemu's x86 core, and the gap in rsemu 0.0.33 that
-/// fails them (see `docs/rsemu-parity.md`).
-const SKIP_RSEMU_X86: &[(&str, &str)] = &[
-    (
-        "ptrace_regs",
-        "debug registers: rsemu's DR0-DR7 store but never fire (no watchpoints)",
-    ),
-    (
-        "ptrace_regs32",
-        "debug registers: rsemu's DR0-DR7 store but never fire (no watchpoints)",
-    ),
-    (
-        "compat32_insn",
-        "DAA/DAS: rsemu applies the 8088's AF-dependent 0x9f threshold on x86-64",
-    ),
-];
-
 /// How to build a program: `cc <pre> -static -O1 -w -pthread -o <out> <src>
 /// -lrt <post>`.
 struct Toolchain {
@@ -480,7 +463,17 @@ fn programs_pass_on_rsemu_x86() {
     let out = text(&run(root, "sigshare", &[], &env, "60"));
     assert!(out.contains("backend rsemu"), "not on rsemu:\n{out}");
     let runner = env!("CARGO_BIN_EXE_run-elf-x86");
-    conformance_except(runner, root, PROGRAMS, SKIP_RSEMU_X86, &env, "600");
+    conformance_except(
+        runner,
+        root,
+        PROGRAMS,
+        &[(
+            "compat32_insn",
+            "rsemu-cpu-x86 0.4.4 drops carry/borrow from AL into AH in AAA/AAS",
+        )],
+        &env,
+        "600",
+    );
 }
 
 /// A thread killed by a sibling's `exit_group` or `execve` while its worker

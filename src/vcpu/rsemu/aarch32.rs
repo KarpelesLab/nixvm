@@ -50,15 +50,15 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use rsemu::core::error::BusError;
-use rsemu::core::exec::{Access, Exit as CoreExit, ExitMask, ExitReason, ExitingCore};
-use rsemu::core::space::{AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, Region};
-use rsemu::cpu::arm::aprofile::cp::{
+use rsemu_core::error::BusError;
+use rsemu_core::exec::{Access, Exit as CoreExit, ExitMask, ExitReason, ExitingCore};
+use rsemu_core::space::{AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, Region};
+use rsemu_cpu_arm::aprofile::cp::{
     AccessKind, Fault, Mmu, Pa, PhysMem as DescriptorMem, Regime, Va,
 };
-use rsemu::cpu::arm::aprofile::monitor::GlobalMonitor;
-use rsemu::cpu::arm::aprofile::vfp::VfpRegs;
-use rsemu::cpu::arm::aprofile::{Arm, Config, fault_detail, psr};
+use rsemu_cpu_arm::aprofile::monitor::GlobalMonitor;
+use rsemu_cpu_arm::aprofile::vfp::VfpRegs;
+use rsemu_cpu_arm::aprofile::{Arm, Config, fault_detail, psr};
 
 use super::exclusive::{Exclusives, Port};
 use crate::vcpu::phys::PhysMem;
@@ -442,7 +442,7 @@ impl A32 {
         // A WFE falls straight through: the event register may be set at
         // any time (DDI 0406C B1.8.13), and nothing here would send one.
         self.cpu.send_event();
-        let run = self.cpu.run_to_exit(rsemu::core::sched::Budget::of(ticks));
+        let run = self.cpu.run_to_exit(rsemu_core::sched::Budget::of(ticks));
         self.port.settle();
         if run.exit.is_none() && self.cpu.is_halted() {
             self.wake();

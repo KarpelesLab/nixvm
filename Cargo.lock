@@ -152,7 +152,9 @@ dependencies = [
  "oscall",
  "pktkit",
  "purecrypto",
- "rsemu",
+ "rsemu-core",
+ "rsemu-cpu-arm",
+ "rsemu-cpu-x86",
  "rsurl",
  "wasm-bindgen",
 ]
@@ -216,10 +218,59 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
-name = "rsemu"
-version = "0.0.33"
+name = "rsemu-core"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f41972ac7f97aa186be4b61b06109bd6873e5a411299fb9d7b62f1fdc30ae37"
+checksum = "cf8ae5a96d28b6c19366049bbdf84090d1feaa8e93cb2af5998bc3d3b2365dd7"
+
+[[package]]
+name = "rsemu-cpu-arm"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b07cf2939225ede0dbb9a778b9e9b169993cfb08bbd45380ce462ea20bd61a8"
+dependencies = [
+ "rsemu-core",
+ "rsemu-float",
+ "rsemu-ir",
+ "rsemu-jit",
+]
+
+[[package]]
+name = "rsemu-cpu-x86"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d62125288d7e3f644efc46d114975e1d9c8eb56a11dc0591a3e0eabdb3f13d1"
+dependencies = [
+ "rsemu-core",
+ "rsemu-float",
+ "rsemu-ir",
+ "rsemu-jit",
+]
+
+[[package]]
+name = "rsemu-float"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ca8ae292bca329184aee624efa407696e97934f4227f77a25f87782533a80d5"
+
+[[package]]
+name = "rsemu-ir"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f836cd684872e853b9dabd73c5ccabdb20819f4d0f06582cd888876d40f42a48"
+dependencies = [
+ "rsemu-core",
+]
+
+[[package]]
+name = "rsemu-jit"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c2c1045edf7d0a98f215fef94d99b8279670673710cb6823955375e267e2f41"
+dependencies = [
+ "rsemu-core",
+ "rsemu-ir",
+]
 
 [[package]]
 name = "rsurl"

@@ -350,15 +350,13 @@ fn restore_and_run_with(snap: &[u8], opts: RestoreOptions) -> (i32, String) {
     (code, out.text())
 }
 
-/// The CPU features a guest on `from` may have seen that `target` (KVM:
-/// the baseline model these tests boot it with) doesn't say it has: the
-/// interpreter's RDRAND/RDTSCP, which rsemu and the baseline lack; rsemu's
-/// XSAVEOPT/XSAVEC/XGETBV1, which the interpreter and the baseline lack
-/// (KVM's CPU runs them all the same). Empty: restores as is.
+/// Features a guest may have seen beyond the target's advertised CPU.
+/// KVM uses the baseline model in these tests.
 fn cpu_gap(from: &str, target: &str) -> &'static [&'static str] {
     match (from, target) {
-        ("interp", "kvm" | "rsemu") => &["rdrand", "rdtscp"],
-        ("rsemu", "kvm" | "interp") => &["xsaveopt", "xsavec", "xgetbv1"],
+        ("interp", "kvm") => &["rdrand", "rdtscp"],
+        ("rsemu", "kvm") => &["xsaveopt", "xsavec", "xgetbv1", "rdrand", "rdtscp"],
+        ("rsemu", "interp") => &["xsaveopt", "xsavec", "xgetbv1"],
         _ => &[],
     }
 }
@@ -1637,8 +1635,7 @@ fn an_armed_single_step_traps_after_a_restore() {
 }
 
 /// A watchpoint a debugger set in the debug registers before the snapshot
-/// traps the tracee's write after it (KVM and the interpreter have them);
-/// a backend without debug registers refuses such a snapshot.
+/// traps the tracee's write after restore, including across CPU backends.
 #[test]
 fn debug_registers_restore() {
     let Some(_) = plain_has(
@@ -1657,19 +1654,8 @@ fn debug_registers_restore() {
     }
     round_trip("snap_hwbp", "kvm", 2, &["kvm", "interp"]);
     if cfg!(feature = "rsemu") {
-        let elf = program("snap_hwbp").unwrap();
-        let (snap, _) = snapshot_at_ready(&elf, backend("interp").unwrap(), 1);
-        let err = Kernel::restore(
-            &snap[..],
-            RestoreOptions::default()
-                .backend(backend("rsemu").unwrap())
-                .force(true),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(&err, SnapshotError::Incompatible(m) if m.contains("debug registers")),
-            "{err}"
-        );
+        round_trip("snap_hwbp", "rsemu", 1, &["kvm", "interp", "rsemu"]);
+        round_trip("snap_hwbp", "interp", 1, &["rsemu"]);
     }
 }
 

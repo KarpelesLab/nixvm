@@ -78,11 +78,11 @@ macro_rules! on_a32 {
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rsemu::core::exec::{Exit as CoreExit, ExitMask, ExitReason, ExitingCore};
-use rsemu::core::sched::Budget;
-use rsemu::cpu::arm::a64::isa::Nzcv;
-use rsemu::cpu::arm::a64::sysreg::{El, SysRegs};
-use rsemu::cpu::arm::a64::{Config, Cpu};
+use rsemu_core::exec::{Exit as CoreExit, ExitMask, ExitReason, ExitingCore};
+use rsemu_core::sched::Budget;
+use rsemu_cpu_arm::a64::isa::Nzcv;
+use rsemu_cpu_arm::a64::sysreg::{El, SysRegs};
+use rsemu_cpu_arm::a64::{Config, Cpu};
 
 use super::{Backend, CpuFeatures, Exit, GuestMemory, Kick, PtFormat, Vcpu, VcpuError};
 use crate::abi::Arch;
@@ -199,19 +199,25 @@ impl Backend for RsemuBackend {
     }
 }
 
-/// The part a vcpu is: Armv8.2's Neoverse N1, for `FEAT_LSE` and `FEAT_CRC32`
-/// (both in nixvm's `AT_HWCAP`), with the counter frequency nixvm reports.
+/// Use all implemented user extensions except pointer authentication.
+/// nixvm does not save per-process PAC keys across forks and snapshots.
 fn part() -> Config {
-    Config::neoverse_n1()
+    let mut cfg = Config::max();
+    cfg.features.pauth = false;
+    cfg
 }
 
-/// The CPU a guest on rsemu is told it runs on: [`part`]'s own ID registers
-/// (FP, Advanced SIMD, CRC32 and LSE — no crypto, half precision, dot
-/// product, …), so its hwcaps, `cpuinfo` and EL0 `MRS` reads offer only
-/// what the core decodes.
+/// Keep the portable model for migration. Otherwise derive both the
+/// hardware capabilities and EL0 ID register replies from the CPU.
 pub(crate) fn features() -> CpuFeatures {
+    if crate::env::var("NIXVM_CPU").as_deref() == Some("baseline") {
+        return CpuFeatures::BASELINE;
+    }
     let cfg = part();
-    CpuFeatures::new(cfg.midr, cfg.id_aa64pfr0(), cfg.id_aa64isar0())
+    CpuFeatures {
+        id_aa64isar1: cfg.id_aa64isar1(),
+        ..CpuFeatures::new(cfg.midr, cfg.id_aa64pfr0(), cfg.id_aa64isar0())
+    }
 }
 
 /// One guest thread on an rsemu AArch64 core.
@@ -992,19 +998,18 @@ mod tests {
     }
 
     #[test]
-    fn id_register_reads_answer_as_the_interpreter_does() {
+    fn id_register_reads_match_the_guest_model() {
         // mrs x3, midr_el1; svc #0
         let (mut mem, mut vcpu) = guest(&[0xD538_0003, SVC]);
         assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
         let key = (0xD538_0003u32 >> 5) & 0xFFFF;
-        assert_eq!(Some(vcpu.reg(3)), crate::vcpu::interp::el0_id_register(key));
+        assert_eq!(Some(vcpu.reg(3)), features().el0_id_register(key));
     }
 
     /// rsemu's part is the baseline aarch64 CPU model (`NIXVM_CPU=baseline`):
     /// a snapshot of a guest told of it restores here.
     #[test]
-    fn the_cores_cpu_is_the_baseline() {
-        assert_eq!(features(), CpuFeatures::BASELINE);
+    fn the_core_supports_the_baseline() {
         assert_eq!(
             crate::vcpu::features::aarch64_missing(&CpuFeatures::BASELINE, &features()),
             Vec::<String>::new()
@@ -1026,26 +1031,22 @@ mod tests {
         assert_eq!(vcpu.tpidr(), Some(0x1234));
     }
 
-    /// The guest is offered only what the core decodes: `ID_AA64ISAR0_EL1`
-    /// reads CRC32 + LSE, and the hwcaps have no crypto or half precision.
     #[test]
     fn the_advertised_cpu_is_the_cores() {
-        // mrs x3, id_aa64isar0_el1; mrs x4, id_aa64pfr0_el1; svc #0
-        let (mut mem, mut vcpu) = guest(&[0xD538_0603, 0xD538_0404, SVC]);
+        // mrs x3, id_aa64isar0_el1; mrs x4, id_aa64pfr0_el1; mrs x5, id_aa64isar1_el1
+        let (mut mem, mut vcpu) = guest(&[0xD538_0603, 0xD538_0404, 0xD538_0625, SVC]);
         assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
-        assert_eq!(vcpu.reg(3), (1 << 16) | (2 << 20), "CRC32=1, Atomic=2");
-        assert_eq!(vcpu.reg(4), 0x11, "EL0/EL1 AArch64, FP/AdvSIMD base");
-        assert_eq!(
-            RsemuBackend::new(Arch::Aarch64).unwrap().cpu_features(),
-            features()
-        );
-        let (hwcap, hwcap2) = features().hwcaps();
-        // FP, ASIMD, CRC32, ATOMICS, CPUID.
-        assert_eq!(hwcap, 0b1001_1000_0011);
-        assert_eq!(hwcap2, 0);
-        for absent in [3, 4, 5, 6, 9, 10, 17, 20, 21] {
-            // AES, PMULL, SHA1, SHA2, FPHP, ASIMDHP, SHA3, ASIMDDP, SHA512.
-            assert_eq!(hwcap >> absent & 1, 0, "hwcap bit {absent}");
+        let model = RsemuBackend::new(Arch::Aarch64).unwrap().cpu_features();
+        assert_eq!(vcpu.reg(3), model.id_aa64isar0);
+        assert_eq!(vcpu.reg(4), model.id_aa64pfr0);
+        assert_eq!(vcpu.reg(5), model.id_aa64isar1);
+        if model != CpuFeatures::BASELINE {
+            assert_eq!(model.id_aa64isar0, part().id_aa64isar0());
+            assert_eq!(model.id_aa64isar1, part().id_aa64isar1());
+            let (hwcap, _) = model.hwcaps();
+            for bit in [3, 4, 5, 6, 9, 10, 17, 20, 21] {
+                assert_ne!(hwcap & (1 << bit), 0, "hwcap bit {bit}");
+            }
         }
     }
 

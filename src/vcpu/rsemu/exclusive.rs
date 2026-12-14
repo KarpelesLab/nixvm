@@ -43,8 +43,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use rsemu::core::space::RequesterId;
-use rsemu::cpu::arm::aprofile::monitor::GlobalMonitor;
+use rsemu_core::space::RequesterId;
+use rsemu_cpu_arm::aprofile::monitor::GlobalMonitor;
 
 use super::aarch32::Tables;
 

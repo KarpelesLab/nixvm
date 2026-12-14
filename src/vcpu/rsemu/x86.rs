@@ -41,13 +41,12 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use rsemu::core::exec::{Access, Exit as CoreExit, ExitMask, ExitReason, ExitingCore};
-use rsemu::core::space::AddressSpace;
-use rsemu::cpu::x86::fpu::{Sse, Tag, X87};
-use rsemu::cpu::x86::isa::seg;
-use rsemu::cpu::x86::prot::{RawDesc, SegReg, Sys, TableReg, cr0, cr4, efer, xcr0};
-use rsemu::cpu::x86::{Config, FaultDetail, Features, Regs, VectorSet, X86, flags};
-use rsemu::float::x87::F80;
+use rsemu_core::exec::{Access, Exit as CoreExit, ExitMask, ExitReason, ExitingCore};
+use rsemu_core::space::AddressSpace;
+use rsemu_cpu_x86::fpu::{Sse, X87};
+use rsemu_cpu_x86::isa::seg;
+use rsemu_cpu_x86::prot::{RawDesc, SegReg, Sys, TableReg, cr0, cr4, efer, xcr0};
+use rsemu_cpu_x86::{Config, FaultDetail, Features, Regs, VectorSet, X86, flags};
 
 use super::{CHUNK, MAX_TICKS, bridge};
 use crate::abi::Arch;
@@ -60,7 +59,13 @@ use crate::vcpu::{CpuFeatures, Exit, GuestMemory, Kick, PtFormat, Vcpu, VcpuErro
 
 /// The part: rsemu's x86-64-v3 (AVX2, FMA, F16C, BMI1/2, `LZCNT`, `MOVBE`,
 /// XSAVE) — everything the core implements.
-pub(crate) const FEATURES: Features = Features::X86_64_V3;
+pub(crate) const FEATURES: Features = {
+    // The kernel tracks FS.base through arch_prctl, including across a
+    // snapshot. Keep direct base writes disabled until it tracks them too.
+    let mut f = Features::X86_64_V3;
+    f.fsgsbase = false;
+    f
+};
 
 /// `__USER_CS`, `__USER_DS`, `__USER32_CS`.
 const USER_CS: u16 = 0x33;
@@ -110,53 +115,28 @@ mod vec {
 /// `DR6.BS`: a single step completed.
 const DR6_BS: u64 = 1 << 14;
 
-/// The CPU a guest on rsemu's x86 core is told it runs on: the `CPUID`
-/// words the core answers for [`FEATURES`] (its `cpuid`, which builds them
-/// bit by bit from the same feature set), with `OSXSAVE` set as [`CR4`]
-/// sets it.
+/// Derive the Linux feature words from the same core and control registers
+/// that the guest queries. Cache this model across guest processes.
 pub(crate) fn features() -> CpuFeatures {
-    let f = FEATURES;
-    let bit = |on: bool, b: u32| u32::from(on) << b;
-    let leaf1_edx = bit(f.fpu, 0)
-        | bit(f.pse, 3)
-        | bit(f.msr, 4) // TSC: the counter exists with the MSRs
-        | bit(f.msr, 5)
-        | bit(f.pae, 6)
-        | bit(f.cx8, 8)
-        | bit(f.mtrr, 12)
-        | bit(f.pge, 13)
-        | bit(f.cmov, 15)
-        | bit(f.mmx, 23)
-        | bit(f.fxsr, 24)
-        | bit(f.sse, 25)
-        | bit(f.sse2, 26);
-    let leaf1_ecx = bit(f.sse3, 0)
-        | bit(f.ssse3, 9)
-        | bit(f.fma, 12)
-        | bit(f.cx16, 13)
-        | bit(f.sse41, 19)
-        | bit(f.sse42, 20)
-        | bit(f.movbe, 22)
-        | bit(f.popcnt, 23)
-        | bit(f.xsave, 26)
-        | bit(f.xsave, 27) // OSXSAVE: CR4.OSXSAVE is set
-        | bit(f.avx, 28)
-        | bit(f.f16c, 29);
-    let leaf7_ebx = bit(f.bmi1, 3) | bit(f.avx2, 5) | bit(f.bmi2, 8);
-    let ext1_ecx = bit(f.lahf_lm, 0) | bit(f.lzcnt, 5);
-    let ext1_edx = bit(f.syscall, 11) | bit(f.nx, 20) | bit(f.long, 29);
-    let mut x86 = X86Cpuid::INTERP;
-    x86.leaf1_ecx = leaf1_ecx;
-    x86.leaf1_edx = leaf1_edx;
-    x86.leaf7_ebx = leaf7_ebx;
-    x86.leaf7_ecx = 0;
-    x86.ext1_ecx = ext1_ecx;
-    x86.ext1_edx = ext1_edx;
-    // `XSAVEOPT`, `XSAVEC` and `XGETBV` 1 come with `XSAVE`; x87, SSE and
-    // (with it) AVX state.
-    x86.leafd1_eax = if f.xsave { 0b111 } else { 0 };
-    x86.xcr0 = if f.avx { 0b111 } else { 0b11 };
-    CpuFeatures::INTERP.with_x86(x86)
+    static MODEL: std::sync::OnceLock<CpuFeatures> = std::sync::OnceLock::new();
+    *MODEL.get_or_init(|| {
+        let cpu = new_core(None);
+        cpu.set_sys(user_sys(cpu.sys()));
+        let [_, _, leaf1_ecx, leaf1_edx] = cpu.cpuid(1, 0);
+        let [_, leaf7_ebx, leaf7_ecx, _] = cpu.cpuid(7, 0);
+        let [_, _, ext1_ecx, ext1_edx] = cpu.cpuid(0x8000_0001, 0);
+        let [lo, _, _, hi] = cpu.cpuid(0xd, 0);
+        CpuFeatures::INTERP.with_x86(X86Cpuid {
+            leaf1_ecx,
+            leaf1_edx,
+            leaf7_ebx,
+            leaf7_ecx,
+            ext1_ecx,
+            ext1_edx,
+            leafd1_eax: cpu.cpuid(0xd, 1)[0],
+            xcr0: u64::from(lo) | u64::from(hi) << 32,
+        })
+    })
 }
 
 /// A core of [`FEATURES`] whose power-on reset is behind it (on a scratch
@@ -171,6 +151,7 @@ fn new_core(space: Option<Arc<AddressSpace>>) -> X86 {
             .with(ExitReason::HALT)
             .with(ExitReason::SHUTDOWN),
     );
+    cpu.set_syscall_exit_writes(true);
     cpu.set_syscall_vectors(VectorSet::NONE.with(0x80).with(3));
     cpu
 }
@@ -226,7 +207,7 @@ fn user_sys(mut sys: Sys) -> Sys {
         base: ctrl::TSS_BASE,
         limit: 0x67,
         // A busy 64-bit TSS.
-        ar: rsemu::cpu::x86::prot::ar::PRESENT | 0xB << 8,
+        ar: rsemu_cpu_x86::prot::ar::PRESENT | 0xB << 8,
     };
     sys.segs[usize::from(seg::CS)] = seg_of(USER_CS, gdt[usize::from(USER_CS >> 3)]);
     sys.segs[usize::from(seg::SS)] = seg_of(USER_DS, gdt[usize::from(USER_DS >> 3)]);
@@ -409,7 +390,7 @@ impl X86Vcpu {
                     selector: 10 << 3,
                     base: ctrl::LDT_VA,
                     limit: (backed * 8 - 1) as u32,
-                    ar: rsemu::cpu::x86::prot::ar::PRESENT | 2 << 8,
+                    ar: rsemu_cpu_x86::prot::ar::PRESENT | 2 << 8,
                 }
             };
             // `set_sys` drops the TLB with the old state.
@@ -629,14 +610,6 @@ impl X86Vcpu {
         match op {
             [0x0F, 0x05] | [0xCD, 0x80] => {
                 // rsemu leaves rip past it; the kernel expects it on it.
-                // `syscall` itself leaves the return address in `rcx` and
-                // the flags in `r11` (rsemu's host exit bypasses that).
-                if op[0] == 0x0F {
-                    self.with_regs(|r| {
-                        r.rcx = e.pc + len;
-                        r.r[3] = u64::from(r.eflags & !flags::RF);
-                    });
-                }
                 self.cpu.set_pc(e.pc);
                 self.sys_len = len;
                 self.syscall32 = op[0] == 0xCD;
@@ -706,10 +679,19 @@ impl X86Vcpu {
                 code: 1, // FPE_INTDIV
                 vector: 0,
             },
-            vec::DB => Exit::DebugTrap {
-                pc: self.cpu.pc(),
-                dr6: DR6_BS,
-            },
+            vec::DB => {
+                // An execute breakpoint faults before the instruction.
+                // RF lets the debugger resume past that breakpoint once.
+                let dr6 = self.cpu.sys().dr[6] & (DR6_BS | 15);
+                self.with_sys(|sys| sys.dr[6] &= !(DR6_BS | 15));
+                if e.access == Access::Execute && dr6 & 15 != 0 {
+                    self.with_regs(|r| r.eflags |= flags::RF);
+                }
+                Exit::DebugTrap {
+                    pc: self.cpu.pc(),
+                    dr6,
+                }
+            }
             vec::BP => Exit::Breakpoint {
                 pc: self.cpu.pc(),
                 code: 3,
@@ -759,108 +741,6 @@ impl X86Vcpu {
             pc: self.cpu.pc(),
             dr6: DR6_BS,
         }
-    }
-
-    /// The standard-format `XSAVE` area of the x87, SSE and AVX state (see
-    /// [`Vcpu::simd_state`]).
-    fn xsave_image(&self) -> Vec<u8> {
-        let (x, s) = (self.cpu.x87(), self.cpu.sse());
-        let mut out = vec![0u8; crate::vcpu::X86_XSAVE_SIZE];
-        out[0..2].copy_from_slice(&x.control.to_le_bytes());
-        out[2..4].copy_from_slice(&x.status.to_le_bytes());
-        // The abridged tag: a bit per physical register, set unless empty.
-        out[4] = (0..8u8).fold(0, |t, p| {
-            t | (u8::from(!matches!(x.tag_at(p), Tag::Empty)) << p)
-        });
-        out[6..8].copy_from_slice(&(x.last_op & 0x7ff).to_le_bytes());
-        out[8..16].copy_from_slice(&x.last_ip.to_le_bytes());
-        out[16..24].copy_from_slice(&x.last_dp.to_le_bytes());
-        out[24..28].copy_from_slice(&s.mxcsr.to_le_bytes());
-        out[28..32].copy_from_slice(&rsemu::cpu::x86::fpu::mxcsr::SUPPORTED.to_le_bytes());
-        for i in 0..8u8 {
-            let r = x.raw(i);
-            let o = 32 + 16 * usize::from(i);
-            out[o..o + 8].copy_from_slice(&r.sig.to_le_bytes());
-            out[o + 8..o + 10].copy_from_slice(&r.sign_exp.to_le_bytes());
-        }
-        for (i, v) in s.xmm.iter().enumerate() {
-            out[160 + 16 * i..168 + 16 * i].copy_from_slice(&v[0].to_le_bytes());
-            out[168 + 16 * i..176 + 16 * i].copy_from_slice(&v[1].to_le_bytes());
-        }
-        out[512..520].copy_from_slice(&XCR0.to_le_bytes());
-        for (i, v) in s.ymm_hi.iter().enumerate() {
-            out[576 + 16 * i..584 + 16 * i].copy_from_slice(&v[0].to_le_bytes());
-            out[584 + 16 * i..592 + 16 * i].copy_from_slice(&v[1].to_le_bytes());
-        }
-        out
-    }
-
-    /// Load an `XSAVE` area or a bare `FXSAVE` image (see
-    /// [`Vcpu::set_simd_state`]); a component whose `XSTATE_BV` bit is clear
-    /// returns to its initial state, and an `MXCSR` with reserved bits set
-    /// leaves everything as it was.
-    fn xrstor_image(&self, bytes: &[u8]) {
-        if bytes.len() < 512 {
-            return;
-        }
-        let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
-        let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
-        let u64_at = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
-        let bv = if bytes.len() >= crate::vcpu::X86_XSAVE_SIZE {
-            u64_at(512) & XCR0
-        } else {
-            xcr0::X87 | xcr0::SSE
-        };
-        let mxcsr = u32_at(24);
-        if bv & xcr0::SSE != 0 && mxcsr & !rsemu::cpu::x86::fpu::mxcsr::SUPPORTED != 0 {
-            return;
-        }
-        let mut x = X87::new();
-        if bv & xcr0::X87 != 0 {
-            x.control = u16_at(0);
-            x.status = u16_at(2);
-            x.last_op = u16_at(6) & 0x7ff;
-            x.last_ip = u64_at(8);
-            x.last_dp = u64_at(16);
-            let top = x.top();
-            for i in 0..8u8 {
-                let o = 32 + 16 * usize::from(i);
-                let p = (top + i) & 7;
-                let r = F80 {
-                    sig: u64_at(o),
-                    sign_exp: u16_at(o + 8),
-                };
-                x.regs[usize::from(p)] = r;
-            }
-            let abridged = bytes[4];
-            for p in 0..8u8 {
-                let tag = if abridged >> p & 1 == 0 {
-                    Tag::Empty
-                } else {
-                    Tag::of(x.regs[usize::from(p)])
-                };
-                x.set_tag_at(p, tag);
-            }
-        }
-        let mut s = Sse::new();
-        if bv & xcr0::SSE != 0 {
-            s.mxcsr = mxcsr;
-            for (i, v) in s.xmm.iter_mut().enumerate() {
-                *v = [u64_at(160 + 16 * i), u64_at(168 + 16 * i)];
-            }
-        } else {
-            // `XRSTOR` leaves `MXCSR` alone when only the registers are
-            // initialised (its own `XSTATE_BV` bit is SSE's, though, and
-            // Linux's frames always have it).
-            s.mxcsr = self.cpu.sse().mxcsr;
-        }
-        if bv & xcr0::AVX != 0 {
-            for (i, v) in s.ymm_hi.iter_mut().enumerate() {
-                *v = [u64_at(576 + 16 * i), u64_at(584 + 16 * i)];
-            }
-        }
-        self.cpu.set_x87(x);
-        self.cpu.set_sse(s);
     }
 }
 
@@ -981,11 +861,25 @@ impl Vcpu for X86Vcpu {
     }
 
     fn simd_state(&self) -> Vec<u8> {
-        self.xsave_image()
+        // All three components are serialized, including those still in
+        // their initial state. Signal handlers and ptrace can edit any of
+        // them before restoring this image.
+        let mut area = self.cpu.xsave_area(XCR0);
+        area[512..520].copy_from_slice(&XCR0.to_le_bytes());
+        area
     }
 
     fn set_simd_state(&mut self, bytes: &[u8]) {
-        self.xrstor_image(bytes);
+        // Legacy signal frames contain only the FXSAVE region. Supply
+        // a standard header and let XRSTOR initialize the missing AVX state.
+        if bytes.len() >= crate::vcpu::X86_XSAVE_SIZE {
+            let _ = self.cpu.xrstor_area(bytes, XCR0);
+        } else if let Some(fx) = bytes.get(..512) {
+            let mut area = [0; crate::vcpu::X86_XSAVE_SIZE];
+            area[..512].copy_from_slice(fx);
+            area[512] = (xcr0::X87 | xcr0::SSE) as u8;
+            let _ = self.cpu.xrstor_area(&area, XCR0);
+        }
     }
 
     fn set_tls(&mut self, value: u64) {
@@ -1078,6 +972,15 @@ impl Vcpu for X86Vcpu {
         true
     }
 
+    fn set_debug_regs(&mut self, dr: &[u64; 8]) -> bool {
+        self.with_sys(|sys| {
+            sys.dr[..4].copy_from_slice(&dr[..4]);
+            sys.dr[6] = 0xffff_0ff0;
+            sys.dr[7] = (dr[7] & 0xffff_00ff) | 0x400;
+        });
+        true
+    }
+
     fn set_single_step(&mut self, on: bool) {
         self.single_step = on;
     }
@@ -1085,7 +988,9 @@ impl Vcpu for X86Vcpu {
     fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
         let cpu = new_core(self.pool.as_ref().map(bridge::Pool::space));
         cpu.set_regs(self.cpu.regs());
-        cpu.set_sys(self.cpu.sys());
+        let mut sys = self.cpu.sys();
+        sys.dr = cpu.sys().dr;
+        cpu.set_sys(sys);
         cpu.set_x87(self.cpu.x87());
         cpu.set_sse(self.cpu.sse());
         cpu.set_cycles(self.cpu.tsc());

@@ -113,7 +113,7 @@ apkg = ["dep:apkg", "fetch"]
 # have it. Its x86 core runs x86-64 guests (and their i386 programs) with
 # `NIXVM_INTERP=rsemu`. Pure Rust, no dependencies of its own; builds for
 # wasm32 and the fullrust target.
-rsemu = ["dep:rsemu"]
+rsemu = ["dep:rsemu-core", "dep:rsemu-cpu-arm", "dep:rsemu-cpu-x86"]
 # Darwin (XNU) guests (src/darwin, src/kernel/darwin; docs/darwin.md): run
 # Mach-O programs — a macOS userland — as a second guest personality beside
 # Linux, on the same kernel objects (files, fds, processes). Early: arm64
@@ -167,16 +167,10 @@ compcol = { version = "0.7.9", default-features = false, features = [
 # dependencies of its own, builds for wasm32. Records are maps with integer
 # keys that a reader skips when it doesn't know them (`Decoder::skip`).
 minicbor = { version = "2", default-features = false, features = ["alloc"] }
-# rsemu (the pure-Rust emulator) as a CPU, gated behind `rsemu`: only its
-# AArch64 core, its A-profile (32-bit ARM) core with VFP and its x86 core,
-# driven through their level-3 `ExitingCore` seam (0.0.33 gave the A-profile
-# core one), each walking nixvm's page tables (src/vcpu/rsemu).
-rsemu = { version = "0.0.33", optional = true, default-features = false, features = [
-    "std",
-    "cpu-arm-a64",
-    "cpu-arm-aprofile-vfp",
-    "cpu-x86",
-] }
+# Only the CPU cores and their execution and floating-point support.
+rsemu-core = { version = "0.2.6", optional = true, features = ["ram-host"] }
+rsemu-cpu-arm = { version = "0.4.4", optional = true, features = ["cpu-arm-a64", "cpu-arm-aprofile-vfp"] }
+rsemu-cpu-x86 = { version = "0.4.4", optional = true, features = ["cpu-x86"] }
 
 # Userspace TCP/IP (virtual TCP engine + client), gated behind `tunnel`. On
 # wasm32 its clock comes from `pktkit.now_ms`/`pktkit.unix_ms` host imports,
@@ -245,9 +239,15 @@ codegen-units = 1
 panic = "abort"
 
 
-# rsemu's cores are the CPU of a guest on the `rsemu` backend: unoptimized,
-# a debug build's guest runs some hundred times slower than the interpreter's
-# and the conformance programs run out of time. Built once, so the cost is
-# small.
-[profile.dev.package.rsemu]
+# Keep software CPUs fast enough to run guest workloads in debug builds.
+[profile.dev.package.rsemu-core]
+opt-level = 3
+
+[profile.dev.package.rsemu-cpu-arm]
+opt-level = 3
+
+[profile.dev.package.rsemu-cpu-x86]
+opt-level = 3
+
+[profile.dev.package.rsemu-float]
 opt-level = 3

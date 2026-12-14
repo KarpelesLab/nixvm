@@ -659,8 +659,8 @@ fn kuser_cmpxchg_is_atomic_across_host_threads() {
 /// it and fails.
 #[test]
 fn concurrent_store_exclusives_cannot_both_pass() {
-    use rsemu::core::space::RequesterId;
-    use rsemu::cpu::arm::aprofile::monitor::GlobalMonitor;
+    use rsemu_core::space::RequesterId;
+    use rsemu_cpu_arm::aprofile::monitor::GlobalMonitor;
     let ex = Exclusives::new();
     let mem = {
         let mut mem = GuestMemory::new(0, 0x40_0000);

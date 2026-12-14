@@ -14,18 +14,12 @@
 //! nixvm makes in the pool, which the core sees on its next walk (after a TLB
 //! flush when the edit can leave a stale entry, see the vcpu's `sync`).
 //!
-//! The pool is an rsemu I/O region ([`MemOps`]) rather than RAM, because
-//! rsemu 0.0.32 has no way to place memory it did not allocate into a space:
-//! [`rsemu::core::space::RamStore`] owns its bytes. The cost is a virtual call
-//! and a bounds-checked copy per access instead of the core's direct-store
-//! fast path (`AccessCache`), which is the speed gap the request to rsemu
-//! (an externally backed RAM store) would close without changing anything
-//! else here.
+//! A host-backed RAM store lets the CPU use its direct RAM access cache.
+//! nixvm retains ownership of the pool and all snapshot and handoff state.
 
 use std::sync::Arc;
 
-use rsemu::core::error::BusError;
-use rsemu::core::space::{AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, Region};
+use rsemu_core::space::{AddressSpace, RamStore, Region};
 
 use crate::vcpu::VcpuError;
 use crate::vcpu::phys::PhysMem;
@@ -42,8 +36,9 @@ const PA_BITS: u32 = 48;
 /// the page tables).
 #[derive(Clone, Debug)]
 pub(super) struct Pool {
-    phys: Arc<PhysMem>,
+    // Drop the mapping before its backing allocation.
     space: Arc<AddressSpace>,
+    phys: Arc<PhysMem>,
 }
 
 impl Pool {
@@ -52,13 +47,13 @@ impl Pool {
         let space = AddressSpace::new("nixvm-pool", PA_BITS);
         let len = phys.len() as u64;
         let base = phys.base();
-        let region = Region::io(
-            "nixvm-pool",
-            len,
-            Arc::new(PoolOps {
-                phys: Arc::clone(&phys),
-            }),
-        );
+        // SAFETY: PhysMem owns a fixed, page-aligned raw allocation of
+        // this length. Region accesses it through raw pointers and atomics,
+        // never slices. Each CPU is dropped or detached before its Pool,
+        // including on fork and address-space changes. No CPU runs before
+        // publication of a staged handoff. See space() for the lifetime.
+        let store = unsafe { RamStore::from_host(phys.as_ptr(), len) };
+        let region = Region::ram("nixvm-pool", Arc::new(store));
         space
             .topology()
             .map(region, base)
@@ -74,60 +69,10 @@ impl Pool {
         Arc::ptr_eq(&self.phys, phys)
     }
 
-    /// The address space a core attaches to.
+    /// Only attach to a core that retains this Pool. Both vCPU structs
+    /// declare their core first, and replace its space (which flushes
+    /// cached RAM pointers) before releasing the old Pool.
     pub(super) fn space(&self) -> Arc<AddressSpace> {
         Arc::clone(&self.space)
-    }
-}
-
-/// Reads and writes of the pool at a pool-relative offset (= the physical
-/// address the page tables hold, less [`PhysMem::base`]).
-///
-/// The region's length is the pool's, so the space refuses an access past its
-/// end before it reaches here; [`PhysMem`]'s own bounds assertion is the
-/// backstop.
-#[derive(Debug)]
-struct PoolOps {
-    phys: Arc<PhysMem>,
-}
-
-impl PoolOps {
-    fn in_bounds(&self, offset: u64, len: usize) -> bool {
-        offset
-            .checked_add(len as u64)
-            .is_some_and(|end| end <= self.phys.len() as u64)
-    }
-}
-
-impl MemOps for PoolOps {
-    fn read(&self, offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
-        if !self.in_bounds(offset, dst.len()) {
-            return Err(BusError::Unassigned);
-        }
-        self.phys.read(offset, dst);
-        Ok(())
-    }
-
-    fn write(&self, offset: u64, src: &[u8], _attrs: MemAttrs) -> MemResult {
-        if !self.in_bounds(offset, src.len()) {
-            return Err(BusError::Unassigned);
-        }
-        self.phys.write(offset, src);
-        Ok(())
-    }
-
-    /// Plain memory: any width, any alignment, bursts allowed.
-    fn constraints(&self) -> AccessConstraints {
-        AccessConstraints::ANY
-    }
-
-    /// A read has no side effect; its value changes only by a write.
-    fn steady_read(&self, _offset: u64, _len: u64) -> bool {
-        true
-    }
-
-    /// A write only stores.
-    fn plain_write(&self, _offset: u64, _len: u64) -> bool {
-        true
     }
 }

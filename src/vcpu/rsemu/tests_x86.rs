@@ -204,13 +204,14 @@ fn the_advertised_cpu_is_the_cores() {
     let (eax, _, _, edx) = cpuid_on(&backend, 0xD, 0);
     assert_eq!(u64::from(edx) << 32 | u64::from(eax), c.xcr0);
     assert_eq!(cpuid_on(&backend, 0xD, 1).0, c.leafd1_eax);
-    // x86-64-v3, OSXSAVE included; no AES-NI, PCLMULQDQ, RDRAND or RDTSCP.
+    // x86-64-v3, OSXSAVE included; RDRAND and RDTSCP, no AES-NI or PCLMULQDQ.
     assert_eq!(c.leaf1_ecx >> 27 & 1, 1, "OSXSAVE");
     assert_eq!(c.leaf7_ebx >> 5 & 1, 1, "AVX2");
-    for (bit, name) in [(1, "pclmulqdq"), (25, "aes"), (30, "rdrand")] {
+    for (bit, name) in [(1, "pclmulqdq"), (25, "aes")] {
         assert_eq!(c.leaf1_ecx >> bit & 1, 0, "{name}");
     }
-    assert_eq!(c.ext1_edx >> 27 & 1, 0, "rdtscp");
+    assert_eq!(c.leaf1_ecx >> 30 & 1, 1, "rdrand");
+    assert_eq!(c.ext1_edx >> 27 & 1, 1, "rdtscp");
     let (hwcap, _) = backend.cpu_features().x86_hwcaps();
     assert_eq!(hwcap, u64::from(c.leaf1_edx));
 }
@@ -357,5 +358,31 @@ fn the_trap_flag_steps() {
         }
     );
     vcpu.set_rflags(vcpu.rflags() & !0x100);
+    assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+}
+
+#[test]
+fn an_initial_signal_frame_accepts_edits_to_xmm_and_ymm() {
+    let (_, mut vcpu) = guest(&SYSCALL);
+    let mut image = vcpu.simd_state();
+    image[160] = 42;
+    image[576] = 66;
+    vcpu.set_simd_state(&image);
+    assert_eq!(vcpu.simd_state(), image);
+}
+
+#[test]
+fn an_execute_breakpoint_resumes_once_and_does_not_follow_fork() {
+    let (mut mem, mut vcpu) = guest(&[0x90, 0x0f, 0x05]); // nop; syscall
+    let mut dr = [0; 8];
+    dr[0] = CODE;
+    dr[7] = 1;
+    assert!(vcpu.set_debug_regs(&dr));
+    let mut child = vcpu.fork().unwrap();
+    assert_eq!(run(&mut *child, &mut mem), Exit::Syscall);
+    assert_eq!(
+        run(&mut *vcpu, &mut mem),
+        Exit::DebugTrap { pc: CODE, dr6: 1 }
+    );
     assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
 }
