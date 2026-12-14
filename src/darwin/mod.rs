@@ -36,24 +36,8 @@ pub fn trace_enabled() -> bool {
 /// # Errors
 /// What can't run it here, for the user.
 pub fn backend(arch: crate::abi::Arch) -> Result<Box<dyn crate::vcpu::Backend>, String> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if arch == crate::abi::Arch::Aarch64
-        && !crate::vcpu::interp_forced()
-        && let Ok(b) = crate::vcpu::hvf::HvfBackend::new()
-    {
-        return Ok(Box::new(b));
-    }
     match arch {
-        #[cfg(feature = "rsemu")]
-        crate::abi::Arch::Aarch64 => crate::vcpu::rsemu::RsemuBackend::new(arch)
-            .map(|b| Box::new(b) as Box<dyn crate::vcpu::Backend>)
-            .map_err(|e| e.to_string()),
-        #[cfg(not(feature = "rsemu"))]
-        crate::abi::Arch::Aarch64 => Err(
-            "arm64 Darwin programs run on rsemu's CPU core (or HVF on a Mac): this nixvm was \
-             built without the `rsemu` feature"
-                .into(),
-        ),
+        crate::abi::Arch::Aarch64 => crate::vcpu::select(arch).map_err(|e| e.to_string()),
         crate::abi::Arch::X86_64 => {
             Err("x86-64 Darwin programs aren't supported yet (docs/darwin.md)".into())
         }

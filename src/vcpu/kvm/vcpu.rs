@@ -754,7 +754,7 @@ impl KvmVcpu {
                 };
                 Exit::ArithmeticFault {
                     pc: rip,
-                    code: crate::vcpu::interp_x86::fpe_code(err),
+                    code: crate::vcpu::fpe_code(err),
                     vector,
                 }
             }

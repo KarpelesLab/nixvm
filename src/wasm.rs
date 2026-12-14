@@ -2,9 +2,7 @@
 //!
 //! [`run_elf`] loads a statically-linked ELF64 image (aarch64 or x86-64,
 //! auto-detected from the ELF header's `e_machine` field), runs it to
-//! completion on the matching software interpreter
-//! ([`crate::vcpu::interp`] for aarch64, [`crate::vcpu::interp_x86`] for
-//! x86-64), and returns a JSON string with the guest's captured
+//! completion on rsemu and returns a JSON string with the guest's captured
 //! stdout/stderr, exit code, and unsupported-syscall ledger, for
 //! `web/index.html` to render. [`run_elf_with_argv`] is the same but lets the
 //! caller supply `argv`.
@@ -991,21 +989,8 @@ mod browser {
         }
     }
 
-    /// Pick the software interpreter backend for `arch`. On wasm32 there is
-    /// no hardware-virtualization backend to prefer (`hvf`/`kvm` are host-OS
-    /// gated and don't build here), so this always lands on the portable
-    /// interpreters — aarch64 via [`crate::vcpu::interp`], x86-64 via
-    /// [`crate::vcpu::interp_x86`] — the same split [`crate::vcpu::select`]
-    /// falls back to off-macOS.
     fn select_backend(arch: Arch) -> Result<Box<dyn Backend>, String> {
-        match arch {
-            Arch::Aarch64 => crate::vcpu::interp::InterpBackend::new(arch)
-                .map(|b| Box::new(b) as Box<dyn Backend>)
-                .map_err(|e| e.to_string()),
-            Arch::X86_64 => crate::vcpu::interp_x86::X86Backend::new(arch)
-                .map(|b| Box::new(b) as Box<dyn Backend>)
-                .map_err(|e| e.to_string()),
-        }
+        crate::vcpu::interpreter(arch).map_err(|e| e.to_string())
     }
 
     fn run(elf: &[u8], argv: Vec<String>) -> RunOutcome {

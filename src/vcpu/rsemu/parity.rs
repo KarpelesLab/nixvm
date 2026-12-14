@@ -1,16 +1,5 @@
-//! Parity probes between nixvm's own interpreters and rsemu's cores — the
-//! evidence behind `docs/rsemu-parity.md`. Ignored by default (they report
-//! rather than assert, and the timings want a release build):
-//!
-//! ```text
-//! cargo test --release --lib --features rsemu rsemu::parity -- --ignored --nocapture
-//! ```
-//!
-//! * `instructions_*`: one representative instruction of each extension,
-//!   run on both CPUs of an architecture; what each makes of it.
-//! * `speed_*`: a compute loop (registers only, and one through memory) and
-//!   a syscall loop (each `syscall`/`svc` an exit the host answers), the
-//!   median of seven runs on each CPU.
+//! Software CPU extension smoke tests and optional throughput benchmarks.
+//! Run the benchmarks with `cargo test --release --lib rsemu::parity -- --ignored --nocapture`.
 
 use std::time::{Duration, Instant};
 
@@ -21,18 +10,6 @@ use crate::vcpu::{Backend, Exit, GuestMemory, Vcpu};
 const CODE: u64 = 0x1_0000;
 const DATA: u64 = 0x2_0000;
 const STACK: u64 = 0x3_0000;
-
-/// The two CPUs of `arch`: nixvm's interpreter, rsemu's core.
-fn backends(arch: Arch) -> [(&'static str, Box<dyn Backend>); 2] {
-    let nixvm: Box<dyn Backend> = match arch {
-        Arch::X86_64 => Box::new(crate::vcpu::interp_x86::X86Backend::new(arch).unwrap()),
-        Arch::Aarch64 => Box::new(crate::vcpu::interp::InterpBackend::new(arch).unwrap()),
-    };
-    [
-        ("nixvm", nixvm),
-        ("rsemu", Box::new(super::RsemuBackend::new(arch).unwrap())),
-    ]
-}
 
 /// A space with `code` at [`CODE`], a data page and a stack, and a vcpu.
 fn guest(backend: &dyn Backend, code: &[u8]) -> (GuestMemory, Box<dyn Vcpu>) {
@@ -87,68 +64,15 @@ fn seed(vcpu: &mut dyn Vcpu, arch: Arch) {
     vcpu.set_simd_state(&simd);
 }
 
-/// The state an instruction left, to compare across CPUs: the general
-/// registers, the condition flags and the vector/FP state.
-fn state(vcpu: &dyn Vcpu, arch: Arch) -> (Vec<u64>, u64, Vec<u8>) {
-    let gprs = if arch == Arch::X86_64 { 16 } else { 31 };
-    // x86's arithmetic flags; arm64's NZCV.
-    let flags = vcpu.rflags()
-        & if arch == Arch::X86_64 {
-            0x8d5
-        } else {
-            0xf000_0000
-        };
-    (
-        (0..gprs).map(|i| vcpu.reg(i)).collect(),
-        flags,
-        vcpu.simd_state(),
-    )
-}
-
-/// What `body`, followed by the syscall instruction `end`, does on each
-/// backend of `arch`: "ok", "#UD", or the exit — and whether, where both
-/// ran it, they left the same registers.
+/// A representative instruction from each supported extension, followed
+/// by a system call. No CPU exception should intervene.
 fn probe(arch: Arch, prologue: &[u8], cases: &[(&str, Vec<u8>)], end: &[u8]) {
-    let backends = backends(arch);
-    println!(
-        "{:<26} {:>8} {:>8}  results",
-        arch.as_str(),
-        backends[0].0,
-        backends[1].0
-    );
+    let backend = crate::vcpu::interpreter(arch).unwrap();
     for (name, body) in cases {
         let code = [prologue, body, end].concat();
-        let runs: Vec<(String, _)> = backends
-            .iter()
-            .map(|(_, b)| {
-                let (mut mem, mut vcpu) = guest(&**b, &code);
-                seed(&mut *vcpu, arch);
-                let verdict = match run(&mut *vcpu, &mut mem) {
-                    Exit::Syscall => "ok".into(),
-                    Exit::IllegalInstruction { .. } => "#UD".into(),
-                    Exit::ProtectionFault { .. } => "#GP".into(),
-                    e => format!("{e:?}"),
-                };
-                (verdict, state(&*vcpu, arch))
-            })
-            .collect();
-        let results = if runs[0].0 != "ok" || runs[1].0 != "ok" {
-            ""
-        } else if runs[0].1 == runs[1].1 {
-            "same"
-        } else {
-            let (a, b) = (&runs[0].1, &runs[1].1);
-            let regs: Vec<usize> = (0..a.0.len()).filter(|&i| a.0[i] != b.0[i]).collect();
-            println!("    gprs {regs:?} flags {:#x}/{:#x}", a.1, b.1);
-            if a.2 != b.2 {
-                let at: Vec<usize> = (0..a.2.len().min(b.2.len()))
-                    .filter(|&i| a.2[i] != b.2[i])
-                    .collect();
-                println!("    simd bytes differ at {:?}", &at[..at.len().min(16)]);
-            }
-            "DIFFER"
-        };
-        println!("{name:<26} {:>8} {:>8}  {results}", runs[0].0, runs[1].0);
+        let (mut mem, mut vcpu) = guest(&*backend, &code);
+        seed(&mut *vcpu, arch);
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall, "{name}");
     }
 }
 
@@ -159,7 +83,6 @@ fn hex(s: &str) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "a report: run with --ignored --nocapture"]
 fn instructions_x86() {
     let cases: Vec<(&str, Vec<u8>)> = [
         ("SSE3 haddps", "F2 0F 7C C1"),
@@ -184,20 +107,7 @@ fn instructions_x86() {
         ("RDTSC", "0F 31"),
         ("RDTSCP", "0F 01 F9"),
         ("RDRAND", "0F C7 F0"),
-        ("RDSEED", "0F C7 F8"),
-        ("RDPID", "F3 0F C7 F8"),
-        ("AES-NI aesenc", "66 0F 38 DC C1"),
-        ("PCLMULQDQ", "66 0F 3A 44 C1 00"),
-        ("SHA sha1rnds4", "0F 3A CC C1 00"),
-        ("ADX adcx", "66 0F 38 F6 C1"),
-        ("GFNI gf2p8mulb", "66 0F 38 CF C1"),
-        ("VAES vaesenc ymm", "C4 E2 75 DC C2"),
-        ("VPCLMULQDQ ymm", "C4 E3 75 44 C2 00"),
-        ("AVX-512F vpaddd zmm", "62 F1 75 48 FE C2"),
-        ("FSGSBASE rdfsbase", "F3 48 0F AE C0"),
         ("CLFLUSH", "0F AE 3C 24"),
-        ("CLFLUSHOPT", "66 0F AE 3C 24"),
-        ("CLWB", "66 0F AE 34 24"),
         ("PREFETCHW", "0F 0D 0C 24"),
         ("ENDBR64 (CET hint nop)", "F3 0F 1E FA"),
         ("PAUSE", "F3 90"),
@@ -217,7 +127,6 @@ fn instructions_x86() {
 }
 
 #[test]
-#[ignore = "a report: run with --ignored --nocapture"]
 fn instructions_aarch64() {
     let cases: Vec<(&str, Vec<u8>)> = [
         ("CRC32 crc32b", 0x1AC2_4020u32),
@@ -258,7 +167,6 @@ fn instructions_aarch64() {
         ("DPB dc cvap", 0xD50B_7C21),
         ("BF16 bfdot", 0x6E42_FC20),
         ("I8MM smmla", 0x4E82_A420),
-        ("RNG mrs rndr", 0xD53B_2400),
     ]
     .iter()
     .map(|&(n, w)| (n, w.to_le_bytes().to_vec()))
@@ -282,40 +190,40 @@ fn median(mut f: impl FnMut() -> Duration) -> Duration {
 /// Time `code` to its first syscall on each backend, `iters` loop trips,
 /// and a loop of `syscalls` round trips through the host.
 fn speed(arch: Arch, loops: &[(&str, Vec<u8>)], iters: u64, counter: usize, sys: &[u8]) {
-    for (name, b) in backends(arch) {
-        for (what, code) in loops {
-            let t = median(|| {
-                let (mut mem, mut vcpu) = guest(&*b, code);
-                vcpu.set_reg(counter, iters);
-                let start = Instant::now();
-                assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
-                start.elapsed()
-            });
-            #[allow(clippy::cast_precision_loss)] // a report
-            let per = t.as_secs_f64() * 1e9 / iters as f64;
-            println!(
-                "{} {name}: {what}: {:.1} ms for {iters} trips ({per:.1} ns/trip)",
-                arch.as_str(),
-                t.as_secs_f64() * 1e3
-            );
-        }
-        let n = 200_000u32;
+    let b = crate::vcpu::interpreter(arch).unwrap();
+    let name = b.name();
+    for (what, code) in loops {
         let t = median(|| {
-            let (mut mem, mut vcpu) = guest(&*b, sys);
+            let (mut mem, mut vcpu) = guest(&*b, code);
+            vcpu.set_reg(counter, iters);
             let start = Instant::now();
-            for _ in 0..n {
-                assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
-                vcpu.set_syscall_ret(0);
-            }
+            assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
             start.elapsed()
         });
+        #[allow(clippy::cast_precision_loss)] // a report
+        let per = t.as_secs_f64() * 1e9 / iters as f64;
         println!(
-            "{} {name}: syscall loop: {:.1} ms for {n} ({:.0} ns/syscall)",
+            "{} {name}: {what}: {:.1} ms for {iters} trips ({per:.1} ns/trip)",
             arch.as_str(),
-            t.as_secs_f64() * 1e3,
-            t.as_secs_f64() * 1e9 / f64::from(n)
+            t.as_secs_f64() * 1e3
         );
     }
+    let n = 200_000u32;
+    let t = median(|| {
+        let (mut mem, mut vcpu) = guest(&*b, sys);
+        let start = Instant::now();
+        for _ in 0..n {
+            assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+            vcpu.set_syscall_ret(0);
+        }
+        start.elapsed()
+    });
+    println!(
+        "{} {name}: syscall loop: {:.1} ms for {n} ({:.0} ns/syscall)",
+        arch.as_str(),
+        t.as_secs_f64() * 1e3,
+        t.as_secs_f64() * 1e9 / f64::from(n)
+    );
 }
 
 #[test]

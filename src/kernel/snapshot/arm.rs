@@ -1,7 +1,7 @@
 //! aarch64 machines in snapshots (docs/snapshot.md, area **arm**): the
 //! registers of an aarch64 task and of a 32-bit ARM (AArch32) one, read and
 //! written through the [`Vcpu`] accessors only, so a snapshot taken on one
-//! backend (nixvm's interpreter, rsemu, HVF) restores on another.
+//! backend (rsemu or HVF) restores on another.
 //!
 //! An aarch64 task's image is `X0`–`X30`, `SP_EL0`, the `PC`, `PSTATE`'s
 //! user bits (`NZCV`, `DIT`), the `fpsimd_context` payload (`FPSR`, `FPCR`,

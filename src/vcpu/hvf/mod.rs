@@ -337,7 +337,7 @@ mod tests {
         assert_eq!(v.run(&mut mem).unwrap(), Exit::Syscall);
         assert_eq!(
             Some(v.reg(0)),
-            crate::vcpu::interp::el0_id_register(0xC000),
+            crate::vcpu::CpuFeatures::model().el0_id_register(0xC000),
             "MIDR_EL1"
         );
     }

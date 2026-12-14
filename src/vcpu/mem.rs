@@ -1010,7 +1010,6 @@ impl GuestMemory {
     /// vcpus use their host thread's CPU slot's stack instead: see
     /// [`ctrl::CPU_SLOTS`]). Changes on `fork`/`exec_reset`.
     #[must_use]
-    #[cfg_attr(not(feature = "rsemu"), allow(dead_code))] // rsemu-only
     pub(crate) fn kstack_pa(&self) -> u64 {
         self.kstack_pa
     }
@@ -2314,6 +2313,13 @@ impl GuestMemory {
     /// anywhere else starts over at one page, so sparse touches of a huge
     /// reservation still cost one frame each.
     pub fn demand_fault(&mut self, addr: u64) -> bool {
+        self.demand_fault_for(addr, true)
+    }
+
+    /// A CPU reading a private anonymous hole needs a present PTE even
+    /// when the backing bytes are all zero. Share a read-only zero frame
+    /// until the first write, including after a sparse snapshot restore.
+    pub(crate) fn demand_fault_for(&mut self, addr: u64, write: bool) -> bool {
         let page = addr - addr % PAGE_SIZE;
         let Some(p) = self.page_index(page) else {
             return false;
@@ -2334,6 +2340,21 @@ impl GuestMemory {
             return false;
         }
         let mut fa = lock_fa(&self.fa, self.memcg);
+        if !write && !self.shared_anon[p] && !self.file_backed[p] {
+            let Some(frame) = fa.share_zero(&self.phys) else {
+                return false;
+            };
+            let prot = self.prot[p].read_only();
+            if self
+                .space
+                .map(page, frame, prot, false, &mut fa, &self.phys)
+                .is_err()
+            {
+                fa.free(frame);
+                return false;
+            }
+            return true;
+        }
         if !Self::ensure_backed(&mut self.space, &self.phys, self.prot[p], &mut fa, page) {
             return false;
         }
@@ -3610,6 +3631,26 @@ mod tests {
         m.protect(0x1_0000, PAGE_SIZE, Prot::rw()).unwrap();
         m.write(0x1_0000, &[9]).unwrap();
         assert_eq!(m.read_vec(0x1_0000, 1).unwrap(), vec![9]);
+    }
+
+    #[test]
+    fn private_read_faults_share_zero_until_the_first_store() {
+        let mut m = mem();
+        let a = 0x1_0000;
+        let b = a + PAGE_SIZE;
+        m.map(a, PAGE_SIZE * 2, Prot::rw()).unwrap();
+        assert!(m.demand_fault_for(a, false));
+        assert!(m.demand_fault_for(b, false));
+        let zero = m.snapshot_private_frame(a).unwrap();
+        assert_eq!(m.snapshot_private_frame(b), Some(zero));
+        assert!(m.cow_fault(a, true));
+        m.write(a, &[23]).unwrap();
+        assert_eq!(m.read_vec(b, 1).unwrap(), [0]);
+        // A kernel write must also privatize the last zero mapping.
+        m.write(b, &[42]).unwrap();
+        assert_eq!(m.frame_refcount(zero), 0);
+        assert_eq!(m.read_vec(a, 1).unwrap(), [23]);
+        assert_eq!(m.read_vec(b, 1).unwrap(), [42]);
     }
 
     #[test]

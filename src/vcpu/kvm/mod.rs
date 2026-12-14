@@ -63,7 +63,7 @@ impl Backend for KvmBackend {
     }
 
     /// The `CPUID` words KVM hands the guest: the host's (as KVM supports
-    /// them), or with `NIXVM_CPU=baseline` only those nixvm's interpreter has
+    /// them), or with `NIXVM_CPU=baseline` only the features rsemu supports
     /// too, so a snapshot of it restores on any backend.
     fn guest_cpu(&self) -> crate::vcpu::CpuFeatures {
         self.cpu_features().with_x86(self.vm.guest_cpuid())

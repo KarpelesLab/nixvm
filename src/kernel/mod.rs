@@ -4404,7 +4404,7 @@ impl Kernel {
                         mem.cow_fault(addr, true);
                     }
                     Some(stats::Event::FaultFile)
-                } else if mem.demand_fault(addr) {
+                } else if mem.demand_fault_for(addr, write) {
                     Some(stats::Event::FaultDemand)
                 } else if mem.cow_fault(addr, write) {
                     Some(stats::Event::FaultCow)

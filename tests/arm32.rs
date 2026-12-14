@@ -65,12 +65,8 @@ impl Drop for TempDir {
 
 /// Alpine's `linux/arm/v7` root, pulled into `cache` from Google's Docker Hub
 /// mirror (the digests are Docker Hub's); `None` (having said "skipping")
-/// without the `rsemu` feature or a network.
+/// without a network.
 fn pull(cache: &TempDir) -> Option<Pulled> {
-    if !cfg!(feature = "rsemu") {
-        eprintln!("built without the `rsemu` feature; skipping the 32-bit ARM boot test");
-        return None;
-    }
     let opts = PullOptions {
         registry_base: Some("https://mirror.gcr.io".into()),
         ..PullOptions::default()

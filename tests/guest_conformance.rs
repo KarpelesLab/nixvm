@@ -450,30 +450,17 @@ fn programs_pass_with_several_cpus() {
     conformance(&[("NIXVM_CPUS", "3")], "120");
 }
 
-/// On rsemu's x86 core (`NIXVM_INTERP=rsemu`): the x86-64 programs and the
-/// i386 ones, in its compatibility mode.
+/// Exercise forced software execution on a host where KVM may be present.
 #[test]
-fn programs_pass_on_rsemu_x86() {
-    if !cfg!(feature = "rsemu") {
-        eprintln!("built without the rsemu feature, skipping rsemu's x86 core");
-        return;
-    }
+fn programs_pass_on_rsemu_x86_with_several_cpus() {
     let Some(root) = built() else { return };
-    let env = [("NIXVM_INTERP", "rsemu")];
+    let env = [("NIXVM_INTERP", "rsemu"), ("NIXVM_CPUS", "3")];
     let out = text(&run(root, "sigshare", &[], &env, "60"));
-    assert!(out.contains("backend rsemu"), "not on rsemu:\n{out}");
-    let runner = env!("CARGO_BIN_EXE_run-elf-x86");
-    conformance_except(
-        runner,
-        root,
-        PROGRAMS,
-        &[(
-            "compat32_insn",
-            "rsemu-cpu-x86 0.4.4 drops carry/borrow from AL into AH in AAA/AAS",
-        )],
-        &env,
-        "600",
+    assert!(
+        out.contains("backend rsemu"),
+        "unexpected CPU backend:\n{out}"
     );
+    conformance(&env, "600");
 }
 
 /// A thread killed by a sibling's `exit_group` or `execve` while its worker
@@ -582,10 +569,6 @@ fn programs_pass_on_an_aarch64_guest_with_several_cpus() {
 /// A-profile core: the one backend that runs AArch32 code.
 #[test]
 fn programs_pass_as_32_bit_arm() {
-    if !cfg!(feature = "rsemu") {
-        eprintln!("built without the rsemu feature, skipping the 32-bit ARM guest");
-        return;
-    }
     let Some(root) = built_arm() else { return };
     let programs = programs_arm();
     let env = [("NIXVM_INTERP", "rsemu")];

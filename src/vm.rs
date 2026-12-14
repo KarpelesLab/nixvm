@@ -848,7 +848,7 @@ fn select_backend(arch: Arch, arm32: bool) -> Result<Box<dyn crate::vcpu::Backen
     // with an interpreter fallback — see `vcpu::select`); on wasm32 the
     // hardware backends don't build, so this always lands on the interpreter
     // there. A 32-bit ARM PID 1 gets the backend that runs AArch32 code
-    // (rsemu's, in a build with it).
+    // (rsemu's).
     crate::vcpu::select_for(arch, arm32).map_err(|e| e.to_string())
 }
 

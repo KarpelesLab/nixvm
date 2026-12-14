@@ -89,7 +89,7 @@ jobs:
         uses: KarpelesLab/fullrust@master
         with:
           target: ${{ matrix.target }}
-          args: --release --bins --features oci,fetch,apkg,rsemu,vnc --config env.NIXVM_RELEASE_TARGET="${{ matrix.asset_suffix }}"
+          args: --release --bins --features oci,fetch,apkg,vnc --config env.NIXVM_RELEASE_TARGET="${{ matrix.asset_suffix }}"
 
       - name: Smoke test
         shell: bash
@@ -105,8 +105,8 @@ jobs:
             grep -qaF "${{ matrix.asset_suffix }}" "$bin" ||
               { echo "::error::$bin isn't marked ${{ matrix.asset_suffix }}"; exit 1; }
           fi
-          # Only a build without `apkg` (or `rsemu`, `vnc`) carries this message.
-          for f in apkg rsemu vnc; do
+          # Only a build without `apkg` (or `vnc`) carries this message.
+          for f in apkg vnc; do
             if grep -qaF "built without the \`$f\` feature" "$bin"; then
               echo "::error::$bin was built without $f"; exit 1
             fi
@@ -152,14 +152,14 @@ jobs:
         with:
           key: macos-universal
 
-      # `oci,fetch,apkg,rsemu,vnc` as on Linux.
+      # `oci,fetch,apkg,vnc` as on Linux.
       - name: Build both Apple slices
         env:
           NIXVM_RELEASE_TARGET: macos-universal
         run: |
           for t in x86_64-apple-darwin aarch64-apple-darwin; do
-            cargo build --release --bins --features oci,fetch,apkg,rsemu,vnc --target "$t"
-            for f in apkg rsemu vnc; do
+            cargo build --release --bins --features oci,fetch,apkg,vnc --target "$t"
+            for f in apkg vnc; do
               if grep -qaF "built without the \`$f\` feature" "target/$t/release/nixvm"; then
                 echo "::error::$t was built without $f"; exit 1
               fi

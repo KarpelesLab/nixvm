@@ -103,17 +103,9 @@ tunnel = ["dep:pktkit"]
 # I/O), so it is a no-op on wasm32. With `fetch`: the one-shot tools read URL
 # inputs through src/fs/urlfs.rs (rsurl, which apkg uses anyway).
 apkg = ["dep:apkg", "fetch"]
-# rsemu's CPU cores as a vcpu backend (src/vcpu/rsemu): its AArch64 core runs
-# aarch64 guests, selected with `NIXVM_INTERP=rsemu` (a parity and bring-up
-# path beside nixvm's own interpreter), and its A-profile core (a Cortex-A9:
-# ARMv7-A, Thumb-2, VFPv3-D32, no NEON) runs the 32-bit ARM (armhf/armv6)
-# programs of such a task. A guest whose PID 1 is a 32-bit ARM program (or
-# whose image is a linux/arm one) is started on it automatically: without this
-# feature nixvm can't run 32-bit ARM programs at all. The release binaries
-# have it. Its x86 core runs x86-64 guests (and their i386 programs) with
-# `NIXVM_INTERP=rsemu`. Pure Rust, no dependencies of its own; builds for
-# wasm32 and the fullrust target.
-rsemu = ["dep:rsemu-core", "dep:rsemu-cpu-arm", "dep:rsemu-cpu-x86"]
+# The software CPUs are always included, including in minimal builds.
+# Retain the old feature name for downstream manifests.
+rsemu = []
 # Darwin (XNU) guests (src/darwin, src/kernel/darwin; docs/darwin.md): run
 # Mach-O programs — a macOS userland — as a second guest personality beside
 # Linux, on the same kernel objects (files, fds, processes). Early: arm64
@@ -168,9 +160,9 @@ compcol = { version = "0.7.9", default-features = false, features = [
 # keys that a reader skips when it doesn't know them (`Decoder::skip`).
 minicbor = { version = "2", default-features = false, features = ["alloc"] }
 # Only the CPU cores and their execution and floating-point support.
-rsemu-core = { version = "0.2.6", optional = true, features = ["ram-host"] }
-rsemu-cpu-arm = { version = "0.4.4", optional = true, features = ["cpu-arm-a64", "cpu-arm-aprofile-vfp"] }
-rsemu-cpu-x86 = { version = "0.4.4", optional = true, features = ["cpu-x86"] }
+rsemu-core = { version = "0.2.6", features = ["ram-host"] }
+rsemu-cpu-arm = { version = "0.4.4", features = ["cpu-arm-a64", "cpu-arm-aprofile-vfp"] }
+rsemu-cpu-x86 = { version = "0.4.5", features = ["cpu-x86"] }
 
 # Userspace TCP/IP (virtual TCP engine + client), gated behind `tunnel`. On
 # wasm32 its clock comes from `pktkit.now_ms`/`pktkit.unix_ms` host imports,

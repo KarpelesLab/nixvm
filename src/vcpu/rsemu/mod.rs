@@ -1,25 +1,13 @@
-//! An rsemu-backed vcpu: rsemu's CPU cores as nixvm execution backends.
+//! Software execution for all guest architectures.
 //!
-//! [rsemu](https://crates.io/crates/rsemu) is a pure-Rust emulator whose
-//! "level 3" seam ([`ExitingCore`]) was designed for a consumer like this one:
-//! a core that, with [`ExitMask::USER`] armed, leaves at a syscall instruction
-//! or a fault instead of vectoring into a guest kernel. This backend drives
-//! rsemu's AArch64 core through that seam and runs aarch64 guests on it; its
-//! purpose is to prove the integration on an architecture nixvm can already
-//! check against its own interpreter.
+//! The ARM and x86 cores implement [`ExitingCore`]. With [`ExitMask::USER`]
+//! they hand system calls and faults back to nixvm. The AArch64 and A-profile
+//! cores use the same page tables when a thread switches to AArch32. The
+//! A-profile cores share an exclusive monitor across vCPUs. The x86 core
+//! runs both long mode and i386 compatibility mode at CPL 3.
 //!
-//! It also runs 32-bit ARM programs: [`Vcpu::set_aarch32`] moves the thread
-//! onto rsemu's A-profile core, a Cortex-A9 walking the same page tables
-//! (`aarch32`), with a global exclusive monitor shared by the backend's
-//! vcpus (`exclusive`). Without the feature, `set_aarch32(true)` is refused
-//! as on every other backend.
-//!
-//! And it runs x86-64 guests, their i386 programs included, on rsemu's x86
-//! core (`x86`): long mode at CPL 3 over the process's own x86-64 page
-//! tables, through the same bridge.
-//!
-//! Selected with `NIXVM_INTERP=rsemu` (in a build with the `rsemu` feature);
-//! never picked automatically for an x86-64 or aarch64 program.
+//! [`super::select`] uses this backend whenever native virtualization is
+//! unavailable, software execution is requested, or PID 1 needs AArch32.
 //!
 //! # Memory
 //!
@@ -43,8 +31,7 @@
 //!
 //! rsemu's exit mask covers syscalls, breakpoints and aborts. Anything else a
 //! guest can raise at EL0 — a trapped `WFI`, a trapped system-register access,
-//! an SP alignment fault (`SCTLR_EL1.SA0` is set, though rsemu 0.0.32 does not
-//! check it yet) — is taken to EL1 as on hardware. `VBAR_EL1` points
+//! an SP alignment fault — is taken to EL1 as on hardware. `VBAR_EL1` points
 //! at nixvm's arm64 vector page (`ctrl::VECTORS_VA`, mapped through
 //! `TTBR1_EL1` by the same tables HVF uses), whose slots are each a lone
 //! `hvc`; rsemu has no EL2, so that `hvc` is UNDEFINED and itself exits as a
@@ -94,7 +81,7 @@ use crate::vcpu::ctrl;
 /// showing.
 const CHUNK: u64 = 1 << 15;
 
-/// Upper bound on ticks per [`Vcpu::run`], as the interpreter's `MAX_STEPS`:
+/// Upper bound on ticks per [`Vcpu::run`] ensures
 /// a runaway guest still hands the host its thread back now and then when no
 /// time quantum is configured.
 const MAX_TICKS: u64 = 100_000_000;
@@ -130,7 +117,7 @@ const CPACR_EL1: u64 = 0b11 << 20;
 /// `CNTKCTL_EL1.EL0VCTEN | EL0PCTEN`: EL0 reads the counters, as on Linux.
 const CNTKCTL_EL1: u64 = 0b11;
 
-/// `CNTFRQ_EL0`, as nixvm's interpreter reports it: nominal, since the
+/// `CNTFRQ_EL0`, nominal, since the
 /// counter is the core's own tick count rather than a clock.
 const CNTFRQ: u64 = 1_000_000_000;
 
@@ -205,6 +192,12 @@ fn part() -> Config {
     let mut cfg = Config::max();
     cfg.features.pauth = false;
     cfg
+}
+
+/// Feature words for the standalone ELF loader, which accepts either
+/// architecture. The x86 model is cached after the first query.
+pub(crate) fn loader_features() -> CpuFeatures {
+    features().with_x86(x86::features().x86)
 }
 
 /// Keep the portable model for migration. Otherwise derive both the

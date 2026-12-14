@@ -66,7 +66,7 @@ impl RestoredSandbox {
         self.restored.kernel.tunnel()
     }
 
-    /// The backend its CPUs run on (`kvm`, `interp`, `rsemu`, …).
+    /// The backend its CPUs run on (`kvm`, `hvf`, `rsemu`, …).
     #[must_use]
     pub fn backend(&self) -> &'static str {
         self.restored.backend.name()

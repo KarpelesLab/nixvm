@@ -77,12 +77,8 @@ jobs:
       - name: Test (root images from registries, overlay)
         run: 'cargo test --features images --lib -- image:: oci:: fs::overlay'
 
-      - name: Clippy (rsemu CPU cores, warnings denied)
-        run: cargo clippy --all-targets --features rsemu -- -D warnings
-
-      # rsemu's vcpus (AArch64 and AArch32) and the backend choice.
-      - name: Test (rsemu CPU cores)
-        run: 'cargo test --features rsemu --lib vcpu::'
+      - name: Test software CPUs in a minimal build
+        run: 'cargo test --no-default-features --lib vcpu::'
 
       - name: Clippy (VNC server, warnings denied)
         run: cargo clippy --all-targets --features vnc -- -D warnings
@@ -205,7 +201,7 @@ jobs:
         if: matrix.backend == 'kvm'
         run: |
           set -o pipefail
-          cargo test --features rsemu --test guest_conformance -- --nocapture 2>&1 | tee conformance.log
+          cargo test --test guest_conformance -- --nocapture 2>&1 | tee conformance.log
           if grep -q 'skipping' conformance.log; then
             echo '::error::the conformance programs skipped themselves'
             exit 1
@@ -285,7 +281,7 @@ jobs:
 
       # AzusaOS: /pkg/main from the signed package database, the root made by
       # makeroot.sh in the guest, then bash, coreutils and python from it.
-      # The ARM apkg-ctl test needs rsemu. The host integration test needs
+      # The host integration test needs
       # a running apkg daemon with /pkg/main mounted on the runner.
       - name: Run the AzusaOS tests
         if: matrix.backend == 'kvm'
@@ -295,7 +291,7 @@ jobs:
           if ! mountpoint -q /pkg/main; then
             args+=(--skip apkg_queries_answer_through_the_hosts_pkg_main)
           fi
-          cargo test --features apkg,rsemu --test azusa --test oneshot -- --nocapture "${args[@]}" 2>&1 | tee azusa.log
+          cargo test --features apkg --test azusa --test oneshot -- --nocapture "${args[@]}" 2>&1 | tee azusa.log
           if grep -q 'skipping' azusa.log; then
             echo '::error::an AzusaOS test skipped itself'
             exit 1
@@ -326,7 +322,7 @@ jobs:
       - name: Run the 32-bit ARM boot tests
         run: |
           set -o pipefail
-          cargo test --features images,rsemu --test arm32 -- --nocapture 2>&1 | tee arm32.log
+          cargo test --features images --test arm32 -- --nocapture 2>&1 | tee arm32.log
           if grep -q 'skipping' arm32.log; then
             echo '::error::the 32-bit ARM boot tests skipped themselves'
             exit 1
@@ -336,7 +332,7 @@ jobs:
       - name: Run Alpine armv7 with nixvm run
         run: |
           set -eo pipefail
-          cargo build --bin nixvm --features images,rsemu
+          cargo build --bin nixvm --features images
           nixvm() { target/debug/nixvm run --image "$ALPINE_IMAGE" --arch armv7 -- "$@"; }
           test "$(nixvm /bin/busybox echo hi)" = hi
           nixvm sh -c 'ls /; cat /etc/alpine-release; apk --version; uname -m' | tee out.txt
@@ -373,10 +369,6 @@ jobs:
       - name: Build wasm demo library with the GPU
         run: cargo build --lib --target wasm32-unknown-unknown --features wasm,gpu --no-default-features
 
-      # rsemu's cores (32-bit ARM guests) build for the browser too.
-      - name: Build wasm demo library with rsemu
-        run: cargo build --lib --target wasm32-unknown-unknown --features wasm,rsemu --no-default-features
-
   # The libc-free `x86_64-unknown-linux-fullrust` target (atelier's release
   # binaries): neither `cfg(unix)` nor `target_os = "linux"`, and any libc
   # symbol fails the link. The image's cargo builds for it by default, with the
@@ -399,7 +391,7 @@ jobs:
 
       # What release-binaries.yml ships for Linux: the static binaries.
       - name: Build the release binaries
-        run: cargo build --release --bins --features oci,fetch,apkg,rsemu,vnc
+        run: cargo build --release --bins --features oci,fetch,apkg,vnc
 
       - name: The binaries are static and run
         run: |
@@ -424,6 +416,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       # `--all-features` is avoided (wasm/hvf/kvm don't build on a host doc run);
-      # `fstool`, `oci,fetch`, `images`, `apkg` and `rsemu` cover the optional modules with public docs.
-      - name: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg,rsemu
-        run: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg,rsemu
+      # `fstool`, `oci,fetch`, `images`, `apkg` cover the optional modules with public docs.
+      - name: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg
+        run: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg

@@ -142,7 +142,7 @@ impl Out {
     }
 }
 
-/// A backend by name: `kvm` (`None` without it), `interp`, `rsemu`.
+/// A backend by name: `kvm` (`None` without it), `rsemu`.
 fn backend(name: &str) -> Option<Box<dyn Backend>> {
     setup_env();
     match name {
@@ -153,22 +153,14 @@ fn backend(name: &str) -> Option<Box<dyn Backend>> {
                 None
             }
         },
-        "interp" => Some(nixvm::vcpu::interpreter(Arch::X86_64).unwrap()),
-        #[cfg(feature = "rsemu")]
-        "rsemu" => Some(Box::new(
-            nixvm::vcpu::rsemu::RsemuBackend::new(Arch::X86_64).unwrap(),
-        )),
+        "rsemu" => Some(nixvm::vcpu::interpreter(Arch::X86_64).unwrap()),
         _ => None,
     }
 }
 
 /// The backends to try: every one this build and host have.
 fn backends() -> Vec<&'static str> {
-    let mut v = vec!["kvm", "interp"];
-    if cfg!(feature = "rsemu") {
-        v.push("rsemu");
-    }
-    v
+    vec!["kvm", "rsemu"]
 }
 
 /// A machine ready to run `elf` as PID 1 (`/prog` in a tmpfs root, with a
@@ -354,9 +346,7 @@ fn restore_and_run_with(snap: &[u8], opts: RestoreOptions) -> (i32, String) {
 /// KVM uses the baseline model in these tests.
 fn cpu_gap(from: &str, target: &str) -> &'static [&'static str] {
     match (from, target) {
-        ("interp", "kvm") => &["rdrand", "rdtscp"],
         ("rsemu", "kvm") => &["xsaveopt", "xsavec", "xgetbv1", "rdrand", "rdtscp"],
-        ("rsemu", "interp") => &["xsaveopt", "xsavec", "xgetbv1"],
         _ => &[],
     }
 }
@@ -452,8 +442,8 @@ fn threads_restore_in_process_and_across_backends() {
         round_trip("snap_threads", from, 1, &backends());
     }
     // Taken from the SMP scheduler, restored on the serial one and back.
-    round_trip("snap_threads", "kvm", 3, &["kvm", "interp"]);
-    round_trip("snap_threads", "interp", 2, &["interp"]);
+    round_trip("snap_threads", "kvm", 3, &["kvm", "rsemu"]);
+    round_trip("snap_threads", "rsemu", 2, &["rsemu"]);
 }
 
 /// A restored process with several threads has its address space marked
@@ -515,13 +505,7 @@ fn clocks_carry_on_across_a_snapshot() {
     let Some(elf) = program("snap_clock") else {
         return;
     };
-    for (from, ncpus) in [
-        ("kvm", 1),
-        ("interp", 1),
-        ("rsemu", 1),
-        ("kvm", 2),
-        ("interp", 2),
-    ] {
+    for (from, ncpus) in [("kvm", 1), ("rsemu", 1), ("kvm", 2), ("rsemu", 2)] {
         let Some((code, tail)) = clock_baseline(&elf, from, ncpus) else {
             continue;
         };
@@ -599,7 +583,7 @@ fn an_i386_program_restores_on_each_x86_backend() {
         return;
     };
     // It's snapshot with its threads where they should be: asleep, waiting.
-    let (snap, _) = snapshot_at_ready(&elf, backend("interp").unwrap(), 1);
+    let (snap, _) = snapshot_at_ready(&elf, backend("rsemu").unwrap(), 1);
     let tasks = nixvm::snapshot::info(&snap[..]).unwrap().manifest.tasks;
     let states: Vec<&str> = tasks.iter().map(|t| t.state.as_str()).collect();
     assert_eq!(tasks.len(), 3, "{states:?}");
@@ -611,8 +595,8 @@ fn an_i386_program_restores_on_each_x86_backend() {
     for from in backends() {
         round_trip("snap_ia32", from, 1, &backends());
     }
-    round_trip("snap_ia32", "kvm", 2, &["kvm", "interp", "rsemu"]);
-    round_trip("snap_ia32", "interp", 2, &["interp", "kvm", "rsemu"]);
+    round_trip("snap_ia32", "kvm", 2, &["kvm", "rsemu"]);
+    round_trip("snap_ia32", "rsemu", 2, &["rsemu", "kvm"]);
 }
 
 /// Threads of one process restored onto several KVM CPUs, all trapping
@@ -696,13 +680,7 @@ fn an_i386_program_quiesced_over_and_over_changes_nothing() {
     let Some(elf) = program("snap_ia32") else {
         return;
     };
-    for (name, ncpus) in [
-        ("kvm", 1),
-        ("interp", 1),
-        ("rsemu", 1),
-        ("kvm", 2),
-        ("interp", 2),
-    ] {
+    for (name, ncpus) in [("kvm", 1), ("rsemu", 1), ("kvm", 2), ("rsemu", 2)] {
         let Some(b) = backend(name) else { continue };
         let (code, want) = run_plain(&elf, b, ncpus);
         assert_eq!(code, 0, "{want}");
@@ -825,7 +803,7 @@ fn resources_survive_a_snapshot() {
 /// (so a round trip can't pass by both runs failing alike).
 fn expect_lines(name: &str, lines: &[&str]) {
     let Some(elf) = program(name) else { return };
-    let (code, out) = run_plain(&elf, backend("interp").unwrap(), 1);
+    let (code, out) = run_plain(&elf, backend("rsemu").unwrap(), 1);
     assert_eq!(code, 0, "{out}");
     for l in lines {
         assert!(out.contains(l), "{name}: no `{l}` in:\n{out}");
@@ -854,8 +832,8 @@ fn memory_restores_in_process_and_across_backends() {
     for from in backends() {
         round_trip("snap_mem", from, 1, &backends());
     }
-    round_trip("snap_mem", "kvm", 2, &["kvm", "interp"]);
-    round_trip("snap_mem", "interp", 2, &["interp"]);
+    round_trip("snap_mem", "kvm", 2, &["kvm", "rsemu"]);
+    round_trip("snap_mem", "rsemu", 2, &["rsemu"]);
 }
 
 /// Locks held with a waiter, an OFD lock, fcntl attributes and an unlinked
@@ -875,8 +853,8 @@ fn files_restore_in_process_and_across_backends() {
     for from in backends() {
         round_trip("snap_files", from, 1, &backends());
     }
-    round_trip("snap_files", "kvm", 2, &["kvm", "interp"]);
-    round_trip("snap_files", "interp", 2, &["interp"]);
+    round_trip("snap_files", "kvm", 2, &["kvm", "rsemu"]);
+    round_trip("snap_files", "rsemu", 2, &["rsemu"]);
 }
 
 /// `snap_big` with `zero_mb` MiB of zeros and `random_mb` MiB of random
@@ -905,7 +883,7 @@ fn snap_big(zero_mb: u32, random_mb: u32) -> Option<Vec<u8>> {
 #[test]
 fn a_restore_into_too_little_memory_is_refused() {
     let Some(elf) = snap_big(64, 48) else { return };
-    let Some(b) = backend("interp") else { return };
+    let Some(b) = backend("rsemu") else { return };
     let (snap, _) = snapshot_at_ready_with(&elf, b, Resources::new(1, 256 << 20));
     let info = nixvm::snapshot::info(&snap[..]).unwrap();
     let need = info.manifest.resident_bytes;
@@ -917,7 +895,7 @@ fn a_restore_into_too_little_memory_is_refused() {
     let err = Kernel::restore(
         &snap[..],
         RestoreOptions::default()
-            .backend(backend("interp").unwrap())
+            .backend(backend("rsemu").unwrap())
             .mem_bytes(40 << 20),
     )
     .unwrap_err();
@@ -928,7 +906,7 @@ fn a_restore_into_too_little_memory_is_refused() {
     let (code, out) = restore_and_run_with(
         &snap,
         RestoreOptions::default()
-            .backend(backend("interp").unwrap())
+            .backend(backend("rsemu").unwrap())
             .mem_bytes(80 << 20),
     );
     assert_eq!(code, 0, "{out}");
@@ -944,7 +922,7 @@ fn measure_snapshot_size_and_time() {
     let Some(elf) = snap_big(1024, 256) else {
         return;
     };
-    for name in ["kvm", "interp"] {
+    for name in ["kvm", "rsemu"] {
         let Some(b) = backend(name) else { continue };
         let Boot {
             mut kernel,
@@ -995,13 +973,13 @@ fn measure_snapshot_size_and_time() {
 /// matches an uninterrupted one is a run that worked.
 fn ipc_round_trips(name: &str, want: &str) {
     let Some(elf) = program(name) else { return };
-    let (_, out) = run_plain(&elf, backend("interp").unwrap(), 1);
+    let (_, out) = run_plain(&elf, backend("rsemu").unwrap(), 1);
     assert_eq!(out.split_once("ready\n").map(|t| t.1), Some(want), "{name}");
     for from in backends() {
         round_trip(name, from, 1, &backends());
     }
-    round_trip(name, "kvm", 2, &["kvm", "interp"]);
-    round_trip(name, "interp", 2, &["interp"]);
+    round_trip(name, "kvm", 2, &["kvm", "rsemu"]);
+    round_trip(name, "rsemu", 2, &["rsemu"]);
 }
 
 #[test]
@@ -1052,7 +1030,7 @@ fn quiescing_over_and_over_changes_nothing() {
     let Some(elf) = program("snap_block") else {
         return;
     };
-    for (name, ncpus) in [("kvm", 1), ("interp", 1), ("kvm", 2), ("interp", 2)] {
+    for (name, ncpus) in [("kvm", 1), ("rsemu", 1), ("kvm", 2), ("rsemu", 2)] {
         let Some(b) = backend(name) else { continue };
         let (code, want) = run_plain(&elf, b, ncpus);
         assert_eq!(code, 0, "{want}");
@@ -1082,7 +1060,7 @@ fn unsupported_state_is_refused_and_the_run_goes_on() {
     // A fresh machine: the guest's stdio is a terminal-less capture, but
     // the kernel isn't running, so `snapshot` works directly; an interactive
     // one is refused.
-    let Some(b) = backend("interp") else { return };
+    let Some(b) = backend("rsemu") else { return };
     let mut m = boot(&elf, b, 1);
     m.kernel.set_interactive(true);
     let mut sink = Vec::new();
@@ -1102,7 +1080,7 @@ fn unsupported_state_is_refused_and_the_run_goes_on() {
     let Some(elf) = program("snap_refuse") else {
         return;
     };
-    for name in ["kvm", "interp"] {
+    for name in ["kvm", "rsemu"] {
         let Some(b) = backend(name) else { continue };
         let Boot {
             mut kernel,
@@ -1138,7 +1116,7 @@ fn a_snapshot_at_exit_holds_the_machine_as_it_ended() {
     let Some(elf) = program("snap_basic") else {
         return;
     };
-    let Some(b) = backend("interp") else { return };
+    let Some(b) = backend("rsemu") else { return };
     let Boot {
         mut kernel,
         vcpu,
@@ -1167,7 +1145,7 @@ fn a_snapshot_at_exit_holds_the_machine_as_it_ended() {
         .unwrap()
         .unwrap();
     assert_eq!(file, b"hello tmpfs\nchild\nmore\n");
-    let Some(b) = backend("interp") else { return };
+    let Some(b) = backend("rsemu") else { return };
     let (code, rest) = restore_and_run(&bytes, b);
     assert_eq!((code, rest.as_str()), (7, ""));
 }
@@ -1183,7 +1161,7 @@ fn a_snapshot_restores_in_another_process() {
     let from = if backend("kvm").is_some() {
         "kvm"
     } else {
-        "interp"
+        "rsemu"
     };
     let Some(b) = backend(from) else { return };
     let (code, full) = run_plain(&elf, b, 1);
@@ -1231,7 +1209,7 @@ fn sockets_restore_in_process_and_across_backends() {
     let Some(elf) = program("snap_net") else {
         return;
     };
-    let (code, out) = run_plain(&elf, backend("interp").unwrap(), 1);
+    let (code, out) = run_plain(&elf, backend("rsemu").unwrap(), 1);
     assert_eq!(code, 0, "{out}");
     for line in [
         "s1 peek: 9 hellolate",
@@ -1259,8 +1237,8 @@ fn sockets_restore_in_process_and_across_backends() {
     for from in backends() {
         round_trip("snap_net", from, 1, &backends());
     }
-    round_trip("snap_net", "kvm", 2, &["kvm", "interp"]);
-    round_trip("snap_net", "interp", 2, &["interp"]);
+    round_trip("snap_net", "kvm", 2, &["kvm", "rsemu"]);
+    round_trip("snap_net", "rsemu", 2, &["rsemu"]);
 }
 
 /// The test's egress: the guest's 203.0.113.7:443 is `port` on this host's
@@ -1320,7 +1298,7 @@ fn a_host_connection_is_reset_on_restore() {
                 so_error: 0, poll: err=0 hup=1\nread at eof: 0 ok\n\
                 write: -1 EPIPE\nloopback: 4 self\n";
     let mut cases: Vec<(&str, usize)> = backends().into_iter().map(|b| (b, 1)).collect();
-    cases.extend([("kvm", 2), ("interp", 2)]);
+    cases.extend([("kvm", 2), ("rsemu", 2)]);
     for (from, ncpus) in cases {
         let Some(b) = backend(from) else { continue };
         let (port, host, done) = greeter();
@@ -1375,7 +1353,7 @@ fn a_host_connection_is_reset_on_restore() {
         }
         // Forced without a backend: loopback only, the same reset.
         let opts = RestoreOptions::default()
-            .backend(backend("interp").unwrap())
+            .backend(backend("rsemu").unwrap())
             .force(true);
         assert_eq!(restore_and_run_with(&snap, opts), (0, want.to_string()));
     }
@@ -1392,7 +1370,7 @@ fn clocks_carry_on_in_another_process() {
     let from = if backend("kvm").is_some() {
         "kvm"
     } else {
-        "interp"
+        "rsemu"
     };
     let Some((code, tail)) = clock_baseline(&elf, from, 1) else {
         return;
@@ -1446,7 +1424,7 @@ fn plain_has(name: &str, from: &str, lines: &[&str]) -> Option<String> {
 fn timers_caps_and_prctl_restore_in_process_and_across_backends() {
     let Some(_) = plain_has(
         "snap_core",
-        "interp",
+        "rsemu",
         &[
             "monotonic timer: code=-2 value=77 id_ok=1 overrun=0",
             "sigev_none: interval=7 left_ok=1",
@@ -1463,12 +1441,12 @@ fn timers_caps_and_prctl_restore_in_process_and_across_backends() {
     for from in backends() {
         round_trip("snap_core", from, 1, &backends());
     }
-    round_trip("snap_core", "kvm", 2, &["kvm", "interp"]);
-    round_trip("snap_core", "interp", 2, &["interp"]);
+    round_trip("snap_core", "kvm", 2, &["kvm", "rsemu"]);
+    round_trip("snap_core", "rsemu", 2, &["rsemu"]);
 
     // The state is in its own critical chunk.
     let elf = program("snap_core").unwrap();
-    let (snap, _) = snapshot_at_ready(&elf, backend("interp").unwrap(), 2);
+    let (snap, _) = snapshot_at_ready(&elf, backend("rsemu").unwrap(), 2);
     let info = nixvm::snapshot::info(&snap[..]).unwrap();
     assert!(
         info.chunks
@@ -1480,12 +1458,12 @@ fn timers_caps_and_prctl_restore_in_process_and_across_backends() {
     // Pinned to CPU 1 of two, restored onto one: the mask is left with no
     // CPU online, so it may run anywhere again (as after a resize).
     let opts = RestoreOptions::default()
-        .backend(backend("interp").unwrap())
+        .backend(backend("rsemu").unwrap())
         .ncpus(1);
     let (code, out) = restore_and_run_with(&snap, opts);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("affinity: cpu0=1 count=1\n"), "{out}");
-    let (_, plain2) = run_plain(&elf, backend("interp").unwrap(), 2);
+    let (_, plain2) = run_plain(&elf, backend("rsemu").unwrap(), 2);
     assert!(plain2.contains("affinity: cpu0=0 count=1\n"), "{plain2}");
 
     // Under the embedder's time limits, what was used is recorded (and
@@ -1496,7 +1474,7 @@ fn timers_caps_and_prctl_restore_in_process_and_across_backends() {
         mem,
         out,
         _backend,
-    } = boot(&elf, backend("interp").unwrap(), 1);
+    } = boot(&elf, backend("rsemu").unwrap(), 1);
     kernel.set_limits(nixvm::limits::Limits {
         cpu_time: Some(Duration::from_secs(3600)),
         wall_time: Some(Duration::from_secs(3600)),
@@ -1529,7 +1507,7 @@ fn timers_caps_and_prctl_restore_in_process_and_across_backends() {
 
     // Nothing of it: no such chunk.
     let elf = program("snap_basic").unwrap();
-    let (snap, _) = snapshot_at_ready(&elf, backend("interp").unwrap(), 1);
+    let (snap, _) = snapshot_at_ready(&elf, backend("rsemu").unwrap(), 1);
     let info = nixvm::snapshot::info(&snap[..]).unwrap();
     assert!(
         !info
@@ -1544,7 +1522,7 @@ fn timers_caps_and_prctl_restore_in_process_and_across_backends() {
 fn seccomp_is_enforced_after_a_restore() {
     let Some(_) = plain_has(
         "snap_seccomp",
-        "interp",
+        "rsemu",
         &[
             "parent: getppid=-1/11 getuid_ok=1 mode=2",
             "parent: Seccomp: 2",
@@ -1561,8 +1539,8 @@ fn seccomp_is_enforced_after_a_restore() {
     for from in backends() {
         round_trip("snap_seccomp", from, 1, &backends());
     }
-    round_trip("snap_seccomp", "kvm", 2, &["kvm", "interp"]);
-    round_trip("snap_seccomp", "interp", 2, &["interp"]);
+    round_trip("snap_seccomp", "kvm", 2, &["kvm", "rsemu"]);
+    round_trip("snap_seccomp", "rsemu", 2, &["rsemu"]);
 }
 
 /// A tracee in a syscall-entry stop, and one being single-stepped, restore
@@ -1572,7 +1550,7 @@ fn seccomp_is_enforced_after_a_restore() {
 fn a_ptrace_stop_restores_and_the_tracer_carries_on() {
     let Some(_) = plain_has(
         "snap_ptrace",
-        "interp",
+        "rsemu",
         &[
             "stopped: sig=19",
             "entry stop: rax=-38",
@@ -1585,7 +1563,7 @@ fn a_ptrace_stop_restores_and_the_tracer_carries_on() {
     for name in ["snap_ptrace", "snap_ptrace_step"] {
         // The snapshot holds the tracee in its stop.
         let elf = program(name).unwrap();
-        let (snap, _) = snapshot_at_ready(&elf, backend("interp").unwrap(), 1);
+        let (snap, _) = snapshot_at_ready(&elf, backend("rsemu").unwrap(), 1);
         let info = nixvm::snapshot::info(&snap[..]).unwrap();
         assert!(
             info.manifest.tasks.iter().any(|t| t.state == "traced"),
@@ -1595,8 +1573,8 @@ fn a_ptrace_stop_restores_and_the_tracer_carries_on() {
         for from in backends() {
             round_trip(name, from, 1, &backends());
         }
-        round_trip(name, "kvm", 2, &["kvm", "interp"]);
-        round_trip(name, "interp", 2, &["interp"]);
+        round_trip(name, "kvm", 2, &["kvm", "rsemu"]);
+        round_trip(name, "rsemu", 2, &["rsemu"]);
     }
 }
 
@@ -1609,7 +1587,7 @@ fn an_armed_single_step_traps_after_a_restore() {
     let Some(elf) = program("snap_ptrace_armed") else {
         return;
     };
-    let (snap, _) = snapshot_at_ready(&elf, backend("interp").unwrap(), 1);
+    let (snap, _) = snapshot_at_ready(&elf, backend("rsemu").unwrap(), 1);
     let info = nixvm::snapshot::info(&snap[..]).unwrap();
     assert!(
         info.manifest
@@ -1619,7 +1597,7 @@ fn an_armed_single_step_traps_after_a_restore() {
         "{:?}",
         info.manifest.tasks
     );
-    let (_, plain) = run_plain(&elf, backend("interp").unwrap(), 1);
+    let (_, plain) = run_plain(&elf, backend("rsemu").unwrap(), 1);
     assert!(
         plain.contains(
             "step trap: stopped=1 sig=5 ret=0 same_rip=1 slept_enough=1
@@ -1630,8 +1608,8 @@ fn an_armed_single_step_traps_after_a_restore() {
     for from in backends() {
         round_trip("snap_ptrace_armed", from, 1, &backends());
     }
-    round_trip("snap_ptrace_armed", "kvm", 2, &["kvm", "interp"]);
-    round_trip("snap_ptrace_armed", "interp", 2, &["interp"]);
+    round_trip("snap_ptrace_armed", "kvm", 2, &["kvm", "rsemu"]);
+    round_trip("snap_ptrace_armed", "rsemu", 2, &["rsemu"]);
 }
 
 /// A watchpoint a debugger set in the debug registers before the snapshot
@@ -1640,7 +1618,7 @@ fn an_armed_single_step_traps_after_a_restore() {
 fn debug_registers_restore() {
     let Some(_) = plain_has(
         "snap_hwbp",
-        "interp",
+        "rsemu",
         &[
             "watch set: 0 0",
             "watch: stop sig=5 dr6_b0=1 watched=5",
@@ -1649,14 +1627,10 @@ fn debug_registers_restore() {
     ) else {
         return;
     };
-    for from in ["kvm", "interp"] {
-        round_trip("snap_hwbp", from, 1, &["kvm", "interp"]);
+    for from in ["kvm", "rsemu"] {
+        round_trip("snap_hwbp", from, 1, &["kvm", "rsemu"]);
     }
-    round_trip("snap_hwbp", "kvm", 2, &["kvm", "interp"]);
-    if cfg!(feature = "rsemu") {
-        round_trip("snap_hwbp", "rsemu", 1, &["kvm", "interp", "rsemu"]);
-        round_trip("snap_hwbp", "interp", 1, &["rsemu"]);
-    }
+    round_trip("snap_hwbp", "kvm", 2, &["kvm", "rsemu"]);
 }
 
 #[cfg(feature = "fstool")]
@@ -1751,7 +1725,7 @@ fn image_files_and_host_dirs_restore_by_reference() {
         mem,
         out,
         _backend,
-    } = boot_it(backend("interp").unwrap());
+    } = boot_it(backend("rsemu").unwrap());
     assert_eq!(kernel.run(vcpu, mem).unwrap(), 0, "{}", out.text());
     let want = out.text().split_once("ready\n").unwrap().1.to_string();
     assert_eq!(want.matches("same").count(), 3, "{want}");
@@ -1790,7 +1764,7 @@ fn image_files_and_host_dirs_restore_by_reference() {
     // Taken with the images' digests: `verify` reads them whole; without,
     // it says there is nothing to check against.
     let take = |opts: SnapshotOptions| {
-        snapshot_boot_at_ready_with(boot_it(backend("interp").unwrap()), opts).0
+        snapshot_boot_at_ready_with(boot_it(backend("rsemu").unwrap()), opts).0
     };
     let plain = take(SnapshotOptions::default());
     let digested = take(SnapshotOptions::default().image_digests(true));
@@ -1798,7 +1772,7 @@ fn image_files_and_host_dirs_restore_by_reference() {
         Kernel::restore(
             snap,
             RestoreOptions::default()
-                .backend(backend("interp").unwrap())
+                .backend(backend("rsemu").unwrap())
                 .verify(true),
         )
     };
@@ -1816,7 +1790,7 @@ fn image_files_and_host_dirs_restore_by_reference() {
     let refused = |snap: &[u8], what: &str| {
         let err = Kernel::restore(
             snap,
-            RestoreOptions::default().backend(backend("interp").unwrap()),
+            RestoreOptions::default().backend(backend("rsemu").unwrap()),
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -1831,7 +1805,7 @@ fn image_files_and_host_dirs_restore_by_reference() {
     let (code, got) = restore_and_run_with(
         &plain,
         RestoreOptions::default()
-            .backend(backend("interp").unwrap())
+            .backend(backend("rsemu").unwrap())
             .force(true),
     );
     assert_eq!((code, got.as_str()), (0, want.as_str()));
@@ -1936,11 +1910,11 @@ fn url_files_restore_by_reference() {
         mem,
         out,
         _backend,
-    } = boot_it(backend("interp").unwrap());
+    } = boot_it(backend("rsemu").unwrap());
     assert_eq!(kernel.run(vcpu, mem).unwrap(), 0, "{}", out.text());
     let want = out.text().split_once("ready\n").unwrap().1.to_string();
     assert!(want.contains("200000") && want.contains("same"), "{want}");
-    for from in ["kvm", "interp"] {
+    for from in ["kvm", "rsemu"] {
         let Some(b) = backend(from) else { continue };
         let (snap, _) = snapshot_boot_at_ready(boot_it(b));
         let info = nixvm::snapshot::info(&snap[..]).unwrap();
@@ -1951,7 +1925,7 @@ fn url_files_restore_by_reference() {
             info.manifest.needs
         );
         assert!(info.manifest.needs[0].what.contains("\"v1\""));
-        for target in ["kvm", "interp"] {
+        for target in ["kvm", "rsemu"] {
             let opts = |b| {
                 RestoreOptions::default()
                     .backend(b)
@@ -1974,12 +1948,12 @@ fn url_files_restore_by_reference() {
             );
             eprintln!("urlfs: {from} -> {target}: ok");
         }
-        if from == "interp" {
+        if from == "rsemu" {
             *etag.lock().unwrap() = "\"v2\"".into();
             let err = Kernel::restore(
                 &snap[..],
                 RestoreOptions::default()
-                    .backend(backend("interp").unwrap())
+                    .backend(backend("rsemu").unwrap())
                     .url_client(client.clone()),
             )
             .unwrap_err();
@@ -1988,7 +1962,7 @@ fn url_files_restore_by_reference() {
             let (code, got) = restore_and_run_with(
                 &snap,
                 RestoreOptions::default()
-                    .backend(backend("interp").unwrap())
+                    .backend(backend("rsemu").unwrap())
                     .url_client(client.clone())
                     .force(true),
             );
@@ -2008,14 +1982,14 @@ fn cgroup_device_restrictions_and_program_descriptors_restore() {
     for root_only in [true, false] {
         let boot = boot_full(
             &elf,
-            backend("interp").unwrap(),
+            backend("rsemu").unwrap(),
             Resources::new(1, 256 << 20),
             if root_only { &["root"] } else { &[] },
             vec![],
         );
         let (snap, before) = snapshot_boot_at_ready(boot);
         assert_eq!(before, "ready\n");
-        let (code, text) = restore_and_run(&snap, backend("interp").unwrap());
+        let (code, text) = restore_and_run(&snap, backend("rsemu").unwrap());
         assert_eq!((code, text.as_str()), (0, "device policy preserved\n"));
         if !root_only {
             continue;
@@ -2047,7 +2021,7 @@ fn cgroup_device_restrictions_and_program_descriptors_restore() {
                     .unwrap();
             };
             let opts = RestoreOptions::default()
-                .backend(backend("interp").unwrap())
+                .backend(backend("rsemu").unwrap())
                 .force(true);
             let err = Kernel::restore(&damaged[..], opts).expect_err("accepted a broken policy");
             assert!(
@@ -2069,8 +2043,8 @@ fn namespaces_and_cgroups_restore() {
     for from in backends() {
         round_trip("snap_ns", from, 1, &backends());
     }
-    round_trip("snap_ns", "kvm", 2, &["kvm", "interp"]);
-    round_trip("snap_ns", "interp", 2, &["interp"]);
+    round_trip("snap_ns", "kvm", 2, &["kvm", "rsemu"]);
+    round_trip("snap_ns", "rsemu", 2, &["rsemu"]);
 }
 
 /// The fixture: a snapshot written by nixvm 0.0.16 of `snap_tiny` asleep.
@@ -2126,7 +2100,7 @@ fn make_fixture() {
         mem,
         out,
         _backend,
-    } = boot(&elf, backend("interp").unwrap(), 1);
+    } = boot(&elf, backend("rsemu").unwrap(), 1);
     let handle = kernel.snapshot_handle();
     let snap = Out::default();
     std::thread::scope(|s| {
@@ -2188,7 +2162,7 @@ fn a_fault_that_kills_pid_1_leaves_a_failure_snapshot() {
         return;
     };
     let mut configs: Vec<(&str, usize)> = backends().into_iter().map(|b| (b, 1)).collect();
-    configs.extend([("kvm", 2), ("interp", 2)]);
+    configs.extend([("kvm", 2), ("rsemu", 2)]);
     for (from, ncpus) in configs {
         let Some((code, bytes)) = fault_snapshot(&elf, from, ncpus, 256 << 20) else {
             continue;
@@ -2315,7 +2289,7 @@ fn a_blocked_host_stdout_holds_neither_the_machine_nor_its_bytes() {
         return;
     };
     let mut configs: Vec<(&str, usize)> = backends().into_iter().map(|b| (b, 1)).collect();
-    configs.extend([("kvm", 2), ("interp", 2)]);
+    configs.extend([("kvm", 2), ("rsemu", 2)]);
     for (from, ncpus) in configs {
         let Some(b) = backend(from) else { continue };
         let Boot {
@@ -2422,7 +2396,7 @@ fn wall_clock_timers_fire_at_their_wall_time_after_a_restore() {
     let Some(elf) = program("snap_walltimer") else {
         return;
     };
-    let Some(b) = backend("interp") else { return };
+    let Some(b) = backend("rsemu") else { return };
     let (_, plain) = run_plain(&elf, b, 1);
     assert_eq!(
         plain,
@@ -2487,7 +2461,7 @@ fn make_fixture_v2() {
         mem,
         out,
         _backend,
-    } = boot(&elf, backend("interp").unwrap(), 1);
+    } = boot(&elf, backend("rsemu").unwrap(), 1);
     let handle = kernel.snapshot_handle();
     let snap = Out::default();
     let mut opts = SnapshotOptions::default();

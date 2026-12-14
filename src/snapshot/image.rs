@@ -55,7 +55,7 @@ record! {
         2 => created_ns: u64,
         /// The guest architecture (`x86_64`, `aarch64`).
         3 => arch: String,
-        /// The backend it ran on (`kvm`, `interp-x86`, …): informational
+        /// The backend it ran on (`kvm`, `rsemu`, …): informational
         /// only, a snapshot restores on any backend.
         4 => backend: String,
         /// Virtual CPUs.

@@ -109,7 +109,7 @@ const AT_EXECFN: u64 = 31;
 // dereference memory that isn't a valid ELF header.
 
 /// x86-64 `HWCAP` bits: exactly the CPUID leaf-1 `EDX` feature word the
-/// software CPU reports (`interp_x86`'s `CPUID1_EDX`), which is what the Linux
+/// portable CPU reports, which is what the Linux
 /// kernel exposes via `AT_HWCAP` on that arch (`arch/x86/include/asm/elf.h`).
 const HWCAP_X86_64: u64 = (1 << 0)   // FPU
     | (1 << 3)   // PSE
@@ -306,14 +306,13 @@ impl From<MemError> for LoadError {
 /// the entry point and the phdr address, followed by the `R_*_RELATIVE`
 /// fixups recorded in `PT_DYNAMIC`.
 ///
-/// An aarch64 program is told it runs on nixvm's interpreter's CPU
-/// ([`CpuFeatures::INTERP`]); [`load_static_for_cpu`] names another.
+/// Uses rsemu's guest features. [`load_static_for_cpu`] names another.
 pub fn load_static(
     mem: &mut GuestMemory,
     elf: &[u8],
     spec: &ProcessSpec,
 ) -> Result<LoadedImage, LoadError> {
-    load_static_for_cpu(mem, elf, spec, &CpuFeatures::INTERP)
+    load_static_for_cpu(mem, elf, spec, &crate::vcpu::rsemu::loader_features())
 }
 
 /// [`load_static`] for a program told it runs on `cpu` (its `AT_HWCAP`/
@@ -578,15 +577,20 @@ pub fn interp_path(elf: &[u8]) -> Option<String> {
 /// (`AT_BASE`). The interpreter then maps and relocates the executable's shared
 /// libraries at runtime (via file-backed `mmap`) and jumps to `AT_ENTRY`.
 ///
-/// An aarch64 program is told it runs on nixvm's interpreter's CPU
-/// ([`CpuFeatures::INTERP`]); [`load_dynamic_for_cpu`] names another.
+/// Uses rsemu's guest features. [`load_dynamic_for_cpu`] names another.
 pub fn load_dynamic(
     mem: &mut GuestMemory,
     exe: &[u8],
     interp: &[u8],
     spec: &ProcessSpec,
 ) -> Result<LoadedImage, LoadError> {
-    load_dynamic_for_cpu(mem, exe, interp, spec, &CpuFeatures::INTERP)
+    load_dynamic_for_cpu(
+        mem,
+        exe,
+        interp,
+        spec,
+        &crate::vcpu::rsemu::loader_features(),
+    )
 }
 
 /// [`load_dynamic`] for a program told it runs on `cpu` (see
@@ -1633,7 +1637,11 @@ mod tests {
         );
         assert_eq!(
             hwcap,
-            hwcaps(crate::abi::Arch::Aarch64, &CpuFeatures::INTERP).0
+            crate::vcpu::interpreter(crate::abi::Arch::Aarch64)
+                .unwrap()
+                .cpu_features()
+                .hwcaps()
+                .0
         );
     }
 
@@ -1651,23 +1659,21 @@ mod tests {
         (out.0.unwrap(), out.1.unwrap())
     }
 
-    /// The default (interpreter) CPU's auxv is byte-identical to what the
-    /// loader built before hwcaps came from the backend: the same words, in
-    /// the same vector, as naming that CPU explicitly.
+    /// Standalone loaders and the selected software CPU agree even
+    /// when the migration model is requested.
     #[test]
-    fn interp_cpu_auxv_is_unchanged() {
+    fn standalone_auxv_matches_software_cpu() {
         let vaddr = 0x1_0000u64;
         let elf = tiny_elf(EM_AARCH64, vaddr, &[0xD4, 0x00, 0x00, 0x01]);
         let mut mem = GuestMemory::new(vaddr, 128 * PAGE_SIZE);
         let img = load_static(&mut mem, &elf, &spec()).unwrap();
         let default = read_auxv(&mem, img.stack_pointer);
-        // The values hard-coded before: FP ASIMD AES PMULL SHA1 SHA2 CRC32
-        // ATOMICS FPHP ASIMDHP CPUID ASIMDRDM JSCVT FCMA LRCPC DCPOP SHA3
-        // ASIMDDP SHA512 ASIMDFHM DIT USCAT ILRCPC FLAGM SB; DCPODP FLAGM2
-        // FRINT I8MM BF16.
-        assert_eq!(auxv_hwcaps(&default), (0x2FB3_FFFB, 0x6181));
+        let cpu = crate::vcpu::interpreter(crate::abi::Arch::Aarch64)
+            .unwrap()
+            .cpu_features();
+        assert_eq!(auxv_hwcaps(&default), cpu.hwcaps());
         let mut mem = GuestMemory::new(vaddr, 128 * PAGE_SIZE);
-        let img = load_static_for_cpu(&mut mem, &elf, &spec(), &CpuFeatures::INTERP).unwrap();
+        let img = load_static_for_cpu(&mut mem, &elf, &spec(), &cpu).unwrap();
         assert_eq!(read_auxv(&mem, img.stack_pointer), default);
     }
 
@@ -1909,7 +1915,10 @@ mod tests {
         assert_eq!(img.stack_top, IA32_STACK_TOP);
         let aux = auxv32(&mem, img.stack_pointer);
         let get = |t: u64| aux.iter().find(|&&(tag, _)| tag == t).map(|&(_, v)| v);
-        assert_eq!(get(AT_HWCAP), Some(HWCAP_X86_64));
+        let cpu = crate::vcpu::interpreter(crate::abi::Arch::X86_64)
+            .unwrap()
+            .cpu_features();
+        assert_eq!(get(AT_HWCAP), Some(cpu.x86_hwcaps().0));
         assert_eq!(get(33), mem.vdso32(), "the 32-bit vDSO");
         let platform = get(AT_PLATFORM).unwrap();
         assert_eq!(mem.read_cstr(platform, 16).unwrap(), b"i686");

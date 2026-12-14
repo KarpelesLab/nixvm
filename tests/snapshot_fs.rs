@@ -44,7 +44,7 @@ fn backends() -> Vec<(&'static str, Box<dyn nixvm::vcpu::Backend>)> {
         v.push(("kvm", b));
     }
     v.push((
-        "interp",
+        "rsemu",
         nixvm::vcpu::interpreter(nixvm::Arch::X86_64).unwrap(),
     ));
     v
@@ -221,7 +221,7 @@ fn an_azusa_root_restores_with_its_packages() {
         );
         let mut taken = Vec::new();
         for (from, _) in backends() {
-            set_env(if from == "interp" {
+            set_env(if from == "rsemu" {
                 &[("NIXVM_INTERP", "1")]
             } else {
                 &[]
@@ -243,7 +243,7 @@ fn an_azusa_root_restores_with_its_packages() {
                 // model hides it.)
                 // The interpreter's guest could see RDRAND and RDTSCP, which
                 // KVM's baseline model hides: forced past that check.
-                let forced = from == "interp" && target == "kvm";
+                let forced = from == "rsemu" && target == "kvm";
                 let opts = RestoreOptions::default().backend(b).force(forced);
                 let (code, got) = restore_and_run(&snap, opts);
                 assert_eq!(

@@ -191,19 +191,6 @@ fn cpus_and_memory_change_under_a_running_guest() {
     if cfg!(target_os = "macos") && std::env::var_os("NIXVM_HVF").is_some() {
         assert!(backend == "hvf" || backend == "none", "{backend}");
     }
-    let backend = passes("interp", true);
-    assert!(
-        backend.starts_with("interp") || backend == "none",
-        "{backend}"
-    );
-    if cfg!(feature = "rsemu") {
-        nixvm::env::Env::new()
-            .with("NIXVM_INTERP", "rsemu")
-            .install();
-        let backend = passes("rsemu", true);
-        nixvm::env::Env::new().install();
-        assert!(backend == "rsemu" || backend == "none", "{backend}");
-    } else {
-        eprintln!("built without the rsemu feature, skipping rsemu's core");
-    }
+    let backend = passes("rsemu", true);
+    assert!(backend == "rsemu" || backend == "none", "{backend}");
 }

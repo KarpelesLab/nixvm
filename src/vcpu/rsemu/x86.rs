@@ -702,7 +702,7 @@ impl X86Vcpu {
                 let err = u32::from(x.status & !x.control & 0x3f);
                 Exit::ArithmeticFault {
                     pc,
-                    code: crate::vcpu::interp_x86::fpe_code(err),
+                    code: crate::vcpu::fpe_code(err),
                     vector: 16,
                 }
             }
@@ -710,7 +710,7 @@ impl X86Vcpu {
                 let m = self.cpu.sse().mxcsr;
                 Exit::ArithmeticFault {
                     pc,
-                    code: crate::vcpu::interp_x86::fpe_code(m & !(m >> 7) & 0x3f),
+                    code: crate::vcpu::fpe_code(m & !(m >> 7) & 0x3f),
                     vector: 19,
                 }
             }

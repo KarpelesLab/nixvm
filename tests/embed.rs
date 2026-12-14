@@ -206,7 +206,7 @@ fn a_command_runs_in_the_chosen_directory_with_the_callers_stdio() {
     assert_eq!(outcome.signal, None);
     assert_eq!(outcome.limit, None);
     assert!(!outcome.success());
-    assert_eq!(outcome.backend, "interp");
+    assert_eq!(outcome.backend, "rsemu");
     assert!(outcome.notices.is_empty(), "{:?}", outcome.notices);
     std::fs::remove_dir_all(&root).ok();
     std::fs::remove_dir_all(&project).ok();

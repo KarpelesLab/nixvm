@@ -884,7 +884,7 @@ impl HvfVcpu {
             | (((iss >> 10) & 0xf) << 7) // CRn
             | (((iss >> 1) & 0xf) << 3) // CRm
             | ((iss >> 17) & 7); // op2
-        if read && let Some(v) = crate::vcpu::interp::el0_id_register(key as u32) {
+        if read && let Some(v) = crate::vcpu::CpuFeatures::model().el0_id_register(key as u32) {
             if rt != 31 {
                 self.fetch_from(slot, Stale::NONE); // nothing to read: Xt is replaced
                 self.stale.set(self.stale.get().minus(Stale::x(1 << rt)));

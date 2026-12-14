@@ -29,7 +29,7 @@ fn pktkit_tunnel_keeps_tcp_streams_and_udp_endpoints() {
         mem,
         out,
         _backend,
-    } = boot(&elf, backend("interp").unwrap(), 2);
+    } = boot(&elf, backend("rsemu").unwrap(), 2);
     let tunnel = Tunnel::new();
     let lease = Lease {
         v4: Some(("192.0.2.3".parse().unwrap(), 24)),
@@ -110,7 +110,7 @@ fn pktkit_tunnel_keeps_tcp_streams_and_udp_endpoints() {
     assert_eq!(tunnel.lease(), None);
     assert!(!tunnel.has_outbound());
     let snap = snap.0.lock().unwrap().clone();
-    let options = || RestoreOptions::default().backend(backend("interp").unwrap());
+    let options = || RestoreOptions::default().backend(backend("rsemu").unwrap());
     let mut restored = Kernel::restore(&snap[..], options()).unwrap();
     let live = restored.kernel.tunnel().expect("saved tunnel");
     assert_eq!(live.lease(), Some(lease));

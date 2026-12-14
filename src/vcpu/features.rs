@@ -70,10 +70,8 @@ pub struct X86Cpuid {
 }
 
 impl X86Cpuid {
-    /// What every nixvm x86-64 backend runs: nixvm's interpreter's words
-    /// without `RDRAND` and `RDTSCP`, which rsemu's x86 core lacks. The CPU
-    /// model `NIXVM_CPU=baseline` gives a KVM guest, so that a snapshot of
-    /// it restores on any backend (docs/snapshot.md).
+    /// The portable KVM model used for migratable snapshots. Preserve its
+    /// feature mask even when newer software cores implement more features.
     pub const BASELINE: Self = Self {
         // (No `XSAVEOPT`/`XSAVEC`/`XSAVES`, and x87|SSE|AVX state: the
         // interpreter's, from `..`.)
@@ -82,10 +80,8 @@ impl X86Cpuid {
         ..Self::INTERP
     };
 
-    /// nixvm's own x86-64 interpreter (`interp_x86`'s `CPUID`): x86-64-v3
-    /// (AVX2, FMA, F16C, BMI1/2, `LZCNT`, `MOVBE`) plus `RDRAND` and
-    /// `RDTSCP`; no AES-NI, `PCLMULQDQ`, SHA, ADX or AVX-512. The default
-    /// for any backend that doesn't say otherwise.
+    /// Legacy x86-64-v3 model, also used for the portable KVM mask.
+    /// See [`super::Backend::cpu_features`] for the running CPU.
     pub const INTERP: Self = Self {
         // SSE3, FMA, SSSE3, CX16, SSE4.1, SSE4.2, MOVBE, POPCNT, XSAVE,
         // OSXSAVE, AVX, F16C, RDRAND.
@@ -139,10 +135,8 @@ impl Default for CpuFeatures {
 }
 
 impl CpuFeatures {
-    /// nixvm's own aarch64 interpreter: an Arm Neoverse-N1 `MIDR` with every
-    /// feature the interpreter implements (each verified against hardware by
-    /// `tests/aarch64_diff.rs`). The default for any backend that doesn't
-    /// say otherwise.
+    /// Historical software CPU and default model for HVF and embedders.
+    /// This stays stable for compatibility with older snapshots.
     pub const INTERP: Self = Self {
         // An Arm Neoverse-N1 r0p0 (implementer 0x41, part 0xD0C) — a plain
         // v8.2 server core; nothing in userland keys behaviour off it beyond
@@ -164,13 +158,7 @@ impl CpuFeatures {
         x86: X86Cpuid::INTERP,
     };
 
-    /// What every nixvm aarch64 backend runs: rsemu's Neoverse-N1 part —
-    /// Armv8.0 FP and Advanced SIMD (no half precision), CRC32 and LSE
-    /// atomics; no crypto, dot product, `DIT`, nothing in `ID_AA64ISAR1_EL1`
-    /// or `ID_AA64MMFR2_EL1`. The CPU model `NIXVM_CPU=baseline` gives an
-    /// aarch64 guest on nixvm's interpreter or HVF ([`CpuFeatures::model`]),
-    /// so that a snapshot of it restores on any backend (docs/snapshot.md),
-    /// as [`X86Cpuid::BASELINE`] is for x86-64.
+    /// Portable ARM model for migrations between rsemu and HVF.
     pub const BASELINE: Self = Self {
         midr: Self::INTERP.midr,
         // `EL0`=`EL1`=1, `FP`=`AdvSIMD`=0 (present, no half precision).
@@ -182,11 +170,8 @@ impl CpuFeatures {
         x86: X86Cpuid::INTERP,
     };
 
-    /// The aarch64 CPU nixvm's interpreter and HVF tell a guest about:
-    /// [`CpuFeatures::INTERP`], or [`CpuFeatures::BASELINE`]'s ID registers
-    /// with `NIXVM_CPU=baseline` (for snapshots that restore on every
-    /// backend). The x86 words are [`X86Cpuid::INTERP`] either way (KVM reads
-    /// `NIXVM_CPU` itself).
+    /// Default model for hardware backends and custom embedders.
+    /// KVM records its actual CPUID words separately.
     #[must_use]
     pub fn model() -> Self {
         if crate::env::var("NIXVM_CPU").as_deref() == Some("baseline") {
@@ -663,26 +648,6 @@ pub(crate) mod tests {
         }
         let r = |i| vcpu.reg(i) as u32;
         (r(0), r(3), r(6), r(2))
-    }
-
-    /// nixvm's x86 interpreter answers `CPUID` with [`X86Cpuid::INTERP`].
-    #[test]
-    fn interp_x86_cpuid_is_its_advertised_cpu() {
-        let backend = crate::vcpu::interp_x86::X86Backend::new(Arch::X86_64).unwrap();
-        let c = X86Cpuid::INTERP;
-        let (_, _, ecx, edx) = cpuid_on(&backend, 1, 0);
-        assert_eq!((ecx, edx), (c.leaf1_ecx, c.leaf1_edx));
-        let (_, ebx, ecx, _) = cpuid_on(&backend, 7, 0);
-        assert_eq!((ebx, ecx), (c.leaf7_ebx, c.leaf7_ecx));
-        let (_, _, ecx, edx) = cpuid_on(&backend, 0x8000_0001, 0);
-        assert_eq!((ecx, edx), (c.ext1_ecx, c.ext1_edx));
-        let (eax, _, _, edx) = cpuid_on(&backend, 0xD, 0);
-        assert_eq!(u64::from(edx) << 32 | u64::from(eax), c.xcr0);
-        assert_eq!(cpuid_on(&backend, 0xD, 1).0, c.leafd1_eax);
-        assert_eq!(
-            CpuFeatures::INTERP.x86_hwcaps(),
-            (u64::from(c.leaf1_edx), 0)
-        );
     }
 
     /// What a KVM guest may have used that the interpreter lacks includes

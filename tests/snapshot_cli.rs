@@ -414,7 +414,7 @@ fn a_running_sandbox_is_snapshotted_from_another_thread_and_restored() {
         RestoreOptions::default().backend(nixvm::vcpu::interpreter(nixvm::Arch::X86_64).unwrap()),
     )
     .unwrap();
-    assert_eq!(restored.backend(), "interp-x86");
+    assert_eq!(restored.backend(), "rsemu");
     let outcome = restored
         .stdin(std::io::Cursor::new(b"z\n".to_vec()))
         .stdout(out2.writer())
@@ -531,10 +531,8 @@ fn a_failing_run_leaves_an_inspectable_snapshot() {
     }
 }
 
-/// A guest booted on KVM's own CPU (no `NIXVM_CPU=baseline`) may have
-/// seen — and glibc would use — XSAVEC and the rest of CPUID leaf 0xD,
-/// which nixvm's interpreter lacks: its snapshot is refused there, naming
-/// them, rather than restored to die of SIGILL.
+/// A KVM guest that saw AES-NI must be refused by a software CPU
+/// without that extension, with the missing flag in the diagnostic.
 #[test]
 fn a_real_cpu_kvm_snapshot_is_refused_on_the_interpreter() {
     let Some(dir) = guest_dir() else { return };
@@ -549,9 +547,9 @@ fn a_real_cpu_kvm_snapshot_is_refused_on_the_interpreter() {
         .write(true)
         .open("/dev/kvm")
         .is_err()
-        || !flags.contains(&"xsavec")
+        || !flags.contains(&"aes")
     {
-        eprintln!("skipping: no KVM, or a CPU without XSAVEC");
+        eprintln!("skipping: no KVM, or a CPU without AES-NI");
         return;
     }
     let sock = scratch("realcpu.sock");
@@ -595,7 +593,7 @@ fn a_real_cpu_kvm_snapshot_is_refused_on_the_interpreter() {
     let err = String::from_utf8_lossy(&restore.stderr);
     assert!(!restore.status.success(), "restored: {err}");
     assert!(
-        err.contains("CPU features") && err.contains("xsavec") && err.contains("xsaveopt"),
+        err.contains("CPU features") && err.contains("rsemu") && err.contains("aes"),
         "{err}"
     );
     let _ = std::fs::remove_file(&snap);

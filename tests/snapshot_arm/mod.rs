@@ -1,18 +1,14 @@
-//! Snapshots of aarch64 machines (docs/snapshot.md, area arm): aarch64
-//! programs snapshotted on nixvm's interpreter or rsemu and restored on
-//! either (serial and SMP), and 32-bit ARM (armv7, Thumb-2) programs
-//! snapshotted and restored on rsemu, the backend that runs them.
+//! ARM snapshot tests for AArch64 and ARMv7 (Thumb-2), serial and SMP.
 //!
 //! The aarch64 guests are built by a cross gcc (`NIXVM_AARCH64_CC`,
 //! `aarch64-linux-gnu-gcc` or `aarch64-unknown-linux-gnu-gcc`), the armv7
 //! ones by clang over Alpine's armv7 musl (`scripts/alpine-arm-sysroot.py`),
 //! as `tests/guest_conformance.rs` builds them; without them the tests say
 //! so and skip. Every guest is told the baseline CPU (`NIXVM_CPU=baseline`,
-//! [`super::setup_env`]), so a snapshot taken on the interpreter restores on
-//! rsemu.
+//! [`super::setup_env`]), so a snapshot can migrate between rsemu and HVF.
 //!
 //! On a Mac (arm64) with `NIXVM_HVF=1`, Hypervisor.framework is one of the
-//! backends too: snapshots taken there restore on the interpreters and the
+//! backends too: snapshots taken there restore on rsemu and the
 //! other way round, serial and SMP. That needs the test binary signed with
 //! the hypervisor entitlement, and a cross compiler for the guests (Apple's
 //! clang over an Alpine aarch64 musl sysroot): `scripts/hvf-itest.sh` does
@@ -26,7 +22,6 @@ use nixvm::Arch;
 use nixvm::fs::{DevFs, MountFs, MountTable, ProcFs, TmpFs};
 use nixvm::kernel::{Kernel, RestoreOptions, SnapshotOptions};
 use nixvm::loader::{ProcessSpec, is_arm32, load_static_for_cpu};
-#[cfg(feature = "rsemu")]
 use nixvm::snapshot::SnapshotError;
 use nixvm::vcpu::mem::PAGE_SIZE;
 use nixvm::vcpu::{Backend, GuestMemory, VcpuError};
@@ -185,16 +180,12 @@ fn built_armv7() -> Option<&'static Path> {
     .as_deref()
 }
 
-/// An aarch64 backend by name: `interp`, `rsemu`, or `hvf` (see
+/// An aarch64 backend by name: `rsemu` or `hvf` (see
 /// [`hvf_wanted`]; `None`, after saying so, without it).
 fn backend(name: &str) -> Option<Box<dyn Backend>> {
     setup_env();
     match name {
-        "interp" => Some(nixvm::vcpu::interpreter(Arch::Aarch64).unwrap()),
-        #[cfg(feature = "rsemu")]
-        "rsemu" => Some(Box::new(
-            nixvm::vcpu::rsemu::RsemuBackend::new(Arch::Aarch64).unwrap(),
-        )),
+        "rsemu" => Some(nixvm::vcpu::interpreter(Arch::Aarch64).unwrap()),
         "hvf" if !hvf_wanted() => {
             eprintln!("skipping the HVF case: not a Mac with NIXVM_HVF=1 (scripts/hvf-itest.sh)");
             None
@@ -217,10 +208,7 @@ fn hvf_wanted() -> bool {
 
 /// The aarch64 backends this build and host have.
 fn backends() -> Vec<&'static str> {
-    let mut v = vec!["interp"];
-    if cfg!(feature = "rsemu") {
-        v.push("rsemu");
-    }
+    let mut v = vec!["rsemu"];
     if hvf_wanted() {
         v.push("hvf");
     } else {
@@ -363,11 +351,11 @@ fn aarch64_guests_restore_across_backends() {
     round_trip(
         dir,
         "snap_threads",
-        "interp",
+        "rsemu",
         2,
-        &[("interp", 1), ("rsemu", 2)],
+        &[("rsemu", 1), ("rsemu", 2)],
     );
-    round_trip(dir, "snap_cpu", "rsemu", 2, &[("interp", 2), ("rsemu", 1)]);
+    round_trip(dir, "snap_cpu", "rsemu", 2, &[("rsemu", 2), ("rsemu", 1)]);
     if hvf_wanted() {
         // HVF's SMP scheduler: each worker thread runs its own `hv_vcpu`.
         round_trip(
@@ -375,30 +363,29 @@ fn aarch64_guests_restore_across_backends() {
             "snap_threads",
             "hvf",
             2,
-            &[("interp", 1), ("rsemu", 2), ("hvf", 1), ("hvf", 2)],
+            &[("rsemu", 1), ("rsemu", 2), ("hvf", 1), ("hvf", 2)],
         );
         round_trip(
             dir,
             "snap_cpu",
             "hvf",
             2,
-            &[("interp", 2), ("rsemu", 1), ("hvf", 2)],
+            &[("rsemu", 2), ("rsemu", 1), ("hvf", 2)],
         );
-        round_trip(dir, "snap_threads", "interp", 2, &[("hvf", 2)]);
+        round_trip(dir, "snap_threads", "rsemu", 2, &[("hvf", 2)]);
         round_trip(dir, "snap_basic", "rsemu", 2, &[("hvf", 2)]);
     }
 }
 
-/// The interpreter's own CPU (`NIXVM_CPU` unset) has features rsemu's lacks:
-/// a guest told of them is refused on rsemu, naming them, unless forced.
-#[cfg(feature = "rsemu")]
+/// A snapshot taken on a wider model must name the features that would
+/// be lost when restoring it on the baseline CPU.
 #[test]
 fn an_aarch64_restore_names_the_features_it_would_lack() {
     use nixvm::vcpu::CpuFeatures;
     struct Wide(Box<dyn Backend>);
     impl Backend for Wide {
         fn name(&self) -> &'static str {
-            "interp"
+            "wide"
         }
         fn guest_arch(&self) -> Arch {
             Arch::Aarch64
@@ -412,7 +399,7 @@ fn an_aarch64_restore_names_the_features_it_would_lack() {
     }
     let Some(dir) = built_aarch64() else { return };
     let elf = std::fs::read(dir.join("snap_basic")).unwrap();
-    let (snap, _) = snapshot_at_ready(&elf, Box::new(Wide(backend("interp").unwrap())), 1);
+    let (snap, _) = snapshot_at_ready(&elf, Box::new(Wide(backend("rsemu").unwrap())), 1);
     let err = Kernel::restore(
         &snap[..],
         RestoreOptions::default().backend(backend("rsemu").unwrap()),
@@ -442,14 +429,12 @@ fn quiescing_arm_guests_over_and_over_changes_nothing() {
         for b in backends() {
             cases.push((d, b, 1));
         }
-        cases.push((d, "interp", 2));
+        cases.push((d, "rsemu", 2));
         if hvf_wanted() {
             cases.push((d, "hvf", 2));
         }
     }
-    if cfg!(feature = "rsemu")
-        && let Some(d) = built_armv7()
-    {
+    if let Some(d) = built_armv7() {
         cases.push((d, "rsemu", 1));
         cases.push((d, "rsemu", 2));
     }
@@ -476,9 +461,7 @@ fn quiescing_arm_guests_over_and_over_changes_nothing() {
 /// 32-bit ARM programs — a forked child blocked on a pipe, threads in futex
 /// waits, a thread computing in Thumb-2 with its VFP registers, `FPSCR`
 /// rounding and `TPIDRURO` TLS live — snapshotted on rsemu and restored
-/// there, serial and SMP; nixvm's interpreter, which runs no AArch32 code,
-/// refuses them by name.
-#[cfg(feature = "rsemu")]
+/// there, serial and SMP. An explicit HVF restore must refuse them.
 #[test]
 fn armv7_guests_restore_on_rsemu() {
     let Some(dir) = built_armv7() else { return };
@@ -491,15 +474,13 @@ fn armv7_guests_restore_on_rsemu() {
     let Some((code, tail, snap)) = snapshot_of(&elf, "snap_basic", "rsemu", 1) else {
         return;
     };
-    let err = Kernel::restore(
-        &snap[..],
-        RestoreOptions::default().backend(backend("interp").unwrap()),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(&err, SnapshotError::Incompatible(m) if m.contains("32-bit ARM")),
-        "{err}"
-    );
+    if let Some(hvf) = backend("hvf") {
+        let err = Kernel::restore(&snap[..], RestoreOptions::default().backend(hvf)).unwrap_err();
+        assert!(
+            matches!(&err, SnapshotError::Incompatible(m) if m.contains("32-bit ARM")),
+            "{err}"
+        );
+    }
     // With no backend named, the restore picks one that runs AArch32 code.
     let (rcode, rout) = restore_and_run_with(&snap, RestoreOptions::default());
     assert_eq!((rcode, rout), (code, tail));

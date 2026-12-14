@@ -143,6 +143,8 @@ static void build_epilogue(uint8_t *p, int mmx) {
       const uint8_t movq[] = {0x0F, 0x7F, (uint8_t)((r << 3) | 5)};
       p = emit_rip(p, movq, 3, PRIV + P_OUT_MM + 8 * r);
     }
+  /* The case may leave DF set. The C ABI requires it clear on return. */
+  *p++ = 0xfc; /* cld */
   p = mov_rip(p, 4, 0, PRIV + P_HOST_RSP);
   const uint8_t restores[] = {0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3};
   memcpy(p, restores, sizeof restores);

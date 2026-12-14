@@ -2228,9 +2228,7 @@ fn backend_note(arch: Arch, name: &str, prefer_interp: bool) -> String {
     if name == "kvm" || arch != Arch::X86_64 || !cfg!(all(nixvm_linux, target_arch = "x86_64")) {
         return format!("backend: {name}");
     }
-    let forced = prefer_interp
-        || crate::env::var("NIXVM_INTERP")
-            .is_some_and(|v| matches!(v.as_str(), "1" | "nixvm" | "rsemu"));
+    let forced = prefer_interp || vcpu::interp_forced();
     let why = if forced {
         "the interpreter was asked for".to_string()
     } else {

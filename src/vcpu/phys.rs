@@ -643,6 +643,9 @@ pub struct FrameAllocator {
     pub due: Arc<AtomicU64>,
     /// The page cache, as far as memory cgroups see it (see [`FileCache`]).
     cache: FileCache,
+    /// The shared read-only backing for untouched private pages. Hold
+    /// an extra reference while mapped so even the last reader must COW.
+    zero_page: Option<u64>,
     /// The frames of files no mapping holds any more, kept to be used again
     /// (see [`Kept`]).
     kept: Kept,
@@ -849,6 +852,7 @@ impl FrameAllocator {
             exhausted: false,
             due: Arc::new(AtomicU64::new(0)),
             cache: FileCache::default(),
+            zero_page: None,
             kept: Kept {
                 cap: keep_cap(online as u64),
                 ..Kept::default()
@@ -1699,6 +1703,22 @@ impl FrameAllocator {
         self.use_reserve = on;
     }
 
+    /// One mapping's reference to the pool's anonymous zero page. Charge
+    /// the shared frame to the root instead of the first reader's cgroup.
+    pub(super) fn share_zero(&mut self, phys: &PhysMem) -> Option<u64> {
+        let frame = if let Some(frame) = self.zero_page {
+            frame
+        } else {
+            let owner = std::mem::take(&mut self.charge_to);
+            let frame = self.alloc(phys);
+            self.charge_to = owner;
+            self.zero_page = frame;
+            frame?
+        };
+        self.incref(frame);
+        Some(frame)
+    }
+
     /// Add a reference to the frame at `pa` — a second address space now shares
     /// it (copy-on-write). No-op on a pinned frame. A bad or free `pa` is a
     /// caller bug: debug-asserted, ignored in release.
@@ -1741,6 +1761,13 @@ impl FrameAllocator {
         if rc == 0 {
             return; // release-mode guard against the double-free above
         }
+        // Release the allocator's reference with the last mapping.
+        let rc = if rc == 2 && self.zero_page == Some(pa) {
+            self.zero_page = None;
+            1
+        } else {
+            rc
+        };
         self.refcount[f] = rc - 1;
         if rc == 1 {
             #[cfg(any(unix, nixvm_linux))]

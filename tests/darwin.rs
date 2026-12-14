@@ -11,9 +11,9 @@
 //! say): `/bin/echo` there, or "skipping" without one.
 //!
 //! ```text
-//! cargo test --features darwin,rsemu --test darwin -- --nocapture
+//! cargo test --features darwin --test darwin -- --nocapture
 //! ```
-#![cfg(all(feature = "darwin", feature = "rsemu"))]
+#![cfg(feature = "darwin")]
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

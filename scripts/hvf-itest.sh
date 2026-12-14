@@ -16,11 +16,11 @@
 #
 # Usage: scripts/hvf-itest.sh [--features F] [test ...] [-- <test filter/args>]
 #   test     integration test names (default: snapshot resize guest_conformance)
-#   F        cargo features (default: rsemu, for the rsemu cases)
+#   F        cargo features (default: cli)
 # Examples:
 #   scripts/hvf-itest.sh                                   # all three
 #   scripts/hvf-itest.sh snapshot -- arm::quiescing        # one test
-#   scripts/hvf-itest.sh --features rsemu,cli snapshot
+#   scripts/hvf-itest.sh --features cli snapshot
 #   scripts/hvf-itest.sh --features fstool,targz alpine_boot  # fetches Alpine
 #
 # Each binary's output goes to target/hvf-itest/<test>.log as well; a line
@@ -34,7 +34,7 @@ if [[ "$(uname -sm)" != "Darwin arm64" ]]; then
   exit 1
 fi
 
-features=rsemu
+features=cli
 tests=()
 filter=()
 seen_sep=0

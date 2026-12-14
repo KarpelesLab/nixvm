@@ -678,10 +678,6 @@ fn an_i386_program_finds_its_libraries() {
 #[test]
 fn a_32_bit_arm_programs_apkg_queries_are_answered() {
     let test = "a_32_bit_arm_programs_apkg_queries_are_answered";
-    if !cfg!(feature = "rsemu") {
-        eprintln!("{test}: skipping: 32-bit ARM programs need the `rsemu` feature");
-        return;
-    }
     let Some(az) = open_for(test, nixvm::Arch::Aarch64) else {
         return;
     };
