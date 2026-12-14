@@ -582,8 +582,9 @@ guest still has no network. The first request (`Range: bytes=0-`) learns
 the size and is kept open as a stream; reads that go on from where a stream
 is (or less than 64 KiB ahead of it) read on from it, a read elsewhere opens
 another open-ended range there (two streams kept), and what arrives is cached,
-so reading back is free. `ffprobe` of a 2.9 GB WebM on Wikimedia Commons
-fetches 768 KiB in about 3 s; `magick identify` of a PNG, its first 64 KiB.
+so reading back is free. The one-shot tests serve generated media on
+loopback. For a 2.9 GB MP4 with its index at the end, they verify that
+`ffprobe` seeks to the index and fetches less than 8 MiB.
 A server that ignores ranges has the file read whole (up to 512 MiB). Each
 request carries `If-Range` with the first response's `ETag` (or
 `Last-Modified`), so a file that changes on the server mid-run is an I/O

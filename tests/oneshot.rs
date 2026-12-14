@@ -3,13 +3,17 @@
 //! Like `tests/azusa.rs`, these need the AzusaOS package database, cached
 //! (`NIXVM_APKG_CACHE`, else `~/.nixvm/apkg`) or downloadable; without
 //! either they print `skipping` and pass. `NIXVM_AZUSA_TESTS=0` skips them.
-//! The URL tests also need the internet: offline, they print `skipping`.
+//! URL inputs use generated media served over loopback.
 
 #![cfg(feature = "apkg")]
+
+#[path = "oneshot/media.rs"]
+mod media;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use media::Server;
 use nixvm::azusa::{self, Azusa};
 use nixvm::oneshot::{self, Job, args};
 
@@ -326,34 +330,15 @@ fn write_brings_back_a_second_output() {
     assert_eq!(identify(&az, std::fs::read(&small).unwrap()), "PNG 35x23");
 }
 
-/// Whether `host:443` can be reached from here.
-fn online(host: &str) -> bool {
-    use std::net::ToSocketAddrs;
-    let Ok(mut addrs) = (host, 443).to_socket_addrs() else {
-        return false;
-    };
-    addrs.any(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(10)).is_ok())
-}
-
-/// A short Ogg file on Wikimedia Commons, read as a URL input.
-const OGG_HOST: &str = "upload.wikimedia.org";
-const OGG_URL: &str = "https://upload.wikimedia.org/wikipedia/commons/c/c8/Example.ogg";
-
-/// The database, if `test` can run: it needs the internet too.
-fn open_online(test: &str) -> Option<Azusa> {
-    let az = open(test)?;
-    if !online(OGG_HOST) {
-        eprintln!("{test}: skipping: {OGG_HOST} is unreachable (offline?)");
-        return None;
-    }
-    Some(az)
-}
-
 #[test]
-fn ffprobe_an_https_url() {
-    let Some(az) = open_online("ffprobe_an_https_url") else {
+fn ffprobe_a_url() {
+    let Some(az) = open("ffprobe_a_url") else {
         return;
     };
+    let tone = wav(2);
+    let size = tone.len() as u64;
+    let server = Server::new(tone);
+    let url = server.url("tone.wav");
     let argv: Vec<String> = [
         "-v",
         "error",
@@ -361,7 +346,7 @@ fn ffprobe_an_https_url() {
         "format=format_name,duration,size",
         "-of",
         "default=nw=1",
-        OGG_URL,
+        url.as_str(),
     ]
     .map(String::from)
     .to_vec();
@@ -370,21 +355,22 @@ fn ffprobe_an_https_url() {
         !plan.network,
         "an http(s) URL is a file: the run stays offline"
     );
-    assert_eq!(plan.argv.last().unwrap(), "/in/Example.ogg");
-    assert_eq!(plan.urls, vec![("Example.ogg".into(), OGG_URL.into())]);
+    assert_eq!(plan.argv.last().unwrap(), "/in/tone.wav");
+    assert_eq!(plan.urls, vec![("tone.wav".into(), url)]);
     assert_eq!(plan.inputs, []);
     let out = plan
         .job(1 << 20)
         .unwrap()
+        .url_client(server.client())
         .timeout(Duration::from_secs(120))
         .run(&az)
         .expect("ffprobe runs");
     let report = text(&out.stdout);
     assert!(out.success(), "{report}{}", text(&out.stderr));
-    assert!(report.contains("format_name=ogg"), "{report}");
-    assert!(report.contains("duration=6.1"), "{report}");
-    assert!(report.contains("size=104793"), "{report}");
-    assert!(out.fetched > 0 && out.fetched <= 104_793, "{}", out.fetched);
+    assert!(report.contains("format_name=wav"), "{report}");
+    assert!(report.contains("duration=2.000000"), "{report}");
+    assert!(report.contains(&format!("size={size}")), "{report}");
+    assert!(out.fetched > 0 && out.fetched <= size, "{}", out.fetched);
     assert!(out.fetch_error.is_none());
 }
 
@@ -392,35 +378,43 @@ fn ffprobe_an_https_url() {
 /// network.
 #[test]
 fn a_url_input_leaves_the_guest_offline() {
-    let Some(az) = open_online("a_url_input_leaves_the_guest_offline") else {
+    let Some(az) = open("a_url_input_leaves_the_guest_offline") else {
         return;
     };
-    let script = "ffprobe -v error -show_entries format=format_name -of csv=p=0 /in/x.ogg; \
-                  if wget -T 5 -q -O /dev/null http://upload.wikimedia.org/; \
-                  then echo online; else echo offline; fi";
-    let out = Job::new(["sh", "-c", script])
-        .input_url("x.ogg", OGG_URL)
+    let server = Server::new(wav(2));
+    let url = server.url("tone.wav");
+    // Host loopback is separate even with egress enabled. Check that
+    // nixvm also configured the guest with its offline resolver.
+    let script = format!(
+        "cat /etc/resolv.conf; ffprobe -v error -show_entries format=format_name -of csv=p=0 /in/tone.wav; \
+         if wget -T 5 -q -O /dev/null {url}; then echo online; else echo offline; fi"
+    );
+    let out = Job::new(["sh", "-c", script.as_str()])
+        .url_client(server.client())
+        .input_url("tone.wav", url)
         .timeout(Duration::from_secs(120))
         .run(&az)
         .unwrap();
     assert!(out.success(), "{}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout),
-        "ogg\noffline\n",
+        "nameserver 127.0.0.11\nwav\noffline\n",
         "{}{:?}",
         text(&out.stderr),
         out.fetch_error
     );
 }
 
-/// ffprobe on a 2.9 GB video reads its header and index: a few hundred KB.
+/// ffprobe has to seek to the index at the end of the 2.9 GB file.
 #[test]
-fn ffprobe_a_large_https_video_fetches_little() {
-    const URL: &str = "https://upload.wikimedia.org/wikipedia/commons/c/c0/Big_Buck_Bunny_4K.webm";
-    const SIZE: u64 = 2_964_839_055;
-    let Some(az) = open_online("ffprobe_a_large_https_video_fetches_little") else {
+fn ffprobe_a_large_video_url_fetches_little() {
+    const SIZE: u32 = 2_964_839_055;
+    let Some(az) = open("ffprobe_a_large_video_url_fetches_little") else {
         return;
     };
+    let server = Server::video(SIZE);
+    let client = server.client();
+    let url = server.url("video.mp4");
     let argv: Vec<String> = [
         "-v",
         "error",
@@ -428,7 +422,7 @@ fn ffprobe_a_large_https_video_fetches_little() {
         "format=duration,size:stream=codec_name,width",
         "-of",
         "default=nw=1",
-        URL,
+        url.as_str(),
     ]
     .map(String::from)
     .to_vec();
@@ -437,6 +431,7 @@ fn ffprobe_a_large_https_video_fetches_little() {
     let out = plan
         .job(1 << 20)
         .unwrap()
+        .url_client(client.clone())
         .timeout(Duration::from_secs(120))
         .run(&az)
         .expect("ffprobe runs");
@@ -448,42 +443,58 @@ fn ffprobe_a_large_https_video_fetches_little() {
     eprintln!(
         "ffprobe of a {SIZE}-byte video: {} bytes fetched (1/{} of it), {:?}",
         out.fetched,
-        SIZE / out.fetched.max(1),
+        u64::from(SIZE) / out.fetched.max(1),
         start.elapsed()
     );
-    assert!(out.fetched < 8 << 20, "{} bytes fetched", out.fetched);
+    assert!(out.fetch_error.is_none(), "{:?}", out.fetch_error);
+    assert!(
+        client.requests() >= 2,
+        "expected a range request for the index"
+    );
+    assert!(
+        out.fetched > 0 && out.fetched < 8 << 20,
+        "{} bytes fetched",
+        out.fetched
+    );
 }
 
 #[test]
-fn magick_on_an_https_image() {
-    const URL: &str =
-        "https://upload.wikimedia.org/wikipedia/commons/4/47/PNG_transparency_demonstration_1.png";
-    let Some(az) = open_online("magick_on_an_https_image") else {
+fn magick_on_an_image_url() {
+    let Some(az) = open("magick_on_an_image_url") else {
         return;
     };
-    let argv: Vec<String> = ["identify", "-format", "%m %wx%h", URL]
+    let server = Server::new(red_png(&az));
+    let url = server.url("red.png");
+    let argv: Vec<String> = ["identify", "-format", "%m %wx%h", url.as_str()]
         .map(String::from)
         .to_vec();
     let plan = args::imagemagick("magick", &argv, &|p| p.is_file()).unwrap();
     assert!(!plan.network);
     assert!(plan.output.is_none());
-    assert_eq!(
-        plan.argv.last().unwrap(),
-        "/in/PNG_transparency_demonstration_1.png"
-    );
-    let out = plan.job(1 << 20).unwrap().run(&az).unwrap();
+    assert_eq!(plan.argv.last().unwrap(), "/in/red.png");
+    let out = plan
+        .job(1 << 20)
+        .unwrap()
+        .url_client(server.client())
+        .run(&az)
+        .unwrap();
     assert!(out.success(), "{}", text(&out.stderr));
-    assert_eq!(text(&out.stdout), "PNG 800x600");
+    assert_eq!(text(&out.stdout), "PNG 64x48");
 
     // convert, the URL with a frame selector, to a file.
-    let argv: Vec<String> = [&format!("{URL}[0]"), "-resize", "10%", "small.png"]
+    let argv: Vec<String> = [&format!("{url}[0]"), "-resize", "50%", "small.png"]
         .map(String::from)
         .to_vec();
     let plan = args::imagemagick("convert", &argv, &|p| p.is_file()).unwrap();
-    assert_eq!(plan.argv[1], "/in/PNG_transparency_demonstration_1.png[0]");
-    let out = plan.job(1 << 20).unwrap().run(&az).unwrap();
+    assert_eq!(plan.argv[1], "/in/red.png[0]");
+    let out = plan
+        .job(1 << 20)
+        .unwrap()
+        .url_client(server.client())
+        .run(&az)
+        .unwrap();
     assert!(out.success(), "{}", text(&out.stderr));
-    assert_eq!(identify(&az, out.files[0].data.clone()), "PNG 80x60");
+    assert_eq!(identify(&az, out.files[0].data.clone()), "PNG 32x24");
 }
 
 /// A URL input at an address guest egress refuses: an error before anything
@@ -593,14 +604,20 @@ fn a_hostile_command_leaves_the_host_untouched() {
     let dir = TempDir::new("hostile");
     std::fs::write(dir.0.join("victim"), b"keep").unwrap();
     let before = dir.snapshot();
-    let root_cache = std::fs::read_dir(cache_dir().join("roots")).ok().map(|d| {
-        d.map(|e| {
-            let p = e.unwrap().path();
-            let m = std::fs::metadata(&p).unwrap();
-            (p, m.len(), m.modified().unwrap())
-        })
-        .collect::<Vec<_>>()
-    });
+    // Refresh an absent or outdated root before taking the baseline.
+    // This uses the same cached snapshot as Job::run.
+    drop(az.open_root(&azusa::Root::Tmpfs).unwrap());
+    let cached_roots = || {
+        let mut roots = Vec::new();
+        for entry in std::fs::read_dir(cache_dir().join("roots")).ok()? {
+            let entry = entry.unwrap();
+            let m = entry.metadata().unwrap();
+            roots.push((entry.path(), m.len(), m.modified().unwrap()));
+        }
+        roots.sort_unstable();
+        Some(roots)
+    };
+    let root_cache = cached_roots();
 
     let started = Instant::now();
     let out = Job::new(["sh", "-c", HOSTILE])
@@ -711,15 +728,5 @@ fn a_hostile_command_leaves_the_host_untouched() {
         report.trim_start().starts_with("cat:"),
         "an empty /out: {report}"
     );
-    let root_cache_after = std::fs::read_dir(cache_dir().join("roots")).ok().map(|d| {
-        d.map(|e| {
-            let p = e.unwrap().path();
-            let m = std::fs::metadata(&p).unwrap();
-            (p, m.len(), m.modified().unwrap())
-        })
-        .collect::<Vec<_>>()
-    });
-    if root_cache.is_some() {
-        assert_eq!(root_cache, root_cache_after, "the cached root is unchanged");
-    }
+    assert_eq!(root_cache, cached_roots(), "the cached root is unchanged");
 }
