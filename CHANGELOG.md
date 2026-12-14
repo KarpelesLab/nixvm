@@ -7,6 +7,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.18](https://github.com/KarpelesLab/nixvm/compare/v0.0.17...v0.0.18) - 2026-12-14
+
+### Other
+
+- Serve one-shot CI media from loopback instead of Wikimedia
+- Track ARM denormal flag differences across Mac models and document software CPUs
+- Use rsemu for every software CPU and retire the in-tree interpreters
+- Run the rsemu backend on the split CPU crates and share host RAM directly
+- Format restore diagnostics for the workspace rustfmt check
+- Finish preempted KVM exception gates before reusing a worker stack
+- Resume preempted KVM fault probes before checking for the guest fault
+- Keep Unix socket descriptors alive until the replacement confirms adoption
+- Accept the fixed loopback address during bubblewrap namespace setup
+- Exercise Docker bridges, durable volumes and 100 live updates with active TCP
+- Measure handoff through receiver activation and forward signals during teardown
+- Share tmpfs pages across updates and restore Docker overlay2 mount layers
+- Route isolated guest bridges and veth pairs through the VM network policy
+- Transfer active Wayland clients and keep PNG and VNC output through rollback and takeover
+- Supervise live updates from the original PID and keep VNC viewers connected
+- Preserve DRM scanout, graphics buffers and queued input across snapshots
+- Limit KVM toolchain installation to Ubuntu package sources
+- Compile shared RAM discard only on Linux to fix macOS Clippy
+- Keep frame adoption internal and test both RAM transfer paths
+- Verify shared RAM identity, rollback and page ownership across repeated upgrades
+- Pass shared guest RAM by file descriptor during live updates
+- Report receiver failures to controllers and release KVM in the waiting process
+- Document live updates and exercise Docker across a four-vCPU takeover
+- Complete replacement setup before takeover and restore host mounts on fullrust
+- Update running VMs over the local management channel
+- Transfer live host TCP and UDP endpoints with quiesced guest state
+- Stage verified release binaries until a live replacement is ready
+- Let a rewound blocking syscall handle signals before entering the handler
+- Exercise Docker storage and namespace isolation across live VM restore
+- Exercise repeated ARM snapshots reliably under host load
+- Keep Docker volume metadata coherent and enforce recursive read-only binds
+- Apply network permissions and routing in the socket namespace
+- Save namespace handles and nsfs mounts used by live Docker containers
+- Preserve runc device policies across checkpoints and reject incomplete restores
+- Run ARM Azusa queries in CI and satisfy Clippy for the tunnel test
+- Wake edge-triggered listeners for each new connection
+- Carry pending futex wakes across consecutive VM snapshots
+- Exercise concurrent Docker containers and non-root exec on multiple vCPUs
+- Resume pktkit TCP streams and UDP endpoints across VM snapshots
+- Check setgroups policy writes against the target user namespace
+- Resolve procfs in the calling task and enforce PID visibility on each vCPU
+- Keep mount layers and cgroup delegation isolated across namespaces
+- Preserve active alternate signal frames during nested delivery
+- Keep Linux alternate signal stacks private to each new thread
+- Document tested Docker limits and non-root docker exec usage
+- Retry proc fd readlinks while the target file table is in use on another CPU
+- Retry parked writers when host output drains during a scheduler sweep
+- Exercise Docker Engine in an offline guest with a disposable shell
+- Preserve inherited mount restrictions through binds and stacked moves
+- Honor read-only guest mounts and let sendfile read cgroup controls
+- Pin nsfs bind mounts and deliver orphan exits to containerd subreapers
+- Run OCI bundles with guest cgroup device policies and working stdio
+- Preserve shared files across mount changes and support runc procfs operations
+- Answer RTM_GETLINK by name or index inside the socket network namespace
+- Expose --no-workdir to run a guest without the implicit writable host share
+
 ## [0.0.17](https://github.com/KarpelesLab/nixvm/compare/v0.0.16...v0.0.17) - 2026-12-13
 
 ### Other
