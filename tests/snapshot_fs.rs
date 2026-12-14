@@ -238,11 +238,8 @@ fn an_azusa_root_restores_with_its_packages() {
             assert_eq!(need.kind, "apkg");
             assert!(need.what.contains("sys-apps.busybox.core."), "{need:?}");
             for (target, b) in backends() {
-                // (glibc's loader saves registers with XSAVEC where it's
-                // told of it, which the interpreter lacks: KVM's baseline
-                // model hides it.)
-                // The interpreter's guest could see RDRAND and RDTSCP, which
-                // KVM's baseline model hides: forced past that check.
+                // rsemu reports RDRAND, RDTSCP and XSAVE extensions
+                // that the portable KVM model masks.
                 let forced = from == "rsemu" && target == "kvm";
                 let opts = RestoreOptions::default().backend(b).force(forced);
                 let (code, got) = restore_and_run(&snap, opts);

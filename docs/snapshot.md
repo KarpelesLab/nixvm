@@ -4,7 +4,7 @@ A snapshot is a machine's whole guest-visible state — every task's registers
 and kernel state, its memory, its descriptors, the in-memory filesystems —
 written to a byte stream. Restoring it builds a machine that carries on
 exactly where the first one was: in the same process, in another one, on
-another backend (KVM, nixvm's interpreter, rsemu, HVF), on another host or
+another backend (KVM, rsemu or HVF), on another host or
 OS, with another number of CPUs or amount of RAM, and with a later nixvm.
 
 Uses:
@@ -64,8 +64,7 @@ nixvm's schedulers already have such points: between two slices every task is
     top of their loop (every task is home there);
   * the SMP scheduler stops dispatching, **kicks** every vcpu that is out
     (`Vcpu::kicker`: a signal at the KVM thread, `hv_vcpus_exit` for HVF, a
-    flag rsemu's loop checks; the built-in interpreters return within their
-    step budget anyway), waits for every slice to come home, then takes it;
+    flag checked by rsemu between execution budgets), waits for every slice to come home, then takes it;
   * an idle scheduler sleeping toward a guest timer is woken by the request
     (`SnapCtl::idle_wait`), so a request is served within about one
     scheduling quantum (10 ms) of a running guest.
@@ -142,9 +141,7 @@ restartable. Quiescing (`Kernel::quiesce_tasks`) finishes the job, per task:
      pc back on the 2-byte `syscall` (the `svc`: 4 bytes, 2 in Thumb), `rax`
      (`x8`, AArch32 `r7`) still the number — exactly Linux's `-ERESTARTSYS`
      rewind. Re-executing it issues the call again. (KVM: from its `hlt;
-     sysretq` trampoline, with the user flags from `r11`; rsemu, both ARM
-     cores, and HVF: forget it was trapped, the pc is still on it; nixvm's
-     interpreters: already there.)
+     sysretq` trampoline, with the user flags from `r11`; rsemu and HVF clear the pending trap with the PC still on the instruction.)
    * An answered call whose `sysretq` hasn't run (KVM) is completed.
    * A KVM vcpu stopped inside an exception trampoline, or with an event
      being injected, is `Busy`: the request is retried at the next stop.
@@ -237,10 +234,14 @@ QEMU's `-cpu` models for migration pools. For aarch64 the manifest holds
 the ID registers the guest reads (`MIDR`, `ID_AA64PFR0/ISAR0/ISAR1/MMFR2`),
 compared field by field (the signed `FP`/`AdvSIMD` as signed; the exception
 level fields and `MIDR` don't count), and a refusal names the fields
-(`ID_AA64ISAR0_EL1.AES = 2 (have 0)`). `NIXVM_CPU=baseline` gives an aarch64
-guest on nixvm's interpreter or HVF `CpuFeatures::BASELINE` — rsemu's part:
-Armv8.0 FP/AdvSIMD, CRC32, LSE — in its hwcaps, `cpuinfo` and EL0 ID
-register reads alike, so its snapshots restore on rsemu too.
+(`ID_AA64ISAR0_EL1.AES = 2 (have 0)`). `NIXVM_CPU=baseline` limits AArch64 guests on
+both rsemu and HVF to FP, Advanced SIMD, CRC32 and LSE for migration.
+On x86, rsemu reports its own CPUID, including RDRAND, RDTSCP and
+XSAVE variants. A KVM destination using the narrower baseline can
+therefore refuse a snapshot taken on rsemu.
+
+Private anonymous zero pages left out of the snapshot share read-only
+backing when a CPU first reads them. The first store gets a private page.
 
 ### 3.3 The vDSO and the vvar page
 
@@ -323,8 +324,7 @@ is the x86-64 `CpuImage` (the 32-bit registers are the low halves; `cs` is
   `[vvar]` page under it is mapped to the restoring machine's clock page. Its
   `__kernel_vsyscall` fast entry is made the restoring CPU's
   (`vdso32::repatch_fast_entry`): an AMD CPU has `syscall` in compatibility
-  mode and no `sysenter`, an Intel one the other way round, and the
-  interpreters and rsemu are Intel-like. A thread stopped between the entry's
+  mode and no `sysenter`, an Intel one the other way round, and rsemu uses the Intel convention. A thread stopped between the entry's
   two instructions is put back on the first.
 * **System calls** quiesce like 64-bit ones: a blocked `int $0x80` is rewound
   onto it; a fast entry (which every backend turns into the vDSO's `int
@@ -335,7 +335,7 @@ is the x86-64 `CpuImage` (the 32-bit registers are the low halves; `cs` is
 * x87/SSE/AVX state is the same `XSAVE` image; 32-bit signal frames are in
   the guest's memory and the kernel keeps nothing of them beside it.
 
-Backends: KVM, nixvm's x86 interpreter and rsemu all run i386 tasks and
+KVM and rsemu both run i386 tasks and
 restore each other's (`an_i386_program_restores_on_each_x86_backend`,
 `an_i386_program_quiesced_over_and_over_changes_nothing`: threads with GDT
 TLS, an LDT segment in `%fs`, x87/SSE across `int $0x80`, a handler asleep
@@ -585,7 +585,7 @@ Stop-and-copy only. **Pre-copy** (future work): send memory while the
 guest runs, then stop it for a short final round of the pages dirtied
 meanwhile. It needs dirty-page tracking (write-protect and fault on the
 hardware backends — KVM's dirty log, HVF's protections — and a dirty bitmap
-in the interpreters' and rsemu's store paths), a `PAGES` stream sent in
+in rsemu's store paths), a `PAGES` stream sent in
 rounds (the format already lets a later chunk overwrite an earlier page;
 a reader applies them in order), and the non-memory state (tasks,
 descriptors, filesystems) in the final round only. The memory resize hooks
@@ -615,7 +615,7 @@ area in § 9.
 | comm, exe, cmdline, auxv, `rseq`, robust list, personality, dumpable, pdeathsig, no_new_privs | plain | done |
 | run state: running, stopped (+ continued/reported latches), zombie (exit cause) | `RunImage` | done |
 | ptrace: tracer, options, `SEIZE`/`INTERRUPT`/`LISTEN` latches, the stop (signal, syscall entry/exit, seccomp, event, group) and how far the call it stopped in got, registers the tracer changed, event message, siginfo, injected signal; a pending single step (armed from a user-mode stop, or from a syscall's entry stop: it traps as the call returns, after a restore too — `an_armed_single_step_traps_after_a_restore`) | `PtraceImage`; run state `traced`; the call is issued again on resume and picks up where it was (as any blocked call) | done |
-| x86 debug registers (`DR0`–`DR3`, virtual `DR6`, `DR7`) | `DebugRegsImage`, loaded into the new vcpu; refused at restore by a backend without them (rsemu) | done |
+| x86 debug registers (`DR0`–`DR3`, virtual `DR6`, `DR7`) | `DebugRegsImage`, restored on both KVM and rsemu | done |
 | seccomp: strict mode, filters (stacked, inherited, `TSYNC`'d: shared by identity), `actions_logged` | `SeccompImage`, programs verbatim (checked again on restore) | done |
 | seccomp user-notification listeners (`NEW_LISTENER` filters, notifications in flight) | — | refused |
 | namespaces (pid, user, mount, uts, ipc, net, time, cgroup): each task's (and `pid_for_children`, `time_for_children`), the last id given | `NsImage::tasks`, `next_ns_id` | done |
@@ -634,7 +634,7 @@ area in § 9.
 | `restart_syscall` blocks (a sleep a handler cut short), a stop in signal delivery | time left + the call; plain | done |
 | FIFO open waits, SysV semaphore waits | restart record / re-issued (area ipc) | done |
 | vfork | nixvm's vfork copies; nothing to do | done |
-| registers: x86-64, aarch64, AArch32 (§ 3.1) | `CpuImage` | done (tested across the interpreter and rsemu for aarch64, on rsemu for armv7; HVF compile-checked only) |
+| registers: x86-64, aarch64, AArch32 (§ 3.1) | `CpuImage` | done (tested on rsemu for AArch64 and ARMv7 and across KVM and rsemu for x86) |
 | AArch32 exclusive monitor | cleared at quiesce (§ 3.1) | done |
 
 ### Memory (area: memory)
@@ -906,7 +906,7 @@ past a screen).
 | **network** | in-VM sockets, host connections reset, listeners re-bound | `src/kernel/net.rs`, `src/kernel/net/`, `src/kernel/egress*` |
 | **namespaces** | pid/user/mount/uts/ipc/net/time/cgroup namespaces, mount tables, cgroups — done (round 2) | `src/kernel/{ns,pidns,userns,cgroup}.rs`, `src/fs/{mount,cgroupfs}.rs`, `src/kernel/snapshot/ns.rs` |
 | **clocks** | monotonic offset everywhere, vDSO image carried in the snapshot (done) | `src/kernel/time.rs`, `src/clock.rs`, `src/vcpu/{vdso,ctrl}.rs` |
-| **arm** | aarch64 `CpuImage` (HVF, interpreter, rsemu), AArch32 tasks, aarch64 CPU models — done (round 2) | `src/vcpu/{hvf,interp,rsemu}/`, `src/vcpu/features.rs`, `src/kernel/snapshot/arm.rs`, `tests/snapshot_arm/` |
+| **arm** | aarch64 `CpuImage` (HVF, rsemu), AArch32 tasks, aarch64 CPU models — done (round 2) | `src/vcpu/{hvf,rsemu}/`, `src/vcpu/features.rs`, `src/kernel/snapshot/arm.rs`, `tests/snapshot_arm/` |
 | **x86-compat** | i386 tasks, LDT, vDSO32 (done) | `src/vcpu/{kvm,interp_x86}`, `src/vcpu/vdso32*` |
 | **debug** | ptrace, debug registers | `src/kernel/{ptrace,hwbp}.rs` |
 | **security** | seccomp | `src/kernel/seccomp.rs` |

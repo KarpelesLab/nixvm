@@ -4,11 +4,11 @@
 //! compute run on the AArch32 core of rsemu — chosen by the backend
 //! selection itself, from PID 1's `EM_ARM` header, with nothing asking for it.
 //!
-//! Needs the `images` and `rsemu` features and a network; skips itself with a
+//! Needs the `images` feature and a network; skips itself with a
 //! "skipping" message otherwise (CI's armv7 job checks it doesn't):
 //!
 //! ```text
-//! cargo test --release --features images,rsemu --test arm32 -- --nocapture
+//! cargo test --release --features images --test arm32 -- --nocapture
 //! ```
 #![cfg(feature = "images")]
 

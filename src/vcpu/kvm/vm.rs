@@ -467,10 +467,7 @@ mod tests {
     use super::*;
     use crate::vcpu::features::X86Cpuid;
 
-    /// The baseline model hides the `XSAVE` variants and state components
-    /// the interpreter lacks (a host with AVX-512 and `XSAVEC`, say), so
-    /// glibc's loader doesn't save with `XSAVEC` on KVM and SIGILL after a
-    /// restore on the interpreter.
+    /// The portable model keeps the original XSAVE component mask.
     #[test]
     fn the_baseline_model_masks_leaf_0xd() {
         let mut c = Box::new(sys::kvm_cpuid2::default());

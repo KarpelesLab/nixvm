@@ -83,8 +83,7 @@ Design rules carried from univdreams:
 | macOS / arm64     | HVF     | arm64          | 1     |
 | Linux / arm64     | KVM     | arm64          | 10    |
 | Linux / x86-64    | KVM     | x86-64         | 10    |
-| anywhere          | interp  | arm64 / x86-64 | 10    |
-| anywhere          | rsemu   | arm64 + 32-bit ARM (armv7/armv6) | 10 |
+| anywhere          | rsemu   | AArch64, ARMv7/ARMv6, x86-64 and i386 | 10 |
 
 The primary development target is **macOS/arm64 + HVF + arm64 Alpine**.
 
@@ -670,15 +669,14 @@ Second and third backends, and the second guest arch.
   and `armv6`). Programs run as Linux/arm64 runs them: AArch32 EL0 tasks of
   an aarch64 guest (`EM_ARM` loading, the ARM EABI syscall table, ARM signal
   frames, `[vectors]` kuser helpers, `PER_LINUX32`'s `armv8l`). The CPU is
-  the A-profile core of the `rsemu` crate (`vcpu::rsemu`, feature `rsemu`,
-  in the release binaries): ARMv7-A, ARM and Thumb-2, VFPv3-D32.
+  the A-profile core of `rsemu-cpu-arm` in every build: ARMv7-A, ARM and Thumb-2, VFPv3-D32.
   `vcpu::select_for` starts a guest whose PID 1 is `EM_ARM` (or whose image
-  is `linux/arm`) on it without being asked; `NIXVM_INTERP=nixvm` opts out.
+  is `linux/arm`) on it automatically.
   Not done: NEON (not advertised in `AT_HWCAP`), the ARMv8 AArch32
   instructions (`lda`/`stl` and friends, crypto, CRC32), speed (rsemu
   interprets; no AArch32 on HVF/KVM, which would need an arm64 host whose
   CPU has EL0 AArch32), and mixed guests: the backend is picked once per
-  VM, so a 64-bit PID 1 on HVF/KVM/nixvm's interpreter that `execve`s an
+  VM, so a 64-bit PID 1 on HVF that `execve`s an
   ARM program gets `ENOEXEC` (`NIXVM_INTERP=rsemu` starts it on rsemu,
   which runs both).
 - x86-64 guest ABI adapter: the syscall table is fully populated

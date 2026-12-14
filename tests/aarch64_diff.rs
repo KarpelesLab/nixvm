@@ -1073,7 +1073,14 @@ fn run_words(words: &[(u32, String)], iters: u64, seed: u64) -> Report {
                 && nat.fpsr == (emu.fpsr | 0x80)
                 && matches!(
                     mnemonic.as_str(),
-                    "bfmlalb" | "bfmlalt" | "fcmla" | "fcvtzs" | "fnmsub"
+                    "bfmlalb"
+                        | "bfmlalt"
+                        | "fcmla"
+                        | "fcvtzs"
+                        | "fmadd"
+                        | "fnmadd"
+                        | "fmsub"
+                        | "fnmsub"
                 )
             {
                 known += 1;

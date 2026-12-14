@@ -650,7 +650,7 @@ pub(crate) mod tests {
         (r(0), r(3), r(6), r(2))
     }
 
-    /// What a KVM guest may have used that the interpreter lacks includes
+    /// What a KVM guest may have used beyond the legacy model includes
     /// the `XSAVE` variants and state components (leaf `0xD`).
     #[test]
     fn missing_x86_features_include_leaf_0xd() {
@@ -723,7 +723,7 @@ pub(crate) mod tests {
         assert_eq!(c.el0_id_register(sysreg(3, 3, 4, 2, 0)), None); // NZCV
     }
 
-    /// A bare FP + SIMD + CRC32 + LSE part (rsemu's): no crypto, no half
+    /// A bare FP + SIMD + CRC32 + LSE part: no crypto, no half
     /// precision, nothing from ISAR1.
     #[test]
     fn narrow_part_derives_narrow_hwcaps() {

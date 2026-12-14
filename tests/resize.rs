@@ -2,14 +2,13 @@
 //! while a multithreaded guest program (`tests/guest/resize.c`) checks what it
 //! sees of them at each step — `cpu/online`, `/proc/cpuinfo`, `/proc/stat`,
 //! `sched_getaffinity`, `getcpu`, `sysinfo`, `/proc/meminfo` — and that its
-//! threads keep computing right. On KVM, on nixvm's interpreter, and on
-//! rsemu's x86 core in a build with the `rsemu` feature.
+//! threads keep computing. Runs on KVM where available and on rsemu.
 //!
 //! Needs `gcc` with static libraries on an x86-64 Linux host; it skips itself
 //! otherwise, printing why. On a Mac (arm64) the guest is an aarch64 one,
 //! built by the compiler `NIXVM_AARCH64_CC` names, run on Hypervisor.framework
 //! (with `NIXVM_HVF=1`, in a binary signed with the hypervisor entitlement:
-//! `scripts/hvf-itest.sh` does both), nixvm's interpreter and rsemu's
+//! `scripts/hvf-itest.sh` does both) and on rsemu's
 //! AArch64 core.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),

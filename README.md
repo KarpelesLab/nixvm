@@ -77,8 +77,8 @@ See [ROADMAP.md](ROADMAP.md) for the phased plan and what's next.
 
 | Area | Status |
 | --- | --- |
-| **Guest architectures** | aarch64 (interpreter, primary target); x86-64 (interpreter, growing); 32-bit ARM — armv7/armv6 programs as AArch32 tasks of an aarch64 guest, on rsemu ([details](#32-bit-arm-armv7-armv6)) |
-| **Execution backends** | software interpreter — **working** (portable, CI-tested). HVF (macOS/arm64) — **runs a real Alpine userland on hardware** (guest at EL0 with the MMU on over its own arm64 page tables, every exception handed to the host through an EL1 vector page of `hvc`s, SMP, preemption and signals into syscall-free loops); needs a codesigned binary (`scripts/hvf-test.sh`). KVM (Linux/x86-64) — **runs a real static glibc binary end-to-end on hardware** (guest at CPL3 in long mode over fixed identity page tables, `syscall` → `LSTAR` trampoline → `KVM_EXIT_HLT`); no entitlement needed, its tests run under plain `cargo test` wherever `/dev/kvm` is accessible and skip elsewhere. rsemu (feature `rsemu`) — rsemu's AArch64 and AArch32 cores as a vcpu: **runs 32-bit ARM Alpine** (picked automatically for a 32-bit ARM PID 1; `NIXVM_INTERP=rsemu` for any aarch64 guest). `vcpu::select` prefers hardware and falls back to the interpreter (`NIXVM_INTERP=1` forces it); dynamic linking + multi-process on the hardware backends are the follow-up. KVM/arm64 — not started. |
+| **Guest architectures** | AArch64 and x86-64, including [32-bit ARM](#32-bit-arm-armv7-armv6) and i386 programs |
+| **Execution backends** | KVM on Linux/x86-64 and Hypervisor.framework on entitled macOS/arm64 hosts accelerate matching guests. [rsemu](docs/rsemu-parity.md) supplies every software CPU, including WebAssembly. Set `NIXVM_INTERP=1` to force software execution. |
 | **ELF loading** | static (`ET_EXEC`), static-PIE (`ET_DYN` with `R_*_RELATIVE`/`R_*_IRELATIVE` fixups), and **dynamic linking** (`PT_INTERP` → `ld-musl`, file-backed `mmap` of `.so`s) — working; real Alpine boots on the interpreter. |
 | **Processes & threads** | `clone`/`fork`/`execve`/`wait4`/`exit(_group)`; `CLONE_VM`+`CLONE_THREAD` shared-address-space threads; real `futex` WAIT/WAKE parking |
 | **SMP scheduler** | a pool of `ncpus` host worker threads run guest compute in parallel; syscalls are serviced serially on the main thread (a big-kernel-lock model, `Kernel::set_ncpus`/`NIXVM_CPUS`) |
@@ -89,7 +89,7 @@ See [ROADMAP.md](ROADMAP.md) for the phased plan and what's next.
 | **Docker/OCI images** | pull from any registry (Docker Hub, GHCR, Quay, GCR, a mirror; anonymous or with credentials) or load a `docker save` / OCI layout archive, flatten the layers (whiteouts, opaque dirs) and run the entrypoint as `docker run` would — no daemon. CLI, library and wasm ([details](#run-docker-images)) |
 | **GUI apps** | a built-in Wayland compositor (`--display WxH`): foot, GTK 3, weston clients and Chromium run with no compositor in the guest, and X11 apps through the root's Xwayland (`--x11`) ([details](#gui-apps-the-built-in-wayland-display)); or KMS and evdev devices (`--kms WxH`) for the guest's own weston or Xorg ([details](#gui-the-guests-own-display-server-kms-and-evdev)) |
 | **Sound** | an ALSA card (`--sound`): `/dev/snd` control, PCM and timer devices with the kernel ioctl ABI; aplay, amixer, arecord and PulseAudio play and record, heard over VNC ([details](#sound-an-alsa-card)) |
-| **Browser demo (wasm)** | working — [**live demo**](https://karpeleslab.github.io/nixvm/): `wasm32-unknown-unknown` + interpreter, built and deployed to GitHub Pages by CI on every push to `main` ([details](#try-it-in-your-browser)) |
+| **Browser demo (wasm)** | working — [**live demo**](https://karpeleslab.github.io/nixvm/): `wasm32-unknown-unknown` + interpreter, built and deployed to GitHub Pages by CI on every push to `master` ([details](#try-it-in-your-browser)) |
 
 The syscall dispatch table in `src/kernel/mod.rs` is broad: process/thread
 lifecycle (incl. `waitid`/`clone3`/`execveat`), sessions & process groups
@@ -199,7 +199,7 @@ Useful environment variables (both harnesses):
   index open (or, with the host's own `/pkg/main`, its probe and the
   resolution of the root's packages), root and mounts, VM setup, guest run
   and teardown, and `/pkg/main` lookup and read counters — and the CPU
-  backend the run got (`backend: kvm`, or e.g. `backend: interp-x86 (kvm:
+  backend the run got (`backend: kvm`, or e.g. `backend: rsemu (kvm:
   /dev/kvm: permission denied)`).
 - `NIXVM_CACHE=DIR` — where images (`DIR/images`) and AzusaOS packages and
   root snapshots (`DIR/apkg`) are cached. By default `~/.nixvm`; when the
@@ -212,17 +212,10 @@ Useful environment variables (both harnesses):
 - `NIXVM_SYSCALL_STATS=1` — at exit, print each syscall's count and host
   time, page faults by kind (file, anonymous, copy-on-write) and file blocks
   read in, sorted by time. Costs one atomic load per hook when off.
-- `NIXVM_INTERP=1` — skip the hardware-backend probe in `vcpu::select` and run
-  on the software interpreter (a debugging/parity escape hatch). Without it,
-  a `/dev/kvm` this user can't open (not in the `kvm` group: fix with
-  `usermod -aG kvm <user>` and a new login) silently means the interpreter,
-  10–30× slower, so the `nixvm` CLI warns about it once on stderr;
-  `NIXVM_INTERP=1` silences that. No `/dev/kvm` at all (a container, a VM
-  without nested virtualization) is not warned about (`NIXVM_TIMING=1` says
-  so). `rsemu` runs
-  an aarch64 guest on rsemu's cores instead (a build with the `rsemu`
-  feature; it also runs 32-bit ARM programs, which start on it unasked), and
-  `nixvm` names nixvm's own interpreter even for a 32-bit ARM PID 1.
+- `NIXVM_INTERP=1` forces rsemu and skips the hardware probes. The values
+  `rsemu` and `nixvm` remain aliases. The CLI warns if KVM is present but
+  inaccessible unless software execution was requested. Use
+  `NIXVM_TIMING=1` to see which backend ran the guest.
 - `NIXVM_NET=host` — enable host-passthrough network egress: guest sockets to
   routable addresses reach the real internet via host sockets (native only;
   off by default = loopback-only). Lets `apk`/`wget`/`curl` fetch from the
@@ -340,7 +333,7 @@ digest pins what you get.
 `oci::Platform::ArmV7` (`linux/arm/v7`, falling back to an unmarked `arm`
 build, then `v6`) or `Platform::ArmV6`; `image::ALPINE`'s index has both. Such
 a root boots on an aarch64 guest whose `EM_ARM` programs run as 32-bit tasks
-on rsemu's AArch32 core (the `rsemu` feature, [32-bit ARM](#32-bit-arm-armv7-armv6)),
+on rsemu's AArch32 core (see [32-bit ARM](#32-bit-arm-armv7-armv6)),
 chosen automatically when PID 1 is one.
 
 `fs::Overlay::persistent` puts a host directory under the image as its
@@ -679,7 +672,7 @@ AzusaOS's `linux.arm` database has only apkg itself (`apkg-ctl`), no
 root to boot.
 
 ```sh
-cargo build --release --features oci,fetch,rsemu
+cargo build --release --features oci,fetch
 target/release/nixvm run --image alpine:3.22 --arch armv7 -- uname -m   # armv8l
 ```
 
@@ -688,20 +681,15 @@ target/release/nixvm run --image alpine:3.22 --arch armv7 -- uname -m   # armv8l
 32-bit ARM programs (`EM_ARM`: armhf/armv7, armv6) run the way Linux/arm64
 runs them: as AArch32 tasks of an aarch64 guest, with the ARM EABI system
 calls, signal frames, `[vectors]` kuser helpers and `uname -m` of `armv8l`.
-Their CPU is the A-profile core of [rsemu](https://crates.io/crates/rsemu)
-(a Cortex-A9: ARMv7-A, ARM and Thumb-2, VFPv3-D32), a backend that needs the
-`rsemu` feature — the release binaries have it; a build without it says
-"this nixvm was built without the `rsemu` feature, which runs 32-bit ARM
-programs".
+The A-profile core of [rsemu-cpu-arm](https://crates.io/crates/rsemu-cpu-arm)
+models a Cortex-A9 with ARMv7-A, ARM and Thumb-2, and VFPv3-D32. Every build
+includes this core.
 
-- **Backend choice**: a guest whose PID 1 is a 32-bit ARM program (or whose
-  image is a `linux/arm` one: `--arch armv7`, `Platform::ArmV7`) starts on
-  rsemu by itself, in the CLI, `Sandbox` and `Vm` alike. `NIXVM_INTERP=nixvm`
-  asks for nixvm's own interpreter instead (which refuses the program).
-- **Mixed guests**: the backend is chosen once, for the whole VM. A 64-bit
-  guest started on HVF, KVM or nixvm's interpreter that later `execve`s a
-  32-bit ARM program gets `ENOEXEC` for it; start it with
-  `NIXVM_INTERP=rsemu`, whose cores run both.
+- A 32-bit ARM PID 1 or a `linux/arm` image automatically selects rsemu
+  through the CLI, `Sandbox` and `Vm`.
+- The VM chooses its backend once. If an AArch64 program will launch
+  32-bit ARM programs later, start it with `NIXVM_INTERP=1` on HVF hosts.
+  HVF returns `ENOEXEC` for these programs.
 - **Not supported**: NEON (Advanced SIMD; `/proc/cpuinfo` and `AT_HWCAP` don't
   offer it, and `/proc/cpuinfo` says `CPU architecture: 7`, since 8 implies
   NEON to probes like nettle's, so armhf builds that probe for it take their

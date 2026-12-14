@@ -1,15 +1,11 @@
 //! The global exclusive monitor AArch32 vcpus share: `LDREX`/`STREX` across
 //! guest threads that run on different host threads at once.
 //!
-//! rsemu's A-profile core keeps the *local* monitor itself and asks a
-//! [`GlobalMonitor`] about the rest at three points: a load-exclusive marks,
-//! a store-exclusive checks (then stores), and every store reports itself
-//! afterwards. rsemu's own `SharedMonitor` is built for the cores of one
-//! machine, stepped in turn: its store-exclusive is a check followed — later,
-//! outside any lock — by the store, so two cores on two host threads can both
-//! pass the check on one granule and both store (a lost update: two threads
-//! in one mutex), and its slots are claimed for good, where nixvm's threads
-//! come and go. This one differs in both:
+//! rsemu serializes exclusive operations on cores sharing a RAM address
+//! space. Each AArch32 vcpu here has a distinct 32-bit window implemented
+//! with `MemOps`. Its bus lock protects only that window. The global
+//! monitor below coordinates these windows across processes and resolves
+//! their aliases to physical pool frames.
 //!
 //! - **A passing store-exclusive holds a lock until its store lands.** The
 //!   check takes [`Exclusives::lock`]; the `observe_store` that follows the

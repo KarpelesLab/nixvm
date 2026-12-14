@@ -24,11 +24,10 @@
 //! # System calls
 //!
 //! `syscall`, `int $0x80` and `sysenter` exit (`SYSCALL` in the mask, vector
-//! 0x80 armed); the vcpu leaves the pc on the instruction, as nixvm's x86
-//! interpreter does, and [`Vcpu::set_syscall_ret`] steps over it. `sysenter`
+//! 0x80 armed); the vcpu leaves the pc on the instruction and [`Vcpu::set_syscall_ret`] steps over it. `sysenter`
 //! (the 32-bit vDSO's fast entry, the CPU being a `GenuineIntel` one) is
 //! turned into the `int $0x80` before the vDSO's landing pad, the sixth
-//! argument read from the user stack, as the interpreter does. `int $3` is
+//! argument read from the user stack. `int $3` is
 //! armed too, for `SIGTRAP`.
 //!
 //! # What the guest is told
@@ -58,7 +57,7 @@ use crate::vcpu::phys::PhysMem;
 use crate::vcpu::{CpuFeatures, Exit, GuestMemory, Kick, PtFormat, Vcpu, VcpuError};
 
 /// The part: rsemu's x86-64-v3 (AVX2, FMA, F16C, BMI1/2, `LZCNT`, `MOVBE`,
-/// XSAVE) — everything the core implements.
+/// XSAVE) with FSGSBASE disabled.
 pub(crate) const FEATURES: Features = {
     // The kernel tracks FS.base through arch_prctl, including across a
     // snapshot. Keep direct base writes disabled until it tracks them too.

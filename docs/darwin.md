@@ -50,9 +50,9 @@ nixvm run --root / -- ./ports                  # tests/darwin/ports.c
 nixvm run --root / -- ./events                 # tests/darwin/events.c
 ```
 
-(A build with `--features darwin,rsemu`, codesigned with
+(A build with `--features darwin`, codesigned with
 `tests/hvf.entitlements`; `NIXVM_DARWIN_ROOT=/ scripts/hvf-itest.sh
---features darwin,rsemu darwin` runs these as tests: `a_macos_root_runs_echo`,
+--features darwin darwin` runs these as tests: `a_macos_root_runs_echo`,
 `a_macos_root_runs_dispatch_tools`, `a_macos_root_runs_pipelines`,
 `a_macos_root_runs_the_command_line_tools`,
 `threads_and_dispatch_run_on_a_macos_root` and
@@ -90,10 +90,10 @@ What doesn't run yet, and why:
 Run one:
 
 ```text
-cargo build --features darwin,rsemu
+cargo build --features darwin
 nixvm run --root DIR -- /bin/prog        # DIR: a Darwin root (dyld at /usr/lib/dyld)
 NIXVM_DARWIN_TRACE=1 nixvm run --root DIR -- /bin/prog   # every call and its result
-cargo test --features darwin,rsemu --test darwin -- --nocapture
+cargo test --features darwin --test darwin -- --nocapture
 ```
 
 A call nixvm doesn't know fails with `ENOSYS` (XNU would send `SIGSYS`; a
@@ -175,9 +175,8 @@ system-call surface:
 | --- | --- | --- |
 | arm64, arm64e | HVF (macOS arm64 host) | runs: preferred whenever the binary is codesigned for the hypervisor (`darwin::backend`); `NIXVM_INTERP` picks rsemu instead |
 | arm64 | rsemu's AArch64 core (any host) | runs; `TPIDRRO_EL0` set by the kernel (`Vcpu::set_tls_ro`) |
-| arm64 | nixvm's aarch64 interpreter | not used: it reads `TPIDRRO_EL0` as 0, and new CPU work belongs in rsemu |
-| arm64e | rsemu | needs FEAT_PAuth from rsemu (below) |
-| x86-64 | KVM (Linux x86-64 host), rsemu x86 / nixvm x86 interpreter | later: `syscall` with the class in `rax` (`0x2000000` BSD, `0x1000000` Mach, `0x3000000` machdep, `CF` errors), `gs`-based TSD (`thread_fast_set_cthread_self`), the x86-64 commpage at `0x7FFFFFE00000` |
+| arm64e | rsemu | requires pointer authentication integration (below) |
+| x86-64 | KVM (Linux x86-64 host), rsemu x86 | later: `syscall` with the class in `rax` (`0x2000000` BSD, `0x1000000` Mach, `0x3000000` machdep, `CF` errors), `gs`-based TSD (`thread_fast_set_cthread_self`), the x86-64 commpage at `0x7FFFFFE00000` |
 
 The x86-64 slice of the system binaries has no pointer authentication, so
 **x86-64 Darwin on KVM is the shortest way to a real macOS userland on a
@@ -218,13 +217,10 @@ buffer, its own `hv_vcpu` on a thread of its own) with the keys asked
 for; the HVF test `pointer_authentication_signs_with_the_keys_given`
 checks that what it computes is what a task's own `PACIA` computes.
 
-**rsemu and PAuth** (rsemu-cpu-arm 0.3, not on crates.io yet): its A64 core
-gets FEAT_PAuth/PAuth2/FPAC (QARMA5) with `set_pauth_keys`/
-`set_pauth_enables`. The seams are ready: `RsemuVcpu::set_pauth` sets the
-keys and enables (`Config::max()`), `Backend::pauth` says yes, and
-`pac_sign` gets an rsemu arm (a scratch core with the keys) — rsemu's
-algorithm is then the one both sides use. Until its MMU honours TBI, data
-accesses through tagged pointers would fault there.
+**Pointer authentication on rsemu** remains disabled. The ARM core
+supports pointer authentication, but nixvm still needs to set up keys
+for each task and use the same keys when signing pointers in the loader.
+Use HVF for arm64e.
 
 ### The Mach-O loader
 
@@ -607,8 +603,8 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   `probe.c` behind the stand-in `dyld.S` (the dyld contract, then each
   call's result, one line each). New calls get a line there.
 - Real userland: `NIXVM_DARWIN_ROOT=<root> cargo test --features
-  darwin,rsemu --test darwin` (on a Mac: `NIXVM_DARWIN_ROOT=/
-  scripts/hvf-itest.sh --features darwin,rsemu darwin`) runs `echo`, `ls /`,
+  darwin --test darwin` (on a Mac: `NIXVM_DARWIN_ROOT=/
+  scripts/hvf-itest.sh --features darwin darwin`) runs `echo`, `ls /`,
   `uname -a`, `sh -c`, then `sw_vers`, `date`, `find`, `plutil` and `perl`,
   shell pipelines and background jobs (`sh`, `bash`, `ls | wc`, `tr`,
   `sort`, `env`, `wait`), the Command Line Tools' shims (`make`, `python3`,

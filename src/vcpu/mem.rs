@@ -1,20 +1,10 @@
 //! Guest memory: one process's virtual address space over the shared pool.
 //!
-//! Phase 3 of the MMU refactor replaced the flat, identity-mapped backing with a
-//! *real* MMU model. Guest RAM is one shared pool of physical frames
-//! (`super::phys::PhysMem`) registered as a single KVM memslot; each process
-//! owns a 4-level page-table tree (`super::pagetable::AddrSpace`, its own
-//! `CR3`/`TTBR0`) over that pool, in its guest architecture's descriptor format
-//! ([`GuestMemory::set_guest_arch`]). A [`GuestMemory`] bundles the two together plus the
-//! per-page bookkeeping the kernel and loader need.
-//!
-//! The public surface is unchanged from the flat model — `read`/`write`/`map`/
-//! `protect`/`unmap`/`fork`/`write_init`/… — so the kernel, loader, and
-//! interpreter call it exactly as before; only the internals now translate every
-//! access through the page tables and copy to/from the pool. Protection is
-//! enforced by the page tables (the same tables the KVM hardware walker uses), so
-//! a write to a read-only page, a fetch from an NX page, or a store to a
-//! copy-on-write page all fault identically under the interpreter and under KVM.
+//! Each process owns a four-level page table in the guest architecture's
+//! descriptor format. KVM, HVF and rsemu use the same physical pool as
+//! the kernel and loader. CPU writes to read-only pages, instruction
+//! fetches from NX pages and writes to copy-on-write pages all fault
+//! through the CPU's translation path.
 //!
 //! Copy-on-write: [`GuestMemory::fork`] shares every mapped frame read-only with
 //! the child (via `AddrSpace::fork_cow`); the first write on either side
