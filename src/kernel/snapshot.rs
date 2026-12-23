@@ -3333,14 +3333,16 @@ impl Kernel {
 
         // Address spaces, all over one pool of RAM.
         // What it holds must fit, with room for page tables.
+        // (A manifest can claim any size: the sum saturates.)
         let need = manifest.resident_bytes;
+        let need = need.saturating_add(need / 64 + (4 << 20));
         let have = resources.memory();
         // The shared allocator checks exact frame occupancy and reserves
         // space for tables. Only streamed restores need an estimate.
-        if !shared && need != 0 && have < need + need / 64 + (4 << 20) {
+        if !shared && manifest.resident_bytes != 0 && have < need {
             return Err(SnapshotError::Incompatible(format!(
                 "it needs at least {} MiB of guest memory, more than the {} MiB it's restored with",
-                (need + need / 64 + (4 << 20)).div_ceil(1 << 20),
+                need.div_ceil(1 << 20),
                 have >> 20
             )));
         }

@@ -1238,3 +1238,20 @@ fn a_counter_at_the_end_of_its_range_is_refused() {
         );
     }
 }
+
+/// A manifest can say the machine holds any amount of memory: the room
+/// asked for it (a little more than it) overflowed.
+#[test]
+fn a_manifest_of_more_memory_than_fits_a_number_is_refused() {
+    for resident in [u64::MAX, u64::MAX - (4 << 20), 1 << 62] {
+        let bytes = edited(
+            seed("aarch64/0/"),
+            kind::MANIFEST,
+            |m: &mut img::Manifest| {
+                m.resident_bytes = resident;
+            },
+        );
+        let said = refusal(&bytes);
+        assert!(said.contains("of guest memory"), "{resident:#x}: {said}");
+    }
+}
