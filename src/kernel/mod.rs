@@ -10453,16 +10453,20 @@ impl Kernel {
     ) -> i64 {
         const CHUNK: u64 = 1 << 20;
         let mut total = 0u64;
+        // One buffer for the call (a new one a chunk, zeroed and filled, was
+        // most of what 2 GiB from a mapping nobody touched took).
+        let mut chunk = vec![0u8; count.min(CHUNK) as usize];
         loop {
             let want = (count - total).min(CHUNK);
-            let Ok(data) = mem.read_vec(buf.wrapping_add(total), want as usize) else {
+            let data = &mut chunk[..want as usize];
+            if mem.read(buf.wrapping_add(total), data).is_err() {
                 return if total > 0 {
                     total as i64
                 } else {
                     err(Errno::EFAULT)
                 };
-            };
-            let n = match self.vfs_write(vfs, path, off.saturating_add(total), &data) {
+            }
+            let n = match self.vfs_write(vfs, path, off.saturating_add(total), data) {
                 Ok(n) => n as u64,
                 Err(e) if total == 0 => return io_errno(&e),
                 Err(_) => break,

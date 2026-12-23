@@ -3200,7 +3200,7 @@ impl Gen {
     fn idiom(&mut self, task: u32) {
         const CWD: u64 = 0xffff_ffff_ffff_ff9c;
         let s = SCRATCH + 0xd000;
-        match self.rng.below(12) {
+        match self.rng.below(14) {
             // A program written to a file and run: the loader's input is
             // the guest's own.
             0 | 1 => {
@@ -3395,6 +3395,12 @@ impl Gen {
                 self.planned(task, "Mmap", [0, 0x3000, 3, share, 203, 0], Vec::new());
                 self.planned(task, "Ftruncate", [203, cut, 0, 0, 0, 0], Vec::new());
             }
+            // A reservation far larger than the machine, and calls that
+            // take all of it: as a buffer to write, send and read with, as
+            // a range to protect, advise, lock, sync, look at and move.
+            // What the host does for one is to cost what is there, not
+            // what the guest says.
+            11 | 12 => self.reservation(task),
             // A pty pair.
             _ => {
                 self.planned(
@@ -3417,6 +3423,115 @@ impl Gen {
                     vec![(s + 0x200, b"/dev/pts/0\0".to_vec())],
                 );
             }
+        }
+    }
+}
+
+/// What a planned call writes into guest memory first.
+type Pokes = Vec<(u64, Vec<u8>)>;
+
+impl Gen {
+    /// See [`Gen::idiom`]: a reservation, and calls over the whole of it.
+    fn reservation(&mut self, task: u32) {
+        let s = SCRATCH + 0xc000;
+        let at = 0x2_0000_0000 + 0x10_0000_0000 * self.rng.below(4);
+        let len = self.rng.pick(&[1u64 << 30, 1 << 32, 1 << 34, 1 << 36]);
+        // MAP_FIXED | MAP_NORESERVE | MAP_ANONYMOUS, private or shared.
+        let how = 0x4030 | self.rng.pick(&[1u64, 2, 2]);
+        let prot = self.rng.pick(&[3u64, 3, 3, 1, 0]);
+        self.planned(task, "Mmap", [at, len, prot, how, u64::MAX, 0], Vec::new());
+        self.maps.push((at, len));
+        // A page of it touched now and then, and a hole made in it.
+        if self.rng.chance(1, 2) {
+            let page = at + 0x1000 * self.rng.below(len / 0x1000);
+            self.planned(task, "Getrandom", [page, 64, 0, 0, 0, 0], Vec::new());
+        }
+        if self.rng.chance(1, 4) {
+            let page = at + 0x1000 * self.rng.below(len / 0x1000);
+            self.planned(task, "Munmap", [page, 0x1000, 0, 0, 0, 0], Vec::new());
+        }
+        let vec = [at, len, at, len].map(u64::to_le_bytes).concat();
+        let msg = {
+            // msghdr: no name, the two segments, no control.
+            let mut m = vec![0u8; 56];
+            m[16..24].copy_from_slice(&(s + 0x100).to_le_bytes());
+            m[24..32].copy_from_slice(&2u64.to_le_bytes());
+            m
+        };
+        for _ in 0..self.rng.range(2, 6) {
+            let fd = self.fd(K::Any);
+            let part = self.rng.pick(&[len, len, len / 2, 0x7fff_f000, 1 << 20]);
+            let dontwait = self.rng.pick(&[0x40u64, 0x40, 0x4040, 0]);
+            let (either, a, b) = (self.rng.chance(1, 2), self.rng.below(4), self.rng.below(24));
+            let none = Vec::new();
+            let (name, args, pokes): (&str, [u64; 6], Pokes) = match self.rng.below(20) {
+                0 => ("Write", [fd, at, part, 0, 0, 0], none),
+                1 => ("Read", [fd, at, part, 0, 0, 0], none),
+                2 => ("Sendto", [fd, at, part, dontwait, 0, 0], none),
+                3 => ("Recvfrom", [fd, at, part, dontwait, 0, 0], none),
+                4 => (
+                    if either { "Writev" } else { "Readv" },
+                    [fd, s + 0x100, 2, 0, 0, 0],
+                    vec![(s + 0x100, vec.clone())],
+                ),
+                5 => (
+                    if either { "Sendmsg" } else { "Recvmsg" },
+                    [fd, s, dontwait, 0, 0, 0],
+                    vec![(s, msg.clone()), (s + 0x100, vec.clone())],
+                ),
+                6 => (
+                    if either { "Pwrite64" } else { "Pread64" },
+                    [fd, at, part, [0, at, 1 << 40, 4096][a as usize], 0, 0],
+                    none,
+                ),
+                7 => ("Getrandom", [at, part, 0, 0, 0, 0], none),
+                8 => (
+                    "Mprotect",
+                    [at, part, [0, 1, 3, 7][a as usize], 0, 0, 0],
+                    none,
+                ),
+                // (Every advice Linux has a number for, and one it hasn't.)
+                9 | 10 => ("Madvise", [at, part, b + u64::from(b > 22), 0, 0, 0], none),
+                11 => (
+                    if either { "Mlock" } else { "Munlock" },
+                    [at, part, 0, 0, 0, 0],
+                    none,
+                ),
+                12 => ("Msync", [at, part, [1, 2, 4, 6][a as usize], 0, 0, 0], none),
+                13 => (
+                    "Mincore",
+                    [at, part, [s, at, HOLE, 0][a as usize], 0, 0, 0],
+                    none,
+                ),
+                14 => {
+                    // MREMAP_MAYMOVE, with FIXED or DONTUNMAP now and then.
+                    let flags = [1u64, 1, 3, 5][a as usize];
+                    let new = if either { part } else { 2 * part };
+                    (
+                        "Mremap",
+                        [at, part, new, flags, at + 0x8_0000_0000, 0],
+                        none,
+                    )
+                }
+                15 => (
+                    if either {
+                        "ProcessVmReadv"
+                    } else {
+                        "ProcessVmWritev"
+                    },
+                    [1, s + 0x100, 1, s + 0x110, 1, 0],
+                    vec![(s + 0x100, vec.clone())],
+                ),
+                16 => (
+                    "Mbind",
+                    [at, part, a, s, 2, 0],
+                    vec![(s, vec![1, 0, 0, 0, 0, 0, 0, 0])],
+                ),
+                17 => ("Mseal", [at, part, 0, 0, 0, 0], none),
+                18 => ("Clone", [0x11, 0, 0, 0, 0, 0], none),
+                _ => ("Munmap", [at, part, 0, 0, 0, 0], none),
+            };
+            self.planned(task, name, args, pokes);
         }
     }
 }
