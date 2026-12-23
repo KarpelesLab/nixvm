@@ -3155,11 +3155,20 @@ impl GuestMemory {
             // republish both sides' leaves writable so stores land in the shared
             // frame and each side sees the other's writes. These pages are eagerly
             // backed at mmap, so a frame always exists here.
-            for (p, _) in self.shared_anon.non_default() {
-                if self.mapped[p] {
-                    let va = self.base + (p as u64) * PAGE_SIZE;
-                    self.space.protect(va, self.prot[p], false, &self.phys);
-                    child.protect(va, self.prot[p], false, &self.phys);
+            //
+            // Only a page with a leaf has one to republish, so the leaves
+            // are what is walked, where any page is shared at all: a shared
+            // mapping costs a guest nothing until it is touched, and one of
+            // half the address space made each fork look at a hundred
+            // million pages that had none.
+            if let Some((first, end)) = self.shared_anon.span() {
+                let at = |p: usize| self.base + (p as u64) * PAGE_SIZE;
+                for va in self.space.leaves_in(at(first), at(end), &self.phys) {
+                    let p = ((va - self.base) / PAGE_SIZE) as usize;
+                    if self.shared_anon[p] && self.mapped[p] {
+                        self.space.protect(va, self.prot[p], false, &self.phys);
+                        child.protect(va, self.prot[p], false, &self.phys);
+                    }
                 }
             }
             // madvise fork policies: drop the child's leaf (its reference to
@@ -4055,6 +4064,37 @@ mod tests {
             baseline,
             "exec_reset returned all frames"
         );
+    }
+
+    /// A shared mapping costs nothing until it is touched, and a fork hands
+    /// on the pages that were: the ones on either side of 64 GiB of it that
+    /// nothing touched are still the parent's and the child's both.
+    #[test]
+    fn fork_shares_the_touched_pages_around_a_shared_reservation() {
+        let mut parent = GuestMemory::new_split(DEFAULT_GUEST_BASE, DEFAULT_GUEST_VSIZE, 1 << 20);
+        let (at, len) = (0x1_0000_0000u64, 64u64 << 30);
+        let reservation = FileMap {
+            obj: None,
+            pgoff: 0,
+            shared: true,
+            maywrite: true,
+            name: "reserved".into(),
+            dev: 0,
+            ino: 0,
+        };
+        parent.map_file(at, len, Prot::NONE, reservation).unwrap();
+        let touched = [at - PAGE_SIZE, at + len];
+        for va in touched {
+            parent.map_shared_anon(va, PAGE_SIZE, Prot::rw()).unwrap();
+            parent.write_u64(va, 100).unwrap();
+        }
+        let mut child = parent.fork();
+        for va in touched {
+            child.write_u64(va, 999).unwrap();
+            assert_eq!(parent.read_u64(va).unwrap(), 999, "{va:#x}");
+            parent.write_u64(va, 42).unwrap();
+            assert_eq!(child.read_u64(va).unwrap(), 42, "{va:#x}");
+        }
     }
 
     #[test]

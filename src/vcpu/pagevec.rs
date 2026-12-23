@@ -145,6 +145,21 @@ impl<T: Copy + PartialEq> PageVec<T> {
         }
     }
 
+    /// The pages `[first, end)` the chunks ever written lie in, if one was:
+    /// every page outside them holds the default.
+    pub(crate) fn span(&self) -> Option<(usize, usize)> {
+        let mut chunks = self.dirs.iter().enumerate().flat_map(|(d, dir)| {
+            dir.iter().flat_map(move |dir| {
+                dir.iter()
+                    .enumerate()
+                    .filter_map(move |(c, chunk)| chunk.as_ref().map(|_| d * DIR + c))
+            })
+        });
+        let first = chunks.next()?;
+        let last = chunks.last().unwrap_or(first);
+        Some((first * CHUNK, ((last + 1) * CHUNK).min(self.len)))
+    }
+
     /// The pages holding something other than the default, in order. Only
     /// visits chunks that exist, so it doesn't scan the whole address space.
     pub(crate) fn non_default(&self) -> impl Iterator<Item = (usize, T)> + '_ {
@@ -254,6 +269,16 @@ mod tests {
         assert_eq!(v.len(), CHUNK * 4);
         v[1] = 3;
         assert_eq!(v[1], 3);
+    }
+
+    #[test]
+    fn span_bounds_the_chunks_that_were_written() {
+        let mut v: PageVec<bool> = PageVec::new(DIR_PAGES + 4 * CHUNK - 7, false);
+        assert_eq!(v.span(), None);
+        v[CHUNK + 3] = true;
+        assert_eq!(v.span(), Some((CHUNK, 2 * CHUNK)));
+        v.fill(DIR_PAGES + 2 * CHUNK, DIR_PAGES + 4 * CHUNK - 7, true);
+        assert_eq!(v.span(), Some((CHUNK, DIR_PAGES + 4 * CHUNK - 7)));
     }
 
     #[test]

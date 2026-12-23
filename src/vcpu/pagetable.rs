@@ -500,6 +500,26 @@ impl AddrSpace {
         frames
     }
 
+    /// The pages of `[start, end)` (page-aligned) that have a leaf, in order:
+    /// one walk of the tree that skips what isn't there.
+    #[must_use]
+    pub fn leaves_in(&self, start: u64, end: u64, phys: &PhysMem) -> Vec<u64> {
+        let mut pages = Vec::new();
+        if self.pml4 != 0 && start < end {
+            let enc = Enc::of(phys);
+            leaves_subtree(
+                enc,
+                PML4_LEVEL,
+                self.pml4,
+                0,
+                (start, end),
+                phys,
+                &mut pages,
+            );
+        }
+        pages
+    }
+
     /// Create a copy-on-write child of this address space.
     ///
     /// The child gets fresh interior tables (its own PML4/PDPT/PD/PT frames) but
@@ -585,6 +605,34 @@ fn clone_subtree(
         }
     }
     Ok(())
+}
+
+/// [`AddrSpace::leaves_in`] for the part of `[start, end)` the table at
+/// `table_pa` (level `level`, mapping from `base`) covers.
+fn leaves_subtree(
+    enc: Enc,
+    level: u32,
+    table_pa: u64,
+    base: u64,
+    (start, end): (u64, u64),
+    phys: &PhysMem,
+    pages: &mut Vec<u64>,
+) {
+    let span = 1u64 << (12 + 9 * (level - 1));
+    let first = start.max(base).saturating_sub(base) / span;
+    let last = ((end.min(base + span * ENTRIES) - 1).saturating_sub(base) / span).min(ENTRIES - 1);
+    for idx in first..=last {
+        let e = AddrSpace::entry(phys, table_pa, idx);
+        if e & P == 0 {
+            continue;
+        }
+        let at = base + idx * span;
+        if level == 1 {
+            pages.push(at);
+        } else {
+            leaves_subtree(enc, level - 1, enc.addr(e), at, (start, end), phys, pages);
+        }
+    }
 }
 
 /// [`AddrSpace::unmap_range`] for the part of `[start, end)` the table at

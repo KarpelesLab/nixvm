@@ -1444,3 +1444,27 @@ fn a_send_from_a_reservation_copies_what_the_socket_takes() {
         assert!(rets[2] < 0, "{rets:?}");
     }
 }
+
+/// A fork looked at every page of the shared mappings, touched or not: of
+/// 512 GiB of one, which costs a guest one `mmap`, a hundred million pages
+/// that had nothing to hand on, for 22 seconds of a debug build's each
+/// fork (`syscalls_x86_64` seed 0x18f3f2af526d10e1). It costs the pages
+/// that are there.
+#[test]
+fn a_fork_with_a_shared_reservation_is_quick() {
+    for cfg in [X64, A64] {
+        let t0 = std::time::Instant::now();
+        // MAP_SHARED | MAP_FIXED | MAP_ANONYMOUS, PROT_NONE; clone(SIGCHLD).
+        let rets = took(
+            cfg,
+            &[
+                sys(cfg, "Mmap", [RESERVED, 512 << 30, 0, 0x31, u64::MAX, 0]),
+                sys(cfg, "Clone", [0x11, 0, 0, 0, 0, 0]),
+            ],
+        );
+        let took = t0.elapsed();
+        assert_eq!(rets[0], RESERVED as i64, "{rets:?}");
+        assert!(rets[1..].iter().any(|pid| *pid > 0), "{rets:?}");
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+}
