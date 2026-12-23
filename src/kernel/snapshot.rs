@@ -2344,7 +2344,25 @@ impl Kernel {
                     tree.read_only = read_only;
                     out.record(kind::FS_TREE, true, &tree)?;
                 }
+                Some(SnapRef::HostProtected {
+                    root,
+                    read_only,
+                    protected,
+                }) => {
+                    tree.host_id = host_id(&root);
+                    tree.host_path = root.to_string_lossy().into_owned();
+                    tree.read_only = read_only;
+                    tree.protected = protected;
+                    out.record(kind::FS_TREE, true, &tree)?;
+                }
                 Some(SnapRef::Synthetic(_)) => out.record(kind::FS_TREE, true, &tree)?,
+                Some(SnapRef::DevTmpfs { extra }) => {
+                    tree.dev_nodes = extra
+                        .into_iter()
+                        .map(|(path, inode, rdev)| img::DevNodeImage { path, inode, rdev })
+                        .collect();
+                    out.record(kind::FS_TREE, true, &tree)?;
+                }
                 Some(SnapRef::Namespace { kind, id }) => {
                     tree.namespace = Some((kind.into(), id));
                     out.record(kind::FS_TREE, true, &tree)?;
@@ -2888,8 +2906,20 @@ impl Kernel {
                     )
                 }
                 "sysfs" => Box::new(crate::fs::SysFs::with_resources(resources.clone())),
-                "devtmpfs" => {
-                    let mut d: Box<dyn crate::fs::MountFs> = Box::new(crate::fs::DevFs::new());
+                "devtmpfs" | fs::DEVTMPFS_NODES => {
+                    if (t.kind == "devtmpfs") != t.dev_nodes.is_empty() {
+                        return Err(corrupt("a devtmpfs's added nodes don't fit its kind"));
+                    }
+                    // (Directories and what is in them come in the order
+                    // they were added.)
+                    let mut dev = crate::fs::DevFs::new();
+                    for n in &t.dev_nodes {
+                        dev = match n.rdev {
+                            Some(rdev) => dev.with_char_device(n.path.as_str(), rdev, n.inode),
+                            None => dev.with_dir(n.path.as_str(), n.inode),
+                        };
+                    }
+                    let mut d: Box<dyn crate::fs::MountFs> = Box::new(dev);
                     if let Some(mi) = &mem_img {
                         Self::restore_devshm(mi, &m.point, d.as_mut())?;
                     }
@@ -2909,12 +2939,16 @@ impl Kernel {
                     ),
                 )),
                 #[cfg(any(unix, nixvm_linux))]
-                "bind" => {
-                    if t.read_only {
-                        Box::new(crate::fs::Passthrough::read_only(&t.host_path))
-                    } else {
-                        Box::new(crate::fs::Passthrough::new(&t.host_path))
+                "bind" | fs::BIND_PROTECTED => {
+                    if (t.kind == "bind") != t.protected.is_empty() {
+                        return Err(corrupt("a bind's protected paths don't fit its kind"));
                     }
+                    let bind = if t.read_only {
+                        crate::fs::Passthrough::read_only(&t.host_path)
+                    } else {
+                        crate::fs::Passthrough::new(&t.host_path)
+                    };
+                    Box::new(bind.protect(&t.protected))
                 }
                 k if k.starts_with("overlay+") => Box::new(crate::fs::Overlay::new(
                     sources

@@ -416,12 +416,20 @@ impl MountFs for DevFs {
         "devtmpfs"
     }
 
-    /// Made afresh, unless devices were added; `/dev/shm`'s contents are
-    /// saved with guest memory ([`MountFs::shm_tmpfs`]).
+    /// Made afresh, with the nodes that were added; `/dev/shm`'s contents
+    /// are saved with guest memory ([`MountFs::shm_tmpfs`]).
     fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
-        self.extra
-            .is_empty()
-            .then_some(super::SnapRef::Synthetic("devtmpfs"))
+        Some(if self.extra.is_empty() {
+            super::SnapRef::Synthetic("devtmpfs")
+        } else {
+            super::SnapRef::DevTmpfs {
+                extra: self
+                    .extra
+                    .iter()
+                    .map(|e| (e.rel.clone(), e.inode, e.rdev))
+                    .collect(),
+            }
+        })
     }
 
     fn shm_tmpfs(&self) -> Option<&TmpFs> {

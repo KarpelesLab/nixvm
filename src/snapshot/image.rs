@@ -681,6 +681,28 @@ record! {
         /// For guest-overlay, lower directories in priority order, then
         /// the upper directory when read_only is false.
         12 => guest_layers: Vec<(u32, String)>,
+        /// `devtmpfs-nodes`: a devtmpfs's nodes beyond the fixed set, in
+        /// the order they were added (a directory before what is in it).
+        /// An older nixvm, which would make the devtmpfs without them,
+        /// refuses the kind.
+        13 => dev_nodes: Vec<DevNodeImage>,
+        /// `bind-protected`: a host directory (`host_path`, `read_only`,
+        /// `host_id`, as `bind`) with these paths, relative to it, kept
+        /// read-only inside it (the empty path: all of it). An older nixvm,
+        /// which would leave them writable, refuses the kind.
+        14 => protected: Vec<String>,
+    }
+}
+
+record! {
+    /// A device node added to a devtmpfs ([`FsTree::dev_nodes`]).
+    pub struct DevNodeImage {
+        /// Its path under the mount (`name`, or `dir/name`).
+        1 => path: String,
+        2 => inode: u64,
+        /// A character device's number (glibc's `makedev` encoding);
+        /// `None`: a directory.
+        3 => rdev: Option<u64>,
     }
 }
 

@@ -109,6 +109,13 @@ impl Protected {
         }
     }
 
+    /// The protected paths, as [`Self::add`] takes them (case-folded, as
+    /// they are compared; the whole mount is the empty path).
+    #[must_use]
+    pub fn paths(&self) -> Vec<String> {
+        self.paths.iter().map(|p| p.join("/")).collect()
+    }
+
     /// Whether nothing is protected.
     #[must_use]
     pub fn is_empty(&self) -> bool {

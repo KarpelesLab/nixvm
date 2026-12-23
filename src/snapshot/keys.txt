@@ -84,6 +84,8 @@ FsTree 9 cgroup_root
 FsTree 10 qcow2
 FsTree 11 namespace
 FsTree 12 guest_layers
+FsTree 13 dev_nodes
+FsTree 14 protected
 FileData 1 fs
 FileData 2 ino
 FileData 3 offset

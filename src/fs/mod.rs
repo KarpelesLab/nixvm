@@ -507,6 +507,22 @@ pub enum SnapRef<'a> {
         lower: FsSource,
         upper: std::path::PathBuf,
     },
+    /// A `devtmpfs` given nodes beyond the fixed set when the run was set
+    /// up ([`DevFs::with_char_device`], [`DevFs::with_dir`]): made afresh
+    /// on restore with them. Each is its path under the mount, its inode
+    /// and its device number (`None`: a directory).
+    DevTmpfs {
+        extra: Vec<(String, u64, Option<u64>)>,
+    },
+    /// A host directory with paths kept read-only inside it
+    /// (`Passthrough::protect`): restored by path, as
+    /// [`SnapRef::Host`], with `protected` (relative to it) protected
+    /// again.
+    HostProtected {
+        root: std::path::PathBuf,
+        read_only: bool,
+        protected: Vec<String>,
+    },
 }
 
 /// What a read-only filesystem a snapshot records by reference is, and how

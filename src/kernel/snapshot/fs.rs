@@ -79,7 +79,25 @@ pub(super) fn kind_name(r: &SnapRef<'_>) -> String {
         SnapRef::OverlayOf { lower, .. } => format!("overlay+{}", lower.kind()),
         SnapRef::GuestOverlay { .. } => "guest-overlay".into(),
         SnapRef::Persistent { .. } => "persistent-overlay".into(),
+        // (Kinds an older nixvm, which would drop the nodes or the
+        // protection, refuses by name.)
+        SnapRef::DevTmpfs { .. } => DEVTMPFS_NODES.into(),
+        SnapRef::HostProtected { .. } => BIND_PROTECTED.into(),
     }
+}
+
+/// The kind of a `devtmpfs` with added device nodes
+/// ([`img::FsTree::dev_nodes`]).
+pub(super) const DEVTMPFS_NODES: &str = "devtmpfs-nodes";
+
+/// The kind of a host directory with protected paths
+/// ([`img::FsTree::protected`]).
+pub(super) const BIND_PROTECTED: &str = "bind-protected";
+
+/// Whether `kind` is a `devtmpfs`'s, with added nodes or not: one with a
+/// `/dev/shm`, whose contents are area memory's.
+pub(super) fn is_devtmpfs(kind: &str) -> bool {
+    kind == "devtmpfs" || kind == DEVTMPFS_NODES
 }
 
 /// Whether a filesystem of `kind` has an in-memory tree in the snapshot
@@ -256,6 +274,7 @@ pub(super) fn need(point: &str, r: &SnapRef<'_>) -> Option<img::NeedSummary> {
         SnapRef::Tmpfs(_)
         | SnapRef::GuestOverlay { .. }
         | SnapRef::Synthetic(_)
+        | SnapRef::DevTmpfs { .. }
         | SnapRef::Cgroup { .. }
         | SnapRef::Namespace { .. } => return None,
         #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
@@ -263,7 +282,10 @@ pub(super) fn need(point: &str, r: &SnapRef<'_>) -> Option<img::NeedSummary> {
             let src = lower.as_ref()?;
             (src.kind().to_string(), describe(&source_image(src)))
         }
-        SnapRef::Host { root, read_only } => (
+        SnapRef::Host { root, read_only }
+        | SnapRef::HostProtected {
+            root, read_only, ..
+        } => (
             "bind".to_string(),
             describe(&source_image(&FsSource::Host {
                 root: root.clone(),

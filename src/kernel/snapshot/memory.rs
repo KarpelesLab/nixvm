@@ -364,7 +364,7 @@ impl Kernel {
             }
         }
         for (point, kind, fs) in mounts {
-            if kind != "devtmpfs" {
+            if !super::fs::is_devtmpfs(kind) {
                 continue;
             }
             let g = fs.lock().unwrap();

@@ -79,6 +79,7 @@ fn built() -> Option<&'static Path> {
             "snap_futex",
             "snap_notify",
             "snap_sound",
+            "snap_binds",
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])
@@ -1997,6 +1998,175 @@ fn debug_registers_restore() {
         round_trip("snap_hwbp", from, 1, &["kvm", "rsemu"]);
     }
     round_trip("snap_hwbp", "kvm", 2, &["kvm", "rsemu"]);
+}
+
+/// What `snap_binds` prints after `ready`.
+const BINDS_LINES: &str = "after: write EROFS create EROFS unlink EROFS truncate EROFS rename EROFS \
+     rename-over EROFS link EPERM chmod EROFS, free ok, reads 'kept'\n\
+     plain: 'rewritten'\n\
+     ro: mapped 1 read 1 note 1 other 6 missing ENOENT write EROFS\n\
+     after: widget chr 1 240:7 ino 9001, box dir 1 ino 9002, g0 chr 1 241:3 ino 9003, \
+     listed 2 1, null 1\n\
+     shm: 'written through the mapping' 'in the devtmpfs's shm'\n";
+
+/// Host directories as an embedder sets them up, and a devtmpfs with device
+/// nodes of its own (docs/snapshot.md § 6, filesystems), across a snapshot:
+/// a writable bind with protected paths is restored with them protected
+/// (and recorded as a kind an older nixvm refuses, rather than leave them
+/// writable), a read-only bind declared unchanging reads the same, and the
+/// devtmpfs has its added nodes and what was in its `shm` — on every
+/// backend.
+#[test]
+fn protected_binds_unchanging_binds_and_added_device_nodes_restore() {
+    use nixvm::fs::Passthrough;
+    use nixvm::snapshot::{container, image, kind, rec};
+    let Some(elf) = program("snap_binds") else {
+        return;
+    };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("snapshot_binds")
+        .join(std::process::id().to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+    let (work, ro) = (dir.join("work"), dir.join("ro"));
+    std::fs::create_dir_all(work.join("keep")).unwrap();
+    std::fs::create_dir_all(work.join("sub")).unwrap();
+    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::write(work.join("keep/a.txt"), b"kept\n").unwrap();
+    std::fs::write(work.join("sub/locked.txt"), b"locked\n").unwrap();
+    std::fs::write(work.join("plain.txt"), b"plain\n").unwrap();
+    let lib: Vec<u8> = (0..300_000u32).map(|i| (i * 13 % 251) as u8).collect();
+    std::fs::write(ro.join("lib.bin"), &lib).unwrap();
+    std::fs::write(ro.join("note.txt"), b"a note\n").unwrap();
+    std::fs::write(ro.join("other.txt"), b"other\n").unwrap();
+    // (glibc's `makedev`, for these small numbers.)
+    let dev = |major: u64, minor: u64| (major << 8) | minor;
+    let boot_it = |b: Box<dyn Backend>, ncpus: usize| {
+        boot_full(
+            &elf,
+            b,
+            Resources::new(ncpus, 256 << 20),
+            &[],
+            vec![
+                (
+                    "/work",
+                    Box::new(Passthrough::new(&work).protect(["keep", "Sub/Locked.txt"]))
+                        as Box<dyn MountFs>,
+                ),
+                (
+                    "/ro",
+                    Box::new(Passthrough::read_only(&ro).unchanging(|_, _| true)),
+                ),
+                (
+                    "/gadgets",
+                    Box::new(
+                        DevFs::new()
+                            .with_char_device("widget", dev(240, 7), 9001)
+                            .with_dir("box", 9002)
+                            .with_char_device("box/g0", dev(241, 3), 9003),
+                    ),
+                ),
+            ],
+        )
+    };
+    // Uninterrupted: the same lines before and after its `ready`.
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem,
+        out,
+        _backend,
+    } = boot_it(backend("rsemu").unwrap(), 1);
+    assert_eq!(kernel.run(vcpu, mem).unwrap(), 0, "{}", out.text());
+    let text = out.text();
+    let (before, after) = text.split_once("ready\n").unwrap();
+    assert_eq!(after, BINDS_LINES, "{text}");
+    let said_before: Vec<&str> = before.lines().collect();
+    let said_after: Vec<String> = [0, 3]
+        .map(|l| after.lines().nth(l).unwrap().replacen("after", "before", 1))
+        .to_vec();
+    assert_eq!(said_before, said_after, "{text}");
+
+    let trip = |from: &'static str, ncpus: usize, to: &[&'static str]| {
+        let Some(b) = backend(from) else { return };
+        let (snap, _) = snapshot_boot_at_ready(boot_it(b, ncpus));
+        // How each is recorded.
+        let mut r = container::Reader::new(&snap[..]).unwrap();
+        let mut trees: Vec<image::FsTree> = Vec::new();
+        let mut mounts = Vec::new();
+        while let Some(c) = r.next_chunk().unwrap() {
+            if c.kind == kind::FS_TREE {
+                trees.push(rec::from_slice(&c.data).unwrap());
+            } else if c.kind == kind::MACHINE {
+                let m: image::MachineImage = rec::from_slice(&c.data).unwrap();
+                mounts = m.mounts;
+            }
+        }
+        let tree_at = |point: &str| {
+            let fs = mounts.iter().find(|m| m.point == point).expect(point).fs;
+            trees.iter().find(|t| t.index == fs).expect(point)
+        };
+        let work_tree = tree_at("/work");
+        assert_eq!(work_tree.kind, "bind-protected", "{from}");
+        assert_eq!(work_tree.protected, ["keep", "sub/locked.txt"], "{from}");
+        assert!(!work_tree.read_only && !work_tree.host_id.is_empty());
+        let ro_tree = tree_at("/ro");
+        assert_eq!((ro_tree.kind.as_str(), ro_tree.read_only), ("bind", true));
+        let gadgets = tree_at("/gadgets");
+        assert_eq!(gadgets.kind, "devtmpfs-nodes", "{from}");
+        let nodes: Vec<(&str, u64, Option<u64>)> = gadgets
+            .dev_nodes
+            .iter()
+            .map(|n| (n.path.as_str(), n.inode, n.rdev))
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                ("widget", 9001, Some(dev(240, 7))),
+                ("box", 9002, None),
+                ("box/g0", 9003, Some(dev(241, 3)))
+            ],
+            "{from}"
+        );
+        // (The plain devtmpfs at /dev is recorded as every nixvm reads it.)
+        assert_eq!(tree_at("/dev").kind, "devtmpfs");
+        let info = nixvm::snapshot::info(&snap[..]).unwrap();
+        let needs: Vec<(&str, &str)> = info
+            .manifest
+            .needs
+            .iter()
+            .map(|n| (n.point.as_str(), n.kind.as_str()))
+            .collect();
+        assert_eq!(needs, [("/work", "bind"), ("/ro", "bind")], "{from}");
+        for target in to {
+            let Some((opts, forced)) = restore_opts(&snap, from, target) else {
+                continue;
+            };
+            let (code, got) = restore_and_run_with(&snap, opts);
+            assert_eq!(
+                (code, got.as_str()),
+                (0, BINDS_LINES),
+                "snap_binds: {from} x{ncpus} -> {target}"
+            );
+            // The protected files are as they were on the host, and the
+            // file beside them was written by the restored machine.
+            assert_eq!(std::fs::read(work.join("keep/a.txt")).unwrap(), b"kept\n");
+            assert_eq!(
+                std::fs::read(work.join("sub/locked.txt")).unwrap(),
+                b"locked\n"
+            );
+            assert_eq!(
+                std::fs::read(work.join("plain.txt")).unwrap(),
+                b"rewritten\n"
+            );
+            std::fs::write(work.join("plain.txt"), b"plain\n").unwrap();
+            eprintln!("snap_binds: {from} x{ncpus} -> {target}: ok{forced}");
+        }
+    };
+    for from in backends() {
+        trip(from, 1, &backends());
+    }
+    trip("kvm", 2, &["kvm", "rsemu"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "fstool")]

@@ -1590,9 +1590,12 @@ impl MountFs for Passthrough {
         "bind"
     }
 
-    /// By path; the host's `/pkg/main` as the packages it holds
-    /// ([`Self::snapshot_as_apkg`]). Not yet with protected paths or other
-    /// unchanging files, which the snapshot doesn't record.
+    /// By path, with its protected paths ([`Self::protect`]); the host's
+    /// `/pkg/main` as the packages it holds ([`Self::snapshot_as_apkg`]).
+    /// A declaration that its files never change ([`Self::unchanging`]) is
+    /// a function, which a snapshot can't hold: the mapping is restored
+    /// without it, showing the same files (they never changed) without
+    /// remembering them.
     fn snapshot_ref(&self) -> Option<super::SnapRef<'_>> {
         if let Some(pkgs) = self.apkg.as_ref().filter(|_| self.read_only) {
             let mut r = (**pkgs).clone();
@@ -1600,11 +1603,18 @@ impl MountFs for Passthrough {
             r.names = self.apkg_names();
             return Some(super::SnapRef::Source(super::FsSource::Apkg(r)));
         }
-        (self.protected.is_empty() && !matches!(self.unchanging, Some(UnchangingFiles::Custom(_))))
-            .then(|| super::SnapRef::Host {
+        Some(if self.protected.is_empty() {
+            super::SnapRef::Host {
                 root: self.root.clone(),
                 read_only: self.read_only,
-            })
+            }
+        } else {
+            super::SnapRef::HostProtected {
+                root: self.root.clone(),
+                read_only: self.read_only,
+                protected: self.protected.paths(),
+            }
+        })
     }
 
     fn attach_disk_quota(&mut self, quota: &Arc<Quota>) {
