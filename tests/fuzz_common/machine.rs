@@ -1121,6 +1121,12 @@ pub fn reproducer(cfg: &Config, ops: &[Op]) -> String {
 /// the overlay over an in-memory lower layer, which a snapshot has no way
 /// to name.
 pub fn snapshot_mounts(cfg: &Config) -> MountTable {
+    mounts_with(cfg, &[])
+}
+
+/// [`snapshot_mounts`], with `files` in the root too: each a path under it
+/// (its directories are made) and what it holds, executable.
+pub fn mounts_with(cfg: &Config, files: &[(&str, &[u8])]) -> MountTable {
     let mut root = TmpFs::new();
     for d in ["bin", "tmp", "dev", "proc", "sys", "etc", "d", "d/e", "mnt"] {
         root.mkdir(d, 0o755).unwrap();
@@ -1139,6 +1145,20 @@ pub fn snapshot_mounts(cfg: &Config) -> MountTable {
     root.symlink("f", "d/l").unwrap();
     root.symlink("../../../../..", "d/up").unwrap();
     let _ = root.mknod("d/fifo", 0o010_644);
+    for (path, bytes) in files {
+        let mut dir = String::new();
+        let mut parts: Vec<&str> = path.split('/').collect();
+        parts.pop();
+        for part in parts {
+            if !dir.is_empty() {
+                dir.push('/');
+            }
+            dir.push_str(part);
+            let _ = root.mkdir(&dir, 0o755);
+        }
+        root.create(path, 0o755).unwrap();
+        root.write_at(path, 0, bytes).unwrap();
+    }
     let res = Resources::new(1, PHYS);
     let mut m = MountTable::new();
     m.mount("/", Box::new(root));
