@@ -471,6 +471,12 @@ struct ProcInfo {
     futex_pi: bool,
     /// Set by `FUTEX_WAKE` to release a parked waiter on its next slice.
     futex_woken: bool,
+    /// The call it is blocked in is a futex wait (`futex`, `futex_wait`,
+    /// `futex_waitv`), which a wake on its word ends by name: what
+    /// [`Self::asleep_on_futex`] goes by. Not `futex_wait` being set, which
+    /// it stays while a handler that interrupted the wait runs (and may
+    /// block in some other call), and which other waits use too.
+    futex_asleep: bool,
     run: RunState,
     /// Job control: set `true` when a posted SIGCONT resumed this task from
     /// `RunState::Stopped`, latching a "continued" event for a
@@ -858,6 +864,7 @@ impl Default for ProcInfo {
             futex_waitv_idx: 0,
             futex_pi: false,
             futex_woken: false,
+            futex_asleep: false,
             run: RunState::Running,
             continued: false,
             stop_reported: false,
@@ -998,6 +1005,19 @@ impl ProcInfo {
         } else {
             (0..ncpus).find(|&c| allowed(c)).unwrap_or(home)
         }
+    }
+
+    /// Asleep in a futex wait that only a wake ends: parked on the word (or
+    /// on `futex_waitv`'s), not woken, and no timeout or timer of its own
+    /// due at `now`. Whatever else has to get it going — a signal, its
+    /// process dying, a tracer — unparks it, as for the serial scheduler.
+    fn asleep_on_futex(&self, now: u128) -> bool {
+        self.parked
+            && self.futex_asleep
+            && !self.futex_woken
+            && (self.futex_wait.is_some() || !self.futex_waitv.is_empty())
+            && self.wake_deadline.is_none_or(|d| d > now)
+            && self.timer_deadline().is_none_or(|d| d > now)
     }
 
     /// When this task next has to be looked at, if it's waiting on time: its
@@ -4167,6 +4187,7 @@ impl Kernel {
             Exit::Syscall => {
                 // (Set while the call waited: this is it, issued again.)
                 let waited = cx.cur.retry_pc.take().is_some();
+                cx.cur.futex_asleep = false;
                 cx.block = false;
                 cx.exec_ok = false;
                 cx.restartable = true; // syscalls are restartable unless they opt out
@@ -4469,6 +4490,7 @@ impl Kernel {
                 if !cx.block {
                     cx.cur.wake_deadline = None;
                     cx.cur.cpu_sleep = None;
+                    cx.cur.futex_asleep = false;
                     cx.cur.seccomp.syscall_done();
                     // Back from a wait, or asking the kernel the time: the
                     // clocks its vDSO reads are brought up to the kernel's
@@ -5024,6 +5046,16 @@ impl Kernel {
             // a genuinely deadlocked machine is detected after exactly one
             // fruitless retry instead of spinning or erroring prematurely.
             let mut blocked_at: BTreeMap<usize, u64> = BTreeMap::new();
+            // When each blocked task last looked at what it waits for. One
+            // asleep on a futex is woken by name (`FUTEX_WAKE` unparks its
+            // waiters), so it doesn't look again at every bit of progress
+            // the others make, only at the serial scheduler's interval
+            // (see `RECHECK_NS`), for the wake that got past it. Looking
+            // each time, a runtime's idle threads (a garbage collector's, a
+            // thread pool's) re-ran their waits millions of times over
+            // while a few others worked, taking a CPU and their process's
+            // memory lock each time: more CPUs made such a program slower.
+            let mut looked_at: BTreeMap<usize, u128> = BTreeMap::new();
             // The task (by serial) each in-flight run of a slot is for, its
             // worker, and the epoch and wake count it was dispatched at. A
             // slot has one run in flight at most (a reaped task's slot waits
@@ -5092,12 +5124,28 @@ impl Kernel {
                         }
                         self.rebalance_cpu_weights(&mut sh);
                         let mut batch = Vec::new();
+                        let now = poll::now_ns();
+                        // With nothing else running nothing is saved by
+                        // letting a futex waiter sleep on, and the stall
+                        // handling below wants every task's word on whether
+                        // it can go on: then they look too.
+                        let mut everyone = false;
                         while !quiescing && inflight + batch.len() < nworkers {
                             let idle = |i: usize, p: &ProcInfo| {
-                                !busy[p.home_cpu(i, nworkers)] && !dispatched.contains_key(&i)
+                                !busy[p.home_cpu(i, nworkers)]
+                                    && !dispatched.contains_key(&i)
+                                    && (everyone
+                                        || !p.asleep_on_futex(now)
+                                        || looked_at
+                                            .get(&i)
+                                            .is_none_or(|&t| now.saturating_sub(t) >= RECHECK_NS))
                             };
                             let Some(i) = sh.pick_smp_runnable(&blocked_at, epoch, nworkers, &idle)
                             else {
+                                if !everyone && inflight + batch.len() == 0 {
+                                    everyone = true;
+                                    continue;
+                                }
                                 break;
                             };
                             let mm = sh.procs[i].as_ref().unwrap().info.mm;
@@ -5302,9 +5350,11 @@ impl Kernel {
                             // Parked at the (post-progress) epoch: it won't re-run
                             // until some *later* progress advances the epoch.
                             blocked_at.insert(i, if quiet { epoch } else { d.epoch });
+                            looked_at.insert(i, poll::now_ns());
                         }
                         SliceOutcome::Ended => {
                             reattach(&mut sh, vcpu);
+                            looked_at.remove(&i);
                             epoch += 1;
                             stalled = false;
                         }
@@ -5312,6 +5362,7 @@ impl Kernel {
                             // Still runnable; make it immediately re-dispatchable.
                             reattach(&mut sh, vcpu);
                             blocked_at.remove(&i);
+                            looked_at.remove(&i);
                             epoch += 1;
                             stalled = false;
                         }
@@ -5566,6 +5617,9 @@ impl Kernel {
         let stopped;
         let traced = cx.cur.run == RunState::Traced;
         let mut killed = false;
+        // Something that wakes a sleeper reached the stand-in while this
+        // step ran: a signal, a futex wake, a tracer.
+        let mut woken = false;
         {
             let mut sh = self.shared.lock().unwrap();
             // Fold in what other workers did to the stand-in meanwhile: signals
@@ -5575,6 +5629,9 @@ impl Kernel {
             if let Some(stand_in) = sh.procs[i].take() {
                 let new = stand_in.info.pending & !out_pending;
                 cx.cur.pending |= new;
+                // (Or it was asleep already, having another look, and
+                // whatever unparks a sleeper did so.)
+                woken |= new != 0 || (cx.cur.parked && !stand_in.info.parked);
                 // The info posted with them: a standard signal's, and each
                 // real-time signal queued past what the copy started with.
                 for sig in 1..NSIG_SLOTS.min(SIGRTMIN as usize) {
@@ -5601,6 +5658,7 @@ impl Kernel {
                 ptimer::fold_stand_in(&mut cx.cur.ptimers, &out_timers, &stand_in.info.ptimers);
                 // A tracer attached, detached, set options or asked for a stop.
                 let link = stand_in.info.ptrace.as_ref().map(|t| t.link());
+                woken |= link != out_link;
                 if link != out_link
                     && let Some(link) = link
                 {
@@ -5624,6 +5682,8 @@ impl Kernel {
                 {
                     cx.cur.futex_woken = true;
                     cx.cur.futex_waitv_idx = stand_in.info.futex_waitv_idx;
+                    // (Woken, then: it isn't left asleep below.)
+                    woken = true;
                 }
                 // Another thread's seccomp `TSYNC` put it under its filters.
                 if stand_in.info.seccomp.synced() != out_synced {
@@ -5695,10 +5755,11 @@ impl Kernel {
             cx.cur.kick = std::mem::take(&mut proc.info.kick);
             proc.info = cx.cur;
             // Blocked in a syscall: asleep, as the serial scheduler marks it
-            // (what `/proc/<pid>/stat` shows; the SMP scheduler itself goes
-            // by its progress epochs).
+            // (what `/proc/<pid>/stat` shows; the SMP scheduler goes by its
+            // progress epochs, and by this for a futex wait). Not one woken
+            // while it was deciding to block: it looks again first.
             proc.info.parked =
-                matches!(flow, Serviced::Blocked) && proc.info.run == RunState::Running;
+                matches!(flow, Serviced::Blocked) && proc.info.run == RunState::Running && !woken;
             sh.procs[i] = Some(proc);
             for waiter in [ppid, tracer].into_iter().flatten() {
                 for p in sh.procs.iter_mut().flatten() {
@@ -6991,10 +7052,24 @@ impl Kernel {
             Sysno::Ioctl => self.sys_ioctl(sh, cx, args[0], args[1], args[2], mem),
             Sysno::Fcntl => self.sys_fcntl(sh, cx, args[0], args[1], args[2], mem),
             Sysno::Flock => self.sys_flock(sh, cx, args[0], args[1]),
-            Sysno::Futex => self.sys_futex(sh, cx, args, mem),
-            Sysno::FutexWaitv => self.sys_futex_waitv(sh, cx, args, mem),
+            // (A wait that blocks is one a wake ends by name: see
+            // `ProcInfo::futex_asleep`.)
+            Sysno::Futex => {
+                let ret = self.sys_futex(sh, cx, args, mem);
+                cx.cur.futex_asleep = cx.block;
+                ret
+            }
+            Sysno::FutexWaitv => {
+                let ret = self.sys_futex_waitv(sh, cx, args, mem);
+                cx.cur.futex_asleep = cx.block;
+                ret
+            }
             Sysno::FutexWake => self.sys_futex2_wake(sh, cx, args, mem),
-            Sysno::FutexWait => self.sys_futex2_wait(sh, cx, args, mem),
+            Sysno::FutexWait => {
+                let ret = self.sys_futex2_wait(sh, cx, args, mem);
+                cx.cur.futex_asleep = cx.block;
+                ret
+            }
             Sysno::FutexRequeue => self.sys_futex2_requeue(sh, cx, args, mem),
             // Event-notification / readiness scans. `sh` stays held (outermost)
             // by this dispatcher; each scan additionally acquires
