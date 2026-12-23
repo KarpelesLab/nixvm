@@ -1822,7 +1822,7 @@ fn sandbox_of(info: &super::ProcInfo) -> crate::fs::Sandbox {
 /// The `/proc/self/fd/<n>` symlink target for a descriptor: the path for a
 /// file/dir, an `anon_inode:`/`pipe:`/`socket:` name otherwise (matching the
 /// kernel's spellings).
-fn fd_link_target(fd: &Fd) -> String {
+pub(super) fn fd_link_target(fd: &Fd) -> String {
     match fd {
         Fd::File { path, .. } if super::memfd_display(path).is_some() => {
             super::memfd_display(path).unwrap_or_default()

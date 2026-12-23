@@ -453,6 +453,169 @@ static void waits(void) {
     sys(SYS_close, wr, 0, 0);
 }
 
+// The process table: `kern.proc`, `kern.procargs2` and `proc_info`, as
+// `ps` and `lsof` read them. This process and the launchd above it are all
+// there is.
+static u32 w32(const char *p) { return *(const u32 *)p; }
+static u64 w64(const char *p) { return *(const u64 *)p; }
+
+static void procs(void) {
+    enum { KINFO = 648, PROC_INFO = 336 };
+    static char big[KINFO * 8];
+    int pid = (int)sys(SYS_getpid, 0, 0, 0);
+    // kern.proc.all: sized, then read; launchd first.
+    int mib[4] = {1, 14, 0, 0};
+    u64 len = 0;
+    struct ret r = sys6(SYS_sysctl, (i64)mib, 3, 0, (i64)&len, 0, 0);
+    kv("kproc_all_size", (u64)(!r.carry && len >= 2 * KINFO && len % KINFO == 0));
+    len = sizeof big;
+    r = sys6(SYS_sysctl, (i64)mib, 3, (i64)big, (i64)&len, 0, 0);
+    kv("kproc_all", err(r) ? err(r) : len / KINFO);
+    kv("kproc_all_first", w32(big + 40));
+    ks("kproc_all_first_comm", big + 243);
+    // A buffer for one of the two: that one, and ENOMEM.
+    len = KINFO + 8;
+    r = sys6(SYS_sysctl, (i64)mib, 3, (i64)big, (i64)&len, 0, 0);
+    kv("kproc_short", err(r) * 1000 + len / KINFO);
+    // kern.proc.pid: this process.
+    mib[2] = 1;
+    mib[3] = pid;
+    zero(big, KINFO);
+    len = sizeof big;
+    r = sys6(SYS_sysctl, (i64)mib, 4, (i64)big, (i64)&len, 0, 0);
+    kv("kproc_pid_len", err(r) ? err(r) : len);
+    kv("kproc_pid", (u64)(w32(big + 40) == (u32)pid));
+    ks("kproc_comm", big + 243);
+    kv("kproc_stat", (u8)big[36]);
+    kv("kproc_lp64", (w32(big + 32) >> 2) & 1);
+    kv("kproc_ppid", w32(big + 296 + 264));
+    kv("kproc_pgid", (u64)(w32(big + 296 + 268) == (u32)pid));
+    kv("kproc_ngroups", (u64)(*(short *)(big + 296 + 128) >= 1));
+    // No such process is no entries; a selector with nothing to select by
+    // is no name.
+    mib[3] = 4242;
+    len = sizeof big;
+    r = sys6(SYS_sysctl, (i64)mib, 4, (i64)big, (i64)&len, 0, 0);
+    kv("kproc_absent", err(r) ? err(r) : len);
+    kv("kproc_no_arg", err(sys6(SYS_sysctl, (i64)mib, 3, (i64)big, (i64)&len, 0, 0)));
+    // kern.proc.uid, by the uid this runs as.
+    mib[2] = 5;
+    mib[3] = (int)sys(24 /* getuid */, 0, 0, 0);
+    len = sizeof big;
+    r = sys6(SYS_sysctl, (i64)mib, 4, (i64)big, (i64)&len, 0, 0);
+    kv("kproc_uid", (u64)(!r.carry && len >= KINFO));
+
+    // kern.procargs2: argc, the program, NULs to a word, the arguments.
+    int amib[3] = {1, 49, pid};
+    len = sizeof big;
+    zero(big, 64);
+    r = sys6(SYS_sysctl, (i64)amib, 3, (i64)big, (i64)&len, 0, 0);
+    kv("procargs2_argc", err(r) ? err(r) : w32(big));
+    ks("procargs2_exe", big + 4);
+    ks("procargs2_argv0", big + 20);
+    ks("procargs2_argv1", big + 31);
+    kv("procargs2_len", len);
+    amib[2] = 1;
+    kv("procargs2_launchd", err(sys6(SYS_sysctl, (i64)amib, 3, (i64)big, (i64)&len, 0, 0)));
+
+    // proc_listpids: newest first.
+    int pids[16];
+    r = sys6(PROC_INFO, 1, 1 /* PROC_ALL_PIDS */, 0, 0, (i64)pids, sizeof pids);
+    kv("listpids", err(r) ? err(r) : (u64)r.x0 / 4);
+    kv("listpids_order", (u64)(pids[0] == pid && pids[1] == 1));
+    r = sys6(PROC_INFO, 1, 1, 0, 0, 0, 0);
+    kv("listpids_size", (u64)(!r.carry && r.x0 >= 8));
+    r = sys6(PROC_INFO, 1, 6 /* PROC_PPID_ONLY */, 1, 0, (i64)pids, sizeof pids);
+    kv("listpids_ppid", err(r) ? err(r) : (u64)r.x0 / 4);
+    kv("listpids_bad_type", err(sys6(PROC_INFO, 1, 99, 0, 0, (i64)pids, sizeof pids)));
+
+    // proc_pidinfo. Anyone may read launchd's PROC_PIDTBSDINFO; its task
+    // is not for looking into.
+    r = sys6(PROC_INFO, 2, 1, 3, 0, (i64)big, 136);
+    kv("bsdinfo_launchd", err(r) ? err(r) : (u64)r.x0);
+    ks("bsdinfo_launchd_name", big + 64);
+    kv("taskinfo_launchd", err(sys6(PROC_INFO, 2, 1, 4, 0, (i64)big, 96)));
+    kv("pidinfo_absent", err(sys6(PROC_INFO, 2, 4242, 3, 0, (i64)big, 136)));
+    kv("bsdinfo_short", err(sys6(PROC_INFO, 2, pid, 3, 0, (i64)big, 100)));
+    // PROC_PIDTASKALLINFO: proc_bsdinfo, then proc_taskinfo.
+    r = sys6(PROC_INFO, 2, pid, 2, 0, (i64)big, 232);
+    kv("taskallinfo", err(r) ? err(r) : (u64)r.x0);
+    kv("taskallinfo_pid", (u64)(w32(big + 12) == (u32)pid));
+    ks("taskallinfo_name", big + 64);
+    kv("taskallinfo_ppid", w32(big + 16));
+    kv("taskallinfo_threads", w32(big + 136 + 84));
+    kv("taskallinfo_size", (u64)(w64(big + 136) > 0));
+
+    // PROC_PIDLISTFDS, and a file's and a pipe's proc_pidfdinfo.
+    int f = (int)sys(SYS_open, (i64)"/etc/darwin-probe", 0, 0);
+    sys(SYS_read, f, (i64)big, 6);
+    r = sys6(SYS_pipe, 0, 0, 0, 0, 0, 0);
+    int rd = (int)r.x0, wr = (int)r.x1;
+    r = sys6(PROC_INFO, 2, pid, 1, 0, (i64)big, 8 * 64);
+    int file_seen = 0, pipe_seen = 0;
+    for (u64 i = 0; !r.carry && i < (u64)r.x0 / 8; i++) {
+        u32 n = w32(big + i * 8), t = w32(big + i * 8 + 4);
+        file_seen |= n == (u32)f && t == 1;
+        pipe_seen |= n == (u32)wr && t == 6;
+    }
+    kv("listfds_file", (u64)file_seen);
+    kv("listfds_pipe", (u64)pipe_seen);
+    r = sys6(PROC_INFO, 2, pid, 1, 0, 0, 0);
+    kv("listfds_size", (u64)(!r.carry && r.x0 >= 5 * 8));
+    r = sys6(PROC_INFO, 3, pid, 2 /* PROC_PIDFDVNODEPATHINFO */, f, (i64)big, 1200);
+    kv("fdvnodepath", err(r) ? err(r) : (u64)r.x0);
+    kv("fdvnodepath_flags", w32(big));
+    kv("fdvnodepath_offset", w64(big + 8));
+    kv("fdvnodepath_size", w64(big + 24 + 88));
+    kv("fdvnodepath_type", w32(big + 24 + 136));
+    ks("fdvnodepath_path", big + 24 + 152);
+    r = sys6(PROC_INFO, 3, pid, 1 /* PROC_PIDFDVNODEINFO */, f, (i64)big, 176);
+    kv("fdvnode", err(r) ? err(r) : (u64)r.x0);
+    r = sys6(PROC_INFO, 3, pid, 6 /* PROC_PIDFDPIPEINFO */, wr, (i64)big, 184);
+    kv("fdpipe", err(r) ? err(r) : (u64)r.x0);
+    kv("fdpipe_flags", w32(big));
+    kv("fdvnode_on_pipe", err(sys6(PROC_INFO, 3, pid, 1, rd, (i64)big, 176)));
+    kv("fdinfo_bad_fd", err(sys6(PROC_INFO, 3, pid, 1, 999, (i64)big, 176)));
+    sys(SYS_close, f, 0, 0);
+    sys(SYS_close, rd, 0, 0);
+    sys(SYS_close, wr, 0, 0);
+
+    // PROC_PIDVNODEPATHINFO: the working directory, the root.
+    r = sys6(PROC_INFO, 2, pid, 9, 0, (i64)big, 2352);
+    kv("vnodepathinfo", err(r) ? err(r) : (u64)r.x0);
+    ks("vnodepathinfo_cwd", big + 152);
+    kv("vnodepathinfo_cwd_type", w32(big + 136));
+    ks("vnodepathinfo_root", big + 1176 + 152);
+
+    // PROC_PIDREGIONPATHINFO, one mapping after another as lsof walks
+    // them: this code's is read and execute (the loader copies a program
+    // in, so no file is named for it); past the last there is none.
+    u64 at = 0, here = (u64)&procs;
+    int regions = 0, text = 0;
+    for (;;) {
+        r = sys6(PROC_INFO, 2, pid, 8, (i64)at, (i64)big, 1272);
+        if (r.carry || regions > 4096)
+            break;
+        regions++;
+        u64 start = w64(big + 80), size = w64(big + 88);
+        if (start <= here && here < start + size)
+            text = (int)w32(big);
+        at = start + size;
+    }
+    kv("regions", (u64)(regions > 2));
+    kv("regions_end", err(r));
+    kv("region_text_prot", (u64)text);
+    r = sys6(PROC_INFO, 2, pid, 7 /* PROC_PIDREGIONINFO */, (i64)here, (i64)big, 96);
+    kv("regioninfo", err(r) ? err(r) : (u64)r.x0);
+    kv("regioninfo_holds", (u64)(w64(big + 80) <= here && here < w64(big + 80) + w64(big + 88)));
+
+    // proc_pid_rusage(RUSAGE_INFO_V4).
+    zero(big, 296);
+    r = sys6(PROC_INFO, 9, pid, 4, 0, (i64)big, 0);
+    kv("pid_rusage", err(r) * 1000 + (u64)(w64(big + 64) > 0));
+    kv("pid_rusage_bad_flavor", err(sys6(PROC_INFO, 9, pid, 99, 0, (i64)big, 0)));
+}
+
 int main(int argc, char **argv, char **envp, char **apple) {
     (void)envp;
     int fails = 0;
@@ -637,6 +800,7 @@ int main(int argc, char **argv, char **envp, char **apple) {
     files();
     locks_and_ttys();
     waits();
+    procs();
 
     out("hello from darwin\n");
     (void)hex;

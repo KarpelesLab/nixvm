@@ -217,6 +217,9 @@ impl Kernel {
                     let name = raw.split(|&b| b == 0).next().unwrap_or_default();
                     let name = String::from_utf8_lossy(name);
                     let Some(oid) = oid_of(&name) else {
+                        if crate::darwin::trace_enabled() {
+                            self.trace_line(format!("[darwin] sysctl {name:?}: unknown"));
+                        }
                         return Call::fail(Errno::ENOENT);
                     };
                     let bytes: Vec<u8> = oid.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -240,7 +243,25 @@ impl Kernel {
                 _ => Call::fail(Errno::ENOENT),
             };
         }
+        // The process table, and a process's arguments.
+        if mib[0] == 1 && mib.len() >= 2 {
+            use super::kinfo::{KERN_PROC, KERN_PROCARGS, KERN_PROCARGS2};
+            match mib[1] {
+                KERN_PROC | KERN_PROCARGS | KERN_PROCARGS2 if a[4] != 0 => {
+                    return Call::fail(Errno::EPERM);
+                }
+                KERN_PROC => return self.darwin_kern_proc(cx, &mib[2..], a[2], a[3], mem),
+                KERN_PROCARGS | KERN_PROCARGS2 => {
+                    let counted = mib[1] == KERN_PROCARGS2;
+                    return self.darwin_procargs(cx, counted, &mib[2..], a[2], a[3], mem);
+                }
+                _ => {}
+            }
+        }
         let Some((name, _, _)) = entry_of(&mib) else {
+            if crate::darwin::trace_enabled() {
+                self.trace_line(format!("[darwin] sysctl {mib:?}: unknown"));
+            }
             return Call::fail(Errno::ENOENT);
         };
         if a[4] != 0 {
