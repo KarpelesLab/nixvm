@@ -1859,9 +1859,11 @@ impl CgroupTree {
         let old = self.nodes[&node].subtree;
         let (mut on, mut off) = (0u8, 0u8);
         for word in text.split_whitespace() {
-            let (enable, name) = match word.split_at(1) {
-                ("+", n) => (true, n),
-                ("-", n) => (false, n),
+            // (By prefix: a word may start with any character, of any
+            // length in bytes.)
+            let (enable, name) = match (word.strip_prefix('+'), word.strip_prefix('-')) {
+                (Some(n), _) => (true, n),
+                (_, Some(n)) => (false, n),
                 _ => return Err(EINVAL),
             };
             // A controller the kernel doesn't have is EINVAL; one it has, but

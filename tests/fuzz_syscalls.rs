@@ -1585,3 +1585,23 @@ fn a_parked_writev_whose_vector_shrinks_answers_what_it_wrote() {
         );
     }
 }
+
+/// `cgroup.subtree_control` split each word after its first byte, which is
+/// inside the first character of one that doesn't start with ASCII
+/// (`syscalls_aarch64` seed 0x18f3f543d6ba41d7; a panic in a release build
+/// too).
+#[test]
+fn a_subtree_control_word_may_start_with_any_character() {
+    for cfg in [X64, A64] {
+        let rets = took(
+            cfg,
+            &[
+                sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 2, 0, 0, 0])
+                    .poke(SCRATCH, b"/sys/fs/cgroup/cgroup.subtree_control\0"),
+                sys(cfg, "Write", [3, SCRATCH + 0x100, 2, 0, 0, 0])
+                    .poke(SCRATCH + 0x100, "\u{56e}".as_bytes()),
+            ],
+        );
+        assert_eq!(rets, [3, EINVAL], "{cfg:?}");
+    }
+}
