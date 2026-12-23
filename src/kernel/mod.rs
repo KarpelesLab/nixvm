@@ -9578,9 +9578,6 @@ impl Kernel {
         if !writable {
             return err(Errno::EBADF); // fd opened O_RDONLY
         }
-        let Ok(data) = mem.read_vec(buf, count as usize) else {
-            return err(Errno::EFAULT);
-        };
         // O_APPEND: every write goes to (the current) end of file, ignoring the
         // fd offset, then the offset lands past what was written.
         let write_off = if cx.cur.fds.is_append(fd as i32) {
@@ -9588,18 +9585,15 @@ impl Kernel {
         } else {
             offset
         };
-        let allowed = match self.fsize_allows(cx, write_off, data.len() as u64) {
-            Ok(n) => n as usize,
+        let allowed = match self.fsize_allows(cx, write_off, count) {
+            Ok(n) => n,
             Err(e) => return e,
         };
-        let data = &data[..allowed];
-        match self.vfs_write(vfs, &path, write_off, data) {
-            Ok(n) => {
-                ofs.set(write_off + n as u64);
-                n as i64
-            }
-            Err(e) => io_errno(&e),
+        let n = self.write_file_chunked(vfs, &path, write_off, buf, allowed, mem);
+        if n >= 0 {
+            ofs.set(write_off.saturating_add(n as u64));
         }
+        n
     }
 
     /// The non-`File`, non-`Socket`, non-`PipeWrite`, non-`Eventfd` arms of
@@ -10257,13 +10251,47 @@ impl Kernel {
         if !writable {
             return err(Errno::EBADF); // fd opened O_RDONLY
         }
-        let Ok(data) = mem.read_vec(buf, count as usize) else {
-            return err(Errno::EFAULT);
-        };
-        match self.vfs_write(vfs, &path, offset, &data) {
-            Ok(n) => n as i64,
-            Err(e) => io_errno(&e),
+        self.write_file_chunked(vfs, &path, offset, buf, count, mem)
+    }
+
+    /// Write `count` bytes of guest memory at `buf` to `path` at `off`, in
+    /// bounded host chunks: a guest writing `MAX_RW_COUNT` bytes from a huge
+    /// mapping it never touched must not make the host allocate that. Returns
+    /// the bytes written, or the error if nothing was (`EFAULT` when the
+    /// buffer faults first).
+    fn write_file_chunked(
+        &self,
+        vfs: &mut MountTable,
+        path: &str,
+        off: u64,
+        buf: u64,
+        count: u64,
+        mem: &GuestMemory,
+    ) -> i64 {
+        const CHUNK: u64 = 1 << 20;
+        let mut total = 0u64;
+        loop {
+            let want = (count - total).min(CHUNK);
+            let Ok(data) = mem.read_vec(buf.wrapping_add(total), want as usize) else {
+                return if total > 0 {
+                    total as i64
+                } else {
+                    err(Errno::EFAULT)
+                };
+            };
+            let n = match self.vfs_write(vfs, path, off.saturating_add(total), &data) {
+                Ok(n) => n as u64,
+                Err(e) if total == 0 => return io_errno(&e),
+                Err(_) => break,
+            };
+            total += n;
+            // A short write (a full disk, a file that takes records) ends it,
+            // as does the last chunk; an empty write is still made once.
+            if n < want || total >= count {
+                break;
+            }
         }
+        total as i64
     }
 
     /// What a vectored read or write of `iovcnt` entries on `fd` fails with

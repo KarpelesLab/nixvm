@@ -520,3 +520,30 @@ fn a_fault_with_a_wild_stack_pointer_is_reported() {
         }
     }
 }
+
+/// `write` and `pwrite` to a file staged the whole count in host memory: a
+/// gigabyte from a mapping the guest never touched was a gigabyte of the
+/// host's, whatever the guest's own memory limit.
+#[test]
+fn a_file_write_from_a_huge_untouched_mapping_is_staged_in_chunks() {
+    const AT: u64 = 0x2000_0000;
+    for cfg in [X64, A64] {
+        // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE.
+        let rets = took(
+            cfg,
+            &[
+                sys(cfg, "Mmap", [AT, 1 << 30, 3, 0x4032, u64::MAX, 0]),
+                sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 0o102, 0o600, 0, 0])
+                    .poke(SCRATCH, b"/tmp/big\0"),
+                sys(cfg, "Pwrite64", [3, AT, 1 << 30, 0, 0, 0]),
+                sys(cfg, "Write", [3, AT, 1 << 30, 0, 0, 0]),
+            ],
+        );
+        assert_eq!(rets[..2], [AT as i64, 3]);
+        // What the machine's limits leave room for (64 MiB of kernel memory
+        // holds a tmpfs file's pages): a short write, or none of it.
+        for r in &rets[2..] {
+            assert!(*r == ENOSPC || (1..=64 << 20).contains(r), "{rets:?}");
+        }
+    }
+}
