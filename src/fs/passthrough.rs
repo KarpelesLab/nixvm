@@ -1927,8 +1927,13 @@ impl MountFs for Passthrough {
     /// — so a guest sets only what that user could clear again). Never on a
     /// read-only mapping or a protected path.
     #[cfg(any(target_os = "linux", nixvm_linux))]
-    fn set_flags(&mut self, rel: &str, flags: u32, _bsd: Option<u32>) -> io::Result<()> {
+    fn set_flags(&mut self, rel: &str, flags: u32, bsd: Option<u32>) -> io::Result<()> {
         self.deny_if_ro()?;
+        // A Darwin flag with no inode flag to stand for it has nowhere to
+        // be kept on the host.
+        if bsd.is_some_and(|b| b & !super::flags::BSD_INODE != 0) {
+            return Err(io::Error::from_raw_os_error(95)); // EOPNOTSUPP
+        }
         // Followed, as the open below follows: the check is on the node
         // the flags would land on.
         self.guard(Op::Attr, rel, true, false)?;

@@ -208,7 +208,7 @@ fn taskinfo(p: &Proc, resident: u64) -> Vec<u8> {
 
 /// `struct vinfo_stat` for a file with attributes `a`: its four times as
 /// seconds and nanoseconds (the birth time its change time where the
-/// filesystem keeps none).
+/// filesystem keeps none) and its flags as `st_flags` has them.
 fn vinfo_stat(a: &Attrs) -> [u8; VSTAT_LEN] {
     let mut o = Out::new(VSTAT_LEN);
     o.u32(0, darwin_dev(a.dev));
@@ -225,6 +225,7 @@ fn vinfo_stat(a: &Attrs) -> [u8; VSTAT_LEN] {
     o.u64(88, a.size);
     o.u64(96, a.blocks.unwrap_or_else(|| a.size.div_ceil(512)));
     o.u32(104, 4096); // vst_blksize
+    o.u32(108, crate::fs::flags::to_bsd(a.flags, a.bsd_flags)); // vst_flags
     o.u32(116, darwin_dev(a.rdev));
     o.0.try_into().unwrap()
 }
@@ -895,9 +896,10 @@ mod tests {
             mtime: crate::fs::Time::new(200, 2),
             ctime: crate::fs::Time::new(300, 3),
             btime: Some(crate::fs::Time::new(50, 4)),
-            flags: 0,
-            keeps_flags: false,
-            bsd_flags: 0,
+            // Append-only, as `chflags uappnd` left it, and hidden.
+            flags: crate::fs::flags::APPEND,
+            keeps_flags: true,
+            bsd_flags: 0x8004,
             inode: 42,
             nlink: 1,
             rdev: (136 << 8) | 2,
@@ -915,6 +917,7 @@ mod tests {
         assert_eq!((u64_at(&v, 56), u64_at(&v, 64)), (300, 3)); // vst_ctime
         assert_eq!((u64_at(&v, 72), u64_at(&v, 80)), (50, 4)); // vst_birthtime
         assert_eq!(u64_at(&v, 88), 12); // vst_size
+        assert_eq!(u32_at(&v, 108), 0x8004); // vst_flags: UF_HIDDEN | UF_APPEND
         assert_eq!(u32_at(&v, 116), (136 << 24) | 2); // vst_rdev
         assert_eq!(u32_at(&v, 136), 4); // vi_type: VCHR
         assert_eq!(&v[152..163], b"/dev/pts/2\0");

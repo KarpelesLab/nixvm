@@ -571,7 +571,13 @@ fn darwin_programs_run_on_rsemu() {
         "setattrlistat=0",
         "setattrlist_mtime=1111111111",
         "setattrlist_atime=1222222222",
+        "setattrlist_mtime_nsec=7",
+        "setattrlist_atime_nsec=9",
         "setattrlist_crtime=45", // ENOTSUP
+        "birthtime_real=1",
+        "birthtime_before_change=1",
+        "birthtime_kept=1",
+        "getattrlist_crtime=1",
         "getattrlist=0",
         "getattrlist_len=80",
         "getattrlist_returned=1",
@@ -587,12 +593,37 @@ fn darwin_programs_run_on_rsemu() {
         "rename_swap=0",
         "rename_swap_size=3",
         "rename_both=22",
-        "clonefile=45",
+        "clonefile=0",
         "clonefile_exists=17",
+        "clonefile_inode=1",
+        "clonefile_size=3",
+        "clonefile_mode=416", // 0640
+        "clonefile_mtime=1234567890",
+        "clonefile_mtime_usec=500000",
+        "clonefile_xattr=kept",
+        "clonefile_data=bbb",
+        "fclonefile=0",
+        "fclonefile_size=3",
+        "fclonefile_position=3",
+        "clonefile_dir=45", // ENOTSUP
+        "clonefile_flags=22",
         "fsgetpath=/etc/darwin-probe",
         "fsgetpath_len=18",
         "chflags_none=0",
-        "chflags_hidden=45",
+        "chflags_hidden=0",
+        "st_flags=32768",
+        "getattrlist_flags=32768",
+        "chflags_uchg=0",
+        "st_flags_uchg=32770",
+        "uchg_open_write=1", // EPERM
+        "uchg_unlink=1",
+        "uchg_chmod=1",
+        "fchflags_uappnd=0",
+        "uappnd_open_write=1",
+        "uappnd_open_append=0",
+        "chflags_clear=0",
+        "cleared_open_write=0",
+        "chflags_dev=45", // ENOTSUP
         "guarded_open=0",
         "guarded_close=0",
         "guarded_open_no_cloexec=22",
@@ -1121,8 +1152,9 @@ fn a_macos_root_runs_pipelines() {
 /// [`a_macos_root_runs_echo`]), in the sandbox's own `/tmp`: `df` and
 /// `mount` (`getfsstat64`), `ls -l@O` (`getattrlistbulk`, extended
 /// attributes, file flags), `xattr`, `touch -t` and `stat` (`setattrlist`
-/// times), `cp -p`, `cp -c` (a clone refused, so copied), `mv`, `tar` and
-/// `find -newer`.
+/// times), `cp -p`, `cp -c` (a clone, which here is a copy with the
+/// source's attributes), `chflags` with `ls -lO` and what an immutable file
+/// refuses, `mv`, `tar` and `find -newer`.
 #[test]
 fn a_macos_root_runs_file_tools() {
     let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {

@@ -92,7 +92,7 @@ What doesn't run yet, and why:
 | Exceptions | a fault told to a port before it is a signal (see *Exceptions as Mach messages*): `task_set_exception_ports`/`_get_`/`_swap_`, the same of a thread, `task_register_hardened_exception_handler`, `thread_adopt_exception_handler`; `EXC_BAD_ACCESS`, `EXC_BAD_INSTRUCTION`, `EXC_ARITHMETIC` and `EXC_BREAKPOINT` as `exception_raise`, `_state`, `_state_identity` (`exc`, and `mach_exc` with 64-bit codes) and `mach_exc`'s two identity-protected messages, to the thread's handler, then the task's, then as the signal (`exception.rs`) |
 | Platform calls | `thread_set_tsd_base` (`TPIDRRO_EL0`), cache maintenance |
 | Tested by | `tests/darwin.rs`: a static `LC_UNIXTHREAD` program and an `LC_MAIN` program run through a stand-in dyld (`tests/darwin/dyld.S`), built at test time with `clang -target arm64-apple-macos13` + `ld64.lld`, checking each call's result, one line each (over 200); `NIXVM_DARWIN_ROOT=<root>` runs real tools (file tools, `ps`, `lsof`, `sysctl`, `stty` and an interactive `zsh` on a pty among them) and shell pipelines, and on a Mac (`/`) `tests/darwin/threads.c`, `signals.c`, `procs.c`, `ports.c`, `events.c` and `netsrc.c` (libdispatch's sources on sockets, `getifaddrs`, `getaddrinfo`); `tests/darwin/sockets.c` makes each socket call on arm64 and x86-64 (over 100 lines); on a real root `nc`, `rsync`, `ifconfig`, `curl` and `tests/darwin/sockets.py` run on loopback with no network, and with `NIXVM_NET=host` `getaddrinfo`, `curl` and `git ls-remote` reach the internet |
-| Not yet | vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `process_policy`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, file flags and creation times (the VFS keeps neither), `F_SETLKWTIMEOUT`, `proc_info`'s socket flavours, the Mach exceptions nothing raises (`EXC_CRASH` and corpses, `EXC_GUARD`, `EXC_RESOURCE`, `EXC_SOFTWARE`, `EXC_SYSCALL`; a failed pointer authentication, a misaligned access and floating-point traps are signals only), host exception ports, thread state told signed to an arm64e handler (JavaScriptCore's WebAssembly fault handler wants the pc signed and declines), raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, `mach_vm_remap` sharing pages between tasks, `mach_vm_allocate` in another task, debug registers through `thread_set_state` |
+| Not yet | vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `process_policy`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, setting a creation time, cloning a directory's tree, `F_SETLKWTIMEOUT`, `proc_info`'s socket flavours, the Mach exceptions nothing raises (`EXC_CRASH` and corpses, `EXC_GUARD`, `EXC_RESOURCE`, `EXC_SOFTWARE`, `EXC_SYSCALL`; a failed pointer authentication, a misaligned access and floating-point traps are signals only), host exception ports, thread state told signed to an arm64e handler (JavaScriptCore's WebAssembly fault handler wants the pc signed and declines), raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, `mach_vm_remap` sharing pages between tasks, `mach_vm_allocate` in another task, debug registers through `thread_set_state` |
 
 Run one:
 
@@ -867,21 +867,47 @@ What a Darwin program is told, where the kernel has no such thing:
   mount of the sandbox. `tmpfs` is `tmpfs`, devtmpfs and devpts are `devfs`,
   the Linux virtual filesystems keep their names, everything else is `apfs`
   (what tools expect of `/`). A volume's name is its mount point's last
-  component (`nixvm` for `/`). No volume says it can clone.
+  component (`nixvm` for `/`). Every volume says it can clone
+  (`VOL_CAP_INT_CLONE`) and keeps immutable files (see *Clones* and *File
+  flags* below).
 - **Extended attributes**: Darwin's names have no namespace, Linux's do.
   A Darwin name `N` is kept as `user.N`; a listing shows the `user.` ones,
   stripped. A nonzero `position` is `EINVAL` (it is the resource fork's);
   `XATTR_CREATE`/`XATTR_REPLACE`/`XATTR_NOFOLLOW` are Linux's
   `XATTR_CREATE`/`XATTR_REPLACE` and the `l*` calls. A passthrough mount has
   no extended attributes (`ENOTSUP`); the overlay and tmpfs do.
-- **Times**: the VFS keeps seconds, and no creation time: a creation time
-  reads as the change time, setting one (`ATTR_CMN_CRTIME`) is `ENOTSUP`.
-- **File flags** (`chflags`, `st_flags`, `ATTR_CMN_FLAGS`): none is kept.
-  Every file reads 0; clearing succeeds, setting one is `ENOTSUP` and is
-  counted (`Darwin file flags`).
-- **Clones**: `clonefileat`/`fclonefileat` check their arguments, then fail
-  with `ENOTSUP` as a volume that can't clone does — `cp -c` and
-  `copyfile(3)` copy instead.
+- **Times**: the access, modification and change times are the VFS's, to
+  the nanosecond (`st_atimespec` and its kin, `ATTR_CMN_MODTIME`,
+  `ATTR_CMN_ACCTIME`, `ATTR_CMN_CHGTIME`). `st_birthtimespec` and
+  `ATTR_CMN_CRTIME` are when the file was made, on the filesystems that
+  record it (tmpfs, the overlay's upper layer, a host directory whose host
+  says); elsewhere (an image) the change time stands in. Setting a
+  creation time (`setattrlist` with `ATTR_CMN_CRTIME`) is `ENOTSUP`: it is
+  the filesystem's to keep.
+- **File flags** (`chflags`, `fchflags`, `st_flags`, `ATTR_CMN_FLAGS`,
+  `proc_info`'s `vst_flags`): kept with the file on tmpfs and the overlay. The ones Linux has too are the
+  file's inode flags, so they bind Linux and Darwin tasks alike and
+  `chattr`/`lsattr` and `chflags`/`ls -lO` show each other's: `UF_IMMUTABLE`
+  and `SF_IMMUTABLE` are the immutable flag (nothing about the file
+  changes: `EPERM`), `UF_APPEND` and `SF_APPEND` the append-only one,
+  `UF_NODUMP` no-dump. An immutable or append-only file a Linux task made
+  so reads as the system's (`SF_*`). The others (`UF_HIDDEN`,
+  `SF_ARCHIVED`, …) are stored and read back, and mean nothing to the VM.
+  Who may set them is XNU's rule: the file's owner or root, and root alone
+  for the `SF_*` ones. A filesystem that keeps no flags (an image, `/dev`,
+  a host directory for any flag its host won't let nixvm's user set there)
+  answers `ENOTSUP`, counted (`Darwin file flags`); setting what a file
+  already has succeeds anywhere.
+- **Clones**: `clonefileat`/`fclonefileat` make a copy with a clone's
+  semantics. No filesystem here shares blocks between files, so the new
+  file is a new inode holding the same bytes, with the source's mode (less
+  its set-id bits), access and modification times, flags and extended
+  attributes, and its owner when root asks without `CLONE_NOOWNERCOPY` —
+  everything a program can see of a clone except the disk space it saves
+  and the time it doesn't take. A regular file or, with `CLONE_NOFOLLOW`,
+  a symbolic link: a directory's tree is not cloned (`ENOTSUP`, counted).
+  `EEXIST` if the name is taken, `EXDEV` across volumes. `cp -c` and
+  `copyfile(3)`'s `COPYFILE_CLONE` clone this way instead of falling back.
 - **Guarded descriptors**: opened, written and closed as asked, with XNU's
   argument checks; the guard itself is not enforced (a plain `close` works).
 - **`fsgetpath`**: there is no inode index, so the file is looked for among
@@ -1019,11 +1045,10 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
    signal carries them: `sigaction` reports the default, `kill` refuses
    them), signing the frame's thread state with the process's keys.
 6. *(done, round 6)* **Files and structs**: see *Files, terminals and the
-   process table* below. Left: file flags and creation times (the VFS
-   keeps neither: `chflags` to a nonzero value is `ENOTSUP`, a creation
-   time reads as the change time), sub-second timestamps (the VFS keeps
-   seconds), clones (`clonefileat` is `ENOTSUP`; `cp -c` copies), guard
-   enforcement, `F_SETLKWTIMEOUT`, `F_LOG2PHYS`, `searchfs`, `exchangedata`,
+   process table* below. File flags, creation times, nanosecond
+   timestamps and clones (copies with a clone's attributes) came with the
+   VFS keeping them. Left: setting a creation time, cloning a directory,
+   guard enforcement, `F_SETLKWTIMEOUT`, `F_LOG2PHYS`, `searchfs`, `exchangedata`,
    ACLs, the terminal requests Linux's ptys lack (`TIOCSTI`, `TIOCEXCL`,
    `TIOCPKT`).
 7. *(done, round 6)* **sysctl/proc_info**: `kern.proc.*`, `kern.procargs2`

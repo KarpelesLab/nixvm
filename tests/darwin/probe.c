@@ -219,9 +219,29 @@ static void files(void) {
     sys6(SYS_stat64, (i64)xf, (i64)st, 0, 0, 0, 0);
     kv("setattrlist_mtime", *(u64 *)(st + 48));
     kv("setattrlist_atime", *(u64 *)(st + 32));
-    // A creation time (0x200) isn't kept: ENOTSUP, nothing set.
+    // To the nanosecond.
+    kv("setattrlist_mtime_nsec", *(u64 *)(st + 56));
+    kv("setattrlist_atime_nsec", *(u64 *)(st + 40));
+    // A creation time (0x200) is the filesystem's to keep, not a
+    // program's to set: ENOTSUP, nothing set.
     al.common = 0x200;
     kv("setattrlist_crtime", err(sys6(221, (i64)xf, (i64)&al, (i64)ts, 16, 0, 0)));
+    // st_birthtimespec: when the file was made, which is not long ago, no
+    // later than its last change, and stays when that moves (the times
+    // set above moved it).
+    u64 born = *(u64 *)(st + 80), born_ns = *(u64 *)(st + 88);
+    u64 changed = *(u64 *)(st + 64), changed_ns = *(u64 *)(st + 72);
+    kv("birthtime_real", (u64)(born > 1700000000 && born_ns < 1000000000));
+    kv("birthtime_before_change", (u64)(born < changed || (born == changed && born_ns < changed_ns)));
+    sys6(15 /* chmod */, (i64)xf, 0600, 0, 0, 0, 0);
+    sys6(SYS_stat64, (i64)xf, (i64)st, 0, 0, 0, 0);
+    kv("birthtime_kept", (u64)(*(u64 *)(st + 80) == born && *(u64 *)(st + 88) == born_ns));
+    // getattrlist's ATTR_CMN_CRTIME (0x200) is the same time.
+    al.common = 0x200;
+    zero(buf, 64);
+    r = sys6(220, (i64)xf, (i64)&al, (i64)buf, 64, 0, 0);
+    kv("getattrlist_crtime", (u64)(!r.carry && *(u32 *)buf == 20 && *(u64 *)(buf + 4) == born
+                                   && *(u64 *)(buf + 12) == born_ns));
 
     // getattrlist: RETURNED_ATTRS | NAME | OBJTYPE | FULLPATH of a file
     // reached through a symlinked directory.
@@ -265,9 +285,38 @@ static void files(void) {
     kv("rename_swap_size", *(u64 *)(st + 96));
     kv("rename_both", err(sys6(488, -2, (i64)"/ren-a", -2, (i64)"/ren-b", 6, 0)));
 
-    // clonefileat: no filesystem here shares blocks.
+    // clonefileat: a new file with the source's contents, mode and times
+    // (no filesystem here shares blocks: the clone is a copy), never over
+    // a name that is there.
+    sys6(15 /* chmod */, (i64)"/ren-a", 0640, 0, 0, 0, 0);
+    sys6(138 /* utimes */, (i64)"/ren-a", (i64)tv, 0, 0, 0, 0);
+    sys6(236 /* setxattr */, (i64)"/ren-a", (i64)xn, (i64)"kept", 4, 0, 0);
     kv("clonefile", err(sys6(462, -2, (i64)"/ren-a", -2, (i64)"/clone-new", 0, 0)));
     kv("clonefile_exists", err(sys6(462, -2, (i64)"/ren-a", -2, (i64)"/ren-b", 0, 0)));
+    u8 st2[144];
+    sys6(SYS_stat64, (i64)"/ren-a", (i64)st, 0, 0, 0, 0);
+    r = sys6(SYS_stat64, (i64)"/clone-new", (i64)st2, 0, 0, 0, 0);
+    kv("clonefile_inode", (u64)(!r.carry && *(u64 *)(st + 8) != *(u64 *)(st2 + 8)));
+    kv("clonefile_size", *(u64 *)(st2 + 96));
+    kv("clonefile_mode", *(u16 *)(st2 + 4) & 07777);
+    kv("clonefile_mtime", *(u64 *)(st2 + 48));
+    kv("clonefile_mtime_usec", *(u64 *)(st2 + 56) / 1000);
+    zero(buf, 16);
+    r = sys6(234, (i64)"/clone-new", (i64)xn, (i64)buf, 16, 0, 0);
+    ks("clonefile_xattr", r.carry ? "?" : buf);
+    i64 cfd = sys(SYS_open, (i64)"/clone-new", 0, 0);
+    zero(buf, 16);
+    sys(SYS_read, cfd, (i64)buf, 15);
+    ks("clonefile_data", buf);
+    // fclonefileat (517) from the descriptor, whose position stays.
+    kv("fclonefile", err(sys6(517, cfd, -2, (i64)"/clone-fd", 0, 0, 0)));
+    r = sys6(SYS_stat64, (i64)"/clone-fd", (i64)st2, 0, 0, 0, 0);
+    kv("fclonefile_size", r.carry ? 99 : *(u64 *)(st2 + 96));
+    kv("fclonefile_position", (u64)sys6(199 /* lseek */, cfd, 0, 1, 0, 0, 0).x0);
+    sys(SYS_close, cfd, 0, 0);
+    // A directory's tree isn't cloned; an unknown flag is EINVAL.
+    kv("clonefile_dir", err(sys6(462, -2, (i64)"/probe-dir", -2, (i64)"/clone-dir", 0, 0)));
+    kv("clonefile_flags", err(sys6(462, -2, (i64)"/ren-a", -2, (i64)"/clone-x", 8, 0)));
 
     // fsgetpath of an open file's (device, inode).
     i64 pfd = sys(SYS_open, (i64)"/etc/darwin-probe", 0, 0);
@@ -279,9 +328,39 @@ static void files(void) {
     kv("fsgetpath_len", r.carry ? 0 : (u64)r.x0);
     sys(SYS_close, pfd, 0, 0);
 
-    // chflags: no flags is every file's state; any other isn't kept.
+    // chflags: a flag is kept and read back (UF_HIDDEN, 0x8000), by stat
+    // and by getattrlist's ATTR_CMN_FLAGS (0x40000); UF_IMMUTABLE (2) is
+    // enforced until it is cleared, UF_APPEND (4) lets a file only grow.
     kv("chflags_none", err(sys6(34, (i64)xf, 0, 0, 0, 0, 0)));
     kv("chflags_hidden", err(sys6(34, (i64)xf, 0x8000, 0, 0, 0, 0)));
+    sys6(SYS_stat64, (i64)xf, (i64)st, 0, 0, 0, 0);
+    kv("st_flags", *(u32 *)(st + 116));
+    al.common = 0x40000;
+    al.vol = 0;
+    zero(buf, 16);
+    r = sys6(220, (i64)xf, (i64)&al, (i64)buf, 16, 0, 0);
+    kv("getattrlist_flags", r.carry ? 99 : *(u32 *)(buf + 4));
+    kv("chflags_uchg", err(sys6(34, (i64)xf, 0x8002, 0, 0, 0, 0)));
+    sys6(SYS_stat64, (i64)xf, (i64)st, 0, 0, 0, 0);
+    kv("st_flags_uchg", *(u32 *)(st + 116));
+    kv("uchg_open_write", err(sys6(SYS_open, (i64)xf, 1, 0, 0, 0, 0)));
+    kv("uchg_unlink", err(sys6(10 /* unlink */, (i64)xf, 0, 0, 0, 0, 0)));
+    kv("uchg_chmod", err(sys6(15 /* chmod */, (i64)xf, 0644, 0, 0, 0, 0)));
+    i64 ffd = sys(SYS_open, (i64)xf, 0, 0);
+    kv("fchflags_uappnd", err(sys6(35, ffd, 0x4, 0, 0, 0, 0)));
+    sys(SYS_close, ffd, 0, 0);
+    kv("uappnd_open_write", err(sys6(SYS_open, (i64)xf, 1, 0, 0, 0, 0)));
+    r = sys6(SYS_open, (i64)xf, 1 | 8 /* O_APPEND */, 0, 0, 0, 0);
+    kv("uappnd_open_append", err(r));
+    if (!r.carry)
+        sys(SYS_close, r.x0, 0, 0);
+    kv("chflags_clear", err(sys6(34, (i64)xf, 0, 0, 0, 0, 0)));
+    r = sys6(SYS_open, (i64)xf, 1, 0, 0, 0, 0);
+    kv("cleared_open_write", err(r));
+    if (!r.carry)
+        sys(SYS_close, r.x0, 0, 0);
+    // A flag on a file of a filesystem that keeps none (/dev): ENOTSUP.
+    kv("chflags_dev", err(sys6(34, (i64)"/dev/null", 0x8000, 0, 0, 0, 0)));
 
     // A guarded descriptor: opened O_CLOEXEC with its guard, closed with it.
     u64 guard = 0x1234;

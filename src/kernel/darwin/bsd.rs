@@ -498,12 +498,17 @@ impl Kernel {
         let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
             return Call::fail(Errno::ENOMEM);
         };
-        let args = if sys == Sysno::Fstat {
-            [a[0], s, 0, 0, 0, 0]
+        let (args, target) = if sys == Sysno::Fstat {
+            ([a[0], s, 0, 0, 0, 0], (a[0], 0, 0))
         } else {
-            [a[0], a[1], s, a[3], 0, 0]
+            ([a[0], a[1], s, a[3], 0, 0], (a[0], a[1], a[3]))
         };
-        Call::linux(sys, args, Post::Stat { user, scratch: s })
+        let post = Post::Stat {
+            user,
+            scratch: s,
+            target,
+        };
+        Call::linux(sys, args, post)
     }
 
     /// `getdirentries64(fd, buf, size, basep)`: Linux's `getdents64` into

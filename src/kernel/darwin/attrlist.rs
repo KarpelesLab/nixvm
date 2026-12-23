@@ -47,13 +47,15 @@ const FSOPT_PACK_INVAL: u64 = 0x8;
 const FSOPT_CMN_EXTENDED: u64 = 0x20;
 /// `VOL_CAP_FMT_*` nixvm's filesystems have: persistent object IDs,
 /// symlinks, hard links, sparse files, case-sensitive and -preserving
-/// names, a fast `statfs`, files past 2 TB, 64-bit object IDs, no
-/// immutable files — and all there are.
-const CAP_FORMAT: (u32, u32) = (0x0022_0f47, 0x07ff_ffff);
+/// names, a fast `statfs`, files past 2 TB, 64-bit object IDs — and all
+/// there are (files can be immutable: `VOL_CAP_FMT_NO_IMMUTABLE_FILES`
+/// is known and not set).
+const CAP_FORMAT: (u32, u32) = (0x0002_0f47, 0x07ff_ffff);
 /// `VOL_CAP_INT_*`: attribute lists, `F_PREALLOCATE`, advisory locks,
-/// `flock`, `access` by attribute, extended attributes, renames that swap
-/// and that don't replace.
-const CAP_INTERFACES: (u32, u32) = (0x000c_4b42, 0x01ff_ffff);
+/// `flock`, `access` by attribute, extended attributes, clones
+/// (`clonefileat`, which copies), renames that swap and that don't
+/// replace.
+const CAP_INTERFACES: (u32, u32) = (0x000d_4b42, 0x01ff_ffff);
 
 /// What a call asks for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -289,9 +291,10 @@ fn pack(ask: &Ask, n: &Node<'_>, pack_inval: bool, bulk: bool) -> Vec<u8> {
             },
             // The text encoding of its name: XNU's default.
             0x100 => p.put_u32(0, bit, 0x7e),
-            // Its creation time isn't kept: the change time is the best
-            // there is.
-            0x200 | 0x800 => p.put(0, bit, &timespec(st.time(2))),
+            // When it was made, where its filesystem keeps that (the
+            // change time where not); when it last changed.
+            0x200 => p.put(0, bit, &timespec(st.birth())),
+            0x800 => p.put(0, bit, &timespec(st.time(2))),
             0x400 => p.put(0, bit, &timespec(st.time(1))),
             0x1000 => p.put(0, bit, &timespec(st.time(0))),
             // Never backed up.
@@ -301,8 +304,8 @@ fn pack(ask: &Ask, n: &Node<'_>, pack_inval: bool, bulk: bool) -> Vec<u8> {
             0x8000 => p.put_u32(0, bit, st.uid()),
             0x1_0000 => p.put_u32(0, bit, st.gid()),
             0x2_0000 => p.put_u32(0, bit, st.mode()),
-            // Its flags: no file has any (see `setattr`).
-            0x4_0000 => p.put_u32(0, bit, 0),
+            // Its flags (see `setattr`).
+            0x4_0000 => p.put_u32(0, bit, st.flags()),
             0x20_0000 => p.put_u32(0, bit, n.access),
             // Its ACL: none.
             0x40_0000 => p.skip(8),

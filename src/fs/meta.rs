@@ -298,6 +298,62 @@ pub mod flags {
         x
     }
 
+    /// Darwin's `st_flags` that say what an inode flag says, the owner's
+    /// and the system's: `UF_NODUMP`, `UF_IMMUTABLE`, `UF_APPEND`,
+    /// `SF_IMMUTABLE`, `SF_APPEND`. A file's other Darwin flags (hidden,
+    /// archived, …) are only kept ([`super::super::Attrs::bsd_flags`]).
+    pub const BSD_NODUMP: u32 = 0x1;
+    /// See [`BSD_NODUMP`].
+    pub const BSD_UF_IMMUTABLE: u32 = 0x2;
+    /// See [`BSD_NODUMP`].
+    pub const BSD_UF_APPEND: u32 = 0x4;
+    /// See [`BSD_NODUMP`].
+    pub const BSD_SF_IMMUTABLE: u32 = 0x2_0000;
+    /// See [`BSD_NODUMP`].
+    pub const BSD_SF_APPEND: u32 = 0x4_0000;
+    /// All of them.
+    pub const BSD_INODE: u32 =
+        BSD_NODUMP | BSD_UF_IMMUTABLE | BSD_UF_APPEND | BSD_SF_IMMUTABLE | BSD_SF_APPEND;
+
+    /// The inode flags a Darwin `st_flags` word asks for: immutable and
+    /// append-only by either of their two flags, no-dump.
+    #[must_use]
+    pub const fn from_bsd(bsd: u32) -> u32 {
+        let mut flags = 0;
+        if bsd & (BSD_UF_IMMUTABLE | BSD_SF_IMMUTABLE) != 0 {
+            flags |= IMMUTABLE;
+        }
+        if bsd & (BSD_UF_APPEND | BSD_SF_APPEND) != 0 {
+            flags |= APPEND;
+        }
+        if bsd & BSD_NODUMP != 0 {
+            flags |= NODUMP;
+        }
+        flags
+    }
+
+    /// The Darwin `st_flags` of a node with inode flags `flags` whose last
+    /// `chflags` kept `kept`: what was kept, with the flags that have an
+    /// inode flag as that now is — `chattr` may have changed it since, and
+    /// an immutable or append-only file nobody said which kind of is the
+    /// system's (it took a capability to make it so).
+    #[must_use]
+    pub const fn to_bsd(flags: u32, kept: u32) -> u32 {
+        let mut bsd = kept & !BSD_INODE;
+        if flags & NODUMP != 0 {
+            bsd |= BSD_NODUMP;
+        }
+        if flags & IMMUTABLE != 0 {
+            let which = kept & (BSD_UF_IMMUTABLE | BSD_SF_IMMUTABLE);
+            bsd |= if which != 0 { which } else { BSD_SF_IMMUTABLE };
+        }
+        if flags & APPEND != 0 {
+            let which = kept & (BSD_UF_APPEND | BSD_SF_APPEND);
+            bsd |= if which != 0 { which } else { BSD_SF_APPEND };
+        }
+        bsd
+    }
+
     /// `FS_*_FL` for the `FS_XFLAG_*` in `xflags` that both forms have
     /// (`fileattr_fill_xflags`).
     #[must_use]
@@ -322,6 +378,24 @@ pub(super) fn enotty() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn darwin_flags_follow_the_inode_flags() {
+        use flags::*;
+        // uchg and hidden: the inode is immutable, and both read back.
+        let bsd = BSD_UF_IMMUTABLE | 0x8000;
+        assert_eq!(from_bsd(bsd), IMMUTABLE);
+        assert_eq!(to_bsd(IMMUTABLE, bsd), bsd);
+        // chattr -i since: the flag is gone, the hidden one stays.
+        assert_eq!(to_bsd(0, bsd), 0x8000);
+        // chattr +i +a +d on a file Darwin never flagged: the system's.
+        assert_eq!(
+            to_bsd(IMMUTABLE | APPEND | NODUMP | NOATIME, 0),
+            BSD_SF_IMMUTABLE | BSD_SF_APPEND | BSD_NODUMP
+        );
+        assert_eq!(from_bsd(BSD_SF_APPEND | BSD_NODUMP), APPEND | NODUMP);
+        assert_eq!(from_bsd(0x8000), 0);
+    }
 
     #[test]
     fn times_order_and_convert() {

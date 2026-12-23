@@ -6,18 +6,19 @@
 //! `setattrlist`'s buffer is the attributes the `attrlist` names, in bit
 //! order, with no length in front. The ones nixvm's files have are set:
 //! the modification and access times, the owner, the group, the mode and
-//! the flags. The others a Mac's filesystem keeps (a creation or backup
-//! time, Finder info, an ACL) fail with `ENOTSUP` and are counted as
-//! unsupported: nothing here would remember them.
+//! the flags. The others a Mac's filesystem keeps (a backup time, Finder
+//! info, an ACL) fail with `ENOTSUP` and are counted as unsupported:
+//! nothing here would remember them.
 //!
-//! A file's creation time reads as its modification time (see
-//! `docs/darwin.md`), so setting one is refused too.
+//! A file's creation time is when the VFS made it (see `docs/darwin.md`):
+//! it is read, and setting another is refused the same way.
 
 use super::files::{CWD, NOFOLLOW, SCRATCH_AUX};
 use super::{Call, Kernel, Post, ServiceCtx, is_err};
 use crate::abi::arch::Sysno;
 use crate::abi::errno::Errno;
 use crate::darwin::abi;
+use crate::fs::flags as inode_flags;
 use crate::vcpu::{GuestMemory, Vcpu};
 
 /// `ATTR_BIT_MAP_COUNT`.
@@ -392,46 +393,66 @@ impl Kernel {
 
     /// Set `target`'s BSD flags (`st_flags`): 0, or the error.
     ///
-    /// nixvm's files keep no flags — every file's read 0 — so only setting
-    /// none succeeds; any other fails as on a filesystem without them
-    /// (`ENOTSUP`), and is counted as unsupported.
+    /// The flags Linux has too are the file's inode flags, which is what
+    /// enforces them, for Linux tasks as well: `UF_IMMUTABLE` and
+    /// `SF_IMMUTABLE` make it immutable, `UF_APPEND` and `SF_APPEND`
+    /// append-only, `UF_NODUMP` is no-dump. The others (hidden, archived,
+    /// …) are kept with the file and read back. Who may is XNU's rule,
+    /// not Linux's: the file's owner or root, and root alone for the
+    /// system's (`SF_*`). A filesystem that keeps no flags (a host
+    /// directory for any but the ones its host lets nixvm's user set, an
+    /// image) answers `ENOTSUP`, counted as unsupported; setting what is
+    /// already so succeeds anywhere.
     fn darwin_set_flags(
         &self,
         cx: &mut ServiceCtx,
         target: Target,
         flags: u32,
-        vcpu: &mut dyn Vcpu,
+        _vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> i64 {
-        let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
-            return -i64::from(Errno::ENOMEM.0);
-        };
-        let at = s + SCRATCH_AUX + 0x40;
-        let st = match target {
+        /// The system's flags (`SF_SETTABLE`).
+        const SF_ALL: u32 = 0xffff_0000;
+        let (dirfd, path, how) = match target {
             Target::Path {
                 dirfd,
                 path,
                 nofollow,
-            } => {
-                let f = if nofollow { NOFOLLOW } else { 0 };
-                self.darwin_lstat(cx, dirfd, path, f, at, vcpu, mem)
-            }
-            Target::Fd(fd) => self.darwin_lstat(cx, fd, 0, 0, at, vcpu, mem),
+            } => (dirfd, path, if nofollow { NOFOLLOW } else { 0 }),
+            Target::Fd(fd) => (fd, 0, 0),
         };
-        let st = match st {
-            Ok(st) => st,
+        let (attrs, abs) = match self.darwin_node(cx, dirfd, path, how, mem) {
+            Ok(found) => found,
             Err(e) => return e,
         };
         // The owner's to set, or root's.
         let euid = cx.cur.creds.euid;
-        if euid != 0 && euid != st.uid() {
+        if euid != 0 && euid != attrs.uid {
             return -i64::from(Errno::EPERM.0);
         }
-        if flags == 0 {
+        let old = inode_flags::to_bsd(attrs.flags, attrs.bsd_flags);
+        if euid != 0 && (old ^ flags) & SF_ALL != 0 {
+            return -i64::from(Errno::EPERM.0);
+        }
+        if old == flags {
             return 0;
         }
-        self.note_unsupported("Darwin file flags", u64::from(flags));
-        -i64::from(Errno::EOPNOTSUPP.0)
+        let inode = (attrs.flags
+            & !(inode_flags::IMMUTABLE | inode_flags::APPEND | inode_flags::NODUMP))
+            | inode_flags::from_bsd(flags);
+        let set = match abs {
+            Some(abs) => self.vfs_for(cx).set_flags(&abs, inode, Some(flags)),
+            None => Err(std::io::Error::from_raw_os_error(25)),
+        };
+        match set {
+            Ok(()) => 0,
+            // No flags there (ENOTTY), or not that one (EOPNOTSUPP).
+            Err(e) if matches!(e.raw_os_error(), Some(25 | 95)) => {
+                self.note_unsupported("Darwin file flags", u64::from(flags));
+                -i64::from(Errno::EOPNOTSUPP.0)
+            }
+            Err(e) => crate::kernel::io_errno(&e),
+        }
     }
 
     /// The target of a path call: `(dirfd, path)` with Darwin's `dirfd`.

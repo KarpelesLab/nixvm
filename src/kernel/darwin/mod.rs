@@ -396,8 +396,14 @@ pub(super) enum Post {
     /// The value as it is in `x0`, nothing else touched (a fast trap, a
     /// platform call).
     Raw,
-    /// A `stat` written to `scratch` in Linux's layout, for `user`.
-    Stat { user: u64, scratch: u64 },
+    /// A `stat` written to `scratch` in Linux's layout, for `user`; `target`
+    /// is what was described (`dirfd`, the path or 0 for the descriptor
+    /// itself, Linux's `AT_*` flags), to add what that layout lacks.
+    Stat {
+        user: u64,
+        scratch: u64,
+        target: (u64, u64, u64),
+    },
     /// `getdirentries64`: Linux `dirent64`s at `scratch` for `user`'s
     /// `size` bytes, `fd` positioned at `start` before the call, and the
     /// position stored at `basep`.
@@ -732,11 +738,19 @@ impl Kernel {
     ) -> (u64, u64, bool) {
         let efault = (abi::errno::EFAULT, 0, true);
         match post {
-            Post::Stat { user, scratch } => {
+            Post::Stat {
+                user,
+                scratch,
+                target: (dirfd, path, flags),
+            } => {
                 let Ok(l) = mem.read_vec(scratch, 144) else {
                     return efault;
                 };
-                let d = abi::stat64_from_linux(self.arch, &l);
+                let mut d = abi::stat64_from_linux(self.arch, &l);
+                // The birth time and the flags, which Linux's layout lacks.
+                if let Ok((attrs, _)) = self.darwin_node(cx, dirfd, path, flags, mem) {
+                    files::Extra::of(&attrs).put(&mut d);
+                }
                 if mem.write(user, &d).is_err() {
                     return efault;
                 }

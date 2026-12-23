@@ -14,7 +14,8 @@ use crate::abi::Arch;
 use crate::abi::arch::Sysno;
 use crate::abi::errno::Errno;
 use crate::darwin::abi::{self, sys};
-use crate::kernel::{Fd, err};
+use crate::fs::{Attrs, NodeKind, SetTime, flags as inode_flags};
+use crate::kernel::{Fd, err, io_errno};
 use crate::vcpu::{GuestMemory, Vcpu};
 
 /// Linux `AT_FDCWD`, as a register.
@@ -58,11 +59,40 @@ pub(in crate::kernel) enum After {
     Poll { user: u64, scratch: u64, n: u64 },
 }
 
+/// What a Linux `struct stat` has no room for: when the node was made,
+/// where its filesystem says, and its Darwin flags (`st_flags`: the ones
+/// `chflags` kept, with those an inode flag stands for as that now is).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::kernel) struct Extra {
+    birth: Option<(u64, u64)>,
+    flags: u32,
+}
+
+impl Extra {
+    pub(in crate::kernel) fn of(a: &Attrs) -> Self {
+        Self {
+            birth: a.btime.map(|t| (t.sec as u64, u64::from(t.nsec))),
+            flags: inode_flags::to_bsd(a.flags, a.bsd_flags),
+        }
+    }
+
+    /// Into a Darwin `struct stat64`: `st_birthtimespec` (which the
+    /// change time stood in for) and `st_flags`.
+    pub(in crate::kernel) fn put(self, stat64: &mut [u8]) {
+        if let Some((sec, nsec)) = self.birth {
+            stat64[80..88].copy_from_slice(&sec.to_le_bytes());
+            stat64[88..96].copy_from_slice(&nsec.to_le_bytes());
+        }
+        stat64[116..120].copy_from_slice(&self.flags.to_le_bytes());
+    }
+}
+
 /// A Linux `struct stat`, as the VM's handlers write it for its
-/// architecture.
+/// architecture, with what it leaves out ([`Extra`]).
 pub(super) struct LinuxStat {
     raw: Vec<u8>,
     x86: bool,
+    extra: Extra,
 }
 
 impl LinuxStat {
@@ -73,7 +103,24 @@ impl LinuxStat {
         Self {
             raw,
             x86: arch == Arch::X86_64,
+            extra: Extra::default(),
         }
+    }
+
+    fn with(mut self, extra: Extra) -> Self {
+        self.extra = extra;
+        self
+    }
+
+    /// `(seconds, nanoseconds)` of when it was made: its change time on a
+    /// filesystem that doesn't say.
+    pub(super) fn birth(&self) -> (u64, u64) {
+        self.extra.birth.unwrap_or_else(|| self.time(2))
+    }
+
+    /// Its Darwin flags (`st_flags`).
+    pub(super) fn flags(&self) -> u32 {
+        self.extra.flags
     }
 
     fn u64(&self, o: usize) -> u64 {
@@ -316,9 +363,32 @@ impl Kernel {
         if super::is_err(r) {
             return Err(r);
         }
+        let extra = self
+            .darwin_node(cx, dirfd, path, flags, mem)
+            .map_or_else(|_| Extra::default(), |(a, _)| Extra::of(&a));
         mem.read_vec(at, LinuxStat::LEN)
-            .map(|raw| LinuxStat::new(self.arch, raw))
+            .map(|raw| LinuxStat::new(self.arch, raw).with(extra))
             .map_err(|_| err(Errno::EFAULT))
+    }
+
+    /// The node `fstatat(dirfd, path, flags)` — Linux's arguments — or
+    /// `fstat(dirfd)` (`path` 0) describes, as the filesystem has it, and
+    /// the path it was found at (none for a pipe, a socket, a terminal).
+    pub(in crate::kernel) fn darwin_node(
+        &self,
+        cx: &ServiceCtx,
+        dirfd: u64,
+        path: u64,
+        flags: u64,
+        mem: &GuestMemory,
+    ) -> Result<(Attrs, Option<String>), i64> {
+        let mut vfs = self.vfs_for(cx);
+        if path == 0 {
+            let abs = Self::darwin_fd_abs(cx, dirfd)?;
+            Self::fd_attrs(&mut vfs, cx, dirfd as i32).map(|a| (a, abs))
+        } else {
+            self.stat_at_path(&mut vfs, cx, dirfd as i64, path, flags & NOFOLLOW, mem)
+        }
     }
 }
 
@@ -347,6 +417,13 @@ const GUARD_DUP: u64 = 0x2;
 const GUARD_ALL: u64 = 0x1f;
 /// `CLONE_NOFOLLOW`, `CLONE_NOOWNERCOPY`, `CLONE_ACL`.
 const CLONE_FLAGS: u64 = 0x7;
+const CLONE_NOFOLLOW: u64 = 0x1;
+const CLONE_NOOWNERCOPY: u64 = 0x2;
+/// Darwin's `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`: how a
+/// clone's file is made.
+const O_CLONE_TO: u64 = 0x1 | 0x200 | 0x800 | 0x100 | O_CLOEXEC;
+/// How much of a file a clone copies at a time.
+const CLONE_CHUNK: u64 = 1 << 20;
 
 /// What `pathconf` is asked of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -628,11 +705,19 @@ impl Kernel {
     }
 
     /// `clonefileat(src_dirfd, src, dst_dirfd, dst, flags)` and
-    /// `fclonefileat(srcfd, …)` (`from.1` 0): a copy that shares its
-    /// blocks until written. None of nixvm's filesystems can share them, so
-    /// — once the arguments have been checked as a Mac checks them — the
-    /// answer is a volume's that can't clone, `ENOTSUP`: `cp -c` and
-    /// `copyfile` then copy the bytes.
+    /// `fclonefileat(srcfd, …)` (`from.1` 0): a new file with the
+    /// source's contents and attributes, which on a Mac shares its blocks
+    /// until one of the two is written.
+    ///
+    /// None of nixvm's filesystems shares blocks, so the clone is a copy:
+    /// a new inode holding the same bytes, with the source's mode (less
+    /// its set-id bits, as XNU clears them), its owner if root asks and
+    /// `CLONE_NOOWNERCOPY` doesn't say otherwise (the caller's if not),
+    /// its access and modification times, its flags and its extended
+    /// attributes — everything a program can see of a clone but the disk
+    /// space it saves. A file or, with `CLONE_NOFOLLOW`, a symbolic link;
+    /// a directory's tree is not cloned (`ENOTSUP`, counted). `EEXIST` if
+    /// the name is taken, `EXDEV` across volumes, as on a Mac.
     fn darwin_clonefile(
         &self,
         cx: &mut ServiceCtx,
@@ -645,20 +730,139 @@ impl Kernel {
         if flags & !CLONE_FLAGS != 0 {
             return Call::fail(Errno::EINVAL);
         }
+        if let Some(denied) = self.darwin_denied(cx, Sysno::CopyFileRange, mem) {
+            return denied;
+        }
         let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
             return Call::fail(Errno::ENOMEM);
         };
-        let at = s + SCRATCH_AUX;
         // CLONE_NOFOLLOW: a symlink is itself the source.
-        let nofollow = if flags & 1 != 0 { NOFOLLOW } else { 0 };
-        if let Err(e) = self.darwin_lstat(cx, from.0, from.1, nofollow, at, vcpu, mem) {
-            return Call::done(e, Post::Bsd);
+        let nofollow = if flags & CLONE_NOFOLLOW != 0 {
+            NOFOLLOW
+        } else {
+            0
+        };
+        let (src, src_abs) = match self.darwin_node(cx, from.0, from.1, nofollow, mem) {
+            Ok((a, Some(abs))) => (a, abs),
+            Ok((_, None)) => return Call::fail(Errno::EINVAL),
+            Err(e) => return Call::done(e, Post::Bsd),
+        };
+        match self.darwin_node(cx, to.0, to.1, NOFOLLOW, mem) {
+            Ok(_) => return Call::fail(Errno::EEXIST),
+            Err(e) if e == err(Errno::ENOENT) => {}
+            Err(e) => return Call::done(e, Post::Bsd),
         }
-        match self.darwin_lstat(cx, to.0, to.1, NOFOLLOW, at, vcpu, mem) {
-            Ok(_) => Call::fail(Errno::EEXIST),
-            Err(e) if e == err(Errno::ENOENT) => Call::fail(Errno::EOPNOTSUPP),
-            Err(e) => Call::done(e, Post::Bsd),
+        let made = match src.kind {
+            NodeKind::File => self.darwin_clone_file(cx, from, to, s, vcpu, mem),
+            NodeKind::Symlink => {
+                let target = self.vfs_for(cx).readlink(&src_abs);
+                match target {
+                    Ok(t) if t.len() < NAME_ROOM => {
+                        let mut bytes = t.into_bytes();
+                        bytes.push(0);
+                        if mem.write(s + SCRATCH_NAME, &bytes).is_err() {
+                            return Call::fail(Errno::EFAULT);
+                        }
+                        let a = [s + SCRATCH_NAME, to.0, to.1, 0, 0, 0];
+                        self.darwin_sys(cx, Sysno::Symlinkat, a, vcpu, mem)
+                    }
+                    Ok(_) => err(Errno::ENAMETOOLONG),
+                    Err(e) => io_errno(&e),
+                }
+            }
+            NodeKind::Dir => {
+                self.note_unsupported("Darwin clonefile of a directory", flags);
+                err(Errno::EOPNOTSUPP)
+            }
+            _ => err(Errno::EINVAL),
+        };
+        if super::is_err(made) {
+            return Call::done(made, Post::Bsd);
         }
+        // The clone is there: give it what the source has, and take it
+        // away again if it turns out to be on another volume.
+        let Ok((dst, Some(dst_abs))) = self.darwin_node(cx, to.0, to.1, NOFOLLOW, mem) else {
+            return Call::done(0, Post::Bsd);
+        };
+        if dst.dev != src.dev {
+            self.darwin_sys(cx, Sysno::Unlinkat, [to.0, to.1, 0, 0, 0, 0], vcpu, mem);
+            return Call::fail(Errno::EXDEV);
+        }
+        let own = cx.cur.creds.euid == 0 && flags & CLONE_NOOWNERCOPY == 0;
+        let mut vfs = self.vfs_for(cx);
+        if own {
+            let _ = vfs.set_owner(&dst_abs, Some(src.uid), Some(src.gid));
+        }
+        if src.kind == NodeKind::File {
+            let _ = vfs.set_mode(&dst_abs, src.mode & 0o1777);
+        }
+        for name in vfs.listxattr(&src_abs).unwrap_or_default() {
+            if let Ok(value) = vfs.getxattr(&src_abs, &name) {
+                let _ = vfs.setxattr(&dst_abs, &name, &value);
+            }
+        }
+        let _ = vfs.set_times(&dst_abs, SetTime::at(src.atime), SetTime::at(src.mtime));
+        // Last: an immutable clone takes no more changes.
+        if src.flags != 0 || src.bsd_flags != 0 {
+            let _ = vfs.set_flags(&dst_abs, src.flags, Some(src.bsd_flags));
+        }
+        Call::done(0, Post::Bsd)
+    }
+
+    /// The file part of a clone: `to` made anew (never over a name that
+    /// is there) and filled with the bytes of `from` (a path, or the
+    /// descriptor `from.0` when `from.1` is 0, whose position stays where
+    /// it is). 0, or the error, with nothing left behind.
+    fn darwin_clone_file(
+        &self,
+        cx: &mut ServiceCtx,
+        from: (u64, u64),
+        to: (u64, u64),
+        scratch: u64,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> i64 {
+        let close = |k: &Self, cx: &mut ServiceCtx, fd: i64, vcpu: &mut dyn Vcpu, mem: &mut _| {
+            k.darwin_sys(cx, Sysno::Close, [fd as u64, 0, 0, 0, 0, 0], vcpu, mem);
+        };
+        let src = if from.1 == 0 {
+            from.0 as i64
+        } else {
+            let how = abi::open_flags(self.arch, O_CLOEXEC);
+            let a = [from.0, from.1, how, 0, 0, 0];
+            let fd = self.darwin_sys(cx, Sysno::Openat, a, vcpu, mem);
+            if super::is_err(fd) {
+                return fd;
+            }
+            fd
+        };
+        let how = abi::open_flags(self.arch, O_CLONE_TO);
+        let dst = self.darwin_sys(cx, Sysno::Openat, [to.0, to.1, how, 0o600, 0, 0], vcpu, mem);
+        let mut r = dst;
+        if !super::is_err(dst) {
+            // sendfile from an offset of its own, so that a descriptor's
+            // position isn't moved.
+            let at = scratch + SCRATCH_AUX;
+            r = if mem.write(at, &0u64.to_le_bytes()).is_ok() {
+                loop {
+                    let a = [dst as u64, src as u64, at, CLONE_CHUNK, 0, 0];
+                    let n = self.darwin_sys(cx, Sysno::Sendfile, a, vcpu, mem);
+                    if n <= 0 {
+                        break n;
+                    }
+                }
+            } else {
+                err(Errno::EFAULT)
+            };
+            close(self, cx, dst, vcpu, mem);
+            if super::is_err(r) {
+                self.darwin_sys(cx, Sysno::Unlinkat, [to.0, to.1, 0, 0, 0, 0], vcpu, mem);
+            }
+        }
+        if from.1 != 0 {
+            close(self, cx, src, vcpu, mem);
+        }
+        r
     }
 
     /// `fsgetpath(buf, size, fsid *, objid)`: the path of file `objid` on
