@@ -391,7 +391,14 @@ impl Evdev {
     fn scroll(&self, axis: usize, pixels: f64) -> Vec<(u16, u16, i32)> {
         // Positive `pixels` scroll down / right; the wheel turns the other
         // way for down.
-        let v120 = if axis == 0 { -pixels } else { pixels } * 120.0 / PIXELS_PER_CLICK;
+        // (What a frontend passes on is its peer's number: one that is no
+        // number is no scroll, and a turn of the wheel is ten thousand
+        // clicks at most, which the counts below hold.)
+        if !pixels.is_finite() {
+            return Vec::new();
+        }
+        let v120 = (if axis == 0 { -pixels } else { pixels } * 120.0 / PIXELS_PER_CLICK)
+            .clamp(-1_200_000.0, 1_200_000.0);
         let mut st = self.0.st.lock().unwrap();
         st.scroll_hires[axis] += v120;
         let whole = st.scroll_hires[axis].trunc();
@@ -537,9 +544,14 @@ impl Kernel {
             st: Mutex::new(ClientState::default()),
             nonblock: AtomicBool::new(flags & O_NONBLOCK != 0),
         });
-        ev.0.st.lock().unwrap().devs[dev]
-            .clients
-            .push(Arc::downgrade(&file));
+        {
+            // (Without the ones that closed: with no input to send, only
+            // an open looks at the list.)
+            let mut st = ev.0.st.lock().unwrap();
+            let clients = &mut st.devs[dev].clients;
+            clients.retain(|c| c.strong_count() > 0);
+            clients.push(Arc::downgrade(&file));
+        }
         let fd = cx
             .cur
             .fds
