@@ -385,6 +385,17 @@ impl Pull {
         };
         let realm = get("realm")
             .ok_or_else(|| OciError::Registry("a Bearer challenge without a realm".into()))?;
+        // The realm is the registry's word, and the login goes to it.
+        let is = |scheme: &str| {
+            realm
+                .get(..scheme.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+        };
+        if !is("https://") && !is("http://") {
+            return Err(OciError::Registry(format!(
+                "a Bearer challenge whose realm isn't an http(s) URL: {realm:?}"
+            )));
+        }
         let mut url = realm.to_string();
         let mut sep = if url.contains('?') { '&' } else { '?' };
         if let Some(service) = get("service") {
@@ -880,5 +891,34 @@ mod tests {
         p.layer_kept();
         assert_eq!(p.progress(), (2, 2, u64::MAX, u64::MAX));
         assert!(p.is_done());
+    }
+
+    #[test]
+    fn a_realm_that_is_no_http_url_is_refused() {
+        for (realm, fine) in [
+            ("https://auth.example.com/token", true),
+            ("HTTP://localhost:5000/token", true),
+            ("", false),
+            ("ftp://x/token", false),
+            ("file:///etc/passwd", false),
+            ("//x/token", false),
+            ("httpx://x", false),
+        ] {
+            let mut p = Pull::new("ghcr.io/a/b", Arch::X86_64)
+                .unwrap()
+                .with_credentials("u", "p");
+            let r = p.feed(Response {
+                status: 401,
+                headers: vec![(
+                    "www-authenticate".into(),
+                    format!(r#"Bearer realm="{realm}",service="s""#),
+                )],
+                body: vec![],
+            });
+            assert_eq!(r.is_ok(), fine, "{realm}");
+            if let Err(e) = r {
+                assert!(e.to_string().contains("realm"), "{realm}: {e}");
+            }
+        }
     }
 }
