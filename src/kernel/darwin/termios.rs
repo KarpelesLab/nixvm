@@ -13,8 +13,9 @@
 //! controls. What only Linux has (`IUCLC`, `OLCUC`, `XCASE`) is cleared by
 //! a Darwin program's `tcsetattr`.
 //!
-//! A pseudo-terminal's slave is `/dev/pts/N` here, as its master's
-//! `ptsname` says.
+//! A pseudo-terminal's slave is `/dev/pts/N` here, which a Darwin task
+//! knows as `/dev/ttysNNN` (see [`super::ttyname`]): its master's
+//! `ptsname` says so.
 
 use super::files::After;
 use super::{Call, Kernel, Post, ServiceCtx};

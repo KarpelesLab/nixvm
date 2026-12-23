@@ -362,9 +362,37 @@ static void locks_and_ttys(void) {
     kv("ptyunlk", err(sys6(54, m, 0x20007452, 0, 0, 0, 0)));
     zero(buf, 128);
     r = sys6(54, m, 0x40807453, (i64)buf, 0, 0, 0);
-    kv("ptygname", (u64)(!r.carry && prefix(buf, "/dev/pts/")));
+    ks("ptygname", r.carry ? "?" : buf);
     i64 s = sys(SYS_open, (i64)buf, 0x20002, 0);
     kv("pty_slave", (u64)(s >= 0));
+    // ttyname(3)'s way to a terminal's name: the entry of /dev that is the
+    // character device with the slave's number. And F_GETPATH's.
+    {
+        static char ents[4096];
+        char sb[144], named[144], path[1024];
+        sys(SYS_fstat64, s, (i64)sb, 0);
+        kv("tty_lstat", err(sys6(340 /* lstat64 */, (i64)buf, (i64)named, 0, 0, 0, 0)));
+        kv("tty_same_device", (u64)(*(u32 *)(sb + 24) == *(u32 *)(named + 24)
+                                    && (*(u16 *)(named + 4) & 0xf000) == 0x2000));
+        i64 d = sys(SYS_open, (i64)"/dev", 0x100000 /* O_DIRECTORY */, 0);
+        int listed = 0, rounds = 0;
+        for (;;) {
+            i64 base = 0;
+            r = sys6(SYS_getdirentries64, d, (i64)ents, sizeof ents, (i64)&base, 0, 0);
+            if (r.carry || r.x0 <= 0 || ++rounds > 64)
+                break;
+            for (i64 at = 0; at < r.x0; at += *(u16 *)(ents + at + 16))
+                listed += same(ents + at + 21, buf + 5) && ents[at + 20] == 2 /* DT_CHR */;
+        }
+        kv("tty_listed", (u64)listed);
+        kv("tty_list_end", err(r) * 1000 + (u64)r.x0);
+        sys(SYS_close, d, 0, 0);
+        zero(path, sizeof path);
+        r = sys6(SYS_fcntl, s, 50 /* F_GETPATH */, (i64)path, 0, 0, 0);
+        kv("tty_getpath", (u64)(!r.carry && same(path, buf)));
+        kv("tty_access", err(sys6(33 /* access */, (i64)buf, 6, 0, 0, 0, 0)));
+        kv("tty_no_such", err(sys6(340, (i64)"/dev/ttys00x", (i64)named, 0, 0, 0, 0)));
+    }
     // struct termios: four 64-bit flag words, c_cc[20], two speeds.
     struct {
         u64 iflag, oflag, cflag, lflag;
@@ -671,6 +699,32 @@ int main(int argc, char **argv, char **envp, char **apple) {
     kv("pagesize", r.carry ? 0 : page);
     r = sys6(SYS_sysctlbyname, (i64)"no.such.name", 12, (i64)&page, (i64)&len, 0, 0);
     kv("sysctl_unknown_errno", r.carry ? (u64)r.x0 : 0);
+    // What sysctl(8) does to print a value: the name's MIB ({0, 3}), that
+    // MIB's name back ({0, 1}), the MIB after it ({0, 2}).
+    {
+        int oid[8], q[10] = {0, 3};
+        char nm[64];
+        len = sizeof oid;
+        r = sys6(SYS_sysctl, (i64)q, 2, (i64)oid, (i64)&len, (i64)"kern.argmax", 11);
+        kv("sysctl_name2oid", err(r) * 1000 + len * 100 + (u64)oid[0] * 10 + (u64)oid[1]);
+        q[1] = 1, q[2] = oid[0], q[3] = oid[1];
+        len = sizeof nm;
+        r = sys6(SYS_sysctl, (i64)q, 4, (i64)nm, (i64)&len, 0, 0);
+        ks("sysctl_oid_name", r.carry ? "?" : nm);
+        q[1] = 2;
+        len = sizeof oid;
+        r = sys6(SYS_sysctl, (i64)q, 4, (i64)oid, (i64)&len, 0, 0);
+        kv("sysctl_next", err(r) * 1000 + (u64)oid[0] * 10 + (u64)oid[1]);
+        // vm.loadavg ({CTL_VM, VM_LOADAVG}): three averages and their scale.
+        struct {
+            u32 ldavg[3];
+            i64 fscale;
+        } la;
+        int vm[2] = {2, 2};
+        len = sizeof la;
+        r = sys6(SYS_sysctl, (i64)vm, 2, (i64)&la, (i64)&len, 0, 0);
+        kv("sysctl_loadavg", err(r) * 1000 + len * 10 + (u64)(la.fscale == 2048));
+    }
 
     kv("pid", (u64)sys(SYS_getpid, 0, 0, 0));
 

@@ -52,6 +52,8 @@ impl Kernel {
     ) -> Call {
         let arch = self.arch;
         let l = |s: Sysno, args: [u64; 6]| Call::linux(s, args, Post::Bsd);
+        // A terminal named Darwin's way (`/dev/ttysNNN`).
+        let a = self.darwin_tty_path(cx, nr, a, vcpu, mem);
         match nr {
             sys::EXIT => l(Sysno::ExitGroup, [a[0], 0, 0, 0, 0, 0]),
             sys::READ | sys::READ_NOCANCEL => l(Sysno::Read, [int(a[0]), a[1], a[2], 0, 0, 0]),
@@ -503,6 +505,10 @@ impl Kernel {
         if is_err(start) {
             return Call::done(start, Post::Bsd);
         }
+        // `/dev` lists the pseudo-terminals too.
+        if Self::darwin_is_dev_dir(cx, fd) {
+            return self.darwin_dev_dirents(cx, a, start as u64, vcpu, mem);
+        }
         let room = a[2].min(super::SCRATCH_LEN - SCRATCH_BIG);
         Call::linux(
             Sysno::Getdents64,
@@ -641,6 +647,9 @@ impl Kernel {
                         | crate::kernel::Fd::Socket { .. },
                     ) => return Call::fail(Errno::EBADF),
                     Some(_) => {}
+                }
+                if let Some(named) = Self::darwin_tty_getpath(cx, a[0], a[2], mem) {
+                    return named;
                 }
                 let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
                     return Call::fail(Errno::ENOMEM);

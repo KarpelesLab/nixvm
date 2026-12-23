@@ -47,6 +47,7 @@ mod statfs;
 mod sysctl;
 mod termios;
 mod thread;
+mod ttyname;
 mod wait;
 mod workloop;
 mod workq;

@@ -185,6 +185,17 @@ const TABLE: &[(&str, &[i32], Kind)] = &[
     ("hw.optional.arm.FEAT_PAuth", &[], Kind::Int),
     ("vm.pagesize", &[], Kind::Int),
     ("hw.ephemeral_storage", &[], Kind::Int),
+    ("hw.tbfrequency", &[], Kind::Quad),
+    ("hw.packages", &[], Kind::Int),
+    ("hw.nperflevels", &[], Kind::Int),
+    ("hw.perflevel0.physicalcpu", &[], Kind::Int),
+    ("hw.perflevel0.logicalcpu", &[], Kind::Int),
+    ("machdep.cpu.brand_string", &[], Kind::Str),
+    ("machdep.cpu.core_count", &[], Kind::Int),
+    ("machdep.cpu.thread_count", &[], Kind::Int),
+    ("kern.procname", &[1, 62], Kind::Str),
+    ("vm.loadavg", &[2, 2], Kind::Opaque),
+    ("vm.swapusage", &[2, 5], Kind::Opaque),
     ("security.mac.lockdown_mode_state", &[], Kind::Int),
 ];
 
@@ -227,19 +238,37 @@ impl Kernel {
                     let bytes: Vec<u8> = oid.iter().flat_map(|v| v.to_le_bytes()).collect();
                     answer(mem, a[2], a[3], &bytes)
                 }
+                // name: what a MIB is called (`sysctl(8)` prints it).
+                1 => {
+                    let Some((name, _, _)) = entry_of(&mib[2..]) else {
+                        return Call::fail(Errno::ENOENT);
+                    };
+                    let mut bytes = name.as_bytes().to_vec();
+                    bytes.push(0);
+                    answer(mem, a[2], a[3], &bytes)
+                }
+                // next: the MIB after this one (`sysctl -a` walks them).
+                2 => {
+                    let Some(oid) = next_oid(&mib[2..]) else {
+                        return Call::fail(Errno::ENOENT);
+                    };
+                    let bytes: Vec<u8> = oid.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    answer(mem, a[2], a[3], &bytes)
+                }
                 // oidfmt: CTLFLAG_RD | the type, then a format string.
                 4 => {
-                    let Some((_, _, kind)) = entry_of(&mib[2..]) else {
+                    let Some((name, _, kind)) = entry_of(&mib[2..]) else {
                         return Call::fail(Errno::ENOENT);
                     };
                     let (t, fmt): (u32, &[u8]) = match kind {
-                        Kind::Int => (2, b"I\0"),
-                        Kind::Quad => (4, b"Q\0"),
-                        Kind::Str => (3, b"A\0"),
-                        Kind::Opaque => (5, b"S\0"),
+                        Kind::Int => (2, b"I"),
+                        Kind::Quad => (4, b"Q"),
+                        Kind::Str => (3, b"A"),
+                        Kind::Opaque => (5, struct_format(name)),
                     };
                     let mut bytes = (0x8000_0000u32 | t).to_le_bytes().to_vec();
                     bytes.extend_from_slice(fmt);
+                    bytes.push(0);
                     answer(mem, a[2], a[3], &bytes)
                 }
                 _ => Call::fail(Errno::ENOENT),
@@ -364,14 +393,42 @@ impl Kernel {
                 tv
             }
             "kern.usrstack64" => quad((mem.base() + mem.size()) as i64),
+            "kern.procname" => string(cx.cur.exe.rsplit('/').next().unwrap_or_default()),
+            // struct loadavg: three averages in units of `fscale`ths, and
+            // it. No load is measured (Linux tasks read 0.00 too).
+            "vm.loadavg" => {
+                let mut v = vec![0u8; 16];
+                v.extend_from_slice(&2048i64.to_le_bytes());
+                v
+            }
+            // struct xsw_usage: total, available, used, the page size,
+            // whether it is encrypted. There is no swap.
+            "vm.swapusage" => {
+                let mut v = vec![0u8; 32];
+                v[24..28].copy_from_slice(&(crate::darwin::load::DARWIN_PAGE as u32).to_le_bytes());
+                v
+            }
+            // `mach_absolute_time` counts nanoseconds here.
+            "hw.tbfrequency" => quad(1_000_000_000),
+            "hw.packages" | "hw.nperflevels" => int(1),
+            "machdep.cpu.brand_string" => string("nixvm virtual processor"),
             "kern.osversion" => string(&self.darwin_versions(cx).build),
             "kern.osproductversion" => string(&self.darwin_versions(cx).product),
             "kern.nisdomainname" | "kern.bootargs" => string(""),
             "kern.osvariant_status" => quad(0),
             "hw.machine" => string("arm64"),
             "hw.model" => string("VirtualMac2,1"),
-            "hw.ncpu" | "hw.availcpu" | "hw.activecpu" | "hw.logicalcpu" | "hw.logicalcpu_max"
-            | "hw.physicalcpu" | "hw.physicalcpu_max" => int(ncpus),
+            "hw.ncpu"
+            | "hw.availcpu"
+            | "hw.activecpu"
+            | "hw.logicalcpu"
+            | "hw.logicalcpu_max"
+            | "hw.physicalcpu"
+            | "hw.physicalcpu_max"
+            | "hw.perflevel0.physicalcpu"
+            | "hw.perflevel0.logicalcpu"
+            | "machdep.cpu.core_count"
+            | "machdep.cpu.thread_count" => int(ncpus),
             "hw.byteorder" => int(1234),
             "hw.physmem" | "hw.usermem" => int(memsize.min(i64::from(i32::MAX)) as i32),
             "hw.pagesize" => quad(crate::darwin::load::DARWIN_PAGE as i64),
@@ -434,6 +491,28 @@ fn entry_of(mib: &[i32]) -> Option<&'static (&'static str, &'static [i32], Kind)
         return TABLE.get(usize::try_from(mib[1]).ok()?);
     }
     TABLE.iter().find(|(_, m, _)| !m.is_empty() && *m == mib)
+}
+
+/// The MIB after `mib` in the tree, which is walked in [`TABLE`]'s order:
+/// the first one for a MIB that names no value (a prefix, as `sysctl -a`
+/// starts from), none after the last.
+fn next_oid(mib: &[i32]) -> Option<Vec<i32>> {
+    let at = match entry_of(mib) {
+        Some(e) => TABLE.iter().position(|t| std::ptr::eq(t, e))? + 1,
+        None => 0,
+    };
+    oid_of(TABLE.get(at)?.0)
+}
+
+/// What `sysctl.oidfmt` calls the structure value `name` is.
+fn struct_format(name: &str) -> &'static [u8] {
+    match name {
+        "kern.boottime" => b"S,timeval",
+        "kern.clockrate" => b"S,clockinfo",
+        "vm.loadavg" => b"S,loadavg",
+        "vm.swapusage" => b"S,xsw_usage",
+        _ => b"S",
+    }
 }
 
 /// The MIB of `name`: its fixed one, or a made-up one.
@@ -517,5 +596,21 @@ mod tests {
                 assert_eq!(entry_of(mib).unwrap().0, *name, "two names for {mib:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_tree_is_walked_from_end_to_end() {
+        // `sysctl -a` starts from a prefix and asks for the next MIB until
+        // there is none: every name comes by once.
+        let mut at = vec![1];
+        let mut seen = Vec::new();
+        while let Some(next) = next_oid(&at) {
+            seen.push(entry_of(&next).unwrap().0);
+            at = next;
+        }
+        let all: Vec<&str> = TABLE.iter().map(|t| t.0).collect();
+        assert_eq!(seen, all);
+        assert_eq!(struct_format("vm.loadavg"), b"S,loadavg");
+        assert_eq!(struct_format("kern.clockrate"), b"S,clockinfo");
     }
 }

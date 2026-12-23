@@ -367,6 +367,12 @@ impl Ptys {
         }
     }
 
+    /// The ptys there are: those whose master is open.
+    pub(super) fn live(&self) -> Vec<usize> {
+        let open = |(n, p): (usize, &Pty)| p.master_open.then_some(n);
+        self.table.iter().enumerate().filter_map(open).collect()
+    }
+
     /// Whether slave `n` may be opened (`/dev/pts/N`): it exists, its master is
     /// open, and it has been unlocked with `TIOCSPTLCK`.
     pub(super) fn slave_openable(&self, n: usize) -> bool {

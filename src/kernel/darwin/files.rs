@@ -184,10 +184,8 @@ impl Kernel {
                 let Ok(n) = mem.read_u32(scratch) else {
                     return efault;
                 };
-                done(
-                    mem.write(user, format!("/dev/pts/{n}\0").as_bytes())
-                        .is_ok(),
-                )
+                let name = format!("{}\0", super::ttyname::path(n as usize));
+                done(mem.write(user, name.as_bytes()).is_ok())
             }
             After::Word { user, value } => done(mem.write(user, &value.to_le_bytes()).is_ok()),
             After::Select {
