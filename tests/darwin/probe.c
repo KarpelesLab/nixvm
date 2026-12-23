@@ -113,6 +113,195 @@ enum {
     SYS_kqueue = 362, SYS_kevent = 363,
 };
 
+// Zero `n` bytes (no memset to call here).
+static void zero(void *p, u64 n) {
+    volatile u8 *b = p;
+    while (n--)
+        *b++ = 0;
+}
+
+static int has(const char *list, u64 n, const char *name) {
+    for (u64 at = 0; at < n; at += slen(list + at) + 1)
+        if (same(list + at, name))
+            return 1;
+    return 0;
+}
+
+// The errno a call failed with (0: it didn't).
+static u64 err(struct ret r) { return r.carry ? (u64)r.x0 : 0; }
+
+// A new file holding `data`.
+static void put(const char *path, const char *data) {
+    i64 fd = sys(SYS_open, (i64)path, 0x601 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
+    sys(SYS_write, fd, (i64)data, (i64)slen(data));
+    sys(SYS_close, fd, 0, 0);
+}
+
+struct attrlist {
+    u16 count, reserved;
+    u32 common, vol, dir, file, fork;
+};
+
+// The file calls of docs/darwin.md's "Files and structs".
+static void files(void) {
+    static u8 big[8 * 2168];
+    char buf[1024];
+    u8 st[144];
+    struct ret r;
+
+    // statfs64: where the file's volume is mounted, and its type by name.
+    zero(big, 2168);
+    r = sys6(345, (i64)"/etc/darwin-probe", (i64)big, 0, 0, 0, 0);
+    ks("statfs_on", r.carry ? "?" : (char *)big + 88);
+    ks("statfs_type", r.carry ? "?" : (char *)big + 72);
+    kv("statfs_bsize_ok", (u64)(*(u32 *)big >= 512));
+    // getfsstat64: how many mounts, then each.
+    i64 mounts = sys6(347, 0, 0, 2 /* MNT_NOWAIT */, 0, 0, 0).x0;
+    zero(big, sizeof big);
+    r = sys6(347, (i64)big, sizeof big, 2, 0, 0, 0);
+    int root = 0, dev = 0;
+    for (i64 i = 0; !r.carry && i < r.x0; i++) {
+        char *m = (char *)big + i * 2168;
+        if (same(m + 88, "/"))
+            root++;
+        if (same(m + 88, "/dev") && same(m + 72, "devfs"))
+            dev++;
+    }
+    kv("getfsstat", (u64)(!r.carry && mounts >= r.x0 && r.x0 >= 2 && root == 1 && dev == 1));
+
+    // Extended attributes: Darwin's names, position and options.
+    put("/xattr-file", "x");
+    const char *xf = "/xattr-file", *xn = "com.example.note";
+    kv("setxattr", err(sys6(236, (i64)xf, (i64)xn, (i64)"hello", 5, 0, 0)));
+    kv("getxattr_size", (u64)sys6(234, (i64)xf, (i64)xn, 0, 0, 0, 0).x0);
+    zero(buf, 16);
+    r = sys6(234, (i64)xf, (i64)xn, (i64)buf, 16, 0, 0);
+    ks("getxattr", r.carry ? "?" : buf);
+    r = sys6(240, (i64)xf, (i64)buf, sizeof buf, 0, 0, 0);
+    kv("listxattr", (u64)(!r.carry && r.x0 == 17 && has(buf, 17, xn)));
+    // XATTR_CREATE (2) on one that is there, XATTR_REPLACE (4) on one
+    // that isn't, a position on what isn't a resource fork.
+    kv("setxattr_create", err(sys6(236, (i64)xf, (i64)xn, (i64)"a", 1, 0, 2)));
+    kv("setxattr_replace", err(sys6(236, (i64)xf, (i64)"none", (i64)"a", 1, 0, 4)));
+    kv("setxattr_position", err(sys6(236, (i64)xf, (i64)xn, (i64)"a", 1, 3, 0)));
+    i64 xfd = sys(SYS_open, (i64)xf, 0, 0);
+    kv("fsetxattr", err(sys6(237, xfd, (i64)"second", (i64)"two", 3, 0, 0)));
+    kv("fgetxattr", (u64)sys6(235, xfd, (i64)"second", (i64)buf, 16, 0, 0).x0);
+    kv("flistxattr_size", (u64)sys6(241, xfd, 0, 0, 0, 0, 0).x0);
+    sys(SYS_close, xfd, 0, 0);
+    kv("removexattr", err(sys6(238, (i64)xf, (i64)xn, 0, 0, 0, 0)));
+    kv("getxattr_gone", err(sys6(234, (i64)xf, (i64)xn, (i64)buf, 16, 0, 0)));
+
+    // pathconf: _PC_NAME_MAX (4) of a directory, _PC_PIPE_BUF (6) and
+    // _PC_NAME_MAX of a pipe, _PC_VDISABLE (9) of a file.
+    kv("pathconf_name_max", (u64)sys6(191, (i64)"/", 4, 0, 0, 0, 0).x0);
+    r = sys6(SYS_pipe, 0, 0, 0, 0, 0, 0);
+    kv("fpathconf_pipe_buf", (u64)sys6(192, r.x0, 6, 0, 0, 0, 0).x0);
+    kv("fpathconf_pipe_name", err(sys6(192, r.x0, 4, 0, 0, 0, 0)));
+    sys(SYS_close, r.x0, 0, 0);
+    sys(SYS_close, r.x1, 0, 0);
+    kv("pathconf_vdisable", err(sys6(191, (i64)xf, 9, 0, 0, 0, 0)));
+
+    // utimes: timevals (seconds, 32 bits of microseconds).
+    struct {
+        i64 sec;
+        int usec, pad;
+    } tv[2] = {{1000000000, 0, 0}, {1234567890, 500000, 0}};
+    kv("utimes", err(sys6(138, (i64)xf, (i64)tv, 0, 0, 0, 0)));
+    sys6(SYS_stat64, (i64)xf, (i64)st, 0, 0, 0, 0);
+    kv("utimes_atime", *(u64 *)(st + 32));
+    kv("utimes_mtime", *(u64 *)(st + 48));
+    // setattrlistat, as utimensat makes it: ATTR_CMN_MODTIME (0x400) then
+    // ATTR_CMN_ACCTIME (0x1000), a timespec each.
+    struct attrlist al = {5, 0, 0x1400, 0, 0, 0, 0};
+    i64 ts[4] = {1111111111, 7, 1222222222, 9};
+    kv("setattrlistat", err(sys6(524, -2, (i64)xf, (i64)&al, (i64)ts, sizeof ts, 0)));
+    sys6(SYS_stat64, (i64)xf, (i64)st, 0, 0, 0, 0);
+    kv("setattrlist_mtime", *(u64 *)(st + 48));
+    kv("setattrlist_atime", *(u64 *)(st + 32));
+    // A creation time (0x200) isn't kept: ENOTSUP, nothing set.
+    al.common = 0x200;
+    kv("setattrlist_crtime", err(sys6(221, (i64)xf, (i64)&al, (i64)ts, 16, 0, 0)));
+
+    // getattrlist: RETURNED_ATTRS | NAME | OBJTYPE | FULLPATH of a file
+    // reached through a symlinked directory.
+    sys6(57 /* symlink */, (i64)"/etc", (i64)"/etc-link", 0, 0, 0, 0);
+    al.common = 0x88000009;
+    zero(buf, 256);
+    r = sys6(220, (i64)"/etc-link/darwin-probe", (i64)&al, (i64)buf, 256, 0, 0);
+    u32 *w = (u32 *)buf;
+    kv("getattrlist", err(r));
+    kv("getattrlist_len", w[0]);
+    kv("getattrlist_returned", (u64)(w[1] == 0x88000009));
+    ks("getattrlist_name", buf + 24 + w[6]);
+    kv("getattrlist_objtype", w[8]);
+    ks("getattrlist_fullpath", buf + 36 + w[9]);
+    // Too small a buffer holds what fits; the length is the whole answer's.
+    zero(buf, 64);
+    r = sys6(220, (i64)"/etc/darwin-probe", (i64)&al, (i64)buf, 28, 0, 0);
+    kv("getattrlist_short", (u64)(!r.carry && w[0] == 80 && w[7] == 0));
+    // A directory by descriptor: its type; a private attribute: EINVAL.
+    i64 dfd = sys(SYS_open, (i64)"/probe-dir", 0x100000, 0);
+    al.common = 0x8;
+    r = sys6(228, dfd, (i64)&al, (i64)buf, 256, 0, 0);
+    kv("fgetattrlist_objtype", r.carry ? 0 : w[1]);
+    sys(SYS_close, dfd, 0, 0);
+    al.common = 0x80000;
+    kv("getattrlist_private", err(sys6(220, (i64)"/", (i64)&al, (i64)buf, 256, 0, 0)));
+    // The volume a file is on: ATTR_VOL_INFO | MOUNTPOINT | FSTYPENAME.
+    al.common = 0;
+    al.vol = 0x80101000;
+    zero(buf, 256);
+    r = sys6(220, (i64)"/etc/darwin-probe", (i64)&al, (i64)buf, 256, 0, 0);
+    ks("getattrlist_mountpoint", r.carry ? "?" : buf + 4 + w[1]);
+    ks("getattrlist_fstypename", r.carry ? "?" : buf + 12 + w[3]);
+
+    // renameatx_np: RENAME_EXCL (4) won't replace, RENAME_SWAP (2) trades.
+    put("/ren-a", "a");
+    put("/ren-b", "bbb");
+    kv("rename_excl", err(sys6(488, -2, (i64)"/ren-a", -2, (i64)"/ren-b", 4, 0)));
+    kv("rename_swap", err(sys6(488, -2, (i64)"/ren-a", -2, (i64)"/ren-b", 2, 0)));
+    sys6(SYS_stat64, (i64)"/ren-a", (i64)st, 0, 0, 0, 0);
+    kv("rename_swap_size", *(u64 *)(st + 96));
+    kv("rename_both", err(sys6(488, -2, (i64)"/ren-a", -2, (i64)"/ren-b", 6, 0)));
+
+    // clonefileat: no filesystem here shares blocks.
+    kv("clonefile", err(sys6(462, -2, (i64)"/ren-a", -2, (i64)"/clone-new", 0, 0)));
+    kv("clonefile_exists", err(sys6(462, -2, (i64)"/ren-a", -2, (i64)"/ren-b", 0, 0)));
+
+    // fsgetpath of an open file's (device, inode).
+    i64 pfd = sys(SYS_open, (i64)"/etc/darwin-probe", 0, 0);
+    sys6(SYS_fstat64, pfd, (i64)st, 0, 0, 0, 0);
+    u32 fsid[2] = {*(u32 *)st, 0};
+    zero(buf, 64);
+    r = sys6(427, (i64)buf, sizeof buf, (i64)fsid, *(i64 *)(st + 8), 0, 0);
+    ks("fsgetpath", r.carry ? "?" : buf);
+    kv("fsgetpath_len", r.carry ? 0 : (u64)r.x0);
+    sys(SYS_close, pfd, 0, 0);
+
+    // chflags: no flags is every file's state; any other isn't kept.
+    kv("chflags_none", err(sys6(34, (i64)xf, 0, 0, 0, 0, 0)));
+    kv("chflags_hidden", err(sys6(34, (i64)xf, 0x8000, 0, 0, 0, 0)));
+
+    // A guarded descriptor: opened O_CLOEXEC with its guard, closed with it.
+    u64 guard = 0x1234;
+    r = sys6(441, (i64)xf, (i64)&guard, 3, 0x1000000, 0, 0);
+    kv("guarded_open", err(r));
+    kv("guarded_close", err(sys6(442, r.x0, (i64)&guard, 0, 0, 0, 0)));
+    kv("guarded_open_no_cloexec", err(sys6(441, (i64)xf, (i64)&guard, 3, 0, 0, 0)));
+
+    // lstat64_extended: the stat, and no ACL.
+    u64 acl = 99;
+    r = sys6(342, (i64)"/etc/darwin-probe", (i64)st, 0, (i64)&acl, 0, 0);
+    kv("lstat_extended", (u64)(!r.carry && *(u64 *)(st + 96) == 11 && acl == 0));
+
+    kv("mkfifo", err(sys6(132, (i64)"/fifo", 0644, 0, 0, 0, 0)));
+    sys6(SYS_stat64, (i64)"/fifo", (i64)st, 0, 0, 0, 0);
+    kv("mkfifo_mode", *(u16 *)(st + 4));
+    // gettid: no thread has assumed an identity (ESRCH).
+    kv("gettid", err(sys6(286, (i64)buf, (i64)buf, 0, 0, 0, 0)));
+}
+
 int main(int argc, char **argv, char **envp, char **apple) {
     (void)envp;
     int fails = 0;
@@ -293,6 +482,8 @@ int main(int argc, char **argv, char **envp, char **apple) {
     u32 word = 0;
     r = sys6(SYS_ulock_wake, 1, (i64)&word, 0, 0, 0, 0);
     kv("ulock_wake", r.carry ? (u64)r.x0 : 0);
+
+    files();
 
     out("hello from darwin\n");
     (void)hex;
