@@ -109,9 +109,11 @@ fn built() -> Option<&'static Path> {
                 }
             }
         }
-        // The i386 one, where gcc can build 32-bit programs.
+        // The i386 one, where gcc can build 32-bit programs. It names SSE
+        // registers, which a gcc whose `-m32` means i686 (Ubuntu's) refuses
+        // without `-msse2`.
         let out = Command::new("gcc")
-            .args(["-m32", "-static", "-O1", "-w", "-pthread", "-o"])
+            .args(["-m32", "-msse2", "-static", "-O1", "-w", "-pthread", "-o"])
             .arg(dir.join("snap_ia32"))
             .arg("tests/guest/snap_ia32.c")
             .output();
