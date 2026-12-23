@@ -33,14 +33,7 @@ fn page_down(v: u64) -> u64 {
 /// Whether every page in `[start, end)` is currently mapped (an
 /// out-of-bounds page isn't).
 fn range_is_mapped(mem: &GuestMemory, start: u64, end: u64) -> bool {
-    let mut p = start;
-    while p < end {
-        if mem.page_prot(p).is_none() {
-            return false;
-        }
-        p += PAGE_SIZE;
-    }
-    true
+    mem.first_unmapped(start, end).is_none()
 }
 
 /// Whether every page in `[start, end)` is unmapped (and thus in-bounds room we
@@ -351,22 +344,32 @@ impl Kernel {
                 // shared memory's file).
                 if advice == MADV_REMOVE {
                     let zero = [0u8; PAGE_SIZE as usize];
-                    let mut p = start;
-                    while p < end {
-                        match mem.file_map_at(p) {
-                            Some((map, idx)) if map.shared => {
-                                if let Some(obj) = map.obj.filter(|o| o.is_shmem()) {
-                                    obj.punch(idx * PAGE_SIZE, PAGE_SIZE);
-                                } else {
-                                    let _ = mem.write(p, &zero);
-                                }
-                            }
-                            _ if mem.shared_phys(p).is_some() && !mem.is_file_backed(p) => {
-                                let _ = mem.write(p, &zero);
-                            }
-                            _ => {}
+                    // A mapping at a time, and of what lies between them the
+                    // pages that have a frame: the range may be a terabyte
+                    // of a sparse file's mapping.
+                    for (from, to, map, idx) in mem.file_maps_in(start, end) {
+                        if !map.shared {
+                            continue;
                         }
-                        p += PAGE_SIZE;
+                        if let Some(obj) = map.obj.filter(|o| o.is_shmem()) {
+                            obj.punch(idx * PAGE_SIZE, to - from);
+                            continue;
+                        }
+                        // Another file's pages are written as zeros, as far
+                        // as there is memory to hold them.
+                        let mut p = from;
+                        while p < to && mem.write(p, &zero).is_ok() {
+                            p += PAGE_SIZE;
+                        }
+                    }
+                    // (Shared anonymous memory has all its frames.)
+                    for p in mem.resident_pages(start, end) {
+                        if mem.file_map_at(p).is_none()
+                            && mem.shared_phys(p).is_some()
+                            && !mem.is_file_backed(p)
+                        {
+                            let _ = mem.write(p, &zero);
+                        }
                     }
                     mem.revalidate_files();
                 }
@@ -406,17 +409,34 @@ impl Kernel {
             return err(Errno::ENOMEM);
         };
         let end = page_up(end);
-        // Built as it goes, so the length only costs what is really mapped.
-        let mut resident = Vec::new();
-        for p in (start..end).step_by(PAGE_SIZE as usize) {
-            // A hole anywhere in the range makes the whole call ENOMEM.
-            if mem.page_prot(p).is_none() {
+        // The vector is looked at first (`access_ok`, `mm/mincore.c`), and
+        // the range then taken 4096 pages at a time, each lot written out
+        // before the next is looked at: what a call costs is what its
+        // vector takes. A hole fails the call with the pages before it
+        // answered (`do_mincore` answers a mapping at a time); a vector
+        // that can't be written fails it too. (All of a reservation's
+        // pages were asked about before the first byte was written: a
+        // quarter of a gigabyte of answers for a terabyte, for a vector
+        // that wasn't there.)
+        if !super::uio::access_ok(mem, vec, (end - start) / PAGE_SIZE) {
+            return err(Errno::EFAULT);
+        }
+        let mut resident = [0u8; 4096];
+        let (mut at, mut out) = (start, vec);
+        while at < end {
+            let n = ((end - at) / PAGE_SIZE).min(resident.len() as u64);
+            let hole = mem.first_unmapped(at, at + n * PAGE_SIZE);
+            let mapped = hole.map_or(n, |h| (h - at) / PAGE_SIZE);
+            let lot = &mut resident[..mapped as usize];
+            mem.residency(at, lot);
+            if mem.write(out, lot).is_err() {
+                return err(Errno::EFAULT);
+            }
+            if hole.is_some() {
                 return err(Errno::ENOMEM);
             }
-            resident.push(u8::from(mem.is_resident(p)));
-        }
-        if mem.write(vec, &resident).is_err() {
-            return err(Errno::EFAULT);
+            at += n * PAGE_SIZE;
+            out += n;
         }
         0
     }

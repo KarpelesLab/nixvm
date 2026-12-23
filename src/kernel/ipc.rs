@@ -1355,14 +1355,8 @@ impl Kernel {
             {
                 return err(Errno::ENOMEM);
             }
-            if flags & SHM_REMAP == 0 {
-                let mut p = base;
-                while p < base + len {
-                    if mem.page_prot(p).is_some() {
-                        return err(Errno::EINVAL);
-                    }
-                    p += PAGE_SIZE;
-                }
+            if flags & SHM_REMAP == 0 && mem.first_mapped(base, base + len).is_some() {
+                return err(Errno::EINVAL);
             }
             // Below `vm.mmap_min_addr`, as `mmap` (`security_mmap_addr`).
             if base < mem.base() || !self.may_map_at(cx, base) {

@@ -82,13 +82,23 @@ fn mapping_of(
     }
     for &slot in spaces.keys() {
         let mem = sh.spaces[slot].lock().unwrap();
-        for (start, end, _) in mem.file_maps() {
-            let mut va = start;
-            while va < end {
+        for (start, end, map) in mem.file_maps() {
+            // Only a page the object holds, or (a System V segment's
+            // attachment) one with a frame here, can be it: the mapping may
+            // be of a terabyte.
+            let candidates: Vec<u64> = match &map.obj {
+                Some(obj) => obj
+                    .pages_in(map.pgoff, map.pgoff + (end - start) / PAGE_SIZE)
+                    .into_iter()
+                    .filter(|&(_, frame)| frame == page)
+                    .map(|(idx, _)| start + (idx - map.pgoff) * PAGE_SIZE)
+                    .collect(),
+                None => mem.resident_pages(start, end),
+            };
+            for va in candidates {
                 if maps_shared(&mem, va, page) {
                     return Some((slot, va + off));
                 }
-                va += PAGE_SIZE;
             }
         }
     }

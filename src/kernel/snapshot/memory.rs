@@ -94,6 +94,7 @@ impl MemCapture {
                 s.vmas.is_empty()
                     && s.shared_maps.is_empty()
                     && s.fork_policy.is_empty()
+                    && s.fork_ranges.is_empty()
                     && s.locked.is_empty()
                     && !s.lock_future
                     && s.membarrier == 0
@@ -164,10 +165,9 @@ pub(super) fn plan_pages(spaces: &[(u32, &GuestMemory, &[SnapshotRun])], shared:
     };
     for &(space, mem, runs) in spaces {
         for r in runs {
-            let mut va = r.start;
-            while va < r.end {
-                let here = va;
-                va += PAGE_SIZE;
+            // (Only a page with a frame has contents of its own: a run may
+            // be a reservation of a terabyte.)
+            for here in mem.resident_pages(r.start, r.end) {
                 let Some(frame) = mem.snapshot_private_frame(here) else {
                     continue;
                 };
@@ -461,10 +461,10 @@ impl Kernel {
                 });
             }
             let pol = mem.snapshot_policies();
-            sm.fork_policy = pol
+            sm.fork_ranges = pol
                 .fork
                 .into_iter()
-                .map(|(va, p)| (va, u32::from(p)))
+                .map(|(start, end, p)| ((start, end), u32::from(p)))
                 .collect();
             sm.locked = pol.locked;
             sm.lock_future = pol.lock_future;
@@ -744,6 +744,10 @@ impl Kernel {
         }
         for &(va, policy) in &sm.fork_policy {
             mem.set_fork_policy(va, PAGE_SIZE, policy as u8)
+                .map_err(|e| corrupt(format!("a fork policy: {e:?}")))?;
+        }
+        for &((start, end), policy) in &sm.fork_ranges {
+            mem.set_fork_policy(start, end.saturating_sub(start), policy as u8)
                 .map_err(|e| corrupt(format!("a fork policy: {e:?}")))?;
         }
         for &(start, end) in &sm.locked {

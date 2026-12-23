@@ -695,12 +695,8 @@ impl Kernel {
         else {
             return err(Errno::EINVAL);
         };
-        let mut p = addr;
-        while p < end {
-            if mem.page_prot(p).is_none() {
-                return err(Errno::EFAULT);
-            }
-            p += PAGE_SIZE;
+        if mem.first_unmapped(addr, end).is_some() {
+            return err(Errno::EFAULT);
         }
         0
     }
@@ -806,12 +802,8 @@ impl Kernel {
         else {
             return err(Errno::EINVAL);
         };
-        let mut p = addr;
-        while p < end {
-            if mem.page_prot(p).is_none() {
-                return err(Errno::ENOMEM);
-            }
-            p += PAGE_SIZE;
+        if mem.first_unmapped(addr, end).is_some() {
+            return err(Errno::ENOMEM);
         }
         if len > 0 {
             sh.sealed.push((cx.cur.mm, addr, end));
@@ -846,12 +838,12 @@ impl Kernel {
             if prot & 2 != 0 {
                 return err(Errno::EACCES);
             }
-            let mut p = addr - addr % PAGE_SIZE;
-            while p < addr.saturating_add(len) {
-                if mem.page_prot(p).is_some_and(|q| q.0 & 4 == 0) {
-                    return err(Errno::EACCES);
-                }
-                p += PAGE_SIZE;
+            let from = addr - addr % PAGE_SIZE;
+            if mem
+                .first_prot(from, addr.saturating_add(len), |q| q.0 & 4 == 0)
+                .is_some()
+            {
+                return err(Errno::EACCES);
             }
         }
         self.sys_mprotect(addr, len, prot, mem)

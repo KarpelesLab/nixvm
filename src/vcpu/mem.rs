@@ -182,10 +182,13 @@ pub struct GuestMemory {
     /// so parent and child see each other's stores — the standard shared-memory
     /// IPC primitive. `make_writable`/`leaf_prot` therefore never privatize them.
     shared_anon: PageVec<bool>,
-    /// Pages with a `madvise` fork policy (sparse: almost always empty):
+    /// Pages with a `madvise` fork policy (almost always none):
     /// [`FORK_DONT`] (`MADV_DONTFORK` — absent from a fork child) or
-    /// [`FORK_WIPE`] (`MADV_WIPEONFORK` — zero-filled in a fork child).
-    fork_policy: std::collections::BTreeMap<usize, u8>,
+    /// [`FORK_WIPE`] (`MADV_WIPEONFORK` — zero-filled in a fork child). A
+    /// table like the others, so advice over a reservation costs its
+    /// 16 MiB slots: an entry a page (as this was) made one `madvise` of a
+    /// terabyte gigabytes of host memory.
+    fork_policy: PageVec<u8>,
     /// Pages locked by `mlock`/`mlockall`, what `RLIMIT_MEMLOCK` charges. Not
     /// inherited by a fork child and dropped by `execve`, as on Linux.
     locks: super::pagelocks::PageLocks,
@@ -313,8 +316,9 @@ pub struct SnapshotRun {
 /// An address space's memory policies ([`GuestMemory::snapshot_policies`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SnapshotPolicies {
-    /// `madvise` fork policies: page address, [`FORK_DONT`] or [`FORK_WIPE`].
-    pub fork: Vec<(u64, u8)>,
+    /// `madvise` fork policies: a range `[start, end)` and its
+    /// [`FORK_DONT`] or [`FORK_WIPE`].
+    pub fork: Vec<(u64, u64, u8)>,
     /// `mlock`ed ranges `[start, end)`.
     pub locked: Vec<(u64, u64)>,
     /// `mlockall(MCL_FUTURE)` is in force.
@@ -715,7 +719,7 @@ impl GuestMemory {
             mapped_count: 0,
             file_backed: PageVec::new(npages, false),
             shared_anon: PageVec::new(npages, false),
-            fork_policy: std::collections::BTreeMap::new(),
+            fork_policy: PageVec::new(npages, 0),
             locks: super::pagelocks::PageLocks::default(),
             tlb_dirty: false,
             tlb_gen: 0,
@@ -1175,7 +1179,9 @@ impl GuestMemory {
 
     /// Whether any page of `[first, last]` may be executed.
     fn any_exec(&self, first: usize, last: usize) -> bool {
-        (first..=last).any(|p| self.prot[p].contains(Prot::EXEC))
+        self.prot
+            .find(first, last + 1, |p| p.contains(Prot::EXEC))
+            .is_some()
     }
 
     /// Send guests' clock reads through the kernel from now on, by leaving the vDSO
@@ -1233,23 +1239,8 @@ impl GuestMemory {
     /// from now on if `future`.
     pub fn lock_all(&mut self, current: bool, future: bool) {
         if current {
-            let mut run: Option<(usize, usize)> = None;
-            let pages = self
-                .mapped
-                .non_default()
-                .filter(|&(_, m)| m)
-                .map(|(p, _)| p);
-            for p in pages {
-                run = match run {
-                    Some((s, e)) if e == p => Some((s, p + 1)),
-                    Some((s, e)) => {
-                        self.locks.insert(s, e);
-                        Some((p, p + 1))
-                    }
-                    None => Some((p, p + 1)),
-                };
-            }
-            if let Some((s, e)) = run {
+            // (A run at a time: what is mapped may be a terabyte.)
+            for (s, e, _) in self.mapped.runs(0, self.mapped.len(), false) {
                 self.locks.insert(s, e);
             }
         }
@@ -1384,11 +1375,7 @@ impl GuestMemory {
         self.file_backed.fill(first, end, false);
         // A fresh mapping is private until tagged.
         self.shared_anon.fill(first, end, false);
-        if !self.fork_policy.is_empty() {
-            let tail = self.fork_policy.split_off(&first);
-            self.fork_policy
-                .extend(tail.into_iter().filter(|&(p, _)| p >= end));
-        }
+        self.fork_policy.fill(first, end, 0);
         // A mapping replaced by a new one is no longer locked.
         self.locks.remove(first, last + 1);
         drop(fa);
@@ -1405,17 +1392,81 @@ impl GuestMemory {
         }
         let (start, end) = page_span(addr, len)?;
         let (first, last) = self.page_range(start, (end - start) as usize)?;
-        if let Some(p) = (first..=last).find(|&p| !self.mapped[p]) {
+        if let Some(p) = self.mapped.find(first, last + 1, |m| !m) {
             return Err(MemError::Unmapped(self.page_base(p)));
         }
-        for p in first..=last {
-            if policy == 0 {
-                self.fork_policy.remove(&p);
-            } else {
-                self.fork_policy.insert(p, policy);
-            }
-        }
+        self.fork_policy.fill(first, last + 1, policy);
         Ok(())
+    }
+
+    /// The first page of `[start, end)` (page-aligned) that isn't mapped,
+    /// if one isn't: one outside the address space counts. A range is
+    /// searched by what was mapped a page at a time in it, not by its
+    /// length (a reservation is a terabyte).
+    #[must_use]
+    pub fn first_unmapped(&self, start: u64, end: u64) -> Option<u64> {
+        if start >= end {
+            return None;
+        }
+        if start < self.base || start >= self.base + self.size {
+            return Some(start);
+        }
+        let first = ((start - self.base) / PAGE_SIZE) as usize;
+        let last = (end.min(self.base + self.size) - self.base).div_ceil(PAGE_SIZE) as usize;
+        match self.mapped.find(first, last, |m| !m) {
+            Some(p) => Some(self.page_base(p)),
+            None if end > self.base + self.size => Some(self.base + self.size),
+            None => None,
+        }
+    }
+
+    /// The first page of `[start, end)` (page-aligned) that is mapped, if
+    /// one is, searched as [`Self::first_unmapped`] searches. Pages outside
+    /// the address space are not.
+    #[must_use]
+    pub fn first_mapped(&self, start: u64, end: u64) -> Option<u64> {
+        let (lo, hi) = (start.max(self.base), end.min(self.base + self.size));
+        if lo >= hi {
+            return None;
+        }
+        let first = ((lo - self.base) / PAGE_SIZE) as usize;
+        let last = (hi - self.base).div_ceil(PAGE_SIZE) as usize;
+        let p = self.mapped.find(first, last, |m| m)?;
+        Some(self.page_base(p))
+    }
+
+    /// The first page of `[start, end)` (page-aligned) that is mapped with
+    /// a protection `pred` holds for, searched as [`Self::first_unmapped`]
+    /// searches. Pages outside the address space are passed over.
+    #[must_use]
+    pub fn first_prot(&self, start: u64, end: u64, pred: impl Fn(Prot) -> bool) -> Option<u64> {
+        let (lo, hi) = (start.max(self.base), end.min(self.base + self.size));
+        if lo >= hi {
+            return None;
+        }
+        let first = ((lo - self.base) / PAGE_SIZE) as usize;
+        let last = (hi - self.base).div_ceil(PAGE_SIZE) as usize;
+        let mut p = first;
+        // (A page of a mapping gone keeps no protection: `unmap` clears
+        // it. One mapped is asked about its own.)
+        while let Some(q) = self.prot.find(p, last, &pred) {
+            if self.mapped[q] {
+                return Some(self.page_base(q));
+            }
+            p = self.mapped.find(q, last, |m| m)?;
+        }
+        None
+    }
+
+    /// Which pages of the `out.len()` from `start` (page-aligned, in the
+    /// address space) have a frame, a byte each as `mincore` reports them:
+    /// one walk of the page tables for the lot.
+    pub fn residency(&self, start: u64, out: &mut [u8]) {
+        out.fill(0);
+        let end = start + out.len() as u64 * PAGE_SIZE;
+        for va in self.space.leaves_in(start, end, &self.phys) {
+            out[((va - start) / PAGE_SIZE) as usize] = 1;
+        }
     }
 
     /// Map a `MAP_SHARED | MAP_ANONYMOUS` region: like [`Self::map`], but tag the
@@ -1825,9 +1876,11 @@ impl GuestMemory {
             if obj.shrunk_at() <= seen {
                 continue;
             }
-            for k in 0..vma.pages {
-                let p = start + k;
-                let va = self.page_base(p);
+            // (Only a page with a leaf can be stale: the mapping may be of
+            // a terabyte of a file that holds little.)
+            let (lo, hi) = (self.page_base(start), self.page_base(start + vma.pages));
+            for va in self.space.leaves_in(lo, hi, &self.phys) {
+                let k = ((va - lo) / PAGE_SIZE) as usize;
                 let Some(t) = self.space.translate(va, &self.phys) else {
                     continue;
                 };
@@ -1861,6 +1914,47 @@ impl GuestMemory {
         let p = self.page_index(addr)?;
         let (start, vma) = self.file_at(p)?;
         Some((vma.map.clone(), vma.map.pgoff + (p - start) as u64))
+    }
+
+    /// The parts of file mappings within `[start, end)` (page-aligned), in
+    /// address order: where each starts and ends, what it maps, and the
+    /// file page its first page is.
+    #[must_use]
+    pub fn file_maps_in(&self, start: u64, end: u64) -> Vec<(u64, u64, FileMap, u64)> {
+        let (lo, hi) = (start.max(self.base), end.min(self.base + self.size));
+        if lo >= hi {
+            return Vec::new();
+        }
+        let first = ((lo - self.base) / PAGE_SIZE) as usize;
+        let last = (hi - self.base).div_ceil(PAGE_SIZE) as usize;
+        let mut out: Vec<_> = self
+            .files
+            .range(..last)
+            .rev()
+            .take_while(|(s, v)| *s + v.pages > first)
+            .map(|(&s, v)| {
+                let (a, b) = (s.max(first), (s + v.pages).min(last));
+                (
+                    self.page_base(a),
+                    self.page_base(b),
+                    v.map.clone(),
+                    v.map.pgoff + (a - s) as u64,
+                )
+            })
+            .collect();
+        out.reverse();
+        out
+    }
+
+    /// The pages of `[start, end)` (page-aligned) that have a frame, in
+    /// order: one walk of the page tables.
+    #[must_use]
+    pub fn resident_pages(&self, start: u64, end: u64) -> Vec<u64> {
+        let (lo, hi) = (start.max(self.base), end.min(self.base + self.size));
+        if lo >= hi {
+            return Vec::new();
+        }
+        self.space.leaves_in(lo, hi, &self.phys)
     }
 
     /// Whether a shared file mapping in `[addr, addr + len)` can never be made
@@ -1916,29 +2010,30 @@ impl GuestMemory {
         len: u64,
         dontunmap: bool,
     ) -> Result<(), MemError> {
-        struct Page {
-            mapped: bool,
-            prot: Prot,
-            shared: bool,
-            file_backed: bool,
-            frame: Option<u64>,
-        }
         if len == 0 {
             return Ok(());
         }
         let (of, ol) = self.page_range(old, len as usize)?;
         let (nf, _) = self.page_range(new, len as usize)?;
-        // What the old range holds, page by page, and its file mappings.
-        let pages: Vec<Page> = (of..=ol)
-            .map(|p| Page {
-                mapped: self.mapped[p],
-                prot: self.prot[p],
-                shared: self.shared_anon[p],
-                file_backed: self.file_backed[p],
-                frame: self
-                    .space
-                    .translate(self.page_base(p), &self.phys)
-                    .map(|t| t.paddr & !(PAGE_SIZE - 1)),
+        // What the old range holds: its runs of pages mapped alike, the
+        // frames it has, and its file mappings. Runs and frames, not pages:
+        // the range may be a reservation of a terabyte with little in it,
+        // and an entry a page of it was gigabytes of host memory.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut p = of;
+        while p <= ol {
+            let q = self.run_end(p, ol + 1);
+            runs.push((p, q));
+            p = q;
+        }
+        let frames: Vec<(usize, u64)> = self
+            .space
+            .leaves_in(old, old + len, &self.phys)
+            .into_iter()
+            .filter_map(|va| {
+                let p = ((va - self.base) / PAGE_SIZE) as usize;
+                let t = self.space.translate(va, &self.phys)?;
+                self.mapped[p].then_some((p - of, t.paddr & !(PAGE_SIZE - 1)))
             })
             .collect();
         let vmas: Vec<(usize, FileVma)> = self
@@ -1954,26 +2049,23 @@ impl GuestMemory {
             .collect();
         // The new range: mapped, tagged and named like the old.
         self.map(new, len, Prot::NONE)?;
-        for (k, pg) in pages.iter().enumerate() {
-            let p = nf + k;
-            if !pg.mapped {
-                self.mapped_count -= usize::from(self.mapped[p]);
-                self.mapped[p] = false;
+        for &(p, q) in &runs {
+            let (a, b) = (nf + (p - of), nf + (q - of));
+            if !self.mapped[p] {
+                self.mapped_count -= self.mapped.count(a, b, true);
+                self.mapped.fill(a, b, false);
                 continue;
             }
-            self.prot[p] = pg.prot;
-            self.shared_anon[p] = pg.shared;
-            self.file_backed[p] = pg.file_backed;
+            self.prot.fill(a, b, self.prot[p]);
+            self.shared_anon.fill(a, b, self.shared_anon[p]);
+            self.file_backed.fill(a, b, self.file_backed[p]);
         }
         for (off, vma) in &vmas {
             self.files.insert(nf + off, vma.clone());
         }
         {
             let mut fa = lock_fa(&self.fa, self.memcg);
-            for (k, pg) in pages.iter().enumerate() {
-                let Some(frame) = pg.frame.filter(|_| pg.mapped) else {
-                    continue;
-                };
+            for &(k, frame) in &frames {
                 let p = nf + k;
                 fa.incref(frame);
                 let lp = self.leaf_prot(p, frame, &fa);
@@ -1994,16 +2086,22 @@ impl GuestMemory {
         // The old range stays, empty: its frames go, and the private copies'
         // leaves with them; it keeps its protection and file mappings.
         let mut fa = lock_fa(&self.fa, self.memcg);
-        for p in of..=ol {
-            if let Some(frame) = self.space.unmap(self.page_base(p), &mut fa, &self.phys) {
-                fa.free(frame);
+        for frame in self.space.unmap_range(old, old + len, &mut fa, &self.phys) {
+            fa.free(frame);
+        }
+        // Shared anonymous memory has no file to come back from: what
+        // stays is fresh private memory (Linux's anonymous DONTUNMAP).
+        let mut p = of;
+        while p <= ol {
+            if let Some((start, vma)) = self.file_at(p) {
+                p = start + vma.pages;
+                continue;
             }
-            // Shared anonymous memory has no file to come back from: what
-            // stays is fresh private memory (Linux's anonymous DONTUNMAP).
-            if self.file_at(p).is_none() {
-                self.shared_anon[p] = false;
-                self.file_backed[p] = false;
-            }
+            let next = self.files.range(p + 1..).next().map_or(ol + 1, |(&s, _)| s);
+            let q = next.min(ol + 1);
+            self.shared_anon.fill(p, q, false);
+            self.file_backed.fill(p, q, false);
+            p = q;
         }
         mark_tlb_dirty!(self);
         drop(fa);
@@ -2018,7 +2116,6 @@ impl GuestMemory {
     /// reservations cost little.
     #[must_use]
     pub fn regions(&self) -> Vec<Region> {
-        const CHUNK: usize = PageVec::<bool>::CHUNK;
         let mut out: Vec<Region> = Vec::new();
         let none: Arc<str> = Arc::from("");
         let n = self.mapped.len();
@@ -2035,18 +2132,10 @@ impl GuestMemory {
                 .min()
                 .unwrap_or(n)
         };
-        let mut p = 0;
-        while p < n {
-            // Skip unmapped pages, a whole never-mapped chunk at a time.
-            if p.is_multiple_of(CHUNK) && self.mapped.uniform_chunk(p / CHUNK) == Some(false) {
-                p += CHUNK;
-                continue;
-            }
-            if !self.mapped[p] {
-                p += 1;
-                continue;
-            }
-            let (prot, sh, fb) = (self.prot[p], self.shared_anon[p], self.file_backed[p]);
+        let mut next = 0;
+        // (From one mapped page to the next, over what isn't.)
+        while let Some(p) = self.mapped.find(next, n, |m| m) {
+            let (prot, sh) = (self.prot[p], self.shared_anon[p]);
             let vma = self.file_at(p);
             // A run stays within one file mapping (or the gap between two).
             let limit = match vma {
@@ -2055,28 +2144,7 @@ impl GuestMemory {
             }
             .min(heap_edge(p))
             .min(n);
-            let mut q = p + 1;
-            while q < limit {
-                if q.is_multiple_of(CHUNK) && q + CHUNK <= limit {
-                    let c = q / CHUNK;
-                    if self.mapped.uniform_chunk(c) == Some(true)
-                        && self.prot.uniform_chunk(c) == Some(prot)
-                        && self.shared_anon.uniform_chunk(c) == Some(sh)
-                        && self.file_backed.uniform_chunk(c) == Some(fb)
-                    {
-                        q += CHUNK;
-                        continue;
-                    }
-                }
-                if !self.mapped[q]
-                    || self.prot[q] != prot
-                    || self.shared_anon[q] != sh
-                    || self.file_backed[q] != fb
-                {
-                    break;
-                }
-                q += 1;
-            }
+            let q = self.run_end(p, limit);
             let (start, end) = (self.page_base(p), self.page_base(q));
             let (shared, offset, dev, ino, name) = match vma {
                 Some((s, v)) => (
@@ -2113,16 +2181,26 @@ impl GuestMemory {
                     name,
                 });
             }
-            p = q;
+            next = q;
         }
         out
+    }
+
+    /// Where the run of pages mapped as page `p` is (its protection, its
+    /// sharing, its file-backed marker) ends, at `limit` at the latest:
+    /// found by what was written a page at a time in each table, so a
+    /// reservation of a terabyte is one step.
+    fn run_end(&self, p: usize, limit: usize) -> usize {
+        let q = self.mapped.run_end(p, limit);
+        let q = self.prot.run_end(p, q);
+        let q = self.shared_anon.run_end(p, q);
+        self.file_backed.run_end(p, q)
     }
 
     /// The address space as a snapshot records it (docs/snapshot.md): runs
     /// of mapped pages with one protection and file-backed marker, in address
     /// order — or what it holds that snapshots don't cover yet.
     pub fn snapshot_runs(&self) -> Result<Vec<SnapshotRun>, String> {
-        const CHUNK: usize = PageVec::<bool>::CHUNK;
         // A mapping with no object is a System V segment's attachment: the
         // snapshot's System V state names its frames (and refuses any other).
         for vma in self.files.values() {
@@ -2141,52 +2219,27 @@ impl GuestMemory {
         // records `arm32` and where the sigpage is.
         let n = self.mapped.len();
         let mut out: Vec<SnapshotRun> = Vec::new();
-        let mut p = 0;
-        while p < n {
-            if p.is_multiple_of(CHUNK) && self.mapped.uniform_chunk(p / CHUNK) == Some(false) {
-                p += CHUNK;
-                continue;
-            }
-            if !self.mapped[p] {
-                p += 1;
-                continue;
-            }
+        let mut next = 0;
+        while let Some(p) = self.mapped.find(next, n, |m| m) {
+            let q = self.run_end(p, n);
             // Shared pages are a file mapping's (whose object the snapshot
             // holds); any other is aliased frames it can't name.
-            if self.shared_anon[p] && self.file_at(p).is_none() {
-                return Err("shared memory outside a mapping of an object".into());
-            }
-            let (prot, fb, sh) = (self.prot[p], self.file_backed[p], self.shared_anon[p]);
-            let mut q = p + 1;
-            while q < n {
-                if q.is_multiple_of(CHUNK) && q + CHUNK <= n {
-                    let c = q / CHUNK;
-                    if self.mapped.uniform_chunk(c) == Some(true)
-                        && self.prot.uniform_chunk(c) == Some(prot)
-                        && self.shared_anon.uniform_chunk(c) == Some(sh)
-                        && self.file_backed.uniform_chunk(c) == Some(fb)
-                    {
-                        q += CHUNK;
-                        continue;
+            if self.shared_anon[p] {
+                let mut at = p;
+                while at < q {
+                    match self.file_at(at) {
+                        Some((start, vma)) => at = start + vma.pages,
+                        None => return Err("shared memory outside a mapping of an object".into()),
                     }
                 }
-                if !self.mapped[q]
-                    || self.prot[q] != prot
-                    || self.file_backed[q] != fb
-                    || self.shared_anon[q] != sh
-                    || (sh && self.file_at(q).is_none())
-                {
-                    break;
-                }
-                q += 1;
             }
             out.push(SnapshotRun {
                 start: self.page_base(p),
                 end: self.page_base(q),
-                prot,
-                file_backed: fb,
+                prot: self.prot[p],
+                file_backed: self.file_backed[p],
             });
-            p = q;
+            next = q;
         }
         Ok(out)
     }
@@ -2260,8 +2313,9 @@ impl GuestMemory {
     pub fn snapshot_policies(&self) -> SnapshotPolicies {
         let fork = self
             .fork_policy
-            .iter()
-            .map(|(&p, &v)| (self.page_base(p), v))
+            .runs(0, self.fork_policy.len(), 0)
+            .into_iter()
+            .map(|(s, e, v)| (self.page_base(s), self.page_base(e), v))
             .collect();
         let locked = self
             .locks
@@ -2503,9 +2557,9 @@ impl GuestMemory {
             return;
         };
         let start = ((addr - self.base) / PAGE_SIZE) as usize;
-        let end = ((end - self.base) / PAGE_SIZE) as usize;
-        for p in start..end.min(self.file_backed.len()) {
-            self.file_backed[p] = true;
+        let end = (((end - self.base) / PAGE_SIZE) as usize).min(self.file_backed.len());
+        if start < end {
+            self.file_backed.fill(start, end, true);
         }
     }
 
@@ -2567,27 +2621,12 @@ impl GuestMemory {
     /// a time, so a large range (a JIT's multi-GiB reservation) is cheap.
     #[must_use]
     pub fn range_unmapped(&self, start: u64, end: u64) -> bool {
-        const CHUNK: usize = PageVec::<bool>::CHUNK;
         if start > end || start < self.base || end > self.base + self.size {
             return false;
         }
         let first = ((start - self.base) / PAGE_SIZE) as usize;
         let last = (end - self.base).div_ceil(PAGE_SIZE) as usize;
-        let mut p = first;
-        while p < last {
-            if p.is_multiple_of(CHUNK)
-                && p + CHUNK <= last
-                && self.mapped.uniform_chunk(p / CHUNK) == Some(false)
-            {
-                p += CHUNK;
-                continue;
-            }
-            if self.mapped[p] {
-                return false;
-            }
-            p += 1;
-        }
-        true
+        self.mapped.find(first, last, |m| m).is_none()
     }
 
     /// Change protection on already-mapped pages covering `[addr, addr + len)`.
@@ -2597,13 +2636,23 @@ impl GuestMemory {
         }
         let (start, end) = page_span(addr, len)?;
         let (first, last) = self.page_range(start, (end - start) as usize)?;
+        // The pages before a hole take the protection and the hole is the
+        // error, as Linux changes the mappings it meets before one
+        // (`do_mprotect_pkey`'s `ENOMEM`).
+        let hole = self.mapped.find(first, last + 1, |m| !m);
+        let end = hole.unwrap_or(last + 1);
+        // The range as one fill of the table, and the leaves there are as
+        // one walk of the page tables: a guest may reprotect a reservation
+        // of the whole address space, and that must cost what it has
+        // touched of it. A page at a time it cost the host seconds, and a
+        // chunk of the table for every 16 MiB of the range.
+        self.prot.fill(first, end, prot);
         let fa = lock_fa(&self.fa, self.memcg);
-        for p in first..=last {
-            if !self.mapped[p] {
-                return Err(MemError::Unmapped(self.page_base(p)));
-            }
-            self.prot[p] = prot;
-            let va = self.page_base(p);
+        let leaves = self
+            .space
+            .leaves_in(self.page_base(first), self.page_base(end), &self.phys);
+        for va in leaves {
+            let p = ((va - self.base) / PAGE_SIZE) as usize;
             if let Some(t) = self.space.translate(va, &self.phys) {
                 let frame = t.paddr & !(PAGE_SIZE - 1);
                 let lp = self.leaf_prot(p, frame, &fa);
@@ -2612,7 +2661,10 @@ impl GuestMemory {
                 }
             }
         }
-        Ok(())
+        match hole {
+            Some(p) => Err(MemError::Unmapped(self.page_base(p))),
+            None => Ok(()),
+        }
     }
 
     /// Drop the backing of the private anonymous pages covering
@@ -2626,17 +2678,23 @@ impl GuestMemory {
         }
         let (start, end) = page_span(addr, len)?;
         let (first, last) = self.page_range(start, (end - start) as usize)?;
-        let in_file: Vec<bool> = (first..=last)
-            .map(|p| self.file_at(p).is_some_and(|(_, v)| v.map.obj.is_some()))
-            .collect();
         let mut fa = lock_fa(&self.fa, self.memcg);
-        for p in first..=last {
+        // Only a page with a frame has one to drop, so the leaves of the
+        // range are what is looked at, not its pages: advice over a
+        // reservation of the address space costs what was touched of it.
+        let leaves = self.space.leaves_in(
+            self.page_base(first),
+            self.page_base(last) + PAGE_SIZE,
+            &self.phys,
+        );
+        for va in leaves {
+            let p = ((va - self.base) / PAGE_SIZE) as usize;
             // A file mapping's page is read from the file again on the next
             // touch: a private copy is gone, a shared page is the file's.
-            let file = in_file[p - first];
+            let file = self.file_at(p).is_some_and(|(_, v)| v.map.obj.is_some());
             if self.mapped[p]
                 && (file || (!self.file_backed[p] && !self.shared_anon[p]))
-                && let Some(frame) = self.space.unmap(self.page_base(p), &mut fa, &self.phys)
+                && let Some(frame) = self.space.unmap(va, &mut fa, &self.phys)
             {
                 fa.free(frame);
                 mark_tlb_dirty!(self); // a present leaf was cleared
@@ -2681,11 +2739,7 @@ impl GuestMemory {
         self.prot.fill(first, end, Prot::NONE);
         self.file_backed.fill(first, end, false);
         self.shared_anon.fill(first, end, false);
-        if !self.fork_policy.is_empty() {
-            let tail = self.fork_policy.split_off(&first);
-            self.fork_policy
-                .extend(tail.into_iter().filter(|&(p, _)| p >= end));
-        }
+        self.fork_policy.fill(first, end, 0);
         self.locks.remove(first, last + 1);
         drop(fa);
         Ok(())
@@ -3114,6 +3168,7 @@ impl GuestMemory {
     /// pool can't hold the child's page tables.
     #[must_use]
     pub fn try_fork(&mut self) -> Option<Self> {
+        let policies = self.fork_policy.runs(0, self.fork_policy.len(), 0);
         let (child_space, parent_kstack, child_kstack, child_ldt) = {
             let mut fa = lock_fa(&self.fa, self.memcg);
             let mut child = self.space.fork_cow(&mut fa, &self.phys)?;
@@ -3176,9 +3231,11 @@ impl GuestMemory {
             // page stays mapped and demand-faults a fresh zero frame. (The
             // parent's own leaf was downgraded to copy-on-write by fork_cow; a
             // now-unshared frame is simply made writable again on first store.)
-            for &p in self.fork_policy.keys() {
-                let va = self.base + (p as u64) * PAGE_SIZE;
-                if let Some(frame) = child.unmap(va, &mut fa, &self.phys) {
+            // (The leaves the child has there, a range at a time: the
+            // advice may cover a reservation, of which little has a frame.)
+            for &(s, e, _) in &policies {
+                let at = |p: usize| self.base + (p as u64) * PAGE_SIZE;
+                for frame in child.unmap_range(at(s), at(e), &mut fa, &self.phys) {
                     fa.free(frame);
                 }
             }
@@ -3210,14 +3267,13 @@ impl GuestMemory {
         let mut mapped = self.mapped.clone();
         let mut mapped_count = self.mapped_count;
         let mut shared_anon = self.shared_anon.clone();
-        let mut fork_policy = std::collections::BTreeMap::new();
-        for (&p, &policy) in &self.fork_policy {
-            shared_anon[p] = false;
+        let mut fork_policy = self.fork_policy.clone();
+        for &(s, e, policy) in &policies {
+            shared_anon.fill(s, e, false);
             if policy == FORK_DONT {
-                mapped_count -= usize::from(mapped[p]);
-                mapped[p] = false;
-            } else {
-                fork_policy.insert(p, policy);
+                mapped_count -= mapped.count(s, e, true);
+                mapped.fill(s, e, false);
+                fork_policy.fill(s, e, 0);
             }
         }
         Some(Self {
@@ -3837,6 +3893,129 @@ mod tests {
             m.read_vec(at + (4 << 30) - 0x1000, 0x7fff_f001),
             Err(MemError::Host(_)) | Ok(_)
         ));
+    }
+
+    /// What a guest may ask of a reservation of all its address space, a
+    /// terabyte that cost it one `mmap`: a new protection, advice that
+    /// drops its pages or sets what a fork does with them, a lock on what
+    /// is mapped, a move, a fork, its list of regions, its snapshot runs.
+    /// Each costs the pages that are there (three, here) and the 16 MiB
+    /// slots of the range, and no table grows a chunk for the pages it
+    /// only covers. A page at a time each took a debug build the better
+    /// part of a minute, and `MADV_DONTFORK` and the move gigabytes of
+    /// host memory for their per-page lists.
+    #[test]
+    fn range_operations_on_a_reservation_cost_what_is_there() {
+        let mut m = GuestMemory::new_split(DEFAULT_GUEST_BASE, DEFAULT_GUEST_VSIZE, 4 << 20);
+        let (lo, len) = (0x1_0000_0000u64, 1 << 39);
+        let pages = [lo, lo + (1 << 30) + 5 * PAGE_SIZE, lo + len - PAGE_SIZE];
+        let tables = |m: &GuestMemory| {
+            m.mapped.chunks()
+                + m.prot.chunks()
+                + m.file_backed.chunks()
+                + m.shared_anon.chunks()
+                + m.fork_policy.chunks()
+        };
+        let t0 = std::time::Instant::now();
+        m.map(lo, len, Prot::READ).unwrap();
+        // One chunk for each table that holds something other than its
+        // default: `mapped` and `prot` (shared by all of their slots).
+        assert_eq!(tables(&m), 2);
+        m.protect(lo, len, Prot::rw()).unwrap();
+        for (i, at) in pages.iter().enumerate() {
+            m.write(*at, &[i as u8 + 1]).unwrap();
+        }
+        // (A page written is no table's entry: the tables still share.)
+        assert_eq!(tables(&m), 2);
+        let used = |m: &GuestMemory| m.allocator().lock().unwrap().alloc_count();
+        let touched = used(&m);
+
+        // mprotect: the leaves follow, and a hole is the error after the
+        // pages before it took the protection.
+        m.protect(lo, len, Prot::READ).unwrap();
+        assert!(m.write(pages[1], &[9]).is_err());
+        assert_eq!(m.read_vec(pages[1], 1).unwrap(), [2]);
+        assert!(!m.access_allowed(pages[1], true, false));
+        m.protect(lo, len, Prot::rw()).unwrap();
+        assert_eq!(m.page_prot(pages[2]), Some(Prot::rw()));
+        assert!(matches!(
+            m.protect(lo - PAGE_SIZE, len, Prot::rw()),
+            Err(MemError::Unmapped(a)) if a == lo - PAGE_SIZE
+        ));
+        assert!(matches!(
+            m.protect(lo, len + PAGE_SIZE, Prot::READ),
+            Err(MemError::Unmapped(a)) if a == lo + len
+        ));
+        assert_eq!(m.page_prot(pages[0]), Some(Prot::READ));
+        m.protect(lo, len, Prot::rw()).unwrap();
+
+        // The searches the system calls make of a range.
+        assert_eq!(m.first_unmapped(lo, lo + len), None);
+        assert_eq!(m.first_unmapped(lo, lo + len + PAGE_SIZE), Some(lo + len));
+        assert_eq!(m.first_mapped(0, lo + len), Some(lo));
+        assert_eq!(m.first_mapped(lo + len, DEFAULT_GUEST_VSIZE), None);
+        assert_eq!(
+            m.first_prot(lo, lo + len, |p| !p.contains(Prot::WRITE)),
+            None
+        );
+        assert!(m.range_unmapped(lo + len, DEFAULT_GUEST_VSIZE));
+        assert!(!m.range_unmapped(0, DEFAULT_GUEST_VSIZE));
+        assert_eq!(m.resident_pages(lo, lo + len), pages);
+        let mut some = [9u8; 8];
+        m.residency(pages[1] - 2 * PAGE_SIZE, &mut some);
+        assert_eq!(some, [0, 0, 1, 0, 0, 0, 0, 0]);
+
+        // mlockall, /proc/<pid>/maps, a snapshot's runs.
+        m.lock_all(true, false);
+        assert_eq!(m.locked_bytes(), len);
+        m.unlock_all();
+        assert_eq!(m.regions().len(), 1);
+        assert_eq!(m.snapshot_runs().unwrap().len(), 1);
+
+        // MADV_DONTNEED drops the frames there are.
+        m.discard(lo, len).unwrap();
+        assert!(used(&m) < touched);
+        assert_eq!(m.read_vec(pages[1], 1).unwrap(), [0]);
+        for (i, at) in pages.iter().enumerate() {
+            m.write(*at, &[i as u8 + 1]).unwrap();
+        }
+
+        // MADV_WIPEONFORK and MADV_DONTFORK over all of it, and forks.
+        m.set_fork_policy(lo, len, FORK_WIPE).unwrap();
+        m.set_fork_policy(lo, 1 << 30, FORK_DONT).unwrap();
+        assert_eq!(m.snapshot_policies().fork.len(), 2);
+        let mut child = m.fork();
+        assert!(child.read_vec(pages[0], 1).is_err(), "DONTFORK: not there");
+        assert_eq!(child.read_vec(pages[1], 1).unwrap(), [0], "WIPEONFORK");
+        assert_eq!(child.mapped_bytes(), len - (1 << 30));
+        assert_eq!(m.read_vec(pages[1], 1).unwrap(), [2]);
+        child.retire();
+        m.set_fork_policy(lo, len, 0).unwrap();
+        assert_eq!(m.snapshot_policies().fork, []);
+        let mut child = m.fork();
+        assert_eq!(child.read_vec(pages[2], 1).unwrap(), [3]);
+        child.retire();
+
+        // mremap's move, down by a gigabyte (the ranges don't overlap: the
+        // move is of the first 2 GiB), and one that leaves the old range.
+        let to = lo + len;
+        m.move_range(lo, to, 2 << 30, false).unwrap();
+        assert_eq!(m.read_vec(to, 1).unwrap(), [1]);
+        assert_eq!(m.read_vec(to + (1 << 30) + 5 * PAGE_SIZE, 1).unwrap(), [2]);
+        assert!(m.read_vec(lo, 1).is_err());
+        assert_eq!(m.mapped_bytes(), len);
+        m.move_range(to, lo, 2 << 30, true).unwrap();
+        assert_eq!(m.read_vec(lo, 1).unwrap(), [1]);
+        assert_eq!(m.read_vec(to, 1).unwrap(), [0], "left mapped, and empty");
+        assert_eq!(m.mapped_bytes(), len + (2 << 30));
+
+        // No table holds a chunk of its own for any of it.
+        assert!(tables(&m) <= 4, "{}", tables(&m));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            t0.elapsed()
+        );
     }
 
     /// A guest may unmap its whole address space, a terabyte of it. That

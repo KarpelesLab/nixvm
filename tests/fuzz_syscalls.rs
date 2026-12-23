@@ -1748,6 +1748,79 @@ fn a_fork_with_a_shared_reservation_is_quick() {
     }
 }
 
+/// What a task may ask about a reservation that cost it one `mmap`, here
+/// a quarter of a terabyte with three pages touched: a new protection,
+/// advice (to drop the pages, on what a fork does with them), locks, a
+/// policy, which pages are resident, a fork, a move, a seal. Each walked
+/// the range a page at a time, 67 million of them, for seconds to a minute
+/// of a debug build with the kernel's locks held; `MADV_DONTFORK` kept an
+/// entry a page and the move a record of each, gigabytes of host memory,
+/// and `mincore` answered a byte for each before it found there was no
+/// vector to write them to. They cost what is mapped: the range's 16 MiB
+/// slots, and the pages there are. (`vcpu::mem`'s
+/// `range_operations_on_a_reservation_cost_what_is_there` checks what
+/// each does, and the tables.)
+#[test]
+fn calls_over_a_reservation_cost_what_is_there() {
+    const LEN: u64 = 256 << 30;
+    const TO: u64 = 512 << 30;
+    const EPERM: i64 = -1;
+    for cfg in [X64, A64] {
+        let all = |name: &str, a: u64, b: u64| sys(cfg, name, [RESERVED, LEN, a, b, 0, 0]);
+        let touch = |at: u64| sys(cfg, "Getrandom", [at, 1, 0, 0, 0, 0]);
+        let t0 = std::time::Instant::now();
+        let rets = took(
+            cfg,
+            &[
+                // MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_NORESERVE.
+                sys(cfg, "Mmap", [RESERVED, LEN, 1, 0x4032, u64::MAX, 0]),
+                all("Mprotect", 3, 0),
+                touch(RESERVED),
+                touch(RESERVED + (100 << 30) + 0x5000),
+                touch(RESERVED + LEN - 1),
+                all("Mprotect", 1, 0),
+                all("Mprotect", 3, 0),
+                // MADV_DONTNEED, MADV_FREE, MADV_DONTFORK, MADV_DOFORK,
+                // MADV_WIPEONFORK, MADV_POPULATE_READ.
+                all("Madvise", 4, 0),
+                all("Madvise", 8, 0),
+                all("Madvise", 10, 0),
+                all("Madvise", 11, 0),
+                all("Madvise", 18, 0),
+                all("Madvise", 22, 0),
+                all("Mlock", 0, 0),
+                all("Munlock", 0, 0),
+                // MS_SYNC.
+                all("Msync", 4, 0),
+                // MPOL_DEFAULT.
+                all("Mbind", 0, 0),
+                // (No vector there, and one at the top of the address space.)
+                all("Mincore", HOLE, 0),
+                all("Mincore", WILD, 0),
+                // clone(SIGCHLD): the child has the range, wiped.
+                sys(cfg, "Clone", [0x11, 0, 0, 0, 0, 0]),
+                // MREMAP_MAYMOVE | MREMAP_FIXED, and back leaving it mapped
+                // (MREMAP_DONTUNMAP too).
+                sys(cfg, "Mremap", [RESERVED, LEN, LEN, 3, TO, 0]),
+                sys(cfg, "Mremap", [TO, LEN, LEN, 7, RESERVED, 0]),
+                all("Mseal", 0, 0),
+                all("Mprotect", 1, 0),
+                sys(cfg, "Munmap", [TO, LEN, 0, 0, 0, 0]),
+            ],
+        );
+        let took = t0.elapsed();
+        assert_eq!(rets[0], RESERVED as i64, "{rets:?}");
+        assert_eq!(rets[1..9], [0, 1, 1, 1, 0, 0, 0, 0], "{rets:?}");
+        assert_eq!(rets[9..17], [0; 8], "{rets:?}");
+        assert_eq!(rets[17..19], [EFAULT, EFAULT], "{rets:?}");
+        // (The child's return from clone is in there too.)
+        let rest: Vec<i64> = rets[19..].iter().copied().filter(|r| *r != 0).collect();
+        assert!(rest[0] > 0, "{rets:?}");
+        assert_eq!(rest[1..], [TO as i64, RESERVED as i64, EPERM], "{rets:?}");
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+}
+
 /// `pread64`, `pwrite64`, `preadv` and `pwritev` at a position below zero,
 /// which Linux refuses before it looks at the descriptor. A device took it
 /// (`/dev/urandom` gave bytes, `/dev/zero` took them) and the vectored

@@ -1300,6 +1300,7 @@ record! {
         /// `munmap`/`msync`/exit.
         3 => shared_maps: Vec<SharedMapImage>,
         /// `MADV_DONTFORK` (1) / `MADV_WIPEONFORK` (2) pages: address, policy.
+        /// What older versions wrote, a page at a time; read still.
         4 => fork_policy: Vec<(u64, u32)>,
         /// `mlock`ed ranges `[start, end)`.
         5 => locked: Vec<(u64, u64)>,
@@ -1309,6 +1310,9 @@ record! {
         7 => membarrier: u64,
         /// `mseal`ed ranges `[start, end)`.
         8 => sealed: Vec<(u64, u64)>,
+        /// `MADV_DONTFORK` (1) / `MADV_WIPEONFORK` (2) ranges: `[start, end)`,
+        /// policy. A range each, so advice over a reservation is one entry.
+        9 => fork_ranges: Vec<((u64, u64), u32)>,
     }
 }
 

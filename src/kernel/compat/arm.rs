@@ -251,12 +251,13 @@ impl Kernel {
         if end < start || flags & 0xffff_ffff != 0 {
             return err(Errno::EINVAL);
         }
-        let mut p = start - start % PAGE_SIZE;
-        while p < end {
-            if !mem.page_prot(p).is_some_and(|q| q.contains(Prot::READ)) {
-                return err(Errno::EFAULT);
-            }
-            p += PAGE_SIZE;
+        let from = start - start % PAGE_SIZE;
+        if mem.first_unmapped(from, end).is_some()
+            || mem
+                .first_prot(from, end, |q| !q.contains(Prot::READ))
+                .is_some()
+        {
+            return err(Errno::EFAULT);
         }
         vcpu.flush_icache(start, end);
         0

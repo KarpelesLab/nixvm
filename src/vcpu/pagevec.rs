@@ -32,6 +32,14 @@ pub(crate) struct PageVec<T> {
     dirs: Vec<Option<Dir<T>>>,
     len: usize,
     default: T,
+    /// The chunk every whole chunk filled with one value shares, for each
+    /// value so filled (a handful: the protections, a flag's two states).
+    /// A slot that points at one of these is known to hold that value in
+    /// every page without a look at its 4096 entries, which is what lets a
+    /// reservation of terabytes be counted, searched and listed for the
+    /// price of its slots. A write to such a chunk copies it first (this
+    /// list holds a reference), so these never change.
+    uniform: Vec<(T, Chunk<T>)>,
 }
 
 impl<T: Copy + PartialEq> PageVec<T> {
@@ -40,7 +48,27 @@ impl<T: Copy + PartialEq> PageVec<T> {
             dirs: vec![None; len.div_ceil(DIR_PAGES)],
             len,
             default,
+            uniform: Vec::new(),
         }
+    }
+
+    /// The value all of `chunk` holds, if it is one of the shared uniform
+    /// chunks.
+    fn shared_value(&self, chunk: &Chunk<T>) -> Option<T> {
+        self.uniform
+            .iter()
+            .find(|(_, c)| Arc::ptr_eq(c, chunk))
+            .map(|(v, _)| *v)
+    }
+
+    /// The shared chunk holding `v` in every page.
+    fn shared_chunk(&mut self, v: T) -> Chunk<T> {
+        if let Some((_, c)) = self.uniform.iter().find(|(x, _)| *x == v) {
+            return Arc::clone(c);
+        }
+        let c: Chunk<T> = Arc::new([v; CHUNK]);
+        self.uniform.push((v, Arc::clone(&c)));
+        c
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -55,6 +83,7 @@ impl<T: Copy + PartialEq> PageVec<T> {
     /// Reset every entry to the default, freeing all memory behind them.
     pub(crate) fn clear(&mut self) {
         self.dirs = Vec::new();
+        self.uniform = Vec::new();
     }
 
     /// Set pages `[first, end)` to `v`, a chunk at a time where the range
@@ -71,78 +100,137 @@ impl<T: Copy + PartialEq> PageVec<T> {
             self.dirs.resize(self.len.div_ceil(DIR_PAGES), None);
         }
         let default = self.default;
-        // The whole chunks of one fill are one chunk, shared until a page of
+        // The whole chunks of a fill are one chunk, shared until a page of
         // it is written: a reservation of the whole address space (a guest
         // may map it) costs a pointer for every 16 MiB, not a chunk.
-        let mut uniform: Option<Chunk<T>> = None;
-        for c in first / CHUNK..=(end - 1) / CHUNK {
+        let whole_chunks = first.next_multiple_of(CHUNK) + CHUNK <= end;
+        let uniform = (v != default && whole_chunks).then(|| self.shared_chunk(v));
+        let last = (end - 1) / CHUNK;
+        let mut c = first / CHUNK;
+        while c <= last {
             let (lo, hi) = (first.max(c * CHUNK), end.min((c + 1) * CHUNK));
             let whole = hi - lo == CHUNK;
             let slot = &mut self.dirs[c / DIR];
-            if v == default && (slot.is_none() || slot.as_ref().unwrap()[c % DIR].is_none()) {
-                continue; // already the default
+            if v == default {
+                // Already the default: a directory never written a whole
+                // directory at a time, so clearing a range costs what was
+                // set in it.
+                if slot.is_none() {
+                    c = (c / DIR + 1) * DIR;
+                    continue;
+                }
+                if slot.as_ref().unwrap()[c % DIR].is_none() {
+                    c += 1;
+                    continue;
+                }
             }
             let dir = Arc::make_mut(slot.get_or_insert_with(|| Arc::new([const { None }; DIR])));
             let chunk = &mut dir[c % DIR];
             if whole {
-                *chunk = (v != default)
-                    .then(|| Arc::clone(uniform.get_or_insert_with(|| Arc::new([v; CHUNK]))));
+                chunk.clone_from(&uniform);
             } else {
                 let chunk = chunk.get_or_insert_with(|| Arc::new([default; CHUNK]));
                 Arc::make_mut(chunk)[lo % CHUNK..lo % CHUNK + (hi - lo)].fill(v);
             }
+            c += 1;
         }
     }
 
-    /// How many of pages `[first, end)` hold `v`.
+    /// How many of pages `[first, end)` hold `v`. A stretch never written
+    /// is counted a directory at a time and a shared uniform chunk without
+    /// a look inside, so the cost is what was written a page at a time.
     pub(crate) fn count(&self, first: usize, end: usize, v: T) -> usize {
         assert!(end <= self.len, "pages {first}..{end} out of range");
-        if first >= end {
-            return 0;
-        }
-        (first / CHUNK..=(end - 1) / CHUNK)
-            .map(|c| {
-                let (lo, hi) = (first.max(c * CHUNK), end.min((c + 1) * CHUNK));
-                match self.chunk(c) {
-                    Some(chunk) => chunk[lo % CHUNK..lo % CHUNK + (hi - lo)]
-                        .iter()
-                        .filter(|x| **x == v)
-                        .count(),
-                    None if v == self.default => hi - lo,
-                    None => 0,
-                }
-            })
-            .sum()
+        let mut n = 0;
+        self.walk(first, end, |lo, hi, part| {
+            n += match part {
+                Part::All(x) => usize::from(x == v) * (hi - lo),
+                Part::Each(vals) => vals.iter().filter(|x| **x == v).count(),
+            };
+            true
+        });
+        n
     }
 
-    /// How many chunks exist: what the table costs in memory.
+    /// The first of pages `[first, end)` whose value `pred` holds for, at
+    /// the cost [`Self::count`] has.
+    pub(crate) fn find(&self, first: usize, end: usize, pred: impl Fn(T) -> bool) -> Option<usize> {
+        assert!(end <= self.len, "pages {first}..{end} out of range");
+        let mut found = None;
+        self.walk(first, end, |lo, _, part| {
+            found = match part {
+                Part::All(x) => pred(x).then_some(lo),
+                Part::Each(vals) => vals.iter().position(|x| pred(*x)).map(|i| lo + i),
+            };
+            found.is_none()
+        });
+        found
+    }
+
+    /// Where the run of pages holding what page `p` holds ends, at `limit`
+    /// at the latest.
+    pub(crate) fn run_end(&self, p: usize, limit: usize) -> usize {
+        let v = self[p];
+        self.find(p, limit, |x| x != v).unwrap_or(limit)
+    }
+
+    /// Hand `visit` the pages `[first, end)` in order as stretches
+    /// `[lo, hi)` that hold one value throughout ([`Part::All`]: a
+    /// directory or a chunk never written, a shared uniform chunk) or the
+    /// values of a chunk's pages ([`Part::Each`]), until it answers false.
+    fn walk(
+        &self,
+        first: usize,
+        end: usize,
+        mut visit: impl FnMut(usize, usize, Part<'_, T>) -> bool,
+    ) {
+        if first >= end {
+            return;
+        }
+        let last = (end - 1) / CHUNK;
+        let mut c = first / CHUNK;
+        while c <= last {
+            let lo = first.max(c * CHUNK);
+            let Some(Some(dir)) = self.dirs.get(c / DIR) else {
+                // Nothing written in this directory (or anywhere).
+                let next = (c / DIR + 1) * DIR;
+                if !visit(lo, end.min(next * CHUNK), Part::All(self.default)) {
+                    return;
+                }
+                c = next;
+                continue;
+            };
+            let hi = end.min((c + 1) * CHUNK);
+            let part = match &dir[c % DIR] {
+                None => Part::All(self.default),
+                Some(chunk) => match self.shared_value(chunk) {
+                    Some(v) => Part::All(v),
+                    None => Part::Each(&chunk[lo % CHUNK..lo % CHUNK + (hi - lo)]),
+                },
+            };
+            if !visit(lo, hi, part) {
+                return;
+            }
+            c += 1;
+        }
+    }
+
+    /// How many chunks exist: what the table costs in memory. (One that
+    /// many slots share is one.)
     #[cfg(test)]
     pub(crate) fn chunks(&self) -> usize {
         self.dirs
             .iter()
             .flatten()
-            .map(|dir| dir.iter().flatten().count())
-            .sum()
+            .flat_map(|dir| dir.iter().flatten().map(Arc::as_ptr))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
     }
-
-    /// Pages per chunk: what [`Self::uniform_chunk`] answers for.
-    pub(crate) const CHUNK: usize = CHUNK;
 
     /// Chunk `c`, if it was ever written.
+    #[cfg(test)]
     fn chunk(&self, c: usize) -> Option<&Chunk<T>> {
         self.dirs.get(c / DIR)?.as_ref()?[c % DIR].as_ref()
-    }
-
-    /// The value every page of chunk `c` (pages `c * CHUNK ..`) holds, if
-    /// they all hold one: the default for a chunk never written.
-    pub(crate) fn uniform_chunk(&self, c: usize) -> Option<T> {
-        match self.chunk(c) {
-            Some(chunk) => {
-                let first = chunk[0];
-                chunk.iter().all(|v| *v == first).then_some(first)
-            }
-            None => Some(self.default),
-        }
     }
 
     /// The pages `[first, end)` the chunks ever written lie in, if one was:
@@ -160,24 +248,47 @@ impl<T: Copy + PartialEq> PageVec<T> {
         Some((first * CHUNK, ((last + 1) * CHUNK).min(self.len)))
     }
 
-    /// The pages holding something other than the default, in order. Only
-    /// visits chunks that exist, so it doesn't scan the whole address space.
-    pub(crate) fn non_default(&self) -> impl Iterator<Item = (usize, T)> + '_ {
-        let chunks = self.dirs.iter().enumerate().flat_map(|(d, dir)| {
-            dir.iter().flat_map(move |dir| {
-                dir.iter()
-                    .enumerate()
-                    .filter_map(move |(c, chunk)| Some((d * DIR + c, chunk.as_ref()?)))
-            })
+    /// The runs `[start, end)` of pages of `[first, end)` that hold one
+    /// value, with it, in order and leaving out those that hold `skip`: at
+    /// the cost [`Self::count`] has, plus a run for each change of value.
+    pub(crate) fn runs(&self, first: usize, end: usize, skip: T) -> Vec<(usize, usize, T)> {
+        assert!(end <= self.len, "pages {first}..{end} out of range");
+        let mut out: Vec<(usize, usize, T)> = Vec::new();
+        let mut push = |lo: usize, hi: usize, v: T| {
+            if v == skip {
+                return;
+            }
+            match out.last_mut() {
+                Some(last) if last.1 == lo && last.2 == v => last.1 = hi,
+                _ => out.push((lo, hi, v)),
+            }
+        };
+        self.walk(first, end, |lo, hi, part| {
+            match part {
+                Part::All(v) => push(lo, hi, v),
+                Part::Each(vals) => {
+                    let mut i = 0;
+                    while i < vals.len() {
+                        let v = vals[i];
+                        let n = vals[i..].iter().position(|x| *x != v);
+                        let j = n.map_or(vals.len(), |n| i + n);
+                        push(lo + i, lo + j, v);
+                        i = j;
+                    }
+                }
+            }
+            true
         });
-        chunks.flat_map(move |(c, chunk)| {
-            chunk
-                .iter()
-                .enumerate()
-                .filter(move |(_, v)| **v != self.default)
-                .map(move |(i, v)| (c * CHUNK + i, *v))
-        })
+        out
     }
+}
+
+/// A stretch of pages as [`PageVec::walk`] hands it out.
+enum Part<'a, T> {
+    /// Every page holds this.
+    All(T),
+    /// What each page holds.
+    Each(&'a [T]),
 }
 
 impl<T> Index<usize> for PageVec<T> {
@@ -255,8 +366,70 @@ mod tests {
             (9, 7, 7)
         );
         assert_eq!(v.count(0, CHUNK * 8, 7), 5 * CHUNK + 2 - 1);
-        assert_eq!(v.uniform_chunk(2), Some(7));
-        assert_eq!(v.uniform_chunk(3), None);
+        assert_eq!(v.run_end(CHUNK - 1, CHUNK * 8), 3 * CHUNK + 5);
+    }
+
+    /// A table the size of a big address space, all of it filled at once
+    /// and then counted, searched and cleared: each costs its 16 MiB slots,
+    /// not its pages (of which there are 2^33 here: a page at a time, this
+    /// test would not end).
+    #[test]
+    fn a_reservation_of_the_address_space_is_counted_and_searched_by_its_slots() {
+        let n = 1usize << 33;
+        let mut v: PageVec<bool> = PageVec::new(n, false);
+        assert_eq!(v.count(0, n, true), 0);
+        assert_eq!(v.find(0, n, |x| x), None);
+        assert_eq!(v.run_end(0, n), n);
+        v.fill(3, n - 5, true);
+        assert_eq!(v.count(0, n, true), n - 8);
+        assert_eq!(v.count(CHUNK + 1, 9 * CHUNK, false), 0);
+        assert_eq!(v.find(0, n, |x| x), Some(3));
+        assert_eq!(v.find(3, n, |x| !x), Some(n - 5));
+        assert_eq!(v.run_end(3, n), n - 5);
+        assert_eq!(v.run_end(3, 77), 77);
+        // Two chunks of its own (the ends) and the one the rest share.
+        let own: std::collections::BTreeSet<_> = (0..n / CHUNK)
+            .step_by(4097)
+            .chain([0, n / CHUNK - 1])
+            .filter_map(|c| v.chunk(c).map(Arc::as_ptr))
+            .collect();
+        assert_eq!(own.len(), 3);
+        // A page written in the middle of it is found, and ends the run.
+        v[n / 2] = false;
+        assert_eq!(v.find(3, n, |x| !x), Some(n / 2));
+        assert_eq!(v.run_end(n / 2 + 1, n), n - 5);
+        assert_eq!(v.count(0, n, true), n - 9);
+        v.fill(0, n, false);
+        assert_eq!(v.count(0, n, true), 0);
+        assert_eq!(v.chunks(), 0);
+    }
+
+    #[test]
+    fn find_and_run_end_match_a_page_by_page_search() {
+        let n = DIR_PAGES + 3 * CHUNK;
+        let mut v: PageVec<u8> = PageVec::new(n, 0);
+        v.fill(CHUNK - 2, 3 * CHUNK + 1, 2);
+        v[2 * CHUNK + 9] = 5;
+        v.fill(DIR_PAGES - 1, DIR_PAGES + CHUNK + 5, 3);
+        v[7] = 1;
+        for (lo, hi) in [
+            (0, n),
+            (8, n),
+            (CHUNK, 3 * CHUNK),
+            (3 * CHUNK + 1, n),
+            (5, 5),
+        ] {
+            for q in [0u8, 1, 2, 3, 5, 9] {
+                let want = (lo..hi).find(|&p| v[p] == q);
+                assert_eq!(v.find(lo, hi, |x| x == q), want, "{q} in {lo}..{hi}");
+                let want = (lo..hi).find(|&p| v[p] != q);
+                assert_eq!(v.find(lo, hi, |x| x != q), want, "not {q} in {lo}..{hi}");
+            }
+        }
+        for p in [0, 7, 8, CHUNK - 2, 2 * CHUNK + 9, 2 * CHUNK + 10, DIR_PAGES] {
+            let want = (p..n).find(|&q| v[q] != v[p]).unwrap_or(n);
+            assert_eq!(v.run_end(p, n), want, "from {p}");
+        }
     }
 
     #[test]
@@ -282,14 +455,33 @@ mod tests {
     }
 
     #[test]
-    fn non_default_lists_only_what_was_set() {
-        let mut v: PageVec<u8> = PageVec::new(CHUNK * 4, 0);
+    fn runs_list_what_was_set_as_ranges() {
+        let n = DIR_PAGES + 4 * CHUNK;
+        let mut v: PageVec<u8> = PageVec::new(n, 0);
+        assert_eq!(v.runs(0, n, 0), vec![]);
         v[3] = 1;
-        v[CHUNK * 2 + 1] = 2;
-        v[3 + 1] = 5;
-        v[3 + 1] = 0;
-        let got: Vec<_> = v.non_default().collect();
-        assert_eq!(got, vec![(3, 1), (CHUNK * 2 + 1, 2)]);
+        v[4] = 1;
+        v[5] = 2;
+        v[3 + 4] = 5;
+        v[3 + 4] = 0;
+        // Across a chunk's edge, whole chunks, and a directory's.
+        v.fill(CHUNK - 1, 3 * CHUNK + 2, 7);
+        v.fill(DIR_PAGES - 2, DIR_PAGES + 1, 7);
+        let want = vec![
+            (3, 5, 1),
+            (5, 6, 2),
+            (CHUNK - 1, 3 * CHUNK + 2, 7),
+            (DIR_PAGES - 2, DIR_PAGES + 1, 7),
+        ];
+        assert_eq!(v.runs(0, n, 0), want);
+        // A part of the table, cut at its ends; and the default's own runs.
+        assert_eq!(
+            v.runs(4, CHUNK + 9, 0),
+            vec![(4, 5, 1), (5, 6, 2), (CHUNK - 1, CHUNK + 9, 7)]
+        );
+        assert_eq!(v.runs(0, 6, 7), vec![(0, 3, 0), (3, 5, 1), (5, 6, 2)]);
+        v.clear();
+        assert_eq!(v.runs(0, n, 0), vec![]);
     }
 
     #[test]
@@ -346,10 +538,16 @@ mod tests {
         assert_eq!((a[DIR_PAGES * 2 + 7], a[DIR_PAGES * 2 + CHUNK]), (4, 0));
         assert_eq!((b[DIR_PAGES * 2 + 7], b[DIR_PAGES * 2 + CHUNK]), (4, 5));
         assert_eq!(
-            b.non_default().collect::<Vec<_>>(),
-            vec![(DIR_PAGES * 2 + 7, 4), (DIR_PAGES * 2 + CHUNK, 5)]
+            b.runs(0, DIR_PAGES * 3, 0),
+            vec![
+                (DIR_PAGES * 2 + 7, DIR_PAGES * 2 + 8, 4),
+                (DIR_PAGES * 2 + CHUNK, DIR_PAGES * 2 + CHUNK + 1, 5)
+            ]
         );
-        assert_eq!(a.uniform_chunk(DIR * 2 + 1), Some(0));
-        assert_eq!(b.uniform_chunk(DIR * 2 + 1), None);
+        assert_eq!(a.run_end(DIR_PAGES * 2 + 8, DIR_PAGES * 3), DIR_PAGES * 3);
+        assert_eq!(
+            b.run_end(DIR_PAGES * 2 + 8, DIR_PAGES * 3),
+            DIR_PAGES * 2 + CHUNK
+        );
     }
 }

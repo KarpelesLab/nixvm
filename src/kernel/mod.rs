@@ -5683,10 +5683,7 @@ impl Kernel {
         // Map from the faulting page up to the first already-mapped page, so a
         // large downward sweep (JSC zeroing a frame) grows in one step rather
         // than faulting per page.
-        let mut end = page;
-        while end < stack_top && mem.page_prot(end).is_none() {
-            end += PAGE_SIZE;
-        }
+        let end = mem.first_mapped(page, stack_top).unwrap_or(stack_top);
         mem.map(page, end - page, crate::vcpu::mem::Prot::rw())
             .is_ok()
     }
@@ -11364,12 +11361,8 @@ impl Kernel {
         {
             return err(Errno::EPERM);
         }
-        let mut p = page_down(addr);
-        while p < end {
-            if mem.page_prot(p).is_none() {
-                return err(Errno::ENOMEM);
-            }
-            p += PAGE_SIZE;
+        if mem.first_unmapped(page_down(addr), end).is_some() {
+            return err(Errno::ENOMEM);
         }
         if lock {
             let total = mem.locked_bytes() + mem.unlocked_bytes_in(addr, len);
@@ -13682,9 +13675,7 @@ impl Kernel {
             if to > heap.limit.min(Self::task_size(mem))
                 || to - heap.start > data_limit
                 || Self::address_space_exceeded(cx, mem, to.saturating_sub(from))
-                || (from..to)
-                    .step_by(PAGE_SIZE as usize)
-                    .any(|p| mem.page_prot(p).is_some())
+                || mem.first_mapped(from, to).is_some()
                 || (to > from && mem.map(from, to - from, Prot::rw()).is_err())
             {
                 return heap.brk as i64;
