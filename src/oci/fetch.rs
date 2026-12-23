@@ -85,6 +85,7 @@ impl Driver<'_> {
             let cached = req
                 .digest
                 .as_deref()
+                .filter(|d| super::is_digest(d))
                 .and_then(|d| self.cache.map(|c| blob_path(c, d)));
             if self.layers_to_disk
                 && pull.wanted_layer().is_some()
@@ -225,10 +226,13 @@ pub(crate) fn hash_file(path: &Path) -> Result<String, OciError> {
     Ok(crate::image::hex(&h.finalize()))
 }
 
-/// Where the blob `digest` lives in `cache`.
+/// Where the blob `digest` lives in `cache`. A digest is a registry's word
+/// and this a file that is read, written and removed: only its letters and
+/// digits make the name, so that none is a path out of `cache`.
 pub(crate) fn blob_path(cache: &Path, digest: &str) -> PathBuf {
     let (algo, hex) = digest.split_once(':').unwrap_or(("sha256", digest));
-    cache.join(algo).join(hex)
+    let plain = |s: &str| -> String { s.chars().filter(char::is_ascii_alphanumeric).collect() };
+    cache.join(plain(algo)).join(plain(hex))
 }
 
 /// A fresh name next to `path` to write it under before renaming it there.

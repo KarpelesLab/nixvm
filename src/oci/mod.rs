@@ -125,6 +125,17 @@ pub fn verify(digest: &str, data: &[u8]) -> Result<(), OciError> {
     }
 }
 
+/// Whether `digest` is `sha256:` and 64 hex digits: the only kind taken. A
+/// digest is whatever a registry or an archive says, and it names a request
+/// and a file in a cache: one that is anything else (`sha256:../../x`, an
+/// absolute path) is refused where it is read.
+#[must_use]
+pub(crate) fn is_digest(digest: &str) -> bool {
+    digest
+        .strip_prefix("sha256:")
+        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// The most an image's layers may uncompress to, all of them together, and
 /// its flattened root may come to: what this machine may give a guest
 /// ([`crate::limits::guest_memory_ceiling`]: the layers and the root are
@@ -734,6 +745,23 @@ mod tests {
         for blob in [&z[..], &plain[..]] {
             let e = decompress_within(blob, (1 << 20) - 1).unwrap_err();
             assert!(e.to_string().contains("larger than this machine"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_digest_is_sha256_and_64_hex_digits() {
+        assert!(is_digest(&digest_of(b"x")));
+        for d in [
+            "",
+            "sha256:",
+            "sha256:../../../../etc/passwd",
+            "sha256:/etc/passwd",
+            "md5:d41d8cd98f00b204e9800998ecf8427e",
+            &format!("sha256:{}/", "a".repeat(63)),
+            &format!("sha256:{}", "a".repeat(65)),
+            &format!("sha512:{}", "a".repeat(64)),
+        ] {
+            assert!(!is_digest(d), "{d}");
         }
     }
 }

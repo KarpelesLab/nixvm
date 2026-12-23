@@ -1380,4 +1380,62 @@ mod tests {
             "amd64",
         );
     }
+
+    #[test]
+    fn a_digest_that_is_a_path_leaves_the_file_it_names_alone() {
+        // A registry whose manifest says its config, or a layer, is
+        // `sha256:<a path>`: the cache looked there for the blob, found a
+        // file that didn't match, and removed it.
+        let dir = TempDir::new("escape");
+        let cache = dir.0.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let victim = dir.0.join("victim");
+        let config = br#"{"architecture":"amd64","os":"linux","config":{"Cmd":["/bin/sh"]}}"#;
+        let layer = tar(&[entry("bin/", b'5', "", b"")]);
+        let abs = format!("sha256:{}", victim.display());
+        let rel = "sha256:../../victim".to_string();
+        let (good_config, good_layer) = (digest_of(config), digest_of(&layer));
+        for (config_digest, layer_digest) in &[
+            (abs.clone(), good_layer.clone()),
+            (rel.clone(), good_layer.clone()),
+            (good_config.clone(), abs.clone()),
+            (good_config.clone(), rel.clone()),
+        ] {
+            std::fs::write(&victim, b"mine").unwrap();
+            let manifest = format!(
+                r#"{{"schemaVersion":2,"config":{{"digest":"{config_digest}"}},"layers":[{{"digest":"{layer_digest}","size":1}}]}}"#
+            );
+            let (config, layer, at) = (config.to_vec(), layer.clone(), layer_digest.clone());
+            let srv = super::super::test_server::serve(
+                None,
+                Arc::new(move |r: &Req| {
+                    if r.path.contains("/manifests/") {
+                        Resp::ok(manifest.clone().into_bytes())
+                    } else if r.path.ends_with(&at) {
+                        Resp::ok(layer.clone())
+                    } else {
+                        Resp::ok(config.clone())
+                    }
+                }),
+            );
+            let name = format!("{}/test/img:1.0", srv_name(&srv));
+            let err = pull(&name, Arch::X86_64, &cache, PullOptions::default()).unwrap_err();
+            assert_eq!(
+                std::fs::read(&victim).ok().as_deref(),
+                Some(&b"mine"[..]),
+                "{config_digest} {layer_digest}: {err}"
+            );
+            assert!(err.to_string().contains("unsupported digest"), "{err}");
+        }
+        // And whatever is asked of the cache is in it.
+        for d in [&abs, &rel, "x:/etc/passwd", "/etc/passwd", "sha256:../.."] {
+            let p = blob_path(&cache, d);
+            assert!(p.starts_with(&cache), "{d}: {}", p.display());
+            assert!(!p.components().any(|c| c.as_os_str() == ".."), "{d}");
+        }
+        assert_eq!(
+            blob_path(&cache, &good_layer),
+            cache.join("sha256").join(&good_layer[7..])
+        );
+    }
 }

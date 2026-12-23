@@ -289,7 +289,11 @@ impl Pull {
                     .to_string();
                 if v.get("manifests").is_some() || media.contains("index") || media.contains("list")
                 {
-                    return Ok(Step::Manifest(pick_manifest(&v, self.platform)?));
+                    let d = pick_manifest(&v, self.platform)?;
+                    if !super::is_digest(&d) {
+                        return Err(OciError::Manifest(format!("unsupported digest {d}")));
+                    }
+                    return Ok(Step::Manifest(d));
                 }
                 if v.get("schemaVersion").and_then(Value::as_u64) == Some(1) {
                     return Err(OciError::Manifest(
@@ -307,11 +311,17 @@ impl Pull {
                     .and_then(|c| c.str_at("digest"))
                     .ok_or_else(|| OciError::Manifest("a manifest without a config".into()))?
                     .to_string();
+                if !super::is_digest(&self.config_digest) {
+                    return Err(OciError::Manifest(format!(
+                        "unsupported digest {}",
+                        self.config_digest
+                    )));
+                }
                 for l in v.get("layers").map(Value::as_array).unwrap_or_default() {
                     let d = l
                         .str_at("digest")
                         .ok_or_else(|| OciError::Manifest("a layer without a digest".into()))?;
-                    if !d.starts_with("sha256:") {
+                    if !super::is_digest(d) {
                         return Err(OciError::Manifest(format!("unsupported digest {d}")));
                     }
                     self.layer_digests.push(d.to_string());
@@ -815,5 +825,38 @@ mod tests {
                 .contains(&("authorization".into(), "Basic dTpw".into()))
         );
         assert!(r.url.starts_with("https://ghcr.io/v2/a/b/manifests/latest"));
+    }
+
+    #[test]
+    fn a_digest_that_is_a_path_is_refused_where_the_manifest_is_read() {
+        // A digest names a request and a file in the cache.
+        let good = digest_of(b"x");
+        let manifest = |config: &str, layer: &str| {
+            format!(
+                r#"{{"schemaVersion":2,"config":{{"digest":"{config}"}},"layers":[{{"digest":"{layer}"}}]}}"#
+            )
+        };
+        for bad in [
+            "sha256:../../../../home/user/.ssh/id_ed25519",
+            "sha256:/etc/passwd",
+            "x:/etc/passwd",
+            "/etc/passwd",
+            "sha256:",
+        ] {
+            for body in [
+                manifest(bad, &good),
+                manifest(&good, bad),
+                format!(
+                    r#"{{"manifests":[{{"digest":"{bad}","platform":{{"architecture":"amd64","os":"linux"}}}}]}}"#
+                ),
+            ] {
+                let mut p = Pull::new("alpine", Arch::X86_64).unwrap();
+                let e = p.feed(ok(body.as_bytes())).unwrap_err();
+                assert!(e.to_string().contains("unsupported digest"), "{bad}: {e}");
+            }
+        }
+        let mut p = Pull::new("alpine", Arch::X86_64).unwrap();
+        p.feed(ok(manifest(&good, &good).as_bytes())).unwrap();
+        assert_eq!(p.next_request().unwrap().digest, Some(good));
     }
 }
