@@ -729,17 +729,26 @@ impl Kernel {
             Err(e) => return e,
         };
         for i in 0..count.min(1 << 20) {
-            let Ok(page) = mem.read_u64(pages + i * 8) else {
+            let Ok(page) = mem.read_u64(pages.wrapping_add(i * 8)) else {
                 return err(Errno::EFAULT);
             };
-            let st: i32 = if nodes != 0 && mem.read_u32(nodes + i * 4).is_ok_and(|n| n != 0) {
+            let node = match mem.read_u32(nodes.wrapping_add(i * 4)) {
+                _ if nodes == 0 => 0,
+                Ok(node) => node,
+                Err(_) => return err(Errno::EFAULT),
+            };
+            let st: i32 = if node != 0 {
                 -19 // -ENODEV: only node 0 exists
             } else if own && mem.page_prot(page).is_none() {
                 -14 // -EFAULT: not mapped
             } else {
                 0
             };
-            if status != 0 && mem.write(status + i * 4, &st.to_le_bytes()).is_err() {
+            if status != 0
+                && mem
+                    .write(status.wrapping_add(i * 4), &st.to_le_bytes())
+                    .is_err()
+            {
                 return err(Errno::EFAULT);
             }
         }
@@ -970,7 +979,7 @@ impl Kernel {
             return err(Errno::EFAULT);
         }
         if len >= 28 {
-            let _ = mem.write(ptr + 20, &[0u8; 8]);
+            let _ = mem.write(ptr.wrapping_add(20), &[0u8; 8]);
         }
         cx.cur.rseq = Some((ptr, len as u32, sig));
         0
@@ -984,7 +993,7 @@ impl Kernel {
         const V1: u32 = 0x1998_0330;
         const V2: u32 = 0x2007_1026;
         const V3: u32 = 0x2008_0522;
-        let (Ok(version), Ok(pid)) = (mem.read_u32(hdr), mem.read_u32(hdr + 4)) else {
+        let (Ok(version), Ok(pid)) = (mem.read_u32(hdr), mem.read_u32(hdr.wrapping_add(4))) else {
             return Err(err(Errno::EFAULT));
         };
         match version {

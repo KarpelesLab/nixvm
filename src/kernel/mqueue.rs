@@ -210,7 +210,10 @@ impl Kernel {
                 let (maxmsg, msgsize) = if attr == 0 {
                     (DFL_MAXMSG, DFL_MSGSIZE)
                 } else {
-                    let (Ok(mx), Ok(sz)) = (mem.read_u64(attr + 8), mem.read_u64(attr + 16)) else {
+                    let (Ok(mx), Ok(sz)) = (
+                        mem.read_u64(attr.wrapping_add(8)),
+                        mem.read_u64(attr.wrapping_add(16)),
+                    ) else {
                         return err(Errno::EFAULT);
                     };
                     let (mx_lim, sz_lim) = if root {

@@ -586,7 +586,7 @@ impl Kernel {
             Some(_) => return err(Errno::EOPNOTSUPP),
             None => return err(Errno::EBADF),
         };
-        let (Ok(off), Ok(len)) = (mem.read_u64(range), mem.read_u64(range + 8)) else {
+        let Ok((off, len)) = mem.read_u64_pair(range) else {
             return err(Errno::EFAULT);
         };
         let size = vfs.stat(&path).map_or(0, |a| a.size);

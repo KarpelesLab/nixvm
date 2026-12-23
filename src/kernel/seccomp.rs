@@ -903,7 +903,7 @@ fn is_ancestor(ancestor: &[Arc<Filter>], chain: &[Arc<Filter>]) -> bool {
 /// range, the task may install a filter at all, the program can be read and
 /// is valid.
 fn read_fprog(cx: &ServiceCtx, mem: &GuestMemory, ptr: u64) -> Result<Vec<Insn>, i64> {
-    let (Ok(len), Ok(filter)) = (mem.read_vec(ptr, 2), mem.read_u64(ptr + 8)) else {
+    let (Ok(len), Ok(filter)) = (mem.read_vec(ptr, 2), mem.read_u64(ptr.wrapping_add(8))) else {
         return Err(err(Errno::EFAULT));
     };
     let len = usize::from(u16::from_le_bytes([len[0], len[1]]));

@@ -952,3 +952,54 @@ fn a_message_takes_a_wild_vector_and_lengths_that_overflow() {
         assert_eq!(one(cfg, "ProcessVmReadv", [0, WILD, 6, 0, 0, 0]), EFAULT);
     }
 }
+
+/// Small structures whose second field was read at an address computed
+/// whether or not the first could be: EFAULT at the top of the address
+/// space, each of them.
+#[test]
+fn a_structure_at_the_top_of_the_address_space_is_efault() {
+    for cfg in [X64, A64] {
+        // capset's header: { version, pid }.
+        assert_eq!(one(cfg, "Capset", [HUGE, 0, 0, 0, 0, 0]), EFAULT);
+        assert_eq!(one(cfg, "Capget", [HUGE - 2, 0, 0, 0, 0, 0]), EFAULT);
+        // F_SETOWN_EX's { type, pid }.
+        assert_eq!(one(cfg, "Fcntl", [0, 15, HUGE - 3, 0, 0, 0]), EFAULT);
+        // A seccomp filter program's { len, filter }.
+        assert_eq!(one(cfg, "Seccomp", [1, 0, WILD, 0, 0, 0]), EFAULT);
+        // mq_open's attributes, with O_CREAT.
+        let r = took(
+            cfg,
+            &[sys(cfg, "MqOpen", [SCRATCH, 0x40, 0o600, WILD, 0, 0]).poke(SCRATCH, b"q\0")],
+        );
+        assert_eq!(r, [EFAULT]);
+        // SIOCGIFCONF's { len, buf }, on a socket (descriptor 3).
+        let r = took(
+            cfg,
+            &[
+                sys(cfg, "Socket", [2, 2, 0, 0, 0, 0]),
+                sys(cfg, "Ioctl", [3, 0x8912, WILD, 0, 0, 0]),
+            ],
+        );
+        assert_eq!(r, [3, EFAULT]);
+        // The siginfo pidfd_send_signal is given, on a pidfd of the caller.
+        let r = took(
+            cfg,
+            &[
+                sys(cfg, "PidfdOpen", [1, 0, 0, 0, 0, 0]),
+                sys(cfg, "PidfdSendSignal", [3, 0, WILD, 0, 0, 0]),
+            ],
+        );
+        assert_eq!(r, [3, EFAULT]);
+        // move_pages: the pages asked about, and the nodes they should go to
+        // (which read as "node 0" when they couldn't be read).
+        assert_eq!(one(cfg, "MovePages", [0, 4, WILD, 0, SCRATCH, 0]), EFAULT);
+        assert_eq!(
+            one(
+                cfg,
+                "MovePages",
+                [0, 4, SCRATCH, 0xffff_ffff_ffff_fff8, SCRATCH, 0]
+            ),
+            EFAULT
+        );
+    }
+}

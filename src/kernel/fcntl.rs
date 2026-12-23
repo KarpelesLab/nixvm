@@ -584,7 +584,8 @@ impl Kernel {
                 i64::from(if typ == 2 { -who } else { who })
             }
             F_SETOWN_EX => {
-                let (Ok(typ), Ok(who)) = (mem.read_u32(arg), mem.read_u32(arg + 4)) else {
+                let (Ok(typ), Ok(who)) = (mem.read_u32(arg), mem.read_u32(arg.wrapping_add(4)))
+                else {
                     return err(Errno::EFAULT);
                 };
                 if typ > 2 {

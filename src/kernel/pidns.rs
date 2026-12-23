@@ -487,8 +487,9 @@ impl Kernel {
         let rewrite =
             |this: &Self, cx: &ServiceCtx, mem: &mut GuestMemory, base: u64, offsets: &[u64]| {
                 for &o in offsets {
-                    if let Ok(v) = mem.read_u32(base + o) {
-                        let _ = mem.write(base + o, &seen(this, cx, v as i32).to_le_bytes());
+                    let at = base.wrapping_add(o);
+                    if let Ok(v) = mem.read_u32(at) {
+                        let _ = mem.write(at, &seen(this, cx, v as i32).to_le_bytes());
                     }
                 }
             };
@@ -514,13 +515,13 @@ impl Kernel {
             (Sysno::Fcntl, F_SETOWN_EX) => {
                 // struct f_owner_ex { int type; pid_t pid; }: translated in place
                 // for the call, then put back as the caller wrote it.
-                let Ok(local) = mem.read_u32(args[2] + 4) else {
+                let Ok(local) = mem.read_u32(args[2].wrapping_add(4)) else {
                     return err(Errno::EFAULT);
                 };
                 let g = global(self, cx, (local as i32).abs());
-                let _ = mem.write(args[2] + 4, &g.to_le_bytes());
+                let _ = mem.write(args[2].wrapping_add(4), &g.to_le_bytes());
                 let ret = self.dispatch_impl(cx, sys, raw, &a, vcpu, mem);
-                let _ = mem.write(args[2] + 4, &local.to_le_bytes());
+                let _ = mem.write(args[2].wrapping_add(4), &local.to_le_bytes());
                 return ret;
             }
             _ => {}

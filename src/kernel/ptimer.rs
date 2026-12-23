@@ -583,7 +583,7 @@ impl Kernel {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let value = match read_ts(mem, new + 16) {
+        let value = match read_ts(mem, new.wrapping_add(16)) {
             Ok(v) => v,
             Err(e) => return e,
         };

@@ -634,9 +634,10 @@ impl Kernel {
         let users = self.users.lock().unwrap();
         let ns = cx.cur.ns.user;
         for (at, kind) in [(uid_at, IdKind::Uid), (gid_at, IdKind::Gid)] {
-            if let Ok(global) = mem.read_u32(buf + at) {
+            let at = buf.wrapping_add(at);
+            if let Ok(global) = mem.read_u32(at) {
                 let seen = users.seen_from_global(ns, kind, global);
-                let _ = mem.write(buf + at, &seen.to_le_bytes());
+                let _ = mem.write(at, &seen.to_le_bytes());
             }
         }
     }

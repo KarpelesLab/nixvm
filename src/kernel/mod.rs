@@ -15159,7 +15159,10 @@ fn put_termios2_speeds(arg: u64, mem: &mut GuestMemory) -> i64 {
     let mut b = [0u8; 8];
     b[..4].copy_from_slice(&speed.to_le_bytes());
     b[4..].copy_from_slice(&speed.to_le_bytes());
-    if mem.write(arg + pty::TERMIOS_LEN as u64, &b).is_ok() {
+    if mem
+        .write(arg.wrapping_add(pty::TERMIOS_LEN as u64), &b)
+        .is_ok()
+    {
         0
     } else {
         err(Errno::EFAULT)

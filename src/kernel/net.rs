@@ -6088,7 +6088,7 @@ pub(super) fn iface_ioctl(
     if req == SIOCGIFCONF {
         // struct ifconf { int ifc_len; /*4 pad*/ char* ifc_buf; } — one ifreq
         // per interface with an IPv4 address.
-        let (Ok(len), Ok(buf)) = (mem.read_u32(arg), mem.read_u64(arg + 8)) else {
+        let (Ok(len), Ok(buf)) = (mem.read_u32(arg), mem.read_u64(arg.wrapping_add(8))) else {
             return err(Errno::EFAULT);
         };
         let with_v4: Vec<&Iface> = all.iter().filter(|i| i.v4.is_some()).collect();

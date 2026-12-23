@@ -45,7 +45,7 @@ fn read_iovs(mem: &GuestMemory, iov: u64, cnt: u64) -> Result<Vec<(u64, u64)>, i
     }
     let mut v = Vec::with_capacity(cnt as usize);
     for i in 0..cnt {
-        let (Ok(b), Ok(l)) = (mem.read_u64(iov + i * 16), mem.read_u64(iov + i * 16 + 8)) else {
+        let Ok((b, l)) = mem.read_u64_pair(iov.wrapping_add(i * 16)) else {
             return Err(err(Errno::EFAULT));
         };
         if (l as i64) < 0 {
@@ -178,7 +178,8 @@ impl Kernel {
         if info != 0 {
             // The caller-supplied siginfo must describe this very signal, and
             // may only forge a kernel si_code (>= 0) to itself.
-            let (Ok(signo), Ok(code)) = (mem.read_u32(info), mem.read_u32(info + 8)) else {
+            let (Ok(signo), Ok(code)) = (mem.read_u32(info), mem.read_u32(info.wrapping_add(8)))
+            else {
                 return err(Errno::EFAULT);
             };
             if u64::from(signo) != sig {
