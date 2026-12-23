@@ -700,7 +700,17 @@ impl Kernel {
             let obj = objs
                 .get(v.obj as usize)
                 .ok_or_else(|| corrupt("a mapping of no object"))?;
-            let len = v.pages * PAGE_SIZE;
+            // Where it ends, and where in the file: neither wraps.
+            let len = v
+                .pages
+                .checked_mul(PAGE_SIZE)
+                .filter(|len| v.start.checked_add(*len).is_some())
+                .filter(|_| {
+                    v.pgoff
+                        .checked_add(v.pages)
+                        .is_some_and(|end| end.checked_mul(PAGE_SIZE).is_some())
+                })
+                .ok_or_else(|| corrupt("a file mapping that wraps"))?;
             let prot = prot_at(v.start).ok_or_else(|| corrupt("a mapping of no pages"))?;
             if !obj.is_shmem() {
                 // The file's pages it maps, as `mmap` fills them.

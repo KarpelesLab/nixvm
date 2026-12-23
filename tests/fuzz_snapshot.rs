@@ -1022,3 +1022,69 @@ fn a_report_takes_sizes_that_do_not_add_up() {
     let said = refusal(&bytes);
     assert!(said.contains("pages that wrap"), "{said}");
 }
+
+/// A snapshot of the x86-64 machine after `ops` (and then waiting).
+fn after(ops: &[Op]) -> Seed {
+    struct Then(fuzz_common::machine::Replay);
+    impl Script for Then {
+        fn next(&mut self, task: u32, mode32: bool, mem: &mut GuestMemory) -> Option<Op> {
+            let park = Op::sys(task, 34, [0; 6]);
+            Some(self.0.next(task, mode32, mem).unwrap_or(park))
+        }
+    }
+    let cfg = Config {
+        budget: ops.len() as u64 + 64,
+        ..Config::new(Arch::X86_64)
+    };
+    let m = Machine::with_mounts(
+        cfg,
+        snapshot_mounts(&cfg),
+        Box::new(Then(fuzz_common::machine::Replay::new(ops))),
+        Arc::new(AtomicU64::new(0)),
+    );
+    assert_eq!(m.run(), None, "the machine is still there");
+    let mut bytes = Vec::new();
+    m.kernel
+        .snapshot(&mut bytes, &SnapshotOptions::default())
+        .expect("a snapshot");
+    let pieces = pieces(&bytes).expect("it reads");
+    Seed {
+        name: "a test's".into(),
+        bytes,
+        pieces,
+        pool: Pool::default(),
+    }
+}
+
+const SCRATCH: u64 = fuzz_common::machine::SCRATCH;
+const AT_FDCWD: u64 = -100i64 as u64;
+
+/// A file mapping whose offset in the file overflows as bytes panicked
+/// the guest's next read of `/proc/self/maps`; one whose length wraps, the
+/// restore itself.
+#[test]
+fn a_file_mapping_that_wraps_is_refused() {
+    // PROT_READ, MAP_PRIVATE of /d/f.
+    let s = after(&[
+        Op::sys(0, 257, [AT_FDCWD, SCRATCH, 0, 0, 0, 0]).poke(SCRATCH, b"/d/f\0"),
+        Op::sys(0, 9, [0, 0x1000, 1, 2, 3, 0]),
+    ]);
+    let mapped = |m: &img::MemoryImage| m.spaces.iter().any(|s| !s.vmas.is_empty());
+    assert!(restores(&s.bytes).is_ok());
+    for (pages, pgoff) in [
+        (1, u64::MAX >> 12),
+        (1, u64::MAX),
+        (u64::MAX >> 11, 0),
+        (1 << 52, 0),
+    ] {
+        let bytes = edited_where(&s, kind::MEMORY, mapped, |m: &mut img::MemoryImage| {
+            let v = &mut m.spaces[0].vmas[0];
+            (v.pages, v.pgoff) = (pages, pgoff);
+        });
+        let said = refusal(&bytes);
+        assert!(
+            said.contains("a file mapping that wraps"),
+            "{pages:#x} {pgoff:#x}: {said}"
+        );
+    }
+}
