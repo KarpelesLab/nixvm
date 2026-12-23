@@ -775,7 +775,7 @@ fn a_macos_root_lists_processes() {
     );
     assert!(has(&["2", "1", "/bin/sh", "-c"]), "ps, the shell: {out}");
     assert!(
-        rows.iter().any(|r| r[1..] == ["2", "sleep", "60"]),
+        rows.iter().any(|r| r[1..] == ["2", "sleep", "600"]),
         "ps, a child: {out}"
     );
     let script = "/usr/sbin/sysctl -n kern.ostype kern.argmax && /usr/sbin/sysctl vm.loadavg";

@@ -182,7 +182,6 @@ impl Kernel {
     pub(super) fn darwin_procs(&self, cx: &ServiceCtx, mem: &GuestMemory) -> Vec<Proc> {
         let start = Self::darwin_boot_secs();
         let sh = self.shared.lock().unwrap();
-        let ptys = self.ptys.lock().unwrap();
         // SMP leaves an in-flight stand-in for the current task.
         let all: Vec<&ProcInfo> = sh
             .procs
@@ -192,19 +191,26 @@ impl Kernel {
             .filter(|i| i.pid != cx.cur.pid)
             .chain([&cx.cur])
             .collect();
+        // Each one's terminal and that terminal's foreground group, read
+        // with the pty table held and nothing else taken under it.
+        let terminals: Vec<(Ctty, i32)> = {
+            let ptys = self.ptys.lock().unwrap();
+            let of = |info: &&ProcInfo| match self.ctty_in(&ptys, info) {
+                Ctty::Pty(n) => (Ctty::Pty(n), ptys.fg_pgrp(n)),
+                other => (other, 0),
+            };
+            all.iter().map(of).collect()
+        };
         let mut out = vec![Proc::launchd(start)];
-        for info in all.iter().filter(|i| !i.is_thread) {
+        for (info, &(ctty, fg)) in all.iter().zip(&terminals).filter(|(i, _)| !i.is_thread) {
             let pid = self.darwin_pid(cx, info.tgid);
             if pid == 0 {
                 continue;
             }
-            let (tty, tpgid) = match self.ctty_in(&ptys, info) {
+            let (tty, tpgid) = match ctty {
                 Ctty::None => (None, 0),
                 Ctty::Console => (Some(tty_dev(5, 1)), 0),
-                Ctty::Pty(n) => (
-                    Some(tty_dev(136, n as u32)),
-                    self.darwin_pid(cx, ptys.fg_pgrp(n)),
-                ),
+                Ctty::Pty(n) => (Some(tty_dev(136, n as u32)), self.darwin_pid(cx, fg)),
             };
             let threads = all
                 .iter()
