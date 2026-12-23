@@ -14,8 +14,8 @@
 
 use super::{Kernel, ProcInfo, RunState, ServiceCtx, Shared, err};
 use crate::abi::errno::Errno;
-use crate::vcpu::GuestMemory;
 use crate::vcpu::mem::PAGE_SIZE;
+use crate::vcpu::{GuestMemory, Vcpu};
 
 const SCHED_OTHER: u32 = 0;
 const SCHED_FIFO: u32 = 1;
@@ -895,6 +895,7 @@ impl Kernel {
         cx: &ServiceCtx,
         cmd: u64,
         flags: u64,
+        mem: &mut GuestMemory,
     ) -> i64 {
         const QUERY: u64 = 0;
         const GLOBAL: u64 = 1;
@@ -935,6 +936,11 @@ impl Kernel {
             | PRIVATE_EXPEDITED_SYNC_CORE
             | PRIVATE_EXPEDITED_RSEQ => {
                 if cmd == GLOBAL_EXPEDITED || *reg & (cmd << 1) != 0 {
+                    // Each of the others (on any CPU, which is more than
+                    // `FLAG_CPU` asks) restarts the sequence it is in.
+                    if cmd == PRIVATE_EXPEDITED_RSEQ {
+                        mem.rseq_gen = mem.rseq_gen.wrapping_add(1);
+                    }
                     0
                 } else {
                     err(Errno::EPERM)
@@ -945,13 +951,90 @@ impl Kernel {
         }
     }
 
+    /// Name `cpu` in a restartable-sequence area (`(address, length,
+    /// signature)`) as the one its thread runs on: `cpu_id_start` and
+    /// `cpu_id`, and `mm_cid` when the area has it — the CPU's number too,
+    /// which no two threads running at once share, as Linux promises of it.
+    /// The tasks of one CPU run one at a time, so what a program keeps per
+    /// CPU (an allocator's caches) is its thread's alone while it runs.
+    pub(super) fn rseq_on_cpu(rseq: (u64, u32, u32), cpu: u16, mem: &mut GuestMemory) {
+        let (area, len, _) = rseq;
+        let cpu = u32::from(cpu);
+        if mem.read_u32(area + 4).is_ok_and(|on| on == cpu) {
+            return;
+        }
+        let mut ids = [0u8; 8];
+        ids[..4].copy_from_slice(&cpu.to_le_bytes());
+        ids[4..].copy_from_slice(&cpu.to_le_bytes());
+        let _ = mem.write(area, &ids);
+        if len >= 28 {
+            let _ = mem.write(area + 24, &cpu.to_le_bytes());
+        }
+    }
+
+    /// The task is in user code at `vcpu.pc()` and something came between
+    /// two of its instructions: other tasks had its CPU, or a signal's
+    /// handler is about to run. A restartable sequence it was in the middle
+    /// of (its area's `rseq_cs` names one, and the program counter is
+    /// inside) goes to its abort handler instead of on, as Linux's does
+    /// when its thread is preempted, migrated or signalled
+    /// (`rseq_ip_fixup`). A sequence that's malformed (a version or abort
+    /// signature that isn't right, which Linux answers with `SIGSEGV`) is
+    /// left alone.
+    pub(super) fn rseq_fixup(rseq: (u64, u32, u32), vcpu: &mut dyn Vcpu, mem: &mut GuestMemory) {
+        let (area, _, sig) = rseq;
+        let Ok(cs) = mem.read_u64(area + 8) else {
+            return;
+        };
+        if cs == 0 {
+            return;
+        }
+        // struct rseq_cs { u32 version, flags; u64 start_ip,
+        // post_commit_offset, abort_ip; }
+        let mut d = [0u8; 32];
+        if mem.read(cs, &mut d).is_ok() {
+            let word = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().unwrap());
+            let (start, len, abort) = (word(8), word(16), word(24));
+            if d[..4] == [0; 4]
+                && vcpu.pc().wrapping_sub(start) < len
+                && mem.read_u32(abort.wrapping_sub(4)).is_ok_and(|s| s == sig)
+            {
+                vcpu.set_pc(abort);
+            }
+        }
+        // (In it or not, the kernel clears the pointer.)
+        let _ = mem.write(area + 8, &0u64.to_le_bytes());
+    }
+
+    /// The task gets a CPU again, `cpu`, after others may have had it: its
+    /// area names that CPU, and a sequence it was taken out of starts over
+    /// (Linux's `rseq_handle_notify_resume`). `false` if the vcpu isn't at
+    /// an instruction of the task's own (a hardware backend's trampoline
+    /// was interrupted), to be asked again before its next run.
+    pub(super) fn rseq_resume(
+        rseq: (u64, u32, u32),
+        cpu: u16,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> bool {
+        Self::rseq_on_cpu(rseq, cpu, mem);
+        if mem.read_u64(rseq.0 + 8).is_ok_and(|cs| cs != 0) {
+            if !vcpu.async_signal_boundary() {
+                return false;
+            }
+            Self::rseq_fixup(rseq, vcpu, mem);
+        }
+        true
+    }
+
     /// `rseq(rseq, rseq_len, flags, sig)`: register (or, with
     /// `RSEQ_FLAG_UNREGISTER`, unregister) the thread's restartable-sequence
     /// area. On registration the kernel publishes the current CPU into
     /// `cpu_id_start`/`cpu_id` (and `node_id`/`mm_cid` when the area is large
-    /// enough) — glibc's `sched_getcpu` reads it from there. A task is never
-    /// migrated mid-slice here, so no critical section is ever aborted and the
-    /// published CPU never goes stale (every task reports CPU 0, as `getcpu`).
+    /// enough) — glibc's `sched_getcpu` reads it from there — and keeps it
+    /// right from then on; a sequence the thread is taken out of, by other
+    /// tasks having its CPU or by a signal's handler, is aborted
+    /// ([`Self::rseq_resume`], [`Self::rseq_fixup`]).
     #[allow(clippy::unused_self)]
     pub(super) fn sys_rseq(
         &self,
@@ -999,7 +1082,8 @@ impl Kernel {
             return err(Errno::EINVAL);
         }
         // cpu_id_start, cpu_id = 0 (rseq_cs and flags left as the caller set
-        // them); node_id @20 and mm_cid @24 if the area covers them.
+        // them); node_id @20 and mm_cid @24 if the area covers them. Then
+        // the CPU it is on.
         if mem.write(ptr, &[0u8; 8]).is_err() {
             return err(Errno::EFAULT);
         }
@@ -1007,6 +1091,7 @@ impl Kernel {
             let _ = mem.write(ptr.wrapping_add(20), &[0u8; 8]);
         }
         cx.cur.rseq = Some((ptr, len as u32, sig));
+        Self::rseq_on_cpu((ptr, len as u32, sig), cx.cur.cpu, mem);
         0
     }
 
@@ -2116,6 +2201,30 @@ mod tests {
             ),
             e(Errno::EBUSY)
         );
+        // Back on a CPU, another one: the area names it, and the sequence
+        // the task was in (the vcpu's pc, 0, is inside) is given up.
+        let rseq = cx.cur.rseq.expect("registered");
+        let (cs, abort) = (BASE + 0x240, BASE + 0x284);
+        let mut desc = [0u8; 32];
+        desc[16..24].copy_from_slice(&16u64.to_le_bytes());
+        desc[24..32].copy_from_slice(&abort.to_le_bytes());
+        mem.write(cs, &desc).unwrap();
+        mem.write(abort - 4, &0x5305_3053u32.to_le_bytes()).unwrap();
+        mem.write(area + 8, &cs.to_le_bytes()).unwrap();
+        assert!(crate::kernel::Kernel::rseq_resume(
+            rseq, 3, &mut v, &mut mem
+        ));
+        assert_eq!(mem.read_u32(area).unwrap(), 3, "cpu_id_start");
+        assert_eq!(mem.read_u32(area + 4).unwrap(), 3, "cpu_id");
+        assert_eq!(mem.read_u32(area + 24).unwrap(), 3, "mm_cid");
+        assert_eq!(mem.read_u64(area + 8).unwrap(), 0, "rseq_cs is cleared");
+        // A descriptor with the wrong abort signature is left alone.
+        mem.write(abort - 4, &7u32.to_le_bytes()).unwrap();
+        mem.write(area + 8, &cs.to_le_bytes()).unwrap();
+        assert!(crate::kernel::Kernel::rseq_resume(
+            rseq, 3, &mut v, &mut mem
+        ));
+        assert_eq!(mem.read_u64(area + 8).unwrap(), 0);
         assert_eq!(
             call(
                 &k,

@@ -1750,7 +1750,7 @@ fn run_slice_smp(
     // or `exit_group` took its process): it never runs again.
     // Continued out of a stop in signal delivery, delivery goes on before
     // any user code runs (see `ProcInfo::signal_resume`).
-    let mut resumed = {
+    let (mut resumed, rseq) = {
         let mut sh = kernel.shared.lock().unwrap();
         if is_dead(&sh, i, serial) {
             return (i, vcpu, SliceOutcome::Ended);
@@ -1759,8 +1759,19 @@ fn run_slice_smp(
         if let Some(p) = sh.procs[i].as_mut() {
             p.info.resume_user(kernel.arch, vcpu.as_mut());
         }
-        sh.procs[i].as_ref().is_some_and(|p| p.info.signal_resume)
+        let p = sh.procs[i].as_ref().map(|p| &p.info);
+        (
+            p.is_some_and(|p| p.signal_resume),
+            p.and_then(|p| Some((p.rseq?, p.cpu))),
+        )
     };
+    // Others may have had its CPU since it last ran, or it has another
+    // now: its restartable-sequence area is brought up to date before its
+    // first run below (see `Kernel::rseq_resume`), and again when another
+    // thread's `membarrier` asks (`GuestMemory::rseq_gen`).
+    let mut rseq = rseq;
+    let mut rseq_due = rseq.is_some();
+    let mut rseq_gen = None;
     loop {
         // Another CPU's thread panicked: the run is over.
         if kernel.cpu_failed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1797,6 +1808,27 @@ fn run_slice_smp(
                 if is_dead(&kernel.shared.lock().unwrap(), i, serial) {
                     return (i, vcpu, SliceOutcome::Ended);
                 }
+            }
+            if rseq_gen
+                .replace(mem.rseq_gen)
+                .is_some_and(|g| g != mem.rseq_gen)
+            {
+                rseq_due = true;
+            }
+            if rseq_due {
+                // (What it has registered by now, when this isn't the
+                // first look; memory → kernel lock is the lock order.)
+                let registered = rseq.take().or_else(|| {
+                    let sh = kernel.shared.lock().unwrap();
+                    let p = &sh.procs[i]
+                        .as_ref()
+                        .filter(|p| p.info.serial == serial)?
+                        .info;
+                    Some((p.rseq?, p.cpu))
+                });
+                rseq_due = registered.is_some_and(|(rseq, cpu)| {
+                    !Kernel::rseq_resume(rseq, cpu, vcpu.as_mut(), &mut mem)
+                });
             }
             let t0 = stats::start();
             let exit = if vcpu.needs_locked_run() || mem.is_shared() {
@@ -4012,6 +4044,9 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Result<bool, VcpuError> {
         let mut progressed = false;
+        // Other tasks had the CPU since this one last ran: a restartable
+        // sequence it was taken out of starts over (`Self::rseq_resume`).
+        let mut rseq_due = cx.cur.rseq.is_some();
         // Exits this slice resumed the task from that weren't system calls,
         // and whether that is as many as a quantum allows.
         let (mut resumes, mut quantum_due) = (0u32, false);
@@ -4027,6 +4062,11 @@ impl Kernel {
             let exit = if resumed || std::mem::take(&mut quantum_due) {
                 Exit::Interrupted
             } else {
+                if rseq_due {
+                    rseq_due = cx.cur.rseq.is_some_and(|rseq| {
+                        !Self::rseq_resume(rseq, cx.cur.cpu, vcpu.as_mut(), mem)
+                    });
+                }
                 let t0 = stats::start();
                 let exit = vcpu.run(mem)?;
                 stats::event(stats::Event::GuestRun, t0);
@@ -7350,7 +7390,7 @@ impl Kernel {
             Sysno::PkeyAlloc => self.sys_pkey_alloc(args[0], args[1]),
             Sysno::PkeyMprotect => self.sys_pkey_mprotect(sh, cx, args, mem),
             Sysno::Mseal => self.sys_mseal(sh, cx, args[0], args[1], args[2], mem),
-            Sysno::Membarrier => self.sys_membarrier(sh, cx, args[0], args[1]),
+            Sysno::Membarrier => self.sys_membarrier(sh, cx, args[0], args[1], mem),
             Sysno::Rseq => self.sys_rseq(cx, args[0], args[1], args[2], args[3], mem),
             Sysno::Adjtimex => self.sys_adjtimex(0, args[0], mem),
             Sysno::ClockAdjtime => self.sys_adjtimex(args[0], args[1], mem),

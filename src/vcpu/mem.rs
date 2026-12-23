@@ -221,6 +221,10 @@ pub struct GuestMemory {
     /// thread that was killed while its worker held no lock doesn't go back to
     /// user code in an address space its exit tore down.
     pub kill_gen: u64,
+    /// How many times a thread asked that its process's others start their
+    /// restartable sequences over (`membarrier`'s `PRIVATE_EXPEDITED_RSEQ`):
+    /// each looks before it goes back to user code.
+    pub rseq_gen: u64,
     /// Set whenever the host puts bytes into a page the guest may execute, or a
     /// frame behind an executable mapping changes (a copy-on-write copy): an
     /// arm64 hardware vcpu must invalidate its instruction cache before running
@@ -738,6 +742,7 @@ impl GuestMemory {
             heap: Heap::default(),
             exec_gen: 0,
             kill_gen: 0,
+            rseq_gen: 0,
             icache_dirty: true,
             code_gen: 0,
             code_core: 0,
@@ -3478,6 +3483,7 @@ impl GuestMemory {
             heap: self.heap,
             exec_gen: 0,
             kill_gen: 0,
+            rseq_gen: 0,
             icache_dirty: true,
             code_gen: 0,
             code_core: 0,

@@ -1609,6 +1609,12 @@ impl Kernel {
         vcpu: &mut dyn crate::vcpu::Vcpu,
         mem: &mut GuestMemory,
     ) -> bool {
+        // A restartable sequence the handler interrupts goes on from its
+        // abort handler: that is where the frame returns to (Linux's
+        // `rseq_signal_deliver`).
+        if let Some(rseq) = cx.cur.rseq {
+            Self::rseq_fixup(rseq, vcpu, mem);
+        }
         // A 32-bit ARM task gets an ARM frame.
         if self.arch == Arch::Aarch64 && vcpu.aarch32() {
             return self.push_sigframe_arm(cx, sig, &si, restore_mask, vcpu, mem);
