@@ -7130,6 +7130,8 @@ impl Kernel {
                 Some(Fd::PipeRead(..) | Fd::PipeWrite(..)) if sys == Sysno::Fadvise64 => {
                     err(Errno::ESPIPE)
                 }
+                // A length below zero is refused whatever the advice.
+                Some(_) if sys == Sysno::Fadvise64 && (args[2] as i64) < 0 => err(Errno::EINVAL),
                 // POSIX_FADV_DONTNEED drops the range from the page cache.
                 Some(Fd::File { path, .. }) if sys == Sysno::Fadvise64 && args[3] == 4 => {
                     let path = path.clone();
@@ -7137,7 +7139,7 @@ impl Kernel {
                     let end = if len == 0 {
                         u64::MAX
                     } else {
-                        (off + len) / 4096
+                        off.saturating_add(len) / 4096
                     };
                     Self::cache_drop(&mut self.vfs_for(cx), &path, off.div_ceil(4096), end);
                     0

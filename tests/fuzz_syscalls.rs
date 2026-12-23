@@ -1278,3 +1278,31 @@ fn a_control_message_longer_than_its_buffer_ends_the_parse() {
         assert!(rets[0] < 0, "{rets:?}");
     }
 }
+
+/// `posix_fadvise(POSIX_FADV_DONTNEED)` added the length to the offset
+/// (`syscalls_aarch64` seed 0x18f3f2af5294b8c1). Linux refuses a length
+/// below zero, and takes a range that wraps as one to the end of the file.
+#[test]
+fn fadvise_refuses_a_negative_length_and_takes_a_range_that_wraps() {
+    for cfg in [X64, A64] {
+        let rets = took(
+            cfg,
+            &[
+                sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 0x42, 0o600, 0, 0])
+                    .poke(SCRATCH, b"/tmp/f\0"),
+                sys(
+                    cfg,
+                    "Fadvise64",
+                    [3, 0x10b9, 0xffff_ffff_ffff_f000, 4, 0, 0],
+                ),
+                sys(
+                    cfg,
+                    "Fadvise64",
+                    [3, 0xffff_ffff_ffff_f000, 0x2000, 4, 0, 0],
+                ),
+                sys(cfg, "Fadvise64", [3, 0, 0x7fff_ffff_ffff_ffff, 4, 0, 0]),
+            ],
+        );
+        assert_eq!(rets, [3, EINVAL, 0, 0]);
+    }
+}
