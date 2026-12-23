@@ -217,7 +217,15 @@ structures:
 * **aarch64**: `x0..x30`, `SP_EL0`, `pc`, `PSTATE`'s user bits (NZCV,
   DIT), the `fpsimd_context` payload (FPSR, FPCR, V0–V31), `TPIDR_EL0` (read
   with `Vcpu::tpidr`: the guest writes it itself). `TPIDRRO_EL0` is 0 for a
-  64-bit task, as under Linux, and isn't recorded. (`src/kernel/snapshot/arm.rs`.)
+  64-bit task, as under Linux, and isn't recorded. A task with
+  pointer-authentication keys (a Linux program told of `paca`: on rsemu's
+  core) has them in `CpuImage.pauth` with the address keys it turned off
+  (a tracer's view of them in `PtraceImage.pauth`); absent, as in every
+  snapshot from before they were kept, the task runs without. Such a guest
+  restores only on a CPU with the same authentication (§ 3.2), and a task
+  with keys only on a backend that takes them, forced or not: without them
+  it would fail at its first return through a frame it signed.
+  (`src/kernel/snapshot/arm.rs`.)
 * **AArch32** (a 32-bit ARM task of an aarch64 machine; `CpuImage.arch` =
   `arm`, in the aarch64 fields): `r0..r14`, `r15`, the `CPSR` (flags, Q, GE,
   the IT state of an `IT` block it stopped in, E, T), the `vfp_sigframe`
@@ -1033,7 +1041,9 @@ snapshot's records:
   when the guest has AVX; the core then ends with `NT_X86_XSAVE_LAYOUT`);
   i386 the 32-bit `NT_PRSTATUS`, `NT_PRFPREG` (the i387 image),
   `NT_PRXFPREG`, `NT_X86_XSTATE` and `NT_386_TLS`; aarch64 `NT_PRFPREG`
-  (`user_fpsimd_state`) and `NT_ARM_TLS`.
+  (`user_fpsimd_state`) and `NT_ARM_TLS`, and for a task with
+  pointer-authentication keys `NT_ARM_PAC_MASK` (which a debugger strips
+  signed return addresses with) and `NT_ARM_PAC_ENABLED_KEYS`, not the keys.
 * **Memory**: a `PT_LOAD` for each mapping, or each part of one, with the
   pages the snapshot holds — every private page (the program and its
   interpreter, which nixvm loads by copy; heap, stacks, pages the process

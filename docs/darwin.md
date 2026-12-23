@@ -267,7 +267,8 @@ and comes out of either backend as `Exit::PacFail`. XNU raises
 delivers the signal to every task (the address is the instruction's, the
 frame's exception state carries the syndrome with the key); uncaught, the
 process dies of `SIGBUS`. A Linux task gets `SIGILL`/`ILL_ILLOPN`, as
-Linux's `do_el0_fpac` sends.
+Linux's `do_el0_fpac` sends (Linux programs have keys on rsemu's core too:
+docs/rsemu-parity.md, "Guest CPU models").
 
 **How far a real userland gets on it.** On a Mac with `NIXVM_INTERP=1`,
 macOS 27.2's own `/bin/echo`, `ls`, `uname`, `sh`, `bash` pipelines and

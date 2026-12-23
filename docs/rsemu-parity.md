@@ -52,7 +52,7 @@ compare-exchange.
 | Guest | Model | Not offered |
 | --- | --- | --- |
 | x86-64, i386 | x86-64-v3 (rsemu's largest preset) | direct FS and GS base writes (`FSGSBASE`): nixvm's kernel tracks the bases through `arch_prctl` only |
-| AArch64 | `Config::max()` | pointer authentication is in the core (FEAT_PAuth with QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE) and Darwin arm64e tasks run on it, but Linux guests are not told of it: nixvm's Linux personality gives a process no keys. The core lacks `CASP` (though it has the rest of FEAT_LSE) and, in the version nixvm builds with, `DC ZVA` (`DCZID_EL0` says so, which Linux's libc asks and Darwin's doesn't) |
+| AArch64 | `Config::max()`, pointer authentication included (FEAT_PAuth with QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE): a Linux program is told of `paca` and `pacg` and has keys, a Darwin arm64e task its own | The core lacks `CASP` (though it has the rest of FEAT_LSE) and, in the version nixvm builds with, `DC ZVA` (`DCZID_EL0` says so, which Linux's libc asks and Darwin's doesn't) |
 | AArch32 | Cortex-A53 in AArch32 state with Advanced SIMD (`Config::CORTEX_A53_A32_SIMD`): ARMv8 A32 and T32, NEON, VFPv4, integer divide, `lda`/`stl`/`ldaex`/`stlex`, ARMv8 scalar FP | the Cryptographic Extension, CRC32, half-precision arithmetic, LPAE (rsemu has none of them) |
 
 An rsemu AArch64 vCPU signs and authenticates pointers once a task is
@@ -66,6 +66,38 @@ own algorithm, QARMA5, through the crate's primitive
 get Apple's algorithm and the software CPU's get QARMA5, side by side. A
 failed authentication is the core's PAC Fail exception (FEAT_FPAC),
 `Exit::PacFail`.
+
+**Linux guests** have it as on an arm64 kernel
+(`arch/arm64/kernel/pointer_auth.c`; `src/kernel/pauth.rs`). A 64-bit
+program told of it (`HWCAP_PACA`, `HWCAP_PACG` in `AT_HWCAP`; `paca pacg`
+in `/proc/cpuinfo`; `APA` and `GPA` in the `ID_AA64ISAR1_EL1` it reads)
+starts with five random keys, all four address keys enabled; `fork` and
+`clone` copy them, `execve` makes new ones. The top byte of every user
+address is a tag (`TBI0`), so a pointer's code is bits 54 to 48
+(`PauthKeys::code_tags`; a Darwin task's instruction pointers use the top
+byte too). `prctl` has `PR_PAC_RESET_KEYS`, `PR_PAC_SET_ENABLED_KEYS` and
+`PR_PAC_GET_ENABLED_KEYS`; ptrace the regsets `NT_ARM_PAC_MASK`,
+`NT_ARM_PAC_ENABLED_KEYS`, `NT_ARM_PACA_KEYS` and `NT_ARM_PACG_KEYS`; a
+failed authentication is `SIGILL` with `ILL_ILLOPN` at the instruction. A
+snapshot carries a task's keys and the ones it turned off
+(`CpuImage::pauth`), and a core file says where a pointer's code is
+(`NT_ARM_PAC_MASK`), which a debugger unwinds signed return addresses
+with. A program not told of it has no keys and its `PAC*`/`AUT*`
+instructions leave pointers alone: a 32-bit one, one on the portable CPU
+(`NIXVM_CPU=baseline`), and every Linux guest on HVF, whose CPU signs with
+Apple's algorithm and whose guests nixvm tells of none. A snapshot of a
+guest told of it restores only where the CPU has the same
+(`ID_AA64ISAR1_EL1.APA`, `GPA`), and a task with keys only on a backend
+that takes them, forced or not. `tests/guest/pauth.c` checks all of it in
+the aarch64 conformance set (and passes on arm64 Linux, with the feature or
+without), `tests/guest/snap_pauth.c` the snapshot.
+
+Signing costs: each `PACIASP`/`AUTIASP` pair is two QARMA5 computations
+in the core, about half a microsecond together on the machine this was
+measured on. A program that does nothing but call (a recursive Fibonacci
+built with `-mbranch-protection=pac-ret`) runs 2.3 times slower with keys
+than without; a userland whose packages are all built so pays some part
+of that on every call. `NIXVM_CPU=baseline` runs a guest without.
 
 What a real macOS userland still wants of the core (rsemu-cpu-arm 0.4.16),
 found running a Mac's own on it:
