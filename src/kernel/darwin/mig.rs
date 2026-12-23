@@ -650,10 +650,10 @@ pub(super) fn port_attributes(
 /// `host_info(flavor)`'s words.
 fn host_info(mem: &GuestMemory, flavor: u32) -> Option<Vec<u32>> {
     // An x86-64 task (the one with that commpage) is on an x86-64 host:
-    // CPU_TYPE_X86 and CPU_SUBTYPE_X86_ARCH1, preferring CPU_TYPE_X86_64
-    // (CPU_SUBTYPE_X86_64_ALL) programs.
+    // CPU_TYPE_X86 and CPU_SUBTYPE_X86_ARCH1 (a CPU not told to take
+    // `x86_64h` slices), which is also the user architecture it prefers.
     let (cpu, preferred) = if mem.has_high_page() {
-        ((7, 4), (0x0100_0007, 3))
+        ((7, 4), (7, 4))
     } else {
         (
             (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E),
