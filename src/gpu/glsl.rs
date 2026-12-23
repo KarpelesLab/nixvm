@@ -160,6 +160,19 @@ pub fn link(
     })
 }
 
+/// Whether bit `i` of `mask` is set (a register index is the shader's: there
+/// is no bit past the 32nd).
+fn bit(mask: u32, i: u32) -> bool {
+    i < 32 && mask & (1 << i) != 0
+}
+
+/// The most registers a shader may declare, all its declarations together
+/// (Mesa's own limit on temporaries is 4096): each one is written out.
+const MAX_REGISTERS: u64 = 1 << 14;
+
+/// Gallium's `PIPE_MAX_COLOR_BUFS`.
+pub const MAX_CBUFS: u32 = 8;
+
 /// The varying a semantic travels as, if it's one that does.
 fn varying_name(d: &Decl) -> Option<String> {
     let (sem, idx) = d.semantic.as_ref()?;
@@ -271,6 +284,16 @@ impl<'a> Gen<'a> {
     }
 
     fn run(mut self, layout: &mut Layout) -> Result<String, String> {
+        let registers: u64 = self
+            .sh
+            .decls
+            .iter()
+            .filter(|d| d.file != File::Const)
+            .map(|d| u64::from(d.last.saturating_sub(d.first)) + 1)
+            .sum();
+        if registers > MAX_REGISTERS {
+            return Err(format!("{registers} registers declared"));
+        }
         self.declare_samplers()?;
         let mut head = String::from("#version 300 es\n");
         if self.opts.dual_src && !self.is_vs() {
@@ -318,9 +341,9 @@ impl<'a> Gen<'a> {
                 }
                 File::Input if self.is_vs() => {
                     for i in d.first..=d.last {
-                        let ty = if self.opts.uint_inputs & (1 << i) != 0 {
+                        let ty = if bit(self.opts.uint_inputs, i) {
                             "uvec4"
-                        } else if self.opts.sint_inputs & (1 << i) != 0 {
+                        } else if bit(self.opts.sint_inputs, i) {
                             "ivec4"
                         } else {
                             "vec4"
@@ -437,10 +460,12 @@ impl<'a> Gen<'a> {
             .map(|(_, i)| i + 1)
             .max()
             .unwrap_or(0);
+        // No more than Gallium has colour buffers (`PIPE_MAX_COLOR_BUFS`),
+        // whatever index a declaration names.
         if self.writes_all() {
-            declared.max(self.opts.nr_cbufs)
+            declared.max(self.opts.nr_cbufs).min(MAX_CBUFS)
         } else {
-            declared
+            declared.min(MAX_CBUFS)
         }
     }
 
@@ -473,9 +498,9 @@ impl<'a> Gen<'a> {
     }
 
     fn cbuf_type(&self, n: u32) -> &'static str {
-        if self.opts.uint_cbufs & (1 << n) != 0 {
+        if bit(self.opts.uint_cbufs, n) {
             "uvec4"
-        } else if self.opts.sint_cbufs & (1 << n) != 0 {
+        } else if bit(self.opts.sint_cbufs, n) {
             "ivec4"
         } else {
             "vec4"
@@ -590,11 +615,11 @@ impl<'a> Gen<'a> {
             }
             File::Input if self.is_vs() => {
                 let i = r.index as u32;
-                if self.opts.uint_inputs & (1 << i) != 0 {
+                if bit(self.opts.uint_inputs, i) {
                     format!("uintBitsToFloat(nx_a{i})")
-                } else if self.opts.sint_inputs & (1 << i) != 0 {
+                } else if bit(self.opts.sint_inputs, i) {
                     format!("intBitsToFloat(nx_a{i})")
-                } else if self.opts.bgra_inputs & (1 << i) != 0 {
+                } else if bit(self.opts.bgra_inputs, i) {
                     format!("nx_a{i}.zyxw")
                 } else {
                     format!("nx_a{i}")

@@ -984,3 +984,50 @@ pub fn check_bytes(
         ),
     })
 }
+
+/// [`check_bytes`] for a case that is a list of steps: run `steps` through
+/// `target`, which must take any list without panicking, allocating by a
+/// number in it, or hanging. A panic is minimized (steps cut out while it
+/// still panics at the same place) and returned with the case's seed and
+/// the steps as `show` writes them, which is the body of a regression test.
+pub fn check_steps<T: Clone + Send + Sync + 'static>(
+    name: &str,
+    seed: u64,
+    steps: &[T],
+    target: &(dyn Fn(&[T]) + Sync),
+    show: fn(&[T]) -> String,
+) -> Result<(), Failure> {
+    let run = |what: &'static str, cand: &[T], quiet: bool| {
+        let shown = cand.to_vec();
+        let armed = arm(name, move || format!("steps{what}:\n{}", show(&shown)));
+        let r = if quiet {
+            panics_quietly(|| target(cand))
+        } else {
+            panics(|| target(cand))
+        };
+        drop(armed);
+        r
+    };
+    let Some(first) = run("", steps, false) else {
+        return Ok(());
+    };
+    let want = place(&first).to_string();
+    if seen(name, &want) {
+        return Err(Failure {
+            place: want,
+            report: String::new(),
+        });
+    }
+    let mut same =
+        |cand: &[T]| run(" (while minimizing)", cand, true).is_some_and(|m| place(&m) == want);
+    let min = minimize(steps, &mut same);
+    Err(Failure {
+        place: want,
+        report: format!(
+            "fuzz {name}: seed {seed:#x} panicked: {first}\n  rerun: NIXVM_FUZZ_SEED={seed:#x} \
+             NIXVM_FUZZ_CASES=1\n  reproducer ({} steps):\n{}",
+            min.len(),
+            show(&min)
+        ),
+    })
+}

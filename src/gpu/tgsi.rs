@@ -256,6 +256,25 @@ impl<'a> Lex<'a> {
         .map_err(|_| format!("bad number {w:?}"))?;
         Ok(if neg { -v } else { v })
     }
+    /// A declaration's index, which TGSI holds in 16 bits: what is declared
+    /// is written out register by register.
+    fn index(&mut self) -> Result<u32, String> {
+        let v = self.int()?;
+        if (0..=MAX_INDEX).contains(&v) {
+            Ok(v as u32)
+        } else {
+            Err(format!("index {v} is out of range"))
+        }
+    }
+    /// An operand's index or offset: 16 bits with a sign.
+    fn offset(&mut self) -> Result<i32, String> {
+        let v = self.int()?;
+        if (-MAX_INDEX - 1..=MAX_INDEX).contains(&v) {
+            Ok(v as i32)
+        } else {
+            Err(format!("index {v} is out of range"))
+        }
+    }
     fn expect(&mut self, p: &str) -> Result<(), String> {
         if self.eat(p) {
             Ok(())
@@ -268,6 +287,9 @@ impl<'a> Lex<'a> {
         self.s.is_empty()
     }
 }
+
+/// The largest register index (TGSI's are 16 bits, signed in an operand).
+const MAX_INDEX: i64 = 0x7fff;
 
 fn comp(c: char) -> Option<u8> {
     Some(match c {
@@ -284,7 +306,7 @@ fn indirect(lx: &mut Lex) -> Result<Indirect, String> {
     let f = lx.word();
     let file = File::parse(f).ok_or_else(|| format!("bad file {f:?}"))?;
     lx.expect("[")?;
-    let index = lx.int()? as u32;
+    let index = lx.index()?;
     lx.expect("]")?;
     lx.expect(".")?;
     let c = lx.word();
@@ -304,13 +326,13 @@ fn index(lx: &mut Lex) -> Result<(i32, Option<Indirect>), String> {
         let ind = indirect(lx)?;
         // `+n`, or `-n` (which `int` reads with its sign).
         let off = if lx.eat("+") || lx.s.trim_start().starts_with('-') {
-            lx.int()? as i32
+            lx.offset()?
         } else {
             0
         };
         (off, Some(ind))
     } else {
-        (lx.int()? as i32, None)
+        (lx.offset()?, None)
     };
     lx.expect("]")?;
     if lx.s.starts_with('(') {
@@ -414,22 +436,25 @@ fn decl(lx: &mut Lex) -> Result<Decl, String> {
     // Geometry/tessellation inputs carry an empty `[]` first.
     lx.eat("[]");
     lx.expect("[")?;
-    let a = lx.int()? as u32;
+    let a = lx.index()?;
     let (mut first, mut last) = (a, a);
     if lx.eat("..") {
-        last = lx.int()? as u32;
+        last = lx.index()?;
     }
     lx.expect("]")?;
     let mut dim = None;
     if lx.s.starts_with('[') {
         dim = Some(first);
         lx.expect("[")?;
-        first = lx.int()? as u32;
+        first = lx.index()?;
         last = first;
         if lx.eat("..") {
-            last = lx.int()? as u32;
+            last = lx.index()?;
         }
         lx.expect("]")?;
+    }
+    if last < first {
+        return Err(format!("a range from {first} down to {last}"));
     }
     mask(lx)?;
     let mut d = Decl {
@@ -449,7 +474,7 @@ fn decl(lx: &mut Lex) -> Result<Decl, String> {
         match w {
             "ARRAY" => {
                 lx.expect("(")?;
-                d.array = Some(lx.int()? as u32);
+                d.array = Some(lx.index()?);
                 lx.expect(")")?;
             }
             "LOCAL" | "WR" | "RAW" | "ATOMIC" | "GLOBAL" | "SHARED" | "PRIVATE" | "INPUT" => {}
@@ -464,10 +489,15 @@ fn decl(lx: &mut Lex) -> Result<Decl, String> {
             "STREAM" => {
                 lx.expect("(")?;
                 while !lx.eat(")") {
+                    let left = lx.s.len();
                     lx.word();
                     lx.eat(",");
                     if lx.done() {
                         break;
+                    }
+                    // Neither a word nor a comma: nothing here ends it.
+                    if lx.s.len() == left {
+                        return Err(format!("bad stream at {:?}", lx.s));
                     }
                 }
             }
@@ -496,7 +526,7 @@ fn decl(lx: &mut Lex) -> Result<Decl, String> {
                 let mut idx = 0;
                 if lx.s.starts_with('[') {
                     lx.expect("[")?;
-                    idx = lx.int()? as u32;
+                    idx = lx.index()?;
                     lx.expect("]")?;
                 }
                 d.semantic = Some((w.into(), idx));

@@ -160,6 +160,9 @@ fn command(r: &mut Renderer, ctx: u32, cmd: u32, obj: u32, p: &[u32]) -> Result<
         }
         SET_FRAMEBUFFER_STATE => {
             let n = w(p, 1)? as usize;
+            if n > super::glsl::MAX_CBUFS as usize {
+                return Err(format!("{n} colour buffers"));
+            }
             let zsurf = w(p, 2)?;
             let cbufs = p.get(2..2 + n).ok_or("short framebuffer state")?.to_vec();
             r.set_framebuffer(ctx, cbufs, zsurf);
