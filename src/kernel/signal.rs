@@ -1103,10 +1103,14 @@ impl Kernel {
             _ if is_default_ignored(sig) => cx.cur.drain_rt(sig),
             // A snapshot wanted as PID 1 (or a failing process) dies is
             // taken first: the signal stays pending, the task off the CPU
-            // until then.
+            // until then. It is dying: as out of a stop, delivery carries on
+            // before it runs any more of its program (a call that waits is
+            // issued again, and comes back here as it ends).
             _ if self.signal_snapshot_wanted(cx, sig) => {
                 cx.cur.pending |= 1 << (sig - 1);
                 cx.yield_now = true;
+                cx.snapshot_hold = true;
+                cx.cur.signal_resume = !cx.block && !cx.restart_syscall;
                 return Some(false);
             }
             _ => {

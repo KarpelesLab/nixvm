@@ -132,10 +132,13 @@ record! {
         3 => comm: String,
         4 => exe: String,
         /// `exit` (a status other than 0: `code`), `signal` (one it doesn't
-        /// handle: `signal`), `fault` (the signal of a fault of its own, on
-        /// the faulting instruction: `signal`, `si_code`, `addr`, `pc`),
-        /// `oom` (its out-of-memory kill, on the instruction that needed
-        /// the page: `signal` 9, `addr`, `pc`).
+        /// handle, or its seccomp filter's kill, about to make the call
+        /// again: `signal`), `fault` (the signal of a fault of its own, on
+        /// the faulting instruction — a breakpoint instruction too, x86's
+        /// `int3` included: `signal`, `si_code`, `addr`, `pc`), `oom` (its
+        /// out-of-memory kill: `signal` 9, and, on the instruction that
+        /// needed the page, `addr` and `pc` — neither when a memory cgroup
+        /// killed it for memory it wasn't asking for just then).
         5 => kind: String,
         6 => code: Option<i32>,
         7 => signal: Option<i32>,
@@ -1492,6 +1495,9 @@ record! {
         /// A futex wait the restart record's `futex` (a `FUTEX_WAIT` on a
         /// word of its own address space) can't hold.
         12 => futex: Option<FutexStateImage>,
+        /// A memory cgroup's out-of-memory kill picked it: the `SIGKILL`
+        /// pending for it is that kill.
+        13 => oom_victim: bool,
     }
 }
 

@@ -990,13 +990,56 @@ fails**, with the process still there:
   without, only later; the run's output and exit status don't change. A
   thread's `exit` counts only when it is the last thread (the process's
   exit); one snapshot is taken per process.
+
+  Three deaths have no such place of their own, and are held like this:
+  * **A breakpoint instruction with no debugger and no handler** (x86
+    `int3`, `int $3` and `int1`; arm64 `brk`; `SIGTRAP`) is held as a
+    fault: on the instruction, to run it and die of it again, there and
+    restored. arm64 leaves the pc on a `brk`, so that is the state Linux's
+    own core dump has. x86 leaves it *past* the `int3`: the snapshot has it
+    put back on the instruction — one or two bytes before where Linux's
+    core has it — because a process left past its breakpoint would, when
+    the snapshot is restored, run on as if it had never trapped. The
+    failure record's `pc` is the instruction's address; a core made from
+    the snapshot shows `int3` as the next instruction, the frame the same.
+    The process itself dies as on Linux, past it. A **single step or a
+    hardware watchpoint** (`SIGTRAP` after the instruction ran) has nothing
+    to be put back on and is not held: no process snapshot.
+  * **A seccomp filter's kill** (`RET_KILL_PROCESS`; `RET_KILL_THREAD` or
+    strict mode in a process's last thread) is held as an `exit` is: the
+    call waits and is issued again once the snapshot is taken — to the
+    same verdict, a filter being installed for good. The snapshot has the
+    thread on the call it is killed for, with the registers it made it
+    with: what Linux's core dump shows (`syscall_rollback`), but for the
+    pc, which is on the instruction and not after it. The failure is a
+    `signal` one, `SIGSYS` (`SIGKILL` in strict mode, taken only with
+    `signals`). A thread killed alone (`RET_KILL_THREAD` with others
+    alive) is no failure of its process.
+  * **A memory cgroup's out-of-memory kill** is an `oom` failure whoever
+    asked for the memory: the task itself on a page it touched (held on
+    that instruction, the failure's `addr` and `pc` saying which), in a
+    call of its own, or not at all — another task of a cgroup killed as a
+    group (`memory.oom.group`), a `memory.max` lowered on what it holds
+    (held wherever it was, no `addr` and no `pc`). In each case the kill
+    is decided, and counted in `memory.events`, before the snapshot: the
+    task has its `SIGKILL` pending in it and dies of it before it runs
+    anything more, there and restored — it isn't asked a second time
+    whether memory is still short. (A `SIGKILL` somebody sent, by
+    `cgroup.kill` too, is a `signal` failure, taken only with `signals`.)
+
+  A process held for its snapshot runs nothing more of its program,
+  however it is held: a signal it handles that is pending as its `exit`
+  (or the call its filter kills it for) waits doesn't have the call return
+  to it, and a fatal signal left pending is acted on before its next
+  instruction (`a_held_exit_neither_returns_to_the_program_nor_stalls_the_machine`).
 * **Which failures** (`ProcessSnapshots::which`,
   `--snapshot-process-failures`), least to most:
   * `crashes` (the default): a fault of its own (`SIGSEGV`, `SIGBUS`,
-    `SIGILL`, `SIGFPE`), its out-of-memory kill, or a signal Linux would
-    dump core for that it doesn't handle (`SIGABRT` from `abort()`,
-    `SIGQUIT`, `SIGSYS`, `SIGXCPU`, `SIGXFSZ`, `SIGTRAP`, and the fault
-    signals sent with `kill`). A script whose commands return 1 all day —
+    `SIGILL`, `SIGFPE`, a breakpoint instruction's `SIGTRAP`), its
+    out-of-memory kill (the machine's or a memory cgroup's), its seccomp
+    filter's kill, or a signal Linux would dump core for that it doesn't
+    handle (`SIGABRT` from `abort()`, `SIGQUIT`, `SIGSYS`, `SIGXCPU`,
+    `SIGXFSZ`, `SIGTRAP`, and the fault signals sent with `kill`). A script whose commands return 1 all day —
     `grep`, `test`, every failed `configure` probe — writes nothing.
   * `signals`: any signal death as well (`SIGTERM`, `SIGKILL`, `SIGPIPE`,
     …).
@@ -1025,15 +1068,23 @@ and its `failure` record says the rest. Restored, the process fails the
 same way again (and is snapshotted again if the restore asks for it:
 `a_crashing_process_leaves_a_snapshot_and_a_core_a_debugger_reads`, on KVM,
 on rsemu's x86-64, as an i386 program and on rsemu's aarch64;
-`process_failure_snapshots_are_filtered_and_limited`).
+`process_failure_snapshots_are_filtered_and_limited`). The three deaths
+above each have a guest program and a test, run on KVM with one CPU and
+with three, on rsemu's x86-64, as an i386 program (but the cgroup one) and
+on rsemu's aarch64: `a_breakpoint_with_no_debugger_leaves_a_snapshot_on_the_instruction`
+(`tests/guest/snap_fail_trap.c`), `a_seccomp_kill_leaves_a_snapshot_on_the_forbidden_call`
+(`snap_fail_seccomp.c`), `a_memory_cgroup_kill_leaves_a_snapshot_whoever_asked_for_the_memory`
+(`snap_fail_memcg.c`).
 
-Limits: a `SIGTRAP` of the process's own (`int3`/`brk` with no debugger, a
-single step) isn't held — the instruction is behind it — and neither are a
-cgroup's out-of-memory kill of another process or a seccomp kill: those
-take their own way out and leave no process snapshot (PID 1's failure
-snapshot, if the run then fails, still has what is left). While one
-snapshot is being written, another process that fails waits its turn, held
-the same way.
+Limits: a single step or a hardware watchpoint of the process's own
+(`SIGTRAP` with no debugger), an embedder's system-call policy's kill and a
+tracer's kill take their own way out and leave no process snapshot (PID 1's
+failure snapshot, if the run then fails, still has what is left). The
+machine's own out-of-memory kill is held on the instruction that needed
+the page and asked again once the snapshot is taken: if memory has come
+free by then, the process lives on, its snapshot taken. While one snapshot
+is being written, another process that fails waits its turn, held the same
+way.
 
 The limit is the run's, through a [live update](control.md#update-a-running-vm)
 too: the handoff carries how many snapshots the run has asked for, how many

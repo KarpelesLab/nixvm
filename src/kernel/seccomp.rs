@@ -1312,11 +1312,29 @@ impl Kernel {
             }
             // KILL_PROCESS (and anything unknown, which Linux also treats so).
             _ => {
+                if self.seccomp_kill_waits(cx, SIGSYS as i32) {
+                    return Some(0);
+                }
                 let mut sh = self.shared.lock().unwrap();
                 self.exit_group_with(&mut sh, cx, ExitCause::Signaled(SIGSYS as i32), mem);
                 Some(0)
             }
         }
+    }
+
+    /// Whether a filter's kill of the current task's process (by `sig`)
+    /// waits for the snapshot of that failure: then the call it was made
+    /// for waits, and is issued again once the snapshot is taken — to the
+    /// same verdict, a filter being what it is for good. The snapshot has
+    /// the thread on the call it was killed for, with the registers it made
+    /// it with (Linux's `syscall_rollback` shows a core dump the same).
+    fn seccomp_kill_waits(&self, cx: &mut ServiceCtx, sig: i32) -> bool {
+        if !self.signal_snapshot_wanted(cx, sig as u64) {
+            return false;
+        }
+        cx.block = true;
+        cx.snapshot_hold = true;
+        true
     }
 
     /// End the current thread with `sig` (`do_exit`), or the whole process if
@@ -1329,11 +1347,15 @@ impl Kernel {
         group_if_last: bool,
         mem: &mut GuestMemory,
     ) {
-        let mut sh = self.shared.lock().unwrap();
         let (tgid, me) = (cx.cur.tgid, cx.cur.pid);
-        let others = sh.procs.iter().flatten().any(|p| {
+        let others = self.shared.lock().unwrap().procs.iter().flatten().any(|p| {
             p.info.tgid == tgid && p.info.pid != me && !matches!(p.info.run, RunState::Zombie(_))
         });
+        // Its last thread: the process ends with it, killed by `sig`.
+        if !others && self.seccomp_kill_waits(cx, sig) {
+            return;
+        }
+        let mut sh = self.shared.lock().unwrap();
         if others || !group_if_last {
             self.exit_task(&mut sh, cx, ExitCause::Signaled(sig), mem);
         } else {

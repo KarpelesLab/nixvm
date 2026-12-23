@@ -1233,9 +1233,11 @@ impl Kernel {
     /// one of the ways `which` names, into the sink `open` makes for it, at
     /// most `limit` times in the run. Each is taken with the machine stopped
     /// and the process held on its way out, everything of it still there
-    /// (docs/snapshot.md § 8): about to issue its `exit` again, the fatal
-    /// signal pending, or, for a fault, on the faulting instruction with
-    /// the registers of the fault. Its manifest says which process and why
+    /// (docs/snapshot.md § 8): about to issue its `exit` again (or the call
+    /// its seccomp filter kills it for), the fatal signal pending (a memory
+    /// cgroup's out-of-memory kill is one), or, for a fault or a breakpoint
+    /// instruction, on that instruction with the registers of the fault.
+    /// Its manifest says which process and why
     /// ([`Manifest::failure`]); restored, the process ends the same way
     /// again. One snapshot per process, the first `limit` of the run:
     /// further failures are counted
@@ -1357,9 +1359,16 @@ impl Kernel {
     /// is then left pending, and is acted on once the snapshot is taken.
     pub(super) fn signal_snapshot_wanted(&self, cx: &super::ServiceCtx, sig: u64) -> bool {
         let me = &cx.cur;
+        // The `SIGKILL` of a memory cgroup's out-of-memory kill is that
+        // kill, wherever the task was when it was picked.
+        let kind = if sig == 9 && me.oom_victim {
+            "oom"
+        } else {
+            "signal"
+        };
         let failure = || img::FailureImage {
             signal: Some(sig as i32),
-            ..failure_of(me, "signal")
+            ..failure_of(me, kind)
         };
         if me.tgid == 1
             && self.hold_for_exit_snapshot(
@@ -1375,13 +1384,16 @@ impl Kernel {
     }
 
     /// Whether the current task is about to die of a fault — `fault`
-    /// (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, or `SIGKILL` for its own
-    /// out-of-memory kill), the faulting instruction at `pc` — and a
-    /// snapshot is wanted first. Then the task is left as a core dump would
-    /// see it: on the faulting instruction, its registers those of the
-    /// fault, nothing pending; it's taken off the CPU, and runs that
-    /// instruction (and faults, and dies) again once the snapshot is taken —
-    /// as a restore of it does.
+    /// (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP` for a breakpoint
+    /// instruction, or `SIGKILL` for its own out-of-memory kill), the
+    /// faulting instruction at `pc` — and a snapshot is wanted first. Then
+    /// the task is left as a core dump would see it: on the faulting
+    /// instruction, its registers those of the fault, nothing pending; it's
+    /// taken off the CPU, and runs that instruction (and faults, and dies)
+    /// again once the snapshot is taken — as a restore of it does. (The
+    /// caller puts the pc back on an x86 `int3`, which leaves it past
+    /// itself, and gives a memory cgroup's kill its `SIGKILL` to keep
+    /// pending: that one is decided, and isn't asked again.)
     pub(super) fn fault_snapshot_wanted(
         &self,
         cx: &mut super::ServiceCtx,

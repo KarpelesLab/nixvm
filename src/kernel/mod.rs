@@ -477,7 +477,15 @@ struct ProcInfo {
     /// continued, delivery carries on before it runs any more user code, as
     /// Linux's `get_signal` loops on after `do_signal_stop` (a tracer sees
     /// the `SIGCONT` there, not at some later syscall).
+    ///
+    /// Also set on a task a memory cgroup's out-of-memory kill has picked
+    /// while it was the one running, held for the snapshot of that failure:
+    /// the `SIGKILL` left pending for it is acted on before it runs again.
     signal_resume: bool,
+    /// A memory cgroup's out-of-memory kill picked it: the `SIGKILL`
+    /// pending for it is that kill (which is what the snapshot of its
+    /// process's failure says, not "a signal somebody sent").
+    oom_victim: bool,
     /// Per-signal disposition (handler address / `SIG_DFL` / `SIG_IGN`, plus the
     /// flags, restorer, and mask from `rt_sigaction`). Indexed by signal number
     /// (1..=64); index 0 is unused.
@@ -841,6 +849,7 @@ impl Default for ProcInfo {
             continued: false,
             stop_reported: false,
             signal_resume: false,
+            oom_victim: false,
             handlers: SigHand::default(),
             rlimits: RLimits::default(),
             life: GroupLife::default(),
@@ -1990,6 +1999,12 @@ pub(super) struct ServiceCtx {
     restart_syscall: bool,
     /// `MSG_DONTWAIT` on the send being serviced: don't park if it doesn't fit.
     dontwait: bool,
+    /// The call being serviced ends its process (`exit`, a seccomp kill) and
+    /// waits for the snapshot of that first ([`Self::block`] with it): no
+    /// signal's handler cuts this wait short — the process is as good as
+    /// gone, and a handler run now would have the call return to it. Also
+    /// set when the delivery of a signal the process dies of waits for one.
+    snapshot_hold: bool,
     /// What the `AF_UNIX` path in the socket call being serviced refers to (see
     /// [`MountTable::identity`]). Worked out first, since `vfs` sorts before `net`.
     unix_identity: Option<String>,
@@ -2038,6 +2053,7 @@ impl ServiceCtx {
             restartable: true,
             restart_syscall: false,
             dontwait: false,
+            snapshot_hold: false,
             unix_identity: None,
             unix_path_missing: false,
             unix_mmsg: Vec::new(),
@@ -3906,11 +3922,16 @@ impl Kernel {
                 // A write that moved data before blocking made progress, even
                 // though the call hasn't returned: counting it as none let a
                 // sweep that ran the reader first, then this, call it a deadlock.
-                // So does stopping for a tracer, which has something to see.
+                // So does stopping for a tracer, which has something to see,
+                // and a call that waits for the snapshot of the process it
+                // ends: the request it made is the scheduler's to serve, not
+                // a wait nothing will end (the first call of its slice, with
+                // every other task asleep, it read as a deadlock).
                 Serviced::Blocked => {
                     return Ok(progressed
                         || cx.cur.io_progress != io_before
-                        || cx.cur.run == RunState::Traced);
+                        || cx.cur.run == RunState::Traced
+                        || cx.snapshot_hold);
                 }
                 Serviced::Ended => return Ok(true),
             }
@@ -3980,6 +4001,11 @@ impl Kernel {
             && let Some(slot) = mem.take_memcg_oom()
             && self.memcg_oom(cx, slot)
         {
+            // (Where it is — its call done, or waiting — with the kill
+            // pending, when a snapshot of the failure is taken first.)
+            if self.memcg_kill_waits(cx, None) {
+                return Serviced::Blocked;
+            }
             self.die_of_signal(cx, 9, mem); // SIGKILL
             return Serviced::Ended;
         }
@@ -4023,6 +4049,7 @@ impl Kernel {
                 cx.exec_ok = false;
                 cx.restartable = true; // syscalls are restartable unless they opt out
                 cx.restart_syscall = false;
+                cx.snapshot_hold = false;
                 // A traced task: its tracer may stop it here, or already did
                 // and left a different syscall number, or a result to return
                 // instead of running the call (again).
@@ -4186,7 +4213,7 @@ impl Kernel {
                 // (A seccomp notification its supervisor has received, under a
                 // `WAIT_KILLABLE_RECV` filter, waits on through all but a fatal
                 // signal.)
-                if cx.block && self.ptrace_interrupted(cx, sys) {
+                if cx.block && !cx.snapshot_hold && self.ptrace_interrupted(cx, sys) {
                     // A traced call: it ends with `-ERESTART*` (or `-EINTR`)
                     // for its tracer to see, and the delivery that follows
                     // decides (see `Kernel::syscall_restart`).
@@ -4202,6 +4229,7 @@ impl Kernel {
                     cx.cur.futex_woken = false;
                     self.abandon_fifo_wait(cx);
                 } else if cx.block
+                    && !cx.snapshot_hold
                     && !cx.cur.seccomp.killable_wait()
                     && let Some(sig) = self.first_handled_signal(cx)
                 {
@@ -4284,7 +4312,8 @@ impl Kernel {
                 // to it), wakes its waiters.
                 #[cfg(feature = "darwin")]
                 self.darwin_flush_wakes();
-                let delivered = if cx.block && cx.cur.seccomp.killable_wait() {
+                let delivered = if cx.block && (cx.snapshot_hold || cx.cur.seccomp.killable_wait())
+                {
                     self.deliver_fatal_signals(cx, vcpu, mem)
                 } else {
                     self.deliver_pending_signals(cx, vcpu, mem)
@@ -4382,6 +4411,7 @@ impl Kernel {
                     if self.ptrace_interrupt_user(cx, vcpu) {
                         return Serviced::Blocked;
                     }
+                    cx.snapshot_hold = false;
                     self.deliver_pending_signals(cx, vcpu, mem);
                     if mem.take_tlb_dirty() {
                         vcpu.flush_tlb();
@@ -4389,7 +4419,11 @@ impl Kernel {
                     if let RunState::Zombie(_) = cx.cur.run {
                         return Serviced::Ended;
                     }
-                    if matches!(cx.cur.run, RunState::Stopped(_) | RunState::Traced) {
+                    // (Or its death by one of them waits for a snapshot: off
+                    // the CPU, to come back here before it runs anything.)
+                    if matches!(cx.cur.run, RunState::Stopped(_) | RunState::Traced)
+                        || cx.snapshot_hold
+                    {
                         return Serviced::Blocked;
                     }
                 }
@@ -4467,11 +4501,14 @@ impl Kernel {
                     // is at its `memory.max`: an out-of-memory kill, not a
                     // segfault. If the victim is another task, this one tries
                     // again once that has gone.
-                    if self.memcg_oom(cx, slot) {
+                    if !self.memcg_oom(cx, slot) {
+                        Serviced::Resume
+                    } else if self.memcg_kill_waits(cx, Some((addr, vcpu.pc()))) {
+                        // (On the instruction that needed the page.)
+                        Serviced::Blocked
+                    } else {
                         self.die_of_signal(cx, 9, mem); // SIGKILL
                         Serviced::Ended
-                    } else {
-                        Serviced::Resume
                     }
                 } else if mem.take_exhausted() {
                     // The guest's RAM is used up: Linux's out-of-memory kill
@@ -4626,6 +4663,16 @@ impl Kernel {
                 }
                 if self.deliver_fault_signal(cx, fault, vcpu, mem) {
                     return Serviced::Resume;
+                }
+                // A snapshot of the process as it fails has the thread on
+                // the instruction that trapped, to run it (and die of it)
+                // again, there and restored. x86 leaves the pc past its
+                // `int3`: it's put back on it for that.
+                if let Some(at) = self.trapped_at(pc, code, mem)
+                    && self.fault_snapshot_wanted(cx, &fault, at)
+                {
+                    vcpu.set_pc(at);
+                    return Serviced::Blocked;
                 }
                 let what = format!("breakpoint trap at {pc:#x}");
                 self.report_fault(cx, SIGTRAP as u32, what, vcpu, mem);
@@ -7303,6 +7350,7 @@ impl Kernel {
         info.queued_siginfo = [None; NSIG_SLOTS];
         info.rt_queue = BTreeMap::new();
         info.signal_resume = false;
+        info.oom_victim = false;
         // Nor a debugger's breakpoints (`copy_thread`); DR6 and DR7 read
         // as they did (the rest of the thread struct is copied).
         info.debugregs = info.debugregs.take().map(|d| Box::new(d.for_child()));
@@ -8868,6 +8916,7 @@ impl Kernel {
         // taken first (the call waits).
         if self.exit_snapshot_wanted(sh, cx, code & 0xff, false) {
             cx.block = true;
+            cx.snapshot_hold = true;
             return 0;
         }
         self.exit_task(sh, cx, ExitCause::Exited(code & 0xff), mem)
@@ -9151,9 +9200,50 @@ impl Kernel {
     ) -> i64 {
         if self.exit_snapshot_wanted(sh, cx, code & 0xff, true) {
             cx.block = true;
+            cx.snapshot_hold = true;
             return 0;
         }
         self.exit_group_with(sh, cx, ExitCause::Exited(code & 0xff), mem)
+    }
+
+    /// Where the breakpoint instruction is that just trapped, the pc being
+    /// `pc` after it (`code`: [`Exit::Breakpoint`]'s): on it on arm64 and
+    /// 32-bit ARM, as Linux leaves it; before it on x86, where `int3`
+    /// (`CC`), `int $3` (`CD 03`) and `int1` (`F1`) are traps. `None` if the
+    /// bytes there are none of these (the code changed under it).
+    fn trapped_at(&self, pc: u64, code: u64, mem: &GuestMemory) -> Option<u64> {
+        if self.arch != Arch::X86_64 {
+            return Some(pc);
+        }
+        let mut b = [0u8; 2];
+        mem.read(pc.checked_sub(2)?, &mut b).ok()?;
+        match (code, b) {
+            (1, [_, 0xF1]) | (_, [_, 0xCC]) => Some(pc - 1),
+            (_, [0xCD, 0x03]) => Some(pc - 2),
+            _ => None,
+        }
+    }
+
+    /// Whether a memory cgroup's out-of-memory kill of the current task —
+    /// decided, and counted in the cgroup's `memory.events` — waits for the
+    /// snapshot of that failure (`fault`: the address and pc of the page
+    /// fault that asked for the memory, if one did). The task then keeps
+    /// its `SIGKILL` pending, and dies of it before it runs anything again,
+    /// whatever memory has come free by then: the kill is not decided a
+    /// second time, and a restore of the snapshot ends the process too.
+    fn memcg_kill_waits(&self, cx: &mut ServiceCtx, fault: Option<(u64, u64)>) -> bool {
+        cx.cur.oom_victim = true;
+        let held = match fault {
+            Some((addr, pc)) => self.fault_snapshot_wanted(cx, &signal::Fault::oom(addr), pc),
+            None => self.signal_snapshot_wanted(cx, 9),
+        };
+        if held {
+            cx.cur.pending |= 1 << (9 - 1);
+            cx.cur.signal_resume = true;
+            cx.cur.parked = false;
+            cx.yield_now = true;
+        }
+        held
     }
 
     /// Terminate the current task's whole thread group with a fatal `sig`
@@ -9306,7 +9396,10 @@ impl Kernel {
                                 cx.block = true;
                                 return 0;
                             }
-                            cgroup::Shrink::KillSelf => cx.cur.pending |= 1 << (9 - 1),
+                            cgroup::Shrink::KillSelf => {
+                                cx.cur.pending |= 1 << (9 - 1);
+                                cx.cur.oom_victim = true;
+                            }
                         }
                     }
                 }

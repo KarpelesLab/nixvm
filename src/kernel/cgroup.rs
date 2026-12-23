@@ -45,6 +45,7 @@ fn oom_kill(
     for p in sh.procs.iter_mut().flatten() {
         if doomed(p.info.pid) && live(&p.info) && p.info.pid != cx.cur.pid {
             p.info.pending |= SIGKILL_BIT;
+            p.info.oom_victim = true;
             p.info.parked = false;
             p.info.frozen = false;
             p.info.run = RunState::Running;

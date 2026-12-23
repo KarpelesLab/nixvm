@@ -1242,6 +1242,449 @@ fn a_crashing_process_leaves_a_snapshot_and_a_core_a_debugger_reads() {
     let _ = std::fs::remove_dir_all(out);
 }
 
+/// `tests/guest/<name>.c` built as `guest` (static, with debug information)
+/// next to the crash guests: the directory (`/work` in the guest) and the
+/// program's name there; `None` (after saying why) without the compiler.
+fn fail_guest(name: &str, guest: Guest) -> Option<(PathBuf, String)> {
+    let dir = crash_dir();
+    let aarch64 = std::env::var("NIXVM_AARCH64_CC").ok().into_iter().chain([
+        "aarch64-linux-gnu-gcc".to_string(),
+        "aarch64-unknown-linux-gnu-gcc".to_string(),
+    ]);
+    let (compilers, flags, suffix): (Vec<String>, &[&str], &str) = match guest {
+        Guest::X86_64 => (vec!["gcc".into()], &["-static"], ""),
+        Guest::I386 => (vec!["gcc".into()], &["-static", "-m32", "-msse2"], "_32"),
+        Guest::Aarch64 => (aarch64.collect(), &["-static"], "_a64"),
+        Guest::Dynamic => unreachable!("the crash guest's alone"),
+    };
+    let exe = format!("{name}{suffix}");
+    let mut why = String::from("no compiler");
+    for cc in compilers {
+        let out = Command::new(&cc)
+            .args(flags)
+            .args(["-O0", "-g", "-w", "-pthread", "-o"])
+            .arg(dir.join(&exe))
+            .arg(format!("tests/guest/{name}.c"))
+            .output();
+        match out {
+            Ok(o) if o.status.success() => return Some((dir, exe)),
+            Ok(o) => why = format!("{cc}: {}", String::from_utf8_lossy(&o.stderr)),
+            Err(e) => why = format!("{cc}: {e}"),
+        }
+    }
+    eprintln!("skipping: can't build {exe}: {why}");
+    None
+}
+
+/// Run `/work/<exe>` of `dir` with snapshots of process failures (`interp`:
+/// on the software CPU; on `cpus` CPUs): what it printed, and how the run
+/// went.
+fn run_failing(
+    dir: &Path,
+    exe: &str,
+    snapshots: ProcessSnapshots,
+    (interp, cpus): (bool, u32),
+) -> (String, RunOutcome) {
+    setup_env();
+    let out = Capture::new();
+    let outcome = Sandbox::builder()
+        .work_dir(dir)
+        .command([format!("/work/{exe}")])
+        .stdout(out.writer())
+        .prefer_interp(interp)
+        .ncpus(cpus as usize)
+        .snapshot_on_process_failure(snapshots)
+        .execute()
+        .unwrap();
+    (String::from_utf8(out.contents()).unwrap(), outcome)
+}
+
+/// A process-failure snapshot restored on the software CPU, with snapshots
+/// of process failures asked for again (`again`: their pattern): what the
+/// machine printed from there, and how that run went.
+fn restore_failing(snapshot: &Path, guest: Guest, again: PathBuf) -> (String, RunOutcome) {
+    let arch = if guest == Guest::Aarch64 {
+        nixvm::Arch::Aarch64
+    } else {
+        nixvm::Arch::X86_64
+    };
+    let out = Capture::new();
+    let outcome = Sandbox::restore(
+        BufReader::new(std::fs::File::open(snapshot).unwrap()),
+        RestoreOptions::default().backend(nixvm::vcpu::interpreter(arch).unwrap()),
+    )
+    .unwrap()
+    .stdout(out.writer())
+    .snapshot_on_process_failure(again)
+    .execute()
+    .unwrap();
+    (String::from_utf8(out.contents()).unwrap(), outcome)
+}
+
+/// gdb's answers to `cmds` about an x86 core, or `None` (after saying so)
+/// without gdb.
+fn gdb_says(exe: &Path, core: &Path, cmds: &[&str]) -> Option<String> {
+    let os = std::ffi::OsStr::new;
+    let mut args = vec![os("-nx"), os("-q"), os("-batch")];
+    for cmd in cmds {
+        args.extend([os("-ex"), os(cmd)]);
+    }
+    args.extend([exe.as_os_str(), core.as_os_str()]);
+    let text = tool("gdb", &args);
+    if text.is_none() {
+        eprintln!("skipping: no gdb to read the core with");
+    }
+    text
+}
+
+/// What a process failure is tried on: KVM (where there is one) with one
+/// CPU and with three (the two schedulers), the software CPU, an i386
+/// program, aarch64. (`interp`, CPUs.)
+const FAILING: [(Guest, (bool, u32)); 5] = [
+    (Guest::X86_64, (false, 1)),
+    (Guest::X86_64, (false, 3)),
+    (Guest::X86_64, (true, 1)),
+    (Guest::I386, (false, 1)),
+    (Guest::Aarch64, (false, 1)),
+];
+
+/// A process that runs into a breakpoint instruction with no debugger and
+/// no handler dies of `SIGTRAP`: its snapshot has it on that instruction
+/// (x86 leaves the pc past an `int3`; the snapshot has it back on it), so
+/// that the restored process traps, and dies, again. One with a handler
+/// runs it and goes on, with no snapshot.
+#[test]
+fn a_breakpoint_with_no_debugger_leaves_a_snapshot_on_the_instruction() {
+    let out = out_dir("trap");
+    for (guest, how) in FAILING {
+        let Some((dir, exe)) = fail_guest("snap_fail_trap", guest) else {
+            continue;
+        };
+        let tag = format!("{exe}-{}-{}", how.0, how.1);
+        let x86 = guest != Guest::Aarch64;
+        let pattern = out.join(format!("{tag}-%n.nxs"));
+        let (stdout, outcome) = run_failing(&dir, &exe, pattern.into(), how);
+        eprintln!("{exe} ran on {} x{}", outcome.backend, how.1);
+        assert!(outcome.success(), "{outcome:?}");
+        let (at, rest) = stdout.split_once('\n').unwrap();
+        let at = u64::from_str_radix(at.strip_prefix("at 0x").unwrap(), 16).unwrap();
+        let want = if x86 {
+            "int3: signal 5\nint $3: signal 5\nhandled: exit 0\n"
+        } else {
+            "int3: signal 5\nhandled: exit 0\n"
+        };
+        assert_eq!(rest, want, "{tag}");
+        let snaps = &outcome.process_snapshots;
+        assert_eq!(snaps.len(), if x86 { 2 } else { 1 }, "{tag}: {snaps:?}");
+        assert_eq!(outcome.process_failures_skipped, 0);
+        let f = &snaps[0].failure;
+        assert_eq!(snaps[0].result, Ok(()));
+        assert_eq!(
+            (f.pid, f.tid, f.kind.as_str(), f.signal, f.pc),
+            (2, 2, "fault", Some(5), Some(at)),
+            "{tag}"
+        );
+        // Linux's siginfo for it: x86 `int3` is SI_KERNEL with no address,
+        // arm64 `brk` TRAP_BRKPT at the instruction.
+        let (code, addr) = if x86 { (0x80, 0) } else { (1, at) };
+        assert_eq!((f.si_code, f.addr), (code, Some(addr)), "{tag}");
+        if x86 {
+            // `int $3` is two bytes long: the pc is back on its first.
+            let g = &snaps[1].failure;
+            assert_eq!((g.kind.as_str(), g.signal), ("fault", Some(5)));
+            assert!(g.pc.is_some_and(|pc| pc != at), "{g:?}");
+        }
+        let rep =
+            report::report(BufReader::new(std::fs::File::open(&snaps[0].path).unwrap())).unwrap();
+        assert_eq!(rep.manifest.reason, "process 2: signal 5");
+        let words = report::describe_failure(rep.failure.as_ref().unwrap());
+        assert!(words.contains("killed by signal 5 (SIGTRAP)"), "{words}");
+
+        // Its core: the thread on the breakpoint, the store before it done.
+        let core = out.join(format!("{tag}.core"));
+        let info = core_of(&snaps[0].path, None, &core);
+        assert_eq!((info.pid, info.signal, info.threads.len()), (2, 5, 1));
+        if x86 {
+            let cmds = ["bt", "x/i $pc", "p/x marker", "p $_siginfo.si_signo"];
+            if let Some(text) = gdb_says(&dir.join(&exe), &core, &cmds) {
+                for want in [
+                    "Program terminated with signal SIGTRAP",
+                    "#0  first_trap (",
+                    "in main (",
+                    "int3",
+                    "0x5eed0123",
+                    "= 5",
+                ] {
+                    assert!(text.contains(want), "gdb: no {want:?} in\n{text}");
+                }
+            }
+        } else {
+            let os = std::ffi::OsStr::new;
+            let exe_path = dir.join(&exe);
+            let args = [
+                os("--core"),
+                core.as_os_str(),
+                os("--executable"),
+                exe_path.as_os_str(),
+            ];
+            match tool("eu-stack", &args) {
+                Some(text) => {
+                    let first = text.lines().find(|l| l.starts_with("#0")).unwrap();
+                    // (The label on the instruction, as elfutils names it.)
+                    assert!(first.contains("trap_at"), "{text}");
+                    assert!(text.contains("main"), "{text}");
+                }
+                None => eprintln!("skipping: no eu-stack to read the aarch64 core with"),
+            }
+        }
+
+        // Restored, it traps where it did and dies of it again, and the
+        // run goes on as it did.
+        let again = out.join(format!("{tag}-again-%n.nxs"));
+        let (stdout, outcome) = restore_failing(&snaps[0].path, guest, again);
+        assert!(outcome.success(), "{outcome:?}");
+        assert_eq!(stdout, want, "{tag} restored");
+        let snaps2 = &outcome.process_snapshots;
+        assert_eq!(snaps2.len(), snaps.len(), "{snaps2:?}");
+        let f2 = &snaps2[0].failure;
+        assert_eq!(
+            (f2.pid, f2.tid, f2.pc, f2.signal),
+            (f.pid, f.tid, f.pc, f.signal)
+        );
+    }
+    let _ = std::fs::remove_dir_all(out);
+}
+
+/// A process its own seccomp filter kills (`RET_KILL_PROCESS`, or
+/// `RET_KILL_THREAD` in its last thread) leaves a snapshot with the thread
+/// on the call it was killed for, the registers those it made it with;
+/// restored, it makes the call and is killed again. A handled signal
+/// pending as the call is made doesn't have it return instead, and a
+/// thread killed alone is no failure of its process.
+#[test]
+fn a_seccomp_kill_leaves_a_snapshot_on_the_forbidden_call() {
+    const WANT: &str = "process: signal 31\nthread: signal 31\nthreads: signal 31\n\
+                        pending: signal 31\nsibling: exit 0\n";
+    let out = out_dir("seccomp");
+    for (guest, how) in FAILING {
+        let Some((dir, exe)) = fail_guest("snap_fail_seccomp", guest) else {
+            continue;
+        };
+        let tag = format!("{exe}-{}-{}", how.0, how.1);
+        let pattern = out.join(format!("{tag}-%n.nxs"));
+        let (stdout, outcome) = run_failing(&dir, &exe, pattern.into(), how);
+        eprintln!("{exe} ran on {} x{}", outcome.backend, how.1);
+        assert!(outcome.success(), "{outcome:?}");
+        assert_eq!(stdout, WANT, "{tag}");
+        let snaps = &outcome.process_snapshots;
+        assert_eq!(snaps.len(), 4, "{tag}: {snaps:?}");
+        assert_eq!(outcome.process_failures_skipped, 0);
+        for s in snaps {
+            assert_eq!(s.result, Ok(()));
+            let f = &s.failure;
+            assert_eq!((f.kind.as_str(), f.signal), ("signal", Some(31)), "{f:?}");
+            // (A command name is fifteen bytes at most.)
+            assert_eq!(f.comm, exe[..exe.len().min(15)]);
+        }
+        let f = &snaps[0].failure;
+        assert_eq!((f.pid, f.tid), (2, 2));
+        // The second thread made the call in the third; the first in the
+        // fourth, its signal's sender beside it.
+        let g = &snaps[2].failure;
+        assert_ne!(g.tid, g.pid, "{g:?}");
+        let h = &snaps[3].failure;
+        assert_eq!(h.tid, h.pid, "{h:?}");
+        let rep =
+            report::report(BufReader::new(std::fs::File::open(&snaps[0].path).unwrap())).unwrap();
+        assert_eq!(rep.manifest.reason, "process 2: signal 31");
+        let words = report::describe_failure(rep.failure.as_ref().unwrap());
+        assert!(words.contains("killed by signal 31 (SIGSYS)"), "{words}");
+
+        // Its core: about to make the call, `getppid`'s number in place.
+        let core = out.join(format!("{tag}.core"));
+        let info = core_of(&snaps[0].path, None, &core);
+        assert_eq!((info.pid, info.signal, info.threads.len()), (2, 31, 1));
+        let (call, nr) = match guest {
+            Guest::I386 => ("int    $0x80", "p $eax"),
+            _ => ("syscall", "p $rax"),
+        };
+        if guest != Guest::Aarch64
+            && let Some(text) = gdb_says(&dir.join(&exe), &core, &["bt", "x/i $pc", nr])
+        {
+            // (An i386 program makes its calls in the vDSO, which gdb has
+            // no unwind information for here: no frames above it.)
+            let (getppid, from) = if guest == Guest::I386 {
+                ("= 64", "#0  0x")
+            } else {
+                ("= 110", "in main (")
+            };
+            for want in ["Program terminated with signal SIGSYS", from, call, getppid] {
+                assert!(text.contains(want), "gdb: no {want:?} in\n{text}");
+            }
+        }
+        let core = out.join(format!("{tag}.threads.core"));
+        let info = core_of(&snaps[2].path, None, &core);
+        assert_eq!((info.signal, info.threads.len()), (31, 2));
+        assert_eq!(
+            info.threads[0], g.tid,
+            "the thread that made the call first"
+        );
+
+        // Restored, it makes the call and is killed for it again.
+        let again = out.join(format!("{tag}-again-%n.nxs"));
+        let (stdout, outcome) = restore_failing(&snaps[0].path, guest, again);
+        assert!(outcome.success(), "{outcome:?}");
+        assert_eq!(stdout, WANT, "{tag} restored");
+        let snaps2 = &outcome.process_snapshots;
+        assert_eq!(snaps2.len(), 4, "{snaps2:?}");
+        let f2 = &snaps2[0].failure;
+        assert_eq!((f2.pid, f2.tid, f2.signal), (f.pid, f.tid, f.signal));
+    }
+    let _ = std::fs::remove_dir_all(out);
+}
+
+/// An `exit_group` held for the snapshot of the failure it is stays held
+/// until the snapshot is taken, and then ends the process: a signal the
+/// process handles, pending as it makes the call, doesn't have the call
+/// return to it (it exited 7 then, having asked to exit 3), and a call that
+/// is the first of its time slice, every other task asleep, isn't taken for
+/// a deadlock of the machine.
+#[test]
+fn a_held_exit_neither_returns_to_the_program_nor_stalls_the_machine() {
+    const WANT: &str = "first: exit 3\npending: exit 3\n";
+    let out = out_dir("exit");
+    for (guest, how) in FAILING {
+        let Some((dir, exe)) = fail_guest("snap_fail_exit", guest) else {
+            continue;
+        };
+        let tag = format!("{exe}-{}-{}", how.0, how.1);
+        let snapshots =
+            ProcessSnapshots::new(out.join(format!("{tag}-%n.nxs"))).which(ProcessFailures::Exits);
+        let (stdout, outcome) = run_failing(&dir, &exe, snapshots, how);
+        eprintln!("{exe} ran on {} x{}", outcome.backend, how.1);
+        assert!(outcome.success(), "{outcome:?}");
+        assert_eq!(stdout, WANT, "{tag}");
+        let snaps = &outcome.process_snapshots;
+        assert_eq!(snaps.len(), 2, "{tag}: {snaps:?}");
+        for s in snaps {
+            assert_eq!(s.result, Ok(()));
+            let f = &s.failure;
+            assert_eq!((f.kind.as_str(), f.code), ("exit", Some(3)), "{f:?}");
+        }
+        // Restored with its signal still pending, the second exits 3 too.
+        let again = ProcessSnapshots::new(out.join(format!("{tag}-again-%n.nxs")))
+            .which(ProcessFailures::Exits);
+        let arch = if guest == Guest::Aarch64 {
+            nixvm::Arch::Aarch64
+        } else {
+            nixvm::Arch::X86_64
+        };
+        let said = Capture::new();
+        let outcome = Sandbox::restore(
+            BufReader::new(std::fs::File::open(&snaps[1].path).unwrap()),
+            RestoreOptions::default().backend(nixvm::vcpu::interpreter(arch).unwrap()),
+        )
+        .unwrap()
+        .stdout(said.writer())
+        .snapshot_on_process_failure(again)
+        .execute()
+        .unwrap();
+        assert!(outcome.success(), "{outcome:?}");
+        assert_eq!(
+            String::from_utf8(said.contents()).unwrap(),
+            "pending: exit 3\n",
+            "{tag} restored"
+        );
+        assert_eq!(outcome.process_snapshots.len(), 1);
+    }
+    let _ = std::fs::remove_dir_all(out);
+}
+
+/// A memory cgroup's out-of-memory kill leaves a snapshot of the process
+/// it picks, whoever asked for the memory: the process itself (held on the
+/// page it touched), another of a cgroup killed as a group, or nobody (the
+/// limit lowered on it) — each an `oom` failure, taken by default, where a
+/// `SIGKILL` somebody sent is not. The kill is decided once: a restored
+/// process dies of it, and the cgroup counts one.
+#[test]
+fn a_memory_cgroup_kill_leaves_a_snapshot_whoever_asked_for_the_memory() {
+    const WANT: &str = "self: signal 9\nself: oom_kill 1\neater: signal 9\n\
+                        sleeper: signal 9\nlowered: signal 9\nlowered: oom_kill 1\n";
+    let out = out_dir("memcg");
+    for (guest, how) in FAILING {
+        // (Nothing of it is the machine's own: no i386 run.)
+        if guest == Guest::I386 {
+            continue;
+        }
+        let Some((dir, exe)) = fail_guest("snap_fail_memcg", guest) else {
+            continue;
+        };
+        let tag = format!("{exe}-{}-{}", how.0, how.1);
+        let pattern = out.join(format!("{tag}-%n.nxs"));
+        let (stdout, outcome) = run_failing(&dir, &exe, pattern.into(), how);
+        eprintln!("{exe} ran on {} x{}", outcome.backend, how.1);
+        assert!(outcome.success(), "{outcome:?}");
+        assert_eq!(stdout, WANT, "{tag}");
+        let snaps = &outcome.process_snapshots;
+        assert_eq!(snaps.len(), 4, "{tag}: {snaps:?}");
+        assert_eq!(outcome.process_failures_skipped, 0);
+        for s in snaps {
+            assert_eq!(s.result, Ok(()));
+            let f = &s.failure;
+            assert_eq!((f.kind.as_str(), f.signal), ("oom", Some(9)), "{f:?}");
+        }
+        // The ones that asked are on the instruction that touched the page;
+        // the others were asleep.
+        // (With several CPUs the one killed asleep may get to its end
+        // before the one whose allocation it was killed for.)
+        let asleep = if snaps[1].failure.pc.is_none() { 1 } else { 2 };
+        let [own, eater, sleeper, lowered] = [0, 3 - asleep, asleep, 3].map(|i| &snaps[i].failure);
+        assert_eq!(own.pid, 2);
+        assert!(own.pc.is_some() && own.addr.is_some(), "{own:?}");
+        assert!(eater.pc.is_some() && eater.addr.is_some(), "{eater:?}");
+        assert_eq!(eater.pid, sleeper.pid + 1);
+        assert_eq!((sleeper.pc, sleeper.addr), (None, None), "{sleeper:?}");
+        assert_eq!((lowered.pc, lowered.addr), (None, None), "{lowered:?}");
+        let words = report::describe_failure(sleeper);
+        assert!(
+            words.ends_with("killed for want of memory (signal 9 (SIGKILL))"),
+            "{words}"
+        );
+        let core = out.join(format!("{tag}.core"));
+        let info = core_of(&snaps[0].path, None, &core);
+        assert_eq!((info.pid, info.signal), (2, 9));
+
+        // Restored, the process is killed — not asked whether it still
+        // lacks memory — and the cgroup's count is the one kill.
+        let again = out.join(format!("{tag}-again-%n.nxs"));
+        let (stdout, outcome) = restore_failing(&snaps[0].path, guest, again);
+        assert!(outcome.success(), "{outcome:?}");
+        assert_eq!(stdout, WANT, "{tag} restored");
+        let snaps2 = &outcome.process_snapshots;
+        assert_eq!(snaps2.len(), 4, "{snaps2:?}");
+        let own2 = &snaps2[0].failure;
+        assert_eq!(
+            (own2.pid, own2.kind.as_str(), own2.signal),
+            (2, "oom", Some(9))
+        );
+        // The one killed asleep, restored: still its cgroup's kill.
+        let again = out.join(format!("{tag}-asleep-%n.nxs"));
+        let (stdout, outcome) = restore_failing(&snaps[asleep].path, guest, again);
+        assert!(outcome.success(), "{outcome:?}");
+        assert!(
+            stdout.ends_with("sleeper: signal 9\nlowered: signal 9\nlowered: oom_kill 1\n"),
+            "{tag} restored asleep: {stdout}"
+        );
+        let it = outcome
+            .process_snapshots
+            .iter()
+            .find(|s| s.failure.pid == sleeper.pid)
+            .expect("a snapshot of it again");
+        assert_eq!((it.failure.kind.as_str(), it.failure.pc), ("oom", None));
+    }
+    let _ = std::fs::remove_dir_all(out);
+}
+
 /// Which failures leave a snapshot, and how many: by default only crashes
 /// (a fault, `abort()`), so that a script whose commands return 1 all day
 /// writes none; `Signals` adds the other signal deaths, `Exits` any status

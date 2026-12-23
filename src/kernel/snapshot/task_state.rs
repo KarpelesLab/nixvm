@@ -86,6 +86,7 @@ impl Kernel {
                 ioprio: u32::from(i.ioprio),
                 cpu_sleep: i.cpu_sleep,
                 signal_resume: i.signal_resume,
+                oom_victim: i.oom_victim,
                 ..img::TaskExtraImage::default()
             };
             x.ptimers = i
@@ -305,6 +306,7 @@ impl Kernel {
                     }),
                 };
                 i.signal_resume = x.signal_resume;
+                i.oom_victim = x.oom_victim;
                 if let Some(f) = &x.futex {
                     super::futex::restore(&sh.spaces, i, f)?;
                 }
