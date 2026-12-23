@@ -1648,6 +1648,43 @@ struct Dispatched {
     kick: Kicker,
 }
 
+/// How a CPU's thread tells the SMP scheduler, which is waiting for some
+/// slice to end, that a task was woken: it may have a CPU idle to run on now,
+/// rather than once the task that woke it stops running.
+#[derive(Default)]
+struct SchedPoke {
+    /// One is on its way to the scheduler, which hasn't looked since.
+    pending: std::sync::atomic::AtomicBool,
+    /// Wakes the scheduler up, while it runs.
+    send: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+impl SchedPoke {
+    fn poke(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.pending.swap(true, SeqCst)
+            && let Some(send) = self
+                .send
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+        {
+            send();
+        }
+    }
+
+    /// The scheduler is about to look.
+    fn seen(&self) {
+        self.pending
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn set(&self, send: Option<Box<dyn Fn() + Send>>) {
+        *self.send.lock().unwrap_or_else(PoisonError::into_inner) = send;
+        self.seen();
+    }
+}
+
 /// What the SMP scheduler does when every task is blocked and nothing is in
 /// flight — mirrors the serial scheduler's stall handling.
 enum StallAction {
@@ -2298,6 +2335,8 @@ pub struct Kernel {
     /// CPU's thread drops what it runs at its next step instead of waiting
     /// on state the panicking one left half-done ([`Kernel::schedule_smp`]).
     cpu_failed: std::sync::atomic::AtomicBool,
+    /// Tells the SMP scheduler of a wake (see [`SchedPoke`]).
+    sched_poke: SchedPoke,
     /// Test hook: an SMP service step panics (with the kernel lock held, as
     /// in issue #31, or another: [`Self::panic_holding`]) once this many more
     /// steps have begun; 0 never.
@@ -2465,9 +2504,9 @@ pub(super) struct Shared {
     /// When the serial scheduler last had every parked task re-check its
     /// wait (see [`Shared::pick_serial_runnable`]).
     rechecked_at: u128,
-    /// How many times [`Shared::unpark_all`] has been called: a wake the SMP
-    /// scheduler, which goes by progress epochs rather than `parked`, counts
-    /// as progress. A syscall that wakes others may itself go on blocking (a
+    /// How many times [`Shared::unpark_all`] has been called, or a futex
+    /// wake has woken a waiter: a wake the SMP scheduler, which goes by
+    /// progress epochs rather than `parked`, counts as progress. A syscall that wakes others may itself go on blocking (a
     /// seccomp target installing its supervisor's `ADDFD`s, then waiting for
     /// the answer), and that wake is the only sign its waiter may go on.
     wakes: u64,
@@ -3075,6 +3114,7 @@ impl Kernel {
             nvidia: std::sync::OnceLock::new(),
             has_services: std::sync::atomic::AtomicBool::new(false),
             cpu_failed: std::sync::atomic::AtomicBool::new(false),
+            sched_poke: SchedPoke::default(),
             #[cfg(test)]
             panic_after_steps: AtomicU64::new(0),
             #[cfg(test)]
@@ -4928,11 +4968,13 @@ impl Kernel {
         // What a worker hands back: its slice's end, or that it panicked
         // running the slot's slice (and lost the vcpu).
         // `Resize`: the embedder changed the CPUs online (see
-        // [`crate::resources`]).
+        // [`crate::resources`]). `Woke`: a task running on some CPU woke
+        // others (see [`SchedPoke`]).
         enum Done {
             Slice(usize, Box<dyn Vcpu>, SliceOutcome),
             Panicked(usize),
             Resize,
+            Woke,
         }
 
         // The CPUs online now, of the most there can be. A worker thread is
@@ -5023,6 +5065,15 @@ impl Kernel {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .send(Done::Resize);
+            })));
+
+            // So does a task that woke others while it goes on running.
+            let woke = std::sync::Mutex::new(done_tx.clone());
+            self.sched_poke.set(Some(Box::new(move || {
+                let _ = woke
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send(Done::Woke);
             })));
 
             // Route a run to its worker (see `ProcInfo::home_cpu`).
@@ -5278,6 +5329,16 @@ impl Kernel {
                             break Err(VcpuError::Backend("a CPU thread panicked".into()));
                         }
                         Done::Resize => continue,
+                        Done::Woke => {
+                            self.sched_poke.seen();
+                            let wakes = self.shared.lock().unwrap().wakes;
+                            if wakes != wakes_seen {
+                                wakes_seen = wakes;
+                                epoch += 1;
+                                stalled = false;
+                            }
+                            continue;
+                        }
                     };
                     inflight -= 1;
                     let mut sh = self.shared.lock().unwrap();
@@ -5375,6 +5436,7 @@ impl Kernel {
                 Err(VcpuError::Backend("the SMP scheduler panicked".into()))
             });
             self.resources.set_wake(None);
+            self.sched_poke.set(None);
             let failed = self.cpu_failed.load(Ordering::Relaxed);
             // Cut the runs still out short, so the drain below doesn't wait
             // on them: a compute-bound task would otherwise only come back at
@@ -5406,7 +5468,7 @@ impl Kernel {
                             p.info.kick = Kicker::default();
                         }
                     }
-                    Ok(Done::Resize) => continue,
+                    Ok(Done::Resize | Done::Woke) => continue,
                     Ok(Done::Panicked(_)) | Err(_) => {}
                 }
                 inflight -= 1;
@@ -5497,6 +5559,9 @@ impl Kernel {
         mem: &mut GuestMemory,
         step_start: u128,
     ) -> SliceStep {
+        // [`Shared::wakes`] before the step: what it adds to, the scheduler
+        // hears of at once.
+        let wakes_before;
         // Checkout under `sh`, then release it before servicing.
         let (
             mut proc,
@@ -5573,6 +5638,7 @@ impl Kernel {
             // must still see this task — a parent's `wait4` otherwise found a
             // child mid-`exit` missing, got ECHILD, and exited early (the flaky
             // smp_e2e sum); `kill` by pid and reparenting look it up too.
+            wakes_before = sh.wakes;
             let mut stand_in = cx.cur.clone();
             stand_in.in_flight = true;
             sh.procs[i] = Some(Process {
@@ -5767,6 +5833,12 @@ impl Kernel {
                         p.info.parked = false;
                     }
                 }
+            }
+            // This step woke tasks that may run on other CPUs while this
+            // one goes on, which the scheduler otherwise only learns when
+            // some slice ends.
+            if sh.wakes != wakes_before {
+                self.sched_poke.poke();
             }
         }
         if killed {

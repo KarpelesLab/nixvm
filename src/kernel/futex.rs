@@ -329,6 +329,10 @@ impl Kernel {
             i.parked = false; // make it runnable so the sweep re-runs it
             woken += 1;
         }
+        // (The SMP scheduler hears of it: see `Shared::wakes`.)
+        if woken > 0 {
+            sh.wakes = sh.wakes.wrapping_add(1);
+        }
         woken
     }
 
@@ -359,6 +363,9 @@ impl Kernel {
             } else {
                 break;
             }
+        }
+        if woken > 0 {
+            sh.wakes = sh.wakes.wrapping_add(1);
         }
         woken + requeued
     }
@@ -549,8 +556,9 @@ impl Kernel {
                 let p = &mut sh.procs[i].as_mut().expect("present").info;
                 p.futex_woken = true;
                 p.parked = false;
-                self.visible_pid(cx, p.pid) as u32
-                    | if waiting.len() > 1 { FUTEX_WAITERS } else { 0 }
+                let owner = self.visible_pid(cx, p.pid) as u32;
+                sh.wakes = sh.wakes.wrapping_add(1);
+                owner | if waiting.len() > 1 { FUTEX_WAITERS } else { 0 }
             }
             None => 0,
         };
