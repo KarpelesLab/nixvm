@@ -10167,7 +10167,13 @@ impl Kernel {
             nonblock,
             data.len() as u64,
             nosignal,
-            |off, n| Some(data[off as usize..off as usize + n].to_vec()),
+            // (`None`, as a buffer that can't be read: a write that parked
+            // partway carries on from where it got to, and its vector may be
+            // shorter now than that, a sibling thread having changed it.)
+            |off, n| {
+                let off = usize::try_from(off).ok()?;
+                Some(data.get(off..off.checked_add(n)?)?.to_vec())
+            },
         )
     }
 

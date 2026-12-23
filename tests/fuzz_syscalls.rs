@@ -1543,3 +1543,45 @@ fn an_interface_request_at_the_top_of_the_address_space_is_efault() {
         }
     }
 }
+
+/// A blocking `writev` to a full pipe parks partway and carries on from
+/// where it got to when there is room. Its vector is read again then, and
+/// a sibling thread may have shortened it to less than was already written:
+/// the kernel sliced the shorter data at the old offset, out of range (in a
+/// release build too: `syscalls_x86_64` seed 0x18f3f5389a3ac9ac). What was
+/// written is what the call answers.
+#[test]
+fn a_parked_writev_whose_vector_shrinks_answers_what_it_wrote() {
+    for cfg in [X64, A64] {
+        let (iov, buf) = (SCRATCH + 0x100, SCRATCH + 0x1000);
+        // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD.
+        let thread = sys(cfg, "Clone", [0x1_0f00, SCRATCH + 0x1_8000, 0, 0, 0, 0]);
+        let mut read = sys(cfg, "Read", [3, SCRATCH + 0x800, 1, 0, 0, 0]);
+        read.task = 1;
+        // (And sleeps, for the writer to carry on before the thread exits.)
+        let mut sleep = sys(cfg, "Nanosleep", [SCRATCH + 0x900, 0, 0, 0, 0, 0]).poke(
+            SCRATCH + 0x900,
+            &[0u64, 20_000_000].map(u64::to_le_bytes).concat(),
+        );
+        sleep.task = 1;
+        let r = ran(
+            cfg,
+            &[
+                sys(cfg, "Pipe2", [SCRATCH, 0, 0, 0, 0, 0]),
+                thread,
+                // Half as much again as the pipe holds.
+                sys(cfg, "Writev", [4, iov, 1, 0, 0, 0])
+                    .poke(iov, &[buf, 0x1_8000].map(u64::to_le_bytes).concat()),
+                // The thread waits for the first of it, then shortens the
+                // vector to nothing and makes room again.
+                read.clone(),
+                read.poke(iov + 8, &0u64.to_le_bytes()),
+                sleep,
+            ],
+        );
+        assert!(
+            r.rets.iter().any(|n| (0x1_0000..0x1_8000).contains(n)),
+            "{r:?}"
+        );
+    }
+}
