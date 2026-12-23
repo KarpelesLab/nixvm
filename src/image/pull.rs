@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use super::{Connector, verified};
 use crate::abi::Arch;
@@ -311,6 +312,7 @@ pub fn pull_image_platform(
 ) -> Result<Pulled, OciError> {
     // All here already: nobody to ask.
     if let Some(pulled) = cached_image_platform(reference, platform, cache_dir)? {
+        note_use(&pulled.path, reference, platform);
         return Ok(pulled);
     }
     let mut p = Pull::for_platform(reference, platform)?;
@@ -369,12 +371,333 @@ pub fn pull_image_platform(
         }
         build_root(&blobs, p.layer_digests(), digest, &path)?;
     }
+    note_use(&path, reference, platform);
     Ok(Pulled {
         reference: p.reference().clone(),
         manifest_digest: digest.to_string(),
         config: config.clone(),
         path,
     })
+}
+
+/// How long a root's record may lag behind its last use, and how long a
+/// file nothing accounts for is left alone as some other process's work in
+/// progress.
+const USE_GRAIN: Duration = Duration::from_secs(3600);
+
+/// The names kept of one root.
+const MAX_NAMES: usize = 32;
+
+/// The record kept of the root at `root` (`<cache>/roots/<hex>.sqfs`), in
+/// `<cache>/names/<hex>`: what it was pulled as, one `reference platform` a
+/// line, and (the file's modification time) when it was last used, to the
+/// hour. For [`cached_roots`] and [`prune`] only: nothing is ever looked up
+/// by it.
+fn names_path(root: &Path) -> PathBuf {
+    let cache = root.parent().and_then(Path::parent).unwrap_or(root);
+    cache
+        .join("names")
+        .join(root.file_stem().unwrap_or_default())
+}
+
+/// Record that the root at `root` was asked for as `reference` for
+/// `platform`, now. A record that can't be written is one line less in a
+/// listing.
+fn note_use(root: &Path, reference: &str, platform: Platform) {
+    let path = names_path(root);
+    let line = format!("{} {platform}", reference.trim());
+    if line.chars().any(char::is_control) {
+        return;
+    }
+    let mut known = std::fs::read_to_string(&path).unwrap_or_default();
+    let named = known.lines().any(|l| l == line);
+    let fresh = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < USE_GRAIN);
+    if named && fresh {
+        return;
+    }
+    if !named {
+        // The newest names only: a list, not a log.
+        let old = known.lines().count().saturating_sub(MAX_NAMES - 1);
+        known = known
+            .lines()
+            .skip(old)
+            .fold(String::new(), |t, l| t + l + "\n");
+        known.push_str(&line);
+        known.push('\n');
+    }
+    let text = known;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = temp_next_to(&path);
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// A root in the image cache ([`cached_roots`]).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct CachedRoot {
+    /// The digest of the image manifest it is the root of.
+    pub manifest_digest: String,
+    /// Its file.
+    pub path: PathBuf,
+    /// The file's size.
+    pub size: u64,
+    /// Whether the file is whole (see [`Pulled::open`]): one that isn't is
+    /// made again when next asked for.
+    pub whole: bool,
+    /// What it was pulled as: `reference platform`, oldest first.
+    pub names: Vec<String>,
+    /// When it was last pulled or started from, to the hour.
+    pub last_used: Option<SystemTime>,
+    /// The layers it was flattened from, bottom first.
+    pub layers: Vec<String>,
+}
+
+/// The roots `cache_dir` holds, most recently used first.
+///
+/// # Errors
+/// Reading the cache directory (one that isn't there holds none).
+pub fn cached_roots(cache_dir: &Path) -> std::io::Result<Vec<CachedRoot>> {
+    let mut roots = Vec::new();
+    for entry in read_dir(&cache_dir.join("roots"))? {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(hex) = name.to_str().and_then(|n| n.strip_suffix(".sqfs")) else {
+            continue;
+        };
+        let Some(manifest) = crate::image::parse_hex(hex) else {
+            continue;
+        };
+        let sealed = verified::open(&path, &manifest).ok();
+        let names = std::fs::read_to_string(names_path(&path)).unwrap_or_default();
+        roots.push(CachedRoot {
+            manifest_digest: format!("sha256:{hex}"),
+            size: entry.metadata().map_or(0, |m| m.len()),
+            whole: sealed.is_some(),
+            names: names.lines().map(str::to_string).collect(),
+            last_used: std::fs::metadata(names_path(&path))
+                .or_else(|_| entry.metadata())
+                .and_then(|m| m.modified())
+                .ok(),
+            layers: sealed.map_or_else(Vec::new, |s| {
+                s.layers
+                    .iter()
+                    .map(|l| format!("sha256:{}", crate::image::hex(l)))
+                    .collect()
+            }),
+            path,
+        });
+    }
+    roots.sort_by(|a, b| b.last_used.cmp(&a.last_used).then(a.path.cmp(&b.path)));
+    Ok(roots)
+}
+
+/// The entries of `dir`; none if it isn't there.
+fn read_dir(dir: &Path) -> std::io::Result<Vec<std::fs::DirEntry>> {
+    match std::fs::read_dir(dir) {
+        Ok(d) => d.collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// What [`prune`] removes.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct PruneOptions {
+    /// Remove every root and every blob: the whole image cache.
+    pub all: bool,
+    /// Remove the roots not used for this long (and roots that aren't
+    /// whole); `None` keeps every whole root.
+    pub unused_for: Option<Duration>,
+    /// Remove the compressed layers of the roots that stay, too: the root
+    /// has what they held. A root that is damaged later, or a snapshot
+    /// restored from the image, pulls them again.
+    pub layers: bool,
+}
+
+impl PruneOptions {
+    /// Remove everything ([`PruneOptions::all`]).
+    #[must_use]
+    pub fn all(mut self, yes: bool) -> Self {
+        self.all = yes;
+        self
+    }
+
+    /// Remove roots not used for `age` ([`PruneOptions::unused_for`]).
+    #[must_use]
+    pub fn unused_for(mut self, age: Duration) -> Self {
+        self.unused_for = Some(age);
+        self
+    }
+
+    /// Remove the kept roots' layers too ([`PruneOptions::layers`]).
+    #[must_use]
+    pub fn layers(mut self, yes: bool) -> Self {
+        self.layers = yes;
+        self
+    }
+}
+
+/// What a [`prune`] removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Pruned {
+    /// Roots.
+    pub roots: usize,
+    /// Other files: blobs (layers, manifests, configs) and what was left
+    /// half written.
+    pub blobs: usize,
+    /// The bytes they held.
+    pub bytes: u64,
+}
+
+/// Remove from `cache_dir` what `opts` says, and what nothing there needs:
+/// blobs no remaining root was made from or is found by (a layer, the root's
+/// manifest, its config, the indexes that name it), and downloads and roots
+/// left half written. A root that stays keeps what starting it without the
+/// network takes ([`cached_image_platform`]).
+///
+/// Another process may be pulling into the same cache: unless
+/// [`PruneOptions::all`], a file no root accounts for is removed only once it
+/// is an hour old.
+///
+/// # Errors
+/// Reading the cache directory, or removing from it.
+pub fn prune(cache_dir: &Path, opts: PruneOptions) -> std::io::Result<Pruned> {
+    let mut done = Pruned::default();
+    let remove = |path: &Path, done: &mut Pruned, root: bool| -> std::io::Result<()> {
+        let size = std::fs::metadata(path).map_or(0, |m| m.len());
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            // Somebody else's prune got there.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        done.bytes += size;
+        if root {
+            done.roots += 1;
+        } else {
+            done.blobs += 1;
+        }
+        Ok(())
+    };
+    let old = |entry: &std::fs::DirEntry| {
+        entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_none_or(|age| age >= USE_GRAIN)
+    };
+    // Roots: those asked to go, and those not whole.
+    let mut kept = Vec::new();
+    for root in cached_roots(cache_dir)? {
+        let unused = opts.unused_for.is_some_and(|age| {
+            root.last_used
+                .and_then(|t| t.elapsed().ok())
+                .is_none_or(|idle| idle >= age)
+        });
+        if opts.all || !root.whole || unused {
+            remove(&root.path, &mut done, true)?;
+            let _ = std::fs::remove_file(names_path(&root.path));
+        } else {
+            kept.push(root);
+        }
+    }
+    let blobs = cache_dir.join("blobs").join("sha256");
+    let entries = read_dir(&blobs)?;
+    // What the roots that stay were made from…
+    let hex_of = |d: &str| d.strip_prefix("sha256:").map(str::to_string);
+    let mut needed = std::collections::BTreeSet::new();
+    for root in &kept {
+        needed.extend(hex_of(&root.manifest_digest));
+        if !opts.layers {
+            needed.extend(root.layers.iter().filter_map(|l| hex_of(l)));
+        }
+    }
+    // … and are found by: a manifest's config, and the indexes that name a
+    // manifest (or an index) that is needed. Both are small JSON files.
+    let mut documents = Vec::new();
+    for entry in &entries {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') || entry.metadata().map_or(u64::MAX, |m| m.len()) > MAX_DOCUMENT {
+            continue;
+        }
+        let Some(doc) = read_json(&entry.path()) else {
+            continue;
+        };
+        let named = |v: &crate::oci::json::Value| v.str_at("digest").and_then(hex_of);
+        documents.push((
+            name,
+            doc.get("config").and_then(named),
+            doc.get("manifests")
+                .map(|m| m.as_array().iter().filter_map(named).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        ));
+    }
+    loop {
+        let before = needed.len();
+        for (name, config, manifests) in &documents {
+            if needed.contains(name) {
+                needed.extend(config.clone());
+            } else if manifests.iter().any(|m| needed.contains(m)) {
+                needed.insert(name.clone());
+            }
+        }
+        if needed.len() == before {
+            break;
+        }
+    }
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // A download in progress has another name until it is whole.
+        let partial = name.starts_with('.');
+        if (partial || !needed.contains(name.as_ref())) && (old(&entry) || (opts.all && !partial)) {
+            remove(&entry.path(), &mut done, false)?;
+        }
+    }
+    for entry in read_dir(&cache_dir.join("roots"))? {
+        if entry.file_name().to_string_lossy().starts_with('.') && old(&entry) {
+            remove(&entry.path(), &mut done, false)?;
+        }
+    }
+    // Records of roots that are gone.
+    for entry in read_dir(&cache_dir.join("names"))? {
+        let root = root_path(cache_dir, &entry.file_name().to_string_lossy());
+        if !root.exists() && (opts.all || old(&entry)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(done)
+}
+
+/// No manifest, index or config is larger than this.
+const MAX_DOCUMENT: u64 = 16 << 20;
+
+/// The JSON object in the file at `path`, if it holds one.
+fn read_json(path: &Path) -> Option<crate::oci::json::Value> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    // A layer is told from its first byte, unread.
+    let mut first = [0u8; 1];
+    file.read_exact(&mut first).ok()?;
+    if first != *b"{" {
+        return None;
+    }
+    let mut body = first.to_vec();
+    file.take(MAX_DOCUMENT).read_to_end(&mut body).ok()?;
+    crate::oci::json::parse(&body).ok()
 }
 
 #[cfg(test)]
@@ -775,6 +1098,166 @@ mod tests {
         check_root(pull_it().unwrap().open().unwrap(), "amd64");
         assert_eq!(std::fs::read(&root).unwrap(), whole);
         assert!(srv.take_log().iter().any(|p| p.starts_with("/cdn/")));
+    }
+
+    /// Make the file at `path` look `secs` old.
+    fn age(path: &Path, secs: u64) {
+        let then = SystemTime::now() - Duration::from_secs(secs);
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(then).unwrap();
+    }
+
+    #[test]
+    fn a_cache_lists_its_roots_and_prunes_what_none_needs() {
+        let (srv, _tamper, reference) = http_registry();
+        let cache = TempDir::new("prune");
+        assert!(cached_roots(&cache.0).unwrap().is_empty(), "no cache yet");
+        assert_eq!(
+            prune(&cache.0, PruneOptions::default()).unwrap(),
+            Pruned::default()
+        );
+        let pull_for = |arch| pull_image(&reference, arch, &cache.0, PullOptions::default());
+        let amd = pull_for(Arch::X86_64).unwrap();
+        let arm = pull_for(Arch::Aarch64).unwrap();
+        // Asked for again under the tag: one more name for the same root.
+        let tag = reference.split('@').next().unwrap().to_string() + ":1.0";
+        pull_image(&tag, Arch::X86_64, &cache.0, PullOptions::default()).unwrap();
+        pull_for(Arch::X86_64).unwrap();
+
+        let roots = cached_roots(&cache.0).unwrap();
+        assert_eq!(roots.len(), 2);
+        let root_of = |roots: &[CachedRoot], p: &Pulled| {
+            roots
+                .iter()
+                .find(|r| r.manifest_digest == p.manifest_digest)
+                .cloned()
+                .unwrap()
+        };
+        let listed = root_of(&roots, &amd);
+        assert!(listed.whole);
+        assert_eq!(listed.path, amd.path);
+        assert_eq!(listed.size, std::fs::metadata(&amd.path).unwrap().len());
+        assert_eq!(listed.layers, image().amd64_layers);
+        assert_eq!(
+            listed.names,
+            [
+                format!("{reference} linux/amd64"),
+                format!("{tag} linux/amd64")
+            ]
+        );
+        assert!(listed.last_used.is_some());
+        assert_eq!(
+            root_of(&roots, &arm).names,
+            [format!("{reference} linux/arm64")]
+        );
+
+        // Nothing is spare: a prune removes nothing, however old it all is.
+        let blobs = cache.0.join("blobs/sha256");
+        let all_blobs = files(&blobs);
+        for b in &all_blobs {
+            age(&blobs.join(b), 7200);
+        }
+        assert_eq!(
+            prune(&cache.0, PruneOptions::default()).unwrap(),
+            Pruned::default()
+        );
+        assert_eq!(files(&blobs), all_blobs);
+
+        // Spare: a blob of no root, a download and a root left half written.
+        // Fresh ones may be another pull's; old ones go.
+        let spare = [
+            blobs.join("f".repeat(64)),
+            blobs.join(".partial.1.0.part"),
+            cache.0.join("roots/.half.1.0.part"),
+        ];
+        for f in &spare {
+            std::fs::write(f, b"spare").unwrap();
+        }
+        assert_eq!(
+            prune(&cache.0, PruneOptions::default()).unwrap(),
+            Pruned::default()
+        );
+        for f in &spare {
+            age(f, 7200);
+        }
+        let done = prune(&cache.0, PruneOptions::default()).unwrap();
+        assert_eq!((done.roots, done.blobs, done.bytes), (0, 3, 15));
+        assert_eq!(files(&blobs), all_blobs);
+        assert_eq!(files(&cache.0.join("roots")).len(), 2);
+
+        // A root not used for a day goes, with what only it needed; the
+        // other still starts without the registry.
+        age(&names_path(&arm.path), 2 * 86400);
+        srv.take_log();
+        let day = PruneOptions::default().unused_for(Duration::from_hours(24));
+        let done = prune(&cache.0, day).unwrap();
+        // Its manifest, config and bottom layer: the top one is the other
+        // root's too.
+        assert_eq!((done.roots, done.blobs), (1, 3));
+        assert!(!arm.path.exists());
+        assert_eq!(files(&cache.0.join("names")).len(), 1);
+        let cached = || cached_image_platform(&reference, Platform::Amd64, &cache.0).unwrap();
+        check_root(cached().expect("still whole").open().unwrap(), "amd64");
+        assert!(
+            cached_image_platform(&reference, Platform::Arm64, &cache.0)
+                .unwrap()
+                .is_none()
+        );
+
+        // Without its layers it still starts; damaged, it can't be made
+        // again from here.
+        let done = prune(&cache.0, PruneOptions::default().layers(true)).unwrap();
+        assert_eq!((done.roots, done.blobs), (0, 2));
+        check_root(cached().expect("still whole").open().unwrap(), "amd64");
+        assert_eq!(srv.take_log(), Vec::<String>::new(), "nobody was asked");
+
+        // A root that isn't whole goes; everything does when asked.
+        std::fs::write(&arm.path, b"not a root").unwrap();
+        assert!(!cached_roots(&cache.0).unwrap().iter().all(|r| r.whole));
+        let done = prune(&cache.0, PruneOptions::default()).unwrap();
+        assert_eq!((done.roots, done.blobs), (1, 0));
+        std::fs::write(blobs.join("e".repeat(64)), b"fresh").unwrap();
+        let done = prune(&cache.0, PruneOptions::default().all(true)).unwrap();
+        assert_eq!(done.roots, 1);
+        assert!(cached_roots(&cache.0).unwrap().is_empty());
+        assert_eq!(files(&blobs), Vec::<String>::new());
+        assert_eq!(files(&cache.0.join("names")), Vec::<String>::new());
+        // And it can all be pulled again.
+        check_root(pull_for(Arch::X86_64).unwrap().open().unwrap(), "amd64");
+    }
+
+    #[test]
+    fn a_roots_names_are_a_short_list_of_plain_lines() {
+        let cache = TempDir::new("names");
+        let root = cache
+            .0
+            .join("roots")
+            .join(format!("{}.sqfs", "a".repeat(64)));
+        let names = || std::fs::read_to_string(names_path(&root)).unwrap_or_default();
+        note_use(&root, "bad\x1b[2Jname", Platform::Amd64);
+        note_use(&root, "two\nlines", Platform::Amd64);
+        assert_eq!(names(), "", "nothing a terminal would act on is kept");
+        for i in 0..MAX_NAMES + 3 {
+            note_use(&root, &format!("img:{i}"), Platform::Amd64);
+        }
+        let kept = names();
+        assert_eq!(kept.lines().count(), MAX_NAMES);
+        assert_eq!(kept.lines().next(), Some("img:3 linux/amd64"));
+        // The same name again changes nothing within the hour, and marks
+        // the use after it.
+        let path = names_path(&root);
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        note_use(&root, "img:5", Platform::Amd64);
+        assert_eq!(names(), kept);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before
+        );
+        age(&path, 7200);
+        note_use(&root, "img:5", Platform::Amd64);
+        assert_eq!(names(), kept);
+        let after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(after.elapsed().unwrap() < Duration::from_secs(600));
     }
 
     #[test]

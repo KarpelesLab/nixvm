@@ -72,8 +72,9 @@ pub(crate) mod test_server;
 mod verified;
 #[cfg(all(feature = "oci", feature = "fetch", not(target_arch = "wasm32")))]
 pub use pull::{
-    ALPINE, PullOptions, PullProgress, Pulled, cached_image_platform, pull, pull_image,
-    pull_image_platform, pull_platform,
+    ALPINE, CachedRoot, PruneOptions, Pruned, PullOptions, PullProgress, Pulled,
+    cached_image_platform, cached_roots, prune, pull, pull_image, pull_image_platform,
+    pull_platform,
 };
 
 /// A 64-digit hex SHA-256.
