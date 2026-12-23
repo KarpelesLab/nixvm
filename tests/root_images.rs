@@ -13,6 +13,10 @@
 //! * `the_persistent_upper_outlives_the_guest` needs `NIXVM_ALPINE_TAR` (an
 //!   uncompressed minirootfs `.tar`), as `tests/alpine_boot.rs`.
 //!
+//! * `real_tools_keep_file_times_and_flags` needs `NIXVM_PULL_IMAGE` and
+//!   `NIXVM_NET=host`: it installs coreutils, rsync, tar, make and e2fsprogs
+//!   from Alpine's repositories and runs `tests/root_images/filetools.sh`.
+//!
 //! The first and last skip themselves without these (CI checks they don't).
 
 #![cfg(feature = "fstool")]
@@ -133,6 +137,61 @@ fn a_pulled_image_boots() {
         );
         let out = run(root(), "make --version | head -n1");
         assert!(out.contains("GNU Make"), "make is still there: {out}");
+    }
+}
+
+/// Real tools on file times and flags, in the root's overlay (`/root`) and
+/// on tmpfs (`/tmp`): `stat`, `ls --full-time` and `touch -d` to the
+/// nanosecond, `cp -p`, `rsync -a` (which then finds nothing to send), a
+/// `tar` round trip, `find -newer` a nanosecond apart, `make` rebuilding
+/// after edits within the same second, and `chattr +i`/`+a` with `lsattr`
+/// and what an immutable and an append-only file refuse.
+///
+/// Needs an image to pull (`NIXVM_PULL_IMAGE`, as [`a_pulled_image_boots`])
+/// and the network for `apk add` (`NIXVM_NET=host`).
+#[cfg(feature = "images")]
+#[test]
+fn real_tools_keep_file_times_and_flags() {
+    nixvm::env::Env::from_process().install();
+    let (Ok(reference), Ok("host")) = (
+        std::env::var("NIXVM_PULL_IMAGE"),
+        std::env::var("NIXVM_NET").as_deref(),
+    ) else {
+        eprintln!("no NIXVM_PULL_IMAGE with NIXVM_NET=host; skipping the file tools test");
+        return;
+    };
+    let reference = if reference == "alpine" {
+        nixvm::image::ALPINE.to_string()
+    } else {
+        reference
+    };
+    let cache = TempDir::new("tools-cache");
+    let opts = nixvm::image::PullOptions::default();
+    let pulled = nixvm::image::pull_image(&reference, nixvm::Arch::X86_64, &cache.0, opts)
+        .expect("pull the image");
+    let lower = pulled.open().expect("open the root");
+    let root = Overlay::new(Box::new(lower), Box::new(nixvm::fs::TmpFs::new()));
+    let script = format!(
+        "apk add --no-progress -q coreutils rsync tar findutils make e2fsprogs-extra 2>&1 | tail -n 3\n\
+         cat > /tmp/filetools.sh <<'END-OF-TOOLS'\n{}\nEND-OF-TOOLS\n\
+         sh /tmp/filetools.sh /tmp /root",
+        include_str!("root_images/filetools.sh")
+    );
+    let out = run(Box::new(root), &script);
+    // Whole lines: the script's own text may be in the output too.
+    let lines = |want: &str| out.lines().filter(|l| l.trim_end() == want).count();
+    assert_eq!(lines("ALL OK"), 1, "{out}");
+    assert!(!out.lines().any(|l| l.starts_with("FAIL ")), "{out}");
+    // Both directories went through the whole list, flags included.
+    for part in [
+        "ok   touch -d + stat",
+        "ok   make after 5 sub-second edits",
+        "ok   rsync -a again sends nothing",
+        "ok   tar (pax) round trip file",
+        "ok   immutable refuses rm",
+        "ok   append-only refuses truncation",
+    ] {
+        assert_eq!(lines(part), 2, "{part}: {out}");
     }
 }
 

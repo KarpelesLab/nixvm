@@ -2068,6 +2068,9 @@ mod tests {
             .unwrap();
         let before = fs.stat("f").unwrap();
         let (nodes, next) = fs.snapshot_nodes().unwrap();
+        // Through the snapshot's encoding, as a file holds them.
+        let nodes: Vec<FsNode> =
+            crate::snapshot::rec::from_slice(&crate::snapshot::rec::to_vec(&nodes)).unwrap();
         let mut back = TmpFs::from_snapshot(&nodes, next).unwrap();
         let after = back.stat("f").unwrap();
         assert_eq!(after.atime, Time::new(1_000_000_000, 123_456_789));
