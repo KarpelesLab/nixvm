@@ -104,6 +104,11 @@ jobs:
       - name: Test (Darwin guests, unit tests)
         run: cargo test --features darwin --lib
 
+      # The native GPU backend. Its tests need a host EGL: they run in the
+      # `alpine` job's KVM leg, on Mesa's software renderer.
+      - name: Clippy (GPU, warnings denied)
+        run: cargo clippy --all-targets --features gpu -- -D warnings
+
   # Boots a real Alpine root image on each execution path. tests/alpine_boot.rs
   # skips itself without an image, so nothing else in CI runs these tests. KVM
   # and the interpreter behave differently enough to need separate runs: guests
@@ -192,8 +197,9 @@ jobs:
 
       # On KVM here, unlike the `test` job, whose runner has no access to /dev/kvm,
       # and on an aarch64 guest (the interpreter), built with a cross compiler.
-      # Also clang/lld for the Mach-O programs (lld's ld64.lld).
-      - name: Install an aarch64 cross compiler, a 32-bit libc (for ia32) and clang/lld (for 32-bit ARM and Darwin)
+      # Also clang/lld for the Mach-O programs (lld's ld64.lld) and Mesa's
+      # software GLES 3 (EGL without a GPU) for the GPU tests.
+      - name: Install an aarch64 cross compiler, a 32-bit libc (for ia32), clang/lld (for 32-bit ARM and Darwin) and a software GL
         if: matrix.backend == 'kvm'
         # gcc-multilib (which conflicts with the cross compiler) would also add
         # the /usr/include/asm link that -m32 builds find the x86 headers by.
@@ -205,7 +211,8 @@ jobs:
           test -s "$sources"
           apt=(sudo apt-get -o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
           "${apt[@]}" update
-          "${apt[@]}" install -y gcc-aarch64-linux-gnu libc6-dev-i386 "lib32gcc-$(gcc -dumpversion | cut -d. -f1)-dev" clang lld
+          "${apt[@]}" install -y gcc-aarch64-linux-gnu libc6-dev-i386 "lib32gcc-$(gcc -dumpversion | cut -d. -f1)-dev" clang lld \
+            libegl1 libgles2 libgl1-mesa-dri
           [ -e /usr/include/asm ] || sudo ln -s x86_64-linux-gnu/asm /usr/include/asm
 
       # 32-bit ARM ones too: built by clang/lld against Alpine's armv7 musl
@@ -327,6 +334,24 @@ jobs:
           # Expected: the tests that want a macOS root, which has no public image.
           if grep 'skipping' darwin.log | grep -v 'NIXVM_DARWIN_ROOT names no extracted macOS root'; then
             echo '::error::a Darwin program was not built or not run'
+            exit 1
+          fi
+
+      # The virtual GPU on Mesa's software renderer, the runner having no GPU:
+      # every unit test with the feature on, then, with their output, the ones
+      # of the GPU itself (some render through the host's EGL) and a guest's
+      # virgl buffer composited on the display (tests/gpu_display.rs).
+      - name: Run the GPU tests on Mesa's software renderer
+        if: matrix.backend == 'kvm'
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -o pipefail
+          cargo test --features gpu --lib
+          cargo test --features gpu --lib -- --nocapture gpu:: kernel::drm display::gl 2>&1 | tee gpu.log
+          cargo test --features gpu --test gpu_display -- --nocapture 2>&1 | tee -a gpu.log
+          if grep -q 'skipping' gpu.log; then
+            echo '::error::a GPU test skipped itself'
             exit 1
           fi
 
