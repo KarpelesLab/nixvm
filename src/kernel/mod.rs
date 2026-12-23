@@ -4548,6 +4548,28 @@ impl Kernel {
                 self.die_of_signal(cx, SIGILL as u32, mem);
                 Serviced::Ended
             }
+            Exit::PacFail { pc, key } => {
+                // A pointer's authentication failed: Linux's SIGILL, Darwin's
+                // SIGBUS (`signal::Fault::pac_fail`).
+                #[cfg(feature = "darwin")]
+                let darwin = cx.cur.darwin.is_some();
+                #[cfg(not(feature = "darwin"))]
+                let darwin = false;
+                let fault = signal::Fault::pac_fail(darwin, pc, key as u64);
+                if let Some(s) = self.ptrace_fault(cx, &fault, vcpu, mem) {
+                    return s;
+                }
+                if self.deliver_fault_signal(cx, fault, vcpu, mem) {
+                    return Serviced::Resume;
+                }
+                if self.fault_snapshot_wanted(cx, &fault, pc) {
+                    return Serviced::Blocked;
+                }
+                let what = format!("pointer authentication failure ({key:?} key) at {pc:#x}");
+                self.report_fault(cx, fault.sig as u32, what, vcpu, mem);
+                self.die_of_signal(cx, fault.sig as u32, mem);
+                Serviced::Ended
+            }
             Exit::ArithmeticFault { pc, code, vector } => {
                 let fault = signal::Fault::fpe(pc, code, vector);
                 if let Some(s) = self.ptrace_fault(cx, &fault, vcpu, mem) {

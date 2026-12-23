@@ -382,8 +382,20 @@ mod tests {
         );
         assert_eq!(v.reg(2), ptr, "authenticated");
         assert_eq!(v.reg(3), 0xfeed, "TPIDRRO_EL0");
-        let by_signer = crate::vcpu::pac_sign(keys, crate::vcpu::PacKey::Ia, &[(ptr, 42)]).unwrap();
+        let cpu = v.pac_cpu().expect("an HVF vcpu's algorithm is the host's");
+        assert_eq!(cpu, crate::vcpu::PacCpu::Hvf);
+        let by_signer =
+            crate::vcpu::pac_sign(cpu, keys, crate::vcpu::PacKey::Ia, &[(ptr, 42)]).unwrap();
         assert_eq!(by_signer, [signed], "the signer agrees with the task");
+        // Apple's algorithm is not the architected one a software CPU has.
+        let qarma = crate::vcpu::pac_sign(
+            crate::vcpu::PacCpu::Rsemu,
+            keys,
+            crate::vcpu::PacKey::Ia,
+            &[(ptr, 42)],
+        )
+        .unwrap();
+        assert_ne!(qarma, [signed], "each CPU signs with its own algorithm");
 
         let mut mem = guest(&code, Prot::rx());
         let mut v = backend.new_vcpu(BASE, BASE + 0x8000).unwrap();

@@ -14,8 +14,8 @@
 //! Slid pages are made as they are first touched — by the task or by the
 //! kernel reading through the mapping — not when the cache is mapped: a
 //! macOS 26 cache slides over half a gigabyte, of which a program touches a
-//! few hundred pages. Signing needs the CPU ([`crate::vcpu::pac_sign`]); the
-//! cache is slid at 0 (nixvm gives no ASLR).
+//! few hundred pages. Signing is by the algorithm of the CPU the tasks run on
+//! ([`crate::vcpu::pac_sign`]); the cache is slid at 0 (nixvm gives no ASLR).
 
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ use crate::fs::PageSource;
 use crate::kernel::Fd;
 use crate::vcpu::filemap::{FileMap, FileObj};
 use crate::vcpu::mem::PAGE_SIZE;
-use crate::vcpu::{GuestMemory, PacKey, PauthKeys, Prot, Vcpu};
+use crate::vcpu::{GuestMemory, PacCpu, PacKey, PauthKeys, Prot, Vcpu};
 
 /// The most files and mappings one `shared_region_map_and_slide_2_np` may
 /// name (XNU's `SFM_MAX`-like bounds; a macOS 26 cache has 82 files).
@@ -86,9 +86,10 @@ struct SlidSource {
     info: SlideInfo,
     /// Where the mapping is in every process.
     addr: u64,
-    /// The keys its authenticated pointers are signed with (`None`: not
-    /// signed, for tasks without pointer authentication).
-    keys: Option<PauthKeys>,
+    /// The CPU and keys its authenticated pointers are signed with: those
+    /// of the tasks that map it (`None`: not signed, for tasks without
+    /// pointer authentication).
+    keys: Option<(PacCpu, PauthKeys)>,
 }
 
 impl std::fmt::Debug for SlidSource {
@@ -137,7 +138,7 @@ impl PageSource for SlidSource {
             let base = k * ps as usize;
             auth.extend(page_auth.iter().map(|p| (base, *p)));
         }
-        if let Some(keys) = self.keys {
+        if let Some((cpu, keys)) = self.keys {
             for key in [PacKey::Ia, PacKey::Ib, PacKey::Da, PacKey::Db] {
                 let these: Vec<_> = auth.iter().filter(|(_, p)| p.key == key).collect();
                 if these.is_empty() {
@@ -146,7 +147,7 @@ impl PageSource for SlidSource {
                 let pairs: Vec<(u64, u64)> =
                     these.iter().map(|(_, p)| (p.value, p.modifier)).collect();
                 let signed =
-                    crate::vcpu::pac_sign(keys, key, &pairs).map_err(std::io::Error::other)?;
+                    crate::vcpu::pac_sign(cpu, keys, key, &pairs).map_err(std::io::Error::other)?;
                 for ((base, p), v) in these.iter().zip(signed) {
                     let at = base + p.offset;
                     span[at..at + 8].copy_from_slice(&v.to_le_bytes());
@@ -249,9 +250,13 @@ impl Kernel {
             })
             .collect();
         // The keys the slid pointers are signed with: the shared region's,
-        // which an arm64e task has (`crate::darwin::process_keys`). An arm64
-        // task, signing return addresses only, takes them unsigned.
-        let keys = (kind == SIGNED).then(crate::darwin::shared_region_keys);
+        // which an arm64e task has (`crate::darwin::process_keys`), by the
+        // algorithm of the CPU the VM's tasks run on. An arm64 task, signing
+        // return addresses only, takes them unsigned.
+        let keys = match (kind == SIGNED, vcpu.pac_cpu()) {
+            (true, Some(cpu)) => Some((cpu, crate::darwin::shared_region_keys())),
+            _ => None,
+        };
         let mut out = Vec::new();
         let mut next = 0usize;
         for f in files.chunks(12) {
@@ -294,7 +299,7 @@ impl Kernel {
         cx: &mut ServiceCtx,
         fd: i32,
         these: &[Mapping],
-        keys: Option<PauthKeys>,
+        keys: Option<(PacCpu, PauthKeys)>,
         mem: &GuestMemory,
     ) -> Result<Vec<RegionMap>, Errno> {
         let path = match cx.cur.fds.get(fd) {

@@ -135,6 +135,13 @@ pub enum Exit {
     /// answers with `SIGTRAP` — `TRAP_TRACE` for a step, `TRAP_HWBKPT` for a
     /// match.
     DebugTrap { pc: u64, dr6: u64 },
+    /// A pointer failed its authentication at the instruction at `pc`, which
+    /// used `key`: arm64's PAC Fail exception (FEAT_FPAC; a CPU without it
+    /// leaves a pointer no access succeeds through instead, a
+    /// [`Exit::MemFault`] later). Linux answers with `SIGILL`
+    /// (`ILL_ILLOPN`, `si_addr` = `pc`), XNU with `EXC_BAD_ACCESS`
+    /// (`EXC_ARM_PAC_FAIL`), a `SIGBUS`.
+    PacFail { pc: u64, key: PacKey },
     /// The host asked the vcpu to stop (another thread wants to run, or a
     /// deadline/signal fired). The kernel decides what to do next.
     Interrupted,
@@ -226,6 +233,22 @@ pub enum PacKey {
     Da = 2,
     /// `DB`.
     Db = 3,
+    /// `GA`: the generic key. Not a pointer's: `PACGA`'s 32-bit code of a
+    /// value and a modifier, in the result's upper half.
+    Ga = 4,
+}
+
+/// Whose algorithm computes a task's pointer-authentication codes: the CPU
+/// the task runs on ([`Vcpu::pac_cpu`]), whatever the host is. A task on a
+/// software CPU is signed for with that CPU's algorithm on a Mac too, and
+/// one on the Mac's own cores with theirs ([`pac_sign`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PacCpu {
+    /// The host's cores under Hypervisor.framework: Apple's own algorithm,
+    /// which only those cores compute.
+    Hvf,
+    /// rsemu's AArch64 core: the architected QARMA5.
+    Rsemu,
 }
 
 /// Something that interrupts a vcpu running on another host thread, so it
@@ -411,7 +434,14 @@ pub trait Vcpu: Send {
 
     /// Whether [`Vcpu::set_pauth`] can turn pointer authentication on here.
     fn pauth_capable(&self) -> bool {
-        false
+        self.pac_cpu().is_some()
+    }
+
+    /// The CPU whose algorithm this thread's `PAC*` and `AUT*` instructions
+    /// compute, where [`Vcpu::set_pauth`] can turn them on: what the kernel
+    /// signs the pointers it makes for the task with ([`pac_sign`]).
+    fn pac_cpu(&self) -> Option<PacCpu> {
+        None
     }
 
     /// The keys [`Vcpu::set_pauth`] turned pointer authentication on with,
@@ -725,22 +755,28 @@ pub trait Backend {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod hvf;
 
-/// Sign each `(value, modifier)` of `pairs` with `key` of `keys`, as a task's
-/// EL0 `PAC*` instruction would with those keys ([`Vcpu::set_pauth`]): on the
-/// CPU, the only place the algorithm is (Apple's cores have their own). For
-/// pointers the kernel makes for a task, such as the shared cache's.
+/// Sign each `(value, modifier)` of `pairs` with `key` of `keys`, as the EL0
+/// `PAC*` instruction of a task on `cpu` would with those keys
+/// ([`Vcpu::set_pauth`], [`Vcpu::pac_cpu`]). For pointers the kernel makes
+/// for a task, such as the shared cache's. The algorithm is the one of the
+/// CPU the task runs on: rsemu's core computes the architected QARMA5
+/// ([`rsemu::pac_sign`]); Apple's cores have their own, which nixvm has the
+/// CPU itself compute (`hvf::pac`).
 ///
 /// # Errors
-/// No CPU here authenticates pointers, or the one that does couldn't run.
-pub fn pac_sign(keys: PauthKeys, key: PacKey, pairs: &[(u64, u64)]) -> Result<Vec<u64>, String> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        hvf::pac::sign(keys, key, pairs)
-    }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    {
-        let _ = (keys, key, pairs);
-        Err("no CPU here authenticates pointers".into())
+/// `cpu` isn't one this host has, or it couldn't run.
+pub fn pac_sign(
+    cpu: PacCpu,
+    keys: PauthKeys,
+    key: PacKey,
+    pairs: &[(u64, u64)],
+) -> Result<Vec<u64>, String> {
+    match cpu {
+        PacCpu::Rsemu => Ok(rsemu::pac_sign(keys, key, pairs)),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        PacCpu::Hvf => hvf::pac::sign(keys, key, pairs),
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        PacCpu::Hvf => Err("no Hypervisor.framework CPU here to sign pointers".into()),
     }
 }
 

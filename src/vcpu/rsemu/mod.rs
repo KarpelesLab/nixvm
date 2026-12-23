@@ -74,7 +74,8 @@ use rsemu_cpu_arm::a64::sysreg::{El, SysRegs};
 use rsemu_cpu_arm::a64::{Config, Cpu, pac};
 
 use super::{
-    Backend, CpuFeatures, Exit, GuestMemory, Kick, PacKey, PauthKeys, PtFormat, Vcpu, VcpuError,
+    Backend, CpuFeatures, Exit, GuestMemory, Kick, PacCpu, PacKey, PauthKeys, PtFormat, Vcpu,
+    VcpuError,
 };
 use crate::abi::Arch;
 use crate::vcpu::ctrl;
@@ -136,6 +137,7 @@ mod ec {
     pub const UNKNOWN: u64 = 0x00;
     pub const WFX: u64 = 0x01;
     pub const SYSREG: u64 = 0x18;
+    pub const PAC_FAIL: u64 = 0x1C;
     pub const IABT_LOWER: u64 = 0x20;
     pub const IABT_SAME: u64 = 0x21;
     pub const PC_ALIGN: u64 = 0x22;
@@ -193,6 +195,12 @@ impl Backend for RsemuBackend {
             Arch::Aarch64 => features(),
             Arch::X86_64 => x86::features(),
         }
+    }
+
+    /// The AArch64 core authenticates pointers (QARMA5), for a task given
+    /// keys.
+    fn pauth(&self) -> bool {
+        self.guest == Arch::Aarch64
     }
 }
 
@@ -254,6 +262,14 @@ pub fn pac_sign(keys: PauthKeys, key: PacKey, pairs: &[(u64, u64)]) -> Vec<u64> 
         PacKey::Ib => (keys.ib, false),
         PacKey::Da => (keys.da, true),
         PacKey::Db => (keys.db, true),
+        // `PACGA`: a code of the value, not the value signed; no enable
+        // bit turns it off.
+        PacKey::Ga => {
+            return pairs
+                .iter()
+                .map(|&(value, modifier)| pac::pacga(value, modifier, pac_key(keys.ga)))
+                .collect();
+        }
     };
     let off = keys.rop_only && key != PacKey::Ib;
     pairs
@@ -472,6 +488,17 @@ impl RsemuVcpu {
                 }
                 Exit::IllegalInstruction { pc }
             }
+            // An authentication that failed (FEAT_FPAC): the syndrome says
+            // which key, bit 1 a data key and bit 0 a B key.
+            ec::PAC_FAIL => Exit::PacFail {
+                pc,
+                key: match iss & 3 {
+                    0 => PacKey::Ia,
+                    1 => PacKey::Ib,
+                    2 => PacKey::Da,
+                    _ => PacKey::Db,
+                },
+            },
             _ => Exit::IllegalInstruction { pc },
         })
     }
@@ -809,11 +836,9 @@ impl Vcpu for RsemuVcpu {
     /// The core signs and authenticates with `keys` from here on. An
     /// AArch32 task has no pointer authentication.
     ///
-    /// [`Vcpu::pauth_capable`] and [`Backend::pauth`] still answer no, so
-    /// nothing asks yet: a kernel that loads arm64e code on this backend
-    /// must sign the pointers it makes for the task with this core's
-    /// algorithm ([`pac_sign`]), not the host CPU's
-    /// ([`crate::vcpu::pac_sign`]).
+    /// The pointers the kernel makes for the task are signed with this
+    /// core's algorithm ([`pac_sign`], which [`crate::vcpu::pac_sign`]
+    /// calls for [`PacCpu::Rsemu`]), on any host.
     fn set_pauth(&mut self, keys: Option<PauthKeys>) -> bool {
         if keys.is_some() && self.a32.is_some() {
             return false;
@@ -822,6 +847,10 @@ impl Vcpu for RsemuVcpu {
         self.pauth = keys;
         // `load_pauth` wrote the system registers, which drops the TLB.
         true
+    }
+
+    fn pac_cpu(&self) -> Option<PacCpu> {
+        self.a32.is_none().then_some(PacCpu::Rsemu)
     }
 
     fn pauth_keys(&self) -> Option<PauthKeys> {
@@ -1212,7 +1241,10 @@ mod tests {
         vcpu.set_reg(0, signed);
         assert_eq!(
             run(&mut *vcpu, &mut mem),
-            Exit::IllegalInstruction { pc: CODE + 24 }
+            Exit::PacFail {
+                pc: CODE + 24,
+                key: PacKey::Ia
+            }
         );
 
         // Return addresses only: the B instruction key signs, the others
@@ -1234,6 +1266,162 @@ mod tests {
         start(&mut *vcpu);
         assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
         assert_eq!((vcpu.reg(0), vcpu.reg(2)), (ptr, data));
+    }
+
+    /// The kernel's signer ([`crate::vcpu::pac_sign`], for the CPU the vcpu
+    /// says it is) and the core's own instructions agree, for each of the
+    /// five keys, with a modifier and without: what the core signs is what
+    /// the kernel signs, what the kernel signed the core authenticates — as
+    /// a value (`AUT*`), a branch target (`BLRAAZ`), a return address
+    /// (`RETAB`) and a load address (`LDRAA`) — and a pointer signed for
+    /// another modifier fails, naming its key.
+    #[test]
+    fn the_kernels_signer_and_the_cores_instructions_agree() {
+        use crate::vcpu::pac_sign as kernel_sign;
+        // `PAC* Xd, Xn`, `AUT* Xd, Xn`, `PAC*Z* Xd`, `AUT*Z* Xd`: IA, IB,
+        // DA, DB.
+        const PAC: [u32; 4] = [0xDAC1_0000, 0xDAC1_0400, 0xDAC1_0800, 0xDAC1_0C00];
+        const AUT: [u32; 4] = [0xDAC1_1000, 0xDAC1_1400, 0xDAC1_1800, 0xDAC1_1C00];
+        const PACZ: [u32; 4] = [0xDAC1_23E0, 0xDAC1_27E0, 0xDAC1_2BE0, 0xDAC1_2FE0];
+        const AUTZ: [u32; 4] = [0xDAC1_33E0, 0xDAC1_37E0, 0xDAC1_3BE0, 0xDAC1_3FE0];
+        let mov = |d: u32, m: u32| 0xAA00_03E0 | m << 16 | d;
+        let keys = PauthKeys {
+            ia: 0x0123_4567_89ab_cdef_0f1e_2d3c_4b5a_6978,
+            ib: 0x1111_2222_3333_4444_5555_6666_7777_8888,
+            da: 0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000,
+            db: 0xfedc_ba98_7654_3210_0011_2233_4455_6677,
+            ga: 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100,
+            rop_only: false,
+        };
+        let sign = |cpu, keys, key, ptr, modifier| {
+            kernel_sign(cpu, keys, key, &[(ptr, modifier)]).unwrap()[0]
+        };
+        let address_keys = [PacKey::Ia, PacKey::Ib, PacKey::Da, PacKey::Db];
+        for (k, key) in address_keys.into_iter().enumerate() {
+            let code = [
+                mov(4, 0),
+                PAC[k] | 1 << 5 | 4, // pac* x4, x1
+                mov(5, 0),
+                PACZ[k] | 5, // pac*z* x5
+                mov(6, 2),
+                AUT[k] | 1 << 5 | 6, // aut* x6, x1
+                mov(7, 3),
+                AUTZ[k] | 7, // aut*z* x7
+                SVC,
+                AUT[k] | 1 << 5 | 3, // aut* x3, x1: signed for no modifier
+                SVC,
+            ];
+            let (mut mem, mut vcpu) = guest(&code);
+            assert!(vcpu.set_pauth(Some(keys)));
+            let cpu = vcpu.pac_cpu().expect("the AArch64 core authenticates");
+            assert_eq!(cpu, PacCpu::Rsemu);
+            let data = matches!(key, PacKey::Da | PacKey::Db);
+            let mut cases = vec![
+                (0x0000_7fff_1234_5678_u64, 0xdead_beef_0bad_f00d_u64),
+                (0x0000_0001_8000_4000, 1),
+                (0x0000_0000_0001_0000, u64::MAX),
+            ];
+            if data {
+                // A data pointer's top byte is a tag: it stays (an
+                // instruction pointer's is part of its code).
+                cases.push((0xab00_0000_0002_0000, 0x77));
+            }
+            for (ptr, modifier) in cases {
+                let with = sign(cpu, keys, key, ptr, modifier);
+                let without = sign(cpu, keys, key, ptr, 0);
+                assert_ne!(with, ptr, "{key:?}: signed");
+                assert_ne!(with, without, "{key:?}: the modifier counts");
+                if data {
+                    assert_eq!(with >> 56, ptr >> 56, "{key:?}: the tag");
+                }
+                assert_eq!(with & 0x0000_ffff_ffff_ffff, ptr & 0x0000_ffff_ffff_ffff);
+                vcpu.set_pc(CODE);
+                for (r, v) in [(0, ptr), (1, modifier), (2, with), (3, without)] {
+                    vcpu.set_reg(r, v);
+                }
+                assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+                assert_eq!(vcpu.reg(4), with, "{key:?}: the core signs as the kernel");
+                assert_eq!(vcpu.reg(5), without, "{key:?}: with no modifier too");
+                assert_eq!(vcpu.reg(6), ptr, "{key:?}: the kernel's is authentic");
+                assert_eq!(vcpu.reg(7), ptr, "{key:?}: with no modifier too");
+                // (The syscall's result goes in x0; x3 is as it was.)
+                vcpu.set_syscall_ret(0);
+                assert_eq!(
+                    run(&mut *vcpu, &mut mem),
+                    Exit::PacFail { pc: CODE + 36, key },
+                    "{key:?}: another modifier's signature fails"
+                );
+            }
+            // Return addresses only: the kernel leaves alone what the core
+            // leaves alone.
+            let rop = PauthKeys {
+                rop_only: true,
+                ..keys
+            };
+            assert!(vcpu.set_pauth(Some(rop)));
+            let (ptr, modifier) = (0x0000_7fff_1234_5678_u64, 5);
+            let with = sign(cpu, rop, key, ptr, modifier);
+            let without = sign(cpu, rop, key, ptr, 0);
+            assert_eq!(with != ptr, key == PacKey::Ib, "{key:?} under rop_only");
+            vcpu.set_pc(CODE);
+            for (r, v) in [(0, ptr), (1, modifier), (2, with), (3, without)] {
+                vcpu.set_reg(r, v);
+            }
+            assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+            assert_eq!((vcpu.reg(4), vcpu.reg(5)), (with, without), "{key:?}");
+            assert_eq!((vcpu.reg(6), vcpu.reg(7)), (ptr, ptr), "{key:?}");
+        }
+
+        // The generic key: `PACGA`'s code is the kernel's.
+        // pacga x4, x0, x1; pacga x5, x0, x2; svc #0
+        let (mut mem, mut vcpu) = guest(&[0x9AC1_3004, 0x9AC2_3005, SVC]);
+        assert!(vcpu.set_pauth(Some(keys)));
+        let cpu = vcpu.pac_cpu().unwrap();
+        for (value, modifier) in [(0x0123_4567_89ab_cdef_u64, 0x42_u64), (u64::MAX, 1 << 63)] {
+            let with = sign(cpu, keys, PacKey::Ga, value, modifier);
+            let without = sign(cpu, keys, PacKey::Ga, value, 0);
+            assert_eq!(with & 0xffff_ffff, 0, "the code is the upper half");
+            assert_ne!(with, 0);
+            assert_ne!(with, without);
+            vcpu.set_pc(CODE);
+            for (r, v) in [(0, value), (1, modifier), (2, 0)] {
+                vcpu.set_reg(r, v);
+            }
+            assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+            assert_eq!((vcpu.reg(4), vcpu.reg(5)), (with, without), "pacga");
+            // No enable bit turns the generic key off.
+            let rop = PauthKeys {
+                rop_only: true,
+                ..keys
+            };
+            assert_eq!(sign(cpu, rop, PacKey::Ga, value, modifier), with);
+        }
+
+        // What the kernel signed, as the combined instructions take it: a
+        // call through a signed pointer, a return to a signed address, a
+        // load through a signed data pointer.
+        let code = [
+            0xD63F_085F, // blraaz x2
+            0xF820_0484, // ldraa x4, [x4]
+            SVC,
+            mov(9, 30),
+            mov(30, 3),
+            0xD65F_0FFF, // retab
+        ];
+        let (mut mem, mut vcpu) = guest(&code);
+        assert!(vcpu.set_pauth(Some(keys)));
+        mem.write(DATA, &0x1122_3344_5566_7788_u64.to_le_bytes())
+            .unwrap();
+        let target = sign(cpu, keys, PacKey::Ia, CODE + 12, 0);
+        let back = sign(cpu, keys, PacKey::Ib, CODE + 4, STACK);
+        let data = sign(cpu, keys, PacKey::Da, DATA, 0);
+        for (r, v) in [(2, target), (3, back), (4, data)] {
+            vcpu.set_reg(r, v);
+        }
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        assert_eq!(vcpu.reg(9), CODE + 4, "blraaz went to the signed target");
+        assert_eq!(vcpu.reg(4), 0x1122_3344_5566_7788, "ldraa");
+        assert_eq!(vcpu.pc(), CODE + 8, "retab came back");
     }
 
     #[test]

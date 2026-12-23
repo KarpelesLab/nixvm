@@ -5,8 +5,8 @@
 //! the cache's pages in. Apple's cores compute pointer-authentication codes
 //! with their own algorithm, which nixvm couldn't (and shouldn't) redo in
 //! software; so it has the CPU do it: a small guest of its own — one code
-//! page, one buffer — runs `PACIA`/`PACIB`/`PACDA`/`PACDB` over a batch at
-//! EL0 with the keys asked for, on a host thread of its own (its `hv_vcpu`
+//! page, one buffer — runs `PACIA`/`PACIB`/`PACDA`/`PACDB` (or `PACGA`) over
+//! a batch at EL0 with the keys asked for, on a host thread of its own (its `hv_vcpu`
 //! never holds a task's registers). What it computes is exactly what the
 //! task's own `PAC*` instructions would with the same keys and the same
 //! translation regime (top-byte-ignore as [`HvfVcpu`] sets it for a task
@@ -36,17 +36,25 @@ const BATCH: usize = (BUF_LEN / 16) as usize;
 /// ```text
 /// loop: cbz  x1, done
 ///       ldp  x3, x4, [x0]
-///       pac* x3, x4
+///       pac* x3, x4      (the generic key: pacga x3, x3, x4)
 ///       str  x3, [x0], #16
 ///       sub  x1, x1, #1
 ///       b    loop
-/// done: svc  #0          (at CODE + 0x80)
+/// done: svc  #0          (at CODE + 0xA0)
 /// ```
 fn code() -> Vec<u8> {
-    const PAC: [u32; 4] = [0xDAC1_0083, 0xDAC1_0483, 0xDAC1_0883, 0xDAC1_0C83];
+    /// `PACIA`, `PACIB`, `PACDA`, `PACDB` and `PACGA`, in [`PacKey`]'s order.
+    const PAC: [u32; 5] = [
+        0xDAC1_0083,
+        0xDAC1_0483,
+        0xDAC1_0883,
+        0xDAC1_0C83,
+        0x9AC4_3063,
+    ];
+    const DONE: u32 = 0x20 * PAC.len() as u32;
     let mut words = Vec::new();
     for (k, pac) in PAC.iter().enumerate() {
-        let to_done = (0x80 - 0x20 * k as u32) / 4;
+        let to_done = (DONE - 0x20 * k as u32) / 4;
         words.extend([
             0xB400_0001 | to_done << 5, // cbz x1, done
             0xA940_1003,                // ldp x3, x4, [x0]

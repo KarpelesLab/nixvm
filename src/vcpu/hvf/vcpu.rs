@@ -868,6 +868,17 @@ impl HvfVcpu {
             },
             // `mrs`/`msr` of a register EL0 can't reach.
             0x18 => return self.sysreg_access(slot, esr),
+            // An authentication that failed, on a host CPU with FEAT_FPAC
+            // (one without leaves a pointer that faults when used).
+            0x1C => Exit::PacFail {
+                pc,
+                key: match iss & 3 {
+                    0 => crate::vcpu::PacKey::Ia,
+                    1 => crate::vcpu::PacKey::Ib,
+                    2 => crate::vcpu::PacKey::Da,
+                    _ => crate::vcpu::PacKey::Db,
+                },
+            },
             _ => Exit::IllegalInstruction { pc },
         })
     }
@@ -1125,8 +1136,8 @@ impl Vcpu for HvfVcpu {
         true
     }
 
-    fn pauth_capable(&self) -> bool {
-        super::pauth_supported()
+    fn pac_cpu(&self) -> Option<crate::vcpu::PacCpu> {
+        super::pauth_supported().then_some(crate::vcpu::PacCpu::Hvf)
     }
 
     fn pauth_keys(&self) -> Option<PauthKeys> {

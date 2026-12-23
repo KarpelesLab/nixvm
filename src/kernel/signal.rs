@@ -251,6 +251,23 @@ impl Fault {
         }
     }
 
+    /// A pointer that failed its authentication at `pc` (arm64's PAC Fail
+    /// exception, EC 0x1C, whose syndrome `iss` names the key). Linux:
+    /// `SIGILL`/`ILL_ILLOPN` at the instruction (`do_el0_fpac`). A Darwin
+    /// task (`darwin`): XNU raises `EXC_BAD_ACCESS` with `EXC_ARM_PAC_FAIL`,
+    /// which its BSD side turns into `SIGBUS` (`BUS_ADRALN`, as every
+    /// `SIGBUS` there); the address is the instruction's (XNU reports
+    /// whatever `FAR_EL1` last held).
+    pub(super) fn pac_fail(darwin: bool, pc: u64, iss: u64) -> Self {
+        Self {
+            sig: if darwin { SIGBUS } else { SIGILL },
+            code: if darwin { BUS_ADRALN } else { ILL_ILLOPN },
+            addr: pc,
+            esr: (0x1C << 26) | (1 << 25) | (iss & 3),
+            ..Self::default()
+        }
+    }
+
     /// An alignment fault at `addr`: `SIGBUS`/`BUS_ADRALN`. On arm64 the
     /// syndrome is the SP (EC 0x26) or PC (EC 0x22) alignment exception, or a
     /// data abort with the alignment FSC (0x21); x86-64 reports #AC (17).
