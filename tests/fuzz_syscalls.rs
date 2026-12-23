@@ -1161,3 +1161,73 @@ fn munmap_of_the_whole_address_space_is_quick() {
         assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 }
+
+/// `Kernel::pump` has no time budget, and a vcpu may have no timer to
+/// interrupt it (these don't; neither does one on wasm32 or with
+/// `NIXVM_QUANTUM_MS=0`). What ends a task's slice then is the kernel's own
+/// count, which took system calls only: a task that did nothing but fault,
+/// its handler run each time, kept the slice for good, and the VM's time
+/// limit, which the scheduler enforces between slices, never came.
+#[test]
+fn a_wall_time_limit_ends_a_guest_that_spins_without_a_timer() {
+    use nixvm::kernel::Pumped;
+    use nixvm::vcpu::Exit;
+    use std::time::{Duration, Instant};
+    /// What a task killed by the limit (`SIGKILL`) exits with.
+    const KILLED: i32 = 128 + 9;
+    for cfg in [X64, A64] {
+        let getpid = if cfg.arch == Arch::X86_64 { 39 } else { 172 };
+        // SIGSEGV's handler: SA_SIGINFO | SA_NODEFER (and SA_RESTORER).
+        let (handler, restorer) = (0x40_0800u64, 0x40_0a00u64);
+        let act = match cfg.arch {
+            Arch::X86_64 => [handler, 0x4400_0004, restorer, 0]
+                .map(u64::to_le_bytes)
+                .concat(),
+            Arch::Aarch64 => [handler, 0x4000_0004, 0].map(u64::to_le_bytes).concat(),
+        };
+        let fault = Exit::MemFault {
+            addr: HOLE,
+            write: true,
+        };
+        let spins = [
+            (None, Op::sys(0, getpid, [0; 6])),
+            (None, Op::leave(0, Exit::Interrupted)),
+            (
+                Some(sys(cfg, "RtSigaction", [11, SCRATCH, 0, 8, 0, 0]).poke(SCRATCH, &act)),
+                Op::leave(0, fault).sp(SCRATCH + 0x1_0000),
+            ),
+        ];
+        for (i, (first, spin)) in spins.into_iter().enumerate() {
+            // On a thread of its own, and without the watchdog: a pump that
+            // doesn't return fails this test, not the whole run.
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let cfg = Config {
+                    budget: u64::MAX,
+                    ..cfg
+                };
+                let tick = Arc::new(AtomicU64::new(0));
+                let mut m = Machine::new(cfg, Box::new(Spin(first, spin)), tick);
+                m.kernel.set_limits(nixvm::limits::Limits {
+                    kernel_memory: 64 << 20,
+                    tasks: 48,
+                    open_files: 512,
+                    disk_bytes: 16 << 20,
+                    cpu_time: None,
+                    wall_time: Some(Duration::from_millis(200)),
+                });
+                let t0 = Instant::now();
+                let r = m.kernel.pump();
+                let _ = tx.send((r.ok(), t0.elapsed()));
+            });
+            let (r, took) = rx
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("{cfg:?}, spin {i}: pump didn't return"));
+            assert_eq!(r, Some(Pumped::Exited(KILLED)), "{cfg:?}, spin {i}");
+            assert!(
+                took >= Duration::from_millis(200),
+                "{cfg:?}, spin {i}: {took:?}"
+            );
+        }
+    }
+}

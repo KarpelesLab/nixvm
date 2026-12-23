@@ -3847,6 +3847,9 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Result<bool, VcpuError> {
         let mut progressed = false;
+        // Exits this slice resumed the task from that weren't system calls,
+        // and whether that is as many as a quantum allows.
+        let (mut resumes, mut quantum_due) = (0u32, false);
         loop {
             // Charge this step's wall time (guest execution + syscall servicing)
             // to the task's CPU total — a blocked task ends its slice here and
@@ -3856,7 +3859,7 @@ impl Kernel {
             // Continued out of a stop in signal delivery: delivery goes on
             // before any user code runs (see `ProcInfo::signal_resume`).
             let resumed = cx.cur.signal_resume;
-            let exit = if resumed {
+            let exit = if resumed || std::mem::take(&mut quantum_due) {
                 Exit::Interrupted
             } else {
                 let t0 = stats::start();
@@ -3918,7 +3921,21 @@ impl Kernel {
                 {
                     return Ok(true);
                 }
-                Serviced::Resume => progressed = true,
+                Serviced::Resume => {
+                    progressed = true;
+                    // Exits a task is resumed from without a system call (a
+                    // fault the pager or its own handler took) don't count
+                    // toward the quantum below, and nothing pending is
+                    // delivered at them. Without a timer to interrupt it
+                    // (wasm32, `NIXVM_QUANTUM_MS=0`) a vcpu that only ever
+                    // faulted kept the slice for good, and with it the other
+                    // tasks, `pump`'s caller and the VM's time limits, whose
+                    // SIGKILL it never saw. After many of them the kernel
+                    // makes the interrupt itself: the next step is one.
+                    resumes += 1;
+                    quantum_due =
+                        self.slice_cap != 0 && resumes >= self.slice_cap.saturating_mul(16);
+                }
                 // A write that moved data before blocking made progress, even
                 // though the call hasn't returned: counting it as none let a
                 // sweep that ran the reader first, then this, call it a deadlock.
