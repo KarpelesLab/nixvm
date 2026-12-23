@@ -96,8 +96,11 @@ Signing costs: each `PACIASP`/`AUTIASP` pair is two QARMA5 computations
 in the core, about half a microsecond together on the machine this was
 measured on. A program that does nothing but call (a recursive Fibonacci
 built with `-mbranch-protection=pac-ret`) runs 2.3 times slower with keys
-than without; a userland whose packages are all built so pays some part
-of that on every call. `NIXVM_CPU=baseline` runs a guest without.
+than without. A userland whose packages are all built so pays some part
+of that on every call: Debian 13's (`perl`, `dpkg`, `apt-get`, `ls -lR`
+from the arm64 image) took about a quarter longer with keys than told of
+the portable CPU. `NIXVM_CPU=baseline` runs a guest without; Alpine's
+programs sign nothing and run as before.
 
 What a real macOS userland still wants of the core (rsemu-cpu-arm 0.4.16),
 found running a Mac's own on it:

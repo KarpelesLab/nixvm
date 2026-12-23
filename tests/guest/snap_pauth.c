@@ -102,7 +102,7 @@ int main(void) {
         return 7;
     }
     // One key off, for the snapshot to keep off.
-    prctl(PR_PAC_SET_ENABLED_KEYS, 1UL << 2, 0, 0, 0);
+    prctl(PR_PAC_SET_ENABLED_KEYS, 1UL << 2, 0UL, 0UL, 0UL);
     u64 before[4 * N + 1], after[4 * N + 1];
     sign_all(before);
 
@@ -117,7 +117,7 @@ int main(void) {
         u64 mine[4 * N + 1];
         sign_all(mine);
         printf("child: same=%d signing=%d enabled=%#x\n", !memcmp(mine, before, sizeof mine), signing(mine),
-               prctl(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0));
+               prctl(PR_PAC_GET_ENABLED_KEYS, 0UL, 0UL, 0UL, 0UL));
         fflush(stdout);
         _exit(5);
     }
@@ -126,7 +126,7 @@ int main(void) {
     u64 sum = deep(40);
     sign_all(after);
     printf("returned=%d same=%d signing=%d enabled=%#x\n", sum == 821, !memcmp(after, before, sizeof after),
-           signing(after), prctl(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0));
+           signing(after), prctl(PR_PAC_GET_ENABLED_KEYS, 0UL, 0UL, 0UL, 0UL));
     fflush(stdout);
     write(to_child[1], "x", 1);
     int st = 0;

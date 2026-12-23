@@ -152,6 +152,12 @@ static int signs(int k) {
     return 0;
 }
 
+// prctl's pointer-authentication options, every argument a long (the
+// library's takes them through `...`, where a bare 0 is an int).
+static long pac(long option, unsigned long a, unsigned long b, unsigned long c, unsigned long d) {
+    return prctl(option, a, b, c, d);
+}
+
 // A system call with no library around it.
 static long raw(long nr, long a, long b, long c) {
     register long x8 __asm__("x8") = nr;
@@ -171,6 +177,17 @@ PAC_RET static u64 fib(u64 n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 
 static volatile u64 sink;
 __attribute__((noinline)) static void touch(u64 v) { sink = v; }
+
+// Whether the return addresses such functions keep on the stack are signed
+// (a code in bits 54 to 48, which a user address has clear): of `depth`
+// frames, each signed for another stack pointer, so that no one code's
+// being zero by chance counts.
+PAC_RET static int returns_signed(int depth) {
+    volatile u64 *frame = __builtin_frame_address(0);
+    touch(depth);
+    int here = (frame[1] & 0x007f000000000000UL) != 0;
+    return depth ? returns_signed(depth - 1) | here : here;
+}
 
 // Returns through a return address somebody changed: a bit of its code
 // (the highest, bit 54, which is one however wide addresses are), so that
@@ -214,11 +231,16 @@ static int after_exec(int argc, char **argv) {
     sign_all(0, now);
     if (same(before, now))
         return 51;
-    if (prctl(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) != 0xf)
+    if (pac(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) != 0xf)
         return 52;
     if (!signs(0) || !signs(1) || !signs(2) || !signs(3))
         return 53;
     return fib(12) == 144 ? 0 : 54;
+}
+
+// PTRACE_GETREGSET or PTRACE_SETREGSET of regset `note`.
+static long regset(int request, pid_t pid, long note, struct iovec *iov) {
+    return ptrace(request, pid, (void *)note, iov);
 }
 
 // What a tracer finds of a stopped child of ours, and changes.
@@ -229,16 +251,16 @@ static void trace(void) {
     pid_t pid = fork();
     if (pid == 0) {
         // DB off, for the tracer to see and turn back on.
-        if (prctl(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APDBKEY, 0, 0, 0) != 0)
+        if (pac(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APDBKEY, 0, 0, 0) != 0)
             _exit(100);
-        ptrace(PTRACE_TRACEME, 0, 0, 0);
+        ptrace(PTRACE_TRACEME, 0, NULL, NULL);
         raise(SIGSTOP);
         // What the tracer left: bit 0, every key enabled; bit 1, the A
         // key as it was; bit 2, the B key as it was.
         u64 a[N], b[N];
         sign_all(0, a);
         sign_all(1, b);
-        int on = prctl(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) == 0xf;
+        int on = pac(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) == 0xf;
         _exit(on | same(a, ia) << 1 | same(b, ib) << 2);
     }
     int st = wait_for(pid);
@@ -248,7 +270,7 @@ static void trace(void) {
     // (every user address has a tag byte), and all a signature changes.
     u64 mask[2] = {0, 0};
     struct iovec iov = {mask, sizeof mask};
-    CHECK(ptrace(PTRACE_GETREGSET, pid, NT_ARM_PAC_MASK, &iov) == 0);
+    CHECK(regset(PTRACE_GETREGSET, pid, NT_ARM_PAC_MASK, &iov) == 0);
     CHECK(iov.iov_len == sizeof mask);
     CHECK(mask[0] != 0 && mask[0] == mask[1]);
     CHECK((mask[0] & 0xff80ffffffffffffUL) == 0);
@@ -257,21 +279,21 @@ static void trace(void) {
             CHECK(((PAC[k](sample(i), modifier(i)) ^ sample(i)) & ~mask[0]) == 0);
     // Read-only.
     iov.iov_len = sizeof mask;
-    CHECK(ptrace(PTRACE_SETREGSET, pid, NT_ARM_PAC_MASK, &iov) == -1);
+    CHECK(regset(PTRACE_SETREGSET, pid, NT_ARM_PAC_MASK, &iov) == -1);
 
     // Which keys are enabled: the child's, then all of them again.
     u64 enabled = ~0UL;
     iov.iov_base = &enabled;
     iov.iov_len = sizeof enabled;
-    CHECK(ptrace(PTRACE_GETREGSET, pid, NT_ARM_PAC_ENABLED_KEYS, &iov) == 0);
+    CHECK(regset(PTRACE_GETREGSET, pid, NT_ARM_PAC_ENABLED_KEYS, &iov) == 0);
     CHECK(iov.iov_len == sizeof enabled);
     CHECK(enabled == (PR_PAC_APIAKEY | PR_PAC_APIBKEY | PR_PAC_APDAKEY));
     enabled = 1UL << 9;
     iov.iov_len = sizeof enabled;
-    CHECK(ptrace(PTRACE_SETREGSET, pid, NT_ARM_PAC_ENABLED_KEYS, &iov) == -1 && errno == EINVAL);
+    CHECK(regset(PTRACE_SETREGSET, pid, NT_ARM_PAC_ENABLED_KEYS, &iov) == -1 && errno == EINVAL);
     enabled = 0xf;
     iov.iov_len = sizeof enabled;
-    CHECK(ptrace(PTRACE_SETREGSET, pid, NT_ARM_PAC_ENABLED_KEYS, &iov) == 0);
+    CHECK(regset(PTRACE_SETREGSET, pid, NT_ARM_PAC_ENABLED_KEYS, &iov) == 0);
 
     // The keys themselves (a kernel built for checkpoint and restore has
     // them; another says EINVAL): the B instruction key replaced.
@@ -279,23 +301,23 @@ static void trace(void) {
     int want = 1 | 2 | 4;
     iov.iov_base = keys;
     iov.iov_len = sizeof keys;
-    if (ptrace(PTRACE_GETREGSET, pid, NT_ARM_PACA_KEYS, &iov) == 0) {
+    if (regset(PTRACE_GETREGSET, pid, NT_ARM_PACA_KEYS, &iov) == 0) {
         CHECK(iov.iov_len == sizeof keys);
         CHECK(keys[0] != keys[1] && keys[2] != keys[3]);
         keys[1] ^= 0x5a5a;
         iov.iov_len = sizeof keys;
-        CHECK(ptrace(PTRACE_SETREGSET, pid, NT_ARM_PACA_KEYS, &iov) == 0);
+        CHECK(regset(PTRACE_SETREGSET, pid, NT_ARM_PACA_KEYS, &iov) == 0);
         want = 1 | 2;
         iov.iov_base = &generic;
         iov.iov_len = sizeof generic;
-        CHECK(ptrace(PTRACE_GETREGSET, pid, NT_ARM_PACG_KEYS, &iov) == 0);
+        CHECK(regset(PTRACE_GETREGSET, pid, NT_ARM_PACG_KEYS, &iov) == 0);
         CHECK(iov.iov_len == sizeof generic && generic != 0);
         iov.iov_len = sizeof generic;
-        CHECK(ptrace(PTRACE_SETREGSET, pid, NT_ARM_PACG_KEYS, &iov) == 0);
+        CHECK(regset(PTRACE_SETREGSET, pid, NT_ARM_PACG_KEYS, &iov) == 0);
     } else {
         CHECK(errno == EINVAL);
     }
-    CHECK(ptrace(PTRACE_CONT, pid, 0, 0) == 0);
+    CHECK(ptrace(PTRACE_CONT, pid, NULL, NULL) == 0);
     st = wait_for(pid);
     CHECK(WIFEXITED(st));
     if (WEXITSTATUS(st) != want) {
@@ -313,14 +335,14 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "told")) {
         unsigned long cap = getauxval(AT_HWCAP);
         printf("paca=%d pacg=%d enabled=%#x\n", (cap & HWCAP_PACA) != 0, (cap & HWCAP_PACG) != 0,
-               prctl(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0));
+               pac(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0));
         return 0;
     }
 
     if (!(getauxval(AT_HWCAP) & HWCAP_PACA)) {
         // Not told of it: the kernel says so, and nothing signs.
-        CHECK(prctl(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) == -1 && errno == EINVAL);
-        CHECK(prctl(PR_PAC_RESET_KEYS, 0, 0, 0, 0) == -1 && errno == EINVAL);
+        CHECK(pac(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) == -1 && errno == EINVAL);
+        CHECK(pac(PR_PAC_RESET_KEYS, 0, 0, 0, 0) == -1 && errno == EINVAL);
         CHECK(fib(12) == 144);
         if (!fails)
             puts("PASS");
@@ -363,7 +385,7 @@ int main(int argc, char **argv) {
     }
 
     // Signed return addresses: the compiler's, with the A key.
-    CHECK(*(uint32_t *)fib == 0xd503233f); // paciasp
+    CHECK(returns_signed(8));
     CHECK(fib(20) == 6765);
 
     // The keys are the process's: a fork's child signs as its parent, and
@@ -386,29 +408,29 @@ int main(int argc, char **argv) {
 
     // prctl: which address keys are enabled. One turned off leaves
     // pointers as they are; a fork keeps the setting.
-    CHECK(prctl(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) == 0xf);
-    CHECK(prctl(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APDAKEY | PR_PAC_APDBKEY, PR_PAC_APDAKEY, 0, 0) == 0);
-    CHECK(prctl(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) == 0x7);
+    CHECK(pac(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) == 0xf);
+    CHECK(pac(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APDAKEY | PR_PAC_APDBKEY, PR_PAC_APDAKEY, 0, 0) == 0);
+    CHECK(pac(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) == 0x7);
     CHECK(!signs(3) && signs(2) && signs(0) && signs(1));
     CHECK(aut_db(sample(0), 1) == sample(0));
     pid = fork();
     if (pid == 0)
-        _exit(prctl(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) == 0x7 && !signs(3) ? 0 : 1);
+        _exit(pac(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) == 0x7 && !signs(3) ? 0 : 1);
     CHECK(wait_for(pid) == 0);
-    CHECK(prctl(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APDBKEY, PR_PAC_APDBKEY, 0, 0) == 0);
-    CHECK(prctl(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) == 0xf);
+    CHECK(pac(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APDBKEY, PR_PAC_APDBKEY, 0, 0) == 0);
+    CHECK(pac(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) == 0xf);
     u64 again[N];
     sign_all(3, again);
     CHECK(same(again, sig[3]));
     // A key enabled that isn't named, the generic key, arguments past the
     // last.
-    CHECK(prctl(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APIAKEY, PR_PAC_APIAKEY | PR_PAC_APIBKEY, 0, 0) == -1 &&
+    CHECK(pac(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APIAKEY, PR_PAC_APIAKEY | PR_PAC_APIBKEY, 0, 0) == -1 &&
           errno == EINVAL);
-    CHECK(prctl(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APGAKEY, 0, 0, 0) == -1 && errno == EINVAL);
-    CHECK(prctl(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APDBKEY, 0, 1, 0) == -1 && errno == EINVAL);
-    CHECK(prctl(PR_PAC_GET_ENABLED_KEYS, 1, 0, 0, 0) == -1 && errno == EINVAL);
-    CHECK(prctl(PR_PAC_RESET_KEYS, 1UL << 5, 0, 0, 0) == -1 && errno == EINVAL);
-    CHECK(prctl(PR_PAC_RESET_KEYS, PR_PAC_APDAKEY, 1, 0, 0) == -1 && errno == EINVAL);
+    CHECK(pac(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APGAKEY, 0, 0, 0) == -1 && errno == EINVAL);
+    CHECK(pac(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APDBKEY, 0, 1, 0) == -1 && errno == EINVAL);
+    CHECK(pac(PR_PAC_GET_ENABLED_KEYS, 1, 0, 0, 0) == -1 && errno == EINVAL);
+    CHECK(pac(PR_PAC_RESET_KEYS, 1UL << 5, 0, 0, 0) == -1 && errno == EINVAL);
+    CHECK(pac(PR_PAC_RESET_KEYS, PR_PAC_APDAKEY, 1, 0, 0) == -1 && errno == EINVAL);
 
     // prctl: new keys. Those named change and the others don't (the A key
     // signs this process's return addresses: the children that replace it
@@ -416,7 +438,7 @@ int main(int argc, char **argv) {
     pid = fork();
     if (pid == 0) {
         u64 s[N];
-        int ok = prctl(PR_PAC_RESET_KEYS, PR_PAC_APIBKEY | PR_PAC_APDAKEY, 0, 0, 0) == 0;
+        int ok = pac(PR_PAC_RESET_KEYS, PR_PAC_APIBKEY | PR_PAC_APDAKEY, 0, 0, 0) == 0;
         sign_all(0, s);
         ok &= same(s, sig[0]);
         sign_all(1, s);
@@ -453,7 +475,7 @@ int main(int argc, char **argv) {
     pid = fork();
     if (pid == 0) {
         char hex[N][20], *args[3 + N];
-        prctl(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APDBKEY, 0, 0, 0);
+        pac(PR_PAC_SET_ENABLED_KEYS, PR_PAC_APDBKEY, 0, 0, 0);
         args[0] = argv[0];
         args[1] = "exec";
         for (int i = 0; i < N; i++) {
