@@ -56,12 +56,15 @@ use std::sync::{Arc, Mutex};
 
 pub mod control;
 mod embed;
+mod process_snapshots;
 mod restore;
+pub use crate::kernel::ProcessFailures;
 pub use control::Controller;
 pub use embed::{
     Capture, EgressFactory, FsFactory, LimitHit, Mount, Network, RunOutcome, Unsupported,
 };
 use embed::{FromShared, Io, SharedWriter, ToShared};
+pub use process_snapshots::{ProcessSnapshot, ProcessSnapshots};
 pub use restore::RestoredSandbox;
 
 use crate::Error;
@@ -230,6 +233,9 @@ pub struct Config {
     /// Where to write a snapshot of the machine if the run fails
     /// ([`SandboxBuilder::snapshot_on_failure`]).
     pub(crate) snapshot_on_failure: Option<SnapSink>,
+    /// Which process failures leave a snapshot, and where
+    /// ([`SandboxBuilder::snapshot_on_process_failure`]).
+    pub process_snapshots: Option<ProcessSnapshots>,
     /// Stdio and the notice sink (see [`SandboxBuilder::stdout`] and co).
     pub(crate) io: Io,
 }
@@ -340,6 +346,7 @@ impl Default for SandboxBuilder {
                 gpu: None,
                 snapshot_on_exit: None,
                 snapshot_on_failure: None,
+                process_snapshots: None,
                 io: Io::default(),
             },
         }
@@ -633,6 +640,30 @@ impl SandboxBuilder {
     #[must_use]
     pub fn snapshot_on_failure(mut self, path: impl Into<PathBuf>) -> Self {
         self.config.snapshot_on_failure = Some(SnapSink::Path(path.into()));
+        self
+    }
+
+    /// Write a snapshot of the machine whenever a process of it — any, not
+    /// only PID 1 — crashes: the `cc1` that segfaults in the middle of a
+    /// build, the test that aborts, long before PID 1 fails because of it
+    /// (docs/snapshot.md § 8). `to` is a [`ProcessSnapshots`], or just the
+    /// file name pattern (`"crash-%p.nxs"`: `%p` the pid, `%e` the command
+    /// name, `%s` the signal, `%n` the snapshot's number): then crashes
+    /// only ([`ProcessFailures::Crashes`]) and the run's first
+    /// [`ProcessSnapshots::DEFAULT_LIMIT`].
+    ///
+    /// Each is taken with the machine stopped and the process held on its
+    /// way out — on the faulting instruction for a fault, the signal
+    /// pending for another signal, about to issue its `exit` again for an
+    /// exit status — everything of it still there: `nixvm snapshot info`
+    /// says which process and why, `nixvm snapshot core` makes a core file
+    /// of it for a debugger, and restored it ends the same way again.
+    /// [`RunOutcome::process_snapshots`] lists what was written. With
+    /// [`SandboxBuilder::snapshot_on_failure`] (or `_on_exit`) as well,
+    /// PID 1's own end is that one's.
+    #[must_use]
+    pub fn snapshot_on_process_failure(mut self, to: impl Into<ProcessSnapshots>) -> Self {
+        self.config.process_snapshots = Some(to.into());
         self
     }
 
@@ -1241,6 +1272,9 @@ impl Sandbox {
                 crate::kernel::SnapshotOptions::default(),
             );
         }
+        if let Some(ps) = &self.config.process_snapshots {
+            ps.install(&kernel);
+        }
         kernel.set_resources(self.resources.clone());
         let notices = install_io(&self.config.io, &mut kernel, terminal);
         kernel.set_cwd(cwd);
@@ -1300,6 +1334,9 @@ impl Sandbox {
             self.config.snapshot_on_failure.is_some(),
             terminal,
         );
+        if let Some(ps) = &self.config.process_snapshots {
+            (out.process_snapshots, out.process_failures_skipped) = ps.finish(&kernel, terminal);
+        }
         // On KVM, the host kernel's VM teardown (an RCU barrier) — unless the
         // nixvm command hands it to a throwaway process
         // (`vcpu::kvm::set_detached_teardown`): then a fork and an unmap.
@@ -1922,6 +1959,8 @@ pub(crate) fn outcome(
         notices,
         backend,
         snapshot: None,
+        process_snapshots: Vec::new(),
+        process_failures_skipped: 0,
     }
 }
 /// Where a snapshot the run takes by itself (on exit, on failure) goes.
@@ -1947,10 +1986,7 @@ impl SnapSink {
     /// is written to it.
     pub(crate) fn writer(&self, lazy: bool) -> Result<Box<dyn std::io::Write + Send>, Error> {
         Ok(match self {
-            Self::Path(p) if lazy => Box::new(LazyFile {
-                path: p.clone(),
-                file: None,
-            }),
+            Self::Path(p) if lazy => Box::new(LazyFile::new(p.clone())),
             Self::Path(p) => {
                 let file = std::fs::File::create(p)
                     .map_err(|e| Error::Config(format!("{}: {e}", p.display())))?;
@@ -1962,9 +1998,15 @@ impl SnapSink {
 }
 
 /// A file made on the first write.
-struct LazyFile {
+pub(crate) struct LazyFile {
     path: PathBuf,
     file: Option<std::io::BufWriter<std::fs::File>>,
+}
+
+impl LazyFile {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, file: None }
+    }
 }
 
 impl std::io::Write for LazyFile {

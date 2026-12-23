@@ -20,6 +20,7 @@ Manifest 18 needs
 Manifest 19 fault_addr
 Manifest 20 fault_pc
 Manifest 21 digest
+Manifest 30 failure
 MachineImage 0 compat
 MachineImage 1 tasks
 MachineImage 2 spaces

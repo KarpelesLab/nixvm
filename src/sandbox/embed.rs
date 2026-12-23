@@ -251,6 +251,13 @@ pub struct RunOutcome {
     /// With [`SandboxBuilder::snapshot_on_exit`](super::SandboxBuilder::snapshot_on_exit):
     /// whether the snapshot was written, or why not.
     pub snapshot: Option<Result<(), String>>,
+    /// With [`SandboxBuilder::snapshot_on_process_failure`](super::SandboxBuilder::snapshot_on_process_failure):
+    /// the snapshot of each process failure the run took one of, in order
+    /// — its file, which process and how it ended, whether it was written.
+    pub process_snapshots: Vec<super::ProcessSnapshot>,
+    /// … and how many more failures of the kind asked for left none,
+    /// because the run had written as many as it may.
+    pub process_failures_skipped: u64,
 }
 
 impl RunOutcome {

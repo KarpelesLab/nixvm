@@ -89,7 +89,10 @@ mod userns;
 mod xattr;
 
 pub mod snapshot;
-pub use snapshot::{RestoreOptions, Restored, SnapshotHandle, SnapshotOptions};
+pub use snapshot::{
+    ProcessFailures, ProcessSnapshotResults, ProcessSnapshotSink, RestoreOptions, Restored,
+    SnapshotHandle, SnapshotOptions,
+};
 
 pub use devices::ConsoleDevices;
 pub use fd::{Fd, FdTable, FifoOpen, FileOffset};
@@ -4397,7 +4400,7 @@ impl Kernel {
                     if self.deliver_fault_signal(cx, fault, vcpu, mem) {
                         return Serviced::Resume;
                     }
-                    if self.fault_snapshot_wanted(cx, 7, addr, vcpu.pc()) {
+                    if self.fault_snapshot_wanted(cx, &fault, vcpu.pc()) {
                         return Serviced::Blocked;
                     }
                     self.die_of_signal(cx, 7, mem); // SIGBUS
@@ -4449,7 +4452,7 @@ impl Kernel {
                     // The guest's RAM is used up: Linux's out-of-memory kill
                     // (of the task asking, as with `oom_kill_allocating_task`),
                     // not a segfault the program would be blamed for.
-                    if self.fault_snapshot_wanted(cx, 9, addr, vcpu.pc()) {
+                    if self.fault_snapshot_wanted(cx, &signal::Fault::oom(addr), vcpu.pc()) {
                         return Serviced::Blocked;
                     }
                     self.oom_kill_for_fault(cx, addr, mem);
@@ -4489,7 +4492,17 @@ impl Kernel {
                 ) {
                     // The guest caught it (JIT trap handler): run the handler.
                     Serviced::Resume
-                } else if self.fault_snapshot_wanted(cx, SIGSEGV as u32, addr, vcpu.pc()) {
+                } else if self.fault_snapshot_wanted(
+                    cx,
+                    &signal::Fault::segv(
+                        self.arch,
+                        addr,
+                        write,
+                        mem.page_prot(addr).is_some(),
+                        addr == vcpu.pc(),
+                    ),
+                    vcpu.pc(),
+                ) {
                     Serviced::Blocked
                 } else {
                     let what = format!(
@@ -4513,7 +4526,7 @@ impl Kernel {
                 if self.deliver_fault_signal(cx, fault, vcpu, mem) {
                     return Serviced::Resume; // guest's SIGILL handler (JIT trap)
                 }
-                if self.fault_snapshot_wanted(cx, SIGILL as u32, pc, pc) {
+                if self.fault_snapshot_wanted(cx, &fault, pc) {
                     return Serviced::Blocked;
                 }
                 let bytes = mem.read_vec(pc, 16).unwrap_or_default();
@@ -4531,7 +4544,7 @@ impl Kernel {
                 if self.deliver_fault_signal(cx, fault, vcpu, mem) {
                     return Serviced::Resume;
                 }
-                if self.fault_snapshot_wanted(cx, SIGFPE as u32, pc, pc) {
+                if self.fault_snapshot_wanted(cx, &fault, pc) {
                     return Serviced::Blocked;
                 }
                 let what =
@@ -4549,7 +4562,7 @@ impl Kernel {
                     return Serviced::Resume;
                 }
                 // (`si_addr` is 0 for a general protection fault.)
-                if self.fault_snapshot_wanted(cx, SIGSEGV as u32, 0, pc) {
+                if self.fault_snapshot_wanted(cx, &fault, pc) {
                     return Serviced::Blocked;
                 }
                 let what = format!("general protection fault at {pc:#x}");
@@ -4600,7 +4613,7 @@ impl Kernel {
                 if self.deliver_fault_signal(cx, fault, vcpu, mem) {
                     return Serviced::Resume;
                 }
-                if self.fault_snapshot_wanted(cx, SIGBUS as u32, addr, vcpu.pc()) {
+                if self.fault_snapshot_wanted(cx, &fault, vcpu.pc()) {
                     return Serviced::Blocked;
                 }
                 let what = format!(
@@ -8770,8 +8783,9 @@ impl Kernel {
         code: i32,
         mem: &mut GuestMemory,
     ) -> i64 {
-        // A snapshot wanted at PID 1's exit is taken first (the call waits).
-        if self.exit_snapshot_wanted(cx.cur.pid, code & 0xff) {
+        // A snapshot wanted at PID 1's exit (or at a failing process's) is
+        // taken first (the call waits).
+        if self.exit_snapshot_wanted(sh, cx, code & 0xff, false) {
             cx.block = true;
             return 0;
         }
@@ -9050,7 +9064,7 @@ impl Kernel {
         code: i32,
         mem: &mut GuestMemory,
     ) -> i64 {
-        if self.exit_snapshot_wanted(cx.cur.pid, code & 0xff) {
+        if self.exit_snapshot_wanted(sh, cx, code & 0xff, true) {
             cx.block = true;
             return 0;
         }

@@ -31,6 +31,11 @@ pub struct Report {
     /// The snapshot's SHA-256, checked as it was read: `None` if it has
     /// none.
     pub digest: Option<[u8; 32]>,
+    /// The process whose failure it was taken for, held on its way out:
+    /// which, and why ([`describe_failure`] says it in words). `None` for a
+    /// snapshot taken for another reason (a request, a time limit, PID 1
+    /// exiting with status 0).
+    pub failure: Option<image::FailureImage>,
 }
 
 /// One process of a [`Report`].
@@ -99,6 +104,129 @@ pub fn hex(b: &[u8]) -> String {
     })
 }
 
+/// The name of signal `sig` (`SIGSEGV`), by its Linux number on x86 and ARM.
+#[must_use]
+pub fn signal_name(sig: i32) -> Option<&'static str> {
+    const NAMES: [&str; 31] = [
+        "SIGHUP",
+        "SIGINT",
+        "SIGQUIT",
+        "SIGILL",
+        "SIGTRAP",
+        "SIGABRT",
+        "SIGBUS",
+        "SIGFPE",
+        "SIGKILL",
+        "SIGUSR1",
+        "SIGSEGV",
+        "SIGUSR2",
+        "SIGPIPE",
+        "SIGALRM",
+        "SIGTERM",
+        "SIGSTKFLT",
+        "SIGCHLD",
+        "SIGCONT",
+        "SIGSTOP",
+        "SIGTSTP",
+        "SIGTTIN",
+        "SIGTTOU",
+        "SIGURG",
+        "SIGXCPU",
+        "SIGXFSZ",
+        "SIGVTALRM",
+        "SIGPROF",
+        "SIGWINCH",
+        "SIGIO",
+        "SIGPWR",
+        "SIGSYS",
+    ];
+    usize::try_from(sig)
+        .ok()
+        .and_then(|s| s.checked_sub(1))
+        .and_then(|i| NAMES.get(i).copied())
+}
+
+/// A failure in words: `PID 7 (cc1, thread 9) killed by signal 11 (SIGSEGV)
+/// at 0x401136, address 0x10`, `PID 1 (make) exiting with status 2`.
+#[must_use]
+pub fn describe_failure(f: &image::FailureImage) -> String {
+    let mut s = format!("PID {}", f.pid);
+    let thread = (f.tid != f.pid && f.tid != 0).then(|| format!("thread {}", f.tid));
+    match (f.comm.is_empty(), thread) {
+        (false, Some(t)) => {
+            let _ = write!(s, " ({}, {t})", f.comm);
+        }
+        (false, None) => {
+            let _ = write!(s, " ({})", f.comm);
+        }
+        (true, Some(t)) => {
+            let _ = write!(s, " ({t})");
+        }
+        (true, None) => {}
+    }
+    let sig = f.signal.unwrap_or(0);
+    let named = match signal_name(sig) {
+        Some(n) => format!("signal {sig} ({n})"),
+        None => format!("signal {sig}"),
+    };
+    match f.kind.as_str() {
+        "exit" => {
+            let _ = write!(s, " exiting with status {}", f.code.unwrap_or(0));
+        }
+        "oom" => {
+            let _ = write!(s, " killed for want of memory ({named})");
+        }
+        _ => {
+            let _ = write!(s, " killed by {named}");
+        }
+    }
+    if let Some(pc) = f.pc {
+        let _ = write!(s, " at {pc:#x}");
+        if let Some(addr) = f.addr {
+            let _ = write!(s, ", address {addr:#x}");
+        }
+    }
+    s
+}
+
+/// What a snapshot from before [`image::Manifest::failure`] says of PID 1's
+/// failure: its `reason` (`exit 3`, `signal 11`), `exit_code` and fault.
+fn legacy_failure(m: &image::Manifest) -> Option<image::FailureImage> {
+    let comm = m
+        .tasks
+        .iter()
+        .find(|t| t.pid == 1)
+        .map(|t| (t.comm.clone(), t.exe.clone()))
+        .unwrap_or_default();
+    let mut f = image::FailureImage {
+        pid: 1,
+        tid: 1,
+        comm: comm.0,
+        exe: comm.1,
+        ..image::FailureImage::default()
+    };
+    if let Some(sig) = m
+        .reason
+        .strip_prefix("signal ")
+        .and_then(|s| s.parse().ok())
+    {
+        f.signal = Some(sig);
+        f.addr = m.fault_addr;
+        f.pc = m.fault_pc;
+        f.kind = match (m.fault_pc, sig) {
+            (Some(_), 9) => "oom",
+            (Some(_), _) => "fault",
+            (None, _) => "signal",
+        }
+        .into();
+        return Some(f);
+    }
+    let code = m.exit_code.filter(|&c| c != 0)?;
+    f.code = Some(code);
+    f.kind = "exit".into();
+    Some(f)
+}
+
 /// Read a snapshot (`r`) for a report: every chunk is checked on the way.
 pub fn report(r: impl Read) -> Result<Report, SnapshotError> {
     let mut reader = container::Reader::new(r)?;
@@ -147,6 +275,11 @@ pub fn report(r: impl Read) -> Result<Report, SnapshotError> {
     if !seen_manifest {
         return Err(SnapshotError::Corrupt("no manifest".into()));
     }
+    out.failure = out
+        .manifest
+        .failure
+        .clone()
+        .or_else(|| legacy_failure(&out.manifest));
     let summaries: BTreeMap<i32, &image::TaskSummary> =
         out.manifest.tasks.iter().map(|t| (t.pid, t)).collect();
     out.mounts = match &machine {
@@ -248,18 +381,14 @@ pub fn report(r: impl Read) -> Result<Report, SnapshotError> {
                 signal: None,
             });
         }
-        // PID 1 about to die of a signal (taken as it was to act on it).
-        if pid == 1
-            && p.exit.is_none()
-            && let Some(sig) = out
-                .manifest
-                .reason
-                .strip_prefix("signal ")
-                .and_then(|s| s.parse().ok())
+        // The process the snapshot was taken for, about to exit or to die
+        // of a signal (taken as it was to).
+        if p.exit.is_none()
+            && let Some(f) = out.failure.as_ref().filter(|f| f.pid == pid)
         {
             p.exit = Some(Exit {
-                code: None,
-                signal: Some(sig),
+                code: f.code.filter(|_| f.signal.is_none()),
+                signal: f.signal,
             });
         }
         out.processes.push(p);
@@ -360,8 +489,9 @@ pub fn ls(r: impl Read, path: &str) -> Result<Option<Vec<Entry>>, SnapshotError>
 }
 
 impl Report {
-    /// The report as JSON (an object: `snapshot`, `machine`, `mounts`,
-    /// `needs`, `processes`), for tools.
+    /// The report as JSON (an object: `snapshot`, `failure` — `null`, or the
+    /// process the snapshot was taken for and how it ended —, `machine`,
+    /// `mounts`, `needs`, `processes`), for tools.
     #[must_use]
     pub fn to_json(&self) -> String {
         let m = &self.manifest;
@@ -382,6 +512,32 @@ impl Report {
             self.file_bytes,
             self.digest.map_or("null".into(), |d| js(&hex(&d))),
         );
+        match &self.failure {
+            None => j += "  \"failure\": null,\n",
+            Some(f) => {
+                let num = |v: Option<i64>| v.map_or("null".into(), |c| c.to_string());
+                let _ = writeln!(
+                    j,
+                    "  \"failure\": {{\"pid\": {}, \"tid\": {}, \"comm\": {}, \"exe\": {}, \
+                     \"kind\": {}, \"exit_code\": {}, \"signal\": {}, \"signal_name\": {}, \
+                     \"si_code\": {}, \"fault_addr\": {}, \"fault_pc\": {}, \"seq\": {}, \
+                     \"summary\": {}}},",
+                    f.pid,
+                    f.tid,
+                    js(&f.comm),
+                    js(&f.exe),
+                    js(&f.kind),
+                    num(f.code.map(i64::from)),
+                    num(f.signal.map(i64::from)),
+                    f.signal.and_then(signal_name).map_or("null".into(), js),
+                    f.si_code,
+                    f.addr.map_or("null".into(), |c| c.to_string()),
+                    f.pc.map_or("null".into(), |c| c.to_string()),
+                    f.seq,
+                    js(&describe_failure(f)),
+                );
+            }
+        }
         let _ = writeln!(
             j,
             "  \"machine\": {{\"arch\": {}, \"backend\": {}, \"cpus\": {}, \"max_cpus\": {}, \

@@ -222,7 +222,98 @@ fn main() -> ExitCode {
 struct RunOptions {
     on_exit: Option<String>,
     on_failure: Option<String>,
+    /// `--snapshot-on-process-failure` and what narrows it.
+    process: ProcessSnapshotArgs,
     interp: bool,
+}
+
+/// `--snapshot-on-process-failure PATTERN`, `--snapshot-process-failures
+/// crashes|signals|exits` and `--snapshot-process-limit N`, as given.
+#[derive(Debug, Default, Clone)]
+struct ProcessSnapshotArgs {
+    pattern: Option<String>,
+    which: Option<nixvm::sandbox::ProcessFailures>,
+    limit: Option<u32>,
+}
+
+impl ProcessSnapshotArgs {
+    /// Take the option at `args[i]` if it's one of these (it has one
+    /// value): whether it was.
+    fn parse(&mut self, args: &[String], i: usize) -> Result<bool, String> {
+        let Some(a) = args.get(i) else {
+            return Ok(false);
+        };
+        let value = || {
+            args.get(i + 1)
+                .ok_or_else(|| format!("{a} needs a value"))
+                .cloned()
+        };
+        match a.as_str() {
+            "--snapshot-on-process-failure" => self.pattern = Some(value()?),
+            "--snapshot-process-failures" => {
+                let v = value()?;
+                self.which =
+                    Some(nixvm::sandbox::ProcessFailures::parse(&v).ok_or_else(|| {
+                        format!("{a} takes crashes, signals or exits (not `{v}`)")
+                    })?);
+            }
+            "--snapshot-process-limit" => {
+                let v = value()?;
+                self.limit = Some(
+                    v.parse()
+                        .map_err(|_| format!("{a} needs a number (not `{v}`)"))?,
+                );
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// What was asked for, if anything.
+    fn snapshots(&self) -> Result<Option<nixvm::sandbox::ProcessSnapshots>, String> {
+        let Some(pattern) = &self.pattern else {
+            if self.which.is_some() || self.limit.is_some() {
+                return Err(
+                    "--snapshot-process-failures and --snapshot-process-limit go with \
+                     --snapshot-on-process-failure <file pattern>"
+                        .into(),
+                );
+            }
+            return Ok(None);
+        };
+        let mut ps = nixvm::sandbox::ProcessSnapshots::new(pattern);
+        if let Some(w) = self.which {
+            ps = ps.which(w);
+        }
+        if let Some(n) = self.limit {
+            ps = ps.limit(n);
+        }
+        Ok(Some(ps))
+    }
+
+    /// As one word for a successor process ([`ProcessSnapshotArgs::decode`]):
+    /// empty for none.
+    #[cfg(any(unix, nixvm_linux))]
+    fn encode(&self) -> String {
+        match self.snapshots() {
+            Ok(Some(ps)) => format!("{}:{}:{}", ps.which.name(), ps.limit, ps.pattern.display()),
+            _ => String::new(),
+        }
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    fn decode(word: &str) -> Self {
+        let mut parts = word.splitn(3, ':');
+        let (Some(which), Some(limit), Some(pattern)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Self::default();
+        };
+        Self {
+            pattern: Some(pattern.to_owned()),
+            which: nixvm::sandbox::ProcessFailures::parse(which),
+            limit: limit.parse().ok(),
+        }
+    }
 }
 
 fn cmd_run(args: &[String]) -> ExitCode {
@@ -244,6 +335,17 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut i = 0;
     // Parse options until the `--` separator, then the rest is the command.
     let command: Vec<String> = loop {
+        match options.process.parse(args, i) {
+            Ok(true) => {
+                i += 2;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("nixvm: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
         match args.get(i).map(String::as_str) {
             Some("--") => break args[i + 1..].to_vec(),
             Some("--snapshot-on-exit") => {
@@ -502,6 +604,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
+    match options.process.snapshots() {
+        Ok(Some(ps)) => builder = builder.snapshot_on_process_failure(ps),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("nixvm run: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     if no_workdir && workdir.is_some() {
         eprintln!("nixvm run: --no-workdir conflicts with --workdir");
         return ExitCode::FAILURE;
@@ -1392,17 +1502,20 @@ fn print_snapshot_report(rep: &nixvm::snapshot::report::Report) {
         m.created_ns / 1_000_000_000,
         m.reason
     );
-    if let Some(code) = m.exit_code {
-        println!("  exit:    PID 1 exiting with {code}");
+    match &rep.failure {
+        // Which process it was taken for, and how that one ended.
+        Some(f) => println!(
+            "  failed:  {}",
+            nixvm::snapshot::report::describe_failure(f)
+        ),
+        None => {
+            if let Some(code) = m.exit_code {
+                println!("  exit:    PID 1 exiting with {code}");
+            }
+        }
     }
     if let Some(d) = rep.digest {
         println!("  sha256:  {} (checked)", nixvm::snapshot::report::hex(&d));
-    }
-    if let (Some(addr), Some(pc)) = (m.fault_addr, m.fault_pc) {
-        println!(
-            "  fault:   PID 1 at {pc:#x}, address {addr:#x} ({})",
-            m.reason
-        );
     }
     println!(
         "  machine: {} on {}, {} CPU(s) (of {}), {} MiB of RAM",
@@ -1697,8 +1810,20 @@ fn cmd_restore(args: &[String]) -> ExitCode {
     let mut allow: Option<NameAllowlist> = None;
     let mut on_exit: Option<String> = None;
     let mut on_failure: Option<String> = None;
+    let mut process = ProcessSnapshotArgs::default();
     let mut i = 0;
     while let Some(a) = args.get(i) {
+        match process.parse(args, i) {
+            Ok(true) => {
+                i += 2;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("nixvm restore: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
         match a.as_str() {
             "--vnc" | "--vnc-password" | "--vnc-password-file" => {
                 match vnc.parse(args, i, path.is_none()) {
@@ -1763,10 +1888,16 @@ fn cmd_restore(args: &[String]) -> ExitCode {
         eprintln!(
             "usage: nixvm restore [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F]] [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify]\n                     \
              [--allow-host <name>]... [--no-network] [--control <socket> | --control-fd <fd>]\n                     \
-             [--snapshot-on-exit <file>] [--snapshot-on-failure <file>] <file>|-"
+             [--snapshot-on-exit <file>] [--snapshot-on-failure <file>]\n                     \
+             [--snapshot-on-process-failure <file pattern> [--snapshot-process-failures crashes|signals|exits]\n                     \
+             [--snapshot-process-limit <n>]] <file>|-"
         );
         return ExitCode::FAILURE;
     };
+    if let Err(e) = process.snapshots() {
+        eprintln!("nixvm restore: {e}");
+        return ExitCode::FAILURE;
+    }
     if let Some(list) = allow {
         if opts.loopback_only {
             eprintln!("nixvm restore: --no-network conflicts with --allow-host");
@@ -1864,6 +1995,7 @@ fn cmd_restore(args: &[String]) -> ExitCode {
     let options = RunOptions {
         on_exit,
         on_failure,
+        process,
         interp,
     };
     let _vnc = match vnc.frontends(restored.console(), &control, None) {
@@ -1893,6 +2025,9 @@ impl RunOptions {
         }
         if let Some(p) = &self.on_failure {
             vm = vm.snapshot_on_failure(p);
+        }
+        if let Ok(Some(ps)) = self.process.snapshots() {
+            vm = vm.snapshot_on_process_failure(ps);
         }
         vm
     }
@@ -1936,6 +2071,8 @@ fn print_usage() {
                    [--max-fetch <size>] [--] <ffprobe args...>\n    \
          nixvm shell\n    \
          nixvm run [--snapshot-on-exit <file>] [--snapshot-on-failure <file>]\n              \
+                   [--snapshot-on-process-failure <file pattern> [--snapshot-process-failures crashes|signals|exits]\n              \
+                   [--snapshot-process-limit <n>]]\n              \
                    [--control <socket> | --control-fd <fd>] [--max-cpus <n>] [--max-mem <size>] ... -- <cmd>\n    \
          nixvm snapshot info [--json] <file>|-\n    \
          nixvm snapshot ls <file>|- <guest dir>\n    \
@@ -1948,7 +2085,7 @@ fn print_usage() {
                    sessions | attach PID | shell | exec [-d] [-t|-T] [--] <cmd> [args...]\n    \
          nixvm restore [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F]] [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify] [--allow-host <name>]...\n              \
                    [--no-network] [--control <socket> | --control-fd <fd>] [--snapshot-on-exit <file>]\n              \
-                   [--snapshot-on-failure <file>] <file>|-\n    \
+                   [--snapshot-on-failure <file>] [--snapshot-on-process-failure <file pattern> ...] <file>|-\n    \
          nixvm version\n    \
          nixvm update [--check]\n    \
          nixvm update (--control <socket> | --control-fd <fd>) [--check | --restart]\n\n\
@@ -1962,6 +2099,13 @@ fn print_usage() {
          ssh host nixvm restore -` moves it to another host. --snapshot-on-failure\n\
          FILE snapshots it if PID 1 fails (status != 0, a signal, a time limit), for\n\
          `nixvm snapshot info|ls|extract` or `nixvm restore`.\n\
+         --snapshot-on-process-failure PATTERN snapshots it whenever any process\n\
+         crashes (a fault, abort(), an out-of-memory kill), held on its way out, into\n\
+         PATTERN with %p the pid, %e the command, %s the signal, %n the snapshot's\n\
+         number; --snapshot-process-failures signals|exits takes other signal deaths\n\
+         or any non-zero exit too, --snapshot-process-limit N (default 4) how many the\n\
+         run writes. `nixvm snapshot core FILE [--pid N] -o CORE` makes an ELF core of\n\
+         a process of a snapshot, for gdb.\n\
          --qcow2 FILE:/GUEST[:MAX] mounts writable ext4, creating an auto-growing\n\
          qcow2 if absent. --overlay-qcow2 FILE[:MAX] persists changes to --root or\n\
          --image. --root-qcow2 FILE[:MAX] boots an existing ext4 disk read-write.\n\

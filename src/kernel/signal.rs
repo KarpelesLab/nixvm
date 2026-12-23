@@ -229,6 +229,17 @@ impl Fault {
         }
     }
 
+    /// The out-of-memory kill of a task whose page at `addr` found no free
+    /// frame: `SIGKILL`, `SI_KERNEL`.
+    pub(super) fn oom(addr: u64) -> Self {
+        Self {
+            sig: SIGKILL,
+            code: SI_KERNEL,
+            addr,
+            ..Self::default()
+        }
+    }
+
     /// x86-64 `#GP`: `SIGSEGV` with `SI_KERNEL`, no address, trapno 13
     /// (`exc_general_protection` → `force_sig(SIGSEGV)`).
     pub(super) fn gp() -> Self {
@@ -1073,9 +1084,10 @@ impl Kernel {
             }
             // SIG_DFL: ignore the "ignored-by-default" set, else terminate.
             _ if is_default_ignored(sig) => cx.cur.drain_rt(sig),
-            // A snapshot wanted as PID 1 dies is taken first: the signal
-            // stays pending, the task off the CPU until then.
-            _ if self.signal_snapshot_wanted(cx.cur.tgid, sig) => {
+            // A snapshot wanted as PID 1 (or a failing process) dies is
+            // taken first: the signal stays pending, the task off the CPU
+            // until then.
+            _ if self.signal_snapshot_wanted(cx, sig) => {
                 cx.cur.pending |= 1 << (sig - 1);
                 cx.yield_now = true;
                 return Some(false);

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use super::control::{Controller, Slot};
 use super::embed::{Io, RunOutcome};
-use super::{SnapSink, finish_exit_snapshot, install_io, outcome};
+use super::{ProcessSnapshots, SnapSink, finish_exit_snapshot, install_io, outcome};
 use crate::Error;
 use crate::kernel::notice::{Notice, NoticeSink};
 use crate::kernel::{RestoreOptions, Restored, SnapshotOptions};
@@ -27,6 +27,7 @@ pub struct RestoredSandbox {
     policy: Option<crate::policy::SyscallPolicy>,
     on_exit: Option<SnapSink>,
     on_failure: Option<SnapSink>,
+    on_process_failure: Option<ProcessSnapshots>,
     slot: Slot,
 }
 
@@ -48,6 +49,7 @@ impl RestoredSandbox {
             policy: None,
             on_exit: None,
             on_failure: None,
+            on_process_failure: None,
             slot: Arc::new(Mutex::new(None)),
         })
     }
@@ -134,6 +136,16 @@ impl RestoredSandbox {
         self
     }
 
+    /// Snapshot it whenever a process of it crashes
+    /// ([`SandboxBuilder::snapshot_on_process_failure`](super::SandboxBuilder::snapshot_on_process_failure)).
+    /// A snapshot taken for a process failure holds that process on its way
+    /// out: restored with this, its end is snapshotted again.
+    #[must_use]
+    pub fn snapshot_on_process_failure(mut self, to: impl Into<ProcessSnapshots>) -> Self {
+        self.on_process_failure = Some(to.into());
+        self
+    }
+
     /// The restored graphic devices, available before the VM resumes.
     #[must_use]
     pub fn console(&self) -> Option<crate::console::Console> {
@@ -199,6 +211,7 @@ impl RestoredSandbox {
             policy,
             on_exit,
             on_failure,
+            on_process_failure,
             slot,
         } = self;
         let Restored {
@@ -219,6 +232,9 @@ impl RestoredSandbox {
             }
             (None, None) => {}
         }
+        if let Some(ps) = &on_process_failure {
+            ps.install(&kernel);
+        }
         let notices = install_io(&io, &mut kernel, terminal);
         ready().map_err(|e| Error::Config(format!("handoff: {e}")))?;
         *slot
@@ -237,6 +253,9 @@ impl RestoredSandbox {
             on_failure.is_some(),
             terminal,
         );
+        if let Some(ps) = &on_process_failure {
+            (out.process_snapshots, out.process_failures_skipped) = ps.finish(&kernel, terminal);
+        }
         drop(kernel);
         drop(backend);
         Ok(out)

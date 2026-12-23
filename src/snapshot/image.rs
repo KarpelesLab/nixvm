@@ -103,6 +103,42 @@ record! {
         /// The snapshot ends with a [`DigestImage`] of all it holds: a
         /// reader checks it, and refuses the snapshot without it.
         21 => digest: bool,
+        /// The process whose failure it was taken for (PID 1's, or any
+        /// process's with snapshots of process failures): which, and why.
+        /// `None`: none (a request, a time limit, a snapshot from before
+        /// this was kept: `reason`, `exit_code`, `fault_addr` then say
+        /// what there is to say of PID 1).
+        30 => failure: Option<FailureImage>,
+    }
+}
+
+record! {
+    /// A process on its way out as the snapshot was taken, held there for
+    /// it ([`Manifest::failure`]): restored, it ends the same way again.
+    pub struct FailureImage {
+        /// The process (its thread-group id).
+        1 => pid: i32,
+        /// The thread that exited, took the signal or faulted.
+        2 => tid: i32,
+        3 => comm: String,
+        4 => exe: String,
+        /// `exit` (a status other than 0: `code`), `signal` (one it doesn't
+        /// handle: `signal`), `fault` (the signal of a fault of its own, on
+        /// the faulting instruction: `signal`, `si_code`, `addr`, `pc`),
+        /// `oom` (its out-of-memory kill, on the instruction that needed
+        /// the page: `signal` 9, `addr`, `pc`).
+        5 => kind: String,
+        6 => code: Option<i32>,
+        7 => signal: Option<i32>,
+        /// The fault's `si_code` (`SEGV_MAPERR`, …).
+        8 => si_code: i32,
+        /// The fault's address (`si_addr`).
+        9 => addr: Option<u64>,
+        /// The faulting instruction, where the thread's pc is.
+        10 => pc: Option<u64>,
+        /// Which of the run's snapshots of process failures this is, from
+        /// 1; 0: PID 1's own (at its exit, or on failure).
+        11 => seq: u32,
     }
 }
 

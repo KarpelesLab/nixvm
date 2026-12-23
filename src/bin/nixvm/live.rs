@@ -148,6 +148,13 @@ impl Server {
             .arg(last.to_string())
             .arg(self.options.on_exit.as_deref().unwrap_or(""))
             .arg(self.options.on_failure.as_deref().unwrap_or(""));
+        // Snapshots of process failures, only when asked for: a successor
+        // from before them takes the arguments above and no more, and
+        // refuses the update rather than drop them.
+        let process = self.options.process.encode();
+        if !process.is_empty() {
+            cmd.arg(process);
+        }
         if self.options.interp {
             cmd.env("NIXVM_INTERP", "1");
         }
@@ -468,8 +475,10 @@ fn receive_inner(args: &[String]) -> io::Result<ExitCode> {
         }
         _ => (None, args),
     };
-    let [last, exit, failure, fd] = args else {
-        return Err(io::Error::other("expected a private handoff channel"));
+    let (last, exit, failure, process, fd) = match args {
+        [last, exit, failure, fd] => (last, exit, failure, "", fd),
+        [last, exit, failure, process, fd] => (last, exit, failure, process.as_str(), fd),
+        _ => return Err(io::Error::other("expected a private handoff channel")),
     };
     let last = last.parse::<u64>().map_err(io::Error::other)?;
     let fd = fd
@@ -481,7 +490,7 @@ fn receive_inner(args: &[String]) -> io::Result<ExitCode> {
     configure(&conn)?;
     conn.write_all(HELLO)?;
     let mut channel = Some(conn);
-    let result = restore(&mut channel, last, exit, failure, supervisor);
+    let result = restore(&mut channel, last, [exit, failure, process], supervisor);
     if let (Some(conn), Err(e)) = (channel, &result) {
         reject(&conn, e);
     }
@@ -491,8 +500,7 @@ fn receive_inner(args: &[String]) -> io::Result<ExitCode> {
 fn restore(
     channel: &mut Option<UnixStream>,
     last: u64,
-    exit: &str,
-    failure: &str,
+    [exit, failure, process]: [&str; 3],
     supervisor: Option<u32>,
 ) -> io::Result<ExitCode> {
     let conn = channel.as_ref().unwrap();
@@ -527,6 +535,7 @@ fn restore(
     let options = RunOptions {
         on_exit: (!exit.is_empty()).then(|| exit.to_owned()),
         on_failure: (!failure.is_empty()).then(|| failure.to_owned()),
+        process: super::ProcessSnapshotArgs::decode(process),
         // A restore --interp parent sets this only on its first worker.
         // Later workers are launched by that same original process.
         interp: std::env::var_os("NIXVM_INTERP").is_some_and(|v| v == "1"),

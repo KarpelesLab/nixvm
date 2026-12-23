@@ -263,6 +263,8 @@ pub struct SnapshotOptions {
     pub digest: bool,
     /// PID 1 died of a fault: the address and the faulting instruction.
     fault: Option<(u64, u64)>,
+    /// The process whose failure it's taken for.
+    failure: Option<img::FailureImage>,
     #[cfg(any(unix, nixvm_linux))]
     pub(crate) handoff: Option<Arc<dyn Handoff>>,
 }
@@ -275,6 +277,7 @@ impl Default for SnapshotOptions {
             image_digests: false,
             digest: false,
             fault: None,
+            failure: None,
             #[cfg(any(unix, nixvm_linux))]
             handoff: None,
         }
@@ -467,6 +470,112 @@ struct Request {
     /// The at-exit (or on-failure) snapshot: its outcome goes to
     /// `CtlState::at_exit_result`, nobody waits on it.
     at_exit: bool,
+    /// A process failure's snapshot: its outcome goes to
+    /// `ProcSnaps::done`, nobody waits on it.
+    process: bool,
+}
+
+/// Which processes' ends leave a snapshot
+/// ([`Kernel::snapshot_on_process_failure`]); each level takes in the one
+/// before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[non_exhaustive]
+pub enum ProcessFailures {
+    /// A crash: a death Linux would write a core file for — a fault of the
+    /// process's own (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`) or another
+    /// signal whose default action dumps core (`SIGABRT`, `SIGQUIT`,
+    /// `SIGTRAP`, `SIGSYS`, `SIGXCPU`, `SIGXFSZ`) that it doesn't handle —
+    /// or its out-of-memory kill as it needed a page. What a build's
+    /// commands don't do as a matter of course.
+    #[default]
+    Crashes,
+    /// Also a death by any other signal it doesn't handle (`SIGKILL`,
+    /// `SIGTERM`, `SIGPIPE`, …): `yes | head` leaves one.
+    Signals,
+    /// Also an exit with a status other than 0: every `grep` that finds
+    /// nothing, every failed `test`.
+    Exits,
+}
+
+impl ProcessFailures {
+    /// `crashes`, `signals` or `exits`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Crashes => "crashes",
+            Self::Signals => "signals",
+            Self::Exits => "exits",
+        }
+    }
+
+    /// The level [`ProcessFailures::name`] names.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Crashes, Self::Signals, Self::Exits]
+            .into_iter()
+            .find(|w| w.name() == name)
+    }
+
+    /// Whether a process ending as `f` says is one of these.
+    fn takes(self, f: &img::FailureImage) -> bool {
+        // Linux's `SIG_KERNEL_COREDUMP_MASK`: SIGQUIT, SIGILL, SIGTRAP,
+        // SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGXCPU, SIGXFSZ, SIGSYS.
+        const CORE: u64 = 1 << 3
+            | 1 << 4
+            | 1 << 5
+            | 1 << 6
+            | 1 << 7
+            | 1 << 8
+            | 1 << 11
+            | 1 << 24
+            | 1 << 25
+            | 1 << 31;
+        match f.kind.as_str() {
+            "fault" | "oom" => true,
+            "signal" => {
+                self >= Self::Signals
+                    || f.signal
+                        .is_some_and(|s| (1..64).contains(&s) && CORE & (1 << s) != 0)
+            }
+            _ => self >= Self::Exits && f.code != Some(0),
+        }
+    }
+}
+
+/// Opens the sink of the snapshot of one process failure
+/// ([`Kernel::snapshot_on_process_failure`]): called with the machine's
+/// snapshot controls locked, so it must not ask the machine for anything.
+pub type ProcessSnapshotSink =
+    Box<dyn FnMut(&img::FailureImage) -> std::io::Result<Box<dyn Write + Send>> + Send>;
+
+/// How the snapshots of process failures went
+/// ([`Kernel::process_snapshot_results`]).
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct ProcessSnapshotResults {
+    /// Each one asked for, in order: the failure, and whether its snapshot
+    /// was written.
+    pub taken: Vec<(img::FailureImage, Result<(), SnapshotError>)>,
+    /// Failures of the kind asked for that left none: the run had written
+    /// as many as it may.
+    pub skipped: u64,
+}
+
+/// Snapshots of process failures ([`Kernel::snapshot_on_process_failure`]).
+struct ProcSnaps {
+    which: ProcessFailures,
+    /// The most the run takes.
+    limit: u32,
+    open: ProcessSnapshotSink,
+    opts: SnapshotOptions,
+    /// Asked for so far.
+    asked: u32,
+    /// The one being taken: its process is held until it is.
+    in_flight: Option<img::FailureImage>,
+    /// Processes (thread-group ids) whose snapshot is taken and that haven't
+    /// come back to end yet: they do so with no second one.
+    released: Vec<i32>,
+    results: ProcessSnapshotResults,
 }
 
 /// Run only at a scheduler boundary, with every vCPU checked in.
@@ -491,6 +600,24 @@ struct CtlState {
     at_exit_in_flight: bool,
     /// What came of it.
     at_exit_result: Option<Result<(), SnapshotError>>,
+    /// An at-exit snapshot was asked for: PID 1's end is its, not one of the
+    /// process failures'.
+    at_exit_set: bool,
+    /// Snapshots of process failures.
+    procs: Option<ProcSnaps>,
+}
+
+impl CtlState {
+    /// A process failure's snapshot ended with `result` (its process goes
+    /// on to end).
+    fn process_snapshot_done(&mut self, result: Result<(), SnapshotError>) {
+        if let Some(ps) = self.procs.as_mut()
+            && let Some(f) = ps.in_flight.take()
+        {
+            ps.released.push(f.pid);
+            ps.results.taken.push((f, result));
+        }
+    }
 }
 
 /// The machine's snapshot controls, shared with its [`SnapshotHandle`]s.
@@ -507,6 +634,9 @@ pub(super) struct SnapCtl {
     /// ([`SnapCtl::poke`]).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     poked: std::sync::atomic::AtomicBool,
+    /// Snapshots of process failures are wanted (read without the lock, as
+    /// every process ends).
+    procs_on: std::sync::atomic::AtomicBool,
     state: Mutex<CtlState>,
     cv: Condvar,
 }
@@ -550,6 +680,8 @@ impl SnapCtl {
                 if r.at_exit {
                     st.at_exit_result = Some(e);
                     st.at_exit_in_flight = false;
+                } else if r.process {
+                    st.process_snapshot_done(e);
                 } else {
                     st.results.insert(r.id, e);
                 }
@@ -677,6 +809,7 @@ impl SnapshotHandle {
             id,
             busy: 0,
             at_exit: false,
+            process: false,
         });
         ctl.pending.store(true, Ordering::Release);
         // An idle scheduler sleeping toward a timer takes it now.
@@ -699,6 +832,18 @@ fn queued_image(sig: u32, q: &QueuedSig) -> img::QueuedSigImage {
         pid: q.pid,
         uid: q.uid,
         value: q.value,
+    }
+}
+
+/// The record of task `p`'s process ending in the way `kind` names.
+fn failure_of(p: &ProcInfo, kind: &str) -> img::FailureImage {
+    img::FailureImage {
+        pid: p.tgid,
+        tid: p.pid,
+        comm: p.comm.clone(),
+        exe: p.exe.clone(),
+        kind: kind.into(),
+        ..img::FailureImage::default()
     }
 }
 
@@ -926,18 +1071,22 @@ impl Kernel {
         let mut st = self.snap.state.lock().unwrap();
         st.at_exit = Some((sink, opts));
         st.at_exit_failure_only = false;
+        st.at_exit_set = true;
     }
 
     /// [`Kernel::snapshot_at_exit`], only if the run fails: PID 1 exits with
     /// a status other than 0, is killed by a signal, or a VM-wide time limit
     /// (wall or CPU) ends the run. (A task the out-of-memory killer kills
     /// takes its own way out; PID 1's own failure then is the snapshot's
-    /// moment.) Nothing is written to `sink` if the run succeeds.
+    /// moment. [`Kernel::snapshot_on_process_failure`] snapshots other
+    /// processes' failures.) Nothing is written to `sink` if the run
+    /// succeeds.
     pub fn snapshot_on_failure(&self, sink: Box<dyn Write + Send>, mut opts: SnapshotOptions) {
         "failure".clone_into(&mut opts.reason);
         let mut st = self.snap.state.lock().unwrap();
         st.at_exit = Some((sink, opts));
         st.at_exit_failure_only = true;
+        st.at_exit_set = true;
     }
 
     /// How the snapshot [`Kernel::snapshot_at_exit`] (or
@@ -948,54 +1097,179 @@ impl Kernel {
         self.snap.state.lock().unwrap().at_exit_result.take()
     }
 
-    /// Whether PID 1 is about to exit with `code` and a snapshot is wanted
-    /// first: then it's made a request, and the exit waits (the call is
-    /// issued again once it's taken).
-    pub(super) fn exit_snapshot_wanted(&self, pid: i32, code: i32) -> bool {
-        if pid != 1 {
-            return false;
-        }
-        self.hold_for_exit_snapshot(code != 0, || format!("exit {code}"), None)
+    /// Take a snapshot whenever a process — any, not only PID 1 — ends in
+    /// one of the ways `which` names, into the sink `open` makes for it, at
+    /// most `limit` times in the run. Each is taken with the machine stopped
+    /// and the process held on its way out, everything of it still there
+    /// (docs/snapshot.md § 8): about to issue its `exit` again, the fatal
+    /// signal pending, or, for a fault, on the faulting instruction with
+    /// the registers of the fault. Its manifest says which process and why
+    /// ([`Manifest::failure`]); restored, the process ends the same way
+    /// again. One snapshot per process, the first `limit` of the run:
+    /// further failures are counted
+    /// ([`ProcessSnapshotResults::skipped`]) and go their way.
+    ///
+    /// PID 1's own end is [`Kernel::snapshot_at_exit`]'s (or
+    /// [`Kernel::snapshot_on_failure`]'s) when one of them was asked for
+    /// too, and counts here only otherwise. [`Kernel::process_snapshot_results`]
+    /// says how they went.
+    pub fn snapshot_on_process_failure(
+        &self,
+        which: ProcessFailures,
+        limit: u32,
+        open: ProcessSnapshotSink,
+        opts: SnapshotOptions,
+    ) {
+        let mut st = self.snap.state.lock().unwrap();
+        st.procs = Some(ProcSnaps {
+            which,
+            limit,
+            open,
+            opts,
+            asked: 0,
+            in_flight: None,
+            released: Vec::new(),
+            results: ProcessSnapshotResults::default(),
+        });
+        self.snap
+            .procs_on
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Whether PID 1 is about to die of `sig` (a signal it doesn't handle)
-    /// and a snapshot is wanted first: the signal is then left pending, and
-    /// is acted on once the snapshot is taken.
-    pub(super) fn signal_snapshot_wanted(&self, tgid: i32, sig: u64) -> bool {
-        if tgid != 1 {
-            return false;
-        }
-        self.hold_for_exit_snapshot(true, || format!("signal {sig}"), None)
+    /// How the snapshots [`Kernel::snapshot_on_process_failure`] asked for
+    /// went, since this was last called.
+    pub fn process_snapshot_results(&self) -> ProcessSnapshotResults {
+        let mut st = self.snap.state.lock().unwrap();
+        st.procs
+            .as_mut()
+            .map(|ps| std::mem::take(&mut ps.results))
+            .unwrap_or_default()
     }
 
-    /// Whether PID 1 is about to die of a fault — `sig` (`SIGSEGV`,
-    /// `SIGBUS`, `SIGILL`, `SIGFPE`, or `SIGKILL` for its own out-of-memory
-    /// kill) at `addr`, the faulting instruction at `pc` — and a snapshot is
-    /// wanted first. Then the task is left as a core dump would see it: on
-    /// the faulting instruction, its registers those of the fault, nothing
-    /// pending; it's taken off the CPU, and runs that instruction (and
-    /// faults, and dies) again once the snapshot is taken — as a restore of
-    /// it does.
+    /// Whether the current task is about to end its process by `exit`
+    /// (`group`: `exit_group`) with `code` and a snapshot is wanted first:
+    /// then it's made a request, and the exit waits (the call is issued
+    /// again once it's taken).
+    pub(super) fn exit_snapshot_wanted(
+        &self,
+        sh: &super::Shared,
+        cx: &super::ServiceCtx,
+        code: i32,
+        group: bool,
+    ) -> bool {
+        let me = &cx.cur;
+        let procs = self
+            .snap
+            .procs_on
+            .load(std::sync::atomic::Ordering::Acquire);
+        if me.tgid != 1 && !procs {
+            return false;
+        }
+        let failure = |code: i32| img::FailureImage {
+            code: Some(code),
+            ..failure_of(me, "exit")
+        };
+        // PID 1 itself (not one of its other threads leaving alone).
+        if (me.pid == 1 || (group && me.tgid == 1))
+            && self.hold_for_exit_snapshot(
+                code != 0,
+                || format!("exit {code}"),
+                None,
+                || (code != 0).then(|| failure(code)),
+            )
+        {
+            return true;
+        }
+        if !procs {
+            return false;
+        }
+        // A thread's `exit` ends its process only when it's the last one,
+        // and then with the status its leader left, if that went first.
+        let mut code = code;
+        if !group {
+            let gone = |p: &&Process| matches!(p.info.run, RunState::Zombie(_));
+            let mut others = sh
+                .procs
+                .iter()
+                .flatten()
+                .filter(|p| p.info.tgid == me.tgid && p.info.pid != me.pid);
+            if others.clone().any(|p| !gone(&p)) {
+                return false;
+            }
+            if let Some(RunState::Zombie(cause)) =
+                others.find(|p| p.info.pid == me.tgid).map(|p| p.info.run)
+            {
+                match cause {
+                    ExitCause::Exited(c) => code = c,
+                    ExitCause::Signaled(_) => return false,
+                }
+            }
+        }
+        self.hold_for_process_snapshot(|| failure(code), me.tgid)
+    }
+
+    /// Whether the current task's process is about to die of `sig` (a
+    /// signal it doesn't handle) and a snapshot is wanted first: the signal
+    /// is then left pending, and is acted on once the snapshot is taken.
+    pub(super) fn signal_snapshot_wanted(&self, cx: &super::ServiceCtx, sig: u64) -> bool {
+        let me = &cx.cur;
+        let failure = || img::FailureImage {
+            signal: Some(sig as i32),
+            ..failure_of(me, "signal")
+        };
+        if me.tgid == 1
+            && self.hold_for_exit_snapshot(
+                true,
+                || format!("signal {sig}"),
+                None,
+                || Some(failure()),
+            )
+        {
+            return true;
+        }
+        self.hold_for_process_snapshot(failure, me.tgid)
+    }
+
+    /// Whether the current task is about to die of a fault — `fault`
+    /// (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, or `SIGKILL` for its own
+    /// out-of-memory kill), the faulting instruction at `pc` — and a
+    /// snapshot is wanted first. Then the task is left as a core dump would
+    /// see it: on the faulting instruction, its registers those of the
+    /// fault, nothing pending; it's taken off the CPU, and runs that
+    /// instruction (and faults, and dies) again once the snapshot is taken —
+    /// as a restore of it does.
     pub(super) fn fault_snapshot_wanted(
         &self,
         cx: &mut super::ServiceCtx,
-        sig: u32,
-        addr: u64,
+        fault: &super::signal::Fault,
         pc: u64,
     ) -> bool {
-        if cx.cur.tgid != 1
-            || !self.hold_for_exit_snapshot(true, || format!("signal {sig}"), Some((addr, pc)))
-        {
-            return false;
+        let (sig, addr) = (fault.sig, fault.addr);
+        let failure = |me: &ProcInfo| img::FailureImage {
+            signal: Some(sig as i32),
+            si_code: fault.code as i32,
+            addr: Some(addr),
+            pc: Some(pc),
+            ..failure_of(me, if sig == 9 { "oom" } else { "fault" })
+        };
+        let held = (cx.cur.tgid == 1
+            && self.hold_for_exit_snapshot(
+                true,
+                || format!("signal {sig}"),
+                Some((addr, pc)),
+                || Some(failure(&cx.cur)),
+            ))
+            || self.hold_for_process_snapshot(|| failure(&cx.cur), cx.cur.tgid);
+        if held {
+            cx.yield_now = true;
         }
-        cx.yield_now = true;
-        true
+        held
     }
 
     /// Whether a VM-wide time limit is about to end the run (`what`: `wall`
     /// or `cpu`) and a snapshot is wanted first: the kill then waits for it.
     pub(super) fn limit_snapshot_wanted(&self, what: &str) -> bool {
-        self.hold_for_exit_snapshot(true, || format!("{what}-time limit"), None)
+        self.hold_for_exit_snapshot(true, || format!("{what}-time limit"), None, || None)
     }
 
     /// The at-exit snapshot's trigger: a request is made for it if one is
@@ -1006,6 +1280,7 @@ impl Kernel {
         failed: bool,
         reason: impl FnOnce() -> String,
         fault: Option<(u64, u64)>,
+        failure: impl FnOnce() -> Option<img::FailureImage>,
     ) -> bool {
         let mut st = self.snap.state.lock().unwrap();
         if st.at_exit_in_flight {
@@ -1021,6 +1296,7 @@ impl Kernel {
         let (sink, mut opts) = st.at_exit.take().expect("checked");
         opts.reason = reason();
         opts.fault = fault;
+        opts.failure = failure();
         let id = st.next_id;
         st.next_id += 1;
         st.request = Some(Request {
@@ -1030,10 +1306,97 @@ impl Kernel {
             id,
             busy: 0,
             at_exit: true,
+            process: false,
         });
         st.at_exit_in_flight = true;
         // Nobody waits on this one: its outcome goes to `at_exit_result`.
         st.at_exit_result = None;
+        self.snap
+            .pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.snap.cv.notify_all();
+        true
+    }
+
+    /// A process failure's trigger: process `tgid` is about to end as
+    /// `failure` says. A request is made for its snapshot if one is wanted
+    /// (its kind is asked for, the run hasn't had its count yet, and the
+    /// process hasn't had its own), and the process is held (`true`) until
+    /// it has been taken.
+    fn hold_for_process_snapshot(
+        &self,
+        failure: impl FnOnce() -> img::FailureImage,
+        tgid: i32,
+    ) -> bool {
+        if !self
+            .snap
+            .procs_on
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        let mut st = self.snap.state.lock().unwrap();
+        // PID 1's end is the at-exit snapshot's when there is one.
+        let pid1_elsewhere = tgid == 1 && st.at_exit_set;
+        let busy = st.request.is_some() || st.at_exit_in_flight;
+        let Some(ps) = st.procs.as_mut() else {
+            return false;
+        };
+        // Its own, or another's: hold on (and ask after it).
+        if ps.in_flight.is_some() {
+            return true;
+        }
+        // Its snapshot is taken: it ends now, however it does.
+        if let Some(i) = ps.released.iter().position(|&p| p == tgid) {
+            ps.released.swap_remove(i);
+            return false;
+        }
+        if pid1_elsewhere {
+            return false;
+        }
+        let mut f = failure();
+        if !ps.which.takes(&f) {
+            return false;
+        }
+        if ps.asked >= ps.limit {
+            ps.results.skipped += 1;
+            return false;
+        }
+        // Another request is being served first: hold on, and ask after it.
+        if busy {
+            return true;
+        }
+        ps.asked += 1;
+        f.seq = ps.asked;
+        let sink = match (ps.open)(&f) {
+            Ok(s) => s,
+            Err(e) => {
+                ps.results.taken.push((f, Err(SnapshotError::Io(e))));
+                return false;
+            }
+        };
+        let mut opts = ps.opts.clone();
+        opts.reason = format!(
+            "process {}: {}",
+            f.pid,
+            match (f.code, f.signal) {
+                (Some(c), _) => format!("exit {c}"),
+                (None, s) => format!("signal {}", s.unwrap_or(0)),
+            }
+        );
+        opts.failure = Some(f.clone());
+        ps.in_flight = Some(f);
+        let id = st.next_id;
+        st.next_id += 1;
+        st.request = Some(Request {
+            sink: Some(sink),
+            opts,
+            stop: false,
+            id,
+            busy: 0,
+            at_exit: false,
+            process: true,
+        });
         self.snap
             .pending
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1091,6 +1454,8 @@ impl Kernel {
             if req.at_exit {
                 st.at_exit_result = Some(result);
                 st.at_exit_in_flight = false;
+            } else if req.process {
+                st.process_snapshot_done(result);
             } else {
                 st.results.insert(req.id, result);
             }
@@ -1861,6 +2226,7 @@ impl Kernel {
             digest: opts.digest,
             fault_addr: opts.fault.map(|f| f.0),
             fault_pc: opts.fault.map(|f| f.1),
+            failure: opts.failure.clone(),
             resident_bytes: if shared {
                 ram::resident_bytes(&frames)
             } else {
