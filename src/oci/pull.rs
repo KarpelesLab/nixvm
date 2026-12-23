@@ -66,6 +66,10 @@ enum Step {
     Done,
 }
 
+/// How many indexes a pull follows to its manifest: an image's and, in a
+/// layout, one more around it.
+const MAX_INDEXES: u32 = 8;
+
 /// A pull in progress. See the module docs.
 #[derive(Debug)]
 pub struct Pull {
@@ -79,6 +83,8 @@ pub struct Pull {
     step: Step,
     /// Tokens fetched, to stop a registry that keeps refusing them.
     tokens: u32,
+    /// Indexes followed to the manifest so far.
+    indexes: u32,
     manifest_digest: Option<String>,
     config_digest: String,
     config: Option<ImageConfig>,
@@ -118,6 +124,7 @@ impl Pull {
             basic: None,
             step,
             tokens: 0,
+            indexes: 0,
             manifest_digest: None,
             config_digest: String::new(),
             config: None,
@@ -289,6 +296,15 @@ impl Pull {
                     .to_string();
                 if v.get("manifests").is_some() || media.contains("index") || media.contains("list")
                 {
+                    // An index of an index of an index: a registry could
+                    // keep that up for ever.
+                    self.indexes += 1;
+                    if self.indexes > MAX_INDEXES {
+                        return Err(OciError::Manifest(format!(
+                            "{}: an index of indexes, more than {MAX_INDEXES} deep",
+                            self.reference
+                        )));
+                    }
                     let d = pick_manifest(&v, self.platform)?;
                     if !super::is_digest(&d) {
                         return Err(OciError::Manifest(format!("unsupported digest {d}")));
@@ -920,5 +936,34 @@ mod tests {
                 assert!(e.to_string().contains("realm"), "{realm}: {e}");
             }
         }
+    }
+
+    #[test]
+    fn an_index_of_indexes_ends() {
+        // Each answer an index of one entry: the next index.
+        let mut p = Pull::new("alpine", Arch::X86_64).unwrap();
+        let mut fed = 0;
+        let e = loop {
+            match p.feed(ok(chain(fed).as_bytes())) {
+                Ok(()) => fed += 1,
+                Err(e) => break e,
+            }
+            assert!(fed < 40, "still following indexes");
+        };
+        assert!(e.to_string().contains("index of indexes"), "{e}");
+        assert_eq!(fed, MAX_INDEXES);
+    }
+
+    /// The `n`th of a chain of indexes that ends 40 on: each names the next
+    /// by its digest.
+    fn chain(n: u32) -> String {
+        let next = if n >= 40 {
+            digest_of(b"the end")
+        } else {
+            digest_of(chain(n + 1).as_bytes())
+        };
+        format!(
+            r#"{{"manifests":[{{"digest":"{next}","platform":{{"architecture":"amd64","os":"linux"}}}}],"n":{n}}}"#
+        )
     }
 }
