@@ -185,7 +185,7 @@ impl Kernel {
         }
         let mut conf = vec![0; a.size as usize];
         if self
-            .vfs_read(vfs, RESOLV, 0, &mut conf)
+            .vfs_read(vfs, RESOLV, 0, &mut conf, true)
             .map_err(|e| dns_err(&e))?
             != conf.len()
         {

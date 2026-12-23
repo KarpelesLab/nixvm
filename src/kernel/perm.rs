@@ -88,7 +88,7 @@ impl Who<'_> {
     }
 
     /// Owns `a`, or may act as if it did (`inode_owner_or_capable`).
-    fn owner_or_capable(&self, a: &Attrs) -> bool {
+    pub(super) fn owner_or_capable(&self, a: &Attrs) -> bool {
         self.uid == a.uid || self.capable_wrt(a, CAP_FOWNER)
     }
 

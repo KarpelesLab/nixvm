@@ -237,10 +237,11 @@ impl Kernel {
                             return err(Errno::EPIPE);
                         }
                         let mut buf = vec![0u8; cap];
-                        let n = match self.vfs_read(&mut vfs, &path, pos, &mut buf) {
-                            Ok(n) => n,
-                            Err(e) => return io_errno(&e),
-                        };
+                        let n =
+                            match self.vfs_read(&mut vfs, &path, pos, &mut buf, offset.noatime()) {
+                                Ok(n) => n,
+                                Err(e) => return io_errno(&e),
+                            };
                         pipes[j].push(&buf[..n]);
                         drop(pipes);
                         if n > 0 {
@@ -940,10 +941,12 @@ mod tests {
         );
     }
 
-    /// `cat a >> b`: sendfile to an O_APPEND fd writes at the end of the
-    /// file, not at the fd's offset; copy_file_range to one is EBADF.
+    /// `cat a >> b`: neither sendfile nor copy_file_range writes through an
+    /// O_APPEND descriptor at its offset, over the start of the file. Both
+    /// refuse it as Linux does (`EINVAL` from `do_splice_direct`, `EBADF`
+    /// from `generic_file_rw_checks`), and `cat` reads and writes instead.
     #[test]
-    fn sendfile_appends_and_copy_file_range_refuses_append() {
+    fn sendfile_and_copy_file_range_refuse_an_append_descriptor() {
         let (k, mut mem, mut v, mut cx) = setup();
         let (pa, pb, buf) = (BASE, BASE + 0x100, BASE + 0x1000);
         put_str(&mut mem, pa, "/a");
@@ -980,6 +983,17 @@ mod tests {
         ) as u64;
         assert_eq!(
             sys(&mut mem, &mut cx, Sysno::Sendfile, [fb2, fa, 0, 100, 0, 0]),
+            e(Errno::EINVAL)
+        );
+        assert_eq!(
+            sys(&mut mem, &mut cx, Sysno::Pread64, [fb, buf, 64, 0, 0, 0]),
+            5
+        );
+        assert_eq!(mem.read_vec(buf, 5).unwrap(), b"head-");
+        // What `cat` falls back to appends.
+        mem.write(buf, b"tail").unwrap();
+        assert_eq!(
+            sys(&mut mem, &mut cx, Sysno::Write, [fb2, buf, 4, 0, 0, 0]),
             4
         );
         assert_eq!(

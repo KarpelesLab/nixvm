@@ -115,13 +115,18 @@ pub(super) struct PageCache {
 impl Kernel {
     /// `vfs.read_at` with the page cache's view laid over the result: every
     /// file read the syscalls do goes through this, so a mapping's stores are
-    /// visible to `read` without waiting for a flush.
+    /// visible to `read` without waiting for a flush. The read is an access
+    /// to the file, whose access time moves as its mount says, unless
+    /// `noatime` (a descriptor opened `O_NOATIME`, the kernel's own reads).
+    /// A file read from its unchanging pages is on a filesystem that never
+    /// changes, its times included.
     pub(super) fn vfs_read(
         &self,
         vfs: &mut MountTable,
         path: &str,
         off: u64,
         buf: &mut [u8],
+        noatime: bool,
     ) -> std::io::Result<usize> {
         let cached = self.cached(vfs, path);
         let cached = match self.read_from_cache(vfs, cached, path, off, buf) {
@@ -131,7 +136,7 @@ impl Kernel {
             }
             Err(cached) => cached,
         };
-        let n = vfs.read_at(path, off, buf)?;
+        let n = vfs.read_accessed(path, off, buf, noatime)?;
         // Cached (possibly newer, mapped-and-stored) pages over the bytes read.
         if let Some(obj) = cached
             && n > 0

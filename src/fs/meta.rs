@@ -270,33 +270,46 @@ pub mod flags {
         (flags & (IMMUTABLE | APPEND | NODUMP)) as u64
     }
 
-    /// `FS_XFLAG_*` (`struct fsxattr`'s `fsx_xflags`) for `flags`, as
-    /// Linux's `fileattr_fill_flags` translates the ones both forms have.
+    /// The flags `FS_IOC_GETFLAGS` and `struct fsxattr`'s `fsx_xflags`
+    /// both have (`FS_COMMON_FL`, `FS_XFLAG_COMMON`), as `(FS_*_FL,
+    /// FS_XFLAG_*)`: immutable, append, sync, noatime, nodump, DAX and
+    /// project inheritance.
+    const COMMON: [(u32, u32); 7] = [
+        (IMMUTABLE, 0x8),
+        (APPEND, 0x10),
+        (0x8, 0x20),
+        (NOATIME, 0x40),
+        (NODUMP, 0x80),
+        (0x0200_0000, 0x8000),
+        (0x2000_0000, 0x200),
+    ];
+
+    /// `FS_XFLAG_*` for `flags`, as Linux's `fileattr_fill_flags`
+    /// translates the ones both forms have.
     #[must_use]
     pub const fn to_xflags(flags: u32) -> u32 {
-        let mut x = 0;
-        if flags & IMMUTABLE != 0 {
-            x |= 0x8;
-        }
-        if flags & APPEND != 0 {
-            x |= 0x10;
-        }
-        if flags & 0x8 != 0 {
-            x |= 0x20; // FS_SYNC_FL
-        }
-        if flags & NOATIME != 0 {
-            x |= 0x40;
-        }
-        if flags & NODUMP != 0 {
-            x |= 0x80;
-        }
-        if flags & 0x0200_0000 != 0 {
-            x |= 0x8000; // FS_DAX_FL
-        }
-        if flags & 0x2000_0000 != 0 {
-            x |= 0x200; // FS_PROJINHERIT_FL
+        let (mut x, mut i) = (0, 0);
+        while i < COMMON.len() {
+            if flags & COMMON[i].0 != 0 {
+                x |= COMMON[i].1;
+            }
+            i += 1;
         }
         x
+    }
+
+    /// `FS_*_FL` for the `FS_XFLAG_*` in `xflags` that both forms have
+    /// (`fileattr_fill_xflags`).
+    #[must_use]
+    pub const fn from_xflags(xflags: u32) -> u32 {
+        let (mut flags, mut i) = (0, 0);
+        while i < COMMON.len() {
+            if xflags & COMMON[i].1 != 0 {
+                flags |= COMMON[i].0;
+            }
+            i += 1;
+        }
+        flags
     }
 }
 

@@ -896,6 +896,7 @@ mod tests {
             ctime: crate::fs::Time::new(300, 3),
             btime: Some(crate::fs::Time::new(50, 4)),
             flags: 0,
+            keeps_flags: false,
             bsd_flags: 0,
             inode: 42,
             nlink: 1,

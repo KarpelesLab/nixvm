@@ -590,6 +590,7 @@ impl MountFs for FsToolMount {
             ctime: Time::secs(i64::from(a.ctime)),
             btime: None,
             flags: 0,
+            keeps_flags: false,
             bsd_flags: 0,
             inode: u64::from(a.inode),
             nlink: a.nlink,

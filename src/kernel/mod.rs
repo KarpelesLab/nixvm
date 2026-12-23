@@ -46,6 +46,7 @@ pub mod egress;
 pub mod evdev;
 mod fcntl;
 mod fd;
+mod fileattr;
 mod fs_ext;
 mod fsnotify;
 mod futex;
@@ -10044,7 +10045,7 @@ impl Kernel {
         if !readable {
             return err(Errno::EBADF); // fd opened O_WRONLY
         }
-        let r = self.read_file_chunked(vfs, path, ofs.get(), buf, count, mem);
+        let r = self.read_file_chunked(vfs, path, ofs.get(), buf, count, ofs.noatime(), mem);
         if r > 0 {
             ofs.add(r as u64);
         }
@@ -10054,7 +10055,9 @@ impl Kernel {
     /// Read up to `count` bytes of `path` at `off` into guest `buf`, in
     /// bounded host chunks (a guest asking for `SSIZE_MAX` bytes must not
     /// make the host allocate that), stopping at EOF. Returns the bytes read,
-    /// `EFAULT` if the buffer faults before anything was read.
+    /// `EFAULT` if the buffer faults before anything was read. `noatime` is
+    /// the descriptor's `O_NOATIME`.
+    #[allow(clippy::too_many_arguments)]
     fn read_file_chunked(
         &self,
         vfs: &mut MountTable,
@@ -10062,6 +10065,7 @@ impl Kernel {
         off: u64,
         buf: u64,
         count: u64,
+        noatime: bool,
         mem: &mut GuestMemory,
     ) -> i64 {
         const CHUNK: u64 = 1 << 20;
@@ -10070,7 +10074,7 @@ impl Kernel {
         while total < count {
             let want = (count - total).min(CHUNK);
             let mut tmp = vec![0u8; want as usize];
-            let n = match self.vfs_read(vfs, path, off + total, &mut tmp) {
+            let n = match self.vfs_read(vfs, path, off + total, &mut tmp, noatime) {
                 Ok(n) => n,
                 Err(e) if total == 0 => return io_errno(&e),
                 Err(_) => break,
@@ -10309,13 +10313,19 @@ impl Kernel {
         if (offset as i64) < 0 {
             return err(Errno::EINVAL);
         }
-        let Some(Fd::File { path, readable, .. }) = cx.cur.fds.get(fd as i32).cloned() else {
+        let Some(Fd::File {
+            path,
+            readable,
+            offset: ofs,
+            ..
+        }) = cx.cur.fds.get(fd as i32).cloned()
+        else {
             return err(Errno::ESPIPE);
         };
         if !readable {
             return err(Errno::EBADF); // fd opened O_WRONLY
         }
-        self.read_file_chunked(vfs, &path, offset, buf, count, mem)
+        self.read_file_chunked(vfs, &path, offset, buf, count, ofs.noatime(), mem)
     }
 
     /// `pwrite64(fd, buf, count, offset)` — write at `offset` without moving
@@ -10516,6 +10526,13 @@ impl Kernel {
         if !writable {
             return err(Errno::EBADF); // ftruncate needs an fd open for writing
         }
+        // An append-only file isn't cut, even through a descriptor that
+        // appends to it (`do_ftruncate`).
+        if let Some(a) = vfs.stat(&path).filter(|a| a.flags != 0)
+            && let Err(e) = Self::may_truncate_flagged(&a, false)
+        {
+            return e;
+        }
         match self.vfs_truncate(vfs, &path, len) {
             Ok(()) => {
                 self.fsn_truncate(vfs, &path);
@@ -10544,6 +10561,24 @@ impl Kernel {
             Ok(p) => p,
             Err(e) => return e,
         };
+        if let Some(a) = vfs.stat(&abs).filter(|a| a.kind == NodeKind::File) {
+            if let Err(e) = Self::may_truncate_flagged(&a, true) {
+                return e;
+            }
+            // A file already that long is left as it is, its times too:
+            // only a change of size is a modification here (`ftruncate`
+            // and `O_TRUNC` always are one, `do_truncate`'s `ATTR_MTIME`).
+            // But for a tmpfs file that holds anything, whose pages
+            // `shmem_setattr` goes over anyway, stamping as it does
+            // (`shmem_truncate_range`).
+            if a.size == len
+                && (len == 0 || vfs.fs_type_at(&abs) != Some("tmpfs"))
+                && vfs.check_write(&abs).is_ok()
+            {
+                self.fsn_truncate(vfs, &abs);
+                return 0;
+            }
+        }
         match self.vfs_truncate(vfs, &abs, len) {
             Ok(()) => {
                 self.fsn_truncate(vfs, &abs);
@@ -10584,7 +10619,15 @@ impl Kernel {
         if mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE) != 0 {
             return err(Errno::EOPNOTSUPP);
         }
-        let cur = vfs.stat(&path).map_or(0, |a| a.size);
+        let attrs = vfs.stat(&path);
+        // An append-only file is only preallocated, an immutable one not
+        // even that (`vfs_fallocate`).
+        if let Some(a) = attrs.as_ref().filter(|a| a.flags != 0)
+            && let Err(e) = Self::may_fallocate_flagged(a, mode & !FALLOC_FL_KEEP_SIZE == 0)
+        {
+            return e;
+        }
+        let cur = attrs.map_or(0, |a| a.size);
         let end = offset + len;
         if mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE) != 0 {
             // PUNCH_HOLE requires KEEP_SIZE and never extends the file; it
@@ -10670,7 +10713,13 @@ impl Kernel {
                 _ => return err(Errno::EINVAL),
             }
         };
-        let Some(Fd::File { path, readable, .. }) = cx.cur.fds.get(in_fd as i32).cloned() else {
+        let Some(Fd::File {
+            path,
+            readable,
+            offset: in_ofs,
+            ..
+        }) = cx.cur.fds.get(in_fd as i32).cloned()
+        else {
             return err(Errno::EINVAL);
         };
         if !readable {
@@ -10685,7 +10734,7 @@ impl Kernel {
             vfs.stat(&path).map_or(0, |a| a.size.saturating_sub(start))
         };
         let mut buf = vec![0u8; count.min(avail).min(COPY_CHUNK) as usize];
-        let n = match self.vfs_read(vfs, &path, start, &mut buf) {
+        let n = match self.vfs_read(vfs, &path, start, &mut buf, in_ofs.noatime()) {
             Ok(n) => n,
             Err(e) => return io_errno(&e),
         };
@@ -10695,13 +10744,11 @@ impl Kernel {
             Some(Fd::File {
                 writable: false, ..
             }) => err(Errno::EBADF), // out fd is O_RDONLY
+            // A file opened O_APPEND isn't spliced to (`EINVAL` from
+            // `do_splice_direct`): `cat a >> b` falls back to `write`.
+            Some(Fd::File { offset, .. }) if offset.append() => err(Errno::EINVAL),
             Some(Fd::File { path, offset, .. }) => {
-                // O_APPEND: at the end of the file, as write(2).
-                let at = if cx.cur.fds.is_append(out_fd as i32) {
-                    vfs.stat(&path).map_or(offset.get(), |a| a.size)
-                } else {
-                    offset.get()
-                };
+                let at = offset.get();
                 match self.vfs_write(vfs, &path, at, &buf) {
                     Ok(w) => {
                         offset.set(at + w as u64);
@@ -10752,6 +10799,12 @@ impl Kernel {
 
     /// `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)` — copy
     /// between two files, honoring the optional in/out offset pointers.
+    ///
+    /// As `vfs_copy_file_range` for filesystems that neither clone nor copy
+    /// in their own way (tmpfs, and every one here): a copy in the kernel
+    /// between two files of one filesystem, `EXDEV` between two filesystems
+    /// (callers then read and write, as `cp` does), `EINVAL` for flags or
+    /// for ranges of one file that overlap, `EPERM` into an immutable file.
     #[allow(clippy::unused_self)]
     fn sys_copy_file_range(
         &self,
@@ -10768,54 +10821,57 @@ impl Kernel {
         else {
             return err(Errno::EBADF);
         };
+        let offset_at = |ptr: u64| match ptr {
+            0 => Ok(None),
+            _ => mem.read_u64(ptr).map(Some).map_err(|_| err(Errno::EFAULT)),
+        };
+        let (off_in, off_out) = match (offset_at(off_in_p), offset_at(off_out_p)) {
+            (Ok(i), Ok(o)) => (i, o),
+            (Err(e), _) | (_, Err(e)) => return e,
+        };
+        if a[5] != 0 {
+            return err(Errno::EINVAL);
+        }
         if matches!(input, Fd::Dir { .. }) || matches!(output, Fd::Dir { .. }) {
             return err(Errno::EISDIR);
         }
-        if !matches!(input, Fd::File { .. }) || !matches!(output, Fd::File { .. }) {
-            return err(Errno::EINVAL);
-        }
-        // As Linux: a destination opened O_APPEND is EBADF.
-        if cx.cur.fds.is_append(fd_out as i32) {
-            return err(Errno::EBADF);
-        }
-        let Some(Fd::File {
-            path: in_path,
-            offset: in_pos,
-            readable: in_r,
-            ..
-        }) = cx.cur.fds.get(fd_in as i32).cloned()
+        let (
+            Fd::File {
+                path: in_path,
+                offset: in_pos,
+                readable: in_r,
+                ..
+            },
+            Fd::File {
+                path: out_path,
+                offset: out_pos,
+                writable: out_w,
+                ..
+            },
+        ) = (input.clone(), output.clone())
         else {
-            return err(Errno::EBADF);
+            return err(Errno::EINVAL);
         };
-        let in_pos = in_pos.get();
-        if !in_r {
-            return err(Errno::EBADF); // source opened O_WRONLY
+        // A source opened O_WRONLY, a destination opened O_RDONLY or
+        // O_APPEND: EBADF (`generic_file_rw_checks`).
+        if !in_r || !out_w || out_pos.append() {
+            return err(Errno::EBADF);
         }
         if vfs.fs_type_at(&in_path) == Some("cgroup2") {
             return err(Errno::EOPNOTSUPP);
         }
-        let Some(Fd::File {
-            path: out_path,
-            offset: out_pos,
-            writable: out_w,
-            ..
-        }) = cx.cur.fds.get(fd_out as i32).cloned()
-        else {
+        let (Some(from), Some(to)) = (vfs.stat(&in_path), vfs.stat(&out_path)) else {
             return err(Errno::EBADF);
         };
-        let out_pos = out_pos.get();
-        if !out_w {
-            return err(Errno::EBADF); // destination opened O_RDONLY
+        // Two filesystems: the caller's to copy between.
+        if from.dev != to.dev {
+            return err(Errno::EXDEV);
         }
-        // An offset that can't be read is EFAULT, not the file's position.
-        let offset_at = |ptr: u64, pos: u64| match ptr {
-            0 => Ok(pos),
-            _ => mem.read_u64(ptr).map_err(|_| err(Errno::EFAULT)),
-        };
-        let (in_off, out_off) = match (offset_at(off_in_p, in_pos), offset_at(off_out_p, out_pos)) {
-            (Ok(i), Ok(o)) => (i, o),
-            (Err(e), _) | (_, Err(e)) => return e,
-        };
+        if to.flags & crate::fs::flags::IMMUTABLE != 0 {
+            return err(Errno::EPERM);
+        }
+        let in_off = off_in.unwrap_or_else(|| in_pos.get());
+        let out_off = off_out.unwrap_or_else(|| out_pos.get());
         // As Linux (`generic_copy_file_checks`, then `rw_verify_area`): an
         // offset that wraps with the length is EOVERFLOW and one below zero
         // EINVAL, as is a destination that would end past the largest
@@ -10823,18 +10879,20 @@ impl Kernel {
         if in_off.checked_add(len).is_none() || out_off.checked_add(len).is_none() {
             return err(Errno::EOVERFLOW);
         }
+        // coreutils `cp` passes SIZE_MAX: bound by what the source holds.
+        let count = len.min(from.size.saturating_sub(in_off));
+        // One file's ranges mustn't overlap.
+        if from.inode == to.inode && out_off + count > in_off && out_off < in_off + count {
+            return err(Errno::EINVAL);
+        }
         if (in_off as i64) < 0 || (out_off as i64) < 0 {
             return err(Errno::EINVAL);
         }
-        // coreutils `cp` passes SIZE_MAX: bound by what the source holds.
-        let avail = vfs
-            .stat(&in_path)
-            .map_or(0, |a| a.size.saturating_sub(in_off));
-        if ((out_off + len.min(avail)) as i64) < 0 {
+        if ((out_off + count) as i64) < 0 {
             return err(Errno::EINVAL);
         }
-        let mut buf = vec![0u8; len.min(avail).min(COPY_CHUNK) as usize];
-        let n = match self.vfs_read(vfs, &in_path, in_off, &mut buf) {
+        let mut buf = vec![0u8; count.min(COPY_CHUNK) as usize];
+        let n = match self.vfs_read(vfs, &in_path, in_off, &mut buf, in_pos.noatime()) {
             Ok(n) => n,
             Err(e) => return io_errno(&e),
         };
@@ -10846,13 +10904,13 @@ impl Kernel {
         // Advance the offsets (pointer or fd position).
         if off_in_p != 0 {
             let _ = mem.write_u64(off_in_p, in_off + w as u64);
-        } else if let Some(Fd::File { offset, .. }) = cx.cur.fds.get_mut(fd_in as i32) {
-            offset.add(w as u64);
+        } else {
+            in_pos.add(w as u64);
         }
         if off_out_p != 0 {
             let _ = mem.write_u64(off_out_p, out_off + w as u64);
-        } else if let Some(Fd::File { offset, .. }) = cx.cur.fds.get_mut(fd_out as i32) {
-            offset.add(w as u64);
+        } else {
+            out_pos.add(w as u64);
         }
         if w > 0 {
             self.fsn_copied(vfs, cx, fd_in, fd_out);
@@ -11667,15 +11725,8 @@ impl Kernel {
         const FIONCLEX: u32 = 0x5450;
         const FIOASYNC: u32 = 0x5452;
         const FIGETBSZ: u32 = 2;
-        const FICLONE: u32 = 0x4004_9409;
-        const FICLONERANGE: u32 = 0x4020_940d;
-        const FIDEDUPERANGE: u32 = 0xc018_9436;
         const FIOQSIZE: u32 = 0x5460;
-        const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
-        const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
         const FS_IOC_GETVERSION: u32 = 0x8008_7601;
-        const FS_IOC_FSGETXATTR: u32 = 0x801c_581f;
-        const FS_IOC_FSSETXATTR: u32 = 0x401c_5820;
         const FIONREAD: u32 = 0x541B; // == SIOCINQ
         const SIOCOUTQ: u32 = 0x5411;
         let Some(f) = cx.cur.fds.get(fd as i32).cloned() else {
@@ -11849,17 +11900,23 @@ impl Kernel {
             // `FIOASYNC` (signal-driven I/O): accepted, but no `SIGIO` is ever
             // sent — callers (nginx's master/worker channel) also poll the fd.
             FIOASYNC => 0,
-            // Reflinks/dedupe (FICLONE, FICLONERANGE, FIDEDUPERANGE): no
-            // backend shares extents — EOPNOTSUPP, which `cp --reflink=auto`
-            // and friends fall back from to a plain copy.
-            FICLONE | FICLONERANGE | FIDEDUPERANGE => err(Errno::EOPNOTSUPP),
-            // File-only queries: FIGETBSZ (block size), FIOQSIZE (size), and
-            // the ext2-style attribute ioctls `lsattr`/`chattr`/`cp -a` use:
-            // no attribute flags are set and none can be (EOPNOTSUPP, as
-            // tmpfs answers for the flags it lacks); the fsxattr form reads
-            // all-zero.
-            FIGETBSZ | FIOQSIZE | FS_IOC_GETFLAGS | FS_IOC_SETFLAGS | FS_IOC_GETVERSION
-            | FS_IOC_FSGETXATTR | FS_IOC_FSSETXATTR => {
+            // Reflinks and dedupe (FICLONE, FICLONERANGE, FIDEDUPERANGE): no
+            // filesystem here shares extents — EOPNOTSUPP after Linux's own
+            // checks, which `cp --reflink=auto` falls back from to a copy.
+            _ if Self::is_remap_ioctl(req) => {
+                Self::ioctl_remap(&mut self.vfs_for(cx), cx, &f, req, arg, mem)
+            }
+            // The inode flags `lsattr` and `chattr` read and set.
+            _ if Self::is_fileattr_ioctl(req) => {
+                let path = match &f {
+                    Fd::File { path, .. } | Fd::Dir { path, .. } => path.clone(),
+                    _ => return err(Errno::ENOTTY),
+                };
+                self.ioctl_fileattr(&mut self.vfs_for(cx), cx, &path, req, arg, mem)
+            }
+            // File-only queries: FIGETBSZ (block size), FIOQSIZE (size) and
+            // the inode's generation, which is always 0.
+            FIGETBSZ | FIOQSIZE | FS_IOC_GETVERSION => {
                 let path = match &f {
                     Fd::File { path, .. } | Fd::Dir { path, .. } => path.clone(),
                     _ => return err(Errno::ENOTTY),
@@ -11870,16 +11927,7 @@ impl Kernel {
                         let size = self.vfs_for(cx).stat(&path).map_or(0, |a| a.size);
                         size.to_le_bytes().to_vec()
                     }
-                    FS_IOC_SETFLAGS => {
-                        return match mem.read_u32(arg) {
-                            Ok(0) => 0,
-                            Ok(_) => err(Errno::EOPNOTSUPP),
-                            Err(_) => err(Errno::EFAULT),
-                        };
-                    }
-                    FS_IOC_FSSETXATTR => return 0,
-                    FS_IOC_FSGETXATTR => vec![0u8; 28],
-                    _ => 0u32.to_le_bytes().to_vec(), // GETFLAGS / GETVERSION
+                    _ => 0u32.to_le_bytes().to_vec(), // GETVERSION
                 };
                 if mem.write(arg, &out).is_ok() {
                     0
@@ -12445,6 +12493,14 @@ impl Kernel {
         {
             return io_errno(&e);
         }
+        // What an immutable or append-only file refuses, and `O_NOATIME`
+        // from anyone but its owner.
+        if let Some(node) = &found
+            && (node.flags != 0 || flags & fileattr::O_NOATIME != 0)
+            && let Err(e) = self.may_open_flagged(cx, node, flags)
+        {
+            return e;
+        }
         let mut truncated = false;
         match found {
             None => {
@@ -12497,9 +12553,11 @@ impl Kernel {
             })
         } else {
             let pin = self.pin_open(vfs, &abs);
+            let offset = FileOffset::pinned(0, pin);
+            offset.set_noatime(flags & fileattr::O_NOATIME != 0);
             cx.cur.fds.alloc(Fd::File {
                 path: abs,
-                offset: FileOffset::pinned(0, pin),
+                offset,
                 readable: flags & O_ACCMODE != 1, // not O_WRONLY
                 writable: flags & O_ACCMODE != 0, // O_WRONLY or O_RDWR
             })
@@ -13201,6 +13259,10 @@ impl Kernel {
             Ok(e) => e,
             Err(e) => return io_errno(&e),
         };
+        // Listing a directory reads it (`iterate_dir`'s `file_accessed`).
+        if pos == 0 {
+            vfs.accessed(&path, false);
+        }
         let mut all: Vec<(String, NodeKind, u64)> = vec![
             (".".into(), NodeKind::Dir, 1),
             ("..".into(), NodeKind::Dir, 1),

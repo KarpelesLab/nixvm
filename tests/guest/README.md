@@ -35,6 +35,16 @@ order, the watch flags, the descriptor's `read`, `poll` and queue limit. With
 `unshare -Urm ./inotify` it also checks mounts (a mount's root, a bind mount, an
 unmount, a watch kept across an overlay's copy-up), and as root (`sudo ./inotify`)
 the limits of `/proc/sys/fs/inotify`, which it lowers for a moment and puts back.
+`filetimes` and `fileflags` run as anyone, in the directories named on the
+command line (`./filetimes /dev/shm "$HOME"`; with none, `/tmp` and `/mnt`,
+which in the VM are a tmpfs and the overlay over the root): the first checks
+file times to the nanosecond and which operation updates which, under the
+mount's own atime policy (read from `/proc/self/mountinfo`); the second the
+inode flags `chattr` sets, `copy_file_range`, `sendfile` and the reflink
+ioctls. What an immutable or an append-only file refuses is checked only where
+they can be set, which takes `CAP_LINUX_IMMUTABLE` (`sudo ./fileflags /tmp`;
+root in a user namespace doesn't hold it). Both also run in a `/work` of their
+own, a host directory (`dir:relatime` and `dir:host` say what to expect there).
 `userns_caps` and `sandbox_fs` run as anyone, making their own user namespaces;
 as root `userns_caps` also checks how dropping uid 0 drops capabilities, so CI
 runs both as root on the runner, and they're worth running as an ordinary user too.

@@ -98,6 +98,7 @@ impl FdCapture {
                         append: offset.append(),
                         readable: *readable,
                         writable: *writable,
+                        noatime: offset.noatime(),
                     });
                     ofds.len() as u64 - 1
                 });
@@ -3677,6 +3678,7 @@ impl Kernel {
                     let pin = self.pin_open(&mut vfs, &o.path);
                     let off = FileOffset::pinned(o.pos, pin);
                     off.set_append(o.append);
+                    off.set_noatime(o.noatime);
                     (off, o)
                 })
                 .collect()

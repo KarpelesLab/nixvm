@@ -78,6 +78,8 @@ const PROGRAMS: &[&str] = &[
     "inotify",
     "pauth",
     "fsgsbase",
+    "filetimes",
+    "fileflags",
 ];
 
 /// i386 programs (`gcc -m32 -static`), which the VM runs as ELFCLASS32
@@ -835,6 +837,102 @@ fn a_file_of_any_mode_is_used_through_the_descriptor_that_made_it() {
             0o644
         );
         assert_eq!(std::fs::read(&sed).unwrap().len(), 9000);
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// How the host mount `dir` is on keeps access times, as
+/// `tests/guest/filetimes.c` names the policies: the last mount at the
+/// longest mount point over `dir` in `/proc/self/mountinfo`. `unknown`
+/// (which the program doesn't check) where that can't be read, or where
+/// directories are kept apart (`nodiratime`).
+fn host_atime(dir: &Path) -> &'static str {
+    let (Ok(dir), Ok(mounts)) = (
+        dir.canonicalize(),
+        std::fs::read_to_string("/proc/self/mountinfo"),
+    ) else {
+        return "unknown";
+    };
+    let mut best: Option<(usize, &str)> = None;
+    for line in mounts.lines() {
+        let mut fields = line.split(' ').skip(4);
+        let (Some(point), Some(options)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if dir.starts_with(point) && best.is_none_or(|(len, _)| point.len() >= len) {
+            best = Some((point.len(), options));
+        }
+    }
+    let has = |name: &str| best.is_some_and(|(_, o)| o.split(',').any(|w| w == name));
+    if best.is_none() || has("nodiratime") {
+        "unknown"
+    } else if has("noatime") {
+        "noatime"
+    } else if has("relatime") {
+        "relatime"
+    } else {
+        "strictatime"
+    }
+}
+
+/// A host directory's file times are the host files', to the nanosecond
+/// both ways and updated by what Linux updates them for, `O_NOATIME`
+/// included; its inode flags are the host's to grant, so the ones the user
+/// nixvm runs as may set there are set and the others refused as that
+/// user is refused them (`tests/guest/filetimes.c` and `fileflags.c`, each
+/// in a `/work` of its own).
+#[test]
+fn file_times_and_flags_in_a_host_directory_are_the_hosts() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(root) = built() else { return };
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("filetimes_work");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let times = format!("/work:{}", host_atime(&work));
+    eprintln!("the host directory is checked as {times}");
+    for backend in [None, Some("1")] {
+        for (program, dir) in [("filetimes", times.as_str()), ("fileflags", "/work:host")] {
+            let mut cmd = Command::new("timeout");
+            cmd.args(["--foreground", "120"])
+                .arg(env!("CARGO_BIN_EXE_run-elf-x86"))
+                .arg(root.join(program))
+                .args([program, dir])
+                .current_dir(&work)
+                .env("NIXVM_ROOT", root)
+                .env_remove("NIXVM_CPUS")
+                .stdin(Stdio::null());
+            match backend {
+                Some(v) => cmd.env("NIXVM_INTERP", v),
+                None => cmd.env_remove("NIXVM_INTERP"),
+            };
+            let out = text(&cmd.output().expect("run the VM"));
+            assert!(
+                out.lines().any(|l| l == "PASS") && !out.contains("FAIL"),
+                "{program} {backend:?}:\n{out}"
+            );
+            assert!(out.contains("== /work/"), "{program} ran elsewhere:\n{out}");
+        }
+        // What the guest set is on the host file, to the nanosecond.
+        let kept = work.join("kept");
+        let mut cmd = Command::new("timeout");
+        cmd.args(["--foreground", "60"])
+            .arg(env!("CARGO_BIN_EXE_run-elf-x86"))
+            .arg(root.join("filetimes"))
+            .args(["filetimes", "--stamp", "/work/kept"])
+            .current_dir(&work)
+            .env("NIXVM_ROOT", root)
+            .env_remove("NIXVM_CPUS")
+            .stdin(Stdio::null());
+        match backend {
+            Some(v) => cmd.env("NIXVM_INTERP", v),
+            None => cmd.env_remove("NIXVM_INTERP"),
+        };
+        let out = text(&cmd.output().expect("run the VM"));
+        assert!(out.lines().any(|l| l == "PASS"), "{backend:?}:\n{out}");
+        let m = std::fs::metadata(&kept).unwrap();
+        assert_eq!((m.atime(), m.atime_nsec()), (1_000_000_000, 123_456_789));
+        assert_eq!((m.mtime(), m.mtime_nsec()), (1_500_000_000, 987_654_321));
+        std::fs::remove_file(&kept).unwrap();
     }
     let _ = std::fs::remove_dir_all(&work);
 }

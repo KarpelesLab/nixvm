@@ -1018,6 +1018,7 @@ impl MountFs for TmpFs {
             ctime: meta.ctime,
             btime: meta.btime,
             flags: meta.flags,
+            keeps_flags: true,
             bsd_flags: meta.bsd_flags,
             inode: meta.inode,
             nlink,
@@ -1256,6 +1257,10 @@ impl MountFs for TmpFs {
             Some(_) => return Err(enotdir()),
             None => return Err(enoent()),
         }
+        // Whether it may go is asked before whether it is empty
+        // (`may_delete` in `vfs_rmdir`).
+        let victim = self.meta_of(rel).map_or(0, |m| m.flags);
+        flags::may_delete(self.dir_flags(rel), victim)?;
         if self
             .nodes
             .keys()
@@ -1263,8 +1268,6 @@ impl MountFs for TmpFs {
         {
             return Err(io::Error::from_raw_os_error(39)); // ENOTEMPTY
         }
-        let victim = self.meta_of(rel).map_or(0, |m| m.flags);
-        flags::may_delete(self.dir_flags(rel), victim)?;
         self.remove_entry(rel);
         self.dir_changed(rel, Time::now());
         Ok(())

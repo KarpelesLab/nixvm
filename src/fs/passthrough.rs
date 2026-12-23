@@ -87,6 +87,9 @@ mod sys {
     pub const O_CREAT: c_int = 0o100;
     pub const O_TRUNC: c_int = 0o1000;
     pub const O_NONBLOCK: c_int = 0o4000;
+    /// Reads through the descriptor leave the access time alone: the file's
+    /// owner's to ask for.
+    pub const O_NOATIME: c_int = 0o1_000_000;
     #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
     pub const O_DIRECTORY: c_int = 0o200_000;
     #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
@@ -1606,6 +1609,7 @@ fn attrs_of(m: &fs::Metadata) -> Attrs {
         btime: m.created().ok().map(Time::from),
         // Read on request ([`MountFs::get_flags`]): the host enforces them.
         flags: 0,
+        keeps_flags: false,
         bsd_flags: 0,
         inode: m.ino(),
         nlink: m.nlink() as u32,
@@ -1737,6 +1741,36 @@ impl MountFs for Passthrough {
         let mut f = self.open_for_read(rel)?;
         f.seek(SeekFrom::Start(off))?;
         f.read(buf)
+    }
+
+    /// The host keeps the access time, by its own mount's policy; a read
+    /// that must leave it alone (`O_NOATIME`) is made through a host
+    /// descriptor that says so, where the host lets the user nixvm runs as
+    /// ask for one (it owns the file), and as any other read where not.
+    #[cfg(any(target_os = "linux", nixvm_linux))]
+    fn read_accessed(
+        &mut self,
+        rel: &str,
+        off: u64,
+        buf: &mut [u8],
+        atime: super::Atime,
+    ) -> io::Result<usize> {
+        if atime == super::Atime::Never
+            && !self.read_only
+            && self.unchanging_file(rel).is_none()
+            && let Ok(w) = self.walk(rel, true, false)
+            && let Ok(name) = cstr(&w.name)
+            && let Ok(fd) = raw_openat(
+                w.parent.as_raw_fd(),
+                &name,
+                sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK | sys::O_NOATIME,
+                0,
+            )
+        {
+            use std::os::unix::fs::FileExt;
+            return fs::File::from(fd).read_at(buf, off);
+        }
+        self.read_at(rel, off, buf)
     }
 
     fn page_source(&mut self, rel: &str) -> Option<Arc<dyn PageSource>> {
@@ -1996,20 +2030,27 @@ impl MountFs for Passthrough {
         // can't say where its holes are, the growth counts as data, as it
         // will when it's shrunk or removed.
         let size = meta.len();
-        if len < size {
-            let freed = data_in(&file, size, up(len, BLOCK), up(size, BLOCK));
-            file.set_len(len)?;
-            self.refund(&meta, if len == 0 { u64::MAX } else { freed });
-        } else if len > size {
-            let (from, to) = (down(size, BLOCK), up(len, BLOCK));
-            let before = data_in(&file, size, from, to);
-            file.set_len(len)?;
-            let grew = data_in(&file, len, from, to).saturating_sub(before);
-            if grew > 0 && self.charge_disk(grew).is_err() {
-                let _ = file.set_len(size);
-                return Err(enospc());
+        match len.cmp(&size) {
+            std::cmp::Ordering::Less => {
+                let freed = data_in(&file, size, up(len, BLOCK), up(size, BLOCK));
+                file.set_len(len)?;
+                self.refund(&meta, if len == 0 { u64::MAX } else { freed });
             }
-            self.note_charge(&meta, grew);
+            std::cmp::Ordering::Greater => {
+                let (from, to) = (down(size, BLOCK), up(len, BLOCK));
+                let before = data_in(&file, size, from, to);
+                file.set_len(len)?;
+                let grew = data_in(&file, len, from, to).saturating_sub(before);
+                if grew > 0 && self.charge_disk(grew).is_err() {
+                    let _ = file.set_len(size);
+                    return Err(enospc());
+                }
+                self.note_charge(&meta, grew);
+            }
+            // Nothing to free or to charge, but the host stamps the file as
+            // it does for any `ftruncate` (a `truncate` by path of a file
+            // already that long doesn't get here).
+            std::cmp::Ordering::Equal => file.set_len(len)?,
         }
         Ok(())
     }

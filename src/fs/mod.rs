@@ -99,6 +99,11 @@ pub struct Attrs {
     /// Its inode flags ([`flags`], the `FS_*_FL` bits `FS_IOC_GETFLAGS`
     /// reads); `0` on a filesystem that keeps none.
     pub flags: u32,
+    /// Whether [`Self::flags`] is all there is to say: the filesystem keeps
+    /// inode flags and reports them here, as tmpfs does. Not where it keeps
+    /// none, nor where only [`MountFs::get_flags`] reads them (a host
+    /// directory, whose host enforces its own).
+    pub keeps_flags: bool,
     /// The Darwin `st_flags` a Darwin task set on it (`chflags`), whole:
     /// the ones Linux has too (immutable, append-only, no-dump) are also in
     /// [`Self::flags`], which is what enforces them.
@@ -135,6 +140,7 @@ impl Attrs {
             ctime: Time::ZERO,
             btime: None,
             flags: 0,
+            keeps_flags: false,
             bsd_flags: 0,
             inode: 0,
             nlink: 1,

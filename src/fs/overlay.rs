@@ -703,17 +703,15 @@ impl MountFs for Overlay {
     }
 
     /// The upper's for a node there. One still only in the lower layer has
-    /// the lower's, or none where that keeps none (an image, a read-only
+    /// the ones the lower layer reports for it ([`Attrs::flags`], which a
+    /// copy-up carries), none where that keeps none (an image, a read-only
     /// host directory): the merged filesystem has flags, as overlayfs over
     /// a container runtime's layers has, so `lsattr` lists such a file with
     /// nothing set.
     fn get_flags(&mut self, rel: &str) -> io::Result<u32> {
         match self.layer(rel) {
             Some(Layer::Upper) => self.upper.get_flags(rel),
-            Some(Layer::Lower) => match self.lower.get_flags(rel) {
-                Err(e) if e.raw_os_error() == Some(25) => Ok(0), // ENOTTY
-                flags => flags,
-            },
+            Some(Layer::Lower) => Ok(self.lower.stat(rel).map_or(0, |a| a.flags)),
             None => Err(enoent()),
         }
     }
@@ -828,10 +826,13 @@ impl MountFs for Overlay {
             Some(_) => return Err(enotdir()),
             None => return Err(enoent()),
         };
+        // Whether it may go is asked before whether it is empty, whichever
+        // layer has it (`may_delete` in `vfs_rmdir`).
+        let dir = self.stat(parent_of(rel)).map_or(0, |a| a.flags);
+        super::flags::may_delete(dir, victim.flags)?;
         if !self.readdir(rel)?.is_empty() {
             return Err(enotempty());
         }
-        self.may_remove_lower(rel, &victim)?;
         let lower_was_visible = self.lower_visible(rel);
         if self.upper.stat(rel).is_some() {
             self.clear_markers(rel)?;

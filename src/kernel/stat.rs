@@ -113,9 +113,9 @@ pub fn encode_statx(attrs: &Attrs, request: u32, mount_root: bool) -> [u8; 256] 
     put32(&mut b, 4, 4096); // stx_blksize
     let mut attributes = flags::statx_attributes(attrs.flags);
     // What the filesystem could say: the three flags, where it keeps flags
-    // (tmpfs and what's over it; a birth time tells those apart here).
+    // and says them to `stat` (tmpfs and what's over it).
     let mut attributes_mask = STATX_ATTR_MOUNT_ROOT;
-    if attrs.btime.is_some() || attributes != 0 {
+    if attrs.keeps_flags {
         attributes_mask |= flags::statx_attributes(u32::MAX);
     }
     if mount_root {

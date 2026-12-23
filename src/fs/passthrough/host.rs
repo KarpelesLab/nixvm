@@ -210,6 +210,7 @@ pub fn attrs_at(dirfd: RawFd, path: &CStr) -> io::Result<super::super::Attrs> {
         ctime: time(m.modified()),
         btime: m.created().map(time),
         flags: 0,
+        keeps_flags: false,
         bsd_flags: 0,
         inode: m.inode(),
         nlink: u32::try_from(m.links()).unwrap_or(u32::MAX),

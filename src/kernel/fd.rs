@@ -23,6 +23,8 @@ pub struct FileOffset(Arc<OfdState>);
 struct OfdState {
     pos: AtomicU64,
     append: AtomicBool,
+    /// `O_NOATIME`: reads through it leave the file's access time alone.
+    noatime: AtomicBool,
     /// Keeps the file counted as open for as long as the description lives
     /// — in any task's table, checked out or not, or in flight in a socket
     /// (see [`super::orphan`]).
@@ -42,6 +44,7 @@ impl FileOffset {
         Self(Arc::new(OfdState {
             pos: AtomicU64::new(pos),
             append: AtomicBool::new(false),
+            noatime: AtomicBool::new(false),
             _pin: pin,
         }))
     }
@@ -62,6 +65,14 @@ impl FileOffset {
     }
     pub fn set_append(&self, on: bool) {
         self.0.append.store(on, Ordering::Relaxed);
+    }
+    /// The description's `O_NOATIME` flag.
+    #[must_use]
+    pub fn noatime(&self) -> bool {
+        self.0.noatime.load(Ordering::Relaxed)
+    }
+    pub fn set_noatime(&self, on: bool) {
+        self.0.noatime.store(on, Ordering::Relaxed);
     }
     /// Whether two descriptors share this open file description.
     #[must_use]

@@ -1150,6 +1150,8 @@ impl Kernel {
         if mem.write(buf, &bytes[..n]).is_err() {
             return err(Errno::EFAULT);
         }
+        // Reading a link is an access to it (`vfs_readlink`'s `touch_atime`).
+        vfs.accessed(&abs, false);
         n as i64
     }
 
@@ -1290,11 +1292,13 @@ impl Kernel {
     }
 
     /// `utimensat(dirfd, path, times, flags)` — set a node's access and
-    /// modification times. `times` is `[atime, mtime]`, each a `struct timespec`
-    /// (`{ tv_sec, tv_nsec }`); a `tv_nsec` of `UTIME_NOW` uses the current time,
-    /// `UTIME_OMIT` leaves that field unchanged, and a NULL `times` sets both to
-    /// now. A NULL `path` targets `dirfd` itself (`futimens`);
-    /// `AT_SYMLINK_NOFOLLOW` acts on the link rather than its target.
+    /// modification times, to the nanosecond. `times` is `[atime, mtime]`,
+    /// each a `struct timespec` (`{ tv_sec, tv_nsec }`); a `tv_nsec` of
+    /// `UTIME_NOW` uses the current time, `UTIME_OMIT` leaves that field
+    /// unchanged, and a NULL `times` sets both to now. A NULL `path` targets
+    /// `dirfd` itself (`futimens`); `AT_SYMLINK_NOFOLLOW` acts on the link
+    /// rather than its target. Both fields `UTIME_OMIT` is nothing to do,
+    /// whatever the path (it isn't even looked up).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sys_utimensat(
         &self,
@@ -1327,8 +1331,22 @@ impl Kernel {
             let (Some(a), Some(m)) = (read_field(0), read_field(16)) else {
                 return err(Errno::EFAULT);
             };
+            if (a, m) == (crate::fs::SetTime::Omit, crate::fs::SetTime::Omit) {
+                return 0;
+            }
             (a, m)
         };
+        // `do_utimes_fd` takes no flags; `do_utimes_path` these two.
+        const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+        const AT_EMPTY_PATH: u64 = 0x1000;
+        let known = if pathptr == 0 && dirfd != super::AT_FDCWD {
+            0
+        } else {
+            AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH
+        };
+        if flags & !known != 0 {
+            return err(Errno::EINVAL);
+        }
         self.set_times_at(vfs, cx, dirfd, pathptr, atime, mtime, flags, mem)
     }
 
@@ -1396,6 +1414,12 @@ impl Kernel {
 
     /// Resolve `(dirfd, pathptr, flags)` like `utimensat` does and store the
     /// decoded timestamps. A NULL `pathptr` targets `dirfd` itself (`futimens`).
+    ///
+    /// As `vfs_utimes` and `may_setattr`: a `tv_nsec` that is no nanosecond
+    /// count is `EINVAL`; setting both times to now takes owning the file or
+    /// being allowed to write it (`EACCES`), an explicit time owning it
+    /// (`EPERM`); the filesystem refuses for an immutable or append-only
+    /// file, and stamps the status-change time.
     #[allow(clippy::too_many_arguments)]
     fn set_times_at(
         &self,
@@ -1409,24 +1433,53 @@ impl Kernel {
         mem: &GuestMemory,
     ) -> i64 {
         const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-        // A NULL path means dirfd *is* the file (futimens); otherwise resolve.
+        const AT_EMPTY_PATH: u64 = 0x1000;
+        let of_fd = |cx: &ServiceCtx| match cx.cur.fds.get(dirfd as i32) {
+            Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Ok(path.clone()),
+            _ => Err(err(Errno::EBADF)),
+        };
+        // A NULL path means dirfd *is* the file (futimens), and so does an
+        // empty one with AT_EMPTY_PATH; otherwise resolve.
         let abs = if pathptr == 0 {
-            match cx.cur.fds.get(dirfd as i32) {
-                Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => path.clone(),
-                _ => return err(Errno::EBADF),
-            }
+            of_fd(cx)
         } else {
             let Some(rel) = read_path(mem, pathptr) else {
                 return err(Errno::EFAULT);
             };
-            match self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0) {
-                Ok(p) => p,
-                Err(e) => return e,
+            if rel.is_empty() && flags & AT_EMPTY_PATH != 0 {
+                if dirfd == super::AT_FDCWD {
+                    Ok(cx.cur.cwd.clone())
+                } else {
+                    of_fd(cx)
+                }
+            } else {
+                self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0)
             }
         };
+        let abs = match abs {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        use crate::fs::SetTime::{Now, Omit, Set};
+        for t in [atime, mtime] {
+            if matches!(t, Set { nsec, .. } if !(0..1_000_000_000).contains(&nsec)) {
+                return err(Errno::EINVAL);
+            }
+        }
+        let who = self.fs_who(cx);
+        if !who.exempt()
+            && let Some(a) = vfs.stat(&abs)
+            && !who.owner_or_capable(&a)
+        {
+            if (atime, mtime) != (Now, Now) {
+                return err(Errno::EPERM);
+            }
+            if !who.permission(&a, super::perm::MAY_WRITE) {
+                return err(Errno::EACCES);
+            }
+        }
         match vfs.set_times(&abs, atime, mtime) {
             Ok(()) => {
-                use crate::fs::SetTime::Omit;
                 self.fsn_times(vfs, &abs, atime != Omit, mtime != Omit);
                 0
             }
@@ -1796,6 +1849,11 @@ impl Kernel {
                 self.may_walk(vfs, cx, &who, AT_FDCWD, &Self::as_seen_from_root(cx, &abs))
         {
             return e;
+        }
+        // Nobody writes to an immutable file (`inode_permission`, before
+        // the mode bits are looked at).
+        if mode & 2 != 0 && attrs.flags & crate::fs::flags::IMMUTABLE != 0 {
+            return err(Errno::EPERM);
         }
         if mode != 0 && !Self::may_access(vfs, &who, &attrs, &abs, mode as u32) {
             return err(Errno::EACCES);
@@ -2399,5 +2457,92 @@ mod slash_tests {
         for name in ["/s", "/n", "/h"] {
             assert_eq!(t.kind(name), None, "{name}");
         }
+    }
+}
+
+/// `utimensat` through the real dispatcher on a tmpfs root: what it stores,
+/// what it validates and whom it lets (`vfs_utimes`, `may_setattr`).
+#[cfg(test)]
+mod times_tests {
+    use super::super::testutil::{BASE, call, e, put_str, setup};
+    use super::AT_FDCWD;
+    use crate::abi::arch::Sysno;
+    use crate::abi::errno::Errno;
+    use crate::fs::Time;
+
+    const FD: u64 = AT_FDCWD as u64;
+    const P: u64 = BASE;
+    const TS: u64 = BASE + 0x200;
+    const UTIME_NOW: i64 = (1 << 30) - 1;
+    const UTIME_OMIT: i64 = (1 << 30) - 2;
+
+    #[test]
+    fn utimensat_stores_nanoseconds_and_asks_who_is_setting_them() {
+        let (k, mut mem, mut v, mut cx) = setup();
+        k.vfs.lock().unwrap().create("/f", 0o644).unwrap();
+        let times = |mem: &mut crate::vcpu::GuestMemory, a: (i64, i64), m: (i64, i64)| {
+            for (i, x) in [a.0, a.1, m.0, m.1].into_iter().enumerate() {
+                mem.write(TS + 8 * i as u64, &x.to_le_bytes()).unwrap();
+            }
+        };
+        let mut set = |cx: &mut _, mem: &mut _, path: &str, ts: u64, flags: u64| {
+            put_str(mem, P, path);
+            call(
+                &k,
+                cx,
+                mem,
+                &mut v,
+                Sysno::Utimensat,
+                [FD, P, ts, flags, 0, 0],
+            )
+        };
+        let stat = || k.vfs.lock().unwrap().stat("/f").unwrap();
+
+        times(&mut mem, (10, 123_456_789), (20, 999_999_999));
+        assert_eq!(set(&mut cx, &mut mem, "/f", TS, 0), 0);
+        let a = stat();
+        assert_eq!(a.atime, Time::new(10, 123_456_789));
+        assert_eq!(a.mtime, Time::new(20, 999_999_999));
+        assert!(a.ctime > a.mtime, "the change time is now");
+
+        // One left alone, the other to now.
+        times(&mut mem, (0, UTIME_OMIT), (0, UTIME_NOW));
+        assert_eq!(set(&mut cx, &mut mem, "/f", TS, 0), 0);
+        let a = stat();
+        assert_eq!(a.atime, Time::new(10, 123_456_789));
+        assert!(a.mtime.sec > 1_000_000_000);
+
+        // Nothing to set is nothing looked up; a nanosecond count out of
+        // range and an unknown flag are EINVAL.
+        times(&mut mem, (0, UTIME_OMIT), (0, UTIME_OMIT));
+        assert_eq!(set(&mut cx, &mut mem, "/missing", TS, 0), 0);
+        times(&mut mem, (1, 1_000_000_000), (1, 0));
+        assert_eq!(set(&mut cx, &mut mem, "/f", TS, 0), e(Errno::EINVAL));
+        times(&mut mem, (1, -1), (1, 0));
+        assert_eq!(set(&mut cx, &mut mem, "/f", TS, 0), e(Errno::EINVAL));
+        times(&mut mem, (1, 0), (1, 0));
+        assert_eq!(set(&mut cx, &mut mem, "/f", TS, 0x8000), e(Errno::EINVAL));
+        assert_eq!(set(&mut cx, &mut mem, "/missing", TS, 0), e(Errno::ENOENT));
+
+        // Somebody else's file: a time of one's choosing takes owning it;
+        // now takes being allowed to write it.
+        cx.cur.creds.fsuid = 1000;
+        cx.cur.creds.fsgid = 1000;
+        cx.cur.caps.effective = 0;
+        assert_eq!(set(&mut cx, &mut mem, "/f", TS, 0), e(Errno::EPERM));
+        assert_eq!(set(&mut cx, &mut mem, "/f", 0, 0), e(Errno::EACCES));
+        times(&mut mem, (0, UTIME_NOW), (0, UTIME_NOW));
+        assert_eq!(set(&mut cx, &mut mem, "/f", TS, 0), e(Errno::EACCES));
+        k.vfs.lock().unwrap().set_mode("/f", 0o666).unwrap();
+        assert_eq!(set(&mut cx, &mut mem, "/f", 0, 0), 0);
+        assert_eq!(set(&mut cx, &mut mem, "/f", TS, 0), 0);
+        times(&mut mem, (0, UTIME_NOW), (0, UTIME_OMIT));
+        assert_eq!(set(&mut cx, &mut mem, "/f", TS, 0), e(Errno::EPERM));
+        k.vfs
+            .lock()
+            .unwrap()
+            .set_owner("/f", Some(1000), None)
+            .unwrap();
+        assert_eq!(set(&mut cx, &mut mem, "/f", TS, 0), 0);
     }
 }

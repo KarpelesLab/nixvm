@@ -641,6 +641,8 @@ record! {
         3 => append: bool,
         4 => readable: bool,
         5 => writable: bool,
+        /// `O_NOATIME`.
+        6 => noatime: bool,
     }
 }
 

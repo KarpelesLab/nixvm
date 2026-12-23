@@ -521,10 +521,25 @@ impl Kernel {
                 0
             }
             // Status flags: O_NONBLOCK (wired to every subsystem's blocking
-            // mode — libuv/c-ares rely on it) and O_APPEND (shared by the open
-            // file description); O_ASYNC/O_DIRECT/O_NOATIME are accepted. The
-            // access mode and creation flags can't change.
+            // mode — libuv/c-ares rely on it), O_APPEND and O_NOATIME (shared
+            // by the open file description); O_ASYNC/O_DIRECT are accepted.
+            // The access mode and creation flags can't change.
             F_SETFL => {
+                // `setfl`'s two refusals: O_APPEND doesn't change on an
+                // append-only file, and O_NOATIME is the file's owner's to
+                // ask for.
+                if let Fd::File { path, offset, .. } = &f {
+                    let append = offset.append() != (arg & O_APPEND != 0);
+                    let noatime = arg & super::fileattr::O_NOATIME != 0 && !offset.noatime();
+                    if (append || noatime)
+                        && let Some(a) = self.vfs_for(cx).stat(path)
+                        && ((append && a.flags & crate::fs::flags::APPEND != 0)
+                            || (noatime && !self.owns(cx, &a)))
+                    {
+                        return err(Errno::EPERM);
+                    }
+                    offset.set_noatime(arg & super::fileattr::O_NOATIME != 0);
+                }
                 self.fd_set_nonblock(&f, arg & O_NONBLOCK != 0);
                 if let Some(Fd::Mqueue { flags, .. }) = cx.cur.fds.get_mut(n) {
                     *flags = (*flags & !O_NONBLOCK) | (arg & O_NONBLOCK);
@@ -568,7 +583,13 @@ impl Kernel {
                 } else {
                     0
                 };
-                access | nb | ap
+                let noatime = match &f {
+                    Fd::File { offset, .. } if offset.noatime() => {
+                        super::fileattr::O_NOATIME as i64
+                    }
+                    _ => 0,
+                };
+                access | nb | ap | noatime
             }
             F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW | F_GETLK | F_OFD_GETLK => {
                 self.fcntl_lock(sh, cx, &f, cmd, arg, mem)
