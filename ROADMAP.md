@@ -429,11 +429,16 @@ run went.
     and structures, several tasks) on the x86-64, aarch64, i386 and ARM32
     tables, a fixed budget in `cargo test` and as long as asked with
     `NIXVM_FUZZ_SECS`. Each run of some minutes still found arithmetic
-    overflows in calls it hadn't reached before, so it isn't done. One
-    finding is open: a write or send to a socket or to standard output
-    copies the whole buffer into host memory, up to 2 GiB of a reservation
-    that costs the guest nothing, before any of it is taken (the ignored
-    `a_send_from_a_reservation_copies_what_the_socket_takes`).
+    overflows in calls it hadn't reached before, so it isn't done. What it
+    found of host memory and time is closed: a write or send is copied out
+    of guest memory as its destination takes it, and the calls over a
+    reservation far larger than the machine (which the generator now makes)
+    cost what is mapped. Open there: the kernel's per-page tables of an
+    address space (20 KiB for each 16 MiB a guest maps a page of, about
+    1.3 GiB for a 1 TiB address space) are charged to no limit (the ignored
+    `a_page_in_every_chunk_of_the_address_space_stops_at_the_kernel_memory_limit`),
+    there is no `vm.max_map_count`, and the scheduler on several CPUs is
+    not fuzzed.
     `tests/fuzz_snapshot.rs` changes snapshot files as bytes, chunks and
     records and gives them to the inspection commands and the restore (a
     machine that restores is run and snapshotted again);

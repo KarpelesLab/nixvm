@@ -1113,16 +1113,15 @@ by a number from the guest, or hang. `cargo test` runs 400 cases of each from a
 fixed seed, in a few seconds. A long run takes a seed from the clock and prints it:
 
 ```sh
-NIXVM_FUZZ_SECS=300 NIXVM_FUZZ_ALLOC_REFUSE=1 cargo test --test fuzz_syscalls -- --nocapture
+NIXVM_FUZZ_SECS=300 cargo test --test fuzz_syscalls -- --nocapture
 ```
 
 A failure prints its seed and the calls that reproduce it, minimized, as the body
 of a regression test; the other knobs (`NIXVM_FUZZ_SEED`, `NIXVM_FUZZ_CASES`,
 `NIXVM_FUZZ_KEEP_GOING`, ...) are listed at the top of the file.
 `NIXVM_FUZZ_ALLOC_REFUSE` fails an allocation over the fuzzers' cap instead of
-stopping the run at it, which a long run needs while one finding is open: a
-write or send to a socket or to standard output stages the whole buffer in host
-memory. A release build makes about five times the calls a second and finds
+stopping the run at it, to go on past a finding that is known; none is at the
+moment. A release build makes about five times the calls a second and finds
 panics, but not the overflows a debug build checks for.
 
 What nixvm reads from a file or from a registry is whatever its author says, and
@@ -1172,7 +1171,9 @@ live-update handoff, and the device protocols.
 
 A guest can't exhaust the host: file data in guest memory, tasks, open files, guest RAM
 and disk growth in host directories all have ceilings, and hitting one is an ordinary
-error in the guest. Defaults come from `Limits::for_this_host()`, and can be set with
+error in the guest. A write or send is copied out of guest memory a piece at a time, as
+the pipe, socket or host stream takes it, and a call over a range of the address space
+costs what is mapped there, not what the guest says its length is. Defaults come from `Limits::for_this_host()`, and can be set with
 `SandboxBuilder::limits`, `Vm::set_limits` or the `NIXVM_LIMIT_*` environment variables
 listed under Phase 9 in [ROADMAP.md](ROADMAP.md). CPU and run time have no default limit,
 since nothing can guess what a job needs: set them for untrusted work.

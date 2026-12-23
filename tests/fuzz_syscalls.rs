@@ -11,7 +11,7 @@
 //!
 //! ```text
 //! cargo test --test fuzz_syscalls -- --nocapture            # a few seconds
-//! NIXVM_FUZZ_SECS=300 NIXVM_FUZZ_ALLOC_REFUSE=1 cargo test --test fuzz_syscalls -- --nocapture
+//! NIXVM_FUZZ_SECS=300 cargo test --test fuzz_syscalls -- --nocapture
 //! NIXVM_FUZZ_SEED=0x1234 NIXVM_FUZZ_CASES=1 cargo test --test fuzz_syscalls x86_64
 //! ```
 //!
@@ -35,8 +35,8 @@
 //! - `NIXVM_FUZZ_ALLOC_MB`: the largest single allocation a case may make
 //!   (192).
 //! - `NIXVM_FUZZ_ALLOC_REFUSE`: fail a larger allocation instead of stopping
-//!   at it, and count them: a long run then goes on past the calls that are
-//!   known to stage a whole buffer (see the ignored test at the end).
+//!   at it, and count them: a long run then goes on past a call that is
+//!   known to make one (none is, at the moment).
 //! - `NIXVM_FUZZ_DUMP`: print every case's moves.
 //!
 //! A debug build is the one to fuzz with: overflow checks are on in it, and
@@ -1058,6 +1058,35 @@ fn a_structure_at_the_top_of_the_address_space_is_efault() {
             EFAULT
         );
     }
+}
+
+/// OPEN: what the kernel keeps for each page of an address space (five
+/// tables, in chunks of 16 MiB of address space, shared while a whole chunk
+/// is alike) is host memory charged to no limit. A page mapped in every
+/// 16 MiB makes every chunk its own: 20 KiB of host memory for each 4 KiB
+/// mapping that costs the guest nothing until it is touched, about 1.3 GiB
+/// for a whole address space, and for each process that makes one. It
+/// should stop at the VM's kernel-memory limit (64 MiB on this machine)
+/// with ENOMEM, as Linux's page tables stop at a memory cgroup's; here
+/// every one of them is mapped (and there is no `vm.max_map_count` to stop
+/// at 65530 of them either).
+#[test]
+#[ignore = "per-page tables are charged to no limit"]
+fn a_page_in_every_chunk_of_the_address_space_stops_at_the_kernel_memory_limit() {
+    const ENOMEM: i64 = -12;
+    let cfg = X64;
+    // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, 40000 times.
+    let ops: Vec<Op> = (0..40_000u64)
+        .map(|i| {
+            sys(
+                cfg,
+                "Mmap",
+                [RESERVED + (i << 24), 0x1000, 3, 0x4032, HUGE, 0],
+            )
+        })
+        .collect();
+    let rets = took(cfg, &ops);
+    assert!(rets.contains(&ENOMEM), "every one of them was mapped");
 }
 
 /// `fcntl(F_SETOWN)` with the one process group that has no number is
