@@ -342,6 +342,16 @@ impl Script for Spin {
 /// one on wasm32, which has no timer): system calls, which the slice's own
 /// count also bounds, and exits it doesn't count, interrupts and a fault
 /// whose handler returns to it.
+///
+/// The budget is the embedder's, on the clock, and a round is back within
+/// it and what the vcpu was in the middle of, the time this thread waited
+/// for a CPU left out. What the guest made of the budgets is counted
+/// against the CPU time the pumps had, over as many rounds as it takes
+/// them to have had five budgets' worth: a loaded host keeps this thread
+/// off its CPUs for most of a 5 ms window now and then, and a round in
+/// which the guest then made few moves, or none, is the host's doing.
+/// (Counted a round at a time on the clock, this failed one run in four on
+/// a machine with more to run than CPUs.)
 #[test]
 fn a_time_budget_gets_the_embedder_back_from_a_guest_that_spins() {
     use nixvm::kernel::Pumped;
@@ -387,20 +397,37 @@ fn a_time_budget_gets_the_embedder_back_from_a_guest_that_spins() {
             };
             let armed = arm("spin", move || format!("{cfg:?}, spin {i}"));
             let m = Machine::new(cfg, Box::new(Spin(first, spin)), armed.ticker());
-            for round in 0..5 {
-                let before = m.trace().len();
-                let t0 = Instant::now();
-                let r = m.kernel.pump_for(Duration::from_millis(5));
-                let took = t0.elapsed();
+            const BUDGET: Duration = Duration::from_millis(5);
+            let (start, first_move) = (Instant::now(), m.trace().len());
+            let (mut rounds, mut worked) = (0u32, Duration::ZERO);
+            while rounds < 5 || worked < 5 * BUDGET {
+                let (awake, before) = (fuzz_common::Awake::start(), fuzz_common::worked());
+                let r = m.kernel.pump_for(BUDGET);
+                let took = awake.elapsed();
+                let round = fuzz_common::worked().saturating_sub(before);
                 assert_eq!(
                     r.ok(),
                     Some(Pumped::Busy),
-                    "{cfg:?}, spin {i}, round {round}"
+                    "{cfg:?}, spin {i}, round {rounds}"
                 );
                 assert!(took < Duration::from_secs(2), "{cfg:?}, spin {i}: {took:?}");
-                // It did spin: the guest made moves all the while.
-                assert!(m.trace().len() > before + 10, "{cfg:?}, spin {i}");
+                rounds += 1;
+                worked += round;
+                assert!(
+                    start.elapsed() < Duration::from_secs(600),
+                    "{cfg:?}, spin {i}: {worked:?} of CPU in {rounds} rounds and ten minutes"
+                );
             }
+            // It did spin: the guest made moves all the while, more than
+            // two for each budget the pumps had. (The slowest of these, the
+            // fault an arm64 handler returns to, makes about thirty in a
+            // debug build on an idle host, and a CPU shared with a busy
+            // sibling does less in its time.)
+            let moves = (m.trace().len() - first_move) as u128;
+            assert!(
+                moves * BUDGET.as_nanos() > 2 * worked.as_nanos(),
+                "{cfg:?}, spin {i}: {moves} moves in {worked:?} of CPU, {rounds} rounds"
+            );
         }
     }
 }
@@ -1383,7 +1410,10 @@ fn lseek_answers_einval_for_a_position_that_overflows() {
 #[test]
 fn munmap_of_the_whole_address_space_is_quick() {
     for cfg in [X64, A64] {
-        let t0 = std::time::Instant::now();
+        // (The time this thread waited for a CPU left out, as in every
+        // bound of this kind here: on the clock alone it is the host's
+        // load that is measured.)
+        let t0 = fuzz_common::Awake::start();
         // The fuzzer's call (x86_64, seed 0x6e6978766d30).
         assert_eq!(one(cfg, "Munmap", [0, 0xff_ff6f_f000, 0, 0, 0, 0]), 0);
         let took = t0.elapsed();
@@ -1449,8 +1479,10 @@ fn a_wall_time_limit_ends_a_guest_that_spins_without_a_timer() {
                 let r = m.kernel.pump();
                 let _ = tx.send((r.ok(), t0.elapsed()));
             });
+            // (Long enough for a host with more to run than CPUs: what
+            // fails here doesn't return at all.)
             let (r, took) = rx
-                .recv_timeout(Duration::from_secs(30))
+                .recv_timeout(Duration::from_secs(300))
                 .unwrap_or_else(|_| panic!("{cfg:?}, spin {i}: pump didn't return"));
             assert_eq!(r, Some(Pumped::Exited(KILLED)), "{cfg:?}, spin {i}");
             assert!(
@@ -1906,7 +1938,7 @@ fn descriptors_in_flight_are_bounded_by_the_open_file_limit() {
 #[test]
 fn a_fork_with_a_shared_reservation_is_quick() {
     for cfg in [X64, A64] {
-        let t0 = std::time::Instant::now();
+        let t0 = fuzz_common::Awake::start();
         // MAP_SHARED | MAP_FIXED | MAP_ANONYMOUS, PROT_NONE; clone(SIGCHLD).
         let rets = took(
             cfg,
@@ -1942,7 +1974,7 @@ fn calls_over_a_reservation_cost_what_is_there() {
     for cfg in [X64, A64] {
         let all = |name: &str, a: u64, b: u64| sys(cfg, name, [RESERVED, LEN, a, b, 0, 0]);
         let touch = |at: u64| sys(cfg, "Getrandom", [at, 1, 0, 0, 0, 0]);
-        let t0 = std::time::Instant::now();
+        let t0 = fuzz_common::Awake::start();
         let rets = took(
             cfg,
             &[

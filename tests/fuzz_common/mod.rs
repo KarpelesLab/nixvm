@@ -564,7 +564,82 @@ struct Slot {
     seen: u64,
     since: Instant,
     started: Instant,
+    /// Where the host tells how long the case's thread has waited for a
+    /// CPU (see [`waited_of`]), and what that was at `started` and at
+    /// `since`.
+    sched: Option<std::path::PathBuf>,
+    waited_started: Duration,
+    waited_since: Duration,
     repro: Repro,
+}
+
+/// The CPU time this thread has had, to count the work a test did against:
+/// the clock counts the time a loaded host kept the thread off its CPUs as
+/// well. (Where the host has no such clock it is the monotonic one: see
+/// `nixvm::clock`.)
+pub fn worked() -> Duration {
+    nixvm::clock::now_cpu_thread()
+}
+
+/// How long the thread whose `schedstat` this is the text of has waited for
+/// a CPU, in all: the time it was ready to run and not running, the second
+/// number of Linux's `/proc/<pid>/task/<tid>/schedstat`, in nanoseconds.
+fn waited_of(text: &str) -> Option<Duration> {
+    let ns = text.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(Duration::from_nanos(ns))
+}
+
+/// How long this thread has waited for a CPU since it started. Zero where
+/// the host doesn't tell (no Linux, or one built without the count).
+fn waited() -> Duration {
+    use std::os::unix::fs::FileExt;
+    thread_local! {
+        /// (Opened once: the name is this thread's when it is opened.)
+        static SCHED: Option<std::fs::File> =
+            std::fs::File::open("/proc/thread-self/schedstat").ok();
+    }
+    let mut text = [0u8; 96];
+    SCHED
+        .with(|f| {
+            let n = f.as_ref()?.read_at(&mut text, 0).ok()?;
+            waited_of(std::str::from_utf8(&text[..n]).ok()?)
+        })
+        .unwrap_or_default()
+}
+
+/// The `schedstat` file of the calling thread, for another thread to read.
+fn sched_of_this_thread() -> Option<std::path::PathBuf> {
+    thread_local! {
+        static AT: Option<std::path::PathBuf> = std::fs::read_link("/proc/thread-self")
+            .ok()
+            .map(|at| std::path::Path::new("/proc").join(at).join("schedstat"));
+    }
+    AT.with(Clone::clone)
+}
+
+/// A stopwatch for a bound on how long something takes, that leaves out
+/// the time its thread waited for a CPU: on a host with more to run than
+/// CPUs (a loaded machine, a shared CI runner) the clock alone measures the
+/// host. The time the thread slept, or waited for a lock, counts as the
+/// clock counts it: what never comes back fails the bound as it did. Where
+/// the host doesn't tell how long a thread waited, this is the clock.
+pub struct Awake {
+    at: Instant,
+    waited: Duration,
+}
+
+impl Awake {
+    pub fn start() -> Self {
+        Self {
+            at: Instant::now(),
+            waited: waited(),
+        }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        let waited = waited().saturating_sub(self.waited);
+        self.at.elapsed().saturating_sub(waited)
+    }
 }
 
 static SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
@@ -572,6 +647,12 @@ static WATCHDOG: Once = Once::new();
 
 /// How long a case may go without [`Armed::tick`] before it is called hung
 /// (`NIXVM_FUZZ_HANG_SECS`; generous by default, since the machine is shared).
+///
+/// Neither this nor [`case_limit`] counts the time the case's thread waited
+/// for a CPU, where the host tells it (see [`Awake`]): a thread a loaded
+/// host keeps off its CPUs is waiting, not hung, and one that sleeps on
+/// what will not come is found as soon as it was. Ten times as long on the
+/// clock is a hang whatever the host says.
 fn hang_after() -> Duration {
     std::env::var("NIXVM_FUZZ_HANG_SECS")
         .ok()
@@ -607,7 +688,21 @@ fn watchdog() {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for s in slots.iter_mut() {
             let now = s.progress.load(Ordering::Relaxed);
-            if s.started.elapsed() > case_limit {
+            let waited = s
+                .sched
+                .as_deref()
+                .and_then(|at| std::fs::read_to_string(at).ok())
+                .and_then(|text| waited_of(&text))
+                .unwrap_or(s.waited_since);
+            let awake = |from: Instant, waited_then: Duration| {
+                from.elapsed()
+                    .saturating_sub(waited.saturating_sub(waited_then))
+            };
+            let (ran, quiet) = (
+                awake(s.started, s.waited_started),
+                awake(s.since, s.waited_since),
+            );
+            if ran > case_limit || s.started.elapsed() > 10 * case_limit {
                 eprintln!(
                     "\nfuzz {}: still running after {:.0}s (a hang); reproducer:\n{}",
                     s.name,
@@ -619,7 +714,8 @@ fn watchdog() {
             if now != s.seen {
                 s.seen = now;
                 s.since = Instant::now();
-            } else if s.since.elapsed() > limit {
+                s.waited_since = waited;
+            } else if quiet > limit || s.since.elapsed() > 10 * limit {
                 eprintln!(
                     "\nfuzz {}: no progress for {:.0}s (a hang); reproducer:\n{}",
                     s.name,
@@ -671,6 +767,7 @@ pub fn arm(name: &str, repro: impl Fn() -> String + Send + 'static) -> Armed {
             .expect("the watchdog thread");
     });
     let progress = Arc::new(AtomicU64::new(1));
+    let waited = waited();
     SLOTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -681,6 +778,9 @@ pub fn arm(name: &str, repro: impl Fn() -> String + Send + 'static) -> Armed {
             seen: 0,
             since: Instant::now(),
             started: Instant::now(),
+            sched: sched_of_this_thread(),
+            waited_started: waited,
+            waited_since: waited,
             repro: Box::new(repro),
         });
     static FROM_ENV: std::sync::Once = std::sync::Once::new();

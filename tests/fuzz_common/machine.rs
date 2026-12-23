@@ -264,7 +264,9 @@ const REISSUES: u32 = 64;
 pub const PUMP_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How many budgets in a row [`Machine::run`] lets the kernel stay busy
-/// without a task making a move: three seconds.
+/// without a task making a move: three seconds, less what the pumps waited
+/// for a CPU (a budget is the clock's, and one that passes with this thread
+/// kept off its CPU by a loaded host is no work done, and no move missed).
 const BUSY_BUDGETS: u32 = 12;
 
 /// How many exits [`Machine::run`] lets the tasks make once the script's
@@ -1021,10 +1023,12 @@ impl Machine {
         let mut stalls = 0;
         // Budgets spent since the guest last made a move: a kernel that stays
         // busy that long over calls it neither answers nor parks is stuck.
-        let (mut idle, mut moves) = (0u32, 0);
+        let (mut idle, mut moves) = (std::time::Duration::ZERO, 0);
         loop {
             PUMPS.fetch_add(1, Ordering::Relaxed);
+            let pump = super::Awake::start();
             let r = self.kernel.pump_for(PUMP_BUDGET);
+            let pump = pump.elapsed();
             if std::env::var_os("NIXVM_FUZZ_DEBUG").is_some() {
                 let s = lock(&self.sh);
                 eprintln!(
@@ -1052,10 +1056,14 @@ impl Machine {
                     if overtime > OVERTIME {
                         return None;
                     }
-                    idle = if now == moves { idle + 1 } else { 0 };
+                    idle = if now == moves {
+                        idle + pump
+                    } else {
+                        std::time::Duration::ZERO
+                    };
                     moves = now;
                     assert!(
-                        idle < BUSY_BUDGETS,
+                        idle < BUSY_BUDGETS * PUMP_BUDGET,
                         "the kernel stays busy without the guest making a move"
                     );
                 }

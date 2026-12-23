@@ -3916,7 +3916,8 @@ mod tests {
                 + m.shared_anon.chunks()
                 + m.fork_policy.chunks()
         };
-        let t0 = std::time::Instant::now();
+        // (In CPU time: on the clock it is the host's load that is measured.)
+        let t0 = crate::clock::now_cpu_thread();
         m.map(lo, len, Prot::READ).unwrap();
         // One chunk for each table that holds something other than its
         // default: `mapped` and `prot` (shared by all of their slots).
@@ -4012,9 +4013,9 @@ mod tests {
         // No table holds a chunk of its own for any of it.
         assert!(tables(&m) <= 4, "{}", tables(&m));
         assert!(
-            t0.elapsed() < std::time::Duration::from_secs(10),
+            crate::clock::now_cpu_thread().saturating_sub(t0) < std::time::Duration::from_secs(10),
             "{:?}",
-            t0.elapsed()
+            crate::clock::now_cpu_thread().saturating_sub(t0)
         );
     }
 
@@ -4042,7 +4043,8 @@ mod tests {
         assert_eq!(tables(&m)[..2], [2, 2]);
         let used = |m: &GuestMemory| m.allocator().lock().unwrap().alloc_count();
         let before = used(&m);
-        let t0 = std::time::Instant::now();
+        // (In CPU time: on the clock it is the host's load that is measured.)
+        let t0 = crate::clock::now_cpu_thread();
         m.unmap(DEFAULT_GUEST_BASE, DEFAULT_GUEST_VSIZE).unwrap();
         assert_eq!(
             tables(&m),
@@ -4057,9 +4059,9 @@ mod tests {
         }
         // (A page at a time, this took most of a minute in a debug build.)
         assert!(
-            t0.elapsed() < std::time::Duration::from_secs(5),
+            crate::clock::now_cpu_thread().saturating_sub(t0) < std::time::Duration::from_secs(5),
             "{:?}",
-            t0.elapsed()
+            crate::clock::now_cpu_thread().saturating_sub(t0)
         );
         // And a range in the middle takes just its pages.
         m.map(lo, 4 * PAGE_SIZE, Prot::rw()).unwrap();
