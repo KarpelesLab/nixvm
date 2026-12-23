@@ -46,6 +46,7 @@ use std::sync::atomic::AtomicU64;
 use fuzz_common::machine::{self, Config, Machine, Op, Replay, mounts_with};
 use fuzz_common::{Rng, check_bytes, drive, mutate};
 use nixvm::abi::Arch;
+use nixvm::kernel::Pumped;
 use nixvm::loader::{self, ProcessSpec};
 use nixvm::vcpu::GuestMemory;
 use nixvm::vcpu::mem::{DEFAULT_GUEST_BASE, DEFAULT_GUEST_VSIZE};
@@ -602,7 +603,14 @@ pub fn elf_exec_target(input: &[u8]) {
         Box::new(Replay::new(&ops)),
         Arc::new(AtomicU64::new(0)),
     );
-    let _ = m.finish();
+    // Until PID 1 exits or the calls are made: a task that `execve` made a
+    // Darwin one answers the exit that follows them with an error, for ever.
+    for _ in 0..256 {
+        match m.kernel.pump_for(std::time::Duration::from_millis(2)) {
+            Ok(Pumped::Busy) if m.trace().len() < ops.len() => {}
+            _ => break,
+        }
+    }
 }
 
 fn exec_input(how: u8, files: &[Vec<u8>]) -> Vec<u8> {
@@ -619,7 +627,7 @@ fn exec_input(how: u8, files: &[Vec<u8>]) -> Vec<u8> {
 fn elf_exec() {
     let name = "elf_exec";
     fuzz_common::on_small_stack(1024, || {
-        drive(name, 300, |seed| {
+        drive(name, 500, |seed| {
             let mut rng = Rng::new(seed);
             let how = rng.next() as u8;
             let arch = if how & 1 == 0 {
@@ -1021,7 +1029,7 @@ mod darwin {
     fn macho_load() {
         let name = "macho_load";
         fuzz_common::on_small_stack(1024, || {
-            drive(name, 1000, |seed| {
+            drive(name, 2000, |seed| {
                 let mut rng = Rng::new(seed);
                 let arch = if rng.flip() {
                     Arch::X86_64
@@ -1147,7 +1155,7 @@ mod darwin {
     fn slide_info() {
         let name = "slide_info";
         fuzz_common::on_small_stack(1024, || {
-            drive(name, 3000, |seed| {
+            drive(name, 6000, |seed| {
                 let mut rng = Rng::new(seed);
                 let info = slide(&mut rng).hostile(&mut rng);
                 // Pages of chained pointers: mostly zeros, links of every
