@@ -30,6 +30,10 @@
 //! nixvm fills the fields libSystem reads at startup; its user time base is
 //! off, so `mach_absolute_time` traps (`-3`), which nixvm answers in
 //! nanoseconds ([`crate::darwin::TIMEBASE`]).
+//!
+//! An x86-64 program's is elsewhere, laid out differently, and holds the
+//! clock `mach_absolute_time` reads without a trap: see
+//! [`super::commpage_x86`]. Its pages are 4 KiB ([`page_size`]).
 
 use super::macho::{Cpu, Entry, MH_DYLINKER, MH_EXECUTE, MachO, MachoError};
 use crate::loader::{LoadedImage, ProcessSpec};
@@ -44,11 +48,28 @@ pub const COMMPAGE_LEN: u64 = 0x4000;
 /// Darwin/arm64's page size (16 KiB), which the commpage reports and
 /// segments are aligned to.
 pub const DARWIN_PAGE: u64 = 0x4000;
+/// Darwin/x86-64's page size (4 KiB).
+pub const DARWIN_PAGE_X86: u64 = 0x1000;
+
+/// The page size a Darwin task of `arch` is told (`hw.pagesize`,
+/// `vm_page_size`, the commpage's page shift) and its mappings are aligned
+/// to: 16 KiB on arm64, 4 KiB on x86-64.
+#[must_use]
+pub const fn page_size(arch: crate::abi::Arch) -> u64 {
+    match arch {
+        crate::abi::Arch::Aarch64 => DARWIN_PAGE,
+        crate::abi::Arch::X86_64 => DARWIN_PAGE_X86,
+    }
+}
 /// The shared region: where the dyld shared cache is mapped, from
 /// `SHARED_REGION_BASE_ARM64`. Kept free of anything else. 8 GiB: XNU's
 /// `SHARED_REGION_SIZE_ARM64` says 6, but a macOS 26 cache spans 7.2 (its
 /// header's `sharedRegionSize`) plus up to 512 MiB of slide.
 pub const SHARED_REGION_ARM64: (u64, u64) = (0x1_8000_0000, 0x2_0000_0000);
+/// x86-64's (`SHARED_REGION_BASE_X86_64`, `SHARED_REGION_SIZE_X86_64`):
+/// just under the commpage, far above what nixvm's address space spans
+/// today (docs/darwin.md).
+pub const SHARED_REGION_X86_64: (u64, u64) = (0x7FF8_0000_0000, 0x7_FE00_0000);
 /// The main thread's stack reservation (`DFLSSIZ`, 8 MiB); only the top is
 /// mapped up front, the rest grows on demand.
 const STACK_SIZE: u64 = 8 * 1024 * 1024;
@@ -69,7 +90,7 @@ pub const HOST_SELF_NAME: u32 = 0x303;
 pub enum LoadError {
     /// The file (or the dynamic linker) isn't a usable Mach-O image.
     Macho(MachoError),
-    /// Something the loader doesn't handle (yet), such as an x86-64 program.
+    /// Something the loader doesn't handle (yet).
     Unsupported(String),
     /// Guest memory refused a mapping.
     Mem(MemError),
@@ -143,6 +164,23 @@ pub fn arch_of(file: &[u8]) -> Option<crate::abi::Arch> {
     }
 }
 
+/// [`arch_of`], unless `want` is given and `file` has a slice for it: a
+/// universal program runs as the architecture that was asked for.
+#[must_use]
+pub fn arch_for(file: &[u8], want: Option<crate::abi::Arch>) -> Option<crate::abi::Arch> {
+    let has = |arch| {
+        super::macho::slices(file).is_ok_and(|all| {
+            all.iter()
+                .filter_map(super::macho::Slice::cpu)
+                .any(|c| accepted(arch, true).contains(&c))
+        })
+    };
+    match want {
+        Some(arch) if has(arch) => Some(arch),
+        _ => arch_of(file),
+    }
+}
+
 /// Load the Darwin program `file` (thin or fat) into `mem`, with `dyld` (the
 /// dynamic linker's file) when the program names one, for a CPU that runs
 /// `accept` (see [`accepted`]). `path` is the program's path, for
@@ -150,8 +188,8 @@ pub fn arch_of(file: &[u8]) -> Option<crate::abi::Arch> {
 ///
 /// # Errors
 /// A file that isn't a loadable program (no slice for the CPU, no entry,
-/// `LC_MAIN` without a dynamic linker), a missing dynamic linker, an x86-64
-/// program (not yet), or memory that runs out.
+/// `LC_MAIN` without a dynamic linker), a missing dynamic linker, or memory
+/// that runs out.
 pub fn load(
     mem: &mut GuestMemory,
     file: &[u8],
@@ -165,11 +203,8 @@ pub fn load(
     if exe.filetype != MH_EXECUTE {
         return Err(MachoError::Malformed("not an executable (MH_EXECUTE)").into());
     }
-    if exe.cpu == Cpu::X86_64 {
-        return Err(LoadError::Unsupported(
-            "x86-64 Darwin programs aren't supported yet (docs/darwin.md)".into(),
-        ));
-    }
+    let x86 = exe.cpu == Cpu::X86_64;
+    let page = if x86 { DARWIN_PAGE_X86 } else { DARWIN_PAGE };
     let entry = exe.entry.ok_or(MachoError::Malformed("no entry point"))?;
     let mach_header = exe
         .header_vmaddr()
@@ -203,8 +238,12 @@ pub fn load(
                 .span()
                 .ok_or(MachoError::Malformed("empty dynamic linker"))?;
             // Just above the program, clear of the shared region.
-            let mut base = exe_end.div_ceil(DARWIN_PAGE) * DARWIN_PAGE;
-            let (sr, sr_len) = SHARED_REGION_ARM64;
+            let mut base = exe_end.div_ceil(page) * page;
+            let (sr, sr_len) = if x86 {
+                SHARED_REGION_X86_64
+            } else {
+                SHARED_REGION_ARM64
+            };
             if base < sr + sr_len && base + (hi - lo) > sr {
                 base = sr + sr_len;
             }
@@ -219,7 +258,11 @@ pub fn load(
         (Entry::Thread { pc, .. }, None) => (pc, None),
     };
 
-    map_commpage(mem, ncpus)?;
+    if x86 {
+        map_commpage_x86(mem, ncpus)?;
+    } else {
+        map_commpage(mem, ncpus)?;
+    }
 
     let top = mem.base() + mem.size();
     let stack_bottom = top - STACK_SIZE;
@@ -312,6 +355,38 @@ fn map_commpage(mem: &mut GuestMemory, ncpus: u32) -> Result<(), LoadError> {
     Ok(())
 }
 
+/// Fill and map the x86-64 commpage ([`super::commpage_x86`]), above the
+/// address space's own extent. Its CPU is the software model's and its
+/// clock stands still until whoever runs the program says otherwise
+/// ([`set_commpage_cpu`], the kernel's clock).
+fn map_commpage_x86(mem: &mut GuestMemory, ncpus: u32) -> Result<(), LoadError> {
+    use super::commpage_x86 as cp;
+    let memsize = mem.with_allocator(|fa| fa.free_count() + fa.alloc_count()) as u64 * PAGE_SIZE;
+    let now = crate::clock::now_monotonic().as_nanos() as u64;
+    let page = cp::page(
+        ncpus,
+        memsize,
+        &crate::vcpu::features::X86Cpuid::INTERP,
+        &cp::Nanotime::coarse(now),
+    );
+    mem.map_high_page(cp::BASE, &page).map_err(|e| match e {
+        MemError::OutOfBounds(_) => LoadError::Unsupported(
+            "the x86-64 commpage's address is inside the guest's address space".into(),
+        ),
+        e => LoadError::Mem(e),
+    })
+}
+
+/// Tell an x86-64 Darwin program in `mem` the CPU it runs on (`cpu`, of
+/// `ncpus`): the commpage's capability words, which the loader filled for
+/// the software model. Nothing for a program without that commpage.
+pub fn set_commpage_cpu(mem: &GuestMemory, cpu: &crate::vcpu::CpuFeatures, ncpus: u32) {
+    use super::commpage_x86::{capabilities, off};
+    let caps = capabilities(&cpu.x86, ncpus);
+    mem.high_page_write(off::CPU_CAPABILITIES64, &caps.to_le_bytes());
+    mem.high_page_write(off::CPU_CAPABILITIES, &(caps as u32).to_le_bytes());
+}
+
 /// Lay out the initial stack below `top` (see the module docs); returns the
 /// stack pointer.
 fn build_stack(
@@ -333,7 +408,11 @@ fn build_stack(
             top,
             STACK_SIZE,
             top - STACK_SIZE,
-            DARWIN_PAGE
+            if cpu == Cpu::X86_64 {
+                DARWIN_PAGE_X86
+            } else {
+                DARWIN_PAGE
+            }
         )
         .into_bytes(),
         format!("stack_guard={:#x}", word(1) & !0xff).into_bytes(),
@@ -458,6 +537,96 @@ mod tests {
         // The commpage: 16 KiB pages, 2 CPUs.
         assert_eq!(m.read_vec(COMMPAGE_ARM64 + 0x22, 1).unwrap(), [2]);
         assert_eq!(m.read_vec(COMMPAGE_ARM64 + 0x25, 1).unwrap(), [14]);
+    }
+
+    #[test]
+    fn an_x86_64_program_loads_with_its_own_pages_and_commpage() {
+        use super::super::commpage_x86 as cp;
+        use super::super::macho::build::{fat, image_x86};
+        let text = |b: u8| [b; 16];
+        let (arm, x86) = (text(0xaa), text(0xcc));
+        let seg = |bytes| {
+            [Seg {
+                name: "__TEXT",
+                vmaddr: 0x1_0000_0000,
+                vmsize: 0,
+                prot: 5,
+                bytes,
+            }]
+        };
+        let start = Start::Main(0x1000, "/usr/lib/dyld");
+        let thin_arm = image(MH_EXECUTE, true, &seg(&arm), &start);
+        let thin_x86 = image_x86(MH_EXECUTE, true, &seg(&x86), &start);
+        let exe = fat(&[(0x0100_000c, 0, &thin_arm), (0x0100_0007, 3, &thin_x86)]);
+        let ld_text = [0xdd; 16];
+        let dyld = image_x86(
+            MH_DYLINKER,
+            false,
+            &[Seg {
+                name: "__TEXT",
+                vmaddr: 0,
+                vmsize: 0,
+                prot: 5,
+                bytes: &ld_text,
+            }],
+            &Start::Thread(0x1000),
+        );
+        // A universal program is arm64 unless x86-64 was asked for.
+        use crate::abi::Arch;
+        assert_eq!(arch_of(&exe), Some(Arch::Aarch64));
+        assert_eq!(arch_for(&exe, Some(Arch::X86_64)), Some(Arch::X86_64));
+        assert_eq!(arch_for(&thin_arm, Some(Arch::X86_64)), Some(Arch::Aarch64));
+        assert_eq!(arch_of(&thin_x86), Some(Arch::X86_64));
+
+        let mut m = GuestMemory::new_split(0x1_0000, 1 << 40, 64 << 20);
+        m.set_guest_arch(Arch::X86_64).unwrap();
+        let spec = ProcessSpec::new(["/bin/x"], Vec::<String>::new());
+        let accept = accepted(Arch::X86_64, false);
+        let l = load(&mut m, &exe, Some(&dyld), accept, "/bin/x", &spec, 3).unwrap();
+        assert_eq!(l.cpu, Cpu::X86_64);
+        // The x86-64 slice, and dyld a 4 KiB page above its 0x1010 bytes.
+        assert_eq!(m.read_vec(0x1_0000_1000, 2).unwrap(), [0xcc, 0xcc]);
+        let dyld_base = l.dyld.unwrap();
+        assert_eq!(dyld_base, 0x1_0000_2000);
+        assert_eq!(l.image.entry, dyld_base + 0x1000);
+        assert_eq!(m.read_vec(dyld_base + 0x1000, 2).unwrap(), [0xdd, 0xdd]);
+        // The stack says its guard is a 4 KiB page.
+        let sp = l.image.stack_pointer;
+        let s = |p: u64| String::from_utf8(m.read_cstr(p, 256).unwrap()).unwrap();
+        assert_eq!(m.read_u64(sp).unwrap(), 0x1_0000_0000);
+        // mh, argc, argv[0], NULL, NULL, then apple: the third string.
+        let main_stack = s(m.read_u64(sp + 7 * 8).unwrap());
+        assert!(main_stack.starts_with("main_stack="), "{main_stack}");
+        assert!(main_stack.ends_with(",0x1000"), "{main_stack}");
+        // The commpage is x86-64's: above the address space, not arm64's,
+        // and read-only to the kernel's copies too.
+        assert!(m.read_vec(COMMPAGE_ARM64, 1).is_err());
+        assert_eq!(m.read_vec(cp::BASE, 8).unwrap(), b"commpage");
+        assert!(m.write(cp::BASE, &[1]).is_err());
+        let mut b = [0u8; 16];
+        assert!(m.high_page_read(0, &mut b));
+        assert_eq!(&b, b"commpage 64-bit\0");
+        let mut n = [0u8; 1];
+        assert!(m.high_page_read(cp::off::NCPUS, &mut n));
+        assert_eq!(n, [3]);
+        // The CPU it runs on is told afterwards.
+        let mut cpu = crate::vcpu::CpuFeatures::INTERP;
+        cpu.x86.leaf7_ebx = 0;
+        set_commpage_cpu(&m, &cpu, 3);
+        let mut caps = [0u8; 8];
+        assert!(m.high_page_read(cp::off::CPU_CAPABILITIES64, &mut caps));
+        let caps = u64::from_le_bytes(caps);
+        assert_eq!(caps & 0x2000_0000, 0, "no AVX2 without leaf 7");
+        assert_eq!(caps >> 16 & 0xff, 3);
+        // A forked child reads the same page; a new program starts without.
+        let mut child = m.fork();
+        m.high_page_write(cp::off::NT_NS_BASE, &77u64.to_le_bytes());
+        let mut ns = [0u8; 8];
+        assert!(child.high_page_read(cp::off::NT_NS_BASE, &mut ns));
+        assert_eq!(u64::from_le_bytes(ns), 77);
+        child.exec_reset();
+        assert!(!child.has_high_page());
+        assert!(m.has_high_page());
     }
 
     #[test]

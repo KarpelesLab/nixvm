@@ -13,6 +13,7 @@
 
 pub mod abi;
 pub mod cache;
+pub mod commpage_x86;
 pub mod load;
 pub mod macho;
 
@@ -27,21 +28,17 @@ pub fn trace_enabled() -> bool {
     *ON.get_or_init(|| crate::env::is_set("NIXVM_DARWIN_TRACE"))
 }
 
-/// The CPU backend a Darwin program of `arch` runs on. On a macOS arm64 host
-/// that may create a VM, Hypervisor.framework: the host's own cores, with the
-/// pointer authentication arm64e code needs. Elsewhere (or with
-/// `NIXVM_INTERP` asking for a software CPU) rsemu's AArch64 core, which runs
-/// arm64 programs only. Other backends come later (docs/darwin.md).
+/// The CPU backend a Darwin program of `arch` runs on. An arm64 one: on a
+/// macOS arm64 host that may create a VM, Hypervisor.framework — the host's
+/// own cores, with the pointer authentication arm64e code needs; elsewhere
+/// (or with `NIXVM_INTERP` asking for a software CPU) rsemu's AArch64 core,
+/// which runs arm64 programs only. An x86-64 one: KVM on an x86-64 Linux
+/// host, otherwise (or with `NIXVM_INTERP`) rsemu's x86 core (docs/darwin.md).
 ///
 /// # Errors
 /// What can't run it here, for the user.
 pub fn backend(arch: crate::abi::Arch) -> Result<Box<dyn crate::vcpu::Backend>, String> {
-    match arch {
-        crate::abi::Arch::Aarch64 => crate::vcpu::select(arch).map_err(|e| e.to_string()),
-        crate::abi::Arch::X86_64 => {
-            Err("x86-64 Darwin programs aren't supported yet (docs/darwin.md)".into())
-        }
-    }
+    crate::vcpu::select(arch).map_err(|e| e.to_string())
 }
 
 /// `/etc/master.passwd` from `/etc/passwd` (`name:pw:uid:gid:gecos:home:
@@ -160,6 +157,25 @@ pub fn load_pid1(
     pauth: bool,
 ) -> Result<(crate::loader::LoadedImage, Option<crate::vcpu::PauthKeys>), String> {
     let arch = load::arch_of(file).ok_or_else(|| format!("{path}: no Mach-O slice nixvm runs"))?;
+    load_pid1_as(arch, mounts, mem, file, path, spec, ncpus, pauth)
+}
+
+/// [`load_pid1`] for a VM of `arch` ([`load::arch_for`]): the slice of a
+/// universal program that CPU runs.
+///
+/// # Errors
+/// As [`load_pid1`].
+#[allow(clippy::too_many_arguments)]
+pub fn load_pid1_as(
+    arch: crate::abi::Arch,
+    mounts: &mut crate::fs::MountTable,
+    mem: &mut crate::vcpu::GuestMemory,
+    file: &[u8],
+    path: &str,
+    spec: &crate::loader::ProcessSpec,
+    ncpus: usize,
+    pauth: bool,
+) -> Result<(crate::loader::LoadedImage, Option<crate::vcpu::PauthKeys>), String> {
     let accept = load::accepted(arch, pauth);
     let exe = macho::select(file, accept)
         .and_then(|s| macho::MachO::parse(s.data))

@@ -1148,14 +1148,14 @@ impl Sandbox {
             crate::darwin::stand_in_master_passwd(&mut mounts);
         }
         let arch = if darwin {
-            Self::darwin_arch(&elf, &path)?
+            self.darwin_arch(&elf, &path)?
         } else {
             self.guest_arch(&elf, &path)?
         };
         // The backend first: PID 1's hwcaps describe the CPU it runs on.
         let phase = Phase::start("vm");
         let backend = if darwin {
-            Self::darwin_backend(arch)?
+            self.darwin_backend(arch)?
         } else {
             self.backend(arch, &elf)?
         };
@@ -1171,8 +1171,22 @@ impl Sandbox {
         // A Darwin program may authenticate pointers, with its keys.
         let mut pauth = None;
         let img = if darwin {
-            let (img, e) =
-                self.load_darwin(&mut mounts, &mut mem, &elf, &path, &spec, backend.pauth())?;
+            let (img, e) = self.load_darwin(
+                arch,
+                &mut mounts,
+                &mut mem,
+                &elf,
+                &path,
+                &spec,
+                backend.pauth(),
+            )?;
+            // (An x86-64 program reads its CPU from the commpage.)
+            #[cfg(feature = "darwin")]
+            crate::darwin::load::set_commpage_cpu(
+                &mem,
+                &cpu,
+                u32::try_from(self.config.ncpus).unwrap_or(1),
+            );
             pauth = e;
             img
         } else if let Some(interp) = interp_path(&elf) {
@@ -1559,38 +1573,47 @@ impl Sandbox {
         Ok(backend)
     }
 
-    /// The guest architecture of Darwin program `file`.
+    /// The guest architecture of Darwin program `file`: of a universal one,
+    /// the architecture the configuration fixed, when it has that slice.
     #[cfg_attr(not(feature = "darwin"), allow(clippy::unnecessary_wraps))]
-    fn darwin_arch(file: &[u8], what: &str) -> Result<Arch, Error> {
+    fn darwin_arch(&self, file: &[u8], what: &str) -> Result<Arch, Error> {
         #[cfg(feature = "darwin")]
         {
-            crate::darwin::load::arch_of(file)
+            let want = self.config.arch_explicit.then_some(self.config.arch);
+            crate::darwin::load::arch_for(file, want)
                 .ok_or_else(|| Error::Config(format!("{what}: no Mach-O slice nixvm runs")))
         }
         #[cfg(not(feature = "darwin"))]
         {
-            let _ = (file, what);
+            let _ = (file, what, &self.config);
             Ok(Arch::Aarch64)
         }
     }
 
-    /// The CPU backend for a Darwin program of `arch`.
-    fn darwin_backend(arch: Arch) -> Result<Box<dyn Backend>, Error> {
+    /// The CPU backend for a Darwin program of `arch`
+    /// ([`crate::darwin::backend`], or a software CPU when one was asked
+    /// for).
+    fn darwin_backend(&self, arch: Arch) -> Result<Box<dyn Backend>, Error> {
         #[cfg(feature = "darwin")]
         {
+            if self.config.prefer_interp {
+                return Ok(vcpu::interpreter(arch)?);
+            }
             crate::darwin::backend(arch).map_err(Error::Config)
         }
         #[cfg(not(feature = "darwin"))]
         {
-            let _ = arch;
+            let _ = (arch, &self.config);
             Err(Error::Config("built without the `darwin` feature".into()))
         }
     }
 
     /// Load Darwin program `file` as PID 1 (an arm64e slice if `pauth`):
     /// the image, and the pointer authentication it wants.
+    #[allow(clippy::too_many_arguments)]
     fn load_darwin(
         &self,
+        arch: Arch,
         mounts: &mut MountTable,
         mem: &mut GuestMemory,
         file: &[u8],
@@ -1600,12 +1623,21 @@ impl Sandbox {
     ) -> Result<(crate::loader::LoadedImage, Option<vcpu::PauthKeys>), Error> {
         #[cfg(feature = "darwin")]
         {
-            crate::darwin::load_pid1(mounts, mem, file, path, spec, self.config.ncpus, pauth)
-                .map_err(Error::Config)
+            crate::darwin::load_pid1_as(
+                arch,
+                mounts,
+                mem,
+                file,
+                path,
+                spec,
+                self.config.ncpus,
+                pauth,
+            )
+            .map_err(Error::Config)
         }
         #[cfg(not(feature = "darwin"))]
         {
-            let _ = (mounts, mem, file, path, spec, &self.config, pauth);
+            let _ = (arch, mounts, mem, file, path, spec, &self.config, pauth);
             Err(Error::Config("built without the `darwin` feature".into()))
         }
     }

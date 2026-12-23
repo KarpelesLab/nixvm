@@ -554,6 +554,28 @@ pub(crate) mod build {
         segs: &[Seg<'_>],
         start: &Start<'_>,
     ) -> Vec<u8> {
+        image_for(false, filetype, pagezero, segs, start)
+    }
+
+    /// [`image`] for x86-64: 4 KiB pages, and an `LC_UNIXTHREAD` holding an
+    /// `x86_THREAD_STATE64`.
+    pub(crate) fn image_x86(
+        filetype: u32,
+        pagezero: bool,
+        segs: &[Seg<'_>],
+        start: &Start<'_>,
+    ) -> Vec<u8> {
+        image_for(true, filetype, pagezero, segs, start)
+    }
+
+    fn image_for(
+        x86: bool,
+        filetype: u32,
+        pagezero: bool,
+        segs: &[Seg<'_>],
+        start: &Start<'_>,
+    ) -> Vec<u8> {
+        let page = if x86 { 0x1000 } else { 0x4000 };
         let mut cmds = Vec::new();
         let mut n = 0u32;
         if pagezero {
@@ -591,7 +613,7 @@ pub(crate) mod build {
             name[..s.name.len()].copy_from_slice(s.name.as_bytes());
             cmds.extend_from_slice(&name);
             put64(&mut cmds, s.vmaddr);
-            put64(&mut cmds, s.vmsize.max(filesize.div_ceil(0x4000) * 0x4000));
+            put64(&mut cmds, s.vmsize.max(filesize.div_ceil(page) * page));
             put64(&mut cmds, fileoff);
             put64(&mut cmds, filesize);
             put32(&mut cmds, s.prot);
@@ -601,6 +623,17 @@ pub(crate) mod build {
             n += 1;
         }
         match start {
+            // rax … r15, then rip: the seventeenth of 21 words.
+            Start::Thread(pc) if x86 => {
+                put32(&mut cmds, LC_UNIXTHREAD);
+                put32(&mut cmds, 16 + 42 * 4);
+                put32(&mut cmds, X86_THREAD_STATE64);
+                put32(&mut cmds, 42);
+                for i in 0..21u64 {
+                    put64(&mut cmds, if i == 16 { *pc } else { 0 });
+                }
+                n += 1;
+            }
             Start::Thread(pc) => {
                 put32(&mut cmds, LC_UNIXTHREAD);
                 put32(&mut cmds, 16 + 68 * 4);
@@ -627,8 +660,8 @@ pub(crate) mod build {
         }
         let mut out = Vec::new();
         put32(&mut out, MH_MAGIC_64);
-        put32(&mut out, CPU_TYPE_ARM64);
-        put32(&mut out, 0);
+        put32(&mut out, if x86 { CPU_TYPE_X86_64 } else { CPU_TYPE_ARM64 });
+        put32(&mut out, if x86 { 3 } else { 0 });
         put32(&mut out, filetype);
         put32(&mut out, n);
         put32(&mut out, cmds.len() as u32);
