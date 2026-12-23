@@ -7954,8 +7954,9 @@ impl Kernel {
                 Some((Some(_), _)) => return Some(err(Errno::EACCES)),
                 _ => return Some(err(Errno::ENOENT)),
             }
-            let Some(data) = self.read_file(vfs, &abs) else {
-                return Some(err(Errno::ENOENT));
+            let data = match self.read_image(vfs, &abs) {
+                Ok(data) => data,
+                Err(e) => return Some(err(e)),
             };
             if !data.starts_with(b"#!") {
                 break data;
@@ -8031,8 +8032,10 @@ impl Kernel {
                 {
                     return Some(err(Errno::EACCES));
                 }
-                let Some(interp_elf) = self.read_file(vfs, &interp) else {
-                    return Some(err(Errno::ENOENT)); // what Linux says for a missing one
+                let interp_elf = match self.read_image(vfs, &interp) {
+                    Ok(elf) => elf,
+                    // (`ENOENT` is what Linux says for a missing one.)
+                    Err(e) => return Some(err(e)),
                 };
                 if crate::loader::check(&interp_elf, self.arch).is_err() {
                     return Some(err(Errno::ELIBBAD));
@@ -13532,11 +13535,22 @@ impl Kernel {
     /// A file that never changes (a package's) is read through the page
     /// cache, whose pages outlive the exec: the next exec of the same
     /// program (a shell script runs busybox per command) finds them there.
-    fn read_file(&self, vfs: &mut MountTable, path: &str) -> Option<Vec<u8>> {
-        let path = vfs.follow(path)?;
-        let size = usize::try_from(vfs.stat(&path)?.size).ok()?;
+    ///
+    /// `ENOENT` for a file that isn't there or can't be read, `ENOMEM` for
+    /// one larger than the VM's memory. Linux maps an image; this buffer is
+    /// host memory, as large as the file says it is, and a sparse file
+    /// costs its maker nothing. One that couldn't be loaded into the VM
+    /// isn't read.
+    fn read_image(&self, vfs: &mut MountTable, path: &str) -> Result<Vec<u8>, Errno> {
+        let path = vfs.follow(path).ok_or(Errno::ENOENT)?;
+        let size = vfs.stat(&path).ok_or(Errno::ENOENT)?.size;
+        let most = self.resources.max_memory();
+        if most != 0 && size > most {
+            return Err(Errno::ENOMEM);
+        }
+        let size = usize::try_from(size).map_err(|_| Errno::ENOMEM)?;
         let mut buf = Vec::new();
-        buf.try_reserve_exact(size).ok()?;
+        buf.try_reserve_exact(size).map_err(|_| Errno::ENOMEM)?;
         buf.resize(size, 0);
         let cached = self.pc_source_obj(vfs, &path);
         let memcg = pagecache::IoTask::memcg();
@@ -13573,10 +13587,12 @@ impl Kernel {
         // KiB), so the file is read in whole aligned blocks, each once.
         const BLOCK: u64 = crate::vcpu::filemap::SOURCE_RUN * PAGE_SIZE;
         if !fill(vfs, &mut buf, 0, BLOCK) {
-            return None;
+            return Err(Errno::ENOENT);
         }
         let Some(mut ranges) = elf_file_ranges(&buf) else {
-            return fill(vfs, &mut buf, BLOCK, u64::MAX).then_some(buf);
+            return fill(vfs, &mut buf, BLOCK, u64::MAX)
+                .then_some(buf)
+                .ok_or(Errno::ENOENT);
         };
         ranges.retain(|r| r.1 > 0);
         for r in &mut ranges {
@@ -13599,10 +13615,16 @@ impl Kernel {
         }
         for (off, len) in merged {
             if len > 0 && !fill(vfs, &mut buf, off, len) {
-                return None;
+                return Err(Errno::ENOENT);
             }
         }
-        Some(buf)
+        Ok(buf)
+    }
+
+    /// [`Self::read_image`], or `None`.
+    #[cfg(feature = "darwin")]
+    fn read_file(&self, vfs: &mut MountTable, path: &str) -> Option<Vec<u8>> {
+        self.read_image(vfs, path).ok()
     }
 
     // ---- memory -----------------------------------------------------------

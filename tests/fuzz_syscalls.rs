@@ -1340,3 +1340,20 @@ fn an_image_that_runs_past_its_stack_is_run_with_no_room_for_a_heap() {
         assert_eq!(rets[..3], [3, 0x400, 0], "{cfg:?}");
     }
 }
+
+/// More than the fuzzers' VM has of memory, and than a case may allocate.
+const GIGABYTE: u64 = 1 << 30;
+
+/// `execve` reads the image into host memory, as much of it as the file
+/// says it has, and a sparse file says what its maker likes for nothing: a
+/// gigabyte here, 8 EiB in the fuzzer's case (`syscalls_x86_64` seed
+/// 0x18f3f2af526d29e4), which the host was asked for. An image larger than
+/// the VM's memory couldn't be loaded into it, and isn't read.
+#[test]
+fn an_image_larger_than_the_vms_memory_is_not_read() {
+    for cfg in [X64, A64] {
+        let image = fuzz_common::machine::elf(cfg.arch, false);
+        let rets = took(cfg, &exec_of(cfg, &image, Some(GIGABYTE)));
+        assert_eq!(rets, [3, 0x400, 0, 0, ENOMEM], "{cfg:?}");
+    }
+}
