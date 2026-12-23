@@ -119,7 +119,7 @@ def run(args, tmp):
         return
     sock = tmp / "ctl"
     with (tmp / "out").open("wb") as output, (tmp / "out").open() as log:
-        cmd = [VM, "run", "--control", sock, "--no-network", "--mem", args.memory,
+        cmd = [VM, "run", "--empty-root", "--control", sock, "--no-network", "--mem", args.memory,
                "--cpus", str(args.cpus), "--workdir", tmp, "--", "/work/update-load",
                str(args.touch_mib)]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=output, start_new_session=True)
