@@ -780,3 +780,51 @@ fn a_32_bit_mapping_takes_a_hint_at_the_top_of_the_address_space() {
         );
     }
 }
+
+/// What a task that dies of `SIGSEGV` exits with.
+const KILLED_BY_SIGSEGV: i32 = 128 + 11;
+
+/// A 32-bit `sigreturn` whose frame can't be read raised `SIGSEGV` as an
+/// ordinary pending signal: a task that ignored it went on after a return
+/// that had restored nothing (and, landing on the same call, for good: the
+/// fuzzer's case never ended, `syscalls_i386` seed 0x6e6978766f70). Linux
+/// forces the signal (`signal_fault`, `force_sig`), which neither ignoring
+/// nor blocking survives.
+#[test]
+fn a_32_bit_sigreturn_without_a_frame_kills_a_task_that_ignores_sigsegv() {
+    // In the i386 table: 48 signal, 126 sigprocmask, 119 sigreturn, 173
+    // rt_sigreturn.
+    for sigreturn in [119, 173] {
+        // Ignored: signal(SIGSEGV, SIG_IGN).
+        let ignored = ran(
+            I386,
+            &[
+                Op::sys(0, 48, [11, 1, 0, 0, 0, 0]),
+                Op::sys(0, sigreturn, [0; 6]).sp(HOLE + 0x4000),
+            ],
+        );
+        assert_eq!(ignored.exited, Some(KILLED_BY_SIGSEGV), "{ignored:?}");
+        // Blocked: sigprocmask(SIG_BLOCK, {SIGSEGV}).
+        let blocked = ran(
+            I386,
+            &[
+                Op::sys(0, 126, [0, SCRATCH, 0, 0, 0, 0])
+                    .poke(SCRATCH, &(1u32 << 10).to_le_bytes()),
+                Op::sys(0, sigreturn, [0; 6]).sp(HOLE + 0x4000),
+            ],
+        );
+        assert_eq!(blocked.exited, Some(KILLED_BY_SIGSEGV), "{blocked:?}");
+        // And through `int $0x80` from a 64-bit task.
+        let compat = ran(
+            X64,
+            &[
+                sys(X64, "RtSigaction", [11, SCRATCH, 0, 8, 0, 0]).poke(
+                    SCRATCH,
+                    &[1u64.to_le_bytes(), [0; 8], [0; 8], [0; 8]].concat(),
+                ),
+                Op::sys(0, sigreturn, [0; 6]).sp(HOLE + 0x4000).compat(),
+            ],
+        );
+        assert_eq!(compat.exited, Some(KILLED_BY_SIGSEGV), "{compat:?}");
+    }
+}

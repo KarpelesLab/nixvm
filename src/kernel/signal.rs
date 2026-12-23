@@ -2506,8 +2506,16 @@ impl Kernel {
                 .map(|(lo, hi)| u64::from(lo) | u64::from(hi) << 32)
         };
         let (Ok(sc), Some(mask)) = (mem.read_vec(sc_at, SC32_SIZE as usize), mask) else {
-            cx.cur.pending |= 1 << (SIGSEGV - 1);
-            cx.cur.blocked &= !(1 << (SIGSEGV - 1));
+            // Forced, as Linux's `force_sig(SIGSEGV)` is: a task that blocks
+            // or ignores the signal dies of it all the same, its action back
+            // at the default. Left ignored, it went on after a `sigreturn`
+            // that restored nothing.
+            let bit = 1 << (SIGSEGV - 1);
+            if cx.cur.blocked & bit != 0 || cx.cur.handlers.get(SIGSEGV).handler == SIG_IGN {
+                cx.cur.handlers.set(SIGSEGV, super::SigAction::default());
+            }
+            cx.cur.pending |= bit;
+            cx.cur.blocked &= !bit;
             return 0;
         };
         // SIGKILL and SIGSTOP can't be blocked.
