@@ -1080,6 +1080,10 @@ impl Pair {
     }
 }
 
+/// The most a `MSG_PEEK` holds of what a host connection has delivered: a
+/// receive buffer's worth, as large as Linux long let a TCP socket's grow.
+const HOST_PEEK_MOST: usize = 6 << 20;
+
 /// What a queued `SOCK_SEQPACKET` message costs its sender's buffer beyond
 /// its bytes, as [`datagram_cost`] has a datagram cost: Linux counts each
 /// message's whole buffer against `SO_SNDBUF`, so empty messages fill a
@@ -4945,7 +4949,12 @@ impl Kernel {
         if peek {
             // A peek sees all that has arrived, as Linux's receive queue
             // holds it: take what the connection has ready, up to `cap`, and
-            // keep it for the reads that follow.
+            // keep it for the reads that follow. No more of it than Linux
+            // has long queued for a TCP socket, though (`tcp_rmem`'s largest
+            // was 6 MiB, and is 32 MiB in today's `tcp_init`,
+            // `net/ipv4/tcp.c`): the buffer a guest names may be 2 GiB of a
+            // reservation, and a peer it chose sends as much as is read.
+            let cap = cap.min(HOST_PEEK_MOST);
             let mut eof = false;
             while h.peeked.len() < cap {
                 let mut buf = vec![0u8; (cap - h.peeked.len()).min(256 * 1024)];
@@ -8831,6 +8840,38 @@ mod tests {
             0
         );
         fd
+    }
+
+    /// A peek of a host connection took all the connection had, up to the
+    /// length the guest gave, and kept it: gigabytes of a peer that keeps
+    /// sending, for a buffer that is a reservation. It keeps a receive
+    /// buffer's worth.
+    #[test]
+    fn a_peek_keeps_no_more_of_a_host_connection_than_a_receive_buffer() {
+        const MSG_PEEK: u64 = 2;
+        let (mut k, _, mut v, mut cx) = setup();
+        k.set_egress(Box::new(BulkEgress(0, std::sync::Arc::default())));
+        let (mut mem, buf) = roomy();
+        let fd = host_socket(&k, &mut cx, &mut mem, &mut v);
+        let n = call(
+            &k,
+            &mut cx,
+            &mut mem,
+            &mut v,
+            Sysno::Recvfrom,
+            [fd, buf, 1 << 30, MSG_PEEK, 0, 0],
+        );
+        assert_eq!(n, HOST_PEEK_MOST as i64);
+        let net = k.net.lock().unwrap();
+        let held: usize = net
+            .socks
+            .iter()
+            .map(|s| match &s.kind {
+                Kind::Host(h) => h.peeked.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(held, HOST_PEEK_MOST);
     }
 
     /// A send on a host connection copied the whole buffer out of the guest
