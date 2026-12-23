@@ -502,6 +502,24 @@ struct Blob {
     owner: usize,
 }
 
+impl Blob {
+    /// What the blobs files make may cost in all. Linux charges a blob to
+    /// its maker's memory cgroup (`drm_property_create_blob`:
+    /// GFP_KERNEL_ACCOUNT); here the device holds so much of them, and
+    /// past it `CREATEPROPBLOB` is ENOMEM, as an allocation that fails is.
+    const MOST: usize = 64 << 20;
+
+    /// What a blob a file made counts for: its data and what keeping it
+    /// takes. The kernel's own count for nothing.
+    fn cost(&self) -> usize {
+        if self.owner == 0 {
+            0
+        } else {
+            self.data.len() + 128
+        }
+    }
+}
+
 /// The device's state.
 #[derive(Debug)]
 struct State {
@@ -519,6 +537,8 @@ struct State {
     ms: ModeState,
     fbs: HashMap<u32, Arc<Fb>>,
     blobs: HashMap<u32, Blob>,
+    /// What the blobs files made cost in all (see [`Blob::cost`]).
+    blobs_held: usize,
     in_formats: (u32, u32),
     next_id: u32,
     master: Option<usize>,
@@ -644,6 +664,7 @@ impl Kms {
             },
             fbs: HashMap::new(),
             blobs,
+            blobs_held: 0,
             in_formats: (FIRST_ID, FIRST_ID + 1),
             next_id: FIRST_ID + 3,
             master: None,
@@ -1115,6 +1136,7 @@ impl Drop for FileInner {
             st.master = None;
         }
         st.blobs.retain(|_, b| b.owner != self.id);
+        st.blobs_held = st.blobs.values().map(Blob::cost).sum();
         let mine: Vec<u32> = st
             .fbs
             .values()
@@ -2170,14 +2192,17 @@ impl KmsFile {
                 }
                 let data = mem.read_vec(ptr, len).map_err(|_| EFAULT)?;
                 let mut st = dev.0.st.lock().unwrap();
+                // (There was no bound on how many: see `Blob::MOST`.)
+                let blob = Blob {
+                    data,
+                    owner: self.0.id,
+                };
+                if st.blobs_held + blob.cost() > Blob::MOST {
+                    return Err(ENOMEM);
+                }
+                st.blobs_held += blob.cost();
                 let id = st.alloc_id();
-                st.blobs.insert(
-                    id,
-                    Blob {
-                        data,
-                        owner: self.0.id,
-                    },
-                );
+                st.blobs.insert(id, blob);
                 put32(a, 12, id);
                 Ok(true)
             }
@@ -2186,6 +2211,7 @@ impl KmsFile {
                 let id = le32(a, 0);
                 match st.blobs.get(&id) {
                     Some(b) if b.owner == self.0.id => {
+                        st.blobs_held -= b.cost();
                         st.blobs.remove(&id);
                         Ok(false)
                     }
@@ -2760,6 +2786,15 @@ impl KmsFile {
             cur
         };
         if ty & EVENT != 0 {
+            // A file has 4096 bytes of events it may be owed
+            // (`event_space`, drivers/gpu/drm/drm_file.c), a vblank's being
+            // 32: ENOMEM past it (`drm_event_reserve_init_locked`). One
+            // file queued as many as it asked for.
+            const OWED_MOST: usize = 4096 / 32;
+            let me = Arc::as_ptr(&self.0);
+            if st.waits.iter().filter(|w| w.file.as_ptr() == me).count() >= OWED_MOST {
+                return Err(ENOMEM);
+            }
             st.waits.push(VblankWait {
                 seq: target64,
                 file: Arc::downgrade(&self.0),

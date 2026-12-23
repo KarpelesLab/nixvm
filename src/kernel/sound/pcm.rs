@@ -348,16 +348,19 @@ impl State {
                 sound.played(fmt, &out);
             } else {
                 // What the console sent (silence past it), of which only
-                // the last buffer's worth stays.
-                let n = (to - from) as usize;
-                let tail = n.min(rt.buffer_size as usize);
+                // the last buffer's worth stays, and only that much is
+                // taken out of its queue into a buffer: the frames of all
+                // the time since the stream was last looked at were, which
+                // with a stop threshold that never stops it is as long as
+                // the guest cares to wait.
+                let n = to - from;
+                let tail = n.min(rt.buffer_size) as usize;
                 let cch = usize::from(fmt.channels);
-                let input = sound.recorded(fmt, n);
+                let input = sound.recorded(fmt, n - tail as u64, tail);
                 let ch = rt.channels as usize;
                 let mut samples = vec![0i16; tail * ch];
-                let first = n - tail;
-                for (i, frame) in input.chunks_exact(cch).enumerate().skip(first) {
-                    let o = (i - first) * ch;
+                for (i, frame) in input.chunks_exact(cch).enumerate() {
+                    let o = i * ch;
                     for (c, &v) in frame.iter().enumerate().take(ch) {
                         samples[o + c] = (i32::from(v) * gain[c.min(1)] as i32 / 100) as i16;
                     }

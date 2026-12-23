@@ -455,6 +455,7 @@ impl Image {
         st.next_id = self.next_id;
         st.master = self.master.map(|n| n as usize);
         st.fbs = fbs;
+        st.blobs_held = blobs.values().map(Blob::cost).sum();
         st.blobs = blobs;
         st.base_ns = self.base_ns;
         st.generation = self.generation;

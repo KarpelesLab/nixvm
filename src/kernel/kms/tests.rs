@@ -808,3 +808,34 @@ fn auth_magic_tells_the_master() {
     assert_eq!(g.ioctl(other, drop_master, &[]).0, -i64::from(EINVAL));
     assert_eq!(g.ioctl(master, drop_master, &[]).0, 0);
 }
+
+/// Property blobs are bounded in all, `ENOMEM` past 64 MiB of them with
+/// what keeping each costs, and what is destroyed makes room again. A file
+/// made as many as it asked for, a megabyte each.
+#[test]
+fn property_blobs_are_bounded_in_all() {
+    const ENOMEM: i64 = -12;
+    let mut g = G::new();
+    let fd = g.open(CARD_NODE, 2);
+    assert!(fd >= 0, "open: {fd}");
+    const LEN: u32 = 2048;
+    let mut cb = vec![0u8; 16];
+    put64(&mut cb, 0, ARR);
+    put32(&mut cb, 8, LEN);
+    let most = (64usize << 20) / (LEN as usize + 128);
+    let mut last = 0;
+    for i in 0..most {
+        let (r, out) = g.ioctl(fd, iowr(nr::CREATEPROPBLOB, 16), &cb);
+        assert_eq!(r, 0, "{i}");
+        last = le32(&out, 12);
+    }
+    assert_eq!(g.ioctl(fd, iowr(nr::CREATEPROPBLOB, 16), &cb).0, ENOMEM);
+    let (r, _) = g.ioctl(fd, iowr(nr::DESTROYPROPBLOB, 4), &words(&[last]));
+    assert_eq!(r, 0);
+    assert_eq!(g.ioctl(fd, iowr(nr::CREATEPROPBLOB, 16), &cb).0, 0);
+    assert_eq!(g.ioctl(fd, iowr(nr::CREATEPROPBLOB, 16), &cb).0, ENOMEM);
+    // Closing the file frees them.
+    assert_eq!(g.sys(Sysno::Close, [fd as u64, 0, 0, 0, 0, 0]), 0);
+    let fd = g.open(CARD_NODE, 2);
+    assert_eq!(g.ioctl(fd, iowr(nr::CREATEPROPBLOB, 16), &cb).0, 0);
+}

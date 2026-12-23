@@ -223,12 +223,18 @@ impl Sound {
     }
 
     /// `frames` frames of what the console sent for capture in `format`,
-    /// silence where it sent nothing.
-    fn recorded(&self, format: AudioFormat, frames: usize) -> Vec<i16> {
+    /// after the `skip` before them that nobody wants, silence where it
+    /// sent nothing.
+    fn recorded(&self, format: AudioFormat, skip: u64, frames: usize) -> Vec<i16> {
         let n = frames * usize::from(format.channels);
         let mut out = vec![0i16; n];
         let mut q = self.0.inp.lock().unwrap();
         if q.format == Some(format) {
+            // What came before the frames wanted is dropped where it is.
+            let gone = skip
+                .saturating_mul(2 * u64::from(format.channels))
+                .min(q.data.len() as u64);
+            q.data.drain(..gone as usize);
             let have = (q.data.len() / 2).min(n);
             for s in out.iter_mut().take(have) {
                 let lo = q.data.pop_front().unwrap_or(0);
