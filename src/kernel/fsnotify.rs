@@ -377,6 +377,9 @@ pub(super) struct Moving {
     /// What it replaces: the node, whether a directory, whether its last
     /// link.
     target: Option<(NodeKey, bool, bool)>,
+    /// The two paths, as the task that renames names them.
+    paths: WatchPath,
+    new_path: String,
 }
 
 impl Hub {
@@ -777,6 +780,61 @@ impl FsNotify {
         }
         h.drop_watch(&self.live, id, wd, true);
         true
+    }
+
+    /// The node at `from.path` (as a task of that mount namespace and root
+    /// names it) is at `to` now: the watches added by that path, or for a
+    /// directory by a path under it, are on what the new one names — which
+    /// is how a snapshot records them.
+    fn paths_renamed(&self, node: NodeKey, is_dir: bool, from: &WatchPath, to: &str) {
+        let mut h = self.lock();
+        let h = &mut *h;
+        let same_view = |w: &WatchRec| w.at.mnt_ns == from.mnt_ns && w.at.root == from.root;
+        if is_dir {
+            let under = |p: &str| {
+                p.strip_prefix(from.path.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            };
+            for w in h.groups.values_mut().flat_map(|g| g.watches.values_mut()) {
+                if same_view(w) && under(&w.at.path) {
+                    w.at.path = format!("{to}{}", &w.at.path[from.path.len()..]);
+                }
+            }
+            return;
+        }
+        let node = h.now(node);
+        let Some(m) = h.nodes.get(&node) else {
+            return;
+        };
+        for &(gid, wd) in &m.inotify {
+            if let Some(w) = h.groups.get_mut(&gid).and_then(|g| g.watches.get_mut(&wd))
+                && same_view(w)
+                && w.at.path == from.path
+            {
+                to.clone_into(&mut w.at.path);
+            }
+        }
+    }
+
+    /// The files unlinked while open whose directory still hears of them:
+    /// each with the directory and the name it had there (for a snapshot).
+    pub(crate) fn unlinked_names(&self) -> Vec<(NodeKey, NodeKey, String)> {
+        let h = self.lock();
+        h.unlinked
+            .iter()
+            .map(|(&node, (dir, name))| (node, *dir, name.clone()))
+            .collect()
+    }
+
+    /// Put back one of [`Self::unlinked_names`].
+    pub(crate) fn restore_unlinked(&self, node: NodeKey, dir: NodeKey, name: String) {
+        self.lock().unlinked.insert(node, (dir, name));
+    }
+
+    /// Rename cookies carry on after `cookie` (the last one a snapshot's
+    /// queued events have): a new one pairs with nothing not read yet.
+    pub(crate) fn cookies_after(&self, cookie: u32) {
+        self.cookie.fetch_max(cookie, Ordering::Relaxed);
     }
 
     /// A new rename cookie.
@@ -1361,12 +1419,19 @@ impl Kernel {
                 || (t.kind != NodeKind::Dir && t.nlink <= 1 + self.fsn_hidden_names(vfs, key));
             (key, t.kind == NodeKind::Dir, last)
         });
+        let (mnt_ns, root) = vfs.entered();
         Some(Moving {
             node,
             is_dir: a.kind == NodeKind::Dir,
             from: Self::fsn_dir_of(vfs, from),
             to: Self::fsn_dir_of(vfs, to),
             target,
+            paths: WatchPath {
+                path: from.to_owned(),
+                mnt_ns,
+                root,
+            },
+            new_path: to.to_owned(),
         })
     }
 
@@ -1426,6 +1491,7 @@ impl Kernel {
                 n.inode_removed(target, target_dir, kept == Kept::No);
             }
         }
+        n.paths_renamed(m.node, m.is_dir, &m.paths, &m.new_path);
     }
 
     /// The filesystem mounted at `point` is about to be unmounted: its

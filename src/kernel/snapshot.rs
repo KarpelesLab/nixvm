@@ -2092,6 +2092,7 @@ impl Kernel {
             space_arcs[idx as usize] = Some((Arc::clone(&sh.spaces[slot]), runs));
         }
         let machine = MachineImage {
+            inotify_unlinked: ipc_part.inotify_unlinked,
             inotify_limits: ipc_part.inotify_limits,
             inotifies: ipc_part.inotifies,
             eventfds: ipc_part.eventfds,

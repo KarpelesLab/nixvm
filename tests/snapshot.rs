@@ -66,6 +66,7 @@ fn built() -> Option<&'static Path> {
             "snap_hwbp",
             "smp_traps",
             "snap_events",
+            "inotify_snap",
             "snap_fault",
             "snap_oom",
             "snap_out",
@@ -1003,6 +1004,29 @@ fn event_descriptors_restore() {
     ipc_round_trips(
         "snap_events",
         "seen 0x1e eventfd 7 sem 3 oneshot 1 0 timer_not_early 1 signal 10 child 4\nagain 1 data 1\nnested 1 data 9 poll 0x1 drained 0 loop -1 1\ninotify -1 1\n",
+    );
+}
+
+/// inotify instances keep their watches — by path, by a hidden name for a
+/// file unlinked while open, by node for one whose watched name is gone —
+/// their numbering, the events not read yet, a sleeping reader and an
+/// edge-triggered poller's edge.
+#[test]
+fn inotify_instances_restore_with_their_watches_and_events() {
+    ipc_round_trips(
+        "inotify_snap",
+        "queued 208 bytes, edge 1 then 0\n\
+         before: 3/8000 1/40/c1/r 1/80/c1/r2 4/800 1/20/u 1/200/u 6/4 1/200/h2 (empty)\n\
+         edge again 1 then 0\n\
+         file: 1/20/f 1/2/f 2/2 1/8/f 2/8 (empty)\n\
+         renamed: 1/20/r2 1/2/r2 4/2 1/8/r2 (empty)\n\
+         unlinked: 1/2/u 5/2 1/8/u 5/8 5/400 5/8000 (empty)\n\
+         other name: 1/20/h 1/2/h 6/2 1/8/h (empty)\n\
+         oneshot: 1/20/o 1/2/o 7/2 7/8000 1/8/o 1/20/o 1/2/o 1/8/o (empty)\n\
+         replaced: 1/100/new 1/20/new 1/2/new 1/8/new 1/40/c2/new 1/80/c2/f 2/4 2/400 2/8000 (empty)\n\
+         numbers 8 2 4, gone -1\n\
+         fdinfo 4\n\
+         child 5\n",
     );
 }
 

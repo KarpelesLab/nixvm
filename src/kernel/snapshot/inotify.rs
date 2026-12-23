@@ -8,18 +8,19 @@
 //! A watch is on a node, which the snapshot has no number for that a
 //! restore is sure to give again on every filesystem — a host directory's
 //! files have the host's inode numbers, and may be another host's after a
-//! migration. So a watch is recorded by the path it was added by, in the
-//! mount namespace and under the root directory of the task that added it,
-//! as long as that path still names the watched node; the restore looks the
-//! path up again. A watch whose path doesn't name it any more (the node was
-//! renamed away, or unlinked while open) is recorded by its mount and inode
-//! number, which the filesystems a snapshot carries (tmpfs, an overlay's
-//! upper layer) keep. A watch that can be recorded neither way, and one
-//! whose path names nothing at the restore, fail the snapshot or the restore
-//! by name: a restored instance never has fewer watches than it had.
-//!
-//! Not recorded: which directory a file unlinked while open was in (its
-//! events are told to its own watches only after a restore).
+//! migration. So a watch is recorded by a path that names the watched node,
+//! in the mount namespace and under the root directory of the task that
+//! added it, and the restore looks the path up again: the path it was added
+//! by (kept up with renames made in that same view), or for a file
+//! unlinked while open the hidden name it lives on under. A watch no such
+//! path names any more (renamed through another mount namespace, or by a
+//! path through a symbolic link; another name of it unlinked) is recorded
+//! by its mount and inode number, which a restore gives again wherever the
+//! filesystem is the same one: those a snapshot carries (tmpfs, an
+//! overlay's upper layer), and a host directory checked to be the one it
+//! was. A watch that can be recorded neither way, and one whose path names
+//! nothing at the restore, fail the snapshot or the restore by name: a
+//! restored instance never has fewer watches than it had.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -75,10 +76,18 @@ pub(super) fn capture(
     if limits != [MAX_USER_WATCHES, MAX_USER_INSTANCES, MAX_QUEUED_EVENTS] {
         m.inotify_limits = limits.to_vec();
     }
+    for (node, dir, name) in n.unlinked_names() {
+        // (Of a filesystem unmounted since: nothing hears of it.)
+        if let (Ok(node), Ok(dir)) = (names.node(node), names.node(dir)) {
+            m.inotify_unlinked
+                .push(img::InotifyUnlinkedImage { node, dir, name });
+        }
+    }
     if cap.files.is_empty() {
         return Ok(());
     }
     let mut vfs = k.vfs.lock().unwrap();
+    let hidden: Vec<String> = k.orphans.lock().unwrap().iter().cloned().collect();
     for file in &cap.files {
         // (Nothing is looked up with the instance's lock held.)
         let Some((mut image, watches)) = file.with(|g| {
@@ -104,10 +113,20 @@ pub(super) fn capture(
         }) else {
             return Err(corrupt("a descriptor of no inotify instance"));
         };
-        for (wd, w) in watches {
-            let by_path = vfs
-                .stat_in(w.at.mnt_ns, &w.at.root, &w.at.path)
-                .is_some_and(|a| (a.dev, a.inode) == w.node);
+        for (wd, mut w) in watches {
+            let (mnt_ns, root, watched) = (w.at.mnt_ns, w.at.root.clone(), w.node);
+            let mut names_it = |path: &str| {
+                vfs.stat_in(mnt_ns, &root, path)
+                    .is_some_and(|a| (a.dev, a.inode) == watched)
+            };
+            let by_path = names_it(&w.at.path)
+                || match hidden.iter().find(|o| names_it(o)) {
+                    Some(o) => {
+                        o.clone_into(&mut w.at.path);
+                        true
+                    }
+                    None => false,
+                };
             let node = if by_path {
                 None
             } else {
@@ -175,6 +194,20 @@ pub(super) fn load(k: &Kernel, m: &MachineImage) -> Result<Load, SnapshotError> 
     }
     let mut load = Load::default();
     let mut vfs = k.vfs.lock().unwrap();
+    for u in &m.inotify_unlinked {
+        let mut key = |node: &img::NodeImage| {
+            vfs.stat(&node.mount)
+                .map(|a| (a.dev, node.ino))
+                .ok_or_else(|| {
+                    corrupt(format!(
+                        "an unlinked file's name on {}, which isn't mounted",
+                        node.mount
+                    ))
+                })
+        };
+        let (node, dir) = (key(&u.node)?, key(&u.dir)?);
+        n.restore_unlinked(node, dir, u.name.clone());
+    }
     for image in &m.inotifies {
         // What was there is there again, whatever the limits say.
         let file = k.restored_inotify(image.uid, image.nonblock);
@@ -228,6 +261,7 @@ pub(super) fn load(k: &Kernel, m: &MachineImage) -> Result<Load, SnapshotError> 
                 name: e.name.as_deref().map(Into::into),
             })
             .collect();
+        n.cookies_after(image.events.iter().map(|e| e.cookie).max().unwrap_or(0));
         file.with(|g| {
             g.max_events = usize::try_from(image.max_events).unwrap_or(usize::MAX);
             g.last_wd = image.last_wd.max(0);
@@ -246,6 +280,17 @@ mod tests {
     #[test]
     fn the_machine_state_keeps_every_inotify_field() {
         let m = MachineImage {
+            inotify_unlinked: vec![img::InotifyUnlinkedImage {
+                node: img::NodeImage {
+                    mount: "/tmp".into(),
+                    ino: 7,
+                },
+                dir: img::NodeImage {
+                    mount: "/tmp".into(),
+                    ino: 2,
+                },
+                name: "gone".into(),
+            }],
             inotify_limits: vec![7, 8, 9],
             inotifies: vec![img::InotifyImage {
                 nonblock: true,

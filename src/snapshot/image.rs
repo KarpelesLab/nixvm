@@ -260,6 +260,9 @@ record! {
         43 => pidfds: Vec<PidfdImage>,
         /// `epoll` instances, by index.
         44 => epolls: Vec<EpollImage>,
+        /// Files unlinked while open that the directory they were in still
+        /// hears of, by the name they had there (area files, inotify).
+        45 => inotify_unlinked: Vec<InotifyUnlinkedImage>,
         /// `/proc/sys/fs/inotify/`'s `max_user_watches`,
         /// `max_user_instances` and `max_queued_events`, in that order, if
         /// the guest changed any; empty: the defaults.
@@ -2358,6 +2361,16 @@ record! {
         /// The node it watches, when `path` doesn't name it any more (it
         /// was renamed, or unlinked while open).
         5 => node: Option<NodeImage>,
+    }
+}
+
+record! {
+    /// A file unlinked while open: the directory it was in and its name
+    /// there, which that directory's watches are still told its events by.
+    pub struct InotifyUnlinkedImage {
+        1 => node: NodeImage,
+        2 => dir: NodeImage,
+        3 => name: String,
     }
 }
 
