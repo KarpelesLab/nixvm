@@ -732,7 +732,7 @@ RAM and tmpfs. The table below describes their page encoding.
 | fcntl owner (`F_SETOWN[_EX]`), `F_SETSIG`, lease, `F_NOTIFY`, write hint | `FdMetaImage` | done |
 | unlinked-but-open files (orphans), `O_TMPFILE` | the hidden name (its contents are in its filesystem's tree, as any file's) | done |
 | record locks, OFD locks (by description), `flock`, memfd seals; a waiter (`F_SETLKW`, `flock`) | `FilesImage` lock tables; the waiter re-issues its call | done |
-| inotify | nixvm's is a stub that never reports an event (no watches kept): restored as that stub (`EventFdImage::inotify`, area ipc). Real watches, when they exist: by path | done (stub) |
+| inotify | `InotifyImage` (`MachineImage::inotifies`, key 47; `src/kernel/snapshot/inotify.rs`): each instance (shared by identity across `dup`/`fork`/`SCM_RIGHTS`) with its `O_NONBLOCK`, its user, the queue limit it was made with, the last watch descriptor given out and the events not read yet. Each watch by a path that names the watched node in the mount namespace and root of the task that added it — the one it was added by, kept up with renames, or the hidden name of a file unlinked while open — looked up again on restore; by mount and inode number when no path names it any more. Also the names files unlinked while open had (`inotify_unlinked`, key 45) and the `/proc/sys/fs/inotify` limits when changed (`inotify_limits`, key 46). Watches on host directories ask the host for its changes again. A descriptor of the stub older versions had restores as that stub (`EventFdImage::inotify`) | done; a watch on a filesystem no longer mounted fails the snapshot, one whose path names nothing at the restore fails the restore, each by name |
 
 ### Filesystems (area: filesystems)
 

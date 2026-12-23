@@ -232,16 +232,21 @@ their syscalls in place. node runs, JIT included (`tests/nodejit.rs`).
 
 Per-process procfs, sysfs with CPU and block-device topology, devtmpfs with
 real ptys; `poll`/`select`/`epoll` (edge-triggered and nested), eventfd,
-timerfd, signalfd, pidfd, `memfd_create`, named FIFOs, POSIX message queues and
-System V IPC.
+timerfd, signalfd, pidfd, inotify, `memfd_create`, named FIFOs, POSIX message
+queues and System V IPC.
 
 - **Exit criteria:** programs using epoll and ptys work. Met
   (`tests/guest/pty.c`, `tests/guest/epoll_*.c`, the control socket's
   `exec -t`).
 - **Open:**
-  - inotify is a stub: `inotify_init1` gives a descriptor that never reports
-    an event. `src/kernel/fsnotify.rs` (compiled with the `darwin` feature
-    today) already records file events for `EVFILT_VNODE` and can back it.
+  - inotify tells what the guest does to files as Linux tells it
+    (`tests/guest/inotify.c`, which passes on Linux too), on the notification
+    core kqueue's `EVFILT_VNODE` uses (`src/kernel/fsnotify.rs`, which lists
+    the differences left: device opens, a mapping's hold on its file, the
+    per-user-namespace limits). What changes from outside the VM in a host
+    directory reaches a guest watcher on a Linux host only (forwarded from
+    the host's inotify); on macOS and in the browser a watcher hears of the
+    guest's own changes.
   - fanotify is not provided.
 
 ### Phase 8 — Networking ✅

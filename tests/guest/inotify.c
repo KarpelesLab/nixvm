@@ -268,6 +268,18 @@ static void test_dir(void) {
   NONE(fd);
   CHECK(close(f2) == 0);
   EXPECT(fd, wd, IN_CLOSE_WRITE, "f");
+  /* A descriptor replaced by another is closed (a shell's redirection put
+   * back). */
+  f = open(at("d/f"), O_WRONLY);
+  int spare = open("/dev/null", O_RDONLY), saved = fcntl(spare, F_DUPFD_CLOEXEC, 10);
+  CHECK(f >= 0 && spare >= 0 && saved >= 10 && dup2(f, spare) == spare && close(f) == 0);
+  EXPECT(fd, wd, IN_OPEN, "f");
+  CHECK(write(spare, "r", 1) == 1);
+  EXPECT(fd, wd, IN_MODIFY, "f");
+  CHECK(dup2(saved, spare) == spare);
+  EXPECT(fd, wd, IN_CLOSE_WRITE, "f");
+  CHECK(dup3(spare, saved, O_CLOEXEC) == saved && close(spare) == 0 && close(saved) == 0);
+  NONE(fd);
 
   f = open(at("d/f"), O_RDONLY);
   CHECK(f >= 0);

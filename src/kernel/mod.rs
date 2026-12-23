@@ -6786,6 +6786,9 @@ impl Kernel {
                     && let Some(f) = replaced
                 {
                     self.release_fd_locks(sh, cx, &f);
+                    // (`f` is the reference that tells whether the
+                    // description went with the descriptor.)
+                    self.fsn_fd_closed_unlocked(cx, &f);
                 }
                 self.reap_orphans_locked(sh, cx);
                 r
@@ -12474,7 +12477,6 @@ impl Kernel {
             if let Some(d) = cx.cur.darwin.as_ref() {
                 d.fd_closed(newfd as i32);
             }
-            self.fsn_fd_closed_unlocked(cx, &old);
         }
         self.bump_pipe(&fd, true);
         cx.cur.fds.insert(newfd as i32, fd);

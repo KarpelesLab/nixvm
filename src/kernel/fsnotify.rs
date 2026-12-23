@@ -25,6 +25,26 @@
 //!
 //! The kqueue side keeps BSD's `NOTE_*` values ([`ev`]), so a kqueue reports
 //! them as they are.
+//!
+//! Where it differs from Linux, which tells these through its open files
+//! and dentries and this kernel through paths:
+//!
+//! - Opening a device or a pty raises no `IN_OPEN` (nor its close an
+//!   `IN_CLOSE_*`), and an `O_TMPFILE` open none either.
+//! - A mapping doesn't hold its file open: the file's close is told at the
+//!   last close of its descriptors, not at the `munmap` that follows.
+//! - A descriptor sent over a socket and never received raises no close.
+//! - A removed directory's watches end at the `rmdir`, also while a
+//!   descriptor still has it open.
+//! - What goes through the descriptors of a file unlinked while open is
+//!   told to the directory it was in under one name: the first of its names
+//!   that was unlinked with descriptors opened by it. Whether a descriptor
+//!   was opened by a name is known of the tasks at rest only (a task
+//!   running on another CPU counts as having opened by another name).
+//! - The limits are the VM's (`/proc/sys/fs/inotify`), counted against the
+//!   user who owns the task's user namespace as Linux counts them there;
+//!   the per-namespace limits of `/proc/sys/user/max_inotify_*` are not
+//!   kept apart.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
