@@ -180,6 +180,157 @@ fn instructions_aarch64() {
     );
 }
 
+/// The engines this build has ([`super::Engine::built`]): the interpreter,
+/// and with the `rsemu-jit` feature rsemu's translating engine on its
+/// portable backend and with its host code generator.
+fn engines() -> Vec<super::Engine> {
+    use super::Engine;
+    [Engine::Interp, Engine::Jit, Engine::JitHost]
+        .into_iter()
+        .filter(|e| e.built())
+        .collect()
+}
+
+/// A loop of system calls that each find `value` in register 0, so that
+/// the value says which bytes ran.
+fn marker(arch: Arch, value: u8) -> Vec<u8> {
+    match arch {
+        // movz x0, #value; svc #0; b .-8
+        Arch::Aarch64 => {
+            let movz = 0xD280_0000u32 | u32::from(value) << 5;
+            let code = [movz, 0xD400_0001, 0x17FF_FFFE];
+            code.iter().flat_map(|w| w.to_le_bytes()).collect()
+        }
+        // mov eax, value; syscall; jmp .-9
+        Arch::X86_64 => vec![0xB8, value, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xF7],
+    }
+}
+
+/// Run `vcpu` to its next system call and return the marker it loaded.
+fn marked(vcpu: &mut dyn Vcpu, mem: &mut GuestMemory) -> u64 {
+    assert_eq!(run(vcpu, mem), Exit::Syscall);
+    let value = vcpu.reg(0);
+    vcpu.set_syscall_ret(0);
+    value
+}
+
+/// Code the kernel rewrites while the guest is stopped — a tracer's
+/// breakpoint, a `read` into a page of a JIT's, the frame behind a page
+/// replaced — is what runs next, on every engine: a translating one has
+/// blocks made from the old bytes, and nothing of its own to tell it they
+/// changed (`super::code_of`).
+#[test]
+fn code_the_kernel_rewrites_is_what_runs() {
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        for engine in engines() {
+            let b = crate::vcpu::interpreter_on(arch, engine).unwrap();
+            let what = format!("{} on {engine:?}", arch.as_str());
+            let (mut mem, mut vcpu) = guest(&*b, &marker(arch, 1));
+            // Twice, so that a translating engine has run its block.
+            assert_eq!(marked(&mut *vcpu, &mut mem), 1, "{what}");
+            assert_eq!(marked(&mut *vcpu, &mut mem), 1, "{what}");
+            // A forced write (the page is not writable), as a tracer's.
+            mem.write_init(CODE, &marker(arch, 2)).unwrap();
+            assert_eq!(marked(&mut *vcpu, &mut mem), 2, "{what}: after a poke");
+            assert_eq!(marked(&mut *vcpu, &mut mem), 2, "{what}");
+            // Another frame behind the same address: unmapped and mapped
+            // again, as a library unloaded and another loaded in its place.
+            mem.unmap(CODE, 4 * PAGE_SIZE).unwrap();
+            mem.map(CODE, 4 * PAGE_SIZE, Prot::rx()).unwrap();
+            mem.write_init(CODE, &marker(arch, 3)).unwrap();
+            vcpu.flush_tlb();
+            assert_eq!(marked(&mut *vcpu, &mut mem), 3, "{what}: after a remap");
+            // A thread of the same process (a forked core over the same
+            // memory) that ran the old bytes too.
+            let mut sibling = vcpu.fork().unwrap();
+            assert_eq!(marked(&mut *sibling, &mut mem), 3, "{what}: sibling");
+            mem.write_init(CODE, &marker(arch, 4)).unwrap();
+            assert_eq!(marked(&mut *vcpu, &mut mem), 4, "{what}: after a poke");
+            assert_eq!(marked(&mut *sibling, &mut mem), 4, "{what}: sibling");
+        }
+    }
+}
+
+/// Code one thread of a process writes and another runs — a JIT's compiler
+/// thread, a patched call site — is what the other runs, on every engine:
+/// each thread is a core of its own, and a translating engine sees only its
+/// own core's stores (`super::code_of`).
+#[test]
+fn code_another_thread_rewrites_is_what_runs() {
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        for engine in engines() {
+            let b = crate::vcpu::interpreter_on(arch, engine).unwrap();
+            let what = format!("{} on {engine:?}", arch.as_str());
+            // The marker loop at `CODE`, and at `CODE + 0x100` the writer:
+            // it stores its register 1 at the address in its register 2,
+            // then makes a system call (on AArch64 after the cache
+            // maintenance a program owes: `ic ivau, x2; dsb ish; isb`).
+            let mut code = marker(arch, 1);
+            code.resize(0x100, 0);
+            let (store, value): (Vec<u8>, u64) = match arch {
+                Arch::Aarch64 => (
+                    [
+                        0xB900_0041u32,
+                        0xD50B_7522,
+                        0xD503_3B9F,
+                        0xD503_3FDF,
+                        0xD400_0001,
+                    ]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect(),
+                    u64::from(u32::from_le_bytes(marker(arch, 2)[..4].try_into().unwrap())),
+                ),
+                // mov [rdx], ecx; syscall
+                Arch::X86_64 => (
+                    vec![0x89, 0x0A, 0x0F, 0x05],
+                    u64::from(u32::from_le_bytes(marker(arch, 2)[..4].try_into().unwrap())),
+                ),
+            };
+            code.extend(store);
+            let mut mem = GuestMemory::new(0, 0x40_0000);
+            mem.set_guest_arch(arch).unwrap();
+            mem.map(CODE, PAGE_SIZE, Prot::rwx()).unwrap();
+            mem.write_init(CODE, &code).unwrap();
+            let mut runner = b.new_vcpu(CODE, 0).unwrap();
+            assert_eq!(marked(&mut *runner, &mut mem), 1, "{what}");
+            assert_eq!(marked(&mut *runner, &mut mem), 1, "{what}");
+            let mut writer = runner.fork().unwrap();
+            writer.set_pc(CODE + 0x100);
+            writer.set_reg(1, value);
+            writer.set_reg(2, CODE);
+            assert_eq!(run(&mut *writer, &mut mem), Exit::Syscall, "{what}");
+            assert_eq!(marked(&mut *runner, &mut mem), 2, "{what}: after a store");
+            assert_eq!(marked(&mut *runner, &mut mem), 2, "{what}");
+        }
+    }
+}
+
+/// A translating engine translates: a loop asked for on one is run from
+/// blocks, not by the interpreter under another name.
+#[cfg(feature = "rsemu-jit")]
+#[test]
+fn a_translating_engine_runs_blocks() {
+    use super::Engine;
+    // aarch64: L: add x0, x0, x2; subs x2, x2, #1; b.ne L; svc #0
+    let a64: Vec<u8> = [0x8B02_0000u32, 0xF100_0442, 0x54FF_FFC1, 0xD400_0001]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    for engine in [Engine::Jit, Engine::JitHost] {
+        let mut mem = GuestMemory::new(0, 0x40_0000);
+        mem.set_guest_arch(Arch::Aarch64).unwrap();
+        mem.map(CODE, PAGE_SIZE, Prot::rx()).unwrap();
+        mem.write_init(CODE, &a64).unwrap();
+        let mut vcpu = super::RsemuVcpu::new(CODE, 0, engine);
+        vcpu.set_reg(2, 10_000);
+        assert_eq!(run(&mut vcpu, &mut mem), Exit::Syscall);
+        let stats = vcpu.cpu.jit_stats().expect("a translating engine");
+        assert!(stats.translated > 0, "{engine:?}: {stats:?}");
+        assert!(stats.retired > 20_000, "{engine:?}: {stats:?}");
+    }
+}
+
 /// The median of seven timings of `f`.
 fn median(mut f: impl FnMut() -> Duration) -> Duration {
     let mut t: Vec<Duration> = (0..7).map(|_| f()).collect();

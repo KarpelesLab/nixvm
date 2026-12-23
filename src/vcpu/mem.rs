@@ -224,6 +224,10 @@ pub struct GuestMemory {
     /// own to synchronize, as on Linux. Consumed by
     /// [`GuestMemory::take_icache_dirty`]; x86-64 and the interpreters need none.
     icache_dirty: bool,
+    /// How many times [`GuestMemory::code_generation`] found `icache_dirty`
+    /// set or another core asking, and the core that asked last.
+    code_gen: u64,
+    code_core: u64,
     /// Physical address of this address space's private kernel-stack frame (the
     /// page mapped at [`ctrl::KSTACK_PAGE_VA`]): the shared TSS's kernel stack,
     /// which rsemu's x86 core pushes its exception frames onto. (A KVM vcpu
@@ -727,6 +731,8 @@ impl GuestMemory {
             exec_gen: 0,
             kill_gen: 0,
             icache_dirty: true,
+            code_gen: 0,
+            code_core: 0,
             kstack_pa,
             shared: false,
             memcg: 0,
@@ -1144,6 +1150,22 @@ impl GuestMemory {
     )]
     pub(crate) fn take_icache_dirty(&mut self) -> bool {
         std::mem::take(&mut self.icache_dirty)
+    }
+
+    /// A number that moves whenever the code of this address space may have
+    /// changed behind the back of `core` (a vcpu's own nonzero number) since
+    /// it was last asked for: [`GuestMemory::take_icache_dirty`], counted,
+    /// and another core having asked in between — a thread of the same
+    /// process, which ran, and whose stores `core` did not see. For a
+    /// backend whose vcpus each keep something made from guest code (rsemu's
+    /// translating engines) and ask before every run. Takes the flag, so not
+    /// for a backend that also asks the other way.
+    pub(crate) fn code_generation(&mut self, core: u64) -> u64 {
+        let dirty = std::mem::take(&mut self.icache_dirty);
+        if dirty | (std::mem::replace(&mut self.code_core, core) != core) {
+            self.code_gen += 1;
+        }
+        self.code_gen
     }
 
     /// Where physical address 0 of the pool appears to a hardware page-table
@@ -3296,6 +3318,8 @@ impl GuestMemory {
             exec_gen: 0,
             kill_gen: 0,
             icache_dirty: true,
+            code_gen: 0,
+            code_core: 0,
             kstack_pa: child_kstack,
             shared: self.shared,
             memcg: self.memcg,

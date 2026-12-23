@@ -184,6 +184,9 @@ pub struct Config {
     /// Force the software interpreter instead of the best hardware backend.
     /// Used by CI, the browser (wasm) target, and for portability.
     pub prefer_interp: bool,
+    /// The engine a software CPU runs on ([`SandboxBuilder::engine`]);
+    /// `None` is what `NIXVM_JIT` names, its interpreter by default.
+    pub engine: Option<vcpu::rsemu::Engine>,
     /// Extra host directories shared into the sandbox ("holes"): specific,
     /// chosen paths — never the whole home.
     pub binds: Vec<Bind>,
@@ -333,6 +336,7 @@ impl Default for SandboxBuilder {
                 #[cfg(feature = "oci")]
                 pull: None,
                 prefer_interp: false,
+                engine: None,
                 binds: Vec::new(),
                 mounts: Vec::new(),
                 qcow2: Vec::new(),
@@ -553,6 +557,22 @@ impl SandboxBuilder {
     #[must_use]
     pub fn prefer_interp(mut self, yes: bool) -> Self {
         self.config.prefer_interp = yes;
+        self
+    }
+
+    /// Run the software CPU, when the guest gets one (a 32-bit ARM guest, a
+    /// guest of another architecture than the host's, a host without
+    /// hardware virtualization, [`SandboxBuilder::prefer_interp`]), on
+    /// `engine` instead of what `NIXVM_JIT` names. The translating engines
+    /// need a build with the `rsemu-jit` feature (starting the sandbox
+    /// fails without), and
+    /// [`Engine::JitHost`](vcpu::rsemu::Engine::JitHost) writes executable
+    /// host code made from guest code into this process: see
+    /// docs/rsemu-parity.md, "Translating engines", for what they run and
+    /// what they don't yet do as the interpreter does.
+    #[must_use]
+    pub fn engine(mut self, engine: vcpu::rsemu::Engine) -> Self {
+        self.config.engine = Some(engine);
         self
     }
 
@@ -1646,7 +1666,10 @@ impl Sandbox {
         #[cfg(not(feature = "oci"))]
         let arm_image = false;
         let aarch32 = arm_image || crate::loader::is_arm32(elf);
-        let backend = vcpu::select_or_interpreter_for(arch, aarch32, self.config.prefer_interp)?;
+        let backend = match self.config.engine {
+            Some(engine) => vcpu::select_on(arch, aarch32, self.config.prefer_interp, engine)?,
+            None => vcpu::select_or_interpreter_for(arch, aarch32, self.config.prefer_interp)?,
+        };
         if crate::timing::enabled() {
             crate::timing::note(&backend_note(
                 arch,

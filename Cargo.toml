@@ -106,6 +106,22 @@ apkg = ["dep:apkg", "fetch"]
 # The software CPUs are always included, including in minimal builds.
 # Retain the old feature name for downstream manifests.
 rsemu = []
+# rsemu's translating engines for the software CPUs (docs/rsemu-parity.md,
+# "Translating engines"): guest code lifted to blocks, run on rsemu's portable
+# backend or, on an x86-64 Linux or arm64 host, compiled to host code. Off by
+# default, and asked for at run time even when built (`NIXVM_JIT=1`,
+# `SandboxBuilder::engine`, `nixvm run --jit`): the host backend writes
+# executable code made from guest code into the process. Adds rsemu-ir and
+# rsemu-jit to the dependencies.
+rsemu-jit = [
+    "rsemu-cpu-arm/cpu-arm-a64-lift",
+    "rsemu-cpu-arm/cpu-arm-aprofile-lift",
+    "rsemu-cpu-arm/jit-x86",
+    "rsemu-cpu-arm/jit-arm64",
+    "rsemu-cpu-x86/cpu-x86-lift",
+    "rsemu-cpu-x86/jit-x86",
+    "rsemu-cpu-x86/jit-arm64",
+]
 # Darwin (XNU) guests (src/darwin, src/kernel/darwin; docs/darwin.md): run
 # Mach-O programs — a macOS userland — as a second guest personality beside
 # Linux, on the same kernel objects (files, fds, processes). Early: arm64

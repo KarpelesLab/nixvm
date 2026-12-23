@@ -28,6 +28,17 @@
 //! interpreter engine has no decoded-instruction cache, so code the host
 //! writes needs nothing more.
 //!
+//! # Engines
+//!
+//! The cores run on rsemu's interpreter. With the `rsemu-jit` feature a
+//! backend can be asked for its translating engine instead ([`Engine`]:
+//! `NIXVM_JIT`, [`RsemuBackend::with_engine`]), which keeps blocks made from
+//! guest code and drops one only when its own core stores into the code:
+//! `code_of` is what nixvm adds so that code the kernel or another thread
+//! changed is not run from a stale block. docs/rsemu-parity.md,
+//! "Translating engines", has what the engines cover, what they cost and
+//! what is not covered.
+//!
 //! # Exceptions that do not exit
 //!
 //! rsemu's exit mask covers syscalls, breakpoints and aborts. Anything else a
@@ -159,26 +170,100 @@ mod ec {
     pub const BRK64: u64 = 0x3C;
 }
 
+/// Which of rsemu's execution engines a backend's cores run on
+/// (docs/rsemu-parity.md, "Translating engines").
+///
+/// The interpreter is the default and what nixvm is validated on. The other
+/// two exist in a build with the `rsemu-jit` feature only, and are asked
+/// for: `NIXVM_JIT`, [`RsemuBackend::with_engine`],
+/// `SandboxBuilder::engine`, `nixvm run --jit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Engine {
+    /// One guest instruction at a time.
+    #[default]
+    Interp,
+    /// rsemu's translation runtime on its portable backend: guest code is
+    /// lifted to blocks of its intermediate form, which an evaluator runs.
+    /// No host code is generated.
+    Jit,
+    /// The same with rsemu's host code generator, where it has one for the
+    /// host (x86-64 Linux, arm64): **it writes executable host code made
+    /// from guest code into this process**. A block the generator declines
+    /// runs on the portable backend.
+    JitHost,
+}
+
+impl Engine {
+    /// Whether this build can run `self`: the interpreter always, the
+    /// translating engines with the `rsemu-jit` feature.
+    #[must_use]
+    pub const fn built(self) -> bool {
+        cfg!(feature = "rsemu-jit") || matches!(self, Engine::Interp)
+    }
+
+    /// What `NIXVM_JIT` asks for: unset, empty or `0` is the interpreter,
+    /// `1` or `host` is [`Engine::JitHost`], `ir` is [`Engine::Jit`].
+    ///
+    /// # Errors
+    /// Another value.
+    pub fn from_env() -> Result<Self, VcpuError> {
+        match crate::env::var("NIXVM_JIT").as_deref() {
+            None | Some("" | "0") => Ok(Engine::Interp),
+            Some("1" | "host") => Ok(Engine::JitHost),
+            Some("ir") => Ok(Engine::Jit),
+            Some(other) => Err(VcpuError::Backend(format!(
+                "NIXVM_JIT={other}: expected 0, 1 (or host) or ir"
+            ))),
+        }
+    }
+}
+
 /// Constructs [`RsemuVcpu`]s.
 #[derive(Debug)]
 pub struct RsemuBackend {
     guest: Arch,
     /// The address space every AArch32 vcpu of this backend shares, per pool.
     a32: Arc<aarch32::Pools>,
+    /// What every core of this backend runs on.
+    engine: Engine,
 }
 
 impl RsemuBackend {
     /// A backend for `guest`: aarch64 (rsemu's AArch64 core, and its
     /// A-profile core for 32-bit ARM programs) or x86-64 (its x86 core, in
-    /// 64-bit and compatibility mode).
+    /// 64-bit and compatibility mode), on the engine `NIXVM_JIT` names
+    /// ([`Engine::from_env`]).
     ///
     /// # Errors
-    /// Never, today: every [`Arch`] nixvm knows has a core.
+    /// `NIXVM_JIT` names an engine this build doesn't have, or none.
     pub fn new(guest: Arch) -> Result<Self, VcpuError> {
+        Self::with_engine(guest, Engine::from_env()?)
+    }
+
+    /// [`RsemuBackend::new`] on `engine`, whatever `NIXVM_JIT` says.
+    ///
+    /// # Errors
+    /// A translating engine in a build without the `rsemu-jit` feature:
+    /// refused rather than run on another engine than the one asked for.
+    pub fn with_engine(guest: Arch, engine: Engine) -> Result<Self, VcpuError> {
+        if !engine.built() {
+            return Err(VcpuError::Backend(
+                "rsemu's translating engines need a nixvm built with the `rsemu-jit` feature"
+                    .into(),
+            ));
+        }
         Ok(Self {
             guest,
             a32: Arc::default(),
+            engine,
         })
+    }
+
+    /// The engine this backend's cores run on.
+    #[must_use]
+    pub fn engine(&self) -> Engine {
+        self.engine
     }
 }
 
@@ -193,9 +278,9 @@ impl Backend for RsemuBackend {
 
     fn new_vcpu(&self, entry: u64, stack: u64) -> Result<Box<dyn Vcpu>, VcpuError> {
         if self.guest == Arch::X86_64 {
-            return Ok(Box::new(x86::X86Vcpu::new(entry, stack)));
+            return Ok(Box::new(x86::X86Vcpu::new(entry, stack, self.engine)));
         }
-        let vcpu = RsemuVcpu::new(entry, stack);
+        let vcpu = RsemuVcpu::new(entry, stack, self.engine);
         Ok(Box::new(RsemuVcpu {
             pools: Arc::clone(&self.a32),
             ..vcpu
@@ -225,6 +310,51 @@ impl Backend for RsemuBackend {
 /// it.
 fn part() -> Config {
     Config::max()
+}
+
+/// A number of its own for each core, for [`code_of`].
+fn core_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What the blocks of core `core`'s translating engine are of: the address
+/// space, and how many times its code may have changed behind the core's
+/// back ([`GuestMemory::code_generation`]). A core whose blocks were
+/// translated under another value drops them before it runs.
+///
+/// rsemu's AArch64 and x86 engines keep a block until *the core itself*
+/// stores into its source; what anything else writes there they do not see
+/// (docs/rsemu-parity.md, "Translating engines"). Here "anything else" is
+/// the kernel (a tracer's breakpoint, `read` into a page of code, a page
+/// mapped where another was) and the process's other threads, each on a
+/// core of its own: the threads of one address space never run at the same
+/// time, so a core that finds another ran since it did has to assume that
+/// one wrote code. A single-threaded process pays nothing for the second
+/// half; one whose threads take turns translates again at each turn.
+fn code_of(mem: &mut GuestMemory, core: u64) -> (u64, u64) {
+    (mem.space_id(), mem.code_generation(core))
+}
+
+/// Throw away every block `cpu`'s translating engine holds. Detaching the
+/// access watch (there is none) is the call rsemu documents as doing so
+/// without touching the core's state, its TLB or its exclusive monitor.
+fn drop_translations(cpu: &impl ExitingCore) {
+    let _ = cpu.set_access_watch(None);
+}
+
+/// A core of [`part`] on `engine`.
+fn core(engine: Engine) -> Cpu {
+    let cpu = Cpu::new(part());
+    #[cfg(feature = "rsemu-jit")]
+    let cpu = cpu.with_engine(match engine {
+        Engine::Interp => rsemu_cpu_arm::a64::Engine::Interp,
+        Engine::Jit => rsemu_cpu_arm::a64::Engine::Jit,
+        Engine::JitHost => rsemu_cpu_arm::a64::Engine::JitHost,
+    });
+    #[cfg(not(feature = "rsemu-jit"))]
+    let _ = engine;
+    cpu
 }
 
 /// How far the core's address authentication goes
@@ -379,6 +509,12 @@ pub struct RsemuVcpu {
     pools: Arc<aarch32::Pools>,
     /// Pointer authentication is on, with these keys ([`Vcpu::set_pauth`]).
     pauth: Option<PauthKeys>,
+    /// What this core, its forks and its AArch32 core run on.
+    engine: Engine,
+    /// This core's number, and what its translating engine's blocks were
+    /// last dropped for ([`code_of`]).
+    id: u64,
+    code: (u64, u64),
 }
 
 impl std::fmt::Debug for RsemuVcpu {
@@ -390,8 +526,8 @@ impl std::fmt::Debug for RsemuVcpu {
 }
 
 impl RsemuVcpu {
-    fn new(entry: u64, stack: u64) -> Self {
-        let cpu = Cpu::new(part());
+    fn new(entry: u64, stack: u64, engine: Engine) -> Self {
+        let cpu = core(engine);
         cpu.set_exit_mask(ExitMask::USER.with(ExitReason::BREAKPOINT));
         let mut regs = cpu.sysregs();
         user_state(&mut regs);
@@ -411,6 +547,9 @@ impl RsemuVcpu {
             a32: None,
             pools: Arc::default(),
             pauth: None,
+            engine,
+            id: core_id(),
+            code: (0, 0),
         }
     }
 
@@ -427,6 +566,13 @@ impl RsemuVcpu {
             self.cpu.attach_space(pool.space());
             self.pool = Some(pool);
             self.flush = true;
+        }
+        if self.engine != Engine::Interp {
+            let code = code_of(mem, self.id);
+            if code != self.code {
+                self.code = code;
+                drop_translations(&self.cpu);
+            }
         }
         let ttbr0 = mem.phys_base() + mem.cr3();
         let (id, generation) = (mem.space_id(), mem.tlb_generation());
@@ -905,7 +1051,7 @@ impl Vcpu for RsemuVcpu {
     }
 
     fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
-        let cpu = Cpu::new(part());
+        let cpu = core(self.engine);
         cpu.set_exit_mask(self.cpu.exit_mask());
         if let Some(pool) = &self.pool {
             cpu.attach_space(pool.space());
@@ -946,6 +1092,10 @@ impl Vcpu for RsemuVcpu {
             a32,
             pools: Arc::clone(&self.pools),
             pauth: self.pauth,
+            engine: self.engine,
+            // A new core has translated nothing.
+            id: core_id(),
+            code: (0, 0),
         }))
     }
 
@@ -1015,7 +1165,7 @@ impl Vcpu for RsemuVcpu {
         let a = self
             .a32
             .take()
-            .unwrap_or_else(|| Box::new(aarch32::A32::new(Arc::clone(&self.pools))));
+            .unwrap_or_else(|| Box::new(aarch32::A32::new(Arc::clone(&self.pools), self.engine)));
         a.start(self.cpu.pc(), self.cpu.sp());
         self.a32 = Some(a);
         true

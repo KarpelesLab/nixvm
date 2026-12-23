@@ -83,6 +83,7 @@ use rsemu_cpu_arm::aprofile::monitor::GlobalMonitor;
 use rsemu_cpu_arm::aprofile::vfp::VfpRegs;
 use rsemu_cpu_arm::aprofile::{Arm, Config, fault_detail, psr};
 
+use super::Engine;
 use crate::vcpu::phys::PhysMem;
 use crate::vcpu::{Exit, VcpuError};
 
@@ -582,6 +583,8 @@ pub(super) struct A32 {
     pools: Arc<Pools>,
     /// The high window's epoch the core's TLB was filled in.
     epoch: AtomicU64,
+    /// What this core and its copies run on.
+    engine: Engine,
 }
 
 impl std::fmt::Debug for A32 {
@@ -596,8 +599,16 @@ impl std::fmt::Debug for A32 {
 impl A32 {
     /// A core in User mode, its registers zero, the VFP unit on; it gets
     /// its memory at [`A32::bind`].
-    pub(super) fn new(pools: Arc<Pools>) -> Self {
+    pub(super) fn new(pools: Arc<Pools>, engine: Engine) -> Self {
         let cpu = Arm::new(Config::CORTEX_A53_A32_SIMD);
+        #[cfg(feature = "rsemu-jit")]
+        let cpu = cpu.with_engine(match engine {
+            Engine::Interp => rsemu_cpu_arm::aprofile::Engine::Interp,
+            Engine::Jit => rsemu_cpu_arm::aprofile::Engine::Jit,
+            Engine::JitHost => rsemu_cpu_arm::aprofile::Engine::JitHost,
+        });
+        #[cfg(not(feature = "rsemu-jit"))]
+        let _ = engine;
         let port = Arc::new(Port::default());
         cpu.attach_global_monitor(Arc::clone(&port) as Arc<dyn GlobalMonitor>);
         cpu.set_exit_mask(ExitMask::USER.with(ExitReason::BREAKPOINT));
@@ -608,6 +619,7 @@ impl A32 {
             port,
             pools,
             epoch: AtomicU64::new(0),
+            engine,
         }
     }
 
@@ -637,7 +649,7 @@ impl A32 {
 
     /// A new core with this one's whole user state, not yet bound.
     pub(super) fn copy(&self) -> Self {
-        let new = Self::new(Arc::clone(&self.pools));
+        let new = Self::new(Arc::clone(&self.pools), self.engine);
         new.cpu.set_regs(self.cpu.regs());
         if let Some(vfp) = self.cpu.vfp() {
             new.cpu.set_vfp(vfp);

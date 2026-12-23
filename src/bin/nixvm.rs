@@ -630,6 +630,22 @@ fn cmd_run(name: &str, args: &[String]) -> ExitCode {
                 empty_root = true;
                 i += 1;
             }
+            // The software CPU's engine (NIXVM_JIT's flag): rsemu's
+            // translating one, with its host code generator or without.
+            Some(flag @ ("--jit" | "--jit=host" | "--jit=ir")) => {
+                use nixvm::vcpu::rsemu::Engine;
+                let engine = if flag == "--jit=ir" {
+                    Engine::Jit
+                } else {
+                    Engine::JitHost
+                };
+                if !engine.built() {
+                    eprintln!("nixvm: --jit needs a nixvm built with the `rsemu-jit` feature");
+                    return ExitCode::FAILURE;
+                }
+                builder = builder.engine(engine);
+                i += 1;
+            }
             Some(flag @ ("--qcow2" | "--root-qcow2" | "--overlay-qcow2")) => {
                 let mut fields = args.get(i + 1).map_or("", String::as_str).split(':');
                 let path = fields.next().unwrap_or_default();
@@ -2936,6 +2952,7 @@ fn print_usage() {
                    [--snapshot-on-failure <file>] [--snapshot-on-process-failure <file pattern> ...] <file>|-\n    \
          nixvm version\n    \
          nixvm update [--check]\n    \
+         nixvm run ... [--jit | --jit=ir] -- <cmd>\n    \
          nixvm update (--control <socket> | --control-fd <fd>) [--check | --restart]\n\n\
          The current directory is exposed inside the sandbox at /work, and\n\
          nothing else of the host is.\n\
@@ -3001,6 +3018,11 @@ fn print_usage() {
          interpreter included in every build). A 64-bit\n\
          guest that execs a 32-bit ARM program needs NIXVM_INTERP=rsemu. --azusa\n\
          has no 32-bit ARM packages.\n\
+         --jit (or NIXVM_JIT=1) runs a software CPU on rsemu's translating engine\n\
+         with its host code generator (x86-64 Linux and arm64 hosts): executable\n\
+         host code made from guest code, in this process. --jit=ir (NIXVM_JIT=ir)\n\
+         is the same engine without generated code. Only in a build with the\n\
+         `rsemu-jit` feature, and experimental: see docs/rsemu-parity.md.\n\
          --image runs a Docker/OCI image (a registry name such as alpine:3.20, or a\n\
          `docker save` / OCI layout archive) as `docker run` would: arguments\n\
          replace its Cmd. Set NIXVM_NET=host for network access. A registry\n\

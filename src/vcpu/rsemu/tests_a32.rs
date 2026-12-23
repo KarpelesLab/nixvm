@@ -120,6 +120,7 @@ fn guest_in(entry: u64, pools: aarch32::Pools) -> (GuestMemory, Box<dyn Vcpu>) {
     let backend = RsemuBackend {
         guest: Arch::Aarch64,
         a32: Arc::new(pools),
+        engine: super::Engine::from_env().unwrap(),
     };
     let mut vcpu = backend.new_vcpu(0, 0).unwrap();
     vcpu.reset(CODE + entry, STACK);

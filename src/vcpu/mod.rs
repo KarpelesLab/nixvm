@@ -907,9 +907,19 @@ pub fn select_for(guest: Arch, aarch32: bool) -> Result<Box<dyn Backend>, VcpuEr
     interpreter_for(guest, aarch32)
 }
 
-/// Use rsemu for software execution on every host.
+/// Use rsemu for software execution on every host, on the engine
+/// `NIXVM_JIT` names ([`rsemu::Engine::from_env`]: its interpreter, unless
+/// asked otherwise in a build with the `rsemu-jit` feature).
 pub fn interpreter(guest: Arch) -> Result<Box<dyn Backend>, VcpuError> {
     Ok(Box::new(rsemu::RsemuBackend::new(guest)?))
+}
+
+/// [`interpreter`] on `engine`, whatever `NIXVM_JIT` says.
+///
+/// # Errors
+/// A translating engine in a build without the `rsemu-jit` feature.
+pub fn interpreter_on(guest: Arch, engine: rsemu::Engine) -> Result<Box<dyn Backend>, VcpuError> {
+    Ok(Box::new(rsemu::RsemuBackend::with_engine(guest, engine)?))
 }
 
 /// Both ARM execution states use the same software backend.
@@ -936,6 +946,26 @@ pub fn select_or_interpreter_for(
     } else {
         select_for(guest, aarch32)
     }
+}
+
+/// [`select_or_interpreter_for`] with the software CPU, when that is what
+/// the guest gets, on `engine` ([`interpreter_on`]) rather than on what
+/// `NIXVM_JIT` names. A guest that gets a hardware backend runs on it as it
+/// would have.
+///
+/// # Errors
+/// As [`select_or_interpreter_for`] and [`interpreter_on`].
+pub fn select_on(
+    guest: Arch,
+    aarch32: bool,
+    prefer_interp: bool,
+    engine: rsemu::Engine,
+) -> Result<Box<dyn Backend>, VcpuError> {
+    let backend = select_or_interpreter_for(guest, aarch32, prefer_interp)?;
+    if backend.name() == "rsemu" {
+        return interpreter_on(guest, engine);
+    }
+    Ok(backend)
 }
 
 /// Diagnostic when an accelerated VM tries to switch to AArch32.

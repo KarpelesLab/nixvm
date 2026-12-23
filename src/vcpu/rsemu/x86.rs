@@ -47,7 +47,7 @@ use rsemu_cpu_x86::isa::seg;
 use rsemu_cpu_x86::prot::{RawDesc, SegReg, Sys, TableReg, cr0, cr4, efer, xcr0};
 use rsemu_cpu_x86::{Config, FaultDetail, Features, Regs, VectorSet, X86, flags};
 
-use super::{CHUNK, MAX_TICKS, bridge};
+use super::{CHUNK, Engine, MAX_TICKS, bridge};
 use crate::abi::Arch;
 use crate::vcpu::ctrl::{
     self, GDT_BASE, GDT_ENTRIES, GDT_ENTRY_TLS_MIN, GDT_LIMIT, GDT_POOL_SLOTS, GDT_TLS_ENTRIES,
@@ -117,7 +117,7 @@ const DR6_BS: u64 = 1 << 14;
 pub(crate) fn features() -> CpuFeatures {
     static MODEL: std::sync::OnceLock<CpuFeatures> = std::sync::OnceLock::new();
     *MODEL.get_or_init(|| {
-        let cpu = new_core(None);
+        let cpu = new_core(None, Engine::Interp);
         cpu.set_sys(user_sys(cpu.sys()));
         let [_, _, leaf1_ecx, leaf1_edx] = cpu.cpuid(1, 0);
         let [_, leaf7_ebx, leaf7_ecx, _] = cpu.cpuid(7, 0);
@@ -138,8 +138,16 @@ pub(crate) fn features() -> CpuFeatures {
 
 /// A core of [`FEATURES`] whose power-on reset is behind it (on a scratch
 /// space when `space` is `None`), exiting on what a user-mode host serves.
-fn new_core(space: Option<Arc<AddressSpace>>) -> X86 {
+fn new_core(space: Option<Arc<AddressSpace>>, engine: Engine) -> X86 {
     let cpu = X86::new(Config::X86_64.with_features(FEATURES));
+    #[cfg(feature = "rsemu-jit")]
+    let cpu = cpu.with_engine(match engine {
+        Engine::Interp => rsemu_cpu_x86::Engine::Interp,
+        Engine::Jit => rsemu_cpu_x86::Engine::Jit,
+        Engine::JitHost => rsemu_cpu_x86::Engine::JitHost,
+    });
+    #[cfg(not(feature = "rsemu-jit"))]
+    let _ = engine;
     cpu.attach_space(space.unwrap_or_else(|| Arc::new(AddressSpace::new("nixvm-none", 48))));
     cpu.complete_reset();
     cpu.set_exit_mask(
@@ -317,6 +325,12 @@ pub(super) struct X86Vcpu {
     syscall32: bool,
     /// The length of the pending syscall instruction.
     sys_len: u64,
+    /// What this core and its forks run on.
+    engine: Engine,
+    /// This core's number, and what its translating engine's blocks were
+    /// last dropped for (`super::code_of`).
+    id: u64,
+    code: (u64, u64),
 }
 
 impl std::fmt::Debug for X86Vcpu {
@@ -328,8 +342,8 @@ impl std::fmt::Debug for X86Vcpu {
 }
 
 impl X86Vcpu {
-    pub(super) fn new(entry: u64, stack: u64) -> Self {
-        let cpu = new_core(None);
+    pub(super) fn new(entry: u64, stack: u64, engine: Engine) -> Self {
+        let cpu = new_core(None, engine);
         cpu.set_sys(user_sys(cpu.sys()));
         cpu.set_regs(user_regs(entry, stack));
         Self {
@@ -350,6 +364,9 @@ impl X86Vcpu {
             in_syscall: false,
             syscall32: false,
             sys_len: 2,
+            engine,
+            id: super::core_id(),
+            code: (0, 0),
         }
     }
 
@@ -364,6 +381,13 @@ impl X86Vcpu {
             self.cpu.attach_space(pool.space());
             self.pool = Some(pool);
             self.flush = true;
+        }
+        if self.engine != Engine::Interp {
+            let code = super::code_of(mem, self.id);
+            if code != self.code {
+                self.code = code;
+                super::drop_translations(&self.cpu);
+            }
         }
         self.landing32 = mem.vdso32_landing();
         let backed = mem.ldt_backed();
@@ -1009,7 +1033,7 @@ impl Vcpu for X86Vcpu {
     }
 
     fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
-        let cpu = new_core(self.pool.as_ref().map(bridge::Pool::space));
+        let cpu = new_core(self.pool.as_ref().map(bridge::Pool::space), self.engine);
         cpu.set_regs(self.cpu.regs());
         let mut sys = self.cpu.sys();
         sys.dr = cpu.sys().dr;
@@ -1036,6 +1060,9 @@ impl Vcpu for X86Vcpu {
             in_syscall: self.in_syscall,
             syscall32: self.syscall32,
             sys_len: self.sys_len,
+            engine: self.engine,
+            id: super::core_id(),
+            code: (0, 0),
         }))
     }
 
