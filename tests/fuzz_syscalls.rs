@@ -1503,3 +1503,24 @@ fn a_positioned_read_or_write_below_zero_is_einval() {
         }
     }
 }
+
+/// `process_madvise` answered the sum of its vector's lengths, which
+/// overflowed (`syscalls_aarch64` seed 0x18f3f46cf4417416). What Linux
+/// advises of a vector is cut at the most one call transfers.
+#[test]
+fn process_madvise_cuts_a_vector_at_the_most_one_call_transfers() {
+    let iov = [SCRATCH, 0, SCRATCH, i64::MAX as u64, SCRATCH, 0xbe]
+        .map(u64::to_le_bytes)
+        .concat();
+    for cfg in [X64, A64] {
+        let rets = took(
+            cfg,
+            &[
+                // pidfd_open(1, 0); process_madvise(.., MADV_WILLNEED, 0).
+                sys(cfg, "PidfdOpen", [1, 0, 0, 0, 0, 0]),
+                sys(cfg, "ProcessMadvise", [3, SCRATCH, 3, 3, 0, 0]).poke(SCRATCH, &iov),
+            ],
+        );
+        assert_eq!(rets, [3, 0x7fff_f000], "{cfg:?}");
+    }
+}

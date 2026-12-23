@@ -397,7 +397,12 @@ impl Kernel {
             return err(Errno::EPERM);
         }
         match read_iovs(mem, iov, vlen) {
-            Ok(v) => v.iter().map(|&(_, l)| l as i64).sum(),
+            // What Linux advises of a vector is cut at the most one call
+            // transfers (`import_iovec`), and the lengths don't add past it.
+            Ok(v) => {
+                let total = v.iter().fold(0u64, |n, &(_, l)| n.saturating_add(l));
+                total.min(super::MAX_RW_COUNT) as i64
+            }
             Err(e) => e,
         }
     }
