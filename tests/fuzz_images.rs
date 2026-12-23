@@ -518,10 +518,14 @@ fn flattened(layers: &[Vec<u8>]) {
                 })
                 .collect()
         };
+        let at = flat.iter().zip(&again).position(|(a, b)| a != b);
         panic!(
-            "the flattened root flattens to another:\n  {:?}\n  {:?}",
+            "the flattened root flattens to another ({} and {} bytes, apart at {at:?}):\n  {:?}\n  {:?}{}",
+            flat.len(),
+            again.len(),
             names(&flat),
-            names(&again)
+            names(&again),
+            told()
         );
     }
     // Into a tmpfs, as a `.tar` root image is.

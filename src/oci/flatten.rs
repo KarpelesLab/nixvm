@@ -22,6 +22,9 @@ struct Entry<'a> {
     /// Where in `raw` the entry's own header is (after any PAX or GNU
     /// long-name records).
     header: usize,
+    /// Whether its size is an extended header's `size` record's, not its
+    /// own header's.
+    pax_sized: bool,
     data: &'a [u8],
 }
 
@@ -120,6 +123,7 @@ fn entries(tar: &[u8]) -> Result<Vec<Entry<'_>>, OciError> {
         if h.iter().all(|&b| b == 0) {
             break;
         }
+        let pax_sized = pax_size.is_some();
         let size = match pax_size.take() {
             Some(s) => s,
             None => octal(&h[124..136]).ok_or_else(|| bad("bad size", off))?,
@@ -169,6 +173,7 @@ fn entries(tar: &[u8]) -> Result<Vec<Entry<'_>>, OciError> {
                     link: clean(&link),
                     raw: &tar[start..next.min(tar.len())],
                     header: off - start,
+                    pax_sized,
                     data,
                 });
                 start = next;
@@ -321,6 +326,16 @@ fn flatten_within(layers: &[Vec<u8>], max: u64) -> Result<Vec<u8>, OciError> {
     for slot in keep {
         let e = &parsed[slot.src.0][slot.src.1];
         if e.typeflag == b'1' {
+            // Written as a copy of its target, its header's size is the
+            // target's; a size in an extended header before it would still
+            // be read as the copy's, and take the entries after it for its
+            // data. No tool writes one (a link has no data to size).
+            if e.pax_sized {
+                return Err(OciError::Layer(format!(
+                    "the hard link {:?} has a size in an extended header",
+                    e.path
+                )));
+            }
             // A hard link to something a later layer removed has nothing to
             // point at: leave it out rather than write a broken archive.
             // So has one to a link that has nothing to point at, or that
@@ -547,5 +562,28 @@ pub(crate) mod tests {
         let flat = flatten_within(std::slice::from_ref(&t), 1 << 20).unwrap();
         assert_eq!(paths(&flat).len(), 101);
         assert!(flat.len() > 400 << 10);
+    }
+
+    #[test]
+    fn a_hard_link_with_a_size_in_an_extended_header_is_refused() {
+        // The link was written as a copy of `a` (5 bytes) under a record
+        // that still said 600: read back, the copy took `c` for its data.
+        let t = tar(&[
+            entry("a", b'0', "", b"hello"),
+            entry("PaxHeaders/b", b'x', "", b"12 size=600\n"),
+            entry("b", b'1', "a", &[0; 600]),
+            entry("c", b'0', "", b"after"),
+        ]);
+        let e = flatten(&[t]).unwrap_err();
+        assert!(e.to_string().contains("hard link \"b\""), "{e}");
+        // A file with one is as it was.
+        let t = tar(&[
+            entry("PaxHeaders/b", b'x', "", b"12 size=600\n"),
+            entry("b", b'0', "", &[b'x'; 600]),
+            entry("c", b'0', "", b"after"),
+        ]);
+        let flat = flatten(std::slice::from_ref(&t)).unwrap();
+        assert_eq!(flat, t);
+        assert_eq!(paths(&flat), ["b", "c"]);
     }
 }
