@@ -1,0 +1,102 @@
+# Coverage-guided fuzzing (cargo-fuzz, a nightly toolchain) of what the
+# deterministic fuzzers in ../tests/fuzz_*.rs give their inputs to: the same
+# targets, with libFuzzer choosing the bytes. An extra: the crate's own build
+# and tests know nothing of this directory.
+#
+#   cargo +nightly fuzz run snapshot -- -max_total_time=600
+#   cargo +nightly fuzz list
+[package]
+name = "nixvm-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# The features the tests are gated on, and written as there: the test files
+# are compiled into the targets as they are.
+[features]
+default = ["oci", "darwin"]
+oci = ["nixvm/oci"]
+darwin = ["nixvm/darwin"]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nixvm = { path = "..", default-features = false }
+# The image fuzzer's generators compress what they make (as ../Cargo.toml's).
+compcol = { version = "0.7.9", default-features = false, features = [
+    "alloc",
+    "gzip",
+    "zstd",
+] }
+
+# Its own workspace: not a member of the crate's.
+[workspace]
+
+[profile.release]
+debug = 1
+overflow-checks = true
+
+[[bin]]
+name = "snapshot"
+path = "fuzz_targets/snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "elf_load"
+path = "fuzz_targets/elf_load.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "elf_exec"
+path = "fuzz_targets/elf_exec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "macho_load"
+path = "fuzz_targets/macho_load.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "slide_info"
+path = "fuzz_targets/slide_info.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_text"
+path = "fuzz_targets/image_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_layers"
+path = "fuzz_targets/image_layers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_archive"
+path = "fuzz_targets/image_archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_pull"
+path = "fuzz_targets/image_pull.rs"
+test = false
+doc = false
+bench = false

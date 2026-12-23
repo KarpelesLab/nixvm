@@ -538,6 +538,12 @@ fn target(bytes: &[u8], how: u64, tick: &Arc<AtomicU64>, stats: &Stats) {
     restore_and_run(bytes, how, tick, stats);
 }
 
+/// What a coverage-guided fuzzer (`fuzz/`) gives its input to: the bytes
+/// of a snapshot.
+pub fn snapshot_target(bytes: &[u8]) {
+    target(bytes, 0, &Arc::new(AtomicU64::new(0)), &Stats::default());
+}
+
 // ---- snapshot_bytes ---------------------------------------------------------------------
 
 fn crc32(b: &[u8]) -> u32 {

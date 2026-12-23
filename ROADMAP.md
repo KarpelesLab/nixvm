@@ -410,7 +410,8 @@ run went.
   run. Not met: no such workload is recorded as a test and no overhead target
   is set.
 - **Open:**
-  - Fuzzing covers system calls only so far: `tests/fuzz_syscalls.rs` drives
+  - Fuzzing covers system calls and, since the file fuzzers below, most of
+    what nixvm reads from a file or a registry. `tests/fuzz_syscalls.rs` drives
     the real kernel with generated calls and faults (hostile pointers, lengths
     and structures, several tasks) on the x86-64, aarch64, i386 and ARM32
     tables, a fixed budget in `cargo test` and as long as asked with
@@ -419,10 +420,23 @@ run went.
     finding is open: a write or send to a socket or to standard output
     copies the whole buffer into host memory, up to 2 GiB of a reservation
     that costs the guest nothing, before any of it is taken (the ignored
-    `a_send_from_a_reservation_copies_what_the_socket_takes`). Not started:
-    ELF and Mach-O loading, the snapshot reader, image and filesystem
-    parsers, device protocols; nothing is coverage-guided, and CI runs only
-    the fixed budget.
+    `a_send_from_a_reservation_copies_what_the_socket_takes`).
+    `tests/fuzz_snapshot.rs` changes snapshot files as bytes, chunks and
+    records and gives them to the inspection commands and the restore (a
+    machine that restores is run and snapshotted again);
+    `tests/fuzz_loaders.rs` makes ELF programs and `#!` scripts for the
+    loader and `execve`, and with `darwin` Mach-O programs, dyld and the
+    shared cache's slide info; `tests/fuzz_images.rs` (feature `oci`) is a
+    registry that says anything, `docker save` archives and OCI layouts,
+    layer tars through the flattener and into a mounted root, and
+    decompression bombs. Minutes of each found host panics, memory sized by
+    the input, and a registry's digest that was a path, which the pull then
+    removed from the host; all fixed, with their tests. `fuzz/` has the same
+    targets for cargo-fuzz (coverage-guided, a nightly toolchain), run by
+    hand only. Not started: the control socket's commands, HTTP responses to
+    urlfs, the apkg index, disk images a user mounts (qcow2, ext, squashfs),
+    the live-update handoff, device protocols; CI runs only the fixed
+    budget.
   - Benchmarks against Docker and gVisor: none recorded. What exists measures
     nixvm alone (`NIXVM_SYSCALL_STATS`, `NIXVM_TIMING`, the update benchmark).
   - A security review of the passthrough boundary, the syscall policy, the
@@ -668,7 +682,7 @@ rsemu on any host. State and design: [docs/darwin.md](docs/darwin.md).
   guard; the libc-free fullrust build; docs with warnings denied. *Open:* no
   MSRV job (`Cargo.toml` says 1.95, CI builds with stable); no build of the
   `darwin` feature or of `gpu` outside wasm; no fuzzing beyond the fixed
-  budget of the syscall fuzzers in `cargo test`.
+  budget of the fuzzers in `cargo test`.
 - **Releases.** release-plz cuts the releases;
   [`release-binaries.yml`](.github/workflows/release-binaries.yml) builds static
   Linux binaries for x86-64 and arm64 (fullrust, no libc) and a codesigned

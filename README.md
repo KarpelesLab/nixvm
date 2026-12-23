@@ -1079,9 +1079,50 @@ of a regression test; the other knobs (`NIXVM_FUZZ_SEED`, `NIXVM_FUZZ_CASES`,
 stopping the run at it, which a long run needs while one finding is open: a
 write or send to a socket or to standard output stages the whole buffer in host
 memory. A release build makes about five times the calls a second and finds
-panics, but not the overflows a debug build checks for. Only the syscall
-surface is fuzzed so far: not the ELF and Mach-O loaders, the snapshot reader, the
-image and filesystem parsers, or the device protocols.
+panics, but not the overflows a debug build checks for.
+
+What nixvm reads from a file or from a registry is whatever its author says, and
+is fuzzed the same way, by three more test files on the same harness (the same
+knobs, a seed and a minimized reproducer, the allocation cap and the time bound):
+
+- [`tests/fuzz_snapshot.rs`](tests/fuzz_snapshot.rs): snapshot files, changed as
+  bytes (with the framing's checksums made right again, so that lengths that lie
+  get past them), as chunks, and as records (fields of the CBOR changed and
+  written back under a valid digest). Each goes to `snapshot info`, `ls`,
+  `extract` and `core` and to the restore; one that restores is run for a while
+  and snapshotted again. A snapshot is refused with what is wrong with it, or it
+  is a machine that runs.
+- [`tests/fuzz_loaders.rs`](tests/fuzz_loaders.rs): ELF programs (64- and 32-bit,
+  static, PIE, with an interpreter; program headers, dynamic sections and
+  relocations that lie) through the loader and through `execve`, with `#!`
+  scripts; with `--features darwin`, Mach-O programs thin and fat, dyld, and the
+  shared cache's slide info.
+- [`tests/fuzz_images.rs`](tests/fuzz_images.rs) (`--features oci`): a pull
+  answered by a registry that says anything (the pull is a state machine that
+  does no I/O, so no network is used), `docker save` archives and OCI layouts,
+  layer tars with every kind of entry through the flattener, whose result is
+  unpacked and mounted, gzip and zstd bombs, and the text on the way (JSON,
+  references, `--user` against the image's `/etc/passwd`), with
+  `NIXVM_DENY_SYSCALLS` and the control socket's frames.
+
+```sh
+cargo test --features oci,darwin --test 'fuzz_*' --no-fail-fast -- --nocapture
+NIXVM_FUZZ_SECS=300 cargo test --features oci --test fuzz_images image_pull -- --nocapture
+```
+
+[`fuzz/`](fuzz) has the same targets for
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (a nightly toolchain),
+where libFuzzer chooses the bytes by the coverage they reach; the snapshot target
+wants the committed snapshots to start from:
+
+```sh
+cargo +nightly fuzz list
+cargo +nightly fuzz run snapshot fuzz/corpus/snapshot tests/fixtures -- -max_total_time=600
+```
+
+Not fuzzed yet: the control socket's commands (its frames are), HTTP responses
+to urlfs, the apkg index, disk images a user mounts (qcow2, ext, squashfs), the
+live-update handoff, and the device protocols.
 
 ## Limits and isolation
 
