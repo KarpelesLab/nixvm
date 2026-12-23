@@ -10255,6 +10255,11 @@ impl Kernel {
         offset: u64,
         mem: &mut GuestMemory,
     ) -> i64 {
+        // A position below zero is refused before the descriptor is looked
+        // at (`ksys_pread64`).
+        if (offset as i64) < 0 {
+            return err(Errno::EINVAL);
+        }
         let Some(Fd::File { path, readable, .. }) = cx.cur.fds.get(fd as i32).cloned() else {
             return err(Errno::ESPIPE);
         };
@@ -10277,6 +10282,9 @@ impl Kernel {
         offset: u64,
         mem: &GuestMemory,
     ) -> i64 {
+        if (offset as i64) < 0 {
+            return err(Errno::EINVAL); // as `sys_pread`
+        }
         let count = match self.fsize_allows(cx, offset, count) {
             Ok(n) => n,
             Err(e) => return e,
@@ -10361,12 +10369,19 @@ impl Kernel {
         offset: u64,
         mem: &mut GuestMemory,
     ) -> i64 {
+        // (`do_preadv` and `do_pwritev`: before anything else.)
+        if (offset as i64) < 0 {
+            return err(Errno::EINVAL);
+        }
+        if let Some(e) = Self::iov_count_error(cx, fd, iovcnt) {
+            return e;
+        }
         let mut cur = offset;
         let mut total = 0i64;
         let mut failed = 0;
         for i in 0..iovcnt {
-            let ent = iov + i * 16;
-            let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+            let ent = iov.wrapping_add(i * 16);
+            let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8))) else {
                 failed = err(Errno::EFAULT);
                 break;
             };
@@ -10403,12 +10418,19 @@ impl Kernel {
         offset: u64,
         mem: &GuestMemory,
     ) -> i64 {
+        // (`do_preadv` and `do_pwritev`: before anything else.)
+        if (offset as i64) < 0 {
+            return err(Errno::EINVAL);
+        }
+        if let Some(e) = Self::iov_count_error(cx, fd, iovcnt) {
+            return e;
+        }
         let mut cur = offset;
         let mut total = 0i64;
         let mut failed = 0;
         for i in 0..iovcnt {
-            let ent = iov + i * 16;
-            let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+            let ent = iov.wrapping_add(i * 16);
+            let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8))) else {
                 failed = err(Errno::EFAULT);
                 break;
             };

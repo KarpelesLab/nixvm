@@ -1468,3 +1468,38 @@ fn a_fork_with_a_shared_reservation_is_quick() {
         assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 }
+
+/// `pread64`, `pwrite64`, `preadv` and `pwritev` at a position below zero,
+/// which Linux refuses before it looks at the descriptor. A device took it
+/// (`/dev/urandom` gave bytes, `/dev/zero` took them) and the vectored
+/// calls then added what was transferred to the position
+/// (`syscalls_aarch64` seed 0x18f3f46cf4415a30, `syscalls_with_devices`
+/// seed 0x18f3f46cf4498e9d).
+#[test]
+fn a_positioned_read_or_write_below_zero_is_einval() {
+    let iov = [SCRATCH + 0x100, 0x400].map(u64::to_le_bytes).concat();
+    for cfg in [X64, A64] {
+        for at in [0xffff_ffff_ffff_fff1, 0xffff_ffff_ffff_8001, 1 << 63] {
+            let rets = took(
+                cfg,
+                &[
+                    sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 0, 0, 0, 0])
+                        .poke(SCRATCH, b"/dev/urandom\0"),
+                    sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 2, 0, 0, 0])
+                        .poke(SCRATCH, b"/dev/zero\0"),
+                    sys(cfg, "Pread64", [3, SCRATCH, 0x400, at, 0, 0]),
+                    sys(cfg, "Pwrite64", [4, SCRATCH, 0x400, at, 0, 0]),
+                    sys(cfg, "Preadv", [3, SCRATCH, 1, at, 0, 0]).poke(SCRATCH, &iov),
+                    sys(cfg, "Pwritev", [4, SCRATCH, 1, at, 0, 0]).poke(SCRATCH, &iov),
+                    // And of a descriptor that isn't there.
+                    sys(cfg, "Preadv", [99, SCRATCH, 1, at, 0, 0]).poke(SCRATCH, &iov),
+                ],
+            );
+            assert_eq!(
+                rets,
+                [3, 4, EINVAL, EINVAL, EINVAL, EINVAL, EINVAL],
+                "{at:#x}"
+            );
+        }
+    }
+}
