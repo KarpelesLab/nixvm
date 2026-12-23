@@ -210,9 +210,16 @@ written only through the `Vcpu` trait's accessors, never a backend's
 structures:
 
 * **x86-64**: `rax..r15`, `rip`, user `RFLAGS` (CF PF AF ZF SF TF DF OF NT AC
-  ID), `FS.base` (the kernel's record), `GS.base`, segment selectors, the
-  standard-format `XSAVE` area cut to the components the guest has (x87, SSE,
-  AVX; `XSTATE_BV & 7`, never compacted), the three GDT TLS descriptors.
+  ID), `FS.base` and `GS.base` as the CPU has them (a program told of
+  FSGSBASE writes them itself: `Vcpu::fs_base`, `Vcpu::gs_base`), segment
+  selectors, the standard-format `XSAVE` area cut to the components the
+  guest has (x87, SSE, AVX; `XSTATE_BV & 7`, never compacted), the three GDT
+  TLS descriptors. A restore loads the selectors, then the two bases, as
+  Linux's context switch does. `CpuImage.fs_base` is absent in a snapshot
+  from before the bases were the program's: its 64-bit code's `FS.base` is
+  the kernel's record (the task's `fs_base`, which a newer snapshot fills
+  with the same live value for an older reader) with a null `%fs`. A guest
+  told of FSGSBASE restores only where the CPU has it (§ 3.2, `fsgsbase`).
   i386 tasks (compatibility mode) are the same image (§ 3.5).
 * **aarch64**: `x0..x30`, `SP_EL0`, `pc`, `PSTATE`'s user bits (NZCV,
   DIT), the `fpsimd_context` payload (FPSR, FPCR, V0–V31), `TPIDR_EL0` (read

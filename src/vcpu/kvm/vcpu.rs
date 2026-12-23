@@ -566,10 +566,7 @@ impl KvmVcpu {
         let ret = unsafe { sys::ioctl(&fd, sys::KVM_GET_SREGS, std::ptr::from_mut(&mut sregs)) };
         check(ret, "KVM_GET_SREGS")?;
         let kvm_cr3 = sregs.cr3;
-        init_user_sregs(&mut sregs);
-        if vm.fsgsbase() {
-            sregs.cr4 |= CR4_FSGSBASE;
-        }
+        init_user_sregs(&mut sregs, vm.fsgsbase());
 
         // Enable AVX xsave state (XCR0 = x87|SSE|AVX). CR4.OSXSAVE is set in
         // sregs above; a CPL3 guest can't run `xsetbv`, so the host sets XCR0.
@@ -1474,9 +1471,11 @@ fn null_data() -> sys::kvm_segment {
 }
 
 /// Switch `sregs` into flat 64-bit user mode: the control block's GDT and
-/// page tables, user code/data segments, long mode enabled. Everything not
-/// set here (apic_base, interrupt_bitmap) keeps its current value.
-fn init_user_sregs(sregs: &mut sys::kvm_sregs) {
+/// page tables, user code/data segments, long mode enabled, and
+/// `CR4.FSGSBASE` where the guest's CPU has the instructions (`fsgsbase`).
+/// Everything not set here (apic_base, interrupt_bitmap) keeps its current
+/// value.
+fn init_user_sregs(sregs: &mut sys::kvm_sregs, fsgsbase: bool) {
     let code = user_cs();
     let data = user_ss();
     sregs.cs = code;
@@ -1527,7 +1526,7 @@ fn init_user_sregs(sregs: &mut sys::kvm_sregs) {
     // `cr3()` (see `sync_cr3`); a placeholder here, overwritten before the first
     // `KVM_RUN`.
     sregs.cr3 = 0;
-    sregs.cr4 = CR4_LONG;
+    sregs.cr4 = CR4_LONG | if fsgsbase { CR4_FSGSBASE } else { 0 };
     sregs.efer = EFER_LONG;
 }
 
@@ -1949,10 +1948,7 @@ impl Vcpu for KvmVcpu {
         self.regs_dirty = true;
         // Back to flat user mode (an execve can land mid-trap, with the vcpu
         // still in the trampoline's CPL0 state) and clear TLS.
-        init_user_sregs(&mut self.sregs);
-        if self.vm.fsgsbase() {
-            self.sregs.cr4 |= CR4_FSGSBASE;
-        }
+        init_user_sregs(&mut self.sregs, self.vm.fsgsbase());
         self.sregs.fs.base = 0;
         self.sregs_dirty = true;
         self.in_syscall = false;

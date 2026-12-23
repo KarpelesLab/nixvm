@@ -179,7 +179,7 @@ system-call surface:
 | Program | Backend | Status |
 | --- | --- | --- |
 | arm64, arm64e | HVF (macOS arm64 host) | runs: preferred whenever the binary is codesigned for the hypervisor (`darwin::backend`); `NIXVM_INTERP` picks rsemu instead |
-| arm64, arm64e | rsemu's AArch64 core (any host; `NIXVM_INTERP`, `prefer_interp`) | runs; `TPIDRRO_EL0` set by the kernel (`Vcpu::set_tls_ro`), pointer authentication the core's own (below). A real macOS userland runs as far as the core's instructions go: it has no `CASP` and no `DC ZVA` yet, which libpthread's read/write locks, libdispatch and libplatform's `bzero` use |
+| arm64, arm64e | rsemu's AArch64 core (any host; `NIXVM_INTERP`, `prefer_interp`) | runs; `TPIDRRO_EL0` set by the kernel (`Vcpu::set_tls_ro`), pointer authentication the core's own (below). A real macOS userland runs as far as the core's instructions go: it has no `CASP` yet, which libpthread's read/write locks and libdispatch use |
 | x86-64 | KVM (Linux x86-64 host) | runs synthetic programs (round 6): the `syscall` entry, `gs`-based TSD, the commpage with the time-stamp counter's rate, threads, signals, `fork`, `posix_spawn`, `execve`. A real userland needs the shared region's address (item 10) |
 | x86-64 | rsemu's x86 core (any host; `NIXVM_INTERP`, `prefer_interp`) | runs the same programs; its commpage clock is as fine as the task's time slices (item 10) |
 
@@ -277,18 +277,24 @@ background jobs, `find`, `ps`, `sysctl`, `awk`, `bc`, `sqlite3`, `openssl`
 rsemu's core and say what they say on HVF, as do `tests/darwin/signals.c`,
 `procs.c` and `events.c`, in about three times the time (`/bin/echo`:
 0.4 s against 0.2 s; the `echo` test 2.5 s against 0.8 s, the pipelines
-test 5.7 s against 1.9 s, on an M3 Ultra in a debug build). Two
-instructions the system libraries use stop the rest with `SIGILL`, both
-rsemu's to add (rsemu-cpu-arm 0.4.16):
+test 5.7 s against 1.9 s, on an M3 Ultra in a debug build). `perl`,
+`gzip`, `du` and `unzip` run too since rsemu-cpu-arm 0.4.17, which has
+`DC ZVA`: libplatform's `bzero` of large blocks uses it without asking
+`DCZID_EL0` first (Apple's cores all allow it, with 64-byte blocks, which
+is what the core's register says and `hw.cachelinesize` with it). One
+instruction the system libraries use stops the rest with `SIGILL`, rsemu's
+to add (rsemu-cpu-arm 0.4.17 lacks it):
 
 - `CASP` (FEAT_LSE's compare-and-swap of a pair, which the core says it
   has): libpthread's read/write locks and libdispatch use it, so `sw_vers`,
   `date`, `plutil`, `mount`, `ls -l`, `zsh`, `tar`, `curl`, the `xcrun`
-  shims and `tests/darwin/threads.c` stop there;
-- `DC ZVA` (libplatform's `bzero` of large blocks, which doesn't ask
-  `DCZID_EL0` first: Apple's cores all allow it, with 64-byte blocks):
-  `perl` stops there. rsemu-cpu-arm 0.4.17 has it, behind
-  `SCTLR_EL1.DZE`, which nixvm's EL0 would have to set.
+  shims and `tests/darwin/threads.c` stop there.
+
+A Darwin task is still told of FEAT_LSE (`hw.optional.arm.FEAT_LSE`,
+`hw.optional.armv8_1_atomics`), on rsemu's core too, where a Linux guest
+no longer is (docs/rsemu-parity.md, "Guest CPU models"): Apple's libraries
+use `casp` whatever the sysctl says, and every arm64 Mac has it, so saying
+0 would describe no Mac and spare no program.
 
 ### The Mach-O loader
 
@@ -957,8 +963,8 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
    10.)*
 4. *(done, round 6, as far as rsemu's instructions go)* PAuth in rsemu:
    arm64e programs on the software CPU, on any host. Synthetic arm64e
-   programs run everywhere; of a Mac's own userland, what needs neither
-   `CASP` nor `DC ZVA` (above).
+   programs run everywhere; of a Mac's own userland, what doesn't need
+   `CASP` (above).
 5. *(done, round 3, on HVF)* Threads, waits, libdispatch, kqueues,
    workloops, port sets, timer ports: `sw_vers`, `date`, `find`, `plutil`,
    `perl`, the CLT's `python3.9`, and `tests/darwin/threads.c`.

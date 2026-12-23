@@ -51,9 +51,66 @@ compare-exchange.
 
 | Guest | Model | Not offered |
 | --- | --- | --- |
-| x86-64, i386 | x86-64-v3 (rsemu's largest preset) | direct FS and GS base writes (`FSGSBASE`): nixvm's kernel tracks the bases through `arch_prctl` only |
-| AArch64 | `Config::max()`, pointer authentication included (FEAT_PAuth with QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE): a Linux program is told of `paca` and `pacg` and has keys, a Darwin arm64e task its own | The core lacks `CASP` (though it has the rest of FEAT_LSE) and, in the version nixvm builds with, `DC ZVA` (`DCZID_EL0` says so, which Linux's libc asks and Darwin's doesn't) |
+| x86-64, i386 | x86-64-v3 (rsemu's largest preset), with `RDTSCP`, `RDRAND` and FSGSBASE: a program reads and writes its FS and GS bases itself (below) | a time-stamp counter the cores share: each core's `RDTSC` counts its own work, so no vDSO or commpage clock reads it |
+| AArch64 | `Config::max()`, pointer authentication included (FEAT_PAuth with QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE): a Linux program is told of `paca` and `pacg` and has keys, a Darwin arm64e task its own. `DC ZVA` zeroes 64-byte blocks, as `DCZID_EL0` says | FEAT_LSE: the core has all of it but the `CASP` family, so a Linux guest is told of none (below) |
 | AArch32 | Cortex-A53 in AArch32 state with Advanced SIMD (`Config::CORTEX_A53_A32_SIMD`): ARMv8 A32 and T32, NEON, VFPv4, integer divide, `lda`/`stl`/`ldaex`/`stlex`, ARMv8 scalar FP | the Cryptographic Extension, CRC32, half-precision arithmetic, LPAE (rsemu has none of them) |
+
+**FEAT_LSE is not told** to Linux guests on the AArch64 core. Its
+`ID_AA64ISAR0_EL1.Atomic` says 2, and `LDADD`, `SWP`, `CAS` and the rest
+run, but `CASP`, `CASPA`, `CASPL` and `CASPAL` are undefined (rsemu-cpu-arm
+0.4.17): libatomic's 16-byte compare-and-swap picks `caspal` when
+`AT_HWCAP` says `atomics`, and took `SIGILL`. So the backend asks the
+core's own decoder for `CASP` (`lse_is_whole`, `src/vcpu/rsemu/mod.rs`)
+and, while it has none, clears `Atomic` in what a guest is told: no
+`atomics` in `AT_HWCAP` or `/proc/cpuinfo`, 0 in the `ID_AA64ISAR0_EL1` an
+EL0 `mrs` reads. Programs then use load-exclusive loops, which the core
+has; the other LSE instructions still run for one that uses them without
+asking. The portable CPU model (`NIXVM_CPU=baseline`) has no LSE either,
+for the same reason: a snapshot of a guest told of it (an HVF guest's, or
+one from a nixvm that said so) is refused on rsemu by name
+(`ID_AA64ISAR0_EL1.Atomic = 2 (have 0)`) and restores on HVF. The day the
+core decodes `CASP` the backend tells of LSE again by itself, and a test
+says so (`a_core_without_casp_is_not_told_of_as_one_with_lse`). Darwin is
+another matter: `hw.optional.arm.FEAT_LSE` stays 1, since Apple's
+libraries use `casp` without asking and no arm64 Mac lacks it
+(docs/darwin.md).
+
+**`DC ZVA`** is the core's since rsemu-cpu-arm 0.4.17, allowed at EL0 by
+`SCTLR_EL1.DZE` as Linux and XNU allow it. `DCZID_EL0` reads 4: 64-byte
+blocks, the size Darwin's `hw.cachelinesize` and commpage say and Apple's
+`bzero` assumes without asking. A block on a page that can't be written
+faults at the block's address, like any store
+(`dc_zva_zeroes_the_block_dczid_names`).
+
+**x86-64 segment bases** are the program's own where it is told of
+FSGSBASE, as on Linux since 5.9 (`arch/x86/kernel/process_64.c`,
+`Documentation/arch/x86/x86_64/fsgs.rst`): `rdfsbase`, `rdgsbase`,
+`wrfsbase` and `wrgsbase` run at user level with `CR4.FSGSBASE` set, on
+rsemu's core always and on KVM where the host's CPU has them (not on the
+portable model, whose `CPUID` lacks the bit: there they are `SIGILL`). A
+program is told by `HWCAP2_FSGSBASE` in `AT_HWCAP2` and `fsgsbase` in
+`/proc/cpuinfo`, both from the same `CPUID` bit the backend reports
+(`CpuFeatures::x86_hwcaps`). The kernel keeps no copy of the bases: what
+`arch_prctl(ARCH_GET_FS)` and `ARCH_GET_GS` answer, what a tracer reads as
+`fs_base` and `gs_base`, what a snapshot and a core file record, is what
+the CPU has (`Vcpu::fs_base`, `Vcpu::gs_base`; KVM returns the special
+registers at every exit). A task's vCPU is its own, so a context switch
+saves nothing; `fork` and `clone` copy the vCPU, bases included
+(`CLONE_SETTLS` then sets the child's FS); a signal handler runs with them
+and leaves what it wrote; `execve` zeroes them. A base the kernel is asked
+to set must be a user address (`EPERM` from `arch_prctl` and from `clone`,
+`EIO` from a tracer's write), and one the program writes only canonical. A
+tracer's `fs_base` or `gs_base` stands with the selector the register
+has, as after Linux's `x86_fsgsbase_load`. A snapshot records the FS base
+next to the GS base (`CpuImage::fs_base`) and a restore loads the selectors
+first, then the bases; an older snapshot, which has no such field, restores
+as before (64-bit code's FS base with a null selector). An older nixvm
+reads the same base from the task record, but on KVM runs the guest
+without `CR4.FSGSBASE`: restore a guest that was told of the instructions
+with this version or later. `tests/guest/fsgsbase.c` checks all of it in
+the x86-64 conformance set on both backends and on the portable model
+(and passes on x86-64 Linux, with the feature or without),
+`tests/guest/snap_fsgs.c` the snapshot.
 
 An rsemu AArch64 vCPU signs and authenticates pointers once a task is
 given keys (`Vcpu::set_pauth`), and the backend says so
@@ -102,19 +159,19 @@ from the arm64 image) took about a quarter longer with keys than told of
 the portable CPU. `NIXVM_CPU=baseline` runs a guest without; Alpine's
 programs sign nothing and run as before.
 
-What a real macOS userland still wants of the core (rsemu-cpu-arm 0.4.16),
+What a real macOS userland still wants of the core (rsemu-cpu-arm 0.4.17),
 found running a Mac's own on it:
 
 - **`CASP`, `CASPA`, `CASPL`, `CASPAL`** (`0 sz 001000 0 L 1 Rs o0 11111 Rn
   Rt`: mask `0xBFA07C00`, value `0x08207C00`) are undefined, while
   `ID_AA64ISAR0_EL1.Atomic` says FEAT_LSE. libpthread's read/write locks
   and libdispatch use the 64-bit pair form (`casp x0, x1, x2, x3, [x27]`,
-  `0x48207F62`).
-- **`DC ZVA`** (`sys #3, C7, C4, #1, Xt`: `0xD50B7420 | Rt`) is undefined
-  and `DCZID_EL0` reads `0x10` (prohibited). Linux's libc asks the
-  register; Darwin's `bzero` doesn't (Apple's cores all zero 64-byte
-  blocks). rsemu-cpu-arm 0.4.17 implements it behind `SCTLR_EL1.DZE`,
-  which nixvm's `SCTLR_EL1` for EL0 would then have to set.
+  `0x48207F62`; `casp x24, x25, x0, x1, [x22]`, `0x48387EC0`): `sw_vers`,
+  `plutil`, `mount`, `tar` and the `xcrun` shims stop at the first, `date`,
+  `ls -l` and `zsh` at the second.
+
+`DC ZVA`, which stopped `perl`, `gzip`, `du` and `unzip` in libplatform's
+`bzero`, is there since 0.4.17: they run.
 
 ### Speed
 
@@ -125,6 +182,15 @@ instruction on a 2025 desktop CPU, and 180 to 210 ns per system call
 round trip. In a profile of an armv7 guest hashing a file, all of the
 guest's time is inside the core (`Exec::step` and its run loop); nixvm's
 adapter no longer appears.
+
+rsemu-core 0.2.11, rsemu-cpu-arm 0.4.17 and rsemu-cpu-x86 0.4.8 measure the
+same as the releases before them, run back to back on one (busy) machine:
+64 ns a trip of the ARM loop, 59 of the Thumb one, 102 of the AArch64 one
+and 98 of the x86 one (four instructions each), 85 to 130 ns a trip of the
+loops that load and store, 170 to 210 ns a system call. An Alpine
+`linux/arm/v7` guest takes 10.5 to 11.5 s to `sha256sum` a 9.3 MB file and
+13.5 to 14.5 s to `gzip -dc` it, with either set of releases (nixvm issue
+#39).
 
 ## Validation
 
@@ -160,11 +226,14 @@ cargo test --release --lib rsemu::parity::speed -- --ignored --nocapture
 | ARM SIMD and FP16 instructions that trap | [#262](https://github.com/rsemu/rsemu/issues/262) fixed in arm 0.4.16 |
 | ARM input denormal flag | [#263](https://github.com/rsemu/rsemu/issues/263) fixed in arm 0.4.16 |
 | x87 rounding flag | [#266](https://github.com/rsemu/rsemu/issues/266): `C1` fixed in x86 0.4.7. `FRSTOR` still keeps the control word's reserved bits (`40 DD 23` loads `39F5`, a CPU `1975`). |
+| A64 `DC ZVA` | in arm 0.4.17 (`SCTLR_EL1.DZE`, `DCZID_EL0` = 4) |
 
-### Known gaps (x86 0.4.7, arm 0.4.16, core 0.2.10)
+### Known gaps (x86 0.4.8, arm 0.4.17, core 0.2.11)
 
 | Area | What differs |
 | --- | --- |
+| A64 `CASP` | `CASP`, `CASPA`, `CASPL`, `CASPAL` (value `0x08207C00` under mask `0xBFA07C00`; `0x48207F62`, `casp x0, x1, x2, x3, [x27]`; `0x4868FC02`, `caspal x8, x9, x2, x3, [x0]`) are undefined though `Features::lse` and `Config::id_aa64isar0()` say `Atomic` = 2. nixvm tells Linux guests of no LSE meanwhile; a Mac's own libraries need the instruction. |
+| x86 time-stamp counter | `RDTSC`, `RDTSCP` and `IA32_TSC` read the core's own count of the work it has done (`X86::set_cycles` is the only handle): the cores of one VM disagree and none follows the guest's clock, so the Linux vDSO's and Darwin's commpage clocks can't read it (the commpage's is `clock=coarse` on rsemu, `clock=tsc` on KVM). A counter the embedder supplies, or one base shared by a VM's cores with a rate, would lift it. |
 | Misaligned SSE operands | A legacy SSE instruction with a misaligned 16-byte memory operand raises `#GP` on a CPU; rsemu only checks the aligned moves (`0F 54 95 69 00 00 00`, `ANDPS xmm2, [rbp+0x69]`, runs). Rosetta doesn't check either, so only the native oracle shows it. |
 | Undefined x86 results | 16-bit `BSWAP` (`66 0F C8+r`: CPUs and Rosetta clear the low word, rsemu swaps the low 32 bits) and `SHRD` with a count above the operand width. |
 | AArch32 extensions | No Cryptographic Extension (`aese`, `sha256h`, `vmull.p64`...), CRC32 (`crc32b`...) or half-precision arithmetic in the A-profile core; `AT_HWCAP2` is zero for 32-bit ARM programs. |
