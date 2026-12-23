@@ -526,6 +526,18 @@ pub trait Vcpu: Send {
     /// on the post-syscall user instruction at no privilege level.
     fn settle_syscall_return(&mut self) {}
 
+    /// Set or clear the carry flag an x86-64 guest finds on its way back
+    /// from the system call just completed ([`Vcpu::set_syscall_ret`]):
+    /// how Darwin/x86-64 says a BSD call failed. The default leaves the
+    /// return trampoline first ([`Vcpu::settle_syscall_return`]) and writes
+    /// the live flags; a backend whose guest is parked before a `sysretq`
+    /// changes the flags that will load instead.
+    fn set_syscall_carry(&mut self, carry: bool) {
+        self.settle_syscall_return();
+        let f = self.rflags();
+        self.set_rflags(if carry { f | 1 } else { f & !1 });
+    }
+
     /// Whether an [`Exit::Interrupted`] left the vcpu at a user-mode
     /// instruction boundary, where the kernel may deliver a pending
     /// asynchronous signal (build a frame from the live registers and redirect

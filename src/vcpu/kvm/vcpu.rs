@@ -1977,6 +1977,19 @@ impl Vcpu for KvmVcpu {
         })
     }
 
+    fn set_syscall_carry(&mut self, carry: bool) {
+        // Parked on the trampoline, the `sysretq` about to run loads the
+        // user's flags from r11: the carry goes there, and the guest returns
+        // as it would from any call. (Anywhere else the flags are live.)
+        if self.sregs.cs.selector & 3 == 3 {
+            let f = self.regs.rflags;
+            self.set_rflags(if carry { f | 1 } else { f & !1 });
+            return;
+        }
+        self.regs.r11 = (self.regs.r11 & !1) | u64::from(carry);
+        self.regs_dirty = true;
+    }
+
     fn settle_syscall_return(&mut self) {
         // Software `sysretq`: what the trampoline's `sysretq` would have done to
         // return the guest from CPL0 to CPL3 — rip←rcx, rflags←r11, and the flat

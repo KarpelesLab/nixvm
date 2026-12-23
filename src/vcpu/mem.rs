@@ -293,6 +293,10 @@ pub struct GuestMemory {
     arm32: bool,
     /// Where this ARM process's `[sigpage]` is mapped (0: it has none).
     sigpage: u64,
+    /// The frame of the one user page this address space maps above its own
+    /// extent ([`GuestMemory::map_high_page`]), or 0. Shared by `fork` (both
+    /// sides read the one frame), dropped by `execve`.
+    high_page: u64,
 }
 
 /// A run of mapped pages, as a snapshot records an address space
@@ -709,6 +713,7 @@ impl GuestMemory {
             ia32: false,
             arm32: false,
             sigpage: 0,
+            high_page: 0,
         })
     }
 
@@ -830,6 +835,71 @@ impl GuestMemory {
     /// Record where the ARM `[sigpage]` is mapped.
     pub fn set_sigpage(&mut self, base: u64) {
         self.sigpage = base;
+    }
+
+    /// Map one read-only user page holding `bytes` at `va`, which is above
+    /// this address space's own extent (and clear of the control block):
+    /// where Darwin/x86-64 keeps its commpage, at the top of the 47-bit half.
+    /// The guest can read it and nothing else: no `mmap`, `mprotect` or
+    /// `munmap` reaches there. `fork` shares the frame; `execve` drops it.
+    /// The kernel reads and updates it with [`Self::high_page_read`] and
+    /// [`Self::high_page_write`].
+    ///
+    /// # Errors
+    /// `OutOfBounds` for a `va` that isn't a page above the extent in the
+    /// user half, or when a page is already there; `NoMemory` when the pool
+    /// is full.
+    pub fn map_high_page(&mut self, va: u64, bytes: &[u8]) -> Result<(), MemError> {
+        let free = va.is_multiple_of(PAGE_SIZE)
+            && va >= self.base + self.size
+            && va < 1 << 47
+            && !(ctrl::CTRL_GPA - PAGE_SIZE..ctrl::CTRL_GPA + (2 << 20)).contains(&va)
+            && bytes.len() <= PS
+            && self.high_page == 0;
+        if !free {
+            return Err(MemError::OutOfBounds(va));
+        }
+        let mut fa = lock_fa(&self.fa, self.memcg);
+        let frame = fa.alloc(&self.phys).ok_or(MemError::NoMemory(va))?;
+        if self
+            .space
+            .map(va, frame, Prot::READ, false, &mut fa, &self.phys)
+            .is_err()
+        {
+            fa.free(frame);
+            return Err(MemError::NoMemory(va));
+        }
+        drop(fa);
+        self.phys.write(frame, bytes);
+        self.high_page = frame;
+        mark_tlb_dirty!(self);
+        Ok(())
+    }
+
+    /// Whether this address space has a page from [`Self::map_high_page`].
+    #[must_use]
+    pub fn has_high_page(&self) -> bool {
+        self.high_page != 0
+    }
+
+    /// Store `bytes` at `off` in the page [`Self::map_high_page`] mapped
+    /// (nothing without one, or past its end). Every address space forked
+    /// from this one reads the same frame.
+    pub fn high_page_write(&self, off: usize, bytes: &[u8]) {
+        if self.high_page != 0 && off + bytes.len() <= PS {
+            self.phys.write(self.high_page + off as u64, bytes);
+        }
+    }
+
+    /// Read `buf.len()` bytes at `off` of the page [`Self::map_high_page`]
+    /// mapped; `false` (and `buf` untouched) without one, or past its end.
+    #[must_use]
+    pub fn high_page_read(&self, off: usize, buf: &mut [u8]) -> bool {
+        if self.high_page == 0 || off + buf.len() > PS {
+            return false;
+        }
+        self.phys.read(self.high_page + off as u64, buf);
+        true
     }
 
     /// The top of the user address space the program has: where its stack
@@ -3125,6 +3195,7 @@ impl GuestMemory {
             ia32: self.ia32,
             arm32: self.arm32,
             sigpage: self.sigpage,
+            high_page: self.high_page,
         })
     }
 
@@ -3141,6 +3212,7 @@ impl GuestMemory {
         self.ia32 = false;
         self.arm32 = false;
         self.sigpage = 0;
+        self.high_page = 0;
         self.exec_gen = self.exec_gen.wrapping_add(1);
     }
 
@@ -3155,6 +3227,7 @@ impl GuestMemory {
         drop(fa);
         self.files.clear();
         self.kstack_pa = 0;
+        self.high_page = 0;
         self.ldt_frames.clear();
         self.prot.clear();
         self.mapped.clear();
