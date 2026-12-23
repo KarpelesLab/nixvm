@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use super::exclusive::{Exclusives, Port};
 use super::*;
 use crate::vcpu::kuser32;
 use crate::vcpu::mem::{PAGE_SIZE, Prot};
@@ -86,6 +85,20 @@ const PROG: [u32; 42] = [
 /// and a stack below [`STACK`], and a vcpu switched to AArch32 at
 /// `CODE + entry` (bit 0: Thumb).
 fn guest(entry: u64) -> (GuestMemory, Box<dyn Vcpu>) {
+    guest_in(entry, aarch32::Pools::default())
+}
+
+/// A pool layout with two pages of RAM mapping and a high window of `slots`
+/// pages: every frame a test touches is behind the window.
+fn tiny(slots: usize) -> aarch32::Pools {
+    aarch32::Pools::with_layout(aarch32::Layout {
+        low: 2 * PAGE_SIZE,
+        slots,
+    })
+}
+
+/// [`guest`], its pool laid out for the A-profile cores by `pools`.
+fn guest_in(entry: u64, pools: aarch32::Pools) -> (GuestMemory, Box<dyn Vcpu>) {
     let mut mem = GuestMemory::new(0, 0x40_0000);
     mem.set_guest_arch(Arch::Aarch64).unwrap();
     mem.map(CODE, PAGE_SIZE, Prot::rx()).unwrap();
@@ -93,15 +106,22 @@ fn guest(entry: u64) -> (GuestMemory, Box<dyn Vcpu>) {
     mem.write_init(CODE, &bytes).unwrap();
     let callers: Vec<u8> = CALLER_PROG.iter().flat_map(|w| w.to_le_bytes()).collect();
     mem.write_init(CALLERS, &callers).unwrap();
+    let v8: Vec<u8> = V8_PROG
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .chain(V8_THUMB.iter().flat_map(|h| h.to_le_bytes()))
+        .collect();
+    mem.write_init(V8, &v8).unwrap();
     mem.map(DATA, PAGE_SIZE, Prot::rw()).unwrap();
     mem.write_init(DATA, b"hello").unwrap();
     mem.map(KUSER, PAGE_SIZE, Prot::rx()).unwrap();
     mem.write_init(KUSER, &kuser32::vectors_page()).unwrap();
     mem.map(STACK - PAGE_SIZE, PAGE_SIZE, Prot::rw()).unwrap();
-    let mut vcpu = RsemuBackend::new(Arch::Aarch64)
-        .unwrap()
-        .new_vcpu(0, 0)
-        .unwrap();
+    let backend = RsemuBackend {
+        guest: Arch::Aarch64,
+        a32: Arc::new(pools),
+    };
+    let mut vcpu = backend.new_vcpu(0, 0).unwrap();
     vcpu.reset(CODE + entry, STACK);
     assert!(vcpu.set_aarch32(true));
     assert!(vcpu.aarch32());
@@ -620,9 +640,40 @@ fn kuser_memory_barrier_and_get_tls_clobber_nothing() {
 /// with `__kuser_cmpxchg` many times: no increment is lost.
 #[test]
 fn kuser_cmpxchg_is_atomic_across_host_threads() {
-    const SHARED: u64 = 0x6_0000;
-    const ADDS: u64 = 20_000;
-    let (mut mem, mut vcpu) = guest(0);
+    atomic_adds(aarch32::Pools::default(), 20_000);
+}
+
+/// The same through the high window, where a store-exclusive is a device
+/// write to the core: serialized by the space's bus lock.
+#[test]
+fn kuser_cmpxchg_is_atomic_across_host_threads_in_the_high_window() {
+    atomic_adds(tiny(8), 5_000);
+}
+
+/// A window too small for the loop's three pages (the caller, the helper,
+/// the counter) fills again and again: each time it is emptied and the
+/// instruction that needed a page goes again.
+#[test]
+fn a_full_high_window_is_emptied_and_the_run_goes_on() {
+    let (mut mem, mut vcpu) = guest_in(0, tiny(2));
+    mem.map_shared_anon(SHARED, PAGE_SIZE, Prot::rw()).unwrap();
+    mem.write(SHARED, &0u32.to_le_bytes()).unwrap();
+    vcpu.set_reg(4, KUSER + (kuser32::KUSER_CMPXCHG & 0xfff));
+    vcpu.set_reg(6, SHARED);
+    vcpu.set_reg(8, 40);
+    vcpu.set_reg(9, 0);
+    vcpu.set_rflags(0x10);
+    vcpu.set_pc(ADD_LOOP);
+    assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+    assert_eq!(vcpu.pc(), ADD_LOOP + 0x20);
+    assert_eq!(mem.read_u32(SHARED).unwrap(), 40);
+}
+
+/// Where [`atomic_adds`]' counter is.
+const SHARED: u64 = 0x6_0000;
+
+fn atomic_adds(pools: aarch32::Pools, adds: u64) {
+    let (mut mem, mut vcpu) = guest_in(0, pools);
     mem.map_shared_anon(SHARED, PAGE_SIZE, Prot::rw()).unwrap();
     mem.write(SHARED, &0u32.to_le_bytes()).unwrap();
     let child = vcpu.fork().unwrap();
@@ -634,7 +685,7 @@ fn kuser_cmpxchg_is_atomic_across_host_threads() {
         std::thread::spawn(move || {
             vcpu.set_reg(4, KUSER + (kuser32::KUSER_CMPXCHG & 0xfff));
             vcpu.set_reg(6, SHARED);
-            vcpu.set_reg(8, ADDS);
+            vcpu.set_reg(8, adds);
             vcpu.set_reg(9, 0);
             vcpu.set_rflags(0x10);
             vcpu.set_pc(ADD_LOOP);
@@ -650,57 +701,144 @@ fn kuser_cmpxchg_is_atomic_across_host_threads() {
     let (retries_a, mem) = a.join().unwrap();
     let (retries_b, _) = b.join().unwrap();
     eprintln!("kuser_cmpxchg contention: {retries_a} + {retries_b} retries");
-    assert_eq!(u64::from(mem.read_u32(SHARED).unwrap()), 2 * ADDS);
+    assert_eq!(u64::from(mem.read_u32(SHARED).unwrap()), 2 * adds);
 }
 
-/// The monitor serializes store-exclusives across host threads: of two
-/// threads that both marked a granule, only the first to check passes, and
-/// a second checking while the first's store is still in flight waits for
-/// it and fails.
+/// ARMv8's AArch32 additions and Advanced SIMD, at [`V8`]
+/// (`armv8a-linux-gnueabihf`, clang 22, `.fpu crypto-neon-fp-armv8`):
+///
+/// ```text
+/// 00 neon:    movw r1,#0; movt r1,#2; vld1.8 {d0,d1},[r1]; vmov.i8 q1,#1
+/// 10          vadd.i8 q2,q0,q1; vmull.u8 q3,d4,d2; vst1.8 {d4,d5},[r1]
+/// 1c          vmov r0,s12; svc #0
+/// 24 v8:      movw r1,#0; movt r1,#2; mov r2,#100; mov r3,#7
+/// 34          sdiv r0,r2,r3; lda r4,[r1]; stl r0,[r1]
+/// 40       1: ldaex r5,[r1]; add r5,r5,#1; stlex r6,r5,[r1]; cmp r6,#0
+/// 50          bne 1b; vmov.f64 d0,#1.5; vrinta.f64 d1,d0
+/// 5c          vcvt.s32.f64 s4,d1; vmov r7,s4; vfma.f64 d1,d0,d0; svc #0
+/// 6c missing: crc32b r0,r0,r1; aese.8 q0,q1; sha256h.32 q0,q1,q2
+/// 78          vmull.p64 q0,d1,d2
+/// ```
+const V8_PROG: [u32; 31] = [
+    0xe300_1000,
+    0xe340_1002,
+    0xf421_0a0f,
+    0xf280_2e51,
+    0xf200_4842,
+    0xf384_6c02,
+    0xf401_4a0f,
+    0xee16_0a10,
+    0xef00_0000,
+    0xe300_1000,
+    0xe340_1002,
+    0xe3a0_2064,
+    0xe3a0_3007,
+    0xe710_f312,
+    0xe191_4c9f,
+    0xe181_fc90,
+    0xe191_5e9f,
+    0xe285_5001,
+    0xe181_6e95,
+    0xe356_0000,
+    0x1aff_fffa,
+    0xeeb7_0b08,
+    0xfeb8_1b40,
+    0xeebd_2bc1,
+    0xee12_7a10,
+    0xeea0_1b00,
+    0xef00_0000,
+    0xe100_0041,
+    0xf3b0_0302,
+    0xf302_0c44,
+    0xf2a1_0e02,
+];
+
+/// The Thumb half, right after [`V8_PROG`] (at `V8 + 0x7c`):
+///
+/// ```text
+/// 7c tneon:   movw r1,#0; movt r1,#2; vld1.32 {d0,d1},[r1]; vdup.32 q1,r1
+/// 8c          veor q2,q0,q1; vst1.32 {d4,d5},[r1]; udiv r0,r1,r1; svc #0
+/// ```
+const V8_THUMB: [u16; 15] = [
+    0xf240, 0x0100, 0xf2c0, 0x0102, 0xf921, 0x0a8f, 0xeea2, 0x1b10, 0xff00, 0x4152, 0xf901, 0x4a8f,
+    0xfbb1, 0xf0f1, 0xdf00,
+];
+
+/// Where [`V8_PROG`] sits, in [`CODE`]'s page.
+const V8: u64 = CODE + 0x400;
+
 #[test]
-fn concurrent_store_exclusives_cannot_both_pass() {
-    use rsemu_core::space::RequesterId;
-    use rsemu_cpu_arm::aprofile::monitor::GlobalMonitor;
-    let ex = Exclusives::new();
-    let mem = {
-        let mut mem = GuestMemory::new(0, 0x40_0000);
-        mem.set_guest_arch(Arch::Aarch64).unwrap();
-        mem.map(DATA, PAGE_SIZE, Prot::rw()).unwrap();
-        mem.write_init(DATA, &[0; 8]).unwrap();
-        mem
-    };
-    let port = |ex: &Arc<Exclusives>| {
-        let tables = super::aarch32::Tables::for_test(mem.phys_arc(), mem.cr3());
-        Arc::new(Port::new(Arc::clone(ex), tables))
-    };
-    let (a, b) = (port(&ex), port(&ex));
-    let me = RequesterId::ANONYMOUS;
-    a.mark(me, DATA, 4);
-    b.mark(me, DATA + 4, 4);
-    assert!(a.store_exclusive(me, DATA, 4), "a's reservation holds");
-    // a holds the lock until its store lands; b's check waits for it.
-    let waiter = {
-        let b = Arc::clone(&b);
-        std::thread::spawn(move || b.store_exclusive(me, DATA + 4, 4))
-    };
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    assert!(!waiter.is_finished(), "b waits for a's store");
-    a.observe_store(me, DATA, 4);
-    assert!(!waiter.join().unwrap(), "a's store took b's reservation");
-    // Nothing is held now: a fresh pair goes through.
-    b.mark(me, DATA, 4);
-    assert!(b.store_exclusive(me, DATA, 4));
-    b.observe_store(me, DATA, 4);
-    // b's store landed after a's last hook (its store-exclusive above), so
-    // a's load may predate it: a mark taken now is dropped.
-    a.mark(me, DATA, 4);
-    assert!(!a.store_exclusive(me, DATA, 4), "a stale mark fails");
-    // The retry marks after that store and holds. A store-exclusive whose
-    // store never lands (it faulted) is let go when the run leaves the core.
-    a.mark(me, DATA, 4);
-    assert!(a.store_exclusive(me, DATA, 4));
-    a.settle();
-    b.mark(me, DATA, 4);
-    assert!(b.store_exclusive(me, DATA, 4));
-    b.observe_store(me, DATA, 4);
+fn advanced_simd_runs_in_arm_and_thumb_state() {
+    let (mut mem, mut vcpu) = guest(0x400);
+    assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+    assert_eq!(vcpu.reg(0), 0x0066_0069, "vmull.u8 of 'i', 'f' by 1");
+    let mut bytes = [0u8; 16];
+    mem.read(DATA, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"ifmmp\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01");
+
+    let (mut mem, mut vcpu) = guest(0x47c | 1);
+    assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+    assert_eq!(vcpu.reg(0), 1, "udiv");
+    assert_eq!(
+        mem.read_u32(DATA).unwrap(),
+        u32::from_le_bytes(*b"hell") ^ 0x2_0000
+    );
+    assert_eq!(mem.read_u32(DATA + 12).unwrap(), 0x2_0000);
+}
+
+#[test]
+fn the_armv8_aarch32_additions_run() {
+    let (mut mem, mut vcpu) = guest(0x424);
+    assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+    assert_eq!(vcpu.reg(0), 14, "sdiv");
+    assert_eq!(vcpu.reg(4), u64::from(u32::from_le_bytes(*b"hell")), "lda");
+    assert_eq!((vcpu.reg(5), vcpu.reg(6)), (15, 0), "ldaex, stlex");
+    assert_eq!(mem.read_u32(DATA).unwrap(), 15, "stl, then stlex");
+    assert_eq!(vcpu.reg(7), 2, "vrinta rounds 1.5 away from zero");
+    let d1 = f64::from_le_bytes(vcpu.simd_state()[8..16].try_into().unwrap());
+    assert_eq!(d1, 4.25, "vfma");
+}
+
+/// What rsemu's A-profile core lacks of ARMv8's AArch32: CRC32 and the
+/// Cryptographic Extension. `AT_HWCAP2` names none of them
+/// (`loader::compat_hwcaps`); once the core runs one of these, it should.
+#[test]
+fn crc32_and_the_crypto_extension_are_undefined() {
+    for at in [0x46c, 0x470, 0x474, 0x478] {
+        let (mut mem, mut vcpu) = guest(at);
+        assert_eq!(
+            run(&mut *vcpu, &mut mem),
+            Exit::IllegalInstruction { pc: CODE + at },
+            "the instruction at {at:#x}"
+        );
+    }
+}
+
+/// The programs behave the same when their frames are above the pool's RAM
+/// mapping, through the high window: loads, stores, fetches, exclusives
+/// (device writes to the core), NEON loads and stores.
+#[test]
+fn frames_above_the_ram_mapping_go_through_the_high_window() {
+    let (mut mem, mut vcpu) = guest_in(0x68, tiny(16));
+    assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+    let hell = u32::from_le_bytes(*b"hell");
+    assert_eq!(mem.read_u32(DATA).unwrap(), hell + 7);
+    assert_eq!((vcpu.reg(3), vcpu.reg(4)), (0, 1));
+
+    let (mut mem, mut vcpu) = guest_in(0x400, tiny(16));
+    assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+    assert_eq!(vcpu.reg(0), 0x0066_0069);
+    let mut bytes = [0u8; 5];
+    mem.read(DATA, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"ifmmp");
+
+    // A fault is still the kernel's, and the instruction reruns.
+    let (mut mem, mut vcpu) = guest_in(0x30, tiny(16));
+    assert_eq!(
+        vcpu.run(&mut mem).unwrap(),
+        Exit::MemFault {
+            addr: 0x5000_0000,
+            write: false
+        }
+    );
 }

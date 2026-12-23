@@ -1,11 +1,17 @@
 //! AArch32 tasks on rsemu's A-profile core: a 32-bit ARM (`EM_ARM`) program
 //! in an aarch64 task ([`Vcpu::set_aarch32`](crate::vcpu::Vcpu::set_aarch32)).
 //!
-//! The core is a Cortex-A9 (`Config::CORTEX_A9`): ARMv7-A with Thumb-2, the
-//! ARMv6K exclusives and a VFPv3-D32 unit, and no Advanced SIMD (NEON), which
-//! rsemu does not implement — what an armhf (and, as a superset, armv6)
-//! userland runs on. It runs in User mode with the level-3 exit mask armed
-//! (`SVC`, aborts, Undefined Instruction, `BKPT`), so it never vectors.
+//! The core is a Cortex-A53 in AArch32 state (`Config::CORTEX_A53_A32_SIMD`):
+//! ARMv8-A's A32 and T32 instruction sets with Advanced SIMD (NEON), a
+//! VFPv4-D32 unit, integer divide, and ARMv8's acquire/release loads and
+//! stores (`lda`, `stl`, `ldaex`, `stlex`) and scalar floating-point additions
+//! (`vsel`, `vrint*`, `vmaxnm`, `vcvta`...) — what an armhf (and, as a
+//! superset, armv6) userland runs on, and what Linux/arm64 shows a 32-bit
+//! task. rsemu's A-profile core has neither the Cryptographic Extension (AES,
+//! SHA-1, SHA-2, `vmull.p64`) nor the CRC32 instructions, so `AT_HWCAP2` is
+//! zero and a program that uses them without asking gets `SIGILL`. It runs in
+//! User mode with the level-3 exit mask armed (`SVC`, aborts, Undefined
+//! Instruction, `BKPT`), so it never vectors.
 //!
 //! # Memory
 //!
@@ -19,40 +25,57 @@
 //! access kind, which become [`Exit::MemFault`] (an instruction fetch is a
 //! read, as on the AArch64 path).
 //!
+//! The walk answers with a physical address in the core's own address space,
+//! which every AArch32 vcpu over one pool shares ([`Pool32`]): the pool is
+//! mapped there as host RAM from address zero, so a physical address is a
+//! pool offset and a load, a store or a fetch is the core's direct RAM access
+//! (no call back into nixvm per access, which is where half of an AArch32
+//! guest's time used to go).
+//!
 //! The A-profile core's physical addresses are 32 bits wide, and nixvm's pool
-//! is larger than that (8 GiB by default). So the core's physical address
-//! space is a *window*: [`Tables::translate`] checks the access and answers
-//! with the virtual address itself, and the window — one 4 GiB I/O region,
-//! [`Tables`] again as its [`MemOps`] — maps each access to the pool frame
-//! the tables name, through a small direct-mapped cache the walk fills (and
-//! a fresh walk when an entry has been evicted). Permissions are the walk's,
-//! and the core's software TLB (split by access kind) keeps their answer.
+//! may be larger than that (8 GiB by default). Pool offsets below
+//! [`Layout::low`] (3.75 GiB) are the RAM mapping; a frame above it is
+//! reached through the *high window*, the last 256 MiB of the core's physical
+//! space: an I/O region ([`High`]) whose pages are assigned to high frames as
+//! the walk meets them. When every page of the window is assigned, the vcpu
+//! that needs one more waits for the others to leave their cores, empties the
+//! window and has every core drop its TLB ([`High::recycle`]). The frame
+//! allocator hands out the lowest frames first, so the window only sees use
+//! once a guest holds more than 3.75 GiB.
 //!
 //! The TLB is flushed through [`Mmu::regime_stamp`]: when the vcpu sees the
 //! address space change (root table, incarnation, [`GuestMemory::tlb_generation`](crate::vcpu::GuestMemory::tlb_generation),
 //! [`Vcpu::flush_tlb`](crate::vcpu::Vcpu::flush_tlb)), it moves the stamp, and
-//! the core drops its TLB at the next instruction; the window's cache is keyed
-//! by the same stamp.
+//! the core drops its TLB at the next instruction; the walk's own leaf cache
+//! is keyed by the same stamp.
 //!
 //! # Exclusives
 //!
-//! See `exclusive`: the core's global monitor is shared by every AArch32
-//! vcpu of the VM, marks by physical address, and serializes store-exclusives
-//! so two threads on two host threads cannot both pass.
+//! `LDREX`/`STREX` are the core's: every core over the pool holds a slot in
+//! the shared address space's exclusive monitor, which any store into the
+//! space breaks, and a store-exclusive to RAM is a compare-exchange against
+//! what the load-exclusive read, made under the same guard as other cores'
+//! plain stores — so two threads on two host threads cannot both pass, and a
+//! plain store cannot be lost under a store-exclusive. In the high window
+//! (a device region to the core) store-exclusives are still serialized
+//! against each other and broken by other cores' stores, without the
+//! compare-exchange.
 //!
-//! # ARMv8 additions
-//!
-//! A Cortex-A9 has none of ARMv8's AArch32 additions (`ldaex`, `stlex`,
-//! `lda`, `stl`, `sevl`, the crypto instructions, ...): a program using them
-//! gets `SIGILL`, as on ARMv7 hardware. The kuser helpers
-//! (`crate::vcpu::kuser32`) are ARMv7 code and need none of them.
+//! What nixvm adds is [`Port`], a per-core flag behind the core's
+//! global-monitor seam: Linux clears the monitor on every return to user
+//! mode, the core has no call for that, so a load-exclusive raises the flag,
+//! a store-exclusive needs it, and the kernel taking over ([`A32::left`])
+//! lowers it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 
 use rsemu_core::error::BusError;
 use rsemu_core::exec::{Access, Exit as CoreExit, ExitMask, ExitReason, ExitingCore};
-use rsemu_core::space::{AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, Region};
+use rsemu_core::space::{
+    AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, RamStore, Region, RequesterId,
+};
 use rsemu_cpu_arm::aprofile::cp::{
     AccessKind, Fault, Mmu, Pa, PhysMem as DescriptorMem, Regime, Va,
 };
@@ -60,7 +83,6 @@ use rsemu_cpu_arm::aprofile::monitor::GlobalMonitor;
 use rsemu_cpu_arm::aprofile::vfp::VfpRegs;
 use rsemu_cpu_arm::aprofile::{Arm, Config, fault_detail, psr};
 
-use super::exclusive::{Exclusives, Port};
 use crate::vcpu::phys::PhysMem;
 use crate::vcpu::{Exit, VcpuError};
 
@@ -82,7 +104,7 @@ mod desc {
     pub const ADDR: u64 = 0x0000_ffff_ffff_f000;
 }
 
-/// What the window cache keeps of a leaf beside its frame (low bits).
+/// What the leaf cache keeps of a leaf beside its frame (low bits).
 mod perm {
     pub const USER: u64 = 1;
     pub const WRITE: u64 = 1 << 1;
@@ -91,8 +113,8 @@ mod perm {
     pub const ALL: u64 = 0xf;
 }
 
-/// Entries in the window's translation cache (a power of two): 16 MiB of
-/// guest memory at 4 KiB pages.
+/// Entries in the walk's leaf cache (a power of two): 16 MiB of guest memory
+/// at 4 KiB pages.
 const CACHE: usize = 4096;
 
 const PAGE: u32 = 4096;
@@ -100,12 +122,234 @@ const PAGE: u32 = 4096;
 /// A cache line's key when it holds nothing.
 const EMPTY: u64 = u64::MAX;
 
-/// One process's arm64 page tables, as the A-profile core's MMU and as the
-/// window its physical addresses go through.
+/// How a pool is laid out in the core's 4 GiB of physical addresses.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Layout {
+    /// Pool offsets below this are RAM at the same physical address.
+    pub low: u64,
+    /// Pages in the high window, which ends at 4 GiB.
+    pub slots: usize,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        const HIGH: u64 = 256 << 20;
+        Self {
+            low: (1 << 32) - HIGH,
+            slots: (HIGH / PAGE as u64) as usize,
+        }
+    }
+}
+
+/// The high window: the pages at the top of the core's physical space, each
+/// standing for one pool frame above [`Layout::low`].
+#[derive(Debug)]
+struct High {
+    phys: Arc<PhysMem>,
+    /// The physical address of the first page.
+    base: u64,
+    /// Each page's frame (a pool offset) with bit 0 set, or zero.
+    frames: Box<[AtomicU64]>,
+    /// The page each assigned frame has.
+    pages: Mutex<HashMap<u64, u32>>,
+    /// Moved when the window is emptied: every physical address in it means
+    /// another frame from then on.
+    epoch: AtomicU64,
+    /// Held shared by a core while it runs, exclusively to empty the window.
+    gate: RwLock<()>,
+}
+
+impl High {
+    fn new(phys: Arc<PhysMem>, slots: usize) -> Self {
+        Self {
+            phys,
+            base: (1 << 32) - slots as u64 * u64::from(PAGE),
+            frames: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+            pages: Mutex::new(HashMap::new()),
+            epoch: AtomicU64::new(0),
+            gate: RwLock::new(()),
+        }
+    }
+
+    /// The physical address of `frame`'s page, assigning one if it has none;
+    /// `None` when the window is full.
+    fn page(&self, frame: u64) -> Option<u64> {
+        let mut pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = match pages.get(&frame) {
+            Some(&slot) => slot,
+            None => {
+                let slot = pages.len();
+                self.frames.get(slot)?.store(frame | 1, Ordering::Release);
+                pages.insert(frame, slot as u32);
+                slot as u32
+            }
+        };
+        Some(self.base + u64::from(slot) * u64::from(PAGE))
+    }
+
+    /// Empty a full window, once no core is running: every core then drops
+    /// its TLB (and its reservation) before it runs again, see
+    /// [`A32::gated`].
+    fn recycle(&self) {
+        let _stopped = self.gate.write().unwrap_or_else(PoisonError::into_inner);
+        let mut pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        if pages.len() < self.frames.len() {
+            // Another vcpu got here first.
+            return;
+        }
+        pages.clear();
+        for frame in &*self.frames {
+            frame.store(0, Ordering::Release);
+        }
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Run `f` over the pool pieces of the window's `[offset, offset + len)`.
+    fn each_piece(
+        &self,
+        offset: u64,
+        len: usize,
+        mut f: impl FnMut(u64, usize, usize),
+    ) -> MemResult {
+        let mut done = 0usize;
+        while done < len {
+            let at = offset + done as u64;
+            let frame = usize::try_from(at / u64::from(PAGE))
+                .ok()
+                .and_then(|slot| self.frames.get(slot))
+                .map_or(0, |f| f.load(Ordering::Acquire));
+            if frame == 0 {
+                return Err(BusError::Unassigned);
+            }
+            let within = at % u64::from(PAGE);
+            let n = ((u64::from(PAGE) - within) as usize).min(len - done);
+            f((frame & !1) + within, done, n);
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+impl MemOps for High {
+    fn read(&self, offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+        self.each_piece(offset, dst.len(), |pa, at, n| {
+            self.phys.read(pa, &mut dst[at..at + n]);
+        })
+    }
+
+    fn write(&self, offset: u64, src: &[u8], _attrs: MemAttrs) -> MemResult {
+        self.each_piece(offset, src.len(), |pa, at, n| {
+            self.phys.write(pa, &src[at..at + n]);
+        })
+    }
+
+    fn constraints(&self) -> AccessConstraints {
+        AccessConstraints::ANY
+    }
+
+    fn steady_read(&self, _offset: u64, _len: u64) -> bool {
+        true
+    }
+
+    fn plain_write(&self, _offset: u64, _len: u64) -> bool {
+        true
+    }
+}
+
+/// One pool as the A-profile cores over it see it: the address space they
+/// all attach to.
+#[derive(Debug)]
+pub(super) struct Pool32 {
+    // Drop the mapping before its backing allocation.
+    space: Arc<AddressSpace>,
+    /// Pool offsets below this are RAM at the same physical address.
+    low: u64,
+    /// The window the rest of the pool is reached through, if there is more.
+    high: Option<Arc<High>>,
+    phys: Arc<PhysMem>,
+}
+
+impl Pool32 {
+    fn new(phys: Arc<PhysMem>, layout: Layout) -> Result<Self, VcpuError> {
+        let fail = |e| VcpuError::Backend(format!("rsemu: mapping the a32 pool: {e}"));
+        let len = phys.len() as u64;
+        let low = len.min(layout.low) & !u64::from(PAGE - 1);
+        let space = AddressSpace::new("nixvm-a32", 32);
+        // SAFETY: as in `bridge::Pool::new`: PhysMem owns a fixed raw
+        // allocation of at least this length, the region reaches it through
+        // raw pointers and atomics, and every core attached to the space
+        // holds this `Pool32` (through its `Tables`) and is dropped first.
+        let store = unsafe { RamStore::from_host(phys.as_ptr(), low) };
+        space
+            .topology()
+            .map(Region::ram("nixvm-a32-pool", Arc::new(store)), 0)
+            .map_err(fail)?;
+        let high = if len > low {
+            let high = Arc::new(High::new(Arc::clone(&phys), layout.slots));
+            if high.base < low {
+                return Err(VcpuError::Backend(
+                    "rsemu: the a32 high window overlaps the pool".into(),
+                ));
+            }
+            let region = Region::io(
+                "nixvm-a32-high",
+                layout.slots as u64 * u64::from(PAGE),
+                Arc::clone(&high) as Arc<dyn MemOps>,
+            );
+            space.topology().map(region, high.base).map_err(fail)?;
+            Some(high)
+        } else {
+            None
+        };
+        Ok(Self {
+            space: Arc::new(space),
+            low,
+            high,
+            phys,
+        })
+    }
+}
+
+/// The [`Pool32`] of every pool this backend's AArch32 vcpus run on (one,
+/// outside tests and handoffs).
+#[derive(Debug, Default)]
+pub(super) struct Pools {
+    layout: Layout,
+    live: Mutex<Vec<Weak<Pool32>>>,
+}
+
+impl Pools {
+    /// With another layout than the default.
+    #[cfg(test)]
+    pub(super) fn with_layout(layout: Layout) -> Self {
+        Self {
+            layout,
+            live: Mutex::default(),
+        }
+    }
+
+    /// The address space the cores over `phys` share.
+    fn of(&self, phys: &Arc<PhysMem>) -> Result<Arc<Pool32>, VcpuError> {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        live.retain(|pool| pool.strong_count() > 0);
+        if let Some(pool) = live
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|pool| Arc::ptr_eq(&pool.phys, phys))
+        {
+            return Ok(pool);
+        }
+        let pool = Arc::new(Pool32::new(Arc::clone(phys), self.layout)?);
+        live.push(Arc::downgrade(&pool));
+        Ok(pool)
+    }
+}
+
+/// One process's arm64 page tables, as the A-profile core's MMU.
 #[derive(Debug)]
 pub(super) struct Tables {
     /// The pool, once the vcpu has run on one.
-    phys: OnceLock<Arc<PhysMem>>,
+    pool: OnceLock<Arc<Pool32>>,
     /// The pool offset of the level-0 table (`GuestMemory::cr3`).
     root: AtomicU64,
     /// Moved whenever a translation may have gone stale: the core's
@@ -114,27 +358,22 @@ pub(super) struct Tables {
     stamp: AtomicU64,
     /// `(stamp << 20 | page)` and `frame | perm` pairs, direct-mapped by page.
     cache: Box<[[AtomicU64; 2]]>,
+    /// A translation found the high window full: the run it ended empties
+    /// the window and goes again ([`A32::recycled`]).
+    full: AtomicBool,
 }
 
 impl Tables {
     fn new() -> Self {
         Self {
-            phys: OnceLock::new(),
+            pool: OnceLock::new(),
             root: AtomicU64::new(0),
             stamp: AtomicU64::new(1),
             cache: (0..CACHE)
                 .map(|_| [AtomicU64::new(EMPTY), AtomicU64::new(0)])
                 .collect(),
+            full: AtomicBool::new(false),
         }
-    }
-
-    /// Tables over `phys` rooted at `root`, outside any core.
-    #[cfg(test)]
-    pub(super) fn for_test(phys: Arc<PhysMem>, root: u64) -> Arc<Self> {
-        let tables = Self::new();
-        let _ = tables.phys.set(phys);
-        tables.invalidate(root);
-        Arc::new(tables)
     }
 
     /// Point at the tables rooted at pool offset `root` and forget every
@@ -147,7 +386,7 @@ impl Tables {
     /// Walk to the level-3 leaf for `va`: its frame (a pool offset) and
     /// [`perm`] bits, or the fault.
     fn walk(&self, va: u32) -> Result<u64, Fault> {
-        let phys = self.phys.get().ok_or(Fault::EXTERNAL_L1)?;
+        let phys = &self.pool.get().ok_or(Fault::EXTERNAL_L1)?.phys;
         let base = phys.base();
         let len = phys.len() as u64;
         let mut table = self.root.load(Ordering::Relaxed);
@@ -202,12 +441,6 @@ impl Tables {
         Ok(leaf)
     }
 
-    /// The pool offset `va` is mapped at, whatever the permissions.
-    pub(super) fn resolve(&self, va: u32) -> Option<u64> {
-        let leaf = self.leaf(va).ok()?;
-        Some((leaf & !perm::ALL) | u64::from(va & (PAGE - 1)))
-    }
-
     /// Check an access to `va` the way the core's MMU does: the pool offset,
     /// or the fault.
     fn check(&self, va: u32, kind: AccessKind, privileged: bool) -> Result<u64, Fault> {
@@ -226,27 +459,24 @@ impl Tables {
         Ok((leaf & !perm::ALL) | u64::from(va & (PAGE - 1)))
     }
 
-    /// Run `f` over the pool pieces of `[va, va + len)`, page by page.
-    fn each_piece(
-        &self,
-        va: u64,
-        len: usize,
-        mut f: impl FnMut(&PhysMem, u64, usize, usize),
-    ) -> MemResult {
-        let phys = self.phys.get().ok_or(BusError::Unassigned)?;
-        let mut done = 0usize;
-        while done < len {
-            let at = va + done as u64;
-            if at > u64::from(u32::MAX) {
-                return Err(BusError::Unassigned);
-            }
-            let in_page = (PAGE - (at as u32 & (PAGE - 1))) as usize;
-            let n = in_page.min(len - done);
-            let pa = self.resolve(at as u32).ok_or(BusError::Unassigned)?;
-            f(phys, pa, done, n);
-            done += n;
+    /// The core's physical address for pool offset `at`. A frame the high
+    /// window has no page left for is an external abort, and `full` is
+    /// raised if `claim`.
+    fn pa(&self, at: u64, claim: bool) -> Result<Pa, Fault> {
+        let pool = self.pool.get().ok_or(Fault::EXTERNAL_L1)?;
+        if at < pool.low {
+            return Ok(Pa(at as u32));
         }
-        Ok(())
+        let within = at & u64::from(PAGE - 1);
+        match pool.high.as_ref().and_then(|high| high.page(at - within)) {
+            Some(page) => Ok(Pa((page + within) as u32)),
+            None => {
+                if claim && pool.high.is_some() {
+                    self.full.store(true, Ordering::Relaxed);
+                }
+                Err(Fault::EXTERNAL_L2)
+            }
+        }
     }
 }
 
@@ -257,12 +487,13 @@ impl Mmu for Tables {
             translating: true,
             high_vectors: false,
             alignment_faults: false,
-            // ARMv7: unaligned single loads and stores are performed.
+            // As Linux runs a 32-bit task: unaligned single loads and
+            // stores are performed.
             unaligned: true,
             vector_base: 0,
             thumb_exceptions: false,
             big_endian_exceptions: false,
-            cp_access: u32::MAX,
+            cp_access: CPACR,
         }
     }
 
@@ -281,42 +512,40 @@ impl Mmu for Tables {
         kind: AccessKind,
         privileged: bool,
     ) -> Result<Pa, Fault> {
-        // The window: the core's physical address is the virtual one.
-        self.check(va.0, kind, privileged).map(|_| Pa(va.0))
+        let at = self.check(va.0, kind, privileged)?;
+        self.pa(at, true)
     }
 
     fn translate_debug(&self, _mem: &dyn DescriptorMem, va: Va) -> Result<Pa, Fault> {
-        self.leaf(va.0).map(|_| Pa(va.0))
+        let leaf = self.leaf(va.0)?;
+        self.pa((leaf & !perm::ALL) | u64::from(va.0 & (PAGE - 1)), false)
     }
 }
 
-/// The window: the core's physical address `offset` is a virtual address,
-/// mapped to the pool frame the tables name.
-impl MemOps for Tables {
-    fn read(&self, offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
-        let len = dst.len();
-        self.each_piece(offset, len, |phys, pa, at, n| {
-            phys.read(pa, &mut dst[at..at + n]);
-        })
+/// What nixvm adds to the core's exclusive monitors: whether a
+/// load-exclusive has run since the kernel last took over.
+#[derive(Debug, Default)]
+struct Port {
+    armed: AtomicBool,
+}
+
+impl Port {
+    /// The next store-exclusive fails.
+    fn clear(&self) {
+        self.armed.store(false, Ordering::Relaxed);
+    }
+}
+
+impl GlobalMonitor for Port {
+    fn mark(&self, _requester: RequesterId, _pa: u64, _size: u32) {
+        self.armed.store(true, Ordering::Relaxed);
     }
 
-    fn write(&self, offset: u64, src: &[u8], _attrs: MemAttrs) -> MemResult {
-        self.each_piece(offset, src.len(), |phys, pa, at, n| {
-            phys.write(pa, &src[at..at + n]);
-        })
+    fn store_exclusive(&self, _requester: RequesterId, _pa: u64, _size: u32) -> bool {
+        self.armed.swap(false, Ordering::Relaxed)
     }
 
-    fn constraints(&self) -> AccessConstraints {
-        AccessConstraints::ANY
-    }
-
-    fn steady_read(&self, _offset: u64, _len: u64) -> bool {
-        true
-    }
-
-    fn plain_write(&self, _offset: u64, _len: u64) -> bool {
-        true
-    }
+    fn observe_store(&self, _requester: RequesterId, _pa: u64, _size: u32) {}
 }
 
 /// `CPSR` bits a user task may hold (Linux's `valid_user_regs`): the flags,
@@ -326,6 +555,10 @@ const CPSR_USER: u32 = 0xF800_0000 // NZCVQ
     | 0x000F_0000 // GE
     | psr::E
     | psr::T;
+
+/// `CPACR` as Linux leaves it for a task: full access to `cp10` and `cp11`
+/// (VFP and Advanced SIMD), `ASEDIS` and `D32DIS` clear.
+const CPACR: u32 = 0x00f0_0000;
 
 /// `CPSR.M` for User mode.
 const MODE_USR: u32 = 0x10;
@@ -341,9 +574,13 @@ const BREAKINST_THUMB: u16 = 0xde01;
 
 /// One guest thread in AArch32 state, on an rsemu A-profile core.
 pub(super) struct A32 {
+    // Before `tables`, which keeps the pool its address space maps.
     cpu: Arm,
     tables: Arc<Tables>,
     port: Arc<Port>,
+    pools: Arc<Pools>,
+    /// The high window's epoch the core's TLB was filled in.
+    epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for A32 {
@@ -356,48 +593,50 @@ impl std::fmt::Debug for A32 {
 }
 
 impl A32 {
-    /// A core in User mode, its registers zero, the VFP unit on; its
-    /// window opens on a pool at [`A32::bind`].
-    pub(super) fn new(ex: Arc<Exclusives>) -> Result<Self, VcpuError> {
-        let tables = Arc::new(Tables::new());
-        let space = AddressSpace::new("nixvm-a32", 32);
-        space
-            .topology()
-            .map(
-                Region::io(
-                    "nixvm-a32-window",
-                    1 << 32,
-                    Arc::clone(&tables) as Arc<dyn MemOps>,
-                ),
-                0,
-            )
-            .map_err(|e| VcpuError::Backend(format!("rsemu: mapping the a32 window: {e}")))?;
-        let space = Arc::new(space);
-        let cpu = Arm::new(Config::CORTEX_A9);
-        cpu.attach_space(Arc::clone(&space));
-        cpu.attach_mmu(Arc::clone(&tables) as Arc<dyn Mmu>);
-        let port = Arc::new(Port::new(ex, Arc::clone(&tables)));
+    /// A core in User mode, its registers zero, the VFP unit on; it gets
+    /// its memory at [`A32::bind`].
+    pub(super) fn new(pools: Arc<Pools>) -> Self {
+        let cpu = Arm::new(Config::CORTEX_A53_A32_SIMD);
+        let port = Arc::new(Port::default());
         cpu.attach_global_monitor(Arc::clone(&port) as Arc<dyn GlobalMonitor>);
         cpu.set_exit_mask(ExitMask::USER.with(ExitReason::BREAKPOINT));
         cpu.enter_user_mode();
-        Ok(Self { cpu, tables, port })
+        Self {
+            cpu,
+            tables: Arc::new(Tables::new()),
+            port,
+            pools,
+            epoch: AtomicU64::new(0),
+        }
     }
 
-    /// Open the window on `phys`: whether it is (now) over that pool. A core
-    /// already over another one stays there (see [`A32::copy`]).
-    pub(super) fn bind(&self, phys: &Arc<PhysMem>) -> bool {
-        Arc::ptr_eq(self.tables.phys.get_or_init(|| Arc::clone(phys)), phys)
+    /// Attach to `phys`'s address space: whether the core is (now) over that
+    /// pool. A core already over another one stays there (see
+    /// [`A32::copy`]).
+    ///
+    /// A core takes its slot in the space's exclusive monitor here, which is
+    /// why a forked vcpu binds before its thread starts.
+    pub(super) fn bind(&self, phys: &Arc<PhysMem>) -> Result<bool, VcpuError> {
+        if let Some(pool) = self.tables.pool.get() {
+            return Ok(Arc::ptr_eq(&pool.phys, phys));
+        }
+        let pool = self.pools.of(phys)?;
+        let space = Arc::clone(&pool.space);
+        let _ = self.tables.pool.set(pool);
+        self.cpu.attach_space(space);
+        self.cpu
+            .attach_mmu(Arc::clone(&self.tables) as Arc<dyn Mmu>);
+        Ok(true)
     }
 
-    /// The pool the window is over, if any.
+    /// The pool the core is over, if any.
     pub(super) fn phys(&self) -> Option<&Arc<PhysMem>> {
-        self.tables.phys.get()
+        self.tables.pool.get().map(|pool| &pool.phys)
     }
 
-    /// A new core with this one's whole user state, its window not yet
-    /// bound.
-    pub(super) fn copy(&self) -> Result<Self, VcpuError> {
-        let new = Self::new(Arc::clone(self.port.exclusives()))?;
+    /// A new core with this one's whole user state, not yet bound.
+    pub(super) fn copy(&self) -> Self {
+        let new = Self::new(Arc::clone(&self.pools));
         new.cpu.set_regs(self.cpu.regs());
         if let Some(vfp) = self.cpu.vfp() {
             new.cpu.set_vfp(vfp);
@@ -406,7 +645,7 @@ impl A32 {
         if let (Some(from), Some(to)) = (self.cpu.cp15v7(), new.cpu.cp15v7()) {
             to.set_tpidrurw(from.tpidrurw());
         }
-        Ok(new)
+        new
     }
 
     /// Start a fresh image at `entry` (bit 0: Thumb) with stack `sp`.
@@ -435,66 +674,78 @@ impl A32 {
         self.tables.invalidate(root);
     }
 
+    /// Run `f` on the core while the high window stays as it is, after
+    /// dropping what the core kept from a window since emptied.
+    fn gated<R>(&self, f: impl FnOnce() -> R) -> R {
+        let Some(high) = self.tables.pool.get().and_then(|pool| pool.high.as_ref()) else {
+            return f();
+        };
+        let _running = high.gate.read().unwrap_or_else(PoisonError::into_inner);
+        let epoch = high.epoch.load(Ordering::Acquire);
+        if self.epoch.swap(epoch, Ordering::Relaxed) != epoch {
+            self.tables.stamp.fetch_add(1, Ordering::Release);
+            self.port.clear();
+        }
+        f()
+    }
+
+    /// Whether the run that ended with `exit` stopped for a full high
+    /// window, now emptied: the instruction goes again.
+    fn recycled(&self, exit: Option<&CoreExit>) -> bool {
+        if !self.tables.full.swap(false, Ordering::Relaxed) {
+            return false;
+        }
+        if let Some(high) = self.tables.pool.get().and_then(|pool| pool.high.as_ref()) {
+            high.recycle();
+        }
+        exit.is_some_and(|e| e.reason == ExitReason::FAULT)
+    }
+
     /// Run for at most `ticks`, with WFE waking at once and a WFI (which
     /// nothing will interrupt) ending the run: the core's exit, if any, and
     /// whether it made progress.
     pub(super) fn run(&self, ticks: u64) -> (Option<CoreExit>, u64) {
-        // A WFE falls straight through: the event register may be set at
-        // any time (DDI 0406C B1.8.13), and nothing here would send one.
-        self.cpu.send_event();
-        let run = self.cpu.run_to_exit(rsemu_core::sched::Budget::of(ticks));
-        self.port.settle();
-        if run.exit.is_none() && self.cpu.is_halted() {
-            self.wake();
+        let mut spent = 0;
+        loop {
+            let run = self.gated(|| {
+                // A WFE falls straight through: the event register may be
+                // set at any time (DDI 0406C B1.8.13), and nothing here
+                // would send one.
+                self.cpu.send_event();
+                self.cpu.run_to_exit(rsemu_core::sched::Budget::of(ticks))
+            });
+            spent += run.consumed.ticks;
+            if self.recycled(run.exit.as_ref()) {
+                continue;
+            }
+            if run.exit.is_none() && self.cpu.is_halted() {
+                self.wake();
+            }
+            return (run.exit, spent);
         }
-        let exit = run
-            .exit
-            .or_else(|| self.lost_fetch_fault(run.consumed.ticks));
-        (exit, run.consumed.ticks)
-    }
-
-    /// The Prefetch Abort a run that did nothing took, if it took one.
-    ///
-    /// rsemu (at ca98e48f) charges a fetch abort no cycles, and its run loop
-    /// takes a step that charged nothing for "no address space" and stops
-    /// *before* collecting the step's exit: a budget whose first instruction
-    /// cannot be fetched ends empty-handed, every time. So an empty run is
-    /// checked here the way the core's fetch would have.
-    fn lost_fetch_fault(&self, ticks: u64) -> Option<CoreExit> {
-        if ticks != 0 {
-            return None;
-        }
-        let pc = self.cpu.pc();
-        let mut at = vec![pc];
-        if self.cpu.is_thumb() {
-            at.push(pc.wrapping_add(2));
-        }
-        at.into_iter().find_map(|va| {
-            let fault = self.tables.check(va, AccessKind::Fetch, false).err()?;
-            let fsr = u64::from(fault.to_fsr_v7() & !0xf0);
-            Some(
-                CoreExit::new(ExitReason::FAULT, u64::from(pc), 0)
-                    .with_detail(fault_detail::PREFETCH_ABORT | (fsr << fault_detail::FSR_SHIFT))
-                    .with_access(u64::from(va), Access::Execute),
-            )
-        })
     }
 
     /// One instruction, for a single step.
     pub(super) fn step(&self) -> Option<CoreExit> {
-        let debt = self.cpu.cycle_debt();
-        if debt > 0 {
-            // Pays what the last instruction overran by, executing nothing.
-            let _ = self.cpu.run_to_exit_ticks(debt);
+        loop {
+            let run = self.gated(|| {
+                let debt = self.cpu.cycle_debt();
+                if debt > 0 {
+                    // Pays what the last instruction overran by, executing
+                    // nothing.
+                    let _ = self.cpu.run_to_exit_ticks(debt);
+                }
+                self.cpu.send_event();
+                self.cpu.run_to_exit_ticks(1)
+            });
+            if self.recycled(run.exit.as_ref()) {
+                continue;
+            }
+            if run.exit.is_none() && self.cpu.is_halted() {
+                self.wake();
+            }
+            return run.exit;
         }
-        self.cpu.send_event();
-        let run = self.cpu.run_to_exit_ticks(1);
-        self.port.settle();
-        if run.exit.is_none() && self.cpu.is_halted() {
-            self.wake();
-        }
-        run.exit
-            .or_else(|| self.lost_fetch_fault(run.consumed.ticks))
     }
 
     /// Bring a core a `WFI` halted back to running, as the interrupt that
@@ -582,12 +833,16 @@ impl A32 {
     /// Read guest memory at `va` as the core would for `kind`; the faulting
     /// address otherwise.
     fn read(&self, va: u32, buf: &mut [u8], kind: AccessKind) -> Result<(), u64> {
-        self.tables
-            .check(va, kind, false)
-            .map_err(|_| u64::from(va))?;
-        self.tables
-            .read(u64::from(va), buf, MemAttrs::DEFAULT)
-            .map_err(|_| u64::from(va))
+        for (i, byte) in buf.iter_mut().enumerate() {
+            let va = va.wrapping_add(i as u32);
+            let at = self
+                .tables
+                .check(va, kind, false)
+                .map_err(|_| u64::from(va))?;
+            let pool = self.tables.pool.get().ok_or(u64::from(va))?;
+            pool.phys.read(at, std::slice::from_mut(byte));
+        }
+        Ok(())
     }
 
     // ---- the AArch32 register contract (`Vcpu::set_aarch32`) ----

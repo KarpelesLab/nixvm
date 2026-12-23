@@ -3,8 +3,9 @@
 //! The ARM and x86 cores implement [`ExitingCore`]. With [`ExitMask::USER`]
 //! they hand system calls and faults back to nixvm. The AArch64 and A-profile
 //! cores use the same page tables when a thread switches to AArch32. The
-//! A-profile cores share an exclusive monitor across vCPUs. The x86 core
-//! runs both long mode and i386 compatibility mode at CPL 3.
+//! A-profile cores of a VM share one address space, and with it the
+//! exclusive monitor. The x86 core runs both long mode and i386
+//! compatibility mode at CPL 3.
 //!
 //! [`super::select`] uses this backend whenever native virtualization is
 //! unavailable, software execution is requested, or PID 1 needs AArch32.
@@ -49,7 +50,6 @@
 
 mod aarch32;
 mod bridge;
-mod exclusive;
 mod x86;
 
 /// Return what the AArch32 core answers, when the vcpu is in AArch32 state
@@ -139,8 +139,8 @@ mod ec {
 #[derive(Debug)]
 pub struct RsemuBackend {
     guest: Arch,
-    /// The exclusive monitor every AArch32 vcpu of this backend shares.
-    ex: Arc<exclusive::Exclusives>,
+    /// The address space every AArch32 vcpu of this backend shares, per pool.
+    a32: Arc<aarch32::Pools>,
 }
 
 impl RsemuBackend {
@@ -153,7 +153,7 @@ impl RsemuBackend {
     pub fn new(guest: Arch) -> Result<Self, VcpuError> {
         Ok(Self {
             guest,
-            ex: exclusive::Exclusives::new(),
+            a32: Arc::default(),
         })
     }
 }
@@ -173,7 +173,7 @@ impl Backend for RsemuBackend {
         }
         let vcpu = RsemuVcpu::new(entry, stack);
         Ok(Box::new(RsemuVcpu {
-            ex: Arc::clone(&self.ex),
+            pools: Arc::clone(&self.a32),
             ..vcpu
         }))
     }
@@ -238,8 +238,8 @@ pub struct RsemuVcpu {
     /// In AArch32 state: the A-profile core the thread runs on
     /// ([`Vcpu::set_aarch32`]).
     a32: Option<Box<aarch32::A32>>,
-    /// The exclusive monitor an AArch32 core attaches to.
-    ex: Arc<exclusive::Exclusives>,
+    /// Where an AArch32 core finds the address space of the pool it runs on.
+    pools: Arc<aarch32::Pools>,
 }
 
 impl std::fmt::Debug for RsemuVcpu {
@@ -270,7 +270,7 @@ impl RsemuVcpu {
             single_step: false,
             in_syscall: false,
             a32: None,
-            ex: exclusive::Exclusives::new(),
+            pools: Arc::default(),
         }
     }
 
@@ -453,10 +453,10 @@ impl RsemuVcpu {
         let Some(a) = self.a32.as_mut() else {
             return Ok(Exit::Halt);
         };
-        if !a.bind(&phys) {
-            // Moved to another pool: a core whose window is over that one.
-            let moved = a.copy()?;
-            moved.bind(&phys);
+        if !a.bind(&phys)? {
+            // Moved to another pool: a core attached to that one's space.
+            let moved = a.copy();
+            moved.bind(&phys)?;
             **a = moved;
             self.flush = true;
         }
@@ -747,9 +747,9 @@ impl Vcpu for RsemuVcpu {
         cpu.set_pc(self.cpu.pc());
         let a32 = match &self.a32 {
             Some(a) => {
-                let child = a.copy()?;
+                let child = a.copy();
                 if let Some(phys) = a.phys() {
-                    child.bind(phys);
+                    child.bind(phys)?;
                 }
                 Some(Box::new(child))
             }
@@ -767,7 +767,7 @@ impl Vcpu for RsemuVcpu {
             single_step: false,
             in_syscall: self.in_syscall,
             a32,
-            ex: Arc::clone(&self.ex),
+            pools: Arc::clone(&self.pools),
         }))
     }
 
@@ -831,13 +831,10 @@ impl Vcpu for RsemuVcpu {
             }
             return true;
         }
-        let a = match self.a32.take() {
-            Some(a) => a,
-            None => match aarch32::A32::new(Arc::clone(&self.ex)) {
-                Ok(a) => Box::new(a),
-                Err(_) => return false,
-            },
-        };
+        let a = self
+            .a32
+            .take()
+            .unwrap_or_else(|| Box::new(aarch32::A32::new(Arc::clone(&self.pools))));
         a.start(self.cpu.pc(), self.cpu.sp());
         self.a32 = Some(a);
         true
