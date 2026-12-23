@@ -1524,3 +1524,22 @@ fn process_madvise_cuts_a_vector_at_the_most_one_call_transfers() {
         assert_eq!(rets, [3, 0x7fff_f000], "{cfg:?}");
     }
 }
+
+/// `SIOCGIFNAME` with a request at the top of the address space, where the
+/// address of its index overflowed (`syscalls_with_devices` seed
+/// 0x18f3f46cf4497c3a).
+#[test]
+fn an_interface_request_at_the_top_of_the_address_space_is_efault() {
+    for cfg in [X64, A64] {
+        for at in TOP {
+            let rets = took(
+                cfg,
+                &[
+                    sys(cfg, "Socket", [2, 2, 0, 0, 0, 0]),
+                    sys(cfg, "Ioctl", [3, 0x8910, at, 0, 0, 0]),
+                ],
+            );
+            assert_eq!(rets, [3, EFAULT], "{at:#x}");
+        }
+    }
+}

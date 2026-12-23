@@ -6118,7 +6118,7 @@ pub(super) fn iface_ioctl(
     }
     if req == SIOCGIFNAME {
         // Keyed by ifr_ifindex.
-        let Ok(idx) = mem.read_u32(arg + IFR_UNION) else {
+        let Ok(idx) = mem.read_u32(arg.wrapping_add(IFR_UNION)) else {
             return err(Errno::EFAULT);
         };
         let Some(i) = all.iter().find(|i| i.index as u32 == idx) else {
