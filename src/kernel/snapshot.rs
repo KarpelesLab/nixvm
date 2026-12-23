@@ -17,6 +17,7 @@
 
 mod files;
 mod fs;
+mod futex;
 pub(crate) mod graphics;
 mod memory;
 mod ns;
@@ -29,7 +30,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use super::kms;
 use super::{
     Arena, ExitCause, Fd, FdTable, FileOffset, FsCtx, GroupLife, Kernel, Pipe, ProcInfo, Process,
-    QueuedSig, RLimits, RunState, SigAction, SigHand, futex, next_task_serial, poll, sys_misc,
+    QueuedSig, RLimits, RunState, SigAction, SigHand, next_task_serial, poll, sys_misc,
 };
 use crate::abi::Arch;
 use crate::fs::{MountTable, SnapRef};
@@ -1524,14 +1525,9 @@ impl Kernel {
         }
         // Timers, caps, prctl, seccomp filters, ptrace and debug registers:
         // `TaskStateImage` (area core, debug, security).
-        if let Some(why) = p.seccomp.snapshot_blocker() {
-            return Some(why);
-        }
-        Some(if !p.futex_waitv.is_empty() || p.futex_pi {
-            "a futex_waitv or priority-inheritance futex wait"
-        } else {
-            return None;
-        })
+        // Futex waits of every kind: the restart record and area futex's
+        // `FutexStateImage`.
+        p.seccomp.snapshot_blocker()
     }
 
     /// Why descriptor `fd` can't be snapshotted yet, if so.
@@ -1628,6 +1624,8 @@ impl Kernel {
                 return Err(unsupported(format!("{why} (task {})", p.info.pid)));
             }
         }
+        // A futex waiter whose word can't be named any more.
+        futex::capture(&sh, &futex::space_indexes(&sh))?;
         for t in sh.file_tables.iter().flatten() {
             for (_, fd, _) in t.entries() {
                 if let Some(why) = Self::fd_blocker(fd) {
@@ -1886,8 +1884,12 @@ impl Kernel {
             } else {
                 cpu_image(self.arch, p.vcpu.as_deref().expect("checked"), i.fs_base)
             };
+            // A `FUTEX_WAIT` on a word of its own address space; any other
+            // futex wait is in the task state (area futex).
             let futex = match i.futex_wait {
-                Some(futex::FutexKey::Private(_, addr)) => Some((addr, i.futex_bitset)),
+                Some(super::futex::FutexKey::Private(mm, addr)) if mm == i.mm && !i.futex_pi => {
+                    Some((addr, i.futex_bitset))
+                }
                 _ => None,
             };
             let (nr, args, sp, ret) = i.last_syscall;
@@ -2013,7 +2015,8 @@ impl Kernel {
                 fds,
             });
         }
-        let task_state = self.task_state_image(&live, now_unix, &mut rlimits);
+        let futexes = futex::capture(&sh, &mm_map)?;
+        let task_state = self.task_state_image(&live, now_unix, &mut rlimits, futexes);
         let ns_img = self.capture_ns(&sh, &live, &tables);
         let mut spaces_out = vec![None; mm_map.len()];
         let mut space_arcs = vec![None; mm_map.len()];
@@ -3491,7 +3494,7 @@ impl Kernel {
                 });
             }
             if let Some((addr, bitset)) = t.restart.futex {
-                info.futex_wait = Some(futex::FutexKey::Private(mm, addr));
+                info.futex_wait = Some(super::futex::FutexKey::Private(mm, addr));
                 info.futex_bitset = bitset;
             }
             if let Some((left, interval)) = t.alarm {
@@ -3811,7 +3814,7 @@ mod tests {
         k.set_guest_cpu(backend.name(), backend.guest_cpu());
         k.set_cpu_features(backend.cpu_features());
         k.boot(vcpu, mem);
-        let key = futex::FutexKey::Private(0, word);
+        let key = super::super::futex::FutexKey::Private(0, word);
         {
             let sh = k.shared.get_mut().unwrap();
             let waiter = &mut sh.procs[0].as_mut().unwrap().info;

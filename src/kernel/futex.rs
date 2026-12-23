@@ -333,7 +333,8 @@ impl Kernel {
     }
 
     /// Wake up to `nr_wake` waiters on `from`, then requeue up to
-    /// `nr_requeue` of the rest onto `to`. Returns the number woken.
+    /// `nr_requeue` of the rest onto `to`. Returns how many were woken or
+    /// requeued, as Linux counts them.
     fn futex_requeue_keys(
         sh: &mut Shared,
         from: FutexKey,
@@ -359,7 +360,7 @@ impl Kernel {
                 break;
             }
         }
-        woken
+        woken + requeued
     }
 
     /// `FUTEX_WAKE_OP`: atomically apply the encoded operation to `*uaddr2`,
@@ -469,8 +470,12 @@ impl Kernel {
         let acquired = if owner == 0 {
             Some(take(0))
         } else if owner == tid {
+            // Ours while we wait for it: `FUTEX_UNLOCK_PI` handed it over as
+            // this wait was being looked at again on another CPU (its wake
+            // went to our stand-in there). Any other way, a deadlock.
+            let handed = cx.cur.futex_pi && cx.cur.futex_wait == Some(key);
             Self::futex_done(cx);
-            return err(Errno::EDEADLK);
+            return if handed { 0 } else { err(Errno::EDEADLK) };
         } else if !self
             .global_pid(cx, owner as i32)
             .is_some_and(|g| Self::tid_alive(sh, cx, g))

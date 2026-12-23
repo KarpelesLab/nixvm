@@ -1376,8 +1376,12 @@ record! {
     }
 }
 
-/// The [`TaskStateImage`]'s `compat`.
-pub const TASK_STATE_COMPAT: u32 = 1;
+/// The highest [`TaskStateImage`] `compat` understood. Level 2 holds what
+/// an older nixvm would restore wrongly: a task parked in `futex_waitv`, on
+/// a PI futex, or requeued onto a word it didn't name
+/// ([`FutexStateImage`]). A snapshot with none of that is written at
+/// level 1.
+pub const TASK_STATE_COMPAT: u32 = 2;
 
 record! {
     /// What tasks hold beyond [`TaskImage`]: timers, `prctl` settings,
@@ -1427,6 +1431,45 @@ record! {
         10 => ptrace: Option<PtraceImage>,
         /// The x86 debug registers a debugger set for it.
         11 => debugregs: Option<DebugRegsImage>,
+        /// A futex wait the restart record's `futex` (a `FUTEX_WAIT` on a
+        /// word of its own address space) can't hold.
+        12 => futex: Option<FutexStateImage>,
+    }
+}
+
+record! {
+    /// A futex word a task is parked on, as the guest could name it.
+    pub struct FutexWordImage {
+        /// On a page shared between address spaces (keyed by the page, as a
+        /// process-shared futex is): `space` and `addr` are one place it's
+        /// mapped. Otherwise it's private to the waiter's address space
+        /// (keyed by `addr` there), and `space` is that one.
+        1 => shared: bool,
+        /// An address space (index into `MachineImage::spaces`).
+        2 => space: u32,
+        3 => addr: u64,
+    }
+}
+
+record! {
+    /// What a task blocked in a futex call is parked on, beyond
+    /// [`RestartImage::futex`]. Whether a wake already picked it is
+    /// [`RestartImage::futex_woken`], its timeout
+    /// [`RestartImage::timeout_left_ns`].
+    pub struct FutexStateImage {
+        /// A `FUTEX_WAIT` parked on a word of shared memory, where its call
+        /// put it or a requeue moved it: the word and the wait's bitset.
+        1 => wait: Option<(FutexWordImage, u32)>,
+        /// … and that word isn't the one its call names (it was requeued):
+        /// issued again, the call stays parked there.
+        2 => requeued: bool,
+        /// `futex_waitv`: every word it's parked on, in the call's order.
+        3 => waitv: Vec<FutexWordImage>,
+        /// … and the index of the one a wake picked, which the call returns.
+        4 => waitv_woken: u32,
+        /// A `FUTEX_LOCK_PI` wait: the lock word (its owner and waiters bit
+        /// are in the word itself, in the guest's memory).
+        5 => pi: Option<FutexWordImage>,
     }
 }
 

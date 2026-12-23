@@ -169,6 +169,14 @@ restartable. Quiescing (`Kernel::quiesce_tasks`) finishes the job, per task:
    * `futex`: the word (and bitset) a `FUTEX_WAIT` is parked on — the
      requeue target if it was requeued.
    * `futex_woken` records whether a wake has already selected this task.
+     A futex wait that isn't a `FUTEX_WAIT` on a word of the task's own
+     address space — a word in shared memory, a wait requeued there or into
+     another process, a `futex_waitv` (every word, and the one a wake
+     picked), a PI lock wait — is in the task's `FutexStateImage` instead:
+     each word as an address in an address space (a shared page is keyed
+     again by the frame the restored machine has there), and the task is
+     parked on it again before anything runs, so a wake that comes before
+     its call is issued again still finds it.
    * `fifo_wait`: a named FIFO's `open` waiting for the other end — the
      FIFO's pipe (which already counts it as an end) and the other end's
      open count it waits to see move; re-issued, the `open` carries on from
@@ -382,7 +390,7 @@ Chunk kinds (`snapshot::container::kind`), each payload one CBOR record:
 | 2 `MACHINE` | `MachineImage` | tasks, address-space layouts, descriptor tables, open file descriptions, pipes, mounts, … |
 | 4 `FS_TREE` | `FsTree` | one filesystem: its kind, and an in-memory one's nodes (may span chunks) |
 | 5 `FILE_DATA` | `FileData` | ≤ 64 pages of one file, after its tree |
-| 6 `TASK_STATE` | `TaskStateImage` | after the machine state, only when some task has any: timers, prctl, seccomp, ptrace, debug registers (and present whenever a task has fewer than all capabilities), so an older nixvm refuses it rather than drop them |
+| 6 `TASK_STATE` | `TaskStateImage` | after the machine state, only when some task has any: timers, prctl, seccomp, ptrace, debug registers, a futex wait the restart record can't hold (and present whenever a task has fewer than all capabilities), so an older nixvm refuses it rather than drop them |
 | 40 `NAMESPACES` | `NsImage` | after the task state, only when the machine has namespaces beyond the initial ones, a mount table that isn't one plain list, or cgroups: each task's namespaces, the PID/user/time/UTS namespaces' state, every mount namespace's mounts, the cgroup hierarchy |
 | 41 `HANDOFF` | `HandoffImage` | critical, only during a same-host update. Records pause state, CPU and wall time consumed and disk quota usage. Requires a digest and a separate channel for descriptors. |
 | 42 `FRAME_RUN` | `FrameRun` | critical, immediately after a shared-RAM `HANDOFF`. Maps consecutive private, object or System V pages to physical frame offsets in the supplied descriptor. |
@@ -649,7 +657,8 @@ area in § 9.
 | chroot | `FsCtxImage::root` | done |
 | cgroups: the hierarchy, each cgroup's controllers and settings (`pids.max`, `cpu.weight`/`idle`/`max`/`max.burst`, `memory.max/high/low/min/oom.group`, `io.max`/`io.weight`, `cgroup.max.depth/descendants`, `cgroup.freeze`, `cgroup.type`), their counters (`pids.events`, `cpu.stat`, `io.stat`, `memory.events`' OOM counts, CPU time of exited tasks), which task is where, the cgroup namespaces' roots and their `cgroup2` mounts | `CgroupImage` | done; a `cpu.max` period in progress starts afresh, and `memory.current` counts what's charged after the restore (restored pages are the root's) |
 | prctl state (timer slack, child subreaper, THP, MCE, IO flusher, MDWE, KSM, TSC), mempolicy, ioprio | `PrctlImage`, plain | done |
-| private futex waits and pending wakeups | restart record | done. `futex_waitv` and PI waits are refused |
+| private futex waits and pending wakeups | restart record | done |
+| `futex_waitv` waits (private and shared words, the word a wake picked), PI lock waits (`FUTEX_LOCK_PI`/`LOCK_PI2`; the owner and the waiters bit are the lock word, in memory), waits requeued onto another word | `TaskExtraImage::futex` (`FutexStateImage`): the words, parked on again before any task runs | done (`futex_waits_of_every_kind_restore`, x86-64 on KVM and rsemu and across, aarch64 on rsemu; serial and SMP). Task-state compatibility level 2: older readers refuse them |
 | nanosleep/poll/epoll/select timeouts | restart record | done |
 | CPU-time `clock_nanosleep` | its target on the clock | done |
 | `restart_syscall` blocks (a sleep a handler cut short), a stop in signal delivery | time left + the call; plain | done |
@@ -698,7 +707,7 @@ RAM and tmpfs. The table below describes their page encoding.
 | `MAP_SHARED|MAP_ANONYMOUS` across fork | its object (`MemObjImage` `anon`) once, every mapping of it by index | done |
 | file mappings (`mmap` of a file, private or shared), page cache dirtiness | by the file's path; a private mapping's written pages as its own; a dirty object's pages (`OBJ_PAGES`), newer than the file's; the write-back list | done |
 | memfd, POSIX shm (`/dev/shm`) | the shared-memory filesystems' nodes (`ShmFsImage`), each file's contents an object | done |
-| futex waits on shared memory | re-issued (the task's registers), keyed by the frame then | done; a waiter requeued there: refused |
+| futex waits on shared memory (`MAP_SHARED`, a System V segment), a waiter requeued there included | `FutexStateImage`: one place the page is mapped (address space, address), keyed again by the frame there | done. A word on a page no process maps any more (a waiter requeued there, then every mapping gone) is refused by name: nothing could wake it but a process mapping the same file again |
 | SysV shm: segments (id, key, permissions, size, `IPC_RMID` pending, `SHM_LOCK`, times, pids), their pages, and every attachment (address space, address, `SHM_RDONLY`, `mprotect`s): restored with one set of frames mapped into each attacher, so sharing stays sharing | `SysvShmImage` (in `SysvImage`), pages in `SYSV_SHM_PAGES` chunks | done (area ipc) |
 | mlock/`mlockall(MCL_FUTURE)`, `MADV_DONTFORK/WIPEONFORK`, `mseal`, membarrier registrations, `PROT_NONE` guard pages | `SpaceMemImage`; protections in the runs | done |
 | device memory mappings (GPU, NVIDIA) | — | refused (area: devices) |

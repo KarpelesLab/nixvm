@@ -70,6 +70,7 @@ impl Kernel {
         live: &[&Process],
         now: u128,
         rlimits: &mut Vec<(RLimits, img::RLimitsImage)>,
+        mut futexes: std::collections::BTreeMap<i32, img::FutexStateImage>,
     ) -> Option<img::TaskStateImage> {
         let mut filters: Vec<Arc<seccomp::Filter>> = Vec::new();
         let mut tasks = Vec::new();
@@ -110,6 +111,7 @@ impl Kernel {
                 t
             });
             x.debugregs = i.debugregs.as_ref().map(|d| d.image());
+            x.futex = futexes.remove(&i.pid);
             let plain = img::TaskExtraImage {
                 pid: i.pid,
                 ..img::TaskExtraImage::default()
@@ -137,8 +139,12 @@ impl Kernel {
         if tasks.is_empty() && itimers.is_empty() && seccomp_logged.is_none() && !caps_dropped {
             return None;
         }
+        // What an older nixvm would restore wrongly rather than refuse.
+        let newer = tasks
+            .iter()
+            .any(|t| t.futex.as_ref().is_some_and(super::futex::beyond_reissue));
         Some(img::TaskStateImage {
-            compat: img::TASK_STATE_COMPAT,
+            compat: if newer { img::TASK_STATE_COMPAT } else { 1 },
             tasks,
             seccomp_filters: filters.iter().map(|f| f.image()).collect(),
             itimers,
@@ -280,6 +286,9 @@ impl Kernel {
                     }),
                 };
                 i.signal_resume = x.signal_resume;
+                if let Some(f) = &x.futex {
+                    super::futex::restore(&sh.spaces, i, f)?;
+                }
                 if let Some(s) = &x.seccomp {
                     i.seccomp = seccomp::SeccompState::from_image(s, &filters).map_err(corrupt)?;
                 }

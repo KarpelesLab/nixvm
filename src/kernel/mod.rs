@@ -5358,6 +5358,22 @@ impl Kernel {
                         .get_or_insert_with(|| stand_in.info.ptrace.clone().unwrap())
                         .set_link(link);
                 }
+                // A futex wake (or a PI lock's hand-over) picked it meanwhile:
+                // it holds if this step left the task parked on the same
+                // words, where Linux had it queued all along (otherwise the
+                // call returned on its own). Dropped, a wake that changed no
+                // word, or of a requeued waiter, was lost for good.
+                if stand_in.info.futex_woken
+                    && !cx.cur.futex_woken
+                    && matches!(flow, Serviced::Blocked)
+                    && (cx.cur.futex_wait.is_some() || !cx.cur.futex_waitv.is_empty())
+                    && cx.cur.futex_wait == stand_in.info.futex_wait
+                    && cx.cur.futex_waitv == stand_in.info.futex_waitv
+                    && cx.cur.futex_pi == stand_in.info.futex_pi
+                {
+                    cx.cur.futex_woken = true;
+                    cx.cur.futex_waitv_idx = stand_in.info.futex_waitv_idx;
+                }
                 // Another thread's seccomp `TSYNC` put it under its filters.
                 if stand_in.info.seccomp.synced() != out_synced {
                     cx.cur.seccomp.adopt_synced(&stand_in.info.seccomp);

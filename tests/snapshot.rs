@@ -76,6 +76,7 @@ fn built() -> Option<&'static Path> {
             "snap_ipc",
             "snap_fsref",
             "snap_ns",
+            "snap_futex",
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])
@@ -1020,6 +1021,96 @@ fn fifos_message_queues_and_sysv_ipc_restore() {
          shm: 'shared seg' 'from the waiter' 'far page' nattch 1 dest 1\n\
          shm: kept 'kept while detached', gone 1\n",
     );
+}
+
+/// The task-state chunk of a snapshot, if it has one.
+fn task_state(snap: &[u8]) -> Option<nixvm::snapshot::image::TaskStateImage> {
+    let mut r = nixvm::snapshot::container::Reader::new(snap).unwrap();
+    while let Some(c) = r.next_chunk().unwrap() {
+        if c.kind == nixvm::snapshot::kind::TASK_STATE {
+            return Some(nixvm::snapshot::rec::from_slice(&c.data).unwrap());
+        }
+    }
+    None
+}
+
+/// What `snap_futex` prints after `ready`, as on Linux.
+const FUTEX_LINES: &str = "waitv: index 2 ok\n\
+     waitv timed: -1 ETIMEDOUT waited=1\n\
+     pi: lock 0 ok mine=1 unlock 0 word=0\n\
+     pi shared: lock 0 ok mine=1 unlock 0 word=0\n\
+     pi timed: -1 ETIMEDOUT waited=1\n\
+     shared wait: 0 ok\n\
+     requeued to shared: 0 ok\n\
+     requeued to private: 0 ok\n\
+     main: woke 1 stray 0 unlock 0 0 word 0; other process 0\n";
+
+/// Futex waits of every kind (area futex) carry on across a snapshot: a
+/// `futex_waitv` on private and shared words, PI lock waits (on a lock a
+/// thread holds, on one another process holds through shared memory, one
+/// timing out), a wait on a shared word, and waits requeued onto a shared
+/// and onto a private word — each woken after the restore by a wake that
+/// changes no word, so only a waiter back on its word hears it. On every
+/// backend, serial and SMP.
+#[test]
+fn futex_waits_of_every_kind_restore() {
+    let Some(elf) = program("snap_futex") else {
+        return;
+    };
+    for (name, ncpus) in [("kvm", 1), ("kvm", 2), ("rsemu", 2)] {
+        let Some(b) = backend(name) else { continue };
+        let (code, out) = run_plain(&elf, b, ncpus);
+        assert_eq!(
+            (code, out.split_once("ready\n").map(|t| t.1)),
+            (0, Some(FUTEX_LINES)),
+            "{name} x{ncpus}"
+        );
+    }
+    // The snapshot holds them parked, each on its words; and it says so in
+    // a way an older nixvm refuses rather than restore them elsewhere.
+    for name in backends() {
+        let Some(b) = backend(name) else { continue };
+        let (snap, _) = snapshot_at_ready(&elf, b, 1);
+        let ts = task_state(&snap).expect("a task-state chunk");
+        assert_eq!(ts.compat, 2, "{name}");
+        let f: Vec<_> = ts.tasks.iter().filter_map(|t| t.futex.as_ref()).collect();
+        let mut waitv: Vec<Vec<bool>> = f
+            .iter()
+            .filter(|f| !f.waitv.is_empty())
+            .map(|f| f.waitv.iter().map(|w| w.shared).collect())
+            .collect();
+        waitv.sort();
+        assert_eq!(waitv, [vec![false], vec![false, false, true]], "{name}");
+        let mut pi: Vec<bool> = f
+            .iter()
+            .filter_map(|f| f.pi.as_ref())
+            .map(|w| w.shared)
+            .collect();
+        pi.sort_unstable();
+        assert_eq!(pi, [false, false, true], "{name}");
+        let mut waits: Vec<(bool, bool)> = f
+            .iter()
+            .filter_map(|f| f.wait.as_ref().map(|(w, _)| (w.shared, f.requeued)))
+            .collect();
+        waits.sort_unstable();
+        assert_eq!(waits, [(true, false), (true, true)], "{name}");
+    }
+    ipc_round_trips("snap_futex", FUTEX_LINES);
+}
+
+/// A machine whose futex waits an older nixvm restores rightly (plain
+/// `FUTEX_WAIT`s on private words) is still written as it reads them.
+#[test]
+fn plain_futex_waits_stay_readable_by_older_readers() {
+    let Some(elf) = program("snap_block") else {
+        return;
+    };
+    let Some(b) = backend("rsemu") else { return };
+    let (snap, _) = snapshot_at_ready(&elf, b, 1);
+    if let Some(ts) = task_state(&snap) {
+        assert_eq!(ts.compat, 1);
+        assert!(ts.tasks.iter().all(|t| t.futex.is_none()));
+    }
 }
 
 /// Stopping a machine for a snapshot over and over, and letting it carry on,

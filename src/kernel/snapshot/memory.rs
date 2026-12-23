@@ -34,7 +34,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use super::super::{Kernel, Shared, SharedMap, SharedMaps, futex};
+use super::super::{Kernel, Shared, SharedMap, SharedMaps};
 use super::{PAGES_PER_CHUNK, corrupt, unsupported};
 use crate::fs::{MountFs, MountTable, PageStore, TmpFs};
 use crate::snapshot::image as img;
@@ -493,21 +493,6 @@ impl Kernel {
                     .collect();
             }
             cap.image.spaces.push(sm);
-        }
-        // A wait on a futex in shared memory is issued again restored (the
-        // task's registers re-issue it), keyed by the frame then: only a
-        // waiter moved to another word (`FUTEX_CMP_REQUEUE`) can't be.
-        for p in sh.procs.iter().flatten() {
-            if let Some(futex::FutexKey::Shared(pa)) = p.info.futex_wait {
-                let uaddr = p.vcpu.as_ref().map_or(0, |v| v.reg(7));
-                let here = sh.spaces[p.info.mm].lock().unwrap().shared_phys(uaddr);
-                if here != Some(pa) {
-                    return Err(unsupported(format!(
-                        "a futex wait requeued in shared memory (task {})",
-                        p.info.pid
-                    )));
-                }
-            }
         }
         Ok(cap)
     }

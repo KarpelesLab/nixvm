@@ -31,6 +31,9 @@ use super::{Boot, Out, restore_and_run_with, setup_env, wait_ready};
 /// The guests built for both ARM flavours.
 const PROGRAMS: &[&str] = &["snap_basic", "snap_threads", "snap_block", "snap_cpu"];
 
+/// The guests built for aarch64 only (they make 64-bit calls by number).
+const AARCH64_PROGRAMS: &[&str] = &["snap_futex"];
+
 /// Whether `cc --version` runs.
 fn runs(cc: &str) -> bool {
     Command::new(cc)
@@ -41,12 +44,18 @@ fn runs(cc: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Build [`PROGRAMS`] into `dir` with `cc <pre> -static -O1 -w -pthread -o
-/// <out> <src> -lm <post>`.
-fn build(cc: &str, pre: &[String], post: &[String], dir_name: &str) -> Option<PathBuf> {
+/// Build [`PROGRAMS`] and `more` into `dir` with `cc <pre> -static -O1 -w
+/// -pthread -o <out> <src> -lm <post>`.
+fn build(
+    cc: &str,
+    pre: &[String],
+    post: &[String],
+    dir_name: &str,
+    more: &[&str],
+) -> Option<PathBuf> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(dir_name);
     std::fs::create_dir_all(&dir).unwrap();
-    for name in PROGRAMS {
+    for name in PROGRAMS.iter().chain(more) {
         let out = Command::new(cc)
             .args(pre)
             .args(["-static", "-O1", "-w", "-pthread", "-o"])
@@ -89,7 +98,7 @@ fn built_aarch64() -> Option<&'static Path> {
             eprintln!("skipping: no aarch64 cross compiler");
             return None;
         };
-        build(&cc, &[], &[], "snapshot_guests_aarch64")
+        build(&cc, &[], &[], "snapshot_guests_aarch64", AARCH64_PROGRAMS)
     })
     .as_deref()
 }
@@ -135,7 +144,7 @@ fn built_armv7() -> Option<&'static Path> {
             .chain(["arm-linux-gnueabihf-gcc".into()])
             .find(|cc| runs(cc));
         if let Some(cc) = gcc {
-            return build(&cc, &flags, &[], "snapshot_guests_armv7");
+            return build(&cc, &flags, &[], "snapshot_guests_armv7", &[]);
         }
         let Some(clang) = arm_clang() else {
             eprintln!("skipping: no ARM cross compiler or clang with lld");
@@ -175,7 +184,7 @@ fn built_armv7() -> Option<&'static Path> {
                 .to_string(),
             lib.join("crtn.o").display().to_string(),
         ];
-        build(&clang, &pre, &post, "snapshot_guests_armv7")
+        build(&clang, &pre, &post, "snapshot_guests_armv7", &[])
     })
     .as_deref()
 }
@@ -374,6 +383,31 @@ fn aarch64_guests_restore_across_backends() {
         );
         round_trip(dir, "snap_threads", "rsemu", 2, &[("hvf", 2)]);
         round_trip(dir, "snap_basic", "rsemu", 2, &[("hvf", 2)]);
+    }
+}
+
+/// Futex waits of every kind (`futex_waitv`, PI locks, shared words,
+/// requeued waiters: `snap_futex`) restore on aarch64 as on x86-64, serial
+/// and SMP.
+#[test]
+fn aarch64_futex_waits_of_every_kind_restore() {
+    let Some(dir) = built_aarch64() else { return };
+    let elf = std::fs::read(dir.join("snap_futex")).unwrap();
+    for from in backends() {
+        let Some(b) = backend(from) else { continue };
+        let (code, out) = run_plain(&elf, b, 1);
+        assert_eq!(
+            (code, out.split_once("ready\n").map(|t| t.1)),
+            (0, Some(super::FUTEX_LINES)),
+            "{from}"
+        );
+        let to: Vec<(&str, usize)> = backends().into_iter().map(|b| (b, 1)).collect();
+        round_trip(dir, "snap_futex", from, 1, &to);
+    }
+    round_trip(dir, "snap_futex", "rsemu", 1, &[("rsemu", 2)]);
+    round_trip(dir, "snap_futex", "rsemu", 2, &[("rsemu", 2), ("rsemu", 1)]);
+    if hvf_wanted() {
+        round_trip(dir, "snap_futex", "hvf", 2, &[("rsemu", 2), ("hvf", 2)]);
     }
 }
 
