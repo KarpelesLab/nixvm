@@ -148,6 +148,12 @@ fn build_root(clang: &Path, ld: &Path, dir: &Path) -> PathBuf {
     std::fs::write(root.join("usr/lib/dyld"), dyld).unwrap();
     let st = thread_image(2, 0x1_0000_0000, &assemble(clang, "static_x86.S", dir));
     std::fs::write(root.join("bin/static"), st).unwrap();
+    // (The probe spawns and execs it: it must be executable.)
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(root.join("bin/static"), mode).unwrap();
+    }
     let obj = dir.join("probe_x86.o");
     run(Command::new(clang)
         .args([
@@ -276,6 +282,11 @@ fn programs_run(tag: &str, interp: bool, clock: &str) {
         "sigmask=536870912", // 1 << 29: SIGUSR1 (30)
         "rlimit_nofile_ok=1",
         "ulock_wake=2",
+        // The spawned child's line, and its exit status.
+        "static hello",
+        "spawn=1",
+        "spawn_enoent=2",
+        "no_child_errno=10", // ECHILD
         "hello from darwin",
     ];
     let lines: Vec<&str> = out.lines().collect();
@@ -285,6 +296,9 @@ fn programs_run(tag: &str, interp: bool, clock: &str) {
             "missing `{w}` in:\n{out}\nstderr: {err}"
         );
     }
+    // The probe ends by `execve` of the static program: its line again,
+    // and its exit code.
+    assert!(out.ends_with("hello from darwin\nstatic hello\n"), "{out}");
     assert_eq!(code, 0, "{out}{err}");
 }
 

@@ -112,11 +112,12 @@ pub(super) fn fork_child(v: &mut dyn Vcpu) {
     v.set_syscall_carry(false);
 }
 
-/// A child as `do_clone` left it makes BSD call `nr` from `pc` (where its
-/// parent's `syscall` is), its other registers its parent's.
+/// A child as `do_clone` left it makes nixvm's own call `nr` (a number no
+/// class has, taken whole: `posix_spawn`'s continuation) from `pc`, where
+/// its parent's `syscall` is, its other registers its parent's.
 pub(super) fn reissue(v: &mut dyn Vcpu, pc: u64, nr: u64) {
     v.settle_syscall_return();
-    v.set_reg(RAX, CLASS_UNIX << CLASS_SHIFT | nr);
+    v.set_reg(RAX, nr);
     v.set_pc(pc);
 }
 
@@ -190,7 +191,12 @@ impl Kernel {
     ) -> Call {
         // XNU reads the call as an `int`: `eax`.
         let eax = u64::from(vcpu.syscall_nr() as u32);
-        let (class, number) = (eax >> CLASS_SHIFT, eax & NUMBER_MASK);
+        let (class, number) = if eax == super::process::SPAWN_CONTINUE {
+            // nixvm's own, which a `posix_spawn` child makes ([`reissue`]).
+            (CLASS_UNIX, eax)
+        } else {
+            (eax >> CLASS_SHIFT, eax & NUMBER_MASK)
+        };
         let regs = vcpu.syscall_args();
         // The words above the stub's return address: arguments 7 and on (an
         // unreadable one reads 0, and the call that needs it fails on it).

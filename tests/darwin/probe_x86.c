@@ -8,7 +8,8 @@
 // What is x86-64's own is checked here: the `syscall` classes, `rax`/`rdx`
 // and the carry flag, arguments on the stack, the TSD at `gs` base, the
 // commpage and the clock `mach_absolute_time` reads from it, the thread
-// start convention, the signal frame and `sigreturn`, and `fork`'s `rdx`.
+// start convention, the signal frame and `sigreturn`, `fork`'s `rdx`,
+// `posix_spawn` and `execve` (of tests/darwin/static_x86.S).
 
 typedef unsigned long u64;
 typedef long i64;
@@ -183,6 +184,7 @@ static int same(const char *a, const char *b) {
 enum {
     SYS_exit = 1, SYS_fork = 2, SYS_read = 3, SYS_write = 4, SYS_open = 5,
     SYS_close = 6, SYS_wait4 = 7, SYS_getpid = 20, SYS_kill = 37, SYS_pipe = 42,
+    SYS_execve = 59, SYS_posix_spawn = 244,
     SYS_sigaction = 46, SYS_sigprocmask = 48, SYS_munmap = 73,
     SYS_getrlimit = 194, SYS_mmap = 197, SYS_sysctl = 202,
     SYS_sysctlbyname = 274, SYS_semwait_signal = 334, SYS_stat64 = 338,
@@ -493,6 +495,34 @@ int main(int argc, char **argv, char **envp, char **apple) {
     r = sys6(SYS_ulock_wake, 1, (i64)&word, 0, 0, 0, 0);
     kv("ulock_wake", r.carry ? (u64)r.x0 : 0);
 
+    // posix_spawn: the child is another image (it prints its own line),
+    // the caller goes on once it runs.
+    char *child_argv[2];
+    child_argv[0] = "/bin/static";
+    child_argv[1] = 0;
+    char *no_env[1];
+    no_env[0] = 0;
+    int spawned = 0;
+    r = sys6(SYS_posix_spawn, (i64)&spawned, (i64)child_argv[0], 0, (i64)child_argv,
+             (i64)no_env, 0);
+    if (!r.carry) {
+        int status = -1;
+        i64 got = sys6(SYS_wait4, spawned, (i64)&status, 0, 0, 0, 0).x0;
+        kv("spawn", (u64)(spawned > 0 && got == spawned && status == 0));
+    }
+
+    // A program that isn't there: the caller is told, and no child stays.
+    r = sys6(SYS_posix_spawn, (i64)&spawned, (i64)"/no/such/file", 0, (i64)child_argv,
+             (i64)no_env, 0);
+    kv("spawn_enoent", r.carry ? (u64)r.x0 : 0);
+    r = sys6(SYS_wait4, -1, 0, 1 /* WNOHANG */, 0, 0, 0);
+    kv("no_child_errno", r.carry ? (u64)r.x0 : 0);
+
     out("hello from darwin\n");
-    return fails;
+    if (fails)
+        return fails;
+    // execve: this process becomes that image, whose exit code is the
+    // test's.
+    sys6(SYS_execve, (i64)child_argv[0], (i64)child_argv, (i64)no_env, 0, 0, 0);
+    return 98;
 }
