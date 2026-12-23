@@ -421,9 +421,14 @@ impl Kernel {
                     let h = if let Some(h) = found {
                         h
                     } else {
+                        if st.handles.len() >= super::kms::MAX_HANDLES {
+                            return Err(12); // ENOMEM
+                        }
                         dev.ref_resource(buf.0.res);
-                        let h = st.next_handle;
-                        st.next_handle += 1;
+                        let st = &mut *st;
+                        let h = super::kms::next_handle(&mut st.next_handle, |h| {
+                            st.handles.contains_key(&h)
+                        });
                         st.handles.insert(
                             h,
                             Bo {
@@ -483,15 +488,19 @@ impl Kernel {
                     };
                     let size =
                         u64::from(le32(&a, 48)).max(PAGE_SIZE).div_ceil(PAGE_SIZE) * PAGE_SIZE;
-                    if size > MAX_BO {
+                    if size > MAX_BO
+                        || inner.st.lock().unwrap().handles.len() >= super::kms::MAX_HANDLES
+                    {
                         return Err(12); // ENOMEM
                     }
                     let obj = FileObj::new(mem.phys_arc(), mem.allocator(), size, true);
                     obj.set_origin(nodes::RENDER_NODE);
                     let res = dev.create_resource(desc, Arc::new(BoBacking(Arc::clone(&obj))))?;
                     let mut st = inner.st.lock().unwrap();
-                    let h = st.next_handle;
-                    st.next_handle += 1;
+                    let st = &mut *st;
+                    let h = super::kms::next_handle(&mut st.next_handle, |h| {
+                        st.handles.contains_key(&h)
+                    });
                     st.handles.insert(
                         h,
                         Bo {

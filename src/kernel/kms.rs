@@ -133,6 +133,25 @@ const GAMMA_SIZE: u32 = 256;
 const VBLANK_NS: u64 = 16_666_667;
 /// Events a file may have waiting before more are dropped.
 const MAX_EVENTS: usize = 128;
+/// The most framebuffers there may be at once, and the most buffer
+/// handles one file may have: host memory a guest fills by the call. (A
+/// desktop has a few dozen of each. Property blobs are bounded by what
+/// they hold: see `Blob::MOST`.)
+const MAX_FBS: usize = 4096;
+pub(super) const MAX_HANDLES: usize = 1 << 16;
+
+/// The next handle of a file after `next` that `used` says is free, and
+/// the one to start from next time: handles count up, and come round to 1
+/// (0 is no handle) once a guest has had four billion of them.
+pub(super) fn next_handle(next: &mut u32, used: impl Fn(u32) -> bool) -> u32 {
+    loop {
+        let h = (*next).max(1);
+        *next = h.checked_add(1).unwrap_or(1);
+        if !used(h) {
+            return h;
+        }
+    }
+}
 /// The standard modes the connector offers besides its preferred one.
 const STANDARD_MODES: [(u32, u32); 15] = [
     (3840, 2160),
@@ -869,10 +888,34 @@ impl State {
         self.outbox.len() > before
     }
 
-    fn alloc_id(&mut self) -> u32 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+    /// An id for a new framebuffer or blob: `ENOMEM` when there are as
+    /// many as there may be. Ids count up, and come round to the first
+    /// (past the fixed objects' and what is still in use) once a guest has
+    /// had four billion of them; `u32::MAX` is never one, which a legacy
+    /// call says for "the framebuffer there is".
+    fn alloc_id(&mut self) -> Result<u32, i32> {
+        if self.fbs.len() >= MAX_FBS {
+            return Err(ENOMEM);
+        }
+        loop {
+            let id = self.next_id;
+            self.next_id = if id >= u32::MAX - 1 { FIRST_ID } else { id + 1 };
+            if !self.fbs.contains_key(&id) && !self.blobs.contains_key(&id) {
+                return Ok(id);
+            }
+        }
+    }
+
+    /// An id for a blob the device makes for itself (the EDID, the mode a
+    /// legacy call set), which replaces one: there is always room.
+    fn own_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_id;
+            self.next_id = if id >= u32::MAX - 1 { FIRST_ID } else { id + 1 };
+            if !self.fbs.contains_key(&id) && !self.blobs.contains_key(&id) {
+                return id;
+            }
+        }
     }
 
     /// Note a change to the picture: `rects` on the screen, or all of it.
@@ -1053,6 +1096,15 @@ impl Screen for Kms {
         };
         st.compose();
         let (w, h) = st.frame_size;
+        // Within the frame, whatever the guest said changed and whatever
+        // size the screen had when it said so (none left is all of it).
+        let damage: Vec<(u32, u32, u32, u32)> = damage
+            .into_iter()
+            .filter_map(|(x, y, dw, dh)| {
+                let (x1, y1) = (x.saturating_add(dw).min(w), y.saturating_add(dh).min(h));
+                (x < x1 && y < y1).then(|| (x, y, x1 - x, y1 - y))
+            })
+            .collect();
         let damage: &[(u32, u32, u32, u32)] = &damage;
         show(Frame {
             data: &st.frame,
@@ -1081,8 +1133,7 @@ impl Screen for Kms {
         // A new EDID, as a monitor that changed would have.
         let old = st.edid;
         st.blobs.remove(&old);
-        let id = st.next_id;
-        st.next_id += 1;
+        let id = st.own_id();
         let data = edid(&st.modes[0], &st.modes);
         st.blobs.insert(id, Blob { data, owner: 0 });
         st.edid = id;
@@ -1586,10 +1637,21 @@ impl State {
         let mode_same = old.active == ms.active && old.mode == ms.mode;
         let cursor_same = same_fb(&old.cursor, &ms.cursor) && same_place(&old.cursor, &ms.cursor);
         let primary_place = same_place(&old.primary, &ms.primary);
+        // What of a rectangle is on the screen, which is all a reader of
+        // the frame may be told changed: where a plane is and what a
+        // client says it drew are the guest's numbers, any of them.
+        let (sw, sh) = match (ms.active, ms.mode) {
+            (true, Some(m)) => (i64::from(m.w()), i64::from(m.h())),
+            _ => (i64::from(self.pref.0), i64::from(self.pref.1)),
+        };
+        let on_screen = |x: i64, y: i64, w: i64, h: i64| {
+            let (x0, y0) = (x.max(0), y.max(0));
+            let (x1, y1) = ((x + w).min(sw), (y + h).min(sh));
+            (x1 > x0 && y1 > y0).then(|| (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+        };
         let rect = |p: &PlaneState| {
-            let x = p.dst.0.max(0) as u32;
-            let y = p.dst.1.max(0) as u32;
-            (x, y, p.dst.2, p.dst.3)
+            let (x, y) = (i64::from(p.dst.0), i64::from(p.dst.1));
+            on_screen(x, y, i64::from(p.dst.2), i64::from(p.dst.3))
         };
         let mut rects = Vec::new();
         let mut full = !mode_same || !primary_place;
@@ -1600,14 +1662,11 @@ impl State {
                     Some(c) if ms.primary.src[0] == 0 && ms.primary.src[1] == 0 => {
                         let (ox, oy) = (ms.primary.dst.0, ms.primary.dst.1);
                         for &(x1, y1, x2, y2) in c {
-                            if x2 > x1 && y2 > y1 {
-                                rects.push((
-                                    (x1 + ox).max(0) as u32,
-                                    (y1 + oy).max(0) as u32,
-                                    (x2 - x1) as u32,
-                                    (y2 - y1) as u32,
-                                ));
-                            }
+                            let (x, y) =
+                                (i64::from(x1) + i64::from(ox), i64::from(y1) + i64::from(oy));
+                            let (w, h) =
+                                (i64::from(x2) - i64::from(x1), i64::from(y2) - i64::from(y1));
+                            rects.extend(on_screen(x, y, w, h));
                         }
                     }
                     _ => full = true,
@@ -1615,10 +1674,10 @@ impl State {
             }
             if !cursor_same {
                 if old.cursor.on_crtc {
-                    rects.push(rect(&old.cursor));
+                    rects.extend(rect(&old.cursor));
                 }
                 if ms.cursor.on_crtc {
-                    rects.push(rect(&ms.cursor));
+                    rects.extend(rect(&ms.cursor));
                 }
             }
         }
@@ -1768,10 +1827,15 @@ impl KmsFile {
         if let Some((&h, _)) = st.handles.iter().find(|(_, b)| b.same(bo)) {
             return h;
         }
-        let h = st.next_handle;
-        st.next_handle += 1;
+        let st = &mut *st;
+        let h = next_handle(&mut st.next_handle, |h| st.handles.contains_key(&h));
         st.handles.insert(h, Arc::clone(bo));
         h
+    }
+
+    /// Whether this file may have one more buffer handle.
+    fn has_room(&self) -> bool {
+        self.0.st.lock().unwrap().handles.len() < MAX_HANDLES
     }
 
     /// A DRM ioctl on `card0`.
@@ -1986,7 +2050,7 @@ impl KmsFile {
                 }
                 let pitch = (w * bpp).div_ceil(8);
                 let size = (u64::from(pitch) * u64::from(h)).next_multiple_of(PAGE_SIZE);
-                if size > MAX_BO {
+                if size > MAX_BO || !self.has_room() {
                     return Err(ENOMEM);
                 }
                 let obj = FileObj::new(mem.phys_arc(), mem.allocator(), size, true);
@@ -2201,7 +2265,7 @@ impl KmsFile {
                     return Err(ENOMEM);
                 }
                 st.blobs_held += blob.cost();
-                let id = st.alloc_id();
+                let id = st.own_id();
                 st.blobs.insert(id, blob);
                 put32(a, 12, id);
                 Ok(true)
@@ -2485,7 +2549,7 @@ impl KmsFile {
             return Err(EINVAL);
         }
         let mut st = self.0.dev.0.st.lock().unwrap();
-        let id = st.alloc_id();
+        let id = st.alloc_id()?;
         st.fbs.insert(
             id,
             Arc::new(Fb {
@@ -2563,7 +2627,7 @@ impl KmsFile {
                 return Err(ENOSPC);
             }
             if ms.mode != Some(mode) || ms.mode_blob == 0 {
-                let id = st.alloc_id();
+                let id = st.own_id();
                 if st.blobs.get(&ms.mode_blob).is_some_and(|b| b.owner == 0) {
                     st.blobs.remove(&ms.mode_blob);
                 }
@@ -2708,7 +2772,9 @@ impl KmsFile {
         let mut ms = st.ms.clone();
         if flags & BO != 0 {
             if let Some(bo) = bo {
-                let id = st.alloc_id();
+                // (The cursor's picture is in no table: its id is only a
+                // name for it.)
+                let id = st.own_id();
                 let fb = Arc::new(Fb {
                     id,
                     owner: 0,

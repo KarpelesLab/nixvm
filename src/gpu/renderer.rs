@@ -813,9 +813,15 @@ impl Renderer {
             ));
             Host::None
         };
-        let id = self.next_res;
-        // (Ids are never given twice: the last one is the last resource.)
-        self.next_res = self.next_res.checked_add(1).ok_or(EINVAL)?;
+        // Ids count up, and come round to 1 (past what is still in use)
+        // once a guest has had four billion resources.
+        let id = loop {
+            let id = self.next_res.max(1);
+            self.next_res = id.checked_add(1).unwrap_or(1);
+            if !self.resources.contains_key(&id) {
+                break id;
+            }
+        };
         if self.trace {
             eprintln!("nixvm gpu: resource {id} = {desc:?}");
         }

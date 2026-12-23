@@ -839,3 +839,115 @@ fn property_blobs_are_bounded_in_all() {
     let fd = g.open(CARD_NODE, 2);
     assert_eq!(g.ioctl(fd, iowr(nr::CREATEPROPBLOB, 16), &cb).0, 0);
 }
+
+/// What `ioctl` `req` with `arg` answered.
+fn answer(g: &mut G, fd: i64, req: u32, arg: &[u8]) -> i64 {
+    g.ioctl(fd, req, arg).0
+}
+
+/// A property blob of `len` bytes at `at`: its id, or the error.
+fn blob(g: &mut G, fd: i64, at: u64, len: u32) -> Result<u32, i64> {
+    let mut a = vec![0u8; 16];
+    put64(&mut a, 0, at);
+    put32(&mut a, 8, len);
+    let (r, out) = g.ioctl(fd, iowr(nr::CREATEPROPBLOB, 16), &a);
+    if r == 0 { Ok(le32(&out, 12)) } else { Err(r) }
+}
+
+/// Ids were counted up without end, and so were a file's handles: after
+/// four billion of them (an hour of a guest making and destroying blobs)
+/// the count wrapped, onto the ids of the CRTC and the planes and of what
+/// was still in use.
+#[test]
+fn ids_come_round_past_the_ones_in_use() {
+    let mut g = G::new();
+    let fd = g.open(CARD_NODE, 2);
+    g.mem.write(ARR, &[0; 16]).unwrap();
+    let first = blob(&mut g, fd, ARR, 16).unwrap();
+    assert_eq!(first, FIRST_ID + 3);
+    g.devs.screen.0.st.lock().unwrap().next_id = u32::MAX - 2;
+    let ids: Vec<u32> = (0..4).map(|_| blob(&mut g, fd, ARR, 16).unwrap()).collect();
+    // The last two ids, then the first that is free: neither `u32::MAX`
+    // (which a legacy call says for "the framebuffer there is"), nor a
+    // fixed object's, nor the blob made above.
+    assert_eq!(ids[..2], [u32::MAX - 2, u32::MAX - 1]);
+    assert!(
+        ids[2] >= FIRST_ID && ids[2] < first + 2 && ids[2] != first,
+        "{ids:?}"
+    );
+    assert!(ids[3] > ids[2] && ids[3] != first, "{ids:?}");
+    let st = g.devs.screen.0.st.lock().unwrap();
+    assert!(ids.iter().all(|id| st.blobs.contains_key(id)) && st.blobs.contains_key(&first));
+    drop(st);
+    // A file's handles the same.
+    let mut next = u32::MAX;
+    assert_eq!(next_handle(&mut next, |_| false), u32::MAX);
+    assert_eq!(next_handle(&mut next, |h| h == 1 || h == 2), 3);
+    assert_eq!(next, 4);
+}
+
+/// Framebuffers and vblank events asked for were as many as a guest
+/// made: host memory by the call.
+#[test]
+fn framebuffers_and_vblank_waits_are_bounded() {
+    const ENOMEM: i64 = -12;
+    let mut g = G::new();
+    let fd = g.open(CARD_NODE, 2);
+    let (handle, pitch, _) = g.dumb(fd, 64, 48);
+    let mut fb = vec![0u8; 28];
+    for (off, v) in [
+        (4, 64),
+        (8, 48),
+        (12, pitch),
+        (16, 32),
+        (20, 24),
+        (24, handle),
+    ] {
+        put32(&mut fb, off, v);
+    }
+    // As many framebuffers as there may be, and no more until one goes.
+    let mut made = Vec::new();
+    let refused = loop {
+        let (r, out) = g.ioctl(fd, iowr(nr::ADDFB, 28), &fb);
+        if r != 0 {
+            break r;
+        }
+        made.push(le32(&out, 0));
+        assert!(made.len() <= MAX_FBS, "more framebuffers than there may be");
+    };
+    assert_eq!(refused, ENOMEM);
+    assert_eq!(made.len(), MAX_FBS);
+    let id = made.pop().unwrap();
+    assert_eq!(answer(&mut g, fd, iowr(nr::RMFB, 4), &words(&[id])), 0);
+    assert_eq!(answer(&mut g, fd, iowr(nr::ADDFB, 28), &fb), 0);
+    // Vblank events for a sequence a day ahead, on a screen that is on:
+    // as many as a file may have waiting to be read.
+    let mut c = vec![0u8; 80];
+    put32(&mut c, 48, CONNECTOR);
+    put64(&mut c, 8, ARR + 0x100);
+    put32(&mut c, 32, 64);
+    assert_eq!(answer(&mut g, fd, iowr(nr::GETCONNECTOR, 80), &c), 0);
+    let mode = g.mem.read_vec(ARR + 0x100, 68).unwrap();
+    let id = made.pop().unwrap();
+    assert_eq!(answer(&mut g, fd, iowr(nr::RMFB, 4), &words(&[id])), 0);
+    let (r, fb) = g.addfb2(fd, 64, 48, XRGB8888, handle, pitch);
+    assert_eq!(r, 0);
+    g.mem.write(ARR, &CONNECTOR.to_le_bytes()).unwrap();
+    let mut sc = vec![0u8; 104];
+    put64(&mut sc, 0, ARR);
+    put32(&mut sc, 8, 1);
+    put32(&mut sc, 12, CRTC);
+    put32(&mut sc, 16, fb);
+    put32(&mut sc, 32, 1);
+    sc[36..104].copy_from_slice(&mode);
+    assert_eq!(answer(&mut g, fd, iowr(nr::SETCRTC, 104), &sc), 0);
+    let wait = words(&[0x0400_0001, 5_000_000, 0, 0, 0, 0]);
+    let answers: Vec<i64> = (0..MAX_EVENTS + 4)
+        .map(|_| answer(&mut g, fd, iowr(nr::WAIT_VBLANK, 24), &wait))
+        .collect();
+    assert!(answers[..MAX_EVENTS].iter().all(|r| *r == 0), "{answers:?}");
+    assert!(
+        answers[MAX_EVENTS..].iter().all(|r| *r == ENOMEM),
+        "{answers:?}"
+    );
+}
