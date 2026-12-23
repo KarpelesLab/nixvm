@@ -282,7 +282,9 @@ fn read_flock(
         std::cmp::Ordering::Greater => s.checked_add(len).ok_or_else(|| err(Errno::EOVERFLOW))?,
         std::cmp::Ordering::Less => {
             let e = s;
-            s += len;
+            // (A start before the file's is EINVAL below, as one this takes
+            // out of range is.)
+            s = s.saturating_add(len);
             e
         }
     };

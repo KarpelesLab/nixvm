@@ -1063,3 +1063,48 @@ fn setitimer_takes_the_largest_time() {
         }
     }
 }
+
+/// A lock whose negative length runs to before `i64::MIN` from its start:
+/// EINVAL (`flock64_to_posix_lock`: a start below 0), where the sum
+/// overflowed.
+#[test]
+fn a_lock_range_that_starts_before_the_file_is_einval() {
+    for cfg in [X64, A64] {
+        // struct flock { l_type = F_WRLCK, l_whence = SEEK_SET, l_start,
+        // l_len, l_pid }.
+        let flock = |start: i64, len: i64| {
+            let mut b = vec![1, 0, 0, 0, 0, 0, 0, 0];
+            b.extend_from_slice(&start.to_le_bytes());
+            b.extend_from_slice(&len.to_le_bytes());
+            b.extend_from_slice(&[0; 8]);
+            b
+        };
+        let open = || {
+            sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 0x42, 0o600, 0, 0]).poke(SCRATCH, b"/tmp/f\0")
+        };
+        for (start, len) in [(-2, i64::MIN), (0, i64::MIN), (5, -6), (-1, 1)] {
+            for cmd in [5, 6, 37] {
+                // F_GETLK, F_SETLK, F_OFD_SETLK.
+                let r = took(
+                    cfg,
+                    &[
+                        open(),
+                        sys(cfg, "Fcntl", [3, cmd, SCRATCH + 0x100, 0, 0, 0])
+                            .poke(SCRATCH + 0x100, &flock(start, len)),
+                    ],
+                );
+                assert_eq!(r, [3, EINVAL], "{start} {len} cmd {cmd}");
+            }
+        }
+        // (One that ends where it starts from is fine: the 5 bytes before 5.)
+        let r = took(
+            cfg,
+            &[
+                open(),
+                sys(cfg, "Fcntl", [3, 6, SCRATCH + 0x100, 0, 0, 0])
+                    .poke(SCRATCH + 0x100, &flock(5, -5)),
+            ],
+        );
+        assert_eq!(r, [3, 0]);
+    }
+}
