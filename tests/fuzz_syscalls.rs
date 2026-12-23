@@ -469,3 +469,16 @@ fn ppoll_and_epoll_pwait2_refuse_a_timeout_out_of_range() {
         "epoll_pwait2 on i386"
     );
 }
+
+/// `sigreturn` and `rt_sigreturn` of a 32-bit x86 task with a stack pointer
+/// of zero looked for the frame just below the top of 64 bits.
+#[test]
+fn ia32_sigreturn_takes_a_stack_pointer_of_zero() {
+    // 119 is sigreturn and 173 rt_sigreturn in the i386 table; the task
+    // dies of the SIGSEGV an unreadable frame is.
+    for nr in [119, 173] {
+        took(I386, &[Op::sys(0, nr, [0; 6]).sp(0)]);
+        took(I386, &[Op::sys(0, nr, [0; 6]).sp(3)]);
+        took(X64, &[Op::sys(0, nr, [0; 6]).sp(0).compat()]);
+    }
+}

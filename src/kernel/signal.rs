@@ -2489,7 +2489,9 @@ impl Kernel {
         // The return value is the restored `%eax`, already in the vcpu.
         cx.exec_ok = true;
         let sp = vcpu.sp() & 0xffff_ffff;
-        let frame = sp.wrapping_sub(if rt { 4 } else { 8 });
+        // A 32-bit address like the stack pointer it is taken from: a frame
+        // "below" a stack pointer of zero is at the top of the 4 GiB.
+        let frame = sp.wrapping_sub(if rt { 4 } else { 8 }) & 0xffff_ffff;
         let sc_at = if rt { frame + 164 } else { frame + 8 };
         let mask = if rt {
             mem.read_u64(frame + 252).ok()
