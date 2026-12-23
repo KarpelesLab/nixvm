@@ -1147,3 +1147,18 @@ fn a_count_of_filesystems_none_of_which_follow_is_not_believed() {
     let said = refusal(&bytes);
     assert!(said.contains("a filesystem out of range"), "{said}");
 }
+
+/// The network's event clock is added to at every event: one restored at
+/// its last value overflowed at the first.
+#[test]
+fn a_network_event_clock_at_its_end_is_refused() {
+    let bytes = edited(
+        seed("x86_64/0/"),
+        kind::MACHINE,
+        |m: &mut img::MachineImage| {
+            m.net.get_or_insert_default().event_clock = u64::MAX;
+        },
+    );
+    let said = refusal(&bytes);
+    assert!(said.contains("event clock"), "{said}");
+}

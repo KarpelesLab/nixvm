@@ -711,6 +711,11 @@ impl Net {
             .as_ref()
             .map(|(mtu, addrs)| super::control::parse_link(*mtu, addrs))
             .transpose()?;
+        // (It counts events from zero: one that is about to wrap is no
+        // machine's.)
+        if m.event_clock > u64::MAX / 2 {
+            return Err("a network event clock that has run out".into());
+        }
         self.event_clock = m.event_clock;
         self.autobind_next = m.autobind_next;
         Ok(())
