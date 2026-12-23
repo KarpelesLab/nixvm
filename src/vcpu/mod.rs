@@ -220,6 +220,28 @@ pub struct PauthKeys {
     /// runs an arm64 (not arm64e) process so, its arm64e `dyld` and shared
     /// cache signing return addresses and nothing else.
     pub rop_only: bool,
+    /// Address keys turned off, a bit per [`PacKey`] (`1 << PacKey::Da as
+    /// u8`): their instructions leave pointers as they are too. Linux's
+    /// `PR_PAC_SET_ENABLED_KEYS`.
+    pub disabled: u8,
+    /// An instruction address's top byte is a tag the CPU ignores, as a
+    /// data address's is (`TBI0` without `TBID0`): Linux's setting, under
+    /// which every pointer's code is the bits between its address and its
+    /// tag. Clear, XNU's: that byte is part of an instruction pointer's
+    /// code.
+    pub code_tags: bool,
+}
+
+impl PauthKeys {
+    /// Whether `key`'s instructions sign and authenticate with these (the
+    /// generic key's always do: no enable bit turns `PACGA` off).
+    #[must_use]
+    pub fn enabled(&self, key: PacKey) -> bool {
+        match key {
+            PacKey::Ga => true,
+            _ => !(self.rop_only && key != PacKey::Ib) && self.disabled & (1 << key as u8) == 0,
+        }
+    }
 }
 
 /// Which pointer-authentication key a pointer is signed with.
@@ -440,12 +462,14 @@ pub trait Vcpu: Send {
     }
 
     /// Turn arm64 pointer authentication on for the thread's EL0 code with
-    /// `keys` (`SCTLR_EL1.EnIA/EnIB/EnDA/EnDB`, top-byte-ignore for data as
-    /// Darwin has it), or off (`None`: the `PAC*`/`AUT*` instructions leave
-    /// pointers as they are). What a Darwin arm64e task runs with. Whether
-    /// the backend can: only one whose CPU authenticates pointers
-    /// ([`Backend::pauth`]). A [`Vcpu::fork`] keeps the keys; a
-    /// [`Vcpu::reset`] turns it off.
+    /// `keys` (`SCTLR_EL1.EnIA/EnIB/EnDA/EnDB` for those
+    /// [`PauthKeys::enabled`], top-byte-ignore as Darwin has it or, with
+    /// [`PauthKeys::code_tags`], as Linux does), or off (`None`: the
+    /// `PAC*`/`AUT*` instructions leave pointers as they are). What a Darwin
+    /// arm64e task runs with, and a Linux task told of `paca`. Whether the
+    /// backend can: only one whose CPU authenticates pointers
+    /// ([`Backend::pauth`]), and the hypervisor's only Darwin's way. A
+    /// [`Vcpu::fork`] keeps the keys; a [`Vcpu::reset`] turns it off.
     fn set_pauth(&mut self, _keys: Option<PauthKeys>) -> bool {
         false
     }

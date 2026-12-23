@@ -114,7 +114,7 @@ pub fn shared_region_keys() -> crate::vcpu::PauthKeys {
         da: random_key(),
         db: random_key(),
         ga: random_key(),
-        rop_only: false,
+        ..crate::vcpu::PauthKeys::default()
     })
 }
 

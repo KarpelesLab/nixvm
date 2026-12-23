@@ -119,6 +119,16 @@ const TCR_EL1: u64 = 16 // T0SZ
 /// is part of its authentication code).
 const TCR_PAUTH: u64 = TCR_EL1 | 1 << 37 | 1 << 51;
 
+/// `TCR_EL1` with pointer authentication on as Linux has it
+/// ([`PauthKeys::code_tags`]): `TBI0` alone, the top byte of every user
+/// address ignored, so that a pointer's code is bits 54 to 48.
+const TCR_TAGS: u64 = TCR_EL1 | 1 << 37;
+
+/// `TCR_EL1` for a task with `keys`.
+const fn tcr_for(keys: &PauthKeys) -> u64 {
+    if keys.code_tags { TCR_TAGS } else { TCR_PAUTH }
+}
+
 /// `MAIR_EL1`: attribute 0 (every descriptor's `AttrIndx`) is normal memory.
 const MAIR_EL1: u64 = 0xFF;
 
@@ -234,8 +244,8 @@ fn pac_key(key: u128) -> pac::PacKey {
 }
 
 /// Run `cpu` with pointer authentication as `want` has it: the keys, their
-/// enables (`SCTLR_EL1.EnIA`/`EnIB`/`EnDA`/`EnDB`; `EnIB` alone for
-/// [`PauthKeys::rop_only`]) and Darwin's top-byte-ignore; or off.
+/// enables (`SCTLR_EL1.EnIA`/`EnIB`/`EnDA`/`EnDB`, those
+/// [`PauthKeys::enabled`]) and Darwin's top-byte-ignore or Linux's; or off.
 fn load_pauth(cpu: &Cpu, want: Option<PauthKeys>) {
     let keys = want.unwrap_or_default();
     cpu.set_pauth_keys(&pac::PauthKeys {
@@ -246,13 +256,22 @@ fn load_pauth(cpu: &Cpu, want: Option<PauthKeys>) {
         ga: pac_key(keys.ga),
     });
     let mut regs = cpu.sysregs();
-    regs.tcr = if want.is_some() { TCR_PAUTH } else { TCR_EL1 };
+    regs.tcr = want.as_ref().map_or(TCR_EL1, tcr_for);
     cpu.set_sysregs(regs);
-    cpu.set_pauth_enables(match want {
-        Some(keys) if keys.rop_only => pac::PauthEnables::IB,
-        Some(_) => pac::PauthEnables::ALL,
-        None => pac::PauthEnables::NONE,
-    });
+    let mut enables = pac::PauthEnables::NONE;
+    if let Some(keys) = want {
+        for (key, enable) in [
+            (PacKey::Ia, pac::PauthEnables::IA),
+            (PacKey::Ib, pac::PauthEnables::IB),
+            (PacKey::Da, pac::PauthEnables::DA),
+            (PacKey::Db, pac::PauthEnables::DB),
+        ] {
+            if keys.enabled(key) {
+                enables = enables | enable;
+            }
+        }
+    }
+    cpu.set_pauth_enables(enables);
 }
 
 /// Sign each `(value, modifier)` of `pairs` with `key` of `keys`, as the
@@ -277,14 +296,14 @@ pub fn pac_sign(keys: PauthKeys, key: PacKey, pairs: &[(u64, u64)]) -> Vec<u64> 
                 .collect();
         }
     };
-    let off = keys.rop_only && key != PacKey::Ib;
+    let (on, tcr) = (keys.enabled(key), tcr_for(&keys));
     pairs
         .iter()
         .map(|&(value, modifier)| {
-            if off {
-                value
+            if on {
+                pac::add_pac(value, modifier, pac_key(with), data, tcr)
             } else {
-                pac::add_pac(value, modifier, pac_key(with), data, TCR_PAUTH)
+                value
             }
         })
         .collect()
@@ -1182,6 +1201,97 @@ mod tests {
         }
     }
 
+    /// Linux's way with the keys ([`PauthKeys::code_tags`],
+    /// [`PauthKeys::disabled`]): a code is bits 54 to 48 of any pointer, the
+    /// top byte a tag that stays; a key turned off leaves pointers as they
+    /// are, in the core and in the kernel's signer alike; a fork keeps both
+    /// settings.
+    #[test]
+    fn linux_keys_keep_the_tag_and_turn_off_one_by_one() {
+        use crate::vcpu::pac_sign as kernel_sign;
+        // pacia x4, x1; pacib x5, x1; pacda x6, x1; pacdb x7, x1; mov x9, x4;
+        // autia x9, x1; svc #0
+        let code = [
+            0xDAC1_0024,
+            0xDAC1_0425,
+            0xDAC1_0826,
+            0xDAC1_0C27,
+            0xAA04_03E9,
+            0xDAC1_1029,
+            SVC,
+        ];
+        let linux = PauthKeys {
+            ia: 0x0123_4567_89ab_cdef_0f1e_2d3c_4b5a_6978,
+            ib: 0x1111_2222_3333_4444_5555_6666_7777_8888,
+            da: 0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000,
+            db: 0xfedc_ba98_7654_3210_0011_2233_4455_6677,
+            ga: 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100,
+            code_tags: true,
+            ..PauthKeys::default()
+        };
+        let darwin = PauthKeys {
+            code_tags: false,
+            ..linux
+        };
+        let keys = [PacKey::Ia, PacKey::Ib, PacKey::Da, PacKey::Db];
+        // The code's bits, and the address's and the tag's.
+        const CODE_BITS: u64 = 0x007f_0000_0000_0000;
+        const REST: u64 = !CODE_BITS;
+        let (mut mem, mut vcpu) = guest(&code);
+        let cpu = vcpu.pac_cpu().unwrap();
+        let ptrs = [0x0000_7fff_1234_5678_u64, 0xab00_0000_0002_0000];
+        for disabled in [0u8, 1 << PacKey::Da as u8, 0b1011] {
+            let want = PauthKeys { disabled, ..linux };
+            assert!(vcpu.set_pauth(Some(want)));
+            assert_eq!(vcpu.pauth_keys(), Some(want));
+            let mut signed = false;
+            for ptr in ptrs {
+                vcpu.set_pc(CODE);
+                for r in 4..8 {
+                    vcpu.set_reg(r, ptr);
+                }
+                vcpu.set_reg(1, 0x1234);
+                assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+                for (k, key) in keys.into_iter().enumerate() {
+                    let got = vcpu.reg(4 + k);
+                    let on = disabled & (1 << k) == 0;
+                    assert_eq!(want.enabled(key), on);
+                    assert_eq!(got & REST, ptr, "{key:?}: only bits 54 to 48 change");
+                    if !on {
+                        assert_eq!(got, ptr, "{key:?} is off");
+                    }
+                    signed |= got != ptr;
+                    let kernel = kernel_sign(cpu, want, key, &[(ptr, 0x1234)]).unwrap()[0];
+                    assert_eq!(kernel, got, "{key:?}: the kernel signs as the core");
+                    // XNU's setting puts an instruction pointer's code in
+                    // its top byte too: another pointer (of an untagged
+                    // one; a data pointer's is the same either way).
+                    let other = kernel_sign(cpu, darwin, key, &[(ptrs[0], 0x1234)]).unwrap()[0];
+                    let here = kernel_sign(cpu, want, key, &[(ptrs[0], 0x1234)]).unwrap()[0];
+                    if on {
+                        assert_eq!(other & REST & !(0xff << 56), ptrs[0], "{key:?}");
+                        assert_eq!(other & CODE_BITS, here & CODE_BITS, "{key:?}");
+                        assert_eq!(other >> 56 != 0, k < 2, "{key:?}: {other:#x}");
+                    }
+                }
+                // What IA signed (or left alone) authenticates.
+                assert_eq!(vcpu.reg(9), ptr);
+                vcpu.set_syscall_ret(0);
+            }
+            assert_eq!(signed, disabled != 0b1111, "some key signs");
+            let child = vcpu.fork().unwrap();
+            assert_eq!(child.pauth_keys(), Some(want));
+        }
+        // The generic key has no switch.
+        let off = PauthKeys {
+            disabled: 0b1111,
+            ..linux
+        };
+        assert!(off.enabled(PacKey::Ga));
+        assert_ne!(kernel_sign(cpu, off, PacKey::Ga, &[(1, 2)]).unwrap()[0], 0);
+        assert!(!off.enabled(PacKey::Ib));
+    }
+
     /// A guest told of the core's pointer authentication can't go on where
     /// there is none: a snapshot records the features its guest could see,
     /// and a restore compares them with the restoring CPU's
@@ -1239,7 +1349,7 @@ mod tests {
             da: 0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000,
             db: 0xfedc_ba98_7654_3210_0011_2233_4455_6677,
             ga: 7,
-            rop_only: false,
+            ..PauthKeys::default()
         };
         let (ptr, data) = (0x0000_7fff_1234_5678u64, 0x0000_0001_0002_0000u64);
         let (m1, m2) = (0xdead_beef_u64, 0x1234_u64);
@@ -1330,7 +1440,7 @@ mod tests {
             da: 0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000,
             db: 0xfedc_ba98_7654_3210_0011_2233_4455_6677,
             ga: 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100,
-            rop_only: false,
+            ..PauthKeys::default()
         };
         let sign = |cpu, keys, key, ptr, modifier| {
             kernel_sign(cpu, keys, key, &[(ptr, modifier)]).unwrap()[0]

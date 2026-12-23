@@ -1129,7 +1129,10 @@ impl Vcpu for HvfVcpu {
     }
 
     fn set_pauth(&mut self, keys: Option<PauthKeys>) -> bool {
-        if keys.is_some() && !super::pauth_supported() {
+        // Darwin's way only: nothing here runs a Linux task with keys
+        // (per-key enables, `TBI0` without `TBID0`), nor tells one of them.
+        let linux = keys.is_some_and(|k| k.disabled != 0 || k.code_tags);
+        if keys.is_some() && (linux || !super::pauth_supported()) {
             return false;
         }
         self.regs.get_mut().pauth = keys;
