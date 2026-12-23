@@ -1255,3 +1255,34 @@ fn a_manifest_of_more_memory_than_fits_a_number_is_refused() {
         assert!(said.contains("of guest memory"), "{resident:#x}: {said}");
     }
 }
+
+/// A user or PID namespace's ancestors are walked up to the initial one at
+/// every check of a task's ids: one that is its own ancestor was walked for
+/// ever, into a list that took all the memory there is.
+#[test]
+fn a_namespace_that_is_its_own_ancestor_is_refused() {
+    // unshare(CLONE_NEWUSER).
+    let s = after(&[Op::sys(0, 272, [0x1000_0000, 0, 0, 0, 0, 0])]);
+    assert!(restores(&s.bytes).is_ok());
+    let said = refusal(&edited(&s, kind::NAMESPACES, |n: &mut img::NsImage| {
+        let ns = n.user_ns.first_mut().expect("a user namespace");
+        ns.parent = ns.id;
+    }));
+    assert!(said.contains("its own ancestor"), "{said}");
+    // Two, each the other's parent; and PID namespaces.
+    let said = refusal(&edited(&s, kind::NAMESPACES, |n: &mut img::NsImage| {
+        let mut other = n.user_ns[0].clone();
+        (other.id, other.parent) = (n.user_ns[0].id + 1, n.user_ns[0].id);
+        n.user_ns[0].parent = other.id;
+        n.user_ns.push(other);
+    }));
+    assert!(said.contains("its own ancestor"), "{said}");
+    let said = refusal(&edited(&s, kind::NAMESPACES, |n: &mut img::NsImage| {
+        for (id, parent) in [(7, 8), (8, 7)] {
+            let mut ns = img::PidNsImage::default();
+            (ns.id, ns.parent, ns.next) = (id, parent, 1);
+            n.pid_ns.push(ns);
+        }
+    }));
+    assert!(said.contains("its own ancestor"), "{said}");
+}

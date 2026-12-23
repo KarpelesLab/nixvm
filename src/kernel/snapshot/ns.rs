@@ -207,6 +207,26 @@ impl Kernel {
                 "a PID namespace whose next task id is out of range",
             ));
         }
+        // A namespace's ancestors end at the initial one, as deep as a
+        // machine nests them (`MAX_DEPTH` of pidns.rs and userns.rs): one
+        // that is its own ancestor would be walked for ever.
+        let nests = |parents: std::collections::BTreeMap<u32, u32>| {
+            parents.keys().all(|&id| {
+                let mut at = id;
+                for _ in 0..32 {
+                    match parents.get(&at) {
+                        Some(&parent) => at = parent,
+                        None => return true,
+                    }
+                }
+                false
+            })
+        };
+        if !nests(ns.pid_ns.iter().map(|n| (n.id, n.parent)).collect())
+            || !nests(ns.user_ns.iter().map(|n| (n.id, n.parent)).collect())
+        {
+            return Err(corrupt("a namespace that is its own ancestor"));
+        }
         if let Some(cg) = &ns.cgroups {
             self.cgroups
                 .lock()
