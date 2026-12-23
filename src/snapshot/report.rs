@@ -191,7 +191,7 @@ pub fn describe_failure(f: &image::FailureImage) -> String {
 
 /// What a snapshot from before [`image::Manifest::failure`] says of PID 1's
 /// failure: its `reason` (`exit 3`, `signal 11`), `exit_code` and fault.
-fn legacy_failure(m: &image::Manifest) -> Option<image::FailureImage> {
+pub(crate) fn legacy_failure(m: &image::Manifest) -> Option<image::FailureImage> {
     let comm = m
         .tasks
         .iter()
@@ -618,7 +618,7 @@ impl Report {
 }
 
 /// `s` as a JSON string.
-fn js(s: &str) -> String {
+pub(crate) fn js(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
     for c in s.chars() {

@@ -8,6 +8,9 @@
 //!   rules that keep old snapshots readable by newer nixvms and the reverse.
 //! * [`image`] — the state model itself: tasks, address spaces, descriptors,
 //!   filesystems, in architecture- and backend-neutral terms.
+//! * [`report`] — what a snapshot holds, for a person or a tool, and
+//!   [`core`] — an ELF core dump of one of its processes, for a debugger:
+//!   both made from the records, without restoring anything.
 //!
 //! Taking and restoring a snapshot is the kernel's job
 //! ([`crate::kernel::Kernel::snapshot`], [`crate::kernel::Kernel::restore`]);
@@ -15,6 +18,7 @@
 //! included.
 
 pub mod container;
+pub mod core;
 pub mod image;
 pub mod rec;
 pub mod report;

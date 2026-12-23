@@ -1468,16 +1468,100 @@ fn cmd_snapshot(args: &[String]) -> ExitCode {
                 Err(e) => fail(format!("{path}: {e}")),
             }
         }
+        Some("core") => cmd_snapshot_core(&args[1..]),
         _ => {
             eprintln!(
                 "usage: nixvm snapshot info [--json] <file>\n       \
                  nixvm snapshot ls <file> <guest dir>\n       \
                  nixvm snapshot extract <file> <guest path> [<host file>]\n       \
+                 nixvm snapshot core <file> [--pid <n>] -o <core file> [--json]\n       \
                  nixvm snapshot take (--control <socket> | --control-fd <fd>) [--stop] [--zstd] [--digest] [--image-digests] <file>|-"
             );
             ExitCode::FAILURE
         }
     }
+}
+
+/// `nixvm snapshot core FILE [--pid N] -o CORE [--json]`: an ELF core dump
+/// of a process of a snapshot, for a debugger.
+fn cmd_snapshot_core(args: &[String]) -> ExitCode {
+    use nixvm::snapshot::core::{CoreOptions, write_core};
+    const USAGE: &str = "usage: nixvm snapshot core <file> [--pid <n>] -o <core file> [--json]";
+    let fail = |m: String| {
+        eprintln!("nixvm snapshot core: {m}");
+        ExitCode::FAILURE
+    };
+    let (mut path, mut out, mut json) = (None, None, false);
+    let mut opts = CoreOptions::new();
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        match a.as_str() {
+            "--json" => json = true,
+            "--pid" | "-o" | "--output" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return fail(format!("{a} needs a value\n{USAGE}"));
+                };
+                if a == "--pid" {
+                    match v.parse::<i32>() {
+                        Ok(n) if n > 0 => opts = opts.pid(n),
+                        _ => return fail(format!("--pid: `{v}` is not a process id")),
+                    }
+                } else {
+                    out = Some(v.as_str());
+                }
+            }
+            p if path.is_none() && !p.starts_with('-') => path = Some(p),
+            other => return fail(format!("unexpected `{other}`\n{USAGE}")),
+        }
+        i += 1;
+    }
+    let (Some(path), Some(out)) = (path, out) else {
+        // A core is written with seeks, and the snapshot read twice: files.
+        return fail(format!(
+            "which snapshot file, and which file to write (-o)?\n{USAGE}"
+        ));
+    };
+    let snapshot = match std::fs::File::open(path) {
+        Ok(f) => std::io::BufReader::with_capacity(1 << 16, f),
+        Err(e) => return fail(format!("{path}: {e}")),
+    };
+    let file = match std::fs::File::create(out) {
+        Ok(f) => f,
+        Err(e) => return fail(format!("{out}: {e}")),
+    };
+    let info = match write_core(snapshot, &opts, std::io::BufWriter::new(file)) {
+        Ok(info) => info,
+        Err(e) => {
+            // No half-written core left to be taken for one.
+            let _ = std::fs::remove_file(out);
+            return fail(format!("{path}: {e}"));
+        }
+    };
+    if json {
+        print!("{}", info.to_json());
+        return ExitCode::SUCCESS;
+    }
+    println!("core of {}: {out}", info.summary());
+    println!(
+        "  {}, {} segments, {} KiB of memory (the file is {} KiB long, less on disk)",
+        info.machine,
+        info.segments,
+        info.memory_bytes / 1024,
+        info.size / 1024
+    );
+    println!("  executable: {}", info.exe);
+    if !info.files.is_empty() {
+        println!(
+            "  {} KiB of file mappings are left to their files (give the debugger \
+             the guest's root: `set sysroot`):",
+            info.file_bytes / 1024
+        );
+        for f in &info.files {
+            println!("    {f}");
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 /// A snapshot to read: a file, or `-` for stdin.
@@ -2077,6 +2161,7 @@ fn print_usage() {
          nixvm snapshot info [--json] <file>|-\n    \
          nixvm snapshot ls <file>|- <guest dir>\n    \
          nixvm snapshot extract <file>|- <guest path> [<host file>]\n    \
+         nixvm snapshot core <file> [--pid <n>] -o <core file> [--json]\n    \
          nixvm snapshot take (--control <socket> | --control-fd <fd>) [--stop] [--zstd] [--digest] [--image-digests] <file>|-\n    \
          nixvm ctl (--control <socket> | --control-fd <fd>) <command> [args...]\n              \
                    status | capabilities | pause | resume | stop | set-cpus N | set-memory SIZE\n              \
@@ -2105,7 +2190,7 @@ fn print_usage() {
          number; --snapshot-process-failures signals|exits takes other signal deaths\n\
          or any non-zero exit too, --snapshot-process-limit N (default 4) how many the\n\
          run writes. `nixvm snapshot core FILE [--pid N] -o CORE` makes an ELF core of\n\
-         a process of a snapshot, for gdb.\n\
+         a process of a snapshot (the one it was taken for, else PID 1), for gdb.\n\
          --qcow2 FILE:/GUEST[:MAX] mounts writable ext4, creating an auto-growing\n\
          qcow2 if absent. --overlay-qcow2 FILE[:MAX] persists changes to --root or\n\
          --image. --root-qcow2 FILE[:MAX] boots an existing ext4 disk read-write.\n\
