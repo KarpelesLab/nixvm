@@ -897,3 +897,99 @@ fn the_seeds_restore_and_reframe() {
         }
     }
 }
+
+// ---- what the fuzzers found ----------------------------------------------------------------
+//
+// One test for each finding: a snapshot changed as the fuzzer changed it
+// (here by the record's own type, so that the test says which field lies),
+// which a restore must refuse by name and the other readers must take.
+
+/// The first snapshot whose name starts with `name`.
+fn seed(name: &str) -> &'static Seed {
+    seeds()
+        .iter()
+        .find(|s| s.name.starts_with(name))
+        .unwrap_or_else(|| panic!("no snapshot of {name}"))
+}
+
+/// `s` with its first record of kind `k` that `pick` takes changed by `f`.
+fn edited_where<T: rec::Field>(
+    s: &Seed,
+    k: u32,
+    pick: impl Fn(&T) -> bool,
+    f: impl FnOnce(&mut T),
+) -> Vec<u8> {
+    let mut w = Work::of(s);
+    for p in w.pieces.iter_mut().filter(|p| p.kind == k) {
+        let mut v: T = rec::from_slice(&p.data).expect("the seed's record decodes");
+        if pick(&v) {
+            f(&mut v);
+            p.data = rec::to_vec(&v);
+            return frame(&w);
+        }
+    }
+    panic!("{}: no such {} record", s.name, kind_name(k));
+}
+
+fn edited<T: rec::Field>(s: &Seed, k: u32, f: impl FnOnce(&mut T)) -> Vec<u8> {
+    edited_where(s, k, |_| true, f)
+}
+
+/// `bytes` through everything the fuzzers give a snapshot to, under their
+/// allocation cap and watchdog: no panic, whatever it is.
+fn taken(bytes: &[u8]) {
+    let armed = arm("a regression test", || String::from("the test's snapshot"));
+    target(bytes, 0, &armed.ticker(), &Stats::default());
+}
+
+/// What a restore says of `bytes`, which it must refuse.
+fn refusal(bytes: &[u8]) -> String {
+    taken(bytes);
+    let arch = arch_of(bytes).unwrap_or(Arch::X86_64);
+    let backend = ScriptBackend::new(
+        arch,
+        Box::new(Gen::new(arch, 0, false)),
+        0,
+        Arc::new(AtomicU64::new(0)),
+    );
+    match Kernel::restore(bytes, options(Box::new(backend), 0)) {
+        Ok(_) => panic!("it restored"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// `nixvm snapshot extract` made up a file of the size its node says, all
+/// of it at once: an exabyte of zeros for a node that says so. A file is
+/// what the snapshot holds of it and at most 64 MiB of holes.
+#[test]
+fn extract_refuses_a_file_that_is_mostly_a_hole() {
+    let root = |t: &img::FsTree| t.nodes.iter().any(|n| n.path == "d/f");
+    let sized = |size: u64| {
+        edited_where(
+            seed("x86_64/0/"),
+            kind::FS_TREE,
+            root,
+            |t: &mut img::FsTree| {
+                t.nodes.iter_mut().find(|n| n.path == "d/f").unwrap().size = size;
+            },
+        )
+    };
+    let file = snapshot::extract_file(&seed("x86_64/0/").bytes[..], "/d/f").unwrap();
+    assert_eq!(file, Some(vec![0x5a; 5000]));
+    // A hole after the data is the file's.
+    let file = snapshot::extract_file(&sized(3 << 20)[..], "/d/f")
+        .unwrap()
+        .unwrap();
+    assert_eq!(file.len(), 3 << 20);
+    assert_eq!(file[..5000], [0x5a; 5000]);
+    assert!(file[5000..].iter().all(|&b| b == 0));
+    // A shorter file is cut.
+    let file = snapshot::extract_file(&sized(100)[..], "/d/f").unwrap();
+    assert_eq!(file, Some(vec![0x5a; 100]));
+    for size in [1 << 60, u64::MAX, (64 << 20) + 16384] {
+        let bytes = sized(size);
+        taken(&bytes);
+        let e = snapshot::extract_file(&bytes[..], "/d/f").unwrap_err();
+        assert!(e.to_string().contains("too sparse"), "{e}");
+    }
+}

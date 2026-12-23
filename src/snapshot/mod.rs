@@ -135,23 +135,49 @@ pub fn info(r: impl Read) -> Result<Info, SnapshotError> {
     Ok(out)
 }
 
+/// The most of a file [`extract_file`] fills in with zeros: the pages a
+/// snapshot doesn't hold (holes) are made up in memory, and a file's size
+/// is whatever the snapshot says.
+const MAX_HOLES: u64 = 64 << 20;
+
 /// A file's bytes from a snapshot's in-memory filesystems: the file at
 /// `path` (a guest path, as mounted), if the snapshot holds its contents.
 /// What `nixvm snapshot extract` reads a failed build's files with.
+///
+/// # Errors
+/// A snapshot that can't be read, and a file with more than 64 MiB of
+/// holes: too sparse to hold in memory (restore the snapshot to read it).
 pub fn extract_file(r: impl Read, path: &str) -> Result<Option<Vec<u8>>, SnapshotError> {
     let mut reader = container::Reader::new(r)?;
-    let mut mounts: Vec<image::MountImage> = Vec::new();
     // The filesystem and its path in it, and then the file's inode and size.
     let mut want: Option<(u32, String)> = None;
     let mut file: Option<(u32, u64, u64)> = None;
+    // The file up to the last byte given so far, and the holes in that.
     let mut data = Vec::new();
+    let mut holes = 0u64;
+    let mut grow = |data: &mut Vec<u8>, to: u64, given: u64| -> Result<(), SnapshotError> {
+        let more = to.saturating_sub(data.len() as u64);
+        holes = holes.saturating_add(more.saturating_sub(given));
+        if holes > MAX_HOLES {
+            return Err(SnapshotError::Io(io::Error::other(format!(
+                "the file is too sparse to extract (more than {} MiB of holes)",
+                MAX_HOLES >> 20
+            ))));
+        }
+        let to = usize::try_from(to)
+            .map_err(|_| SnapshotError::Corrupt("a file larger than memory".into()))?;
+        if to > data.len() {
+            data.resize(to, 0);
+        }
+        Ok(())
+    };
     while let Some(c) = reader.next_chunk()? {
         match c.kind {
             kind::MACHINE => {
                 let m: image::MachineImage = rec::from_slice(&c.data)?;
-                mounts = m.mounts;
                 // The longest mount point the path is under.
-                want = mounts
+                want = m
+                    .mounts
                     .iter()
                     .filter_map(|m| {
                         let rest = under_mount(&m.point, path)?;
@@ -170,7 +196,7 @@ pub fn extract_file(r: impl Read, path: &str) -> Result<Option<Vec<u8>>, Snapsho
                         return Ok(None);
                     }
                     file = Some((*fs, n.ino, n.size));
-                    data = vec![0; usize::try_from(n.size).unwrap_or(0)];
+                    data.clear();
                 }
             }
             kind::FILE_DATA => {
@@ -178,17 +204,25 @@ pub fn extract_file(r: impl Read, path: &str) -> Result<Option<Vec<u8>>, Snapsho
                 if let Some((fs, ino, size)) = file
                     && d.fs == fs
                     && d.ino == ino
+                    && d.offset < size
                 {
-                    let off = usize::try_from(d.offset.min(size)).unwrap_or(0);
-                    let n = d.data.0.len().min(data.len() - off);
+                    // (What it gives past the file's end isn't the file's.)
+                    let n = (d.data.0.len() as u64).min(size - d.offset);
+                    let end = d.offset + n;
+                    let fresh = end.saturating_sub((data.len() as u64).max(d.offset));
+                    grow(&mut data, end, fresh)?;
+                    let (off, n) = (d.offset as usize, n as usize);
                     data[off..off + n].copy_from_slice(&d.data.0[..n]);
                 }
             }
             _ => {}
         }
     }
-    let _ = mounts;
-    Ok(file.map(|_| data))
+    let Some((_, _, size)) = file else {
+        return Ok(None);
+    };
+    grow(&mut data, size, 0)?;
+    Ok(Some(data))
 }
 
 /// `path` relative to mount point `point`, if it's under it.
