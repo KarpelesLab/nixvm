@@ -1120,3 +1120,30 @@ fn a_cgroup_mount_rooted_in_no_cgroup_is_refused() {
     let said = refusal(&bytes);
     assert!(said.contains("cgroup"), "{said}");
 }
+
+/// The count of filesystems in the machine's record sized three tables
+/// before any of the filesystems was read.
+#[test]
+fn a_count_of_filesystems_none_of_which_follow_is_not_believed() {
+    for n in [u32::MAX, 0x7cd8_3201, 7] {
+        let bytes = edited(
+            seed("x86_64/0/"),
+            kind::MACHINE,
+            |m: &mut img::MachineImage| {
+                m.filesystems = n;
+            },
+        );
+        let said = refusal(&bytes);
+        assert!(said.contains("a filesystem is missing"), "{n}: {said}");
+    }
+    // One fewer than there are: the last one is out of range.
+    let bytes = edited(
+        seed("x86_64/0/"),
+        kind::MACHINE,
+        |m: &mut img::MachineImage| {
+            m.filesystems -= 1;
+        },
+    );
+    let said = refusal(&bytes);
+    assert!(said.contains("a filesystem out of range"), "{said}");
+}

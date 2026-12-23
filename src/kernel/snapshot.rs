@@ -2977,8 +2977,10 @@ impl Kernel {
         };
 
         // The filesystems, then the mount table over them.
+        // (By index as their chunks come: the count is only a number until
+        // every one of them has been read.)
         let nfs = machine.filesystems as usize;
-        let mut trees: Vec<Option<img::FsTree>> = vec![None; nfs];
+        let mut found: BTreeMap<u32, img::FsTree> = BTreeMap::new();
         let mut tmpfs: BTreeMap<u32, crate::fs::TmpFs> = BTreeMap::new();
         // Each filesystem's tree comes whole before its files' data.
         let in_memory = |t: &img::FsTree| fs::in_memory(&t.kind);
@@ -3043,12 +3045,16 @@ impl Kernel {
                     decode_compat(&c.data, "filesystem", img::FS_COMPAT, |t: &img::FsTree| {
                         t.compat
                     })?;
-                let slot = trees
-                    .get_mut(t.index as usize)
-                    .ok_or_else(|| corrupt("a filesystem out of range"))?;
-                match slot {
-                    Some(have) => have.nodes.extend(t.nodes),
-                    None => *slot = Some(t),
+                if t.index as usize >= nfs {
+                    return Err(corrupt("a filesystem out of range"));
+                }
+                match found.entry(t.index) {
+                    std::collections::btree_map::Entry::Occupied(mut have) => {
+                        have.get_mut().nodes.extend(t.nodes);
+                    }
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(t);
+                    }
                 }
             } else {
                 let (index, data, slots) = if c.kind == kind::FILE_SLOTS {
@@ -3064,9 +3070,8 @@ impl Kernel {
                 let fs = match tmpfs.entry(index) {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(v) => {
-                        let t = trees
-                            .get(index as usize)
-                            .and_then(Option::as_ref)
+                        let t = found
+                            .get(&index)
                             .filter(|t| in_memory(t))
                             .ok_or_else(|| corrupt("file data for no tmpfs"))?;
                         v.insert(
@@ -3094,6 +3099,12 @@ impl Kernel {
             }
             c = next()?;
         }
+        // Each below the count and no two alike: as many as the count, then,
+        // they are all of them.
+        if found.len() != nfs {
+            return Err(corrupt("a filesystem is missing"));
+        }
+        let trees: Vec<Option<img::FsTree>> = found.into_values().map(Some).collect();
         for (i, t) in trees.iter().enumerate() {
             let t = t
                 .as_ref()
