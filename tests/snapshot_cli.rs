@@ -8,6 +8,14 @@
 //!
 //! The guest is `tests/guest/snap_stdin.c`, built with `gcc -static`; the
 //! tests skip themselves (saying so) without it.
+//!
+//! And what a build tool does with a process that fails inside a run (§ 8):
+//! the snapshot nixvm takes of the machine as any process crashes
+//! (`snapshot_on_process_failure`), its filters and limit, what
+//! `snapshot info` says of it, and the ELF core dump of the process made
+//! from it (`snapshot core`), read back with a real debugger when one is
+//! installed. Their guest is `tests/snapshot/crash.c`, built for x86-64,
+//! i386 and aarch64 (each skipped, saying so, without its compiler).
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -18,7 +26,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use nixvm::kernel::RestoreOptions;
-use nixvm::sandbox::{Capture, LimitHit, Sandbox};
+use nixvm::sandbox::{Capture, LimitHit, ProcessFailures, ProcessSnapshots, RunOutcome, Sandbox};
+use nixvm::snapshot::core::{CoreInfo, CoreOptions, write_core};
 use nixvm::snapshot::report;
 
 const NIXVM: &str = env!("CARGO_BIN_EXE_nixvm");
@@ -807,4 +816,681 @@ fn terminate_worker(handoffs: usize) {
     let _ = std::fs::remove_file(sock);
     assert_eq!(status.code(), Some(143));
     assert!(!Path::new(&format!("/proc/{worker}")).exists());
+}
+
+// ---- Process failures and core dumps (docs/snapshot.md § 8) ---------------
+
+/// How `tests/snapshot/crash.c` is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Guest {
+    /// Static, x86-64.
+    X86_64,
+    /// Static, i386 (runs in compatibility mode).
+    I386,
+    /// Static, aarch64 (runs on the software CPU here).
+    Aarch64,
+    /// x86-64 linked against the host's shared libc, which it maps from a
+    /// root directory made of the host's libraries.
+    Dynamic,
+}
+
+impl Guest {
+    fn name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "crash",
+            Self::I386 => "crash_32",
+            Self::Aarch64 => "crash_a64",
+            Self::Dynamic => "crash_dyn",
+        }
+    }
+}
+
+/// Where the crash guests are built (`/work` in the guest).
+fn crash_dir() -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("snapshot_crash");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The crash guest built as `guest`: the directory it's in; `None` (after
+/// saying why) without the compiler for it.
+fn crash_guest(guest: Guest) -> Option<PathBuf> {
+    static BUILT: [OnceLock<bool>; 4] = [const { OnceLock::new() }; 4];
+    let dir = crash_dir();
+    let built = BUILT[guest as usize].get_or_init(|| {
+        let aarch64 = std::env::var("NIXVM_AARCH64_CC").ok().into_iter().chain([
+            "aarch64-linux-gnu-gcc".to_string(),
+            "aarch64-unknown-linux-gnu-gcc".to_string(),
+        ]);
+        let (compilers, flags): (Vec<String>, &[&str]) = match guest {
+            Guest::X86_64 => (vec!["gcc".into()], &["-static"]),
+            Guest::I386 => (vec!["gcc".into()], &["-static", "-m32", "-msse2"]),
+            Guest::Aarch64 => (aarch64.collect(), &["-static"]),
+            Guest::Dynamic => (vec!["gcc".into()], &[]),
+        };
+        let mut why = String::from("no compiler");
+        for cc in compilers {
+            let out = Command::new(&cc)
+                .args(flags)
+                .args(["-O0", "-g", "-w", "-pthread", "-o"])
+                .arg(dir.join(guest.name()))
+                .arg("tests/snapshot/crash.c")
+                .output();
+            match out {
+                Ok(o) if o.status.success() => return true,
+                Ok(o) => why = format!("{cc}: {}", String::from_utf8_lossy(&o.stderr)),
+                Err(e) => why = format!("{cc}: {e}"),
+            }
+        }
+        eprintln!("skipping: can't build {}: {why}", guest.name());
+        false
+    });
+    built.then_some(dir)
+}
+
+/// A fresh directory for a test's snapshots and cores.
+fn out_dir(test: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("snapshot_crash_out.{}", std::process::id()))
+        .join(test);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Run the crash guest in `dir` as `/work/<name> <args>` with snapshots of
+/// process failures: what it printed, and how the run went.
+fn run_crash(
+    dir: &Path,
+    guest: Guest,
+    args: &[&str],
+    snapshots: ProcessSnapshots,
+    interp: bool,
+) -> (String, RunOutcome) {
+    setup_env();
+    let out = Capture::new();
+    let mut argv = vec![format!("/work/{}", guest.name())];
+    argv.extend(args.iter().map(ToString::to_string));
+    let outcome = Sandbox::builder()
+        .work_dir(dir)
+        .command(argv)
+        .stdout(out.writer())
+        .prefer_interp(interp)
+        .snapshot_on_process_failure(snapshots)
+        .execute()
+        .unwrap();
+    (String::from_utf8(out.contents()).unwrap(), outcome)
+}
+
+/// The core of a snapshot's process (the one it was taken for, or `pid`),
+/// written to `core`.
+fn core_of(snapshot: &Path, pid: Option<i32>, core: &Path) -> CoreInfo {
+    let mut opts = CoreOptions::new();
+    if let Some(pid) = pid {
+        opts = opts.pid(pid);
+    }
+    write_core(
+        BufReader::new(std::fs::File::open(snapshot).unwrap()),
+        &opts,
+        std::io::BufWriter::new(std::fs::File::create(core).unwrap()),
+    )
+    .unwrap()
+}
+
+/// A tool's output, if it's installed and ran.
+fn tool(program: &str, args: &[&std::ffi::OsStr]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    (out.status.success() || !text.is_empty()).then_some(text)
+}
+
+/// Read a core of the crash guest back with a debugger — gdb for x86, which
+/// must show the failing thread first, on the faulting instruction, under
+/// `crash_here` ← `middle` ← `middle` ← `outer`, the others in their waits,
+/// and the program's data and vector registers; elfutils' `eu-stack` for
+/// aarch64 (gdb here has no aarch64 target) — or say that none is installed.
+/// `sysroot`: where the guest's libraries are, for a dynamically linked one.
+fn debugger_reads(guest: Guest, exe: &Path, core: &Path, sysroot: Option<&Path>, crash: &str) {
+    let os = std::ffi::OsStr::new;
+    if guest == Guest::Aarch64 {
+        let args = [
+            os("--core"),
+            core.as_os_str(),
+            os("--executable"),
+            exe.as_os_str(),
+        ];
+        let Some(text) = tool("eu-stack", &args) else {
+            eprintln!("skipping: no eu-stack to read the aarch64 core with");
+            return;
+        };
+        for want in ["crash_here", "middle", "outer", "waiter", "sleeper", "main"] {
+            assert!(text.contains(want), "eu-stack: no {want} in\n{text}");
+        }
+        let first = text.lines().find(|l| l.starts_with("#0")).unwrap();
+        assert!(first.contains("crash_here"), "{first}");
+        assert_eq!(text.lines().filter(|l| l.starts_with("TID ")).count(), 4);
+        return;
+    }
+    let root = sysroot.map(|r| format!("set sysroot {}", r.display()));
+    let mut args = vec![os("-nx"), os("-q"), os("-batch")];
+    for cmd in root.iter().map(String::as_str).chain([
+        "info threads",
+        "bt",
+        "info registers",
+        "p/x marker",
+        "p note",
+        "p/x $xmm7.v2_int64",
+        "p $_siginfo.si_signo",
+        "thread apply all bt",
+    ]) {
+        args.extend([os("-ex"), os(cmd)]);
+    }
+    args.extend([exe.as_os_str(), core.as_os_str()]);
+    let Some(text) = tool("gdb", &args) else {
+        eprintln!("skipping: no gdb to read the {guest:?} core with");
+        return;
+    };
+    let mut wants = vec![
+        "in middle (depth=1",
+        "in middle (depth=2",
+        "in outer (",
+        "in waiter (",
+        "in sleeper (",
+        "in main (",
+        "0x5eed0123456789ab",
+        "\"a note on the heap\"",
+    ];
+    if crash == "segv" {
+        wants.extend([
+            "Program terminated with signal SIGSEGV",
+            "in crash_here (where=0x1234",
+            // xmm7, set just before the store that faults.
+            "{0x4142434445464748, 0x5152535455565758}",
+            "= 11",
+        ]);
+    } else {
+        wants.extend(["Program terminated with signal SIGABRT", "in crash_here ("]);
+    }
+    for want in wants {
+        assert!(text.contains(want), "gdb: no {want:?} in\n{text}");
+    }
+    // Four threads, the failing one current.
+    let threads: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("Thread 0x") && l.contains("(LWP ") && !l.starts_with("Thread "))
+        .filter(|l| l.starts_with("* ") || l.starts_with("  "))
+        .collect();
+    assert_eq!(threads.len(), 4, "{text}");
+    if crash == "segv" {
+        assert!(threads[0].starts_with("* 1") && threads[0].contains("crash_here"));
+    }
+}
+
+/// A child process that faults leaves a snapshot of the machine with its
+/// threads still there, taken on the faulting instruction — on KVM (when
+/// there is one), on the software CPU, as an i386 program and on aarch64 —
+/// while the run itself carries on and succeeds. `snapshot info` says which
+/// process failed and why; the core dump made from it reads in a debugger;
+/// restored, the process faults the same way again.
+#[test]
+fn a_crashing_process_leaves_a_snapshot_and_a_core_a_debugger_reads() {
+    let out = out_dir("crash");
+    for (guest, interp) in [
+        (Guest::X86_64, false),
+        (Guest::X86_64, true),
+        (Guest::I386, false),
+        (Guest::Aarch64, false),
+    ] {
+        let Some(dir) = crash_guest(guest) else {
+            continue;
+        };
+        let name = guest.name();
+        let tag = format!("{name}-{interp}");
+        let pattern = out.join(format!("{tag}-%n-%p-%e-%s.nxs"));
+        let (stdout, outcome) = run_crash(&dir, guest, &["child", "segv"], pattern.into(), interp);
+        eprintln!("{name} ran on {}", outcome.backend);
+        if interp {
+            assert_eq!(outcome.backend, "rsemu");
+        }
+        // The run is as without: the parent reports its child's death.
+        assert!(outcome.success(), "{outcome:?}");
+        assert_eq!(stdout, "segv: signal 11\n");
+        assert_eq!(outcome.process_failures_skipped, 0);
+        let [snap] = &outcome.process_snapshots[..] else {
+            panic!("one snapshot: {:?}", outcome.process_snapshots);
+        };
+        assert_eq!(snap.result, Ok(()));
+        let f = &snap.failure;
+        assert_eq!((f.pid, f.kind.as_str(), f.signal), (2, "fault", Some(11)));
+        assert_eq!((f.addr, f.si_code, f.seq), (Some(0x1234), 1, 1));
+        assert_eq!(
+            (f.comm.as_str(), f.exe.as_str()),
+            (name, &*format!("/work/{name}"))
+        );
+        assert!(f.tid > 2, "a thread of it: {f:?}");
+        assert_eq!(snap.path, out.join(format!("{tag}-1-2-{name}-11.nxs")));
+
+        // What `snapshot info` has to say.
+        let read = || BufReader::new(std::fs::File::open(&snap.path).unwrap());
+        let rep = report::report(read()).unwrap();
+        assert_eq!(rep.manifest.reason, "process 2: signal 11");
+        let rf = rep.failure.as_ref().unwrap();
+        assert_eq!((rf.pid, rf.tid, rf.pc), (2, f.tid, f.pc));
+        let words = report::describe_failure(rf);
+        assert!(
+            words.starts_with(&format!("PID 2 ({name}, thread {})", f.tid)),
+            "{words}"
+        );
+        assert!(words.contains("killed by signal 11 (SIGSEGV)"), "{words}");
+        assert!(words.ends_with("address 0x1234"), "{words}");
+        let json = rep.to_json();
+        assert!(json.contains("\"kind\": \"fault\""), "{json}");
+        assert!(json.contains("\"signal_name\": \"SIGSEGV\""), "{json}");
+        assert!(json.contains("\"fault_addr\": 4660"), "{json}");
+        // The process is still there, all four threads of it.
+        let p = rep.processes.iter().find(|p| p.pid == 2).unwrap();
+        assert_eq!(p.exit.and_then(|e| e.signal), Some(11));
+
+        // Its core.
+        let core = out.join(format!("{tag}.core"));
+        let info = core_of(&snap.path, None, &core);
+        assert_eq!((info.pid, info.signal, info.threads.len()), (2, 11, 4));
+        assert_eq!(info.threads[0], f.tid, "the thread that faulted first");
+        assert_eq!(info.exe, format!("/work/{name}"));
+        let machine = match guest {
+            Guest::I386 => "i386",
+            Guest::Aarch64 => "aarch64",
+            _ => "x86_64",
+        };
+        assert_eq!(info.machine, machine);
+        assert_eq!(std::fs::metadata(&core).unwrap().len(), info.size);
+        debugger_reads(guest, &dir.join(name), &core, None, "segv");
+        // And PID 1's, which was only waiting for it.
+        let info = core_of(&snap.path, Some(1), &out.join(format!("{tag}.1.core")));
+        assert_eq!((info.pid, info.signal, info.threads.len()), (1, 0, 1));
+
+        // Restored on the software CPU, the child faults again where it
+        // did, and the parent reports it again.
+        let arch = if guest == Guest::Aarch64 {
+            nixvm::Arch::Aarch64
+        } else {
+            nixvm::Arch::X86_64
+        };
+        let again = Capture::new();
+        let outcome = Sandbox::restore(
+            read(),
+            RestoreOptions::default().backend(nixvm::vcpu::interpreter(arch).unwrap()),
+        )
+        .unwrap()
+        .stdout(again.writer())
+        .snapshot_on_process_failure(out.join(format!("{tag}-again-%p.nxs")))
+        .execute()
+        .unwrap();
+        assert!(outcome.success(), "{outcome:?}");
+        assert_eq!(
+            String::from_utf8(again.contents()).unwrap(),
+            "segv: signal 11\n"
+        );
+        let [snap2] = &outcome.process_snapshots[..] else {
+            panic!("one snapshot again: {:?}", outcome.process_snapshots);
+        };
+        let f2 = &snap2.failure;
+        assert_eq!(
+            (f2.pid, f2.tid, f2.pc, f2.addr),
+            (f.pid, f.tid, f.pc, f.addr)
+        );
+        assert_eq!(snap2.path, out.join(format!("{tag}-again-2.nxs")));
+    }
+    let _ = std::fs::remove_dir_all(out);
+}
+
+/// Which failures leave a snapshot, and how many: by default only crashes
+/// (a fault, `abort()`), so that a script whose commands return 1 all day
+/// writes none; `Signals` adds the other signal deaths, `Exits` any status
+/// but 0; never more than the limit, the rest counted.
+#[test]
+fn process_failure_snapshots_are_filtered_and_limited() {
+    let Some(dir) = crash_guest(Guest::X86_64) else {
+        return;
+    };
+    let out = out_dir("filters");
+    // Twenty children exiting 1, then one killed by SIGTERM, one calling
+    // abort(), one faulting.
+    const SCRIPT: &str = "term: signal 15\nabort: signal 6\nsegv: signal 11\n";
+    let run = |snapshots: ProcessSnapshots, interp: bool| {
+        let (stdout, outcome) = run_crash(&dir, Guest::X86_64, &["script"], snapshots, interp);
+        assert!(outcome.success(), "{outcome:?}");
+        assert_eq!(stdout, SCRIPT);
+        let took: Vec<(String, Option<i32>, Option<i32>)> = outcome
+            .process_snapshots
+            .iter()
+            .map(|s| {
+                assert_eq!(s.result, Ok(()), "{s:?}");
+                assert!(s.path.exists());
+                (s.failure.kind.clone(), s.failure.signal, s.failure.code)
+            })
+            .collect();
+        (took, outcome)
+    };
+    let sig = |kind: &str, n: i32| (kind.to_string(), Some(n), None);
+
+    // The default, on the hardware and on the software CPU.
+    for interp in [false, true] {
+        let pattern = out.join(format!("default-{interp}-%n-%e-%s.nxs"));
+        let (took, outcome) = run(pattern.into(), interp);
+        assert_eq!(took, [sig("signal", 6), sig("fault", 11)]);
+        assert_eq!(outcome.process_failures_skipped, 0);
+        let names: Vec<_> = (outcome.process_snapshots.iter())
+            .map(|s| s.path.file_name().unwrap().to_str().unwrap().to_string())
+            .collect();
+        let want = [
+            format!("default-{interp}-1-crash-6.nxs"),
+            format!("default-{interp}-2-crash-11.nxs"),
+        ];
+        assert_eq!(names, want);
+    }
+
+    // Every signal death.
+    let pattern = ProcessSnapshots::new(out.join("signals-%n.nxs")).which(ProcessFailures::Signals);
+    let (took, outcome) = run(pattern, false);
+    assert_eq!(
+        took,
+        [sig("signal", 15), sig("signal", 6), sig("fault", 11)]
+    );
+    assert_eq!(outcome.process_failures_skipped, 0);
+    // The abort()'s core: the thread that called it under crash_here.
+    let aborted = &outcome.process_snapshots[1];
+    let core = out.join("abort.core");
+    let info = core_of(&aborted.path, None, &core);
+    assert_eq!((info.signal, info.threads[0]), (6, aborted.failure.tid));
+    debugger_reads(Guest::X86_64, &dir.join("crash"), &core, None, "abort");
+
+    // Every failing exit, but two snapshots at most: the first two.
+    let pattern = ProcessSnapshots::new(out.join("exits-%p.nxs"))
+        .which(ProcessFailures::Exits)
+        .limit(2);
+    let (took, outcome) = run(pattern, false);
+    let exit1 = ("exit".to_string(), None, Some(1));
+    assert_eq!(took, [exit1.clone(), exit1]);
+    assert_eq!(outcome.process_failures_skipped, 21);
+    let rep = report::report(BufReader::new(
+        std::fs::File::open(&outcome.process_snapshots[0].path).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(rep.manifest.reason, "process 2: exit 1");
+    let words = report::describe_failure(rep.failure.as_ref().unwrap());
+    assert_eq!(words, "PID 2 (crash) exiting with status 1");
+
+    // A pattern that names one file gets one snapshot.
+    let (took, outcome) = run(out.join("one.nxs").into(), false);
+    assert_eq!(took, [sig("signal", 6)]);
+    assert_eq!(outcome.process_failures_skipped, 1);
+    let _ = std::fs::remove_dir_all(out);
+}
+
+/// PID 1's own failure goes to its own snapshot when one is asked for
+/// (`snapshot_on_failure`), and to a process snapshot otherwise; either
+/// way its core shows where it crashed.
+#[test]
+fn pid_1_crashing_is_snapshotted_once_and_dumped() {
+    let Some(dir) = crash_guest(Guest::X86_64) else {
+        return;
+    };
+    setup_env();
+    let out = out_dir("pid1");
+    let (own, pattern) = (out.join("own.nxs"), out.join("process-%p.nxs"));
+    let run = |own: Option<&Path>| {
+        let mut b = Sandbox::builder()
+            .work_dir(&dir)
+            .command(["/work/crash", "segv"])
+            .snapshot_on_process_failure(&pattern);
+        if let Some(own) = own {
+            b = b.snapshot_on_failure(own);
+        }
+        b.execute().unwrap()
+    };
+    let outcome = run(Some(&own));
+    assert_eq!(outcome.signal, Some(11));
+    assert_eq!(outcome.snapshot, Some(Ok(())));
+    assert!(
+        outcome.process_snapshots.is_empty(),
+        "{:?}",
+        outcome.process_snapshots
+    );
+    let rep = report::report(BufReader::new(std::fs::File::open(&own).unwrap())).unwrap();
+    let f = rep.failure.as_ref().unwrap();
+    assert_eq!((f.pid, f.kind.as_str(), f.addr), (1, "fault", Some(0x1234)));
+    let core = out.join("own.core");
+    let info = core_of(&own, None, &core);
+    assert_eq!((info.pid, info.signal, info.threads[0]), (1, 11, f.tid));
+    debugger_reads(Guest::X86_64, &dir.join("crash"), &core, None, "segv");
+
+    let outcome = run(None);
+    assert_eq!(outcome.signal, Some(11));
+    assert_eq!(outcome.snapshot, None);
+    let [snap] = &outcome.process_snapshots[..] else {
+        panic!("one snapshot: {:?}", outcome.process_snapshots);
+    };
+    assert_eq!((snap.failure.pid, snap.result.clone()), (1, Ok(())));
+    assert_eq!(snap.path, out.join("process-1.nxs"));
+    let _ = std::fs::remove_dir_all(out);
+}
+
+/// The same from the command line: `nixvm run`'s options, the lines it
+/// prints, `snapshot info` (for a person and as JSON) and `snapshot core`.
+#[test]
+fn the_cli_snapshots_process_failures_and_writes_cores() {
+    let Some(dir) = crash_guest(Guest::X86_64) else {
+        return;
+    };
+    let out = out_dir("cli");
+    let nixvm = |args: &[&std::ffi::OsStr]| {
+        let o = Command::new(NIXVM)
+            .args(args)
+            .env("NIXVM_CPU", "baseline")
+            .output()
+            .unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (o.status.code(), text(&o.stdout), text(&o.stderr))
+    };
+    let os = std::ffi::OsStr::new;
+    let pattern = out.join("cli-%n.nxs");
+    let (code, stdout, stderr) = nixvm(&[
+        os("run"),
+        os("--workdir"),
+        dir.as_os_str(),
+        os("--snapshot-on-process-failure"),
+        pattern.as_os_str(),
+        os("--snapshot-process-failures"),
+        os("signals"),
+        os("--snapshot-process-limit"),
+        os("2"),
+        os("--"),
+        os("/work/crash"),
+        os("script"),
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "term: signal 15\nabort: signal 6\nsegv: signal 11\n"
+    );
+    let (first, second) = (out.join("cli-1.nxs"), out.join("cli-2.nxs"));
+    let line = |pid: &str, sig: &str, path: &Path| {
+        format!(
+            "nixvm: snapshot of PID {pid} (crash) killed by signal {sig}: {}",
+            path.display()
+        )
+    };
+    // (The twenty children that exited 1 were 2 to 21; each of the next ones
+    // has two threads beside it as it dies.)
+    assert!(
+        stderr.contains(&line("22", "15 (SIGTERM)", &first)),
+        "{stderr}"
+    );
+    assert!(stderr.contains("killed by signal 6 (SIGABRT)"), "{stderr}");
+    assert!(
+        stderr.contains(&format!(": {}", second.display())),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("nixvm: 1 more process failure(s) left no snapshot (the limit is 2)"),
+        "{stderr}"
+    );
+    assert!(first.exists() && second.exists() && !out.join("cli-3.nxs").exists());
+
+    let (code, info, stderr) = nixvm(&[os("snapshot"), os("info"), second.as_os_str()]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(info.contains("process 25: signal 6"), "{info}");
+    let failed = info.lines().find(|l| l.starts_with("  failed:")).unwrap();
+    assert!(failed.contains("PID 25 (crash, thread "), "{failed}");
+    assert!(failed.ends_with("killed by signal 6 (SIGABRT)"), "{failed}");
+    let (code, json, _) = nixvm(&[os("snapshot"), os("info"), os("--json"), second.as_os_str()]);
+    assert_eq!(code, Some(0));
+    for want in [
+        "\"failure\": {",
+        "\"pid\": 25",
+        "\"kind\": \"signal\"",
+        "\"signal_name\": \"SIGABRT\"",
+    ] {
+        assert!(json.contains(want), "no {want} in {json}");
+    }
+
+    // The core of the process it was taken for, and of another.
+    let core = out.join("cli.core");
+    let (code, text, stderr) = nixvm(&[
+        os("snapshot"),
+        os("core"),
+        second.as_os_str(),
+        os("-o"),
+        core.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let head = format!(
+        "core of PID 25 (crash), 4 threads, killed by signal 6 (SIGABRT): {}\n",
+        core.display()
+    );
+    assert!(text.starts_with(&head), "{text}");
+    assert!(text.contains("  executable: /work/crash\n"), "{text}");
+    debugger_reads(Guest::X86_64, &dir.join("crash"), &core, None, "abort");
+    let core1 = out.join("cli.1.core");
+    let (code, json, stderr) = nixvm(&[
+        os("snapshot"),
+        os("core"),
+        second.as_os_str(),
+        os("--pid"),
+        os("1"),
+        os("--json"),
+        os("-o"),
+        core1.as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    for want in [
+        "\"pid\": 1,",
+        "\"threads\": [1],",
+        "\"signal\": 0,",
+        "\"machine\": \"x86_64\"",
+    ] {
+        assert!(json.contains(want), "no {want} in {json}");
+    }
+    assert_eq!(&std::fs::read(&core1).unwrap()[..4], b"\x7fELF");
+
+    // What it can't dump it says, and leaves no file.
+    let none = out.join("none.core");
+    let (code, _, stderr) = nixvm(&[
+        os("snapshot"),
+        os("core"),
+        second.as_os_str(),
+        os("--pid"),
+        os("4242"),
+        os("-o"),
+        none.as_os_str(),
+    ]);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.contains("the snapshot has no process 4242"),
+        "{stderr}"
+    );
+    assert!(!none.exists());
+    let (code, _, stderr) = nixvm(&[os("snapshot"), os("core"), second.as_os_str()]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("-o"), "{stderr}");
+    // Options that need the pattern say so.
+    let (code, _, stderr) = nixvm(&[
+        os("run"),
+        os("--snapshot-process-limit"),
+        os("2"),
+        os("--"),
+        os("/work/crash"),
+    ]);
+    assert_ne!(code, Some(0));
+    assert!(stderr.contains("--snapshot-on-process-failure"), "{stderr}");
+    let _ = std::fs::remove_dir_all(out);
+}
+
+/// A dynamically linked process: the libraries it maps are files the
+/// snapshot keeps by reference, so their unchanged pages are not in the
+/// core — `NT_FILE` names them, and a debugger given the guest's root reads
+/// them there (the backtraces run through libc's frames).
+#[test]
+fn a_core_leaves_mapped_files_to_the_debuggers_sysroot() {
+    let Some(dir) = crash_guest(Guest::Dynamic) else {
+        return;
+    };
+    setup_env();
+    let out = out_dir("dynamic");
+    // A root with the host's libraries the program needs, where it expects
+    // them.
+    let root = out.join("root");
+    let Some(ldd) = tool("ldd", &[dir.join("crash_dyn").as_os_str()]) else {
+        eprintln!("skipping: no ldd to find the dynamic guest's libraries with");
+        return;
+    };
+    let libs: Vec<&str> = ldd
+        .split_whitespace()
+        .filter(|w| w.starts_with('/') && Path::new(w).is_file())
+        .collect();
+    assert!(libs.iter().any(|l| l.contains("libc.so")), "{ldd}");
+    for lib in &libs {
+        let to = root.join(lib.trim_start_matches('/'));
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(lib, to).unwrap();
+    }
+    let pattern = out.join("dyn-%p.nxs");
+    let capture = Capture::new();
+    let outcome = Sandbox::builder()
+        .root_dir(&root)
+        .work_dir(&dir)
+        .command(["/work/crash_dyn", "child", "segv"])
+        .stdout(capture.writer())
+        .snapshot_on_process_failure(&pattern)
+        .execute()
+        .unwrap();
+    assert!(outcome.success(), "{outcome:?}");
+    assert_eq!(
+        String::from_utf8(capture.contents()).unwrap(),
+        "segv: signal 11\n"
+    );
+    let [snap] = &outcome.process_snapshots[..] else {
+        panic!("one snapshot: {:?}", outcome.process_snapshots);
+    };
+    let core = out.join("dyn.core");
+    let info = core_of(&snap.path, None, &core);
+    assert_eq!((info.pid, info.signal, info.threads.len()), (2, 11, 4));
+    // libc's text is the file's: not in the core, and said so.
+    assert!(info.file_bytes > 0, "{info:?}");
+    assert!(info.files.iter().any(|f| f.contains("libc.so")), "{info:?}");
+    if let Some(notes) = tool("readelf", &[std::ffi::OsStr::new("-n"), core.as_os_str()]) {
+        assert!(notes.contains("NT_FILE"), "{notes}");
+        assert!(notes.contains("libc.so"), "{notes}");
+    } else {
+        eprintln!("skipping: no readelf to list the core's notes with");
+    }
+    debugger_reads(
+        Guest::Dynamic,
+        &dir.join("crash_dyn"),
+        &core,
+        Some(&root),
+        "segv",
+    );
+    let _ = std::fs::remove_dir_all(out);
 }

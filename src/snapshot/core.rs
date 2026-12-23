@@ -1497,3 +1497,658 @@ pub fn write_core<R: Read + Seek, W: Write + Seek>(
     out.flush().map_err(CoreError::Io)?;
     Ok(info)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::{Compression, SnapshotWriter};
+    use img::{
+        CpuImage, FailureImage, MachineImage, Manifest, MemObjImage, MemoryImage, ObjPages,
+        PageRefImage, PageRefs, PageRun, RegionImage, RunImage, SpaceImage, SpaceMemImage,
+        TaskImage, VmaImage,
+    };
+    use rec::Bytes;
+    use std::io::Cursor;
+
+    /// A snapshot's chunks, as a test puts them together.
+    #[derive(Default)]
+    struct Snap {
+        manifest: Manifest,
+        machine: MachineImage,
+        memory: Option<MemoryImage>,
+        pages: Vec<PageRun>,
+        refs: Vec<PageRefImage>,
+        obj_pages: Vec<ObjPages>,
+        /// Any other chunk: kind, critical.
+        extra: Vec<(u32, bool)>,
+    }
+
+    impl Snap {
+        fn bytes(&self) -> Vec<u8> {
+            let mut w = SnapshotWriter::new(Vec::new(), Compression::Lz4).unwrap();
+            let mut manifest = self.manifest.clone();
+            manifest.compat = img::MANIFEST_COMPAT;
+            w.record(kind::MANIFEST, true, &manifest).unwrap();
+            for &(k, critical) in &self.extra {
+                w.record(k, critical, &manifest).unwrap();
+            }
+            w.record(kind::MACHINE, true, &self.machine).unwrap();
+            if let Some(m) = &self.memory {
+                w.record(kind::MEMORY, true, m).unwrap();
+            }
+            for p in &self.obj_pages {
+                w.record(kind::OBJ_PAGES, true, p).unwrap();
+            }
+            for p in &self.pages {
+                w.record(kind::PAGES, true, p).unwrap();
+            }
+            if !self.refs.is_empty() {
+                let refs = PageRefs {
+                    refs: self.refs.clone(),
+                };
+                w.record(kind::PAGE_REFS, true, &refs).unwrap();
+            }
+            w.finish().unwrap()
+        }
+
+        fn core(&self, opts: &CoreOptions) -> Result<(CoreInfo, Elf), CoreError> {
+            let mut out = Cursor::new(Vec::new());
+            let info = write_core(Cursor::new(self.bytes()), opts, &mut out)?;
+            let bytes = out.into_inner();
+            assert_eq!(bytes.len() as u64, info.size);
+            Ok((info, Elf::parse(bytes)))
+        }
+    }
+
+    /// A core, read back.
+    struct Elf {
+        bytes: Vec<u8>,
+        wide: bool,
+        machine: u16,
+        /// `PT_LOAD`s: flags, offset, vaddr, filesz, memsz.
+        loads: Vec<(u32, u64, u64, u64, u64)>,
+        /// Notes: name, type, contents.
+        notes: Vec<(String, u32, Vec<u8>)>,
+    }
+
+    impl Elf {
+        fn parse(bytes: Vec<u8>) -> Self {
+            assert_eq!(&bytes[..4], b"\x7fELF");
+            let wide = bytes[4] == 2;
+            let u16_at = |o: usize| u16::from_le_bytes(bytes[o..o + 2].try_into().unwrap());
+            let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+            let u64_at = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+            let word = |o: usize| {
+                if wide {
+                    u64_at(o)
+                } else {
+                    u64::from(u32_at(o))
+                }
+            };
+            assert_eq!(u16_at(16), 4, "ET_CORE");
+            let (phoff, shoff, phentsize, mut phnum) = if wide {
+                (u64_at(32), u64_at(40), 56, u64::from(u16_at(56)))
+            } else {
+                (word(28), word(32), 32, u64::from(u16_at(44)))
+            };
+            if phnum == PN_XNUM {
+                // The count is the section header's `sh_info`.
+                let info = shoff as usize + if wide { 44 } else { 28 };
+                phnum = u64::from(u32_at(info));
+            }
+            let (mut loads, mut notes) = (Vec::new(), Vec::new());
+            for i in 0..phnum as usize {
+                let p = phoff as usize + i * phentsize;
+                let (flags, off, vaddr, filesz, memsz) = if wide {
+                    (
+                        u32_at(p + 4),
+                        u64_at(p + 8),
+                        u64_at(p + 16),
+                        u64_at(p + 32),
+                        u64_at(p + 40),
+                    )
+                } else {
+                    (
+                        u32_at(p + 24),
+                        word(p + 4),
+                        word(p + 8),
+                        word(p + 16),
+                        word(p + 20),
+                    )
+                };
+                match u32_at(p) {
+                    1 => loads.push((flags, off, vaddr, filesz, memsz)),
+                    4 => {
+                        let (mut at, end) = (off as usize, (off + filesz) as usize);
+                        while at < end {
+                            let (n, d, ty) = (u32_at(at), u32_at(at + 4), u32_at(at + 8));
+                            let name = &bytes[at + 12..at + 12 + n as usize - 1];
+                            let desc = at + 12 + (n as usize).next_multiple_of(4);
+                            notes.push((
+                                String::from_utf8(name.to_vec()).unwrap(),
+                                ty,
+                                bytes[desc..desc + d as usize].to_vec(),
+                            ));
+                            at = desc + (d as usize).next_multiple_of(4);
+                        }
+                        assert_eq!(at, end);
+                    }
+                    other => panic!("program header type {other}"),
+                }
+            }
+            Self {
+                machine: u16_at(18),
+                bytes,
+                wide,
+                loads,
+                notes,
+            }
+        }
+
+        /// The byte of memory at `addr`: `Some` from the file, `None` if
+        /// its segment has no contents there; panics if it isn't mapped.
+        fn at(&self, addr: u64) -> Option<u8> {
+            let &(_, off, vaddr, filesz, _) = self
+                .loads
+                .iter()
+                .find(|l| l.2 <= addr && addr < l.2 + l.4)
+                .unwrap_or_else(|| panic!("{addr:#x} isn't mapped"));
+            (addr - vaddr < filesz).then(|| self.bytes[(off + addr - vaddr) as usize])
+        }
+
+        fn note_types(&self) -> Vec<u32> {
+            self.notes.iter().map(|n| n.1).collect()
+        }
+
+        fn note(&self, ty: u32) -> &[u8] {
+            &self.notes.iter().find(|n| n.1 == ty).unwrap().2
+        }
+    }
+
+    fn u64_at(b: &[u8], o: usize) -> u64 {
+        u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+    }
+
+    fn u32_at(b: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+    }
+
+    /// An x86-64 task with recognizable registers: `rip` is `0x1000 * pid`.
+    fn task(pid: i32, tgid: i32, mm: u32) -> TaskImage {
+        let mut xsave = vec![0u8; 832];
+        xsave[..2].copy_from_slice(&0x37fu16.to_le_bytes());
+        xsave[512] = 7;
+        xsave[160 + 7 * 16..][..8].copy_from_slice(&0x4142_4344_4546_4748u64.to_le_bytes());
+        xsave[576 + 7 * 16] = 0x99;
+        TaskImage {
+            pid,
+            tgid,
+            ppid: 1,
+            pgid: tgid,
+            sid: 1,
+            is_thread: pid != tgid,
+            mm,
+            run: RunImage {
+                state: "running".into(),
+                ..RunImage::default()
+            },
+            creds: vec![1000, 1000, 1000, 1000, 100, 100, 100, 100],
+            sched: vec![0, 0, 5],
+            comm: "prog".into(),
+            exe: "/bin/prog".into(),
+            cmdline: Bytes(b"prog\0arg\0".to_vec()),
+            fs_base: 0x7000 + pid as u64,
+            cpu: CpuImage {
+                arch: "x86_64".into(),
+                gpr: (0..16).map(|r| 0x100 + r).collect(),
+                rip: 0x1000 * pid as u64,
+                rflags: 0x44,
+                segs: vec![0, 0x33, 0x2b, 0, 0, 0],
+                xsave: Bytes(xsave),
+                tls_desc: vec![0, 0, 0],
+                ..CpuImage::default()
+            },
+            ..TaskImage::default()
+        }
+    }
+
+    fn region(start: u64, pages: u64, prot: u32) -> RegionImage {
+        RegionImage {
+            start,
+            end: start + pages * PAGE,
+            prot,
+            file_backed: false,
+        }
+    }
+
+    fn pages(space: u32, addr: u64, fill: &[u8]) -> PageRun {
+        let data = fill.iter().flat_map(|&b| vec![b; PAGE as usize]).collect();
+        PageRun {
+            space,
+            addr,
+            data: Bytes(data),
+        }
+    }
+
+    const TEXT: u64 = 0x40_0000;
+    const HEAP: u64 = 0x60_0000;
+    const LIB: u64 = 0x7f00_0000_0000;
+    const SHM: u64 = 0x7f00_0010_0000;
+    const VDSO: u64 = 0x7fff_0000_0000;
+
+    /// PID 1 (one page), and PID 2 with threads 2 and 3 — thread 3 has just
+    /// faulted — whose address space has every kind of memory: a program
+    /// loaded by copy with a zero page in it, a heap with a page shared
+    /// copy-on-write with PID 1, a library mapped from its file with one
+    /// page changed, shared anonymous memory, and the vDSO.
+    fn crashed() -> Snap {
+        let mut auxv = Vec::new();
+        for v in [AT_SYSINFO_EHDR, VDSO, 6, PAGE, 0, 0] {
+            auxv.extend_from_slice(&u64::to_le_bytes(v));
+        }
+        let mut leader = task(2, 2, 1);
+        leader.auxv = Bytes(auxv);
+        let vma = |start: u64, pages: u64, obj: u32, pgoff: u64, name: &str| VmaImage {
+            start,
+            pages,
+            obj,
+            pgoff,
+            shared: obj == 1,
+            name: name.into(),
+            ..VmaImage::default()
+        };
+        Snap {
+            manifest: Manifest {
+                arch: "x86_64".into(),
+                failure: Some(FailureImage {
+                    pid: 2,
+                    tid: 3,
+                    comm: "prog".into(),
+                    kind: "fault".into(),
+                    signal: Some(11),
+                    si_code: 1,
+                    addr: Some(0x1234),
+                    pc: Some(0x3000),
+                    ..FailureImage::default()
+                }),
+                ..Manifest::default()
+            },
+            machine: MachineImage {
+                tasks: vec![task(1, 1, 0), leader, task(3, 2, 1)],
+                spaces: vec![
+                    Some(SpaceImage {
+                        regions: vec![region(0x1_0000, 1, 3)],
+                        ..SpaceImage::default()
+                    }),
+                    Some(SpaceImage {
+                        regions: vec![
+                            region(TEXT, 3, 5),
+                            region(HEAP, 4, 3),
+                            region(LIB, 4, 5),
+                            region(SHM, 2, 3),
+                        ],
+                        vdso: Bytes(b"\x7fELF vdso".to_vec()),
+                        ..SpaceImage::default()
+                    }),
+                ],
+                ..MachineImage::default()
+            },
+            memory: Some(MemoryImage {
+                compat: img::MEMORY_COMPAT,
+                objs: vec![
+                    MemObjImage {
+                        kind: "file".into(),
+                        path: "/lib/libc.so".into(),
+                        ..MemObjImage::default()
+                    },
+                    MemObjImage {
+                        kind: "anon".into(),
+                        ..MemObjImage::default()
+                    },
+                ],
+                spaces: vec![SpaceMemImage {
+                    space: 1,
+                    vmas: vec![
+                        vma(LIB, 4, 0, 2, "/lib/libc.so"),
+                        vma(SHM, 2, 1, 0, "/dev/zero (deleted)"),
+                    ],
+                    ..SpaceMemImage::default()
+                }],
+                ..MemoryImage::default()
+            }),
+            pages: vec![
+                pages(0, 0x1_0000, b"A"),
+                pages(1, TEXT, b"T"),
+                pages(1, TEXT + 2 * PAGE, b"U"),
+                pages(1, HEAP, b"H"),
+                pages(1, LIB + PAGE, b"M"),
+            ],
+            refs: vec![PageRefImage {
+                space: 1,
+                addr: HEAP + PAGE,
+                src_space: 0,
+                src_addr: 0x1_0000,
+                pages: 1,
+            }],
+            obj_pages: vec![ObjPages {
+                obj: 1,
+                offset: PAGE,
+                data: Bytes(vec![b'S'; PAGE as usize]),
+            }],
+            extra: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_core_holds_the_pages_the_snapshot_does_and_says_where_the_rest_is() {
+        let (info, elf) = crashed().core(&CoreOptions::new()).unwrap();
+        assert_eq!((info.pid, info.signal), (2, 11));
+        assert_eq!(info.threads, [3, 2], "the thread that faulted first");
+        assert_eq!(info.machine, "x86_64");
+        assert_eq!(info.files, ["/lib/libc.so"]);
+        assert_eq!(info.file_bytes, 3 * PAGE);
+        assert_eq!(
+            info.summary(),
+            "PID 2 (prog), 2 threads, killed by signal 11 (SIGSEGV)"
+        );
+        assert!(info.to_json().contains("\"signal_name\": \"SIGSEGV\""));
+        assert!(elf.wide);
+        assert_eq!(elf.machine, 62);
+
+        // The program: its pages, the zero page between them a hole.
+        assert_eq!(elf.at(TEXT), Some(b'T'));
+        assert_eq!(elf.at(TEXT + PAGE + 5), Some(0));
+        assert_eq!(elf.at(TEXT + 3 * PAGE - 1), Some(b'U'));
+        // The heap: its own page, the one it shares with PID 1, and pages
+        // never written (zeros: no contents).
+        assert_eq!(elf.at(HEAP), Some(b'H'));
+        assert_eq!(elf.at(HEAP + PAGE), Some(b'A'));
+        assert_eq!(elf.at(HEAP + 2 * PAGE), None);
+        // The library: only the page the process changed; the rest is the
+        // file's, which `NT_FILE` names.
+        assert_eq!(elf.at(LIB), None);
+        assert_eq!(elf.at(LIB + PAGE), Some(b'M'));
+        assert_eq!(elf.at(LIB + 2 * PAGE), None);
+        // Shared memory: the object's page.
+        assert_eq!(elf.at(SHM), None);
+        assert_eq!(elf.at(SHM + PAGE + 1), Some(b'S'));
+        // The vDSO.
+        assert_eq!(elf.at(VDSO + 1), Some(b'E'));
+        assert_eq!(elf.at(VDSO + 100), Some(0));
+        // Segments in address order, their contents one after the other.
+        assert!(elf.loads.windows(2).all(|w| w[0].2 + w[0].4 <= w[1].2));
+        assert!(elf.loads.windows(2).all(|w| w[0].1 + w[0].3 == w[1].1));
+        let text = elf.loads.iter().find(|l| l.2 == TEXT).unwrap();
+        assert_eq!((text.0, text.3, text.4), (5, 3 * PAGE, 3 * PAGE), "r-x");
+
+        // The notes, in Linux's order.
+        assert_eq!(
+            elf.note_types(),
+            [
+                NT_PRSTATUS,
+                NT_PRPSINFO,
+                NT_SIGINFO,
+                NT_AUXV,
+                NT_FILE,
+                NT_PRFPREG,
+                NT_X86_XSTATE,
+                NT_PRSTATUS,
+                NT_PRFPREG,
+                NT_X86_XSTATE,
+                NT_X86_XSAVE_LAYOUT,
+            ]
+        );
+        let st = elf.note(NT_PRSTATUS);
+        assert_eq!(st.len(), 336);
+        assert_eq!((u32_at(st, 0), st[12], u32_at(st, 32)), (11, 11, 3));
+        // `user_regs_struct`: r15 first, rax the 11th, then orig_rax, rip,
+        // cs, eflags, rsp, ss, fs_base.
+        let reg = |i: usize| u64_at(st, 112 + 8 * i);
+        assert_eq!((reg(0), reg(10), reg(15)), (0x10f, 0x100, u64::MAX));
+        assert_eq!((reg(16), reg(17), reg(18)), (0x3000, 0x33, 0x246));
+        assert_eq!((reg(19), reg(20), reg(21)), (0x104, 0x2b, 0x7003));
+        assert_eq!(u32_at(st, 328), 1, "pr_fpvalid");
+        let ps = elf.note(NT_PRPSINFO);
+        assert_eq!(ps.len(), 136);
+        assert_eq!(
+            (ps[1], ps[3], u32_at(ps, 16), u32_at(ps, 20)),
+            (b'R', 5, 1000, 100)
+        );
+        assert_eq!((u32_at(ps, 24), u32_at(ps, 28)), (2, 1));
+        assert_eq!(&ps[40..45], b"prog\0");
+        assert_eq!(&ps[56..66], b"prog arg \0");
+        let si = elf.note(NT_SIGINFO);
+        assert_eq!(si.len(), 128);
+        assert_eq!(
+            (u32_at(si, 0), u32_at(si, 8), u64_at(si, 16)),
+            (11, 1, 0x1234)
+        );
+        let files = elf.note(NT_FILE);
+        assert_eq!((u64_at(files, 0), u64_at(files, 8)), (2, PAGE));
+        assert_eq!(
+            (u64_at(files, 16), u64_at(files, 24), u64_at(files, 32)),
+            (LIB, LIB + 4 * PAGE, 2)
+        );
+        assert_eq!(&files[64..], b"/lib/libc.so\0/dev/zero (deleted)\0");
+        // The XSAVE area: XCR0 where gdb looks for it, xmm7 and its upper half.
+        let xs = elf.note(NT_X86_XSTATE);
+        assert_eq!(xs.len(), 832);
+        assert_eq!((u64_at(xs, 464), u64_at(xs, 512)), (7, 7));
+        assert_eq!(u64_at(xs, 160 + 7 * 16), 0x4142_4344_4546_4748);
+        assert_eq!(xs[576 + 7 * 16], 0x99);
+        assert_eq!(elf.note(NT_PRFPREG).len(), 512);
+
+        // Another process of the same snapshot: PID 1, which didn't fail.
+        let (info, elf) = crashed().core(&CoreOptions::new().pid(1)).unwrap();
+        assert_eq!((info.pid, info.signal, info.threads.len()), (1, 0, 1));
+        assert_eq!(elf.at(0x1_0000), Some(b'A'));
+        assert!(!elf.note_types().contains(&NT_SIGINFO));
+        // A thread asked for by its id is the core's first.
+        let (info, _) = crashed().core(&CoreOptions::new().pid(2)).unwrap();
+        assert_eq!(info.threads, [3, 2]);
+    }
+
+    #[test]
+    fn what_cant_be_dumped_rightly_is_refused_by_name() {
+        let refused = |s: &Snap, opts: &CoreOptions| s.core(opts).map(|_| ()).unwrap_err();
+        let msg = |e: CoreError| e.to_string();
+        let s = crashed();
+        let e = refused(&s, &CoreOptions::new().pid(99));
+        assert!(matches!(e, CoreError::NoProcess(_)), "{e}");
+        assert_eq!(msg(e), "the snapshot has no process 99");
+
+        // A process nothing is left of.
+        let mut s = crashed();
+        for t in s.machine.tasks.iter_mut().filter(|t| t.tgid == 2) {
+            t.run.state = "zombie".into();
+        }
+        let e = refused(&s, &CoreOptions::new());
+        assert!(matches!(e, CoreError::NoProcess(_)), "{e}");
+        assert!(msg(e).contains("process 2 has exited"));
+
+        // A 32-bit ARM process.
+        let mut s = crashed();
+        for t in s.machine.tasks.iter_mut().filter(|t| t.tgid == 2) {
+            t.cpu.arch = "arm".into();
+        }
+        let e = refused(&s, &CoreOptions::new());
+        assert!(matches!(e, CoreError::Unsupported(_)), "{e}");
+        assert!(msg(e).contains("32-bit ARM"));
+
+        // CPU state the notes have no place for.
+        let mut s = crashed();
+        s.machine.tasks[1].cpu.xsave.0[512] = 0xe7;
+        let e = refused(&s, &CoreOptions::new());
+        assert!(msg(e).contains("CPU state beyond AVX"));
+
+        // A live update's handoff: the pages aren't in it.
+        let mut s = crashed();
+        s.extra.push((kind::FRAME_RUN, true));
+        let e = refused(&s, &CoreOptions::new());
+        assert!(msg(e).contains("live update"));
+
+        // State from a newer nixvm, which may be where the memory is.
+        let mut s = crashed();
+        s.extra.push((9999, true));
+        let e = refused(&s, &CoreOptions::new());
+        assert!(msg(e).contains("chunk kind 9999"));
+        s.extra[0].1 = false;
+        s.core(&CoreOptions::new()).unwrap();
+
+        // A page two records give.
+        let mut s = crashed();
+        s.refs[0].addr = HEAP;
+        let e = refused(&s, &CoreOptions::new());
+        assert!(msg(e).contains("pages don't add up"));
+    }
+
+    #[test]
+    fn more_segments_than_a_header_counts_go_in_a_section_header() {
+        let mut s = crashed();
+        let space = s.machine.spaces[0].as_mut().unwrap();
+        space.regions = (0..70_000u64)
+            .map(|i| region(0x10_0000 + 2 * i * PAGE, 1, 1 + (i as u32 & 2)))
+            .collect();
+        s.pages[0].addr = 0x10_0000 + 2 * 69_999 * PAGE;
+        let mut out = Cursor::new(Vec::new());
+        let info =
+            write_core(Cursor::new(s.bytes()), &CoreOptions::new().pid(1), &mut out).unwrap();
+        assert_eq!(info.segments, 70_000);
+        let bytes = out.into_inner();
+        // `e_phnum` is PN_XNUM, one section header.
+        assert_eq!(&bytes[56..58], &[0xff, 0xff]);
+        assert_eq!(&bytes[60..62], &[1, 0]);
+        let elf = Elf::parse(bytes);
+        assert_eq!(elf.loads.len(), 70_000);
+        assert_eq!(elf.at(0x10_0000 + 2 * 69_999 * PAGE + 7), Some(b'A'));
+    }
+
+    #[test]
+    fn a_gap_of_zero_pages_too_long_to_fill_ends_a_segments_contents() {
+        let mut s = crashed();
+        let far = (GAP_FILL + 2) * PAGE;
+        s.machine.spaces[0].as_mut().unwrap().regions = vec![region(0x1_0000, GAP_FILL + 8, 3)];
+        s.pages.push(pages(0, 0x1_0000 + far, b"Z"));
+        s.pages.push(pages(0, 0x1_0000 + far + 3 * PAGE, b"Y"));
+        let (info, elf) = s.core(&CoreOptions::new().pid(1)).unwrap();
+        // Two segments: the first page with the long gap after it as size
+        // only, then the two others with the short gap between them filled.
+        assert_eq!(info.segments, 2);
+        assert_eq!(info.memory_bytes, 5 * PAGE);
+        assert_eq!(elf.at(0x1_0000), Some(b'A'));
+        assert_eq!(elf.at(0x1_0000 + PAGE), None);
+        assert_eq!(elf.at(0x1_0000 + far), Some(b'Z'));
+        assert_eq!(elf.at(0x1_0000 + far + PAGE), Some(0));
+        assert_eq!(elf.at(0x1_0000 + far + 3 * PAGE), Some(b'Y'));
+        assert_eq!(elf.at(0x1_0000 + far + 4 * PAGE), None);
+    }
+
+    #[test]
+    fn an_i386_process_gets_a_32_bit_core() {
+        let mut s = crashed();
+        s.memory = None;
+        s.obj_pages.clear();
+        s.pages.retain(|p| p.addr < LIB);
+        let space = s.machine.spaces[1].as_mut().unwrap();
+        space.ia32 = true;
+        space.regions.truncate(2);
+        for t in s.machine.tasks.iter_mut().filter(|t| t.tgid == 2) {
+            t.auxv = Bytes(Vec::new());
+            // A TLS segment: base 0x12345678, limit 0xfffff pages, 32-bit, usable.
+            t.cpu.tls_desc = vec![0x12df_f334_5678_ffff, 0, 0];
+            t.cpu.segs = vec![0x2b, 0x23, 0x2b, 0x2b, 0, 0x63];
+        }
+        let (info, elf) = s.core(&CoreOptions::new()).unwrap();
+        assert_eq!(info.machine, "i386");
+        assert!(!elf.wide);
+        assert_eq!(elf.machine, 3);
+        assert_eq!(elf.at(HEAP + PAGE), Some(b'A'));
+        assert_eq!(
+            elf.note_types()[..7],
+            [
+                NT_PRSTATUS,
+                NT_PRPSINFO,
+                NT_SIGINFO,
+                NT_PRFPREG,
+                NT_PRXFPREG,
+                NT_X86_XSTATE,
+                NT_386_TLS
+            ]
+        );
+        let st = elf.note(NT_PRSTATUS);
+        assert_eq!(st.len(), 144);
+        // `user_regs_struct32`: ebx first, eax the 7th, eip the 13th, cs.
+        let reg = |i: usize| u32_at(st, 72 + 4 * i);
+        assert_eq!(
+            (u32_at(st, 24), reg(0), reg(6), reg(12), reg(13)),
+            (3, 0x103, 0x100, 0x3000, 0x23)
+        );
+        assert_eq!(elf.note(NT_PRPSINFO).len(), 124);
+        assert_eq!(u32_at(elf.note(NT_SIGINFO), 12), 0x1234);
+        // The i387 image: control word, an empty tag word.
+        let fp = elf.note(NT_PRFPREG);
+        assert_eq!(fp.len(), 108);
+        assert_eq!((u32_at(fp, 0), u32_at(fp, 8)), (0xffff_037f, 0xffff_ffff));
+        let tls = elf.note(NT_386_TLS);
+        assert_eq!(tls.len(), 48);
+        assert_eq!(
+            (u32_at(tls, 0), u32_at(tls, 4), u32_at(tls, 8)),
+            (12, 0x1234_5678, 0xf_ffff)
+        );
+        assert_eq!(u32_at(tls, 12), 0x51, "32-bit, pages, usable");
+        assert_eq!(u32_at(tls, 16 + 12), 0x28, "an empty one");
+    }
+
+    #[test]
+    fn an_aarch64_process_gets_its_registers_and_tls() {
+        let mut s = crashed();
+        s.manifest.arch = "aarch64".into();
+        for t in &mut s.machine.tasks {
+            let mut fpsimd = vec![0u8; 520];
+            fpsimd[0] = 0x11; // FPSR
+            fpsimd[4] = 0x22; // FPCR
+            fpsimd[8 + 7 * 16] = 0x77; // V7
+            t.cpu = CpuImage {
+                arch: "aarch64".into(),
+                x: (0..31).map(|r| 0x200 + r).collect(),
+                sp: 0xfff0,
+                pc: 0x1000 * t.pid as u64,
+                pstate: 0x2000_0000,
+                fpsimd: Bytes(fpsimd),
+                tpidr: 0x7000 + t.pid as u64,
+                ..CpuImage::default()
+            };
+        }
+        let (info, elf) = s.core(&CoreOptions::new()).unwrap();
+        assert_eq!(info.machine, "aarch64");
+        assert_eq!(elf.machine, 183);
+        assert_eq!(
+            elf.note_types(),
+            [
+                NT_PRSTATUS,
+                NT_PRPSINFO,
+                NT_SIGINFO,
+                NT_AUXV,
+                NT_FILE,
+                NT_PRFPREG,
+                NT_ARM_TLS,
+                NT_PRSTATUS,
+                NT_PRFPREG,
+                NT_ARM_TLS
+            ]
+        );
+        let st = elf.note(NT_PRSTATUS);
+        assert_eq!(st.len(), 392);
+        // `user_pt_regs`: x0-x30, sp, pc, pstate.
+        let reg = |i: usize| u64_at(st, 112 + 8 * i);
+        assert_eq!(
+            (reg(0), reg(30), reg(31), reg(32), reg(33)),
+            (0x200, 0x21e, 0xfff0, 0x3000, 0x2000_0000)
+        );
+        // `user_fpsimd_state`: the vectors, then FPSR and FPCR.
+        let fp = elf.note(NT_PRFPREG);
+        assert_eq!(fp.len(), 528);
+        assert_eq!((fp[7 * 16], fp[512], fp[516]), (0x77, 0x11, 0x22));
+        assert_eq!(u64_at(elf.note(NT_ARM_TLS), 0), 0x7003);
+    }
+}
