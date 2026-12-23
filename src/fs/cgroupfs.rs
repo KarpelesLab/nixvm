@@ -1438,7 +1438,9 @@ impl CgroupTree {
             }
             return None;
         }
-        Some((node, None))
+        // (A mount's root may be a cgroup that is gone, or one a snapshot
+        // made up.)
+        self.nodes.contains_key(&node).then_some((node, None))
     }
 
     /// The interface files of `node`, and which take writes.

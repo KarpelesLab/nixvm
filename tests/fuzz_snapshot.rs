@@ -1106,3 +1106,17 @@ fn a_32_bit_vdso_off_its_page_is_refused() {
         assert!(said.contains("32-bit vDSO"), "{at:#x}: {said}");
     }
 }
+
+/// A cgroup2 mount shows the hierarchy from a cgroup down: one of a cgroup
+/// that isn't there panicked the first `stat` of its root.
+#[test]
+fn a_cgroup_mount_rooted_in_no_cgroup_is_refused() {
+    let bytes = edited_where(
+        seed("x86_64/0/"),
+        kind::FS_TREE,
+        |t: &img::FsTree| t.kind == "cgroup2",
+        |t: &mut img::FsTree| t.cgroup_root = Some(0x642),
+    );
+    let said = refusal(&bytes);
+    assert!(said.contains("cgroup"), "{said}");
+}

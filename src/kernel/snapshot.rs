@@ -3498,6 +3498,17 @@ impl Kernel {
         kernel.load_task_state(&machine, task_state.as_ref(), &listeners)?;
         ipc::load_shm(&mut kernel, &machine, shm_frames)?;
         kernel.load_ns(ns_img.as_ref())?;
+        // A cgroup2 mount shows the hierarchy from one of its cgroups down.
+        {
+            let tree = kernel.cgroups.lock().unwrap();
+            if trees
+                .iter()
+                .flatten()
+                .any(|t| t.kind == "cgroup2" && t.cgroup_root.is_some_and(|r| !tree.exists(r)))
+            {
+                return Err(corrupt("a cgroup2 mount of a cgroup that isn't there"));
+            }
+        }
         kernel.net.get_mut().unwrap().reattach(egress);
         #[cfg(any(unix, nixvm_linux))]
         if let Some((fds, state)) = endpoints.zip(handoff) {
