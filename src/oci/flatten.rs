@@ -19,6 +19,9 @@ struct Entry<'a> {
     /// A hard link's target path.
     link: String,
     raw: &'a [u8],
+    /// Where in `raw` the entry's own header is (after any PAX or GNU
+    /// long-name records).
+    header: usize,
     data: &'a [u8],
 }
 
@@ -165,6 +168,7 @@ fn entries(tar: &[u8]) -> Result<Vec<Entry<'_>>, OciError> {
                     typeflag,
                     link: clean(&link),
                     raw: &tar[start..next.min(tar.len())],
+                    header: off - start,
                     data,
                 });
                 start = next;
@@ -224,8 +228,9 @@ fn remove_tree(live: &mut BTreeMap<String, Slot>, dir: &str, with_dir: bool, lay
 /// Write hard link `link` as a regular file holding `data`: its records as
 /// they were but for its own header, which becomes a regular file's.
 fn copy_of(out: &mut Vec<u8>, link: &Entry<'_>, data: &[u8]) {
-    let own_data = link.data.len().div_ceil(BLOCK) * BLOCK;
-    let at = link.raw.len() - own_data - BLOCK;
+    // (A link that says it has data, the last entry of a tar cut short of
+    // its padding: its header isn't a whole number of blocks from the end.)
+    let at = link.header;
     out.extend_from_slice(&link.raw[..at]);
     let mut h = [0u8; BLOCK];
     h.copy_from_slice(&link.raw[at..at + BLOCK]);
@@ -312,7 +317,19 @@ pub fn flatten(layers: &[Vec<u8>]) -> Result<Vec<u8>, OciError> {
         if e.typeflag == b'1' {
             // A hard link to something a later layer removed has nothing to
             // point at: leave it out rather than write a broken archive.
-            let Some(t) = live.get(&e.link) else { continue };
+            // So has one to a link that has nothing to point at, or that
+            // comes back to itself; a link to a link to a file is the file.
+            let mut t = live.get(&e.link);
+            let mut hops = 0;
+            while let Some(slot) = t {
+                let via = &parsed[slot.src.0][slot.src.1];
+                if via.typeflag != b'1' {
+                    break;
+                }
+                hops += 1;
+                t = if hops > 40 { None } else { live.get(&via.link) };
+            }
+            let Some(t) = t else { continue };
             let target = &parsed[t.src.0][t.src.1];
             // The squashfs writer the root goes to can't take a hard link
             // from a stream, so it's written as a copy of its target.
@@ -322,6 +339,8 @@ pub fn flatten(layers: &[Vec<u8>]) -> Result<Vec<u8>, OciError> {
             }
         }
         out.extend_from_slice(e.raw);
+        // (The last entry of a tar cut short of its padding.)
+        out.resize(out.len().div_ceil(BLOCK) * BLOCK, 0);
     }
     out.resize(out.len() + 2 * BLOCK, 0);
     Ok(out)
@@ -451,5 +470,54 @@ pub(crate) mod tests {
         let pos = |p: &str| got.iter().position(|g| g == p).unwrap();
         assert!(pos("etc") < pos("etc/passwd"));
         assert!(entries(&[1u8; 600]).is_err());
+    }
+
+    /// The file `name` of `t`: its type and what it holds.
+    fn file<'a>(t: &'a [u8], name: &str) -> Option<(u8, &'a [u8])> {
+        let e = entries(t).unwrap().into_iter().find(|e| e.path == name)?;
+        Some((e.typeflag, e.data))
+    }
+
+    #[test]
+    fn a_hard_link_that_says_it_has_data_is_a_copy_of_its_target() {
+        // The link is the last entry, and the tar ends with its two bytes:
+        // its header isn't a whole number of blocks from the end.
+        let mut t = [entry("a", b'0', "", b"hello"), entry("b", b'1', "a", b"xy")].concat();
+        t.truncate(t.len() - (BLOCK - 2));
+        let flat = flatten(&[t]).unwrap();
+        assert_eq!(paths(&flat), ["a", "b"]);
+        assert_eq!(file(&flat, "b"), Some((b'0', &b"hello"[..])));
+    }
+
+    #[test]
+    fn a_layer_cut_short_of_its_padding_is_a_root_of_whole_blocks() {
+        let mut t = entry("a", b'0', "", b"hello");
+        t.truncate(BLOCK + 5);
+        let flat = flatten(&[t]).unwrap();
+        assert_eq!(flat.len(), 4 * BLOCK);
+        assert_eq!(file(&flat, "a"), Some((b'0', &b"hello"[..])));
+        assert_eq!(flatten(std::slice::from_ref(&flat)).unwrap(), flat);
+    }
+
+    #[test]
+    fn a_hard_link_to_a_link_is_what_that_one_is() {
+        let t = tar(&[
+            entry("a", b'0', "", b"hello"),
+            entry("b", b'1', "a", b""),
+            entry("c", b'1', "b", b""),
+            // To itself, to nothing, and to the one to nothing.
+            entry("d", b'1', "d", b""),
+            entry("e", b'1', "gone", b""),
+            entry("f", b'1', "e", b""),
+            // Each other.
+            entry("g", b'1', "h", b""),
+            entry("h", b'1', "g", b""),
+        ]);
+        let flat = flatten(&[t]).unwrap();
+        assert_eq!(paths(&flat), ["a", "b", "c"]);
+        for name in ["b", "c"] {
+            assert_eq!(file(&flat, name), Some((b'0', &b"hello"[..])), "{name}");
+        }
+        assert_eq!(flatten(std::slice::from_ref(&flat)).unwrap(), flat);
     }
 }
