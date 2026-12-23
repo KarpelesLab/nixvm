@@ -289,6 +289,13 @@ impl Kernel {
                 _ => {}
             }
         }
+        // The network interfaces and their addresses (`getifaddrs`).
+        if let Some(list) = self.darwin_iflist(cx, &mib) {
+            if a[4] != 0 {
+                return Call::fail(Errno::EPERM);
+            }
+            return answer(mem, a[2], a[3], &list);
+        }
         let Some((name, _, _)) = entry_of(&mib) else {
             if crate::darwin::trace_enabled() {
                 self.trace_line(format!("[darwin] sysctl {mib:?}: unknown"));

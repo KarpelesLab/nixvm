@@ -76,6 +76,12 @@ const MSG_X: u64 = 56;
 // Linux errnos `Errno` doesn't name.
 const EPROTONOSUPPORT: Errno = Errno(93);
 const ENOTCONN: Errno = Errno(107);
+const ECONNREFUSED: Errno = Errno(111);
+/// Where a connected `AF_UNIX` socket end keeps the path it connected to
+/// ([`PEER_NAME`]) or was reached at ([`OWN_NAME`]), as a Linux address:
+/// names no option has.
+const PEER_NAME: u64 = 1 << 32;
+const OWN_NAME: u64 = 1 << 32 | 1;
 
 /// A socket call with nothing to convert but its error.
 const PLAIN: Post = Post::Sock(After::Plain);
@@ -141,6 +147,8 @@ pub(in crate::kernel) struct MsgOut {
 pub(in crate::kernel) struct Shared {
     /// Sessions' login names (`setlogin`), by session ID.
     logins: std::sync::Mutex<std::collections::HashMap<i32, Vec<u8>>>,
+    /// The name-resolution service's connections.
+    pub(super) dns: super::dns::Service,
 }
 
 /// A Darwin `msghdr`, read.
@@ -533,6 +541,17 @@ impl Kernel {
         Ok(l.len() as u64)
     }
 
+    /// The Linux `AF_UNIX` address at `at`, if it names a path: the family
+    /// and the path, without what follows it.
+    fn darwin_unix_path(mem: &GuestMemory, at: u64, len: u64) -> Option<Vec<u8>> {
+        let raw = mem
+            .read_vec(at, len.min(sockaddr::ROOM as u64) as usize)
+            .ok()?;
+        let path = raw.get(2..)?.split(|&b| b == 0).next()?;
+        (raw[..2] == sockaddr::LINUX_UNIX.to_le_bytes() && !path.is_empty())
+            .then(|| raw[..2 + path.len()].to_vec())
+    }
+
     /// `bind`/`connect(fd, addr, len)`.
     fn darwin_to_address(
         &self,
@@ -546,6 +565,36 @@ impl Kernel {
             return Call::fail(Errno::ENOMEM);
         };
         match Self::darwin_put_address(mem, a[1], a[2], s + ADDR) {
+            // A path: the pair it makes keeps no name, so the two ends
+            // remember it here (`getpeername`, an accepted socket's
+            // `getsockname`). The resolver daemon's path nixvm answers at
+            // itself when nobody in the guest listens there.
+            Ok(len)
+                if sysno == Sysno::Connect
+                    && Self::darwin_unix_path(mem, s + ADDR, len).is_some() =>
+            {
+                if let Some(denied) = self.darwin_denied(cx, sysno, mem) {
+                    return denied;
+                }
+                let fd = int(a[0]);
+                let r = self.darwin_sys(cx, sysno, [fd, s + ADDR, len, 0, 0, 0], vcpu, mem);
+                let Some(name) = Self::darwin_unix_path(mem, s + ADDR, len) else {
+                    return Call::done(r, PLAIN);
+                };
+                let nobody = r == -i64::from(Errno::ENOENT.0) || r == -i64::from(ECONNREFUSED.0);
+                let resolver = name.get(2..).is_some_and(|p| p == super::dns::PATH);
+                let served = nobody
+                    && resolver
+                    && matches!(Self::darwin_sock_of(cx, fd), Ok((sock, 0)) if self.darwin_dns_connect(cx, sock));
+                if (r == 0 || served)
+                    && let Ok((sock, end)) = Self::darwin_sock_of(cx, fd)
+                {
+                    let mut net = self.net.lock().unwrap();
+                    net.darwin_set_value(sock, end, PEER_NAME, Some(name.clone()));
+                    net.darwin_set_value(sock, 1 - end, OWN_NAME, Some(name));
+                }
+                Call::done(if served { 0 } else { r }, PLAIN)
+            }
             Ok(len) => Call::linux(sysno, [int(a[0]), s + ADDR, len, 0, 0, 0], PLAIN),
             // An error in the address still comes after one in the
             // descriptor.
@@ -622,6 +671,30 @@ impl Kernel {
         let r = self.darwin_sys(cx, sysno, args, vcpu, mem);
         if is_err(r) {
             return Call::done(r, PLAIN);
+        }
+        // A connected `AF_UNIX` socket's path, which the pair doesn't keep.
+        let which = if sysno == Sysno::Getpeername {
+            PEER_NAME
+        } else {
+            OWN_NAME
+        };
+        let unnamed = mem.read_u32(s + ADDR_LEN).is_ok_and(|n| n <= 2)
+            && mem
+                .read_vec(s + ADDR, 2)
+                .is_ok_and(|f| f == sockaddr::LINUX_UNIX.to_le_bytes());
+        if unnamed && let Ok((sock, end)) = Self::darwin_sock_of(cx, int(a[0])) {
+            let name = {
+                let net = self.net.lock().unwrap();
+                net.darwin_value(sock, end, which).map(<[u8]>::to_vec)
+            };
+            if let Some(name) = name
+                && (mem.write(s + ADDR, &name).is_err()
+                    || mem
+                        .write(s + ADDR_LEN, &(name.len() as u32).to_le_bytes())
+                        .is_err())
+            {
+                return Call::fail(Errno::EFAULT);
+            }
         }
         let cap = match Self::darwin_name_cap(mem, a[1], a[2]) {
             Ok(c) => c,

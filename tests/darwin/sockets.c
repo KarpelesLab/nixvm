@@ -83,7 +83,7 @@ enum {
     SYS_ioctl = 54, SYS_fcntl = 92, SYS_select = 93, SYS_socket = 97, SYS_connect = 98,
     SYS_bind = 104, SYS_setsockopt = 105, SYS_listen = 106, SYS_getsockopt = 118,
     SYS_writev = 121, SYS_sendto = 133, SYS_shutdown = 134, SYS_socketpair = 135,
-    SYS_poll = 230, SYS_kqueue = 362, SYS_kevent = 363, SYS_connectx = 447,
+    SYS_sysctl = 202, SYS_poll = 230, SYS_kqueue = 362, SYS_kevent = 363, SYS_connectx = 447,
     SYS_disconnectx = 448, SYS_recvmsg_x = 480, SYS_sendmsg_x = 481, SYS_necp_open = 501,
 };
 
@@ -598,6 +598,15 @@ static void local(void) {
     zero(&got, sizeof got);
     c3(SYS_getsockname, l, (i64)&got, (i64)&len);
     kv("unix_name", len == 2 + slen(path) + 1 && got.len == len && same(got.path, path, slen(path) + 1));
+    // Both ends of the connection know the path it was made to.
+    len = sizeof got;
+    zero(&got, sizeof got);
+    c3(SYS_getpeername, c, (i64)&got, (i64)&len);
+    kv("unix_peer", len == 2 + slen(path) + 1 && same(got.path, path, slen(path) + 1));
+    len = sizeof got;
+    zero(&got, sizeof got);
+    c3(SYS_getsockname, s, (i64)&got, (i64)&len);
+    kv("unix_accepted_name", len == 2 + slen(path) + 1 && same(got.path, path, slen(path) + 1));
     // No path at all is no node (not a name of Linux's own kind).
     i64 e = c3(SYS_socket, AF_UNIX, SOCK_STREAM, 0);
     zero(&un, sizeof un);
@@ -611,12 +620,132 @@ static void local(void) {
     c3(SYS_unlink, (i64)path, 0, 0);
 }
 
+// The interfaces: sysctl's list (what getifaddrs reads) and the ioctls.
+static void interfaces(void) {
+    static u8 list[2048];
+    i32 mib[6] = {4 /* CTL_NET */, 17 /* PF_ROUTE */, 0, 0, 3 /* NET_RT_IFLIST */, 0};
+    u64 need = 0, len = sizeof list;
+    c6(SYS_sysctl, (i64)mib, 6, 0, (i64)&need, 0, 0);
+    kv("iflist_err", e6(SYS_sysctl, (i64)mib, 6, (i64)list, (i64)&len, 0, 0));
+    // One RTM_IFINFO for lo0, and an RTM_NEWADDR for each of its addresses.
+    u64 infos = 0, addrs = 0, at = 0;
+    while (at + 16 <= len) {
+        u16 n = (u16)(list[at] | list[at + 1] << 8);
+        if (list[at + 3] == 0xe)
+            infos++;
+        if (list[at + 3] == 0xc)
+            addrs++;
+        if (n == 0)
+            break;
+        at += n;
+    }
+    kv("iflist", (need == len) * 1000 + infos * 100 + addrs);
+    // if_msghdr is 112 bytes; the link address after it names the interface.
+    kv("iflist_lo0", list[2] == 5 && list[112 + 1] == 18 && list[112 + 5] == 3 && same((char *)list + 120, "lo0", 3));
+    struct {
+        char name[16];
+        u8 value[16];
+    } req;
+    i64 s = c3(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+    zero(&req, sizeof req);
+    req.name[0] = 'l', req.name[1] = 'o', req.name[2] = '0';
+    c3(SYS_ioctl, s, 0xc0206911 /* SIOCGIFFLAGS */, (i64)&req);
+    kv("ifflags", (u64)(req.value[0] | req.value[1] << 8));
+    c3(SYS_ioctl, s, 0xc0206921 /* SIOCGIFADDR */, (i64)&req);
+    kv("ifaddr", req.value[0] == 16 && req.value[1] == AF_INET && req.value[4] == 127 && req.value[7] == 1);
+    req.name[2] = '7';
+    kv("if_unknown", e3(SYS_ioctl, s, 0xc0206911, (i64)&req));
+    c3(SYS_close, s, 0, 0);
+}
+
+static void be32(u8 *p, u32 v) {
+    p[0] = (u8)(v >> 24), p[1] = (u8)(v >> 16), p[2] = (u8)(v >> 8), p[3] = (u8)v;
+}
+
+static u32 rd32(const u8 *p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
+
+static int readn(i64 fd, u8 *p, u64 n) {
+    while (n) {
+        i64 r = c3(SYS_read, fd, (i64)p, (i64)n);
+        if (failed || r <= 0)
+            return 0;
+        p += r, n -= (u64)r;
+    }
+    return 1;
+}
+
+// Name resolution: the daemon libSystem asks at /var/run/mDNSResponder,
+// spoken to as its client library does (a shared connection; the request's
+// last byte carries a socket for its error code). This VM has no network,
+// so the answer is that there is no such record.
+static void resolver(void) {
+    struct sockaddr_un un;
+    const char *path = "/var/run/mDNSResponder";
+    zero(&un, sizeof un);
+    un.len = sizeof un;
+    un.family = AF_UNIX;
+    for (u64 i = 0; i < slen(path); i++)
+        un.path[i] = path[i];
+    i64 c = c3(SYS_socket, AF_UNIX, SOCK_STREAM, 0);
+    kv("resolver_connect", e3(SYS_connect, c, (i64)&un, sizeof un));
+    // connection_request: a bare header, answered by an error code.
+    u8 h[28], code[4] = {9, 9, 9, 9};
+    zero(h, sizeof h);
+    be32(h, 1), be32(h + 12, 1);
+    c3(SYS_write, c, (i64)h, sizeof h);
+    kv("resolver_shared", readn(c, code, 4) && rd32(code) == 0);
+    // query_request for an A record: the (empty) path of the error socket,
+    // flags (intermediates, timeout), interface, name, type, class.
+    const char *name = "nowhere.invalid";
+    u8 q[96];
+    zero(q, sizeof q);
+    u64 n = 28;
+    q[n++] = 0;
+    be32(q + n, 0x11000), n += 8;
+    for (u64 i = 0; i <= slen(name); i++)
+        q[n++] = (u8)name[i];
+    q[n + 1] = 1, q[n + 3] = 1, n += 4;
+    be32(q, 1), be32(q + 4, (u32)(n - 28)), be32(q + 12, 8);
+    q[16] = 0x5a, q[23] = 0xa5;
+    i32 sv[2] = {-1, -1};
+    c6(SYS_socketpair, AF_UNIX, SOCK_STREAM, 0, (i64)sv, 0, 0);
+    c6(SYS_sendto, c, (i64)q, (i64)(n - 1), 0, 0, 0);
+    struct {
+        u32 len;
+        i32 level, type;
+        i32 fd;
+    } cm = {16, SOL_SOCKET, 1 /* SCM_RIGHTS */, sv[1]};
+    struct iovec iv = {(char *)q + n - 1, 1};
+    struct msghdr m;
+    zero(&m, sizeof m);
+    m.iov = &iv;
+    m.iovlen = 1;
+    m.control = &cm;
+    m.controllen = 16;
+    c3(SYS_sendmsg, c, (i64)&m, 0);
+    c3(SYS_close, sv[1], 0, 0);
+    code[0] = 9;
+    kv("resolver_asked", readn(sv[0], code, 4) && rd32(code) == 0);
+    c3(SYS_close, sv[0], 0, 0);
+    // The reply: the header (the request's context), then flags, interface,
+    // error, the name, type, class, data length, time to live.
+    u8 r[96];
+    zero(r, sizeof r);
+    int got = readn(c, r, 28) && rd32(r + 4) <= sizeof r - 28 && readn(c, r + 28, rd32(r + 4));
+    kv("resolver_reply", got ? rd32(r + 12) * 1000 + (r[16] == 0x5a && r[23] == 0xa5) : 0);
+    kv("resolver_error", (u64)(-(i64)(i32)rd32(r + 36)));
+    kv("resolver_name", same((char *)r + 40, "nowhere.invalid.", 17) && r[58] == 1);
+    c3(SYS_close, c, 0, 0);
+}
+
 int main(void) {
     char name[64];
     refusals();
     tcp();
     udp();
     local();
+    interfaces();
+    resolver();
     // The session's login name: launchd's until someone says otherwise.
     zero(name, sizeof name);
     c3(SYS_getlogin, (i64)name, sizeof name, 0);

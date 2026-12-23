@@ -5,8 +5,10 @@
 //! has (`SO_NOSIGPIPE` and the like). Nothing here changes what a Linux
 //! guest sees.
 
-use super::{AF_UNIX, Dgram, Kind, Net};
-use crate::kernel::Kernel;
+use super::{AF_INET, AF_INET6, AF_UNIX, Dgram, InetAddr, Kind, Net, Pair, ServedFd, Sock, Ucred};
+use super::{bridge, datagram_cost, route_key};
+use crate::kernel::{Fd, Kernel, ServiceCtx};
+use std::net::IpAddr;
 
 /// The level a socket's Darwin-only values are kept under in its options:
 /// no Linux call names it (a Linux level is 32 bits).
@@ -160,6 +162,191 @@ impl Kernel {
             Kind::Netlink(_) => return None,
         }
         Some(st)
+    }
+}
+
+/// A network interface, as Darwin's tools are shown it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::kernel) struct Interface {
+    /// Its name: `lo0`, and `utun0` for the link the egress backend gives
+    /// the guest (a tunnel: no hardware address, one peer).
+    pub(in crate::kernel) name: String,
+    pub(in crate::kernel) index: u16,
+    pub(in crate::kernel) up: bool,
+    pub(in crate::kernel) loopback: bool,
+    pub(in crate::kernel) point_to_point: bool,
+    pub(in crate::kernel) mtu: u32,
+    /// Its IPv4 address and prefix length.
+    pub(in crate::kernel) v4: Option<([u8; 4], u8)>,
+    /// Its IPv6 address and prefix length.
+    pub(in crate::kernel) v6: Option<([u8; 16], u8)>,
+}
+
+impl Net {
+    /// The interfaces network namespace `ns` has, under Darwin's names.
+    pub(in crate::kernel) fn darwin_interfaces(&self, ns: u32) -> Vec<Interface> {
+        self.ifaces_of(ns)
+            .into_iter()
+            .map(|i| Interface {
+                name: match i.name.as_str() {
+                    "lo" => "lo0".into(),
+                    "tun0" => "utun0".into(),
+                    _ => i.name,
+                },
+                index: i.index as u16,
+                up: i.flags & super::IFF_UP != 0,
+                loopback: i.flags & super::IFF_LOOPBACK != 0,
+                point_to_point: i.flags & super::IFF_POINTOPOINT != 0,
+                mtu: i.mtu,
+                v4: i.v4,
+                v6: i.v6,
+            })
+            .collect()
+    }
+}
+
+/// What nixvm does with sockets of its own for the services it stands in
+/// for (Darwin's name-resolution daemon): a connection a task made to a
+/// path nobody in the guest listens on, and datagram sockets no descriptor
+/// names. They are sockets of the VM like any other: what they send is
+/// routed, and refused, exactly as a guest's own.
+impl Kernel {
+    /// Connect the idle `AF_UNIX` stream socket `sock` to nixvm itself: the
+    /// task holds end 0, nixvm end 1 (a handle for
+    /// [`Kernel::served_recv`], [`Kernel::served_send`] and
+    /// [`Kernel::served_close`]). `false` if `sock` is no such socket.
+    pub(in crate::kernel) fn darwin_serve(&self, cx: &ServiceCtx, sock: usize) -> bool {
+        let mut net = self.net.lock().unwrap();
+        let Some(s) = net.socks.get_mut(sock) else {
+            return false;
+        };
+        if !matches!(s.kind, Kind::Idle { .. }) || s.domain != AF_UNIX || s.seqpacket {
+            return false;
+        }
+        let mut pair = Pair::new();
+        pair.cred = [Ucred::of(cx), Ucred::default()];
+        pair.nonblock[0] = s.nonblock;
+        // The task's end is held by every descriptor the idle socket had.
+        pair.refs[0] = s.refs;
+        s.kind = Kind::Pair(pair);
+        net.bump_edge(sock);
+        true
+    }
+
+    /// Write `data` to the peer of the stream socket end `fd` is (a
+    /// descriptor a client passed for its answer). `false` if it is no
+    /// connected stream socket.
+    pub(in crate::kernel) fn darwin_served_answer(&self, fd: &ServedFd, data: &[u8]) -> bool {
+        let Fd::Socket { sock, end } = fd.0 else {
+            return false;
+        };
+        let mut net = self.net.lock().unwrap();
+        let Some(Kind::Pair(p)) = net.socks.get_mut(sock).map(|s| &mut s.kind) else {
+            return false;
+        };
+        let peer = 1 - end;
+        if p.refs[peer] == 0 || p.shut_rd[peer] {
+            return false;
+        }
+        p.to[peer].extend(data);
+        net.bump_edge(sock);
+        true
+    }
+
+    /// How much nixvm wrote on connection `conn` that the task has yet to
+    /// read. `None` once it is no connection.
+    pub(in crate::kernel) fn darwin_served_unread(&self, conn: usize) -> Option<usize> {
+        let net = self.net.lock().unwrap();
+        match net.socks.get(conn).map(|s| &s.kind) {
+            Some(Kind::Pair(p)) => Some(p.to[0].len()),
+            _ => None,
+        }
+    }
+
+    /// A UDP socket of nixvm's own in network namespace `netns`.
+    pub(in crate::kernel) fn darwin_udp_open(&self, netns: u32, v6: bool) -> usize {
+        let mut net = self.net.lock().unwrap();
+        let idx = net.socks.len();
+        let domain = if v6 { AF_INET6 } else { AF_INET };
+        net.socks.push(Sock::new(
+            netns,
+            domain,
+            Kind::Dgram(Dgram::default()),
+            true,
+        ));
+        idx
+    }
+
+    /// Send `data` from [`Kernel::darwin_udp_open`]'s `sock` to `ip:port`,
+    /// as a task's `sendto` would. `false` when it cannot go: no route, the
+    /// network policy refuses the destination, or it is a port of the VM's
+    /// own that nothing is bound to.
+    pub(in crate::kernel) fn darwin_udp_send(
+        &self,
+        sock: usize,
+        data: &[u8],
+        ip: IpAddr,
+        port: u16,
+    ) -> bool {
+        let mut dest = InetAddr {
+            v6: ip.is_ipv6(),
+            port,
+            ip: [0; 16],
+        };
+        match ip {
+            IpAddr::V4(a) => dest.ip[..4].copy_from_slice(&a.octets()),
+            IpAddr::V6(a) => dest.ip = a.octets(),
+        }
+        let mut net = self.net.lock().unwrap();
+        if !matches!(net.socks.get(sock).map(|s| &s.kind), Some(Kind::Dgram(_))) {
+            return false;
+        }
+        // A port of the VM's own with nothing bound to it: the port
+        // unreachable a resolver takes for "no server here".
+        let netns = net.socks[sock].netns;
+        if let bridge::Path::Local { ns, .. } = net.topology.path(netns, dest) {
+            let src = self.ensure_dgram_bound(&mut net, sock);
+            if net
+                .pick_dgram_target(&route_key(ns, "udp", dest), src, dest)
+                .is_none()
+            {
+                return false;
+            }
+        }
+        self.send_inet_dgram(&mut net, sock, data, dest) >= 0
+    }
+
+    /// The next datagram waiting on [`Kernel::darwin_udp_open`]'s `sock`:
+    /// who sent it, and what it says.
+    pub(in crate::kernel) fn darwin_udp_recv(&self, sock: usize) -> Option<(IpAddr, u16, Vec<u8>)> {
+        let mut net = self.net.lock().unwrap();
+        if !matches!(net.socks.get(sock).map(|s| &s.kind), Some(Kind::Dgram(_))) {
+            return None;
+        }
+        self.host_udp_drain(&mut net, sock);
+        let Kind::Dgram(d) = &mut net.socks[sock].kind else {
+            return None;
+        };
+        let dg = d.queue.pop_front()?;
+        d.queued_bytes -= datagram_cost(dg.payload.len());
+        let super::Addr::Inet(from) = dg.from else {
+            return None;
+        };
+        let ip = if from.v6 {
+            IpAddr::from(from.ip)
+        } else {
+            IpAddr::from([from.ip[0], from.ip[1], from.ip[2], from.ip[3]])
+        };
+        Some((ip, from.port, dg.payload))
+    }
+
+    /// Close [`Kernel::darwin_udp_open`]'s `sock`.
+    pub(in crate::kernel) fn darwin_udp_close(&self, sock: usize) {
+        let mut net = self.net.lock().unwrap();
+        if matches!(net.socks.get(sock).map(|s| &s.kind), Some(Kind::Dgram(_))) {
+            net.bump(&Fd::Socket { sock, end: 0 }, false);
+            self.release_orphans(&mut net);
+        }
     }
 }
 

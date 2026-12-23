@@ -52,6 +52,8 @@ impl Kernel {
     ) -> Call {
         let arch = self.arch;
         let l = |s: Sysno, args: [u64; 6]| Call::linux(s, args, Post::Bsd);
+        // The name-resolution service's turn, if it has clients.
+        self.darwin_dns_poll();
         // A terminal named Darwin's way (`/dev/ttysNNN`).
         let a = self.darwin_tty_path(cx, nr, a, vcpu, mem);
         match nr {
@@ -721,7 +723,8 @@ impl Kernel {
             abi::FIOCLEX => Call::linux(Sysno::Fcntl, [fd, 2, 1, 0, 0, 0], Post::Bsd),
             abi::FIONCLEX => Call::linux(Sysno::Fcntl, [fd, 2, 0, 0, 0, 0], Post::Bsd),
             req => self
-                .darwin_tty_ioctl(cx, fd, req, a[2], vcpu, mem)
+                .darwin_if_ioctl(cx, fd, req, a[2], mem)
+                .or_else(|| self.darwin_tty_ioctl(cx, fd, req, a[2], vcpu, mem))
                 .unwrap_or_else(|| {
                     self.note_unsupported("Darwin ioctl", req);
                     Call::fail(Errno::ENOTTY)

@@ -24,6 +24,7 @@
 mod attrlist;
 pub(super) mod bootstrap;
 mod bsd;
+mod dns;
 mod exec;
 mod files;
 mod flock;
@@ -33,6 +34,7 @@ mod kqueue;
 mod mach;
 mod mig;
 mod msg;
+mod netif;
 mod notify;
 mod process;
 mod procinfo;
