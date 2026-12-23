@@ -92,6 +92,18 @@ jobs:
       - name: Test (tunnel networking)
         run: cargo test --features tunnel --lib --test snapshot tunnel
 
+      # Darwin guests (docs/darwin.md): the Mach-O loader and the XNU
+      # personality. Their unit tests here; the Mach-O programs are built and
+      # run in the `alpine` job's KVM leg.
+      - name: Clippy (Darwin guests, warnings denied)
+        run: cargo clippy --all-targets --features darwin -- -D warnings
+
+      # Every unit test, not `--lib darwin`: the feature also builds modules
+      # of other names (kernel::fsnotify) and adds to the system call path of
+      # Linux guests, which the other tests then run with it.
+      - name: Test (Darwin guests, unit tests)
+        run: cargo test --features darwin --lib
+
   # Boots a real Alpine root image on each execution path. tests/alpine_boot.rs
   # skips itself without an image, so nothing else in CI runs these tests. KVM
   # and the interpreter behave differently enough to need separate runs: guests
@@ -180,7 +192,8 @@ jobs:
 
       # On KVM here, unlike the `test` job, whose runner has no access to /dev/kvm,
       # and on an aarch64 guest (the interpreter), built with a cross compiler.
-      - name: Install an aarch64 cross compiler, a 32-bit libc (for ia32) and clang/lld (for 32-bit ARM)
+      # Also clang/lld for the Mach-O programs (lld's ld64.lld).
+      - name: Install an aarch64 cross compiler, a 32-bit libc (for ia32) and clang/lld (for 32-bit ARM and Darwin)
         if: matrix.backend == 'kvm'
         # gcc-multilib (which conflicts with the cross compiler) would also add
         # the /usr/include/asm link that -m32 builds find the x86 headers by.
@@ -294,6 +307,26 @@ jobs:
           cargo test --features apkg --test azusa --test oneshot -- --nocapture "${args[@]}" 2>&1 | tee azusa.log
           if grep -q 'skipping' azusa.log; then
             echo '::error::an AzusaOS test skipped itself'
+            exit 1
+          fi
+
+      # Darwin guests: Mach-O programs built here by clang and ld64.lld
+      # (tests/darwin/), arm64 on rsemu and x86-64 on rsemu and on KVM.
+      - name: Run the Darwin programs on rsemu and on KVM
+        if: matrix.backend == 'kvm'
+        run: |
+          set -o pipefail
+          # The tests look for `ld64.lld` on PATH. Ubuntu 26.04's lld puts it
+          # there; 24.04's only `ld64.lld-18`, the plain name staying in LLVM's
+          # own directory.
+          if ! command -v ld64.lld > /dev/null; then
+            NIXVM_LD64="$(dirname "$(readlink -f "$(command -v ld.lld)")")/ld64.lld"
+            export NIXVM_LD64
+          fi
+          cargo test --features darwin --test darwin -- --nocapture 2>&1 | tee darwin.log
+          # Expected: the tests that want a macOS root, which has no public image.
+          if grep 'skipping' darwin.log | grep -v 'NIXVM_DARWIN_ROOT names no extracted macOS root'; then
+            echo '::error::a Darwin program was not built or not run'
             exit 1
           fi
 
