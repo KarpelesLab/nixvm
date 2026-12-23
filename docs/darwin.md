@@ -444,8 +444,12 @@ held by the kernel count too. `mach_port_request_notification` supports
 `MACH_NOTIFY_NO_SENDERS`, `DEAD_NAME` and `PORT_DESTROYED`. The last returns
 the receive right with its queue intact. Deleting a watched name first
 produces `PORT_DELETED`. Dropping an unused send-once right produces
-`SEND_ONCE`. These are Mach messages, so port sets, kqueues and libdispatch
-sources can receive them. Queues have no capacity limit yet.
+`SEND_ONCE`. A request on a name that is dead already is answered with its
+`DEAD_NAME` message at once when a dead-name request says `sync`, and
+always for a send-possible request (how libdispatch watches a port it
+sends to: its owner may be gone before the request is made). These are
+Mach messages, so port sets, kqueues and libdispatch sources can receive
+them. Queues have no capacity limit yet.
 
 ### Threads, waits and libdispatch
 
@@ -489,6 +493,19 @@ sources can receive them. Queues have no capacity limit yet.
   (`WQ_FLAG_THREAD_KEVENT`), those at the event manager's priority to one
   manager thread at a time (`EVENT_MANAGER`); an idle thread parks until
   the next timer, and a timer armed with no thread to see it gets one.
+- **An event asks for its thread.** What a knote watches may happen with
+  no workqueue thread idle to take it: a message from another process, a
+  child's exit, a signal, a file written by someone else, while the
+  process has started no workqueue thread yet or all of them are at work.
+  XNU makes the thread request from wherever the event came. Here a new
+  thread is a clone of a thread of its own process, with a stack that
+  process maps, so the event leaves the request *owed* on the process
+  (`workq::Bell`) and sends one of its threads asleep in the kernel back
+  through its call's entry, where the request is made
+  (`Kernel::darwin_enter`); a thread that is awake makes it at its next
+  call. One limit follows: a process whose threads all compute without a
+  system call gets the thread for such an event at its next call, not
+  before.
 - **Workloops** (`kevent_id`): libdispatch runs every serial queue as one,
   whether or not the kernel advertises them (and only hands libpthread its
   workloop entry when it does, so nixvm does). A thread request goes to a
@@ -917,7 +934,8 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   `rsemu_runs_pipelines_on_a_macos_root`), some thirty tools on both CPUs
   with their outputs compared
   (`rsemu_and_the_host_cpu_agree_on_a_macos_root`), and on a Mac
-  `signals.c`, `procs.c` and `events.c` as arm64e and arm64 the same way
+  `signals.c`, `procs.c`, `ports.c`, `cold.c` and `events.c` as arm64e
+  and arm64 the same way
   (`rsemu_and_the_host_cpu_agree_on_signals_and_processes`). The other
   real-root tests are there on the software CPU as ignored tests, each
   saying which instruction of rsemu's it waits for (`-- --ignored
@@ -941,8 +959,13 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   group killed, `EVFILT_PROC`/`EVFILT_SIGNAL` directly and as dispatch
   sources) as arm64e and arm64 and runs them. It also builds and runs
   `ports.c` (bootstrap services, inherited rights, Mach messages and
-  notifications) and `events.c` (file, directory, fork, exec and exit
-  events) for both architectures. `a_macos_root_runs_file_tools` runs
+  notifications, a Mach receive source whose message comes at once and
+  one whose message comes 300 ms later), `cold.c` (each kind of
+  libdispatch source — Mach port, process, signal, descriptor, file,
+  timer, `dispatch_after` — on a serial and on a global queue, in a
+  process whose first use of libdispatch it is and which sleeps in the
+  kernel when the event comes from elsewhere) and `events.c` (file,
+  directory, fork, exec and exit events) for both architectures. `a_macos_root_runs_file_tools` runs
   `df`, `mount`, `ls -l@O`, `touch -t`, `stat`, `cp -p`, `cp -c`, `mv`,
   `tar`, `find -newer` and `xattr` in the sandbox's `/tmp`;
   `a_macos_root_lists_processes` runs `ps` (launchd, the shell, a child and

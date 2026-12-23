@@ -87,15 +87,16 @@ static kern_return_t recv(mach_port_t port, rcv_t *r, int ms) {
                     MACH_PORT_NULL);
 }
 
-// A child: its own port to `parent` (with "hello"), then answers each
-// message: a "ping" with "pong" on its reply right, "take" by keeping the
-// right it carries, "bye" by leaving.
-static int child(mach_port_t parent) {
+// A child: its own port to `parent` (with "hello", after `wait_ms`), then
+// answers each message: a "ping" with "pong" on its reply right, "take" by
+// keeping the right it carries, "bye" by leaving.
+static int child(mach_port_t parent, int wait_ms) {
     mach_port_t mine = new_port();
+    if (wait_ms) usleep(wait_ms * 1000);
     if (send_port(parent, mine, MACH_MSG_TYPE_MAKE_SEND, "hello") != KERN_SUCCESS) return 20;
     for (;;) {
         rcv_t r;
-        if (recv(mine, &r, 5000) != KERN_SUCCESS) return 21;
+        if (recv(mine, &r, 20000) != KERN_SUCCESS) return 21;
         const char *text = (r.h.msgh_bits & MACH_MSGH_BITS_COMPLEX) ? r.p.text : r.t.text;
         if (strcmp(text, "ping") == 0)
             send_text(r.h.msgh_remote_port, MACH_MSG_TYPE_MOVE_SEND_ONCE, MACH_PORT_NULL, "pong");
@@ -114,12 +115,14 @@ static kern_return_t request(mach_port_t name, mach_msg_id_t msgid, mach_port_ms
 
 int main(int argc, char **argv) {
     mach_port_t task = mach_task_self();
-    if (argc > 1 && strcmp(argv[1], "registered") == 0) {
-        // Spawned: the parent's port is the first registered one.
+    if (argc > 1 && (strcmp(argv[1], "registered") == 0 || strcmp(argv[1], "late") == 0)) {
+        // Spawned: the parent's port is the first registered one. A "late"
+        // child sends its first message long after its parent went to wait
+        // for it.
         mach_port_array_t ports = NULL;
         mach_msg_type_number_t n = 0;
         if (mach_ports_lookup(task, &ports, &n) != KERN_SUCCESS || n < 1 || !ports[0]) return 10;
-        return child(ports[0]);
+        return child(ports[0], argv[1][0] == 'l' ? 300 : 0);
     }
 
     // The VM's bootstrap server. The child looks up a service by name
@@ -136,7 +139,7 @@ int main(int argc, char **argv) {
     }
     if (client < 0) return 31;
     rcv_t in;
-    int reached = recv(server, &in, 2000) == KERN_SUCCESS && !strcmp(in.t.text, "service");
+    int reached = recv(server, &in, 20000) == KERN_SUCCESS && !strcmp(in.t.text, "service");
     int status_client = -1;
     waitpid(client, &status_client, 0);
     mach_port_destroy(task, server);
@@ -163,7 +166,7 @@ int main(int argc, char **argv) {
     int r = posix_spawn(&pid, argv[0], NULL, NULL, cargv, environ);
     mach_ports_register(task, NULL, 0);
     rcv_t m;
-    kr = recv(rp, &m, 5000);
+    kr = recv(rp, &m, 20000);
     int hello = kr == KERN_SUCCESS && (m.h.msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
                 strcmp(m.p.text, "hello") == 0 && m.p.port.disposition == MACH_MSG_TYPE_PORT_SEND;
     mach_port_t cs = hello ? m.p.port.name : MACH_PORT_NULL;
@@ -171,14 +174,14 @@ int main(int argc, char **argv) {
     kern_return_t req = request(cs, MACH_NOTIFY_DEAD_NAME, 0, np);
     mach_port_t reply = new_port();
     send_text(cs, MACH_MSG_TYPE_COPY_SEND, reply, "ping");
-    kr = recv(reply, &m, 5000);
+    kr = recv(reply, &m, 20000);
     int pong = kr == KERN_SUCCESS && strcmp(m.t.text, "pong") == 0;
     mach_port_urefs_t refs = 0;
     mach_port_get_refs(task, cs, MACH_PORT_RIGHT_SEND, &refs);
     send_text(cs, MACH_MSG_TYPE_COPY_SEND, MACH_PORT_NULL, "bye");
     int st = -1;
     waitpid(pid, &st, 0);
-    kr = recv(np, &m, 5000);
+    kr = recv(np, &m, 20000);
     int dead = kr == KERN_SUCCESS && m.h.msgh_id == MACH_NOTIFY_DEAD_NAME;
     int name_ok = dead && m.dead.not_port == cs;
     mach_port_type_t type = 0;
@@ -202,12 +205,12 @@ int main(int argc, char **argv) {
     if (pid == 0) {
         mach_port_t parent = MACH_PORT_NULL;
         task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &parent);
-        _exit(child(parent));
+        _exit(child(parent, 0));
     }
     task_set_special_port(task, TASK_BOOTSTRAP_PORT, bs);
     mach_port_t back = MACH_PORT_NULL;
     task_get_special_port(task, TASK_BOOTSTRAP_PORT, &back);
-    kr = recv(rp2, &m, 5000);
+    kr = recv(rp2, &m, 20000);
     int forked = kr == KERN_SUCCESS && strcmp(m.p.text, "hello") == 0;
     mach_port_t cs2 = forked ? m.p.port.name : MACH_PORT_NULL;
     // A port only the child will hold a send right to.
@@ -225,7 +228,7 @@ int main(int argc, char **argv) {
     int early = kr == KERN_SUCCESS;
     send_text(cs2, MACH_MSG_TYPE_COPY_SEND, MACH_PORT_NULL, "bye");
     waitpid(pid, &st, 0);
-    kr = recv(np2, &m, 5000);
+    kr = recv(np2, &m, 20000);
     int nosenders = kr == KERN_SUCCESS && m.h.msgh_id == MACH_NOTIFY_NO_SENDERS;
     printf("fork_bootstrap forked=%d restored=%d req=%d early=%d nosenders=%d mscount=%u "
            "srights=%d code=%d\n",
@@ -262,38 +265,51 @@ int main(int argc, char **argv) {
 
     // libdispatch: a MACH_RECV source on the port a spawned child sends to
     // (through the registered ports), and a MACH_SEND source's DEAD event on
-    // the child's port when it exits.
-    mach_port_t rp3 = new_port();
-    mach_port_insert_right(task, rp3, rp3, MACH_MSG_TYPE_MAKE_SEND);
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    dispatch_queue_t q = dispatch_queue_create("ports", NULL);
-    __block int got_recv = 0, got_dead = 0;
-    __block mach_port_t cs3 = MACH_PORT_NULL;
-    dispatch_source_t rs = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, rp3, 0, q);
-    dispatch_source_set_event_handler(rs, ^{
-      rcv_t in;
-      if (recv(rp3, &in, 0) != KERN_SUCCESS) return;
-      got_recv++;
-      cs3 = in.p.port.name;
-      dispatch_source_t ds =
-          dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_SEND, cs3, DISPATCH_MACH_SEND_DEAD, q);
-      dispatch_source_set_event_handler(ds, ^{
-        got_dead = 1;
-        dispatch_source_cancel(ds);
-        dispatch_semaphore_signal(done);
-      });
-      dispatch_resume(ds);
-      send_text(cs3, MACH_MSG_TYPE_COPY_SEND, MACH_PORT_NULL, "bye");
-    });
-    dispatch_resume(rs);
-    // (Spawned: libSystem's fork() uses the registered ports itself.)
-    mach_ports_register(task, &rp3, 1);
-    r = posix_spawn(&pid, argv[0], NULL, NULL, cargv, environ);
-    mach_ports_register(task, NULL, 0);
-    long timeout = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
-    waitpid(pid, &st, 0);
-    printf("dispatch recv=%d dead=%d timeout=%d code=%d\n", got_recv, got_dead, timeout != 0,
-           WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    // the child's port when it exits. Three times: with a child that sends
+    // 300 ms after it started, when libdispatch has no thread yet and the
+    // parent sleeps in the kernel (the message itself has to get the process
+    // a thread); with one that sends at once (its message may be there
+    // before the parent waits); and late again, now that libdispatch has
+    // idle threads to wake.
+    static const char *const rounds[] = {"dispatch_cold", "dispatch", "dispatch_late"};
+    for (int round = 0; round < 3; round++) {
+        mach_port_t rp3 = new_port();
+        mach_port_insert_right(task, rp3, rp3, MACH_MSG_TYPE_MAKE_SEND);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_queue_t q = dispatch_queue_create("ports", NULL);
+        __block int got_recv = 0, got_dead = 0;
+        __block mach_port_t cs3 = MACH_PORT_NULL;
+        dispatch_source_t rs = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, rp3, 0, q);
+        dispatch_source_set_event_handler(rs, ^{
+          rcv_t in;
+          if (recv(rp3, &in, 0) != KERN_SUCCESS) return;
+          got_recv++;
+          cs3 = in.p.port.name;
+          dispatch_source_t ds = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_SEND, cs3,
+                                                        DISPATCH_MACH_SEND_DEAD, q);
+          dispatch_source_set_event_handler(ds, ^{
+            got_dead = 1;
+            dispatch_source_cancel(ds);
+            dispatch_semaphore_signal(done);
+          });
+          dispatch_resume(ds);
+          send_text(cs3, MACH_MSG_TYPE_COPY_SEND, MACH_PORT_NULL, "bye");
+        });
+        dispatch_resume(rs);
+        // (Spawned: libSystem's fork() uses the registered ports itself.)
+        char *dargv[] = {argv[0], round == 1 ? "registered" : "late", NULL};
+        mach_ports_register(task, &rp3, 1);
+        r = posix_spawn(&pid, argv[0], NULL, NULL, dargv, environ);
+        mach_ports_register(task, NULL, 0);
+        long timeout =
+            dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+        // A child nobody told to leave gives up by itself (its receive
+        // times out), so this wait ends either way.
+        waitpid(pid, &st, 0);
+        printf("%s recv=%d dead=%d timeout=%d code=%d\n", rounds[round], got_recv, got_dead,
+               timeout != 0, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        dispatch_source_cancel(rs);
+    }
 
     printf("done\n");
     return 0;

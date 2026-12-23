@@ -1223,13 +1223,15 @@ impl Kernel {
                 } else {
                     Do::Nothing
                 }
-            } else if st.wkq.next_timer().is_some()
+            } else if Self::darwin_kevent_deadline(&st).is_some()
                 && st.workq.idle == 0
                 && !busy
                 && st.workq.threads < workq::MAX_THREADS
             {
-                // Nobody to see the timer: a manager with nothing to do
-                // yet, which comes back and waits for it.
+                // Nobody to see the next timer (the workqueue kqueue's or a
+                // workloop's), or to look at the descriptors again: a
+                // manager with nothing to do yet, which comes back and
+                // waits for it.
                 st.workq.threads += 1;
                 st.workq.manager_busy = true;
                 Do::Spawn(Delivery {
@@ -1257,6 +1259,11 @@ impl Kernel {
                     if let Some(wl) = d.workloop.and_then(|id| st.wls.get_mut(&id)) {
                         wl.servicer = None;
                     }
+                } else if !d.events.is_empty() || d.workloop.is_some() {
+                    // It has its work; more may be ready (one thread a
+                    // call), and nobody idle is there for what comes next:
+                    // the next thread in the kernel looks again.
+                    state.lock().unwrap().workq.bell.ring();
                 }
             }
         }

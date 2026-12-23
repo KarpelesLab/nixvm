@@ -156,14 +156,111 @@ impl Kernel {
         }
         let mut sh = self.shared.lock().unwrap();
         for k in keys {
-            Self::futex_wake_key(&mut sh, k, i64::from(i32::MAX), u32::MAX);
+            Self::darwin_wake_watchers(&mut sh, k);
         }
     }
 
     /// [`Kernel::darwin_flush_wakes`] with the process table held.
     pub(in crate::kernel) fn darwin_flush_wakes_locked(sh: &mut crate::kernel::Shared) {
         for k in take_wakes() {
-            Self::futex_wake_key(sh, k, i64::from(i32::MAX), u32::MAX);
+            Self::darwin_wake_watchers(sh, k);
         }
+    }
+
+    /// What a Darwin process watches happened, and `key` is to hear of it:
+    /// the threads parked on it wake. If it is a process's workqueue
+    /// channel with no idle workqueue thread parked on it, the process
+    /// owes the event a thread ([`super::workq::Bell`]): one of its
+    /// threads asleep in the kernel is sent back through its call's entry
+    /// to make it (a thread that is awake gets there by itself).
+    pub(in crate::kernel) fn darwin_wake_watchers(sh: &mut crate::kernel::Shared, key: FutexKey) {
+        if Self::futex_wake_key(sh, key, i64::from(i32::MAX), u32::MAX) > 0 {
+            // Idle workqueue threads (or a kqueue's waiters): they look.
+            return;
+        }
+        let mut rung = false;
+        for p in sh.procs.iter_mut().flatten() {
+            let Some(d) = p.info.darwin.as_ref().filter(|d| d.bell.chan == key) else {
+                continue;
+            };
+            if !rung {
+                d.bell.ring();
+                rung = true;
+            }
+            if p.info.parked && p.info.run == crate::kernel::RunState::Running {
+                p.info.parked = false;
+                // To the SMP scheduler, which goes by progress and not by
+                // `parked`, a wake is progress: the thread looks again.
+                sh.wakes = sh.wakes.wrapping_add(1);
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::{ProcInfo, Process, RunState};
+
+    /// A thread of Darwin task `task`, asleep in the kernel (on `wait`, if
+    /// it waits on a channel).
+    fn sleeper(task: &super::super::Task, pid: i32, wait: Option<FutexKey>) -> Process {
+        Process {
+            vcpu: None,
+            info: ProcInfo {
+                pid,
+                run: RunState::Running,
+                parked: true,
+                futex_wait: wait,
+                futex_bitset: u32::MAX,
+                darwin: Some(Box::new(task.clone())),
+                ..ProcInfo::default()
+            },
+        }
+    }
+
+    #[test]
+    fn an_event_nobody_is_idle_for_sends_a_sleeping_thread_to_ask_for_a_thread() {
+        let mut mounts = crate::fs::MountTable::new();
+        mounts.mount("/", Box::new(crate::fs::TmpFs::new()));
+        let k = Kernel::new(crate::abi::Arch::Aarch64, mounts);
+        let mut sh = k.shared.lock().unwrap();
+        let (watcher, other) = (super::super::Task::new(1, 1), super::super::Task::new(3, 3));
+        // The watcher's main thread sleeps on something of its own; so
+        // does another thread of it, and another process.
+        let elsewhere = super::super::wait::channel();
+        sh.procs.push(Some(sleeper(&watcher, 1, Some(elsewhere))));
+        sh.procs.push(Some(sleeper(&watcher, 2, None)));
+        sh.procs.push(Some(sleeper(&other, 3, None)));
+        let parked = |sh: &crate::kernel::Shared| -> Vec<bool> {
+            sh.procs.iter().flatten().map(|p| p.info.parked).collect()
+        };
+        // What it watches happens (a message from another process, say):
+        // no workqueue thread is parked on its channel, so it owes the
+        // event one, and one of its threads goes to make it.
+        let wakes = sh.wakes;
+        Kernel::darwin_wake_watchers(&mut sh, watcher.bell.chan);
+        assert_eq!(parked(&sh), [false, true, true]);
+        assert_ne!(sh.wakes, wakes, "progress, to the SMP scheduler");
+        assert!(watcher.bell.owes());
+        assert!(!watcher.bell.owes(), "paid once");
+        assert!(!other.bell.owes(), "nobody else's business");
+        // Its wait itself wasn't answered: it parks again after looking.
+        let main = sh.procs[0].as_mut().unwrap();
+        assert!(!main.info.futex_woken);
+        main.info.parked = true;
+        // With an idle workqueue thread parked there, that one wakes and
+        // takes it: nothing is owed.
+        sh.procs
+            .push(Some(sleeper(&watcher, 4, Some(watcher.bell.chan))));
+        Kernel::darwin_wake_watchers(&mut sh, watcher.bell.chan);
+        assert_eq!(parked(&sh), [true, true, true, false]);
+        assert!(sh.procs[3].as_ref().unwrap().info.futex_woken);
+        assert!(!watcher.bell.owes());
+        // Any other channel is only woken.
+        Kernel::darwin_wake_watchers(&mut sh, elsewhere);
+        assert!(!sh.procs[0].as_ref().unwrap().info.parked);
+        assert!(!watcher.bell.owes());
     }
 }

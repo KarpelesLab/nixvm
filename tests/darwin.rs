@@ -1221,7 +1221,10 @@ fn a_macos_root_runs_the_command_line_tools() {
 /// attributes, `waitid`, process groups, `EVFILT_PROC` and `EVFILT_SIGNAL`
 /// directly and as libdispatch sources), `tests/darwin/ports.c` (port
 /// rights handed to children through registered and bootstrap ports,
-/// messages both ways, the port notifications, libdispatch's Mach sources),
+/// messages both ways, the port notifications, libdispatch's Mach sources
+/// with a child that sends at once and one that sends late),
+/// `tests/darwin/cold.c` (each kind of libdispatch source firing for the
+/// first time while its whole process sleeps in the kernel),
 /// `tests/darwin/events.c` (file and directory changes, fork, exec
 /// and exit) and `tests/darwin/netsrc.c` (libdispatch's sources on
 /// sockets, `getifaddrs`, `getaddrinfo`), built by the Mac's own clang as
@@ -1241,7 +1244,7 @@ fn signals_and_processes_run_on_a_macos_root() {
     }
     let _one = one_at_a_time();
     let dir = TempDir::new("signals");
-    let cases: [(&str, &[&str]); 5] = [
+    let cases: [(&str, &[&str]); 6] = [
         (
             "signals",
             &[
@@ -1291,7 +1294,30 @@ fn signals_and_processes_run_on_a_macos_root() {
                 "fork_bootstrap forked=1 restored=1 req=0 early=0 nosenders=1 mscount=1 srights=1 code=0",
                 "port_destroyed req=0 got=1 receive=1",
                 "send_once req=0 got=1 deleted=1",
+                "dispatch_cold recv=1 dead=1 timeout=0 code=0",
                 "dispatch recv=1 dead=1 timeout=0 code=0",
+                "dispatch_late recv=1 dead=1 timeout=0 code=0",
+                "done",
+            ],
+        ),
+        (
+            "cold",
+            &[
+                "cold machport serial=0",
+                "cold machport global=0",
+                "cold proc serial=0",
+                "cold proc global=0",
+                "cold signal serial=0",
+                "cold signal global=0",
+                "cold read serial=0",
+                "cold read global=0",
+                "cold vnode serial=0",
+                "cold vnode global=0",
+                "cold timer serial=0",
+                "cold timer global=0",
+                "cold after serial=0",
+                "cold after global=0",
+                "cold pair serial=0",
                 "done",
             ],
         ),

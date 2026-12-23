@@ -1187,12 +1187,17 @@ impl Space {
             // the send-possible notification itself never has to go.
             notify::id::DEAD_NAME | notify::id::SEND_POSSIBLE => {
                 let Some(port) = e.port.clone() else {
-                    // Dead already: at once if `sync` says so (the name one
-                    // reference more for it), else refused.
+                    // Dead already: the notification goes at once (the
+                    // name one reference more for it) — for a dead-name
+                    // request if `sync` says so, else it is refused; for a
+                    // send-possible request always, as XNU's
+                    // `ipc_right_request_alloc` treats those. (libdispatch
+                    // watches a port it sends to this way, and may only
+                    // get to ask after the port's owner is gone.)
                     if e.dead == 0 {
                         return Err(kr::INVALID_RIGHT);
                     }
-                    if sync == 0 {
+                    if sync == 0 && msgid != notify::id::SEND_POSSIBLE {
                         return Err(kr::INVALID_ARGUMENT);
                     }
                     if let Some(to) = notify {
@@ -1457,6 +1462,55 @@ mod tests {
         assert_eq!(s.destruct(n, 0), kr::SUCCESS);
         let d = s.insert(r);
         assert_eq!(s.get(d).unwrap().type_bits(), ptype::DEAD_NAME);
+    }
+
+    #[test]
+    fn a_request_on_a_dead_name_is_answered_at_once_when_it_may_be() {
+        let mut s = space(1);
+        let n = s.allocate(None, 1, None).unwrap();
+        let r = s.take(n, disp::COPY_SEND).unwrap().unwrap();
+        let listener = s.allocate(None, 0, None).unwrap();
+        assert_eq!(s.destruct(n, 0), kr::SUCCESS);
+        let dead = s.insert(r);
+        let once = |s: &mut Space| s.take(listener, disp::MAKE_SEND_ONCE).unwrap();
+        // A dead-name request that doesn't ask for it (`sync` 0): refused.
+        let to = once(&mut s);
+        assert_eq!(
+            s.request_notification(dead, notify::id::DEAD_NAME, 0, to)
+                .unwrap_err(),
+            kr::INVALID_ARGUMENT
+        );
+        let q = s.receive_port(listener).unwrap();
+        // (The right the refused request carried was dropped unused.)
+        assert_eq!(
+            q.queue.lock().unwrap().pop_front().unwrap().id,
+            notify::id::SEND_ONCE
+        );
+        // A send-possible request always is, `sync` or not: the port its
+        // sender watches may have died before it got to ask.
+        let to = once(&mut s);
+        assert!(
+            s.request_notification(dead, notify::id::SEND_POSSIBLE, 0, to)
+                .unwrap()
+                .is_none()
+        );
+        let m = q.queue.lock().unwrap().pop_front().unwrap();
+        assert_eq!(m.id, notify::id::DEAD_NAME);
+        assert_eq!(&m.data[8..12], &dead.to_le_bytes());
+        assert_eq!(
+            s.get(dead).unwrap().dead,
+            2,
+            "one more for the notification"
+        );
+        // And a dead-name request with `sync`.
+        let to = once(&mut s);
+        s.request_notification(dead, notify::id::DEAD_NAME, 1, to)
+            .unwrap();
+        assert_eq!(
+            q.queue.lock().unwrap().pop_front().unwrap().id,
+            notify::id::DEAD_NAME
+        );
+        assert_eq!(s.get(dead).unwrap().dead, 3);
     }
 
     #[test]

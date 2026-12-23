@@ -17,6 +17,8 @@
 //! back. No narrowing, no per-QoS limits, idle threads never time out.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::thread::Start;
 use super::{Call, Kernel, Post, ServiceCtx};
@@ -77,16 +79,61 @@ pub(super) struct Workq {
     /// Workqueue threads, and how many of them are parked idle.
     pub(super) threads: u32,
     pub(super) idle: u32,
-    /// Where idle threads park.
-    chan: Option<FutexKey>,
+    /// Where idle threads park, and what is rung when something the
+    /// process's kqueues watch happens.
+    pub(super) bell: Arc<Bell>,
     /// A thread is the event manager now (one at a time).
     pub(super) manager_busy: bool,
 }
 
 impl Workq {
     /// Where idle threads park.
-    pub(super) fn channel(&mut self) -> FutexKey {
-        *self.chan.get_or_insert_with(super::wait::channel)
+    pub(super) fn channel(&self) -> FutexKey {
+        self.bell.chan
+    }
+}
+
+/// How a process hears that something its workqueue kqueue or a workloop
+/// watches has happened — a message on a port, a process gone, a signal, a
+/// file changed — whoever made it happen: itself, another process, the
+/// kernel.
+///
+/// Its idle workqueue threads park on [`Bell::chan`], and what a knote
+/// watches wakes that channel. But the event may find no idle thread there
+/// (a process that has started none yet, or whose threads are all at work),
+/// and then it needs a *new* thread, which only a thread of the process
+/// itself can make: a thread is a clone of its maker, its stack a mapping
+/// its maker asks for. XNU's knote makes the thread request from wherever
+/// the event came; here the event leaves the request [owed](Bell::ring),
+/// and a thread of the process sleeping in the kernel is sent back through
+/// its call's entry, where it [pays](Bell::owes) it
+/// ([`Kernel::darwin_enter`], `darwin_workq_kick`). Without this a
+/// libdispatch source whose first event came from another process, while
+/// its own slept, never fired.
+#[derive(Debug)]
+pub(in crate::kernel) struct Bell {
+    pub(in crate::kernel) chan: FutexKey,
+    owed: AtomicBool,
+}
+
+impl Default for Bell {
+    fn default() -> Self {
+        Self {
+            chan: super::wait::channel(),
+            owed: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Bell {
+    /// Something the process watches happened: a thread request is owed.
+    pub(in crate::kernel) fn ring(&self) {
+        self.owed.store(true, Ordering::Release);
+    }
+
+    /// Whether a thread request is owed, taken: the caller makes it.
+    pub(super) fn owes(&self) -> bool {
+        self.owed.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -326,6 +373,14 @@ impl Kernel {
                 if wq.idle {
                     wq.idle = false;
                     st.workq.idle -= 1;
+                }
+                // The last idle thread goes to work: nobody is left to take
+                // what else is ready (another workloop's events: XNU gives
+                // each its own thread), to wake for the next timer or to
+                // look at the descriptors again. The next thread in the
+                // kernel sees to it.
+                if st.workq.idle == 0 {
+                    st.workq.bell.ring();
                 }
             } else if !wq.idle {
                 wq.idle = true;

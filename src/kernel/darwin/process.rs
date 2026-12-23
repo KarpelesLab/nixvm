@@ -119,6 +119,7 @@ impl Task {
             thread_kport,
             thread_port: self.thread_port,
             special_reply: 0,
+            bell: Arc::clone(&state.workq.bell),
             state: Arc::new(Mutex::new(state)),
             wq: None,
             wait_until: None,

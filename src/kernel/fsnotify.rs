@@ -1037,6 +1037,10 @@ impl Kernel {
         }
         let mut sh = self.shared.lock().unwrap();
         for k in wakes {
+            // (Only a Darwin task's kqueue watches a node this way.)
+            #[cfg(feature = "darwin")]
+            Self::darwin_wake_watchers(&mut sh, k);
+            #[cfg(not(feature = "darwin"))]
             Self::futex_wake_key(&mut sh, k, i64::from(i32::MAX), u32::MAX);
         }
     }

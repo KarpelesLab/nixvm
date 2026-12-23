@@ -499,11 +499,14 @@ fn rsemu_and_the_host_cpu_agree_on_a_macos_root() {
     assert!(ran > 10, "only {ran} of the tools are in this root");
 }
 
-/// `tests/darwin/signals.c`, `procs.c` and `events.c` — signal handlers and
-/// their frames, `fork`, `posix_spawn`, process groups, kqueue's process,
-/// signal and file events, libdispatch sources — built by the Mac's own
-/// clang as arm64e and as arm64, say on rsemu's core what they say on the
-/// hypervisor (`NIXVM_DARWIN_ROOT=/` on a Mac; skipping elsewhere).
+/// `tests/darwin/signals.c`, `procs.c`, `ports.c`, `cold.c` and `events.c`
+/// — signal handlers and their frames, `fork`, `posix_spawn`, process
+/// groups, Mach messages between processes and the port notifications,
+/// kqueue's process, signal and file events, libdispatch sources (those
+/// whose first event comes while their process sleeps too) — built by the
+/// Mac's own clang as arm64e and as arm64, say on rsemu's core what they
+/// say on the hypervisor (`NIXVM_DARWIN_ROOT=/` on a Mac; skipping
+/// elsewhere).
 #[test]
 fn rsemu_and_the_host_cpu_agree_on_signals_and_processes() {
     let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
@@ -521,6 +524,8 @@ fn rsemu_and_the_host_cpu_agree_on_signals_and_processes() {
     for (name, last) in [
         ("signals", "done"),
         ("procs", "done"),
+        ("ports", "done"),
+        ("cold", "done"),
         ("events", "dispatch vnode=1"),
     ] {
         let exe = dir.0.join(name);
@@ -574,11 +579,10 @@ fn rsemu_runs_the_command_line_tools_on_a_macos_root() {
 }
 
 /// [`super::signals_and_processes_run_on_a_macos_root`] on the software
-/// CPU. (`signals.c`, `procs.c` and `events.c` pass:
+/// CPU. (All of it but `netsrc.c` passes:
 /// [`rsemu_and_the_host_cpu_agree_on_signals_and_processes`].)
 #[test]
-#[ignore = "ports.c's Mach receive source misses a message from a child that is slow to start \
-            (on the hypervisor too, once the child waits 100 ms before it sends)"]
+#[ignore = "rsemu's AArch64 core has no DC ZVA (netsrc.c: a 32 KB buffer zeroed by libSystem)"]
 fn rsemu_runs_signals_and_processes_on_a_macos_root() {
     on_rsemu(super::signals_and_processes_run_on_a_macos_root);
 }

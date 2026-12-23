@@ -114,6 +114,9 @@ pub(super) struct Task {
     sigs: std::sync::Arc<SigCounts>,
     /// Its special and registered ports (the process's, kept across exec).
     ports: std::sync::Arc<std::sync::Mutex<TaskPorts>>,
+    /// The process's workqueue bell (its [`ProcState`]'s, here where the
+    /// kernel can ring it with only its process table locked).
+    bell: std::sync::Arc<workq::Bell>,
 }
 
 /// The send rights the kernel keeps for a task: its special ports
@@ -254,6 +257,7 @@ impl Task {
     pub(super) fn new(pid: i32, tid: i32) -> Self {
         let kport = ipc::Port::new(Some(ipc::Kobj::Task(pid)));
         let thread_kport = ipc::Port::new(Some(ipc::Kobj::Thread(tid)));
+        let state = ProcState::default();
         Self {
             scratch: 0,
             space: std::sync::Arc::new(std::sync::Mutex::new(ipc::Space::new(
@@ -264,7 +268,8 @@ impl Task {
             thread_kport,
             thread_port: crate::darwin::load::THREAD_SELF_NAME,
             special_reply: 0,
-            state: std::sync::Arc::default(),
+            bell: std::sync::Arc::clone(&state.workq.bell),
+            state: std::sync::Arc::new(std::sync::Mutex::new(state)),
             wq: None,
             wait_until: None,
             wl_wait: None,
@@ -465,6 +470,13 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Call {
         GUEST.set(self.arch);
+        // Something the process's kqueues watch happened with none of its
+        // workqueue threads there to take it (a message from another
+        // process, say, while this one slept): this thread, the first of
+        // the process back in the kernel, asks for the thread it needs.
+        if cx.cur.darwin.as_ref().is_some_and(|d| d.bell.owes()) {
+            self.darwin_workq_kick(cx, vcpu, mem);
+        }
         if self.arch == Arch::X86_64 {
             return self.darwin_enter_x86(cx, vcpu, mem);
         }
