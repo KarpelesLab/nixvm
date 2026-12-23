@@ -1605,3 +1605,30 @@ fn a_subtree_control_word_may_start_with_any_character() {
         assert_eq!(rets, [3, EINVAL], "{cfg:?}");
     }
 }
+
+/// `sendfile` and `copy_file_range` staged in host memory as much as was
+/// asked of what the source holds, and a sparse file holds what its maker
+/// says for nothing: 2 GiB a call (`syscalls_aarch64`, a release run that
+/// ended in "memory allocation of 2147479552 bytes failed"). They move 16
+/// MiB a call, a short count their callers go on from.
+#[test]
+fn a_copy_from_a_sparse_file_stages_a_bounded_piece() {
+    for cfg in [X64, A64] {
+        let rets = took(
+            cfg,
+            &[
+                sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 0x42, 0o600, 0, 0])
+                    .poke(SCRATCH, b"/tmp/sparse\0"),
+                sys(cfg, "Ftruncate", [3, GIGABYTE, 0, 0, 0, 0]),
+                sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 0x42, 0o600, 0, 0])
+                    .poke(SCRATCH, b"/tmp/copy\0"),
+                sys(cfg, "Sendfile", [4, 3, 0, GIGABYTE, 0, 0]),
+                sys(cfg, "CopyFileRange", [3, 0, 4, 0, GIGABYTE, 0]),
+                // What fits in one piece is still moved whole.
+                sys(cfg, "Ftruncate", [3, (32 << 20) + 5, 0, 0, 0, 0]),
+                sys(cfg, "Sendfile", [4, 3, 0, GIGABYTE, 0, 0]),
+            ],
+        );
+        assert_eq!(rets, [3, 0, 4, 16 << 20, 16 << 20, 0, 5], "{cfg:?}");
+    }
+}

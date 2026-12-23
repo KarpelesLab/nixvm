@@ -116,6 +116,12 @@ pub trait Service: Send {
 use net::Net;
 use poll::{PidfdInst, PollFds};
 
+/// The most `sendfile` and `copy_file_range` move in one call. They stage
+/// it in host memory, and what the source says it holds is no bound on
+/// that: a sparse file costs its maker nothing. Both calls may transfer
+/// less than was asked, and their callers go on from where they got to.
+const COPY_CHUNK: u64 = 16 << 20;
+
 /// The most one `read`/`write` transfers (`MAX_RW_COUNT`, `INT_MAX` rounded
 /// down to a page); larger requests are short transfers, as on Linux.
 const MAX_RW_COUNT: u64 = 0x7fff_f000;
@@ -10641,7 +10647,7 @@ impl Kernel {
         } else {
             vfs.stat(&path).map_or(0, |a| a.size.saturating_sub(start))
         };
-        let mut buf = vec![0u8; count.min(avail).min(MAX_RW_COUNT) as usize];
+        let mut buf = vec![0u8; count.min(avail).min(COPY_CHUNK) as usize];
         let n = match self.vfs_read(vfs, &path, start, &mut buf) {
             Ok(n) => n,
             Err(e) => return io_errno(&e),
@@ -10760,7 +10766,7 @@ impl Kernel {
         let avail = vfs
             .stat(&in_path)
             .map_or(0, |a| a.size.saturating_sub(in_off));
-        let mut buf = vec![0u8; len.min(avail).min(MAX_RW_COUNT) as usize];
+        let mut buf = vec![0u8; len.min(avail).min(COPY_CHUNK) as usize];
         let n = match self.vfs_read(vfs, &in_path, in_off, &mut buf) {
             Ok(n) => n,
             Err(e) => return io_errno(&e),
