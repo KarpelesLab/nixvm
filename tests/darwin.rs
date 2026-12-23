@@ -1288,6 +1288,7 @@ fn signals_and_processes_run_on_a_macos_root() {
             "ports",
             &[
                 "service missing=1 register=0 reached=1 code=0 gone=1",
+                "guard set=1 holds=1 destruct=1",
                 "task_for_pid self=1 other_fails=1",
                 "spawn_registered r=0 hello=1 req=0 pong=1 refs=1 code=0",
                 "dead_name got=1 name_ok=1 type_dead=1 refs=2",

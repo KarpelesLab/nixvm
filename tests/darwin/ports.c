@@ -147,7 +147,24 @@ int main(int argc, char **argv) {
     printf("service missing=%d register=%d reached=%d code=%d gone=%d\n", missing, registered,
            reached, WIFEXITED(status_client) ? WEXITSTATUS(status_client) : -1, gone);
 
-    // task_for_pid: the caller's own task, nobody else's.
+    // A guarded port: the guard is its context, and its receive right goes
+    // only for the guard.
+    mach_port_t gp = new_port();
+    mach_port_context_t ctx = 1;
+    int guard_set = mach_port_guard(task, gp, 0x6a7d, 0) == KERN_SUCCESS &&
+                    mach_port_get_context(task, gp, &ctx) == KERN_SUCCESS && ctx == 0x6a7d;
+    int guard_holds = mach_port_guard(task, gp, 1, 0) != KERN_SUCCESS &&
+                      mach_port_unguard(task, gp, 1) != KERN_SUCCESS &&
+                      mach_port_destruct(task, gp, 0, 1) != KERN_SUCCESS;
+    mach_port_type_t gt = 0;
+    guard_holds = guard_holds && mach_port_type(task, gp, &gt) == KERN_SUCCESS &&
+                  (gt & MACH_PORT_TYPE_RECEIVE);
+    int guard_off = mach_port_destruct(task, gp, 0, 0x6a7d) == KERN_SUCCESS &&
+                    mach_port_type(task, gp, &gt) != KERN_SUCCESS;
+    printf("guard set=%d holds=%d destruct=%d\n", guard_set, guard_holds, guard_off);
+
+    // task_for_pid: the caller's own task; launchd's is nobody's to have
+    // (another process's: tasks.c).
     mach_port_t t = MACH_PORT_NULL;
     kern_return_t kr = task_for_pid(task, getpid(), &t);
     int self_ok = kr == KERN_SUCCESS && t == task;

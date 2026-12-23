@@ -517,12 +517,16 @@ impl Kernel {
                     .map_or(0, |p| *p.context.lock().unwrap());
                 Reply::ok(id).u64(ctx)
             }
-            3229 => {
-                if let Some(p) = sp.get(name).and_then(|e| e.port.as_ref()) {
-                    *p.context.lock().unwrap() = arg64(req, 1);
-                }
-                Reply::ok(id)
-            }
+            3229 => Reply::err(id, sp.set_context(name, arg64(req, 1)) as i32),
+            // mach_port_guard(name, guard, strict), mach_port_unguard(name,
+            // guard), mach_port_guard_with_flags(name, guard, flags),
+            // mach_port_swap_guard(name, old_guard, new_guard).
+            3233 | 3237 => Reply::err(id, sp.guard(name, arg64(req, 1)) as i32),
+            3234 => Reply::err(id, sp.unguard(name, arg64(req, 1), None) as i32),
+            3238 => Reply::err(
+                id,
+                sp.unguard(name, arg64(req, 1), Some(arg64(req, 3))) as i32,
+            ),
             3205 => Reply::err(id, sp.destroy_name(name) as i32),
             3206 => {
                 let k = sp.deallocate(name);
@@ -537,9 +541,9 @@ impl Kernel {
             3212 => Reply::err(id, sp.move_member(name, arg(req, 1), false) as i32),
             3226 => Reply::err(id, sp.move_member(name, arg(req, 1), true) as i32),
             3227 => Reply::err(id, sp.extract_member(name, arg(req, 1)) as i32),
-            // set_attributes, set_mscount, set_seqno, guard/unguard,
-            // assert_attributes: taken.
-            3210 | 3216 | 3218 | 3233 | 3234 | 3237 | 3238 | 3242 => Reply::ok(id),
+            // set_attributes, set_mscount, set_seqno, assert_attributes:
+            // taken.
+            3210 | 3216 | 3218 | 3242 => Reply::ok(id),
             _ => Reply::err(id, MIG_BAD_ID),
         }
     }

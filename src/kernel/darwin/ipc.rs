@@ -144,8 +144,11 @@ pub(super) struct DnRequest {
 pub(super) struct Port {
     pub(super) kobj: Option<Kobj>,
     pub(super) queue: Mutex<VecDeque<Kmsg>>,
-    /// Its context (`mach_port_construct`'s, `mach_port_set_context`).
+    /// Its context (`mach_port_construct`'s, `mach_port_set_context`),
+    /// which is its guard while it is guarded (`mach_port_guard`): then the
+    /// receive right goes only by `mach_port_destruct` with the guard.
     pub(super) context: Mutex<u64>,
+    pub(super) guarded: AtomicBool,
     /// Its receive right is gone: messages to it are dropped, its send
     /// rights are dead names.
     pub(super) dead: AtomicBool,
@@ -266,6 +269,7 @@ impl Port {
             kobj,
             queue: Mutex::new(VecDeque::new()),
             context: Mutex::new(0),
+            guarded: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             chan: super::wait::channel(),
             sets: Mutex::new(Vec::new()),
@@ -995,6 +999,9 @@ impl Space {
     /// `mach_port_mod_refs(name, right, delta)`.
     pub(super) fn mod_refs(&mut self, name: u32, which: u64, delta: i32) -> u64 {
         self.check(name);
+        if which == right::RECEIVE && delta != 0 && self.guarded(name) {
+            return kr::INVALID_RIGHT;
+        }
         let Some(e) = self.names.get_mut(&name) else {
             return kr::INVALID_NAME;
         };
@@ -1101,14 +1108,79 @@ impl Space {
         kr::SUCCESS
     }
 
+    /// The port whose receive right `name` is here.
+    fn received(&self, name: u32) -> Result<&Arc<Port>, u64> {
+        let e = self.names.get(&name).ok_or(kr::INVALID_NAME)?;
+        e.port
+            .as_ref()
+            .filter(|_| e.receive)
+            .ok_or(kr::INVALID_RIGHT)
+    }
+
+    /// Whether `name` is a guarded receive right: one that doesn't go by
+    /// `mach_port_destroy` or `mach_port_mod_refs`.
+    fn guarded(&self, name: u32) -> bool {
+        self.received(name)
+            .is_ok_and(|p| p.guarded.load(Ordering::Acquire))
+    }
+
+    /// `mach_port_guard(name, guard, strict)`: `guard` becomes the port's
+    /// context and has to be given to take the guard off or destruct the
+    /// port. A port is guarded once.
+    pub(super) fn guard(&mut self, name: u32, guard: u64) -> u64 {
+        match self.received(name) {
+            Err(k) => k,
+            Ok(p) if p.guarded.swap(true, Ordering::AcqRel) => kr::INVALID_ARGUMENT,
+            Ok(p) => {
+                *p.context.lock().unwrap() = guard;
+                kr::SUCCESS
+            }
+        }
+    }
+
+    /// `mach_port_unguard(name, guard)`, and `mach_port_swap_guard(name,
+    /// guard, new)` with a guard to put in its place.
+    pub(super) fn unguard(&mut self, name: u32, guard: u64, new: Option<u64>) -> u64 {
+        let p = match self.received(name) {
+            Ok(p) => p,
+            Err(k) => return k,
+        };
+        let mut context = p.context.lock().unwrap();
+        if !p.guarded.load(Ordering::Acquire) || *context != guard {
+            return kr::INVALID_ARGUMENT;
+        }
+        *context = new.unwrap_or(0);
+        p.guarded.store(new.is_some(), Ordering::Release);
+        kr::SUCCESS
+    }
+
+    /// `mach_port_set_context(name, context)`: not a guarded port's.
+    pub(super) fn set_context(&mut self, name: u32, context: u64) -> u64 {
+        match self.received(name) {
+            Err(k) => k,
+            Ok(p) if p.guarded.load(Ordering::Acquire) => kr::INVALID_ARGUMENT,
+            Ok(p) => {
+                *p.context.lock().unwrap() = context;
+                kr::SUCCESS
+            }
+        }
+    }
+
     /// `mach_port_destruct(name, srdelta, guard)`: the receive right goes
-    /// (the port dies), and `srdelta` send rights with it.
-    pub(super) fn destruct(&mut self, name: u32, srdelta: i32) -> u64 {
+    /// (the port dies), and `srdelta` send rights with it. A guarded port
+    /// goes for its guard; one that isn't guarded has none to give.
+    pub(super) fn destruct(&mut self, name: u32, srdelta: i32, guard: u64) -> u64 {
         let Some(e) = self.names.get(&name) else {
             return kr::INVALID_NAME;
         };
         if !e.receive {
             return kr::INVALID_RIGHT;
+        }
+        if let Some(p) = &e.port {
+            let guarded = p.guarded.load(Ordering::Acquire);
+            if (guarded && *p.context.lock().unwrap() != guard) || (!guarded && guard != 0) {
+                return kr::INVALID_ARGUMENT;
+            }
         }
         if srdelta > 0 || srdelta.unsigned_abs() > e.send {
             return kr::INVALID_VALUE;
@@ -1314,6 +1386,9 @@ impl Space {
 
     /// `mach_port_destroy` removes all rights under one name.
     pub(super) fn destroy_name(&mut self, name: u32) -> u64 {
+        if self.guarded(name) {
+            return kr::INVALID_RIGHT;
+        }
         let Some(e) = self.names.remove(&name) else {
             return kr::INVALID_NAME;
         };
@@ -1437,7 +1512,7 @@ mod tests {
         assert_eq!(srights(&s, n), 1, "merged into the name's");
         assert_eq!(s.mod_refs(n, right::SEND, -2), kr::SUCCESS);
         assert_eq!(srights(&s, n), 0);
-        assert_eq!(s.destruct(n, 0), kr::SUCCESS);
+        assert_eq!(s.destruct(n, 0, 0), kr::SUCCESS);
         assert!(s.get(n).is_none(), "nothing left under the name");
         assert_eq!(s.deallocate(n), kr::INVALID_NAME);
     }
@@ -1455,11 +1530,47 @@ mod tests {
     }
 
     #[test]
+    fn a_guarded_port_goes_only_for_its_guard() {
+        let mut s = space(1);
+        let n = s.allocate(None, 1, None).unwrap();
+        // No guard to give for a port that has none.
+        assert_eq!(s.destruct(n, 0, 7), kr::INVALID_ARGUMENT);
+        assert_eq!(s.unguard(n, 7, None), kr::INVALID_ARGUMENT);
+        assert_eq!(s.set_context(n, 5), kr::SUCCESS);
+        // Guarded, the guard is its context; it is guarded once.
+        assert_eq!(s.guard(n, 7), kr::SUCCESS);
+        assert_eq!(*s.receive_port(n).unwrap().context.lock().unwrap(), 7);
+        assert_eq!(s.guard(n, 8), kr::INVALID_ARGUMENT);
+        assert_eq!(s.set_context(n, 5), kr::INVALID_ARGUMENT);
+        // The receive right stays, whatever else is asked.
+        assert_eq!(s.mod_refs(n, right::RECEIVE, -1), kr::INVALID_RIGHT);
+        assert_eq!(s.destroy_name(n), kr::INVALID_RIGHT);
+        assert_eq!(s.destruct(n, 0, 8), kr::INVALID_ARGUMENT);
+        assert_eq!(s.mod_refs(n, right::SEND, -1), kr::SUCCESS);
+        assert!(s.receive_port(n).is_some());
+        // Another guard in its place, then none: it goes as any port.
+        assert_eq!(s.unguard(n, 8, Some(9)), kr::INVALID_ARGUMENT);
+        assert_eq!(s.unguard(n, 7, Some(9)), kr::SUCCESS);
+        assert_eq!(s.unguard(n, 7, None), kr::INVALID_ARGUMENT);
+        assert_eq!(s.destruct(n, 0, 9), kr::SUCCESS);
+        assert_eq!(s.guard(n, 1), kr::INVALID_NAME);
+        // A send right has nothing to guard.
+        let m = s.allocate(None, 1, None).unwrap();
+        let r = s.take(m, disp::COPY_SEND).unwrap().unwrap();
+        let mut other = space(2);
+        let o = other.insert(r);
+        assert_eq!(other.guard(o, 1), kr::INVALID_RIGHT);
+        assert_eq!(s.guard(m, 3), kr::SUCCESS);
+        assert_eq!(s.unguard(m, 3, None), kr::SUCCESS);
+        assert_eq!(s.destroy_name(m), kr::SUCCESS);
+    }
+
+    #[test]
     fn a_dead_port_sends_dead_names() {
         let mut s = space(1);
         let n = s.allocate(None, 1, None).unwrap();
         let r = s.take(n, disp::COPY_SEND).unwrap().unwrap();
-        assert_eq!(s.destruct(n, 0), kr::SUCCESS);
+        assert_eq!(s.destruct(n, 0, 0), kr::SUCCESS);
         let d = s.insert(r);
         assert_eq!(s.get(d).unwrap().type_bits(), ptype::DEAD_NAME);
     }
@@ -1470,7 +1581,7 @@ mod tests {
         let n = s.allocate(None, 1, None).unwrap();
         let r = s.take(n, disp::COPY_SEND).unwrap().unwrap();
         let listener = s.allocate(None, 0, None).unwrap();
-        assert_eq!(s.destruct(n, 0), kr::SUCCESS);
+        assert_eq!(s.destruct(n, 0, 0), kr::SUCCESS);
         let dead = s.insert(r);
         let once = |s: &mut Space| s.take(listener, disp::MAKE_SEND_ONCE).unwrap();
         // A dead-name request that doesn't ask for it (`sync` 0): refused.

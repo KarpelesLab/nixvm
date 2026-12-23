@@ -456,6 +456,15 @@ sends to: its owner may be gone before the request is made). These are
 Mach messages, so port sets, kqueues and libdispatch sources can receive
 them. Queues have no capacity limit yet.
 
+**Guards.** A guarded port's guard is its context (`mach_port_guard`,
+`mach_port_construct` with `MPO_CONTEXT_AS_GUARD`, read back by
+`mach_port_get_context`: libxpc keeps a connection's object there). While
+it is guarded its receive right goes only by `mach_port_destruct` with the
+guard: `mach_port_destroy` and `mach_port_mod_refs` are refused
+(`KERN_INVALID_RIGHT`), a wrong guard is `KERN_INVALID_ARGUMENT`, and so is
+setting its context. XNU also raises `EXC_GUARD` in the offender, which
+kills it by default; here the call only fails.
+
 ### Threads, waits and libdispatch
 
 `src/kernel/darwin/thread.rs`, `wait.rs`, `psynch.rs`, `workq.rs`,

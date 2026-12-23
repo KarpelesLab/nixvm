@@ -101,6 +101,9 @@ impl Kernel {
                 };
                 if let Some(p) = sp.receive_port(name) {
                     *p.context.lock().unwrap() = a[2];
+                    // MPO_CONTEXT_AS_GUARD.
+                    p.guarded
+                        .store(flags & 1 != 0, std::sync::atomic::Ordering::Release);
                 }
                 put32(mem, a[3], name)
             }
@@ -122,7 +125,8 @@ impl Kernel {
                 sp.mod_refs(a[1] as u32, a[2] & 0xffff_ffff, a[3] as i32)
             }),
             trap::MACH_PORT_DESTRUCT => {
-                self.darwin_port_op(cx, |sp| sp.destruct(a[1] as u32, a[2] as i32))
+                // (task, name, srdelta, guard)
+                self.darwin_port_op(cx, |sp| sp.destruct(a[1] as u32, a[2] as i32, a[3]))
             }
             trap::MACH_PORT_INSERT_RIGHT => self.darwin_port_op(cx, |sp| {
                 sp.insert_right(a[1] as u32, a[2] as u32, a[3] as u32)
@@ -137,15 +141,10 @@ impl Kernel {
             trap::MACH_PORT_EXTRACT_MEMBER => {
                 self.darwin_port_op(cx, |sp| sp.extract_member(a[1] as u32, a[2] as u32))
             }
-            trap::MACH_PORT_GUARD | trap::MACH_PORT_UNGUARD => {
-                // Guards aren't kept: the name must be there.
-                self.darwin_port_op(cx, |sp| {
-                    if sp.get(a[1] as u32).is_some() {
-                        ipc::kr::SUCCESS
-                    } else {
-                        ipc::kr::INVALID_NAME
-                    }
-                })
+            // (task, name, guard, strict), (task, name, guard)
+            trap::MACH_PORT_GUARD => self.darwin_port_op(cx, |sp| sp.guard(a[1] as u32, a[2])),
+            trap::MACH_PORT_UNGUARD => {
+                self.darwin_port_op(cx, |sp| sp.unguard(a[1] as u32, a[2], None))
             }
             trap::MACH_PORT_REQUEST_NOTIFICATION => {
                 // (task, name, msgid, sync, notify, notify_poly, previous *)
@@ -276,7 +275,7 @@ impl Kernel {
                 let name = space.lock().unwrap().insert_receive(ipc::Port::new_timer());
                 kr(u64::from(name))
             }
-            trap::MK_TIMER_DESTROY => self.darwin_port_op(cx, |sp| sp.destruct(a[0] as u32, 0)),
+            trap::MK_TIMER_DESTROY => self.darwin_port_op(cx, |sp| sp.destruct(a[0] as u32, 0, 0)),
             // (name, expire_time) and (name, flags, expire_time, leeway).
             trap::MK_TIMER_ARM | trap::MK_TIMER_ARM_LEEWAY => {
                 let at = if nr == trap::MK_TIMER_ARM { a[1] } else { a[2] };
