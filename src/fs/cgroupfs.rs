@@ -2163,18 +2163,13 @@ impl MountFs for CgroupFs {
         let n = &tree.nodes[&node];
         Some(match file {
             None => Attrs {
-                kind: NodeKind::Dir,
-                size: 0,
-                mode: 0o040_755,
                 uid: n.uid,
                 gid: n.gid,
-                atime: n.mtime,
-                mtime: n.mtime,
                 inode: CgroupTree::inode(node, None),
                 nlink: 2 + n.children.len() as u32,
-                rdev: 0,
-                dev: 0,
-                blocks: None,
+                // When a child cgroup was last made or removed (whole
+                // seconds are kept), as kernfs stamps a directory.
+                ..Attrs::at(NodeKind::Dir, 0o040_755, super::Time::secs(n.mtime))
             },
             Some(f) => {
                 let writable = tree.files(node).iter().any(|(x, w)| *x == f && *w);
@@ -2190,18 +2185,10 @@ impl MountFs for CgroupFs {
                 );
                 let (uid, gid) = if delegated { (n.uid, n.gid) } else { (0, 0) };
                 Attrs {
-                    kind: NodeKind::File,
-                    size: 0,
-                    mode,
                     uid,
                     gid,
-                    atime: n.mtime,
-                    mtime: n.mtime,
                     inode: CgroupTree::inode(node, Some(&f)),
-                    nlink: 1,
-                    rdev: 0,
-                    dev: 0,
-                    blocks: None,
+                    ..Attrs::at(NodeKind::File, mode, super::Time::secs(n.mtime))
                 }
             }
         })

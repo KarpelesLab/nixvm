@@ -575,8 +575,6 @@ impl DevFile {
             mode,
             uid: 0,
             gid: 0,
-            atime: 0,
-            mtime: 0,
             inode,
             nlink: 1,
             rdev,
@@ -586,6 +584,7 @@ impl DevFile {
                 6
             },
             blocks: None,
+            ..Attrs::synthetic()
         }
     }
 }

@@ -830,13 +830,12 @@ mod tests {
                 mode,
                 uid: 0,
                 gid: 0,
-                atime: 0,
-                mtime: 0,
                 inode,
                 nlink: 1,
                 rdev: 0,
                 dev: 0,
                 blocks: None,
+                ..Attrs::synthetic()
             })
         }
         fn read_at(&mut self, _rel: &str, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {

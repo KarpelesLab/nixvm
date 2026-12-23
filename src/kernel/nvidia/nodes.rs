@@ -60,13 +60,12 @@ impl MountFs for Tree {
             mode,
             uid: 0,
             gid: 0,
-            atime: 0,
-            mtime: 0,
             inode: self.base_inode + i as u64,
             nlink: 1,
             rdev: 0,
             dev: 0,
             blocks: None,
+            ..Attrs::synthetic()
         })
     }
 

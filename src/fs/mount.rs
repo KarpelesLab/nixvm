@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::{Attrs, DirEntry, MountFs, NodeKind};
+use super::{Atime, Attrs, DirEntry, MountFs, NodeKind};
 
 /// Most symlinks followed while resolving one path's directories (Linux's
 /// `MAXSYMLINKS`).
@@ -1916,6 +1916,64 @@ impl MountTable {
         fs.read_at(rel, off, buf)
     }
 
+    /// A guest's read of the file at `abs_path`: [`Self::read_at`], and the
+    /// file's access time brought up to date the way its mount says
+    /// ([`Self::atime_at`]), in the one lookup.
+    pub fn read_accessed(
+        &mut self,
+        abs_path: &str,
+        off: u64,
+        buf: &mut [u8],
+        noatime: bool,
+    ) -> io::Result<usize> {
+        let s = self.lookup(abs_path);
+        let r = &self.resolved[s];
+        let i = r.mount.ok_or_else(enoent)?;
+        let atime = self.atime_of(i, noatime);
+        self.fs_for_reader(i).read_accessed(&r.rel, off, buf, atime)
+    }
+
+    /// The guest read `abs_path` some way that didn't go through
+    /// [`Self::read_accessed`] — listed a directory, read a link, mapped a
+    /// file or read it from the page cache: its access time is brought up
+    /// to date as its mount says.
+    pub fn accessed(&mut self, abs_path: &str, noatime: bool) {
+        let s = self.lookup(abs_path);
+        let r = &self.resolved[s];
+        let Some(i) = r.mount else {
+            return;
+        };
+        let atime = self.atime_of(i, noatime);
+        if atime != Atime::Never {
+            self.fs_for_reader(i).accessed(&r.rel, atime);
+        }
+    }
+
+    /// How a read through mount `i` updates access times: `relatime`, as
+    /// Linux mounts by default and as every mount here is; not at all on a
+    /// read-only mount, or for a descriptor opened `O_NOATIME` (`noatime`).
+    fn atime_of(&self, i: usize, noatime: bool) -> Atime {
+        if noatime || self.mount_ref(i).read_only {
+            Atime::Never
+        } else {
+            Atime::Relative
+        }
+    }
+
+    /// The inode flags (`FS_*_FL`) of the node at `abs_path` (see
+    /// [`MountFs::get_flags`]): `ENOTTY` on a filesystem that keeps none.
+    pub fn get_flags(&mut self, abs_path: &str) -> io::Result<u32> {
+        let (mut fs, rel) = self.resolve(abs_path).ok_or_else(enoent)?;
+        fs.get_flags(rel)
+    }
+
+    /// Replace the inode flags of the node at `abs_path` (see
+    /// [`MountFs::set_flags`]); `EROFS` on a read-only mount.
+    pub fn set_flags(&mut self, abs_path: &str, flags: u32, bsd: Option<u32>) -> io::Result<()> {
+        let (mut fs, rel) = self.resolve_for_write(abs_path)?;
+        fs.set_flags(rel, flags, bsd)
+    }
+
     /// List the contents of the directory at `abs_path`.
     ///
     /// If `abs_path` is itself a mount point, this lists the mounted
@@ -2556,13 +2614,12 @@ mod tests {
                 mode: 0o755,
                 uid: 0,
                 gid: 0,
-                atime: 0,
-                mtime: 0,
                 inode: 0,
                 nlink: 1,
                 rdev: 0,
                 dev: 0,
                 blocks: None,
+                ..Attrs::synthetic()
             })
         }
 

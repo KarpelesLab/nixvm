@@ -6413,6 +6413,7 @@ impl Kernel {
                 i64::from(args[0] as i32),
                 args[1],
                 args[2],
+                args[3],
                 args[4],
                 mem,
             ),
@@ -8875,8 +8876,11 @@ impl Kernel {
         err(Errno::ESRCH)
     }
 
-    /// `statx(dirfd, path, flags, mask, buf)` — the modern `stat`. Fills the
-    /// basic-stats fields of `struct statx` from the resolved node's [`Attrs`].
+    /// `statx(dirfd, path, flags, mask, buf)` — the modern `stat`. Fills
+    /// `struct statx` from the resolved node's [`Attrs`]: the basic stats,
+    /// the birth time and attributes where the filesystem has them
+    /// ([`stat::encode_statx`]). A reserved bit in `mask` is `EINVAL`
+    /// (`STATX__RESERVED`).
     #[allow(clippy::too_many_arguments)]
     fn sys_statx(
         &self,
@@ -8885,6 +8889,7 @@ impl Kernel {
         dirfd: i64,
         path_ptr: u64,
         flags: u64,
+        mask: u64,
         buf: u64,
         mem: &mut GuestMemory,
     ) -> i64 {
@@ -8892,14 +8897,19 @@ impl Kernel {
         // AT_STATX_SYNC_TYPE field (FORCE_SYNC / DONT_SYNC — nothing to sync).
         const VALID_FLAGS: u64 = 0x100 | 0x800 | 0x1000 | 0x6000;
         const AT_STATX_SYNC_TYPE: u64 = 0x6000;
-        if flags & !VALID_FLAGS != 0 || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE {
+        const STATX_RESERVED: u64 = 0x8000_0000;
+        if flags & !VALID_FLAGS != 0
+            || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE
+            || mask & STATX_RESERVED != 0
+        {
             return err(Errno::EINVAL);
         }
-        let a = match self.stat_at(vfs, cx, dirfd, path_ptr, flags, mem) {
-            Ok(a) => a,
+        let (a, path) = match self.stat_at_path(vfs, cx, dirfd, path_ptr, flags, mem) {
+            Ok(found) => found,
             Err(e) => return e,
         };
-        let buf_bytes = stat::encode_statx(&a);
+        let mount_root = path.is_some_and(|p| vfs.is_mount_point(&p));
+        let buf_bytes = stat::encode_statx(&a, mask as u32, mount_root);
         if mem.write(buf, &buf_bytes).is_err() {
             return err(Errno::EFAULT);
         }
@@ -13010,13 +13020,12 @@ impl Kernel {
                 mode: 0o100_600,
                 uid: 0,
                 gid: 0,
-                atime: 0,
-                mtime: 0,
                 inode: (1 << 40) + (u64::from(pid.unsigned_abs()) << 8) + 7,
                 nlink: 1,
                 rdev: 0,
                 dev: 0,
                 blocks: None,
+                ..Attrs::synthetic()
             },
             // An NVIDIA node: a character device, the host's numbers.
             #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
@@ -13043,13 +13052,12 @@ impl Kernel {
                 mode: 0o100_600,
                 uid: 0,
                 gid: 0,
-                atime: 0,
-                mtime: 0,
                 inode: b.inode(),
                 nlink: 1,
                 rdev: 0,
                 dev: 0xd,
                 blocks: None,
+                ..Attrs::synthetic()
             },
             // A fence: an anonymous inode, as Linux's sync files are.
             #[cfg(feature = "gpu")]
@@ -13059,13 +13067,12 @@ impl Kernel {
                 mode: 0o600,
                 uid: 0,
                 gid: 0,
-                atime: 0,
-                mtime: 0,
                 inode: f.inode(),
                 nlink: 1,
                 rdev: 0,
                 dev: 0xe,
                 blocks: None,
+                ..Attrs::synthetic()
             },
             // A message queue is a regular file on the mqueue filesystem.
             Some(Fd::Mqueue { q, .. }) => Attrs {
@@ -13074,13 +13081,12 @@ impl Kernel {
                 mode: 0o100_600,
                 uid: 0,
                 gid: 0,
-                atime: 0,
-                mtime: 0,
                 inode: 0x4d51_0000 + *q as u64,
                 nlink: 1,
                 rdev: 0,
                 dev: 0,
                 blocks: None,
+                ..Attrs::synthetic()
             },
             None => return Err(err(Errno::EBADF)),
         })
@@ -13100,6 +13106,21 @@ impl Kernel {
         flags: u64,
         mem: &GuestMemory,
     ) -> Result<Attrs, i64> {
+        self.stat_at_path(vfs, cx, dirfd, pathptr, flags, mem)
+            .map(|(a, _)| a)
+    }
+
+    /// [`Self::stat_at`], with the path the node was found at when it is
+    /// one of a mounted filesystem's (a pipe or a socket has none).
+    fn stat_at_path(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        dirfd: i64,
+        pathptr: u64,
+        flags: u64,
+        mem: &GuestMemory,
+    ) -> Result<(Attrs, Option<String>), i64> {
         const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
         const AT_EMPTY_PATH: u64 = 0x1000;
         let rel = if pathptr == 0 && flags & AT_EMPTY_PATH != 0 {
@@ -13112,22 +13133,25 @@ impl Kernel {
                 return Err(err(Errno::ENOENT));
             }
             if dirfd == AT_FDCWD {
-                return vfs.stat(&cx.cur.cwd).ok_or_else(|| err(Errno::ENOENT));
+                let a = vfs.stat(&cx.cur.cwd).ok_or_else(|| err(Errno::ENOENT))?;
+                return Ok((a, Some(cx.cur.cwd.clone())));
             }
-            return Self::fd_attrs(vfs, cx, dirfd as i32);
+            let path = match cx.cur.fds.get(dirfd as i32) {
+                Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Some(path.clone()),
+                _ => None,
+            };
+            return Self::fd_attrs(vfs, cx, dirfd as i32).map(|a| (a, path));
         }
         // A trailing slash makes the last component a directory to look up,
         // so a symlink there is followed even by lstat (see `lookup_at`):
         // `lstat("link-to-dir/")` is the directory. Wine stats its
         // `dosdevices/c:/` that way.
         let abs = self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0)?;
-        vfs.stat(&abs).ok_or_else(|| {
-            if self.has_nondir_component(vfs, &abs) {
-                err(Errno::ENOTDIR)
-            } else {
-                err(Errno::ENOENT)
-            }
-        })
+        match vfs.stat(&abs) {
+            Some(a) => Ok((a, Some(abs))),
+            None if self.has_nondir_component(vfs, &abs) => Err(err(Errno::ENOTDIR)),
+            None => Err(err(Errno::ENOENT)),
+        }
     }
 
     /// `newfstatat(dirfd, path, statbuf, flags)`.

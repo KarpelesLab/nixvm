@@ -480,13 +480,12 @@ impl SndFile {
             mode: 0o020_660,
             uid: 0,
             gid: 0,
-            atime: 0,
-            mtime: 0,
             inode: 0x4456_f300 + minor,
             nlink: 1,
             rdev: makedev(SOUND_MAJOR, minor),
             dev: 6,
             blocks: None,
+            ..Attrs::synthetic()
         }
     }
 }

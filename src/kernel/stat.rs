@@ -29,9 +29,11 @@ pub fn makedev(major: u64, minor: u64) -> u64 {
 
 /// The guest's `struct stat` for `attrs`, in `arch`'s layout (arm64: 128
 /// bytes; x86-64: 144). The tail — `st_size`(48), `st_blksize`(56),
-/// `st_blocks`(64) and the three timestamps (72/88/104) — happens to coincide
-/// between the two; only the `st_nlink`/`st_mode`/`st_uid`/`st_gid`/`st_rdev`
-/// block differs.
+/// `st_blocks`(64) and the three timestamps, each seconds then nanoseconds
+/// (72/88/104) — happens to coincide between the two; only the
+/// `st_nlink`/`st_mode`/`st_uid`/`st_gid`/`st_rdev` block differs. The 32-bit
+/// layouts (`stat64`, the old `stat`) are made from this one
+/// (`abi::arch::{arm, i386}`), nanoseconds included.
 pub fn encode_stat(attrs: &Attrs, arch: Arch) -> Vec<u8> {
     let len = match arch {
         Arch::Aarch64 => 128,
@@ -68,31 +70,58 @@ pub fn encode_stat(attrs: &Attrs, arch: Arch) -> Vec<u8> {
     // st_blocks (512-byte units): what the backend holds, or the size in whole
     // 4 KiB pages (= 8 × 512-byte blocks) — what `du`/`ls -s` see.
     put64(&mut b, 64, attrs.st_blocks());
-    put64(&mut b, 72, attrs.atime as u64); // st_atime
-    put64(&mut b, 88, attrs.mtime as u64); // st_mtime
-    put64(&mut b, 104, attrs.mtime as u64); // st_ctime (tracks mtime here)
+    for (off, t) in [(72, attrs.atime), (88, attrs.mtime), (104, attrs.ctime)] {
+        put64(&mut b, off, t.sec as u64); // st_atime, st_mtime, st_ctime
+        put64(&mut b, off + 8, u64::from(t.nsec)); // st_*time_nsec
+    }
     b
 }
 
+/// `statx`'s `STATX_BASIC_STATS`: type|mode|nlink|uid|gid|atime|mtime|ctime|
+/// ino|size|blocks, which every filesystem here fills.
+pub const STATX_BASIC_STATS: u32 = 0x7ff;
+/// `STATX_BTIME`: the birth time.
+pub const STATX_BTIME: u32 = 0x800;
+/// `STATX_ATTR_MOUNT_ROOT`: the node is the root of a mount.
+pub const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
+
 /// The 256-byte `struct statx` for `attrs` — the modern arch-neutral stat
-/// (glibc's `fstatat`/`stat` go through this on recent systems). Only the
-/// `STATX_BASIC_STATS` fields are filled; `stx_mask` reports which are valid.
-pub fn encode_statx(attrs: &Attrs) -> [u8; 256] {
-    /// `STATX_BASIC_STATS`: type|mode|nlink|uid|gid|atime|mtime|ctime|ino|
-    /// size|blocks (the fields this fills).
-    const STATX_BASIC_STATS: u32 = 0x7ff;
+/// (glibc's `fstatat`/`stat` go through this on recent systems), answering a
+/// request for `request` (`statx`'s mask argument).
+///
+/// As Linux fills it: the basic stats whatever was asked (`generic_fillattr`);
+/// the birth time only when asked for and only where the filesystem has one
+/// (`STATX_BTIME` is then in `stx_mask`, as tmpfs and ext4 set it); the
+/// attributes a filesystem with inode flags supports in `stx_attributes_mask`
+/// with the ones set in `stx_attributes`, plus `STATX_ATTR_MOUNT_ROOT`
+/// (always supported) when `mount_root`.
+pub fn encode_statx(attrs: &Attrs, request: u32, mount_root: bool) -> [u8; 256] {
+    use crate::fs::flags;
     let mut b = [0u8; 256];
     let put16 = |b: &mut [u8; 256], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
     let put32 = |b: &mut [u8; 256], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
     let put64 = |b: &mut [u8; 256], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
     // One `struct statx_timestamp { s64 tv_sec; u32 tv_nsec; s32 pad }`.
-    let put_ts = |b: &mut [u8; 256], o: usize, secs: i64| {
-        b[o..o + 8].copy_from_slice(&secs.to_le_bytes());
+    let put_ts = |b: &mut [u8; 256], o: usize, t: crate::fs::Time| {
+        b[o..o + 8].copy_from_slice(&t.sec.to_le_bytes());
+        b[o + 8..o + 12].copy_from_slice(&t.nsec.to_le_bytes());
     };
 
-    put32(&mut b, 0, STATX_BASIC_STATS); // stx_mask
+    let btime = attrs.btime.filter(|_| request & STATX_BTIME != 0);
+    let mask = STATX_BASIC_STATS | if btime.is_some() { STATX_BTIME } else { 0 };
+    put32(&mut b, 0, mask); // stx_mask
     put32(&mut b, 4, 4096); // stx_blksize
-    // stx_attributes @8 = 0
+    let mut attributes = flags::statx_attributes(attrs.flags);
+    // What the filesystem could say: the three flags, where it keeps flags
+    // (tmpfs and what's over it; a birth time tells those apart here).
+    let mut attributes_mask = STATX_ATTR_MOUNT_ROOT;
+    if attrs.btime.is_some() || attributes != 0 {
+        attributes_mask |= flags::statx_attributes(u32::MAX);
+    }
+    if mount_root {
+        attributes |= STATX_ATTR_MOUNT_ROOT;
+    }
+    put64(&mut b, 8, attributes); // stx_attributes
     put32(&mut b, 16, attrs.nlink); // stx_nlink
     put32(&mut b, 20, attrs.uid); // stx_uid
     put32(&mut b, 24, attrs.gid); // stx_gid
@@ -100,10 +129,12 @@ pub fn encode_statx(attrs: &Attrs) -> [u8; 256] {
     put64(&mut b, 32, attrs.inode); // stx_ino
     put64(&mut b, 40, attrs.size); // stx_size
     put64(&mut b, 48, attrs.st_blocks()); // stx_blocks
-    // stx_attributes_mask @56 = 0
+    put64(&mut b, 56, attributes_mask); // stx_attributes_mask
     put_ts(&mut b, 64, attrs.atime); // stx_atime
-    put_ts(&mut b, 80, attrs.mtime); // stx_btime
-    put_ts(&mut b, 96, attrs.mtime); // stx_ctime
+    if let Some(t) = btime {
+        put_ts(&mut b, 80, t); // stx_btime
+    }
+    put_ts(&mut b, 96, attrs.ctime); // stx_ctime
     put_ts(&mut b, 112, attrs.mtime); // stx_mtime
     // stx_rdev_major/minor @128/132, stx_dev_major/minor @136/140.
     let rdev = attrs.rdev;
@@ -168,13 +199,12 @@ pub fn char_device_attrs() -> Attrs {
         mode: S_IFCHR | 0o620,
         uid: 0,
         gid: 0,
-        atime: 0,
-        mtime: 0,
         inode: 0,
         nlink: 1,
         rdev: 0,
         dev: 0,
         blocks: None,
+        ..Attrs::synthetic()
     }
 }
 
@@ -186,13 +216,12 @@ pub fn fifo_attrs() -> Attrs {
         mode: S_IFIFO | 0o600,
         uid: 0,
         gid: 0,
-        atime: 0,
-        mtime: 0,
         inode: 0,
         nlink: 1,
         rdev: 0,
         dev: 0,
         blocks: None,
+        ..Attrs::synthetic()
     }
 }
 
@@ -204,13 +233,12 @@ pub fn socket_attrs() -> Attrs {
         mode: S_IFSOCK | 0o777,
         uid: 0,
         gid: 0,
-        atime: 0,
-        mtime: 0,
         inode: 0,
         nlink: 1,
         rdev: 0,
         dev: 0,
         blocks: None,
+        ..Attrs::synthetic()
     }
 }
 
@@ -309,13 +337,12 @@ mod tests {
             mode: 0o100_644,
             uid: 0,
             gid: 0,
-            atime: 0,
-            mtime: 0,
             inode: 42,
             nlink: 1,
             rdev: 0,
             dev: 0,
             blocks: None,
+            ..Attrs::synthetic()
         };
         let b = encode_stat(&attrs, Arch::Aarch64);
         assert_eq!(u64::from_le_bytes(b[8..16].try_into().unwrap()), 42); // st_ino
@@ -331,13 +358,12 @@ mod tests {
             mode: S_IFCHR | 0o666,
             uid: 0,
             gid: 0,
-            atime: 0,
-            mtime: 0,
             inode: 7,
             nlink: 1,
             rdev: makedev(1, 3), // /dev/null
             dev: 0,
             blocks: None,
+            ..Attrs::synthetic()
         };
         let b = encode_stat(&attrs, Arch::Aarch64);
         // st_rdev sits at offset 32 and must round-trip the attrs value.
@@ -356,13 +382,12 @@ mod tests {
             mode: 0o100_755,
             uid: 3,
             gid: 4,
-            atime: 0,
-            mtime: 0,
             inode: 42,
             nlink: 2,
             rdev: 0,
             dev: 0,
             blocks: None,
+            ..Attrs::synthetic()
         };
         let b = encode_stat(&attrs, Arch::X86_64);
         assert_eq!(b.len(), 144, "x86-64 struct stat is 144 bytes");

@@ -496,13 +496,12 @@ impl MountFs for SysFs {
                 mode,
                 uid: 0,
                 gid: 0,
-                atime: 0,
-                mtime: 0,
                 inode: Self::disk_inode(rel),
                 nlink: 1,
                 rdev: 0,
                 dev: 0,
                 blocks: None,
+                ..Attrs::synthetic()
             });
         }
         let node = self.tree.get(rel)?;
@@ -519,13 +518,12 @@ impl MountFs for SysFs {
             mode,
             uid: 0,
             gid: 0,
-            atime: 0,
-            mtime: 0,
             inode: node.inode(),
             nlink: 1,
             rdev: 0,
             dev: 0,
             blocks: None,
+            ..Attrs::synthetic()
         })
     }
 

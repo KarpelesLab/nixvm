@@ -31,7 +31,7 @@ use fstool::block::{BlockDevice, FileBackend, MemoryBackend};
 use fstool::fs::{EntryKind, FileMeta, FileSource, Filesystem, OpenFlags, ext, squashfs};
 use fstool::repack;
 
-use super::{Attrs, DirEntry, MountFs, NodeKind, SetTime};
+use super::{Attrs, DirEntry, MountFs, NodeKind, SetTime, Time};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod qcow2;
@@ -582,8 +582,15 @@ impl MountFs for FsToolMount {
             mode: type_bits(kind) | (u32::from(a.mode) & 0o7_777),
             uid: a.uid,
             gid: a.gid,
-            atime: i64::from(a.atime),
-            mtime: i64::from(a.mtime),
+            // fstool gives whole seconds for the three times, and neither a
+            // birth time nor inode flags (ext4 has both on disk; squashfs
+            // has only the modification time, which it gives for all three).
+            atime: Time::secs(i64::from(a.atime)),
+            mtime: Time::secs(i64::from(a.mtime)),
+            ctime: Time::secs(i64::from(a.ctime)),
+            btime: None,
+            flags: 0,
+            bsd_flags: 0,
             inode: u64::from(a.inode),
             nlink: a.nlink,
             rdev: u64::from(a.rdev),

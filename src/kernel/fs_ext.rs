@@ -2288,7 +2288,7 @@ mod slash_tests {
             t.sys(Sysno::Utimensat, [FD, p, BUF, AT_SYMLINK_NOFOLLOW, 0, 0]),
             0
         );
-        let mtime = |t: &T, p: &str| t.k.vfs.lock().unwrap().stat(p).unwrap().mtime;
+        let mtime = |t: &T, p: &str| t.k.vfs.lock().unwrap().stat(p).unwrap().mtime.sec;
         assert_eq!(mtime(&t, "/d"), 77_777);
         assert_ne!(mtime(&t, "/ld"), 77_777);
         let p = t.path("/lf/");

@@ -69,7 +69,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::protect::{Op, Protected};
-use super::{Attrs, DirEntry, IoctlHandler, MountFs, NodeKind, PageSource, SetTime};
+use super::{Attrs, DirEntry, IoctlHandler, MountFs, NodeKind, PageSource, SetTime, Time};
 use crate::limits::Quota;
 
 mod host;
@@ -942,6 +942,24 @@ impl Passthrough {
         }
     }
 
+    /// `rel` open for its flags to be read or set: a regular file or a
+    /// directory, the only nodes that have any (on anything else the same
+    /// request number is its driver's, and `ENOTTY` here).
+    #[cfg(any(target_os = "linux", nixvm_linux))]
+    fn open_flagged(&self, rel: &str) -> io::Result<fs::File> {
+        let file = if Self::split_rel(rel)?.is_empty() {
+            fs::File::from(self.root_fd()?)
+        } else {
+            fs::File::from(self.open_read(rel)?.0)
+        };
+        let kind = file.metadata()?.file_type();
+        if kind.is_file() || kind.is_dir() {
+            Ok(file)
+        } else {
+            Err(super::meta::enotty())
+        }
+    }
+
     fn mkdir_entry(&mut self, rel: &str, mode: u32) -> io::Result<()> {
         self.deny_if_ro()?;
         let (parent, name) = self.resolve(rel, false, false)?;
@@ -1568,6 +1586,11 @@ fn kind_of_mode(mode: u32) -> NodeKind {
     }
 }
 
+/// A host `st_*tim` as a [`Time`].
+fn host_time(sec: i64, nsec: i64) -> Time {
+    Time::new(sec, nsec.clamp(0, 999_999_999) as u32)
+}
+
 fn attrs_of(m: &fs::Metadata) -> Attrs {
     Attrs {
         kind: kind_of(m),
@@ -1575,8 +1598,15 @@ fn attrs_of(m: &fs::Metadata) -> Attrs {
         mode: m.mode(),
         uid: m.uid(),
         gid: m.gid(),
-        atime: m.atime(),
-        mtime: m.mtime(),
+        // The host's own, to the nanosecond; the birth time where its
+        // filesystem records one and the host says so (`statx` on Linux).
+        atime: host_time(m.atime(), m.atime_nsec()),
+        mtime: host_time(m.mtime(), m.mtime_nsec()),
+        ctime: host_time(m.ctime(), m.ctime_nsec()),
+        btime: m.created().ok().map(Time::from),
+        // Read on request ([`MountFs::get_flags`]): the host enforces them.
+        flags: 0,
+        bsd_flags: 0,
         inode: m.ino(),
         nlink: m.nlink() as u32,
         rdev: m.rdev(),
@@ -1848,6 +1878,27 @@ impl MountFs for Passthrough {
         let (parent, name) = self.resolve(rel, false, false)?;
         let cname = cstr(&name)?;
         raw_fchmodat(parent.as_raw_fd(), &cname, mode)
+    }
+
+    /// The host file's own flags (`FS_IOC_GETFLAGS` on a Linux host), where
+    /// its filesystem keeps any.
+    #[cfg(any(target_os = "linux", nixvm_linux))]
+    fn get_flags(&mut self, rel: &str) -> io::Result<u32> {
+        host::get_flags(&self.open_flagged(rel)?).map_err(normalize_errno)
+    }
+
+    /// Set on the host file, by the host's rules: its filesystem refuses a
+    /// flag it doesn't keep, and its kernel one the user nixvm runs as may
+    /// not set (immutable and append-only need `CAP_LINUX_IMMUTABLE` there
+    /// — so a guest sets only what that user could clear again). Never on a
+    /// read-only mapping or a protected path.
+    #[cfg(any(target_os = "linux", nixvm_linux))]
+    fn set_flags(&mut self, rel: &str, flags: u32, _bsd: Option<u32>) -> io::Result<()> {
+        self.deny_if_ro()?;
+        // Followed, as the open below follows: the check is on the node
+        // the flags would land on.
+        self.guard(Op::Attr, rel, true, false)?;
+        host::set_flags(&self.open_flagged(rel)?, flags).map_err(normalize_errno)
     }
 
     fn set_owner(&mut self, rel: &str, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
@@ -2796,6 +2847,105 @@ mod tests {
         pt.unlink("d/child.txt").unwrap();
         pt.rmdir("d").unwrap();
         assert!(pt.stat("d").is_none());
+    }
+
+    #[test]
+    fn times_are_the_hosts_to_the_nanosecond_both_ways() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new("times");
+        let mut pt = Passthrough::new(tmp.0.clone());
+        pt.create("f", 0o644).unwrap();
+        let made = pt.stat("f").unwrap();
+        assert_eq!(made.mtime, made.ctime);
+        let at = |sec, nsec| SetTime::Set { sec, nsec };
+        pt.set_times("f", at(1_000, 123_456_789), at(2_000, 987_654_321))
+            .unwrap();
+        // The guest sees what it set, and so does the host.
+        let a = pt.stat("f").unwrap();
+        assert_eq!(a.atime, Time::new(1_000, 123_456_789));
+        assert_eq!(a.mtime, Time::new(2_000, 987_654_321));
+        assert!(a.ctime >= made.ctime, "setting times is a status change");
+        let m = fs::metadata(tmp.0.join("f")).unwrap();
+        assert_eq!((m.atime(), m.atime_nsec()), (1_000, 123_456_789));
+        assert_eq!((m.mtime(), m.mtime_nsec()), (2_000, 987_654_321));
+        assert_eq!(a.ctime, Time::new(m.ctime(), m.ctime_nsec() as u32));
+        // The birth time is the host's, where its filesystem has one: it
+        // doesn't move with the others.
+        if let Some(born) = a.btime {
+            assert_eq!(Some(born), made.btime);
+            assert!(born <= made.ctime);
+        }
+        // One field left alone, the other set to now.
+        pt.set_times("f", SetTime::Omit, SetTime::Now).unwrap();
+        let b = pt.stat("f").unwrap();
+        assert_eq!(b.atime, a.atime);
+        assert!(b.mtime > a.mtime);
+        // A nanosecond count that isn't one is refused, as the host's
+        // `utimensat` would.
+        let bad = pt.set_times("f", at(1, 1_000_000_000), SetTime::Omit);
+        assert_eq!(bad.unwrap_err().raw_os_error(), Some(22));
+    }
+
+    /// Inode flags go to the host, which decides; where its filesystem keeps
+    /// none (or this isn't a Linux host) there are none to read.
+    #[test]
+    #[cfg(any(target_os = "linux", nixvm_linux))]
+    fn inode_flags_are_the_hosts() {
+        use crate::fs::flags;
+        let tmp = TempDir::new("flags");
+        let mut pt = Passthrough::new(tmp.0.clone()).protect(["kept"]);
+        pt.create("f", 0o644).unwrap();
+        pt.create("kept", 0o644).unwrap_err();
+        fs::write(tmp.0.join("kept"), b"x").unwrap();
+        pt.symlink("f", "link").unwrap();
+        pt.mknod("fifo", 0o010_644).unwrap();
+        let before = match pt.get_flags("f") {
+            Ok(flags) => flags,
+            // ENOTTY, EOPNOTSUPP: this host's temporary directory keeps none.
+            Err(e) if matches!(e.raw_os_error(), Some(25 | 95)) => {
+                eprintln!("skipping: no inode flags on {}", tmp.0.display());
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(before & (flags::IMMUTABLE | flags::APPEND), 0);
+        // What its owner may set is set on the host, and read back from it.
+        pt.set_flags("f", before | flags::NODUMP, None).unwrap();
+        assert_eq!(pt.get_flags("f").unwrap(), before | flags::NODUMP);
+        assert_eq!(pt.get_flags("link").unwrap(), before | flags::NODUMP);
+        pt.set_flags("f", before, None).unwrap();
+        // A directory has them; a FIFO doesn't (the request would be its
+        // driver's on a device), and nothing is asked of it.
+        pt.get_flags("").unwrap();
+        assert_eq!(pt.get_flags("fifo").unwrap_err().raw_os_error(), Some(25));
+        assert_eq!(
+            pt.set_flags("fifo", flags::NODUMP, None)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(25)
+        );
+        // Immutable is the host's to refuse: the user the tests run as may
+        // not set it (unless it holds CAP_LINUX_IMMUTABLE, when it may also
+        // clear it).
+        match pt.set_flags("f", before | flags::IMMUTABLE, None) {
+            Err(e) => assert_eq!(e.raw_os_error(), Some(1)),
+            Ok(()) => pt.set_flags("f", before, None).unwrap(),
+        }
+        // A protected path's flags don't change, through a link either.
+        pt.unlink("link").unwrap();
+        pt.symlink("kept", "link").unwrap();
+        for name in ["kept", "link"] {
+            assert!(
+                pt.set_flags(name, before | flags::NODUMP, None).is_err(),
+                "{name}"
+            );
+        }
+        assert_eq!(pt.get_flags("kept").unwrap(), before);
+        // Nor anything's on a read-only mapping.
+        let mut ro = Passthrough::read_only(tmp.0.clone());
+        assert_eq!(ro.get_flags("f").unwrap(), before);
+        let refused = ro.set_flags("f", before | flags::NODUMP, None);
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(30));
     }
 
     #[test]

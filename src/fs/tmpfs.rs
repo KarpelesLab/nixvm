@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 
-use super::{Attrs, DirEntry, MountFs, NodeKind, PageStore, SetTime};
+use super::{Atime, Attrs, DirEntry, MountFs, NodeKind, PageStore, SetTime, Time, flags};
 use crate::limits::Quota;
 
 #[cfg(any(unix, nixvm_linux))]
@@ -32,18 +32,75 @@ const S_IFIFO: u32 = 0o010_000;
 const S_IFSOCK: u32 = 0o140_000;
 
 /// Per-node metadata common to every node kind: identity, owner, the
-/// access/modification timestamps `utimensat`/`chown` mutate, and the node's
-/// extended attributes. Living with the node (or, for a regular file, its
-/// inode), the attributes follow it through a `rename` and vanish with it —
-/// the inode semantics a path-keyed side table would get wrong.
+/// timestamps, the inode flags `chattr` sets, and the node's extended
+/// attributes. Living with the node (or, for a regular file, its inode), the
+/// attributes follow it through a `rename` and vanish with it — the inode
+/// semantics a path-keyed side table would get wrong.
 #[derive(Debug)]
 struct Meta {
     inode: u64,
     uid: u32,
     gid: u32,
-    atime: i64,
-    mtime: i64,
+    atime: Time,
+    mtime: Time,
+    ctime: Time,
+    /// When the node was made (`stx_btime`, Linux's `i_crtime`); `None` for
+    /// one restored from a snapshot that didn't record it.
+    btime: Option<Time>,
+    /// Inode flags (`FS_*_FL`, see [`flags`]).
+    flags: u32,
+    /// The Darwin `st_flags` word a Darwin task set, kept whole.
+    bsd_flags: u32,
+    /// Somebody has looked at the times since they last changed: the next
+    /// change must show a later one ([`Time::past`]).
+    seen: bool,
     xattrs: BTreeMap<String, Vec<u8>>,
+}
+
+impl Meta {
+    /// A new node's, made at `now` in a directory with flags `dir_flags`
+    /// (which it takes the inherited ones of, as `shmem_get_inode` does).
+    fn new(inode: u64, now: Time, dir_flags: u32) -> Self {
+        Self {
+            inode,
+            uid: 0,
+            gid: 0,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            btime: Some(now),
+            flags: dir_flags & flags::TMPFS_INHERITED,
+            bsd_flags: 0,
+            seen: false,
+            xattrs: BTreeMap::new(),
+        }
+    }
+
+    /// The node itself changed at `now` (mode, owner, links, attributes):
+    /// its status-change time, which is returned.
+    fn changed(&mut self, now: Time) -> Time {
+        let t = now.past(self.ctime, self.seen);
+        self.seen = false;
+        self.ctime = t;
+        t
+    }
+
+    /// Its contents changed at `now` (a file written, a name made in or
+    /// removed from a directory): modification and status-change times.
+    fn modified(&mut self, now: Time) {
+        self.mtime = self.changed(now);
+    }
+
+    /// It was read at `now`: the access time, if `atime` says it changes and
+    /// the node isn't `FS_NOATIME_FL`.
+    fn read(&mut self, atime: Atime) {
+        if atime == Atime::Never || self.flags & flags::NOATIME != 0 {
+            return;
+        }
+        if let Some(t) = atime.update(self.atime, self.mtime, self.ctime, Time::now()) {
+            self.atime = t;
+        }
+    }
 }
 
 /// A regular file's inode: shared by every name hard-linked to it.
@@ -399,14 +456,8 @@ impl TmpFs {
         nodes.insert(
             String::new(),
             Node::Dir {
-                meta: Meta {
-                    inode: 1,
-                    uid: 0,
-                    gid: 0,
-                    atime: 0,
-                    mtime: 0,
-                    xattrs: BTreeMap::new(),
-                },
+                // Made with the filesystem, as Linux's is at mount.
+                meta: Meta::new(1, Time::now(), 0),
                 // A fresh tmpfs's root is world-writable and sticky, as Linux's.
                 mode: 0o1777,
             },
@@ -454,8 +505,14 @@ impl TmpFs {
             mode,
             uid: m.uid,
             gid: m.gid,
-            atime: m.atime,
-            mtime: m.mtime,
+            atime: m.atime.sec,
+            mtime: m.mtime.sec,
+            atime_nsec: m.atime.nsec,
+            mtime_nsec: m.mtime.nsec,
+            ctime: Some((m.ctime.sec, m.ctime.nsec)),
+            btime: m.btime.map(|t| (t.sec, t.nsec)),
+            flags: m.flags,
+            bsd_flags: m.bsd_flags,
             xattrs: xattrs(m),
             ..FsNode::default()
         };
@@ -509,17 +566,29 @@ impl TmpFs {
     ) -> Result<Self, String> {
         let mut fs = Self::new();
         fs.nodes.clear();
-        let meta = |n: &crate::snapshot::image::FsNode| Meta {
-            inode: n.ino,
-            uid: n.uid,
-            gid: n.gid,
-            atime: n.atime,
-            mtime: n.mtime,
-            xattrs: n
-                .xattrs
-                .iter()
-                .map(|(k, v)| (k.clone(), v.0.clone()))
-                .collect(),
+        // A snapshot from before these were kept has whole seconds, no
+        // status-change time (it was reported as the modification time), no
+        // birth time and no flags.
+        let time = |sec: i64, nsec: u32| Time::new(sec, nsec.min(999_999_999));
+        let meta = |n: &crate::snapshot::image::FsNode| {
+            let mtime = time(n.mtime, n.mtime_nsec);
+            Meta {
+                inode: n.ino,
+                uid: n.uid,
+                gid: n.gid,
+                atime: time(n.atime, n.atime_nsec),
+                mtime,
+                ctime: n.ctime.map_or(mtime, |(s, ns)| time(s, ns)),
+                btime: n.btime.map(|(s, ns)| time(s, ns)),
+                flags: n.flags,
+                bsd_flags: n.bsd_flags,
+                seen: false,
+                xattrs: n
+                    .xattrs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.0.clone()))
+                    .collect(),
+            }
         };
         for n in nodes {
             let node = match n.kind.as_str() {
@@ -645,22 +714,36 @@ impl TmpFs {
         i
     }
 
-    /// A fresh `Meta` for a newly created node: owned by root, timestamps now.
-    fn new_meta(&mut self) -> Meta {
-        let now = now_ts();
-        Meta {
-            inode: self.alloc_inode(),
-            uid: 0,
-            gid: 0,
-            atime: now,
-            mtime: now,
-            xattrs: BTreeMap::new(),
+    /// A fresh `Meta` for a node being made at `now` in the directory with
+    /// flags `dir_flags`: owned by root, every timestamp `now`.
+    fn new_meta(&mut self, now: Time, dir_flags: u32) -> Meta {
+        Meta::new(self.alloc_inode(), now, dir_flags)
+    }
+
+    /// Whether a name may be made at `rel`, whose parent is a directory
+    /// ([`Self::require_parent`]): not in an immutable one. The parent's
+    /// flags.
+    fn may_create_in(&self, rel: &str) -> io::Result<u32> {
+        let dir = self.dir_flags(rel);
+        flags::may_create(dir)?;
+        Ok(dir)
+    }
+
+    /// The flags of `rel`'s parent directory.
+    fn dir_flags(&self, rel: &str) -> u32 {
+        self.meta_of(Self::parent_of(rel)).map_or(0, |m| m.flags)
+    }
+
+    /// A name was made in or removed from `rel`'s parent directory at `now`.
+    fn dir_changed(&mut self, rel: &str, now: Time) {
+        if let Some(Node::Dir { meta, .. }) = self.nodes.get_mut(Self::parent_of(rel)) {
+            meta.modified(now);
         }
     }
 
     /// Create a fresh regular-file inode with one link and return its number.
-    fn new_file(&mut self, mode: u32) -> u64 {
-        let meta = self.new_meta();
+    fn new_file(&mut self, mode: u32, now: Time, dir_flags: u32) -> u64 {
+        let meta = self.new_meta(now, dir_flags);
         let ino = meta.inode;
         let paged = self
             .pages
@@ -835,12 +918,6 @@ fn enodata() -> io::Error {
     io::Error::from_raw_os_error(61)
 }
 
-/// Current wall-clock time as Unix seconds, for `mtime` on write
-/// (wasm32-safe — see [`crate::clock`]).
-fn now_ts() -> i64 {
-    crate::clock::now_unix().as_secs() as i64
-}
-
 impl MountFs for TmpFs {
     #[cfg(any(unix, nixvm_linux))]
     fn attach_tmp_pool(&mut self, pool: &Arc<TmpPool>) {
@@ -927,7 +1004,9 @@ impl MountFs for TmpFs {
                 (NodeKind::Symlink, S_IFLNK | 0o777, target.len() as u64, 1)
             }
         };
-        let meta = self.meta_of(rel)?;
+        let meta = self.meta_of_mut(rel)?;
+        // The times have been seen: the next change shows a later one.
+        meta.seen = true;
         Some(Attrs {
             kind,
             size,
@@ -936,6 +1015,10 @@ impl MountFs for TmpFs {
             gid: meta.gid,
             atime: meta.atime,
             mtime: meta.mtime,
+            ctime: meta.ctime,
+            btime: meta.btime,
+            flags: meta.flags,
+            bsd_flags: meta.bsd_flags,
             inode: meta.inode,
             nlink,
             rdev: 0,
@@ -970,6 +1053,52 @@ impl MountFs for TmpFs {
             Some(_) => Err(io::Error::from_raw_os_error(21)), // EISDIR
             None => Err(enoent()),
         }
+    }
+
+    fn read_accessed(
+        &mut self,
+        rel: &str,
+        off: u64,
+        buf: &mut [u8],
+        atime: Atime,
+    ) -> io::Result<usize> {
+        match self.nodes.get(rel) {
+            Some(Node::File { ino }) => {
+                let f = self.files.get_mut(ino).ok_or_else(enoent)?;
+                f.meta.read(atime);
+                if let Some((id, store)) = &f.paged {
+                    return Ok(store.read(*id, off, buf));
+                }
+                Ok(f.data.read(off, buf))
+            }
+            Some(_) => Err(eisdir()),
+            None => Err(enoent()),
+        }
+    }
+
+    fn accessed(&mut self, rel: &str, atime: Atime) {
+        if let Some(meta) = self.meta_of_mut(rel) {
+            meta.read(atime);
+        }
+    }
+
+    fn get_flags(&mut self, rel: &str) -> io::Result<u32> {
+        Ok(self.meta_of(rel).ok_or_else(enoent)?.flags)
+    }
+
+    /// As `shmem_fileattr_set`: only the flags tmpfs has can be set (any
+    /// other is `EOPNOTSUPP`), and the change is a status change.
+    fn set_flags(&mut self, rel: &str, new: u32, bsd: Option<u32>) -> io::Result<()> {
+        if new & !flags::TMPFS_MODIFIABLE != 0 {
+            return Err(eopnotsupp());
+        }
+        let meta = self.meta_of_mut(rel).ok_or_else(enoent)?;
+        meta.flags = (meta.flags & !flags::TMPFS_MODIFIABLE) | new;
+        if let Some(bsd) = bsd {
+            meta.bsd_flags = bsd;
+        }
+        meta.changed(Time::now());
+        Ok(())
     }
 
     fn readdir(&mut self, rel: &str) -> io::Result<Vec<DirEntry>> {
@@ -1010,14 +1139,14 @@ impl MountFs for TmpFs {
                         .filter(|&end| end <= MAX_FILE_SIZE)
                         .ok_or_else(efbig)?;
                     store.write(*id, off, buf)?;
-                    f.meta.mtime = now_ts();
+                    f.meta.modified(Time::now());
                     return Ok(buf.len());
                 }
                 off.checked_add(buf.len() as u64)
                     .filter(|&end| end <= MAX_FILE_SIZE)
                     .ok_or_else(efbig)?;
                 f.data.write(off, buf, &f.quota)?;
-                f.meta.mtime = now_ts();
+                f.meta.modified(Time::now());
                 Ok(buf.len())
             }
             Some(_) => Err(eisdir()),
@@ -1030,11 +1159,14 @@ impl MountFs for TmpFs {
         if self.nodes.contains_key(rel) {
             return Err(eexist());
         }
-        let ino = self.new_file(mode);
+        let dir = self.may_create_in(rel)?;
+        let now = Time::now();
+        let ino = self.new_file(mode, now, dir);
         if let Err(e) = self.insert_node(rel, Node::File { ino }) {
             self.files.remove(&ino);
             return Err(e);
         }
+        self.dir_changed(rel, now);
         Ok(())
     }
 
@@ -1043,9 +1175,12 @@ impl MountFs for TmpFs {
         if self.nodes.contains_key(rel) {
             return Err(eexist());
         }
-        let meta = self.new_meta();
+        let dir = self.may_create_in(rel)?;
+        let now = Time::now();
+        let meta = self.new_meta(now, dir);
         let mode = mode & 0o7777;
         self.insert_node(rel, Node::Dir { meta, mode })?;
+        self.dir_changed(rel, now);
         Ok(())
     }
 
@@ -1064,8 +1199,10 @@ impl MountFs for TmpFs {
         if self.nodes.contains_key(rel) {
             return Err(eexist());
         }
+        let dir = self.may_create_in(rel)?;
+        let now = Time::now();
         let node = if is_fifo {
-            let meta = self.new_meta();
+            let meta = self.new_meta(now, dir);
             Node::Fifo {
                 meta,
                 mode: mode & 0o7777,
@@ -1073,7 +1210,7 @@ impl MountFs for TmpFs {
             }
         } else {
             Node::File {
-                ino: self.new_file(mode & 0o7777),
+                ino: self.new_file(mode & 0o7777, now, dir),
             }
         };
         let ino = match node {
@@ -1081,8 +1218,12 @@ impl MountFs for TmpFs {
             _ => None,
         };
         let inserted = self.insert_node(rel, node);
-        if let (Err(_), Some(ino)) = (&inserted, ino) {
-            self.files.remove(&ino);
+        match (&inserted, ino) {
+            (Err(_), Some(ino)) => {
+                self.files.remove(&ino);
+            }
+            (Ok(()), _) => self.dir_changed(rel, now),
+            (Err(_), None) => {}
         }
         inserted
     }
@@ -1092,7 +1233,16 @@ impl MountFs for TmpFs {
         match self.nodes.get(rel) {
             Some(Node::Dir { .. }) => Err(eisdir()),
             Some(_) => {
+                let victim = self.meta_of(rel).map_or(0, |m| m.flags);
+                flags::may_delete(self.dir_flags(rel), victim)?;
+                // The file lost a name (a status change, for whoever still
+                // has it open or linked), the directory an entry.
+                let now = Time::now();
+                if let Some(meta) = self.meta_of_mut(rel) {
+                    meta.changed(now);
+                }
                 self.remove_entry(rel);
+                self.dir_changed(rel, now);
                 Ok(())
             }
             None => Err(enoent()),
@@ -1113,7 +1263,10 @@ impl MountFs for TmpFs {
         {
             return Err(io::Error::from_raw_os_error(39)); // ENOTEMPTY
         }
+        let victim = self.meta_of(rel).map_or(0, |m| m.flags);
+        flags::may_delete(self.dir_flags(rel), victim)?;
         self.remove_entry(rel);
+        self.dir_changed(rel, Time::now());
         Ok(())
     }
 
@@ -1126,14 +1279,14 @@ impl MountFs for TmpFs {
                         return Err(efbig());
                     }
                     store.set_len(*id, len)?;
-                    f.meta.mtime = now_ts();
+                    f.meta.modified(Time::now());
                     return Ok(());
                 }
                 if len > MAX_FILE_SIZE {
                     return Err(efbig());
                 }
                 f.data.set_len(len, &f.quota);
-                f.meta.mtime = now_ts();
+                f.meta.modified(Time::now());
                 Ok(())
             }
             Some(Node::Dir { .. }) => Err(eisdir()),
@@ -1151,7 +1304,10 @@ impl MountFs for TmpFs {
             .checked_add(len)
             .filter(|&end| end <= MAX_FILE_SIZE)
             .ok_or_else(efbig)?;
-        f.data.allocate(off, end, &f.quota)
+        f.data.allocate(off, end, &f.quota)?;
+        // As `shmem_fallocate`: a modification, even of nothing visible.
+        f.meta.modified(Time::now());
+        Ok(())
     }
 
     fn punch_hole(&mut self, rel: &str, off: u64, len: u64) -> io::Result<()> {
@@ -1160,11 +1316,12 @@ impl MountFs for TmpFs {
             return Err(eopnotsupp());
         }
         f.data.punch(off, off.saturating_add(len), &f.quota);
-        f.meta.mtime = now_ts();
+        f.meta.modified(Time::now());
         Ok(())
     }
 
     fn set_mode(&mut self, rel: &str, mode: u32) -> io::Result<()> {
+        flags::may_change(self.meta_of(rel).ok_or_else(enoent)?.flags)?;
         match self.nodes.get_mut(rel) {
             // Symlinks have no mode of their own.
             Some(Node::File { ino }) => {
@@ -1172,25 +1329,35 @@ impl MountFs for TmpFs {
                 if let Some(f) = self.files.get_mut(&ino) {
                     f.mode = (f.mode & !0o7777) | (mode & 0o7777);
                 }
-                Ok(())
             }
             Some(Node::Fifo { mode: m, .. } | Node::Dir { mode: m, .. }) => {
                 *m = (*m & !0o7777) | (mode & 0o7777);
-                Ok(())
             }
-            Some(_) => Ok(()),
-            None => Err(enoent()),
+            Some(Node::Symlink { .. }) => return Ok(()),
+            None => return Err(enoent()),
         }
+        if let Some(meta) = self.meta_of_mut(rel) {
+            meta.changed(Time::now());
+        }
+        Ok(())
     }
 
+    /// As `notify_change` for `utimensat`: explicit times need a file that
+    /// is neither immutable nor append-only, "now" for both only one that
+    /// isn't immutable; setting either is a status change.
     fn set_times(&mut self, rel: &str, atime: SetTime, mtime: SetTime) -> io::Result<()> {
-        let now = now_ts();
-        let apply = |slot: &mut i64, t: SetTime| match t {
+        let meta = self.meta_of_mut(rel).ok_or_else(enoent)?;
+        if (atime, mtime) == (SetTime::Now, SetTime::Now) {
+            flags::may_touch(meta.flags)?;
+        } else {
+            flags::may_change(meta.flags)?;
+        }
+        let now = meta.changed(Time::now());
+        let apply = |slot: &mut Time, t: SetTime| match t {
             SetTime::Omit => {}
             SetTime::Now => *slot = now,
-            SetTime::Set { sec, .. } => *slot = sec,
+            SetTime::Set { sec, nsec } => *slot = Time::new(sec, nsec.clamp(0, 999_999_999) as u32),
         };
-        let meta = self.meta_of_mut(rel).ok_or_else(enoent)?;
         apply(&mut meta.atime, atime);
         apply(&mut meta.mtime, mtime);
         Ok(())
@@ -1198,12 +1365,14 @@ impl MountFs for TmpFs {
 
     fn set_owner(&mut self, rel: &str, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
         let meta = self.meta_of_mut(rel).ok_or_else(enoent)?;
+        flags::may_change(meta.flags)?;
         if let Some(u) = uid {
             meta.uid = u;
         }
         if let Some(g) = gid {
             meta.gid = g;
         }
+        meta.changed(Time::now());
         Ok(())
     }
 
@@ -1215,6 +1384,7 @@ impl MountFs for TmpFs {
     fn setxattr(&mut self, rel: &str, name: &str, value: &[u8]) -> io::Result<()> {
         let quota = self.quota.clone();
         let meta = self.meta_of_mut(rel).ok_or_else(enoent)?;
+        flags::may_change(meta.flags)?;
         let new_cost = (name.len() + value.len()) as u64 + NODE_OVERHEAD;
         if !quota.try_charge(new_cost) {
             return Err(enospc());
@@ -1222,6 +1392,7 @@ impl MountFs for TmpFs {
         if let Some(old) = meta.xattrs.insert(name.to_string(), value.to_vec()) {
             quota.release((name.len() + old.len()) as u64 + NODE_OVERHEAD);
         }
+        meta.changed(Time::now());
         Ok(())
     }
 
@@ -1233,8 +1404,10 @@ impl MountFs for TmpFs {
     fn removexattr(&mut self, rel: &str, name: &str) -> io::Result<()> {
         let quota = self.quota.clone();
         let meta = self.meta_of_mut(rel).ok_or_else(enoent)?;
+        flags::may_change(meta.flags)?;
         let old = meta.xattrs.remove(name).ok_or_else(enodata)?;
         quota.release((name.len() + old.len()) as u64 + NODE_OVERHEAD);
+        meta.changed(Time::now());
         Ok(())
     }
 
@@ -1243,16 +1416,22 @@ impl MountFs for TmpFs {
         if self.nodes.contains_key(linkpath) {
             return Err(eexist());
         }
-        let meta = self.new_meta();
+        let dir = self.may_create_in(linkpath)?;
+        let now = Time::now();
+        let meta = self.new_meta(now, dir);
         self.insert_node(
             linkpath,
             Node::Symlink {
                 meta,
                 target: target.to_string(),
             },
-        )
+        )?;
+        self.dir_changed(linkpath, now);
+        Ok(())
     }
 
+    /// Reading a link's target is an access to it (`touch_atime` in
+    /// `vfs_readlink`): the kernel says so with [`Self::accessed`].
     fn readlink(&mut self, rel: &str) -> io::Result<String> {
         match self.nodes.get(rel) {
             Some(Node::Symlink { target, .. }) => Ok(target.clone()),
@@ -1275,10 +1454,16 @@ impl MountFs for TmpFs {
         if self.nodes.contains_key(new_rel) {
             return Err(eexist());
         }
+        // As `vfs_link`: not to an immutable or append-only file.
+        flags::may_change(self.files.get(&ino).map_or(0, |f| f.meta.flags))?;
+        self.may_create_in(new_rel)?;
         self.insert_node(new_rel, Node::File { ino })?;
+        let now = Time::now();
         if let Some(f) = self.files.get_mut(&ino) {
             f.links += 1;
+            f.meta.changed(now);
         }
+        self.dir_changed(new_rel, now);
         Ok(())
     }
 
@@ -1309,6 +1494,15 @@ impl MountFs for TmpFs {
             return Err(einval());
         }
         self.require_parent(to)?;
+        // As `vfs_rename`: the old name must be free to go (`may_delete`),
+        // and the new one to be replaced or made.
+        let moved_flags = self.meta_of(from).map_or(0, |m| m.flags);
+        flags::may_delete(self.dir_flags(from), moved_flags)?;
+        match self.meta_of(to).map(|m| m.flags) {
+            Some(victim) => flags::may_delete(self.dir_flags(to), victim)?,
+            None => flags::may_create(self.dir_flags(to))?,
+        }
+        let now = Time::now();
         if let Some(to_node) = self.nodes.get(to) {
             match (from_is_dir, to_node) {
                 // Directory onto directory: only if the destination is empty.
@@ -1323,6 +1517,10 @@ impl MountFs for TmpFs {
                 (false, Node::Dir { .. }) => return Err(eisdir()),
                 // File/symlink onto an existing file/symlink: replaces it.
                 (false, _) => {}
+            }
+            // What it replaces loses a name.
+            if let Some(meta) = self.meta_of_mut(to) {
+                meta.changed(now);
             }
             self.remove_entry(to);
         }
@@ -1348,6 +1546,12 @@ impl MountFs for TmpFs {
             self.quota.release(key.len() as u64);
             self.nodes.insert(new_key, node);
         }
+        // Both directories changed, and the node moved (`simple_rename_timestamp`).
+        if let Some(meta) = self.meta_of_mut(to) {
+            meta.changed(now);
+        }
+        self.dir_changed(from, now);
+        self.dir_changed(to, now);
         Ok(())
     }
 }
@@ -1714,10 +1918,137 @@ mod tests {
     fn write_updates_mtime() {
         let mut fs = TmpFs::new();
         fs.create("f", 0o644).unwrap();
-        let before = fs.stat("f").unwrap().mtime;
+        let before = fs.stat("f").unwrap();
         fs.write_at("f", 0, b"x").unwrap();
-        let after = fs.stat("f").unwrap().mtime;
-        assert!(after >= before);
+        let after = fs.stat("f").unwrap();
+        // It was looked at in between, so the write shows a later time,
+        // however fast it came (Linux's multigrain timestamps).
+        assert!(after.mtime > before.mtime && after.ctime == after.mtime);
+        assert_eq!((after.atime, after.btime), (before.atime, before.btime));
+        assert_eq!(before.btime, Some(before.mtime));
+    }
+
+    /// Each operation stamps what Linux's tmpfs stamps for it.
+    #[test]
+    fn operations_update_the_times_linux_updates() {
+        let mut fs = TmpFs::new();
+        fs.mkdir("d", 0o755).unwrap();
+        fs.create("d/f", 0o644).unwrap();
+        let look = |fs: &mut TmpFs, p: &str| fs.stat(p).unwrap();
+        let (d0, f0) = (look(&mut fs, "d"), look(&mut fs, "d/f"));
+        // A chmod, a chown and an xattr change the status time alone.
+        for step in 0..3 {
+            let before = look(&mut fs, "d/f");
+            match step {
+                0 => fs.set_mode("d/f", 0o600).unwrap(),
+                1 => fs.set_owner("d/f", Some(7), None).unwrap(),
+                _ => fs.setxattr("d/f", "user.k", b"v").unwrap(),
+            }
+            let after = look(&mut fs, "d/f");
+            assert!(after.ctime > before.ctime, "step {step}");
+            assert_eq!((after.mtime, after.atime), (before.mtime, before.atime));
+        }
+        // None of that touched the directory; a new name in it does, and
+        // so does one leaving it.
+        assert_eq!(look(&mut fs, "d").mtime, d0.mtime);
+        fs.link("d/f", "d/g").unwrap();
+        let (d1, f1) = (look(&mut fs, "d"), look(&mut fs, "d/f"));
+        assert!(d1.mtime > d0.mtime && d1.ctime == d1.mtime);
+        assert!(f1.ctime > f0.ctime && f1.mtime == f0.mtime && f1.nlink == 2);
+        fs.unlink("d/g").unwrap();
+        let (d2, f2) = (look(&mut fs, "d"), look(&mut fs, "d/f"));
+        assert!(d2.mtime > d1.mtime && f2.ctime > f1.ctime && f2.nlink == 1);
+        // A rename: both directories and the node moved.
+        fs.mkdir("e", 0o755).unwrap();
+        let e0 = look(&mut fs, "e");
+        fs.rename("d/f", "e/f").unwrap();
+        let (d3, e1, f3) = (look(&mut fs, "d"), look(&mut fs, "e"), look(&mut fs, "e/f"));
+        assert!(d3.mtime > d2.mtime && e1.mtime > e0.mtime && f3.ctime > f2.ctime);
+        assert_eq!(
+            (f3.mtime, f3.btime, f3.inode),
+            (f2.mtime, f0.btime, f0.inode)
+        );
+        // A truncation is a modification.
+        fs.truncate("e/f", 10).unwrap();
+        assert!(look(&mut fs, "e/f").mtime > f3.mtime);
+    }
+
+    #[test]
+    fn reads_update_the_access_time_as_relatime_says() {
+        let mut fs = TmpFs::new();
+        fs.create("f", 0o644).unwrap();
+        fs.write_at("f", 0, b"x").unwrap();
+        let old = SetTime::Set { sec: 1000, nsec: 5 };
+        let mut buf = [0u8; 1];
+        // Older than the modification time: a read updates it; then not
+        // again until the file changes.
+        fs.set_times("f", old, SetTime::Omit).unwrap();
+        fs.read_accessed("f", 0, &mut buf, Atime::Relative).unwrap();
+        let a1 = fs.stat("f").unwrap().atime;
+        assert!(a1 > Time::new(1000, 5));
+        fs.read_accessed("f", 0, &mut buf, Atime::Relative).unwrap();
+        assert_eq!(fs.stat("f").unwrap().atime, a1);
+        // A plain read (the kernel's own) and `noatime` never do.
+        fs.set_times("f", old, SetTime::Omit).unwrap();
+        fs.read_at("f", 0, &mut buf).unwrap();
+        fs.read_accessed("f", 0, &mut buf, Atime::Never).unwrap();
+        assert_eq!(fs.stat("f").unwrap().atime, Time::new(1000, 5));
+        // Nor a file flagged `FS_NOATIME_FL`.
+        fs.set_flags("f", flags::NOATIME, None).unwrap();
+        fs.read_accessed("f", 0, &mut buf, Atime::Strict).unwrap();
+        assert_eq!(fs.stat("f").unwrap().atime, Time::new(1000, 5));
+    }
+
+    #[test]
+    fn immutable_and_append_only_are_enforced() {
+        let mut fs = TmpFs::new();
+        fs.mkdir("d", 0o755).unwrap();
+        fs.create("d/f", 0o644).unwrap();
+        fs.create("d/g", 0o644).unwrap();
+        let eperm = |r: io::Result<()>| assert_eq!(r.unwrap_err().raw_os_error(), Some(1));
+        // A flag tmpfs hasn't is EOPNOTSUPP (FS_COMPR_FL here).
+        assert_eq!(errno(&fs.set_flags("d/f", 4, None).unwrap_err()), 95);
+        for flag in [flags::IMMUTABLE, flags::APPEND] {
+            fs.set_flags("d/f", flag, None).unwrap();
+            assert_eq!(fs.get_flags("d/f").unwrap(), flag);
+            assert_eq!(fs.stat("d/f").unwrap().flags, flag);
+            eperm(fs.unlink("d/f"));
+            eperm(fs.rename("d/f", "d/h"));
+            eperm(fs.rename("d/g", "d/f"));
+            eperm(fs.link("d/f", "d/h"));
+            eperm(fs.set_mode("d/f", 0o600));
+            eperm(fs.set_owner("d/f", Some(1), None));
+            eperm(fs.setxattr("d/f", "user.a", b"1"));
+            let t = SetTime::Set { sec: 1, nsec: 0 };
+            eperm(fs.set_times("d/f", t, t));
+            // "Now" is refused for an immutable file only.
+            let touch = fs.set_times("d/f", SetTime::Now, SetTime::Now);
+            assert_eq!(touch.is_err(), flag == flags::IMMUTABLE);
+        }
+        fs.set_flags("d/f", 0, None).unwrap();
+        // An immutable directory takes no new names and loses none; an
+        // append-only one takes new names.
+        fs.set_flags("d", flags::IMMUTABLE, None).unwrap();
+        eperm(fs.create("d/new", 0o644));
+        eperm(fs.mkdir("d/sub", 0o755));
+        eperm(fs.symlink("t", "d/l"));
+        eperm(fs.unlink("d/f"));
+        eperm(fs.rename("d/f", "top"));
+        fs.create("top", 0o644).unwrap();
+        eperm(fs.rename("top", "d/new"));
+        fs.write_at("d/f", 0, b"an open file still writes").unwrap();
+        fs.set_flags("d", flags::APPEND, None).unwrap();
+        fs.create("d/new", 0o644).unwrap();
+        eperm(fs.unlink("d/new"));
+        fs.set_flags("d", flags::NODUMP | flags::NOATIME, None)
+            .unwrap();
+        // The inherited flags, and only those, pass to what is made there.
+        fs.create("d/child", 0o644).unwrap();
+        assert_eq!(
+            fs.get_flags("d/child").unwrap(),
+            flags::NODUMP | flags::NOATIME
+        );
+        fs.unlink("d/new").unwrap();
     }
 
     #[test]
@@ -1733,19 +2064,27 @@ mod tests {
     fn set_times_honors_each_field_and_omit() {
         let mut fs = TmpFs::new();
         fs.create("f", 0o644).unwrap();
-        let set = |sec| SetTime::Set { sec, nsec: 0 };
-        // Both fields stored independently.
+        let set = |sec| SetTime::Set { sec, nsec: 7 };
+        let t = |sec| Time::new(sec, 7);
+        // Both fields stored independently, to the nanosecond; the status
+        // time is when it was done, not what was set.
         fs.set_times("f", set(111), set(222)).unwrap();
         let a = fs.stat("f").unwrap();
-        assert_eq!((a.atime, a.mtime), (111, 222));
+        assert_eq!((a.atime, a.mtime), (t(111), t(222)));
+        assert!(a.ctime > t(444) && a.btime.is_some_and(|b| b <= a.ctime));
         // UTIME_OMIT on mtime leaves it, sets atime only.
         fs.set_times("f", set(333), SetTime::Omit).unwrap();
-        let a = fs.stat("f").unwrap();
-        assert_eq!((a.atime, a.mtime), (333, 222));
+        let b = fs.stat("f").unwrap();
+        assert_eq!((b.atime, b.mtime), (t(333), t(222)));
+        assert!(b.ctime > a.ctime);
         // UTIME_OMIT on atime leaves it, sets mtime only.
         fs.set_times("f", SetTime::Omit, set(444)).unwrap();
         let a = fs.stat("f").unwrap();
-        assert_eq!((a.atime, a.mtime), (333, 444));
+        assert_eq!((a.atime, a.mtime), (t(333), t(444)));
+        // "Now" for one field is the status time's own stamp.
+        fs.set_times("f", SetTime::Omit, SetTime::Now).unwrap();
+        let a = fs.stat("f").unwrap();
+        assert_eq!((a.atime, a.mtime), (t(333), a.ctime));
         // A missing node is ENOENT.
         assert!(fs.set_times("nope", set(1), set(1)).is_err());
     }

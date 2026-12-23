@@ -203,6 +203,37 @@ impl MountFs for Directory {
     fn set_times(&mut self, rel: &str, a: SetTime, m: SetTime) -> io::Result<()> {
         self.change(rel, |f, p| f.set_times(p, a, m))
     }
+    fn read_accessed(
+        &mut self,
+        rel: &str,
+        off: u64,
+        buf: &mut [u8],
+        atime: crate::fs::Atime,
+    ) -> io::Result<usize> {
+        // A layer that can't be written keeps its access times too.
+        let atime = if self.writable {
+            atime
+        } else {
+            crate::fs::Atime::Never
+        };
+        self.fs
+            .lock()
+            .unwrap()
+            .read_accessed(&self.path(rel)?, off, buf, atime)
+    }
+    fn accessed(&mut self, rel: &str, atime: crate::fs::Atime) {
+        if self.writable
+            && let Ok(path) = self.path(rel)
+        {
+            self.fs.lock().unwrap().accessed(&path, atime);
+        }
+    }
+    fn get_flags(&mut self, rel: &str) -> io::Result<u32> {
+        self.fs.lock().unwrap().get_flags(&self.path(rel)?)
+    }
+    fn set_flags(&mut self, rel: &str, flags: u32, bsd: Option<u32>) -> io::Result<()> {
+        self.change(rel, |f, p| f.set_flags(p, flags, bsd))
+    }
     fn set_mode(&mut self, rel: &str, mode: u32) -> io::Result<()> {
         self.change(rel, |f, p| f.set_mode(p, mode))
     }

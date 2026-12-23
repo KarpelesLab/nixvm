@@ -1150,18 +1150,11 @@ impl UrlFs {
 
 fn attrs(kind: NodeKind, size: u64, mode: u32, mtime: i64, inode: u64) -> Attrs {
     Attrs {
-        kind,
         size,
-        mode,
-        uid: 0,
-        gid: 0,
-        atime: mtime,
-        mtime,
         inode,
         nlink: if kind == NodeKind::Dir { 2 } else { 1 },
-        rdev: 0,
-        dev: 0,
-        blocks: None,
+        // A `Last-Modified` is in whole seconds, and all a URL says of time.
+        ..Attrs::at(kind, mode, super::Time::secs(mtime))
     }
 }
 

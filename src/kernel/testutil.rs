@@ -135,8 +135,6 @@ impl crate::fs::MountFs for Queried {
             },
             uid: 0,
             gid: 0,
-            atime: 0,
-            mtime: 0,
             inode: if kind == crate::fs::NodeKind::Dir {
                 1
             } else {
@@ -146,6 +144,7 @@ impl crate::fs::MountFs for Queried {
             rdev: 0,
             dev: 0,
             blocks: None,
+            ..crate::fs::Attrs::synthetic()
         })
     }
     fn read_at(&mut self, _rel: &str, _off: u64, _buf: &mut [u8]) -> std::io::Result<usize> {

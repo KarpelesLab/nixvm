@@ -837,6 +837,19 @@ record! {
         10 => xattrs: Vec<(String, Bytes)>,
         /// A file's size (its data comes in [`FileData`] chunks).
         11 => size: u64,
+        /// The nanoseconds of `atime` and `mtime` (zero in a snapshot
+        /// written before they were kept).
+        12 => atime_nsec: u32,
+        13 => mtime_nsec: u32,
+        /// When the node last changed, seconds and nanoseconds; `None` in
+        /// a snapshot from before it was kept (it is then `mtime`).
+        14 => ctime: Option<(i64, u32)>,
+        /// When it was made; `None` if unknown (an older snapshot).
+        15 => btime: Option<(i64, u32)>,
+        /// Its inode flags (`FS_*_FL`).
+        16 => flags: u32,
+        /// The Darwin `st_flags` set on it.
+        17 => bsd_flags: u32,
     }
 }
 

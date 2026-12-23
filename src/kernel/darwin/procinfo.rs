@@ -206,8 +206,9 @@ fn taskinfo(p: &Proc, resident: u64) -> Vec<u8> {
     o.0
 }
 
-/// `struct vinfo_stat` for a file with attributes `a` (its change and
-/// birth times are its modification time: neither is kept).
+/// `struct vinfo_stat` for a file with attributes `a`: its four times as
+/// seconds and nanoseconds (the birth time its change time where the
+/// filesystem keeps none).
 fn vinfo_stat(a: &Attrs) -> [u8; VSTAT_LEN] {
     let mut o = Out::new(VSTAT_LEN);
     o.u32(0, darwin_dev(a.dev));
@@ -216,9 +217,10 @@ fn vinfo_stat(a: &Attrs) -> [u8; VSTAT_LEN] {
     o.u64(8, a.inode);
     o.u32(16, a.uid);
     o.u32(20, a.gid);
-    o.u64(24, a.atime as u64);
-    for at in [40, 56, 72] {
-        o.u64(at, a.mtime as u64);
+    let times = [a.atime, a.mtime, a.ctime, a.btime.unwrap_or(a.ctime)];
+    for (at, t) in [24, 40, 56, 72].into_iter().zip(times) {
+        o.u64(at, t.sec as u64); // vst_atime, vst_mtime, vst_ctime, vst_birthtime
+        o.u64(at + 8, u64::from(t.nsec)); // vst_*timensec
     }
     o.u64(88, a.size);
     o.u64(96, a.blocks.unwrap_or_else(|| a.size.div_ceil(512)));
@@ -889,8 +891,12 @@ mod tests {
             mode: 0o020_620,
             uid: 501,
             gid: 4,
-            atime: 100,
-            mtime: 200,
+            atime: crate::fs::Time::new(100, 1),
+            mtime: crate::fs::Time::new(200, 2),
+            ctime: crate::fs::Time::new(300, 3),
+            btime: Some(crate::fs::Time::new(50, 4)),
+            flags: 0,
+            bsd_flags: 0,
             inode: 42,
             nlink: 1,
             rdev: (136 << 8) | 2,
@@ -903,8 +909,10 @@ mod tests {
         assert_eq!(&v[4..6], &0o020_620u16.to_le_bytes());
         assert_eq!(u64_at(&v, 8), 42); // vst_ino
         assert_eq!(u32_at(&v, 16), 501);
-        assert_eq!(u64_at(&v, 24), 100); // vst_atime
-        assert_eq!(u64_at(&v, 40), 200); // vst_mtime
+        assert_eq!((u64_at(&v, 24), u64_at(&v, 32)), (100, 1)); // vst_atime
+        assert_eq!((u64_at(&v, 40), u64_at(&v, 48)), (200, 2)); // vst_mtime
+        assert_eq!((u64_at(&v, 56), u64_at(&v, 64)), (300, 3)); // vst_ctime
+        assert_eq!((u64_at(&v, 72), u64_at(&v, 80)), (50, 4)); // vst_birthtime
         assert_eq!(u64_at(&v, 88), 12); // vst_size
         assert_eq!(u32_at(&v, 116), (136 << 24) | 2); // vst_rdev
         assert_eq!(u32_at(&v, 136), 4); // vi_type: VCHR

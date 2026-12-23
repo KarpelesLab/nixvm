@@ -107,9 +107,13 @@ impl Field for Bytes {
 /// size to hold, hundreds of times that: a chunk of such entries, which
 /// compresses to nothing, would otherwise be a file of a few kilobytes that
 /// takes gigabytes to read. What nixvm writes stays far below both: every
-/// field of a record is written, so its entries take about three bytes to
-/// hold for each byte written at most, and the allowance is for tables of
-/// free slots (`null`s: over a hundred thousand of them).
+/// field of a record is written, so its entries take under four bytes to
+/// hold for each byte written, and the allowance is for tables of free
+/// slots (`null`s: over a hundred thousand of them). A file from before a
+/// record had all of today's fields is smaller for what it holds (file
+/// nodes from before their nanoseconds, change and birth times and flags
+/// were kept: under five bytes held for each one written), which is far
+/// below too.
 const ROOM_PER_BYTE: usize = 16;
 const ROOM_ALLOWANCE: usize = 32 << 20;
 
@@ -389,27 +393,37 @@ mod tests {
     }
 
     /// What the committed snapshots' records hold in array entries is a
-    /// small part of what [`from_slice`] allows a record of their size.
+    /// small part of what [`from_slice`] allows a record of their size:
+    /// under a quarter of it as nixvm writes them now, and under half as
+    /// they are in the files, which are from before some of the fields
+    /// their entries are read into (a field added to a record makes each
+    /// entry larger to hold, and a file that is already written no longer).
     #[test]
     fn real_records_use_little_of_the_room_for_entries() {
         use crate::snapshot::{container, image, kind};
+        /// A record's size as it is in the file and as it is written now,
+        /// and what its entries take to hold.
+        fn sizes<T: Field>(b: &[u8]) -> (usize, usize, usize) {
+            let now = to_vec(&from_slice::<T>(b).unwrap());
+            (b.len(), now.len(), entry_bytes::<T>(b))
+        }
         for bytes in [
             &include_bytes!("../../tests/fixtures/snapshot-v1.nxs")[..],
             &include_bytes!("../../tests/fixtures/snapshot-v2.nxs")[..],
         ] {
             let mut r = container::Reader::new(bytes).unwrap();
             while let Some(c) = r.next_chunk().unwrap() {
-                let held = match c.kind {
-                    kind::MANIFEST => entry_bytes::<image::Manifest>(&c.data),
-                    kind::MACHINE => entry_bytes::<image::MachineImage>(&c.data),
-                    kind::FS_TREE => entry_bytes::<image::FsTree>(&c.data),
+                let (was, now, held) = match c.kind {
+                    kind::MANIFEST => sizes::<image::Manifest>(&c.data),
+                    kind::MACHINE => sizes::<image::MachineImage>(&c.data),
+                    kind::FS_TREE => sizes::<image::FsTree>(&c.data),
                     _ => continue,
                 };
                 assert!(
-                    held * 4 < ROOM_PER_BYTE * c.data.len(),
-                    "a record of kind {} and {} bytes holds {held} bytes of entries",
+                    held * 4 < ROOM_PER_BYTE * now && held * 2 < ROOM_PER_BYTE * was,
+                    "a record of kind {} and {was} bytes ({now} as written now) holds \
+                     {held} bytes of entries",
                     c.kind,
-                    c.data.len()
                 );
             }
         }

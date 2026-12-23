@@ -632,7 +632,7 @@ impl Kernel {
                 super::write_stat_or_fault(mem, buf, &attrs(), self.arch)
             }
             Sysno::Statx => {
-                let bytes = super::stat::encode_statx(&attrs());
+                let bytes = super::stat::encode_statx(&attrs(), args[3] as u32, false);
                 if mem.write(args[4], &bytes).is_err() {
                     return Some(err(Errno::EFAULT));
                 }

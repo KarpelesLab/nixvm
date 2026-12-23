@@ -310,13 +310,12 @@ impl DevFs {
             mode: S_IFCHR | 0o620,
             uid: 0,
             gid: 0,
-            atime: 0,
-            mtime: 0,
             inode: PTS_INODE_BASE + n,
             nlink: 1,
             rdev: makedev(136, n),
             dev: 0,
             blocks: None,
+            ..Attrs::synthetic()
         }
     }
 
@@ -337,13 +336,12 @@ impl DevFs {
             mode: CHR_MODE,
             uid: 0,
             gid: 0,
-            atime: 0,
-            mtime: 0,
             inode,
             nlink: 1,
             rdev,
             dev: 0,
             blocks: None,
+            ..Attrs::synthetic()
         }
     }
 
@@ -356,13 +354,12 @@ impl DevFs {
             mode: BLK_MODE,
             uid: 0,
             gid: 0,
-            atime: 0,
-            mtime: 0,
             inode,
             nlink: 1,
             rdev,
             dev: 0,
             blocks: None,
+            ..Attrs::synthetic()
         }
     }
 }
@@ -472,13 +469,12 @@ impl MountFs for DevFs {
                 mode: S_IFDIR | 0o755,
                 uid: 0,
                 gid: 0,
-                atime: 0,
-                mtime: 0,
                 inode: ROOT_INODE,
                 nlink: 1,
                 rdev: 0,
                 dev: 0,
                 blocks: None,
+                ..Attrs::synthetic()
             });
         }
         if let Some(attrs) = Self::lookup(rel).map(Self::dev_attrs) {
@@ -497,13 +493,12 @@ impl MountFs for DevFs {
                 mode: S_IFDIR | 0o755,
                 uid: 0,
                 gid: 0,
-                atime: 0,
-                mtime: 0,
                 inode,
                 nlink: 1,
                 rdev: 0,
                 dev: 0,
                 blocks: None,
+                ..Attrs::synthetic()
             });
         }
         if let Some(e) = self.extra_lookup(rel) {
@@ -515,13 +510,12 @@ impl MountFs for DevFs {
                     mode: S_IFDIR | 0o755,
                     uid: 0,
                     gid: 0,
-                    atime: 0,
-                    mtime: 0,
                     inode: e.inode,
                     nlink: 1,
                     rdev: 0,
                     dev: 0,
                     blocks: None,
+                    ..Attrs::synthetic()
                 },
             });
         }
@@ -538,13 +532,12 @@ impl MountFs for DevFs {
             mode: S_IFLNK | 0o777,
             uid: 0,
             gid: 0,
-            atime: 0,
-            mtime: 0,
             inode,
             nlink: 1,
             rdev: 0,
             dev: 0,
             blocks: None,
+            ..Attrs::synthetic()
         })
     }
 
@@ -689,6 +682,37 @@ impl MountFs for DevFs {
         match Self::shm_rel(rel) {
             Some(r) => self.shm.set_times(r, atime, mtime),
             None => Ok(()),
+        }
+    }
+    fn read_accessed(
+        &mut self,
+        rel: &str,
+        off: u64,
+        buf: &mut [u8],
+        atime: super::Atime,
+    ) -> io::Result<usize> {
+        match Self::shm_rel(rel) {
+            Some(r) => self.shm.read_accessed(r, off, buf, atime),
+            None => self.read_at(rel, off, buf),
+        }
+    }
+    fn accessed(&mut self, rel: &str, atime: super::Atime) {
+        if let Some(r) = Self::shm_rel(rel) {
+            self.shm.accessed(r, atime);
+        }
+    }
+    // `/dev/shm` is a tmpfs, with a tmpfs's inode flags; a device node has
+    // none (`ENOTTY`, as devtmpfs's own answer for its nodes' drivers).
+    fn get_flags(&mut self, rel: &str) -> io::Result<u32> {
+        match Self::shm_rel(rel) {
+            Some(r) => self.shm.get_flags(r),
+            None => Err(super::meta::enotty()),
+        }
+    }
+    fn set_flags(&mut self, rel: &str, flags: u32, bsd: Option<u32>) -> io::Result<()> {
+        match Self::shm_rel(rel) {
+            Some(r) => self.shm.set_flags(r, flags, bsd),
+            None => Err(super::meta::enotty()),
         }
     }
     fn set_owner(&mut self, rel: &str, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {

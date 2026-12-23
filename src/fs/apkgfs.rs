@@ -355,13 +355,12 @@ fn dir_attrs(inode: u64) -> Attrs {
         mode: 0o040_555,
         uid: 0,
         gid: 0,
-        atime: 0,
-        mtime: 0,
         inode,
         nlink: 2,
         rdev: 0,
         dev: 0,
         blocks: None,
+        ..Attrs::synthetic()
     }
 }
 
@@ -739,13 +738,11 @@ impl Tree for PkgTree {
             mode: a.mode(),
             uid: a.uid,
             gid: a.gid,
-            atime: i64::from(a.mtime),
-            mtime: i64::from(a.mtime),
             inode: self.base + u64::from(a.ino),
             nlink: if kind == NodeKind::Dir { 2 } else { 1 },
-            rdev: 0,
-            dev: 0,
-            blocks: None,
+            // A package (a squashfs image) records one time per node, in
+            // whole seconds: when it was last modified.
+            ..Attrs::at(kind, 0, super::Time::secs(i64::from(a.mtime)))
         })
     }
 

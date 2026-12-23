@@ -30,6 +30,7 @@ pub mod devfs;
 pub mod devnodes;
 #[cfg(feature = "fstool")]
 pub mod fstoolfs;
+pub mod meta;
 pub mod mount;
 pub mod overlay;
 #[cfg(any(unix, nixvm_linux))]
@@ -50,6 +51,7 @@ pub use cgroupfs::{CgroupFs, CgroupTree};
 pub use devfs::DevFs;
 #[cfg(feature = "fstool")]
 pub use fstoolfs::FsToolMount;
+pub use meta::{Atime, Time, flags};
 pub use mount::{MountEntry, MountTable, PathMove, PivotMap, Propagation};
 pub use overlay::Overlay;
 #[cfg(any(unix, nixvm_linux))]
@@ -84,9 +86,23 @@ pub struct Attrs {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
-    /// Access time (`st_atime`), Unix seconds.
-    pub atime: i64,
-    pub mtime: i64,
+    /// When its contents were last read (`st_atim`).
+    pub atime: Time,
+    /// When its contents last changed (`st_mtim`).
+    pub mtime: Time,
+    /// When the node itself last changed: its contents, mode, owner, link
+    /// count, extended attributes or flags (`st_ctim`).
+    pub ctime: Time,
+    /// When it was made (`statx`'s `stx_btime`), on a filesystem that
+    /// records it: tmpfs, ext4, a host directory whose filesystem does.
+    pub btime: Option<Time>,
+    /// Its inode flags ([`flags`], the `FS_*_FL` bits `FS_IOC_GETFLAGS`
+    /// reads); `0` on a filesystem that keeps none.
+    pub flags: u32,
+    /// The Darwin `st_flags` a Darwin task set on it (`chflags`), whole:
+    /// the ones Linux has too (immutable, append-only, no-dump) are also in
+    /// [`Self::flags`], which is what enforces them.
+    pub bsd_flags: u32,
     pub inode: u64,
     pub nlink: u32,
     /// Device number (major/minor, `st_rdev`) for a character or block special
@@ -103,6 +119,51 @@ pub struct Attrs {
 }
 
 impl Attrs {
+    /// A node of `kind` and `mode` (type and permission bits) with nothing
+    /// else to say for itself: root's, one link, empty, its times the epoch.
+    /// A synthetic node starts from this and fills in what it knows.
+    #[must_use]
+    pub const fn new(kind: NodeKind, mode: u32) -> Self {
+        Self {
+            kind,
+            size: 0,
+            mode,
+            uid: 0,
+            gid: 0,
+            atime: Time::ZERO,
+            mtime: Time::ZERO,
+            ctime: Time::ZERO,
+            btime: None,
+            flags: 0,
+            bsd_flags: 0,
+            inode: 0,
+            nlink: 1,
+            rdev: 0,
+            dev: 0,
+            blocks: None,
+        }
+    }
+
+    /// [`Self::new`] with all three times `t` (a synthetic node's: when the
+    /// VM started, say).
+    #[must_use]
+    pub const fn at(kind: NodeKind, mode: u32, t: Time) -> Self {
+        let mut a = Self::new(kind, mode);
+        a.atime = t;
+        a.mtime = t;
+        a.ctime = t;
+        a
+    }
+
+    /// What a synthetic node (one of `/proc`, `/sys`, `/dev`, a pipe, a
+    /// socket) has for everything it doesn't say itself: the three times
+    /// when the VM started ([`Time::boot`]), no birth time, no flags. For a
+    /// struct update: `Attrs { kind, mode, ..Attrs::synthetic() }`.
+    #[must_use]
+    pub fn synthetic() -> Self {
+        Self::at(NodeKind::File, 0, Time::boot())
+    }
+
     /// `st_blocks`: what the backend says, or the size rounded up to a 4 KiB
     /// page (8 blocks), as a page-granular filesystem holds it.
     #[must_use]
@@ -124,6 +185,17 @@ pub enum SetTime {
     Now,
     /// An explicit `(tv_sec, tv_nsec)` value.
     Set { sec: i64, nsec: i64 },
+}
+
+impl SetTime {
+    /// Set to exactly `t` (a copy carrying a node's times over).
+    #[must_use]
+    pub const fn at(t: Time) -> Self {
+        Self::Set {
+            sec: t.sec,
+            nsec: t.nsec as i64,
+        }
+    }
 }
 
 /// One entry returned by [`MountFs::readdir`].
@@ -352,12 +424,50 @@ pub trait MountFs: std::fmt::Debug + Send {
     }
     /// Set the node's access and modification times (`utimensat`/`futimens`).
     /// Each field is a [`SetTime`]: `Omit` leaves it unchanged, `Now` uses the
-    /// current time, `Set` an explicit value. The default accepts the call
-    /// without storing anything, so a backend that doesn't model per-node
-    /// timestamps (procfs/sysfs) doesn't fail a `touch`; a writable backend
-    /// overrides to actually store them.
+    /// current time, `Set` an explicit value (its nanoseconds checked by the
+    /// caller); the status-change time becomes now either way. The default
+    /// accepts the call without storing anything, so a backend that doesn't
+    /// model per-node timestamps (procfs/sysfs) doesn't fail a `touch`; a
+    /// writable backend overrides to actually store them.
     fn set_times(&mut self, _rel: &str, _atime: SetTime, _mtime: SetTime) -> io::Result<()> {
         Ok(())
+    }
+
+    /// [`Self::read_at`] for a guest's own `read` of the file, which counts
+    /// as an access: its access time is updated as `atime` says (in the one
+    /// lookup, where the filesystem keeps the time itself). The default
+    /// only reads: right for a filesystem whose access times are somebody
+    /// else's to keep (a host directory's are the host's, which updates
+    /// them as its own mount options say) or nobody's (a read-only image).
+    fn read_accessed(
+        &mut self,
+        rel: &str,
+        off: u64,
+        buf: &mut [u8],
+        _atime: Atime,
+    ) -> io::Result<usize> {
+        self.read_at(rel, off, buf)
+    }
+
+    /// The node `rel` was read without [`Self::read_accessed`] — a directory
+    /// listed, a symbolic link's target read, a file's cached pages read or
+    /// mapped: update its access time as `atime` says. The default does
+    /// nothing (see [`Self::read_accessed`]).
+    fn accessed(&mut self, _rel: &str, _atime: Atime) {}
+
+    /// The node's inode flags ([`flags`]), as `FS_IOC_GETFLAGS` reads them.
+    /// The default is `ENOTTY`, what Linux answers on a filesystem that has
+    /// none (procfs, sysfs, squashfs).
+    fn get_flags(&mut self, _rel: &str) -> io::Result<u32> {
+        Err(meta::enotty())
+    }
+
+    /// Set the node's inode flags to `flags` (`FS_IOC_SETFLAGS`; the caller
+    /// has checked who may), and, with `bsd`, record that Darwin `st_flags`
+    /// word beside them (`chflags`). A flag the filesystem can't hold is
+    /// `EOPNOTSUPP`; the default is `ENOTTY` (see [`Self::get_flags`]).
+    fn set_flags(&mut self, _rel: &str, _flags: u32, _bsd: Option<u32>) -> io::Result<()> {
+        Err(meta::enotty())
     }
     /// Set the node's owner (`chown`). Either field `None` leaves that id
     /// unchanged. The default accepts without storing (single-user backends);

@@ -1136,13 +1136,12 @@ impl ProcFs {
             mode,
             uid: task.uid,
             gid: task.gid,
-            atime: 0,
-            mtime: 0,
             inode: task_inode(task.pid, slot),
             nlink: 1,
             rdev: 0,
             dev: 0,
             blocks: None,
+            ..Attrs::synthetic()
         })
     }
 
@@ -2025,13 +2024,12 @@ impl MountFs for ProcFs {
                 mode: S_IFLNK | 0o777,
                 uid: 0,
                 gid: 0,
-                atime: 0,
-                mtime: 0,
                 inode: fd_inode(n),
                 nlink: 1,
                 rdev: 0,
                 dev: 0,
                 blocks: None,
+                ..Attrs::synthetic()
             });
         }
 
@@ -2047,13 +2045,12 @@ impl MountFs for ProcFs {
                 mode: S_IFREG | 0o444,
                 uid,
                 gid,
-                atime: 0,
-                mtime: 0,
                 inode: fd_inode(n) + 100_000,
                 nlink: 1,
                 rdev: 0,
                 dev: 0,
                 blocks: None,
+                ..Attrs::synthetic()
             });
         }
 
@@ -2110,13 +2107,12 @@ impl MountFs for ProcFs {
             mode,
             uid,
             gid,
-            atime: 0,
-            mtime: 0,
             inode,
             nlink,
             rdev: 0,
             dev: 0,
             blocks: None,
+            ..Attrs::synthetic()
         })
     }
 

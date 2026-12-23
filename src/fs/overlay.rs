@@ -123,8 +123,12 @@ impl Overlay {
         // the guest's business).
         if let Some(a) = o.lower.stat("") {
             let _ = o.upper.set_mode("", a.mode & 0o7777);
-            let t = |sec| super::SetTime::Set { sec, nsec: 0 };
-            let _ = o.upper.set_times("", t(a.atime), t(a.mtime));
+            // An upper that already holds something has its own times for
+            // the root: the last run's, which are later than the lower's.
+            if o.upper.readdir("").is_ok_and(|e| e.is_empty()) {
+                let t = super::SetTime::at;
+                let _ = o.upper.set_times("", t(a.atime), t(a.mtime));
+            }
         }
         o
     }
@@ -349,8 +353,39 @@ impl Overlay {
             let _ = self.upper.set_mode(rel, a.mode & 0o7777);
         }
         let _ = self.upper.set_owner(rel, Some(a.uid), Some(a.gid));
-        let t = |sec| super::SetTime::Set { sec, nsec: 0 };
+        // To the nanosecond (`ovl_set_timestamps`); the status-change time is
+        // the copy's own, as no call can set one.
+        let t = super::SetTime::at;
         let _ = self.upper.set_times(rel, t(a.atime), t(a.mtime));
+        // Its flags too, where the lower layer keeps any.
+        if a.flags != 0 || a.bsd_flags != 0 {
+            let _ = self.upper.set_flags(rel, a.flags, Some(a.bsd_flags));
+        }
+    }
+
+    /// Run `f`, which puts a copied-up name into upper directory `dir`, and
+    /// give the directory its times back: a copy-up changes nothing the
+    /// guest can see, a directory's modification time included (overlayfs
+    /// restores the parent's times after one too, `ovl_copy_up_one`).
+    fn keeping_times<T>(&mut self, dir: &str, f: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.upper.stat(dir);
+        let r = f(self);
+        if let Some(a) = before {
+            let t = super::SetTime::at;
+            let _ = self.upper.set_times(dir, t(a.atime), t(a.mtime));
+        }
+        r
+    }
+
+    /// Whether a name only the lower layer has may be removed from `rel`'s
+    /// directory. The upper refuses for its own nodes; this one goes by a
+    /// whiteout, which an append-only directory would take for a creation.
+    fn may_remove_lower(&mut self, rel: &str, victim: &Attrs) -> io::Result<()> {
+        if self.upper.stat(rel).is_some() {
+            return Ok(());
+        }
+        let dir = self.upper.stat(parent_of(rel)).map_or(0, |a| a.flags);
+        super::flags::may_delete(dir, victim.flags)
     }
 
     /// Ensure directory `dir` exists in the upper layer, creating ancestors.
@@ -359,10 +394,12 @@ impl Overlay {
             return;
         }
         self.ensure_dir_in_upper(parent_of(dir));
-        if self.upper.mkdir(dir, 0o755).is_ok() {
-            self.copy_attrs_up(dir);
-            self.copied_up(dir);
-        }
+        self.keeping_times(parent_of(dir), |o| {
+            if o.upper.mkdir(dir, 0o755).is_ok() {
+                o.copy_attrs_up(dir);
+                o.copied_up(dir);
+            }
+        });
     }
 
     /// `rel` was just copied up: it is its upper layer's inode from now on,
@@ -427,16 +464,21 @@ impl Overlay {
             NodeKind::Dir => self.ensure_dir_in_upper(rel),
             NodeKind::Symlink => {
                 let target = self.lower.readlink(rel)?;
-                self.upper.symlink(&target, rel)?;
+                self.keeping_times(parent_of(rel), |o| o.upper.symlink(&target, rel))?;
+                self.copy_up_xattrs(rel);
                 self.copy_attrs_up(rel);
                 self.copied_up(rel);
+                return Ok(());
             }
             _ => {
                 let data = self.read_all_lower(rel);
-                self.upper.create(rel, attrs.mode & 0o7777)?;
+                self.keeping_times(parent_of(rel), |o| o.upper.create(rel, attrs.mode & 0o7777))?;
                 self.upper.write_at(rel, 0, &data)?;
+                // The attributes first: the times (and any flags) go on last.
+                self.copy_up_xattrs(rel);
                 self.copy_attrs_up(rel);
                 self.copied_up(rel);
+                return Ok(());
             }
         }
         self.copy_up_xattrs(rel);
@@ -638,6 +680,53 @@ impl MountFs for Overlay {
         }
     }
 
+    /// The lower layer is never changed, its access times included: only a
+    /// node of the upper's has one that moves.
+    fn read_accessed(
+        &mut self,
+        rel: &str,
+        off: u64,
+        buf: &mut [u8],
+        atime: super::Atime,
+    ) -> io::Result<usize> {
+        match self.layer(rel) {
+            Some(Layer::Upper) => self.upper.read_accessed(rel, off, buf, atime),
+            Some(Layer::Lower) => self.lower.read_at(rel, off, buf),
+            None => Err(enoent()),
+        }
+    }
+
+    fn accessed(&mut self, rel: &str, atime: super::Atime) {
+        if self.layer(rel) == Some(Layer::Upper) {
+            self.upper.accessed(rel, atime);
+        }
+    }
+
+    /// The upper's for a node there. One still only in the lower layer has
+    /// the lower's, or none where that keeps none (an image, a read-only
+    /// host directory): the merged filesystem has flags, as overlayfs over
+    /// a container runtime's layers has, so `lsattr` lists such a file with
+    /// nothing set.
+    fn get_flags(&mut self, rel: &str) -> io::Result<u32> {
+        match self.layer(rel) {
+            Some(Layer::Upper) => self.upper.get_flags(rel),
+            Some(Layer::Lower) => match self.lower.get_flags(rel) {
+                Err(e) if e.raw_os_error() == Some(25) => Ok(0), // ENOTTY
+                flags => flags,
+            },
+            None => Err(enoent()),
+        }
+    }
+
+    /// On the upper's copy, made if need be (`ovl_fileattr_set`).
+    fn set_flags(&mut self, rel: &str, flags: u32, bsd: Option<u32>) -> io::Result<()> {
+        if self.layer(rel).is_none() {
+            return Err(enoent());
+        }
+        self.copy_up_node(rel)?;
+        self.upper.set_flags(rel, flags, bsd)
+    }
+
     fn allocate(&mut self, rel: &str, off: u64, len: u64) -> io::Result<()> {
         match self.layer(rel) {
             Some(Layer::Upper) => self.upper.allocate(rel, off, len),
@@ -723,7 +812,7 @@ impl MountFs for Overlay {
         match self.stat(rel) {
             None => return Err(enoent()),
             Some(a) if a.kind == NodeKind::Dir => return Err(eisdir()),
-            Some(_) => {}
+            Some(a) => self.may_remove_lower(rel, &a)?,
         }
         let lower_was_visible = self.lower_visible(rel);
         if self.upper.stat(rel).is_some() {
@@ -734,14 +823,15 @@ impl MountFs for Overlay {
     }
 
     fn rmdir(&mut self, rel: &str) -> io::Result<()> {
-        match self.stat(rel) {
-            Some(a) if a.kind == NodeKind::Dir => {}
+        let victim = match self.stat(rel) {
+            Some(a) if a.kind == NodeKind::Dir => a,
             Some(_) => return Err(enotdir()),
             None => return Err(enoent()),
-        }
+        };
         if !self.readdir(rel)?.is_empty() {
             return Err(enotempty());
         }
+        self.may_remove_lower(rel, &victim)?;
         let lower_was_visible = self.lower_visible(rel);
         if self.upper.stat(rel).is_some() {
             self.clear_markers(rel)?;
@@ -1258,6 +1348,92 @@ mod tests {
         // Even with the whiteout of `a/old` gone with the old upper `a`.
         assert!(o.upper.stat("a/.wh.old").is_none());
         assert!(o.upper.stat("a/.wh..wh..opq").is_some());
+    }
+
+    #[test]
+    fn a_copy_up_keeps_times_to_the_nanosecond_and_the_directory_untouched() {
+        use crate::fs::{SetTime, Time};
+        let mut lower = TmpFs::new();
+        lower.mkdir("d", 0o755).unwrap();
+        lower.create("d/f", 0o640).unwrap();
+        lower.write_at("d/f", 0, b"lower").unwrap();
+        let at = |sec, nsec| SetTime::Set { sec, nsec };
+        lower
+            .set_times("d/f", at(1_000, 123_456_789), at(2_000, 987_654_321))
+            .unwrap();
+        lower.set_times("d", at(10, 1), at(20, 2)).unwrap();
+        let mut o = Overlay::new(Box::new(lower), Box::new(TmpFs::new()));
+        let before = o.stat("d/f").unwrap();
+        assert_eq!(before.mtime, Time::new(2_000, 987_654_321));
+
+        // A change that isn't to the times: the copy has the lower's, to the
+        // nanosecond, and its directory's are what they were.
+        o.set_mode("d/f", 0o600).unwrap();
+        let after = o.stat("d/f").unwrap();
+        assert_ne!(after.inode, before.inode, "copied up");
+        assert_eq!(after.atime, Time::new(1_000, 123_456_789));
+        assert_eq!(after.mtime, Time::new(2_000, 987_654_321));
+        assert!(after.ctime > before.ctime, "the copy's own change time");
+        let dir = o.stat("d").unwrap();
+        assert_eq!((dir.atime, dir.mtime), (Time::new(10, 1), Time::new(20, 2)));
+
+        // A write is a change like any other: the file's time moves on.
+        o.write_at("d/f", 0, b"upper").unwrap();
+        assert!(o.stat("d/f").unwrap().mtime > Time::new(2_000, 987_654_321));
+        // And a new name in the directory is the directory's.
+        o.create("d/new", 0o644).unwrap();
+        assert!(o.stat("d").unwrap().mtime > Time::new(20, 2));
+    }
+
+    #[test]
+    fn flags_are_the_uppers_and_bind_the_lower_layers_names() {
+        use crate::fs::flags;
+        let mut lower = TmpFs::new();
+        lower.mkdir("d", 0o755).unwrap();
+        lower.create("d/f", 0o644).unwrap();
+        lower.create("d/g", 0o644).unwrap();
+        // A lower layer without flags (an image) shows none.
+        let ro = crate::fs::ReadOnly::new(NoFlags(lower));
+        let mut o = Overlay::new(Box::new(ro), Box::new(TmpFs::new()));
+        assert_eq!(o.get_flags("d/f").unwrap(), 0);
+
+        // Setting one copies the file up; then it can't be removed.
+        o.set_flags("d/f", flags::IMMUTABLE, None).unwrap();
+        assert_eq!(o.get_flags("d/f").unwrap(), flags::IMMUTABLE);
+        assert_eq!(o.stat("d/f").unwrap().flags, flags::IMMUTABLE);
+        assert_eq!(o.unlink("d/f").unwrap_err().raw_os_error(), Some(1));
+        assert_eq!(
+            o.set_mode("d/f", 0o600).unwrap_err().raw_os_error(),
+            Some(1)
+        );
+        o.set_flags("d/f", 0, None).unwrap();
+        o.unlink("d/f").unwrap();
+
+        // An append-only directory keeps the lower layer's names too, which
+        // go by a whiteout made in it.
+        o.set_flags("d", flags::APPEND, None).unwrap();
+        assert_eq!(o.unlink("d/g").unwrap_err().raw_os_error(), Some(1));
+        assert!(o.stat("d/g").is_some());
+        o.create("d/more", 0o644).unwrap();
+        o.set_flags("d", 0, None).unwrap();
+        o.unlink("d/g").unwrap();
+        assert!(o.stat("d/g").is_none());
+    }
+
+    /// A filesystem that keeps no inode flags, as an image's is.
+    #[derive(Debug)]
+    struct NoFlags(TmpFs);
+
+    impl MountFs for NoFlags {
+        fn stat(&mut self, rel: &str) -> Option<Attrs> {
+            self.0.stat(rel)
+        }
+        fn read_at(&mut self, rel: &str, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read_at(rel, off, buf)
+        }
+        fn readdir(&mut self, rel: &str) -> io::Result<Vec<DirEntry>> {
+            self.0.readdir(rel)
+        }
     }
 
     #[test]

@@ -78,6 +78,13 @@ impl<F: MountFs> MountFs for ReadOnly<F> {
     fn read_only(&self) -> bool {
         true
     }
+    // Reading leaves the access time alone, as on a read-only mount.
+    fn get_flags(&mut self, rel: &str) -> io::Result<u32> {
+        self.0.get_flags(rel)
+    }
+    fn set_flags(&mut self, _rel: &str, _flags: u32, _bsd: Option<u32>) -> io::Result<()> {
+        Err(erofs())
+    }
     fn set_times(&mut self, _rel: &str, _atime: SetTime, _mtime: SetTime) -> io::Result<()> {
         Err(erofs())
     }
@@ -221,6 +228,24 @@ impl<F: MountFs> MountFs for Shared<F> {
     }
     fn set_times(&mut self, rel: &str, atime: SetTime, mtime: SetTime) -> io::Result<()> {
         self.lock().set_times(rel, atime, mtime)
+    }
+    fn read_accessed(
+        &mut self,
+        rel: &str,
+        off: u64,
+        buf: &mut [u8],
+        atime: super::Atime,
+    ) -> io::Result<usize> {
+        self.lock().read_accessed(rel, off, buf, atime)
+    }
+    fn accessed(&mut self, rel: &str, atime: super::Atime) {
+        self.lock().accessed(rel, atime);
+    }
+    fn get_flags(&mut self, rel: &str) -> io::Result<u32> {
+        self.lock().get_flags(rel)
+    }
+    fn set_flags(&mut self, rel: &str, flags: u32, bsd: Option<u32>) -> io::Result<()> {
+        self.lock().set_flags(rel, flags, bsd)
     }
     fn set_owner(&mut self, rel: &str, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
         self.lock().set_owner(rel, uid, gid)

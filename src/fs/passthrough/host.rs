@@ -195,6 +195,7 @@ pub fn node_at(dirfd: RawFd, path: &CStr) -> io::Result<Node> {
 #[cfg(target_os = "macos")]
 pub fn attrs_at(dirfd: RawFd, path: &CStr) -> io::Result<super::super::Attrs> {
     use ounix::MetadataExt;
+    let time = |t: oscall::time::Timestamp| super::super::Time::new(t.secs, t.nanos);
     let m = ofs::symlink_metadata_at(at(dirfd), path)?;
     Ok(super::super::Attrs {
         kind: super::kind_of_mode(m.raw_mode()),
@@ -202,8 +203,14 @@ pub fn attrs_at(dirfd: RawFd, path: &CStr) -> io::Result<super::super::Attrs> {
         mode: m.raw_mode(),
         uid: m.uid(),
         gid: m.gid(),
-        atime: m.accessed().secs,
-        mtime: m.modified().secs,
+        // No status-change time comes without opening the node: its
+        // modification time stands in.
+        atime: time(m.accessed()),
+        mtime: time(m.modified()),
+        ctime: time(m.modified()),
+        btime: m.created().map(time),
+        flags: 0,
+        bsd_flags: 0,
         inode: m.inode(),
         nlink: u32::try_from(m.links()).unwrap_or(u32::MAX),
         rdev: m.rdev(),
@@ -253,6 +260,51 @@ pub fn set_times_nofollow(
         };
     }
     Ok(ounix::set_symlink_times_at(at(dirfd), path, times)?)
+}
+
+/// `FS_IOC_GETFLAGS`: the inode flags (`FS_*_FL`) of the open file or
+/// directory `file`. `ENOTTY` where its filesystem keeps none.
+#[cfg(any(target_os = "linux", nixvm_linux))]
+pub fn get_flags(file: &std::fs::File) -> io::Result<u32> {
+    // `_IOR('f', 1, long)`: the kernel writes an `int`, into room for a long.
+    let mut flags: std::ffi::c_long = 0;
+    // SAFETY: the request takes a pointer to that much, written for the
+    // call only; `file` is a regular file or a directory, never a device
+    // whose driver would read the number its own way.
+    unsafe {
+        oscall::io::unix::ioctl(
+            at(file.as_raw_fd()),
+            flags_request(2, 1),
+            (&raw mut flags).cast(),
+        )
+    }?;
+    Ok(flags as u32)
+}
+
+/// `FS_IOC_SETFLAGS`: replace `file`'s inode flags. The host decides:
+/// `EOPNOTSUPP` for a flag its filesystem doesn't keep, `EPERM` for one the
+/// user may not change.
+#[cfg(any(target_os = "linux", nixvm_linux))]
+pub fn set_flags(file: &std::fs::File, flags: u32) -> io::Result<()> {
+    // `_IOW('f', 2, long)`: the kernel reads an `int` from it.
+    let mut flags = std::ffi::c_long::from(flags as i32);
+    // SAFETY: as in `get_flags`; the kernel only reads through the pointer.
+    unsafe {
+        oscall::io::unix::ioctl(
+            at(file.as_raw_fd()),
+            flags_request(1, 2),
+            (&raw mut flags).cast(),
+        )
+    }?;
+    Ok(())
+}
+
+/// `_IOC(dir, 'f', nr, sizeof(long))`, as every Linux architecture nixvm
+/// runs on encodes it.
+#[cfg(any(target_os = "linux", nixvm_linux))]
+const fn flags_request(dir: u32, nr: u32) -> std::ffi::c_ulong {
+    ((dir << 30) | ((size_of::<std::ffi::c_long>() as u32) << 16) | (0x66 << 8) | nr)
+        as std::ffi::c_ulong
 }
 
 /// `statvfs(3)`: the filesystem's room and inode counts.
