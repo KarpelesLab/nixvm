@@ -575,7 +575,8 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> Result<u64, i64> {
-        self.darwin_reserve_aligned(cx, len, crate::darwin::load::DARWIN_PAGE, vcpu, mem)
+        let page = crate::darwin::load::page_size(self.arch);
+        self.darwin_reserve_aligned(cx, len, page, vcpu, mem)
     }
 
     /// [`Kernel::darwin_reserve`] aligned to `align` (a power of two).

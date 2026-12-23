@@ -150,6 +150,7 @@ impl Kernel {
         }
         let flags = (flags & !START_SUSPENDED) | START_TSD_BASE_SET;
         let start = Start {
+            arch: self.arch,
             pc: reg.start,
             sp: stack,
             regs: [pthread, 0, func, arg, stack, flags],
@@ -265,11 +266,14 @@ impl Kernel {
 /// How a new thread starts: its registers, and its TSD base.
 #[derive(Debug, Clone)]
 pub(super) struct Start {
+    /// The CPU it starts on: which registers these are.
+    pub(super) arch: crate::abi::Arch,
     pub(super) pc: u64,
     pub(super) sp: u64,
-    /// `x0`–`x5` (`x1`, the thread's port, is filled in).
+    /// `x0`–`x5` (`x1`, the thread's port, is filled in); on x86-64 `rdi`,
+    /// `rsi`, `rdx`, `rcx`, `r8`, `r9`.
     pub(super) regs: [u64; 6],
-    /// `TPIDRRO_EL0`.
+    /// `TPIDRRO_EL0`; on x86-64 `gs` base.
     pub(super) tsd: u64,
     /// Where in the TSD the thread's port goes (0: nowhere).
     pub(super) thread_self: u64,
@@ -278,6 +282,9 @@ pub(super) struct Start {
 impl Start {
     /// Point `v` at the entry with these registers, `port` in `x1`.
     pub(super) fn apply(&self, v: &mut dyn Vcpu, port: u32) {
+        if self.arch == crate::abi::Arch::X86_64 {
+            return super::x86::start_thread(self, v, port);
+        }
         for (i, r) in self.regs.iter().enumerate() {
             v.set_reg(i, if i == 1 { u64::from(port) } else { *r });
         }

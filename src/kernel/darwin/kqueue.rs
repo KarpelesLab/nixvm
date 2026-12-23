@@ -957,7 +957,7 @@ impl Kernel {
             cx.cur.wake_deadline = Some(cx.cur.wake_deadline.map_or(soon, |d| d.min(soon)));
         }
         // The changes are applied: the re-run mustn't apply them again.
-        vcpu.set_reg(2, 0);
+        super::x86::set_arg(self.arch, vcpu, 2, 0);
         Self::darwin_park(cx, chan);
         Call::done(0, Post::Bsd)
     }

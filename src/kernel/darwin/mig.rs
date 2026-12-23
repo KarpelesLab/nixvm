@@ -194,7 +194,7 @@ impl Kernel {
             },
             201 => {
                 // host_kernel_version: a kernel_version_t (offset, count, chars).
-                let v = format!("{}\0", self.darwin_versions(cx).kernel_version());
+                let v = format!("{}\0", self.darwin_kernel_version(cx));
                 let mut b = v.into_bytes();
                 let n = b.len() as u32;
                 b.resize(b.len().div_ceil(4) * 4, 0);
@@ -202,7 +202,7 @@ impl Kernel {
                 r.out.extend_from_slice(&b);
                 r
             }
-            202 => Reply::ok(id).u64(crate::darwin::load::DARWIN_PAGE),
+            202 => Reply::ok(id).u64(crate::darwin::load::page_size(self.arch)),
             206 => Reply::ports(id, vec![Some(Port::new(Some(Kobj::Clock)).send_right())]),
             // host_statistics, host_statistics64: as zeros (nothing to say).
             216 | 219 => {
@@ -649,6 +649,17 @@ pub(super) fn port_attributes(
 
 /// `host_info(flavor)`'s words.
 fn host_info(mem: &GuestMemory, flavor: u32) -> Option<Vec<u32>> {
+    // An x86-64 task (the one with that commpage) is on an x86-64 host:
+    // CPU_TYPE_X86 and CPU_SUBTYPE_X86_ARCH1, preferring CPU_TYPE_X86_64
+    // (CPU_SUBTYPE_X86_64_ALL) programs.
+    let (cpu, preferred) = if mem.has_high_page() {
+        ((7, 4), (0x0100_0007, 3))
+    } else {
+        (
+            (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E),
+            (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E),
+        )
+    };
     let (ncpus, mem) = super::sysctl::host_facts(mem);
     Some(match flavor {
         // HOST_BASIC_INFO: max/avail CPUs, memory (32-bit), CPU type,
@@ -657,8 +668,8 @@ fn host_info(mem: &GuestMemory, flavor: u32) -> Option<Vec<u32>> {
             ncpus,
             ncpus,
             mem.min(u64::from(u32::MAX)) as u32,
-            CPU_TYPE_ARM64,
-            CPU_SUBTYPE_ARM64E,
+            cpu.0,
+            cpu.1,
             0,
             ncpus,
             ncpus,
@@ -677,7 +688,7 @@ fn host_info(mem: &GuestMemory, flavor: u32) -> Option<Vec<u32>> {
         // HOST_CAN_HAS_DEBUGGER.
         11 => vec![0],
         // HOST_PREFERRED_USER_ARCH.
-        12 => vec![CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E],
+        12 => vec![preferred.0, preferred.1],
         _ => return None,
     })
 }

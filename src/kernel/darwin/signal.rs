@@ -43,24 +43,24 @@ use crate::vcpu::{GuestMemory, Vcpu};
 
 /// `UC_TRAD`, `UC_FLAVOR`: the trampoline's `infostyle` — a plain handler,
 /// or one taking `siginfo` and `ucontext` (`SA_SIGINFO`).
-const UC_TRAD: u64 = 1;
-const UC_FLAVOR: u64 = 30;
+pub(super) const UC_TRAD: u64 = 1;
+pub(super) const UC_FLAVOR: u64 = 30;
 /// `sigreturn`'s other uses (`_sigunaltstack`, after `siglongjmp` out of a
 /// handler on the alternate stack): mark the thread on it, or off.
-const UC_SET_ALT_STACK: u32 = 0x4000_0000;
-const UC_RESET_ALT_STACK: u32 = 0x8000_0000;
+pub(super) const UC_SET_ALT_STACK: u32 = 0x4000_0000;
+pub(super) const UC_RESET_ALT_STACK: u32 = 0x8000_0000;
 
 /// `sizeof(user64_siginfo_t)`, `struct user_ucontext64`, `mcontext64_t`
 /// (`UC_FLAVOR_SIZE64`), and the frame they make (16-aligned).
-const SIGINFO_SIZE: u64 = 104;
-const UCONTEXT_SIZE: u64 = 56;
+pub(super) const SIGINFO_SIZE: u64 = 104;
+pub(super) const UCONTEXT_SIZE: u64 = 56;
 const MCONTEXT_SIZE: u64 = 816;
 const FRAME_SIZE: u64 = SIGINFO_SIZE + UCONTEXT_SIZE + MCONTEXT_SIZE;
 /// Where the `ucontext` and `mcontext` are in the frame.
 const UCONTEXT_AT: u64 = SIGINFO_SIZE;
 const MCONTEXT_AT: u64 = SIGINFO_SIZE + UCONTEXT_SIZE;
 /// `C_64_REDZONE_LEN`.
-const REDZONE: u64 = 128;
+pub(super) const REDZONE: u64 = 128;
 
 /// In `mcontext64`: the exception state (`far`, `esr`, `exception`), the
 /// thread state (`x[29]`, `fp`, `lr`, `sp`, `pc`, `cpsr`, `flags`), the
@@ -81,7 +81,7 @@ const TS_IB_SIGNED_LR: u32 = 0x2;
 
 /// Darwin's `SS_ONSTACK`, `SS_DISABLE` (`stack_t.ss_flags`); Linux's
 /// `SS_DISABLE`.
-const SS_ONSTACK: u32 = 1;
+pub(super) const SS_ONSTACK: u32 = 1;
 const SS_DISABLE: u32 = 4;
 const LINUX_SS_DISABLE: u64 = 2;
 /// Darwin's `MINSIGSTKSZ`.
@@ -112,12 +112,13 @@ pub(in crate::kernel) struct SigFacts {
     pub(in crate::kernel) uid: u32,
     /// `si_value`.
     pub(in crate::kernel) value: u64,
-    /// A fault: its address and syndrome.
+    /// A fault: its address and syndrome (on x86-64 the trap number above
+    /// the error code's 32 bits).
     pub(in crate::kernel) fault: Option<(u64, u64)>,
 }
 
 /// Whether `sp` is on the alternate stack `(base, size, flags)`.
-fn on_alt_stack(alt: (u64, u64, u64), sp: u64) -> bool {
+pub(super) fn on_alt_stack(alt: (u64, u64, u64), sp: u64) -> bool {
     let (base, size, flags) = alt;
     flags & LINUX_SS_DISABLE == 0 && size != 0 && sp > base && sp <= base + size
 }
@@ -137,6 +138,10 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> bool {
+        super::GUEST.set(self.arch);
+        if self.arch == crate::abi::Arch::X86_64 {
+            return self.darwin_push_sigframe_x86(cx, sig, si, restore, vcpu, mem);
+        }
         let dsig = abi::signal_from_linux(sig);
         let act = cx.cur.handlers.get(sig as usize);
         let tramp = act.restorer;
@@ -249,7 +254,7 @@ impl Kernel {
 
     /// This thread's `sigreturn` token, made the first time.
     #[allow(clippy::unused_self)]
-    fn darwin_sig_token(&self, cx: &mut ServiceCtx) -> u64 {
+    pub(super) fn darwin_sig_token(&self, cx: &mut ServiceCtx) -> u64 {
         let Some(d) = cx.cur.darwin.as_mut() else {
             return 0;
         };
@@ -340,6 +345,9 @@ impl Kernel {
             // Whether a thread is on its alternate stack is where its stack
             // pointer is, here: nothing to record.
             return Call::done(0, Post::Bsd);
+        }
+        if self.arch == crate::abi::Arch::X86_64 {
+            return self.darwin_sigreturn_x86(cx, a, vcpu, mem);
         }
         let uctx = a[0];
         let Ok(uc) = mem.read_vec(uctx, UCONTEXT_SIZE as usize) else {

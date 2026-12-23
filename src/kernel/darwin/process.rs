@@ -148,7 +148,7 @@ impl Kernel {
         let Some(parent) = cx.cur.darwin.as_ref().map(|d| (**d).clone()) else {
             return Err(err(Errno::EINVAL));
         };
-        let call_pc = vcpu.pc();
+        let call_pc = super::x86::call_pc(self.arch, vcpu);
         let ca = CloneArgs {
             flags: 0,
             stack_ptr: 0,
@@ -177,7 +177,13 @@ impl Kernel {
         task.spawn = plan.map(Box::new);
         child.info.darwin = Some(Box::new(task));
         if let Some(v) = child.vcpu.as_mut() {
-            if spawn {
+            if self.arch == crate::abi::Arch::X86_64 {
+                if spawn {
+                    super::x86::reissue(v.as_mut(), call_pc, SPAWN_CONTINUE);
+                } else {
+                    super::x86::fork_child(v.as_mut());
+                }
+            } else if spawn {
                 v.set_reg(16, SPAWN_CONTINUE);
                 v.set_pc(call_pc);
             } else {
@@ -507,6 +513,9 @@ impl Kernel {
             self.darwin_wake(plan.cell.chan, i64::from(i32::MAX));
         }
         cx.cur.exit_signal = 0;
+        if self.arch == crate::abi::Arch::X86_64 {
+            return super::x86::replace_call(vcpu, abi::sys::EXIT, 127);
+        }
         vcpu.set_reg(16, abi::sys::EXIT);
         vcpu.set_reg(0, 127);
         let pc = vcpu.pc();

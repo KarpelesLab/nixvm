@@ -518,10 +518,10 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> Result<(u64, u64), u64> {
-        let len =
-            size.div_ceil(crate::darwin::load::DARWIN_PAGE) * crate::darwin::load::DARWIN_PAGE;
+        let page = crate::darwin::load::page_size(self.arch);
+        let len = size.div_ceil(page) * page;
         if flags & VM_FLAGS_ANYWHERE != 0 {
-            let align = (mask.saturating_add(1)).max(crate::darwin::load::DARWIN_PAGE);
+            let align = (mask.saturating_add(1)).max(page);
             if !align.is_power_of_two() {
                 return Err(kern::INVALID_ARGUMENT);
             }

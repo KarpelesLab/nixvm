@@ -1566,14 +1566,20 @@ impl Kernel {
         }
         // A Darwin task gets XNU's frame and its trampoline.
         #[cfg(feature = "darwin")]
-        if self.arch == Arch::Aarch64 && cx.cur.darwin.is_some() {
+        if cx.cur.darwin.is_some() {
+            // (x86-64: the trap number above the error code.)
+            let syndrome = if self.arch == Arch::X86_64 {
+                si.trapno << 32 | (si.err & 0xffff_ffff)
+            } else {
+                si.esr
+            };
             let facts = super::darwin::SigFacts {
                 code: si.code as i32,
                 errno: si.errno,
                 pid: si.pid as i32,
                 uid: si.uid as u32,
                 value: si.value,
-                fault: si.fault.then_some((si.addr, si.esr)),
+                fault: si.fault.then_some((si.addr, syndrome)),
             };
             return self.darwin_push_sigframe(cx, sig, &facts, restore_mask, vcpu, mem);
         }

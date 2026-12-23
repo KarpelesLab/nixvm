@@ -36,11 +36,13 @@ mod procinfo;
 mod psynch;
 mod region;
 mod signal;
+mod signal_x86;
 mod sysctl;
 mod thread;
 mod wait;
 mod workloop;
 mod workq;
+mod x86;
 
 pub(super) use region::SharedRegion;
 pub(super) use signal::SigFacts;
@@ -365,7 +367,8 @@ pub(super) struct Call {
     pub(super) done: Option<i64>,
     /// What to do with the result.
     pub(super) post: Post,
-    /// `x16`, as the task gave it.
+    /// `x16`, as the task gave it (an x86-64 task's call, numbered the same
+    /// way: [`Kernel::darwin_enter_x86`]).
     nr: u64,
     /// The arguments, `x0`–`x7`.
     args: [u64; 8],
@@ -398,10 +401,17 @@ impl Call {
     }
 }
 
-/// The Linux syscall number of `sys` on the VM's architecture (the guest's;
-/// a Darwin arm64 task runs on an aarch64 VM).
+thread_local! {
+    /// The architecture of the VM whose Darwin call this thread is
+    /// servicing ([`Kernel::darwin_enter`] and the other ways in set it).
+    static GUEST: std::cell::Cell<Arch> = const { std::cell::Cell::new(Arch::Aarch64) };
+}
+
+/// The Linux syscall number of `sys` on the VM's architecture (the guest's:
+/// a Darwin arm64 task runs on an aarch64 VM, an x86-64 one on an x86-64
+/// VM), for the call being serviced on this thread.
 fn linux_nr(sys: Sysno) -> u64 {
-    linux_nr_for(Arch::Aarch64, sys)
+    linux_nr_for(GUEST.get(), sys)
 }
 
 /// [`linux_nr`] for `arch`: the reverse of [`arch::decode`], built once.
@@ -440,6 +450,10 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> Call {
+        GUEST.set(self.arch);
+        if self.arch == Arch::X86_64 {
+            return self.darwin_enter_x86(cx, vcpu, mem);
+        }
         // XNU reads the call as an `int`: `w16`.
         let nr = u64::from(vcpu.reg(16) as u32);
         let args: [u64; 8] = std::array::from_fn(|i| vcpu.reg(i));
@@ -461,7 +475,8 @@ impl Kernel {
     }
 
     /// Put `ret` (the call's result, Linux-style) where the task expects it,
-    /// converting what [`Call::post`] says, and step past the `svc`.
+    /// converting what [`Call::post`] says, and step past the `svc` (or
+    /// x86-64's `syscall`: `rax`, `rdx` and the carry flag, [`x86`]).
     pub(super) fn darwin_leave(
         &self,
         cx: &mut ServiceCtx,
@@ -470,6 +485,7 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) {
+        GUEST.set(self.arch);
         if matches!(call.post, Post::SpawnExec) && is_err(ret) {
             self.darwin_spawn_failed(cx, ret, vcpu);
             return;
@@ -487,6 +503,7 @@ impl Kernel {
         vcpu.set_syscall_ret(x0);
         match call.post {
             Post::Mach | Post::Raw | Post::VmAddress { .. } => {}
+            _ if self.arch == Arch::X86_64 => x86::bsd_return(vcpu, x1, failed),
             _ => {
                 vcpu.set_reg(1, x1);
                 let f = vcpu.rflags();
@@ -925,6 +942,9 @@ fn last_off(raw: &[u8]) -> Option<u64> {
 
 /// A call's class and name, for the trace.
 fn describe(nr: u64, x0: u64) -> (&'static str, String) {
+    if nr >> 24 == x86::MACHDEP >> 24 {
+        return ("machdep", format!("machdep_{}", nr & !x86::MACHDEP));
+    }
     if nr == abi::ARM64_PLATFORM_CALL {
         return ("platform", "platform_syscall".to_string());
     }
@@ -984,6 +1004,10 @@ mod tests {
     #[test]
     fn calls_are_named_for_the_trace() {
         assert_eq!(describe(4, 0), ("bsd", "write".to_string()));
+        assert_eq!(
+            describe(x86::MACHDEP | 3, 0),
+            ("machdep", "machdep_3".to_string())
+        );
         assert_eq!(describe(0, 4), ("bsd", "write".to_string()));
         assert_eq!(
             describe(28u64.wrapping_neg(), 0),

@@ -70,6 +70,8 @@ impl Kernel {
             spec,
             ncpus,
         )?;
+        // (An x86-64 program reads its CPU from the commpage.)
+        load::set_commpage_cpu(mem, &self.cpu_features, ncpus);
         Ok((l.image, crate::darwin::keys_for(l.cpu, l.dyld_cpu)))
     }
 

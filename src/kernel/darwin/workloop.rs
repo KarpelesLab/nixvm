@@ -390,7 +390,7 @@ impl Kernel {
                 d.wl_wait = Some((id, ident));
             }
             // Applied: the wait's re-runs mustn't apply them again.
-            vcpu.set_reg(2, 0);
+            super::x86::set_arg(self.arch, vcpu, 2, 0);
             Self::darwin_park(cx, chan);
             return Call::done(0, Post::Bsd);
         }

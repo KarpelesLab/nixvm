@@ -164,7 +164,7 @@ impl Kernel {
                     }
                     None => {}
                 }
-                vcpu.set_reg(1, 0);
+                super::x86::set_arg(self.arch, vcpu, 1, 0);
                 self.darwin_workq_return(cx, vcpu, mem)
             }
             other => {
@@ -244,7 +244,7 @@ impl Kernel {
             .as_ref()
             .and_then(|d| d.state.lock().unwrap().pthread)
             .ok_or(einval)?;
-        let page = crate::darwin::load::DARWIN_PAGE;
+        let page = crate::darwin::load::page_size(self.arch);
         let size = GUARD + STACK + reg.size.div_ceil(page) * page;
         // VM_FLAGS_ANYWHERE, read/write.
         let at = self
@@ -266,7 +266,7 @@ impl Kernel {
             workloop: d.workloop,
         };
         let (list, n) = d.write(wq.pthread, mem).ok_or(einval)?;
-        let start = upcall(&reg, &wq, flags | flag::TSD_BASE_SET, list, n);
+        let start = upcall(self.arch, &reg, &wq, flags | flag::TSD_BASE_SET, list, n);
         let mut sh = self.shared.lock().unwrap();
         let (tid, port) = self.darwin_new_thread(&mut sh, cx, &start, vcpu, mem)?;
         if let Some(d) = sh
@@ -340,7 +340,7 @@ impl Kernel {
         match next {
             Some((Some(reg), (flags, list, n))) => {
                 Self::darwin_unpark(cx);
-                let start = upcall(&reg, &wq, flags | flag::REUSE, list, n);
+                let start = upcall(self.arch, &reg, &wq, flags | flag::REUSE, list, n);
                 let port = cx.cur.darwin.as_ref().map_or(0, |d| d.thread_port);
                 start.apply(vcpu, port);
                 Call::done(0, Post::Redirect)
@@ -362,10 +362,18 @@ impl Kernel {
 /// `n` kevents at `events`): `start_wqthread(self, kport, stacklowaddr,
 /// keventlist, flags, nkevents)`, on the stack below its `pthread_t` (or
 /// below the events, when they are on it).
-fn upcall(reg: &super::thread::Pthread, wq: &WqThread, flags: u64, events: u64, n: u64) -> Start {
+fn upcall(
+    arch: crate::abi::Arch,
+    reg: &super::thread::Pthread,
+    wq: &WqThread,
+    flags: u64,
+    events: u64,
+    n: u64,
+) -> Start {
     // Below the events and a workloop's id just before them.
     let top = if events != 0 { events - 8 } else { wq.pthread };
     Start {
+        arch,
         pc: reg.wqthread,
         sp: top & !15,
         regs: [wq.pthread, 0, wq.stack_bottom, events, flags, n],

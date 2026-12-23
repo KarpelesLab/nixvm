@@ -2260,6 +2260,10 @@ pub struct Kernel {
     /// read once (see `darwin`).
     #[cfg(feature = "darwin")]
     darwin_version: std::sync::OnceLock<darwin::Versions>,
+    /// The time-stamp counter's rate, as x86-64 Darwin tasks' commpages
+    /// publish it (`None`: the CPU's counter isn't a clock), once known.
+    #[cfg(feature = "darwin")]
+    darwin_nanotime: std::sync::OnceLock<Option<crate::darwin::commpage_x86::Nanotime>>,
     /// The VM's bootstrap port and named services.
     #[cfg(feature = "darwin")]
     darwin_bootstrap: std::sync::OnceLock<darwin::bootstrap::Bootstrap>,
@@ -2978,6 +2982,8 @@ impl Kernel {
             darwin_region: Mutex::new([None, None]),
             #[cfg(feature = "darwin")]
             darwin_version: std::sync::OnceLock::new(),
+            #[cfg(feature = "darwin")]
+            darwin_nanotime: std::sync::OnceLock::new(),
             #[cfg(feature = "darwin")]
             darwin_bootstrap: std::sync::OnceLock::new(),
             #[cfg(feature = "darwin")]
@@ -3979,6 +3985,11 @@ impl Kernel {
             && (t.ret_nr.take().is_some() | t.restart.take().is_some())
         {
             Self::ptrace_forget_if_idle(cx);
+        }
+        // An x86-64 Darwin task reads the time from its commpage.
+        #[cfg(feature = "darwin")]
+        if self.arch == Arch::X86_64 && cx.cur.darwin.is_some() {
+            self.darwin_clock_x86(vcpu, mem);
         }
         match exit {
             Exit::Syscall => {

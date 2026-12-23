@@ -101,6 +101,10 @@ impl Kernel {
 /// The CPU count and memory size a Darwin task is told (what the commpage
 /// says).
 pub(super) fn host_facts(mem: &GuestMemory) -> (u32, u64) {
+    // (An x86-64 task's commpage is elsewhere, and laid out its own way.)
+    if let Some(facts) = super::x86::host_facts(mem) {
+        return facts;
+    }
     let ncpus = mem
         .read_vec(COMMPAGE_ARM64 + 0x22, 1)
         .map_or(1, |b| b[0])
@@ -288,17 +292,19 @@ impl Kernel {
             v.push(0);
             v
         };
-        let ncpus = i32::from(
-            mem.read_vec(COMMPAGE_ARM64 + 0x22, 1)
-                .map_or(1, |b| b[0])
-                .max(1),
-        );
-        let memsize = mem.read_u64(COMMPAGE_ARM64 + 0x38).unwrap_or(0) as i64;
+        let (ncpus, memsize) = host_facts(mem);
+        let (ncpus, memsize) = (ncpus as i32, memsize as i64);
+        // What an x86-64 task is told instead.
+        if self.arch == crate::abi::Arch::X86_64
+            && let Some(value) = super::x86::sysctl(name)
+        {
+            return value;
+        }
         match name {
             "kern.ostype" => string("Darwin"),
             "kern.osrelease" => string(&self.darwin_versions(cx).release),
             "kern.osrevision" => int(199_506),
-            "kern.version" => string(&self.darwin_versions(cx).kernel_version()),
+            "kern.version" => string(&self.darwin_kernel_version(cx)),
             "kern.maxvnodes" => int(263_168),
             "kern.maxproc" => int(4000),
             "kern.maxfiles" | "kern.maxfilesperproc" => int(cx
