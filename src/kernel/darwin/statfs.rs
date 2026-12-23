@@ -237,27 +237,26 @@ impl Kernel {
                 Err(e) => return Call::done(e, Post::Bsd),
             }
         };
-        let vol = match abs {
-            Some(abs) => match self.darwin_volume_of(cx, &abs, vcpu, mem) {
+        let vol = if let Some(abs) = abs {
+            match self.darwin_volume_of(cx, &abs, vcpu, mem) {
                 Ok(v) => v,
                 Err(e) => return Call::done(e, Post::Bsd),
-            },
+            }
+        } else {
             // A pipe, a socket, a terminal: what Linux says of it, on a
             // filesystem with no mount point of its own.
-            None => {
-                let buf = s + SCRATCH_AUX;
-                let fd = a[0] as i32 as i64 as u64;
-                let r = self.darwin_sys(cx, Sysno::Fstatfs, [fd, buf, 0, 0, 0, 0], vcpu, mem);
-                if is_err(r) {
-                    return Call::done(r, Post::Bsd);
-                }
-                let Ok(linux) = mem.read_vec(buf, LINUX_STATFS_LEN) else {
-                    return Call::fail(Errno::EFAULT);
-                };
-                let st = self.darwin_lstat(cx, fd, 0, 0, buf, vcpu, mem);
-                let dev = st.as_ref().map_or(0, LinuxStat::dev);
-                Volume::new(&linux, "devtmpfs", dev, "/dev".into(), "devfs".into())
+            let buf = s + SCRATCH_AUX;
+            let fd = super::bsd::int(a[0]);
+            let r = self.darwin_sys(cx, Sysno::Fstatfs, [fd, buf, 0, 0, 0, 0], vcpu, mem);
+            if is_err(r) {
+                return Call::done(r, Post::Bsd);
             }
+            let Ok(linux) = mem.read_vec(buf, LINUX_STATFS_LEN) else {
+                return Call::fail(Errno::EFAULT);
+            };
+            let st = self.darwin_lstat(cx, fd, 0, 0, buf, vcpu, mem);
+            let dev = st.as_ref().map_or(0, LinuxStat::dev);
+            Volume::new(&linux, "devtmpfs", dev, "/dev".into(), "devfs".into())
         };
         if mem.write(a[1], &vol.encode()).is_err() {
             return Call::fail(Errno::EFAULT);

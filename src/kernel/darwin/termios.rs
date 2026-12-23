@@ -470,7 +470,7 @@ mod tests {
         // ISIG|ICANON|ECHO|ECHOE|ECHOK|ECHOCTL|ECHOKE|IEXTEN|PENDIN.
         assert_eq!(word(0), 0x100 | 0x400 | 0x2000 | 0x4000);
         assert_eq!(word(4), 0x1 | 0x4);
-        assert_eq!(word(8), 13 | 0x30 | 0x80 | 0x400);
+        assert_eq!(word(8), 0xd | 0x30 | 0x80 | 0x400);
         assert_eq!(
             word(12),
             0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x200 | 0x800 | 0x8000 | 0x4000

@@ -114,7 +114,7 @@ impl Kernel {
         // No buffer asks for the size, whatever `size` says.
         let size = if a[2] == 0 { 0 } else { a[3] };
         let (sys, target) = if by_fd {
-            (Sysno::Fgetxattr, a[0] as i32 as i64 as u64)
+            (Sysno::Fgetxattr, super::bsd::int(a[0]))
         } else if options & NOFOLLOW != 0 {
             (Sysno::Lgetxattr, a[0])
         } else {
@@ -148,7 +148,7 @@ impl Kernel {
             Err(e) => return Call::fail(e),
         };
         let (sys, target) = if by_fd {
-            (Sysno::Fsetxattr, a[0] as i32 as i64 as u64)
+            (Sysno::Fsetxattr, super::bsd::int(a[0]))
         } else if options & NOFOLLOW != 0 {
             (Sysno::Lsetxattr, a[0])
         } else {
@@ -202,7 +202,7 @@ impl Kernel {
             Err(e) => return Call::fail(e),
         };
         let (sys, target) = if by_fd {
-            (Sysno::Fremovexattr, a[0] as i32 as i64 as u64)
+            (Sysno::Fremovexattr, super::bsd::int(a[0]))
         } else if options & NOFOLLOW != 0 {
             (Sysno::Lremovexattr, a[0])
         } else {
@@ -227,7 +227,7 @@ impl Kernel {
             return Call::fail(Errno::EINVAL);
         }
         let (sys, target) = if by_fd {
-            (Sysno::Flistxattr, a[0] as i32 as i64 as u64)
+            (Sysno::Flistxattr, super::bsd::int(a[0]))
         } else if options & NOFOLLOW != 0 {
             (Sysno::Llistxattr, a[0])
         } else {

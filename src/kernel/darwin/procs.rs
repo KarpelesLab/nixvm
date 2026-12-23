@@ -294,7 +294,7 @@ mod tests {
         p.args = b"sh\0-c\0\0x\0".to_vec();
         assert_eq!(p.argv(), [&b"sh"[..], b"-c", b"", b"x"]);
         p.args.clear();
-        assert!(p.argv().is_empty());
+        assert_eq!(p.argv(), Vec::<&[u8]>::new());
     }
 
     #[test]

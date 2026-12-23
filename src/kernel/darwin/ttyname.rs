@@ -115,7 +115,7 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> Call {
-        let fd = a[0] as i32 as i64 as u64;
+        let fd = super::bsd::int(a[0]);
         if start >= LISTED {
             return Call::done(0, Post::Bsd);
         }

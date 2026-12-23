@@ -367,7 +367,9 @@ impl Ptys {
         }
     }
 
-    /// The ptys there are: those whose master is open.
+    /// The ptys there are: those whose master is open (what a Darwin task
+    /// finds listed in `/dev`).
+    #[cfg(feature = "darwin")]
     pub(super) fn live(&self) -> Vec<usize> {
         let open = |(n, p): (usize, &Pty)| p.master_open.then_some(n);
         self.table.iter().enumerate().filter_map(open).collect()

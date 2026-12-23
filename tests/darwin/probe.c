@@ -296,6 +296,29 @@ static void files(void) {
     kv("lstat_extended", (u64)(!r.carry && *(u64 *)(st + 96) == 11 && acl == 0));
 
     kv("mkfifo", err(sys6(132, (i64)"/fifo", 0644, 0, 0, 0, 0)));
+    // chmod_extended / fchmod_extended (chmodx_np, copyfile): a mode with
+    // no owner (KAUTH_UID_NONE) and no ACL; both at once; a real ACL.
+    {
+        char sb[144];
+        struct {
+            u32 magic;
+            u8 owner[16], group[16];
+            u32 entries, flags;
+        } sec = {0x012cc16d, {0}, {0}, 0xffffffff, 0};
+        put("/tmp/xmode", "x");
+        u32 none = 0xffffffff - 100;
+        r = sys6(282, (i64)"/tmp/xmode", none, none, 0640, -1, 0);
+        sys6(SYS_stat64, (i64)"/tmp/xmode", (i64)sb, 0, 0, 0, 0);
+        kv("chmod_extended", err(r) * 100000 + (*(u16 *)(sb + 4) & 07777));
+        i64 xf = sys(SYS_open, (i64)"/tmp/xmode", 2, 0);
+        r = sys6(283, xf, 7, 8, 0600, (i64)&sec, 0);
+        sys(SYS_fstat64, xf, (i64)sb, 0);
+        kv("fchmod_extended", err(r) * 100000 + (*(u16 *)(sb + 4) & 07777));
+        kv("fchmod_extended_owner", *(u32 *)(sb + 16) * 10 + *(u32 *)(sb + 20));
+        sec.entries = 1;
+        kv("fchmod_extended_acl", err(sys6(283, xf, none, none, 0600, (i64)&sec, 0)));
+        sys(SYS_close, xf, 0, 0);
+    }
     sys6(SYS_stat64, (i64)"/fifo", (i64)st, 0, 0, 0, 0);
     kv("mkfifo_mode", *(u16 *)(st + 4));
     // gettid: no thread has assumed an identity (ESRCH).

@@ -247,7 +247,7 @@ fn timespec(t: (u64, u64)) -> [u8; 16] {
 }
 
 /// `n`'s answer to `ask`.
-#[allow(clippy::too_many_lines)] // the attributes, in their order
+#[allow(clippy::too_many_lines, clippy::match_same_arms)] // the attributes, in their order
 fn pack(ask: &Ask, n: &Node<'_>, pack_inval: bool, bulk: bool) -> Vec<u8> {
     let st = n.st;
     let valid = ask.common & RETURNED != 0;
@@ -416,6 +416,7 @@ fn pack(ask: &Ask, n: &Node<'_>, pack_inval: bool, bulk: bool) -> Vec<u8> {
 
 /// The volume attributes `bits` of `v`, in the order XNU packs them
 /// (the bits', but `SPACEUSED` after `SPACEAVAIL` and the names last).
+#[allow(clippy::match_same_arms)] // the attributes, in their order
 fn pack_volume(p: &mut Packer, bits: u32, v: &Volume) {
     const ORDER: [u32; 27] = [
         0x1,

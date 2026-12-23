@@ -406,6 +406,10 @@ fn darwin_programs_run_on_rsemu() {
         "guarded_open_no_cloexec=22",
         "lstat_extended=1",
         "mkfifo=0",
+        "chmod_extended=416",
+        "fchmod_extended=384",
+        "fchmod_extended_owner=78",
+        "fchmod_extended_acl=45",
         "mkfifo_mode=4516", // S_IFIFO | 0644
         "gettid=3",         // ESRCH
         // fcntl's structures.
@@ -675,6 +679,161 @@ fn a_macos_root_runs_pipelines() {
         (code, out.as_str()),
         (0, "bg\nb=3\na=0\nend\n"),
         "jobs: {err}"
+    );
+}
+
+/// File tools of a real macOS userland (`NIXVM_DARWIN_ROOT`, as
+/// [`a_macos_root_runs_echo`]), in the sandbox's own `/tmp`: `df` and
+/// `mount` (`getfsstat64`), `ls -l@O` (`getattrlistbulk`, extended
+/// attributes, file flags), `xattr`, `touch -t` and `stat` (`setattrlist`
+/// times), `cp -p`, `cp -c` (a clone refused, so copied), `mv`, `tar` and
+/// `find -newer`.
+#[test]
+fn a_macos_root_runs_file_tools() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    let root = Path::new(&root);
+    let _one = one_at_a_time();
+    let mem = 1 << 30;
+    let (code, out, err) = boot_with(root, &["/bin/df", "-h", "/"], mem);
+    assert_eq!(code, 0, "df: {err}");
+    assert!(
+        out.lines().nth(1).is_some_and(|l| l.ends_with(" /")),
+        "df: {out}"
+    );
+    let (code, out, err) = boot_with(root, &["/sbin/mount"], mem);
+    assert_eq!(code, 0, "mount: {err}");
+    assert!(out.lines().any(|l| l.contains(" on / (")), "mount: {out}");
+    assert!(
+        out.lines().any(|l| l.contains(" on /dev (devfs")),
+        "mount: {out}"
+    );
+    let (code, out, err) = boot_with(root, &["/bin/ls", "-l@O", "/"], mem);
+    assert_eq!(code, 0, "ls -l@O: {err}");
+    assert!(out.lines().any(|l| l.ends_with(" usr")), "ls -l@O: {out}");
+    let script = "cd /tmp && echo hi > f \
+        && touch -t 202001020304 f && stat -f %Sm -t %Y%m%d%H%M f \
+        && cp -p f g && stat -f %Sm -t %Y g \
+        && cp -c f c && cat c \
+        && mv g h && ls h \
+        && mkdir d && echo x > d/n && tar cf t.tar d && tar tf t.tar \
+        && touch -t 203001010000 d/n && find d -newer t.tar -type f";
+    let (code, out, err) = boot_with(root, &["/bin/sh", "-c", script], mem);
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "202001020304\n2020\nhi\nh\nd/\nd/n\nd/n\n"),
+        "files: {err}"
+    );
+    if !root.join("usr/bin/xattr").exists() {
+        eprintln!("no xattr(1) in the root; skipping its part");
+        return;
+    }
+    let script = "cd /tmp && echo hi > f \
+        && xattr -w com.example.k v1 f && xattr -p com.example.k f && xattr f \
+        && ls -l@ f | grep -c com.example.k \
+        && cp -p f g && xattr g \
+        && xattr -d com.example.k f && xattr f | wc -l | tr -d ' '";
+    let (code, out, err) = boot_with(root, &["/bin/sh", "-c", script], mem);
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "v1\ncom.example.k\n1\ncom.example.k\n0\n"),
+        "xattr: {err}"
+    );
+}
+
+/// Process and terminal tools of a real macOS userland
+/// (`NIXVM_DARWIN_ROOT`, as [`a_macos_root_runs_echo`]): `ps` (`kern.proc`,
+/// `kern.procargs2`), `lsof` (`proc_info`'s lists, a process's directories,
+/// mapped files and descriptors), `sysctl`; and on a pseudo-terminal that
+/// `script` makes, `tty` (the slave found in `/dev`), `stty` (`termios`
+/// both ways), `ps`'s terminal column and an interactive `zsh`.
+#[test]
+fn a_macos_root_lists_processes() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    let root = Path::new(&root);
+    let _one = one_at_a_time();
+    let mem = 1 << 30;
+    // The shell is PID 2, under the launchd every Darwin task sees at 1.
+    let script = "sleep 600 & /bin/ps -axo pid=,ppid=,command=; kill $!";
+    let (code, out, err) = boot_with(root, &["/bin/sh", "-c", script], mem);
+    assert_eq!(code, 0, "ps: {err}");
+    let rows: Vec<Vec<&str>> = out
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    let has = |want: &[&str]| rows.iter().any(|r| r.starts_with(want));
+    assert!(has(&["1", "0"]), "ps, launchd: {out}");
+    assert!(
+        rows.iter()
+            .any(|r| r.starts_with(&["1"]) && r[2].contains("launchd")),
+        "ps, launchd: {out}"
+    );
+    assert!(has(&["2", "1", "/bin/sh", "-c"]), "ps, the shell: {out}");
+    assert!(
+        rows.iter().any(|r| r[1..] == ["2", "sleep", "60"]),
+        "ps, a child: {out}"
+    );
+    let script = "/usr/sbin/sysctl -n kern.ostype kern.argmax && /usr/sbin/sysctl vm.loadavg";
+    let (code, out, err) = boot_with(root, &["/bin/sh", "-c", script], mem);
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "Darwin\n1048576\nvm.loadavg: { 0.00 0.00 0.00 }\n"),
+        "sysctl: {err}"
+    );
+    if root.join("usr/sbin/lsof").exists() {
+        let script = "sleep 600 & /usr/sbin/lsof -p $!; kill $!";
+        let (code, out, err) = boot_with(root, &["/bin/sh", "-c", script], mem);
+        assert_eq!(code, 0, "lsof: {err}");
+        let rows: Vec<Vec<&str>> = out
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        // COMMAND PID USER FD TYPE ... NAME
+        let fd = |name: &str| rows.iter().find(|r| r.get(3) == Some(&name));
+        assert!(
+            fd("cwd").is_some_and(|r| r[0] == "sleep" && r[4] == "DIR"),
+            "lsof, cwd: {out}"
+        );
+        assert!(
+            fd("rtd").is_some_and(|r| r.last() == Some(&"/")),
+            "lsof, root: {out}"
+        );
+        assert!(fd("txt").is_some_and(|r| r[4] == "REG"), "lsof, txt: {out}");
+        assert!(
+            fd("0r").is_some() || fd("0u").is_some(),
+            "lsof, fd 0: {out}"
+        );
+    } else {
+        eprintln!("no lsof(8) in the root; skipping its part");
+    }
+    // On a pseudo-terminal: its name, its settings, whose it is.
+    let on_pty = |cmd: &[&str]| {
+        let mut argv = vec!["/usr/bin/script", "-q", "/dev/null"];
+        argv.extend_from_slice(cmd);
+        boot_with(root, &argv, mem)
+    };
+    let script = "tty; stty -a | head -1; ps -o tty= -p $$; \
+                  stty raw -echo; stty -a | grep -c -- '-icanon'; stty sane";
+    let (code, out, err) = on_pty(&["/bin/sh", "-c", script]);
+    assert_eq!(code, 0, "on a pty: {err}");
+    let lines: Vec<&str> = out.lines().map(str::trim).collect();
+    assert!(lines.contains(&"/dev/ttys000"), "tty: {out}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("speed 38400 baud;")),
+        "stty: {out}"
+    );
+    assert!(lines.contains(&"ttys000"), "ps on a pty: {out}");
+    assert!(lines.contains(&"1"), "stty raw: {out}");
+    let (code, out, err) = on_pty(&["/bin/zsh", "-f", "-i", "-c", "echo tty=$TTY $((6*7))"]);
+    assert_eq!(code, 0, "zsh -i: {err}");
+    assert!(
+        out.lines().any(|l| l.trim() == "tty=/dev/ttys000 42"),
+        "zsh -i: {out}"
     );
 }
 

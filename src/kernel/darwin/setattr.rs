@@ -35,6 +35,13 @@ const FSOPT_NOFOLLOW: u64 = 0x1;
 /// Linux's `UTIME_OMIT`.
 const UTIME_OMIT: u64 = 0x3fff_fffe;
 
+/// `KAUTH_UID_NONE`, `KAUTH_GID_NONE`: no owner given.
+const KAUTH_ID_NONE: u32 = u32::MAX - 100;
+/// Where a `struct kauth_filesec`'s ACL entry count is, and the count
+/// that says it has no ACL (`KAUTH_FILESEC_NOACL`).
+const FILESEC_ACL_COUNT: u64 = 36;
+const FILESEC_NOACL: u32 = u32::MAX;
+
 /// What a call sets the attributes of.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Target {
@@ -290,6 +297,75 @@ impl Kernel {
             let r = self.darwin_set_flags(cx, target, flags, vcpu, mem);
             if is_err(r) {
                 return Call::done(r, Post::Bsd);
+            }
+        }
+        for (sys, args) in calls {
+            let r = self.darwin_sys(cx, sys, args, vcpu, mem);
+            if is_err(r) {
+                return Call::done(r, Post::Bsd);
+            }
+        }
+        Call::done(0, Post::Bsd)
+    }
+
+    /// `chmod_extended(path, uid, gid, mode, xsecurity)` and
+    /// `fchmod_extended(fd, …)` — what `chmodx_np`, `copyfile` and `cp -p`
+    /// set an owner, a mode and an ACL with at once. `uid`/`gid` of
+    /// `KAUTH_UID_NONE` and a `mode` of -1 are left alone. There are no
+    /// ACLs: removing one (`xsecurity` null), leaving it (-1) and a file
+    /// security with none in it are all the same; a real one is `ENOTSUP`.
+    pub(super) fn darwin_chmod_extended(
+        &self,
+        cx: &mut ServiceCtx,
+        target: Target,
+        a: [u64; 4],
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let [uid, gid, mode, xsecurity] = a;
+        let (uid, gid, mode) = (uid as u32, gid as u32, mode as u32);
+        if xsecurity != 0 && xsecurity != u64::MAX {
+            // struct kauth_filesec: a magic, two GUIDs, then the ACL's
+            // entry count — KAUTH_FILESEC_NOACL for none.
+            let Ok(entries) = mem.read_u32(xsecurity + FILESEC_ACL_COUNT) else {
+                return Call::fail(Errno::EFAULT);
+            };
+            if entries != FILESEC_NOACL {
+                self.note_unsupported("Darwin ACL", u64::from(entries));
+                return Call::fail(Errno::EOPNOTSUPP);
+            }
+        }
+        let mut calls = Vec::new();
+        if uid != KAUTH_ID_NONE || gid != KAUTH_ID_NONE {
+            let id = |v: u32| {
+                if v == KAUTH_ID_NONE {
+                    u64::MAX
+                } else {
+                    u64::from(v)
+                }
+            };
+            calls.push(match target {
+                Target::Path { dirfd, path, .. } => {
+                    (Sysno::Fchownat, [dirfd, path, id(uid), id(gid), 0, 0])
+                }
+                Target::Fd(fd) => (Sysno::Fchown, [fd, id(uid), id(gid), 0, 0, 0]),
+            });
+        }
+        if mode != u32::MAX {
+            let mode = u64::from(mode & 0o7777);
+            calls.push(match target {
+                Target::Path { dirfd, path, .. } => (Sysno::Fchmodat, [dirfd, path, mode, 0, 0, 0]),
+                Target::Fd(fd) => (Sysno::Fchmod, [fd, mode, 0, 0, 0, 0]),
+            });
+        }
+        // One Linux call is the task's own; two are made for it, the
+        // policy asked first.
+        if let [(sys, args)] = calls[..] {
+            return Call::linux(sys, args, Post::Zero);
+        }
+        for (sys, _) in &calls {
+            if let Some(denied) = self.darwin_denied(cx, *sys, mem) {
+                return denied;
             }
         }
         for (sys, args) in calls {

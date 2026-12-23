@@ -322,11 +322,13 @@ impl Kernel {
     }
 }
 
-/// Calls the name table lacks: `fsetattrlist`, `stat64_extended` and its
-/// kin, `open_dprotected_np`, `guarded_pwrite_np`, `guarded_writev_np`,
+/// Calls the name table lacks: `fsetattrlist`, `chmod_extended` and
+/// `fchmod_extended`, `stat64_extended` and its kin, `open_dprotected_np`, `guarded_pwrite_np`, `guarded_writev_np`,
 /// `setattrlistat`.
 const FSETATTRLIST: u64 = 229;
 const OPEN_DPROTECTED_NP: u64 = 216;
+const CHMOD_EXTENDED: u64 = 282;
+const FCHMOD_EXTENDED: u64 = 283;
 const STAT64_EXTENDED: u64 = 341;
 const LSTAT64_EXTENDED: u64 = 342;
 const FSTAT64_EXTENDED: u64 = 343;
@@ -361,6 +363,7 @@ enum ConfNode {
 /// node and a pipe answer on a Mac, but where nixvm's filesystems differ —
 /// names are case-sensitive, there are no ACLs, a file's size is 64 bits
 /// and an extended attribute's at most 64 KiB.
+#[allow(clippy::match_same_arms)] // one arm per name, or group of names
 fn pathconf(node: ConfNode, name: u64) -> Option<i64> {
     // _PC_PIPE_BUF.
     if name == 6 {
@@ -421,7 +424,7 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Option<Call> {
         use super::setattr::Target;
-        let int = |fd: u64| fd as i32 as i64 as u64;
+        let int = super::bsd::int;
         let cwd = Self::darwin_cwd_target;
         Some(match nr {
             sys::STATFS64 => self.darwin_statfs(cx, false, a, vcpu, mem),
@@ -570,6 +573,13 @@ impl Kernel {
             // gettid(uid *, gid *): the identity a thread has assumed
             // (settid) — none has, here.
             sys::GETTID => Call::fail(Errno::ESRCH),
+            CHMOD_EXTENDED => {
+                self.darwin_chmod_extended(cx, cwd(a[0]), [a[1], a[2], a[3], a[4]], vcpu, mem)
+            }
+            FCHMOD_EXTENDED => {
+                let fd = Target::Fd(int(a[0]));
+                self.darwin_chmod_extended(cx, fd, [a[1], a[2], a[3], a[4]], vcpu, mem)
+            }
             sys::MKFIFO => Call::linux(
                 Sysno::Mknodat,
                 [CWD, a[0], 0o010_000 | (a[1] & 0o7777), 0, 0, 0],
@@ -598,7 +608,7 @@ impl Kernel {
         };
         let at = s + SCRATCH_AUX;
         let st = if by_fd {
-            self.darwin_lstat(cx, a[0] as i32 as i64 as u64, 0, 0, at, vcpu, mem)
+            self.darwin_lstat(cx, super::bsd::int(a[0]), 0, 0, at, vcpu, mem)
         } else {
             self.darwin_lstat(cx, CWD, a[0], 0, at, vcpu, mem)
         };

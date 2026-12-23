@@ -35,7 +35,7 @@ const fn ulock_wide(op: u64) -> bool {
 }
 
 /// `fd` as the `int` it is (sign-extended), the way Linux handlers read it.
-const fn int(fd: u64) -> u64 {
+pub(super) const fn int(fd: u64) -> u64 {
     fd as i32 as i64 as u64
 }
 
@@ -445,13 +445,12 @@ impl Kernel {
             }
             // The file calls: statfs, attribute lists, extended
             // attributes and the rest of `files`.
-            _ => match self.darwin_file_call(cx, nr, a, vcpu, mem) {
-                Some(call) => call,
-                None => {
+            _ => self
+                .darwin_file_call(cx, nr, a, vcpu, mem)
+                .unwrap_or_else(|| {
                     self.note_unsupported("Darwin BSD syscall", nr);
                     Call::fail(Errno::ENOSYS)
-                }
-            },
+                }),
         }
     }
 
@@ -684,13 +683,12 @@ impl Kernel {
                 Call::linux(Sysno::Fcntl, [fd, 1, 0, 0, 0, 0], Post::Zero)
             }
             // The record locks, F_PREALLOCATE, F_PUNCHHOLE.
-            cmd => match self.darwin_fcntl_struct(cx, fd, cmd, a[2], vcpu, mem) {
-                Some(call) => call,
-                None => {
+            cmd => self
+                .darwin_fcntl_struct(cx, fd, cmd, a[2], vcpu, mem)
+                .unwrap_or_else(|| {
                     self.note_unsupported("Darwin fcntl", cmd);
                     Call::fail(Errno::EINVAL)
-                }
-            },
+                }),
         }
     }
 
@@ -711,13 +709,12 @@ impl Kernel {
             abi::FIONREAD => l(0x541b, a[2], Post::Bsd),
             abi::FIOCLEX => Call::linux(Sysno::Fcntl, [fd, 2, 1, 0, 0, 0], Post::Bsd),
             abi::FIONCLEX => Call::linux(Sysno::Fcntl, [fd, 2, 0, 0, 0, 0], Post::Bsd),
-            req => match self.darwin_tty_ioctl(cx, fd, req, a[2], vcpu, mem) {
-                Some(call) => call,
-                None => {
+            req => self
+                .darwin_tty_ioctl(cx, fd, req, a[2], vcpu, mem)
+                .unwrap_or_else(|| {
                     self.note_unsupported("Darwin ioctl", req);
                     Call::fail(Errno::ENOTTY)
-                }
-            },
+                }),
         }
     }
 

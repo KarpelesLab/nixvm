@@ -55,6 +55,7 @@ nixvm run --root / -- ./events                 # tests/darwin/events.c
 --features darwin darwin` runs these as tests: `a_macos_root_runs_echo`,
 `a_macos_root_runs_dispatch_tools`, `a_macos_root_runs_pipelines`,
 `a_macos_root_runs_the_command_line_tools`,
+`a_macos_root_runs_file_tools`, `a_macos_root_lists_processes`,
 `threads_and_dispatch_run_on_a_macos_root` and
 `signals_and_processes_run_on_a_macos_root`, the last two building
 `tests/darwin/*.c` with the Mac's clang as arm64e and as arm64.)
@@ -81,11 +82,14 @@ What doesn't run yet, and why:
 | Waits | real blocking on nixvm's futex machinery: `ulock_wait`/`ulock_wait2`/`ulock_wake` (compare-and-wait, unfair locks with their waiters count, 64-bit and shared words, `ULF_NO_ERRNO`), `psynch_cv*` (libpthread's condition variables), Mach semaphores (`semaphore_wait`/`timedwait`/`signal`/`signal_all`/`wait_signal`), `mach_msg` receives (with `MACH_RCV_TIMEOUT`), `kevent`, `mach_wait_until`, `clock_sleep_trap` (`wait.rs`, `psynch.rs`) |
 | Workqueue | `workq_open`, `workq_kernreturn` (`REQTHREADS`, `THREAD_RETURN`, `THREAD_KEVENT_RETURN`, `THREAD_WORKLOOP_RETURN`, `SETUP_DISPATCH`, …): threads at `start_wqthread`, parked when idle and handed the next request (`workq.rs`) |
 | kqueue | `kqueue`, `kevent`, `kevent64`, `kevent_qos` with `EVFILT_USER`, `EVFILT_TIMER`, `EVFILT_READ`/`WRITE`, `EVFILT_MACHPORT` (ports and port sets), `EVFILT_PROC` (`NOTE_FORK`, `NOTE_EXEC`, `NOTE_EXIT`, `NOTE_EXITSTATUS`), `EVFILT_SIGNAL`, `EVFILT_VNODE`; the workqueue kqueue's events go to workqueue threads (one event manager at a time); `kevent_id` workloops: thread requests, sync wait/wake, debounce (`ESTALE`), ownership (`kqueue.rs`, `workloop.rs`) |
-| BSD calls | ~150 numbers: files (`open`/`openat`/`read`/`write`/`pread`/`stat64`/`fstat64`/`lstat64`/`fstatat64`/`getdirentries64`/`readlink`/…), descriptors (`dup`/`dup2`/`pipe`/`fcntl` incl. `F_GETPATH`/`ioctl` tty basics), memory (`mmap` 16 KiB-aligned, `munmap`, `mprotect`, `msync`), identity, the process and signal calls above, `getrlimit`, `gettimeofday`, `getentropy`, `sysctl`/`sysctlbyname` (the release from the root's `SystemVersion.plist`), `proc_info` (the caller's BSD info, unique identifiers, path), `csops`, `issetugid`, `thread_selfid`, `__mac_syscall("AMFI")` (dyld's policy), `abort_with_payload` |
+| BSD calls | ~150 numbers: files (`open`/`openat`/`read`/`write`/`pread`/`stat64`/`fstat64`/`lstat64`/`fstatat64`/`getdirentries64`/`readlink`/…), descriptors (`dup`/`dup2`/`pipe`/`fcntl`/`ioctl`, `select`/`poll`), memory (`mmap` 16 KiB-aligned, `munmap`, `mprotect`, `msync`), identity, the process and signal calls above, `getrlimit`, `gettimeofday`, `getentropy`, `sysctl`/`sysctlbyname` (the release from the root's `SystemVersion.plist`), `csops`, `issetugid`, `thread_selfid`, `__mac_syscall("AMFI")` (dyld's policy), `abort_with_payload` |
+| Files | `statfs64`/`fstatfs64`/`getfsstat64` (the sandbox's mounts), `getattrlist`/`fgetattrlist`/`getattrlistat`/`getattrlistbulk` (common, volume, directory, file and extended-common attributes in XNU's order; `ATTR_CMN_RETURNED_ATTRS`; volume capabilities), `setattrlist`/`fsetattrlist`/`setattrlistat` (times, owner, mode), `utimes`/`futimes`, the eight extended-attribute calls, `pathconf`/`fpathconf`, `chflags`/`fchflags`, `clonefileat`/`fclonefileat`, `renameatx_np` (`RENAME_SWAP`, `RENAME_EXCL`), `open_dprotected_np`, `guarded_open_np`/`guarded_close_np`/`guarded_write_np`/`guarded_pwrite_np`/`guarded_writev_np`, `fsgetpath`, `stat64_extended` and its kin, `mkfifo`/`mknod`; `fcntl` record locks (`F_GETLK`/`F_SETLK`/`F_SETLKW`, `F_OFD_*`), `F_PREALLOCATE`, `F_PUNCHHOLE`, `F_GETPATH`, `F_FULLFSYNC`, `F_ADDFILESIGS_RETURN`, the cache hints (`files.rs`, `statfs.rs`, `attrlist.rs`, `setattr.rs`, `xattr.rs`, `flock.rs`, `select.rs`; see *Files, terminals and the process table*) |
+| Terminals | Darwin's `struct termios` both ways (flag bits, `c_cc` slots, speeds: `TIOCGETA`, `TIOCSETA`/`TIOCSETAW`/`TIOCSETAF`), the window size, `TIOCSCTTY`/`TIOCNOTTY`, `TIOCGPGRP`/`TIOCSPGRP`, `TIOCOUTQ`, `TIOCDRAIN`, `TIOCFLUSH`, `TIOCSTOP`/`TIOCSTART`, `TIOCGETD`, `FIODTYPE`, the pty requests behind `grantpt`/`unlockpt`/`ptsname`; a pty's slave is `/dev/ttysNNN`, listed in `/dev` where `ttyname(3)` looks (`termios.rs`, `ttyname.rs`) |
+| Process table | `sysctl` `kern.proc.{all,pid,pgrp,session,tty,uid,ruid}` (`struct kinfo_proc`), `kern.procargs`/`kern.procargs2`, the tree's own `name`/`next`/`name2oid`/`oidfmt` nodes (what `sysctl(8)` and `sysctl -a` walk), `vm.loadavg`, `vm.swapusage`; `proc_info`: `proc_listpids` (all, by group, terminal, user, real user, parent), `proc_pidinfo` of any process the task can see (`PROC_PIDTBSDINFO`, `PROC_PIDT_SHORTBSDINFO`, `PROC_PIDUNIQIDENTIFIERINFO`, `PROC_PIDPATHINFO`; of its own user's: `PROC_PIDTASKINFO`, `PROC_PIDTASKALLINFO`, `PROC_PIDLISTFDS`, `PROC_PIDLISTFILEPORTS`, `PROC_PIDVNODEPATHINFO`, `PROC_PIDREGIONINFO`, `PROC_PIDREGIONPATHINFO`, `PROC_PIDREGIONPATHINFO2`), `proc_pidfdinfo` (`PROC_PIDFDVNODEINFO`, `PROC_PIDFDVNODEPATHINFO`, `PROC_PIDFDPIPEINFO`, `PROC_PIDFDKQUEUEINFO`), `proc_pid_rusage` (`procs.rs`, `kinfo.rs`, `procinfo.rs`, `sysctl.rs`) |
 | Mach traps | `task_self`, `thread_self`, `host_self`, `mach_reply_port`, `thread_get_special_reply_port`, port allocate/construct/deallocate, port set members (insert/move/extract), `mach_msg`/`mach_msg2`, `mk_timer_*` (timer ports), semaphores, `mach_vm_allocate`/`_map`/`_deallocate`/`_protect`, `mach_absolute_time`, `mach_timebase_info`, `mach_wait_until`, `clock_sleep_trap`, `swtch_pri`/`thread_switch`, `pid_for_task`, `task_for_pid` and `task_name_for_pid` (self only), `mach_port_request_notification`, `mach_port_get_attributes` |
 | Platform calls | `thread_set_tsd_base` (`TPIDRRO_EL0`), cache maintenance |
-| Tested by | `tests/darwin.rs`: a static `LC_UNIXTHREAD` program and an `LC_MAIN` program run through a stand-in dyld (`tests/darwin/dyld.S`), built at test time with `clang -target arm64-apple-macos13` + `ld64.lld`, checking ~35 calls' results; `NIXVM_DARWIN_ROOT=<root>` runs real tools and shell pipelines, and on a Mac (`/`) `tests/darwin/threads.c`, `signals.c`, `procs.c`, `ports.c` and `events.c` |
-| Not yet | Mach queue limits, vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `POSIX_SPAWN_RESETIDS`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, `getattrlist`, sockets, x86-64 Darwin, PAuth on rsemu |
+| Tested by | `tests/darwin.rs`: a static `LC_UNIXTHREAD` program and an `LC_MAIN` program run through a stand-in dyld (`tests/darwin/dyld.S`), built at test time with `clang -target arm64-apple-macos13` + `ld64.lld`, checking each call's result, one line each (over 200); `NIXVM_DARWIN_ROOT=<root>` runs real tools (file tools, `ps`, `lsof`, `sysctl`, `stty` and an interactive `zsh` on a pty among them) and shell pipelines, and on a Mac (`/`) `tests/darwin/threads.c`, `signals.c`, `procs.c`, `ports.c` and `events.c` |
+| Not yet | Mach queue limits, vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `POSIX_SPAWN_RESETIDS`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, file flags and creation times (the VFS keeps neither), `F_SETLKWTIMEOUT`, `proc_info`'s thread and socket flavours, `task_read_for_pid` (`ps` shows no state or sizes without it), `getlogin`/`setlogin`, sockets, x86-64 Darwin, PAuth on rsemu |
 
 Run one:
 
@@ -545,6 +549,71 @@ Darwin task sees every process ID one up (`abi::PID_SHIFT`): the sandbox's
 first process is 2, its parent a launchd at 1 that `kill` and `wait4`
 don't reach.
 
+### Files, terminals and the process table
+
+Darwin's file calls are answered from the kernel's own objects — the VFS
+(`crate::fs`), the pty layer, the process table — translated per call in
+`src/kernel/darwin/`. A call that can block is the Linux call it amounts to
+(`Call::linux`), so blocking, restart and the embedder's policy are the
+ordinary ones; the composite ones (several Linux calls for one Darwin one)
+ask the policy first. The layouts are the SDK's (`struct statfs`, `attrlist`
+buffers, `flock`, `termios`, `kinfo_proc`, the `proc_*info` structures: the
+same on arm64 and x86-64, both LP64), each with a unit test built from the
+documented offsets; the behaviour where the documentation is silent
+(`getattrlist`'s packing order, lengths and error cases, `fpathconf` by kind
+of node) was observed on a Mac and is what the unit tests in `attrlist.rs`
+and `files.rs` encode.
+
+What a Darwin program is told, where the kernel has no such thing:
+
+- **Volumes** (`statfs64`, `getfsstat64`, the volume attributes): one per
+  mount of the sandbox. `tmpfs` is `tmpfs`, devtmpfs and devpts are `devfs`,
+  the Linux virtual filesystems keep their names, everything else is `apfs`
+  (what tools expect of `/`). A volume's name is its mount point's last
+  component (`nixvm` for `/`). No volume says it can clone.
+- **Extended attributes**: Darwin's names have no namespace, Linux's do.
+  A Darwin name `N` is kept as `user.N`; a listing shows the `user.` ones,
+  stripped. A nonzero `position` is `EINVAL` (it is the resource fork's);
+  `XATTR_CREATE`/`XATTR_REPLACE`/`XATTR_NOFOLLOW` are Linux's
+  `XATTR_CREATE`/`XATTR_REPLACE` and the `l*` calls. A passthrough mount has
+  no extended attributes (`ENOTSUP`); the overlay and tmpfs do.
+- **Times**: the VFS keeps seconds, and no creation time: a creation time
+  reads as the change time, setting one (`ATTR_CMN_CRTIME`) is `ENOTSUP`.
+- **File flags** (`chflags`, `st_flags`, `ATTR_CMN_FLAGS`): none is kept.
+  Every file reads 0; clearing succeeds, setting one is `ENOTSUP` and is
+  counted (`Darwin file flags`).
+- **Clones**: `clonefileat`/`fclonefileat` check their arguments, then fail
+  with `ENOTSUP` as a volume that can't clone does — `cp -c` and
+  `copyfile(3)` copy instead.
+- **Guarded descriptors**: opened, written and closed as asked, with XNU's
+  argument checks; the guard itself is not enforced (a plain `close` works).
+- **`fsgetpath`**: there is no inode index, so the file is looked for among
+  what the task has at hand — its program, its directories, its open
+  descriptors, the mount roots.
+- **Terminals** are Linux's (`kernel::pty`, the console). A `termios` is
+  translated both ways, flag by flag and control character by control
+  character; what only Darwin has (`ALTWERASE`, `NOKERNINFO`, the status and
+  delayed-suspend characters, the DTR/DSR/DCD flow controls) reads as off
+  and is dropped when set; a speed Linux has no code for is `EINVAL`.
+  A pty's slave is `/dev/pts/N`; Darwin's `ttyname(3)` only looks in `/dev`
+  itself, so a Darwin task sees it as `/dev/ttysNNN`: listed there by
+  `getdirentries64`, named so by `ptsname` and `F_GETPATH`, and taken for
+  `/dev/pts/N` by `open`, `stat`, `access`, `chmod`, `chown` and
+  `getattrlist`.
+- **Processes** (`kern.proc`, `proc_info`): the ones in the task's PID
+  namespace, numbered as it numbers them (one up, see *Process IDs*), with
+  the launchd at 1 listed as their ancestor — a name and nothing to look
+  into (`EPERM`). `struct kinfo_proc` carries identity, credentials, state,
+  terminal and groups; kernel addresses and signal masks are zero.
+  `kern.procargs2` is the program's path and arguments; the environment is
+  not kept after `exec`. Every process's start time is the sandbox's (no
+  task records its own), its resident size is what it has mapped, its CPU
+  time is all told as user time. Another user's process shows its
+  `PROC_PIDTBSDINFO` but not its task, files or memory (`EPERM`), as XNU.
+- **Mapped files** (`PROC_PIDREGIONPATHINFO`): mappings made with `mmap`
+  name their file. The program and `dyld` are copied in by the loader, so
+  their regions name none; the shared cache's do.
+
 ### System calls: the plan by area
 
 Done in round 1 is listed above. What libSystem and simple tools need next,
@@ -565,18 +634,22 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
 5. *(done, round 4)* **Signals**: above. Left: `SIGEMT`/`SIGINFO` (no Linux
    signal carries them: `sigaction` reports the default, `kill` refuses
    them), signing the frame's thread state with the process's keys.
-6. **Files and structs**: `getattrlist`/`getattrlistbulk`/`fgetattrlist`,
-   `statfs64`/`getfsstat64` (`struct statfs` with `f_mntonname`), `fsgetpath`,
-   `pathconf`, `xattr` calls (Darwin's `position`/`options`), `chflags`,
-   `utimes`/`futimes`, `clonefileat`, `renameatx_np`, `open_dprotected_np`,
-   `guarded_open_np`/`guarded_close_np`, `fcntl` locks (`struct flock`
-   reordered, `F_RDLCK`=1/`F_UNLCK`=2/`F_WRLCK`=3), `F_ADDFILESIGS_RETURN`,
-   `F_PREALLOCATE`, a real `termios` translation.
-7. **sysctl/proc_info**: `kern.proc` (`struct kinfo_proc`),
-   `kern.procargs2`, `PROC_PIDREGIONINFO` and other processes' `proc_info`.
-   (Done in round 3: the caller's `PROC_PIDTBSDINFO`/`SHORTBSDINFO`/
-   `UNIQIDENTIFIERINFO`/`PATHINFO`, and the version strings from the root's
-   `SystemVersion.plist`.)
+6. *(done, round 6)* **Files and structs**: see *Files, terminals and the
+   process table* below. Left: file flags and creation times (the VFS
+   keeps neither: `chflags` to a nonzero value is `ENOTSUP`, a creation
+   time reads as the change time), sub-second timestamps (the VFS keeps
+   seconds), clones (`clonefileat` is `ENOTSUP`; `cp -c` copies), guard
+   enforcement, `F_SETLKWTIMEOUT`, `F_LOG2PHYS`, `searchfs`, `exchangedata`,
+   ACLs, the terminal requests Linux's ptys lack (`TIOCSTI`, `TIOCEXCL`,
+   `TIOCPKT`), `getlogin`/`setlogin`.
+7. *(done, round 6)* **sysctl/proc_info**: `kern.proc.*`, `kern.procargs2`
+   and `proc_info` for the processes a task can see, below. Left: the
+   thread flavours (`PROC_PIDTHREADINFO`, `PROC_PIDLISTTHREADS`), socket
+   and shared-memory descriptors (`PROC_PIDFDSOCKETINFO`, …), work queue
+   and coalition calls, a process's environment in `kern.procargs2`, a
+   start time of its own for each process, and — in Mach, not here —
+   `task_read_for_pid` with `task_info`/`thread_info` on another task,
+   which is where `ps` gets a process's state, sizes and CPU share.
 8. *(rounds 4 and 5)* **Processes** still need `POSIX_SPAWN_RESETIDS`,
    fileports, `setpriority` and `process_policy`.
 9. **Networking**: sockets with `sockaddr` `sa_len` bytes, Darwin socket
@@ -690,7 +763,13 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   sources) as arm64e and arm64 and runs them. It also builds and runs
   `ports.c` (bootstrap services, inherited rights, Mach messages and
   notifications) and `events.c` (file, directory, fork, exec and exit
-  events) for both architectures. Real-root tests run one at a time.
+  events) for both architectures. `a_macos_root_runs_file_tools` runs
+  `df`, `mount`, `ls -l@O`, `touch -t`, `stat`, `cp -p`, `cp -c`, `mv`,
+  `tar`, `find -newer` and `xattr` in the sandbox's `/tmp`;
+  `a_macos_root_lists_processes` runs `ps` (launchd, the shell, a child and
+  its arguments), `sysctl`, `lsof` on another process, and on a pty made by
+  `script`: `tty`, `stty`, `ps`'s terminal column and `zsh -i`. Real-root
+  tests run one at a time.
 
 ### Milestones
 
