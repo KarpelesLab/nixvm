@@ -121,6 +121,9 @@ HandoffImage 3 elapsed_ns
 HandoffImage 4 disk_bytes
 HandoffImage 5 ram_id
 HandoffImage 6 tmpfs_id
+HandoffImage 7 process_snapshots
+HandoffImage 8 process_failures_skipped
+HandoffImage 9 process_snapshots_taken_of
 FrameRun 1 kind
 FrameRun 2 target
 FrameRun 3 addr

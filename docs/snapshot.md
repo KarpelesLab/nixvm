@@ -1033,8 +1033,21 @@ cgroup's out-of-memory kill of another process or a seccomp kill: those
 take their own way out and leave no process snapshot (PID 1's failure
 snapshot, if the run then fails, still has what is left). While one
 snapshot is being written, another process that fails waits its turn, held
-the same way. The count of snapshots taken starts again after a live
-update (§ 5).
+the same way.
+
+The limit is the run's, through a [live update](control.md#update-a-running-vm)
+too: the handoff carries how many snapshots the run has asked for, how many
+failures left none, and which processes had theirs and are still to end, so
+the process that takes the run over counts on from there, numbers its
+snapshots after the last one (`%n`: it doesn't write over the earlier
+files) and takes no second snapshot of a failure the first process already
+has (`a_live_update_carries_the_count_of_process_snapshots`,
+`process_snapshots_go_on_from_where_a_handed_over_run_was`). A source from
+before this carries nothing, and the count starts again as it did. What
+isn't carried is the list of snapshots already written: each process
+prints the lines of the ones it took as its run ends, and the first
+process of an updated run ends with the handoff, saying nothing — its
+files are there, unlisted.
 
 A process is held for its snapshot, not against everything: until the
 machine stops, another of its threads can still end it some other way (a

@@ -634,6 +634,33 @@ struct CtlState {
     at_exit_set: bool,
     /// Snapshots of process failures.
     procs: Option<ProcSnaps>,
+    /// Where the run was with them before this process took it over (a
+    /// live update): the counts go on from there.
+    procs_before: ProcsBefore,
+}
+
+/// What a run's snapshots of process failures had come to when it was
+/// handed to another process (`img::HandoffImage`).
+#[derive(Clone, Default)]
+struct ProcsBefore {
+    /// [`ProcSnaps::asked`].
+    asked: u32,
+    /// [`ProcessSnapshotResults::skipped`].
+    skipped: u64,
+    /// [`ProcSnaps::released`].
+    released: Vec<i32>,
+}
+
+impl ProcSnaps {
+    /// What the process that takes the run over goes on from. (The
+    /// results so far stay this process's to report.)
+    fn carried(&self) -> ProcsBefore {
+        ProcsBefore {
+            asked: self.asked,
+            skipped: self.results.skipped,
+            released: self.released.clone(),
+        }
+    }
 }
 
 impl CtlState {
@@ -1218,6 +1245,11 @@ impl Kernel {
     /// [`Kernel::snapshot_on_failure`]'s) when one of them was asked for
     /// too, and counts here only otherwise. [`Kernel::process_snapshot_results`]
     /// says how they went.
+    ///
+    /// A machine taken over in a live update (docs/control.md) counts on
+    /// from what its run had asked for before: `limit` is the run's, and a
+    /// failure's number ([`FailureImage::seq`](img::FailureImage::seq), the
+    /// `%n` of a file pattern) follows the last one's.
     pub fn snapshot_on_process_failure(
         &self,
         which: ProcessFailures,
@@ -1226,15 +1258,22 @@ impl Kernel {
         opts: SnapshotOptions,
     ) {
         let mut st = self.snap.state.lock().unwrap();
+        let before = std::mem::take(&mut st.procs_before);
         st.procs = Some(ProcSnaps {
             which,
             limit,
             open,
             opts,
-            asked: 0,
+            // (More than none in the successor of a live update: the run's
+            // limit and numbering, not this process's. And a process held
+            // as it failed, its snapshot taken, comes back to end here.)
+            asked: before.asked,
             in_flight: None,
-            released: Vec::new(),
-            results: ProcessSnapshotResults::default(),
+            released: before.released,
+            results: ProcessSnapshotResults {
+                taken: Vec::new(),
+                skipped: before.skipped,
+            },
         });
         self.snap
             .procs_on
@@ -2424,6 +2463,16 @@ impl Kernel {
         // Ordinary restores, including older readers, must reject a
         // snapshot whose sockets travel outside the byte stream.
         if handoff {
+            // (Read before the record is put together: a lock taken inside
+            // it is held to its end.)
+            let (paused, procs) = {
+                let st = self.snap.state.lock().unwrap();
+                let procs = st
+                    .procs
+                    .as_ref()
+                    .map_or_else(|| st.procs_before.clone(), ProcSnaps::carried);
+                (st.paused, procs)
+            };
             let state = img::HandoffImage {
                 compat: if tmpfs_id.is_some() {
                     3
@@ -2434,7 +2483,7 @@ impl Kernel {
                 },
                 tmpfs_id,
                 ram_id,
-                paused: self.snap.state.lock().unwrap().paused,
+                paused,
                 cpu_ns: self.total_cpu_ns.load(std::sync::atomic::Ordering::Relaxed),
                 elapsed_ns: self.started_at.lock().unwrap().map(|start| {
                     self.prior_wall
@@ -2442,6 +2491,9 @@ impl Kernel {
                         .as_nanos() as u64
                 }),
                 disk_bytes: self.disk_quota.used(),
+                process_snapshots: procs.asked,
+                process_failures_skipped: procs.skipped,
+                process_snapshots_taken_of: procs.released,
             };
             out.record(kind::HANDOFF, true, &state)?;
             for run in frames {
@@ -3370,6 +3422,13 @@ impl Kernel {
             kernel
                 .disk_quota
                 .force_charge(state.disk_bytes.saturating_sub(kernel.disk_quota.used()));
+            // The run's snapshots of process failures go on from where
+            // they were ([`Kernel::snapshot_on_process_failure`]).
+            kernel.snap.state.lock().unwrap().procs_before = ProcsBefore {
+                asked: state.process_snapshots,
+                skipped: state.process_failures_skipped,
+                released: state.process_snapshots_taken_of.clone(),
+            };
             if state.paused {
                 kernel.snap.state.lock().unwrap().paused = true;
                 kernel
@@ -4153,6 +4212,58 @@ mod tests {
         // that was, though they have one name.
         assert_eq!(taken[2].path, taken[3].path);
         assert_eq!(std::fs::read(&taken[3].path).unwrap(), b"of the second 9");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The process that takes a run over in a live update goes on from
+    /// where its snapshots of process failures were: the number asked for
+    /// (the limit is the run's, and a failure's number follows the last),
+    /// the failures that left none, and the processes that had theirs and
+    /// are still to end.
+    #[test]
+    fn process_snapshots_go_on_from_where_a_handed_over_run_was() {
+        let dir = std::env::temp_dir().join(format!("nixvm-procsnap-on-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ps = crate::sandbox::ProcessSnapshots::new(dir.join("crash-%n.nxs")).limit(3);
+        let (k, process) = failing_processes(&ps);
+        // What the handoff brought (`Kernel::restore`), before the run's
+        // options are set on the machine again.
+        k.snap.state.lock().unwrap().procs_before = ProcsBefore {
+            asked: 2,
+            skipped: 0,
+            released: vec![7],
+        };
+        ps.install(&k);
+        // Process 7 had its snapshot in the other process, held as it
+        // failed: it ends here with no second one.
+        let (mut cx, mut mem) = process(&k, 7);
+        assert!(!k.signal_snapshot_wanted(&cx, 11));
+        k.die_of_signal(&mut cx, 11, &mut mem);
+        // The next failure is the run's third, and its last.
+        let (cx8, _mem8) = process(&k, 8);
+        assert!(k.signal_snapshot_wanted(&cx8, 11));
+        serve_process_request(&k, b"third");
+        let (mut cx, mut mem) = process(&k, 9);
+        assert!(!k.signal_snapshot_wanted(&cx, 11), "past the run's limit");
+        k.die_of_signal(&mut cx, 11, &mut mem);
+        // Handed over again, with process 8 still to end.
+        let on = k
+            .snap
+            .state
+            .lock()
+            .unwrap()
+            .procs
+            .as_ref()
+            .unwrap()
+            .carried();
+        assert_eq!((on.asked, on.skipped, on.released), (3, 1, vec![8]));
+        let (taken, skipped) = ps.finish(&k, false);
+        assert_eq!(skipped, 1);
+        let [third] = &taken[..] else {
+            panic!("one snapshot here: {taken:?}");
+        };
+        assert_eq!((third.failure.pid, third.failure.seq), (8, 3));
+        assert_eq!(third.path, dir.join("crash-3.nxs"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

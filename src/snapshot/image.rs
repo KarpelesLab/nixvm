@@ -27,6 +27,15 @@ record! {
         /// Last descriptor after the sockets and optional tmpfs pool.
         5 => ram_id: Option<u128>,
         6 => tmpfs_id: Option<u128>,
+        /// How many snapshots of process failures the run has asked for
+        /// so far (`Kernel::snapshot_on_process_failure`): its successor
+        /// counts on from it — the limit is the run's, and `%n` goes on.
+        7 => process_snapshots: u32,
+        /// How many process failures left none for that limit.
+        8 => process_failures_skipped: u64,
+        /// Processes whose snapshot is taken and that are still to end
+        /// (held as they failed): they end with no second one.
+        9 => process_snapshots_taken_of: Vec<i32>,
     }
 }
 

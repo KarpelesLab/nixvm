@@ -468,9 +468,14 @@ pub(super) fn receive(args: &[String]) -> ExitCode {
 }
 
 fn receive_inner(args: &[String]) -> io::Result<ExitCode> {
-    // Accept the original unsupervised protocol during a rolling upgrade.
+    // Accept the original unsupervised protocol during a rolling upgrade:
+    // four words. A supervised one has its supervisor's process ID first,
+    // and the snapshots of process failures, when the run takes any, before
+    // the descriptor (five words, or six: taken for an unsupervised one,
+    // six were refused, and no run that snapshots process failures could
+    // be updated).
     let (supervisor, args) = match args {
-        [pid, rest @ ..] if rest.len() == 4 => {
+        [pid, rest @ ..] if matches!(rest.len(), 4 | 5) => {
             (Some(pid.parse::<u32>().map_err(io::Error::other)?), rest)
         }
         _ => (None, args),

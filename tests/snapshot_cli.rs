@@ -697,6 +697,104 @@ fn live_update_preserves_the_running_machine() {
     std::fs::remove_file(snap).unwrap();
 }
 
+/// The limit on snapshots of process failures is the run's, through a live
+/// update: the successor counts on from what its predecessor took (the
+/// snapshots' numbers too, so it doesn't write over them), rather than
+/// starting a count of its own.
+#[test]
+fn a_live_update_carries_the_count_of_process_snapshots() {
+    let Some(dir) = guest_dir() else { return };
+    let sock = scratch("count.sock");
+    let out = out_dir("count");
+    let mut run = Command::new(NIXVM)
+        .args(["run", "--control"])
+        .arg(&sock)
+        .arg("--snapshot-on-process-failure")
+        .arg(out.join("crash-%n.nxs"))
+        .args(["--snapshot-process-limit", "2"])
+        .arg("--workdir")
+        .arg(dir)
+        .args(["--", "/work/snap_stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = run.stdin.take().unwrap();
+    let mut stderr = run.stderr.take().unwrap();
+    let mut lines = Lines::of(&mut run);
+    lines.wait_for("ready");
+    wait_socket(&sock);
+    let (first, second, third) = (
+        out.join("crash-1.nxs"),
+        out.join("crash-2.nxs"),
+        out.join("crash-3.nxs"),
+    );
+    let crash = |stdin: &mut std::process::ChildStdin, lines: &mut Lines, n: usize| {
+        stdin.write_all(b"crash\n").unwrap();
+        let end = Instant::now() + Duration::from_secs(60);
+        while lines
+            .seen
+            .iter()
+            .filter(|l| *l == "crashed: signal 6")
+            .count()
+            < n
+        {
+            let left = end.saturating_duration_since(Instant::now());
+            match lines.rx.recv_timeout(left) {
+                Ok(l) => lines.seen.push(l),
+                Err(e) => panic!("no crash {n} ({e}); saw {:?}", lines.seen),
+            }
+        }
+    };
+    let update = || {
+        let o = Command::new(NIXVM)
+            .args(["update", "--restart", "--control"])
+            .arg(&sock)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+    };
+    // The first failure, in the first process.
+    crash(&mut stdin, &mut lines, 1);
+    let taken = report::report(std::fs::File::open(&first).unwrap()).unwrap();
+    let f = taken.failure.as_ref().unwrap();
+    assert_eq!(
+        (f.seq, f.signal, f.comm.as_str()),
+        (1, Some(6), "snap_stdin")
+    );
+    let written = std::fs::metadata(&first).unwrap().modified().unwrap();
+    assert!(!second.exists());
+    // The second in its successor: the run's second, not a first again.
+    update();
+    crash(&mut stdin, &mut lines, 2);
+    let taken = report::report(std::fs::File::open(&second).unwrap()).unwrap();
+    assert_eq!(taken.failure.as_ref().unwrap().seq, 2);
+    assert_eq!(
+        std::fs::metadata(&first).unwrap().modified().unwrap(),
+        written,
+        "the first snapshot was written over"
+    );
+    // The third is past the run's limit of two, and so is the fourth,
+    // another update on: two failures with no snapshot, the last process
+    // says, though it saw one of them.
+    crash(&mut stdin, &mut lines, 3);
+    update();
+    crash(&mut stdin, &mut lines, 4);
+    drop(stdin);
+    assert_eq!(run.wait().unwrap().code(), Some(0));
+    assert_eq!(lines.rest().last().map(String::as_str), Some("eof"));
+    assert!(!third.exists(), "a third snapshot, past the limit of 2");
+    assert!(!out.join("crash-4.nxs").exists());
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut said).unwrap();
+    assert!(
+        said.contains("nixvm: 2 more process failure(s) left no snapshot (the limit is 2)"),
+        "{said}"
+    );
+    let _ = std::fs::remove_dir_all(out);
+}
+
 /// Check the kernel's actual mapping, independent of the update reply.
 fn shared_inode(pid: &str, sizes: std::ops::Range<u64>) -> String {
     std::fs::read_to_string(format!("/proc/{pid}/maps"))
