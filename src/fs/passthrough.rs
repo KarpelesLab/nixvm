@@ -1049,10 +1049,7 @@ impl Passthrough {
         if !m.is_file() {
             return None;
         }
-        let f = Arc::new(HostFile {
-            file,
-            inode: m.ino(),
-        });
+        let f = HostFile::shared(file, m.dev(), m.ino());
         if self.memo.files.len() >= MEMO_FILES {
             self.memo.files.clear();
         }
@@ -1521,6 +1518,39 @@ impl Passthrough {
 struct HostFile {
     file: fs::File,
     inode: u64,
+}
+
+/// The unchanging host files this process has open, by device and inode.
+///
+/// Every mapping keeps the unchanging files it was asked for open ([`Memo`]),
+/// and so do the pages mapped from them, for as long as the VM runs. Several
+/// VMs of one host process on the same tree (a macOS root's dyld shared cache
+/// is 82 such files, and the host's descriptor limit 256 there) would each
+/// hold a descriptor per file: the third VM's `open` of a cache file then
+/// failed for want of one. A file that never changes is only ever read at an
+/// offset, so one descriptor serves them all.
+static OPEN_UNCHANGING: std::sync::Mutex<
+    std::collections::BTreeMap<(u64, u64), std::sync::Weak<HostFile>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+impl HostFile {
+    /// `file` (inode `inode` of host device `dev`), or the same file as this
+    /// process already has it open (`file` is then closed): an open file's
+    /// inode names nothing else for as long as it is open.
+    fn shared(file: fs::File, dev: u64, inode: u64) -> Arc<Self> {
+        let mut open = OPEN_UNCHANGING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(f) = open.get(&(dev, inode)).and_then(std::sync::Weak::upgrade) {
+            return f;
+        }
+        // The files closed since: their entries go, so the table is no
+        // larger than what is open.
+        open.retain(|_, f| f.strong_count() > 0);
+        let f = Arc::new(Self { file, inode });
+        open.insert((dev, inode), Arc::downgrade(&f));
+        f
+    }
 }
 
 impl PageSource for HostFile {
@@ -3194,6 +3224,42 @@ mod tests {
         fs::rename(tmp.0.join("a"), tmp.0.join("gone")).unwrap();
         assert_eq!(read_all(&mut pt, "a/b/f").unwrap(), b"in a/b");
         assert!(pt.readdir("a/b").is_ok());
+    }
+
+    /// Two mappings of one tree (two VMs of one process on the same root)
+    /// read an unchanging file through one descriptor, which closes with
+    /// the last of them; a file replaced meanwhile is another file.
+    #[test]
+    fn mappings_of_one_tree_share_an_unchanging_files_descriptor() {
+        use std::os::unix::io::AsRawFd as _;
+        let (tmp, _outside) = walk_tree("walks-shared");
+        let mut one = Passthrough::read_only(tmp.0.clone()).unchanging(|_, _| true);
+        let mut two = Passthrough::read_only(tmp.0.clone()).unchanging(|_, _| true);
+        let a = one.unchanging_file("a/b/f").unwrap();
+        let b = two.unchanging_file("a/b/f").unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(read_all(&mut two, "a/b/f").unwrap(), b"in a/b");
+        // The one descriptor outlives the mapping that opened it.
+        let fd = a.file.as_raw_fd();
+        drop(one);
+        assert_eq!(b.file.as_raw_fd(), fd);
+        let mut page = [0u8; 6];
+        assert_eq!(b.read_at(0, &mut page).unwrap(), 6);
+        assert_eq!(&page, b"in a/b");
+        // Replaced (a new inode at the name): a mapping made now reads the
+        // new file, the old mapping the one it opened.
+        fs::write(tmp.0.join("a/b/f.new"), b"newer!").unwrap();
+        fs::rename(tmp.0.join("a/b/f.new"), tmp.0.join("a/b/f")).unwrap();
+        let mut three = Passthrough::read_only(tmp.0.clone()).unchanging(|_, _| true);
+        let c = three.unchanging_file("a/b/f").unwrap();
+        assert!(!Arc::ptr_eq(&b, &c));
+        assert_eq!(read_all(&mut three, "a/b/f").unwrap(), b"newer!");
+        assert_eq!(read_all(&mut two, "a/b/f").unwrap(), b"in a/b");
+        // Closed with its last user, and forgotten.
+        let key = (fs::metadata(tmp.0.join("a/b/f")).unwrap().dev(), a.inode);
+        drop((a, b, two));
+        let open = OPEN_UNCHANGING.lock().unwrap();
+        assert!(open.get(&key).is_none_or(|f| f.strong_count() == 0));
     }
 
     #[test]

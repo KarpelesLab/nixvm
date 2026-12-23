@@ -436,7 +436,6 @@ fn rsemu_and_the_host_cpu_agree_on_a_macos_root() {
         return;
     };
     let root = Path::new(&root);
-    let _one = super::one_at_a_time();
     let aes = "echo secret | /usr/bin/openssl enc -aes-128-cbc \
                -K 000102030405060708090a0b0c0d0e0f -iv 0f0e0d0c0b0a09080706050403020100 \
                | /usr/bin/xxd -p";
@@ -521,7 +520,6 @@ fn rsemu_and_the_host_cpu_agree_on_signals_and_processes() {
         );
         return;
     }
-    let _one = super::one_at_a_time();
     let dir = TempDir::new("arm64e-signals");
     for (name, last) in [
         ("signals", "done"),

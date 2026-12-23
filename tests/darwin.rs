@@ -437,15 +437,6 @@ fn check_socket_lines(code: i32, out: &str, err: &str) {
     assert_eq!(code, 0, "{out}{err}");
 }
 
-/// The real-root tests run one at a time: each boots a macOS userland with
-/// its shared cache (a gigabyte of guest memory for the dispatch ones), and
-/// the hypervisor's guest memory is the host process's to share.
-fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-    static ONE: Mutex<()> = Mutex::new(());
-    ONE.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 thread_local! {
     /// Whether this test's guests run on the software CPU whatever the host
     /// has: `tests/darwin/arm64e.rs` runs the real-root tests so.
@@ -474,6 +465,18 @@ fn boot_on(
     let mut builder = Sandbox::builder();
     if let Some(n) = network {
         builder = builder.network(n);
+    }
+    // A trace asked for (`NIXVM_DARWIN_TRACE`) is shown, each line with the
+    // host thread its VM was started from (VMs run at the same time).
+    if std::env::var_os("NIXVM_DARWIN_TRACE").is_some() {
+        static ASKED: std::sync::Once = std::sync::Once::new();
+        ASKED.call_once(|| {
+            nixvm::env::Env::new()
+                .with("NIXVM_DARWIN_TRACE", "1")
+                .install();
+        });
+        let who = format!("{:?}", std::thread::current().id());
+        builder = builder.on_notice(move |n| eprintln!("[{who}] {n}"));
     }
     let outcome = builder
         .arch(Arch::Aarch64)
@@ -1016,7 +1019,6 @@ fn a_macos_root_runs_echo() {
         return;
     };
     let root = Path::new(&root);
-    let _one = one_at_a_time();
     let (code, out, err) = boot(root, &["/bin/echo", "hello"]);
     assert_eq!((code, out.as_str()), (0, "hello\n"), "stderr: {err}");
     let (code, out, err) = boot(root, &["/bin/ls", "/"]);
@@ -1027,6 +1029,42 @@ fn a_macos_root_runs_echo() {
     assert!(out.starts_with("Darwin "), "uname -a: {out}");
     let (code, out, err) = boot(root, &["/bin/sh", "-c", "echo $((1+2))"]);
     assert_eq!((code, out.as_str()), (0, "3\n"), "sh: {err}");
+}
+
+/// Several VMs of one host process boot a real macOS userland at the same
+/// time (`NIXVM_DARWIN_ROOT`, as [`a_macos_root_runs_echo`]): each maps the
+/// shared cache for itself, and each one's `dyld` must find it.
+#[test]
+fn macos_roots_boot_at_the_same_time() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    let root = Path::new(&root);
+    let rounds: usize = std::env::var("NIXVM_DARWIN_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+    std::thread::scope(|s| {
+        let vms: Vec<_> = (0..4)
+            .map(|vm| {
+                s.spawn(move || {
+                    for round in 0..rounds {
+                        let word = format!("vm{vm}-{round}");
+                        let (code, out, err) = boot(root, &["/bin/echo", &word]);
+                        assert_eq!(
+                            (code, out.trim_end()),
+                            (0, word.as_str()),
+                            "vm {vm}, round {round}: {err}"
+                        );
+                    }
+                })
+            })
+            .collect();
+        for vm in vms {
+            vm.join().expect("a VM's thread");
+        }
+    });
 }
 
 /// Tools of a real macOS userland that need threads, blocking waits,
@@ -1041,7 +1079,6 @@ fn a_macos_root_runs_dispatch_tools() {
         return;
     };
     let root = Path::new(&root);
-    let _one = one_at_a_time();
     let mem = 1 << 30;
     let (code, out, err) = boot_with(root, &["/usr/bin/sw_vers"], mem);
     assert_eq!(code, 0, "sw_vers: {err}");
@@ -1079,7 +1116,6 @@ fn threads_and_dispatch_run_on_a_macos_root() {
         );
         return;
     }
-    let _one = one_at_a_time();
     let dir = TempDir::new("threads");
     let exe = dir.0.join("threads");
     for arch in ["arm64e", "arm64"] {
@@ -1122,7 +1158,6 @@ fn a_macos_root_runs_pipelines() {
         return;
     };
     let root = Path::new(&root);
-    let _one = one_at_a_time();
     let mem = 1 << 30;
     let (code, out, err) = boot_with(root, &["/bin/sh", "-c", "ls /bin | wc -l"], mem);
     assert_eq!(code, 0, "ls | wc: {err}");
@@ -1162,7 +1197,6 @@ fn a_macos_root_runs_file_tools() {
         return;
     };
     let root = Path::new(&root);
-    let _one = one_at_a_time();
     let mem = 1 << 30;
     let (code, out, err) = boot_with(root, &["/bin/df", "-h", "/"], mem);
     assert_eq!(code, 0, "df: {err}");
@@ -1223,7 +1257,6 @@ fn a_macos_root_lists_processes() {
         return;
     };
     let root = Path::new(&root);
-    let _one = one_at_a_time();
     let mem = 1 << 30;
     // The shell is PID 2, under the launchd every Darwin task sees at 1.
     let script = "sleep 600 & /bin/ps -axo pid=,ppid=,command=; kill $!";
@@ -1323,7 +1356,6 @@ fn a_macos_root_runs_javascriptcore() {
         eprintln!("no jsc in the root; skipping");
         return;
     }
-    let _one = one_at_a_time();
     let script = "let s = 0; for (let i = 0; i < 3000000; i++) s += i % 7; \
                   print(6 * 7, [3, 1, 2].sort().join(), JSON.stringify({a: 1}), s, \
                   new Map([[1, 2]]).size, /a+/.test('caat'))";
@@ -1351,7 +1383,6 @@ fn a_macos_root_inspects_processes() {
         return;
     };
     let root = Path::new(&root);
-    let _one = one_at_a_time();
     // (`yes` writes to nothing: it only spins.)
     let script = "sleep 600 & /usr/bin/yes > /dev/null & sleep 2; \
                   /bin/ps -axo stat=,rss=,vsz=,time=,comm=; kill %1 %2";
@@ -1452,7 +1483,6 @@ fn a_macos_root_runs_socket_tools() {
         return;
     };
     let root = Path::new(&root);
-    let _one = one_at_a_time();
     let mem = 1 << 30;
     let off = || Some(nixvm::Network::None);
     let sh = |script: &str| boot_on(root, &["/bin/sh", "-c", script], mem, off());
@@ -1534,7 +1564,6 @@ fn a_macos_root_reaches_the_network() {
         return;
     }
     let root = Path::new(&root);
-    let _one = one_at_a_time();
     let mem = 1 << 30;
     let on = || Some(nixvm::Network::Host);
     let curl = |url: &str| {
@@ -1596,7 +1625,6 @@ fn a_macos_root_runs_the_command_line_tools() {
         eprintln!("no Command Line Tools in the root; skipping");
         return;
     }
-    let _one = one_at_a_time();
     let mem = 1 << 30;
     let (code, out, err) = boot_with(root, &["/usr/bin/make", "--version"], mem);
     assert_eq!(code, 0, "make: {err}");
@@ -1641,7 +1669,6 @@ fn signals_and_processes_run_on_a_macos_root() {
         );
         return;
     }
-    let _one = one_at_a_time();
     let dir = TempDir::new("signals");
     let cases: [(&str, &[&str]); 8] = [
         (

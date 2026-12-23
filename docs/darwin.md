@@ -62,9 +62,6 @@ nixvm run --root / -- ./events                 # tests/darwin/events.c
 
 What doesn't run yet, and why:
 
-- Two real-root VMs at once in one host process: a second one's `dyld`
-  sometimes finds no shared cache (`dyld cache '(null)' not loaded`); the
-  tests run one at a time. Not understood yet.
 - The VM has a bootstrap registry for guest services. It has no launchd to
   start system daemons on demand.
 
@@ -388,7 +385,14 @@ a process only the pages it touches.
 The host root's cache files are read as pages are touched: a read-only
 `--root`'s passthrough marks `dyld_shared_cache_*` files unchanging
 (`darwin::cache::is_cache_file`), and the root overlay hands its lower
-layer's page source through.
+layer's page source through. Such a file stays open on the host for as
+long as a VM maps it, and a cache is 82 files: the VMs of one host process
+read each through one descriptor (`fs::passthrough`'s `HostFile::shared`,
+by the host's device and inode), so any number of them boot the same root
+under a Mac's default limit of 256 open files. (Each VM used to open its
+own, and the third VM's `dyld` — or the second's, in a process with other
+files open — was refused a cache file and reported `dyld cache '(null)'
+not loaded`: the host's `EMFILE` reaches a guest as `ENOENT`.)
 
 `map_with_linking_np` (dyld's kernel-side fixups for the main program)
 answers `ENOSYS`; dyld then fixes the program up itself.
@@ -1250,8 +1254,9 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   process (state, sizes, CPU time), `vmmap` on a sleeping one and `sample`
   on a spinning one; `a_macos_root_runs_javascriptcore` runs a script in
   `jsc`, which needs its hardened exception handler registered and
-  adopted.
-  Real-root tests run one at a time.
+  adopted. `macos_roots_boot_at_the_same_time` boots four VMs on the root
+  at once, several times over; the real-root tests run in parallel like
+  any others.
 
 ### Milestones
 
