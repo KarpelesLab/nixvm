@@ -29,15 +29,48 @@ interfaces and [snapshots](snapshot.md). It derives guest capabilities
 from the configured cores. Snapshot compatibility depends on the features
 the guest could have seen, including when migrating from older builds.
 
-AArch64 and x86 use `rsemu-core`'s host-backed RAM store over the same
-physical pool used for live handoff. Their MMUs walk the guest page
-tables directly. AArch32 uses a 32-bit address window into this pool.
-Its adapter resolves different virtual aliases to the same physical
-frame for exclusive accesses across host threads.
+All three cores use `rsemu-core`'s host-backed RAM store over the same
+physical pool used for live handoff, and their MMUs walk the guest page
+tables directly. The AArch64 and x86 cores see the pool in a 48-bit
+physical address space. The A-profile core's physical addresses are 32
+bits wide, so every AArch32 vCPU of a VM shares one 32-bit space: pool
+offsets below 3.75 GiB are RAM at the same address, and frames above that
+are reached through a 256 MiB window of device pages assigned on demand
+(`src/vcpu/rsemu/aarch32.rs`).
 
-The x86 core runs the x86-64-v3 model with direct FS and GS base writes
-disabled. The ARM core runs with pointer authentication disabled. Darwin
-arm64e programs still require HVF.
+`LDREX`/`STREX` are the core's own: cores that share a space share its
+exclusive monitor, and a store-exclusive to RAM is a compare-exchange made
+under the same guard as other cores' plain stores. nixvm adds one flag per
+core, so that entering the kernel clears the reservation as an exception
+return does on Linux (the core has no host-side `CLREX`). In the high
+window a store-exclusive is a device write: serialized against other
+store-exclusives and broken by other cores' stores, without the
+compare-exchange.
+
+### Guest CPU models
+
+| Guest | Model | Not offered |
+| --- | --- | --- |
+| x86-64, i386 | x86-64-v3 (rsemu's largest preset) | direct FS and GS base writes (`FSGSBASE`): nixvm's kernel tracks the bases through `arch_prctl` only |
+| AArch64 | `Config::max()` | pointer authentication is in the core (FEAT_PAuth with QARMA5, FEAT_PAuth2, FEAT_FPAC) but Linux guests are not told of it: nixvm's Linux personality gives a process no keys |
+| AArch32 | Cortex-A53 in AArch32 state with Advanced SIMD (`Config::CORTEX_A53_A32_SIMD`): ARMv8 A32 and T32, NEON, VFPv4, integer divide, `lda`/`stl`/`ldaex`/`stlex`, ARMv8 scalar FP | the Cryptographic Extension, CRC32, half-precision arithmetic, LPAE (rsemu has none of them) |
+
+An rsemu AArch64 vCPU signs and authenticates pointers once a task is
+given keys (`Vcpu::set_pauth`), and `vcpu::rsemu::pac_sign` signs with the
+same algorithm on the kernel's side. The backend does not yet claim the
+capability (`Backend::pauth`), so Darwin arm64e programs still require
+HVF: the Darwin loader signs the shared cache's pointers with the host
+CPU's algorithm (`vcpu::pac_sign`), which is Apple's, not QARMA5.
+
+### Speed
+
+rsemu interprets every instruction. `cargo test --release --lib
+rsemu::parity::speed -- --ignored --nocapture` reports about 15 ns per
+ARM or Thumb instruction, 25 ns per AArch64 instruction and 20 ns per x86
+instruction on a 2025 desktop CPU, and 180 to 210 ns per system call
+round trip. In a profile of an armv7 guest hashing a file, all of the
+guest's time is inside the core (`Exec::step` and its run loop); nixvm's
+adapter no longer appears.
 
 ## Validation
 
@@ -51,13 +84,16 @@ cargo test --no-default-features --lib vcpu::
 ```
 
 The x86 and AArch64 differential tests compare instructions with Rosetta
-and native Apple silicon respectively. They report known differences
-separately. Set `NIXVM_DIFF_STRICT=1` to fail on those differences too.
-On Linux x86-64, `NIXVM_X86_DIFF_ORACLE=native` selects native execution.
-Host CPU features and implementation-defined results can differ.
+and native Apple silicon respectively. The AArch64 test has no known
+differences left. The x86 test counts its known differences separately;
+set `NIXVM_DIFF_STRICT=1` to fail on those too. On Linux x86-64,
+`NIXVM_X86_DIFF_ORACLE=native` selects native execution: what the host's
+CPU has beyond the x86-64-v3 model (SSE4a, an `XCR0` with AVX-512) is
+skipped, and implementation-defined results can differ.
 
 ```sh
 NIXVM_DIFF_STRICT=1 cargo test --test aarch64_diff --test x86_diff --no-fail-fast -- --nocapture
+NIXVM_X86_DIFF_ORACLE=native cargo test --test x86_diff -- --nocapture
 cargo test --release --lib rsemu::parity::speed -- --ignored --nocapture
 ```
 
@@ -66,7 +102,18 @@ cargo test --release --lib rsemu::parity::speed -- --ignored --nocapture
 | Area | Status |
 | --- | --- |
 | 32-bit AAA and AAS carry and borrow | [#260](https://github.com/rsemu/rsemu/issues/260) fixed in x86 0.4.5. The full compatibility guest runs in CI. |
-| Invalid x86 LOCK and SIMD prefixes | [#261](https://github.com/rsemu/rsemu/issues/261) |
-| ARM SIMD and FP16 instructions that trap | [#262](https://github.com/rsemu/rsemu/issues/262) |
-| ARM input denormal flag | [#263](https://github.com/rsemu/rsemu/issues/263) |
-| x87 rounding flag | [#266](https://github.com/rsemu/rsemu/issues/266) |
+| Invalid x86 LOCK and SIMD prefixes | [#261](https://github.com/rsemu/rsemu/issues/261) fixed in x86 0.4.7 |
+| ARM SIMD and FP16 instructions that trap | [#262](https://github.com/rsemu/rsemu/issues/262) fixed in arm 0.4.16 |
+| ARM input denormal flag | [#263](https://github.com/rsemu/rsemu/issues/263) fixed in arm 0.4.16 |
+| x87 rounding flag | [#266](https://github.com/rsemu/rsemu/issues/266): `C1` fixed in x86 0.4.7. `FRSTOR` still keeps the control word's reserved bits (`40 DD 23` loads `39F5`, a CPU `1975`). |
+
+### Known gaps (x86 0.4.7, arm 0.4.16, core 0.2.10)
+
+| Area | What differs |
+| --- | --- |
+| Misaligned SSE operands | A legacy SSE instruction with a misaligned 16-byte memory operand raises `#GP` on a CPU; rsemu only checks the aligned moves (`0F 54 95 69 00 00 00`, `ANDPS xmm2, [rbp+0x69]`, runs). Rosetta doesn't check either, so only the native oracle shows it. |
+| Undefined x86 results | 16-bit `BSWAP` (`66 0F C8+r`: CPUs and Rosetta clear the low word, rsemu swaps the low 32 bits) and `SHRD` with a count above the operand width. |
+| AArch32 extensions | No Cryptographic Extension (`aese`, `sha256h`, `vmull.p64`...), CRC32 (`crc32b`...) or half-precision arithmetic in the A-profile core; `AT_HWCAP2` is zero for 32-bit ARM programs. |
+| AArch32 physical addresses | 32 bits, no LPAE: a pool above 4 GiB needs the high window, where a store-exclusive is not a compare-exchange. |
+| Host-side `CLREX` | Neither ARM core lets the embedder clear the exclusive reservation; nixvm vetoes through the global-monitor seam instead. |
+| A-profile translation | The optional translating engine covers ARM and Thumb-1 integer blocks; armhf userlands are Thumb-2 and run on the interpreter. |

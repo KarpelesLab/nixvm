@@ -862,8 +862,6 @@ fn run_words(words: &[(u32, String)], iters: u64, seed: u64) -> Report {
     let mut mem = GuestMemory::new_split(base, end - base, 4 << 20);
     mem.map(data_base, DATA_LEN as u64, Prot::rw()).unwrap();
     mem.map(code_base, CODE_LEN as u64, Prot::rx()).unwrap();
-    let strict = std::env::var_os("NIXVM_DIFF_STRICT").is_some();
-    let mut known = 0;
     let mut report = Report {
         by_mnemonic: BTreeMap::new(),
         cases: 0,
@@ -1006,28 +1004,6 @@ fn run_words(words: &[(u32, String)], iters: u64, seed: u64) -> Report {
                 }
                 continue;
             }
-            // rsemu/rsemu#262. Compare every input and count only the
-            // known undefined-instruction exits for these exact words.
-            if !strict
-                && step == A64Step::Illegal
-                && matches!(
-                    word,
-                    0x7e6f_eda2
-                        | 0x2e36_9c76
-                        | 0x0e68_7d30
-                        | 0x4e26_7eaf
-                        | 0x0ebe_504e
-                        | 0x6e20_28a5
-                        | 0x7f1b_fca8
-                        | 0x7f16_fe32
-                        | 0x5f13_e4b5
-                        | 0x7f1a_e54d
-                        | 0x7f1e_e490
-                )
-            {
-                known += 1;
-                continue;
-            }
             // The SP-relative STLUR has no aligned address for an
             // aligned SP. The model lacks the host's FEAT_LSE2.
             if word == 0x991f_63ff
@@ -1065,27 +1041,6 @@ fn run_words(words: &[(u32, String)], iters: u64, seed: u64) -> Report {
             nat.nzcv = ctx.nzcv & 0xF000_0000;
             nat.fpsr = ctx.fpsr;
             nat.v = ctx.v;
-            // rsemu/rsemu#263. Permit only a missing IDC when flushing
-            // subnormal inputs. Still compare all data and other flags.
-            if !strict
-                && st.fpcr & (1 << 24) != 0
-                && emu.fpsr & 0x80 == 0
-                && nat.fpsr == (emu.fpsr | 0x80)
-                && matches!(
-                    mnemonic.as_str(),
-                    "bfmlalb"
-                        | "bfmlalt"
-                        | "fcmla"
-                        | "fcvtzs"
-                        | "fmadd"
-                        | "fnmadd"
-                        | "fmsub"
-                        | "fnmsub"
-                )
-            {
-                known += 1;
-                emu.fpsr = nat.fpsr;
-            }
             if let Some(msg) = diff_states(word, asm, &st, &nat, &emu, r) {
                 report.add(&mnemonic, msg);
                 continue;
@@ -1111,7 +1066,6 @@ fn run_words(words: &[(u32, String)], iters: u64, seed: u64) -> Report {
             }
         }
     }
-    eprintln!("{known} known rsemu differences (NIXVM_DIFF_STRICT=1 to fail on these)");
     report
 }
 

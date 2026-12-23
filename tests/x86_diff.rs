@@ -1763,6 +1763,26 @@ fn known_differences(case: &Case, sw_sig: i32, hw_sig: i32) -> Option<Ignore> {
     let modrm = modrm_of(case);
     let ext = modrm.map_or(0, |m| (m >> 3) & 7);
     let mem = modrm.is_some_and(|m| m >> 6 != 3);
+    // A native oracle is the host's CPU, not the x86-64-v3 model the
+    // interpreter runs: an AMD one has SSE4a (MOVNTSS, MOVNTSD), and one with
+    // AVX-512 answers XGETBV and lays out XSAVE areas by its own XCR0.
+    if native_oracle() {
+        if host_has("sse4a")
+            && op == [0x0F, 0x2B]
+            && matches!(case.spec.mand, 0xf2 | 0xf3)
+            && sw_sig == 4
+            && hw_sig == 0
+        {
+            return None;
+        }
+        if host_has("avx512f")
+            && sw_sig == hw_sig
+            && (case.code.ends_with(&[0x0F, 0x01, 0xD0])
+                || (op == [0x0F, 0xAE] && mem && matches!(ext, 4 | 6)))
+        {
+            return None;
+        }
+    }
     // Rosetta doesn't enforce alignment (#GP) for CMPXCHG16B, FXSAVE/FXRSTOR
     // and aligned SSE operands, and doesn't #GP on LDMXCSR reserved bits.
     if sw_sig == 11
@@ -2123,36 +2143,61 @@ fn hex(b: &[u8]) -> String {
         .join(" ")
 }
 
-/// Only known differences in the default Rosetta sample. Native, custom
-/// and strict comparisons keep reporting the raw mismatches.
-fn known_rsemu_difference(case: &Case, diffs: &[String]) -> bool {
-    let [diff] = diffs else { return false };
+/// Whether real execution is this host's own CPU
+/// (`NIXVM_X86_DIFF_ORACLE=native`) rather than Rosetta.
+fn native_oracle() -> bool {
+    std::env::var("NIXVM_X86_DIFF_ORACLE").is_ok_and(|mode| mode == "native")
+}
+
+/// Whether this (x86-64) host's CPU has `feature`.
+fn host_has(feature: &str) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match feature {
+            "sse4a" => std::arch::is_x86_feature_detected!("sse4a"),
+            "avx512f" => std::arch::is_x86_feature_detected!("avx512f"),
+            _ => false,
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = feature;
+        false
+    }
+}
+
+/// Only known differences in the default sample, against Rosetta or (with
+/// `native`) this host's CPU. Custom and strict comparisons keep reporting
+/// the raw mismatches.
+fn known_rsemu_difference(case: &Case, diffs: &[String], native: bool) -> bool {
+    let Some(diff) = diffs.first() else {
+        return false;
+    };
+    let only = diffs.len() == 1;
     match case.code.as_slice() {
-        // rsemu/rsemu#266, missing x87 C1, and reserved FRSTOR bits.
-        [0xde, 0xc4] => diff == "fsw 0820 vs 0a20",
-        [0x42, 0xd8, 0x7d, 0xfa] => diff == "fsw 2820 vs 2a20",
-        [0x40, 0xdd, 0x23] => diff == "fcw 39f5 vs 1975",
-        // Undefined 16-bit BSWAP and SHRD with count > operand width.
-        [0x66, 0x41, 0x0f, 0xc8] => diff.starts_with("r8 "),
-        [0x66, 0x0f, 0xca] => diff.starts_with("rdx "),
-        [0x66, 0x0f, 0xcd] | [0x66, 0x0f, 0xac, 0xdd, 0x92] => diff.starts_with("rbp "),
-        [0x66, 0x40, 0x0f, 0xce] => diff.starts_with("rsi "),
-        // rsemu/rsemu#261. Invalid LOCK and SIMD prefix combinations.
-        [0x66, 0xf0, 0x44, 0x11, 0xc9] => diff == "signal interp=0 hw=4",
+        // rsemu/rsemu#266: FRSTOR keeps the control word's reserved bits.
+        [0x40, 0xdd, 0x23] => only && diff == "fcw 39f5 vs 1975",
+        // Undefined 16-bit BSWAP (real CPUs and Rosetta clear the low word
+        // and keep the rest; rsemu swaps the low 32 bits).
+        [0x66, 0x41, 0x0f, 0xc8] => only && diff.starts_with("r8 "),
+        [0x66, 0x0f, 0xca] => only && diff.starts_with("rdx "),
+        [0x66, 0x0f, 0xcd] => only && diff.starts_with("rbp "),
+        [0x66, 0x40, 0x0f, 0xce] => only && diff.starts_with("rsi "),
+        // Undefined SHRD with a count above the operand width: the result,
+        // and on real CPUs the flags.
+        [0x66, 0x0f, 0xac, 0xdd, 0x92] => diffs
+            .iter()
+            .all(|d| d.starts_with("rbp ") || (native && d.starts_with("rflags "))),
+        // Only real CPUs fault on a misaligned 16-byte memory operand of a
+        // legacy SSE instruction: Rosetta doesn't (see `known_differences`),
+        // and rsemu only does for the aligned moves.
         _ => {
-            case.spec.vex.is_none()
-                && matches!(case.spec.mand, 0xf2 | 0xf3)
-                && matches!(
-                    case.spec.op,
-                    [
-                        0x0f,
-                        0x14..=0x17 | 0x28 | 0x29 | 0x2e | 0x2f | 0x50 | 0x54..=0x57 | 0xc6,
-                    ]
-                )
-                && matches!(
-                    diff.as_str(),
-                    "signal interp=0 hw=4" | "signal interp=11 hw=4"
-                )
+            native
+                && only
+                && diff == "signal interp=0 hw=11"
+                && case.spec.vex.is_none()
+                && case.spec.cat == Cat::Sse
+                && modrm_of(case).is_some_and(|m| m >> 6 != 3)
         }
     }
 }
@@ -2211,8 +2256,8 @@ fn interpreter_matches_real_x86() {
         && seed == 1
         && only.is_empty()
         && fixed.is_empty()
-        && std::env::var_os("NIXVM_DIFF_STRICT").is_none()
-        && std::env::var_os("NIXVM_X86_DIFF_ORACLE").is_none();
+        && std::env::var_os("NIXVM_DIFF_STRICT").is_none();
+    let native = native_oracle();
     let mut known = 0;
     for case_no in 0..cases {
         let spec = rng.pick(&chosen);
@@ -2258,7 +2303,7 @@ fn interpreter_matches_real_x86() {
         };
         *signals.entry(hw.signo).or_insert(0u64) += 1;
         let diffs = compare(&case, out, &sw, &sw_data, &hw, ign);
-        if default_sample && known_rsemu_difference(&case, &diffs) {
+        if default_sample && known_rsemu_difference(&case, &diffs, native) {
             known += 1;
             continue;
         }
@@ -2311,7 +2356,7 @@ fn interpreter_matches_real_x86() {
     }
     println!(
         "{total_bad} of {cases} cases mismatched ({} groups); oracle crashed on {crashes}; \
-         {known} known rsemu differences; {skipped} skipped as known Rosetta deviations; outcomes by signal {signals:?}",
+         {known} known rsemu differences; {skipped} skipped as known oracle deviations; outcomes by signal {signals:?}",
         groups.len()
     );
     assert!(

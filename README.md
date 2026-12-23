@@ -683,23 +683,26 @@ target/release/nixvm run --image alpine:3.22 --arch armv7 -- uname -m   # armv8l
 runs them: as AArch32 tasks of an aarch64 guest, with the ARM EABI system
 calls, signal frames, `[vectors]` kuser helpers and `uname -m` of `armv8l`.
 The A-profile core of [rsemu-cpu-arm](https://crates.io/crates/rsemu-cpu-arm)
-models a Cortex-A9 with ARMv7-A, ARM and Thumb-2, and VFPv3-D32. Every build
-includes this core.
+models a Cortex-A53 in AArch32 state: ARMv8-A's ARM and Thumb-2 instruction
+sets with NEON (Advanced SIMD), VFPv4-D32, integer divide, the load-acquire /
+store-release forms (`lda`, `stl`, `ldaex`, `stlex`) and ARMv8's scalar
+floating-point additions. `/proc/cpuinfo` and `AT_HWCAP` say so (`neon`,
+`vfpv4`, `idiva`, `idivt`; `CPU architecture: 8`). Every build includes this
+core.
 
 - A 32-bit ARM PID 1 or a `linux/arm` image automatically selects rsemu
   through the CLI, `Sandbox` and `Vm`.
 - The VM chooses its backend once. If an AArch64 program will launch
   32-bit ARM programs later, start it with `NIXVM_INTERP=1` on HVF hosts.
   HVF returns `ENOEXEC` for these programs.
-- **Not supported**: NEON (Advanced SIMD; `/proc/cpuinfo` and `AT_HWCAP` don't
-  offer it, and `/proc/cpuinfo` says `CPU architecture: 7`, since 8 implies
-  NEON to probes like nettle's, so armhf builds that probe for it take their
-  scalar paths), and
-  the ARMv8 AArch32 instructions (`lda`/`stl` and the other load-acquire /
-  store-release forms, the crypto and CRC32 extensions): a program built for
-  ARMv8-A AArch32 gets `SIGILL`. rsemu interprets every instruction, so a
-  32-bit ARM guest runs at interpreter speed, without hardware acceleration
-  even on an arm64 host.
+- **Not supported**: the ARMv8 Cryptographic Extension (AES, SHA-1, SHA-2,
+  `vmull.p64`), the CRC32 instructions and half-precision arithmetic.
+  `AT_HWCAP2` offers none of them, so programs that probe for them
+  (OpenSSL, nettle, zlib) take their NEON or scalar paths; a program that
+  uses them without asking gets `SIGILL`.
+- rsemu interprets every instruction, so a 32-bit ARM guest runs at
+  interpreter speed (about 1 MB/s of SHA-256 in busybox), without hardware
+  acceleration even on an arm64 host.
 
 CI boots the official Alpine image's `linux/arm/v7` build (by digest) this
 way on every push (`tests/arm32.rs` and `nixvm run --arch armv7`).
