@@ -10757,21 +10757,6 @@ impl Kernel {
         if vfs.fs_type_at(&in_path) == Some("cgroup2") {
             return err(Errno::EOPNOTSUPP);
         }
-        let in_off = if off_in_p != 0 {
-            mem.read_u64(off_in_p).unwrap_or(in_pos)
-        } else {
-            in_pos
-        };
-        // coreutils `cp` passes SIZE_MAX: bound by what the source holds.
-        let avail = vfs
-            .stat(&in_path)
-            .map_or(0, |a| a.size.saturating_sub(in_off));
-        let mut buf = vec![0u8; len.min(avail).min(COPY_CHUNK) as usize];
-        let n = match self.vfs_read(vfs, &in_path, in_off, &mut buf) {
-            Ok(n) => n,
-            Err(e) => return io_errno(&e),
-        };
-        buf.truncate(n);
         let Some(Fd::File {
             path: out_path,
             offset: out_pos,
@@ -10785,11 +10770,38 @@ impl Kernel {
         if !out_w {
             return err(Errno::EBADF); // destination opened O_RDONLY
         }
-        let out_off = if off_out_p != 0 {
-            mem.read_u64(off_out_p).unwrap_or(out_pos)
-        } else {
-            out_pos
+        // An offset that can't be read is EFAULT, not the file's position.
+        let offset_at = |ptr: u64, pos: u64| match ptr {
+            0 => Ok(pos),
+            _ => mem.read_u64(ptr).map_err(|_| err(Errno::EFAULT)),
         };
+        let (in_off, out_off) = match (offset_at(off_in_p, in_pos), offset_at(off_out_p, out_pos)) {
+            (Ok(i), Ok(o)) => (i, o),
+            (Err(e), _) | (_, Err(e)) => return e,
+        };
+        // As Linux (`generic_copy_file_checks`, then `rw_verify_area`): an
+        // offset that wraps with the length is EOVERFLOW and one below zero
+        // EINVAL, as is a destination that would end past the largest
+        // offset. The sums below rely on it.
+        if in_off.checked_add(len).is_none() || out_off.checked_add(len).is_none() {
+            return err(Errno::EOVERFLOW);
+        }
+        if (in_off as i64) < 0 || (out_off as i64) < 0 {
+            return err(Errno::EINVAL);
+        }
+        // coreutils `cp` passes SIZE_MAX: bound by what the source holds.
+        let avail = vfs
+            .stat(&in_path)
+            .map_or(0, |a| a.size.saturating_sub(in_off));
+        if ((out_off + len.min(avail)) as i64) < 0 {
+            return err(Errno::EINVAL);
+        }
+        let mut buf = vec![0u8; len.min(avail).min(COPY_CHUNK) as usize];
+        let n = match self.vfs_read(vfs, &in_path, in_off, &mut buf) {
+            Ok(n) => n,
+            Err(e) => return io_errno(&e),
+        };
+        buf.truncate(n);
         let w = match self.vfs_write(vfs, &out_path, out_off, &buf) {
             Ok(w) => w,
             Err(e) => return io_errno(&e),

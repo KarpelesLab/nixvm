@@ -1668,3 +1668,64 @@ fn a_copy_from_a_sparse_file_stages_a_bounded_piece() {
         assert_eq!(rets, [3, 0, 4, 16 << 20, 16 << 20, 0, 5], "{cfg:?}");
     }
 }
+
+const EOVERFLOW: i64 = -75;
+
+/// `copy_file_range` added what it wrote to the destination's offset, which
+/// is the guest's when it passes a pointer to one: an offset at the top of
+/// 64 bits and a destination that takes a write anywhere (`/dev/null`)
+/// overflowed (`syscalls_x86_64`, three minutes on the tree with inotify).
+/// As Linux: offsets that wrap with the length are EOVERFLOW
+/// (`generic_copy_file_checks`), one below zero or a destination that would
+/// end past the largest offset is EINVAL (`rw_verify_area`), and one that
+/// can't be read is EFAULT, where the file's position was used.
+#[test]
+fn copy_file_range_refuses_offsets_that_wrap_or_are_below_zero() {
+    let at = SCRATCH + 0x100;
+    let offsets = |a: u64, b: u64| [a.to_le_bytes(), b.to_le_bytes()].concat();
+    for cfg in [X64, A64] {
+        // What the fuzzer found: /proc/self/maps to the end of /dev/null.
+        took(
+            cfg,
+            &[
+                sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 2, 0, 0, 0]).poke(SCRATCH, b"/dev/null\0"),
+                sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 0, 0, 0, 0])
+                    .poke(SCRATCH, b"/proc/self/maps\0"),
+                sys(cfg, "CopyFileRange", [4, 0, 3, at, 0x80, 0]).poke(at, &offsets(u64::MAX, 0)),
+            ],
+        );
+        let copy = |from: u64, to: u64, a: u64, b: u64| {
+            sys(cfg, "CopyFileRange", [3, from, 4, to, 0x80, 0]).poke(at, &offsets(a, b))
+        };
+        let rets = took(
+            cfg,
+            &[
+                sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 0x42, 0o600, 0, 0])
+                    .poke(SCRATCH, b"/tmp/from\0"),
+                sys(cfg, "Write", [3, SCRATCH, 8, 0, 0, 0]).poke(SCRATCH, b"abcdefgh"),
+                sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 0x42, 0o600, 0, 0])
+                    .poke(SCRATCH, b"/tmp/to\0"),
+                // Either offset wraps with the length.
+                copy(0, at, u64::MAX, 0),
+                copy(at, 0, u64::MAX, 0),
+                // Either is below zero.
+                copy(0, at, 1 << 63, 0),
+                copy(at, 0, 1 << 63, 0),
+                // The eight bytes there are would end past the largest offset.
+                copy(at, at + 8, 0, i64::MAX as u64 - 3),
+                // Either can't be read.
+                copy(WILD, 0, 0, 0),
+                copy(0, WILD, 0, 0),
+                // And offsets it takes.
+                copy(at, at + 8, 0, 1 << 20),
+            ],
+        );
+        assert_eq!(
+            rets,
+            [
+                3, 8, 4, EOVERFLOW, EOVERFLOW, EINVAL, EINVAL, EINVAL, EFAULT, EFAULT, 8
+            ],
+            "{cfg:?}"
+        );
+    }
+}
