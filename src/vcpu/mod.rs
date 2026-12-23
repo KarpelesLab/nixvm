@@ -439,7 +439,7 @@ pub trait Vcpu: Send {
     /// has no record of — what a snapshot reads (docs/snapshot.md): arm64
     /// `TPIDR_EL0` (`msr tpidr_el0`; [`Vcpu::set_tls`] writes it too), or in
     /// AArch32 state `TPIDRURW` (`mcr p15, 0, rN, c13, c0, 2`). `None` for a
-    /// backend without one (x86-64, whose `FS.base` the kernel keeps).
+    /// backend without one (x86-64, whose `FS.base` is [`Vcpu::fs_base`]).
     fn tpidr(&self) -> Option<u64> {
         None
     }
@@ -501,6 +501,26 @@ pub trait Vcpu: Send {
     /// The x86-64 `GS.base` (`ARCH_GET_GS`, the ptrace `gs_base`); 0 elsewhere.
     fn gs_base(&self) -> u64 {
         0
+    }
+
+    /// The x86-64 `FS.base` as the CPU has it now: what [`Vcpu::set_tls`]
+    /// set, unless the program has written it since (`wrfsbase`, where
+    /// `CR4.FSGSBASE` lets it; a load of `%fs`). What `ARCH_GET_FS`, a
+    /// tracer, a snapshot and a core file read. `None` elsewhere: the
+    /// kernel's record of the thread pointer is all there is.
+    fn fs_base(&self) -> Option<u64> {
+        None
+    }
+
+    /// Write the x86-64 `FS.base` and `GS.base` (each one given) and leave
+    /// the selectors as they are, where [`Vcpu::set_tls`] and
+    /// [`Vcpu::set_gs_base`] load the null selector first: what Linux
+    /// restores after the selectors at a context switch (`x86_fsgsbase_load`),
+    /// and a tracer's write of `fs_base` or `gs_base`. Whether the backend
+    /// has them and its CPU can hold these (canonical addresses, as
+    /// `wrfsbase` takes); nothing is written otherwise.
+    fn set_segment_bases(&mut self, _fs: Option<u64>, _gs: Option<u64>) -> bool {
+        false
     }
 
     /// Whether the syscall this exit reports came through the i386 entry

@@ -1112,6 +1112,7 @@ fn cpu_image(arch: Arch, v: &dyn Vcpu, fs_base: u64) -> CpuImage {
                 rip: v.pc(),
                 rflags: v.rflags() & USER_RFLAGS,
                 gs_base: v.gs_base(),
+                fs_base: v.fs_base(),
                 segs: (0..6).map(|s| u32::from(v.segment_selector(s))).collect(),
                 xsave: Bytes(xsave),
                 tls_desc: (0..3).map(|i| v.tls_desc(i)).collect(),
@@ -1171,10 +1172,28 @@ fn load_cpu(
                     "the code and stack segments ({cs:#x}, {ss:#x}) on this backend"
                 )));
             }
-            // 64-bit code's `%fs`/`%gs` bases are its own (`arch_prctl`),
-            // set first (they null the selector); a selector load then sets
-            // its register's base from the descriptor, which is all a 32-bit
-            // task has.
+            // The bases as the CPU had them: after the selectors, whose
+            // loads set each register's base from its descriptor (the order
+            // of Linux's `x86_fsgsbase_load`).
+            if let Some(fs) = c.fs_base {
+                for seg in [0, 3, 4, 5] {
+                    let sel = c.segs[seg] as u16;
+                    if sel != 0 && !v.load_data_segment(seg, sel) {
+                        return Err(corrupt(format!("data segment {sel:#x}")));
+                    }
+                }
+                if !v.set_segment_bases(Some(fs), Some(c.gs_base)) {
+                    return Err(SnapshotError::Incompatible(format!(
+                        "the FS and GS bases ({fs:#x}, {:#x}) on this backend",
+                        c.gs_base
+                    )));
+                }
+                return Ok(());
+            }
+            // An older snapshot. 64-bit code's `%fs`/`%gs` bases are its own
+            // (`arch_prctl`), set first (they null the selector); a selector
+            // load then sets its register's base from the descriptor, which
+            // is all a 32-bit task has.
             if long_mode {
                 if c.segs[4] != 0 {
                     return Err(SnapshotError::Incompatible(format!(
@@ -2191,7 +2210,9 @@ impl Kernel {
                 exe: i.exe.clone(),
                 cmdline: Bytes(i.cmdline.clone()),
                 auxv: Bytes(i.auxv.clone()),
-                fs_base: i.fs_base,
+                // x86-64's as the CPU has it (the program may have written
+                // it since the kernel did).
+                fs_base: cpu.fs_base.unwrap_or(i.fs_base),
                 robust_list: i.robust_list,
                 rseq: i.rseq.map(|(a, l, s)| vec![a, u64::from(l), u64::from(s)]),
                 restart: img::RestartImage {

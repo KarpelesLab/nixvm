@@ -137,6 +137,9 @@ const X86_CS: usize = 17;
 const X86_SS: usize = 20;
 /// `ds`, `es`, `fs`, `gs`, and the vcpu's segment numbers for them.
 const X86_DATA_SEGS: [(usize, usize); 4] = [(23, 3), (24, 0), (25, 4), (26, 5)];
+/// `fs_base` and `gs_base` in `struct user_regs_struct`.
+const X86_FS_BASE: usize = 21;
+const X86_GS_BASE: usize = 22;
 /// `user_regs_struct32` word ↔ `user_regs_struct` slot: `ebx`, `ecx`,
 /// `edx`, `esi`, `edi`, `ebp`, `eax`, `ds`, `es`, `fs`, `gs`, `orig_eax`,
 /// `eip`, `cs`, `eflags`, `esp`, `ss`.
@@ -816,8 +819,10 @@ fn snapshot(arch: Arch, vcpu: &mut dyn Vcpu, phase: Phase, fs_base: u64) -> [u64
             let (cs, ss) = vcpu.user_segments();
             r[X86_CS] = u64::from(cs);
             r[X86_SS] = u64::from(ss);
-            r[21] = fs_base;
-            r[22] = vcpu.gs_base();
+            // The bases as the CPU has them: the task writes them itself
+            // where it is told of FSGSBASE (`x86_fsbase_read_task`).
+            r[X86_FS_BASE] = vcpu.fs_base().unwrap_or(fs_base);
+            r[X86_GS_BASE] = vcpu.gs_base();
             for (slot, seg) in X86_DATA_SEGS {
                 r[slot] = u64::from(vcpu.segment_selector(seg));
             }
@@ -874,13 +879,33 @@ fn apply_in_syscall(arch: Arch, vcpu: &mut dyn Vcpu, r: &[u64; NREGS]) {
 }
 
 /// The data segment registers the tracer changed (`set_segment_reg`); one
-/// the task can't load is left as it was.
+/// the task can't load is left as it was. Then the `FS` and `GS` bases it
+/// changed (`fs_base`, `gs_base`), after the selectors as a context switch
+/// restores them (`x86_fsgsbase_load`): a base it wrote stands with the
+/// selector the register has, where a selector it changed to another
+/// segment's brings that segment's base. A base that isn't a user address
+/// is left as it was (Linux's `putreg` refuses it, `EIO`).
 fn put_data_segments(vcpu: &mut dyn Vcpu, r: &[u64; NREGS]) {
+    let mut loaded = [false; 6];
     for (slot, seg) in X86_DATA_SEGS {
         let sel = r[slot] as u16;
         if sel != vcpu.segment_selector(seg) {
-            vcpu.load_data_segment(seg, sel);
+            loaded[seg] = vcpu.load_data_segment(seg, sel) && sel > 3;
         }
+    }
+    let Some(fs) = vcpu.fs_base() else {
+        return;
+    };
+    let want = |slot: usize, seg: usize, live: u64| {
+        let base = r[slot];
+        (base != live && base < super::sys_misc::X86_TASK_SIZE_MAX && !loaded[seg]).then_some(base)
+    };
+    let (fs, gs) = (
+        want(X86_FS_BASE, 4, fs),
+        want(X86_GS_BASE, 5, vcpu.gs_base()),
+    );
+    if fs.is_some() || gs.is_some() {
+        vcpu.set_segment_bases(fs, gs);
     }
 }
 
@@ -969,6 +994,30 @@ impl PtraceState {
             }
         }
         self.apply_fp = true;
+    }
+
+    /// `putreg`: a tracer's write of the 64-bit register in `slot` of the
+    /// arch's layout. An x86-64 `FS` or `GS` base must be a user address
+    /// (`EIO`, and the register is left).
+    fn putreg(&mut self, arch: Arch, slot: usize, v: u64) -> Result<(), i64> {
+        if arch == Arch::X86_64
+            && matches!(slot, X86_FS_BASE | X86_GS_BASE)
+            && v >= super::sys_misc::X86_TASK_SIZE_MAX
+        {
+            return Err(err(Errno::EIO));
+        }
+        self.regs[slot] = v;
+        self.regs_dirty = true;
+        Ok(())
+    }
+
+    /// [`Self::putreg`] of each 8-byte word of `bytes`, in order from slot
+    /// 0, up to the first that is refused (`genregs_set`).
+    fn putregs(&mut self, arch: Arch, bytes: &[u8]) -> Result<(), i64> {
+        for (i, c) in bytes.as_chunks::<8>().0.iter().enumerate() {
+            self.putreg(arch, i, u64::from_le_bytes(*c))?;
+        }
+        Ok(())
     }
 
     /// `getreg32`: the word at `off` in a 32-bit tracer's `struct user32`
@@ -1604,9 +1653,10 @@ impl Kernel {
                 if !addr.is_multiple_of(8) || addr as usize >= X86_REGS_SIZE {
                     return Some(err(Errno::EIO));
                 }
-                t.regs[addr as usize / 8] = data;
-                t.regs_dirty = true;
-                0
+                match t.putreg(Arch::X86_64, addr as usize / 8, data) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                }
             }
             PTRACE_GETREGS if compat => put(mem, &t.regs32()),
             PTRACE_SETREGS if compat => {
@@ -1626,11 +1676,10 @@ impl Kernel {
                 let Ok(bytes) = mem.read_vec(data, X86_REGS_SIZE) else {
                     return Some(err(Errno::EFAULT));
                 };
-                for (i, c) in bytes.as_chunks::<8>().0.iter().enumerate() {
-                    t.regs[i] = u64::from_le_bytes(*c);
+                match t.putregs(Arch::X86_64, &bytes) {
+                    Ok(()) => 0,
+                    Err(e) => e,
                 }
-                t.regs_dirty = true;
-                0
             }
             // The `fsave` image for a 32-bit tracer, the `fxsave` one for a
             // 64-bit one (and `GETFPXREGS`, which only a 32-bit one has).
@@ -2166,13 +2215,7 @@ impl Kernel {
                     Ok(())
                 }
                 (NT_PRSTATUS, Arch::X86_64) if view32 => t.set_regs32(&buf[..n]),
-                (NT_PRSTATUS, _) => {
-                    for (i, c) in buf[..n].as_chunks::<8>().0.iter().enumerate() {
-                        t.regs[i] = u64::from_le_bytes(*c);
-                    }
-                    t.regs_dirty = true;
-                    Ok(())
-                }
+                (NT_PRSTATUS, _) => t.putregs(arch, &buf[..n]),
                 (NT_PRFPREG, _) if view32 => {
                     t.set_fsave(&buf[..n]);
                     Ok(())

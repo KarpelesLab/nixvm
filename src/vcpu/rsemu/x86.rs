@@ -57,14 +57,9 @@ use crate::vcpu::phys::PhysMem;
 use crate::vcpu::{CpuFeatures, Exit, GuestMemory, Kick, PtFormat, Vcpu, VcpuError};
 
 /// The part: rsemu's x86-64-v3 (AVX2, FMA, F16C, BMI1/2, `LZCNT`, `MOVBE`,
-/// XSAVE) with FSGSBASE disabled.
-pub(crate) const FEATURES: Features = {
-    // The kernel tracks FS.base through arch_prctl, including across a
-    // snapshot. Keep direct base writes disabled until it tracks them too.
-    let mut f = Features::X86_64_V3;
-    f.fsgsbase = false;
-    f
-};
+/// XSAVE), with what the preset adds to that level: `RDTSCP`, `RDRAND` and
+/// the FSGSBASE instructions.
+pub(crate) const FEATURES: Features = Features::X86_64_V3;
 
 /// `__USER_CS`, `__USER_DS`, `__USER32_CS`.
 const USER_CS: u16 = 0x33;
@@ -75,9 +70,12 @@ const USER32_CS: u16 = 0x23;
 /// to honour read-only pages too), and the FPU bits Linux sets (`MP`, `NE`
 /// for `#MF`, `ET`).
 const CR0: u32 = cr0::PE | cr0::MP | cr0::ET | cr0::NE | cr0::WP | cr0::PG;
-/// `CR4`: PAE (the four-level walk), and the OS support bits for
-/// `FXSAVE`/SSE, unmasked SIMD exceptions (`#XM`) and XSAVE/AVX.
-const CR4: u64 = cr4::PAE | cr4::OSFXSR | cr4::OSXMMEXCPT | cr4::OSXSAVE;
+/// `CR4`: PAE (the four-level walk), the OS support bits for
+/// `FXSAVE`/SSE, unmasked SIMD exceptions (`#XM`) and XSAVE/AVX, and
+/// `FSGSBASE`: user code reads and writes its `FS` and `GS` bases itself
+/// (`rdfsbase`, `wrgsbase`…), as on Linux since 5.9. The kernel keeps no
+/// copy of them: it reads the core's ([`Vcpu::fs_base`]).
+const CR4: u64 = cr4::PAE | cr4::OSFXSR | cr4::OSXMMEXCPT | cr4::OSXSAVE | cr4::FSGSBASE;
 /// `EFER`: long mode, active, with `NX`.
 const EFER: u64 = efer::SCE | efer::LME | efer::LMA | efer::NXE;
 /// `XCR0`: x87, SSE and AVX state, as Linux enables on such a CPU.
@@ -153,6 +151,12 @@ fn new_core(space: Option<Arc<AddressSpace>>) -> X86 {
     cpu.set_syscall_exit_writes(true);
     cpu.set_syscall_vectors(VectorSet::NONE.with(0x80).with(3));
     cpu
+}
+
+/// Whether `addr` is a canonical address of the core's 48-bit linear
+/// address space: what its `wrfsbase` and `wrgsbase` take.
+fn canonical(addr: u64) -> bool {
+    ((addr as i64) << 16 >> 16) as u64 == addr
 }
 
 /// The segment register a selector with descriptor `d` loads.
@@ -901,6 +905,26 @@ impl Vcpu for X86Vcpu {
 
     fn gs_base(&self) -> u64 {
         self.cpu.sys().gs_base
+    }
+
+    fn fs_base(&self) -> Option<u64> {
+        Some(self.cpu.sys().fs_base)
+    }
+
+    fn set_segment_bases(&mut self, fs: Option<u64>, gs: Option<u64>) -> bool {
+        // What the core's `wrfsbase` takes: a 48-bit canonical address.
+        if !fs.into_iter().chain(gs).all(canonical) {
+            return false;
+        }
+        self.with_sys(|sys| {
+            if let Some(fs) = fs {
+                sys.fs_base = fs;
+            }
+            if let Some(gs) = gs {
+                sys.gs_base = gs;
+            }
+        });
+        true
     }
 
     fn syscall_fast32(&self) -> bool {

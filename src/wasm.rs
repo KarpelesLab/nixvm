@@ -1125,6 +1125,9 @@ mod browser {
         let stderr_buf = Arc::new(Mutex::new(Vec::new()));
 
         let mut kernel = Kernel::new(arch, mounts);
+        // The CPU `load_static` told the program of is the one the programs
+        // it execs and `/proc/cpuinfo` are told of.
+        kernel.set_cpu_features(backend.cpu_features());
         kernel.set_stdout(Box::new(CaptureSink(stdout_buf.clone())));
         kernel.set_stderr(Box::new(CaptureSink(stderr_buf.clone())));
         kernel.set_cwd("/");

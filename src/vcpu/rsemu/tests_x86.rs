@@ -212,8 +212,17 @@ fn the_advertised_cpu_is_the_cores() {
     }
     assert_eq!(c.leaf1_ecx >> 30 & 1, 1, "rdrand");
     assert_eq!(c.ext1_edx >> 27 & 1, 1, "rdtscp");
-    let (hwcap, _) = backend.cpu_features().x86_hwcaps();
+    let (hwcap, hwcap2) = backend.cpu_features().x86_hwcaps();
     assert_eq!(hwcap, u64::from(c.leaf1_edx));
+    // FSGSBASE: in `CPUID`, in `AT_HWCAP2` and in the `flags` line alike.
+    assert_eq!(c.leaf7_ebx & 1, 1, "fsgsbase");
+    assert_eq!(hwcap2, 2, "HWCAP2_FSGSBASE");
+    assert!(
+        backend
+            .cpu_features()
+            .x86_flags()
+            .contains(" fsgsbase bmi1 ")
+    );
 }
 
 #[test]
@@ -228,6 +237,52 @@ fn fs_base_addresses_tls() {
     assert_eq!(vcpu.gs_base(), 0x77);
     assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
     assert_eq!(vcpu.reg(0), 0x1234_5678_9abc_def0);
+}
+
+/// User code reads and writes its `FS` and `GS` bases itself
+/// (`CR4.FSGSBASE`), and the kernel reads back what it wrote: there is no
+/// other record of them. A fork has the same; writing a base leaves the
+/// selector; an address that isn't canonical is `#GP`.
+#[test]
+fn user_code_reads_and_writes_its_segment_bases() {
+    const FS2: u64 = 0x7000_1234_5000;
+    const GS2: u64 = 0x7000_4321_6000;
+    // rdfsbase rax; rdgsbase rbx; movabs rcx, FS2; wrfsbase rcx;
+    // movabs rdx, GS2; wrgsbase rdx; syscall
+    let code = cat(&[
+        &[0xF3, 0x48, 0x0F, 0xAE, 0xC0],
+        &[0xF3, 0x48, 0x0F, 0xAE, 0xCB],
+        &[0x48, 0xB9],
+        &FS2.to_le_bytes(),
+        &[0xF3, 0x48, 0x0F, 0xAE, 0xD1],
+        &[0x48, 0xBA],
+        &GS2.to_le_bytes(),
+        &[0xF3, 0x48, 0x0F, 0xAE, 0xDA],
+        &SYSCALL,
+        // movabs rcx, 2^63; wrfsbase rcx
+        &[0x48, 0xB9],
+        &(1u64 << 63).to_le_bytes(),
+        &[0xF3, 0x48, 0x0F, 0xAE, 0xD1],
+    ]);
+    let (mut mem, mut vcpu) = guest(&code);
+    vcpu.set_tls(DATA);
+    assert!(vcpu.set_gs_base(0x77));
+    assert_eq!(vcpu.fs_base(), Some(DATA));
+    assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+    assert_eq!((vcpu.reg(0), vcpu.reg(3)), (DATA, 0x77), "what it read");
+    assert_eq!((vcpu.fs_base(), vcpu.gs_base()), (Some(FS2), GS2));
+    let child = vcpu.fork().unwrap();
+    assert_eq!((child.fs_base(), child.gs_base()), (Some(FS2), GS2));
+    // The bases alone: a selector stays what it was.
+    assert!(vcpu.load_data_segment(usize::from(seg::GS), 0x2b));
+    assert!(vcpu.set_segment_bases(Some(DATA), None));
+    assert!(vcpu.set_segment_bases(None, Some(0x99)));
+    assert_eq!((vcpu.fs_base(), vcpu.gs_base()), (Some(DATA), 0x99));
+    assert_eq!(vcpu.segment_selector(usize::from(seg::GS)), 0x2b);
+    vcpu.set_syscall_ret(0);
+    let at = vcpu.pc() + 10;
+    assert_eq!(run(&mut *vcpu, &mut mem), Exit::ProtectionFault { pc: at });
+    assert_eq!(vcpu.fs_base(), Some(DATA), "the write didn't happen");
 }
 
 /// A far return into `__USER32_CS` runs 32-bit code, whose `int $0x80` is

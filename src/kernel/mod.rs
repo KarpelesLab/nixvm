@@ -725,8 +725,12 @@ struct ProcInfo {
     sem_wait: Option<(i32, u16, bool)>,
     /// Supplementary group ids (`setgroups`/`getgroups`).
     groups: Vec<u32>,
-    /// x86-64: the FS base last installed (`arch_prctl(ARCH_SET_FS)` or
-    /// `CLONE_SETTLS`), reported by `ARCH_GET_FS`.
+    /// The thread pointer the kernel last installed: x86-64's FS base
+    /// (`arch_prctl(ARCH_SET_FS)` or `CLONE_SETTLS`), a 32-bit ARM task's
+    /// `TPIDRURO`. An x86-64 program told of FSGSBASE writes its base
+    /// itself, so what the CPU has ([`Vcpu::fs_base`]) is what
+    /// `ARCH_GET_FS`, a tracer, a snapshot and a core file are given, and
+    /// this only where a vcpu keeps none.
     fs_base: u64,
     /// Assorted `prctl` state (see [`prctl`]).
     pr: prctl::PrctlState,
@@ -7257,6 +7261,15 @@ impl Kernel {
             || (flags & CLONE_SIGHAND != 0 && flags & CLONE_CLEAR_SIGHAND != 0)
         {
             return err(Errno::EINVAL);
+        }
+        // An x86-64 thread pointer is a user address, as `ARCH_SET_FS`'s
+        // (`set_new_tls` is `do_arch_prctl_64`).
+        if flags & CLONE_SETTLS != 0
+            && self.arch == Arch::X86_64
+            && !cx.ia32
+            && tls >= sys_misc::X86_TASK_SIZE_MAX
+        {
+            return err(Errno::EPERM);
         }
         // Resources first, before anything changes: a task that can't be created
         // fails with EAGAIN and leaves the caller exactly as it was.

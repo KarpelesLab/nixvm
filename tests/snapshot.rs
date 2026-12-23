@@ -87,6 +87,7 @@ fn built() -> Option<&'static Path> {
             "snap_binds",
             "snap_term",
             "snap_vmsh",
+            "snap_fsgs",
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])
@@ -368,7 +369,9 @@ fn restore_and_run_with(snap: &[u8], opts: RestoreOptions) -> (i32, String) {
 /// KVM uses the baseline model in these tests.
 fn cpu_gap(from: &str, target: &str) -> &'static [&'static str] {
     match (from, target) {
-        ("rsemu", "kvm") => &["xsaveopt", "xsavec", "xgetbv1", "rdrand", "rdtscp"],
+        ("rsemu", "kvm") => &[
+            "fsgsbase", "xsaveopt", "xsavec", "xgetbv1", "rdrand", "rdtscp",
+        ],
         _ => &[],
     }
 }
@@ -619,6 +622,32 @@ fn an_i386_program_restores_on_each_x86_backend() {
     }
     round_trip("snap_ia32", "kvm", 2, &["kvm", "rsemu"]);
     round_trip("snap_ia32", "rsemu", 2, &["rsemu", "kvm"]);
+}
+
+/// The `FS` and `GS` bases restore as the CPU had them. A program told of
+/// FSGSBASE (on rsemu's core) wrote both itself and sleeps in a system call
+/// with `FS` away from the thread pointer the kernel installed, which is
+/// what a restore from the kernel's record would give it back; one on the
+/// portable CPU model (KVM here) set `GS` with `arch_prctl`, and restores on
+/// either backend.
+#[test]
+fn segment_bases_restore_as_the_cpu_had_them() {
+    let Some(elf) = program("snap_fsgs") else {
+        return;
+    };
+    let (snap, _) = snapshot_at_ready(&elf, backend("rsemu").unwrap(), 1);
+    let m = machine(&snap);
+    let t = &m.tasks[0];
+    assert!(
+        t.cpu.fs_base.is_some_and(|fs| fs != 0) && t.cpu.gs_base != 0,
+        "{:?} {:#x}",
+        t.cpu.fs_base,
+        t.cpu.gs_base
+    );
+    // An older reader installs the task's `fs_base`: the same one.
+    assert_eq!(t.cpu.fs_base, Some(t.fs_base));
+    round_trip("snap_fsgs", "rsemu", 1, &["rsemu"]);
+    round_trip("snap_fsgs", "kvm", 1, &["kvm", "rsemu"]);
 }
 
 /// Threads of one process restored onto several KVM CPUs, all trapping

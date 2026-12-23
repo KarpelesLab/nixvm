@@ -45,6 +45,12 @@ with `pac-ret`): on a CPU without it, or one the process isn't told of, it
 checks that the kernel says so instead, and `./pauth told` prints which; on
 other architectures it only prints `PASS`. `snap_pauth` is the snapshot
 tests' program with keys (tests/snapshot_arm).
+`fsgsbase` checks x86-64's `FS` and `GS` bases where a process is told of
+FSGSBASE (`rdfsbase`, `wrgsbase` and the other two against `arch_prctl`, a
+tracer's `fs_base` and `gs_base`, `fork`, threads, a signal handler and
+`execve`), and where it isn't that the instructions are `SIGILL`;
+`./fsgsbase told` prints which, and on other architectures it only prints
+`PASS`. `snap_fsgs` is the snapshot tests' program with bases it wrote.
 `attacks.c` isn't a pass/fail
 program: the Rust test checks that each thing it tries is contained.
 `protect.c` isn't a Linux program either: it checks `Passthrough::protect` in a

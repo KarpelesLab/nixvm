@@ -353,7 +353,10 @@ impl Kernel {
     /// x86-64 `arch_prctl(code, addr)`: the FS/GS bases and the CPUID and
     /// XSAVE-component controls. `ARCH_SET_FS` installs the TLS register and
     /// `ARCH_SET_GS` the GS base (Wine's TEB pointer; refused with `EINVAL`
-    /// on a backend without one); CPUID faulting isn't
+    /// on a backend without one), each with the null selector, as Linux's
+    /// `do_arch_prctl_64`; the two `GET`s answer what the CPU has now, which
+    /// the program may have written itself since (`wrfsbase`, where it is
+    /// told of FSGSBASE). CPUID faulting isn't
     /// available (`ENODEV` to enable it); the XSAVE queries report x87+SSE.
     #[allow(clippy::unused_self)]
     pub(super) fn sys_arch_prctl(
@@ -382,12 +385,14 @@ impl Kernel {
             }
         };
         match code {
+            // A user address, as Linux checks (`TASK_SIZE_MAX`).
+            ARCH_SET_FS | ARCH_SET_GS if addr >= X86_TASK_SIZE_MAX => err(Errno::EPERM),
             ARCH_SET_FS => {
                 vcpu.set_tls(addr);
                 cx.cur.fs_base = addr;
                 0
             }
-            ARCH_GET_FS => put(mem, cx.cur.fs_base),
+            ARCH_GET_FS => put(mem, vcpu.fs_base().unwrap_or(cx.cur.fs_base)),
             ARCH_GET_GS => put(mem, vcpu.gs_base()),
             ARCH_GET_CPUID => 1,
             ARCH_SET_CPUID => {
@@ -405,8 +410,6 @@ impl Kernel {
                     err(Errno::EOPNOTSUPP)
                 }
             }
-            // A canonical user address, as Linux checks (`TASK_SIZE_MAX`).
-            ARCH_SET_GS if addr >= 0x7FFF_FFFF_F000 => err(Errno::EPERM),
             ARCH_SET_GS => {
                 if vcpu.set_gs_base(addr) {
                     0
@@ -609,6 +612,12 @@ pub(super) fn thread_area_set(tls: &mut [u64; 3], idx: u64, raw: &[u8; 16]) -> R
     tls[i - TLS_MIN] = info.descriptor();
     Ok(())
 }
+
+/// x86-64's `TASK_SIZE_MAX` with 4-level paging: where user addresses end.
+/// An `FS` or `GS` base the kernel is asked to set (`arch_prctl`,
+/// `CLONE_SETTLS`, a tracer's write) must be under it; one the program
+/// writes itself (`wrfsbase`) need only be canonical.
+pub(super) const X86_TASK_SIZE_MAX: u64 = (1 << 47) - 4096;
 
 /// `GDT_ENTRY_TLS_MIN` and the number of TLS entries.
 const TLS_MIN: usize = crate::vcpu::ctrl::GDT_ENTRY_TLS_MIN;

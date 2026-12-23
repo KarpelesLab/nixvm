@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use nixvm::abi::Arch;
 use nixvm::fs::{DevFs, MountTable, Overlay, Passthrough, ProcFs, SysFs, TmpFs};
 use nixvm::kernel::Kernel;
-use nixvm::loader::{ProcessSpec, load_static};
+use nixvm::loader::{ProcessSpec, load_static_for_cpu};
 use nixvm::vcpu::GuestMemory;
 use nixvm::vcpu::mem::PAGE_SIZE;
 
@@ -51,7 +51,13 @@ fn main() {
     // `MEM_BYTES` pool of RAM.
     let mut mem = GuestMemory::with_default_layout(MEM_BYTES);
     let spec = ProcessSpec::new(argv, envp);
-    let img = match load_static(&mut mem, &elf, &spec) {
+    // `vcpu::select` prefers KVM on a Linux/x86-64 host (falling back to
+    // rsemu's x86-64 core; NIXVM_INTERP=1 forces the latter). Chosen before
+    // the program is loaded: its hwcaps describe the CPU it runs on, as
+    // those of the programs it execs and `/proc/cpuinfo` do.
+    let backend = nixvm::vcpu::select(Arch::X86_64).unwrap();
+    let cpu = backend.cpu_features();
+    let img = match load_static_for_cpu(&mut mem, &elf, &spec, &cpu) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("run-elf-x86: load failed: {e}");
@@ -65,9 +71,6 @@ fn main() {
 
     let mid = page_down(img.program_break + (img.stack_bottom - img.program_break) / 2);
 
-    // `vcpu::select` prefers KVM on a Linux/x86-64 host (falling back to the
-    // dedicated x86-64 software interpreter; NIXVM_INTERP=1 forces the latter).
-    let backend = nixvm::vcpu::select(Arch::X86_64).unwrap();
     eprintln!("run-elf-x86: backend {}", backend.name());
     let vcpu = backend.new_vcpu(img.entry, img.stack_pointer).unwrap();
 
@@ -103,6 +106,7 @@ fn main() {
     }
 
     let mut kernel = Kernel::new(Arch::X86_64, mounts);
+    kernel.set_cpu_features(cpu);
     kernel.set_guest_cpu(backend.name(), backend.guest_cpu());
     kernel.set_notice_sink(nixvm::kernel::notice::stderr_sink());
     // `/proc/self/exe`: the program as the guest sees it, when it's in the

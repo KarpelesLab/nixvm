@@ -208,12 +208,15 @@ impl CpuFeatures {
     }
 
     /// The `AT_HWCAP`/`AT_HWCAP2` words of an x86-64 or i386 program on this
-    /// CPU: Linux's are `CPUID` leaf 1 `EDX` and nothing (`ELF_HWCAP`,
-    /// `arch/x86/include/asm/elf.h`; `HWCAP2_FSGSBASE` only with the
-    /// instructions enabled, which they aren't).
+    /// CPU: Linux's are `CPUID` leaf 1 `EDX` (`ELF_HWCAP`,
+    /// `arch/x86/include/asm/elf.h`) and `HWCAP2_FSGSBASE` where user code
+    /// may use `rdfsbase` and its three siblings (`elf_hwcap2`, set with
+    /// `CR4.FSGSBASE` in `arch/x86/kernel/cpu/common.c`). A backend that
+    /// reports the feature (leaf 7 `EBX` bit 0) here has them enabled.
     #[must_use]
     pub const fn x86_hwcaps(&self) -> (u64, u64) {
-        (self.x86.leaf1_edx as u64, 0)
+        let fsgsbase = self.x86.leaf7_ebx & 1;
+        (self.x86.leaf1_edx as u64, (fsgsbase as u64) << 1)
     }
 
     /// The `flags` line of an x86 `/proc/cpuinfo`: the name of every
@@ -677,6 +680,21 @@ pub(crate) mod tests {
         assert_eq!(x86_missing(&X86Cpuid::INTERP, &kvm), Vec::<String>::new());
         let flags = CpuFeatures::INTERP.with_x86(kvm).x86_flags();
         assert!(flags.contains(" xsaveopt xsavec xgetbv1 xsaves"), "{flags}");
+    }
+
+    /// `HWCAP2_FSGSBASE` and the `fsgsbase` flag go with leaf 7's bit, and
+    /// the legacy model has neither.
+    #[test]
+    fn x86_fsgsbase_is_told_with_its_cpuid_bit() {
+        let without = CpuFeatures::INTERP;
+        assert_eq!(without.x86_hwcaps().1, 0);
+        assert!(!without.x86_flags().contains("fsgsbase"));
+        let mut x86 = X86Cpuid::INTERP;
+        x86.leaf7_ebx |= 1;
+        let with = CpuFeatures::INTERP.with_x86(x86);
+        assert_eq!(with.x86_hwcaps(), (without.x86_hwcaps().0, 2));
+        assert!(with.x86_flags().contains(" fsgsbase bmi1 "));
+        assert_eq!(x86_missing(&x86, &X86Cpuid::INTERP), ["fsgsbase"]);
     }
 
     #[test]

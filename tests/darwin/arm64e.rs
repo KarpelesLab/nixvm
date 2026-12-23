@@ -540,7 +540,7 @@ fn rsemu_and_the_host_cpu_agree_on_signals_and_processes() {
 
 /// [`super::a_macos_root_runs_dispatch_tools`] on the software CPU.
 #[test]
-#[ignore = "rsemu's AArch64 core has no CASP (sw_vers, date, plutil) and no DC ZVA (perl)"]
+#[ignore = "rsemu's AArch64 core has no CASP (sw_vers, date, plutil)"]
 fn rsemu_runs_dispatch_tools_on_a_macos_root() {
     on_rsemu(super::a_macos_root_runs_dispatch_tools);
 }

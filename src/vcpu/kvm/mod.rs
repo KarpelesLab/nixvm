@@ -62,6 +62,16 @@ impl Backend for KvmBackend {
         vcpu::KvmVcpu::new(self.vm.clone(), entry, stack)
     }
 
+    /// The legacy model, with FSGSBASE where the guest's CPU has it: its
+    /// vcpus then run with `CR4.FSGSBASE`, so a program is told it may use
+    /// the instructions (`HWCAP2_FSGSBASE` in `AT_HWCAP2`, `fsgsbase` in
+    /// `/proc/cpuinfo`), and isn't on a host CPU without them.
+    fn cpu_features(&self) -> crate::vcpu::CpuFeatures {
+        let mut cpu = crate::vcpu::CpuFeatures::model();
+        cpu.x86.leaf7_ebx |= u32::from(self.vm.fsgsbase());
+        cpu
+    }
+
     /// The `CPUID` words KVM hands the guest: the host's (as KVM supports
     /// them), or with `NIXVM_CPU=baseline` only the portable subset, so a snapshot of it restores on any backend.
     fn guest_cpu(&self) -> crate::vcpu::CpuFeatures {

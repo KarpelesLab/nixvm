@@ -77,6 +77,7 @@ const PROGRAMS: &[&str] = &[
     "smp_traps",
     "inotify",
     "pauth",
+    "fsgsbase",
 ];
 
 /// i386 programs (`gcc -m32 -static`), which the VM runs as ELFCLASS32
@@ -571,6 +572,46 @@ fn an_aarch64_guest_has_pointer_authentication_keys_where_it_is_told_of_them() {
     assert!(out.contains(NONE), "{out}");
     // Without keys the program passes too, on what it checks then.
     conformance_of(runner, root, &["pauth"], &baseline, "60");
+}
+
+/// Which of its two halves `fsgsbase` checks on an x86-64 guest: on rsemu's
+/// core a process is told of FSGSBASE and reads and writes its segment
+/// bases itself; on KVM it is where the host's CPU has the instructions;
+/// told of the portable CPU (`NIXVM_CPU=baseline`) it isn't, they are
+/// `SIGILL`, and the program then checks that.
+#[test]
+fn an_x86_guest_is_told_of_fsgsbase_where_its_cpu_has_it() {
+    let Some(root) = built() else { return };
+    let told = |env: &[(&str, &str)]| text(&run(root, "fsgsbase", &["told"], env, "60"));
+    let passes = |env: &[(&str, &str)]| {
+        let out = text(&run(root, "fsgsbase", &[], env, "120"));
+        assert!(
+            out.lines().any(|l| l == "PASS") && !out.contains("FAIL"),
+            "{env:?}: {out}"
+        );
+    };
+    let rsemu = [("NIXVM_INTERP", "rsemu")];
+    let out = told(&rsemu);
+    assert!(
+        out.contains("backend rsemu") && out.contains("fsgsbase: told\n"),
+        "{out}"
+    );
+    passes(&rsemu);
+    let out = told(&[]);
+    if !out.contains("backend kvm") {
+        eprintln!("no KVM here, skipping its half");
+        return;
+    }
+    let host = std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|c| {
+        c.lines()
+            .any(|l| l.starts_with("flags") && l.split_whitespace().any(|f| f == "fsgsbase"))
+    });
+    assert_eq!(out.contains("fsgsbase: told\n"), host, "{out}");
+    passes(&[]);
+    let baseline = [("NIXVM_CPU", "baseline")];
+    let out = told(&baseline);
+    assert!(out.contains("fsgsbase: not told\n"), "{out}");
+    passes(&baseline);
 }
 
 /// On an aarch64 guest with several CPUs, on a Mac: HVF's SMP scheduler,

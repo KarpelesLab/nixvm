@@ -401,6 +401,27 @@ impl Vm {
         &self.cpuid
     }
 
+    /// Whether the guest's CPU has the FSGSBASE instructions (leaf 7 `EBX`
+    /// bit 0 of [`Self::cpuid`]: the host's, unless the baseline model
+    /// masks it). Its vcpus then run with `CR4.FSGSBASE`.
+    pub fn fsgsbase(&self) -> bool {
+        self.guest_cpuid().leaf7_ebx & 1 != 0
+    }
+
+    /// Whether `addr` is canonical on this CPU: what a segment base must be
+    /// for the CPU to load it (57 bits wide on one with five-level paging,
+    /// whatever the guest's page tables use; 48 otherwise).
+    pub fn canonical(&self, addr: u64) -> bool {
+        let c = &self.cpuid;
+        let bits = c.entries[..(c.nent as usize).min(c.entries.len())]
+            .iter()
+            .find(|e| e.function == 0x8000_0008)
+            .map_or(48, |e| e.eax >> 8 & 0xff)
+            .clamp(48, 64);
+        let shift = 64 - bits;
+        ((addr as i64) << shift >> shift) as u64 == addr
+    }
+
     /// The feature words of [`Self::cpuid`], as nixvm names them.
     pub fn guest_cpuid(&self) -> crate::vcpu::features::X86Cpuid {
         let mut x = crate::vcpu::features::X86Cpuid::INTERP;

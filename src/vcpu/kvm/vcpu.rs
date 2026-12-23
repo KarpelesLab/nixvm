@@ -356,6 +356,11 @@ const CR0_LONG: u64 = 0x8005_0033;
 /// checks OSXSAVE then `xgetbv`) reports AVX unavailable and may fall back to a
 /// slower/rarer path.
 const CR4_LONG: u64 = 0x620 | 0x4_0000;
+/// `CR4.FSGSBASE`: user code may read and write its `FS` and `GS` bases
+/// (`rdfsbase`, `wrgsbase`…), as Linux lets it on a CPU with them
+/// ([`Vm::fsgsbase`]). The kernel reads them back from the special registers
+/// KVM returns at every exit ([`Vcpu::fs_base`]).
+const CR4_FSGSBASE: u64 = 1 << 16;
 
 /// `XCR0` value: enable x87 (bit 0), SSE (bit 1) and AVX (bit 2) xsave state.
 pub(super) const XCR0_AVX: u64 = 0x7;
@@ -562,6 +567,9 @@ impl KvmVcpu {
         check(ret, "KVM_GET_SREGS")?;
         let kvm_cr3 = sregs.cr3;
         init_user_sregs(&mut sregs);
+        if vm.fsgsbase() {
+            sregs.cr4 |= CR4_FSGSBASE;
+        }
 
         // Enable AVX xsave state (XCR0 = x87|SSE|AVX). CR4.OSXSAVE is set in
         // sregs above; a CPL3 guest can't run `xsetbv`, so the host sets XCR0.
@@ -1766,6 +1774,26 @@ impl Vcpu for KvmVcpu {
         self.sregs.gs.base
     }
 
+    fn fs_base(&self) -> Option<u64> {
+        Some(self.sregs.fs.base)
+    }
+
+    fn set_segment_bases(&mut self, fs: Option<u64>, gs: Option<u64>) -> bool {
+        // One the CPU wouldn't take from `wrfsbase` it wouldn't enter the
+        // guest with either.
+        if !fs.into_iter().chain(gs).all(|b| self.vm.canonical(b)) {
+            return false;
+        }
+        if let Some(fs) = fs {
+            self.sregs.fs.base = fs;
+        }
+        if let Some(gs) = gs {
+            self.sregs.gs.base = gs;
+        }
+        self.sregs_dirty = true;
+        true
+    }
+
     /// A signal frame's FPU image is the same `XSAVE` area: Linux always
     /// gives a handler one (Wine reads and rewrites XMM registers in it, and
     /// without it lost them across an exception).
@@ -1922,6 +1950,9 @@ impl Vcpu for KvmVcpu {
         // Back to flat user mode (an execve can land mid-trap, with the vcpu
         // still in the trampoline's CPL0 state) and clear TLS.
         init_user_sregs(&mut self.sregs);
+        if self.vm.fsgsbase() {
+            self.sregs.cr4 |= CR4_FSGSBASE;
+        }
         self.sregs.fs.base = 0;
         self.sregs_dirty = true;
         self.in_syscall = false;

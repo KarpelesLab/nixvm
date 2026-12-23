@@ -497,6 +497,13 @@ record! {
         7 => xsave: Bytes,
         /// x86-64: the GDT TLS descriptors (`set_thread_area`).
         8 => tls_desc: Vec<u64>,
+        /// x86-64: the `FS` base as the CPU had it, like `gs_base`: a
+        /// program told of FSGSBASE writes both itself, whatever selectors
+        /// go with them, so a restore loads the selectors and then these.
+        /// Absent (an older snapshot, of a CPU without the instructions
+        /// enabled): 64-bit code's is [`TaskImage::fs_base`] with a null
+        /// `%fs`, and a selector's base its descriptor's.
+        9 => fs_base: Option<u64>,
         /// aarch64: `x0..x30`; arm: `r0..r14`.
         20 => x: Vec<u64>,
         /// aarch64: `SP_EL0`; arm: `r13` (also `x[13]`).
