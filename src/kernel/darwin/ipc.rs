@@ -76,10 +76,16 @@ pub(super) mod ptype {
 /// What a kernel port stands for.
 #[derive(Debug, Clone)]
 pub(super) enum Kobj {
-    /// A task (its kernel process ID).
+    /// A task (its kernel process ID): its control port.
     Task(i32),
-    /// A thread (its kernel thread ID).
+    /// A task's read port (`task_read_for_pid`) and its name port
+    /// (`task_name_for_pid`): what each allows is [`super::task`]'s.
+    TaskRead(i32),
+    TaskName(i32),
+    /// A thread (its kernel thread ID): its control port.
     Thread(i32),
+    /// A thread's read port (a read task port's `task_threads`).
+    ThreadRead(i32),
     Host,
     /// The bootstrap port: the VM's stand-in for launchd
     /// ([`super::bootstrap`]).
@@ -88,6 +94,9 @@ pub(super) enum Kobj {
     Semaphore(Arc<Semaphore>),
     /// A clock (`host_get_clock_service`).
     Clock,
+    /// A task suspension (`task_suspend`, `task_suspend2`): the task is
+    /// held until it is resumed through the port, or the port is gone.
+    Suspension(Arc<super::task::Suspension>),
     /// A voucher, or anything else the kernel names but serves nothing on.
     Inert,
 }
@@ -709,7 +718,6 @@ impl Space {
 
     /// The task's port for kernel object `kobj` of its own (the task's,
     /// the host's), as the space names it.
-    #[cfg(test)]
     pub(super) fn kernel_name(&self, want: impl Fn(&Kobj) -> bool) -> Option<u32> {
         self.names
             .iter()

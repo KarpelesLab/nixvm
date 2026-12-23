@@ -120,6 +120,14 @@ impl Task {
             thread_port: self.thread_port,
             special_reply: 0,
             bell: Arc::clone(&state.workq.bell),
+            suspend: Arc::default(),
+            hold: Arc::default(),
+            aborted: Arc::default(),
+            fault: super::thread_state::Fault::default(),
+            dyld: Arc::new(
+                self.dyld_info()
+                    .map_or_else(Default::default, |(at, size)| [at.into(), size.into()]),
+            ),
             state: Arc::new(Mutex::new(state)),
             wq: None,
             wait_until: None,

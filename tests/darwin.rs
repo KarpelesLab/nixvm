@@ -746,6 +746,62 @@ fn darwin_sockets_run_on_rsemu() {
     check_socket_lines(code, &out, &err);
 }
 
+/// What `tests/darwin/taskport.c` prints when a task's port lets its holder
+/// read and change the task's memory and registers as XNU's does (the same
+/// on arm64 and x86-64).
+const TASKPORT_LINES: &[&str] = &[
+    "own_info=1",
+    "bad_flavor=4", // KERN_INVALID_ARGUMENT
+    "task_for_pid=1",
+    "pid_for_task=1",
+    "launchd_refused=1",
+    "nobody_refused=1",
+    "read=1",
+    "read_hole=1", // KERN_INVALID_ADDRESS
+    "region=1",
+    "protect=0",
+    "write_refused=2", // KERN_PROTECTION_FAILURE
+    "unprotect=0",
+    "write=0",
+    "child_exit=42",
+    "own_untouched=1",
+    "threads=1",
+    "suspend=0",
+    "get_state=1",
+    "small_state=1",
+    "set_state=0",
+    "resume=0",
+    "resume_again=5", // KERN_FAILURE
+    "sent_exit=77",
+    "done",
+];
+
+/// `tests/darwin/taskport.c` on rsemu: a parent gets a forked child's task
+/// port, reads its memory, finds the region, protects and writes it (the
+/// child exits with what was written), and sends a second child, stopped in
+/// a system call, somewhere else with `thread_set_state` — the MIG requests
+/// built by hand, as libsystem's stubs build them.
+#[test]
+fn darwin_task_ports_run_on_rsemu() {
+    let Some((clang, ld)) = toolchain() else {
+        return;
+    };
+    let dir = TempDir::new("taskport");
+    let root = build_root(&clang, &ld, &dir.0);
+    build_program(&clang, &ld, &dir.0, &root, "taskport", "arm64");
+    let (code, out, err) = boot(&root, &["/bin/taskport"]);
+    eprintln!("{out}{err}");
+    check_taskport_lines(code, &out, &err);
+}
+
+fn check_taskport_lines(code: i32, out: &str, err: &str) {
+    let lines: Vec<&str> = out.lines().collect();
+    for w in TASKPORT_LINES {
+        assert!(lines.contains(w), "missing `{w}` in:\n{out}\nstderr: {err}");
+    }
+    assert_eq!(code, 0, "{out}{err}");
+}
+
 /// A real macOS userland, when one is at hand (`NIXVM_DARWIN_ROOT`; `/` on
 /// a Mac, run codesigned under `scripts/hvf-itest.sh` so it's HVF): its
 /// `/bin/echo`, `ls /`, `uname -a` and `sh -c`, through the real dyld and
@@ -1223,6 +1279,8 @@ fn a_macos_root_runs_the_command_line_tools() {
 /// rights handed to children through registered and bootstrap ports,
 /// messages both ways, the port notifications, libdispatch's Mach sources
 /// with a child that sends at once and one that sends late),
+/// `tests/darwin/tasks.c` (a task's and a thread's ports: what they tell,
+/// suspending, another task's memory and registers read and changed),
 /// `tests/darwin/cold.c` (each kind of libdispatch source firing for the
 /// first time while its whole process sleeps in the kernel),
 /// `tests/darwin/events.c` (file and directory changes, fork, exec
@@ -1244,7 +1302,7 @@ fn signals_and_processes_run_on_a_macos_root() {
     }
     let _one = one_at_a_time();
     let dir = TempDir::new("signals");
-    let cases: [(&str, &[&str]); 6] = [
+    let cases: [(&str, &[&str]); 7] = [
         (
             "signals",
             &[
@@ -1329,6 +1387,18 @@ fn signals_and_processes_run_on_a_macos_root() {
                 "proc fork=1 exec=1 exit=1 code=7 child_write=1",
                 "vnode deleted=1 directory=1 closed=1",
                 "dispatch vnode=1",
+            ],
+        ),
+        (
+            "tasks",
+            &[
+                "own sizes=1 vm=1 threads=1 same=1 ident=1 basic=1 ext=1 bad_flavor=1",
+                "thread listed=1 suspended=1 stopped=1 told=1 where=1 neon=1 small=1 resumed=1 runs=1 over=1 set=1 landed=1",
+                "child port=1 pid=1 name=1 name_info=1 name_only=1 threads=1 info=1 held=1 token=1 dyld=1",
+                "memory overwrite=1 ool=1 nowhere=1 remap=1 resident=1 region=1 recurse=1 end=1 guarded=1 wrote=1 own_untouched=1 code=42",
+                "registers got=1 where=1 set=1 code=77",
+                "who launchd=1 nobody=1 other_user=refused",
+                "done",
             ],
         ),
         (

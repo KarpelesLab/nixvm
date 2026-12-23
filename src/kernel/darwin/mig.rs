@@ -22,10 +22,9 @@ use crate::vcpu::{GuestMemory, Vcpu};
 
 /// `MIG_BAD_ID`: no such routine.
 const MIG_BAD_ID: i32 = -303;
-/// `KERN_INVALID_ARGUMENT`, `KERN_FAILURE`, `KERN_INVALID_ADDRESS`.
+/// `KERN_INVALID_ARGUMENT`, `KERN_FAILURE`.
 const KERN_INVALID_ARGUMENT: i32 = 4;
 const KERN_FAILURE: i32 = 5;
-const KERN_INVALID_ADDRESS: i32 = 1;
 /// `KERN_NOT_SUPPORTED`.
 const KERN_NOT_SUPPORTED: i32 = 46;
 /// `TASK_BOOTSTRAP_PORT`.
@@ -36,16 +35,16 @@ const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 const CPU_SUBTYPE_ARM64E: u32 = 2;
 
 /// A reply under construction.
-struct Reply {
-    id: i32,
-    ret: i32,
-    out: Vec<u8>,
-    /// Port rights it returns (a complex reply).
-    ports: Option<Vec<Desc>>,
+pub(super) struct Reply {
+    pub(super) id: i32,
+    pub(super) ret: i32,
+    pub(super) out: Vec<u8>,
+    /// What it returns out of line: port rights, memory (a complex reply).
+    pub(super) ports: Option<Vec<Desc>>,
 }
 
 impl Reply {
-    fn ok(id: i32) -> Self {
+    pub(super) fn ok(id: i32) -> Self {
         Self {
             id,
             ret: 0,
@@ -53,22 +52,22 @@ impl Reply {
             ports: None,
         }
     }
-    fn err(id: i32, ret: i32) -> Self {
+    pub(super) fn err(id: i32, ret: i32) -> Self {
         Self {
             ret,
             ..Self::ok(id)
         }
     }
-    fn u32(mut self, v: u32) -> Self {
+    pub(super) fn u32(mut self, v: u32) -> Self {
         self.out.extend_from_slice(&v.to_le_bytes());
         self
     }
-    fn u64(mut self, v: u64) -> Self {
+    pub(super) fn u64(mut self, v: u64) -> Self {
         self.out.extend_from_slice(&v.to_le_bytes());
         self
     }
     /// An `int` array result: its count, then its words.
-    fn ints(self, words: &[u32], max: u32) -> Self {
+    pub(super) fn ints(self, words: &[u32], max: u32) -> Self {
         let n = (words.len() as u32).min(max);
         let mut r = self.u32(n);
         for w in &words[..n as usize] {
@@ -77,7 +76,7 @@ impl Reply {
         r
     }
     /// A complex reply returning `rights` (a send right each, or null).
-    fn ports(id: i32, rights: Vec<Option<Right>>) -> Self {
+    pub(super) fn ports(id: i32, rights: Vec<Option<Right>>) -> Self {
         Self {
             ports: Some(rights.into_iter().map(Desc::Port).collect()),
             ..Self::ok(id)
@@ -117,7 +116,7 @@ impl Reply {
 }
 
 /// A request's scalar argument `i` (32-bit words after the NDR record).
-fn arg(req: &Kmsg, i: usize) -> u32 {
+pub(super) fn arg(req: &Kmsg, i: usize) -> u32 {
     let at = 8 + 4 * i;
     req.data
         .get(at..at + 4)
@@ -125,7 +124,7 @@ fn arg(req: &Kmsg, i: usize) -> u32 {
 }
 
 /// A 64-bit argument at word `i`.
-fn arg64(req: &Kmsg, i: usize) -> u64 {
+pub(super) fn arg64(req: &Kmsg, i: usize) -> u64 {
     u64::from(arg(req, i)) | u64::from(arg(req, i + 1)) << 32
 }
 
@@ -144,11 +143,30 @@ impl Kernel {
         let mut req = req;
         let reply = match &kobj {
             Kobj::Host => self.darwin_mig_host(cx, &req, mem),
-            // Another task's port (one sent in a message): nixvm serves a
-            // task only its own routines.
-            Kobj::Task(pid) if *pid != cx.cur.tgid => Reply::err(req.id, KERN_INVALID_ARGUMENT),
-            Kobj::Task(_) => self.darwin_mig_task(cx, &mut req, vcpu, mem),
-            Kobj::Thread(tid) => self.darwin_mig_thread(cx, *tid, &req),
+            Kobj::Task(_) | Kobj::TaskRead(_) | Kobj::TaskName(_) => {
+                let (tgid, access) = kobj.task()?;
+                // What is served alike for the caller's own task and
+                // another's ([`super::task`]) first; the rest only a task's
+                // own control port has.
+                match self.darwin_task_routine(cx, tgid, access, &mut req, vcpu, mem) {
+                    Some(reply) => reply,
+                    None if matches!(kobj, Kobj::Task(_)) && tgid == cx.cur.tgid => {
+                        self.darwin_mig_task(cx, &mut req, vcpu, mem)
+                    }
+                    None => {
+                        self.note_unsupported("Darwin MIG routine on another task", req.id as u64);
+                        Reply::err(req.id, KERN_INVALID_ARGUMENT)
+                    }
+                }
+            }
+            Kobj::Thread(_) | Kobj::ThreadRead(_) => {
+                let (tid, access) = kobj.thread()?;
+                match self.darwin_thread_routine(cx, tid, access, &req, vcpu) {
+                    Some(reply) => reply,
+                    None if matches!(kobj, Kobj::Thread(_)) => self.darwin_mig_thread(tid, &req),
+                    None => Reply::err(req.id, KERN_INVALID_ARGUMENT),
+                }
+            }
             Kobj::Clock => match req.id {
                 // clock_get_time: a mach_timespec_t (seconds, nanoseconds).
                 1000 => {
@@ -169,15 +187,31 @@ impl Kernel {
                 }
                 Reply::err(req.id, 1102) // BOOTSTRAP_UNKNOWN_SERVICE
             }
-            Kobj::Semaphore(_) | Kobj::Inert => Reply::err(req.id, MIG_BAD_ID),
+            // task_resume2(suspend_token)
+            Kobj::Suspension(token) if req.id == 3437 => {
+                if token.release() {
+                    Reply::ok(req.id)
+                } else {
+                    Reply::err(req.id, KERN_FAILURE)
+                }
+            }
+            Kobj::Semaphore(_) | Kobj::Suspension(_) | Kobj::Inert => {
+                Reply::err(req.id, MIG_BAD_ID)
+            }
         };
         if reply.ret == MIG_BAD_ID {
             self.note_unsupported("Darwin MIG routine", req.id as u64);
         }
         if crate::darwin::trace_enabled() {
+            let words: Vec<String> = (0..req.data.len().saturating_sub(8).min(56) / 4)
+                .map(|i| format!("{:#x}", arg(&req, i)))
+                .collect();
             self.trace_line(format!(
-                "[darwin] pid={} mig {kobj:?} #{} = {}",
-                cx.cur.pid, req.id, reply.ret
+                "[darwin] pid={} mig {kobj:?} #{}({}) = {}",
+                cx.cur.pid,
+                req.id,
+                words.join(", "),
+                reply.ret
             ));
         }
         let to = req.reply.take()?;
@@ -235,12 +269,7 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Reply {
         let id = req.id;
-        let space = cx.cur.darwin.as_ref().map(|d| Arc::clone(&d.space));
         match id {
-            3405 => match self.task_info(cx, arg(req, 0)) {
-                Some(words) => Reply::ok(id).ints(&words, arg(req, 1)),
-                None => Reply::err(id, KERN_INVALID_ARGUMENT),
-            },
             3409 => {
                 // task_get_special_port(which)
                 let Some(d) = cx.cur.darwin.as_ref() else {
@@ -368,22 +397,6 @@ impl Kernel {
                     .collect();
                 Reply::ports(id, rights)
             }
-            3402 => {
-                // task_threads: this thread's port.
-                let Some(space) = space else {
-                    return Reply::err(id, KERN_FAILURE);
-                };
-                let mut sp = space.lock().unwrap();
-                let me = cx.cur.darwin.as_ref().map_or(0, |d| d.thread_port);
-                let port = sp.get(me).and_then(|e| e.port.clone());
-                Reply {
-                    ports: Some(vec![Desc::OolPorts(
-                        port.iter().map(|p| Some(p.send_right())).collect(),
-                        disp::PORT_SEND,
-                    )]),
-                    ..Reply::ok(id).u32(u32::from(port.is_some()))
-                }
-            }
             // mach_port routines on this task's space.
             3200..=3299 => self.darwin_mig_port(cx, req),
             4800 => {
@@ -427,9 +440,6 @@ impl Kernel {
             // mach_vm_machine_attribute: advice taken.
             4803 | 4809 | 4810 | 4812 => Reply::ok(id),
             4818 => Reply::ok(id).u32(0), // mach_vm_purgable_control: state 0
-            // mach_vm_region(_recurse): nixvm doesn't walk regions for
-            // tasks yet.
-            4815 | 4816 => Reply::err(id, KERN_INVALID_ADDRESS),
             // mach_vm_deferred_reclamation_buffer_allocate: libmalloc frees
             // without one.
             4822 => Reply::err(id, KERN_NOT_SUPPORTED),
@@ -548,25 +558,12 @@ impl Kernel {
         }
     }
 
-    /// `thread_act` routines.
-    fn darwin_mig_thread(&self, cx: &ServiceCtx, tid: i32, req: &Kmsg) -> Reply {
+    /// `thread_act` routines that need nothing of the thread (the others:
+    /// [`super::task`]).
+    fn darwin_mig_thread(&self, tid: i32, req: &Kmsg) -> Reply {
         let id = req.id;
+        let _ = tid;
         match id {
-            3612 => {
-                // thread_info(flavor, count)
-                let words: Vec<u32> = match arg(req, 0) {
-                    // THREAD_BASIC_INFO: times, cpu usage, policy,
-                    // TH_STATE_RUNNING, flags, suspend count, sleep time.
-                    3 => vec![0, 0, 0, 0, 0, 1, 1, 0, 0, 0],
-                    // THREAD_IDENTIFIER_INFO: thread ID, handle, queue.
-                    4 => {
-                        let t = tid as u32;
-                        vec![t, 0, t, 0, 0, 0]
-                    }
-                    _ => return Reply::err(id, KERN_INVALID_ARGUMENT),
-                };
-                Reply::ok(id).ints(&words, arg(req, 1))
-            }
             // thread_policy_set, thread_set_mach_voucher,
             // thread_set_exception_ports: taken.
             3613 | 3616 | 3617 | 3626 => Reply::ok(id),
@@ -575,56 +572,8 @@ impl Kernel {
                 Reply::ok(id).ints(&vec![0; n as usize], n).u32(0)
             }
             3625 => Reply::ports(id, vec![None]),
-            _ => {
-                let _ = cx;
-                Reply::err(id, MIG_BAD_ID)
-            }
+            _ => Reply::err(id, MIG_BAD_ID),
         }
-    }
-
-    /// `task_info(flavor)`'s words.
-    fn task_info(&self, cx: &ServiceCtx, flavor: u32) -> Option<Vec<u32>> {
-        let split = |v: u64| [v as u32, (v >> 32) as u32];
-        Some(match flavor {
-            // TASK_DYLD_INFO: where dyld's all_image_infos is (dyld tells
-            // the kernel; nixvm doesn't keep it yet), its size, format 64.
-            17 => vec![0, 0, 0, 0, 1],
-            // TASK_AUDIT_TOKEN.
-            15 => {
-                let c = &cx.cur.creds;
-                let pid = crate::darwin::abi::pid_from_linux(cx.cur.tgid.into()) as u32;
-                vec![c.euid, c.euid, c.egid, c.ruid, c.rgid, pid, 0, 1]
-            }
-            // TASK_SECURITY_TOKEN.
-            13 => vec![cx.cur.creds.euid, cx.cur.creds.egid],
-            // TASK_FLAGS_INFO: TF_LP64 | TF_64B_DATA.
-            28 => vec![3],
-            // MACH_TASK_BASIC_INFO: virtual, resident, max resident (u64s),
-            // user and system time (time_value_t), policy, suspend count.
-            20 => {
-                let mut w = Vec::new();
-                for v in [1u64 << 32, 16 << 20, 16 << 20] {
-                    w.extend(split(v));
-                }
-                w.extend([0, 0, 0, 0, 0, 0]);
-                w
-            }
-            // TASK_BASIC_INFO_64 (suspend count, sizes, times, policy).
-            5 => {
-                let mut w = vec![0];
-                for v in [1u64 << 32, 16 << 20] {
-                    w.extend(split(v));
-                }
-                w.extend([0, 0, 0, 0, 0]);
-                w
-            }
-            // TASK_THREAD_TIMES_INFO, TASK_VM_INFO, TASK_POWER_INFO(_V2),
-            // TASK_EXTMOD_INFO and the rest: zeros.
-            3 | 22 | 26 | 19 | 1 | 2 | 6 | 8 | 10 | 11 | 12 | 16 | 18 | 21 | 23..=27 | 29..=34 => {
-                vec![0; 64]
-            }
-            _ => return None,
-        })
     }
 }
 

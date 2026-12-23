@@ -180,6 +180,21 @@ pub(super) fn sysctl(name: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// The Mach trap the task is making, if its call is one (on either
+/// architecture: arm64's is a negative `w16`).
+pub(super) fn mach_trap(arch: crate::abi::Arch, vcpu: &dyn Vcpu) -> Option<u64> {
+    match arch {
+        crate::abi::Arch::X86_64 => {
+            let eax = u64::from(vcpu.syscall_nr() as u32);
+            (eax >> CLASS_SHIFT == CLASS_MACH).then_some(eax & NUMBER_MASK)
+        }
+        crate::abi::Arch::Aarch64 => {
+            let nr = vcpu.reg(16) as u32 as i32;
+            (nr < 0).then(|| u64::from(nr.unsigned_abs()))
+        }
+    }
+}
+
 impl Kernel {
     /// Read the call an x86-64 Darwin task is making and decide what it is
     /// ([`Kernel::darwin_enter`]'s work, this CPU's way).

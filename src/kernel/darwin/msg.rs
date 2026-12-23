@@ -23,6 +23,7 @@ pub(super) mod mr {
     pub const RCV_INVALID_NAME: u64 = 0x1000_4002;
     pub const RCV_TIMED_OUT: u64 = 0x1000_4003;
     pub const RCV_TOO_LARGE: u64 = 0x1000_4004;
+    pub const RCV_INTERRUPTED: u64 = 0x1000_4005;
     pub const RCV_INVALID_DATA: u64 = 0x1000_4008;
 }
 
@@ -101,6 +102,9 @@ impl Kernel {
                 .is_some_and(|s| cx.cur.futex_wait == Some(s.chan()));
         if call.options & SEND_MSG != 0 && !waited {
             let r = self.darwin_msg_send(cx, &call, &space, vcpu, mem);
+            if r == WAITING {
+                return Call::done(0, Post::Mach);
+            }
             if r != mr::SUCCESS {
                 return Call::done(r as i64, Post::Mach);
             }
@@ -191,6 +195,14 @@ impl Kernel {
                 "[darwin] pid={} send id {id:#x} to {remote:#x} ({kobj}) bits {bits:#x} reply {local:#x} size {}",
                 cx.cur.pid, call.send_size
             ));
+        }
+        // A request that needs another thread's registers or another
+        // task's memory, which a CPU has just now, waits for them: nothing
+        // is taken out of the caller yet, and the call is made again.
+        let kernel = space.lock().unwrap().send_port(remote);
+        if kernel.is_some_and(|p| self.darwin_mig_must_wait(cx, &p, id)) {
+            cx.retry_busy();
+            return WAITING;
         }
         let mut sp = space.lock().unwrap();
         // The destination first: a bad one sends nothing.

@@ -50,8 +50,10 @@ mod socket;
 mod sockopt;
 mod statfs;
 mod sysctl;
+mod task;
 mod termios;
 mod thread;
+mod thread_state;
 mod ttyname;
 mod vmregion;
 mod wait;
@@ -118,6 +120,20 @@ pub(super) struct Task {
     /// The process's workqueue bell (its [`ProcState`]'s, here where the
     /// kernel can ring it with only its process table locked).
     bell: std::sync::Arc<workq::Bell>,
+    /// How many times the thread was suspended and not resumed
+    /// (`thread_suspend`), and its task (`task_suspend`: the process's):
+    /// above zero, the schedulers pass it over ([`Task::held`]).
+    suspend: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    hold: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// `thread_abort` reached it waiting in a call: the call returns
+    /// interrupted when it is made again.
+    aborted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The fault it last took (its exception state).
+    fault: thread_state::Fault,
+    /// Where the process's dynamic linker said its `dyld_all_image_infos`
+    /// is, and how large (`proc_info`'s `SET_DYLD_IMAGES`): 0 until it
+    /// does. A new program starts over; a forked child has its parent's.
+    dyld: std::sync::Arc<[std::sync::atomic::AtomicU64; 2]>,
 }
 
 /// The send rights the kernel keeps for a task: its special ports
@@ -199,6 +215,34 @@ impl SigCounts {
 }
 
 impl Task {
+    /// How many suspensions hold the thread: its own and its task's.
+    pub(in crate::kernel) fn suspend_count(&self) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.suspend
+            .load(Relaxed)
+            .saturating_add(self.hold.load(Relaxed))
+    }
+
+    /// Whether the thread is suspended: not to be run until resumed.
+    pub(in crate::kernel) fn held(&self) -> bool {
+        self.suspend_count() > 0
+    }
+
+    /// Where the dynamic linker said its `dyld_all_image_infos` is, and its
+    /// size, if it said.
+    fn dyld_info(&self) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let at = self.dyld[0].load(Relaxed);
+        (at != 0).then(|| (at, self.dyld[1].load(Relaxed)))
+    }
+
+    /// A new thread's own: nothing holds it, and it has taken no fault.
+    fn fresh_thread(&mut self) {
+        self.suspend = std::sync::Arc::default();
+        self.aborted = std::sync::Arc::default();
+        self.fault = thread_state::Fault::default();
+    }
+
     /// (Linux) signal `sig` was sent to this thread's process.
     pub(in crate::kernel) fn count_signal(&self, sig: u64) {
         let d = abi::signal_from_linux(sig) as usize;
@@ -270,6 +314,11 @@ impl Task {
             thread_port: crate::darwin::load::THREAD_SELF_NAME,
             special_reply: 0,
             bell: std::sync::Arc::clone(&state.workq.bell),
+            suspend: std::sync::Arc::default(),
+            hold: std::sync::Arc::default(),
+            aborted: std::sync::Arc::default(),
+            fault: thread_state::Fault::default(),
+            dyld: std::sync::Arc::default(),
             state: std::sync::Arc::new(std::sync::Mutex::new(state)),
             wq: None,
             wait_until: None,
@@ -477,6 +526,23 @@ impl Kernel {
         // the process back in the kernel, asks for the thread it needs.
         if cx.cur.darwin.as_ref().is_some_and(|d| d.bell.owes()) {
             self.darwin_workq_kick(cx, vcpu, mem);
+        }
+        // `thread_abort` found it waiting in this call: the call is over,
+        // interrupted (a receive says so its own way).
+        if cx
+            .cur
+            .darwin
+            .as_ref()
+            .is_some_and(|d| d.aborted.swap(false, std::sync::atomic::Ordering::AcqRel))
+        {
+            Self::darwin_leave_call(&mut cx.cur);
+            return match x86::mach_trap(self.arch, vcpu) {
+                Some(
+                    abi::trap::MACH_MSG | abi::trap::MACH_MSG_OVERWRITE | abi::trap::MACH_MSG2,
+                ) => Call::done(msg::mr::RCV_INTERRUPTED as i64, Post::Mach),
+                Some(_) => Call::done(i64::from(task::KERN_ABORTED), Post::Mach),
+                None => Call::fail(crate::abi::errno::Errno::EINTR),
+            };
         }
         if self.arch == Arch::X86_64 {
             return self.darwin_enter_x86(cx, vcpu, mem);

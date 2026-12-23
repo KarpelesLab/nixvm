@@ -26,8 +26,8 @@ use crate::abi::errno::Errno;
 use crate::fs::{Attrs, NodeKind};
 use crate::kernel::fs_ext::fd_link_target;
 use crate::kernel::{Fd, ProcInfo, RunState, Shared};
-use crate::vcpu::GuestMemory;
 use crate::vcpu::filemap::Region;
+use crate::vcpu::{GuestMemory, Vcpu};
 
 /// `PROC_INFO_CALL_*`.
 const CALL_LISTPIDS: u64 = 1;
@@ -35,19 +35,24 @@ const CALL_PIDINFO: u64 = 2;
 const CALL_PIDFDINFO: u64 = 3;
 const CALL_SETCONTROL: u64 = 5;
 const CALL_PIDRUSAGE: u64 = 9;
+const CALL_SET_DYLD_IMAGES: u64 = 0xf;
 /// `proc_pidinfo` flavours.
 const LISTFDS: u64 = 1;
 const TASKALLINFO: u64 = 2;
 const TBSDINFO: u64 = 3;
 const TASKINFO: u64 = 4;
+const THREADINFO: u64 = 5;
+const LISTTHREADS: u64 = 6;
 const REGIONINFO: u64 = 7;
 const REGIONPATHINFO: u64 = 8;
 const VNODEPATHINFO: u64 = 9;
 const PATHINFO: u64 = 11;
 const SHORTBSDINFO: u64 = 13;
 const LISTFILEPORTS: u64 = 14;
+const THREADID64INFO: u64 = 15;
 const UNIQIDENTIFIERINFO: u64 = 17;
 const REGIONPATHINFO2: u64 = 22;
+const LISTTHREADIDS: u64 = 28;
 /// `proc_pidfdinfo` flavours.
 const FDVNODEINFO: u64 = 1;
 const FDVNODEPATHINFO: u64 = 2;
@@ -359,6 +364,7 @@ impl Kernel {
         &self,
         cx: &mut ServiceCtx,
         a: [u64; 8],
+        vcpu: &dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> Call {
         let (call, pid, flavor, arg, buf, size) = (a[0], a[1] as i32, a[2], a[3], a[4], a[5]);
@@ -380,10 +386,26 @@ impl Kernel {
                     return Call::fail(Errno::ESRCH);
                 };
                 match call {
-                    CALL_PIDINFO => self.darwin_pidinfo(cx, &p, flavor, arg, buf, size, mem),
+                    CALL_PIDINFO => self.darwin_pidinfo(cx, &p, flavor, arg, buf, size, vcpu, mem),
                     CALL_PIDFDINFO => self.darwin_pidfdinfo(cx, &p, flavor, arg, buf, size, mem),
                     _ => Self::darwin_pidrusage(cx, &p, flavor, buf, mem),
                 }
+            }
+            // proc_set_dyld_all_image_info(buffer, size): the dynamic
+            // linker moved (into the shared cache) and tells where its
+            // dyld_all_image_infos is now, for TASK_DYLD_INFO to tell
+            // whoever inspects the process. Its own only.
+            CALL_SET_DYLD_IMAGES => {
+                if pid != self.darwin_pid(cx, cx.cur.tgid) {
+                    return Call::fail(Errno::EPERM);
+                }
+                let Some(d) = cx.cur.darwin.as_ref().filter(|_| buf != 0) else {
+                    return Call::fail(Errno::EINVAL);
+                };
+                use std::sync::atomic::Ordering::Relaxed;
+                d.dyld[1].store(size, Relaxed);
+                d.dyld[0].store(buf, Relaxed);
+                Call::done(0, Post::Bsd)
             }
             _ => {
                 self.note_unsupported("Darwin proc_info call", call);
@@ -480,6 +502,7 @@ impl Kernel {
         arg: u64,
         buf: u64,
         size: u64,
+        vcpu: &dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> Call {
         // What anyone may know of any process, zombies too.
@@ -509,7 +532,8 @@ impl Kernel {
                 return Call::done(n as i64, Post::Bsd);
             }
             LISTFDS | TASKALLINFO | TASKINFO | REGIONINFO | REGIONPATHINFO | REGIONPATHINFO2
-            | VNODEPATHINFO | LISTFILEPORTS => {}
+            | VNODEPATHINFO | LISTFILEPORTS | THREADINFO | LISTTHREADS | THREADID64INFO
+            | LISTTHREADIDS => {}
             other => {
                 self.note_unsupported("Darwin proc_info flavor", other);
                 return Call::fail(Errno::EOPNOTSUPP);
@@ -519,6 +543,46 @@ impl Kernel {
             return Call::fail(e);
         }
         match flavor {
+            // Its threads: by the handle libpthread gave each (where its
+            // thread-specific data is), or by ID; and what one is doing. A
+            // thread a CPU has just now has no handle to tell.
+            LISTTHREADS | LISTTHREADIDS | THREADINFO | THREADID64INFO => {
+                let Some(threads) = self.darwin_thread_facts(cx, p.tgid, vcpu) else {
+                    return Call::fail(Errno::ESRCH);
+                };
+                match flavor {
+                    LISTTHREADS | LISTTHREADIDS => {
+                        let out: Vec<u8> = threads
+                            .iter()
+                            .map(|t| {
+                                if flavor == LISTTHREADS {
+                                    t.handle
+                                } else {
+                                    t.tid as u64
+                                }
+                            })
+                            .filter(|&v| v != 0)
+                            .flat_map(u64::to_le_bytes)
+                            .collect();
+                        list(mem, buf, size, 8, &out)
+                    }
+                    _ => {
+                        let found = threads.iter().find(|t| {
+                            arg != 0
+                                && arg
+                                    == if flavor == THREADINFO {
+                                        t.handle
+                                    } else {
+                                        t.tid as u64
+                                    }
+                        });
+                        match found {
+                            Some(t) => whole(mem, buf, size, &t.extended()),
+                            None => Call::fail(Errno::ESRCH),
+                        }
+                    }
+                }
+            }
             TASKINFO => whole(mem, buf, size, &taskinfo(p)),
             TASKALLINFO => {
                 let mut out = bsdinfo(p);

@@ -368,7 +368,16 @@ impl Kernel {
             sys::PSYNCH_CVSIGNAL => self.darwin_cvsignal(cx, a, false),
             sys::PSYNCH_CVBROAD => self.darwin_cvsignal(cx, a, true),
             sys::PSYNCH_CVCLRPREPOST => self.darwin_cvclrprepost(cx, a),
-            sys::PROC_INFO => self.darwin_proc_info(cx, a, mem),
+            sys::PROC_INFO => self.darwin_proc_info(cx, a, vcpu, mem),
+            // task_read_for_pid, task_inspect_for_pid(target, pid, task *):
+            // a port to look through (an inspect port, which shows less on
+            // XNU, is a read port here). Their result is a kern_return_t.
+            sys::TASK_READ_FOR_PID | sys::TASK_INSPECT_FOR_PID => {
+                let mut c =
+                    self.darwin_task_for_pid(cx, a[1], super::task::Access::Read, a[2], mem);
+                c.post = Post::Bsd;
+                c
+            }
             // __mac_syscall("AMFI", AMFI_SYSCALL_CHECK_DYLD_POLICY_SELF,
             // {input_flags, *output_flags}): what dyld may do for this
             // process. Not code-signing-restricted here: @-paths, DYLD_*

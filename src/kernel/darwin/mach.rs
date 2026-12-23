@@ -34,6 +34,34 @@ impl Kernel {
                 ok()
             }
         };
+        // The traps that are short cuts for a routine on the caller's own
+        // task: for any other task's port (or none) they say so, and the
+        // caller sends the routine as a message instead, as on XNU.
+        if matches!(
+            nr,
+            trap::MACH_VM_ALLOCATE
+                | trap::MACH_VM_PURGABLE_CONTROL
+                | trap::MACH_VM_DEALLOCATE
+                | trap::MACH_VM_PROTECT
+                | trap::MACH_VM_MAP
+                | trap::MACH_PORT_ALLOCATE
+                | trap::MACH_PORT_DEALLOCATE
+                | trap::MACH_PORT_MOD_REFS
+                | trap::MACH_PORT_MOVE_MEMBER
+                | trap::MACH_PORT_INSERT_RIGHT
+                | trap::MACH_PORT_INSERT_MEMBER
+                | trap::MACH_PORT_EXTRACT_MEMBER
+                | trap::MACH_PORT_CONSTRUCT
+                | trap::MACH_PORT_DESTRUCT
+                | trap::MACH_PORT_GET_ATTRIBUTES
+                | trap::MACH_PORT_GUARD
+                | trap::MACH_PORT_UNGUARD
+                | trap::MACH_PORT_TYPE
+                | trap::MACH_PORT_REQUEST_NOTIFICATION
+        ) && !self.darwin_names_own_task(cx, a[0] as u32)
+        {
+            return kr(super::msg::mr::SEND_INVALID_DEST);
+        }
         match nr {
             trap::MACH_ABSOLUTE_TIME | trap::MACH_CONTINUOUS_TIME => {
                 let ns = crate::clock::now_monotonic().as_nanos() as u64;
@@ -199,28 +227,26 @@ impl Kernel {
                 ok()
             }
             trap::PID_FOR_TASK => {
-                // (task, pid *): the process a task port is of.
+                // (task, pid *): the process a task port is of (its name
+                // port tells as much).
                 let pid = self.darwin_space(cx).and_then(|s| {
-                    match s.lock().unwrap().send_port(a[0] as u32)?.kobj.clone()? {
-                        Kobj::Task(pid) => Some(pid),
-                        _ => None,
-                    }
+                    let port = s.lock().unwrap().send_port(a[0] as u32)?;
+                    port.kobj.as_ref()?.task()
                 });
                 match pid {
-                    Some(pid) => put32(mem, a[1], abi::pid_from_linux(pid.into()) as u32),
+                    Some((pid, _)) => put32(mem, a[1], abi::pid_from_linux(pid.into()) as u32),
                     None => kr(kern::FAILURE),
                 }
             }
             trap::TASK_FOR_PID | trap::TASK_NAME_FOR_PID => {
-                // (target, pid, task *): the caller's own task only (no
-                // process may reach into another here).
-                let own =
-                    abi::pid_to_linux(a[1] & 0xffff_ffff).is_some_and(|p| p as i32 == cx.cur.tgid);
-                let Some(d) = cx.cur.darwin.as_ref().filter(|_| own) else {
-                    return kr(kern::FAILURE);
+                // (target, pid, task *): the task's control port, or its
+                // name port, for who may have it ([`super::task`]).
+                let access = if nr == trap::TASK_FOR_PID {
+                    super::task::Access::Control
+                } else {
+                    super::task::Access::Name
                 };
-                let name = d.space.lock().unwrap().insert(d.kport.send_right());
-                put32(mem, a[2], name)
+                self.darwin_task_for_pid(cx, a[1], access, a[2], mem)
             }
             trap::MACH_TIMEBASE_INFO => {
                 let (numer, denom) = crate::darwin::TIMEBASE;
@@ -353,6 +379,37 @@ impl Kernel {
                 kr(kern::FAILURE)
             }
         }
+    }
+
+    /// Whether `name` is the caller's own task (its control port).
+    fn darwin_names_own_task(&self, cx: &ServiceCtx, name: u32) -> bool {
+        self.darwin_space(cx).is_some_and(|s| {
+            let port = s.lock().unwrap().send_port(name);
+            port.is_some_and(|p| matches!(p.kobj, Some(Kobj::Task(pid)) if pid == cx.cur.tgid))
+        })
+    }
+
+    /// `task_for_pid` and its kin: a port of process `pid` at `access`,
+    /// named in the caller's space at `out`.
+    pub(super) fn darwin_task_for_pid(
+        &self,
+        cx: &ServiceCtx,
+        pid: u64,
+        access: super::task::Access,
+        out: u64,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        let (Some(space), Ok(right)) = (
+            self.darwin_space(cx),
+            self.darwin_task_port(cx, pid, access),
+        ) else {
+            return Call::done(kern::FAILURE as i64, Post::Mach);
+        };
+        let name = space.lock().unwrap().insert(right);
+        if mem.write(out, &name.to_le_bytes()).is_err() {
+            return Call::done(kern::INVALID_ADDRESS as i64, Post::Mach);
+        }
+        Call::done(kern::SUCCESS as i64, Post::Mach)
     }
 
     /// The calling task's port name space.

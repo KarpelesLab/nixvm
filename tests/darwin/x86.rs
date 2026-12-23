@@ -184,6 +184,7 @@ fn build_root(clang: &Path, ld: &Path, dir: &Path) -> PathBuf {
         .arg(root.join("bin/probe"))
         .arg(&obj));
     super::build_program(clang, ld, dir, &root, "sockets", "x86_64");
+    super::build_program(clang, ld, dir, &root, "taskport", "x86_64");
     std::fs::write(root.join("etc/darwin-probe"), "probe-data\n").unwrap();
     let mut pages = vec![b'a'; 0x1000];
     pages.extend_from_slice(b"second-page\n");
@@ -306,6 +307,12 @@ fn programs_run(tag: &str, interp: bool, clock: &str) {
     let (code, out, err) = boot(&root, &["/bin/sockets"], interp);
     eprintln!("{out}{err}");
     super::check_socket_lines(code, &out, &err);
+
+    // Another task through its port: its memory and its registers
+    // (`x86_THREAD_STATE64`).
+    let (code, out, err) = boot(&root, &["/bin/taskport"], interp);
+    eprintln!("{out}{err}");
+    super::check_taskport_lines(code, &out, &err);
 }
 
 #[test]

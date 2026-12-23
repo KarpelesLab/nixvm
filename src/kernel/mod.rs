@@ -968,8 +968,20 @@ impl ProcInfo {
         (self.frozen
             || self.throttled_until.is_some_and(|t| t > now)
             || self.high_delay_until.is_some_and(|t| t > now)
-            || self.io_delay_until.is_some_and(|t| t > now))
+            || self.io_delay_until.is_some_and(|t| t > now)
+            || self.darwin_suspended())
             && self.pending & (1 << (9 - 1)) == 0
+    }
+
+    /// A Darwin thread that `thread_suspend` or `task_suspend` holds.
+    #[cfg(feature = "darwin")]
+    fn darwin_suspended(&self) -> bool {
+        self.darwin.as_ref().is_some_and(|d| d.held())
+    }
+    #[cfg(not(feature = "darwin"))]
+    #[allow(clippy::unused_self)]
+    const fn darwin_suspended(&self) -> bool {
+        false
     }
 
     /// The SMP worker (CPU) task slot `slot` runs on, of `ncpus`: its home,

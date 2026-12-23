@@ -87,10 +87,11 @@ What doesn't run yet, and why:
 | Terminals | Darwin's `struct termios` both ways (flag bits, `c_cc` slots, speeds: `TIOCGETA`, `TIOCSETA`/`TIOCSETAW`/`TIOCSETAF`), the window size, `TIOCSCTTY`/`TIOCNOTTY`, `TIOCGPGRP`/`TIOCSPGRP`, `TIOCOUTQ`, `TIOCDRAIN`, `TIOCFLUSH`, `TIOCSTOP`/`TIOCSTART`, `TIOCGETD`, `FIODTYPE`, the pty requests behind `grantpt`/`unlockpt`/`ptsname`; a pty's slave is `/dev/ttysNNN`, listed in `/dev` where `ttyname(3)` looks (`termios.rs`, `ttyname.rs`) |
 | Sockets | `socket`, `socketpair`, `bind`, `listen`, `accept`, `connect`, `connectx`, `disconnectx`, `getsockname`/`getpeername`, `sendto`/`sendmsg`/`sendmsg_x`, `recvfrom`/`recvmsg`/`recvmsg_x`, `shutdown`, `getsockopt`/`setsockopt` and the `_nocancel` forms, on the VM's own socket layer (`AF_UNIX`, `AF_INET`, `AF_INET6`; stream and datagram), under the network the embedder granted; BSD addresses, Darwin's option, flag and control-message numbers and layouts, `SO_NOSIGPIPE`, `LOCAL_PEERCRED`; `SIOCGIF*` and `sysctl`'s `NET_RT_IFLIST`/`IFLIST2` (`getifaddrs`, `ifconfig`); `getaddrinfo` answered where `mDNSResponder` would listen; `getlogin`/`setlogin` (`socket.rs`, `sockaddr.rs`, `sockopt.rs`, `netif.rs`, `dns.rs`; see *Sockets and name resolution*) |
 | Process table | `sysctl` `kern.proc.{all,pid,pgrp,session,tty,uid,ruid}` (`struct kinfo_proc`), `kern.procargs`/`kern.procargs2`, the tree's own `name`/`next`/`name2oid`/`oidfmt` nodes (what `sysctl(8)` and `sysctl -a` walk), `vm.loadavg`, `vm.swapusage`; `proc_info`: `proc_listpids` (all, by group, terminal, user, real user, parent), `proc_pidinfo` of any process the task can see (`PROC_PIDTBSDINFO`, `PROC_PIDT_SHORTBSDINFO`, `PROC_PIDUNIQIDENTIFIERINFO`, `PROC_PIDPATHINFO`; of its own user's: `PROC_PIDTASKINFO`, `PROC_PIDTASKALLINFO`, `PROC_PIDLISTFDS`, `PROC_PIDLISTFILEPORTS`, `PROC_PIDVNODEPATHINFO`, `PROC_PIDREGIONINFO`, `PROC_PIDREGIONPATHINFO`, `PROC_PIDREGIONPATHINFO2`), `proc_pidfdinfo` (`PROC_PIDFDVNODEINFO`, `PROC_PIDFDVNODEPATHINFO`, `PROC_PIDFDPIPEINFO`, `PROC_PIDFDKQUEUEINFO`), `proc_pid_rusage` (`procs.rs`, `kinfo.rs`, `procinfo.rs`, `sysctl.rs`) |
-| Mach traps | `task_self`, `thread_self`, `host_self`, `mach_reply_port`, `thread_get_special_reply_port`, port allocate/construct/deallocate, port set members (insert/move/extract), `mach_msg`/`mach_msg2`, `mk_timer_*` (timer ports), semaphores, `mach_vm_allocate`/`_map`/`_deallocate`/`_protect`, `mach_absolute_time`, `mach_timebase_info`, `mach_wait_until`, `clock_sleep_trap`, `swtch_pri`/`thread_switch`, `pid_for_task`, `task_for_pid` and `task_name_for_pid` (self only), `mach_port_request_notification`, `mach_port_get_attributes` |
+| Mach traps | `task_self`, `thread_self`, `host_self`, `mach_reply_port`, `thread_get_special_reply_port`, port allocate/construct/deallocate, port set members (insert/move/extract), `mach_msg`/`mach_msg2`, `mk_timer_*` (timer ports), semaphores, `mach_vm_allocate`/`_map`/`_deallocate`/`_protect`, `mach_absolute_time`, `mach_timebase_info`, `mach_wait_until`, `clock_sleep_trap`, `swtch_pri`/`thread_switch`, `pid_for_task`, `task_for_pid`, `task_name_for_pid` (and the `task_read_for_pid`/`task_inspect_for_pid` system calls) for a process the caller could `ptrace`, `mach_port_request_notification`, `mach_port_get_attributes`, `mach_port_guard`/`_unguard` |
+| Tasks and threads | through a task's or thread's port, its own or another's (see *Tasks and threads through their ports*): `task_info` (basic, VM, thread times, dyld, audit token), `task_threads`, `task_suspend`/`task_resume`, `task_suspend2`/`task_resume2`, `thread_info` (basic, identifier, extended), `thread_suspend`/`thread_resume`/`thread_abort`, `thread_get_state`/`thread_set_state` (arm64 general, NEON and exception state; x86-64 general, float and exception state), `mach_vm_read`/`_read_overwrite`/`_write`/`_protect`/`_region`/`_region_recurse`/`_page_range_query`, `mach_vm_remap`/`_remap_new` (a copy), `mach_task_is_self` (`task.rs`, `thread_state.rs`, `vmregion.rs`) |
 | Platform calls | `thread_set_tsd_base` (`TPIDRRO_EL0`), cache maintenance |
 | Tested by | `tests/darwin.rs`: a static `LC_UNIXTHREAD` program and an `LC_MAIN` program run through a stand-in dyld (`tests/darwin/dyld.S`), built at test time with `clang -target arm64-apple-macos13` + `ld64.lld`, checking each call's result, one line each (over 200); `NIXVM_DARWIN_ROOT=<root>` runs real tools (file tools, `ps`, `lsof`, `sysctl`, `stty` and an interactive `zsh` on a pty among them) and shell pipelines, and on a Mac (`/`) `tests/darwin/threads.c`, `signals.c`, `procs.c`, `ports.c`, `events.c` and `netsrc.c` (libdispatch's sources on sockets, `getifaddrs`, `getaddrinfo`); `tests/darwin/sockets.c` makes each socket call on arm64 and x86-64 (over 100 lines); on a real root `nc`, `rsync`, `ifconfig`, `curl` and `tests/darwin/sockets.py` run on loopback with no network, and with `NIXVM_NET=host` `getaddrinfo`, `curl` and `git ls-remote` reach the internet |
-| Not yet | Mach queue limits, vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `POSIX_SPAWN_RESETIDS`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, file flags and creation times (the VFS keeps neither), `F_SETLKWTIMEOUT`, `proc_info`'s thread and socket flavours, `task_read_for_pid` (`ps` shows no state or sizes without it), raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, `thread_get_state`/`thread_set_state` (so no thread state with signed fields outside signal frames) |
+| Not yet | Mach queue limits, vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `POSIX_SPAWN_RESETIDS`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, file flags and creation times (the VFS keeps neither), `F_SETLKWTIMEOUT`, `proc_info`'s socket flavours, Mach exception ports (a fault is a signal only), raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, `mach_vm_remap` sharing pages between tasks, `mach_vm_allocate` in another task, debug registers through `thread_set_state` |
 
 Run one:
 
@@ -415,7 +416,9 @@ answers `ENOSYS`; dyld then fixes the program up itself.
   `semaphore_create/destroy`, `mach_ports_register/lookup`, `task_threads`,
   `mach_vm_allocate`/`mach_vm_map` (anonymous), `thread_info`, policy
   calls, the `mach_port_*` routines libSystem sends as messages,
-  `clock_get_time`. A task can call task routines only on its own port.
+  `clock_get_time`. What a task may ask of another task's port is below
+  (*Tasks and threads through their ports*); the rest it can ask only of
+  its own.
 - Traps: the port traps act on the space, `task_self`/`thread_self`/
   `host_self` hand out a send reference each, semaphores count (and, since
   round 3, a wait on zero blocks until a signal).
@@ -464,6 +467,97 @@ guard: `mach_port_destroy` and `mach_port_mod_refs` are refused
 (`KERN_INVALID_RIGHT`), a wrong guard is `KERN_INVALID_ARGUMENT`, and so is
 setting its context. XNU also raises `EXC_GUARD` in the offender, which
 kills it by default; here the call only fails.
+
+### Tasks and threads through their ports
+
+`src/kernel/darwin/task.rs`, `thread_state.rs`, `vmregion.rs`: what `ps`, a
+profiler and a debugger ask of a task that may not be their own.
+
+- **Three ports to a task.** Its *control* port (`mach_task_self`,
+  `task_for_pid`) lets the holder suspend it, read and write its memory and
+  its threads' registers; a *read* port (`task_read_for_pid`,
+  `task_inspect_for_pid`) only lets it look, and suspend; a *name* port
+  (`task_name_for_pid`) tells the basic `task_info` and the PID.
+  `task_threads` hands out thread ports of the same kind. A read or name
+  port is a new port each time it is asked for (XNU keeps one per task).
+- **Who may.** `task_for_pid` and its kin give a port for a process the
+  caller could `ptrace` (the kernel's `may_ptrace`: the same user with no
+  more privilege, or `CAP_SYS_PTRACE` over its user namespace), that is a
+  Darwin task, and that its PID namespace shows; a name port also for
+  another process of the same user. Anything else is `KERN_FAILURE`, as
+  XNU answers every refusal: launchd (no process here), a Linux process, a
+  PID of another namespace. Holding a port is not enough either: each use
+  of another task's port is checked again, so a port that outlives a
+  `setuid` stops working. There is nothing outside the VM to name.
+- **Memory.** `mach_vm_read`, `mach_vm_read_overwrite` and `mach_vm_write`
+  go by the pages' protection (a debugger makes code writable with
+  `mach_vm_protect` first, as on XNU): a hole is `KERN_INVALID_ADDRESS`, a
+  page that forbids it `KERN_PROTECTION_FAILURE`. `mach_vm_region` (basic,
+  extended and top info) and `mach_vm_region_recurse` (the short form and
+  the full one through its second revision) walk the task's mappings; there
+  are no submaps, so every region is at depth 0, and the program's and
+  `dyld`'s own regions are private memory (the loader copies them in).
+  `mach_vm_page_range_query` says which pages have a frame.
+  `mach_vm_remap` and `mach_vm_remap_new` copy another task's pages into
+  the caller (`copy = TRUE`); sharing them is `KERN_NOT_SUPPORTED`. The
+  newer call gives the copy the protection it is told (read-only under
+  `VM_FLAGS_RESILIENT_CODESIGN`) and answers with the data's address. The
+  `_kernelrpc_*` traps are short cuts for the caller's own task only: for
+  any other port they answer `MACH_SEND_INVALID_DEST` and libsystem sends
+  the routine as a message, as on XNU.
+- **Thread state.** `thread_get_state`/`thread_set_state` read and write
+  the thread's vCPU through the `Vcpu` trait: arm64 `ARM_THREAD_STATE64`
+  (and the unified `ARM_THREAD_STATE`), `ARM_NEON_STATE64`,
+  `ARM_EXCEPTION_STATE64` (the last fault), `ARM_DEBUG_STATE64` (reads as
+  zeros; setting a breakpoint or watchpoint register is
+  `KERN_NOT_SUPPORTED`); x86-64 `x86_THREAD_STATE64` (and `x86_THREAD_STATE`),
+  `x86_FLOAT_STATE64`, `x86_EXCEPTION_STATE64`. On arm64e the state is told
+  as a signal frame's is here: plain pointers with
+  `__DARWIN_ARM_THREAD_STATE64_FLAGS_NO_PTRAUTH`, which the SDK's accessor
+  macros understand; a state given back with signed `pc`, `lr`, `sp` and
+  `fp` has their signatures stripped, not checked (XNU signs with a
+  per-thread diversifier and refuses a bad signature). Only the user's
+  flags of `cpsr`/`rflags` can be set.
+- **Suspending.** A suspended thread (`thread_suspend`, or its task's
+  `task_suspend`) is passed over by the schedulers, as a frozen cgroup's
+  task is, until it is resumed; `SIGKILL` still reaches it. A task
+  suspension is a port: `task_suspend2` hands it to the caller,
+  `task_suspend` keeps it in the caller's name space for `task_resume` to
+  find, so a debugger that dies lets go of the task (a thread's count is
+  only a count, as on XNU). Setting the state of a thread that waits in a
+  system call takes it out of the call: it goes on from its new registers.
+  `thread_abort` makes the call return interrupted (`EINTR`,
+  `KERN_ABORTED`, `MACH_RCV_INTERRUPTED`). A thread that another CPU is
+  running just now (SMP) can't be read: the caller's `mach_msg` is made
+  again until it is off the CPU.
+- **What is told.** `task_info`: `TASK_BASIC_INFO_64`,
+  `MACH_TASK_BASIC_INFO` (virtual and resident size — the pages that have a
+  frame, counted when asked — CPU time, suspend count), `TASK_VM_INFO`
+  (through its second revision; the footprint is the resident size),
+  `TASK_THREAD_TIMES_INFO`, `TASK_DYLD_INFO`, `TASK_AUDIT_TOKEN`,
+  `TASK_SECURITY_TOKEN`, `TASK_FLAGS_INFO`; the counters nothing keeps
+  (events, power, wait states) read as zeros. `thread_info`:
+  `THREAD_BASIC_INFO`, `THREAD_IDENTIFIER_INFO` (the thread ID, its
+  `pthread_t`'s TSD and where its dispatch queue is kept),
+  `THREAD_EXTENDED_INFO`; CPU usage is 0 (no decaying average is kept) and
+  all CPU time is user time.
+- **Where `dyld` keeps its image list** (`TASK_DYLD_INFO`): the `dyld` in
+  the shared cache takes over from the one the kernel loaded and tells the
+  kernel where its `dyld_all_image_infos` is now (`proc_info`'s
+  `PROC_INFO_CALL_SET_DYLD_IMAGES`, kept per process). Until it does — or
+  where no cache is used — it is the `__all_image_info` section of the
+  `MH_DYLINKER` image mapped in the task, found by its header where a
+  mapping begins (the loader doesn't tell the kernel where it put `dyld`).
+- **Real tools** (a Mac's own root, on HVF): `ps aux` shows state, sizes
+  and CPU time; `ps -M` a process's threads; `vmmap <pid>` suspends the
+  process and prints its regions with the libraries' names from the shared
+  cache, resident and dirty sizes and the summary; `sample <pid>` stops a
+  process's threads a few times a second, reads their registers, walks
+  their stacks and prints the call graph with each frame's image and
+  symbol. `vmmap` says nothing of malloc zones (`task_malloc_get_all_zones`
+  wants the target's memory shared with `mach_vm_remap_new`, not copied)
+  and asks for ledger and purgeable-memory facts that aren't kept; `heap`
+  needs the zones, and stops.
 
 ### Threads, waits and libdispatch
 
@@ -796,9 +890,11 @@ Done in round 1 is listed above. What libSystem and simple tools need next,
 by area — each a separable piece of work under `src/kernel/darwin/`:
 
 1. *(done, round 2)* **Shared region**.
-2. *(rounds 2, 3 and 5)* **Mach IPC** now includes messages between tasks
-   and port notifications. Remaining work includes queue limits,
-   `mach_vm_region` and vouchers.
+2. *(rounds 2, 3, 5 and 7)* **Mach IPC** now includes messages between
+   tasks, port notifications, guards, and tasks and threads through their
+   ports (state, suspension, another task's memory). Remaining work
+   includes exception ports (a fault is delivered as a signal only),
+   queue limits, vouchers, fileports and the host's statistics.
 3. *(done, round 3)* **Threads and dispatch**: `bsdthread_*`, ulocks,
    psynch condition variables, semaphores, the workqueue, `kevent_qos`,
    `kevent_id` workloops. Left: psynch mutexes and read/write locks (unused
@@ -974,7 +1070,12 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   sources) as arm64e and arm64 and runs them. It also builds and runs
   `ports.c` (bootstrap services, inherited rights, Mach messages and
   notifications, a Mach receive source whose message comes at once and
-  one whose message comes 300 ms later), `cold.c` (each kind of
+  one whose message comes 300 ms later, a guarded port), `tasks.c` (a
+  task's and a thread's ports: `task_info`, `thread_info`, a thread of its
+  own suspended, read and sent elsewhere by `thread_set_state`; a forked
+  child's memory read, copied, found by region, protected and written
+  through the port `task_for_pid` gives, its registers set while it
+  sleeps in a call; who is refused), `cold.c` (each kind of
   libdispatch source — Mach port, process, signal, descriptor, file,
   timer, `dispatch_after` — on a serial and on a global queue, in a
   process whose first use of libdispatch it is and which sleeps in the

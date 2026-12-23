@@ -499,9 +499,11 @@ fn rsemu_and_the_host_cpu_agree_on_a_macos_root() {
     assert!(ran > 10, "only {ran} of the tools are in this root");
 }
 
-/// `tests/darwin/signals.c`, `procs.c`, `ports.c`, `cold.c` and `events.c`
-/// — signal handlers and their frames, `fork`, `posix_spawn`, process
-/// groups, Mach messages between processes and the port notifications,
+/// `tests/darwin/signals.c`, `procs.c`, `ports.c`, `tasks.c`, `cold.c` and
+/// `events.c` — signal handlers and their frames, `fork`, `posix_spawn`,
+/// process groups, Mach messages between processes and the port
+/// notifications, one task reading and changing another's memory and
+/// registers through its port,
 /// kqueue's process, signal and file events, libdispatch sources (those
 /// whose first event comes while their process sleeps too) — built by the
 /// Mac's own clang as arm64e and as arm64, say on rsemu's core what they
@@ -525,6 +527,7 @@ fn rsemu_and_the_host_cpu_agree_on_signals_and_processes() {
         ("signals", "done"),
         ("procs", "done"),
         ("ports", "done"),
+        ("tasks", "done"),
         ("cold", "done"),
         ("events", "dispatch vnode=1"),
     ] {

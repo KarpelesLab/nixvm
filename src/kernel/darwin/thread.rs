@@ -212,6 +212,7 @@ impl Kernel {
             d.thread_port = name;
             d.special_reply = 0;
             d.wq = None;
+            d.fresh_thread();
         }
         if let Some(v) = child.vcpu.as_mut() {
             start.apply(v.as_mut(), name);
