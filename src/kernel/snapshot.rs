@@ -1548,6 +1548,9 @@ impl Kernel {
     }
 
     /// Why descriptor `fd` can't be snapshotted yet, if so.
+    // (Any kind not listed is refused, a new one too: in a build without
+    // the GPU and NVIDIA devices that is one kind.)
+    #[allow(clippy::match_wildcard_for_single_variants)]
     fn fd_blocker(fd: &Fd) -> Option<String> {
         match fd {
             Fd::Stdin
