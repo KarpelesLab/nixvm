@@ -217,21 +217,6 @@ fn apk_update_over_host_egress() {
         String::from_utf8_lossy(&out).into_owned()
     };
     let _ = drain(&mut vm);
-    // apk's aarch64 build starts up through NEON instructions the interpreter
-    // doesn't decode yet (LD2/3/4 de-interleave, LDR-SIMD register offset), so
-    // it can't run there regardless of networking. The egress path itself is
-    // arch-agnostic (it lives in the kernel); assert the full apk flow only on
-    // x86-64, where the interpreter is complete enough.
-    vm.write_stdin(b"uname -m\n");
-    let machine = drain(&mut vm);
-    if !machine.contains("x86_64") {
-        eprintln!(
-            "guest is not x86_64 ({}); apk needs more NEON interpreter coverage, \
-             skipping the apk assertion (egress itself is arch-agnostic)",
-            machine.trim()
-        );
-        return;
-    }
 
     // The stock repositories are https; the minirootfs has no CA certs, so
     // rewrite to http for this smoke test (egress itself is scheme-agnostic).
@@ -641,7 +626,7 @@ fn pump_for_yields_during_guest_computation() {
 /// display, installs `havoc` (a small Wayland terminal) over host egress,
 /// starts it, and checks that its window reaches the frame and that typing
 /// into it changes what's shown. Gated like `apk_update_over_host_egress`
-/// (x86-64 rootfs, `NIXVM_NET=host`, real internet).
+/// (`NIXVM_NET=host`, real internet).
 #[cfg(feature = "fstool")]
 #[test]
 fn a_wayland_terminal_on_the_display() {
@@ -684,12 +669,6 @@ fn a_wayland_terminal_on_the_display() {
     // The frame before any client: its first pixel is the background.
     let (_, first) = run(&mut vm, 200, &|_, _| false);
     let background = first[..4].to_vec();
-    vm.write_stdin(b"uname -m\n");
-    let (machine, _) = run(&mut vm, 2000, &|o, _| o.contains('\n'));
-    if !machine.contains("x86_64") {
-        eprintln!("guest is not x86_64; skipping (apk needs x86-64 here)");
-        return;
-    }
     vm.write_stdin(
         b"sed -i 's|https|http|' /etc/apk/repositories; apk add -q havoc; echo APK=$?\n",
     );
