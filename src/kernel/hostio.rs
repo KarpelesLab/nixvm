@@ -170,6 +170,12 @@ impl HostStdin {
         self.inner.st.lock().unwrap().buf.iter().copied().collect()
     }
 
+    /// [`Self::unread`], taken: the guest's input comes another way from
+    /// now on (the interactive terminal's buffer), these bytes first.
+    pub(super) fn take_unread(&self) -> Vec<u8> {
+        self.inner.st.lock().unwrap().buf.drain(..).collect()
+    }
+
     /// Called with the guest stopped for a live handoff. Cancel any queued
     /// request and wait for the helper to publish data it already consumed.
     /// A custom reader or a read already in the OS may be uninterruptible.

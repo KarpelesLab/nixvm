@@ -1512,9 +1512,8 @@ impl Kernel {
     /// What the machine holds that snapshots don't cover yet, if anything:
     /// checked before anything is written.
     fn snapshot_blocker(&self) -> Option<String> {
-        if self.interactive {
-            return Some("an interactive terminal".into());
-        }
+        // (The interactive terminal: its buffered input is the machine's
+        // unread stdin, its size and modes the console's, with the ptys.)
         if self.has_services.load(std::sync::atomic::Ordering::Relaxed)
             && let Some(reason) = graphics::blocker(self)
         {
@@ -1633,9 +1632,6 @@ impl Kernel {
             return Err(unsupported(b));
         }
         let sh = self.shared.lock().unwrap();
-        if !sh.stdin_buf.is_empty() {
-            return Err(unsupported("buffered terminal input"));
-        }
         for p in sh.procs.iter().flatten() {
             if p.vcpu.is_none() || p.info.in_flight {
                 return Err(SnapshotError::Busy("a task is out on a CPU".into()));
@@ -2133,7 +2129,16 @@ impl Kernel {
                 .map(|u| (u.hostname.clone(), u.domainname.clone())),
             net: ipc_part.net,
             time_used: self.time_used(),
-            stdin_unread: Bytes(self.stdin.unread()),
+            // The guest's input it hadn't taken yet: read from the host's
+            // stdin, or fed to the interactive terminal (one or the other
+            // holds any: `Kernel::set_interactive`).
+            stdin_unread: Bytes(
+                self.stdin
+                    .unread()
+                    .into_iter()
+                    .chain(sh.stdin_buf.iter().copied())
+                    .collect(),
+            ),
             exec_env: self.exec_env.clone(),
             out_unwritten: self
                 .host_out
@@ -2442,13 +2447,22 @@ impl Kernel {
         self.resume_ready(|| {})
     }
 
-    pub(crate) fn resume_ready(&mut self, published: impl FnOnce()) -> Result<i32, VcpuError> {
+    /// Ready a restored machine for the incremental driver, as
+    /// [`Kernel::boot`] does a new one: call it once (in place of
+    /// [`Kernel::resume`]), then [`Kernel::pump`] it, feeding its terminal
+    /// in between ([`Kernel::set_interactive`], [`Kernel::feed_stdin`]).
+    /// The pump runs one task at a time: restore the machine with one CPU.
+    pub fn boot_restored(&mut self) {
+        self.resume_prepare();
+    }
+
+    /// What a restored machine needs before any of its tasks runs.
+    fn resume_prepare(&mut self) {
         #[cfg(any(unix, nixvm_linux))]
         self.vfs.lock().unwrap().publish_tmpfs();
         if let Some(devs) = self.console_devices() {
             devs.input.resume_input();
         }
-        let smp = self.resources.max_cpus() > 1;
         let pool = self.shared.get_mut().unwrap().spaces.first().map(|s| {
             let m = s.lock().unwrap();
             // The receiver reaches resume only after the source commits.
@@ -2460,6 +2474,11 @@ impl Kernel {
         if let Some((fa, phys)) = pool {
             self.resources.attach(&fa, &phys);
         }
+    }
+
+    pub(crate) fn resume_ready(&mut self, published: impl FnOnce()) -> Result<i32, VcpuError> {
+        self.resume_prepare();
+        let smp = self.resources.max_cpus() > 1;
         // What the host hadn't taken of the guest's output before the
         // snapshot goes out first, to the stdout and stderr given since.
         self.host_out.release();

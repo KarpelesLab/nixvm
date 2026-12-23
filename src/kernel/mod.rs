@@ -3614,8 +3614,6 @@ impl Kernel {
 
     // ---- interactive driver (the browser terminal) -----------------------
 
-    /// Enable interactive mode: guest reads of fd 0 draw from the buffer fed via
-    /// [`Kernel::feed_stdin`] and block when empty, instead of the host stdin.
     /// Mark the guest's stdio as the host process's own, so terminal ioctls are
     /// forwarded to the real host tty (see `Kernel::host_tty`). The `nixvm run`
     /// CLI sets this; capture/redirect paths leave it clear.
@@ -3623,8 +3621,27 @@ impl Kernel {
         self.host_tty = yes;
     }
 
+    /// Enable interactive mode: guest reads of fd 0 draw from the buffer fed via
+    /// [`Kernel::feed_stdin`] and block when empty, instead of the host stdin.
+    ///
+    /// Which of the two a machine reads is its embedder's choice, made anew
+    /// for a restored one (as its stdio is given anew): input the guest
+    /// hadn't taken yet — a snapshot's, whichever way it had come — moves to
+    /// the side now read, and is read first.
     pub fn set_interactive(&mut self, yes: bool) {
+        if yes == self.interactive {
+            return;
+        }
         self.interactive = yes;
+        let sh = self.shared.get_mut().unwrap();
+        if yes {
+            for b in self.stdin.take_unread().into_iter().rev() {
+                sh.stdin_buf.push_front(b);
+            }
+        } else {
+            let typed: Vec<u8> = sh.stdin_buf.drain(..).collect();
+            self.stdin.preload(&typed);
+        }
     }
 
     /// Append bytes to the interactive terminal-input buffer (keystrokes).

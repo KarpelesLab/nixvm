@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use nixvm::Arch;
 use nixvm::Resources;
 use nixvm::fs::{DevFs, MountFs, MountTable, ProcFs, TmpFs};
-use nixvm::kernel::{Kernel, RestoreOptions, SnapshotOptions};
+use nixvm::kernel::{Kernel, Pumped, RestoreOptions, SnapshotOptions};
 use nixvm::loader::{ProcessSpec, load_static_for_cpu};
 use nixvm::snapshot::SnapshotError;
 use nixvm::vcpu::mem::PAGE_SIZE;
@@ -80,6 +80,7 @@ fn built() -> Option<&'static Path> {
             "snap_notify",
             "snap_sound",
             "snap_binds",
+            "snap_term",
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])
@@ -1416,36 +1417,235 @@ fn quiescing_over_and_over_changes_nothing() {
     }
 }
 
-/// What snapshots don't cover yet is refused by name, before anything is
+/// The `MACHINE` record of `snap`.
+fn machine(snap: &[u8]) -> nixvm::snapshot::image::MachineImage {
+    use nixvm::snapshot::{container, kind, rec};
+    let mut r = container::Reader::new(snap).unwrap();
+    while let Some(c) = r.next_chunk().unwrap() {
+        if c.kind == kind::MACHINE {
+            return rec::from_slice(&c.data).unwrap();
+        }
+    }
+    panic!("a snapshot without a machine record");
+}
+
+/// Pump a machine driven a step at a time ([`Kernel::pump`]) until `done`
+/// says so with its tasks parked (`None`) or PID 1 exits (its code).
+fn pump_until(kernel: &Kernel, done: impl Fn() -> bool) -> Option<i32> {
+    let start = Instant::now();
+    loop {
+        if let Pumped::Exited(code) = kernel.pump().expect("pump") {
+            return Some(code);
+        }
+        if done() {
+            return None;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the machine got nowhere"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Wait for `out` to hold `want` and no more (the guest's output reaches
+/// it from a thread of its own).
+fn wait_text(out: &Out, want: &str, what: &str) {
+    let start = Instant::now();
+    while out.text() != want {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{what}: wanted {want:?}, got {:?}",
+            out.text()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// What `snap_term` prints after its `ready`, typed `typed ahead`, `and
+/// more` and `last line` and then the end of input.
+const TERM_LINES: &str = "line: typed ahead\nline: and more\nline: last line\neof\n\
+     size: 132 x 43 (1056 x 688)\nmodes: echo 0 icanon 0 isig 1 vmin 1\n\
+     tty: reopened 1, 132 x 43\n";
+
+/// Where [`TERM_LINES`] is at the second of [`term_snapshots`]'.
+const TERM_READ: &str = "line: typed ahead\nline: and more\n";
+
+/// Run `snap_term` (in `m`) at an interactive terminal to its end, typing
+/// at it, with two snapshots on the way, both taken between two pumps:
+/// one with input typed that nothing has read (the program sleeps), one
+/// with the program waiting in its read, a line and the end of input
+/// having come since.
+fn term_snapshots(m: Boot, what: &str) -> (Vec<u8>, Vec<u8>) {
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem,
+        out,
+        _backend,
+    } = m;
+    kernel.set_interactive(true);
+    kernel.boot(vcpu, mem);
+    kernel.feed_stdin(b"hello\n");
+    // It reads that, says `ready` and sleeps: parked, it goes no further
+    // before the next pump.
+    assert_eq!(kernel.pump().unwrap(), Pumped::Blocked, "{what}");
+    wait_text(&out, "ready\n", what);
+    assert!(!kernel.awaiting_input(), "{what}");
+    kernel.feed_stdin(b"typed ahead\nand more\n");
+    let mut typed_ahead = Vec::new();
+    kernel
+        .snapshot(&mut typed_ahead, &SnapshotOptions::default())
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+    let m = machine(&typed_ahead);
+    assert_eq!(m.stdin_unread.0, b"typed ahead\nand more\n", "{what}");
+    assert!(!m.stdin_closed, "{what}");
+
+    // It reads both lines and waits for more.
+    assert_eq!(pump_until(&kernel, || kernel.awaiting_input()), None);
+    wait_text(&out, &format!("ready\n{TERM_READ}"), what);
+    kernel.feed_stdin(b"last line\n");
+    kernel.close_stdin();
+    let mut reading = Vec::new();
+    kernel
+        .snapshot(&mut reading, &SnapshotOptions::default())
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+    let m = machine(&reading);
+    assert_eq!(m.stdin_unread.0, b"last line\n", "{what}");
+    assert!(m.stdin_closed, "{what}");
+
+    // Left alone, it ends as it does at a terminal on Linux.
+    assert_eq!(pump_until(&kernel, || false), Some(0), "{}", out.text());
+    assert_eq!(out.text(), format!("ready\n{TERM_LINES}"), "{what}");
+    (typed_ahead, reading)
+}
+
+/// Restore one of [`term_snapshots`]' at an interactive terminal again and
+/// pump it to its end, typing `then` once it waits for input (a snapshot
+/// that holds the end of input never does).
+fn term_restored(snap: &[u8], opts: RestoreOptions, then: Option<&[u8]>, what: &str) -> String {
+    let mut r = Kernel::restore(snap, opts).unwrap_or_else(|e| panic!("{what}: {e}"));
+    r.kernel
+        .set_notice_sink(nixvm::kernel::notice::stderr_sink());
+    let out = Out::default();
+    r.kernel.set_stdout(Box::new(out.clone()));
+    r.kernel.set_stderr(Box::new(out.clone()));
+    r.kernel.set_interactive(true);
+    r.kernel.boot_restored();
+    let kernel = &mut r.kernel;
+    if let Some(typed) = then {
+        assert_eq!(pump_until(kernel, || kernel.awaiting_input()), None);
+        wait_text(&out, TERM_READ, what);
+        kernel.feed_stdin(typed);
+        kernel.close_stdin();
+    }
+    assert_eq!(pump_until(kernel, || false), Some(0), "{what}");
+    out.text()
+}
+
+/// Restore one of [`term_snapshots`]' as a machine that reads the host's
+/// standard input, `stdin`, and run it to its end: what was typed and not
+/// read comes first.
+fn term_restored_on_stdin(snap: &[u8], opts: RestoreOptions, stdin: &[u8], what: &str) -> String {
+    let mut r = Kernel::restore(snap, opts).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let out = Out::default();
+    r.kernel.set_stdout(Box::new(out.clone()));
+    r.kernel.set_stderr(Box::new(out.clone()));
+    r.kernel
+        .set_stdin(Box::new(std::io::Cursor::new(stdin.to_vec())));
+    assert_eq!(r.kernel.resume().expect("resume"), 0, "{what}");
+    out.text()
+}
+
+/// Every way [`term_snapshots`]' two snapshots are carried on, with
+/// `opts` making the options of each restore.
+fn term_round_trips(
+    (typed_ahead, reading): &(Vec<u8>, Vec<u8>),
+    opts: impl Fn(&[u8]) -> RestoreOptions,
+    what: &str,
+) {
+    // Input typed and not read is read first, then what is typed next.
+    let got = term_restored(typed_ahead, opts(typed_ahead), Some(b"last line\n"), what);
+    assert_eq!(got, TERM_LINES, "{what}: typed ahead");
+    // A read that waited is made again, and finds the line and the end
+    // of input that came while it did.
+    let got = term_restored(reading, opts(reading), None, what);
+    assert_eq!(got, &TERM_LINES[TERM_READ.len()..], "{what}: reading");
+    // Restored by an embedder that gives the guest a standard input of
+    // its own: the same bytes in the same order. (The terminal, which the
+    // program still holds open, isn't its session's any more.)
+    let no_tty = TERM_LINES.replace("tty: reopened 1, 132 x 43", "tty: reopened 0");
+    let got = term_restored_on_stdin(typed_ahead, opts(typed_ahead), b"last line\n", what);
+    assert_eq!(got, no_tty, "{what}: typed ahead, on stdin");
+    let got = term_restored_on_stdin(reading, opts(reading), b"", what);
+    assert_eq!(got, &no_tty[TERM_READ.len()..], "{what}: reading, on stdin");
+}
+
+/// A machine at an interactive terminal (the browser's: `Kernel::pump`,
+/// `Kernel::feed_stdin`) is snapshotted between two pumps, with input
+/// typed ahead or with a read waiting on the terminal, and carries on
+/// after a restore on every backend: it reads what was typed, in order,
+/// then what is typed next; its terminal has the size and the modes it
+/// gave it. The same snapshots restore as machines on a host standard
+/// input too (docs/snapshot.md § 6, devices).
+#[test]
+fn an_interactive_terminal_restores_with_its_typed_input() {
+    let Some(elf) = program("snap_term") else {
+        return;
+    };
+    for from in backends() {
+        let Some(b) = backend(from) else { continue };
+        let snaps = term_snapshots(boot(&elf, b, 1), from);
+        for target in backends() {
+            if backend(target).is_none() {
+                continue;
+            }
+            let what = format!("snap_term: {from} -> {target}");
+            let opts = |snap: &[u8]| restore_opts(snap, from, target).unwrap().0;
+            term_round_trips(&snaps, opts, &what);
+            eprintln!("{what}: ok");
+        }
+    }
+}
+
+/// What snapshots don't cover is refused by name, before anything is
 /// written, and the machine carries on.
 #[test]
 fn unsupported_state_is_refused_and_the_run_goes_on() {
-    let Some(elf) = program("snap_block") else {
-        return;
-    };
-    // A fresh machine: the guest's stdio is a terminal-less capture, but
-    // the kernel isn't running, so `snapshot` works directly; an interactive
-    // one is refused.
-    let Some(b) = backend("rsemu") else { return };
-    let mut m = boot(&elf, b, 1);
-    m.kernel.set_interactive(true);
-    let mut sink = Vec::new();
-    let err = m
-        .kernel
-        .snapshot(&mut sink, &SnapshotOptions::default())
-        .unwrap_err();
-    assert!(
-        matches!(&err, SnapshotError::Unsupported(m) if m.contains("interactive")),
-        "{err}"
-    );
-    assert!(sink.is_empty(), "nothing written");
-
-    // A running guest with a thread parked on a futex word of a shared page
-    // nothing maps any more: the request (to stop, even) is refused naming
-    // it, and the guest carries on to its end.
     let Some(elf) = program("snap_refuse") else {
         return;
     };
+    // A guest with a thread parked on a futex word of a shared page nothing
+    // maps any more. Driven a step at a time, it isn't running between two
+    // pumps, so `snapshot` is asked of it directly: refused naming that,
+    // and the next pumps take the guest to its end.
+    let Some(b) = backend("rsemu") else { return };
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem,
+        out,
+        _backend,
+    } = boot(&elf, b, 1);
+    kernel.set_interactive(true);
+    kernel.boot(vcpu, mem);
+    assert_eq!(pump_until(&kernel, || out.text() == "ready\n"), None);
+    let mut sink = Vec::new();
+    let err = kernel
+        .snapshot(&mut sink, &SnapshotOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(&err, SnapshotError::Unsupported(m)
+            if m.contains("a futex wait on shared memory no process maps any more")),
+        "{err}"
+    );
+    assert!(sink.is_empty(), "nothing written");
+    assert_eq!(pump_until(&kernel, || false), Some(3));
+    assert_eq!(out.text(), "ready\nstill here 5\n");
+    drop(kernel);
+
+    // Running: the request (to stop, even) is refused naming it, and the
+    // guest carries on to its end.
     for name in ["kvm", "rsemu"] {
         let Some(b) = backend(name) else { continue };
         let Boot {

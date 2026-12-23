@@ -276,7 +276,10 @@ record! {
         /// looked at; an older snapshot's: none.
         17 => time_used: (u64, Option<u64>),
         /// What nixvm had read of the host's stdin for the guest and the
-        /// guest hadn't taken yet: read first after a restore.
+        /// guest hadn't taken yet: read first after a restore. For a
+        /// machine with an interactive terminal (`Kernel::set_interactive`),
+        /// what was fed to it and not read: the same thing, and whoever
+        /// restores it gives it its input either way.
         50 => stdin_unread: Bytes,
         /// What the guest wrote to the host's stdout (stream 1) and stderr
         /// (2) that the host hadn't taken yet, in the order written: written

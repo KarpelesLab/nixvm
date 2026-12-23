@@ -32,7 +32,7 @@ use super::{Boot, Out, restore_and_run_with, setup_env, wait_ready};
 const PROGRAMS: &[&str] = &["snap_basic", "snap_threads", "snap_block", "snap_cpu"];
 
 /// The guests built for aarch64 only (they make 64-bit calls by number).
-const AARCH64_PROGRAMS: &[&str] = &["snap_futex", "snap_notify", "snap_sound"];
+const AARCH64_PROGRAMS: &[&str] = &["snap_futex", "snap_notify", "snap_sound", "snap_term"];
 
 /// Whether `cc --version` runs.
 fn runs(cc: &str) -> bool {
@@ -469,6 +469,29 @@ fn an_aarch64_sound_card_in_use_restores() {
     trip("rsemu", 2, &[("rsemu", 2), ("rsemu", 1)]);
     if hvf_wanted() {
         trip("hvf", 2, &[("rsemu", 2), ("hvf", 2)]);
+    }
+}
+
+/// An aarch64 machine at an interactive terminal (`snap_term`, driven a
+/// pump at a time) restores as an x86-64 one does: with the input typed
+/// and not read, a read waiting on the terminal, and the terminal's size
+/// and modes.
+#[test]
+fn an_aarch64_interactive_terminal_restores_with_its_typed_input() {
+    let Some(dir) = built_aarch64() else { return };
+    let elf = std::fs::read(dir.join("snap_term")).unwrap();
+    for from in backends() {
+        let Some(b) = backend(from) else { continue };
+        let snaps = super::term_snapshots(boot(&elf, b, 1), from);
+        for target in backends() {
+            if backend(target).is_none() {
+                continue;
+            }
+            let what = format!("snap_term: {from} -> {target}");
+            let opts = |_: &[u8]| RestoreOptions::default().backend(backend(target).unwrap());
+            super::term_round_trips(&snaps, opts, &what);
+            eprintln!("{what}: ok");
+        }
     }
 }
 
