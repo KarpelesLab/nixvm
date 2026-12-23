@@ -433,7 +433,7 @@ impl Kernel {
 /// one value: white space skipped, an unsigned number in C's notation
 /// (`0x` hex, leading-`0` octal), then white space or the end. Returns it
 /// and how many bytes the write took (the trailing white space too).
-fn parse_sysctl_ulong(text: &[u8]) -> Option<(u64, usize)> {
+pub(super) fn parse_sysctl_ulong(text: &[u8]) -> Option<(u64, usize)> {
     let space = |c: &u8| matches!(c, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r');
     let start = text.iter().position(|c| !space(c))?;
     let rest = &text[start..];

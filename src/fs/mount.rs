@@ -146,6 +146,9 @@ pub struct MountTable {
     /// The device each mounted filesystem is (keyed by [`fs_key`]): its disk,
     /// or an anonymous device.
     devs: BTreeMap<usize, u64>,
+    /// Who is told when a node gets another inode number (see
+    /// [`super::NodeMoves`]): every filesystem mounted is given it.
+    node_moves: Option<Arc<dyn super::NodeMoves>>,
     /// Paths resolved lately (see [`Self::lookup`]): a program reading or
     /// writing an open file a byte at a time asks about the same path again
     /// and again, and working out its mount each time cost more than the I/O.
@@ -993,8 +996,60 @@ impl MountTable {
         let dev = fs
             .own_dev()
             .unwrap_or_else(|| self.disks.lock().unwrap().anon());
+        if let Some(moves) = &self.node_moves {
+            fs.attach_node_moves(dev, moves);
+        }
         drop(fs);
         self.devs.insert(fs_key(m), dev);
+    }
+
+    /// Tell `moves` when a node of a mounted filesystem gets another inode
+    /// number, for those mounted now and anything mounted later.
+    pub(crate) fn attach_node_moves(&mut self, moves: Arc<dyn super::NodeMoves>) {
+        for m in self.mounts.iter().chain(self.parked.values().flatten()) {
+            if let Some(&dev) = self.devs.get(&fs_key(m)) {
+                m.lock().attach_node_moves(dev, &moves);
+            }
+        }
+        self.node_moves = Some(moves);
+    }
+
+    /// The mount namespace and root directory calls are answered for
+    /// ([`Self::enter`]).
+    pub(crate) fn entered(&self) -> (u32, String) {
+        (self.current, self.root.clone())
+    }
+
+    /// [`Self::stat`] of `abs_path` as a task in mount namespace `ns` with
+    /// root directory `root` names it, whatever namespace calls are
+    /// answered for now (which stays as it is). `None` too for a namespace
+    /// that isn't there any more.
+    pub(crate) fn stat_in(&mut self, ns: u32, root: &str, abs_path: &str) -> Option<Attrs> {
+        if ns != self.current && !self.parked.contains_key(&ns) {
+            return None;
+        }
+        let (was, was_root) = (self.current, self.root.clone());
+        self.enter(ns, root);
+        let found = self.stat(abs_path);
+        self.enter(was, &was_root);
+        found
+    }
+
+    /// Whether the filesystem that is device `dev` is mounted anywhere, in
+    /// any mount namespace.
+    pub(crate) fn dev_mounted(&self, dev: u64) -> bool {
+        self.mounts
+            .iter()
+            .chain(self.parked.values().flatten())
+            .any(|m| self.devs.get(&fs_key(m)) == Some(&dev))
+    }
+
+    /// The host's file behind `abs_path`, if it is in a host directory
+    /// (see [`MountFs::host_handle`]).
+    #[cfg(any(target_os = "linux", nixvm_linux))]
+    pub(crate) fn host_handle(&mut self, abs_path: &str) -> Option<std::os::fd::OwnedFd> {
+        let (mut fs, rel) = self.resolve(abs_path)?;
+        fs.host_handle(rel)
     }
 
     /// Where mount `m` is mounted from, as `mountinfo` says.

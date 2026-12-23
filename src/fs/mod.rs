@@ -184,6 +184,17 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// Who is told that a node has another inode number from now on: the
+/// kernel's change notifications (inotify, kqueue), which watch a node by
+/// its device and inode number. An overlay's copy-up moves a node from its
+/// lower layer's inode to its upper layer's, and a watch has to follow.
+pub trait NodeMoves: Send + Sync + std::fmt::Debug {
+    /// Whether anything watches at all: a move is only worth telling then.
+    fn active(&self) -> bool;
+    /// The node of device `dev` that was inode `from` is inode `to`.
+    fn moved(&self, dev: u64, from: u64, to: u64);
+}
+
 /// A filesystem's own `ioctl`s on its files and directories
 /// ([`MountFs::ioctl_handler`]): apkg's queries on `/pkg/main`
 /// (`docs/ioctl.md` of the `apkg` crate).
@@ -277,6 +288,19 @@ pub trait MountFs: std::fmt::Debug + Send {
 
     /// The disk this filesystem is, if it's one: its files' `st_dev`.
     fn own_dev(&self) -> Option<u64> {
+        None
+    }
+
+    /// Tell `moves` when a node of this filesystem, which is device `dev`,
+    /// gets another inode number (see [`NodeMoves`]). Only a filesystem
+    /// whose nodes can (an overlay's, at copy-up) needs this.
+    fn attach_node_moves(&mut self, _dev: u64, _moves: &std::sync::Arc<dyn NodeMoves>) {}
+
+    /// The host's file behind `rel` (a symbolic link itself, if it is
+    /// one), open as a path only (`O_PATH`), if this filesystem is a host
+    /// directory: what the host's own change notifications are asked about.
+    #[cfg(any(target_os = "linux", nixvm_linux))]
+    fn host_handle(&mut self, _rel: &str) -> Option<std::os::fd::OwnedFd> {
         None
     }
 

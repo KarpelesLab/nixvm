@@ -260,6 +260,13 @@ record! {
         43 => pidfds: Vec<PidfdImage>,
         /// `epoll` instances, by index.
         44 => epolls: Vec<EpollImage>,
+        /// `/proc/sys/fs/inotify/`'s `max_user_watches`,
+        /// `max_user_instances` and `max_queued_events`, in that order, if
+        /// the guest changed any; empty: the defaults.
+        46 => inotify_limits: Vec<u64>,
+        /// inotify instances, by index (descriptors of kind `inotify` refer
+        /// to them).
+        47 => inotifies: Vec<InotifyImage>,
         /// Named-FIFO opens (open file descriptions), by index (descriptors
         /// refer to them).
         48 => fifo_opens: Vec<FifoOpenImage>,
@@ -583,7 +590,7 @@ record! {
         5 => path: String,
         6 => pos: u64,
         // Keys 20-29: area ipc. More `kind`s: `eventfd`, `timerfd`,
-        // `signalfd`, `pidfd`, `epoll` (`index` into their lists),
+        // `signalfd`, `pidfd`, `epoll`, `inotify` (`index` into their lists),
         // `pty-master`/`pty-slave` (`index` the pty), `tty`, `mqueue`
         // (`index` the queue's slot); `pipe-*` of a named FIFO have a
         // `fifo_open`.
@@ -2328,6 +2335,58 @@ record! {
         3 => data: Bytes,
         /// Played sound only: a stream is playing.
         4 => playing: bool,
+    }
+}
+
+// ---- inotify ----
+
+record! {
+    /// One watch of an inotify instance.
+    pub struct InotifyWatchImage {
+        /// Its watch descriptor.
+        1 => wd: i32,
+        /// The events it asks for (`IN_*`), with `IN_EXCL_UNLINK` and
+        /// `IN_ONESHOT` if it was added with them, and `IN_ISDIR` if what
+        /// it watches is a directory.
+        2 => mask: u32,
+        /// The path it was added by, as a task of mount namespace `mnt_ns`
+        /// with root directory `root` names it: the node it watches, as
+        /// long as `node` is `None`.
+        3 => path: String,
+        4 => mnt_ns: u32,
+        6 => root: String,
+        /// The node it watches, when `path` doesn't name it any more (it
+        /// was renamed, or unlinked while open).
+        5 => node: Option<NodeImage>,
+    }
+}
+
+record! {
+    /// One event queued in an inotify instance, as a `read` returns it.
+    pub struct InotifyEventImage {
+        1 => wd: i32,
+        2 => mask: u32,
+        3 => cookie: u32,
+        4 => name: Option<String>,
+    }
+}
+
+record! {
+    /// An inotify instance (shared by the `dup`s of its descriptor): its
+    /// watches and the events not read yet.
+    pub struct InotifyImage {
+        1 => nonblock: bool,
+        /// The user its instance and watches count against.
+        2 => uid: u32,
+        /// Its queue's limit (`max_queued_events` when it was made).
+        3 => max_events: u64,
+        /// The last watch descriptor given out (the next is the first free
+        /// one after it).
+        4 => last_wd: i32,
+        /// Events ever queued: what an edge-triggered poller compares.
+        5 => queued: u64,
+        6 => watches: Vec<InotifyWatchImage>,
+        7 => events: Vec<InotifyEventImage>,
     }
 }
 

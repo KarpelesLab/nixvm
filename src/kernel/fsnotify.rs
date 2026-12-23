@@ -1,29 +1,40 @@
 //! Change notifications on filesystem nodes: who watches a node (by its
-//! device and inode number), and what happens to it. kqueue's
-//! `EVFILT_VNODE` (a Darwin task's) watches through it; Linux's inotify
-//! can, later, on the same events.
+//! device and inode number), and what happens to it. Linux's inotify
+//! ([`super::inotify`]) and kqueue's `EVFILT_VNODE` (a Darwin task's) both
+//! watch through it.
 //!
-//! It costs nothing until something watches: the kernel looks at a call
-//! that changes files only while a watch exists ([`FsNotify::active`]).
-//! Then, before the call runs, it works out the nodes the call touches —
-//! the file written or truncated, the name unlinked or renamed (and the
-//! one a rename replaces), the directory an entry is made in or removed
-//! from — and, if the call succeeds, posts what happened to each: the
-//! events are OR'd into each of the node's watches, and their waiters woken.
+//! It costs nothing until something watches: every hook below starts with
+//! one load of a counter ([`FsNotify::active`]) and returns when nothing in
+//! the VM watches. Once something does, the kernel's file calls say what
+//! they did where Linux's VFS says it (`include/linux/fsnotify.h`): a file
+//! event ([`Kernel::fsn_file`]: open, read, write, attributes, close) goes to
+//! the watches of the file's directory, with the file's name, and to the
+//! file's own; a directory entry event ([`Kernel::fsn_created`] and the
+//! like) to the directory's; a link count, a move or the end of an inode to
+//! the inode's.
 //!
-//! The events are BSD's `NOTE_*` values ([`ev`]), so a kqueue reports them
-//! as they are.
+//! A node is its device and inode number, so a watch follows a file through
+//! renames and hard links and is reached by whichever path, mount or mount
+//! namespace names it. An overlay gives a node another inode number when it
+//! copies it up; it says so ([`crate::fs::NodeMoves`]) and the watches
+//! follow.
+//!
+//! One lock holds all of it — the watches and every inotify queue — and it
+//! is the last in the kernel's order (after `pollfds`): events are posted
+//! with the mount table locked, and nothing here calls back into it.
+//!
+//! The kqueue side keeps BSD's `NOTE_*` values ([`ev`]), so a kqueue reports
+//! them as they are.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use super::fd::Fd;
+use super::orphan::ORPHAN_PREFIX;
 use super::{Kernel, ServiceCtx, parent_of};
-use crate::abi::arch::Sysno;
-use crate::fs::{MountTable, NodeKind};
+use crate::fs::{Attrs, MountTable, NodeKind};
 use crate::kernel::futex::FutexKey;
-use crate::vcpu::GuestMemory;
 
 /// What can happen to a node (`EVFILT_VNODE`'s `NOTE_*`).
 pub(crate) mod ev {
@@ -43,19 +54,89 @@ pub(crate) mod ev {
     pub const RENAME: u32 = 0x20;
 }
 
+/// inotify's event and flag bits (`include/uapi/linux/inotify.h`).
+pub(crate) mod inm {
+    pub const ACCESS: u32 = 0x1;
+    pub const MODIFY: u32 = 0x2;
+    pub const ATTRIB: u32 = 0x4;
+    pub const CLOSE_WRITE: u32 = 0x8;
+    pub const CLOSE_NOWRITE: u32 = 0x10;
+    pub const OPEN: u32 = 0x20;
+    pub const MOVED_FROM: u32 = 0x40;
+    pub const MOVED_TO: u32 = 0x80;
+    pub const CREATE: u32 = 0x100;
+    pub const DELETE: u32 = 0x200;
+    pub const DELETE_SELF: u32 = 0x400;
+    pub const MOVE_SELF: u32 = 0x800;
+    pub const UNMOUNT: u32 = 0x2000;
+    pub const Q_OVERFLOW: u32 = 0x4000;
+    pub const IGNORED: u32 = 0x8000;
+    pub const ONLYDIR: u32 = 0x0100_0000;
+    pub const DONT_FOLLOW: u32 = 0x0200_0000;
+    pub const EXCL_UNLINK: u32 = 0x0400_0000;
+    pub const MASK_CREATE: u32 = 0x1000_0000;
+    pub const MASK_ADD: u32 = 0x2000_0000;
+    pub const ISDIR: u32 = 0x4000_0000;
+    pub const ONESHOT: u32 = 0x8000_0000;
+    /// `IN_ALL_EVENTS`: what a watch can ask for.
+    pub const ALL_EVENTS: u32 = 0xfff;
+    /// `ALL_INOTIFY_BITS`: every bit `inotify_add_watch` takes.
+    pub const ALL_BITS: u32 = ALL_EVENTS
+        | UNMOUNT
+        | Q_OVERFLOW
+        | IGNORED
+        | ONLYDIR
+        | DONT_FOLLOW
+        | EXCL_UNLINK
+        | MASK_CREATE
+        | MASK_ADD
+        | ISDIR
+        | ONESHOT;
+    /// What an event read from the descriptor may carry
+    /// (`inotify_mask_to_arg`).
+    pub const REPORTED: u32 = ALL_EVENTS | ISDIR | UNMOUNT | IGNORED | Q_OVERFLOW;
+    /// The events of a file its directory's watches are told too
+    /// (`FS_EVENTS_POSS_ON_CHILD`).
+    pub const ON_CHILD: u32 = ACCESS | MODIFY | ATTRIB | CLOSE_WRITE | CLOSE_NOWRITE | OPEN;
+}
+
 /// A node: its device and inode number.
 pub(crate) type NodeKey = (u64, u64);
 
-/// One watch on a node: what happened since it was last looked at, and who
-/// to wake.
+/// The defaults of `/proc/sys/fs/inotify/`: Linux's, but for the watches,
+/// which Linux sizes by the machine's memory (8192 to 1048576) and
+/// distributions raise to this.
+pub(crate) const MAX_USER_WATCHES: u64 = 524_288;
+pub(crate) const MAX_USER_INSTANCES: u64 = 128;
+pub(crate) const MAX_QUEUED_EVENTS: u64 = 16_384;
+
+/// Counted in [`FsNotify::live`] for as long as it lives.
+#[derive(Debug)]
+struct Live(Arc<AtomicUsize>);
+
+impl Live {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// One kqueue watch on a node: what happened since it was last looked at,
+/// and who to wake.
 #[derive(Debug)]
 pub(crate) struct NodeWatch {
-    /// Each live watch holds one reference, including after a rename.
-    _live: Arc<()>,
+    _live: Live,
     events: AtomicU32,
     wake: Mutex<Vec<FutexKey>>,
 }
 
+#[cfg_attr(not(feature = "darwin"), allow(dead_code))]
 impl NodeWatch {
     /// The events (of `mask`) that happened and weren't taken yet.
     pub(crate) fn pending(&self, mask: u32) -> u32 {
@@ -76,338 +157,1294 @@ impl NodeWatch {
     }
 }
 
-/// The VM's watches, by node.
+/// One event in an inotify queue (`struct inotify_event_info`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Event {
+    pub wd: i32,
+    pub mask: u32,
+    pub cookie: u32,
+    pub name: Option<Box<str>>,
+}
+
+impl Event {
+    /// The bytes its name takes in a read: the name, a NUL, and padding to
+    /// a multiple of the header's size (`round_event_name_len`).
+    pub(crate) fn name_len(&self) -> usize {
+        self.name
+            .as_ref()
+            .map_or(0, |n| (n.len() + 1).next_multiple_of(EVENT_HEADER))
+    }
+
+    /// The bytes it takes in a read.
+    pub(crate) fn len(&self) -> usize {
+        EVENT_HEADER + self.name_len()
+    }
+}
+
+/// `sizeof(struct inotify_event)`.
+pub(crate) const EVENT_HEADER: usize = 16;
+
+/// One watch of an inotify instance (`struct inotify_inode_mark`).
+#[derive(Debug, Clone)]
+pub(crate) struct WatchRec {
+    pub node: NodeKey,
+    /// The events asked for (of `IN_ALL_EVENTS`).
+    pub mask: u32,
+    /// `IN_EXCL_UNLINK`.
+    pub excl_unlink: bool,
+    /// `IN_ONESHOT`.
+    pub oneshot: bool,
+    /// The node is a directory (its `IN_UNMOUNT` says `IN_ISDIR`).
+    pub dir: bool,
+    /// The path it was added by: how a snapshot finds the node again.
+    pub at: WatchPath,
+}
+
+/// A path as a task named it: in its mount namespace, under its root
+/// directory.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WatchPath {
+    pub path: String,
+    pub mnt_ns: u32,
+    pub root: String,
+}
+
+/// One inotify instance (`struct fsnotify_group`).
 #[derive(Debug, Default)]
+pub(crate) struct Group {
+    pub watches: BTreeMap<i32, WatchRec>,
+    by_node: HashMap<NodeKey, i32>,
+    /// The last watch descriptor given out: the next is the first free one
+    /// after it (`idr_alloc_cyclic`).
+    pub last_wd: i32,
+    pub queue: VecDeque<Event>,
+    /// The overflow event is in the queue.
+    overflowed: bool,
+    /// `max_queued_events` when the instance was made.
+    pub max_events: usize,
+    /// How many events were ever queued: an edge-triggered poller's level.
+    pub queued: u64,
+    /// Whose instance it is (the user its watches count against).
+    pub uid: u32,
+}
+
+impl Group {
+    /// Queue `e` (`fsnotify_insert_event` with `inotify_merge`): dropped
+    /// for an overflow event when the queue is full, or when it says what
+    /// the queue's last event says.
+    fn push(&mut self, e: Event) {
+        let e = if self.queue.len() >= self.max_events {
+            if self.overflowed {
+                return;
+            }
+            self.overflowed = true;
+            Event {
+                wd: -1,
+                mask: inm::Q_OVERFLOW,
+                cookie: 0,
+                name: None,
+            }
+        } else {
+            if let Some(last) = self.queue.back()
+                && last.mask & inm::IGNORED == 0
+                && last.mask == e.mask
+                && last.wd == e.wd
+                && last.name == e.name
+            {
+                return;
+            }
+            e
+        };
+        self.queue.push_back(e);
+        self.queued += 1;
+    }
+
+    /// Take the first event (a read).
+    pub(crate) fn pop(&mut self) -> Option<Event> {
+        let e = self.queue.pop_front()?;
+        if e.mask & inm::Q_OVERFLOW != 0 {
+            self.overflowed = false;
+        }
+        Some(e)
+    }
+
+    /// The watch descriptor a new watch gets.
+    fn next_wd(&self) -> i32 {
+        let mut wd = self.last_wd;
+        loop {
+            wd = if wd == i32::MAX { 1 } else { wd + 1 };
+            if !self.watches.contains_key(&wd) {
+                return wd;
+            }
+        }
+    }
+
+    /// Put back a queue a snapshot saved.
+    pub(crate) fn restore_queue(&mut self, events: Vec<Event>, queued: u64) {
+        self.overflowed = events.iter().any(|e| e.mask & inm::Q_OVERFLOW != 0);
+        self.queue = events.into();
+        self.queued = queued;
+    }
+}
+
+/// What watches a node.
+#[derive(Debug, Default)]
+struct Marks {
+    vnode: Vec<Weak<NodeWatch>>,
+    /// Inotify watches: the instance and its watch descriptor.
+    inotify: Vec<(u64, i32)>,
+    /// Its size when a kqueue watch last heard of it (to tell `EXTEND`).
+    size: Option<u64>,
+}
+
+impl Marks {
+    fn is_empty(&self) -> bool {
+        self.inotify.is_empty() && self.vnode.iter().all(|w| w.strong_count() == 0)
+    }
+}
+
+/// Everything behind the lock.
+#[derive(Debug, Default)]
+pub(crate) struct Hub {
+    nodes: HashMap<NodeKey, Marks>,
+    pub groups: HashMap<u64, Group>,
+    next_group: u64,
+    /// Per user: instances, watches.
+    users: HashMap<u32, (u64, u64)>,
+    /// Files unlinked while open (by the hidden name's node): the directory
+    /// they were in and their name there, which their events still go to.
+    unlinked: HashMap<NodeKey, (NodeKey, String)>,
+    /// Sizes [`Kernel::fsnotify_fd_node`] saw, for the watch that follows.
+    sizes: HashMap<NodeKey, u64>,
+    /// kqueue waiters to wake once no kernel lock is held.
+    wakes: Vec<FutexKey>,
+    /// Watched nodes that got another inode number
+    /// ([`FsNotify::node_moved`]), by the one they had: a call that looked a
+    /// node up before it changed it (an unlink, a rename) still finds its
+    /// watches.
+    forward: HashMap<NodeKey, NodeKey>,
+}
+
+/// The node a file event is about, as a hook found it.
+#[derive(Debug)]
+pub(super) struct Subject {
+    node: NodeKey,
+    is_dir: bool,
+    /// A device, FIFO or socket: its reads and writes aren't its
+    /// directory's business (`d_is_special` in `__fsnotify_parent`).
+    special: bool,
+    size: u64,
+    /// The directory it is in and its name there.
+    parent: Option<(NodeKey, String)>,
+    /// It has no name any more (unlinked while open).
+    unlinked: bool,
+}
+
+/// A name about to be removed ([`Kernel::fsn_removing`]).
+#[derive(Debug)]
+pub(super) struct Gone {
+    node: NodeKey,
+    is_dir: bool,
+    /// Its last link.
+    last: bool,
+    parent: Option<(NodeKey, String)>,
+    /// A hidden name of an unlinked file, going for good.
+    orphan: bool,
+}
+
+/// What keeps a file whose name is going (an unlink, a rename onto it)
+/// alive, as Linux's dentries have it: the inode ends (`IN_DELETE_SELF`)
+/// when the last name's dentry is dropped, which is at once unless a
+/// descriptor was opened by that very name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kept {
+    /// Nothing has it open.
+    No,
+    /// Descriptors opened by this name: its end waits for their last close.
+    ByName,
+    /// Descriptors opened by another name of it (gone too, if this is the
+    /// last): its watches end now, though it lives on.
+    Elsewhere,
+}
+
+/// A rename about to be made ([`Kernel::fsn_renaming`]).
+#[derive(Debug)]
+pub(super) struct Moving {
+    node: NodeKey,
+    is_dir: bool,
+    from: Option<(NodeKey, String)>,
+    to: Option<(NodeKey, String)>,
+    /// What it replaces: the node, whether a directory, whether its last
+    /// link.
+    target: Option<(NodeKey, bool, bool)>,
+}
+
+impl Hub {
+    /// `node`, by the inode number it has now.
+    #[inline]
+    fn now(&self, mut node: NodeKey) -> NodeKey {
+        if !self.forward.is_empty() {
+            // A node moves once (an overlay's lower inode to its upper one).
+            for _ in 0..4 {
+                match self.forward.get(&node) {
+                    Some(&to) => node = to,
+                    None => break,
+                }
+            }
+        }
+        node
+    }
+
+    fn drop_watch(&mut self, live: &AtomicUsize, gid: u64, wd: i32, ignored: bool) {
+        let Some(g) = self.groups.get_mut(&gid) else {
+            return;
+        };
+        let Some(w) = g.watches.remove(&wd) else {
+            return;
+        };
+        g.by_node.remove(&w.node);
+        if ignored {
+            g.push(Event {
+                wd,
+                mask: inm::IGNORED,
+                cookie: 0,
+                name: None,
+            });
+        }
+        if let Some(u) = self.users.get_mut(&g.uid) {
+            u.1 = u.1.saturating_sub(1);
+        }
+        live.fetch_sub(1, Ordering::AcqRel);
+        if let Some(m) = self.nodes.get_mut(&w.node) {
+            m.inotify.retain(|&(g2, w2)| (g2, w2) != (gid, wd));
+            if m.is_empty() {
+                self.nodes.remove(&w.node);
+            }
+        }
+    }
+
+    /// `mask` (with `IN_ISDIR` if about a directory) happened: tell `node`'s
+    /// inotify watches. `excl`: the event is of a file with no name left, which
+    /// `IN_EXCL_UNLINK` watches don't hear of.
+    fn tell_marks(
+        &mut self,
+        live: &AtomicUsize,
+        node: NodeKey,
+        mut mask: u32,
+        name: Option<&str>,
+        cookie: u32,
+        excl: bool,
+    ) {
+        let node = self.now(node);
+        let Some(m) = self.nodes.get(&node) else {
+            return;
+        };
+        if m.inotify.is_empty() {
+            return;
+        }
+        // inotify never said `IN_ISDIR` with these two.
+        if mask & (inm::MOVE_SELF | inm::DELETE_SELF) != 0 {
+            mask &= !inm::ISDIR;
+        }
+        for (gid, wd) in m.inotify.clone() {
+            let Some(g) = self.groups.get_mut(&gid) else {
+                continue;
+            };
+            let Some(w) = g.watches.get(&wd) else {
+                continue;
+            };
+            if excl && w.excl_unlink {
+                continue;
+            }
+            // Every watch hears of an unmount (`fsnotify_inode` says
+            // whether of a directory).
+            if mask & (w.mask | inm::UNMOUNT) & (inm::ALL_EVENTS | inm::UNMOUNT) == 0 {
+                continue;
+            }
+            let oneshot = w.oneshot;
+            let isdir = if mask & inm::UNMOUNT != 0 && w.dir {
+                inm::ISDIR
+            } else {
+                0
+            };
+            g.push(Event {
+                wd,
+                mask: (mask | isdir) & inm::REPORTED,
+                cookie,
+                name: name.map(Into::into),
+            });
+            if oneshot {
+                self.drop_watch(live, gid, wd, true);
+            }
+        }
+    }
+
+    /// OR `note` into `node`'s kqueue watches.
+    fn vnode(&mut self, node: NodeKey, mut note: u32, size: Option<u64>) {
+        if note == 0 {
+            return;
+        }
+        let node = self.now(node);
+        let Some(m) = self.nodes.get_mut(&node) else {
+            return;
+        };
+        if m.vnode.is_empty() {
+            return;
+        }
+        if let Some(size) = size {
+            if note & ev::WRITE != 0 && m.size.is_some_and(|old| size > old) {
+                note |= ev::EXTEND;
+            }
+            m.size = Some(size);
+        }
+        let wakes = &mut self.wakes;
+        m.vnode.retain(|w| match w.upgrade() {
+            Some(w) => {
+                w.events.fetch_or(note, Ordering::AcqRel);
+                wakes.extend(w.wake.lock().unwrap().iter().copied());
+                true
+            }
+            None => false,
+        });
+        if m.is_empty() {
+            self.nodes.remove(&node);
+        }
+    }
+
+    /// Every inotify watch on `node` ends, with an `IN_IGNORED`
+    /// (`__fsnotify_inode_delete`).
+    fn inode_gone(&mut self, live: &AtomicUsize, node: NodeKey) {
+        let node = self.now(node);
+        let Some(m) = self.nodes.get(&node) else {
+            return;
+        };
+        for (gid, wd) in m.inotify.clone() {
+            self.drop_watch(live, gid, wd, true);
+        }
+    }
+
+    /// Whether anything watches `node`.
+    fn watched(&self, node: NodeKey) -> bool {
+        self.nodes.contains_key(&self.now(node))
+    }
+
+    /// The file that is `node` lost its name `name` in directory `dir` but
+    /// is still open by it. (One name is kept for a file: the first, should
+    /// descriptors opened by several names of it outlive them all.)
+    fn unlinked(&mut self, node: NodeKey, dir: &(NodeKey, String)) {
+        let (node, dir) = (self.now(node), (self.now(dir.0), dir.1.clone()));
+        self.unlinked.entry(node).or_insert(dir);
+    }
+}
+
+/// The VM's watches, by node, and its inotify instances.
+#[derive(Debug)]
 pub(crate) struct FsNotify {
-    /// Shared only with live watches. Dropping the last watch switches off
-    /// change tracking without waiting for another write to that inode.
-    live: Arc<()>,
-    watches: Mutex<HashMap<NodeKey, Vec<Weak<NodeWatch>>>>,
+    /// How many watches live (inotify's and kqueue's): the hooks' gate.
+    live: Arc<AtomicUsize>,
+    hub: Mutex<Hub>,
+    /// kqueue waiters wait to be woken ([`Kernel::fsnotify_flush`]).
+    wake_pending: AtomicBool,
+    /// The last rename cookie given out (`fsnotify_get_cookie`).
+    cookie: AtomicU32,
+    /// `/proc/sys/fs/inotify/{max_user_watches,max_user_instances,max_queued_events}`.
+    pub(crate) max_user_watches: AtomicU64,
+    pub(crate) max_user_instances: AtomicU64,
+    pub(crate) max_queued_events: AtomicU64,
+    /// Changes made on the host in host directories the guest watches.
+    #[cfg(any(target_os = "linux", nixvm_linux))]
+    pub(crate) host: super::inotify::host::HostWatcher,
+}
+
+impl Default for FsNotify {
+    fn default() -> Self {
+        Self {
+            live: Arc::default(),
+            hub: Mutex::default(),
+            wake_pending: AtomicBool::new(false),
+            cookie: AtomicU32::new(0),
+            max_user_watches: AtomicU64::new(MAX_USER_WATCHES),
+            max_user_instances: AtomicU64::new(MAX_USER_INSTANCES),
+            max_queued_events: AtomicU64::new(MAX_QUEUED_EVENTS),
+            #[cfg(any(target_os = "linux", nixvm_linux))]
+            host: super::inotify::host::HostWatcher::default(),
+        }
+    }
+}
+
+/// Why an inotify call failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatchError {
+    /// `IN_MASK_CREATE` and the node is watched already.
+    Exists,
+    /// The user's watches are used up.
+    NoSpace,
 }
 
 impl FsNotify {
-    /// A new watch on `node` (it lasts as long as the `Arc` does).
+    /// Whether anything watches (so calls that change files are worth
+    /// looking at).
+    #[inline]
+    pub(crate) fn active(&self) -> bool {
+        self.live.load(Ordering::Relaxed) != 0
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Hub> {
+        self.hub.lock().unwrap()
+    }
+
+    /// A new kqueue watch on `node` (it lasts as long as the `Arc` does).
+    #[cfg_attr(not(feature = "darwin"), allow(dead_code))]
     pub(crate) fn watch(&self, node: NodeKey) -> Arc<NodeWatch> {
         let w = Arc::new(NodeWatch {
-            _live: Arc::clone(&self.live),
+            _live: Live::new(&self.live),
             events: AtomicU32::new(0),
             wake: Mutex::default(),
         });
-        let mut t = self.watches.lock().unwrap();
-        t.retain(|_, l| {
-            l.retain(|w| w.strong_count() > 0);
-            !l.is_empty()
+        let mut h = self.lock();
+        h.nodes.retain(|_, m| {
+            m.vnode.retain(|w| w.strong_count() > 0);
+            !m.is_empty()
         });
-        t.entry(node).or_default().push(Arc::downgrade(&w));
+        let size = h.sizes.remove(&node);
+        h.sizes.clear();
+        let m = h.nodes.entry(node).or_default();
+        m.vnode.push(Arc::downgrade(&w));
+        if size.is_some() {
+            m.size = size;
+        }
         w
     }
 
-    /// Whether anything watches (so calls that change files are worth
-    /// looking at).
-    pub(crate) fn active(&self) -> bool {
-        Arc::strong_count(&self.live) > 1
+    /// A new inotify instance of user `uid`: its id, or `None` past the
+    /// user's instances (`EMFILE`).
+    pub(crate) fn new_group(&self, uid: u32) -> Option<u64> {
+        self.new_group_within(uid, self.max_user_instances.load(Ordering::Relaxed))
     }
 
-    /// `events` happened to `node`: the channels to wake.
-    fn post(&self, node: NodeKey, events: u32) -> Vec<FutexKey> {
-        let mut t = self.watches.lock().unwrap();
-        let mut wake = Vec::new();
-        if let Some(l) = t.get_mut(&node) {
-            l.retain(|w| match w.upgrade() {
-                Some(w) => {
-                    w.events.fetch_or(events, Ordering::AcqRel);
-                    wake.extend(w.wake.lock().unwrap().iter().copied());
-                    true
+    /// A new instance of user `uid` whatever the limit is: one a snapshot
+    /// recorded, which was there.
+    pub(crate) fn restored_group(&self, uid: u32) -> u64 {
+        self.new_group_within(uid, u64::MAX)
+            .expect("no limit to be past")
+    }
+
+    fn new_group_within(&self, uid: u32, max: u64) -> Option<u64> {
+        let mut h = self.lock();
+        let u = h.users.entry(uid).or_default();
+        if u.0 >= max {
+            return None;
+        }
+        u.0 += 1;
+        h.next_group += 1;
+        let id = h.next_group;
+        h.groups.insert(
+            id,
+            Group {
+                max_events: self.max_queued_events.load(Ordering::Relaxed) as usize,
+                uid,
+                ..Group::default()
+            },
+        );
+        Some(id)
+    }
+
+    /// The instance's descriptor is closed for good: its watches go.
+    pub(crate) fn close_group(&self, id: u64) {
+        let mut h = self.lock();
+        let Some(g) = h.groups.remove(&id) else {
+            return;
+        };
+        if let Some(u) = h.users.get_mut(&g.uid) {
+            u.0 = u.0.saturating_sub(1);
+            u.1 = u.1.saturating_sub(g.watches.len() as u64);
+        }
+        self.live.fetch_sub(g.watches.len(), Ordering::AcqRel);
+        for (wd, w) in g.watches {
+            if let Some(m) = h.nodes.get_mut(&w.node) {
+                m.inotify.retain(|&(g2, w2)| (g2, w2) != (id, wd));
+                if m.is_empty() {
+                    h.nodes.remove(&w.node);
                 }
-                None => false,
-            });
-            if l.is_empty() {
-                t.remove(&node);
             }
         }
-        wake
+    }
+
+    /// A watch a snapshot recorded, with the descriptor it had: `None` if
+    /// the instance has one on that node, or of that descriptor, already.
+    /// `arg` says `IN_ISDIR` for a directory's.
+    pub(crate) fn restore_watch(
+        &self,
+        id: u64,
+        node: NodeKey,
+        arg: u32,
+        at: WatchPath,
+        wd: i32,
+    ) -> Option<i32> {
+        {
+            let h = self.lock();
+            let g = h.groups.get(&id)?;
+            if g.by_node.contains_key(&node) || g.watches.contains_key(&wd) {
+                return None;
+            }
+        }
+        self.add_watch_within(id, node, arg & inm::ISDIR != 0, arg, at, Some(wd), u64::MAX)
+            .ok()
+    }
+
+    /// `inotify_add_watch` once the node is known (`dir`: a directory):
+    /// the watch descriptor (`inotify_update_watch`). `arg` is the call's
+    /// mask.
+    pub(crate) fn add_watch(
+        &self,
+        id: u64,
+        node: NodeKey,
+        dir: bool,
+        arg: u32,
+        at: WatchPath,
+    ) -> Result<i32, WatchError> {
+        let max = self.max_user_watches.load(Ordering::Relaxed);
+        self.add_watch_within(id, node, dir, arg, at, None, max)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_watch_within(
+        &self,
+        id: u64,
+        node: NodeKey,
+        dir: bool,
+        arg: u32,
+        at: WatchPath,
+        wd: Option<i32>,
+        max: u64,
+    ) -> Result<i32, WatchError> {
+        let mut h = self.lock();
+        let h = &mut *h;
+        let node = h.now(node);
+        let Some(g) = h.groups.get_mut(&id) else {
+            return Err(WatchError::NoSpace);
+        };
+        if let Some(&wd) = g.by_node.get(&node) {
+            if arg & inm::MASK_CREATE != 0 {
+                return Err(WatchError::Exists);
+            }
+            let w = g.watches.get_mut(&wd).expect("a watch by its node");
+            if arg & inm::MASK_ADD == 0 {
+                w.mask = 0;
+                w.excl_unlink = false;
+                w.oneshot = false;
+            }
+            w.mask |= arg & inm::ALL_EVENTS;
+            w.excl_unlink |= arg & inm::EXCL_UNLINK != 0;
+            w.oneshot |= arg & inm::ONESHOT != 0;
+            return Ok(wd);
+        }
+        let u = h.users.entry(g.uid).or_default();
+        if u.1 >= max {
+            return Err(WatchError::NoSpace);
+        }
+        u.1 += 1;
+        let wd = wd.unwrap_or_else(|| {
+            g.last_wd = g.next_wd();
+            g.last_wd
+        });
+        g.watches.insert(
+            wd,
+            WatchRec {
+                node,
+                mask: arg & inm::ALL_EVENTS,
+                excl_unlink: arg & inm::EXCL_UNLINK != 0,
+                oneshot: arg & inm::ONESHOT != 0,
+                dir,
+                at,
+            },
+        );
+        g.by_node.insert(node, wd);
+        h.nodes.entry(node).or_default().inotify.push((id, wd));
+        self.live.fetch_add(1, Ordering::AcqRel);
+        Ok(wd)
+    }
+
+    /// `inotify_rm_watch`: whether the instance had the watch.
+    pub(crate) fn rm_watch(&self, id: u64, wd: i32) -> bool {
+        let mut h = self.lock();
+        if !h
+            .groups
+            .get(&id)
+            .is_some_and(|g| g.watches.contains_key(&wd))
+        {
+            return false;
+        }
+        h.drop_watch(&self.live, id, wd, true);
+        true
+    }
+
+    /// A new rename cookie.
+    fn next_cookie(&self) -> u32 {
+        self.cookie.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    /// The node of device `dev` that was inode `old` is inode `new` from now
+    /// on (an overlay copied it up): its watches follow.
+    pub(crate) fn node_moved(&self, dev: u64, old: u64, new: u64) {
+        let mut h = self.lock();
+        let h = &mut *h;
+        let (from, to) = ((dev, old), (dev, new));
+        if let Some(u) = h.unlinked.remove(&from) {
+            h.unlinked.insert(to, u);
+        }
+        for u in h.unlinked.values_mut() {
+            if u.0 == from {
+                u.0 = to;
+            }
+        }
+        let Some(m) = h.nodes.remove(&from) else {
+            return;
+        };
+        h.forward.insert(from, to);
+        for &(gid, wd) in &m.inotify {
+            if let Some(g) = h.groups.get_mut(&gid) {
+                g.by_node.remove(&from);
+                g.by_node.insert(to, wd);
+                if let Some(w) = g.watches.get_mut(&wd) {
+                    w.node = to;
+                }
+            }
+        }
+        let into = h.nodes.entry(to).or_default();
+        into.vnode.extend(m.vnode);
+        into.inotify.extend(m.inotify);
+        into.size = into.size.or(m.size);
+    }
+
+    /// The filesystem that is device `dev` is unmounted for good: its
+    /// watches hear `IN_UNMOUNT`, then go (`fsnotify_unmount_inodes`).
+    pub(crate) fn unmounted(&self, dev: u64) {
+        if !self.active() {
+            return;
+        }
+        let mut h = self.lock();
+        let nodes: Vec<NodeKey> = h.nodes.keys().filter(|n| n.0 == dev).copied().collect();
+        for node in nodes {
+            h.tell_marks(&self.live, node, inm::UNMOUNT, None, 0, false);
+            h.inode_gone(&self.live, node);
+        }
+        h.unlinked.retain(|n, _| n.0 != dev);
+    }
+
+    /// A file event (`fsnotify_parent`): to the directory's watches with
+    /// the file's name, then to the file's own. `has_path`: it came through
+    /// an open file (`fsnotify_file`), which is what `IN_EXCL_UNLINK` and
+    /// the rule about special files look at. `note`: what kqueue watches of
+    /// the file are told.
+    fn file_event(&self, s: &Subject, mask: u32, has_path: bool, note: u32) {
+        let mask = mask | if s.is_dir { inm::ISDIR } else { 0 };
+        let excl = has_path && s.unlinked;
+        let mut h = self.lock();
+        if let Some((dir, name)) = &s.parent
+            && mask & inm::ON_CHILD != 0
+            && !(has_path && s.special && mask & (inm::ACCESS | inm::MODIFY) != 0)
+        {
+            h.tell_marks(&self.live, *dir, mask, Some(name), 0, excl);
+        }
+        h.tell_marks(&self.live, s.node, mask, None, 0, excl);
+        h.vnode(s.node, note, Some(s.size));
+        self.wake_pending
+            .fetch_or(!h.wakes.is_empty(), Ordering::Release);
+    }
+
+    /// A directory entry event (`fsnotify_name`): to the directory's
+    /// watches, with the entry's name.
+    fn name_event(&self, dir: &(NodeKey, String), mask: u32, cookie: u32, note: u32) {
+        let mut h = self.lock();
+        h.tell_marks(&self.live, dir.0, mask, Some(&dir.1), cookie, false);
+        h.vnode(dir.0, note, None);
+        self.wake_pending
+            .fetch_or(!h.wakes.is_empty(), Ordering::Release);
+    }
+
+    /// An event of the inode alone (`fsnotify_inode`).
+    fn inode_event(&self, node: NodeKey, is_dir: bool, mask: u32, note: u32) {
+        let mask = mask | if is_dir { inm::ISDIR } else { 0 };
+        let mut h = self.lock();
+        h.tell_marks(&self.live, node, mask, None, 0, false);
+        h.vnode(node, note, None);
+        self.wake_pending
+            .fetch_or(!h.wakes.is_empty(), Ordering::Release);
+    }
+
+    /// The inode's last name is gone: `IN_DELETE_SELF`, then its watches
+    /// end (`fsnotify_inoderemove`). `for_good`: nothing has it open either.
+    fn inode_removed(&self, node: NodeKey, is_dir: bool, for_good: bool) {
+        let mask = inm::DELETE_SELF | if is_dir { inm::ISDIR } else { 0 };
+        let mut h = self.lock();
+        h.tell_marks(&self.live, node, mask, None, 0, false);
+        h.inode_gone(&self.live, node);
+        if for_good {
+            let node = h.now(node);
+            h.unlinked.remove(&node);
+        }
+    }
+
+    /// An event the host's own inotify told of a watched node
+    /// (`name`: of an entry in it), as it is.
+    #[cfg(any(target_os = "linux", nixvm_linux))]
+    pub(crate) fn host_event(&self, node: NodeKey, mask: u32, name: Option<&str>, cookie: u32) {
+        let mut h = self.lock();
+        h.tell_marks(&self.live, node, mask, name, cookie, false);
+        let note = if mask
+            & (inm::MODIFY | inm::CREATE | inm::DELETE | inm::MOVED_FROM | inm::MOVED_TO)
+            != 0
+        {
+            ev::WRITE
+        } else if mask & inm::ATTRIB != 0 {
+            ev::ATTRIB
+        } else if mask & inm::DELETE_SELF != 0 {
+            ev::DELETE
+        } else if mask & inm::MOVE_SELF != 0 {
+            ev::RENAME
+        } else {
+            0
+        };
+        h.vnode(node, note, None);
+        if mask & inm::DELETE_SELF != 0 {
+            h.inode_gone(&self.live, node);
+        }
+        self.wake_pending
+            .fetch_or(!h.wakes.is_empty(), Ordering::Release);
+    }
+
+    /// Whether any instance watches `node` (a kqueue watch doesn't count).
+    #[cfg(any(target_os = "linux", nixvm_linux))]
+    pub(crate) fn inotify_watched(&self, node: NodeKey) -> bool {
+        self.lock()
+            .nodes
+            .get(&node)
+            .is_some_and(|m| !m.inotify.is_empty())
     }
 }
 
-/// A change a call is about to make, if it succeeds: the node, the events,
-/// and for a write, the path and size before it (to tell `EXTEND`).
-#[derive(Debug)]
-pub(super) struct Pending {
-    node: NodeKey,
-    events: u32,
-    grows: Option<(String, u64)>,
+/// A directory and an entry's name in it, as [`Kernel::host_settle`] takes
+/// them.
+fn named(dir: Option<&(NodeKey, String)>) -> Option<(NodeKey, Option<&str>)> {
+    dir.map(|(node, name)| (*node, Some(name.as_str())))
 }
 
-/// `AT_FDCWD`, `AT_SYMLINK_NOFOLLOW`, `AT_REMOVEDIR`, `AT_SYMLINK_FOLLOW`,
-/// `O_CREAT`, `O_TRUNC` (Linux's: a Darwin task's calls are Linux calls by
-/// now).
-const AT_FDCWD: i64 = -100;
-const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-const AT_REMOVEDIR: u64 = 0x200;
-const AT_SYMLINK_FOLLOW: u64 = 0x400;
-const O_CREAT: u64 = 0x40;
-const O_TRUNC: u64 = 0x200;
+impl crate::fs::NodeMoves for FsNotify {
+    fn active(&self) -> bool {
+        FsNotify::active(self)
+    }
+
+    fn moved(&self, dev: u64, from: u64, to: u64) {
+        self.node_moved(dev, from, to);
+    }
+}
 
 impl Kernel {
-    /// What call `sys` will change if it succeeds, while anything watches.
-    pub(super) fn fsnotify_before(
-        &self,
-        cx: &ServiceCtx,
-        sys: Sysno,
-        a: &[u64; 6],
-        mem: &GuestMemory,
-    ) -> Vec<Pending> {
-        if !self.fsnotify.active() {
-            return Vec::new();
+    /// Wake the kqueue waiters of what the call just serviced changed.
+    /// Called with no lock held.
+    #[inline]
+    pub(super) fn fsnotify_flush(&self) {
+        if self.fsnotify.wake_pending.load(Ordering::Acquire) {
+            self.fsnotify_wake();
         }
-        let mut c = Changes {
-            k: self,
-            vfs: None,
-            cx,
-            mem,
-            out: Vec::new(),
-        };
-        let dirfd = |v: u64| v as i64;
-        match sys {
-            Sysno::Write
-            | Sysno::Pwrite64
-            | Sysno::Writev
-            | Sysno::Pwritev
-            | Sysno::Pwritev2
-            | Sysno::Fallocate
-            | Sysno::Sendfile => c.fd(a[0], ev::WRITE, true),
-            Sysno::Ftruncate => c.fd(a[0], ev::WRITE | ev::ATTRIB, true),
-            Sysno::CopyFileRange => c.fd(a[2], ev::WRITE, true),
-            Sysno::Fchmod | Sysno::Fchown | Sysno::Fsetxattr | Sysno::Fremovexattr => {
-                c.fd(a[0], ev::ATTRIB, false);
-            }
-            Sysno::Utimensat if a[1] == 0 => c.fd(a[0], ev::ATTRIB, false),
-            Sysno::Utimensat | Sysno::Fchownat => {
-                let follow =
-                    a[if sys == Sysno::Utimensat { 3 } else { 4 }] & AT_SYMLINK_NOFOLLOW == 0;
-                c.path(dirfd(a[0]), a[1], follow, ev::ATTRIB);
-            }
-            Sysno::Fchmodat | Sysno::Fchmodat2 => {
-                let follow = sys == Sysno::Fchmodat || a[3] & AT_SYMLINK_NOFOLLOW == 0;
-                c.path(dirfd(a[0]), a[1], follow, ev::ATTRIB);
-            }
-            Sysno::Chmod | Sysno::Chown | Sysno::Setxattr | Sysno::Removexattr => {
-                c.path(AT_FDCWD, a[0], true, ev::ATTRIB);
-            }
-            Sysno::Lchown | Sysno::Lsetxattr | Sysno::Lremovexattr => {
-                c.path(AT_FDCWD, a[0], false, ev::ATTRIB);
-            }
-            Sysno::Truncate => c.path_grows(AT_FDCWD, a[0], ev::WRITE | ev::ATTRIB),
-            Sysno::Unlinkat => c.remove(dirfd(a[0]), a[1], a[2] & AT_REMOVEDIR != 0),
-            Sysno::Unlink => c.remove(AT_FDCWD, a[0], false),
-            Sysno::Rmdir => c.remove(AT_FDCWD, a[0], true),
-            Sysno::Renameat | Sysno::Renameat2 => c.rename(dirfd(a[0]), a[1], dirfd(a[2]), a[3]),
-            Sysno::Rename => c.rename(AT_FDCWD, a[0], AT_FDCWD, a[1]),
-            Sysno::Linkat => {
-                c.path(
-                    dirfd(a[0]),
-                    a[1],
-                    a[4] & AT_SYMLINK_FOLLOW != 0,
-                    ev::LINK | ev::ATTRIB,
-                );
-                c.entry_in(dirfd(a[2]), a[3], ev::WRITE);
-            }
-            Sysno::Link => {
-                c.path(AT_FDCWD, a[0], false, ev::LINK | ev::ATTRIB);
-                c.entry_in(AT_FDCWD, a[1], ev::WRITE);
-            }
-            Sysno::Mkdirat => c.entry_in(dirfd(a[0]), a[1], ev::WRITE | ev::LINK),
-            Sysno::Mkdir => c.entry_in(AT_FDCWD, a[0], ev::WRITE | ev::LINK),
-            Sysno::Mknodat => c.entry_in(dirfd(a[0]), a[1], ev::WRITE),
-            Sysno::Mknod => c.entry_in(AT_FDCWD, a[0], ev::WRITE),
-            Sysno::Symlinkat => c.entry_in(dirfd(a[1]), a[2], ev::WRITE),
-            Sysno::Symlink => c.entry_in(AT_FDCWD, a[1], ev::WRITE),
-            Sysno::Openat => c.open(dirfd(a[0]), a[1], a[2]),
-            Sysno::Open => c.open(AT_FDCWD, a[0], a[1]),
-            Sysno::Creat => c.open(AT_FDCWD, a[0], O_CREAT | O_TRUNC),
-            _ => {}
-        }
-        c.out
     }
 
-    /// The call is done (`ret`, `block`: whether it waits to run again):
-    /// if it succeeded, what it changed is posted, and its watchers woken.
-    pub(super) fn fsnotify_after(
-        &self,
-        cx: &ServiceCtx,
-        sys: Sysno,
-        pending: Vec<Pending>,
-        ret: i64,
-    ) {
-        if pending.is_empty() || cx.block || (-4095..0).contains(&ret) {
+    #[cold]
+    fn fsnotify_wake(&self) {
+        self.fsnotify.wake_pending.store(false, Ordering::Release);
+        let wakes = std::mem::take(&mut self.fsnotify.lock().wakes);
+        if wakes.is_empty() {
             return;
         }
-        if ret == 0
-            && matches!(
-                sys,
-                Sysno::Write
-                    | Sysno::Pwrite64
-                    | Sysno::Writev
-                    | Sysno::Pwritev
-                    | Sysno::Pwritev2
-                    | Sysno::Sendfile
-                    | Sysno::CopyFileRange
-            )
-        {
-            return;
-        }
-        let mut wake = Vec::new();
-        for p in pending {
-            let mut events = p.events;
-            if let Some((path, before)) = &p.grows
-                && self
-                    .vfs_for(cx)
-                    .stat(path)
-                    .is_some_and(|a| a.size > *before)
-            {
-                events |= ev::EXTEND;
-            }
-            wake.extend(self.fsnotify.post(p.node, events));
-        }
-        if !wake.is_empty() {
-            let mut sh = self.shared.lock().unwrap();
-            for k in wake {
-                Self::futex_wake_key(&mut sh, k, i64::from(i32::MAX), u32::MAX);
-            }
+        let mut sh = self.shared.lock().unwrap();
+        for k in wakes {
+            Self::futex_wake_key(&mut sh, k, i64::from(i32::MAX), u32::MAX);
         }
     }
+
+    /// The guest itself just changed these nodes (and entries of these
+    /// directories): what the host's inotify says of them up to now is the
+    /// guest's own doing, told by the hook that calls this, and is dropped;
+    /// the rest of what the host has to say is passed on (see
+    /// [`super::inotify::host`]).
+    #[cfg(any(target_os = "linux", nixvm_linux))]
+    #[inline]
+    fn host_settle(&self, own: &[Option<(NodeKey, Option<&str>)>]) {
+        if self.fsnotify.host.on() {
+            self.fsnotify.host.pump(&self.fsnotify, own);
+        }
+    }
+
+    /// Only a Linux host says what changes in its directories.
+    #[cfg(not(any(target_os = "linux", nixvm_linux)))]
+    #[inline]
+    #[allow(clippy::unused_self)]
+    fn host_settle(&self, _own: &[Option<(NodeKey, Option<&str>)>]) {}
 
     /// The node descriptor `fd` is open on.
+    #[cfg_attr(not(feature = "darwin"), allow(dead_code))]
     pub(super) fn fsnotify_fd_node(&self, cx: &ServiceCtx, fd: i32) -> Option<NodeKey> {
         let (Fd::File { path, .. } | Fd::Dir { path, .. }) = cx.cur.fds.get(fd)? else {
             return None;
         };
         let a = self.vfs_for(cx).stat(path)?;
+        self.fsnotify.lock().sizes.insert((a.dev, a.inode), a.size);
         Some((a.dev, a.inode))
     }
-}
 
-/// Working out a call's changes.
-struct Changes<'a> {
-    k: &'a Kernel,
-    vfs: Option<std::sync::MutexGuard<'a, MountTable>>,
-    cx: &'a ServiceCtx,
-    mem: &'a GuestMemory,
-    out: Vec<Pending>,
-}
-
-impl Changes<'_> {
-    // While a watch exists, unrelated syscalls still take no VFS lock.
-    fn vfs(&mut self) -> &mut MountTable {
-        self.vfs.get_or_insert_with(|| self.k.vfs_for(self.cx))
-    }
-
-    fn push(&mut self, abs: &str, events: u32, grows: bool) {
-        if let Some(a) = self.vfs().stat(abs) {
-            self.out.push(Pending {
-                node: (a.dev, a.inode),
-                events,
-                grows: grows.then(|| (abs.to_owned(), a.size)),
-            });
-        }
-    }
-
-    /// The path a call's name argument at `ptr` names (relative to
-    /// `dirfd`), its last link followed if `follow`.
-    fn resolve(&mut self, dirfd: i64, ptr: u64, follow: bool) -> Option<String> {
-        let rel = super::read_path(self.mem, ptr)?;
-        if rel.is_empty() {
+    /// The directory `path` is an entry of, and its name there: `None` for
+    /// the root of a mount (`IS_ROOT`), whose events its mount point's
+    /// directory isn't told.
+    fn fsn_dir_of(vfs: &mut MountTable, path: &str) -> Option<(NodeKey, String)> {
+        if path == "/" || vfs.is_mount_point(path) {
             return None;
         }
-        let (k, cx) = (self.k, self.cx);
-        k.lookup_at(self.vfs(), cx, dirfd, &rel, follow).ok()
-    }
-
-    /// The file descriptor `fd` is open on.
-    fn fd(&mut self, fd: u64, events: u32, grows: bool) {
-        if let Some(Fd::File { path, .. } | Fd::Dir { path, .. }) = self.cx.cur.fds.get(fd as i32) {
-            self.push(path, events, grows);
+        let name = path.rsplit('/').next()?;
+        // The hidden name of a file unlinked while open is nobody's entry.
+        if name.starts_with(ORPHAN_PREFIX) {
+            return None;
         }
-    }
-
-    /// The node a name names.
-    fn path(&mut self, dirfd: i64, ptr: u64, follow: bool, events: u32) {
-        if let Some(abs) = self.resolve(dirfd, ptr, follow) {
-            self.push(&abs, events, false);
+        let parent = parent_of(path);
+        let mut dir = vfs.stat(parent)?;
+        // The path may reach it through a link.
+        if dir.kind == NodeKind::Symlink {
+            dir = vfs.follow(parent).and_then(|p| vfs.stat(&p))?;
         }
+        Some(((dir.dev, dir.inode), name.to_owned()))
     }
 
-    /// The node a name names, which may grow (`truncate`).
-    fn path_grows(&mut self, dirfd: i64, ptr: u64, events: u32) {
-        if let Some(abs) = self.resolve(dirfd, ptr, true) {
-            self.push(&abs, events, true);
-        }
-    }
-
-    /// The directory a new (or removed) entry's name is in.
-    fn entry_in(&mut self, dirfd: i64, ptr: u64, events: u32) {
-        if let Some(abs) = self.resolve(dirfd, ptr, false) {
-            self.push(parent_of(&abs), events, false);
-        }
-    }
-
-    /// `unlink`/`rmdir`: the node goes, its directory changes.
-    fn remove(&mut self, dirfd: i64, ptr: u64, dir: bool) {
-        if let Some(abs) = self.resolve(dirfd, ptr, false) {
-            self.push(&abs, ev::DELETE, false);
-            self.push(
-                parent_of(&abs),
-                ev::WRITE | if dir { ev::LINK } else { 0 },
-                false,
-            );
-        }
-    }
-
-    /// `rename`: the node is renamed, the one it replaces deleted, both
-    /// directories change.
-    fn rename(&mut self, olddir: i64, old: u64, newdir: i64, new: u64) {
-        let (Some(from), Some(to)) = (
-            self.resolve(olddir, old, false),
-            self.resolve(newdir, new, false),
-        ) else {
-            return;
+    /// The subject of a file event at `path`, if anything watches it or its
+    /// directory.
+    fn fsn_subject(&self, vfs: &mut MountTable, path: &str, a: &Attrs) -> Option<Subject> {
+        let node = (a.dev, a.inode);
+        let name = path.rsplit('/').next().unwrap_or_default();
+        let (parent, unlinked) = if name.starts_with(ORPHAN_PREFIX) {
+            (self.fsnotify.lock().unlinked.get(&node).cloned(), true)
+        } else {
+            (Self::fsn_dir_of(vfs, path), false)
         };
-        let Some(a) = self.vfs().stat(&from) else {
-            return;
-        };
-        if self
-            .vfs()
-            .stat(&to)
-            .is_some_and(|b| (a.dev, a.inode) == (b.dev, b.inode))
         {
-            return;
+            let h = self.fsnotify.lock();
+            if !h.watched(node) && !parent.as_ref().is_some_and(|p| h.watched(p.0)) {
+                return None;
+            }
         }
-        let is_dir = a.kind == NodeKind::Dir;
-        self.push(&from, ev::RENAME, false);
-        self.push(&to, ev::DELETE, false);
-        let (pf, pt) = (parent_of(&from), parent_of(&to));
-        let link = if is_dir && pf != pt { ev::LINK } else { 0 };
-        self.push(pf, ev::WRITE | link, false);
-        if pt != pf {
-            self.push(pt, ev::WRITE | link, false);
+        Some(Subject {
+            node,
+            is_dir: a.kind == NodeKind::Dir,
+            special: matches!(
+                a.kind,
+                NodeKind::CharDevice | NodeKind::BlockDevice | NodeKind::Fifo | NodeKind::Socket
+            ),
+            size: a.size,
+            parent,
+            unlinked,
+        })
+    }
+
+    /// Something happened to the file or directory at `path` (see
+    /// [`FsNotify::file_event`]).
+    #[cold]
+    fn fsn_file_slow(
+        &self,
+        vfs: &mut MountTable,
+        path: &str,
+        mask: u32,
+        has_path: bool,
+        note: u32,
+    ) {
+        let Some(a) = vfs.stat(path) else {
+            return;
+        };
+        if let Some(s) = self.fsn_subject(vfs, path, &a) {
+            self.host_settle(&[Some((s.node, None)), named(s.parent.as_ref())]);
+            self.fsnotify.file_event(&s, mask, has_path, note);
         }
     }
 
-    /// `open`: with `O_CREAT` of a name that isn't there, its directory
-    /// changes; with `O_TRUNC` of a file that is, the file does.
-    fn open(&mut self, dirfd: i64, ptr: u64, flags: u64) {
-        if flags & (O_CREAT | O_TRUNC) == 0 {
+    #[inline]
+    fn fsn_file(&self, vfs: &mut MountTable, path: &str, mask: u32, has_path: bool, note: u32) {
+        if self.fsnotify.active() {
+            self.fsn_file_slow(vfs, path, mask, has_path, note);
+        }
+    }
+
+    /// `path` was opened (`fsnotify_open`).
+    #[inline]
+    pub(super) fn fsn_open(&self, vfs: &mut MountTable, path: &str) {
+        self.fsn_file(vfs, path, inm::OPEN, true, 0);
+    }
+
+    /// The file at `path` was read through a descriptor, or the directory
+    /// listed (`fsnotify_access`).
+    #[inline]
+    pub(super) fn fsn_access(&self, vfs: &mut MountTable, path: &str) {
+        self.fsn_file(vfs, path, inm::ACCESS, true, 0);
+    }
+
+    /// The file at `path` was written through a descriptor
+    /// (`fsnotify_modify`).
+    #[inline]
+    pub(super) fn fsn_modify(&self, vfs: &mut MountTable, path: &str) {
+        self.fsn_file(vfs, path, inm::MODIFY, true, ev::WRITE);
+    }
+
+    /// [`Self::fsn_access`] of what descriptor `fd` is open on: it was read
+    /// from, or the directory listed.
+    #[inline]
+    pub(super) fn fsn_access_fd(&self, vfs: &mut MountTable, cx: &ServiceCtx, fd: u64) {
+        if self.fsnotify.active()
+            && let Some(Fd::File { path, .. } | Fd::Dir { path, .. }) = cx.cur.fds.get(fd as i32)
+        {
+            self.fsn_file_slow(vfs, path, inm::ACCESS, true, 0);
+        }
+    }
+
+    /// [`Self::fsn_modify`] of the file descriptor `fd` is open on: it was
+    /// written to.
+    #[inline]
+    pub(super) fn fsn_modify_fd(&self, vfs: &mut MountTable, cx: &ServiceCtx, fd: u64) {
+        if self.fsnotify.active()
+            && let Some(Fd::File { path, .. }) = cx.cur.fds.get(fd as i32)
+        {
+            self.fsn_file_slow(vfs, path, inm::MODIFY, true, ev::WRITE);
+        }
+    }
+
+    /// The file at `path` was given a size (`fsnotify_change` with
+    /// `ATTR_SIZE`).
+    #[inline]
+    pub(super) fn fsn_truncate(&self, vfs: &mut MountTable, path: &str) {
+        self.fsn_file(vfs, path, inm::MODIFY, false, ev::WRITE | ev::ATTRIB);
+    }
+
+    /// The mode, owner or extended attributes of the node at `path` changed
+    /// (`fsnotify_change`, `fsnotify_xattr`).
+    #[inline]
+    pub(super) fn fsn_attrib(&self, vfs: &mut MountTable, path: &str) {
+        self.fsn_file(vfs, path, inm::ATTRIB, false, ev::ATTRIB);
+    }
+
+    /// The times of the node at `path` were set (`fsnotify_change`): both is
+    /// an attribute change, the access time alone an access, the
+    /// modification time alone a modification.
+    #[inline]
+    pub(super) fn fsn_times(&self, vfs: &mut MountTable, path: &str, atime: bool, mtime: bool) {
+        let mask = match (atime, mtime) {
+            (true, true) => inm::ATTRIB,
+            (true, false) => inm::ACCESS,
+            (false, true) => inm::MODIFY,
+            (false, false) => return,
+        };
+        self.fsn_file(vfs, path, mask, false, ev::ATTRIB);
+    }
+
+    /// Descriptor `fd` is being closed, the caller's reference to it the
+    /// one about to go: if it is the last of its open file description, the
+    /// file was closed (`fsnotify_close`, from `__fput`). An `O_PATH`
+    /// descriptor opened nothing.
+    #[inline]
+    pub(super) fn fsn_fd_closed(&self, vfs: &mut MountTable, fd: &Fd) {
+        if !self.fsnotify.active() {
             return;
         }
-        let Some(abs) = self.resolve(dirfd, ptr, true) else {
+        match fd {
+            Fd::File {
+                path,
+                offset,
+                readable,
+                writable,
+            } if (*readable || *writable) && offset.refs() == 1 => {
+                let mask = if *writable {
+                    inm::CLOSE_WRITE
+                } else {
+                    inm::CLOSE_NOWRITE
+                };
+                self.fsn_file_slow(vfs, path, mask, true, 0);
+            }
+            Fd::Dir {
+                path,
+                open: Some(open),
+                ..
+            } if Arc::strong_count(open) == 1 => {
+                self.fsn_file_slow(vfs, path, inm::CLOSE_NOWRITE, true, 0);
+            }
+            _ => {}
+        }
+    }
+
+    /// [`Self::fsn_fd_closed`] for a caller that doesn't hold the mount
+    /// table (it holds at most `sh`, which sorts before it).
+    #[inline]
+    pub(super) fn fsn_fd_closed_unlocked(&self, cx: &ServiceCtx, fd: &Fd) {
+        if self.fsnotify.active() && matches!(fd, Fd::File { .. } | Fd::Dir { .. }) {
+            let mut vfs = self.vfs_for(cx);
+            self.fsn_fd_closed(&mut vfs, fd);
+        }
+    }
+
+    /// A name was made at `path`: `IN_CREATE` in its directory
+    /// (`fsnotify_create`, `fsnotify_mkdir`).
+    #[inline]
+    pub(super) fn fsn_created(&self, vfs: &mut MountTable, path: &str) {
+        if self.fsnotify.active() {
+            self.fsn_created_slow(vfs, path);
+        }
+    }
+
+    #[cold]
+    fn fsn_created_slow(&self, vfs: &mut MountTable, path: &str) {
+        let Some(dir) = Self::fsn_dir_of(vfs, path) else {
             return;
         };
-        if self.vfs().stat(&abs).is_some() {
-            if flags & O_TRUNC != 0 {
-                self.push(&abs, ev::WRITE | ev::ATTRIB, false);
+        let is_dir = vfs.stat(path).is_some_and(|a| a.kind == NodeKind::Dir);
+        self.host_settle(&[named(Some(&dir))]);
+        let (isdir, link) = if is_dir {
+            (inm::ISDIR, ev::LINK)
+        } else {
+            (0, 0)
+        };
+        self.fsnotify
+            .name_event(&dir, inm::CREATE | isdir, 0, ev::WRITE | link);
+    }
+
+    /// `new` is a new link to the file `old` names (`fsnotify_link`): the
+    /// file's link count changed, and its directory has a new entry.
+    #[inline]
+    pub(super) fn fsn_linked(&self, vfs: &mut MountTable, old: &str, new: &str) {
+        if self.fsnotify.active() {
+            self.fsn_linked_slow(vfs, old, new);
+        }
+    }
+
+    #[cold]
+    fn fsn_linked_slow(&self, vfs: &mut MountTable, old: &str, new: &str) {
+        if let Some(a) = vfs.stat(old) {
+            let node = (a.dev, a.inode);
+            // A file with no name that just got one has it from now on.
+            self.fsnotify.lock().unlinked.remove(&node);
+            let old_dir = Self::fsn_dir_of(vfs, old);
+            self.host_settle(&[Some((node, None)), named(old_dir.as_ref())]);
+            self.fsnotify
+                .inode_event(node, false, inm::ATTRIB, ev::LINK | ev::ATTRIB);
+        }
+        if let Some(dir) = Self::fsn_dir_of(vfs, new) {
+            self.host_settle(&[named(Some(&dir))]);
+            self.fsnotify.name_event(&dir, inm::CREATE, 0, ev::WRITE);
+        }
+    }
+
+    /// The name `path` is about to be removed (`unlink`, `rmdir`): what a
+    /// watcher is told once it is ([`Self::fsn_removed`]).
+    #[inline]
+    pub(super) fn fsn_removing(&self, vfs: &mut MountTable, path: &str) -> Option<Gone> {
+        if !self.fsnotify.active() {
+            return None;
+        }
+        Self::fsn_removing_slow(vfs, path)
+    }
+
+    /// [`Self::fsn_removing`] of a name a task removes while the file is
+    /// open (so that it lives on under a hidden name): the hidden names it
+    /// has already aren't links to Linux, which sees its last link go.
+    pub(super) fn fsn_unlinking(&self, vfs: &mut MountTable, path: &str) -> Option<Gone> {
+        let mut g = self.fsn_removing(vfs, path)?;
+        if !g.last && !g.is_dir {
+            g.last = vfs
+                .stat(path)
+                .is_some_and(|a| a.nlink <= 1 + self.fsn_hidden_names(vfs, g.node));
+        }
+        Some(g)
+    }
+
+    /// How many of `node`'s names are the hidden ones of files unlinked
+    /// while open.
+    fn fsn_hidden_names(&self, vfs: &mut MountTable, node: NodeKey) -> u32 {
+        let orphans = self.orphans.lock().unwrap();
+        orphans
+            .iter()
+            .filter(|o| vfs.stat(o).is_some_and(|a| (a.dev, a.inode) == node))
+            .count() as u32
+    }
+
+    #[cold]
+    fn fsn_removing_slow(vfs: &mut MountTable, path: &str) -> Option<Gone> {
+        let a = vfs.stat(path)?;
+        let orphan = path
+            .rsplit('/')
+            .next()
+            .is_some_and(|n| n.starts_with(ORPHAN_PREFIX));
+        Some(Gone {
+            node: (a.dev, a.inode),
+            is_dir: a.kind == NodeKind::Dir,
+            last: a.nlink <= 1,
+            parent: if orphan {
+                None
+            } else {
+                Self::fsn_dir_of(vfs, path)
+            },
+            orphan,
+        })
+    }
+
+    /// The name [`Self::fsn_removing`] looked at is gone. `kept`: whether
+    /// the file lives on under a hidden name for the descriptors that have
+    /// it open. As `vfs_unlink` and `vfs_rmdir` tell it: the link count
+    /// (`IN_ATTRIB`), the inode's end (`IN_DELETE_SELF`, `IN_IGNORED`) if
+    /// this was its last link and nothing was opened by this name, then the
+    /// directory's `IN_DELETE`.
+    pub(super) fn fsn_removed(&self, gone: Option<Gone>, kept: Kept) {
+        let Some(g) = gone else {
+            return;
+        };
+        self.host_settle(&[Some((g.node, None)), named(g.parent.as_ref())]);
+        if !g.is_dir && !g.orphan {
+            self.fsnotify
+                .inode_event(g.node, false, inm::ATTRIB, ev::DELETE);
+        }
+        if g.is_dir {
+            self.fsnotify.inode_event(g.node, true, 0, ev::DELETE);
+        }
+        if kept == Kept::ByName {
+            if let Some(p) = &g.parent {
+                self.fsnotify.lock().unlinked(g.node, p);
             }
-        } else if flags & O_CREAT != 0 {
-            self.push(parent_of(&abs), ev::WRITE, false);
+        } else if g.is_dir || g.last {
+            self.fsnotify
+                .inode_removed(g.node, g.is_dir, kept == Kept::No);
+        } else if g.orphan {
+            let mut h = self.fsnotify.lock();
+            let node = h.now(g.node);
+            h.unlinked.remove(&node);
+        }
+        if let Some(dir) = &g.parent {
+            let (isdir, link) = if g.is_dir {
+                (inm::ISDIR, ev::LINK)
+            } else {
+                (0, 0)
+            };
+            self.fsnotify
+                .name_event(dir, inm::DELETE | isdir, 0, ev::WRITE | link);
+        }
+    }
+
+    /// `from` is about to be renamed to `to`: what a watcher is told once
+    /// it is ([`Self::fsn_renamed`]). `None` too when both name one file
+    /// (the rename does nothing, and says nothing).
+    #[inline]
+    pub(super) fn fsn_renaming(
+        &self,
+        vfs: &mut MountTable,
+        from: &str,
+        to: &str,
+    ) -> Option<Moving> {
+        if !self.fsnotify.active() {
+            return None;
+        }
+        self.fsn_renaming_slow(vfs, from, to)
+    }
+
+    #[cold]
+    fn fsn_renaming_slow(&self, vfs: &mut MountTable, from: &str, to: &str) -> Option<Moving> {
+        let a = vfs.stat(from)?;
+        let node = (a.dev, a.inode);
+        let target = vfs.stat(to);
+        if target.as_ref().is_some_and(|t| (t.dev, t.inode) == node) {
+            return None;
+        }
+        // (A replaced file's hidden names, if it was unlinked while open,
+        // aren't links to Linux.)
+        let target = target.map(|t| {
+            let key = (t.dev, t.inode);
+            let last = t.nlink <= 1
+                || (t.kind != NodeKind::Dir && t.nlink <= 1 + self.fsn_hidden_names(vfs, key));
+            (key, t.kind == NodeKind::Dir, last)
+        });
+        Some(Moving {
+            node,
+            is_dir: a.kind == NodeKind::Dir,
+            from: Self::fsn_dir_of(vfs, from),
+            to: Self::fsn_dir_of(vfs, to),
+            target,
+        })
+    }
+
+    /// The rename [`Self::fsn_renaming`] looked at is done (`fsnotify_move`):
+    /// `IN_MOVED_FROM` and `IN_MOVED_TO` with one cookie, the replaced
+    /// file's link count, `IN_MOVE_SELF`, and the replaced file's end unless
+    /// it is `kept` by descriptors opened by that name. `exchanged`: the
+    /// two names swapped
+    /// (`RENAME_EXCHANGE`), which is two moves.
+    pub(super) fn fsn_renamed(&self, moving: Option<Moving>, kept: Kept, exchanged: bool) {
+        let Some(m) = moving else {
+            return;
+        };
+        self.host_settle(&[
+            Some((m.node, None)),
+            named(m.from.as_ref()),
+            named(m.to.as_ref()),
+            m.target.map(|t| (t.0, None)),
+        ]);
+        let n = &self.fsnotify;
+        let across = m.from.as_ref().map(|d| d.0) != m.to.as_ref().map(|d| d.0);
+        let moved = |node: NodeKey,
+                     is_dir: bool,
+                     from: &Option<(NodeKey, String)>,
+                     to: &Option<(NodeKey, String)>| {
+            let cookie = n.next_cookie();
+            let isdir = if is_dir { inm::ISDIR } else { 0 };
+            let link = if is_dir && across { ev::LINK } else { 0 };
+            if let Some(d) = from {
+                n.name_event(d, inm::MOVED_FROM | isdir, cookie, ev::WRITE | link);
+            }
+            if let Some(d) = to {
+                let note = if across { ev::WRITE | link } else { 0 };
+                n.name_event(d, inm::MOVED_TO | isdir, cookie, note);
+            }
+            (node, is_dir)
+        };
+        let (node, is_dir) = moved(m.node, m.is_dir, &m.from, &m.to);
+        if exchanged {
+            n.inode_event(node, is_dir, inm::MOVE_SELF, ev::RENAME);
+            if let Some((target, target_dir, _)) = m.target {
+                let (node, is_dir) = moved(target, target_dir, &m.to, &m.from);
+                n.inode_event(node, is_dir, inm::MOVE_SELF, ev::RENAME);
+            }
+            return;
+        }
+        if let Some((target, target_dir, _)) = m.target {
+            n.inode_event(target, target_dir, inm::ATTRIB, ev::DELETE);
+        }
+        n.inode_event(node, is_dir, inm::MOVE_SELF, ev::RENAME);
+        if let Some((target, target_dir, last)) = m.target {
+            if kept == Kept::ByName {
+                if let Some(p) = &m.to {
+                    n.lock().unlinked(target, p);
+                }
+            } else if target_dir || last {
+                n.inode_removed(target, target_dir, kept == Kept::No);
+            }
+        }
+    }
+
+    /// The filesystem mounted at `point` is about to be unmounted: its
+    /// device, to tell its watchers once it is ([`Self::fsn_unmounted`]).
+    #[inline]
+    pub(super) fn fsn_unmounting(&self, vfs: &mut MountTable, point: &str) -> Option<u64> {
+        if !self.fsnotify.active() {
+            return None;
+        }
+        vfs.stat(point).map(|a| a.dev)
+    }
+
+    /// The unmount [`Self::fsn_unmounting`] looked at is done: if that was
+    /// the filesystem's last mount, its watches hear `IN_UNMOUNT` and end.
+    pub(super) fn fsn_unmounted(&self, vfs: &mut MountTable, dev: Option<u64>) {
+        if let Some(dev) = dev
+            && !vfs.dev_mounted(dev)
+        {
+            self.fsnotify.unmounted(dev);
         }
     }
 }
@@ -415,6 +1452,10 @@ impl Changes<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dir(n: u64, name: &str) -> (NodeKey, String) {
+        ((1, n), name.to_owned())
+    }
 
     #[test]
     fn watches_see_what_is_posted_to_their_node() {
@@ -424,10 +1465,8 @@ mod tests {
         let other = n.watch((1, 3));
         w.wake_too(FutexKey::Shared(7));
         assert!(n.active());
-        assert_eq!(
-            n.post((1, 2), ev::WRITE | ev::EXTEND),
-            [FutexKey::Shared(7)]
-        );
+        n.inode_event((1, 2), false, 0, ev::WRITE | ev::EXTEND);
+        assert_eq!(n.lock().wakes, [FutexKey::Shared(7)]);
         assert_eq!(w.pending(ev::WRITE), ev::WRITE);
         assert_eq!(w.take(ev::WRITE | ev::DELETE), ev::WRITE);
         assert_eq!(w.take(ev::WRITE), 0);
@@ -435,8 +1474,168 @@ mod tests {
         assert_eq!(other.pending(!0), 0);
         drop((w, other));
         assert!(!n.active(), "dropping the watches switches off tracking");
-        assert_eq!(n.post((1, 2), ev::DELETE), []);
-        assert_eq!(n.post((1, 3), ev::DELETE), []);
+        n.inode_event((1, 2), false, 0, ev::DELETE);
         assert!(!n.active(), "nothing watches any more");
+    }
+
+    #[test]
+    fn a_kqueue_watch_hears_of_growth_only_when_the_file_grew() {
+        let n = FsNotify::default();
+        n.lock().sizes.insert((1, 2), 10);
+        let w = n.watch((1, 2));
+        let file = |size| Subject {
+            node: (1, 2),
+            is_dir: false,
+            special: false,
+            size,
+            parent: None,
+            unlinked: false,
+        };
+        n.file_event(&file(10), inm::MODIFY, true, ev::WRITE);
+        assert_eq!(w.take(!0), ev::WRITE);
+        n.file_event(&file(12), inm::MODIFY, true, ev::WRITE);
+        assert_eq!(w.take(!0), ev::WRITE | ev::EXTEND);
+        n.file_event(&file(3), inm::MODIFY, false, ev::WRITE | ev::ATTRIB);
+        assert_eq!(w.take(!0), ev::WRITE | ev::ATTRIB);
+    }
+
+    fn events(n: &FsNotify, id: u64) -> Vec<(i32, u32, Option<String>)> {
+        let mut h = n.lock();
+        let g = h.groups.get_mut(&id).unwrap();
+        std::iter::from_fn(|| g.pop())
+            .map(|e| (e.wd, e.mask, e.name.map(String::from)))
+            .collect()
+    }
+
+    #[test]
+    fn inotify_watches_number_merge_overflow_and_end_as_linux_does() {
+        let n = FsNotify::default();
+        n.max_queued_events.store(3, Ordering::Relaxed);
+        let id = n.new_group(1000).unwrap();
+        let add = |node, arg| n.add_watch(id, (1, node), false, arg, WatchPath::default());
+        assert_eq!(add(10, inm::ALL_EVENTS), Ok(1));
+        assert_eq!(add(11, inm::MODIFY), Ok(2));
+        assert_eq!(add(10, inm::MODIFY), Ok(1), "the same node, the same watch");
+        assert_eq!(
+            add(10, inm::MODIFY | inm::MASK_CREATE),
+            Err(WatchError::Exists)
+        );
+        assert!(n.rm_watch(id, 2));
+        assert!(!n.rm_watch(id, 2));
+        assert_eq!(add(11, inm::MODIFY), Ok(3), "descriptors aren't reused");
+        assert_eq!(events(&n, id), [(2, inm::IGNORED, None)]);
+
+        // The replaced mask asks for modifications only.
+        n.inode_event((1, 10), false, inm::ATTRIB, 0);
+        n.name_event(&dir(10, "a"), inm::CREATE, 0, 0);
+        assert_eq!(events(&n, id), []);
+        assert_eq!(add(10, inm::CREATE | inm::MASK_ADD), Ok(1));
+        // Twice the same event is one; a third after another isn't.
+        n.name_event(&dir(10, "a"), inm::CREATE, 0, 0);
+        n.name_event(&dir(10, "a"), inm::CREATE, 0, 0);
+        n.name_event(&dir(10, "b"), inm::CREATE, 0, 0);
+        n.name_event(&dir(10, "a"), inm::CREATE, 0, 0);
+        // The queue holds three: the next is the overflow, once.
+        n.name_event(&dir(10, "c"), inm::CREATE, 0, 0);
+        n.name_event(&dir(10, "d"), inm::CREATE, 0, 0);
+        assert_eq!(
+            events(&n, id),
+            [
+                (1, inm::CREATE, Some("a".into())),
+                (1, inm::CREATE, Some("b".into())),
+                (1, inm::CREATE, Some("a".into())),
+                (-1, inm::Q_OVERFLOW, None),
+            ]
+        );
+
+        // A one-shot watch ends with its first event; a deleted inode's
+        // watches end with it.
+        assert_eq!(add(12, inm::MODIFY | inm::ONESHOT), Ok(4));
+        n.inode_event((1, 12), false, inm::MODIFY, 0);
+        n.inode_event((1, 12), false, inm::MODIFY, 0);
+        n.inode_removed((1, 11), false, true);
+        assert_eq!(
+            events(&n, id),
+            [
+                (4, inm::MODIFY, None),
+                (4, inm::IGNORED, None),
+                (3, inm::IGNORED, None),
+            ]
+        );
+        assert!(n.active());
+        n.close_group(id);
+        assert!(!n.active(), "closing the instance ends its watches");
+    }
+
+    #[test]
+    fn users_have_their_own_instances_and_watches() {
+        let n = FsNotify::default();
+        n.max_user_instances.store(1, Ordering::Relaxed);
+        n.max_user_watches.store(1, Ordering::Relaxed);
+        let a = n.new_group(1).unwrap();
+        assert_eq!(n.new_group(1), None);
+        let b = n.new_group(2).unwrap();
+        let add = |id, node| n.add_watch(id, (1, node), false, inm::MODIFY, WatchPath::default());
+        assert_eq!(add(a, 5), Ok(1));
+        assert_eq!(add(a, 6), Err(WatchError::NoSpace));
+        assert_eq!(add(b, 5), Ok(1));
+        n.close_group(a);
+        let a = n.new_group(1).unwrap();
+        assert_eq!(add(a, 6), Ok(1), "closing gave the user's watches back");
+    }
+
+    #[test]
+    fn a_file_event_goes_to_its_directory_by_name_and_follows_a_copy_up() {
+        let n = FsNotify::default();
+        let id = n.new_group(0).unwrap();
+        let add = |node, arg| n.add_watch(id, (1, node), node == 20, arg, WatchPath::default());
+        assert_eq!(add(20, inm::ALL_EVENTS | inm::EXCL_UNLINK), Ok(1));
+        assert_eq!(add(21, inm::ALL_EVENTS), Ok(2));
+        let file = |node, unlinked| Subject {
+            node: (1, node),
+            is_dir: false,
+            special: false,
+            size: 0,
+            parent: Some(dir(20, "f")),
+            unlinked,
+        };
+        n.file_event(&file(21, false), inm::MODIFY, true, 0);
+        // An overlay copied both up.
+        n.node_moved(1, 20, 120);
+        n.node_moved(1, 21, 121);
+        n.file_event(&file(21, false), inm::MODIFY, true, 0);
+        let mut moved = file(121, true);
+        moved.parent = Some(dir(120, "f"));
+        n.file_event(&moved, inm::OPEN, true, 0);
+        n.file_event(&moved, inm::ATTRIB, false, 0);
+        assert_eq!(
+            events(&n, id),
+            [
+                (1, inm::MODIFY, Some("f".into())),
+                (2, inm::MODIFY, None),
+                // By the numbers they had when the call looked them up.
+                (1, inm::MODIFY, Some("f".into())),
+                (2, inm::MODIFY, None),
+                // Unlinked: the directory's `IN_EXCL_UNLINK` watch hears
+                // nothing of what goes through its descriptors.
+                (2, inm::OPEN, None),
+                (1, inm::ATTRIB, Some("f".into())),
+                (2, inm::ATTRIB, None),
+            ]
+        );
+        n.unmounted(1);
+        let mut ended = events(&n, id);
+        ended.sort();
+        assert_eq!(
+            ended,
+            [
+                (1, inm::IGNORED, None),
+                // (As `fsnotify_inode` says it of a directory.)
+                (1, inm::UNMOUNT | inm::ISDIR, None),
+                (2, inm::UNMOUNT, None),
+                (2, inm::IGNORED, None),
+            ]
+        );
+        assert!(!n.active());
     }
 }

@@ -65,6 +65,10 @@ impl<F: MountFs> MountFs for ReadOnly<F> {
     fn own_dev(&self) -> Option<u64> {
         self.0.own_dev()
     }
+    #[cfg(any(target_os = "linux", nixvm_linux))]
+    fn host_handle(&mut self, rel: &str) -> Option<std::os::fd::OwnedFd> {
+        self.0.host_handle(rel)
+    }
     fn data_dev(&mut self, rel: &str) -> Option<u64> {
         self.0.data_dev(rel)
     }
@@ -177,6 +181,13 @@ impl<F: MountFs> MountFs for Shared<F> {
     }
     fn own_dev(&self) -> Option<u64> {
         self.lock().own_dev()
+    }
+    fn attach_node_moves(&mut self, dev: u64, moves: &Arc<dyn super::NodeMoves>) {
+        self.lock().attach_node_moves(dev, moves);
+    }
+    #[cfg(any(target_os = "linux", nixvm_linux))]
+    fn host_handle(&mut self, rel: &str) -> Option<std::os::fd::OwnedFd> {
+        self.lock().host_handle(rel)
     }
     fn data_dev(&mut self, rel: &str) -> Option<u64> {
         self.lock().data_dev(rel)

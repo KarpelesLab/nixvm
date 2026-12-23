@@ -21,6 +21,7 @@
 //! mid-slice on another CPU (their table checked out) aren't repointed — a
 //! narrow SMP window where the old behavior remains.
 
+use super::fsnotify::Kept;
 use super::{Fd, Kernel, ServiceCtx, Shared, err, io_errno, read_path};
 use crate::abi::errno::Errno;
 use crate::fs::{MountTable, NodeKind};
@@ -103,10 +104,24 @@ impl Kernel {
     /// Does any descriptor — the caller's or a checked-in table's — name
     /// `path` (or a path under it)?
     fn path_is_open(&self, sh: &Shared, cx: &ServiceCtx, vfs: &mut MountTable, path: &str) -> bool {
+        Self::named_open(sh, cx, path) || self.pinned(vfs, path)
+    }
+
+    /// Does a descriptor in reach name `path` (or a path under it): was it
+    /// opened by this name, not another of the file's?
+    fn named_open(sh: &Shared, cx: &ServiceCtx, path: &str) -> bool {
         let hit = |f: &Fd| matches!(f, Fd::File { path: p, .. } | Fd::Dir { path: p, .. } if names(p, path));
-        cx.cur.fds.values().any(hit)
-            || sh.file_tables.iter().flatten().any(|t| t.values().any(hit))
-            || self.pinned(vfs, path)
+        cx.cur.fds.values().any(hit) || sh.file_tables.iter().flatten().any(|t| t.values().any(hit))
+    }
+
+    /// What a watcher of a file kept under a hidden name is told of its
+    /// name going: see [`Kept`].
+    fn kept(sh: &Shared, cx: &ServiceCtx, path: &str) -> Kept {
+        if Self::named_open(sh, cx, path) {
+            Kept::ByName
+        } else {
+            Kept::Elsewhere
+        }
     }
 
     /// Repoint every descriptor naming `from` (or a path under it) at `to`.
@@ -140,7 +155,11 @@ impl Kernel {
             if self.path_is_open(sh, cx, vfs, o) {
                 true
             } else {
-                let _ = vfs.unlink(o);
+                // Its last descriptor is closed: the inode goes now.
+                let gone = self.fsn_removing(vfs, o);
+                if vfs.unlink(o).is_ok() {
+                    self.fsn_removed(gone, Kept::No);
+                }
                 false
             }
         });
@@ -187,10 +206,14 @@ impl Kernel {
         }
         let is_file = vfs.stat(&abs).is_some_and(|a| a.kind != NodeKind::Dir);
         if is_file && self.path_is_open(sh, cx, vfs, &abs) {
+            let gone = self.fsn_unlinking(vfs, &abs);
+            let kept = Self::kept(sh, cx, &abs);
             return match self.orphan_move(vfs, &abs) {
                 Ok(hidden) => {
                     Self::repoint(sh, cx, &abs, &hidden);
                     self.orphans.lock().unwrap().insert(hidden);
+                    // Its name is gone; the inode isn't until its last close.
+                    self.fsn_removed(gone, kept);
                     0
                 }
                 Err(e) => io_errno(&e),
@@ -231,6 +254,8 @@ impl Kernel {
         if let Some(e) = Self::rename_with_slash(vfs, (&old, &from), (&new, &to), flags) {
             return e;
         }
+        // What watchers are told once it's done.
+        let moving = self.fsn_renaming(vfs, &from, &to);
         if from == to || flags & RENAME_EXCHANGE != 0 {
             let r = self.sys_renameat(vfs, cx, olddirfd, oldptr, newdirfd, newptr, flags, mem);
             if r == 0 && flags & RENAME_EXCHANGE != 0 {
@@ -239,22 +264,28 @@ impl Kernel {
                 Self::repoint(sh, cx, &from, &tmp);
                 Self::repoint(sh, cx, &to, &from);
                 Self::repoint(sh, cx, &tmp, &to);
+                self.fsn_renamed(moving, Kept::No, true);
             }
             return r;
         }
         // An open, non-directory target being replaced: keep it as an orphan.
+        let mut kept_open = Kept::No;
         if flags & RENAME_NOREPLACE == 0
             && vfs.stat(&to).is_some_and(|a| a.kind != NodeKind::Dir)
             && vfs.stat(&from).is_some_and(|a| a.kind != NodeKind::Dir)
             && self.path_is_open(sh, cx, vfs, &to)
-            && let Ok(hidden) = self.orphan_move(vfs, &to)
         {
-            Self::repoint(sh, cx, &to, &hidden);
-            self.orphans.lock().unwrap().insert(hidden);
+            let kept = Self::kept(sh, cx, &to);
+            if let Ok(hidden) = self.orphan_move(vfs, &to) {
+                Self::repoint(sh, cx, &to, &hidden);
+                self.orphans.lock().unwrap().insert(hidden);
+                kept_open = kept;
+            }
         }
         let r = self.sys_renameat(vfs, cx, olddirfd, oldptr, newdirfd, newptr, flags, mem);
         if r == 0 {
             Self::repoint(sh, cx, &from, &to);
+            self.fsn_renamed(moving, kept_open, false);
         }
         r
     }
@@ -280,6 +311,7 @@ impl Kernel {
         Some(match vfs.rename(old_abs, new_abs) {
             Ok(()) => {
                 orphans.remove(old_abs);
+                self.fsn_linked(vfs, new_abs, new_abs);
                 // Only the caller's own table is reachable on this (vfs-only)
                 // path; the orphan was this process's to begin with.
                 let open: Vec<i32> = cx.cur.fds.iter().map(|(n, _)| n).collect();

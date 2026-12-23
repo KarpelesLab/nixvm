@@ -549,7 +549,7 @@ impl Kernel {
                     }
                     Fd::Dir { .. } => o_directory | o_largefile,
                     Fd::PipeRead(_, Some(o)) if o.rdwr() => O_RDWR,
-                    Fd::PipeRead(..) => 0,
+                    Fd::PipeRead(..) | Fd::Inotify(_) => 0,
                     Fd::PipeWrite(..) => O_WRONLY,
                     Fd::Mqueue { flags, .. } => (*flags & 3) as i64,
                     _ => O_RDWR,

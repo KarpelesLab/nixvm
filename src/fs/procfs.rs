@@ -831,6 +831,14 @@ pub struct ProcData {
     /// `sys/vm/mmap_min_addr`; `None` until the kernel has said (Linux's
     /// default is shown then).
     pub mmap_min_addr: Option<u64>,
+    /// `sys/fs/inotify/`'s `max_user_watches`, `max_user_instances` and
+    /// `max_queued_events`, in that order; `None` until the kernel has said
+    /// (the defaults are shown then).
+    pub inotify_limits: Option<[u64; 3]>,
+    /// What a descriptor's `self/fdinfo/<n>` says after the lines every
+    /// descriptor has (an inotify instance's watches), for those that say
+    /// anything: `(fd number, lines)`.
+    pub fdinfo: Vec<(u32, String)>,
     /// The reader's `CLOCK_BOOTTIME` (in its time namespace), for `uptime`;
     /// `None` until the kernel has said (zero is shown then).
     pub uptime: Option<std::time::Duration>,
@@ -880,6 +888,8 @@ impl Default for ProcData {
             cpu: crate::vcpu::CpuFeatures::INTERP,
             seccomp_logged: None,
             mmap_min_addr: None,
+            inotify_limits: None,
+            fdinfo: Vec::new(),
             syscall: String::new(),
             uptime: None,
             btime: None,
@@ -939,6 +949,10 @@ pub struct ProcSelf {
     pub seccomp_logged: Option<String>,
     /// `sys/vm/mmap_min_addr`.
     pub mmap_min_addr: Option<u64>,
+    /// `sys/fs/inotify/`'s limits (see [`ProcData`]).
+    pub inotify_limits: Option<[u64; 3]>,
+    /// Descriptors' own `self/fdinfo/<n>` lines (see [`ProcData`]).
+    pub fdinfo: Vec<(u32, String)>,
     /// Body of `self/maps`; empty for the fixed text.
     pub maps: String,
     /// `uptime` and `stat`'s `btime` (see [`ProcData`]).
@@ -1047,6 +1061,8 @@ impl ProcFs {
         d.syscall = live.syscall;
         d.seccomp_logged = live.seccomp_logged;
         d.mmap_min_addr = live.mmap_min_addr;
+        d.inotify_limits = live.inotify_limits;
+        d.fdinfo = live.fdinfo;
         d.uptime = live.uptime;
         d.btime = live.btime;
         // (Only rendered when a maps file is opened: kept until the next one.)
@@ -1211,6 +1227,21 @@ impl ProcFs {
                 let v = self.data.mmap_min_addr.unwrap_or_default();
                 return Some(format!("{v}\n").into_bytes());
             }
+            "sys/fs/inotify/max_user_watches"
+            | "sys/user/max_inotify_watches"
+            | "sys/fs/inotify/max_user_instances"
+            | "sys/user/max_inotify_instances"
+            | "sys/fs/inotify/max_queued_events"
+                if self.data.inotify_limits.is_some() =>
+            {
+                let [watches, instances, events] = self.data.inotify_limits.unwrap_or_default();
+                let v = match rel.rsplit('/').next() {
+                    Some("max_user_watches" | "max_inotify_watches") => watches,
+                    Some("max_queued_events") => events,
+                    _ => instances,
+                };
+                return Some(format!("{v}\n").into_bytes());
+            }
             "sys/kernel/domainname" if !self.data.domainname.is_empty() => {
                 return Some(format!("{}\n", self.data.domainname).into_bytes());
             }
@@ -1294,7 +1325,13 @@ impl ProcFs {
                 .and_then(|n| n.parse::<u32>().ok())
                 .is_some_and(|n| self.fd_target(n).is_some()) =>
             {
-                "pos:\t0\nflags:\t02000002\nmnt_id:\t1\nino:\t0\n".to_string()
+                let own = rel
+                    .rsplit('/')
+                    .next()
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .and_then(|n| d.fdinfo.iter().find(|(fd, _)| *fd == n))
+                    .map_or("", |(_, lines)| lines.as_str());
+                format!("pos:\t0\nflags:\t02000002\nmnt_id:\t1\nino:\t0\n{own}")
             }
             "self/status" => {
                 let ids = if d.status_ids.is_empty() {
@@ -2345,6 +2382,8 @@ mod tests {
             syscall: String::new(),
             seccomp_logged: None,
             mmap_min_addr: None,
+            inotify_limits: None,
+            fdinfo: Vec::new(),
             uptime: None,
             btime: None,
         }
@@ -2512,6 +2551,8 @@ mod tests {
             syscall: String::new(),
             seccomp_logged: None,
             mmap_min_addr: None,
+            inotify_limits: None,
+            fdinfo: Vec::new(),
             maps: String::new(),
             uptime: None,
             btime: None,

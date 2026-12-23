@@ -44,6 +44,8 @@ MachineImage 41 timerfds
 MachineImage 42 signalfds
 MachineImage 43 pidfds
 MachineImage 44 epolls
+MachineImage 46 inotify_limits
+MachineImage 47 inotifies
 MachineImage 48 fifo_opens
 MachineImage 49 ptys
 MachineImage 50 stdin_unread

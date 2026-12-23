@@ -342,7 +342,10 @@ impl Kernel {
             return err(Errno::ENODATA);
         }
         match vfs.setxattr(&path, &name, &bytes) {
-            Ok(()) => 0,
+            Ok(()) => {
+                self.fsn_attrib(vfs, &path);
+                0
+            }
             Err(e) => io_errno(&e),
         }
     }
@@ -415,7 +418,10 @@ impl Kernel {
             return err(Errno::EPERM);
         }
         match vfs.removexattr(&path, &name) {
-            Ok(()) => 0,
+            Ok(()) => {
+                self.fsn_attrib(vfs, &path);
+                0
+            }
             Err(e) => io_errno(&e),
         }
     }

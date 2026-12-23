@@ -47,12 +47,11 @@ pub mod evdev;
 mod fcntl;
 mod fd;
 mod fs_ext;
-// Generic (inotify can use it too), but only `EVFILT_VNODE` watches yet.
-#[cfg(feature = "darwin")]
 mod fsnotify;
 mod futex;
 mod hostio;
 mod hwbp;
+mod inotify;
 mod ipc;
 pub mod kms;
 mod mem_syscalls;
@@ -114,7 +113,7 @@ pub trait Service: Send {
     fn service(&mut self, kernel: &Kernel);
 }
 use net::Net;
-use poll::{EventFdInst, PidfdInst, PollFds};
+use poll::{PidfdInst, PollFds};
 
 /// The most one `read`/`write` transfers (`MAX_RW_COUNT`, `INT_MAX` rounded
 /// down to a page); larger requests are short transfers, as on Linux.
@@ -2270,9 +2269,9 @@ pub struct Kernel {
     /// The VM's bootstrap port and named services.
     #[cfg(feature = "darwin")]
     darwin_bootstrap: std::sync::OnceLock<darwin::bootstrap::Bootstrap>,
-    /// Who watches which filesystem nodes for changes (`EVFILT_VNODE`).
-    #[cfg(feature = "darwin")]
-    fsnotify: fsnotify::FsNotify,
+    /// Who watches which filesystem nodes for changes (inotify,
+    /// `EVFILT_VNODE`), and what they were told. Its lock is a leaf.
+    fsnotify: Arc<fsnotify::FsNotify>,
     /// Which files some open file description is of (see
     /// [`orphan::OpenPin`]), by identity. A leaf lock.
     open_pins: Mutex<BTreeMap<(String, u64), std::sync::Weak<orphan::OpenPin>>>,
@@ -2894,6 +2893,10 @@ impl Kernel {
         let store: Arc<dyn crate::fs::PageStore> = shm.clone();
         mounts.attach_pages(&store);
         mounts.mount_global(Box::new(crate::fs::TmpFs::shmem()));
+        // A watch is on an inode: a filesystem that gives a node another
+        // one (an overlay's copy-up) says so.
+        let fsnotify = Arc::new(fsnotify::FsNotify::default());
+        mounts.attach_node_moves(fsnotify.clone());
         let pids = Arc::new(Mutex::new(pidns::PidNamespaces::default()));
         let users = Arc::new(Mutex::new(userns::UserNamespaces::default()));
         // The hierarchy a `cgroup2` mount made before the kernel shows, if any.
@@ -2989,8 +2992,7 @@ impl Kernel {
             darwin_nanotime: std::sync::OnceLock::new(),
             #[cfg(feature = "darwin")]
             darwin_bootstrap: std::sync::OnceLock::new(),
-            #[cfg(feature = "darwin")]
-            fsnotify: fsnotify::FsNotify::default(),
+            fsnotify,
             open_pins: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(fcntl::FileLocks::default()),
             snap,
@@ -3370,6 +3372,7 @@ impl Kernel {
     fn host_polled_io(&self) -> bool {
         self.has_services.load(std::sync::atomic::Ordering::Relaxed)
             || self.net.lock().unwrap().has_pending_host_io()
+            || self.host_watches()
     }
 
     /// The part of [`Kernel::host_io_pending`] the scheduler can wait on
@@ -4151,14 +4154,6 @@ impl Kernel {
                 } else {
                     None
                 };
-                // While anything watches files for changes: what this call
-                // will change if it succeeds.
-                #[cfg(feature = "darwin")]
-                let changes = if verdict.is_none() && ia32.is_none() && arm.is_none() {
-                    self.fsnotify_before(cx, sys, &args, mem)
-                } else {
-                    Vec::new()
-                };
                 let t0 = stats::start();
                 let mut ret = match (verdict, ia32, arm) {
                     (Some(r), _, _) => r,
@@ -4169,8 +4164,8 @@ impl Kernel {
                     (None, _, _) => self.dispatch(cx, sys, raw, &args, vcpu, mem),
                 };
                 stats::syscall(raw, t0);
-                #[cfg(feature = "darwin")]
-                self.fsnotify_after(cx, sys, changes, ret);
+                // What the call changed in files something waits on.
+                self.fsnotify_flush();
                 // A sleep that `restart_syscall` resumes: the call to run again.
                 if let Some(b) = cx.cur.restart_block.as_mut()
                     && b.call.is_none()
@@ -5437,6 +5432,7 @@ impl Kernel {
                 seccomp::release(&mut cx.cur);
                 for fd in cx.cur.fds.drain() {
                     self.bump_pipe(&fd, false);
+                    self.fsn_fd_closed_unlocked(&cx, &fd);
                 }
             }
             if rt_priority(&cx.cur).is_some() {
@@ -6058,6 +6054,16 @@ impl Kernel {
                 let mut pipes = self.pipes.lock().unwrap();
                 self.sys_pipe2(&mut pipes, cx, args[0], 0, mem)
             }
+            // inotify: an instance and its watches live behind the
+            // notification core's own (leaf) lock; adding a watch looks its
+            // path up, under `vfs`.
+            Sysno::InotifyInit1 => self.sys_inotify_init1(cx, args[0]),
+            Sysno::InotifyInit => self.sys_inotify_init1(cx, 0),
+            Sysno::InotifyRmWatch => self.sys_inotify_rm_watch(cx, args[0], args[1]),
+            Sysno::InotifyAddWatch => {
+                let mut vfs = self.vfs_for(cx);
+                self.sys_inotify_add_watch(&mut vfs, cx, args[0], args[1], args[2], mem)
+            }
             // pollfds-only: the pure eventfd/timerfd/epoll-setup syscalls, holding
             // ONLY `pollfds` (the innermost/last lock) via `dispatch_pollfds` —
             // no sh, no vfs, no net, no pipes may be taken below it.
@@ -6069,8 +6075,6 @@ impl Kernel {
             | Sysno::EpollCreate
             | Sysno::EpollCreate1
             | Sysno::EpollCtl
-            | Sysno::InotifyInit1
-            | Sysno::InotifyInit
             | Sysno::Signalfd4
             | Sysno::Signalfd
             | Sysno::MqOpen
@@ -6174,10 +6178,6 @@ impl Kernel {
             Sysno::TimerfdGettime => self.sys_timerfd_gettime(pf, cx, args[0], args[1], mem),
             Sysno::EpollCreate | Sysno::EpollCreate1 => self.sys_epoll_create1(pf, cx, args[0]),
             Sysno::EpollCtl => self.sys_epoll_ctl(pf, cx, args[0], args[1], args[2], args[3], mem),
-            // inotify gets an eventfd-backed descriptor that never becomes
-            // readable (no filesystem events delivered — a safe degradation).
-            Sysno::InotifyInit1 => self.sys_inotify_init1(pf, cx, args[0]),
-            Sysno::InotifyInit => self.sys_inotify_init1(pf, cx, 0),
             // signalfd4(fd, mask, sizemask, flags): a real signal-reading fd. The
             // `fd` is a 32-bit int (`-1` = create), read via `as i32`.
             Sysno::Signalfd4 => {
@@ -6247,13 +6247,31 @@ impl Kernel {
                 )
             }
             Sysno::Lseek => self.sys_lseek(vfs, cx, args[0], args[1] as i64, args[2]),
-            Sysno::Pread64 => self.sys_pread(vfs, cx, args[0], args[1], args[2], args[3], mem),
-            Sysno::Pwrite64 => self.sys_pwrite(vfs, cx, args[0], args[1], args[2], args[3], mem),
+            Sysno::Pread64 => {
+                let r = self.sys_pread(vfs, cx, args[0], args[1], args[2], args[3], mem);
+                if r > 0 {
+                    self.fsn_access_fd(vfs, cx, args[0]);
+                }
+                r
+            }
+            Sysno::Pwrite64 => {
+                let r = self.sys_pwrite(vfs, cx, args[0], args[1], args[2], args[3], mem);
+                if r > 0 {
+                    self.fsn_modify_fd(vfs, cx, args[0]);
+                }
+                r
+            }
             Sysno::Preadv => self.sys_preadv(vfs, cx, args[0], args[1], args[2], args[3], mem),
             Sysno::Pwritev => self.sys_pwritev(vfs, cx, args[0], args[1], args[2], args[3], mem),
             Sysno::Ftruncate => self.sys_ftruncate(vfs, cx, args[0], args[1]),
             Sysno::Truncate => self.sys_truncate(vfs, cx, args[0], args[1], mem),
-            Sysno::Fallocate => self.sys_fallocate(vfs, cx, args[0], args[1], args[2], args[3]),
+            Sysno::Fallocate => {
+                let r = self.sys_fallocate(vfs, cx, args[0], args[1], args[2], args[3]);
+                if r == 0 {
+                    self.fsn_modify_fd(vfs, cx, args[0]);
+                }
+                r
+            }
             Sysno::CopyFileRange => self.sys_copy_file_range(vfs, cx, args, mem),
             Sysno::Link => self.sys_linkat(vfs, cx, AT_FDCWD, args[0], AT_FDCWD, args[1], 0, mem),
             Sysno::Linkat => self.sys_linkat(
@@ -6298,10 +6316,15 @@ impl Kernel {
                     mem,
                 )
             }
-            Sysno::Getdents64 => {
-                self.sys_getdents64(vfs, cx, args[0], args[1], args[2], false, mem)
+            Sysno::Getdents64 | Sysno::Getdents => {
+                let legacy = sys == Sysno::Getdents;
+                let r = self.sys_getdents64(vfs, cx, args[0], args[1], args[2], legacy, mem);
+                // Listing a directory is an access to it, at its end too.
+                if r >= 0 {
+                    self.fsn_access_fd(vfs, cx, args[0]);
+                }
+                r
             }
-            Sysno::Getdents => self.sys_getdents64(vfs, cx, args[0], args[1], args[2], true, mem),
             Sysno::Chdir => self.sys_chdir(vfs, cx, args[0], mem),
             Sysno::Fchdir => self.sys_fchdir(vfs, cx, args[0]),
             Sysno::Statfs => self.sys_statfs(vfs, cx, args[0], args[1], mem),
@@ -6622,6 +6645,7 @@ impl Kernel {
                 let r = self.sys_close(cx, args[0] as i32);
                 if let Some(f) = closed {
                     self.release_fd_locks(sh, cx, &f);
+                    self.fsn_fd_closed_unlocked(cx, &f);
                 }
                 self.reap_orphans_locked(sh, cx);
                 r
@@ -6678,9 +6702,6 @@ impl Kernel {
                 vcpu,
                 mem,
             ),
-            // A watch descriptor the guest can pass to inotify_rm_watch (which
-            // is a no-op in the always-succeed group below).
-            Sysno::InotifyAddWatch => 1,
             // restart_syscall resumes a sleep (see `sys_restart_syscall`,
             // before the locks); with nothing to resume, it fails.
             Sysno::RestartSyscall => err(Errno::EINTR),
@@ -6994,7 +7015,6 @@ impl Kernel {
                 0
             }
             Sysno::Bpf => self.device_bpf(cx, args, mem),
-            Sysno::InotifyRmWatch => 0,
             Sysno::Setgroups => self.sys_setgroups(cx, args[0], args[1], mem),
             Sysno::Getgroups => self.sys_getgroups(cx, args[0], args[1], mem),
             Sysno::Syslog => self.sys_syslog(cx, args[0], args[1], args[2], mem),
@@ -7948,6 +7968,7 @@ impl Kernel {
         for fd in cx.cur.fds.close_cloexec() {
             self.bump_pipe(&fd, false);
             self.release_fd_locks_with(sh, cx, vfs, &fd);
+            self.fsn_fd_closed(vfs, &fd);
         }
         self.reap_orphans(sh, cx, vfs);
         // POSIX timers are destroyed by execve (an ITIMER_REAL survives it), as
@@ -8603,6 +8624,7 @@ impl Kernel {
                 let _ = self.sys_close(cx, n);
                 if let Some(f) = closed {
                     self.release_fd_locks(sh, cx, &f);
+                    self.fsn_fd_closed_unlocked(cx, &f);
                 }
             }
         }
@@ -8783,29 +8805,6 @@ impl Kernel {
         i64::from(fd)
     }
 
-    /// `inotify_init1(flags)` stub — an eventfd-backed descriptor that is always
-    /// empty (no filesystem events are delivered). Programs get a valid fd and
-    /// simply never see events, a safe degradation for optional watching.
-    ///
-    /// `IN_NONBLOCK` must be honored: the fd never becomes readable, so a
-    /// *blocking* `read` on it would park forever — and for a single-threaded
-    /// watcher that is the whole VM, tripping the deadlock detector. A
-    /// non-blocking reader instead gets `EAGAIN`, which is exactly how `fs.watch`
-    /// / chokidar / Bun drive an inotify fd (non-blocking + epoll/poll).
-    #[allow(clippy::unused_self)]
-    fn sys_inotify_init1(&self, pf: &mut PollFds, cx: &mut ServiceCtx, flags: u64) -> i64 {
-        const IN_NONBLOCK: u64 = 0o4000; // == O_NONBLOCK
-        const IN_CLOEXEC: u64 = 0o2000000; // == O_CLOEXEC
-        let idx = pf.eventfds.len();
-        pf.eventfds.push(EventFdInst::inotify_stub());
-        if flags & IN_NONBLOCK != 0 {
-            pf.set_nonblock(&Fd::Eventfd(idx), true);
-        }
-        let fd = cx.cur.fds.alloc(Fd::Eventfd(idx));
-        cx.cur.fds.set_cloexec(fd, flags & IN_CLOEXEC != 0);
-        i64::from(fd)
-    }
-
     /// `exit` — terminate just this task: run its `CLONE_CHILD_CLEARTID`
     /// notification (so a joiner wakes), close its fds (so pipe peers see EOF),
     /// and become a zombie until reaped.
@@ -8883,6 +8882,7 @@ impl Kernel {
             for fd in cx.cur.fds.drain() {
                 self.bump_pipe(&fd, false);
                 self.release_fd_locks(sh, cx, &fd);
+                self.fsn_fd_closed_unlocked(cx, &fd);
             }
             self.reap_orphans_locked(sh, cx);
         }
@@ -9182,6 +9182,7 @@ impl Kernel {
         }
         for fd in to_close {
             self.bump_pipe(&fd, false);
+            self.fsn_fd_closed_unlocked(cx, &fd);
         }
         // A session leader's terminal is hung up (`ctty`).
         self.session_leader_exit(sh, cx);
@@ -9230,6 +9231,9 @@ impl Kernel {
                 let resync = cgroup_file.filter(|(_, f)| Self::is_cgroup_sched_file(f));
                 let mut vfs = self.vfs_for(cx);
                 let r = self.write_file_fd(&mut vfs, cx, fd, buf, count, mem);
+                if r > 0 {
+                    self.fsn_modify_fd(&mut vfs, cx, fd);
+                }
                 drop(vfs);
                 // A cgroup's settings or controllers changed: its tasks take
                 // them on now.
@@ -9557,7 +9561,11 @@ impl Kernel {
         match cx.cur.fds.get(fd as i32) {
             Some(Fd::File { .. }) => {
                 let mut vfs = self.vfs_for(cx);
-                self.read_file_fd(&mut vfs, cx, fd, buf, count, mem)
+                let r = self.read_file_fd(&mut vfs, cx, fd, buf, count, mem);
+                if r > 0 {
+                    self.fsn_access_fd(&mut vfs, cx, fd);
+                }
+                r
             }
             Some(Fd::Socket { .. }) => {
                 let mut net = self.net.lock().unwrap();
@@ -9571,6 +9579,10 @@ impl Kernel {
             Some(Fd::Eventfd(..) | Fd::Timerfd(..) | Fd::Signalfd(..)) => {
                 let mut pf = self.pollfds.lock().unwrap();
                 self.read_pollfd_fd(&mut pf, cx, fd, buf, count, mem)
+            }
+            Some(Fd::Inotify(file)) => {
+                let file = Arc::clone(file);
+                Self::read_inotify(cx, &file, &[(buf, count)], mem)
             }
             Some(Fd::PtyMaster(..) | Fd::PtySlave(..)) => self.read_pty_fd(cx, fd, buf, count, mem),
             Some(Fd::Device(d)) => {
@@ -10125,17 +10137,20 @@ impl Kernel {
     ) -> i64 {
         let mut cur = offset;
         let mut total = 0i64;
+        let mut failed = 0;
         for i in 0..iovcnt {
             let ent = iov + i * 16;
             let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
-                return if total > 0 { total } else { err(Errno::EFAULT) };
+                failed = err(Errno::EFAULT);
+                break;
             };
             if len == 0 {
                 continue;
             }
             let r = self.sys_pread(vfs, cx, fd, base, len, cur, mem);
             if r < 0 {
-                return if total > 0 { total } else { r };
+                failed = r;
+                break;
             }
             total += r;
             cur += r as u64;
@@ -10143,6 +10158,10 @@ impl Kernel {
                 break;
             }
         }
+        if total == 0 {
+            return failed;
+        }
+        self.fsn_access_fd(vfs, cx, fd);
         total
     }
 
@@ -10160,17 +10179,20 @@ impl Kernel {
     ) -> i64 {
         let mut cur = offset;
         let mut total = 0i64;
+        let mut failed = 0;
         for i in 0..iovcnt {
             let ent = iov + i * 16;
             let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
-                return if total > 0 { total } else { err(Errno::EFAULT) };
+                failed = err(Errno::EFAULT);
+                break;
             };
             if len == 0 {
                 continue;
             }
             let r = self.sys_pwrite(vfs, cx, fd, base, len, cur, mem);
             if r < 0 {
-                return if total > 0 { total } else { r };
+                failed = r;
+                break;
             }
             total += r;
             cur += r as u64;
@@ -10178,6 +10200,10 @@ impl Kernel {
                 break;
             }
         }
+        if total == 0 {
+            return failed;
+        }
+        self.fsn_modify_fd(vfs, cx, fd);
         total
     }
 
@@ -10194,7 +10220,10 @@ impl Kernel {
             return err(Errno::EBADF); // ftruncate needs an fd open for writing
         }
         match self.vfs_truncate(vfs, &path, len) {
-            Ok(()) => 0,
+            Ok(()) => {
+                self.fsn_truncate(vfs, &path);
+                0
+            }
             Err(e) => io_errno(&e),
         }
     }
@@ -10219,7 +10248,10 @@ impl Kernel {
             Err(e) => return e,
         };
         match self.vfs_truncate(vfs, &abs, len) {
-            Ok(()) => 0,
+            Ok(()) => {
+                self.fsn_truncate(vfs, &abs);
+                0
+            }
             Err(e) => io_errno(&e),
         }
     }
@@ -10409,6 +10441,10 @@ impl Kernel {
         if written < 0 {
             return written;
         }
+        if written > 0 {
+            self.fsn_access_fd(vfs, cx, in_fd);
+            self.fsn_modify_fd(vfs, cx, out_fd);
+        }
         let advanced = written as u64;
         if use_ptr {
             let _ = mem.write_u64(offset_ptr, start + advanced);
@@ -10510,6 +10546,10 @@ impl Kernel {
         } else if let Some(Fd::File { offset, .. }) = cx.cur.fds.get_mut(fd_out as i32) {
             offset.add(w as u64);
         }
+        if w > 0 {
+            self.fsn_access_fd(vfs, cx, fd_in);
+            self.fsn_modify_fd(vfs, cx, fd_out);
+        }
         w as i64
     }
 
@@ -10574,7 +10614,10 @@ impl Kernel {
         // backend can't (a read-only image, a FIFO/symlink in tmpfs);
         // crossing mounts is EXDEV, as on Linux. Any other error is real.
         match vfs.link(&old_abs, &new_abs) {
-            Ok(()) => return 0,
+            Ok(()) => {
+                self.fsn_linked(vfs, &old_abs, &new_abs);
+                return 0;
+            }
             Err(e) if e.raw_os_error() == Some(95) => {} // EOPNOTSUPP: recreate below
             Err(e) => return io_errno(&e),
         }
@@ -10585,13 +10628,19 @@ impl Kernel {
                 .readlink(&old_abs)
                 .and_then(|t| vfs.symlink(&t, &new_abs))
             {
-                Ok(()) => 0,
+                Ok(()) => {
+                    self.fsn_linked(vfs, &old_abs, &new_abs);
+                    0
+                }
                 Err(e) => io_errno(&e),
             };
         }
         if attrs.kind == NodeKind::Fifo {
             return match vfs.mknod(&new_abs, attrs.mode) {
-                Ok(()) => 0,
+                Ok(()) => {
+                    self.fsn_linked(vfs, &old_abs, &new_abs);
+                    0
+                }
                 Err(e) => io_errno(&e),
             };
         }
@@ -10607,7 +10656,10 @@ impl Kernel {
             return io_errno(&e);
         }
         match vfs.write_at(&new_abs, 0, &data) {
-            Ok(_) => 0,
+            Ok(_) => {
+                self.fsn_linked(vfs, &old_abs, &new_abs);
+                0
+            }
             Err(e) => io_errno(&e),
         }
     }
@@ -10631,23 +10683,31 @@ impl Kernel {
         if let Some(Fd::File { .. }) = cx.cur.fds.get(fd as i32) {
             let mut vfs = self.vfs_for(cx);
             let mut total = 0i64;
+            let mut failed = 0;
             for i in 0..iovcnt {
                 let ent = iov + i * 16;
                 let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
-                    return if total > 0 { total } else { err(Errno::EFAULT) };
+                    failed = err(Errno::EFAULT);
+                    break;
                 };
                 if len == 0 {
                     continue;
                 }
                 let r = self.read_file_fd(&mut vfs, cx, fd, base, len, mem);
                 if r < 0 {
-                    return if total > 0 { total } else { r };
+                    failed = r;
+                    break;
                 }
                 total += r;
                 if (r as u64) < len {
                     break; // short read: don't touch the remaining iovecs
                 }
             }
+            if total == 0 {
+                return failed;
+            }
+            // One read, however many buffers it filled.
+            self.fsn_access_fd(&mut vfs, cx, fd);
             return total;
         }
         if let Some(Fd::Socket { .. }) = cx.cur.fds.get(fd as i32) {
@@ -10693,6 +10753,18 @@ impl Kernel {
                 }
             }
             return total;
+        }
+        if let Some(Fd::Inotify(file)) = cx.cur.fds.get(fd as i32) {
+            let file = Arc::clone(file);
+            let mut bufs = Vec::new();
+            for i in 0..iovcnt {
+                let ent = iov + i * 16;
+                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+                    return err(Errno::EFAULT);
+                };
+                bufs.push((base, len));
+            }
+            return Self::read_inotify(cx, &file, &bufs, mem);
         }
         if let Some(Fd::Eventfd(..) | Fd::Timerfd(..)) = cx.cur.fds.get(fd as i32) {
             let mut pf = self.pollfds.lock().unwrap();
@@ -10773,23 +10845,31 @@ impl Kernel {
         if let Some(Fd::File { .. }) = cx.cur.fds.get(fd as i32) {
             let mut vfs = self.vfs_for(cx);
             let mut total = 0i64;
+            let mut failed = 0;
             for i in 0..iovcnt {
                 let ent = iov + i * 16;
                 let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
-                    return if total > 0 { total } else { err(Errno::EFAULT) };
+                    failed = err(Errno::EFAULT);
+                    break;
                 };
                 if len == 0 {
                     continue;
                 }
                 let r = self.write_file_fd(&mut vfs, cx, fd, base, len, mem);
                 if r < 0 {
-                    return if total > 0 { total } else { r };
+                    failed = r;
+                    break;
                 }
                 total += r;
                 if (r as u64) < len {
                     break;
                 }
             }
+            if total == 0 {
+                return failed;
+            }
+            // One write, however many buffers it gathered.
+            self.fsn_modify_fd(&mut vfs, cx, fd);
             return total;
         }
         if let Some(Fd::Socket { .. }) = cx.cur.fds.get(fd as i32) {
@@ -11279,6 +11359,11 @@ impl Kernel {
         };
         // ioctl requests are 32-bit; some (`_IOR`-encoded) reach us sign-extended.
         let req = (request & 0xffff_ffff) as u32;
+        if let Fd::Inotify(file) = &f
+            && let Some(r) = Self::inotify_ioctl(file, req, arg, mem)
+        {
+            return r;
+        }
         // Pty ends answer their own termios/winsize/TIOCGPTN/TIOCSPTLCK/FIONREAD/
         // FIONBIO against the in-VM pty, never the host tty.
         if let Fd::PtyMaster(n) | Fd::PtySlave(n) = f {
@@ -11724,6 +11809,7 @@ impl Kernel {
                     .set_nonblock(Self::host_stream(f).unwrap_or(0), nb);
             }
             Fd::Device(d) => d.set_nonblock(nb),
+            Fd::Inotify(file) => file.set_nonblock(nb),
             _ => {}
         }
     }
@@ -11744,6 +11830,7 @@ impl Kernel {
                 self.host_out.nonblock(Self::host_stream(f).unwrap_or(0))
             }
             Fd::Device(d) => d.nonblock(),
+            Fd::Inotify(file) => file.nonblock(),
             _ => false,
         }
     }
@@ -11884,7 +11971,11 @@ impl Kernel {
                 return err(Errno::ENOENT);
             };
             let node = if attrs.kind == NodeKind::Dir {
-                Fd::Dir { path: abs, pos: 0 }
+                Fd::Dir {
+                    path: abs,
+                    pos: 0,
+                    open: None,
+                }
             } else {
                 if had_slash || flags & o_directory != 0 {
                     return err(Errno::ENOTDIR);
@@ -12030,16 +12121,18 @@ impl Kernel {
         {
             return io_errno(&e);
         }
+        let mut truncated = false;
         match found {
             None => {
                 if let Err(e) = vfs.create(&abs, (mode & 0o7777) as u32 & !cx.cur.umask) {
                     return io_errno(&e);
                 }
                 self.own_new_node(vfs, cx, &abs);
+                self.fsn_created(vfs, &abs);
             }
             // (O_TRUNC means nothing to a FIFO.)
             Some(a) if flags & O_TRUNC != 0 && a.kind == NodeKind::File => {
-                let _ = self.vfs_truncate(vfs, &abs, 0);
+                truncated = self.vfs_truncate(vfs, &abs, 0).is_ok();
             }
             Some(_) => {}
         }
@@ -12057,14 +12150,27 @@ impl Kernel {
             return err(Errno::EISDIR);
         }
         if attrs.kind == NodeKind::Fifo {
-            return self.open_fifo(cx, (attrs.dev, attrs.inode), flags);
+            let fd = self.open_fifo(cx, (attrs.dev, attrs.inode), flags);
+            if fd >= 0 && !cx.block {
+                self.fsn_open(vfs, &abs);
+            }
+            return fd;
         }
         // A socket's name is for `connect`, not `open` (an `O_PATH` handle aside).
         if attrs.kind == NodeKind::Socket {
             return err(Errno::ENXIO);
         }
+        // Who watches it hears of the open, then of the truncation.
+        self.fsn_open(vfs, &abs);
+        if truncated {
+            self.fsn_truncate(vfs, &abs);
+        }
         let fd = if attrs.kind == NodeKind::Dir {
-            cx.cur.fds.alloc(Fd::Dir { path: abs, pos: 0 })
+            cx.cur.fds.alloc(Fd::Dir {
+                path: abs,
+                pos: 0,
+                open: Some(Arc::new(())),
+            })
         } else {
             let pin = self.pin_open(vfs, &abs);
             cx.cur.fds.alloc(Fd::File {
@@ -12368,6 +12474,7 @@ impl Kernel {
             if let Some(d) = cx.cur.darwin.as_ref() {
                 d.fd_closed(newfd as i32);
             }
+            self.fsn_fd_closed_unlocked(cx, &old);
         }
         self.bump_pipe(&fd, true);
         cx.cur.fds.insert(newfd as i32, fd);
@@ -12566,6 +12673,7 @@ impl Kernel {
                 | Fd::Pidfd(_)
                 | Fd::DeviceFilter(_)
                 | Fd::Epoll(_)
+                | Fd::Inotify(_)
                 | Fd::SeccompNotify(_)
                 | Fd::PtyMaster(_),
             ) => stat::char_device_attrs(),
@@ -12748,7 +12856,7 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> i64 {
         let (path, pos) = match cx.cur.fds.get(fd as i32) {
-            Some(Fd::Dir { path, pos }) => (path.clone(), *pos),
+            Some(Fd::Dir { path, pos, .. }) => (path.clone(), *pos),
             _ => return err(Errno::ENOTDIR),
         };
         let entries = match vfs.readdir(&path) {
@@ -13022,6 +13130,7 @@ impl Kernel {
         match vfs.mknod(&abs, mode) {
             Ok(()) => {
                 self.own_new_node(&mut vfs, cx, &abs);
+                self.fsn_created(&mut vfs, &abs);
                 Ok(Some(abs))
             }
             // A filesystem with no socket nodes of its own (a host directory):
@@ -15530,8 +15639,9 @@ mod tests {
             [IN_NONBLOCK, 0, 0, 0, 0, 0],
         );
         assert!(fd >= 3);
-        // The stub never delivers events; a non-blocking read must return EAGAIN
-        // rather than parking (which for a lone watcher would deadlock the VM).
+        // Nothing is watched, so nothing is queued: a non-blocking read must
+        // return EAGAIN rather than park (which for a lone watcher would
+        // deadlock the VM).
         let buf = 0x1_0000;
         let r = call(
             &k,

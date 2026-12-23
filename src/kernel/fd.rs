@@ -138,6 +138,10 @@ pub enum Fd {
     Dir {
         path: String,
         pos: usize,
+        /// Shared by every descriptor of this open (dups and forks clone
+        /// it), so its last close can be told (a change notification);
+        /// `None` for an `O_PATH` descriptor, which opened nothing.
+        open: Option<Arc<()>>,
     },
     /// Read end of pipe `index` in the kernel's pipe table; for a named FIFO,
     /// its open (see [`FifoOpen`]), which may write too.
@@ -154,6 +158,9 @@ pub enum Fd {
     },
     /// An `eventfd2` counter: index into the kernel's eventfd table.
     Eventfd(usize),
+    /// An inotify instance (`inotify_init1`): its open file description,
+    /// whose last close ends its watches.
+    Inotify(Arc<super::inotify::Inotify>),
     /// A `signalfd4`: index into the kernel's signalfd table.
     Signalfd(usize),
     /// A `timerfd_create` timer: index into the kernel's timerfd table.

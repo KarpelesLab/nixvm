@@ -29,6 +29,7 @@ use crate::vcpu::GuestMemory;
 
 const POLLIN: u32 = 0x0001;
 const POLLOUT: u32 = 0x0004;
+const POLLRDNORM: u32 = 0x0040;
 const POLLERR: u32 = 0x0008;
 const POLLHUP: u32 = 0x0010;
 const POLLNVAL: u32 = 0x0020;
@@ -85,19 +86,11 @@ pub(super) struct EventFdInst {
     count: u64,
     semaphore: bool,
     nonblock: bool,
-    /// The `inotify_init1` stub's: an eventfd that never fires, kept apart
-    /// so a snapshot says what it is.
+    /// What `inotify_init1` made before inotify was real, restored from a
+    /// snapshot of then: an eventfd that never fires, as it never did
+    /// (nothing was recorded of what it was asked to watch). Kept apart so
+    /// a snapshot still says what it is.
     inotify: bool,
-}
-
-impl EventFdInst {
-    /// What `inotify_init1` makes: one that never fires.
-    pub(super) fn inotify_stub() -> Self {
-        Self {
-            inotify: true,
-            ..Self::default()
-        }
-    }
 }
 
 /// One `timerfd_create` timer. `expiry_ns` is the absolute host-clock deadline
@@ -228,6 +221,12 @@ impl PollFds {
             // available here — poll (`fd_ready`, which has `cx`) is the real path.
             _ => 0,
         }
+    }
+
+    /// Whether `fd` is an older snapshot's inotify descriptor (see
+    /// [`EventFdInst`]), which took any watch and never reported one.
+    pub(super) fn is_old_inotify(&self, fd: &super::Fd) -> bool {
+        matches!(fd, super::Fd::Eventfd(i) if self.eventfds.get(*i).is_some_and(|e| e.inotify))
     }
 
     /// `fcntl(F_GETFL)` on an eventfd/timerfd.
@@ -476,6 +475,14 @@ impl Kernel {
                     m |= POLLIN;
                 }
                 m
+            }
+            // Readable while events are queued (`inotify_poll`).
+            Fd::Inotify(file) => {
+                if file.readable() {
+                    POLLIN | POLLRDNORM
+                } else {
+                    0
+                }
             }
             Fd::Timerfd(i) => {
                 self.update_timerfd(pf, i);
@@ -1073,6 +1080,9 @@ impl Kernel {
             let level = match cx.cur.fds.get(fd) {
                 Some(Fd::Eventfd(i)) => pf.eventfds.get(*i).map_or(0, |e| e.count),
                 Some(Fd::Timerfd(i)) => pf.timerfds.get(*i).map_or(0, |t| t.expirations),
+                // An inotify instance: its count of events ever queued, so
+                // one arriving after a read is a new edge.
+                Some(Fd::Inotify(file)) => (file.level() << 32) | u64::from(ready),
                 // A socket: its mask plus a count of data moved through it, so
                 // an arrival after a read is a new edge even when the mask
                 // didn't change (see `Sock::edge_seq`).

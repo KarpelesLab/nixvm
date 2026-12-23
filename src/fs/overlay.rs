@@ -89,6 +89,9 @@ pub struct Overlay {
     /// For guest mounts, lower directories in priority order, then the
     /// upper directory if present. Each layer holds the owning Arc.
     guest: Option<guest::Layers>,
+    /// Who is told that a copy-up gave a node its upper layer's inode
+    /// number, and the device this overlay is (see [`super::NodeMoves`]).
+    moves: Option<(u64, std::sync::Arc<dyn super::NodeMoves>)>,
 }
 
 impl Overlay {
@@ -113,6 +116,7 @@ impl Overlay {
             marks: BTreeMap::new(),
             _lock: lock,
             guest: None,
+            moves: None,
         };
         // The merged root is the upper's, which must look like the lower's —
         // its mode and times (it stays root's: a host directory's owner isn't
@@ -357,6 +361,24 @@ impl Overlay {
         self.ensure_dir_in_upper(parent_of(dir));
         if self.upper.mkdir(dir, 0o755).is_ok() {
             self.copy_attrs_up(dir);
+            self.copied_up(dir);
+        }
+    }
+
+    /// `rel` was just copied up: it is its upper layer's inode from now on,
+    /// which whoever watches it by inode number is told
+    /// ([`super::NodeMoves`]).
+    fn copied_up(&mut self, rel: &str) {
+        let Some((dev, moves)) = &self.moves else {
+            return;
+        };
+        if !moves.active() {
+            return;
+        }
+        if let Some(lower) = self.lower.stat(rel)
+            && let Some(upper) = self.upper.stat(rel)
+        {
+            moves.moved(*dev, lower.inode, upper.inode | UPPER_INODE_TAG);
         }
     }
 
@@ -407,12 +429,14 @@ impl Overlay {
                 let target = self.lower.readlink(rel)?;
                 self.upper.symlink(&target, rel)?;
                 self.copy_attrs_up(rel);
+                self.copied_up(rel);
             }
             _ => {
                 let data = self.read_all_lower(rel);
                 self.upper.create(rel, attrs.mode & 0o7777)?;
                 self.upper.write_at(rel, 0, &data)?;
                 self.copy_attrs_up(rel);
+                self.copied_up(rel);
             }
         }
         self.copy_up_xattrs(rel);
@@ -571,6 +595,10 @@ impl MountFs for Overlay {
     fn attach_disks(&mut self, disks: &super::blockdev::SharedDisks) {
         self.lower.attach_disks(disks);
         self.upper.attach_disks(disks);
+    }
+
+    fn attach_node_moves(&mut self, dev: u64, moves: &std::sync::Arc<dyn super::NodeMoves>) {
+        self.moves = Some((dev, std::sync::Arc::clone(moves)));
     }
 
     fn data_dev(&mut self, rel: &str) -> Option<u64> {

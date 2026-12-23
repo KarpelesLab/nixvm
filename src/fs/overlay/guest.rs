@@ -92,6 +92,7 @@ impl Overlay {
             marks: std::collections::BTreeMap::new(),
             _lock: None,
             guest: None,
+            moves: None,
         }
     }
 }

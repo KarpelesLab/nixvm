@@ -47,6 +47,7 @@ use crate::vcpu::{Backend, GuestMemory, Prot, Quiesced, Vcpu, VcpuError};
 mod arm;
 mod task_state;
 use task_state::rlimit_index;
+mod inotify;
 mod ipc;
 
 /// What descriptors refer to — open file descriptions, pipes, and the IPC
@@ -57,6 +58,7 @@ struct FdCapture {
     ofd_ids: BTreeMap<usize, u64>,
     pipe_map: BTreeMap<usize, u64>,
     ipc: ipc::Capture,
+    inotify: inotify::Capture,
     graphics: kms::snapshot::Files,
     seccomp: seccomp::Capture,
     sound: sound::Files,
@@ -100,7 +102,7 @@ impl FdCapture {
                     ofds.len() as u64 - 1
                 });
             }
-            Fd::Dir { path, pos } => {
+            Fd::Dir { path, pos, .. } => {
                 "dir".clone_into(&mut f.kind);
                 f.path.clone_from(path);
                 f.pos = *pos as u64;
@@ -130,7 +132,7 @@ impl FdCapture {
                 f.index = self.seccomp.descriptor(file);
             }
             other => {
-                if !self.ipc.fd(other, &mut f) {
+                if !self.ipc.fd(other, &mut f) && !self.inotify.fd(other, &mut f) {
                     return Err(unsupported(format!("a {other:?} descriptor")));
                 }
             }
@@ -153,6 +155,7 @@ struct FdLoad<'a> {
     socks: Vec<bool>,
     last_ns_id: u32,
     ipc: ipc::Load,
+    inotify: inotify::Load,
     graphics: graphics::Load,
     seccomp: &'a seccomp::Load,
     sound: sound::Load,
@@ -199,6 +202,7 @@ impl FdLoad<'_> {
             "dir" => Fd::Dir {
                 path: f.path.clone(),
                 pos: f.pos as usize,
+                open: Some(Arc::new(())),
             },
             "pipe-r" => Fd::PipeRead(pipe()?, fifo()?),
             "pipe-w" => Fd::PipeWrite(pipe()?, fifo()?),
@@ -218,6 +222,7 @@ impl FdLoad<'_> {
                 Fd::Namespace { kind, id }
             }
             "seccomp-notify" => self.seccomp.descriptor(f.index)?,
+            "inotify" => self.inotify.fd(f)?,
             other => match self.ipc.fd(f)? {
                 Some(fd) => fd,
                 None => {
@@ -1566,6 +1571,7 @@ impl Kernel {
             // image is made).
             | Fd::Socket { .. }
             | Fd::Eventfd(_)
+            | Fd::Inotify(_)
             | Fd::Signalfd(_)
             | Fd::Timerfd(_)
             | Fd::Epoll(_)
@@ -1801,6 +1807,7 @@ impl Kernel {
         };
         let shm_frames =
             ipc::capture(self, &sh, &mut cap, &names, &mm_map, &mut ipc_part, handoff)?;
+        inotify::capture(self, &cap.inotify, &names, &mut ipc_part)?;
         #[cfg(feature = "tunnel")]
         let migrating = link.filter(|_| stop_request == Some(true));
         let sessions = self.attached.image(|index| cap.pipe(index))?;
@@ -2085,6 +2092,8 @@ impl Kernel {
             space_arcs[idx as usize] = Some((Arc::clone(&sh.spaces[slot]), runs));
         }
         let machine = MachineImage {
+            inotify_limits: ipc_part.inotify_limits,
+            inotifies: ipc_part.inotifies,
             eventfds: ipc_part.eventfds,
             timerfds: ipc_part.timerfds,
             signalfds: ipc_part.signalfds,
@@ -3366,6 +3375,7 @@ impl Kernel {
             socks,
             last_ns_id,
             ipc: ipc::load_tables(self, m)?,
+            inotify: inotify::load(self, m)?,
             graphics,
             seccomp: listeners,
             sound,

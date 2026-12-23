@@ -451,10 +451,13 @@ impl Kernel {
         } else {
             abs
         };
+        let dev = self.fsn_unmounting(&mut vfs, &abs);
         let unmounted = vfs.unmount(&abs, flags & MNT_DETACH != 0);
         if unmounted.is_ok() {
             // Files found there may be other files under the same names now.
             mem.allocator().lock().unwrap().forget_kept();
+            // Who watched files of a filesystem that is gone hears of it.
+            self.fsn_unmounted(&mut vfs, dev);
         }
         let moved = match unmounted {
             Ok(Some(moved)) => moved,
@@ -860,6 +863,16 @@ impl Kernel {
                 self.mmap_min_addr
                     .load(std::sync::atomic::Ordering::Relaxed),
             ),
+            inotify_limits: Some(self.inotify_limits()),
+            fdinfo: cx
+                .cur
+                .fds
+                .iter()
+                .filter_map(|(n, fd)| match fd {
+                    Fd::Inotify(file) => Some((n as u32, file.fdinfo())),
+                    _ => None,
+                })
+                .collect(),
             maps: String::new(),
         }
     }
@@ -1157,6 +1170,7 @@ impl Kernel {
         match vfs.symlink(&target, &abs) {
             Ok(()) => {
                 self.own_new_node(vfs, cx, &abs);
+                self.fsn_created(vfs, &abs);
                 0
             }
             Err(e) => io_errno(&e),
@@ -1226,6 +1240,7 @@ impl Kernel {
                 {
                     let _ = vfs.set_owner(&abs, Some(cx.cur.creds.euid), Some(cx.cur.creds.egid));
                 }
+                self.fsn_created(vfs, &abs);
                 0
             }
             Err(e) => io_errno(&e),
@@ -1255,13 +1270,17 @@ impl Kernel {
         if let Some(e) = Self::remove_with_slash(vfs, &rel, &abs, flags & AT_REMOVEDIR != 0) {
             return e;
         }
+        let gone = self.fsn_removing(vfs, &abs);
         let r = if flags & AT_REMOVEDIR != 0 {
             vfs.rmdir(&abs)
         } else {
             vfs.unlink(&abs)
         };
         match r {
-            Ok(()) => 0,
+            Ok(()) => {
+                self.fsn_removed(gone, super::fsnotify::Kept::No);
+                0
+            }
             Err(e) => io_errno(&e),
         }
     }
@@ -1405,7 +1424,11 @@ impl Kernel {
             }
         };
         match vfs.set_times(&abs, atime, mtime) {
-            Ok(()) => 0,
+            Ok(()) => {
+                use crate::fs::SetTime::Omit;
+                self.fsn_times(vfs, &abs, atime != Omit, mtime != Omit);
+                0
+            }
             Err(e) => io_errno(&e),
         }
     }
@@ -1432,7 +1455,10 @@ impl Kernel {
             return err(Errno::EPERM);
         }
         match vfs.set_mode(&abs, mode as u32) {
-            Ok(()) => 0,
+            Ok(()) => {
+                self.fsn_attrib(vfs, &abs);
+                0
+            }
             Err(e) => io_errno(&e),
         }
     }
@@ -1482,7 +1508,10 @@ impl Kernel {
             None => err(Errno::ENOENT),
             Some(a) if a.kind == crate::fs::NodeKind::Symlink => err(Errno::EOPNOTSUPP),
             Some(_) => match vfs.set_mode(&abs, mode as u32) {
-                Ok(()) => 0,
+                Ok(()) => {
+                    self.fsn_attrib(vfs, &abs);
+                    0
+                }
                 Err(e) => io_errno(&e),
             },
         }
@@ -1506,7 +1535,10 @@ impl Kernel {
             return err(Errno::EPERM);
         }
         match vfs.set_mode(&path, mode as u32) {
-            Ok(()) => 0,
+            Ok(()) => {
+                self.fsn_attrib(vfs, &path);
+                0
+            }
             Err(e) => io_errno(&e),
         }
     }
@@ -1554,6 +1586,10 @@ impl Kernel {
         match vfs.set_owner(&abs, decode_id(uid), decode_id(gid)) {
             Ok(()) => {
                 Self::chown_kills_caps(vfs, &abs, uid, gid);
+                // (Giving it no owner and no group changes nothing.)
+                if decode_id(uid).is_some() || decode_id(gid).is_some() {
+                    self.fsn_attrib(vfs, &abs);
+                }
                 0
             }
             Err(e) => io_errno(&e),
@@ -1585,6 +1621,9 @@ impl Kernel {
         match vfs.set_owner(&path, decode_id(uid), decode_id(gid)) {
             Ok(()) => {
                 Self::chown_kills_caps(vfs, &path, uid, gid);
+                if decode_id(uid).is_some() || decode_id(gid).is_some() {
+                    self.fsn_attrib(vfs, &path);
+                }
                 0
             }
             Err(e) => io_errno(&e),
@@ -1616,6 +1655,7 @@ impl Kernel {
         match vfs.mknod(&abs, mode) {
             Ok(()) => {
                 self.own_new_node(vfs, cx, &abs);
+                self.fsn_created(vfs, &abs);
                 0
             }
             Err(e) => io_errno(&e),
@@ -1840,6 +1880,7 @@ pub(super) fn fd_link_target(fd: &Fd) -> String {
         Fd::PipeRead(i, ..) | Fd::PipeWrite(i, ..) => format!("pipe:[{i}]"),
         Fd::Socket { sock, .. } => format!("socket:[{sock}]"),
         Fd::Eventfd(_) => "anon_inode:[eventfd]".to_string(),
+        Fd::Inotify(_) => "anon_inode:inotify".to_string(),
         Fd::Signalfd(_) => "anon_inode:[signalfd]".to_string(),
         Fd::Timerfd(_) => "anon_inode:[timerfd]".to_string(),
         Fd::Pidfd(_) => "anon_inode:[pidfd]".to_string(),

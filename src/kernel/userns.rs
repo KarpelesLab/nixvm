@@ -676,6 +676,12 @@ impl Kernel {
         if rest == "sys/vm/mmap_min_addr" {
             return Some(self.write_mmap_min_addr(cx, buf, count, mem));
         }
+        if let Some(name) = rest
+            .strip_prefix("sys/fs/inotify/")
+            .or_else(|| rest.strip_prefix("sys/user/max_inotify_"))
+        {
+            return Some(self.write_inotify_limit(cx, name, buf, count, mem));
+        }
         let (who, file) = rest.split_once('/')?;
         if !matches!(
             file,

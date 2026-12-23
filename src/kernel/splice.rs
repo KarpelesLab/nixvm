@@ -168,6 +168,9 @@ impl Kernel {
                     };
                     pipes[i].buf.drain(..w);
                     drop(pipes);
+                    if w > 0 {
+                        self.fsn_modify(&mut vfs, &path);
+                    }
                     drop(vfs);
                     self.advance_off(cx, fd_out, off_out, pos, w as u64, mem);
                     w as i64
@@ -240,6 +243,9 @@ impl Kernel {
                         };
                         pipes[j].push(&buf[..n]);
                         drop(pipes);
+                        if n > 0 {
+                            self.fsn_access(&mut vfs, &path);
+                        }
                         drop(vfs);
                         self.advance_off(cx, fd_in, off_in, pos, n as u64, mem);
                         n as i64

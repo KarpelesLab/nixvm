@@ -1632,6 +1632,21 @@ impl MountFs for Passthrough {
         self.dev
     }
 
+    #[cfg(any(target_os = "linux", nixvm_linux))]
+    fn host_handle(&mut self, rel: &str) -> Option<OwnedFd> {
+        if rel.is_empty() || rel == "." {
+            return self.root_fd().ok();
+        }
+        let (parent, name) = self.resolve(rel, false, false).ok()?;
+        raw_openat(
+            parent.as_raw_fd(),
+            &cstr(&name).ok()?,
+            sys::O_PATH | sys::O_NOFOLLOW,
+            0,
+        )
+        .ok()
+    }
+
     fn read_only(&self) -> bool {
         self.read_only
     }
