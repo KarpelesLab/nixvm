@@ -10266,6 +10266,22 @@ impl Kernel {
         }
     }
 
+    /// What a vectored read or write of `iovcnt` entries on `fd` fails with
+    /// before it looks at any: more than `UIO_MAXIOV` (1024) is `EINVAL`, on a
+    /// descriptor that is open. The walk over the array relies on it: an
+    /// entry's address then only wraps when the array's own address is wild.
+    fn iov_count_error(cx: &ServiceCtx, fd: u64, iovcnt: u64) -> Option<i64> {
+        const UIO_MAXIOV: u64 = 1024;
+        if iovcnt <= UIO_MAXIOV {
+            return None;
+        }
+        Some(err(if cx.cur.fds.get(fd as i32).is_some() {
+            Errno::EINVAL
+        } else {
+            Errno::EBADF
+        }))
+    }
+
     /// `preadv(fd, iov, iovcnt, offset)` — scatter a positioned read across
     /// iovecs. `offset` is `pos_l` (`pos_h`, the 32-bit-compat high word, is 0
     /// for 64-bit callers).
@@ -10819,6 +10835,9 @@ impl Kernel {
         iovcnt: u64,
         mem: &mut GuestMemory,
     ) -> i64 {
+        if let Some(e) = Self::iov_count_error(cx, fd, iovcnt) {
+            return e;
+        }
         // fd-polymorphic, and atomic across iovecs: peek the fd type once (no
         // lock), then hold a single lock for the whole scatter — a file readv
         // holds only `vfs`, a socket readv only `net`, a pipe readv only
@@ -10828,8 +10847,9 @@ impl Kernel {
             let mut total = 0i64;
             let mut failed = 0;
             for i in 0..iovcnt {
-                let ent = iov + i * 16;
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+                let ent = iov.wrapping_add(i * 16);
+                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
+                else {
                     failed = err(Errno::EFAULT);
                     break;
                 };
@@ -10857,8 +10877,9 @@ impl Kernel {
             let mut net = self.net.lock().unwrap();
             let mut total = 0i64;
             for i in 0..iovcnt {
-                let ent = iov + i * 16;
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+                let ent = iov.wrapping_add(i * 16);
+                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
+                else {
                     return if total > 0 { total } else { err(Errno::EFAULT) };
                 };
                 if len == 0 {
@@ -10879,8 +10900,9 @@ impl Kernel {
             let mut pipes = self.pipes.lock().unwrap();
             let mut total = 0i64;
             for i in 0..iovcnt {
-                let ent = iov + i * 16;
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+                let ent = iov.wrapping_add(i * 16);
+                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
+                else {
                     return if total > 0 { total } else { err(Errno::EFAULT) };
                 };
                 if len == 0 {
@@ -10901,8 +10923,9 @@ impl Kernel {
             let file = Arc::clone(file);
             let mut bufs = Vec::new();
             for i in 0..iovcnt {
-                let ent = iov + i * 16;
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+                let ent = iov.wrapping_add(i * 16);
+                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
+                else {
                     return err(Errno::EFAULT);
                 };
                 bufs.push((base, len));
@@ -10913,8 +10936,9 @@ impl Kernel {
             let mut pf = self.pollfds.lock().unwrap();
             let mut total = 0i64;
             for i in 0..iovcnt {
-                let ent = iov + i * 16;
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+                let ent = iov.wrapping_add(i * 16);
+                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
+                else {
                     return if total > 0 { total } else { err(Errno::EFAULT) };
                 };
                 if len == 0 {
@@ -10934,8 +10958,9 @@ impl Kernel {
         if let Some(Fd::PtyMaster(..) | Fd::PtySlave(..)) = cx.cur.fds.get(fd as i32) {
             let mut total = 0i64;
             for i in 0..iovcnt {
-                let ent = iov + i * 16;
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+                let ent = iov.wrapping_add(i * 16);
+                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
+                else {
                     return if total > 0 { total } else { err(Errno::EFAULT) };
                 };
                 if len == 0 {
@@ -10955,8 +10980,8 @@ impl Kernel {
         let mut sh = self.shared.lock().unwrap();
         let mut total = 0i64;
         for i in 0..iovcnt {
-            let ent = iov + i * 16;
-            let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+            let ent = iov.wrapping_add(i * 16);
+            let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8))) else {
                 return if total > 0 { total } else { err(Errno::EFAULT) };
             };
             if len == 0 {
@@ -10985,13 +11010,17 @@ impl Kernel {
         iovcnt: u64,
         mem: &GuestMemory,
     ) -> i64 {
+        if let Some(e) = Self::iov_count_error(cx, fd, iovcnt) {
+            return e;
+        }
         if let Some(Fd::File { .. }) = cx.cur.fds.get(fd as i32) {
             let mut vfs = self.vfs_for(cx);
             let mut total = 0i64;
             let mut failed = 0;
             for i in 0..iovcnt {
-                let ent = iov + i * 16;
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+                let ent = iov.wrapping_add(i * 16);
+                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
+                else {
                     failed = err(Errno::EFAULT);
                     break;
                 };
@@ -11019,8 +11048,9 @@ impl Kernel {
             let mut net = self.net.lock().unwrap();
             let mut total = 0i64;
             for i in 0..iovcnt {
-                let ent = iov + i * 16;
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+                let ent = iov.wrapping_add(i * 16);
+                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
+                else {
                     return if total > 0 { total } else { err(Errno::EFAULT) };
                 };
                 if len == 0 {
@@ -11048,8 +11078,9 @@ impl Kernel {
             let mut data = Vec::new();
             let mut remaining = MAX_RW_COUNT;
             for i in 0..iovcnt {
-                let ent = iov + i * 16;
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+                let ent = iov.wrapping_add(i * 16);
+                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
+                else {
                     return err(Errno::EFAULT);
                 };
                 let len = len.min(remaining);
@@ -11071,8 +11102,9 @@ impl Kernel {
             let mut pf = self.pollfds.lock().unwrap();
             let mut total = 0i64;
             for i in 0..iovcnt {
-                let ent = iov + i * 16;
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+                let ent = iov.wrapping_add(i * 16);
+                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
+                else {
                     return if total > 0 { total } else { err(Errno::EFAULT) };
                 };
                 if len == 0 {
@@ -11097,8 +11129,9 @@ impl Kernel {
             let mut data = Vec::new();
             let mut remaining = MAX_RW_COUNT;
             for i in 0..iovcnt {
-                let ent = iov + i * 16;
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+                let ent = iov.wrapping_add(i * 16);
+                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
+                else {
                     return err(Errno::EFAULT);
                 };
                 let len = len.min(remaining);
@@ -11116,8 +11149,8 @@ impl Kernel {
         }
         let mut total = 0i64;
         for i in 0..iovcnt {
-            let ent = iov + i * 16;
-            let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+            let ent = iov.wrapping_add(i * 16);
+            let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8))) else {
                 return if total > 0 { total } else { err(Errno::EFAULT) };
             };
             if len == 0 {

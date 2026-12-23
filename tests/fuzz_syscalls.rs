@@ -403,3 +403,20 @@ fn a_time_budget_gets_the_embedder_back_from_a_guest_that_spins() {
         }
     }
 }
+
+/// `readv`, `writev`, `preadv` and `pwritev` added the entry's offset to an
+/// iovec array pointer at the top of the address space, and took any count.
+#[test]
+fn vectored_io_takes_a_wild_iovec_array_and_refuses_a_huge_count() {
+    for cfg in [X64, A64] {
+        for name in ["Readv", "Writev", "Preadv", "Pwritev"] {
+            // Standard input and output are there: the array is what is wrong.
+            for fd in [0, 1] {
+                let rets = took(cfg, &[sys(cfg, name, [fd, WILD, 7, 0, 0, 0])]);
+                assert!(rets[0] == EFAULT || rets[0] == EBADF, "{name}: {rets:?}");
+                let rets = took(cfg, &[sys(cfg, name, [fd, SCRATCH, 1025, 0, 0, 0])]);
+                assert!(rets[0] == EINVAL || rets[0] == EBADF, "{name}: {rets:?}");
+            }
+        }
+    }
+}
