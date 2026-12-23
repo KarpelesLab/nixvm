@@ -3400,6 +3400,9 @@ impl Kernel {
                 m
             };
             for r in &s.regions {
+                if r.start >= r.end || !(r.start | r.end).is_multiple_of(PAGE_SIZE) {
+                    return Err(corrupt("a mapping that isn't whole pages"));
+                }
                 let run = SnapshotRun {
                     start: r.start,
                     end: r.end,

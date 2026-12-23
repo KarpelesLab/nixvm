@@ -328,6 +328,31 @@ fn names_the_host(bytes: &[u8]) -> bool {
     false
 }
 
+/// Whether an address space of the snapshot `bytes` maps more than the
+/// scripted machine's own programs ever do. A guest that maps gigabytes
+/// (which cost nothing until touched) and hands them to one `sendto` makes
+/// the kernel hold them all at once: `tests/fuzz_syscalls.rs`'s to find,
+/// not a snapshot's doing, so such a machine is restored and not run.
+fn maps_much(bytes: &[u8]) -> bool {
+    let Ok(mut r) = container::Reader::new(bytes) else {
+        return false;
+    };
+    while let Ok(Some(c)) = r.next_chunk() {
+        if c.kind == kind::MACHINE
+            && let Ok(m) = rec::from_slice::<img::MachineImage>(&c.data)
+        {
+            return m.spaces.iter().flatten().any(|s| {
+                let mapped = s
+                    .regions
+                    .iter()
+                    .fold(0u64, |n, r| n.saturating_add(r.end.saturating_sub(r.start)));
+                mapped > 128 << 20
+            });
+        }
+    }
+    false
+}
+
 /// How a snapshot is restored here: on `backend`, with no way out to the
 /// host's network, and as `how`'s bits say.
 fn options(backend: Box<dyn nixvm::vcpu::Backend>, how: u64) -> RestoreOptions {
@@ -487,7 +512,9 @@ fn restore_and_run(bytes: &[u8], how: u64, tick: &Arc<AtomicU64>, stats: &Stats)
     let mut again = Vec::new();
     let _ = m.kernel.snapshot(&mut again, &SnapshotOptions::default());
     let ran = panics(|| {
-        m.run();
+        if !maps_much(bytes) {
+            m.run();
+        }
     });
     let trace = m.trace();
     if ran.is_none() {
@@ -1285,4 +1312,28 @@ fn a_namespace_that_is_its_own_ancestor_is_refused() {
         }
     }));
     assert!(said.contains("its own ancestor"), "{said}");
+}
+
+/// A mapping is whole pages: one from the middle of a page (to the end of
+/// a 32-bit address space, as the fuzzer had it) was restored as the pages
+/// around it.
+#[test]
+fn a_mapping_that_is_not_whole_pages_is_refused() {
+    for (start, end) in [(0x13, 0), (0, 0x13), (0x2000, 0x2000), (0x3000, 0x2000)] {
+        let bytes = edited(
+            seed("arm32/0/"),
+            kind::MACHINE,
+            |m: &mut img::MachineImage| {
+                let r = &mut m.spaces[0].as_mut().unwrap().regions[0];
+                if start != 0 {
+                    r.start = start;
+                }
+                if end != 0 {
+                    r.end = end;
+                }
+            },
+        );
+        let said = refusal(&bytes);
+        assert!(said.contains("whole pages"), "{start:#x} {end:#x}: {said}");
+    }
 }
