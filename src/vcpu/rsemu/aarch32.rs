@@ -136,7 +136,7 @@ impl Default for Layout {
         const HIGH: u64 = 256 << 20;
         Self {
             low: (1 << 32) - HIGH,
-            slots: (HIGH / PAGE as u64) as usize,
+            slots: (HIGH / u64::from(PAGE)) as usize,
         }
     }
 }
@@ -175,14 +175,13 @@ impl High {
     /// `None` when the window is full.
     fn page(&self, frame: u64) -> Option<u64> {
         let mut pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = match pages.get(&frame) {
-            Some(&slot) => slot,
-            None => {
-                let slot = pages.len();
-                self.frames.get(slot)?.store(frame | 1, Ordering::Release);
-                pages.insert(frame, slot as u32);
-                slot as u32
-            }
+        let slot = if let Some(&slot) = pages.get(&frame) {
+            slot
+        } else {
+            let slot = pages.len();
+            self.frames.get(slot)?.store(frame | 1, Ordering::Release);
+            pages.insert(frame, slot as u32);
+            slot as u32
         };
         Some(self.base + u64::from(slot) * u64::from(PAGE))
     }
@@ -468,15 +467,13 @@ impl Tables {
             return Ok(Pa(at as u32));
         }
         let within = at & u64::from(PAGE - 1);
-        match pool.high.as_ref().and_then(|high| high.page(at - within)) {
-            Some(page) => Ok(Pa((page + within) as u32)),
-            None => {
-                if claim && pool.high.is_some() {
-                    self.full.store(true, Ordering::Relaxed);
-                }
-                Err(Fault::EXTERNAL_L2)
-            }
+        if let Some(page) = pool.high.as_ref().and_then(|high| high.page(at - within)) {
+            return Ok(Pa((page + within) as u32));
         }
+        if claim && pool.high.is_some() {
+            self.full.store(true, Ordering::Relaxed);
+        }
+        Err(Fault::EXTERNAL_L2)
     }
 }
 
