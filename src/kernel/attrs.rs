@@ -805,10 +805,43 @@ impl Kernel {
         if mem.first_unmapped(addr, end).is_some() {
             return err(Errno::ENOMEM);
         }
-        if len > 0 {
-            sh.sealed.push((cx.cur.mm, addr, end));
+        if len > 0 && !Self::seal(&mut sh.sealed, cx.cur.mm, addr, end) {
+            return err(Errno::ENOMEM);
         }
         0
+    }
+
+    /// The most sealed ranges an address space keeps: what Linux lets it
+    /// have of mappings (`vm.max_map_count`), a seal that would split one
+    /// more being `ENOMEM` there too (`mseal_apply`, `mm/mseal.c`).
+    const MAX_SEALS: usize = 65530;
+
+    /// The most sealed ranges the machine keeps, over every address space
+    /// (each is copied by `fork`): 24 MiB of them.
+    pub(super) const MAX_SEALS_ANYWHERE: usize = 1 << 20;
+
+    /// Seal `[start, end)` of address space `mm`: whether there was room.
+    /// The ranges of one address space are kept apart and merged where they
+    /// touch, so sealing what is sealed costs nothing (each call was an
+    /// entry, for as long as the address space lived).
+    fn seal(sealed: &mut Vec<(usize, u64, u64)>, mm: usize, start: u64, end: u64) -> bool {
+        let (mut a, mut b) = (start, end);
+        let before = sealed.len();
+        sealed.retain(|&(m, s, e)| {
+            let touches = m == mm && s <= b && a <= e;
+            if touches {
+                (a, b) = (a.min(s), b.max(e));
+            }
+            !touches
+        });
+        // (A range that took others in takes their place.)
+        let merged = sealed.len() < before;
+        let own = sealed.iter().filter(|s| s.0 == mm).count();
+        if !merged && (own >= Self::MAX_SEALS || sealed.len() >= Self::MAX_SEALS_ANYWHERE) {
+            return false;
+        }
+        sealed.push((mm, a, b));
+        true
     }
 
     /// Whether `[addr, addr + len)` overlaps a sealed range of the caller's
@@ -1516,6 +1549,49 @@ mod tests {
     use super::super::testutil::{BASE, call, e, setup};
     use crate::abi::arch::Sysno;
     use crate::abi::errno::Errno;
+
+    /// Sealing what is sealed is nothing new to keep, ranges that touch
+    /// are one, and an address space keeps no more than it may have
+    /// mappings: each `mseal` was an entry, for as long as the address
+    /// space lived.
+    #[test]
+    fn sealed_ranges_merge_and_are_bounded() {
+        use super::super::Kernel;
+        let mut sealed = Vec::new();
+        for _ in 0..1000 {
+            assert!(Kernel::seal(&mut sealed, 7, 0x1000, 0x3000));
+        }
+        assert_eq!(sealed, [(7, 0x1000, 0x3000)]);
+        assert!(Kernel::seal(&mut sealed, 7, 0x3000, 0x4000), "touching");
+        assert!(Kernel::seal(&mut sealed, 7, 0x8000, 0x9000), "apart");
+        assert!(Kernel::seal(&mut sealed, 8, 0x2000, 0x5000), "another's");
+        assert!(Kernel::seal(&mut sealed, 7, 0x0000, 0x2000), "overlapping");
+        sealed.sort_unstable();
+        assert_eq!(
+            sealed,
+            [(7, 0, 0x4000), (7, 0x8000, 0x9000), (8, 0x2000, 0x5000)]
+        );
+        assert!(Kernel::seal(&mut sealed, 7, 0x3000, 0x8000), "joining two");
+        assert_eq!(sealed.iter().filter(|s| s.0 == 7).count(), 1);
+        // Ranges apart, to the most an address space keeps.
+        let mut sealed = Vec::new();
+        let at = |i: usize| (i as u64) << 16;
+        for i in 0..Kernel::MAX_SEALS {
+            sealed.push((7, at(i), at(i) + 0x1000));
+        }
+        assert!(!Kernel::seal(
+            &mut sealed,
+            7,
+            at(70_000),
+            at(70_000) + 0x1000
+        ));
+        assert_eq!(sealed.len(), Kernel::MAX_SEALS);
+        // One that joins what is there (three of them) still goes in, and
+        // another's.
+        assert!(Kernel::seal(&mut sealed, 7, at(3), at(5)));
+        assert_eq!(sealed.len(), Kernel::MAX_SEALS - 2);
+        assert!(Kernel::seal(&mut sealed, 8, at(70_000), at(70_001)));
+    }
 
     #[test]
     fn affinity_is_limited_to_the_vm_cpus() {

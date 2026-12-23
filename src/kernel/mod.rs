@@ -7554,6 +7554,11 @@ impl Kernel {
         let mut child_mem = if share_vm {
             None
         } else {
+            // (The copy's seals are its own: no room for them, no copy.)
+            let seals = sh.sealed.iter().filter(|s| s.0 == cx.cur.mm).count();
+            if sh.sealed.len() + seals > Self::MAX_SEALS_ANYWHERE {
+                return err(Errno::ENOMEM);
+            }
             let t0 = stats::start();
             let child = mem.try_fork();
             stats::event(stats::Event::ForkCopy, t0);
