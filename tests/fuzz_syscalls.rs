@@ -1003,3 +1003,16 @@ fn a_structure_at_the_top_of_the_address_space_is_efault() {
         );
     }
 }
+
+/// `rt_sigreturn` with a stack pointer whose frame wraps round the top of
+/// the address space: the frame reads as zeros, as any unreadable one does
+/// (the task then runs from address 0, where it faults).
+#[test]
+fn rt_sigreturn_takes_a_stack_pointer_at_the_top_of_the_address_space() {
+    for cfg in [X64, A64] {
+        for sp in [HUGE, HUGE - 0x80, HUGE - 0x130, HUGE - 0x1100, 8] {
+            let r = ran(cfg, &[sys(cfg, "RtSigreturn", [0; 6]).sp(sp)]);
+            assert_eq!(r.exited, Some(0), "{sp:#x}");
+        }
+    }
+}

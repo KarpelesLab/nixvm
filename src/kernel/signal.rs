@@ -1826,7 +1826,7 @@ impl Kernel {
         // On entry to the restorer, rsp pointed at pretcode; its `ret` popped 8,
         // so uc_mcontext is at rsp + (MCTX_OFF - 8).
         let mctx = vcpu.sp().wrapping_add(MCTX_OFF - 8);
-        let read = |i: usize| mem.read_u64(mctx + (i as u64) * 8).unwrap_or(0);
+        let read = |i: usize| mem.read_u64(mctx.wrapping_add((i as u64) * 8)).unwrap_or(0);
         for (i, &gpr) in Self::GREG_TO_GPR.iter().enumerate() {
             match i {
                 REG_RSP | REG_RIP | REG_EFL | REG_CSGSFS | 19 | 20 | 21 | 22 => {}
@@ -1873,7 +1873,7 @@ impl Kernel {
             }
         }
         // Restore the signal mask the handler ran under (uc_sigmask).
-        if let Ok(mask) = mem.read_u64(uc + 296) {
+        if let Ok(mask) = mem.read_u64(uc.wrapping_add(296)) {
             cx.cur.blocked = mask;
         }
     }
@@ -2067,26 +2067,28 @@ impl Kernel {
         vcpu: &mut dyn crate::vcpu::Vcpu,
         mem: &GuestMemory,
     ) {
+        // (Any stack pointer at all: the frame of a wild one wraps and reads
+        // as zeros.)
         let frame = vcpu.sp();
-        let uc = frame + AA64_SIGINFO_SIZE;
-        let mctx = uc + AA64_UC_MCONTEXT_OFF;
+        let uc = frame.wrapping_add(AA64_SIGINFO_SIZE);
+        let mctx = |off: u64| uc.wrapping_add(AA64_UC_MCONTEXT_OFF).wrapping_add(off);
         let read = |addr: u64| mem.read_u64(addr).unwrap_or(0);
         for i in 0..31u64 {
-            vcpu.set_reg(i as usize, read(mctx + 8 + i * 8)); // x0..x30
+            vcpu.set_reg(i as usize, read(mctx(8 + i * 8))); // x0..x30
         }
-        vcpu.set_sp(read(mctx + 256));
-        vcpu.set_rflags(read(mctx + 272)); // pstate before pc, order is immaterial
-        vcpu.set_pc(read(mctx + 264));
-        cx.cur.blocked = read(uc + 40); // uc_sigmask
+        vcpu.set_sp(read(mctx(256)));
+        vcpu.set_rflags(read(mctx(272))); // pstate before pc, order is immaterial
+        vcpu.set_pc(read(mctx(264)));
+        cx.cur.blocked = read(uc.wrapping_add(40)); // uc_sigmask
         let (mut off, end) = (AA64_RESERVED_OFF, AA64_RESERVED_OFF + 4096);
         while off + 8 <= end {
-            let head = read(mctx + off);
+            let head = read(mctx(off));
             let (magic, size) = (head & 0xffff_ffff, head >> 32);
             if magic == 0 || size < 8 || size % 16 != 0 || off + size > end {
                 break;
             }
             if magic == FPSIMD_MAGIC && size == FPSIMD_CONTEXT_SIZE {
-                if let Ok(state) = mem.read_vec(mctx + off + 8, FPSIMD_PAYLOAD as usize) {
+                if let Ok(state) = mem.read_vec(mctx(off + 8), FPSIMD_PAYLOAD as usize) {
                     vcpu.set_simd_state(&state);
                 }
                 break;
@@ -2334,7 +2336,7 @@ impl Kernel {
             && alt_size != 0
             && !on_alt
         {
-            alt_sp + alt_size
+            alt_sp.wrapping_add(alt_size)
         } else {
             cur_sp
         };
