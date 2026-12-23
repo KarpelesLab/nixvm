@@ -798,9 +798,13 @@ What a Darwin program is told, where the kernel has no such thing:
   into (`EPERM`). `struct kinfo_proc` carries identity, credentials, state,
   terminal and groups; kernel addresses and signal masks are zero.
   `kern.procargs2` is the program's path and arguments; the environment is
-  not kept after `exec`. Every process's start time is the sandbox's (no
-  task records its own), its resident size is what it has mapped, its CPU
-  time is all told as user time. Another user's process shows its
+  not kept after `exec`. A Darwin process's start time is when it was
+  forked (a new program in it doesn't change that); its resident size
+  (`PROC_PIDTASKINFO`, `proc_pid_rusage`) is the pages of its mappings that
+  have a frame, counted when asked, up to 4 GiB of mappings; its CPU time
+  is all told as user time. Its threads (`PROC_PIDLISTTHREADS`,
+  `PROC_PIDLISTTHREADIDS`, `PROC_PIDTHREADINFO`, `PROC_PIDTHREADID64INFO`)
+  are listed by the handle libpthread gave each, or by ID. Another user's process shows its
   `PROC_PIDTBSDINFO` but not its task, files or memory (`EPERM`), as XNU.
 - **Mapped files** (`PROC_PIDREGIONPATHINFO`): mappings made with `mmap`
   name their file. The program and `dyld` are copied in by the loader, so
@@ -915,13 +919,12 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
    ACLs, the terminal requests Linux's ptys lack (`TIOCSTI`, `TIOCEXCL`,
    `TIOCPKT`).
 7. *(done, round 6)* **sysctl/proc_info**: `kern.proc.*`, `kern.procargs2`
-   and `proc_info` for the processes a task can see, below. Left: the
-   thread flavours (`PROC_PIDTHREADINFO`, `PROC_PIDLISTTHREADS`), socket
-   and shared-memory descriptors (`PROC_PIDFDSOCKETINFO`, …), work queue
-   and coalition calls, a process's environment in `kern.procargs2`, a
-   start time of its own for each process, and — in Mach, not here —
-   `task_read_for_pid` with `task_info`/`thread_info` on another task,
-   which is where `ps` gets a process's state, sizes and CPU share.
+   and `proc_info` for the processes a task can see, below; since
+   round 7 the thread flavours, a start time of its own for each process
+   and its resident size. Left: socket and shared-memory descriptors
+   (`PROC_PIDFDSOCKETINFO`, …), work queue and coalition calls, a
+   process's environment in `kern.procargs2`, and a thread's recent CPU
+   share (`ps`'s `%CPU` is 0).
 8. *(rounds 4 and 5)* **Processes** still need `POSIX_SPAWN_RESETIDS`,
    fileports, `setpriority` and `process_policy`.
 9. *(done, round 7)* **Networking**: see *Sockets and name resolution*
@@ -1085,8 +1088,11 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   `tar`, `find -newer` and `xattr` in the sandbox's `/tmp`;
   `a_macos_root_lists_processes` runs `ps` (launchd, the shell, a child and
   its arguments), `sysctl`, `lsof` on another process, and on a pty made by
-  `script`: `tty`, `stty`, `ps`'s terminal column and `zsh -i`. Real-root
-  tests run one at a time.
+  `script`: `tty`, `stty`, `ps`'s terminal column and `zsh -i`;
+  `a_macos_root_inspects_processes` runs `ps` on a sleeping and a spinning
+  process (state, sizes, CPU time), `vmmap` on a sleeping one and `sample`
+  on a spinning one.
+  Real-root tests run one at a time.
 
 ### Milestones
 

@@ -78,6 +78,7 @@ pub(super) fn kinfo_proc(p: &Proc) -> [u8; KINFO_LEN] {
     let mut put = |at: usize, v: &[u8]| k[at..at + v.len()].copy_from_slice(v);
     // kp_proc (`struct extern_proc`). p_un.p_starttime: a timeval.
     put(0, &(p.start as i64).to_le_bytes());
+    put(8, &p.start_usec.to_le_bytes());
     let mut flag = P_LP64 | P_EXEC;
     if p.tty.is_some() {
         flag |= P_CONTROLT;
@@ -267,6 +268,7 @@ mod tests {
             tpgid: 7,
             leader: pid == 2,
             start: 1_700_000_000,
+            start_usec: 0,
             cpu_ns: 0,
             nfiles: 3,
             threads: 1,

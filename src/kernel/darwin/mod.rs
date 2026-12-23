@@ -134,6 +134,9 @@ pub(super) struct Task {
     /// is, and how large (`proc_info`'s `SET_DYLD_IMAGES`): 0 until it
     /// does. A new program starts over; a forked child has its parent's.
     dyld: std::sync::Arc<[std::sync::atomic::AtomicU64; 2]>,
+    /// When the process started (it was forked, or is the VM's first), on
+    /// the VM's clock: a new program in it doesn't change that.
+    born: std::time::Duration,
 }
 
 /// The send rights the kernel keeps for a task: its special ports
@@ -319,6 +322,7 @@ impl Task {
             aborted: std::sync::Arc::default(),
             fault: thread_state::Fault::default(),
             dyld: std::sync::Arc::default(),
+            born: crate::clock::now_monotonic(),
             state: std::sync::Arc::new(std::sync::Mutex::new(state)),
             wq: None,
             wait_until: None,

@@ -58,13 +58,16 @@ pub(super) struct Proc {
     pub tpgid: i32,
     /// Whether it leads its session.
     pub leader: bool,
-    /// When it started, in seconds since 1970.
+    /// When it started, in seconds since 1970, and the microseconds past.
     pub start: u64,
+    pub start_usec: u32,
     /// CPU time it has used, in nanoseconds.
     pub cpu_ns: u64,
     pub nfiles: u32,
     pub threads: u32,
     /// Bytes it has mapped (0 when another CPU has its memory just now).
+    /// (Those of them that are resident take counting: only for the one
+    /// process asked about, [`Kernel::darwin_resident`].)
     pub vsize: u64,
     /// A number no other process has had.
     pub serial: u64,
@@ -96,6 +99,7 @@ impl Proc {
             tpgid: 0,
             leader: true,
             start,
+            start_usec: 0,
             cpu_ns: 0,
             nfiles: 0,
             threads: 1,
@@ -169,12 +173,14 @@ impl Kernel {
     /// When the sandbox started, in seconds since 1970: what every
     /// process's start is told as.
     pub(super) fn darwin_boot_secs() -> u64 {
-        static BOOT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *BOOT.get_or_init(|| {
-            crate::clock::now_unix()
-                .saturating_sub(crate::clock::now_monotonic())
-                .as_secs()
-        })
+        Self::darwin_boot_time().as_secs()
+    }
+
+    /// When the sandbox started, since 1970: what the VM's clock counts
+    /// from.
+    fn darwin_boot_time() -> std::time::Duration {
+        static BOOT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+        *BOOT.get_or_init(|| crate::clock::now_unix().saturating_sub(crate::clock::now_monotonic()))
     }
 
     /// Every process the task can see, launchd first, then by PID. `mem`
@@ -231,6 +237,13 @@ impl Kernel {
                     .and_then(|s| s.try_lock().ok().map(|m| m.mapped_bytes()))
                     .unwrap_or(0)
             };
+            // A Darwin process says when it started; any other is as old
+            // as the VM.
+            let born = info
+                .darwin
+                .as_ref()
+                .map_or_else(Default::default, |d| d.born);
+            let started = Self::darwin_boot_time() + born;
             let (state, xstatus) = match info.run {
                 _ if info.pid == cx.cur.pid => (State::Run, 0),
                 RunState::Running if info.parked => (State::Sleep, 0),
@@ -261,7 +274,8 @@ impl Kernel {
                 tty,
                 tpgid,
                 leader: sid == info.tgid,
-                start,
+                start: started.as_secs(),
+                start_usec: started.subsec_micros(),
                 cpu_ns: cpu_ns.min(u128::from(u64::MAX)) as u64,
                 nfiles: fds_of(&sh, cx, info).map_or(0, |t| t.len() as u32),
                 threads: threads as u32,

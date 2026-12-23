@@ -1100,6 +1100,108 @@ fn a_macos_root_lists_processes() {
     );
 }
 
+/// Tools of a real macOS userland that look into another process
+/// (`NIXVM_DARWIN_ROOT`, as [`a_macos_root_runs_echo`]): `ps` telling a
+/// sleeping process from a spinning one, with their sizes and CPU time, and
+/// `vmmap` (where the root has it: a Mac's own) — a read port for the
+/// process, where its `dyld` keeps the image list, its regions and which of
+/// their pages are resident, with the process suspended meanwhile — and
+/// `sample`, which stops a spinning process's thread again and again to
+/// read its registers and stack.
+#[test]
+fn a_macos_root_inspects_processes() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    let root = Path::new(&root);
+    let _one = one_at_a_time();
+    // (`yes` writes to nothing: it only spins.)
+    let script = "sleep 600 & /usr/bin/yes > /dev/null & sleep 2; \
+                  /bin/ps -axo stat=,rss=,vsz=,time=,comm=; kill %1 %2";
+    let (code, out, err) = boot_with(root, &["/bin/sh", "-c", script], 1 << 30);
+    assert_eq!(code, 0, "ps: {err}");
+    let rows: Vec<Vec<&str>> = out
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    let row = |comm: &str| {
+        rows.iter()
+            .find(|r| r.len() == 5 && r[4].ends_with(comm))
+            .unwrap_or_else(|| panic!("ps, no {comm}: {out}"))
+    };
+    let seconds = |t: &str| -> f64 {
+        let (m, s) = t.split_once(':').expect("a time");
+        m.parse::<f64>().unwrap() * 60.0 + s.parse::<f64>().unwrap()
+    };
+    let (sleep, yes) = (row("sleep"), row("yes"));
+    assert!(sleep[0].starts_with('S'), "ps, a sleeper's state: {out}");
+    assert!(yes[0].starts_with('R'), "ps, a spinner's state: {out}");
+    assert!(seconds(yes[3]) > 0.5, "ps, a spinner's CPU time: {out}");
+    assert!(seconds(sleep[3]) < 0.5, "ps, a sleeper's CPU time: {out}");
+    for r in [sleep, yes] {
+        let (rss, vsz): (u64, u64) = (r[1].parse().unwrap(), r[2].parse().unwrap());
+        assert!(rss > 0 && rss < vsz, "ps, sizes: {out}");
+    }
+    if !root.join("usr/bin/vmmap").exists() {
+        eprintln!("no vmmap(1) in the root; skipping its part");
+        return;
+    }
+    let script = "sleep 600 & sleep 1; /usr/bin/vmmap $! 2>/dev/null; kill $!";
+    let (code, out, err) = boot_with(root, &["/bin/sh", "-c", script], 4 << 30);
+    assert_eq!(code, 0, "vmmap: {err}");
+    let has = |want: &[&str]| {
+        out.lines().any(|l| {
+            let words: Vec<&str> = l.split_whitespace().collect();
+            want.iter().all(|w| words.contains(w))
+        })
+    };
+    assert!(has(&["Path:", "/bin/sleep"]), "vmmap, the program: {out}");
+    assert!(
+        has(&["Virtual", "Memory", "Map", "of", "process", "3", "(sleep)"]),
+        "vmmap: {out}"
+    );
+    // The program's own code, some of it resident; a library by its name
+    // (where the root has a shared cache); the totals.
+    let text = out
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .find(|w| w.iter().any(|w| w.starts_with("100000000-")))
+        .unwrap_or_else(|| panic!("vmmap, the program's first region: {out}"));
+    let rsdnt = text
+        .iter()
+        .position(|w| *w == "[")
+        .map(|i| text[i + 2])
+        .expect("vmmap, a size column");
+    assert!(text.contains(&"r-x/rwx"), "vmmap, code: {out}");
+    assert_ne!(rsdnt, "0K", "vmmap, resident code: {out}");
+    assert!(has(&["==== Summary for process 3"]) || has(&["Summary", "for", "process", "3"]));
+    assert!(has(&["TOTAL"]), "vmmap, totals: {out}");
+    if !root.join("usr/bin/sample").exists() {
+        eprintln!("no sample(1) in the root; skipping its part");
+        return;
+    }
+    // A spinning process sampled for a second: each sample suspends its
+    // thread, reads its registers and walks its stack through the task's
+    // port; the frames are named from the images `dyld` lists.
+    let script = "/usr/bin/yes > /dev/null & sleep 1; \
+                  /usr/bin/sample $! 1 -file /tmp/sample.txt 2>/dev/null; \
+                  cat /tmp/sample.txt; kill $!";
+    let (code, out, err) = boot_with(root, &["/bin/sh", "-c", script], 4 << 30);
+    assert_eq!(code, 0, "sample: {err}");
+    let has = |want: &str| out.lines().any(|l| l.contains(want));
+    assert!(has("Analysis of sampling yes (pid 3)"), "sample: {out}");
+    assert!(has("Call graph:"), "sample, a call graph: {out}");
+    assert!(
+        has("(in libsystem_kernel.dylib)") && has("(in yes)"),
+        "sample, frames by image: {out}"
+    );
+    assert!(
+        has("/usr/lib/system/libsystem_kernel.dylib"),
+        "sample, images: {out}"
+    );
+}
+
 /// Tools of a real macOS userland on the VM's sockets, with no network
 /// granted (`NIXVM_DARWIN_ROOT`, as [`a_macos_root_runs_echo`]): `nc` both
 /// ways over loopback, `rsync` between two directories (a `socketpair` to
@@ -1360,6 +1462,18 @@ fn signals_and_processes_run_on_a_macos_root() {
             ],
         ),
         (
+            "tasks",
+            &[
+                "own sizes=1 vm=1 threads=1 same=1 ident=1 basic=1 ext=1 bad_flavor=1",
+                "thread listed=1 suspended=1 stopped=1 told=1 where=1 neon=1 small=1 resumed=1 runs=1 over=1 set=1 landed=1",
+                "child port=1 pid=1 name=1 name_info=1 name_only=1 threads=1 info=1 held=1 token=1 dyld=1",
+                "memory overwrite=1 ool=1 nowhere=1 remap=1 resident=1 region=1 recurse=1 end=1 guarded=1 wrote=1 own_untouched=1 code=42",
+                "registers got=1 where=1 set=1 code=77",
+                "who launchd=1 nobody=1 other_user=refused",
+                "done",
+            ],
+        ),
+        (
             "cold",
             &[
                 "cold machport serial=0",
@@ -1387,18 +1501,6 @@ fn signals_and_processes_run_on_a_macos_root() {
                 "proc fork=1 exec=1 exit=1 code=7 child_write=1",
                 "vnode deleted=1 directory=1 closed=1",
                 "dispatch vnode=1",
-            ],
-        ),
-        (
-            "tasks",
-            &[
-                "own sizes=1 vm=1 threads=1 same=1 ident=1 basic=1 ext=1 bad_flavor=1",
-                "thread listed=1 suspended=1 stopped=1 told=1 where=1 neon=1 small=1 resumed=1 runs=1 over=1 set=1 landed=1",
-                "child port=1 pid=1 name=1 name_info=1 name_only=1 threads=1 info=1 held=1 token=1 dyld=1",
-                "memory overwrite=1 ool=1 nowhere=1 remap=1 resident=1 region=1 recurse=1 end=1 guarded=1 wrote=1 own_untouched=1 code=42",
-                "registers got=1 where=1 set=1 code=77",
-                "who launchd=1 nobody=1 other_user=refused",
-                "done",
             ],
         ),
         (

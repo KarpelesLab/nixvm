@@ -128,6 +128,7 @@ impl Task {
                 self.dyld_info()
                     .map_or_else(Default::default, |(at, size)| [at.into(), size.into()]),
             ),
+            born: crate::clock::now_monotonic(),
             state: Arc::new(Mutex::new(state)),
             wq: None,
             wait_until: None,

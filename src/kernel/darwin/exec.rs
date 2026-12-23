@@ -94,6 +94,7 @@ impl Kernel {
             kept = Some((
                 std::sync::Arc::clone(&old.watch),
                 std::sync::Arc::clone(&old.ports),
+                old.born,
             ));
             // The old image's port names go (XNU's exec makes a new task):
             // its rights are released now.
@@ -113,9 +114,11 @@ impl Kernel {
                 let mut task = Task::new(cx.cur.tgid, cx.cur.pid);
                 // Watchers of the process go on watching it; its special
                 // and registered ports stay.
-                if let Some((w, p)) = kept {
+                // It is as old as it was.
+                if let Some((w, p, born)) = kept {
                     task.watch = w;
                     task.ports = p;
+                    task.born = born;
                 }
                 cx.cur.darwin = Some(Box::new(task));
                 keys.is_none() || vcpu.set_pauth(keys)

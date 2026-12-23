@@ -170,6 +170,7 @@ fn bsdinfo(p: &Proc) -> Vec<u8> {
     o.u32(112, p.tpgid as u32);
     o.u32(116, p.nice as u32);
     o.u64(120, p.start); // pbi_start_tvsec
+    o.u64(128, p.start_usec.into()); // pbi_start_tvusec
     o.0
 }
 
@@ -192,10 +193,10 @@ fn shortinfo(p: &Proc) -> Vec<u8> {
 
 /// `struct proc_taskinfo` for `p`: its sizes, the CPU time it has used
 /// (all told as user time: none is kept apart), its threads.
-fn taskinfo(p: &Proc) -> Vec<u8> {
+fn taskinfo(p: &Proc, resident: u64) -> Vec<u8> {
     let mut o = Out::new(TASKINFO_LEN);
     o.u64(0, p.vsize); // pti_virtual_size
-    o.u64(8, p.vsize); // pti_resident_size
+    o.u64(8, resident); // pti_resident_size
     o.u64(16, p.cpu_ns); // pti_total_user
     o.u64(32, p.cpu_ns); // pti_threads_user
     o.u32(48, 1); // pti_policy: POLICY_TIMESHARE
@@ -388,7 +389,7 @@ impl Kernel {
                 match call {
                     CALL_PIDINFO => self.darwin_pidinfo(cx, &p, flavor, arg, buf, size, vcpu, mem),
                     CALL_PIDFDINFO => self.darwin_pidfdinfo(cx, &p, flavor, arg, buf, size, mem),
-                    _ => Self::darwin_pidrusage(cx, &p, flavor, buf, mem),
+                    _ => self.darwin_pidrusage(cx, &p, flavor, buf, mem),
                 }
             }
             // proc_set_dyld_all_image_info(buffer, size): the dynamic
@@ -456,6 +457,24 @@ impl Kernel {
             return Err(Errno::EPERM);
         }
         Ok(())
+    }
+
+    /// How many bytes of process `p` are resident: the pages of its
+    /// mappings that have a frame, counted now (0 for a zombie, and when
+    /// another CPU has its memory just now).
+    fn darwin_resident(&self, cx: &ServiceCtx, p: &Proc, mem: &GuestMemory) -> u64 {
+        self.darwin_with_task(cx, p, |sh, info| {
+            if info.mm == cx.cur.mm {
+                return super::vmregion::resident_bytes(mem);
+            }
+            // (Another task's memory is only ever tried: its lock sorts
+            // before the one held here.)
+            sh.spaces
+                .get(info.mm)
+                .and_then(|s| s.try_lock().ok())
+                .map_or(0, |m| super::vmregion::resident_bytes(&m))
+        })
+        .unwrap_or(0)
     }
 
     /// Run `f` on the task that is process `p` (its leader, or the caller
@@ -583,10 +602,13 @@ impl Kernel {
                     }
                 }
             }
-            TASKINFO => whole(mem, buf, size, &taskinfo(p)),
+            TASKINFO => {
+                let resident = self.darwin_resident(cx, p, mem);
+                whole(mem, buf, size, &taskinfo(p, resident))
+            }
             TASKALLINFO => {
                 let mut out = bsdinfo(p);
-                out.extend_from_slice(&taskinfo(p));
+                out.extend_from_slice(&taskinfo(p, self.darwin_resident(cx, p, mem)));
                 whole(mem, buf, size, &out)
             }
             LISTFDS => {
@@ -747,6 +769,7 @@ impl Kernel {
     /// `p` — its CPU time and its size; the rest (wakeups, I/O, energy) is
     /// not counted and reads 0.
     fn darwin_pidrusage(
+        &self,
         cx: &ServiceCtx,
         p: &Proc,
         flavor: u64,
@@ -761,8 +784,9 @@ impl Kernel {
         }
         let mut o = Out::new(len);
         o.u64(16, p.cpu_ns); // ri_user_time
-        o.u64(64, p.vsize); // ri_resident_size
-        o.u64(72, p.vsize); // ri_phys_footprint
+        let resident = self.darwin_resident(cx, p, mem);
+        o.u64(64, resident); // ri_resident_size
+        o.u64(72, resident); // ri_phys_footprint
         if mem.write(buf, &o.0).is_err() {
             return Call::fail(Errno::EFAULT);
         }
@@ -811,6 +835,7 @@ mod tests {
             tpgid: shifted(4),
             leader: false,
             start: 1_700_000_000,
+            start_usec: 0,
             cpu_ns: 5_000_000,
             nfiles: 4,
             threads: 2,
@@ -848,7 +873,7 @@ mod tests {
         assert_eq!(u32_at(&s, 36), 501);
         assert_eq!(u32_at(&s, 56), 22);
 
-        let t = taskinfo(&proc());
+        let t = taskinfo(&proc(), 0x1_0000);
         assert_eq!(t.len(), 96);
         assert_eq!(u64_at(&t, 0), 0x40_0000);
         assert_eq!(u64_at(&t, 16), 5_000_000);
