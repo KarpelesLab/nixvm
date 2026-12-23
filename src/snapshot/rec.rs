@@ -100,6 +100,41 @@ impl Field for Bytes {
     }
 }
 
+/// How many bytes of array entries a record may decode to for each byte it
+/// is written in, and how many on top of that whatever its size.
+///
+/// An entry takes a byte to write (an empty map, a `null`) and its type's
+/// size to hold, hundreds of times that: a chunk of such entries, which
+/// compresses to nothing, would otherwise be a file of a few kilobytes that
+/// takes gigabytes to read. What nixvm writes stays far below both: every
+/// field of a record is written, so its entries take about three bytes to
+/// hold for each byte written at most, and the allowance is for tables of
+/// free slots (`null`s: over a hundred thousand of them).
+const ROOM_PER_BYTE: usize = 16;
+const ROOM_ALLOWANCE: usize = 32 << 20;
+
+std::thread_local! {
+    /// What the record being decoded on this thread may still hold in array
+    /// entries ([`from_slice`] sets it); `usize::MAX` outside of one.
+    static ROOM: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Take one entry of type `T` from what the record may hold.
+fn charge<T>() -> Result<(), DecodeError> {
+    ROOM.with(|room| match room.get() {
+        usize::MAX => Ok(()),
+        left => match left.checked_sub(std::mem::size_of::<T>()) {
+            Some(left) => {
+                room.set(left);
+                Ok(())
+            }
+            None => Err(DecodeError::message(
+                "more entries than a record of its size can hold",
+            )),
+        },
+    })
+}
+
 impl<T: Field> Field for Vec<T> {
     fn put(&self, e: &mut Enc) {
         let _ = e.array(self.len() as u64);
@@ -112,10 +147,12 @@ impl<T: Field> Field for Vec<T> {
         let mut out = Vec::new();
         if let Some(n) = len {
             for _ in 0..n {
+                charge::<T>()?;
                 out.push(T::get(d)?);
             }
         } else {
             while d.datatype()? != Type::Break {
+                charge::<T>()?;
                 out.push(T::get(d)?);
             }
             d.set_position(d.position() + 1);
@@ -205,13 +242,36 @@ pub fn to_vec<T: Field>(v: &T) -> Vec<u8> {
 
 /// Decode a record from bytes (trailing bytes are an error: a record is a
 /// whole chunk).
+///
+/// What the record's arrays hold is bounded by its size: a record whose
+/// entries would take more than 16 times its bytes and 32 MiB to hold is
+/// refused, not held.
 pub fn from_slice<T: Field>(b: &[u8]) -> Result<T, DecodeError> {
     let mut d = Dec::new(b);
-    let v = T::get(&mut d)?;
+    let room = b
+        .len()
+        .saturating_mul(ROOM_PER_BYTE)
+        .saturating_add(ROOM_ALLOWANCE);
+    let outer = ROOM.with(|r| r.replace(room));
+    let v = T::get(&mut d);
+    ROOM.with(|r| r.set(outer));
+    let v = v?;
     if d.position() != b.len() {
         return Err(DecodeError::message("trailing bytes after a record"));
     }
     Ok(v)
+}
+
+/// How many bytes of array entries decoding `b` as a `T` holds: what it
+/// takes of [`from_slice`]'s allowance (for the test that keeps the
+/// allowance far above what real records need).
+#[cfg(test)]
+pub(crate) fn entry_bytes<T: Field>(b: &[u8]) -> usize {
+    let mut d = Dec::new(b);
+    let start = usize::MAX - 1;
+    let outer = ROOM.with(|r| r.replace(start));
+    let _ = T::get(&mut d);
+    start - ROOM.with(|r| r.replace(outer))
 }
 
 /// Whether every value of `keys` is different (a `const fn`, so a record
@@ -325,6 +385,33 @@ mod tests {
             5 => maybe: Option<i64>,
             6 => big: u128,
             7 => pair: (i32, bool),
+        }
+    }
+
+    /// What the committed snapshots' records hold in array entries is a
+    /// small part of what [`from_slice`] allows a record of their size.
+    #[test]
+    fn real_records_use_little_of_the_room_for_entries() {
+        use crate::snapshot::{container, image, kind};
+        for bytes in [
+            &include_bytes!("../../tests/fixtures/snapshot-v1.nxs")[..],
+            &include_bytes!("../../tests/fixtures/snapshot-v2.nxs")[..],
+        ] {
+            let mut r = container::Reader::new(bytes).unwrap();
+            while let Some(c) = r.next_chunk().unwrap() {
+                let held = match c.kind {
+                    kind::MANIFEST => entry_bytes::<image::Manifest>(&c.data),
+                    kind::MACHINE => entry_bytes::<image::MachineImage>(&c.data),
+                    kind::FS_TREE => entry_bytes::<image::FsTree>(&c.data),
+                    _ => continue,
+                };
+                assert!(
+                    held * 4 < ROOM_PER_BYTE * c.data.len(),
+                    "a record of kind {} and {} bytes holds {held} bytes of entries",
+                    c.kind,
+                    c.data.len()
+                );
+            }
         }
     }
 

@@ -1162,3 +1162,29 @@ fn a_network_event_clock_at_its_end_is_refused() {
     let said = refusal(&bytes);
     assert!(said.contains("event clock"), "{said}");
 }
+
+/// An array's entry takes a byte to write (an empty record) and its type's
+/// size to hold: megabytes of them, which compress to a few hundred bytes,
+/// decoded to gigabytes. A record may hold what 16 times its size does
+/// (and 32 MiB).
+#[test]
+fn a_record_of_more_entries_than_its_size_can_hold_is_refused() {
+    // {1: [3 million empty records]}: the machine's tasks.
+    let mut tasks = vec![0xbf, 0x01, 0x9a, 0x00, 0x30, 0x00, 0x00];
+    tasks.resize(tasks.len() + (3 << 20), 0xa0);
+    tasks.push(0xff);
+    let mut w = Work::of(seed("x86_64/0/"));
+    w.compression = Compression::Zstd;
+    w.pieces
+        .iter_mut()
+        .find(|p| p.kind == kind::MACHINE)
+        .unwrap()
+        .data = tasks;
+    let bytes = frame(&w);
+    assert!(bytes.len() < 256 << 10, "{} bytes", bytes.len());
+    let said = refusal(&bytes);
+    assert!(
+        said.contains("more entries than a record of its size can hold"),
+        "{said}"
+    );
+}
