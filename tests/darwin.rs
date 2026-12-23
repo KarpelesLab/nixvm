@@ -27,6 +27,10 @@ use nixvm::abi::Arch;
 #[path = "darwin/x86.rs"]
 mod x86;
 
+/// arm64e programs: pointer authentication, on the software CPU.
+#[path = "darwin/arm64e.rs"]
+mod arm64e;
+
 /// A writer the test reads back.
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);

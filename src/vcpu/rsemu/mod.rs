@@ -222,6 +222,12 @@ fn advertised() -> Config {
     cfg
 }
 
+/// How far the core's address authentication goes
+/// ([`PacCpu::level`]): its `ID_AA64ISAR1_EL1.APA`.
+pub(super) fn pauth_level() -> u8 {
+    ((part().id_aa64isar1() >> 4) & 0xf) as u8
+}
+
 /// The core's form of nixvm's keys.
 fn pac_key(key: u128) -> pac::PacKey {
     pac::PacKey::new((key >> 64) as u64, key as u64)

@@ -251,6 +251,24 @@ pub enum PacCpu {
     Rsemu,
 }
 
+impl PacCpu {
+    /// How far this CPU's address authentication goes, as
+    /// `ID_AA64ISAR1_EL1.APA`/`API` count it: 1 FEAT_PAuth, 2 FEAT_EPAC,
+    /// 3 FEAT_PAuth2, 4 FEAT_FPAC (an authentication that fails is an
+    /// exception, [`Exit::PacFail`]), 5 FEAT_FPACCOMBINE (in the combined
+    /// instructions too). What a guest is told its CPU does.
+    #[must_use]
+    pub fn level(self) -> u8 {
+        match self {
+            Self::Rsemu => rsemu::pauth_level(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Hvf => hvf::pauth_level(),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            Self::Hvf => 0,
+        }
+    }
+}
+
 /// Something that interrupts a vcpu running on another host thread, so it
 /// returns [`Exit::Interrupted`] promptly (see [`Vcpu::kicker`]). Calling it
 /// when the vcpu isn't running is harmless: at worst its next run returns at

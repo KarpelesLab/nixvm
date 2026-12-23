@@ -183,6 +183,10 @@ const TABLE: &[(&str, &[i32], Kind)] = &[
     ("hw.optional.arm.FEAT_CRC32", &[], Kind::Int),
     ("hw.optional.arm.FEAT_LSE", &[], Kind::Int),
     ("hw.optional.arm.FEAT_PAuth", &[], Kind::Int),
+    ("hw.optional.arm.FEAT_PAuth2", &[], Kind::Int),
+    ("hw.optional.arm.FEAT_FPAC", &[], Kind::Int),
+    ("hw.optional.arm.FEAT_FPACCOMBINE", &[], Kind::Int),
+    ("hw.optional.ptrauth", &[], Kind::Int),
     ("vm.pagesize", &[], Kind::Int),
     ("hw.ephemeral_storage", &[], Kind::Int),
     ("hw.tbfrequency", &[], Kind::Quad),
@@ -353,6 +357,7 @@ impl Kernel {
         };
         let (ncpus, memsize) = host_facts(mem);
         let (ncpus, memsize) = (ncpus as i32, memsize as i64);
+        let pauth = vcpu.pac_cpu().map_or(0, crate::vcpu::PacCpu::level);
         // What an x86-64 task is told instead.
         if self.arch == crate::abi::Arch::X86_64
             && let Some(value) = super::x86::sysctl(name)
@@ -457,8 +462,15 @@ impl Kernel {
             | "hw.optional.armv8_1_atomics"
             | "hw.optional.arm.FEAT_CRC32"
             | "hw.optional.arm.FEAT_LSE" => int(1),
+            // Pointer authentication, as far as the CPU the task runs on
+            // takes it (`ID_AA64ISAR1_EL1`, as XNU reads it); `ptrauth`:
+            // whether user code may be arm64e.
+            "hw.optional.arm.FEAT_PAuth" | "hw.optional.ptrauth" => int(i32::from(pauth >= 1)),
+            "hw.optional.arm.FEAT_PAuth2" => int(i32::from(pauth >= 3)),
+            "hw.optional.arm.FEAT_FPAC" => int(i32::from(pauth >= 4)),
+            "hw.optional.arm.FEAT_FPACCOMBINE" => int(i32::from(pauth >= 5)),
             // kern.securelevel, kern.hostid, kern.safeboot,
-            // kern.secure_kernel, kern.hv_vmm_present, FEAT_PAuth,
+            // kern.secure_kernel, kern.hv_vmm_present,
             // hw.ephemeral_storage, security.mac.lockdown_mode_state.
             _ => int(0),
         }

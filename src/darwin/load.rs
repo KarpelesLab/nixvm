@@ -261,7 +261,8 @@ pub fn load(
     if x86 {
         map_commpage_x86(mem, ncpus)?;
     } else {
-        map_commpage(mem, ncpus)?;
+        // (A CPU that takes arm64e slices authenticates pointers.)
+        map_commpage(mem, ncpus, accept.contains(&Cpu::Arm64e))?;
     }
 
     let top = mem.base() + mem.size();
@@ -320,14 +321,22 @@ fn map_segments(mem: &mut GuestMemory, m: &MachO<'_>, slide: u64) -> Result<(), 
     Ok(())
 }
 
-/// Fill and map the arm64 commpage (`osfmk/arm/cpu_capabilities.h`).
-fn map_commpage(mem: &mut GuestMemory, ncpus: u32) -> Result<(), LoadError> {
+/// `kHasFeatPAuth` in the commpage's capabilities: the CPU authenticates
+/// pointers.
+const CAP_PAUTH: u64 = 1 << 51;
+
+/// Fill and map the arm64 commpage (`osfmk/arm/cpu_capabilities.h`), for a
+/// CPU that authenticates pointers (`pauth`) or doesn't.
+fn map_commpage(mem: &mut GuestMemory, ncpus: u32, pauth: bool) -> Result<(), LoadError> {
     let mut page = vec![0u8; COMMPAGE_LEN as usize];
     let ncpus = ncpus.clamp(1, 255) as u8;
     // The signature, then the 64-bit capabilities word.
     page[..15].copy_from_slice(b"commpage 64-bit");
-    // kHasNeon, and the CPU count in bits 16-23 (kNumCPUs).
-    let caps: u64 = 0x100 | u64::from(ncpus) << 16;
+    // kHasNeon, the CPU count in bits 16-23 (kNumCPUs), kHasFeatPAuth.
+    let mut caps: u64 = 0x100 | u64::from(ncpus) << 16;
+    if pauth {
+        caps |= CAP_PAUTH;
+    }
     page[0x10..0x18].copy_from_slice(&caps.to_le_bytes());
     page[0x1e..0x20].copy_from_slice(&3u16.to_le_bytes()); // _COMM_PAGE_VERSION
     page[0x20..0x24].copy_from_slice(&(caps as u32).to_le_bytes());
@@ -534,9 +543,29 @@ mod tests {
         assert_eq!(w(6), 0);
         assert_eq!(s(w(7)), "executable_path=/bin/x");
         assert!(s(w(8)).starts_with("ptr_munge=0x"));
-        // The commpage: 16 KiB pages, 2 CPUs.
+        // The commpage: 16 KiB pages, 2 CPUs, a CPU that doesn't
+        // authenticate pointers.
         assert_eq!(m.read_vec(COMMPAGE_ARM64 + 0x22, 1).unwrap(), [2]);
         assert_eq!(m.read_vec(COMMPAGE_ARM64 + 0x25, 1).unwrap(), [14]);
+        assert_eq!(m.read_u64(COMMPAGE_ARM64 + 0x10).unwrap() & CAP_PAUTH, 0);
+
+        // On a CPU that does, the commpage says so — whichever slice runs —
+        // and the program's arm64e slice is the one taken.
+        let mut exe_e = exe.clone();
+        exe_e[8..12].copy_from_slice(&0x8000_0002u32.to_le_bytes());
+        for (file, cpu) in [(&exe, Cpu::Arm64), (&exe_e, Cpu::Arm64e)] {
+            let mut m = mem();
+            let accept = accepted(crate::abi::Arch::Aarch64, true);
+            let l = load(&mut m, file, Some(&dyld), accept, "/bin/x", &spec, 2).unwrap();
+            assert_eq!((l.cpu, l.dyld_cpu), (cpu, Some(Cpu::Arm64)));
+            assert_ne!(m.read_u64(COMMPAGE_ARM64 + 0x10).unwrap() & CAP_PAUTH, 0);
+            let apple = (0..64)
+                .map_while(|i| m.read_u64(l.image.stack_pointer + i * 8).ok())
+                .filter(|&p| p > 0x1_0000_0000)
+                .filter_map(|p| m.read_cstr(p, 64).ok())
+                .any(|s| s == b"arm64e_abi=os");
+            assert_eq!(apple, cpu == Cpu::Arm64e, "arm64e_abi for {cpu:?}");
+        }
     }
 
     #[test]

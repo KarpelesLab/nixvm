@@ -641,7 +641,12 @@ static void procs(void) {
     // PROC_PIDREGIONPATHINFO, one mapping after another as lsof walks
     // them: this code's is read and execute (the loader copies a program
     // in, so no file is named for it); past the last there is none.
+    // (A function's address: as arm64e, its pointer with the signature off.)
+#if __has_feature(ptrauth_calls)
+    u64 at = 0, here = (u64)__builtin_ptrauth_strip((void *)&procs, 0);
+#else
     u64 at = 0, here = (u64)&procs;
+#endif
     int regions = 0, text = 0;
     for (;;) {
         r = sys6(PROC_INFO, 2, pid, 8, (i64)at, (i64)big, 1272);

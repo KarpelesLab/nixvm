@@ -64,8 +64,20 @@ impl Backend for HvfBackend {
 /// `.API` (an architected or an implementation-defined algorithm, the latter
 /// Apple's) is non-zero. Asked of the hardware once.
 pub(crate) fn pauth_supported() -> bool {
-    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HAS.get_or_init(|| vcpu::id_aa64isar1().is_ok_and(|isar1| (isar1 >> 4) & 0xff != 0))
+    pauth_level() != 0
+}
+
+/// How far the guest CPU's address authentication goes
+/// ([`crate::vcpu::PacCpu::level`]): the larger of `ID_AA64ISAR1_EL1.APA`
+/// and `.API`, 0 for none. Asked of the hardware once.
+pub(crate) fn pauth_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        vcpu::id_aa64isar1().map_or(0, |isar1| {
+            let (apa, api) = ((isar1 >> 4) & 0xf, (isar1 >> 8) & 0xf);
+            apa.max(api) as u8
+        })
+    })
 }
 
 #[cfg(test)]
