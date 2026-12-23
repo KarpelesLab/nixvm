@@ -1188,3 +1188,53 @@ fn a_record_of_more_entries_than_its_size_can_hold_is_refused() {
         "{said}"
     );
 }
+
+/// What counts up in a machine (task ids, namespaces, inodes, socket
+/// events, `memfd_create` names) is added to at its next use: one restored
+/// at the end of its range overflowed there. No machine counts that far.
+#[test]
+fn a_counter_at_the_end_of_its_range_is_refused() {
+    let s = seed("x86_64/0/");
+    let said = refusal(&edited(s, kind::MACHINE, |m: &mut img::MachineImage| {
+        m.next_pid = i32::MAX;
+    }));
+    assert!(said.contains("a next task id"), "{said}");
+    let said = refusal(&edited(s, kind::MACHINE, |m: &mut img::MachineImage| {
+        m.memfd_seq = u64::MAX;
+    }));
+    assert!(said.contains("a memfd counter"), "{said}");
+    let said = refusal(&edited_where(
+        s,
+        kind::FS_TREE,
+        |t: &img::FsTree| t.kind == "tmpfs",
+        |t: &mut img::FsTree| t.next_inode = u64::MAX,
+    ));
+    assert!(said.contains("inode counter"), "{said}");
+    // socket(AF_UNIX, SOCK_STREAM), unshare(CLONE_NEWUTS).
+    let s = after(&[
+        Op::sys(0, 41, [1, 1, 0, 0, 0, 0]),
+        Op::sys(0, 272, [0x0400_0000, 0, 0, 0, 0, 0]),
+    ]);
+    assert!(restores(&s.bytes).is_ok());
+    let said = refusal(&edited(&s, kind::MACHINE, |m: &mut img::MachineImage| {
+        let net = m.net.as_mut().expect("a network");
+        let sock = net.socks.iter_mut().flatten().next().expect("a socket");
+        sock.edge_seq = u64::MAX;
+    }));
+    assert!(said.contains("a socket whose event counter"), "{said}");
+    let said = refusal(&edited(&s, kind::NAMESPACES, |n: &mut img::NsImage| {
+        n.next_ns_id = u32::MAX;
+    }));
+    assert!(said.contains("a namespace counter"), "{said}");
+    for next in [i32::MAX, 0, -5] {
+        let said = refusal(&edited(&s, kind::NAMESPACES, |n: &mut img::NsImage| {
+            let mut ns = img::PidNsImage::default();
+            (ns.id, ns.next) = (7, next);
+            n.pid_ns.push(ns);
+        }));
+        assert!(
+            said.contains("a PID namespace whose next task id"),
+            "{said}"
+        );
+    }
+}

@@ -193,6 +193,20 @@ impl Kernel {
         let Some(ns) = ns else {
             return Ok(());
         };
+        // Counters at the end of their range overflow at the next namespace
+        // or task: no machine counts that far.
+        if ns.next_ns_id > u32::MAX / 2 {
+            return Err(corrupt("a namespace counter that has run out"));
+        }
+        if ns
+            .pid_ns
+            .iter()
+            .any(|n| !(1..=i32::MAX / 2).contains(&n.next))
+        {
+            return Err(corrupt(
+                "a PID namespace whose next task id is out of range",
+            ));
+        }
         if let Some(cg) = &ns.cgroups {
             self.cgroups
                 .lock()

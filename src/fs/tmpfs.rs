@@ -564,6 +564,10 @@ impl TmpFs {
         if !matches!(fs.nodes.get(""), Some(Node::Dir { .. })) {
             return Err("a tmpfs without a root directory".into());
         }
+        // (One at the end of its range would overflow at the next file.)
+        if next_inode > u64::MAX / 2 {
+            return Err("a tmpfs whose inode counter has run out".into());
+        }
         fs.next_inode = next_inode.max(2);
         Ok(fs)
     }

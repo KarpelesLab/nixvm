@@ -2577,13 +2577,15 @@ impl Shared {
         }
     }
 
+    /// Linux's largest `pid_max`: task ids stay under it.
+    const PID_MAX: i32 = 1 << 22;
+
     /// The next free task id. Ids count up to Linux's largest `pid_max`, then
     /// start over, skipping any still in use.
     fn alloc_pid(&mut self) -> i32 {
-        const PID_MAX: i32 = 1 << 22;
         loop {
             let pid = self.next_pid;
-            self.next_pid = if pid + 1 >= PID_MAX {
+            self.next_pid = if pid + 1 >= Self::PID_MAX {
                 self.pids_wrapped = true;
                 2
             } else {

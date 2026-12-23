@@ -3779,6 +3779,14 @@ impl Kernel {
                 },
             }));
         }
+        // A counter at the end of its range overflows at its next use: no
+        // machine counts that far.
+        if m.next_pid > super::Shared::PID_MAX {
+            return Err(corrupt("a next task id past the largest there is"));
+        }
+        if m.memfd_seq > u64::MAX / 2 {
+            return Err(corrupt("a memfd counter that has run out"));
+        }
         sh.next_pid = m.next_pid.max(2);
         sh.pids_wrapped = m.pids_wrapped;
         sh.memfd_seq = m.memfd_seq;

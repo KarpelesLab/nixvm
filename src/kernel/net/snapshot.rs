@@ -669,6 +669,9 @@ impl Net {
             let mut sock = Sock::new(s.netns, s.domain, kind, s.nonblock);
             sock.opts = opts_of(&s.opts);
             sock.refs = s.refs as usize;
+            if s.edge_seq > u64::MAX / 2 {
+                return Err("a socket whose event counter has run out".into());
+            }
             sock.edge_seq = s.edge_seq;
             sock.last_event = s.last_event;
             sock.seqpacket = s.seqpacket;

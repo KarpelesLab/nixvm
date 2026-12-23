@@ -525,6 +525,9 @@ impl Listener {
     pub(super) fn from_image(
         i: &crate::snapshot::image::SeccompListenerImage,
     ) -> Result<Arc<Self>, String> {
+        if i.next_key > u64::MAX / 2 {
+            return Err("a seccomp listener whose descriptor counter has run out".into());
+        }
         let mut notifs: Vec<Notif> = Vec::with_capacity(i.notifs.len());
         for k in &i.notifs {
             let data: [u8; 64] = k.data.0.as_slice().try_into().map_err(|_| {
