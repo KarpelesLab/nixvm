@@ -197,9 +197,10 @@ jobs:
 
       # On KVM here, unlike the `test` job, whose runner has no access to /dev/kvm,
       # and on an aarch64 guest (the interpreter), built with a cross compiler.
-      # Also clang/lld for the Mach-O programs (lld's ld64.lld) and Mesa's
-      # software GLES 3 (EGL without a GPU) for the GPU tests.
-      - name: Install an aarch64 cross compiler, a 32-bit libc (for ia32), clang/lld (for 32-bit ARM and Darwin) and a software GL
+      # Also clang/lld for the Mach-O programs (lld's ld64.lld), gdb and
+      # elfutils' eu-stack to read core dumps back, and Mesa's software GLES 3
+      # (EGL without a GPU) for the GPU tests.
+      - name: Install an aarch64 cross compiler, a 32-bit libc (for ia32), clang/lld (for 32-bit ARM and Darwin), debuggers and a software GL
         if: matrix.backend == 'kvm'
         # gcc-multilib (which conflicts with the cross compiler) would also add
         # the /usr/include/asm link that -m32 builds find the x86 headers by.
@@ -212,7 +213,7 @@ jobs:
           apt=(sudo apt-get -o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
           "${apt[@]}" update
           "${apt[@]}" install -y gcc-aarch64-linux-gnu libc6-dev-i386 "lib32gcc-$(gcc -dumpversion | cut -d. -f1)-dev" clang lld \
-            libegl1 libgles2 libgl1-mesa-dri
+            gdb elfutils libegl1 libgles2 libgl1-mesa-dri
           [ -e /usr/include/asm ] || sudo ln -s x86_64-linux-gnu/asm /usr/include/asm
 
       # 32-bit ARM ones too: built by clang/lld against Alpine's armv7 musl
@@ -314,6 +315,36 @@ jobs:
           cargo test --features apkg --test azusa --test oneshot -- --nocapture "${args[@]}" 2>&1 | tee azusa.log
           if grep -q 'skipping' azusa.log; then
             echo '::error::an AzusaOS test skipped itself'
+            exit 1
+          fi
+
+      # The next two are in the `test` job's `cargo test` too, but without
+      # their inputs there: here are /dev/kvm, a 32-bit libc, the aarch64 cross
+      # compiler and the debuggers.
+
+      # The same float code on rsemu and on the real CPU, bit for bit.
+      - name: Compare the software CPU's floating point with the hardware's
+        if: matrix.backend == 'kvm'
+        run: |
+          set -o pipefail
+          cargo test --test float_diff -- --nocapture 2>&1 | tee float.log
+          if grep -q 'skipping' float.log; then
+            echo '::error::the float differential test skipped itself'
+            exit 1
+          fi
+
+      # Snapshots taken and restored on KVM, and from KVM to rsemu and back
+      # (tests/snapshot.rs, i386 guests too); asked of a running machine from
+      # outside it, and the core dumps of crashed processes read back by gdb
+      # (x86-64, i386) and eu-stack (aarch64) (tests/snapshot_cli.rs).
+      - name: Run the snapshot tests on KVM and read core dumps with gdb and eu-stack
+        if: matrix.backend == 'kvm'
+        run: |
+          set -o pipefail
+          cargo test --test snapshot --test snapshot_cli -- --nocapture 2>&1 | tee snapshot.log
+          # Expected: the Hypervisor.framework cases, which are a Mac's.
+          if grep 'skipping' snapshot.log | grep -v 'skipping the HVF case'; then
+            echo '::error::a snapshot test skipped itself'
             exit 1
           fi
 
