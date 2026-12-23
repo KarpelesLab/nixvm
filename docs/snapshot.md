@@ -834,7 +834,7 @@ RAM and tmpfs. The table below describes their page encoding.
 | guest output the host hadn't taken yet (a blocked host stdout/stderr), their `O_NONBLOCK` | `MachineImage::out_unwritten`, `out_nonblock` (keys 60, 61), written first after the restore | done |
 | open file descriptions: path, offset, append, access mode (shared by identity across dup/fork) | `OfdImage`, re-pinned open | done |
 | directory streams (`getdents` position) | `FdImage` path + pos | done |
-| status flags | `O_APPEND` with the description; `O_NONBLOCK` with the pipe/socket/… it's on (a regular file's has no effect and isn't kept by nixvm) | done |
+| status flags | `O_APPEND` and `O_NOATIME` (`OfdImage` key 6) with the description; `O_NONBLOCK` with the pipe/socket/… it's on (a regular file's has no effect and isn't kept by nixvm) | done |
 | fcntl owner (`F_SETOWN[_EX]`), `F_SETSIG`, lease, `F_NOTIFY`, write hint | `FdMetaImage` | done |
 | unlinked-but-open files (orphans), `O_TMPFILE` | the hidden name (its contents are in its filesystem's tree, as any file's) | done |
 | record locks, OFD locks (by description), `flock`, memfd seals; a waiter (`F_SETLKW`, `flock`) | `FilesImage` lock tables; the waiter re-issues its call | done |
@@ -844,9 +844,9 @@ RAM and tmpfs. The table below describes their page encoding.
 
 | Kind | How | Status |
 |---|---|---|
-| tmpfs (incl. `/tmp`, an overlay's upper) | every node (inode numbers kept, hard links, xattrs, times, modes, owners), file pages | done |
+| tmpfs (incl. `/tmp`, an overlay's upper) | every node (inode numbers kept, hard links, xattrs, modes, owners), file pages; its access, modification and status-change times to the nanosecond, its birth time and its inode flags (`FsNode` keys 12–17: the nanoseconds, `ctime`, `btime`, `flags`, and the Darwin flags `chflags` kept). A snapshot from before those keys restores with what it has: whole seconds, the modification time as the status-change time, no birth time (`statx` then reports none for that file), no flags | done |
 | overlay (tmpfs upper over a read-only host directory) | upper in full, lower by reference | done |
-| bind (host directory, `Passthrough`) | by path + identity (device, inode) checked on restore, `force` to override | done |
+| bind (host directory, `Passthrough`) | by path + identity (device, inode) checked on restore, `force` to override. Its files' times and flags are the host's, before and after | done |
 | bind with protected paths (`Passthrough::protect`) | kind `bind-protected`: as a bind, with the protected paths (`FsTree::protected`), protected again on restore; an older nixvm, which would leave them writable, refuses the kind by name (`protected_binds_unchanging_binds_and_added_device_nodes_restore`) | done. Under an overlay (as its lower or a persistent upper): refused, naming the overlay |
 | bind declared unchanging (`Passthrough::unchanging`) | as a plain bind: the declaration is a function, which a snapshot can't hold, and only lets nixvm remember what it read. The restored mapping shows the same files (they never changed, as the embedder vouched) and reads them from the host again | done (the embedder's optimisation isn't carried over) |
 | proc, sysfs, devtmpfs, cgroup2 | made afresh (sized to the new CPU count); `/dev/shm`'s contents are area memory's (`MemoryImage::shm_fs`) | done |

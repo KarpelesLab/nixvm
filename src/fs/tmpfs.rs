@@ -568,7 +568,9 @@ impl TmpFs {
         fs.nodes.clear();
         // A snapshot from before these were kept has whole seconds, no
         // status-change time (it was reported as the modification time), no
-        // birth time and no flags.
+        // birth time and no flags. One from anywhere may say anything:
+        // nanoseconds stay under a second, and the flags are those a tmpfs
+        // keeps.
         let time = |sec: i64, nsec: u32| Time::new(sec, nsec.min(999_999_999));
         let meta = |n: &crate::snapshot::image::FsNode| {
             let mtime = time(n.mtime, n.mtime_nsec);
@@ -580,7 +582,7 @@ impl TmpFs {
                 mtime,
                 ctime: n.ctime.map_or(mtime, |(s, ns)| time(s, ns)),
                 btime: n.btime.map(|(s, ns)| time(s, ns)),
-                flags: n.flags,
+                flags: n.flags & flags::TMPFS_MODIFIABLE,
                 bsd_flags: n.bsd_flags,
                 seen: false,
                 xattrs: n
@@ -2052,6 +2054,88 @@ mod tests {
             flags::NODUMP | flags::NOATIME
         );
         fs.unlink("d/new").unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_keeps_times_birth_and_flags_and_an_older_one_restores_without() {
+        use crate::snapshot::image::FsNode;
+        let mut fs = TmpFs::new();
+        fs.create("f", 0o644).unwrap();
+        let at = SetTime::at(Time::new(1_000_000_000, 123_456_789));
+        let mt = SetTime::at(Time::new(1_500_000_000, 987_654_321));
+        fs.set_times("f", at, mt).unwrap();
+        fs.set_flags("f", flags::NODUMP | flags::APPEND, Some(0x8004))
+            .unwrap();
+        let before = fs.stat("f").unwrap();
+        let (nodes, next) = fs.snapshot_nodes().unwrap();
+        let mut back = TmpFs::from_snapshot(&nodes, next).unwrap();
+        let after = back.stat("f").unwrap();
+        assert_eq!(after.atime, Time::new(1_000_000_000, 123_456_789));
+        assert_eq!(after.mtime, Time::new(1_500_000_000, 987_654_321));
+        assert_eq!(after.ctime, before.ctime);
+        assert_eq!(after.btime, before.btime);
+        assert!(after.btime.is_some());
+        assert_eq!(
+            (after.flags, after.bsd_flags),
+            (flags::NODUMP | flags::APPEND, 0x8004)
+        );
+        // The flags still bind.
+        assert_eq!(back.unlink("f").unwrap_err().raw_os_error(), Some(1));
+
+        // As a snapshot from before any of this was kept has them: whole
+        // seconds, and nothing under the new keys.
+        let old: Vec<FsNode> = nodes
+            .iter()
+            .map(|n| FsNode {
+                atime_nsec: 0,
+                mtime_nsec: 0,
+                ctime: None,
+                btime: None,
+                flags: 0,
+                bsd_flags: 0,
+                ..n.clone()
+            })
+            .collect();
+        let mut back = TmpFs::from_snapshot(&old, next).unwrap();
+        let a = back.stat("f").unwrap();
+        assert_eq!(a.atime, Time::secs(1_000_000_000));
+        assert_eq!(a.mtime, Time::secs(1_500_000_000));
+        assert_eq!(
+            a.ctime, a.mtime,
+            "the change time was the modification time"
+        );
+        assert_eq!((a.btime, a.flags, a.bsd_flags), (None, 0, 0));
+        back.unlink("f").unwrap();
+
+        // And one that somebody made up: more than a second of nanoseconds,
+        // every flag there is.
+        let odd: Vec<FsNode> = nodes
+            .iter()
+            .map(|n| FsNode {
+                atime_nsec: u32::MAX,
+                ctime: Some((i64::MAX, u32::MAX)),
+                btime: Some((i64::MIN, 1_000_000_000)),
+                flags: u32::MAX,
+                ..n.clone()
+            })
+            .collect();
+        let mut back = TmpFs::from_snapshot(&odd, next).unwrap();
+        let a = back.stat("f").unwrap();
+        assert_eq!(a.atime, Time::new(1_000_000_000, 999_999_999));
+        assert_eq!(a.ctime, Time::new(i64::MAX, 999_999_999));
+        assert_eq!(a.btime, Some(Time::new(i64::MIN, 999_999_999)));
+        assert_eq!(a.flags, flags::TMPFS_MODIFIABLE);
+        // It is read and changed as any other, whatever its times say.
+        let mut buf = [0u8; 4];
+        back.read_accessed("f", 0, &mut buf, Atime::Relative)
+            .unwrap();
+        back.set_flags("f", 0, None).unwrap();
+        back.write_at("f", 0, b"x").unwrap();
+        assert_eq!(back.stat("f").unwrap().size, 1);
+        // (Its directory was made immutable too.)
+        assert_eq!(back.unlink("f").unwrap_err().raw_os_error(), Some(1));
+        back.set_flags("", 0, None).unwrap();
+        back.unlink("f").unwrap();
     }
 
     #[test]
