@@ -542,8 +542,12 @@ fn check_apkg_queries(out: &str, probe: Probe, platform: &str, other: Option<&st
     let f: Vec<&str> = list.split(' ').collect();
     assert_eq!(f[1], f[3], "{list}");
     assert!(f[1].parse::<usize>().unwrap() > 2, "{list}");
-    assert_eq!(f[2], "1", "{list}");
-    assert!(f[4].parse::<usize>().unwrap() > 1, "several pages: {list}");
+    // How many of the largest pages (an ioctl's 14 bits of size) the whole
+    // listing takes is the live database's to say: arm64's `bin/` outgrew
+    // one. Small pages take more of them either way.
+    let (largest, small): (usize, usize) = (f[2].parse().unwrap(), f[4].parse().unwrap());
+    assert!(largest >= 1, "{list}");
+    assert!(small > largest, "several pages: {list}");
     assert_eq!(&f[5..], ["True", "True"], "{list}");
     has("collapsed lib");
     has("package dev-lang.python.core.");
