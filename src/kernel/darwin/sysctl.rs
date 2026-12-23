@@ -184,6 +184,8 @@ const TABLE: &[(&str, &[i32], Kind)] = &[
     ("hw.optional.arm.FEAT_LSE", &[], Kind::Int),
     ("hw.optional.arm.FEAT_PAuth", &[], Kind::Int),
     ("vm.pagesize", &[], Kind::Int),
+    ("hw.ephemeral_storage", &[], Kind::Int),
+    ("security.mac.lockdown_mode_state", &[], Kind::Int),
 ];
 
 impl Kernel {
@@ -392,7 +394,8 @@ impl Kernel {
             | "hw.optional.arm.FEAT_CRC32"
             | "hw.optional.arm.FEAT_LSE" => int(1),
             // kern.securelevel, kern.hostid, kern.safeboot,
-            // kern.secure_kernel, kern.hv_vmm_present, FEAT_PAuth.
+            // kern.secure_kernel, kern.hv_vmm_present, FEAT_PAuth,
+            // hw.ephemeral_storage, security.mac.lockdown_mode_state.
             _ => int(0),
         }
     }

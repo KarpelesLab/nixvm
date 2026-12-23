@@ -8,8 +8,9 @@
 //! `PROC_PIDTBSDINFO`, `PROC_PIDT_SHORTBSDINFO`,
 //! `PROC_PIDUNIQIDENTIFIERINFO`, `PROC_PIDPATHINFO`; for the caller's own
 //! user's (root: anyone's), `PROC_PIDTASKINFO`, `PROC_PIDTASKALLINFO`,
-//! `PROC_PIDLISTFDS`, `PROC_PIDVNODEPATHINFO`, `PROC_PIDREGIONINFO` and
-//! `PROC_PIDREGIONPATHINFO`, and a descriptor's `PROC_PIDFDVNODEINFO`,
+//! `PROC_PIDLISTFDS`, `PROC_PIDLISTFILEPORTS` (there are none),
+//! `PROC_PIDVNODEPATHINFO`, `PROC_PIDREGIONINFO`, `PROC_PIDREGIONPATHINFO`
+//! and `PROC_PIDREGIONPATHINFO2`, and a descriptor's `PROC_PIDFDVNODEINFO`,
 //! `PROC_PIDFDVNODEPATHINFO`, `PROC_PIDFDPIPEINFO` and
 //! `PROC_PIDFDKQUEUEINFO`. The rest (threads, sockets, work queues) is
 //! counted as unsupported.
@@ -44,7 +45,9 @@ const REGIONPATHINFO: u64 = 8;
 const VNODEPATHINFO: u64 = 9;
 const PATHINFO: u64 = 11;
 const SHORTBSDINFO: u64 = 13;
+const LISTFILEPORTS: u64 = 14;
 const UNIQIDENTIFIERINFO: u64 = 17;
+const REGIONPATHINFO2: u64 = 22;
 /// `proc_pidfdinfo` flavours.
 const FDVNODEINFO: u64 = 1;
 const FDVNODEPATHINFO: u64 = 2;
@@ -505,7 +508,8 @@ impl Kernel {
                 }
                 return Call::done(n as i64, Post::Bsd);
             }
-            LISTFDS | TASKALLINFO | TASKINFO | REGIONINFO | REGIONPATHINFO | VNODEPATHINFO => {}
+            LISTFDS | TASKALLINFO | TASKINFO | REGIONINFO | REGIONPATHINFO | REGIONPATHINFO2
+            | VNODEPATHINFO | LISTFILEPORTS => {}
             other => {
                 self.note_unsupported("Darwin proc_info flavor", other);
                 return Call::fail(Errno::EOPNOTSUPP);
@@ -543,6 +547,8 @@ impl Kernel {
                     .collect();
                 list(mem, buf, size, 8, &out)
             }
+            // Descriptors sent as Mach ports: there are none here.
+            LISTFILEPORTS => list(mem, buf, size, 8, &[]),
             VNODEPATHINFO => {
                 let Some((cwd, root)) =
                     self.darwin_with_task(cx, p, |sh, info| dirs_of(sh, cx, info))
@@ -572,12 +578,17 @@ impl Kernel {
                 let Some(regions) = regions else {
                     return Call::fail(Errno::EBUSY);
                 };
+                // PROC_PIDREGIONPATHINFO2 tells of mapped files alone.
+                let regions: Vec<Region> = regions
+                    .into_iter()
+                    .filter(|r| flavor != REGIONPATHINFO2 || r.name.starts_with('/'))
+                    .collect();
                 // Past the last mapping there is nothing to tell.
                 let Some(r) = region_at(&regions, arg) else {
                     return Call::fail(Errno::EINVAL);
                 };
                 let mut out = regioninfo(r, crate::darwin::load::DARWIN_PAGE).to_vec();
-                if flavor == REGIONPATHINFO {
+                if flavor != REGIONINFO {
                     // prp_vip: the file mapped there, if one is.
                     if r.name.starts_with('/') {
                         out.extend_from_slice(&self.darwin_vnode_info_path(cx, &r.name));

@@ -609,6 +609,28 @@ static void procs(void) {
     kv("regioninfo", err(r) ? err(r) : (u64)r.x0);
     kv("regioninfo_holds", (u64)(w64(big + 80) <= here && here < w64(big + 80) + w64(big + 88)));
 
+    // PROC_PIDREGIONPATHINFO2 tells of mapped files alone: one is mapped
+    // here, and found by its name.
+    f = (int)sys(SYS_open, (i64)"/etc/darwin-probe", 0, 0);
+    u64 map = (u64)sys6(SYS_mmap, 0, 0x4000, 1, 2 /* MAP_PRIVATE */, f, 0).x0;
+    sys(SYS_close, f, 0, 0);
+    int mapped = 0;
+    for (at = 0, regions = 0; regions < 4096; regions++) {
+        r = sys6(PROC_INFO, 2, pid, 22, (i64)at, (i64)big, 1272);
+        if (r.carry)
+            break;
+        if (w64(big + 80) == map)
+            mapped = same(big + 96 + 152, "/etc/darwin-probe") && w32(big + 60) == 1 /* SM_COW */
+                     && w32(big + 96 + 136) == 1 /* VREG */;
+        at = w64(big + 80) + w64(big + 88);
+    }
+    kv("regionpath2_file", (u64)mapped);
+    kv("regionpath2_end", err(r));
+    sys(SYS_munmap, (i64)map, 0x4000, 0);
+    // PROC_PIDLISTFILEPORTS: no descriptor is out as a Mach port.
+    r = sys6(PROC_INFO, 2, pid, 14, 0, (i64)big, 64);
+    kv("listfileports", err(r) * 1000 + (u64)r.x0);
+
     // proc_pid_rusage(RUSAGE_INFO_V4).
     zero(big, 296);
     r = sys6(PROC_INFO, 9, pid, 4, 0, (i64)big, 0);
