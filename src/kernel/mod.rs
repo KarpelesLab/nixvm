@@ -10445,8 +10445,7 @@ impl Kernel {
             return written;
         }
         if written > 0 {
-            self.fsn_access_fd(vfs, cx, in_fd);
-            self.fsn_modify_fd(vfs, cx, out_fd);
+            self.fsn_copied(vfs, cx, in_fd, out_fd);
         }
         let advanced = written as u64;
         if use_ptr {
@@ -10550,8 +10549,7 @@ impl Kernel {
             offset.add(w as u64);
         }
         if w > 0 {
-            self.fsn_access_fd(vfs, cx, fd_in);
-            self.fsn_modify_fd(vfs, cx, fd_out);
+            self.fsn_copied(vfs, cx, fd_in, fd_out);
         }
         w as i64
     }
@@ -13800,7 +13798,6 @@ impl Kernel {
     /// len)` back to their backing files (their guest memory is the source of
     /// truth). `len == 0` flushes every shared mapping (process teardown).
     /// With `forget` (an unmapping), the list drops the mappings it covered.
-    #[allow(clippy::unused_self)]
     fn flush_shared_maps(
         &self,
         vfs: &mut MountTable,
@@ -13831,6 +13828,8 @@ impl Kernel {
             }
             if let Ok(bytes) = mem.read_vec(m.base, writable as usize) {
                 let _ = vfs.write_at(&m.path, m.offset, &bytes);
+                // (Stores through a mapping are told to no watcher.)
+                self.fsn_quiet(vfs, &m.path);
             }
         }
         // An unmapping forgets what it covered (a partial one keeps the rest).

@@ -480,6 +480,7 @@ pub(crate) mod host {
 
     use oscall::fs::linux::inotify::{self, Events};
 
+    use crate::kernel::fs_ext::EXCHANGE_SUFFIX;
     use crate::kernel::fsnotify::{FsNotify, NodeKey, inm};
     use crate::kernel::orphan::ORPHAN_PREFIX;
 
@@ -571,8 +572,11 @@ pub(crate) mod host {
                     let Ok(name) = name.transpose() else {
                         continue;
                     };
-                    // The hidden names of files unlinked while open.
-                    if name.is_some_and(|n| n.starts_with(ORPHAN_PREFIX)) {
+                    // The hidden names of files unlinked while open, and
+                    // the one an exchange passes through.
+                    if name.is_some_and(|n| {
+                        n.starts_with(ORPHAN_PREFIX) || n.ends_with(EXCHANGE_SUFFIX)
+                    }) {
                         continue;
                     }
                     if own.iter().flatten().any(|&(n, nm)| n == node && nm == name) {

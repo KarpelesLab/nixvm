@@ -1190,6 +1190,60 @@ impl Kernel {
         }
     }
 
+    /// The kernel itself wrote the file at `path` — a shared mapping's
+    /// pages going back to it — which Linux tells no watcher of: what the
+    /// host's inotify says of that write isn't passed on either.
+    #[inline]
+    pub(super) fn fsn_quiet(&self, vfs: &mut MountTable, path: &str) {
+        if self.fsnotify.active() && self.host_watches() {
+            self.fsn_quiet_slow(vfs, path);
+        }
+    }
+
+    #[cold]
+    fn fsn_quiet_slow(&self, vfs: &mut MountTable, path: &str) {
+        if let Some(a) = vfs.stat(path)
+            && let Some(s) = self.fsn_subject(vfs, path, &a)
+        {
+            self.host_settle(&[Some((s.node, None)), named(s.parent.as_ref())]);
+        }
+    }
+
+    /// Bytes went from the file descriptor `from` is open on to the one
+    /// `to` is (`sendfile`, `copy_file_range`): one was read, the other
+    /// written.
+    #[inline]
+    pub(super) fn fsn_copied(&self, vfs: &mut MountTable, cx: &ServiceCtx, from: u64, to: u64) {
+        if self.fsnotify.active() {
+            self.fsn_copied_slow(vfs, cx, from, to);
+        }
+    }
+
+    #[cold]
+    fn fsn_copied_slow(&self, vfs: &mut MountTable, cx: &ServiceCtx, from: u64, to: u64) {
+        let mut subject = |fd: u64| {
+            let Some(Fd::File { path, .. }) = cx.cur.fds.get(fd as i32) else {
+                return None;
+            };
+            let a = vfs.stat(path)?;
+            self.fsn_subject(vfs, path, &a)
+        };
+        let (from, to) = (subject(from), subject(to));
+        // (Both at once: what the host says of either is this call's.)
+        self.host_settle(&[
+            from.as_ref().map(|s| (s.node, None)),
+            from.as_ref().and_then(|s| named(s.parent.as_ref())),
+            to.as_ref().map(|s| (s.node, None)),
+            to.as_ref().and_then(|s| named(s.parent.as_ref())),
+        ]);
+        if let Some(s) = &from {
+            self.fsnotify.file_event(s, inm::ACCESS, true, 0);
+        }
+        if let Some(s) = &to {
+            self.fsnotify.file_event(s, inm::MODIFY, true, ev::WRITE);
+        }
+    }
+
     /// The file at `path` was given a size (`fsnotify_change` with
     /// `ATTR_SIZE`).
     #[inline]
@@ -1298,17 +1352,22 @@ impl Kernel {
 
     #[cold]
     fn fsn_linked_slow(&self, vfs: &mut MountTable, old: &str, new: &str) {
-        if let Some(a) = vfs.stat(old) {
-            let node = (a.dev, a.inode);
+        let node = vfs.stat(old).map(|a| (a.dev, a.inode));
+        let old_dir = Self::fsn_dir_of(vfs, old);
+        let new_dir = Self::fsn_dir_of(vfs, new);
+        // (All at once: what the host says of any of them is this call's.)
+        self.host_settle(&[
+            node.map(|n| (n, None)),
+            named(old_dir.as_ref()),
+            named(new_dir.as_ref()),
+        ]);
+        if let Some(node) = node {
             // A file with no name that just got one has it from now on.
             self.fsnotify.lock().unlinked.remove(&node);
-            let old_dir = Self::fsn_dir_of(vfs, old);
-            self.host_settle(&[Some((node, None)), named(old_dir.as_ref())]);
             self.fsnotify
                 .inode_event(node, false, inm::ATTRIB, ev::LINK | ev::ATTRIB);
         }
-        if let Some(dir) = Self::fsn_dir_of(vfs, new) {
-            self.host_settle(&[named(Some(&dir))]);
+        if let Some(dir) = new_dir {
             self.fsnotify.name_event(&dir, inm::CREATE, 0, ev::WRITE);
         }
     }
