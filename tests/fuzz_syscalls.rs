@@ -1039,3 +1039,27 @@ fn clone3_answers_efault_for_arguments_it_cannot_read() {
         assert!(r.contains(&2), "{r:?}");
     }
 }
+
+/// `setitimer` with the largest `tv_sec` there is: the time saturates, as
+/// Linux's does (`timeval_valid` allows it), where adding the microseconds
+/// overflowed.
+#[test]
+fn setitimer_takes_the_largest_time() {
+    for cfg in [X64, A64] {
+        // { it_interval, it_value }: a second value of i64::MAX seconds and
+        // 999999 microseconds.
+        let it = [0, 0, i64::MAX as u64, 999_999]
+            .map(u64::to_le_bytes)
+            .concat();
+        for which in 0..3 {
+            let r = took(
+                cfg,
+                &[
+                    sys(cfg, "Setitimer", [which, SCRATCH, 0, 0, 0, 0]).poke(SCRATCH, &it),
+                    sys(cfg, "Getitimer", [which, SCRATCH + 0x100, 0, 0, 0, 0]),
+                ],
+            );
+            assert_eq!(r, [0, 0], "which {which}");
+        }
+    }
+}

@@ -14561,8 +14561,11 @@ impl Kernel {
             let word = |o: usize| i64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
             let tv = |o: usize| {
                 let (sec, usec) = (word(o), word(o + 8));
-                (sec >= 0 && (0..1_000_000).contains(&usec))
-                    .then(|| (sec as u64).saturating_mul(1_000_000_000) + usec as u64 * 1_000)
+                (sec >= 0 && (0..1_000_000).contains(&usec)).then(|| {
+                    (sec as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(usec as u64 * 1_000)
+                })
             };
             let (Some(interval), Some(value)) = (tv(0), tv(16)) else {
                 return err(Errno::EINVAL);
