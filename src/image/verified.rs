@@ -275,7 +275,9 @@ impl Verified {
             // good for the next run, not under this one's open files.
             return Err(eio());
         }
+        // A new file: nothing of it has been checked yet.
         self.file = fresh.file;
+        self.seen.fill(0);
         if self.load(c)? { Ok(()) } else { Err(eio()) }
     }
 
@@ -523,6 +525,33 @@ mod tests {
         let mut dev = Verified::new(open(&path, &M).unwrap(), &path, M);
         dev.read_at(0, &mut got).unwrap();
         assert_eq!(got, data);
+
+        // The file made again is checked from the start: a part of it that
+        // was read before (from the old one) and is damaged now isn't served.
+        flip(&path, 2 * CHUNK + 9);
+        let damaged_elsewhere = {
+            let (path, data) = (path.clone(), data.clone());
+            move || {
+                let tmp = path.with_extension("new");
+                std::fs::write(&tmp, &data)?;
+                seal(&tmp, &M, &[[1; 32], [2; 32]])?;
+                flip(&tmp, 40);
+                std::fs::rename(&tmp, &path)
+            }
+        };
+        let mut dev = Verified::new(open(&path, &M).unwrap(), &path, M)
+            .repair_with(Box::new(damaged_elsewhere));
+        let mut first = [0u8; 64];
+        dev.read_at(0, &mut first).unwrap();
+        assert_eq!(first, data[..64]);
+        dev.read_at(2 * CHUNK, &mut first).unwrap();
+        assert_eq!(first, data[2 * CHUNK as usize..][..64]);
+        assert!(
+            dev.read_at(0, &mut first).is_err(),
+            "damaged in the new file"
+        );
+        assert!(!path.exists(), "and that one goes too");
+        entry(&dir.0, &data);
 
         // Made again as something else, it isn't read from.
         flip(&path, 5);
