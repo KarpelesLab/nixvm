@@ -537,6 +537,137 @@ fn an_alpine_shell_session_is_saved_to_bytes_and_carries_on() {
     }
 }
 
+/// What a snapshot says of the node `name` of the guest directory `dir`.
+#[cfg(feature = "fstool")]
+fn saved_node(snap: &[u8], dir: &str, name: &str) -> nixvm::snapshot::report::Entry {
+    nixvm::snapshot::report::ls(snap, dir)
+        .unwrap()
+        .unwrap_or_else(|| panic!("no {dir} in the snapshot"))
+        .into_iter()
+        .find(|e| e.name == name)
+        .unwrap_or_else(|| panic!("no {dir}/{name} in the snapshot"))
+}
+
+/// What the guest wrote over its root and in `/tmp` is saved with all the
+/// filesystem keeps of it, not only its contents: its modification and
+/// status-change times to the nanosecond and the time it was made. A
+/// machine restored from the snapshot has the same, which a snapshot of
+/// *it* shows; and with busybox (`NIXVM_ALPINE_TAR`) the guest itself reads
+/// the same times after the restore as before the save, and a file it made
+/// immutable is still that, and still refuses to be removed.
+#[cfg(feature = "fstool")]
+#[test]
+fn a_vm_keeps_its_files_times_and_flags_across_a_save() {
+    let Some(elf) = program("snap_vmsh") else {
+        return;
+    };
+    setup_env();
+    let tar = shell_root(&elf);
+    let argv = |shell: Shell| {
+        shell
+            .argv
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    let vm = Vm::boot_squashfs(&tar, argv(VMSH), 256 << 20).unwrap();
+    let first = session_to_save(Session::new(vm, VMSH, "file times, booted"));
+    let snap = first.vm.snapshot().unwrap();
+    let ticks = saved_ticks(&snap);
+    let times = |snap: &[u8], dir: &str, name: &str| {
+        let e = saved_node(snap, dir, name);
+        ((e.mtime, e.mtime_nsec), e.ctime, e.btime)
+    };
+    let (note, new) = (times(&snap, "/tmp", "note"), times(&snap, "/etc", "new"));
+    for (what, (mtime, ctime, btime)) in [("/tmp/note", note), ("/etc/new", new)] {
+        // Made moments ago, and not before it was made.
+        let born = btime.unwrap_or_else(|| panic!("{what} has no birth time"));
+        assert!(
+            born.0 > 1_700_000_000 && born <= mtime && mtime <= ctime,
+            "{what}: {born:?} {mtime:?} {ctime:?}"
+        );
+    }
+    assert!(
+        note.0.1 != 0 || new.0.1 != 0,
+        "times are kept to the nanosecond: {note:?} {new:?}"
+    );
+    for target in backends() {
+        let with = || VmRestore::new().root_tar(&tar).unwrap();
+        let Some((vm, how)) = vm_restore(&snap, target, with) else {
+            continue;
+        };
+        let what = format!("file times -> {target}");
+        // It reads both files (which may bring their access times up to
+        // date and nothing else), then is saved again.
+        let s = session_carries_on(Session::new(vm, VMSH, &what), ticks);
+        let again = s.vm.snapshot().unwrap();
+        assert_eq!(times(&again, "/tmp", "note"), note, "{what}");
+        assert_eq!(times(&again, "/etc", "new"), new, "{what}");
+        s.exit(4);
+        eprintln!("vm file times: {what}: ok{how}");
+    }
+    drop(first);
+
+    let Ok(path) = std::env::var("NIXVM_ALPINE_TAR") else {
+        eprintln!(
+            "skipping the flags part: NIXVM_ALPINE_TAR isn't set (an uncompressed Alpine minirootfs)"
+        );
+        return;
+    };
+    let tar = std::fs::read(&path).unwrap();
+    let vm = Vm::boot_squashfs(&tar, argv(BUSYBOX), 256 << 20).unwrap();
+    let mut s = Session::new(vm, BUSYBOX, "file flags, booted");
+    s.until(|out| out == BUSYBOX.prompt);
+    s.run("echo one > /etc/kept; echo log > /tmp/log", "");
+    s.run("touch -d '2021-03-04 05:06:07' /etc/kept", "");
+    s.run(
+        "chattr +i /etc/kept; chattr +a /tmp/log; chattr +d /etc/hostname",
+        "",
+    );
+    s.run("stat -c '%y %z' /etc/kept /tmp/log > /tmp/before", "");
+    let snap = s.vm.snapshot().unwrap();
+    assert_eq!(saved_node(&snap, "/etc", "kept").flags, 0x10);
+    assert_eq!(saved_node(&snap, "/tmp", "log").flags, 0x20);
+    assert_eq!(
+        saved_node(&snap, "/etc", "hostname").flags,
+        0x40,
+        "copied up for it"
+    );
+    assert_eq!(saved_node(&snap, "/etc", "kept").mtime, 1_614_834_367);
+    s.exit(0);
+    for target in backends() {
+        let with = || VmRestore::new().root_tar(&tar).unwrap();
+        let Some((vm, how)) = vm_restore(&snap, target, with) else {
+            continue;
+        };
+        let what = format!("file flags -> {target}");
+        let mut s = Session::new(vm, BUSYBOX, &what);
+        s.run(
+            "stat -c '%y %z' /etc/kept /tmp/log | cmp - /tmp/before && echo same",
+            "same\n",
+        );
+        s.run(
+            "stat -c %y /etc/kept",
+            "2021-03-04 05:06:07.000000000 +0000\n",
+        );
+        s.run(
+            "lsattr /etc/kept /tmp/log /etc/hostname | cut -c1-8",
+            "----i---\n-----a--\n------d-\n",
+        );
+        s.run(
+            "rm -f /etc/kept 2>/dev/null; (echo more > /etc/kept) 2>/dev/null; echo $?",
+            "1\n",
+        );
+        s.run(
+            "(echo over > /tmp/log) 2>/dev/null; echo more >> /tmp/log; cat /tmp/log",
+            "log\nmore\n",
+        );
+        s.run("chattr -i /etc/kept && rm /etc/kept && echo gone", "gone\n");
+        s.exit(4);
+        eprintln!("vm file flags: {what}: ok{how}");
+    }
+}
+
 /// A restored `Vm` carries on none of its connections to the outside (its
 /// transport isn't the one it was saved on): a TCP connection over the
 /// packet link reads what the guest had been shown of it, then fails as one

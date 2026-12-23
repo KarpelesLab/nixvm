@@ -92,6 +92,17 @@ pub struct Entry {
     pub mtime: i64,
     /// A symlink's target.
     pub target: String,
+    /// The nanoseconds of `mtime` (zero in a snapshot from before they
+    /// were kept).
+    pub mtime_nsec: u32,
+    /// When its status last changed, in seconds and nanoseconds: the
+    /// modification time in a snapshot from before it was kept.
+    pub ctime: (i64, u32),
+    /// When it was made, in seconds and nanoseconds, if the snapshot says.
+    pub btime: Option<(i64, u32)>,
+    /// Its inode flags (`FS_*_FL`, as `lsattr` reads them: immutable is
+    /// `0x10`, append-only `0x20`).
+    pub flags: u32,
 }
 
 /// `b` in lowercase hex.
@@ -482,6 +493,10 @@ pub fn ls(r: impl Read, path: &str) -> Result<Option<Vec<Entry>>, SnapshotError>
                             size: n.size,
                             mtime: n.mtime,
                             target: n.target.clone(),
+                            mtime_nsec: n.mtime_nsec,
+                            ctime: n.ctime.unwrap_or((n.mtime, n.mtime_nsec)),
+                            btime: n.btime,
+                            flags: n.flags,
                         });
                     }
                 }
