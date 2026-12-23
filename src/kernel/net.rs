@@ -5546,7 +5546,7 @@ fn parse_scm_rights(mem: &GuestMemory, control: u64, controllen: u64) -> Option<
         let cmsg_len = u64::from_le_bytes(buf[off..off + 8].try_into().ok()?) as usize;
         let level = i32::from_le_bytes(buf[off + 8..off + 12].try_into().ok()?);
         let ctype = i32::from_le_bytes(buf[off + 12..off + 16].try_into().ok()?);
-        if cmsg_len < CMSG_HDR_LEN || off + cmsg_len > buf.len() {
+        if cmsg_len < CMSG_HDR_LEN || cmsg_len > buf.len() - off {
             break;
         }
         if level == SOL_SOCKET as i32 && ctype == SCM_RIGHTS {

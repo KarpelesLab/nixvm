@@ -1260,3 +1260,21 @@ fn a_32_bit_signal_frame_under_a_stack_pointer_near_zero_wraps() {
         }
     }
 }
+
+/// A control message whose length runs past the buffer, after one that
+/// doesn't, was added to its offset (`syscalls_aarch64` seed
+/// 0x18f3f2af52948808).
+#[test]
+fn a_control_message_longer_than_its_buffer_ends_the_parse() {
+    let ctl = [16u64, 0, u64::MAX, 0].map(u64::to_le_bytes).concat();
+    let hdr = [0, 0, 0, 0, SCRATCH + 0x100, 32, 0]
+        .map(u64::to_le_bytes)
+        .concat();
+    for cfg in [X64, A64] {
+        let call = sys(cfg, "Sendmsg", [0, SCRATCH, 0, 0, 0, 0])
+            .poke(SCRATCH, &hdr)
+            .poke(SCRATCH + 0x100, &ctl);
+        let rets = took(cfg, &[call]);
+        assert!(rets[0] < 0, "{rets:?}");
+    }
+}
