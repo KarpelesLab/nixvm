@@ -5682,7 +5682,7 @@ impl Kernel {
         }
         let sp = vcpu.sp();
         let stack: Vec<String> = (0..8u64)
-            .map(|i| match mem.read_u64(sp + i * 8) {
+            .map(|i| match mem.read_u64(sp.wrapping_add(i * 8)) {
                 Ok(v) => format!("{v:#x}"),
                 Err(_) => "<unmapped>".to_string(),
             })

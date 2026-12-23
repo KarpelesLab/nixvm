@@ -497,3 +497,26 @@ fn sigqueueinfo_answers_efault_for_an_unreadable_siginfo() {
         }
     }
 }
+
+/// A fault of a task whose stack pointer is at the top of the address space:
+/// the fault report read the stack past the end of 64 bits.
+#[test]
+fn a_fault_with_a_wild_stack_pointer_is_reported() {
+    use nixvm::vcpu::Exit;
+    for cfg in [X64, A64, I386, DEVICES] {
+        for exit in [
+            Exit::IllegalInstruction { pc: 0x40_0200 },
+            Exit::Misaligned {
+                addr: 0,
+                write: false,
+            },
+            Exit::MemFault {
+                addr: HOLE,
+                write: true,
+            },
+        ] {
+            took(cfg, &[Op::leave(0, exit).sp(u64::MAX)]);
+            took(cfg, &[Op::leave(0, exit).sp(u64::MAX - 8)]);
+        }
+    }
+}
