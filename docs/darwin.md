@@ -88,10 +88,11 @@ What doesn't run yet, and why:
 | Sockets | `socket`, `socketpair`, `bind`, `listen`, `accept`, `connect`, `connectx`, `disconnectx`, `getsockname`/`getpeername`, `sendto`/`sendmsg`/`sendmsg_x`, `recvfrom`/`recvmsg`/`recvmsg_x`, `shutdown`, `getsockopt`/`setsockopt` and the `_nocancel` forms, on the VM's own socket layer (`AF_UNIX`, `AF_INET`, `AF_INET6`; stream and datagram), under the network the embedder granted; BSD addresses, Darwin's option, flag and control-message numbers and layouts, `SO_NOSIGPIPE`, `LOCAL_PEERCRED`; `SIOCGIF*` and `sysctl`'s `NET_RT_IFLIST`/`IFLIST2` (`getifaddrs`, `ifconfig`); `getaddrinfo` answered where `mDNSResponder` would listen; `getlogin`/`setlogin` (`socket.rs`, `sockaddr.rs`, `sockopt.rs`, `netif.rs`, `dns.rs`; see *Sockets and name resolution*) |
 | Process table | `sysctl` `kern.proc.{all,pid,pgrp,session,tty,uid,ruid}` (`struct kinfo_proc`), `kern.procargs`/`kern.procargs2`, the tree's own `name`/`next`/`name2oid`/`oidfmt` nodes (what `sysctl(8)` and `sysctl -a` walk), `vm.loadavg`, `vm.swapusage`; `proc_info`: `proc_listpids` (all, by group, terminal, user, real user, parent), `proc_pidinfo` of any process the task can see (`PROC_PIDTBSDINFO`, `PROC_PIDT_SHORTBSDINFO`, `PROC_PIDUNIQIDENTIFIERINFO`, `PROC_PIDPATHINFO`; of its own user's: `PROC_PIDTASKINFO`, `PROC_PIDTASKALLINFO`, `PROC_PIDLISTFDS`, `PROC_PIDLISTFILEPORTS`, `PROC_PIDVNODEPATHINFO`, `PROC_PIDREGIONINFO`, `PROC_PIDREGIONPATHINFO`, `PROC_PIDREGIONPATHINFO2`), `proc_pidfdinfo` (`PROC_PIDFDVNODEINFO`, `PROC_PIDFDVNODEPATHINFO`, `PROC_PIDFDPIPEINFO`, `PROC_PIDFDKQUEUEINFO`), `proc_pid_rusage` (`procs.rs`, `kinfo.rs`, `procinfo.rs`, `sysctl.rs`) |
 | Mach traps | `task_self`, `thread_self`, `host_self`, `mach_reply_port`, `thread_get_special_reply_port`, port allocate/construct/deallocate, port set members (insert/move/extract), `mach_msg`/`mach_msg2`, `mk_timer_*` (timer ports), semaphores, `mach_vm_allocate`/`_map`/`_deallocate`/`_protect`, `mach_absolute_time`, `mach_timebase_info`, `mach_wait_until`, `clock_sleep_trap`, `swtch_pri`/`thread_switch`, `pid_for_task`, `task_for_pid`, `task_name_for_pid` (and the `task_read_for_pid`/`task_inspect_for_pid` system calls) for a process the caller could `ptrace`, `mach_port_request_notification`, `mach_port_get_attributes`, `mach_port_guard`/`_unguard` |
-| Tasks and threads | through a task's or thread's port, its own or another's (see *Tasks and threads through their ports*): `task_info` (basic, VM, thread times, dyld, audit token), `task_threads`, `task_suspend`/`task_resume`, `task_suspend2`/`task_resume2`, `thread_info` (basic, identifier, extended), `thread_suspend`/`thread_resume`/`thread_abort`, `thread_get_state`/`thread_set_state` (arm64 general, NEON and exception state; x86-64 general, float and exception state), `mach_vm_read`/`_read_overwrite`/`_write`/`_protect`/`_region`/`_region_recurse`/`_page_range_query`, `mach_vm_remap`/`_remap_new` (a copy), `mach_task_is_self` (`task.rs`, `thread_state.rs`, `vmregion.rs`) |
+| Tasks and threads | through a task's or thread's port, its own or another's (see *Tasks and threads through their ports*): `task_info` (basic, VM, thread times, dyld, audit token), `task_threads`, `task_suspend`/`task_resume`, `task_suspend2`/`task_resume2`, `thread_info` (basic, identifier, extended), `thread_suspend`/`thread_resume`/`thread_abort`, `thread_get_state`/`thread_set_state` (arm64 general, NEON and exception state; x86-64 general, float and exception state), `mach_vm_read`/`_read_overwrite`/`_write`/`_protect`/`_region`/`_region_recurse`/`_page_range_query`, `mach_vm_remap`/`_remap_new` (a copy), `mach_task_is_self`, `task_create_identity_token`/`task_identity_token_get_task_port` (`task.rs`, `thread_state.rs`, `vmregion.rs`) |
+| Exceptions | a fault told to a port before it is a signal (see *Exceptions as Mach messages*): `task_set_exception_ports`/`_get_`/`_swap_`, the same of a thread, `task_register_hardened_exception_handler`, `thread_adopt_exception_handler`; `EXC_BAD_ACCESS`, `EXC_BAD_INSTRUCTION`, `EXC_ARITHMETIC` and `EXC_BREAKPOINT` as `exception_raise`, `_state`, `_state_identity` (`exc`, and `mach_exc` with 64-bit codes) and `mach_exc`'s two identity-protected messages, to the thread's handler, then the task's, then as the signal (`exception.rs`) |
 | Platform calls | `thread_set_tsd_base` (`TPIDRRO_EL0`), cache maintenance |
 | Tested by | `tests/darwin.rs`: a static `LC_UNIXTHREAD` program and an `LC_MAIN` program run through a stand-in dyld (`tests/darwin/dyld.S`), built at test time with `clang -target arm64-apple-macos13` + `ld64.lld`, checking each call's result, one line each (over 200); `NIXVM_DARWIN_ROOT=<root>` runs real tools (file tools, `ps`, `lsof`, `sysctl`, `stty` and an interactive `zsh` on a pty among them) and shell pipelines, and on a Mac (`/`) `tests/darwin/threads.c`, `signals.c`, `procs.c`, `ports.c`, `events.c` and `netsrc.c` (libdispatch's sources on sockets, `getifaddrs`, `getaddrinfo`); `tests/darwin/sockets.c` makes each socket call on arm64 and x86-64 (over 100 lines); on a real root `nc`, `rsync`, `ifconfig`, `curl` and `tests/darwin/sockets.py` run on loopback with no network, and with `NIXVM_NET=host` `getaddrinfo`, `curl` and `git ls-remote` reach the internet |
-| Not yet | Mach queue limits, vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `POSIX_SPAWN_RESETIDS`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, file flags and creation times (the VFS keeps neither), `F_SETLKWTIMEOUT`, `proc_info`'s socket flavours, Mach exception ports (a fault is a signal only), raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, `mach_vm_remap` sharing pages between tasks, `mach_vm_allocate` in another task, debug registers through `thread_set_state` |
+| Not yet | Mach queue limits, vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `POSIX_SPAWN_RESETIDS`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, file flags and creation times (the VFS keeps neither), `F_SETLKWTIMEOUT`, `proc_info`'s socket flavours, the Mach exceptions nothing raises (`EXC_CRASH` and corpses, `EXC_GUARD`, `EXC_RESOURCE`, `EXC_SOFTWARE`, `EXC_SYSCALL`; a failed pointer authentication, a misaligned access and floating-point traps are signals only), host exception ports, thread state told signed to an arm64e handler (JavaScriptCore's WebAssembly fault handler wants the pc signed and declines), raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, `mach_vm_remap` sharing pages between tasks, `mach_vm_allocate` in another task, debug registers through `thread_set_state` |
 
 Run one:
 
@@ -559,6 +560,80 @@ profiler and a debugger ask of a task that may not be their own.
   and asks for ledger and purgeable-memory facts that aren't kept; `heap`
   needs the zones, and stops.
 
+### Exceptions as Mach messages
+
+`src/kernel/darwin/exception.rs`: a thread's fault told to a port before it
+becomes a signal — what a debugger, a crash reporter and a language runtime
+that mends its own faults register for.
+
+- **Handlers.** A thread and a task each have one per exception type: a
+  send right, a behaviour and a thread-state flavour
+  (`thread_set_exception_ports`, `task_set_exception_ports`, and their
+  `get` and `swap`, which tell the types that share a handler once, as XNU
+  does). A forked child has its parent's task handlers, and a new program
+  keeps its task's (how a parent watches what it spawns); a thread's are
+  its own. XNU's checks of what is registered are made: the type mask, the
+  behaviour, the flavour (one of XNU's that isn't told here is refused,
+  and noted), 64-bit codes for the behaviours that have no 32-bit message.
+- **What is raised.** `EXC_BAD_ACCESS` (`KERN_INVALID_ADDRESS` for a page
+  nothing maps, `KERN_PROTECTION_FAILURE` for one that forbids the access,
+  and the address; x86-64's general protection fault as
+  `EXC_I386_GPFLT`), `EXC_BAD_INSTRUCTION` (arm64: with the instruction),
+  `EXC_ARITHMETIC` (x86-64's divide error) and `EXC_BREAKPOINT` (`brk`,
+  `int3`). A failed pointer authentication, a misaligned access, a touch
+  past the end of a mapped file, a floating-point trap and a single step
+  stay signals only; nothing raises `EXC_CRASH`, `EXC_GUARD`,
+  `EXC_RESOURCE` or `EXC_SOFTWARE`, and there are no corpses.
+- **The order.** The thread's handler for the type, then its task's
+  (`exception_triage`'s order; there are no host handlers), then the
+  signal. The message is `exception_raise` (`EXCEPTION_DEFAULT`: the
+  thread's and the task's ports), `exception_raise_state`
+  (`EXCEPTION_STATE`: the thread's state in the handler's flavour) or
+  `exception_raise_state_identity` (both), from the `mach_exc` subsystem
+  with 64-bit codes under `MACH_EXCEPTION_CODES`; and `mach_exc`'s
+  `mach_exception_raise_identity_protected` and
+  `_state_identity_protected`, which carry the thread's ID (what
+  `thread_selfid` tells it) and a task identity token in place of the
+  ports. The token names the task and gives nothing of it:
+  `task_identity_token_get_task_port` turns it into the task's control,
+  read or name port for a caller who may have that port, and
+  `task_create_identity_token` makes one. The ports sent are the control
+  ports (as on a Mac in developer mode); each use of them is checked like
+  any other.
+- **The wait.** The thread is held until the message is answered — passed
+  over by the schedulers as a suspended thread is, its registers readable
+  and settable through its port meanwhile; only `SIGKILL` ends the wait.
+  `KERN_SUCCESS` lets it go on, from the state the reply carries for the
+  behaviours with state. Any other answer — or the reply right going away
+  unanswered: the message destroyed, its receiver dead — passes the
+  exception to the next handler, and past the last the fault is the signal
+  it always was. (The thread runs the faulting instruction again, faults
+  again, and finds where its exception had got to.)
+- **Hardened handlers.** A task registers one port, made for it
+  (`mach_port_construct` with `MPO_EXCEPTION_PORT`), with a key and the
+  exceptions, behaviour and flavour it may be used with
+  (`task_register_hardened_exception_handler`: once, a key with a zero top
+  byte refused, as macOS 27 does); its threads then take it as their
+  handler for no more than that (`thread_adopt_exception_handler`:
+  `KERN_DENIED` for another port, more types, or before anything is
+  registered). Of such a handler's answer only where the thread goes on is
+  taken, as on XNU. XNU has that address signed with the key; here thread
+  state is told unsigned (`NO_PTRAUTH`), and the address is taken
+  whichever way it comes.
+- **Who is told.** A handler may outlast its right to look into the task
+  (it is inherited, and kept by a new program), so each records who
+  registered it, and is passed over unless that process is the task
+  itself or could `ptrace` it now — the same user, user namespace,
+  capabilities and dumpability the task ports ask for. A reply's state is
+  taken only from a process that may reach the thread.
+- **Real programs.** JavaScriptCore registers a hardened handler when it
+  starts and has every thread adopt it; refused, it ends at once — so
+  `jsc` (and what embeds it) runs now. Its WebAssembly bounds checks by
+  fault do not: on arm64e it wants the thread state's pc signed, finds it
+  unsigned, and declines the exception, which then is the signal. Signing
+  needs the CPU's own algorithm (on HVF the host's, which only the CPU
+  computes): a later piece of work with the CPU back ends.
+
 ### Threads, waits and libdispatch
 
 `src/kernel/darwin/thread.rs`, `wait.rs`, `psynch.rs`, `workq.rs`,
@@ -896,9 +971,10 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
 1. *(done, round 2)* **Shared region**.
 2. *(rounds 2, 3, 5 and 7)* **Mach IPC** now includes messages between
    tasks, port notifications, guards, and tasks and threads through their
-   ports (state, suspension, another task's memory). Remaining work
-   includes exception ports (a fault is delivered as a signal only),
-   queue limits, vouchers, fileports and the host's statistics.
+   ports (state, suspension, another task's memory), and exceptions as
+   messages to a thread's or task's handler, hardened handlers included.
+   Remaining work includes thread state signed for arm64e handlers, queue
+   limits, vouchers, fileports and the host's statistics.
 3. *(done, round 3)* **Threads and dispatch**: `bsdthread_*`, ulocks,
    psynch condition variables, semaphores, the workqueue, `kevent_qos`,
    `kevent_id` workloops. Left: psynch mutexes and read/write locks (unused
@@ -1025,6 +1101,13 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   without `clang`/`ld64.lld`): `static.S` (the carry convention), and
   `probe.c` behind the stand-in `dyld.S` (the dyld contract, then each
   call's result, one line each). New calls get a line there.
+  `taskport.c` and `excport.c` say Mach's own way, with no libSystem, what
+  one task does to another through its ports — a child's memory and
+  registers read and changed; a child's fault told to its parent's port
+  and answered with new registers, refused, stepped over through the
+  thread's port, or left to the signal; the identity-protected message and
+  its token; what a hardened handler may be registered and adopted with —
+  on arm64 here and on x86-64 in `tests/darwin/x86.rs`.
 - `tests/darwin/arm64e.rs` (in the same test binary), always on rsemu's
   core: `pauth.c` three ways — an arm64e program (every key), an arm64 one
   behind an arm64e `dyld` (the B instruction key alone) and behind an arm64
@@ -1047,8 +1130,8 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   `rsemu_runs_pipelines_on_a_macos_root`), some thirty tools on both CPUs
   with their outputs compared
   (`rsemu_and_the_host_cpu_agree_on_a_macos_root`), and on a Mac
-  `signals.c`, `procs.c`, `ports.c`, `cold.c` and `events.c` as arm64e
-  and arm64 the same way
+  `signals.c`, `procs.c`, `ports.c`, `tasks.c`, `exc.c`, `cold.c` and
+  `events.c` as arm64e and arm64 the same way
   (`rsemu_and_the_host_cpu_agree_on_signals_and_processes`). The other
   real-root tests are there on the software CPU as ignored tests, each
   saying which instruction of rsemu's it waits for (`-- --ignored
@@ -1078,7 +1161,13 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   own suspended, read and sent elsewhere by `thread_set_state`; a forked
   child's memory read, copied, found by region, protected and written
   through the port `task_for_pid` gives, its registers set while it
-  sleeps in a call; who is refused), `cold.c` (each kind of
+  sleeps in a call; who is refused), `exc.c` (a thread's bad access
+  caught by a handler thread of its own process, which mends the register
+  through the thread's port; the thread's handler asked before the task's
+  and the signal after both; a forked child's exception answered by its
+  parent with new registers; a handler that dies unanswered; a hardened
+  handler adopted by a thread, whose answer only moves the thread — each
+  line the same on macOS itself), `cold.c` (each kind of
   libdispatch source — Mach port, process, signal, descriptor, file,
   timer, `dispatch_after` — on a serial and on a global queue, in a
   process whose first use of libdispatch it is and which sleeps in the
@@ -1091,7 +1180,9 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   `script`: `tty`, `stty`, `ps`'s terminal column and `zsh -i`;
   `a_macos_root_inspects_processes` runs `ps` on a sleeping and a spinning
   process (state, sizes, CPU time), `vmmap` on a sleeping one and `sample`
-  on a spinning one.
+  on a spinning one; `a_macos_root_runs_javascriptcore` runs a script in
+  `jsc`, which needs its hardened exception handler registered and
+  adopted.
   Real-root tests run one at a time.
 
 ### Milestones

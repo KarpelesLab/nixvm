@@ -252,6 +252,17 @@ impl Kernel {
             .map(|p| p as i32)
             .filter(|&p| p > 0)
             .ok_or(KERN_FAILURE)?;
+        self.darwin_task_port_of(cx, tgid, access)
+    }
+
+    /// A port of the process whose kernel ID is `tgid` at `access`, if the
+    /// caller may have it (`KERN_FAILURE` if not).
+    pub(super) fn darwin_task_port_of(
+        &self,
+        cx: &ServiceCtx,
+        tgid: i32,
+        access: Access,
+    ) -> Result<Right, i32> {
         let sh = self.shared.lock().unwrap();
         let leader = if tgid == cx.cur.tgid {
             &cx.cur
@@ -287,9 +298,14 @@ impl Kernel {
             return false;
         };
         let sh = self.shared.lock().unwrap();
-        if let Some((tid, _)) = kobj.thread() {
+        // (An exception's answer may carry the thread's new state.)
+        let answered = match kobj {
+            Kobj::ExcReply(token) => Some(token.thread()),
+            _ => None,
+        };
+        if let Some(tid) = answered.or_else(|| kobj.thread().map(|(tid, _)| tid)) {
             return tid != cx.cur.pid
-                && matches!(id, 3603 | 3604 | 3607 | 3608 | 3612)
+                && (answered.is_some() || matches!(id, 3603 | 3604 | 3607 | 3608 | 3612))
                 && sh
                     .procs
                     .iter()
@@ -412,7 +428,7 @@ impl Kernel {
         let need = match id {
             3405 | 3455 => Access::Name,
             3402 | 3407 | 3408 | 3436 | 4804 | 4808 | 4815 | 4816 | 4818 | 4820 => Access::Read,
-            3443 | 3450 | 4802 | 4806 => Access::Control,
+            3413..=3415 | 3443 | 3450 | 3457 | 3458 | 3465 | 4802 | 4806 => Access::Control,
             _ => return None,
         };
         if access < need {
@@ -439,8 +455,18 @@ impl Kernel {
             // mach_task_is_self.
             3455 => Reply::ok(id).u32(u32::from(tgid == cx.cur.tgid)),
             _ if !reach => Reply::err(id, KERN_FAILURE),
-            // task_map_corpse_info(_64): no task here is a corpse.
-            3443 | 3450 => Reply::err(id, KERN_INVALID_ARGUMENT),
+            // task_map_corpse_info(_64): no task here is a corpse; and
+            // task_identity_token_get_task_port, of what is no token.
+            3443 | 3450 | 3458 => Reply::err(id, KERN_INVALID_ARGUMENT),
+            // task_set_exception_ports, _get_, _swap_.
+            3413..=3415 => self.darwin_exception_ports(cx, false, tgid, req, vcpu),
+            3465 => self.darwin_exception_harden(cx, tgid, req, vcpu),
+            // task_create_identity_token: a port that names the task and
+            // gives nothing of it.
+            3457 => {
+                let token = Port::new(Some(Kobj::TaskToken(tgid)));
+                Reply::ports(id, vec![Some(token.send_right())])
+            }
             3402 => {
                 // task_threads: a port for each, the oldest first.
                 let rights: Vec<Option<Right>> = facts
@@ -723,7 +749,7 @@ impl Kernel {
 
     /// A thread was suspended or resumed: the schedulers look again (one
     /// that goes by progress counts this as some).
-    fn darwin_held_changed(&self) {
+    pub(super) fn darwin_held_changed(&self) {
         let mut sh = self.shared.lock().unwrap();
         sh.wakes = sh.wakes.wrapping_add(1);
     }
@@ -853,11 +879,19 @@ impl Kernel {
         let id = req.id;
         let need = match id {
             3603 | 3612 => Access::Read,
-            3604..=3608 => Access::Control,
+            3604..=3608 | 3613..=3615 | 3631 => Access::Control,
             _ => return None,
         };
         if access < need {
             return Some(Reply::err(id, KERN_INVALID_ARGUMENT));
+        }
+        // thread_set_exception_ports, _get_, _swap_.
+        if matches!(id, 3613..=3615) {
+            return Some(self.darwin_exception_ports(cx, true, tid, req, vcpu));
+        }
+        // thread_adopt_exception_handler.
+        if id == 3631 {
+            return Some(self.darwin_exception_adopt(cx, tid, req));
         }
         let mut sh = self.shared.lock().unwrap();
         let slot = if tid == cx.cur.pid {
@@ -996,7 +1030,8 @@ impl Kernel {
                                     .and_then(|s| s.lock().unwrap().pthread)
                                     .filter(|_| t.handle != 0)
                                     .map_or(0, |p| t.handle + p.dispatch_queue_offset);
-                                let mut w = split(t.tid as u64).to_vec();
+                                // (What `thread_selfid` tells the thread.)
+                                let mut w = split(self.visible_pid(cx, t.tid) as u64).to_vec();
                                 w.extend(split(t.handle));
                                 w.extend(split(queue));
                                 w

@@ -25,6 +25,7 @@ mod attrlist;
 pub(super) mod bootstrap;
 mod bsd;
 mod dns;
+mod exception;
 mod exec;
 mod files;
 mod flock;
@@ -130,6 +131,13 @@ pub(super) struct Task {
     aborted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The fault it last took (its exception state).
     fault: thread_state::Fault,
+    /// The exception handlers of the thread and of its task (the
+    /// process's: a forked child has copies, a new program keeps them),
+    /// and the thread's wait for a handler it was told to
+    /// ([`exception`]).
+    exc_thread: std::sync::Arc<std::sync::Mutex<exception::Ports>>,
+    exc_proc: std::sync::Arc<std::sync::Mutex<exception::Ports>>,
+    exc: std::sync::Arc<exception::Wait>,
     /// Where the process's dynamic linker said its `dyld_all_image_infos`
     /// is, and how large (`proc_info`'s `SET_DYLD_IMAGES`): 0 until it
     /// does. A new program starts over; a forked child has its parent's.
@@ -226,9 +234,10 @@ impl Task {
             .saturating_add(self.hold.load(Relaxed))
     }
 
-    /// Whether the thread is suspended: not to be run until resumed.
+    /// Whether the thread is suspended, or waits for the handler of its
+    /// exception: not to be run until resumed, or answered.
     pub(in crate::kernel) fn held(&self) -> bool {
-        self.suspend_count() > 0
+        self.suspend_count() > 0 || self.exc.waiting()
     }
 
     /// Where the dynamic linker said its `dyld_all_image_infos` is, and its
@@ -239,11 +248,14 @@ impl Task {
         (at != 0).then(|| (at, self.dyld[1].load(Relaxed)))
     }
 
-    /// A new thread's own: nothing holds it, and it has taken no fault.
+    /// A new thread's own: nothing holds it, it has taken no fault, and
+    /// it has no exception handlers but its task's.
     fn fresh_thread(&mut self) {
         self.suspend = std::sync::Arc::default();
         self.aborted = std::sync::Arc::default();
         self.fault = thread_state::Fault::default();
+        self.exc_thread = std::sync::Arc::default();
+        self.exc = std::sync::Arc::default();
     }
 
     /// (Linux) signal `sig` was sent to this thread's process.
@@ -321,6 +333,9 @@ impl Task {
             hold: std::sync::Arc::default(),
             aborted: std::sync::Arc::default(),
             fault: thread_state::Fault::default(),
+            exc_thread: std::sync::Arc::default(),
+            exc_proc: std::sync::Arc::default(),
+            exc: std::sync::Arc::default(),
             dyld: std::sync::Arc::default(),
             born: crate::clock::now_monotonic(),
             state: std::sync::Arc::new(std::sync::Mutex::new(state)),

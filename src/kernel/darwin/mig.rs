@@ -195,7 +195,27 @@ impl Kernel {
                     Reply::err(req.id, KERN_FAILURE)
                 }
             }
-            Kobj::Semaphore(_) | Kobj::Suspension(_) | Kobj::Inert => {
+            // task_identity_token_get_task_port(flavor): the task's
+            // control, read (inspect) or name port, to who may have it.
+            Kobj::TaskToken(tgid) if req.id == 3458 => {
+                let access = match arg(&req, 0) {
+                    0 => Some(super::task::Access::Control),
+                    1 | 2 => Some(super::task::Access::Read),
+                    3 => Some(super::task::Access::Name),
+                    _ => None,
+                };
+                match access.map(|a| self.darwin_task_port_of(cx, *tgid, a)) {
+                    Some(Ok(right)) => Reply::ports(req.id, vec![Some(right)]),
+                    Some(Err(e)) => Reply::err(req.id, e),
+                    None => Reply::err(req.id, KERN_INVALID_ARGUMENT),
+                }
+            }
+            // The answer to an exception message: nothing answers it.
+            Kobj::ExcReply(token) => {
+                self.darwin_exception_reply(cx, token, &req);
+                return None;
+            }
+            Kobj::Semaphore(_) | Kobj::Suspension(_) | Kobj::TaskToken(_) | Kobj::Inert => {
                 Reply::err(req.id, MIG_BAD_ID)
             }
         };
@@ -360,18 +380,15 @@ impl Kernel {
                 drop(old);
                 Reply::ok(id)
             }
-            // task_set_exception_ports, task_policy_set,
-            // task_set_mach_voucher, the dyld image-info registrations,
-            // task_set_exc_guard_behavior,
-            // task_register_hardened_exception_handler: taken.
-            3413 | 3420 | 3440 | 3444..=3448 | 3453 | 3465 => Reply::ok(id),
+            // task_policy_set, task_set_mach_voucher, the dyld image-info
+            // registrations, task_set_exc_guard_behavior: taken.
+            3420 | 3440 | 3444..=3448 | 3453 => Reply::ok(id),
             3421 => {
                 // task_policy_get(flavor, count, get_default): zeros.
                 let n = arg(req, 1).min(32);
                 Reply::ok(id).ints(&vec![0; n as usize], n).u32(0)
             }
             3452 => Reply::ok(id).u32(0), // task_get_exc_guard_behavior
-            3414 => Reply::ok(id).u32(0), // task_get_exception_ports: none
             3439 => Reply::ports(id, vec![None]), // task_get_mach_voucher
             3418 => {
                 // semaphore_create(policy, value)
@@ -564,9 +581,8 @@ impl Kernel {
         let id = req.id;
         let _ = tid;
         match id {
-            // thread_policy_set, thread_set_mach_voucher,
-            // thread_set_exception_ports: taken.
-            3613 | 3616 | 3617 | 3626 => Reply::ok(id),
+            // thread_policy_set, thread_set_mach_voucher: taken.
+            3616 | 3617 | 3626 => Reply::ok(id),
             3618 => {
                 let n = arg(req, 1).min(32);
                 Reply::ok(id).ints(&vec![0; n as usize], n).u32(0)

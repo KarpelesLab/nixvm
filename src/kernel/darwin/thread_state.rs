@@ -268,6 +268,49 @@ fn set_arm(vcpu: &mut dyn Vcpu, flavor: u32, w: &[u32]) -> Result<(), i32> {
     }
 }
 
+/// `THREAD_STATE_NONE`: the flavour of no state.
+pub(super) const fn none(arch: Arch) -> u32 {
+    match arch {
+        Arch::Aarch64 => 5,
+        Arch::X86_64 => 13,
+    }
+}
+
+/// Of a state of the general-purpose flavour (or the unified one that
+/// holds it), set where the thread goes on and nothing else: what a
+/// hardened exception handler's answer may change. The address is taken
+/// signed or not, whatever the state's flags say.
+pub(super) fn set_pc(arch: Arch, vcpu: &mut dyn Vcpu, flavor: u32, w: &[u32]) -> Result<(), i32> {
+    let (general, unified, count, at) = match arch {
+        Arch::Aarch64 => (
+            ARM_THREAD_STATE64,
+            ARM_THREAD_STATE,
+            ARM_THREAD_STATE64_COUNT,
+            32,
+        ),
+        Arch::X86_64 => (
+            X86_THREAD_STATE64,
+            X86_THREAD_STATE,
+            X86_THREAD_STATE64_COUNT,
+            16,
+        ),
+    };
+    let w = match w {
+        [f, n, rest @ ..] if flavor == unified && *f == general && *n as usize == count => rest,
+        _ if flavor == general => w,
+        _ => return Err(INVALID_ARGUMENT),
+    };
+    if w.len() < count {
+        return Err(INVALID_ARGUMENT);
+    }
+    let pc = u64_at(w, at);
+    vcpu.set_pc(match arch {
+        Arch::Aarch64 => super::thread::strip(pc),
+        Arch::X86_64 => pc,
+    });
+    Ok(())
+}
+
 fn set_x86(vcpu: &mut dyn Vcpu, flavor: u32, w: &[u32]) -> Result<(), i32> {
     match flavor {
         X86_THREAD_STATE64 if w.len() >= X86_THREAD_STATE64_COUNT => {

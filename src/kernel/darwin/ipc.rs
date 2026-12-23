@@ -97,6 +97,13 @@ pub(super) enum Kobj {
     /// A task suspension (`task_suspend`, `task_suspend2`): the task is
     /// held until it is resumed through the port, or the port is gone.
     Suspension(Arc<super::task::Suspension>),
+    /// The reply port of an exception message: what is sent to it is the
+    /// handler's answer ([`super::exception`]).
+    ExcReply(Arc<super::exception::Token>),
+    /// A task identity token: it names the task (its kernel ID) and gives
+    /// nothing of it. What the identity-protected exception messages carry
+    /// in place of the task's port.
+    TaskToken(i32),
     /// A voucher, or anything else the kernel names but serves nothing on.
     Inert,
 }
@@ -158,6 +165,9 @@ pub(super) struct Port {
     /// receive right goes only by `mach_port_destruct` with the guard.
     pub(super) context: Mutex<u64>,
     pub(super) guarded: AtomicBool,
+    /// Made to be a task's hardened exception handler
+    /// (`mach_port_construct` with `MPO_EXCEPTION_PORT`).
+    pub(super) exception: AtomicBool,
     /// Its receive right is gone: messages to it are dropped, its send
     /// rights are dead names.
     pub(super) dead: AtomicBool,
@@ -279,6 +289,7 @@ impl Port {
             queue: Mutex::new(VecDeque::new()),
             context: Mutex::new(0),
             guarded: AtomicBool::new(false),
+            exception: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             chan: super::wait::channel(),
             sets: Mutex::new(Vec::new()),

@@ -132,6 +132,9 @@ impl Kernel {
                     // MPO_CONTEXT_AS_GUARD.
                     p.guarded
                         .store(flags & 1 != 0, std::sync::atomic::Ordering::Release);
+                    // MPO_EXCEPTION_PORT.
+                    p.exception
+                        .store(flags & 0x8000 != 0, std::sync::atomic::Ordering::Release);
                 }
                 put32(mem, a[3], name)
             }

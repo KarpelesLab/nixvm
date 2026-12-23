@@ -802,6 +802,84 @@ fn check_taskport_lines(code: i32, out: &str, err: &str) {
     assert_eq!(code, 0, "{out}{err}");
 }
 
+/// What `tests/darwin/excport.c` prints when a fault is told to the task's
+/// exception handler before it is a signal, as XNU tells it (the same on
+/// arm64 and x86-64).
+const EXCPORT_LINES: &[&str] = &[
+    "bad_mask=4", // KERN_INVALID_ARGUMENT
+    "bad_behavior=4",
+    "bad_flavor=4",
+    "set=0",
+    "get=1",
+    "raise=1",
+    "codes=1",
+    "state=1",
+    "identity=1",
+    "answer=0",
+    "handled_exit=55",
+    "refuse=0",
+    "refused_exit=1011", // SIGSEGV
+    "swap=1",
+    "cleared=1",
+    "unhandled_exit=1011",
+    "set_default=0",
+    "breakpoint=1",
+    "step_over=0",
+    "answer_default=0",
+    "breakpoint_exit=66",
+    "dead_handler=0",
+    "dead_handler_exit=1011",
+    "protected_narrow=4",
+    "set_protected=0",
+    "protected=1",
+    "token=1",
+    "token_flavor=4",
+    "answer_protected=0",
+    "protected_exit=56",
+    "construct=0",
+    "harden_plain=4",
+    "adopt_early=53", // KERN_DENIED
+    "harden_unkeyed=4",
+    "harden=0",
+    "harden_twice=4",
+    "adopt_other=53",
+    "adopt_more=53",
+    "adopt=0",
+    "adopted=1",
+    "adopt_none=0",
+    "unadopted=1",
+    "done",
+];
+
+/// `tests/darwin/excport.c` on rsemu: a parent registers a port for its
+/// task's bad accesses and breakpoints; forked children inherit it, fault,
+/// and go on from the registers the parent's answer gives, die of the
+/// signal when it refuses, step over a breakpoint through the thread port
+/// the message carries — and die of the signal again once the handler is
+/// taken away or its port is dead. Then the identity-protected behaviour
+/// and its task token, and what a hardened handler may be registered and
+/// adopted with.
+#[test]
+fn darwin_exception_ports_run_on_rsemu() {
+    let Some((clang, ld)) = toolchain() else {
+        return;
+    };
+    let dir = TempDir::new("excport");
+    let root = build_root(&clang, &ld, &dir.0);
+    build_program(&clang, &ld, &dir.0, &root, "excport", "arm64");
+    let (code, out, err) = boot(&root, &["/bin/excport"]);
+    eprintln!("{out}{err}");
+    check_excport_lines(code, &out, &err);
+}
+
+fn check_excport_lines(code: i32, out: &str, err: &str) {
+    let lines: Vec<&str> = out.lines().collect();
+    for w in EXCPORT_LINES {
+        assert!(lines.contains(w), "missing `{w}` in:\n{out}\nstderr: {err}");
+    }
+    assert_eq!(code, 0, "{out}{err}");
+}
+
 /// A real macOS userland, when one is at hand (`NIXVM_DARWIN_ROOT`; `/` on
 /// a Mac, run codesigned under `scripts/hvf-itest.sh` so it's HVF): its
 /// `/bin/echo`, `ls /`, `uname -a` and `sh -c`, through the real dyld and
@@ -1100,6 +1178,38 @@ fn a_macos_root_lists_processes() {
     );
 }
 
+/// JavaScriptCore's shell, where a real macOS userland has it
+/// (`NIXVM_DARWIN_ROOT`, as [`a_macos_root_runs_echo`]; a Mac's own does):
+/// it registers a hardened exception handler for its task at start and has
+/// each thread adopt it (`task_register_hardened_exception_handler`,
+/// `thread_adopt_exception_handler`), and ends at once where either is
+/// refused. It then runs a script, a loop hot enough for its compilers
+/// included.
+#[test]
+fn a_macos_root_runs_javascriptcore() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    let root = Path::new(&root);
+    let jsc = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc";
+    if !root.join(&jsc[1..]).exists() {
+        eprintln!("no jsc in the root; skipping");
+        return;
+    }
+    let _one = one_at_a_time();
+    let script = "let s = 0; for (let i = 0; i < 3000000; i++) s += i % 7; \
+                  print(6 * 7, [3, 1, 2].sort().join(), JSON.stringify({a: 1}), s, \
+                  new Map([[1, 2]]).size, /a+/.test('caat'))";
+    let (code, out, err) = boot_with(root, &[jsc, "-e", script], 1 << 30);
+    assert_eq!(code, 0, "jsc: {out}{err}");
+    assert_eq!(
+        out.trim(),
+        r#"42 1,2,3 {"a":1} 8999994 1 true"#,
+        "jsc: {err}"
+    );
+}
+
 /// Tools of a real macOS userland that look into another process
 /// (`NIXVM_DARWIN_ROOT`, as [`a_macos_root_runs_echo`]): `ps` telling a
 /// sleeping process from a spinning one, with their sizes and CPU time, and
@@ -1383,6 +1493,9 @@ fn a_macos_root_runs_the_command_line_tools() {
 /// with a child that sends at once and one that sends late),
 /// `tests/darwin/tasks.c` (a task's and a thread's ports: what they tell,
 /// suspending, another task's memory and registers read and changed),
+/// `tests/darwin/exc.c` (a thread's bad access told to its own handler,
+/// then its task's, then as the signal; a forked child's answered by its
+/// parent through the inherited port),
 /// `tests/darwin/cold.c` (each kind of libdispatch source firing for the
 /// first time while its whole process sleeps in the kernel),
 /// `tests/darwin/events.c` (file and directory changes, fork, exec
@@ -1404,7 +1517,7 @@ fn signals_and_processes_run_on_a_macos_root() {
     }
     let _one = one_at_a_time();
     let dir = TempDir::new("signals");
-    let cases: [(&str, &[&str]); 7] = [
+    let cases: [(&str, &[&str]); 8] = [
         (
             "signals",
             &[
@@ -1470,6 +1583,20 @@ fn signals_and_processes_run_on_a_macos_root() {
                 "memory overwrite=1 ool=1 nowhere=1 remap=1 resident=1 region=1 recurse=1 end=1 guarded=1 wrote=1 own_untouched=1 code=42",
                 "registers got=1 where=1 set=1 code=77",
                 "who launchd=1 nobody=1 other_user=refused",
+                "done",
+            ],
+        ),
+        (
+            "exc",
+            &[
+                "own registered=1 caught=1 whose=1 far=1 fixed=1 value=4242",
+                "order set=1 told=1 thread_first=1 then_task=1 state=1 answered=1 value=4242",
+                "signal after_both=1 refused=1 sig=1",
+                "child raised=1 its=1 state=1 answered=1 exit=42",
+                "gone swapped=1 signaled=1",
+                "died handler=1 child_gone=1",
+                "hardened made=1 plain=1 early=1 unkeyed=1 registered=1 twice=1 other=1 more=1",
+                "adopted=1 raised=1 thread=1 token=1 answered=1 landed=1 only_pc=1",
                 "done",
             ],
         ),

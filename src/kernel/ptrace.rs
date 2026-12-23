@@ -2442,6 +2442,14 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> Option<Serviced> {
+        // A Darwin task's fault is an exception first: told to the
+        // handler its thread or task has for it, if any.
+        #[cfg(feature = "darwin")]
+        if cx.cur.darwin.is_some()
+            && let Some(s) = self.darwin_exception(cx, fault, vcpu, mem)
+        {
+            return Some(s);
+        }
         let t = cx.cur.ptrace.as_ref()?;
         if t.tracer == 0 {
             return None;

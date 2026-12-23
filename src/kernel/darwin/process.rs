@@ -124,6 +124,11 @@ impl Task {
             hold: Arc::default(),
             aborted: Arc::default(),
             fault: super::thread_state::Fault::default(),
+            // (The task's exception handlers are inherited, as XNU's
+            // `ipc_task_init` does; the thread's are its own.)
+            exc_thread: Arc::default(),
+            exc_proc: Arc::new(Mutex::new(self.exc_proc.lock().unwrap().forked())),
+            exc: Arc::default(),
             dyld: Arc::new(
                 self.dyld_info()
                     .map_or_else(Default::default, |(at, size)| [at.into(), size.into()]),
