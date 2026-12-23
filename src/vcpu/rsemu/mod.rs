@@ -71,9 +71,11 @@ use rsemu_core::exec::{Exit as CoreExit, ExitMask, ExitReason, ExitingCore};
 use rsemu_core::sched::Budget;
 use rsemu_cpu_arm::a64::isa::Nzcv;
 use rsemu_cpu_arm::a64::sysreg::{El, SysRegs};
-use rsemu_cpu_arm::a64::{Config, Cpu};
+use rsemu_cpu_arm::a64::{Config, Cpu, pac};
 
-use super::{Backend, CpuFeatures, Exit, GuestMemory, Kick, PtFormat, Vcpu, VcpuError};
+use super::{
+    Backend, CpuFeatures, Exit, GuestMemory, Kick, PacKey, PauthKeys, PtFormat, Vcpu, VcpuError,
+};
 use crate::abi::Arch;
 use crate::vcpu::ctrl;
 
@@ -109,6 +111,12 @@ const TCR_EL1: u64 = 16 // T0SZ
     | ctrl::ARM_T1SZ << 16 // T1SZ
     | 0b10 << 30 // TG1: 4 KiB
     | 0b101 << 32; // IPS: 48 bits
+
+/// `TCR_EL1` with pointer authentication on ([`Vcpu::set_pauth`]): `TBI0` and
+/// `TBID0` besides, as XNU sets them for user code and the HVF backend does
+/// (the top byte of a data address is ignored, that of an instruction address
+/// is part of its authentication code).
+const TCR_PAUTH: u64 = TCR_EL1 | 1 << 37 | 1 << 51;
 
 /// `MAIR_EL1`: attribute 0 (every descriptor's `AttrIndx`) is normal memory.
 const MAIR_EL1: u64 = 0xFF;
@@ -188,12 +196,76 @@ impl Backend for RsemuBackend {
     }
 }
 
-/// Use all implemented user extensions except pointer authentication.
-/// nixvm does not save per-process PAC keys across forks and snapshots.
+/// The core: every user extension rsemu implements, pointer authentication
+/// (FEAT_PAuth with QARMA5, FEAT_PAuth2, FEAT_FPAC) among them. Its keys are
+/// off until a task is given some ([`Vcpu::set_pauth`]), so `PACIASP` and the
+/// other hint-space forms are the no-ops they are on a CPU without it.
 fn part() -> Config {
-    let mut cfg = Config::max();
+    Config::max()
+}
+
+/// The CPU a guest is told of: [`part`] without pointer authentication,
+/// which nixvm's Linux personality doesn't offer (a process gets no keys,
+/// so its `AT_HWCAP` has no `paca`/`pacg` and `ID_AA64ISAR1_EL1` reads
+/// without them, as on a kernel booted with `arm64.nopauth`).
+fn advertised() -> Config {
+    let mut cfg = part();
     cfg.features.pauth = false;
     cfg
+}
+
+/// The core's form of nixvm's keys.
+fn pac_key(key: u128) -> pac::PacKey {
+    pac::PacKey::new((key >> 64) as u64, key as u64)
+}
+
+/// Run `cpu` with pointer authentication as `want` has it: the keys, their
+/// enables (`SCTLR_EL1.EnIA`/`EnIB`/`EnDA`/`EnDB`; `EnIB` alone for
+/// [`PauthKeys::rop_only`]) and Darwin's top-byte-ignore; or off.
+fn load_pauth(cpu: &Cpu, want: Option<PauthKeys>) {
+    let keys = want.unwrap_or_default();
+    cpu.set_pauth_keys(&pac::PauthKeys {
+        ia: pac_key(keys.ia),
+        ib: pac_key(keys.ib),
+        da: pac_key(keys.da),
+        db: pac_key(keys.db),
+        ga: pac_key(keys.ga),
+    });
+    let mut regs = cpu.sysregs();
+    regs.tcr = if want.is_some() { TCR_PAUTH } else { TCR_EL1 };
+    cpu.set_sysregs(regs);
+    cpu.set_pauth_enables(match want {
+        Some(keys) if keys.rop_only => pac::PauthEnables::IB,
+        Some(_) => pac::PauthEnables::ALL,
+        None => pac::PauthEnables::NONE,
+    });
+}
+
+/// Sign each `(value, modifier)` of `pairs` with `key` of `keys`, as the
+/// `PAC*` instruction of an rsemu vcpu given those keys
+/// ([`Vcpu::set_pauth`]) would: the architected QARMA5 algorithm, which is
+/// not the one Apple's cores (and so [`crate::vcpu::pac_sign`] on a Mac)
+/// compute. What a kernel signs a task's pointers with when the task runs on
+/// this backend.
+#[must_use]
+pub fn pac_sign(keys: PauthKeys, key: PacKey, pairs: &[(u64, u64)]) -> Vec<u64> {
+    let (with, data) = match key {
+        PacKey::Ia => (keys.ia, false),
+        PacKey::Ib => (keys.ib, false),
+        PacKey::Da => (keys.da, true),
+        PacKey::Db => (keys.db, true),
+    };
+    let off = keys.rop_only && key != PacKey::Ib;
+    pairs
+        .iter()
+        .map(|&(value, modifier)| {
+            if off {
+                value
+            } else {
+                pac::add_pac(value, modifier, pac_key(with), data, TCR_PAUTH)
+            }
+        })
+        .collect()
 }
 
 /// Feature words for the standalone ELF loader, which accepts either
@@ -208,7 +280,7 @@ pub(crate) fn features() -> CpuFeatures {
     if crate::env::var("NIXVM_CPU").as_deref() == Some("baseline") {
         return CpuFeatures::BASELINE;
     }
-    let cfg = part();
+    let cfg = advertised();
     CpuFeatures {
         id_aa64isar1: cfg.id_aa64isar1(),
         ..CpuFeatures::new(cfg.midr, cfg.id_aa64pfr0(), cfg.id_aa64isar0())
@@ -242,6 +314,8 @@ pub struct RsemuVcpu {
     a32: Option<Box<aarch32::A32>>,
     /// Where an AArch32 core finds the address space of the pool it runs on.
     pools: Arc<aarch32::Pools>,
+    /// Pointer authentication is on, with these keys ([`Vcpu::set_pauth`]).
+    pauth: Option<PauthKeys>,
 }
 
 impl std::fmt::Debug for RsemuVcpu {
@@ -273,6 +347,7 @@ impl RsemuVcpu {
             in_syscall: false,
             a32: None,
             pools: Arc::default(),
+            pauth: None,
         }
     }
 
@@ -731,6 +806,28 @@ impl Vcpu for RsemuVcpu {
         self.single_step = on;
     }
 
+    /// The core signs and authenticates with `keys` from here on. An
+    /// AArch32 task has no pointer authentication.
+    ///
+    /// [`Vcpu::pauth_capable`] and [`Backend::pauth`] still answer no, so
+    /// nothing asks yet: a kernel that loads arm64e code on this backend
+    /// must sign the pointers it makes for the task with this core's
+    /// algorithm ([`pac_sign`]), not the host CPU's
+    /// ([`crate::vcpu::pac_sign`]).
+    fn set_pauth(&mut self, keys: Option<PauthKeys>) -> bool {
+        if keys.is_some() && self.a32.is_some() {
+            return false;
+        }
+        load_pauth(&self.cpu, keys);
+        self.pauth = keys;
+        // `load_pauth` wrote the system registers, which drops the TLB.
+        true
+    }
+
+    fn pauth_keys(&self) -> Option<PauthKeys> {
+        self.pauth
+    }
+
     fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
         let cpu = Cpu::new(part());
         cpu.set_exit_mask(self.cpu.exit_mask());
@@ -746,6 +843,8 @@ impl Vcpu for RsemuVcpu {
         // After the space: attaching one resets the TLB, and the system
         // registers carry `SP_EL0`, `TPIDR_EL0`, `NZCV` and FP control.
         cpu.set_sysregs(self.cpu.sysregs());
+        // A forked task keeps its keys.
+        load_pauth(&cpu, self.pauth);
         cpu.set_pc(self.cpu.pc());
         let a32 = match &self.a32 {
             Some(a) => {
@@ -770,6 +869,7 @@ impl Vcpu for RsemuVcpu {
             in_syscall: self.in_syscall,
             a32,
             pools: Arc::clone(&self.pools),
+            pauth: self.pauth,
         }))
     }
 
@@ -791,6 +891,9 @@ impl Vcpu for RsemuVcpu {
             r.fpcr = 0;
             r.fpsr = 0;
         });
+        // A new image starts without pointer authentication.
+        self.pauth = None;
+        load_pauth(&self.cpu, None);
         self.cpu.set_pc(entry);
         self.cpu.set_sp(sp);
         self.single_step = false;
@@ -1034,12 +1137,103 @@ mod tests {
         assert_eq!(vcpu.reg(5), model.id_aa64isar1);
         if model != CpuFeatures::BASELINE {
             assert_eq!(model.id_aa64isar0, part().id_aa64isar0());
-            assert_eq!(model.id_aa64isar1, part().id_aa64isar1());
+            assert_eq!(model.id_aa64isar1, advertised().id_aa64isar1());
+            let (hwcap, _) = model.hwcaps();
+            assert_eq!(hwcap & (0b11 << 30), 0, "no paca, no pacg");
             let (hwcap, _) = model.hwcaps();
             for bit in [3, 4, 5, 6, 9, 10, 17, 20, 21] {
                 assert_ne!(hwcap & (1 << bit), 0, "hwcap bit {bit}");
             }
         }
+    }
+
+    /// With keys, the core's `PAC*` and `AUT*` sign and authenticate, and
+    /// [`pac_sign`] computes what they do; a fork keeps the keys, a new image
+    /// starts without them, and without them the instructions leave pointers
+    /// alone.
+    #[test]
+    fn pointer_authentication_signs_with_the_keys_given() {
+        // mov x9, x0; pacia x0, x1; mov x4, x0; autia x4, x1; pacdb x2, x3;
+        // svc #0; autia x0, x3 (the wrong modifier); svc #0
+        let code = [
+            0xAA00_03E9,
+            0xDAC1_0020,
+            0xAA00_03E4,
+            0xDAC1_1024,
+            0xDAC1_0C62,
+            SVC,
+            0xDAC1_1060,
+            SVC,
+        ];
+        let keys = PauthKeys {
+            ia: 0x0123_4567_89ab_cdef_0f1e_2d3c_4b5a_6978,
+            ib: 0x1111_2222_3333_4444_5555_6666_7777_8888,
+            da: 0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000,
+            db: 0xfedc_ba98_7654_3210_0011_2233_4455_6677,
+            ga: 7,
+            rop_only: false,
+        };
+        let (ptr, data) = (0x0000_7fff_1234_5678u64, 0x0000_0001_0002_0000u64);
+        let (m1, m2) = (0xdead_beef_u64, 0x1234_u64);
+        let start = |vcpu: &mut dyn Vcpu| {
+            vcpu.set_pc(CODE);
+            for (r, v) in [(0, ptr), (1, m1), (2, data), (3, m2)] {
+                vcpu.set_reg(r, v);
+            }
+        };
+        let (mut mem, mut vcpu) = guest(&code);
+        assert!(vcpu.set_pauth(Some(keys)));
+        assert_eq!(vcpu.pauth_keys(), Some(keys));
+        start(&mut *vcpu);
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        let signed = pac_sign(keys, PacKey::Ia, &[(ptr, m1)])[0];
+        assert_ne!(signed, ptr);
+        assert_eq!(
+            signed & 0x0000_ffff_ffff_ffff,
+            ptr,
+            "the code is in the top bits"
+        );
+        assert_eq!(vcpu.reg(0), signed, "pacia");
+        assert_eq!(vcpu.reg(4), ptr, "autia gives the pointer back");
+        assert_eq!(vcpu.reg(2), pac_sign(keys, PacKey::Db, &[(data, m2)])[0]);
+        assert_ne!(vcpu.reg(2), data, "pacdb");
+        assert_eq!(vcpu.reg(2) >> 56, 0, "a data pointer's top byte is its tag");
+
+        // A forked task signs with the same keys.
+        let mut child = vcpu.fork().unwrap();
+        let mut child_mem = mem.fork();
+        assert_eq!(child.pauth_keys(), Some(keys));
+        start(&mut *child);
+        assert_eq!(run(&mut *child, &mut child_mem), Exit::Syscall);
+        assert_eq!(child.reg(0), signed);
+
+        // An authentication that fails is an exception (FEAT_FPAC).
+        vcpu.set_syscall_ret(0);
+        vcpu.set_reg(0, signed);
+        assert_eq!(
+            run(&mut *vcpu, &mut mem),
+            Exit::IllegalInstruction { pc: CODE + 24 }
+        );
+
+        // Return addresses only: the B instruction key signs, the others
+        // leave pointers as they are.
+        let rop = PauthKeys {
+            rop_only: true,
+            ..keys
+        };
+        assert!(vcpu.set_pauth(Some(rop)));
+        start(&mut *vcpu);
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        assert_eq!((vcpu.reg(0), vcpu.reg(2)), (ptr, data));
+        assert_eq!(pac_sign(rop, PacKey::Ia, &[(ptr, m1)]), [ptr]);
+        assert_ne!(pac_sign(rop, PacKey::Ib, &[(ptr, m1)]), [ptr]);
+
+        // A new image has no keys.
+        vcpu.reset(CODE, STACK);
+        assert_eq!(vcpu.pauth_keys(), None);
+        start(&mut *vcpu);
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        assert_eq!((vcpu.reg(0), vcpu.reg(2)), (ptr, data));
     }
 
     #[test]
