@@ -95,6 +95,7 @@ fn inherited_control_multiplexes_exec_and_snapshots() {
         "pass-fd",
         NIXVM,
         "run",
+        "--empty-root",
         "--control-fd",
         "3",
         "--max-cpus",
@@ -186,7 +187,7 @@ fn socket_serves_events_graphics_and_terminal() {
     let path = dir.join(format!("control-{}.sock", std::process::id()));
     let mut vm = Vm::start(
         Command::new(NIXVM)
-            .args(["run", "--control"])
+            .args(["run", "--empty-root", "--control"])
             .arg(&path)
             .args(["--display", "320x200"]),
         dir,
@@ -276,7 +277,7 @@ fn no_workdir_omits_the_implicit_host_mount() {
     let output = run(&["--root", ".", "--", "/attached"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"ready\n");
-    let output = run(&["--", "/work/attached"]);
+    let output = run(&["--empty-root", "--", "/work/attached"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("/work/attached"));
     let output = run(&["--workdir", ".", "--", "/work/attached"]);

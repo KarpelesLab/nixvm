@@ -1,0 +1,580 @@
+//! `nixvm run`, `nixvm shell`, `nixvm pull` and `nixvm images` as a user
+//! types them: the root a run gets when it names none, and the shares, time
+//! limit and software CPU `run` takes.
+//!
+//! * The flag tests run a static program (`tests/guest/cli_run.c`, built
+//!   with `gcc -static`) on an empty root; they skip themselves (saying so)
+//!   without gcc.
+//! * A build that can't pull (no `oci` and `fetch` features) must say so
+//!   rather than start on an empty root: checked in such a build.
+//! * `the_default_root_is_pulled_once_then_started_from_the_cache` pulls the
+//!   official Alpine image by digest, through Google's Docker Hub mirror, so
+//!   it needs the `oci` and `fetch` features and `NIXVM_OCI_TESTS=1`:
+//!
+//!   ```text
+//!   NIXVM_OCI_TESTS=1 cargo test --features oci,fetch --test cli_run -- --nocapture
+//!   ```
+#![cfg(all(target_os = "linux", feature = "cli"))]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const NIXVM: &str = env!("CARGO_BIN_EXE_nixvm");
+
+/// A fresh directory for `tag` under the build's scratch space.
+fn scratch(tag: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("cli_run")
+        .join(tag);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// `nixvm <args>` run in `dir`, with nothing on its stdin.
+fn nixvm(dir: &Path, args: &[&str]) -> Output {
+    Command::new(NIXVM)
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[cfg(target_arch = "x86_64")]
+mod flags {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A work directory for `tag` holding the guest program; `None` (after
+    /// saying why) without a compiler that links statically.
+    fn work(tag: &str) -> Option<PathBuf> {
+        let dir = scratch(tag);
+        let out = Command::new("gcc")
+            .args(["-static", "-O1", "-o"])
+            .arg(dir.join("cli_run"))
+            .arg("tests/guest/cli_run.c")
+            .output();
+        match out {
+            Ok(o) if o.status.success() => Some(dir),
+            Ok(o) => {
+                eprintln!("skipping: can't build cli_run: {}", text(&o.stderr));
+                None
+            }
+            Err(e) => {
+                eprintln!("skipping: no gcc: {e}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_root_runs_a_static_program_from_work() {
+        let Some(dir) = work("empty") else { return };
+        std::fs::write(dir.join("in.txt"), "from the host\n").unwrap();
+        let out = nixvm(
+            &dir,
+            &[
+                "run",
+                "--empty-root",
+                "--",
+                "/work/cli_run",
+                "cat",
+                "/work/in.txt",
+                "write",
+                "/work/out.txt",
+                "from the guest",
+                "cat",
+                "/etc/alpine-release",
+                "exit",
+                "7",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(7), "{out:?}");
+        let stdout = text(&out.stdout);
+        assert!(stdout.starts_with("from the host\n"), "{stdout}");
+        assert!(stdout.contains("write /work/out.txt: ok\n"), "{stdout}");
+        // The root is empty: no image was put under it.
+        assert!(
+            stdout.contains("cat /etc/alpine-release: No such file"),
+            "{stdout}"
+        );
+        assert!(!text(&out.stderr).contains("pulling"), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("out.txt")).unwrap(),
+            "from the guest"
+        );
+    }
+
+    #[test]
+    fn binds_share_host_directories_read_write_or_read_only() {
+        let Some(dir) = work("binds") else { return };
+        let (rw, ro) = (scratch("binds-rw"), scratch("binds-ro"));
+        std::fs::write(ro.join("r.txt"), "read me\n").unwrap();
+        let out = nixvm(
+            &dir,
+            &[
+                "run",
+                "--empty-root",
+                "-v",
+                &format!("{}:/data", rw.display()),
+                "--volume",
+                &format!("{}:/mnt/deep/ro:ro", ro.display()),
+                "--",
+                "/work/cli_run",
+                "write",
+                "/data/w.txt",
+                "written",
+                "cat",
+                "/mnt/deep/ro/r.txt",
+                "write",
+                "/mnt/deep/ro/x.txt",
+                "no",
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            text(&out.stdout),
+            "write /data/w.txt: ok\nread me\nwrite /mnt/deep/ro/x.txt: Read-only file system\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rw.join("w.txt")).unwrap(),
+            "written"
+        );
+        assert!(!ro.join("x.txt").exists());
+
+        // What isn't a share is refused before anything runs.
+        for (bad, why) in [
+            ("/nonexistent-host-dir:/x".to_string(), "No such file"),
+            (rw.display().to_string(), "<host dir>:<guest dir>"),
+            (format!("{}:relative", rw.display()), "isn't absolute"),
+            (format!("{}:/", rw.display()), "can't be /"),
+            (format!("{}:/a/../b", rw.display()), "plain path"),
+            (
+                format!("{}:/f", dir.join("cli_run").display()),
+                "isn't a directory",
+            ),
+        ] {
+            let out = nixvm(
+                &dir,
+                &["run", "--empty-root", "-v", &bad, "--", "/work/cli_run"],
+            );
+            assert_eq!(out.status.code(), Some(1), "{bad}: {out:?}");
+            assert!(text(&out.stderr).contains(why), "{bad}: {out:?}");
+            assert!(out.stdout.is_empty(), "{bad}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_only_workdir_can_be_read_but_not_written() {
+        let Some(dir) = work("workdir-ro") else {
+            return;
+        };
+        std::fs::write(dir.join("in.txt"), "from the host\n").unwrap();
+        let args = [
+            "--",
+            "/work/cli_run",
+            "cat",
+            "/work/in.txt",
+            "write",
+            "/work/out.txt",
+            "no",
+        ];
+        let expect = "from the host\nwrite /work/out.txt: Read-only file system\n";
+        let out = nixvm(
+            &dir,
+            &[&["run", "--empty-root", "--workdir-ro"], &args[..]].concat(),
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(text(&out.stdout), expect);
+        assert!(!dir.join("out.txt").exists());
+        // The same for a directory named with --workdir, from elsewhere.
+        let elsewhere = scratch("workdir-ro-elsewhere");
+        let named = dir.display().to_string();
+        let out = nixvm(
+            &elsewhere,
+            &[
+                &["run", "--empty-root", "--workdir", &named, "--workdir-ro"],
+                &args[..],
+            ]
+            .concat(),
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(text(&out.stdout), expect);
+        assert!(!dir.join("out.txt").exists());
+        // No /work at all can't also be a read-only one.
+        let out = nixvm(
+            &dir,
+            &[
+                &["run", "--empty-root", "--workdir-ro", "--no-workdir"],
+                &args[..],
+            ]
+            .concat(),
+        );
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(text(&out.stderr).contains("conflicts"), "{out:?}");
+    }
+
+    #[test]
+    fn a_timeout_ends_the_run() {
+        let Some(dir) = work("timeout") else { return };
+        let start = Instant::now();
+        let out = nixvm(
+            &dir,
+            &[
+                "run",
+                "--empty-root",
+                "--timeout",
+                "1s",
+                "--",
+                "/work/cli_run",
+                "sleep",
+            ],
+        );
+        let took = start.elapsed();
+        // Killed as by SIGKILL, and told why.
+        assert_eq!(out.status.code(), Some(137), "{out:?}");
+        assert_eq!(text(&out.stdout), "sleeping\n");
+        assert!(text(&out.stderr).contains("run time limit"), "{out:?}");
+        assert!(
+            took >= Duration::from_secs(1) && took < Duration::from_secs(30),
+            "{took:?}"
+        );
+        // A run that ends in time keeps its own status.
+        let out = nixvm(
+            &dir,
+            &[
+                "run",
+                "--empty-root",
+                "--timeout",
+                "2m",
+                "--",
+                "/work/cli_run",
+                "exit",
+                "5",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(5), "{out:?}");
+        assert!(!text(&out.stderr).contains("limit"), "{out:?}");
+        for bad in ["0", "soon", "-1"] {
+            let out = nixvm(
+                &dir,
+                &[
+                    "run",
+                    "--empty-root",
+                    "--timeout",
+                    bad,
+                    "--",
+                    "/work/cli_run",
+                ],
+            );
+            assert_eq!(out.status.code(), Some(1), "{bad}: {out:?}");
+            assert!(text(&out.stderr).contains("--timeout needs"), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn the_software_cpu_runs_it_when_asked() {
+        let Some(dir) = work("interp") else { return };
+        let out = Command::new(NIXVM)
+            .current_dir(&dir)
+            .args(["run", "--empty-root", "--interp", "--"])
+            .args(["/work/cli_run", "cwd", "exit", "3"])
+            .env("NIXVM_TIMING", "1")
+            .env_remove("NIXVM_INTERP")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert_eq!(text(&out.stdout), "/root\n");
+        let stderr = text(&out.stderr);
+        let backend = stderr
+            .lines()
+            .find(|l| l.contains("timing: backend:"))
+            .unwrap_or_else(|| panic!("no backend named: {stderr}"));
+        assert!(
+            !backend.contains("kvm") && !backend.contains("hvf"),
+            "{backend}"
+        );
+    }
+
+    #[test]
+    fn roots_are_one_or_another() {
+        let Some(dir) = work("roots") else { return };
+        for other in [&["--root", "."][..], &["--image", "alpine"]] {
+            let out = nixvm(
+                &dir,
+                &[&["run", "--empty-root"], other, &["--", "/work/cli_run"]].concat(),
+            );
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let stderr = text(&out.stderr);
+            assert!(stderr.contains("different roots"), "{stderr}");
+            assert!(stderr.contains(other[0]), "{stderr}");
+        }
+    }
+}
+
+/// A build without the features that pull has no default root to give, and
+/// says so: it doesn't start the command on an empty root.
+#[cfg(not(all(feature = "oci", feature = "fetch")))]
+#[test]
+fn a_build_that_cannot_pull_says_so_when_no_root_is_given() {
+    let dir = scratch("cannot-pull");
+    for args in [&["run", "--", "/bin/true"][..], &["shell"]] {
+        let out = nixvm(&dir, args);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = text(&out.stderr);
+        for word in [
+            "no root given",
+            "`oci`",
+            "`fetch`",
+            "--root",
+            "--empty-root",
+        ] {
+            assert!(stderr.contains(word), "{word}: {stderr}");
+        }
+        // Not the empty root's "cannot read PID 1".
+        assert!(!stderr.contains("PID 1"), "{stderr}");
+    }
+}
+
+#[cfg(all(feature = "oci", feature = "fetch"))]
+mod default_root {
+    use super::*;
+
+    /// The official Alpine image as `nixvm::image::ALPINE` pins it, from
+    /// Google's mirror of Docker Hub (which rate-limits).
+    fn mirror() -> String {
+        let digest = nixvm::image::ALPINE.split('@').nth(1).unwrap();
+        format!("mirror.gcr.io/library/alpine@{digest}")
+    }
+
+    /// The same image at a registry nobody answers for: found by its digest
+    /// in the cache or not at all.
+    fn nowhere() -> String {
+        let digest = nixvm::image::ALPINE.split('@').nth(1).unwrap();
+        format!("127.0.0.1:1/library/alpine@{digest}")
+    }
+
+    struct Env {
+        work: PathBuf,
+        cache: PathBuf,
+    }
+
+    impl Env {
+        /// `nixvm <args>` in the work directory, its default image `image`,
+        /// with `stdin` on its standard input.
+        fn run_with(&self, image: &str, args: &[&str], stdin: &str) -> Output {
+            use std::io::Write;
+            let mut child = Command::new(NIXVM)
+                .current_dir(&self.work)
+                .args(args)
+                .env("NIXVM_CACHE", &self.cache)
+                .env("NIXVM_DEFAULT_IMAGE", image)
+                .env_remove("NIXVM_NET")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(stdin.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        }
+
+        fn run(&self, image: &str, args: &[&str]) -> Output {
+            self.run_with(image, args, "")
+        }
+
+        /// The one root in the cache.
+        fn root(&self) -> PathBuf {
+            let roots: Vec<_> = std::fs::read_dir(self.cache.join("images/roots"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|e| e == "sqfs"))
+                .collect();
+            assert_eq!(roots.len(), 1, "{roots:?}");
+            roots[0].clone()
+        }
+    }
+
+    /// The lines of `out`'s stderr that announce a pull.
+    fn pulls(out: &Output) -> Vec<String> {
+        text(&out.stderr)
+            .lines()
+            .filter(|l| l.contains("pulling the default root"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn the_default_root_is_pulled_once_then_started_from_the_cache() {
+        if std::env::var_os("NIXVM_OCI_TESTS").is_none_or(|v| v != "1") {
+            eprintln!("NIXVM_OCI_TESTS not set; skipping the default root test");
+            return;
+        }
+        let env = Env {
+            work: scratch("default-work"),
+            cache: scratch("default-cache"),
+        };
+        std::fs::write(env.work.join("in.txt"), "from the host\n").unwrap();
+        let script = "cat /etc/alpine-release; pwd; cat in.txt; echo $TERM; \
+                      echo from the guest > out.txt; exit 7";
+
+        // First use: one line says what is pulled and where it is kept; the
+        // command runs in /work on Alpine and its status is ours.
+        let out = env.run(&mirror(), &["run", "--", "sh", "-c", script]);
+        assert_eq!(out.status.code(), Some(7), "{out:?}");
+        let said = pulls(&out);
+        assert_eq!(said.len(), 1, "{out:?}");
+        assert!(said[0].contains(&mirror()), "{said:?}");
+        assert!(
+            said[0].contains(&env.cache.join("images").display().to_string()),
+            "{said:?}"
+        );
+        let stdout = text(&out.stdout);
+        let mut lines = stdout.lines();
+        assert!(
+            lines.next().is_some_and(|l| l.starts_with("3.22.")),
+            "{stdout}"
+        );
+        assert_eq!(
+            lines.collect::<Vec<_>>(),
+            ["/work", "from the host", "xterm"],
+            "{stdout}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(env.work.join("out.txt")).unwrap(),
+            "from the guest\n"
+        );
+        let root = env.root();
+        let whole = std::fs::read(&root).unwrap();
+
+        // Again: nothing is said, and nobody is asked (there is no registry
+        // at that name: the image is found by its digest).
+        let out = env.run(&nowhere(), &["run", "--", "cat", "/etc/alpine-release"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(text(&out.stdout).starts_with("3.22."), "{out:?}");
+        assert!(pulls(&out).is_empty(), "{out:?}");
+
+        // The guest has no network of the host's pull.
+        let out = env.run(
+            &nowhere(),
+            &[
+                "run",
+                "--",
+                "sh",
+                "-c",
+                "wget -q -T 5 -O- http://example.com; echo status $?",
+            ],
+        );
+        assert!(text(&out.stdout).contains("status 1"), "{out:?}");
+
+        // A shell is the same root, with run's options.
+        let out = env.run_with(&nowhere(), &["shell"], "pwd; exit 3\n");
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert_eq!(text(&out.stdout), "/work\n");
+        let out = env.run_with(&nowhere(), &["shell", "--no-workdir"], "pwd; ls /work\n");
+        assert!(text(&out.stdout).starts_with("/\n"), "{out:?}");
+        assert!(text(&out.stderr).contains("/work"), "{out:?}");
+
+        // No command is still an error, not Alpine's own.
+        let out = env.run(&nowhere(), &["run"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(text(&out.stderr).contains("no command given"), "{out:?}");
+
+        // The empty root is still there for the asking.
+        let out = env.run(&nowhere(), &["run", "--empty-root", "--", "/bin/sh"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(text(&out.stderr).contains("PID 1"), "{out:?}");
+
+        // The cache lists it, under the name it was pulled as.
+        let out = env.run(&nowhere(), &["images"]);
+        assert!(out.status.success(), "{out:?}");
+        let listing = text(&out.stdout);
+        assert!(listing.contains(&mirror()), "{listing}");
+        assert!(listing.contains("1 root "), "{listing}");
+        let hex = root.file_stem().unwrap().to_string_lossy().into_owned();
+        assert!(listing.contains(&format!("sha256:{hex}")), "{listing}");
+
+        // Damaged under its table of hashes (every part of it), it is made
+        // again from the cached layers as it is read: the run is right, and
+        // so is the file after it.
+        let mut damaged = whole.clone();
+        for at in (1000..damaged.len() - 4096).step_by(60_000) {
+            damaged[at] ^= 0x40;
+        }
+        std::fs::write(&root, &damaged).unwrap();
+        let out = env.run(&nowhere(), &["run", "--", "cat", "/etc/alpine-release"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(text(&out.stdout).starts_with("3.22."), "{out:?}");
+        assert!(
+            std::fs::read(&root).unwrap() == whole,
+            "made again as it was"
+        );
+
+        // Cut short, it isn't opened at all: made again first.
+        std::fs::write(&root, &whole[..whole.len() / 2]).unwrap();
+        let out = env.run(&nowhere(), &["run", "--", "cat", "/etc/alpine-release"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(text(&out.stdout).starts_with("3.22."), "{out:?}");
+        assert_eq!(pulls(&out).len(), 1, "{out:?}");
+        assert!(
+            std::fs::read(&root).unwrap() == whole,
+            "made again as it was"
+        );
+
+        // Pruned of everything, and the next run with nobody to ask fails
+        // with the reason (not on an empty root).
+        let out = env.run(&nowhere(), &["images", "prune", "--all"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(text(&out.stdout).starts_with("removed 1 root "), "{out:?}");
+        assert!(!root.exists());
+        let out = env.run(&nowhere(), &["images"]);
+        assert!(text(&out.stdout).starts_with("0 roots "), "{out:?}");
+        let out = env.run(&nowhere(), &["run", "--", "cat", "/etc/alpine-release"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("the default root"), "{stderr}");
+        assert!(stderr.contains("--empty-root"), "{stderr}");
+
+        // `pull` fills the cache ahead of time: the run after it says
+        // nothing and asks nobody.
+        let out = env.run(&nowhere(), &["pull", &mirror()]);
+        assert!(out.status.success(), "{out:?}");
+        let line = text(&out.stdout);
+        assert!(line.contains(&format!("sha256:{hex}")), "{line}");
+        assert!(line.contains(&root.display().to_string()), "{line}");
+        assert!(
+            std::fs::read(&root).unwrap() == whole,
+            "the same root again"
+        );
+        let out = env.run(&nowhere(), &["run", "--", "cat", "/etc/alpine-release"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(pulls(&out).is_empty(), "{out:?}");
+        // And --image of the same digest starts from the same file.
+        let out = env.run(
+            &nowhere(),
+            &[
+                "run",
+                "--image",
+                &nowhere(),
+                "--",
+                "cat",
+                "/etc/alpine-release",
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert!(text(&out.stdout).starts_with("3.22."), "{out:?}");
+        assert!(pulls(&out).is_empty(), "{out:?}");
+    }
+}

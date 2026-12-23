@@ -5,7 +5,8 @@
 //! later phase. Usage:
 //!
 //! ```text
-//! nixvm run [--mem <bytes>] [--cpus <n>] [--workdir <dir>] [--root <dir>] [--arch <arch>] -- <cmd> [args...]
+//! nixvm run [--mem <bytes>] [--cpus <n>] [--workdir <dir>] [--arch <arch>] -- <cmd> [args...]   (the default root: Alpine)
+//! nixvm run (--root <dir> | --empty-root) [-v <host dir>:<guest dir>[:ro]]... [--workdir-ro] [--timeout <dur>] [--interp] -- <cmd> [args...]
 //! nixvm run --root <dir> --display 1024x768 [--display-png <path>] [--x11] -- <gui app> [args...]
 //! nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>] [-- <args>...]
 //! nixvm run --image <name> --arch armv7|armv6 [-- <args>...]   (32-bit ARM)
@@ -14,9 +15,10 @@
 //! nixvm run --image <name> --nvidia [-- <args>...]  (the same, in an image)
 //! nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd> [args...]
 //! nixvm pull <name> [--arch <arch>]
+//! nixvm images [prune [--all]]
 //! nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>] [--max-output <size>] [--max-fetch <size>] [--] <args...> <output>
 //! nixvm ffprobe [--timeout <dur>] [--mem <size>] [--cpus <n>] [--max-fetch <size>] [--] <args...>
-//! nixvm shell
+//! nixvm shell [run's options]
 //! nixvm version
 //! nixvm update [--check]
 //! nixvm update (--control PATH | --control-fd N) [--check | --restart]
@@ -197,7 +199,13 @@ fn main() -> ExitCode {
         Some("run") => cmd_run(&args[1..]),
         Some("pull") => cmd_pull(&args[1..]),
         Some(tool @ ("convert" | "magick" | "ffprobe")) => cmd_oneshot(tool, &args[1..]),
-        Some("shell") => cmd_run(&["--".into(), "/bin/sh".into()]),
+        // `run`'s options, then the shell.
+        Some("shell") => {
+            let mut run = args[1..].to_vec();
+            run.extend(["--".into(), "/bin/sh".into()]);
+            cmd_run(&run)
+        }
+        Some("images") => cmd_images(&args[1..]),
         Some("version" | "--version" | "-V") => {
             println!("{}", version_line());
             ExitCode::SUCCESS
@@ -331,7 +339,12 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut control = Control::default();
     let mut no_network = false;
     let mut no_workdir = false;
+    let mut workdir_ro = false;
     let mut workdir = None;
+    // A root of the user's: --root, --image, a qcow2 disk at `/`.
+    let mut root_given: Option<&str> = None;
+    let mut empty_root = false;
+    let mut term_set = false;
     let mut i = 0;
     // Parse options until the `--` separator, then the rest is the command.
     let command: Vec<String> = loop {
@@ -416,6 +429,46 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 no_workdir = true;
                 i += 1;
             }
+            Some("--workdir-ro") => {
+                workdir_ro = true;
+                i += 1;
+            }
+            Some(flag @ ("-v" | "--volume")) => {
+                let bind = match args.get(i + 1).map(|s| parse_bind(s)) {
+                    Some(Ok(b)) => b,
+                    Some(Err(e)) => {
+                        eprintln!("nixvm: {flag} {}: {e}", args[i + 1]);
+                        return ExitCode::FAILURE;
+                    }
+                    None => {
+                        eprintln!("nixvm: {flag} needs <host dir>:<guest dir>[:ro]");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                builder = if bind.read_only {
+                    builder.bind_ro(bind.host, bind.guest)
+                } else {
+                    builder.bind(bind.host, bind.guest)
+                };
+                i += 2;
+            }
+            Some("--timeout") => {
+                let Some(t) = args.get(i + 1).and_then(|s| parse_duration(s)) else {
+                    eprintln!("nixvm: --timeout needs a duration (e.g. 30, 30s, 2m, 1h)");
+                    return ExitCode::FAILURE;
+                };
+                builder = builder.wall_time(t);
+                i += 2;
+            }
+            Some("--interp") => {
+                options.interp = true;
+                builder = builder.prefer_interp(true);
+                i += 1;
+            }
+            Some("--empty-root") => {
+                empty_root = true;
+                i += 1;
+            }
             Some(flag @ ("--qcow2" | "--root-qcow2" | "--overlay-qcow2")) => {
                 let mut fields = args.get(i + 1).map_or("", String::as_str).split(':');
                 let path = fields.next().unwrap_or_default();
@@ -441,6 +494,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 builder = if flag == "--overlay-qcow2" {
                     builder.overlay_qcow2(path, max.flatten())
                 } else {
+                    if guest == "/" {
+                        root_given = Some(flag);
+                    }
                     builder.mount_qcow2(guest, path, max.flatten())
                 };
                 i += 2;
@@ -451,6 +507,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 builder = builder.root_dir(dir);
+                root_given = Some("--root");
                 i += 2;
             }
             Some("--arch") => {
@@ -467,6 +524,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     eprintln!("nixvm: --env needs KEY=VALUE");
                     return ExitCode::FAILURE;
                 };
+                term_set |= kv.starts_with("TERM=");
                 builder = builder.env(kv);
                 i += 2;
             }
@@ -477,6 +535,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 };
                 builder = builder.image(name);
                 image = true;
+                root_given = Some("--image");
                 i += 2;
             }
             Some("--azusa") => {
@@ -612,12 +671,22 @@ fn cmd_run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    if no_workdir && workdir.is_some() {
-        eprintln!("nixvm run: --no-workdir conflicts with --workdir");
+    if no_workdir && (workdir.is_some() || workdir_ro) {
+        eprintln!("nixvm run: --no-workdir conflicts with --workdir and --workdir-ro");
         return ExitCode::FAILURE;
     }
     if no_workdir {
         builder = builder.no_work_dir();
+    } else if workdir_ro {
+        // The same directory at /work, as a read-only share.
+        let dir = match workdir.map_or_else(std::env::current_dir, |d| Ok(d.into())) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("nixvm run: --workdir-ro: the current directory: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        builder = builder.no_work_dir().bind_ro(dir, "/work");
     } else if let Some(dir) = workdir {
         builder = builder.work_dir(dir);
     }
@@ -643,6 +712,31 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let guest_arch = azusa.arch;
     // NIXVM_NVIDIA=1 is the same opt-in as --nvidia.
     azusa.nvidia |= std::env::var("NIXVM_NVIDIA").is_ok_and(|v| !v.is_empty() && v != "0");
+    if empty_root && let Some(other) = root_given.or(azusa.enabled.then_some("--azusa")) {
+        eprintln!("nixvm run: --empty-root and {other} are different roots; pick one");
+        return ExitCode::FAILURE;
+    }
+    // No root asked for: the default one, an image like any other, started
+    // in /work (where the current directory is).
+    if root_given.is_none() && !empty_root && !azusa.enabled {
+        if command.is_empty() {
+            eprintln!("nixvm run: no command given");
+            return ExitCode::FAILURE;
+        }
+        builder = match default_root(builder, guest_arch) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("nixvm run: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if !no_workdir {
+            builder = builder.cwd("/work");
+        }
+        if !term_set {
+            builder = builder.env("TERM=xterm");
+        }
+    }
     if azusa.enabled {
         if image {
             eprintln!("nixvm run: --azusa and --image are different roots; pick one");
@@ -691,7 +785,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
         builder = builder.display(1024, 768);
     }
     drop(probe);
-    warn_if_no_kvm(guest_arch);
+    if !options.interp {
+        warn_if_no_kvm(guest_arch);
+    }
     #[cfg(any(unix, nixvm_linux))]
     let builder = builder.shared_ram(!matches!(control, Control::None));
     let sandbox = builder.build();
@@ -749,6 +845,93 @@ fn kvm_warning(status: &nixvm::vcpu::KvmStatus) -> Option<String> {
              to silence this"
         )
     })
+}
+
+/// The root of a run that names none: `NIXVM_DEFAULT_IMAGE`, else the
+/// official Alpine image by digest ([`nixvm::image::ALPINE`]).
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn default_image() -> String {
+    std::env::var("NIXVM_DEFAULT_IMAGE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| nixvm::image::ALPINE.to_string())
+}
+
+/// The platform `--arch` names, else the host's: whose build of an image
+/// to take.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn image_platform(arch: Option<GuestArch>) -> nixvm::oci::Platform {
+    match arch {
+        Some(a) => a
+            .arm32
+            .and_then(nixvm::oci::Platform::from_name)
+            .unwrap_or(a.arch.into()),
+        // As a sandbox that isn't told (`SandboxBuilder::arch`).
+        None => Arch::host_native().unwrap_or(Arch::Aarch64).into(),
+    }
+}
+
+/// How an image is pulled from here: `NIXVM_REGISTRY_USER` and
+/// `NIXVM_REGISTRY_PASSWORD` log in.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn pull_options<'a>() -> nixvm::image::PullOptions<'a> {
+    nixvm::image::PullOptions {
+        credentials: std::env::var("NIXVM_REGISTRY_USER")
+            .ok()
+            .zip(std::env::var("NIXVM_REGISTRY_PASSWORD").ok()),
+        ..nixvm::image::PullOptions::default()
+    }
+}
+
+/// Give `builder` the default root ([`default_image`]) for `arch` (the
+/// host's when `None`): from the image cache, with no request to anyone,
+/// once it has been pulled; pulled first, saying so in one line, when it
+/// hasn't. The pull is this process's, over the host's network: the guest
+/// gets none of it.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn default_root(
+    builder: nixvm::sandbox::SandboxBuilder,
+    arch: Option<GuestArch>,
+) -> Result<nixvm::sandbox::SandboxBuilder, String> {
+    use nixvm::image::{ImageStore, cached_image_platform, pull_image_platform};
+    use nixvm::oci::OciError;
+    let reference = default_image();
+    let platform = image_platform(arch);
+    let store = ImageStore::default_location();
+    let other = "--image, --root or --azusa give another root, --empty-root an empty one";
+    match cached_image_platform(&reference, platform, store.root()) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            eprintln!(
+                "nixvm: pulling the default root, {reference} ({platform}), into {}",
+                store.root().display()
+            );
+            match pull_image_platform(&reference, platform, store.root(), pull_options()) {
+                Ok(_) => {}
+                // A cache that can't be written: the run pulls it into
+                // memory, every time.
+                Err(OciError::Io(e)) => eprintln!(
+                    "nixvm: can't keep it in {} ({e}): it is pulled again at every start",
+                    store.root().display()
+                ),
+                Err(e) => return Err(format!("the default root, {reference}: {e} ({other})")),
+            }
+        }
+        Err(e) => return Err(format!("the default root, {reference}: {e} ({other})")),
+    }
+    Ok(builder.image(reference))
+}
+
+/// Without the features that pull, there is no default root to give.
+#[cfg(not(all(feature = "oci", feature = "fetch")))]
+fn default_root(
+    _builder: nixvm::sandbox::SandboxBuilder,
+    _arch: Option<GuestArch>,
+) -> Result<nixvm::sandbox::SandboxBuilder, String> {
+    Err(
+        "no root given, and this nixvm was built without the `oci` and `fetch` features,          so it can't pull the default one (the official Alpine image): give --root <dir>          or a qcow2 root, or --empty-root for an empty one"
+            .into(),
+    )
 }
 
 /// `--url-file`s: each URL opened (one request), given to the guest at its
@@ -1096,27 +1279,28 @@ fn cmd_oneshot(tool: &str, _args: &[String]) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Parse a duration: seconds, or with an `s`/`m`/`h` suffix.
-#[cfg_attr(not(feature = "apkg"), allow(dead_code))]
+/// Parse a duration: seconds, or with an `s`/`m`/`h`/`d` suffix.
 fn parse_duration(s: &str) -> Option<std::time::Duration> {
     let s = s.trim();
     let (num, mult) = match s.chars().last()? {
         's' => (&s[..s.len() - 1], 1),
         'm' => (&s[..s.len() - 1], 60),
         'h' => (&s[..s.len() - 1], 3600),
+        'd' => (&s[..s.len() - 1], 86400),
         _ => (s, 1),
     };
     let n: u64 = num.trim().parse().ok()?;
-    (n > 0).then(|| std::time::Duration::from_secs(n * mult))
+    let secs = n.checked_mul(mult)?;
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }
 
-/// `nixvm pull <name>`: fetch an image into the cache.
+/// `nixvm pull <name>`: fetch an image into the cache and flatten its root
+/// there, so that a `run --image` of it starts from the file.
 fn cmd_pull(args: &[String]) -> ExitCode {
     #[cfg(all(feature = "oci", feature = "fetch"))]
     {
         let mut name = None;
-        let host = nixvm::Arch::host_native().unwrap_or(nixvm::Arch::X86_64);
-        let mut platform = nixvm::oci::Platform::from(host);
+        let mut arch = None;
         let mut i = 0;
         while let Some(a) = args.get(i) {
             if a == "--arch" {
@@ -1124,10 +1308,7 @@ fn cmd_pull(args: &[String]) -> ExitCode {
                     eprintln!("{ARCH_NEEDED}");
                     return ExitCode::FAILURE;
                 };
-                platform = x
-                    .arm32
-                    .and_then(nixvm::oci::Platform::from_name)
-                    .unwrap_or(x.arch.into());
+                arch = Some(x);
                 i += 2;
             } else {
                 name = Some(a.clone());
@@ -1138,15 +1319,16 @@ fn cmd_pull(args: &[String]) -> ExitCode {
             eprintln!("nixvm pull: no image named");
             return ExitCode::FAILURE;
         };
-        match nixvm::oci::pull_platform(&name, platform) {
+        let store = nixvm::image::ImageStore::default_location();
+        let platform = image_platform(arch);
+        match nixvm::image::pull_image_platform(&name, platform, store.root(), pull_options()) {
             Ok(img) => {
-                let bytes: usize = img.layers.iter().map(Vec::len).sum();
+                let size = std::fs::metadata(&img.path).map_or(0, |m| m.len());
                 println!(
-                    "{name}: {} ({}, {} layers, {} MiB uncompressed)",
-                    img.digest.as_deref().unwrap_or("?"),
-                    img.config.architecture,
-                    img.layers.len(),
-                    bytes >> 20
+                    "{name}: {} ({platform}, root of {} in {})",
+                    img.manifest_digest,
+                    human_size(size),
+                    img.path.display()
                 );
                 ExitCode::SUCCESS
             }
@@ -1162,6 +1344,206 @@ fn cmd_pull(args: &[String]) -> ExitCode {
         eprintln!("nixvm pull: this nixvm was built without the `oci` and `fetch` features");
         ExitCode::FAILURE
     }
+}
+
+/// `nixvm images`: the roots in the image cache. `nixvm images prune`:
+/// remove what nothing there needs; `--unused <dur>` the roots not used for
+/// that long too, `--layers` the compressed layers of the roots that stay,
+/// `--all` everything.
+fn cmd_images(args: &[String]) -> ExitCode {
+    #[cfg(all(feature = "oci", feature = "fetch"))]
+    {
+        use nixvm::image::{ImageStore, PruneOptions, cached_roots, prune};
+        const USAGE: &str =
+            "usage: nixvm images | nixvm images prune [--unused <dur>] [--layers] [--all]";
+        let store = ImageStore::default_location();
+        let cache = store.root();
+        match args.first().map(String::as_str) {
+            None | Some("ls" | "list") if args.len() <= 1 => {
+                let roots = match cached_roots(cache) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("nixvm images: {}: {e}", cache.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                for root in &roots {
+                    let used = root.last_used.map_or_else(String::new, ago);
+                    let state = if root.whole {
+                        ""
+                    } else {
+                        "  (not whole: made again when next used)"
+                    };
+                    println!(
+                        "{}  {:>10}  {used:<12}{state}",
+                        root.manifest_digest,
+                        human_size(root.size)
+                    );
+                    for name in &root.names {
+                        println!("    {}", printable(name));
+                    }
+                }
+                let total: u64 = roots.iter().map(|r| r.size).sum();
+                println!(
+                    "{} root{} ({}) and {} of downloads in {}",
+                    roots.len(),
+                    if roots.len() == 1 { "" } else { "s" },
+                    human_size(total),
+                    human_size(dir_size(&cache.join("blobs").join("sha256"))),
+                    cache.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Some("prune") => {
+                let mut opts = PruneOptions::default();
+                let mut i = 1;
+                while let Some(a) = args.get(i) {
+                    match a.as_str() {
+                        "--all" => opts = opts.all(true),
+                        "--layers" => opts = opts.layers(true),
+                        "--unused" => {
+                            let Some(age) = args.get(i + 1).and_then(|s| parse_duration(s)) else {
+                                eprintln!(
+                                    "nixvm images prune: --unused needs a duration (e.g. 12h, 30d)"
+                                );
+                                return ExitCode::FAILURE;
+                            };
+                            opts = opts.unused_for(age);
+                            i += 1;
+                        }
+                        other => {
+                            eprintln!("nixvm images prune: unknown option `{other}` ({USAGE})");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    i += 1;
+                }
+                match prune(cache, opts) {
+                    Ok(done) => {
+                        println!(
+                            "removed {} root{} and {} other file{} ({}) from {}",
+                            done.roots,
+                            if done.roots == 1 { "" } else { "s" },
+                            done.blobs,
+                            if done.blobs == 1 { "" } else { "s" },
+                            human_size(done.bytes),
+                            cache.display()
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("nixvm images prune: {}: {e}", cache.display());
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            _ => {
+                eprintln!("nixvm images: {USAGE}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+    #[cfg(not(all(feature = "oci", feature = "fetch")))]
+    {
+        let _ = args;
+        eprintln!("nixvm images: this nixvm was built without the `oci` and `fetch` features");
+        ExitCode::FAILURE
+    }
+}
+
+/// How long ago `then` was, to the hour (what the cache records).
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn ago(then: std::time::SystemTime) -> String {
+    let hours = then.elapsed().map_or(0, |d| d.as_secs() / 3600);
+    match hours {
+        0 => "used this hour".into(),
+        1..24 => format!("used {hours}h ago"),
+        _ => format!("used {}d ago", hours / 24),
+    }
+}
+
+/// `s` without what a terminal would act on (a cache file is only a file).
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .take(512)
+        .collect()
+}
+
+/// The bytes in `dir`'s files (not its subdirectories').
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn dir_size(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir).map_or(0, |d| {
+        d.flatten()
+            .filter_map(|e| e.metadata().ok())
+            .filter(std::fs::Metadata::is_file)
+            .map(|m| m.len())
+            .sum()
+    })
+}
+
+/// A size for people: `3.5 MiB`.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    // The largest unit it is at least one of, to a tenth.
+    let unit = ((bytes.ilog2() / 10) as usize).min(UNITS.len()) - 1;
+    let tenths = (u128::from(bytes) * 10) >> (10 * (unit + 1));
+    format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
+}
+
+/// A `-v`/`--volume` value.
+#[derive(Debug, PartialEq, Eq)]
+struct BindArg {
+    host: std::path::PathBuf,
+    guest: String,
+    read_only: bool,
+}
+
+/// Parse `-v`'s value, as `docker run -v` writes a bind mount:
+/// `<host dir>:<guest dir>`, read-write unless `:ro` follows (`:rw` says
+/// so). The host directory must be there (it is resolved now: a relative
+/// one is the current directory's); the guest directory is absolute and is
+/// made if the root lacks it.
+fn parse_bind(s: &str) -> Result<BindArg, String> {
+    let (rest, read_only) = match s.rsplit_once(':') {
+        Some((rest, "ro")) => (rest, true),
+        Some((rest, "rw")) => (rest, false),
+        _ => (s, false),
+    };
+    let Some((host, guest)) = rest.rsplit_once(':') else {
+        return Err("give <host dir>:<guest dir>[:ro]".into());
+    };
+    if host.is_empty() {
+        return Err("no host directory".into());
+    }
+    let guest = guest.trim_end_matches('/');
+    if !guest.starts_with('/') {
+        return Err(if guest.is_empty() {
+            "the guest directory can't be / (--root gives a root)".into()
+        } else {
+            format!("the guest directory {guest} isn't absolute")
+        });
+    }
+    if guest[1..].split('/').any(|c| matches!(c, "" | "." | "..")) {
+        return Err(format!("the guest directory {guest} isn't a plain path"));
+    }
+    let host = std::fs::canonicalize(host).map_err(|e| format!("{host}: {e}"))?;
+    if !host.is_dir() {
+        return Err(format!(
+            "{} isn't a directory (only directories are shared)",
+            host.display()
+        ));
+    }
+    Ok(BindArg {
+        host,
+        guest: guest.to_string(),
+        read_only,
+    })
 }
 
 /// Parse `WIDTHxHEIGHT`.
@@ -2137,7 +2519,9 @@ fn print_usage() {
     eprintln!(
         "nixvm — a portable Linux syscall sandbox\n\n\
          USAGE:\n    \
-         nixvm run [--mem <size>] [--cpus <n>] [--workdir <dir> | --no-workdir] [--root <dir>]\n              \
+         nixvm run [--mem <size>] [--cpus <n>] [--timeout <dur>] [--interp]\n              \
+                   [--workdir <dir>] [--workdir-ro] [--no-workdir]\n              \
+                   [-v <host dir>:<guest dir>[:ro]]... [--root <dir> | --empty-root]\n              \
                    [--arch <arch>] [--env KEY=VAL]... [--display WxH [--display-png PATH] [--x11]]\n              \
                    [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F]]\n              \
                    [--kms WxH [--kms-png PATH]] [--sound] -- <cmd> [args...]\n    \
@@ -2148,12 +2532,14 @@ fn print_usage() {
          nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd>\n    \
          nixvm run ... [--no-network | --allow-host <name>...] -- <cmd>\n    \
          nixvm pull <name> [--arch <arch>]\n    \
+         nixvm images\n    \
+         nixvm images prune [--unused <dur>] [--layers] [--all]\n    \
          nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>]\n              \
                    [--max-input <size>] [--max-output <size>]\n              \
                    [--max-fetch <size>] [--] <imagemagick args...> <output>\n    \
          nixvm ffprobe [--timeout <dur>] [--mem <size>] [--cpus <n>] [--max-input <size>]\n              \
                    [--max-fetch <size>] [--] <ffprobe args...>\n    \
-         nixvm shell\n    \
+         nixvm shell [run's options]\n    \
          nixvm run [--snapshot-on-exit <file>] [--snapshot-on-failure <file>]\n              \
                    [--snapshot-on-process-failure <file pattern> [--snapshot-process-failures crashes|signals|exits]\n              \
                    [--snapshot-process-limit <n>]]\n              \
@@ -2174,7 +2560,21 @@ fn print_usage() {
          nixvm version\n    \
          nixvm update [--check]\n    \
          nixvm update (--control <socket> | --control-fd <fd>) [--check | --restart]\n\n\
-         The current directory is exposed inside the sandbox at /work.\n\
+         The current directory is exposed inside the sandbox at /work, and\n\
+         nothing else of the host is.\n\
+         With no root named (--root, --image, --azusa, a qcow2 root), run and\n\
+         shell start in /work on the official Alpine Linux image, pinned by digest:\n\
+         pulled by nixvm itself on first use (one line on stderr says so; the\n\
+         guest gets no network from it), then started from the image cache with\n\
+         no request to anyone. NIXVM_DEFAULT_IMAGE names another image (by digest,\n\
+         to keep that); --empty-root gives an empty root instead (for a static\n\
+         binary in /work), which is also what a build that can't pull must be told.\n\
+         -v HOST:GUEST[:ro] (--volume) shares one more host directory at GUEST,\n\
+         read-write unless :ro; repeatable. --workdir-ro makes /work read-only.\n\
+         --timeout DUR ends the run after that much wall-clock time (30, 30s,\n\
+         2m, 1h): a line on stderr says so, its processes are killed and the exit\n\
+         status is 137 (as for any SIGKILL).\n\
+         --interp runs it on the software CPU even where KVM or HVF would.\n\
          --cpus N runs the guest on N virtual CPUs (host threads; nproc shows N);\n\
          the default is NIXVM_CPUS, else 1. --max-cpus/--max-mem leave room to\n\
          grow it while it runs (nixvm ctl set-cpus/set-memory).\n\
@@ -2221,7 +2621,14 @@ fn print_usage() {
          has no 32-bit ARM packages.\n\
          --image runs a Docker/OCI image (a registry name such as alpine:3.20, or a\n\
          `docker save` / OCI layout archive) as `docker run` would: arguments\n\
-         replace its Cmd. Set NIXVM_NET=host for network access.\n\
+         replace its Cmd. Set NIXVM_NET=host for network access. A registry\n\
+         image is flattened once into the image cache and started from that file\n\
+         afterwards, each part checked against the image's digests as it is read;\n\
+         named by digest (name@sha256:...) it then starts without the network.\n\
+         pull does the first part ahead of time; images lists what is cached, and\n\
+         images prune removes what no cached root needs (--unused 30d: roots not\n\
+         used for that long too; --layers: the downloaded layers of the roots that\n\
+         stay; --all: everything).\n\
          --allow-host NAME (repeatable; *.example.com for every name under it)\n\
          gives the guest the network for those host names only: only they\n\
          resolve, and a TCP connection must go to an address one resolved to\n\
@@ -2323,5 +2730,99 @@ mod tests {
             let p = nixvm::oci::Platform::from_name(v).unwrap();
             assert_eq!(p.to_string(), v);
         }
+    }
+
+    #[test]
+    fn durations_parse() {
+        let secs = |s| parse_duration(s).map(|d| d.as_secs());
+        assert_eq!(secs("30"), Some(30));
+        assert_eq!(secs("30s"), Some(30));
+        assert_eq!(secs("2m"), Some(120));
+        assert_eq!(secs("1h"), Some(3600));
+        assert_eq!(secs("30d"), Some(30 * 86400));
+        for bad in [
+            "",
+            "0",
+            "0h",
+            "-1",
+            "soon",
+            "1w",
+            "h",
+            "99999999999999999999d",
+        ] {
+            assert_eq!(secs(bad), None, "{bad}");
+        }
+        assert_eq!(secs(&format!("{}d", u64::MAX / 2)), None, "overflow");
+    }
+
+    #[test]
+    fn binds_parse_as_docker_writes_them() {
+        let dir = std::env::temp_dir().join(format!("nixvm-bin-bind-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let host = std::fs::canonicalize(&dir).unwrap();
+        let h = host.display();
+        let bind = |guest: &str, read_only| {
+            Ok(BindArg {
+                host: host.clone(),
+                guest: guest.into(),
+                read_only,
+            })
+        };
+        assert_eq!(parse_bind(&format!("{h}:/data")), bind("/data", false));
+        assert_eq!(parse_bind(&format!("{h}:/data:rw")), bind("/data", false));
+        assert_eq!(parse_bind(&format!("{h}:/a/b/:ro")), bind("/a/b", true));
+        // A guest directory may itself be named ro: only a third field is
+        // the mode.
+        assert_eq!(parse_bind(&format!("{h}:/ro")), bind("/ro", false));
+        // A relative host directory is the current one's, resolved now.
+        assert_eq!(
+            parse_bind(&format!("{h}/sub/..:/data:ro")),
+            bind("/data", true)
+        );
+        for bad in [
+            format!("{h}"),
+            format!("{h}:data"),
+            format!("{h}:/"),
+            format!("{h}:/a/./b"),
+            format!("{h}:/a//b"),
+            format!("{h}:/a/../b"),
+            format!("{h}/missing:/data"),
+            ":/data".to_string(),
+            String::new(),
+        ] {
+            assert!(parse_bind(&bad).is_err(), "{bad}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(all(feature = "oci", feature = "fetch"))]
+    #[test]
+    fn sizes_and_names_print_plainly() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(1023), "1023 B");
+        assert_eq!(human_size(1024), "1.0 KiB");
+        assert_eq!(human_size(3_667_832), "3.4 MiB");
+        assert_eq!(human_size(404_624_600), "385.8 MiB");
+        assert_eq!(human_size(5 << 30), "5.0 GiB");
+        assert_eq!(human_size(u64::MAX), "16777215.9 TiB");
+        assert_eq!(
+            printable("alpine:3.22 linux/amd64"),
+            "alpine:3.22 linux/amd64"
+        );
+        assert_eq!(printable("a\x1b[2Jb\nc"), "a?[2Jb?c");
+        // The platform of a 32-bit ARM --arch is its own, any other the
+        // architecture's.
+        assert_eq!(
+            image_platform(parse_arch("armv7")).to_string(),
+            "linux/arm/v7"
+        );
+        assert_eq!(
+            image_platform(parse_arch("arm64")).to_string(),
+            "linux/arm64"
+        );
+        assert_eq!(
+            image_platform(parse_arch("x86_64")).to_string(),
+            "linux/amd64"
+        );
     }
 }

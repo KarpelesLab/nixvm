@@ -173,7 +173,7 @@ fn control_socket_snapshots_resizes_and_migrates_a_running_machine() {
     let sock = scratch("run.sock");
     let snap = scratch("live.nxs");
     let mut run = Command::new(NIXVM)
-        .args(["run", "--control"])
+        .args(["run", "--empty-root", "--control"])
         .arg(&sock)
         .args([
             "--cpus",
@@ -564,7 +564,7 @@ fn a_real_cpu_kvm_snapshot_is_refused_on_the_interpreter() {
     let sock = scratch("realcpu.sock");
     let snap = scratch("realcpu.nxs");
     let mut run = Command::new(NIXVM)
-        .args(["run", "--control"])
+        .args(["run", "--empty-root", "--control"])
         .arg(&sock)
         .arg("--workdir")
         .arg(dir)
@@ -617,7 +617,7 @@ fn live_update_preserves_the_running_machine() {
     let sock = scratch("update.sock");
     let snap = scratch("update.nxs");
     let mut run = Command::new(NIXVM)
-        .args(["run", "--control"])
+        .args(["run", "--empty-root", "--control"])
         .arg(&sock)
         .args([
             "--cpus",
@@ -826,7 +826,7 @@ fn repeated_updates_keep_the_ram_mapping_and_guest_page_ownership() {
     );
     let sock = scratch("ram.sock");
     let mut vm = Command::new(NIXVM)
-        .args(["run", "--control"])
+        .args(["run", "--empty-root", "--control"])
         .arg(&sock)
         .args([
             "--no-network",
@@ -884,7 +884,7 @@ fn terminate_worker(handoffs: usize) {
     let Some(dir) = guest_dir() else { return };
     let sock = scratch("terminate.sock");
     let mut vm = Command::new(NIXVM)
-        .args(["run", "--control"])
+        .args(["run", "--empty-root", "--control"])
         .arg(&sock)
         .args(["--no-network", "--mem", "64M", "--workdir"])
         .arg(dir)
