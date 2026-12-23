@@ -289,13 +289,20 @@ fn read_timespec(mem: &GuestMemory, ptr: u64) -> Option<(u64, u64)> {
 /// Convert a `timespec` duration to whole milliseconds, rounding a non-zero
 /// sub-millisecond remainder up to 1 (so a tiny timeout still parks briefly
 /// rather than collapsing to the zero-timeout "poll and return" case).
-fn timespec_to_ms(sec: u64, nsec: u64) -> i64 {
-    let ms = sec.saturating_mul(1000) + (nsec / 1_000_000);
-    if ms == 0 && nsec > 0 {
+///
+/// `None` for a `timespec` Linux refuses with `EINVAL` (a negative `tv_sec`,
+/// or a `tv_nsec` outside `0..1_000_000_000`); a duration too long to count
+/// in milliseconds is as long as one can be.
+fn timespec_to_ms(sec: u64, nsec: u64) -> Option<i64> {
+    if (sec as i64) < 0 || nsec >= 1_000_000_000 {
+        return None;
+    }
+    let ms = sec.saturating_mul(1000).saturating_add(nsec / 1_000_000);
+    Some(if ms == 0 && nsec > 0 {
         1
     } else {
         ms.min(i64::MAX as u64) as i64
-    }
+    })
 }
 
 /// Write a `struct timespec` (16 bytes).
@@ -665,7 +672,10 @@ impl Kernel {
             let Some((sec, nsec)) = read_timespec(mem, timeout_ts) else {
                 return err(Errno::EFAULT);
             };
-            timespec_to_ms(sec, nsec)
+            let Some(ms) = timespec_to_ms(sec, nsec) else {
+                return err(Errno::EINVAL);
+            };
+            ms
         };
         install_poll_sigmask(cx, sigmask, mem);
         self.sys_poll(cx, fds_ptr, nfds, timeout_ms, mem)
@@ -1208,7 +1218,10 @@ impl Kernel {
             let Some((sec, nsec)) = read_timespec(mem, timeout_ts) else {
                 return err(Errno::EFAULT);
             };
-            timespec_to_ms(sec, nsec)
+            let Some(ms) = timespec_to_ms(sec, nsec) else {
+                return err(Errno::EINVAL);
+            };
+            ms
         };
         self.sys_epoll_wait(cx, epfd, events_ptr, maxevents, timeout_ms, mem)
     }

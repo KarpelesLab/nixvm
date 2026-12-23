@@ -420,3 +420,52 @@ fn vectored_io_takes_a_wild_iovec_array_and_refuses_a_huge_count() {
         }
     }
 }
+
+/// `ppoll` and `epoll_pwait2` turned a timeout of more seconds than there
+/// are milliseconds in 64 bits into milliseconds, and took a negative or
+/// unnormalized one.
+#[test]
+fn ppoll_and_epoll_pwait2_refuse_a_timeout_out_of_range() {
+    let timeouts: [(u64, u64); 4] = [
+        (0x7fff_ffff_ffff_ffff, 1_341_787),
+        (u64::MAX, 1_831_329),
+        (0, 1_000_000_000),
+        (1, u64::MAX),
+    ];
+    for cfg in [X64, A64] {
+        for (sec, nsec) in timeouts {
+            let ts = [sec.to_le_bytes(), nsec.to_le_bytes()].concat();
+            // The first is in range for Linux, which waits; here nothing is
+            // polled, so the call blocks and is never answered.
+            let invalid = (sec as i64) < 0 || nsec >= 1_000_000_000;
+            let rets = took(
+                cfg,
+                &[sys(cfg, "Ppoll", [0, 0, SCRATCH, 0, 0, 0]).poke(SCRATCH, &ts)],
+            );
+            assert_eq!(rets.first().copied(), invalid.then_some(EINVAL), "ppoll");
+            let rets = took(
+                cfg,
+                &[
+                    sys(cfg, "EpollCreate1", [0; 6]),
+                    sys(cfg, "EpollPwait2", [3, SCRATCH + 64, 1, SCRATCH, 0, 0]).poke(SCRATCH, &ts),
+                ],
+            );
+            assert_eq!(rets.get(1).copied(), invalid.then_some(EINVAL), "epoll");
+        }
+    }
+    // The 32-bit entries read the same 64-bit timespec.
+    let ts = [u64::MAX.to_le_bytes(), 1_831_329u64.to_le_bytes()].concat();
+    let rets = took(
+        ARM32,
+        &[Op::sys(0, 414, [0, 0, SCRATCH + 8, 0, 0, 0]).poke(SCRATCH + 8, &ts)],
+    );
+    assert_eq!(rets, [EINVAL], "ppoll_time64 on ARM");
+    let rets = took(
+        I386,
+        &[Op::sys(0, 441, [0, 0, 0, SCRATCH, 0, 0]).poke(SCRATCH, &ts)],
+    );
+    assert!(
+        rets[0] == EINVAL || rets[0] == EBADF,
+        "epoll_pwait2 on i386"
+    );
+}
