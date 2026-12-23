@@ -9536,7 +9536,9 @@ impl Kernel {
         let Some(Fd::Eventfd(i)) = cx.cur.fds.get(fd as i32).cloned() else {
             return err(Errno::EBADF);
         };
-        let Ok(data) = mem.read_vec(buf, count as usize) else {
+        // The counter's eight bytes are all an eventfd takes of a write,
+        // whatever its length: no more is read.
+        let Ok(data) = mem.read_vec(buf, count.min(8) as usize) else {
             return err(Errno::EFAULT);
         };
         self.write_eventfd(pf, cx, i, &data)

@@ -1357,3 +1357,33 @@ fn an_image_larger_than_the_vms_memory_is_not_read() {
         assert_eq!(rets, [3, 0x400, 0, 0, ENOMEM], "{cfg:?}");
     }
 }
+
+/// Where the tests below reserve a gigabyte of address space that nothing
+/// backs: a guest pays nothing for it, and a call that copies all it is
+/// told of it into the host makes the host pay.
+const RESERVED: u64 = 0x1_0000_0000;
+
+/// `mmap(RESERVED, 1 GiB, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS |
+/// MAP_NORESERVE | MAP_FIXED)`.
+fn reserve(cfg: Config) -> Op {
+    sys(cfg, "Mmap", [RESERVED, GIGABYTE, 1, 0x4032, u64::MAX, 0])
+}
+
+/// A write to an eventfd read as many bytes as the call's count, of which
+/// the counter is eight: with a count of all of a reservation, the host
+/// allocated and filled as much, whatever the guest's limits.
+#[test]
+fn an_eventfd_write_reads_the_counter_and_no_more() {
+    for cfg in [X64, A64] {
+        let rets = took(
+            cfg,
+            &[
+                reserve(cfg),
+                sys(cfg, "Eventfd2", [0; 6]),
+                sys(cfg, "Write", [3, RESERVED, GIGABYTE, 0, 0, 0]),
+                sys(cfg, "Write", [3, RESERVED, 7, 0, 0, 0]),
+            ],
+        );
+        assert_eq!(rets, [RESERVED as i64, 3, 8, EINVAL], "{cfg:?}");
+    }
+}
