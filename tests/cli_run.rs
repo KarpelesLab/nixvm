@@ -424,6 +424,32 @@ mod flags {
         );
     }
 
+    /// `run --help` is the usage (with run's flags in it), not a command to
+    /// look for in the root.
+    #[test]
+    fn run_help_documents_its_flags() {
+        let dir = scratch("help");
+        for args in [&["run", "--help"][..], &["shell", "-h"], &["--help"]] {
+            let out = nixvm(&dir, args);
+            assert!(out.status.success(), "{out:?}");
+            let usage = text(&out.stderr);
+            for flag in [
+                "-v <host dir>:<guest dir>[:ro]",
+                "--volume",
+                "--workdir-ro",
+                "--timeout <dur>",
+                "--interp",
+                "--empty-root",
+                "NIXVM_DEFAULT_IMAGE",
+                "nixvm images prune",
+                "nixvm shell",
+            ] {
+                assert!(usage.contains(flag), "{args:?}: no {flag} in:\n{usage}");
+            }
+            assert!(out.stdout.is_empty(), "{out:?}");
+        }
+    }
+
     #[test]
     fn roots_are_one_or_another() {
         let Some(dir) = work("roots") else { return };

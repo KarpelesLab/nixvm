@@ -361,6 +361,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
         match args.get(i).map(String::as_str) {
             Some("--") => break args[i + 1..].to_vec(),
+            Some("--help" | "-h") => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
             Some("--snapshot-on-exit") => {
                 let Some(path) = args.get(i + 1) else {
                     eprintln!("nixvm: --snapshot-on-exit needs a file to write");
@@ -1312,6 +1316,9 @@ fn cmd_pull(args: &[String]) -> ExitCode {
                 };
                 arch = Some(x);
                 i += 2;
+            } else if a == "--help" || a == "-h" {
+                print_usage();
+                return ExitCode::SUCCESS;
             } else {
                 name = Some(a.clone());
                 i += 1;
@@ -1361,6 +1368,10 @@ fn cmd_images(args: &[String]) -> ExitCode {
         let store = ImageStore::default_location();
         let cache = store.root();
         match args.first().map(String::as_str) {
+            Some("--help" | "-h") => {
+                print_usage();
+                ExitCode::SUCCESS
+            }
             None | Some("ls" | "list") if args.len() <= 1 => {
                 let roots = match cached_roots(cache) {
                     Ok(r) => r,
