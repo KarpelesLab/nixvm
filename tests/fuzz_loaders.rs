@@ -813,7 +813,7 @@ fn a_dynamic_section_or_relocation_table_that_wraps_is_not_followed() {
 // ---- Mach-O -------------------------------------------------------------------------------
 
 #[cfg(feature = "darwin")]
-mod darwin {
+pub mod darwin {
     use super::*;
     use nixvm::darwin::cache::SlideInfo;
     use nixvm::darwin::{load, macho};
@@ -964,12 +964,12 @@ mod darwin {
     }
 
     /// A program of `arch`.
-    pub fn program(rng: &mut Rng, arch: Arch) -> Image {
+    pub(super) fn program(rng: &mut Rng, arch: Arch) -> Image {
         thin_or_fat(rng, arch, false)
     }
 
     /// A dynamic linker of `arch`.
-    pub fn linker(rng: &mut Rng, arch: Arch) -> Image {
+    pub(super) fn linker(rng: &mut Rng, arch: Arch) -> Image {
         thin_or_fat(rng, arch, true)
     }
 
@@ -1136,7 +1136,7 @@ mod darwin {
         } else {
             u64::MAX - 0x3fff
         };
-        for index in 0..info.pages().min(8) + 1 {
+        for index in 0..=info.pages().min(8) {
             let mut page: Vec<u8> = (0..size)
                 .map(|i| {
                     fill.get((i + index * 7) % fill.len().max(1))

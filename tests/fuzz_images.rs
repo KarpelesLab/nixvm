@@ -6,7 +6,8 @@
 //! gzip and zstd streams around them ([`nixvm::oci::decompress`]), the
 //! `.tar` root unpacker ([`nixvm::fs::tar`]), and the small text formats
 //! on the way (JSON, image references, platform names, `--user` against
-//! the image's `/etc/passwd` and `/etc/group`, and `NIXVM_DENY_SYSCALLS`).
+//! the image's `/etc/passwd` and `/etc/group`), with two that aren't an
+//! image's: `NIXVM_DENY_SYSCALLS` and the control socket's frames.
 //! An image is whatever a registry or a file says: one made to hurt must be
 //! refused, or flattened into a root that hangs together, and never make
 //! the host panic, hang, or hold more than the machine may give a guest
@@ -48,6 +49,7 @@ use fuzz_common::{Rng, check_bytes, drive, mutate, panics_quietly};
 use nixvm::abi::Arch;
 use nixvm::fs::{FsToolMount, MountTable, TmpFs};
 use nixvm::oci::{self, Image, ImageConfig, Platform, Pull, Reference, Response, RunOptions, json};
+use nixvm::sandbox::control::wire;
 
 #[global_allocator]
 static ALLOC: fuzz_common::CapAlloc = fuzz_common::CapAlloc;
@@ -677,7 +679,7 @@ pub fn image_text_target(input: &[u8]) {
         return;
     };
     let lossy = String::from_utf8_lossy(text);
-    match which % 5 {
+    match which % 6 {
         0 => {
             if let Ok(v) = json::parse(text) {
                 json_walk(&v, 0);
@@ -705,6 +707,31 @@ pub fn image_text_target(input: &[u8]) {
         3 => {
             let _ = Platform::from_name(&lossy);
             let _ = oci::verify(&lossy, text);
+        }
+        4 => {
+            // The control socket's frames (docs/control.md): whatever is
+            // connected to it sends them.
+            let mut reader = text;
+            let mut frames = 0;
+            while let Ok(f) = wire::read(&mut reader) {
+                assert!(
+                    f.payload.len() <= wire::MAX_PAYLOAD,
+                    "{} bytes",
+                    f.payload.len()
+                );
+                frames += 1;
+                // What was read can be sent, where its kind is one.
+                let mut out = Vec::new();
+                if wire::send(&mut out, f.id, &f.kind, &f.payload).is_ok() {
+                    assert_eq!(wire::read(&out[..]).ok(), Some(f));
+                }
+            }
+            assert!(
+                frames <= text.len(),
+                "{frames} frames of {} bytes",
+                text.len()
+            );
+            let _ = wire::hello(text, std::io::sink());
         }
         _ => {
             if let Ok(p) = nixvm::policy::SyscallPolicy::parse(&lossy) {
@@ -775,13 +802,46 @@ fn policy(rng: &mut Rng) -> String {
     s
 }
 
+/// Frames of the control socket, and what isn't quite one.
+fn frames(rng: &mut Rng) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..rng.below(5) {
+        let n = match rng.below(8) {
+            0 => 0,
+            1 => 65536,
+            _ => rng.below(64) as usize,
+        };
+        let payload = rng.bytes(n);
+        let said = match rng.below(10) {
+            0 => rng.interesting().to_string(),
+            1 => "65537".to_string(),
+            2 => "-1".to_string(),
+            3 => String::new(),
+            _ => n.to_string(),
+        };
+        let id = rng.pick(&[
+            "0",
+            "1",
+            "18446744073709551615",
+            "18446744073709551616",
+            "x",
+            "",
+        ]);
+        let kind = rng.pick(&["request", "data", "ok", "error", "close", "", "a b", "K"]);
+        let end = rng.pick(&["\n", "\n", "\n", "\r\n", "", " x\n"]);
+        out.extend_from_slice(format!("{id} {kind} {said}{end}").as_bytes());
+        out.extend_from_slice(&payload);
+    }
+    out
+}
+
 #[test]
 fn image_text() {
     let name = "image_text";
     fuzz_common::on_small_stack(1024, || {
         drive(name, 4000, |seed| {
             let mut rng = Rng::new(seed);
-            let which = rng.below(5) as u8;
+            let which = rng.below(6) as u8;
             let mut text = match which {
                 0 | 1 => {
                     let mut s = String::new();
@@ -808,6 +868,7 @@ fn image_text() {
                     ])
                     .as_bytes()
                     .to_vec(),
+                4 => frames(&mut rng),
                 _ => policy(&mut rng).into_bytes(),
             };
             if rng.chance(1, 3) {
