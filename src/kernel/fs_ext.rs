@@ -20,6 +20,10 @@ mod overlay;
 /// `unlinkat` flag: remove a directory, like `rmdir(2)`.
 const AT_REMOVEDIR: u64 = 0x200;
 
+/// What the name one of two exchanged entries passes through ends with
+/// (`RENAME_EXCHANGE` is three renames here).
+pub(super) const EXCHANGE_SUFFIX: &str = ".__nixvm_xchg__";
+
 impl Kernel {
     /// `mount(source, target, fstype, flags, data)`. The in-memory pseudo
     /// filesystems really mount (`tmpfs`/`ramfs`, `proc`, `sysfs`,
@@ -1662,6 +1666,20 @@ impl Kernel {
         }
     }
 
+    /// Whether `from` and `to` are two names of one file (hard links), which
+    /// a rename leaves both as they are (`vfs_rename`'s `source == target`)
+    /// on every filesystem.
+    pub(super) fn same_file(vfs: &mut MountTable, from: &str, to: &str) -> bool {
+        from != to
+            && vfs
+                .stat(from)
+                .filter(|a| a.kind != NodeKind::Dir && a.nlink > 1)
+                .is_some_and(|a| {
+                    vfs.stat(to)
+                        .is_some_and(|b| (a.dev, a.inode) == (b.dev, b.inode))
+                })
+    }
+
     /// `renameat(olddirfd, old, newdirfd, new)` / `renameat2(..., flags)`.
     /// `RENAME_NOREPLACE` fails with `EEXIST` if the target exists (atomic
     /// create-if-absent); `RENAME_EXCHANGE` atomically swaps the two paths.
@@ -1690,13 +1708,16 @@ impl Kernel {
         if flags & RENAME_NOREPLACE != 0 && vfs.stat(&to).is_some() {
             return err(Errno::EEXIST);
         }
+        if Self::same_file(vfs, &from, &to) {
+            return 0;
+        }
         if flags & RENAME_EXCHANGE != 0 {
             // Both must exist; swap via a temporary name (in-memory, single-
             // threaded per syscall, so the temp path is safe to reuse).
             if vfs.stat(&from).is_none() || vfs.stat(&to).is_none() {
                 return err(Errno::ENOENT);
             }
-            let tmp = format!("{to}.__nixvm_xchg__");
+            let tmp = format!("{to}{EXCHANGE_SUFFIX}");
             if vfs.rename(&from, &tmp).is_err()
                 || vfs.rename(&to, &from).is_err()
                 || vfs.rename(&tmp, &to).is_err()

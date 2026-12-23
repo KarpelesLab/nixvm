@@ -254,6 +254,14 @@ impl Kernel {
         if let Some(e) = Self::rename_with_slash(vfs, (&old, &from), (&new, &to), flags) {
             return e;
         }
+        // Two names of one file: nothing happens to either, open or not.
+        if Self::same_file(vfs, &from, &to) {
+            return if flags & RENAME_NOREPLACE != 0 {
+                err(Errno::EEXIST)
+            } else {
+                0
+            };
+        }
         // What watchers are told once it's done.
         let moving = self.fsn_renaming(vfs, &from, &to);
         if from == to || flags & RENAME_EXCHANGE != 0 {
