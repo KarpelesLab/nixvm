@@ -131,11 +131,21 @@ const HWCAP2_NONE: u64 = 0;
 /// The 32-bit ARM `HWCAP` bits (`arch/arm/include/uapi/asm/hwcap.h`) an
 /// AArch32 task gets from arm64 (`compat_elf_hwcap`,
 /// `arch/arm64/kernel/cpufeature.c`): `COMPAT_ELF_HWCAP_DEFAULT` (`HALF`,
-/// `THUMB`, `FAST_MULT`, `EDSP`, `TLS`, `IDIVA`, `IDIVT`, `LPAE`), the FP
-/// and SIMD ones every ARMv8 CPU has (`VFP`, `NEON`, `VFPv3`, `VFPv4`), and
-/// `EVTSTRM` (the timer event stream). Not `SWP` (ARMv8 has no `swp`; arm64
-/// never sets it), and not the half-precision and dot-product ones rsemu's
-/// A-profile core (a Cortex-A53, `vcpu::rsemu`) doesn't implement.
+/// `THUMB`, `FAST_MULT`, `EDSP`, `TLS`, `IDIVA`, `IDIVT`) but its `LPAE`,
+/// the FP and SIMD ones every ARMv8 CPU has (`VFP`, `NEON`, `VFPv3`,
+/// `VFPv4`), and `EVTSTRM` (the timer event stream: a `wfe` returns). Not
+/// `SWP` (ARMv8 has no `swp`; arm64 never sets it), and not the
+/// half-precision and dot-product ones rsemu's A-profile core (a
+/// Cortex-A53, `vcpu::rsemu`) doesn't implement.
+///
+/// Not `LPAE` either, which arm64 sets for every CPU because every ARMv8
+/// one has it: rsemu's core doesn't (its `ID_MMFR0` says VMSAv7 with 32-bit
+/// descriptors), and what the bit promises a program is what LPAE brings
+/// with it, an `ldrd` or `strd` that is one access (`arch/arm/kernel/
+/// setup.c`: "LPAE implies atomic ldrd/strd instructions"). The core's are
+/// two word accesses, which a process on another virtual CPU sharing the
+/// memory can come between. A program not told of it uses `ldrexd` and
+/// `strexd`, which the core has.
 const HWCAP_ARM32: u64 = (1 << 1) // HALF
     | (1 << 2)   // THUMB
     | (1 << 4)   // FAST_MULT
@@ -147,7 +157,6 @@ const HWCAP_ARM32: u64 = (1 << 1) // HALF
     | (1 << 16)  // VFPv4
     | (1 << 17)  // IDIVA
     | (1 << 18)  // IDIVT
-    | (1 << 20)  // LPAE
     | (1 << 21); // EVTSTRM
 
 /// No 32-bit ARM `HWCAP2` features (`AES`, `PMULL`, `SHA1`, `SHA2`, `CRC32`,
@@ -1007,7 +1016,7 @@ pub const fn hwcaps(arch: crate::abi::Arch, cpu: &CpuFeatures) -> (u64, u64) {
 /// [`hwcaps`] for a 32-bit program, and its `AT_PLATFORM`: an i386 one has
 /// the x86-64 CPUID word and `i686`, an ARM one arm64's `compat_elf_hwcap`
 /// and `v8l` (its `/proc/cpuinfo` lists the 32-bit names: `half thumb
-/// fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt lpae evtstrm`, on an
+/// fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt evtstrm`, on an
 /// ARMv8 CPU).
 #[must_use]
 pub const fn compat_hwcaps(abi: Abi32) -> (u64, u64, &'static str) {
@@ -1875,9 +1884,10 @@ mod tests {
         assert_eq!(mem.read_cstr(argv0, 16).unwrap(), b"prog");
         let aux = auxv32(&mem, sp);
         let get = |t: u64| aux.iter().find(|&&(tag, _)| tag == t).map(|&(_, v)| v);
-        assert_eq!(get(AT_HWCAP), Some(0x0037_b0d6));
+        assert_eq!(get(AT_HWCAP), Some(0x0027_b0d6));
         assert_eq!(get(AT_HWCAP), Some(compat_hwcaps(Abi32::Arm).0));
         assert_ne!(get(AT_HWCAP).unwrap() & (1 << 12), 0, "NEON");
+        assert_eq!(get(AT_HWCAP).unwrap() & (1 << 20), 0, "no LPAE");
         assert_eq!(get(AT_HWCAP2), Some(0));
         assert_eq!(get(AT_PAGESZ), Some(PAGE_SIZE));
         assert_eq!(get(AT_PHENT), Some(32));
