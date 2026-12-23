@@ -16209,6 +16209,81 @@ mod tests {
         k.dispatch(cx, s, 0, &a, v, mem)
     }
 
+    /// A System V message is charged its header too (Linux's `struct
+    /// msg_msg`), so a queue of empty ones is kernel memory like any other,
+    /// refused past the VM's limit and given back when they are received or
+    /// the queue goes.
+    #[test]
+    fn an_empty_sysv_message_is_charged_to_kernel_memory() {
+        const IPC_NOWAIT: u64 = 0o4000;
+        let (k, mut mem, mut v, mut cx) = setup();
+        let buf = 0x1_0000u64;
+        mem.write(buf, &1u64.to_le_bytes()).unwrap(); // mtype 1, no text
+        let q = call(
+            &k,
+            &mut cx,
+            &mut mem,
+            &mut v,
+            Sysno::Msgget,
+            [0, 0o1600, 0, 0, 0, 0],
+        );
+        assert!(q >= 0, "{q}");
+        let q = q as u64;
+        let send = [q, buf, 0, IPC_NOWAIT, 0, 0];
+        let before = k.memory_quota.used();
+        assert_eq!(call(&k, &mut cx, &mut mem, &mut v, Sysno::Msgsnd, send), 0);
+        assert_eq!(k.memory_quota.used(), before + 48);
+        let recv = [q, buf, 0, 0, IPC_NOWAIT, 0];
+        assert_eq!(call(&k, &mut cx, &mut mem, &mut v, Sysno::Msgrcv, recv), 0);
+        assert_eq!(k.memory_quota.used(), before);
+        // With room for ten of them, the eleventh is refused.
+        k.memory_quota.set_limit(before + 10 * 48);
+        for i in 0..10 {
+            let r = call(&k, &mut cx, &mut mem, &mut v, Sysno::Msgsnd, send);
+            assert_eq!(r, 0, "{i}");
+        }
+        assert_eq!(
+            call(&k, &mut cx, &mut mem, &mut v, Sysno::Msgsnd, send),
+            err(Errno::ENOMEM)
+        );
+        // IPC_RMID gives them all back.
+        let rmid = [q, 0, 0, 0, 0, 0];
+        assert_eq!(call(&k, &mut cx, &mut mem, &mut v, Sysno::Msgctl, rmid), 0);
+        assert_eq!(k.memory_quota.used(), before);
+    }
+
+    /// `timer_create` past the user's `RLIMIT_SIGPENDING` is `EAGAIN`, as on
+    /// Linux, where a timer holds a queued signal from its making; ids are
+    /// the lowest free ones still. There was no bound on a process's timers.
+    #[test]
+    fn timer_create_stops_at_rlimit_sigpending() {
+        let (k, mut mem, mut v, mut cx) = setup();
+        let out = 0x1_0000u64;
+        let create = [1, 0, out, 0, 0, 0]; // CLOCK_MONOTONIC, SIGALRM
+        let limit = cx.cur.rlimits.soft(sys_misc::RLIMIT_SIGPENDING);
+        assert_eq!(limit, 4096);
+        for i in 0..limit {
+            let r = call(&k, &mut cx, &mut mem, &mut v, Sysno::TimerCreate, create);
+            assert_eq!(r, 0, "{i}");
+            assert_eq!(mem.read_u32(out).unwrap(), i as u32);
+        }
+        assert_eq!(
+            call(&k, &mut cx, &mut mem, &mut v, Sysno::TimerCreate, create),
+            err(Errno::EAGAIN)
+        );
+        // One deleted makes room for one, which takes its id.
+        let delete = [7, 0, 0, 0, 0, 0];
+        assert_eq!(
+            call(&k, &mut cx, &mut mem, &mut v, Sysno::TimerDelete, delete),
+            0
+        );
+        assert_eq!(
+            call(&k, &mut cx, &mut mem, &mut v, Sysno::TimerCreate, create),
+            0
+        );
+        assert_eq!(mem.read_u32(out).unwrap(), 7);
+    }
+
     #[test]
     fn nonblock_inotify_read_is_eagain_not_deadlock() {
         let (k, mut mem, mut v, mut cx) = setup();

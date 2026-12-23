@@ -432,6 +432,9 @@ impl Kernel {
 
     /// `timer_create(clockid, struct sigevent *sevp, timer_t *timerid)`.
     #[allow(clippy::unused_self)]
+    /// The POSIX timers a VM holds at most, over all its processes.
+    const MOST_TIMERS: usize = 1 << 16;
+
     pub(super) fn sys_timer_create(
         &self,
         sh: &mut Shared,
@@ -458,16 +461,46 @@ impl Kernel {
         };
         let clock = i64::from(clock as i32);
         let tgid = cx.cur.tgid;
+        // A timer holds a queued signal from its making
+        // (`posixtimer_init_sigqueue`), so the user's RLIMIT_SIGPENDING
+        // counts timers too, and past it `timer_create` is EAGAIN
+        // (`do_timer_create`, kernel/time/posix-timers.c). Nor more across
+        // the VM than [`Self::MOST_TIMERS`], whatever a privileged guest
+        // makes of that limit (Linux charges them to its memory cgroup).
+        // There was no bound at all, each one host memory for good.
+        // (The caller may still have a slot of its own, which the SMP
+        // scheduler keeps: it is counted once, as itself.)
+        let others = sh
+            .procs
+            .iter()
+            .flatten()
+            .map(|p| &p.info)
+            .filter(|p| p.pid != cx.cur.pid);
+        let tasks = || std::iter::once(&cx.cur).chain(others.clone());
+        let uid = cx.cur.creds.ruid;
+        let (mut held, mut all) = (0usize, 0usize);
+        for p in tasks() {
+            all += p.ptimers.len();
+            if p.creds.ruid == uid {
+                held += p.ptimers.len() + p.queued_signals();
+            }
+        }
+        let limit = cx.cur.rlimits.soft(super::sys_misc::RLIMIT_SIGPENDING);
+        if held as u64 >= limit || all >= Self::MOST_TIMERS {
+            return err(Errno::EAGAIN);
+        }
         // Ids are per thread group: the lowest one not in use.
-        let mut used: Vec<i32> = cx.cur.ptimers.iter().map(|t| t.id).collect();
-        used.extend(
-            sh.procs
-                .iter()
-                .flatten()
-                .filter(|p| p.info.tgid == tgid)
-                .flat_map(|p| p.info.ptimers.iter().map(|t| t.id)),
-        );
-        let id = (0..i32::MAX).find(|i| !used.contains(i)).unwrap_or(0);
+        let mut used: Vec<i32> = tasks()
+            .filter(|p| p.tgid == tgid)
+            .flat_map(|p| p.ptimers.iter().map(|t| t.id))
+            .collect();
+        used.sort_unstable();
+        used.dedup();
+        let id = used
+            .iter()
+            .enumerate()
+            .find(|&(i, &u)| u != i as i32)
+            .map_or(used.len(), |(i, _)| i) as i32;
         // struct sigevent: sigev_value@0 (8), sigev_signo@8, sigev_notify@12,
         // sigev_notify_thread_id@16.
         let (value, signo, notify, tid) = if let Some(raw) = sev {

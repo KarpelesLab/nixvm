@@ -148,6 +148,15 @@ impl MsgQueue {
     fn cbytes(&self) -> u64 {
         self.msgs.iter().map(|m| m.1.len() as u64).sum()
     }
+
+    /// What a queued message of `len` bytes is charged to the VM's kernel
+    /// memory: its text and Linux's `struct msg_msg` before it (`alloc_msg`,
+    /// ipc/msgutil.c, is `GFP_KERNEL_ACCOUNT`). The text alone was, and a
+    /// queue took as many empty messages as it may hold bytes (64 MiB of
+    /// them once its owner raises `msg_qbytes`) for nothing.
+    const fn cost(len: usize) -> u64 {
+        len as u64 + 48
+    }
 }
 
 /// One semaphore set.
@@ -408,7 +417,11 @@ impl Ipc {
             let [stime, rtime, ctime] = q.times[..] else {
                 return Err("a message queue's times of the wrong shape".into());
             };
-            bytes += q.msgs.iter().map(|(_, d)| d.0.len() as u64).sum::<u64>();
+            bytes += q
+                .msgs
+                .iter()
+                .map(|(_, d)| MsgQueue::cost(d.0.len()))
+                .sum::<u64>();
             self.msq.insert(
                 q.id,
                 MsgQueue {
@@ -664,7 +677,7 @@ impl Kernel {
                 Self::ipc_block(cx)
             };
         }
-        if !self.memory_quota.try_charge(text.len() as u64) {
+        if !self.memory_quota.try_charge(MsgQueue::cost(text.len())) {
             return err(Errno::ENOMEM);
         }
         q.msgs.push_back((mtype as i64, text));
@@ -740,7 +753,7 @@ impl Kernel {
         }
         if flags & MSG_COPY == 0 {
             if let Some((_, taken)) = q.msgs.remove(i) {
-                self.memory_quota.release(taken.len() as u64);
+                self.memory_quota.release(MsgQueue::cost(taken.len()));
             }
             q.rtime = now_s();
             q.lrpid = cx.cur.tgid;
@@ -877,7 +890,7 @@ impl Kernel {
                     Some(q) if !q.perm.owner(cx) => err(Errno::EPERM),
                     Some(_) => {
                         if let Some(q) = ipc.msq.remove(&id) {
-                            let held: u64 = q.msgs.iter().map(|m| m.1.len() as u64).sum();
+                            let held: u64 = q.msgs.iter().map(|m| MsgQueue::cost(m.1.len())).sum();
                             self.memory_quota.release(held);
                         }
                         ipc.removed.insert(id);
