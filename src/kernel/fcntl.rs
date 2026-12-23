@@ -599,6 +599,11 @@ impl Kernel {
             // ever raised — readiness is only observable through poll/epoll).
             F_SETOWN => {
                 let who = arg as i32;
+                // (A process group that has no number: `f_setown`,
+                // fs/fcntl.c. Negating it overflowed.)
+                if who == i32::MIN {
+                    return err(Errno::EINVAL);
+                }
                 cx.cur.fds.meta_mut(n).owner = if who < 0 { (2, -who) } else { (1, who) };
                 0
             }

@@ -2034,7 +2034,11 @@ impl Kernel {
             // struct group_req: an interface index, then a sockaddr_storage
             // at offset 8, its address after the family and port.
             (IPPROTO_IP | IPPROTO_IPV6, 42 | 45) => {
-                let v6 = mem.read_u32(optval + 8).ok()? as u16 == AF_INET6;
+                // (One that can't be read is EFAULT below, after what
+                // Linux looks at first. Its address is the guest's: added
+                // to at the top of the address space, it overflowed.)
+                let family = mem.read_u32(optval.wrapping_add(8));
+                let v6 = family.is_ok_and(|f| f as u16 == AF_INET6);
                 (optname == 42, v6, if v6 { 16 } else { 12 }, 136)
             }
             _ => return None,
@@ -2050,7 +2054,7 @@ impl Kernel {
             return Some(err(Errno::EINVAL));
         }
         let len = if v6 { 16 } else { 4 };
-        let Ok(raw) = mem.read_vec(optval + at, len) else {
+        let Ok(raw) = mem.read_vec(optval.wrapping_add(at), len) else {
             return Some(err(Errno::EFAULT));
         };
         let mut group = InetAddr {
@@ -3329,7 +3333,7 @@ impl Kernel {
             if optlen < 16 {
                 return err(Errno::EINVAL);
             }
-            let Ok(usec) = mem.read_u64(optval + 8) else {
+            let Ok(usec) = mem.read_u64(optval.wrapping_add(8)) else {
                 return err(Errno::EFAULT);
             };
             if usec >= 1_000_000 {

@@ -1060,6 +1060,52 @@ fn a_structure_at_the_top_of_the_address_space_is_efault() {
     }
 }
 
+/// `fcntl(F_SETOWN)` with the one process group that has no number is
+/// `EINVAL` (`f_setown`: "avoid overflow below"), on every table
+/// (`syscalls_i386` seed 0x18f400b7acc98518: negating it overflowed).
+#[test]
+fn f_setown_refuses_the_group_that_has_no_number() {
+    const F_SETOWN: u64 = 8;
+    for cfg in [X64, A64] {
+        let r = one(cfg, "Fcntl", [0, F_SETOWN, 0x8000_0000, 0, 0, 0]);
+        assert_eq!(r, EINVAL, "{cfg:?}");
+        let r = one(cfg, "Fcntl", [0, F_SETOWN, 0xffff_fffe, 0, 0, 0]);
+        assert_eq!(r, 0, "{cfg:?}");
+    }
+    // i386's fcntl, and ARM's.
+    for (cfg, nr) in [(I386, 55), (ARM32, 55)] {
+        let op = Op::sys(0, nr, [0, F_SETOWN, 0x8000_0000, 0, 0, 0]);
+        let op = if cfg.arch == Arch::X86_64 {
+            op.compat()
+        } else {
+            op
+        };
+        assert_eq!(took(cfg, &[op]), [EINVAL], "{cfg:?}");
+    }
+}
+
+/// A multicast group named by a `group_req` in the last bytes of the
+/// address space is `EFAULT` (`syscalls_with_devices` seed
+/// 0x18f400b7acf05b0c: the address of its family, eight bytes in, overflowed).
+#[test]
+fn a_group_request_at_the_top_of_the_address_space_is_efault() {
+    const MCAST_JOIN_GROUP: u64 = 42;
+    for cfg in [X64, A64] {
+        for (domain, level) in [(2, 0), (10, 41)] {
+            for at in TOP {
+                let rets = took(
+                    cfg,
+                    &[
+                        sys(cfg, "Socket", [domain, 2, 0, 0, 0, 0]),
+                        sys(cfg, "Setsockopt", [3, level, MCAST_JOIN_GROUP, at, 136, 0]),
+                    ],
+                );
+                assert_eq!(rets, [3, EFAULT], "{cfg:?} {domain} {at:#x}");
+            }
+        }
+    }
+}
+
 /// `getrandom` answers what it wrote before a page it can't write, `EFAULT`
 /// only with nothing written or a buffer outside the address space
 /// (`get_random_bytes_user`: `ret ? ret : -EFAULT`). All of it was made in
