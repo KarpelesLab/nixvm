@@ -172,7 +172,11 @@ impl Enc {
         let pa = pa + self.base;
         if !self.arm {
             let mut f = P;
-            if !supervisor {
+            // A user page that grants nothing (PROT_NONE with a frame behind
+            // it) is kept present but kernel-only, so CPL 3 faults on it: a
+            // present user leaf is readable whatever else it says, and a
+            // page touched and then made PROT_NONE stayed so.
+            if !supervisor && prot != Prot::NONE {
                 f |= US;
             }
             if prot.contains(Prot::WRITE) {
@@ -946,6 +950,40 @@ mod tests {
         assert_eq!(e & US, 0, "supervisor leaf has US clear");
         let t = space.translate(0x8000, &phys).unwrap();
         assert!(t.supervisor, "translate reports supervisor-only");
+        space.destroy(&mut fa, &phys);
+    }
+
+    /// A user page that grants nothing keeps its frame behind a leaf the
+    /// user can't use: a present user leaf is readable on x86 whatever its
+    /// other bits, so a page touched and then made `PROT_NONE` could still
+    /// be read. Any other protection is a user leaf again, and a fork's
+    /// copy keeps it as it is.
+    #[test]
+    fn a_user_leaf_that_grants_nothing_is_kernel_only() {
+        let (phys, mut fa) = pool(32);
+        let mut space = AddrSpace::new(&mut fa, &phys).unwrap();
+        let frame = fa.alloc(&phys).unwrap();
+        space
+            .map(0x8000, frame, Prot::rw(), false, &mut fa, &phys)
+            .unwrap();
+        assert!(space.protect(0x8000, Prot::NONE, false, &phys));
+        let e = raw_leaf(&space, &phys, 0x8000);
+        assert_ne!(e & P, 0, "the frame is kept");
+        assert_eq!(e & (US | RW), 0, "and no user access to it");
+        let t = space.translate(0x8000, &phys).unwrap();
+        assert!(t.supervisor);
+        assert_eq!(t.paddr, frame);
+        let child = space.fork_cow(&mut fa, &phys).unwrap();
+        assert_eq!(
+            raw_leaf(&child, &phys, 0x8000) & US,
+            0,
+            "nor in a fork's copy"
+        );
+        for prot in [Prot::READ, Prot::rw(), Prot::rx(), Prot::WRITE, Prot::EXEC] {
+            assert!(space.protect(0x8000, prot, false, &phys));
+            assert_ne!(raw_leaf(&space, &phys, 0x8000) & US, 0, "{prot:?}");
+        }
+        child.destroy(&mut fa, &phys);
         space.destroy(&mut fa, &phys);
     }
 
