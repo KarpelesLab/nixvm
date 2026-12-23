@@ -49,6 +49,7 @@ use super::{Call, Kernel, Post, ProcState, ServiceCtx};
 use crate::abi::errno::Errno;
 use crate::darwin::abi::errno as derr;
 use crate::kernel::futex::FutexKey;
+use crate::kernel::net::darwin::State as SockState;
 use crate::kernel::poll;
 use crate::vcpu::{GuestMemory, Vcpu};
 
@@ -86,6 +87,9 @@ mod ev {
 
 /// `NOTE_*`.
 mod note {
+    /// `EVFILT_READ`/`EVFILT_WRITE` on a socket: the knote's `data` is its
+    /// low-water mark.
+    pub const LOWAT: u32 = 0x0000_0001;
     pub const TRIGGER: u32 = 0x0100_0000;
     pub const FFAND: u32 = 0x4000_0000;
     pub const FFOR: u32 = 0x8000_0000;
@@ -231,6 +235,78 @@ impl Layout {
     }
 }
 
+/// What the descriptors knotes watch are ready for.
+#[derive(Debug, Default)]
+pub(super) struct Ready {
+    /// Each descriptor's poll bits.
+    bits: HashMap<i32, u32>,
+    /// A socket's counts besides: XNU's socket filters report bytes and
+    /// room, not just readiness.
+    socks: HashMap<i32, SockState>,
+}
+
+impl Ready {
+    fn bits(&self, fd: u64) -> u32 {
+        self.bits.get(&(fd as i32)).copied().unwrap_or(0)
+    }
+
+    /// What a socket's `EVFILT_READ` (or, `write`, `EVFILT_WRITE`) knote
+    /// `k` reports now, as XNU's `filt_soread`/`filt_sowrite`: whether it
+    /// fires, its `data`, and whether the stream has ended (`EV_EOF`, with
+    /// the pending error in `fflags`). `None`: not a socket.
+    ///
+    /// It fires for a waiting connection (a listener's `data` counts
+    /// them), for the end of the stream or an error, and for bytes (or
+    /// room) at or above the low-water mark — one byte, or the knote's
+    /// `NOTE_LOWAT`. With `EV_CLEAR` it fires once per change of what it
+    /// reports, not while the same state lasts.
+    fn sock(&self, k: &Knote, write: bool) -> Option<SockEvent> {
+        let s = self.socks.get(&(k.ident as i32))?;
+        let low = if k.fflags & note::LOWAT != 0 && k.data > 0 {
+            k.data as u64
+        } else {
+            1
+        };
+        let mut e = if write {
+            SockEvent {
+                data: s.space,
+                eof: s.write_eof,
+                error: s.error,
+                edge: s.edge,
+                fires: s.write_eof || s.error != 0 || (s.can_write && s.space >= low),
+            }
+        } else {
+            SockEvent {
+                data: s.readable,
+                eof: s.read_eof && !s.listening,
+                error: s.error,
+                edge: s.edge,
+                fires: if s.listening {
+                    s.readable > 0
+                } else {
+                    s.read_eof || s.error != 0 || s.readable >= low
+                },
+            }
+        };
+        if k.flags & ev::CLEAR != 0 && k.last == Some((e.data, e.eof, e.edge)) {
+            e.fires = false;
+        }
+        Some(e)
+    }
+}
+
+/// A socket knote's report ([`Ready::sock`]).
+#[derive(Debug, Clone, Copy)]
+struct SockEvent {
+    fires: bool,
+    data: u64,
+    eof: bool,
+    /// The pending error (a Linux errno).
+    error: i32,
+    /// The socket's arrival count, for `EV_CLEAR`.
+    edge: u64,
+}
+
 /// A registered event source.
 #[derive(Debug, Clone)]
 struct Knote {
@@ -259,6 +335,9 @@ struct Knote {
     /// and execs.
     seen: u32,
     seen_exec: u32,
+    /// A socket's `EV_CLEAR` knote: what it last reported (`data`, the end
+    /// of the stream, the arrival count).
+    last: Option<(u64, bool, u64)>,
 }
 
 /// What a knote watches outside its kqueue.
@@ -315,6 +394,17 @@ fn arm_timer(k: &mut Knote, data: i64, now: u128) {
     } else {
         k.due = Some(now + n);
         k.period = (k.flags & ev::ONESHOT == 0 && n > 0).then_some(n);
+    }
+}
+
+impl ProcState {
+    /// The descriptors the workqueue kqueue and the workloops watch.
+    fn workq_fds(&self) -> Vec<i32> {
+        let mut fds = self.wkq.fds();
+        for wl in self.wls.values() {
+            fds.extend(wl.kq.fds());
+        }
+        fds
     }
 }
 
@@ -412,6 +502,7 @@ impl Kq {
                     watch: None,
                     seen: 0,
                     seen_exec: 0,
+                    last: None,
                 });
                 self.notes.len() - 1
             }
@@ -450,6 +541,13 @@ impl Kq {
             filt::TIMER if c.flags & ev::ADD != 0 => {
                 k.fflags = c.fflags;
                 arm_timer(k, c.data, now);
+            }
+            // A socket's low-water mark (`NOTE_LOWAT`); a knote added
+            // again reports afresh.
+            filt::READ | filt::WRITE if c.flags & ev::ADD != 0 => {
+                k.fflags = c.fflags;
+                k.data = c.data;
+                k.last = None;
             }
             filt::VNODE if c.flags & ev::ADD != 0 => {
                 k.fflags = c.fflags;
@@ -525,7 +623,7 @@ impl Kq {
 
     /// Whether knote `k` would fire now (`ready`: its descriptor's poll
     /// bits).
-    fn fires(k: &Knote, now: u128, ready: &HashMap<i32, u32>) -> bool {
+    fn fires(k: &Knote, now: u128, ready: &Ready) -> bool {
         if !k.enabled {
             return false;
         }
@@ -548,27 +646,20 @@ impl Kq {
                 Some(Watch::Signals(c)) => c.get(k.ident) != k.seen,
                 _ => false,
             },
-            filt::READ => {
-                ready.get(&(k.ident as i32)).copied().unwrap_or(0)
-                    & (POLLIN | POLLHUP | POLLERR | POLLNVAL)
-                    != 0
-            }
-            filt::WRITE => {
-                ready.get(&(k.ident as i32)).copied().unwrap_or(0)
-                    & (POLLOUT | POLLHUP | POLLERR | POLLNVAL)
-                    != 0
-            }
+            filt::READ => ready.sock(k, false).map_or_else(
+                || ready.bits(k.ident) & (POLLIN | POLLHUP | POLLERR | POLLNVAL) != 0,
+                |e| e.fires,
+            ),
+            filt::WRITE => ready.sock(k, true).map_or_else(
+                || ready.bits(k.ident) & (POLLOUT | POLLHUP | POLLERR | POLLNVAL) != 0,
+                |e| e.fires,
+            ),
             _ => false,
         }
     }
 
     /// Whether anything would fire now that `take` accepts.
-    pub(super) fn any(
-        &self,
-        now: u128,
-        ready: &HashMap<i32, u32>,
-        take: &dyn Fn(i32) -> bool,
-    ) -> bool {
+    pub(super) fn any(&self, now: u128, ready: &Ready, take: &dyn Fn(i32) -> bool) -> bool {
         self.notes
             .iter()
             .any(|k| take(k.qos) && Self::fires(k, now, ready))
@@ -580,7 +671,7 @@ impl Kq {
         &mut self,
         max: usize,
         now: u128,
-        ready: &HashMap<i32, u32>,
+        ready: &Ready,
         take: &dyn Fn(i32) -> bool,
     ) -> Vec<Kev> {
         let mut out = Vec::new();
@@ -684,8 +775,20 @@ impl Kq {
                     e.data = fired.min(i64::MAX as u128) as i64;
                 }
                 _ => {
-                    let r = ready.get(&(k.ident as i32)).copied().unwrap_or(0);
-                    if r & POLLNVAL != 0 {
+                    let r = ready.bits(k.ident);
+                    if let Some(s) = ready.sock(k, k.filter == filt::WRITE) {
+                        // A socket: how much, and whether that is all.
+                        e.data = s.data.min(i64::MAX as u64) as i64;
+                        if s.eof {
+                            e.flags |= ev::EOF;
+                            if s.error != 0 {
+                                e.fflags = crate::darwin::abi::errno_from_linux(u64::from(
+                                    s.error.unsigned_abs(),
+                                )) as u32;
+                            }
+                        }
+                        k.last = Some((s.data, s.eof, s.edge));
+                    } else if r & POLLNVAL != 0 {
                         e.flags |= ev::ERROR;
                         e.data = derr::EBADF as i64;
                     } else if r & POLLHUP != 0 {
@@ -1046,13 +1149,33 @@ impl Kernel {
             .map(|d| std::sync::Arc::clone(&d.watch))
     }
 
-    /// The poll bits of `fds`, by descriptor.
-    fn darwin_fd_readiness(&self, cx: &mut ServiceCtx, fds: &[i32]) -> HashMap<i32, u32> {
+    /// What `fds` are ready for, by descriptor: poll bits, and a socket's
+    /// counts.
+    fn darwin_fd_readiness(&self, cx: &mut ServiceCtx, fds: &[i32]) -> Ready {
         if fds.is_empty() {
-            return HashMap::new();
+            return Ready::default();
         }
         let r = self.fds_readiness(cx, fds);
-        fds.iter().copied().zip(r).collect()
+        let mut ready = Ready {
+            bits: fds.iter().copied().zip(r).collect(),
+            socks: HashMap::new(),
+        };
+        let socks: Vec<(i32, usize, usize)> = fds
+            .iter()
+            .filter_map(|&fd| match cx.cur.fds.get(fd) {
+                Some(crate::kernel::Fd::Socket { sock, end }) => Some((fd, *sock, *end)),
+                _ => None,
+            })
+            .collect();
+        if !socks.is_empty() {
+            let mut net = self.net.lock().unwrap();
+            for (fd, sock, end) in socks {
+                if let Some(st) = self.darwin_sock_state(&mut net, sock, end) {
+                    ready.socks.insert(fd, st);
+                }
+            }
+        }
+        ready
     }
 
     /// The workqueue kqueue or a workloop changed: hand what fires (or the
@@ -1072,7 +1195,7 @@ impl Kernel {
         else {
             return;
         };
-        let fds = state.lock().unwrap().wkq.fds();
+        let fds = state.lock().unwrap().workq_fds();
         let ready = self.darwin_fd_readiness(cx, &fds);
         let now = poll::now_ns();
         enum Do {
@@ -1085,7 +1208,7 @@ impl Kernel {
             let busy = st.workq.manager_busy;
             let take = |q: i32| !is_manager(q) || !busy;
             let wanted =
-                st.wkq.any(now, &ready, &take) || st.wls.values().any(Workloop::wants_thread);
+                st.wkq.any(now, &ready, &take) || st.wls.values().any(|wl| wl.wants_thread(&ready));
             if wanted {
                 if st.workq.idle > 0 {
                     Do::Wake(st.workq.channel())
@@ -1149,7 +1272,7 @@ impl Kernel {
         wq: &mut WqThread,
         mem: &mut GuestMemory,
     ) -> Option<(u64, u64, u64)> {
-        let fds = st.wkq.fds();
+        let fds = st.workq_fds();
         let ready = self.darwin_fd_readiness(cx, &fds);
         let now = poll::now_ns();
         let d = deliverable(st, now, &ready)?;
@@ -1165,7 +1288,8 @@ impl Kernel {
     /// When an idle workqueue thread has to look at the workqueue kqueue
     /// again: its next timer, or soon if it watches descriptors.
     pub(super) fn darwin_kevent_deadline(st: &ProcState) -> Option<u128> {
-        let soon = st.wkq.polled().then(|| poll::now_ns() + 10_000_000);
+        let polled = st.wkq.polled() || st.wls.values().any(|wl| wl.kq.polled());
+        let soon = polled.then(|| poll::now_ns() + 10_000_000);
         let timers = st
             .wls
             .values()
@@ -1233,7 +1357,7 @@ impl Delivery {
 /// What a workqueue thread may be handed now: the manager's events if no
 /// thread is the manager (this one becomes it), else a workloop's thread
 /// request, else other events of one QoS.
-fn deliverable(st: &mut ProcState, now: u128, ready: &HashMap<i32, u32>) -> Option<Delivery> {
+fn deliverable(st: &mut ProcState, now: u128, ready: &Ready) -> Option<Delivery> {
     if !st.workq.manager_busy && st.wkq.any(now, ready, &is_manager) {
         let events = st.wkq.harvest(WQ_LIST, now, ready, &is_manager);
         st.workq.manager_busy = true;
@@ -1243,9 +1367,9 @@ fn deliverable(st: &mut ProcState, now: u128, ready: &HashMap<i32, u32>) -> Opti
             workloop: None,
         });
     }
-    if let Some((&id, wl)) = st.wls.iter_mut().find(|(_, wl)| wl.wants_thread()) {
+    if let Some((&id, wl)) = st.wls.iter_mut().find(|(_, wl)| wl.wants_thread(ready)) {
         let qos = wl.priority();
-        let events = wl.take_request()?;
+        let events = wl.take_request(ready)?;
         let flags = workq::request_flags(u64::from(qos as u32)) | flag::KEVENT | flag::WORKLOOP;
         return Some(Delivery {
             flags,
@@ -1328,7 +1452,7 @@ mod tests {
     #[test]
     fn user_events_trigger_and_clear() {
         let mut q = Kq::default();
-        let none = HashMap::new();
+        let none = Ready::default();
         q.apply_t(&kev(1, filt::USER, ev::ADD | ev::CLEAR, 0, 0), 0)
             .unwrap();
         assert_eq!(q.harvest(8, 0, &none, &|_| true), []);
@@ -1353,7 +1477,7 @@ mod tests {
     #[test]
     fn timers_fire_when_due() {
         let mut q = Kq::default();
-        let none = HashMap::new();
+        let none = Ready::default();
         // 5 ms, repeating.
         q.apply_t(&kev(3, filt::TIMER, ev::ADD, 0, 5), 1_000)
             .unwrap();
@@ -1378,10 +1502,10 @@ mod tests {
         let mut q = Kq::default();
         q.apply_t(&kev(5, filt::READ, ev::ADD | ev::DISPATCH, 0, 0), 0)
             .unwrap();
-        let mut ready = HashMap::new();
-        ready.insert(5, POLLOUT);
+        let mut ready = Ready::default();
+        ready.bits.insert(5, POLLOUT);
         assert_eq!(q.harvest(8, 0, &ready, &|_| true), []);
-        ready.insert(5, POLLIN);
+        ready.bits.insert(5, POLLIN);
         assert_eq!(q.harvest(8, 0, &ready, &|_| true).len(), 1);
         // EV_DISPATCH: disabled until enabled again.
         assert_eq!(q.harvest(8, 0, &ready, &|_| true), []);
@@ -1394,5 +1518,70 @@ mod tests {
             q.apply_t(&kev(5, -16, ev::ADD, 0, 0), 0),
             Err(derr::ENOTSUP)
         );
+    }
+
+    #[test]
+    fn sockets_report_counts_eof_and_low_water() {
+        let mut q = Kq::default();
+        q.apply_t(&kev(7, filt::READ, ev::ADD, 0, 0), 0).unwrap();
+        q.apply_t(&kev(7, filt::WRITE, ev::ADD, 0, 0), 0).unwrap();
+        let mut ready = Ready::default();
+        let mut st = SockState {
+            can_write: true,
+            space: 4096,
+            ..SockState::default()
+        };
+        ready.socks.insert(7, st);
+        // Nothing to read; room to write, counted.
+        let got = q.harvest(8, 0, &ready, &|_| true);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].filter, got[0].data), (filt::WRITE, 4096));
+        // Bytes to read are counted; the end of the stream comes with
+        // what is still queued, and with the pending error.
+        st.readable = 12;
+        st.read_eof = true;
+        st.error = 104; // Linux ECONNRESET
+        ready.socks.insert(7, st);
+        let got = q.harvest(8, 0, &ready, &|_| true);
+        assert_eq!((got[0].filter, got[0].data), (filt::READ, 12));
+        assert_ne!(got[0].flags & ev::EOF, 0);
+        assert_eq!(got[0].fflags, 54); // Darwin's ECONNRESET
+        // A listener's count is of connections, and it has no end.
+        let listener = SockState {
+            listening: true,
+            readable: 3,
+            read_eof: true,
+            ..SockState::default()
+        };
+        ready.socks.insert(7, listener);
+        let got = q.harvest(8, 0, &ready, &|_| true);
+        assert_eq!((got.len(), got[0].data, got[0].flags & ev::EOF), (1, 3, 0));
+        // NOTE_LOWAT: not below the mark.
+        q.apply_t(&kev(7, filt::WRITE, ev::DELETE, 0, 0), 0)
+            .unwrap();
+        q.apply_t(&kev(7, filt::READ, ev::ADD, note::LOWAT, 8), 0)
+            .unwrap();
+        st = SockState {
+            readable: 7,
+            ..SockState::default()
+        };
+        ready.socks.insert(7, st);
+        assert_eq!(q.harvest(8, 0, &ready, &|_| true), []);
+        st.readable = 8;
+        ready.socks.insert(7, st);
+        assert_eq!(q.harvest(8, 0, &ready, &|_| true).len(), 1);
+        // EV_CLEAR: once per change.
+        q.apply_t(&kev(7, filt::READ, ev::ADD | ev::CLEAR, 0, 0), 0)
+            .unwrap();
+        assert_eq!(q.harvest(8, 0, &ready, &|_| true).len(), 1);
+        assert_eq!(q.harvest(8, 0, &ready, &|_| true), []);
+        st.edge = 1;
+        ready.socks.insert(7, st);
+        assert_eq!(q.harvest(8, 0, &ready, &|_| true).len(), 1);
+        assert_eq!(q.harvest(8, 0, &ready, &|_| true), []);
+        // An unconnected stream can't be written to.
+        q.apply_t(&kev(7, filt::WRITE, ev::ADD, 0, 0), 0).unwrap();
+        ready.socks.insert(7, SockState::default());
+        assert_eq!(q.harvest(8, 0, &ready, &|_| true), []);
     }
 }

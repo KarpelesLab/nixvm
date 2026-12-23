@@ -19,6 +19,9 @@ const UNKNOWN_SERVICE: u64 = 1102;
 pub(in crate::kernel) struct Bootstrap {
     pub(super) port: Arc<Port>,
     services: Mutex<HashMap<Vec<u8>, Right>>,
+    /// What Darwin tasks' sockets share across the VM: sessions' login
+    /// names, the name-resolution service.
+    pub(super) sockets: super::socket::Shared,
 }
 
 impl Default for Bootstrap {
@@ -26,6 +29,7 @@ impl Default for Bootstrap {
         Self {
             port: Port::new(Some(Kobj::Bootstrap)),
             services: Mutex::default(),
+            sockets: super::socket::Shared::default(),
         }
     }
 }

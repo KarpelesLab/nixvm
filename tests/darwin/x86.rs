@@ -183,6 +183,7 @@ fn build_root(clang: &Path, ld: &Path, dir: &Path) -> PathBuf {
         ])
         .arg(root.join("bin/probe"))
         .arg(&obj));
+    super::build_program(clang, ld, dir, &root, "sockets", "x86_64");
     std::fs::write(root.join("etc/darwin-probe"), "probe-data\n").unwrap();
     let mut pages = vec![b'a'; 0x1000];
     pages.extend_from_slice(b"second-page\n");
@@ -300,6 +301,11 @@ fn programs_run(tag: &str, interp: bool, clock: &str) {
     // and its exit code.
     assert!(out.ends_with("hello from darwin\nstatic hello\n"), "{out}");
     assert_eq!(code, 0, "{out}{err}");
+
+    // The socket calls: the same answers as an arm64 task gets.
+    let (code, out, err) = boot(&root, &["/bin/sockets"], interp);
+    eprintln!("{out}{err}");
+    super::check_socket_lines(code, &out, &err);
 }
 
 #[test]

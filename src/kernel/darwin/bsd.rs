@@ -57,11 +57,14 @@ impl Kernel {
         match nr {
             sys::EXIT => l(Sysno::ExitGroup, [a[0], 0, 0, 0, 0, 0]),
             sys::READ | sys::READ_NOCANCEL => l(Sysno::Read, [int(a[0]), a[1], a[2], 0, 0, 0]),
-            sys::WRITE | sys::WRITE_NOCANCEL => l(Sysno::Write, [int(a[0]), a[1], a[2], 0, 0, 0]),
+            // A socket with SO_NOSIGPIPE is written to without the signal.
+            sys::WRITE | sys::WRITE_NOCANCEL => self
+                .darwin_quiet_write(cx, a, false, vcpu, mem)
+                .unwrap_or_else(|| l(Sysno::Write, [int(a[0]), a[1], a[2], 0, 0, 0])),
             sys::READV | sys::READV_NOCANCEL => l(Sysno::Readv, [int(a[0]), a[1], a[2], 0, 0, 0]),
-            sys::WRITEV | sys::WRITEV_NOCANCEL => {
-                l(Sysno::Writev, [int(a[0]), a[1], a[2], 0, 0, 0])
-            }
+            sys::WRITEV | sys::WRITEV_NOCANCEL => self
+                .darwin_quiet_write(cx, a, true, vcpu, mem)
+                .unwrap_or_else(|| l(Sysno::Writev, [int(a[0]), a[1], a[2], 0, 0, 0])),
             sys::PREAD | sys::PREAD_NOCANCEL => {
                 l(Sysno::Pread64, [int(a[0]), a[1], a[2], a[3], 0, 0])
             }
@@ -108,7 +111,8 @@ impl Kernel {
                 (Some(p), Some(g)) => l(Sysno::Setpgid, [p, g, 0, 0, 0, 0]),
                 _ => Call::fail(Errno::EPERM),
             },
-            sys::SETSID => Call::linux(Sysno::Setsid, [0; 6], Post::Pid),
+            // The new session keeps its login name (`socket`).
+            sys::SETSID => self.darwin_setsid(cx, vcpu, mem),
             sys::GETSID => match abi::pid_to_linux(a[0]) {
                 Some(p) => Call::linux(Sysno::Getsid, [p, 0, 0, 0, 0, 0], Post::Pid),
                 None => Call::fail(Errno::ESRCH),
@@ -444,9 +448,10 @@ impl Kernel {
                 Call::done(0, Post::Bsd)
             }
             // The file calls: statfs, attribute lists, extended
-            // attributes and the rest of `files`.
+            // attributes and the rest of `files`; then the socket calls.
             _ => self
                 .darwin_file_call(cx, nr, a, vcpu, mem)
+                .or_else(|| self.darwin_socket_call(cx, nr, a, vcpu, mem))
                 .unwrap_or_else(|| {
                     self.note_unsupported("Darwin BSD syscall", nr);
                     Call::fail(Errno::ENOSYS)
@@ -671,6 +676,12 @@ impl Kernel {
             // F_ADDSIGS, F_ADDFILESIGS, F_ADDFILESIGS_FOR_DYLD_SIM: a code
             // signature registered — nixvm checks none.
             44 | 45 | 48 | 62 | 73 | 74 | 98 | 59 | 61 | 83 => {
+                // On a socket the two SIGPIPE ones are SO_NOSIGPIPE.
+                if let (73 | 74, Some(call)) =
+                    (a[1], self.darwin_fcntl_nosigpipe(cx, fd, a[1], a[2]))
+                {
+                    return call;
+                }
                 Call::linux(Sysno::Fcntl, [fd, 1, 0, 0, 0, 0], Post::Zero)
             }
             97 => {

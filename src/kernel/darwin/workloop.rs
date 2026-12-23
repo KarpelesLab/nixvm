@@ -25,7 +25,7 @@
 
 use std::collections::HashMap;
 
-use super::kqueue::{Kev, Layout};
+use super::kqueue::{Kev, Layout, Ready};
 use super::{Call, Kernel, Post, ServiceCtx};
 use crate::abi::errno::Errno;
 use crate::darwin::abi::errno as derr;
@@ -95,21 +95,20 @@ impl Workloop {
         *self.chan.get_or_insert_with(super::wait::channel)
     }
 
-    /// Whether it wants a thread now: its thread request, or an event, and
-    /// nobody serving or owning it.
-    pub(super) fn wants_thread(&self) -> bool {
+    /// Whether it wants a thread now: its thread request, or an event
+    /// (`ready`: what the descriptors it watches are ready for), and nobody
+    /// serving or owning it.
+    pub(super) fn wants_thread(&self, ready: &Ready) -> bool {
         self.servicer.is_none()
             && self.owner == 0
             && ((self.active && self.request.is_some())
-                || self
-                    .kq
-                    .any(crate::kernel::poll::now_ns(), &HashMap::new(), &|_| true))
+                || self.kq.any(crate::kernel::poll::now_ns(), ready, &|_| true))
     }
 
     /// What a thread serving it is handed (its thread request, its events);
     /// it serves it from now.
-    pub(super) fn take_request(&mut self) -> Option<Vec<Kev>> {
-        if !self.wants_thread() {
+    pub(super) fn take_request(&mut self, ready: &Ready) -> Option<Vec<Kev>> {
+        if !self.wants_thread(ready) {
             return None;
         }
         self.servicer = Some(0);
@@ -124,7 +123,7 @@ impl Workloop {
         self.active = false;
         let now = crate::kernel::poll::now_ns();
         let room = super::kqueue::WQ_LIST - out.len();
-        out.extend(self.kq.harvest(room, now, &HashMap::new(), &|_| true));
+        out.extend(self.kq.harvest(room, now, ready, &|_| true));
         Some(out)
     }
 

@@ -43,6 +43,9 @@ mod select;
 mod setattr;
 mod signal;
 mod signal_x86;
+mod sockaddr;
+mod socket;
+mod sockopt;
 mod statfs;
 mod sysctl;
 mod termios;
@@ -319,6 +322,8 @@ pub(super) enum Post {
     GetPath { user: u64 },
     /// A file call's own conversion ([`files::After`]).
     After(files::After),
+    /// A socket call's own conversion ([`socket::After`]).
+    Sock(socket::After),
     /// `sigprocmask`: the old Linux mask at `scratch`, a Darwin `sigset_t`
     /// for `user` (0: none wanted).
     SigMask { user: u64, scratch: u64 },
@@ -556,6 +561,8 @@ impl Kernel {
                 let e = abi::errno_from_linux(ret.unsigned_abs());
                 ((e as i64).wrapping_neg() as u64, 0, false)
             }
+            // A socket call's EOPNOTSUPP: Darwin's own number (`socket`).
+            Post::Sock(_) if ret == -95 => (102, 0, true),
             _ if is_err(ret) => bsd_err(ret),
             Post::UlockWait { addr, private, .. } => {
                 // The other threads parked on the word, as XNU's count.
@@ -614,6 +621,7 @@ impl Kernel {
                 (0, 0, false)
             }
             Post::After(after) => Self::darwin_after(after, ret, mem),
+            Post::Sock(after) => self.darwin_sock_after(cx, after, ret, mem),
             Post::SigMask { user, scratch } => {
                 if user != 0 {
                     let Ok(old) = mem.read_u64(scratch) else {

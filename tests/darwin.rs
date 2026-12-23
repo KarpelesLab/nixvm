@@ -261,10 +261,162 @@ fn build_root(clang: &Path, ld: &Path, dir: &Path) -> PathBuf {
         ])
         .arg(root.join("bin/probe"))
         .arg(&obj));
+    build_program(clang, ld, dir, &root, "sockets", "arm64");
     std::fs::write(root.join("etc/darwin-probe"), "probe-data\n").unwrap();
     std::fs::write(root.join("probe-dir/alpha"), "").unwrap();
     std::fs::write(root.join("probe-dir/beta"), "").unwrap();
     root
+}
+
+/// Build `tests/darwin/<name>.c` for `arch` (ld64's name for it) the way the
+/// probe is built — freestanding, `main` its entry for the stand-in dyld —
+/// as `/bin/<name>` in `root`.
+fn build_program(clang: &Path, ld: &Path, dir: &Path, root: &Path, name: &str, arch: &str) {
+    let obj = dir.join(format!("{name}.o"));
+    run(Command::new(clang)
+        .args([
+            "-target",
+            &format!("{arch}-apple-macos13"),
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-fno-stack-check",
+            "-O1",
+            "-c",
+        ])
+        .arg(src(&format!("{name}.c")))
+        .arg("-o")
+        .arg(&obj));
+    run(Command::new(ld)
+        .args([
+            "-arch",
+            arch,
+            "-platform_version",
+            "macos",
+            "13.0",
+            "13.0",
+            "-e",
+            "_main",
+            "-o",
+        ])
+        .arg(root.join("bin").join(name))
+        .arg(&obj));
+}
+
+/// What `tests/darwin/sockets.c` prints when every socket call answers as
+/// Darwin's does (the same on arm64 and x86-64).
+const SOCKET_LINES: &[&str] = &[
+    // What a VM has no meaning for, with XNU's errors: EAFNOSUPPORT,
+    // EPROTONOSUPPORT, EPROTOTYPE, EOPNOTSUPP, ENOSYS, ENOTSOCK.
+    "sock_af_system=47",
+    "sock_af_route=47",
+    "sock_af_none=47",
+    "sock_raw=43",
+    "sock_seqpacket=43",
+    "sock_stream_udp=41",
+    "pair_inet=102",
+    "necp_open=78",
+    "not_a_socket=38",
+    // TCP over the VM's loopback.
+    "reuseaddr_set=0",
+    "reuseaddr=4",
+    "tcp_bind=0",
+    "tcp_listen=0",
+    "acceptconn=2",
+    "tcp_name_len=16",
+    "tcp_name_sa_len=16",
+    "tcp_name_family=2",
+    "tcp_port_set=1",
+    "name_cut=416",
+    "accept_empty=35", // EAGAIN
+    "kq_listen_idle=0",
+    "tcp_connect=0",
+    "kq_listen=11",
+    "tcp_accept=1",
+    "accept_len=16",
+    "accept_family=2",
+    "accept_nonblock=1",
+    "tcp_peer=1",
+    "so_type=1",
+    "so_error=0",
+    "nodelay=4",
+    "so_timestamp=42", // ENOPROTOOPT
+    "ip_bound_if=42",
+    "dontwait=35",
+    "tcp_send=5",
+    "kq_read=15",
+    "so_nread=5",
+    "fionread=5",
+    "peek=1",
+    "tcp_recv=300",
+    "kq_lowat_under=0",
+    "kq_lowat=14",
+    "kq_clear=101",
+    "kq_write=1",
+    "select=1",
+    "poll=1",
+    "rcvtimeo_set=0",
+    "rcvtimeo=1",
+    "rcvtimeo_expires=35",
+    "rcvtimeo_bad=33", // EDOM
+    "linger_ticks=250",
+    "linger_secs=3",
+    "shutdown=0",
+    "kq_eof=1",
+    "read_eof=0",
+    "nosigpipe_set=0",
+    "nosigpipe=1",
+    "epipe_write=32",
+    "epipe_writev=32",
+    "epipe_send=32",
+    "connectx=0",
+    "connectx_cid=10",
+    "connectx_accepted=1",
+    "disconnectx=0",
+    "disconnected=0",
+    "connectx_tfo=22",
+    // UDP, IPv4 and IPv6, and the batched calls.
+    "udp_send=5",
+    "udp_recv=1",
+    "udp_from=16162",
+    "sendmsg_x=2",
+    "recvmsg_x=2",
+    "recvmsg_x_len=35",
+    "udp6_bind=0",
+    "udp6_name=28283",
+    "udp6_recv=1",
+    // AF_UNIX: pairs, descriptors in control messages, peers, paths.
+    "socketpair=0",
+    "pair_read=1",
+    "rights_send=1",
+    "rights_recv=116",
+    "rights_cmsg=1",
+    "rights_use=1",
+    "rights_cut=1",
+    "creds_refused=22",
+    "peercred=0",
+    "peercred_shape=76010",
+    "peerpid=1",
+    "unix_bind=0",
+    "unix_bind_again=1",
+    "unix_connect=0",
+    "unix_accept=1",
+    "unix_name=1",
+    "unix_no_path=2",
+    "unix_absent=2",
+    "getlogin=root",
+    "setlogin=0",
+    "getlogin_after=tester",
+    "sockets done",
+];
+
+/// Check `out` (what `/bin/sockets` printed) against [`SOCKET_LINES`].
+fn check_socket_lines(code: i32, out: &str, err: &str) {
+    let lines: Vec<&str> = out.lines().collect();
+    for w in SOCKET_LINES {
+        assert!(lines.contains(w), "missing `{w}` in:\n{out}\nstderr: {err}");
+    }
+    assert_eq!(code, 0, "{out}{err}");
 }
 
 /// The real-root tests run one at a time: each boots a macOS userland with
@@ -537,6 +689,21 @@ fn darwin_programs_run_on_rsemu() {
         );
     }
     assert_eq!(code, 0, "{out}{err}");
+}
+
+/// Darwin's socket calls (`tests/darwin/sockets.c`) on the VM's socket
+/// layer: TCP, UDP and `AF_UNIX` over the VM's own loopback, the BSD
+/// address and message layouts, options, readiness and the refusals.
+#[test]
+fn darwin_sockets_run_on_rsemu() {
+    let Some((clang, ld)) = toolchain() else {
+        return;
+    };
+    let dir = TempDir::new("sockets");
+    let root = build_root(&clang, &ld, &dir.0);
+    let (code, out, err) = boot(&root, &["/bin/sockets"]);
+    eprintln!("{out}{err}");
+    check_socket_lines(code, &out, &err);
 }
 
 /// A real macOS userland, when one is at hand (`NIXVM_DARWIN_ROOT`; `/` on

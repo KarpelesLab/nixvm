@@ -31,6 +31,8 @@ use super::{Fd, Kernel, ServiceCtx, err};
 
 mod bridge;
 mod control;
+#[cfg(feature = "darwin")]
+pub(super) mod darwin;
 mod served;
 pub use served::{ServedFd, ServedRecv};
 mod snapshot;
