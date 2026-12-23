@@ -3572,6 +3572,11 @@ impl Script for Gen {
         if !mode32 && self.rng.chance(1, 24) {
             self.idiom(task);
         }
+        // On a machine with devices, a call on one of them with its
+        // arguments shaped now and then (see `devgen.rs`).
+        if self.devices && !mode32 && self.rng.chance(1, 12) {
+            self.device(task);
+        }
         if self.rng.chance(1, 100) {
             return Some(self.leave(task));
         }
@@ -3652,5 +3657,32 @@ impl Script for Gen {
             self.idiom(child);
         }
         let _ = parent;
+    }
+}
+
+// ---- calls on the devices, shaped -----------------------------------------------------
+
+impl Gen {
+    /// Plan a call on a device node with its `ioctl` structure shaped, the
+    /// node opened at its own descriptor first one time in four (and set
+    /// up as a program would have it half of those).
+    fn device(&mut self, task: u32) {
+        use super::devgen;
+        // (An area of the scratch page nothing else is planned in.)
+        let base = SCRATCH + 0x1_8000;
+        let dev = self.rng.below(devgen::DEVS.len() as u64) as usize;
+        let mut calls = Vec::new();
+        if self.rng.chance(1, 4) {
+            calls.extend(devgen::open(&mut self.rng, dev, base));
+            if self.rng.flip() {
+                calls.extend(devgen::setup(&mut self.rng, dev, base));
+            }
+        }
+        for _ in 0..self.rng.range(1, 4) {
+            calls.push(devgen::call(&mut self.rng, dev, base));
+        }
+        for (name, args, pokes) in calls {
+            self.planned(task, name, args, pokes);
+        }
     }
 }

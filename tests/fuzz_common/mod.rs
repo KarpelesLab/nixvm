@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 pub mod cbor;
+pub mod devgen;
 pub mod machine;
 pub mod sysgen;
 

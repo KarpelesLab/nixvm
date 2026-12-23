@@ -878,6 +878,10 @@ pub struct Machine {
     tick: Arc<AtomicU64>,
     pub cfg: Config,
     display: Option<nixvm::display::Display>,
+    /// The host's side of the devices attached, as a frontend holds them:
+    /// the console devices' (with the sound card's two ends), then the
+    /// compositor's.
+    pub consoles: Vec<nixvm::console::Console>,
 }
 
 /// How a run ended.
@@ -965,6 +969,7 @@ impl Machine {
         kernel.set_mmap_area(img.stack_bottom, mid);
         kernel.set_resources(Resources::new(1, PHYS));
         let mut display = None;
+        let mut consoles = Vec::new();
         if matches!(devices, Devices::All | Devices::Console) {
             let devs = nixvm::kernel::ConsoleDevices::new(640, 480);
             kernel
@@ -972,11 +977,23 @@ impl Machine {
                 .expect("console devices");
             let sound = nixvm::kernel::sound::Sound::new();
             kernel.attach_sound(&sound).expect("the sound card");
+            consoles.push(nixvm::console::Console {
+                audio_out: Some(sound.audio_out()),
+                audio_in: Some(sound.audio_in()),
+                ..devs.console()
+            });
+        }
+        // A virtio-gpu that draws nowhere, where there is one to attach.
+        #[cfg(feature = "gpu")]
+        if devices == Devices::All {
+            let gpu = nixvm::gpu::GpuDevice::from_spec("null", false).expect("the null GPU");
+            kernel.attach_gpu(gpu).expect("the GPU");
         }
         if matches!(devices, Devices::All | Devices::Display) {
             let d = nixvm::display::Display::new(320, 200);
             d.attach(&kernel, nixvm::display::DEFAULT_SOCKET)
                 .expect("the compositor's socket");
+            consoles.push(d.console());
             display = Some(d);
         }
         kernel.boot(Box::new(vcpu), mem);
@@ -986,6 +1003,7 @@ impl Machine {
             tick,
             cfg,
             display,
+            consoles,
         }
     }
 
@@ -1227,6 +1245,7 @@ impl Machine {
             tick: Arc::clone(&backend.tick),
             cfg,
             display: None,
+            consoles: Vec::new(),
         }
     }
 }
