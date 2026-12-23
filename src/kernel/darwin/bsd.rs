@@ -627,8 +627,19 @@ impl Kernel {
             3 => Call::linux(Sysno::Fcntl, [fd, 3, 0, 0, 0, 0], Post::OpenFlags),
             4 => l(4, abi::open_flags(self.arch, a[2])),
             67 => l(1030, a[2]), // F_DUPFD_CLOEXEC
-            50 => {
-                // F_GETPATH
+            // F_GETPATH, F_GETPATH_NOFIRMLINK (there are no firmlinks
+            // here): a file's path, a terminal's — not a pipe's or a
+            // socket's, which have none.
+            50 | 102 => {
+                match cx.cur.fds.get(a[0] as i32) {
+                    None
+                    | Some(
+                        crate::kernel::Fd::PipeRead(..)
+                        | crate::kernel::Fd::PipeWrite(..)
+                        | crate::kernel::Fd::Socket { .. },
+                    ) => return Call::fail(Errno::EBADF),
+                    Some(_) => {}
+                }
                 let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
                     return Call::fail(Errno::ENOMEM);
                 };
@@ -644,11 +655,12 @@ impl Kernel {
             }
             // F_FULLFSYNC, F_BARRIERFSYNC.
             51 | 85 => Call::linux(Sysno::Fsync, [fd, 0, 0, 0, 0, 0], Post::Bsd),
-            // F_RDAHEAD, F_NOCACHE, F_SETNOSIGPIPE, F_GETNOSIGPIPE, F_CHECK_LV:
-            // hints, or nothing to check — but only for an open descriptor.
+            // F_RDADVISE, F_RDAHEAD, F_NOCACHE, F_NODIRECT, F_SETNOSIGPIPE,
+            // F_GETNOSIGPIPE, F_CHECK_LV: hints, or nothing to check — but
+            // only for an open descriptor.
             // F_ADDSIGS, F_ADDFILESIGS, F_ADDFILESIGS_FOR_DYLD_SIM: a code
             // signature registered — nixvm checks none.
-            45 | 48 | 73 | 74 | 98 | 59 | 61 | 83 => {
+            44 | 45 | 48 | 62 | 73 | 74 | 98 | 59 | 61 | 83 => {
                 Call::linux(Sysno::Fcntl, [fd, 1, 0, 0, 0, 0], Post::Zero)
             }
             97 => {
@@ -660,10 +672,14 @@ impl Kernel {
                 }
                 Call::linux(Sysno::Fcntl, [fd, 1, 0, 0, 0, 0], Post::Zero)
             }
-            cmd => {
-                self.note_unsupported("Darwin fcntl", cmd);
-                Call::fail(Errno::EINVAL)
-            }
+            // The record locks, F_PREALLOCATE, F_PUNCHHOLE.
+            cmd => match self.darwin_fcntl_struct(cx, fd, cmd, a[2], vcpu, mem) {
+                Some(call) => call,
+                None => {
+                    self.note_unsupported("Darwin fcntl", cmd);
+                    Call::fail(Errno::EINVAL)
+                }
+            },
         }
     }
 
@@ -684,22 +700,13 @@ impl Kernel {
             abi::FIONREAD => l(0x541b, a[2], Post::Bsd),
             abi::FIOCLEX => Call::linux(Sysno::Fcntl, [fd, 2, 1, 0, 0, 0], Post::Bsd),
             abi::FIONCLEX => Call::linux(Sysno::Fcntl, [fd, 2, 0, 0, 0, 0], Post::Bsd),
-            // A terminal's modes: whether it is one comes from Linux's TCGETS.
-            abi::TIOCGETA | abi::TIOCSETA | abi::TIOCSETAW | abi::TIOCSETAF => {
-                let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
-                    return Call::fail(Errno::ENOMEM);
-                };
-                let post = if a[1] == abi::TIOCGETA {
-                    Post::Termios { user: a[2] }
-                } else {
-                    Post::Zero
-                };
-                l(0x5401, s, post)
-            }
-            req => {
-                self.note_unsupported("Darwin ioctl", req);
-                Call::fail(Errno::ENOTTY)
-            }
+            req => match self.darwin_tty_ioctl(cx, fd, req, a[2], vcpu, mem) {
+                Some(call) => call,
+                None => {
+                    self.note_unsupported("Darwin ioctl", req);
+                    Call::fail(Errno::ENOTTY)
+                }
+            },
         }
     }
 

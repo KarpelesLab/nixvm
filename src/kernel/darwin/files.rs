@@ -30,6 +30,23 @@ pub(super) const SCRATCH_NAME: u64 = 0x100;
 pub(super) const NAME_ROOM: usize = 0x700;
 pub(super) const SCRATCH_AUX: u64 = 0x800;
 
+/// What a file call's result still needs once its Linux call has
+/// succeeded ([`Post::After`]).
+#[derive(Debug, Clone, Copy)]
+pub(in crate::kernel) enum After {
+    /// `TIOCGETA`: a Linux `termios` at `scratch`, Darwin's for `user`.
+    Termios { user: u64, scratch: u64 },
+    /// `F_GETLK`: a Linux `struct flock` at `scratch`, Darwin's for `user`.
+    Flock { user: u64, scratch: u64 },
+    /// A process (group) ID Linux wrote at `user` (an `int`): Darwin's.
+    PidAt { user: u64 },
+    /// `TIOCPTYGNAME`: a pty's number at `scratch`, its slave's path for
+    /// `user` (128 bytes).
+    PtyName { user: u64, scratch: u64 },
+    /// The call answered: `value` (an `int`) for `user`.
+    Word { user: u64, value: u32 },
+}
+
 /// A Linux `struct stat`, as the VM's handlers write it for its
 /// architecture.
 pub(super) struct LinuxStat {
@@ -126,6 +143,43 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> i64 {
         self.dispatch(cx, sys, linux_nr(sys), &args, vcpu, mem)
+    }
+
+    /// Finish a file call: `(x0, x1, error?)`.
+    pub(super) fn darwin_after(after: After, mem: &mut GuestMemory) -> (u64, u64, bool) {
+        let efault = (abi::errno::EFAULT, 0, true);
+        let done = |ok: bool| if ok { (0, 0, false) } else { efault };
+        match after {
+            After::Termios { user, scratch } => {
+                let Ok(l) = mem.read_vec(scratch, super::termios::LINUX_LEN) else {
+                    return efault;
+                };
+                done(mem.write(user, &super::termios::from_linux(&l)).is_ok())
+            }
+            After::Flock { user, scratch } => {
+                let Ok(l) = mem.read_vec(scratch, 32) else {
+                    return efault;
+                };
+                done(mem.write(user, &super::flock::from_linux(&l)).is_ok())
+            }
+            After::PidAt { user } => {
+                let Ok(pid) = mem.read_u32(user) else {
+                    return efault;
+                };
+                let pid = abi::pid_from_linux(i64::from(pid as i32)) as u32;
+                done(mem.write(user, &pid.to_le_bytes()).is_ok())
+            }
+            After::PtyName { user, scratch } => {
+                let Ok(n) = mem.read_u32(scratch) else {
+                    return efault;
+                };
+                done(
+                    mem.write(user, format!("/dev/pts/{n}\0").as_bytes())
+                        .is_ok(),
+                )
+            }
+            After::Word { user, value } => done(mem.write(user, &value.to_le_bytes()).is_ok()),
+        }
     }
 
     /// The embedder's policy on Linux call `sys`, which a Darwin call that

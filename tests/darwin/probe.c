@@ -302,6 +302,121 @@ static void files(void) {
     kv("gettid", err(sys6(286, (i64)buf, (i64)buf, 0, 0, 0, 0)));
 }
 
+struct flock {
+    i64 start, len;
+    int pid;
+    short type, whence;
+};
+
+// fcntl's structures, and a terminal: a pseudo-terminal pair.
+static void locks_and_ttys(void) {
+    char buf[256];
+    u8 st[144];
+    struct ret r;
+
+    // Open-file-description locks: two opens of one file exclude each
+    // other. F_OFD_SETLK 90, F_OFD_GETLK 92; F_WRLCK 3, F_UNLCK 2.
+    i64 a = sys(SYS_open, (i64)"/xattr-file", 2, 0);
+    i64 b = sys(SYS_open, (i64)"/xattr-file", 2, 0);
+    struct flock fl = {0, 10, 0, 3, 0};
+    kv("ofd_setlk", err(sys6(SYS_fcntl, a, 90, (i64)&fl, 0, 0, 0)));
+    struct flock other = {5, 5, 0, 3, 0};
+    kv("ofd_setlk_conflict", err(sys6(SYS_fcntl, b, 90, (i64)&other, 0, 0, 0)));
+    r = sys6(SYS_fcntl, b, 92, (i64)&other, 0, 0, 0);
+    kv("ofd_getlk", (u64)(!r.carry && other.type == 3 && other.start == 0 && other.len == 10 &&
+                          other.pid == -1));
+    fl.type = 2;
+    kv("ofd_unlock", err(sys6(SYS_fcntl, a, 90, (i64)&fl, 0, 0, 0)));
+    other = (struct flock){5, 5, 0, 1 /* F_RDLCK */, 0};
+    kv("ofd_setlk_free", err(sys6(SYS_fcntl, b, 90, (i64)&other, 0, 0, 0)));
+    // A process's own locks (F_SETLK 8, F_GETLK 7): nothing in its way.
+    fl = (struct flock){20, 4, 0, 3, 0};
+    kv("setlk", err(sys6(SYS_fcntl, a, 8, (i64)&fl, 0, 0, 0)));
+    r = sys6(SYS_fcntl, a, 7, (i64)&fl, 0, 0, 0);
+    kv("getlk_free", (u64)(!r.carry && fl.type == 2));
+    fl.type = 0;
+    kv("setlk_bad_type", err(sys6(SYS_fcntl, a, 8, (i64)&fl, 0, 0, 0)));
+    // F_PREALLOCATE (42): room past the end; the size stays.
+    struct {
+        u32 flags;
+        int posmode;
+        i64 offset, length, bytesalloc;
+    } fs = {4 /* F_ALLOCATEALL */, 3 /* F_PEOFPOSMODE */, 0, 8192, 0};
+    r = sys6(SYS_fcntl, a, 42, (i64)&fs, 0, 0, 0);
+    sys6(SYS_fstat64, a, (i64)st, 0, 0, 0, 0);
+    kv("preallocate", (u64)(!r.carry && fs.bytesalloc == 8192 && *(u64 *)(st + 96) == 1));
+    fs.posmode = 0;
+    kv("preallocate_bad_mode", err(sys6(SYS_fcntl, a, 42, (i64)&fs, 0, 0, 0)));
+    sys(SYS_close, a, 0, 0);
+    sys(SYS_close, b, 0, 0);
+    // A pipe has no path (F_GETPATH 50).
+    r = sys6(SYS_pipe, 0, 0, 0, 0, 0, 0);
+    kv("getpath_pipe", err(sys6(SYS_fcntl, r.x0, 50, (i64)buf, 0, 0, 0)));
+    sys(SYS_close, r.x0, 0, 0);
+    sys(SYS_close, r.x1, 0, 0);
+
+    // posix_openpt, grantpt, unlockpt, ptsname, and the slave.
+    i64 m = sys(SYS_open, (i64)"/dev/ptmx", 0x20002 /* O_RDWR|O_NOCTTY */, 0);
+    kv("ptmx", (u64)(m >= 0));
+    kv("ptygrant", err(sys6(54, m, 0x20007454, 0, 0, 0, 0)));
+    kv("ptyunlk", err(sys6(54, m, 0x20007452, 0, 0, 0, 0)));
+    zero(buf, 128);
+    r = sys6(54, m, 0x40807453, (i64)buf, 0, 0, 0);
+    kv("ptygname", (u64)(!r.carry && prefix(buf, "/dev/pts/")));
+    i64 s = sys(SYS_open, (i64)buf, 0x20002, 0);
+    kv("pty_slave", (u64)(s >= 0));
+    // struct termios: four 64-bit flag words, c_cc[20], two speeds.
+    struct {
+        u64 iflag, oflag, cflag, lflag;
+        u8 cc[20];
+        u64 ispeed, ospeed;
+    } t;
+    zero(&t, sizeof t);
+    r = sys6(54, s, 0x40487413 /* TIOCGETA */, (i64)&t, 0, 0, 0);
+    kv("tiocgeta", err(r));
+    // ICANON 0x100, ECHO 8, ISIG 0x80; OPOST 1; CS8 0x300; VINTR is
+    // c_cc[8], VEOF c_cc[0]; an unset VEOL (c_cc[1]) reads 0xff.
+    kv("termios_cooked", (u64)((t.lflag & 0x188) == 0x188 && (t.oflag & 1) && (t.cflag & 0x300) == 0x300));
+    kv("termios_cc", (u64)(t.cc[8] == 3 && t.cc[0] == 4 && t.cc[1] == 0xff));
+    kv("termios_speed", (u64)(t.ospeed >= 9600 && t.ispeed == t.ospeed));
+    // Raw: no ICANON, ECHO or ISIG, VMIN (c_cc[16]) 1, VTIME (c_cc[17]) 0.
+    t.lflag &= ~(u64)0x188;
+    t.iflag &= ~(u64)0x100; // ICRNL
+    t.oflag &= ~(u64)1;
+    t.cc[16] = 1;
+    t.cc[17] = 0;
+    kv("tiocseta", err(sys6(54, s, 0x80487414, (i64)&t, 0, 0, 0)));
+    zero(&t, sizeof t);
+    sys6(54, s, 0x40487413, (i64)&t, 0, 0, 0);
+    kv("termios_raw", (u64)((t.lflag & 0x188) == 0 && (t.iflag & 0x100) == 0 && t.cc[16] == 1));
+    // In raw mode two bytes cross as they are, with no newline.
+    sys(SYS_write, m, (i64)"hi", 2);
+    i64 n = sys(SYS_read, s, (i64)buf, 16);
+    kv("pty_raw_read", (u64)(n == 2 && buf[0] == 'h' && buf[1] == 'i'));
+    // The window: set on the master (TIOCSWINSZ), read on the slave.
+    u16 ws[4] = {24, 80, 0, 0};
+    kv("tiocswinsz", err(sys6(54, m, 0x80087467, (i64)ws, 0, 0, 0)));
+    zero(ws, sizeof ws);
+    sys6(54, s, 0x40087468, (i64)ws, 0, 0, 0);
+    kv("tiocgwinsz", (u64)ws[0] * 1000 + ws[1]);
+    int kind = 0;
+    r = sys6(54, s, 0x4004667a /* FIODTYPE */, (i64)&kind, 0, 0, 0);
+    kv("fiodtype", r.carry ? 0 : (u64)kind);
+    // tcdrain, tcflush (TIOCFLUSH with FREAD), and a speed there isn't.
+    kv("tiocdrain", err(sys6(54, s, 0x2000745e, 0, 0, 0, 0)));
+    int what = 1;
+    kv("tiocflush", err(sys6(54, s, 0x80047410, (i64)&what, 0, 0, 0)));
+    t.ospeed = 12345;
+    kv("tiocseta_bad_speed", err(sys6(54, s, 0x80487414, (i64)&t, 0, 0, 0)));
+    // A file is no terminal.
+    i64 f = sys(SYS_open, (i64)"/etc/darwin-probe", 0, 0);
+    kv("tiocgeta_file", err(sys6(54, f, 0x40487413, (i64)&t, 0, 0, 0)));
+    kv("ptygname_file", err(sys6(54, f, 0x40807453, (i64)buf, 0, 0, 0)));
+    sys(SYS_close, f, 0, 0);
+    sys(SYS_close, s, 0, 0);
+    sys(SYS_close, m, 0, 0);
+}
+
 int main(int argc, char **argv, char **envp, char **apple) {
     (void)envp;
     int fails = 0;
@@ -484,6 +599,7 @@ int main(int argc, char **argv, char **envp, char **apple) {
     kv("ulock_wake", r.carry ? (u64)r.x0 : 0);
 
     files();
+    locks_and_ttys();
 
     out("hello from darwin\n");
     (void)hex;

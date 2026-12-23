@@ -26,6 +26,7 @@ pub(super) mod bootstrap;
 mod bsd;
 mod exec;
 mod files;
+mod flock;
 mod ipc;
 mod kqueue;
 mod mach;
@@ -41,6 +42,7 @@ mod signal;
 mod signal_x86;
 mod statfs;
 mod sysctl;
+mod termios;
 mod thread;
 mod wait;
 mod workloop;
@@ -311,9 +313,8 @@ pub(super) enum Post {
     /// `fcntl(F_GETPATH)`: a `readlink` of `/proc/self/fd/N` into `user`
     /// (`MAXPATHLEN` bytes), NUL-terminated.
     GetPath { user: u64 },
-    /// `ioctl(TIOCGETA)`: a Linux `termios` at `scratch`; a Darwin one for
-    /// `user`.
-    Termios { user: u64 },
+    /// A file call's own conversion ([`files::After`]).
+    After(files::After),
     /// `sigprocmask`: the old Linux mask at `scratch`, a Darwin `sigset_t`
     /// for `user` (0: none wanted).
     SigMask { user: u64, scratch: u64 },
@@ -608,12 +609,7 @@ impl Kernel {
                 }
                 (0, 0, false)
             }
-            Post::Termios { user } => {
-                if mem.write(user, &darwin_termios()).is_err() {
-                    return efault;
-                }
-                (0, 0, false)
-            }
+            Post::After(after) => Self::darwin_after(after, mem),
             Post::SigMask { user, scratch } => {
                 if user != 0 {
                     let Ok(old) = mem.read_u64(scratch) else {
@@ -949,34 +945,6 @@ fn describe(nr: u64, x0: u64) -> (&'static str, String) {
     let n = if nr == 0 { x0 } else { nr };
     let name = abi::sys::name(n).map_or_else(|| format!("syscall_{n}"), str::to_lowercase);
     ("bsd", name)
-}
-
-/// A Darwin `struct termios` for a terminal in its usual cooked mode:
-/// `c_iflag` `ICRNL|IXON`, `c_oflag` `OPOST|ONLCR`, `c_cflag` `CS8|CREAD`,
-/// `c_lflag` `ECHO|ECHOE|ECHOK|ICANON|ISIG|IEXTEN`, the usual control
-/// characters, 38400 baud. (The terminal's real modes come with the tty
-/// work: docs/darwin.md.)
-fn darwin_termios() -> [u8; 72] {
-    let mut t = [0u8; 72];
-    let flags: [u64; 4] = [
-        0x100 | 0x200,
-        0x1 | 0x2,
-        0x300 | 0x800,
-        0x8 | 0x2 | 0x4 | 0x100 | 0x80 | 0x400,
-    ];
-    for (i, f) in flags.iter().enumerate() {
-        t[i * 8..i * 8 + 8].copy_from_slice(&f.to_le_bytes());
-    }
-    // c_cc[20]: VEOF ^D, VEOL, VEOL2, VERASE ^?, VWERASE ^W, VKILL ^U,
-    // VREPRINT ^R, -, VINTR ^C, VQUIT ^\, VSUSP ^Z, VDSUSP ^Y, VSTART ^Q,
-    // VSTOP ^S, VLNEXT ^V, VDISCARD ^O, VMIN 1, VTIME 0, VSTATUS ^T.
-    let cc: [u8; 20] = [
-        4, 0xff, 0xff, 0x7f, 23, 21, 18, 0, 3, 28, 26, 25, 17, 19, 22, 15, 1, 0, 20, 0,
-    ];
-    t[32..52].copy_from_slice(&cc);
-    t[56..64].copy_from_slice(&38400u64.to_le_bytes());
-    t[64..72].copy_from_slice(&38400u64.to_le_bytes());
-    t
 }
 
 #[cfg(test)]

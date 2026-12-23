@@ -408,6 +408,39 @@ fn darwin_programs_run_on_rsemu() {
         "mkfifo=0",
         "mkfifo_mode=4516", // S_IFIFO | 0644
         "gettid=3",         // ESRCH
+        // fcntl's structures.
+        "ofd_setlk=0",
+        "ofd_setlk_conflict=35", // EAGAIN
+        "ofd_getlk=1",
+        "ofd_unlock=0",
+        "ofd_setlk_free=0",
+        "setlk=0",
+        "getlk_free=1",
+        "setlk_bad_type=22",
+        "preallocate=1",
+        "preallocate_bad_mode=22",
+        "getpath_pipe=9", // EBADF
+        // A pseudo-terminal and its termios.
+        "ptmx=1",
+        "ptygrant=0",
+        "ptyunlk=0",
+        "ptygname=1",
+        "pty_slave=1",
+        "tiocgeta=0",
+        "termios_cooked=1",
+        "termios_cc=1",
+        "termios_speed=1",
+        "tiocseta=0",
+        "termios_raw=1",
+        "pty_raw_read=1",
+        "tiocswinsz=0",
+        "tiocgwinsz=24080",
+        "fiodtype=3",
+        "tiocdrain=0",
+        "tiocflush=0",
+        "tiocseta_bad_speed=22",
+        "tiocgeta_file=25", // ENOTTY
+        "ptygname_file=25",
         "hello from darwin",
     ];
     let lines: Vec<&str> = out.lines().collect();
