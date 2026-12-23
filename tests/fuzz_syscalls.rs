@@ -48,7 +48,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use fuzz_common::machine::{
-    Config, HOLE, Machine, Op, PUMPS, Ran, Replay, SCRATCH, Script, What, numbers, reproducer,
+    Config, HOLE, Machine, Op, PUMPS, Ran, Replay, SCRATCH, SCRATCH_LEN, Script, What, numbers,
+    reproducer,
 };
 use fuzz_common::sysgen::Gen;
 use fuzz_common::{Failure, arm, drive, minimize, panics, panics_quietly, place, seen};
@@ -1056,6 +1057,75 @@ fn a_structure_at_the_top_of_the_address_space_is_efault() {
             ),
             EFAULT
         );
+    }
+}
+
+/// `getrandom` answers what it wrote before a page it can't write, `EFAULT`
+/// only with nothing written or a buffer outside the address space
+/// (`get_random_bytes_user`: `ret ? ret : -EFAULT`). All of it was made in
+/// host memory first, 32 MiB a call, and a fault part-way was `EFAULT`.
+#[test]
+fn getrandom_answers_what_it_wrote_before_a_hole() {
+    for cfg in [X64, A64] {
+        // One page of its own, with nothing after it.
+        let page = 0x6000_0000u64;
+        let map = sys(cfg, "Mmap", [page, 0x2000, 3, 0x32, HUGE, 0]);
+        let cut = sys(cfg, "Munmap", [page + 0x1000, 0x1000, 0, 0, 0, 0]);
+        let rets = took(
+            cfg,
+            &[
+                map,
+                cut,
+                sys(cfg, "Getrandom", [page + 0x1000 - 100, 300, 0, 0, 0, 0]),
+                sys(cfg, "Getrandom", [page + 0x1000, 16, 0, 0, 0, 0]),
+                sys(cfg, "Getrandom", [WILD, 16, 0, 0, 0, 0]),
+                sys(cfg, "Getrandom", [page, 0, 0, 0, 0, 0]),
+                // More than a piece of it, over the scratch pages and on
+                // into what follows them or not: what was written.
+                sys(cfg, "Getrandom", [SCRATCH, SCRATCH_LEN, 0, 0, 0, 0]),
+            ],
+        );
+        assert_eq!(rets[0], page as i64, "{cfg:?}");
+        assert_eq!(rets[1..6], [0, 100, EFAULT, EFAULT, 0], "{cfg:?}");
+        assert_eq!(rets[6], SCRATCH_LEN as i64, "{cfg:?}");
+    }
+}
+
+/// `process_vm_readv` and `process_vm_writev` move at most `MAX_RW_COUNT`
+/// a call, the local vector being imported as any I/O's is (`import_iovec`
+/// in mm/process_vm_access.c): a length below zero is `EINVAL`, a segment
+/// outside the address space `EFAULT`. A call copied what its vectors
+/// said, a page at a time: of a reservation, as long as the guest cared
+/// to make it.
+#[test]
+fn process_vm_calls_move_no_more_than_a_read_does() {
+    const MAX_RW_COUNT: i64 = 0x7fff_f000;
+    for cfg in [X64, A64] {
+        // A reservation to read zeros from, nothing of it touched, and two
+        // megabytes to read them into, 1024 times over: 2 GiB in all.
+        let (from, len) = (RESERVED, 64 * GIGABYTE);
+        let (to, piece) = (0x6000_0000u64, 2u64 << 20);
+        let local: Vec<u8> = (0..1024)
+            .flat_map(|_| [to, piece])
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        let remote = [from, len].map(u64::to_le_bytes).concat();
+        let (lv, rv) = (SCRATCH + 0x1000, SCRATCH);
+        let rets = took(
+            cfg,
+            &[
+                sys(cfg, "Mmap", [from, len, 3, 0x4032, HUGE, 0]),
+                sys(cfg, "Mmap", [to, piece, 3, 0x32, HUGE, 0]),
+                sys(cfg, "ProcessVmReadv", [1, lv, 1024, rv, 1, 0])
+                    .poke(rv, &remote)
+                    .poke(lv, &local),
+                sys(cfg, "ProcessVmReadv", [1, lv, 1, rv, 1, 0])
+                    .poke(lv, &[WILD, 16].map(u64::to_le_bytes).concat()),
+                sys(cfg, "ProcessVmWritev", [1, lv, 1, rv, 1, 0])
+                    .poke(lv, &[to, HUGE].map(u64::to_le_bytes).concat()),
+            ],
+        );
+        assert_eq!(rets[2..], [MAX_RW_COUNT, EFAULT, EINVAL], "{cfg:?}");
     }
 }
 

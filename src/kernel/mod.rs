@@ -10701,9 +10701,19 @@ impl Kernel {
                     match punched {
                         Ok(()) => {}
                         Err(e) if e.raw_os_error() == Some(95) => {
-                            let zeros = vec![0u8; (zero_end - offset) as usize];
-                            if let Err(e) = self.vfs_write(vfs, &path, offset, &zeros) {
-                                return io_errno(&e);
+                            // A megabyte of zeros at a time: the range is
+                            // as long as the file, which a sparse one makes
+                            // any length for nothing, and it was all made
+                            // in host memory first.
+                            const PIECE: u64 = 1 << 20;
+                            let zeros = vec![0u8; (zero_end - offset).min(PIECE) as usize];
+                            let mut at = offset;
+                            while at < zero_end {
+                                let n = (zero_end - at).min(PIECE) as usize;
+                                if let Err(e) = self.vfs_write(vfs, &path, at, &zeros[..n]) {
+                                    return io_errno(&e);
+                                }
+                                at += n as u64;
                             }
                         }
                         Err(e) => return io_errno(&e),
@@ -11061,24 +11071,33 @@ impl Kernel {
                 Err(e) => io_errno(&e),
             };
         }
-        let mut data = Vec::new();
-        if data.try_reserve_exact(attrs.size as usize).is_err() {
-            return err(Errno::ENOSPC);
-        }
-        data.resize(attrs.size as usize, 0);
-        if vfs.read_at(&old_abs, 0, &mut data).is_err() {
-            return err(Errno::EIO);
-        }
+        // (A megabyte at a time: the file is as long as it says, which a
+        // sparse one is for nothing, and all of it was read into host
+        // memory first.)
         if let Err(e) = vfs.create(&new_abs, attrs.mode & 0o7777) {
             return io_errno(&e);
         }
-        match vfs.write_at(&new_abs, 0, &data) {
-            Ok(_) => {
-                self.fsn_linked(vfs, &old_abs, &new_abs);
-                0
+        const PIECE: u64 = 1 << 20;
+        let mut data = vec![0u8; attrs.size.min(PIECE) as usize];
+        let mut at = 0;
+        while at < attrs.size {
+            let want = (attrs.size - at).min(PIECE) as usize;
+            let n = match vfs.read_at(&old_abs, at, &mut data[..want]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = vfs.unlink(&new_abs);
+                    return err(Errno::EIO);
+                }
+            };
+            if let Err(e) = vfs.write_at(&new_abs, at, &data[..n]) {
+                let _ = vfs.unlink(&new_abs);
+                return io_errno(&e);
             }
-            Err(e) => io_errno(&e),
+            at += n as u64;
         }
+        self.fsn_linked(vfs, &old_abs, &new_abs);
+        0
     }
 
     /// Fill the segments of a vector in turn with `read(base, len)` until
@@ -14107,21 +14126,27 @@ impl Kernel {
             // over the front; the tail past EOF stays zero, as mmap requires.
             // Only the file's bytes need a host buffer; the mapping's pages
             // past EOF are already zero.
+            // (A megabyte of it at a time: all of what the node says its
+            // size is was a host buffer first.)
+            const PIECE: u64 = 1 << 20;
             let file_len = vfs.stat(&path).map_or(0, |a| a.size.saturating_sub(offset));
-            let mut data = vec![0u8; len.min(file_len) as usize];
-            let mut got = 0usize;
-            while got < data.len() {
-                match vfs.read_at(&path, offset + got as u64, &mut data[got..]) {
-                    Ok(n) if n > 0 => got += n,
+            let want = len.min(file_len);
+            let mut data = vec![0u8; want.min(PIECE) as usize];
+            let mut got = 0u64;
+            while got < want {
+                let piece = &mut data[..(want - got).min(PIECE) as usize];
+                let n = match vfs.read_at(&path, offset + got, piece) {
+                    Ok(n) if n > 0 => n,
                     _ => break, // EOF or read error: leave the rest zero-filled
+                };
+                // A private mapping snapshots the file as a reader would see it.
+                self.pc_after_read(vfs, &path, offset + got, &mut piece[..n]);
+                // write_init bypasses page protection, so a read/exec-only mapping
+                // (the common code-segment case) is still populated correctly.
+                if mem.write_init(base + got, &piece[..n]).is_err() {
+                    return err(Errno::ENOMEM);
                 }
-            }
-            // A private mapping snapshots the file as a reader would see it.
-            self.pc_after_read(vfs, &path, offset, &mut data[..got]);
-            // write_init bypasses page protection, so a read/exec-only mapping
-            // (the common code-segment case) is still populated correctly.
-            if mem.write_init(base, &data).is_err() {
-                return err(Errno::ENOMEM);
+                got += n as u64;
             }
         }
         base as i64
@@ -14482,14 +14507,51 @@ impl Kernel {
         {
             return err(Errno::EINVAL);
         }
-        // Linux returns at most 32 MiB - 1 per call.
-        let len = len.min((1 << 25) - 1);
-        let mut out = vec![0u8; len as usize];
-        crate::entropy::fill(&mut out);
-        if mem.write(buf, &out).is_err() {
+        // At most 32 MiB - 1 a call, as Linux returned for years (now
+        // MAX_RW_COUNT, less at a signal: a caller of more than 256 bytes
+        // loops either way), made and copied a piece at a time as
+        // `get_random_bytes_user` (drivers/char/random.c) does a block at a
+        // time: what was written before a page that can't be is the count,
+        // EFAULT with nothing written or a buffer outside the address space
+        // (`import_ubuf`). The whole of it was made in host memory first,
+        // and a fault part-way was EFAULT.
+        let len = len.min((1 << 25) - 1) as usize;
+        if !uio::access_ok(mem, buf, len as u64) {
             return err(Errno::EFAULT);
         }
-        len as i64
+        let (mut small, mut large) = ([0u8; 256], Vec::new());
+        let piece: &mut [u8] = if len <= small.len() {
+            &mut small
+        } else {
+            large.resize(len.min(uio::PIECE), 0);
+            &mut large
+        };
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(piece.len());
+            crate::entropy::fill(&mut piece[..n]);
+            let at = buf + done as u64;
+            if mem.write(at, &piece[..n]).is_ok() {
+                done += n;
+                continue;
+            }
+            // Up to the page that can't be written.
+            let mut m = 0;
+            while m < n {
+                let to = at + m as u64;
+                let step = ((PAGE_SIZE - to % PAGE_SIZE) as usize).min(n - m);
+                if mem.write(to, &piece[m..m + step]).is_err() {
+                    break;
+                }
+                m += step;
+            }
+            done += m;
+            break;
+        }
+        if done == 0 && len != 0 {
+            return err(Errno::EFAULT);
+        }
+        done as i64
     }
 
     /// `uname(buf)`.

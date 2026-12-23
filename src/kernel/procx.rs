@@ -328,9 +328,19 @@ impl Kernel {
         if flags != 0 {
             return err(Errno::EINVAL);
         }
-        let (local, remote) = match (read_iovs(mem, liov, lcnt), read_iovs(mem, riov, rcnt)) {
-            (Ok(l), Ok(r)) => (l, r),
-            (Err(e), _) | (_, Err(e)) => return e,
+        // The local vector is imported as any I/O's is (`import_iovec` in
+        // mm/process_vm_access.c): at most MAX_RW_COUNT in all, which is
+        // what bounds the call, for the remote one's lengths are not cut
+        // (`iovec_from_user`). Neither was, and one call copied what two
+        // address spaces hold a page at a time, however much that is.
+        let local = match super::uio::IoVec::import(mem, liov, lcnt) {
+            Ok(l) => l,
+            Err(e) => return e,
+        };
+        let local = local.segs();
+        let remote = match read_iovs(mem, riov, rcnt) {
+            Ok(r) => r,
+            Err(e) => return e,
         };
         let Some(p) = find_proc(sh, cx, pid) else {
             return err(Errno::ESRCH);
@@ -344,7 +354,7 @@ impl Kernel {
         let mm = p.mm;
         // Same address space: both sides are `mem`.
         if mm == cx.cur.mm {
-            return copy_streams(mem, None, &local, &remote, write);
+            return copy_streams(mem, None, local, &remote, write);
         }
         let Some(space) = sh.spaces.get(mm) else {
             return err(Errno::ESRCH);
@@ -353,7 +363,7 @@ impl Kernel {
             cx.retry_busy();
             return 0;
         };
-        copy_streams(mem, Some(&mut other), &local, &remote, write)
+        copy_streams(mem, Some(&mut other), local, &remote, write)
     }
 
     /// `process_madvise(pidfd, iovec, vlen, advice, flags)`: advise another
@@ -556,6 +566,10 @@ impl Kernel {
         if count == 0 {
             return 0;
         }
+        // (No more a call than any read or write moves: `rw_verify_area`,
+        // fs/read_write.c. The count was taken as it came, and a page at a
+        // time of a reservation is as long a walk as the count says.)
+        let count = count.min(super::MAX_RW_COUNT);
         if mm == cx.cur.mm && pid == cx.cur.tgid {
             return mem_copy(mem, None, at, buf, count, write);
         }
@@ -634,6 +648,8 @@ fn copy_streams(
 ) -> i64 {
     let (mut li, mut loff, mut ri, mut roff) = (0usize, 0u64, 0usize, 0u64);
     let mut total = 0i64;
+    // One buffer for the call, as large as its largest piece.
+    let mut data = Vec::new();
     while li < local.len() && ri < remote.len() {
         let (lb, ll) = local[li];
         let (rb, rl) = remote[ri];
@@ -654,24 +670,28 @@ fn copy_streams(
             (rb + roff, lb + loff)
         };
         // Read the source side.
-        let data = if write {
-            local_mem.read_vec(src_addr, n)
+        if data.len() < n {
+            data.resize(n, 0);
+        }
+        let data = &mut data[..n];
+        let read = if write {
+            local_mem.read(src_addr, data)
         } else {
             match remote_mem.as_deref() {
-                Some(r) => r.read_vec(src_addr, n),
-                None => local_mem.read_vec(src_addr, n),
+                Some(r) => r.read(src_addr, data),
+                None => local_mem.read(src_addr, data),
             }
         };
-        let Ok(data) = data else {
+        if read.is_err() {
             return if total > 0 { total } else { err(Errno::EFAULT) };
-        };
+        }
         let wrote = if write {
             match remote_mem.as_deref_mut() {
-                Some(r) => r.write(dst_addr, &data),
-                None => local_mem.write(dst_addr, &data),
+                Some(r) => r.write(dst_addr, data),
+                None => local_mem.write(dst_addr, data),
             }
         } else {
-            local_mem.write(dst_addr, &data)
+            local_mem.write(dst_addr, data)
         };
         if wrote.is_err() {
             return if total > 0 { total } else { err(Errno::EFAULT) };
