@@ -1199,7 +1199,7 @@ impl Kernel {
 /// `-ERESTARTSYS`: restart unless a handler without `SA_RESTART` runs.
 const ERESTARTSYS: i64 = 512;
 /// `-ERESTARTNOINTR`: always restart.
-const ERESTARTNOINTR: i64 = 513;
+pub(super) const ERESTARTNOINTR: i64 = 513;
 /// `-ERESTARTNOHAND`: restart unless a handler runs.
 pub(super) const ERESTARTNOHAND: i64 = 514;
 /// `-ERESTART_RESTARTBLOCK`: through `restart_syscall` unless a handler runs.

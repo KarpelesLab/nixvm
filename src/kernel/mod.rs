@@ -4403,6 +4403,9 @@ impl Kernel {
                     let done = std::mem::take(&mut cx.cur.io_progress);
                     ret = if done > 0 {
                         done as i64
+                    } else if cx.yield_now {
+                        // (A call only retried: see below.)
+                        -signal::ERESTARTNOINTR
                     } else {
                         signal::interrupted_code(sys, cx.restartable)
                     };
@@ -4427,9 +4430,16 @@ impl Kernel {
                     // (Restarted, the handler's own writes took the count
                     // for theirs and skipped as much of their data.)
                     let done = std::mem::take(&mut cx.cur.io_progress);
+                    // (A call that only waits for another CPU to let go of
+                    // what it needs, to run again at once (`retry_busy`),
+                    // isn't waiting for anything a signal could interrupt:
+                    // it runs again after the handler whatever `SA_RESTART`
+                    // says, as Linux's `-ERESTARTNOINTR` does. Such a call
+                    // may be one that never fails with `EINTR`, like
+                    // `waitpid(WNOHANG)`.)
                     if done == 0
-                        && cx.cur.handlers.get(sig).flags & SA_RESTART != 0
-                        && cx.restartable
+                        && (cx.yield_now
+                            || (cx.cur.handlers.get(sig).flags & SA_RESTART != 0 && cx.restartable))
                     {
                         // Re-run the `syscall` once the handler returns; the
                         // re-run re-establishes any wait bookkeeping (e.g. a
@@ -8712,6 +8722,7 @@ impl Kernel {
         let wanted =
             |p: &ProcInfo| -> bool { group.contains(&p.ppid) && !p.is_thread && matches_pid(p) };
         let mut zombie = None;
+        let mut leaving = false; // a dead child a CPU hasn't let go of yet
         let mut stopped = None; // (pid, stop signal) — an unreported stop
         let mut continued = None; // pid of a continued child
         let mut has_child = false;
@@ -8724,14 +8735,17 @@ impl Kernel {
                     // worker that hasn't given its vcpu back: see
                     // [`Process::settled`]) isn't reapable yet: reaping it
                     // frees its slot, which its check-in would then take back
-                    // from whatever was forked into it. Nor is one whose
-                    // tracer hasn't yet heard of its exit.
+                    // from whatever was forked into it. It is in a moment
+                    // (`leaving`). Nor is one whose tracer hasn't yet heard
+                    // of its exit.
                     RunState::Zombie(code)
-                        if zombie.is_none()
-                            && p.settled()
-                            && (p.info.tracer() == 0 || p.info.tracer() == cur) =>
+                        if zombie.is_none() && (p.info.tracer() == 0 || p.info.tracer() == cur) =>
                     {
-                        zombie = Some((p.info.pid, code, p.info.reaped_cpu_ns()));
+                        if p.settled() {
+                            zombie = Some((p.info.pid, code, p.info.reaped_cpu_ns()));
+                        } else {
+                            leaving = true;
+                        }
                     }
                     RunState::Stopped(sig) if !p.info.stop_reported && stopped.is_none() => {
                         stopped = Some((p.info.pid, sig));
@@ -8810,10 +8824,27 @@ impl Kernel {
         if !has_child {
             return err(Errno::ECHILD);
         }
+        if leaving {
+            return Self::wait_for_leaving_child(cx);
+        }
         if options & WNOHANG != 0 {
             return 0;
         }
         cx.block = true; // wait for a child to exit / stop / continue
+        0
+    }
+
+    /// A child the caller waits for is dead, and its parent has been told
+    /// (`SIGCHLD`, a blocked wait ended), but the CPU it died on hasn't let
+    /// go of it yet (see [`Process::settled`]): the wait runs again as soon
+    /// as it can, and finds it then — `WNOHANG` or not. Linux tells the
+    /// parent as the child becomes waitable, so what the parent asks then
+    /// finds it; told "no child has changed state" instead, a parent that
+    /// asks once per `SIGCHLD` (coreutils' `timeout` in `sigsuspend`, the
+    /// child watchers of .NET and libuv) never asked again, and waited for
+    /// ever for a child that was long dead.
+    fn wait_for_leaving_child(cx: &mut ServiceCtx) -> i64 {
+        cx.retry_busy();
         0
     }
 
@@ -8873,6 +8904,7 @@ impl Kernel {
             _ => false,
         };
         let mut zombie = None;
+        let mut leaving = false; // a dead child a CPU hasn't let go of yet
         let mut stopped = None; // (pid, stop signal)
         let mut continued = None; // pid
         let mut has_child = false;
@@ -8881,15 +8913,19 @@ impl Kernel {
             if group.contains(&p.info.ppid) && !p.info.is_thread && matches_id(&p.info) {
                 has_child = true;
                 match p.info.run {
-                    // (Not one still finishing its exit on another CPU, nor one
-                    // whose tracer hasn't heard of it yet: see wait4.)
+                    // (Not one still finishing its exit on another CPU, which
+                    // is waited for, nor one whose tracer hasn't heard of it
+                    // yet: see wait4.)
                     RunState::Zombie(code)
                         if zombie.is_none()
                             && options & WEXITED != 0
-                            && p.settled()
                             && (p.info.tracer() == 0 || p.info.tracer() == cur) =>
                     {
-                        zombie = Some((p.info.pid, code, p.info.reaped_cpu_ns()));
+                        if p.settled() {
+                            zombie = Some((p.info.pid, code, p.info.reaped_cpu_ns()));
+                        } else {
+                            leaving = true;
+                        }
                     }
                     RunState::Stopped(sig) if !p.info.stop_reported && stopped.is_none() => {
                         stopped = Some((p.info.pid, sig));
@@ -8992,6 +9028,9 @@ impl Kernel {
         }
         if !has_child {
             return err(Errno::ECHILD);
+        }
+        if leaving {
+            return Self::wait_for_leaving_child(cx);
         }
         if options & WNOHANG != 0 {
             // Nothing waitable: Linux zeroes the siginfo (callers tell "no
@@ -17517,6 +17556,70 @@ mod tests {
         );
         assert_eq!(reaped, 2);
         // WIFEXITED status: (code & 0xff) << 8
+        assert_eq!(mem.read_u32(ws).unwrap(), 7 << 8);
+    }
+
+    /// A dead child still out on the CPU it died on (no vcpu back in its
+    /// slot yet) isn't reaped from under that CPU, nor is its parent told
+    /// there is none to reap: the wait runs again, `WNOHANG` or not, and
+    /// finds it once the CPU has let go.
+    #[test]
+    fn a_wait_for_a_dead_child_still_on_its_cpu_runs_again_and_finds_it() {
+        let (k, mut mem, mut v, mut cx) = setup();
+        let child = call(
+            &k,
+            &mut cx,
+            &mut mem,
+            &mut v,
+            Sysno::Clone,
+            [0x11, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(child, 2);
+        let slot = |k: &Kernel, f: &mut dyn FnMut(&mut Process)| {
+            let mut sh = k.shared.lock().unwrap();
+            f(sh.procs
+                .iter_mut()
+                .flatten()
+                .find(|p| p.info.pid == 2)
+                .unwrap());
+        };
+        // Dead, and dispatched to a CPU that hasn't given its vcpu back.
+        let mut out = None;
+        slot(&k, &mut |p| {
+            p.info.run = RunState::Zombie(ExitCause::Exited(7));
+            out = p.vcpu.take();
+        });
+        const WNOHANG: u64 = 1;
+        const WEXITED: u64 = 4;
+        let (ws, si) = (0x1_0000, 0x1_0100);
+        for wait in [
+            (Sysno::Wait4, [child as u64, ws, WNOHANG, 0, 0, 0]),
+            (Sysno::Wait4, [child as u64, ws, 0, 0, 0, 0]),
+            (
+                Sysno::Waitid,
+                [1, child as u64, si, WEXITED | WNOHANG, 0, 0],
+            ),
+        ] {
+            cx.block = false;
+            cx.yield_now = false;
+            call(&k, &mut cx, &mut mem, &mut v, wait.0, wait.1);
+            assert!(cx.block && cx.yield_now, "{:?} runs again", wait.0);
+            assert_eq!(k.shared.lock().unwrap().procs.iter().flatten().count(), 1);
+        }
+        // Its CPU has let go: found, by the call that said not to wait.
+        slot(&k, &mut |p| p.vcpu = out.take());
+        cx.block = false;
+        cx.yield_now = false;
+        let reaped = call(
+            &k,
+            &mut cx,
+            &mut mem,
+            &mut v,
+            Sysno::Wait4,
+            [child as u64, ws, WNOHANG, 0, 0, 0],
+        );
+        assert_eq!(reaped, 2);
+        assert!(!cx.block);
         assert_eq!(mem.read_u32(ws).unwrap(), 7 << 8);
     }
 

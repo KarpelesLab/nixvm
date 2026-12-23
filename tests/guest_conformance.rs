@@ -82,6 +82,7 @@ const PROGRAMS: &[&str] = &[
     "fileflags",
     "uio",
     "ranges",
+    "chld_reap",
 ];
 
 /// i386 programs (`gcc -m32 -static`), which the VM runs as ELFCLASS32
@@ -519,6 +520,31 @@ fn threads_trapping_at_once_on_several_cpus_keep_their_frames() {
         for _ in 0..4 {
             let env = [("NIXVM_CPUS", cpus)];
             let out = text(&run(root, "smp_traps", &["1000"], &env, "120"));
+            assert!(
+                out.contains(&format!("ncpus={cpus}")),
+                "NIXVM_CPUS not read:\n{out}"
+            );
+            assert!(
+                out.lines().any(|l| l == "PASS") && !out.contains("FAIL"),
+                "{cpus} CPUs:\n{out}"
+            );
+        }
+    }
+}
+
+/// A parent told of its child's death (`SIGCHLD`) finds it with
+/// `waitpid(WNOHANG)`, also while the child's threads are still on their
+/// way off other CPUs: it was told there was none, 3 or 4 times in 150 on 4
+/// CPUs, and a parent that asks once per `SIGCHLD` (coreutils' `timeout`,
+/// .NET's child watcher under `dotnet run`) then waited for ever. On 2, 4
+/// and 8 CPUs, a few times over.
+#[test]
+fn a_parent_told_of_its_childs_death_finds_it_on_several_cpus() {
+    let Some(root) = built() else { return };
+    for cpus in ["2", "4", "8"] {
+        for _ in 0..3 {
+            let env = [("NIXVM_CPUS", cpus)];
+            let out = text(&run(root, "chld_reap", &[], &env, "120"));
             assert!(
                 out.contains(&format!("ncpus={cpus}")),
                 "NIXVM_CPUS not read:\n{out}"
