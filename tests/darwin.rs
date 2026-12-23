@@ -1211,8 +1211,9 @@ fn a_macos_root_runs_the_command_line_tools() {
 /// directly and as libdispatch sources), `tests/darwin/ports.c` (port
 /// rights handed to children through registered and bootstrap ports,
 /// messages both ways, the port notifications, libdispatch's Mach sources),
-/// and `tests/darwin/events.c` (file and directory changes, fork, exec
-/// and exit), built by the Mac's own clang as
+/// `tests/darwin/events.c` (file and directory changes, fork, exec
+/// and exit) and `tests/darwin/netsrc.c` (libdispatch's sources on
+/// sockets, `getifaddrs`, `getaddrinfo`), built by the Mac's own clang as
 /// arm64e and as arm64 and run against its own root (`NIXVM_DARWIN_ROOT=/`
 /// on a Mac; skipping elsewhere).
 #[test]
@@ -1229,7 +1230,7 @@ fn signals_and_processes_run_on_a_macos_root() {
     }
     let _one = one_at_a_time();
     let dir = TempDir::new("signals");
-    let cases: [(&str, &[&str]); 4] = [
+    let cases: [(&str, &[&str]); 5] = [
         (
             "signals",
             &[
@@ -1292,6 +1293,19 @@ fn signals_and_processes_run_on_a_macos_root() {
                 "dispatch vnode=1",
             ],
         ),
+        (
+            "netsrc",
+            &[
+                "read source fired=1 data=5 read=5 timeout=0",
+                "write source room=1 timeout=0",
+                "eof source fired=2 read=0 timeout=0",
+                "accept source connect=0 pending=1 accepted=1 timeout=0",
+                "getifaddrs lo0=1 inet=1 inet6=1",
+                "getaddrinfo localhost=0 loopback=1",
+                "getaddrinfo unreachable=1 none=1",
+                "done",
+            ],
+        ),
     ];
     for (name, want) in cases {
         let exe = dir.0.join(name);
@@ -1300,7 +1314,9 @@ fn signals_and_processes_run_on_a_macos_root() {
                 .args(["-arch", arch, "-O1", "-o"])
                 .arg(&exe)
                 .arg(src(&format!("{name}.c"))));
-            let (code, out, err) = boot_with(Path::new("/"), &[exe.to_str().unwrap()], 1 << 30);
+            // No network, whatever `NIXVM_NET` says: netsrc.c counts on it.
+            let off = Some(nixvm::Network::None);
+            let (code, out, err) = boot_on(Path::new("/"), &[exe.to_str().unwrap()], 1 << 30, off);
             eprintln!("{name} {arch}: {out}{err}");
             let lines: Vec<&str> = out.lines().collect();
             for w in want {
