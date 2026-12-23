@@ -469,7 +469,13 @@ impl Image {
     /// # Errors
     /// As [`Image::from_archive`].
     pub fn from_dir_for(dir: &std::path::Path, platform: Platform) -> Result<Self, OciError> {
-        load(&|p: &str| std::fs::read(dir.join(p)).ok(), platform)
+        // The names are the image's own word (its manifest's `Layers`, a
+        // digest): one that leaves `dir` is no file of the image.
+        let inside = |p: &str| !p.starts_with('/') && p.split('/').all(|c| c != "..");
+        load(
+            &|p: &str| inside(p).then(|| std::fs::read(dir.join(p)).ok()).flatten(),
+            platform,
+        )
     }
 
     /// Work out the first process: argv (`argv[0]` found on the image's
@@ -746,6 +752,43 @@ mod tests {
             let e = decompress_within(blob, (1 << 20) - 1).unwrap_err();
             assert!(e.to_string().contains("larger than this machine"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_directory_whose_manifest_names_files_outside_it_is_refused() {
+        let outer = std::env::temp_dir().join(format!("nixvm-oci-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outer);
+        let dir = outer.join("img");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A tar next to the image: not the image's to read.
+        let secret = outer.join("secret.tar");
+        std::fs::write(&secret, tar(&[entry("secret", b'0', "", b"s3cret")])).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            config("null", r#"["/bin/sh"]"#, ""),
+        )
+        .unwrap();
+        std::fs::write(dir.join("layer.tar"), rootfs()).unwrap();
+        let manifest = |layer: &str| {
+            let m = format!(
+                r#"[{{"Config":"config.json","Layers":[{}]}}]"#,
+                json::quote(layer)
+            );
+            std::fs::write(dir.join("manifest.json"), m).unwrap();
+            Image::from_dir(&dir, Arch::X86_64)
+        };
+        assert_eq!(manifest("layer.tar").unwrap().layers.len(), 1);
+        for name in [
+            "../secret.tar",
+            "x/../../secret.tar",
+            secret.to_str().unwrap(),
+        ] {
+            let Err(e) = manifest(name) else {
+                panic!("{name} was read");
+            };
+            assert!(e.to_string().contains("has no"), "{name}: {e}");
+        }
+        let _ = std::fs::remove_dir_all(&outer);
     }
 
     #[test]
