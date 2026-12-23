@@ -71,6 +71,10 @@ impl<T: Copy + PartialEq> PageVec<T> {
             self.dirs.resize(self.len.div_ceil(DIR_PAGES), None);
         }
         let default = self.default;
+        // The whole chunks of one fill are one chunk, shared until a page of
+        // it is written: a reservation of the whole address space (a guest
+        // may map it) costs a pointer for every 16 MiB, not a chunk.
+        let mut uniform: Option<Chunk<T>> = None;
         for c in first / CHUNK..=(end - 1) / CHUNK {
             let (lo, hi) = (first.max(c * CHUNK), end.min((c + 1) * CHUNK));
             let whole = hi - lo == CHUNK;
@@ -81,7 +85,8 @@ impl<T: Copy + PartialEq> PageVec<T> {
             let dir = Arc::make_mut(slot.get_or_insert_with(|| Arc::new([const { None }; DIR])));
             let chunk = &mut dir[c % DIR];
             if whole {
-                *chunk = (v != default).then(|| Arc::new([v; CHUNK]));
+                *chunk = (v != default)
+                    .then(|| Arc::clone(uniform.get_or_insert_with(|| Arc::new([v; CHUNK]))));
             } else {
                 let chunk = chunk.get_or_insert_with(|| Arc::new([default; CHUNK]));
                 Arc::make_mut(chunk)[lo % CHUNK..lo % CHUNK + (hi - lo)].fill(v);
@@ -107,6 +112,16 @@ impl<T: Copy + PartialEq> PageVec<T> {
                     None => 0,
                 }
             })
+            .sum()
+    }
+
+    /// How many chunks exist: what the table costs in memory.
+    #[cfg(test)]
+    pub(crate) fn chunks(&self) -> usize {
+        self.dirs
+            .iter()
+            .flatten()
+            .map(|dir| dir.iter().flatten().count())
             .sum()
     }
 
@@ -203,6 +218,30 @@ mod tests {
         assert!(!Arc::ptr_eq(&chunk(&a), &chunk(&b)), "split on write");
         assert_eq!((a[5], a[6]), (1, 0));
         assert_eq!((b[5], b[6]), (1, 2));
+    }
+
+    #[test]
+    fn the_whole_chunks_of_a_fill_are_one_chunk_until_written() {
+        let mut v: PageVec<u8> = PageVec::new(CHUNK * 8, 0);
+        v.fill(CHUNK - 1, 6 * CHUNK + 1, 7);
+        let chunk = |v: &PageVec<u8>, c: usize| v.chunk(c).unwrap().clone();
+        for c in 2..6 {
+            assert!(Arc::ptr_eq(&chunk(&v, 1), &chunk(&v, c)), "chunk {c}");
+        }
+        // (The partial ones at either end are their own.)
+        assert!(!Arc::ptr_eq(&chunk(&v, 0), &chunk(&v, 1)));
+        assert!(!Arc::ptr_eq(&chunk(&v, 6), &chunk(&v, 1)));
+        // A write splits its chunk off, and only it.
+        v[3 * CHUNK + 5] = 9;
+        assert!(!Arc::ptr_eq(&chunk(&v, 3), &chunk(&v, 1)));
+        assert!(Arc::ptr_eq(&chunk(&v, 2), &chunk(&v, 4)));
+        assert_eq!(
+            (v[3 * CHUNK + 5], v[3 * CHUNK + 4], v[2 * CHUNK + 5]),
+            (9, 7, 7)
+        );
+        assert_eq!(v.count(0, CHUNK * 8, 7), 5 * CHUNK + 2 - 1);
+        assert_eq!(v.uniform_chunk(2), Some(7));
+        assert_eq!(v.uniform_chunk(3), None);
     }
 
     #[test]

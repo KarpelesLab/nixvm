@@ -2655,19 +2655,36 @@ impl GuestMemory {
         let (first, last) = self.page_range(start, (end - start) as usize)?;
         let _gone = self.cut_files(first, last + 1);
         let mut fa = lock_fa(&self.fa, self.memcg);
-        for p in first..=last {
-            if self.mapped[p]
-                && let Some(frame) = self.space.unmap(self.page_base(p), &mut fa, &self.phys)
-            {
+        // A range a whole walk at a time, as `map` takes it: a guest may
+        // unmap all of its address space, and that must cost what is mapped
+        // there. A page at a time, it took the host seconds and, a chunk of
+        // each per-page table written for every 16 MiB of the range, a
+        // gigabyte of tables no limit of the guest's counts.
+        let end = last + 1;
+        let mapped = self.mapped.count(first, end, true);
+        if mapped != 0 {
+            let frames = self.space.unmap_range(
+                self.page_base(first),
+                self.page_base(last) + PAGE_SIZE,
+                &mut fa,
+                &self.phys,
+            );
+            for &frame in &frames {
                 fa.free(frame);
-                mark_tlb_dirty!(self); // a present leaf was cleared
             }
-            self.mapped_count -= usize::from(self.mapped[p]);
-            self.mapped[p] = false;
-            self.prot[p] = Prot::NONE;
-            self.file_backed[p] = false;
-            self.shared_anon[p] = false;
-            self.fork_policy.remove(&p);
+            if !frames.is_empty() {
+                mark_tlb_dirty!(self); // present leaves were cleared
+            }
+        }
+        self.mapped_count -= mapped;
+        self.mapped.fill(first, end, false);
+        self.prot.fill(first, end, Prot::NONE);
+        self.file_backed.fill(first, end, false);
+        self.shared_anon.fill(first, end, false);
+        if !self.fork_policy.is_empty() {
+            let tail = self.fork_policy.split_off(&first);
+            self.fork_policy
+                .extend(tail.into_iter().filter(|&(p, _)| p >= end));
         }
         self.locks.remove(first, last + 1);
         drop(fa);
@@ -3779,6 +3796,60 @@ mod tests {
         assert!(m.read_vec(0x1_0000, 1).is_err(), "unmapped is inaccessible");
         m.map(0x1_0000, PAGE_SIZE, Prot::rw()).unwrap();
         assert_eq!(m.read_vec(0x1_0000, 1).unwrap(), vec![0], "remap is zeroed");
+    }
+
+    /// A guest may unmap its whole address space, a terabyte of it. That
+    /// costs what is mapped there: no per-page table grows a chunk for the
+    /// pages that weren't (a gigabyte of them, written a page at a time),
+    /// and what was mapped is gone, its tables' chunks with it.
+    #[test]
+    fn unmap_of_the_whole_address_space_writes_no_tables() {
+        let mut m = GuestMemory::new_split(DEFAULT_GUEST_BASE, DEFAULT_GUEST_VSIZE, 1 << 20);
+        let (lo, hi) = (0x1_0000, 0x80_0000_0000);
+        for at in [lo, hi] {
+            m.map(at, 2 * PAGE_SIZE, Prot::rw()).unwrap();
+            m.write(at, &[0x77]).unwrap();
+        }
+        m.set_locked(lo, PAGE_SIZE, true);
+        let tables = |m: &GuestMemory| {
+            [
+                m.mapped.chunks(),
+                m.prot.chunks(),
+                m.file_backed.chunks(),
+                m.shared_anon.chunks(),
+            ]
+        };
+        assert_eq!(tables(&m)[..2], [2, 2]);
+        let used = |m: &GuestMemory| m.allocator().lock().unwrap().alloc_count();
+        let before = used(&m);
+        let t0 = std::time::Instant::now();
+        m.unmap(DEFAULT_GUEST_BASE, DEFAULT_GUEST_VSIZE).unwrap();
+        assert_eq!(
+            tables(&m),
+            [0; 4],
+            "nothing is mapped: no table holds a chunk"
+        );
+        assert_eq!(m.mapped_bytes(), 0);
+        assert_eq!(m.locked_bytes(), 0);
+        assert!(used(&m) < before, "the pages' frames went back to the pool");
+        for at in [lo, hi] {
+            assert!(m.read_vec(at, 1).is_err(), "{at:#x} is unmapped");
+        }
+        // (A page at a time, this took most of a minute in a debug build.)
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t0.elapsed()
+        );
+        // And a range in the middle takes just its pages.
+        m.map(lo, 4 * PAGE_SIZE, Prot::rw()).unwrap();
+        m.write(lo + 3 * PAGE_SIZE, &[0x55]).unwrap();
+        m.unmap(lo + PAGE_SIZE, 2 * PAGE_SIZE).unwrap();
+        assert_eq!(m.mapped_bytes(), 2 * PAGE_SIZE);
+        assert!(m.read_vec(lo + PAGE_SIZE, 1).is_err());
+        assert!(m.read_vec(lo + 2 * PAGE_SIZE, 1).is_err());
+        assert_eq!(m.read_vec(lo + 3 * PAGE_SIZE, 1).unwrap(), [0x55]);
+        assert_eq!(m.read_vec(lo, 1).unwrap(), [0]);
     }
 
     #[test]

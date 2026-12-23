@@ -1144,3 +1144,20 @@ fn lseek_answers_einval_for_a_position_that_overflows() {
         );
     }
 }
+
+/// `munmap` of nearly all of the address space, which is one call a guest
+/// may make. It took the host a page of the range at a time (most of a
+/// minute in a debug build, with the kernel's lock held) and a gigabyte of
+/// page tables' bookkeeping that no limit counts; it costs what is mapped.
+/// (The memory is checked where it can be measured alone, in
+/// `vcpu::mem`'s `unmap_of_the_whole_address_space_writes_no_tables`.)
+#[test]
+fn munmap_of_the_whole_address_space_is_quick() {
+    for cfg in [X64, A64] {
+        let t0 = std::time::Instant::now();
+        // The fuzzer's call (x86_64, seed 0x6e6978766d30).
+        assert_eq!(one(cfg, "Munmap", [0, 0xff_ff6f_f000, 0, 0, 0, 0]), 0);
+        let took = t0.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+}
