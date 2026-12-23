@@ -1306,3 +1306,37 @@ fn fadvise_refuses_a_negative_length_and_takes_a_range_that_wraps() {
         assert_eq!(rets, [3, EINVAL, 0, 0]);
     }
 }
+
+/// An executable file `path` holding `image`, written by the task and run.
+fn exec_of(cfg: Config, image: &[u8], len: Option<u64>) -> Vec<Op> {
+    let mut ops = vec![
+        sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 0x241, 0o755, 0, 0]).poke(SCRATCH, b"/tmp/e\0"),
+        sys(
+            cfg,
+            "Write",
+            [3, SCRATCH + 0x1000, image.len() as u64, 0, 0, 0],
+        )
+        .poke(SCRATCH + 0x1000, image),
+    ];
+    if let Some(len) = len {
+        ops.push(sys(cfg, "Ftruncate", [3, len, 0, 0, 0, 0]));
+    }
+    ops.push(sys(cfg, "Close", [3, 0, 0, 0, 0, 0]));
+    ops.push(sys(cfg, "Execve", [SCRATCH, 0, 0, 0, 0, 0]));
+    ops
+}
+
+/// A 32-bit image whose segment runs on past where its stack goes
+/// (`p_memsz` of 4 GiB) left less than no room between its break and the
+/// stack, which `execve` halved for the heap (`syscalls_aarch64` seed
+/// 0x18f3f2af5294c2a1). Such an image has no room for a heap to grow.
+#[test]
+fn an_image_that_runs_past_its_stack_is_run_with_no_room_for_a_heap() {
+    for cfg in [X64, A64] {
+        let mut image = fuzz_common::machine::elf(cfg.arch, true);
+        // The second segment's `p_memsz`.
+        image[52 + 32 + 20..][..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let rets = took(cfg, &exec_of(cfg, &image, None));
+        assert_eq!(rets[..3], [3, 0x400, 0], "{cfg:?}");
+    }
+}

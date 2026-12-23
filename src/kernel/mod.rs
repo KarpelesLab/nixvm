@@ -8159,7 +8159,9 @@ impl Kernel {
         // A 64-bit program's pointer-authentication keys are new ones.
         Self::pauth_start(vcpu, &cx.cur, &cx.cur.auxv, !arm32 && !img.compat32);
         cx.cur.sigtramp = 0;
-        let mid = page_down(img.program_break + (img.stack_bottom - img.program_break) / 2);
+        // (An image that runs past where its stack goes has no room to grow.)
+        let room = img.stack_bottom.saturating_sub(img.program_break);
+        let mid = page_down(img.program_break + room / 2);
         mem.heap = crate::vcpu::mem::Heap::new(img.program_break, mid);
         cx.cur.stack_limit = img.stack_bottom; // stack grows down to here on demand
         // Arena top sits a guard gap below the stack (see STACK_GUARD_GAP).
