@@ -895,9 +895,13 @@ What a Darwin program is told, where the kernel has no such thing:
   `SF_ARCHIVED`, …) are stored and read back, and mean nothing to the VM.
   Who may set them is XNU's rule: the file's owner or root, and root alone
   for the `SF_*` ones. A filesystem that keeps no flags (an image, `/dev`,
-  a host directory for any flag its host won't let nixvm's user set there)
-  answers `ENOTSUP`, counted (`Darwin file flags`); setting what a file
-  already has succeeds anywhere.
+  a host directory on a Mac) answers `ENOTSUP`, counted (`Darwin file
+  flags`); setting what a file already has succeeds anywhere. A host
+  directory on a Linux host keeps only the ones an inode flag stands for,
+  as that host file's own flags and by that host's rules (immutable and
+  append-only need its `CAP_LINUX_IMMUTABLE`: `EPERM` without); the others
+  are `ENOTSUP` there. A file of the lower layer (the macOS root itself)
+  reads as having none, whatever it has on the host.
 - **Clones**: `clonefileat`/`fclonefileat` make a copy with a clone's
   semantics. No filesystem here shares blocks between files, so the new
   file is a new inode holding the same bytes, with the source's mode (less

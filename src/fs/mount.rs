@@ -1918,7 +1918,8 @@ impl MountTable {
 
     /// A guest's read of the file at `abs_path`: [`Self::read_at`], and the
     /// file's access time brought up to date the way its mount says
-    /// ([`Self::atime_at`]), in the one lookup.
+    /// (`relatime`; not at all on a read-only mount or with `noatime`, a
+    /// descriptor's `O_NOATIME`), in the one lookup.
     pub fn read_accessed(
         &mut self,
         abs_path: &str,
