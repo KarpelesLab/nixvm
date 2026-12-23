@@ -119,6 +119,15 @@ impl ProcessSnapshots {
     /// failed leaves no file.
     pub(crate) fn finish(&self, kernel: &Kernel, terminal: bool) -> (Vec<ProcessSnapshot>, u64) {
         let results = kernel.process_snapshot_results();
+        // The files that hold a snapshot: one that failed must not take
+        // away the file of another of the same name (a pattern with `%p`
+        // and no `%n`, and a process id used again).
+        let written: Vec<PathBuf> = results
+            .taken
+            .iter()
+            .filter(|(_, r)| r.is_ok())
+            .map(|(f, _)| self.path_for(f))
+            .collect();
         let mut out = Vec::with_capacity(results.taken.len());
         for (failure, result) in results.taken {
             let path = self.path_for(&failure);
@@ -131,7 +140,9 @@ impl ProcessSnapshots {
                 ),
                 Ok(()) => {}
                 Err(e) => {
-                    let _ = std::fs::remove_file(&path);
+                    if !written.contains(&path) {
+                        let _ = std::fs::remove_file(&path);
+                    }
                     if terminal {
                         eprintln!(
                             "nixvm: no snapshot of {}: {e}",

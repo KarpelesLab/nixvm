@@ -599,7 +599,10 @@ struct ProcSnaps {
     /// The one being taken: its process is held until it is.
     in_flight: Option<img::FailureImage>,
     /// Processes (thread-group ids) whose snapshot is taken and that haven't
-    /// come back to end yet: they do so with no second one.
+    /// come back to end yet: they do so with no second one. A process that
+    /// ends some other way first, or becomes another program, is taken off
+    /// ([`Kernel::process_snapshot_over`]): its id may be another process's
+    /// before long.
     released: Vec<i32>,
     results: ProcessSnapshotResults,
 }
@@ -1418,6 +1421,46 @@ impl Kernel {
             .store(true, std::sync::atomic::Ordering::Release);
         self.snap.cv.notify_all();
         true
+    }
+
+    /// Process `tgid` has ended, or has become another program (`execve`),
+    /// whichever way it went: what the snapshots of process failures
+    /// remember of it is dropped. Held for its snapshot, a process comes
+    /// back to end the way it was going to — unless something else ends it
+    /// first: another of its threads killed by a system-call policy or
+    /// exiting the image by `execve`, a tracer's kill. Left marked as
+    /// having had its snapshot, the next process to get its id (or the
+    /// program it became) would fail with none. One whose snapshot was
+    /// still to be taken gets none: it would show a process that is gone,
+    /// or another program, under the failure it was asked for.
+    pub(super) fn process_snapshot_over(&self, tgid: i32) {
+        if !self
+            .snap
+            .procs_on
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let mut st = self.snap.state.lock().unwrap();
+        let st = &mut *st;
+        let Some(ps) = st.procs.as_mut() else {
+            return;
+        };
+        ps.released.retain(|&p| p != tgid);
+        // (Not while it is being written: nothing runs then.)
+        if ps.in_flight.as_ref().is_some_and(|f| f.pid == tgid)
+            && st.request.as_ref().is_some_and(|r| r.process)
+        {
+            // The sink goes unused: its file was never made.
+            st.request = None;
+            let f = ps.in_flight.take().expect("checked");
+            ps.results.taken.push((
+                f,
+                Err(SnapshotError::Busy(
+                    "the process ended another way before it was taken".into(),
+                )),
+            ));
+        }
     }
 
     /// A process failure's trigger: process `tgid` is about to end as
@@ -3987,6 +4030,130 @@ mod tests {
             host_id(&std::env::current_exe().unwrap()),
             Vec::<u64>::new()
         );
+    }
+
+    /// A kernel that snapshots process failures (as `ps` says), and a way
+    /// to make a process of it: its context and its memory.
+    fn failing_processes(
+        ps: &crate::sandbox::ProcessSnapshots,
+    ) -> (
+        Kernel,
+        impl Fn(&Kernel, i32) -> (super::super::ServiceCtx, GuestMemory),
+    ) {
+        let mut mounts = MountTable::new();
+        mounts.mount("/", Box::new(crate::fs::TmpFs::new()));
+        let k = Kernel::new(Arch::X86_64, mounts);
+        ps.install(&k);
+        let process = |k: &Kernel, pid: i32| {
+            let mut cx = super::super::ServiceCtx::default();
+            (cx.cur.pid, cx.cur.tgid, cx.cur.ppid) = (pid, pid, 1);
+            "prog".clone_into(&mut cx.cur.comm);
+            let mut sh = k.shared.lock().unwrap();
+            cx.cur.mm = sh.mmap_areas.len();
+            sh.mmap_areas
+                .push(super::super::Arena::new(0x1_8000, 0x1_5000));
+            (cx, GuestMemory::new(0x1_0000, 16 * PAGE_SIZE))
+        };
+        (k, process)
+    }
+
+    /// The scheduler's side of the request a failing process made, as far
+    /// as its bookkeeping goes: `written` into its sink, and done.
+    fn serve_process_request(k: &Kernel, written: &[u8]) {
+        let mut st = k.snap.state.lock().unwrap();
+        let mut r = st.request.take().expect("a request");
+        assert!(r.process);
+        r.sink.as_mut().unwrap().write_all(written).unwrap();
+        r.sink.as_mut().unwrap().flush().unwrap();
+        st.process_snapshot_done(Ok(()));
+    }
+
+    /// A process held for the snapshot of its failure and then ended some
+    /// other way never comes back to say so. Its id must not stay marked as
+    /// having had its snapshot: the next process to get that id fails with
+    /// one, like any other.
+    #[test]
+    fn a_process_ended_another_way_leaves_its_id_free_for_the_next_failure() {
+        let dir = std::env::temp_dir().join(format!("nixvm-procsnap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ps = crate::sandbox::ProcessSnapshots::new(dir.join("crash-%p.nxs")).limit(8);
+        let (k, process) = failing_processes(&ps);
+        let pending = |k: &Kernel| k.snap.state.lock().unwrap().request.is_some();
+
+        // Process 7 dies of SIGSEGV: held, its snapshot asked for and taken.
+        let (mut cx, mut mem) = process(&k, 7);
+        assert!(k.signal_snapshot_wanted(&cx, 11));
+        serve_process_request(&k, b"first");
+        // Before it comes back to die, something else ends it (a policy's
+        // kill of another of its threads, say): the common end of every
+        // death, with no word to the snapshots' trigger.
+        k.die_of_signal(&mut cx, 9, &mut mem);
+        assert!(matches!(cx.cur.run, RunState::Zombie(_)));
+        // The next process 7 fails in turn: it gets its snapshot. (It
+        // ended "with no second one" before, having had none.)
+        let (mut cx, mut mem) = process(&k, 7);
+        assert!(k.signal_snapshot_wanted(&cx, 11), "a snapshot of its own");
+        assert!(pending(&k));
+        serve_process_request(&k, b"second");
+        // This one comes back, and dies with no second one.
+        assert!(!k.signal_snapshot_wanted(&cx, 11));
+        k.die_of_signal(&mut cx, 11, &mut mem);
+
+        // Process 9 is held, and ended another way before its snapshot is
+        // taken: none is (it would show a process that is gone), and the
+        // run says so.
+        let (mut cx, mut mem) = process(&k, 9);
+        assert!(k.signal_snapshot_wanted(&cx, 11));
+        assert!(pending(&k));
+        k.die_of_signal(&mut cx, 9, &mut mem);
+        assert!(!pending(&k), "its request is dropped");
+        // The next process 9 has its own, into the file of the same name.
+        let (mut cx, mut mem) = process(&k, 9);
+        assert!(k.signal_snapshot_wanted(&cx, 11));
+        serve_process_request(&k, b"of the second 9");
+        assert!(!k.signal_snapshot_wanted(&cx, 11));
+        k.die_of_signal(&mut cx, 11, &mut mem);
+
+        // A program that goes on as another (`execve` by another thread
+        // than the one held) is no longer the one that had its snapshot.
+        let (mut cx, mut mem) = process(&k, 11);
+        assert!(k.signal_snapshot_wanted(&cx, 11));
+        serve_process_request(&k, b"eleven");
+        k.process_snapshot_over(11);
+        assert!(k.signal_snapshot_wanted(&cx, 6), "the new program's own");
+        serve_process_request(&k, b"eleven again");
+        assert!(!k.signal_snapshot_wanted(&cx, 6));
+        k.die_of_signal(&mut cx, 6, &mut mem);
+
+        let (taken, skipped) = ps.finish(&k, false);
+        let said: Vec<(i32, u32, bool)> = taken
+            .iter()
+            .map(|t| (t.failure.pid, t.failure.seq, t.result.is_ok()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (7, 1, true),
+                (7, 2, true),
+                (9, 3, false),
+                (9, 4, true),
+                (11, 5, true),
+                (11, 6, true)
+            ]
+        );
+        assert_eq!(skipped, 0);
+        assert!(
+            taken[2]
+                .result
+                .as_ref()
+                .unwrap_err()
+                .contains("another way")
+        );
+        // The snapshot that wasn't taken doesn't take the file of the one
+        // that was, though they have one name.
+        assert_eq!(taken[2].path, taken[3].path);
+        assert_eq!(std::fs::read(&taken[3].path).unwrap(), b"of the second 9");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

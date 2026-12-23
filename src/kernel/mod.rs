@@ -7992,6 +7992,9 @@ impl Kernel {
         // process (Linux's `de_thread`).
         let old_tid = cx.cur.pid;
         Self::de_thread(sh, cx);
+        // A thread of it held as it failed, for the snapshot of that, went
+        // with the others: the program it failed in is no more.
+        self.process_snapshot_over(cx.cur.tgid);
         self.exec_credentials(vfs, cx, abs);
         // execve resets every *caught* signal handler to SIG_DFL — the handler
         // addresses point into the image being replaced, so keeping them would
@@ -8960,6 +8963,9 @@ impl Kernel {
             .any(|p| p.info.tgid == tgid && !matches!(p.info.run, RunState::Zombie(_)))
         {
             self.release_process_locks(sh, tgid);
+            // A snapshot taken (or asked) as it failed is done with, however
+            // it ended in the end.
+            self.process_snapshot_over(tgid);
             // A Darwin process's watchers (`EVFILT_PROC`) see it end.
             #[cfg(feature = "darwin")]
             if let Some(d) = cx.cur.darwin.as_ref() {

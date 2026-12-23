@@ -1036,6 +1036,16 @@ snapshot is being written, another process that fails waits its turn, held
 the same way. The count of snapshots taken starts again after a live
 update (§ 5).
 
+A process is held for its snapshot, not against everything: until the
+machine stops, another of its threads can still end it some other way (a
+system-call policy's kill, an `execve`). A snapshot already taken stands;
+one still to be taken is not taken at all (it would show a process that is
+gone, or another program, under the failure it was asked for), and
+`ProcessSnapshot::result` says the process ended another way first. Either
+way nothing is remembered of it: the next process to get its id, or the
+program it became, fails with a snapshot of its own
+(`a_process_ended_another_way_leaves_its_id_free_for_the_next_failure`).
+
 ### 8.3 Core dumps
 
 `nixvm snapshot core FILE [--pid N] -o CORE [--json]` (library:
