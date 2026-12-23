@@ -79,13 +79,13 @@ impl ProcessSnapshots {
                 Some('n') => out += &f.seq.to_string(),
                 Some('s') => out += &f.signal.unwrap_or(0).to_string(),
                 Some('e') => out.extend(f.comm.chars().map(|c| if c == '/' { '!' } else { c })),
-                Some('%') => out.push('%'),
+                // `%%`, or a `%` that ends the pattern.
+                Some('%') | None => out.push('%'),
                 // Not a letter of ours: as it is.
                 Some(other) => {
                     out.push('%');
                     out.push(other);
                 }
-                None => out.push('%'),
             }
         }
         PathBuf::from(out)

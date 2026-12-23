@@ -89,6 +89,14 @@ nixvm's schedulers already have such points: between two slices every task is
   again (`a_fault_that_kills_pid_1_leaves_a_failure_snapshot`,
   `pid_1_killed_for_memory_leaves_a_failure_snapshot`: every backend, serial
   and SMP).
+  **Any process failing** is held the same three ways when the embedder asks
+  for snapshots of process failures (`Kernel::snapshot_on_process_failure`,
+  `--snapshot-on-process-failure`; § 8.2): its exit call blocks, its fatal
+  signal stays pending, its fault is left on the faulting instruction —
+  where it dies, not where its parent reaps it, because by then nothing of
+  it is left to look at. Every other process carries on meanwhile only as
+  far as the next stop, and the manifest's `failure` (key 30) says which
+  process it was taken for, and why.
 * **From outside** the process: the control socket (§ 5).
 
 A request is *new syscalls blocked* by construction: no task runs user code
@@ -486,6 +494,11 @@ Kernel-level controls for a run:
   the same, only if the run fails (status ≠ 0, a signal, a time limit).
   The manifest's `reason` says which: `exit 3`, `signal 6`,
   `wall-time limit`, `cpu-time limit`.
+* `Kernel::snapshot_on_process_failure(which, limit, open, opts)`: a
+  snapshot as any process fails (§ 8.2), each into the writer `open` makes
+  for it from its `FailureImage`; `Kernel::process_snapshot_results()` says
+  how each went and how many failures were past the limit. Its `reason` is
+  `process 7: signal 11` or `process 7: exit 2`.
 * `RestoreOptions::loopback_only(true)` drops the snapshot's network unless
   a replacement backend is supplied. An explicit `RestoreOptions::egress`
   replaces the saved policy, including any allowlist. See
@@ -505,7 +518,8 @@ ctl.stop()?;
 
 // A failure report: nothing written if the run succeeds.
 Sandbox::builder().snapshot_on_failure("build.nxs")    // or _to(writer)
-    /* … */.execute()?;                         // RunOutcome::snapshot says how it went
+    .snapshot_on_process_failure("crash-%p-%e.nxs")     // any process that crashes (§ 8.2)
+    /* … */.execute()?;                         // RunOutcome::snapshot, ::process_snapshots
 
 // Carry on a snapshot, in this process or another:
 let outcome = Sandbox::restore(reader, RestoreOptions::default().ncpus(2))?
@@ -517,17 +531,24 @@ let outcome = Sandbox::restore(reader, RestoreOptions::default().ncpus(2))?
 `Sandbox::run`/`execute` return `Err(Error::Vcpu(VcpuError::Stopped))` for
 a run stopped from its controller. `nixvm::snapshot::info(reader)`,
 `extract_file(reader, path)`, `report::report(reader)` (processes, threads,
-syscalls, exit statuses, memory, mounts; `Report::to_json`) and
-`report::ls(reader, dir)` read a snapshot without restoring it.
+syscalls, exit statuses, memory, mounts, the failure it was taken for;
+`Report::to_json`) and `report::ls(reader, dir)` read a snapshot without
+restoring it, and `core::write_core(file, &CoreOptions, out)` writes an ELF
+core dump of one of its processes (§ 8.3).
 
 CLI:
 
 ```text
 nixvm run [--snapshot-on-exit FILE] [--snapshot-on-failure FILE]
+          [--snapshot-on-process-failure PATTERN [--snapshot-process-failures crashes|signals|exits]
+           [--snapshot-process-limit N]]
           [--control SOCKET | --control-fd FD] [--cpus N --max-cpus N] [--mem SIZE --max-mem SIZE] ... -- CMD
-nixvm snapshot info [--json] FILE|-             manifest, mounts, process tree (state, syscall
-                                                each waits in, exit status, cwd, cmdline,
-                                                fds, memory, threads)
+nixvm snapshot info [--json] FILE|-             manifest, the process it was taken for and why,
+                                                mounts, process tree (state, syscall each waits
+                                                in, exit status, cwd, cmdline, fds, memory,
+                                                threads)
+nixvm snapshot core FILE [--pid N] -o CORE [--json]
+                                                an ELF core dump of a process, for gdb (§ 8.3)
 nixvm snapshot ls FILE|- GUEST_DIR              a directory of an in-memory fs (tmpfs,
                                                 an overlay's upper)
 nixvm snapshot extract FILE|- GUEST_PATH [OUT]  a file from an in-memory fs
@@ -535,7 +556,7 @@ nixvm snapshot take --control SOCKET [--stop] [--zstd] [--digest] FILE|-
 nixvm ctl --control SOCKET status | snapshot-status | pause | resume | stop | set-cpus N | set-memory SIZE
 nixvm restore [--interp] [--cpus N] [--mem SIZE] [--force] [--verify] [--allow-host NAME]...
               [--no-network] [--control SOCKET | --control-fd FD] [--snapshot-on-exit FILE]
-              [--snapshot-on-failure FILE] FILE|-
+              [--snapshot-on-failure FILE] [--snapshot-on-process-failure PATTERN ...] FILE|-
 ```
 
 **The control socket** is available on both `run` and `restore`.
@@ -840,6 +861,8 @@ naming what it needs.
 
 ## 8. Failure reports (apkg-build)
 
+### 8.1 When the run fails
+
 `SandboxBuilder::snapshot_on_failure(path)` (CLI `--snapshot-on-failure`)
 snapshots the machine when the run fails — PID 1 exits with a status other
 than 0, dies of a signal it doesn't handle, or a wall/CPU time limit ends
@@ -856,6 +879,7 @@ let outcome = Sandbox::builder()
     .shell("cd /build && ./configure && make")
     .wall_time(Duration::from_secs(3600))
     .snapshot_on_failure(&report_path)     // only failures leave one
+    .snapshot_on_process_failure(dir.join("crash-%n-%e-%s.nxs"))   // § 8.2
     .stdout(log.writer()).stderr(log.writer())
     .execute()?;
 if !outcome.success() {
@@ -863,27 +887,182 @@ if !outcome.success() {
     // machine held state snapshots don't cover yet.
     upload(&report_path);
 }
+for crash in &outcome.process_snapshots {  // a compiler that segfaulted, a test that aborted
+    upload(&crash.path);                   // crash.failure: which process, and why
+}
 ```
 
 Then, offline, on any host:
 
 ```text
-nixvm snapshot info build.nxs            # why (exit 2, signal 11, wall-time limit), the process
-                                         # tree: each one's state and the syscall it waits in,
-                                         # exit status, cmdline, cwd, fds, memory; mounts
-nixvm snapshot info --json build.nxs     # the same for tools
+nixvm snapshot info build.nxs            # why (exit 2, signal 11, wall-time limit), which process
+                                         # failed and how, the process tree: each one's state and
+                                         # the syscall it waits in, exit status, cmdline, cwd, fds,
+                                         # memory; mounts
+nixvm snapshot info --json build.nxs     # the same for tools ("failure": {pid, tid, comm, exe,
+                                         # kind, exit_code, signal, signal_name, si_code,
+                                         # fault_addr, fault_pc, seq, summary}, or null)
 nixvm snapshot ls build.nxs /build/src   # what the build left in a directory
 nixvm snapshot extract build.nxs /build/config.log -
+nixvm snapshot core build.nxs -o core    # the failed process as a core dump, for gdb (§ 8.3)
 nixvm restore build.nxs                  # PID 1 exits again (or takes its signal again)
 ```
 
-Limits: a process the out-of-memory killer kills takes its own way out (the
-snapshot is taken when PID 1 then fails because of it); PID 1 dying of a
-fault (`SIGSEGV`, `SIGBUS`, its own out-of-memory kill) is snapshotted on the
-faulting instruction (`snapshot info` prints `fault: PID 1 at <pc>, address
-<addr>`). A `SIGTRAP` (`int3`, a single step) with no debugger isn't: the
-instruction is behind it. Still to do: "snapshot when any process fails" (a hook on `wait`), and
-a core dump (`ELF core`) of a chosen task from a snapshot, for gdb.
+PID 1 dying of a fault (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, its own
+out-of-memory kill) is snapshotted on the faulting instruction. `snapshot
+info` prints the failure in one line —
+`failed:  PID 1 (cc1) killed by signal 11 (SIGSEGV) at 0x401136, address 0x10`
+— from the manifest's `failure` record (`FailureImage`: the process and
+thread, its command and executable, `exit`/`signal`/`fault`/`oom`, the
+status or signal, `si_code`, the faulting address and pc); a snapshot from
+before that record says the same of PID 1 from its `reason`, `exit_code`
+and `fault_addr`/`fault_pc`.
+
+### 8.2 When any process fails
+
+A build's failure is rarely PID 1's: `make` exits 2 because a compiler it
+ran died three levels down, and by the time PID 1 fails that compiler is
+long gone. `SandboxBuilder::snapshot_on_process_failure(pattern)` (CLI
+`--snapshot-on-process-failure PATTERN`, on `nixvm restore` and
+`RestoredSandbox` too) snapshots the whole machine **as any process
+fails**, with the process still there:
+
+* **Where it is taken.** At the death, not at the parent's `wait`: once a
+  process is a zombie its memory and threads are gone, and the point is to
+  look at them. The dying process is held the way PID 1 is (§ 2.1) — its
+  `exit`/`exit_group` blocks, its fatal signal stays pending, a fault stays
+  on the faulting instruction with the registers of the fault — the
+  machine is quiesced, the snapshot written, and the process then goes on
+  to die exactly as it was going to. Its parent sees the same status as
+  without, only later; the run's output and exit status don't change. A
+  thread's `exit` counts only when it is the last thread (the process's
+  exit); one snapshot is taken per process.
+* **Which failures** (`ProcessSnapshots::which`,
+  `--snapshot-process-failures`), least to most:
+  * `crashes` (the default): a fault of its own (`SIGSEGV`, `SIGBUS`,
+    `SIGILL`, `SIGFPE`), its out-of-memory kill, or a signal Linux would
+    dump core for that it doesn't handle (`SIGABRT` from `abort()`,
+    `SIGQUIT`, `SIGSYS`, `SIGXCPU`, `SIGXFSZ`, `SIGTRAP`, and the fault
+    signals sent with `kill`). A script whose commands return 1 all day —
+    `grep`, `test`, every failed `configure` probe — writes nothing.
+  * `signals`: any signal death as well (`SIGTERM`, `SIGKILL`, `SIGPIPE`,
+    …).
+  * `exits`: any exit with a status other than 0 as well. Only with a
+    limit that fits: a `configure` run fails hundreds of probes.
+* **How many** (`ProcessSnapshots::limit`, `--snapshot-process-limit N`,
+  default 4): each one is a snapshot of the whole machine, so a run writes
+  at most that many — the first ones, which are the cause more often than
+  the last. The failures past the limit are counted
+  (`RunOutcome::process_failures_skipped`, a line on stderr from the CLI).
+* **How they are named.** The pattern is a path with `%p` the process id,
+  `%e` its command name (a `/` in it becomes `!`), `%s` the signal (0 for
+  an exit), `%n` the snapshot's number in the run (from 1), `%%` a `%`. A
+  pattern with neither `%p` nor `%n` names one file, and gets one
+  snapshot. The file is made only when a snapshot is taken, and removed
+  if it couldn't be completed. `RunOutcome::process_snapshots` lists each
+  with its path, its `FailureImage` and how the write went; the CLI prints
+  `nixvm: snapshot of PID 7 (cc1, thread 9) killed by signal 11 (SIGSEGV)
+  at 0x401136, address 0x10: crash-1-cc1-11.nxs`.
+* **PID 1** failing is the run failing: with `snapshot_on_failure` or
+  `snapshot_on_exit` set it leaves that snapshot and no second one;
+  without, it leaves a process snapshot like any other process.
+
+The manifest's `reason` is `process 7: signal 11` or `process 7: exit 2`,
+and its `failure` record says the rest. Restored, the process fails the
+same way again (and is snapshotted again if the restore asks for it:
+`a_crashing_process_leaves_a_snapshot_and_a_core_a_debugger_reads`, on KVM,
+on rsemu's x86-64, as an i386 program and on rsemu's aarch64;
+`process_failure_snapshots_are_filtered_and_limited`).
+
+Limits: a `SIGTRAP` of the process's own (`int3`/`brk` with no debugger, a
+single step) isn't held — the instruction is behind it — and neither are a
+cgroup's out-of-memory kill of another process or a seccomp kill: those
+take their own way out and leave no process snapshot (PID 1's failure
+snapshot, if the run then fails, still has what is left). While one
+snapshot is being written, another process that fails waits its turn, held
+the same way. The count of snapshots taken starts again after a live
+update (§ 5).
+
+### 8.3 Core dumps
+
+`nixvm snapshot core FILE [--pid N] -o CORE [--json]` (library:
+`nixvm::snapshot::core::write_core(snapshot, &CoreOptions, out)`) writes an
+ELF core dump of one process of a snapshot — by default the one the
+snapshot was taken for (the manifest's `failure`), else PID 1; `--pid`
+takes any process, or one of its threads — without restoring anything:
+
+```text
+$ nixvm snapshot core crash-1-prog-11.nxs -o core
+core of PID 2 (prog), 4 threads, killed by signal 11 (SIGSEGV): core
+  x86_64, 27 segments, 356 KiB of memory (the file is 368 KiB long, less on disk)
+  executable: /work/prog
+  1912 KiB of file mappings are left to their files (give the debugger the guest's root: `set sysroot`):
+    /usr/lib64/libc.so.6
+$ gdb -ex 'set sysroot /path/to/the/guest/root' prog core
+```
+
+`--json` prints the same for a tool: `pid`, `comm`, `exe`, `machine`,
+`threads` (the first is the one that failed), `signal`, `signal_name`,
+`summary`, `segments`, `memory_bytes`, `file_bytes`, `files`, `size`.
+
+It is the file Linux writes (`fs/binfmt_elf.c`), built from the
+snapshot's records:
+
+* **Notes**, in Linux's order: the first thread's `NT_PRSTATUS` — the
+  thread that failed, on the faulting instruction for a fault —
+  `NT_PRPSINFO`, `NT_SIGINFO` (the signal, `si_code`, the faulting address
+  or the sender; none when the process wasn't dying of a signal),
+  `NT_AUXV`, `NT_FILE`, that thread's floating-point and TLS notes, then
+  each other thread's `NT_PRSTATUS` and its own. Per architecture:
+  x86-64 `NT_PRFPREG` (the `FXSAVE` image) and `NT_X86_XSTATE` (the
+  standard-format `XSAVE` area with `XCR0` where debuggers look for it,
+  when the guest has AVX; the core then ends with `NT_X86_XSAVE_LAYOUT`);
+  i386 the 32-bit `NT_PRSTATUS`, `NT_PRFPREG` (the i387 image),
+  `NT_PRXFPREG`, `NT_X86_XSTATE` and `NT_386_TLS`; aarch64 `NT_PRFPREG`
+  (`user_fpsimd_state`) and `NT_ARM_TLS`.
+* **Memory**: a `PT_LOAD` for each mapping, or each part of one, with the
+  pages the snapshot holds — every private page (the program and its
+  interpreter, which nixvm loads by copy; heap, stacks, pages the process
+  changed in a file it mapped, pages it shares copy-on-write with another
+  process), the pages of shared memory it maps (anonymous, memfd,
+  `/dev/shm`, System V; changed pages of a file's), and the vDSO.
+* **Pages the snapshot doesn't hold are not in the core** (`p_filesz` <
+  `p_memsz`), and there are two kinds. In anonymous memory they are zeros
+  (a snapshot never stores a zero page), which is what a debugger reads
+  there; a run of up to 1 MiB of them between pages the snapshot holds is
+  kept inside the segment's contents as a hole, so a stack or a structure
+  with a zero page in it stays in one piece for tools that read a core by
+  file offset. In a **mapping of a file** they are the file's own pages,
+  which a snapshot keeps by reference (§ 6 Memory): the core leaves them to
+  the file with no contents — what Linux's default `coredump_filter` does
+  with file-backed pages — and names each mapping in `NT_FILE`, so gdb
+  reads them from the file. Give it the guest's root (`set sysroot`, or
+  `set solib-search-path`): it needs the libraries there for their symbols
+  and unwind tables anyway. `nixvm snapshot extract` gets a library or the
+  executable out of the snapshot when it lives on an in-memory filesystem.
+* **A thread waiting in a system call** is shown about to make it: a
+  snapshot keeps it with its pc back on the `syscall` instruction and the
+  call's number and arguments in its registers (§ 2.2), so its backtrace
+  starts in libc's syscall stub like any other.
+* More segments than a program header count holds (65535) use Linux's
+  extended numbering (`PN_XNUM`).
+
+**Refused, by name** (a core that reads wrongly is worse than none; the
+output file is removed): a process that has exited (a zombie: nothing of
+it is left), a process the snapshot doesn't have, **a 32-bit ARM process**
+(its registers are in the snapshot, but no debugger here reads an ARM core
+to check one against, so none is written), CPU state beyond AVX, a
+live-update handoff stream (its pages are in shared RAM, not the stream),
+a snapshot with state from a newer nixvm, and a snapshot whose pages don't
+add up for the process.
+
+Checked with the debuggers themselves (`tests/snapshot_cli.rs`): gdb reads
+the x86-64 and i386 cores of a multi-threaded program that faulted — the
+failing thread first, on the faulting instruction, its backtrace through
+the program's frames, the other threads in their waits, globals, heap and
+`xmm7` as the program left them — and a dynamically linked one through
+libc's frames with `set sysroot`; elfutils' `eu-stack` unwinds every thread
+of the aarch64 core (gdb needs an aarch64 target for that one).
 
 ## 9. The plan: areas and ownership
 
@@ -910,7 +1089,7 @@ past a screen).
 | **x86-compat** | i386 tasks, LDT, vDSO32 (done) | `src/vcpu/{kvm,interp_x86}`, `src/vcpu/vdso32*` |
 | **debug** | ptrace, debug registers | `src/kernel/{ptrace,hwbp}.rs` |
 | **security** | seccomp | `src/kernel/seccomp.rs` |
-| **api** | control socket, `snapshot take`, `restore -` from stdin, Sandbox-level restore, snapshot-on-signal-death/limit, live CPU/memory changes, `snapshot info --json`/`ls` — done (round 2); pre-copy migration: future | `src/bin/nixvm.rs`, `src/sandbox.rs`, `src/sandbox/{control,restore}.rs`, `src/snapshot/report.rs`, `src/kernel/snapshot.rs` (request side), `tests/snapshot_cli.rs` |
+| **api** | control socket, `snapshot take`, `restore -` from stdin, Sandbox-level restore, snapshot-on-signal-death/limit, live CPU/memory changes, `snapshot info --json`/`ls` — done (round 2); snapshots of process failures and ELF core dumps (§ 8.2, § 8.3: `src/sandbox/process_snapshots.rs`, `src/snapshot/core.rs`) — done; pre-copy migration: future | `src/bin/nixvm.rs`, `src/sandbox.rs`, `src/sandbox/{control,restore}.rs`, `src/snapshot/report.rs`, `src/kernel/snapshot.rs` (request side), `tests/snapshot_cli.rs` |
 | **io** | host-blocking reads and writes made re-trapping so a request never waits on the host — stdin done (round 2), stdout/stderr done; egress was non-blocking already | `src/kernel/hostio.rs`, `src/kernel/mod.rs` (stdin) |
 | **format** | zstd codec, digest trailer, fixture v2 (done); a signed trailer, new fixtures as the format grows | `src/snapshot/` |
 

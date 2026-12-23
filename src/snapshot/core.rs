@@ -453,10 +453,21 @@ struct Scan {
 
 /// A run of whole pages at a page boundary, or the snapshot is damaged.
 fn page_run(addr: u64, len: usize) -> Result<u64, CoreError> {
-    if !addr.is_multiple_of(PAGE) || !(len as u64).is_multiple_of(PAGE) {
+    let len = len as u64;
+    if !addr.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) || addr.checked_add(len).is_none() {
         return Err(corrupt("pages not page-aligned"));
     }
-    Ok(len as u64)
+    Ok(len)
+}
+
+/// Where `pages` pages from `start` on end, or the snapshot is damaged (they
+/// don't start at a page, or run off the end of the address space).
+fn end_of(start: u64, pages: u64) -> Result<u64, CoreError> {
+    pages
+        .checked_mul(PAGE)
+        .and_then(|len| start.checked_add(len))
+        .filter(|_| start.is_multiple_of(PAGE))
+        .ok_or_else(|| corrupt("pages off the end of an address space"))
 }
 
 impl Scan {
@@ -698,12 +709,11 @@ fn siginfo(m: Machine, s: &Sig) -> Vec<u8> {
     b.i32(s.errno);
     b.i32(s.code);
     b.align();
-    match s.addr {
-        Some(a) => b.word(a),
-        None => {
-            b.i32(s.pid);
-            b.u32(s.uid);
-        }
+    if let Some(a) = s.addr {
+        b.word(a);
+    } else {
+        b.i32(s.pid);
+        b.u32(s.uid);
     }
     b.b.resize(128, 0);
     b.b
@@ -744,11 +754,12 @@ fn fsave_of(fx: &[u8; 512], cs: u32, ds: u32) -> Vec<u8> {
             3 // empty
         } else {
             let st = &fx[32 + 16 * (i.wrapping_sub(tos) & 7) as usize..][..10];
+            // Valid (0), zero (1), or special (2): an infinity or NaN, a
+            // denormal, an unnormal.
+            let zero = st[..8].iter().all(|&b| b == 0);
             match u16::from_le_bytes([st[8], st[9]]) & 0x7fff {
-                0x7fff => 2,                               // special
-                0 if st[..8].iter().all(|&b| b == 0) => 1, // zero
-                0 => 2,
-                _ if st[7] & 0x80 != 0 => 0, // valid
+                0 if zero => 1,
+                1..0x7fff if st[7] & 0x80 != 0 => 0,
                 _ => 2,
             }
         };
@@ -1145,24 +1156,16 @@ pub fn write_core<R: Read + Seek, W: Write + Seek>(
     // The pages of its own the snapshot holds, and those it holds of what
     // it maps (an object's, a System V segment's) where it has none of its
     // own.
-    let private = Runs::new(
-        scan.pages
-            .iter()
-            .filter(|p| p.0 == t.mm)
-            .map(|&(_, addr, len)| (addr, addr + len))
-            .chain(
-                scan.refs
-                    .iter()
-                    .filter(|r| r.space == t.mm)
-                    .map(|r| (r.addr, r.addr + r.pages * PAGE)),
-            )
-            .collect(),
-    );
+    let mut private: Vec<(u64, u64)> = scan
+        .pages
+        .iter()
+        .filter(|p| p.0 == t.mm)
+        .map(|&(_, addr, len)| (addr, addr + len))
+        .collect();
     let mut refs = Copies::<u32>::default();
     for r in scan.refs.iter().filter(|r| r.space == t.mm) {
-        if !r.addr.is_multiple_of(PAGE) || !r.src_addr.is_multiple_of(PAGE) {
-            return Err(corrupt("pages not page-aligned"));
-        }
+        private.push((r.addr, end_of(r.addr, r.pages)?));
+        end_of(r.src_addr, r.pages)?;
         let c = Span {
             src: r.src_addr,
             len: r.pages * PAGE,
@@ -1171,14 +1174,18 @@ pub fn write_core<R: Read + Seek, W: Write + Seek>(
         refs.add(r.src_space, c);
     }
     refs.finish();
+    let private = Runs::new(private);
     let mut obj_copies = Copies::<u32>::default();
     for v in &vmas {
         if objs.get(v.obj as usize).is_none() {
             return Err(corrupt("a mapping of no object"));
         }
-        for (lo, hi) in private.gaps(v.start, v.start + v.pages * PAGE) {
+        // Its pages in the object, which must be somewhere too.
+        let from = end_of(0, v.pgoff)?;
+        end_of(from, v.pages)?;
+        for (lo, hi) in private.gaps(v.start, end_of(v.start, v.pages)?) {
             let c = Span {
-                src: v.pgoff * PAGE + (lo - v.start),
+                src: from + (lo - v.start),
                 len: hi - lo,
                 dst: lo,
             };
@@ -1190,7 +1197,7 @@ pub fn write_core<R: Read + Seek, W: Write + Seek>(
     let segments = machine.sysv.iter().flat_map(|s| &s.shms);
     for seg in segments {
         for a in seg.attaches.iter().filter(|a| a.space == t.mm) {
-            for (lo, hi) in private.gaps(a.addr, a.addr + seg.pages * PAGE) {
+            for (lo, hi) in private.gaps(a.addr, end_of(a.addr, seg.pages)?) {
                 let c = Span {
                     src: lo - a.addr,
                     len: hi - lo,
@@ -1274,10 +1281,11 @@ pub fn write_core<R: Read + Seek, W: Write + Seek>(
         let mut image = t.space.vdso.0.clone();
         image.resize(image.len().next_multiple_of(PAGE as usize), 0);
         let len = image.len() as u64;
-        if !segs
-            .iter()
-            .any(|s| s.vaddr < va + len && va < s.vaddr + s.memsz)
-        {
+        let end = va
+            .checked_add(len)
+            .filter(|_| va.is_multiple_of(PAGE))
+            .ok_or_else(|| corrupt("a vDSO off the end of the address space"))?;
+        if !segs.iter().any(|s| s.vaddr < end && va < s.vaddr + s.memsz) {
             info.memory_bytes += len;
             segs.push(Seg {
                 vaddr: va,
@@ -1994,6 +2002,12 @@ mod tests {
         assert!(msg(e).contains("chunk kind 9999"));
         s.extra[0].1 = false;
         s.core(&CoreOptions::new()).unwrap();
+
+        // Pages that don't fit in an address space.
+        let mut s = crashed();
+        s.refs[0].pages = u64::MAX / PAGE;
+        let e = refused(&s, &CoreOptions::new());
+        assert!(msg(e).contains("off the end of an address space"));
 
         // A page two records give.
         let mut s = crashed();
