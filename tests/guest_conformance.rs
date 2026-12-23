@@ -81,6 +81,7 @@ const PROGRAMS: &[&str] = &[
     "filetimes",
     "fileflags",
     "uio",
+    "ranges",
 ];
 
 /// i386 programs (`gcc -m32 -static`), which the VM runs as ELFCLASS32

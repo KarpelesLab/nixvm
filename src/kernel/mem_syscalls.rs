@@ -288,6 +288,9 @@ impl Kernel {
     ///   OpenSSL rely on WIPEONFORK so a child never reuses the parent's
     ///   random state).
     ///
+    /// A range with holes gives the advice to what is mapped in it and
+    /// answers `ENOMEM`, as Linux does.
+    ///
     /// Everything else is a hint with nothing to act on in memory that is
     /// never paged out: accepted. `MADV_GUARD_INSTALL` (6.13) is `EINVAL`, as
     /// on kernels without it.
@@ -299,12 +302,6 @@ impl Kernel {
         advice: u64,
         mem: &mut GuestMemory,
     ) -> i64 {
-        const MADV_FREE: u64 = 8;
-        const MADV_REMOVE: u64 = 9;
-        const MADV_DONTFORK: u64 = 10;
-        const MADV_DOFORK: u64 = 11;
-        const MADV_WIPEONFORK: u64 = 18;
-        const MADV_KEEPONFORK: u64 = 19;
         // NORMAL..DONTNEED, FREE..DODUMP, WIPEONFORK..COLLAPSE, HWPOISON,
         // SOFT_OFFLINE.
         let known = matches!(advice, 0..=4 | 8..=25 | 100 | 101);
@@ -323,12 +320,28 @@ impl Kernel {
         else {
             return err(Errno::EINVAL);
         };
-        // Linux refuses advice over a range with holes: an unmapped page
-        // anywhere in it makes the call fail with ENOMEM. musl's allocator
-        // relies on this to detect gaps.
-        if !range_is_mapped(mem, start, end) {
-            return err(Errno::ENOMEM);
+        // Linux gives the advice to each mapping in the range and answers
+        // ENOMEM if any of the range wasn't mapped (`madvise_walk_vmas`,
+        // `mm/madvise.c`: a gap "does not cause the operation to abort").
+        // musl's allocator relies on the error to detect gaps.
+        let holes = !range_is_mapped(mem, start, end);
+        let mut at = start;
+        while let Some(from) = mem.first_mapped(at, end) {
+            let to = mem.first_unmapped(from, end).unwrap_or(end);
+            Self::advise(advice, from, to, mem);
+            at = to;
         }
+        if holes { err(Errno::ENOMEM) } else { 0 }
+    }
+
+    /// Give `advice` to `[start, end)`, all of it mapped.
+    fn advise(advice: u64, start: u64, end: u64, mem: &mut GuestMemory) {
+        const MADV_FREE: u64 = 8;
+        const MADV_REMOVE: u64 = 9;
+        const MADV_DONTFORK: u64 = 10;
+        const MADV_DOFORK: u64 = 11;
+        const MADV_WIPEONFORK: u64 = 18;
+        const MADV_KEEPONFORK: u64 = 19;
         match advice {
             MADV_DONTNEED | MADV_FREE | MADV_REMOVE => {
                 // Private anonymous pages lose their frames and read zeros on
@@ -373,7 +386,6 @@ impl Kernel {
                     }
                     mem.revalidate_files();
                 }
-                0
             }
             MADV_DONTFORK | MADV_DOFORK | MADV_WIPEONFORK | MADV_KEEPONFORK => {
                 let policy = match advice {
@@ -381,12 +393,9 @@ impl Kernel {
                     MADV_WIPEONFORK => crate::vcpu::mem::FORK_WIPE,
                     _ => 0,
                 };
-                match mem.set_fork_policy(start, end - start, policy) {
-                    Ok(()) => 0,
-                    Err(_) => err(Errno::ENOMEM),
-                }
+                let _ = mem.set_fork_policy(start, end - start, policy);
             }
-            _ => 0,
+            _ => {}
         }
     }
 
@@ -833,16 +842,24 @@ mod tests {
     #[test]
     fn madvise_dontneed_over_unmapped_is_enomem() {
         let (k, mut mem, _cx) = setup();
-        // One mapped page followed by an unmapped hole: DONTNEED across both must
-        // fail ENOMEM and touch nothing.
+        // A mapped page, an unmapped hole and another mapped page: DONTNEED
+        // across them answers ENOMEM for the hole, and the pages either
+        // side of it took the advice all the same (`madvise_walk_vmas`).
         mem.map(0x1_0000, PAGE, Prot::rw()).unwrap();
+        mem.map(0x1_2000, PAGE, Prot::rw()).unwrap();
         mem.write_u64(0x1_0000, 0x41).unwrap();
+        mem.write_u64(0x1_2000, 0x42).unwrap();
         assert_eq!(
-            k.sys_madvise(0x1_0000, 2 * PAGE, MADV_DONTNEED, &mut mem),
+            k.sys_madvise(0x1_0000, 3 * PAGE, MADV_DONTNEED, &mut mem),
             err(Errno::ENOMEM),
         );
-        // The mapped page was NOT zeroed (the call discarded nothing).
-        assert_eq!(mem.read_u64(0x1_0000).unwrap(), 0x41);
+        assert_eq!(mem.read_u64(0x1_0000).unwrap(), 0);
+        assert_eq!(mem.read_u64(0x1_2000).unwrap(), 0);
+        // (Nothing mapped at all in it: just the error.)
+        assert_eq!(
+            k.sys_madvise(0x1_4000, 2 * PAGE, MADV_DONTNEED, &mut mem),
+            err(Errno::ENOMEM),
+        );
     }
 
     #[test]
