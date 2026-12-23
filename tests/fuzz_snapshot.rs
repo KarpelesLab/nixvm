@@ -993,3 +993,32 @@ fn extract_refuses_a_file_that_is_mostly_a_hole() {
         assert!(e.to_string().contains("too sparse"), "{e}");
     }
 }
+
+/// `nixvm snapshot info` adds up what a snapshot says its mappings and
+/// shared pages are: a mapping that ends before it starts and a count of
+/// pages that overflows panicked the sums.
+#[test]
+fn a_report_takes_sizes_that_do_not_add_up() {
+    let s = seed("x86_64/0/");
+    let bytes = edited(s, kind::MACHINE, |m: &mut img::MachineImage| {
+        let space = m.spaces[0].as_mut().unwrap();
+        space.regions[0].end = 0x10;
+        let mut more = space.regions[0].clone();
+        (more.start, more.end) = (0, u64::MAX);
+        space.regions.push(more.clone());
+        space.regions.push(more);
+    });
+    assert!(report::report(&bytes[..]).is_ok());
+    let s = seeds()
+        .iter()
+        .find(|s| s.pieces.iter().any(|p| p.kind == kind::PAGE_REFS))
+        .expect("a snapshot with pages alike");
+    let bytes = edited(s, kind::PAGE_REFS, |r: &mut img::PageRefs| {
+        r.refs[0].pages = 0x0ad4_64b6_a316_ac7a;
+        let again = r.refs[0].clone();
+        r.refs.push(again);
+    });
+    assert!(report::report(&bytes[..]).is_ok());
+    let said = refusal(&bytes);
+    assert!(said.contains("pages that wrap"), "{said}");
+}

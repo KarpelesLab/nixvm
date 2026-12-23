@@ -257,12 +257,16 @@ pub fn report(r: impl Read) -> Result<Report, SnapshotError> {
                 let p: image::PageRun = rec::from_slice(&c.data)?;
                 let n = p.data.0.len() as u64;
                 out.page_bytes += n;
-                *resident.entry(p.space).or_default() += n;
+                let e = resident.entry(p.space).or_default();
+                *e = e.saturating_add(n);
             }
             kind::PAGE_REFS => {
                 let p: image::PageRefs = rec::from_slice(&c.data)?;
+                // (Sums for a report: a snapshot that lies about them is
+                // told so by a restore, not here.)
                 for r in p.refs {
-                    *resident.entry(r.space).or_default() += r.pages * crate::vcpu::mem::PAGE_SIZE;
+                    let e = resident.entry(r.space).or_default();
+                    *e = e.saturating_add(r.pages.saturating_mul(crate::vcpu::mem::PAGE_SIZE));
                 }
             }
             kind::FILE_DATA => {
@@ -307,7 +311,11 @@ pub fn report(r: impl Read) -> Result<Report, SnapshotError> {
             .as_ref()
             .and_then(|m| m.spaces.get(mm as usize))
             .and_then(Option::as_ref)
-            .map_or(0, |s| s.regions.iter().map(|r| r.end - r.start).sum())
+            .map_or(0, |s| {
+                s.regions
+                    .iter()
+                    .fold(0u64, |n, r| n.saturating_add(r.end.saturating_sub(r.start)))
+            })
     };
     // From the machine record when there is one, else the manifest alone.
     let leaders: Vec<i32> = if tasks.is_empty() {

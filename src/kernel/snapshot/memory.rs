@@ -778,6 +778,10 @@ pub(super) fn restore_page_refs(
     refs: &img::PageRefs,
 ) -> Result<(), SnapshotError> {
     for r in &refs.refs {
+        let ends = |at: u64| r.pages.checked_mul(PAGE_SIZE)?.checked_add(at);
+        if ends(r.src_addr).is_none() || ends(r.addr).is_none() {
+            return Err(corrupt("a reference to pages that wrap"));
+        }
         for k in 0..r.pages {
             let (src, dst) = (r.src_addr + k * PAGE_SIZE, r.addr + k * PAGE_SIZE);
             let frame = spaces
