@@ -20,15 +20,19 @@
 //!
 //! ## Root images from a registry
 //!
-//! With the `images` feature, `pull` takes a root image from any OCI
-//! registry — Docker Hub, GHCR, Quay, a mirror such as `mirror.gcr.io` — for
-//! one architecture, pinned by digest: every manifest and blob is checked
-//! against the digest that names it, starting from the one in the reference.
-//! Blobs are cached on disk by digest, and the flattened root is cached as a
-//! squashfs file keyed by the image manifest's digest, so a later boot makes
-//! no request at all (for a reference by digest) and mounts the root
-//! read-only straight from that file. `ALPINE` names the official Alpine
-//! image by digest.
+//! With the `oci` and `fetch` features (`images` is both), `pull` takes a
+//! root image from any OCI registry — Docker Hub, GHCR, Quay, a mirror such
+//! as `mirror.gcr.io` — for one architecture, pinned by digest: every
+//! manifest and blob is checked against the digest that names it, starting
+//! from the one in the reference. Blobs are cached on disk by digest, and the
+//! flattened root is cached as a squashfs file keyed by the image manifest's
+//! digest, so a later boot makes no request at all (for a reference by
+//! digest) and mounts the root read-only straight from that file, each part
+//! of it checked against the file's own table of hashes as it is first read
+//! (a damaged file is made again from the layers). `ALPINE` names the
+//! official Alpine image by digest. `nixvm run --image` and
+//! [`SandboxBuilder::image`](crate::sandbox::SandboxBuilder::image) start
+//! from the same cache, under [`ImageStore::default_location`].
 //!
 //! A tool the image lacks goes in a persistent writable layer
 //! ([`Overlay::persistent`](crate::fs::Overlay::persistent)): install it once
@@ -36,7 +40,7 @@
 //! later guest over the same upper directory has it:
 //!
 //! ```no_run
-//! # #[cfg(feature = "images")] {
+//! # #[cfg(all(feature = "oci", feature = "fetch"))] {
 //! use nixvm::{Arch, fs::Overlay, image, vm::Vm};
 //! let lower = image::pull(image::ALPINE, Arch::X86_64, "/var/cache/me/images".as_ref(),
 //!     image::PullOptions::default())?;
@@ -59,14 +63,18 @@ use crate::abi::Arch;
 #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub use crate::http::{Connector, NetStream};
 
-#[cfg(all(feature = "images", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "oci", feature = "fetch", not(target_arch = "wasm32")))]
 mod pull;
 // Also serves the self-update tests (src/update.rs: `oci` + `fetch`).
 #[cfg(all(test, feature = "oci", feature = "fetch"))]
-#[cfg_attr(not(feature = "images"), allow(dead_code))]
 pub(crate) mod test_server;
-#[cfg(all(feature = "images", not(target_arch = "wasm32")))]
-pub use pull::{ALPINE, PullOptions, Pulled, pull, pull_image, pull_image_platform, pull_platform};
+#[cfg(all(feature = "oci", feature = "fetch", not(target_arch = "wasm32")))]
+mod verified;
+#[cfg(all(feature = "oci", feature = "fetch", not(target_arch = "wasm32")))]
+pub use pull::{
+    ALPINE, PullOptions, PullProgress, Pulled, cached_image_platform, pull, pull_image,
+    pull_image_platform, pull_platform,
+};
 
 /// A 64-digit hex SHA-256.
 #[must_use]
@@ -289,7 +297,7 @@ impl ImageStore {
 }
 
 /// How [`fetch_with`] downloads.
-#[cfg(feature = "images")]
+#[cfg(all(feature = "oci", feature = "fetch"))]
 #[derive(Default)]
 pub struct FetchOptions<'a> {
     /// Opens the connections: the host's TCP when `None`.
@@ -309,7 +317,7 @@ pub struct FetchOptions<'a> {
     pub reverify: bool,
 }
 
-#[cfg(feature = "images")]
+#[cfg(all(feature = "oci", feature = "fetch"))]
 impl core::fmt::Debug for FetchOptions<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FetchOptions")
@@ -336,7 +344,7 @@ impl core::fmt::Debug for FetchOptions<'_> {
 /// The image has no pinned digest or no source, the download fails, what
 /// arrived doesn't match the digest (nothing is cached then), or the file
 /// isn't a squashfs.
-#[cfg(feature = "images")]
+#[cfg(all(feature = "oci", feature = "fetch"))]
 pub fn fetch(image: &ImageRef, cache_dir: &Path) -> Result<crate::fs::FsToolMount, ImageError> {
     fetch_with(image, cache_dir, FetchOptions::default())
 }
@@ -345,7 +353,7 @@ pub fn fetch(image: &ImageRef, cache_dir: &Path) -> Result<crate::fs::FsToolMoun
 ///
 /// # Errors
 /// As [`fetch`].
-#[cfg(feature = "images")]
+#[cfg(all(feature = "oci", feature = "fetch"))]
 pub fn fetch_with(
     image: &ImageRef,
     cache_dir: &Path,
@@ -360,7 +368,7 @@ pub fn fetch_with(
 ///
 /// # Errors
 /// As [`fetch`], but for opening the image.
-#[cfg(feature = "images")]
+#[cfg(all(feature = "oci", feature = "fetch"))]
 pub fn fetch_file(
     image: &ImageRef,
     cache_dir: &Path,
@@ -849,7 +857,7 @@ mod tests {
 
 /// [`fetch`] against a fixture image: from a file, over HTTP and over HTTPS
 /// from a server on loopback.
-#[cfg(all(test, feature = "images"))]
+#[cfg(all(test, feature = "oci", feature = "fetch"))]
 mod fetch_tests {
     use super::test_server::{Req, Resp, To, pem, self_signed, serve};
     use super::{FetchOptions, ImageError, ImageRef, fetch_with, hex};

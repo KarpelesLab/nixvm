@@ -275,6 +275,25 @@ impl FsToolMount {
         })
     }
 
+    /// Open a **squashfs** read-only from a block device of the crate's own:
+    /// the image cache's, which checks what it reads
+    /// (`crate::image::verified`).
+    ///
+    /// # Errors
+    /// fstool error parsing the image.
+    #[cfg(all(feature = "oci", feature = "fetch", not(target_arch = "wasm32")))]
+    pub(crate) fn open_squashfs_dev(mut dev: Box<dyn BlockDevice + Send>) -> io::Result<Self> {
+        let fs = squashfs::Squashfs::open(&mut *dev).map_err(to_io)?;
+        Ok(Self {
+            fs: Box::new(fs),
+            dev,
+            read_only: true,
+            disk: None,
+            qcow: None,
+            origin: None,
+        })
+    }
+
     /// Build a **squashfs** in memory from an (uncompressed) tar archive and
     /// open it read-only — the browser demo's "unpack a rootfs image on demand"
     /// path. The tar is streamed straight into a squashfs writer over an

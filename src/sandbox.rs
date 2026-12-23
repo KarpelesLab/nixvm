@@ -1066,23 +1066,14 @@ impl Sandbox {
     /// [`Sandbox::run`] (`terminal`) or [`Sandbox::execute`].
     fn launch(&self, terminal: bool) -> Result<RunOutcome, Error> {
         #[cfg(feature = "oci")]
-        let image = match &self.config.root {
-            RootSource::Oci(name) => Some(self.load_image(name)?),
-            _ => None,
-        };
-        #[cfg(feature = "oci")]
-        let lower = match &image {
-            Some(img) => {
-                let name = match &self.config.root {
-                    RootSource::Oci(name) => name.as_str(),
-                    _ => "",
-                };
-                let fs = img
-                    .root_fs(name)
-                    .map_err(|e| Error::Config(e.to_string()))?;
-                Some(Box::new(fs) as Box<dyn MountFs>)
+        let (image, lower) = match &self.config.root {
+            RootSource::Oci(name) => {
+                let phase = Phase::start("image root");
+                let (config, root) = self.load_image(name)?;
+                phase.end();
+                (Some(config), Some(root))
             }
-            None => self.resolve_lower()?,
+            _ => (None, self.resolve_lower()?),
         };
         #[cfg(not(feature = "oci"))]
         let lower = self.resolve_lower()?;
@@ -1113,7 +1104,7 @@ impl Sandbox {
             start.groups = groups;
         }
         #[cfg(feature = "oci")]
-        if let Some(img) = &image {
+        if let Some(config) = &image {
             let opts = crate::oci::RunOptions {
                 entrypoint: self.config.entrypoint.clone(),
                 cmd: self.config.command.clone(),
@@ -1121,7 +1112,7 @@ impl Sandbox {
                 user: self.config.user.clone(),
                 working_dir: self.config.cwd.clone(),
             };
-            let l = img.launch(&opts, &mut mounts)?;
+            let l = config.launch(&opts, &mut mounts)?;
             start = Pid1 {
                 argv: l.argv,
                 env: l.env,
@@ -1369,13 +1360,16 @@ impl Sandbox {
         }
     }
 
-    /// Load the image a [`RootSource::Oci`] names: an archive or layout on
-    /// disk, else a pull from its registry, taking [`Config::platform`]'s
-    /// build when set. Unless the guest architecture was set explicitly, an
-    /// image without one for this host's runs as the other (on the
-    /// interpreter).
+    /// Load the image a [`RootSource::Oci`] names — its config, and its root
+    /// to mount: an archive or layout on disk, flattened in memory, else an
+    /// image of a registry, whose root is taken from the image cache
+    /// ([`crate::image::pull_image_platform`]: flattened once, then opened
+    /// from its file) and pulled only if it isn't there. Takes
+    /// [`Config::platform`]'s build when set. Unless the guest architecture
+    /// was set explicitly, an image without one for this host's runs as the
+    /// other (on the interpreter).
     #[cfg(feature = "oci")]
-    fn load_image(&self, name: &str) -> Result<crate::oci::Image, Error> {
+    fn load_image(&self, name: &str) -> Result<ImageRoot, Error> {
         use crate::oci::{Image, OciError, Platform};
         let arch = self.config.arch;
         let other = match arch {
@@ -1383,18 +1377,27 @@ impl Sandbox {
             Arch::Aarch64 => Arch::X86_64,
         };
         let local = Path::new(name);
-        let load = |p: Platform| -> Result<Image, OciError> {
+        let in_memory = |img: Image| -> Result<ImageRoot, OciError> {
+            let fs = img.root_fs(name)?;
+            Ok((img.config, Box::new(fs)))
+        };
+        let load = |p: Platform| -> Result<ImageRoot, OciError> {
             if local.is_dir() {
-                return Image::from_dir_for(local, p);
+                return in_memory(Image::from_dir_for(local, p)?);
             }
             if local.is_file() {
-                return Image::from_archive_for(&std::fs::read(local)?, p);
+                return in_memory(Image::from_archive_for(&std::fs::read(local)?, p)?);
             }
-            #[cfg(feature = "fetch")]
+            #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
             {
-                crate::oci::pull_platform(name, p)
+                match cached_image_root(name, p) {
+                    // A cache that can't be written or read is only a
+                    // slower start: the image as pulled, in memory.
+                    Err(OciError::Io(_)) => in_memory(crate::oci::pull_platform(name, p)?),
+                    r => r,
+                }
             }
-            #[cfg(not(feature = "fetch"))]
+            #[cfg(not(all(feature = "fetch", not(target_arch = "wasm32"))))]
             {
                 Err(OciError::Fetch(format!(
                     "{name} isn't a file, and pulling it from a registry needs the `fetch` feature"
@@ -1875,6 +1878,36 @@ impl Sandbox {
             }
         }
     }
+}
+
+/// An image to run: its config and its root, to mount under a writable
+/// layer.
+#[cfg(feature = "oci")]
+type ImageRoot = (crate::oci::ImageConfig, Box<dyn MountFs>);
+
+/// The image `name` of a registry for `platform`, its root from the image
+/// cache (see [`crate::image::pull_image_platform`]): pulled and flattened
+/// if it isn't there, opened from its file otherwise — with no request at
+/// all for a reference by digest. A snapshot records the root as any
+/// image's, by its manifest's digest.
+#[cfg(all(feature = "oci", feature = "fetch", not(target_arch = "wasm32")))]
+fn cached_image_root(
+    name: &str,
+    platform: crate::oci::Platform,
+) -> Result<ImageRoot, crate::oci::OciError> {
+    let opts = crate::image::PullOptions {
+        credentials: crate::env::var("NIXVM_REGISTRY_USER")
+            .zip(crate::env::var("NIXVM_REGISTRY_PASSWORD")),
+        ..crate::image::PullOptions::default()
+    };
+    let cache = ImageStore::default_location();
+    let pulled = crate::image::pull_image_platform(name, platform, cache.root(), opts)?;
+    let root = pulled.open()?.with_origin(crate::fs::FsSource::Oci {
+        reference: name.to_string(),
+        digest: pulled.manifest_digest,
+        platform: pulled.config.architecture.clone(),
+    });
+    Ok((pulled.config, Box::new(root)))
 }
 
 /// Give `kernel` the builder's stdio and a notice sink that keeps what it

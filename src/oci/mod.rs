@@ -194,6 +194,101 @@ impl ImageConfig {
             _ => None,
         }
     }
+
+    /// Work out the first process of an image with this config, whose root
+    /// is mounted in `root`: what [`Image::launch`] does, for a root that
+    /// came without its layers (one from the image cache).
+    ///
+    /// # Errors
+    /// As [`Image::launch`].
+    pub fn launch(&self, opts: &RunOptions, root: &mut MountTable) -> Result<Launch, OciError> {
+        let c = self;
+        let entry = opts
+            .entrypoint
+            .clone()
+            .unwrap_or_else(|| c.entrypoint.clone());
+        let args = if !opts.cmd.is_empty() {
+            opts.cmd.clone()
+        } else if opts.entrypoint.is_some() {
+            Vec::new()
+        } else {
+            c.cmd.clone()
+        };
+        let mut argv: Vec<String> = entry.into_iter().chain(args).collect();
+        if argv.is_empty() {
+            return Err(OciError::Launch(
+                "the image names no command to run (no Entrypoint or Cmd): give one".into(),
+            ));
+        }
+        let mut env = c.env.clone();
+        let set = |env: &mut Vec<String>, kv: &str| {
+            let key = kv.split('=').next().unwrap_or(kv);
+            env.retain(|e| e.split('=').next() != Some(key));
+            env.push(kv.to_string());
+        };
+        for kv in &opts.env {
+            set(&mut env, kv);
+        }
+        let has = |env: &[String], key: &str| env.iter().any(|e| e.split('=').next() == Some(key));
+        if !has(&env, "PATH") {
+            env.insert(
+                0,
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+            );
+        }
+        if !has(&env, "HOSTNAME") {
+            env.push("HOSTNAME=nixvm".into());
+        }
+        let user = opts.user.clone().unwrap_or_else(|| c.user.clone());
+        let (uid, gid, home, groups) =
+            crate::sandbox::resolve_user(&user, root).map_err(OciError::Launch)?;
+        if !has(&env, "HOME") {
+            env.push(format!("HOME={home}"));
+        }
+        let cwd = opts
+            .working_dir
+            .clone()
+            .unwrap_or_else(|| c.working_dir.clone());
+        let cwd = if cwd.is_empty() { "/".to_string() } else { cwd };
+        if !argv[0].contains('/') {
+            let path = env
+                .iter()
+                .find_map(|e| e.strip_prefix("PATH="))
+                .unwrap_or("")
+                .to_string();
+            let found = path.split(':').filter(|d| !d.is_empty()).find_map(|d| {
+                let p = format!("{}/{}", d.trim_end_matches('/'), argv[0]);
+                let p = if p.starts_with('/') {
+                    p
+                } else {
+                    format!("{cwd}/{p}")
+                };
+                let target = root.follow(&p)?;
+                root.stat(&target)
+                    .filter(|a| a.kind == NodeKind::File && a.mode & 0o111 != 0)
+                    .map(|_| p)
+            });
+            match found {
+                Some(p) => argv[0] = p,
+                None => {
+                    return Err(OciError::Launch(format!(
+                        "{}: not found on the image's PATH ({path})",
+                        argv[0]
+                    )));
+                }
+            }
+        } else if !argv[0].starts_with('/') {
+            argv[0] = crate::kernel::path::normalize(&format!("{cwd}/{}", argv[0]));
+        }
+        Ok(Launch {
+            argv,
+            env,
+            cwd,
+            uid,
+            gid,
+            groups,
+        })
+    }
 }
 
 /// How to start an image, beyond what its config says: `docker run`'s knobs.
@@ -325,92 +420,7 @@ impl Image {
     /// [`OciError::Launch`] when there's nothing to run, the program isn't in
     /// the image, or the user or group isn't known.
     pub fn launch(&self, opts: &RunOptions, root: &mut MountTable) -> Result<Launch, OciError> {
-        let c = &self.config;
-        let entry = opts
-            .entrypoint
-            .clone()
-            .unwrap_or_else(|| c.entrypoint.clone());
-        let args = if !opts.cmd.is_empty() {
-            opts.cmd.clone()
-        } else if opts.entrypoint.is_some() {
-            Vec::new()
-        } else {
-            c.cmd.clone()
-        };
-        let mut argv: Vec<String> = entry.into_iter().chain(args).collect();
-        if argv.is_empty() {
-            return Err(OciError::Launch(
-                "the image names no command to run (no Entrypoint or Cmd): give one".into(),
-            ));
-        }
-        let mut env = c.env.clone();
-        let set = |env: &mut Vec<String>, kv: &str| {
-            let key = kv.split('=').next().unwrap_or(kv);
-            env.retain(|e| e.split('=').next() != Some(key));
-            env.push(kv.to_string());
-        };
-        for kv in &opts.env {
-            set(&mut env, kv);
-        }
-        let has = |env: &[String], key: &str| env.iter().any(|e| e.split('=').next() == Some(key));
-        if !has(&env, "PATH") {
-            env.insert(
-                0,
-                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
-            );
-        }
-        if !has(&env, "HOSTNAME") {
-            env.push("HOSTNAME=nixvm".into());
-        }
-        let user = opts.user.clone().unwrap_or_else(|| c.user.clone());
-        let (uid, gid, home, groups) =
-            crate::sandbox::resolve_user(&user, root).map_err(OciError::Launch)?;
-        if !has(&env, "HOME") {
-            env.push(format!("HOME={home}"));
-        }
-        let cwd = opts
-            .working_dir
-            .clone()
-            .unwrap_or_else(|| c.working_dir.clone());
-        let cwd = if cwd.is_empty() { "/".to_string() } else { cwd };
-        if !argv[0].contains('/') {
-            let path = env
-                .iter()
-                .find_map(|e| e.strip_prefix("PATH="))
-                .unwrap_or("")
-                .to_string();
-            let found = path.split(':').filter(|d| !d.is_empty()).find_map(|d| {
-                let p = format!("{}/{}", d.trim_end_matches('/'), argv[0]);
-                let p = if p.starts_with('/') {
-                    p
-                } else {
-                    format!("{cwd}/{p}")
-                };
-                let target = root.follow(&p)?;
-                root.stat(&target)
-                    .filter(|a| a.kind == NodeKind::File && a.mode & 0o111 != 0)
-                    .map(|_| p)
-            });
-            match found {
-                Some(p) => argv[0] = p,
-                None => {
-                    return Err(OciError::Launch(format!(
-                        "{}: not found on the image's PATH ({path})",
-                        argv[0]
-                    )));
-                }
-            }
-        } else if !argv[0].starts_with('/') {
-            argv[0] = crate::kernel::path::normalize(&format!("{cwd}/{}", argv[0]));
-        }
-        Ok(Launch {
-            argv,
-            env,
-            cwd,
-            uid,
-            gid,
-            groups,
-        })
+        self.config.launch(opts, root)
     }
 }
 

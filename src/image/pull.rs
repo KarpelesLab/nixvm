@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::Connector;
+use super::{Connector, verified};
 use crate::abi::Arch;
 use crate::fs::FsToolMount;
 use crate::http::Http;
@@ -79,18 +79,100 @@ pub struct Pulled {
     pub manifest_digest: String,
     /// The image's config: its environment, entrypoint, user….
     pub config: ImageConfig,
-    /// The root filesystem: a squashfs file in the cache.
+    /// The root filesystem: a squashfs file in the cache, followed by the
+    /// table it is checked against.
     pub path: PathBuf,
 }
 
 impl Pulled {
-    /// Open the root to mount: read-only, served from its file.
+    /// Open the root to mount: read-only, served from its file, each 64 KiB
+    /// of it checked against the file's table of hashes the first time it
+    /// is read. A part that no longer matches (a damaged file) is made
+    /// again from the image's layers in the cache, without the network;
+    /// where it can't be, reading it fails and the file is removed, for
+    /// the next [`pull`] to make it again.
     ///
     /// # Errors
-    /// The file can't be opened or isn't a squashfs.
+    /// The file can't be opened, isn't the root of this image whole (pull
+    /// it again), or isn't a squashfs.
     pub fn open(&self) -> std::io::Result<FsToolMount> {
-        FsToolMount::open_squashfs(&self.path)
+        let manifest = digest_bytes(&self.manifest_digest)
+            .ok_or_else(|| std::io::Error::other("the manifest digest isn't a sha256"))?;
+        let sealed = verified::open(&self.path, &manifest)?;
+        let layers: Vec<String> = sealed
+            .layers
+            .iter()
+            .map(|l| format!("sha256:{}", crate::image::hex(l)))
+            .collect();
+        let (path, digest) = (self.path.clone(), self.manifest_digest.clone());
+        // `<cache>/roots/<hex>.sqfs`: the layers are in `<cache>/blobs`.
+        let blobs = path
+            .parent()
+            .and_then(Path::parent)
+            .map(|c| c.join("blobs"));
+        let again = move || match &blobs {
+            Some(blobs) => build_root(blobs, &layers, &digest, &path)
+                .map_err(|e| std::io::Error::other(e.to_string())),
+            None => Err(std::io::Error::other("no cache directory")),
+        };
+        let dev =
+            verified::Verified::new(sealed, &self.path, manifest).repair_with(Box::new(again));
+        FsToolMount::open_squashfs_dev(Box::new(dev))
     }
+}
+
+/// `sha256:<hex>` as its 32 bytes.
+fn digest_bytes(digest: &str) -> Option<[u8; 32]> {
+    crate::image::parse_hex(digest.strip_prefix("sha256:")?)
+}
+
+/// Where the root of manifest `digest` is kept in `cache_dir`.
+fn root_path(cache_dir: &Path, digest: &str) -> PathBuf {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    cache_dir.join("roots").join(format!("{hex}.sqfs"))
+}
+
+/// Whether `path` holds the root of manifest `digest`, whole.
+fn root_is_whole(path: &Path, digest: &str) -> bool {
+    digest_bytes(digest).is_some_and(|m| verified::open(path, &m).is_ok())
+}
+
+/// Flatten `layers` (digests, bottom first; their blobs in `blobs`) into the
+/// root of manifest `digest` at `path`: a squashfs with its table, written
+/// under another name and moved into place whole.
+fn build_root(blobs: &Path, layers: &[String], digest: &str, path: &Path) -> Result<(), OciError> {
+    let manifest = digest_bytes(digest)
+        .ok_or_else(|| OciError::Manifest(format!("unsupported digest {digest}")))?;
+    let ids = layers
+        .iter()
+        .map(|d| {
+            digest_bytes(d).ok_or_else(|| OciError::Manifest(format!("unsupported digest {d}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // What is read from the cache is checked like what comes off the
+    // network: a layer is used only if it matches its digest.
+    let tars = layers
+        .iter()
+        .map(|d| {
+            let blob = std::fs::read(blob_path(blobs, d))?;
+            crate::oci::verify(d, &blob)?;
+            decompress(&blob)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let tar = flatten(&tars)?;
+    drop(tars);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = temp_next_to(path);
+    let _cleanup = Remove(&tmp);
+    FsToolMount::write_squashfs(&tar, &tmp)?;
+    drop(tar);
+    // Not kept unless it opens.
+    FsToolMount::open_squashfs(&tmp)?;
+    verified::seal(&tmp, &manifest, &ids)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// Pull `reference` (`alpine:3.22@sha256:…`, `ghcr.io/o/i@sha256:…`, see
@@ -113,16 +195,21 @@ impl Pulled {
 /// * `blobs/sha256/<hex>` — every manifest named by digest, config and layer,
 ///   as the registry sent it (layers still compressed). A layer streams to
 ///   disk as it downloads, hashed on the way, and only takes its name once it
-///   matches its digest.
+///   matches its digest. A blob is checked against its digest again every
+///   time it is read from there.
 /// * `roots/<manifest hex>.sqfs` — the layers flattened into one root, as a
-///   squashfs file, keyed by the platform manifest's digest.
+///   squashfs file, keyed by the platform manifest's digest, followed by a
+///   table of the SHA-256 of each 64 KiB of it. It is made from checked
+///   layers only, moved into place whole, and read back only as the table
+///   says ([`Pulled::open`]); one that is cut short or otherwise not whole
+///   is made again.
 ///
 /// A pull whose root is already there stops as soon as it knows the manifest
-/// (and config): for a reference by digest that's all from `blobs/`, so a
-/// later boot makes no request at all, re-flattens nothing, and mounts the
-/// root from its file without reading it into memory. The first pull holds
-/// the uncompressed layers and the flattened tar in memory while it builds
-/// that file.
+/// (and config): for a reference by digest that's all from `blobs/`
+/// ([`cached_image_platform`]), so a later boot makes no request at all,
+/// re-flattens nothing, and mounts the root from its file without reading it
+/// into memory. The first pull holds the uncompressed layers and the
+/// flattened tar in memory while it builds that file.
 ///
 /// # Errors
 /// The reference doesn't parse, the registry or the network fails, content
@@ -165,6 +252,53 @@ pub fn pull_image(
     pull_image_platform(reference, arch.into(), cache_dir, opts)
 }
 
+/// What [`pull_image_platform`] gives when `cache_dir` already holds all of
+/// it — every manifest from the reference's digest down, the config, and the
+/// root, whole — and `None` when it would have to ask the registry: something
+/// is missing or doesn't match its digest, or the reference has no digest (a
+/// tag is the registry's to say). Nothing is fetched and nothing is written.
+///
+/// # Errors
+/// The reference doesn't parse, or what the cache holds isn't an image for
+/// `platform`.
+pub fn cached_image_platform(
+    reference: &str,
+    platform: Platform,
+    cache_dir: &Path,
+) -> Result<Option<Pulled>, OciError> {
+    let mut p = Pull::for_platform(reference, platform)?;
+    let blobs = cache_dir.join("blobs");
+    while p.config().is_none() {
+        let Some(digest) = p.next_request().and_then(|r| r.digest) else {
+            return Ok(None);
+        };
+        let Ok(body) = std::fs::read(blob_path(&blobs, &digest)) else {
+            return Ok(None);
+        };
+        if crate::oci::verify(&digest, &body).is_err() {
+            return Ok(None);
+        }
+        p.feed(crate::oci::Response {
+            status: 200,
+            headers: Vec::new(),
+            body,
+        })?;
+    }
+    let (Some(digest), Some(config)) = (p.manifest_digest(), p.config()) else {
+        return Ok(None);
+    };
+    let path = root_path(cache_dir, digest);
+    if !root_is_whole(&path, digest) {
+        return Ok(None);
+    }
+    Ok(Some(Pulled {
+        reference: p.reference().clone(),
+        manifest_digest: digest.to_string(),
+        config: config.clone(),
+        path,
+    }))
+}
+
 /// [`pull_image`] for `platform` (see [`pull_platform`]).
 ///
 /// # Errors
@@ -175,6 +309,10 @@ pub fn pull_image_platform(
     cache_dir: &Path,
     opts: PullOptions<'_>,
 ) -> Result<Pulled, OciError> {
+    // All here already: nobody to ask.
+    if let Some(pulled) = cached_image_platform(reference, platform, cache_dir)? {
+        return Ok(pulled);
+    }
     let mut p = Pull::for_platform(reference, platform)?;
     if let Some((u, pw)) = &opts.credentials {
         p.set_credentials(u, pw);
@@ -189,11 +327,6 @@ pub fn pull_image_platform(
         proxy: opts.proxy,
     };
     let blobs = cache_dir.join("blobs");
-    let roots = cache_dir.join("roots");
-    let root_of = |digest: &str| {
-        let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
-        roots.join(format!("{hex}.sqfs"))
-    };
     let mut quiet = |_: PullProgress| {};
     let report = opts.progress.unwrap_or(&mut quiet);
     let mut progress = |p: &Pull, now: u64| {
@@ -205,9 +338,18 @@ pub fn pull_image_platform(
             total_bytes,
         });
     };
-    // Enough once the config is in and the root is already built.
+    // Enough once the config is in and the root is already built: looked
+    // at once, when the manifest is known.
+    let whole = std::cell::Cell::new(None);
     let stop = |p: &Pull| {
-        p.config().is_some() && p.manifest_digest().is_some_and(|d| root_of(d).is_file())
+        p.config().is_some()
+            && p.manifest_digest().is_some_and(|d| {
+                whole.get().unwrap_or_else(|| {
+                    let is = root_is_whole(&root_path(cache_dir, d), d);
+                    whole.set(Some(is));
+                    is
+                })
+            })
     };
     Driver {
         http: &http,
@@ -220,24 +362,12 @@ pub fn pull_image_platform(
     let (Some(digest), Some(config)) = (p.manifest_digest(), p.config()) else {
         return Err(OciError::Fetch("the pull ended before the manifest".into()));
     };
-    let path = root_of(digest);
-    if !path.is_file() {
+    let path = root_path(cache_dir, digest);
+    if whole.get() != Some(true) {
         if !p.is_done() {
             return Err(OciError::Fetch("the pull ended before its layers".into()));
         }
-        // Every layer is in `blobs/`, checked against its digest just now.
-        let layers = p
-            .layer_digests()
-            .iter()
-            .map(|d| decompress(&std::fs::read(blob_path(&blobs, d))?))
-            .collect::<Result<Vec<_>, _>>()?;
-        let tar = flatten(&layers)?;
-        drop(layers);
-        std::fs::create_dir_all(&roots)?;
-        let tmp = temp_next_to(&path);
-        let _cleanup = Remove(&tmp);
-        FsToolMount::write_squashfs(&tar, &tmp)?;
-        std::fs::rename(&tmp, &path)?;
+        build_root(&blobs, p.layer_digests(), digest, &path)?;
     }
     Ok(Pulled {
         reference: p.reference().clone(),
@@ -253,6 +383,7 @@ mod tests {
     use super::*;
     use crate::fs::MountFs;
     use crate::oci::digest_of;
+    use crate::oci::fetch::blob_path;
     use crate::oci::flatten::tests::{entry, tar};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -529,6 +660,121 @@ mod tests {
             "amd64",
         );
         assert_eq!(srv.take_log(), Vec::<String>::new());
+    }
+
+    /// The one root in `cache`.
+    fn the_root(cache: &Path) -> PathBuf {
+        let roots = cache.join("roots");
+        let names = files(&roots);
+        assert_eq!(names.len(), 1, "{names:?}");
+        roots.join(&names[0])
+    }
+
+    #[test]
+    fn a_cached_image_is_found_without_the_registry() {
+        let (srv, _tamper, reference) = http_registry();
+        let cache = TempDir::new("cached");
+        let cached = || cached_image_platform(&reference, Platform::Amd64, &cache.0).unwrap();
+        assert!(cached().is_none(), "nothing yet");
+        let pulled =
+            pull_image(&reference, Arch::X86_64, &cache.0, PullOptions::default()).unwrap();
+        srv.take_log();
+        let found = cached().expect("all of it is in the cache");
+        assert_eq!(found.path, pulled.path);
+        assert_eq!(found.manifest_digest, pulled.manifest_digest);
+        assert_eq!(found.config, pulled.config);
+        check_root(found.open().unwrap(), "amd64");
+        // Another platform of the same index isn't there; a tag is the
+        // registry's to say; an index that isn't in the cache is nobody's.
+        assert!(
+            cached_image_platform(&reference, Platform::Arm64, &cache.0)
+                .unwrap()
+                .is_none()
+        );
+        let tag = reference.split('@').next().unwrap().to_string() + ":1.0";
+        assert!(
+            cached_image_platform(&tag, Platform::Amd64, &cache.0)
+                .unwrap()
+                .is_none()
+        );
+        // The root gone, or a manifest that no longer matches its name.
+        let root = the_root(&cache.0);
+        let kept = std::fs::read(&root).unwrap();
+        std::fs::remove_file(&root).unwrap();
+        assert!(cached().is_none());
+        std::fs::write(&root, &kept).unwrap();
+        assert!(cached().is_some());
+        let index = blob_path(&cache.0.join("blobs"), &digest_of(&image().index));
+        std::fs::write(&index, b"{}").unwrap();
+        assert!(cached().is_none());
+        assert_eq!(srv.take_log(), Vec::<String>::new(), "it never asks");
+    }
+
+    #[test]
+    fn a_root_that_is_not_whole_is_made_again_from_the_cached_layers() {
+        let (srv, _tamper, reference) = http_registry();
+        let cache = TempDir::new("whole");
+        let pull_it = || pull_image(&reference, Arch::X86_64, &cache.0, PullOptions::default());
+        let pulled = pull_it().unwrap();
+        let root = the_root(&cache.0);
+        let whole = std::fs::read(&root).unwrap();
+        srv.take_log();
+        // Flattening the same layers gives the same file.
+        std::fs::remove_file(&root).unwrap();
+        pull_it().unwrap();
+        assert_eq!(std::fs::read(&root).unwrap(), whole);
+        // The file is a squashfs to anything that reads one.
+        check_root(FsToolMount::open_squashfs(&root).unwrap(), "amd64");
+        let damaged: [(&str, Vec<u8>); 5] = [
+            ("cut short", whole[..whole.len() - 7].to_vec()),
+            ("cut to nothing", Vec::new()),
+            // As nixvm wrote it before roots carried a table.
+            ("a bare squashfs", whole[..4096].to_vec()),
+            ("a table that doesn't match its sum", {
+                let mut b = whole.clone();
+                let at = b.len() - 100;
+                b[at] ^= 1;
+                b
+            }),
+            ("something else", b"not a root".to_vec()),
+        ];
+        for (what, bytes) in damaged {
+            std::fs::write(&root, bytes).unwrap();
+            assert!(pulled.open().is_err(), "{what}: not opened");
+            check_root(pull_it().unwrap().open().unwrap(), "amd64");
+            assert_eq!(std::fs::read(&root).unwrap(), whole, "{what}: made again");
+        }
+        assert_eq!(srv.take_log(), Vec::<String>::new(), "from the cache");
+    }
+
+    #[test]
+    fn a_root_damaged_under_its_table_is_made_again_as_it_is_read() {
+        let (srv, _tamper, reference) = http_registry();
+        let cache = TempDir::new("damaged");
+        let pull_it = || pull_image(&reference, Arch::X86_64, &cache.0, PullOptions::default());
+        pull_it().unwrap();
+        let root = the_root(&cache.0);
+        let whole = std::fs::read(&root).unwrap();
+        srv.take_log();
+        // A byte of the image itself: the table still matches its sum, so
+        // the entry looks whole until that part is read.
+        let mut bad = whole.clone();
+        bad[1000] ^= 0x10;
+        std::fs::write(&root, &bad).unwrap();
+        let pulled = pull_it().unwrap();
+        check_root(pulled.open().unwrap(), "amd64");
+        assert_eq!(std::fs::read(&root).unwrap(), whole, "made again");
+        assert_eq!(srv.take_log(), Vec::<String>::new(), "from the cache");
+        // Without the layers it can't be: the read fails, and the file goes
+        // rather than be used again.
+        std::fs::write(&root, &bad).unwrap();
+        std::fs::remove_dir_all(cache.0.join("blobs")).unwrap();
+        assert!(pulled.open().is_err());
+        assert!(!root.exists());
+        // The next pull fetches what it needs.
+        check_root(pull_it().unwrap().open().unwrap(), "amd64");
+        assert_eq!(std::fs::read(&root).unwrap(), whole);
+        assert!(srv.take_log().iter().any(|p| p.starts_with("/cdn/")));
     }
 
     #[test]
