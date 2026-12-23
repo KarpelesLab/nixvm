@@ -176,13 +176,18 @@ system-call surface:
 | arm64, arm64e | HVF (macOS arm64 host) | runs: preferred whenever the binary is codesigned for the hypervisor (`darwin::backend`); `NIXVM_INTERP` picks rsemu instead |
 | arm64 | rsemu's AArch64 core (any host) | runs; `TPIDRRO_EL0` set by the kernel (`Vcpu::set_tls_ro`) |
 | arm64e | rsemu | requires pointer authentication integration (below) |
-| x86-64 | KVM (Linux x86-64 host), rsemu x86 | later: `syscall` with the class in `rax` (`0x2000000` BSD, `0x1000000` Mach, `0x3000000` machdep, `CF` errors), `gs`-based TSD (`thread_fast_set_cthread_self`), the x86-64 commpage at `0x7FFFFFE00000` |
+| x86-64 | KVM (Linux x86-64 host) | runs synthetic programs (round 6): the `syscall` entry, `gs`-based TSD, the commpage with the time-stamp counter's rate, threads, signals, `fork`, `posix_spawn`, `execve`. A real userland needs the shared region's address (item 10) |
+| x86-64 | rsemu's x86 core (any host; `NIXVM_INTERP`, `prefer_interp`) | runs the same programs; its commpage clock is as fine as the task's time slices (item 10) |
+
+A universal program runs as arm64 unless x86-64 is asked for (`--arch
+x86_64`, `SandboxBuilder::arch`); a thin one as what it is.
 
 The x86-64 slice of the system binaries has no pointer authentication, so
 **x86-64 Darwin on KVM is the shortest way to a real macOS userland on a
 Linux x86-64 host** (the `ventura-i386` image of darwin-jail is that
-userland); it needs the x86-64 entry, commpage and TSD, but no new CPU
-features.
+userland). The entry, commpage, TSD, threads and signals it needs are
+there; what is missing is an address space that reaches the x86-64 shared
+region, and an image to run (both in item 10).
 
 ### HVF
 
@@ -577,9 +582,72 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
 9. **Networking**: sockets with `sockaddr` `sa_len` bytes, Darwin socket
    options and `MSG_*`/`SOCK_*` values, `connectx`, `recvmsg_x`, `necp`
    stubs, and `mDNSResponder` absence (DNS through `/etc/resolv.conf`).
-10. **x86-64 Darwin** on KVM (and rsemu x86): the `syscall` entry with
-    class bits and `CF`, `thread_fast_set_cthread_self` (machdep 3) setting
-    `gs`, the x86-64 commpage, x86 `LC_UNIXTHREAD` (`x86_THREAD_STATE64`).
+10. **x86-64 Darwin** on KVM and rsemu's x86 core. *Done, round 6, for
+    synthetic programs* (`src/kernel/darwin/x86.rs`, `signal_x86.rs`,
+    `src/darwin/commpage_x86.rs`; `tests/darwin/x86.rs` runs
+    `static_x86.S` and `probe_x86.c` behind `dyld_x86.S` on both backends,
+    the KVM run skipping without `/dev/kvm`):
+    - **The call**: `syscall` with the class in the top byte of `eax`
+      (`0x2000000` BSD, `0x1000000` Mach traps, `0x3000000`
+      machine-dependent), arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8`,
+      `r9` and the seventh on at `rsp + 8`; `syscall(2)` (number 0) takes
+      the number in `rdi`. A BSD call answers in `rax` and `rdx` with carry
+      clear, or the `errno` with carry set (`Vcpu::set_syscall_carry`: on
+      KVM the flags the pending `sysretq` loads); a trap in `rax` alone. An
+      unknown class, a 32-bit entry (`int $0x80`) and the other
+      machine-dependent calls (LDT, hypervisor traps) fail and are counted.
+    - **TSD**: machine-dependent call 3 (`thread_fast_set_cthread_self`)
+      sets `gs` base; a thread the kernel starts gets it set.
+    - **The loader**: x86-64 slices (thin and fat), `LC_UNIXTHREAD` with
+      `x86_THREAD_STATE64`, 4 KiB pages (`hw.pagesize`, `host_page_size`,
+      `mmap` and `mach_vm_allocate` placement, the stack guard `main_stack=`
+      names), the same startup stack as arm64.
+    - **The commpage** at `0x7FFFFFE00000` (one page above the address
+      space nixvm manages: `GuestMemory::map_high_page`, read-only,
+      shared by `fork`, renewed by `execve`): signature, version 14,
+      capabilities from the CPU's `CPUID`, CPU counts, memory size, page
+      shifts. **`mach_absolute_time` has no trap on x86-64**: libsyscall
+      scales `rdtsc` with the page's `NT_*` fields. On KVM nixvm publishes
+      the counter's rate (the calibration the Linux vDSO uses), once per
+      VM: the guest's clock is exact and costs no exit. rsemu's x86 core
+      counts the cycles it charged, each thread's core its own, so there
+      the scale is 0 and the kernel stores the time in `NT_NS_BASE` each
+      time the task is back in the kernel (a call, a fault, the end of a
+      time slice): monotonic, the same for every thread, as fine as a
+      time slice. `gettimeofday` uses its system call (the page's
+      `NEWTIMEOFDAY` data stays zero).
+    - **Threads**: `bsdthread_create` and workqueue upcalls start as a
+      function call would (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`), the
+      stack 16-aligned. **Processes**: a `fork` child sees `rdx` = 1; a
+      `posix_spawn` child re-issues the call at the same `syscall`.
+    - **Signals**: XNU's x86-64 frame (red zone, `ucontext`, `siginfo`,
+      then `mcontext64` — 712 bytes — or `mcontext_avx64` — 1032 — as the
+      CPU has AVX, with the trap number, error code and fault address),
+      the trampoline entered as a function (`rdi` handler, `rsi`
+      infostyle, `rdx` signal, `rcx` siginfo, `r8` ucontext, `r9` token),
+      `sigreturn` restoring the general registers, flags, x87/SSE and the
+      `ymm` upper halves.
+    - `sysctl` (`hw.machine` `x86_64`, `hw.cputype`, `hw.cpufamily`,
+      page sizes), `host_info` and `kern.version` say x86-64.
+
+    *Left*, all for a real userland:
+    - **The shared region** is at `0x7FF800000000` (`SHARED_REGION_BASE_X86_64`),
+      above the 1 TiB a guest's address space spans (`DEFAULT_GUEST_VSIZE`;
+      nixvm's control block sits between the region's end, `0x7FFFFE000000`,
+      and the commpage, so they don't collide). The address space has to
+      reach it before the real `dyld` can map an x86-64 shared cache, and
+      `shared_region_check_np`/`map_and_slide` have to use that base.
+    - **An image**: `…/ventura-i386` (and `…/ventura`) still answer `403
+      DENIED` to an anonymous pull (December 2026), so nothing real was run.
+    - The commpage's second page (`pfz=`, the preemption-free zone behind
+      `OSAtomicFifoEnqueue`), the x86-64 `sysctl` names (`hw.optional.sse4_2`
+      and the like, `machdep.cpu.*`), x86 thread-state flavors in
+      `thread_get_state`/`thread_set_state`, the LDT calls, 32-bit (i386)
+      programs.
+    - A snapshot doesn't carry the commpage page yet.
+    - A clock in rsemu's x86 core that every core of a machine shares and
+      that follows the host's: until then a program that only spins on
+      `mach_absolute_time` sees it move once per time slice.
 11. *(done, round 2)* **HVF** on macOS arm64 hosts: `TPIDRRO_EL0`, PAuth
     keys, arm64e.
 12. **Filesystem layout**: the image root as `/`, `/private/{tmp,var,etc}`
@@ -631,7 +699,10 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
    the real `dyld` runs `/bin/echo`, `ls /`, `uname -a` and `sh -c` from a
    Mac's own macOS root.
 3. x86-64 Darwin on KVM: `/bin/echo hello`, `/bin/ls /`, `/usr/bin/uname -a`
-   from the Intel image, through the real dyld.
+   from the Intel image, through the real dyld. *(Round 6: the CPU's side
+   is done and synthetic programs run on KVM and on rsemu's x86 core; the
+   real userland waits for the shared region's address and an image, item
+   10.)*
 4. PAuth in rsemu: the same off a Mac.
 5. *(done, round 3, on HVF)* Threads, waits, libdispatch, kqueues,
    workloops, port sets, timer ports: `sw_vers`, `date`, `find`, `plutil`,
