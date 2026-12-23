@@ -564,6 +564,7 @@ fn spec(sys: Sysno) -> [A; 6] {
                 45,
                 47,
                 53,
+                54,
                 55,
                 56,
                 57,
@@ -902,6 +903,7 @@ fn weight(sys: Sysno) -> u64 {
         | Y::Getsockopt
         | Y::Wait4
         | Y::Madvise
+        | Y::InotifyAddWatch
         | Y::RtSigaction => 20,
         _ => 10,
     }
@@ -2847,11 +2849,24 @@ impl Gen {
                     a[2] = u64::from(self.futex_word);
                 }
             }
+            // The pointer-authentication options take key bits and zeroes.
+            Y::Prctl if matches!(a[0], 54 | 60 | 61) && self.rng.chance(3, 4) => {
+                let keys = self.rng.below(0x20);
+                a[1..5].fill(0);
+                match a[0] {
+                    54 => a[1] = keys,
+                    60 => {
+                        a[1] = keys & 0xf;
+                        a[2] = a[1] & self.rng.below(0x10);
+                    }
+                    _ => {}
+                }
+            }
             Y::Ptrace => {
                 if matches!(a[0], 0x4204 | 0x4205) {
                     a[2] = self.rng.pick(&[
                         1u64, 2, 0x202, 0x400, 0x401, 0x402, 0x404, 0x405, 0x200, 0x201, 0x406,
-                        0x409, 3, 0,
+                        0x407, 0x408, 0x409, 0x40a, 3, 0,
                     ]);
                     let (p, l) = self.buf();
                     let iov = [p.to_le_bytes(), l.to_le_bytes()].concat();

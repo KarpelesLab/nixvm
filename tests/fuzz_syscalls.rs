@@ -404,6 +404,42 @@ fn a_time_budget_gets_the_embedder_back_from_a_guest_that_spins() {
     }
 }
 
+/// The 64-bit Arm machine's tasks have pointer-authentication keys, as on
+/// the software CPU, so the fuzzers reach the `prctl` options and `ptrace`
+/// register sets that read and write them; the other machines' tasks have
+/// none, and the options are EINVAL there.
+#[test]
+fn the_arm64_machine_has_pointer_authentication_keys() {
+    const PR_PAC_RESET_KEYS: u64 = 54;
+    const PR_PAC_SET_ENABLED_KEYS: u64 = 60;
+    const PR_PAC_GET_ENABLED_KEYS: u64 = 61;
+    let prctl = |cfg, option, a, b| sys(cfg, "Prctl", [option, a, b, 0, 0, 0]);
+    let rets = took(
+        A64,
+        &[
+            prctl(A64, PR_PAC_GET_ENABLED_KEYS, 0, 0),
+            // Turn the data keys off, the first of them back on.
+            prctl(A64, PR_PAC_SET_ENABLED_KEYS, 0xc, 0),
+            prctl(A64, PR_PAC_SET_ENABLED_KEYS, 0x4, 0x4),
+            prctl(A64, PR_PAC_GET_ENABLED_KEYS, 0, 0),
+            prctl(A64, PR_PAC_RESET_KEYS, 0, 0),
+            // A key there isn't, and one enabled outside the mask.
+            prctl(A64, PR_PAC_RESET_KEYS, 0x20, 0),
+            prctl(A64, PR_PAC_SET_ENABLED_KEYS, 0x1, 0x2),
+        ],
+    );
+    assert_eq!(rets, [0xf, 0, 0, 0x7, 0, EINVAL, EINVAL]);
+    assert_eq!(
+        took(X64, &[prctl(X64, PR_PAC_GET_ENABLED_KEYS, 0, 0)]),
+        [EINVAL]
+    );
+    // 172 is prctl in both 32-bit tables.
+    for cfg in [I386, ARM32] {
+        let get = Op::sys(0, 172, [PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0, 0]);
+        assert_eq!(took(cfg, &[get]), [EINVAL], "{cfg:?}");
+    }
+}
+
 /// `readv`, `writev`, `preadv` and `pwritev` added the entry's offset to an
 /// iovec array pointer at the top of the address space, and took any count.
 #[test]

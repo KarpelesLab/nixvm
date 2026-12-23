@@ -24,7 +24,7 @@ use nixvm::limits::Limits;
 use nixvm::loader::{ProcessSpec, load_static};
 use nixvm::resources::Resources;
 use nixvm::vcpu::mem::{DEFAULT_GUEST_BASE, DEFAULT_GUEST_VSIZE, PAGE_SIZE};
-use nixvm::vcpu::{Backend, Exit, GuestMemory, Quiesced, Vcpu, VcpuError};
+use nixvm::vcpu::{Backend, Exit, GuestMemory, PacCpu, PauthKeys, Quiesced, Vcpu, VcpuError};
 
 /// The page the tasks' program counters walk.
 pub const CODE: u64 = 0x40_0000;
@@ -319,6 +319,10 @@ pub struct ScriptVcpu {
     tls_ro: u64,
     gs: u64,
     tls_desc: [u64; 3],
+    /// The pointer-authentication keys the kernel gave the task: nothing
+    /// signs with them here, but the kernel keeps them in the task's vcpu
+    /// and its `prctl` and `ptrace` options read and write them.
+    pauth: Option<PauthKeys>,
 }
 
 impl ScriptVcpu {
@@ -347,6 +351,7 @@ impl ScriptVcpu {
             tls_ro: 0,
             gs: 0,
             tls_desc: [0; 3],
+            pauth: None,
         };
         v.set_sp(sp);
         v
@@ -649,6 +654,24 @@ impl Vcpu for ScriptVcpu {
         }
     }
 
+    // As the software AArch64 core has it: keys for a 64-bit task, none for
+    // an AArch32 one.
+    fn set_pauth(&mut self, keys: Option<PauthKeys>) -> bool {
+        if keys.is_some() && self.pac_cpu().is_none() {
+            return false;
+        }
+        self.pauth = keys;
+        true
+    }
+
+    fn pac_cpu(&self) -> Option<PacCpu> {
+        (self.arch == Arch::Aarch64 && !self.mode32).then_some(PacCpu::Rsemu)
+    }
+
+    fn pauth_keys(&self) -> Option<PauthKeys> {
+        self.pauth
+    }
+
     fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
         let task = {
             let mut s = lock(&self.sh);
@@ -682,6 +705,7 @@ impl Vcpu for ScriptVcpu {
             tls_ro: self.tls_ro,
             gs: self.gs,
             tls_desc: self.tls_desc,
+            pauth: self.pauth,
         }))
     }
 
@@ -694,6 +718,7 @@ impl Vcpu for ScriptVcpu {
         self.step = false;
         self.simd.clear();
         self.tls = 0;
+        self.pauth = None;
         self.set_sp(sp);
     }
 
