@@ -3458,7 +3458,12 @@ impl Kernel {
         // (what the snapshot holds there was the old one's).
         for (mem, s) in spaces.iter_mut().zip(&machine.spaces) {
             if let Some(s) = s.as_ref().filter(|s| s.vdso32 != 0) {
-                mem.map_vvar(s.vdso32 - crate::vcpu::vdso32::VVAR_BELOW)
+                let vvar = s
+                    .vdso32
+                    .checked_sub(crate::vcpu::vdso32::VVAR_BELOW)
+                    .filter(|a| a.is_multiple_of(PAGE_SIZE))
+                    .ok_or_else(|| corrupt("a 32-bit vDSO that is not on a page of its own"))?;
+                mem.map_vvar(vvar)
                     .map_err(|e| corrupt(format!("the [vvar] page: {e:?}")))?;
             }
         }

@@ -1088,3 +1088,21 @@ fn a_file_mapping_that_wraps_is_refused() {
         );
     }
 }
+
+/// The `[vvar]` page of an i386 program is mapped a page under its vDSO:
+/// an address under one page underflowed, one off a page boundary mapped
+/// two pages with one frame.
+#[test]
+fn a_32_bit_vdso_off_its_page_is_refused() {
+    for at in [0x10, 0xff7f_bfff] {
+        let bytes = edited(
+            seed("i386/0/"),
+            kind::MACHINE,
+            |m: &mut img::MachineImage| {
+                m.spaces[0].as_mut().unwrap().vdso32 = at;
+            },
+        );
+        let said = refusal(&bytes);
+        assert!(said.contains("32-bit vDSO"), "{at:#x}: {said}");
+    }
+}
