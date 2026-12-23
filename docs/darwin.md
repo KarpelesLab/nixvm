@@ -81,15 +81,16 @@ What doesn't run yet, and why:
 | Threads | `bsdthread_register` (libpthread's entry points, `pthread_t` size, TSD and thread-self offsets; the features: dispatch function, fine priorities, `bsdthread_ctl`, maintenance/default QoS, kevent and workloop workqueues), `bsdthread_create` (a clone at `thread_start` with the registers and TSD libpthread's contract says), `bsdthread_terminate`, `__pthread_kill` (the thread a port names), `proc_info` thread names (`kernel/darwin/thread.rs`) |
 | Waits | real blocking on nixvm's futex machinery: `ulock_wait`/`ulock_wait2`/`ulock_wake` (compare-and-wait, unfair locks with their waiters count, 64-bit and shared words, `ULF_NO_ERRNO`), `psynch_cv*` (libpthread's condition variables), Mach semaphores (`semaphore_wait`/`timedwait`/`signal`/`signal_all`/`wait_signal`), `mach_msg` receives (with `MACH_RCV_TIMEOUT`), `kevent`, `mach_wait_until`, `clock_sleep_trap` (`wait.rs`, `psynch.rs`) |
 | Workqueue | `workq_open`, `workq_kernreturn` (`REQTHREADS`, `THREAD_RETURN`, `THREAD_KEVENT_RETURN`, `THREAD_WORKLOOP_RETURN`, `SETUP_DISPATCH`, …): threads at `start_wqthread`, parked when idle and handed the next request (`workq.rs`) |
-| kqueue | `kqueue`, `kevent`, `kevent64`, `kevent_qos` with `EVFILT_USER`, `EVFILT_TIMER`, `EVFILT_READ`/`WRITE`, `EVFILT_MACHPORT` (ports and port sets), `EVFILT_PROC` (`NOTE_FORK`, `NOTE_EXEC`, `NOTE_EXIT`, `NOTE_EXITSTATUS`), `EVFILT_SIGNAL`, `EVFILT_VNODE`; the workqueue kqueue's events go to workqueue threads (one event manager at a time); `kevent_id` workloops: thread requests, sync wait/wake, debounce (`ESTALE`), ownership (`kqueue.rs`, `workloop.rs`) |
+| kqueue | `kqueue`, `kevent`, `kevent64`, `kevent_qos` with `EVFILT_USER`, `EVFILT_TIMER`, `EVFILT_READ`/`WRITE` (a socket's with its counts: bytes to read or room to write, a listener's waiting connections, `EV_EOF` with the pending error, `NOTE_LOWAT`, `EV_CLEAR` firing once per change), `EVFILT_MACHPORT` (ports and port sets), `EVFILT_PROC` (`NOTE_FORK`, `NOTE_EXEC`, `NOTE_EXIT`, `NOTE_EXITSTATUS`), `EVFILT_SIGNAL`, `EVFILT_VNODE`; the workqueue kqueue's events go to workqueue threads (one event manager at a time); `kevent_id` workloops: thread requests, sync wait/wake, debounce (`ESTALE`), ownership (`kqueue.rs`, `workloop.rs`) |
 | BSD calls | ~150 numbers: files (`open`/`openat`/`read`/`write`/`pread`/`stat64`/`fstat64`/`lstat64`/`fstatat64`/`getdirentries64`/`readlink`/…), descriptors (`dup`/`dup2`/`pipe`/`fcntl`/`ioctl`, `select`/`poll`), memory (`mmap` 16 KiB-aligned, `munmap`, `mprotect`, `msync`), identity, the process and signal calls above, `getrlimit`, `gettimeofday`, `getentropy`, `sysctl`/`sysctlbyname` (the release from the root's `SystemVersion.plist`), `csops`, `issetugid`, `thread_selfid`, `__mac_syscall("AMFI")` (dyld's policy), `abort_with_payload` |
 | Files | `statfs64`/`fstatfs64`/`getfsstat64` (the sandbox's mounts), `getattrlist`/`fgetattrlist`/`getattrlistat`/`getattrlistbulk` (common, volume, directory, file and extended-common attributes in XNU's order; `ATTR_CMN_RETURNED_ATTRS`; volume capabilities), `setattrlist`/`fsetattrlist`/`setattrlistat` (times, owner, mode), `utimes`/`futimes`, the eight extended-attribute calls, `pathconf`/`fpathconf`, `chflags`/`fchflags`, `clonefileat`/`fclonefileat`, `renameatx_np` (`RENAME_SWAP`, `RENAME_EXCL`), `open_dprotected_np`, `guarded_open_np`/`guarded_close_np`/`guarded_write_np`/`guarded_pwrite_np`/`guarded_writev_np`, `fsgetpath`, `stat64_extended` and its kin, `mkfifo`/`mknod`; `fcntl` record locks (`F_GETLK`/`F_SETLK`/`F_SETLKW`, `F_OFD_*`), `F_PREALLOCATE`, `F_PUNCHHOLE`, `F_GETPATH`, `F_FULLFSYNC`, `F_ADDFILESIGS_RETURN`, the cache hints (`files.rs`, `statfs.rs`, `attrlist.rs`, `setattr.rs`, `xattr.rs`, `flock.rs`, `select.rs`; see *Files, terminals and the process table*) |
 | Terminals | Darwin's `struct termios` both ways (flag bits, `c_cc` slots, speeds: `TIOCGETA`, `TIOCSETA`/`TIOCSETAW`/`TIOCSETAF`), the window size, `TIOCSCTTY`/`TIOCNOTTY`, `TIOCGPGRP`/`TIOCSPGRP`, `TIOCOUTQ`, `TIOCDRAIN`, `TIOCFLUSH`, `TIOCSTOP`/`TIOCSTART`, `TIOCGETD`, `FIODTYPE`, the pty requests behind `grantpt`/`unlockpt`/`ptsname`; a pty's slave is `/dev/ttysNNN`, listed in `/dev` where `ttyname(3)` looks (`termios.rs`, `ttyname.rs`) |
+| Sockets | `socket`, `socketpair`, `bind`, `listen`, `accept`, `connect`, `connectx`, `disconnectx`, `getsockname`/`getpeername`, `sendto`/`sendmsg`/`sendmsg_x`, `recvfrom`/`recvmsg`/`recvmsg_x`, `shutdown`, `getsockopt`/`setsockopt` and the `_nocancel` forms, on the VM's own socket layer (`AF_UNIX`, `AF_INET`, `AF_INET6`; stream and datagram), under the network the embedder granted; BSD addresses, Darwin's option, flag and control-message numbers and layouts, `SO_NOSIGPIPE`, `LOCAL_PEERCRED`; `SIOCGIF*` and `sysctl`'s `NET_RT_IFLIST`/`IFLIST2` (`getifaddrs`, `ifconfig`); `getaddrinfo` answered where `mDNSResponder` would listen; `getlogin`/`setlogin` (`socket.rs`, `sockaddr.rs`, `sockopt.rs`, `netif.rs`, `dns.rs`; see *Sockets and name resolution*) |
 | Process table | `sysctl` `kern.proc.{all,pid,pgrp,session,tty,uid,ruid}` (`struct kinfo_proc`), `kern.procargs`/`kern.procargs2`, the tree's own `name`/`next`/`name2oid`/`oidfmt` nodes (what `sysctl(8)` and `sysctl -a` walk), `vm.loadavg`, `vm.swapusage`; `proc_info`: `proc_listpids` (all, by group, terminal, user, real user, parent), `proc_pidinfo` of any process the task can see (`PROC_PIDTBSDINFO`, `PROC_PIDT_SHORTBSDINFO`, `PROC_PIDUNIQIDENTIFIERINFO`, `PROC_PIDPATHINFO`; of its own user's: `PROC_PIDTASKINFO`, `PROC_PIDTASKALLINFO`, `PROC_PIDLISTFDS`, `PROC_PIDLISTFILEPORTS`, `PROC_PIDVNODEPATHINFO`, `PROC_PIDREGIONINFO`, `PROC_PIDREGIONPATHINFO`, `PROC_PIDREGIONPATHINFO2`), `proc_pidfdinfo` (`PROC_PIDFDVNODEINFO`, `PROC_PIDFDVNODEPATHINFO`, `PROC_PIDFDPIPEINFO`, `PROC_PIDFDKQUEUEINFO`), `proc_pid_rusage` (`procs.rs`, `kinfo.rs`, `procinfo.rs`, `sysctl.rs`) |
 | Mach traps | `task_self`, `thread_self`, `host_self`, `mach_reply_port`, `thread_get_special_reply_port`, port allocate/construct/deallocate, port set members (insert/move/extract), `mach_msg`/`mach_msg2`, `mk_timer_*` (timer ports), semaphores, `mach_vm_allocate`/`_map`/`_deallocate`/`_protect`, `mach_absolute_time`, `mach_timebase_info`, `mach_wait_until`, `clock_sleep_trap`, `swtch_pri`/`thread_switch`, `pid_for_task`, `task_for_pid` and `task_name_for_pid` (self only), `mach_port_request_notification`, `mach_port_get_attributes` |
 | Platform calls | `thread_set_tsd_base` (`TPIDRRO_EL0`), cache maintenance |
-| Tested by | `tests/darwin.rs`: a static `LC_UNIXTHREAD` program and an `LC_MAIN` program run through a stand-in dyld (`tests/darwin/dyld.S`), built at test time with `clang -target arm64-apple-macos13` + `ld64.lld`, checking each call's result, one line each (over 200); `NIXVM_DARWIN_ROOT=<root>` runs real tools (file tools, `ps`, `lsof`, `sysctl`, `stty` and an interactive `zsh` on a pty among them) and shell pipelines, and on a Mac (`/`) `tests/darwin/threads.c`, `signals.c`, `procs.c`, `ports.c` and `events.c` |
-| Not yet | Mach queue limits, vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `POSIX_SPAWN_RESETIDS`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, file flags and creation times (the VFS keeps neither), `F_SETLKWTIMEOUT`, `proc_info`'s thread and socket flavours, `task_read_for_pid` (`ps` shows no state or sizes without it), `getlogin`/`setlogin`, sockets, x86-64 Darwin, PAuth on rsemu |
+| Tested by | `tests/darwin.rs`: a static `LC_UNIXTHREAD` program and an `LC_MAIN` program run through a stand-in dyld (`tests/darwin/dyld.S`), built at test time with `clang -target arm64-apple-macos13` + `ld64.lld`, checking each call's result, one line each (over 200); `NIXVM_DARWIN_ROOT=<root>` runs real tools (file tools, `ps`, `lsof`, `sysctl`, `stty` and an interactive `zsh` on a pty among them) and shell pipelines, and on a Mac (`/`) `tests/darwin/threads.c`, `signals.c`, `procs.c`, `ports.c` and `events.c`; `tests/darwin/sockets.c` makes each socket call on arm64 and x86-64 (over 100 lines); on a real root `nc`, `rsync`, `ifconfig`, `curl` and `tests/darwin/sockets.py` run on loopback with no network, and with `NIXVM_NET=host` `getaddrinfo`, `curl` and `git ls-remote` reach the internet |
+| Not yet | Mach queue limits, vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `POSIX_SPAWN_RESETIDS`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, file flags and creation times (the VFS keeps neither), `F_SETLKWTIMEOUT`, `proc_info`'s thread and socket flavours, `task_read_for_pid` (`ps` shows no state or sizes without it), raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, PAuth on rsemu |
 
 Run one:
 
@@ -614,6 +615,84 @@ What a Darwin program is told, where the kernel has no such thing:
   name their file. The program and `dyld` are copied in by the loader, so
   their regions name none; the shared cache's do.
 
+### Sockets and name resolution
+
+A Darwin task's sockets are the VM's (`kernel::net`): the same objects a
+Linux task gets, in the same network namespace, behind the same policy.
+With no network granted there is loopback and nothing else; `connect` to
+anywhere else is `ENETUNREACH`, and nothing here opens a host socket on its
+own. The personality translates at the call:
+
+- **Addresses** are BSD's: a length byte, a one-byte family (`AF_INET6` is
+  30), `sockaddr_un` with 104 bytes of path. A call that returns one writes
+  what fits and stores the length it wrote, as XNU does; a stream's
+  `recvfrom` names no sender. A connected `AF_UNIX` socket knows the path
+  it was connected to at both ends (the pair itself keeps none: the
+  personality remembers it).
+- **Options**: `SOL_SOCKET` is `0xffff`; each option Darwin and Linux share
+  is renumbered, and a flag option reads back as its bit, not as 1
+  (`SO_REUSEADDR` is 4, `TCP_NODELAY` 4). `SO_LINGER` counts in ticks and
+  `SO_LINGER_SEC` in seconds; a timeout is a 16-byte `timeval`; `SO_NREAD`
+  and `SO_NWRITE` count; `SO_NOSIGPIPE` is kept by the personality (a write
+  to such a socket is sent with `MSG_NOSIGNAL`, which Darwin has no flag
+  for) and inherited by `accept`, with `O_NONBLOCK`. `LOCAL_PEERCRED` is a
+  `struct xucred`. A handful of hints with nothing to act on here are
+  accepted and read back (`SO_NOADDRERR`, `SO_DEFUNCTOK`, …); every other
+  option is `ENOPROTOOPT`, recorded as unsupported, rather than stored and
+  ignored.
+- **Messages**: `msghdr` is 48 bytes and `cmsghdr` 12, aligned to 4;
+  `SCM_RIGHTS` both ways, cut with `MSG_CTRUNC` when the room is short;
+  any other control message on a send is `EINVAL`. `sendmsg_x` and
+  `recvmsg_x` move several datagrams a call. A flag with no meaning here
+  is `EINVAL`, recorded.
+- **Events**: a socket's `EVFILT_READ` and `EVFILT_WRITE` carry what XNU's
+  do — the bytes waiting or the room left, a listener's queue length,
+  `EV_EOF` (with the error in `fflags`) while data is still to be read,
+  `NOTE_LOWAT` — on a kqueue, the workqueue's and a workloop's, which is
+  how libdispatch's sources see sockets.
+- **Interfaces** are the socket layer's under Darwin's names: `lo0`, and
+  `utun0` for the link a granted network shows the guest. `getifaddrs`
+  reads them from `sysctl` (`NET_RT_IFLIST`), `ifconfig` from that and the
+  `SIOCGIF*` ioctls.
+- **Refused, loudly**: `AF_ROUTE`, `AF_SYSTEM`, `PF_NDRV` and unknown
+  families (`EAFNOSUPPORT`), raw sockets (`EPERM` without privilege, else
+  `EPROTONOSUPPORT`), `necp_*`, `peeloff`, `socket_delegate`,
+  `pid_shutdown_sockets` (`ENOSYS`); each shows in the run's unsupported
+  list.
+
+**Name resolution.** Darwin's `getaddrinfo` does not speak DNS. It asks the
+resolver daemon, `mDNSResponder`, over a stream socket at
+`/var/run/mDNSResponder` (the DNS-SD client protocol: a shared connection,
+one `DNSServiceQueryRecord` each for `A` and `AAAA`, the request's last
+byte carrying a socket for its error code), and with nobody there it fails
+at once: only `/etc/hosts` is read without the daemon. A VM runs no daemon,
+so nixvm stands in for this one the way it stands in for the kernel
+(`kernel/darwin/dns.rs`): a `connect` to that path that finds no listener
+in the guest is connected to the stand-in. (A guest that runs a daemon of
+its own at the path gets its own.)
+
+The stand-in answers nothing by itself. Each question goes out as a DNS
+query from a UDP socket of the VM's socket layer, in the asking task's
+network namespace, to the resolvers the guest's `/etc/resolv.conf` names
+and then to the ones nixvm gives a guest that has no such file (a Darwin
+root's `resolv.conf` describes the machine it came from, whose resolvers
+this VM may not be allowed to reach). Those datagrams are a guest's
+datagrams: routed, intercepted (`Egress::resolve`, name allowlists) and
+refused like any other. The records of the answer are passed on as they
+came, `CNAME`s included when asked for; a name without the record, a name
+that does not exist, and no resolver that can be asked (no network) are
+all the daemon's "no such record", which `getaddrinfo` reports as
+`EAI_NONAME` without waiting. A resolver that does not answer in two
+seconds is followed by the next; a query that asked for a timeout gets it
+after thirty. The service has no thread: it takes its turn at the start of
+Darwin tasks' system calls while it has connections.
+
+Certificate trust is another daemon's (`trustd`), which is not stood in
+for: a TLS client that verifies against a file (`curl` with
+`/etc/ssl/cert.pem`, `git`) works for the chains that file covers, and
+fails verification where the Mac itself would have fallen back to the
+system trust store.
+
 ### System calls: the plan by area
 
 Done in round 1 is listed above. What libSystem and simple tools need next,
@@ -641,7 +720,7 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
    seconds), clones (`clonefileat` is `ENOTSUP`; `cp -c` copies), guard
    enforcement, `F_SETLKWTIMEOUT`, `F_LOG2PHYS`, `searchfs`, `exchangedata`,
    ACLs, the terminal requests Linux's ptys lack (`TIOCSTI`, `TIOCEXCL`,
-   `TIOCPKT`), `getlogin`/`setlogin`.
+   `TIOCPKT`).
 7. *(done, round 6)* **sysctl/proc_info**: `kern.proc.*`, `kern.procargs2`
    and `proc_info` for the processes a task can see, below. Left: the
    thread flavours (`PROC_PIDTHREADINFO`, `PROC_PIDLISTTHREADS`), socket
@@ -652,9 +731,16 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
    which is where `ps` gets a process's state, sizes and CPU share.
 8. *(rounds 4 and 5)* **Processes** still need `POSIX_SPAWN_RESETIDS`,
    fileports, `setpriority` and `process_policy`.
-9. **Networking**: sockets with `sockaddr` `sa_len` bytes, Darwin socket
-   options and `MSG_*`/`SOCK_*` values, `connectx`, `recvmsg_x`, `necp`
-   stubs, and `mDNSResponder` absence (DNS through `/etc/resolv.conf`).
+9. *(done, round 7)* **Networking**: see *Sockets and name resolution*
+   below. Left: raw, routing (`AF_ROUTE`), `AF_SYSTEM`/`kern_control` and
+   `PF_NDRV` sockets and `necp_*` (refused: `EAFNOSUPPORT`, `EPERM` or
+   `EPROTONOSUPPORT`, `ENOSYS`, each recorded as unsupported), the
+   connection-less `connectx` forms (a source address, TFO data), `SCM_CREDS`
+   and the timestamp control messages, `SO_TIMESTAMP` and the options with
+   no Linux counterpart, `ifconfig`'s IPv6 ioctls (`SIOCGIFAFLAG_IN6`, …),
+   route dumps (`NET_RT_DUMP`), multicast DNS, DNS over TCP for a truncated
+   answer, the daemon's other operations (browse, register, …), and
+   `proc_info`'s socket flavours.
 10. **x86-64 Darwin** on KVM and rsemu's x86 core. *Done, round 6, for
     synthetic programs* (`src/kernel/darwin/x86.rs`, `signal_x86.rs`,
     `src/darwin/commpage_x86.rs`; `tests/darwin/x86.rs` runs

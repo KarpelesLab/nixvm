@@ -449,8 +449,23 @@ fn boot(root: &Path, argv: &[&str]) -> (i32, String, String) {
 
 /// [`boot`] with `mem` bytes of guest memory.
 fn boot_with(root: &Path, argv: &[&str], mem: u64) -> (i32, String, String) {
+    boot_on(root, argv, mem, None)
+}
+
+/// [`boot_with`] on `network` (`None`: whatever `NIXVM_NET` says, which is
+/// no network unless it is set).
+fn boot_on(
+    root: &Path,
+    argv: &[&str],
+    mem: u64,
+    network: Option<nixvm::Network>,
+) -> (i32, String, String) {
     let (out, err) = (Capture::default(), Capture::default());
-    let outcome = Sandbox::builder()
+    let mut builder = Sandbox::builder();
+    if let Some(n) = network {
+        builder = builder.network(n);
+    }
+    let outcome = builder
         .arch(Arch::Aarch64)
         .mem_bytes(mem)
         .root_dir(root)
@@ -1016,6 +1031,146 @@ fn a_macos_root_lists_processes() {
         out.lines().any(|l| l.trim() == "tty=/dev/ttys000 42"),
         "zsh -i: {out}"
     );
+}
+
+/// Tools of a real macOS userland on the VM's sockets, with no network
+/// granted (`NIXVM_DARWIN_ROOT`, as [`a_macos_root_runs_echo`]): `nc` both
+/// ways over loopback, `rsync` between two directories (a `socketpair` to
+/// its own child), `ifconfig` (`getifaddrs`), `curl` to a server inside the
+/// VM, a name that `/etc/hosts` has, a name only a resolver has (which
+/// nothing here reaches: the lookup fails, at once), and
+/// `tests/darwin/sockets.py` when the root has `python3`.
+#[test]
+fn a_macos_root_runs_socket_tools() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    let root = Path::new(&root);
+    let _one = one_at_a_time();
+    let mem = 1 << 30;
+    let off = || Some(nixvm::Network::None);
+    let sh = |script: &str| boot_on(root, &["/bin/sh", "-c", script], mem, off());
+    // The listener may take a while to be there on a busy host: the client
+    // asks until it is.
+    let (code, out, err) = sh(
+        "(echo served | /usr/bin/nc -l 127.0.0.1 7001 > /tmp/nc.got) & \
+         n=0; until echo asked | /usr/bin/nc 127.0.0.1 7001; do \
+           n=$((n+1)); [ $n -lt 120 ] || exit 9; sleep 1; done; wait; cat /tmp/nc.got",
+    );
+    assert_eq!((code, out.as_str()), (0, "served\nasked\n"), "nc: {err}");
+    let (code, out, err) = sh("mkdir -p /tmp/a/sub /tmp/b && echo one > /tmp/a/x && \
+         echo two > /tmp/a/sub/y && /usr/bin/rsync -a /tmp/a/ /tmp/b/ && cat /tmp/b/x /tmp/b/sub/y");
+    assert_eq!((code, out.as_str()), (0, "one\ntwo\n"), "rsync: {err}");
+    let (code, out, err) = boot_on(root, &["/sbin/ifconfig", "lo0"], mem, off());
+    assert_eq!(code, 0, "ifconfig: {err}");
+    assert!(
+        out.contains("lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST>")
+            && out.contains("inet 127.0.0.1 netmask 0xff000000"),
+        "ifconfig lo0: {out}{err}"
+    );
+    // A name the resolver daemon would have to ask for: nixvm answers in
+    // its place, and with no network there is nobody to ask.
+    let (code, _, err) = boot_on(
+        root,
+        &["/usr/bin/curl", "-sS", "-m", "120", "http://example.com/"],
+        mem,
+        off(),
+    );
+    assert_eq!(code, 6, "curl without a network: {err}");
+    assert!(err.contains("Could not resolve host"), "curl: {err}");
+    if !root
+        .join("Library/Developer/CommandLineTools/usr/bin/python3")
+        .exists()
+    {
+        eprintln!("no Command Line Tools in the root (python3); skipping the python parts");
+        return;
+    }
+    let script = std::fs::read_to_string(src("sockets.py")).unwrap();
+    let (code, out, err) = boot_on(root, &["/usr/bin/python3", "-c", &script], mem, off());
+    assert_eq!(code, 0, "sockets.py: {err}");
+    let want = [
+        "tcp b'TCP HELLO' 127.0.0.1 b''",
+        "udp b'udp hello' b'olleh pdu' 127.0.0.1",
+        "udp6 b'six'",
+        "unix b'fd' True True b'through' /tmp/py.sock /tmp/py.sock",
+        "pair b'dg'",
+        "poll 1 1 True 127.0.0.1",
+    ];
+    assert_eq!(out.lines().collect::<Vec<_>>(), want, "sockets.py: {err}");
+    // A server in the VM, by address and by a name of `/etc/hosts`.
+    let (code, out, err) = sh(
+        "mkdir -p /tmp/www && echo 'served by the guest' > /tmp/www/index.html && \
+         cd /tmp/www && (/usr/bin/python3 -m http.server 8088 --bind 127.0.0.1 >/dev/null 2>&1 &) ; \
+         n=0; until /usr/bin/curl -sS -m 60 http://127.0.0.1:8088/index.html 2>/dev/null; do \
+           n=$((n+1)); [ $n -lt 120 ] || exit 9; sleep 1; done; \
+         /usr/bin/curl -sS -m 60 http://localhost:8088/index.html",
+    );
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "served by the guest\nserved by the guest\n"),
+        "curl to the guest's own server: {err}"
+    );
+}
+
+/// A real macOS userland on the host's network (`NIXVM_DARWIN_ROOT`, and
+/// `NIXVM_NET=host`: skipping without, so the default suite needs no
+/// internet): `getaddrinfo` of a public name, answered from the VM's
+/// resolvers where the root's `mDNSResponder` would be; `curl` over HTTP
+/// and over TLS; `git ls-remote` over HTTPS.
+#[test]
+fn a_macos_root_reaches_the_network() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    if std::env::var("NIXVM_NET").as_deref() != Ok("host") {
+        eprintln!("NIXVM_NET=host not set (these reach the internet); skipping");
+        return;
+    }
+    let root = Path::new(&root);
+    let _one = one_at_a_time();
+    let mem = 1 << 30;
+    let on = || Some(nixvm::Network::Host);
+    let curl = |url: &str| {
+        let argv = ["/usr/bin/curl", "-sS", "-m", "300", "-o", "/dev/null"];
+        let argv = [&argv[..], &["-w", "%{http_code}", url]].concat();
+        boot_on(root, &argv, mem, on())
+    };
+    let (code, out, err) = curl("http://example.com/");
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "200"),
+        "curl http://example.com: {err}"
+    );
+    let (code, out, err) = curl("https://www.apple.com/");
+    assert_eq!(code, 0, "curl https://www.apple.com: {err}");
+    assert!(out.starts_with('2') || out.starts_with('3'), "https: {out}");
+    if !root
+        .join("Library/Developer/CommandLineTools/usr/bin/git")
+        .exists()
+    {
+        eprintln!("no Command Line Tools in the root (python3, git); skipping those");
+        return;
+    }
+    let lookup = "import socket\n\
+         a = socket.getaddrinfo('example.com', 80, 0, socket.SOCK_STREAM)\n\
+         print(len(a) > 0, all(x[4][1] == 80 for x in a))";
+    let (code, out, err) = boot_on(root, &["/usr/bin/python3", "-c", lookup], mem, on());
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "True True\n"),
+        "getaddrinfo: {err}"
+    );
+    let argv = [
+        "/usr/bin/git",
+        "ls-remote",
+        "https://github.com/git/git.git",
+        "HEAD",
+    ];
+    let (code, out, err) = boot_on(root, &argv, mem, on());
+    assert_eq!(code, 0, "git ls-remote: {err}");
+    assert!(out.trim_end().ends_with("\tHEAD"), "git ls-remote: {out}");
 }
 
 /// The Command Line Tools' shims (`NIXVM_DARWIN_ROOT=/` on a Mac with the
