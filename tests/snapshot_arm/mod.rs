@@ -32,7 +32,7 @@ use super::{Boot, Out, restore_and_run_with, setup_env, wait_ready};
 const PROGRAMS: &[&str] = &["snap_basic", "snap_threads", "snap_block", "snap_cpu"];
 
 /// The guests built for aarch64 only (they make 64-bit calls by number).
-const AARCH64_PROGRAMS: &[&str] = &["snap_futex", "snap_notify"];
+const AARCH64_PROGRAMS: &[&str] = &["snap_futex", "snap_notify", "snap_sound"];
 
 /// Whether `cc --version` runs.
 fn runs(cc: &str) -> bool {
@@ -438,6 +438,37 @@ fn aarch64_seccomp_user_notification_listeners_restore() {
     );
     if hvf_wanted() {
         round_trip(dir, "snap_notify", "hvf", 2, &[("rsemu", 2), ("hvf", 2)]);
+    }
+}
+
+/// A sound card in use (`snap_sound`: a running mapped stream, its timer,
+/// the mixer, control events) restores on aarch64 as on x86-64, serial and
+/// SMP, and plays its tone through, every frame once.
+#[test]
+fn an_aarch64_sound_card_in_use_restores() {
+    let Some(dir) = built_aarch64() else { return };
+    let elf = std::fs::read(dir.join("snap_sound")).unwrap();
+    let trip = |from: &str, ncpus: usize, to: &[(&str, usize)]| {
+        let Some(b) = backend(from) else { return };
+        let (snap, before) = super::sound_snapshot(boot(&elf, b, ncpus), from);
+        for &(target, n) in to {
+            let Some(b) = backend(target) else { continue };
+            let what = format!("snap_sound: {from} x{ncpus} -> {target} x{n}");
+            let opts = RestoreOptions::default().backend(b).ncpus(n);
+            super::sound_restored(&snap, &before, opts, &what);
+            eprintln!("{what}: ok");
+        }
+    };
+    for from in backends() {
+        let Some(b) = backend(from) else { continue };
+        super::sound_plain(boot(&elf, b, 1), from);
+        let to: Vec<(&str, usize)> = backends().into_iter().map(|b| (b, 1)).collect();
+        trip(from, 1, &to);
+    }
+    trip("rsemu", 1, &[("rsemu", 2)]);
+    trip("rsemu", 2, &[("rsemu", 2), ("rsemu", 1)]);
+    if hvf_wanted() {
+        trip("hvf", 2, &[("rsemu", 2), ("hvf", 2)]);
     }
 }
 

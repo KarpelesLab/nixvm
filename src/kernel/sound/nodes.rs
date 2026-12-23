@@ -87,7 +87,9 @@ fn status(sound: &Sound, dir: usize) -> Vec<u8> {
 }
 
 impl Kernel {
-    pub(super) fn sound_nodes(&self, sound: &Sound) {
+    /// `udev`: leave udev's database for the card too (files, which a
+    /// machine restored from a snapshot already has).
+    pub(super) fn sound_nodes(&self, sound: &Sound, udev: bool) {
         let devs = [
             ("controlC0", CONTROL_MINOR),
             ("pcmC0D0p", PLAYBACK_MINOR),
@@ -261,6 +263,9 @@ impl Kernel {
             ("/proc/asound", asound),
         ] {
             self.add_dev_nodes(point, n);
+        }
+        if !udev {
+            return;
         }
         // udev's database, as udevd leaves it for a sound card.
         let db = |props: &[&str]| {

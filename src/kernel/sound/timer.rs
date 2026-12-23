@@ -132,6 +132,62 @@ fn get(b: &[u8], off: usize) -> u32 {
 }
 
 impl TimerFile {
+    /// Whether `other` is the same open file.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// As a snapshot records it.
+    pub(super) fn image(&self) -> crate::snapshot::image::SndTimerImage {
+        let t = self.0.st.lock().unwrap();
+        crate::snapshot::image::SndTimerImage {
+            stream: t.stream.map(|s| s as u32),
+            running: t.running,
+            format: match t.format {
+                Format::Plain => 0,
+                Format::Tread32 => 1,
+                Format::Tread64 => 2,
+            },
+            ticks: t.ticks,
+            pending: t.pending,
+            filter: t.filter,
+            queue: t.queue.iter().copied().collect(),
+            resolution: t.resolution,
+            lost: t.lost,
+            nonblock: self.nonblock(),
+        }
+    }
+
+    /// The open file a snapshot recorded, on the restored card `sound`.
+    pub(super) fn restored(
+        sound: &Sound,
+        i: &crate::snapshot::image::SndTimerImage,
+    ) -> Result<Self, String> {
+        let format = match i.format {
+            0 => Format::Plain,
+            1 => Format::Tread32,
+            2 => Format::Tread64,
+            f => return Err(format!("a sound timer read format {f}")),
+        };
+        if i.stream.is_some_and(|s| s > 1) || i.ticks == 0 || i.queue.len() > 128 {
+            return Err("a sound timer of no stream, or with no period".into());
+        }
+        let file = sound.open_timer();
+        *file.0.st.lock().unwrap() = TimerState {
+            stream: i.stream.map(|s| s as usize),
+            running: i.running,
+            format,
+            ticks: i.ticks,
+            pending: i.pending,
+            filter: i.filter,
+            queue: i.queue.iter().copied().collect(),
+            resolution: i.resolution,
+            lost: i.lost,
+        };
+        file.set_nonblock(i.nonblock);
+        Ok(file)
+    }
+
     pub(super) fn set_nonblock(&self, nb: bool) {
         self.0.nonblock.store(nb, Ordering::Relaxed);
     }

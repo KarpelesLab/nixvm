@@ -78,6 +78,26 @@ impl Mixer {
         }
     }
 
+    /// As a snapshot records it: the volumes and the switches, playback
+    /// left and right, then capture's.
+    pub fn image(&self) -> (Vec<u32>, Vec<bool>) {
+        (self.volume.concat(), self.on.concat())
+    }
+
+    /// From a snapshot's record.
+    pub fn from_image(volume: &[u32], on: &[bool]) -> Result<Self, String> {
+        let (&[p0, p1, c0, c1], &[sp0, sp1, sc0, sc1]) = (volume, on) else {
+            return Err("a sound mixer that isn't four values".into());
+        };
+        if volume.iter().any(|&v| v > VOLUME_MAX) {
+            return Err("a sound mixer volume out of range".into());
+        }
+        Ok(Self {
+            volume: [[p0, p1], [c0, c1]],
+            on: [[sp0, sp1], [sc0, sc1]],
+        })
+    }
+
     /// Set element `elem`; whether that changed it.
     fn set(&mut self, elem: usize, v: [i64; 2]) -> bool {
         let (_, switch, dir) = ELEMS[elem];
@@ -192,6 +212,46 @@ pub(super) fn card_info() -> Vec<u8> {
 }
 
 impl CtlFile {
+    /// Whether `other` is the same open file.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// As a snapshot records it.
+    pub(super) fn image(&self) -> crate::snapshot::image::SndCtlImage {
+        crate::snapshot::image::SndCtlImage {
+            subscribed: self.0.subscribed.load(Ordering::Relaxed),
+            nonblock: self.nonblock(),
+            events: self
+                .0
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&e| e as u32)
+                .collect(),
+        }
+    }
+
+    /// The open file a snapshot recorded, on the restored card `sound`.
+    pub(super) fn restored(
+        sound: &Sound,
+        i: &crate::snapshot::image::SndCtlImage,
+    ) -> Result<Self, String> {
+        if i.events.iter().any(|&e| e as usize >= ELEMS.len()) {
+            return Err("a sound control event for no element".into());
+        }
+        let file = sound.open_ctl();
+        file.0.subscribed.store(i.subscribed, Ordering::Relaxed);
+        file.set_nonblock(i.nonblock);
+        file.0
+            .events
+            .lock()
+            .unwrap()
+            .extend(i.events.iter().map(|&e| e as usize));
+        Ok(file)
+    }
+
     pub(super) fn set_nonblock(&self, nb: bool) {
         self.0.nonblock.store(nb, Ordering::Relaxed);
     }

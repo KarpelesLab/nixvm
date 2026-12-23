@@ -40,6 +40,7 @@ mod convert;
 mod ctl;
 mod nodes;
 mod pcm;
+pub(in crate::kernel) mod snapshot;
 mod timer;
 
 use std::collections::VecDeque;
@@ -81,8 +82,14 @@ const KEEP_MS: usize = 500;
 
 /// The host's monotonic clock, in nanoseconds.
 fn host_now() -> u64 {
-    u64::try_from(crate::clock::now_monotonic().as_nanos()).unwrap_or(u64::MAX)
+    CLOCK_BASE
+        .saturating_add(u64::try_from(crate::clock::now_monotonic().as_nanos()).unwrap_or(u64::MAX))
 }
+
+/// Where the card's host times start: far enough from zero that a stream
+/// restored from a snapshot can have been started before this host's own
+/// clock began.
+const CLOCK_BASE: u64 = 1 << 60;
 
 /// The streams and the mixer.
 #[derive(Debug, Default)]
@@ -161,7 +168,7 @@ impl Sound {
             st: Mutex::new(State::default()),
             out: Mutex::new(Ring::default()),
             inp: Mutex::new(Ring::default()),
-            clock_off: AtomicI64::new(0),
+            clock_off: AtomicI64::new(-(CLOCK_BASE as i64)),
             wake: Mutex::new(None),
             next_id: AtomicU64::new(1),
         }))
@@ -202,6 +209,12 @@ impl Sound {
         } else {
             host_ns.saturating_add_signed(self.0.clock_off.load(Ordering::Relaxed))
         }
+    }
+
+    /// The card's host time at which the guest's monotonic clock reads
+    /// `guest_ns` (what [`Self::guest_ns`] turns back).
+    fn host_ns(&self, guest_ns: u64) -> u64 {
+        guest_ns.saturating_add_signed(self.0.clock_off.load(Ordering::Relaxed).saturating_neg())
     }
 
     /// Frames that played, for the console.
@@ -486,9 +499,13 @@ const fn makedev(major: u64, minor: u64) -> u64 {
 /// The sound card's turn between slices: it moves the running streams
 /// along on the clock (and being installed keeps the scheduler looking
 /// every millisecond, so they keep time while the guest waits).
-struct SoundService(Sound);
+pub(in crate::kernel) struct SoundService(Sound);
 
 impl Service for SoundService {
+    fn snapshot_service(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn service(&mut self, _kernel: &Kernel) {
         self.0.tick();
     }
@@ -501,15 +518,26 @@ impl Kernel {
     /// # Errors
     /// `EBUSY` if a sound card is already attached.
     pub fn attach_sound(&self, sound: &Sound) -> Result<(), i64> {
+        self.attach_sound_as(sound, false)
+    }
+
+    /// [`Self::attach_sound`]; `restored` for a machine made from a
+    /// snapshot, whose filesystems already hold what attaching leaves in
+    /// `/run/udev` (or lack what the guest removed there).
+    pub(in crate::kernel) fn attach_sound_as(
+        &self,
+        sound: &Sound,
+        restored: bool,
+    ) -> Result<(), i64> {
         self.sound
             .set(sound.clone())
             .map_err(|_| err(Errno::EBUSY))?;
-        sound
-            .0
-            .clock_off
-            .store(self.mono.offset_ns(), Ordering::Relaxed);
+        sound.0.clock_off.store(
+            self.mono.offset_ns().saturating_sub(CLOCK_BASE as i64),
+            Ordering::Relaxed,
+        );
         *sound.0.wake.lock().unwrap() = Some(Arc::clone(&self.io_events));
-        self.sound_nodes(sound);
+        self.sound_nodes(sound, !restored);
         self.add_service(Box::new(SoundService(sound.clone())));
         Ok(())
     }

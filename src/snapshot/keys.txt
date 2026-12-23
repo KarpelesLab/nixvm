@@ -129,6 +129,16 @@ GraphicsImage 1 kms
 GraphicsImage 2 input
 GraphicsImage 3 hotplug
 GraphicsImage 4 display
+SoundImage 0 compat
+SoundImage 1 streams
+SoundImage 2 volume
+SoundImage 3 on
+SoundImage 4 ctls
+SoundImage 5 pcms
+SoundImage 6 timers
+SoundImage 7 next_id
+SoundImage 8 played
+SoundImage 9 recording
 End 1 chunks
 chunk 1 MANIFEST
 chunk 2 MACHINE
@@ -146,5 +156,6 @@ chunk 41 HANDOFF
 chunk 42 FRAME_RUN
 chunk 43 FILE_SLOTS
 chunk 50 GRAPHICS
+chunk 51 SOUND
 chunk 7 DIGEST
 chunk 2147483647 END

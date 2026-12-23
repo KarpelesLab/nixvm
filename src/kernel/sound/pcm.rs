@@ -385,6 +385,106 @@ impl State {
     }
 }
 
+impl Runtime {
+    /// As a snapshot records it: `buf` is its buffer among the snapshot's
+    /// memory objects; its times as the guest's monotonic clock has them
+    /// (`sound`'s).
+    pub(super) fn image(&self, sound: &Sound, buf: u32) -> crate::snapshot::image::SndRuntimeImage {
+        let guest = |host_ns: u64| sound.guest_ns(host_ns, 1);
+        crate::snapshot::image::SndRuntimeImage {
+            access: self.access,
+            format: self.format,
+            channels: self.channels,
+            rate: self.rate,
+            period_size: self.period_size,
+            buffer_size: self.buffer_size,
+            buf,
+            boundary: self.boundary,
+            tstamp_mode: self.tstamp_mode,
+            avail_min: self.avail_min,
+            start_threshold: self.start_threshold,
+            stop_threshold: self.stop_threshold,
+            silence_threshold: self.silence_threshold,
+            silence_size: self.silence_size,
+            period_step: self.period_step,
+            hw_ptr: self.hw_ptr,
+            appl_ptr: self.appl_ptr,
+            base_ns: guest(self.base_ns),
+            base_pos: self.base_pos,
+            tstamp_ns: guest(self.tstamp_ns),
+            trigger_ns: (self.trigger_ns != 0).then(|| guest(self.trigger_ns)),
+            avail_max: self.avail_max,
+        }
+    }
+
+    /// From a snapshot's record, over its restored buffer `buf`, its times
+    /// put on `sound`'s clock (the restored machine's monotonic clock
+    /// carries on, and with it a running stream, from where it was).
+    /// Checked as `HW_PARAMS` checks what it sets up.
+    pub(super) fn from_image(
+        i: &crate::snapshot::image::SndRuntimeImage,
+        buf: Arc<FileObj>,
+        sound: &Sound,
+    ) -> Result<Self, String> {
+        /// Past any pointer a stream gets to.
+        const FAR: u64 = 1 << 62;
+        let sample_bytes = params::physical_width(i.format)
+            .filter(|_| HARDWARE.formats.contains(&i.format))
+            .ok_or("a sound stream of an unknown sample format")?
+            as usize
+            / 8;
+        let (lo, hi) = HARDWARE.channels;
+        let (slow, fast) = HARDWARE.rates;
+        if !(lo..=hi).contains(&i.channels) || !(slow..=fast).contains(&i.rate) {
+            return Err("a sound stream the card can't have".into());
+        }
+        if i.access > ACCESS_RW_NONINTERLEAVED || i.tstamp_mode > 1 {
+            return Err("a sound stream of an unknown access or timestamp mode".into());
+        }
+        let frame_bytes = sample_bytes * i.channels as usize;
+        let bytes = i.buffer_size.checked_mul(frame_bytes as u64);
+        if i.buffer_size == 0
+            || i.period_size == 0
+            || i.boundary < i.buffer_size
+            || i.boundary > i64::MAX as u64
+            || bytes.is_none_or(|b| b > buf.size() || b > u64::from(HARDWARE.buffer_bytes_max))
+        {
+            return Err("a sound stream whose buffer doesn't hold it".into());
+        }
+        if i.hw_ptr > FAR || i.appl_ptr > FAR || i.base_pos > FAR {
+            return Err("a sound stream's pointers out of range".into());
+        }
+        Ok(Self {
+            access: i.access,
+            format: i.format,
+            channels: i.channels,
+            rate: i.rate,
+            period_size: i.period_size,
+            buffer_size: i.buffer_size,
+            sample_bytes,
+            frame_bytes,
+            buf,
+            // (Restored pages are the root's.)
+            memcg: 0,
+            boundary: i.boundary,
+            tstamp_mode: i.tstamp_mode,
+            avail_min: i.avail_min.max(1),
+            start_threshold: i.start_threshold,
+            stop_threshold: i.stop_threshold,
+            silence_threshold: i.silence_threshold,
+            silence_size: i.silence_size,
+            period_step: i.period_step,
+            hw_ptr: i.hw_ptr,
+            appl_ptr: i.appl_ptr,
+            base_ns: sound.host_ns(i.base_ns),
+            base_pos: i.base_pos,
+            tstamp_ns: sound.host_ns(i.tstamp_ns),
+            trigger_ns: i.trigger_ns.map_or(0, |t| sound.host_ns(t).max(1)),
+            avail_max: i.avail_max,
+        })
+    }
+}
+
 /// A descriptor on a PCM device. Closing the last one stops and frees the
 /// stream.
 #[derive(Debug, Clone)]
@@ -474,6 +574,31 @@ impl PcmFile {
     /// Which way it goes.
     pub(super) fn dir(&self) -> usize {
         self.0.dir
+    }
+
+    /// Whether `other` is the same open file.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// As a snapshot records it.
+    pub(super) fn image(&self) -> crate::snapshot::image::SndPcmFileImage {
+        crate::snapshot::image::SndPcmFileImage {
+            capture: self.0.dir == CAPTURE,
+            id: self.0.id,
+            nonblock: self.nonblock(),
+        }
+    }
+
+    /// The open file a snapshot recorded, on the restored card `sound`
+    /// (whose stream its id owns).
+    pub(super) fn restored(sound: &Sound, i: &crate::snapshot::image::SndPcmFileImage) -> Self {
+        Self(Arc::new(PcmInner {
+            sound: sound.clone(),
+            dir: if i.capture { CAPTURE } else { PLAYBACK },
+            id: i.id,
+            nonblock: AtomicBool::new(i.nonblock),
+        }))
     }
 
     pub(super) fn set_nonblock(&self, nb: bool) {

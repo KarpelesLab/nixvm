@@ -3,6 +3,7 @@
 //! sockets. The memory area owns the buffers and carries each page once.
 
 use super::super::devices::{ConsoleDevices, ConsoleService, DevFile};
+use super::super::sound::SoundService;
 use super::super::{Kernel, evdev, kms};
 use super::{SnapshotError, corrupt, img, memory, unsupported};
 use crate::display::{DisplayImage, Server};
@@ -44,7 +45,7 @@ pub(super) fn blocker(kernel: &Kernel) -> Option<String> {
     let mut display = false;
     for service in &*kernel.services.lock().unwrap() {
         match service.snapshot_service() {
-            Some(s) if s.is::<ConsoleService>() => {}
+            Some(s) if s.is::<ConsoleService>() || s.is::<SoundService>() => {}
             Some(s) if !display && kernel.console_devices().is_none() && s.is::<Server>() => {
                 display = true;
                 if let Some(reason) = s.downcast_ref::<Server>()?.snapshot_blocker() {
@@ -72,6 +73,8 @@ pub(super) fn services(
             .ok_or_else(|| unsupported("a built-in service"))?;
         if let Some(console) = s.downcast_ref::<ConsoleService>() {
             image.hotplug = Some((console.epoch, console.seqnum));
+        } else if s.is::<SoundService>() {
+            // Area sound's (`super::sound`).
         } else if let Some(display) = s.downcast_ref::<Server>()
             && image.display.is_none()
             && kernel.console_devices().is_none()
@@ -143,7 +146,10 @@ pub(super) fn restore(
                 .map_err(|_| corrupt("duplicate display devices"))?;
             let files = kms.restore(&devs.screen, objects).map_err(corrupt)?;
             let input = devs.input.restore_input(input).map_err(corrupt)?;
-            let _ = kernel.snap.console.set(devs.console());
+            let _ = kernel
+                .snap
+                .console
+                .set(super::sound::console(kernel, devs.console()));
             Ok(Load {
                 files,
                 input,
@@ -178,7 +184,10 @@ pub(super) fn restore_display(
                 _ => Err(corrupt("invalid Wayland descriptor")),
             },
         )?;
-        let _ = kernel.snap.console.set(display.console());
+        let _ = kernel
+            .snap
+            .console
+            .set(super::sound::console(kernel, display.console()));
     }
     Ok(())
 }

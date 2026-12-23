@@ -2156,6 +2156,156 @@ record! {
     }
 }
 
+/// The highest [`SoundImage`] `compat` understood.
+pub const SOUND_COMPAT: u32 = 1;
+
+record! {
+    /// The sound card (area sound): its streams, mixer and open files. Its
+    /// own critical chunk ([`super::container::kind::SOUND`]), written only
+    /// when the machine has a card: an older nixvm, which would restore the
+    /// machine without one, refuses such a snapshot instead.
+    pub struct SoundImage {
+        0 => compat: u32,
+        /// The substreams: playback, then capture.
+        1 => streams: Vec<SndStreamImage>,
+        /// The mixer's volumes (0 to 100): playback left and right, then
+        /// capture left and right.
+        2 => volume: Vec<u32>,
+        /// Its switches, in the same order.
+        3 => on: Vec<bool>,
+        /// The open files of the control device, by index: what `snd-ctl`
+        /// descriptors ([`FdImage::index`]) name.
+        4 => ctls: Vec<SndCtlImage>,
+        /// Those of the PCM devices (`snd-pcm` descriptors).
+        5 => pcms: Vec<SndPcmFileImage>,
+        /// Those of the timer device (`snd-timer` descriptors).
+        6 => timers: Vec<SndTimerImage>,
+        /// The id the next open file gets.
+        7 => next_id: u64,
+        /// What played and no frontend has taken yet.
+        8 => played: Option<SndRingImage>,
+        /// What a frontend sent to record and the capture stream hasn't
+        /// taken yet.
+        9 => recording: Option<SndRingImage>,
+    }
+}
+
+record! {
+    /// One substream of the PCM device.
+    pub struct SndStreamImage {
+        /// The id of the open file that has it.
+        1 => owner: Option<u64>,
+        /// `SNDRV_PCM_STATE_*`.
+        2 => state: u32,
+        /// The clock of its timestamps (`SNDRV_PCM_TSTAMP_TYPE_*`).
+        3 => tstamp_type: u32,
+        /// Once `HW_PARAMS` set it up.
+        4 => rt: Option<SndRuntimeImage>,
+    }
+}
+
+record! {
+    /// A configured stream: its hardware and software parameters, its
+    /// buffer and its pointers.
+    pub struct SndRuntimeImage {
+        /// `SNDRV_PCM_ACCESS_*`, `SNDRV_PCM_FORMAT_*`.
+        1 => access: u32,
+        2 => format: u32,
+        3 => channels: u32,
+        4 => rate: u32,
+        /// In frames.
+        5 => period_size: u64,
+        6 => buffer_size: u64,
+        /// The buffer (what an `mmap` of the device maps): index into
+        /// `MemoryImage::objs`, its pages there.
+        7 => buf: u32,
+        /// Where the pointers wrap, as the task sees them.
+        8 => boundary: u64,
+        // Software parameters.
+        9 => tstamp_mode: u32,
+        10 => avail_min: u64,
+        11 => start_threshold: u64,
+        12 => stop_threshold: u64,
+        13 => silence_threshold: u64,
+        14 => silence_size: u64,
+        15 => period_step: u32,
+        /// The pointers, in frames since the stream was set up (not
+        /// wrapped).
+        16 => hw_ptr: u64,
+        17 => appl_ptr: u64,
+        /// The clock of a running stream: its hardware pointer was
+        /// `base_pos` at `base_ns` and runs on from there at the stream's
+        /// rate. Times here are the guest's `CLOCK_MONOTONIC`, in
+        /// nanoseconds (which carries on over a snapshot, so the stream
+        /// does).
+        18 => base_ns: u64,
+        19 => base_pos: u64,
+        /// When the pointers were last updated, and when the stream last
+        /// started, stopped or paused (`None`: never).
+        20 => tstamp_ns: u64,
+        21 => trigger_ns: Option<u64>,
+        22 => avail_max: u64,
+    }
+}
+
+record! {
+    /// An open file of the control device.
+    pub struct SndCtlImage {
+        /// `SNDRV_CTL_IOCTL_SUBSCRIBE_EVENTS`.
+        1 => subscribed: bool,
+        2 => nonblock: bool,
+        /// The mixer elements whose change it hasn't read yet, oldest
+        /// first.
+        3 => events: Vec<u32>,
+    }
+}
+
+record! {
+    /// An open file of a PCM device.
+    pub struct SndPcmFileImage {
+        /// The capture device's (else the playback one's).
+        1 => capture: bool,
+        /// Its id (its stream's `owner`).
+        2 => id: u64,
+        3 => nonblock: bool,
+    }
+}
+
+record! {
+    /// An open file of the timer device.
+    pub struct SndTimerImage {
+        /// The stream whose period timer it selected (0 playback, 1
+        /// capture).
+        1 => stream: Option<u32>,
+        2 => running: bool,
+        /// How reads come: 0 `snd_timer_read`, 1 `snd_timer_tread` with a
+        /// 32-bit `time_t`, 2 with a 64-bit one.
+        3 => format: u32,
+        /// Periods to a tick, and periods since the last one.
+        4 => ticks: u32,
+        5 => pending: u32,
+        /// `snd_timer_params.filter`.
+        6 => filter: u32,
+        /// Ticks not read yet: the guest's monotonic time, how many.
+        7 => queue: Vec<(u64, u32)>,
+        /// A tick's length in nanoseconds.
+        8 => resolution: u32,
+        9 => lost: u32,
+        10 => nonblock: bool,
+    }
+}
+
+record! {
+    /// Sound on its way between the card and a frontend: 16-bit samples.
+    pub struct SndRingImage {
+        1 => rate: u32,
+        2 => channels: u32,
+        3 => data: Bytes,
+        /// Played sound only: a stream is playing.
+        4 => playing: bool,
+    }
+}
+
 #[cfg(test)]
 mod key_tests {
     use super::*;
@@ -2185,6 +2335,7 @@ mod key_tests {
                 "GraphicsImage",
                 crate::kernel::snapshot::graphics::Image::KEYS,
             ),
+            ("SoundImage", SoundImage::KEYS),
             ("End", End::KEYS),
         ];
         for (name, keys) in records {

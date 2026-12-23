@@ -146,10 +146,20 @@ impl RestoredSandbox {
         self
     }
 
-    /// The restored graphic devices, available before the VM resumes.
+    /// The restored graphic devices, available before the VM resumes;
+    /// with a sound card, the console carries its sound both ways.
     #[must_use]
     pub fn console(&self) -> Option<crate::console::Console> {
         self.restored.kernel.snapshot_handle().console()
+    }
+
+    /// The guest's sound card, if the snapshot's machine had one
+    /// ([`SandboxBuilder::sound`](super::SandboxBuilder::sound)): what it
+    /// plays and what it records, carrying on from where the snapshot left
+    /// the streams.
+    #[must_use]
+    pub fn sound(&self) -> Option<crate::kernel::sound::Sound> {
+        self.restored.kernel.sound().cloned()
     }
 
     /// A handle to snapshot, stop or resize it from another thread while it

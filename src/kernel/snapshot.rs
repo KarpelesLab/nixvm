@@ -23,6 +23,7 @@ mod memory;
 mod ns;
 mod ram;
 mod seccomp;
+mod sound;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -58,6 +59,7 @@ struct FdCapture {
     ipc: ipc::Capture,
     graphics: kms::snapshot::Files,
     seccomp: seccomp::Capture,
+    sound: sound::Files,
 }
 
 impl FdCapture {
@@ -69,6 +71,11 @@ impl FdCapture {
             Fd::Stdin => "stdin".clone_into(&mut f.kind),
             Fd::Stdout => "stdout".clone_into(&mut f.kind),
             Fd::Stderr => "stderr".clone_into(&mut f.kind),
+            Fd::Device(super::devices::DevFile::Sound(file)) => {
+                let (kind, index) = self.sound.descriptor(file);
+                kind.clone_into(&mut f.kind);
+                f.index = index;
+            }
             Fd::Device(dev) => graphics::descriptor(&mut self.graphics, dev, &mut f)?,
             Fd::DeviceFilter(policy) => {
                 "cgroup-device".clone_into(&mut f.kind);
@@ -148,6 +155,7 @@ struct FdLoad<'a> {
     ipc: ipc::Load,
     graphics: graphics::Load,
     seccomp: &'a seccomp::Load,
+    sound: sound::Load,
 }
 
 impl FdLoad<'_> {
@@ -168,6 +176,9 @@ impl FdLoad<'_> {
             }
         };
         let fifo = || f.fifo_open.map(|n| self.ipc.fifo_open(n)).transpose();
+        if let Some(dev) = self.sound.descriptor(f) {
+            return Ok(Fd::Device(dev?));
+        }
         Ok(match f.kind.as_str() {
             "kms" | "kms-buffer" | "evdev" | "vt" => Fd::Device(self.graphics.descriptor(f)?),
             "stdin" => Fd::Stdin,
@@ -1504,9 +1515,6 @@ impl Kernel {
         if self.interactive {
             return Some("an interactive terminal".into());
         }
-        if self.sound.get().is_some() {
-            return Some("the sound card (/dev/snd)".into());
-        }
         if self.has_services.load(std::sync::atomic::Ordering::Relaxed)
             && let Some(reason) = graphics::blocker(self)
         {
@@ -1810,6 +1818,7 @@ impl Kernel {
             graphics,
             pipe_map,
             seccomp: listeners,
+            sound: sound_files,
             ..
         } = cap;
         let listeners = listeners.finish()?;
@@ -1849,6 +1858,7 @@ impl Kernel {
         let files_img = self.capture_files(&sh, &files_map, &ofd_ids)?;
         let mut mem_cap = self.capture_memory(&sh, &mm_map, shm_fs)?;
         let video = graphics::capture(self, services, graphics, &mut mem_cap)?;
+        let sound_img = sound::capture(self, &sound_files, &mut mem_cap)?;
 
         // Shared signal-handler tables and limit sets, by identity.
         let mut sighands: Vec<(SigHand, img::SigHandImage)> = Vec::new();
@@ -2307,6 +2317,9 @@ impl Kernel {
         if let Some(state) = &video {
             out.record(kind::GRAPHICS, true, state)?;
         }
+        if let Some(state) = &sound_img {
+            out.record(kind::SOUND, true, state)?;
+        }
         for (index, (point, kind_name, fs)) in fs_list.iter().enumerate() {
             let g = fs.lock().unwrap();
             let mut tree = img::FsTree {
@@ -2470,6 +2483,7 @@ impl Kernel {
                             | kind::TASK_STATE
                             | kind::NAMESPACES
                             | kind::GRAPHICS
+                            | kind::SOUND
                             | kind::FS_TREE
                             | kind::FILE_DATA
                             | kind::PAGES
@@ -2699,6 +2713,18 @@ impl Kernel {
         } else {
             None
         };
+        let sound_img = if c.kind == kind::SOUND {
+            let state = decode_compat(
+                &c.data,
+                "sound card",
+                img::SOUND_COMPAT,
+                |s: &img::SoundImage| s.compat,
+            )?;
+            c = next()?;
+            Some(state)
+        } else {
+            None
+        };
         while matches!(c.kind, kind::FS_TREE | kind::FILE_DATA | kind::FILE_SLOTS) {
             if c.kind == kind::FS_TREE {
                 let t: img::FsTree =
@@ -2852,11 +2878,15 @@ impl Kernel {
                         .ok_or_else(|| corrupt("missing nsfs target"))?;
                     Box::new(ns::pinned(name, u64::from(*id), last_ns_id)?)
                 }
-                "console-nodes" if video.as_ref().is_some_and(|v| v.kms.is_some()) => Box::new(
-                    nodes
-                        .add(&m.point, Vec::new())
-                        .ok_or_else(|| corrupt("duplicate display mount"))?,
-                ),
+                "console-nodes"
+                    if video.as_ref().is_some_and(|v| v.kms.is_some()) || sound_img.is_some() =>
+                {
+                    Box::new(
+                        nodes
+                            .add(&m.point, Vec::new())
+                            .ok_or_else(|| corrupt("duplicate display mount"))?,
+                    )
+                }
                 "sysfs" => Box::new(crate::fs::SysFs::with_resources(resources.clone())),
                 "devtmpfs" => {
                     let mut d: Box<dyn crate::fs::MountFs> = Box::new(crate::fs::DevFs::new());
@@ -3113,7 +3143,9 @@ impl Kernel {
             .set_offset_ns(super::time::GuestClock::offset_to_read(
                 manifest.clock.monotonic_ns,
             ));
-        let video = graphics::restore(&kernel, video, &objs)?;
+        // (The card first: a restored console carries its sound.)
+        let sound = sound::restore(&kernel, sound_img.as_ref(), &objs)?;
+        let video = (graphics::restore(&kernel, video, &objs)?, sound);
         let listeners = seccomp::Load::new(task_state.as_ref())?;
         kernel.load_machine(
             &machine,
@@ -3220,7 +3252,7 @@ impl Kernel {
         mem_img: Option<&img::MemoryImage>,
         files_img: Option<&img::FilesImage>,
         last_ns_id: u32,
-        graphics: graphics::Load,
+        (graphics, sound): (graphics::Load, sound::Load),
         (task_state, listeners): (Option<&img::TaskStateImage>, &seccomp::Load),
     ) -> Result<(), SnapshotError> {
         let now_unix = poll::now_ns();
@@ -3280,6 +3312,7 @@ impl Kernel {
             ipc: ipc::load_tables(self, m)?,
             graphics,
             seccomp: listeners,
+            sound,
         };
         graphics::restore_display(self, m, &mut fd_load)?;
         let mut tables: Vec<FdTable> = Vec::new();

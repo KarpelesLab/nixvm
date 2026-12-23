@@ -78,6 +78,7 @@ fn built() -> Option<&'static Path> {
             "snap_ns",
             "snap_futex",
             "snap_notify",
+            "snap_sound",
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])
@@ -304,6 +305,16 @@ fn snapshot_boot_at_ready(m: Boot) -> (Vec<u8>, String) {
 
 /// [`snapshot_boot_at_ready`], the snapshot taken with `opts`.
 fn snapshot_boot_at_ready_with(m: Boot, opts: SnapshotOptions) -> (Vec<u8>, String) {
+    snapshot_boot_at_ready_after(m, opts, || ())
+}
+
+/// [`snapshot_boot_at_ready_with`], `at_ready` called between the guest's
+/// `ready` and the snapshot.
+fn snapshot_boot_at_ready_after(
+    m: Boot,
+    opts: SnapshotOptions,
+    at_ready: impl FnOnce(),
+) -> (Vec<u8>, String) {
     let Boot {
         mut kernel,
         vcpu,
@@ -316,6 +327,7 @@ fn snapshot_boot_at_ready_with(m: Boot, opts: SnapshotOptions) -> (Vec<u8>, Stri
     std::thread::scope(|s| {
         let run = s.spawn(|| kernel.run(vcpu, mem));
         wait_ready(&out);
+        at_ready();
         handle
             .request(Box::new(snap.clone()), opts, true)
             .expect("snapshot");
@@ -1163,6 +1175,201 @@ fn seccomp_user_notification_listeners_restore() {
         assert_eq!(waits, [false, true], "{name}");
     }
     ipc_round_trips("snap_notify", NOTIFY_LINES);
+}
+
+/// What `snap_sound` prints after `ready`.
+const SOUND_LINES: &str = "tone: state 1 hw 96000 appl 96000, start moved 0, went back 0, in time 1\n\
+     timer: 40 ticks, in order 1\n\
+     mixer: events 1 4 3, playback 100/50, capture switch 0/1 volume 30/80\n\
+     waiter: event 2\n\
+     capture: state 2 avail_min 320, proc 1\n\
+     capture: 3200 frames, quiet 1, in time 1\n\
+     streams: busy 2, free again 1\n";
+
+/// Someone listening to a sound card: every frame it plays, until told to
+/// stop.
+struct Listener {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    heard: std::thread::JoinHandle<Vec<[i16; 2]>>,
+}
+
+impl Listener {
+    fn on(card: &nixvm::kernel::sound::Sound) -> Self {
+        let out = card.audio_out();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let heard = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 1 << 16];
+            let mut last = false;
+            // (Once more after the stop, for what played up to it.)
+            while !last {
+                last = stopped.load(std::sync::atomic::Ordering::Relaxed);
+                if let Some(f) = out.format() {
+                    assert_eq!((f.rate, f.channels), (48000, 2), "the tone's format");
+                    loop {
+                        let n = out.read(&mut buf);
+                        got.extend(buf[..n].as_chunks::<4>().0.iter().map(|f| {
+                            [
+                                i16::from_le_bytes([f[0], f[1]]),
+                                i16::from_le_bytes([f[2], f[3]]),
+                            ]
+                        }));
+                        if n < buf.len() {
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            got
+        });
+        Self { stop, heard }
+    }
+
+    /// Stop listening: what played, silence aside.
+    fn heard(self) -> Vec<[i16; 2]> {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut frames = self.heard.join().expect("the listener");
+        frames.retain(|f| *f != [0, 0]);
+        frames
+    }
+}
+
+/// Check `heard` is `snap_sound`'s tone, every frame once and in order,
+/// the right channel at the half volume the mixer was left at.
+fn assert_tone(heard: &[[i16; 2]], what: &str) {
+    let want = |i: i32| {
+        let l = ((i % 1000) - 500) * 50 + 1;
+        let r = ((i % 500) - 250) * 100 + 2;
+        [l as i16, (r * 50 / 100) as i16]
+    };
+    if let Some(i) = (0..heard.len().min(96000)).find(|&i| heard[i] != want(i as i32)) {
+        panic!(
+            "{what}: frame {i} is {:?}, not {:?} (the frame before: {:?})",
+            heard[i],
+            want(i as i32),
+            i.checked_sub(1).map(|p| heard[p])
+        );
+    }
+    assert_eq!(heard.len(), 96000, "{what}: frames heard");
+}
+
+/// Run `m`, a machine about to run `snap_sound`, to the end with a sound
+/// card: it prints what it should and plays its tone.
+fn sound_plain(m: Boot, what: &str) {
+    let card = nixvm::kernel::sound::Sound::new();
+    m.kernel.attach_sound(&card).unwrap();
+    let ears = Listener::on(&card);
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem,
+        out,
+        _backend,
+    } = m;
+    let code = kernel.run(vcpu, mem).unwrap();
+    let text = out.text();
+    assert_eq!(
+        (code, text.split_once("ready\n").map(|t| t.1)),
+        (0, Some(SOUND_LINES)),
+        "{what}: {text}"
+    );
+    assert_tone(&ears.heard(), what);
+}
+
+/// Give `m`, a machine about to run `snap_sound`, a sound card, and
+/// snapshot it at its `ready`: the snapshot, and what played before it
+/// (heard until the guest is ready; what plays from then on stays in the
+/// card, and so in the snapshot).
+fn sound_snapshot(m: Boot, what: &str) -> (Vec<u8>, Vec<[i16; 2]>) {
+    let card = nixvm::kernel::sound::Sound::new();
+    m.kernel.attach_sound(&card).unwrap();
+    let ears = Listener::on(&card);
+    let mut before = Vec::new();
+    let (snap, text) = snapshot_boot_at_ready_after(m, SnapshotOptions::default(), || {
+        before = ears.heard();
+    });
+    assert!(text.ends_with("ready\n"), "{what}: {text}");
+    assert!(
+        (4800..48000).contains(&before.len()),
+        "{what}: {} frames played before the snapshot",
+        before.len()
+    );
+    // The card's own chunk, which an older nixvm refuses: both streams
+    // set up, the playback one running, the mixer, the open files.
+    let mut r = nixvm::snapshot::container::Reader::new(&snap[..]).unwrap();
+    let mut image = None;
+    while let Some(c) = r.next_chunk().unwrap() {
+        if c.kind == nixvm::snapshot::kind::SOUND {
+            assert!(c.critical && image.is_none(), "{what}");
+            let i: nixvm::snapshot::image::SoundImage =
+                nixvm::snapshot::rec::from_slice(&c.data).unwrap();
+            image = Some(i);
+        }
+    }
+    let image = image.expect("a sound chunk");
+    let states: Vec<u32> = image.streams.iter().map(|s| s.state).collect();
+    assert_eq!(states, [3, 2], "{what}: running, prepared");
+    assert_eq!(image.volume, [100, 50, 30, 80], "{what}");
+    assert_eq!(image.on, [true, true, false, true], "{what}");
+    assert_eq!(
+        (image.pcms.len(), image.ctls.len(), image.timers.len()),
+        (2, 2, 1),
+        "{what}: the open files, each once"
+    );
+    let unread: usize = image.ctls.iter().map(|c| c.events.len()).sum();
+    assert_eq!(unread, 3, "{what}");
+    (snap, before)
+}
+
+/// Restore `snap` (of [`sound_snapshot`]) as `opts` says and run it to the
+/// end: it prints what an uninterrupted run does, and what played `before`
+/// the snapshot and plays on the restored card is the tone.
+fn sound_restored(snap: &[u8], before: &[[i16; 2]], opts: RestoreOptions, what: &str) {
+    let mut r = Kernel::restore(snap, opts).expect("restore");
+    let card = r.kernel.sound().expect("the restored card").clone();
+    let ears = Listener::on(&card);
+    let out = Out::default();
+    r.kernel.set_stdout(Box::new(out.clone()));
+    r.kernel.set_stderr(Box::new(out.clone()));
+    r.kernel.set_stdin(Box::new(std::io::empty()));
+    let code = r.kernel.resume().expect("resume");
+    assert_eq!((code, out.text().as_str()), (0, SOUND_LINES), "{what}");
+    let mut heard = before.to_vec();
+    heard.extend(ears.heard());
+    assert_tone(&heard, what);
+}
+
+/// The sound card (area sound) carries on across a snapshot: a mapped
+/// playback stream that is running (what plays before the snapshot and
+/// after the restore is the tone, no frame lost, repeated or late), its
+/// period timer, a prepared capture stream, the mixer, control events
+/// queued and waited for — taken on every backend (and on SMP), restored
+/// on every one.
+#[test]
+fn a_sound_card_in_use_restores() {
+    let Some(elf) = program("snap_sound") else {
+        return;
+    };
+    sound_plain(boot(&elf, backend("rsemu").unwrap(), 1), "uninterrupted");
+    let trip = |from: &'static str, ncpus: usize, to: &[&'static str]| {
+        let Some(b) = backend(from) else { return };
+        let (snap, before) = sound_snapshot(boot(&elf, b, ncpus), from);
+        for target in to {
+            let Some((opts, forced)) = restore_opts(&snap, from, target) else {
+                continue;
+            };
+            let what = format!("snap_sound: {from} x{ncpus} -> {target}");
+            sound_restored(&snap, &before, opts, &what);
+            eprintln!("{what}: ok{forced}");
+        }
+    };
+    for from in backends() {
+        trip(from, 1, &backends());
+    }
+    trip("kvm", 2, &["kvm", "rsemu"]);
+    trip("rsemu", 2, &["rsemu"]);
 }
 
 /// A machine whose futex waits an older nixvm restores rightly (plain

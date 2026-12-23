@@ -106,6 +106,9 @@ pub mod kind {
     pub const FILE_SLOTS: u32 = 43;
     /// Display, input and graphics device descriptors.
     pub const GRAPHICS: u32 = 50;
+    /// The sound card ([`crate::snapshot::image::SoundImage`]): after
+    /// [`GRAPHICS`]; only when the machine has one.
+    pub const SOUND: u32 = 51;
     /// The SHA-256 of the stream before it
     /// ([`crate::snapshot::image::DigestImage`]): just before [`END`], when
     /// the manifest says there is one.
@@ -132,6 +135,7 @@ pub mod kind {
         (FRAME_RUN, "FRAME_RUN"),
         (FILE_SLOTS, "FILE_SLOTS"),
         (GRAPHICS, "GRAPHICS"),
+        (SOUND, "SOUND"),
         (DIGEST, "DIGEST"),
         (END, "END"),
     ];

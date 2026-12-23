@@ -9,6 +9,10 @@
 //!   `time_t` (the compat layouts), each where the compiler can. With the
 //!   `vnc` feature, a VNC viewer (the test's RFB client) hears the tones
 //!   too, bit-exact, through the QEMU audio extension.
+//! * A sandbox playing through a mapped buffer (`tests/guest/snap_sound.c`)
+//!   is snapshotted and restored: the restored sandbox has the card, and
+//!   what the two play is the tone, every frame once (tests/snapshot.rs
+//!   does the same on every backend).
 //! * With `NIXVM_OCI_TESTS=1`: Alpine (by digest) and its alsa-utils —
 //!   `aplay -l`, `amixer`, `aplay -D hw:0,0` of a WAV (checked through
 //!   `AudioOut`), `arecord -d 1` (silence through the default device).
@@ -37,20 +41,22 @@ fn root() -> Option<&'static (PathBuf, Vec<&'static str>)> {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sound_root");
         std::fs::create_dir_all(dir.join("tmp")).expect("create guest root");
         let mut built = Vec::new();
-        for (name, flags) in [
-            ("alsa_tone", &[][..]),
-            ("alsa_tone32", &["-m32"][..]),
+        for (name, source, flags) in [
+            ("alsa_tone", "alsa_tone", &[][..]),
+            ("alsa_tone32", "alsa_tone", &["-m32"][..]),
             (
                 "alsa_tone32t",
+                "alsa_tone",
                 &["-m32", "-D_TIME_BITS=64", "-D_FILE_OFFSET_BITS=64"][..],
             ),
+            ("snap_sound", "snap_sound", &["-pthread"][..]),
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w"])
                 .args(flags)
                 .arg("-o")
                 .arg(dir.join(name))
-                .arg("tests/guest/alsa_tone.c")
+                .arg(format!("tests/guest/{source}.c"))
                 .output();
             match out {
                 Ok(o) if o.status.success() => built.push(name),
@@ -246,6 +252,99 @@ fn a_raw_alsa_client_in_32_bits() {
 #[test]
 fn a_raw_alsa_client_in_32_bits_with_time64() {
     client("alsa_tone32t", false);
+}
+
+/// A sandbox with a sound card and a console, snapshotted while a stream
+/// plays from a mapped buffer and restored: the restored sandbox has the
+/// card (and its console the card's sound), the guest finds every stream,
+/// timer, control and mixer value as it left them, and what the two
+/// sandboxes play is its tone, every frame once and in order.
+#[test]
+fn a_playing_sandbox_is_snapshotted_and_restored() {
+    use nixvm::kernel::RestoreOptions;
+    use nixvm::sandbox::Capture;
+    nixvm::env::Env::from_process().install();
+    let Some((root, built)) = root() else { return };
+    if !built.contains(&"snap_sound") {
+        eprintln!("snap_sound wasn't built; skipping");
+        return;
+    }
+    let out = Capture::new();
+    let sandbox = Sandbox::builder()
+        .root_dir(root)
+        .sound()
+        .kms(320, 200)
+        .ncpus(2)
+        .stdout(out.writer())
+        .command(["/snap_sound"])
+        .build();
+    let sound = sandbox.sound().expect("a sound card");
+    let stop = Arc::new(AtomicBool::new(false));
+    let heard = listen(sound.audio_out(), Arc::clone(&stop));
+    let ctl = sandbox.controller();
+    let run = std::thread::spawn(move || sandbox.run());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !out.text().contains("ready\n") {
+        assert!(
+            Instant::now() < deadline && !run.is_finished(),
+            "the client never got ready: {}",
+            out.text()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Stop listening first: what plays from here on stays in the card,
+    // and so in the snapshot.
+    stop.store(true, Ordering::Relaxed);
+    let mut samples = heard.join().expect("the listener");
+    let snap = Capture::new();
+    ctl.snapshot_and_stop(snap.writer()).expect("snapshot");
+    let _ = run.join().expect("the VM thread");
+
+    let restored =
+        Sandbox::restore(&snap.contents()[..], RestoreOptions::default()).expect("restore");
+    assert!(restored.sound().is_some(), "the restored card");
+    let console = restored.console().expect("the restored console");
+    assert!(console.audio_in.is_some());
+    let stop = Arc::new(AtomicBool::new(false));
+    let heard = listen(
+        console.audio_out.expect("the console's sound"),
+        Arc::clone(&stop),
+    );
+    let out = Capture::new();
+    let code = restored.stdout(out.writer()).run().expect("the VM ran");
+    std::thread::sleep(Duration::from_millis(50));
+    stop.store(true, Ordering::Relaxed);
+    samples.extend(heard.join().expect("the listener"));
+    let text = out.text();
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(
+        text,
+        "tone: state 1 hw 96000 appl 96000, start moved 0, went back 0, in time 1\n\
+         timer: 40 ticks, in order 1\n\
+         mixer: events 1 4 3, playback 100/50, capture switch 0/1 volume 30/80\n\
+         waiter: event 2\n\
+         capture: state 2 avail_min 320, proc 1\n\
+         capture: 3200 frames, quiet 1, in time 1\n\
+         streams: busy 2, free again 1\n"
+    );
+    // The tone, its right channel at the mixer's half volume.
+    let frames: Vec<[i16; 2]> = samples
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .filter(|f| *f != [0, 0])
+        .collect();
+    let want = |i: i32| {
+        [
+            (((i % 1000) - 500) * 50 + 1) as i16,
+            ((((i % 500) - 250) * 100 + 2) * 50 / 100) as i16,
+        ]
+    };
+    if let Some(i) = (0..frames.len().min(96000)).find(|&i| frames[i] != want(i as i32)) {
+        panic!("frame {i}: {:?}, want {:?}", frames[i], want(i as i32));
+    }
+    assert_eq!(frames.len(), 96000, "{text}");
 }
 
 /// The same, heard by a VNC viewer (on a KMS console nothing draws on).
