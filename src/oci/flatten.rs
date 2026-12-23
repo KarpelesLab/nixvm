@@ -259,6 +259,12 @@ fn copy_of(out: &mut Vec<u8>, link: &Entry<'_>, data: &[u8]) {
 /// # Errors
 /// [`OciError::Layer`] for a layer that isn't a readable tar.
 pub fn flatten(layers: &[Vec<u8>]) -> Result<Vec<u8>, OciError> {
+    flatten_within(layers, super::image_budget())
+}
+
+/// [`flatten`], to a tar of at most `max` bytes: each hard link to a file
+/// is written as a copy of it, so a small layer can be a very large root.
+fn flatten_within(layers: &[Vec<u8>], max: u64) -> Result<Vec<u8>, OciError> {
     let parsed: Vec<Vec<Entry<'_>>> = layers
         .iter()
         .map(|l| entries(l))
@@ -334,9 +340,15 @@ pub fn flatten(layers: &[Vec<u8>]) -> Result<Vec<u8>, OciError> {
             // The squashfs writer the root goes to can't take a hard link
             // from a stream, so it's written as a copy of its target.
             if matches!(target.typeflag, b'0' | 0 | b'7') {
+                if (out.len() + e.raw.len() + target.data.len()) as u64 > max {
+                    return Err(super::too_large());
+                }
                 copy_of(&mut out, e, target.data);
                 continue;
             }
+        }
+        if (out.len() + e.raw.len()) as u64 > max {
+            return Err(super::too_large());
         }
         out.extend_from_slice(e.raw);
         // (The last entry of a tar cut short of its padding.)
@@ -519,5 +531,21 @@ pub(crate) mod tests {
             assert_eq!(file(&flat, name), Some((b'0', &b"hello"[..])), "{name}");
         }
         assert_eq!(flatten(std::slice::from_ref(&flat)).unwrap(), flat);
+    }
+
+    #[test]
+    fn hard_links_to_one_large_file_are_refused_past_the_budget() {
+        // 4 KiB once, and a hundred names for it: 400 KiB as copies.
+        let mut all = vec![entry("big", b'0', "", &[b'x'; 4096])];
+        for i in 0..100 {
+            all.push(entry(&format!("l{i}"), b'1', "big", b""));
+        }
+        let t = tar(&all);
+        assert!(t.len() < 64 << 10);
+        let e = flatten_within(std::slice::from_ref(&t), 128 << 10).unwrap_err();
+        assert!(e.to_string().contains("larger than this machine"), "{e}");
+        let flat = flatten_within(std::slice::from_ref(&t), 1 << 20).unwrap();
+        assert_eq!(paths(&flat).len(), 101);
+        assert!(flat.len() > 400 << 10);
     }
 }

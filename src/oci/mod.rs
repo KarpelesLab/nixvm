@@ -125,21 +125,71 @@ pub fn verify(digest: &str, data: &[u8]) -> Result<(), OciError> {
     }
 }
 
+/// The most an image's layers may uncompress to, all of them together, and
+/// its flattened root may come to: what this machine may give a guest
+/// ([`crate::limits::guest_memory_ceiling`]: the layers and the root are
+/// held in memory), where that is known, and at most the guard above. A
+/// few kilobytes of gzip or zstd are gigabytes of zeros, a manifest may
+/// name one layer a thousand times, and a hard link to a large file is
+/// written out as a copy of it.
+pub(crate) fn image_budget() -> u64 {
+    MAX_LAYER_BYTES.min(crate::limits::known_memory_ceiling().unwrap_or(u64::MAX))
+}
+
+/// What an image larger than [`image_budget`] is refused with.
+pub(crate) fn too_large() -> OciError {
+    OciError::Layer(format!(
+        "the image is larger than this machine can hold ({} MiB)",
+        image_budget() >> 20
+    ))
+}
+
 /// Uncompress a layer blob: gzip and zstd by their magic, else a plain tar.
 ///
 /// # Errors
 /// [`OciError::Layer`] for a corrupt stream, or one that would uncompress past
-/// a decompression-bomb guard (64 GiB natively, 2 GiB in the browser).
+/// a decompression-bomb guard: what this machine may give a guest, at most
+/// 64 GiB (2 GiB in the browser).
 pub fn decompress(blob: &[u8]) -> Result<Vec<u8>, OciError> {
+    decompress_within(blob, image_budget())
+}
+
+/// [`decompress`] to at most `max` bytes.
+fn decompress_within(blob: &[u8], max: u64) -> Result<Vec<u8>, OciError> {
+    let bad = |how: &str, e: compcol::Error| match e {
+        compcol::Error::OutputLimitExceeded => too_large(),
+        e => OciError::Layer(format!("{how}: {e:?}")),
+    };
     if blob.starts_with(&[0x1f, 0x8b]) {
-        compcol::vec::decompress_to_vec_capped::<compcol::gzip::Gzip>(blob, MAX_LAYER_BYTES)
-            .map_err(|e| OciError::Layer(format!("gzip: {e:?}")))
+        compcol::vec::decompress_to_vec_capped::<compcol::gzip::Gzip>(blob, max)
+            .map_err(|e| bad("gzip", e))
     } else if blob.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        compcol::vec::decompress_to_vec_capped::<compcol::zstd::Zstd>(blob, MAX_LAYER_BYTES)
-            .map_err(|e| OciError::Layer(format!("zstd: {e:?}")))
+        compcol::vec::decompress_to_vec_capped::<compcol::zstd::Zstd>(blob, max)
+            .map_err(|e| bad("zstd", e))
+    } else if blob.len() as u64 > max {
+        Err(too_large())
     } else {
         Ok(blob.to_vec())
     }
+}
+
+/// Uncompress an image's layers, in order: together they may come to
+/// [`image_budget`] bytes.
+///
+/// # Errors
+/// What `blobs` yields, or [`OciError::Layer`] as [`decompress`].
+pub(crate) fn decompress_layers(
+    blobs: impl IntoIterator<Item = Result<Vec<u8>, OciError>>,
+) -> Result<Vec<Vec<u8>>, OciError> {
+    let mut room = image_budget();
+    blobs
+        .into_iter()
+        .map(|blob| {
+            let layer = decompress_within(&blob?, room)?;
+            room = room.saturating_sub(layer.len() as u64);
+            Ok(layer)
+        })
+        .collect()
 }
 
 /// The parts of an image's config that say how it runs.
@@ -445,11 +495,7 @@ fn load(read: &dyn Fn(&str) -> Option<Vec<u8>>, platform: Platform) -> Result<Im
             .ok_or_else(|| OciError::Manifest("manifest.json lists no image".into()))?;
         let config = ImageConfig::parse(&need(first.str_at("Config").unwrap_or_default())?)?;
         check_platform(&config, platform)?;
-        let layers = first
-            .strings_at("Layers")
-            .iter()
-            .map(|p| need(p).and_then(|b| decompress(&b)))
-            .collect::<Result<_, _>>()?;
+        let layers = decompress_layers(first.strings_at("Layers").iter().map(|p| need(p)))?;
         return Ok(Image {
             config,
             layers,
@@ -475,16 +521,13 @@ fn load(read: &dyn Fn(&str) -> Option<Vec<u8>>, platform: Platform) -> Result<Im
             .ok_or_else(|| OciError::Manifest("a manifest without a config".into()))?;
         let config = ImageConfig::parse(&blob(config_digest)?)?;
         check_platform(&config, platform)?;
-        let layers = doc
-            .get("layers")
-            .map(|l| l.as_array().to_vec())
-            .unwrap_or_default()
-            .iter()
-            .map(|l| {
-                let d = l.str_at("digest").unwrap_or_default();
-                blob(d).and_then(|b| decompress(&b))
-            })
-            .collect::<Result<_, _>>()?;
+        let layers = decompress_layers(
+            doc.get("layers")
+                .map(|l| l.as_array().to_vec())
+                .unwrap_or_default()
+                .iter()
+                .map(|l| blob(l.str_at("digest").unwrap_or_default())),
+        )?;
         return Ok(Image {
             config,
             layers,
@@ -669,5 +712,28 @@ mod tests {
             Image::from_archive(&tar(&bad), Arch::X86_64),
             Err(OciError::Digest { .. })
         ));
+    }
+
+    /// A zstd frame of `blocks` runs of 128 KiB of zeros: four bytes a run.
+    fn zstd_runs(blocks: usize) -> Vec<u8> {
+        let mut z = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58];
+        for i in 0..blocks {
+            let last = u8::from(i + 1 == blocks);
+            z.extend_from_slice(&[0x02 | last, 0x00, 0x10, 0x00]);
+        }
+        z
+    }
+
+    #[test]
+    fn a_layer_that_unpacks_to_more_than_the_budget_is_refused() {
+        // 38 bytes that are a megabyte.
+        let z = zstd_runs(8);
+        assert_eq!(decompress_within(&z, 1 << 20).unwrap(), vec![0u8; 1 << 20]);
+        // And as it is.
+        let plain = vec![b'x'; 1 << 20];
+        for blob in [&z[..], &plain[..]] {
+            let e = decompress_within(blob, (1 << 20) - 1).unwrap_err();
+            assert!(e.to_string().contains("larger than this machine"), "{e}");
+        }
     }
 }

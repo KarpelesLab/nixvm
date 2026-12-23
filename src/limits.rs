@@ -74,6 +74,14 @@ pub fn guest_memory_ceiling() -> u64 {
     env_u64("NIXVM_LIMIT_GUEST_MEMORY").unwrap_or_else(|| host_memory_bytes() / 4 * 3)
 }
 
+/// [`guest_memory_ceiling`] where it is this machine's own or one that was
+/// set: `None` where the machine's memory can't be told, and the ceiling is
+/// a guess that what is only unpacked on the way to a disk needn't keep to.
+#[cfg_attr(not(feature = "oci"), allow(dead_code))]
+pub(crate) fn known_memory_ceiling() -> Option<u64> {
+    env_u64("NIXVM_LIMIT_GUEST_MEMORY").or_else(|| host_memory().map(|b| b / 4 * 3))
+}
+
 /// The default ceiling on growth on the host's disk: a quarter of what's free
 /// on the filesystem of the working directory, at least 1 GiB (no ceiling if
 /// that can't be told).
@@ -99,14 +107,15 @@ fn env_u64(name: &str) -> Option<u64> {
 /// Physical memory on this machine, or a conservative guess if it can't be told.
 fn host_memory_bytes() -> u64 {
     const FALLBACK: u64 = 4 * 1024 * 1024 * 1024;
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|info| {
-            let line = info.lines().find(|l| l.starts_with("MemTotal:"))?;
-            let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-            Some(kib * 1024)
-        })
-        .unwrap_or(FALLBACK)
+    host_memory().unwrap_or(FALLBACK)
+}
+
+/// Physical memory on this machine, if it can be told.
+fn host_memory() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
 }
 
 /// A shared counter of bytes in use against a ceiling. A charge that would go

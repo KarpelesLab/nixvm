@@ -13,9 +13,7 @@
 use std::fmt::Write as _;
 
 use super::json::{self, Value};
-use super::{
-    Image, ImageConfig, OciError, Platform, Reference, check_platform, decompress, verify,
-};
+use super::{Image, ImageConfig, OciError, Platform, Reference, check_platform, verify};
 use crate::abi::Arch;
 
 /// What every manifest request accepts.
@@ -472,11 +470,7 @@ impl Pull {
                 "the caller kept the layers: the pull has none to hand over".into(),
             ));
         }
-        let layers = self
-            .layers
-            .into_iter()
-            .map(|b| decompress(&b))
-            .collect::<Result<_, _>>()?;
+        let layers = super::decompress_layers(self.layers.into_iter().map(Ok))?;
         Ok(Image {
             config: self.config.unwrap_or_default(),
             layers,

@@ -10,7 +10,7 @@ use crate::abi::Arch;
 use crate::fs::FsToolMount;
 use crate::http::Http;
 use crate::oci::fetch::{Driver, Remove, blob_path, temp_next_to};
-use crate::oci::{ImageConfig, OciError, Platform, Pull, Reference, decompress, flatten};
+use crate::oci::{ImageConfig, OciError, Platform, Pull, Reference, decompress_layers, flatten};
 
 /// The official Alpine Linux image, 3.22, by the digest of its multi-platform
 /// index on Docker Hub (as `docker buildx imagetools inspect alpine:3.22`
@@ -152,14 +152,12 @@ fn build_root(blobs: &Path, layers: &[String], digest: &str, path: &Path) -> Res
         .collect::<Result<Vec<_>, _>>()?;
     // What is read from the cache is checked like what comes off the
     // network: a layer is used only if it matches its digest.
-    let tars = layers
-        .iter()
-        .map(|d| {
-            let blob = std::fs::read(blob_path(blobs, d))?;
-            crate::oci::verify(d, &blob)?;
-            decompress(&blob)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    // (Together within what this machine can hold: `decompress_layers`.)
+    let tars = decompress_layers(layers.iter().map(|d| {
+        let blob = std::fs::read(blob_path(blobs, d))?;
+        crate::oci::verify(d, &blob)?;
+        Ok(blob)
+    }))?;
     let tar = flatten(&tars)?;
     drop(tars);
     if let Some(dir) = path.parent() {
