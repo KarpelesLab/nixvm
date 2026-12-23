@@ -218,7 +218,16 @@ impl Kernel {
                 let f = (a[2] & 3) | if a[2] & 0x10 != 0 { 4 } else { 0 };
                 l(Sysno::Msync, [a[0], a[1], f, 0, 0, 0])
             }
-            // Advice is only advice (and Darwin's values aren't Linux's).
+            // MADV_ZERO isn't advice: the allocator hands the pages out as
+            // zeroed memory after it.
+            sys::MADVISE if a[2] as u32 == super::vmregion::MADV_ZERO => {
+                let page = crate::darwin::load::page_size(self.arch);
+                match super::vmregion::zero(mem, a[0], a[1], page) {
+                    Ok(()) => Call::done(0, Post::Bsd),
+                    Err(e) => Call::fail(e),
+                }
+            }
+            // The rest is only advice (and Darwin's values aren't Linux's).
             sys::MADVISE => Call::done(0, Post::Bsd),
             sys::MINCORE => l(Sysno::Mincore, [a[0], a[1], a[2], 0, 0, 0]),
             sys::MLOCK => l(Sysno::Mlock, [a[0], a[1], 0, 0, 0, 0]),

@@ -53,6 +53,7 @@ mod sysctl;
 mod termios;
 mod thread;
 mod ttyname;
+mod vmregion;
 mod wait;
 mod workloop;
 mod workq;

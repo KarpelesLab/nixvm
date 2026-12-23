@@ -163,6 +163,11 @@ system-call surface:
   mapped at the boundary (`src/darwin/abi.rs`). Where a layout differs the
   Linux handler writes into the thread's scratch area (64 KiB, mapped on
   first use) and the result is converted into the caller's buffer.
+- **`madvise`** is advice, and ignored (Darwin's values aren't Linux's) —
+  but for `MADV_ZERO`, which is an order: libmalloc hands the pages out as
+  zeroed memory afterwards. The pages of the range are dropped and read
+  zeros (`EINVAL` for a hole, `EPERM` where the task may not write,
+  `ENOTSUP` for a file's or shared memory, as XNU).
 - **Darwin-only calls** — Mach traps, `sysctl`, the platform calls,
   `csops`, `getentropy`'s limits — are answered in `src/kernel/darwin/`.
 - **Exec switches personality with the image**: `execve` of a Mach-O file
