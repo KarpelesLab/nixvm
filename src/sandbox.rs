@@ -380,7 +380,11 @@ impl SandboxBuilder {
         self.command(["/bin/sh".to_string(), "-c".to_string(), script.into()])
     }
 
-    /// Set the host directory exposed as `/work`.
+    /// Set the host directory exposed as `/work`, read-write
+    /// ([`bind_ro`](Self::bind_ro) to `/work` after
+    /// [`no_work_dir`](Self::no_work_dir) for a read-only one). As in any
+    /// [`bind`](Self::bind), nixvm's own cache directory is read-only for
+    /// the guest if `dir` holds it.
     #[must_use]
     pub fn work_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.config.work_dir = dir.into();
@@ -546,6 +550,12 @@ impl SandboxBuilder {
     }
 
     /// Share a specific host directory into the sandbox at `guest`, read-write.
+    ///
+    /// If the directory holds nixvm's own cache (`~/.nixvm`, or what
+    /// `NIXVM_CACHE` names: a share of the home directory does), the images
+    /// and packages kept there stay read-only for the guest
+    /// ([`Passthrough::protect`](crate::fs::Passthrough::protect)): what a
+    /// later run starts from is never a guest's to write.
     #[must_use]
     pub fn bind(mut self, host: impl Into<PathBuf>, guest: impl Into<String>) -> Self {
         self.config.binds.push(Bind {
@@ -1796,16 +1806,13 @@ impl Sandbox {
         #[cfg(any(unix, nixvm_linux))]
         {
             if self.config.mount_work {
-                mounts.mount(
-                    "/work",
-                    Box::new(Passthrough::new(self.config.work_dir.clone())),
-                );
+                mounts.mount("/work", Box::new(writable_share(&self.config.work_dir)));
             }
             for b in &self.config.binds {
                 let pt = if b.read_only {
                     Passthrough::read_only(b.host.clone())
                 } else {
-                    Passthrough::new(b.host.clone())
+                    writable_share(&b.host)
                 };
                 mkdir_all(&mut mounts, &b.guest);
                 mounts.mount(b.guest.clone(), Box::new(pt));
@@ -2223,6 +2230,87 @@ pub(crate) fn apply_env_paths(env: &mut Vec<String>, paths: &[(String, String)])
     }
 }
 
+/// Host directory `dir` shared read-write: `/work`, a bind.
+///
+/// nixvm's own caches stay read-only for the guest where they lie inside the
+/// share (a run from the home directory shares `~/.nixvm`), by
+/// [`Passthrough::protect`]: the images and packages a later run starts from
+/// are never a guest's to write, to rename away or to put its own in place
+/// of. A share that is itself inside one of them is read-only whole.
+#[cfg(any(unix, nixvm_linux))]
+fn writable_share(dir: &Path) -> Passthrough {
+    let share = Passthrough::new(dir);
+    // Not there: mounting it says so.
+    let Ok(real) = std::fs::canonicalize(dir) else {
+        return share;
+    };
+    // The temporary directory's cache is looked for only from a share that
+    // holds that directory, or is inside a `nixvm-…` of it.
+    let in_tmp = |tmp: &Path| {
+        let tmp = followed(tmp);
+        tmp.starts_with(&real)
+            || real
+                .strip_prefix(&tmp)
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .is_some_and(|c| c.as_os_str().to_string_lossy().starts_with("nixvm-"))
+    };
+    share.protect(caches_in(&real, &crate::cachedir::places(&in_tmp)))
+}
+
+/// What of the cache roots `places` lies inside directory `share`
+/// (canonical), as paths from it; an empty one is all of it.
+#[cfg(any(unix, nixvm_linux))]
+fn caches_in(share: &Path, places: &[PathBuf]) -> Vec<String> {
+    let mut inside = Vec::new();
+    for place in places {
+        let place = std::path::absolute(place).unwrap_or_else(|_| place.clone());
+        // The directory it is in, wherever links lead it, and the name
+        // itself: a link there must stay the link it is.
+        let named = match (place.parent(), place.file_name()) {
+            (Some(dir), Some(name)) => followed(dir).join(name),
+            _ => place.clone(),
+        };
+        for kept in crate::cachedir::KEPT {
+            // By its names, and where each of them leads.
+            for cache in [
+                named.join(kept),
+                followed(&place).join(kept),
+                followed(&place.join(kept)),
+            ] {
+                let path = match cache.strip_prefix(share) {
+                    Ok(rel) => rel.to_string_lossy().into_owned(),
+                    Err(_) if share.starts_with(&cache) => String::new(),
+                    Err(_) => continue,
+                };
+                if !inside.contains(&path) {
+                    inside.push(path);
+                }
+            }
+        }
+    }
+    inside
+}
+
+/// `path` with its symbolic links followed, as far along as it exists.
+#[cfg(any(unix, nixvm_linux))]
+fn followed(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(real, |p, name| p.join(name));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                at = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 /// Make directory `path` and its missing parents (best effort: what can't be
 /// made shows up as an error when it's used).
 fn mkdir_all(mounts: &mut MountTable, path: &str) {
@@ -2350,6 +2438,82 @@ fn backend_note(arch: Arch, name: &str, prefer_interp: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// nixvm's caches are found inside a share by every name that leads to
+    /// them, and nowhere else.
+    #[cfg(unix)]
+    #[test]
+    fn a_share_knows_the_caches_inside_it() {
+        let top = std::env::temp_dir().join(format!("nixvm-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        for d in [
+            "home/.nixvm/images",
+            "home/project",
+            "elsewhere/store",
+            "other",
+        ] {
+            std::fs::create_dir_all(top.join(d)).unwrap();
+        }
+        let top = std::fs::canonicalize(&top).unwrap();
+        let home = top.join("home");
+        let cache = [home.join(".nixvm")];
+        let found = |share: &Path, places: &[PathBuf]| {
+            let mut v = caches_in(share, places);
+            v.sort();
+            v
+        };
+        // The home directory shares its cache: both of its parts, made or
+        // not yet.
+        assert_eq!(found(&home, &cache), [".nixvm/apkg", ".nixvm/images"]);
+        assert_eq!(
+            found(&top, &cache),
+            ["home/.nixvm/apkg", "home/.nixvm/images"]
+        );
+        // A project beside it shares none of it; nor does another place.
+        assert_eq!(found(&home.join("project"), &cache), [""; 0]);
+        assert_eq!(found(&top.join("other"), &cache), [""; 0]);
+        // The cache root itself, and a share inside one of its parts (all
+        // of which is then the cache's).
+        assert_eq!(found(&home.join(".nixvm"), &cache), ["apkg", "images"]);
+        assert_eq!(found(&home.join(".nixvm/images"), &cache), [""]);
+        std::fs::create_dir_all(home.join(".nixvm/images/roots")).unwrap();
+        assert_eq!(found(&home.join(".nixvm/images/roots"), &cache), [""]);
+        // A root that isn't there yet is kept from being made.
+        assert_eq!(
+            found(&home, &[home.join("later")]),
+            ["later/apkg", "later/images"]
+        );
+        // A cache reached through a link: the link's own name is kept (it
+        // can't be put elsewhere), and so is where it leads.
+        std::os::unix::fs::symlink(top.join("elsewhere/store"), home.join("linked")).unwrap();
+        let linked = [home.join("linked")];
+        assert_eq!(found(&home, &linked), ["linked/apkg", "linked/images"]);
+        assert_eq!(
+            found(&top, &linked),
+            [
+                "elsewhere/store/apkg",
+                "elsewhere/store/images",
+                "home/linked/apkg",
+                "home/linked/images"
+            ]
+        );
+        assert_eq!(
+            found(&top.join("elsewhere"), &linked),
+            ["store/apkg", "store/images"]
+        );
+        // The home directory itself reached through a link.
+        std::os::unix::fs::symlink(&home, top.join("alias")).unwrap();
+        assert_eq!(
+            found(&home, &[top.join("alias/.nixvm")]),
+            [".nixvm/apkg", ".nixvm/images"]
+        );
+        // Several places, one answer each.
+        assert_eq!(
+            found(&home, &[home.join(".nixvm"), home.join(".nixvm")]),
+            [".nixvm/apkg", ".nixvm/images"]
+        );
+        std::fs::remove_dir_all(&top).unwrap();
+    }
 
     /// `movz x0,#code ; movz x8,#93 ; svc #0` — the guest `exit(code)`.
     fn exit_words(code: u16) -> Vec<u8> {

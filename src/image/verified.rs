@@ -27,8 +27,12 @@
 //! The table is no defense against someone who can write the cache
 //! directory: they can write a table too. It is there for a file damaged by
 //! accident (a full disk, a crash, a bad sector, a stray `truncate`), and so
-//! that such damage reaches no guest. Keep the cache directory out of what a
-//! guest can write.
+//! that such damage reaches no guest. What keeps a guest from writing one is
+//! that it can't reach the cache directory: nothing a guest does is written
+//! there, and a host directory shared with a guest that holds the cache
+//! ([`Sandbox`](crate::sandbox::Sandbox)'s `/work` and binds) has it
+//! read-only. An embedder that mounts host directories by other means keeps
+//! the cache out of them itself.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};

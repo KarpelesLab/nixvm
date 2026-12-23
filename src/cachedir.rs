@@ -45,6 +45,40 @@ pub(crate) fn root() -> PathBuf {
     home.map_or_else(|| PathBuf::from(".nixvm"), |h| h.join(".nixvm"))
 }
 
+/// What nixvm keeps under a cache root: all that a later run starts from.
+pub(crate) const KEPT: [&str; 2] = ["images", "apkg"];
+
+/// Every directory [`root`] may name, in this run or a later one, as it is
+/// written (`$HOME/.nixvm`, …): what a guest given a host directory to write
+/// in ([`crate::sandbox`]'s shares) must not reach. Unlike [`root`] this
+/// makes nothing — but the temporary directory's `nixvm-<uid>` is named
+/// after this user, found by making a file there (and removing it), so that
+/// one is only looked for when `in_tmp` says the temporary directory matters.
+pub(crate) fn places(in_tmp: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    if let Some(dir) = crate::env::var("NIXVM_CACHE") {
+        return vec![PathBuf::from(dir)];
+    }
+    let home = std::env::home_dir();
+    // Without a home, `./.nixvm`.
+    let mut places = vec![home.map_or_else(|| PathBuf::from(".nixvm"), |h| h.join(".nixvm"))];
+    #[cfg(all(any(unix, nixvm_linux), not(target_arch = "wasm32")))]
+    {
+        places.extend(
+            std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|x| x.join("nixvm")),
+        );
+        let tmp = std::env::temp_dir();
+        if in_tmp(&tmp) {
+            places.extend(private::uid_in(&tmp).map(|uid| tmp.join(format!("nixvm-{uid}"))));
+        }
+    }
+    #[cfg(not(all(any(unix, nixvm_linux), not(target_arch = "wasm32"))))]
+    let _ = in_tmp;
+    places
+}
+
 /// `parent/name`, if `parent` is an existing directory and `name` is (or
 /// could be made now) a directory in it.
 fn usable_in(parent: &Path, name: &str) -> Option<PathBuf> {

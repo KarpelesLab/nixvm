@@ -219,6 +219,128 @@ mod flags {
         assert!(text(&out.stderr).contains("conflicts"), "{out:?}");
     }
 
+    /// nixvm's cache directory inside a share stays out of the guest's
+    /// reach for writing: what a later run starts from isn't its to change.
+    #[test]
+    fn a_share_holding_the_cache_keeps_it_read_only() {
+        let Some(dir) = work("cache-inside") else {
+            return;
+        };
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(cache.join("images/roots")).unwrap();
+        std::fs::write(cache.join("images/roots/kept"), "as it was").unwrap();
+        std::fs::create_dir_all(dir.join("real-cache")).unwrap();
+        std::os::unix::fs::symlink("real-cache", dir.join("linked-cache")).unwrap();
+        let run = |cache: &Path, share: &[&str], words: &[&str]| {
+            let out = Command::new(NIXVM)
+                .current_dir(&dir)
+                .args(["run", "--empty-root"])
+                .args(share)
+                .args(["--", "/work/cli_run"])
+                .args(words)
+                .env("NIXVM_CACHE", cache)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            text(&out.stdout)
+        };
+        let erofs = "Read-only file system";
+        // In /work: the cache can be read, not written or added to (its
+        // parts that aren't there yet can't be made), and the rest of the
+        // share is as writable as ever.
+        let got = run(
+            &cache,
+            &[],
+            &[
+                "cat",
+                "/work/cache/images/roots/kept",
+                "write",
+                "/work/cache/images/roots/kept",
+                "changed",
+                "write",
+                "/work/cache/images/roots/planted",
+                "x",
+                "write",
+                "/work/cache/apkg",
+                "x",
+                "write",
+                "/work/beside.txt",
+                "fine",
+                "write",
+                "/work/cache/unrelated.txt",
+                "fine",
+            ],
+        );
+        assert_eq!(
+            got,
+            format!(
+                "as it was\
+                 write /work/cache/images/roots/kept: {erofs}\n\
+                 write /work/cache/images/roots/planted: {erofs}\n\
+                 write /work/cache/apkg: {erofs}\n\
+                 write /work/beside.txt: ok\n\
+                 write /work/cache/unrelated.txt: ok\n"
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(cache.join("images/roots/kept")).unwrap(),
+            "as it was"
+        );
+        assert!(!cache.join("images/roots/planted").exists());
+        assert!(!cache.join("apkg").exists());
+        // The same through a bind, and for a cache reached through a link:
+        // by the link's name and by where it leads.
+        std::fs::create_dir_all(dir.join("real-cache/images")).unwrap();
+        let bind = format!("{}:/data", dir.display());
+        let got = run(
+            &dir.join("linked-cache"),
+            &["-v", &bind],
+            &[
+                "write",
+                "/data/linked-cache/images/x",
+                "x",
+                "write",
+                "/data/real-cache/images/x",
+                "x",
+                "write",
+                "/work/real-cache/images/x",
+                "x",
+                "write",
+                "/data/real-cache/beside",
+                "fine",
+            ],
+        );
+        assert_eq!(
+            got,
+            format!(
+                "write /data/linked-cache/images/x: {erofs}\n\
+                 write /data/real-cache/images/x: {erofs}\n\
+                 write /work/real-cache/images/x: {erofs}\n\
+                 write /data/real-cache/beside: ok\n"
+            )
+        );
+        assert!(!dir.join("real-cache/images/x").exists());
+        // A share inside the cache is the cache's: read-only, all of it.
+        let out = Command::new(NIXVM)
+            .current_dir(&dir)
+            .args(["run", "--empty-root", "--workdir"])
+            .arg(cache.join("images"))
+            .args(["-v", &format!("{}:/prog:ro", dir.display())])
+            .args(["--", "/prog/cli_run", "write", "/work/roots/planted", "x"])
+            .args(["cat", "/work/roots/kept"])
+            .env("NIXVM_CACHE", &cache)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            text(&out.stdout),
+            format!("write /work/roots/planted: {erofs}\nas it was")
+        );
+        assert!(!cache.join("images/roots/planted").exists());
+    }
+
     #[test]
     fn a_timeout_ends_the_run() {
         let Some(dir) = work("timeout") else { return };
