@@ -14103,6 +14103,11 @@ impl Kernel {
             .filter(|m| overlaps(m))
             .cloned()
             .collect();
+        // A megabyte at a time: the mapping is as large as the file, and a
+        // copy of all of it was as much host memory again (and, past 2 GiB,
+        // refused: nothing of such a mapping was written back).
+        const PIECE: u64 = 1 << 20;
+        let mut piece = Vec::new();
         for m in &maps {
             // Don't grow the file past its real size (the mapping is page-
             // rounded, but the file was `ftruncate`d to the exact length).
@@ -14111,11 +14116,20 @@ impl Kernel {
             if writable == 0 {
                 continue;
             }
-            if let Ok(bytes) = mem.read_vec(m.base, writable as usize) {
-                let _ = vfs.write_at(&m.path, m.offset, &bytes);
-                // (Stores through a mapping are told to no watcher.)
-                self.fsn_quiet(vfs, &m.path);
+            let mut done = 0;
+            while done < writable {
+                let n = (writable - done).min(PIECE);
+                piece.resize(n as usize, 0);
+                // (What can't be read now, `PROT_NONE` say, is passed over.)
+                if mem.read(m.base + done, &mut piece).is_ok()
+                    && vfs.write_at(&m.path, m.offset + done, &piece).is_err()
+                {
+                    break;
+                }
+                done += n;
             }
+            // (Stores through a mapping are told to no watcher.)
+            self.fsn_quiet(vfs, &m.path);
         }
         // An unmapping forgets what it covered (a partial one keeps the rest).
         if forget {
