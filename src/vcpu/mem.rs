@@ -3309,6 +3309,17 @@ impl GuestMemory {
         Ok(u64::from_le_bytes(b))
     }
 
+    /// Read the two little-endian `u64`s at `addr` (requires `READ`): a
+    /// `timespec`, a `timeval`, an `iovec`, an `rlimit`. One range, so an
+    /// address in the last bytes of the address space is a fault like any
+    /// other and not an `addr + 8` that overflows in the caller.
+    pub fn read_u64_pair(&self, addr: u64) -> Result<(u64, u64), MemError> {
+        let mut b = [0u8; 16];
+        self.read(addr, &mut b)?;
+        let word = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        Ok((word(0), word(8)))
+    }
+
     /// Write a little-endian `u64` (requires `WRITE`).
     pub fn write_u64(&mut self, addr: u64, val: u64) -> Result<(), MemError> {
         self.write(addr, &val.to_le_bytes())

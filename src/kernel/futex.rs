@@ -115,7 +115,7 @@ impl Kernel {
         if let Some(dl) = cx.cur.wake_deadline {
             return Ok(Some(dl));
         }
-        let (Ok(s), Ok(n)) = (mem.read_u64(ptr), mem.read_u64(ptr + 8)) else {
+        let Ok((s, n)) = mem.read_u64_pair(ptr) else {
             return Err(err(Errno::EFAULT));
         };
         if (s as i64) < 0 || n >= 1_000_000_000 {

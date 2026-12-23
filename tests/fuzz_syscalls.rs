@@ -828,3 +828,62 @@ fn a_32_bit_sigreturn_without_a_frame_kills_a_task_that_ignores_sigsegv() {
         assert_eq!(compat.exited, Some(KILLED_BY_SIGSEGV), "{compat:?}");
     }
 }
+
+/// A `timespec`, `timeval` or `rlimit` there is EFAULT. Its two words were
+/// read at `ptr` and at `ptr + 8`, and the sum overflowed (`clock_settime`,
+/// `nanosleep`, `futex`, `timer_settime`, `semtimedop`, `utimensat`,
+/// `utime`, `select`: twelve places the fuzzer came upon one by one).
+#[test]
+fn a_time_at_the_top_of_the_address_space_is_efault() {
+    for p in TOP {
+        for (name, args) in [
+            ("ClockSettime", [0, p, 0, 0, 0, 0]),
+            ("Nanosleep", [p, 0, 0, 0, 0, 0]),
+            // CLOCK_MONOTONIC, and a CPU clock's own path.
+            ("ClockNanosleep", [1, 0, p, 0, 0, 0]),
+            ("ClockNanosleep", [2, 0, p, 0, 0, 0]),
+            // FUTEX_WAIT on a readable word.
+            ("Futex", [SCRATCH, 0, 0, p, 0, 0]),
+            ("TimerSettime", [0, 0, p, 0, 0, 0]),
+            // (Its `it_value`, 16 bytes in, is what doesn't fit.)
+            ("TimerSettime", [0, 0, p - 16, 0, 0, 0]),
+            ("Semtimedop", [0, SCRATCH, 1, p, 0, 0]),
+            ("RtSigtimedwait", [SCRATCH, 0, p, 8, 0, 0]),
+            ("Ppoll", [0, 0, p, 0, 0, 0]),
+            ("Pselect6", [0, 0, 0, 0, p, 0]),
+            ("EpollPwait2", [0, SCRATCH, 1, p, 0, 0]),
+            ("Utimensat", [0, 0, p, 0, 0, 0]),
+            // RLIMIT_NOFILE.
+            ("Prlimit64", [0, 7, p, 0, 0, 0]),
+        ] {
+            for cfg in [X64, A64] {
+                assert_eq!(one(cfg, name, args), EFAULT, "{name} {args:x?}");
+            }
+        }
+        for (name, args) in [
+            ("Select", [0, 0, 0, 0, p, 0]),
+            ("Utime", [0, p, 0, 0, 0, 0]),
+            ("Utimes", [0, p, 0, 0, 0, 0]),
+            ("Futimesat", [0, 0, p, 0, 0, 0]),
+            ("Setrlimit", [7, p, 0, 0, 0, 0]),
+        ] {
+            assert_eq!(one(X64, name, args), EFAULT, "{name} {args:x?}");
+        }
+    }
+    // And the range `cachestat` is asked about, on a file.
+    for cfg in [X64, A64] {
+        let r = took(
+            cfg,
+            &[
+                sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 0x42, 0o600, 0, 0])
+                    .poke(SCRATCH, b"/tmp/f\0"),
+                sys(
+                    cfg,
+                    "Cachestat",
+                    [3, 0xffff_ffff_ffff_fff8, SCRATCH, 0, 0, 0],
+                ),
+            ],
+        );
+        assert_eq!(r, [3, EFAULT]);
+    }
+}

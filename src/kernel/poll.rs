@@ -281,9 +281,7 @@ fn write_u16(mem: &mut GuestMemory, addr: u64, v: u16) -> bool {
 
 /// Read a `struct timespec { i64 tv_sec; i64 tv_nsec; }` (16 bytes).
 fn read_timespec(mem: &GuestMemory, ptr: u64) -> Option<(u64, u64)> {
-    let sec = mem.read_u64(ptr).ok()?;
-    let nsec = mem.read_u64(ptr + 8).ok()?;
-    Some((sec, nsec))
+    mem.read_u64_pair(ptr).ok()
 }
 
 /// Convert a `timespec` duration to whole milliseconds, rounding a non-zero
@@ -825,8 +823,7 @@ impl Kernel {
         let timeout_ns = if timeout_tv == 0 {
             None
         } else {
-            let (Ok(sec), Ok(usec)) = (mem.read_u64(timeout_tv), mem.read_u64(timeout_tv + 8))
-            else {
+            let Ok((sec, usec)) = mem.read_u64_pair(timeout_tv) else {
                 return err(Errno::EFAULT);
             };
             // Linux folds whole seconds out of `tv_usec`; only a negative

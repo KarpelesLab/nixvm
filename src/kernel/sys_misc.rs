@@ -934,7 +934,7 @@ pub(super) fn default_rlimits() -> [(u64, u64); RLIM_NLIMITS] {
 
 /// Read a `struct rlimit { rlim_cur, rlim_max }` (2 x u64) from `addr`.
 pub(super) fn read_rlimit(mem: &GuestMemory, addr: u64) -> Option<(u64, u64)> {
-    Some((mem.read_u64(addr).ok()?, mem.read_u64(addr + 8).ok()?))
+    mem.read_u64_pair(addr).ok()
 }
 
 /// Write a `struct rlimit { rlim_cur, rlim_max }` (2 x u64) at `addr`.

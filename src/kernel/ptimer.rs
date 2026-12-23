@@ -400,7 +400,7 @@ fn itimerspec(s: cputimer::Setting) -> [u8; 32] {
 /// Decode the `struct timespec` at `addr`: `EFAULT` if unreadable, `EINVAL`
 /// for a negative second or an out-of-range nanosecond field.
 fn read_ts(mem: &GuestMemory, addr: u64) -> Result<u128, i64> {
-    let (Ok(s), Ok(n)) = (mem.read_u64(addr), mem.read_u64(addr + 8)) else {
+    let Ok((s, n)) = mem.read_u64_pair(addr) else {
         return Err(err(Errno::EFAULT));
     };
     let (s, n) = (s as i64, n as i64);

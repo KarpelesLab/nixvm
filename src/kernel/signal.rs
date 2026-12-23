@@ -632,7 +632,7 @@ impl Kernel {
             let deadline = if let Some(dl) = cx.cur.wake_deadline {
                 dl
             } else {
-                let (Ok(sec), Ok(nsec)) = (mem.read_u64(timeout), mem.read_u64(timeout + 8)) else {
+                let Ok((sec, nsec)) = mem.read_u64_pair(timeout) else {
                     return err(Errno::EFAULT);
                 };
                 if nsec >= 1_000_000_000 {

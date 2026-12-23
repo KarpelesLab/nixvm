@@ -14650,7 +14650,7 @@ impl Kernel {
             Err(e) => return err(e),
         };
         if cx.cur.wake_deadline.is_none() && cx.cur.cpu_sleep.is_none() {
-            let (Ok(sec), Ok(nsec)) = (mem.read_u64(req), mem.read_u64(req + 8)) else {
+            let Ok((sec, nsec)) = mem.read_u64_pair(req) else {
                 return err(Errno::EFAULT);
             };
             if nsec >= 1_000_000_000 || (sec as i64) < 0 {
@@ -14673,7 +14673,7 @@ impl Kernel {
         let deadline = if let Some(dl) = cx.cur.wake_deadline {
             dl
         } else {
-            let (Ok(sec), Ok(nsec)) = (mem.read_u64(req), mem.read_u64(req + 8)) else {
+            let Ok((sec, nsec)) = mem.read_u64_pair(req) else {
                 return err(Errno::EFAULT);
             };
             if nsec >= 1_000_000_000 || (sec as i64) < 0 {
@@ -14787,7 +14787,7 @@ impl Kernel {
         let target = if let Some(t) = cx.cur.cpu_sleep {
             t
         } else {
-            let (Ok(sec), Ok(nsec)) = (mem.read_u64(req), mem.read_u64(req + 8)) else {
+            let Ok((sec, nsec)) = mem.read_u64_pair(req) else {
                 return err(Errno::EFAULT);
             };
             let want = u128::from(sec) * 1_000_000_000 + u128::from(nsec);

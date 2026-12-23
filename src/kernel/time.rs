@@ -472,7 +472,7 @@ impl Kernel {
         else {
             return err(Errno::EINVAL);
         };
-        let (Ok(sec), Ok(nsec)) = (mem.read_u64(tp), mem.read_u64(tp + 8)) else {
+        let Ok((sec, nsec)) = mem.read_u64_pair(tp) else {
             return err(Errno::EFAULT);
         };
         match clock {

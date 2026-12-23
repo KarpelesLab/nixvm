@@ -1310,10 +1310,7 @@ impl Kernel {
         let read_field = |off: u64| -> Option<crate::fs::SetTime> {
             const UTIME_NOW: u64 = 0x3fff_ffff;
             const UTIME_OMIT: u64 = 0x3fff_fffe;
-            let (sec, nsec) = (
-                mem.read_u64(times + off).ok()?,
-                mem.read_u64(times + off + 8).ok()?,
-            );
+            let (sec, nsec) = mem.read_u64_pair(times.wrapping_add(off)).ok()?;
             Some(match nsec {
                 UTIME_OMIT => crate::fs::SetTime::Omit,
                 UTIME_NOW => crate::fs::SetTime::Now,
@@ -1356,7 +1353,7 @@ impl Kernel {
         let (atime, mtime) = if times == 0 {
             (SetTime::Now, SetTime::Now)
         } else if utimbuf {
-            let (Ok(a), Ok(m)) = (mem.read_u64(times), mem.read_u64(times + 8)) else {
+            let Ok((a, m)) = mem.read_u64_pair(times) else {
                 return err(Errno::EFAULT);
             };
             (
