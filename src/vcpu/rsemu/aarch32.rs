@@ -556,6 +556,10 @@ const CPSR_USER: u32 = 0xF800_0000 // NZCVQ
     | psr::E
     | psr::T;
 
+/// The core's `MIDR`: a Cortex-A53 r0p4 (rsemu's `Config::CORTEX_A53_A32`),
+/// which a 32-bit task's `/proc/cpuinfo` is written from.
+pub(crate) const MIDR: u32 = 0x410f_d034;
+
 /// `CPACR` as Linux leaves it for a task: full access to `cp10` and `cp11`
 /// (VFP and Advanced SIMD), `ASEDIS` and `D32DIS` clear.
 const CPACR: u32 = 0x00f0_0000;

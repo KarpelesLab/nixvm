@@ -20,8 +20,9 @@ use nixvm::oci::{OciError, Platform};
 use nixvm::vm::Vm;
 
 /// What the guest runs: the root's layout, the release, `apk`, the machine,
-/// and some compute (a checksum, an awk loop).
+/// the CPU it is told of, and some compute (a checksum, an awk loop).
 const SCRIPT: &str = "ls /; cat /etc/alpine-release; apk --version; uname -m; \
+     grep -m2 -E 'model name|Features' /proc/cpuinfo; \
      echo hello | sha256sum; awk 'BEGIN { s = 0; for (i = 1; i <= 1000; i++) s += i; print s }'";
 
 /// Check what [`SCRIPT`] printed.
@@ -39,6 +40,20 @@ fn check(out: &str) {
         out.lines()
             .any(|l| l.starts_with("armv") && l.ends_with('l')),
         "uname -m names a 32-bit ARM machine: {out}"
+    );
+    // rsemu's Cortex-A53 in AArch32 state, as arm64 shows it to a 32-bit
+    // task: NEON, no crypto extension.
+    assert!(
+        out.contains("model name\t: ARMv8 Processor rev 4 (v8l)"),
+        "cpuinfo names the CPU: {out}"
+    );
+    let features = out
+        .lines()
+        .find(|l| l.starts_with("Features"))
+        .unwrap_or_else(|| panic!("cpuinfo lists the features: {out}"));
+    assert!(
+        features.contains(" neon ") && features.contains(" vfpv4 ") && !features.contains("aes"),
+        "{features}"
     );
     assert!(
         out.contains("5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03  -"),

@@ -1613,24 +1613,27 @@ fn write_cpuinfo_block(
 ) {
     if arch == crate::abi::Arch::Aarch64 && compat32 {
         // arm64's `c_show` for a `PER_LINUX32` reader, with the AArch32
-        // features; but the CPU a 32-bit task runs on is rsemu's ARMv7-A
-        // core (a Cortex-A9 without NEON), so the block describes that one,
-        // as a 32-bit kernel on it would: `CPU architecture: 8` is read as
-        // "NEON is there" whatever `Features` says (nettle's fat-arm, V8),
-        // and a NEON path dies of SIGILL (#37). `uname -m` and `AT_PLATFORM`
-        // stay arm64's `armv8l`/`v8l`: they come from the kernel.
+        // features. The CPU a 32-bit task runs on is rsemu's A-profile core,
+        // a Cortex-A53 in AArch32 state: `CPU architecture: 8` is read as
+        // "NEON is there" whatever `Features` says (nettle's fat-arm, V8;
+        // #37), and it is.
+        let midr = crate::vcpu::rsemu::AARCH32_MIDR;
         let _ = write!(
             out,
             "processor\t: {i}\n\
-             model name\t: ARMv7 Processor rev 0 (v7l)\n\
+             model name\t: ARMv8 Processor rev {rev} (v8l)\n\
              BogoMIPS\t: 100.00\n\
              Features\t: {}\n\
-             CPU implementer\t: 0x41\n\
-             CPU architecture: 7\n\
-             CPU variant\t: 0x0\n\
-             CPU part\t: 0xc09\n\
-             CPU revision\t: 0\n\n",
-            arm32_features()
+             CPU implementer\t: {:#04x}\n\
+             CPU architecture: 8\n\
+             CPU variant\t: {:#x}\n\
+             CPU part\t: {:#05x}\n\
+             CPU revision\t: {rev}\n\n",
+            arm32_features(),
+            midr >> 24,
+            (midr >> 20) & 0xf,
+            (midr >> 4) & 0xfff,
+            rev = midr & 0xf,
         );
     } else if arch == crate::abi::Arch::X86_64 {
         let _ = write!(
@@ -2902,10 +2905,10 @@ mod tests {
         assert!(text.contains("Features") || text.contains("flags"));
     }
 
-    /// A `PER_LINUX32` reader on arm64 sees the 32-bit CPU: an ARMv7 one
-    /// (`CPU architecture: 8` would mean NEON to nettle and V8, which rsemu's
-    /// core lacks: #37), and the AArch32 features a 32-bit ARM program is
-    /// given.
+    /// A `PER_LINUX32` reader on arm64 sees the 32-bit CPU in arm64's
+    /// shape: an ARMv8 one (`CPU architecture: 8` means NEON to nettle and
+    /// V8, #37, which rsemu's Cortex-A53 has), and the AArch32 features a
+    /// 32-bit ARM program is given.
     #[test]
     fn compat_cpuinfo_lists_the_aarch32_features() {
         let mut fs = ProcFs::new(2);
@@ -2913,18 +2916,25 @@ mod tests {
         fs.data.compat32 = true;
         let text = String::from_utf8(read_all(&mut fs, "cpuinfo")).unwrap();
         assert_eq!(
-            text.matches("model name\t: ARMv7 Processor rev 0 (v7l)\n")
+            text.matches("model name\t: ARMv8 Processor rev 4 (v8l)\n")
                 .count(),
             2
         );
-        assert_eq!(text.matches("CPU architecture: 7\n").count(), 2);
-        assert!(!text.contains("CPU architecture: 8"));
-        assert!(!text.contains("neon"));
+        assert_eq!(text.matches("CPU architecture: 8\n").count(), 2);
+        assert_eq!(
+            text.matches(
+                "CPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\n\
+                 CPU part\t: 0xd03\nCPU revision\t: 4\n"
+            )
+            .count(),
+            2
+        );
         let line = text.lines().find(|l| l.starts_with("Features")).unwrap();
         assert_eq!(
             line,
-            "Features\t: half thumb fastmult vfp edsp vfpv3 tls vfpv4 idiva idivt lpae evtstrm"
+            "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt lpae evtstrm"
         );
+        assert!(!line.contains("aes") && !line.contains("crc32"));
     }
 
     /// The arm64 `Features` line names exactly the `AT_HWCAP`/`AT_HWCAP2`

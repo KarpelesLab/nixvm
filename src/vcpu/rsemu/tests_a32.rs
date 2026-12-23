@@ -842,3 +842,12 @@ fn frames_above_the_ram_mapping_go_through_the_high_window() {
         }
     );
 }
+
+/// `/proc/cpuinfo` names the CPU by [`aarch32::MIDR`]: the core's own
+/// (`MRC p15, 0, r0, c0, c0, 0`, which only privileged code can run).
+#[test]
+fn the_midr_is_the_cores() {
+    use rsemu_cpu_arm::aprofile::{Arm, Config};
+    let cpu = Arm::new(Config::CORTEX_A53_A32_SIMD);
+    assert_eq!(cpu.cp15v7().map(|cp| cp.midr()), Some(aarch32::MIDR));
+}

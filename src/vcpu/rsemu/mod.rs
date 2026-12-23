@@ -52,6 +52,8 @@ mod aarch32;
 mod bridge;
 mod x86;
 
+pub(crate) use aarch32::MIDR as AARCH32_MIDR;
+
 /// Return what the AArch32 core answers, when the vcpu is in AArch32 state
 /// (`set_aarch32`).
 macro_rules! on_a32 {

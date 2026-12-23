@@ -132,15 +132,16 @@ const HWCAP2_NONE: u64 = 0;
 /// AArch32 task gets from arm64 (`compat_elf_hwcap`,
 /// `arch/arm64/kernel/cpufeature.c`): `COMPAT_ELF_HWCAP_DEFAULT` (`HALF`,
 /// `THUMB`, `FAST_MULT`, `EDSP`, `TLS`, `IDIVA`, `IDIVT`, `LPAE`), the FP
-/// ones every ARMv8 CPU has (`VFP`, `VFPv3`, `VFPv4`), and `EVTSTRM` (the
-/// timer event stream). Not `SWP` (ARMv8 has no `swp`; arm64 never sets
-/// it), and not `NEON` nor the half-precision and dot-product ones the
-/// interpreter doesn't implement.
+/// and SIMD ones every ARMv8 CPU has (`VFP`, `NEON`, `VFPv3`, `VFPv4`), and
+/// `EVTSTRM` (the timer event stream). Not `SWP` (ARMv8 has no `swp`; arm64
+/// never sets it), and not the half-precision and dot-product ones rsemu's
+/// A-profile core (a Cortex-A53, `vcpu::rsemu`) doesn't implement.
 const HWCAP_ARM32: u64 = (1 << 1) // HALF
     | (1 << 2)   // THUMB
     | (1 << 4)   // FAST_MULT
     | (1 << 6)   // VFP
     | (1 << 7)   // EDSP
+    | (1 << 12)  // NEON
     | (1 << 13)  // VFPv3
     | (1 << 15)  // TLS
     | (1 << 16)  // VFPv4
@@ -150,7 +151,8 @@ const HWCAP_ARM32: u64 = (1 << 1) // HALF
     | (1 << 21); // EVTSTRM
 
 /// No 32-bit ARM `HWCAP2` features (`AES`, `PMULL`, `SHA1`, `SHA2`, `CRC32`,
-/// `SB`, `SSBS`: none).
+/// `SB`, `SSBS`): rsemu's A-profile core has neither the Cryptographic
+/// Extension nor the CRC32 instructions.
 const HWCAP2_ARM32: u64 = 0;
 
 /// The initial thread's stack *reservation* (its growth limit), clamped so a
@@ -1005,8 +1007,8 @@ pub const fn hwcaps(arch: crate::abi::Arch, cpu: &CpuFeatures) -> (u64, u64) {
 /// [`hwcaps`] for a 32-bit program, and its `AT_PLATFORM`: an i386 one has
 /// the x86-64 CPUID word and `i686`, an ARM one arm64's `compat_elf_hwcap`
 /// and `v8l` (its `/proc/cpuinfo` lists the 32-bit names: `half thumb
-/// fastmult vfp edsp vfpv3 tls vfpv4 idiva idivt lpae evtstrm`, on an
-/// ARMv7 CPU: no NEON).
+/// fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt lpae evtstrm`, on an
+/// ARMv8 CPU).
 #[must_use]
 pub const fn compat_hwcaps(abi: Abi32) -> (u64, u64, &'static str) {
     match abi {
@@ -1873,9 +1875,9 @@ mod tests {
         assert_eq!(mem.read_cstr(argv0, 16).unwrap(), b"prog");
         let aux = auxv32(&mem, sp);
         let get = |t: u64| aux.iter().find(|&&(tag, _)| tag == t).map(|&(_, v)| v);
-        assert_eq!(get(AT_HWCAP), Some(0x0037_a0d6));
+        assert_eq!(get(AT_HWCAP), Some(0x0037_b0d6));
         assert_eq!(get(AT_HWCAP), Some(compat_hwcaps(Abi32::Arm).0));
-        assert_eq!(get(AT_HWCAP).unwrap() & (1 << 12), 0, "no NEON");
+        assert_ne!(get(AT_HWCAP).unwrap() & (1 << 12), 0, "NEON");
         assert_eq!(get(AT_HWCAP2), Some(0));
         assert_eq!(get(AT_PAGESZ), Some(PAGE_SIZE));
         assert_eq!(get(AT_PHENT), Some(32));
