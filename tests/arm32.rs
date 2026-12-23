@@ -10,6 +10,15 @@
 //! ```text
 //! cargo test --release --features images --test arm32 -- --nocapture
 //! ```
+//!
+//! [`armv7_speed`] is the report of what CPU-bound armhf work costs (nixvm
+//! issue #39: Debian's `apt` is that), ignored by default; with the
+//! `rsemu-jit` feature and `NIXVM_JIT=1` it measures rsemu's translating
+//! engine instead of its interpreter (docs/rsemu-parity.md, "Speed"):
+//!
+//! ```text
+//! cargo test --release --features images --test arm32 armv7_speed -- --ignored --nocapture
+//! ```
 #![cfg(feature = "images")]
 
 use std::io::Write;
@@ -53,6 +62,12 @@ fn check(out: &str) {
         .unwrap_or_else(|| panic!("cpuinfo lists the features: {out}"));
     assert!(
         features.contains(" neon ") && features.contains(" vfpv4 ") && !features.contains("aes"),
+        "{features}"
+    );
+    // Integer divide in both instruction sets, which the core has; no LPAE,
+    // which it hasn't.
+    assert!(
+        features.contains(" idiva idivt ") && !features.contains("lpae"),
         "{features}"
     );
     assert!(
@@ -173,4 +188,74 @@ fn alpine_armv7_runs_in_a_sandbox() {
     eprintln!("--- armv7 Sandbox\n{out}");
     assert_eq!(code, 0, "{out}");
     check(&out);
+}
+
+/// What a guest command took, and what it printed.
+fn timed(pulled: &Pulled, script: &str) -> (std::time::Duration, String) {
+    let out = Capture::default();
+    let start = std::time::Instant::now();
+    let code = nixvm::sandbox::Sandbox::builder()
+        .root_squashfs(&pulled.path)
+        .no_work_dir()
+        .shell(script)
+        .stdout(out.clone())
+        .stderr(out.clone())
+        .wall_time(std::time::Duration::from_mins(30))
+        .run()
+        .expect("run Alpine's armv7 root");
+    let took = start.elapsed();
+    let out = String::from_utf8_lossy(&out.0.lock().unwrap()).into_owned();
+    assert_eq!(code, 0, "{script}: {out}");
+    (took, out)
+}
+
+/// A report, not a check of speed: how long CPU-bound work takes a 32-bit
+/// ARM guest — starting a shell, hashing 8 MiB, deflating and inflating
+/// busybox's own binary four times over, and an `awk` loop of additions,
+/// all with busybox (Thumb-2 code, as every armhf userland). Each three
+/// times; the results are checked, the times only printed.
+#[test]
+#[ignore = "a report: run with --release --ignored --nocapture"]
+fn armv7_speed() {
+    nixvm::env::Env::from_process().install();
+    let cache = TempDir::new("arm32-speed");
+    let Some(pulled) = pull(&cache) else { return };
+    // Data that takes no computing to make: the guest's own busybox.
+    const DATA: &str = "cat /bin/busybox /bin/busybox /bin/busybox /bin/busybox";
+    let cases: [(&str, String, &str); 4] = [
+        ("start a shell", "echo started".into(), "started"),
+        (
+            "sha256sum of 8 MiB",
+            "head -c 8388608 /dev/zero | sha256sum".into(),
+            "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74",
+        ),
+        (
+            "gzip -1 and gunzip of four busybox binaries",
+            format!(
+                "a=$({DATA} | sha256sum); b=$({DATA} | gzip -1 | gunzip | sha256sum); \
+                 [ \"$a\" = \"$b\" ] && echo same $({DATA} | wc -c)"
+            ),
+            "same ",
+        ),
+        (
+            "awk adds 20 000 numbers",
+            "awk 'BEGIN { s = 0; for (i = 1; i <= 20000; i++) s += i; print s }'".into(),
+            "200010000",
+        ),
+    ];
+    eprintln!(
+        "--- armv7 speed (NIXVM_JIT={})",
+        std::env::var("NIXVM_JIT").unwrap_or_else(|_| "unset".into())
+    );
+    for (what, script, expect) in cases {
+        let mut times = Vec::new();
+        let mut last = String::new();
+        for _ in 0..3 {
+            let (took, out) = timed(&pulled, &script);
+            assert!(out.contains(expect), "{what}: {out}");
+            times.push(format!("{:.2}", took.as_secs_f64()));
+            last = out;
+        }
+        eprintln!("{what}: {} s ({})", times.join(" "), last.trim());
+    }
 }
