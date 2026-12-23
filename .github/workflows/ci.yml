@@ -376,14 +376,18 @@ jobs:
       # Snapshots taken and restored on KVM, and from KVM to rsemu and back
       # (tests/snapshot.rs, i386 guests too); asked of a running machine from
       # outside it, and the core dumps of crashed processes read back by gdb
-      # (x86-64, i386) and eu-stack (aarch64) (tests/snapshot_cli.rs).
+      # (x86-64, i386) and eu-stack (aarch64) (tests/snapshot_cli.rs). With
+      # `fstool` the suite also saves and restores a `Vm` (the browser's
+      # machine), a busybox session from the Alpine image among them.
       - name: Run the snapshot tests on KVM and read core dumps with gdb and eu-stack
         if: matrix.backend == 'kvm'
         run: |
           set -o pipefail
-          cargo test --test snapshot --test snapshot_cli -- --nocapture 2>&1 | tee snapshot.log
-          # Expected: the Hypervisor.framework cases, which are a Mac's.
-          if grep 'skipping' snapshot.log | grep -v 'skipping the HVF case'; then
+          cargo test --features fstool --test snapshot --test snapshot_cli -- --nocapture 2>&1 | tee snapshot.log
+          # Expected: the Hypervisor.framework cases, which are a Mac's, and
+          # the session that crosses to the wasm build in node, which needs
+          # that build (web/scripts/snapshot-check.mjs).
+          if grep 'skipping' snapshot.log | grep -v -e 'skipping the HVF case' -e 'NIXVM_VM_SNAPSHOT_DIR'; then
             echo '::error::a snapshot test skipped itself'
             exit 1
           fi
