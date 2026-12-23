@@ -1777,6 +1777,51 @@ fn a_snapshot_at_exit_holds_the_machine_as_it_ended() {
     assert_eq!((code, rest.as_str()), (7, ""));
 }
 
+/// What the guest wrote before PID 1's exit is this run's to hand to the
+/// host, however long the host takes over it: the snapshot of the exit
+/// waits for it. One taken while the host was behind kept what was still
+/// queued, and the restored machine wrote it a second time (which a host
+/// with more to run than CPUs made of
+/// `a_snapshot_at_exit_holds_the_machine_as_it_ended` now and then).
+#[test]
+fn a_snapshot_at_exit_waits_for_the_host_to_take_the_output() {
+    /// A host that takes its time over the child's line, the last before
+    /// the ones PID 1 writes as it exits: those are queued behind it.
+    struct Slow(Out);
+    impl Write for Slow {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if b.windows(9).any(|w| w == b"child got") {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            self.0.write(b)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let Some(elf) = program("snap_basic") else {
+        return;
+    };
+    let Some(b) = backend("rsemu") else { return };
+    let Boot {
+        mut kernel,
+        vcpu,
+        mem,
+        out,
+        _backend,
+    } = boot(&elf, b, 1);
+    kernel.set_stdout(Box::new(Slow(out.clone())));
+    let snap = Out::default();
+    kernel.snapshot_at_exit(Box::new(snap.clone()), SnapshotOptions::default());
+    assert_eq!(kernel.run(vcpu, mem).unwrap(), 7);
+    assert!(out.text().ends_with("pid 1 ppid 0\n"), "{}", out.text());
+    kernel.snapshot_at_exit_result().unwrap().unwrap();
+    let bytes = snap.0.lock().unwrap().clone();
+    let Some(b) = backend("rsemu") else { return };
+    let (code, rest) = restore_and_run(&bytes, b);
+    assert_eq!((code, rest.as_str()), (7, ""));
+}
+
 /// A snapshot written to a file restores in another process: `nixvm
 /// restore`, with that process's stdio.
 #[cfg(feature = "cli")]

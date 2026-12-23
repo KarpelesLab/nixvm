@@ -1697,6 +1697,13 @@ impl Kernel {
                 }
             };
             drop(st);
+            // The machine ends once this one is taken, and what it wrote is
+            // this run's to hand to the host (as the end of the run waits
+            // for): none of it is left for the restored machine to write a
+            // second time. (No task runs and no kernel lock is held here.)
+            if req.at_exit {
+                self.host_out.drain();
+            }
             let result = match req.sink.as_mut() {
                 Some(sink) => self.snapshot_now(sink, &req.opts, Some(req.stop)),
                 None => Ok(()),
