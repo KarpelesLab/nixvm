@@ -201,6 +201,46 @@ impl FsToolMount {
         self
     }
 
+    /// Have a snapshot record this read-only image held in memory
+    /// ([`FsToolMount::from_tar`], [`FsToolMount::open_squashfs_bytes`]) by
+    /// its content — its length and the SHA-256 of its bytes, read here —
+    /// so that a machine on it can be saved, and restored on the same image
+    /// made again and given to the restore
+    /// ([`RestoreOptions::image`](crate::kernel::RestoreOptions::image)).
+    /// Without this (or [`FsToolMount::with_origin`]) nothing says what such
+    /// an image is, and a snapshot of a machine on it is refused.
+    ///
+    /// # Errors
+    /// Reading the image; one that isn't a read-only squashfs.
+    pub fn by_content(mut self) -> io::Result<Self> {
+        if !self.read_only {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // A squashfs says how long it is (`bytes_used`); the device it was
+        // written to is longer.
+        let mut head = [0u8; 48];
+        self.dev.read_at(0, &mut head).map_err(to_io)?;
+        if &head[..4] != b"hsqs" {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let size = u64::from_le_bytes(head[40..48].try_into().unwrap()).min(self.dev.total_size());
+        let mut h = crate::image::Sha256::new();
+        let mut buf = vec![0u8; 256 << 10];
+        let mut at = 0;
+        while at < size {
+            let n = (size - at).min(buf.len() as u64) as usize;
+            self.dev.read_at(at, &mut buf[..n]).map_err(to_io)?;
+            h.update(&buf[..n]);
+            at += n as u64;
+        }
+        self.origin = Some(super::FsSource::Memory {
+            format: "squashfs",
+            size,
+            digest: crate::image::hex(&h.finalize()),
+        });
+        Ok(self)
+    }
+
     /// [`FsToolMount::open_squashfs`], recording the digest of the whole
     /// file (`sha256` hex) as known (an image cache's file is named by it),
     /// so a restore can check all of it.

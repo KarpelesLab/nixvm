@@ -20,6 +20,10 @@
 #[path = "snapshot/tunnel.rs"]
 mod tunnel;
 
+/// A `Vm`'s snapshots (the browser terminal's).
+#[path = "snapshot/vm.rs"]
+mod vm;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -82,6 +86,7 @@ fn built() -> Option<&'static Path> {
             "snap_sound",
             "snap_binds",
             "snap_term",
+            "snap_vmsh",
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])

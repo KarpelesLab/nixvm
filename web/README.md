@@ -231,3 +231,40 @@ what the page adds:
 ```sh
 node scripts/display-check.mjs --pkg ../pkg --rootfs root-with-mesa.tar.gz --out gears.png
 ```
+
+## Saving a session
+
+The terminal's machine can be saved to bytes and carried on from them, in
+the same page, after a reload or in another browser
+([docs/snapshot.md](../docs/snapshot.md), § 5):
+
+```js
+const bytes = term.save_snapshot();            // a Uint8Array, between two pump()s
+const again = Terminal.restore(bytes, rootfs); // the same root .tar.gz it booted from
+```
+
+The snapshot holds the guest — its processes, what it wrote over the root
+and in `/tmp`, what was typed and not read yet — and neither the root image
+(the page has it; another is refused) nor anything of the network link:
+restored, the guest's connections to the outside are reset and its link is
+down until `net_up` (or `Terminal.restore_on(bytes, rootfs, network)` for a
+`Network` the page already drives). A machine with a display or a GPU, or
+booted from an image, isn't saved: `save_snapshot` throws, naming it. The
+demo page has no button for it yet.
+
+`scripts/snapshot-check.mjs` checks it on the wasm module itself, in node
+(no browser, no `npm install`): it types a shell session, saves it with a
+background job running and input typed ahead, carries it on from the
+bytes, twice, and checks what must be refused is. It takes a wasm-pack
+build for node and `tests/guest/snap_vmsh.c` built static, or an Alpine
+root for busybox `sh`:
+
+```sh
+wasm-pack build --target nodejs --out-dir /tmp/nixvm-node --no-default-features --features wasm
+gcc -static -O1 -o /tmp/snap_vmsh tests/guest/snap_vmsh.c
+node web/scripts/snapshot-check.mjs --pkg /tmp/nixvm-node --shell /tmp/snap_vmsh
+node web/scripts/snapshot-check.mjs --pkg /tmp/nixvm-node --rootfs rootfs-x86_64.tar.gz --busybox
+```
+
+With `--dir` it crosses a session to a native nixvm and back (see the
+script's header).

@@ -38,6 +38,7 @@ const AARCH64_PROGRAMS: &[&str] = &[
     "snap_sound",
     "snap_term",
     "snap_pauth",
+    "snap_vmsh",
 ];
 
 /// Whether `cc --version` runs.
@@ -89,7 +90,7 @@ fn build(
 }
 
 /// The aarch64 guests; `None` (after saying why) without a cross compiler.
-fn built_aarch64() -> Option<&'static Path> {
+pub(super) fn built_aarch64() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
         let named = std::env::var("NIXVM_AARCH64_CC").ok();

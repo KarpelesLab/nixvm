@@ -16,8 +16,10 @@ use crate::vcpu::GuestMemory;
 use crate::vcpu::mem::PAGE_SIZE;
 use std::sync::{Arc, Mutex};
 
-/// Guest base address for the flat process address space.
-const GUEST_BASE: u64 = 0x1_0000;
+/// Where a guest's address space starts: where every machine's does
+/// ([`GuestMemory::with_default_layout`]), which is the layout a snapshot
+/// holds ([`Vm::snapshot`]).
+const GUEST_BASE: u64 = crate::vcpu::mem::DEFAULT_GUEST_BASE;
 
 /// The optional network link [`Vm::finish`] takes; uninhabited without the
 /// `tunnel` feature, so `None` is the only value there.
@@ -165,6 +167,96 @@ pub struct Vm {
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     finished: Option<i32>,
+    /// A display was attached ([`Vm::attach_display`]).
+    display: std::sync::atomic::AtomicBool,
+    /// A restored machine's backend, which lives as long as its vcpus.
+    _backend: Option<KeptBackend>,
+}
+
+/// A backend kept alive for the vcpus made on it.
+struct KeptBackend(#[allow(dead_code)] Box<dyn crate::vcpu::Backend>);
+
+impl std::fmt::Debug for KeptBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.name())
+    }
+}
+
+/// What [`Vm::restore`] carries a saved machine on with: everything a
+/// snapshot leaves to whoever restores it. Nothing by default, which is all
+/// a machine booted with [`Vm::boot`] needs.
+#[derive(Debug, Default)]
+pub struct VmRestore {
+    opts: crate::kernel::RestoreOptions,
+    #[cfg(feature = "tunnel")]
+    tunnel: Option<crate::tunnel::Tunnel>,
+}
+
+impl VmRestore {
+    /// Nothing given.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The root image the machine was booted from with
+    /// [`Vm::boot_squashfs`] and its kin: the same uncompressed tar. A
+    /// snapshot holds what the guest wrote over its root, and of the root
+    /// itself only the length and SHA-256 of the squashfs made from it, so
+    /// the restore makes it again from `tar` and refuses another.
+    ///
+    /// # Errors
+    /// A message if no squashfs can be made from `tar`.
+    #[cfg(feature = "fstool")]
+    pub fn root_tar(mut self, tar: &[u8]) -> Result<Self, String> {
+        self.opts = self.opts.image(Box::new(squashfs_root(tar)?));
+        Ok(self)
+    }
+
+    /// The network link the restored machine reaches out through, in place
+    /// of the one it had — up already, or brought up once its transport is
+    /// there; [`Vm::tunnel`] returns it. Nothing of the saved link is put on
+    /// it ([`Vm::restore`]).
+    #[cfg(feature = "tunnel")]
+    #[must_use]
+    pub fn tunnel(mut self, tunnel: crate::tunnel::Tunnel) -> Self {
+        self.tunnel = Some(tunnel);
+        self
+    }
+
+    /// Run the restored machine on `backend`, rather than the best there
+    /// is for it here.
+    #[must_use]
+    pub fn backend(mut self, backend: Box<dyn crate::vcpu::Backend>) -> Self {
+        self.opts = self.opts.backend(backend);
+        self
+    }
+
+    /// Give the restored machine `bytes` of RAM, rather than what it had.
+    #[must_use]
+    pub fn mem_bytes(mut self, bytes: u64) -> Self {
+        self.opts = self.opts.mem_bytes(bytes);
+        self
+    }
+
+    /// Restore even onto a CPU lacking a feature the guest could see, or
+    /// on a root image ([`VmRestore::root_tar`]) that isn't the one the
+    /// machine was on (it may then crash), as
+    /// [`crate::kernel::RestoreOptions::force`].
+    #[must_use]
+    pub fn force(mut self, yes: bool) -> Self {
+        self.opts = self.opts.force(yes);
+        self
+    }
+}
+
+/// The read-only squashfs a root tar is booted from, recorded by its
+/// content in a snapshot ([`VmRestore::root_tar`] makes it again).
+#[cfg(feature = "fstool")]
+fn squashfs_root(tar: &[u8]) -> Result<crate::fs::FsToolMount, String> {
+    crate::fs::FsToolMount::from_tar(tar)
+        .and_then(crate::fs::FsToolMount::by_content)
+        .map_err(|e| format!("build squashfs from rootfs tar: {e}"))
 }
 
 impl Vm {
@@ -335,9 +427,8 @@ impl Vm {
         mem_bytes: u64,
         tunnel: Option<Tunnel>,
     ) -> Result<Self, String> {
-        use crate::fs::{FsToolMount, Overlay};
-        let lower = FsToolMount::from_tar(tar_bytes)
-            .map_err(|e| format!("build squashfs from rootfs tar: {e}"))?;
+        use crate::fs::Overlay;
+        let lower = squashfs_root(tar_bytes)?;
         let mut mounts = MountTable::new();
         mounts.mount(
             "/",
@@ -530,6 +621,8 @@ impl Vm {
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let mut kernel = Kernel::new(arch, mounts);
         kernel.set_cpu_features(cpu);
+        // What a snapshot says it needs of the CPU it's restored on.
+        kernel.set_guest_cpu(backend.name(), backend.guest_cpu());
         kernel.set_interactive(true);
         kernel.set_output_capture(
             Box::new(CaptureSink(stdout.clone())),
@@ -563,6 +656,120 @@ impl Vm {
             stdout,
             stderr,
             finished: None,
+            display: std::sync::atomic::AtomicBool::new(false),
+            _backend: None,
+        })
+    }
+
+    /// Save the machine as it stands, into `out`: a snapshot
+    /// (docs/snapshot.md) of everything the guest can see — its processes
+    /// and their memory, what it wrote over its root and in `/tmp`, its
+    /// pipes and sockets, its terminal with what was typed and not read
+    /// yet — that [`Vm::restore`] carries on from, here or anywhere else,
+    /// on any backend. Call it between two pumps (the only time there is,
+    /// for a caller with one thread); the machine is left as it was and
+    /// goes on with the next pump.
+    ///
+    /// The snapshot is of the guest, not of its embedder: output already
+    /// returned by a pump is the caller's, and so are the limits, the
+    /// syscall policy and the notice sink, given anew to a restored
+    /// machine. A root booted from a tar ([`Vm::boot_squashfs`]) is recorded
+    /// by reference: the restore is given the tar again
+    /// ([`VmRestore::root_tar`]).
+    ///
+    /// # Errors
+    /// A message naming what can't be saved, with nothing useful written:
+    /// a guest that has exited; a display ([`Vm::attach_display`]), which a
+    /// restored `Vm` couldn't hand back; a GPU; a root nothing can name
+    /// again (an image's, [`Vm::boot_image`]); and whatever else the
+    /// kernel's snapshot refuses, in its words.
+    pub fn snapshot_to(&self, out: impl std::io::Write) -> Result<(), String> {
+        if self.finished.is_some() {
+            return Err("can't snapshot this machine: its program has exited".into());
+        }
+        if self.display.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(
+                "can't snapshot this machine: a display is attached, which a restored Vm \
+                 has no way to hand back yet"
+                    .into(),
+            );
+        }
+        self.kernel
+            .snapshot(out, &crate::kernel::SnapshotOptions::default())
+            .map_err(|e| e.to_string())
+    }
+
+    /// [`Vm::snapshot_to`], into memory.
+    ///
+    /// # Errors
+    /// As [`Vm::snapshot_to`].
+    pub fn snapshot(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        self.snapshot_to(&mut out)?;
+        Ok(out)
+    }
+
+    /// Carry on the machine `snapshot` holds ([`Vm::snapshot`]), given what
+    /// it left to its restorer (`with`): pump it like a booted one. Input
+    /// typed before the snapshot and not read yet is read first.
+    ///
+    /// **Its connections to the outside are reset.** The transport that
+    /// carried the machine's packets when it was saved isn't this one, so
+    /// none of them is carried on: a TCP connection that reached outside
+    /// reads what had arrived, then fails with `ECONNRESET`, as one whose
+    /// peer reset it; UDP sockets carry on over the new link (what was in
+    /// flight is lost); connections inside the machine are untouched. The
+    /// link is [`Vm::tunnel`] — the one `with` gives, as it is, or, for a
+    /// machine that had one, a new one that is down (connects fail with
+    /// `ENETUNREACH`) until the embedder brings it up with its transport's
+    /// lease. (Moving a machine with its connections alive is
+    /// [`crate::sandbox::Sandbox::restore`]'s, for an embedder that routes
+    /// the saved lease to the new machine.)
+    ///
+    /// # Errors
+    /// A message if the snapshot can't be read, was taken on a CPU or a
+    /// root this restore doesn't have ([`VmRestore::root_tar`]), holds what
+    /// this build can't make again, or holds a display or other console
+    /// devices, which a `Vm` can't hand back to its embedder yet; nothing
+    /// is half-restored.
+    pub fn restore(snapshot: impl std::io::Read, with: VmRestore) -> Result<Self, String> {
+        // The pump runs one task at a time.
+        #[cfg_attr(not(feature = "tunnel"), allow(unused_mut))]
+        let mut opts = with.opts.ncpus(1).reset_connections(true);
+        #[cfg(feature = "tunnel")]
+        if let Some(t) = &with.tunnel {
+            opts = opts.egress(t.egress());
+        }
+        // (An error says which it is: a bad snapshot, or one that can't
+        // be restored here.)
+        let restored = Kernel::restore(snapshot, opts).map_err(|e| e.to_string())?;
+        if restored.kernel.snapshot_handle().console().is_some() {
+            return Err(
+                "can't restore this snapshot here: it holds a display, which a Vm has no \
+                 way to hand to its embedder yet (Sandbox::restore does)"
+                    .into(),
+            );
+        }
+        let mut kernel = restored.kernel;
+        let stdout = Arc::new(Mutex::new(Vec::new()));
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        kernel.set_interactive(true);
+        kernel.set_output_capture(
+            Box::new(CaptureSink(stdout.clone())),
+            Box::new(CaptureSink(stderr.clone())),
+        );
+        #[cfg(feature = "tunnel")]
+        let tunnel = with.tunnel.or_else(|| kernel.tunnel());
+        kernel.boot_restored();
+        Ok(Self {
+            kernel,
+            #[cfg(feature = "tunnel")]
+            tunnel,
+            stdout,
+            stderr,
+            finished: None,
+            display: std::sync::atomic::AtomicBool::new(false),
+            _backend: Some(KeptBackend(restored.backend)),
         })
     }
 
@@ -576,7 +783,10 @@ impl Vm {
     pub fn attach_display(&self, display: &crate::display::Display) -> Result<(), String> {
         display
             .attach(&self.kernel, crate::display::DEFAULT_SOCKET)
-            .map_err(|e| format!("attach the display: errno {}", -e))
+            .map_err(|e| format!("attach the display: errno {}", -e))?;
+        self.display
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// Feed terminal input (keystrokes) to the guest's stdin.

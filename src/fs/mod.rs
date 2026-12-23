@@ -584,6 +584,16 @@ pub enum FsSource {
     Apkg(ApkgRef),
     /// Files of URLs (`urlfs`), each with what tells its version.
     Urls(Vec<UrlRef>),
+    /// An image held in memory, which nothing outside the machine names (a
+    /// squashfs made from a tar, [`FsToolMount::by_content`]): its format,
+    /// its length and the SHA-256 of its bytes. A restore takes the same
+    /// image from whoever holds it
+    /// ([`RestoreOptions::image`](crate::kernel::RestoreOptions::image)).
+    Memory {
+        format: &'static str,
+        size: u64,
+        digest: String,
+    },
 }
 
 /// The AzusaOS packages a guest saw ([`FsSource::Apkg`]).
@@ -622,7 +632,7 @@ pub struct UrlRef {
 
 impl FsSource {
     /// Its kind's name, as a snapshot records it: `empty`, `bind`, `oci`,
-    /// `image`, `apkg`, `urlfs`.
+    /// `image`, `apkg`, `urlfs`, `memory-image`.
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
@@ -632,6 +642,7 @@ impl FsSource {
             Self::ImageFile { .. } => "image",
             Self::Apkg(_) => "apkg",
             Self::Urls(_) => "urlfs",
+            Self::Memory { .. } => "memory-image",
         }
     }
 }

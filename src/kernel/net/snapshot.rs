@@ -747,6 +747,24 @@ impl Net {
         }
     }
 
+    /// Leave every connection over the packet link reset, as it was
+    /// loaded (`RestoreOptions::reset_connections`), keeping what the guest
+    /// had been shown of each: the bytes a readiness check had taken off
+    /// the link's TCP stack are read first, as data that came before a
+    /// reset is. What the stack still held is lost with the connection.
+    #[cfg(feature = "tunnel")]
+    pub(in crate::kernel) fn reset_tunnel(&mut self, m: &img::NetImage) {
+        for (sock, saved) in self.socks.iter_mut().zip(&m.socks) {
+            let shown = saved
+                .as_ref()
+                .and_then(|s| s.host.as_ref())
+                .and_then(|h| h.tunnel.as_ref());
+            if let (Kind::Host(h), Some(t)) = (&mut sock.kind, shown) {
+                h.peeked.extend_from_slice(&t.pending.0);
+            }
+        }
+    }
+
     /// External sockets start out detached. Resume their saved flows only
     /// when both the transport and the effective policy are unchanged.
     #[cfg(feature = "tunnel")]

@@ -426,6 +426,67 @@ mod browser {
             Ok(Self::wrap(vm, net.net.clone()))
         }
 
+        /// Save the machine as it stands: a snapshot (docs/snapshot.md) of
+        /// the whole session — its processes with their memory, what it
+        /// wrote over its root and in `/tmp`, what was typed and not read
+        /// yet — to keep (IndexedDB, a download) and give to `restore`,
+        /// in this page, after a reload or in another browser; a native
+        /// nixvm carries it on too (`Vm::restore`, given the root). Call
+        /// it between two `pump`s; the machine goes on with the next one.
+        /// Output a `pump` already returned is the page's to keep.
+        ///
+        /// The root image isn't in it (the page has it: `restore` takes it
+        /// again), nor is anything of the network link: restored, the
+        /// guest's connections to the outside are reset.
+        ///
+        /// Throws, naming what can't be saved: a display (`enable_display`)
+        /// or a GPU (`attach_webgl2`), which the page would have to be
+        /// given back; a machine booted from an image (`from_image` and
+        /// its kin), whose root nothing names yet; a guest that has exited.
+        pub fn save_snapshot(&self) -> Result<Vec<u8>, JsError> {
+            self.vm.snapshot().map_err(|e| JsError::new(&e))
+        }
+
+        /// Carry on the machine `snapshot` holds (`save_snapshot`'s),
+        /// booted from `rootfs_targz`: the same root image, which the
+        /// snapshot names by its digest (another is refused). Drive it
+        /// like a new one: what was typed and not read is read first.
+        ///
+        /// Its network link is down, and every connection the guest had to
+        /// the outside is reset (as one whose peer reset it): call `net_up`
+        /// once the page's transport has its addresses.
+        pub fn restore(snapshot: &[u8], rootfs_targz: &[u8]) -> Result<Terminal, JsError> {
+            Self::restore_with(snapshot, rootfs_targz, crate::tunnel::Tunnel::new())
+        }
+
+        /// [`Terminal::restore`], on a [`Network`] the page already drives:
+        /// the guest's new connections go over it as it is (its old ones
+        /// are reset all the same).
+        pub fn restore_on(
+            snapshot: &[u8],
+            rootfs_targz: &[u8],
+            net: &Network,
+        ) -> Result<Terminal, JsError> {
+            Self::restore_with(snapshot, rootfs_targz, net.net.clone())
+        }
+
+        fn restore_with(
+            snapshot: &[u8],
+            rootfs_targz: &[u8],
+            net: crate::tunnel::Tunnel,
+        ) -> Result<Terminal, JsError> {
+            console_error_panic_hook::set_once();
+            let tar = crate::fs::tar::gunzip(rootfs_targz, MAX_ROOTFS_BYTES)
+                .map_err(|e| JsError::new(&e))?;
+            let with = crate::vm::VmRestore::new()
+                .root_tar(&tar)
+                .map_err(|e| JsError::new(&e))?
+                .tunnel(net.clone());
+            drop(tar);
+            let vm = crate::vm::Vm::restore(snapshot, with).map_err(|e| JsError::new(&e))?;
+            Ok(Self::wrap(vm, net))
+        }
+
         /// The environment to boot with (`new_on`'s or `from_image_on`'s
         /// `env`) for a guest that will use the display `enable_display`
         /// attaches: `WAYLAND_DISPLAY`, plus a private `XDG_RUNTIME_DIR` the

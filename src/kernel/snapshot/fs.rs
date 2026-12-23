@@ -18,15 +18,19 @@ use super::{RestoreOptions, SnapshotError};
 pub(super) struct SourceOpts {
     force: bool,
     verify: bool,
+    /// The in-memory images given ([`RestoreOptions::image`]), each taken
+    /// by the filesystem it is.
+    images: std::cell::RefCell<Vec<Box<dyn MountFs>>>,
     #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     url_client: Option<crate::fs::UrlClient>,
 }
 
 impl SourceOpts {
-    pub(super) fn of(o: &RestoreOptions) -> Self {
+    pub(super) fn of(o: &mut RestoreOptions) -> Self {
         Self {
             force: o.force,
             verify: o.verify,
+            images: std::cell::RefCell::new(std::mem::take(&mut o.images)),
             #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
             url_client: o.url_client.clone(),
         }
@@ -150,6 +154,15 @@ pub(super) fn source_image(s: &FsSource) -> img::FsSourceImage {
             i.version.clone_from(&a.version);
             i.names.clone_from(&a.names);
         }
+        FsSource::Memory {
+            format,
+            size,
+            digest,
+        } => {
+            i.reference = (*format).to_string();
+            i.size = *size;
+            i.digest.clone_from(digest);
+        }
         FsSource::Urls(files) => {
             i.urls = files
                 .iter()
@@ -257,6 +270,10 @@ pub(super) fn describe(s: &img::FsSourceImage) -> String {
                 .collect();
             format!("the URLs {}", urls.join(", "))
         }
+        "memory-image" => format!(
+            "the {} image held in memory ({} bytes, sha256:{})",
+            s.reference, s.size, s.digest
+        ),
         "empty" => "nothing".into(),
         other => format!("a {other} filesystem"),
     }
@@ -383,6 +400,7 @@ fn open_source(s: &img::FsSourceImage, opts: &SourceOpts) -> Result<Box<dyn Moun
         }
         #[cfg(feature = "fstool")]
         "image" => open_image(s, force, opts.verify),
+        "memory-image" => given_image(s, opts),
         #[cfg(feature = "oci")]
         "oci" => open_oci(s),
         #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
@@ -398,6 +416,52 @@ fn open_source(s: &img::FsSourceImage, opts: &SourceOpts) -> Result<Box<dyn Moun
             ))
         }
     }
+}
+
+/// The image held in memory a snapshot was taken on, from those the restore
+/// was given ([`RestoreOptions::image`]): the one of the same format, length
+/// and SHA-256 — or, forced, the first of the same format, whatever it
+/// holds (as an image file that changed is used as it is).
+fn given_image(s: &img::FsSourceImage, opts: &SourceOpts) -> Result<Box<dyn MountFs>, String> {
+    let mut given = opts.images.borrow_mut();
+    let is_it = |fs: &dyn MountFs, exactly: bool| {
+        matches!(
+            fs.snapshot_ref(),
+            Some(SnapRef::Source(FsSource::Memory { format, size, digest }))
+                if format == s.reference && (!exactly || (size == s.size && digest == s.digest))
+        )
+    };
+    let found = given.iter().position(|fs| is_it(&**fs, true)).or_else(|| {
+        given
+            .iter()
+            .position(|fs| opts.force && is_it(&**fs, false))
+    });
+    if let Some(at) = found {
+        return Ok(given.swap_remove(at));
+    }
+    let others: Vec<String> = given
+        .iter()
+        .filter_map(|fs| match fs.snapshot_ref() {
+            Some(SnapRef::Source(src @ FsSource::Memory { .. })) => {
+                Some(describe(&source_image(&src)))
+            }
+            _ => None,
+        })
+        .collect();
+    Err(if others.is_empty() {
+        format!(
+            "{} wasn't given to the restore (it is its embedder's to make again: \
+             RestoreOptions::image)",
+            describe(s)
+        )
+    } else {
+        format!(
+            "{} isn't what the restore was given: {} (restore with force to use that as \
+             it is)",
+            describe(s),
+            others.join(", ")
+        )
+    })
 }
 
 /// An image file, checked by size, time and the digest of its ends (or,

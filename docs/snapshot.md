@@ -577,6 +577,63 @@ let outcome = Sandbox::restore(reader, RestoreOptions::default().ncpus(2))?
     .execute()?;                                // or .run() on the host's stdio
 ```
 
+A machine driven a pump at a time (`nixvm::vm::Vm`, the browser
+terminal's engine) is saved to bytes between two pumps and carried on
+from them, with no file, thread or clock of the host's assumed:
+
+```rust
+let bytes = vm.snapshot()?;                     // or snapshot_to(writer); it goes on
+let vm = Vm::restore(&bytes[..], VmRestore::new()
+    .root_tar(&tar)?                            // the root it was booted from (boot_squashfs)
+    .tunnel(link))?;                            // or none: a link of its own, down
+vm.write_stdin(b"...");                         // then pump, as a booted one
+```
+
+and in the browser (`src/wasm.rs`):
+
+```js
+const bytes = term.save_snapshot();             // Uint8Array: keep it, download it
+const term2 = Terminal.restore(bytes, rootfsTarGz);   // or restore_on(bytes, rootfsTarGz, network)
+term2.net_up(ipv4, prefix, ipv6, mtu);          // its link is down until then
+```
+
+A `Vm`'s snapshot is an ordinary one: `nixvm snapshot info` reads the
+browser's, a native `Vm` carries it on and the browser a native one's
+(the software CPU restores any backend's; KVM a software CPU's when
+forced past the features only that one shows). What a `Vm` leaves out
+or refuses:
+
+* **The root image**, when it is a squashfs made in memory from a tar
+  (`Vm::boot_squashfs`, `new Terminal(rootfs)`): the snapshot holds what
+  the guest wrote over it and names the image by its length and SHA-256
+  (§ 6, filesystems); the restore is given the same tar, makes the image
+  again and refuses another. A root that is an image's (`Vm::boot_image`,
+  `Terminal.from_image`) has no name yet and is refused, naming the mount.
+* **The network link.** A restored `Vm`'s transport is not the one it was
+  saved on, so nothing of the link is carried on
+  (`RestoreOptions::reset_connections`; § 6, network): connections to the
+  outside are reset, and the link is the tunnel given, as it is, or a new
+  one that is down.
+* **A display** (`Vm::attach_display`, `enable_display`) is refused by
+  name: the kernel can save one, but a restored `Vm` has no way yet to
+  hand the page its frames back. **A GPU** (`attach_webgl2`) is refused
+  as everywhere (§ 6, devices). A snapshot holding a display is refused
+  by `Vm::restore`.
+* **Output a pump already returned** is its caller's, as are the limits,
+  policy and notice sink: a restored machine starts with none printed.
+
+`a_vm_session_is_saved_to_bytes_and_carries_on` (KVM and the software
+CPU, each to each, and a restored machine saved again),
+`an_aarch64_vm_session_is_saved_to_bytes_and_carries_on`,
+`a_vm_on_a_squashfs_root_restores_given_the_same_root`,
+`a_restored_vm_has_its_outside_connections_reset_and_its_link_down`,
+`a_vm_refuses_what_it_cant_save_or_restore`,
+`a_vm_with_a_gpu_is_refused_by_name` and, with an Alpine root
+(`NIXVM_ALPINE_TAR`), `an_alpine_shell_session_is_saved_to_bytes_and_carries_on`
+in `tests/snapshot/vm.rs`; the wasm module itself in node,
+`web/scripts/snapshot-check.mjs`, which also crosses a session to a
+native nixvm and back (`a_vm_session_crosses_to_and_from_the_browser`).
+
 `Sandbox::run`/`execute` return `Err(Error::Vcpu(VcpuError::Stopped))` for
 a run stopped from its controller. `nixvm::snapshot::info(reader)`,
 `extract_file(reader, path)`, `report::report(reader)` (processes, threads,
@@ -785,6 +842,7 @@ RAM and tmpfs. The table below describes their page encoding.
 | proc, sysfs, devtmpfs, cgroup2 | made afresh (sized to the new CPU count); `/dev/shm`'s contents are area memory's (`MemoryImage::shm_fs`) | done |
 | devtmpfs with added device nodes (`DevFs::with_char_device`, `with_dir`) | kind `devtmpfs-nodes`: made afresh with the nodes (`FsTree::dev_nodes`: path, inode, device number), which an older nixvm refuses by name rather than make the devtmpfs without them | done (the NVIDIA nodes come with the NVIDIA devices, refused while attached) |
 | squashfs images (`FsToolMount::open_squashfs`), alone or under an overlay | `FsSourceImage` `image`: path, size, modification time and the SHA-256 of its length, first and last 64 KiB (taken as it's opened); with `SnapshotOptions::image_digests` the SHA-256 of all of it too, which `RestoreOptions::verify` (`nixvm restore --verify`) checks, reading it whole. A file that isn't there or changed is refused, unless forced | done |
+| an image held in memory that nothing outside names: a squashfs made from a tar (`FsToolMount::from_tar(..)?.by_content()`; `Vm::boot_squashfs`, the browser's root), alone or under an overlay | `FsSourceImage` `memory-image`: its format, its length and the SHA-256 of its bytes, taken as it's made; none of it is in the snapshot. The restore is given the image again (`RestoreOptions::image`, `VmRestore::root_tar`) and takes, of those given, the one that matches; without one, or with another (unless forced), it refuses naming it. The image is the packer's output, so a nixvm that packs the same tar differently refuses it rather than show the guest other inode numbers. An older nixvm refuses the kind by name. One whose maker doesn't say what it is (`from_tar` alone) is refused when the snapshot is taken (`a_vm_on_a_squashfs_root_restores_given_the_same_root`) | done |
 | OCI image roots (`SandboxBuilder::image`, `oci::Image::root_fs`) | `oci`: the platform manifest's digest and the name it was pulled by (or the local layout or archive's path); restored by pulling `registry/repository@digest` (the blob cache answers what it has: no network for an image pulled before) and checking the digest; an image whose digest isn't known (an in-memory root of nobody's) is refused | done |
 | AzusaOS packages (`/pkg/main`: nixvm's `ApkgFs`, or the host's `/pkg/main`) | `apkg`: the index's cache directory, platform, channel, repository and version stamp, whether it was the host's mount, and every top-level name the guest looked up with the package (full name) it resolved to. Restored on the host's mount when it was, the host has it, `NIXVM_HOST_PKG` doesn't say no and every name still leads where it did; else on nixvm's own, from the index, each name held to its package (`ApkgFs::pin`) whatever the index says now; a package the index doesn't have is refused, unless forced. Inode numbers of packages may differ in another process (apkg hands them out as packages are first looked up) | done |
 | urlfs | `urlfs`: each file's URL, size, `ETag`, `Last-Modified` (and a file read whole: its SHA-256); opened again on restore (`RestoreOptions::url_client` for the client) and refused, naming the URL, if any of them changed or nothing tells versions apart, unless forced | done |
@@ -848,6 +906,7 @@ is listed below.
 | `AF_NETLINK` sockets (replies not read yet), `lo` up/down per namespace | `NetImage` | done |
 | [Live link configuration](network.md) | `NetImage` key 10 stores the MTU and CIDR addresses. Without an override the restored backend supplies its default link. The resolver file travels with the guest filesystem. | done |
 | [pktkit tunnel](network.md#migrating-a-pktkit-tunnel) | `NetImage` key 11 holds the link and outbound packets. `HostSockImage` key 6 holds each TCP checkpoint, buffered bytes and filter state. `DgramImage` key 8 tracks UDP endpoints and pending DNS. The embedder resumes packet delivery on the same lease. | done |
+| a pktkit tunnel restored where its transport isn't the one it was saved on (`RestoreOptions::reset_connections`; `Vm::restore`, the browser's `Terminal.restore`) | nothing of the link is carried on: the saved lease and the packets waiting on it are dropped, and the tunnel is the one given, as it is, or a new one that is down (connects fail with `ENETUNREACH` until `Tunnel::up`). Each TCP connection over it comes back **reset**, as a host-backed one below: what the guest had been shown of its unread data (peeked, or found by a readiness check) reads first, then `ECONNRESET`; what the link's TCP stack still held is lost with the connection, and the peer is told nothing. UDP sockets keep their guest address and carry on over the new link. `a_restored_vm_has_its_outside_connections_reset_and_its_link_down` | done |
 | a timed socket call (`SO_RCVTIMEO`/`SO_SNDTIMEO`) | restart record (time left; `socket_timeouts_keep_their_time_left_across_a_snapshot`: 2 s by the program's own clock, never less, and the vDSO's clock in step with the kernel's after it) | done |
 | host-backed TCP connections (egress) | can't move with the machine: what had arrived and the guest hadn't read is pulled off the host connection when the snapshot is taken and reads first; then **reset**, as Linux shows a connection its peer reset: `poll` says `POLLIN|POLLOUT|POLLERR|POLLHUP`, `SO_ERROR` is `ECONNRESET`, and the next read or send fails with `ECONNRESET`, which reports the error (as `sock_error` does: `SO_ERROR` reads 0 after, `poll` drops `POLLERR`); then reads see end of file and sends fail with `EPIPE` (`SIGPIPE`); one still connecting fails its `connect` | done |
 | UDP / ICMP sockets with a host socket | a new host socket is opened on restore (its **host** port is not the old one; the guest's own address and port are kept); datagrams waiting on the host socket are moved into the guest's queue when the snapshot is taken, ones still in flight are lost (UDP allows it) | done |
@@ -865,7 +924,7 @@ is listed below.
 | Built-in Wayland software display (`SandboxBuilder::display`) | [saved](graphics.md) in `GRAPHICS`, including connected clients, committed pixels and pending input. The record must fit in 64 MiB. Active clipboard pipe transfers prevent capture. |
 | sound card (`SandboxBuilder::sound`): `/dev/snd` descriptors, stream state and buffers, mixer, timers | done: the `SOUND` chunk (`SoundImage`). Each stream's owner, state, hardware and software parameters and pointers; its buffer is a memory object, so a task's mapping of it and the card still share it; a running stream's clock and the timestamps are kept as the guest's `CLOCK_MONOTONIC` has them, so it plays on from where it was and time spent stored doesn't play; the mixer's values; what played and no frontend took yet, and what one sent to record. The open files of the control, PCM and timer devices (`snd-ctl`, `snd-pcm`, `snd-timer` descriptors, shared ones staying one): event subscription and unread events, the timer's stream, period count and unread ticks. A call blocked on one (a transfer, a drain, a read, `poll`) is re-issued. The restored machine gets a new card (`RestoredSandbox::sound`; a restored console carries its sound). A stream whose descriptor is in no descriptor table or socket queue is refused by name. `a_sound_card_in_use_restores`, `an_aarch64_sound_card_in_use_restores`; `a_playing_sandbox_is_snapshotted_and_restored` in tests/sound.rs |
 | `/dev/null`, `/dev/zero`, `/dev/urandom`, … | done (made afresh) |
-| interactive terminal (the browser's: `Kernel::set_interactive`, `feed_stdin`, `pump`): buffered input, size and modes | done. What was typed and not read is the machine's unread standard input (`MachineImage::stdin_unread`, with `stdin_closed`): read first after a restore, whichever way the restored machine is given its input — a terminal again (`set_interactive`, then `Kernel::boot_restored` and `pump`) or a host stdin (`resume`), which is also how an older nixvm reads such a snapshot. A read waiting on the terminal is made again; the terminal's size and modes are the console's, saved with the ptys (`PtysImage::console`). Taken between two pumps (`Kernel::snapshot`): `an_interactive_terminal_restores_with_its_typed_input` (KVM, rsemu) and its aarch64 twin. `Vm` and the wasm bindings don't offer snapshot and restore yet |
+| interactive terminal (the browser's: `Kernel::set_interactive`, `feed_stdin`, `pump`): buffered input, size and modes | done. What was typed and not read is the machine's unread standard input (`MachineImage::stdin_unread`, with `stdin_closed`): read first after a restore, whichever way the restored machine is given its input — a terminal again (`set_interactive`, then `Kernel::boot_restored` and `pump`) or a host stdin (`resume`), which is also how an older nixvm reads such a snapshot. A read waiting on the terminal is made again; the terminal's size and modes are the console's, saved with the ptys (`PtysImage::console`). Taken between two pumps (`Kernel::snapshot`): `an_interactive_terminal_restores_with_its_typed_input` (KVM, rsemu) and its aarch64 twin. `Vm::snapshot`/`Vm::restore` and the browser's `Terminal.save_snapshot`/`Terminal.restore` are this (§ 5) |
 
 ### Machine (area: core)
 

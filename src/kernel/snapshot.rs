@@ -364,6 +364,23 @@ pub struct RestoreOptions {
     /// [`crate::fs::UrlClient`] with its defaults.
     #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
     pub url_client: Option<crate::fs::UrlClient>,
+    /// The images held in memory the machine was on
+    /// ([`RestoreOptions::image`]).
+    images: Vec<Box<dyn crate::fs::MountFs>>,
+    /// What becomes of the machine's connections to the outside
+    /// ([`RestoreOptions::reset_connections`]).
+    connections: Connections,
+}
+
+/// What a restore does with the connections a machine had to the outside.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Connections {
+    /// Carried on where the backend can (the packet tunnel, given the
+    /// saved lease), reset where it can't.
+    #[default]
+    Resumed,
+    /// All reset.
+    Reset,
 }
 
 impl RestoreOptions {
@@ -437,6 +454,41 @@ impl RestoreOptions {
     #[must_use]
     pub fn verify(mut self, yes: bool) -> Self {
         self.verify = yes;
+        self
+    }
+
+    /// Carry on none of the machine's connections to the outside, even
+    /// over a backend that could: nixvm's packet tunnel resumes its TCP
+    /// streams when the restored machine is given the saved lease
+    /// (docs/network.md), which is right only where the transport and its
+    /// peer still route that lease to it. With this the saved lease and the
+    /// packets waiting on it are dropped, the tunnel given
+    /// ([`RestoreOptions::egress`], or the one made again) is left as it is
+    /// — down, if it was — and every connection that reached outside comes
+    /// back **reset**, as on a backend that can't carry one
+    /// (docs/snapshot.md § 6, network): what the guest had been shown of
+    /// its unread data reads first, the rest is lost with it. For a restore
+    /// whose transport isn't the one the machine was saved on: a browser
+    /// page loaded again.
+    #[must_use]
+    pub fn reset_connections(mut self, yes: bool) -> Self {
+        self.connections = if yes {
+            Connections::Reset
+        } else {
+            Connections::Resumed
+        };
+        self
+    }
+
+    /// Give the restore an image held in memory that the machine was on
+    /// (a root made from a tar: `FsToolMount::from_tar(..)?.by_content()`),
+    /// made again the same way. A snapshot records such an image by its
+    /// length and SHA-256 and holds none of it; the restore takes, of
+    /// those given, the one that matches, and refuses without it (forced,
+    /// it takes one that doesn't match).
+    #[must_use]
+    pub fn image(mut self, fs: Box<dyn crate::fs::MountFs>) -> Self {
+        self.images.push(fs);
         self
     }
 
@@ -2700,8 +2752,10 @@ impl Kernel {
 
     /// Build a machine from the snapshot `r` holds (see [`RestoreOptions`]).
     #[allow(clippy::too_many_lines)]
-    pub fn restore(r: impl Read, opts: RestoreOptions) -> Result<Restored, SnapshotError> {
-        let src_opts = fs::SourceOpts::of(&opts);
+    pub fn restore(r: impl Read, mut opts: RestoreOptions) -> Result<Restored, SnapshotError> {
+        let src_opts = fs::SourceOpts::of(&mut opts);
+        #[cfg_attr(not(feature = "tunnel"), allow(unused_variables))]
+        let reset_connections = opts.connections == Connections::Reset;
         #[cfg(any(unix, nixvm_linux))]
         let local = opts.handoff.is_some();
         #[cfg(not(any(unix, nixvm_linux)))]
@@ -3451,7 +3505,12 @@ impl Kernel {
         }
         #[cfg(feature = "tunnel")]
         if let Some(net) = &machine.net {
-            kernel.net.get_mut().unwrap().restore_tunnel(net)?;
+            let sockets = kernel.net.get_mut().unwrap();
+            if reset_connections {
+                sockets.reset_tunnel(net);
+            } else {
+                sockets.restore_tunnel(net)?;
+            }
         }
         // A restore can still fail after opening disk branches (for
         // example on a bad stream digest). Keep them only on success.
