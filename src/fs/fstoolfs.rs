@@ -677,8 +677,12 @@ impl MountFs for FsToolMount {
             Ok(e) => e,
             Err(e) => return Err(self.classify(&path, WantKind::Dir, e)),
         };
+        // An ext directory holds its own `.` and `..`, and fstool lists what
+        // the directory holds; the kernel adds the two to every listing
+        // itself, and an overlay takes any name here for a child.
         Ok(entries
             .into_iter()
+            .filter(|e| e.name != "." && e.name != "..")
             .map(|e| DirEntry {
                 name: e.name,
                 kind: map_kind(e.kind),
@@ -1085,6 +1089,34 @@ mod tests {
         assert_eq!(
             fs.readdir("f").unwrap_err().raw_os_error(),
             Some(20) // ENOTDIR
+        );
+    }
+
+    /// A directory's own `.` and `..` (which ext keeps as entries) are not
+    /// children: the kernel adds them to a listing, and an overlay over this
+    /// mount takes every name for one (`rm -r` of a directory in an overlay
+    /// over an ext4 upper answered `ENOTEMPTY`, and `ls -a` showed both
+    /// twice).
+    #[test]
+    fn a_listing_has_no_dot_entries() {
+        let mut fs = FsToolMount::format_ram(8 << 20).unwrap();
+        fs.mkdir("d", 0o755).unwrap();
+        assert_eq!(fs.readdir("d").unwrap().len(), 0, "an empty directory");
+        fs.create("d/f", 0o644).unwrap();
+        fs.mkdir("d/sub", 0o755).unwrap();
+        let mut names: Vec<_> = fs
+            .readdir("d")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["f", "sub"]);
+        assert!(
+            fs.readdir("")
+                .unwrap()
+                .iter()
+                .all(|e| e.name != "." && e.name != "..")
         );
     }
 
