@@ -28,8 +28,10 @@
 //! send-once right dropped unused, a name deleted.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+
+use crate::limits::Quota;
 
 use super::notify;
 use crate::kernel::futex::FutexKey;
@@ -153,6 +155,10 @@ pub(super) struct Rights {
 pub(super) struct DnRequest {
     pub(super) name: u32,
     pub(super) notify: Mutex<Option<Right>>,
+    /// A send with `MACH_SEND_NOTIFY` through the name found the port's
+    /// queue full: the request is told (a send-possible notification) when
+    /// there is room.
+    pub(super) armed: AtomicBool,
 }
 
 /// A port: a queue, or a kernel object.
@@ -168,6 +174,18 @@ pub(super) struct Port {
     /// Made to be a task's hardened exception handler
     /// (`mach_port_construct` with `MPO_EXCEPTION_PORT`).
     pub(super) exception: AtomicBool,
+    /// How many messages may wait in its queue before a sender through a
+    /// send right has to (`MACH_PORT_QLIMIT_*`; the kernel's own messages
+    /// and those through a send-once right go in regardless).
+    pub(super) qlimit: AtomicU32,
+    /// Where senders wait for room in its queue.
+    pub(super) room: FutexKey,
+    /// The kernel-memory limit of the VM it is a port of — what it and the
+    /// kernel's own messages to it are charged to; `None` for the kernel's
+    /// own ports, which queue nothing.
+    pub(super) quota: Option<Arc<Quota>>,
+    /// What the port itself holds of that limit.
+    charge: Charge,
     /// Its receive right is gone: messages to it are dropped, its send
     /// rights are dead names.
     pub(super) dead: AtomicBool,
@@ -283,6 +301,51 @@ impl Port {
         Arc::new(Self::bare(kobj, None))
     }
 
+    /// A task's port, charged to `quota` (its VM's kernel-memory limit) if
+    /// it has room for one; `timer`: a Mach timer port, disarmed.
+    pub(super) fn charged(quota: Option<&Arc<Quota>>, timer: bool) -> Option<Arc<Self>> {
+        let mut p = Self::bare(None, timer.then(|| Mutex::new(None)));
+        if let Some(q) = quota {
+            p.charge = Charge::take(q, PORT_COST)?;
+            p.quota = Some(Arc::clone(q));
+        }
+        Some(Arc::new(p))
+    }
+
+    /// A message left its queue, or its limit changed: if there is room
+    /// now, the senders waiting for it look again, and the requests armed
+    /// by a send that found it full are told (`MACH_NOTIFY_SEND_POSSIBLE`,
+    /// which uses the request's right up: XNU's `ipc_port_spnotify`).
+    pub(super) fn made_room(&self) {
+        if self.full() {
+            return;
+        }
+        notify::wake_room(self);
+        let armed: Vec<Arc<DnRequest>> = self
+            .rights
+            .lock()
+            .unwrap()
+            .dnrequests
+            .iter()
+            .filter(|d| d.armed.swap(false, Ordering::AcqRel))
+            .cloned()
+            .collect();
+        for d in armed {
+            let to = d.notify.lock().unwrap().take();
+            if let Some(to) = to {
+                notify::send_possible(to, d.name);
+            }
+        }
+    }
+
+    /// Whether a message sent through a send right has to wait: its queue
+    /// is at its limit. (A limit of none lets one message in, for a
+    /// receiver to take: there is no handing a message over here.)
+    pub(super) fn full(&self) -> bool {
+        let limit = self.qlimit.load(Ordering::Acquire).max(1) as usize;
+        self.queue.lock().unwrap().len() >= limit
+    }
+
     fn bare(kobj: Option<Kobj>, timer: Option<Mutex<Option<u64>>>) -> Self {
         Self {
             kobj,
@@ -290,17 +353,16 @@ impl Port {
             context: Mutex::new(0),
             guarded: AtomicBool::new(false),
             exception: AtomicBool::new(false),
+            qlimit: AtomicU32::new(QLIMIT_DEFAULT),
+            room: super::wait::channel(),
+            quota: None,
+            charge: Charge::default(),
             dead: AtomicBool::new(false),
             chan: super::wait::channel(),
             sets: Mutex::new(Vec::new()),
             timer,
             rights: Mutex::new(Rights::default()),
         }
-    }
-
-    /// A new Mach timer port (`mk_timer_create`), disarmed.
-    pub(super) fn new_timer() -> Arc<Self> {
-        Arc::new(Self::bare(None, Some(Mutex::new(None))))
     }
 
     /// Whether its receive right is gone.
@@ -417,8 +479,91 @@ impl Port {
                 notify::dead_name(to, d.name);
             }
         }
-        // Whoever receives from it, or watches it, looks again.
+        // Whoever receives from it, watches it, or waits to send to it
+        // looks again.
         notify::wake_port(self);
+        notify::wake_room(self);
+    }
+}
+
+/// `MACH_PORT_QLIMIT_DEFAULT`, and `MACH_PORT_QLIMIT_MAX` (`_LARGE`).
+pub(super) const QLIMIT_DEFAULT: u32 = 5;
+pub(super) const QLIMIT_MAX: u32 = 1024;
+/// What a port, a message in transit less its data, and a name in a
+/// task's space are counted as of the kernel-memory limit; and the most
+/// names a space holds.
+const PORT_COST: u64 = 512;
+const KMSG_COST: u64 = 256;
+const NAME_COST: u64 = 128;
+const NAMES_MAX: usize = 1 << 18;
+
+/// What a port or a message in transit holds of its VM's kernel-memory
+/// limit ([`Quota`]): given back when it goes.
+#[derive(Default)]
+pub(super) struct Charge(Option<(Arc<Quota>, u64)>);
+
+impl Charge {
+    /// `bytes` of `quota`, if it has them.
+    pub(super) fn take(quota: &Arc<Quota>, bytes: u64) -> Option<Self> {
+        quota
+            .try_charge(bytes)
+            .then(|| Self(Some((Arc::clone(quota), bytes))))
+    }
+
+    /// `more` bytes besides, if the limit has them (of nothing, if nothing
+    /// is charged).
+    pub(super) fn grow(&mut self, more: u64) -> bool {
+        match &mut self.0 {
+            Some((q, n)) if q.try_charge(more) => {
+                *n += more;
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    /// Hold `want` bytes of `quota` and no more: whether the limit had
+    /// them (with no limit to charge, nothing is held).
+    fn resize(&mut self, quota: Option<&Arc<Quota>>, want: u64) -> bool {
+        let Some(quota) = quota else {
+            return true;
+        };
+        match &mut self.0 {
+            None => match Self::take(quota, want) {
+                Some(c) => *self = c,
+                None => return false,
+            },
+            Some((q, n)) if want > *n => {
+                if !q.try_charge(want - *n) {
+                    return false;
+                }
+                *n = want;
+            }
+            Some((q, n)) => {
+                q.release(*n - want);
+                *n = want;
+            }
+        }
+        true
+    }
+
+    fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        if let Some((q, n)) = self.0.take() {
+            q.release(n);
+        }
+    }
+}
+
+impl std::fmt::Debug for Charge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Charge({})", self.0.as_ref().map_or(0, |c| c.1))
     }
 }
 
@@ -521,7 +666,36 @@ impl Kmsg {
             descs: Vec::new(),
             data,
             sender: [0; 5],
+            charge: Charge::default(),
         }
+    }
+
+    /// What it is counted as of the kernel-memory limit while in transit:
+    /// its inline and out-of-line data, and something for itself and each
+    /// right it carries.
+    pub(super) fn cost(&self) -> u64 {
+        let descs: u64 = self
+            .descs
+            .iter()
+            .map(|d| match d {
+                Desc::Port(_) => 32,
+                Desc::Ool(data) => 32 + data.len() as u64,
+                Desc::OolPorts(rights, _) => 32 + 16 * rights.len() as u64,
+            })
+            .sum();
+        KMSG_COST + self.data.len() as u64 + descs
+    }
+
+    /// Charge it to `quota`, if that isn't done and the limit has room:
+    /// whether it is charged now.
+    pub(super) fn charge_to(&mut self, quota: &Arc<Quota>) -> bool {
+        if self.charge.is_none() {
+            match Charge::take(quota, self.cost()) {
+                Some(c) => self.charge = c,
+                None => return false,
+            }
+        }
+        true
     }
 
     /// Its size as received (`msgh_size`: header, descriptors, inline data;
@@ -558,6 +732,8 @@ pub(super) struct Kmsg {
     /// Who sent it: its Darwin PID, effective and real IDs (the audit
     /// trailer's).
     pub(super) sender: [u32; 5],
+    /// What it holds of the kernel-memory limit while in transit.
+    pub(super) charge: Charge,
 }
 
 /// A descriptor of a message in transit.
@@ -636,12 +812,19 @@ pub(super) struct Space {
     next: u32,
     /// Its port sets, by name.
     sets: HashMap<u32, Arc<PortSet>>,
+    /// The kernel-memory limit of its VM, which its ports are charged to
+    /// (told at the task's first call: [`Space::set_quota`]).
+    quota: Option<Arc<Quota>>,
+    /// What its names hold of that limit.
+    charge: Charge,
 }
 
 /// `kern_return_t`s the port calls give.
 pub(super) mod kr {
     pub const SUCCESS: u64 = 0;
+    pub const NO_SPACE: u64 = 3;
     pub const INVALID_ARGUMENT: u64 = 4;
+    pub const RESOURCE_SHORTAGE: u64 = 6;
     pub const RIGHT_EXISTS: u64 = 12;
     pub const NAME_EXISTS: u64 = 13;
     pub const INVALID_NAME: u64 = 15;
@@ -782,10 +965,14 @@ impl Space {
         let name = match want {
             Some(n) if self.names.contains_key(&n) => return Err(kr::NAME_EXISTS),
             Some(0 | u32::MAX) => return Err(kr::INVALID_VALUE),
+            _ if !self.room() => return Err(kr::NO_SPACE),
             Some(n) => n,
             None => self.fresh(),
         };
-        let port = Port::new(kobj);
+        let port = match kobj {
+            Some(_) => Port::new(kobj),
+            None => Port::charged(self.quota.as_ref(), false).ok_or(kr::RESOURCE_SHORTAGE)?,
+        };
         self.put(name, Right::new(Arc::clone(&port), disp::PORT_RECEIVE));
         for _ in 0..send {
             self.put(name, port.make_send());
@@ -793,8 +980,37 @@ impl Space {
         Ok(name)
     }
 
-    /// A port set, or a dead name.
-    pub(super) fn allocate_other(&mut self, set: bool) -> u32 {
+    /// The kernel-memory limit its ports are charged to from now on.
+    pub(super) fn set_quota(&mut self, quota: &Arc<Quota>) {
+        self.quota = Some(Arc::clone(quota));
+    }
+
+    /// Whether the space may hold one name more: it has fewer than the
+    /// most there may be, and the kernel-memory limit has room for what
+    /// its names are counted as (by the 64, given back as they go).
+    fn room(&mut self) -> bool {
+        if self.names.len() >= NAMES_MAX {
+            return false;
+        }
+        let held = (self.names.len() as u64 + 1).next_multiple_of(64);
+        self.charge.resize(self.quota.as_ref(), held * NAME_COST)
+    }
+
+    /// A new Mach timer port (`mk_timer_create`), disarmed: its name, if
+    /// there is room for one.
+    pub(super) fn allocate_timer(&mut self) -> Result<u32, u64> {
+        if !self.room() {
+            return Err(kr::NO_SPACE);
+        }
+        let port = Port::charged(self.quota.as_ref(), true).ok_or(kr::RESOURCE_SHORTAGE)?;
+        Ok(self.insert_receive(port))
+    }
+
+    /// A port set, or a dead name: its name, if there is room for one.
+    pub(super) fn allocate_other(&mut self, set: bool) -> Result<u32, u64> {
+        if !self.room() {
+            return Err(kr::NO_SPACE);
+        }
         let name = self.fresh();
         let mut e = Entry::empty(None);
         if set {
@@ -811,7 +1027,7 @@ impl Space {
             e.dead = 1;
         }
         self.names.insert(name, e);
-        name
+        Ok(name)
     }
 
     /// A receive right to `port` (a new one) under a fresh name.
@@ -886,8 +1102,19 @@ impl Space {
         kr::SUCCESS
     }
 
-    /// Take `right` into the space: its name here.
+    /// Take `right` into the space: its name here — or, with no room for
+    /// a name more, the null name, the right gone (as a message's rights
+    /// go on XNU when its receiver's space is full).
     pub(super) fn insert(&mut self, right: Right) -> u32 {
+        let named = right.kind != disp::PORT_SEND_ONCE
+            && !right.port.is_dead()
+            && self
+                .by_port
+                .get(&key(&right.port))
+                .is_some_and(|n| self.names.contains_key(n));
+        if !named && !self.room() {
+            return 0;
+        }
         if right.port.is_dead() && right.kind != disp::PORT_RECEIVE {
             right.settle();
             let name = self.fresh();
@@ -963,6 +1190,19 @@ impl Space {
     pub(super) fn receive_port(&self, name: u32) -> Option<Arc<Port>> {
         let e = self.names.get(&name)?;
         if e.receive { e.port.clone() } else { None }
+    }
+
+    /// A send with `MACH_SEND_NOTIFY` through `name` found its port's
+    /// queue full: its send-possible request, if it has one, is armed.
+    pub(super) fn arm_send_possible(&self, name: u32) {
+        if let Some(d) = self.names.get(&name).and_then(|e| e.dn.as_ref()) {
+            d.armed.store(true, Ordering::Release);
+        }
+    }
+
+    /// The port `name` names, by whatever right.
+    pub(super) fn port_named(&self, name: u32) -> Option<Arc<Port>> {
+        self.names.get(&name)?.port.clone()
     }
 
     /// The port `name` holds a send (or send-once) right to.
@@ -1274,8 +1514,9 @@ impl Space {
         match msgid {
             // A send-possible request is a dead-name request too (XNU keeps
             // them in the same table, and a port's death answers both with
-            // a dead-name notification); queues here have no limit, so
-            // the send-possible notification itself never has to go.
+            // a dead-name notification); the send-possible notification
+            // goes when a send with MACH_SEND_NOTIFY found the queue full
+            // and there is room again ([`Port::made_room`]).
             notify::id::DEAD_NAME | notify::id::SEND_POSSIBLE => {
                 let Some(port) = e.port.clone() else {
                     // Dead already: the notification goes at once (the
@@ -1315,6 +1556,7 @@ impl Space {
                     let d = Arc::new(DnRequest {
                         name,
                         notify: Mutex::new(Some(to)),
+                        armed: AtomicBool::new(false),
                     });
                     e.dn = Some(Arc::clone(&d));
                     rights.dnrequests.push(d);
@@ -1377,7 +1619,7 @@ impl Space {
             set,
             0,
             r.mscount,
-            5,
+            port.qlimit.load(Ordering::Acquire),
             queued,
             r.sorights,
             u32::from(r.srights > 0),
@@ -1769,5 +2011,118 @@ mod tests {
         let m = listener.queue.lock().unwrap().pop_front().unwrap();
         assert_eq!(m.id, notify::id::NO_SENDERS);
         assert_eq!(&m.data[8..], &1u32.to_le_bytes());
+    }
+
+    #[test]
+    fn ports_names_and_messages_are_charged_and_given_back() {
+        let quota = Quota::new(1 << 20);
+        let mut s = space(1);
+        s.set_quota(&quota);
+        let name = s.allocate(None, 0, None).unwrap();
+        let held = quota.used();
+        // The port, and its space's names by the 64.
+        assert_eq!(held, PORT_COST + 64 * NAME_COST);
+        let p = s.receive_port(name).unwrap();
+        // A message the kernel makes is charged to the port's VM when it
+        // is queued, with what it carries.
+        let mut k = Kmsg::new(7, vec![0; 100], 0);
+        k.descs.push(Desc::Ool(vec![0; 4096]));
+        assert!(notify::enqueue(p.make_send_once(), k));
+        assert_eq!(quota.used(), held + KMSG_COST + 100 + 32 + 4096);
+        // Received (or destroyed with the port), it is given back.
+        drop(p.queue.lock().unwrap().pop_front());
+        assert_eq!(quota.used(), held);
+        drop(p);
+        assert_eq!(s.destroy_name(name), kr::SUCCESS);
+        assert_eq!(quota.used(), 64 * NAME_COST);
+        drop(s);
+        assert_eq!(quota.used(), 0);
+    }
+
+    #[test]
+    fn a_full_kernel_memory_limit_makes_no_port_and_queues_no_message() {
+        // Room for the names and one port, and no more.
+        let quota = Quota::new(64 * NAME_COST + PORT_COST + KMSG_COST);
+        let mut s = space(1);
+        s.set_quota(&quota);
+        let name = s.allocate(None, 0, None).unwrap();
+        assert_eq!(s.allocate(None, 0, None), Err(kr::RESOURCE_SHORTAGE));
+        assert_eq!(s.allocate_timer(), Err(kr::RESOURCE_SHORTAGE));
+        let p = s.receive_port(name).unwrap();
+        // A message the limit has no room for is dropped, the right it was
+        // sent through used.
+        assert!(!notify::enqueue(
+            p.make_send_once(),
+            Kmsg::new(7, vec![0; 4096], 0)
+        ));
+        assert_eq!(p.queue.lock().unwrap().len(), 0);
+        assert_eq!(p.rights.lock().unwrap().sorights, 0);
+        assert!(notify::enqueue(p.make_send_once(), Kmsg::new(7, vec![], 0)));
+        // With no room for the names, a right that needs a new one is
+        // gone, and its name is the null one.
+        let tiny = Quota::new(64 * NAME_COST);
+        let mut t = space(2);
+        t.set_quota(&tiny);
+        let other = Port::new(None);
+        // (Its own three names, a send right's, and sixty send-once
+        // rights' are 64.)
+        let send = t.insert(other.make_send());
+        assert_ne!(send, 0);
+        for _ in 0..60 {
+            assert_ne!(t.insert(other.make_send_once()), 0);
+        }
+        assert_eq!(other.queue.lock().unwrap().len(), 0);
+        assert_eq!(t.insert(other.make_send_once()), 0);
+        // (Gone unused: its port is told so.)
+        let m = other.queue.lock().unwrap().pop_front().unwrap();
+        assert_eq!(m.id, notify::id::SEND_ONCE);
+        drop(m);
+        assert_eq!(other.rights.lock().unwrap().sorights, 60);
+        assert_eq!(t.allocate_other(false), Err(kr::NO_SPACE));
+        // One more reference to a right it has a name for needs none.
+        assert_eq!(t.insert(other.make_send()), send);
+        assert_eq!(t.get(send).unwrap().send, 2);
+    }
+
+    #[test]
+    fn a_queue_is_full_at_its_limit_and_tells_who_asked_when_it_has_room() {
+        let mut s = space(1);
+        let name = s.allocate(None, 1, None).unwrap();
+        let p = s.receive_port(name).unwrap();
+        assert_eq!(p.qlimit.load(Ordering::Acquire), QLIMIT_DEFAULT);
+        for _ in 0..QLIMIT_DEFAULT {
+            assert!(!p.full());
+            notify::enqueue(p.make_send(), Kmsg::new(1, vec![], 0));
+        }
+        assert!(p.full());
+        // A send-possible request on the name, armed by a send that found
+        // the queue full: told once there is room, and only once.
+        let listener = Port::new(None);
+        s.request_notification(
+            name,
+            notify::id::SEND_POSSIBLE,
+            0,
+            Some(listener.make_send_once()),
+        )
+        .unwrap();
+        p.made_room();
+        assert_eq!(listener.queue.lock().unwrap().len(), 0, "not armed");
+        s.arm_send_possible(name);
+        p.made_room();
+        assert_eq!(listener.queue.lock().unwrap().len(), 0, "still full");
+        drop(p.queue.lock().unwrap().pop_front());
+        p.made_room();
+        let m = listener.queue.lock().unwrap().pop_front().unwrap();
+        assert_eq!(m.id, notify::id::SEND_POSSIBLE);
+        assert_eq!(&m.data[8..12], &name.to_le_bytes());
+        p.made_room();
+        assert_eq!(listener.queue.lock().unwrap().len(), 0);
+        // A limit of none still lets one message wait for a receiver.
+        p.qlimit.store(0, Ordering::Release);
+        while p.queue.lock().unwrap().pop_front().is_some() {}
+        assert!(!p.full());
+        notify::enqueue(p.make_send(), Kmsg::new(1, vec![], 0));
+        assert!(p.full());
+        notify::take_wakes();
     }
 }

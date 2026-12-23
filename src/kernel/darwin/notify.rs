@@ -56,6 +56,16 @@ pub(super) fn wake_port(port: &Port) {
     });
 }
 
+/// Note the senders waiting for room in `port`'s queue to be woken.
+pub(super) fn wake_room(port: &Port) {
+    WAKES.with(|w| {
+        let mut w = w.borrow_mut();
+        if !w.contains(&port.room) {
+            w.push(port.room);
+        }
+    });
+}
+
 /// The channels noted to be woken, taken.
 pub(super) fn take_wakes() -> Vec<FutexKey> {
     WAKES.with(|w| std::mem::take(&mut *w.borrow_mut()))
@@ -98,8 +108,15 @@ pub(super) fn enqueue(to: Right, mut kmsg: Kmsg) -> bool {
     kmsg.dest = Some(Destination::new(to));
     let mut q = port.queue.lock().unwrap();
     // Checked under the queue's lock: a port dying takes its queue after it
-    // is marked dead, so nothing is queued on it after that.
-    if port.is_dead() {
+    // is marked dead, so nothing is queued on it after that. A message the
+    // kernel made is charged to the port's VM here, and dropped if its
+    // kernel-memory limit has no room for it.
+    if port.is_dead()
+        || !port
+            .quota
+            .as_ref()
+            .is_none_or(|quota| kmsg.charge_to(quota))
+    {
         drop(q);
         drop(kmsg);
         return false;
@@ -121,6 +138,12 @@ fn with_word(to: Right, id: i32, word: u32) {
 /// `MACH_NOTIFY_DEAD_NAME`: the port `name` named died.
 pub(super) fn dead_name(to: Right, name: u32) {
     with_word(to, id::DEAD_NAME, name);
+}
+
+/// `MACH_NOTIFY_SEND_POSSIBLE`: the queue of the port `name` names, which
+/// a send found full, has room.
+pub(super) fn send_possible(to: Right, name: u32) {
+    with_word(to, id::SEND_POSSIBLE, name);
 }
 
 /// `MACH_NOTIFY_PORT_DELETED`: `name` (with a dead-name request) is gone.

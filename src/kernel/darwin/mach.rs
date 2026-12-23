@@ -109,16 +109,25 @@ impl Kernel {
                         Ok(n) => n,
                         Err(e) => return kr(e),
                     },
-                    right::PORT_SET => sp.allocate_other(true),
-                    right::DEAD_NAME => sp.allocate_other(false),
+                    right::PORT_SET | right::DEAD_NAME => {
+                        match sp.allocate_other(a[1] == right::PORT_SET) {
+                            Ok(n) => n,
+                            Err(e) => return kr(e),
+                        }
+                    }
                     _ => return kr(ipc::kr::INVALID_VALUE),
                 };
                 put32(mem, a[2], name)
             }
             trap::MACH_PORT_CONSTRUCT => {
                 // (task, mach_port_options_t *, context, name *): the
-                // options' flags first (MPO_INSERT_SEND_RIGHT 0x10).
+                // options' flags first (MPO_INSERT_SEND_RIGHT 0x10), then
+                // the queue limit MPO_QLIMIT (2) says to take.
                 let flags = mem.read_u32(a[1]).unwrap_or(0);
+                let qlimit = (flags & 2 != 0).then(|| mem.read_u32(a[1] + 4).unwrap_or(0));
+                if qlimit.is_some_and(|q| q > ipc::QLIMIT_MAX) {
+                    return kr(ipc::kr::INVALID_VALUE);
+                }
                 let Some(space) = self.darwin_space(cx) else {
                     return kr(kern::FAILURE);
                 };
@@ -135,6 +144,9 @@ impl Kernel {
                     // MPO_EXCEPTION_PORT.
                     p.exception
                         .store(flags & 0x8000 != 0, std::sync::atomic::Ordering::Release);
+                    if let Some(q) = qlimit {
+                        p.qlimit.store(q, std::sync::atomic::Ordering::Release);
+                    }
                 }
                 put32(mem, a[3], name)
             }
@@ -301,7 +313,8 @@ impl Kernel {
                 let Some(space) = self.darwin_space(cx) else {
                     return kr(0);
                 };
-                let name = space.lock().unwrap().insert_receive(ipc::Port::new_timer());
+                // (The null name if there is no room for one more.)
+                let name = space.lock().unwrap().allocate_timer().unwrap_or(0);
                 kr(u64::from(name))
             }
             trap::MK_TIMER_DESTROY => self.darwin_port_op(cx, |sp| sp.destruct(a[0] as u32, 0, 0)),

@@ -124,6 +124,8 @@ impl Task {
             hold: Arc::default(),
             aborted: Arc::default(),
             fault: super::thread_state::Fault::default(),
+            charged: false,
+            sending: false,
             // (The task's exception handlers are inherited, as XNU's
             // `ipc_task_init` does; the thread's are its own.)
             exc_thread: Arc::default(),

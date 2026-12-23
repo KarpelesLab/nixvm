@@ -802,6 +802,83 @@ fn check_taskport_lines(code: i32, out: &str, err: &str) {
     assert_eq!(code, 0, "{out}{err}");
 }
 
+/// What `tests/darwin/qport.c` prints of a port's queue limit, as XNU keeps
+/// it (the same on arm64 and x86-64).
+const QPORT_LINES: &[&str] = &[
+    "fill=0",
+    "sixth=1", // MACH_SEND_TIMED_OUT
+    "waited=1",
+    "once=0",
+    "limit=5", // MACH_PORT_QLIMIT_DEFAULT
+    "status_limit=5",
+    "queued=6",
+    "set_too_big=18",     // KERN_INVALID_VALUE
+    "set_not_receive=17", // KERN_INVALID_RIGHT
+    "set=0",
+    "more=0",
+    "full_again=1",
+    "request=0",
+    "armed=1",
+    "early=0",
+    "took=500",
+    "possible=1",
+    "once_only=0",
+    "drained=7",
+    "construct=0",
+    "one=0",
+    "two=1",
+    "construct_too_big=18",
+    "done",
+];
+
+/// `tests/darwin/qport.c` on rsemu: a port's queue takes as many messages
+/// as its limit says and a sender through a send right times out past it,
+/// one through a send-once right doesn't; the limit told, set, and given
+/// to a new port; the send-possible notification of a queue that was full.
+#[test]
+fn darwin_queue_limits_run_on_rsemu() {
+    let Some((clang, ld)) = toolchain() else {
+        return;
+    };
+    let dir = TempDir::new("qport");
+    let root = build_root(&clang, &ld, &dir.0);
+    build_program(&clang, &ld, &dir.0, &root, "qport", "arm64");
+    let (code, out, err) = boot(&root, &["/bin/qport"]);
+    eprintln!("{out}{err}");
+    check_lines(QPORT_LINES, code, &out, &err);
+
+    // Messages nobody receives stop at the VM's kernel-memory limit (32 MB
+    // here), and are given back with their port.
+    let (out, err) = (Capture::default(), Capture::default());
+    let limits = nixvm::limits::Limits {
+        kernel_memory: 32 << 20,
+        ..nixvm::limits::Limits::for_this_host()
+    };
+    let outcome = Sandbox::builder()
+        .arch(Arch::Aarch64)
+        .prefer_interp(true)
+        .mem_bytes(256 << 20)
+        .limits(limits)
+        .root_dir(&root)
+        .no_work_dir()
+        .command(["/bin/qport", "flood"])
+        .stdout(out.clone())
+        .stderr(err.clone())
+        .execute()
+        .expect("boot the Darwin program");
+    let (out, err) = (out.text(), err.text());
+    eprintln!("{out}{err}");
+    let want = [
+        "raise_limit=0",
+        "flood_stopped=1",
+        "flood_some=1",
+        "destroy=0",
+        "after=1",
+        "done",
+    ];
+    check_lines(&want, outcome.exit_code, &out, &err);
+}
+
 /// What `tests/darwin/excport.c` prints when a fault is told to the task's
 /// exception handler before it is a signal, as XNU tells it (the same on
 /// arm64 and x86-64).
@@ -873,8 +950,13 @@ fn darwin_exception_ports_run_on_rsemu() {
 }
 
 fn check_excport_lines(code: i32, out: &str, err: &str) {
+    check_lines(EXCPORT_LINES, code, out, err);
+}
+
+/// Each of `want` is a line of `out`, and the program ended well.
+fn check_lines(want: &[&str], code: i32, out: &str, err: &str) {
     let lines: Vec<&str> = out.lines().collect();
-    for w in EXCPORT_LINES {
+    for w in want {
         assert!(lines.contains(w), "missing `{w}` in:\n{out}\nstderr: {err}");
     }
     assert_eq!(code, 0, "{out}{err}");
@@ -1562,6 +1644,7 @@ fn signals_and_processes_run_on_a_macos_root() {
             &[
                 "service missing=1 register=0 reached=1 code=0 gone=1",
                 "guard set=1 holds=1 destruct=1",
+                "qlimit filled=5 timed_out=1 once=1 told=1 waits=1 room=1 sent=0 too_big=1 raised=1",
                 "task_for_pid self=1 other_fails=1",
                 "spawn_registered r=0 hello=1 req=0 pong=1 refs=1 code=0",
                 "dead_name got=1 name_ok=1 type_dead=1 refs=2",

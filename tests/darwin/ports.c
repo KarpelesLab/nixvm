@@ -8,6 +8,7 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/notify.h>
+#include <pthread.h>
 #include <servers/bootstrap.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -42,6 +43,40 @@ typedef union {
     mach_port_destroyed_notification_t destroyed;
     char room[1024];
 } rcv_t;
+
+// A small message to `to` (a send right made of it, or copied), giving up
+// after `timeout` milliseconds if `options` say MACH_SEND_TIMEOUT.
+static kern_return_t send_small(mach_port_t to, int type, mach_msg_option_t options,
+                                mach_msg_timeout_t timeout) {
+    struct {
+        mach_msg_header_t h;
+        int v;
+    } m = {{0}, 7};
+    m.h.msgh_bits = MACH_MSGH_BITS(type, 0);
+    m.h.msgh_size = sizeof m;
+    m.h.msgh_remote_port = to;
+    m.h.msgh_id = 500;
+    return mach_msg(&m.h, MACH_SEND_MSG | options, sizeof m, 0, MACH_PORT_NULL, timeout,
+                    MACH_PORT_NULL);
+}
+// Take a message from `from` if one is there: its id, or 0.
+static int take_small(mach_port_t from) {
+    struct {
+        mach_msg_header_t h;
+        char rest[128];
+    } m;
+    return mach_msg(&m.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof m, from, 0, MACH_PORT_NULL)
+               ? 0
+               : m.h.msgh_id;
+}
+// A sender with no timeout: it waits for room in the queue.
+static mach_port_t full_port;
+static volatile int waiter_sent = -1;
+static void *waiting_sender(void *arg) {
+    (void)arg;
+    waiter_sent = send_small(full_port, MACH_MSG_TYPE_COPY_SEND, 0, 0);
+    return NULL;
+}
 
 static mach_port_t new_port(void) {
     mach_port_t p = MACH_PORT_NULL;
@@ -162,6 +197,46 @@ int main(int argc, char **argv) {
     int guard_off = mach_port_destruct(task, gp, 0, 0x6a7d) == KERN_SUCCESS &&
                     mach_port_type(task, gp, &gt) != KERN_SUCCESS;
     printf("guard set=%d holds=%d destruct=%d\n", guard_set, guard_holds, guard_off);
+
+    // A queue's limit: five messages by default; past it a sender through
+    // a send right times out, or waits for a receiver to make room; one
+    // through a send-once right goes in; the limit is told and set.
+    full_port = new_port();
+    mach_port_insert_right(task, full_port, full_port, MACH_MSG_TYPE_MAKE_SEND);
+    int filled = 0;
+    for (int i = 0; i < 5; i++)
+        filled += send_small(full_port, MACH_MSG_TYPE_COPY_SEND, MACH_SEND_TIMEOUT, 0) ==
+                  KERN_SUCCESS;
+    int timed_out = send_small(full_port, MACH_MSG_TYPE_COPY_SEND, MACH_SEND_TIMEOUT, 20) ==
+                    MACH_SEND_TIMED_OUT;
+    mach_port_limits_t limits = {0};
+    mach_msg_type_number_t limits_count = MACH_PORT_LIMITS_INFO_COUNT;
+    int limit_told = mach_port_get_attributes(task, full_port, MACH_PORT_LIMITS_INFO,
+                                              (mach_port_info_t)&limits,
+                                              &limits_count) == KERN_SUCCESS &&
+                     limits.mpl_qlimit == MACH_PORT_QLIMIT_DEFAULT;
+    pthread_t waiter;
+    pthread_create(&waiter, NULL, waiting_sender, NULL);
+    usleep(150000);
+    int waits = waiter_sent == -1;
+    int made_room = take_small(full_port) == 500;
+    pthread_join(waiter, NULL);
+    int once_in = send_small(full_port, MACH_MSG_TYPE_MAKE_SEND_ONCE, MACH_SEND_TIMEOUT, 0) ==
+                  KERN_SUCCESS;
+    limits.mpl_qlimit = 2000;
+    int too_big = mach_port_set_attributes(task, full_port, MACH_PORT_LIMITS_INFO,
+                                           (mach_port_info_t)&limits,
+                                           MACH_PORT_LIMITS_INFO_COUNT) == KERN_INVALID_VALUE;
+    limits.mpl_qlimit = 8;
+    int raised = mach_port_set_attributes(task, full_port, MACH_PORT_LIMITS_INFO,
+                                          (mach_port_info_t)&limits,
+                                          MACH_PORT_LIMITS_INFO_COUNT) == KERN_SUCCESS &&
+                 send_small(full_port, MACH_MSG_TYPE_COPY_SEND, MACH_SEND_TIMEOUT, 0) ==
+                     KERN_SUCCESS;
+    printf("qlimit filled=%d timed_out=%d once=%d told=%d waits=%d room=%d sent=%d too_big=%d "
+           "raised=%d\n",
+           filled, timed_out, once_in, limit_told, waits, made_room, waiter_sent, too_big, raised);
+    mach_port_destruct(task, full_port, -1, 0);
 
     // task_for_pid: the caller's own task; launchd's is nobody's to have
     // (another process's: tasks.c).

@@ -456,16 +456,7 @@ mod tests {
         for w in words {
             data.extend_from_slice(&w.to_le_bytes());
         }
-        Kmsg {
-            complex: false,
-            dest_kind: 0,
-            dest: None,
-            id,
-            reply: None,
-            descs: Vec::new(),
-            data,
-            sender: [0; 5],
-        }
+        Kmsg::new(id, data, 0)
     }
 
     fn u32s(b: &[u8]) -> Vec<u32> {

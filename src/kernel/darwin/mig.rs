@@ -111,6 +111,7 @@ impl Reply {
             descs,
             data,
             sender: [0; 5],
+            charge: super::ipc::Charge::default(),
         }
     }
 }
@@ -568,8 +569,28 @@ impl Kernel {
             3212 => Reply::err(id, sp.move_member(name, arg(req, 1), false) as i32),
             3226 => Reply::err(id, sp.move_member(name, arg(req, 1), true) as i32),
             3227 => Reply::err(id, sp.extract_member(name, arg(req, 1)) as i32),
-            // set_attributes, set_mscount, set_seqno, assert_attributes:
-            // taken.
+            // mach_port_set_attributes(name, flavor, info, count):
+            // MACH_PORT_LIMITS_INFO sets the queue limit — senders that
+            // waited for room look again.
+            3218 if arg(req, 1) == 1 => {
+                let limit = arg(req, 3);
+                match sp.receive_port(name) {
+                    _ if arg(req, 2) < 1 || req.data.len() < 8 + 16 => Reply::err(id, KERN_FAILURE),
+                    None => Reply::err(id, super::ipc::kr::INVALID_RIGHT as i32),
+                    Some(_) if limit > super::ipc::QLIMIT_MAX => {
+                        Reply::err(id, super::ipc::kr::INVALID_VALUE as i32)
+                    }
+                    Some(port) => {
+                        port.qlimit
+                            .store(limit, std::sync::atomic::Ordering::Release);
+                        port.made_room();
+                        Reply::ok(id)
+                    }
+                }
+            }
+            // The other attributes that can be set (who owns it for a
+            // while, importance, de-nap: hints), set_mscount, set_seqno,
+            // assert_attributes: taken.
             3210 | 3216 | 3218 | 3242 => Reply::ok(id),
             _ => Reply::err(id, MIG_BAD_ID),
         }
@@ -602,8 +623,12 @@ pub(super) fn port_attributes(
 ) -> Result<Vec<u32>, u64> {
     let count = count.min(16) as usize;
     match flavor {
-        // MACH_PORT_LIMITS_INFO: the queue limit (MACH_PORT_QLIMIT_DEFAULT).
-        1 => Ok(vec![5; count.min(1)]),
+        // MACH_PORT_LIMITS_INFO: the queue limit.
+        1 => {
+            let port = sp.receive_port(name).ok_or(super::ipc::kr::INVALID_RIGHT)?;
+            let limit = port.qlimit.load(std::sync::atomic::Ordering::Acquire);
+            Ok(vec![limit; count.min(1)])
+        }
         // MACH_PORT_RECEIVE_STATUS: a mach_port_status_t.
         2 => {
             if count < 10 {

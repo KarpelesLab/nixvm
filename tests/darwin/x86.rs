@@ -186,6 +186,7 @@ fn build_root(clang: &Path, ld: &Path, dir: &Path) -> PathBuf {
     super::build_program(clang, ld, dir, &root, "sockets", "x86_64");
     super::build_program(clang, ld, dir, &root, "taskport", "x86_64");
     super::build_program(clang, ld, dir, &root, "excport", "x86_64");
+    super::build_program(clang, ld, dir, &root, "qport", "x86_64");
     std::fs::write(root.join("etc/darwin-probe"), "probe-data\n").unwrap();
     let mut pages = vec![b'a'; 0x1000];
     pages.extend_from_slice(b"second-page\n");
@@ -319,6 +320,11 @@ fn programs_run(tag: &str, interp: bool, clock: &str) {
     let (code, out, err) = boot(&root, &["/bin/excport"], interp);
     eprintln!("{out}{err}");
     super::check_excport_lines(code, &out, &err);
+
+    // A port's queue limit.
+    let (code, out, err) = boot(&root, &["/bin/qport"], interp);
+    eprintln!("{out}{err}");
+    super::check_lines(super::QPORT_LINES, code, &out, &err);
 }
 
 #[test]

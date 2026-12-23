@@ -131,6 +131,12 @@ pub(super) struct Task {
     aborted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The fault it last took (its exception state).
     fault: thread_state::Fault,
+    /// Its name space was told what its ports are charged to
+    /// ([`ipc::Space::set_quota`]).
+    charged: bool,
+    /// It waits in `mach_msg` to send (for room in a queue), not to
+    /// receive: what an interruption of the call is told as.
+    sending: bool,
     /// The exception handlers of the thread and of its task (the
     /// process's: a forked child has copies, a new program keeps them),
     /// and the thread's wait for a handler it was told to
@@ -256,6 +262,7 @@ impl Task {
         self.fault = thread_state::Fault::default();
         self.exc_thread = std::sync::Arc::default();
         self.exc = std::sync::Arc::default();
+        self.sending = false;
     }
 
     /// (Linux) signal `sig` was sent to this thread's process.
@@ -333,6 +340,8 @@ impl Task {
             hold: std::sync::Arc::default(),
             aborted: std::sync::Arc::default(),
             fault: thread_state::Fault::default(),
+            charged: false,
+            sending: false,
             exc_thread: std::sync::Arc::default(),
             exc_proc: std::sync::Arc::default(),
             exc: std::sync::Arc::default(),
@@ -539,6 +548,12 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Call {
         GUEST.set(self.arch);
+        // The task's first call: its ports are charged to this VM's
+        // kernel-memory limit from here on (it has made none yet).
+        if let Some(d) = cx.cur.darwin.as_mut().filter(|d| !d.charged) {
+            d.space.lock().unwrap().set_quota(&self.memory_quota);
+            d.charged = true;
+        }
         // Something the process's kqueues watch happened with none of its
         // workqueue threads there to take it (a message from another
         // process, say, while this one slept): this thread, the first of
@@ -555,7 +570,15 @@ impl Kernel {
             .is_some_and(|d| d.aborted.swap(false, std::sync::atomic::Ordering::AcqRel))
         {
             Self::darwin_leave_call(&mut cx.cur);
+            let sending = cx
+                .cur
+                .darwin
+                .as_mut()
+                .is_some_and(|d| std::mem::take(&mut d.sending));
             return match x86::mach_trap(self.arch, vcpu) {
+                Some(
+                    abi::trap::MACH_MSG | abi::trap::MACH_MSG_OVERWRITE | abi::trap::MACH_MSG2,
+                ) if sending => Call::done(msg::mr::SEND_INTERRUPTED as i64, Post::Mach),
                 Some(
                     abi::trap::MACH_MSG | abi::trap::MACH_MSG_OVERWRITE | abi::trap::MACH_MSG2,
                 ) => Call::done(msg::mr::RCV_INTERRUPTED as i64, Post::Mach),

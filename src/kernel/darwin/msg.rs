@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::ipc::{Desc, HEADER, Kmsg, MSGH_COMPLEX, Port, Space, desc, disp};
+use super::ipc::{Charge, Desc, HEADER, Kmsg, MSGH_COMPLEX, Port, Space, desc, disp};
 use super::notify;
 use super::{Call, Kernel, Post, ServiceCtx};
 use crate::darwin::abi::trap;
@@ -14,6 +14,9 @@ pub(super) mod mr {
     pub const SUCCESS: u64 = 0;
     pub const SEND_INVALID_DATA: u64 = 0x1000_0002;
     pub const SEND_INVALID_DEST: u64 = 0x1000_0003;
+    pub const SEND_TIMED_OUT: u64 = 0x1000_0004;
+    pub const SEND_INTERRUPTED: u64 = 0x1000_0007;
+    pub const SEND_NO_BUFFER: u64 = 0x1000_000d;
     pub const SEND_MSG_TOO_SMALL: u64 = 0x1000_0008;
     pub const SEND_INVALID_REPLY: u64 = 0x1000_0009;
     pub const SEND_INVALID_RIGHT: u64 = 0x1000_000a;
@@ -27,10 +30,15 @@ pub(super) mod mr {
     pub const RCV_INVALID_DATA: u64 = 0x1000_4008;
 }
 
-/// `MACH_SEND_MSG`, `MACH_RCV_MSG`, `MACH_RCV_TIMEOUT`, `MACH_RCV_LARGE`.
+/// `MACH_SEND_MSG`, `MACH_RCV_MSG`, `MACH_RCV_TIMEOUT`, `MACH_RCV_LARGE`,
+/// `MACH_SEND_TIMEOUT`.
 const SEND_MSG: u64 = 1;
 const RCV_MSG: u64 = 2;
 const RCV_LARGE: u64 = 4;
+const SEND_TIMEOUT: u64 = 0x10;
+/// `MACH_SEND_NOTIFY`: a send that finds the queue full arms the name's
+/// send-possible request.
+const SEND_NOTIFY: u64 = 0x80;
 const RCV_TIMEOUT: u64 = 0x100;
 /// `MACH64_MSG_VECTOR`: `data` is an array of `mach_msg_vector_t`.
 const MSG_VECTOR: u64 = 1 << 32;
@@ -101,6 +109,9 @@ impl Kernel {
                 .as_ref()
                 .is_some_and(|s| cx.cur.futex_wait == Some(s.chan()));
         if call.options & SEND_MSG != 0 && !waited {
+            if let Some(d) = cx.cur.darwin.as_mut() {
+                d.sending = false;
+            }
             let r = self.darwin_msg_send(cx, &call, &space, vcpu, mem);
             if r == WAITING {
                 return Call::done(0, Post::Mach);
@@ -204,6 +215,51 @@ impl Kernel {
             cx.retry_busy();
             return WAITING;
         }
+        // A message to a task's port through a send right waits for room
+        // in its queue (`MACH_PORT_QLIMIT_*`) — for as long as it takes, or
+        // with MACH_SEND_TIMEOUT until the timeout (milliseconds, from the
+        // first run) — with nothing taken out of the caller yet. One
+        // through a send-once right goes in regardless, as on XNU.
+        let queue = space
+            .lock()
+            .unwrap()
+            .port_named(remote)
+            .filter(|p| p.kobj.is_none());
+        let once = matches!(bits & 0x1f, disp::MOVE_SEND_ONCE | disp::MAKE_SEND_ONCE);
+        if let Some(p) = queue.as_ref() {
+            let rerun = cx.cur.futex_wait == Some(p.room);
+            if !once && !p.is_dead() && p.full() {
+                if call.options & SEND_NOTIFY != 0 {
+                    space.lock().unwrap().arm_send_possible(remote);
+                }
+                let timeout = (call.options & SEND_TIMEOUT != 0).then(|| call.timeout * 1_000_000);
+                let now = crate::kernel::poll::now_ns();
+                let until = cx.cur.darwin.as_mut().and_then(|d| {
+                    if !rerun {
+                        d.wait_until = timeout.map(|ns| now + u128::from(ns));
+                    }
+                    d.wait_until
+                });
+                if until.is_some_and(|u| now >= u) {
+                    Self::darwin_unpark(cx);
+                    return mr::SEND_TIMED_OUT;
+                }
+                cx.cur.wake_deadline = until;
+                Self::darwin_park(cx, p.room);
+                if let Some(d) = cx.cur.darwin.as_mut() {
+                    d.sending = true;
+                }
+                return WAITING;
+            }
+            if rerun {
+                Self::darwin_unpark(cx);
+            }
+        }
+        // What the message holds of the kernel-memory limit while it is in
+        // transit, or a reply to it will: none to be had sends nothing.
+        let Some(mut charge) = Charge::take(&self.memory_quota, 256 + call.send_size) else {
+            return mr::SEND_NO_BUFFER;
+        };
         let mut sp = space.lock().unwrap();
         // The destination first: a bad one sends nothing.
         if !send_disposition(bits & 0x1f) {
@@ -219,7 +275,7 @@ impl Kernel {
             return mr::SEND_INVALID_REPLY;
         };
         let (descs, data) = if complex {
-            match Self::copyin_descs(&mut sp, body, mem) {
+            match Self::copyin_descs(&mut sp, body, mem, &mut charge) {
                 Ok(d) => d,
                 Err(e) => return e,
             }
@@ -243,13 +299,18 @@ impl Kernel {
                 c.ruid,
                 c.rgid,
             ],
+            charge,
         };
         if dest.port.kobj.is_some() {
             // A request to the kernel: its reply (if it has one) goes back
-            // on the reply right.
+            // on the reply right — charged like any message; one the
+            // kernel-memory limit has no room for is not sent (its right
+            // goes, which tells the caller as much).
             let port = Arc::clone(&dest.port);
             drop(dest);
-            if let Some((reply_to, answer)) = self.darwin_mig(cx, &port, kmsg, vcpu, mem) {
+            if let Some((reply_to, mut answer)) = self.darwin_mig(cx, &port, kmsg, vcpu, mem)
+                && answer.charge_to(&self.memory_quota)
+            {
                 notify::enqueue(reply_to, answer);
             }
             self.darwin_flush_wakes();
@@ -270,6 +331,7 @@ impl Kernel {
         sp: &mut Space,
         body: &[u8],
         mem: &GuestMemory,
+        charge: &mut Charge,
     ) -> Result<(Vec<Desc>, Vec<u8>), u64> {
         let count = u32::from_le_bytes(
             body.get(..4)
@@ -325,6 +387,9 @@ impl Kernel {
                     if size > MAX_OOL {
                         return Err(mr::SEND_TOO_LARGE);
                     }
+                    if !charge.grow(size) {
+                        return Err(mr::SEND_NO_BUFFER);
+                    }
                     let data = mem
                         .read_vec(addr, size as usize)
                         .map_err(|_| mr::SEND_INVALID_MEMORY)?;
@@ -337,6 +402,9 @@ impl Kernel {
                     let n = half(12)? as usize;
                     if n > 1 << 16 {
                         return Err(mr::SEND_TOO_LARGE);
+                    }
+                    if !charge.grow(16 * n as u64) {
+                        return Err(mr::SEND_NO_BUFFER);
                     }
                     let names = mem
                         .read_vec(addr, n * 4)
@@ -428,12 +496,20 @@ impl Kernel {
         if need as u64 > call.rcv_size {
             // Too big for the buffer: with MACH_RCV_LARGE it stays queued,
             // and the size needed is in the header's msgh_size.
+            // (Without it the message is gone, and its place is free.)
             if call.options & RCV_LARGE != 0 {
                 let _ = mem.write(call.rcv_addr + 4, &((need - trailer) as u32).to_le_bytes());
                 port.queue.lock().unwrap().push_front(kmsg);
+            } else {
+                drop(sp);
+                drop(kmsg);
+                port.made_room();
             }
             return mr::RCV_TOO_LARGE;
         }
+        // It is out of the queue: whoever waited for room to send looks
+        // again.
+        port.made_room();
         let mut kmsg = kmsg;
         // The right it came through is used (a send-once right) or released
         // (a send right) now that it's received.
