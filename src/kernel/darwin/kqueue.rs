@@ -424,6 +424,9 @@ impl super::Task {
 }
 
 impl Kq {
+    /// The knotes of a queue, at most.
+    const NOTES_MOST: usize = 1 << 16;
+
     fn forget_fd(&mut self, fd: i32) {
         self.notes.retain(|k| {
             k.ident != fd as u64 || !matches!(k.filter, filt::READ | filt::WRITE | filt::VNODE)
@@ -485,6 +488,13 @@ impl Kq {
         }
         let i = match at {
             Some(i) => i,
+            // A queue holds so many knotes, and past it an add is the
+            // ENOMEM of an allocation that fails: each `EVFILT_USER` or
+            // `EVFILT_TIMER` ident a process made up was one more, kept
+            // and searched for as long as the queue lived.
+            None if c.flags & ev::ADD != 0 && self.notes.len() >= Self::NOTES_MOST => {
+                return Err(derr::ENOMEM);
+            }
             None if c.flags & ev::ADD != 0 => {
                 self.notes.push(Knote {
                     ident: c.ident,
@@ -1454,6 +1464,29 @@ mod tests {
         assert_eq!(Layout::Kevent64.read(&Layout::Kevent64.write(&k64)), k64);
         let k32 = Kev { ext: [0; 4], ..k64 };
         assert_eq!(Layout::Kevent.read(&Layout::Kevent.write(&k32)), k32);
+    }
+
+    /// A queue holds so many knotes: the add past it is ENOMEM, one
+    /// deleted makes room, and what is there is still changed.
+    #[test]
+    fn a_queue_holds_so_many_knotes() {
+        let mut q = Kq::default();
+        q.apply_t(&kev(0, filt::USER, ev::ADD, 0, 0), 0).unwrap();
+        // (The rest as that one, without the search an add makes.)
+        for ident in 1..Kq::NOTES_MOST as u64 {
+            let note = Knote {
+                ident,
+                ..q.notes[0].clone()
+            };
+            q.notes.push(note);
+        }
+        let more = kev(u64::MAX, filt::USER, ev::ADD, 0, 0);
+        assert_eq!(q.apply_t(&more, 0), Err(derr::ENOMEM));
+        assert_eq!(q.notes.len(), Kq::NOTES_MOST);
+        q.apply_t(&kev(7, filt::USER, ev::ADD | ev::CLEAR, 0, 0), 0)
+            .unwrap();
+        q.apply_t(&kev(7, filt::USER, ev::DELETE, 0, 0), 0).unwrap();
+        q.apply_t(&more, 0).unwrap();
     }
 
     #[test]

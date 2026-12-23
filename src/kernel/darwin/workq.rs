@@ -243,7 +243,13 @@ impl Kernel {
         let (wake, chan, new) = {
             let mut st = state.lock().unwrap();
             let wq = &mut st.workq;
-            for _ in 0..n {
+            // No more requests waiting than a process may have threads
+            // many times over: one call asked for up to 2^31 of them, each
+            // an entry here until a thread took it. (What is over is let
+            // go: a request is a hint, made again while there is work.)
+            const PENDING_MOST: usize = 4096;
+            let room = PENDING_MOST.saturating_sub(wq.pending.len());
+            for _ in 0..(n as usize).min(room) {
                 wq.pending.push_back(flags);
             }
             let spare = MAX_THREADS.saturating_sub(wq.threads);

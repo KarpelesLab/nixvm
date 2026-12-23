@@ -229,6 +229,10 @@ impl Workloop {
                 self.active = true;
                 return Ok(Applied::Done);
             }
+            // (So many sync knotes a workloop, as a queue has knotes.)
+            if self.sync.len() >= Self::SYNC_MOST && !self.sync.contains_key(&c.ident) {
+                return Err((derr::ENOMEM, c));
+            }
             self.sync.insert(c.ident, cmd);
             if cmd == note::SYNC_WAKE {
                 *wake = true;
@@ -285,6 +289,13 @@ impl Workloop {
         }
         self.owner = owner;
     }
+}
+
+impl Workloop {
+    /// The workloops of a process, at most.
+    const MOST: usize = 4096;
+    /// The sync knotes of a workloop, at most.
+    const SYNC_MOST: usize = 4096;
 }
 
 impl Kernel {
@@ -344,6 +355,11 @@ impl Kernel {
         let now = crate::kernel::poll::now_ns();
         let chan = {
             let mut st = state.lock().unwrap();
+            // A process has so many workloops, ENOMEM past it: each id it
+            // made up was one more, kept for as long as it lived.
+            if st.wls.len() >= Workloop::MOST && !st.wls.contains_key(&id) {
+                return Call::fail(Errno::ENOMEM);
+            }
             let wl = st.wls.entry(id).or_default();
             for (c, port) in list.iter().zip(ports) {
                 if c.filter != EVFILT_WORKLOOP {
@@ -419,7 +435,10 @@ impl Kernel {
         let mut wake = false;
         let chan = {
             let mut st = state.lock().unwrap();
-            let wl = st.wls.entry(id).or_default();
+            // (The workloop it served: none is made here.)
+            let Some(wl) = st.wls.get_mut(&id) else {
+                return;
+            };
             let now = crate::kernel::poll::now_ns();
             for c in &changes {
                 if c.filter == EVFILT_WORKLOOP {
