@@ -924,9 +924,13 @@ impl Kernel {
         // Read the guest's siginfo: si_errno (offset 4), si_code (offset 8)
         // and the sigqueue value (offset 24, the 8-byte `_rt` union).
         // si_pid/si_uid are the sender's.
-        let errno = mem.read_u32(uinfo + 4).map_or(0, |v| v as i32);
-        let code = mem.read_u32(uinfo + 8).map_or(-1, |v| v as i32);
-        let value = mem.read_u64(uinfo + 24).unwrap_or(0);
+        // A `siginfo_t` (128 bytes) that can't be read is `EFAULT`.
+        let Ok(si) = mem.read_vec(uinfo, 128) else {
+            return err(Errno::EFAULT);
+        };
+        let errno = i32::from_le_bytes(si[4..8].try_into().unwrap());
+        let code = i32::from_le_bytes(si[8..12].try_into().unwrap());
+        let value = u64::from_le_bytes(si[24..32].try_into().unwrap());
         let info = QueuedSig {
             code,
             errno,

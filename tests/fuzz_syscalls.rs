@@ -482,3 +482,18 @@ fn ia32_sigreturn_takes_a_stack_pointer_of_zero() {
         took(X64, &[Op::sys(0, nr, [0; 6]).sp(0).compat()]);
     }
 }
+
+/// `rt_sigqueueinfo` and `rt_tgsigqueueinfo` added field offsets to a
+/// `siginfo_t` pointer at the top of the address space, and sent the signal
+/// with a made-up `siginfo_t` when the guest's couldn't be read.
+#[test]
+fn sigqueueinfo_answers_efault_for_an_unreadable_siginfo() {
+    for cfg in [X64, A64] {
+        for uinfo in [0xffff_ffff_ffff_fff7, 0, HOLE] {
+            let rets = took(cfg, &[sys(cfg, "RtTgsigqueueinfo", [1, 1, 0, uinfo, 0, 0])]);
+            assert_eq!(rets, [EFAULT]);
+            let rets = took(cfg, &[sys(cfg, "RtSigqueueinfo", [1, 0, uinfo, 0, 0, 0])]);
+            assert_eq!(rets, [EFAULT]);
+        }
+    }
+}
