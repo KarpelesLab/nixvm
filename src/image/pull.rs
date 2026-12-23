@@ -1438,4 +1438,49 @@ mod tests {
             cache.join("sha256").join(&good_layer[7..])
         );
     }
+
+    #[test]
+    fn a_layer_larger_than_its_manifest_says_is_cut_off() {
+        // A registry can send a layer for ever: it is kept until its last
+        // byte is hashed. 64 KiB where the manifest says 100 bytes.
+        let dir = TempDir::new("endless");
+        let config = br#"{"architecture":"amd64","os":"linux","config":{"Cmd":["/bin/sh"]}}"#;
+        let layer = tar(&[entry("big", b'0', "", &vec![b'x'; 64 << 10])]);
+        for (said, fine) in [(100, false), (layer.len(), true), (0, true)] {
+            let (config_digest, layer_digest) = (digest_of(config), digest_of(&layer));
+            let manifest = format!(
+                r#"{{"schemaVersion":2,"config":{{"digest":"{config_digest}"}},"layers":[{{"digest":"{layer_digest}","size":{said}}}]}}"#
+            );
+            let (config, layer) = (config.to_vec(), layer.clone());
+            let at = layer_digest.clone();
+            let srv = super::super::test_server::serve(
+                None,
+                Arc::new(move |r: &Req| {
+                    if r.path.contains("/manifests/") {
+                        Resp::ok(manifest.clone().into_bytes())
+                    } else if r.path.ends_with(&at) {
+                        Resp {
+                            chunked: true,
+                            ..Resp::ok(layer.clone())
+                        }
+                    } else {
+                        Resp::ok(config.clone())
+                    }
+                }),
+            );
+            let cache = dir.0.join(format!("cache-{said}"));
+            let name = format!("{}/test/img:1.0", srv_name(&srv));
+            let r = pull(&name, Arch::X86_64, &cache, PullOptions::default());
+            assert_eq!(r.is_ok(), fine, "said {said}");
+            if let Err(e) = r {
+                assert!(
+                    e.to_string().contains("larger than its manifest says"),
+                    "{e}"
+                );
+                let kept = files(&cache.join("blobs/sha256"));
+                assert!(!kept.contains(&layer_digest[7..].to_string()), "{kept:?}");
+                assert!(!kept.iter().any(|b| b.starts_with('.')), "{kept:?}");
+            }
+        }
+    }
 }

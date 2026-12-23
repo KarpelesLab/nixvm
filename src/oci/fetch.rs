@@ -94,9 +94,18 @@ impl Driver<'_> {
                 let digest = req.digest.as_deref().unwrap_or_default();
                 let headers = req.headers.clone();
                 let progress = &mut *self.progress;
-                match layer_to_disk(self.http, &req.url, &headers, digest, path, &mut |n| {
-                    progress(pull, n);
-                })? {
+                let most = layer_limit(pull);
+                match layer_to_disk(
+                    self.http,
+                    &req.url,
+                    &headers,
+                    digest,
+                    path,
+                    most,
+                    &mut |n| {
+                        progress(pull, n);
+                    },
+                )? {
                     None => pull.layer_kept(),
                     // Not the blob: a 401 for a fresh token, or an error.
                     Some(resp) => pull.feed(resp)?,
@@ -121,7 +130,8 @@ impl Driver<'_> {
                 let _ = std::fs::remove_file(path);
             }
             let limit = if pull.wanted_layer().is_some() {
-                usize::MAX
+                // Held in memory, with the layers it uncompresses to.
+                usize::try_from(layer_limit(pull).min(super::image_budget())).unwrap_or(usize::MAX)
             } else {
                 MAX_DOC
             };
@@ -150,6 +160,15 @@ impl Driver<'_> {
     }
 }
 
+/// The most bytes the layer `pull` wants may be: what its manifest says it
+/// is, and no more than any layer. A registry may send bytes for ever, and
+/// they are kept, in memory or on the disk, until the last is hashed.
+fn layer_limit(pull: &Pull) -> u64 {
+    pull.wanted_layer_size()
+        .unwrap_or(super::MAX_LAYER_BYTES)
+        .min(super::MAX_LAYER_BYTES)
+}
+
 /// Make sure the blob `digest` is at `path`: there already and intact, or
 /// fetched from `url`, hashed as it streams to a temporary file, and moved
 /// into place only if it matches. `None` when it's there; the response when
@@ -160,6 +179,7 @@ fn layer_to_disk(
     headers: &[(String, String)],
     digest: &str,
     path: &Path,
+    most: u64,
     progress: &mut dyn FnMut(u64),
 ) -> Result<Option<Response>, OciError> {
     let want = digest.strip_prefix("sha256:").unwrap_or(digest);
@@ -177,11 +197,17 @@ fn layer_to_disk(
     let _cleanup = Remove(&tmp);
     let mut file = std::io::BufWriter::with_capacity(256 << 10, std::fs::File::create(&tmp)?);
     let mut hasher = crate::image::Sha256::new();
+    let mut room = most;
     let reply = http
         .get_to(
             url,
             headers,
             &mut |b| {
+                room = room.checked_sub(b.len() as u64).ok_or_else(|| {
+                    std::io::Error::other(format!(
+                        "a layer larger than its manifest says ({most} bytes)"
+                    ))
+                })?;
                 hasher.update(b);
                 file.write_all(b)
             },
