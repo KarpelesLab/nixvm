@@ -7,17 +7,24 @@
 //! renderer runs in the host process, and a command buffer is whatever the
 //! guest wrote.
 //!
-//! One fuzzer so far:
+//! Three fuzzers:
 //!
 //! - `gpu_tgsi`: shader text made by a grammar (every register file,
 //!   declarations with ranges, arrays and semantics, immediates,
 //!   instructions with indirect and two-dimensional operands, control flow
 //!   that may not balance) and then changed as bytes, through the parser
-//!   and the translator under several sets of draw-time options.
+//!   and the translator under several sets of draw-time options;
+//! - `gpu_stream`: a device given resources of any description, transfers
+//!   with boxes, offsets and strides that lie, and command buffers of every
+//!   command the decoder knows with fields of the right kind in the right
+//!   place (handles, resource ids, counts, floats) or anything at all,
+//!   around a scene that draws, so that the draw paths are reached;
+//! - `gpu_ioctls`: the same through the kernel, as ioctls of a scripted
+//!   guest on the render node (`tests/fuzz_common/devgen.rs`).
 //!
 //! ```text
 //! cargo test --features gpu --test fuzz_gpu -- --nocapture
-//! NIXVM_FUZZ_SECS=300 cargo test --features gpu --test fuzz_gpu gpu_tgsi -- --nocapture
+//! NIXVM_FUZZ_SECS=300 cargo test --features gpu --test fuzz_gpu gpu_stream -- --nocapture
 //! ```
 //!
 //! The knobs are `tests/fuzz_syscalls.rs`'s. Not covered: a real GL (the
@@ -28,8 +35,12 @@
 
 mod fuzz_common;
 
-use fuzz_common::{Rng, check_bytes, drive, mutate};
-use nixvm::gpu::{glsl, tgsi};
+use std::sync::Arc;
+
+use fuzz_common::{Rng, check_bytes, check_steps, drive, mutate};
+use nixvm::gpu::backend::Recorder;
+use nixvm::gpu::cache::StateCache;
+use nixvm::gpu::{Box3, GpuDevice, MemBacking, ResourceDesc, Transfer, glsl, tgsi, virgl};
 
 #[global_allocator]
 static ALLOC: fuzz_common::CapAlloc = fuzz_common::CapAlloc;
@@ -690,9 +701,604 @@ fn gpu_tgsi() {
     });
 }
 
-/// The generator makes what it is meant to: shaders that parse and link.
+// ---- the device -----------------------------------------------------------------------
+
+/// One thing a guest does with the device. The resources and contexts are
+/// named by the order they were made in (the device's ids are its own).
+#[derive(Clone, Debug)]
+pub enum Act {
+    /// `create_resource`, on a backing of so many bytes.
+    Resource(ResourceDesc, usize),
+    Ref(u32),
+    Unref(u32),
+    Transfer(Transfer),
+    Context,
+    DestroyContext(u32),
+    /// `submit` to a context.
+    Submit(u32, Vec<u32>),
+    /// `read_texture` of a rectangle into so many bytes.
+    Read(u32, (u32, u32, u32, u32), usize),
+    Capset(u32, u32),
+    /// The compositor's look at a resource's host texture.
+    Texture(u32),
+}
+
+fn show(acts: &[Act]) -> String {
+    let mut s = String::from("    run(&[\n");
+    for a in acts {
+        let line = match a {
+            Act::Submit(ctx, words) => {
+                let w: Vec<String> = words.iter().map(|w| format!("{w:#x}")).collect();
+                format!("Act::Submit({ctx}, vec![{}])", w.join(", "))
+            }
+            other => format!("Act::{other:?}"),
+        };
+        s.push_str(&format!("        {line},\n"));
+    }
+    s.push_str("    ]);");
+    s
+}
+
+/// Give `acts` to a fresh device on the recording backend, behind the
+/// state cache a real GL is driven through for every other case.
+pub fn run(acts: &[Act]) {
+    let cached = acts.len() % 2 == 1;
+    let dev = if cached {
+        GpuDevice::new(
+            Box::new(StateCache::new(Box::new(Recorder::new(false)))),
+            false,
+        )
+    } else {
+        GpuDevice::new(Box::new(Recorder::new(false)), false)
+    };
+    let mut resources: Vec<u32> = Vec::new();
+    let mut contexts: Vec<u32> = vec![dev.create_context()];
+    // A name of the guest's: the id it was given, or the number itself.
+    let res = |resources: &[u32], n: u32| resources.get(n as usize).copied().unwrap_or(n);
+    for act in acts {
+        match act {
+            Act::Resource(desc, bytes) => {
+                // A buffer may be as large as the capset says (256 MiB,
+                // and a gigabyte of them): the device holds a copy, which
+                // is by design and more than a case may allocate at once.
+                if desc.target == 0 && desc.width > 64 << 20 {
+                    continue;
+                }
+                if let Ok(id) = dev.create_resource(*desc, MemBacking::new(*bytes)) {
+                    resources.push(id);
+                    let _ = dev.resource_desc(id);
+                }
+            }
+            Act::Ref(n) => dev.ref_resource(res(&resources, *n)),
+            Act::Unref(n) => dev.unref_resource(res(&resources, *n)),
+            Act::Transfer(t) => {
+                let t = Transfer {
+                    res: res(&resources, t.res),
+                    ..*t
+                };
+                let _ = dev.transfer(&t);
+            }
+            Act::Context => contexts.push(dev.create_context()),
+            Act::DestroyContext(n) => {
+                dev.destroy_context(contexts.get(*n as usize).copied().unwrap_or(*n));
+            }
+            Act::Submit(n, words) => {
+                let ctx = contexts.get(*n as usize).copied().unwrap_or(*n);
+                // The guest's names for resources are the device's ids,
+                // which count from 1 in the order they were made: the
+                // generator's are those.
+                let _ = dev.submit(ctx, words);
+            }
+            Act::Read(n, rect, bytes) => {
+                let mut out = vec![0u8; *bytes];
+                let _ = dev.read_texture(res(&resources, *n), *rect, &mut out);
+            }
+            Act::Capset(set, version) => {
+                if let Some(c) = dev.capset(*set, *version) {
+                    assert!(c.len() < 1 << 20);
+                }
+            }
+            Act::Texture(n) => {
+                let id = res(&resources, *n);
+                dev.with_gl(|_, lookup| {
+                    let _ = lookup(id);
+                });
+            }
+        }
+    }
+    let _ = dev.backend_name();
+    // Dropped in the order a guest's exit does: contexts, then resources.
+    for c in contexts {
+        dev.destroy_context(c);
+    }
+    for r in resources {
+        dev.unref_resource(r);
+    }
+}
+
+/// The text of a shader as the words of a command.
+fn words(text: &[u8]) -> Vec<u32> {
+    let mut b = text.to_vec();
+    b.push(0);
+    while b.len() % 4 != 0 {
+        b.push(0);
+    }
+    b.chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// What a generated buffer is made with: the names in use.
+struct Names {
+    /// Resources made so far (ids count from 1).
+    resources: u32,
+}
+
+const FLOATS: [f32; 12] = [
+    0.0,
+    1.0,
+    -1.0,
+    0.5,
+    32.0,
+    -32.0,
+    4096.0,
+    1e30,
+    -1e30,
+    f32::NAN,
+    f32::INFINITY,
+    f32::MIN_POSITIVE,
+];
+
+impl Names {
+    /// A field of kind `k`: `h` a handle, `r` a resource, `s` a small
+    /// number, `i` any number worth trying, `f` a float, `b` bits, `z`
+    /// zero, `t` a shader stage, `m` a format.
+    fn field(&self, rng: &mut Rng, k: u8) -> u32 {
+        if rng.chance(1, 24) {
+            return rng.interesting() as u32;
+        }
+        match k {
+            b'h' => rng.range(1, 24) as u32,
+            b'r' => rng.range(0, u64::from(self.resources) + 1) as u32,
+            b's' => rng.below(8) as u32,
+            b'i' => match rng.below(4) {
+                0 => rng.interesting() as u32,
+                1 => rng.below(4097) as u32,
+                _ => rng.below(65) as u32,
+            },
+            b'f' => rng.pick(&FLOATS).to_bits(),
+            b'b' => rng.next() as u32,
+            b't' => rng.below(3) as u32,
+            b'm' => rng.pick(&[1u32, 2, 3, 28, 29, 30, 31, 64, 67, 134, 16, 18, 142, 200, 0]),
+            _ => 0,
+        }
+    }
+
+    fn cmd(&self, rng: &mut Rng, cmd: u32, obj: u32, shape: &str) -> Vec<u32> {
+        let mut p: Vec<u32> = shape.bytes().map(|k| self.field(rng, k)).collect();
+        match rng.below(24) {
+            0 => p.truncate(rng.below(p.len() as u64 + 1) as usize),
+            1 => {
+                for _ in 0..rng.range(1, 40) {
+                    p.push(self.field(rng, b'i'));
+                }
+            }
+            _ => {}
+        }
+        let len = if rng.chance(1, 40) {
+            rng.interesting() as u32 & 0xffff
+        } else {
+            p.len() as u32
+        };
+        let mut v = vec![virgl::cmd0(cmd, obj, len)];
+        v.extend(p);
+        v
+    }
+
+    fn shader(&self, rng: &mut Rng, handle: u32, stage: u32, text: &[u8]) -> Vec<u32> {
+        let t = words(text);
+        let offlen = match rng.below(16) {
+            0 => rng.interesting() as u32,
+            1 => 0x8000_0000 | rng.below(64) as u32,
+            2 => text.len() as u32 * 2,
+            _ => text.len() as u32 + 1,
+        };
+        let nso = match rng.below(12) {
+            0 => rng.interesting() as u32,
+            1 => rng.range(1, 6) as u32,
+            _ => 0,
+        };
+        let mut p = vec![handle, stage, offlen, 0, nso];
+        if nso > 0 && nso < 64 {
+            for _ in 0..4 {
+                p.push(self.field(rng, b'i'));
+            }
+            for _ in 0..nso {
+                p.push(self.field(rng, b'b'));
+                p.push(0);
+            }
+        }
+        p.extend(t);
+        let mut v = vec![virgl::cmd0(
+            virgl::CREATE_OBJECT,
+            virgl::OBJ_SHADER,
+            p.len() as u32,
+        )];
+        v.extend(p);
+        v
+    }
+
+    /// One command, well formed more often than not.
+    fn any(&self, rng: &mut Rng) -> Vec<u32> {
+        use virgl::*;
+        match rng.below(40) {
+            0 => self.cmd(rng, CREATE_OBJECT, OBJ_BLEND, "hbbbbbbbbbb"),
+            1 => self.cmd(rng, CREATE_OBJECT, OBJ_RASTERIZER, "hbfzbfff"),
+            2 => self.cmd(rng, CREATE_OBJECT, OBJ_DSA, "hbbbf"),
+            3 => {
+                let stage = self.field(rng, b't');
+                let text = if rng.chance(1, 3) {
+                    let mut t = shader(rng, if stage == 0 { "VERT" } else { "FRAG" }).into_bytes();
+                    if rng.chance(1, 4) {
+                        mutate(rng, &mut t);
+                    }
+                    t
+                } else if stage == 0 {
+                    VS.as_bytes().to_vec()
+                } else {
+                    FS.as_bytes().to_vec()
+                };
+                let handle = self.field(rng, b'h');
+                self.shader(rng, handle, stage, &text)
+            }
+            4 => {
+                let n = rng.below(6) as usize;
+                let shape = format!("h{}", "iisi".repeat(n)).replace("iisi", "iism");
+                self.cmd(rng, CREATE_OBJECT, OBJ_VERTEX_ELEMENTS, &shape)
+            }
+            5 => self.cmd(rng, CREATE_OBJECT, OBJ_SAMPLER_VIEW, "hrmibb"),
+            6 => self.cmd(rng, CREATE_OBJECT, OBJ_SAMPLER_STATE, "hbfff"),
+            7 => self.cmd(rng, CREATE_OBJECT, OBJ_SURFACE, "hrmsi"),
+            8 => self.cmd(rng, CREATE_OBJECT, OBJ_QUERY, "hsir"),
+            9 => self.cmd(rng, CREATE_OBJECT, OBJ_STREAMOUT_TARGET, "hrii"),
+            10 => {
+                let obj = rng.below(14) as u32;
+                self.cmd(rng, CREATE_OBJECT, obj, "hbbbb")
+            }
+            11 => {
+                let obj = rng.below(12) as u32;
+                self.cmd(rng, BIND_OBJECT, obj, "h")
+            }
+            12 => {
+                let obj = rng.below(12) as u32;
+                self.cmd(rng, DESTROY_OBJECT, obj, "h")
+            }
+            13 => self.cmd(rng, SET_VIEWPORT_STATE, 0, "zffffff"),
+            14 => {
+                let n = rng.below(9) as usize;
+                let mut v = self.cmd(
+                    rng,
+                    SET_FRAMEBUFFER_STATE,
+                    0,
+                    &format!("zh{}", "h".repeat(n)),
+                );
+                if v.len() > 1 && !rng.chance(1, 16) {
+                    v[1] = n as u32;
+                }
+                v
+            }
+            15 => {
+                let n = rng.below(5) as usize;
+                self.cmd(rng, SET_VERTEX_BUFFERS, 0, &"iir".repeat(n))
+            }
+            16 => self.cmd(rng, SET_INDEX_BUFFER, 0, "rsi"),
+            17 => self.cmd(rng, CLEAR, 0, "sffffbbb"),
+            18 | 19 => self.cmd(rng, DRAW_VBO, 0, "iisssiisiiiz"),
+            20 => {
+                let n = rng.below(40) as usize;
+                self.cmd(
+                    rng,
+                    RESOURCE_INLINE_WRITE,
+                    0,
+                    &format!("rszzziiiiii{}", "b".repeat(n)),
+                )
+            }
+            21 => {
+                let n = rng.below(6) as usize;
+                self.cmd(rng, SET_SAMPLER_VIEWS, 0, &format!("ts{}", "h".repeat(n)))
+            }
+            22 => {
+                let n = rng.below(6) as usize;
+                self.cmd(rng, BIND_SAMPLER_STATES, 0, &format!("ts{}", "h".repeat(n)))
+            }
+            23 => {
+                let n = rng.below(20) as usize;
+                self.cmd(rng, SET_CONSTANT_BUFFER, 0, &format!("tz{}", "f".repeat(n)))
+            }
+            24 => self.cmd(rng, SET_UNIFORM_BUFFER, 0, "tsiir"),
+            25 => self.cmd(rng, SET_STENCIL_REF, 0, "b"),
+            26 => self.cmd(rng, SET_BLEND_COLOR, 0, "ffff"),
+            27 => self.cmd(rng, SET_SCISSOR_STATE, 0, "zbb"),
+            28 => self.cmd(rng, RESOURCE_COPY_REGION, 0, "rsiiirsiiiiii"),
+            29 => self.cmd(rng, BLIT, 0, "bbbrsmiiiiisrsmiiiiis"),
+            30 => {
+                let cmd = rng.pick(&[BEGIN_QUERY, END_QUERY, GET_QUERY_RESULT]);
+                self.cmd(rng, cmd, 0, "hs")
+            }
+            31 => {
+                let n = rng.below(5) as usize;
+                self.cmd(
+                    rng,
+                    SET_STREAMOUT_TARGETS,
+                    0,
+                    &format!("b{}", "h".repeat(n)),
+                )
+            }
+            32 => {
+                let cmd = rng.pick(&[SET_SUB_CTX, CREATE_SUB_CTX, DESTROY_SUB_CTX]);
+                self.cmd(rng, cmd, 0, "s")
+            }
+            33 | 34 => self.cmd(rng, BIND_SHADER, 0, "ht"),
+            35 => self.cmd(rng, SET_CLIP_STATE, 0, &"f".repeat(32)),
+            36 => {
+                let cmd = rng.pick(&[
+                    NOP,
+                    SET_POLYGON_STIPPLE,
+                    SET_SAMPLE_MASK,
+                    SET_MIN_SAMPLES,
+                    SET_TESS_STATE,
+                    SET_RENDER_CONDITION,
+                    SEND_STRING_MARKER,
+                    LINK_SHADER,
+                    TEXTURE_BARRIER,
+                    GET_MEMORY_INFO,
+                ]);
+                self.cmd(rng, cmd, 0, "bbbb")
+            }
+            _ => {
+                let (cmd, obj) = (rng.below(64) as u32, rng.below(14) as u32);
+                self.cmd(rng, cmd, obj, "hrsi")
+            }
+        }
+    }
+
+    /// A scene that draws a triangle into resource `rt` from vertex buffer
+    /// `vb` (ids), which the commands after it then find set up.
+    fn scene(rt: u32, vb: u32) -> Vec<u32> {
+        use virgl::*;
+        let mut c = Vec::new();
+        for (handle, stage, text) in [(10, 0, VS), (11, 1, FS)] {
+            let t = words(text.as_bytes());
+            c.extend([
+                cmd0(CREATE_OBJECT, OBJ_SHADER, 5 + t.len() as u32),
+                handle,
+                stage,
+                text.len() as u32 + 1,
+                0,
+                0,
+            ]);
+            c.extend(t);
+        }
+        c.extend([cmd0(CREATE_OBJECT, OBJ_SURFACE, 5), 20, rt, 1, 0, 0]);
+        c.extend([cmd0(SET_FRAMEBUFFER_STATE, 0, 3), 1, 0, 20]);
+        c.extend([
+            cmd0(CREATE_OBJECT, OBJ_VERTEX_ELEMENTS, 9),
+            1,
+            0,
+            0,
+            0,
+            31,
+            16,
+            0,
+            0,
+            31,
+        ]);
+        c.extend([cmd0(BIND_OBJECT, OBJ_VERTEX_ELEMENTS, 1), 1]);
+        c.extend([cmd0(SET_VERTEX_BUFFERS, 0, 3), 32, 0, vb]);
+        c.extend([cmd0(BIND_SHADER, 0, 2), 10, 0]);
+        c.extend([cmd0(BIND_SHADER, 0, 2), 11, 1]);
+        c.extend([cmd0(SET_CONSTANT_BUFFER, 0, 6), 1, 0]);
+        c.extend([1.0f32, 1.0, 1.0, 1.0].map(f32::to_bits));
+        c.extend([cmd0(SET_VIEWPORT_STATE, 0, 7), 0]);
+        c.extend([32.0f32, -32.0, 0.5, 32.0, 32.0, 0.5].map(f32::to_bits));
+        c.extend([cmd0(CLEAR, 0, 8), 4, 0, 0, 0, 0x3f80_0000, 0, 0, 0]);
+        c.extend([cmd0(DRAW_VBO, 0, 12), 0, 3, 4, 0, 1, 0, 0, 0, 0, 0, !0, 0]);
+        c
+    }
+}
+
+fn desc(rng: &mut Rng) -> ResourceDesc {
+    let small = |rng: &mut Rng| match rng.below(12) {
+        0 => rng.interesting() as u32,
+        1 => rng.pick(&[4096u32, 4097, 256, 257, 0]),
+        _ => rng.range(1, 64) as u32,
+    };
+    let buffer = rng.chance(1, 3);
+    ResourceDesc {
+        target: if buffer {
+            0
+        } else if rng.chance(1, 12) {
+            rng.interesting() as u32
+        } else {
+            rng.range(1, 9) as u32
+        },
+        format: if buffer {
+            64
+        } else if rng.chance(1, 6) {
+            rng.below(400) as u32
+        } else {
+            rng.pick(&[1u32, 2, 3, 28, 29, 30, 31, 67, 134, 16, 18, 142])
+        },
+        bind: rng.pick(&[1u32, 2, 8, 16, 32, 64, 0x4000, 0x8000, 0x1_0000, 0]),
+        width: small(rng),
+        height: small(rng),
+        depth: if rng.chance(1, 4) { small(rng) } else { 1 },
+        array_size: if rng.chance(1, 4) { small(rng) } else { 1 },
+        last_level: if rng.chance(1, 5) { small(rng) } else { 0 },
+        nr_samples: if rng.chance(1, 6) { small(rng) } else { 0 },
+        flags: if rng.chance(1, 8) {
+            rng.next() as u32
+        } else {
+            0
+        },
+    }
+}
+
+fn boxed(rng: &mut Rng) -> Box3 {
+    let n = |rng: &mut Rng, lo: u64| match rng.below(10) {
+        0 => rng.interesting() as u32,
+        _ => rng.range(lo, 64) as u32,
+    };
+    Box3 {
+        x: if rng.chance(1, 3) { n(rng, 0) } else { 0 },
+        y: if rng.chance(1, 3) { n(rng, 0) } else { 0 },
+        z: if rng.chance(1, 6) { n(rng, 0) } else { 0 },
+        w: n(rng, 1),
+        h: n(rng, 1),
+        d: if rng.chance(1, 6) { n(rng, 0) } else { 1 },
+    }
+}
+
+/// A case: what a guest might do with the device, in order.
+pub fn acts(rng: &mut Rng) -> Vec<Act> {
+    let mut acts = Vec::new();
+    let mut names = Names { resources: 0 };
+    // The scene's render target and vertex buffer, most of the time.
+    let scene = rng.chance(3, 4);
+    if scene {
+        acts.push(Act::Resource(
+            ResourceDesc {
+                target: 2,
+                format: rng.pick(&[1u32, 1, 67, 2, 142, 16]),
+                bind: 2,
+                width: 64,
+                height: 64,
+                depth: 1,
+                array_size: 1,
+                nr_samples: rng.pick(&[0u32, 0, 0, 4]),
+                ..ResourceDesc::default()
+            },
+            64 * 64 * 4,
+        ));
+        acts.push(Act::Resource(
+            ResourceDesc {
+                target: 0,
+                format: 64,
+                bind: 16,
+                width: 96,
+                height: 1,
+                depth: 1,
+                array_size: 1,
+                ..ResourceDesc::default()
+            },
+            96,
+        ));
+        names.resources = 2;
+        acts.push(Act::Submit(0, Names::scene(1, 2)));
+    }
+    for _ in 0..rng.range(1, 24) {
+        match rng.below(20) {
+            0..=3 => {
+                let d = desc(rng);
+                let bytes = match rng.below(6) {
+                    0 => 0,
+                    1 => rng.below(1 << 16) as usize,
+                    _ => (d.width as usize)
+                        .saturating_mul(d.height.max(1) as usize)
+                        .saturating_mul(4)
+                        .min(1 << 16),
+                };
+                acts.push(Act::Resource(d, bytes));
+                names.resources += 1;
+            }
+            4 => acts.push(Act::Ref(names.field(rng, b'r'))),
+            5 => acts.push(Act::Unref(names.field(rng, b'r'))),
+            6..=8 => acts.push(Act::Transfer(Transfer {
+                res: names.field(rng, b'r'),
+                level: if rng.chance(1, 5) {
+                    names.field(rng, b'i')
+                } else {
+                    0
+                },
+                bx: boxed(rng),
+                offset: if rng.chance(1, 4) {
+                    rng.interesting()
+                } else {
+                    0
+                },
+                stride: if rng.chance(1, 4) {
+                    names.field(rng, b'i')
+                } else {
+                    0
+                },
+                layer_stride: if rng.chance(1, 6) {
+                    names.field(rng, b'i')
+                } else {
+                    0
+                },
+                to_host: rng.flip(),
+            })),
+            9 => acts.push(Act::Context),
+            10 => acts.push(Act::DestroyContext(rng.below(4) as u32)),
+            11 => acts.push(Act::Read(
+                names.field(rng, b'r'),
+                (
+                    names.field(rng, b'i'),
+                    names.field(rng, b'i'),
+                    names.field(rng, b'i'),
+                    names.field(rng, b'i'),
+                ),
+                rng.pick(&[0usize, 4, 4096, 64 * 64 * 4, 1 << 16]),
+            )),
+            12 => acts.push(Act::Capset(
+                rng.pick(&[1u32, 2, 0, 3, 0xffff_ffff]),
+                names.field(rng, b's'),
+            )),
+            13 => acts.push(Act::Texture(names.field(rng, b'r'))),
+            _ => {
+                let mut cmds = Vec::new();
+                for _ in 0..rng.range(1, 12) {
+                    cmds.extend(names.any(rng));
+                }
+                if scene && rng.chance(1, 3) {
+                    // The draw again, over whatever state that left.
+                    cmds.extend([virgl::cmd0(virgl::DRAW_VBO, 0, 12), 0, 3, 4]);
+                    cmds.extend([0, 1, 0, 0, 0, 0, 0, !0, 0]);
+                }
+                let ctx = if rng.chance(1, 8) {
+                    rng.below(4) as u32
+                } else {
+                    0
+                };
+                acts.push(Act::Submit(ctx, cmds));
+            }
+        }
+    }
+    acts
+}
+
+/// What `gpu_stream` gives a case to, from bytes: the generator's choices.
+pub fn gpu_stream_target(input: &[u8]) {
+    let mut rng = Rng::from_bytes(input);
+    run(&acts(&mut rng));
+}
+
 #[test]
-fn the_shaders_made_link() {
+fn gpu_stream() {
+    fuzz_common::on_small_stack(512, || {
+        drive("gpu_stream", 3000, |seed| {
+            let mut rng = Rng::new(seed);
+            let acts = acts(&mut rng);
+            let n = acts.len() as u64;
+            check_steps("gpu_stream", seed, &acts, &run, show).map(|()| n)
+        });
+    });
+}
+
+/// The generators make what they are meant to: shaders that parse and
+/// link, and scenes that reach the backend's draw.
+#[test]
+fn the_shaders_and_scenes_made_are_drawn() {
     let (mut parsed, mut linked, mut total) = (0, 0, 0);
     for seed in 0..400 {
         let mut rng = Rng::new(seed);
@@ -717,12 +1323,97 @@ fn the_shaders_made_link() {
     eprintln!("fuzz gpu: of {total} shaders made, {parsed} parse and {linked} link");
     assert!(parsed * 2 >= total, "{parsed} of {total} shaders parse");
     assert!(linked * 3 >= total, "{linked} of {total} shaders link");
+
+    let rec = Recorder::new(false);
+    let calls = Arc::clone(&rec.calls);
+    let dev = GpuDevice::new(Box::new(rec), false);
+    let ctx = dev.create_context();
+    let rt = dev
+        .create_resource(
+            ResourceDesc {
+                target: 2,
+                format: 1,
+                bind: 2,
+                width: 64,
+                height: 64,
+                depth: 1,
+                array_size: 1,
+                ..ResourceDesc::default()
+            },
+            MemBacking::new(64 * 64 * 4),
+        )
+        .unwrap();
+    let vb = dev
+        .create_resource(
+            ResourceDesc {
+                target: 0,
+                format: 64,
+                bind: 16,
+                width: 96,
+                height: 1,
+                depth: 1,
+                array_size: 1,
+                ..ResourceDesc::default()
+            },
+            MemBacking::new(96),
+        )
+        .unwrap();
+    assert_eq!((rt, vb), (1, 2), "the ids the generator's scenes name");
+    dev.submit(ctx, &Names::scene(rt, vb)).unwrap();
+    let calls = calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("draw_arrays(4, 0, 3, 1)")),
+        "{calls:#?}"
+    );
 }
 
 // ---- what the fuzzers found -----------------------------------------------------------
 //
 // One test for each finding: the input that made the host hang, panic or
 // allocate without bound, which it must now refuse or take.
+
+/// A 64 x 64 colour texture: resource 1 of a case.
+const TEXTURE: Act = Act::Resource(
+    ResourceDesc {
+        target: 2,
+        format: 1,
+        bind: 2,
+        width: 64,
+        height: 64,
+        depth: 1,
+        array_size: 1,
+        last_level: 0,
+        nr_samples: 0,
+        flags: 0,
+    },
+    64 * 64 * 4,
+);
+
+/// A 96-byte buffer: resource 2 after [`TEXTURE`].
+const BUFFER: Act = Act::Resource(
+    ResourceDesc {
+        target: 0,
+        format: 64,
+        bind: 16,
+        width: 96,
+        height: 1,
+        depth: 1,
+        array_size: 1,
+        last_level: 0,
+        nr_samples: 0,
+        flags: 0,
+    },
+    96,
+);
+
+/// Run `acts` under the watchdog and the allocation cap.
+fn ran(acts: &[Act]) {
+    let shown = acts.to_vec();
+    let _armed = fuzz_common::arm("gpu", move || show(&shown));
+    run(acts);
+}
 
 /// `STREAM(` was read until its `)` by words and commas: a byte that is
 /// neither was never passed, and the parse (which the renderer runs with
@@ -793,4 +1484,284 @@ fn a_register_past_the_31st_has_no_bit_in_the_draw_state() {
         "{}",
         p.fs
     );
+}
+
+/// A blit's boxes are the guest's: their far edges were added up without a
+/// check, and a depth of 2^32 - 1 was as many blits.
+#[test]
+fn a_blit_of_four_billion_layers_blits_the_ones_there_are() {
+    use virgl::*;
+    ran(&[
+        TEXTURE,
+        Act::Submit(
+            0,
+            vec![
+                cmd0(BLIT, 0, 21),
+                0xf,
+                0,
+                0,
+                1, // to resource 1,
+                0, // level 0,
+                1,
+                0x7fff_ffff, // at x, y, z
+                0,
+                0xffff_ffff,
+                0x7fff_ffff, // of w, h, d
+                1,
+                0xffff_ffff,
+                1, // from resource 1
+                0,
+                1,
+                0x7fff_ffff,
+                0,
+                0xffff_ffff,
+                0x7fff_ffff,
+                1,
+                0xffff_ffff,
+            ],
+        ),
+        Act::Submit(
+            0,
+            vec![
+                cmd0(RESOURCE_COPY_REGION, 0, 13),
+                1,
+                0,
+                0xffff_ffff,
+                0xffff_ffff,
+                0xffff_ffff,
+                1,
+                0,
+                0xffff_fff0,
+                0xffff_fff0,
+                0xffff_fff0,
+                0x20,
+                0x20,
+                0xffff_ffff,
+            ],
+        ),
+        // Between buffers, where the end of the bytes wrapped.
+        BUFFER,
+        Act::Submit(
+            0,
+            vec![
+                cmd0(RESOURCE_COPY_REGION, 0, 13),
+                2,
+                0,
+                0xffff_ffff,
+                0,
+                0,
+                2,
+                0,
+                0xffff_fff0,
+                0,
+                0,
+                0x20,
+                1,
+                1,
+            ],
+        ),
+    ]);
+}
+
+/// A transfer's box, offset and strides are the ioctl's arguments: the
+/// box's far edges and the offset of its last row wrapped.
+#[test]
+fn a_transfer_whose_box_or_offset_wraps_is_einval() {
+    let dev = GpuDevice::new(Box::new(Recorder::new(false)), false);
+    let Act::Resource(desc, bytes) = TEXTURE else {
+        unreachable!()
+    };
+    let res = dev.create_resource(desc, MemBacking::new(bytes)).unwrap();
+    let t = Transfer {
+        res,
+        level: 0,
+        bx: Box3 {
+            x: 0,
+            y: 0,
+            z: 0,
+            w: 16,
+            h: 16,
+            d: 1,
+        },
+        offset: 0,
+        stride: 0,
+        layer_stride: 0,
+        to_host: true,
+    };
+    dev.transfer(&t).unwrap();
+    let _armed = fuzz_common::arm("gpu", || "the transfers".into());
+    for bad in [
+        Transfer {
+            bx: Box3 {
+                x: 0xffff_fff8,
+                ..t.bx
+            },
+            ..t
+        },
+        Transfer {
+            bx: Box3 {
+                y: 1,
+                h: u32::MAX,
+                ..t.bx
+            },
+            ..t
+        },
+        Transfer {
+            bx: Box3 {
+                z: u32::MAX,
+                d: 2,
+                ..t.bx
+            },
+            ..t
+        },
+        Transfer {
+            offset: u64::MAX - 255,
+            ..t
+        },
+        Transfer {
+            offset: u64::MAX - 255,
+            to_host: false,
+            ..t
+        },
+    ] {
+        assert_eq!(dev.transfer(&bad), Err(22), "{bad:?}");
+    }
+    // A stride of the guest's, however large, with an offset that fits.
+    dev.transfer(&Transfer {
+        stride: u32::MAX,
+        layer_stride: u32::MAX,
+        ..t
+    })
+    .unwrap();
+    // The display's read of a rectangle that isn't in the texture.
+    let mut out = vec![0u8; 16];
+    assert_eq!(
+        dev.read_texture(res, (696, 4032, 4_014_142_217, 1_379_788_306), &mut out),
+        Err(22)
+    );
+}
+
+/// The decoder kept as many colour buffers, vertex elements and stream
+/// output targets as a command named: the draw's state has a bit for each
+/// of 32, and Gallium has 8, 32 and 4 of them.
+#[test]
+fn more_buffers_than_gallium_has_are_not_kept() {
+    use virgl::*;
+    let mut fb = vec![cmd0(SET_FRAMEBUFFER_STATE, 0, 42), 40, 0];
+    fb.extend([20; 40]);
+    let mut ve = vec![cmd0(CREATE_OBJECT, OBJ_VERTEX_ELEMENTS, 1 + 4 * 40), 1];
+    for _ in 0..40 {
+        ve.extend([0, 0, 0, 31]);
+    }
+    ve.extend([cmd0(BIND_OBJECT, OBJ_VERTEX_ELEMENTS, 1), 1]);
+    let mut so = vec![cmd0(SET_STREAMOUT_TARGETS, 0, 41), 0];
+    so.extend([7; 40]);
+    let draw = vec![cmd0(DRAW_VBO, 0, 12), 0, 3, 4, 0, 1, 0, 0, 0, 0, 0, !0, 0];
+    ran(&[
+        TEXTURE,
+        BUFFER,
+        Act::Submit(0, Names::scene(1, 2)),
+        Act::Submit(0, so),
+        Act::Submit(0, ve),
+        Act::Submit(0, draw.clone()),
+        Act::Submit(0, fb),
+        Act::Submit(0, draw),
+    ]);
+}
+
+/// A draw's count is the guest's: with stream output bound, the capture
+/// made a list of that many vertices before asking whether it could hold
+/// them, and the span of an indexed draw from index 0 to 2^32 - 1 wrapped.
+#[test]
+fn a_captured_draw_of_four_billion_vertices_captures_nothing() {
+    use virgl::*;
+    let vs = "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\n  0: MOV OUT[0], IN[0]\n  1: END\n";
+    let t = words(vs.as_bytes());
+    let mut c = vec![
+        cmd0(CREATE_OBJECT, OBJ_SHADER, 5 + 4 + 2 + t.len() as u32),
+        10,
+        0,
+        vs.len() as u32 + 1,
+        0,
+        1, // one stream output:
+        4, // 4 dwords a vertex in buffer 0,
+        0,
+        0,
+        0,
+        4 << 10, // which is register 0's four components
+        0,
+    ];
+    c.extend(t);
+    c.extend([cmd0(BIND_SHADER, 0, 2), 10, 0]);
+    c.extend([cmd0(CREATE_OBJECT, OBJ_STREAMOUT_TARGET, 4), 7, 2, 0, 96]);
+    c.extend([cmd0(SET_STREAMOUT_TARGETS, 0, 2), 0, 7]);
+    c.extend([cmd0(DRAW_VBO, 0, 12), 1, u32::MAX, 0, 0, u32::MAX]);
+    c.extend([0, 0, 0, 0, 0, !0, 0]);
+    // Indexed, by a buffer whose bytes are indices 0 and 255...
+    c.extend([cmd0(SET_INDEX_BUFFER, 0, 3), 2, 4, 0]);
+    c.extend([cmd0(DRAW_VBO, 0, 12), 0, 8, 0, 1, u32::MAX]);
+    c.extend([0, 0, 0, 0, 0, !0, 0]);
+    ran(&[
+        TEXTURE,
+        BUFFER,
+        Act::Submit(0, Names::scene(1, 2)),
+        // (2^32 - 1 as the buffer's first index.)
+        Act::Submit(
+            0,
+            vec![
+                cmd0(RESOURCE_INLINE_WRITE, 0, 13),
+                2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                8,
+                1,
+                1,
+                0xffff_ffff,
+                0,
+            ],
+        ),
+        Act::Submit(0, c),
+    ]);
+}
+
+/// Buffers were counted against a gigabyte and textures against nothing:
+/// each of these is 17 GiB of texels on the host's GPU, and a guest could
+/// have as many as it liked.
+#[test]
+fn textures_are_counted_against_a_budget() {
+    let dev = GpuDevice::new(Box::new(Recorder::new(false)), false);
+    let Act::Resource(small, bytes) = TEXTURE else {
+        unreachable!()
+    };
+    let huge = ResourceDesc {
+        target: 5, // a 2D array
+        width: 4096,
+        height: 4096,
+        array_size: 256,
+        last_level: 12,
+        ..small
+    };
+    assert_eq!(dev.create_resource(huge, MemBacking::new(0)), Err(22));
+    // 64 MiB each: a 2 GiB budget holds 32 of them and no more, until one
+    // is given back.
+    let big = ResourceDesc {
+        width: 4096,
+        height: 4096,
+        ..small
+    };
+    let mut made = Vec::new();
+    while let Ok(id) = dev.create_resource(big, MemBacking::new(0)) {
+        made.push(id);
+        assert!(made.len() <= 32, "a 33rd texture of 64 MiB");
+    }
+    assert_eq!(made.len(), 32);
+    dev.unref_resource(made[0]);
+    dev.create_resource(big, MemBacking::new(0)).unwrap();
+    dev.create_resource(small, MemBacking::new(bytes))
+        .unwrap_err();
 }

@@ -172,6 +172,7 @@ fn command(r: &mut Renderer, ctx: u32, cmd: u32, obj: u32, p: &[u32]) -> Result<
                 .as_chunks::<3>()
                 .0
                 .iter()
+                .take(32)
                 .map(|c| VertexBuffer {
                     stride: c[0],
                     offset: c[1],
@@ -324,11 +325,18 @@ fn command(r: &mut Renderer, ctx: u32, cmd: u32, obj: u32, p: &[u32]) -> Result<
             );
             let (src, sl) = (w(p, 13)?, w(p, 14)?);
             let (sx, sy, sz, sw, sh) = (w(p, 16)?, w(p, 17)?, w(p, 18)?, w(p, 19)?, w(p, 20)?);
+            // (A box may be flipped and may reach outside the texture,
+            // which GL clips: its far edge is wherever the sum lands.)
             let rect = |x: u32, y: u32, w: u32, h: u32| {
                 let (x, y) = (x.cast_signed(), y.cast_signed());
-                [x, y, x + w.cast_signed(), y + h.cast_signed()]
+                [
+                    x,
+                    y,
+                    x.saturating_add(w.cast_signed()),
+                    y.saturating_add(h.cast_signed()),
+                ]
             };
-            for z in 0..dd.max(1) {
+            for z in 0..r.blit_layers((src, sl, sz), (dst, dl, dz), dd) {
                 r.blit_layer(
                     src,
                     sl,
@@ -396,6 +404,11 @@ fn create_object(r: &mut Renderer, ctx: u32, obj: u32, p: &[u32]) -> Result<(), 
             let stage = w(p, 2)?;
             let offlen = w(p, 3)?;
             let nso = w(p, 5)? as usize;
+            // Gallium's `PIPE_MAX_SO_OUTPUTS` (a compute shader's word
+            // here is its memory size, read as none).
+            if stage != 5 && nso > 64 {
+                return Err(format!("{nso} stream outputs"));
+            }
             // Compute shaders carry their local memory size where others
             // carry the stream-output count.
             let skip = if stage == 5 || nso == 0 {
@@ -430,6 +443,9 @@ fn create_object(r: &mut Renderer, ctx: u32, obj: u32, p: &[u32]) -> Result<(), 
             } else {
                 (offlen & 0x7fff_ffff) as usize
             };
+            if total > super::renderer::MAX_SHADER_TEXT {
+                return Err(format!("a shader of {total} bytes"));
+            }
             let mut text = text;
             if !cont {
                 text.truncate(total.max(1));
@@ -444,11 +460,13 @@ fn create_object(r: &mut Renderer, ctx: u32, obj: u32, p: &[u32]) -> Result<(), 
                 so_stride,
             })
         }
+        // (Gallium's `PIPE_MAX_ATTRIBS` is 32: no more are read.)
         OBJ_VERTEX_ELEMENTS => Object::VertexElements(
             p[1..]
                 .as_chunks::<4>()
                 .0
                 .iter()
+                .take(32)
                 .map(|c| VertexElement {
                     offset: c[0],
                     divisor: c[1],
@@ -1113,6 +1131,49 @@ DCL CONST[0][0]
         let mut r = dev.inner.lock().unwrap();
         let text = r.shader_text(ctx, 10).unwrap();
         assert!(text.starts_with("VERT") && text.contains("END"));
+    }
+
+    /// A shader comes in pieces up to the length its first piece gives,
+    /// which was anything up to 2 GiB for each of any number of shaders.
+    #[test]
+    fn shader_text_is_counted_against_a_budget() {
+        let (dev, _, _) = device();
+        let ctx = dev.create_context();
+        let first = |handle: u32, total: u32| {
+            let mut c = vec![cmd0(CREATE_OBJECT, OBJ_SHADER, 6), handle, 0, total, 0, 0];
+            c.push(u32::from_le_bytes(*b"VERT"));
+            dev.submit(ctx, &c).unwrap();
+        };
+        let made = |handle| {
+            let mut r = dev.inner.lock().unwrap();
+            r.shader_text(ctx, handle).is_some()
+        };
+        first(1, 0x7fff_ffff);
+        assert!(!made(1), "a shader of 2 GiB");
+        // A megabyte each is 64 of them, until one is destroyed.
+        for h in 2..80 {
+            first(h, 1 << 20);
+        }
+        assert!(made(65) && !made(66) && !made(79));
+        dev.submit(ctx, &[cmd0(DESTROY_OBJECT, OBJ_SHADER, 1), 2])
+            .unwrap();
+        first(79, 1 << 20);
+        assert!(made(79));
+        // As many pieces as come are no more than was said would.
+        let mut more = vec![
+            cmd0(CREATE_OBJECT, OBJ_SHADER, 0xffff),
+            79,
+            0,
+            1 << 31,
+            0,
+            0,
+        ];
+        more.resize(0x1_0000, 0x2020_2020);
+        for _ in 0..5 {
+            dev.submit(ctx, &more).unwrap();
+        }
+        let mut r = dev.inner.lock().unwrap();
+        assert_eq!(r.shader_text(ctx, 79).unwrap().len(), 1 << 20);
     }
 
     #[test]

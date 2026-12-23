@@ -68,17 +68,18 @@ impl MemBacking {
 impl Backing for MemBacking {
     fn read(&self, off: u64, buf: &mut [u8]) {
         let v = self.0.lock().unwrap();
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = v.get(off as usize + i).copied().unwrap_or(0);
-        }
+        let from = usize::try_from(off).unwrap_or(usize::MAX).min(v.len());
+        let n = buf.len().min(v.len() - from);
+        buf[..n].copy_from_slice(&v[from..from + n]);
+        buf[n..].fill(0);
     }
+    /// What of `data` falls within the memory: it doesn't grow (as a
+    /// buffer object's pages don't).
     fn write(&self, off: u64, data: &[u8]) {
         let mut v = self.0.lock().unwrap();
-        let end = off as usize + data.len();
-        if v.len() < end {
-            v.resize(end, 0);
-        }
-        v[off as usize..end].copy_from_slice(data);
+        let from = usize::try_from(off).unwrap_or(usize::MAX).min(v.len());
+        let n = data.len().min(v.len() - from);
+        v[from..from + n].copy_from_slice(&data[..n]);
     }
 }
 

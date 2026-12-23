@@ -45,6 +45,39 @@ use super::{Backing, Box3, EINVAL, Errno, GpuBackend, ResourceDesc, Transfer, gl
 const MAX_BUFFER: u32 = 256 << 20;
 const MAX_BUFFER_BYTES: u64 = 1 << 30;
 
+/// The same for what else a guest makes by the command, none of which its
+/// own limits see: the texels of all its textures (as four bytes each,
+/// with their mipmaps and samples), one shader's text and all of them
+/// together, and how many objects, sub-contexts, linked programs and
+/// texel buffer views may exist at once.
+const MAX_TEXTURE_BYTES: u64 = 2 << 30;
+pub(crate) const MAX_SHADER_TEXT: usize = 1 << 20;
+const MAX_SHADER_BYTES: usize = 64 << 20;
+const MAX_OBJECTS: usize = 1 << 16;
+const MAX_SUB_CONTEXTS: usize = 256;
+const MAX_PROGRAMS: usize = 1024;
+const MAX_TBOS: usize = 256;
+
+/// What a texture of `desc` counts for against [`MAX_TEXTURE_BYTES`].
+fn texture_cost(desc: &ResourceDesc) -> u64 {
+    let texels = u64::from(desc.width)
+        * u64::from(desc.height.max(1))
+        * u64::from(desc.depth.max(1))
+        * u64::from(desc.array_size.max(1));
+    // (Dimensions are within the capset's by now: this can't overflow.)
+    let mips = if desc.last_level > 0 { 3 } else { 4 };
+    texels * 16 / mips * u64::from(desc.nr_samples.clamp(1, 16))
+}
+
+/// What `obj` counts for against [`MAX_SHADER_BYTES`]: a shader's text,
+/// all of it from when its first piece comes.
+fn shader_cost(obj: &Object) -> usize {
+    match obj {
+        Object::Shader(s) => s.total.max(s.text.len()),
+        _ => 0,
+    }
+}
+
 /// The host object behind a resource.
 enum Host {
     Buffer {
@@ -90,6 +123,12 @@ impl Resource {
         };
         (m(self.desc.width), m(self.desc.height), d)
     }
+}
+
+/// Whether `at..at + len` lies within `0..limit`, for numbers of the
+/// guest's.
+fn within(at: u32, len: u32, limit: u32) -> bool {
+    at.checked_add(len).is_some_and(|end| end <= limit)
 }
 
 /// A virgl state object, by handle (one namespace per sub-context, as in
@@ -361,6 +400,8 @@ pub struct Renderer {
     resources: FxMap<u32, Resource>,
     /// Bytes of buffer shadows held for the guest.
     buffer_bytes: u64,
+    texture_bytes: u64,
+    shader_bytes: usize,
     next_res: u32,
     contexts: FxMap<u32, Context>,
     next_ctx: u32,
@@ -586,6 +627,8 @@ impl Renderer {
             trace,
             resources: FxMap::default(),
             buffer_bytes: 0,
+            texture_bytes: 0,
+            shader_bytes: 0,
             next_res: 1,
             contexts: FxMap::default(),
             next_ctx: 1,
@@ -626,7 +669,17 @@ impl Renderer {
 
     /// Log `msg` (once per distinct message) to stderr.
     #[allow(clippy::needless_pass_by_value)]
-    pub(crate) fn warn(&mut self, msg: String) {
+    pub(crate) fn warn(&mut self, mut msg: String) {
+        // A message may quote what the guest sent: a few lines of it.
+        if msg.len() > 1024 {
+            msg.truncate(
+                (0..=1024)
+                    .rev()
+                    .find(|&i| msg.is_char_boundary(i))
+                    .unwrap_or(0),
+            );
+            msg.push_str("...");
+        }
         // Every message when tracing; else each distinct one once, up to 64.
         let fresh = self.warned.len() < 64 && self.warned.insert(msg.clone());
         if self.trace || fresh {
@@ -640,7 +693,12 @@ impl Renderer {
 
     pub(crate) fn create_context(&mut self) -> u32 {
         let id = self.next_ctx;
-        self.next_ctx += 1;
+        // (Wrapping would take billions of opens; a context is never
+        // given the id of one that lives.)
+        while {
+            self.next_ctx = self.next_ctx.checked_add(1).unwrap_or(1);
+            self.contexts.contains_key(&self.next_ctx)
+        } {}
         let mut c = Context::default();
         c.subs.insert(0, SubCtx::default());
         self.contexts.insert(id, c);
@@ -659,6 +717,8 @@ impl Renderer {
         for p in sub.programs.into_values().flatten() {
             self.backend.delete_program(p.gl);
         }
+        let text: usize = sub.objects.values().map(shader_cost).sum();
+        self.shader_bytes = self.shader_bytes.saturating_sub(text);
     }
 
     pub(crate) fn create_resource(
@@ -679,7 +739,11 @@ impl Renderer {
             } else {
                 desc.width <= max_2d && desc.height <= max_2d && desc.depth <= 1
             };
-            desc.width > 0 && dims && desc.array_size <= 256 && desc.last_level <= 12
+            desc.width > 0
+                && dims
+                && desc.array_size <= 256
+                && desc.last_level <= 12
+                && self.texture_bytes + texture_cost(&desc) <= MAX_TEXTURE_BYTES
         };
         if !ok {
             return Err(EINVAL);
@@ -736,6 +800,7 @@ impl Renderer {
                     .renderbuffer_storage(rb, samples, f.internal, desc.width, height);
                 Msaa { rb, dirty: false }
             });
+            self.texture_bytes += texture_cost(&desc);
             Host::Texture {
                 gl: tex,
                 gl_target: t,
@@ -749,7 +814,8 @@ impl Renderer {
             Host::None
         };
         let id = self.next_res;
-        self.next_res += 1;
+        // (Ids are never given twice: the last one is the last resource.)
+        self.next_res = self.next_res.checked_add(1).ok_or(EINVAL)?;
         if self.trace {
             eprintln!("nixvm gpu: resource {id} = {desc:?}");
         }
@@ -779,6 +845,7 @@ impl Renderer {
                     }
                 }
                 Host::Texture { gl, msaa, .. } => {
+                    self.texture_bytes = self.texture_bytes.saturating_sub(texture_cost(&r.desc));
                     self.backend.delete_texture(gl);
                     if let Some(m) = msaa {
                         self.backend.delete_renderbuffer(m.rb);
@@ -853,10 +920,11 @@ impl Renderer {
                 level,
                 None,
             ),
+            // (A cube has six faces: a layer past them names none.)
             gl::TEXTURE_CUBE_MAP => self.backend.framebuffer_texture(
                 fb_target,
                 attachment,
-                gl::TEXTURE_CUBE_MAP_POSITIVE_X + layer,
+                gl::TEXTURE_CUBE_MAP_POSITIVE_X + layer.min(5),
                 tex,
                 level,
                 None,
@@ -941,7 +1009,7 @@ impl Renderer {
                 version,
             } => {
                 let (x, w) = (bx.x as usize, bx.w as usize);
-                if x + w > shadow.len() {
+                if x.checked_add(w).is_none_or(|end| end > shadow.len()) {
                     return Err(EINVAL);
                 }
                 if t.to_host {
@@ -966,7 +1034,8 @@ impl Renderer {
                     return Err(EINVAL);
                 }
                 let (lw, lh, ld) = r.level_size(t.level);
-                if bx.x + bx.w > lw || bx.y + bx.h > lh || bx.z + bx.d.max(1) > ld.max(1) {
+                let depth = bx.d.max(1);
+                if !within(bx.x, bx.w, lw) || !within(bx.y, bx.h, lh) || !within(bx.z, depth, ld) {
                     return Err(EINVAL);
                 }
                 let bpp = fmt.bpp as usize;
@@ -977,14 +1046,25 @@ impl Renderer {
                     t.stride as usize
                 };
                 let lstride = if t.layer_stride == 0 {
-                    stride * lh as usize
+                    stride as u64 * u64::from(lh)
                 } else {
-                    t.layer_stride as usize
+                    u64::from(t.layer_stride)
                 };
+                // Where the last row ends in the backing: the offset and
+                // the strides are the guest's, and none of this may wrap.
+                let rows = u64::from(bx.h.saturating_sub(1)) * stride as u64 + row as u64;
+                if u64::from(depth - 1)
+                    .checked_mul(lstride)
+                    .and_then(|l| l.checked_add(rows))
+                    .and_then(|l| l.checked_add(t.offset))
+                    .is_none()
+                {
+                    return Err(EINVAL);
+                }
                 let backing = Arc::clone(&r.backing);
                 let mut px = vec![0u8; row * bx.h as usize];
-                for z in 0..bx.d.max(1) {
-                    let base = t.offset + u64::from(z) * lstride as u64;
+                for z in 0..depth {
+                    let base = t.offset + u64::from(z) * lstride;
                     if t.to_host {
                         for y in 0..bx.h as usize {
                             backing
@@ -1023,7 +1103,7 @@ impl Renderer {
                         // In a format/type GLES (and WebGL2) can always
                         // read, then packed to the resource's own layout.
                         let (rformat, rty, rbpp) = fmt.read_as();
-                        let mut read = vec![0u8; (bx.w * bx.h * rbpp) as usize];
+                        let mut read = vec![0u8; bx.w as usize * bx.h as usize * rbpp as usize];
                         self.backend.read_pixels(
                             bx.x as i32,
                             bx.y as i32,
@@ -1103,11 +1183,12 @@ impl Renderer {
             return Err(EINVAL);
         }
         let (lw, lh, _) = r.level_size(0);
+        if !within(x, w, lw) || !within(y, h, lh) {
+            return Err(EINVAL);
+        }
+        // (Within the level, so this is no more than its bytes.)
         let n = w as usize * h as usize * 4;
-        if x.checked_add(w).is_none_or(|e| e > lw)
-            || y.checked_add(h).is_none_or(|e| e > lh)
-            || out.len() < n
-        {
+        if out.len() < n {
             return Err(EINVAL);
         }
         if n == 0 {
@@ -1149,7 +1230,9 @@ impl Renderer {
     }
 
     pub(crate) fn create_sub_ctx(&mut self, ctx: u32, id: u32) {
-        if let Some(c) = self.contexts.get_mut(&ctx) {
+        if let Some(c) = self.contexts.get_mut(&ctx)
+            && (c.subs.len() < MAX_SUB_CONTEXTS || c.subs.contains_key(&id))
+        {
             c.subs.entry(id).or_default();
         }
     }
@@ -1167,7 +1250,9 @@ impl Renderer {
     }
 
     pub(crate) fn set_sub_ctx(&mut self, ctx: u32, id: u32) {
-        if let Some(c) = self.contexts.get_mut(&ctx) {
+        if let Some(c) = self.contexts.get_mut(&ctx)
+            && (c.subs.len() < MAX_SUB_CONTEXTS || c.subs.contains_key(&id))
+        {
             c.subs.entry(id).or_default();
             c.cur = id;
         }
@@ -1182,7 +1267,11 @@ impl Renderer {
             && more.total == 0
             && cur.text.len() < cur.total
         {
-            cur.text.extend_from_slice(&more.text);
+            // (No more of it than was said to be coming, which is what
+            // it was counted as.)
+            let room = cur.total - cur.text.len();
+            cur.text
+                .extend_from_slice(&more.text[..more.text.len().min(room)]);
             Self::finish_shader(cur);
             return;
         }
@@ -1190,10 +1279,19 @@ impl Renderer {
         if trace && !matches!(obj, Object::Shader(_)) {
             eprintln!("nixvm gpu: object {handle} = {obj:?}");
         }
+        // As many objects as a guest may have, and as much shader text.
+        let was = sub.objects.get(&handle).map(shader_cost);
+        let full = was.is_none() && sub.objects.len() >= MAX_OBJECTS;
+        let text = self.shader_bytes - was.unwrap_or(0) + shader_cost(&obj);
+        if full || text > MAX_SHADER_BYTES {
+            self.warn("too many objects, or too much shader text: one not made".into());
+            return;
+        }
+        self.shader_bytes = text;
         if let Object::Shader(s) = &mut obj {
             Self::finish_shader(s);
         }
-        sub.objects.insert(handle, obj);
+        self.sub(ctx).objects.insert(handle, obj);
     }
 
     fn finish_shader(s: &mut ShaderObj) {
@@ -1204,13 +1302,22 @@ impl Renderer {
         let text = String::from_utf8_lossy(&s.text[..end]);
         match tgsi::parse(&text) {
             Ok(sh) => s.parsed = Some(Arc::new(sh)),
-            Err(e) => s.error = Some(format!("{e}\n{text}")),
+            // (With where the text begins, not a second copy of it.)
+            Err(e) => {
+                let head: String = text.chars().take(512).collect();
+                s.error = Some(format!("{e}\n{head}"));
+            }
         }
     }
 
     pub(crate) fn destroy_object(&mut self, ctx: u32, handle: u32) {
+        let gone = self.sub(ctx).objects.remove(&handle);
+        self.shader_bytes = self
+            .shader_bytes
+            .saturating_sub(gone.as_ref().map_or(0, shader_cost));
         let sub = self.sub(ctx);
-        if let Some(Object::Shader(_)) = sub.objects.remove(&handle) {
+        sub.queries.remove(&handle);
+        if let Some(Object::Shader(_)) = gone {
             let dead: Vec<_> = sub
                 .programs
                 .keys()
@@ -1289,7 +1396,10 @@ impl Renderer {
         if stage < 6 {
             let sub = self.sub(ctx);
             for (i, h) in handles.iter().enumerate() {
-                if let Some(s) = sub.views[stage].get_mut(start + i) {
+                if let Some(s) = start
+                    .checked_add(i)
+                    .and_then(|at| sub.views[stage].get_mut(at))
+                {
                     *s = *h;
                 }
             }
@@ -1306,7 +1416,10 @@ impl Renderer {
         if stage < 6 {
             let sub = self.sub(ctx);
             for (i, h) in handles.iter().enumerate() {
-                if let Some(s) = sub.samplers[stage].get_mut(start + i) {
+                if let Some(s) = start
+                    .checked_add(i)
+                    .and_then(|at| sub.samplers[stage].get_mut(at))
+                {
                     *s = *h;
                 }
             }
@@ -1334,6 +1447,8 @@ impl Renderer {
     /// `SET_STREAMOUT_TARGETS`: the targets captures go to, by buffer;
     /// a target whose `append` bit is clear starts over at its beginning.
     pub(crate) fn set_streamout_targets(&mut self, ctx: u32, append: u32, handles: &[u32]) {
+        // Gallium has four stream output buffers (`PIPE_MAX_SO_BUFFERS`).
+        let handles = &handles[..handles.len().min(4)];
         let sub = self.sub(ctx);
         for (i, h) in handles.iter().enumerate() {
             if append & (1 << i) == 0
@@ -1347,6 +1462,10 @@ impl Renderer {
 
     /// `BEGIN_QUERY`: start counting (or timing).
     pub(crate) fn begin_query(&mut self, ctx: u32, handle: u32) {
+        // (Of a query there is: each one running is counted at every draw.)
+        if !matches!(self.sub(ctx).objects.get(&handle), Some(Object::Query(_))) {
+            return;
+        }
         let begin_ns = now_ns();
         self.sub(ctx).queries.insert(
             handle,
@@ -1597,6 +1716,14 @@ impl Renderer {
             (sub.shaders[0], sub.shaders[1], opts)
         };
         if !self.sub(ctx).programs.contains_key(&key) {
+            // The options are the guest's state: a guest that draws under
+            // ever new ones starts over, not a program more each time.
+            if self.sub(ctx).programs.len() >= MAX_PROGRAMS {
+                let old = std::mem::take(&mut self.sub(ctx).programs);
+                for p in old.into_values().flatten() {
+                    self.backend.delete_program(p.gl);
+                }
+            }
             let prog = self.link(ctx, &opts);
             self.sub(ctx).programs.insert(key, prog);
         }
@@ -1624,7 +1751,12 @@ impl Renderer {
         let p = match glsl::link(&vs, &fs, opts, &so) {
             Ok(p) => p,
             Err(e) => {
-                self.warn(format!("can't translate shaders: {e}\n{vs:#?}"));
+                // (The shader itself only when tracing: written out it
+                // is many times the text the guest sent.)
+                if self.trace {
+                    eprintln!("nixvm gpu: untranslated vertex shader: {vs:#?}");
+                }
+                self.warn(format!("can't translate shaders: {e}"));
                 return None;
             }
         };
@@ -1982,8 +2114,8 @@ impl Renderer {
         let prims = u64::from(prim_count(mode, info.count)) * u64::from(info.instance_count.max(1));
         let emitted = self.stream_out(ctx, info, opts, flip, &rs, &ucp, indices.as_ref());
         for q in self.sub(ctx).queries.values_mut() {
-            q.generated += prims;
-            q.emitted += emitted;
+            q.generated = q.generated.wrapping_add(prims);
+            q.emitted = q.emitted.wrapping_add(emitted);
         }
     }
 
@@ -2196,12 +2328,15 @@ impl Renderer {
         // The index buffer's offset already points at the draw's first
         // index (Mesa folds `start` into it, as virglrenderer reads it).
         let start = ib.offset as usize;
-        let len = info.count as usize * size;
         let Some(Host::Buffer { shadow, .. }) = self.resources.get(&ib.res).map(|r| &r.host) else {
             self.warn("indexed draw without an index buffer".into());
             return None;
         };
-        let Some(data) = shadow.get(start..start + len).map(<[u8]>::to_vec) else {
+        let range = (info.count as usize)
+            .checked_mul(size)
+            .and_then(|len| start.checked_add(len))
+            .and_then(|end| shadow.get(start..end));
+        let Some(data) = range.map(<[u8]>::to_vec) else {
             self.warn("index range outside the index buffer".into());
             return None;
         };
@@ -2236,6 +2371,13 @@ impl Renderer {
         if so.is_empty() {
             return 0;
         }
+        // More vertices than a capture of one word each could hold are
+        // none captured: the count is the guest's, and what follows is
+        // sized by it.
+        if info.count > MAX_BUFFER / 4 {
+            self.warn("stream output capture too large".into());
+            return 0;
+        }
         // The vertices the draw reads, in the order the primitives use them.
         let index_list: Vec<u32> = match indices {
             Some((data, ty)) => match *ty {
@@ -2253,7 +2395,7 @@ impl Renderer {
                     .map(|c| u32::from_ne_bytes(*c))
                     .collect(),
             },
-            None => (info.start..info.start + info.count).collect(),
+            None => (info.start..info.start.saturating_add(info.count)).collect(),
         };
         let restart = (info.indexed && info.primitive_restart).then_some(info.restart_index);
         let real = |i: &&u32| Some(**i) != restart;
@@ -2263,17 +2405,19 @@ impl Renderer {
         ) else {
             return 0;
         };
-        let span = hi - lo + 1;
         let instances = info.instance_count.max(1);
         let record: u32 = so.iter().map(|o| o.count).sum();
-        let Some(bytes) = (u64::from(span) * u64::from(instances) * u64::from(record) * 4)
-            .try_into()
-            .ok()
-            .filter(|&b: &usize| b > 0 && b <= MAX_BUFFER as usize)
+        // (Within `MAX_BUFFER`, so is every product of these below.)
+        let Some(bytes) = (u64::from(hi - lo) + 1)
+            .checked_mul(u64::from(instances))
+            .and_then(|n| n.checked_mul(u64::from(record) * 4))
+            .and_then(|b| usize::try_from(b).ok())
+            .filter(|&b| b > 0 && b <= MAX_BUFFER as usize)
         else {
             self.warn("stream output capture too large".into());
             return 0;
         };
+        let span = hi - lo + 1;
         // Capture pass.
         let xopts = glsl::Options { xfb: true, ..opts };
         if self.program(ctx, xopts).is_none() {
@@ -2314,10 +2458,10 @@ impl Renderer {
             if let Some(Object::StreamTarget(t)) = self.sub(ctx).objects.get(&h)
                 && so.iter().any(|o| o.buffer as usize == bi)
             {
-                dest.push((bi, strides[bi] * 4, *t));
+                dest.push((bi, strides[bi].saturating_mul(4), *t));
             }
         }
-        let prims = seq.len() / per_prim * instances as usize;
+        let prims = (seq.len() / per_prim).saturating_mul(instances as usize);
         let fit = dest
             .iter()
             .map(|(_, stride, t)| {
@@ -2325,7 +2469,7 @@ impl Renderer {
                 if *stride == 0 {
                     usize::MAX
                 } else {
-                    (room / (stride * per_prim as u32)) as usize
+                    (room / stride.saturating_mul(per_prim as u32)) as usize
                 }
             })
             .min()
@@ -2350,8 +2494,10 @@ impl Renderer {
             else {
                 continue;
             };
-            let base = (t.offset + t.filled) as usize;
-            let end = (base + verts * *stride as usize).min(shadow.len());
+            let base = t.offset as usize + t.filled as usize;
+            let end = base
+                .saturating_add(verts.saturating_mul(*stride as usize))
+                .min(shadow.len());
             for v in 0..verts {
                 let (inst, idx) = vert_bytes(v);
                 let rec = (inst * span + (idx - lo)) as usize * record as usize * 4;
@@ -2359,9 +2505,12 @@ impl Renderer {
                 for o in &so {
                     let n = o.count as usize * 4;
                     if o.buffer as usize == *bi {
-                        let at = base + v * *stride as usize + o.dst_offset as usize * 4;
+                        let at = v
+                            .saturating_mul(*stride as usize)
+                            .saturating_add(base)
+                            .saturating_add(o.dst_offset as usize * 4);
                         if let (Some(d), Some(s)) = (
-                            shadow.get_mut(at..at + n),
+                            shadow.get_mut(at..at.saturating_add(n)),
                             captured.get(rec + src_off..rec + src_off + n),
                         ) {
                             d.copy_from_slice(s);
@@ -2381,7 +2530,9 @@ impl Renderer {
         let sub = self.sub(ctx);
         for (bi, stride, _) in &dest {
             if let Some(Object::StreamTarget(t)) = sub.objects.get_mut(&targets[*bi]) {
-                t.filled += (verts as u32) * stride;
+                t.filled = t
+                    .filled
+                    .saturating_add((verts as u32).saturating_mul(*stride));
             }
         }
         fit as u64
@@ -2509,6 +2660,13 @@ impl Renderer {
             let tex = if let Some(t) = self.tbos.get(&key) {
                 t.gl
             } else {
+                // A view is a host texture, and which elements it shows
+                // is the guest's to vary: past so many, start over.
+                if self.tbos.len() >= MAX_TBOS {
+                    for (_, t) in std::mem::take(&mut self.tbos) {
+                        self.backend.delete_texture(t.gl);
+                    }
+                }
                 let t = self.backend.create_texture();
                 self.backend.bind_texture(gl::TEXTURE_2D, t);
                 self.backend
@@ -2564,8 +2722,9 @@ impl Renderer {
         sbox: Box3,
     ) {
         let src_buf = match self.resources.get(&src).map(|r| &r.host) {
-            Some(Host::Buffer { shadow, .. }) => shadow
-                .get(sbox.x as usize..(sbox.x + sbox.w) as usize)
+            Some(Host::Buffer { shadow, .. }) => (sbox.x as usize)
+                .checked_add(sbox.w as usize)
+                .and_then(|end| shadow.get(sbox.x as usize..end))
                 .map(<[u8]>::to_vec),
             _ => None,
         };
@@ -2580,8 +2739,10 @@ impl Renderer {
                 ..
             }) = self.resources.get_mut(&dst)
             {
-                let end = dx as usize + data.len();
-                if end <= shadow.len() {
+                if let Some(end) = (dx as usize)
+                    .checked_add(data.len())
+                    .filter(|end| *end <= shadow.len())
+                {
                     *version += 1;
                     shadow[dx as usize..end].copy_from_slice(&data);
                     let b = *b;
@@ -2600,7 +2761,24 @@ impl Renderer {
             Kind::DepthStencil => gl::DEPTH_BUFFER_BIT | gl::STENCIL_BUFFER_BIT,
             _ => gl::COLOR_BUFFER_BIT,
         };
-        for z in 0..sbox.d.max(1) {
+        // The boxes are the guest's: within both resources' levels, or
+        // nothing is copied (a depth of billions would be as many blits).
+        let depth = sbox.d.max(1);
+        let fits = |r: Option<&Resource>, level: u32, x: u32, y: u32, z: u32| {
+            r.filter(|r| level <= r.desc.last_level).is_some_and(|r| {
+                let (lw, lh, ld) = r.level_size(level);
+                within(x, sbox.w, lw) && within(y, sbox.h, lh) && within(z, depth, ld)
+            })
+        };
+        if !fits(self.resources.get(&src), src_level, sbox.x, sbox.y, sbox.z)
+            || !fits(self.resources.get(&dst), dst_level, dx, dy, dz)
+        {
+            self.warn(format!(
+                "copy of {sbox:?} of resource {src} to {dst} is outside them"
+            ));
+            return;
+        }
+        for z in 0..depth {
             self.blit_layer(
                 src,
                 src_level,
@@ -2624,6 +2802,27 @@ impl Renderer {
                 gl::NEAREST,
             );
         }
+    }
+
+    /// How many of the `depth` layers from `src_layer` and `dst_layer` on
+    /// a blit between two resources' levels has: none when a level or a
+    /// first layer isn't there.
+    pub(crate) fn blit_layers(
+        &self,
+        (src, src_level, src_layer): (u32, u32, u32),
+        (dst, dst_level, dst_layer): (u32, u32, u32),
+        depth: u32,
+    ) -> u32 {
+        let left = |res: u32, level: u32, layer: u32| {
+            self.resources
+                .get(&res)
+                .filter(|r| level <= r.desc.last_level)
+                .map_or(0, |r| r.level_size(level).2.saturating_sub(layer))
+        };
+        depth
+            .max(1)
+            .min(left(src, src_level, src_layer))
+            .min(left(dst, dst_level, dst_layer))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2714,7 +2913,7 @@ impl Renderer {
                 version,
             } => {
                 let (x, w) = (bx.x as usize, (bx.w as usize).min(data.len()));
-                if x + w <= shadow.len() {
+                if x.checked_add(w).is_some_and(|end| end <= shadow.len()) {
                     *version += 1;
                     shadow[x..x + w].copy_from_slice(&data[..w]);
                     let b = *b;
