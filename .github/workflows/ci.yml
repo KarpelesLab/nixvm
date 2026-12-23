@@ -270,6 +270,20 @@ jobs:
             exit 1
           fi
 
+      # `nixvm run` with no root named: the official Alpine image pulled by
+      # digest on first use (from Google's Docker Hub mirror), then started
+      # from its cached, checked root with nobody asked; a damaged root made
+      # again; `run`'s shares, time limit and software CPU.
+      - name: Run nixvm run on its default root
+        if: matrix.backend == 'kvm'
+        run: |
+          set -o pipefail
+          NIXVM_OCI_TESTS=1 cargo test --features oci,fetch --test cli_run -- --nocapture 2>&1 | tee cli.log
+          if grep -q 'skipping' cli.log; then
+            echo '::error::a nixvm run test skipped itself'
+            exit 1
+          fi
+
       # Real tools using every namespace at once find what targeted tests don't.
       - name: Run bubblewrap and util-linux in the VM
         if: matrix.backend == 'kvm'

@@ -929,7 +929,9 @@ fn default_root(
     _arch: Option<GuestArch>,
 ) -> Result<nixvm::sandbox::SandboxBuilder, String> {
     Err(
-        "no root given, and this nixvm was built without the `oci` and `fetch` features,          so it can't pull the default one (the official Alpine image): give --root <dir>          or a qcow2 root, or --empty-root for an empty one"
+        "no root given, and this nixvm was built without the `oci` and `fetch` features, \
+         so it can't pull the default one (the official Alpine image): give --root <dir> \
+         or a qcow2 root, or --empty-root for an empty one"
             .into(),
     )
 }

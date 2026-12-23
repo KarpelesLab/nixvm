@@ -1,6 +1,7 @@
 //! End-to-end: pull real images from Docker Hub and run them as `docker run`
 //! would — the image's command, environment, working directory and user,
-//! overridden the way `docker run`'s arguments do.
+//! overridden the way `docker run`'s arguments do — and start one from the
+//! flattened root the image cache keeps (`NIXVM_CACHE`, else `~/.nixvm`).
 //!
 //! These reach the network, so they're skipped unless `NIXVM_OCI_TESTS=1`
 //! (CI's kvm job sets it). To run them:
@@ -175,4 +176,54 @@ fn an_ubuntu_root_builds_and_runs() {
     let (code, out) = run(&mut vm);
     assert_eq!(code, 0, "{out}");
     assert!(out.starts_with("DISTRIB_ID=Ubuntu\napt"), "{out}");
+}
+
+/// A sandbox starts a registry image from the flattened root in the image
+/// cache: the first run pulls and flattens it there, the next asks nobody —
+/// the same digest at a registry that isn't there starts as well — and both
+/// see the same root.
+#[test]
+fn a_sandbox_starts_an_image_from_its_cached_root() {
+    use nixvm::sandbox::{Capture, Sandbox};
+    nixvm::env::Env::from_process().install();
+    if !enabled() {
+        return;
+    }
+    // The official Alpine image, from Google's mirror of Docker Hub.
+    let digest = nixvm::image::ALPINE.split('@').nth(1).unwrap();
+    let mirror = format!("mirror.gcr.io/library/alpine@{digest}");
+    let run = |name: &str| {
+        let out = Capture::new();
+        let outcome = Sandbox::builder()
+            .image(name)
+            .no_work_dir()
+            .command(["cat", "/etc/alpine-release"])
+            .stdout(out.writer())
+            .stderr(out.writer())
+            .build()
+            .execute()
+            .expect("run");
+        (outcome.exit_code, out.text())
+    };
+    let (code, first) = run(&mirror);
+    assert_eq!(code, 0, "{first}");
+    assert!(first.starts_with("3.22."), "{first}");
+    let cache = nixvm::image::ImageStore::default_location();
+    let cached = nixvm::image::cached_image_platform(&mirror, arch().into(), cache.root())
+        .unwrap()
+        .expect("the root is in the cache, whole");
+    assert!(cached.path.starts_with(cache.root()), "{cached:?}");
+    assert!(cached.path.is_file(), "{cached:?}");
+    assert!(
+        nixvm::image::cached_roots(cache.root())
+            .unwrap()
+            .iter()
+            .any(|r| r.whole
+                && r.path == cached.path
+                && r.names.iter().any(|n| n.contains(&mirror))),
+        "listed under the name it was pulled as"
+    );
+    // Nobody answers at this name: the image is found by its digest.
+    let (code, again) = run(&format!("127.0.0.1:1/library/alpine@{digest}"));
+    assert_eq!((code, again), (0, first));
 }
