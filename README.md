@@ -971,6 +971,32 @@ unless it installs settings of its own (`Env::new().with("NIXVM_TRACE", "1")`).
   (`SIOCOUTQ`; `getsockopt(SO_NWRITE)` on macOS) to see what the peer hasn't
   acknowledged yet, which a guest's lingering `close` waits for.
 
+## Fuzzing
+
+The guest is the adversary, so the syscall engine is fuzzed.
+[`tests/fuzz_syscalls.rs`](tests/fuzz_syscalls.rs) boots the real kernel under a
+scripted vCPU that executes no instructions: it issues generated system calls and
+faults for several tasks, with hostile pointers, lengths and structures, on the
+x86-64, aarch64, i386 and ARM32 tables and with the console devices attached. The
+host must not panic (a debug build checks arithmetic overflow), size an allocation
+by a number from the guest, or hang. `cargo test` runs 400 cases of each from a
+fixed seed, in a few seconds. A long run takes a seed from the clock and prints it:
+
+```sh
+NIXVM_FUZZ_SECS=300 NIXVM_FUZZ_ALLOC_REFUSE=1 cargo test --test fuzz_syscalls -- --nocapture
+```
+
+A failure prints its seed and the calls that reproduce it, minimized, as the body
+of a regression test; the other knobs (`NIXVM_FUZZ_SEED`, `NIXVM_FUZZ_CASES`,
+`NIXVM_FUZZ_KEEP_GOING`, ...) are listed at the top of the file.
+`NIXVM_FUZZ_ALLOC_REFUSE` fails an allocation over the fuzzers' cap instead of
+stopping the run at it, which a long run needs while one finding is open: a
+write or send to a socket or to standard output stages the whole buffer in host
+memory. A release build makes about five times the calls a second and finds
+panics, but not the overflows a debug build checks for. Only the syscall
+surface is fuzzed so far: not the ELF and Mach-O loaders, the snapshot reader, the
+image and filesystem parsers, or the device protocols.
+
 ## Limits and isolation
 
 A guest can't exhaust the host: file data in guest memory, tasks, open files, guest RAM
