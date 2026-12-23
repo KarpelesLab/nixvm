@@ -1016,3 +1016,26 @@ fn rt_sigreturn_takes_a_stack_pointer_at_the_top_of_the_address_space() {
         }
     }
 }
+
+const E2BIG: i64 = -7;
+
+/// `clone3` read its arguments field by field and took what it couldn't read
+/// for zeros: with an unreadable `clone_args` it was a `fork` (and at the top
+/// of the address space the field addresses overflowed). EFAULT, and E2BIG
+/// for a size over a page, as `copy_clone_args_from_user` answers.
+#[test]
+fn clone3_answers_efault_for_arguments_it_cannot_read() {
+    for cfg in [X64, A64] {
+        for at in [0xffff_ffff_ffff_fff7, WILD, HOLE, 0] {
+            assert_eq!(one(cfg, "Clone3", [at, 64, 0, 0, 0, 0]), EFAULT, "{at:#x}");
+        }
+        assert_eq!(one(cfg, "Clone3", [SCRATCH, 4097, 0, 0, 0, 0]), E2BIG);
+        assert_eq!(one(cfg, "Clone3", [SCRATCH, 63, 0, 0, 0, 0]), EINVAL);
+        // (And it still forks: the child is task 1, PID 2.)
+        let r = took(
+            cfg,
+            &[sys(cfg, "Clone3", [SCRATCH, 64, 0, 0, 0, 0]).poke(SCRATCH, &[0; 88])],
+        );
+        assert!(r.contains(&2), "{r:?}");
+    }
+}

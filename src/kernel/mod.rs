@@ -8619,14 +8619,25 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> i64 {
         // The struct is versioned by size: 64 bytes (v0) through 88 (with the
-        // set_tid/cgroup fields). A short size is malformed (EINVAL).
+        // set_tid/cgroup fields). A short size is malformed (EINVAL), one
+        // over a page too big (E2BIG), as `copy_clone_args_from_user` has it.
+        if size > PAGE_SIZE {
+            return err(Errno::E2BIG);
+        }
         if size < 64 {
             return err(Errno::EINVAL);
         }
+        // One that can't be read is EFAULT: read as zeros, it was a `fork`.
+        let Ok(raw) = mem.read_vec(args_ptr, size.min(88) as usize) else {
+            return err(Errno::EFAULT);
+        };
         // struct clone_args: flags@0, pidfd@8, child_tid@16, parent_tid@24,
         // exit_signal@32, stack@40, stack_size@48, tls@56, set_tid@64,
         // set_tid_size@72, cgroup@80.
-        let rd = |off: u64| mem.read_u64(args_ptr + off).unwrap_or(0);
+        let rd = |off: usize| {
+            raw.get(off..off + 8)
+                .map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
+        };
         let flags = rd(0);
         let pidfd_ptr = rd(8);
         let child_tid = rd(16);
