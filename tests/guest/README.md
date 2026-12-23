@@ -38,6 +38,13 @@ the limits of `/proc/sys/fs/inotify`, which it lowers for a moment and puts back
 `userns_caps` and `sandbox_fs` run as anyone, making their own user namespaces;
 as root `userns_caps` also checks how dropping uid 0 drops capabilities, so CI
 runs both as root on the runner, and they're worth running as an ordinary user too.
+`pauth` checks arm64 pointer authentication (a process's keys across `fork`,
+threads and `execve`, `prctl`'s `PR_PAC_*`, the ptrace regsets, a failed
+authentication's `SIGILL`, a return address changed under a function built
+with `pac-ret`): on a CPU without it, or one the process isn't told of, it
+checks that the kernel says so instead, and `./pauth told` prints which; on
+other architectures it only prints `PASS`. `snap_pauth` is the snapshot
+tests' program with keys (tests/snapshot_arm).
 `attacks.c` isn't a pass/fail
 program: the Rust test checks that each thing it tries is contained.
 `protect.c` isn't a Linux program either: it checks `Passthrough::protect` in a

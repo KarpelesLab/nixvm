@@ -32,7 +32,13 @@ use super::{Boot, Out, restore_and_run_with, setup_env, wait_ready};
 const PROGRAMS: &[&str] = &["snap_basic", "snap_threads", "snap_block", "snap_cpu"];
 
 /// The guests built for aarch64 only (they make 64-bit calls by number).
-const AARCH64_PROGRAMS: &[&str] = &["snap_futex", "snap_notify", "snap_sound", "snap_term"];
+const AARCH64_PROGRAMS: &[&str] = &[
+    "snap_futex",
+    "snap_notify",
+    "snap_sound",
+    "snap_term",
+    "snap_pauth",
+];
 
 /// Whether `cc --version` runs.
 fn runs(cc: &str) -> bool {
@@ -534,6 +540,133 @@ fn an_aarch64_restore_names_the_features_it_would_lack() {
         .force(true);
     let (code, _) = restore_and_run_with(&snap, opts);
     assert_eq!(code, 7);
+}
+
+/// What `snap_pauth` prints after `ready` with keys: it returned through
+/// the frames it signed, every key signs as before (one is off: three of
+/// the four address keys sign), and its child's do.
+const PAUTH_LINES: &str = "returned=1 same=1 signing=3 enabled=0xb\n\
+     child: same=1 signing=3 enabled=0xb\n\
+     child exited 5\n";
+
+/// A Linux task's pointer-authentication keys are in its snapshot, with the
+/// address keys it turned off: restored on rsemu's core it returns through
+/// the frames it had signed and signs as before. A CPU that can't give a
+/// task its keys doesn't get it: the restore is refused for the features
+/// the guest was told of, and forced, for the keys. A task without keys
+/// (every one an older nixvm wrote, and those of a guest told of none) has
+/// none in its image and restores as before.
+#[test]
+fn an_aarch64_task_keeps_its_pointer_authentication_keys() {
+    use nixvm::vcpu::CpuFeatures;
+    /// rsemu's core, its guests told of the pointer authentication it has
+    /// (QARMA5 with `FEAT_FPACCOMBINE`, and the generic key) on top of the
+    /// CPU these tests tell every guest of.
+    struct Signing(Box<dyn Backend>);
+    impl Backend for Signing {
+        fn name(&self) -> &'static str {
+            "rsemu"
+        }
+        fn guest_arch(&self) -> Arch {
+            Arch::Aarch64
+        }
+        fn new_vcpu(&self, e: u64, s: u64) -> Result<Box<dyn nixvm::vcpu::Vcpu>, VcpuError> {
+            self.0.new_vcpu(e, s)
+        }
+        fn cpu_features(&self) -> CpuFeatures {
+            let mut told = self.0.cpu_features();
+            told.id_aa64isar1 |= 5 << 4 | 1 << 24;
+            told
+        }
+        fn pauth(&self) -> bool {
+            true
+        }
+    }
+    let signing = || -> Box<dyn Backend> { Box::new(Signing(backend("rsemu").unwrap())) };
+    let Some(dir) = built_aarch64() else { return };
+    let elf = std::fs::read(dir.join("snap_pauth")).unwrap();
+    let (hwcap, _) = signing().cpu_features().hwcaps();
+    assert_eq!(hwcap >> 30 & 0b11, 0b11, "paca and pacg");
+
+    // Uninterrupted, then from a snapshot.
+    let (code, full) = run_plain(&elf, signing(), 1);
+    assert_eq!(
+        (code, full.as_str()),
+        (7, format!("ready\n{PAUTH_LINES}").as_str())
+    );
+    let (snap, _) = snapshot_at_ready(&elf, signing(), 1);
+    let tasks = super::machine(&snap).tasks;
+    assert_eq!(tasks.len(), 2, "the program and its child");
+    for t in &tasks {
+        let keys = t.cpu.pauth.as_ref().expect("a task with keys");
+        assert_eq!(keys.len(), 11, "five keys and the disabled ones");
+        assert_eq!(keys[10], 0b0100, "the A data key is off");
+        assert_eq!(
+            keys,
+            tasks[0].cpu.pauth.as_ref().unwrap(),
+            "a fork's are its parent's"
+        );
+        assert!(keys[..10].iter().all(|&half| half != 0));
+    }
+    for n in [1, 2] {
+        let opts = RestoreOptions::default().backend(signing()).ncpus(n);
+        let (code, out) = restore_and_run_with(&snap, opts);
+        assert_eq!(
+            (code, out.as_str()),
+            (7, PAUTH_LINES),
+            "restored on {n} CPU"
+        );
+    }
+
+    // The same core, its guests told of no pointer authentication: not the
+    // CPU this guest saw. Forced, the core takes the keys all the same.
+    let err = Kernel::restore(
+        &snap[..],
+        RestoreOptions::default().backend(backend("rsemu").unwrap()),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, SnapshotError::Incompatible(m)
+            if m.contains("ID_AA64ISAR1_EL1.APA") && m.contains("ID_AA64ISAR1_EL1.GPA")),
+        "{err}"
+    );
+    let opts = RestoreOptions::default()
+        .backend(backend("rsemu").unwrap())
+        .force(true);
+    let (code, out) = restore_and_run_with(&snap, opts);
+    assert_eq!((code, out.as_str()), (7, PAUTH_LINES));
+
+    // The hypervisor's CPU signs with another algorithm (and nixvm gives
+    // its Linux guests no keys): refused, and forced, refused for the keys.
+    if let Some(hvf) = backend("hvf") {
+        let err = Kernel::restore(&snap[..], RestoreOptions::default().backend(hvf)).unwrap_err();
+        assert!(
+            matches!(&err, SnapshotError::Incompatible(m) if m.contains("ID_AA64ISAR1_EL1.APA")),
+            "{err}"
+        );
+        let opts = RestoreOptions::default()
+            .backend(backend("hvf").unwrap())
+            .force(true);
+        let err = Kernel::restore(&snap[..], opts).unwrap_err();
+        assert!(
+            matches!(&err, SnapshotError::Incompatible(m)
+                if m.contains("pointer-authentication keys") && m.contains("hvf")),
+            "{err}"
+        );
+    }
+
+    // A guest told of none has no keys: none in its image (as in every
+    // snapshot from before they were kept), and it restores anywhere.
+    for from in backends() {
+        let (snap, _) = snapshot_at_ready(&elf, backend(from).unwrap(), 1);
+        let tasks = super::machine(&snap).tasks;
+        assert!(tasks.iter().all(|t| t.cpu.pauth.is_none()), "{from}");
+        for to in backends() {
+            let opts = RestoreOptions::default().backend(backend(to).unwrap());
+            let (code, out) = restore_and_run_with(&snap, opts);
+            assert_eq!((code, out.as_str()), (7, "no keys\n"), "{from} -> {to}");
+        }
+    }
 }
 
 /// Stopping an aarch64 or armv7 machine for a snapshot over and over, and

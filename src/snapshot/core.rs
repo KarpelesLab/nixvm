@@ -56,6 +56,15 @@ const NT_386_TLS: u32 = 0x200;
 const NT_X86_XSTATE: u32 = 0x202;
 const NT_X86_XSAVE_LAYOUT: u32 = 0x205;
 const NT_ARM_TLS: u32 = 0x401;
+/// `struct user_pac_mask`: the bits of a signed pointer its code is in
+/// (data pointers', then instruction pointers'), which a debugger strips
+/// return addresses with; and the address keys a task has enabled
+/// (`PR_PAC_AP*KEY` bits).
+const NT_ARM_PAC_MASK: u32 = 0x406;
+const NT_ARM_PAC_ENABLED_KEYS: u32 = 0x40a;
+/// A Linux task's code: bits 54 to 48, between its 48-bit address and its
+/// tag byte (`ptrauth_user_pac_mask`).
+const PAC_MASK: u64 = 0x007f_0000_0000_0000;
 
 /// `AT_SYSINFO_EHDR`: where the vDSO is.
 const AT_SYSINFO_EHDR: u64 = 33;
@@ -878,7 +887,9 @@ fn x86_fp_notes(
 }
 
 /// An aarch64 thread's `NT_PRFPREG` (`struct user_fpsimd_state`) and
-/// `NT_ARM_TLS`, and whether there's the first.
+/// `NT_ARM_TLS`, and whether there's the first; then, for a task with
+/// pointer-authentication keys ([`img::CpuImage::pauth`]), `NT_ARM_PAC_MASK`
+/// and `NT_ARM_PAC_ENABLED_KEYS` (not the keys).
 fn a64_fp_notes(t: &img::TaskImage) -> Result<(Vec<u8>, bool), CoreError> {
     let mut out = Vec::new();
     // A snapshot's is the signal frame's order: FPSR, FPCR, V0-V31.
@@ -894,6 +905,18 @@ fn a64_fp_notes(t: &img::TaskImage) -> Result<(Vec<u8>, bool), CoreError> {
         note(&mut out, "CORE", NT_PRFPREG, &d);
     }
     note(&mut out, "LINUX", NT_ARM_TLS, &t.cpu.tpidr.to_le_bytes());
+    if let Some(keys) = &t.cpu.pauth {
+        let mask = PAC_MASK.to_le_bytes();
+        note(&mut out, "LINUX", NT_ARM_PAC_MASK, &[mask, mask].concat());
+        let off = keys.get(10).copied().unwrap_or(0);
+        let enabled = !off & 0xf;
+        note(
+            &mut out,
+            "LINUX",
+            NT_ARM_PAC_ENABLED_KEYS,
+            &enabled.to_le_bytes(),
+        );
+    }
     Ok((out, !f.is_empty()))
 }
 
@@ -2164,5 +2187,31 @@ mod tests {
         assert_eq!(fp.len(), 528);
         assert_eq!((fp[7 * 16], fp[512], fp[516]), (0x77, 0x11, 0x22));
         assert_eq!(u64_at(elf.note(NT_ARM_TLS), 0), 0x7003);
+
+        // With pointer-authentication keys: where a pointer's code is, for
+        // a debugger to strip return addresses with, and which address
+        // keys are on (here all but `APDAKey`). Not the keys themselves.
+        let mut keys = vec![0x1111_u64; 10];
+        keys.push(0b0100);
+        for t in &mut s.machine.tasks {
+            t.cpu.pauth = Some(keys.clone());
+        }
+        let (_, elf) = s.core(&CoreOptions::new()).unwrap();
+        let per_thread = [
+            NT_PRFPREG,
+            NT_ARM_TLS,
+            NT_ARM_PAC_MASK,
+            NT_ARM_PAC_ENABLED_KEYS,
+        ];
+        assert_eq!(elf.note_types()[5..9], per_thread);
+        assert_eq!(elf.note_types()[10..], per_thread);
+        let mask = elf.note(NT_ARM_PAC_MASK);
+        assert_eq!(mask.len(), 16);
+        assert_eq!(
+            (u64_at(mask, 0), u64_at(mask, 8)),
+            (0x007f_0000_0000_0000, 0x007f_0000_0000_0000)
+        );
+        let enabled = elf.note(NT_ARM_PAC_ENABLED_KEYS);
+        assert_eq!((enabled.len(), u64_at(enabled, 0)), (8, 0b1011));
     }
 }

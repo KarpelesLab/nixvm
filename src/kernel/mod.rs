@@ -64,6 +64,7 @@ mod nvidia;
 mod orphan;
 mod pagecache;
 pub(crate) mod path;
+mod pauth;
 mod perm;
 mod pidns;
 mod poll;
@@ -7008,7 +7009,10 @@ impl Kernel {
             }
             Sysno::Getrlimit => self.sys_prlimit64(sh, cx, 0, args[0], 0, args[1], mem),
             Sysno::Setrlimit => self.sys_prlimit64(sh, cx, 0, args[0], args[1], 0, mem),
-            Sysno::Prctl => self.sys_prctl(cx, args, mem),
+            Sysno::Prctl => match Self::prctl_pauth(args, vcpu) {
+                Some(r) => r,
+                None => self.sys_prctl(cx, args, mem),
+            },
             // getpriority returns the kernel ABI value 20 - nice (glibc converts
             // it back to the nice value); setpriority records the nice.
             Sysno::Getpriority => self.sys_getpriority(sh, cx, args[0], args[1]),
@@ -8070,6 +8074,8 @@ impl Kernel {
         }
         let arm32 = img.abi32 == Some(crate::abi::Abi32::Arm);
         cx.cur.auxv = Self::saved_auxv(mem, img.stack_pointer);
+        // A 64-bit program's pointer-authentication keys are new ones.
+        Self::pauth_start(vcpu, &cx.cur, &cx.cur.auxv, !arm32 && !img.compat32);
         cx.cur.sigtramp = 0;
         let mid = page_down(img.program_break + (img.stack_bottom - img.program_break) / 2);
         mem.heap = crate::vcpu::mem::Heap::new(img.program_break, mid);
@@ -8126,7 +8132,10 @@ impl Kernel {
             // runc set for `linux/arm` (`uname -m` then says `armv8l`).
             info.personality = PER_LINUX32;
         }
-        Self::saved_auxv(mem, vcpu.sp())
+        let auxv = Self::saved_auxv(mem, vcpu.sp());
+        // A 64-bit program's pointer-authentication keys.
+        Self::pauth_start(vcpu, info, &auxv, !mem.ia32() && !mem.arm32());
+        auxv
     }
 
     /// The auxiliary vector a program was started with (`/proc/self/auxv`):

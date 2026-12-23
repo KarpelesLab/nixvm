@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use nixvm::abi::Arch;
 use nixvm::fs::{DevFs, MountTable, Overlay, Passthrough, ProcFs, SysFs, TmpFs};
 use nixvm::kernel::Kernel;
-use nixvm::loader::{ProcessSpec, interp_path, load_dynamic, load_static};
+use nixvm::loader::{ProcessSpec, interp_path, load_dynamic_for_cpu, load_static_for_cpu};
 use nixvm::vcpu::GuestMemory;
 use nixvm::vcpu::mem::PAGE_SIZE;
 
@@ -85,15 +85,21 @@ fn main() {
     mem.set_guest_arch(Arch::Aarch64)
         .expect("a fresh pool takes any format");
     let spec = ProcessSpec::new(argv, envp);
+    // Hardware (HVF, in a codesigned build with the `hvf` feature) when there is
+    // some, the interpreter otherwise or with NIXVM_INTERP=1. Chosen before
+    // the program is loaded: its hwcaps describe the CPU it runs on, as
+    // those of the programs it execs and `/proc/cpuinfo` do.
+    let backend = nixvm::vcpu::select(Arch::Aarch64).unwrap();
+    let cpu = backend.cpu_features();
     let loaded = if let Some(interp) = interp_path(&elf) {
         eprintln!("run-elf: dynamic executable, interpreter {interp}");
         let Some(interp_elf) = mounts.read_file(&interp) else {
             eprintln!("run-elf: interpreter {interp} not found in the root");
             std::process::exit(1);
         };
-        load_dynamic(&mut mem, &elf, &interp_elf, &spec)
+        load_dynamic_for_cpu(&mut mem, &elf, &interp_elf, &spec, &cpu)
     } else {
-        load_static(&mut mem, &elf, &spec)
+        load_static_for_cpu(&mut mem, &elf, &spec, &cpu)
     };
     let img = match loaded {
         Ok(i) => i,
@@ -109,13 +115,12 @@ fn main() {
 
     let mid = page_down(img.program_break + (img.stack_bottom - img.program_break) / 2);
 
-    // Hardware (HVF, in a codesigned build with the `hvf` feature) when there is
-    // some, the interpreter otherwise or with NIXVM_INTERP=1.
-    let backend = nixvm::vcpu::select(Arch::Aarch64).unwrap();
     eprintln!("run-elf: backend {}", backend.name());
     let vcpu = backend.new_vcpu(img.entry, img.stack_pointer).unwrap();
 
     let mut kernel = Kernel::new(Arch::Aarch64, mounts);
+    kernel.set_cpu_features(cpu);
+    kernel.set_guest_cpu(backend.name(), backend.guest_cpu());
     kernel.set_notice_sink(nixvm::kernel::notice::stderr_sink());
     // `/proc/self/exe`: the program as the guest sees it, when it's in the
     // guest's root (as the conformance programs are).

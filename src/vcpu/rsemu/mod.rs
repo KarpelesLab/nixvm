@@ -214,22 +214,15 @@ impl Backend for RsemuBackend {
     }
 }
 
-/// The core: every user extension rsemu implements, pointer authentication
-/// (FEAT_PAuth with QARMA5, FEAT_PAuth2, FEAT_FPAC) among them. Its keys are
-/// off until a task is given some ([`Vcpu::set_pauth`]), so `PACIASP` and the
-/// other hint-space forms are the no-ops they are on a CPU without it.
+/// The core, and the CPU a guest is told of: every user extension rsemu
+/// implements, pointer authentication (FEAT_PAuth with QARMA5, FEAT_PAuth2,
+/// FEAT_FPAC, FEAT_FPACCOMBINE) among them. Its keys are off until a task
+/// is given some ([`Vcpu::set_pauth`]: a Linux program told of `paca` at
+/// its `execve`, a Darwin one by its personality), so until then `PACIASP`
+/// and the other hint-space forms are the no-ops they are on a CPU without
+/// it.
 fn part() -> Config {
     Config::max()
-}
-
-/// The CPU a guest is told of: [`part`] without pointer authentication,
-/// which nixvm's Linux personality doesn't offer (a process gets no keys,
-/// so its `AT_HWCAP` has no `paca`/`pacg` and `ID_AA64ISAR1_EL1` reads
-/// without them, as on a kernel booted with `arm64.nopauth`).
-fn advertised() -> Config {
-    let mut cfg = part();
-    cfg.features.pauth = false;
-    cfg
 }
 
 /// How far the core's address authentication goes
@@ -321,7 +314,12 @@ pub(crate) fn features() -> CpuFeatures {
     if crate::env::var("NIXVM_CPU").as_deref() == Some("baseline") {
         return CpuFeatures::BASELINE;
     }
-    let cfg = advertised();
+    told(&part())
+}
+
+/// What a guest reads of `cfg`: its ID registers, and the hardware
+/// capabilities they stand for.
+fn told(cfg: &Config) -> CpuFeatures {
     CpuFeatures {
         id_aa64isar1: cfg.id_aa64isar1(),
         ..CpuFeatures::new(cfg.midr, cfg.id_aa64pfr0(), cfg.id_aa64isar0())
@@ -1191,11 +1189,10 @@ mod tests {
         assert_eq!(vcpu.reg(5), model.id_aa64isar1);
         if model != CpuFeatures::BASELINE {
             assert_eq!(model.id_aa64isar0, part().id_aa64isar0());
-            assert_eq!(model.id_aa64isar1, advertised().id_aa64isar1());
+            assert_eq!(model.id_aa64isar1, part().id_aa64isar1());
             let (hwcap, _) = model.hwcaps();
-            assert_eq!(hwcap & (0b11 << 30), 0, "no paca, no pacg");
-            let (hwcap, _) = model.hwcaps();
-            for bit in [3, 4, 5, 6, 9, 10, 17, 20, 21] {
+            // paca and pacg among them: a program told of them gets keys.
+            for bit in [3, 4, 5, 6, 9, 10, 17, 20, 21, 30, 31] {
                 assert_ne!(hwcap & (1 << bit), 0, "hwcap bit {bit}");
             }
         }
@@ -1293,26 +1290,36 @@ mod tests {
     }
 
     /// A guest told of the core's pointer authentication can't go on where
-    /// there is none: a snapshot records the features its guest could see,
-    /// and a restore compares them with the restoring CPU's
-    /// (`features::aarch64_missing`). Today's Linux guests are told of none
-    /// ([`advertised`]), so their snapshots restore on either.
+    /// there is none, or where the algorithm is another: a snapshot records
+    /// the features its guest could see, and a restore compares them with
+    /// the restoring CPU's (`features::aarch64_missing`).
     #[test]
     fn a_guest_told_of_pointer_authentication_is_refused_where_there_is_none() {
         use crate::vcpu::features::aarch64_missing;
-        let cfg = part();
-        let told = CpuFeatures {
-            id_aa64isar1: cfg.id_aa64isar1(),
-            ..CpuFeatures::new(cfg.midr, cfg.id_aa64pfr0(), cfg.id_aa64isar0())
-        };
+        let told = super::told(&part());
+        assert_eq!(told, features());
         let (hwcap, _) = told.hwcaps();
         assert_eq!(hwcap >> 30 & 0b11, 0b11, "paca and pacg");
         assert_eq!(told.id_aa64isar1 >> 4 & 0xf, u64::from(pauth_level()));
-        let cfg = advertised();
-        let hidden = CpuFeatures {
-            id_aa64isar1: cfg.id_aa64isar1(),
-            ..CpuFeatures::new(cfg.midr, cfg.id_aa64pfr0(), cfg.id_aa64isar0())
+        // The same CPU without (a kernel booted with `arm64.nopauth`).
+        let mut cfg = part();
+        cfg.features.pauth = false;
+        let hidden = super::told(&cfg);
+        assert_eq!(hidden.hwcaps().0 >> 30 & 0b11, 0);
+        // One that authenticates with an algorithm of its own (`API`,
+        // `GPI`: Apple's cores), whose codes aren't this core's.
+        let other = CpuFeatures {
+            id_aa64isar1: hidden.id_aa64isar1 | 5 << 8 | 1 << 28,
+            ..hidden
         };
+        assert_eq!(
+            aarch64_missing(&told, &other),
+            aarch64_missing(&told, &hidden)
+        );
+        // The portable model has none either.
+        let portable = aarch64_missing(&told, &CpuFeatures::BASELINE);
+        assert!(portable.iter().any(|f| f.contains("ID_AA64ISAR1_EL1.APA")));
+        assert_eq!(CpuFeatures::BASELINE.hwcaps().0 >> 30 & 0b11, 0);
         let missing = aarch64_missing(&told, &hidden);
         for field in ["ID_AA64ISAR1_EL1.APA", "ID_AA64ISAR1_EL1.GPA"] {
             assert!(

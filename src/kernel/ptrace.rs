@@ -91,6 +91,7 @@ const NT_ARM_SYSTEM_CALL: u64 = 0x404;
 /// An ARM task's VFP registers (`struct user_vfp`), and its `TPIDRURO`.
 const NT_ARM_VFP: u64 = 0x400;
 const NT_ARM_TLS: u64 = 0x401;
+use super::pauth::{NT_ARM_PAC_ENABLED_KEYS, NT_ARM_PAC_MASK, regset, set_regset};
 
 const SIGKILL: u64 = 9;
 const SIGTRAP: u32 = 5;
@@ -262,6 +263,11 @@ pub(super) struct PtraceState {
     pub(super) orig_x0: u64,
     /// aarch64: a TLS value (`TPIDRURO`) the tracer set, for the vcpu.
     set_tls: Option<u64>,
+    /// aarch64: the task's pointer-authentication keys at the stop, if it
+    /// has Linux's ([`super::pauth`]), as the tracer sees and edits them.
+    pauth: Option<crate::vcpu::PauthKeys>,
+    /// The tracer changed them: put them back before the task runs again.
+    apply_pauth: bool,
     /// aarch64: the restart of the call on its way back to user mode, as
     /// `arch_do_signal_or_restart` prepares it before it looks for a signal
     /// (see [`Kernel::a64_restart_prepare`]): where the call restarts, where
@@ -355,6 +361,8 @@ impl PtraceState {
             aarch32: false,
             orig_x0: 0,
             set_tls: None,
+            pauth: None,
+            apply_pauth: false,
             restart: None,
             step: false,
             step_at_return: false,
@@ -433,6 +441,7 @@ impl PtraceState {
                 self.exit_event_done,
                 self.exit_reported,
                 self.step_at_exit,
+                self.apply_pauth,
             ],
             ret_regs: self.ret_regs.map(|r| r.to_vec()),
             event_msg: self.event_msg,
@@ -441,6 +450,7 @@ impl PtraceState {
             tls: self.tls.to_vec(),
             orig_x0: self.orig_x0,
             set_tls: self.set_tls,
+            pauth: self.pauth.as_ref().map(super::pauth::to_words),
             restart: self.restart.map(|(a, b, c)| vec![a, b, c as u64]),
             group_stop: self.group_stop,
             inject: self.inject.as_ref().map(|(sig, q)| {
@@ -520,6 +530,7 @@ impl PtraceState {
         t.exit_event_done = flag(16);
         t.exit_reported = flag(17);
         t.step_at_exit = flag(18);
+        t.apply_pauth = flag(19);
         t.ret_regs = match i.ret_regs.as_deref() {
             None => None,
             Some(&[a, b, c, d]) => Some([a, b, c, d]),
@@ -534,6 +545,13 @@ impl PtraceState {
         }
         t.orig_x0 = i.orig_x0;
         t.set_tls = i.set_tls;
+        t.pauth = match i.pauth.as_deref() {
+            None => None,
+            Some(words) => Some(
+                super::pauth::from_words(words)
+                    .ok_or("ptrace pointer-authentication keys of the wrong shape")?,
+            ),
+        };
         t.restart = match i.restart.as_deref() {
             None => None,
             Some(&[a, b, c]) => Some((a, b, c as i64)),
@@ -622,10 +640,14 @@ impl PtraceState {
     }
 
     /// The TLS entries the tracer set (`PTRACE_SET_THREAD_AREA`), into the
-    /// vcpu (reloading a segment register that holds one).
+    /// vcpu (reloading a segment register that holds one); and arm64's
+    /// pointer-authentication keys, if it set those.
     fn put_tls(&mut self, vcpu: &mut dyn Vcpu) {
         if let Some(v) = self.set_tls.take() {
             vcpu.set_tls(v);
+        }
+        if std::mem::take(&mut self.apply_pauth) && self.pauth.is_some() {
+            vcpu.set_pauth(self.pauth);
         }
         if std::mem::take(&mut self.apply_tls) {
             for (i, &d) in self.tls.iter().enumerate() {
@@ -685,6 +707,7 @@ impl PtraceState {
             && !self.apply_fp
             && !self.apply_tls
             && self.set_tls.is_none()
+            && !self.apply_pauth
             && self.restart.is_none()
             && !self.step
             && !self.step_at_return
@@ -2072,6 +2095,14 @@ impl Kernel {
         // The regset and the size of its unit, which the length must be a
         // multiple of.
         let (mut buf, unit): (Vec<u8>, usize) = match (note, arch) {
+            // A 64-bit task's pointer-authentication regsets, where it has
+            // keys (`EINVAL` where the CPU has none, as Linux says).
+            (NT_ARM_PAC_MASK..=NT_ARM_PAC_ENABLED_KEYS, Arch::Aarch64) if !arm => {
+                match t.pauth.as_ref().and_then(|k| regset(k, note)) {
+                    Some(set) => set,
+                    None => return err(Errno::EINVAL),
+                }
+            }
             (NT_PRSTATUS, _) if arm => (t.compat_regs(), 4),
             (NT_ARM_VFP, _) if arm => (t.vfp(), 4),
             (NT_ARM_TLS, _) if arm && !compat => ((*fs_base as u32).to_le_bytes().to_vec(), 4),
@@ -2112,6 +2143,17 @@ impl Kernel {
                 return err(Errno::EFAULT);
             }
             let r = match (note, arch) {
+                (NT_ARM_PAC_MASK..=NT_ARM_PAC_ENABLED_KEYS, _) => {
+                    match t.pauth.map(|k| set_regset(k, note, &buf)) {
+                        Some(Ok(keys)) => {
+                            t.pauth = Some(keys);
+                            t.apply_pauth = true;
+                            Ok(())
+                        }
+                        Some(Err(e)) => Err(err(e)),
+                        None => Err(err(Errno::EINVAL)),
+                    }
+                }
                 (NT_PRSTATUS, _) if arm => t.set_compat_regs(0, &buf[..n]),
                 (NT_ARM_VFP, _) => {
                     t.set_vfp(&buf[..n]);
@@ -2309,6 +2351,11 @@ impl Kernel {
             t.apply_tls = false;
         }
         t.aarch32 = arch == Arch::Aarch64 && vcpu.aarch32();
+        // (Keys the tracer set at an earlier stop and the task hasn't run
+        // with yet are still the ones to show.)
+        if !t.apply_pauth {
+            t.pauth = super::pauth::linux_keys(vcpu);
+        }
         t.fp = vcpu.fp_state();
         // A return the tracer redirected at an earlier stop of this call
         // shows as it will happen.

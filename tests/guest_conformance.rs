@@ -76,6 +76,7 @@ const PROGRAMS: &[&str] = &[
     "dac",
     "smp_traps",
     "inotify",
+    "pauth",
 ];
 
 /// i386 programs (`gcc -m32 -static`), which the VM runs as ELFCLASS32
@@ -546,6 +547,30 @@ fn many_threads_keep_their_tls_entries() {
 fn programs_pass_on_an_aarch64_guest() {
     let Some(root) = built_aarch64() else { return };
     conformance_of(env!("CARGO_BIN_EXE_run-elf"), root, PROGRAMS, &[], "300");
+}
+
+/// Which of its two halves `pauth` checks on an aarch64 guest: on rsemu's
+/// core, which authenticates pointers, a process is told so and has keys,
+/// all enabled; told of the portable CPU (`NIXVM_CPU=baseline`) or on the
+/// hypervisor, whose Linux guests nixvm gives none, it isn't and has none,
+/// and the program then checks that the kernel says so.
+#[test]
+fn an_aarch64_guest_has_pointer_authentication_keys_where_it_is_told_of_them() {
+    let Some(root) = built_aarch64() else { return };
+    let runner = env!("CARGO_BIN_EXE_run-elf");
+    let told = |env: &[(&str, &str)]| text(&run_on(runner, root, "pauth", &["told"], env, "60"));
+    const NONE: &str = "paca=0 pacg=0 enabled=0xffffffff";
+    let out = told(&[]);
+    if out.contains("backend rsemu") {
+        assert!(out.contains("paca=1 pacg=1 enabled=0xf\n"), "{out}");
+    } else {
+        assert!(out.contains("backend hvf") && out.contains(NONE), "{out}");
+    }
+    let baseline = [("NIXVM_CPU", "baseline")];
+    let out = told(&baseline);
+    assert!(out.contains(NONE), "{out}");
+    // Without keys the program passes too, on what it checks then.
+    conformance_of(runner, root, &["pauth"], &baseline, "60");
 }
 
 /// On an aarch64 guest with several CPUs, on a Mac: HVF's SMP scheduler,

@@ -501,6 +501,13 @@ record! {
         /// aarch64 task, as under Linux; an arm task's `TPIDRURO` is its
         /// `set_tls` value, [`TaskImage::fs_base`].)
         25 => tpidr: u64,
+        /// aarch64: the pointer-authentication keys of a Linux task that
+        /// has some (one told of `paca` on a CPU with it): the low then the
+        /// high half of `APIAKey`, `APIBKey`, `APDAKey`, `APDBKey` and
+        /// `APGAKey`, then the address keys turned off (a bit each, in that
+        /// order: `PR_PAC_SET_ENABLED_KEYS`). Absent: a task without keys,
+        /// whose `PAC*`/`AUT*` instructions leave pointers as they are.
+        30 => pauth: Option<Vec<u64>>,
     }
 }
 
@@ -1739,7 +1746,8 @@ record! {
         /// `[regs_dirty, apply_gprs, apply_user, apply_fp, apply_tls,
         /// compat, aarch32, step, step_at_return, interrupt, notify,
         /// listening, stop_dequeued, sc_entered, sc_seccomp_done,
-        /// sc_exit_done, exit_event_done, exit_reported]`.
+        /// sc_exit_done, exit_event_done, exit_reported, step_at_exit,
+        /// apply_pauth]`.
         9 => flags: Vec<bool>,
         10 => ret_regs: Option<Vec<u64>>,
         11 => event_msg: u64,
@@ -1762,6 +1770,10 @@ record! {
         24 => seccomp_trace: Option<u32>,
         25 => execed: Option<i32>,
         26 => ret_nr: Option<(u64, bool)>,
+        /// aarch64: the task's pointer-authentication keys at the stop, as
+        /// its tracer sees and edits them ([`CpuImage::pauth`]'s layout;
+        /// the task runs with them once resumed if `apply_pauth` is set).
+        30 => pauth: Option<Vec<u64>>,
     }
 }
 
