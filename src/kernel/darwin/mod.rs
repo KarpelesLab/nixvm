@@ -42,6 +42,7 @@ mod procinfo;
 mod procs;
 mod psynch;
 mod region;
+mod remap;
 mod select;
 mod setattr;
 mod signal;
@@ -323,6 +324,9 @@ pub(super) struct ProcState {
     wls: std::collections::HashMap<u64, workloop::Workloop>,
     /// Whether `sigreturn` checks its token.
     sigreturn: signal::Validation,
+    /// The memory it shares with another mapping (`mach_vm_remap`) that a
+    /// child it forks gets a copy of.
+    copied: remap::CopiedSet,
 }
 
 impl Task {

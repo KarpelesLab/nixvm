@@ -213,6 +213,8 @@ struct TaskFacts {
     /// Where its dynamic linker said its image infos are.
     dyld: Option<(u64, u64)>,
     threads: Vec<(ThreadFacts, Option<Arc<Port>>)>,
+    /// What its threads share.
+    state: Arc<Mutex<super::ProcState>>,
 }
 
 impl Kernel {
@@ -372,6 +374,7 @@ impl Kernel {
             suspended: d.hold.load(Ordering::Relaxed),
             dyld: d.dyld_info(),
             threads,
+            state: Arc::clone(&d.state),
         })
     }
 
@@ -640,17 +643,23 @@ impl Kernel {
 
     /// `mach_vm_remap(target_address, size, mask, flags, src_task,
     /// src_address, copy, inheritance)` and `mach_vm_remap_new` on the
-    /// caller's own task: the pages of `src_task` holding the range, copied
-    /// to new memory of the caller's. Only a copy: one task's pages aren't
-    /// shared into another here.
+    /// caller's own task: the pages of `src_task` holding the range, mapped
+    /// in the caller too — the same pages (`copy = FALSE`: a store through
+    /// either mapping is read through the other, [`super::remap`]) or a
+    /// copy of them in new memory of the caller's.
     ///
-    /// The older call maps the copy as the source is protected and says
-    /// so. The newer one is told the protection to give it (current within
-    /// maximum, else `KERN_INVALID_ARGUMENT`; no more than a copy of the
-    /// source allows — its own, and writing, a copy being the caller's —
-    /// else `KERN_PROTECTION_FAILURE`), makes it read-only whatever was
+    /// The older call maps them as the source is protected and says so.
+    /// The newer one is told the protection to give the mapping (current
+    /// within maximum, else `KERN_INVALID_ARGUMENT`; no more than the source
+    /// allows — for a copy its own and writing, a copy being the caller's —
+    /// else `KERN_PROTECTION_FAILURE`), makes a copy read-only whatever was
     /// asked under `VM_FLAGS_RESILIENT_CODESIGN`, and always answers with
     /// the address of the data, not of its page.
+    ///
+    /// Whose port: the older call wants the source's control port. The
+    /// newer one takes a read port for a copy, and for a mapping that can
+    /// never be written (a maximum of reading), as XNU does; sharing memory
+    /// to write needs the control port.
     fn darwin_vm_remap(
         &self,
         cx: &mut ServiceCtx,
@@ -678,22 +687,34 @@ impl Kernel {
             arg(req, 9),
         );
         let want = (id == 4821).then(|| (arg(req, 10), arg(req, 11)));
+        let inherit = arg(req, if id == 4821 { 12 } else { 10 });
         if flags & !USER_REMAP != 0 || want.is_some_and(|(cur, max)| (cur | max) & !7 != 0) {
             return Reply::err(id, KERN_INVALID_ARGUMENT);
         }
         if want.is_some_and(|(cur, max)| cur & !max != 0) {
             return Reply::err(id, KERN_INVALID_ARGUMENT);
         }
+        if inherit > super::remap::VM_INHERIT_NONE {
+            return Reply::err(id, KERN_INVALID_ARGUMENT);
+        }
         let from = match req.descs.first() {
             Some(Desc::Port(Some(right))) => right.port.kobj.as_ref().and_then(Kobj::task),
             _ => None,
         };
-        let Some((tgid, _)) = from.filter(|&(_, access)| access >= Access::Read) else {
+        // What the port has to allow: looking, unless the pages are shared
+        // into a mapping that may be written (or the call is the old one,
+        // which takes a control port only).
+        let looking = want.is_some_and(|(_, max)| copy != 0 || max & !1 == 0);
+        let need = if looking {
+            Access::Read
+        } else {
+            Access::Control
+        };
+        let Some((tgid, _)) = from.filter(|&(_, access)| access >= need) else {
             return Reply::err(id, KERN_INVALID_ARGUMENT);
         };
         if copy == 0 {
-            self.note_unsupported("Darwin mach_vm_remap sharing memory", 0);
-            return Reply::err(id, KERN_NOT_SUPPORTED);
+            return self.darwin_vm_remap_shared(cx, req, tgid, vcpu, mem);
         }
         let Some(facts) = self
             .darwin_task_facts(cx, tgid, vcpu)
@@ -721,11 +742,11 @@ impl Kernel {
             Err(k) => return Reply::err(id, k),
         };
         let (prot, max) = match want {
-            None => (has, 7),
             Some((_, max)) if max & !(has | 3) != 0 => {
                 return Reply::err(id, KERN_PROTECTION_FAILURE);
             }
-            Some(_) if flags & RESILIENT_CODESIGN != 0 => (1, 1),
+            _ if flags & RESILIENT_CODESIGN != 0 => (1, 1),
+            None => (has, 7),
             Some(asked) => asked,
         };
         let placing = u64::from(flags & PLACING);
@@ -740,6 +761,116 @@ impl Kernel {
             super::vmregion::protect(mem, at, len, prot);
         }
         let told = if want.is_some() || flags & RETURN_DATA_ADDR != 0 {
+            at + off
+        } else {
+            at
+        };
+        Reply::ok(id).u64(told).u32(prot).u32(max)
+    }
+
+    /// [`Self::darwin_vm_remap`] with `copy = FALSE`, its arguments checked:
+    /// the pages of task `tgid` mapped in the caller as well.
+    fn darwin_vm_remap_shared(
+        &self,
+        cx: &mut ServiceCtx,
+        req: &Kmsg,
+        tgid: i32,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Reply {
+        use super::remap;
+        use crate::vcpu::Prot;
+        let id = req.id;
+        let (target, size, mask, flags, src) = (
+            arg64(req, 0),
+            arg64(req, 2),
+            arg64(req, 4),
+            arg(req, 6),
+            arg64(req, 7),
+        );
+        let want = (id == 4821).then(|| (arg(req, 10), arg(req, 11)));
+        let inherit = arg(req, if id == 4821 { 12 } else { 10 });
+        // `VM_FLAGS_RESILIENT_CODESIGN`: a mapping to read, whatever was
+        // asked (and whichever call asked).
+        let read_only = flags & 0x20 != 0;
+        let Some(facts) = self
+            .darwin_task_facts(cx, tgid, vcpu)
+            .filter(|f| self.darwin_reaches(cx, f))
+        else {
+            return Reply::err(id, KERN_FAILURE);
+        };
+        let page = crate::darwin::load::page_size(self.arch);
+        let off = src % page;
+        let Some(len) = size
+            .checked_add(off)
+            .and_then(|n| n.checked_next_multiple_of(page))
+            .filter(|&n| n != 0)
+        else {
+            return Reply::err(id, KERN_INVALID_ARGUMENT);
+        };
+        let asked = match want {
+            _ if read_only => Some(Prot::READ),
+            Some((cur, _)) => Some(Prot((cur & 7) as u8)),
+            None => None,
+        };
+        let writable = !read_only && want.is_none_or(|(_, max)| max & 2 != 0);
+        // The source's memory in the range made memory to share, and what
+        // it allows found, under its lock: nobody else is at it meanwhile.
+        let memcg = cx.cur.memcg;
+        let state = Arc::clone(&facts.state);
+        let shared = Self::darwin_task_mem(&facts, mem, |m| {
+            let has = super::vmregion::protection(m, src - off, len)?;
+            // What the new mapping is to allow has to be what the source
+            // allows now (XNU asks the same of the newer call).
+            if want.is_some_and(|(cur, max)| cur & !has != 0 || max & !(has | 3) != 0) {
+                return Err(KERN_PROTECTION_FAILURE);
+            }
+            let mut number = || self.orphan_seq.fetch_add(1, Ordering::Relaxed);
+            let kept = &mut state.lock().unwrap().copied;
+            let pieces = remap::share_out(m, src - off, len, memcg, &mut number, kept)?;
+            Ok((pieces, has))
+        })
+        .and_then(|r| r);
+        let (pieces, has) = match shared {
+            Ok(v) => v,
+            Err(KERN_NOT_SUPPORTED) => {
+                self.note_unsupported("Darwin mach_vm_remap sharing a System V segment", 0);
+                return Reply::err(id, KERN_NOT_SUPPORTED);
+            }
+            Err(k) => return Reply::err(id, k),
+        };
+        if asked.is_some_and(|p| p.contains(Prot::WRITE)) && !remap::may_write(&pieces) {
+            return Reply::err(id, KERN_PROTECTION_FAILURE);
+        }
+        const PLACING: u32 = 0x1 | 0x8 | 0x4000;
+        let placing = u64::from(flags & PLACING);
+        let at = match self.darwin_vm_map_now(cx, target, len, mask, placing, 0, vcpu, mem) {
+            Ok(at) => at,
+            Err(k) => return Reply::err(id, k as i32),
+        };
+        // A forked child's share of the new mapping: the same pages, a copy
+        // of them (kept by the caller's task until then), or nothing.
+        let kept = match (inherit, cx.cur.darwin.as_ref()) {
+            (remap::VM_INHERIT_COPY, Some(d)) => {
+                d.state.lock().unwrap().copied.add(&pieces, at, mem)
+            }
+            (remap::VM_INHERIT_COPY, None) => Err(KERN_FAILURE),
+            _ => Ok(()),
+        };
+        let mapped = kept.and_then(|()| remap::map_in(mem, at, &pieces, asked, writable));
+        if let Err(k) = mapped {
+            let _ = mem.unmap(at, len);
+            return Reply::err(id, k);
+        }
+        if inherit == remap::VM_INHERIT_NONE {
+            let _ = mem.set_fork_policy(at, len, crate::vcpu::mem::FORK_DONT);
+        }
+        let (prot, max) = match want {
+            _ if read_only => (1, 1),
+            None => (has, 7),
+            Some(asked) => asked,
+        };
+        let told = if want.is_some() || flags & 0x10_0000 != 0 {
             at + off
         } else {
             at

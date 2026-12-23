@@ -819,6 +819,22 @@ const TASKPORT_LINES: &[&str] = &[
     "resume=0",
     "resume_again=5", // KERN_FAILURE
     "sent_exit=77",
+    // mach_vm_remap: the same pages twice, in one task and in two.
+    "remap=0",
+    "remap_same=1",
+    "remap_copy=1",
+    "remap_fork_copy=1",
+    "remap_fork_share=1",
+    "remap_bad_inherit=4", // KERN_INVALID_ARGUMENT
+    "remap_hole=1",        // KERN_INVALID_ADDRESS
+    "remap_new_ro=1",
+    "remap_new_ro_stays=2", // KERN_PROTECTION_FAILURE
+    "remap_new_refused=2",
+    "remap_new_inside=4",
+    "remap_resilient=1",
+    "remap_child=0",
+    "remap_child_exit=61",
+    "remap_own_untouched=1",
     "done",
 ];
 

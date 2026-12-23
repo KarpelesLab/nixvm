@@ -85,11 +85,11 @@ What doesn't run yet, and why:
 | Sockets | `socket`, `socketpair`, `bind`, `listen`, `accept`, `connect`, `connectx`, `disconnectx`, `getsockname`/`getpeername`, `sendto`/`sendmsg`/`sendmsg_x`, `recvfrom`/`recvmsg`/`recvmsg_x`, `shutdown`, `getsockopt`/`setsockopt` and the `_nocancel` forms, on the VM's own socket layer (`AF_UNIX`, `AF_INET`, `AF_INET6`; stream and datagram), under the network the embedder granted; BSD addresses, Darwin's option, flag and control-message numbers and layouts, `SO_NOSIGPIPE`, `LOCAL_PEERCRED`; `SIOCGIF*` and `sysctl`'s `NET_RT_IFLIST`/`IFLIST2` (`getifaddrs`, `ifconfig`); `getaddrinfo` answered where `mDNSResponder` would listen; `getlogin`/`setlogin` (`socket.rs`, `sockaddr.rs`, `sockopt.rs`, `netif.rs`, `dns.rs`; see *Sockets and name resolution*) |
 | Process table | `sysctl` `kern.proc.{all,pid,pgrp,session,tty,uid,ruid}` (`struct kinfo_proc`), `kern.procargs`/`kern.procargs2`, the tree's own `name`/`next`/`name2oid`/`oidfmt` nodes (what `sysctl(8)` and `sysctl -a` walk), `vm.loadavg`, `vm.swapusage`; `proc_info`: `proc_listpids` (all, by group, terminal, user, real user, parent), `proc_pidinfo` of any process the task can see (`PROC_PIDTBSDINFO`, `PROC_PIDT_SHORTBSDINFO`, `PROC_PIDUNIQIDENTIFIERINFO`, `PROC_PIDPATHINFO`; of its own user's: `PROC_PIDTASKINFO`, `PROC_PIDTASKALLINFO`, `PROC_PIDLISTFDS`, `PROC_PIDLISTFILEPORTS`, `PROC_PIDVNODEPATHINFO`, `PROC_PIDREGIONINFO`, `PROC_PIDREGIONPATHINFO`, `PROC_PIDREGIONPATHINFO2`), `proc_pidfdinfo` (`PROC_PIDFDVNODEINFO`, `PROC_PIDFDVNODEPATHINFO`, `PROC_PIDFDPIPEINFO`, `PROC_PIDFDKQUEUEINFO`), `proc_pid_rusage` (`procs.rs`, `kinfo.rs`, `procinfo.rs`, `sysctl.rs`) |
 | Mach traps | `task_self`, `thread_self`, `host_self`, `mach_reply_port`, `thread_get_special_reply_port`, port allocate/construct/deallocate, port set members (insert/move/extract), `mach_msg`/`mach_msg2`, `mk_timer_*` (timer ports), semaphores, `mach_vm_allocate`/`_map`/`_deallocate`/`_protect`, `mach_absolute_time`, `mach_timebase_info`, `mach_wait_until`, `clock_sleep_trap`, `swtch_pri`/`thread_switch`, `pid_for_task`, `task_for_pid`, `task_name_for_pid` (and the `task_read_for_pid`/`task_inspect_for_pid` system calls) for a process the caller could `ptrace`, `mach_port_request_notification`, `mach_port_get_attributes`/`_set_attributes` (queue limits, charged to the kernel-memory limit: see *Mach IPC*), `mach_port_guard`/`_unguard` |
-| Tasks and threads | through a task's or thread's port, its own or another's (see *Tasks and threads through their ports*): `task_info` (basic, VM, thread times, dyld, audit token), `task_threads`, `task_suspend`/`task_resume`, `task_suspend2`/`task_resume2`, `thread_info` (basic, identifier, extended), `thread_suspend`/`thread_resume`/`thread_abort`, `thread_get_state`/`thread_set_state` (arm64 general, NEON and exception state; x86-64 general, float and exception state), `mach_vm_read`/`_read_overwrite`/`_write`/`_protect`/`_region`/`_region_recurse`/`_page_range_query`, `mach_vm_remap`/`_remap_new` (a copy), `mach_task_is_self`, `task_create_identity_token`/`task_identity_token_get_task_port` (`task.rs`, `thread_state.rs`, `vmregion.rs`) |
+| Tasks and threads | through a task's or thread's port, its own or another's (see *Tasks and threads through their ports*): `task_info` (basic, VM, thread times, dyld, audit token), `task_threads`, `task_suspend`/`task_resume`, `task_suspend2`/`task_resume2`, `thread_info` (basic, identifier, extended), `thread_suspend`/`thread_resume`/`thread_abort`, `thread_get_state`/`thread_set_state` (arm64 general, NEON and exception state; x86-64 general, float and exception state), `mach_vm_read`/`_read_overwrite`/`_write`/`_protect`/`_region`/`_region_recurse`/`_page_range_query`, `mach_vm_remap`/`_remap_new` (the pages themselves or a copy), `mach_task_is_self`, `task_create_identity_token`/`task_identity_token_get_task_port` (`task.rs`, `thread_state.rs`, `vmregion.rs`) |
 | Exceptions | a fault told to a port before it is a signal (see *Exceptions as Mach messages*): `task_set_exception_ports`/`_get_`/`_swap_`, the same of a thread, `task_register_hardened_exception_handler`, `thread_adopt_exception_handler`; `EXC_BAD_ACCESS`, `EXC_BAD_INSTRUCTION`, `EXC_ARITHMETIC` and `EXC_BREAKPOINT` as `exception_raise`, `_state`, `_state_identity` (`exc`, and `mach_exc` with 64-bit codes) and `mach_exc`'s two identity-protected messages, to the thread's handler, then the task's, then as the signal (`exception.rs`) |
 | Platform calls | `thread_set_tsd_base` (`TPIDRRO_EL0`), cache maintenance |
 | Tested by | `tests/darwin.rs`: a static `LC_UNIXTHREAD` program and an `LC_MAIN` program run through a stand-in dyld (`tests/darwin/dyld.S`), built at test time with `clang -target arm64-apple-macos13` + `ld64.lld`, checking each call's result, one line each (over 200); `NIXVM_DARWIN_ROOT=<root>` runs real tools (file tools, `ps`, `lsof`, `sysctl`, `stty` and an interactive `zsh` on a pty among them) and shell pipelines, and on a Mac (`/`) `tests/darwin/threads.c`, `signals.c`, `procs.c`, `ports.c`, `events.c` and `netsrc.c` (libdispatch's sources on sockets, `getifaddrs`, `getaddrinfo`); `tests/darwin/sockets.c` makes each socket call on arm64 and x86-64 (over 100 lines); on a real root `nc`, `rsync`, `ifconfig`, `curl` and `tests/darwin/sockets.py` run on loopback with no network, and with `NIXVM_NET=host` `getaddrinfo`, `curl` and `git ls-remote` reach the internet |
-| Not yet | vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `process_policy`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, setting a creation time, cloning a directory's tree, `F_SETLKWTIMEOUT`, `proc_info`'s socket flavours, the Mach exceptions nothing raises (`EXC_CRASH` and corpses, `EXC_GUARD`, `EXC_RESOURCE`, `EXC_SOFTWARE`, `EXC_SYSCALL`; a failed pointer authentication, a misaligned access and floating-point traps are signals only), host exception ports, thread state told signed to an arm64e handler (JavaScriptCore's WebAssembly fault handler wants the pc signed and declines), raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, `mach_vm_remap` sharing pages between tasks, `mach_vm_allocate` in another task, debug registers through `thread_set_state` |
+| Not yet | vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `process_policy`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, setting a creation time, cloning a directory's tree, `F_SETLKWTIMEOUT`, `proc_info`'s socket flavours, the Mach exceptions nothing raises (`EXC_CRASH` and corpses, `EXC_GUARD`, `EXC_RESOURCE`, `EXC_SOFTWARE`, `EXC_SYSCALL`; a failed pointer authentication, a misaligned access and floating-point traps are signals only), host exception ports, thread state told signed to an arm64e handler (JavaScriptCore's WebAssembly fault handler wants the pc signed and declines), raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, `mach_vm_remap` into another task than the caller, `mach_vm_allocate` in another task, debug registers through `thread_set_state` |
 
 Run one:
 
@@ -533,13 +533,39 @@ profiler and a debugger ask of a task that may not be their own.
   are no submaps, so every region is at depth 0, and the program's and
   `dyld`'s own regions are private memory (the loader copies them in).
   `mach_vm_page_range_query` says which pages have a frame.
-  `mach_vm_remap` and `mach_vm_remap_new` copy another task's pages into
-  the caller (`copy = TRUE`); sharing them is `KERN_NOT_SUPPORTED`. The
-  newer call gives the copy the protection it is told (read-only under
-  `VM_FLAGS_RESILIENT_CODESIGN`) and answers with the data's address. The
-  `_kernelrpc_*` traps are short cuts for the caller's own task only: for
-  any other port they answer `MACH_SEND_INVALID_DEST` and libsystem sends
-  the routine as a message, as on XNU.
+  `mach_vm_remap` and `mach_vm_remap_new` map a task's pages (the caller's
+  own or another's) in the caller: a copy of them (`copy = TRUE`), or the
+  pages themselves (`remap.rs`), so that a store through either mapping is
+  read through the other. To share them, the source's private memory in the
+  range becomes shared memory in place — the kernel's shared-memory object,
+  the one `MAP_SHARED|MAP_ANON` maps, holding what the pages held — and the
+  caller maps the same object; memory that is shared already is mapped as
+  it is, and a mapping its source may not write (a file opened to read) can
+  not be written through the new one either. The older call maps with the
+  source's protections and says the strictest of them; the newer one gives
+  the mapping the protection it is told, which the source has to allow
+  (`KERN_PROTECTION_FAILURE`), keeps a mapping whose maximum is reading
+  read-only for good, and answers with the data's address; both give a
+  read-only mapping under `VM_FLAGS_RESILIENT_CODESIGN`, whatever was asked
+  (the tools that inspect a task ask for no protection at all and read).
+  The older call wants the source's control port; the newer one takes a
+  read port for a copy and for a mapping that can never be written, as XNU
+  does. Inheritance is XNU's: `VM_INHERIT_SHARE` leaves a forked child the
+  same pages, `VM_INHERIT_COPY` its own copy of them (made when it forks,
+  for the new mapping and for the source's, which keeps the inheritance it
+  had: anonymous memory's default), `VM_INHERIT_NONE` nothing there. What a
+  task keeps to know this is a few words a stretch, bounded
+  (`KERN_RESOURCE_SHORTAGE` beyond 4096 stretches); the pages are charged
+  to the caller's memory control group. A hole in the range is
+  `KERN_INVALID_ADDRESS` and changes nothing; a System V segment's pages
+  are not shared this way (`KERN_NOT_SUPPORTED`: what counts the segment's
+  attachments would not know of the mapping), and another target than the
+  caller's own task is refused. What was a private mapping of a file keeps
+  the file's name to whoever asks what is mapped there; a forked child's
+  copy of it is anonymous memory. The `_kernelrpc_*` traps are short cuts
+  for the caller's own task only: for any other port they answer
+  `MACH_SEND_INVALID_DEST` and libsystem sends the routine as a message, as
+  on XNU.
 - **Thread state.** `thread_get_state`/`thread_set_state` read and write
   the thread's vCPU through the `Vcpu` trait: arm64 `ARM_THREAD_STATE64`
   (and the unified `ARM_THREAD_STATE`), `ARM_NEON_STATE64`,

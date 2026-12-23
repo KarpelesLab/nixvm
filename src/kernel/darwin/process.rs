@@ -184,6 +184,29 @@ impl Kernel {
         if super::is_err(pid) {
             return Err(pid);
         }
+        let spawn = plan.is_some();
+        // Memory the parent shares with another mapping (`mach_vm_remap`)
+        // is the child's own copy, not shared with it too, unless the
+        // mapping was made to be: before the child runs. (A spawned child
+        // only ever runs a new program.)
+        let copied = parent.state.lock().unwrap().copied.snapshot();
+        if !spawn && !copied.is_empty() {
+            let space = sh
+                .procs
+                .iter()
+                .flatten()
+                .find(|p| i64::from(p.info.pid) == pid && !p.info.is_thread)
+                .and_then(|p| sh.spaces.get(p.info.mm))
+                .cloned();
+            // (A new address space nobody else knows of: its lock is free.)
+            let done = match space.as_ref().map(|s| s.try_lock()) {
+                Some(Ok(mut m)) => super::remap::privatize(&mut m, &copied),
+                _ => false,
+            };
+            if !done {
+                self.note_unsupported("Darwin fork: no copy of remapped memory", 0);
+            }
+        }
         let Some(child) = sh
             .procs
             .iter_mut()
@@ -193,7 +216,6 @@ impl Kernel {
             return Err(err(Errno::EAGAIN));
         };
         let mut task = parent.forked(child.info.tgid, child.info.pid);
-        let spawn = plan.is_some();
         task.spawn = plan.map(Box::new);
         child.info.darwin = Some(Box::new(task));
         if let Some(v) = child.vcpu.as_mut() {

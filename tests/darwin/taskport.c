@@ -98,7 +98,8 @@ enum {
 enum {
     task_threads = 3402, task_info = 3405, thread_get_state = 3603, thread_set_state = 3604,
     thread_suspend = 3605, thread_resume = 3606, mach_vm_protect = 4802, mach_vm_write = 4806,
-    mach_vm_read_overwrite = 4808, mach_vm_region_recurse = 4815,
+    mach_vm_read_overwrite = 4808, mach_vm_remap = 4813, mach_vm_region_recurse = 4815,
+    mach_vm_remap_new = 4821,
 };
 enum { MACH_TASK_BASIC_INFO = 20 };
 
@@ -222,6 +223,62 @@ static u32 port_of(u32 self, i64 pid) {
     return call(TRAP_task_for_pid, self, pid, (i64)&task, 0, 0, 0, 0) ? 0 : task;
 }
 
+// mach_vm_remap of `len` bytes at `src` in task `from` into this one,
+// anywhere: the pages themselves (`copy` 0) or a copy of them, a forked
+// child's share of the mapping as `inherit` says (VM_INHERIT_SHARE 0,
+// _COPY 1, _NONE 2). The mapping's address at `*at`.
+static i64 remap(u32 self, u32 from, u64 src, u64 len, u32 copy, u32 inherit, u64 *at) {
+    m.w[6] = 1; // one descriptor: the source task's port
+    m.w[7] = from;
+    m.w[8] = 0;
+    m.w[9] = 19 << 16; // MACH_MSG_PORT_DESCRIPTOR, COPY_SEND
+    m.w[10] = 0; // NDR
+    m.w[11] = 1;
+    put64(12, 0);
+    put64(14, len);
+    put64(16, 0);
+    m.w[18] = 1; // VM_FLAGS_ANYWHERE
+    put64(19, src);
+    m.w[21] = copy;
+    m.w[22] = inherit;
+    i64 r = rpc(self, mach_vm_remap, 17, 1);
+    if (r == 0)
+        *at = get64(9);
+    return r;
+}
+// VM_FLAGS_ANYWHERE, and what a call adds to it.
+static u32 remap_flags = 1;
+// What the last mach_vm_remap_new said the mapping allows.
+static u32 remap_cur;
+// mach_vm_remap_new: the same, the mapping protected as `cur` within `max`.
+static i64 remap_new(u32 self, u32 from, u64 src, u64 len, u32 copy, u32 cur, u32 max,
+                     u32 inherit, u64 *at) {
+    m.w[6] = 1;
+    m.w[7] = from;
+    m.w[8] = 0;
+    m.w[9] = 19 << 16;
+    m.w[10] = 0;
+    m.w[11] = 1;
+    put64(12, 0);
+    put64(14, len);
+    put64(16, 0);
+    m.w[18] = remap_flags;
+    put64(19, src);
+    m.w[21] = copy;
+    m.w[22] = cur;
+    m.w[23] = max;
+    m.w[24] = inherit;
+    i64 r = rpc(self, mach_vm_remap_new, 19, 1);
+    if (r == 0) {
+        *at = get64(9);
+        remap_cur = m.w[11];
+    }
+    return r;
+}
+
+// Pages of their own (zero until written), for mach_vm_remap.
+static volatile char twice[4][PAGE] __attribute__((aligned(PAGE)));
+
 int main(void) {
     reply_port = (u32)call(TRAP_reply_port, 0, 0, 0, 0, 0, 0, 0);
     u32 self = (u32)call(TRAP_task_self, 0, 0, 0, 0, 0, 0, 0);
@@ -304,6 +361,84 @@ int main(void) {
     kv("resume", (u64)rpc(thread, thread_resume, 0, 0));
     kv("resume_again", (u64)rpc(thread, thread_resume, 0, 0));
     kv("sent_exit", exit_code(pid));
+
+    // A page of its own mapped a second time: one memory, both ways. A copy
+    // is another memory.
+    u64 at = 0;
+    r = remap(self, self, (u64)twice[0], PAGE, 0, 1, &at);
+    volatile char *alias = (volatile char *)at;
+    kv("remap", (u64)r);
+    if (r == 0) {
+        twice[0][0] = 5;
+        alias[1] = 6;
+        kv("remap_same", alias[0] == 5 && twice[0][1] == 6 && at != (u64)twice[0]);
+    }
+    u64 copy_at = 0;
+    r = remap(self, self, (u64)twice[0], PAGE, 1, 1, &copy_at);
+    twice[0][2] = 7;
+    kv("remap_copy", r == 0 && ((volatile char *)copy_at)[0] == 5 &&
+                         ((volatile char *)copy_at)[2] == 0 && alias[2] == 7);
+    // A forked child has copies of both mappings (VM_INHERIT_COPY): what it
+    // stores stays its own, in each.
+    pid = do_fork();
+    if (pid == 0) {
+        twice[0][3] = 9;
+        leave((u64)(alias[3] + 10 * alias[0] + 100 * twice[0][3]));
+    }
+    u64 code = exit_code(pid);
+    kv("remap_fork_copy", code == 950 % 256 && twice[0][3] == 0 && alias[3] == 0);
+    // A mapping made to be shared with a child (VM_INHERIT_SHARE) is: the
+    // child's store through it is read here, through both.
+    u64 share_at = 0;
+    r = remap(self, self, (u64)twice[1], PAGE, 0, 0, &share_at);
+    volatile char *shared = (volatile char *)share_at;
+    pid = do_fork();
+    if (pid == 0) {
+        shared[0] = 33;
+        twice[1][1] = 44; // the child's own copy of the source
+        leave(0);
+    }
+    code = exit_code(pid);
+    kv("remap_fork_share", r == 0 && code == 0 && shared[0] == 33 && twice[1][0] == 33 &&
+                               twice[1][1] == 0);
+    kv("remap_bad_inherit", (u64)remap(self, self, (u64)twice[0], PAGE, 0, 7, &at));
+    kv("remap_hole", (u64)remap(self, self, 8 * PAGE, PAGE, 0, 1, &at));
+
+    // The newer call: a mapping that only reads stays that way, and none
+    // may be given what its source doesn't allow.
+    u64 ro_at = 0;
+    r = remap_new(self, self, (u64)twice[2], PAGE, 0, 1, 1, 2, &ro_at);
+    twice[2][0] = 4;
+    kv("remap_new_ro", r == 0 && ((volatile char *)ro_at)[0] == 4);
+    kv("remap_new_ro_stays", (u64)protect(self, ro_at, PAGE, 3));
+    protect(self, (u64)twice[3], PAGE, 1);
+    kv("remap_new_refused", (u64)remap_new(self, self, (u64)twice[3], PAGE, 0, 3, 3, 1, &at));
+    kv("remap_new_inside", (u64)remap_new(self, self, (u64)twice[2], PAGE, 0, 3, 1, 1, &at));
+    // VM_FLAGS_RESILIENT_CODESIGN: a mapping to read, asked for with no
+    // protection at all (as the tools that inspect a task ask).
+    remap_flags = 1 | 0x20;
+    r = remap_new(self, self, (u64)twice[2], PAGE, 0, 0, 1, 1, &at);
+    remap_flags = 1;
+    kv("remap_resilient", r == 0 && remap_cur == 1 && ((volatile char *)at)[0] == 4);
+
+    // A child's page shared into its parent: the parent's stores are the
+    // child's memory, which exits with what was stored.
+    pid = waiting_child();
+    task = port_of(self, pid);
+    u64 theirs = 0;
+    page = (u64)&answer & ~(u64)(PAGE - 1);
+    r = remap(self, task, page, PAGE, 0, 1, &theirs);
+    kv("remap_child", (u64)r);
+    if (r == 0) {
+        *(volatile int *)(theirs + ((u64)&answer - page)) = 61;
+        u64 gp = (u64)&go & ~(u64)(PAGE - 1);
+        if (gp == page)
+            *(volatile int *)(theirs + ((u64)&go - page)) = 1;
+        else
+            write_to(task, (u64)&go, &one, 4);
+    }
+    kv("remap_child_exit", exit_code(pid));
+    kv("remap_own_untouched", answer == 7 && go == 0);
     out("done\n");
     return 0;
 }
