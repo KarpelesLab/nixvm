@@ -377,3 +377,208 @@ fn the_probe_runs_as_arm64e_on_rsemu() {
     }
     assert_eq!(plain.lines().count(), signed.lines().count());
 }
+
+/// Run one of tests/darwin.rs's real-root tests with its guests on rsemu's
+/// core, whatever the host has: on a Mac, the arm64e userland the
+/// hypervisor runs, signing with the software CPU's algorithm instead of
+/// the host's. (It says "skipping" itself without `NIXVM_DARWIN_ROOT`.)
+fn on_rsemu(test: fn()) {
+    super::SOFT_CPU.set(true);
+    let started = std::time::Instant::now();
+    test();
+    eprintln!("on rsemu's core: {:.1?}", started.elapsed());
+}
+
+/// [`super::a_macos_root_runs_echo`] on the software CPU: the real `dyld`
+/// and arm64e shared cache, `/bin/echo`, `ls /`, `uname -a` and `sh -c`.
+#[test]
+fn rsemu_runs_echo_on_a_macos_root() {
+    on_rsemu(super::a_macos_root_runs_echo);
+}
+
+/// [`super::a_macos_root_runs_pipelines`] on the software CPU: shells,
+/// `fork`, `execve`, pipes and background jobs.
+#[test]
+fn rsemu_runs_pipelines_on_a_macos_root() {
+    on_rsemu(super::a_macos_root_runs_pipelines);
+}
+
+/// Run `argv` in `root` on the host's CPU for Darwin guests (the
+/// hypervisor on a Mac under `scripts/hvf-itest.sh`) and on rsemu's core:
+/// both must end alike and say the same. What they said.
+fn on_both(root: &Path, argv: &[&str]) -> String {
+    let mem = 1 << 30;
+    super::SOFT_CPU.set(false);
+    let (code, out, err) = super::boot_with(root, argv, mem);
+    assert_eq!(code, 0, "{argv:?} on the host's CPU: {out}{err}");
+    super::SOFT_CPU.set(true);
+    let started = std::time::Instant::now();
+    let (soft_code, soft_out, soft_err) = super::boot_with(root, argv, mem);
+    eprintln!("{argv:?} on rsemu's core: {:.1?}", started.elapsed());
+    assert_eq!(
+        (soft_code, soft_out.as_str()),
+        (code, out.as_str()),
+        "{argv:?}: rsemu's core and the host's CPU disagree; stderr: {soft_err}"
+    );
+    out
+}
+
+/// Tools of a real macOS userland (`NIXVM_DARWIN_ROOT`, as
+/// [`super::a_macos_root_runs_echo`]) say on rsemu's core what they say on
+/// the host's CPU: arithmetic in integers and floating point, the SHA and
+/// AES instructions (`openssl`), compression, sorting and searching, three
+/// more shells, the process table. (None of these needs `CASP` or
+/// `DC ZVA`, which rsemu's core lacks: see the ignored tests below.)
+#[test]
+fn rsemu_and_the_host_cpu_agree_on_a_macos_root() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    let root = Path::new(&root);
+    let _one = super::one_at_a_time();
+    let aes = "echo secret | /usr/bin/openssl enc -aes-128-cbc \
+               -K 000102030405060708090a0b0c0d0e0f -iv 0f0e0d0c0b0a09080706050403020100 \
+               | /usr/bin/xxd -p";
+    let awk = r#"BEGIN{printf "%.12f %d %s\n", atan2(1,1)*4, 2^31, substr("hello",2,3)}"#;
+    let cases: &[&[&str]] = &[
+        &["/usr/bin/find", "/usr/share/man/man1", "-name", "ls*"],
+        &["/bin/ps", "-axo", "pid=,ppid=,command="],
+        &[
+            "/usr/sbin/sysctl",
+            "kern.ostype",
+            "hw.pagesize",
+            "hw.optional.arm.FEAT_LSE",
+        ],
+        &["/usr/bin/awk", awk],
+        &["/usr/bin/dc", "-e", "2 100 ^ p"],
+        &[
+            "/bin/sh",
+            "-c",
+            "echo '2^200; scale=30; sqrt(2); e(1)' | /usr/bin/bc -l",
+        ],
+        &[
+            "/usr/bin/sqlite3",
+            ":memory:",
+            "select 6*7, sqrt(2.0), upper('abc');",
+        ],
+        &["/usr/bin/units", "1 mile", "km"],
+        &["/usr/bin/openssl", "dgst", "-sha1", "/etc/shells"],
+        &["/usr/bin/openssl", "dgst", "-sha256", "/etc/shells"],
+        &["/usr/bin/openssl", "dgst", "-sha512", "/etc/shells"],
+        &["/bin/sh", "-c", aes],
+        &["/sbin/md5", "-s", "abc"],
+        &["/usr/bin/cksum", "/etc/services"],
+        &[
+            "/bin/sh",
+            "-c",
+            "/usr/bin/bzip2 -c /etc/shells | /usr/bin/bunzip2 | /usr/bin/cksum",
+        ],
+        &["/usr/bin/base64", "-i", "/etc/shells"],
+        &["/usr/bin/od", "-c", "/etc/shells"],
+        &["/usr/bin/sort", "-r", "/etc/shells"],
+        &["/usr/bin/sed", "-n", "1,3p", "/etc/services"],
+        &["/usr/bin/grep", "-c", "root", "/etc/passwd"],
+        &["/usr/bin/file", "/bin/ls"],
+        &["/usr/bin/iconv", "-l"],
+        &["/usr/bin/id"],
+        &["/bin/ksh", "-c", "echo $((2**10))"],
+        &["/bin/csh", "-c", "echo csh"],
+        &["/bin/dash", "-c", "echo dash"],
+    ];
+    let mut ran = 0;
+    for argv in cases {
+        if !root.join(argv[0].trim_start_matches('/')).exists() {
+            eprintln!("no {} in this root; skipping it", argv[0]);
+            continue;
+        }
+        let out = on_both(root, argv);
+        assert!(!out.is_empty(), "{argv:?} said nothing");
+        ran += 1;
+    }
+    assert!(ran > 10, "only {ran} of the tools are in this root");
+}
+
+/// `tests/darwin/signals.c`, `procs.c` and `events.c` — signal handlers and
+/// their frames, `fork`, `posix_spawn`, process groups, kqueue's process,
+/// signal and file events, libdispatch sources — built by the Mac's own
+/// clang as arm64e and as arm64, say on rsemu's core what they say on the
+/// hypervisor (`NIXVM_DARWIN_ROOT=/` on a Mac; skipping elsewhere).
+#[test]
+fn rsemu_and_the_host_cpu_agree_on_signals_and_processes() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    if root != "/" || !cfg!(target_os = "macos") {
+        eprintln!(
+            "signals.c is built against the Mac's own SDK: needs NIXVM_DARWIN_ROOT=/ on a Mac; skipping"
+        );
+        return;
+    }
+    let _one = super::one_at_a_time();
+    let dir = TempDir::new("arm64e-signals");
+    for (name, last) in [
+        ("signals", "done"),
+        ("procs", "done"),
+        ("events", "dispatch vnode=1"),
+    ] {
+        let exe = dir.0.join(name);
+        for arch in ["arm64e", "arm64"] {
+            run(Command::new("clang")
+                .args(["-arch", arch, "-O1", "-o"])
+                .arg(&exe)
+                .arg(src(&format!("{name}.c"))));
+            let out = on_both(Path::new("/"), &[exe.to_str().unwrap()]);
+            assert_eq!(out.lines().last(), Some(last), "{name} {arch}: {out}");
+        }
+    }
+}
+
+// The real-root tests rsemu's core doesn't pass yet, to run with
+// `--ignored` when it may: what stops each is in its reason.
+
+/// [`super::a_macos_root_runs_dispatch_tools`] on the software CPU.
+#[test]
+#[ignore = "rsemu's AArch64 core has no CASP (sw_vers, date, plutil) and no DC ZVA (perl)"]
+fn rsemu_runs_dispatch_tools_on_a_macos_root() {
+    on_rsemu(super::a_macos_root_runs_dispatch_tools);
+}
+
+/// [`super::threads_and_dispatch_run_on_a_macos_root`] on the software CPU.
+#[test]
+#[ignore = "rsemu's AArch64 core has no CASP (libpthread's read/write locks)"]
+fn rsemu_runs_threads_and_dispatch_on_a_macos_root() {
+    on_rsemu(super::threads_and_dispatch_run_on_a_macos_root);
+}
+
+/// [`super::a_macos_root_runs_file_tools`] on the software CPU.
+#[test]
+#[ignore = "rsemu's AArch64 core has no CASP (mount, ls -l, tar)"]
+fn rsemu_runs_file_tools_on_a_macos_root() {
+    on_rsemu(super::a_macos_root_runs_file_tools);
+}
+
+/// [`super::a_macos_root_lists_processes`] on the software CPU.
+#[test]
+#[ignore = "rsemu's AArch64 core has no CASP (zsh)"]
+fn rsemu_lists_processes_on_a_macos_root() {
+    on_rsemu(super::a_macos_root_lists_processes);
+}
+
+/// [`super::a_macos_root_runs_the_command_line_tools`] on the software CPU.
+#[test]
+#[ignore = "rsemu's AArch64 core has no CASP (the xcrun shims)"]
+fn rsemu_runs_the_command_line_tools_on_a_macos_root() {
+    on_rsemu(super::a_macos_root_runs_the_command_line_tools);
+}
+
+/// [`super::signals_and_processes_run_on_a_macos_root`] on the software
+/// CPU. (`signals.c`, `procs.c` and `events.c` pass:
+/// [`rsemu_and_the_host_cpu_agree_on_signals_and_processes`].)
+#[test]
+#[ignore = "ports.c's Mach receive source misses a message from a child that is slow to start \
+            (on the hypervisor too, once the child waits 100 ms before it sends)"]
+fn rsemu_runs_signals_and_processes_on_a_macos_root() {
+    on_rsemu(super::signals_and_processes_run_on_a_macos_root);
+}

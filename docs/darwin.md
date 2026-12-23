@@ -73,7 +73,7 @@ What doesn't run yet, and why:
 | Mach-O | thin and fat (`FAT_MAGIC`, `FAT_MAGIC_64`) files; arm64, arm64e and x86-64 slices told apart; `LC_SEGMENT_64`, `LC_MAIN`, `LC_UNIXTHREAD`, `LC_LOAD_DYLINKER` (`src/darwin/macho.rs`) |
 | Loader | program at its own addresses (no ASLR), `dyld` slid just above it, 16 KiB-page commpage at `0xFFFFFC000`, dyld's startup stack (`src/darwin/load.rs`) |
 | Entry | arm64 `svc #0x80`, `x16` the call, `PSTATE.C` errors, two-register returns; on HVF (a Mac) or rsemu's AArch64 core (`src/kernel/darwin/`) |
-| CPU | HVF: `TPIDRRO_EL0`, pointer authentication with per-process keys (`EnIA`/`EnIB`/`EnDA`/`EnDB`, `TBI0`/`TBID0` as XNU), arm64e slices preferred; an arm64 program runs with the arm64e `dyld` and only the B key on (return addresses), as XNU; rsemu: arm64 only |
+| CPU | HVF: `TPIDRRO_EL0`, pointer authentication with per-process keys (`EnIA`/`EnIB`/`EnDA`/`EnDB`, `TBI0`/`TBID0` as XNU), arm64e slices preferred; an arm64 program runs with the arm64e `dyld` and only the B key on (return addresses), as XNU; rsemu's AArch64 core: the same, with the core's own pointer authentication (the architected QARMA5, FEAT_FPAC), so arm64e runs off a Mac too; `hw.optional.arm.FEAT_PAuth`/`FEAT_PAuth2`/`FEAT_FPAC`/`FEAT_FPACCOMBINE`, `hw.optional.ptrauth` and the commpage's `kHasFeatPAuth` say what the CPU the task runs on does |
 | Shared region | `shared_region_check_np`, `shared_region_map_and_slide_2_np`: two regions per VM (arm64e tasks': authenticated pointers signed by the CPU; arm64 tasks': the same pointers unsigned), slide info v2/v3/v5 applied page by page as pages are first touched (`src/darwin/cache.rs`, `src/kernel/darwin/region.rs`) |
 | Mach IPC | per-task port name spaces (receive, send, send-once, dead names), `mach_msg`/`mach_msg2` with inline data, port, OOL and OOL-port descriptors, reply ports, audit trailers, cross-process rights transfer, notifications, registered ports, bootstrap registration and lookup, kernel MIG servers (`ipc.rs`, `msg.rs`, `mig.rs`, `notify.rs`, `bootstrap.rs`) |
 | Processes | `fork`, `vfork` (the child told by `x1` = 1), `posix_spawn`/`posix_spawnp` of a new process (file actions `open`/`close`/`dup2`/`inherit`/`chdir`/`fchdir`; `SETPGROUP`, `SETSID`, `SETSIGMASK`, `SETSIGDEF`, `CLOEXEC_DEFAULT`, `SETEXEC`; exec errors returned to the caller), `execve` of Mach-O programs from any task (and from Darwin to ELF), `wait4`/`waitid` with Darwin statuses, process groups and sessions; a forked process gets its own port name space (its task and thread ports under the names the parent knew), the parent's special and registered ports, libpthread's registration, no kqueues; PIDs shown one up (PID 1 is launchd's) (`kernel/darwin/process.rs`) |
@@ -90,7 +90,7 @@ What doesn't run yet, and why:
 | Mach traps | `task_self`, `thread_self`, `host_self`, `mach_reply_port`, `thread_get_special_reply_port`, port allocate/construct/deallocate, port set members (insert/move/extract), `mach_msg`/`mach_msg2`, `mk_timer_*` (timer ports), semaphores, `mach_vm_allocate`/`_map`/`_deallocate`/`_protect`, `mach_absolute_time`, `mach_timebase_info`, `mach_wait_until`, `clock_sleep_trap`, `swtch_pri`/`thread_switch`, `pid_for_task`, `task_for_pid` and `task_name_for_pid` (self only), `mach_port_request_notification`, `mach_port_get_attributes` |
 | Platform calls | `thread_set_tsd_base` (`TPIDRRO_EL0`), cache maintenance |
 | Tested by | `tests/darwin.rs`: a static `LC_UNIXTHREAD` program and an `LC_MAIN` program run through a stand-in dyld (`tests/darwin/dyld.S`), built at test time with `clang -target arm64-apple-macos13` + `ld64.lld`, checking each call's result, one line each (over 200); `NIXVM_DARWIN_ROOT=<root>` runs real tools (file tools, `ps`, `lsof`, `sysctl`, `stty` and an interactive `zsh` on a pty among them) and shell pipelines, and on a Mac (`/`) `tests/darwin/threads.c`, `signals.c`, `procs.c`, `ports.c`, `events.c` and `netsrc.c` (libdispatch's sources on sockets, `getifaddrs`, `getaddrinfo`); `tests/darwin/sockets.c` makes each socket call on arm64 and x86-64 (over 100 lines); on a real root `nc`, `rsync`, `ifconfig`, `curl` and `tests/darwin/sockets.py` run on loopback with no network, and with `NIXVM_NET=host` `getaddrinfo`, `curl` and `git ls-remote` reach the internet |
-| Not yet | Mach queue limits, vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `POSIX_SPAWN_RESETIDS`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, file flags and creation times (the VFS keeps neither), `F_SETLKWTIMEOUT`, `proc_info`'s thread and socket flavours, `task_read_for_pid` (`ps` shows no state or sizes without it), raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, PAuth on rsemu |
+| Not yet | Mach queue limits, vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `POSIX_SPAWN_RESETIDS`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, file flags and creation times (the VFS keeps neither), `F_SETLKWTIMEOUT`, `proc_info`'s thread and socket flavours, `task_read_for_pid` (`ps` shows no state or sizes without it), raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, `thread_get_state`/`thread_set_state` (so no thread state with signed fields outside signal frames) |
 
 Run one:
 
@@ -179,8 +179,7 @@ system-call surface:
 | Program | Backend | Status |
 | --- | --- | --- |
 | arm64, arm64e | HVF (macOS arm64 host) | runs: preferred whenever the binary is codesigned for the hypervisor (`darwin::backend`); `NIXVM_INTERP` picks rsemu instead |
-| arm64 | rsemu's AArch64 core (any host) | runs; `TPIDRRO_EL0` set by the kernel (`Vcpu::set_tls_ro`) |
-| arm64e | rsemu | requires pointer authentication integration (below) |
+| arm64, arm64e | rsemu's AArch64 core (any host; `NIXVM_INTERP`, `prefer_interp`) | runs; `TPIDRRO_EL0` set by the kernel (`Vcpu::set_tls_ro`), pointer authentication the core's own (below). A real macOS userland runs as far as the core's instructions go: it has no `CASP` and no `DC ZVA` yet, which libpthread's read/write locks, libdispatch and libplatform's `bzero` use |
 | x86-64 | KVM (Linux x86-64 host) | runs synthetic programs (round 6): the `syscall` entry, `gs`-based TSD, the commpage with the time-stamp counter's rate, threads, signals, `fork`, `posix_spawn`, `execve`. A real userland needs the shared region's address (item 10) |
 | x86-64 | rsemu's x86 core (any host; `NIXVM_INTERP`, `prefer_interp`) | runs the same programs; its commpage clock is as fine as the task's time slices (item 10) |
 
@@ -221,16 +220,74 @@ the host's cores, every exception out through the vector page), with:
 
 Signing pointers for a task — the shared cache's, at slide time — needs
 the PAC algorithm, which on Apple silicon is Apple's own: nixvm never
-computes it in software. `vcpu::pac_sign` runs `PACIA`/`PACIB`/`PACDA`/
-`PACDB` over a batch on a small guest of its own (one code page, one
-buffer, its own `hv_vcpu` on a thread of its own) with the keys asked
-for; the HVF test `pointer_authentication_signs_with_the_keys_given`
-checks that what it computes is what a task's own `PACIA` computes.
+computes it in software. `vcpu::pac_sign` (for `PacCpu::Hvf`) runs
+`PACIA`/`PACIB`/`PACDA`/`PACDB`/`PACGA` over a batch on a small guest of
+its own (one code page, one buffer, its own `hv_vcpu` on a thread of its
+own) with the keys asked for; the HVF test
+`pointer_authentication_signs_with_the_keys_given` checks that what it
+computes is what a task's own `PACIA` computes.
 
-**Pointer authentication on rsemu** remains disabled. The ARM core
-supports pointer authentication, but nixvm still needs to set up keys
-for each task and use the same keys when signing pointers in the loader.
-Use HVF for arm64e.
+### Pointer authentication on rsemu
+
+rsemu's AArch64 core authenticates pointers itself (FEAT_PAuth with the
+architected QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE), so an arm64e
+program runs on it as on HVF, on any host. `RsemuBackend::pauth` says so,
+the loader takes arm64e slices there too, and `Vcpu::set_pauth` gives the
+core the keys of the same policy (the shared region's A keys and data B
+key, the process's own instruction B key; `EnIB` alone for an arm64
+program behind an arm64e `dyld`) and the same `TBI0`/`TBID0`.
+
+**The signing algorithm is the CPU's: per backend, never per host.** A
+QARMA5 code is not the code an Apple core computes from the same key, so
+what the kernel signs for a task is signed with the algorithm of the CPU
+the task runs on. `Vcpu::pac_cpu` names it (`PacCpu::Hvf`,
+`PacCpu::Rsemu`), a shared region keeps it beside its keys, and
+`vcpu::pac_sign(cpu, …)` signs on the HVF helper guest or through rsemu's
+own primitive (`vcpu::rsemu::pac_sign`: nixvm has no cipher of its own).
+On a Mac both CPUs are there at once: `NIXVM_INTERP`/`--interp`/
+`prefer_interp` runs the host's own arm64e userland on the software CPU,
+its shared cache signed with QARMA5, while another VM's runs on HVF with
+Apple's. The unit test `the_kernels_signer_and_the_cores_instructions_agree`
+signs in one and authenticates in the other, both ways, for the four
+address keys with a modifier and without, and for `PACGA`; signed pointers
+go through `BLRAAZ`, `LDRAA` and `RETAB`.
+
+**What a task is told follows the CPU too** (`PacCpu::level`, the CPU's
+`ID_AA64ISAR1_EL1.APA`/`API`): `hw.optional.arm.FEAT_PAuth`, `FEAT_PAuth2`,
+`FEAT_FPAC` and `FEAT_FPACCOMBINE` (levels 1, 3, 4 and 5, as XNU derives
+them), `hw.optional.ptrauth`, and `kHasFeatPAuth` in the commpage's
+capabilities. On an M3 the same program reads `FEAT_FPACCOMBINE` 0 on HVF
+and 1 on rsemu.
+
+**A failed authentication** is an exception at the instruction on a CPU
+with FEAT_FPAC (class 0x1C; rsemu's core and the Apple cores that have it)
+and comes out of either backend as `Exit::PacFail`. XNU raises
+`EXC_BAD_ACCESS` with `EXC_ARM_PAC_FAIL` for it, which as a BSD signal is
+`SIGBUS` with `BUS_ADRALN`, and kills a platform binary outright. nixvm
+delivers the signal to every task (the address is the instruction's, the
+frame's exception state carries the syndrome with the key); uncaught, the
+process dies of `SIGBUS`. A Linux task gets `SIGILL`/`ILL_ILLOPN`, as
+Linux's `do_el0_fpac` sends.
+
+**How far a real userland gets on it.** On a Mac with `NIXVM_INTERP=1`,
+macOS 27.2's own `/bin/echo`, `ls`, `uname`, `sh`, `bash` pipelines and
+background jobs, `find`, `ps`, `sysctl`, `awk`, `bc`, `sqlite3`, `openssl`
+(SHA-1/256/512, AES), `bzip2`, `ksh`, `csh`, `dash` and the like run on
+rsemu's core and say what they say on HVF, as do `tests/darwin/signals.c`,
+`procs.c` and `events.c`, in about three times the time (`/bin/echo`:
+0.4 s against 0.2 s; the `echo` test 2.5 s against 0.8 s, the pipelines
+test 5.7 s against 1.9 s, on an M3 Ultra in a debug build). Two
+instructions the system libraries use stop the rest with `SIGILL`, both
+rsemu's to add (rsemu-cpu-arm 0.4.16):
+
+- `CASP` (FEAT_LSE's compare-and-swap of a pair, which the core says it
+  has): libpthread's read/write locks and libdispatch use it, so `sw_vers`,
+  `date`, `plutil`, `mount`, `ls -l`, `zsh`, `tar`, `curl`, the `xcrun`
+  shims and `tests/darwin/threads.c` stop there;
+- `DC ZVA` (libplatform's `bzero` of large blocks, which doesn't ask
+  `DCZID_EL0` first: Apple's cores all allow it, with 64-byte blocks):
+  `perl` stops there. rsemu-cpu-arm 0.4.17 has it, behind
+  `SCTLR_EL1.DZE`, which nixvm's EL0 would have to set.
 
 ### The Mach-O loader
 
@@ -480,7 +537,9 @@ is the kernel's own machinery's, in Linux numbers; Darwin's numbers,
   and the rest) honour the flag, so a handler that reads or moves the pc
   works either way, and nothing has to sign with the process's keys in the
   kernel. `sigreturn` takes a state with the flag as it is and strips the
-  codes from one a program signed (an IB-signed `lr` kept).
+  codes from one a program signed (an IB-signed `lr` kept). A failed
+  authentication is `SIGBUS` (above), which a handler may catch and step
+  over through the frame's `pc`.
 - **`__sigreturn(uctx, infostyle, token)`** restores the registers, NEON
   state and mask from the `ucontext` the trampoline hands back.
   `UC_SET_ALT_STACK`/`UC_RESET_ALT_STACK` (`siglongjmp` leaving a handler on
@@ -829,6 +888,33 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   without `clang`/`ld64.lld`): `static.S` (the carry convention), and
   `probe.c` behind the stand-in `dyld.S` (the dyld contract, then each
   call's result, one line each). New calls get a line there.
+- `tests/darwin/arm64e.rs` (in the same test binary), always on rsemu's
+  core: `pauth.c` three ways — an arm64e program (every key), an arm64 one
+  behind an arm64e `dyld` (the B instruction key alone) and behind an arm64
+  one (no key) — checking each `PAC*`/`AUT*`/`XPAC*` instruction and
+  `PACGA`, tagged data pointers, `BLRAA`/`LDRAA`, the compiler's signed
+  returns, signed function pointers and `ptrauth` intrinsics, a synthetic
+  shared cache's authenticated pointers (slide info v3, signed by the
+  kernel or left plain), the keys across `fork`, a thread, a signal
+  handler and `sigreturn`, `posix_spawn` and `execve` (a new B instruction
+  key, the others kept), the feature sysctls and the commpage, and a
+  failed authentication caught as `SIGBUS` and uncaught; and `probe.c`
+  built as arm64e, which must say line for line what it says as arm64.
+  `ld64.lld` links arm64e code but writes a plain arm64 CPU subtype and
+  refuses authenticated pointers in data
+  (`ARM64_RELOC_AUTHENTICATED_POINTER`), so the test sets the subtype and
+  the programs keep no signed pointer in static data.
+  With `NIXVM_DARWIN_ROOT` it runs the real userland on the software CPU
+  too: the `echo` and pipelines tests as they are
+  (`rsemu_runs_echo_on_a_macos_root`,
+  `rsemu_runs_pipelines_on_a_macos_root`), some thirty tools on both CPUs
+  with their outputs compared
+  (`rsemu_and_the_host_cpu_agree_on_a_macos_root`), and on a Mac
+  `signals.c`, `procs.c` and `events.c` as arm64e and arm64 the same way
+  (`rsemu_and_the_host_cpu_agree_on_signals_and_processes`). The other
+  real-root tests are there on the software CPU as ignored tests, each
+  saying which instruction of rsemu's it waits for (`-- --ignored
+  arm64e::rsemu`).
 - Real userland: `NIXVM_DARWIN_ROOT=<root> cargo test --features
   darwin --test darwin` (on a Mac: `NIXVM_DARWIN_ROOT=/
   scripts/hvf-itest.sh --features darwin darwin`) runs `echo`, `ls /`,
@@ -868,7 +954,10 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
    is done and synthetic programs run on KVM and on rsemu's x86 core; the
    real userland waits for the shared region's address and an image, item
    10.)*
-4. PAuth in rsemu: the same off a Mac.
+4. *(done, round 6, as far as rsemu's instructions go)* PAuth in rsemu:
+   arm64e programs on the software CPU, on any host. Synthetic arm64e
+   programs run everywhere; of a Mac's own userland, what needs neither
+   `CASP` nor `DC ZVA` (above).
 5. *(done, round 3, on HVF)* Threads, waits, libdispatch, kqueues,
    workloops, port sets, timer ports: `sw_vers`, `date`, `find`, `plutil`,
    `perl`, the CLT's `python3.9`, and `tests/darwin/threads.c`.

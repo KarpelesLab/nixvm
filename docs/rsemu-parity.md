@@ -52,15 +52,34 @@ compare-exchange.
 | Guest | Model | Not offered |
 | --- | --- | --- |
 | x86-64, i386 | x86-64-v3 (rsemu's largest preset) | direct FS and GS base writes (`FSGSBASE`): nixvm's kernel tracks the bases through `arch_prctl` only |
-| AArch64 | `Config::max()` | pointer authentication is in the core (FEAT_PAuth with QARMA5, FEAT_PAuth2, FEAT_FPAC) but Linux guests are not told of it: nixvm's Linux personality gives a process no keys |
+| AArch64 | `Config::max()` | pointer authentication is in the core (FEAT_PAuth with QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE) and Darwin arm64e tasks run on it, but Linux guests are not told of it: nixvm's Linux personality gives a process no keys. The core lacks `CASP` (though it has the rest of FEAT_LSE) and, in the version nixvm builds with, `DC ZVA` (`DCZID_EL0` says so, which Linux's libc asks and Darwin's doesn't) |
 | AArch32 | Cortex-A53 in AArch32 state with Advanced SIMD (`Config::CORTEX_A53_A32_SIMD`): ARMv8 A32 and T32, NEON, VFPv4, integer divide, `lda`/`stl`/`ldaex`/`stlex`, ARMv8 scalar FP | the Cryptographic Extension, CRC32, half-precision arithmetic, LPAE (rsemu has none of them) |
 
 An rsemu AArch64 vCPU signs and authenticates pointers once a task is
-given keys (`Vcpu::set_pauth`), and `vcpu::rsemu::pac_sign` signs with the
-same algorithm on the kernel's side. The backend does not yet claim the
-capability (`Backend::pauth`), so Darwin arm64e programs still require
-HVF: the Darwin loader signs the shared cache's pointers with the host
-CPU's algorithm (`vcpu::pac_sign`), which is Apple's, not QARMA5.
+given keys (`Vcpu::set_pauth`), and the backend says so
+(`Backend::pauth`): Darwin arm64e programs run on it on any host
+(docs/darwin.md, "Pointer authentication on rsemu"). What the kernel signs
+for such a task — a shared cache's pointers — is signed with the core's
+own algorithm, QARMA5, through the crate's primitive
+(`vcpu::rsemu::pac_sign`, which `vcpu::pac_sign` calls for
+`PacCpu::Rsemu`), never with the host's: on a Mac the hypervisor's tasks
+get Apple's algorithm and the software CPU's get QARMA5, side by side. A
+failed authentication is the core's PAC Fail exception (FEAT_FPAC),
+`Exit::PacFail`.
+
+What a real macOS userland still wants of the core (rsemu-cpu-arm 0.4.16),
+found running a Mac's own on it:
+
+- **`CASP`, `CASPA`, `CASPL`, `CASPAL`** (`0 sz 001000 0 L 1 Rs o0 11111 Rn
+  Rt`: mask `0xBFA07C00`, value `0x08207C00`) are undefined, while
+  `ID_AA64ISAR0_EL1.Atomic` says FEAT_LSE. libpthread's read/write locks
+  and libdispatch use the 64-bit pair form (`casp x0, x1, x2, x3, [x27]`,
+  `0x48207F62`).
+- **`DC ZVA`** (`sys #3, C7, C4, #1, Xt`: `0xD50B7420 | Rt`) is undefined
+  and `DCZID_EL0` reads `0x10` (prohibited). Linux's libc asks the
+  register; Darwin's `bzero` doesn't (Apple's cores all zero 64-byte
+  blocks). rsemu-cpu-arm 0.4.17 implements it behind `SCTLR_EL1.DZE`,
+  which nixvm's `SCTLR_EL1` for EL0 would then have to set.
 
 ### Speed
 

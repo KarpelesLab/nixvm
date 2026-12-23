@@ -446,6 +446,12 @@ fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+thread_local! {
+    /// Whether this test's guests run on the software CPU whatever the host
+    /// has: `tests/darwin/arm64e.rs` runs the real-root tests so.
+    static SOFT_CPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Run `argv` in `root` on rsemu: (exit code, stdout, stderr).
 fn boot(root: &Path, argv: &[&str]) -> (i32, String, String) {
     boot_with(root, argv, 256 << 20)
@@ -471,6 +477,7 @@ fn boot_on(
     }
     let outcome = builder
         .arch(Arch::Aarch64)
+        .prefer_interp(SOFT_CPU.get())
         .mem_bytes(mem)
         .root_dir(root)
         .no_work_dir()
