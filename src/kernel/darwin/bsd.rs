@@ -119,6 +119,8 @@ impl Kernel {
                 Some(p) => Call::linux(Sysno::Getsid, [p, 0, 0, 0, 0, 0], Post::Pid),
                 None => Call::fail(Errno::ESRCH),
             },
+            sys::GETPRIORITY => self.darwin_priority(cx, None, a[0], a[1], vcpu, mem),
+            sys::SETPRIORITY => self.darwin_priority(cx, Some(a[2]), a[0], a[1], vcpu, mem),
             sys::THREAD_SELFID => l(Sysno::Gettid, [0; 6]),
             sys::ISSETUGID => Call::done(0, Post::Bsd),
             sys::UMASK => l(Sysno::Umask, [a[0], 0, 0, 0, 0, 0]),

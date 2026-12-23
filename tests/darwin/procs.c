@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -30,6 +31,12 @@ int main(int argc, char **argv) {
         printf("spawned pgrp_own=%d ppid_ok=%d fd5=%d\n", getpgrp() == getpid(),
                getppid() > 1, fcntl(5, F_GETFD) != -1);
         return 4;
+    }
+    if (argc > 1 && strcmp(argv[1], "ids") == 0) {
+        // Spawned with flags: its session, its IDs, its nice value.
+        printf("spawned session_own=%d euid_real=%d egid_real=%d nice=%d\n", getsid(0) == getpid(),
+               geteuid() == getuid(), getegid() == getgid(), getpriority(PRIO_PROCESS, 0));
+        return 6;
     }
 
     // fork: the child sees 0 and its parent; the parent its child.
@@ -70,6 +77,59 @@ int main(int argc, char **argv) {
     close(p[0]);
     waitpid(pid, &st, 0);
     printf("spawn r=%d code=%d out=%s", r, WEXITSTATUS(st), buf);
+
+    // A session of its own (SETSID), and its effective IDs the real ones
+    // (RESETIDS: the parent's effective IDs are another user's for the
+    // spawn, where it may take them); the nice value is inherited.
+    pipe(p);
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+    posix_spawn_file_actions_addclose(&fa, p[0]);
+    posix_spawnattr_init(&at);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_RESETIDS);
+    char *iargv[] = {argv[0], "ids", NULL};
+    int nice_set = setpriority(PRIO_PROCESS, 0, 7) == 0;
+    int other = getuid() == 0 && setegid(20) == 0 && seteuid(501) == 0;
+    r = posix_spawn(&pid, argv[0], &fa, &at, iargv, environ);
+    if (other)
+        other = seteuid(0) == 0 && setegid(0) == 0;
+    close(p[1]);
+    slurp(p[0], buf, sizeof buf);
+    close(p[0]);
+    waitpid(pid, &st, 0);
+    printf("spawn_ids r=%d code=%d nice_set=%d root=%d %s", r, WEXITSTATUS(st), nice_set,
+           getuid() != 0 || other, buf);
+
+    // Priorities: the nice value as it is, below zero only for who may;
+    // a process group's; the background state of a thread and a process.
+    errno = 0;
+    int nice_now = getpriority(PRIO_PROCESS, 0);
+    int nice_pid = getpriority(PRIO_PROCESS, getpid());
+    // (A group's is the lowest of its processes'.)
+    int nice_group = getpriority(PRIO_PGRP, 0) <= nice_now;
+    int lowered = setpriority(PRIO_PROCESS, 0, 0) == 0 || errno == EACCES;
+    int nobody = getpriority(PRIO_PROCESS, 99999) == -1 && errno == ESRCH;
+    errno = 0;
+    int negative = getpriority(PRIO_PROCESS, -1) == -1 && errno == EINVAL;
+    errno = 0;
+    int other_thread = setpriority(PRIO_DARWIN_THREAD, 5, 0) == -1 && errno == EINVAL;
+    int bg = getpriority(PRIO_DARWIN_THREAD, 0) == 0 &&
+             setpriority(PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG) == 0 &&
+             getpriority(PRIO_DARWIN_THREAD, 0) == 1 &&
+             setpriority(PRIO_DARWIN_THREAD, 0, 7) == 0 &&
+             getpriority(PRIO_DARWIN_THREAD, 0) == 0;
+    int bg_process = setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG) == 0 &&
+                     getpriority(PRIO_DARWIN_PROCESS, 0) == 1 &&
+                     setpriority(PRIO_DARWIN_PROCESS, 0, 0) == 0 &&
+                     getpriority(PRIO_DARWIN_PROCESS, 0) == 0;
+    errno = 0;
+    int launchd = getpriority(PRIO_DARWIN_PROCESS, 1) == -1 && errno == EPERM;
+    errno = 0;
+    int no_process = getpriority(PRIO_DARWIN_PROCESS, 99999) == -1 && errno == ESRCH;
+    printf("priority now=%d pid=%d group=%d lowered=%d nobody=%d negative=%d other_thread=%d "
+           "bg=%d bg_process=%d launchd=%d no_process=%d\n",
+           nice_now, nice_pid, nice_group, lowered, nobody, negative, other_thread, bg, bg_process,
+           launchd, no_process);
 
     // posix_spawnp through PATH, its output in a pipe.
     pipe(p);

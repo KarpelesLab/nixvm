@@ -137,6 +137,9 @@ pub(super) struct Task {
     /// It waits in `mach_msg` to send (for room in a queue), not to
     /// receive: what an interruption of the call is told as.
     sending: bool,
+    /// The thread was put in the background (`setpriority` with
+    /// `PRIO_DARWIN_THREAD`): told back, nothing more.
+    background: bool,
     /// The exception handlers of the thread and of its task (the
     /// process's: a forked child has copies, a new program keeps them),
     /// and the thread's wait for a handler it was told to
@@ -263,6 +266,7 @@ impl Task {
         self.exc_thread = std::sync::Arc::default();
         self.exc = std::sync::Arc::default();
         self.sending = false;
+        self.background = false;
     }
 
     /// (Linux) signal `sig` was sent to this thread's process.
@@ -302,6 +306,9 @@ impl Task {
 /// A Darwin process's state its threads share.
 #[derive(Debug, Default)]
 pub(super) struct ProcState {
+    /// The process was put in the background (`setpriority` with
+    /// `PRIO_DARWIN_PROCESS`): told back, nothing more.
+    background: bool,
     /// What libpthread registered.
     pthread: Option<thread::Pthread>,
     /// The workqueue (libdispatch's thread pool).
@@ -342,6 +349,7 @@ impl Task {
             fault: thread_state::Fault::default(),
             charged: false,
             sending: false,
+            background: false,
             exc_thread: std::sync::Arc::default(),
             exc_proc: std::sync::Arc::default(),
             exc: std::sync::Arc::default(),
@@ -375,6 +383,9 @@ pub(super) enum Post {
     /// A BSD call whose success always reads 0 (the Linux call returned a
     /// count Darwin doesn't).
     Zero,
+    /// A BSD call whose value is what it is, below zero too
+    /// (`getpriority`'s).
+    Signed,
     /// A BSD call returning a process ID: Darwin's ([`abi::pid_from_linux`]).
     Pid,
     /// `getppid`: as [`Post::Pid`], and 0 (no parent here) is launchd, 1.
@@ -658,7 +669,7 @@ impl Kernel {
     ) -> (u64, u64, bool) {
         let bsd_err = |ret: i64| (abi::errno_from_linux(ret.unsigned_abs()), 0, true);
         match call.post {
-            Post::Raw => (ret as u64, 0, false),
+            Post::Raw | Post::Signed => (ret as u64, 0, false),
             Post::Mach => {
                 if is_err(ret) {
                     let k = if ret == -4 { 14 } else { abi::kern::FAILURE }; // KERN_ABORTED
@@ -881,6 +892,7 @@ impl Kernel {
             // Handled in `darwin_result`.
             Post::Bsd
             | Post::Zero
+            | Post::Signed
             | Post::Pid
             | Post::Ppid
             | Post::Mach

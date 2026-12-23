@@ -40,10 +40,12 @@ use crate::vcpu::{GuestMemory, Vcpu};
 pub(super) const SPAWN_CONTINUE: u64 = 0x6e69_7876;
 
 /// `POSIX_SPAWN_*` attribute flags.
+const RESETIDS: u32 = 0x1;
 const SETPGROUP: u32 = 0x2;
 const SETSIGDEF: u32 = 0x4;
 const SETSIGMASK: u32 = 0x8;
 const SETEXEC: u32 = 0x40;
+const START_SUSPENDED: u32 = 0x80;
 const SETSID: u32 = 0x400;
 const CLOEXEC_DEFAULT: u32 = 0x4000;
 
@@ -126,6 +128,7 @@ impl Task {
             fault: super::thread_state::Fault::default(),
             charged: false,
             sending: false,
+            background: false,
             // (The task's exception handlers are inherited, as XNU's
             // `ipc_task_init` does; the thread's are its own.)
             exc_thread: Arc::default(),
@@ -285,6 +288,11 @@ impl Kernel {
             }
         }
         let [flags, sigdefault, sigmask, pgroup] = attrs;
+        // A child that starts suspended (a debugger's) isn't made.
+        if flags & START_SUSPENDED != 0 {
+            self.note_unsupported("Darwin posix_spawn START_SUSPENDED", 0);
+            return Call::fail(Errno::EOPNOTSUPP);
+        }
         if flags & SETEXEC != 0 {
             if count != 0 {
                 self.note_unsupported("Darwin posix_spawn SETEXEC with file actions", 0);
@@ -438,6 +446,15 @@ impl Kernel {
             let g = abi::pid_to_linux(u64::from(plan.pgroup)).ok_or(err(Errno::EPERM))?;
             call(cx, Sysno::Setpgid, [0, g, 0, 0, 0, 0], mem)?;
         }
+        if plan.flags & RESETIDS != 0 {
+            // The effective IDs become the real ones (as the child sees
+            // them): the group first, while it still may.
+            let keep = u64::MAX;
+            let gid = call(cx, Sysno::Getgid, [0; 6], mem)? as u64;
+            call(cx, Sysno::Setresgid, [keep, gid, keep, 0, 0, 0], mem)?;
+            let uid = call(cx, Sysno::Getuid, [0; 6], mem)? as u64;
+            call(cx, Sysno::Setresuid, [keep, uid, keep, 0, 0, 0], mem)?;
+        }
         // Descriptors the actions name stay open under CLOEXEC_DEFAULT.
         let mut keep = Vec::new();
         for i in 0..plan.count {
@@ -519,6 +536,118 @@ impl Kernel {
             }
         }
         Ok(())
+    }
+
+    /// `getpriority(which, who)` and `setpriority(which, who, prio)`: the
+    /// nice value of a process, a process group or a user's processes (the
+    /// kernel's own, which weighs CPU time), told as it is (−20 to 20, not
+    /// Linux's 20 less it); and Darwin's background state of the calling
+    /// thread (`PRIO_DARWIN_THREAD`) or of a process
+    /// (`PRIO_DARWIN_PROCESS`), which is kept and told back — nothing here
+    /// is throttled by it. (The kernel's nice values end at 19: Darwin's
+    /// 20 is told as 19.)
+    pub(super) fn darwin_priority(
+        &self,
+        cx: &mut ServiceCtx,
+        set: Option<u64>,
+        which: u64,
+        who: u64,
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> Call {
+        /// `PRIO_PROCESS`, `PRIO_PGRP`, `PRIO_USER`; `PRIO_DARWIN_THREAD`,
+        /// `PRIO_DARWIN_PROCESS`; `PRIO_DARWIN_BG`, `PRIO_DARWIN_NONUI`.
+        const USER: u32 = 2;
+        const DARWIN_THREAD: u32 = 3;
+        const DARWIN_PROCESS: u32 = 4;
+        const BG: u32 = 0x1000;
+        const NONUI: u32 = 0x1001;
+        let (which, who) = (which as u32, who as u32);
+        if which == DARWIN_THREAD {
+            // The calling thread and no other: anything but
+            // PRIO_DARWIN_BG takes it out of the background.
+            let Some(d) = cx.cur.darwin.as_mut().filter(|_| who == 0) else {
+                return Call::fail(Errno::EINVAL);
+            };
+            return match set {
+                None => Call::done(i64::from(d.background), Post::Bsd),
+                Some(p) => {
+                    d.background = p as u32 == BG;
+                    Call::done(0, Post::Bsd)
+                }
+            };
+        }
+        if which == DARWIN_PROCESS {
+            // The caller's process, or one of its user's (any, for who
+            // may renice any): its state is its threads' to tell.
+            let state = match abi::pid_to_linux(who.into()) {
+                _ if who == 0 => cx.cur.darwin.as_ref().map(|d| Arc::clone(&d.state)),
+                Some(p) if p == cx.cur.tgid as u64 => {
+                    cx.cur.darwin.as_ref().map(|d| Arc::clone(&d.state))
+                }
+                // launchd's is nobody's to tell or set.
+                None => return Call::fail(Errno::EPERM),
+                Some(p) => {
+                    const CAP_SYS_NICE: u32 = 23;
+                    let capable = self.ns_capable(cx, cx.cur.ns.user, CAP_SYS_NICE);
+                    let sh = self.shared.lock().unwrap();
+                    let found = sh.procs.iter().flatten().map(|s| &s.info).find(|i| {
+                        i.tgid as u64 == p
+                            && !i.is_thread
+                            && self.visible_pid(cx, i.tgid) != 0
+                            && !matches!(i.run, crate::kernel::RunState::Zombie(_))
+                    });
+                    let Some(i) = found else {
+                        return Call::fail(Errno::ESRCH);
+                    };
+                    let mine = cx.cur.ns.user == i.ns.user
+                        && [cx.cur.creds.euid, cx.cur.creds.ruid].contains(&i.creds.ruid);
+                    if !(mine || capable && cx.cur.ns.user == i.ns.user) {
+                        return Call::fail(Errno::EPERM);
+                    }
+                    i.darwin.as_ref().map(|d| Arc::clone(&d.state))
+                }
+            };
+            // (One that is no Darwin program has no such state.)
+            let Some(state) = state else {
+                return Call::fail(Errno::ESRCH);
+            };
+            let mut st = state.lock().unwrap();
+            return match set.map(|p| p as u32) {
+                None => Call::done(i64::from(st.background), Post::Bsd),
+                // (NONUI forbids the window server, of which there is
+                // none, and leaves the rest as it is.)
+                Some(NONUI) => Call::done(0, Post::Bsd),
+                Some(p) => {
+                    st.background = p == BG;
+                    Call::done(0, Post::Bsd)
+                }
+            };
+        }
+        // A process or a group by its Darwin number (0: the caller's).
+        let who = match which {
+            USER => u64::from(who),
+            _ if (who as i32) < 0 => return Call::fail(Errno::EINVAL),
+            _ if who == 0 => 0,
+            _ => match abi::pid_to_linux(who.into()) {
+                Some(p) => p,
+                None => return Call::fail(Errno::ESRCH),
+            },
+        };
+        let which = u64::from(which);
+        if let Some(prio) = set {
+            // (prio is an int: sign-extended for the kernel's clamp.)
+            let prio = i64::from(prio as i32) as u64;
+            return Call::linux(Sysno::Setpriority, [which, who, prio, 0, 0, 0], Post::Bsd);
+        }
+        let nr = super::linux_nr(Sysno::Getpriority);
+        let args = [which, who, 0, 0, 0, 0];
+        let r = self.dispatch(cx, Sysno::Getpriority, nr, &args, vcpu, mem);
+        if super::is_err(r) {
+            Call::done(r, Post::Bsd)
+        } else {
+            Call::done(20 - r, Post::Signed)
+        }
     }
 
     /// A spawn child's exec (or the work before it) failed with `e`: tell

@@ -692,6 +692,28 @@ static void procs(void) {
     r = sys6(PROC_INFO, 9, pid, 4, 0, (i64)big, 0);
     kv("pid_rusage", err(r) * 1000 + (u64)(w64(big + 64) > 0));
     kv("pid_rusage_bad_flavor", err(sys6(PROC_INFO, 9, pid, 99, 0, (i64)big, 0)));
+
+    // getpriority (100) and setpriority (96): the nice value as it is,
+    // below zero too; who is nobody; the background state of the thread
+    // (PRIO_DARWIN_THREAD, 3) and of the process (PRIO_DARWIN_PROCESS, 4).
+    kv("nice", (u64)sys(100, 0, 0, 0));
+    kv("nice_set", err(sys6(96, 0, 0, 5, 0, 0, 0)));
+    kv("nice_now", (u64)sys(100, 0, pid, 0));
+    r = sys6(96, 0, 0, -3, 0, 0, 0);
+    kv("nice_below", err(r) * 1000 + (u64)(sys6(100, 0, 0, 0, 0, 0, 0).x0 == -3));
+    kv("nice_group", (u64)(sys(100, 1, 0, 0) == -3));
+    kv("nice_nobody", err(sys6(100, 0, 9999, 0, 0, 0, 0)));
+    kv("nice_which", err(sys6(100, 9, 0, 0, 0, 0, 0)));
+    sys(96, 0, 0, 0);
+    kv("bg_thread", (u64)sys(100, 3, 0, 0) * 100 + err(sys6(96, 3, 0, 0x1000, 0, 0, 0)) * 10 +
+                        (u64)sys(100, 3, 0, 0));
+    // (Another thread's can't be named; another process's is its user's.)
+    kv("bg_thread_other", err(sys6(96, 3, 5, 0, 0, 0, 0)));
+    kv("nice_negative_pid", err(sys6(100, 0, -1, 0, 0, 0, 0)));
+    kv("bg_launchd", err(sys6(100, 4, 1, 0, 0, 0, 0)));
+    kv("bg_process", err(sys6(96, 4, pid, 0x1000, 0, 0, 0)) * 10 + (u64)sys(100, 4, 0, 0));
+    sys(96, 3, 0, 0);
+    sys(96, 4, 0, 0);
 }
 
 int main(int argc, char **argv, char **envp, char **apple) {
