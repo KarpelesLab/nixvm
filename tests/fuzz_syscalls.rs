@@ -1231,3 +1231,32 @@ fn a_wall_time_limit_ends_a_guest_that_spins_without_a_timer() {
         }
     }
 }
+
+/// A signal for a 32-bit task whose stack pointer is below the size of a
+/// frame subtracted past zero (`syscalls_i386` seed 0x18f3f2af5294b82e).
+/// The pointer is 32 bits wide and wraps to the top of the 4 GiB: the
+/// frame goes there if that is the task's to write (the top of its stack
+/// is, here; on Linux the last pages are nobody's), or the task dies of
+/// `SIGSEGV`.
+#[test]
+fn a_32_bit_signal_frame_under_a_stack_pointer_near_zero_wraps() {
+    // i386: 174 rt_sigaction, 37 kill. The handler of SIGUSR1, with
+    // SA_SIGINFO and without.
+    for flags in [4u32, 0] {
+        let act = [0x40_0800, flags, 0, 0, 0].map(u32::to_le_bytes).concat();
+        for sp in [0, 8, 0x200] {
+            let r = ran(
+                I386,
+                &[
+                    Op::sys(0, 174, [10, SCRATCH, 0, 8, 0, 0]).poke(SCRATCH, &act),
+                    Op::sys(0, 37, [0, 10, 0, 0, 0, 0]).sp(sp),
+                ],
+            );
+            assert_eq!(r.rets, [0, 0], "{sp:#x}");
+            assert!(
+                matches!(r.exited, Some(0 | KILLED_BY_SIGSEGV)),
+                "{sp:#x}: {r:?}"
+            );
+        }
+    }
+}

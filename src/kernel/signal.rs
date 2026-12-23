@@ -2361,8 +2361,10 @@ impl Kernel {
                 img[480..484].copy_from_slice(&(size as u32).to_le_bytes());
                 img.extend_from_slice(&FP_XSTATE_MAGIC2.to_le_bytes());
             }
-            let buf_fx = (sp - img.len() as u64) & !63;
-            fpstate = buf_fx - FREGS_SIZE;
+            // (32-bit arithmetic, as the stack pointer is: one near zero
+            // wraps to the top of the address space, where the writes fail.)
+            let buf_fx = sp.wrapping_sub(img.len() as u64) & 0xffff_ffc0;
+            fpstate = buf_fx.wrapping_sub(FREGS_SIZE) & 0xffff_ffff;
             let header = fsave_header(&img, user_cs, vcpu.segment_selector(3));
             if mem.write(buf_fx, &img).is_err() || mem.write(fpstate, &header).is_err() {
                 return false;
@@ -2376,7 +2378,7 @@ impl Kernel {
             SIGFRAME32_SIZE
         };
         // `align_sigframe`: `(sp + 4)` 16-byte aligned, as after a `call`.
-        let frame = ((sp - size + 4) & !15) - 4;
+        let frame = ((sp.wrapping_sub(size).wrapping_add(4) & !15).wrapping_sub(4)) & 0xffff_ffff;
         // The sigcontext.
         let mut sc = [0u8; SC32_SIZE as usize];
         {
