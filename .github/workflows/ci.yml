@@ -83,8 +83,16 @@ jobs:
       - name: Clippy (VNC server, warnings denied)
         run: cargo clippy --all-targets --features vnc -- -D warnings
 
+      # vnc_display and vnc_kms show a guest's screen to a viewer: x86-64 Linux
+      # only (empty elsewhere), with a guest program built by gcc.
       - name: Test (VNC server)
-        run: cargo test --features vnc --test vnc
+        run: |
+          set -o pipefail
+          cargo test --features vnc --test vnc --test vnc_display --test vnc_kms -- --nocapture 2>&1 | tee vnc.log
+          if grep -q 'skipping' vnc.log; then
+            echo '::error::a VNC display test skipped itself'
+            exit 1
+          fi
 
       - name: Clippy (tunnel networking, warnings denied)
         run: cargo clippy --all-targets --features tunnel -- -D warnings
@@ -250,12 +258,13 @@ jobs:
           echo "== ptrace_regs32"
           sudo "$RUNNER_TEMP/ptrace_regs32"
 
-      # Pull real images from Docker Hub and run them as `docker run` would.
+      # Pull real images from Docker Hub and run them as `docker run` would;
+      # snapshot a machine on one and restore it by the image's digest.
       - name: Pull and run Docker images
         if: matrix.backend == 'kvm'
         run: |
           set -o pipefail
-          NIXVM_OCI_TESTS=1 cargo test --features oci,fetch,oci-net --test oci_images -- --nocapture 2>&1 | tee oci.log
+          NIXVM_OCI_TESTS=1 cargo test --features oci,fetch,oci-net --test oci_images --test snapshot_fs -- --nocapture 2>&1 | tee oci.log
           if grep -q 'skipping' oci.log; then
             echo '::error::the image pull tests skipped themselves'
             exit 1
@@ -282,6 +291,37 @@ jobs:
           # that one needs a live bridge, so it is expected to skip here.
           if grep -Eq '(^|[^/])NIXVM_ALPINE_TAR(GZ)? not set' boot.log; then
             echo '::error::a test skipped itself for lack of an Alpine image'
+            exit 1
+          fi
+
+      # The same image through the embedder's API, unpacked into a host
+      # directory with a bind as the working directory (embed), and driven
+      # with one pump per command as the browser front end does (vfork_shell).
+      # Linux only: the unpacked root has not been tried on a Mac's filesystem.
+      - name: Run the embedding and vfork tests on the Alpine image
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          cargo test --features fstool,targz,tunnel --test embed --test vfork_shell -- --nocapture 2>&1 | tee embed.log
+          # vfork_shell returns without a word when it has no image: require
+          # the output of its last command.
+          if grep -q 'NIXVM_ALPINE_TAR not set' embed.log || ! grep -q '^\[echo alive\] .*out="alive' embed.log; then
+            echo '::error::a test skipped itself for lack of an Alpine image'
+            exit 1
+          fi
+
+      # Shell pipelines of the image's own programs (sort, awk's floating
+      # point, gzip, xargs), each in a fresh sandbox on this leg's backend.
+      - name: Run x86-64 programs from the unpacked Alpine image
+        if: matrix.guest == 'x86_64'
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/alpine-root"
+          tar -xf "$NIXVM_ALPINE_TAR" -C "$RUNNER_TEMP/alpine-root"
+          NIXVM_X86_ROOT="$RUNNER_TEMP/alpine-root" \
+            cargo test --features fstool,targz,tunnel --test x86_programs -- --nocapture 2>&1 | tee programs.log
+          if grep -q 'skipping' programs.log; then
+            echo '::error::the x86-64 program test skipped itself'
             exit 1
           fi
 
