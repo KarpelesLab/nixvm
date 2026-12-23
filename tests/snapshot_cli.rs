@@ -707,7 +707,7 @@ fn a_live_update_carries_the_count_of_process_snapshots() {
     let sock = scratch("count.sock");
     let out = out_dir("count");
     let mut run = Command::new(NIXVM)
-        .args(["run", "--control"])
+        .args(["run", "--empty-root", "--control"])
         .arg(&sock)
         .arg("--snapshot-on-process-failure")
         .arg(out.join("crash-%n.nxs"))
@@ -1992,6 +1992,7 @@ fn the_cli_snapshots_process_failures_and_writes_cores() {
     let pattern = out.join("cli-%n.nxs");
     let (code, stdout, stderr) = nixvm(&[
         os("run"),
+        os("--empty-root"),
         os("--workdir"),
         dir.as_os_str(),
         os("--snapshot-on-process-failure"),
@@ -2112,6 +2113,7 @@ fn the_cli_snapshots_process_failures_and_writes_cores() {
     // Options that need the pattern say so.
     let (code, _, stderr) = nixvm(&[
         os("run"),
+        os("--empty-root"),
         os("--snapshot-process-limit"),
         os("2"),
         os("--"),
