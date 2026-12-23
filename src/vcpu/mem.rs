@@ -450,7 +450,7 @@ impl GuestMemory {
         }
     }
 
-    /// Bring the vDSO's clocks up to the host's ([`ctrl::resync_vvar`]), for
+    /// Bring the vDSO's clocks up to the host's (`ctrl::resync_vvar`), for
     /// a machine whose monotonic clock is the host's moved by
     /// `mono_offset_ns`: as a task comes back from a call that waited, so
     /// its own clock agrees the wait was as long as the kernel timed it.
