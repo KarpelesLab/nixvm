@@ -1182,6 +1182,39 @@ mod tests {
         }
     }
 
+    /// A guest told of the core's pointer authentication can't go on where
+    /// there is none: a snapshot records the features its guest could see,
+    /// and a restore compares them with the restoring CPU's
+    /// (`features::aarch64_missing`). Today's Linux guests are told of none
+    /// ([`advertised`]), so their snapshots restore on either.
+    #[test]
+    fn a_guest_told_of_pointer_authentication_is_refused_where_there_is_none() {
+        use crate::vcpu::features::aarch64_missing;
+        let cfg = part();
+        let told = CpuFeatures {
+            id_aa64isar1: cfg.id_aa64isar1(),
+            ..CpuFeatures::new(cfg.midr, cfg.id_aa64pfr0(), cfg.id_aa64isar0())
+        };
+        let (hwcap, _) = told.hwcaps();
+        assert_eq!(hwcap >> 30 & 0b11, 0b11, "paca and pacg");
+        assert_eq!(told.id_aa64isar1 >> 4 & 0xf, u64::from(pauth_level()));
+        let cfg = advertised();
+        let hidden = CpuFeatures {
+            id_aa64isar1: cfg.id_aa64isar1(),
+            ..CpuFeatures::new(cfg.midr, cfg.id_aa64pfr0(), cfg.id_aa64isar0())
+        };
+        let missing = aarch64_missing(&told, &hidden);
+        for field in ["ID_AA64ISAR1_EL1.APA", "ID_AA64ISAR1_EL1.GPA"] {
+            assert!(
+                missing.iter().any(|m| m.starts_with(field)),
+                "{field} in {missing:?}"
+            );
+        }
+        assert_eq!(missing.len(), 2, "{missing:?}");
+        // The other way, nothing is missing.
+        assert_eq!(aarch64_missing(&hidden, &told), Vec::<String>::new());
+    }
+
     /// With keys, the core's `PAC*` and `AUT*` sign and authenticate, and
     /// [`pac_sign`] computes what they do; a fork keeps the keys, a new image
     /// starts without them, and without them the instructions leave pointers
