@@ -191,10 +191,22 @@ fn median(mut f: impl FnMut() -> Duration) -> Duration {
 /// and a loop of `syscalls` round trips through the host.
 fn speed(arch: Arch, loops: &[(&str, Vec<u8>)], iters: u64, counter: usize, sys: &[u8]) {
     let b = crate::vcpu::interpreter(arch).unwrap();
-    let name = b.name();
+    let label = format!("{} {}", arch.as_str(), b.name());
+    speed_on(&label, |code| guest(&*b, code), loops, iters, counter, sys);
+}
+
+/// [`speed`] over the guests `make` builds, reported as `label`.
+fn speed_on(
+    label: &str,
+    make: impl Fn(&[u8]) -> (GuestMemory, Box<dyn Vcpu>),
+    loops: &[(&str, Vec<u8>)],
+    iters: u64,
+    counter: usize,
+    sys: &[u8],
+) {
     for (what, code) in loops {
         let t = median(|| {
-            let (mut mem, mut vcpu) = guest(&*b, code);
+            let (mut mem, mut vcpu) = make(code);
             vcpu.set_reg(counter, iters);
             let start = Instant::now();
             assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
@@ -203,14 +215,13 @@ fn speed(arch: Arch, loops: &[(&str, Vec<u8>)], iters: u64, counter: usize, sys:
         #[allow(clippy::cast_precision_loss)] // a report
         let per = t.as_secs_f64() * 1e9 / iters as f64;
         println!(
-            "{} {name}: {what}: {:.1} ms for {iters} trips ({per:.1} ns/trip)",
-            arch.as_str(),
+            "{label}: {what}: {:.1} ms for {iters} trips ({per:.1} ns/trip)",
             t.as_secs_f64() * 1e3
         );
     }
     let n = 200_000u32;
     let t = median(|| {
-        let (mut mem, mut vcpu) = guest(&*b, sys);
+        let (mut mem, mut vcpu) = make(sys);
         let start = Instant::now();
         for _ in 0..n {
             assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
@@ -219,8 +230,7 @@ fn speed(arch: Arch, loops: &[(&str, Vec<u8>)], iters: u64, counter: usize, sys:
         start.elapsed()
     });
     println!(
-        "{} {name}: syscall loop: {:.1} ms for {n} ({:.0} ns/syscall)",
-        arch.as_str(),
+        "{label}: syscall loop: {:.1} ms for {n} ({:.0} ns/syscall)",
         t.as_secs_f64() * 1e3,
         t.as_secs_f64() * 1e9 / f64::from(n)
     );
@@ -283,5 +293,82 @@ fn speed_aarch64() {
         20_000_000,
         2,
         &words(&[0xD280_1588, 0xD400_0001, 0x17FF_FFFE]),
+    );
+}
+
+/// A 32-bit ARM program on the A-profile core: the path an armhf userland
+/// runs on, with its own memory window and exclusive monitor.
+#[test]
+#[ignore = "a report: run with --release --ignored --nocapture"]
+fn speed_aarch32() {
+    let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    let halves = |h: &[u16]| h.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>();
+    let b = crate::vcpu::interpreter(Arch::Aarch64).unwrap();
+    // The program at `CODE` in ARM state, or in Thumb state from `CODE + 1`.
+    let make = |thumb: bool| {
+        let b = &b;
+        move |code: &[u8]| {
+            let (mem, mut vcpu) = guest(&**b, code);
+            vcpu.reset(CODE + u64::from(thumb), STACK - 64);
+            assert!(vcpu.set_aarch32(true));
+            (mem, vcpu)
+        }
+    };
+    let arm = [
+        // L: add r0, r0, r2; eor r0, r0, #0x55; subs r2, r2, #1; bne L; svc #0
+        (
+            "alu loop",
+            words(&[
+                0xE080_0002,
+                0xE220_0055,
+                0xE252_2001,
+                0x1AFF_FFFB,
+                0xEF00_0000,
+            ]),
+        ),
+        // L: ldr r3, [sp, #-8]; add r3, r3, r2; str r3, [sp, #-8];
+        // subs r2, r2, #1; bne L; svc #0
+        (
+            "memory loop",
+            words(&[
+                0xE51D_3008,
+                0xE083_3002,
+                0xE50D_3008,
+                0xE252_2001,
+                0x1AFF_FFFA,
+                0xEF00_0000,
+            ]),
+        ),
+    ];
+    // L: mov r7, #20; svc #0; b L
+    speed_on(
+        "aarch32 rsemu (ARM)",
+        make(false),
+        &arm,
+        20_000_000,
+        2,
+        &words(&[0xE3A0_7014, 0xEF00_0000, 0xEAFF_FFFC]),
+    );
+    let thumb = [
+        // L: adds r0, r0, r2; eors r0, r1; subs r2, #1; bne L; svc #0
+        (
+            "alu loop",
+            halves(&[0x1880, 0x4048, 0x3A01, 0xD1FB, 0xDF00]),
+        ),
+        // L: ldr r3, [sp, #0]; adds r3, r3, r2; str r3, [sp, #0];
+        // subs r2, #1; bne L; svc #0
+        (
+            "memory loop",
+            halves(&[0x9B00, 0x189B, 0x9300, 0x3A01, 0xD1FA, 0xDF00]),
+        ),
+    ];
+    // L: movs r7, #20; svc #0; b L
+    speed_on(
+        "aarch32 rsemu (Thumb)",
+        make(true),
+        &thumb,
+        20_000_000,
+        2,
+        &halves(&[0x2714, 0xDF00, 0xE7FC]),
     );
 }
