@@ -90,15 +90,19 @@ Design rules:
 
 ```
 /               overlay: the read-only root (host directory, squashfs or OCI
-                image) under a writable tmpfs; a bare tmpfs with no root given
-/work           the host's current directory, read-write (not with --no-workdir)
+                image) under a writable tmpfs. With no root given: the CLI's
+                `run` and `shell` take the official Alpine image, the library
+                (and `--empty-root`) a bare tmpfs
+/work           the host's current directory, read-write (--workdir-ro:
+                read-only; not with --no-workdir)
 /tmp            tmpfs
 /proc, /sys     synthesized; cgroup v2 at /sys/fs/cgroup
 /dev            devtmpfs (null, zero, random, tty, ptmx, /dev/pts, /dev/shm, …)
 ```
 
-Binds, qcow2 disks, URL files and the embedder's own filesystems mount on top
-(`Sandbox::build_mounts`).
+Binds (`-v host:guest[:ro]`), qcow2 disks, URL files and the embedder's own
+filesystems mount on top (`Sandbox::build_mounts`). In `/work` and in a
+writable bind, nixvm's own cache directory is read-only.
 
 ### 1.4 Backend and guest matrix
 
@@ -357,29 +361,42 @@ of an aarch64 guest on rsemu's A-profile core; `--arch armv7` takes an image's
 Roots come from any OCI registry, verified by digest and cached under
 `~/.nixvm` (`NIXVM_CACHE`), or from a `docker save` or OCI layout archive;
 `nixvm run --image` runs the entrypoint as `docker run` would, with
-`--entrypoint`, `--user`, `--env` and `--arch`. The CLI also has `pull`,
-`snapshot`, `restore`, `ctl`, `update`, the one-shot tools, and flags for CPUs,
-memory, network policy, disks, displays and sound. `Sandbox::execute()` is the
-embedding entry point: the guest gets the stdio, binds, network and limits it
-is given, and the result says how the run went.
+`--entrypoint`, `--user`, `--env` and `--arch`. A pulled image is flattened
+once into the cache and started from that file afterwards (`nixvm run
+--image`, `nixvm pull`, `SandboxBuilder::image`, `image::pull`): keyed by the
+manifest digest, each 64 KiB checked against the file's table of hashes as it
+is read, a damaged or truncated one made again from the cached layers, and
+read-only for a guest whose share holds the cache directory. `nixvm run --
+<cmd>` and `nixvm shell` with no root named start in `/work` on the official
+Alpine image, pinned by digest and pulled on first use (`--empty-root` for
+none; a build without `oci` and `fetch` says it can't pull). `run` takes
+bind mounts (`-v host:guest[:ro]`), a read-only `/work` (`--workdir-ro`), a
+wall-clock limit (`--timeout`) and the software CPU (`--interp`); `nixvm
+images` lists the cached roots and `nixvm images prune` removes what none of
+them needs. The CLI also has `snapshot`, `restore`, `ctl`, `update`, the
+one-shot tools, and flags for CPUs, memory, network policy, disks, displays
+and sound. `Sandbox::execute()` is the embedding entry point: the guest gets
+the stdio, binds, network and limits it is given, and the result says how the
+run went.
 
 - **Exit criteria:** `nixvm run -- npm install` works from a clean machine with
   one command, and the embeddable API is documented. Not met as written: the
-  command needs an image and a network policy
-  (`NIXVM_NET=host nixvm run --image <image> -- …`).
+  default root is there, but Alpine's image has no `npm` and the guest has no
+  network unless asked (`NIXVM_NET=host nixvm run --image node:22-alpine --
+  npm install`, or `NIXVM_DEFAULT_IMAGE` naming such an image).
 - **Open:**
-  - **No default root.** `nixvm run -- <cmd>` and `nixvm shell` start on an
-    empty tmpfs unless `--root`, `--image`, `--azusa` or a qcow2 root is given.
-  - `nixvm run --image` flattens the layers into an in-memory squashfs at
-    every start; the on-disk flattened root that `image::pull` caches (feature
-    `images`) is not used by the CLI.
-  - `run` has no flag for a bind mount (`SandboxBuilder::bind`/`bind_ro`), a
-    read-only `/work`, a time limit (`--timeout` exists only on the one-shot
-    tools) or the software CPU (`--interp` exists only on `restore`).
-  - No `docker run` volumes, published ports or healthchecks.
-  - No config file (`nixvm.toml`), no command to list or prune the image
-    cache, no structured logging: the parser is hand-written and diagnostics
-    are `NIXVM_*` switches.
+  - The default image is plain Alpine: no Node.js, no Python. Which image (or
+    which packages on top of Alpine) the v1.0 command gets is undecided.
+  - A source build with the default features has neither `oci` nor `fetch`,
+    so no default root (the released binaries have both).
+  - Restoring a snapshot of an image root flattens the layers in memory
+    again instead of opening the cached root, and a `docker save` or OCI
+    layout archive is flattened at every start.
+  - An image named by tag asks the registry what the tag names at every
+    start (about half a second); only a reference by digest starts offline.
+  - No `docker run` named volumes, published ports or healthchecks.
+  - No config file (`nixvm.toml`), no structured logging: the parser is
+    hand-written and diagnostics are `NIXVM_*` switches.
   - The library is at 0.0.x with no API stability promise.
 
 ### Phase 12 — Hardening, performance, 1.0 🟡
@@ -746,9 +763,13 @@ Where it stands:
 
 - **Works:** the isolated userland, `/work`, the limits, the exit status, HVF
   on macOS/arm64, KVM on Linux/x86-64, and rsemu elsewhere, including the
-  browser.
+  browser; and the default image: with no root named, `nixvm run` pulls the
+  official Alpine image by digest on first use and starts from its cached,
+  checked root afterwards (Phase 11).
 - **Missing for the sentence above:**
-  - a default image, so the command works without `--image` (Phase 11);
+  - `npm` in that default root: Alpine's image has none, so the command needs
+    an image that does (`--image`, `NIXVM_DEFAULT_IMAGE`) until the default
+    is decided (Phase 11);
   - a recorded `npm install` (and `pip install`) run in the test suite
     (Phases 8 and 12);
   - a decision on the default network policy for that command: egress is off

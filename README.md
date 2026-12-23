@@ -163,14 +163,45 @@ The HVF backend's own tests are `#[ignore]`d for the same reason
 scripts/hvf-test.sh          # builds, ad-hoc codesigns, runs the HVF tests
 ```
 
-The `nixvm` CLI and the public `Sandbox::run()` API drive the full
-image-based pipeline (resolve a cached Alpine squashfs → mount → load → run),
-but image fetch/caching is still a stub (ROADMAP Phase 11) and the default
-mount table doesn't yet wire in the squashfs reader — so that path isn't
-runnable end-to-end yet.
+### Run a command
 
-What **does** work today is running a static ELF directly, via the dev
-harnesses or the embeddable `Sandbox::exec_elf()`:
+```sh
+cargo build --release --features oci,fetch     # the released binaries have both
+nixvm run -- cat /etc/alpine-release           # the first run pulls Alpine (3.5 MiB)
+nixvm run -- sh -c 'echo hi > made-in-the-guest; ls'
+nixvm shell                                    # a shell in the same place
+```
+
+`nixvm run -- <cmd>` runs the command in a Linux userland of its own, with
+the current directory at `/work` (and as its working directory) and nothing
+else of the host. When no root is named, the root is the **official Alpine
+Linux image**, pinned by digest in the source (`image::ALPINE`:
+`docker.io/library/alpine:3.22@sha256:49340b34…`, the multi-platform index,
+so each guest architecture gets its own build). nixvm pulls it itself the
+first time, says so in one line on stderr, and keeps it in the image cache
+(`~/.nixvm/images`, see `NIXVM_CACHE` below); every later run starts from
+that file and asks nobody. The pull is the host's: the guest still has no
+network unless `NIXVM_NET=host` or `--allow-host` gives it one. What the
+guest writes outside `/work` (and other shares) is gone when it exits.
+
+| | |
+|---|---|
+| `--image NAME`, `--root DIR`, `--azusa`, `--root-qcow2 FILE` | another root (see below) |
+| `--empty-root` | no root at all: an empty tmpfs, for a static binary in `/work` |
+| `NIXVM_DEFAULT_IMAGE=NAME@sha256:…` | another default image (a mirror, an image of your own) |
+| `--workdir DIR`, `--workdir-ro`, `--no-workdir` | which host directory is `/work`; read-only; none |
+| `-v HOST:GUEST[:ro]` (`--volume`) | share one more host directory, as `docker run -v` writes it; repeatable |
+| `--timeout DUR` | end the run after `30`, `30s`, `2m`, `1h` of wall-clock time: its processes are killed, a line on stderr says so, the exit status is 137 |
+| `--mem SIZE`, `--cpus N` | guest memory and virtual CPUs |
+| `--interp` | the software CPU (rsemu), even where KVM or HVF would run it |
+| `--env KEY=VAL`, `--user USER`, `--arch ARCH` | as for `--image` below |
+
+The exit status is the command's (128 + the signal that killed it). A build
+without the `oci` and `fetch` features can't pull, so there `run` without a
+root is an error that says so, not a silent empty root.
+
+A static ELF also runs directly, via the dev harnesses or the embeddable
+`Sandbox::exec_elf()`:
 
 ```sh
 # Run a statically-linked aarch64 ELF on the interpreter:
@@ -202,6 +233,11 @@ Useful environment variables (both harnesses):
   and teardown, and `/pkg/main` lookup and read counters — and the CPU
   backend the run got (`backend: kvm`, or e.g. `backend: rsemu (kvm:
   /dev/kvm: permission denied)`).
+- `NIXVM_DEFAULT_IMAGE=NAME` — the image `nixvm run` and `nixvm shell` use
+  when no root is named, instead of the official Alpine one. Name it by
+  digest (`name@sha256:…`) so that it is pinned and starts without a
+  request; e.g. `mirror.gcr.io/library/alpine@sha256:49340b34…` is the same
+  Alpine from Google's mirror when Docker Hub rate-limits.
 - `NIXVM_CACHE=DIR` — where images (`DIR/images`) and AzusaOS packages and
   root snapshots (`DIR/apkg`) are cached. By default `~/.nixvm`; when the
   home directory is missing or unwritable (`nobody`, `HOME=/nonexistent`),
@@ -318,17 +354,58 @@ guest's connection for good.
 ## Root images from a registry, and a persistent root
 
 nixvm ships no images of its own: a guest root is an image from any OCI
-registry, pinned by digest. With the `images` feature, `image::pull` takes
-one for an architecture — over HTTPS in pure Rust (rsurl, TLS on purecrypto;
-no C, no libc of its own, so it builds for the libc-free fullrust target too),
-every manifest and blob checked against its digest — caches its blobs and the
-flattened root (a squashfs file keyed by the manifest digest) on disk, and
-mounts the root read-only straight from that file. A later boot of a
-reference by digest makes no request at all. `image::ALPINE` names the
-official Alpine image (`docker.io/library/alpine:3.22@sha256:49340b34…`; the
-same digest works on `mirror.gcr.io/library/alpine` when Docker Hub
-rate-limits). A tag-only reference (`alpine:3.22`) works too, but only a
-digest pins what you get.
+registry, pinned by digest. With the `oci` and `fetch` features (`images`
+names both), `image::pull` takes one for an architecture — over HTTPS in pure
+Rust (rsurl, TLS on purecrypto; no C, no libc of its own, so it builds for
+the libc-free fullrust target too), every manifest and blob checked against
+its digest — caches its blobs and the flattened root (a squashfs file keyed
+by the manifest digest) on disk, and mounts the root read-only straight from
+that file. A later boot of a reference by digest makes no request at all.
+`image::ALPINE` names the official Alpine image
+(`docker.io/library/alpine:3.22@sha256:49340b34…`; the same digest works on
+`mirror.gcr.io/library/alpine` when Docker Hub rate-limits). A tag-only
+reference (`alpine:3.22`) works too, but only a digest pins what you get, and
+a tag costs a request to the registry at every start to ask what it names.
+
+`nixvm run --image`, the default root of `nixvm run`, `nixvm pull` and
+`SandboxBuilder::image` all use this cache: the first start of an image
+flattens it once, every later one opens the file (about 15 ms for Alpine and
+40 ms for a 1.1 GiB Node.js image on KVM, where flattening them at each
+start took 65 ms and 5 s).
+
+**What is read from the cache is checked, never trusted.** The cache is
+keyed by content: a blob by its SHA-256, a root by the digest of the manifest
+it was made from, and nothing a guest does is written there. A root file ends
+with a table of the SHA-256 of each 64 KiB of it and of the layers it was
+made from, under a checksum. Opening it checks the table, the size and the
+manifest (a file cut short, appended to or left by another image is made
+again from the cached layers); each part is then checked against the table
+the first time it is read, so a start reads and hashes only what the guest
+uses. A part that doesn't match is made again from the layers, which are
+themselves checked against their digests whenever they are read from the
+cache; if that can't be done the read fails, the file is removed and the next
+start pulls the image again. The table catches damage — a bad disk, a crash,
+a partial copy. It is not a defence against someone who can write the cache
+directory, who can rewrite file and table together; so a guest can't: where
+a directory shared with a guest (`/work`, a `-v` or `SandboxBuilder::bind`
+share) holds nixvm's cache — `nixvm run` in your home directory shares
+`~/.nixvm` — the cache's `images` and `apkg` directories are read-only for
+the guest, whatever name or link it reaches them by (`fs::Passthrough::protect`).
+An embedder that mounts host directories of its own keeps the cache out of
+them itself.
+
+```sh
+nixvm pull alpine:3.22@sha256:49340b34…   # fetch and flatten ahead of time
+nixvm images                              # the cached roots, their names, sizes and last use
+nixvm images prune                        # remove what no cached root needs
+nixvm images prune --unused 30d           # … and roots not used for 30 days
+nixvm images prune --layers               # … and the downloaded layers of the roots that stay
+nixvm images prune --all                  # everything
+```
+
+`image::cached_roots` and `image::prune` are the same for an embedder, and
+`image::cached_image_platform` says whether an image can start without a
+request.
 
 32-bit ARM images are pulled by platform: `image::pull_platform` with
 `oci::Platform::ArmV7` (`linux/arm/v7`, falling back to an unmarked `arm`
@@ -649,8 +726,11 @@ Docker without dockerd: nixvm pulls an image (or reads a `docker save` /
 OCI layout archive), flattens its layers into a read-only root under a
 writable layer, and runs its entrypoint with its environment, working
 directory and user, as `docker run` would. Build with the `oci` feature (and
-`fetch` to pull natively); blobs are cached by digest, so a second pull
-fetches only the manifests.
+`fetch` to pull natively). A pulled image's blobs and its flattened root are
+[cached and checked](#root-images-from-a-registry-and-a-persistent-root):
+the second run of an image starts from the root's file, and one named by
+digest (`name@sha256:…`) asks the registry nothing. An archive is flattened
+in memory at each start.
 
 ```sh
 cargo build --release --features oci,fetch
@@ -932,8 +1012,14 @@ unless it installs settings of its own (`Env::new().with("NIXVM_TRACE", "1")`).
 ## Default sandbox layout
 
 ```
-/           tmpfs by default; overlay(passthrough(NIXVM_ROOT), tmpfs) when set
+/           a tmpfs layer over a read-only root: for `nixvm run` and `nixvm shell`
+            the official Alpine image unless --image, --root, --azusa or a qcow2
+            root names another (--empty-root: the tmpfs alone, which is also the
+            library's `Sandbox::builder()` default)
 /work       the host's current working directory, passed through read-write
+            (--workdir DIR: another; --workdir-ro: read-only; --no-workdir: absent)
+<guest dir> each `-v HOST:GUEST[:ro]` (`SandboxBuilder::bind`, `bind_ro`)
+            (in /work and these, nixvm's own cache directory is read-only)
 /tmp,/dev,  synthesized in-sandbox (tmpfs / devfs / procfs / sysfs)
 /proc,/sys
 ```
