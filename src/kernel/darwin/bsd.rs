@@ -289,6 +289,8 @@ impl Kernel {
             sys::GETDIRENTRIES64 => self.darwin_getdirentries(cx, a, vcpu, mem),
             sys::FCNTL | sys::FCNTL_NOCANCEL => self.darwin_fcntl(cx, a, vcpu, mem),
             sys::IOCTL => self.darwin_ioctl(cx, a, vcpu, mem),
+            sys::SELECT | sys::SELECT_NOCANCEL => self.darwin_select(cx, a, vcpu, mem),
+            sys::POLL | sys::POLL_NOCANCEL => self.darwin_poll(cx, a, vcpu, mem),
             sys::SIGPROCMASK | sys::PTHREAD_SIGMASK => self.darwin_sigprocmask(cx, a, vcpu, mem),
             sys::SIGACTION => self.darwin_sigaction(cx, a, vcpu, mem),
             sys::SIGALTSTACK => self.darwin_sigaltstack(cx, a, vcpu, mem),

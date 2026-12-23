@@ -417,6 +417,42 @@ static void locks_and_ttys(void) {
     sys(SYS_close, m, 0, 0);
 }
 
+// select and poll on a pipe: Darwin's 32-bit set words, its timeval.
+static void waits(void) {
+    char buf[8];
+    struct ret r = sys6(SYS_pipe, 0, 0, 0, 0, 0, 0);
+    int rd = (int)r.x0, wr = (int)r.x1;
+    // One set word, with what follows it: Linux's 64-bit words mustn't
+    // reach past a set sized for `nd`.
+    u32 set[2] = {1u << rd, 0xdeadbeef};
+    struct {
+        i64 sec;
+        int usec, pad;
+    } tv = {0, 0, 0};
+    r = sys6(93, rd + 1, (i64)set, 0, 0, (i64)&tv, 0);
+    kv("select_empty", (u64)(!r.carry && r.x0 == 0 && set[0] == 0 && set[1] == 0xdeadbeef));
+    sys(SYS_write, wr, (i64)"x", 1);
+    set[0] = 1u << rd;
+    u32 wset[2] = {1u << wr, 0};
+    tv.usec = 100000;
+    r = sys6(93, wr + 1, (i64)set, (i64)wset, 0, (i64)&tv, 0);
+    kv("select_ready", (u64)(!r.carry && r.x0 == 2 && set[0] == 1u << rd && wset[0] == 1u << wr));
+    tv.usec = 1000000;
+    kv("select_bad_time", err(sys6(93, rd + 1, (i64)set, 0, 0, (i64)&tv, 0)));
+    struct {
+        int fd;
+        short events, revents;
+    } pfd[2] = {{rd, 1 /* POLLIN */, 0}, {wr, 4 /* POLLOUT */, 0}};
+    r = sys6(230, (i64)pfd, 2, 0, 0, 0, 0);
+    kv("poll", (u64)(!r.carry && r.x0 == 2 && pfd[0].revents == 1 && pfd[1].revents == 4));
+    sys(SYS_read, rd, (i64)buf, 1);
+    pfd[0].revents = 0;
+    r = sys6(230, (i64)pfd, 1, 10, 0, 0, 0);
+    kv("poll_timeout", (u64)(!r.carry && r.x0 == 0 && pfd[0].revents == 0));
+    sys(SYS_close, rd, 0, 0);
+    sys(SYS_close, wr, 0, 0);
+}
+
 int main(int argc, char **argv, char **envp, char **apple) {
     (void)envp;
     int fails = 0;
@@ -600,6 +636,7 @@ int main(int argc, char **argv, char **envp, char **apple) {
 
     files();
     locks_and_ttys();
+    waits();
 
     out("hello from darwin\n");
     (void)hex;

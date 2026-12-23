@@ -45,6 +45,17 @@ pub(in crate::kernel) enum After {
     PtyName { user: u64, scratch: u64 },
     /// The call answered: `value` (an `int`) for `user`.
     Word { user: u64, value: u32 },
+    /// `select`: the three sets Linux answered in at `scratch` (each in
+    /// its [`SET_ROOM`](super::select::SET_ROOM)), `bytes` of each for
+    /// `user`'s (0: not asked).
+    Select {
+        user: [u64; 3],
+        scratch: u64,
+        bytes: u64,
+    },
+    /// `poll`: `n` Linux `pollfd`s at `scratch`, their `revents` for
+    /// `user`'s. The count ready is the call's result.
+    Poll { user: u64, scratch: u64, n: u64 },
 }
 
 /// A Linux `struct stat`, as the VM's handlers write it for its
@@ -146,7 +157,7 @@ impl Kernel {
     }
 
     /// Finish a file call: `(x0, x1, error?)`.
-    pub(super) fn darwin_after(after: After, mem: &mut GuestMemory) -> (u64, u64, bool) {
+    pub(super) fn darwin_after(after: After, ret: i64, mem: &mut GuestMemory) -> (u64, u64, bool) {
         let efault = (abi::errno::EFAULT, 0, true);
         let done = |ok: bool| if ok { (0, 0, false) } else { efault };
         match after {
@@ -179,6 +190,41 @@ impl Kernel {
                 )
             }
             After::Word { user, value } => done(mem.write(user, &value.to_le_bytes()).is_ok()),
+            After::Select {
+                user,
+                scratch,
+                bytes,
+            } => {
+                for (i, set) in user.into_iter().enumerate() {
+                    if set == 0 {
+                        continue;
+                    }
+                    let from = scratch + i as u64 * super::select::SET_ROOM;
+                    let Ok(bits) = mem.read_vec(from, bytes as usize) else {
+                        return efault;
+                    };
+                    if mem.write(set, &bits).is_err() {
+                        return efault;
+                    }
+                }
+                (ret as u64, 0, false)
+            }
+            After::Poll { user, scratch, n } => {
+                let Ok(fds) = mem.read_vec(scratch, n as usize * 8) else {
+                    return efault;
+                };
+                for (i, pfd) in fds.chunks(8).enumerate() {
+                    let revents = u16::from_le_bytes([pfd[6], pfd[7]]);
+                    let d = super::select::events_from_linux(revents);
+                    if mem
+                        .write(user + i as u64 * 8 + 6, &d.to_le_bytes())
+                        .is_err()
+                    {
+                        return efault;
+                    }
+                }
+                (ret as u64, 0, false)
+            }
         }
     }
 

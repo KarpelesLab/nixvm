@@ -37,6 +37,7 @@ mod process;
 mod procinfo;
 mod psynch;
 mod region;
+mod select;
 mod setattr;
 mod signal;
 mod signal_x86;
@@ -609,7 +610,7 @@ impl Kernel {
                 }
                 (0, 0, false)
             }
-            Post::After(after) => Self::darwin_after(after, mem),
+            Post::After(after) => Self::darwin_after(after, ret, mem),
             Post::SigMask { user, scratch } => {
                 if user != 0 {
                     let Ok(old) = mem.read_u64(scratch) else {

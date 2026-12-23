@@ -441,6 +441,11 @@ fn darwin_programs_run_on_rsemu() {
         "tiocseta_bad_speed=22",
         "tiocgeta_file=25", // ENOTTY
         "ptygname_file=25",
+        "select_empty=1",
+        "select_ready=1",
+        "select_bad_time=22",
+        "poll=1",
+        "poll_timeout=1",
         "hello from darwin",
     ];
     let lines: Vec<&str> = out.lines().collect();
