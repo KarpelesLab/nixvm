@@ -4101,8 +4101,7 @@ impl Kernel {
         let mut data = Vec::new();
         let mut remaining = super::MAX_RW_COUNT;
         for i in 0..hdr.iovlen {
-            let ent = hdr.iov + i * 16;
-            let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+            let Ok((base, len)) = mem.read_u64_pair(hdr.iov.wrapping_add(i * 16)) else {
                 return err(Errno::EFAULT);
             };
             // Entries may repeat one buffer, so bound the total, not each one.
@@ -4304,12 +4303,15 @@ impl Kernel {
         let mut iovs = Vec::with_capacity(hdr.iovlen as usize);
         let mut total = 0u64;
         for i in 0..hdr.iovlen {
-            let ent = hdr.iov + i * 16;
-            let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent + 8)) else {
+            let Ok((base, len)) = mem.read_u64_pair(hdr.iov.wrapping_add(i * 16)) else {
                 return err(Errno::EFAULT);
             };
+            // (`copy_iovec_from_user`: a length that is negative as a `ssize_t`.)
+            if (len as i64) < 0 {
+                return err(Errno::EINVAL);
+            }
             iovs.push((base, len));
-            total += len;
+            total = total.saturating_add(len);
         }
         // Receive into a bounce buffer at a scratch guest address? No — reuse
         // recvfrom by receiving into the first iovec when there's exactly one
@@ -4516,7 +4518,7 @@ impl Kernel {
                 cbuf.extend_from_slice(&(SOL_SOCKET as i32).to_le_bytes());
                 cbuf.extend_from_slice(&SCM_PIDFD.to_le_bytes());
                 cbuf.extend_from_slice(&fd.to_le_bytes());
-                let _ = mem.write(hdr.control + used as u64, &cbuf);
+                let _ = mem.write(hdr.control.wrapping_add(used as u64), &cbuf);
                 used += cmsg_align(CMSG_HDR_LEN + 4).min(room);
             }
         }
@@ -4575,7 +4577,7 @@ impl Kernel {
         for g in &guest_fds {
             cbuf.extend_from_slice(&g.to_le_bytes());
         }
-        let _ = mem.write(hdr.control + used as u64, &cbuf);
+        let _ = mem.write(hdr.control.wrapping_add(used as u64), &cbuf);
         // The room it takes: CMSG_SPACE, or what's left.
         used + cmsg_align(cmsg_len).min(room)
     }

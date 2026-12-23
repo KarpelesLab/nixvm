@@ -887,3 +887,68 @@ fn a_time_at_the_top_of_the_address_space_is_efault() {
         assert_eq!(r, [3, EFAULT]);
     }
 }
+
+/// A `struct msghdr` at `at`: its `msg_iov` and `msg_iovlen`, nothing else.
+fn msghdr(op: Op, at: u64, iov: u64, iovlen: u64) -> Op {
+    let mut hdr = [0u8; 56];
+    hdr[16..24].copy_from_slice(&iov.to_le_bytes());
+    hdr[24..32].copy_from_slice(&iovlen.to_le_bytes());
+    op.poke(at, &hdr)
+}
+
+/// The vector of a message at the top of the address space is EFAULT
+/// (`sendmsg` and `recvmsg` read each entry's two words at once), lengths
+/// that are negative are EINVAL where their sum overflowed (`recvmsg`), and
+/// the walk of a `sendmmsg` array that can't be read, for the names its
+/// messages go to, stops there.
+#[test]
+fn a_message_takes_a_wild_vector_and_lengths_that_overflow() {
+    for cfg in [X64, A64] {
+        // socketpair(AF_UNIX, SOCK_DGRAM): descriptors 3 and 4.
+        let pair = || sys(cfg, "Socketpair", [1, 2, 0, SCRATCH + 0x800, 0, 0]);
+        let at = SCRATCH + 0x100;
+        for iov in [0xffff_ffff_ffff_fffe, HUGE, WILD] {
+            for name in ["Sendmsg", "Recvmsg"] {
+                let r = took(
+                    cfg,
+                    &[
+                        pair(),
+                        msghdr(sys(cfg, name, [3, at, 0x40, 0, 0, 0]), at, iov, 2),
+                    ],
+                );
+                assert_eq!(r, [0, EFAULT], "{name} {iov:#x}");
+            }
+        }
+        // Two entries of 2^63 and more bytes each.
+        let lens = [SCRATCH, HUGE, SCRATCH, HUGE]
+            .map(u64::to_le_bytes)
+            .concat();
+        let r = took(
+            cfg,
+            &[
+                pair(),
+                msghdr(
+                    sys(cfg, "Recvmsg", [3, at, 0x40, 0, 0, 0]),
+                    at,
+                    SCRATCH + 0x200,
+                    2,
+                )
+                .poke(SCRATCH + 0x200, &lens),
+            ],
+        );
+        assert_eq!(r, [0, EINVAL]);
+        // The fuzzer's: an array of five, 63 bytes from the top.
+        assert_eq!(
+            took(
+                cfg,
+                &[
+                    pair(),
+                    sys(cfg, "Sendmmsg", [3, 0xffff_ffff_ffff_ffc1, 5, 0, 0, 0])
+                ]
+            ),
+            [0, EFAULT]
+        );
+        // And the vectors of `process_vm_readv`.
+        assert_eq!(one(cfg, "ProcessVmReadv", [0, WILD, 6, 0, 0, 0]), EFAULT);
+    }
+}

@@ -13260,7 +13260,7 @@ impl Kernel {
         const MMSGHDR: u64 = 64;
         (0..args[2].min(1024))
             .map(|i| {
-                let ptr = mem.read_u64(args[1] + i * MMSGHDR).unwrap_or(0);
+                let ptr = mem.read_u64(args[1].wrapping_add(i * MMSGHDR)).unwrap_or(0);
                 match self.unix_path_at(cx, ptr, mem) {
                     Some((id, missing)) => (Some(id), missing),
                     None => (None, false),
