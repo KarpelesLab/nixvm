@@ -1411,3 +1411,36 @@ fn a_control_buffer_over_the_limit_is_enobufs() {
         assert_eq!(rets, [RESERVED as i64, 3, ENOBUFS], "{cfg:?}");
     }
 }
+
+/// Still open, and the networking code's to fix: a write to a socket or to
+/// standard output, `sendto` and `sendmsg` copy the whole buffer into host
+/// memory, up to the 2 GiB one call transfers, before the socket or the
+/// stream takes any of it (a file takes it a megabyte at a time, a pipe
+/// what fits); `writev` to a pipe or to standard output and `sendmsg`
+/// gather the whole vector first, the same 2 GiB and as much again while
+/// the buffer grows. From a reservation that costs the guest nothing, the
+/// host allocates and fills that much for the length of the call, for
+/// each task that makes it, outside every limit of the guest's
+/// (`write_socket_fd`, `write_shared_fd`, `sys_writev`, `sys_sendto`,
+/// `sys_sendmsg`; `syscalls_with_devices` seed 0x18f3f2af52820b8f, and
+/// `syscalls_x86_64` and `syscalls_aarch64` in every run of some minutes).
+/// The fuzzers' allocation cap aborts on it: `NIXVM_FUZZ_ALLOC_MB=2048`
+/// runs on past the single buffers.
+#[test]
+#[ignore = "write, writev, sendto and sendmsg to a stream or a socket copy up to 2 GiB of the \
+            guest's buffer into the host before any of it is taken"]
+fn a_send_from_a_reservation_copies_what_the_socket_takes() {
+    for cfg in [X64, A64] {
+        let rets = took(
+            cfg,
+            &[
+                reserve(cfg),
+                // socket(AF_UNIX, SOCK_DGRAM, 0): not connected.
+                sys(cfg, "Socket", [1, 2, 0, 0, 0, 0]),
+                sys(cfg, "Sendto", [3, RESERVED, GIGABYTE, 0x40, 0, 0]),
+                sys(cfg, "Write", [1, RESERVED, GIGABYTE, 0, 0, 0]),
+            ],
+        );
+        assert!(rets[2] < 0, "{rets:?}");
+    }
+}

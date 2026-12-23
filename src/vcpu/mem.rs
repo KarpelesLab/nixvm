@@ -2814,6 +2814,9 @@ impl GuestMemory {
 
     /// Read `len` bytes into a fresh `Vec` (requires `READ`).
     pub fn read_vec(&self, addr: u64, len: usize) -> Result<Vec<u8>, MemError> {
+        /// The most one call copies out of the guest: what the largest
+        /// read or write transfers (Linux's `MAX_RW_COUNT`).
+        const MOST: usize = 0x7fff_f000;
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -2821,6 +2824,15 @@ impl GuestMemory {
         // SSIZE_MAX bytes from a bogus pointer) must fault, not make the host
         // try to allocate it.
         self.check(addr, len, Prot::READ)?;
+        // Nor is every mapped length the host's to copy: a reservation costs
+        // the guest nothing, and a length that names all of one would have
+        // the host commit as much. Callers bound what they ask for by what
+        // they take; this is the bound for one that doesn't.
+        if len > MOST {
+            return Err(MemError::Host(format!(
+                "a copy of {len} bytes of guest memory"
+            )));
+        }
         // Mapped isn't the same as backed: a huge untouched mapping passes the
         // check, and its length mustn't abort the host.
         let mut v = Vec::new();
@@ -3796,6 +3808,26 @@ mod tests {
         assert!(m.read_vec(0x1_0000, 1).is_err(), "unmapped is inaccessible");
         m.map(0x1_0000, PAGE_SIZE, Prot::rw()).unwrap();
         assert_eq!(m.read_vec(0x1_0000, 1).unwrap(), vec![0], "remap is zeroed");
+    }
+
+    /// A mapping costs a guest nothing until it is touched, so a length that
+    /// is mapped isn't yet one the host can afford to copy: `read_vec` has a
+    /// bound of its own, the most one read or write transfers.
+    #[test]
+    fn read_vec_copies_no_more_than_the_largest_transfer() {
+        let mut m = GuestMemory::new_split(DEFAULT_GUEST_BASE, DEFAULT_GUEST_VSIZE, 1 << 20);
+        let at = 0x1_0000_0000;
+        m.map(at, 4 << 30, Prot::READ).unwrap();
+        assert!(matches!(
+            m.read_vec(at, 0x7fff_f001),
+            Err(MemError::Host(_))
+        ));
+        assert_eq!(m.read_vec(at, 0x1000).unwrap(), vec![0; 0x1000]);
+        // What isn't mapped is still a fault, whatever its length.
+        assert!(!matches!(
+            m.read_vec(at + (4 << 30) - 0x1000, 0x7fff_f001),
+            Err(MemError::Host(_)) | Ok(_)
+        ));
     }
 
     /// A guest may unmap its whole address space, a terabyte of it. That
