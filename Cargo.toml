@@ -160,9 +160,9 @@ compcol = { version = "0.7.9", default-features = false, features = [
 # keys that a reader skips when it doesn't know them (`Decoder::skip`).
 minicbor = { version = "2", default-features = false, features = ["alloc"] }
 # Only the CPU cores and their execution and floating-point support.
-rsemu-core = { version = "0.2.10", features = ["ram-host"] }
-rsemu-cpu-arm = { version = "0.4.16", features = ["cpu-arm-a64", "cpu-arm-aprofile-neon"] }
-rsemu-cpu-x86 = { version = "0.4.7", features = ["cpu-x86"] }
+rsemu-core = { version = "0.2.11", features = ["ram-host"] }
+rsemu-cpu-arm = { version = "0.4.17", features = ["cpu-arm-a64", "cpu-arm-aprofile-neon"] }
+rsemu-cpu-x86 = { version = "0.4.8", features = ["cpu-x86"] }
 
 # Userspace TCP/IP (virtual TCP engine + client), gated behind `tunnel`. On
 # wasm32 its clock comes from `pktkit.now_ms`/`pktkit.unix_ms` host imports,
