@@ -1320,4 +1320,49 @@ mod darwin {
         assert!(v2.slide_page(0, &mut page, 0, 0, &mut Vec::new()).is_err());
         slide_info_target(&joined(&b, &[0, 0xff]));
     }
+
+    /// A fat file's header names each slice's CPU, and so does the slice:
+    /// one picked by the first was loaded as the second, an x86-64 program
+    /// on an arm64 machine.
+    #[test]
+    fn a_fat_slice_of_another_cpu_than_its_header_names_is_refused() {
+        for n in 0..8 {
+            let mut rng = Rng::new(n);
+            let all = [
+                thin(&mut rng, Arch::X86_64, false),
+                thin(&mut rng, Arch::Aarch64, false),
+            ];
+            let mut both = fat(&mut rng, &all).bytes;
+            let dyld = [
+                thin(&mut rng, Arch::X86_64, true),
+                thin(&mut rng, Arch::Aarch64, true),
+            ];
+            let dyld = fat(&mut rng, &dyld).bytes;
+            let load = |file: &[u8], arch: Arch| {
+                macho_load_target(&joined(file, &dyld));
+                let accept = load::accepted(arch, true);
+                load::load(
+                    &mut space(arch),
+                    file,
+                    Some(&dyld),
+                    accept,
+                    "/bin/x",
+                    &spec(),
+                    2,
+                )
+            };
+            for arch in [Arch::X86_64, Arch::Aarch64] {
+                assert_eq!(load(&both, arch).map(|l| l.cpu.arch()).ok(), Some(arch));
+            }
+            // The two entries' cputype and cpusubtype, each other's.
+            let entry = if both[3] == 0xbf { 32 } else { 20 };
+            for i in 8..16 {
+                both.swap(i, i + entry);
+            }
+            for arch in [Arch::X86_64, Arch::Aarch64] {
+                let e = load(&both, arch).map(|_| ()).unwrap_err();
+                assert!(e.to_string().contains("another CPU"), "{e}");
+            }
+        }
+    }
 }

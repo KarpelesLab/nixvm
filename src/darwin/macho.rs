@@ -268,12 +268,22 @@ pub fn slices(bytes: &[u8]) -> Result<Vec<Slice<'_>>, MachoError> {
 /// the first CPU in `accept` the file has a slice for.
 ///
 /// # Errors
-/// [`MachoError::NoSlice`] naming what the file has, or what [`slices`]
-/// fails with.
+/// [`MachoError::NoSlice`] naming what the file has, what [`slices`] fails
+/// with, or [`MachoError::Malformed`] for a slice that isn't built for the
+/// CPU the fat header names.
 pub fn select<'a>(bytes: &'a [u8], accept: &[Cpu]) -> Result<Slice<'a>, MachoError> {
     let all = slices(bytes)?;
     for want in accept {
         if let Some(s) = all.iter().find(|s| s.cpu() == Some(*want)) {
+            // A fat header can say anything of its slices: the one picked
+            // must itself be built for that CPU, or an image of another
+            // architecture would be loaded as this one's.
+            let own = le32(s.data, 4).and_then(|t| Ok(Cpu::from_header(t, le32(s.data, 8)?)));
+            if own != Ok(Some(*want)) {
+                return Err(MachoError::Malformed(
+                    "a slice built for another CPU than the fat header names",
+                ));
+            }
             return Ok(*s);
         }
     }
