@@ -1668,6 +1668,9 @@ fn run_slice_smp(
 ) -> (usize, Box<dyn Vcpu>, SliceOutcome) {
     let mut count: u32 = 0;
     let mut progressed = false;
+    // Exits this slice resumed the task from that weren't system calls, and
+    // whether that is as many as a quantum allows (see `Kernel::run_slice`).
+    let (mut resumes, mut quantum_due) = (0u32, false);
     // The program its address space held when this task last ran; another
     // thread's `execve` changes it, and then this thread is gone. Read *before*
     // the zombie check below: an `execve` marks its siblings dead (`de_thread`)
@@ -1723,7 +1726,7 @@ fn run_slice_smp(
         // The lock is dropped at the end of this block — before the service phase
         // re-acquires it — so a locked run never self-deadlocks.
         let synthetic = std::mem::take(&mut resumed);
-        let exit = if synthetic {
+        let exit = if synthetic || std::mem::take(&mut quantum_due) {
             Ok(Exit::Interrupted)
         } else {
             let mut mem = space.lock().unwrap();
@@ -1808,6 +1811,17 @@ fn run_slice_smp(
                     if slice_cap != 0 && count >= slice_cap {
                         return (i, vcpu, SliceOutcome::Preempted);
                     }
+                } else {
+                    // A fault the pager or the task's own handler took:
+                    // nothing pending is delivered at one, and none counts
+                    // above. With no timer to interrupt it
+                    // (`NIXVM_QUANTUM_MS=0`) a vcpu that only ever faulted
+                    // kept this CPU for good, and never saw the SIGKILL of
+                    // the VM's time limits. After many of them the kernel
+                    // makes the interrupt itself, as the serial scheduler
+                    // does: the next step is one, and ends the slice.
+                    resumes += 1;
+                    quantum_due = slice_cap != 0 && resumes >= slice_cap.saturating_mul(16);
                 }
             }
             SliceStep::Yielded => return (i, vcpu, SliceOutcome::Yielded),
@@ -5111,8 +5125,31 @@ impl Kernel {
                     }
 
                     // Await one slice result (kernel lock released while we wait, so
-                    // other workers keep servicing).
-                    let Ok(done) = done_rx.recv() else {
+                    // other workers keep servicing). Not for longer than the
+                    // VM's time limits allow: with every CPU out on a task
+                    // that never comes back by itself (computing, on a vcpu
+                    // with no quantum) nothing looked at them again, and the
+                    // guest outran its wall-time limit for good. The runs
+                    // still out are then called home, for the SIGKILL of a
+                    // limit that passed and to be charged the CPU time they
+                    // used.
+                    let done = match self.limit_wait() {
+                        None => done_rx.recv().ok(),
+                        Some((wait, cpu_limited)) => match done_rx.recv_timeout(wait) {
+                            Ok(done) => Some(done),
+                            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                self.enforce_time_limits(&mut self.shared.lock().unwrap());
+                                if cpu_limited || self.time_limit_reached() {
+                                    for d in dispatched.values() {
+                                        d.kick.kick();
+                                    }
+                                }
+                                continue;
+                            }
+                        },
+                    };
+                    let Some(done) = done else {
                         break Err(VcpuError::Backend("the CPU threads are gone".into()));
                     };
                     let (i, vcpu, out) = match done {
@@ -11419,6 +11456,32 @@ impl Kernel {
         self.limit_hit.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// How long the SMP scheduler may wait for a slice to come back before
+    /// it looks at the VM-wide time ceilings again, and whether one of them
+    /// is on CPU time; `None` with neither set. A quarter second at most,
+    /// less when the wall-clock one is due sooner, and still after either
+    /// has passed: what is out then is called home each time, until it has
+    /// seen its SIGKILL.
+    fn limit_wait(&self) -> Option<(std::time::Duration, bool)> {
+        use std::time::Duration;
+        let (cpu, wall) = *self.time_limits.lock().unwrap();
+        if cpu.is_none() && wall.is_none() {
+            return None;
+        }
+        let mut wait = Duration::from_millis(250);
+        if let Some(wall) = wall {
+            let now = crate::clock::now_monotonic();
+            let start = self.started_at.lock().unwrap().unwrap_or(now);
+            let spent = self.prior_wall.saturating_add(now.saturating_sub(start));
+            // (Nothing left of it: the quarter second, until what is out
+            // has come home.)
+            if let Some(left) = wall.checked_sub(spent).filter(|l| !l.is_zero()) {
+                wait = wait.min(left);
+            }
+        }
+        Some((wait.max(Duration::from_millis(1)), cpu.is_some()))
+    }
+
     /// If a VM-wide time ceiling has passed, kill every guest task. Called from
     /// the scheduler, where no task is mid-slice on this thread. A compute-bound
     /// guest comes back here each quantum, so it can't outrun this.
@@ -15452,6 +15515,11 @@ mod tests {
     }
     /// See [`ScriptVcpu`].
     const SPIN_IN_CHILD: u64 = u64::MAX;
+    /// In a [`ScriptVcpu`]'s script: from here on every run ends in a fault
+    /// on [`FAULT_AT`], which the task may read: one the pager finds nothing
+    /// wrong with, and resumes.
+    const FAULT_FOR_GOOD: u64 = u64::MAX - 1;
+    const FAULT_AT: u64 = 0x1_0000;
     impl ScriptVcpu {
         fn boxed(ops: impl IntoIterator<Item = u64>) -> Box<dyn Vcpu> {
             Box::new(Self {
@@ -15472,6 +15540,12 @@ mod tests {
                     return Ok(Exit::Interrupted);
                 }
                 self.ops.pop_front();
+            }
+            if self.ops.front() == Some(&FAULT_FOR_GOOD) {
+                return Ok(Exit::MemFault {
+                    addr: FAULT_AT,
+                    write: false,
+                });
             }
             match self.ops.pop_front() {
                 Some(nr) => {
@@ -15819,6 +15893,59 @@ mod tests {
         assert_eq!(res, Ok(0));
     }
 
+    /// Run `program` on a fresh 2-CPU kernel with a wall-time limit of 200
+    /// ms, on a thread of its own: what the run returned and how long it
+    /// took, or `None` if it hung.
+    fn run_smp_limited(program: Vec<u64>) -> Option<(Result<i32, String>, std::time::Duration)> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut k = kernel_only();
+            k.set_ncpus(2);
+            let mut limits = crate::limits::Limits::for_this_host();
+            limits.wall_time = Some(std::time::Duration::from_millis(200));
+            k.set_limits(limits);
+            let mut mem = GuestMemory::new(0x1_0000, 16 * PAGE);
+            mem.map(FAULT_AT, PAGE, crate::vcpu::Prot::rw()).unwrap();
+            let t0 = std::time::Instant::now();
+            let res = k.run(ScriptVcpu::boxed(program), mem);
+            let took = t0.elapsed();
+            drop(k);
+            let _ = tx.send((res.map_err(|e| e.to_string()), took));
+        });
+        // (Long enough for a host with more to run than CPUs: a run the
+        // limit doesn't end never ends.)
+        rx.recv_timeout(std::time::Duration::from_secs(300)).ok()
+    }
+
+    /// The wall-time limit ends a run whose CPUs are all out on tasks that
+    /// never come back by themselves: a child computing on a vcpu with no
+    /// quantum (`NIXVM_QUANTUM_MS=0`), its parent asleep in `wait4`. The
+    /// scheduler waited for a slice to come back, and looked at the limits
+    /// only then: never.
+    #[test]
+    fn smp_wall_time_limit_ends_a_run_whose_cpus_never_come_back() {
+        const NR_WAIT4: u64 = 260;
+        const KILLED: i32 = 128 + 9;
+        let program = vec![NR_CLONE, SPIN_IN_CHILD, NR_WAIT4, NR_WAIT4];
+        let (res, took) = run_smp_limited(program).expect("the limit ends the run");
+        assert_eq!(res, Ok(KILLED));
+        assert!(took >= std::time::Duration::from_millis(200), "{took:?}");
+    }
+
+    /// Likewise a task that only ever faults, on faults the pager resumes
+    /// it from: no system call, no interrupt (its vcpu has no quantum and
+    /// takes no kick), so nothing pending was ever delivered to it and its
+    /// slice never ended. The SMP slice loop now makes the interrupt
+    /// itself after many such resumes, as the serial one does.
+    #[test]
+    fn smp_wall_time_limit_ends_a_task_that_only_faults() {
+        const KILLED: i32 = 128 + 9;
+        let program = vec![NR_GETPID, FAULT_FOR_GOOD];
+        let (res, took) = run_smp_limited(program).expect("the limit ends the run");
+        assert_eq!(res, Ok(KILLED));
+        assert!(took >= std::time::Duration::from_millis(200), "{took:?}");
+    }
+
     /// The KVM half of the two above: a forked child spinning in `jmp $` on
     /// a KVM vcpu with no preemption quantum (as with `NIXVM_QUANTUM_MS=0`)
     /// never leaves `KVM_RUN` by itself. When its parent's CPU thread
@@ -15872,6 +15999,65 @@ mod tests {
             .expect("the run ends rather than hangs");
         let err = res.expect_err("a panicked run is an error");
         assert!(err.contains("injected SMP worker panic"), "{err}");
+    }
+
+    /// The wall-time limit on real hardware vcpus with no quantum: a forked
+    /// child spins in `jmp $` and its parent sleeps in `wait4`, so no slice
+    /// ever comes back to the scheduler by itself. The limit passes, the
+    /// scheduler calls the child home, and both die of its SIGKILL.
+    #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
+    #[test]
+    fn smp_wall_time_limit_kicks_a_kvm_vcpu_home_without_a_quantum() {
+        use crate::vcpu::{Backend, Prot};
+        let backend = match crate::vcpu::kvm::KvmBackend::new() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping KVM test: {e}");
+                return;
+            }
+        };
+        let base = 0x1_0000u64;
+        let mut program: Vec<u8> = Vec::new();
+        program.extend_from_slice(&[0xBF, 0x11, 0x00, 0x00, 0x00]); // mov edi, SIGCHLD (fork)
+        program.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi (same stack)
+        program.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
+        program.extend_from_slice(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+        program.extend_from_slice(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+        program.extend_from_slice(&[0xB8, 0x38, 0x00, 0x00, 0x00]); // mov eax, 56 (clone)
+        program.extend_from_slice(&[0x0F, 0x05]); // syscall
+        program.extend_from_slice(&[0x85, 0xC0]); // test eax, eax
+        program.extend_from_slice(&[0x74, 0x15]); // jz spin (the child)
+        program.extend_from_slice(&[0xBF, 0xFF, 0xFF, 0xFF, 0xFF]); // mov edi, -1
+        program.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi
+        program.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
+        program.extend_from_slice(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+        program.extend_from_slice(&[0xB8, 0x3D, 0x00, 0x00, 0x00]); // mov eax, 61 (wait4)
+        program.extend_from_slice(&[0x0F, 0x05]); // syscall
+        program.extend_from_slice(&[0xEB, 0xFE]); // jmp $
+        program.extend_from_slice(&[0xEB, 0xFE]); // spin: jmp spin
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            // This thread's vcpus, and their forks, run with no quantum.
+            crate::vcpu::kvm::no_quantum_here();
+            let mut mem = GuestMemory::new(base, 256 * PAGE);
+            mem.map(base, PAGE, Prot::rx()).unwrap();
+            mem.write_init(base, &program).unwrap();
+            let vcpu = backend.new_vcpu(base, base + 0x1_0000).expect("new_vcpu");
+            let mut k = Kernel::new(Arch::X86_64, MountTable::new());
+            k.set_ncpus(2);
+            let mut limits = crate::limits::Limits::for_this_host();
+            limits.wall_time = Some(std::time::Duration::from_millis(200));
+            k.set_limits(limits);
+            let res = k.run(vcpu, mem);
+            let hit = k.time_limit_reached();
+            drop(k);
+            let _ = tx.send((res.map_err(|e| e.to_string()), hit));
+        });
+        let (res, hit) = rx
+            .recv_timeout(std::time::Duration::from_secs(300))
+            .expect("the limit ends the run");
+        assert_eq!(res, Ok(128 + 9));
+        assert!(hit);
     }
 
     #[test]
