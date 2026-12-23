@@ -238,13 +238,17 @@ pub fn load(
                 .span()
                 .ok_or(MachoError::Malformed("empty dynamic linker"))?;
             // Just above the program, clear of the shared region.
-            let mut base = exe_end.div_ceil(page) * page;
+            let mut base = exe_end
+                .checked_next_multiple_of(page)
+                .ok_or(MachoError::Malformed(
+                    "a segment at the end of the address space",
+                ))?;
             let (sr, sr_len) = if x86 {
                 SHARED_REGION_X86_64
             } else {
                 SHARED_REGION_ARM64
             };
-            if base < sr + sr_len && base + (hi - lo) > sr {
+            if base < sr + sr_len && base.saturating_add(hi - lo) > sr {
                 base = sr + sr_len;
             }
             let slide = base.wrapping_sub(lo);
@@ -276,7 +280,12 @@ pub fn load(
         exe.cpu,
         dyld_base.map(|_| mach_header),
     )?;
-    let program_break = top_of_images.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+    let program_break =
+        top_of_images
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(MachoError::Malformed(
+                "a segment at the end of the address space",
+            ))?;
     Ok(Loaded {
         image: LoadedImage {
             entry: pc,
@@ -305,13 +314,16 @@ fn map_segments(mem: &mut GuestMemory, m: &MachO<'_>, slide: u64) -> Result<(), 
         if addr % PAGE_SIZE != 0 {
             return Err(MachoError::Malformed("a segment isn't page-aligned").into());
         }
-        let len = seg.vmsize.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let len = seg
+            .vmsize
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(MachoError::Malformed("a segment's size wraps"))?;
         let prot = Prot((seg.initprot & 7) as u8);
         mem.map(addr, len, prot)?;
         if seg.filesize > 0 {
             let bytes = usize::try_from(seg.fileoff)
                 .ok()
-                .zip(usize::try_from(seg.fileoff + seg.filesize).ok())
+                .zip(usize::try_from(seg.fileoff.saturating_add(seg.filesize)).ok())
                 .and_then(|(a, b)| m.data.get(a..b))
                 .ok_or(MachoError::Truncated)?;
             mem.write_init(addr, bytes)?;

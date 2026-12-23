@@ -1169,4 +1169,94 @@ mod darwin {
             });
         });
     }
+
+    // ---- what the fuzzers found, in Mach-O files and slide info ----------------------
+
+    /// A 64-bit number of segment `i` of a thin image: its address (24),
+    /// its size (32), its offset in the file (40), its size there (48).
+    fn seg(f: &mut Image, i: usize, field: usize, v: u64) {
+        let at = 32 + i * 72 + field;
+        f.write(
+            Field {
+                at,
+                width: 8,
+                big: false,
+            },
+            v,
+        );
+    }
+
+    const VMADDR: usize = 24;
+    const VMSIZE: usize = 32;
+    const FILEOFF: usize = 40;
+    const FILESIZE: usize = 48;
+
+    /// A program (its segments: `__PAGEZERO`, `__TEXT`, `__DATA`,
+    /// `__LINKEDIT`) and a dynamic linker (`__TEXT`, `__DATA`,
+    /// `__LINKEDIT`) of `arch`, as the `n`th the fuzzers make.
+    fn pair(arch: Arch, n: u64) -> (Image, Image) {
+        let mut rng = Rng::new(n);
+        (thin(&mut rng, arch, false), thin(&mut rng, arch, true))
+    }
+
+    fn load_of(arch: Arch, exe: &Image, dyld: &Image) -> Result<load::Loaded, load::LoadError> {
+        macho_load_target(&joined(&exe.bytes, &dyld.bytes));
+        let accept = load::accepted(arch, true);
+        let dyld = Some(&dyld.bytes[..]);
+        load::load(
+            &mut space(arch),
+            &exe.bytes,
+            dyld,
+            accept,
+            "/bin/x",
+            &spec(),
+            2,
+        )
+    }
+
+    /// A segment's offset and size in the file were added, and its size in
+    /// memory rounded up to a page: numbers that wrap panicked the load.
+    #[test]
+    fn a_segment_whose_file_range_or_size_wraps_is_refused() {
+        for arch in [Arch::X86_64, Arch::Aarch64] {
+            for n in 0..4 {
+                let (mut exe, dyld) = pair(arch, n);
+                assert!(load_of(arch, &exe, &dyld).is_ok());
+                // __DATA's bytes: one, at the last offset there is.
+                seg(&mut exe, 2, FILEOFF, u64::MAX);
+                seg(&mut exe, 2, FILESIZE, 1);
+                assert!(load_of(arch, &exe, &dyld).is_err());
+                // __LINKEDIT: nearly all of the address space, from 0.
+                let (mut exe, dyld) = pair(arch, n);
+                seg(&mut exe, 3, VMADDR, 0);
+                seg(&mut exe, 3, VMSIZE, u64::MAX - 0x10);
+                let e = load_of(arch, &exe, &dyld).map(|_| ()).unwrap_err();
+                assert!(e.to_string().contains("a segment's size wraps"), "{e}");
+            }
+        }
+    }
+
+    /// The dynamic linker goes above the program, and the break above
+    /// both: a segment of no size at the end of the address space (which
+    /// maps nothing, so nothing refused it) made the page after it, and
+    /// the linker's extent, overflow.
+    #[test]
+    fn a_segment_at_the_end_of_the_address_space_is_refused() {
+        for arch in [Arch::X86_64, Arch::Aarch64] {
+            for n in 0..8 {
+                // The program's __LINKEDIT.
+                let (mut exe, dyld) = pair(arch, n);
+                seg(&mut exe, 3, VMADDR, u64::MAX - 0x100);
+                seg(&mut exe, 3, VMSIZE, 0);
+                seg(&mut exe, 3, FILESIZE, 0);
+                assert!(load_of(arch, &exe, &dyld).is_err());
+                // The linker's.
+                let (exe, mut dyld) = pair(arch, n);
+                seg(&mut dyld, 2, VMADDR, u64::MAX - 0x100);
+                seg(&mut dyld, 2, VMSIZE, 0);
+                seg(&mut dyld, 2, FILESIZE, 0);
+                let _ = load_of(arch, &exe, &dyld);
+            }
+        }
+    }
 }
