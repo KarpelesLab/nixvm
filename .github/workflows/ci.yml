@@ -508,3 +508,39 @@ jobs:
       # `fstool`, `oci,fetch`, `images`, `apkg` cover the optional modules with public docs.
       - name: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg
         run: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg
+
+  # `rust-version` in Cargo.toml is what `cargo install` and embedders are
+  # told nixvm builds with: check the library and the binaries with exactly
+  # that compiler, with the default features and with the ones the release
+  # binaries ship (release-binaries.yml).
+  msrv:
+    name: Minimum supported Rust (rust-version)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust ${{ steps.msrv.outputs.version }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Require that compiler
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: rustc --version | grep -F "rustc $MSRV"
+
+      - name: Check the library and binaries (default features)
+        run: cargo check --locked
+
+      - name: Check the library and binaries (release features)
+        run: cargo check --locked --features oci,fetch,apkg,vnc
