@@ -23,6 +23,10 @@ use std::sync::{Arc, Mutex};
 use nixvm::Sandbox;
 use nixvm::abi::Arch;
 
+/// x86-64 guests: the same, with that CPU's programs.
+#[path = "darwin/x86.rs"]
+mod x86;
+
 /// A writer the test reads back.
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
