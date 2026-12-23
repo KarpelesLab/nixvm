@@ -440,8 +440,12 @@ fn the_arm64_machine_has_pointer_authentication_keys() {
     }
 }
 
+const ESPIPE: i64 = -29;
+
 /// `readv`, `writev`, `preadv` and `pwritev` added the entry's offset to an
 /// iovec array pointer at the top of the address space, and took any count.
+/// (The positioned two look at the descriptor before the vector, as Linux's
+/// `do_preadv` does: a stream has no position, `ESPIPE`.)
 #[test]
 fn vectored_io_takes_a_wild_iovec_array_and_refuses_a_huge_count() {
     for cfg in [X64, A64] {
@@ -449,10 +453,25 @@ fn vectored_io_takes_a_wild_iovec_array_and_refuses_a_huge_count() {
             // Standard input and output are there: the array is what is wrong.
             for fd in [0, 1] {
                 let rets = took(cfg, &[sys(cfg, name, [fd, WILD, 7, 0, 0, 0])]);
+                if name.starts_with('P') {
+                    assert_eq!(rets, [ESPIPE], "{name}");
+                    continue;
+                }
                 assert!(rets[0] == EFAULT || rets[0] == EBADF, "{name}: {rets:?}");
                 let rets = took(cfg, &[sys(cfg, name, [fd, SCRATCH, 1025, 0, 0, 0])]);
                 assert!(rets[0] == EINVAL || rets[0] == EBADF, "{name}: {rets:?}");
             }
+            // And a file's, for all four.
+            let rets = took(
+                cfg,
+                &[
+                    sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 0o102, 0o600, 0, 0])
+                        .poke(SCRATCH, b"/tmp/v\0"),
+                    sys(cfg, name, [3, WILD, 7, 0, 0, 0]),
+                    sys(cfg, name, [3, SCRATCH, 1025, 0, 0, 0]),
+                ],
+            );
+            assert_eq!(rets[1..], [EFAULT, EINVAL], "{name}: {rets:?}");
         }
     }
 }
@@ -1448,24 +1467,32 @@ fn a_control_buffer_over_the_limit_is_enobufs() {
     }
 }
 
-/// Still open, and the networking code's to fix: a write to a socket or to
-/// standard output, `sendto` and `sendmsg` copy the whole buffer into host
-/// memory, up to the 2 GiB one call transfers, before the socket or the
-/// stream takes any of it (a file takes it a megabyte at a time, a pipe
-/// what fits); `writev` to a pipe or to standard output and `sendmsg`
-/// gather the whole vector first, the same 2 GiB and as much again while
-/// the buffer grows. From a reservation that costs the guest nothing, the
-/// host allocates and fills that much for the length of the call, for
-/// each task that makes it, outside every limit of the guest's
-/// (`write_socket_fd`, `write_shared_fd`, `sys_writev`, `sys_sendto`,
-/// `sys_sendmsg`; `syscalls_with_devices` seed 0x18f3f2af52820b8f, and
+const EMSGSIZE: i64 = -90;
+const EAGAIN: i64 = -11;
+
+/// A write to a socket or to standard output, `sendto` and `sendmsg` copied
+/// the whole buffer into host memory, up to the 2 GiB one call transfers,
+/// before the socket or the stream took any of it; `writev` to a pipe or to
+/// standard output and `sendmsg` gathered the whole vector first, the same
+/// 2 GiB and as much again while the buffer grew. From a reservation that
+/// costs the guest nothing, the host allocated and filled that much for the
+/// length of the call, for each task that made it, outside every limit of
+/// the guest's (`syscalls_with_devices` seed 0x18f3f2af52820b8f, and
 /// `syscalls_x86_64` and `syscalls_aarch64` in every run of some minutes).
-/// The fuzzers' allocation cap aborts on it: `NIXVM_FUZZ_ALLOC_MB=2048`
-/// runs on past the single buffers.
+/// The bytes now stay in guest memory until the destination takes them: a
+/// datagram socket refuses one longer than its largest before it copies any
+/// (`EMSGSIZE`, as `unix_dgram_sendmsg`, `udp_sendmsg` and `netlink_sendmsg`
+/// do), a stream socket and a pipe take what they have room for, standard
+/// output what its buffer holds at a time.
 #[test]
-#[ignore = "write, writev, sendto and sendmsg to a stream or a socket copy up to 2 GiB of the \
-            guest's buffer into the host before any of it is taken"]
 fn a_send_from_a_reservation_copies_what_the_socket_takes() {
+    // msghdr { iov = SCRATCH + 0x100, iovlen = 2 } and its two segments.
+    let hdr = [0, 0, SCRATCH + 0x100, 2, 0, 0, 0]
+        .map(u64::to_le_bytes)
+        .concat();
+    let iov = [RESERVED, GIGABYTE, RESERVED, GIGABYTE]
+        .map(u64::to_le_bytes)
+        .concat();
     for cfg in [X64, A64] {
         let rets = took(
             cfg,
@@ -1474,10 +1501,169 @@ fn a_send_from_a_reservation_copies_what_the_socket_takes() {
                 // socket(AF_UNIX, SOCK_DGRAM, 0): not connected.
                 sys(cfg, "Socket", [1, 2, 0, 0, 0, 0]),
                 sys(cfg, "Sendto", [3, RESERVED, GIGABYTE, 0x40, 0, 0]),
+                // socket(AF_INET, SOCK_DGRAM, 0), a vector of two gigabytes.
+                sys(cfg, "Socket", [2, 2, 0, 0, 0, 0]),
+                sys(cfg, "Sendmsg", [4, SCRATCH, 0x40, 0, 0, 0])
+                    .poke(SCRATCH, &hdr)
+                    .poke(SCRATCH + 0x100, &iov),
+                // socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK): what the
+                // send buffer holds goes, and then nothing does.
+                sys(cfg, "Socketpair", [1, 0x801, 0, SCRATCH + 0x200, 0, 0]),
+                sys(cfg, "Sendto", [5, RESERVED, GIGABYTE, 0, 0, 0]),
+                sys(cfg, "Write", [5, RESERVED, GIGABYTE, 0, 0, 0]),
+                sys(cfg, "Sendmsg", [5, SCRATCH, 0, 0, 0, 0]),
+                sys(cfg, "Writev", [5, SCRATCH + 0x100, 2, 0, 0, 0]),
+                // pipe2(O_NONBLOCK): a pipe's worth of the vector.
+                sys(cfg, "Pipe2", [SCRATCH + 0x200, 0x800, 0, 0, 0, 0]),
+                sys(cfg, "Writev", [8, SCRATCH + 0x100, 2, 0, 0, 0]),
+                sys(cfg, "Writev", [8, SCRATCH + 0x100, 2, 0, 0, 0]),
+                // socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE).
+                sys(cfg, "Socket", [16, 3, 0, 0, 0, 0]),
+                sys(cfg, "Sendto", [9, RESERVED, GIGABYTE, 0, 0, 0]),
+                sys(cfg, "Writev", [9, SCRATCH + 0x100, 2, 0, 0, 0]),
+                // socketpair(AF_UNIX, SOCK_SEQPACKET): one message or none.
+                sys(cfg, "Socketpair", [1, 5, 0, SCRATCH + 0x200, 0, 0]),
+                sys(cfg, "Sendto", [10, RESERVED, GIGABYTE, 0, 0, 0]),
+                // Standard error with O_NONBLOCK (fcntl(2, F_SETFL)): what
+                // its buffer has room for, at least once.
+                sys(cfg, "Fcntl", [2, 4, 0x800, 0, 0, 0]),
+                sys(cfg, "Writev", [2, SCRATCH + 0x100, 2, 0, 0, 0]),
+                // And standard output, which takes all of it in time: the
+                // machine here stops looking once the task waits for that.
                 sys(cfg, "Write", [1, RESERVED, GIGABYTE, 0, 0, 0]),
             ],
         );
-        assert!(rets[2] < 0, "{rets:?}");
+        let sndbuf = 212_992;
+        let n = rets.len();
+        assert!(n >= 20, "{rets:?}");
+        assert!(
+            (65536..=0x7fff_f000).contains(&rets[19]),
+            "{cfg:?} {rets:?}"
+        );
+        assert_eq!(
+            rets[..18],
+            [
+                RESERVED as i64,
+                3,
+                EMSGSIZE,
+                4,
+                EMSGSIZE,
+                0,
+                sndbuf,
+                EAGAIN,
+                EAGAIN,
+                EAGAIN,
+                0,
+                65536,
+                EAGAIN,
+                9,
+                EMSGSIZE,
+                EMSGSIZE,
+                0,
+                EMSGSIZE,
+            ],
+            "{cfg:?}"
+        );
+    }
+}
+
+const ENOTSOCK: i64 = -88;
+
+/// `sendmsg` and `recvmsg` read the header before they looked at the
+/// descriptor: on one that is no socket, a header that can't be read was
+/// `EFAULT`. Linux looks the socket up first (`__sys_sendmsg`,
+/// `sockfd_lookup_light`): `ENOTSOCK`, and `EBADF` for one that isn't open.
+#[test]
+fn sendmsg_looks_at_the_descriptor_before_the_header() {
+    for cfg in [X64, A64] {
+        for name in ["Sendmsg", "Recvmsg", "Sendmmsg", "Recvmmsg"] {
+            let rets = took(
+                cfg,
+                &[
+                    sys(cfg, name, [1, WILD, 1, 0, 0, 0]),
+                    sys(cfg, name, [99, WILD, 1, 0, 0, 0]),
+                    sys(cfg, "Socket", [1, 1, 0, 0, 0, 0]),
+                    sys(cfg, name, [3, WILD, 1, 0x40, 0, 0]),
+                ],
+            );
+            assert_eq!(rets, [ENOTSOCK, EBADF, 3, EFAULT], "{cfg:?} {name}");
+        }
+    }
+    // The 32-bit calls: sendmsg and recvmsg are 370 and 372 on i386, 296
+    // and 297 on Arm.
+    for (cfg, calls) in [(I386, [370, 372]), (ARM32, [296, 297])] {
+        for nr in calls {
+            let rets = took(
+                cfg,
+                &[
+                    Op::sys(0, nr, [1, 0xffff_fff9, 0, 0, 0, 0]),
+                    Op::sys(0, nr, [99, 0xffff_fff9, 0, 0, 0, 0]),
+                ],
+            );
+            assert_eq!(rets, [ENOTSOCK, EBADF], "{cfg:?} {nr}");
+        }
+    }
+}
+
+/// A vector entry with a length below zero was taken for a very long one
+/// and cut to what one call transfers; `sendmsg` wrote what came before it.
+/// Linux refuses the vector before it looks at any buffer
+/// (`copy_iovec_from_user`, and `copy_compat_iovec_from_user` for a 32-bit
+/// task's, whose lengths are 32 bits): `EINVAL`, and nothing is written.
+#[test]
+fn a_vector_length_below_zero_is_einval() {
+    let msg = [0, 0, SCRATCH + 0x100, 2, 0, 0, 0]
+        .map(u64::to_le_bytes)
+        .concat();
+    let iov = [SCRATCH + 0x800, 4, SCRATCH + 0x800, 1 << 63]
+        .map(u64::to_le_bytes)
+        .concat();
+    for cfg in [X64, A64] {
+        let rets = took(
+            cfg,
+            &[
+                // socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK) and a pipe.
+                sys(cfg, "Socketpair", [1, 0x801, 0, SCRATCH + 0x200, 0, 0])
+                    .poke(SCRATCH, &msg)
+                    .poke(SCRATCH + 0x100, &iov),
+                sys(cfg, "Pipe2", [SCRATCH + 0x200, 0x800, 0, 0, 0, 0]),
+                sys(cfg, "Writev", [4, SCRATCH + 0x100, 2, 0, 0, 0]),
+                sys(cfg, "Writev", [6, SCRATCH + 0x100, 2, 0, 0, 0]),
+                sys(cfg, "Writev", [1, SCRATCH + 0x100, 2, 0, 0, 0]),
+                sys(cfg, "Sendmsg", [4, SCRATCH, 0, 0, 0, 0]),
+                sys(cfg, "Readv", [3, SCRATCH + 0x100, 2, 0, 0, 0]),
+                sys(cfg, "Recvmsg", [3, SCRATCH, 0, 0, 0, 0]),
+                // Nothing went: both are empty.
+                sys(cfg, "Read", [3, SCRATCH + 0x800, 8, 0, 0, 0]),
+                sys(cfg, "Read", [5, SCRATCH + 0x800, 8, 0, 0, 0]),
+            ],
+        );
+        let refused = [EINVAL; 6];
+        assert_eq!(rets[2..8], refused, "{cfg:?} {rets:?}");
+        assert_eq!(rets[8..], [EAGAIN, EAGAIN], "{cfg:?} {rets:?}");
+    }
+    // A 32-bit vector: { base, 4 }, { base, 0x8000_0000 }. writev and readv
+    // are 146 and 145 in both tables.
+    let base = SCRATCH as u32 + 0x800;
+    let iov32 = [base, 4, base, 0x8000_0000].map(u32::to_le_bytes).concat();
+    for cfg in [I386, ARM32] {
+        let rets = took(
+            cfg,
+            &[
+                // pipe2 is 331 on i386, 359 on Arm.
+                Op::sys(
+                    0,
+                    if cfg.arch == Arch::X86_64 { 331 } else { 359 },
+                    [SCRATCH + 0x200, 0x800, 0, 0, 0, 0],
+                )
+                .poke(SCRATCH + 0x100, &iov32),
+                // (A stack to widen the vector below.)
+                Op::sys(0, 146, [4, SCRATCH + 0x100, 2, 0, 0, 0]).sp(SCRATCH + 0x1_0000),
+                Op::sys(0, 145, [3, SCRATCH + 0x100, 2, 0, 0, 0]),
+                Op::sys(0, 146, [4, SCRATCH + 0x100, 1, 0, 0, 0]),
+            ],
+        );
+        assert_eq!(rets, [0, EINVAL, EINVAL, 4], "{cfg:?}");
     }
 }
 

@@ -409,7 +409,14 @@ static void tcp(void) {
     kv("nosigpipe", (u64)v);
     c3(SYS_close, c, 0, 0);
     kv("epipe_write", e3(SYS_write, s, (i64) "x", 1));
-    struct iovec iv = {"x", 1};
+    // (Filled in here, not by an initializer: the compiler makes that one a
+    // copy of a constant whose pointer is the linker's chained fixup, which
+    // dyld applies and the stand-in dyld of these programs doesn't. Such a
+    // pointer has bits set above the address space, and a segment that
+    // starts there is EFAULT.)
+    struct iovec iv;
+    iv.base = "x";
+    iv.len = 1;
     kv("epipe_writev", e3(SYS_writev, s, (i64)&iv, 1));
     kv("epipe_send", e6(SYS_sendto, s, (i64) "x", 1, 0, 0, 0));
     c3(SYS_close, s, 0, 0);
@@ -458,7 +465,12 @@ static void udp(void) {
     kv("udp_from", len * 1000 + from.len * 10u + from.family);
 
     // Two datagrams in one call each way.
-    struct iovec iv[2] = {{"one", 3}, {"three", 5}};
+    // (No initializer: see `tcp`.)
+    struct iovec iv[2];
+    iv[0].base = "one";
+    iv[0].len = 3;
+    iv[1].base = "three";
+    iv[1].len = 5;
     struct msghdr_x mx[2];
     zero(mx, sizeof mx);
     for (int i = 0; i < 2; i++) {
@@ -515,7 +527,10 @@ static void local(void) {
         i32 level, type;
         i32 fd;
     } cm = {16, SOL_SOCKET, 1 /* SCM_RIGHTS */, other[0]};
-    struct iovec iv = {"f", 1};
+    // (No initializer: see `tcp`.)
+    struct iovec iv;
+    iv.base = "f";
+    iv.len = 1;
     struct msghdr m;
     zero(&m, sizeof m);
     m.iov = &iv;

@@ -183,7 +183,14 @@ impl Kernel {
                     }
                     let n = (len as usize).min(pipes[i].buf.len());
                     let data: Vec<u8> = pipes[i].buf.iter().take(n).copied().collect();
-                    let w = self.write_socket(&mut net, cx, sock, end, &data, false);
+                    let w = self.write_socket(
+                        &mut net,
+                        cx,
+                        sock,
+                        end,
+                        &super::Src::Bytes(&data),
+                        false,
+                    );
                     if w > 0 {
                         pipes[i].buf.drain(..w as usize);
                     }

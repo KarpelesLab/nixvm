@@ -85,6 +85,7 @@ mod sys_misc;
 #[cfg(test)]
 mod testutil;
 mod time;
+mod uio;
 mod unavailable;
 mod userns;
 mod xattr;
@@ -116,6 +117,7 @@ pub trait Service: Send {
 }
 use net::Net;
 use poll::{PidfdInst, PollFds};
+use uio::{IoVec, Src};
 
 /// The most `sendfile` and `copy_file_range` move in one call. They stage
 /// it in host memory, and what the source says it holds is no bound on
@@ -4279,14 +4281,22 @@ impl Kernel {
                     // A seccomp notification (or ADDFD) being waited on is
                     // dropped either way: a restart makes a fresh one.
                     seccomp::abandon(&mut cx.cur.seccomp);
-                    if cx.cur.handlers.get(sig).flags & SA_RESTART != 0 && cx.restartable {
+                    // A write interrupted partway reports what it wrote,
+                    // whatever the handler's flags: Linux restarts a write
+                    // only when it moved nothing (`anon_pipe_write`,
+                    // `unix_stream_sendmsg`: `-ERESTARTSYS` for no bytes).
+                    // (Restarted, the handler's own writes took the count
+                    // for theirs and skipped as much of their data.)
+                    let done = std::mem::take(&mut cx.cur.io_progress);
+                    if done == 0
+                        && cx.cur.handlers.get(sig).flags & SA_RESTART != 0
+                        && cx.restartable
+                    {
                         // Re-run the `syscall` once the handler returns; the
                         // re-run re-establishes any wait bookkeeping (e.g. a
                         // futex's), so leave it in place.
                         cx.restart_syscall = true;
                     } else {
-                        // A write interrupted partway reports what it wrote.
-                        let done = std::mem::take(&mut cx.cur.io_progress);
                         ret = if done > 0 {
                             done as i64
                         } else {
@@ -9577,15 +9587,23 @@ impl Kernel {
         count: u64,
         mem: &GuestMemory,
     ) -> i64 {
+        self.write_pollfd_src(pf, cx, fd, &Src::user(mem, buf, count))
+    }
+
+    /// [`Self::write_pollfd_fd`] for bytes wherever they are (a `writev`'s
+    /// vector is one write, as Linux's `eventfd_write` takes its iterator).
+    fn write_pollfd_src(&self, pf: &mut PollFds, cx: &mut ServiceCtx, fd: u64, src: &Src) -> i64 {
         let Some(Fd::Eventfd(i)) = cx.cur.fds.get(fd as i32).cloned() else {
             return err(Errno::EBADF);
         };
         // The counter's eight bytes are all an eventfd takes of a write,
         // whatever its length: no more is read.
-        let Ok(data) = mem.read_vec(buf, count.min(8) as usize) else {
+        let mut data = [0u8; 8];
+        let n = src.len().min(8) as usize;
+        if !src.read(0, &mut data[..n]) {
             return err(Errno::EFAULT);
-        };
-        self.write_eventfd(pf, cx, i, &data)
+        }
+        self.write_eventfd(pf, cx, i, &data[..n])
     }
 
     /// The `Fd::Socket` arm of [`Self::sys_write`]/[`Self::sys_writev`]: send
@@ -9599,14 +9617,10 @@ impl Kernel {
         count: u64,
         mem: &GuestMemory,
     ) -> i64 {
-        let count = count.min(MAX_RW_COUNT);
         let Some(Fd::Socket { sock, end }) = cx.cur.fds.get(fd as i32).cloned() else {
             return err(Errno::EBADF);
         };
-        let Ok(data) = mem.read_vec(buf, count as usize) else {
-            return err(Errno::EFAULT);
-        };
-        self.write_socket(net, cx, sock, end, &data, false)
+        self.write_socket(net, cx, sock, end, &Src::user(mem, buf, count), false)
     }
 
     /// The `Fd::PipeWrite` arm of [`Self::sys_write`]/[`Self::sys_writev`]:
@@ -9620,7 +9634,12 @@ impl Kernel {
         count: u64,
         mem: &GuestMemory,
     ) -> i64 {
-        let count = count.min(MAX_RW_COUNT);
+        self.write_pipe_src(pipes, cx, fd, &Src::user(mem, buf, count))
+    }
+
+    /// [`Self::write_pipe_fd`] for bytes wherever they are: a `writev`'s
+    /// vector is one write, atomic and resumable as a `write`'s buffer is.
+    fn write_pipe_src(&self, pipes: &mut [Pipe], cx: &mut ServiceCtx, fd: u64, src: &Src) -> i64 {
         let Some(f) = cx.cur.fds.get(fd as i32).cloned() else {
             return err(Errno::EBADF);
         };
@@ -9628,9 +9647,7 @@ impl Kernel {
             return err(Errno::EBADF);
         };
         let nonblock = f.fifo_open().map(FifoOpen::nonblock);
-        self.pipe_write_from(pipes, cx, i, nonblock, count, false, |off, n| {
-            mem.read_vec(buf + off, n).ok()
-        })
+        self.write_pipe(pipes, cx, i, nonblock, src, false)
     }
 
     /// The `Fd::File` arm of [`Self::sys_write`]: write `count` bytes at the
@@ -9690,20 +9707,10 @@ impl Kernel {
         count: u64,
         mem: &GuestMemory,
     ) -> i64 {
-        let count = count.min(MAX_RW_COUNT);
         let Some(s) = cx.cur.fds.get(fd as i32).and_then(Self::host_stream) else {
             return err(Errno::EBADF);
         };
-        let done = cx.cur.io_progress.min(count);
-        let Ok(data) = mem.read_vec(buf + done, (count - done) as usize) else {
-            cx.cur.io_progress = 0;
-            return if done > 0 {
-                done as i64
-            } else {
-                err(Errno::EFAULT)
-            };
-        };
-        self.write_host_out(cx, s, done, &data)
+        self.write_host_out(cx, s, &Src::user(mem, buf, count))
     }
 
     /// Which host stream (0 stdout, 1 stderr) a descriptor writes to.
@@ -9715,37 +9722,51 @@ impl Kernel {
         }
     }
 
-    /// A write of `done` + `data` bytes to host stream `s`, `done` of them
-    /// taken by an earlier try of the same call: as a pipe write, it takes
+    /// A write of `src` to host stream `s`: as a pipe write, it takes
     /// everything before it returns (blocking, and carrying on where it got
     /// to, while the host is behind), or with `O_NONBLOCK` what fits
-    /// (`EAGAIN` for nothing).
-    fn write_host_out(&self, cx: &mut ServiceCtx, s: usize, done: u64, data: &[u8]) -> i64 {
-        let total = done + data.len() as u64;
-        let got = match self.host_out.write(s, data) {
-            hostio::OutWrite::Taken(n) => n as u64,
-            hostio::OutWrite::Full => 0,
-            hostio::OutWrite::Error => {
-                cx.cur.io_progress = 0;
-                return if done > 0 {
-                    done as i64
-                } else {
-                    err(Errno::EIO)
-                };
-            }
+    /// (`EAGAIN` for nothing). The bytes leave guest memory as the stream
+    /// has room for them, never more than its buffer holds at once: a write
+    /// of gigabytes from a mapping the guest never touched costs the host
+    /// what a small one does. Those that can't be read end it short
+    /// (`EFAULT` for none).
+    fn write_host_out(&self, cx: &mut ServiceCtx, s: usize, src: &Src) -> i64 {
+        let total = src.len();
+        let mut done = match Self::resume_from(cx, total) {
+            Ok(done) => done,
+            Err(wrote) => return wrote,
         };
-        let done = done + got;
+        // What ends the write before all of it went: the partial count, or
+        // this error for nothing.
+        let ended = |cx: &mut ServiceCtx, done: u64, e: Errno| {
+            cx.cur.io_progress = 0;
+            if done > 0 { done as i64 } else { err(e) }
+        };
+        while done < total {
+            let room = self.host_out.room(s);
+            if room == 0 {
+                break;
+            }
+            let want = (total - done).min(room as u64) as usize;
+            let want = want.min(hostio::OUT_CAPACITY);
+            let (read, took) = src.with(done, want, |bytes| {
+                (bytes.len(), self.host_out.write(s, bytes))
+            });
+            match took {
+                hostio::OutWrite::Taken(n) => done += n as u64,
+                hostio::OutWrite::Full => break,
+                hostio::OutWrite::Error => return ended(cx, done, Errno::EIO),
+            }
+            if read < want {
+                return ended(cx, done, Errno::EFAULT);
+            }
+        }
         if done >= total {
             cx.cur.io_progress = 0;
             return total as i64;
         }
         if self.host_out.nonblock(s) {
-            cx.cur.io_progress = 0;
-            return if done > 0 {
-                done as i64
-            } else {
-                err(Errno::EAGAIN)
-            };
+            return ended(cx, done, Errno::EAGAIN);
         }
         cx.cur.io_progress = done;
         cx.block = true;
@@ -10194,82 +10215,77 @@ impl Kernel {
         n as i64
     }
 
-    /// Write to pipe `i` (`EPIPE` if all readers are gone). A broken-pipe write
-    /// also raises `SIGPIPE` on the writer (so `producer | consumer` dies when
-    /// the consumer exits) unless `nosignal` — the write's own default action
-    /// then terminates the process, or it sees `EPIPE` if SIGPIPE is caught/ignored.
+    /// Write `src` to pipe `i`, as much as fits, as Linux's `pipe_write`
+    /// (`fs/pipe.c`). The bytes are copied from where they are into the room
+    /// the pipe has, so a huge write never stages more than the pipe holds.
+    /// With no reader left it raises `SIGPIPE` on the writer unless
+    /// `nosignal` (so `producer | consumer` dies when the consumer exits),
+    /// after a part of the write went in as before any did, and answers that
+    /// part, or `EPIPE` for none. A write of up to `PIPE_BUF` bytes goes in
+    /// whole or not at all. Bytes that can't be read end it short (`EFAULT`
+    /// for none).
+    ///
+    /// A blocking write that doesn't fit parks the task, remembering how far it
+    /// got in [`ProcInfo::io_progress`]; the re-run after a reader makes room
+    /// carries on from there, so the guest sees one complete write, as on Linux.
+    /// (What it reads then is what the buffer holds then: a sibling thread
+    /// may have changed it, or made it shorter than what already went.)
     fn write_pipe(
         &self,
         pipes: &mut [Pipe],
         cx: &mut ServiceCtx,
         i: usize,
         nonblock: Option<bool>,
-        data: &[u8],
+        src: &Src,
         nosignal: bool,
     ) -> i64 {
-        self.pipe_write_from(
-            pipes,
-            cx,
-            i,
-            nonblock,
-            data.len() as u64,
-            nosignal,
-            // (`None`, as a buffer that can't be read: a write that parked
-            // partway carries on from where it got to, and its vector may be
-            // shorter now than that, a sibling thread having changed it.)
-            |off, n| {
-                let off = usize::try_from(off).ok()?;
-                Some(data.get(off..off.checked_add(n)?)?.to_vec())
-            },
-        )
-    }
-
-    /// Write `total` bytes to pipe `i`, as much as fits. `read(off, n)` supplies
-    /// the bytes at offset `off` of the write, and is only asked for what fits, so
-    /// a huge write never copies more than the pipe can hold.
-    ///
-    /// A blocking write that doesn't fit parks the task, remembering how far it
-    /// got in [`ProcInfo::io_progress`]; the re-run after a reader makes room
-    /// carries on from there, so the guest sees one complete write, as on Linux.
-    #[allow(clippy::too_many_arguments)]
-    fn pipe_write_from(
-        &self,
-        pipes: &mut [Pipe],
-        cx: &mut ServiceCtx,
-        i: usize,
-        nonblock: Option<bool>,
-        total: u64,
-        nosignal: bool,
-        read: impl FnOnce(u64, usize) -> Option<Vec<u8>>,
-    ) -> i64 {
-        let done = cx.cur.io_progress;
+        let total = src.len();
+        let done = match Self::resume_from(cx, total) {
+            Ok(done) => done,
+            Err(wrote) => return wrote,
+        };
         if pipes[i].readers == 0 {
             cx.cur.io_progress = 0;
-            if done > 0 {
-                return done as i64;
-            }
             if !nosignal {
                 self.raise_sigpipe(cx);
             }
-            return err(Errno::EPIPE);
+            return if done > 0 {
+                done as i64
+            } else {
+                err(Errno::EPIPE)
+            };
         }
-        let remaining = total.saturating_sub(done);
+        let remaining = total - done;
         let room = pipes[i].capacity.saturating_sub(pipes[i].buf.len()) as u64;
         let n = if remaining <= PIPE_ATOMIC_WRITE && room < remaining {
             0
         } else {
             remaining.min(room)
         };
-        let Some(data) = read(done, n as usize) else {
+        let mut got = src.append(done, n as usize, &mut pipes[i].buf) as u64;
+        let short = got < n;
+        if short {
+            // The rest of the buffer can't be read. Linux fills a pipe a
+            // page at a time and writes no page it couldn't fill
+            // (`anon_pipe_write`): what stays written is the whole pages
+            // before the fault, counted from the start of the call's data.
+            let whole = ((done + got) & !(PIPE_ATOMIC_WRITE - 1)).max(done) - done;
+            let buf = &mut pipes[i].buf;
+            buf.truncate(buf.len() - (got - whole) as usize);
+            got = whole;
+        }
+        if got > 0 {
+            pipes[i].writes += 1;
+        }
+        let done = done + got;
+        if short {
             cx.cur.io_progress = 0;
             return if done > 0 {
                 done as i64
             } else {
                 err(Errno::EFAULT)
             };
-        };
-        pipes[i].push(data);
-        let done = done + n;
+        }
         if done >= total {
             cx.cur.io_progress = 0;
             return total as i64;
@@ -10285,6 +10301,30 @@ impl Kernel {
         cx.cur.io_progress = done;
         cx.block = true;
         0
+    }
+
+    /// Where a write of `total` bytes carries on from: what an earlier pass
+    /// of the call moved before it parked ([`ProcInfo::io_progress`]). `Err`
+    /// with that count when the call no longer has as much to write, a
+    /// sibling thread having shortened its vector while it was parked: what
+    /// was written is what it answers.
+    pub(super) fn resume_from(cx: &mut ServiceCtx, total: u64) -> Result<u64, i64> {
+        let done = cx.cur.io_progress;
+        if done > total {
+            cx.cur.io_progress = 0;
+            return Err(done as i64);
+        }
+        Ok(done)
+    }
+
+    /// The answer of a write whose vector can't be taken, `e`: unless an
+    /// earlier pass of the call moved bytes before it parked and a sibling
+    /// thread spoiled the vector since, when what was written is the answer.
+    pub(super) fn wrote_or(cx: &mut ServiceCtx, e: i64) -> i64 {
+        match std::mem::take(&mut cx.cur.io_progress) {
+            0 => e,
+            done => done as i64,
+        }
     }
 
     /// Post `SIGPIPE` to the current task — a write to a reader-less pipe/socket.
@@ -10398,22 +10438,6 @@ impl Kernel {
         total as i64
     }
 
-    /// What a vectored read or write of `iovcnt` entries on `fd` fails with
-    /// before it looks at any: more than `UIO_MAXIOV` (1024) is `EINVAL`, on a
-    /// descriptor that is open. The walk over the array relies on it: an
-    /// entry's address then only wraps when the array's own address is wild.
-    fn iov_count_error(cx: &ServiceCtx, fd: u64, iovcnt: u64) -> Option<i64> {
-        const UIO_MAXIOV: u64 = 1024;
-        if iovcnt <= UIO_MAXIOV {
-            return None;
-        }
-        Some(err(if cx.cur.fds.get(fd as i32).is_some() {
-            Errno::EINVAL
-        } else {
-            Errno::EBADF
-        }))
-    }
-
     /// `preadv(fd, iov, iovcnt, offset)` — scatter a positioned read across
     /// iovecs. `offset` is `pos_l` (`pos_h`, the 32-bit-compat high word, is 0
     /// for 64-bit callers).
@@ -10432,36 +10456,28 @@ impl Kernel {
         if (offset as i64) < 0 {
             return err(Errno::EINVAL);
         }
-        if let Some(e) = Self::iov_count_error(cx, fd, iovcnt) {
-            return e;
+        // (Then the descriptor, and whether it has a position at all, before
+        // the vector is looked at.)
+        match cx.cur.fds.get(fd as i32) {
+            None => return err(Errno::EBADF),
+            Some(Fd::File { .. }) => {}
+            Some(_) => return err(Errno::ESPIPE),
         }
+        let v = match IoVec::import(mem, iov, iovcnt) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
         let mut cur = offset;
-        let mut total = 0i64;
-        let mut failed = 0;
-        for i in 0..iovcnt {
-            let ent = iov.wrapping_add(i * 16);
-            let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8))) else {
-                failed = err(Errno::EFAULT);
-                break;
-            };
-            if len == 0 {
-                continue;
-            }
+        let total = Self::scatter(cx, v.segs(), |cx, base, len| {
             let r = self.sys_pread(vfs, cx, fd, base, len, cur, mem);
-            if r < 0 {
-                failed = r;
-                break;
+            if r > 0 {
+                cur += r as u64;
             }
-            total += r;
-            cur += r as u64;
-            if (r as u64) < len {
-                break;
-            }
+            r
+        });
+        if total > 0 {
+            self.fsn_access_fd(vfs, cx, fd);
         }
-        if total == 0 {
-            return failed;
-        }
-        self.fsn_access_fd(vfs, cx, fd);
         total
     }
 
@@ -10481,36 +10497,28 @@ impl Kernel {
         if (offset as i64) < 0 {
             return err(Errno::EINVAL);
         }
-        if let Some(e) = Self::iov_count_error(cx, fd, iovcnt) {
-            return e;
+        // (Then the descriptor, and whether it has a position at all, before
+        // the vector is looked at.)
+        match cx.cur.fds.get(fd as i32) {
+            None => return err(Errno::EBADF),
+            Some(Fd::File { .. }) => {}
+            Some(_) => return err(Errno::ESPIPE),
         }
+        let v = match IoVec::import(mem, iov, iovcnt) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
         let mut cur = offset;
-        let mut total = 0i64;
-        let mut failed = 0;
-        for i in 0..iovcnt {
-            let ent = iov.wrapping_add(i * 16);
-            let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8))) else {
-                failed = err(Errno::EFAULT);
-                break;
-            };
-            if len == 0 {
-                continue;
-            }
+        let total = Self::scatter(cx, v.segs(), |cx, base, len| {
             let r = self.sys_pwrite(vfs, cx, fd, base, len, cur, mem);
-            if r < 0 {
-                failed = r;
-                break;
+            if r > 0 {
+                cur += r as u64;
             }
-            total += r;
-            cur += r as u64;
-            if (r as u64) < len {
-                break;
-            }
+            r
+        });
+        if total > 0 {
+            self.fsn_modify_fd(vfs, cx, fd);
         }
-        if total == 0 {
-            return failed;
-        }
-        self.fsn_modify_fd(vfs, cx, fd);
         total
     }
 
@@ -10771,15 +10779,20 @@ impl Kernel {
                     cx,
                     i,
                     nonblock,
-                    &buf,
+                    &Src::Bytes(&buf),
                     false,
                 )
             }
             // Destination is a socket: its state lives in `net`, taken *after*
             // sh and vfs (sh → vfs → net order) and released with the arm.
-            Some(Fd::Socket { sock, end }) => {
-                self.write_socket(&mut self.net.lock().unwrap(), cx, sock, end, &buf, false)
-            }
+            Some(Fd::Socket { sock, end }) => self.write_socket(
+                &mut self.net.lock().unwrap(),
+                cx,
+                sock,
+                end,
+                &Src::Bytes(&buf),
+                false,
+            ),
             _ => err(Errno::EBADF),
         };
         if written < 0 {
@@ -11029,10 +11042,41 @@ impl Kernel {
         }
     }
 
+    /// Fill the segments of a vector in turn with `read(base, len)` until
+    /// one comes short: what the calls took in all, or the first one's error.
+    /// A later segment that finds nothing (and would wait) ends the call with
+    /// what the earlier ones took, not waiting.
+    fn scatter(
+        cx: &mut ServiceCtx,
+        segs: &[(u64, u64)],
+        mut read: impl FnMut(&mut ServiceCtx, u64, u64) -> i64,
+    ) -> i64 {
+        let mut total = 0i64;
+        for &(base, len) in segs {
+            if len == 0 {
+                continue;
+            }
+            let r = read(cx, base, len);
+            if total > 0 && (r < 0 || cx.block) {
+                cx.block = false;
+                return total;
+            }
+            if r < 0 {
+                return r;
+            }
+            total += r;
+            if (r as u64) < len {
+                break; // short: the segments after it aren't touched
+            }
+        }
+        total
+    }
+
     /// `readv(fd, iov, iovcnt)` — scatter a read across `struct iovec` entries.
     /// A short read (or a blocking fd) stops after the first partially-filled
-    /// iovec, like the real syscall.
-    #[allow(clippy::too_many_lines)] // one repetitive scatter block per fd-lock kind
+    /// iovec, like the real syscall. The vector is taken as Linux's
+    /// `import_iovec` takes it ([`IoVec::import`]), once the descriptor is
+    /// known to be open.
     fn sys_readv(
         &self,
         cx: &mut ServiceCtx,
@@ -11041,173 +11085,86 @@ impl Kernel {
         iovcnt: u64,
         mem: &mut GuestMemory,
     ) -> i64 {
-        if let Some(e) = Self::iov_count_error(cx, fd, iovcnt) {
-            return e;
-        }
-        // fd-polymorphic, and atomic across iovecs: peek the fd type once (no
-        // lock), then hold a single lock for the whole scatter — a file readv
-        // holds only `vfs`, a socket readv only `net`, a pipe readv only
-        // `pipes`, every other source `sh`.
-        if let Some(Fd::File { .. }) = cx.cur.fds.get(fd as i32) {
-            let mut vfs = self.vfs_for(cx);
-            let mut total = 0i64;
-            let mut failed = 0;
-            for i in 0..iovcnt {
-                let ent = iov.wrapping_add(i * 16);
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
-                else {
-                    failed = err(Errno::EFAULT);
-                    break;
+        let Some(f) = cx.cur.fds.get(fd as i32).cloned() else {
+            return err(Errno::EBADF);
+        };
+        let v = match IoVec::import(mem, iov, iovcnt) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let segs = v.segs();
+        // fd-polymorphic, and atomic across iovecs: one lock is held for the
+        // whole scatter — a file readv holds only `vfs`, a socket readv only
+        // `net`, a pipe readv only `pipes`, every other source `sh`.
+        match f {
+            Fd::File { .. } => {
+                let mut vfs = self.vfs_for(cx);
+                let total = Self::scatter(cx, segs, |cx, base, len| {
+                    self.read_file_fd(&mut vfs, cx, fd, base, len, mem)
+                });
+                // One read, however many buffers it filled.
+                if total > 0 {
+                    self.fsn_access_fd(&mut vfs, cx, fd);
+                }
+                total
+            }
+            // One receive for the whole vector: a datagram is scattered
+            // over the segments, not one taken for each.
+            Fd::Socket { .. } => {
+                let mut net = self.net.lock().unwrap();
+                let ret = match self.recv_fd_bytes(&mut net, cx, fd, v.total(), 0) {
+                    Ok(data) => {
+                        let mut off = 0usize;
+                        let mut failed = false;
+                        for &(base, len) in segs {
+                            let n = (len as usize).min(data.len() - off);
+                            if mem.write(base, &data[off..off + n]).is_err() {
+                                failed = true;
+                                break;
+                            }
+                            off += n;
+                        }
+                        if failed && off == 0 {
+                            err(Errno::EFAULT)
+                        } else {
+                            off as i64
+                        }
+                    }
+                    Err(e) => e,
                 };
-                if len == 0 {
-                    continue;
-                }
-                let r = self.read_file_fd(&mut vfs, cx, fd, base, len, mem);
-                if r < 0 {
-                    failed = r;
-                    break;
-                }
-                total += r;
-                if (r as u64) < len {
-                    break; // short read: don't touch the remaining iovecs
-                }
+                self.apply_sock_timeout(&net, cx, fd, net::SockDirection::Receive, ret)
             }
-            if total == 0 {
-                return failed;
+            Fd::PipeRead(..) => {
+                let mut pipes = self.pipes.lock().unwrap();
+                Self::scatter(cx, segs, |cx, base, len| {
+                    self.read_pipe_fd(&mut pipes, cx, fd, base, len, mem)
+                })
             }
-            // One read, however many buffers it filled.
-            self.fsn_access_fd(&mut vfs, cx, fd);
-            return total;
-        }
-        if let Some(Fd::Socket { .. }) = cx.cur.fds.get(fd as i32) {
-            let mut net = self.net.lock().unwrap();
-            let mut total = 0i64;
-            for i in 0..iovcnt {
-                let ent = iov.wrapping_add(i * 16);
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
-                else {
-                    return if total > 0 { total } else { err(Errno::EFAULT) };
-                };
-                if len == 0 {
-                    continue;
-                }
-                let r = self.read_socket_fd(&mut net, cx, fd, base, len, mem);
-                if r < 0 {
-                    return if total > 0 { total } else { r };
-                }
-                total += r;
-                if (r as u64) < len {
-                    break; // short read: don't touch the remaining iovecs
-                }
+            Fd::Inotify(file) => Self::read_inotify(cx, &file, segs, mem),
+            Fd::Eventfd(..) | Fd::Timerfd(..) | Fd::Signalfd(..) => {
+                let mut pf = self.pollfds.lock().unwrap();
+                Self::scatter(cx, segs, |cx, base, len| {
+                    self.read_pollfd_fd(&mut pf, cx, fd, base, len, mem)
+                })
             }
-            return total;
-        }
-        if let Some(Fd::PipeRead(..)) = cx.cur.fds.get(fd as i32) {
-            let mut pipes = self.pipes.lock().unwrap();
-            let mut total = 0i64;
-            for i in 0..iovcnt {
-                let ent = iov.wrapping_add(i * 16);
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
-                else {
-                    return if total > 0 { total } else { err(Errno::EFAULT) };
-                };
-                if len == 0 {
-                    continue;
-                }
-                let r = self.read_pipe_fd(&mut pipes, cx, fd, base, len, mem);
-                if r < 0 {
-                    return if total > 0 { total } else { r };
-                }
-                total += r;
-                if (r as u64) < len {
-                    break; // short read (or empty pipe): stop scattering
-                }
-            }
-            return total;
-        }
-        if let Some(Fd::Inotify(file)) = cx.cur.fds.get(fd as i32) {
-            let file = Arc::clone(file);
-            let mut bufs = Vec::new();
-            for i in 0..iovcnt {
-                let ent = iov.wrapping_add(i * 16);
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
-                else {
-                    return err(Errno::EFAULT);
-                };
-                bufs.push((base, len));
-            }
-            return Self::read_inotify(cx, &file, &bufs, mem);
-        }
-        if let Some(Fd::Eventfd(..) | Fd::Timerfd(..)) = cx.cur.fds.get(fd as i32) {
-            let mut pf = self.pollfds.lock().unwrap();
-            let mut total = 0i64;
-            for i in 0..iovcnt {
-                let ent = iov.wrapping_add(i * 16);
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
-                else {
-                    return if total > 0 { total } else { err(Errno::EFAULT) };
-                };
-                if len == 0 {
-                    continue;
-                }
-                let r = self.read_pollfd_fd(&mut pf, cx, fd, base, len, mem);
-                if r < 0 {
-                    return if total > 0 { total } else { r };
-                }
-                total += r;
-                if (r as u64) < len {
-                    break; // short read (or empty counter): stop scattering
-                }
-            }
-            return total;
-        }
-        if let Some(Fd::PtyMaster(..) | Fd::PtySlave(..)) = cx.cur.fds.get(fd as i32) {
-            let mut total = 0i64;
-            for i in 0..iovcnt {
-                let ent = iov.wrapping_add(i * 16);
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
-                else {
-                    return if total > 0 { total } else { err(Errno::EFAULT) };
-                };
-                if len == 0 {
-                    continue;
-                }
-                let r = self.read_pty_fd(cx, fd, base, len, mem);
-                if r < 0 {
-                    return if total > 0 { total } else { r };
-                }
-                total += r;
-                if (r as u64) < len {
-                    break;
-                }
-            }
-            return total;
-        }
-        let mut sh = self.shared.lock().unwrap();
-        let mut total = 0i64;
-        for i in 0..iovcnt {
-            let ent = iov.wrapping_add(i * 16);
-            let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8))) else {
-                return if total > 0 { total } else { err(Errno::EFAULT) };
-            };
-            if len == 0 {
-                continue;
-            }
-            let r = self.read_shared_fd(&mut sh, cx, fd, base, len, mem);
-            if r < 0 {
-                return if total > 0 { total } else { r };
-            }
-            total += r;
-            if (r as u64) < len {
-                break;
+            Fd::PtyMaster(..) | Fd::PtySlave(..) => Self::scatter(cx, segs, |cx, base, len| {
+                self.read_pty_fd(cx, fd, base, len, mem)
+            }),
+            Fd::Device(d) => Self::scatter(cx, segs, |cx, base, len| d.read(cx, base, len, mem)),
+            _ => {
+                let mut sh = self.shared.lock().unwrap();
+                Self::scatter(cx, segs, |cx, base, len| {
+                    self.read_shared_fd(&mut sh, cx, fd, base, len, mem)
+                })
             }
         }
-        total
     }
 
     /// `writev(fd, iov, iovcnt)` — gather `struct iovec { base; len }` entries.
     /// fd-polymorphic and atomic across iovecs, exactly like [`Self::sys_readv`].
-    #[allow(clippy::too_many_lines)] // one repetitive gather block per fd-lock kind
+    /// The vector is one write: to a pipe, a socket or a host stream its
+    /// bytes leave guest memory as the destination takes them ([`Src`]),
+    /// a datagram socket sends one datagram of all the segments.
     fn sys_writev(
         &self,
         cx: &mut ServiceCtx,
@@ -11216,170 +11173,73 @@ impl Kernel {
         iovcnt: u64,
         mem: &GuestMemory,
     ) -> i64 {
-        if let Some(e) = Self::iov_count_error(cx, fd, iovcnt) {
-            return e;
-        }
-        if let Some(Fd::File { .. }) = cx.cur.fds.get(fd as i32) {
-            let mut vfs = self.vfs_for(cx);
-            let mut total = 0i64;
-            let mut failed = 0;
-            for i in 0..iovcnt {
-                let ent = iov.wrapping_add(i * 16);
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
-                else {
-                    failed = err(Errno::EFAULT);
-                    break;
-                };
-                if len == 0 {
-                    continue;
+        let Some(f) = cx.cur.fds.get(fd as i32).cloned() else {
+            return err(Errno::EBADF);
+        };
+        let v = match IoVec::import(mem, iov, iovcnt) {
+            Ok(v) => v,
+            Err(e) => return Self::wrote_or(cx, e),
+        };
+        let segs = v.segs();
+        let src = v.src(mem);
+        // Each segment its own write, until one comes short.
+        let gather =
+            |cx: &mut ServiceCtx, write: &mut dyn FnMut(&mut ServiceCtx, u64, u64) -> i64| {
+                let mut total = 0i64;
+                for &(base, len) in segs {
+                    if len == 0 {
+                        continue;
+                    }
+                    let r = write(cx, base, len);
+                    if total > 0 && (r < 0 || cx.block) {
+                        cx.block = false;
+                        return total;
+                    }
+                    if r < 0 {
+                        return r;
+                    }
+                    total += r;
+                    if (r as u64) < len {
+                        break;
+                    }
                 }
-                let r = self.write_file_fd(&mut vfs, cx, fd, base, len, mem);
-                if r < 0 {
-                    failed = r;
-                    break;
-                }
-                total += r;
-                if (r as u64) < len {
-                    break;
-                }
-            }
-            if total == 0 {
-                return failed;
-            }
-            // One write, however many buffers it gathered.
-            self.fsn_modify_fd(&mut vfs, cx, fd);
-            return total;
-        }
-        if let Some(Fd::Socket { .. }) = cx.cur.fds.get(fd as i32) {
-            let mut net = self.net.lock().unwrap();
-            let mut total = 0i64;
-            for i in 0..iovcnt {
-                let ent = iov.wrapping_add(i * 16);
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
-                else {
-                    return if total > 0 { total } else { err(Errno::EFAULT) };
-                };
-                if len == 0 {
-                    continue;
-                }
-                let r = self.write_socket_fd(&mut net, cx, fd, base, len, mem);
-                if r < 0 {
-                    return if total > 0 { total } else { r };
-                }
-                total += r;
-                if (r as u64) < len {
-                    break;
-                }
-            }
-            return total;
-        }
-        if let Some(f) = cx.cur.fds.get(fd as i32).cloned()
-            && let Some(i) = f.pipe_out()
-        {
-            let nonblock = f.fifo_open().map(FifoOpen::nonblock);
-            // One atomic, resumable write of the whole vector, as on Linux.
-            if iovcnt > 1024 {
-                return err(Errno::EINVAL);
-            }
-            let mut data = Vec::new();
-            let mut remaining = MAX_RW_COUNT;
-            for i in 0..iovcnt {
-                let ent = iov.wrapping_add(i * 16);
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
-                else {
-                    return err(Errno::EFAULT);
-                };
-                let len = len.min(remaining);
-                // An empty segment's pointer isn't looked at (musl flushes with
-                // one), as on Linux.
-                if len == 0 {
-                    continue;
-                }
-                remaining -= len;
-                let Ok(mut chunk) = mem.read_vec(base, len as usize) else {
-                    return err(Errno::EFAULT);
-                };
-                data.append(&mut chunk);
-            }
-            let mut pipes = self.pipes.lock().unwrap();
-            return self.write_pipe(&mut pipes, cx, i, nonblock, &data, false);
-        }
-        if let Some(Fd::Eventfd(..)) = cx.cur.fds.get(fd as i32) {
-            let mut pf = self.pollfds.lock().unwrap();
-            let mut total = 0i64;
-            for i in 0..iovcnt {
-                let ent = iov.wrapping_add(i * 16);
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
-                else {
-                    return if total > 0 { total } else { err(Errno::EFAULT) };
-                };
-                if len == 0 {
-                    continue;
-                }
-                let r = self.write_pollfd_fd(&mut pf, cx, fd, base, len, mem);
-                if r < 0 {
-                    return if total > 0 { total } else { r };
-                }
-                total += r;
-                if (r as u64) < len {
-                    break;
-                }
-            }
-            return total;
-        }
-        if let Some(s) = cx.cur.fds.get(fd as i32).and_then(Self::host_stream) {
-            // One resumable write of the whole vector, as to a pipe.
-            if iovcnt > 1024 {
-                return err(Errno::EINVAL);
-            }
-            let mut data = Vec::new();
-            let mut remaining = MAX_RW_COUNT;
-            for i in 0..iovcnt {
-                let ent = iov.wrapping_add(i * 16);
-                let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8)))
-                else {
-                    return err(Errno::EFAULT);
-                };
-                let len = len.min(remaining);
-                if len == 0 {
-                    continue;
-                }
-                remaining -= len;
-                let Ok(mut chunk) = mem.read_vec(base, len as usize) else {
-                    return err(Errno::EFAULT);
-                };
-                data.append(&mut chunk);
-            }
-            let done = cx.cur.io_progress.min(data.len() as u64);
-            return self.write_host_out(cx, s, done, &data[done as usize..]);
-        }
-        let mut total = 0i64;
-        for i in 0..iovcnt {
-            let ent = iov.wrapping_add(i * 16);
-            let (Ok(base), Ok(len)) = (mem.read_u64(ent), mem.read_u64(ent.wrapping_add(8))) else {
-                return if total > 0 { total } else { err(Errno::EFAULT) };
+                total
             };
-            if len == 0 {
-                continue;
-            }
-            if let Some(Fd::PtyMaster(..) | Fd::PtySlave(..)) = cx.cur.fds.get(fd as i32) {
-                let r = self.write_pty_fd(cx, fd, base, len, mem);
-                if r < 0 {
-                    return if total > 0 { total } else { r };
+        match f {
+            Fd::File { .. } => {
+                let mut vfs = self.vfs_for(cx);
+                let total = gather(cx, &mut |cx, base, len| {
+                    self.write_file_fd(&mut vfs, cx, fd, base, len, mem)
+                });
+                // One write, however many buffers it gathered.
+                if total > 0 {
+                    self.fsn_modify_fd(&mut vfs, cx, fd);
                 }
-                total += r;
-                continue;
+                total
             }
-            let r = self.write_shared_fd(cx, fd, base, len, mem);
-            if r < 0 {
-                return if total > 0 { total } else { r };
+            Fd::Socket { sock, end } => {
+                let mut net = self.net.lock().unwrap();
+                let ret = self.write_socket(&mut net, cx, sock, end, &src, false);
+                self.apply_sock_timeout(&net, cx, fd, net::SockDirection::Send, ret)
             }
-            total += r;
-            if (r as u64) < len {
-                break;
+            f if f.pipe_out().is_some() => {
+                let mut pipes = self.pipes.lock().unwrap();
+                self.write_pipe_src(&mut pipes, cx, fd, &src)
             }
+            Fd::Eventfd(..) => {
+                let mut pf = self.pollfds.lock().unwrap();
+                self.write_pollfd_src(&mut pf, cx, fd, &src)
+            }
+            Fd::PtyMaster(..) | Fd::PtySlave(..) => gather(cx, &mut |cx, base, len| {
+                self.write_pty_fd(cx, fd, base, len, mem)
+            }),
+            Fd::Device(d) => gather(cx, &mut |cx, base, len| d.write(cx, base, len, mem)),
+            f => match Self::host_stream(&f) {
+                // One resumable write of the whole vector, as to a pipe.
+                Some(s) => self.write_host_out(cx, s, &src),
+                None => err(Errno::EBADF),
+            },
         }
-        total
     }
 
     /// `prlimit64(pid, resource, new_limit, old_limit)`, and `getrlimit` and

@@ -462,6 +462,18 @@ impl HostOut {
         st.failed[s] || st.queued[s] < OUT_CAPACITY
     }
 
+    /// How many bytes a write to stream `s` would take now: what is left of
+    /// its buffer, or any number for a sink written in place (and for a
+    /// failed stream, whose write answers the failure). A writer copies no
+    /// more than this out of the guest for one [`Self::write`].
+    pub(super) fn room(&self, s: usize) -> usize {
+        let st = self.inner.st.lock().unwrap();
+        if st.failed[s] || st.inline[s] || cfg!(target_arch = "wasm32") {
+            return usize::MAX;
+        }
+        OUT_CAPACITY.saturating_sub(st.queued[s])
+    }
+
     /// The host is still to take some: the scheduler must look again rather
     /// than call a writer waiting for room stuck.
     pub(super) fn busy(&self) -> bool {

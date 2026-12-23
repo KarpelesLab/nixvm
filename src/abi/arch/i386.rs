@@ -386,11 +386,14 @@ pub mod layouts {
         size64: 4,
         fields: &[f(0, 2, 0, 4, Id16)],
     };
-    /// `struct compat_iovec`.
+    /// `struct compat_iovec`: a pointer and a `compat_size_t` Linux reads
+    /// as signed (`copy_compat_iovec_from_user`: a length below zero is
+    /// `EINVAL`), so it widens to one that is below zero for the 64-bit
+    /// calls too.
     pub const IOVEC: Layout = Layout {
         size32: 8,
         size64: 16,
-        fields: longs!(U; 0, 1),
+        fields: &[f(0, 4, 0, 8, U), f(4, 4, 8, 8, S)],
     };
     /// `struct compat_robust_list_head`'s `long futex_offset` between two
     /// pointers.

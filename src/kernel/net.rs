@@ -27,6 +27,7 @@ use crate::abi::errno::Errno;
 use crate::vcpu::GuestMemory;
 
 use super::egress::{Egress, Guarded, HostConn, HostDgram, Link};
+use super::uio::{IoVec, Src};
 use super::{Fd, Kernel, ServiceCtx, err};
 
 mod bridge;
@@ -245,6 +246,8 @@ impl Errno {
     /// socket). A second `impl Errno` block is legal: inherent impls may
     /// split across modules within the same crate.
     const ENOTCONN: Errno = Errno(107);
+    /// A UDP or ping `send` with nowhere to go: no address and no `connect`.
+    const EDESTADDRREQ: Errno = Errno(89);
     /// `socket(AF_NETLINK, _, protocol)` with an unsupported `protocol`.
     const EPROTONOSUPPORT: Errno = Errno(93);
     /// A routable connect with no egress backend installed (loopback-only VM).
@@ -958,6 +961,13 @@ impl Pair {
         }
     }
 
+    /// What is queued toward end `e`, as the sender's buffer counts it: the
+    /// bytes and, for a `SOCK_SEQPACKET` pair, each message's overhead.
+    fn queued(&self, e: usize) -> usize {
+        let msgs = self.msgs.as_ref().map_or(0, |m| m[e].len());
+        self.to[e].len() + msgs * SEQPACKET_OVERHEAD
+    }
+
     /// How much of `to[e]` one read of up to `want` bytes takes: for a
     /// `SOCK_SEQPACKET` pair, no more than the next message.
     fn msg_read_len(&self, e: usize, want: usize) -> usize {
@@ -1065,6 +1075,12 @@ impl Pair {
         out
     }
 }
+
+/// What a queued `SOCK_SEQPACKET` message costs its sender's buffer beyond
+/// its bytes, as [`datagram_cost`] has a datagram cost: Linux counts each
+/// message's whole buffer against `SO_SNDBUF`, so empty messages fill a
+/// queue too instead of growing it without end.
+const SEQPACKET_OVERHEAD: usize = 256;
 
 /// A `SOCK_DGRAM` endpoint: `local` is the bound (or lazily ephemeral-assigned)
 /// address, `peer` is the `connect()`-ed destination (if any), and `queue`
@@ -1900,6 +1916,17 @@ impl Kernel {
         }
     }
 
+    /// `fd` as a socket call first looks at it (`sockfd_lookup_light`):
+    /// `EBADF` for one that isn't open, `ENOTSOCK` for one that is no
+    /// socket, whatever the call's other arguments point at.
+    pub(super) fn is_socket(cx: &ServiceCtx, fd: u64) -> Result<(), i64> {
+        match cx.cur.fds.get(fd as i32) {
+            None => Err(err(Errno::EBADF)),
+            Some(Fd::Socket { .. }) => Ok(()),
+            Some(_) => Err(err(Errno::ENOTSOCK)),
+        }
+    }
+
     /// Adjust the backing refcount of an in-flight `SCM_RIGHTS` fd. `net` is
     /// already held here, so a socket fd is bumped directly (via `net.bump`);
     /// routing it through `bump_pipe` would re-lock `net` and deadlock. Pipe
@@ -2101,17 +2128,23 @@ impl Kernel {
         net: &mut Net,
         cx: &mut ServiceCtx,
         sock: usize,
-        data: &[u8],
+        src: &Src,
         dest: Option<&str>,
         fds: &[Fd],
         cred: Option<Ucred>,
     ) -> i64 {
-        if data.len() + 32 > net.socks[sock].opts.sndbuf.saturating_mul(2) as usize {
-            return err(Errno::EMSGSIZE);
-        }
         if net.socks[sock].may_passcred() && net.socks[sock].unix_name.is_none() {
             net.unix_autobind(sock);
         }
+        // Longer than the send buffer takes: refused before any of it is
+        // copied from the guest, then the copy, then the destination (the
+        // order of `unix_dgram_sendmsg`).
+        if src.len() + 32 > u64::from(net.socks[sock].opts.sndbuf.saturating_mul(2)) {
+            return err(Errno::EMSGSIZE);
+        }
+        let Some(data) = src.vec(0, src.len() as usize) else {
+            return err(Errno::EFAULT);
+        };
         let peer = match &net.socks[sock].kind {
             Kind::Dgram(d) => d.pair_peer,
             _ => return err(Errno::EINVAL),
@@ -2165,14 +2198,14 @@ impl Kernel {
             td.queued_bytes += datagram_cost(data.len());
             td.queue.push_back(Datagram {
                 from,
-                payload: data.to_vec(),
+                payload: data,
                 fds: fds.to_vec(),
                 cred,
             });
         }
         net.socks[tgt].edge_seq += 1;
         net.note_event(tgt);
-        data.len() as i64
+        src.len() as i64
     }
 
     /// Ensure `SOCK_DGRAM` socket `sock` has a local address, lazily
@@ -3601,16 +3634,17 @@ impl Kernel {
         mem: &GuestMemory,
     ) -> i64 {
         const MSG_NOSIGNAL: u64 = 0x4000;
-        let len = len.min(super::MAX_RW_COUNT);
-        let Ok(data) = mem.read_vec(buf, len as usize) else {
+        // (`__sys_sendto`: the buffer's range before the descriptor,
+        // `import_ubuf`.)
+        if !super::uio::access_ok(mem, buf, len.min(super::MAX_RW_COUNT)) {
             return err(Errno::EFAULT);
-        };
+        }
         cx.dontwait = flags & MSG_DONTWAIT != 0;
         self.send_bytes(
             net,
             cx,
             fd,
-            &data,
+            &Src::user(mem, buf, len),
             dest_addr,
             dest_addrlen,
             flags & MSG_NOSIGNAL != 0,
@@ -3618,16 +3652,19 @@ impl Kernel {
         )
     }
 
-    /// The shared core of `sendto`/`sendmsg`: send an already-gathered `data`
-    /// buffer on socket `fd`, optionally to `dest_addr` (a guest `sockaddr` of
-    /// `dest_addrlen` bytes; `0` = no address, e.g. a connected socket).
+    /// The shared core of `sendto`/`sendmsg`: send `src` on socket `fd`,
+    /// optionally to `dest_addr` (a guest `sockaddr` of `dest_addrlen` bytes;
+    /// `0` = no address, e.g. a connected socket). The bytes stay where they
+    /// are until the socket takes them: a stream what it has room for, a
+    /// datagram socket all of a message it has first found no longer than
+    /// its largest.
     #[allow(clippy::too_many_arguments)]
     fn send_bytes(
         &self,
         net: &mut Net,
         cx: &mut ServiceCtx,
         fd: u64,
-        data: &[u8],
+        src: &Src,
         dest_addr: u64,
         dest_addrlen: u64,
         nosignal: bool,
@@ -3641,7 +3678,7 @@ impl Kernel {
             // kernel), so a `dest_addr` sockaddr_nl, if given at all, carries
             // no information this module needs — it's the same request path
             // as a plain `write`.
-            return self.write_socket(net, cx, sock, end, data, nosignal);
+            return self.write_socket(net, cx, sock, end, src, nosignal);
         }
         let dest = match read_sockaddr(mem, dest_addr, dest_addrlen) {
             Some(Addr::Inet(d)) => d,
@@ -3653,14 +3690,42 @@ impl Kernel {
                 {
                     return err(Errno::EINVAL);
                 }
-                return self.unix_dgram_send(net, cx, sock, data, Some(&path), &[], None);
+                return self.unix_dgram_send(net, cx, sock, src, Some(&path), &[], None);
             }
             _ => return err(Errno::EINVAL),
         };
         if !matches!(net.socks[sock].kind, Kind::Dgram(_)) {
             return err(Errno::EINVAL); // real errno: EOPNOTSUPP/EISCONN
         }
-        self.send_inet_dgram(net, sock, data, dest)
+        self.send_inet_src(net, sock, src, dest)
+    }
+
+    /// One datagram of `src` to `dest` on UDP or ping socket `sock`: refused
+    /// with `EMSGSIZE` when it is longer than a datagram gets, before any of
+    /// it is copied from the guest. That is 65535 bytes less the IP and UDP
+    /// headers: Linux's `udp_sendmsg` and `ping_common_sendmsg` refuse more
+    /// than `0xFFFF` at once (`net/ipv4/udp.c`, `net/ipv4/ping.c`), and
+    /// `ip_append_data` and `ip6_append_data` what doesn't fit one packet
+    /// with its headers (`net/ipv4/ip_output.c`, `net/ipv6/ip6_output.c`).
+    fn send_inet_src(&self, net: &mut Net, sock: usize, src: &Src, dest: InetAddr) -> i64 {
+        let icmp = matches!(
+            net.socks[sock].kind,
+            Kind::Dgram(Dgram { icmp: Some(_), .. })
+        );
+        let v4 = !dest.v6 || dest.unmapped().is_some();
+        let most = match (icmp, v4) {
+            (false, true) => 0xFFFF - 20 - 8,
+            (false, false) => 0xFFFF - 8,
+            (true, true) => 0xFFFF - 20,
+            (true, false) => 0xFFFF,
+        };
+        if src.len() > most {
+            return err(Errno::EMSGSIZE);
+        }
+        let Some(data) = src.vec(0, src.len() as usize) else {
+            return err(Errno::EFAULT);
+        };
+        self.send_inet_dgram(net, sock, &data, dest)
     }
 
     /// A connected UDP or ping socket can outlive a change of link state.
@@ -3755,7 +3820,7 @@ impl Kernel {
                     m |= POLLIN;
                 }
                 let capacity = net.socks[sock].opts.sndbuf.saturating_mul(2) as usize;
-                if !p.shut_wr[e] && p.to[1 - e].len() < capacity {
+                if !p.shut_wr[e] && p.queued(1 - e) < capacity {
                     m |= POLLOUT;
                 }
                 if peer_closed {
@@ -4092,26 +4157,26 @@ impl Kernel {
         flags: u64,
         mem: &GuestMemory,
     ) -> i64 {
+        // The descriptor before the header (`__sys_sendmsg` looks the
+        // socket up first): one that is no socket is `ENOTSOCK` whatever
+        // `msg` points at.
+        if let Err(e) = Self::is_socket(cx, fd) {
+            return e;
+        }
         let Some(hdr) = MsgHdr::read(mem, msg) else {
             return err(Errno::EFAULT);
         };
         if hdr.iovlen > UIO_MAXIOV {
             return err(Errno::EMSGSIZE);
         }
-        let mut data = Vec::new();
-        let mut remaining = super::MAX_RW_COUNT;
-        for i in 0..hdr.iovlen {
-            let Ok((base, len)) = mem.read_u64_pair(hdr.iov.wrapping_add(i * 16)) else {
-                return err(Errno::EFAULT);
-            };
-            // Entries may repeat one buffer, so bound the total, not each one.
-            let len = len.min(remaining);
-            remaining -= len;
-            match mem.read_vec(base, len as usize) {
-                Ok(mut chunk) => data.append(&mut chunk),
-                Err(_) => return err(Errno::EFAULT),
-            }
-        }
+        // The vector as `import_iovec` takes it (a length below zero is
+        // `EINVAL`); what it names stays in guest memory until the socket
+        // takes it.
+        let iov = match IoVec::import(mem, hdr.iov, hdr.iovlen) {
+            Ok(v) => v,
+            Err(e) => return Self::wrote_or(cx, e),
+        };
+        let src = iov.src(mem);
         // Parse the ancillary data and translate each passed guest fd to a
         // duplicated kernel-side `Fd` (validated up front: an unknown fd fails
         // the whole sendmsg with EBADF, before anything is queued). Only
@@ -4160,14 +4225,14 @@ impl Kernel {
             } else {
                 None
             };
-            return self.unix_dgram_send(net, cx, sock, &data, dest.as_deref(), &passed, cred);
+            return self.unix_dgram_send(net, cx, sock, &src, dest.as_deref(), &passed, cred);
         }
         cx.scm_rights = !passed.is_empty();
         let r = self.send_bytes(
             net,
             cx,
             fd,
-            &data,
+            &src,
             hdr.name,
             u64::from(hdr.namelen),
             flags & MSG_NOSIGNAL != 0,
@@ -4180,10 +4245,13 @@ impl Kernel {
         // fds attach to, so the matching `recvmsg` materializes them.
         // A send still parked waiting for room queues its descriptors on the
         // re-run that completes it.
+        // (A stream send of no bytes carries nothing, as Linux's
+        // `unix_stream_sendmsg` makes no buffer for it: its descriptors are
+        // not queued, where each such send grew the queue for nothing.)
         if r >= 0
             && !cx.block
             && let Some((sock, end)) = self.sock_of(cx, fd)
-            && matches!(net.socks[sock].kind, Kind::Pair(_))
+            && matches!(&net.socks[sock].kind, Kind::Pair(p) if r > 0 || p.msgs.is_some())
         {
             for f in &passed {
                 self.scm_ref(net, f, true);
@@ -4219,6 +4287,9 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> i64 {
         let targets = std::mem::take(&mut cx.unix_mmsg);
+        if let Err(e) = Self::is_socket(cx, fd) {
+            return e;
+        }
         let mut sent = 0i64;
         for i in 0..vlen.min(UIO_MAXIOV) {
             let ent = msgvec + i * 64;
@@ -4259,6 +4330,9 @@ impl Kernel {
         flags: u64,
         mem: &mut GuestMemory,
     ) -> i64 {
+        if let Err(e) = Self::is_socket(cx, fd) {
+            return e;
+        }
         let mut got = 0i64;
         for i in 0..vlen.min(UIO_MAXIOV) {
             let ent = msgvec + i * 64;
@@ -4295,6 +4369,10 @@ impl Kernel {
         flags: u64,
         mem: &mut GuestMemory,
     ) -> i64 {
+        // The descriptor before the header, as for `sendmsg`.
+        if let Err(e) = Self::is_socket(cx, fd) {
+            return e;
+        }
         let Some(hdr) = MsgHdr::read(mem, msg) else {
             return err(Errno::EFAULT);
         };
@@ -4302,30 +4380,13 @@ impl Kernel {
         if hdr.iovlen > UIO_MAXIOV {
             return err(Errno::EMSGSIZE);
         }
-        let mut iovs = Vec::with_capacity(hdr.iovlen as usize);
-        let mut total = 0u64;
-        for i in 0..hdr.iovlen {
-            let Ok((base, len)) = mem.read_u64_pair(hdr.iov.wrapping_add(i * 16)) else {
-                return err(Errno::EFAULT);
-            };
-            // (`copy_iovec_from_user`: a length that is negative as a `ssize_t`.)
-            if (len as i64) < 0 {
-                return err(Errno::EINVAL);
-            }
-            iovs.push((base, len));
-            total = total.saturating_add(len);
-        }
-        // Receive into a bounce buffer at a scratch guest address? No — reuse
-        // recvfrom by receiving into the first iovec when there's exactly one
-        // (the common case), else into a temporary host staging area via a
-        // single-shot read. We stage in host memory: read the datagram/stream
-        // bytes out through the existing path into iov[0]-sized reads.
-        //
-        // Simplest correct approach: pull up to `total` bytes with recvfrom
-        // into the first iovec region is wrong when total spans many iovecs.
-        // Instead gather into a host Vec by receiving into the largest single
-        // iovec repeatedly is also wrong for datagrams. So: receive once into
-        // a host buffer via a dedicated helper.
+        let iov = match IoVec::import(mem, hdr.iov, hdr.iovlen) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let (iovs, total) = (iov.segs(), iov.total());
+        // One message, received into host memory (no more of it than is
+        // queued, whatever room the vector has) and scattered from there.
         let RecvMsg {
             from: src,
             data: mut got,
@@ -4344,7 +4405,7 @@ impl Kernel {
         }
         // Scatter `got` across the iovecs.
         let mut off = 0usize;
-        for (base, len) in iovs {
+        for &(base, len) in iovs {
             if off >= got.len() {
                 break;
             }
@@ -5121,7 +5182,7 @@ impl Kernel {
     /// Append to socket `sock`'s outbound queue for `end`. For a stream pair,
     /// `EPIPE` if this end's write side was `shutdown(SHUT_WR)` or the peer
     /// end is fully closed. For a datagram socket, this is `send` (i.e.
-    /// requires a `connect`-ed peer, else `ENOTCONN`) and delivers
+    /// requires a `connect`-ed peer, else `EDESTADDRREQ`) and delivers
     /// fire-and-forget, like real UDP: no error if nothing is bound at the
     /// peer's port. Mirrors `write_pipe`.
     pub(super) fn write_socket(
@@ -5130,11 +5191,13 @@ impl Kernel {
         cx: &mut ServiceCtx,
         sock: usize,
         end: usize,
-        data: &[u8],
+        src: &Src,
         nosignal: bool,
     ) -> i64 {
-        let r = self.write_socket_inner(net, cx, sock, end, data, nosignal);
-        if r > 0 {
+        let before = cx.cur.io_progress;
+        let r = self.write_socket_inner(net, cx, sock, end, src, nosignal);
+        // (A send that parked partway moved bytes too.)
+        if r > 0 || cx.cur.io_progress > before {
             net.bump_edge(sock);
         }
         r
@@ -5146,36 +5209,53 @@ impl Kernel {
         cx: &mut ServiceCtx,
         sock: usize,
         end: usize,
-        data: &[u8],
+        src: &Src,
         nosignal: bool,
     ) -> i64 {
-        if let Kind::Netlink(nl) = &net.socks[sock].kind
-            && nl.protocol == NETLINK_KOBJECT_UEVENT
-        {
-            // No uevent listener to deliver to: the message is taken and dropped.
-            return data.len() as i64;
-        }
-        if matches!(net.socks[sock].kind, Kind::Netlink(_)) {
+        let len = src.len();
+        // Linux doubles SO_SNDBUF for its bookkeeping, and so reports it.
+        let capacity = net.socks[sock].opts.sndbuf.saturating_mul(2) as usize;
+        if let Kind::Netlink(nl) = &net.socks[sock].kind {
+            let uevent = nl.protocol == NETLINK_KOBJECT_UEVENT;
+            // A message is taken whole, and no longer than the send buffer
+            // (`netlink_sendmsg`, `net/netlink/af_netlink.c`): a request of
+            // gigabytes is refused before it is copied in or parsed.
+            if len > (capacity as u64).saturating_sub(32) {
+                return err(Errno::EMSGSIZE);
+            }
+            let Some(data) = src.vec(0, len as usize) else {
+                return err(Errno::EFAULT);
+            };
+            if uevent {
+                // No uevent listener to deliver to: the message is taken and dropped.
+                return len as i64;
+            }
             // A route socket can be inherited or retained across setns.
             // Its requests still target the socket's network namespace.
             let privileged =
                 self.capable_over(cx, net.socks[sock].netns, super::caps::CAP_NET_ADMIN);
-            return self.handle_netlink_request(net, sock, data, privileged, cx);
+            return self.handle_netlink_request(net, sock, &data, privileged, cx);
         }
         if matches!(net.socks[sock].kind, Kind::Dgram(_)) {
             // An `AF_UNIX` datagram socket: to its peer, a socketpair's other
             // end or the socket it connected to.
             if net.socks[sock].domain == AF_UNIX {
-                return self.unix_dgram_send(net, cx, sock, data, None, &[], None);
+                return self.unix_dgram_send(net, cx, sock, src, None, &[], None);
+            }
+            // (`udp_sendmsg`, `ping_common_sendmsg`: before the destination.)
+            if len > 0xFFFF {
+                return err(Errno::EMSGSIZE);
             }
             let peer = match &net.socks[sock].kind {
                 Kind::Dgram(d) => d.peer,
                 _ => unreachable!("checked above"),
             };
+            // (`udp_sendmsg`, `ping_v4_sendmsg`: `EDESTADDRREQ`; a Unix
+            // datagram socket's is `ENOTCONN`.)
             let Some(peer) = peer else {
-                return err(Errno::ENOTCONN);
+                return err(Errno::EDESTADDRREQ);
             };
-            return self.send_inet_dgram(net, sock, data, peer);
+            return self.send_inet_src(net, sock, src, peer);
         }
         // Reset by a restore: the reset's error once (and cleared), then
         // `EPIPE`, as `tcp_sendmsg` after a reset.
@@ -5185,28 +5265,66 @@ impl Kernel {
             return -i64::from(std::mem::take(&mut net.socks[sock].opts.error));
         }
         if let Kind::Host(h) = &mut net.socks[sock].kind {
+            let mut done = match Self::resume_from(cx, len) {
+                Ok(done) => done,
+                Err(sent) => return sent,
+            };
+            // What ends the send before all of it went: what went, or this
+            // error for nothing (`tcp_sendmsg`'s `do_error`).
+            let ended = |cx: &mut ServiceCtx, done: u64, e: Errno| {
+                cx.cur.io_progress = 0;
+                if done > 0 { done as i64 } else { err(e) }
+            };
             if h.wr_shut || h.reset {
-                if !nosignal {
+                if done == 0 && !nosignal {
                     self.raise_sigpipe(cx);
                 }
-                return err(Errno::EPIPE);
+                return ended(cx, done, Errno::EPIPE);
             }
-            return match h.conn.send(data) {
-                Ok(n) => n as i64,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if h.nonblock {
-                        err(Errno::EAGAIN)
+            // A piece at a time, each read from the guest as the connection
+            // is offered it: a blocking send goes on until all of it went
+            // (parking, and carrying on from where it got to, while the
+            // host's buffer is full), a nonblocking one answers what went.
+            loop {
+                let want = ((len - done) as usize).min(super::uio::PIECE);
+                let (read, sent) = src.with(done, want, |bytes| {
+                    // (Nothing of a piece that can't all be read, as above.)
+                    let sent = if bytes.len() < want {
+                        Ok(0)
                     } else {
-                        // The host send buffer is full; ask the guest to retry.
-                        cx.block = true;
-                        0
+                        h.conn.send(bytes)
+                    };
+                    (bytes.len(), sent)
+                });
+                match sent {
+                    Ok(n) => {
+                        done += n as u64;
+                        if done >= len {
+                            cx.cur.io_progress = 0;
+                            return len as i64;
+                        }
+                        // The rest of the buffer can't be read.
+                        if read < want {
+                            return ended(cx, done, Errno::EFAULT);
+                        }
+                        // (A connection may take a piece in parts.)
+                        if n > 0 {
+                            continue;
+                        }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => return ended(cx, done, Errno::ECONNRESET),
                 }
-                Err(_) => err(Errno::ECONNRESET),
-            };
+                // The host send buffer is full.
+                if h.nonblock || cx.dontwait {
+                    return ended(cx, done, Errno::EAGAIN);
+                }
+                // Ask the guest to retry, from where this got to.
+                cx.cur.io_progress = done;
+                cx.block = true;
+                return 0;
+            }
         }
-        // Linux doubles SO_SNDBUF for its bookkeeping, and so reports it.
-        let capacity = net.socks[sock].opts.sndbuf.saturating_mul(2) as usize;
         // Descriptors ride this send, and the other end takes none
         // (`SO_PASSRIGHTS` off): refused, once there is room to send, as
         // Linux checks it once it has the message's buffer.
@@ -5214,20 +5332,36 @@ impl Kernel {
         match &mut net.socks[sock].kind {
             Kind::Pair(p) => {
                 p.sender[1 - end] = Ucred::scm_of(cx);
+                let done = match Self::resume_from(cx, len) {
+                    Ok(done) => done,
+                    Err(sent) => return sent,
+                };
                 if p.shut_wr[end] || p.refs[1 - end] == 0 {
                     cx.cur.io_progress = 0;
+                    // What went before the peer did is the answer; `EPIPE`
+                    // and its signal are for a send that moved nothing
+                    // (`unix_stream_sendmsg`'s `pipe_err`, `tcp_sendmsg`'s
+                    // `do_error`).
+                    if done > 0 {
+                        return done as i64;
+                    }
                     if !nosignal {
                         self.raise_sigpipe(cx);
                     }
                     return err(Errno::EPIPE);
                 }
                 // A SOCK_SEQPACKET send is one message, queued whole or not
-                // at all.
-                if let Some(m) = &mut p.msgs {
-                    if data.len() > capacity {
+                // at all, and no longer than the send buffer takes
+                // (`unix_dgram_sendmsg`: `len > sk_sndbuf - 32`).
+                if p.msgs.is_some() {
+                    if len + 32 > capacity as u64 {
                         return err(Errno::EMSGSIZE);
                     }
-                    if capacity.saturating_sub(p.to[1 - end].len()) < data.len() {
+                    // Each message costs its queue an overhead beyond its
+                    // bytes (Linux counts the buffer's whole size), so empty
+                    // ones fill it too; an empty queue takes any one message.
+                    let queued = p.queued(1 - end);
+                    if queued > 0 && queued + len as usize + SEQPACKET_OVERHEAD > capacity {
                         if p.nonblock[end] || cx.dontwait {
                             return err(Errno::EAGAIN);
                         }
@@ -5237,23 +5371,46 @@ impl Kernel {
                     if refused {
                         return err(Errno::EPERM);
                     }
+                    let queue = &mut p.to[1 - end];
+                    let got = src.append(0, len as usize, queue);
+                    if got < len as usize {
+                        // (Nothing of a message that can't all be read.)
+                        queue.truncate(queue.len() - got);
+                        return err(Errno::EFAULT);
+                    }
                     // An empty message is a message too.
-                    m[1 - end].push_back((data.len(), false));
-                    p.to[1 - end].extend(data.iter().copied());
-                    return data.len() as i64;
+                    if let Some(m) = &mut p.msgs {
+                        m[1 - end].push_back((len as usize, false));
+                    }
+                    return len as i64;
                 }
                 // As with pipes: what fits goes in, and a blocking send parks to
-                // finish the rest, so the guest sees one complete send.
-                let done = (cx.cur.io_progress as usize).min(data.len());
+                // finish the rest, so the guest sees one complete send. The
+                // bytes are copied from the guest into the room there is.
                 let room = capacity.saturating_sub(p.to[1 - end].len());
-                let n = room.min(data.len() - done);
+                let n = (room as u64).min(len - done) as usize;
                 // (The descriptors go with the first bytes.)
                 if refused && done == 0 && n > 0 {
                     return err(Errno::EPERM);
                 }
-                p.to[1 - end].extend(data[done..done + n].iter().copied());
-                let done = done + n;
-                if done == data.len() {
+                let queue = &mut p.to[1 - end];
+                let got = src.append(done, n, queue);
+                if got < n {
+                    // The rest of the buffer can't be read. Linux copies a
+                    // send into a buffer of its own before it queues it,
+                    // and queues none of one it couldn't fill
+                    // (`unix_stream_sendmsg`, `tcp_sendmsg_locked`): what
+                    // went before this piece is the answer.
+                    queue.truncate(queue.len() - got);
+                    cx.cur.io_progress = 0;
+                    return if done > 0 {
+                        done as i64
+                    } else {
+                        err(Errno::EFAULT)
+                    };
+                }
+                let done = done + got as u64;
+                if done == len {
                     cx.cur.io_progress = 0;
                     return done as i64;
                 }
@@ -5265,7 +5422,7 @@ impl Kernel {
                         err(Errno::EAGAIN)
                     };
                 }
-                cx.cur.io_progress = done as u64;
+                cx.cur.io_progress = done;
                 cx.block = true;
                 0
             }
@@ -8560,6 +8717,147 @@ mod tests {
             got.extend(mem.read_vec(buf, n as usize).unwrap());
         }
         assert_eq!(got, b"HTTP/1.1 200 OK\r\nServer: x\r\n");
+    }
+
+    /// A connection that always has more to deliver, and takes what it is
+    /// sent a slice at a time: `budget` bytes in all, then none (a full
+    /// host buffer). It records the largest slice it was handed.
+    #[derive(Debug)]
+    struct Bulk {
+        budget: usize,
+        largest: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl HostConn for Bulk {
+        fn recv(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            b.fill(b'z');
+            Ok(b.len())
+        }
+        fn send(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.largest
+                .fetch_max(b.len(), std::sync::atomic::Ordering::Relaxed);
+            if self.budget == 0 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let n = b.len().min(self.budget);
+            self.budget -= n;
+            Ok(n)
+        }
+        fn shutdown_write(&mut self) {}
+        fn poll_readable(&mut self) -> bool {
+            true
+        }
+    }
+    #[derive(Debug)]
+    struct BulkEgress(usize, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Egress for BulkEgress {
+        fn connect_tcp(&self, _: [u8; 16], _: bool, _: u16) -> std::io::Result<Box<dyn HostConn>> {
+            Ok(Box::new(Bulk {
+                budget: self.0,
+                largest: self.1.clone(),
+            }))
+        }
+        fn open_udp(&self) -> std::io::Result<Box<dyn HostDgram>> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// [`setup`]'s memory with 8 MiB more mapped, and where: a buffer for
+    /// the transfers below, with nothing mapped after it.
+    fn roomy() -> (GuestMemory, u64) {
+        let mut mem = GuestMemory::new(0x1_0000, 32 << 20);
+        mem.map(0x1_0000, 4 * PAGE, Prot::rw()).unwrap();
+        let buf = 0x1_0000 + (16 << 20);
+        mem.map(buf, 8 << 20, Prot::rw()).unwrap();
+        (mem, buf)
+    }
+
+    /// A TCP socket connected through `egress` to 1.1.1.1:80.
+    fn host_socket(
+        k: &Kernel,
+        cx: &mut ServiceCtx,
+        mem: &mut GuestMemory,
+        v: &mut DummyVcpu,
+    ) -> u64 {
+        let sa = 0x1_2000;
+        let mut b = [0u8; 16];
+        b[0..2].copy_from_slice(&AF_INET.to_le_bytes());
+        b[2..4].copy_from_slice(&80u16.to_be_bytes());
+        b[4..8].copy_from_slice(&[1, 1, 1, 1]);
+        mem.write(sa, &b).unwrap();
+        let fd = call(
+            k,
+            cx,
+            mem,
+            v,
+            Sysno::Socket,
+            [u64::from(AF_INET), SOCK_STREAM, 0, 0, 0, 0],
+        ) as u64;
+        assert_eq!(
+            call(k, cx, mem, v, Sysno::Connect, [fd, sa, 16, 0, 0, 0]),
+            0
+        );
+        fd
+    }
+
+    /// A send on a host connection copied the whole buffer out of the guest
+    /// before the connection took any: it is offered a piece at a time, a
+    /// blocking send carrying on from where the host's buffer filled and a
+    /// nonblocking one answering what went.
+    #[test]
+    fn a_host_send_is_copied_a_piece_at_a_time() {
+        let (mut k, _, mut v, mut cx) = setup();
+        let largest = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        k.set_egress(Box::new(BulkEgress(700_000, largest.clone())));
+        let (mut mem, buf) = roomy();
+        let fd = host_socket(&k, &mut cx, &mut mem, &mut v);
+        // More than the connection takes: the call waits, 700000 bytes in.
+        let n = call(
+            &k,
+            &mut cx,
+            &mut mem,
+            &mut v,
+            Sysno::Write,
+            [fd, buf, 8 << 20, 0, 0, 0],
+        );
+        assert!(cx.block, "write answered {n}");
+        assert_eq!(cx.cur.io_progress, 700_000);
+        assert_eq!(
+            largest.load(std::sync::atomic::Ordering::Relaxed),
+            super::super::uio::PIECE
+        );
+        // Not waiting, it answers what went: nothing more, so what the
+        // earlier pass moved.
+        cx.block = false;
+        let n = call(
+            &k,
+            &mut cx,
+            &mut mem,
+            &mut v,
+            Sysno::Sendto,
+            [fd, buf, 8 << 20, MSG_DONTWAIT, 0, 0],
+        );
+        assert_eq!(n, 700_000);
+        assert_eq!(cx.cur.io_progress, 0);
+        // And with nothing moved, EAGAIN.
+        let n = call(
+            &k,
+            &mut cx,
+            &mut mem,
+            &mut v,
+            Sysno::Sendto,
+            [fd, buf, 8 << 20, MSG_DONTWAIT, 0, 0],
+        );
+        assert_eq!(n, err(Errno::EAGAIN));
+        // A buffer that ends: the pieces before the one that can't be read.
+        let n = call(
+            &k,
+            &mut cx,
+            &mut mem,
+            &mut v,
+            Sysno::Sendto,
+            [fd, buf + (8 << 20) - 4096, 8192, MSG_DONTWAIT, 0, 0],
+        );
+        assert_eq!(n, err(Errno::EFAULT));
     }
 
     /// A host datagram socket that answers each datagram sent with a copy of

@@ -1284,6 +1284,8 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> R {
+        // (The descriptor before the header, as the 64-bit call has it.)
+        Self::is_socket(cx, sx(a[0]))?;
         let mut sc = Scratch::new(vcpu.sp());
         let m = self.msg_in(cx, &mut sc, a[1], true, mem)?;
         Ok(self.native(cx, 46, [sx(a[0]), m.native, a[2], 0, 0, 0], true, vcpu, mem))
@@ -1296,6 +1298,7 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> R {
+        Self::is_socket(cx, sx(a[0]))?;
         let mut sc = Scratch::new(vcpu.sp());
         let m = self.msg_in(cx, &mut sc, a[1], false, mem)?;
         let r = self.native(cx, 47, [sx(a[0]), m.native, a[2], 0, 0, 0], true, vcpu, mem);
