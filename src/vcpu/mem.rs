@@ -373,6 +373,17 @@ const fn round_up(v: u64, align: u64) -> u64 {
     v.div_ceil(align) * align
 }
 
+/// The page-aligned bounds of `[addr, addr + len)`. `OutOfBounds` for a range
+/// that passes the top of the 64-bit address space (the wild address and
+/// length of a guest's `mprotect` or `munmap`): no address space holds it.
+fn page_span(addr: u64, len: u64) -> Result<(u64, u64), MemError> {
+    let end = addr
+        .checked_add(len)
+        .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE))
+        .ok_or(MemError::OutOfBounds(addr))?;
+    Ok((addr - addr % PAGE_SIZE, end))
+}
+
 /// Allocate a fresh private kernel-stack frame and map it into `space` at
 /// [`ctrl::KSTACK_PAGE_VA`], releasing any frame the mapping replaced (a
 /// CoW-shared kstack inherited from `fork_cow`). Returns the new frame's physical
@@ -1340,8 +1351,7 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
-        let start = addr - addr % PAGE_SIZE;
-        let end = round_up(addr + len, PAGE_SIZE);
+        let (start, end) = page_span(addr, len)?;
         let (first, last) = self.page_range(start, (end - start) as usize)?;
         // (Dropped once the allocator is let go: a file's last reference
         // frees its frames.)
@@ -1393,8 +1403,7 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
-        let start = addr - addr % PAGE_SIZE;
-        let end = round_up(addr + len, PAGE_SIZE);
+        let (start, end) = page_span(addr, len)?;
         let (first, last) = self.page_range(start, (end - start) as usize)?;
         if let Some(p) = (first..=last).find(|&p| !self.mapped[p]) {
             return Err(MemError::Unmapped(self.page_base(p)));
@@ -1417,8 +1426,7 @@ impl GuestMemory {
     /// (as `Host`) if the pool can't back the whole region.
     pub fn map_shared_anon(&mut self, addr: u64, len: u64, prot: Prot) -> Result<(), MemError> {
         self.map(addr, len, prot)?;
-        let start = addr - addr % PAGE_SIZE;
-        let end = round_up(addr + len, PAGE_SIZE);
+        let (start, end) = page_span(addr, len)?;
         let (first, last) = self.page_range(start, (end - start) as usize)?;
         let mut fa = lock_fa(&self.fa, self.memcg);
         for p in first..=last {
@@ -1872,7 +1880,7 @@ impl GuestMemory {
         }
         let (Some(first), Some(last)) = (
             self.page_index(addr),
-            self.page_index(addr + len.max(1) - 1),
+            self.page_index(addr.saturating_add(len.max(1) - 1)),
         ) else {
             return false;
         };
@@ -2491,8 +2499,11 @@ impl GuestMemory {
         if len == 0 || addr < self.base {
             return;
         }
+        let Ok((_, end)) = page_span(addr, len) else {
+            return;
+        };
         let start = ((addr - self.base) / PAGE_SIZE) as usize;
-        let end = ((round_up(addr + len, PAGE_SIZE) - self.base) / PAGE_SIZE) as usize;
+        let end = ((end - self.base) / PAGE_SIZE) as usize;
         for p in start..end.min(self.file_backed.len()) {
             self.file_backed[p] = true;
         }
@@ -2584,8 +2595,7 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
-        let start = addr - addr % PAGE_SIZE;
-        let end = round_up(addr + len, PAGE_SIZE);
+        let (start, end) = page_span(addr, len)?;
         let (first, last) = self.page_range(start, (end - start) as usize)?;
         let fa = lock_fa(&self.fa, self.memcg);
         for p in first..=last {
@@ -2614,8 +2624,7 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
-        let start = addr - addr % PAGE_SIZE;
-        let end = round_up(addr + len, PAGE_SIZE);
+        let (start, end) = page_span(addr, len)?;
         let (first, last) = self.page_range(start, (end - start) as usize)?;
         let in_file: Vec<bool> = (first..=last)
             .map(|p| self.file_at(p).is_some_and(|(_, v)| v.map.obj.is_some()))
@@ -2642,8 +2651,7 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
-        let start = addr - addr % PAGE_SIZE;
-        let end = round_up(addr + len, PAGE_SIZE);
+        let (start, end) = page_span(addr, len)?;
         let (first, last) = self.page_range(start, (end - start) as usize)?;
         let _gone = self.cut_files(first, last + 1);
         let mut fa = lock_fa(&self.fa, self.memcg);

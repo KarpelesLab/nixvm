@@ -688,7 +688,13 @@ impl Kernel {
         if let Err(e) = check_mpol(mode, mask) {
             return e;
         }
-        let end = addr.saturating_add(len.div_ceil(PAGE_SIZE) * PAGE_SIZE);
+        // A range that wraps is EINVAL, as on Linux (`end < start`).
+        let Some(end) = len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .and_then(|len| addr.checked_add(len))
+        else {
+            return err(Errno::EINVAL);
+        };
         let mut p = addr;
         while p < end {
             if mem.page_prot(p).is_none() {
@@ -785,8 +791,10 @@ impl Kernel {
         if flags != 0 || !addr.is_multiple_of(PAGE_SIZE) {
             return err(Errno::EINVAL);
         }
-        let len = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        let Some(end) = addr.checked_add(len) else {
+        let Some(end) = len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .and_then(|len| addr.checked_add(len))
+        else {
             return err(Errno::EINVAL);
         };
         let mut p = addr;

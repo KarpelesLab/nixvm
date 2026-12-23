@@ -547,3 +547,236 @@ fn a_file_write_from_a_huge_untouched_mapping_is_staged_in_chunks() {
         }
     }
 }
+
+/// The largest length there is, which wraps when rounded up to a page.
+const HUGE: u64 = u64::MAX;
+
+/// `mmap` rounded a length within a page of 2^64 up to a page.
+#[test]
+fn mmap_answers_enomem_for_a_length_that_wraps() {
+    for cfg in [X64, A64] {
+        for len in [HUGE, HUGE - 4094, 0xffff_ffff_ffff_f001] {
+            // Anonymous and private, then with every flag clear.
+            let rets = took(cfg, &[sys(cfg, "Mmap", [0, len, 3, 0x22, u64::MAX, 0])]);
+            assert_eq!(rets, [ENOMEM], "{len:#x}");
+            let rets = took(cfg, &[sys(cfg, "Mmap", [0, len, 0, 0, 0, 0])]);
+            assert!(rets[0] == ENOMEM || rets[0] == EINVAL, "{len:#x}: {rets:?}");
+        }
+    }
+}
+
+/// `munmap` rounded a length within a page of 2^64 up to a page.
+#[test]
+fn munmap_answers_einval_for_a_length_that_wraps() {
+    for cfg in [X64, A64] {
+        for len in [HUGE, 0xffff_ffff_ffff_ff81] {
+            let rets = took(cfg, &[sys(cfg, "Munmap", [0, len, 0, 0, 0, 0])]);
+            assert_eq!(rets, [EINVAL], "{len:#x}");
+        }
+    }
+}
+
+/// `mprotect` rounded a length within a page of 2^64 up to a page.
+#[test]
+fn mprotect_answers_enomem_for_a_length_that_wraps() {
+    for cfg in [X64, A64, DEVICES] {
+        for len in [HUGE - 1, 0xffff_ffff_ffff_ffc0, 0xffff_ffff_ffff_ff80] {
+            let rets = took(cfg, &[sys(cfg, "Mprotect", [0, len, 0, 0, 0, 0])]);
+            assert_eq!(rets, [ENOMEM], "{len:#x}");
+        }
+    }
+}
+
+/// `brk` rounded a break within a page of 2^64 up to a page.
+#[test]
+fn brk_refuses_a_break_at_the_top_of_the_address_space() {
+    for cfg in [X64, A64] {
+        let rets = took(
+            cfg,
+            &[
+                sys(cfg, "Brk", [0; 6]),
+                sys(cfg, "Brk", [HUGE, 0, 0, 0, 0, 0]),
+                sys(cfg, "Brk", [HUGE - 4096, 0, 0, 0, 0, 0]),
+            ],
+        );
+        // Refused: each answers the break there was.
+        assert!(rets[0] > 0, "{rets:?}");
+        assert_eq!(rets, [rets[0]; 3]);
+    }
+}
+
+/// `mremap` rounded sizes within a page of 2^64 up to a page, and added a
+/// huge old size to the old address.
+#[test]
+fn mremap_refuses_sizes_that_wrap() {
+    for cfg in [X64, A64] {
+        let at = SCRATCH + 0x1_5000;
+        let rets = took(
+            cfg,
+            &[sys(
+                cfg,
+                "Mremap",
+                [at, 0xffff_ffff_ffff_f000, 0x2000, 0, 0, 0],
+            )],
+        );
+        assert_eq!(rets, [EFAULT]);
+        let rets = took(cfg, &[sys(cfg, "Mremap", [at, 0x1000, HUGE, 1, 0, 0])]);
+        assert_eq!(rets, [EINVAL]);
+        // An old size that wraps is no old size, as Linux rounds it
+        // (`do_mremap`): EINVAL on a private mapping, EFAULT on none.
+        for old in [HUGE, 0] {
+            assert_eq!(one(cfg, "Mremap", [at, old, 0x2000, 0, 0, 0]), EINVAL);
+            assert_eq!(one(cfg, "Mremap", [HOLE, old, 0x2000, 0, 0, 0]), EFAULT);
+        }
+    }
+}
+
+/// `madvise` rounded the end of a range that reaches the top of the address
+/// space up to a page.
+#[test]
+fn madvise_answers_einval_for_a_range_that_wraps() {
+    for cfg in [X64, A64] {
+        for (addr, len) in [
+            (0x10f9_f000, 0xffff_ffff_ffff_f000),
+            (0, HUGE),
+            (0x1000, HUGE - 0x1000),
+        ] {
+            let rets = took(cfg, &[sys(cfg, "Madvise", [addr, len, 0, 0, 0, 0])]);
+            assert_eq!(rets, [EINVAL], "{addr:#x}+{len:#x}");
+        }
+    }
+}
+
+/// `mseal` rounded a length within a page of 2^64 up to a page.
+#[test]
+fn mseal_answers_einval_for_a_length_that_wraps() {
+    for cfg in [X64, A64] {
+        let rets = took(cfg, &[sys(cfg, "Mseal", [0, HUGE - 1, 0, 0, 0, 0])]);
+        assert_eq!(rets, [EINVAL]);
+    }
+}
+
+/// `mbind` rounded a length within a page of 2^64 up to a page (the same
+/// arithmetic as the calls above; found by reading them, not by a fuzzer
+/// run).
+#[test]
+fn mbind_answers_einval_for_a_length_that_wraps() {
+    for cfg in [X64, A64] {
+        // MPOL_DEFAULT with no node mask.
+        let rets = took(cfg, &[sys(cfg, "Mbind", [0, HUGE, 0, 0, 0, 0])]);
+        assert_eq!(rets, [EINVAL]);
+    }
+}
+
+/// `msync` rounded a length within a page of 2^64 up to a page, once there
+/// was a shared file mapping to flush (found by reading it, like `mbind`).
+#[test]
+fn msync_answers_enomem_for_a_length_that_wraps() {
+    for cfg in [X64, A64] {
+        // A file, three pages of it mapped shared, then MS_ASYNC over a
+        // range that wraps.
+        let rets = took(
+            cfg,
+            &[
+                sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 0o102, 0o600, 0, 0])
+                    .poke(SCRATCH, b"/tmp/m\0"),
+                sys(cfg, "Ftruncate", [3, 0x3000, 0, 0, 0, 0]),
+                sys(cfg, "Mmap", [0, 0x3000, 3, 1, 3, 0]),
+                sys(cfg, "Msync", [0, HUGE, 1, 0, 0, 0]),
+            ],
+        );
+        assert_eq!(rets[..2], [3, 0], "{rets:?}");
+        assert!(rets[2] > 0, "the shared mapping: {rets:?}");
+        assert_eq!(rets[3], ENOMEM, "msync: {rets:?}");
+    }
+}
+
+/// One call on a fresh machine: what it returned.
+fn one(cfg: Config, name: &str, args: [u64; 6]) -> i64 {
+    took(cfg, &[sys(cfg, name, args)])[0]
+}
+
+/// Addresses in the last bytes of the address space: where a second field's
+/// address, computed before the first was found unreadable, overflowed.
+const TOP: [u64; 3] = [WILD, 0xffff_ffff_ffff_fffe, HUGE];
+
+/// `mprotect` and `munmap` of ranges no address space holds. As Linux: an
+/// address off a page boundary is EINVAL for both, a `mprotect` range that
+/// wraps is ENOMEM, and a `munmap` length that reaches past the end of the
+/// address space is EINVAL. (The page arithmetic under them overflowed.)
+#[test]
+fn mprotect_and_munmap_refuse_ranges_past_the_address_space() {
+    for cfg in [X64, A64] {
+        // The fuzzer's three.
+        assert_eq!(one(cfg, "Mprotect", [HUGE, 0x7f, 3, 0, 0, 0]), EINVAL);
+        assert_eq!(
+            one(
+                cfg,
+                "Mprotect",
+                [0x7fff_ffff_ffff_ffff, 0xb309_0408_c9d8_242c, 0, 0, 0, 0]
+            ),
+            EINVAL
+        );
+        assert_eq!(
+            one(
+                cfg,
+                "Munmap",
+                [0xff_ff6f_e000, 0xffff_ffff_0000_0001, 0, 0, 0, 0]
+            ),
+            EINVAL
+        );
+        // Aligned, and past the top.
+        assert_eq!(
+            one(
+                cfg,
+                "Mprotect",
+                [0x7fff_ffff_ffff_f000, 0xb309_0408_c9d8_2000, 0, 0, 0, 0]
+            ),
+            ENOMEM
+        );
+        assert_eq!(
+            one(cfg, "Mprotect", [HUGE & !0xfff, 0x1000, 3, 0, 0, 0]),
+            ENOMEM
+        );
+        assert_eq!(
+            one(cfg, "Mprotect", [SCRATCH, HUGE & !0xfff, 3, 0, 0, 0]),
+            ENOMEM
+        );
+        assert_eq!(
+            one(cfg, "Munmap", [HUGE & !0xfff, 0x1000, 0, 0, 0, 0]),
+            EINVAL
+        );
+        assert_eq!(
+            one(cfg, "Munmap", [SCRATCH, HUGE & !0xfff, 0, 0, 0, 0]),
+            EINVAL
+        );
+        // Off a page boundary.
+        assert_eq!(
+            one(cfg, "Mprotect", [SCRATCH + 1, 0x1000, 3, 0, 0, 0]),
+            EINVAL
+        );
+        assert_eq!(one(cfg, "Mprotect", [SCRATCH + 1, 0, 3, 0, 0, 0]), EINVAL);
+        assert_eq!(
+            one(cfg, "Munmap", [SCRATCH + 1, 0x1000, 0, 0, 0, 0]),
+            EINVAL
+        );
+        // (What they are for still works: a page of the scratch area.)
+        assert_eq!(one(cfg, "Mprotect", [SCRATCH, 1, 1, 0, 0, 0]), 0);
+        assert_eq!(one(cfg, "Munmap", [SCRATCH, 1, 0, 0, 0, 0]), 0);
+    }
+}
+
+/// `MAP_32BIT` with a hint at the top of the address space added the length
+/// to it (`syscalls_aarch64` seed 0x18f3f2af5294b8c6): a hint that doesn't
+/// fit is no hint, and the mapping goes in the window.
+#[test]
+fn a_32_bit_mapping_takes_a_hint_at_the_top_of_the_address_space() {
+    // MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT.
+    for hint in TOP {
+        let at = one(X64, "Mmap", [hint, 0x20_1000, 3, 0x62, u64::MAX, 0]);
+        assert!(
+            (0x4000_0000..0x8000_0000).contains(&at),
+            "{hint:#x}: {at:#x}"
+        );
+    }
+}

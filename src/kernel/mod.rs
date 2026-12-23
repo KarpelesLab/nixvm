@@ -13594,7 +13594,11 @@ impl Kernel {
             // canary check "detected" smashing). A page-aligned `brk` is
             // exclusive, so its page is not yet part of the heap.
             let from = heap.brk.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-            let to = addr.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+            // A break within a page of 2^64 is past any address space: the
+            // break stays where it is.
+            let Some(to) = addr.checked_next_multiple_of(PAGE_SIZE) else {
+                return heap.brk as i64;
+            };
             let data_limit = cx.cur.rlimits.soft(sys_misc::RLIMIT_DATA);
             // Linux's `brk` won't grow into a mapping (`find_vma_intersection`)
             // — one a 32-bit `mmap` hint or a `MAP_FIXED` put there — nor
@@ -13643,7 +13647,11 @@ impl Kernel {
         // MAP_LOCKED, or anything mapped under mlockall(MCL_FUTURE), is locked
         // and charged to RLIMIT_MEMLOCK; past it the mapping fails with EAGAIN.
         const MAP_LOCKED: u64 = 0x2000;
-        let len = a[1].div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        // A length that wraps when rounded up to a page is ENOMEM, as it is
+        // on Linux (`PAGE_ALIGN(len) == 0`).
+        let Some(len) = a[1].checked_next_multiple_of(PAGE_SIZE) else {
+            return err(Errno::ENOMEM);
+        };
         let locking = a[3] & MAP_LOCKED != 0 || mem.locks_future();
         if locking && !Self::memlock_allows(cx, mem.locked_bytes().saturating_add(len)) {
             return err(Errno::EAGAIN);
@@ -13721,7 +13729,9 @@ impl Kernel {
         if cx.cur.pr.mdwe & prctl::MDWE_REFUSE_EXEC_GAIN != 0 && prot & 6 == 6 {
             return err(Errno::EACCES);
         }
-        let len = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let Some(len) = len.checked_next_multiple_of(PAGE_SIZE) else {
+            return err(Errno::ENOMEM);
+        };
         let prot = Prot((prot as u8) & 0x7);
 
         // For a file-backed mapping, resolve the backing path up front so a bad
@@ -14047,7 +14057,7 @@ impl Kernel {
     /// bump) so relocating callers (`mremap` MAYMOVE) allocate the same way.
     #[allow(clippy::unused_self)]
     pub(super) fn alloc_mmap(&self, sh: &mut Shared, cx: &mut ServiceCtx, len: u64) -> Option<u64> {
-        let len = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let len = len.checked_next_multiple_of(PAGE_SIZE)?;
         sh.arena(cx).alloc(len)
     }
 
@@ -14078,7 +14088,7 @@ impl Kernel {
         len: u64,
         mem: &GuestMemory,
     ) -> Option<u64> {
-        let len = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let len = len.checked_next_multiple_of(PAGE_SIZE)?;
         if let Some(at) = self.hint_floor(hint, mem)
             && let Some(at) = Self::hint_fits(cx, mem, at, len)
         {
@@ -14153,11 +14163,14 @@ impl Kernel {
     ) -> Option<u64> {
         const BEGIN: u64 = 0x4000_0000;
         const END: u64 = 0x8000_0000;
-        let len = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let len = len.checked_next_multiple_of(PAGE_SIZE)?;
         if len > END {
             return None;
         }
-        let fits = |at: u64| at + len <= END && Self::clear_for_mapping(cx, mem, at, at + len);
+        let fits = |at: u64| {
+            at.checked_add(len)
+                .is_some_and(|end| end <= END && Self::clear_for_mapping(cx, mem, at, end))
+        };
         let at = if let Some(hinted) = self.hint_floor(hint, mem)
             && fits(hinted)
         {
@@ -14209,8 +14222,17 @@ impl Kernel {
         if len == 0 {
             return err(Errno::EINVAL);
         }
-        let len = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        let base = addr - addr % PAGE_SIZE;
+        // As Linux's `do_vmi_munmap`: an address off a page boundary or past
+        // the address space, and a length that reaches past its end (or
+        // wraps when rounded up to a page), are EINVAL.
+        let top = Self::task_size(mem);
+        if !addr.is_multiple_of(PAGE_SIZE) || addr > top || len > top - addr {
+            return err(Errno::EINVAL);
+        }
+        let Some(len) = len.checked_next_multiple_of(PAGE_SIZE) else {
+            return err(Errno::EINVAL);
+        };
+        let base = addr;
         // Flush any writable shared file mapping before the pages go away.
         // `sh` is held (dispatch_shared) → acquire `vfs` in the mandated order.
         if !cx.cur.shared_maps.is_empty() {
@@ -14251,8 +14273,14 @@ impl Kernel {
         {
             return err(Errno::EINVAL);
         }
+        // A range that wraps is ENOMEM, as on Linux (`end < start`).
+        let Some(len) = len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .filter(|len| addr.checked_add(*len).is_some())
+        else {
+            return err(Errno::ENOMEM);
+        };
         if !cx.cur.shared_maps.is_empty() {
-            let len = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
             // msync flushes but keeps the mapping.
             let range = (addr - addr % PAGE_SIZE, len.max(PAGE_SIZE));
             self.flush_shared_maps(vfs, cx, range, false, mem);
@@ -14263,14 +14291,25 @@ impl Kernel {
     /// `mprotect(addr, len, prot)`.
     #[allow(clippy::unused_self)]
     fn sys_mprotect(&self, addr: u64, len: u64, prot: u64, mem: &mut GuestMemory) -> i64 {
+        // As Linux's `do_mprotect_pkey`: an address off a page boundary is
+        // EINVAL, no length is nothing to do, and a range that ends before
+        // it starts (it wraps, the length rounded up to a page) is ENOMEM.
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return err(Errno::EINVAL);
+        }
         if len == 0 {
             return 0;
         }
-        let len = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        if prot & 2 != 0 && mem.write_forbidden(addr - addr % PAGE_SIZE, len) {
+        let Some(len) = len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .filter(|len| addr.checked_add(*len).is_some())
+        else {
+            return err(Errno::ENOMEM);
+        };
+        if prot & 2 != 0 && mem.write_forbidden(addr, len) {
             return err(Errno::EACCES);
         }
-        match mem.protect(addr - addr % PAGE_SIZE, len, Prot((prot as u8) & 0x7)) {
+        match mem.protect(addr, len, Prot((prot as u8) & 0x7)) {
             Ok(()) => 0,
             Err(_) => err(Errno::ENOMEM),
         }

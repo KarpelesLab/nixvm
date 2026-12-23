@@ -78,19 +78,31 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> i64 {
         const MREMAP_DONTUNMAP: u64 = 4;
-        if old_size == 0 || new_size == 0 || !old_addr.is_multiple_of(PAGE_SIZE) {
+        // Linux rounds both sizes up to a page before it looks at them
+        // (`do_mremap`), and one that wraps is then 0.
+        let old_size = old_size.checked_next_multiple_of(PAGE_SIZE).unwrap_or(0);
+        let new_size = new_size.checked_next_multiple_of(PAGE_SIZE).unwrap_or(0);
+        if new_size == 0 || !old_addr.is_multiple_of(PAGE_SIZE) {
             return err(Errno::EINVAL);
-        }
-        if Self::address_space_exceeded(cx, mem, new_size.saturating_sub(old_size)) {
-            return err(Errno::ENOMEM);
         }
         if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0
             || (flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 && flags & MREMAP_MAYMOVE == 0)
         {
             return err(Errno::EINVAL);
         }
-        let old_size = page_up(old_size);
-        let new_size = page_up(new_size);
+        // No old size asks for a second mapping of a shared one, which isn't
+        // done here: EINVAL, as Linux answers for a private mapping, and
+        // EFAULT where nothing is mapped (`check_prep_vma`).
+        if old_size == 0 {
+            return err(if mem.page_prot(old_addr).is_some() {
+                Errno::EINVAL
+            } else {
+                Errno::EFAULT
+            });
+        }
+        if Self::address_space_exceeded(cx, mem, new_size.saturating_sub(old_size)) {
+            return err(Errno::ENOMEM);
+        }
         let dontunmap = flags & MREMAP_DONTUNMAP != 0;
         if dontunmap && old_size != new_size {
             return err(Errno::EINVAL);
@@ -107,7 +119,11 @@ impl Kernel {
         // ENOMEM, so this is a hot path with a load-bearing errno — silently
         // succeeding here would both mis-size the guest's stack and map stray
         // pages under it.
-        if !range_is_mapped(mem, old_addr, old_addr + old_size) {
+        // (A source that runs off the end of the address space isn't.)
+        let Some(old_end) = old_addr.checked_add(old_size) else {
+            return err(Errno::EFAULT);
+        };
+        if !range_is_mapped(mem, old_addr, old_end) {
             return err(Errno::EFAULT);
         }
         let prot = mem.page_prot(old_addr).unwrap_or(Prot::rw());
@@ -306,7 +322,14 @@ impl Kernel {
             return 0;
         }
         let start = addr;
-        let end = page_up(addr.saturating_add(len));
+        // A range that wraps (a length within a page of 2^64, or one that
+        // runs off the end of the address space) is EINVAL, as on Linux.
+        let Some(end) = len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .and_then(|len| addr.checked_add(len))
+        else {
+            return err(Errno::EINVAL);
+        };
         // Linux refuses advice over a range with holes: an unmapped page
         // anywhere in it makes the call fail with ENOMEM. musl's allocator
         // relies on this to detect gaps.
