@@ -4,6 +4,9 @@
 //! overlay (Phase 4). The namespace is stored flat in a `BTreeMap` keyed by the
 //! mount-relative path (`""` is the backend root, then `"a"`, `"a/b"`, …); this
 //! keeps `readdir` (children of a directory) and subtree `rename` simple.
+//! Everything under a directory is one range of the map's keys
+//! (`TmpFs::subtree`), and a directory counts its own subdirectories, so
+//! no operation's cost grows with how much the rest of the filesystem holds.
 //!
 //! Regular files are *inodes*: a path entry names a file by inode number and
 //! the data, mode, owner, timestamps and xattrs live in `TmpFs::files`, so
@@ -404,6 +407,9 @@ enum Node {
         meta: Meta,
         /// The permission bits (and set-group-ID / sticky).
         mode: u32,
+        /// How many directories are directly in this one (`st_nlink` less
+        /// two), kept as they come and go.
+        subdirs: u32,
     },
     /// A regular file: its inode in `TmpFs::files`.
     File {
@@ -460,6 +466,7 @@ impl TmpFs {
                 meta: Meta::new(1, Time::now(), 0),
                 // A fresh tmpfs's root is world-writable and sticky, as Linux's.
                 mode: 0o1777,
+                subdirs: 0,
             },
         );
         Self {
@@ -519,7 +526,7 @@ impl TmpFs {
         let mut out = Vec::with_capacity(self.nodes.len());
         for (path, n) in &self.nodes {
             out.push(match n {
-                Node::Dir { meta, mode } => node(path, "dir", meta, *mode),
+                Node::Dir { meta, mode, .. } => node(path, "dir", meta, *mode),
                 Node::Fifo { meta, mode, socket } => {
                     node(path, if *socket { "socket" } else { "fifo" }, meta, *mode)
                 }
@@ -597,6 +604,7 @@ impl TmpFs {
                 "dir" => Node::Dir {
                     meta: meta(n),
                     mode: n.mode,
+                    subdirs: 0,
                 },
                 "fifo" | "socket" => Node::Fifo {
                     meta: meta(n),
@@ -634,6 +642,15 @@ impl TmpFs {
         }
         if !matches!(fs.nodes.get(""), Some(Node::Dir { .. })) {
             return Err("a tmpfs without a root directory".into());
+        }
+        let dirs: Vec<String> = fs
+            .nodes
+            .iter()
+            .filter(|(k, n)| !k.is_empty() && matches!(n, Node::Dir { .. }))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for dir in dirs {
+            fs.count_subdir(Self::parent_of(&dir), 1);
         }
         // (One at the end of its range would overflow at the next file.)
         if next_inode > u64::MAX / 2 {
@@ -812,8 +829,41 @@ impl TmpFs {
         if !self.quota.try_charge(Self::node_cost(rel, &node)) {
             return Err(enospc());
         }
+        if matches!(node, Node::Dir { .. }) {
+            self.count_subdir(Self::parent_of(rel), 1);
+        }
         self.nodes.insert(rel.to_string(), node);
         Ok(())
+    }
+
+    /// A directory came to (`by` 1) or left (-1) directory `parent`.
+    fn count_subdir(&mut self, parent: &str, by: i32) {
+        if let Some(Node::Dir { subdirs, .. }) = self.nodes.get_mut(parent) {
+            *subdirs = subdirs.saturating_add_signed(by);
+        }
+    }
+
+    /// Every entry under directory `rel`, at any depth, in path order: the
+    /// keys starting with `rel/`, which sort together (`0` is the character
+    /// after `/`).
+    fn subtree(&self, rel: &str) -> std::collections::btree_map::Range<'_, String, Node> {
+        self.nodes.range(Self::subtree_bounds(rel))
+    }
+
+    /// The key range [`Self::subtree`] reads.
+    fn subtree_bounds(rel: &str) -> (std::ops::Bound<String>, std::ops::Bound<String>) {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        if rel.is_empty() {
+            // Everything but the root itself, the smallest key.
+            (Excluded(String::new()), Unbounded)
+        } else {
+            (Included(format!("{rel}/")), Excluded(format!("{rel}0")))
+        }
+    }
+
+    /// Whether directory `rel` holds nothing.
+    fn dir_is_empty(&self, rel: &str) -> bool {
+        self.subtree(rel).next().is_none()
     }
 
     /// Drop the path entry `rel`, releasing a regular file's inode when it was
@@ -823,6 +873,9 @@ impl TmpFs {
             return;
         };
         self.quota.release(Self::node_cost(rel, &node));
+        if matches!(node, Node::Dir { .. }) {
+            self.count_subdir(Self::parent_of(rel), -1);
+        }
         if let Node::File { ino } = node
             && let Some(f) = self.files.get_mut(&ino)
         {
@@ -845,6 +898,24 @@ impl TmpFs {
         match rel.rfind('/') {
             Some(i) => &rel[i + 1..],
             None => rel,
+        }
+    }
+
+    /// What `readdir` says of the entry at `path`.
+    fn dir_entry(path: &str, node: &Node) -> DirEntry {
+        let (kind, inode) = match node {
+            Node::Dir { meta, .. } => (NodeKind::Dir, meta.inode),
+            Node::File { ino } => (NodeKind::File, *ino),
+            Node::Fifo {
+                meta, socket: true, ..
+            } => (NodeKind::Socket, meta.inode),
+            Node::Fifo { meta, .. } => (NodeKind::Fifo, meta.inode),
+            Node::Symlink { meta, .. } => (NodeKind::Symlink, meta.inode),
+        };
+        DirEntry {
+            name: Self::base_name(path).to_string(),
+            kind,
+            inode,
         }
     }
 
@@ -972,22 +1043,10 @@ impl MountFs for TmpFs {
         let node = self.nodes.get(rel)?;
         let mut blocks = None;
         let (kind, mode, size, nlink) = match node {
-            Node::Dir { mode, .. } => {
-                // Directory hard-link count: "." plus ".." plus one ".." per
-                // immediate subdirectory (the standard Unix accounting).
-                let subdirs = self
-                    .nodes
-                    .iter()
-                    .filter(|(k, n)| {
-                        Self::parent_of(k) == rel && !k.is_empty() && matches!(n, Node::Dir { .. })
-                    })
-                    .count();
-                (
-                    NodeKind::Dir,
-                    S_IFDIR | mode,
-                    0,
-                    2 + u32::try_from(subdirs).unwrap_or(u32::MAX),
-                )
+            // Directory hard-link count: "." plus ".." plus one ".." per
+            // immediate subdirectory (the standard Unix accounting).
+            Node::Dir { mode, subdirs, .. } => {
+                (NodeKind::Dir, S_IFDIR | mode, 0, subdirs.saturating_add(2))
             }
             Node::File { ino } => {
                 let f = self.files.get(ino)?;
@@ -1110,25 +1169,21 @@ impl MountFs for TmpFs {
             Some(_) => return Err(enotdir()),
             None => return Err(enoent()),
         }
+        // The names directly in `rel`: what follows `rel/` in a key, when
+        // that is one component. A longer key is inside a subdirectory, all
+        // of which the scan then steps over.
+        let base = if rel.is_empty() { 0 } else { rel.len() + 1 };
+        let (mut from, end) = Self::subtree_bounds(rel);
         let mut out = Vec::new();
-        for (path, node) in &self.nodes {
-            if path.is_empty() || Self::parent_of(path) != rel {
-                continue;
+        'scan: loop {
+            for (path, node) in self.nodes.range((from.clone(), end.clone())) {
+                if let Some(i) = path[base..].find('/') {
+                    from = std::ops::Bound::Included(format!("{}0", &path[..base + i]));
+                    continue 'scan;
+                }
+                out.push(Self::dir_entry(path, node));
             }
-            let (kind, inode) = match node {
-                Node::Dir { meta, .. } => (NodeKind::Dir, meta.inode),
-                Node::File { ino } => (NodeKind::File, *ino),
-                Node::Fifo {
-                    meta, socket: true, ..
-                } => (NodeKind::Socket, meta.inode),
-                Node::Fifo { meta, .. } => (NodeKind::Fifo, meta.inode),
-                Node::Symlink { meta, .. } => (NodeKind::Symlink, meta.inode),
-            };
-            out.push(DirEntry {
-                name: Self::base_name(path).to_string(),
-                kind,
-                inode,
-            });
+            break;
         }
         Ok(out)
     }
@@ -1182,7 +1237,14 @@ impl MountFs for TmpFs {
         let now = Time::now();
         let meta = self.new_meta(now, dir);
         let mode = mode & 0o7777;
-        self.insert_node(rel, Node::Dir { meta, mode })?;
+        self.insert_node(
+            rel,
+            Node::Dir {
+                meta,
+                mode,
+                subdirs: 0,
+            },
+        )?;
         self.dir_changed(rel, now);
         Ok(())
     }
@@ -1263,11 +1325,7 @@ impl MountFs for TmpFs {
         // (`may_delete` in `vfs_rmdir`).
         let victim = self.meta_of(rel).map_or(0, |m| m.flags);
         flags::may_delete(self.dir_flags(rel), victim)?;
-        if self
-            .nodes
-            .keys()
-            .any(|k| Self::parent_of(k) == rel && !k.is_empty())
-        {
+        if !self.dir_is_empty(rel) {
             return Err(io::Error::from_raw_os_error(39)); // ENOTEMPTY
         }
         self.remove_entry(rel);
@@ -1512,7 +1570,7 @@ impl MountFs for TmpFs {
             match (from_is_dir, to_node) {
                 // Directory onto directory: only if the destination is empty.
                 (true, Node::Dir { .. }) => {
-                    if self.nodes.keys().any(|k| Self::parent_of(k) == to) {
+                    if !self.dir_is_empty(to) {
                         return Err(enotempty());
                     }
                 }
@@ -1531,13 +1589,12 @@ impl MountFs for TmpFs {
         }
         // Move the node itself and, for a directory, every descendant, by
         // rewriting the path prefix.
-        let prefix = format!("{from}/");
-        let moved: Vec<String> = self
-            .nodes
-            .keys()
-            .filter(|k| *k == from || k.starts_with(&prefix))
-            .cloned()
-            .collect();
+        let mut moved = vec![from.to_string()];
+        if from_is_dir {
+            moved.extend(self.subtree(from).map(|(k, _)| k.clone()));
+            self.count_subdir(Self::parent_of(from), -1);
+            self.count_subdir(Self::parent_of(to), 1);
+        }
         for key in moved {
             let node = self.nodes.remove(&key).expect("just collected from nodes");
             let new_key = if key == from {
@@ -2209,6 +2266,84 @@ mod tests {
         // A plain (S_IFREG) mknod makes a regular file.
         fs.mknod("r", S_IFREG | 0o600).unwrap();
         assert_eq!(fs.stat("r").unwrap().kind, NodeKind::File);
+    }
+
+    /// What `readdir` and a directory's link count must say, worked out
+    /// from every path in the filesystem.
+    fn check_dirs(fs: &mut TmpFs) {
+        let paths: Vec<String> = fs.nodes.keys().cloned().collect();
+        for dir in &paths {
+            if !matches!(fs.nodes[dir], Node::Dir { .. }) {
+                continue;
+            }
+            let children: Vec<&String> = paths
+                .iter()
+                .filter(|p| !p.is_empty() && TmpFs::parent_of(p) == dir)
+                .collect();
+            let mut want: Vec<&str> = children.iter().map(|p| TmpFs::base_name(p)).collect();
+            want.sort_unstable();
+            let mut got: Vec<String> = fs
+                .readdir(dir)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "readdir of {dir:?}");
+            let subdirs = children
+                .iter()
+                .filter(|p| matches!(fs.nodes[**p], Node::Dir { .. }))
+                .count();
+            assert_eq!(fs.stat(dir).unwrap().nlink as usize, 2 + subdirs, "{dir:?}");
+            assert_eq!(fs.dir_is_empty(dir), children.is_empty(), "{dir:?}");
+        }
+    }
+
+    /// Names that sort around `/` (`-`, `.` before it, `0` after) next to a
+    /// directory's own entries, through every way a directory comes and goes.
+    #[test]
+    fn listings_and_link_counts_follow_creates_renames_and_removals() {
+        let mut fs = TmpFs::new();
+        for d in [
+            "a", "a/b", "a/b/c", "a/b-x", "a/b.d", "a/b0", "a0", "a-", "z",
+        ] {
+            fs.mkdir(d, 0o755).unwrap();
+        }
+        for f in [
+            "a/b/f", "a/b/c/g", "a/b.d/h", "a/b0/i", "a.txt", "a/b-", "z/k",
+        ] {
+            fs.create(f, 0o644).unwrap();
+        }
+        fs.symlink("a/b", "a/l").unwrap();
+        check_dirs(&mut fs);
+        assert_eq!(fs.stat("a").unwrap().nlink, 6);
+        // A directory moved to another parent, its subtree with it.
+        fs.rename("a/b", "z/b").unwrap();
+        check_dirs(&mut fs);
+        assert_eq!(fs.stat("a").unwrap().nlink, 5);
+        assert_eq!(fs.stat("z").unwrap().nlink, 3);
+        assert!(fs.stat("z/b/c/g").is_some() && fs.stat("a/b/c/g").is_none());
+        assert!(fs.stat("a/b-x").is_some() && fs.stat("a/b.d/h").is_some());
+        // Onto an empty directory, and within one parent.
+        fs.rename("z/b", "a0").unwrap();
+        fs.rename("a/b0", "a/b1").unwrap();
+        check_dirs(&mut fs);
+        // A file's move changes no count.
+        fs.rename("a.txt", "a/b.d/t").unwrap();
+        check_dirs(&mut fs);
+        // Removals: a non-empty directory stays.
+        assert_eq!(errno(&fs.rmdir("a0").unwrap_err()), 39);
+        fs.unlink("a0/c/g").unwrap();
+        fs.rmdir("a0/c").unwrap();
+        fs.rmdir("a/b-x").unwrap();
+        fs.rmdir("a-").unwrap();
+        check_dirs(&mut fs);
+        // And a snapshot's copy counts the same.
+        let (nodes, next) = fs.snapshot_nodes().unwrap();
+        let mut copy = TmpFs::from_snapshot(&nodes, next).unwrap();
+        check_dirs(&mut copy);
+        assert_eq!(copy.stat("a").unwrap().nlink, fs.stat("a").unwrap().nlink);
+        assert_eq!(copy.stat("").unwrap().nlink, fs.stat("").unwrap().nlink);
     }
 
     #[test]
