@@ -143,7 +143,8 @@ impl Interval {
     /// Whether only one value is left.
     #[must_use]
     pub const fn single(&self) -> bool {
-        self.min == self.max || (self.min + 1 == self.max && (self.openmin || self.openmax))
+        self.min == self.max
+            || (self.min.wrapping_add(1) == self.max && (self.openmin || self.openmax))
     }
 
     /// The value of a single interval.
@@ -211,7 +212,7 @@ impl Interval {
         let last_max = self.max;
         self.max = self.min;
         if self.openmin {
-            self.max += 1;
+            self.max = self.max.wrapping_add(1);
         }
         self.openmax = self.openmax && self.max >= last_max;
         Ok(true)
@@ -227,7 +228,7 @@ impl Interval {
         let last_min = self.min;
         self.min = self.max;
         if self.openmax {
-            self.min -= 1;
+            self.min = self.min.wrapping_sub(1);
         }
         self.openmin = self.openmin && self.min <= last_min;
         Ok(true)
@@ -310,7 +311,7 @@ fn i_div(a: &Interval, b: &Interval) -> Interval {
     if b.min > 0 {
         let (q, r) = div32(a.max, b.min);
         if r != 0 {
-            c.max = q + 1;
+            c.max = q.saturating_add(1);
             c.openmax = true;
         } else {
             c.max = q;

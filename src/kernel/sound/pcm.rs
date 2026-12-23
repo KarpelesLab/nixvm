@@ -171,7 +171,7 @@ impl Runtime {
         let v = v % b;
         let fwd = (v + b - cur) % b;
         if fwd <= b / 2 {
-            near + fwd
+            near.saturating_add(fwd)
         } else {
             near.saturating_sub(b - fwd)
         }
@@ -856,7 +856,7 @@ impl PcmFile {
                 let d = if dir == PLAYBACK {
                     rt.appl_ptr as i64 - rt.hw_ptr as i64
                 } else {
-                    (rt.hw_ptr - rt.appl_ptr) as i64
+                    rt.hw_ptr.wrapping_sub(rt.appl_ptr) as i64
                 };
                 drop(st);
                 mem.write(arg, &d.to_le_bytes()[..w])?;
@@ -986,7 +986,9 @@ impl PcmFile {
                 let s = &mut st.streams[dir];
                 let rt = s.rt.as_mut().ok_or(EBADFD)?;
                 let n = if nr == 0x46 {
-                    let n = frames.min(rt.hw_avail(dir));
+                    // (Not to before the stream's first frame: a capture
+                    // that has read nothing has nothing to go back over.)
+                    let n = frames.min(rt.hw_avail(dir)).min(rt.appl_ptr);
                     rt.appl_ptr -= n;
                     n
                 } else {
@@ -1295,7 +1297,7 @@ impl PcmFile {
         } else if dir == PLAYBACK {
             rt.appl_ptr as i64 - rt.hw_ptr as i64
         } else {
-            (rt.hw_ptr - rt.appl_ptr) as i64
+            rt.hw_ptr.wrapping_sub(rt.appl_ptr) as i64
         };
         put(&mut b, o[5], delay as u64, pw);
         put(&mut b, o[6], rt.avail(dir), pw);
@@ -1342,8 +1344,16 @@ impl PcmFile {
             return Ok(0);
         };
         if flags & 2 == 0 {
+            // The pointer is the guest's to set, within what it can have
+            // written or read: no further than a full buffer ahead of
+            // the hardware when playing, than the hardware when
+            // recording. (A guest that kept stepping it half a boundary
+            // on ran it past what the positions are counted in.)
             let user = get(&b, o[6], pw);
-            rt.appl_ptr = rt.unwrap(user, rt.appl_ptr);
+            let ahead = if dir == PLAYBACK { rt.buffer_size } else { 0 };
+            rt.appl_ptr = rt
+                .unwrap(user, rt.appl_ptr)
+                .min(rt.hw_ptr.saturating_add(ahead));
         }
         if flags & 4 == 0 {
             rt.avail_min = get(&b, o[7], pw).max(1);
