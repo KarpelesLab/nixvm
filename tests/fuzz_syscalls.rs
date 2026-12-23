@@ -1108,3 +1108,39 @@ fn a_lock_range_that_starts_before_the_file_is_einval() {
         assert_eq!(r, [3, 0]);
     }
 }
+
+/// `lseek` from the end of a file, or from a position, to past `i64::MAX`:
+/// EINVAL (Linux's `vfs_setpos`), where the sum overflowed.
+#[test]
+fn lseek_answers_einval_for_a_position_that_overflows() {
+    for cfg in [X64, A64] {
+        // A file of 16 bytes (descriptor 3) and a directory (4).
+        let r = took(
+            cfg,
+            &[
+                sys(cfg, "Openat", [AT_FDCWD, SCRATCH, 0x42, 0o600, 0, 0])
+                    .poke(SCRATCH, b"/tmp/f\0"),
+                sys(
+                    cfg,
+                    "Openat",
+                    [AT_FDCWD, SCRATCH + 0x40, 0o200_000, 0, 0, 0],
+                )
+                .poke(SCRATCH + 0x40, b"/tmp\0"),
+                sys(cfg, "Write", [3, SCRATCH + 0x100, 16, 0, 0, 0]),
+                // SEEK_END, SEEK_CUR (the position is 16), SEEK_SET.
+                sys(cfg, "Lseek", [3, 0x7fff_ffff_ffff_fff0, 2, 0, 0, 0]),
+                sys(cfg, "Lseek", [3, i64::MAX as u64, 1, 0, 0, 0]),
+                sys(cfg, "Lseek", [3, i64::MAX as u64, 0, 0, 0, 0]),
+                sys(cfg, "Lseek", [3, 1, 1, 0, 0, 0]),
+                sys(cfg, "Lseek", [3, 0, 0, 0, 0, 0]),
+                // The directory's cursor.
+                sys(cfg, "Lseek", [4, 1, 0, 0, 0, 0]),
+                sys(cfg, "Lseek", [4, i64::MAX as u64, 1, 0, 0, 0]),
+            ],
+        );
+        assert_eq!(
+            r,
+            [3, 4, 16, EINVAL, EINVAL, i64::MAX, EINVAL, 0, 1, EINVAL]
+        );
+    }
+}

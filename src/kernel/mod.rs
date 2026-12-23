@@ -12769,10 +12769,10 @@ impl Kernel {
                 1 | 2 => cur, // SEEK_CUR; SEEK_END has no meaningful dir size
                 _ => return err(Errno::EINVAL),
             };
-            let newpos = base + offset;
-            if newpos < 0 {
+            // (A sum past `i64::MAX` is out of range like a negative one.)
+            let Some(newpos) = base.checked_add(offset).filter(|pos| *pos >= 0) else {
                 return err(Errno::EINVAL);
-            }
+            };
             if let Some(Fd::Dir { pos, .. }) = cx.cur.fds.get_mut(fd as i32) {
                 *pos = newpos as usize;
             }
@@ -12828,10 +12828,11 @@ impl Kernel {
             2 => size as i64,
             _ => return err(Errno::EINVAL),
         };
-        let newpos = base + offset;
-        if newpos < 0 {
+        // A position before the start or past `i64::MAX` is EINVAL
+        // (`vfs_setpos`).
+        let Some(newpos) = base.checked_add(offset).filter(|pos| *pos >= 0) else {
             return err(Errno::EINVAL);
-        }
+        };
         if let Some(Fd::File { offset, .. }) = cx.cur.fds.get_mut(fd as i32) {
             offset.set(newpos as u64);
         }
