@@ -586,7 +586,7 @@ fn rsemu_runs_the_command_line_tools_on_a_macos_root() {
 /// CPU. (All of it but `netsrc.c` passes:
 /// [`rsemu_and_the_host_cpu_agree_on_signals_and_processes`].)
 #[test]
-#[ignore = "rsemu's AArch64 core has no DC ZVA (netsrc.c: a 32 KB buffer zeroed by libSystem)"]
+#[ignore = "rsemu's AArch64 core has no CASP (netsrc.c: getaddrinfo of a name no resolver answers)"]
 fn rsemu_runs_signals_and_processes_on_a_macos_root() {
     on_rsemu(super::signals_and_processes_run_on_a_macos_root);
 }
