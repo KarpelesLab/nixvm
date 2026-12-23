@@ -189,7 +189,10 @@ tmpfs; overlay with an in-memory or a persistent upper; host passthrough with a
 confined, symlink- and race-safe walk and protected paths; squashfs and ext4
 images through `fstool`; guest-made overlay, bind and tmpfs mounts with mount
 propagation; URL files. `Sandbox::build_mounts` puts a squashfs, directory or
-OCI root under a tmpfs upper.
+OCI root under a tmpfs upper. Files carry nanosecond access, modification and
+status-change times, a birth time and inode flags (`chattr`'s immutable and
+append-only, enforced), as far as each filesystem can hold them (README,
+*File times, birth times and inode flags*).
 
 - **Exit criteria:** `nixvm run --root DIR -- sh -c 'ls -l / && echo hi >
   /work/out'` reads a real root and writes a file visible on the host. Met
@@ -201,6 +204,16 @@ OCI root under a tmpfs upper.
   - An OCI layer's hard links are written as copies in the flattened root.
   - Run as a host user who is not root, a persistent upper cannot take a
     guest's `chown` to root (`apk add` reports those as errors).
+  - An ext4 disk keeps whole-second times, no birth time and no inode flags,
+    and a squashfs image only a modification time: what fstool stores
+    (ext4 itself has room for all of it).
+  - Every mount behaves as `relatime`: `noatime`, `nodiratime`,
+    `strictatime` and `lazytime` are accepted and not modelled.
+  - A host directory's inode flags are read by `lsattr` but not shown in
+    `statx`'s attributes, and are not available on a macOS host. The
+    overlay does not show the flags of a lower host file.
+  - No reflinks: `FICLONE` and `FIDEDUPERANGE` answer as tmpfs does, a
+    Darwin `clonefileat` copies.
 
 ### Phase 5 — Dynamic linking ✅
 

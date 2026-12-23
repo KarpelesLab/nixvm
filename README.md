@@ -84,6 +84,7 @@ See [ROADMAP.md](ROADMAP.md) for the phased plan and what's next.
 | **SMP scheduler** | a pool of `ncpus` host worker threads run guest compute in parallel; syscalls are serviced serially on the main thread (a big-kernel-lock model, `Kernel::set_ncpus`/`NIXVM_CPUS`) |
 | **Signals** | `rt_sigaction`/`rt_sigprocmask`/`kill`/`tgkill` and default-disposition delivery (terminate/ignore) — **custom handler invocation (frame push + PC redirect) is not implemented** |
 | **Filesystem** | `tmpfs` (rw in-memory), `overlay` (COW upper/lower), `passthrough` (host dir, **symlink/TOCTOU-safe** — see below), `devfs`, `procfs`, `sysfs`; a real on-disk squashfs/ext reader (`fstoolfs`, via the optional `fstool` crate) exists but isn't wired into the default mount table yet |
+| **File times and flags** | access, modification and status-change times to the nanosecond, and a birth time (`statx` `STATX_BTIME`), moved by what Linux moves them for (`relatime` access times, `O_NOATIME`, `utimensat` with `UTIME_NOW`/`UTIME_OMIT`); inode flags as `chattr`/`lsattr` set and read them, immutable and append-only enforced — so `make`, `ninja`, `rsync -a`, `cp -p`, `tar` and `find -newer` decide as on Linux ([what each filesystem holds](#file-times-birth-times-and-inode-flags)) |
 | **Networking** | in-VM AF_UNIX + AF_INET/AF_INET6 loopback (TCP stream + UDP datagram), plus **host-passthrough egress** (opt-in `NIXVM_NET=host`, native only): guest TCP/UDP to routable addresses is bridged to real host sockets, so **`apk update && apk add` work over the real internet on x86-64**. DNS via a host UDP socket + injected `/etc/resolv.conf`. `--allow-host NAME` narrows it to host names (DNS, TLS SNI, HTTP `Host`; see below). A browser (WebSocket/pktkit) transport and a `smoltcp` NAT stack are the follow-ups. |
 | **I/O multiplexing** | `poll`/`ppoll`/`select`/`pselect6`, `epoll_create1`/`ctl`/`wait`/`pwait2`, `eventfd2`, `timerfd_*` |
 | **File change notifications** | inotify as Linux has it: `inotifywait`, `tail -f` and file watchers see what the guest does to files on every mount (tmpfs, an image's overlay, host directories), with watch flags, queue limits and the `/proc/sys/fs/inotify` knobs. On a Linux host a watcher of a host directory such as `/work` also sees edits made outside the VM; on macOS and in the browser, the guest's own changes only. fanotify is not provided. |
@@ -437,6 +438,49 @@ The upper directory holds changed files at their paths, and deletions as
 `.wh.<name>` marker files (the OCI-layer convention; see `src/fs/overlay.rs`).
 Run as a host user who isn't root, the upper can't take a guest's `chown` to
 root: `apk add` installs everything but reports those as errors (and exits 1).
+A file's times in the upper are its host file's, to the nanosecond, there for
+the next guest ([below](#file-times-birth-times-and-inode-flags)).
+
+## File times, birth times and inode flags
+
+Every file has its access, modification and status-change times to the
+nanosecond and, where the filesystem records one, the time it was made.
+`stat`, `fstatat`, `statx` and the 32-bit structures carry them;
+`utimensat`, `futimens`, `utimes` and `utime` set them, with Linux's rules for
+who may. They move when Linux moves them: a write or a truncation, a name
+added to or taken from a directory, `chmod`/`chown`/an extended attribute/a
+link for the status-change time, a read for the access time as `relatime`
+has it (when it is not after the modification or change time, or is a day
+old) unless the file was opened with `O_NOATIME`, has the no-atime flag, or
+the mount is read-only. Mounts all behave as `relatime`: the `noatime`,
+`strictatime` and `lazytime` mount options are accepted and change nothing.
+
+Inode flags are what `chattr` and `lsattr` (and `FS_IOC_GETFLAGS`,
+`FS_IOC_SETFLAGS`, `FS_IOC_FSGETXATTR`, `FS_IOC_FSSETXATTR`, `statx`'s
+`stx_attributes`) work on. An immutable file refuses every change with
+`EPERM` — writing, truncating, renaming, removing, linking, `chmod`, `touch`
+— and an append-only one everything but appending, for root too, until the
+flag is cleared; changing either takes `CAP_LINUX_IMMUTABLE`. A Darwin task's
+`chflags` sets the same flags ([docs/darwin.md](docs/darwin.md)).
+
+What each filesystem holds:
+
+| Filesystem | Times | Birth time | Inode flags |
+|---|---|---|---|
+| tmpfs (`/tmp`, `/dev/shm`, an image's writable layer) | nanoseconds | yes | immutable, append-only, no-dump, no-atime: kept, and the first two enforced; any other is `EOPNOTSUPP`, as on Linux's tmpfs. New files inherit a directory's no-dump and no-atime |
+| overlay (a root over an image or `--root DIR`) | a changed file's are its upper's; a file not yet changed shows the image's. Copying a file up keeps its times | the upper's: a file copied up was made then, as on overlayfs | in the upper: setting one on a file of the image copies it up first. A file of the image has none |
+| host directory (`/work`, `--root DIR`, a persistent upper) | the host file's, both ways, to what the host's filesystem keeps | the host's, where it reports one | on a Linux host, the host file's own, for files and directories: the host decides, so immutable and append-only need `CAP_LINUX_IMMUTABLE` *on the host* (`EPERM` without, as for any user there) and a guest can set nothing nixvm's user couldn't clear. Read by `lsattr`, not shown in `statx`. Never on a read-only mapping or a protected path. On macOS: none (`ENOTTY`) |
+| ext4 disk (`--qcow2`, `--overlay-qcow2`, `--root-qcow2`) | whole seconds, kept across runs; a read doesn't move the access time | none | none (`ENOTTY`): fstool, which writes the disk, stores neither these nor the nanoseconds ext4 has room for |
+| squashfs image (`--image`, a cached root) | the image's modification time, in seconds, for all three | none | none |
+| `/proc`, `/sys`, `/dev`, cgroup2 | when the VM started (a cgroup's: when it was made) | none | none (`ENOTTY`) |
+
+No filesystem here shares data between files. `FICLONE`, `FICLONERANGE` and
+`FIDEDUPERANGE` answer what Linux's tmpfs answers (`EOPNOTSUPP`; `EXDEV`
+between two mounts), so `cp --reflink=auto` copies and `cp --reflink=always`
+fails; `copy_file_range` copies within one filesystem and is `EXDEV` across
+two, and `sendfile` to a file opened with `O_APPEND` is `EINVAL`, as on Linux.
+A snapshot keeps all of it for the in-memory filesystems
+([docs/snapshot.md](docs/snapshot.md)).
 
 ## AzusaOS userlands
 

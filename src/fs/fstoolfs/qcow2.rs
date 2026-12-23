@@ -347,6 +347,7 @@ impl FsToolMount {
             disk: None,
             origin: None,
             qcow: Some(session),
+            stamped: None,
         })
     }
 

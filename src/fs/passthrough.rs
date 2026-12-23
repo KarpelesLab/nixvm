@@ -2902,7 +2902,9 @@ mod tests {
         let mut pt = Passthrough::new(tmp.0.clone());
         pt.create("f", 0o644).unwrap();
         let made = pt.stat("f").unwrap();
-        assert_eq!(made.mtime, made.ctime);
+        // (Its mode is set after it is made, which the host may stamp
+        // later than its contents.)
+        assert!(made.ctime >= made.mtime);
         let at = |sec, nsec| SetTime::Set { sec, nsec };
         pt.set_times("f", at(1_000, 123_456_789), at(2_000, 987_654_321))
             .unwrap();

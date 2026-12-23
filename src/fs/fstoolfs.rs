@@ -65,6 +65,11 @@ pub struct FsToolMount {
     origin: Option<super::FsSource>,
     #[cfg(not(target_arch = "wasm32"))]
     qcow: Option<Box<qcow2::Session>>,
+    /// The file last stamped by a write, and the second it was stamped
+    /// with: a run of writes to one file within a second stamps it once
+    /// (the image holds whole seconds). Forgotten by anything else that
+    /// changes the image.
+    stamped: Option<(String, u32)>,
 }
 
 impl std::fmt::Debug for FsToolMount {
@@ -111,6 +116,41 @@ fn abs(rel: &str) -> String {
     } else {
         format!("/{rel}")
     }
+}
+
+/// Now, as an image's inode holds a time: whole seconds (fstool stores no
+/// nanosecond part).
+fn now_secs() -> u32 {
+    u32::try_from(crate::clock::now_unix().as_secs()).unwrap_or(u32::MAX)
+}
+
+/// A new node's metadata: its mode, and now for its three times.
+fn new_meta(mode: u32) -> FileMeta {
+    let now = now_secs();
+    FileMeta {
+        mtime: now,
+        atime: now,
+        ctime: now,
+        ..FileMeta::with_mode(mode as u16)
+    }
+}
+
+/// The directory `rel` is a name in.
+fn parent_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// Stamp `rel` as changed now: its status-change time, and with `modified`
+/// (its contents, or a directory's names) its modification time. The
+/// change itself is made: a stamp the image refuses is not its failure.
+fn stamp(fs: &mut dyn Driver, dev: &mut dyn BlockDevice, rel: &str, modified: bool) {
+    let now = now_secs();
+    let attrs = fstool::fs::SetAttrs {
+        mtime: modified.then_some(now),
+        ctime: Some(now),
+        ..Default::default()
+    };
+    let _ = fs.set_attrs(dev, Path::new(&abs(rel)), attrs);
 }
 
 fn map_kind(k: EntryKind) -> NodeKind {
@@ -187,6 +227,7 @@ impl FsToolMount {
             #[cfg(not(target_arch = "wasm32"))]
             qcow: None,
             origin: image_file("squashfs", path, None),
+            stamped: None,
         })
     }
 
@@ -272,6 +313,7 @@ impl FsToolMount {
             #[cfg(not(target_arch = "wasm32"))]
             qcow: None,
             origin: None,
+            stamped: None,
         })
     }
 
@@ -291,6 +333,7 @@ impl FsToolMount {
             disk: None,
             qcow: None,
             origin: None,
+            stamped: None,
         })
     }
 
@@ -325,6 +368,7 @@ impl FsToolMount {
             #[cfg(not(target_arch = "wasm32"))]
             qcow: None,
             origin: None,
+            stamped: None,
         })
     }
 
@@ -391,6 +435,7 @@ impl FsToolMount {
             #[cfg(not(target_arch = "wasm32"))]
             qcow: None,
             origin: None,
+            stamped: None,
         })
     }
 
@@ -406,10 +451,17 @@ impl FsToolMount {
         Ok(())
     }
 
+    /// Change `rel`'s attributes, which is a change of the node: its
+    /// status-change time is now.
     fn update_attrs(&mut self, rel: &str, attrs: fstool::fs::SetAttrs) -> io::Result<()> {
         if self.read_only {
             return Err(erofs());
         }
+        self.stamped = None;
+        let attrs = fstool::fs::SetAttrs {
+            ctime: Some(now_secs()),
+            ..attrs
+        };
         self.fs
             .set_attrs(&mut *self.dev, Path::new(&abs(rel)), attrs)
             .map_err(to_io)
@@ -669,6 +721,13 @@ impl MountFs for FsToolMount {
         // A handle can still owe the inode its new length. Report this
         // error to the guest instead of leaving it to a best-effort Drop.
         h.flush()?;
+        drop(h);
+        // Modified now: once a second for a run of writes to one file.
+        let now = now_secs();
+        if !matches!(&self.stamped, Some((path, at)) if *at == now && path == rel) {
+            stamp(&mut *self.fs, &mut *self.dev, rel, true);
+            self.stamped = Some((rel.to_string(), now));
+        }
         Ok(written)
     }
 
@@ -681,9 +740,12 @@ impl MountFs for FsToolMount {
                 &mut *self.dev,
                 Path::new(&abs(rel)),
                 FileSource::Zero(0),
-                FileMeta::with_mode(mode as u16),
+                new_meta(mode),
             )
-            .map_err(to_io)
+            .map_err(to_io)?;
+        self.stamped = None;
+        stamp(&mut *self.fs, &mut *self.dev, parent_of(rel), true);
+        Ok(())
     }
 
     fn mkdir(&mut self, rel: &str, mode: u32) -> io::Result<()> {
@@ -691,12 +753,11 @@ impl MountFs for FsToolMount {
         #[cfg(not(target_arch = "wasm32"))]
         let _charge = self.qcow.as_mut().map(|q| q.charge(4096)).transpose()?;
         self.fs
-            .create_dir(
-                &mut *self.dev,
-                Path::new(&abs(rel)),
-                FileMeta::with_mode(mode as u16),
-            )
-            .map_err(to_io)
+            .create_dir(&mut *self.dev, Path::new(&abs(rel)), new_meta(mode))
+            .map_err(to_io)?;
+        self.stamped = None;
+        stamp(&mut *self.fs, &mut *self.dev, parent_of(rel), true);
+        Ok(())
     }
 
     fn unlink(&mut self, rel: &str) -> io::Result<()> {
@@ -705,7 +766,10 @@ impl MountFs for FsToolMount {
         }
         self.fs
             .remove(&mut *self.dev, Path::new(&abs(rel)))
-            .map_err(to_io)
+            .map_err(to_io)?;
+        self.stamped = None;
+        stamp(&mut *self.fs, &mut *self.dev, parent_of(rel), true);
+        Ok(())
     }
 
     fn rmdir(&mut self, rel: &str) -> io::Result<()> {
@@ -718,7 +782,10 @@ impl MountFs for FsToolMount {
         }
         self.fs
             .truncate(&mut *self.dev, Path::new(&abs(rel)), len)
-            .map_err(to_io)
+            .map_err(to_io)?;
+        self.stamped = None;
+        stamp(&mut *self.fs, &mut *self.dev, rel, true);
+        Ok(())
     }
 
     fn readlink(&mut self, rel: &str) -> io::Result<String> {
@@ -751,11 +818,13 @@ impl MountFs for FsToolMount {
         )
     }
 
+    /// The seconds are kept; an image has no room for the nanoseconds
+    /// (fstool stores none), nor for a time before 1970 or past 2106.
     fn set_times(&mut self, rel: &str, atime: SetTime, mtime: SetTime) -> io::Result<()> {
-        let now = crate::clock::now_unix().as_secs();
+        let now = now_secs();
         let secs = |t| match t {
             SetTime::Omit => None,
-            SetTime::Now => Some(u32::try_from(now).unwrap_or(u32::MAX)),
+            SetTime::Now => Some(now),
             SetTime::Set { sec, .. } => Some(sec.clamp(0, i64::from(u32::MAX)) as u32),
         };
         self.update_attrs(
@@ -778,7 +847,12 @@ impl MountFs for FsToolMount {
                 Path::new(&abs(old_rel)),
                 Path::new(&abs(new_rel)),
             )
-            .map_err(to_io)
+            .map_err(to_io)?;
+        // One more link to the file, one more name in the directory.
+        stamp(&mut *self.fs, &mut *self.dev, old_rel, false);
+        self.stamped = None;
+        stamp(&mut *self.fs, &mut *self.dev, parent_of(new_rel), true);
+        Ok(())
     }
 
     fn symlink(&mut self, target: &str, linkpath: &str) -> io::Result<()> {
@@ -790,9 +864,12 @@ impl MountFs for FsToolMount {
                 &mut *self.dev,
                 Path::new(&abs(linkpath)),
                 Path::new(target),
-                FileMeta::with_mode(0o777),
+                new_meta(0o777),
             )
-            .map_err(to_io)
+            .map_err(to_io)?;
+        self.stamped = None;
+        stamp(&mut *self.fs, &mut *self.dev, parent_of(linkpath), true);
+        Ok(())
     }
 
     fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
@@ -801,7 +878,16 @@ impl MountFs for FsToolMount {
         }
         self.fs
             .rename(&mut *self.dev, Path::new(&abs(from)), Path::new(&abs(to)))
-            .map_err(to_io)
+            .map_err(to_io)?;
+        // The node moved, a name left one directory and came to another.
+        stamp(&mut *self.fs, &mut *self.dev, to, false);
+        self.stamped = None;
+        stamp(&mut *self.fs, &mut *self.dev, parent_of(from), true);
+        if parent_of(from) != parent_of(to) {
+            self.stamped = None;
+            stamp(&mut *self.fs, &mut *self.dev, parent_of(to), true);
+        }
+        Ok(())
     }
 }
 
@@ -836,6 +922,76 @@ mod tests {
         assert_eq!(type_bits(NodeKind::BlockDevice), 0o060_000);
         assert_eq!(type_bits(NodeKind::Fifo), 0o010_000);
         assert_eq!(type_bits(NodeKind::Socket), 0o140_000);
+    }
+
+    /// An ext4 disk keeps the three times in whole seconds (fstool stores
+    /// no nanosecond part, no birth time and no inode flags), stamped by
+    /// what Linux stamps them for.
+    #[test]
+    fn an_ext4_disk_keeps_times_in_whole_seconds_and_no_flags() {
+        let now = || Time::secs(crate::clock::now_unix().as_secs() as i64);
+        let start = now();
+        let mut fs = FsToolMount::format_ram(8 << 20).unwrap();
+        let recent = |t: Time| t >= start && t <= now();
+        fs.mkdir("d", 0o755).unwrap();
+        fs.create("d/f", 0o644).unwrap();
+        let made = fs.stat("d/f").unwrap();
+        assert!(recent(made.mtime) && recent(made.atime) && recent(made.ctime));
+        assert_eq!((made.btime, made.flags, made.keeps_flags), (None, 0, false));
+        assert!(recent(fs.stat("d").unwrap().mtime), "a name made in it");
+
+        // Explicit times: the seconds are kept, the nanoseconds are not.
+        let at = SetTime::at(Time::new(1_000_000_000, 123_456_789));
+        let mt = SetTime::at(Time::new(1_500_000_000, 987_654_321));
+        fs.set_times("d/f", at, mt).unwrap();
+        fs.set_times("d", at, mt).unwrap();
+        let a = fs.stat("d/f").unwrap();
+        assert_eq!(a.atime, Time::secs(1_000_000_000));
+        assert_eq!(a.mtime, Time::secs(1_500_000_000));
+        assert!(recent(a.ctime), "the change time is when they were set");
+
+        // A write and a truncation move the modification time; a chmod
+        // only the change time; a read neither (as a `noatime` mount).
+        fs.write_at("d/f", 0, b"data").unwrap();
+        assert!(recent(fs.stat("d/f").unwrap().mtime));
+        fs.set_times("d/f", at, mt).unwrap();
+        fs.write_at("d/f", 4, b"more").unwrap();
+        assert!(
+            recent(fs.stat("d/f").unwrap().mtime),
+            "after an older time was set"
+        );
+        fs.set_times("d/f", at, mt).unwrap();
+        fs.truncate("d/f", 2).unwrap();
+        assert!(recent(fs.stat("d/f").unwrap().mtime));
+        fs.set_times("d/f", at, mt).unwrap();
+        fs.set_mode("d/f", 0o600).unwrap();
+        let a = fs.stat("d/f").unwrap();
+        assert_eq!(a.mtime, Time::secs(1_500_000_000));
+        assert!(recent(a.ctime));
+        let mut buf = [0; 2];
+        fs.read_at("d/f", 0, &mut buf).unwrap();
+        assert_eq!(fs.stat("d/f").unwrap().atime, Time::secs(1_000_000_000));
+
+        // Names added to and taken from a directory move its time.
+        assert_eq!(fs.stat("d").unwrap().mtime, Time::secs(1_500_000_000));
+        fs.symlink("f", "d/l").unwrap();
+        assert!(recent(fs.stat("d").unwrap().mtime));
+        assert!(recent(fs.stat("d/l").unwrap().mtime));
+        fs.set_times("d", at, mt).unwrap();
+        fs.rename("d/l", "d/m").unwrap();
+        assert!(recent(fs.stat("d").unwrap().mtime));
+        fs.set_times("d", at, mt).unwrap();
+        fs.unlink("d/m").unwrap();
+        assert!(recent(fs.stat("d").unwrap().mtime));
+
+        // No inode flags: `lsattr` and `chattr` are told so.
+        assert_eq!(fs.get_flags("d/f").unwrap_err().raw_os_error(), Some(25));
+        assert_eq!(
+            fs.set_flags("d/f", crate::fs::flags::NODUMP, None)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(25)
+        );
     }
 
     #[test]

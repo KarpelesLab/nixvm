@@ -39,6 +39,18 @@ growth through `statfs`, and the current virtual disk size in
 metadata, the sparse journal and each backing layer. Allow for those
 costs when budgeting space. The data in a volume survives guest exit.
 
+File times on a volume are kept in whole seconds: a new file's, a write's, a
+directory's when a name comes or goes, and the ones `touch` or `utimensat`
+set, all there on the next run. fstool, which reads and writes the
+filesystem, stores no nanoseconds, no creation time and no inode flags, so a
+`stat` shows `.000000000`, `statx` reports no birth time, `chattr` and
+`lsattr` get `ENOTTY`, and a time before 1970 or past 2106 is stored as the
+nearest it can hold. A read does not move a file's access time. `make`
+therefore compares whole seconds on a volume, as on ext3: build in `/tmp` or
+`/work` when edits and builds follow each other within a second. An overlay
+whose upper is a volume (`--overlay-qcow2`) has the same limits for the files
+it has changed.
+
 ## Live checkpoints
 
 From another terminal, with the same `vm` directory as above, run

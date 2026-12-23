@@ -1534,4 +1534,37 @@ mod tests {
         let mut o = Overlay::persistent(seeded_lower(), &dir.0).unwrap();
         assert_eq!(names(&mut o, ""), vec!["d", "n"]);
     }
+
+    /// A persistent upper keeps a file's times as its host file's: to the
+    /// nanosecond, there for the next overlay; a file copied up for a
+    /// change of its attributes keeps the times it had below.
+    #[cfg(any(unix, nixvm_linux))]
+    #[test]
+    fn a_host_directory_upper_keeps_times_across_overlays() {
+        use crate::fs::{SetTime, Time};
+        use std::os::unix::fs::MetadataExt;
+        let dir = TempDir::new("persist-times");
+        let at = Time::new(1_000_000_000, 123_456_789);
+        let mt = Time::new(1_500_000_000, 987_654_321);
+        let low = {
+            let mut o = Overlay::persistent(seeded_lower(), &dir.0).unwrap();
+            let low = o.stat("d/x").unwrap();
+            o.create("new", 0o644).unwrap();
+            o.set_times("new", SetTime::at(at), SetTime::at(mt))
+                .unwrap();
+            // Copied up by a chmod: its contents' time is the lower's.
+            o.set_mode("d/x", 0o600).unwrap();
+            assert_eq!(o.stat("d/x").unwrap().mtime, low.mtime);
+            low
+        };
+        let mut o = Overlay::persistent(seeded_lower(), &dir.0).unwrap();
+        let a = o.stat("new").unwrap();
+        assert_eq!((a.atime, a.mtime), (at, mt));
+        let x = o.stat("d/x").unwrap();
+        assert_eq!(x.mode & 0o777, 0o600);
+        assert_eq!(x.mtime, low.mtime, "kept from the lower, to the nanosecond");
+        // And on the host itself.
+        let m = std::fs::metadata(dir.0.join("new")).unwrap();
+        assert_eq!((m.mtime(), m.mtime_nsec()), (1_500_000_000, 987_654_321));
+    }
 }
