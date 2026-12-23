@@ -2548,9 +2548,12 @@ impl Gen {
             0x4c82,
             0x8008_6601,
             0x4008_6602,
+            0x8004_6601,
+            0x4004_6602,
             0x8004_7601,
             0x4004_9409,
             0x4020_940d,
+            0xc018_9436,
             0xc020_9436,
             0xc020_660b,
             0x4030_582a,
@@ -2848,6 +2851,59 @@ impl Gen {
                 if self.rng.chance(1, 2) {
                     a[2] = u64::from(self.futex_word);
                 }
+            }
+            // The requests that set inode flags (`FS_IOC_SETFLAGS` of both
+            // widths, `FS_IOC_FSSETXATTR`) take a word of `FS_*_FL` or a
+            // `struct fsxattr`: mostly ones a filesystem keeps (immutable,
+            // append-only, no-dump, no-atime), so that the calls after it
+            // meet a file that refuses them; now and then one it doesn't.
+            Y::Ioctl
+                if matches!(a[1], 0x4008_6602 | 0x4004_6602 | 0x401c_5820)
+                    && self.rng.chance(3, 4) =>
+            {
+                let block = if a[1] == 0x401c_5820 {
+                    let xflags = self.rng.pick(&[
+                        0u32,
+                        0x8,
+                        0x10,
+                        0x40,
+                        0x80,
+                        0x18,
+                        0xc0,
+                        0x200,
+                        0x8000_0000,
+                        u32::MAX,
+                    ]);
+                    let mut v = vec![0u8; 28];
+                    v[..4].copy_from_slice(&xflags.to_le_bytes());
+                    // An extent size, a project or padding that isn't zero.
+                    if self.rng.chance(1, 4) {
+                        let at = self.rng.pick(&[4usize, 12, 16, 20, 24]);
+                        v[at..at + 4]
+                            .copy_from_slice(&(self.rng.interesting() as u32).to_le_bytes());
+                    }
+                    v
+                } else {
+                    let flags = self.rng.pick(&[
+                        0u64,
+                        0x10,
+                        0x20,
+                        0x40,
+                        0x80,
+                        0x30,
+                        0xc0,
+                        0x50,
+                        0xa0,
+                        0x8_0000,
+                        0x2000_0000,
+                        0x4000_0000,
+                        0xffff_ffff,
+                        u64::MAX,
+                    ]);
+                    flags.to_le_bytes().to_vec()
+                };
+                let at = self.put(&block);
+                a[2] = self.ptr(at);
             }
             // The pointer-authentication options take key bits and zeroes.
             Y::Prctl if matches!(a[0], 54 | 60 | 61) && self.rng.chance(3, 4) => {

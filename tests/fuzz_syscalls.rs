@@ -1729,3 +1729,74 @@ fn copy_file_range_refuses_offsets_that_wrap_or_are_below_zero() {
         );
     }
 }
+
+const EPERM: i64 = -1;
+const EOPNOTSUPP: i64 = -95;
+
+/// The inode-flag requests and the calls that set and read a file's times,
+/// given what a hostile guest gives them: a word or a structure it can't
+/// read or write is EFAULT, flags a tmpfs doesn't keep are EOPNOTSUPP as on
+/// Linux (`shmem_fileattr_set`), an immutable file refuses to be touched or
+/// removed until the flag is cleared (`notify_change`, `may_delete`), and
+/// `utimensat` takes the largest time there is, refuses nanoseconds out of
+/// range and flags it doesn't know (`vfs_utimes`).
+#[test]
+fn inode_flags_and_file_times_take_hostile_arguments() {
+    const GETFLAGS: u64 = 0x8008_6601;
+    const SETFLAGS: u64 = 0x4008_6602;
+    const FSGETXATTR: u64 = 0x801c_581f;
+    const FSSETXATTR: u64 = 0x401c_5820;
+    let (path, word) = (SCRATCH, SCRATCH + 0x100);
+    let times = |a: (u64, u64), m: (u64, u64)| {
+        [a.0, a.1, m.0, m.1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    for cfg in [X64, A64] {
+        let ioctl = |req: u64, arg: u64| sys(cfg, "Ioctl", [3, req, arg, 0, 0, 0]);
+        let flags = |f: u64| ioctl(SETFLAGS, word).poke(word, &f.to_le_bytes());
+        let utimens = |at: u64, how: u64| sys(cfg, "Utimensat", [AT_FDCWD, path, at, how, 0, 0]);
+        let stamp = |a: (u64, u64), m: (u64, u64)| utimens(word, 0).poke(word, &times(a, m));
+        let rets = took(
+            cfg,
+            &[
+                sys(cfg, "Openat", [AT_FDCWD, path, 0x42, 0o600, 0, 0]).poke(path, b"/tmp/f\0"),
+                // Nowhere to read the flags from or write them to.
+                ioctl(GETFLAGS, WILD),
+                ioctl(SETFLAGS, WILD),
+                ioctl(FSGETXATTR, WILD),
+                ioctl(FSSETXATTR, WILD),
+                // Every flag there is: tmpfs keeps four of them.
+                flags(u64::from(u32::MAX)),
+                // Immutable: not touched, not removed, until it is cleared.
+                flags(0x10),
+                utimens(0, 0),
+                sys(cfg, "Unlinkat", [AT_FDCWD, path, 0, 0, 0, 0]),
+                flags(0),
+                utimens(0, 0),
+                // Times: nanoseconds out of range, the largest and the
+                // smallest seconds, UTIME_NOW with UTIME_OMIT, a block that
+                // can't be read, a flag it doesn't have.
+                stamp((0, 1_000_000_000), (0, 0)),
+                stamp((0, 0), (0, u64::MAX)),
+                stamp((i64::MAX as u64, 999_999_999), (i64::MIN as u64, 0)),
+                stamp((0, 0x3fff_ffff), (0, 0x3fff_fffe)),
+                utimens(WILD, 0),
+                utimens(0, 0x8000),
+                // And read back, to somewhere and to nowhere.
+                sys(cfg, "Statx", [AT_FDCWD, path, 0, 0xfff, word, 0]),
+                sys(cfg, "Statx", [AT_FDCWD, path, 0, 0xfff, WILD, 0]),
+                sys(cfg, "Unlinkat", [AT_FDCWD, path, 0, 0, 0, 0]),
+            ],
+        );
+        assert_eq!(
+            rets,
+            [
+                3, EFAULT, EFAULT, EFAULT, EFAULT, EOPNOTSUPP, 0, EPERM, EPERM, 0, 0, EINVAL,
+                EINVAL, 0, 0, EFAULT, EINVAL, 0, EFAULT, 0
+            ],
+            "{cfg:?}"
+        );
+    }
+}
