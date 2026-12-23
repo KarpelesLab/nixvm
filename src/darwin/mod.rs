@@ -185,7 +185,8 @@ pub fn load_pid1_as(
             if wants_pauth && !pauth {
                 format!(
                     "{path}: {e} — arm64e code needs pointer authentication (FEAT_PAuth), \
-                     which this CPU backend doesn't have (HVF on a Mac has it)"
+                     which this CPU backend doesn't have (HVF on a Mac and the software \
+                     CPU have it: NIXVM_INTERP=1)"
                 )
             } else {
                 format!("{path}: {e}")
