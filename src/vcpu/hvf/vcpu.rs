@@ -1255,12 +1255,16 @@ impl Vcpu for HvfVcpu {
         let (numer, denom) = timebase();
         let shift = 32;
         let mult = ((u128::from(numer) << shift) / u128::from(denom)) as u64;
+        // The clocks before the counter: the vDSO's are then behind the
+        // system call's by what the host did in between, never ahead.
+        let base_mono_ns = crate::clock::now_monotonic().as_nanos() as u64;
+        let base_wall_ns = crate::clock::now_unix().as_nanos() as u64;
         Some(crate::vcpu::VdsoCal {
             mult,
             shift,
             base_tsc: now_ticks(),
-            base_mono_ns: crate::clock::now_monotonic().as_nanos() as u64,
-            base_wall_ns: crate::clock::now_unix().as_nanos() as u64,
+            base_mono_ns,
+            base_wall_ns,
         })
     }
 }

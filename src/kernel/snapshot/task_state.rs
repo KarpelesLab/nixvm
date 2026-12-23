@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use super::super::{Kernel, Process, RLimits, RunState, poll, seccomp, signal, sys_misc};
+use super::super::{Kernel, Process, RLimits, RunState, seccomp, signal, sys_misc};
 use super::{SnapshotError, corrupt, img};
 
 /// The index of limit set `r` in a snapshot's table of them (by identity),
@@ -180,7 +180,7 @@ impl Kernel {
         ts: Option<&img::TaskStateImage>,
         listeners: &super::seccomp::Load,
     ) -> Result<(), SnapshotError> {
-        let now = poll::now_ns();
+        let now = self.snapshot_wall_ns();
         let online = online_mask(self.resources.cpus());
         if let Some(l) = ts.and_then(|t| t.seccomp_logged) {
             self.seccomp_logged

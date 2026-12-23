@@ -3142,7 +3142,7 @@ fn a_blocked_host_stdout_holds_neither_the_machine_nor_its_bytes() {
 fn socket_timeouts_keep_their_time_left_across_a_snapshot() {
     ipc_round_trips(
         "snap_sotimeo",
-        "recv: eagain 1 on time 1\nsend: eagain 1 on time 1\n",
+        "recv: eagain 1 on time 1\nsend: eagain 1 on time 1\nvdso clock in step 1\n",
     );
 }
 

@@ -286,6 +286,24 @@ calibrates it afresh (KVM, HVF: their counters; interpreters: zero, so the
 vDSO falls back to the system call), with the restored machine's monotonic
 offset (§ 3.4) in its `base_mono_ns`.
 
+The vDSO counts the CPU's counter at its nominal rate from that
+calibration, while the kernel's clock — the one every wait is timed on — is
+the host's, which NTP runs some parts per million off the counter (42 on
+the machine this was measured on). Left alone the two drift apart without
+end, and a program timing a 2 s wait with `clock_gettime` saw it end 84 µs
+early by its own clock. So the kernel brings the vDSO's clocks up to its
+own (`GuestMemory::resync_vdso`: one 8-byte store of each base, forward
+only) each time a task comes back from a call that waited, and each time
+one asks for the time by system call; the calibration reads the host's
+clocks before the counter, so the vDSO's start behind the kernel's by the
+time between the two readings rather than ahead. A wait therefore never
+reads shorter on the vDSO's clock than the kernel timed it, before or
+after a restore. On a host whose clock runs *slower* than the counter the
+vDSO's clocks run ahead instead, as they always did: a wait then reads
+longer, and bringing them back would make the time go backwards, which a
+seqlock in the vvar page (its first field is reserved for one) and a rate
+kept up with the host's would avoid.
+
 ### 3.4 Clocks
 
 * `CLOCK_REALTIME` (and `TAI`, `gettimeofday`, `time`) is the restoring
@@ -311,7 +329,20 @@ offset (§ 3.4) in its `base_mono_ns`.
   clock: a POSIX timer, `ITIMER_REAL` or `restart_syscall` sleep with `L` ns
   left when the clock read `M` fires when the restored clock reads `M + L`,
   as it would have without the stop — so `CLOCK_MONOTONIC`/`BOOTTIME`
-  timers (absolute or relative) need nothing more. A timer armed with
+  timers (absolute or relative) need nothing more. `M` and every `L` are
+  as of **one instant** (`HostInstant` in `src/kernel/snapshot.rs`): the
+  host's two clocks are read once, back to back, when the machine has
+  stopped, and once when a restore has read all its state, and each area
+  counts from that reading (`Kernel::snapshot_wall_ns`) instead of the
+  clock. Read where each was used, the time the host took between two
+  readings — walking the tasks, planning the pages, loading the machine —
+  was the machine's clock's and no wait's: every restored wait ran longer
+  by it, 4 ms on an idle host and 30 ms on a busy one. What is left
+  between the two readings of one instant falls on the side that makes a
+  wait longer, never shorter. A restored machine's clock and its timers
+  both run from the restore, not from its first `resume`: an embedder that
+  keeps a restored machine for later finds the time in between gone by for
+  it, consistently. A timer armed with
   `TIMER_ABSTIME` on a wall clock (`CLOCK_REALTIME`, `_ALARM`, `CLOCK_TAI`;
   a timerfd's `TFD_TIMER_ABSTIME` on `CLOCK_REALTIME`) keeps its wall time
   instead (`PtimerImage::wall_ns`, `TimerFdImage::wall_ns`), as Linux keeps
@@ -817,7 +848,7 @@ is listed below.
 | `AF_NETLINK` sockets (replies not read yet), `lo` up/down per namespace | `NetImage` | done |
 | [Live link configuration](network.md) | `NetImage` key 10 stores the MTU and CIDR addresses. Without an override the restored backend supplies its default link. The resolver file travels with the guest filesystem. | done |
 | [pktkit tunnel](network.md#migrating-a-pktkit-tunnel) | `NetImage` key 11 holds the link and outbound packets. `HostSockImage` key 6 holds each TCP checkpoint, buffered bytes and filter state. `DgramImage` key 8 tracks UDP endpoints and pending DNS. The embedder resumes packet delivery on the same lease. | done |
-| a timed socket call (`SO_RCVTIMEO`/`SO_SNDTIMEO`) | restart record (time left; `socket_timeouts_keep_their_time_left_across_a_snapshot`) | done |
+| a timed socket call (`SO_RCVTIMEO`/`SO_SNDTIMEO`) | restart record (time left; `socket_timeouts_keep_their_time_left_across_a_snapshot`: 2 s by the program's own clock, never less, and the vDSO's clock in step with the kernel's after it) | done |
 | host-backed TCP connections (egress) | can't move with the machine: what had arrived and the guest hadn't read is pulled off the host connection when the snapshot is taken and reads first; then **reset**, as Linux shows a connection its peer reset: `poll` says `POLLIN|POLLOUT|POLLERR|POLLHUP`, `SO_ERROR` is `ECONNRESET`, and the next read or send fails with `ECONNRESET`, which reports the error (as `sock_error` does: `SO_ERROR` reads 0 after, `poll` drops `POLLERR`); then reads see end of file and sends fail with `EPIPE` (`SIGPIPE`); one still connecting fails its `connect` | done |
 | UDP / ICMP sockets with a host socket | a new host socket is opened on restore (its **host** port is not the old one; the guest's own address and port are kept); datagrams waiting on the host socket are moved into the guest's queue when the snapshot is taken, ones still in flight are lost (UDP allows it) | done |
 | listening sockets bound on the host (port forwards) | nixvm has none (guest listeners are reachable only inside the machine): nothing to re-bind. When port forwarding exists, it must re-bind on restore and refuse (forceable) if the host port is taken | n/a |

@@ -450,6 +450,22 @@ impl GuestMemory {
         }
     }
 
+    /// Bring the vDSO's clocks up to the host's ([`ctrl::resync_vvar`]), for
+    /// a machine whose monotonic clock is the host's moved by
+    /// `mono_offset_ns`: as a task comes back from a call that waited, so
+    /// its own clock agrees the wait was as long as the kernel timed it.
+    /// Nothing on a backend with no vDSO clock (the interpreters).
+    pub fn resync_vdso(&self, vcpu: &dyn crate::vcpu::Vcpu, mono_offset_ns: i64) {
+        if let Some(c) = vcpu.vdso_calibration() {
+            ctrl::resync_vvar(
+                &self.phys,
+                c.base_tsc,
+                c.base_mono_ns.wrapping_add_signed(mono_offset_ns),
+                c.base_wall_ns,
+            );
+        }
+    }
+
     /// The 64-bit vDSO image this address space's processes see at
     /// `AT_SYSINFO_EHDR` (a carried-over one, or this nixvm's).
     #[must_use]

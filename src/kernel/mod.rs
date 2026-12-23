@@ -4017,7 +4017,8 @@ impl Kernel {
         }
         match exit {
             Exit::Syscall => {
-                cx.cur.retry_pc = None;
+                // (Set while the call waited: this is it, issued again.)
+                let waited = cx.cur.retry_pc.take().is_some();
                 cx.block = false;
                 cx.exec_ok = false;
                 cx.restartable = true; // syscalls are restartable unless they opt out
@@ -4310,6 +4311,17 @@ impl Kernel {
                     cx.cur.wake_deadline = None;
                     cx.cur.cpu_sleep = None;
                     cx.cur.seccomp.syscall_done();
+                    // Back from a wait, or asking the kernel the time: the
+                    // clocks its vDSO reads are brought up to the kernel's
+                    // (they run at the counter's nominal rate, the host's
+                    // clock doesn't), so a wait timed here isn't shorter by
+                    // the task's own clock, and the time doesn't go back
+                    // from this call to the vDSO's next.
+                    if waited
+                        || matches!(sys, Sysno::ClockGettime | Sysno::Gettimeofday | Sysno::Time)
+                    {
+                        mem.resync_vdso(vcpu, self.mono.offset_ns());
+                    }
                 }
                 self.watch_code(vcpu, mem, sys);
                 // A tracer single-stepping out of a stop inside this syscall:

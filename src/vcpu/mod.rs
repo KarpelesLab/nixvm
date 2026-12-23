@@ -623,12 +623,14 @@ pub trait Vcpu: Send {
         true
     }
 
-    /// One-time vDSO clock calibration: read the guest TSC frequency and its
+    /// The vDSO clock calibration: read the guest TSC frequency and its
     /// current value and correlate it with the host wall clock, so the guest's
     /// `vdso` can compute `clock_gettime` from `rdtsc` with no syscall. `None`
     /// when the backend can't (the interpreter — no real TSC) or calibration
     /// failed; the caller then leaves the vvar page zeroed and the vDSO falls
-    /// back to the syscall. Read once, before the guest runs.
+    /// back to the syscall. Read before the guest runs, and again to bring the
+    /// vDSO's clocks up to the host's (`GuestMemory::resync_vdso`): the host's
+    /// clocks are read first, then the counter.
     fn vdso_calibration(&self) -> Option<VdsoCal> {
         None
     }

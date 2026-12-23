@@ -1955,6 +1955,12 @@ impl Vcpu for KvmVcpu {
         // reads the same host sources). `CLOCK_MONOTONIC` and `CLOCK_REALTIME`
         // have distinct bases: the vDSO adds the scaled TSC delta to whichever the
         // guest asked for, exactly as the clock-aware `sys_clock_gettime` does.
+        // The clocks first: whatever the host does between the two readings
+        // then leaves the vDSO's clocks behind the system call's, never
+        // ahead (a wait the kernel timed never ends early by them, and
+        // `GuestMemory::resync_vdso` brings them up).
+        let base_mono_ns = crate::clock::now_monotonic().as_nanos() as u64;
+        let base_wall_ns = crate::clock::now_unix().as_nanos() as u64;
         let mut msrs = sys::kvm_msrs {
             nmsrs: 1,
             pad: 0,
@@ -1972,8 +1978,8 @@ impl Vcpu for KvmVcpu {
             mult,
             shift,
             base_tsc,
-            base_mono_ns: crate::clock::now_monotonic().as_nanos() as u64,
-            base_wall_ns: crate::clock::now_unix().as_nanos() as u64,
+            base_mono_ns,
+            base_wall_ns,
         })
     }
 

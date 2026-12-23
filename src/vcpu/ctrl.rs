@@ -501,6 +501,45 @@ pub fn shift_vvar_monotonic(phys: &PhysMem, by_ns: i64) {
     phys.write(at, &base.to_le_bytes());
 }
 
+/// Bring the vvar page's clocks up to the host's, which read `mono_ns` and
+/// `wall_ns` when the guest's counter read `counter` or a little before
+/// (the caller reads the clocks first). The vDSO turns the counter into time
+/// at its nominal rate, set once ([`write_vvar`]); the host's clocks are
+/// disciplined (NTP), tens of parts per million off that — 42 on the machine
+/// this was found on: 84 µs behind after a 2 s wait, and without end. So a
+/// guest timing a wait the kernel had timed on the host's clock saw it end
+/// early by its own. Only ever forward (a clock the vDSO has ahead stays
+/// there, and none goes back), one aligned 8-byte store each, so a thread
+/// reading meanwhile sees the old base or the new one.
+pub fn resync_vvar(phys: &PhysMem, counter: u64, mono_ns: u64, wall_ns: u64) {
+    use super::vdso::vvar;
+    // (One host thread at a time reads a base and stores it moved.)
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pa = frame_pa(VVAR_FIDX);
+    let get = |off: u64| {
+        let mut b = [0u8; 8];
+        phys.read(pa + off, &mut b);
+        u64::from_le_bytes(b)
+    };
+    let (mult, shift, base_tsc) = (get(vvar::MULT), get(vvar::SHIFT), get(vvar::BASE_TSC));
+    if mult == 0 {
+        return;
+    }
+    // What the vDSO adds to a base at `counter`.
+    let since =
+        ((u128::from(counter.wrapping_sub(base_tsc)) * u128::from(mult)) >> (shift & 63)) as u64;
+    for (off, host) in [(vvar::BASE_MONO_NS, mono_ns), (vvar::BASE_WALL_NS, wall_ns)] {
+        let base = get(off);
+        let behind = host.saturating_sub(base.wrapping_add(since));
+        if behind != 0 {
+            phys.write(pa + off, &base.wrapping_add(behind).to_le_bytes());
+        }
+    }
+}
+
 /// The physical frame of the 64-bit vDSO image.
 pub(crate) fn vdso_frame() -> u64 {
     frame_pa(VDSO_FIDX)

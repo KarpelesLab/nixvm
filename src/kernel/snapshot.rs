@@ -646,10 +646,75 @@ impl CtlState {
     }
 }
 
+/// One instant on the host's two clocks: the one a snapshot is of, or the
+/// one a restored machine carries on from. Every time left in a snapshot
+/// (a timed wait's, a timer's) and the machine's clock are as of it, so a
+/// wait with `L` ns left when the machine's clock read `M` ends when the
+/// restored clock reads `M + L` — however long the host took over the rest
+/// of the snapshot. (Each read where it was used, the time between two reads
+/// was the machine's clock's and nobody's time left: every restored wait
+/// ran that much longer, 4 ms on an idle host and far more on a busy one.)
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HostInstant {
+    /// The wall clock (ns since the epoch), which the kernel's deadlines
+    /// are on.
+    pub(super) wall_ns: u128,
+    /// The monotonic clock, which the machine's is an offset from.
+    pub(super) mono: std::time::Duration,
+}
+
+impl HostInstant {
+    /// The two clocks, read back to back — and again if the host took the
+    /// thread away in between (a gap under 2 µs is as close as it gets).
+    /// The two readings still aren't one: `mono_last` says which side the
+    /// rest of the gap falls on. A snapshot reads the monotonic clock last
+    /// and a restore reads it first, so what gap is left makes a restored
+    /// wait that much longer by the machine's clock, never shorter.
+    fn read(mono_last: bool) -> Self {
+        let mut best: Option<(std::time::Duration, Self)> = None;
+        for _ in 0..8 {
+            let before = crate::clock::now_monotonic();
+            let wall_ns = crate::clock::now_unix().as_nanos();
+            let after = crate::clock::now_monotonic();
+            let gap = after.saturating_sub(before);
+            if best.as_ref().is_none_or(|(g, _)| gap < *g) {
+                let mono = if mono_last { after } else { before };
+                best = Some((gap, Self { wall_ns, mono }));
+            }
+            if gap < std::time::Duration::from_micros(2) {
+                break;
+            }
+        }
+        best.expect("read at least once").1
+    }
+
+    /// The instant a snapshot being taken is of.
+    fn of_snapshot() -> Self {
+        Self::read(true)
+    }
+
+    /// The instant a machine being restored carries on from.
+    fn of_restore() -> Self {
+        Self::read(false)
+    }
+}
+
+/// [`SnapCtl::at`] for the time a snapshot is being taken.
+struct InstantSet<'a>(&'a SnapCtl);
+
+impl Drop for InstantSet<'_> {
+    fn drop(&mut self) {
+        *self.0.at.lock().unwrap() = None;
+    }
+}
+
 /// The machine's snapshot controls, shared with its [`SnapshotHandle`]s.
 #[derive(Default)]
 pub(super) struct SnapCtl {
     pub(super) console: std::sync::OnceLock<crate::console::Console>,
+    /// The instant of the snapshot being taken, or of the restore under
+    /// way ([`Kernel::snapshot_wall_ns`]).
+    at: Mutex<Option<HostInstant>>,
     /// A request is waiting for the scheduler (read without the lock).
     pending: std::sync::atomic::AtomicBool,
     /// A scheduler is running the machine.
@@ -1077,6 +1142,17 @@ impl Kernel {
             .info
             .mm;
         Some(sh.spaces[mm].lock().unwrap().is_shared())
+    }
+
+    /// The wall clock (ns since the epoch) as of the snapshot being taken
+    /// or the restore under way ([`HostInstant`]), which every time left is
+    /// counted from and to; now, outside one.
+    pub(super) fn snapshot_wall_ns(&self) -> u128 {
+        self.snap
+            .at
+            .lock()
+            .unwrap()
+            .map_or_else(poll::now_ns, |at| at.wall_ns)
     }
 
     /// Whether the last run was ended by a snapshot request (and returned
@@ -1744,6 +1820,10 @@ impl Kernel {
         let mut sh = self.shared.lock().unwrap();
         // Nothing stands in the way: bring the tasks to a stop.
         Self::quiesce_tasks(&mut sh)?;
+        // The instant the snapshot is of, for every time left and the clock.
+        let at = HostInstant::of_snapshot();
+        *self.snap.at.lock().unwrap() = Some(at);
+        let _at = InstantSet(&self.snap);
 
         // Slots, made dense: the snapshot's index of each in-use one.
         let live: Vec<&Process> = sh.procs.iter().flatten().collect();
@@ -1869,7 +1949,7 @@ impl Kernel {
         // Shared signal-handler tables and limit sets, by identity.
         let mut sighands: Vec<(SigHand, img::SigHandImage)> = Vec::new();
         let mut rlimits: Vec<(RLimits, img::RLimitsImage)> = Vec::new();
-        let now_unix = poll::now_ns();
+        let now_unix = at.wall_ns;
         let mut tasks = Vec::new();
         let mut summaries = Vec::new();
         for p in &live {
@@ -2255,7 +2335,7 @@ impl Kernel {
             cpu: cpu_id_image(&self.guest_cpu),
             clock: img::ClockImage {
                 // The machine's, which a restore carries on from.
-                monotonic_ns: self.guest_monotonic().as_nanos() as u64,
+                monotonic_ns: self.mono.at(at.mono).as_nanos() as u64,
                 realtime_ns: now_unix as u64,
             },
             tasks: summaries,
@@ -3204,10 +3284,15 @@ impl Kernel {
         // The guest's monotonic clock carries on from the snapshot's reading,
         // whatever this host's says (behind it included): stopped time doesn't
         // count, as for a paused VM. CLOCK_REALTIME is this host's.
+        // (Every time left is counted from the same instant: the state is
+        // all read by now, however long that took.)
+        let at = HostInstant::of_restore();
+        *kernel.snap.at.lock().unwrap() = Some(at);
         kernel
             .mono
             .set_offset_ns(super::time::GuestClock::offset_to_read(
                 manifest.clock.monotonic_ns,
+                at.mono,
             ));
         // (The card first: a restored console carries its sound.)
         let sound = sound::restore(&kernel, sound_img.as_ref(), &objs)?;
@@ -3262,6 +3347,7 @@ impl Kernel {
                 disk.accept_restore();
             }
         }
+        *kernel.snap.at.lock().unwrap() = None;
         Ok(Restored {
             kernel,
             backend,
@@ -3321,7 +3407,7 @@ impl Kernel {
         (graphics, sound): (graphics::Load, sound::Load),
         (task_state, listeners): (Option<&img::TaskStateImage>, &seccomp::Load),
     ) -> Result<(), SnapshotError> {
-        let now_unix = poll::now_ns();
+        let now_unix = self.snapshot_wall_ns();
         // Sockets.
         let socks: Vec<bool> = match &m.net {
             Some(n) => {

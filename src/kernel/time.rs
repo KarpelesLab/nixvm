@@ -250,12 +250,18 @@ impl GuestClock {
 
     /// The machine's monotonic clock now.
     pub(super) fn now(&self) -> Duration {
-        super::offset_clock(crate::clock::now_monotonic(), self.offset_ns())
+        self.at(crate::clock::now_monotonic())
     }
 
-    /// The offset that makes the clock read `at_ns` now, on this host.
-    pub(super) fn offset_to_read(at_ns: u64) -> i64 {
-        let host = i128::try_from(crate::clock::now_monotonic().as_nanos()).unwrap_or(i128::MAX);
+    /// What the machine's monotonic clock reads when the host's reads `host`.
+    pub(super) fn at(&self, host: Duration) -> Duration {
+        super::offset_clock(host, self.offset_ns())
+    }
+
+    /// The offset that makes the clock read `at_ns` when the host's
+    /// monotonic clock reads `host`.
+    pub(super) fn offset_to_read(at_ns: u64, host: Duration) -> i64 {
+        let host = i128::try_from(host.as_nanos()).unwrap_or(i128::MAX);
         let off = i128::from(at_ns) - host;
         i64::try_from(off).unwrap_or(if off < 0 { i64::MIN } else { i64::MAX })
     }

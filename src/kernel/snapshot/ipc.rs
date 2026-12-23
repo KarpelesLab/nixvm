@@ -189,7 +189,7 @@ pub(super) fn capture(
     // The event descriptors, in their snapshot order.
     {
         let mut pf = k.pollfds.lock().unwrap();
-        let now = super::poll::now_ns();
+        let now = k.snapshot_wall_ns();
         let order = |map: &BTreeMap<usize, u64>| {
             let mut v: Vec<(u64, usize)> = map.iter().map(|(&i, &n)| (n, i)).collect();
             v.sort_unstable();
@@ -305,7 +305,7 @@ pub(super) fn fifo_node(k: &mut Kernel, n: &img::NodeImage) -> Result<(u64, u64)
 /// Build this area's tables (but sockets) from `m`, into the new machine
 /// `k`, before its descriptors are made.
 pub(super) fn load_tables(k: &mut Kernel, m: &MachineImage) -> Result<Load, SnapshotError> {
-    let now = super::poll::now_ns();
+    let now = k.snapshot_wall_ns();
     let mut load = Load::default();
     {
         let vfs = k.vfs.get_mut().unwrap();

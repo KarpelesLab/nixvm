@@ -4,6 +4,17 @@
 // snapshot is taken. Restored, each carries on to the same time left: they
 // time out (EAGAIN) 2 s after they started on the machine's clock, not
 // sooner and not 2 s after the restore.
+//
+// "Not sooner" is exact, as on Linux (a timeout never ends early by
+// CLOCK_MONOTONIC), and it is measured as a program measures it: with the
+// clock_gettime of libc, which under a hardware backend is the vDSO's and
+// counts the CPU's counter at its nominal rate, while the kernel times the
+// wait on the host's clock, which NTP runs some parts per million off
+// that. Unless the kernel brings the vDSO's clock up to its own as the wait
+// ends, the wait reads short (84 us of 2 s on the machine this was found
+// on: "on time 0" whenever the wake-up took less). The last line checks
+// that directly: after two seconds and a wait, the vDSO's clock isn't
+// behind the system call's.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +23,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -23,6 +35,20 @@ static long now_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+// CLOCK_MONOTONIC in ns: libc's (the vDSO's where there is one), and the
+// system call's.
+static long long libc_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+static long long syscall_ns(void) {
+    struct timespec t;
+    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
 
 static void *receiver(void *arg) {
@@ -77,5 +103,17 @@ int main(void) {
     // restore would take about 3 s.
     printf("recv: eagain %d on time %d\nsend: eagain %d on time %d\n", recv_eagain,
            recv_ms >= 2000 && recv_ms < 2600, send_eagain, send_ms >= 2000 && send_ms < 2600);
+    // Back from a wait (the joins, then a sleep): the clock read with no
+    // system call is the kernel's, give or take the reading of it (20 us
+    // would be 10 parts per million of the two seconds this ran). A few
+    // tries: the host may take the CPU away between the two readings.
+    int in_step = 0;
+    for (int i = 0; i < 5 && !in_step; i++) {
+        struct timespec ms = {0, 1000000};
+        nanosleep(&ms, NULL);
+        long long kernel = syscall_ns(), mine = libc_ns();
+        in_step = mine >= kernel - 20000;
+    }
+    printf("vdso clock in step %d\n", in_step);
     return 0;
 }
