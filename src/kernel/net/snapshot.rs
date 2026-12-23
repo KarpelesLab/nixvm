@@ -911,6 +911,10 @@ impl Net {
                 _ => {}
             }
         }
+        // (What the queues hold, counted again.)
+        let mut queued = 0;
+        self.visit_queued_fds(|_| queued += 1);
+        self.in_flight = queued;
         // Keys naming files: made again where the files are now.
         for (old, k) in &m.unix_paths {
             let new = file_key(&k.path);

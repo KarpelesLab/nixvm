@@ -20,7 +20,9 @@
  *   and the next write is EPIPE with the signal;
  * - a write interrupted partway by a handler with SA_RESTART answers what it
  *   wrote instead of starting again;
- * - a stream send of no bytes carries no descriptors. */
+ * - a stream send of no bytes carries no descriptors;
+ * - received descriptors stop at RLIMIT_NOFILE: the rest are dropped and
+ *   the message is marked MSG_CTRUNC. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -453,6 +455,26 @@ static void descriptors_in_flight(void)
   CHECK(!readable(s[0]));
   CHECK(send(s[1], "x", 1, 0) == 1);
   CHECK(recv_fds(s[0], got, &n, &flags) == 1 && n == 0 && !(flags & MSG_CTRUNC));
+  /* Four descriptors for a receiver with room for two more: it gets two,
+   * the others are closed, and the message says it was cut short. */
+  int four[4] = {s[0], s[0], s[0], s[0]};
+  CHECK(send_fds(s[1], "y", 1, four, 4) == 1);
+  int top = dup(s[0]);
+  CHECK(top >= 0);
+  close(top);
+  struct rlimit old, lim;
+  CHECK(getrlimit(RLIMIT_NOFILE, &old) == 0);
+  lim = old;
+  lim.rlim_cur = top + 2;
+  CHECK(setrlimit(RLIMIT_NOFILE, &lim) == 0);
+  CHECK(recv_fds(s[0], got, &n, &flags) == 1);
+  CHECK(setrlimit(RLIMIT_NOFILE, &old) == 0);
+  CHECK(n == 2 && (flags & MSG_CTRUNC));
+  CHECK(got[0] == top && got[1] == top + 1);
+  close(got[0]);
+  close(got[1]);
+  /* Nothing is left of the message. */
+  CHECK(recv_fds(s[0], got, &n, &flags) == -1 && errno == EAGAIN);
   close(s[0]);
   close(s[1]);
 }

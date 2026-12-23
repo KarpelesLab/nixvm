@@ -586,6 +586,9 @@ pub(super) struct Net {
     gc_wanted: bool,
     /// The next `AF_UNIX` autobind name to try (`unix_autobind`'s 5 hex digits).
     autobind_next: u32,
+    /// Descriptors queued on sockets across the VM, of any kind: what
+    /// [`Kernel::too_many_in_flight`] bounds.
+    in_flight: usize,
 }
 
 impl std::fmt::Debug for Net {
@@ -607,6 +610,7 @@ impl std::fmt::Debug for Net {
             .field("orphans", &self.orphans)
             .field("gc_wanted", &self.gc_wanted)
             .field("autobind_next", &self.autobind_next)
+            .field("in_flight", &self.in_flight)
             .finish()
     }
 }
@@ -1550,6 +1554,7 @@ impl Net {
 
     /// `fds` (their references already taken) were queued on a socket.
     fn hold_inflight(&mut self, fds: &[Fd]) {
+        self.in_flight += fds.len();
         for fd in fds {
             if let Fd::Socket { sock, end } = *fd
                 && let Some(s) = self.socks.get_mut(sock)
@@ -1561,6 +1566,7 @@ impl Net {
 
     /// `fds` left the queue they were on: received, or about to be released.
     fn dequeued(&mut self, fds: &[Fd]) {
+        self.in_flight = self.in_flight.saturating_sub(fds.len());
         for fd in fds {
             if let Fd::Socket { sock, end } = *fd
                 && let Some(s) = self.socks.get_mut(sock)
@@ -1925,6 +1931,22 @@ impl Kernel {
             Some(Fd::Socket { .. }) => Ok(()),
             Some(_) => Err(err(Errno::ENOTSOCK)),
         }
+    }
+
+    /// Whether `more` descriptors can't be queued on a socket: with them,
+    /// more would be in flight than the VM may have open
+    /// ([`crate::limits::Limits::open_files`]). A descriptor in flight is
+    /// open and in no table, so no `RLIMIT_NOFILE` counts it: sent to a
+    /// socket nothing reads and closed, each costs the host its queue entry
+    /// for good. Linux's bound is per user (`too_many_unix_fds`,
+    /// `net/unix/af_unix.c`: more in flight than `RLIMIT_NOFILE` is
+    /// `ETOOMANYREFS`) and exempts `CAP_SYS_RESOURCE`, which a guest's root
+    /// has; this one holds for it too, and its answer is the same.
+    fn too_many_in_flight(&self, net: &Net, more: usize) -> bool {
+        let limit = self
+            .max_open_files
+            .load(std::sync::atomic::Ordering::Relaxed);
+        more > 0 && net.in_flight.saturating_add(more) > limit
     }
 
     /// Adjust the backing refcount of an in-flight `SCM_RIGHTS` fd. `net` is
@@ -4204,6 +4226,9 @@ impl Kernel {
                 None => return err(Errno::EBADF),
             }
         }
+        if self.too_many_in_flight(net, passed.len()) {
+            return err(Errno::ETOOMANYREFS);
+        }
         let cred = match cred {
             Some(c) => match self.scm_creds(cx, c) {
                 Ok(c) => Some(c),
@@ -4611,7 +4636,16 @@ impl Kernel {
         } else {
             0
         };
-        let deliver = capacity.min(scm_fds.len());
+        let mut deliver = capacity.min(scm_fds.len());
+        // No more of them than the caller may have open: the rest are
+        // dropped and the message is marked cut short, as when the buffer
+        // is too small (`scm_detach_fds` stops at the first descriptor
+        // `get_unused_fd_flags` refuses, `net/core/scm.c`). Received
+        // without this, descriptors passed `RLIMIT_NOFILE` by.
+        let soft = cx.cur.rlimits.soft(super::sys_misc::RLIMIT_NOFILE);
+        while deliver > 0 && !cx.cur.fds.has_room_for(deliver as u64, soft) {
+            deliver -= 1;
+        }
         if deliver < scm_fds.len() {
             *msg_flags |= MSG_CTRUNC;
         }

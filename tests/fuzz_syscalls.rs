@@ -1667,6 +1667,63 @@ fn a_vector_length_below_zero_is_einval() {
     }
 }
 
+const ETOOMANYREFS: i64 = -109;
+
+/// Descriptors sent over a Unix socket are open for as long as they are
+/// queued, in no table and so counted by no limit: each `sendmsg` put 253
+/// more in flight, and a guest that never received them held as many as it
+/// cared to send, each a queue entry in the host. No more are in flight
+/// across the VM than it may have open (512 on this machine): the send that
+/// would pass that is `ETOOMANYREFS`, Linux's answer to a user with more in
+/// flight than `RLIMIT_NOFILE` (`too_many_unix_fds`), and receiving them
+/// makes room again. A stream send of no bytes carries none at all.
+#[test]
+fn descriptors_in_flight_are_bounded_by_the_open_file_limit() {
+    // msghdr { iov = { SCRATCH + 0x800, 1 }, control = SCM_RIGHTS of 253 }.
+    let fds = 253usize;
+    let clen = 16 + 4 * fds as u64;
+    let msg = [0, 0, SCRATCH + 0x100, 1, SCRATCH + 0x1000, clen, 0]
+        .map(u64::to_le_bytes)
+        .concat();
+    let mut control = clen.to_le_bytes().to_vec();
+    control.extend([1u32, 1].iter().flat_map(|v| v.to_le_bytes()));
+    control.extend(std::iter::repeat_n(3u32.to_le_bytes(), fds).flatten());
+    for cfg in [X64, A64] {
+        let send = |len: u64| {
+            sys(cfg, "Sendmsg", [4, SCRATCH, 0x40, 0, 0, 0])
+                .poke(SCRATCH, &msg)
+                .poke(SCRATCH + 0x1000, &control)
+                .poke(
+                    SCRATCH + 0x100,
+                    &[SCRATCH + 0x800, len].map(u64::to_le_bytes).concat(),
+                )
+        };
+        let rets = took(
+            cfg,
+            &[
+                sys(cfg, "Socketpair", [1, 1, 0, SCRATCH + 0x200, 0, 0]),
+                // No bytes: nothing is queued, however often.
+                send(0),
+                send(0),
+                send(0),
+                send(1),
+                send(1),
+                send(1),
+                // One message received (its descriptors don't fit a buffer
+                // of no room and are closed): room for one more.
+                sys(cfg, "Read", [3, SCRATCH + 0x800, 1, 0, 0, 0]),
+                send(1),
+                send(1),
+            ],
+        );
+        assert_eq!(
+            rets,
+            [0, 0, 0, 0, 1, 1, ETOOMANYREFS, 1, 1, ETOOMANYREFS],
+            "{cfg:?}"
+        );
+    }
+}
+
 /// A fork looked at every page of the shared mappings, touched or not: of
 /// 512 GiB of one, which costs a guest one `mmap`, a hundred million pages
 /// that had nothing to hand on, for 22 seconds of a debug build's each
