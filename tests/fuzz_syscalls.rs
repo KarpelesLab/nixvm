@@ -1387,3 +1387,27 @@ fn an_eventfd_write_reads_the_counter_and_no_more() {
         assert_eq!(rets, [RESERVED as i64, 3, 8, EINVAL], "{cfg:?}");
     }
 }
+
+const ENOBUFS: i64 = -105;
+
+/// `sendmsg` on a socket that isn't a Unix one read a control buffer of
+/// any length (a Unix one's was checked). Linux copies no more than
+/// `net.core.optmem_max` of it: `ENOBUFS`.
+#[test]
+fn a_control_buffer_over_the_limit_is_enobufs() {
+    let hdr = [0, 0, 0, 0, RESERVED, GIGABYTE, 0]
+        .map(u64::to_le_bytes)
+        .concat();
+    for cfg in [X64, A64] {
+        let rets = took(
+            cfg,
+            &[
+                reserve(cfg),
+                // socket(AF_INET, SOCK_DGRAM, 0)
+                sys(cfg, "Socket", [2, 2, 0, 0, 0, 0]),
+                sys(cfg, "Sendmsg", [3, SCRATCH, 0, 0, 0, 0]).poke(SCRATCH, &hdr),
+            ],
+        );
+        assert_eq!(rets, [RESERVED as i64, 3, ENOBUFS], "{cfg:?}");
+    }
+}

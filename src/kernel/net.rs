@@ -4123,6 +4123,8 @@ impl Kernel {
                 Ok(c) => (c.fds, c.cred),
                 Err(e) => return e,
             }
+        } else if hdr.control != 0 && hdr.controllen > OPTMEM_MAX {
+            return err(Errno::ENOBUFS);
         } else {
             match parse_scm_rights(mem, hdr.control, hdr.controllen) {
                 Some(f) if f.is_empty() => (f, None),
@@ -5531,6 +5533,9 @@ fn cmsg_align(len: usize) -> usize {
     (len + 7) & !7
 }
 
+/// `net.core.optmem_max`: what the kernel copies a control buffer into.
+const OPTMEM_MAX: u64 = 131_072;
+
 /// Parse the guest ancillary buffer `[control, control+controllen)` for
 /// `SOL_SOCKET`/`SCM_RIGHTS` control messages, returning every passed guest fd
 /// number in order. Non-SCM_RIGHTS cmsgs are skipped. Returns `None` only on a
@@ -5643,8 +5648,6 @@ fn parse_unix_control(
     controllen: u64,
 ) -> Result<SendControl, i64> {
     const SCM_MAX_FD: usize = 253;
-    /// `net.core.optmem_max`: what the kernel copies a control buffer into.
-    const OPTMEM_MAX: u64 = 131_072;
     let mut out = SendControl::default();
     if control == 0 || controllen < CMSG_HDR_LEN as u64 {
         return Ok(out);
