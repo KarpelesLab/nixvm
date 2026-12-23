@@ -564,7 +564,7 @@ impl Vcpu for ScriptVcpu {
     fn simd_state(&self) -> Vec<u8> {
         let want = match (self.arch, self.mode32) {
             (Arch::X86_64, _) => nixvm::vcpu::X86_XSAVE_SIZE,
-            (Arch::Aarch64, false) => 528,
+            (Arch::Aarch64, false) => 8 + 32 * 16,
             (Arch::Aarch64, true) => 32 * 8 + 4,
         };
         let mut s = self.simd.clone();
@@ -855,6 +855,19 @@ fn mounts(cfg: &Config) -> MountTable {
     m
 }
 
+/// Which devices a machine has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Devices {
+    None,
+    /// The console devices, a sound card and the Wayland compositor.
+    All,
+    /// The console devices and the sound card: what a snapshot can hold
+    /// together.
+    Console,
+    /// The Wayland compositor alone, which a snapshot can hold too.
+    Display,
+}
+
 /// A machine ready to run a script.
 pub struct Machine {
     pub kernel: Kernel,
@@ -878,6 +891,32 @@ pub struct Ran {
 
 impl Machine {
     pub fn new(cfg: Config, script: Box<dyn Script>, tick: Arc<AtomicU64>) -> Self {
+        Self::with_mounts(cfg, mounts(&cfg), script, tick)
+    }
+
+    /// [`Machine::new`], over `mounts` (a root that holds `/bin/elf`).
+    pub fn with_mounts(
+        cfg: Config,
+        mounts: MountTable,
+        script: Box<dyn Script>,
+        tick: Arc<AtomicU64>,
+    ) -> Self {
+        let devices = if cfg.devices {
+            Devices::All
+        } else {
+            Devices::None
+        };
+        Self::with_devices(cfg, mounts, devices, script, tick)
+    }
+
+    /// [`Machine::with_mounts`], with `devices` attached whatever `cfg` says.
+    pub fn with_devices(
+        cfg: Config,
+        mounts: MountTable,
+        devices: Devices,
+        script: Box<dyn Script>,
+        tick: Arc<AtomicU64>,
+    ) -> Self {
         let sh: Sh = Arc::new(Mutex::new(Shared {
             script,
             trace: Vec::new(),
@@ -904,7 +943,7 @@ impl Machine {
         }
         let mid =
             (img.program_break + (img.stack_bottom - img.program_break) / 2) & !(PAGE_SIZE - 1);
-        let mut kernel = Kernel::new(cfg.arch, mounts(&cfg));
+        let mut kernel = Kernel::new(cfg.arch, mounts);
         // Small ceilings: a case is a few hundred calls.
         kernel.set_limits(Limits {
             kernel_memory: 64 << 20,
@@ -924,13 +963,15 @@ impl Machine {
         kernel.set_mmap_area(img.stack_bottom, mid);
         kernel.set_resources(Resources::new(1, PHYS));
         let mut display = None;
-        if cfg.devices {
+        if matches!(devices, Devices::All | Devices::Console) {
             let devs = nixvm::kernel::ConsoleDevices::new(640, 480);
             kernel
                 .attach_console_devices(&devs)
                 .expect("console devices");
             let sound = nixvm::kernel::sound::Sound::new();
             kernel.attach_sound(&sound).expect("the sound card");
+        }
+        if matches!(devices, Devices::All | Devices::Display) {
             let d = nixvm::display::Display::new(320, 200);
             d.attach(&kernel, nixvm::display::DEFAULT_SOCKET)
                 .expect("the compositor's socket");
@@ -1072,4 +1113,92 @@ pub fn reproducer(cfg: &Config, ops: &[Op]) -> String {
     }
     s.push_str("        ],\n    );");
     s
+}
+
+// ---- machines out of snapshots (tests/fuzz_snapshot.rs) ------------------------------
+
+/// The mounts of a machine a snapshot can be taken of: [`mounts`] without
+/// the overlay over an in-memory lower layer, which a snapshot has no way
+/// to name.
+pub fn snapshot_mounts(cfg: &Config) -> MountTable {
+    let mut root = TmpFs::new();
+    for d in ["bin", "tmp", "dev", "proc", "sys", "etc", "d", "d/e", "mnt"] {
+        root.mkdir(d, 0o755).unwrap();
+    }
+    for (name, class32) in [("bin/elf", false), ("bin/elf32", true)] {
+        root.create(name, 0o755).unwrap();
+        root.write_at(name, 0, &elf(cfg.arch, class32)).unwrap();
+    }
+    root.create("bin/script", 0o755).unwrap();
+    root.write_at("bin/script", 0, b"#!/bin/elf -x\n").unwrap();
+    root.create("etc/passwd", 0o644).unwrap();
+    root.write_at("etc/passwd", 0, b"root:x:0:0:root:/:/bin/sh\n")
+        .unwrap();
+    root.create("d/f", 0o600).unwrap();
+    root.write_at("d/f", 0, &[0x5a; 5000]).unwrap();
+    root.symlink("f", "d/l").unwrap();
+    root.symlink("../../../../..", "d/up").unwrap();
+    let _ = root.mknod("d/fifo", 0o010_644);
+    let res = Resources::new(1, PHYS);
+    let mut m = MountTable::new();
+    m.mount("/", Box::new(root));
+    m.mount("/tmp", Box::new(TmpFs::new()));
+    m.mount("/dev", Box::new(DevFs::new()));
+    m.mount("/proc", Box::new(ProcFs::with_resources(res.clone())));
+    m.mount("/sys", Box::new(SysFs::with_resources(res)));
+    m.mount(
+        "/sys/fs/cgroup",
+        Box::new(CgroupFs::new(
+            CgroupTree::shared(),
+            nixvm::fs::cgroupfs::ROOT,
+        )),
+    );
+    m
+}
+
+impl ScriptBackend {
+    /// A backend whose vcpus take their moves from `script`, `budget` of
+    /// them in all: what a snapshot is restored on, with no machine it was
+    /// taken of at hand.
+    pub fn new(arch: Arch, script: Box<dyn Script>, budget: u64, tick: Arc<AtomicU64>) -> Self {
+        Self {
+            sh: Arc::new(Mutex::new(Shared {
+                script,
+                trace: Vec::new(),
+                rets: Vec::new(),
+                budget,
+                issued: 0,
+                next_task: 0,
+            })),
+            tick,
+            arch,
+        }
+    }
+
+    /// The same backend again (`Kernel::restore` takes one whole).
+    pub fn again(&self) -> Self {
+        Self {
+            sh: Arc::clone(&self.sh),
+            tick: Arc::clone(&self.tick),
+            arch: self.arch,
+        }
+    }
+}
+
+impl Machine {
+    /// The machine `Kernel::restore` made on `backend`, ready for
+    /// [`Machine::run`].
+    pub fn restored(mut kernel: Kernel, backend: &ScriptBackend, cfg: Config) -> Self {
+        kernel.set_stdout(Box::new(std::io::sink()));
+        kernel.set_stderr(Box::new(std::io::sink()));
+        kernel.set_stdin(Box::new(std::io::empty()));
+        kernel.boot_restored();
+        Self {
+            kernel,
+            sh: Arc::clone(&backend.sh),
+            tick: Arc::clone(&backend.tick),
+            cfg,
+            display: None,
+        }
+    }
 }
