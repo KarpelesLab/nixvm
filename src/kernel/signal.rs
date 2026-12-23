@@ -1803,10 +1803,34 @@ impl Kernel {
         }
     }
 
+    /// A `sigreturn` whose frame can't be read (or, on arm64, isn't one):
+    /// `SIGSEGV`, forced as Linux's `signal_fault` and
+    /// `arm64_notify_segfault` force it (`force_sig`): a task that blocks or
+    /// ignores the signal dies of it all the same, its action back at the
+    /// default. Left ignored, it went on after a `sigreturn` that restored
+    /// nothing.
+    pub(super) fn bad_sigframe(cx: &mut ServiceCtx) {
+        let bit = 1 << (SIGSEGV - 1);
+        if cx.cur.blocked & bit != 0 || cx.cur.handlers.get(SIGSEGV).handler == SIG_IGN {
+            cx.cur.handlers.set(SIGSEGV, super::SigAction::default());
+        }
+        cx.cur.pending |= bit;
+        cx.cur.blocked &= !bit;
+    }
+
     /// `rt_sigreturn` — restore the context the handler was entered with. The
     /// frame is at `rsp - 8` (the handler's trampoline `ret`'d off `pretcode`),
     /// so `uc_mcontext` is at a fixed offset below the current `rsp`. The FPU
     /// image `uc_mcontext.fpstate` points at (if any) restores the XMM file.
+    ///
+    /// A frame that can't be read is a forced `SIGSEGV` with the registers
+    /// as they are, as `arch/x86/kernel/signal_64.c` has it: the signal mask
+    /// and `uc_flags` are read first, the mask is set, then the saved
+    /// registers are read whole (`restore_sigcontext` copies the
+    /// `sigcontext` up to `reserved1`) and an FPU image that is named but
+    /// unreadable fails the return after they are restored. (What couldn't
+    /// be read was taken for zeros: the task went on from address 0 with
+    /// every register cleared.)
     #[allow(clippy::unused_self)]
     pub(super) fn sys_rt_sigreturn(
         &self,
@@ -1826,7 +1850,20 @@ impl Kernel {
         // On entry to the restorer, rsp pointed at pretcode; its `ret` popped 8,
         // so uc_mcontext is at rsp + (MCTX_OFF - 8).
         let mctx = vcpu.sp().wrapping_add(MCTX_OFF - 8);
-        let read = |i: usize| mem.read_u64(mctx.wrapping_add((i as u64) * 8)).unwrap_or(0);
+        let uc = mctx.wrapping_sub(MCTX_OFF - UC_OFF);
+        let (Ok(mask), Ok(uc_flags)) = (mem.read_u64(uc.wrapping_add(296)), mem.read_u64(uc))
+        else {
+            return Self::bad_sigframe(cx);
+        };
+        // Restore the signal mask the handler ran under (uc_sigmask):
+        // SIGKILL and SIGSTOP can't be blocked.
+        cx.cur.blocked = mask & !((1 << 8) | (1 << 18));
+        // The registers and the FPU image's address: 24 words.
+        let mut saved = [0u8; (GREG_COUNT + 1) * 8];
+        if mem.read(mctx, &mut saved).is_err() {
+            return Self::bad_sigframe(cx);
+        }
+        let read = |i: usize| u64::from_le_bytes(saved[i * 8..i * 8 + 8].try_into().unwrap());
         for (i, &gpr) in Self::GREG_TO_GPR.iter().enumerate() {
             match i {
                 REG_RSP | REG_RIP | REG_EFL | REG_CSGSFS | 19 | 20 | 21 | 22 => {}
@@ -1840,13 +1877,10 @@ impl Kernel {
         // signal came. Without `UC_STRICT_RESTORE_SS` a 64-bit return gets a
         // usable `%ss` whatever the frame says (`force_valid_ss`). A selector
         // that can't be loaded leaves the task in 64-bit mode.
-        let uc = mctx.wrapping_sub(MCTX_OFF - UC_OFF);
         let segs = read(REG_CSGSFS);
         let cs = (segs as u16) | 3;
         let mut ss = ((segs >> 48) as u16) | 3;
-        let strict_ss = mem
-            .read_u64(uc)
-            .is_ok_and(|f| f & UC_STRICT_RESTORE_SS != 0);
+        let strict_ss = uc_flags & UC_STRICT_RESTORE_SS != 0;
         if !strict_ss && cs == USER_CS && !vcpu.set_user_segments(cs, ss) {
             ss = USER_DS;
         }
@@ -1858,9 +1892,10 @@ impl Kernel {
         // sigframe`), else only the legacy fxsave region — `fxrstor`, the
         // extended components reset.
         let fpstate = read(GREG_COUNT);
-        if fpstate != 0
-            && let Ok(legacy) = mem.read_vec(fpstate, FXSAVE_SIZE as usize)
-        {
+        if fpstate != 0 {
+            let Ok(legacy) = mem.read_vec(fpstate, FXSAVE_SIZE as usize) else {
+                return Self::bad_sigframe(cx);
+            };
             let word = |o: usize| u32::from_le_bytes(legacy[o..o + 4].try_into().unwrap());
             let xsize = u64::from(word(480));
             let full = word(464) == FP_XSTATE_MAGIC1
@@ -1872,9 +1907,11 @@ impl Kernel {
                 _ => vcpu.set_simd_state(&legacy),
             }
         }
-        // Restore the signal mask the handler ran under (uc_sigmask).
-        if let Ok(mask) = mem.read_u64(uc.wrapping_add(296)) {
-            cx.cur.blocked = mask;
+        // The alternate stack is the frame's too (`restore_altstack`).
+        if mem.read_u64_pair(uc.wrapping_add(16)).is_err()
+            || mem.read_u64(uc.wrapping_add(32)).is_err()
+        {
+            Self::bad_sigframe(cx);
         }
     }
 
@@ -2058,8 +2095,15 @@ impl Kernel {
     /// points at the `rt_sigframe` base; restore the GPRs/sp/pc/pstate and the
     /// signal mask from `uc.uc_mcontext` / `uc.uc_sigmask`, and the FP/SIMD
     /// registers from the `fpsimd_context` record in `__reserved` (walked like
-    /// Linux's `parse_user_sigframe`: records until the null terminator,
-    /// unknown ones skipped by size).
+    /// Linux's `parse_user_sigframe`: records until the null terminator).
+    ///
+    /// A forced `SIGSEGV`, as `arch/arm64/kernel/signal.c` answers, for a
+    /// stack pointer off a 16-byte boundary, a frame that can't be read
+    /// (`restore_sigframe`: the mask, then the registers), records that
+    /// aren't well formed or of a kind there is no state for
+    /// (`parse_user_sigframe`), and one with no `fpsimd_context` or one
+    /// that can't be read. (What couldn't be read was taken for zeros: the
+    /// task went on from address 0 with every register cleared.)
     #[allow(clippy::unused_self)]
     fn sys_rt_sigreturn_aarch64(
         &self,
@@ -2067,33 +2111,67 @@ impl Kernel {
         vcpu: &mut dyn crate::vcpu::Vcpu,
         mem: &GuestMemory,
     ) {
-        // (Any stack pointer at all: the frame of a wild one wraps and reads
-        // as zeros.)
         let frame = vcpu.sp();
+        if frame & 15 != 0 {
+            return Self::bad_sigframe(cx);
+        }
         let uc = frame.wrapping_add(AA64_SIGINFO_SIZE);
         let mctx = |off: u64| uc.wrapping_add(AA64_UC_MCONTEXT_OFF).wrapping_add(off);
-        let read = |addr: u64| mem.read_u64(addr).unwrap_or(0);
-        for i in 0..31u64 {
-            vcpu.set_reg(i as usize, read(mctx(8 + i * 8))); // x0..x30
+        // The mask is set when it can be read, whatever comes after.
+        let mask = mem.read_u64(uc.wrapping_add(40)); // uc_sigmask
+        if let Ok(mask) = mask {
+            cx.cur.blocked = mask & !((1 << 8) | (1 << 18));
         }
-        vcpu.set_sp(read(mctx(256)));
-        vcpu.set_rflags(read(mctx(272))); // pstate before pc, order is immaterial
-        vcpu.set_pc(read(mctx(264)));
-        cx.cur.blocked = read(uc.wrapping_add(40)); // uc_sigmask
+        // regs[31], sp, pc, pstate: 34 words from `regs`.
+        let mut saved = [0u8; 34 * 8];
+        if mask.is_err() || mem.read(mctx(8), &mut saved).is_err() {
+            return Self::bad_sigframe(cx);
+        }
+        let word = |i: usize| u64::from_le_bytes(saved[i * 8..i * 8 + 8].try_into().unwrap());
+        for i in 0..31 {
+            vcpu.set_reg(i, word(i)); // x0..x30
+        }
+        vcpu.set_sp(word(31));
+        vcpu.set_rflags(word(33)); // pstate before pc, order is immaterial
+        vcpu.set_pc(word(32));
+        // The records of `__reserved`: an `fpsimd_context` (once), an
+        // `esr_context` (ignored), the terminator.
         let (mut off, end) = (AA64_RESERVED_OFF, AA64_RESERVED_OFF + 4096);
-        while off + 8 <= end {
-            let head = read(mctx(off));
+        let mut fpsimd = None;
+        loop {
+            if end - off < 8 {
+                return Self::bad_sigframe(cx);
+            }
+            let Ok(head) = mem.read_u64(mctx(off)) else {
+                return Self::bad_sigframe(cx);
+            };
             let (magic, size) = (head & 0xffff_ffff, head >> 32);
-            if magic == 0 || size < 8 || size % 16 != 0 || off + size > end {
+            if magic == 0 && size == 0 {
                 break;
             }
-            if magic == FPSIMD_MAGIC && size == FPSIMD_CONTEXT_SIZE {
-                if let Ok(state) = mem.read_vec(mctx(off + 8), FPSIMD_PAYLOAD as usize) {
-                    vcpu.set_simd_state(&state);
-                }
-                break;
+            let known = match magic {
+                FPSIMD_MAGIC => fpsimd.replace((off, size)).is_none(),
+                ESR_MAGIC => true,
+                _ => false,
+            };
+            if !known || size < 8 || size % 16 != 0 || end - off < size {
+                return Self::bad_sigframe(cx);
             }
             off += size;
+        }
+        let state = match fpsimd {
+            Some((at, FPSIMD_CONTEXT_SIZE)) => mem.read_vec(mctx(at + 8), FPSIMD_PAYLOAD as usize),
+            _ => return Self::bad_sigframe(cx),
+        };
+        match state {
+            Ok(state) => vcpu.set_simd_state(&state),
+            Err(_) => return Self::bad_sigframe(cx),
+        }
+        // The alternate stack is the frame's too (`restore_altstack`).
+        if mem.read_u64_pair(uc.wrapping_add(16)).is_err()
+            || mem.read_u64(uc.wrapping_add(32)).is_err()
+        {
+            Self::bad_sigframe(cx);
         }
     }
 }
@@ -2510,16 +2588,7 @@ impl Kernel {
                 .map(|(lo, hi)| u64::from(lo) | u64::from(hi) << 32)
         };
         let (Ok(sc), Some(mask)) = (mem.read_vec(sc_at, SC32_SIZE as usize), mask) else {
-            // Forced, as Linux's `force_sig(SIGSEGV)` is: a task that blocks
-            // or ignores the signal dies of it all the same, its action back
-            // at the default. Left ignored, it went on after a `sigreturn`
-            // that restored nothing.
-            let bit = 1 << (SIGSEGV - 1);
-            if cx.cur.blocked & bit != 0 || cx.cur.handlers.get(SIGSEGV).handler == SIG_IGN {
-                cx.cur.handlers.set(SIGSEGV, super::SigAction::default());
-            }
-            cx.cur.pending |= bit;
-            cx.cur.blocked &= !bit;
+            Self::bad_sigframe(cx);
             return 0;
         };
         // SIGKILL and SIGSTOP can't be blocked.

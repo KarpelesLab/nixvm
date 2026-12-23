@@ -1059,17 +1059,46 @@ fn a_structure_at_the_top_of_the_address_space_is_efault() {
     }
 }
 
-/// `rt_sigreturn` with a stack pointer whose frame wraps round the top of
-/// the address space: the frame reads as zeros, as any unreadable one does
-/// (the task then runs from address 0, where it faults).
+/// `rt_sigreturn` with a stack pointer whose frame can't be read: one that
+/// wraps round the top of the address space, one in a hole, one off its
+/// alignment. The frame was taken for zeros, and the task went on from
+/// address 0 with every register cleared; Linux forces `SIGSEGV`
+/// (`signal_fault`, `arm64_notify_segfault`), which neither ignoring nor
+/// blocking survives.
 #[test]
-fn rt_sigreturn_takes_a_stack_pointer_at_the_top_of_the_address_space() {
+fn rt_sigreturn_without_a_frame_is_a_forced_sigsegv() {
     for cfg in [X64, A64] {
-        for sp in [HUGE, HUGE - 0x80, HUGE - 0x130, HUGE - 0x1100, 8] {
+        for sp in [HUGE, HUGE - 0x80, HUGE - 0x130, HUGE - 0x1100, 8, HOLE] {
             let r = ran(cfg, &[sys(cfg, "RtSigreturn", [0; 6]).sp(sp)]);
-            assert_eq!(r.exited, Some(0), "{sp:#x}");
+            assert_eq!(r.exited, Some(KILLED_BY_SIGSEGV), "{sp:#x}");
         }
+        // Ignored: rt_sigaction(SIGSEGV, {SIG_IGN}).
+        let ignore = sys(cfg, "RtSigaction", [11, SCRATCH, 0, 8, 0, 0]).poke(
+            SCRATCH,
+            &[1u64.to_le_bytes(), [0; 8], [0; 8], [0; 8]].concat(),
+        );
+        let r = ran(cfg, &[ignore, sys(cfg, "RtSigreturn", [0; 6]).sp(HOLE)]);
+        assert_eq!(r.exited, Some(KILLED_BY_SIGSEGV), "ignored: {r:?}");
+        // Blocked: rt_sigprocmask(SIG_BLOCK, {SIGSEGV}).
+        let block = sys(cfg, "RtSigprocmask", [0, SCRATCH, 0, 8, 0, 0])
+            .poke(SCRATCH, &(1u64 << 10).to_le_bytes());
+        let r = ran(cfg, &[block, sys(cfg, "RtSigreturn", [0; 6]).sp(HOLE)]);
+        assert_eq!(r.exited, Some(KILLED_BY_SIGSEGV), "blocked: {r:?}");
+        // A frame that can be read and holds nothing: zeros are registers
+        // like any others on x86-64 (the return is taken, to address 0),
+        // and on arm64 a frame with no `fpsimd_context` is no frame
+        // (`restore_sigframe`'s EINVAL).
+        let zeros = ran(cfg, &[sys(cfg, "RtSigreturn", [0; 6]).sp(SCRATCH + 0x1000)]);
+        let want = if cfg.arch == Arch::Aarch64 {
+            KILLED_BY_SIGSEGV
+        } else {
+            0
+        };
+        assert_eq!(zeros.exited, Some(want), "{zeros:?}");
     }
+    // An arm64 stack pointer is 16-aligned, or it is no frame's.
+    let r = ran(A64, &[sys(A64, "RtSigreturn", [0; 6]).sp(SCRATCH + 0x1008)]);
+    assert_eq!(r.exited, Some(KILLED_BY_SIGSEGV), "{r:?}");
 }
 
 const E2BIG: i64 = -7;
