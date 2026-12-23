@@ -260,7 +260,10 @@ the ID registers the guest reads (`MIDR`, `ID_AA64PFR0/ISAR0/ISAR1/MMFR2`),
 compared field by field (the signed `FP`/`AdvSIMD` as signed; the exception
 level fields and `MIDR` don't count), and a refusal names the fields
 (`ID_AA64ISAR0_EL1.AES = 2 (have 0)`). `NIXVM_CPU=baseline` limits AArch64 guests on
-both rsemu and HVF to FP, Advanced SIMD, CRC32 and LSE for migration.
+both rsemu and HVF to FP, Advanced SIMD and CRC32 for migration. (LSE was in
+it until rsemu's core was found to lack `CASP`: a guest isn't told of LSE
+there, and a snapshot of one that was restores on HVF only, refused on rsemu
+as `ID_AA64ISAR0_EL1.Atomic = 2 (have 0)`.)
 On x86, rsemu reports its own CPUID, including RDRAND, RDTSCP and
 XSAVE variants. A KVM destination using the narrower baseline can
 therefore refuse a snapshot taken on rsemu.

@@ -69,7 +69,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rsemu_core::exec::{Exit as CoreExit, ExitMask, ExitReason, ExitingCore};
 use rsemu_core::sched::Budget;
-use rsemu_cpu_arm::a64::isa::Nzcv;
+use rsemu_cpu_arm::a64::isa::{self, Nzcv};
 use rsemu_cpu_arm::a64::sysreg::{El, SysRegs};
 use rsemu_cpu_arm::a64::{Config, Cpu, pac};
 
@@ -92,8 +92,10 @@ const CHUNK: u64 = 1 << 15;
 const MAX_TICKS: u64 = 100_000_000;
 
 /// `SCTLR_EL1`: the `RES1` bits, `M` (the MMU walks nixvm's tables), `C`/`I`,
-/// `SA0` (EL0 SP alignment checks, as Linux), and what Linux lets EL0 do:
-/// `DZE`, `UCT` (`CTR_EL0`), `UCI` (cache maintenance by VA, which JITs and
+/// `SA0` (EL0 SP alignment checks, as Linux), and what Linux and XNU let EL0
+/// do: `DZE` (`DC ZVA`, which glibc's and Apple's `memset` zero with;
+/// `DCZID_EL0` then reads the core's block size, 64 bytes, with `DZP`
+/// clear), `UCT` (`CTR_EL0`), `UCI` (cache maintenance by VA, which JITs and
 /// `__clear_cache` use). `nTWI`/`nTWE` stay clear so a `WFI` traps rather
 /// than stalling a core no interrupt will ever wake.
 const SCTLR_EL1: u64 = 0x30D0_0800 // RES1
@@ -317,12 +319,34 @@ pub(crate) fn features() -> CpuFeatures {
     told(&part())
 }
 
+/// `casp x0, x1, x2, x3, [x27]`: the 64-bit pair form of FEAT_LSE's
+/// compare-and-swap (`0 sz 001000 0 L 1 Rs o0 11111 Rn Rt`), the one a
+/// 16-byte compare-and-swap is made of.
+const CASP: u32 = 0x4820_7F62;
+
+/// Whether a core with `features` has all of FEAT_LSE, the `CASP` family
+/// included: what its own decoder says of [`CASP`].
+fn lse_is_whole(features: isa::Features) -> bool {
+    isa::decode(CASP, features).is_some()
+}
+
 /// What a guest reads of `cfg`: its ID registers, and the hardware
 /// capabilities they stand for.
+///
+/// `ID_AA64ISAR0_EL1.Atomic` says FEAT_LSE, and FEAT_LSE has `CASP`. A core
+/// with the rest of it and no `CASP` is told of as one without: a program
+/// that asks (`HWCAP_ATOMICS`: libgcc's outline atomics, libatomic's 16-byte
+/// compare-and-swap) then uses the exclusives, where told otherwise it would
+/// reach an instruction the core doesn't have. One built for Armv8.1 that
+/// doesn't ask runs its other LSE instructions all the same.
 fn told(cfg: &Config) -> CpuFeatures {
+    let mut isar0 = cfg.id_aa64isar0();
+    if !lse_is_whole(cfg.features) {
+        isar0 &= !(0xf << 20);
+    }
     CpuFeatures {
         id_aa64isar1: cfg.id_aa64isar1(),
-        ..CpuFeatures::new(cfg.midr, cfg.id_aa64pfr0(), cfg.id_aa64isar0())
+        ..CpuFeatures::new(cfg.midr, cfg.id_aa64pfr0(), isar0)
     }
 }
 
@@ -1163,6 +1187,78 @@ mod tests {
         );
     }
 
+    /// `DC ZVA` zeroes the 64-byte block an address is in, at EL0
+    /// (`SCTLR_EL1.DZE`), and `DCZID_EL0` says so: block size 4 (16 words),
+    /// not prohibited. What glibc's `memset` asks before it uses the
+    /// instruction, and what Apple's `bzero` assumes (its commpage and
+    /// `hw.cachelinesize` say 64).
+    #[test]
+    fn dc_zva_zeroes_the_block_dczid_names() {
+        // mrs x3, dczid_el0; movz x1, #DATA>>16, lsl #16; add x1, x1, #72;
+        // dc zva, x1; svc #0
+        let code = [0xD53B_00E3, 0xD2A0_0041, 0x9101_2021, 0xD50B_7421, SVC];
+        let (mut mem, mut vcpu) = guest(&code);
+        mem.write_init(DATA, &[0xAA; 256]).unwrap();
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        assert_eq!(vcpu.reg(3), 4, "DCZID_EL0: 64-byte blocks, DZP clear");
+        let mut block = [0u8; 256];
+        mem.read(DATA, &mut block).unwrap();
+        assert!(block[..64].iter().all(|&b| b == 0xAA), "below the block");
+        assert!(block[64..128].iter().all(|&b| b == 0), "the block");
+        assert!(block[128..].iter().all(|&b| b == 0xAA), "above the block");
+        // It is a store: a read-only page faults as one, on the instruction.
+        let (mut mem, mut vcpu) = guest(&code);
+        mem.write_init(DATA, &[0xAA; 256]).unwrap();
+        mem.protect(DATA, PAGE_SIZE, Prot::READ).unwrap();
+        assert_eq!(
+            run(&mut *vcpu, &mut mem),
+            Exit::MemFault {
+                addr: DATA + 64,
+                write: true
+            }
+        );
+        assert_eq!(vcpu.pc(), CODE + 12, "left on the dc zva");
+        assert_eq!(mem.read_u64(DATA + 64).unwrap(), 0xAAAA_AAAA_AAAA_AAAA);
+    }
+
+    /// The core has FEAT_LSE but for the `CASP` family (rsemu-cpu-arm
+    /// 0.4.17), so a guest isn't told of LSE: no `Atomic` in the
+    /// `ID_AA64ISAR0_EL1` it reads, no `atomics` hwcap. The single-register
+    /// forms run all the same.
+    ///
+    /// When this fails the core has `CASP`, and guests are told of LSE again
+    /// without anything else changing here. Then: give
+    /// `CpuFeatures::BASELINE` its `Atomic` back (features.rs), un-ignore the
+    /// software-CPU tests of tests/darwin/arm64e.rs that name `CASP`, and
+    /// drop the rows in docs/rsemu-parity.md and docs/darwin.md.
+    #[test]
+    fn a_core_without_casp_is_not_told_of_as_one_with_lse() {
+        // movz x27, #DATA>>16, lsl #16; casp x0, x1, x2, x3, [x27]; svc #0
+        let (mut mem, mut vcpu) = guest(&[0xD2A0_005B, CASP, SVC]);
+        assert_eq!(
+            run(&mut *vcpu, &mut mem),
+            Exit::IllegalInstruction { pc: CODE + 4 },
+            "rsemu's AArch64 core has CASP now: see this test's comment"
+        );
+        assert!(!lse_is_whole(part().features));
+        let cpu = told(&part());
+        assert_eq!(part().id_aa64isar0() >> 20 & 0xf, 2, "the core says LSE");
+        assert_eq!(cpu.id_aa64isar0 >> 20 & 0xf, 0, "the guest isn't told");
+        assert_eq!(cpu.hwcaps().0 >> 8 & 1, 0, "no HWCAP_ATOMICS");
+        // CRC32 beside it is untouched.
+        assert_eq!(cpu.id_aa64isar0 >> 16 & 0xf, 1);
+        // mrs x3, id_aa64isar0_el1; svc #0
+        let (mut mem, mut vcpu) = guest(&[0xD538_0603, SVC]);
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        assert_eq!(vcpu.reg(3) >> 20 & 0xf, 0);
+        // movz x1, #DATA>>16, lsl #16; movz x0, #5; ldadd x0, x2, [x1];
+        // ldadd x0, x2, [x1]; svc #0
+        let (mut mem, mut vcpu) = guest(&[0xD2A0_0041, 0xD280_00A0, 0xF820_0022, 0xF820_0022, SVC]);
+        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+        assert_eq!(vcpu.reg(2), 5, "the second ldadd read what the first added");
+        assert_eq!(mem.read_u64(DATA).unwrap(), 10);
+    }
+
     /// A blocked `svc` is rewound by `quiesce` (the pc stays on it, the
     /// trap is forgotten): running again issues it again, in both states.
     #[test]
@@ -1188,7 +1284,13 @@ mod tests {
         assert_eq!(vcpu.reg(4), model.id_aa64pfr0);
         assert_eq!(vcpu.reg(5), model.id_aa64isar1);
         if model != CpuFeatures::BASELINE {
-            assert_eq!(model.id_aa64isar0, part().id_aa64isar0());
+            // The core's, but for `Atomic` while it has no `CASP`.
+            let atomic = if lse_is_whole(part().features) {
+                0
+            } else {
+                0xf << 20
+            };
+            assert_eq!(model.id_aa64isar0, part().id_aa64isar0() & !atomic);
             assert_eq!(model.id_aa64isar1, part().id_aa64isar1());
             let (hwcap, _) = model.hwcaps();
             // paca and pacg among them: a program told of them gets keys.

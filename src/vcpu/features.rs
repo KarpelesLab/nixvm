@@ -158,13 +158,17 @@ impl CpuFeatures {
         x86: X86Cpuid::INTERP,
     };
 
-    /// Portable ARM model for migrations between rsemu and HVF.
+    /// Portable ARM model for migrations between rsemu and HVF: what both
+    /// execute. No LSE (`Atomic`), which it had while rsemu's core was taken
+    /// to have all of it: the core lacks the `CASP` family, so a guest told
+    /// of LSE on a Mac's CPU can't go on there (a snapshot of one is
+    /// refused by that name on rsemu, and restores on HVF).
     pub const BASELINE: Self = Self {
         midr: Self::INTERP.midr,
         // `EL0`=`EL1`=1, `FP`=`AdvSIMD`=0 (present, no half precision).
         id_aa64pfr0: 0x11,
-        // `CRC32`=1, `Atomic`=2.
-        id_aa64isar0: 1 << 16 | 2 << 20,
+        // `CRC32`=1.
+        id_aa64isar0: 1 << 16,
         id_aa64isar1: 0,
         id_aa64mmfr2: 0,
         x86: X86Cpuid::INTERP,
@@ -754,9 +758,10 @@ pub(crate) mod tests {
             assert!(m.iter().any(|x| x == f), "{f} in {m:?}");
         }
         assert!(
-            !m.iter()
-                .any(|x| x.contains("CRC32") || x.contains("Atomic"))
+            m.iter()
+                .any(|x| x == "ID_AA64ISAR0_EL1.Atomic = 2 (have 0)")
         );
+        assert!(!m.iter().any(|x| x.contains("CRC32")));
         // `FP` is signed: none at all (0xf) is less than the base (0).
         let no_fp = CpuFeatures::new(0, 0xff_0011, 0);
         assert_eq!(aarch64_missing(&no_fp, &base), Vec::<String>::new());
@@ -766,7 +771,6 @@ pub(crate) mod tests {
                 "ID_AA64PFR0_EL1.FP = 0 (have -1)",
                 "ID_AA64PFR0_EL1.AdvSIMD = 0 (have -1)",
                 "ID_AA64ISAR0_EL1.CRC32 = 1 (have 0)",
-                "ID_AA64ISAR0_EL1.Atomic = 2 (have 0)",
             ]
         );
     }
