@@ -710,6 +710,98 @@ fn the_programs_made_load() {
     }
 }
 
+// ---- what the fuzzers found, in ELF files ---------------------------------------------------
+//
+// One test for each finding: a program made as the fuzzers make them, with
+// the numbers that lie set by name.
+
+/// A 64-bit number of program header `i` of a 64-bit ELF file: its offset
+/// (8), address (16), size in the file (32) or in memory (40).
+fn ph64(f: &mut Image, i: usize, field: usize, v: u64) {
+    let at = 64 + i * 56 + field;
+    f.write(
+        Field {
+            at,
+            width: 8,
+            big: false,
+        },
+        v,
+    );
+}
+
+const P_OFFSET: usize = 8;
+const P_VADDR: usize = 16;
+const P_FILESZ: usize = 32;
+const P_MEMSZ: usize = 40;
+
+/// A PIE of x86-64 without an interpreter: its headers are two `PT_LOAD`
+/// (0 and 1) and its `PT_DYNAMIC` (2).
+fn pie() -> Image {
+    let kind = ElfKind {
+        arch: Arch::X86_64,
+        class32: false,
+        pie: true,
+        interp: false,
+    };
+    elf(kind, 0)
+}
+
+/// `PT_INTERP`'s offset and size were added to find the name: a pair that
+/// wraps panicked every `execve` of the file.
+#[test]
+fn an_interpreter_name_whose_place_wraps_is_no_name() {
+    let kind = ElfKind {
+        arch: Arch::X86_64,
+        class32: false,
+        pie: false,
+        interp: true,
+    };
+    // Its first header is PT_INTERP.
+    let mut f = elf(kind, 0);
+    assert_eq!(loader::interp_path(&f.bytes).as_deref(), Some(INTERP));
+    for (offset, size) in [(u64::MAX, 12), (0x3c0, u64::MAX), (u64::MAX - 5, 6)] {
+        ph64(&mut f, 0, P_OFFSET, offset);
+        ph64(&mut f, 0, P_FILESZ, size);
+        assert_eq!(loader::interp_path(&f.bytes), None, "{offset:#x} {size:#x}");
+        elf_load_target(&joined(&f.bytes, &pie().bytes));
+        // Through execve: the file is its own interpreter's name's holder.
+        elf_exec_target(&exec_input(0, &[f.bytes.clone(), pie().bytes]));
+    }
+}
+
+/// A static PIE's relocations are read from its `PT_DYNAMIC`: one at the
+/// end of the file's offsets overflowed the walk over it, and a table in a
+/// segment whose end or whose place in the file wraps the lookup of where
+/// the table is.
+#[test]
+fn a_dynamic_section_or_relocation_table_that_wraps_is_not_followed() {
+    assert!(loader::load_static(&mut space(Arch::X86_64), &pie().bytes, &spec()).is_ok());
+    // PT_DYNAMIC, of no bytes, at the last offsets there are.
+    let mut f = pie();
+    ph64(&mut f, 2, P_OFFSET, u64::MAX - 5);
+    ph64(&mut f, 2, P_FILESZ, 0);
+    assert!(loader::load_static(&mut space(Arch::X86_64), &f.bytes, &spec()).is_ok());
+    elf_load_target(&joined(&f.bytes, &[]));
+    // DT_RELA (the dynamic section's first entry, its value at 0x408) in a
+    // segment that isn't mapped (no size in memory) and ends past the end
+    // of the address space...
+    let mut f = pie();
+    ph64(&mut f, 0, P_MEMSZ, 0);
+    ph64(&mut f, 0, P_VADDR, u64::MAX - 0xff);
+    f.bytes[0x408..0x410].copy_from_slice(&(u64::MAX - 0x10).to_le_bytes());
+    let _ = loader::load_static(&mut space(Arch::X86_64), &f.bytes, &spec());
+    elf_load_target(&joined(&f.bytes, &[]));
+    // ... and in one whose bytes are past the end of the file's offsets.
+    let mut f = pie();
+    ph64(&mut f, 0, P_MEMSZ, 0);
+    ph64(&mut f, 0, P_VADDR, 0x5000);
+    ph64(&mut f, 0, P_OFFSET, u64::MAX - 1);
+    f.bytes[0x408..0x410].copy_from_slice(&0x5010u64.to_le_bytes());
+    let e = loader::load_static(&mut space(Arch::X86_64), &f.bytes, &spec()).unwrap_err();
+    assert!(e.to_string().contains("DT_RELA"), "{e}");
+    elf_load_target(&joined(&f.bytes, &[]));
+}
+
 // ---- Mach-O -------------------------------------------------------------------------------
 
 #[cfg(feature = "darwin")]

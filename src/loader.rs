@@ -560,8 +560,8 @@ pub fn interp_path(elf: &[u8]) -> Option<String> {
     for i in 0..ehdr.phnum {
         let ph = ehdr.phdr(elf, i).ok()?;
         if ph.p_type == PT_INTERP {
-            let start = ph.offset as usize;
-            let end = start + ph.filesz as usize;
+            let start = usize::try_from(ph.offset).ok()?;
+            let end = start.checked_add(usize::try_from(ph.filesz).ok()?)?;
             let bytes = elf.get(start..end)?;
             let path = bytes.split(|&b| b == 0).next()?;
             return Some(String::from_utf8_lossy(path).into_owned());
@@ -724,7 +724,7 @@ fn apply_relative_relocations(
         .checked_add(dyn_ph.filesz as usize)
         .ok_or(LoadError::Malformed("PT_DYNAMIC size overflow"))?;
     let mut off = dyn_start;
-    while off + DYN_LEN <= dyn_end {
+    while off.checked_add(DYN_LEN).is_some_and(|end| end <= dyn_end) {
         let tag = read_u64(elf, off)?;
         let val = read_u64(elf, off + 8)?;
         match tag {
@@ -817,8 +817,8 @@ fn apply_relative_relocations(
 /// segment that covers it, or `None` if no segment's file-backed range does.
 fn vaddr_to_file_offset(phdrs: &[Phdr], vaddr: u64) -> Option<u64> {
     phdrs.iter().find_map(|ph| {
-        if ph.p_type == PT_LOAD && vaddr >= ph.vaddr && vaddr < ph.vaddr + ph.filesz {
-            Some(ph.offset + (vaddr - ph.vaddr))
+        if ph.p_type == PT_LOAD && vaddr >= ph.vaddr && vaddr - ph.vaddr < ph.filesz {
+            ph.offset.checked_add(vaddr - ph.vaddr)
         } else {
             None
         }
