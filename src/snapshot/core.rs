@@ -25,9 +25,18 @@
 //! pc on the `syscall` instruction, the call's number and arguments in its
 //! registers (that is how a snapshot keeps it).
 //!
+//! A 32-bit ARM process's core is the one Linux/arm64 writes for a 32-bit
+//! task (its `user_aarch32_view`, which is `arch/arm`'s layout): `EM_ARM`,
+//! `NT_PRSTATUS` with `r0`–`r15`, the `CPSR` and `orig_r0`, and `NT_ARM_VFP`
+//! (`d0`–`d31`, `FPSCR`), with no `NT_PRFPREG` (that is the FPA's, which no
+//! such task has). Its thread pointer is in no note of Linux's core; here
+//! each thread also gets the `NT_ARM_TLS` note ptrace reads it by (4 bytes:
+//! `TPIDRURO`, what `set_tls` set), which a reader that doesn't know it
+//! skips.
+//!
 //! What can't be written rightly is refused by name ([`CoreError`]): a
-//! process that has exited, a 32-bit ARM one, CPU state beyond AVX, a
-//! live-update handoff (whose pages aren't in the stream).
+//! process that has exited, CPU state beyond AVX, a live-update handoff
+//! (whose pages aren't in the stream).
 
 use super::{SnapshotError, container, image as img, kind, rec, report};
 use std::collections::HashMap;
@@ -55,6 +64,7 @@ const NT_PRXFPREG: u32 = 0x46e6_2b7f;
 const NT_386_TLS: u32 = 0x200;
 const NT_X86_XSTATE: u32 = 0x202;
 const NT_X86_XSAVE_LAYOUT: u32 = 0x205;
+const NT_ARM_VFP: u32 = 0x400;
 const NT_ARM_TLS: u32 = 0x401;
 /// `struct user_pac_mask`: the bits of a signed pointer its code is in
 /// (data pointers', then instruction pointers'), which a debugger strips
@@ -244,12 +254,14 @@ enum Machine {
     X86_64,
     I386,
     Aarch64,
+    /// A 32-bit ARM process of an aarch64 machine.
+    Arm,
 }
 
 impl Machine {
     /// 64-bit (`ELFCLASS64`, 8-byte `long`s in the notes).
     fn wide(self) -> bool {
-        self != Self::I386
+        !matches!(self, Self::I386 | Self::Arm)
     }
 
     fn e_machine(self) -> u16 {
@@ -257,6 +269,7 @@ impl Machine {
             Self::X86_64 => 62,
             Self::I386 => 3,
             Self::Aarch64 => 183,
+            Self::Arm => 40,
         }
     }
 
@@ -265,6 +278,7 @@ impl Machine {
             Self::X86_64 => "x86_64",
             Self::I386 => "i386",
             Self::Aarch64 => "aarch64",
+            Self::Arm => "arm",
         }
     }
 }
@@ -572,6 +586,10 @@ struct Sig {
     uid: u32,
 }
 
+/// The `CPSR`'s mode field, and User mode in it.
+const CPSR_MODE: u32 = 0x1f;
+const CPSR_MODE_USER: u32 = 0x10;
+
 /// The general registers of `t`, as `elf_gregset_t` has them.
 fn gregs(m: Machine, t: &img::TaskImage, b: &mut Buf) -> Result<(), CoreError> {
     let c = &t.cpu;
@@ -586,6 +604,22 @@ fn gregs(m: Machine, t: &img::TaskImage, b: &mut Buf) -> Result<(), CoreError> {
         b.u64(c.sp);
         b.u64(c.pc);
         b.u64(c.pstate);
+        return Ok(());
+    }
+    if m == Machine::Arm {
+        if c.x.len() != 15 {
+            return Err(corrupt("32-bit ARM registers of the wrong shape"));
+        }
+        // `struct pt_regs` (`uregs[18]`): r0-r14, the pc (its Thumb bit is
+        // the CPSR's `T`), the CPSR (a process's mode is User), and
+        // `orig_r0`, -1 outside a system call (a thread waiting in one is
+        // back on its `svc`, about to make it).
+        for &v in &c.x {
+            b.u32(v as u32);
+        }
+        b.u32(c.pc as u32 & !1);
+        b.u32((c.pstate as u32 & !CPSR_MODE) | CPSR_MODE_USER);
+        b.u32(u32::MAX);
         return Ok(());
     }
     let (Ok(g), Ok(s)) = (
@@ -920,6 +954,29 @@ fn a64_fp_notes(t: &img::TaskImage) -> Result<(Vec<u8>, bool), CoreError> {
     Ok((out, !f.is_empty()))
 }
 
+/// A 32-bit ARM thread's `NT_ARM_VFP` (`struct user_vfp` without its
+/// padding: `d0`–`d31`, `FPSCR`) and `NT_ARM_TLS` (the value `set_tls`
+/// set, as ptrace gives it). There is no `NT_PRFPREG` (`pr_fpvalid` is 0, as
+/// in Linux/arm64's core of a 32-bit task).
+fn arm_fp_notes(t: &img::TaskImage) -> Result<(Vec<u8>, bool), CoreError> {
+    let mut out = Vec::new();
+    // A snapshot's is the signal frame's payload: the note's own layout.
+    let f = &t.cpu.fpsimd.0;
+    if !f.is_empty() {
+        if f.len() != 32 * 8 + 4 {
+            return Err(corrupt("32-bit ARM FP registers of the wrong shape"));
+        }
+        note(&mut out, "LINUX", NT_ARM_VFP, f);
+    }
+    note(
+        &mut out,
+        "LINUX",
+        NT_ARM_TLS,
+        &(t.fs_base as u32).to_le_bytes(),
+    );
+    Ok((out, false))
+}
+
 /// The value of `key` in an auxiliary vector of `long`s.
 fn auxv_get(auxv: &[u8], wide: bool, key: u64) -> Option<u64> {
     let w = if wide { 8 } else { 4 };
@@ -1014,11 +1071,7 @@ impl<'a> Target<'a> {
             "x86_64" if space.ia32 => Machine::I386,
             "x86_64" => Machine::X86_64,
             "aarch64" => Machine::Aarch64,
-            "arm" => {
-                return Err(unsupported(
-                    "it is a 32-bit ARM process, and 32-bit ARM cores aren't written",
-                ));
-            }
+            "arm" => Machine::Arm,
             other => {
                 return Err(unsupported(format!("its registers are {other}'s")));
             }
@@ -1331,6 +1384,8 @@ pub fn write_core<R: Read + Seek, W: Write + Seek>(
     for (n, th) in t.threads.iter().enumerate() {
         let (fp, fpvalid) = if m == Machine::Aarch64 {
             a64_fp_notes(th)?
+        } else if m == Machine::Arm {
+            arm_fp_notes(th)?
         } else {
             let (fp, valid, avx) = x86_fp_notes(m, th, xcr0)?;
             xsave_layout |= avx;
@@ -1997,14 +2052,14 @@ mod tests {
         assert!(matches!(e, CoreError::NoProcess(_)), "{e}");
         assert!(msg(e).contains("process 2 has exited"));
 
-        // A 32-bit ARM process.
+        // Registers of a machine no core is written for.
         let mut s = crashed();
         for t in s.machine.tasks.iter_mut().filter(|t| t.tgid == 2) {
-            t.cpu.arch = "arm".into();
+            t.cpu.arch = "riscv64".into();
         }
         let e = refused(&s, &CoreOptions::new());
         assert!(matches!(e, CoreError::Unsupported(_)), "{e}");
-        assert!(msg(e).contains("32-bit ARM"));
+        assert!(msg(e).contains("its registers are riscv64's"));
 
         // CPU state the notes have no place for.
         let mut s = crashed();
@@ -2134,6 +2189,95 @@ mod tests {
         );
         assert_eq!(u32_at(tls, 12), 0x51, "32-bit, pages, usable");
         assert_eq!(u32_at(tls, 16 + 12), 0x28, "an empty one");
+    }
+
+    /// Linux/arm64's core of a 32-bit task (`user_aarch32_view`): a 32-bit
+    /// `EM_ARM` file, `struct pt_regs` in a 148-byte `NT_PRSTATUS`,
+    /// `NT_ARM_VFP`, no `NT_PRFPREG`.
+    #[test]
+    fn a_32_bit_arm_process_gets_arms_notes() {
+        let mut s = crashed();
+        s.manifest.arch = "aarch64".into();
+        s.memory = None;
+        s.obj_pages.clear();
+        s.pages.retain(|p| p.addr < LIB);
+        let space = s.machine.spaces[1].as_mut().unwrap();
+        space.arm32 = true;
+        space.vdso = Bytes(Vec::new());
+        space.regions.truncate(2);
+        // The `[vectors]` page, the last of a 32-bit address space.
+        space.regions.push(region(0xffff_0000, 1, 5));
+        s.pages.push(pages(1, 0xffff_0000, b"V"));
+        for t in s.machine.tasks.iter_mut().filter(|t| t.tgid == 2) {
+            t.auxv = Bytes(Vec::new());
+            let mut vfp = vec![0u8; 260];
+            vfp[7 * 8..][..8].copy_from_slice(&0x4142_4344_4546_4748u64.to_le_bytes());
+            vfp[256..].copy_from_slice(&0x6000_0010u32.to_le_bytes()); // FPSCR
+            t.cpu = CpuImage {
+                arch: "arm".into(),
+                x: (0..15).map(|r| 0x300 + r).collect(),
+                sp: 0x30d,
+                pc: 0x1000 * t.pid as u64,
+                // Carry, Thumb; the mode is the core's to say.
+                pstate: 0x2000_0020,
+                fpsimd: Bytes(vfp),
+                tpidr: 0x99,
+                ..CpuImage::default()
+            };
+        }
+        let (info, elf) = s.core(&CoreOptions::new()).unwrap();
+        assert_eq!(info.machine, "arm");
+        assert!(!elf.wide);
+        assert_eq!(elf.machine, 40);
+        assert_eq!(elf.at(HEAP + PAGE), Some(b'A'));
+        assert_eq!(elf.at(0xffff_0fff), Some(b'V'));
+        assert_eq!(
+            elf.note_types(),
+            [
+                NT_PRSTATUS,
+                NT_PRPSINFO,
+                NT_SIGINFO,
+                NT_ARM_VFP,
+                NT_ARM_TLS,
+                NT_PRSTATUS,
+                NT_ARM_VFP,
+                NT_ARM_TLS
+            ]
+        );
+        assert!(
+            elf.notes
+                .iter()
+                .all(|n| (n.0 == "LINUX") == matches!(n.1, NT_ARM_VFP | NT_ARM_TLS)),
+            "the notes' owners"
+        );
+        let st = elf.note(NT_PRSTATUS);
+        assert_eq!(st.len(), 148);
+        // `pr_pid`, then `uregs`: r0, r13, r14, the pc, the CPSR, `orig_r0`.
+        let reg = |i: usize| u32_at(st, 72 + 4 * i);
+        assert_eq!(u32_at(st, 24), 3);
+        assert_eq!(
+            (reg(0), reg(13), reg(14), reg(15), reg(16), reg(17)),
+            (0x300, 0x30d, 0x30e, 0x3000, 0x2000_0030, u32::MAX)
+        );
+        assert_eq!(u32_at(st, 144), 0, "pr_fpvalid: there is no NT_PRFPREG");
+        assert_eq!(elf.note(NT_PRPSINFO).len(), 124);
+        assert_eq!(u32_at(elf.note(NT_SIGINFO), 12), 0x1234);
+        let vfp = elf.note(NT_ARM_VFP);
+        assert_eq!(vfp.len(), 260);
+        assert_eq!(u64_at(vfp, 7 * 8), 0x4142_4344_4546_4748);
+        assert_eq!(u32_at(vfp, 256), 0x6000_0010);
+        // What `set_tls` set (`TPIDRURO`), not `TPIDRURW`.
+        assert_eq!(elf.note(NT_ARM_TLS), 0x7003u32.to_le_bytes());
+
+        // Registers that aren't an ARM task's.
+        for t in s.machine.tasks.iter_mut().filter(|t| t.tgid == 2) {
+            t.cpu.x.push(0);
+        }
+        let e = s.core(&CoreOptions::new()).map(|_| ()).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("32-bit ARM registers of the wrong shape")
+        );
     }
 
     #[test]

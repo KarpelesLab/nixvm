@@ -930,6 +930,9 @@ enum Guest {
     /// x86-64 linked against the host's shared libc, which it maps from a
     /// root directory made of the host's libraries.
     Dynamic,
+    /// Static, armv7 (hard-float, Thumb-2): a 32-bit program of the aarch64
+    /// software CPU.
+    Arm,
 }
 
 impl Guest {
@@ -939,8 +942,93 @@ impl Guest {
             Self::I386 => "crash_32",
             Self::Aarch64 => "crash_a64",
             Self::Dynamic => "crash_dyn",
+            Self::Arm => "crash_arm",
         }
     }
+}
+
+/// How to build a static armv7 program (hard-float, Thumb-2, VFPv3-D16, as
+/// Alpine builds them): the compiler, what goes before the sources and what
+/// goes after. `NIXVM_ARM_CC` or `arm-linux-gnueabihf-gcc` when there is
+/// one, else a clang that links with lld (`NIXVM_ARM_CLANG`, `clang`, the
+/// newest `/usr/lib/llvm/*/bin/clang`) over Alpine's armv7 musl
+/// (`scripts/alpine-arm-sysroot.py`: fetched once into the target
+/// directory); `Err` says what is missing.
+fn arm_toolchain() -> Result<(String, Vec<String>, Vec<String>), String> {
+    let runs = |cc: &str| {
+        Command::new(cc)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let flags = [
+        "-march=armv7-a",
+        "-mthumb",
+        "-mfpu=vfpv3-d16",
+        "-mfloat-abi=hard",
+    ]
+    .map(String::from);
+    let gcc = std::env::var("NIXVM_ARM_CC")
+        .ok()
+        .into_iter()
+        .chain(["arm-linux-gnueabihf-gcc".into()])
+        .find(|cc| runs(cc));
+    if let Some(cc) = gcc {
+        return Ok((cc, flags.to_vec(), Vec::new()));
+    }
+    let mut clangs: Vec<String> = std::env::var("NIXVM_ARM_CLANG").ok().into_iter().collect();
+    if runs("ld.lld") {
+        clangs.push("clang".into());
+        let mut llvm: Vec<(u32, PathBuf)> = std::fs::read_dir("/usr/lib/llvm")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let v = e.file_name().to_str()?.parse().ok()?;
+                Some((v, e.path().join("bin/clang")))
+            })
+            .collect();
+        llvm.sort();
+        clangs.extend(llvm.into_iter().rev().map(|(_, p)| p.display().to_string()));
+    }
+    let clang = clangs
+        .into_iter()
+        .find(|cc| runs(cc))
+        .ok_or("no ARM cross compiler or clang with lld")?;
+    let sysroot = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alpine-armv7-sysroot");
+    let made = Command::new("python3")
+        .arg("-I")
+        .arg("scripts/alpine-arm-sysroot.py")
+        .arg(&sysroot)
+        .output()
+        .map_err(|e| format!("no armv7 musl sysroot: {e}"))?;
+    if !made.status.success() {
+        return Err(format!(
+            "no armv7 musl sysroot: {}",
+            String::from_utf8_lossy(&made.stderr)
+        ));
+    }
+    let lib = sysroot.join("usr/lib");
+    let in_lib = |name: &str| lib.join(name).display().to_string();
+    let mut pre: Vec<String> = [
+        "--target=armv7-alpine-linux-musleabihf",
+        "-fuse-ld=lld",
+        "-nostdlib",
+    ]
+    .map(String::from)
+    .to_vec();
+    pre.extend(flags);
+    pre.extend([
+        format!("--sysroot={}", sysroot.display()),
+        in_lib("crt1.o"),
+        in_lib("crti.o"),
+    ]);
+    let post = vec![
+        "-lc".into(),
+        in_lib("libclang_rt.builtins-armhf.a"),
+        in_lib("crtn.o"),
+    ];
+    Ok((clang, pre, post))
 }
 
 /// Where the crash guests are built (`/work` in the guest).
@@ -953,26 +1041,40 @@ fn crash_dir() -> PathBuf {
 /// The crash guest built as `guest`: the directory it's in; `None` (after
 /// saying why) without the compiler for it.
 fn crash_guest(guest: Guest) -> Option<PathBuf> {
-    static BUILT: [OnceLock<bool>; 4] = [const { OnceLock::new() }; 4];
+    static BUILT: [OnceLock<bool>; 5] = [const { OnceLock::new() }; 5];
     let dir = crash_dir();
     let built = BUILT[guest as usize].get_or_init(|| {
         let aarch64 = std::env::var("NIXVM_AARCH64_CC").ok().into_iter().chain([
             "aarch64-linux-gnu-gcc".to_string(),
             "aarch64-unknown-linux-gnu-gcc".to_string(),
         ]);
-        let (compilers, flags): (Vec<String>, &[&str]) = match guest {
-            Guest::X86_64 => (vec!["gcc".into()], &["-static"]),
-            Guest::I386 => (vec!["gcc".into()], &["-static", "-m32", "-msse2"]),
-            Guest::Aarch64 => (aarch64.collect(), &["-static"]),
-            Guest::Dynamic => (vec!["gcc".into()], &[]),
+        let own = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let mut after = Vec::new();
+        let (compilers, flags): (Vec<String>, Vec<String>) = match guest {
+            Guest::X86_64 => (vec!["gcc".into()], own(&["-static"])),
+            Guest::I386 => (vec!["gcc".into()], own(&["-static", "-m32", "-msse2"])),
+            Guest::Aarch64 => (aarch64.collect(), own(&["-static"])),
+            Guest::Dynamic => (vec!["gcc".into()], Vec::new()),
+            Guest::Arm => match arm_toolchain() {
+                Ok((cc, mut pre, post)) => {
+                    pre.push("-static".into());
+                    after = post;
+                    (vec![cc], pre)
+                }
+                Err(why) => {
+                    eprintln!("skipping: can't build {}: {why}", guest.name());
+                    return false;
+                }
+            },
         };
         let mut why = String::from("no compiler");
         for cc in compilers {
             let out = Command::new(&cc)
-                .args(flags)
+                .args(&flags)
                 .args(["-O0", "-g", "-w", "-pthread", "-o"])
                 .arg(dir.join(guest.name()))
                 .arg("tests/snapshot/crash.c")
+                .args(&after)
                 .output();
             match out {
                 Ok(o) if o.status.success() => return true,
@@ -1046,11 +1148,13 @@ fn tool(program: &str, args: &[&std::ffi::OsStr]) -> Option<String> {
 /// must show the failing thread first, on the faulting instruction, under
 /// `crash_here` ← `middle` ← `middle` ← `outer`, the others in their waits,
 /// and the program's data and vector registers; elfutils' `eu-stack` for
-/// aarch64 (gdb here has no aarch64 target) — or say that none is installed.
-/// `sysroot`: where the guest's libraries are, for a dynamically linked one.
+/// aarch64 and 32-bit ARM (gdb here has no target for either), which must
+/// unwind every thread, the failing one first through the same frames — or
+/// say that none is installed. `sysroot`: where the guest's libraries are,
+/// for a dynamically linked one.
 fn debugger_reads(guest: Guest, exe: &Path, core: &Path, sysroot: Option<&Path>, crash: &str) {
     let os = std::ffi::OsStr::new;
-    if guest == Guest::Aarch64 {
+    if matches!(guest, Guest::Aarch64 | Guest::Arm) {
         let args = [
             os("--core"),
             core.as_os_str(),
@@ -1058,14 +1162,24 @@ fn debugger_reads(guest: Guest, exe: &Path, core: &Path, sysroot: Option<&Path>,
             exe.as_os_str(),
         ];
         let Some(text) = tool("eu-stack", &args) else {
-            eprintln!("skipping: no eu-stack to read the aarch64 core with");
+            eprintln!("skipping: no eu-stack to read the {guest:?} core with");
             return;
         };
         for want in ["crash_here", "middle", "outer", "waiter", "sleeper", "main"] {
             assert!(text.contains(want), "eu-stack: no {want} in\n{text}");
         }
-        let first = text.lines().find(|l| l.starts_with("#0")).unwrap();
-        assert!(first.contains("crash_here"), "{first}");
+        // The failing thread first, and its frames in order.
+        let frames: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.starts_with("#0"))
+            .take_while(|l| l.starts_with('#'))
+            .filter_map(|l| l.split_whitespace().nth(2))
+            .collect();
+        assert_eq!(
+            frames[..4],
+            ["crash_here", "middle", "middle", "outer"],
+            "{text}"
+        );
         assert_eq!(text.lines().filter(|l| l.starts_with("TID ")).count(), 4);
         return;
     }
@@ -1124,9 +1238,44 @@ fn debugger_reads(guest: Guest, exe: &Path, core: &Path, sysroot: Option<&Path>,
     }
 }
 
+/// The notes of a 32-bit ARM core of the crash guest, as elfutils'
+/// `eu-readelf -n` decodes them: the failing thread's registers first, on
+/// the faulting instruction in Thumb state, the fault's address, and the
+/// VFP registers with the pattern the program put in `d7`.
+fn arm_notes_read(core: &Path, f: &nixvm::snapshot::image::FailureImage) {
+    let os = std::ffi::OsStr::new;
+    let Some(text) = tool("eu-readelf", &[os("-n"), core.as_os_str()]) else {
+        eprintln!("skipping: no eu-readelf to read the ARM core's notes with");
+        return;
+    };
+    let first = text.split("PRSTATUS").nth(1).expect("a PRSTATUS note");
+    for want in [
+        format!("pid: {}, ppid: 1,", f.tid),
+        "cursig: 11".into(),
+        "orig_r0: -1, fpvalid: 0".into(),
+        format!("pc:    0x{:08x}", f.pc.unwrap()),
+        // User mode, Thumb.
+        "0030\n".into(),
+    ] {
+        assert!(first.contains(&want), "no {want:?} in{first}");
+    }
+    for want in [
+        "fault address: 0x1234",
+        "260  ARM_VFP",
+        "d7:  0x4142434445464748",
+        "4  ARM_TLS",
+    ] {
+        assert!(text.contains(want), "no {want:?} in\n{text}");
+    }
+    assert_eq!(text.matches("  PRSTATUS").count(), 4, "{text}");
+    assert_eq!(text.matches("  ARM_VFP").count(), 4, "{text}");
+    assert!(!text.contains("FPREGSET"), "{text}");
+}
+
 /// A child process that faults leaves a snapshot of the machine with its
 /// threads still there, taken on the faulting instruction — on KVM (when
-/// there is one), on the software CPU, as an i386 program and on aarch64 —
+/// there is one), on the software CPU, as an i386 program, on aarch64 and
+/// as a 32-bit ARM program there —
 /// while the run itself carries on and succeeds. `snapshot info` says which
 /// process failed and why; the core dump made from it reads in a debugger;
 /// restored, the process faults the same way again.
@@ -1138,6 +1287,7 @@ fn a_crashing_process_leaves_a_snapshot_and_a_core_a_debugger_reads() {
         (Guest::X86_64, true),
         (Guest::I386, false),
         (Guest::Aarch64, false),
+        (Guest::Arm, false),
     ] {
         let Some(dir) = crash_guest(guest) else {
             continue;
@@ -1198,18 +1348,22 @@ fn a_crashing_process_leaves_a_snapshot_and_a_core_a_debugger_reads() {
         let machine = match guest {
             Guest::I386 => "i386",
             Guest::Aarch64 => "aarch64",
+            Guest::Arm => "arm",
             _ => "x86_64",
         };
         assert_eq!(info.machine, machine);
         assert_eq!(std::fs::metadata(&core).unwrap().len(), info.size);
         debugger_reads(guest, &dir.join(name), &core, None, "segv");
+        if guest == Guest::Arm {
+            arm_notes_read(&core, f);
+        }
         // And PID 1's, which was only waiting for it.
         let info = core_of(&snap.path, Some(1), &out.join(format!("{tag}.1.core")));
         assert_eq!((info.pid, info.signal, info.threads.len()), (1, 0, 1));
 
         // Restored on the software CPU, the child faults again where it
         // did, and the parent reports it again.
-        let arch = if guest == Guest::Aarch64 {
+        let arch = if matches!(guest, Guest::Aarch64 | Guest::Arm) {
             nixvm::Arch::Aarch64
         } else {
             nixvm::Arch::X86_64
@@ -1255,7 +1409,7 @@ fn fail_guest(name: &str, guest: Guest) -> Option<(PathBuf, String)> {
         Guest::X86_64 => (vec!["gcc".into()], &["-static"], ""),
         Guest::I386 => (vec!["gcc".into()], &["-static", "-m32", "-msse2"], "_32"),
         Guest::Aarch64 => (aarch64.collect(), &["-static"], "_a64"),
-        Guest::Dynamic => unreachable!("the crash guest's alone"),
+        Guest::Dynamic | Guest::Arm => unreachable!("the crash guest's alone"),
     };
     let exe = format!("{name}{suffix}");
     let mut why = String::from("no compiler");

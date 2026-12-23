@@ -1148,7 +1148,17 @@ snapshot's records:
   `NT_PRXFPREG`, `NT_X86_XSTATE` and `NT_386_TLS`; aarch64 `NT_PRFPREG`
   (`user_fpsimd_state`) and `NT_ARM_TLS`, and for a task with
   pointer-authentication keys `NT_ARM_PAC_MASK` (which a debugger strips
-  signed return addresses with) and `NT_ARM_PAC_ENABLED_KEYS`, not the keys.
+  signed return addresses with) and `NT_ARM_PAC_ENABLED_KEYS`, not the keys;
+  32-bit ARM what Linux/arm64
+  writes for a 32-bit task (its `user_aarch32_view`, which is `arch/arm`'s
+  layout): an `EM_ARM` file, a 148-byte `NT_PRSTATUS` with `struct pt_regs`
+  (`r0`–`r15`, the `CPSR` in User mode with its `T` bit for Thumb code,
+  `orig_r0`), and `NT_ARM_VFP` (`d0`–`d31`, `FPSCR`: 260 bytes), with no
+  `NT_PRFPREG` (that note is the FPA's on ARM, and `pr_fpvalid` is 0).
+  Linux puts an ARM thread's pointer in no note of a core; nixvm adds, for
+  each thread, the `NT_ARM_TLS` note ptrace reads it by (4 bytes:
+  `TPIDRURO`, what `set_tls` set), which a reader that doesn't know it in
+  an ARM core skips.
 * **Memory**: a `PT_LOAD` for each mapping, or each part of one, with the
   pages the snapshot holds — every private page (the program and its
   interpreter, which nixvm loads by copy; heap, stacks, pages the process
@@ -1178,9 +1188,7 @@ snapshot's records:
 
 **Refused, by name** (a core that reads wrongly is worse than none; the
 output file is removed): a process that has exited (a zombie: nothing of
-it is left), a process the snapshot doesn't have, **a 32-bit ARM process**
-(its registers are in the snapshot, but no debugger here reads an ARM core
-to check one against, so none is written), CPU state beyond AVX, a
+it is left), a process the snapshot doesn't have, CPU state beyond AVX, a
 live-update handoff stream (its pages are in shared RAM, not the stream),
 a snapshot with state from a newer nixvm, and a snapshot whose pages don't
 add up for the process.
@@ -1191,7 +1199,17 @@ failing thread first, on the faulting instruction, its backtrace through
 the program's frames, the other threads in their waits, globals, heap and
 `xmm7` as the program left them — and a dynamically linked one through
 libc's frames with `set sysroot`; elfutils' `eu-stack` unwinds every thread
-of the aarch64 core (gdb needs an aarch64 target for that one).
+of the aarch64 core (gdb needs an aarch64 target for that one), and of the
+32-bit ARM core of the same program built as armv7 Thumb-2 code — the
+failing thread first, `crash_here` under `middle`, `middle` and `outer`,
+the others in their waits — while `eu-readelf -n` decodes its notes: each
+thread's registers, the failing one's pc on the faulting instruction, the
+fault's address, and `d7` as the program left it. **No gdb with an ARM
+target has read an ARM core of nixvm's** (the one here is built for x86
+alone), so what gdb makes of it — its unwinding through `.ARM.exidx`, and
+whether it takes the thread pointer from the added `NT_ARM_TLS` note — is
+unchecked; the layout is Linux's, field for field
+(`a_32_bit_arm_process_gets_arms_notes`).
 
 ## 9. The plan: areas and ownership
 
