@@ -6922,7 +6922,7 @@ impl Kernel {
             Sysno::Umask => Self::sys_umask(cx, args[0]),
             // An ext4 session stages filesystem metadata as well as file
             // contents. Flush the whole volume for any file on that disk.
-            Sysno::Fsync | Sysno::Fdatasync | Sysno::Syncfs | Sysno::SyncFileRange => {
+            Sysno::Fsync | Sysno::Fdatasync | Sysno::Syncfs => {
                 match cx.cur.fds.get(args[0] as i32) {
                     None => err(Errno::EBADF),
                     #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
@@ -6934,6 +6934,18 @@ impl Kernel {
                     Some(_) => 0,
                 }
             }
+            // sync_file_range(2) starts, or waits for, the writeback of a
+            // file's pages and promises nothing of what a crash leaves (no
+            // metadata, no journal commit, no flush of the disk's cache:
+            // `fs/sync.c`), so it commits nothing here either: what it would
+            // have written reaches the disk with the next fsync, sync or
+            // unmount. dpkg calls it on every file it unpacks, as a hint,
+            // and a commit of the whole volume for each is what an ext4 disk
+            // spent most of an `apt-get install` on.
+            Sysno::SyncFileRange => match cx.cur.fds.get(args[0] as i32) {
+                None => err(Errno::EBADF),
+                Some(_) => 0,
+            },
             Sysno::Getrandom => self.sys_getrandom(args[0], args[1], args[2], mem),
             // mlock/munlock/mlock2(addr, len[, flags]) and mlockall: nothing is
             // ever paged out, so a lock only matters to RLIMIT_MEMLOCK, which is
