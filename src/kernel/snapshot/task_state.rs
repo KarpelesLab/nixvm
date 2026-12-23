@@ -71,7 +71,8 @@ impl Kernel {
         now: u128,
         rlimits: &mut Vec<(RLimits, img::RLimitsImage)>,
         mut futexes: std::collections::BTreeMap<i32, img::FutexStateImage>,
-    ) -> Option<img::TaskStateImage> {
+        listeners: super::seccomp::Listeners,
+    ) -> Result<Option<img::TaskStateImage>, SnapshotError> {
         let mut filters: Vec<Arc<seccomp::Filter>> = Vec::new();
         let mut tasks = Vec::new();
         let mut caps_dropped = false;
@@ -101,7 +102,11 @@ impl Kernel {
                 }),
             });
             if !i.seccomp.is_off() {
-                x.seccomp = Some(i.seccomp.image(&mut filters));
+                x.seccomp = Some(
+                    i.seccomp
+                        .image(&mut filters, &listeners.set)
+                        .map_err(SnapshotError::Busy)?,
+                );
             }
             x.ptrace = i.ptrace.as_ref().map(|t| {
                 let mut t = t.image();
@@ -136,20 +141,33 @@ impl Kernel {
             .seccomp_logged
             .load(std::sync::atomic::Ordering::Relaxed);
         let seccomp_logged = (logged != seccomp::DEFAULT_LOGGED).then_some(logged);
-        if tasks.is_empty() && itimers.is_empty() && seccomp_logged.is_none() && !caps_dropped {
-            return None;
+        if tasks.is_empty()
+            && itimers.is_empty()
+            && seccomp_logged.is_none()
+            && !caps_dropped
+            && listeners.images.is_empty()
+        {
+            return Ok(None);
         }
         // What an older nixvm would restore wrongly rather than refuse.
-        let newer = tasks
+        let newer = !listeners.images.is_empty()
+            || tasks.iter().any(|t| {
+                t.futex.as_ref().is_some_and(super::futex::beyond_reissue)
+                    || t.seccomp.as_ref().is_some_and(super::seccomp::waits)
+            });
+        let seccomp_filters = filters
             .iter()
-            .any(|t| t.futex.as_ref().is_some_and(super::futex::beyond_reissue));
-        Some(img::TaskStateImage {
+            .map(|f| f.image(&listeners.set))
+            .collect::<Result<_, _>>()
+            .map_err(SnapshotError::Busy)?;
+        Ok(Some(img::TaskStateImage {
             compat: if newer { img::TASK_STATE_COMPAT } else { 1 },
             tasks,
-            seccomp_filters: filters.iter().map(|f| f.image()).collect(),
+            seccomp_filters,
             itimers,
             seccomp_logged,
-        })
+            seccomp_listeners: listeners.images,
+        }))
     }
 
     /// Put a snapshot's task state into the tasks [`Kernel::load_machine`]
@@ -160,6 +178,7 @@ impl Kernel {
         &mut self,
         m: &img::MachineImage,
         ts: Option<&img::TaskStateImage>,
+        listeners: &super::seccomp::Load,
     ) -> Result<(), SnapshotError> {
         let now = poll::now_ns();
         let online = online_mask(self.resources.cpus());
@@ -246,7 +265,7 @@ impl Kernel {
             let filters = ts
                 .seccomp_filters
                 .iter()
-                .map(seccomp::Filter::from_image)
+                .map(|f| seccomp::Filter::from_image(f, listeners.listeners()))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(corrupt)?;
             for x in &ts.tasks {
@@ -290,7 +309,9 @@ impl Kernel {
                     super::futex::restore(&sh.spaces, i, f)?;
                 }
                 if let Some(s) = &x.seccomp {
-                    i.seccomp = seccomp::SeccompState::from_image(s, &filters).map_err(corrupt)?;
+                    i.seccomp =
+                        seccomp::SeccompState::from_image(s, &filters, listeners.listeners())
+                            .map_err(corrupt)?;
                 }
                 if let Some(t) = &x.ptrace {
                     i.ptrace = Some(Box::new(

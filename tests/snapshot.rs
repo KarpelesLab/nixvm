@@ -77,6 +77,7 @@ fn built() -> Option<&'static Path> {
             "snap_fsref",
             "snap_ns",
             "snap_futex",
+            "snap_notify",
         ] {
             let out = Command::new("gcc")
                 .args(["-static", "-O1", "-w", "-pthread", "-o"])
@@ -1098,6 +1099,72 @@ fn futex_waits_of_every_kind_restore() {
     ipc_round_trips("snap_futex", FUTEX_LINES);
 }
 
+/// What `snap_notify` prints after `ready`, as on Linux.
+const NOTIFY_LINES: &str = "A: valid=0 send=0\n\
+     B: recv=0 nr_ok=1 arg=0x2222 distinct=1 send=0\n\
+     C: extra=0\n\
+     S2: recv=0 arg=0x3333 addfd_ok=1 send=0\n\
+     ADDFD: 5 c2 hi\n\
+     L3: recv=0 arg=0x4444 send=0\n\
+     c1: a=111/0 b=-1/77 read=1 x usr1=1 exit=0\n\
+     c2: ret_is_fd=1 write=5 exit=0\n\
+     c3: ret=333 exit=0\n\
+     hup=1 recv=ENOENT\n";
+
+/// Seccomp user-notification listeners (area seccomp) carry on across a
+/// snapshot with everything in flight on them: a notification a supervisor
+/// received and hasn't answered (under `WAIT_KILLABLE_RECV`: a signal sent
+/// after the restore still waits for the answer), one nobody received, a
+/// call let through with `CONTINUE` that blocked (not notified again), a
+/// supervisor blocked in `SECCOMP_IOCTL_NOTIF_RECV`, and a listener
+/// descriptor in flight on a socket; `ADDFD` works on a restored listener,
+/// and it hangs up once its filter's tasks are gone. On every backend,
+/// serial and SMP.
+#[test]
+fn seccomp_user_notification_listeners_restore() {
+    let Some(elf) = program("snap_notify") else {
+        return;
+    };
+    for (name, ncpus) in [("kvm", 1), ("kvm", 2), ("rsemu", 2)] {
+        let Some(b) = backend(name) else { continue };
+        let (code, out) = run_plain(&elf, b, ncpus);
+        assert_eq!(
+            (code, out.split_once("ready\n").map(|t| t.1)),
+            (0, Some(NOTIFY_LINES)),
+            "{name} x{ncpus}"
+        );
+    }
+    // The snapshot holds the three listeners and what's queued on them, at
+    // a level an older nixvm (which would drop them) refuses.
+    for name in backends() {
+        let Some(b) = backend(name) else { continue };
+        let (snap, _) = snapshot_at_ready(&elf, b, 1);
+        let ts = task_state(&snap).expect("a task-state chunk");
+        assert_eq!(ts.compat, 2, "{name}");
+        assert!(ts.seccomp_listeners.iter().all(|l| !l.detached), "{name}");
+        let mut queues: Vec<Vec<u32>> = ts
+            .seccomp_listeners
+            .iter()
+            .map(|l| l.notifs.iter().map(|n| n.state).collect())
+            .collect();
+        queues.sort();
+        // (Received and not answered, then not received.)
+        assert_eq!(queues, [vec![], vec![], vec![1, 0]], "{name}");
+        let named = ts.seccomp_filters.iter().filter_map(|f| f.listener);
+        assert_eq!(named.count(), 3, "{name}");
+        let sec: Vec<_> = ts.tasks.iter().filter_map(|t| t.seccomp.as_ref()).collect();
+        assert_eq!(sec.iter().filter(|s| s.continued).count(), 1, "{name}");
+        let mut waits: Vec<bool> = sec
+            .iter()
+            .filter_map(|s| s.wait.as_ref())
+            .map(|w| w.killable_now)
+            .collect();
+        waits.sort_unstable();
+        assert_eq!(waits, [false, true], "{name}");
+    }
+    ipc_round_trips("snap_notify", NOTIFY_LINES);
+}
+
 /// A machine whose futex waits an older nixvm restores rightly (plain
 /// `FUTEX_WAIT`s on private words) is still written as it reads them.
 #[test]
@@ -1165,9 +1232,9 @@ fn unsupported_state_is_refused_and_the_run_goes_on() {
     );
     assert!(sink.is_empty(), "nothing written");
 
-    // A running guest holding a seccomp user-notification listener: the
-    // request (to stop, even) is refused naming it, and the guest carries on
-    // to its end.
+    // A running guest with a thread parked on a futex word of a shared page
+    // nothing maps any more: the request (to stop, even) is refused naming
+    // it, and the guest carries on to its end.
     let Some(elf) = program("snap_refuse") else {
         return;
     };
@@ -1189,7 +1256,8 @@ fn unsupported_state_is_refused_and_the_run_goes_on() {
                 .request(Box::new(snap.clone()), SnapshotOptions::default(), true)
                 .unwrap_err();
             assert!(
-                matches!(&err, SnapshotError::Unsupported(m) if m.contains("seccomp user-notification listener")),
+                matches!(&err, SnapshotError::Unsupported(m)
+                    if m.contains("a futex wait on shared memory no process maps any more")),
                 "{name}: {err}"
             );
             run.join().unwrap().unwrap()

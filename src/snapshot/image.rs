@@ -573,6 +573,8 @@ record! {
         3 => kind: String,
         /// `file`: its open file description; `pipe-*`: its pipe.
         /// `namespace`: the guest namespace ID, with its kind in `path`.
+        /// `seccomp-notify`: its listener
+        /// (`TaskStateImage::seccomp_listeners`).
         4 => index: u64,
         /// `dir`: its path and `getdents` position.
         5 => path: String,
@@ -1379,8 +1381,9 @@ record! {
 /// The highest [`TaskStateImage`] `compat` understood. Level 2 holds what
 /// an older nixvm would restore wrongly: a task parked in `futex_waitv`, on
 /// a PI futex, or requeued onto a word it didn't name
-/// ([`FutexStateImage`]). A snapshot with none of that is written at
-/// level 1.
+/// ([`FutexStateImage`]); a seccomp user-notification listener
+/// ([`SeccompListenerImage`]) and what tasks wait on there. A snapshot
+/// with none of that is written at level 1.
 pub const TASK_STATE_COMPAT: u32 = 2;
 
 record! {
@@ -1403,6 +1406,10 @@ record! {
         /// `/proc/sys/kernel/seccomp/actions_logged` (`SECCOMP_LOG_*`
         /// bits), if changed.
         4 => seccomp_logged: Option<u32>,
+        /// Seccomp user-notification listeners, by index: what filters,
+        /// `seccomp-notify` descriptors ([`FdImage::index`]) and waiting
+        /// tasks name.
+        5 => seccomp_listeners: Vec<SeccompListenerImage>,
     }
 }
 
@@ -1567,6 +1574,87 @@ record! {
         /// Filters ever attached (`Seccomp_filters:`).
         3 => count: u32,
         4 => synced: u64,
+        /// The notification its blocked call waits on an answer to.
+        5 => wait: Option<SeccompWaitImage>,
+        /// The `SECCOMP_IOCTL_NOTIF_ADDFD` its blocked call waits on:
+        /// the listener and the request's key there.
+        6 => addfd: Option<(u32, u64)>,
+        /// Its blocked call was let through by a supervisor's
+        /// `SECCOMP_USER_NOTIF_FLAG_CONTINUE`: issued again, it isn't
+        /// filtered again.
+        7 => continued: bool,
+    }
+}
+
+record! {
+    /// The notification a task's blocked call waits on.
+    pub struct SeccompWaitImage {
+        /// Index into `TaskStateImage::seccomp_listeners`.
+        1 => listener: u32,
+        /// The notification's id there.
+        2 => id: u64,
+        /// Its filter is `WAIT_KILLABLE_RECV`...
+        3 => killable: bool,
+        /// ... and the supervisor has received it: only a fatal signal
+        /// interrupts the wait.
+        4 => killable_now: bool,
+    }
+}
+
+record! {
+    /// A filter's user-notification listener
+    /// (`SECCOMP_FILTER_FLAG_NEW_LISTENER`): its queue.
+    pub struct SeccompListenerImage {
+        /// The id its next notification gets.
+        1 => next_id: u64,
+        /// The key its next `ADDFD` request gets.
+        2 => next_key: u64,
+        /// `SECCOMP_IOCTL_NOTIF_SET_FLAGS`.
+        3 => flags: u64,
+        /// Its last descriptor was closed.
+        4 => detached: bool,
+        /// Notifications in flight, oldest first.
+        5 => notifs: Vec<SeccompNotifImage>,
+        /// What the `ADDFD`s of notifications that are gone came to, by
+        /// key, for their supervisors to collect.
+        6 => done: Vec<(u64, i64)>,
+    }
+}
+
+record! {
+    /// One notification in flight (`struct seccomp_knotif`).
+    pub struct SeccompNotifImage {
+        1 => id: u64,
+        /// The waiting task.
+        2 => tid: i32,
+        /// Its `struct seccomp_data` (64 bytes).
+        3 => data: Bytes,
+        /// 0: no supervisor has received it; 1: one has; 2: answered.
+        4 => state: u32,
+        /// The answer: `val`, `error`, `flags`.
+        5 => val: i64,
+        6 => error: i32,
+        7 => flags: u32,
+        /// `ADDFD` requests queued for the task, oldest first.
+        8 => addfd: Vec<SeccompAddfdImage>,
+    }
+}
+
+record! {
+    /// One `SECCOMP_IOCTL_NOTIF_ADDFD` request.
+    pub struct SeccompAddfdImage {
+        1 => key: u64,
+        /// The descriptor to install, until the task has taken it (its
+        /// `fd` and `cloexec` unused).
+        2 => file: Option<FdImage>,
+        /// `SECCOMP_ADDFD_FLAG_SETFD`, at `newfd`.
+        3 => setfd: bool,
+        4 => newfd: u32,
+        5 => cloexec: bool,
+        /// `SECCOMP_ADDFD_FLAG_SEND`.
+        6 => send: bool,
+        /// What the ioctl returns, once the task has handled it.
+        7 => ret: Option<i64>,
     }
 }
 
@@ -1578,6 +1666,10 @@ record! {
         1 => prog: Bytes,
         /// `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`.
         2 => wait_killable: bool,
+        /// Its user-notification listener (index into
+        /// `TaskStateImage::seccomp_listeners`), if it was installed with
+        /// `SECCOMP_FILTER_FLAG_NEW_LISTENER`.
+        3 => listener: Option<u32>,
     }
 }
 

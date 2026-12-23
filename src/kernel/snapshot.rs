@@ -22,6 +22,7 @@ pub(crate) mod graphics;
 mod memory;
 mod ns;
 mod ram;
+mod seccomp;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -56,6 +57,7 @@ struct FdCapture {
     pipe_map: BTreeMap<usize, u64>,
     ipc: ipc::Capture,
     graphics: kms::snapshot::Files,
+    seccomp: seccomp::Capture,
 }
 
 impl FdCapture {
@@ -115,6 +117,11 @@ impl FdCapture {
                 kind.file_name().clone_into(&mut f.path);
                 f.index = u64::from(*id);
             }
+            // Its listener (area seccomp).
+            Fd::SeccompNotify(file) => {
+                "seccomp-notify".clone_into(&mut f.kind);
+                f.index = self.seccomp.descriptor(file);
+            }
             other => {
                 if !self.ipc.fd(other, &mut f) {
                     return Err(unsupported(format!("a {other:?} descriptor")));
@@ -140,6 +147,7 @@ struct FdLoad<'a> {
     last_ns_id: u32,
     ipc: ipc::Load,
     graphics: graphics::Load,
+    seccomp: &'a seccomp::Load,
 }
 
 impl FdLoad<'_> {
@@ -198,6 +206,7 @@ impl FdLoad<'_> {
                     ns::pinned(&f.path, f.index, self.last_ns_id)?;
                 Fd::Namespace { kind, id }
             }
+            "seccomp-notify" => self.seccomp.descriptor(f.index)?,
             other => match self.ipc.fd(f)? {
                 Some(fd) => fd,
                 None => {
@@ -1523,11 +1532,12 @@ impl Kernel {
         if p.darwin.is_some() {
             return Some("a Darwin task");
         }
-        // Timers, caps, prctl, seccomp filters, ptrace and debug registers:
-        // `TaskStateImage` (area core, debug, security).
+        // Timers, caps, prctl, seccomp filters (and their user-notification
+        // listeners), ptrace and debug registers: `TaskStateImage` (area
+        // core, debug, security).
         // Futex waits of every kind: the restart record and area futex's
         // `FutexStateImage`.
-        p.seccomp.snapshot_blocker()
+        None
     }
 
     /// Why descriptor `fd` can't be snapshotted yet, if so.
@@ -1554,7 +1564,9 @@ impl Kernel {
             | Fd::PtyMaster(_)
             | Fd::PtySlave(_)
             | Fd::Tty
-            | Fd::Mqueue { .. } => None,
+            | Fd::Mqueue { .. }
+            // Area seccomp's.
+            | Fd::SeccompNotify(_) => None,
             other => Some(format!("a descriptor of kind {other:?}")),
         }
     }
@@ -1751,6 +1763,9 @@ impl Kernel {
             }
             fd_tables[idx as usize] = Some(img::FdTableImage { fds });
         }
+        // Area seccomp: the user-notification listeners, with the
+        // descriptors queued on their notifications (which refer to more).
+        seccomp::capture_tasks(&live, &mut cap)?;
         // Area ipc: the sockets, event descriptors, terminals and queues
         // they refer to (and what's in flight on the sockets).
         // Stop packet delivery while capturing the virtual network. On a
@@ -1794,8 +1809,10 @@ impl Kernel {
             ofd_ids,
             graphics,
             pipe_map,
+            seccomp: listeners,
             ..
         } = cap;
+        let listeners = listeners.finish()?;
         let pipes = {
             let table = self.pipes.lock().unwrap();
             let mut out = vec![None; pipe_map.len()];
@@ -2016,7 +2033,8 @@ impl Kernel {
             });
         }
         let futexes = futex::capture(&sh, &mm_map)?;
-        let task_state = self.task_state_image(&live, now_unix, &mut rlimits, futexes);
+        let task_state =
+            self.task_state_image(&live, now_unix, &mut rlimits, futexes, listeners)?;
         let ns_img = self.capture_ns(&sh, &live, &tables);
         let mut spaces_out = vec![None; mm_map.len()];
         let mut space_arcs = vec![None; mm_map.len()];
@@ -3096,6 +3114,7 @@ impl Kernel {
                 manifest.clock.monotonic_ns,
             ));
         let video = graphics::restore(&kernel, video, &objs)?;
+        let listeners = seccomp::Load::new(task_state.as_ref())?;
         kernel.load_machine(
             &machine,
             spaces,
@@ -3104,8 +3123,9 @@ impl Kernel {
             files_img.as_ref(),
             last_ns_id,
             video,
+            (task_state.as_ref(), &listeners),
         )?;
-        kernel.load_task_state(&machine, task_state.as_ref())?;
+        kernel.load_task_state(&machine, task_state.as_ref(), &listeners)?;
         ipc::load_shm(&mut kernel, &machine, shm_frames)?;
         kernel.load_ns(ns_img.as_ref())?;
         kernel.net.get_mut().unwrap().reattach(egress);
@@ -3201,6 +3221,7 @@ impl Kernel {
         files_img: Option<&img::FilesImage>,
         last_ns_id: u32,
         graphics: graphics::Load,
+        (task_state, listeners): (Option<&img::TaskStateImage>, &seccomp::Load),
     ) -> Result<(), SnapshotError> {
         let now_unix = poll::now_ns();
         // Sockets.
@@ -3258,6 +3279,7 @@ impl Kernel {
             last_ns_id,
             ipc: ipc::load_tables(self, m)?,
             graphics,
+            seccomp: listeners,
         };
         graphics::restore_display(self, m, &mut fd_load)?;
         let mut tables: Vec<FdTable> = Vec::new();
@@ -3599,6 +3621,8 @@ impl Kernel {
             Self::restore_space_state(sh, mi);
         }
         ipc::load_sockets(self, m, &lives, &mut |f| fd_load.fd(f))?;
+        // Area seccomp: the descriptors queued on notifications in flight.
+        listeners.load_files(task_state, &mut |f| fd_load.fd(f))?;
         self.attached.restore(m).map_err(corrupt)?;
         Ok(())
     }

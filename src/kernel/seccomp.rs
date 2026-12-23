@@ -225,21 +225,24 @@ impl SeccompState {
         self.continued = false;
     }
 
-    /// What a snapshot can't hold of it yet, if anything: a user-notification
-    /// listener (its supervisor's descriptor and the notifications queued
-    /// on it).
-    pub(super) fn snapshot_blocker(&self) -> Option<&'static str> {
-        let listening = self.filters.iter().any(|f| f.listener.is_some());
-        (listening || self.wait.is_some() || self.addfd.is_some() || self.continued)
-            .then_some("a seccomp user-notification listener")
+    /// The user-notification listeners it names: its filters', and those of
+    /// what its blocked call waits on.
+    pub(super) fn listeners(&self) -> impl Iterator<Item = &Arc<Listener>> {
+        self.filters
+            .iter()
+            .filter_map(|f| f.listener.as_ref())
+            .chain(self.wait.as_ref().map(|w| &w.listener))
+            .chain(self.addfd.as_ref().map(|w| &w.listener))
     }
 
     /// As a snapshot records it: its filters are put in `table` (once each,
-    /// by identity) and named by their index there.
+    /// by identity) and named by their index there, the listeners it waits
+    /// on by theirs in `listeners`.
     pub(super) fn image(
         &self,
         table: &mut Vec<Arc<Filter>>,
-    ) -> crate::snapshot::image::SeccompImage {
+        listeners: &ListenerSet,
+    ) -> Result<crate::snapshot::image::SeccompImage, String> {
         let filters = self
             .filters
             .iter()
@@ -254,19 +257,37 @@ impl SeccompState {
                 n as u32
             })
             .collect();
-        crate::snapshot::image::SeccompImage {
+        let wait = match &self.wait {
+            Some(w) => Some(crate::snapshot::image::SeccompWaitImage {
+                listener: listeners.find(&w.listener)?,
+                id: w.id,
+                killable: w.killable,
+                killable_now: w.killable_now,
+            }),
+            None => None,
+        };
+        let addfd = match &self.addfd {
+            Some(w) => Some((listeners.find(&w.listener)?, w.key)),
+            None => None,
+        };
+        Ok(crate::snapshot::image::SeccompImage {
             mode: u32::from(self.mode),
             filters,
             count: self.count,
             synced: self.synced,
-        }
+            wait,
+            addfd,
+            continued: self.continued,
+        })
     }
 
     /// From a snapshot's record, its filters taken from `table` (made by
-    /// [`Filter::from_image`]).
+    /// [`Filter::from_image`]), what it waits on from `listeners` (made by
+    /// [`Listener::from_image`]).
     pub(super) fn from_image(
         i: &crate::snapshot::image::SeccompImage,
         table: &[Arc<Filter>],
+        listeners: &[Arc<Listener>],
     ) -> Result<Self, String> {
         let mode = match i.mode {
             0 => SECCOMP_MODE_DISABLED,
@@ -284,36 +305,84 @@ impl SeccompState {
                     .ok_or_else(|| "a seccomp filter out of range".to_string())
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let listener = |n: u32| {
+            listeners
+                .get(n as usize)
+                .cloned()
+                .ok_or_else(|| "a seccomp listener out of range".to_string())
+        };
+        let wait = match &i.wait {
+            Some(w) => {
+                let listener = listener(w.listener)?;
+                if !listener
+                    .st
+                    .lock()
+                    .unwrap()
+                    .notifs
+                    .iter()
+                    .any(|n| n.id == w.id)
+                {
+                    return Err("a task waiting on no seccomp notification".into());
+                }
+                Some(NotifWait {
+                    listener,
+                    id: w.id,
+                    killable: w.killable,
+                    killable_now: w.killable_now,
+                })
+            }
+            None => None,
+        };
+        let addfd = match i.addfd {
+            Some((l, key)) => Some(AddfdWait {
+                listener: listener(l)?,
+                key,
+            }),
+            None => None,
+        };
         // (Filter mode with no filters: an exited task's, which dropped them.)
         Ok(Self {
             mode,
             filters,
             count: i.count,
             synced: i.synced,
-            ..Self::default()
+            wait,
+            addfd,
+            continued: i.continued,
         })
     }
 }
 
 impl Filter {
-    /// As a snapshot records it: the program verbatim.
-    pub(super) fn image(&self) -> crate::snapshot::image::SeccompFilterImage {
+    /// As a snapshot records it: the program verbatim, its listener by its
+    /// index in `listeners`.
+    pub(super) fn image(
+        &self,
+        listeners: &ListenerSet,
+    ) -> Result<crate::snapshot::image::SeccompFilterImage, String> {
         let mut prog = Vec::with_capacity(self.prog.len() * 8);
         for i in &self.prog {
             prog.extend_from_slice(&i.code.to_le_bytes());
             prog.extend_from_slice(&[i.jt, i.jf]);
             prog.extend_from_slice(&i.k.to_le_bytes());
         }
-        crate::snapshot::image::SeccompFilterImage {
+        let listener = match &self.listener {
+            Some(l) => Some(listeners.find(l)?),
+            None => None,
+        };
+        Ok(crate::snapshot::image::SeccompFilterImage {
             prog: crate::snapshot::rec::Bytes(prog),
             wait_killable: self.wait_killable,
-        }
+            listener,
+        })
     }
 
     /// From a snapshot's record: the program is checked as an install
-    /// checks it, so a damaged snapshot can't load one that misbehaves.
+    /// checks it, so a damaged snapshot can't load one that misbehaves. Its
+    /// listener is one of `listeners` (made by [`Listener::from_image`]).
     pub(super) fn from_image(
         i: &crate::snapshot::image::SeccompFilterImage,
+        listeners: &[Arc<Listener>],
     ) -> Result<Arc<Self>, String> {
         let raw = &i.prog.0;
         if !raw.len().is_multiple_of(8) {
@@ -331,11 +400,201 @@ impl Filter {
         if !validate(&prog) {
             return Err("a seccomp program that doesn't validate".into());
         }
-        Ok(Arc::new(Self {
+        let listener = match i.listener {
+            Some(n) => Some(
+                listeners
+                    .get(n as usize)
+                    .cloned()
+                    .ok_or("a seccomp filter's listener out of range")?,
+            ),
+            None => None,
+        };
+        let filter = Arc::new(Self {
             prog,
             wait_killable: i.wait_killable,
-            listener: None,
+            listener,
+        });
+        if let Some(l) = &filter.listener {
+            let mut ls = l.st.lock().unwrap();
+            if ls.filter.strong_count() != 0 {
+                return Err("two seccomp filters with one listener".into());
+            }
+            ls.filter = Arc::downgrade(&filter);
+        }
+        Ok(filter)
+    }
+}
+
+/// The listeners a snapshot holds, each once: found by identity as the
+/// descriptors, filters and waits that name them are recorded.
+#[derive(Default)]
+pub(super) struct ListenerSet(Vec<Arc<Listener>>);
+
+impl ListenerSet {
+    /// `l`'s index, added if it's new.
+    pub(super) fn index(&mut self, l: &Arc<Listener>) -> u32 {
+        let n = self
+            .0
+            .iter()
+            .position(|k| Arc::ptr_eq(k, l))
+            .unwrap_or_else(|| {
+                self.0.push(Arc::clone(l));
+                self.0.len() - 1
+            });
+        n as u32
+    }
+
+    /// `l`'s index (it was added while every task was looked at).
+    fn find(&self, l: &Arc<Listener>) -> Result<u32, String> {
+        self.0
+            .iter()
+            .position(|k| Arc::ptr_eq(k, l))
+            .map(|n| n as u32)
+            .ok_or_else(|| "a seccomp listener no task or descriptor named".to_string())
+    }
+
+    /// The listeners, by index.
+    pub(super) fn list(&self) -> &[Arc<Listener>] {
+        &self.0
+    }
+}
+
+impl Listener {
+    /// As a snapshot records it. `file` records a descriptor queued for a
+    /// task by `SECCOMP_IOCTL_NOTIF_ADDFD` and not installed yet.
+    pub(super) fn image<E>(
+        &self,
+        file: &mut dyn FnMut(&Fd) -> Result<crate::snapshot::image::FdImage, E>,
+    ) -> Result<crate::snapshot::image::SeccompListenerImage, E> {
+        use crate::snapshot::image as img;
+        // The descriptors are recorded with the queue unlocked (one may be
+        // this very listener's).
+        let mut files: Vec<(usize, usize, Fd)> = Vec::new();
+        let mut image = {
+            let st = self.st.lock().unwrap();
+            let mut notifs = Vec::with_capacity(st.notifs.len());
+            for (n, k) in st.notifs.iter().enumerate() {
+                let mut addfd = Vec::with_capacity(k.addfd.len());
+                for (m, a) in k.addfd.iter().enumerate() {
+                    if let Some(f) = &a.file {
+                        files.push((n, m, f.clone()));
+                    }
+                    addfd.push(img::SeccompAddfdImage {
+                        key: a.key,
+                        file: None,
+                        setfd: a.setfd,
+                        newfd: a.newfd,
+                        cloexec: a.cloexec,
+                        send: a.send,
+                        ret: a.ret,
+                    });
+                }
+                notifs.push(img::SeccompNotifImage {
+                    id: k.id,
+                    tid: k.tid,
+                    data: crate::snapshot::rec::Bytes(k.data.to_vec()),
+                    state: match k.state {
+                        NState::Init => 0,
+                        NState::Sent => 1,
+                        NState::Replied => 2,
+                    },
+                    val: k.val,
+                    error: k.error,
+                    flags: k.flags,
+                    addfd,
+                });
+            }
+            img::SeccompListenerImage {
+                next_id: st.next_id,
+                next_key: st.next_key,
+                flags: st.flags,
+                detached: st.detached,
+                notifs,
+                done: st.done.clone(),
+            }
+        };
+        for (n, m, f) in &files {
+            image.notifs[*n].addfd[*m].file = Some(file(f)?);
+        }
+        Ok(image)
+    }
+
+    /// From a snapshot's record, but the descriptors its notifications
+    /// hold ([`Self::load_files`]) and its filter (which finds it:
+    /// [`Filter::from_image`]).
+    pub(super) fn from_image(
+        i: &crate::snapshot::image::SeccompListenerImage,
+    ) -> Result<Arc<Self>, String> {
+        let mut notifs: Vec<Notif> = Vec::with_capacity(i.notifs.len());
+        for k in &i.notifs {
+            let data: [u8; 64] = k.data.0.as_slice().try_into().map_err(|_| {
+                "a seccomp notification whose data isn't a seccomp_data".to_string()
+            })?;
+            let state = match k.state {
+                0 => NState::Init,
+                1 => NState::Sent,
+                2 => NState::Replied,
+                s => return Err(format!("a seccomp notification in state {s}")),
+            };
+            if notifs.iter().any(|n| n.id == k.id) {
+                return Err("two seccomp notifications with one id".into());
+            }
+            notifs.push(Notif {
+                id: k.id,
+                tid: k.tid,
+                data,
+                state,
+                val: k.val,
+                error: k.error,
+                flags: k.flags,
+                addfd: k
+                    .addfd
+                    .iter()
+                    .map(|a| AddFd {
+                        key: a.key,
+                        file: None,
+                        setfd: a.setfd,
+                        newfd: a.newfd,
+                        cloexec: a.cloexec,
+                        send: a.send,
+                        ret: a.ret,
+                    })
+                    .collect(),
+            });
+        }
+        Ok(Arc::new(Self {
+            st: Mutex::new(NotifState {
+                filter: Weak::new(),
+                next_id: i.next_id,
+                notifs,
+                detached: i.detached,
+                flags: i.flags,
+                next_key: i.next_key,
+                done: i.done.clone(),
+            }),
         }))
+    }
+
+    /// Give the notifications made by [`Self::from_image`] the descriptors
+    /// they hold for their tasks, each made by `file`.
+    pub(super) fn load_files<E>(
+        &self,
+        i: &crate::snapshot::image::SeccompListenerImage,
+        file: &mut dyn FnMut(&crate::snapshot::image::FdImage) -> Result<Fd, E>,
+    ) -> Result<(), E> {
+        for (n, k) in i.notifs.iter().enumerate() {
+            for (m, a) in k.addfd.iter().enumerate() {
+                let Some(f) = &a.file else { continue };
+                let fd = file(f)?;
+                self.st.lock().unwrap().notifs[n].addfd[m].file = Some(fd);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether its last descriptor was closed.
+    pub(super) fn detached(&self) -> bool {
+        self.st.lock().unwrap().detached
     }
 }
 
@@ -463,6 +722,12 @@ pub struct NotifFile(Arc<NotifFileInner>);
 struct NotifFileInner(Arc<Listener>);
 
 impl NotifFile {
+    /// The open file of `listener`'s descriptors, for a listener a snapshot
+    /// held (an install makes its own).
+    pub(super) fn restored(listener: Arc<Listener>) -> Self {
+        Self(Arc::new(NotifFileInner(listener)))
+    }
+
     /// A stable identity for the open file.
     #[must_use]
     pub fn id(&self) -> usize {
@@ -1816,5 +2081,176 @@ mod tests {
             },
             prog[5]
         ]));
+    }
+
+    /// A listener's queue goes through a snapshot whole: a notification a
+    /// supervisor received with an `ADDFD` queued on it (the descriptor not
+    /// taken yet), one nobody received, and a result left to collect; its
+    /// filter finds it again, and a task's wait is held to a notification
+    /// that exists.
+    #[test]
+    fn a_listeners_queue_survives_a_snapshot_with_a_descriptor_in_flight() {
+        use super::{AddFd, Filter, Listener, ListenerSet, NState, Notif, SeccompState};
+        use crate::kernel::Fd;
+        use crate::snapshot::image as img;
+        use crate::snapshot::rec;
+        use std::sync::Arc;
+
+        let l = Arc::new(Listener::default());
+        {
+            let mut st = l.st.lock().unwrap();
+            st.next_id = 0x1234_5678_9abc_def0;
+            st.next_key = 7;
+            st.flags = 1;
+            st.done.push((3, -3));
+            let notif = |id, tid, state| Notif {
+                id,
+                tid,
+                data: [id as u8; 64],
+                state,
+                val: 0,
+                error: 0,
+                flags: 0,
+                addfd: Vec::new(),
+            };
+            let mut sent = notif(11, 5, NState::Sent);
+            sent.addfd.push(AddFd {
+                key: 6,
+                file: Some(Fd::Stdout),
+                setfd: true,
+                newfd: 9,
+                cloexec: true,
+                send: false,
+                ret: None,
+            });
+            sent.addfd.push(AddFd {
+                key: 5,
+                file: None,
+                setfd: false,
+                newfd: 0,
+                cloexec: false,
+                send: false,
+                ret: Some(4),
+            });
+            st.notifs.push(sent);
+            st.notifs.push(notif(12, 6, NState::Init));
+        }
+        let filter = Arc::new(Filter {
+            prog: vec![Insn {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: 0x7fc0_0000,
+            }],
+            wait_killable: true,
+            listener: Some(Arc::clone(&l)),
+        });
+        let mut set = ListenerSet::default();
+        assert_eq!(set.index(&l), 0);
+        assert_eq!(set.index(&l), 0, "once, by identity");
+        // Its image, through the encoding.
+        let mut seen = 0;
+        let image = l
+            .image(&mut |fd: &Fd| {
+                seen += 1;
+                assert!(matches!(fd, Fd::Stdout));
+                Ok::<_, String>(img::FdImage {
+                    kind: "stdout".into(),
+                    ..img::FdImage::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(seen, 1, "only the descriptor not taken yet");
+        let image: img::SeccompListenerImage = rec::from_slice(&rec::to_vec(&image)).unwrap();
+        let fi: img::SeccompFilterImage =
+            rec::from_slice(&rec::to_vec(&filter.image(&set).unwrap())).unwrap();
+        assert_eq!(fi.listener, Some(0));
+        assert!(
+            filter.image(&ListenerSet::default()).is_err(),
+            "a listener nothing recorded"
+        );
+
+        let back = Listener::from_image(&image).unwrap();
+        back.load_files(&image, &mut |f: &img::FdImage| {
+            assert_eq!(f.kind, "stdout");
+            Ok::<_, String>(Fd::Stderr)
+        })
+        .unwrap();
+        let restored = Filter::from_image(&fi, std::slice::from_ref(&back)).unwrap();
+        assert!(restored.wait_killable);
+        assert!(Arc::ptr_eq(restored.listener.as_ref().unwrap(), &back));
+        assert!(
+            Filter::from_image(&fi, std::slice::from_ref(&back)).is_err(),
+            "one filter per listener"
+        );
+        assert!(Filter::from_image(&fi, &[]).is_err(), "no such listener");
+        {
+            let st = back.st.lock().unwrap();
+            assert_eq!(st.filter.strong_count(), 1);
+            assert_eq!(
+                (st.next_id, st.next_key, st.flags, st.detached),
+                (0x1234_5678_9abc_def0, 7, 1, false)
+            );
+            assert_eq!(st.done, [(3, -3)]);
+            assert_eq!(st.notifs.len(), 2);
+            let n = &st.notifs[0];
+            assert_eq!(
+                (n.id, n.tid, n.state, n.data),
+                (11, 5, NState::Sent, [11; 64])
+            );
+            assert_eq!(n.addfd.len(), 2);
+            let a = &n.addfd[0];
+            assert!(matches!(a.file, Some(Fd::Stderr)), "what the loader made");
+            assert_eq!(
+                (a.key, a.setfd, a.newfd, a.cloexec, a.send, a.ret),
+                (6, true, 9, true, false, None)
+            );
+            assert!(n.addfd[1].file.is_none());
+            assert_eq!(n.addfd[1].ret, Some(4));
+            assert_eq!((st.notifs[1].id, st.notifs[1].state), (12, NState::Init));
+        }
+        assert_eq!(back.poll() & 0x15, 0x5, "one to receive, one to answer");
+
+        // A task waiting on one of them, and one waiting on nothing.
+        let wait = |id| img::SeccompImage {
+            mode: 2,
+            filters: vec![0],
+            count: 1,
+            wait: Some(img::SeccompWaitImage {
+                listener: 0,
+                id,
+                killable: true,
+                killable_now: true,
+            }),
+            addfd: Some((0, 6)),
+            continued: true,
+            ..img::SeccompImage::default()
+        };
+        let table = [restored];
+        let st = SeccompState::from_image(&wait(11), &table, std::slice::from_ref(&back)).unwrap();
+        assert!(st.killable_wait() && st.continued);
+        assert_eq!(
+            st.listeners().count(),
+            3,
+            "its filter's, its wait's, its ADDFD's"
+        );
+        let mut filters = Vec::new();
+        let mut set = ListenerSet::default();
+        set.index(&back);
+        let again = st.image(&mut filters, &set).unwrap();
+        assert_eq!(again, wait(11));
+        assert!(SeccompState::from_image(&wait(13), &table, std::slice::from_ref(&back)).is_err());
+        assert!(SeccompState::from_image(&wait(11), &table, &[]).is_err());
+
+        // A damaged queue is refused.
+        let mut bad = image.clone();
+        bad.notifs[1].id = 11;
+        assert!(Listener::from_image(&bad).is_err(), "two with one id");
+        let mut bad = image.clone();
+        bad.notifs[0].state = 3;
+        assert!(Listener::from_image(&bad).is_err());
+        let mut bad = image;
+        bad.notifs[0].data.0.pop();
+        assert!(Listener::from_image(&bad).is_err());
     }
 }

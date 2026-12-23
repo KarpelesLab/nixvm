@@ -32,7 +32,7 @@ use super::{Boot, Out, restore_and_run_with, setup_env, wait_ready};
 const PROGRAMS: &[&str] = &["snap_basic", "snap_threads", "snap_block", "snap_cpu"];
 
 /// The guests built for aarch64 only (they make 64-bit calls by number).
-const AARCH64_PROGRAMS: &[&str] = &["snap_futex"];
+const AARCH64_PROGRAMS: &[&str] = &["snap_futex", "snap_notify"];
 
 /// Whether `cc --version` runs.
 fn runs(cc: &str) -> bool {
@@ -408,6 +408,36 @@ fn aarch64_futex_waits_of_every_kind_restore() {
     round_trip(dir, "snap_futex", "rsemu", 2, &[("rsemu", 2), ("rsemu", 1)]);
     if hvf_wanted() {
         round_trip(dir, "snap_futex", "hvf", 2, &[("rsemu", 2), ("hvf", 2)]);
+    }
+}
+
+/// Seccomp user-notification listeners with notifications in flight
+/// (`snap_notify`) restore on aarch64 as on x86-64, serial and SMP.
+#[test]
+fn aarch64_seccomp_user_notification_listeners_restore() {
+    let Some(dir) = built_aarch64() else { return };
+    let elf = std::fs::read(dir.join("snap_notify")).unwrap();
+    for from in backends() {
+        let Some(b) = backend(from) else { continue };
+        let (code, out) = run_plain(&elf, b, 1);
+        assert_eq!(
+            (code, out.split_once("ready\n").map(|t| t.1)),
+            (0, Some(super::NOTIFY_LINES)),
+            "{from}"
+        );
+        let to: Vec<(&str, usize)> = backends().into_iter().map(|b| (b, 1)).collect();
+        round_trip(dir, "snap_notify", from, 1, &to);
+    }
+    round_trip(dir, "snap_notify", "rsemu", 1, &[("rsemu", 2)]);
+    round_trip(
+        dir,
+        "snap_notify",
+        "rsemu",
+        2,
+        &[("rsemu", 2), ("rsemu", 1)],
+    );
+    if hvf_wanted() {
+        round_trip(dir, "snap_notify", "hvf", 2, &[("rsemu", 2), ("hvf", 2)]);
     }
 }
 

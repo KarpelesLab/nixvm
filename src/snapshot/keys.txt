@@ -59,6 +59,7 @@ TaskStateImage 1 tasks
 TaskStateImage 2 seccomp_filters
 TaskStateImage 3 itimers
 TaskStateImage 4 seccomp_logged
+TaskStateImage 5 seccomp_listeners
 MemoryImage 0 compat
 MemoryImage 1 objs
 MemoryImage 2 spaces

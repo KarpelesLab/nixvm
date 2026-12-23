@@ -31,8 +31,9 @@ is the plan for the rest.
    to carry on (never the syscall engine's scratch state). That is what makes
    a snapshot universal across backends, hosts and nixvm versions.
 2. **Never restore wrongly.** State the snapshot code doesn't cover is refused
-   up front, with an error naming it (`can't snapshot this machine: a seccomp
-   user-notification listener (task 1)`), before a byte is written. A
+   up front, with an error naming it (`can't snapshot this machine: a futex
+   wait on shared memory no process maps any more (task 2)`), before a byte
+   is written. A
    restore that can't honour something (a CPU feature the guest saw, a host
    directory that changed, a record kind it doesn't know) refuses too, unless
    explicitly forced.
@@ -390,7 +391,7 @@ Chunk kinds (`snapshot::container::kind`), each payload one CBOR record:
 | 2 `MACHINE` | `MachineImage` | tasks, address-space layouts, descriptor tables, open file descriptions, pipes, mounts, … |
 | 4 `FS_TREE` | `FsTree` | one filesystem: its kind, and an in-memory one's nodes (may span chunks) |
 | 5 `FILE_DATA` | `FileData` | ≤ 64 pages of one file, after its tree |
-| 6 `TASK_STATE` | `TaskStateImage` | after the machine state, only when some task has any: timers, prctl, seccomp, ptrace, debug registers, a futex wait the restart record can't hold (and present whenever a task has fewer than all capabilities), so an older nixvm refuses it rather than drop them |
+| 6 `TASK_STATE` | `TaskStateImage` | after the machine state, only when some task has any: timers, prctl, seccomp (or a seccomp listener exists at all), ptrace, debug registers, a futex wait the restart record can't hold (and present whenever a task has fewer than all capabilities), so an older nixvm refuses it rather than drop them |
 | 40 `NAMESPACES` | `NsImage` | after the task state, only when the machine has namespaces beyond the initial ones, a mount table that isn't one plain list, or cgroups: each task's namespaces, the PID/user/time/UTS namespaces' state, every mount namespace's mounts, the cgroup hierarchy |
 | 41 `HANDOFF` | `HandoffImage` | critical, only during a same-host update. Records pause state, CPU and wall time consumed and disk quota usage. Requires a digest and a separate channel for descriptors. |
 | 42 `FRAME_RUN` | `FrameRun` | critical, immediately after a shared-RAM `HANDOFF`. Maps consecutive private, object or System V pages to physical frame offsets in the supplied descriptor. |
@@ -646,7 +647,7 @@ area in § 9.
 | ptrace: tracer, options, `SEIZE`/`INTERRUPT`/`LISTEN` latches, the stop (signal, syscall entry/exit, seccomp, event, group) and how far the call it stopped in got, registers the tracer changed, event message, siginfo, injected signal; a pending single step (armed from a user-mode stop, or from a syscall's entry stop: it traps as the call returns, after a restore too — `an_armed_single_step_traps_after_a_restore`) | `PtraceImage`; run state `traced`; the call is issued again on resume and picks up where it was (as any blocked call) | done |
 | x86 debug registers (`DR0`–`DR3`, virtual `DR6`, `DR7`) | `DebugRegsImage`, restored on both KVM and rsemu | done |
 | seccomp: strict mode, filters (stacked, inherited, `TSYNC`'d: shared by identity), `actions_logged` | `SeccompImage`, programs verbatim (checked again on restore) | done |
-| seccomp user-notification listeners (`NEW_LISTENER` filters, notifications in flight) | — | refused |
+| seccomp user-notification listeners (`NEW_LISTENER` filters): each listener's queue — notifications in flight (the task, its `seccomp_data`, received or not, the answer once given), `ADDFD` requests queued on one (with the descriptor to install, any kind a snapshot holds) and results left to collect, the next id, `NOTIF_SET_FLAGS`, detached or not; the listener descriptors (in a table, in flight on a socket, queued by an `ADDFD`); a task waiting for its supervisor's answer (`WAIT_KILLABLE_RECV` and whether it was received), a call let through by `CONTINUE` that blocked, a supervisor waiting in `ADDFD` | `TaskStateImage::seccomp_listeners` (`SeccompListenerImage`), named by index by `SeccompFilterImage::listener`, `FdImage` kind `seccomp-notify` and `SeccompImage::wait`/`addfd`/`continued`; a waiting task's call is issued again and finds its wait, a supervisor blocked in `NOTIF_RECV` or `poll` just issues its call again | done (`seccomp_user_notification_listeners_restore`, x86-64 on KVM and rsemu and across, aarch64 on rsemu; serial and SMP). Task-state compatibility level 2: older readers refuse a snapshot holding a listener |
 | namespaces (pid, user, mount, uts, ipc, net, time, cgroup): each task's (and `pid_for_children`, `time_for_children`), the last id given | `NsImage::tasks`, `next_ns_id` | done |
 | open namespace descriptors and namespace bind mounts | `FdImage` kind `namespace` stores the proc name and namespace ID. `FsTree` kind `nsfs` keeps the same pair in key 11. Both pin the original target across PID reuse and `setns`. | done |
 | PID namespaces: each task's number in each, the numbers gone tasks had, the next number, init, a dead one | `PidNsImage` | done |
