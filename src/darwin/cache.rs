@@ -256,7 +256,9 @@ impl SlideInfo {
                 walk(page, usize::from(start), |at, v| {
                     let next = ((v & 0x3FF8_0000_0000_0000) >> 51) as usize * 8;
                     if v & (1 << 63) != 0 {
-                        let target = (v & 0xFFFF_FFFF) + slide + value_add;
+                        let target = (v & 0xFFFF_FFFF)
+                            .wrapping_add(slide)
+                            .wrapping_add(*value_add);
                         let diversity = (v >> 32) as u16;
                         let key = match (v >> 49) & 3 {
                             0 => PacKey::Ia,
@@ -265,7 +267,7 @@ impl SlideInfo {
                             _ => PacKey::Db,
                         };
                         let modifier = if v & (1 << 48) != 0 {
-                            blend(addr + at as u64, diversity)
+                            blend(addr.wrapping_add(at as u64), diversity)
                         } else {
                             u64::from(diversity)
                         };
@@ -279,7 +281,7 @@ impl SlideInfo {
                     } else {
                         let top8 = v & 0x0007_F800_0000_0000;
                         let low43 = v & 0x0000_07FF_FFFF_FFFF;
-                        ((top8 << 13 | low43) + slide, next)
+                        ((top8 << 13 | low43).wrapping_add(slide), next)
                     }
                 })
             }
@@ -292,7 +294,9 @@ impl SlideInfo {
                 }
                 walk(page, usize::from(start), |at, v| {
                     let next = ((v & 0x7FF0_0000_0000_0000) >> 52) as usize * 8;
-                    let target = (v & 0x3_FFFF_FFFF) + value_add + slide;
+                    let target = (v & 0x3_FFFF_FFFF)
+                        .wrapping_add(*value_add)
+                        .wrapping_add(slide);
                     if v & (1 << 63) != 0 {
                         let diversity = ((v >> 34) & 0xFFFF) as u16;
                         let key = if v & (1 << 51) != 0 {
@@ -301,7 +305,7 @@ impl SlideInfo {
                             PacKey::Ia
                         };
                         let modifier = if v & (1 << 50) != 0 {
-                            blend(addr + at as u64, diversity)
+                            blend(addr.wrapping_add(at as u64), diversity)
                         } else {
                             u64::from(diversity)
                         };
@@ -314,7 +318,7 @@ impl SlideInfo {
                         (target, next)
                     } else {
                         let high8 = (v << 22) & 0xFF00_0000_0000_0000;
-                        (target + high8, next)
+                        (target.wrapping_add(high8), next)
                     }
                 })
             }
@@ -363,9 +367,9 @@ fn v2_chain(
             v = v.wrapping_add(value_add).wrapping_add(slide);
         }
         slot.copy_from_slice(&v.to_le_bytes());
-        at += delta;
+        at = at.saturating_add(delta);
     }
-    if at + 4 == page.len() {
+    if at.checked_add(4) == Some(page.len()) {
         // A pointer straddling the page: its low half is here.
         let slot = &mut page[at..at + 4];
         let v = u32::from_le_bytes(slot.try_into().unwrap()).wrapping_add(slide as u32);

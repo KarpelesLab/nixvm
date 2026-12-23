@@ -1259,4 +1259,57 @@ mod darwin {
             }
         }
     }
+    /// Version 3 or 5 slide info of one page of `size` bytes whose chain
+    /// starts at its first word.
+    fn chained(version: u32, size: u32, value_add: u64) -> SlideInfo {
+        let mut b = Vec::new();
+        for v in [version, size, 1, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&value_add.to_le_bytes());
+        b.extend_from_slice(&[0, 0]);
+        SlideInfo::parse(&b).expect("slide info")
+    }
+
+    /// A page whose first word is `pointer`, rebased: that word after.
+    fn rebased(info: &SlideInfo, pointer: u64, slide: u64) -> u64 {
+        let mut page = vec![0u8; info.page_size() as usize];
+        page[..8].copy_from_slice(&pointer.to_le_bytes());
+        let mut auth = Vec::new();
+        info.slide_page(0, &mut page, u64::MAX - 0xfff, slide, &mut auth)
+            .expect("a chain of one");
+        u64::from_le_bytes(page[..8].try_into().unwrap())
+    }
+
+    /// A rebased pointer is what the page holds plus what the cache's slide
+    /// info and the slide add: sums that pass the end of the address space
+    /// wrap, as they do for dyld, where they panicked.
+    #[test]
+    fn slide_info_rebases_pointers_that_wrap() {
+        // Version 5, a plain pointer: its target, `value_add`, the slide,
+        // and its high byte.
+        let v5 = chained(5, 0x4000, u64::MAX);
+        assert_eq!(rebased(&v5, 1, 0), 0);
+        assert_eq!(rebased(&v5, 1, 0x4000), 0x4000);
+        let v5 = chained(5, 0x1000, 0xff00_0000_0000_0000);
+        assert_eq!(rebased(&v5, 0xff << 34 | 1, 0), 0xfe00_0000_0000_0001);
+        // Version 3: an authenticated pointer (bit 63), then a plain one.
+        let v3 = chained(3, 0x1000, u64::MAX);
+        assert_eq!(rebased(&v3, 1 << 63 | 5, 0), 4);
+        let v3 = chained(3, 0x1000, 0);
+        assert_eq!(rebased(&v3, 0x2000, u64::MAX - 0xfff), 0x1000);
+        // Version 2: a link as long as the mask lets it be is one that
+        // leaves the page.
+        let mut b = Vec::new();
+        for v in [2u32, 0x1000, 40, 1, 42, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&u64::MAX.to_le_bytes());
+        b.extend_from_slice(&[0; 8]);
+        b.extend_from_slice(&[0, 0]);
+        let v2 = SlideInfo::parse(&b).expect("slide info");
+        let mut page = vec![0xffu8; 0x1000];
+        assert!(v2.slide_page(0, &mut page, 0, 0, &mut Vec::new()).is_err());
+        slide_info_target(&joined(&b, &[0, 0xff]));
+    }
 }
