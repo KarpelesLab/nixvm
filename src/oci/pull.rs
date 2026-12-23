@@ -437,7 +437,7 @@ impl Pull {
     /// [`Pull::finish`] refuses then: the caller assembles the image.
     pub fn layer_kept(&mut self) {
         if let Step::Layer(i) = self.step {
-            self.bytes += self.layer_sizes[i];
+            self.bytes = self.bytes.saturating_add(self.layer_sizes[i]);
             self.kept += 1;
             self.step = if i + 1 < self.layer_digests.len() {
                 Step::Layer(i + 1)
@@ -461,7 +461,10 @@ impl Pull {
             self.layers.len() + self.kept,
             self.layer_digests.len(),
             self.bytes,
-            self.layer_sizes.iter().sum(),
+            // (Sizes are the manifest's word: they needn't add up.)
+            self.layer_sizes
+                .iter()
+                .fold(0, |sum, &n| sum.saturating_add(n)),
         )
     }
 
@@ -858,5 +861,24 @@ mod tests {
         let mut p = Pull::new("alpine", Arch::X86_64).unwrap();
         p.feed(ok(manifest(&good, &good).as_bytes())).unwrap();
         assert_eq!(p.next_request().unwrap().digest, Some(good));
+    }
+
+    #[test]
+    fn progress_takes_layer_sizes_that_do_not_add_up() {
+        let config = br#"{"architecture":"amd64","os":"linux"}"#;
+        let layer = digest_of(b"x");
+        let manifest = format!(
+            r#"{{"schemaVersion":2,"config":{{"digest":"{}"}},"layers":[
+            {{"digest":"{layer}","size":18446744073709551615}},{{"digest":"{layer}","size":2}}]}}"#,
+            digest_of(config),
+        );
+        let mut p = Pull::new("alpine", Arch::X86_64).unwrap();
+        p.feed(ok(manifest.as_bytes())).unwrap();
+        assert_eq!(p.progress(), (0, 2, 0, u64::MAX));
+        p.feed(ok(config)).unwrap();
+        p.layer_kept();
+        p.layer_kept();
+        assert_eq!(p.progress(), (2, 2, u64::MAX, u64::MAX));
+        assert!(p.is_done());
     }
 }
