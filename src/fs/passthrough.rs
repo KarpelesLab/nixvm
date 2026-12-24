@@ -2990,10 +2990,16 @@ mod tests {
         assert_eq!((m.atime(), m.atime_nsec()), (1_000, 123_456_789));
         assert_eq!((m.mtime(), m.mtime_nsec()), (2_000, 987_654_321));
         assert_eq!(a.ctime, Time::new(m.ctime(), m.ctime_nsec() as u32));
-        // The birth time is the host's, where its filesystem has one: it
-        // doesn't move with the others.
+        // The birth time is the host's, where its filesystem has one. On
+        // Linux it doesn't move with the others; macOS moves it back to a
+        // modification time set before it (HFS+ and APFS both), which is
+        // what the guest is shown too.
         if let Some(born) = a.btime {
-            assert_eq!(Some(born), made.btime);
+            if cfg!(target_os = "macos") {
+                assert_eq!(born, Time::new(2_000, 987_654_321));
+            } else {
+                assert_eq!(Some(born), made.btime);
+            }
             assert!(born <= made.ctime);
         }
         // One field left alone, the other set to now.

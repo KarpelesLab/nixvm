@@ -1986,8 +1986,15 @@ mod tests {
         let old = SetTime::Set { sec: 1000, nsec: 5 };
         let mut buf = [0u8; 1];
         // Older than the modification time: a read updates it; then not
-        // again until the file changes.
+        // again until the file changes. (The read is stamped by the clock
+        // alone, so it waits here for the clock to pass the change that
+        // `set_times` was: on a clock of microseconds the two could be one
+        // stamp, and an access time no later than the last change is
+        // updated again, as on Linux.)
         fs.set_times("f", old, SetTime::Omit).unwrap();
+        while Time::now() <= fs.stat("f").unwrap().ctime {
+            std::hint::spin_loop();
+        }
         fs.read_accessed("f", 0, &mut buf, Atime::Relative).unwrap();
         let a1 = fs.stat("f").unwrap().atime;
         assert!(a1 > Time::new(1000, 5));
