@@ -190,6 +190,17 @@ impl Kernel {
         true
     }
 
+    /// How many bytes [`Self::served_send`] queued toward the client on
+    /// connection `conn` that it hasn't read yet (they are host memory: a
+    /// service decides how much of it a client that doesn't read is worth).
+    pub fn served_queued(&self, conn: usize) -> usize {
+        let net = self.net.lock().unwrap();
+        match net.socks.get(conn).map(|s| &s.kind) {
+            Some(Kind::Pair(p)) => p.to[0].len(),
+            _ => 0,
+        }
+    }
+
     /// Close nixvm's end of connection `conn`: the client reads EOF.
     pub fn served_close(&self, conn: usize) {
         let mut net = self.net.lock().unwrap();

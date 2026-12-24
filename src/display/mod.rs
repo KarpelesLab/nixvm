@@ -39,6 +39,9 @@ use crate::kernel::{Kernel, ServedFd, Service};
 /// Where the display listens unless told otherwise.
 pub const DEFAULT_SOCKET: &str = "/tmp/wayland-0";
 
+/// The most input events kept for the compositor's next turn.
+const MAX_INPUT: usize = 1 << 14;
+
 /// A user input event, in display pixels and Linux input codes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Input {
@@ -248,7 +251,13 @@ impl Display {
 
     /// Queue an input event for the guest.
     pub fn input(&self, ev: Input) {
-        self.inner.lock().unwrap().input.push(ev);
+        let mut st = self.inner.lock().unwrap();
+        // (The compositor takes them at its next turn. A guest that has
+        // none, stopped or busy, is sent no more than this many: the rest
+        // of what a frontend's peer sends meanwhile is dropped.)
+        if st.input.len() < MAX_INPUT {
+            st.input.push(ev);
+        }
     }
 
     /// Hand `show` the current frame (RGBA, `width * height * 4` bytes,

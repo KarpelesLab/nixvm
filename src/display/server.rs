@@ -251,6 +251,15 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// The pixels of its contents, which the compositor keeps.
+    pub fn pixels(&self) -> u64 {
+        if self.has_buffer {
+            u64::from(self.buf_size.0) * u64::from(self.buf_size.1)
+        } else {
+            0
+        }
+    }
+
     /// Its size in surface (display) pixels.
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     pub fn size(&self) -> (i32, i32) {
@@ -297,13 +306,50 @@ pub struct Client {
 
 impl Client {
     /// An id for an object the server creates.
+    /// (They come round after sixteen million, past the ones in use.)
     pub fn alloc_id(&mut self) -> u32 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(SERVER_IDS);
-        id
+        loop {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(SERVER_IDS);
+            if !self.objects.contains_key(&id) {
+                return id;
+            }
+        }
     }
 
+    /// Make an object of the server's own for the client: its id, or
+    /// `None` and the client told it has too many (and closed), as
+    /// [`Compositor::create`] tells one that makes too many itself.
+    pub fn create_own(&mut self, iface: Iface, version: u32, data: Data) -> Option<u32> {
+        if self.objects.len() >= MAX_OBJECTS {
+            if !self.doomed {
+                let e = Ev::new(1, 0).uint(1).uint(wire::ERR_NO_MEMORY);
+                self.send(e.string("too many objects"));
+                self.doomed = true;
+            }
+            return None;
+        }
+        let id = self.alloc_id();
+        self.objects.insert(
+            id,
+            Object {
+                iface,
+                version,
+                data,
+            },
+        );
+        Some(id)
+    }
+
+    /// Queue `ev` for the client. One that has [`MAX_OUT`] waiting is told
+    /// no more and closed: what one request (or one move of the pointer)
+    /// is answered with is as many events as the client made objects to
+    /// hear it.
     pub fn send(&mut self, ev: Ev) {
+        if self.out.len() > MAX_OUT {
+            self.doomed = true;
+            return;
+        }
         self.out.extend_from_slice(&ev.finish());
     }
 
@@ -358,6 +404,8 @@ pub struct Placed {
 pub struct Compositor {
     pub width: u32,
     pub height: u32,
+    /// The pixels of every surface's contents (see [`pixel_budget`]).
+    pub pixels: u64,
     pub clients: BTreeMap<u32, Client>,
     next_client: u32,
     serial: u32,
@@ -405,6 +453,23 @@ pub const BACKGROUND: u32 = 0xff20_242c;
 /// The most objects one client may have (they're host memory).
 const MAX_OBJECTS: usize = 1 << 16;
 
+/// The most bytes of events queued for a client, in a turn or over the
+/// turns it doesn't read them in: a client past it is hung up on
+/// (libwayland's servers do at a full socket buffer, a few hundred
+/// kilobytes).
+const MAX_OUT: usize = 4 << 20;
+
+/// The pixels the surfaces' contents may come to together, which are host
+/// memory (or the host GPU's), four bytes each: sixty-four screens' worth,
+/// the largest buffer at least and two gigabytes' worth at most.
+pub fn pixel_budget(width: u32, height: u32) -> u64 {
+    (64 * u64::from(width) * u64::from(height)).clamp(8192 * 4096, 512 << 20)
+}
+
+/// The most descriptors a client may have sent that no request has taken
+/// yet (libwayland keeps 1024 at most).
+const MAX_FDS: usize = 1024;
+
 /// The most clients connected at once; more are hung up on.
 const MAX_CLIENTS: usize = 128;
 
@@ -426,6 +491,7 @@ impl Compositor {
         Self {
             width,
             height,
+            pixels: 0,
             clients: BTreeMap::new(),
             next_client: 1,
             serial: 0,
@@ -565,6 +631,15 @@ impl Compositor {
                 c.infds.extend(fds);
                 r == ServedRecv::Closed
             };
+            // Descriptors no request takes are files held for the client.
+            let hoards = self
+                .clients
+                .get(&cid)
+                .is_some_and(|c| c.infds.len() > MAX_FDS);
+            if hoards {
+                let e = ProtoError::new(1, wire::ERR_NO_MEMORY, "too many file descriptors");
+                self.post_error(cid, &e);
+            }
             self.handle_requests(kernel, cid);
             if closed {
                 self.disconnect(kernel, cid);
@@ -849,8 +924,9 @@ impl Compositor {
         kernel.served_close(c.conn);
         {
             let mut compose = self.compose.lock().unwrap();
-            for &sid in c.surfaces.keys() {
+            for (&sid, surf) in &c.surfaces {
                 compose.remove((cid, sid));
+                self.pixels = self.pixels.saturating_sub(surf.pixels());
             }
         }
         self.stack.retain(|s| s.0 != cid);
@@ -886,6 +962,16 @@ impl Compositor {
             if !c.out.is_empty() {
                 let out = std::mem::take(&mut c.out);
                 let fds = std::mem::take(&mut c.outfds);
+                // What a client doesn't read is host memory: one that has
+                // let this much wait is hung up on.
+                let unread = kernel.served_queued(c.conn);
+                if unread.saturating_add(out.len()) > MAX_OUT && !c.doomed {
+                    for f in fds {
+                        kernel.served_drop_fd(f);
+                    }
+                    gone.push(cid);
+                    continue;
+                }
                 if !kernel.served_send(c.conn, &out, fds) {
                     gone.push(cid);
                     continue;

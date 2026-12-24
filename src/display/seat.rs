@@ -496,10 +496,13 @@ impl Compositor {
     ) -> Result<(), ProtoError> {
         match op {
             0 => {
+                // (A type's name is short: one that isn't is no type any
+                // program asks for, and is not kept.)
                 let mime = a.string()?;
                 if let Some(o) = self.object_mut(cid, obj)
                     && let Data::Mimes(m) = &mut o.data
                     && m.len() < 64
+                    && mime.len() <= 255
                 {
                     m.push(mime);
                 }
@@ -631,15 +634,12 @@ impl Compositor {
         for (dev, version) in c.ids_of(Iface::DataDevice) {
             match (&mimes, sel) {
                 (Some(m), Some(src)) => {
-                    let offer = c.alloc_id();
-                    c.objects.insert(
-                        offer,
-                        super::server::Object {
-                            iface: Iface::DataOffer,
-                            version,
-                            data: Data::Offer(src),
-                        },
-                    );
+                    // (Offers the client never destroys are objects of
+                    // its own, counted as the ones it makes are.)
+                    let Some(offer) = c.create_own(Iface::DataOffer, version, Data::Offer(src))
+                    else {
+                        return;
+                    };
                     c.send(Ev::new(dev, 0).uint(offer));
                     for mime in m {
                         c.send(Ev::new(offer, 0).string(mime));

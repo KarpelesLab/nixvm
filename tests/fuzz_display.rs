@@ -605,3 +605,143 @@ fn a_popup_positioned_by_the_largest_numbers_is_placed() {
         );
     }
 }
+
+/// The other globals' ids.
+const SHM: u32 = 5;
+const DDM: u32 = 9;
+
+/// Whether the compositor hung up on `w`'s client, after what `w` has
+/// planned: the client reads all it was told, and then the end.
+fn hung_up(mut w: Wayland) -> bool {
+    w.plan("SchedYield", [0; 6], Vec::new());
+    // (All it may have been told and not read, and once more.)
+    for _ in 0..200 {
+        w.message("Recvmsg", 0, (IN, IN_LEN), Vec::new(), 0);
+    }
+    let ops = planned(&mut w);
+    let ran = replay(wayland(false), &ops);
+    let last = *ran.rets.last().unwrap();
+    // The end of the file, or nothing to read yet on a connection that
+    // goes on.
+    assert!(last == 0 || last == -11, "{last}");
+    last == 0
+}
+
+fn requests(list: &[(u32, u16, &[u32])]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (obj, op, args) in list {
+        wlgen::msg(&mut bytes, *obj, *op, &wlgen::words(args));
+    }
+    bytes
+}
+
+/// A surface's contents are a copy on the host, of a buffer the client
+/// says is in its pool: a pool said to be two gigabytes over a file of a
+/// page, and buffers of sixty-four megabytes on as many surfaces as the
+/// client likes.
+#[test]
+fn surfaces_hold_no_more_pixels_than_there_may_be() {
+    let (pool, buf, a, b) = (FREE, FREE + 1, FREE + 2, FREE + 3);
+    let setup: &[(u32, u16, &[u32])] = &[
+        (SHM, 0, &[pool, 0x7fff_ffff]),
+        (pool, 0, &[buf, 0, 4096, 4096, 4096 * 4, 1]),
+        (COMPOSITOR, 0, &[a]),
+        (COMPOSITOR, 0, &[b]),
+        (a, 1, &[buf, 0, 0]),
+        (a, 6, &[]),
+    ];
+    // One such surface there may be, and it may show the buffer again.
+    let (mut w, _) = windowed();
+    w.send(0, &requests(setup), &[FILE_FD]);
+    w.send(0, &requests(&[(a, 1, &[buf, 0, 0]), (a, 6, &[])]), &[]);
+    assert!(!hung_up(w));
+    // A second is more than a screen of this size is worth.
+    let (mut w, _) = windowed();
+    w.send(0, &requests(setup), &[FILE_FD]);
+    w.send(0, &requests(&[(b, 1, &[buf, 0, 0]), (b, 6, &[])]), &[]);
+    assert!(hung_up(w));
+    // Unless the first shows nothing any more.
+    let (mut w, _) = windowed();
+    w.send(0, &requests(setup), &[FILE_FD]);
+    let then: &[(u32, u16, &[u32])] = &[
+        (a, 1, &[0, 0, 0]),
+        (a, 6, &[]),
+        (b, 1, &[buf, 0, 0]),
+        (b, 6, &[]),
+        (b, 0, &[]),
+        (a, 1, &[buf, 0, 0]),
+        (a, 6, &[]),
+    ];
+    w.send(0, &requests(then), &[]);
+    assert!(!hung_up(w));
+}
+
+/// A selection is offered to each data device of the client that has the
+/// keyboard, with an object made for each offer: a client with hundreds
+/// of devices that sets a selection hundreds of times had as many objects
+/// as their product, past the most a client may make itself, and as many
+/// events queued.
+#[test]
+fn offers_of_a_selection_are_objects_like_the_others() {
+    let (mut w, _) = windowed();
+    let (source, device) = (FREE, FREE + 1);
+    let mut bytes = requests(&[(DDM, 0, &[source])]);
+    let mut mime = Vec::new();
+    mime.extend_from_slice(&11u32.to_le_bytes());
+    mime.extend_from_slice(b"text/plain\0\0");
+    wlgen::msg(&mut bytes, source, 0, &mime);
+    for d in 0..512 {
+        wlgen::msg(&mut bytes, DDM, 1, &wlgen::words(&[device + d, SEAT]));
+    }
+    w.send(0, &bytes, &[]);
+    let mut bytes = Vec::new();
+    for _ in 0..300 {
+        wlgen::msg(&mut bytes, device, 1, &wlgen::words(&[source, 0]));
+    }
+    w.send(0, &bytes, &[]);
+    assert!(hung_up(w));
+    // (A client with one device that sets one as often is served.)
+    let (mut w, _) = windowed();
+    let mut bytes = requests(&[(DDM, 0, &[source]), (DDM, 1, &[device, SEAT])]);
+    for _ in 0..300 {
+        wlgen::msg(&mut bytes, device, 1, &wlgen::words(&[source, 0]));
+    }
+    w.send(0, &bytes, &[]);
+    assert!(!hung_up(w));
+}
+
+/// What a client is told waits in host memory until it reads it, and a
+/// request is answered with more than it is long (the registry's globals
+/// for twelve bytes): megabytes for a client that writes and never reads.
+#[test]
+fn a_client_that_reads_nothing_is_hung_up_on() {
+    let (mut w, _) = windowed();
+    for write in 0..6 {
+        let mut bytes = Vec::new();
+        for i in 0..2700 {
+            wlgen::msg(&mut bytes, 1, 1, &wlgen::words(&[FREE + write * 2700 + i]));
+        }
+        w.send(0, &bytes, &[]);
+    }
+    assert!(hung_up(w));
+    // (One that asks once is not.)
+    let (mut w, _) = windowed();
+    w.send(0, &requests(&[(1, 1, &[FREE])]), &[]);
+    assert!(!hung_up(w));
+}
+
+/// Descriptors sent with requests that take none were kept for the
+/// client: files held open by the host, as many as it sends.
+#[test]
+fn descriptors_no_request_takes_are_not_kept_without_end() {
+    let (mut w, _) = windowed();
+    for _ in 0..24 {
+        w.send(0, &requests(&[(1, 0, &[FREE])]), &[FILE_FD; 48]);
+    }
+    assert!(hung_up(w));
+    let (mut w, _) = windowed();
+    for _ in 0..4 {
+        w.send(0, &requests(&[(1, 0, &[FREE])]), &[FILE_FD; 48]);
+    }
+    assert!(!hung_up(w));
+}

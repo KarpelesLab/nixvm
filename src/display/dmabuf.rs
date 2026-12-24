@@ -538,16 +538,9 @@ impl Compositor {
         let Some(c) = self.clients.get_mut(&cid) else {
             return Ok(());
         };
-        let id = c.alloc_id();
-        c.objects.insert(
-            id,
-            super::server::Object {
-                iface: Iface::Buffer,
-                version: 1,
-                data: Data::DmaBuffer(buf),
-            },
-        );
-        c.send(Ev::new(obj, 0).uint(id)); // created
+        if let Some(id) = c.create_own(Iface::Buffer, 1, Data::DmaBuffer(buf)) {
+            c.send(Ev::new(obj, 0).uint(id)); // created
+        }
         Ok(())
     }
 }

@@ -125,6 +125,9 @@ pub fn place(p: &Positioner, bounds: Rect) -> Rect {
     (x, y, w, h)
 }
 
+/// The most bytes of a window's title or application id that are kept.
+const MAX_TITLE: usize = 1024;
+
 impl Compositor {
     pub(super) fn req_wm_base(
         &mut self,
@@ -340,7 +343,13 @@ impl Compositor {
                 reconfigure = true;
             }
             2 | 3 => {
-                let text = a.string()?;
+                // (Kept for every window there is: a title's length.)
+                let mut text = a.string()?;
+                let end = (0..=text.len().min(MAX_TITLE))
+                    .rev()
+                    .find(|&i| text.is_char_boundary(i))
+                    .unwrap_or(0);
+                text.truncate(end);
                 if let Some(t) = self.toplevel_mut(s) {
                     if op == 2 {
                         t.title = text;
@@ -686,6 +695,70 @@ impl Compositor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window's title and application id were kept at any length a
+    /// message has, for every window a client makes, and a selection's
+    /// types too: sixty-four kilobytes for a request of as many.
+    #[test]
+    fn titles_and_type_names_are_kept_no_longer_than_they_are() {
+        use super::super::server::{Data, Iface};
+        use std::collections::VecDeque;
+        let compose: super::super::server::Shared = std::sync::Arc::new(std::sync::Mutex::new(
+            Box::new(super::super::compose::Software::new(64, 48)),
+        ));
+        let mut comp = Compositor::new(64, 48, compose);
+        let cid = comp.add_client(0);
+        let (surface, xdg, top, source) = (2, 3, 4, 5);
+        let mut fds = VecDeque::new();
+        // A string argument: its length with the NUL, the bytes, padding.
+        let string = |text: &str| {
+            let mut b = (text.len() as u32 + 1).to_le_bytes().to_vec();
+            b.extend_from_slice(text.as_bytes());
+            b.resize(b.len() + 4 - text.len() % 4, 0);
+            b
+        };
+        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        comp.create(cid, 10, Iface::Compositor, 6, Data::None)
+            .unwrap();
+        comp.create(cid, 11, Iface::WmBase, 5, Data::None).unwrap();
+        comp.create(cid, 12, Iface::DataDeviceManager, 3, Data::None)
+            .unwrap();
+        let body = words(&[surface]);
+        comp.req_compositor(cid, 10, 6, 0, &mut Args::new(10, &body, &mut fds))
+            .unwrap();
+        let body = words(&[xdg, surface]);
+        comp.req_wm_base(cid, 11, 5, 2, &mut Args::new(11, &body, &mut fds))
+            .unwrap();
+        let body = words(&[top]);
+        comp.req_xdg_surface(cid, xdg, 5, 1, &mut Args::new(xdg, &body, &mut fds))
+            .unwrap();
+        // Sixty thousand bytes of a two-byte letter: cut at a letter's end.
+        let long = "\u{e9}".repeat(30_000);
+        for op in [2, 3] {
+            let body = string(&long);
+            comp.req_toplevel(cid, top, op, &mut Args::new(top, &body, &mut fds))
+                .unwrap();
+        }
+        let t = comp.toplevel_mut((cid, surface)).unwrap();
+        assert_eq!((t.title.len(), t.app_id.len()), (MAX_TITLE, MAX_TITLE));
+        let body = string("a title");
+        comp.req_toplevel(cid, top, 2, &mut Args::new(top, &body, &mut fds))
+            .unwrap();
+        assert_eq!(comp.toplevel_mut((cid, surface)).unwrap().title, "a title");
+        // A selection's types.
+        let body = words(&[source]);
+        comp.req_data_device_manager(cid, 12, 3, 0, &mut Args::new(12, &body, &mut fds))
+            .unwrap();
+        for mime in ["text/plain", &long[..60_000], "text/html"] {
+            let body = string(mime);
+            comp.req_data_source(cid, source, 0, &mut Args::new(source, &body, &mut fds))
+                .unwrap();
+        }
+        match &comp.object(cid, source).unwrap().data {
+            Data::Mimes(m) => assert_eq!(m, &["text/plain", "text/html"]),
+            _ => panic!("no source"),
+        }
+    }
 
     fn menu(anchor_rect: Rect, size: (i32, i32)) -> Positioner {
         Positioner {

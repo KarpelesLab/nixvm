@@ -739,6 +739,12 @@ impl Image {
                 c.load(conn, &pools, &mut **st.compose.lock().unwrap(), fd)?,
             );
         }
+        comp.pixels = comp
+            .clients
+            .values()
+            .flat_map(|c| c.surfaces.values())
+            .map(Surface::pixels)
+            .sum();
         comp.next_client = self.next_client;
         comp.serial = self.serial;
         comp.stack = self.stack;

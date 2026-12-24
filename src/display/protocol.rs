@@ -15,6 +15,8 @@ use crate::kernel::Kernel;
 /// The largest buffer a client may make: per side, and in all.
 const MAX_BUFFER_SIDE: i32 = 8192;
 const MAX_BUFFER_PIXELS: i64 = 8192 * 4096;
+/// The most damage rectangles a surface keeps until its next commit.
+const MAX_DAMAGE: usize = 256;
 
 fn bad_op(obj: u32) -> ProtoError {
     ProtoError::new(obj, wire::ERR_INVALID_METHOD, "bad opcode")
@@ -84,11 +86,18 @@ impl Compositor {
             2 | 9 => {
                 let r = (a.coord()?, a.coord()?, a.coord()?, a.coord()?);
                 if let Some(surf) = self.surface_mut(s) {
-                    if op == 2 {
-                        surf.pending.damage.push(r);
+                    let list = if op == 2 {
+                        &mut surf.pending.damage
                     } else {
-                        surf.pending.damage_buffer.push(r);
+                        &mut surf.pending.damage_buffer
+                    };
+                    // More rectangles than a frame has are all of it (a
+                    // client need never commit: the list is host memory).
+                    if list.len() >= MAX_DAMAGE {
+                        list.clear();
+                        list.push((0, 0, wire::COORD_MAX, wire::COORD_MAX));
                     }
+                    list.push(r);
                 }
             }
             3 => {
@@ -138,8 +147,9 @@ impl Compositor {
             }
         }
         if let Some(c) = self.clients.get_mut(&cid)
-            && c.surfaces.remove(&sid).is_some()
+            && let Some(surf) = c.surfaces.remove(&sid)
         {
+            self.pixels = self.pixels.saturating_sub(surf.pixels());
             self.compose.lock().unwrap().remove(s);
         }
         if matches!(self.cursor, super::server::Cursor::Surface(c, ..) if c == s) {
@@ -240,6 +250,29 @@ impl Compositor {
             Some(None) => Some(None),
             None => None,
         };
+        // The contents are a copy the host keeps: counted, and a surface
+        // that would take them past what there may be is refused (one
+        // that shows a buffer no larger than its last never is).
+        if let Some(surf) = self.surface(s) {
+            let held = surf.pixels();
+            let new = match &buffer {
+                Some(Some((_, content))) => {
+                    let (w, h) = content.size();
+                    u64::from(w) * u64::from(h)
+                }
+                Some(None) => 0,
+                None => held,
+            };
+            let all = self.pixels.saturating_sub(held).saturating_add(new);
+            if new > held && all > super::server::pixel_budget(self.width, self.height) {
+                return Err(ProtoError::new(
+                    sid,
+                    wire::ERR_NO_MEMORY,
+                    "too many pixels on surfaces",
+                ));
+            }
+            self.pixels = all;
+        }
         let gpu = self.gpu.clone();
         let compose = Arc::clone(&self.compose);
         let Some(surf) = self.surface_mut(s) else {
@@ -788,7 +821,8 @@ fn upload(
         if row == 0 || row >= first + per_read {
             first = row;
             let n = per_read.min(rh - row);
-            let start = buf.offset + ((y0 + row) * stride + x0 * bpp) as u64;
+            // (In 64 bits: a stride is any number at least the row's.)
+            let start = buf.offset + (y0 + row) as u64 * stride as u64 + (x0 * bpp) as u64;
             bytes.clear();
             bytes.resize((n - 1) * stride + rw * bpp, 0);
             kernel.served_file_read(&buf.pool.fd, start, &mut bytes);
