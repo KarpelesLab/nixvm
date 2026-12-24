@@ -481,6 +481,9 @@ impl Question {
 
     /// Read what arrived and send what is due.
     fn step(&mut self, k: &Kernel, netns: u32, servers: &[IpAddr], now: u128) -> Outcome {
+        // (Only the resolvers this question was made for: one about this
+        // machine alone was made for none of them.)
+        let servers = &servers[..servers.len().min(self.dead.len())];
         if let Some((sock, _)) = self.udp {
             while let Some((from, port, msg)) = k.darwin_udp_recv(sock) {
                 // Any of the resolvers asked may answer, a late one too.
@@ -904,6 +907,20 @@ mod tests {
 
     fn labels(s: &str) -> Vec<Vec<u8>> {
         labels_of(s.as_bytes()).unwrap()
+    }
+
+    /// A question about this machine alone (the interface a client names
+    /// as "local only") is made for no resolver, and was then stepped
+    /// with the machine's: the first of them was looked up in a list of
+    /// none.
+    #[test]
+    fn a_question_for_this_machine_alone_asks_no_resolver() {
+        let mut mounts = crate::fs::MountTable::new();
+        mounts.mount("/", Box::new(crate::fs::TmpFs::new()));
+        let k = Kernel::new(crate::abi::Arch::Aarch64, mounts);
+        let servers = [IpAddr::from([192, 0, 2, 53])];
+        let mut q = Question::new(labels("printer.local"), rr::A, 0);
+        assert!(matches!(q.step(&k, 0, &servers, 0), Outcome::Nothing));
     }
 
     #[test]
