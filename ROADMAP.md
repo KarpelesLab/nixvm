@@ -388,15 +388,19 @@ cache, kept under what pins its layers (the layout's manifest digest; for
 `docker save`, a hash of the config's `diff_ids`), each layer checked against
 that before a root is made of it, so a later start reads its manifest and
 config only; and a snapshot of a machine on an image root is restored on
-the root the cache keeps under the digest the snapshot names.
-`nixvm run --
+the root the cache keeps under the digest the snapshot names. `nixvm run --
 <cmd>` and `nixvm shell` with no root named start in `/work` on the official
 Alpine image, pinned by digest and pulled on first use (`--empty-root` for
 none; a build without `oci` and `fetch` says it can't pull). `run` takes
 bind mounts (`-v host:guest[:ro]`), a read-only `/work` (`--workdir-ro`), a
-wall-clock limit (`--timeout`) and the software CPU (`--interp`); `nixvm
-images` lists the cached roots and `nixvm images prune` removes what none of
-them needs. The CLI also has `snapshot`, `restore`, `ctl`, `update`, the
+wall-clock limit (`--timeout`, which also ends a guest whose every process
+sleeps with nothing to wake it, where without a limit that is reported as a
+deadlock at once) and the software CPU (`--interp`); `nixvm images` lists the
+cached roots and `nixvm images prune` removes what none of them needs. A word
+written as an option that a command doesn't have is an error that names it
+and the option it looks like (`run`, `shell`, `pull`, `images`, `restore`,
+`snapshot`, `ctl`, `update`, the one-shot tools), never the command to run,
+an image or a file. The CLI also has `snapshot`, `restore`, `ctl`, `update`, the
 one-shot tools, and flags for CPUs, memory, network policy, disks, displays
 and sound. `Sandbox::execute()` is the embedding entry point: the guest gets
 the stdio, binds, network and limits it is given, and the result says how the
@@ -413,6 +417,15 @@ run went.
   - A source build with the default features has neither `oci` nor `fetch`,
     so no default root (the released binaries have both).
   - No `docker run` named volumes, published ports or healthchecks.
+  - A program from an image root is unpacked before it runs, not as it is
+    touched: the cached root's files have no page source
+    (`MountFs::page_source`), so `execve` reads every loaded byte of the
+    executable out of the squashfs (about 270 of the 390 ms of `node -e 1`,
+    a 125 MB binary) and `mmap` reads a library whole when it is mapped
+    (65 of the 95 ms of `python3 -c pass`); PID 1 is read whole by the
+    sandbox. Wanted: a page source over a second handle on the checked
+    device (fstool's reader is `Sync` and opens a file by inode reference),
+    and `execve` mapping a segment's whole pages from it.
   - No config file (`nixvm.toml`), no structured logging: the parser is
     hand-written and diagnostics are `NIXVM_*` switches.
   - The library is at 0.0.x with no API stability promise.
