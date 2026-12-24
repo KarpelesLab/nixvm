@@ -470,15 +470,24 @@ thread_local! {
 /// it in each fuzzer with `#[global_allocator]`.
 pub struct CapAlloc;
 
+/// Say `text` on the process's standard error itself, before an `abort`:
+/// what `eprintln!` says in a test the harness keeps until the test ends,
+/// which that one doesn't, and without `--nocapture` the run ended with a
+/// signal and not a word of why.
+fn say(text: std::fmt::Arguments) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
 fn over_cap(size: usize, live: usize) {
     if REPORTING.with(|r| r.replace(true)) {
         return;
     }
-    eprintln!(
+    say(format_args!(
         "\nfuzz: an allocation of {size} bytes (with {live} held) is over the cap: \
          sized by the input?\n{}",
         std::backtrace::Backtrace::force_capture()
-    );
+    ));
     report_current("allocation over the cap");
     std::process::abort();
 }
@@ -674,7 +683,11 @@ fn report_current(why: &str) {
     // The lock may be this thread's own (an allocation inside `arm`).
     if let Ok(slots) = SLOTS.try_lock() {
         for s in slots.iter().filter(|s| s.thread == me) {
-            eprintln!("fuzz {}: {why}; reproducer:\n{}", s.name, (s.repro)());
+            say(format_args!(
+                "fuzz {}: {why}; reproducer:\n{}",
+                s.name,
+                (s.repro)()
+            ));
         }
     }
 }
@@ -703,12 +716,12 @@ fn watchdog() {
                 awake(s.since, s.waited_since),
             );
             if ran > case_limit || s.started.elapsed() > 10 * case_limit {
-                eprintln!(
+                say(format_args!(
                     "\nfuzz {}: still running after {:.0}s (a hang); reproducer:\n{}",
                     s.name,
                     case_limit.as_secs_f64(),
                     (s.repro)()
-                );
+                ));
                 std::process::abort();
             }
             if now != s.seen {
@@ -716,12 +729,12 @@ fn watchdog() {
                 s.since = Instant::now();
                 s.waited_since = waited;
             } else if quiet > limit || s.since.elapsed() > 10 * limit {
-                eprintln!(
+                say(format_args!(
                     "\nfuzz {}: no progress for {:.0}s (a hang); reproducer:\n{}",
                     s.name,
                     limit.as_secs_f64(),
                     (s.repro)()
-                );
+                ));
                 std::process::abort();
             }
         }
