@@ -474,7 +474,8 @@ them.
 queued). Past it a sender through a send right waits for a receiver to
 make room — with nothing taken out of it yet — or, with
 `MACH_SEND_TIMEOUT`, gives up after the timeout (`MACH_SEND_TIMED_OUT`);
-the port dying ends the wait. A message through a send-once right (a
+the port dying ends the wait. A limit of 0 is one too: such a port takes
+nothing through a send right until its limit is raised. A message through a send-once right (a
 reply, a notification) and the kernel's own messages go in regardless, as
 on XNU. A send with `MACH_SEND_NOTIFY` that finds the queue full arms the
 name's send-possible request, which is told

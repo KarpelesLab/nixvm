@@ -302,6 +302,21 @@ int main(int argc, char **argv) {
     kv("construct", (u64)call(TRAP_port_construct, self, (i64)&options, 0, (i64)&small, 0, 0, 0));
     kv("one", send(small, MAKE_SEND, 0, 0));
     kv("two", send(small, MAKE_SEND, 0, 0) == SEND_TIMED_OUT);
+    // A limit of none: nothing comes in through a send right, even with
+    // the queue empty; a send-once right's message does; and the limit
+    // raised lets the next one in.
+    kv("took_one", (u64)receive(small));
+    kv("set_none", (u64)set_limit(self, small, 0));
+    kv("none", send(small, MAKE_SEND, 0, 0) == SEND_TIMED_OUT);
+    kv("none_waited", send(small, MAKE_SEND, 0, 20) == SEND_TIMED_OUT);
+    kv("none_once", send(small, MAKE_SEND_ONCE, 0, 0));
+    kv("none_limit", (u64)attribute(self, small, 1, 1, 0));
+    kv("none_raised", (u64)set_limit(self, small, 2) | send(small, MAKE_SEND, 0, 0));
+    options.qlimit = 0;
+    u32 none = 0;
+    kv("construct_none",
+       (u64)call(TRAP_port_construct, self, (i64)&options, 0, (i64)&none, 0, 0, 0));
+    kv("construct_none_full", send(none, MAKE_SEND, 0, 0) == SEND_TIMED_OUT);
     options.qlimit = 5000;
     kv("construct_too_big",
        (u64)call(TRAP_port_construct, self, (i64)&options, 0, (i64)&bad, 0, 0, 0));

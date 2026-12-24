@@ -346,10 +346,11 @@ impl Port {
     }
 
     /// Whether a message sent through a send right has to wait: its queue
-    /// is at its limit. (A limit of none lets one message in, for a
-    /// receiver to take: there is no handing a message over here.)
+    /// is at its limit. (With a limit of none it always is, as on XNU: the
+    /// port takes what comes through send-once rights and from the kernel,
+    /// and a send right's message once its limit is raised.)
     pub(super) fn full(&self) -> bool {
-        let limit = self.qlimit.load(Ordering::Acquire).max(1) as usize;
+        let limit = self.qlimit.load(Ordering::Acquire) as usize;
         self.queue.lock().unwrap().len() >= limit
     }
 
@@ -2129,12 +2130,12 @@ mod tests {
         assert_eq!(&m.data[8..12], &name.to_le_bytes());
         p.made_room();
         assert_eq!(listener.queue.lock().unwrap().len(), 0);
-        // A limit of none still lets one message wait for a receiver.
+        // A limit of none: a send right's message always has to wait.
         p.qlimit.store(0, Ordering::Release);
         while p.queue.lock().unwrap().pop_front().is_some() {}
-        assert!(!p.full());
-        notify::enqueue(p.make_send(), Kmsg::new(1, vec![], 0));
         assert!(p.full());
+        p.qlimit.store(1, Ordering::Release);
+        assert!(!p.full());
         notify::take_wakes();
     }
 }
