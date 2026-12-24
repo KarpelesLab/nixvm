@@ -85,6 +85,8 @@ pub struct Pull {
     tokens: u32,
     /// Indexes followed to the manifest so far.
     indexes: u32,
+    /// The digest of what the reference's tag named.
+    tag_digest: Option<String>,
     manifest_digest: Option<String>,
     config_digest: String,
     config: Option<ImageConfig>,
@@ -125,6 +127,7 @@ impl Pull {
             step,
             tokens: 0,
             indexes: 0,
+            tag_digest: None,
             manifest_digest: None,
             config_digest: String::new(),
             config: None,
@@ -289,6 +292,12 @@ impl Pull {
                 }
                 let v = json::parse(&resp.body)
                     .map_err(|e| OciError::Manifest(format!("{}: {e}", self.reference)))?;
+                // Asked for by tag, the document is named by what it hashes
+                // to: the digest the tag stands for, today.
+                let by_tag = (!r.starts_with("sha256:")).then(|| super::digest_of(&resp.body));
+                if by_tag.is_some() {
+                    self.tag_digest.clone_from(&by_tag);
+                }
                 let media = v
                     .str_at("mediaType")
                     .or_else(|| resp.header("content-type"))
@@ -317,11 +326,7 @@ impl Pull {
                             .into(),
                     ));
                 }
-                self.manifest_digest = Some(if r.starts_with("sha256:") {
-                    r
-                } else {
-                    super::digest_of(&resp.body)
-                });
+                self.manifest_digest = Some(by_tag.unwrap_or(r));
                 self.config_digest = v
                     .get("config")
                     .and_then(|c| c.str_at("digest"))
@@ -433,6 +438,21 @@ impl Pull {
     #[must_use]
     pub fn manifest_digest(&self) -> Option<&str> {
         self.manifest_digest.as_deref()
+    }
+
+    /// The digest of what the reference's tag named — an index of platforms,
+    /// or one image's manifest — once the registry has said: what the same
+    /// name with `@` and this digest pulls again, whatever the tag is moved
+    /// to since. `None` for a reference by digest, which asks for no tag.
+    #[must_use]
+    pub fn tag_digest(&self) -> Option<&str> {
+        self.tag_digest.as_deref()
+    }
+
+    /// Whether [`Pull::next_request`] asks what the reference's tag names.
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+    pub(crate) fn wants_tag(&self) -> bool {
+        matches!(&self.step, Step::Manifest(r) if !r.starts_with("sha256:"))
     }
 
     /// The image's config, once it's in (before the first layer is asked

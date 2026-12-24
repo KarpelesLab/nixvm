@@ -153,7 +153,16 @@ impl Driver<'_> {
             {
                 store(path, &resp.body);
             }
+            // What a tag names is kept under the digest it hashes to, like
+            // what a digest names: a start that goes by the tag's record
+            // (`crate::oci::TagRecord`) finds the image from there.
+            let named = (resp.status == 200 && self.cache.is_some() && pull.wants_tag())
+                .then(|| resp.body.clone());
             pull.feed(resp)?;
+            if let (Some(body), Some(cache), Some(digest)) = (named, self.cache, pull.tag_digest())
+            {
+                store(&blob_path(cache, digest), &body);
+            }
             (self.progress)(pull, 0);
         }
         Ok(())

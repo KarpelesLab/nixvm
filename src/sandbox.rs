@@ -176,6 +176,11 @@ pub struct Config {
     /// take; `None` is [`Config::arch`]'s ([`SandboxBuilder::platform`]).
     #[cfg(feature = "oci")]
     pub platform: Option<crate::oci::Platform>,
+    /// For an image root named by tag: whether the registry is asked what
+    /// the tag names ([`SandboxBuilder::pull_policy`]); `None` is
+    /// `NIXVM_PULL`'s, else [`PullPolicy::Missing`](crate::oci::PullPolicy).
+    #[cfg(feature = "oci")]
+    pub pull: Option<crate::oci::PullPolicy>,
     /// Force the software interpreter instead of the best hardware backend.
     /// Used by CI, the browser (wasm) target, and for portability.
     pub prefer_interp: bool,
@@ -325,6 +330,8 @@ impl Default for SandboxBuilder {
                 arch_explicit: false,
                 #[cfg(feature = "oci")]
                 platform: None,
+                #[cfg(feature = "oci")]
+                pull: None,
                 prefer_interp: false,
                 binds: Vec::new(),
                 mounts: Vec::new(),
@@ -801,6 +808,19 @@ impl SandboxBuilder {
         let mut b = self.arch(platform.arch());
         b.config.platform = Some(platform);
         b
+    }
+
+    /// Whether the registry is asked what the image's tag names
+    /// ([`SandboxBuilder::image`]), as `docker run --pull` says:
+    /// [`PullPolicy::Missing`](crate::oci::PullPolicy::Missing) (the
+    /// default) starts a tag resolved before from the image cache with no
+    /// request at all, `Always` asks at every start, `Never` starts only
+    /// what the cache holds. Without this, `NIXVM_PULL` says.
+    #[cfg(feature = "oci")]
+    #[must_use]
+    pub fn pull_policy(mut self, policy: crate::oci::PullPolicy) -> Self {
+        self.config.pull = Some(policy);
+        self
     }
 
     /// Run a Docker/OCI image: a registry name or an archive path (see
@@ -1380,8 +1400,14 @@ impl Sandbox {
     /// other (on the interpreter).
     #[cfg(feature = "oci")]
     fn load_image(&self, name: &str) -> Result<ImageRoot, Error> {
-        use crate::oci::{Image, OciError, Platform};
+        use crate::oci::{Image, OciError, Platform, PullPolicy};
         let arch = self.config.arch;
+        let policy = match self.config.pull {
+            Some(p) => p,
+            None => PullPolicy::from_env()
+                .map_err(Error::Config)?
+                .unwrap_or_default(),
+        };
         let other = match arch {
             Arch::X86_64 => Arch::Aarch64,
             Arch::Aarch64 => Arch::X86_64,
@@ -1400,15 +1426,18 @@ impl Sandbox {
             }
             #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
             {
-                match cached_image_root(name, p) {
+                match cached_image_root(name, p, policy) {
                     // A cache that can't be written or read is only a
                     // slower start: the image as pulled, in memory.
-                    Err(OciError::Io(_)) => in_memory(crate::oci::pull_platform(name, p)?),
+                    Err(OciError::Io(_)) if policy != PullPolicy::Never => {
+                        in_memory(crate::oci::pull_platform(name, p)?)
+                    }
                     r => r,
                 }
             }
             #[cfg(not(all(feature = "fetch", not(target_arch = "wasm32"))))]
             {
+                let _ = policy;
                 Err(OciError::Fetch(format!(
                     "{name} isn't a file, and pulling it from a registry needs the `fetch` feature"
                 )))
@@ -1901,10 +1930,12 @@ type ImageRoot = (crate::oci::ImageConfig, Box<dyn MountFs>);
 fn cached_image_root(
     name: &str,
     platform: crate::oci::Platform,
+    policy: crate::oci::PullPolicy,
 ) -> Result<ImageRoot, crate::oci::OciError> {
     let opts = crate::image::PullOptions {
         credentials: crate::env::var("NIXVM_REGISTRY_USER")
             .zip(crate::env::var("NIXVM_REGISTRY_PASSWORD")),
+        policy,
         ..crate::image::PullOptions::default()
     };
     let cache = ImageStore::default_location();

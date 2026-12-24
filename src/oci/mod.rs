@@ -18,6 +18,7 @@ pub mod json;
 mod platform;
 mod pull;
 mod reference;
+mod tags;
 
 #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 pub(crate) mod fetch;
@@ -30,6 +31,7 @@ pub use flatten::flatten;
 pub use platform::Platform;
 pub use pull::{Pull, Request, Response};
 pub use reference::Reference;
+pub use tags::{MAX_TAG_RECORD, PullPolicy, TagRecord};
 
 use crate::abi::Arch;
 use crate::fs::{MountTable, NodeKind};

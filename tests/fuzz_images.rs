@@ -5,9 +5,10 @@
 //! configs, layer tars and their flattening ([`nixvm::oci::flatten`]), the
 //! gzip and zstd streams around them ([`nixvm::oci::decompress`]), the
 //! `.tar` root unpacker ([`nixvm::fs::tar`]), and the small text formats
-//! on the way (JSON, image references, platform names, `--user` against
-//! the image's `/etc/passwd` and `/etc/group`), with two that aren't an
-//! image's: `NIXVM_DENY_SYSCALLS` and the control socket's frames.
+//! on the way (JSON, image references, platform names, the image cache's
+//! record of what a tag named, `--user` against the image's `/etc/passwd`
+//! and `/etc/group`), with two that aren't an image's:
+//! `NIXVM_DENY_SYSCALLS` and the control socket's frames.
 //! An image is whatever a registry or a file says: one made to hurt must be
 //! refused, or flattened into a root that hangs together, and never make
 //! the host panic, hang, or hold more than the machine may give a guest
@@ -48,7 +49,9 @@ use std::sync::Mutex;
 use fuzz_common::{Rng, check_bytes, drive, mutate, panics_quietly};
 use nixvm::abi::Arch;
 use nixvm::fs::{FsToolMount, MountTable, TmpFs};
-use nixvm::oci::{self, Image, ImageConfig, Platform, Pull, Reference, Response, RunOptions, json};
+use nixvm::oci::{
+    self, Image, ImageConfig, Platform, Pull, Reference, Response, RunOptions, TagRecord, json,
+};
 use nixvm::sandbox::control::wire;
 
 #[global_allocator]
@@ -683,7 +686,7 @@ pub fn image_text_target(input: &[u8]) {
         return;
     };
     let lossy = String::from_utf8_lossy(text);
-    match which % 6 {
+    match which % 7 {
         0 => {
             if let Ok(v) = json::parse(text) {
                 json_walk(&v, 0);
@@ -737,7 +740,7 @@ pub fn image_text_target(input: &[u8]) {
             );
             let _ = wire::hello(text, std::io::sink());
         }
-        _ => {
+        5 => {
             if let Ok(p) = nixvm::policy::SyscallPolicy::parse(&lossy) {
                 for arch in [Arch::X86_64, Arch::Aarch64] {
                     let c = p.compile(arch);
@@ -747,7 +750,99 @@ pub fn image_text_target(input: &[u8]) {
                 }
             }
         }
+        _ => {
+            // The image cache's record of what a tag named: a file anyone
+            // who can write the cache writes. What reads as one is exactly
+            // what is written for it, and names a tag, a platform and a
+            // digest that are each one: the image it stands for, by digest,
+            // is a reference a pull takes, and its file's name no path.
+            let Some(r) = TagRecord::parse(text) else {
+                return;
+            };
+            assert!(text.len() <= oci::MAX_TAG_RECORD);
+            assert_eq!(r.encode().as_bytes(), text);
+            let named = Reference::parse(&r.name).expect("a name that parses");
+            assert!(!named.is_digest(), "{}", r.name);
+            assert_eq!(named.to_string(), r.name);
+            assert!(r.is_for(&named, r.platform));
+            let pinned = r.pinned().expect("a name and a digest");
+            let by_digest = Reference::parse(&pinned).expect("a reference by digest");
+            assert!(by_digest.is_digest(), "{pinned}");
+            assert_eq!(by_digest.reference, r.digest);
+            assert_eq!(
+                (&by_digest.registry, &by_digest.repository),
+                (&named.registry, &named.repository)
+            );
+            let file = TagRecord::file_name(&named, r.platform);
+            assert!(
+                file.len() == 64 && file.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{file}"
+            );
+        }
     }
+}
+
+/// A record of what a tag named, as the image cache keeps it, or nearly.
+fn tag_record(rng: &mut Rng) -> String {
+    // Half of them real ones, as the cache writes them.
+    if rng.chance(1, 2) {
+        let name = rng.pick(&[
+            "alpine:3.22",
+            "python",
+            "ghcr.io/o/i:v1",
+            "localhost:5000/a/b:latest",
+            "registry.example.com:443/x_y-z.w:a.b-c_d",
+        ]);
+        let name = Reference::parse(name).expect("a name");
+        let platform = rng.pick(&[
+            Platform::Amd64,
+            Platform::Arm64,
+            Platform::ArmV7,
+            Platform::ArmV6,
+        ]);
+        let digest = oci::digest_of(&rng.bytes(32));
+        let when = rng.interesting();
+        return TagRecord::new(&name, platform, &digest, when).encode();
+    }
+    let name = if rng.chance(1, 2) {
+        // As written: what a name parses to, where it does.
+        let name = reference(rng);
+        Reference::parse(&name).map_or(name, |r| r.to_string())
+    } else {
+        reference(rng)
+    };
+    let platform = rng.pick(&[
+        "linux/amd64",
+        "linux/arm64",
+        "linux/arm/v7",
+        "linux/arm/v6",
+        "amd64",
+        "linux/arm",
+        "",
+    ]);
+    let digest = rng.pick(&[
+        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+        "sha256:../../../../../../../../../../../../../../../../../../etc/passwd",
+        "sha512:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "sha256:00",
+        "",
+    ]);
+    let when = rng.pick(&[
+        "0",
+        "1766000000",
+        "18446744073709551615",
+        "18446744073709551616",
+        "-1",
+        "+1",
+        "007",
+        "1e9",
+        "",
+    ]);
+    let magic = rng.pick(&["nixvm-tag 1", "nixvm-tag 1", "nixvm-tag 2", "nixvm-tag", ""]);
+    let end = rng.pick(&["\n", "\n", "", "\n\n", "\r\n", "\nmore\n"]);
+    let sep = rng.pick(&["\n", "\n", "\n", "\r\n", " ", "\0"]);
+    format!("{magic}{sep}{name}{sep}{platform}{sep}{digest}{sep}{when}{end}")
 }
 
 fn reference(rng: &mut Rng) -> String {
@@ -845,7 +940,7 @@ fn image_text() {
     fuzz_common::on_small_stack(1024, || {
         drive(name, 4000, |seed| {
             let mut rng = Rng::new(seed);
-            let which = rng.below(6) as u8;
+            let which = rng.below(7) as u8;
             let mut text = match which {
                 0 | 1 => {
                     let mut s = String::new();
@@ -873,7 +968,8 @@ fn image_text() {
                     .as_bytes()
                     .to_vec(),
                 4 => frames(&mut rng),
-                _ => policy(&mut rng).into_bytes(),
+                5 => policy(&mut rng).into_bytes(),
+                _ => tag_record(&mut rng).into_bytes(),
             };
             if rng.chance(1, 3) {
                 mutate(&mut rng, &mut text);

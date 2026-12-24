@@ -10,7 +10,10 @@ use crate::abi::Arch;
 use crate::fs::FsToolMount;
 use crate::http::Http;
 use crate::oci::fetch::{Driver, Remove, blob_path, temp_next_to};
-use crate::oci::{ImageConfig, OciError, Platform, Pull, Reference, decompress_layers, flatten};
+use crate::oci::{
+    ImageConfig, MAX_TAG_RECORD, OciError, Platform, Pull, PullPolicy, Reference, TagRecord,
+    decompress_layers, flatten,
+};
 
 /// The official Alpine Linux image, 3.22, by the digest of its multi-platform
 /// index on Docker Hub (as `docker buildx imagetools inspect alpine:3.22`
@@ -53,6 +56,9 @@ pub struct PullOptions<'a> {
     /// the reference names: a mirror or a pull-through cache. The digests
     /// are checked all the same.
     pub registry_base: Option<String>,
+    /// Whether the registry is asked what a tag names when the cache has an
+    /// answer already ([`PullPolicy::Missing`], the default: it isn't).
+    pub policy: PullPolicy,
     /// Hears how far the pull has got, as it goes.
     pub progress: Option<&'a mut dyn FnMut(PullProgress)>,
 }
@@ -66,6 +72,7 @@ impl core::fmt::Debug for PullOptions<'_> {
             .field("proxy", &self.proxy)
             .field("credentials", &self.credentials.as_ref().map(|c| &c.0))
             .field("registry_base", &self.registry_base)
+            .field("policy", &self.policy)
             .field("progress", &self.progress.is_some())
             .finish()
     }
@@ -186,13 +193,17 @@ fn build_root(blobs: &Path, layers: &[String], digest: &str, path: &Path) -> Res
 /// `alpine:3.22@sha256:<index digest>`
 /// pins the platform index, the index pins each platform's manifest, which
 /// pins the config and layers. A reference by tag alone (`alpine:3.22`) works
-/// too, but only a digest pins it: a tag can be moved to other content, and
-/// asking what it names takes a request every time.
+/// too, but only a digest pins it: a tag can be moved to other content. What
+/// the registry said a tag names is remembered ([`TagRecord`]), and
+/// [`PullOptions::policy`] says whether it is asked again
+/// ([`PullPolicy::Missing`], the default: not while the image it named is
+/// still here, so a start by tag makes no request either).
 ///
 /// The cache directory holds:
 ///
-/// * `blobs/sha256/<hex>` — every manifest named by digest, config and layer,
-///   as the registry sent it (layers still compressed). A layer streams to
+/// * `blobs/sha256/<hex>` — every manifest, config and layer, as the registry
+///   sent it (layers still compressed), under the digest that names it (what
+///   a tag named, under the digest it hashes to). A layer streams to
 ///   disk as it downloads, hashed on the way, and only takes its name once it
 ///   matches its digest. A blob is checked against its digest again every
 ///   time it is read from there.
@@ -202,6 +213,12 @@ fn build_root(blobs: &Path, layers: &[String], digest: &str, path: &Path) -> Res
 ///   layers only, moved into place whole, and read back only as the table
 ///   says ([`Pulled::open`]); one that is cut short or otherwise not whole
 ///   is made again.
+/// * `tags/<hex>` — what a tag named for a platform when the registry was
+///   last asked, and when: a few lines of text ([`TagRecord`]), which say
+///   only which digest to start from. Everything is then checked against
+///   that digest as if the reference had named it, so a record that was
+///   tampered with or damaged leads to content that checks or to none.
+/// * `names/<hex>` — what each root was asked for as, for a listing.
 ///
 /// A pull whose root is already there stops as soon as it knows the manifest
 /// (and config): for a reference by digest that's all from `blobs/`
@@ -298,6 +315,91 @@ pub fn cached_image_platform(
     }))
 }
 
+/// What [`pull_image_platform`] gives under `policy` without asking anyone,
+/// and `None` when it would ask the registry (or, under
+/// [`PullPolicy::Never`], fail): [`cached_image_platform`] for a reference
+/// by digest; for one by tag, unless the policy is to ask every time, the
+/// image the tag named when the registry was last asked, while `cache_dir`
+/// still holds all of it. Nothing is fetched and nothing is written.
+///
+/// # Errors
+/// As [`cached_image_platform`].
+pub fn cached_image_for(
+    reference: &str,
+    platform: Platform,
+    cache_dir: &Path,
+    policy: PullPolicy,
+) -> Result<Option<Pulled>, OciError> {
+    if let Some(pulled) = cached_image_platform(reference, platform, cache_dir)? {
+        return Ok(Some(pulled));
+    }
+    let reference = Reference::parse(reference)?;
+    if policy == PullPolicy::Always || reference.is_digest() {
+        return Ok(None);
+    }
+    Ok(cached_tag(&reference, platform, cache_dir))
+}
+
+/// What [`cached_image_platform`] gives for the image `reference`'s tag
+/// named when the registry was last asked ([`TagRecord`]), if `cache_dir`
+/// has a record of that and still holds all of the image. The record only
+/// says which digest to look for: everything is checked against it as for a
+/// reference that named it.
+fn cached_tag(reference: &Reference, platform: Platform, cache_dir: &Path) -> Option<Pulled> {
+    let record = read_tag(&tag_path(cache_dir, reference, platform))?;
+    if !record.is_for(reference, platform) {
+        return None;
+    }
+    let mut pulled = cached_image_platform(&record.pinned()?, platform, cache_dir).ok()??;
+    pulled.reference = reference.clone();
+    Some(pulled)
+}
+
+/// Where `cache_dir` keeps the record of what `reference`'s tag named for
+/// `platform`.
+fn tag_path(cache_dir: &Path, reference: &Reference, platform: Platform) -> PathBuf {
+    cache_dir
+        .join("tags")
+        .join(TagRecord::file_name(reference, platform))
+}
+
+/// The record in the file at `path`, if it holds one.
+fn read_tag(path: &Path) -> Option<TagRecord> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_TAG_RECORD as u64 + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    TagRecord::parse(&data)
+}
+
+/// Record that the registry said `reference`'s tag names `digest` for
+/// `platform`, now. A record that can't be written is a request more at the
+/// next start.
+fn note_tag(cache_dir: &Path, reference: &Reference, platform: Platform, digest: &str) {
+    let record = TagRecord::new(
+        reference,
+        platform,
+        digest,
+        crate::clock::now_unix().as_secs(),
+    );
+    // (Only what reads back: a tag is the caller's word.)
+    let text = record.encode();
+    if TagRecord::parse(text.as_bytes()).as_ref() != Some(&record) {
+        return;
+    }
+    let path = tag_path(cache_dir, reference, platform);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = temp_next_to(&path);
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// [`pull_image`] for `platform` (see [`pull_platform`]).
 ///
 /// # Errors
@@ -308,12 +410,20 @@ pub fn pull_image_platform(
     cache_dir: &Path,
     opts: PullOptions<'_>,
 ) -> Result<Pulled, OciError> {
-    // All here already: nobody to ask.
-    if let Some(pulled) = cached_image_platform(reference, platform, cache_dir)? {
+    // All here already — or a tag the registry has named before, whose
+    // image is: nobody to ask.
+    if let Some(pulled) = cached_image_for(reference, platform, cache_dir, opts.policy)? {
         note_use(&pulled.path, reference, platform);
         return Ok(pulled);
     }
     let mut p = Pull::for_platform(reference, platform)?;
+    if opts.policy == PullPolicy::Never {
+        return Err(OciError::Fetch(format!(
+            "{} ({platform}) isn't in the image cache, and the pull policy `never` keeps \
+             from asking the registry for it (`nixvm pull` fetches it)",
+            p.reference()
+        )));
+    }
     if let Some((u, pw)) = &opts.credentials {
         p.set_credentials(u, pw);
     }
@@ -370,6 +480,9 @@ pub fn pull_image_platform(
         build_root(&blobs, p.layer_digests(), digest, &path)?;
     }
     note_use(&path, reference, platform);
+    if let Some(named) = p.tag_digest() {
+        note_tag(cache_dir, p.reference(), platform, named);
+    }
     Ok(Pulled {
         reference: p.reference().clone(),
         manifest_digest: digest.to_string(),
@@ -456,6 +569,64 @@ pub struct CachedRoot {
     pub last_used: Option<SystemTime>,
     /// The layers it was flattened from, bottom first.
     pub layers: Vec<String>,
+}
+
+/// What a cache remembers of a tag ([`cached_tags`]).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct CachedTag {
+    /// The image as named, the platform, the digest the registry gave for
+    /// the tag, and when.
+    pub record: TagRecord,
+    /// The record's file.
+    pub path: PathBuf,
+    /// The manifest of the image that digest leads to for the platform
+    /// ([`CachedRoot::manifest_digest`] of the root a start by the tag
+    /// takes), while the cache holds all of it; `None` when it doesn't any
+    /// more: the next start by the tag asks the registry again.
+    pub manifest_digest: Option<String>,
+}
+
+/// The tags `cache_dir` has a record of, by name. A file under `tags/` that
+/// isn't the record its name says (see [`TagRecord::parse`]) is left out.
+///
+/// # Errors
+/// Reading the cache directory (one that isn't there holds none).
+pub fn cached_tags(cache_dir: &Path) -> std::io::Result<Vec<CachedTag>> {
+    let mut tags = Vec::new();
+    for entry in read_dir(&cache_dir.join("tags"))? {
+        let path = entry.path();
+        let Some(record) = tag_in(&path) else {
+            continue;
+        };
+        let manifest_digest = record
+            .pinned()
+            .and_then(|pinned| {
+                cached_image_platform(&pinned, record.platform, cache_dir)
+                    .ok()
+                    .flatten()
+            })
+            .map(|p| p.manifest_digest);
+        tags.push(CachedTag {
+            record,
+            path,
+            manifest_digest,
+        });
+    }
+    tags.sort_by(|a, b| {
+        (&a.record.name, a.record.platform.to_string())
+            .cmp(&(&b.record.name, b.record.platform.to_string()))
+    });
+    Ok(tags)
+}
+
+/// The record in the file at `path` (`<cache>/tags/<name>`), if it holds the
+/// one its name says.
+fn tag_in(path: &Path) -> Option<TagRecord> {
+    let record = read_tag(path)?;
+    let reference = Reference::parse(&record.name).ok()?;
+    let name = TagRecord::file_name(&reference, record.platform);
+    (path.file_name()?.to_str()? == name).then_some(record)
 }
 
 /// The roots `cache_dir` holds, most recently used first.
@@ -561,7 +732,9 @@ pub struct Pruned {
 /// blobs no remaining root was made from or is found by (a layer, the root's
 /// manifest, its config, the indexes that name it), and downloads and roots
 /// left half written. A root that stays keeps what starting it without the
-/// network takes ([`cached_image_platform`]).
+/// network takes ([`cached_image_platform`]), the record of each tag that
+/// named it included; the record of a tag whose root is gone goes too (the
+/// next start by that tag asks the registry what it names).
 ///
 /// Another process may be pulling into the same cache: unless
 /// [`PruneOptions::all`], a file no root accounts for is removed only once it
@@ -677,6 +850,23 @@ pub fn prune(cache_dir: &Path, opts: PruneOptions) -> std::io::Result<Pruned> {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+    // Records of tags whose image isn't all here any more (its root went
+    // above, or before), and files that are no record. One being written
+    // has another name until it is whole, and follows its root.
+    for entry in read_dir(&cache_dir.join("tags"))? {
+        let path = entry.path();
+        let leads = tag_in(&path).is_some_and(|record| {
+            record.pinned().is_some_and(|pinned| {
+                matches!(
+                    cached_image_platform(&pinned, record.platform, cache_dir),
+                    Ok(Some(_))
+                )
+            })
+        });
+        if opts.all || (!leads && old(&entry)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     Ok(done)
 }
 
@@ -700,12 +890,13 @@ fn read_json(path: &Path) -> Option<crate::oci::json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_server::{Req, Resp, Server, To, pem, self_signed, serve_later};
+    use super::super::test_server::{Req, Resp, Server, To, pem, self_signed, serve, serve_later};
     use super::*;
     use crate::fs::MountFs;
     use crate::oci::digest_of;
     use crate::oci::fetch::blob_path;
     use crate::oci::flatten::tests::{entry, tar};
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct TempDir(PathBuf);
@@ -743,6 +934,11 @@ mod tests {
     /// One platform's manifest (its `/etc/alpine-release` says `name`:
     /// `amd64`, `arm/v7`, …), its blobs and its layers' digests.
     fn platform(name: &str) -> (Vec<u8>, Blobs, Vec<String>) {
+        platform_saying(name, name)
+    }
+
+    /// [`platform`], with `says` in its `/etc/alpine-release`.
+    fn platform_saying(name: &str, says: &str) -> (Vec<u8>, Blobs, Vec<String>) {
         let arch = name.split('/').next().unwrap_or(name);
         let base = tar(&[
             entry("etc/", b'5', "", b""),
@@ -750,7 +946,7 @@ mod tests {
                 "etc/alpine-release",
                 b'0',
                 "",
-                format!("{name}\n").as_bytes(),
+                format!("{says}\n").as_bytes(),
             ),
             entry("etc/motd", b'0', "", b"hello\n"),
             entry("bin/", b'5', "", b""),
@@ -1291,26 +1487,377 @@ mod tests {
         assert_eq!(files(&cache.0.join("roots")).len(), 3);
     }
 
+    /// A registry at `/v2/test/img` that asks for no login: its tag `1.0`
+    /// names what `tagged` holds now (an index, or one image's manifest),
+    /// and every blob of `blobs` is there under its digest. Its name, and
+    /// the image by that tag.
+    fn tag_registry(blobs: Blobs, tagged: Arc<Mutex<Vec<u8>>>) -> (Server, String) {
+        let srv = serve(
+            None,
+            Arc::new(move |r: &Req| {
+                let by_digest = |d: &str| {
+                    blobs
+                        .iter()
+                        .find(|(k, _)| k == d)
+                        .map_or_else(|| Resp::status(404), |(_, b)| Resp::ok(b.clone()))
+                };
+                if let Some(rf) = r.path.strip_prefix("/v2/test/img/manifests/") {
+                    return if rf == "1.0" {
+                        Resp::ok(tagged.lock().unwrap().clone())
+                    } else {
+                        by_digest(rf)
+                    };
+                }
+                match r.path.strip_prefix("/v2/test/img/blobs/") {
+                    Some(d) => by_digest(d),
+                    None => Resp::status(404),
+                }
+            }),
+        );
+        let name = format!("{}/test/img:1.0", srv_name(&srv));
+        (srv, name)
+    }
+
+    /// Two images for [`tag_registry`]: the index of [`image`], and one
+    /// amd64 image whose release file says `moved`, as its manifest. What
+    /// the tag names (the first, to start with), and both.
+    fn two_images() -> (Blobs, Arc<Mutex<Vec<u8>>>, Image, Vec<u8>) {
+        let first = image();
+        let (second, more, _) = platform_saying("amd64", "moved");
+        let mut blobs = first.blobs.clone();
+        blobs.extend(more);
+        blobs.push((digest_of(&second), second.clone()));
+        let tagged = Arc::new(Mutex::new(first.index.clone()));
+        (blobs, tagged, first, second)
+    }
+
+    fn with_policy<'a>(policy: PullPolicy) -> PullOptions<'a> {
+        PullOptions {
+            policy,
+            ..PullOptions::default()
+        }
+    }
+
+    /// The one record in `cache`'s `tags/`.
+    fn the_tag(cache: &Path) -> (PathBuf, TagRecord) {
+        let tags = cache.join("tags");
+        let names = files(&tags);
+        assert_eq!(names.len(), 1, "{names:?}");
+        let path = tags.join(&names[0]);
+        let record = TagRecord::parse(&std::fs::read(&path).unwrap()).expect("a record");
+        (path, record)
+    }
+
     #[test]
-    fn a_tag_is_asked_for_every_time_but_its_root_is_reused() {
-        let (srv, _tamper, by_digest) = http_registry();
-        let reference = by_digest.split('@').next().unwrap().to_string() + ":1.0";
+    fn a_tag_resolved_before_starts_from_the_cache_without_the_registry() {
+        let (blobs, tagged, first, second) = two_images();
+        let (srv, reference) = tag_registry(blobs, tagged.clone());
         let cache = TempDir::new("tag");
-        check_root(
-            pull(&reference, Arch::X86_64, &cache.0, PullOptions::default()).unwrap(),
-            "amd64",
-        );
-        srv.take_log();
-        check_root(
-            pull(&reference, Arch::X86_64, &cache.0, PullOptions::default()).unwrap(),
-            "amd64",
-        );
+        let get = |policy| pull_image(&reference, Arch::X86_64, &cache.0, with_policy(policy));
+        let says = |pulled: &Pulled, what: &str| check_root(pulled.open().unwrap(), what);
+
+        // Nothing here yet: `never` says so, and asks nobody.
+        let e = get(PullPolicy::Never).unwrap_err().to_string();
+        assert!(e.contains("isn't in the image cache"), "{e}");
+        assert!(e.contains("never"), "{e}");
+        assert_eq!(srv.take_log(), Vec::<String>::new());
+        assert!(!cache.0.exists(), "and writes nothing");
+
+        // The first start asks what the tag names, and keeps the answer:
+        // the digest of the index, and the index under it.
+        let pulled = get(PullPolicy::Missing).unwrap();
+        assert_eq!(pulled.manifest_digest, first.amd64_manifest);
+        assert_eq!(pulled.reference.to_string(), reference);
+        says(&pulled, "amd64");
         let log = srv.take_log();
-        assert!(log.iter().any(|p| p.ends_with("/manifests/1.0")), "{log:?}");
-        assert!(
-            !log.iter().any(|p| p.starts_with("/cdn/")),
-            "no blob fetched again: {log:?}"
+        assert_eq!(log[0], "/v2/test/img/manifests/1.0", "{log:?}");
+        let (record_path, record) = the_tag(&cache.0);
+        assert_eq!(record.name, reference);
+        assert_eq!(record.platform, Platform::Amd64);
+        assert_eq!(record.digest, digest_of(&first.index));
+        let now = crate::clock::now_unix().as_secs();
+        assert!((now - 60..=now).contains(&record.resolved), "{record:?}");
+        assert_eq!(
+            std::fs::read(blob_path(&cache.0.join("blobs"), &record.digest)).unwrap(),
+            first.index
         );
+
+        // The next asks nobody at all, by default and when told never to.
+        for policy in [PullPolicy::Missing, PullPolicy::Never] {
+            let again = get(policy).unwrap();
+            assert_eq!(again.manifest_digest, first.amd64_manifest);
+            assert_eq!(again.path, pulled.path);
+            assert_eq!(again.reference.to_string(), reference);
+            says(&again, "amd64");
+            assert_eq!(srv.take_log(), Vec::<String>::new(), "{policy}");
+        }
+        assert_eq!(
+            cached_image_for(&reference, Platform::Amd64, &cache.0, PullPolicy::Always)
+                .unwrap()
+                .map(|p| p.manifest_digest),
+            None,
+            "a tag is the registry's to say, when it is to be asked"
+        );
+        // `always` asks what the tag names, and fetches nothing it has.
+        says(&get(PullPolicy::Always).unwrap(), "amd64");
+        assert_eq!(srv.take_log(), ["/v2/test/img/manifests/1.0"]);
+        // Another platform of the same tag is another question.
+        let arm = pull_image(&reference, Arch::Aarch64, &cache.0, PullOptions::default()).unwrap();
+        says(&arm, "arm64");
+        assert_eq!(srv.take_log()[0], "/v2/test/img/manifests/1.0");
+        assert_eq!(files(&cache.0.join("tags")).len(), 2);
+        std::fs::remove_file(tag_path(
+            &cache.0,
+            &Reference::parse(&reference).unwrap(),
+            Platform::Arm64,
+        ))
+        .unwrap();
+
+        // The tag is moved to another image. A start goes on with what it
+        // has, as `docker run` does, until one asks.
+        *tagged.lock().unwrap() = second.clone();
+        for policy in [PullPolicy::Missing, PullPolicy::Never] {
+            says(&get(policy).unwrap(), "amd64");
+            assert_eq!(srv.take_log(), Vec::<String>::new());
+        }
+        let moved = get(PullPolicy::Always).unwrap();
+        assert_eq!(moved.manifest_digest, digest_of(&second));
+        says(&moved, "moved");
+        let log = srv.take_log();
+        assert_eq!(log[0], "/v2/test/img/manifests/1.0", "{log:?}");
+        assert!(log.len() > 1, "its config and layers: {log:?}");
+        // The record follows: the tag named a manifest this time.
+        let (_, record) = the_tag(&cache.0);
+        assert_eq!(record.digest, digest_of(&second));
+        for policy in [PullPolicy::Missing, PullPolicy::Never] {
+            says(&get(policy).unwrap(), "moved");
+            assert_eq!(srv.take_log(), Vec::<String>::new());
+        }
+
+        // The image the tag named gone from the cache, a start asks again
+        // (and `never` refuses).
+        std::fs::remove_file(&moved.path).unwrap();
+        let e = get(PullPolicy::Never).unwrap_err().to_string();
+        assert!(e.contains("isn't in the image cache"), "{e}");
+        assert_eq!(srv.take_log(), Vec::<String>::new());
+        says(&get(PullPolicy::Missing).unwrap(), "moved");
+        assert_eq!(srv.take_log(), ["/v2/test/img/manifests/1.0"]);
+        assert!(record_path.exists());
+    }
+
+    #[test]
+    fn a_tag_record_names_a_digest_and_nothing_is_taken_on_its_word() {
+        let (blobs, tagged, first, second) = two_images();
+        let (srv, reference) = tag_registry(blobs, tagged);
+        let cache = TempDir::new("tagrecord");
+        let get = |policy| pull_image(&reference, Arch::X86_64, &cache.0, with_policy(policy));
+        get(PullPolicy::Missing).unwrap();
+        let (path, good) = the_tag(&cache.0);
+        srv.take_log();
+        let asked = |srv: &Server| {
+            let log = srv.take_log();
+            assert!(
+                log.len() <= 1 && log.iter().all(|p| p == "/v2/test/img/manifests/1.0"),
+                "{log:?}"
+            );
+            !log.is_empty()
+        };
+
+        // A record that isn't one is no answer: the registry is asked, and
+        // the record written again.
+        let other = digest_of(b"something else");
+        let not_records: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"nixvm-tag 1\n".to_vec(),
+            vec![0xff; 4096],
+            vec![b'\n'; 1 << 20],
+            good.encode()
+                .replace("nixvm-tag 1", "nixvm-tag 9")
+                .into_bytes(),
+            // A digest that is a path.
+            good.encode()
+                .replace(&good.digest, "sha256:../../../../etc/passwd")
+                .into_bytes(),
+            // Another tag's record, put under this one's name.
+            good.encode().replace(":1.0", ":2.0").into_bytes(),
+            // Another platform's.
+            good.encode()
+                .replace("linux/amd64", "linux/arm64")
+                .into_bytes(),
+            // A digest nothing here has.
+            good.encode().replace(&good.digest, &other).into_bytes(),
+        ];
+        for bad in &not_records {
+            std::fs::write(&path, bad).unwrap();
+            let e = get(PullPolicy::Never).unwrap_err().to_string();
+            assert!(e.contains("isn't in the image cache"), "{e}");
+            assert!(!asked(&srv), "never asks");
+            check_root(get(PullPolicy::Missing).unwrap().open().unwrap(), "amd64");
+            assert!(asked(&srv));
+            assert_eq!(the_tag(&cache.0).1.digest, good.digest);
+        }
+        assert!(!cache.0.join("etc").exists());
+
+        // What the record names is checked against it. The index it names,
+        // changed in the cache to name the other image (which is there
+        // too): not what its digest says, so not used.
+        let index = blob_path(&cache.0.join("blobs"), &good.digest);
+        let forged = String::from_utf8(first.index.clone())
+            .unwrap()
+            .replace(&first.amd64_manifest, &digest_of(&second));
+        assert_ne!(forged.as_bytes(), first.index);
+        std::fs::write(&index, &forged).unwrap();
+        assert!(get(PullPolicy::Never).is_err());
+        assert!(!asked(&srv));
+        let pulled = get(PullPolicy::Missing).unwrap();
+        assert_eq!(pulled.manifest_digest, first.amd64_manifest);
+        assert!(asked(&srv));
+        assert_eq!(std::fs::read(&index).unwrap(), first.index, "kept again");
+
+        // A record may name any digest (whoever writes the cache could put
+        // anything there): the start is then of that digest's image, each
+        // part checked against it, as if the reference had named it.
+        let manifest = blob_path(&cache.0.join("blobs"), &first.amd64_manifest);
+        assert!(manifest.exists());
+        let direct = TagRecord {
+            digest: first.amd64_manifest.clone(),
+            ..good.clone()
+        };
+        std::fs::write(&path, direct.encode()).unwrap();
+        let pulled = get(PullPolicy::Never).unwrap();
+        assert_eq!(pulled.manifest_digest, first.amd64_manifest);
+        check_root(pulled.open().unwrap(), "amd64");
+        assert!(!asked(&srv));
+    }
+
+    #[test]
+    fn a_cache_lists_its_tags_and_prunes_the_records_of_roots_that_are_gone() {
+        let (blobs, tagged, first, second) = two_images();
+        let (srv, reference) = tag_registry(blobs, tagged.clone());
+        let cache = TempDir::new("tagprune");
+        assert!(cached_tags(&cache.0).unwrap().is_empty(), "no cache yet");
+        let get = |arch, policy| pull_image(&reference, arch, &cache.0, with_policy(policy));
+        let amd = get(Arch::X86_64, PullPolicy::Missing).unwrap();
+        let arm = get(Arch::Aarch64, PullPolicy::Missing).unwrap();
+        srv.take_log();
+
+        // Each tag and platform, the digest it named, and the root that is.
+        let tags = cached_tags(&cache.0).unwrap();
+        let listed: Vec<_> = tags
+            .iter()
+            .map(|t| {
+                (
+                    t.record.name.as_str(),
+                    t.record.platform,
+                    t.record.digest.clone(),
+                    t.manifest_digest.clone(),
+                )
+            })
+            .collect();
+        let index = digest_of(&first.index);
+        assert_eq!(
+            listed,
+            [
+                (
+                    reference.as_str(),
+                    Platform::Amd64,
+                    index.clone(),
+                    Some(amd.manifest_digest.clone())
+                ),
+                (
+                    reference.as_str(),
+                    Platform::Arm64,
+                    index.clone(),
+                    Some(arm.manifest_digest.clone())
+                ),
+            ]
+        );
+
+        // A prune keeps the records of the roots it keeps, however old, and
+        // what a start by the tag reads: nobody is asked after it.
+        let tag_dir = cache.0.join("tags");
+        let age_all = |dir: &Path| {
+            for f in files(dir) {
+                age(&dir.join(f), 7200);
+            }
+        };
+        age_all(&tag_dir);
+        age_all(&cache.0.join("blobs/sha256"));
+        assert_eq!(
+            prune(&cache.0, PruneOptions::default().layers(true))
+                .unwrap()
+                .roots,
+            0
+        );
+        assert_eq!(files(&tag_dir).len(), 2);
+        check_root(
+            get(Arch::X86_64, PullPolicy::Never)
+                .unwrap()
+                .open()
+                .unwrap(),
+            "amd64",
+        );
+        assert_eq!(srv.take_log(), Vec::<String>::new());
+
+        // Files there that are no record go once they are old: not text, a
+        // record under a name that isn't its own.
+        let strays = [tag_dir.join("f".repeat(64)), tag_dir.join("note.txt")];
+        std::fs::write(&strays[0], tags[0].record.encode()).unwrap();
+        std::fs::write(&strays[1], [0xff; 64]).unwrap();
+        assert_eq!(cached_tags(&cache.0).unwrap().len(), 2, "not listed");
+        prune(&cache.0, PruneOptions::default()).unwrap();
+        assert_eq!(files(&tag_dir).len(), 4, "fresh: maybe being written");
+        for s in &strays {
+            age(s, 7200);
+        }
+        prune(&cache.0, PruneOptions::default()).unwrap();
+        assert_eq!(files(&tag_dir).len(), 2);
+
+        // A root that goes takes the records that led to it; the other
+        // platform's stays, and still starts with nobody to ask.
+        age(&names_path(&arm.path), 2 * 86400);
+        let day = PruneOptions::default().unused_for(Duration::from_hours(24));
+        assert_eq!(prune(&cache.0, day).unwrap().roots, 1);
+        let tags = cached_tags(&cache.0).unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].record.platform, Platform::Amd64);
+        assert!(get(Arch::Aarch64, PullPolicy::Never).is_err());
+        check_root(
+            get(Arch::X86_64, PullPolicy::Never)
+                .unwrap()
+                .open()
+                .unwrap(),
+            "amd64",
+        );
+        assert_eq!(srv.take_log(), Vec::<String>::new());
+
+        // A record whose root is gone some other way says so in a listing
+        // while it is there (a pull may be about to finish), and goes.
+        std::fs::remove_file(&amd.path).unwrap();
+        let tags = cached_tags(&cache.0).unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].manifest_digest, None);
+        let fresh = files(&tag_dir);
+        std::fs::write(tag_dir.join(&fresh[0]), tags[0].record.encode()).unwrap();
+        prune(&cache.0, PruneOptions::default()).unwrap();
+        assert_eq!(files(&tag_dir), fresh, "fresh");
+        age_all(&tag_dir);
+        prune(&cache.0, PruneOptions::default()).unwrap();
+        assert_eq!(files(&tag_dir), Vec::<String>::new());
+
+        // Everything goes when asked, records included.
+        *tagged.lock().unwrap() = second;
+        check_root(
+            get(Arch::X86_64, PullPolicy::Missing)
+                .unwrap()
+                .open()
+                .unwrap(),
+            "moved",
+        );
+        assert_eq!(files(&tag_dir).len(), 1);
+        prune(&cache.0, PruneOptions::default().all(true)).unwrap();
+        assert_eq!(files(&tag_dir), Vec::<String>::new());
+        assert!(cached_tags(&cache.0).unwrap().is_empty());
     }
 
     #[test]
