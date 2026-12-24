@@ -409,14 +409,30 @@ impl Kernel {
             Some((None, _)) => Call::fail(Errno::EINVAL),
             None => {
                 let chan = state.lock().unwrap().workq.channel();
-                if let Some(dl) = deadline {
-                    cx.cur.wake_deadline = Some(dl);
-                }
+                // (With no timer left there is no deadline either: the one
+                // of an earlier park, kept, would be a time already past.)
+                let now = crate::kernel::poll::now_ns();
+                cx.cur.wake_deadline = idle_until(deadline, now);
                 Self::darwin_park(cx, chan);
                 Call::done(0, Post::Bsd)
             }
         }
     }
+}
+
+/// How long an idle thread waits before it looks again at a timer that is
+/// due and wasn't handed to it.
+const RETRY_NS: u128 = 10_000_000;
+
+/// Until when an idle thread that was handed nothing waits, its kqueues'
+/// next timer being due at `timer` (`None`: no timer, until it is woken).
+/// A timer already due is another's to take (its workloop has its thread
+/// or its owner, the manager is at work): soon, not at once. A deadline in
+/// the past has the scheduler run the thread's call again and again, ahead
+/// of the threads that have work to do — a process whose workqueue threads
+/// had once waited for a timer stood still for tens of seconds.
+fn idle_until(timer: Option<u128>, now: u128) -> Option<u128> {
+    timer.map(|at| at.max(now + RETRY_NS))
 }
 
 /// Where a workqueue thread starts, for a request with upcall `flags` (and
@@ -446,6 +462,20 @@ fn upcall(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_thread_never_waits_for_a_time_already_past() {
+        let now = 5_000_000_000;
+        assert_eq!(
+            idle_until(Some(now + 1_000_000_000), now),
+            Some(now + 1_000_000_000)
+        );
+        // Due and not handed out: it is somebody else's.
+        assert_eq!(idle_until(Some(now - 1), now), Some(now + RETRY_NS));
+        assert_eq!(idle_until(Some(0), now), Some(now + RETRY_NS));
+        // No timer: no deadline, whatever an earlier wait had.
+        assert_eq!(idle_until(None, now), None);
+    }
 
     #[test]
     fn requests_carry_their_qos_class() {
