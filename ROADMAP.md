@@ -469,10 +469,29 @@ run went.
     the input, and a registry's digest that was a path, which the pull then
     removed from the host; all fixed, with their tests. `fuzz/` has the same
     targets for cargo-fuzz (coverage-guided, a nightly toolchain), run by
-    hand only. Not started: the control socket's commands, HTTP responses to
-    urlfs, the apkg index, disk images a user mounts (qcow2, ext, squashfs),
-    the live-update handoff, device protocols; CI runs only the fixed
-    budget.
+    hand only. A third round fuzzes the devices and the peers:
+    `tests/fuzz_gpu.rs` (feature `gpu`) the shader translator and the virgl
+    command stream on a backend that draws nowhere; `tests/fuzz_devices.rs`
+    the device nodes with their ioctl structures shaped and the host's side
+    acting between the calls; `tests/fuzz_display.rs` the Wayland compositor
+    and the X window manager with clients and an X server a scripted guest
+    plays; `tests/fuzz_net.rs` a VNC viewer, a control-socket peer, the
+    network policy's parsers, packets from a tunnel's other end, HTTP
+    responses for files of URLs and a release's text, none of it on a real
+    network. They found host panics a guest or a peer could cause (shader
+    text, command buffers, sound pointers, a flip's damage, a scroll, window
+    coordinates, an X server's id mask, a viewer's colour map, a server's
+    Last-Modified, a Darwin guest's local-only name question) and memory a
+    guest could make the host keep (a Wayland client's pixels, events,
+    descriptors and offers, the display card's objects, DNS answers over TCP
+    nobody reads); all fixed, with their tests. Open: a qcow2's backing file
+    is followed wherever it names (the ignored
+    `a_qcow2_that_continues_a_file_outside_its_directory_is_refused`), which
+    needs a decision, since nixvm's own branches name their base the same
+    way. Not started: the control socket's commands on a running machine,
+    the apkg index, ext4 and qcow2 disks a user mounts, the image cache's
+    sealed entries, the live-update handoff, a GPU that draws; CI runs only
+    the fixed budget.
   - Benchmarks against Docker and gVisor: none recorded. What exists measures
     nixvm alone (`NIXVM_SYSCALL_STATS`, `NIXVM_TIMING`, the update benchmark).
   - A security review of the passthrough boundary, the syscall policy, the

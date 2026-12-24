@@ -1195,8 +1195,8 @@ moment. A release build makes about five times the calls a second and finds
 panics, but not the overflows a debug build checks for.
 
 What nixvm reads from a file or from a registry is whatever its author says, and
-is fuzzed the same way, by three more test files on the same harness (the same
-knobs, a seed and a minimized reproducer, the allocation cap and the time bound):
+is fuzzed the same way, by more test files on the same harness (the same knobs,
+a seed and a minimized reproducer, the allocation cap and the time bound):
 
 - [`tests/fuzz_snapshot.rs`](tests/fuzz_snapshot.rs): snapshot files, changed as
   bytes (with the framing's checksums made right again, so that lengths that lie
@@ -1216,11 +1216,41 @@ knobs, a seed and a minimized reproducer, the allocation cap and the time bound)
   layer tars with every kind of entry through the flattener, whose result is
   unpacked and mounted, gzip and zstd bombs, and the text on the way (JSON,
   references, `--user` against the image's `/etc/passwd`), with
-  `NIXVM_DENY_SYSCALLS` and the control socket's frames.
+  `NIXVM_DENY_SYSCALLS` and the control socket's frames; and a squashfs image
+  a user mounts, changed as bytes.
+
+The devices a guest drives and the peers nixvm talks to are fuzzed too:
+
+- [`tests/fuzz_gpu.rs`](tests/fuzz_gpu.rs) (`--features gpu`): the virtual GPU
+  on a backend that draws nowhere: shaders (TGSI text made by a grammar, through
+  the parser and the translation to GLSL), and resources, transfers and virgl
+  command buffers of every command with fields of the right kind or anything.
+- [`tests/fuzz_devices.rs`](tests/fuzz_devices.rs): the device nodes, by a
+  scripted guest whose ioctls carry the structures each device reads (the
+  display card's modes, framebuffers, properties and atomic commits, sound
+  streams' parameters and pointers, input devices, terminals, the render node),
+  while the host's side acts between the calls as a frontend does (frames read,
+  resizes, keys, scrolls, sound played and recorded). The syscall fuzzer's
+  machine with devices makes such calls too.
+- [`tests/fuzz_display.rs`](tests/fuzz_display.rs): the Wayland compositor, by
+  a scripted guest that plays one to four clients (windows, popups, subsurfaces,
+  buffers in pools of its memory, cursors, selections, requests with their
+  arguments shaped and now and then no message at all), on the software
+  compositor and, with `gpu`, on the GPU's; and the X window manager, by a
+  guest that is also its X server (replies and events about windows there are
+  and aren't) and Xwayland.
+- [`tests/fuzz_net.rs`](tests/fuzz_net.rs) (`--features vnc,tunnel,fetch,oci`):
+  a viewer of the VNC server and a controller on the control socket, each over
+  a socket pair; what a guest sends through the network policy (TLS hellos,
+  HTTP requests, DNS) and the answers that come back; IP packets from a
+  tunnel's other end into the TCP/IP stack a guest's connections end in; HTTP
+  responses to the reader of files of URLs, from a listener on loopback; and
+  the text a release is described by. No network is used.
 
 ```sh
-cargo test --features oci,darwin --test 'fuzz_*' --no-fail-fast -- --nocapture
+cargo test --features oci,darwin,gpu,vnc,tunnel,fetch --test 'fuzz_*' --no-fail-fast -- --nocapture
 NIXVM_FUZZ_SECS=300 cargo test --features oci --test fuzz_images image_pull -- --nocapture
+NIXVM_FUZZ_SECS=300 cargo test --features gpu --test fuzz_display -- --nocapture
 ```
 
 [`fuzz/`](fuzz) has the same targets for
@@ -1233,9 +1263,12 @@ cargo +nightly fuzz list
 cargo +nightly fuzz run snapshot fuzz/corpus/snapshot tests/fixtures -- -max_total_time=600
 ```
 
-Not fuzzed yet: the control socket's commands (its frames are), HTTP responses
-to urlfs, the apkg index, disk images a user mounts (qcow2, ext, squashfs), the
-live-update handoff, and the device protocols.
+Not fuzzed yet: the control socket's commands on a machine that runs (they are
+on one that doesn't), the apkg index and its package files, ext4 and qcow2 disks
+a user mounts (a qcow2's backing file is followed wherever it names: keep such
+disks to ones you made), the image cache's sealed entries, the live-update
+handoff between two nixvm processes, a Darwin guest's resolver against a
+resolver that lies, and a GPU that draws (the EGL and WebGL2 backends).
 
 ## Limits and isolation
 

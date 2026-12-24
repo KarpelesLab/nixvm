@@ -11,13 +11,43 @@
 //!   and pointers, cut text short and extended, sizes asked for, the QEMU
 //!   extensions), cut short, or changed as bytes. Everything the server
 //!   sends is read and thrown away.
+//! - `control_peer`: a controller on the control socket
+//!   (`docs/control.md`, [`nixvm::sandbox::control::ControlConnection`])
+//!   over a socket pair: lines of the old protocol, and `hello 1` with
+//!   frames (requests of every command with numbers of every shape,
+//!   stream frames for streams open or not, lengths that lie), to a
+//!   sandbox that isn't running.
+//! - `egress_names`: the network policy's parsers
+//!   ([`nixvm::kernel::egress::NameAllowlist`] around a backend made
+//!   here): what a guest sends on a connection (TLS ClientHellos with
+//!   server names, HTTP/1.x requests one after another with bodies by
+//!   length and in chunks, DNS over TCP) and in datagrams (DNS queries),
+//!   and what comes back (a resolver's answers with compressed names,
+//!   HTTPS records and hints, the backend's own answers).
+//! - `tunnel_packets` (feature `tunnel`): IP packets from a tunnel's
+//!   other end ([`nixvm::tunnel::Tunnel::inject`]) into the TCP/IP stack
+//!   a guest's connections end in (`pktkit`): answers to the packets the
+//!   tunnel sent, as a peer makes them (handshakes with options, data,
+//!   resets, numbers out of the window, ICMP about them with the sizes a
+//!   link may have) or doesn't (fragments, IP options and extension
+//!   headers, checksums and lengths that lie), and packets about nothing.
+//! - `url_responses` (feature `fetch`): HTTP responses to the reader of
+//!   files of URLs ([`nixvm::fs::UrlClient`]) from a listener on loopback:
+//!   statuses, ranges that lie about where and how much, lengths, chunks,
+//!   validators that change, dates, redirects (by address only), and
+//!   bodies shorter and longer than was said.
 //!
 //! ```text
-//! cargo test --features vnc,tunnel,fetch,darwin --test fuzz_net -- --nocapture
+//! cargo test --features vnc,tunnel,fetch --test fuzz_net -- --nocapture
 //! NIXVM_FUZZ_SECS=300 cargo test --features vnc --test fuzz_net vnc_viewer -- --nocapture
 //! ```
 //!
-//! The knobs are `tests/fuzz_syscalls.rs`'s.
+//! The knobs are `tests/fuzz_syscalls.rs`'s. Not reached from here: the
+//! control socket's commands on a machine that runs (and its streams to a
+//! guest's programs), the kernel's own interception of a guest's DNS
+//! (`egress::intercept`, unit-tested) and a Darwin guest's resolver, both
+//! of which sit behind a guest's sockets, TLS to a URL, and a real
+//! network.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(dead_code, unused_imports)]
@@ -2516,4 +2546,74 @@ fn the_servers_played_are_read_from() {
         opened >= 60 && read >= 100_000,
         "{opened} opened, {read} read"
     );
+}
+
+// ---- what a release says ----------------------------------------------------------------
+
+/// The live update reads a release's description and its checksums from
+/// where releases are published (features `fetch` and `oci`): text of
+/// someone else's.
+#[cfg(all(feature = "fetch", feature = "oci"))]
+pub fn update_text_target(input: &[u8]) {
+    use nixvm::update::{Release, Version, checksum_for};
+    if let Ok(r) = Release::parse(input) {
+        let name = r.archive_name("linux-x86_64");
+        std::hint::black_box((r.asset(&name), r.version.to_string()));
+    }
+    let text = String::from_utf8_lossy(input);
+    if let Some(v) = Version::parse(&text) {
+        assert_eq!(Version::parse(&v.to_string()), Some(v));
+    }
+    std::hint::black_box(checksum_for(&text, "nixvm-v1.2.3-linux-x86_64.tar.gz"));
+}
+
+#[cfg(all(feature = "fetch", feature = "oci"))]
+#[test]
+fn update_text() {
+    let name = "update_text";
+    fuzz_common::on_small_stack(1024, || {
+        drive(name, 4000, |seed| {
+            let mut rng = Rng::new(seed);
+            let n = |rng: &mut Rng| match rng.below(6) {
+                0 => rng.interesting().to_string(),
+                1 => "9".repeat(rng.range(1, 30) as usize),
+                2 => String::new(),
+                _ => rng.below(100).to_string(),
+            };
+            let tag = format!(
+                "{}{}.{}.{}",
+                rng.pick(&["v", "v", "", "V"]),
+                n(&mut rng),
+                n(&mut rng),
+                n(&mut rng)
+            );
+            let quoted = format!("{tag:?}");
+            let mut text = match rng.below(4) {
+                0 => tag,
+                1 => {
+                    let mut sums = String::new();
+                    for _ in 0..rng.below(4) {
+                        let hash = rng.pick(&["ab", "AB", "zz", ""]).repeat(rng.pick(&[32usize, 32, 31, 33, 0]));
+                        let sep = rng.pick(&["  ", " *", "\t", " ", ""]);
+                        let file = rng.pick(&["nixvm-v1.2.3-linux-x86_64.tar.gz", "other", ""]);
+                        let end = rng.pick(&["\n", "\r\n", ""]);
+                        sums.push_str(&format!("{hash}{sep}{file}{end}"));
+                    }
+                    sums
+                }
+                2 => "[".repeat(rng.range(1, 3000) as usize),
+                _ => format!(
+                    r#"{{"tag_name":{},"assets":[{{"name":"nixvm-{tag}-linux-x86_64.tar.gz","browser_download_url":{}}},{}]}}"#,
+                    rng.pick(&[quoted.as_str(), "7", "null"]),
+                    rng.pick(&["\"https://127.0.0.1/x\"", "[]", "\"\""]),
+                    rng.pick(&["{}", "7", "{\"name\":1}"]),
+                ),
+            }
+            .into_bytes();
+            if rng.chance(1, 3) {
+                mutate(&mut rng, &mut text);
+            }
+            check_bytes(name, seed, &text, &update_text_target).map(|()| 1)
+        });
+    });
 }

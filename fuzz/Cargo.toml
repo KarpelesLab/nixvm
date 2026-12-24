@@ -17,9 +17,11 @@ cargo-fuzz = true
 # The features the tests are gated on, and written as there: the test files
 # are compiled into the targets as they are.
 [features]
-default = ["oci", "darwin"]
+default = ["oci", "darwin", "gpu", "vnc"]
 oci = ["nixvm/oci"]
 darwin = ["nixvm/darwin"]
+gpu = ["nixvm/gpu"]
+vnc = ["nixvm/vnc"]
 
 [dependencies]
 libfuzzer-sys = "0.4"
@@ -97,6 +99,44 @@ bench = false
 [[bin]]
 name = "image_pull"
 path = "fuzz_targets/image_pull.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpu_tgsi"
+path = "fuzz_targets/gpu_tgsi.rs"
+test = false
+doc = false
+bench = false
+required-features = ["gpu"]
+
+[[bin]]
+name = "gpu_stream"
+path = "fuzz_targets/gpu_stream.rs"
+test = false
+doc = false
+bench = false
+required-features = ["gpu"]
+
+[[bin]]
+name = "vnc_viewer"
+path = "fuzz_targets/vnc_viewer.rs"
+test = false
+doc = false
+bench = false
+required-features = ["vnc"]
+
+[[bin]]
+name = "control_peer"
+path = "fuzz_targets/control_peer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_squashfs"
+path = "fuzz_targets/image_squashfs.rs"
 test = false
 doc = false
 bench = false

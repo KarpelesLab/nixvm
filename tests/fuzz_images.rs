@@ -15,7 +15,7 @@
 //! (a few bytes of zstd are gigabytes of zeros, a manifest names one layer
 //! a thousand times, a hard link is written out as a copy of its target).
 //!
-//! Four fuzzers:
+//! Five fuzzers:
 //!
 //! - `image_text`: the text parsers, on documents made by a grammar and
 //!   then changed;
@@ -29,7 +29,10 @@
 //!   named many times, an index of indexes), compressed or not, read whole
 //!   in memory and again a member at a time from a file (the two must
 //!   agree), and what the image then runs as;
-//! - `image_pull`: a pull answered by a registry that says anything.
+//! - `image_pull`: a pull answered by a registry that says anything;
+//! - `image_squashfs`: a squashfs image a user mounts, a well-formed one
+//!   changed as bytes (the reader is `fstool`'s: what is checked is that
+//!   nixvm mounts or refuses what it makes of one).
 //!
 //! ```text
 //! cargo test --features oci --test fuzz_images -- --nocapture
@@ -1635,4 +1638,116 @@ fn an_image_of_more_than_the_machine_can_hold_is_refused() {
     );
     // And the archive itself.
     assert!(oci::decompress(&zstd_runs(600)).is_err());
+}
+
+// ---- a squashfs image a user mounts ------------------------------------------------------
+
+/// A squashfs image of a small root, as nixvm writes one: what a
+/// well-formed image is, to change from.
+fn squashfs_seed() -> &'static [u8] {
+    static SEED: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        let mut tar = Vec::new();
+        tar.extend(entry(b"bin/", b'5', b"", b""));
+        tar.extend(entry(b"bin/sh", b'0', b"", &[0x7f; 3000]));
+        tar.extend(entry(b"bin/ls", b'2', b"sh", b""));
+        tar.extend(entry(b"etc/", b'5', b"", b""));
+        tar.extend(entry(b"etc/passwd", b'0', b"", b"root:x:0:0::/:/bin/sh\n"));
+        tar.extend(entry(b"etc/conf.d/", b'5', b"", b""));
+        for i in 0..40 {
+            let name = format!("etc/conf.d/file{i}");
+            tar.extend(entry(name.as_bytes(), b'0', b"", name.as_bytes()));
+        }
+        tar.extend(entry(b"big", b'0', b"", &vec![0x41; 300_000]));
+        tar.extend([0u8; 2 * BLOCK]);
+        let path = std::env::temp_dir().join(format!("nixvm-fuzz-squashfs-{}", std::process::id()));
+        FsToolMount::write_squashfs(&tar, &path).expect("a squashfs of a small root");
+        let bytes = std::fs::read(&path).expect("the squashfs written");
+        let _ = std::fs::remove_file(&path);
+        bytes
+    });
+    &SEED
+}
+
+/// What `image_squashfs` gives its input to: the image, mounted as the
+/// image of a root a user names is, and walked. The reader is `fstool`'s.
+pub fn image_squashfs_target(input: &[u8]) {
+    settings();
+    upstream(|| {
+        if let Ok(fs) = FsToolMount::open_squashfs_bytes(input) {
+            let mut root = MountTable::new();
+            root.mount("/", Box::new(fs));
+            walk_root(root);
+        }
+    });
+}
+
+/// Squashfs images a user mounts (`--root x.squashfs`, the image cache's
+/// entries): a well-formed one changed as bytes, mostly where its
+/// superblock and its tables are.
+#[test]
+fn image_squashfs() {
+    let name = "image_squashfs";
+    fuzz_common::on_small_stack(1024, || {
+        drive(name, 300, |seed| {
+            let mut rng = Rng::new(seed);
+            let mut image = squashfs_seed().to_vec();
+            for _ in 0..rng.range(1, 3) {
+                // The superblock, the tables at the end, or anywhere.
+                let len = image.len();
+                let (from, to) = match rng.below(3) {
+                    0 => (0, 96.min(len)),
+                    1 => (len.saturating_sub(2048), len),
+                    _ => (0, len),
+                };
+                let mut part = image[from..to].to_vec();
+                mutate(&mut rng, &mut part);
+                image.splice(from..to, part);
+            }
+            check_bytes(name, seed, &image, &image_squashfs_target).map(|()| 1)
+        });
+        upstream_line(name);
+    });
+}
+
+/// The image the squashfs fuzzer changes is one that mounts and holds
+/// what was put in it.
+#[test]
+fn the_squashfs_made_mounts() {
+    let fs = FsToolMount::open_squashfs_bytes(squashfs_seed()).unwrap();
+    let mut root = MountTable::new();
+    root.mount("/", Box::new(fs));
+    let names = root.readdir("/etc/conf.d").unwrap();
+    assert_eq!(names.len(), 40, "{names:?}");
+}
+
+/// NOT FIXED (a decision to make, see the fuzzing notes in ROADMAP.md): a
+/// qcow2 names the file it continues (its backing file), by any path, and
+/// the reader (`fstool`) follows it: a disk image from somewhere else,
+/// given as `--root` or a volume, can name a file of the host's, whose
+/// bytes are then the guest's disk wherever the image holds none of its
+/// own. nixvm's own branches (`branch_qcow2`) name their base the same
+/// way, so refusing every backing file outside the image's directory, as
+/// this asks, would refuse those too.
+#[test]
+#[ignore = "a qcow2's backing file is followed wherever it names"]
+fn a_qcow2_that_continues_a_file_outside_its_directory_is_refused() {
+    let dir = std::env::temp_dir().join(format!("nixvm-fuzz-qcow2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+    std::fs::create_dir_all(dir.join("disks")).unwrap();
+    // A disk of the host's own, elsewhere.
+    let base = dir.join("elsewhere/host.qcow2");
+    FsToolMount::open_qcow2(&base, Some(64 << 20))
+        .unwrap()
+        .close()
+        .unwrap();
+    // And one that says it continues it, which is all it takes to read it.
+    let disk = dir.join("disks/disk.qcow2");
+    FsToolMount::branch_qcow2(&base, &disk, None)
+        .unwrap()
+        .close()
+        .unwrap();
+    let opened = FsToolMount::open_existing_qcow2(&disk, None).map(|_| ());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(opened.is_err(), "a disk elsewhere was read as this one's");
 }
