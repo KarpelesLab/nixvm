@@ -1323,6 +1323,35 @@ fn a_manifest_of_more_memory_than_a_guest_may_have_is_refused() {
     restore(fuzz_common::machine::PHYS, u64::MAX).unwrap();
 }
 
+/// `nixvm snapshot info` lists each process with its threads. Tasks of a
+/// thread group whose leader is not among them were each listed as a
+/// process with all the others as its threads: a thousand of them, a
+/// million lines; and every process was looked up among all the tasks.
+#[test]
+fn a_report_of_threads_without_a_leader_is_no_longer_than_they_are() {
+    let s = seed("x86_64/0/");
+    let before = report::report(&edited(s, kind::MACHINE, |_: &mut img::MachineImage| {})[..])
+        .unwrap()
+        .processes
+        .len();
+    let bytes = edited(s, kind::MACHINE, |m: &mut img::MachineImage| {
+        let one = m.tasks[0].clone();
+        for i in 0..1000 {
+            let mut t = one.clone();
+            (t.pid, t.tgid) = (5000 + i, 4999);
+            m.tasks.push(t);
+        }
+        // And one process said many times.
+        for _ in 0..1000 {
+            m.tasks.push(one.clone());
+        }
+    });
+    let rep = report::report(&bytes[..]).unwrap();
+    assert_eq!(rep.processes.len(), before + 1);
+    let orphans = rep.processes.iter().find(|p| p.pid == 5000).unwrap();
+    assert_eq!(orphans.threads.len(), 999);
+}
+
 /// A user or PID namespace's ancestors are walked up to the initial one at
 /// every check of a task's ids: one that is its own ancestor was walked for
 /// ever, into a list that took all the memory there is.

@@ -5,7 +5,7 @@
 //! in-memory filesystems. Read in one pass over the stream, holding no page
 //! contents.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Read;
 
@@ -328,26 +328,45 @@ pub fn report(r: impl Read) -> Result<Report, SnapshotError> {
                     .fold(0u64, |n, r| n.saturating_add(r.end.saturating_sub(r.start)))
             })
     };
+    // The tasks by id and by thread group, in one pass: a snapshot holds
+    // as many tasks as its writer says, and looking each process and its
+    // threads up among all of them was their number squared.
+    let mut by_pid: HashMap<i32, &image::TaskImage> = HashMap::new();
+    let mut groups: HashMap<i32, Vec<&image::TaskImage>> = HashMap::new();
+    let mut led: HashSet<i32> = HashSet::new();
+    for t in &tasks {
+        by_pid.entry(t.pid).or_insert(t);
+        groups.entry(t.tgid).or_default().push(t);
+        if t.pid == t.tgid {
+            led.insert(t.pid);
+        }
+    }
     // From the machine record when there is one, else the manifest alone.
+    // A process is reported once, and threads whose leader is gone as one
+    // process (the first of them, the others its threads), so that what
+    // is said is no more than the tasks there are.
+    let mut said: HashSet<i32> = HashSet::new();
+    let mut orphans: HashSet<i32> = HashSet::new();
     let leaders: Vec<i32> = if tasks.is_empty() {
         out.manifest
             .tasks
             .iter()
             .filter(|t| t.pid == t.tgid)
             .map(|t| t.pid)
+            .filter(|pid| said.insert(*pid))
             .collect()
     } else {
         tasks
             .iter()
-            .filter(|t| {
-                t.pid == t.tgid || !tasks.iter().any(|l| l.pid == t.tgid && l.pid == l.tgid)
-            })
+            .filter(|t| t.pid == t.tgid || (!led.contains(&t.tgid) && orphans.insert(t.tgid)))
             .map(|t| t.pid)
+            .filter(|pid| said.insert(*pid))
             .collect()
     };
+    let mut mapped_of: HashMap<u32, u64> = HashMap::new();
     for pid in leaders {
         let s = summaries.get(&pid);
-        let t = tasks.iter().find(|t| t.pid == pid);
+        let t = by_pid.get(&pid).copied();
         let mut p = Process {
             pid,
             ppid: s.map_or_else(|| t.map_or(0, |t| t.ppid), |s| s.ppid),
@@ -376,9 +395,10 @@ pub fn report(r: impl Read) -> Result<Report, SnapshotError> {
                     }
                 });
             }
-            p.mapped_bytes = mapped(t.mm);
+            p.mapped_bytes = *mapped_of.entry(t.mm).or_insert_with(|| mapped(t.mm));
             p.resident_bytes = resident.get(&t.mm).copied().unwrap_or(0);
-            for th in tasks.iter().filter(|o| o.tgid == t.tgid && o.pid != pid) {
+            let group = groups.get(&t.tgid).map_or(&[][..], Vec::as_slice);
+            for th in group.iter().filter(|o| o.pid != pid) {
                 let st = summaries
                     .get(&th.pid)
                     .map_or_else(|| th.run.state.clone(), |s| s.state.clone());
