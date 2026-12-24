@@ -287,25 +287,7 @@ impl Kernel {
                 }
                 Call::linux(Sysno::Nanosleep, [s, 0, 0, 0, 0, 0], Post::Mach)
             }
-            trap::CLOCK_SLEEP => {
-                // (clock, TIME_ABSOLUTE (1) or TIME_RELATIVE, sec, nsec,
-                // wakeup_time *): what is left of it, slept.
-                let at = u64::from(a[2] as u32) * 1_000_000_000 + u64::from(a[3] as u32);
-                let left = if a[1] == 1 {
-                    let now = crate::clock::now_monotonic().as_nanos() as u64;
-                    at.saturating_sub(now)
-                } else {
-                    at
-                };
-                let Some(s) = self.darwin_scratch(cx, vcpu, mem) else {
-                    return kr(kern::RESOURCE_SHORTAGE);
-                };
-                let ts = [left / 1_000_000_000, left % 1_000_000_000];
-                if mem.write_u64(s, ts[0]).is_err() || mem.write_u64(s + 8, ts[1]).is_err() {
-                    return kr(kern::FAILURE);
-                }
-                Call::linux(Sysno::Nanosleep, [s, 0, 0, 0, 0, 0], Post::Mach)
-            }
+            trap::CLOCK_SLEEP => self.darwin_clock_sleep(cx, a, mem),
             trap::SWTCH_PRI | trap::SWTCH | trap::THREAD_SWITCH => {
                 Call::linux(Sysno::SchedYield, [0; 6], Post::Mach)
             }

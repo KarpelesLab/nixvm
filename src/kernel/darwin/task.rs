@@ -215,6 +215,8 @@ struct TaskFacts {
     threads: Vec<(ThreadFacts, Option<Arc<Port>>)>,
     /// What its threads share.
     state: Arc<Mutex<super::ProcState>>,
+    /// Its port names.
+    ports: Arc<Mutex<super::ipc::Space>>,
 }
 
 impl Kernel {
@@ -375,6 +377,7 @@ impl Kernel {
             dyld: d.dyld_info(),
             threads,
             state: Arc::clone(&d.state),
+            ports: Arc::clone(&d.space),
         })
     }
 
@@ -430,7 +433,9 @@ impl Kernel {
         }
         let need = match id {
             3405 | 3455 => Access::Name,
-            3402 | 3407 | 3408 | 3436 | 4804 | 4808 | 4815 | 4816 | 4818 | 4820 => Access::Read,
+            3235 | 3402 | 3407 | 3408 | 3436 | 4804 | 4808 | 4815 | 4816 | 4818 | 4820 => {
+                Access::Read
+            }
             3413..=3415 | 3443 | 3450 | 3457 | 3458 | 3465 | 4802 | 4806 => Access::Control,
             _ => return None,
         };
@@ -469,6 +474,16 @@ impl Kernel {
             3457 => {
                 let token = Port::new(Some(Kobj::TaskToken(tgid)));
                 Reply::ports(id, vec![Some(token.send_right())])
+            }
+            // mach_port_space_basic_info: an ipc_info_space_basic_t. The
+            // generation bits of a name, the size of its table of names
+            // (the ones in use and the first, which never is; nixvm keeps
+            // no free entries), a word no longer used, the names in use.
+            3235 => {
+                let inuse = facts.ports.lock().unwrap().names_in_use();
+                [0xff, inuse + 1, 0, inuse, 0, 0]
+                    .into_iter()
+                    .fold(Reply::ok(id), Reply::u32)
             }
             3402 => {
                 // task_threads: a port for each, the oldest first.
@@ -939,7 +954,9 @@ impl Kernel {
             // resident size and its peak; nothing is device memory, shared
             // with a pager, reusable, purgeable or compressed here, so
             // what is resident is internal, and is the footprint.
-            22 => {
+            // (TASK_VM_INFO_PURGEABLE is the same, with the purgeable
+            // sizes worked out: none.)
+            22 | 23 => {
                 const REV0: usize = 36;
                 if (count as usize) < REV0 {
                     return Err(KERN_INVALID_ARGUMENT);
@@ -992,7 +1009,7 @@ impl Kernel {
             // TASK_AFFINITY_TAG_INFO, TASK_EXTMOD_INFO, TASK_POWER_INFO(_V2),
             // TASK_WAIT_STATE_INFO and the like: nothing is counted for
             // them here.
-            1 | 2 | 6 | 8 | 10 | 11 | 12 | 16 | 19 | 21 | 23..=27 | 29..=34 => vec![0; 64],
+            1 | 2 | 6 | 8 | 10 | 11 | 12 | 16 | 19 | 21 | 24..=27 | 29..=34 => vec![0; 64],
             _ => return Err(KERN_INVALID_ARGUMENT),
         })
     }

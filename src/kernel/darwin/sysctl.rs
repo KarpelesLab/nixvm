@@ -201,7 +201,13 @@ const TABLE: &[(&str, &[i32], Kind)] = &[
     ("vm.loadavg", &[2, 2], Kind::Opaque),
     ("vm.swapusage", &[2, 5], Kind::Opaque),
     ("security.mac.lockdown_mode_state", &[], Kind::Int),
+    ("sysctl.proc_cputype", &[], Kind::Int),
+    ("sysctl.proc_native", &[], Kind::Int),
 ];
+
+/// The values that are a process's, the caller's own or the one whose PID
+/// follows the name's MIB.
+const OF_A_PROCESS: [&str; 2] = ["sysctl.proc_cputype", "sysctl.proc_native"];
 
 impl Kernel {
     /// `sysctl(name, namelen, oldp, oldlenp, newp, newlen)`.
@@ -299,6 +305,22 @@ impl Kernel {
                 return Call::fail(Errno::EPERM);
             }
             return answer(mem, a[2], a[3], &list);
+        }
+        // A value of the process whose PID comes after its name (every
+        // process of a VM has the one CPU type, so what is looked at is
+        // whether there is such a process).
+        if let [first @ .., pid] = &mib[..]
+            && let Some((name, _, _)) = entry_of(first)
+            && OF_A_PROCESS.contains(name)
+        {
+            if a[4] != 0 {
+                return Call::fail(Errno::EPERM);
+            }
+            if self.darwin_proc(cx, *pid, mem).is_none() {
+                return Call::fail(Errno::EINVAL);
+            }
+            let value = self.darwin_sysctl_value(cx, name, vcpu, mem);
+            return answer(mem, a[2], a[3], &value);
         }
         let Some((name, _, _)) = entry_of(&mib) else {
             if crate::darwin::trace_enabled() {
@@ -446,7 +468,13 @@ impl Kernel {
             "hw.pagesize" => quad(crate::darwin::load::DARWIN_PAGE as i64),
             "vm.pagesize" => int(crate::darwin::load::DARWIN_PAGE as i32),
             "hw.memsize" => quad(memsize),
-            "hw.cputype" => int(crate::darwin::macho::CPU_TYPE_ARM64 as i32),
+            // (A process's: the machine's with `CPU_ARCH_ABI64`, which
+            // it has here already.)
+            "hw.cputype" | "sysctl.proc_cputype" => {
+                int(crate::darwin::macho::CPU_TYPE_ARM64 as i32)
+            }
+            // Every process runs the machine's own instructions.
+            "sysctl.proc_native" => int(1),
             "hw.cpusubtype" => int(0),
             // CPUFAMILY_ARM_FIRESTORM_ICESTORM: Apple's M1, the family the
             // arm64 userland was tuned for.

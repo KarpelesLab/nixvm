@@ -83,7 +83,7 @@ impl Reply {
         }
     }
 
-    fn into_kmsg(self) -> Kmsg {
+    pub(super) fn into_kmsg(self) -> Kmsg {
         let mut data = Vec::new();
         let (complex, descs) = match self.ports {
             Some(d) if self.ret == 0 => {
@@ -143,7 +143,13 @@ impl Kernel {
         let kobj = port.kobj.clone()?;
         let mut req = req;
         let reply = match &kobj {
-            Kobj::Host => self.darwin_mig_host(cx, &req, mem),
+            Kobj::Host => match self.darwin_host_routine(cx, &req, mem) {
+                Some(reply) => reply,
+                None => self.darwin_mig_host(cx, &req, mem),
+            },
+            Kobj::IoMain => super::host::iokit(&req),
+            Kobj::IoIterator => super::host::io_iterator(&req),
+            Kobj::ProcessorSet(control) => self.darwin_mig_pset(cx, *control, &req),
             Kobj::Task(_) | Kobj::TaskRead(_) | Kobj::TaskName(_) => {
                 let (tgid, access) = kobj.task()?;
                 // What is served alike for the caller's own task and
@@ -168,16 +174,7 @@ impl Kernel {
                     None => Reply::err(req.id, KERN_INVALID_ARGUMENT),
                 }
             }
-            Kobj::Clock => match req.id {
-                // clock_get_time: a mach_timespec_t (seconds, nanoseconds).
-                1000 => {
-                    let now = crate::clock::now_monotonic();
-                    Reply::ok(req.id)
-                        .u32(now.as_secs() as u32)
-                        .u32(now.subsec_nanos())
-                }
-                _ => Reply::err(req.id, MIG_BAD_ID),
-            },
+            Kobj::Clock(which) => self.darwin_mig_clock(cx, *which, &req),
             Kobj::Bootstrap => {
                 if let Some(answer) = self
                     .darwin_bootstrap
@@ -258,12 +255,6 @@ impl Kernel {
                 r
             }
             202 => Reply::ok(id).u64(crate::darwin::load::page_size(self.arch)),
-            206 => Reply::ports(id, vec![Some(Port::new(Some(Kobj::Clock)).send_right())]),
-            // host_statistics, host_statistics64: as zeros (nothing to say).
-            216 | 219 => {
-                let n = arg(req, 1).min(64);
-                Reply::ok(id).ints(&vec![0; n as usize], n)
-            }
             // host_get_atm_diagnostic_flag, host_get_multiuser_config_flags,
             // host_check_multiuser_mode: off.
             226 | 229 | 230 => Reply::ok(id).u32(0),
@@ -274,8 +265,8 @@ impl Kernel {
                 let right = (arg(req, 1) == 1).then(|| super::ipc::host_port().send_right());
                 Reply::ports(id, vec![right])
             }
-            // No I/O Kit, no processor ports.
-            204 | 205 => Reply::err(id, KERN_FAILURE),
+            // (Its statistics, processors, clocks and the I/O Kit port:
+            // [`super::host`].)
             _ => Reply::err(id, MIG_BAD_ID),
         }
     }
@@ -641,19 +632,22 @@ pub(super) fn port_attributes(
     }
 }
 
+/// The host's CPU type and subtype as a task is told them. An x86-64
+/// task (the one with that commpage) is on an x86-64 host: `CPU_TYPE_X86`
+/// and `CPU_SUBTYPE_X86_ARCH1` (a CPU not told to take `x86_64h` slices),
+/// which is also the user architecture it prefers.
+pub(super) fn host_cpu(mem: &GuestMemory) -> (u32, u32) {
+    if mem.has_high_page() {
+        (7, 4)
+    } else {
+        (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E)
+    }
+}
+
 /// `host_info(flavor)`'s words.
 fn host_info(mem: &GuestMemory, flavor: u32) -> Option<Vec<u32>> {
-    // An x86-64 task (the one with that commpage) is on an x86-64 host:
-    // CPU_TYPE_X86 and CPU_SUBTYPE_X86_ARCH1 (a CPU not told to take
-    // `x86_64h` slices), which is also the user architecture it prefers.
-    let (cpu, preferred) = if mem.has_high_page() {
-        ((7, 4), (7, 4))
-    } else {
-        (
-            (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E),
-            (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E),
-        )
-    };
+    let cpu = host_cpu(mem);
+    let preferred = cpu;
     let (ncpus, mem) = super::sysctl::host_facts(mem);
     Some(match flavor {
         // HOST_BASIC_INFO: max/avail CPUs, memory (32-bit), CPU type,

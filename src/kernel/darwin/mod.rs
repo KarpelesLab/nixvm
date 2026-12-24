@@ -29,6 +29,7 @@ mod exception;
 mod exec;
 mod files;
 mod flock;
+mod host;
 mod ipc;
 mod kinfo;
 mod kqueue;

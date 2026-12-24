@@ -163,6 +163,7 @@ pub(super) fn sysctl(name: &str) -> Option<Vec<u8>> {
         "hw.pagesize" => quad(crate::darwin::load::DARWIN_PAGE_X86 as i64),
         "vm.pagesize" => int(crate::darwin::load::DARWIN_PAGE_X86 as i32),
         "hw.cputype" => int(crate::darwin::macho::CPU_TYPE_X86_64 as i32 & 0x00ff_ffff),
+        "sysctl.proc_cputype" => int(crate::darwin::macho::CPU_TYPE_X86_64 as i32),
         // CPU_SUBTYPE_X86_ARCH1: an x86-64 CPU that isn't told to take
         // `x86_64h` slices.
         "hw.cpusubtype" => int(4),

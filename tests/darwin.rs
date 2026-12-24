@@ -889,6 +889,66 @@ fn check_taskport_lines(code: i32, out: &str, err: &str) {
     assert_eq!(code, 0, "{out}{err}");
 }
 
+/// What `tests/darwin/host.c` prints of the machine as the host port tells
+/// it (the VM's memory, CPUs and CPU time, the empty I/O Kit registry, the
+/// processor set's tasks) and of the clocks, the same on arm64 and x86-64.
+const HOST_LINES: &[&str] = &[
+    "page_size=1",
+    "basic_info=1",
+    "vm_info64=1",
+    "vm_info64_kinds=1",
+    "vm_info64_rev1=38",
+    "vm_info64_short=5", // KERN_FAILURE
+    "vm_info=1",
+    "vm_info64_old=4", // KERN_INVALID_ARGUMENT
+    "stats_unknown=4",
+    "cpu_load=1",
+    "cpu_rises=1",
+    "load_info=1",
+    "processor_info=1",
+    "processor_unknown=4",
+    "io_main=1",
+    "io_version=20210810",
+    "io_match=0",                  // success, and no iterator
+    "io_match_garbage=3758097090", // kIOReturnBadArgument
+    "io_match_string=3758097095",  // kIOReturnUnsupported
+    "io_notify=1",
+    "io_next=3758097088", // kIOReturnNoDevice
+    "pset_tasks=1",
+    "pset_bad_flavor=30004",
+    "pset_user_refused=1",
+    "clock_ports=1",
+    "clock_unknown=4",
+    "clock_time=1",
+    "calendar_time=1",
+    "clock_res=10000000",
+    "clock_bad_attr=18", // KERN_INVALID_VALUE
+    "sleep_for=1",
+    "sleep_until=1",
+    "sleep_past=1",
+    "sleep_calendar=5",
+    "sleep_no_clock=4",
+    "sleep_bad_kind=18",
+    "sleep_bad_time=18",
+];
+
+/// `tests/darwin/host.c` on rsemu: the host port's statistics are the VM's
+/// (its memory in pages of the task's size, CPU ticks that go up as the
+/// program runs), the I/O Kit registry matches nothing, the processor set
+/// lists root the tasks it may reach, and a clock sleeps as XNU's does.
+#[test]
+fn darwin_host_statistics_and_clocks_run_on_rsemu() {
+    let Some((clang, ld)) = toolchain() else {
+        return;
+    };
+    let dir = TempDir::new("host");
+    let root = build_root(&clang, &ld, &dir.0);
+    build_program(&clang, &ld, &dir.0, &root, "host", "arm64");
+    let (code, out, err) = boot(&root, &["/bin/host"]);
+    eprintln!("{out}{err}");
+    check_lines(HOST_LINES, code, &out, &err);
+}
+
 /// What `tests/darwin/qport.c` prints of a port's queue limit, as XNU keeps
 /// it (the same on arm64 and x86-64).
 const QPORT_LINES: &[&str] = &[
@@ -1424,6 +1484,142 @@ fn a_macos_root_lists_processes() {
         out.lines().any(|l| l.trim() == "tty=/dev/ttys000 42"),
         "zsh -i: {out}"
     );
+}
+
+/// The machine as the tools of a real macOS userland read it
+/// (`NIXVM_DARWIN_ROOT`, as [`a_macos_root_runs_echo`]), which is the VM
+/// and not the host under it: `vm_stat` (`host_statistics64`: the guest's
+/// RAM in pages), `uptime` (whose first request to the DNS configuration
+/// service needs a workloop that gets its thread), `iostat` (CPU ticks and
+/// an I/O Kit registry with no disk in it) and `top -l 1` (the processor
+/// set's tasks, `task_info`, a task's port names).
+#[test]
+fn a_macos_root_tells_the_machines_state() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    let root = Path::new(&root);
+    let mem: u64 = 1 << 30;
+    // A count that ends a line: "Pages free:      128539."
+    let count = |out: &str, label: &str| -> Option<u64> {
+        let line = out.lines().find(|l| l.starts_with(label))?;
+        line.split_whitespace()
+            .last()?
+            .trim_end_matches('.')
+            .parse()
+            .ok()
+    };
+    if root.join("usr/bin/vm_stat").exists() {
+        let (code, out, err) = boot_with(root, &["/usr/bin/vm_stat"], mem);
+        assert_eq!(code, 0, "vm_stat: {out}{err}");
+        let page: u64 = out
+            .split("page size of ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("vm_stat, page size: {out}"));
+        let pages =
+            |label: &str| count(&out, label).unwrap_or_else(|| panic!("vm_stat, {label} {out}"));
+        let (free, active) = (pages("Pages free:"), pages("Pages active:"));
+        let all = free + active + pages("Pages inactive:") + pages("Pages wired down:");
+        // The guest's RAM, most of it free, some of it this program's.
+        assert!(all * page <= mem && free * page > mem / 2, "vm_stat: {out}");
+        assert!(
+            active > 0 && pages("Anonymous pages:") == active,
+            "vm_stat: {out}"
+        );
+    } else {
+        eprintln!("no vm_stat(1) in the root; skipping its part");
+    }
+    let (code, out, err) = boot_with(root, &["/usr/bin/uptime"], mem);
+    assert_eq!(code, 0, "uptime: {out}{err}");
+    assert!(
+        out.contains("load averages: 0.00 0.00 0.00"),
+        "uptime: {out}"
+    );
+    if root.join("usr/sbin/iostat").exists() {
+        let (code, out, err) = boot_with(root, &["/usr/sbin/iostat"], mem);
+        assert_eq!(code, 0, "iostat: {out}{err}");
+        let rows: Vec<Vec<&str>> = out
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        // No disk's columns before the CPU's: user, system and idle shares
+        // of the VM's CPU time, then the load averages.
+        assert_eq!(rows[0], ["cpu", "load", "average"], "iostat: {out}");
+        assert_eq!(
+            rows[1],
+            ["us", "sy", "id", "1m", "5m", "15m"],
+            "iostat: {out}"
+        );
+        let shares: Vec<u32> = rows[2][..3].iter().map(|v| v.parse().unwrap()).collect();
+        assert!(
+            (99..=101).contains(&shares.iter().sum::<u32>()) && shares[0] > 0,
+            "iostat: {out}"
+        );
+    } else {
+        eprintln!("no iostat(8) in the root; skipping its part");
+    }
+    if root.join("usr/bin/top").exists() {
+        let script = "sleep 600 & /usr/bin/top -l 1 -n 8 -stats pid,command,mem,threads,ports; \
+                      echo top=$?; kill $!";
+        let (code, out, err) = boot_with(root, &["/bin/sh", "-c", script], mem);
+        assert_eq!(code, 0, "top: {out}{err}");
+        assert!(out.lines().any(|l| l == "top=0"), "top: {out}{err}");
+        // Megabytes: "1952M", "1G".
+        let size = |v: &str| -> Option<u64> {
+            let (n, unit) = v.split_at(v.len().checked_sub(1)?);
+            let n: u64 = n.parse().ok()?;
+            Some(match unit {
+                "K" => n >> 10,
+                "M" => n,
+                "G" => n << 10,
+                _ => return None,
+            })
+        };
+        // "Processes: 3 total, ...": the shell, sleep and top.
+        let line = |start: &str| {
+            out.lines()
+                .find(|l| l.starts_with(start))
+                .unwrap_or_else(|| panic!("top, {start} {out}"))
+        };
+        let words: Vec<&str> = line("Processes:").split_whitespace().collect();
+        assert_eq!(words[1..3], ["3", "total,"], "top: {out}");
+        // "PhysMem: 96M used (0B wired, 0B compressor), 928M unused."
+        let words: Vec<&str> = line("PhysMem:").split_whitespace().collect();
+        let (used, unused) = (size(words[1]), size(words[words.len() - 2]));
+        assert!(
+            used.is_some_and(|u| u > 0)
+                && unused.is_some_and(|u| u > 512 && u + used.unwrap() <= 1024),
+            "top, memory: {out}"
+        );
+        // PID COMMAND MEM #TH #PORTS
+        let rows: Vec<Vec<&str>> = out
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        let row = |name: &str| {
+            rows.iter()
+                .find(|r| r.len() == 5 && r[1] == name)
+                .unwrap_or_else(|| panic!("top, {name}: {out}"))
+        };
+        let sleep = row("sleep");
+        assert_eq!((sleep[0], sleep[3]), ("3", "1"), "top: {out}");
+        assert!(size(sleep[2]).is_some_and(|m| m > 0), "top, memory: {out}");
+        assert!(
+            sleep[4].parse::<u32>().is_ok_and(|n| n > 0),
+            "top, ports: {out}"
+        );
+        // (The shell under another name: macOS's `sh` runs `bash`.)
+        assert_eq!(row("top")[0], "4", "top: {out}");
+        assert!(
+            rows.iter().any(|r| r.len() == 5 && r[0] == "2"),
+            "top: {out}"
+        );
+    } else {
+        eprintln!("no top(1) in the root; skipping its part");
+    }
 }
 
 /// JavaScriptCore's shell, where a real macOS userland has it

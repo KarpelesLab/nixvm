@@ -25,6 +25,8 @@ pub(in crate::kernel) struct Bootstrap {
     /// What is kept of the mutexes, condition variables and read/write
     /// locks in memory processes share (`psynch`).
     pub(super) psynch: Mutex<super::psynch::Queues>,
+    /// The machine's own ports and counts (`host`).
+    pub(super) machine: super::host::Machine,
 }
 
 impl Default for Bootstrap {
@@ -34,6 +36,7 @@ impl Default for Bootstrap {
             services: Mutex::default(),
             sockets: super::socket::Shared::default(),
             psynch: Mutex::default(),
+            machine: super::host::Machine::default(),
         }
     }
 }

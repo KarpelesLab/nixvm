@@ -402,7 +402,8 @@ answers `ENOSYS`; dyld then fixes the program up itself.
 `src/kernel/darwin/ipc.rs`, `msg.rs`, `mig.rs`:
 
 - A **port** is a queue, or a kernel object (`Kobj`: a task, a thread, the
-  host, a semaphore, a clock, the bootstrap port, an inert voucher). A
+  host, a semaphore, a clock, the bootstrap port, the processor set, the
+  I/O Kit registry's port, an inert voucher). A
   task's **name space** (`Space`, shared by its threads) maps names to
   rights: receive, counted send references (one name per port), send-once
   (a name each), dead names, port sets.
@@ -415,8 +416,9 @@ answers `ENOSYS`; dyld then fixes the program up itself.
 - A message to a kernel port is a **MIG request**, served at once; its
   reply goes to the request's reply right and is received in the same
   call. Served now: `host_info` (basic, sched, priority, preferred arch…),
-  `host_kernel_version`, `_host_page_size`, `host_get_clock_service`,
-  `host_statistics(64)`, `task_info` (dyld info, audit and security
+  `host_kernel_version`, `_host_page_size`, the host's statistics,
+  processors and clocks (*The machine as the host port tells it*, below),
+  `task_info` (dyld info, audit and security
   tokens, flags, basic info), `task_get/set_special_port`,
   `semaphore_create/destroy`, `mach_ports_register/lookup`, `task_threads`,
   `mach_vm_allocate`/`mach_vm_map` (anonymous), `thread_info`, policy
@@ -633,6 +635,61 @@ profiler and a debugger ask of a task that may not be their own.
   task's whole region list again, some tens of milliseconds with the
   shared cache mapped, so a `vmmap`, `heap` or `leaks` runs for 15 to 30
   seconds on a debug build.
+
+### The machine as the host port tells it
+
+`src/kernel/darwin/host.rs`. The machine a Darwin task asks about is the
+VM, never the host under it:
+
+- **`host_statistics`/`host_statistics64`**: `HOST_VM_INFO(64)` is the
+  guest's RAM as the Linux side's `/proc/meminfo` has it, in pages of the
+  task's size: free, *active* (in use and not the page cache's, which is
+  also the *anonymous* count), *inactive* (the page cache, also the
+  *file-backed* count); nothing is wired, speculative, purgeable or
+  compressed, and the fault, copy-on-write, page-in and swap counters stay
+  zero, since nothing counts them and there is no pager. A caller built
+  for an older revision of the structure gets that one, one with room for
+  none `KERN_FAILURE`. `HOST_CPU_LOAD_INFO` is CPU ticks of a hundredth of
+  a second: *user* is what the VM's tasks have used since it started,
+  *idle* the rest of its CPUs' time since then; no time is told apart as
+  system time, as in `task_info`. `HOST_LOAD_INFO` has no load average
+  (the `vm.loadavg` sysctl has none either) and a Mach factor of one per
+  CPU. Another flavour is `KERN_INVALID_ARGUMENT`.
+- **`host_processor_info`**: `PROCESSOR_BASIC_INFO` and
+  `PROCESSOR_CPU_LOAD_INFO` for each of the VM's CPUs, the VM's ticks
+  spread evenly over them (time is not kept per CPU).
+- **The processor set** (`host_processor_sets`,
+  `host_processor_set_priv`, `processor_set_tasks(_with_flavor)`): how
+  `top` lists every task. Root's alone, as XNU hands only a superuser's
+  task the privileged host port; and the list has a port only for the
+  tasks the caller's PID namespace shows and it may reach by the rule of
+  `task_for_pid`, at the access the flavour names.
+- **The I/O Kit registry is empty**: `host_get_io_main` gives its port,
+  `io_server_version` XNU's, a matching request
+  (`io_service_get_matching_services_bin`, `_ool`) succeeds with no
+  iterator, as XNU answers when nothing matches, and a matching
+  notification (`io_service_add_notification_bin_64`) gives an iterator
+  with nothing in it that never has more to tell. Anything else of the
+  registry is refused. So `iostat` finds no disk and prints the CPU
+  columns, and `top` no disk or network counters.
+- **Clocks**: `host_get_clock_service` for `SYSTEM_CLOCK` (time since
+  boot) and `CALENDAR_CLOCK` (the date, as `gettimeofday` has it);
+  `clock_get_time`, `clock_get_attributes` (XNU's resolution, a hundredth
+  of a second); `clock_sleep_trap` sleeps on the system clock for a while
+  or until a time and tells the time at its end, with XNU's refusals (not
+  a clock: `KERN_INVALID_ARGUMENT`; the calendar clock: `KERN_FAILURE`; a
+  kind of time or nanoseconds there can't be: `KERN_INVALID_VALUE`).
+  `clock_alarm` is not served.
+- With `sysctl.proc_cputype` (the name, then a PID), a read task port's
+  `mach_port_space_basic_info` (how many port names a task has) and
+  `TASK_VM_INFO_PURGEABLE`, `top -l 1` prints its header and a row per
+  process: `vm_stat`, `iostat`, `uptime` and `top` all print the VM's
+  state. Left: `top`'s `#WQ` column (`PROC_PIDWORKQUEUEINFO`), its kernel
+  memory columns (`TASK_KERNELMEMORY_INFO`) and `TASK_POLICY_STATE` are
+  refused, and a task's resident size is counted over at most the first
+  4 GiB of its mappings looked at (`vmregion.rs`: a count by walking the
+  page tables' own structure wants a call the memory layer doesn't have),
+  so two processes of one program can show different sizes.
 
 ### Exceptions as Mach messages
 
@@ -1250,6 +1307,10 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   queue to its limit (a sender timing out, the limit told and set, the
   send-possible notification), and floods one with megabyte messages in a
   VM with a 32 MB kernel-memory limit until `MACH_SEND_NO_BUFFER`.
+  `host.c` asks the host port for the machine's memory and CPU ticks
+  (which go up as it runs), its processors, the processor set's tasks (as
+  root and not), the I/O Kit registry (no match, an empty iterator) and
+  the clocks, and sleeps on them, on both architectures.
 - `tests/darwin/arm64e.rs` (in the same test binary), always on rsemu's
   core: `pauth.c` three ways — an arm64e program (every key), an arm64 one
   behind an arm64e `dyld` (the B instruction key alone) and behind an arm64
@@ -1327,7 +1388,10 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   process (state, sizes, CPU time), `vmmap` on a sleeping one (its
   regions and its malloc zones), `sample` on a spinning one, and `heap`
   and `leaks` on `tests/darwin/leak.c`, built there, whose eight lost
-  blocks `leaks` names; `libpthread_locks_contend_on_a_macos_root` runs
+  blocks `leaks` names; `a_macos_root_tells_the_machines_state` runs
+  `vm_stat`, `uptime`, `iostat` and `top -l 1` and checks they print the
+  VM's memory, CPU shares and processes;
+  `libpthread_locks_contend_on_a_macos_root` runs
   `tests/darwin/pthreads.c` (first-fit, fair-share and recursive mutexes,
   condition variables, read/write locks, contended by six threads and,
   in shared memory, by two processes) as arm64e and as arm64;

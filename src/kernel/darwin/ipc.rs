@@ -94,8 +94,15 @@ pub(super) enum Kobj {
     Bootstrap,
     /// A semaphore (`semaphore_create`).
     Semaphore(Arc<Semaphore>),
-    /// A clock (`host_get_clock_service`).
-    Clock,
+    /// A clock (`host_get_clock_service`): `SYSTEM_CLOCK` or
+    /// `CALENDAR_CLOCK` ([`super::host`]).
+    Clock(u32),
+    /// The I/O Kit registry's main port (`host_get_io_main`), and the
+    /// default processor set's name port or (`true`) control port.
+    IoMain,
+    ProcessorSet(bool),
+    /// An I/O Kit iterator: over nothing, the registry being empty.
+    IoIterator,
     /// A task suspension (`task_suspend`, `task_suspend2`): the task is
     /// held until it is resumed through the port, or the port is gone.
     Suspension(Arc<super::task::Suspension>),
@@ -880,6 +887,11 @@ impl Space {
                 return name;
             }
         }
+    }
+
+    /// How many names the space has.
+    pub(super) fn names_in_use(&self) -> u32 {
+        self.names.len() as u32
     }
 
     /// The rights `name` holds, a name whose port died seen as the dead

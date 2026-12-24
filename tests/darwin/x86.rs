@@ -187,6 +187,7 @@ fn build_root(clang: &Path, ld: &Path, dir: &Path) -> PathBuf {
     super::build_program(clang, ld, dir, &root, "taskport", "x86_64");
     super::build_program(clang, ld, dir, &root, "excport", "x86_64");
     super::build_program(clang, ld, dir, &root, "qport", "x86_64");
+    super::build_program(clang, ld, dir, &root, "host", "x86_64");
     std::fs::write(root.join("etc/darwin-probe"), "probe-data\n").unwrap();
     let mut pages = vec![b'a'; 0x1000];
     pages.extend_from_slice(b"second-page\n");
@@ -341,6 +342,11 @@ fn programs_run(tag: &str, interp: bool, clock: &str) {
     let (code, out, err) = boot(&root, &["/bin/qport"], interp);
     eprintln!("{out}{err}");
     super::check_lines(super::QPORT_LINES, code, &out, &err);
+
+    // The machine as the host port tells it, and its clocks.
+    let (code, out, err) = boot(&root, &["/bin/host"], interp);
+    eprintln!("{out}{err}");
+    super::check_lines(super::HOST_LINES, code, &out, &err);
 }
 
 #[test]
