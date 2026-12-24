@@ -499,7 +499,7 @@ impl SandboxBuilder {
     /// let sandbox = Sandbox::builder()
     ///     .root_dir("/srv/alpine")
     ///     .publish(Publish::tcp(80).on_port(8080))
-    ///     .shell("httpd -f -p 80")
+    ///     .shell("echo hello | nc -l -p 80")
     ///     .build();
     /// // Bound before anything runs: 127.0.0.1:8080 and [::1]:8080.
     /// for port in sandbox.publish_ports()? {

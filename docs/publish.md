@@ -15,14 +15,14 @@ guest port and to nothing else, and gives the guest nothing: see
 [what it does not change](#what-it-does-not-change).
 
 ```sh
-# The guest's port 80 on the host's loopback, port 8080.
-nixvm run --image nginx:alpine -p 8080:80
-curl http://127.0.0.1:8080/
+# The guest's port 8000 on the host's loopback, port 8080.
+nixvm run -p 8080:8000 -- sh -c 'echo hello from the guest | nc -l -p 8000'
+nc 127.0.0.1 8080                 # from another terminal: hello from the guest
 
 # A port the system chooses; nixvm says which.
-nixvm run -p 80 --image nginx:alpine
-# nixvm: published 127.0.0.1:41873 -> 80/tcp
-# nixvm: published [::1]:41873 -> 80/tcp
+nixvm run -p 8000 -- nc -l -p 8000
+# nixvm: published 127.0.0.1:41873 -> 8000/tcp
+# nixvm: published [::1]:41873 -> 8000/tcp
 ```
 
 ## `-p [host_ip:][host_port:]guest_port`
@@ -65,7 +65,7 @@ use nixvm::sandbox::{Publish, Sandbox};
 let sandbox = Sandbox::builder()
     .root_dir("/srv/alpine")
     .publish(Publish::tcp(80).on_port(8080))      // or "8080:80".parse()?
-    .shell("httpd -f -p 80")
+    .shell("echo hello | nc -l -p 80")
     .build();
 for port in sandbox.publish_ports()? {            // bound now, before the run
     println!("{port}");                           // 127.0.0.1:8080 -> 80/tcp

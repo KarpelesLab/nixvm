@@ -381,10 +381,13 @@ Nothing outside a VM can connect to anything in it, and nixvm listens on
 nothing, unless a port is published:
 
 ```sh
-nixvm run --image nginx:alpine -p 8080:80     # http://127.0.0.1:8080/
-nixvm run --image nginx:alpine -p 80          # a port the system chooses:
-# nixvm: published 127.0.0.1:41873 -> 80/tcp
-# nixvm: published [::1]:41873 -> 80/tcp
+# The guest's port 8000 on the host's loopback, port 8080.
+nixvm run -p 8080:8000 -- sh -c 'echo hello from the guest | nc -l -p 8000'
+nc 127.0.0.1 8080                             # from another terminal
+
+nixvm run -p 8000 -- nc -l -p 8000            # a port the system chooses:
+# nixvm: published 127.0.0.1:41873 -> 8000/tcp
+# nixvm: published [::1]:41873 -> 8000/tcp
 ```
 
 `-p [host_ip:][host_port:]guest_port` (`--publish`, repeatable) is `docker
