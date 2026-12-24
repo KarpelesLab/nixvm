@@ -448,12 +448,26 @@ run went.
 - **Done:** the guest conformance programs run against a real Linux kernel in
   CI; instruction-level differential tests compare rsemu with native execution
   (`tests/x86_diff.rs`, `tests/aarch64_diff.rs`); the passthrough boundary is
-  confined and tested.
+  confined and tested. Four sustained workloads in official images are
+  recorded as a test (`tests/workloads.rs`, run with
+  `NIXVM_WORKLOAD_TESTS=1`), each on KVM with one CPU and with four, over
+  host egress: `npm install` and `npm ci` with `node` running the result
+  (`node:22-alpine`); a `pip install` that compiles C extensions from source
+  (`python:3.13`); a .NET `restore`, `build` and `run` with NuGet packages
+  (`dotnet/sdk:9.0`); and a Bun program with workers, `bun install` and
+  `bun build` (`oven/bun`). On KVM the threads of one process run on their
+  CPUs at once (a mapping taken away is called out of the other CPUs' TLBs
+  first; `tests/guest/smp_threads.c`).
 - **Exit criteria:** sustained real workloads (a full `npm ci`, a `pip install`
   with native builds) run correctly and within a target overhead of a native
-  run. Not met: no such workload is recorded as a test and no overhead target
-  is set.
+  run. Half met: the workloads are recorded and pass, but they are not part
+  of CI (they download from npm, PyPI and NuGet) and no overhead target is
+  set.
 - **Open:**
+  - The recorded workloads in CI, or a nightly job, with the packages they
+    download served from a cache.
+  - The same workloads on Hypervisor.framework and on rsemu, where a
+    process's threads still run one at a time.
   - Fuzzing covers system calls and, since the file fuzzers below, most of
     what nixvm reads from a file or a registry. `tests/fuzz_syscalls.rs` drives
     the real kernel with generated calls and faults (hostile pointers, lengths
@@ -853,8 +867,9 @@ Where it stands:
   - `npm` in that default root: Alpine's image has none, so the command needs
     an image that does (`--image`, `NIXVM_DEFAULT_IMAGE`) until the default
     is decided (Phase 11);
-  - a recorded `npm install` (and `pip install`) run in the test suite
-    (Phases 8 and 12);
+  - the recorded `npm install` and `pip install` runs (`tests/workloads.rs`)
+    as part of CI: they are gated on `NIXVM_WORKLOAD_TESTS=1` and take an
+    image, not the default one (Phases 8 and 12);
   - a decision on the default network policy for that command: egress is off
     unless `NIXVM_NET=host` or `--allow-host` asks for it (Phase 8);
   - KVM on Linux/arm64 (Phase 10);
