@@ -22,6 +22,9 @@ oci = ["nixvm/oci"]
 darwin = ["nixvm/darwin"]
 gpu = ["nixvm/gpu"]
 vnc = ["nixvm/vnc"]
+# Named in ../tests/fuzz_net.rs, whose fuzzers of them have no target here.
+tunnel = ["nixvm/tunnel"]
+fetch = ["nixvm/fetch"]
 
 [dependencies]
 libfuzzer-sys = "0.4"
