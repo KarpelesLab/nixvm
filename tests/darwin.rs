@@ -771,6 +771,13 @@ fn darwin_programs_run_on_rsemu() {
         "listfileports=0",
         "pid_rusage=1",
         "pid_rusage_bad_flavor=22",
+        "ledger_template=1",
+        "ledger_entries=1",
+        "ledger_one=1",
+        "ledger_info=1",
+        "ledger_bad_count=22",
+        "ledger_nobody=3",
+        "ledger_bad_cmd=22",
         "nice=0",
         "nice_set=0",
         "nice_now=5",
@@ -1455,9 +1462,13 @@ fn a_macos_root_runs_javascriptcore() {
 /// sleeping process from a spinning one, with their sizes and CPU time, and
 /// `vmmap` (where the root has it: a Mac's own) — a read port for the
 /// process, where its `dyld` keeps the image list, its regions and which of
-/// their pages are resident, with the process suspended meanwhile — and
-/// `sample`, which stops a spinning process's thread again and again to
-/// read its registers and stack.
+/// their pages are resident, with the process suspended meanwhile, and its
+/// malloc zones, read through pages of its memory mapped into the tool's
+/// own (`mach_vm_remap`) — `sample`, which stops a spinning process's
+/// thread again and again to read its registers and stack, and `heap` and
+/// `leaks`, which walk the zones' blocks and scan the process's memory and
+/// registers for pointers to them (on a Mac's own root a program built
+/// here, `tests/darwin/leak.c`, whose eight lost blocks `leaks` finds).
 #[test]
 fn a_macos_root_inspects_processes() {
     let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
@@ -1526,6 +1537,20 @@ fn a_macos_root_inspects_processes() {
     assert_ne!(rsdnt, "0K", "vmmap, resident code: {out}");
     assert!(has(&["==== Summary for process 3"]) || has(&["Summary", "for", "process", "3"]));
     assert!(has(&["TOTAL"]), "vmmap, totals: {out}");
+    // Its malloc zones: the default one, with the blocks allocated in it
+    // (the sixth column), and regions named for it.
+    assert!(has(&["MALLOC", "ZONE", "ALLOCATED"]), "vmmap, zones: {out}");
+    let zone = out
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .find(|w| w.len() == 10 && w[0].starts_with("DefaultMallocZone_"))
+        .unwrap_or_else(|| panic!("vmmap, the default zone: {out}"));
+    assert!(zone[5].parse::<u64>().is_ok_and(|n| n > 0), "vmmap: {out}");
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("Malloc") && l.contains("DefaultMallocZone_")),
+        "vmmap, a zone's regions: {out}"
+    );
     if !root.join("usr/bin/sample").exists() {
         eprintln!("no sample(1) in the root; skipping its part");
         return;
@@ -1549,6 +1574,70 @@ fn a_macos_root_inspects_processes() {
         has("/usr/lib/system/libsystem_kernel.dylib"),
         "sample, images: {out}"
     );
+    if !root.join("usr/bin/heap").exists() || !root.join("usr/bin/leaks").exists() {
+        eprintln!("no heap(1) and leaks(1) in the root; skipping their part");
+        return;
+    }
+    // `heap` lists a process's malloc blocks by size and kind; `leaks`
+    // tells which of them nothing in its memory or registers points to.
+    // On a Mac's own root, of a program built here that loses eight blocks
+    // of 5000 bytes (as the Mac's own `leaks` says of it, run there);
+    // elsewhere of a `sleep`, which loses none.
+    let dir = TempDir::new("leak");
+    let mine = root == Path::new("/") && cfg!(target_os = "macos");
+    let target = if mine {
+        let exe = dir.0.join("leak");
+        run(Command::new("clang")
+            .args(["-O1", "-o"])
+            .arg(&exe)
+            .arg(src("leak.c")));
+        exe.to_str().unwrap().to_string()
+    } else {
+        eprintln!("leak.c is built against the Mac's own SDK: heap and leaks look at a sleep");
+        "sleep 600".to_string()
+    };
+    let script = format!(
+        "{target} > /dev/null & sleep 1; /usr/bin/heap $! 2>/dev/null; echo heap=$?; \
+         /usr/bin/leaks $! 2>/dev/null; echo leaks=$?; kill $!"
+    );
+    let (code, out, err) = boot_with(root, &["/bin/sh", "-c", &script], 4 << 30);
+    assert_eq!(code, 0, "heap and leaks: {err}");
+    let has = |want: &str| out.lines().any(|l| l.contains(want));
+    let line = |with: &str| {
+        out.lines()
+            .find(|l| l.contains(with))
+            .unwrap_or_else(|| panic!("no `{with}`: {out}"))
+    };
+    assert!(has("heap=0"), "heap: {out}");
+    assert!(line("Process 3: ").ends_with("zones"), "heap: {out}");
+    let nodes: u64 = line("nodes malloced - Sizes:")
+        .split_whitespace()
+        .nth(2)
+        .and_then(|n| n.parse().ok())
+        .expect("heap, how many blocks");
+    assert!(nodes > 50, "heap: {out}");
+    assert!(has("non-object"), "heap, blocks by kind: {out}");
+    assert!(has("nodes malloced for"), "leaks: {out}");
+    if mine {
+        assert!(line("- Sizes:").contains("5KB[8]"), "heap, sizes: {out}");
+        assert!(
+            has("Process 3: 8 leaks for 40960 total leaked bytes."),
+            "leaks: {out}"
+        );
+        let roots = out
+            .lines()
+            .filter(|l| l.contains("ROOT LEAK:") && l.ends_with("[5120]"))
+            .count();
+        assert_eq!(roots, 8, "leaks, each lost block: {out}");
+        // (It ends with 1 when it found leaks.)
+        assert!(has("leaks=1"), "leaks: {out}");
+    } else {
+        assert!(
+            has("Process 3: 0 leaks for 0 total leaked bytes."),
+            "leaks: {out}"
+        );
+        assert!(has("leaks=0"), "leaks: {out}");
+    }
 }
 
 /// Tools of a real macOS userland on the VM's sockets, with no network

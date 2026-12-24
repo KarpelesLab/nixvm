@@ -774,6 +774,45 @@ static void procs(void) {
     kv("pid_rusage", err(r) * 1000 + (u64)(w64(big + 64) > 0));
     kv("pid_rusage_bad_flavor", err(sys6(PROC_INFO, 9, pid, 99, 0, (i64)big, 0)));
 
+    // ledger (373): the task's named counters, found by their names in the
+    // template (LEDGER_TEMPLATE_INFO, 2: name, group and unit, 32 bytes
+    // each); the entries (LEDGER_ENTRY_INFO, 1: 48 bytes each) in the same
+    // order. The footprint is what proc_pid_rusage told (offset 72).
+    u64 footprint = w64(big + 72);
+    int count = 64, at_footprint = -1, at_cpu = -1;
+    zero(big, 64 * 96);
+    r = sys6(373, 2, (i64)big, (i64)&count, 0, 0, 0);
+    for (int i = 0; !r.carry && i < count && i < 64; i++) {
+        if (same(big + i * 96, "phys_footprint") && same(big + i * 96 + 32, "physmem") &&
+            same(big + i * 96 + 64, "bytes"))
+            at_footprint = i;
+        if (same(big + i * 96, "cpu_time") && same(big + i * 96 + 64, "ns"))
+            at_cpu = i;
+    }
+    kv("ledger_template", err(r) * 1000 + (u64)(count > 0 && count < 64 && at_footprint >= 0 &&
+                                                at_cpu >= 0));
+    int entries = 64;
+    zero(big, 64 * 48);
+    r = sys6(373, 1, pid, (i64)big, (i64)&entries, 0, 0);
+    // (This process maps nothing between the two: the same pages.)
+    kv("ledger_entries", err(r) * 1000 +
+                             (u64)(entries == count && w64(big + at_footprint * 48) == footprint &&
+                                   footprint > 0 && w64(big + at_footprint * 48 + 24) == ~0ull >> 1 &&
+                                   w64(big + at_cpu * 48) > 0));
+    // Room for one entry is one entry; LEDGER_INFO (0) counts them all.
+    entries = 1;
+    r = sys6(373, 1, pid, (i64)big, (i64)&entries, 0, 0);
+    kv("ledger_one", err(r) * 1000 + (u64)entries);
+    zero(big, 48);
+    r = sys6(373, 0, pid, (i64)big, 0, 0, 0);
+    kv("ledger_info", err(r) * 1000 + (u64)(prefix(big, "Per-task ledger") &&
+                                            w64(big + 40) == (u64)count));
+    entries = -1;
+    kv("ledger_bad_count", err(sys6(373, 1, pid, (i64)big, (i64)&entries, 0, 0)));
+    entries = 1;
+    kv("ledger_nobody", err(sys6(373, 1, 99999, (i64)big, (i64)&entries, 0, 0)));
+    kv("ledger_bad_cmd", err(sys6(373, 9, pid, (i64)big, (i64)&entries, 0, 0)));
+
     // getpriority (100) and setpriority (96): the nice value as it is,
     // below zero too; who is nobody; the background state of the thread
     // (PRIO_DARWIN_THREAD, 3) and of the process (PRIO_DARWIN_PROCESS, 4).

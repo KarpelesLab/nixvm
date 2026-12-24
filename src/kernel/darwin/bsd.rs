@@ -355,6 +355,7 @@ impl Kernel {
             // Signals aren't sent to threads that ask not to get them, nixvm
             // keeping no such state: taken.
             sys::DISABLE_THREADSIGNAL => Call::done(0, Post::Bsd),
+            sys::LEDGER => self.darwin_ledger(cx, a, mem),
             sys::PSYNCH_CVWAIT => self.darwin_cvwait(cx, a, mem),
             sys::PSYNCH_MUTEXWAIT => self.darwin_mutexwait(cx, a, mem),
             sys::PSYNCH_MUTEXDROP => self.darwin_mutexdrop(cx, a, mem),

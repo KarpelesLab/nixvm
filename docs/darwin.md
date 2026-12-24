@@ -615,10 +615,24 @@ profiler and a debugger ask of a task that may not be their own.
   cache, resident and dirty sizes and the summary; `sample <pid>` stops a
   process's threads a few times a second, reads their registers, walks
   their stacks and prints the call graph with each frame's image and
-  symbol. `vmmap` says nothing of malloc zones (`task_malloc_get_all_zones`
-  wants the target's memory shared with `mach_vm_remap_new`, not copied)
-  and asks for ledger and purgeable-memory facts that aren't kept; `heap`
-  needs the zones, and stops.
+  symbol. `vmmap` also prints the process's malloc zones, with their
+  blocks counted and their regions named: the zone walkers read the
+  target's memory through pages of it mapped into the tool
+  (`mach_vm_remap_new`, the pages themselves). `heap <pid>` lists the
+  blocks by size and kind (Objective-C and libdispatch objects by class),
+  and `leaks <pid>` scans the process's memory and its threads' registers
+  for pointers to them and names the blocks nothing points to — the same
+  eight lost blocks, of a program that loses eight, as the Mac's own
+  `leaks` finds running it there. They ask for the task's *ledger*
+  (`ledger`, `src/kernel/darwin/ledger.rs`): XNU's table of named counters
+  per task, of which six are kept here (`cpu_time`, `phys_mem`,
+  `wired_mem`, `internal`, `phys_footprint`, `internal_compressed`, found
+  by name in the template) with the numbers `proc_info` tells; nothing is
+  purgeable (`mach_vm_purgable_control` fails). What these tools take
+  their time over: each `mach_vm_region` on another task works out the
+  task's whole region list again, some tens of milliseconds with the
+  shared cache mapped, so a `vmmap`, `heap` or `leaks` runs for 15 to 30
+  seconds on a debug build.
 
 ### Exceptions as Mach messages
 
@@ -1310,8 +1324,10 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   its arguments), `sysctl`, `lsof` on another process, and on a pty made by
   `script`: `tty`, `stty`, `ps`'s terminal column and `zsh -i`;
   `a_macos_root_inspects_processes` runs `ps` on a sleeping and a spinning
-  process (state, sizes, CPU time), `vmmap` on a sleeping one and `sample`
-  on a spinning one; `libpthread_locks_contend_on_a_macos_root` runs
+  process (state, sizes, CPU time), `vmmap` on a sleeping one (its
+  regions and its malloc zones), `sample` on a spinning one, and `heap`
+  and `leaks` on `tests/darwin/leak.c`, built there, whose eight lost
+  blocks `leaks` names; `libpthread_locks_contend_on_a_macos_root` runs
   `tests/darwin/pthreads.c` (first-fit, fair-share and recursive mutexes,
   condition variables, read/write locks, contended by six threads and,
   in shared memory, by two processes) as arm64e and as arm64;

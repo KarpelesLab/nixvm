@@ -451,7 +451,7 @@ impl Kernel {
     /// Whether the caller may look into `p` (its memory, its files): its
     /// own user's processes, or any as root. Not launchd, which has
     /// neither here, nor a zombie.
-    fn darwin_may_inspect(cx: &ServiceCtx, p: &Proc) -> Result<(), Errno> {
+    pub(super) fn darwin_may_inspect(cx: &ServiceCtx, p: &Proc) -> Result<(), Errno> {
         if p.state == State::Zombie {
             return Err(Errno::ESRCH);
         }
@@ -465,7 +465,7 @@ impl Kernel {
     /// How many bytes of process `p` are resident: the pages of its
     /// mappings that have a frame, counted now (0 for a zombie, and when
     /// another CPU has its memory just now).
-    fn darwin_resident(&self, cx: &ServiceCtx, p: &Proc, mem: &GuestMemory) -> u64 {
+    pub(super) fn darwin_resident(&self, cx: &ServiceCtx, p: &Proc, mem: &GuestMemory) -> u64 {
         self.darwin_with_task(cx, p, |sh, info| {
             if info.mm == cx.cur.mm {
                 return super::vmregion::resident_bytes(mem);
