@@ -64,6 +64,10 @@ const VALUE: usize = 3;
 /// `ESTALE` (Darwin's number).
 const ESTALE: u64 = 70;
 
+/// The bits of a queue's state word that go with its owner's thread port
+/// name (`DLOCK_OWNER_MASK` is the rest): XNU takes the name with them set.
+const OWNER_FLAGS: u32 = 3;
+
 /// A workloop.
 #[derive(Debug, Default)]
 pub(super) struct Workloop {
@@ -270,21 +274,24 @@ impl Workloop {
         }
     }
 
-    /// Ownership as change `c` has it (`loaded`: the debounce word).
+    /// Ownership as change `c` has it (`loaded`: the debounce word), for
+    /// the thread whose port is `me`. The word names its owner by its
+    /// thread port with the two low bits its own (a lock's flags): threads
+    /// are told apart with those bits off.
     fn own(&mut self, c: &Kev, loaded: Option<u64>, me: u32) {
         let mut owner = self.owner;
         if c.fflags & note::DISCOVER_OWNER != 0
             && let Some(v) = loaded
         {
-            let name = (v as u32) & !3;
+            let name = (v as u32) & !OWNER_FLAGS;
             if name != 0 {
                 owner = name;
             }
         }
-        if c.fflags & note::END_OWNERSHIP != 0 && owner == me {
+        if c.fflags & note::END_OWNERSHIP != 0 && owner == me & !OWNER_FLAGS {
             owner = 0;
         }
-        if self.servicer == Some(owner) {
+        if self.servicer.is_some_and(|s| s & !OWNER_FLAGS == owner) {
             owner = 0;
         }
         self.owner = owner;
@@ -453,5 +460,53 @@ impl Kernel {
         if wake {
             self.darwin_wake(chan, i64::from(i32::MAX));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn change(fflags: u32) -> Kev {
+        Kev {
+            filter: EVFILT_WORKLOOP,
+            fflags,
+            ..Kev::default()
+        }
+    }
+
+    #[test]
+    fn a_queues_owner_is_its_thread_whatever_the_locks_flag_bits() {
+        // Thread port names end in the generation bits a lock word keeps
+        // for itself: 0x203 owns a queue whose word says 0x200, 0x201…
+        let me = 0x203;
+        let mut wl = Workloop::default();
+        wl.own(
+            &change(note::THREAD_REQUEST | note::DISCOVER_OWNER),
+            Some(0x0060_00a4_0000_0201),
+            me,
+        );
+        assert_eq!(wl.owner, 0x200);
+        let ready = Ready::default();
+        wl.request = Some(change(note::THREAD_REQUEST));
+        wl.active = true;
+        assert!(!wl.wants_thread(&ready), "its owner drains it");
+        // Another thread's end of ownership isn't this one's.
+        wl.own(&change(note::SYNC_WAKE | note::END_OWNERSHIP), None, 0x503);
+        assert_eq!(wl.owner, 0x200);
+        wl.own(&change(note::SYNC_WAKE | note::END_OWNERSHIP), None, me);
+        assert_eq!(wl.owner, 0);
+        assert!(
+            wl.wants_thread(&ready),
+            "nobody has it: a thread is asked for"
+        );
+        // The thread serving it isn't told to be its owner besides.
+        wl.servicer = Some(me);
+        wl.own(
+            &change(note::THREAD_REQUEST | note::DISCOVER_OWNER),
+            Some(0x202),
+            me,
+        );
+        assert_eq!(wl.owner, 0);
     }
 }
