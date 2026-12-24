@@ -85,7 +85,7 @@ See [ROADMAP.md](ROADMAP.md) for the phased plan and what's next.
 | **Signals** | `rt_sigaction`/`rt_sigprocmask`/`kill`/`tgkill` and default-disposition delivery (terminate/ignore) — **custom handler invocation (frame push + PC redirect) is not implemented** |
 | **Filesystem** | `tmpfs` (rw in-memory), `overlay` (COW upper/lower), `passthrough` (host dir, **symlink/TOCTOU-safe** — see below), `devfs`, `procfs`, `sysfs`; a real on-disk squashfs/ext reader (`fstoolfs`, via the optional `fstool` crate) exists but isn't wired into the default mount table yet |
 | **File times and flags** | access, modification and status-change times to the nanosecond, and a birth time (`statx` `STATX_BTIME`), moved by what Linux moves them for (`relatime` access times, `O_NOATIME`, `utimensat` with `UTIME_NOW`/`UTIME_OMIT`); inode flags as `chattr`/`lsattr` set and read them, immutable and append-only enforced — so `make`, `ninja`, `rsync -a`, `cp -p`, `tar` and `find -newer` decide as on Linux ([what each filesystem holds](#file-times-birth-times-and-inode-flags)) |
-| **Networking** | in-VM AF_UNIX + AF_INET/AF_INET6 loopback (TCP stream + UDP datagram), plus **host-passthrough egress** (opt-in `NIXVM_NET=host`, native only): guest TCP/UDP to routable addresses is bridged to real host sockets, so **`apk update && apk add` work over the real internet on x86-64**. DNS via a host UDP socket + injected `/etc/resolv.conf`. `--allow-host NAME` narrows it to host names (DNS, TLS SNI, HTTP `Host`; see below). A browser (WebSocket/pktkit) transport and a `smoltcp` NAT stack are the follow-ups. |
+| **Networking** | in-VM AF_UNIX + AF_INET/AF_INET6 loopback (TCP stream + UDP datagram), plus **host-passthrough egress** (opt-in `NIXVM_NET=host`, native only): guest TCP/UDP to routable addresses is bridged to real host sockets, so **`apk update && apk add` work over the real internet on x86-64**. DNS via a host UDP socket + injected `/etc/resolv.conf`. `--allow-host NAME` narrows it to host names (DNS, TLS SNI, HTTP `Host`; see below). Nothing outside connects in unless a port is **published** (opt-in `-p 8080:80`, TCP, on the host's loopback unless an address is named; see below). A browser (WebSocket/pktkit) transport and a `smoltcp` NAT stack are the follow-ups. |
 | **I/O multiplexing** | `poll`/`ppoll`/`select`/`pselect6`, `epoll_create1`/`ctl`/`wait`/`pwait2`, `eventfd2`, `timerfd_*` |
 | **File change notifications** | inotify as Linux has it: `inotifywait`, `tail -f` and file watchers see what the guest does to files on every mount (tmpfs, an image's overlay, host directories), with watch flags, queue limits and the `/proc/sys/fs/inotify` knobs. On a Linux host a watcher of a host directory such as `/work` also sees edits made outside the VM; on macOS and in the browser, the guest's own changes only. fanotify is not provided. |
 | **Docker/OCI images** | pull from any registry (Docker Hub, GHCR, Quay, GCR, a mirror; anonymous or with credentials) or load a `docker save` / OCI layout archive, flatten the layers (whiteouts, opaque dirs) and run the entrypoint as `docker run` would — no daemon. CLI, library and wasm ([details](#run-docker-images)) |
@@ -374,6 +374,41 @@ the same hooks: `Egress::resolve` answers the guest's DNS,
 `Egress::udp_allowed` decides each UDP datagram, and every byte of a TCP
 connection goes through its `HostConn::send`, where an error resets the
 guest's connection for good.
+
+## Connections from outside: `-p`
+
+Nothing outside a VM can connect to anything in it, and nixvm listens on
+nothing, unless a port is published:
+
+```sh
+nixvm run --image nginx:alpine -p 8080:80     # http://127.0.0.1:8080/
+nixvm run --image nginx:alpine -p 80          # a port the system chooses:
+# nixvm: published 127.0.0.1:41873 -> 80/tcp
+# nixvm: published [::1]:41873 -> 80/tcp
+```
+
+`-p [host_ip:][host_port:]guest_port` (`--publish`, repeatable) is `docker
+run -p` for one TCP port, with one difference that matters: **without an
+address the port is published on the host's loopback only** (`127.0.0.1`
+and `::1`), not to the network. Other machines reach it only when the port
+names an address they can reach, as in `-p 0.0.0.0:8080:80`. A port that
+can't be bound fails the start, naming it; when the run ends nothing is
+left listening.
+
+A published port is a way in to that one guest port and gives the guest
+nothing: it can't open or see a host port, and what it can reach is
+unchanged. With `--no-network` the port still works, as a way in only. The
+guest sees an ordinary connection, from the peer's address where it can
+name it and from the gateway `10.0.2.2` otherwise (always, for a port on
+the loopback). A connection made before the guest listens is reset, the
+VM takes at most 1024 inbound connections at once
+(`NIXVM_LIMIT_INBOUND_CONNECTIONS`), and nixvm buffers nothing between
+the host's socket and the guest. A VM with published ports can't be
+snapshotted or updated in place yet (both are refused, saying so); UDP
+and port ranges aren't published. In the library it is
+`SandboxBuilder::publish(Publish::tcp(80).on_port(8080))`, and an embedder
+can connect to a guest port with no host socket at all through
+`kernel::Ingress`. See [docs/publish.md](docs/publish.md).
 
 ## Root images from a registry, and a persistent root
 
@@ -1303,6 +1338,14 @@ namespaces. Tools like bubblewrap and [Docker Engine](docs/docker.md) can run
 inside the VM. Use a separate VM for each trust domain. For an offline guest,
 use `--no-workdir --no-network` to omit the default writable host share at
 `/work` and disable network egress.
+
+What widens that boundary is opt-in, each off unless asked for: the host's
+network (`NIXVM_NET=host`, `--allow-host`), more host directories (`-v`), the
+[control socket](docs/control.md) (`--control`: full administrative access to
+the guest for whoever can open it), the host's NVIDIA GPU (`--nvidia`), a VNC
+listener (`--vnc`), and [published ports](docs/publish.md) (`-p`: anyone who
+can reach the host address reaches that guest port, so the default address
+is the loopback).
 
 On top of that, the embedder can refuse syscalls to the whole guest, whatever it does
 inside: `SandboxBuilder::syscall_policy`, or `NIXVM_DENY_SYSCALLS=@mount,ptrace:kill`

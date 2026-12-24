@@ -15,6 +15,12 @@ nixvm ctl --control /run/nixvm.sock network none
 nixvm ctl --control /run/nixvm.sock network host
 ```
 
+None of this opens a way in: connections from outside the VM exist only
+through [published ports](publish.md) (`nixvm run -p`), which are fixed
+for the run. A change of policy here resets the guest's connections to
+the outside and leaves the ones that came in through a published port
+alone, and `network none` does not close a published port.
+
 ## Commands
 
 | Request | Effect |

@@ -275,15 +275,25 @@ sockets (`NIXVM_NET=host`), an allowlist of host names (`--allow-host`), or a
 packet tunnel whose TCP/IP state the VM owns (feature `tunnel`, used by the
 browser demo). The policy, DNS servers, link addresses and MTU can change while
 the guest runs ([docs/network.md](docs/network.md)). Private, link-local and
-reserved destinations are always refused.
+reserved destinations are always refused. Nothing outside connects in unless a
+TCP port is published (`nixvm run -p`, on the host's loopback by default) or
+the embedder opens a connection itself (`kernel::Ingress`;
+[docs/publish.md](docs/publish.md)).
 
 - **Exit criteria:** `apk update && apk add <pkg>` and `npm install <small
   pkg>` complete over the network. `apk` is met
   (`tests/alpine_boot.rs::apk_update_over_host_egress`); no test records an
   `npm install`.
 - **Open:**
-  - Nothing outside can connect in: a guest listener is reachable only inside
-    the VM, and there is no host port forwarding.
+  - Published ports are TCP only, one port at a time (no UDP, no ranges),
+    and fixed for the run: none can be added or removed on a running VM. A
+    connection that arrives before the guest listens is reset, not held.
+  - A VM with published ports cannot be snapshotted or updated in place
+    (refused by name): the ports are not recorded or re-bound, and their
+    sockets are not handed to a successor.
+  - `poll` reports a connection to or from the outside writable even while
+    its peer isn't reading: a blocked `write` waits, but a non-blocking guest
+    that waits for `POLLOUT` to send more spins until the peer reads.
   - The guest network is routed per socket: no raw Ethernet frames, ARP,
     spanning tree, VLANs, packet filters or iptables rules.
   - UDP multicast stays inside its network namespace.
@@ -308,6 +318,7 @@ guest:
 | Guest RAM | at most three quarters of host RAM | `NIXVM_LIMIT_GUEST_MEMORY` |
 | Tasks | 4096 | `NIXVM_LIMIT_TASKS` |
 | Open files across the VM | 262144 | `NIXVM_LIMIT_OPEN_FILES` |
+| Connections from outside at once (published ports, `kernel::Ingress`) | 1024 | `NIXVM_LIMIT_INBOUND_CONNECTIONS` |
 | Disk growth in host directories | a quarter of what is free where the VM starts, at least 1 GiB; never into a host filesystem's last 5% | `NIXVM_LIMIT_DISK_BYTES` |
 | CPU time, run time | none | `NIXVM_LIMIT_CPU_SECONDS`, `NIXVM_LIMIT_WALL_SECONDS` |
 
@@ -416,7 +427,9 @@ run went.
     which packages on top of Alpine) the v1.0 command gets is undecided.
   - A source build with the default features has neither `oci` nor `fetch`,
     so no default root (the released binaries have both).
-  - No `docker run` named volumes, published ports or healthchecks.
+  - No `docker run` named volumes or healthchecks; of published ports,
+    `-p` for single TCP ports only, on the loopback unless an address is
+    named, and not `-P` (Phase 8).
   - A program from an image root is unpacked before it runs, not as it is
     touched: the cached root's files have no page source
     (`MountFs::page_source`), so `execve` reads every loaded byte of the
@@ -600,8 +613,9 @@ containers running ([docs/docker.md](docs/docker.md)).
     privileged containers are untested.
   - dockerd must run with its iptables, forwarding and masquerading off:
     nixvm routes and has no packet filter (Phase 8).
-  - A published port reaches the VM's loopback and bridge addresses, never a
-    host socket.
+  - A port Docker publishes reaches the VM's loopback and bridge addresses;
+    it reaches a host socket only when `nixvm run -p` publishes that port of
+    the VM too, which is untested with Docker's proxy.
   - The test disables the containerd image store; swap limits are unavailable.
 
 ### Phase 17 — Display, input and sound ✅
@@ -808,13 +822,13 @@ apps through Xwayland render on it.
 | **Trapping syscalls at low overhead on HVF.** | ✅ Resolved. The guest runs at EL0 and every exception leaves through a vector page of `hvc`s; the arm64 vDSO answers clock calls without an exit. |
 | **Address-space model**: isolating processes, and running several at once. | ✅ Resolved. Every process has its own page tables over one shared physical pool on all three backends; a context switch is a `CR3` or `TTBR0` write, `fork` is copy-on-write in the tables, and processes run in parallel on several CPUs. Left: the 1 TiB virtual extent (Phase 2). |
 | **Signals on a trap-only model.** | ✅ Resolved. Handlers are invoked with real signal frames at syscall boundaries and when a running vcpu is interrupted; a vcpu on another host thread is kicked (a signal for KVM, `hv_vcpus_exit` for HVF, a flag for rsemu). |
-| **Networking fidelity**: a userspace TCP/IP stack or host passthrough. | ✅ Decided. Sockets are the kernel's own; egress goes to host sockets under a policy, or through pktkit's stack over a packet tunnel. The cost is no raw layer 2 and no inbound connections (Phase 8). |
+| **Networking fidelity**: a userspace TCP/IP stack or host passthrough. | ✅ Decided. Sockets are the kernel's own; egress goes to host sockets under a policy, or through pktkit's stack over a packet tunnel. The cost is no raw layer 2; inbound is published TCP ports only, each an accepted host connection handed to the guest's listener (Phase 8). |
 | **Escape through a passthrough mount** (a symlink or a raced component swap). | ✅ Resolved. `fs::passthrough` walks one component at a time from a dirfd on the mount root with `O_NOFOLLOW` and issues the final call against `(parent, name)`. |
 | **Read-only paths inside a writable mount** (`.git/hooks`). | ✅ Resolved. `Passthrough::protect` (`src/fs/protect.rs`) checks the path the walk resolved; protected paths and their ancestors cannot be renamed, removed or replaced. |
 | **Performance of the trap-per-syscall model.** | 🟡 Open. No comparison with Docker or gVisor is recorded, and no overhead target is set. Without KVM or HVF everything runs on an interpreter (Phase 10, Phase 12). |
 | **Snapshot coverage drifting behind the kernel.** | 🟡 Managed. State the snapshot code does not cover is refused by name, and fixtures pin the format; each new kind of kernel state must add its capture or its refusal (Phase 13). |
 | **All software CPUs come from rsemu.** | 🟡 Open. Missing instructions and flag differences are upstream work ([docs/rsemu-parity.md](docs/rsemu-parity.md)); nixvm adds no instruction emulation of its own. |
-| **Opt-in features that widen the trust boundary**: `--nvidia`, the control socket, host egress. | 🟡 Documented, each off by default. None has had an outside review (Phase 12). |
+| **Opt-in features that widen the trust boundary**: `--nvidia`, the control socket, host egress, published ports (`-p`). | 🟡 Documented, each off by default (a published port is on the host's loopback unless an address is named). None has had an outside review (Phase 12). |
 | **Hostile workloads sharing one VM.** | ⬜ Not established. The supported isolation boundary is the VM: one VM per trust domain ([docs/docker.md](docs/docker.md)). |
 
 ---
