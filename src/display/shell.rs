@@ -188,13 +188,13 @@ impl Compositor {
         };
         match op {
             1 => {
-                p.size = (a.int()?, a.int()?);
+                p.size = (a.coord()?, a.coord()?);
                 if p.size.0 <= 0 || p.size.1 <= 0 {
                     return Err(ProtoError::new(obj, 0, "invalid size"));
                 }
             }
             2 => {
-                p.anchor_rect = (a.int()?, a.int()?, a.int()?, a.int()?);
+                p.anchor_rect = (a.coord()?, a.coord()?, a.coord()?, a.coord()?);
                 if p.anchor_rect.2 < 0 || p.anchor_rect.3 < 0 {
                     return Err(ProtoError::new(obj, 0, "invalid anchor rect"));
                 }
@@ -202,7 +202,7 @@ impl Compositor {
             3 => p.anchor = a.uint()?,
             4 => p.gravity = a.uint()?,
             5 => p.constraint = a.uint()?,
-            6 => p.offset = (a.int()?, a.int()?),
+            6 => p.offset = (a.coord()?, a.coord()?),
             7 => {}
             8 => {
                 a.int()?;
@@ -284,7 +284,7 @@ impl Compositor {
                 }
             }
             3 => {
-                let g = (a.int()?, a.int()?, a.int()?, a.int()?);
+                let g = (a.coord()?, a.coord()?, a.coord()?, a.coord()?);
                 if g.2 <= 0 || g.3 <= 0 {
                     return Err(ProtoError::new(obj, 0, "invalid window geometry"));
                 }

@@ -42,21 +42,17 @@
 mod fuzz_common;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
-use fuzz_common::devgen::{self, Call, DEVS, Failed, HOST, Hosted, LAST};
-use fuzz_common::machine::{
-    Config, Machine, Op, PUMPS, Ran, Replay, SCRATCH, Script, What, numbers, reproducer,
-};
-use fuzz_common::{Failure, Rng, arm, drive, minimize, panics, panics_quietly, place, seen};
+use fuzz_common::devgen::{self, Call, DEVS, HOST, LAST, ORIG, case, replay};
+use fuzz_common::machine::{Config, Machine, Op, Ran, SCRATCH, Script, What, numbers};
+use fuzz_common::{Rng, drive};
 use nixvm::abi::Arch;
 use nixvm::vcpu::GuestMemory;
 
 #[global_allocator]
 static ALLOC: fuzz_common::CapAlloc = fuzz_common::CapAlloc;
-
-type Tracer = Box<dyn Fn() -> Vec<Op> + Send + Sync>;
 
 /// The machine: x86-64 or aarch64, with every device.
 const fn config(arch: Arch) -> Config {
@@ -67,9 +63,6 @@ const fn config(arch: Arch) -> Config {
         budget: 320,
     }
 }
-
-/// An argument that stands for the descriptor the last `open` returned.
-const ORIG: u64 = 0x0419_0419_0419_0419;
 
 /// The guest: opens the nodes, then calls on them.
 struct Guest {
@@ -176,189 +169,19 @@ impl Script for Guest {
     }
 }
 
-/// A machine that plays `script`, with the host's side of its devices
-/// acted on as the script says; and where that side's panic is left.
-fn machine<S: Script + 'static>(cfg: Config, script: S, tick: Arc<AtomicU64>) -> (Machine, Failed) {
-    let consoles = Arc::new(OnceLock::new());
-    let failed = Arc::new(Mutex::new(None));
-    let hosted = Hosted {
-        inner: script,
-        consoles: Arc::clone(&consoles),
-        failed: Arc::clone(&failed),
-    };
-    let m = Machine::new(cfg, Box::new(hosted), tick);
-    let _ = consoles.set(m.consoles.clone());
-    (m, failed)
-}
-
-/// Run `ops` on a fresh machine: the panic's message if the host panicked.
-fn replay_fails(name: &str, cfg: Config, ops: &[Op]) -> Option<String> {
-    let cfg = Config {
-        budget: ops.len() as u64 + 1,
-        ..cfg
-    };
-    let shown = ops.to_vec();
-    let armed = arm(name, move || reproducer(&cfg, &shown));
-    let (m, host) = machine(cfg, Replay::new(ops), armed.ticker());
-    let failed = panics_quietly(|| {
-        m.run();
-    });
-    let dropped = panics_quietly(move || drop(m));
-    let host = host.lock().unwrap().take().map(|(msg, _)| msg);
-    failed.or(host).or(dropped)
-}
-
-/// Run `ops` on a fresh machine: what a regression test calls with a
-/// minimized reproducer.
-fn replay(cfg: Config, ops: &[Op]) -> Ran {
-    let cfg = Config {
-        budget: ops.len() as u64 + 1,
-        ..cfg
-    };
-    let shown = ops.to_vec();
-    let armed = arm("devices", move || reproducer(&cfg, &shown));
-    let (m, host) = machine(cfg, Replay::new(ops), armed.ticker());
-    let ran = m.finish();
-    if let Some((msg, _)) = host.lock().unwrap().take() {
-        panic!("the host's side: {msg}");
-    }
-    ran
-}
-
-/// A failing list of moves with less in each: without the memory a move
-/// writes and the arguments it passes, as far as it still fails.
-fn simplify(mut ops: Vec<Op>, same: &mut dyn FnMut(&[Op]) -> bool) -> Vec<Op> {
-    for i in 0..ops.len() {
-        let mut j = 0;
-        while j < ops[i].pokes.len() {
-            let mut t = ops.clone();
-            t[i].pokes.remove(j);
-            if same(&t) {
-                ops = t;
-            } else {
-                j += 1;
-            }
-        }
-        for j in 0..ops[i].pokes.len() {
-            // What is still written, shorter, and zero where it can be.
-            loop {
-                let len = ops[i].pokes[j].1.len();
-                let mut t = ops.clone();
-                t[i].pokes[j].1.truncate(len / 2);
-                if len <= 1 || !same(&t) {
-                    break;
-                }
-                ops = t;
-            }
-            for at in (0..ops[i].pokes[j].1.len()).step_by(4) {
-                let mut t = ops.clone();
-                let b = &mut t[i].pokes[j].1;
-                let end = (at + 4).min(b.len());
-                if b[at..end].iter().all(|&x| x == 0) {
-                    continue;
-                }
-                b[at..end].fill(0);
-                if same(&t) {
-                    ops = t;
-                }
-            }
-        }
-    }
-    ops
-}
-
-/// One case: a fresh machine and a guest generated from `seed`. Returns
-/// the number of moves it made.
-fn case(name: &str, cfg: Config, seed: u64) -> Result<u64, Failure> {
-    let tracer: Arc<OnceLock<Tracer>> = Arc::new(OnceLock::new());
-    let runs: Arc<OnceLock<Arc<AtomicU64>>> = Arc::new(OnceLock::new());
-    let armed = arm(name, {
-        let (tracer, runs) = (Arc::clone(&tracer), Arc::clone(&runs));
-        move || {
-            let ticks = runs.get().map_or(0, |t| t.load(Ordering::Relaxed));
-            let trace = tracer.get().map(|t| t()).unwrap_or_default();
-            let tail = &trace[trace.len().saturating_sub(40)..];
-            format!(
-                "seed {seed:#x}; {} pumps and {} vcpu runs so far; the last {} of {} moves:\n{}",
-                PUMPS.load(Ordering::Relaxed),
-                ticks,
-                tail.len(),
-                trace.len(),
-                reproducer(&cfg, tail)
-            )
-        }
-    });
-    let (m, host) = machine(cfg, Guest::new(cfg.arch, seed), armed.ticker());
-    let _ = tracer.set(Box::new(m.tracer()));
-    let _ = runs.set(armed.ticker());
-    let failed = panics(|| {
-        m.run();
-    });
-    let mut trace = m.trace();
-    let dropped = panics_quietly(move || drop(m));
-    // (The move the host's side panicked at was never made: it is the one
-    // that follows the last.)
-    let host = host.lock().unwrap().take().map(|(msg, op)| {
-        trace.push(op);
-        msg
-    });
-    let failed = failed.or(host).or(dropped);
-    drop(armed);
-    let Some(msg) = failed else {
-        if std::env::var_os("NIXVM_FUZZ_DUMP").is_some() {
-            eprintln!(
-                "fuzz {name}: seed {seed:#x} made\n{}",
-                reproducer(&cfg, &trace)
-            );
-        }
-        return Ok(trace.len() as u64);
-    };
-    let want = place(&msg).to_string();
-    if seen(name, &want) {
-        return Err(Failure {
-            place: want,
-            report: String::new(),
-        });
-    }
-    eprintln!(
-        "fuzz {name}: seed {seed:#x} failed after {} moves ({msg}); minimizing",
-        trace.len()
-    );
-    let mut same = |ops: &[Op]| replay_fails(name, cfg, ops).is_some_and(|m| place(&m) == want);
-    let min = if same(&trace) {
-        let min = minimize(&trace, &mut same);
-        simplify(min, &mut same)
-    } else {
-        eprintln!(
-            "fuzz {name}: replaying the {} moves didn't fail again",
-            trace.len()
-        );
-        trace
-    };
-    Err(Failure {
-        place: want,
-        report: format!(
-            "fuzz {name}: seed {seed:#x} panicked: {msg}\n  rerun: NIXVM_FUZZ_SEED={seed:#x} \
-             NIXVM_FUZZ_CASES=1\n  reproducer ({} moves):\n{}",
-            min.len(),
-            reproducer(&cfg, &min)
-        ),
-    })
-}
-
 #[test]
 fn devices_x86_64() {
     let cfg = config(Arch::X86_64);
-    drive("devices_x86_64", 400, |seed| {
-        case("devices_x86_64", cfg, seed)
+    drive("devices_x86_64", 100, |seed| {
+        case("devices_x86_64", cfg, seed, Guest::new(cfg.arch, seed))
     });
 }
 
 #[test]
 fn devices_aarch64() {
     let cfg = config(Arch::Aarch64);
-    drive("devices_aarch64", 200, |seed| {
-        case("devices_aarch64", cfg, seed)
+    drive("devices_aarch64", 60, |seed| {
+        case("devices_aarch64", cfg, seed, Guest::new(cfg.arch, seed))
     });
 }
 

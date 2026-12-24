@@ -15,6 +15,10 @@ use crate::kernel::ServedFd;
 /// allow more, so leave room.
 pub const MAX_MESSAGE: usize = 1 << 16;
 
+/// The farthest from the origin a client's coordinate is taken to be (a
+/// screen is 8192 pixels a side at most): see [`Args::coord`].
+pub const COORD_MAX: i32 = 1 << 20;
+
 /// A violation that ends the client's connection: sent to it as a
 /// `wl_display.error` on `object` before the connection is closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +102,14 @@ impl<'a> Args<'a> {
     #[allow(clippy::cast_possible_wrap)]
     pub fn int(&mut self) -> Result<i32, ProtoError> {
         self.uint().map(|v| v as i32)
+    }
+
+    /// An `int` that is a place or a length on the screen: no farther
+    /// from the origin than [`COORD_MAX`], so that a few of them added up
+    /// (a popup's place by its positioner, a subsurface's in its tree) are
+    /// still numbers.
+    pub fn coord(&mut self) -> Result<i32, ProtoError> {
+        self.int().map(|v| v.clamp(-COORD_MAX, COORD_MAX))
     }
 
     /// An `array`'s bytes.

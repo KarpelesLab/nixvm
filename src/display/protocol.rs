@@ -72,7 +72,7 @@ impl Compositor {
             }
             1 => {
                 let buffer = a.uint()?;
-                let (x, y) = (a.int()?, a.int()?);
+                let (x, y) = (a.coord()?, a.coord()?);
                 if buffer != 0 {
                     self.expect(cid, buffer, Iface::Buffer)?;
                 }
@@ -82,7 +82,7 @@ impl Compositor {
                 }
             }
             2 | 9 => {
-                let r = (a.int()?, a.int()?, a.int()?, a.int()?);
+                let r = (a.coord()?, a.coord()?, a.coord()?, a.coord()?);
                 if let Some(surf) = self.surface_mut(s) {
                     if op == 2 {
                         surf.pending.damage.push(r);
@@ -112,7 +112,7 @@ impl Compositor {
                 }
             }
             10 => {
-                let (x, y) = (a.int()?, a.int()?);
+                let (x, y) = (a.coord()?, a.coord()?);
                 if let Some(surf) = self.surface_mut(s) {
                     surf.pending.offset = (x, y);
                 }
@@ -288,7 +288,11 @@ impl Compositor {
             if let super::server::Cursor::Surface(cs, hx, hy) = self.cursor
                 && cs == s
             {
-                self.cursor = super::server::Cursor::Surface(cs, hx - dx, hy - dy);
+                // (Each commit moves it: by as much as a client likes,
+                // as often as it likes.)
+                let far = wire::COORD_MAX;
+                let (hx, hy) = ((hx - dx).clamp(-far, far), (hy - dy).clamp(-far, far));
+                self.cursor = super::server::Cursor::Surface(cs, hx, hy);
             }
         }
         let children: Vec<u32> = self
@@ -393,7 +397,7 @@ impl Compositor {
                 self.scene_dirty = true;
             }
             1 => {
-                let p = (a.int()?, a.int()?);
+                let p = (a.coord()?, a.coord()?);
                 if let Some(Role::Sub(sub)) = self.surface_mut((cid, sid)).map(|s| &mut s.role) {
                     sub.pending_pos = Some(p);
                 }
@@ -685,7 +689,7 @@ impl Compositor {
                 }
             }
             2 => {
-                let (w, h) = (a.int()?, a.int()?);
+                let (w, h) = (a.coord()?, a.coord()?);
                 let unset = w == -1 && h == -1;
                 if !unset && (w <= 0 || h <= 0) {
                     return Err(ProtoError::new(obj, 0, "bad destination"));

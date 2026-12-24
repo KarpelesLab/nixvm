@@ -101,7 +101,7 @@ impl Compositor {
             0 => {
                 let _serial = a.uint()?;
                 let sid = a.uint()?;
-                let (hx, hy) = (a.int()?, a.int()?);
+                let (hx, hy) = (a.coord()?, a.coord()?);
                 if self.ptr.focus.is_none_or(|f| f.0 != cid) {
                     return Ok(());
                 }

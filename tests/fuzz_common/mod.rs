@@ -33,6 +33,7 @@ pub mod cbor;
 pub mod devgen;
 pub mod machine;
 pub mod sysgen;
+pub mod wlgen;
 
 // ---- choices ----------------------------------------------------------------
 
