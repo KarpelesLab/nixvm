@@ -64,6 +64,8 @@ use crate::abi::Arch;
 pub use crate::http::{Connector, NetStream};
 
 #[cfg(all(feature = "oci", feature = "fetch", not(target_arch = "wasm32")))]
+mod local;
+#[cfg(all(feature = "oci", feature = "fetch", not(target_arch = "wasm32")))]
 mod pull;
 // Also serves the self-update tests (src/update.rs: `oci` + `fetch`).
 #[cfg(all(test, feature = "oci", feature = "fetch"))]
@@ -72,6 +74,10 @@ pub(crate) mod test_server;
 mod verified;
 #[cfg(feature = "oci")]
 pub use crate::oci::{PullPolicy, TagRecord};
+#[cfg(all(feature = "oci", feature = "fetch", not(target_arch = "wasm32")))]
+pub(crate) use local::restored_root;
+#[cfg(all(feature = "oci", feature = "fetch", not(target_arch = "wasm32")))]
+pub use local::{LocalImage, local_image};
 #[cfg(all(feature = "oci", feature = "fetch", not(target_arch = "wasm32")))]
 pub use pull::{
     ALPINE, CachedRoot, CachedTag, PruneOptions, Pruned, PullOptions, PullProgress, Pulled,

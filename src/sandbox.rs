@@ -1418,11 +1418,16 @@ impl Sandbox {
             Ok((img.config, Box::new(fs)))
         };
         let load = |p: Platform| -> Result<ImageRoot, OciError> {
-            if local.is_dir() {
-                return in_memory(Image::from_dir_for(local, p)?);
-            }
-            if local.is_file() {
-                return in_memory(Image::from_archive_for(&std::fs::read(local)?, p)?);
+            if local.is_dir() || local.is_file() {
+                #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+                match local_image_root(local, p) {
+                    Ok(Some(root)) => return Ok(root),
+                    // Nothing pins its layers, or the cache can't be
+                    // written or read: a slower start, the image in memory.
+                    Ok(None) | Err(OciError::Io(_)) => {}
+                    Err(e) => return Err(e),
+                }
+                return in_memory(Image::from_path_for(local, p)?);
             }
             #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
             {
@@ -1946,6 +1951,23 @@ fn cached_image_root(
         platform: pulled.config.architecture.clone(),
     });
     Ok((pulled.config, Box::new(root)))
+}
+
+/// The image at `path` (an archive or an image directory) for `platform`,
+/// its root from the image cache (see [`crate::image::local_image`]):
+/// flattened there the first time, opened from its file after that without
+/// reading a layer. `None` for an image nothing keys a root by.
+#[cfg(all(feature = "oci", feature = "fetch", not(target_arch = "wasm32")))]
+fn local_image_root(
+    path: &Path,
+    platform: crate::oci::Platform,
+) -> Result<Option<ImageRoot>, crate::oci::OciError> {
+    let cache = ImageStore::default_location();
+    let Some(image) = crate::image::local_image(path, platform, cache.root())? else {
+        return Ok(None);
+    };
+    let root = image.open()?;
+    Ok(Some((image.config, Box::new(root))))
 }
 
 /// Give `kernel` the builder's stdio and a notice sink that keeps what it

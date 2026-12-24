@@ -9,6 +9,10 @@
 //!   rather than start on an empty root: checked in such a build.
 //! * `--pull` and `NIXVM_PULL` are checked against registries nobody answers
 //!   for, in a build with the `oci` and `fetch` features: no network.
+//! * A local image (`docker save` output, an OCI layout) is started from
+//!   the image cache, and a snapshot of a machine on it restored from
+//!   there: images made here around the same static program, in a build
+//!   with the `oci` and `fetch` features. No network.
 //! * `the_default_root_is_pulled_once_then_started_from_the_cache` and
 //!   `a_tag_starts_from_the_cache_until_the_registry_is_asked_again` pull the
 //!   official Alpine image by digest, through Google's Docker Hub mirror, so
@@ -55,7 +59,7 @@ mod flags {
 
     /// A work directory for `tag` holding the guest program; `None` (after
     /// saying why) without a compiler that links statically.
-    fn work(tag: &str) -> Option<PathBuf> {
+    pub(super) fn work(tag: &str) -> Option<PathBuf> {
         let dir = scratch(tag);
         let out = Command::new("gcc")
             .args(["-static", "-O1", "-o"])
@@ -908,5 +912,321 @@ mod default_root {
         assert!(out.status.success(), "{out:?}");
         assert!(text(&out.stdout).starts_with("3.22."), "{out:?}");
         assert!(pulls(&out).is_empty(), "{out:?}");
+    }
+}
+
+/// Local images — `docker save` output and OCI layouts, made here around
+/// the static guest program — start from the image cache.
+#[cfg(all(target_arch = "x86_64", feature = "oci", feature = "fetch"))]
+mod local_images {
+    use super::*;
+    use nixvm::oci::digest_of;
+    use std::io::{BufRead, BufReader, Write};
+
+    /// One tar entry: a ustar header and its data.
+    fn entry(name: &str, typeflag: u8, mode: u32, data: &[u8]) -> Vec<u8> {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[148..156].fill(b' ');
+        h[156] = typeflag;
+        h[257..265].copy_from_slice(b"ustar\x0000");
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let mut out = h.to_vec();
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+        out
+    }
+
+    fn tar(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = entries.concat();
+        out.resize(out.len() + 1024, 0);
+        out
+    }
+
+    /// A layer: the guest program as `/bin/cli_run`, and `/etc/release`
+    /// saying `says`.
+    fn layer(program: &[u8], says: &str) -> Vec<u8> {
+        tar(&[
+            entry("bin/", b'5', 0o755, b""),
+            entry("bin/cli_run", b'0', 0o755, program),
+            entry("etc/", b'5', 0o755, b""),
+            entry("etc/release", b'0', 0o644, says.as_bytes()),
+        ])
+    }
+
+    /// The config of an image of `layer` that runs the guest program.
+    fn config(layer: &[u8]) -> Vec<u8> {
+        format!(
+            r#"{{"architecture":"amd64","os":"linux","config":{{"Entrypoint":["/bin/cli_run"]}},"rootfs":{{"type":"layers","diff_ids":["{}"]}}}}"#,
+            digest_of(layer)
+        )
+        .into_bytes()
+    }
+
+    /// `docker save` output of an image of `layer`.
+    fn saved(layer: &[u8]) -> Vec<u8> {
+        tar(&[
+            entry(
+                "manifest.json",
+                b'0',
+                0o644,
+                br#"[{"Config":"config.json","RepoTags":["test:1"],"Layers":["l/layer.tar"]}]"#,
+            ),
+            entry("config.json", b'0', 0o644, &config(layer)),
+            entry("l/", b'5', 0o755, b""),
+            entry("l/layer.tar", b'0', 0o644, layer),
+        ])
+    }
+
+    /// An OCI layout of an image of `layer` in the directory `dir`: its
+    /// manifest's digest.
+    fn layout(dir: &Path, layer: &[u8]) -> String {
+        let config = config(layer);
+        let manifest = format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"digest":"{}","size":{}}},"layers":[{{"digest":"{}","size":{}}}]}}"#,
+            digest_of(&config),
+            config.len(),
+            digest_of(layer),
+            layer.len()
+        )
+        .into_bytes();
+        let index = format!(
+            r#"{{"schemaVersion":2,"manifests":[{{"digest":"{}","size":{},"platform":{{"architecture":"amd64","os":"linux"}}}}]}}"#,
+            digest_of(&manifest),
+            manifest.len()
+        );
+        let blobs = dir.join("blobs/sha256");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::write(dir.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
+        std::fs::write(dir.join("index.json"), index).unwrap();
+        for blob in [&manifest[..], &config[..], layer] {
+            std::fs::write(blobs.join(&digest_of(blob)[7..]), blob).unwrap();
+        }
+        digest_of(&manifest)
+    }
+
+    /// `nixvm <args>` with the image cache at `cache`.
+    fn with_cache(cache: &Path, args: &[&str]) -> Output {
+        Command::new(NIXVM)
+            .current_dir(cache)
+            .args(args)
+            .env("NIXVM_CACHE", cache)
+            .env_remove("NIXVM_NET")
+            .env_remove("NIXVM_PULL")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// The roots in `cache`, by file name.
+    fn roots(cache: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(cache.join("images/roots"))
+            .map(|d| {
+                d.map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_saved_archive_is_flattened_once_and_then_started_from_the_cache() {
+        let Some(dir) = flags::work("saved") else {
+            return;
+        };
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let program = std::fs::read(dir.join("cli_run")).unwrap();
+        let layer = layer(&program, "saved\n");
+        let bytes = saved(&layer);
+        let archive = dir.join("image.tar");
+        std::fs::write(&archive, &bytes).unwrap();
+        let image = archive.to_str().unwrap();
+        let run = ["run", "--no-workdir", "--image", image, "--", "cat"];
+        let out = with_cache(&cache, &[&run[..], &["/etc/release"]].concat());
+        assert_eq!(text(&out.stdout), "saved\n", "{out:?}");
+        assert!(out.status.success(), "{out:?}");
+        let made = roots(&cache);
+        assert_eq!(made.len(), 1, "{made:?}");
+        let root = cache.join("images/roots").join(&made[0]);
+        let whole = std::fs::read(&root).unwrap();
+
+        // The next start reads none of the layer: with other bytes where it
+        // was, the image is still what its config says it is.
+        let at = (0..bytes.len())
+            .step_by(512)
+            .find(|&at| bytes[at..].starts_with(b"l/layer.tar\0"))
+            .expect("the layer's header");
+        let mut other = bytes.clone();
+        other[at + 512..at + 512 + layer.len()].fill(0x55);
+        std::fs::write(&archive, &other).unwrap();
+        let out = with_cache(&cache, &[&run[..], &["/etc/release"]].concat());
+        assert_eq!(text(&out.stdout), "saved\n", "{out:?}");
+        assert!(out.status.success(), "{out:?}");
+        assert!(std::fs::read(&root).unwrap() == whole, "not made again");
+        // It is listed under the archive's name.
+        let out = with_cache(&cache, &["images"]);
+        let listing = text(&out.stdout);
+        assert!(listing.contains("\n1 root ("), "{listing}");
+        assert!(listing.contains("image.tar linux/amd64"), "{listing}");
+
+        // Without the root the layer is read, and isn't what the config
+        // pins: refused, and nothing kept of it.
+        let out = with_cache(&cache, &["images", "prune", "--all"]);
+        assert!(out.status.success(), "{out:?}");
+        let out = with_cache(&cache, &[&run[..], &["/etc/release"]].concat());
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(text(&out.stderr).contains("digest"), "{out:?}");
+        assert_eq!(roots(&cache), Vec::<String>::new());
+
+        // An archive whose config pins no layer is started as before: in
+        // memory, with nothing kept.
+        let unpinned = tar(&[
+            entry(
+                "manifest.json",
+                b'0',
+                0o644,
+                br#"[{"Config":"config.json","Layers":["l/layer.tar"]}]"#,
+            ),
+            entry(
+                "config.json",
+                b'0',
+                0o644,
+                br#"{"architecture":"amd64","os":"linux","config":{"Entrypoint":["/bin/cli_run"]}}"#,
+            ),
+            entry("l/layer.tar", b'0', 0o644, &layer),
+        ]);
+        std::fs::write(&archive, unpinned).unwrap();
+        let out = with_cache(&cache, &[&run[..], &["/etc/release"]].concat());
+        assert_eq!(text(&out.stdout), "saved\n", "{out:?}");
+        assert_eq!(roots(&cache), Vec::<String>::new());
+    }
+
+    /// A machine on the image at `image`, snapshotted and stopped where it
+    /// waits for a line after printing `/etc/release`: the snapshot's file.
+    fn snapshot_waiting(dir: &Path, cache: &Path, image: &str) -> PathBuf {
+        let (sock, snap) = (dir.join("ctl.sock"), dir.join("machine.nxs"));
+        let _ = std::fs::remove_file(&snap);
+        let mut run = Command::new(NIXVM)
+            .current_dir(cache)
+            .args(["run", "--no-workdir", "--timeout", "300s", "--control"])
+            .arg(&sock)
+            .args(["--image", image, "--", "cat", "/etc/release", "wait"])
+            .args(["cat", "/etc/release", "exit", "7"])
+            .env("NIXVM_CACHE", cache)
+            .env_remove("NIXVM_NET")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = run.stdin.take().unwrap();
+        let mut first = String::new();
+        BufReader::new(run.stdout.take().unwrap())
+            .read_line(&mut first)
+            .unwrap();
+        assert_eq!(first, "laid out\n", "{:?}", run.wait_with_output());
+        let out = Command::new(NIXVM)
+            .args(["snapshot", "take", "--stop", "--control"])
+            .arg(&sock)
+            .arg(&snap)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        drop(stdin);
+        let _ = run.wait();
+        snap
+    }
+
+    /// `nixvm restore <snap>` with the image cache at `cache`, given the
+    /// line the guest waits for.
+    fn restore(cache: &Path, snap: &Path) -> Output {
+        let mut child = Command::new(NIXVM)
+            .current_dir(cache)
+            .arg("restore")
+            .arg(snap)
+            .env("NIXVM_CACHE", cache)
+            .env_remove("NIXVM_NET")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn a_layout_starts_and_is_restored_from_the_root_in_the_cache() {
+        let Some(dir) = flags::work("layout") else {
+            return;
+        };
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let program = std::fs::read(dir.join("cli_run")).unwrap();
+        let layer = layer(&program, "laid out\n");
+        let image = dir.join("image");
+        let manifest = layout(&image, &layer);
+        let layer_file = image.join("blobs/sha256").join(&digest_of(&layer)[7..]);
+        let name = image.to_str().unwrap();
+        let run = ["run", "--no-workdir", "--image", name, "--", "cat"];
+        let out = with_cache(&cache, &[&run[..], &["/etc/release"]].concat());
+        assert_eq!(text(&out.stdout), "laid out\n", "{out:?}");
+        // Kept under its manifest's digest, as a registry's copy would be.
+        assert_eq!(roots(&cache), [format!("{}.sqfs", &manifest[7..])]);
+        let root = cache.join("images/roots").join(&roots(&cache)[0]);
+        let whole = std::fs::read(&root).unwrap();
+        // The next start takes the manifest and the config, not the layer.
+        std::fs::remove_file(&layer_file).unwrap();
+        let out = with_cache(&cache, &[&run[..], &["/etc/release"]].concat());
+        assert_eq!(text(&out.stdout), "laid out\n", "{out:?}");
+
+        // A snapshot of a machine on it names the image by that digest…
+        let snap = snapshot_waiting(&dir, &cache, name);
+        let out = with_cache(&cache, &["snapshot", "info", snap.to_str().unwrap()]);
+        let info = text(&out.stdout);
+        assert!(info.contains(&manifest), "{info}");
+        // … and is restored on the root the cache keeps for it, with the
+        // layout itself gone.
+        std::fs::rename(&image, dir.join("moved")).unwrap();
+        let out = restore(&cache, &snap);
+        assert_eq!(text(&out.stdout), "laid out\n", "{out:?}");
+        assert_eq!(out.status.code(), Some(7), "{out:?}");
+        assert!(std::fs::read(&root).unwrap() == whole, "not made again");
+
+        // With neither, there is nothing to restore it on.
+        let out = with_cache(&cache, &["images", "prune", "--all"]);
+        assert!(out.status.success(), "{out:?}");
+        let out = restore(&cache, &snap);
+        assert_ne!(out.status.code(), Some(7), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        // With the layout back (whole), the root is made in the cache
+        // again and the machine restored on it.
+        std::fs::rename(dir.join("moved"), &image).unwrap();
+        std::fs::write(&layer_file, &layer).unwrap();
+        let out = restore(&cache, &snap);
+        assert_eq!(text(&out.stdout), "laid out\n", "{out:?}");
+        assert_eq!(out.status.code(), Some(7), "{out:?}");
+        assert!(std::fs::read(&root).unwrap() == whole, "the same root");
+
+        // Another image at that path is not the one the snapshot is of,
+        // in the cache or out of it.
+        let out = with_cache(&cache, &["images", "prune", "--all"]);
+        assert!(out.status.success(), "{out:?}");
+        std::fs::remove_dir_all(&image).unwrap();
+        let other = layout(&image, &self::layer(&program, "another\n"));
+        assert_ne!(other, manifest);
+        let out = restore(&cache, &snap);
+        assert_ne!(out.status.code(), Some(7), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(text(&out.stderr).contains("another image"), "{out:?}");
     }
 }

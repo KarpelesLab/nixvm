@@ -383,6 +383,12 @@ read-only for a guest whose share holds the cache directory. What a tag
 named is remembered, so a start by tag asks the registry once and then goes
 by the cache, offline too, until `--pull always` or `nixvm pull` asks again
 (`--pull missing|always|never`, `NIXVM_PULL`, as `docker run --pull`).
+A `docker save` or OCI layout archive or directory goes through the same
+cache, kept under what pins its layers (the layout's manifest digest; for
+`docker save`, a hash of the config's `diff_ids`), each layer checked against
+that before a root is made of it, so a later start reads its manifest and
+config only; and a snapshot of a machine on an image root is restored on
+the root the cache keeps under the digest the snapshot names.
 `nixvm run --
 <cmd>` and `nixvm shell` with no root named start in `/work` on the official
 Alpine image, pinned by digest and pulled on first use (`--empty-root` for
@@ -406,9 +412,6 @@ run went.
     which packages on top of Alpine) the v1.0 command gets is undecided.
   - A source build with the default features has neither `oci` nor `fetch`,
     so no default root (the released binaries have both).
-  - Restoring a snapshot of an image root flattens the layers in memory
-    again instead of opening the cached root, and a `docker save` or OCI
-    layout archive is flattened at every start.
   - No `docker run` named volumes, published ports or healthchecks.
   - No config file (`nixvm.toml`), no structured logging: the parser is
     hand-written and diagnostics are `NIXVM_*` switches.

@@ -26,8 +26,9 @@
 //!   into a tmpfs and into the squashfs a guest mounts, which is walked;
 //! - `image_archive`: `docker save` archives and OCI layouts made of such
 //!   layers, with manifests that lie (a digest of something else, a layer
-//!   named many times, an index of indexes), compressed or not, and what
-//!   the image then runs as;
+//!   named many times, an index of indexes), compressed or not, read whole
+//!   in memory and again a member at a time from a file (the two must
+//!   agree), and what the image then runs as;
 //! - `image_pull`: a pull answered by a registry that says anything.
 //!
 //! ```text
@@ -1201,7 +1202,24 @@ pub fn image_archive_target(input: &[u8]) {
         Platform::ArmV6,
     ][usize::from(how & 3)];
     let _ = oci::decompress(bytes);
-    if let Ok(img) = Image::from_archive_for(bytes, platform) {
+    let in_memory = Image::from_archive_for(bytes, platform);
+    // Read from its file, a member at a time (how a start finds an
+    // archive's manifest without reading its layers), it is the same image
+    // or as much of an error.
+    let from_file = Image::from_reader_for(std::io::Cursor::new(bytes.to_vec()), platform);
+    match (&in_memory, &from_file) {
+        (Ok(a), Ok(b)) => assert!(
+            a.layers == b.layers && a.config == b.config && a.digest == b.digest,
+            "an archive is one image in memory and another read from its file"
+        ),
+        (Err(_), Err(_)) => {}
+        (a, b) => panic!(
+            "an archive in memory: {:?}; read from its file: {:?}",
+            a.as_ref().map(|_| "an image"),
+            b.as_ref().map(|_| "an image")
+        ),
+    }
+    if let Ok(img) = in_memory {
         image(&img, how >> 2);
     }
 }

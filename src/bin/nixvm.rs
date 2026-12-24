@@ -2739,6 +2739,10 @@ fn print_usage() {
          remembered and, as with docker run, not asked again by default (--pull\n\
          missing): --pull always asks the registry at every start, --pull never\n\
          starts only what the cache has (NIXVM_PULL sets either).\n\
+         An archive or an image directory is flattened into the same cache the\n\
+         first time, kept under what pins its layers (an OCI layout's manifest\n\
+         digest; for docker save output, the layer digests its config lists), and\n\
+         started from there afterwards without reading its layers.\n\
          pull does the first part ahead of time, and asks what a tag names now;\n\
          images lists what is cached and what each tag named, and images prune\n\
          removes what no cached root needs (--unused 30d: roots not used for that\n\

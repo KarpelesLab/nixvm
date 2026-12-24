@@ -546,6 +546,21 @@ use qcow2::open_qcow2;
 fn open_oci(s: &img::FsSourceImage) -> Result<Box<dyn MountFs>, String> {
     use crate::oci::{Image, Platform, Reference};
     let platform = Platform::from_name(&s.platform).unwrap_or(Platform::Amd64);
+    // The root the image cache keeps for that manifest (made there now, if
+    // it isn't): opened from its file, checked as it is read.
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+    match crate::image::restored_root(&s.reference, &s.digest, platform) {
+        Ok(Some(root)) => {
+            return Ok(Box::new(root.with_origin(crate::fs::FsSource::Oci {
+                reference: s.reference.clone(),
+                digest: s.digest.clone(),
+                platform: s.platform.clone(),
+            })));
+        }
+        // Not by way of the cache: in memory, as below.
+        Ok(None) => {}
+        Err(e) => return Err(format!("{} can't be had: {e}", describe(s))),
+    }
     let local = std::path::Path::new(&s.reference);
     let image = if s.reference.starts_with('/') && local.exists() {
         if local.is_dir() {

@@ -397,7 +397,36 @@ that checks or to a new request, never to something unchecked.
 `SandboxBuilder::image` all use this cache: the first start of an image
 flattens it once, every later one opens the file (about 15 ms for Alpine and
 40 ms for a 1.1 GiB Node.js image on KVM, where flattening them at each
-start took 65 ms and 5 s).
+start took 65 ms and 5 s). So does a restore of a snapshot whose root is an
+image: it opens the root the cache keeps under the digest the snapshot
+names, and makes it there first if it is gone.
+
+**A local image is kept by what pins its layers.** `--image ./saved.tar`
+and `--image ./layout-dir` (`image::local_image`) go through the same
+`roots/`: the first start flattens the archive's layers into a root there,
+and every later one reads the archive's manifest and config (a few
+kilobytes, found by the tar's headers) and none of its layers. What the root
+is kept under must say what is in it, whoever made the archive, and be cheap
+to work out at each start:
+
+- an **OCI layout** names its image manifest by digest; the manifest is
+  checked against it and names each layer by digest, so the key is the
+  manifest's digest — the one a registry's copy has, and the two share a
+  root;
+- **`docker save` output** names files, not digests, in its `manifest.json`,
+  but the image's config lists the digest of each layer's uncompressed tar
+  (`rootfs.diff_ids`): the key is a hash of that list. An archive whose
+  config lists none is flattened in memory at each start, as before.
+
+Each layer is checked against the digest that went into the key before a
+root is made of it, so an archive can only be given the root of the layers
+it really names; one that lies gets an error and nothing of it is kept. The
+archive's size, modification time and inode are no part of the key — they
+say nothing about its content, and another file can be given the same — and
+neither is a hash of the whole file, which would read all of it at every
+start. A gzipped or zstd-compressed archive has to be uncompressed at each
+start to find its manifest: keep archives as plain tars (what `docker save`
+writes) for a fast start.
 
 **What is read from the cache is checked, never trusted.** The cache is
 keyed by content: a blob by its SHA-256, a root by the digest of the manifest
@@ -801,8 +830,11 @@ directory and user, as `docker run` would. Build with the `oci` feature (and
 [cached and checked](#root-images-from-a-registry-and-a-persistent-root):
 the second run of an image starts from the root's file and asks the registry
 nothing, whether it is named by digest (`name@sha256:…`) or by a tag the
-registry has resolved before (`--pull always` asks again). An archive is
-flattened in memory at each start.
+registry has resolved before (`--pull always` asks again). A `docker save`
+or OCI layout archive or directory is flattened into the same cache the
+first time it is started, [keyed by what pins its
+layers](#root-images-from-a-registry-and-a-persistent-root), and started
+from there afterwards without reading its layers.
 
 ```sh
 cargo build --release --features oci,fetch

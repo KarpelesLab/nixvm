@@ -30,7 +30,7 @@ struct Entry<'a> {
 
 const BLOCK: usize = 512;
 
-fn octal(field: &[u8]) -> Option<u64> {
+pub(super) fn octal(field: &[u8]) -> Option<u64> {
     // GNU base-256: the high bit of the first byte set.
     if field.first().is_some_and(|b| b & 0x80 != 0) {
         let mut v = u64::from(field[0] & 0x7f);
@@ -47,13 +47,13 @@ fn octal(field: &[u8]) -> Option<u64> {
     u64::from_str_radix(s, 8).ok()
 }
 
-fn cstr(field: &[u8]) -> String {
+pub(super) fn cstr(field: &[u8]) -> String {
     let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
     String::from_utf8_lossy(&field[..end]).into_owned()
 }
 
 /// `path` as a key: no leading `./` or `/`, no trailing `/`.
-fn clean(path: &str) -> String {
+pub(super) fn clean(path: &str) -> String {
     let mut p = path;
     loop {
         if let Some(rest) = p.strip_prefix("./") {
@@ -73,7 +73,7 @@ fn clean(path: &str) -> String {
 }
 
 /// The PAX records `path` and `linkpath` (and `size`) of an extended header.
-fn pax(data: &[u8]) -> (Option<String>, Option<String>, Option<u64>) {
+pub(super) fn pax(data: &[u8]) -> (Option<String>, Option<String>, Option<u64>) {
     let (mut path, mut link, mut size) = (None, None, None);
     let mut rest = data;
     while !rest.is_empty() {

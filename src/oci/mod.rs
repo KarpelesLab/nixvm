@@ -13,6 +13,7 @@
 //! client and in a browser over `fetch()` — where, since registries send no
 //! CORS headers, the embedder routes the requests through a proxy.
 
+pub(crate) mod archive;
 pub(crate) mod flatten;
 pub mod json;
 mod platform;
@@ -457,6 +458,30 @@ impl Image {
         )
     }
 
+    /// [`Image::from_archive_for`] of the archive in `src` (a file, say),
+    /// read from where it is: a plain tar a piece at a time — the manifest,
+    /// the config, then each layer — rather than whole.
+    ///
+    /// # Errors
+    /// As [`Image::from_archive`], and reading `src`.
+    pub fn from_reader_for(
+        src: impl std::io::Read + std::io::Seek + Send + 'static,
+        platform: Platform,
+    ) -> Result<Self, OciError> {
+        let files = archive::TarFiles::open(src)?;
+        load(&|p: &str| files.read(p), platform)
+    }
+
+    /// Load the image at `path`: an archive ([`Image::from_reader_for`] of
+    /// the file) or an image directory ([`Image::from_dir_for`]).
+    ///
+    /// # Errors
+    /// As [`Image::from_archive`], and reading `path`.
+    pub fn from_path_for(path: &std::path::Path, platform: Platform) -> Result<Self, OciError> {
+        let files = archive::Files::open(path)?;
+        load(&|p: &str| files.read(p), platform)
+    }
+
     /// Load an image from an OCI image layout directory (or an unpacked
     /// `docker save`).
     ///
@@ -471,13 +496,7 @@ impl Image {
     /// # Errors
     /// As [`Image::from_archive`].
     pub fn from_dir_for(dir: &std::path::Path, platform: Platform) -> Result<Self, OciError> {
-        // The names are the image's own word (its manifest's `Layers`, a
-        // digest): one that leaves `dir` is no file of the image.
-        let inside = |p: &str| !p.starts_with('/') && p.split('/').all(|c| c != "..");
-        load(
-            &|p: &str| inside(p).then(|| std::fs::read(dir.join(p)).ok()).flatten(),
-            platform,
-        )
+        load(&|p: &str| archive::dir_file(dir, p), platform)
     }
 
     /// Work out the first process: argv (`argv[0]` found on the image's
@@ -494,66 +513,17 @@ impl Image {
 }
 
 /// Read an image through `read` (a path in the archive → its bytes).
-fn load(read: &dyn Fn(&str) -> Option<Vec<u8>>, platform: Platform) -> Result<Image, OciError> {
-    let need =
-        |p: &str| read(p).ok_or_else(|| OciError::Manifest(format!("the archive has no {p}")));
-    let blob = |digest: &str| -> Result<Vec<u8>, OciError> {
-        let (algo, hex) = digest
-            .split_once(':')
-            .ok_or_else(|| OciError::Manifest(format!("bad digest {digest:?}")))?;
-        let data = need(&format!("blobs/{algo}/{hex}"))?;
-        verify(digest, &data)?;
-        Ok(data)
-    };
-    // `docker save`'s own manifest names the files directly.
-    if let Some(m) = read("manifest.json") {
-        let v = json::parse(&m).map_err(|e| OciError::Manifest(format!("manifest.json: {e}")))?;
-        let first = v
-            .as_array()
-            .first()
-            .ok_or_else(|| OciError::Manifest("manifest.json lists no image".into()))?;
-        let config = ImageConfig::parse(&need(first.str_at("Config").unwrap_or_default())?)?;
-        check_platform(&config, platform)?;
-        let layers = decompress_layers(first.strings_at("Layers").iter().map(|p| need(p)))?;
-        return Ok(Image {
-            config,
-            layers,
-            digest: None,
-        });
-    }
-    // An OCI image layout: index.json → (index →)* manifest → blobs.
-    let index = need("index.json")?;
-    let mut doc =
-        json::parse(&index).map_err(|e| OciError::Manifest(format!("index.json: {e}")))?;
-    let mut digest = None;
-    for _ in 0..8 {
-        if doc.get("manifests").is_some() {
-            let d = pull::pick_manifest(&doc, platform)?;
-            let data = blob(&d)?;
-            doc = json::parse(&data).map_err(|e| OciError::Manifest(format!("{d}: {e}")))?;
-            digest = Some(d);
-            continue;
-        }
-        let config_digest = doc
-            .get("config")
-            .and_then(|c| c.str_at("digest"))
-            .ok_or_else(|| OciError::Manifest("a manifest without a config".into()))?;
-        let config = ImageConfig::parse(&blob(config_digest)?)?;
-        check_platform(&config, platform)?;
-        let layers = decompress_layers(
-            doc.get("layers")
-                .map(|l| l.as_array().to_vec())
-                .unwrap_or_default()
-                .iter()
-                .map(|l| blob(l.str_at("digest").unwrap_or_default())),
-        )?;
-        return Ok(Image {
-            config,
-            layers,
-            digest,
-        });
-    }
-    Err(OciError::Manifest("index.json nests too deep".into()))
+fn load(read: archive::ReadFile<'_>, platform: Platform) -> Result<Image, OciError> {
+    let local = archive::describe(read, platform)?;
+    // (A layer is checked against the digest that names its file; what a
+    // `docker save` config says its layers hash to is checked where a root
+    // is kept by it: `crate::image::local_image`.)
+    let layers = local.layers(read, false)?;
+    Ok(Image {
+        config: local.config,
+        layers,
+        digest: local.digest,
+    })
 }
 
 /// An image built for another architecture can't run as `platform`. (The

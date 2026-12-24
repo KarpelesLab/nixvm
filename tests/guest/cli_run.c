@@ -3,6 +3,7 @@
 //   cat PATH            print the file
 //   write PATH TEXT     make the file, saying how that went
 //   sleep               sleep until killed
+//   wait                read a line from stdin, then go on
 //   exit N              exit with N
 #include <errno.h>
 #include <fcntl.h>
@@ -38,6 +39,10 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "sleep")) {
             puts("sleeping");
             for (;;) sleep(1000);
+        } else if (!strcmp(argv[i], "wait")) {
+            char c;
+            while (read(0, &c, 1) == 1 && c != '\n') {
+            }
         } else if (!strcmp(argv[i], "exit") && i + 1 < argc) {
             return atoi(argv[++i]);
         } else {

@@ -104,44 +104,58 @@ impl Pulled {
     /// The file can't be opened, isn't the root of this image whole (pull
     /// it again), or isn't a squashfs.
     pub fn open(&self) -> std::io::Result<FsToolMount> {
-        let manifest = digest_bytes(&self.manifest_digest)
-            .ok_or_else(|| std::io::Error::other("the manifest digest isn't a sha256"))?;
-        let sealed = verified::open(&self.path, &manifest)?;
+        open_root(&self.path, &self.manifest_digest, None)
+    }
+}
+
+/// Open the root at `path` (`<cache>/roots/<hex>.sqfs`), kept under `key`
+/// (a manifest's digest, or what a local image's layers are keyed by:
+/// [`super::local_image`]), as [`Pulled::open`] does. A part of it that no
+/// longer matches its table is made again by `repair`; without one, from
+/// the layers the file says it was flattened from, in the cache's blobs.
+pub(super) fn open_root(
+    path: &Path,
+    key: &str,
+    repair: Option<verified::Repair>,
+) -> std::io::Result<FsToolMount> {
+    let manifest = digest_bytes(key)
+        .ok_or_else(|| std::io::Error::other("the manifest digest isn't a sha256"))?;
+    let sealed = verified::open(path, &manifest)?;
+    let repair = repair.unwrap_or_else(|| {
         let layers: Vec<String> = sealed
             .layers
             .iter()
             .map(|l| format!("sha256:{}", crate::image::hex(l)))
             .collect();
-        let (path, digest) = (self.path.clone(), self.manifest_digest.clone());
+        let (path, digest) = (path.to_path_buf(), key.to_string());
         // `<cache>/roots/<hex>.sqfs`: the layers are in `<cache>/blobs`.
         let blobs = path
             .parent()
             .and_then(Path::parent)
             .map(|c| c.join("blobs"));
-        let again = move || match &blobs {
+        Box::new(move || match &blobs {
             Some(blobs) => build_root(blobs, &layers, &digest, &path)
                 .map_err(|e| std::io::Error::other(e.to_string())),
             None => Err(std::io::Error::other("no cache directory")),
-        };
-        let dev =
-            verified::Verified::new(sealed, &self.path, manifest).repair_with(Box::new(again));
-        FsToolMount::open_squashfs_dev(Box::new(dev))
-    }
+        })
+    });
+    let dev = verified::Verified::new(sealed, path, manifest).repair_with(repair);
+    FsToolMount::open_squashfs_dev(Box::new(dev))
 }
 
 /// `sha256:<hex>` as its 32 bytes.
-fn digest_bytes(digest: &str) -> Option<[u8; 32]> {
+pub(super) fn digest_bytes(digest: &str) -> Option<[u8; 32]> {
     crate::image::parse_hex(digest.strip_prefix("sha256:")?)
 }
 
 /// Where the root of manifest `digest` is kept in `cache_dir`.
-fn root_path(cache_dir: &Path, digest: &str) -> PathBuf {
+pub(super) fn root_path(cache_dir: &Path, digest: &str) -> PathBuf {
     let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
     cache_dir.join("roots").join(format!("{hex}.sqfs"))
 }
 
 /// Whether `path` holds the root of manifest `digest`, whole.
-fn root_is_whole(path: &Path, digest: &str) -> bool {
+pub(super) fn root_is_whole(path: &Path, digest: &str) -> bool {
     digest_bytes(digest).is_some_and(|m| verified::open(path, &m).is_ok())
 }
 
@@ -149,14 +163,7 @@ fn root_is_whole(path: &Path, digest: &str) -> bool {
 /// root of manifest `digest` at `path`: a squashfs with its table, written
 /// under another name and moved into place whole.
 fn build_root(blobs: &Path, layers: &[String], digest: &str, path: &Path) -> Result<(), OciError> {
-    let manifest = digest_bytes(digest)
-        .ok_or_else(|| OciError::Manifest(format!("unsupported digest {digest}")))?;
-    let ids = layers
-        .iter()
-        .map(|d| {
-            digest_bytes(d).ok_or_else(|| OciError::Manifest(format!("unsupported digest {d}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let ids = root_ids(layers, digest)?;
     // What is read from the cache is checked like what comes off the
     // network: a layer is used only if it matches its digest.
     // (Together within what this machine can hold: `decompress_layers`.)
@@ -165,6 +172,33 @@ fn build_root(blobs: &Path, layers: &[String], digest: &str, path: &Path) -> Res
         crate::oci::verify(d, &blob)?;
         Ok(blob)
     }))?;
+    write_root(tars, &ids, path)
+}
+
+/// What a root's file says it is: the 32 bytes of what it is kept under,
+/// and of each layer it was flattened from, bottom first.
+pub(super) type RootIds = ([u8; 32], Vec<[u8; 32]>);
+
+/// `key` (what a root is kept under) and `layers` (what names each layer it
+/// is flattened from) as a root's file records them.
+///
+/// # Errors
+/// [`OciError::Manifest`] for one that isn't a `sha256:` digest.
+pub(super) fn root_ids(layers: &[String], key: &str) -> Result<RootIds, OciError> {
+    let id = |d: &str| {
+        digest_bytes(d).ok_or_else(|| OciError::Manifest(format!("unsupported digest {d}")))
+    };
+    Ok((
+        id(key)?,
+        layers.iter().map(|d| id(d)).collect::<Result<_, _>>()?,
+    ))
+}
+
+/// Flatten `tars` (layers uncompressed, bottom first, each one checked
+/// against what names it) into the root `ids` says, at `path`: a squashfs
+/// with its table, written under another name and moved into place whole.
+pub(super) fn write_root(tars: Vec<Vec<u8>>, ids: &RootIds, path: &Path) -> Result<(), OciError> {
+    let (manifest, ids) = ids;
     let tar = flatten(&tars)?;
     drop(tars);
     if let Some(dir) = path.parent() {
@@ -176,7 +210,7 @@ fn build_root(blobs: &Path, layers: &[String], digest: &str, path: &Path) -> Res
     drop(tar);
     // Not kept unless it opens.
     FsToolMount::open_squashfs(&tmp)?;
-    verified::seal(&tmp, &manifest, &ids)?;
+    verified::seal(&tmp, manifest, ids)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -514,7 +548,7 @@ fn names_path(root: &Path) -> PathBuf {
 /// Record that the root at `root` was asked for as `reference` for
 /// `platform`, now. A record that can't be written is one line less in a
 /// listing.
-fn note_use(root: &Path, reference: &str, platform: Platform) {
+pub(super) fn note_use(root: &Path, reference: &str, platform: Platform) {
     let path = names_path(root);
     let line = format!("{} {platform}", reference.trim());
     if line.chars().any(char::is_control) {
@@ -554,7 +588,9 @@ fn note_use(root: &Path, reference: &str, platform: Platform) {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CachedRoot {
-    /// The digest of the image manifest it is the root of.
+    /// The digest of the image manifest it is the root of — or, for the
+    /// root of a `docker save` archive, which has no such manifest, what
+    /// its layers are keyed by ([`LocalImage::root_key`](super::LocalImage)).
     pub manifest_digest: String,
     /// Its file.
     pub path: PathBuf,
