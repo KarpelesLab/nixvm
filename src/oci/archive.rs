@@ -236,10 +236,20 @@ pub(crate) fn describe(read: ReadFile<'_>, platform: Platform) -> Result<Local, 
 
 /// The file `path` (as an image names it) of the image directory `dir`.
 /// The name is the image's own word (its manifest's `Layers`, a digest):
-/// one that leaves `dir` is no file of the image.
+/// one that leaves `dir` is no file of the image. Nor is one that a link in
+/// `dir` leads out of it to (a layer that is a symlink to a file of the
+/// host's): what a name comes to, links followed, must be under what `dir`
+/// comes to. (This is about a directory as it was given, not one that
+/// someone changes while it is read.)
 pub(crate) fn dir_file(dir: &Path, path: &str) -> Option<Vec<u8>> {
-    let inside = !path.starts_with('/') && path.split('/').all(|c| c != "..");
-    inside.then(|| std::fs::read(dir.join(path)).ok()).flatten()
+    if path.starts_with('/') || path.split('/').any(|c| c == "..") {
+        return None;
+    }
+    let root = dir.canonicalize().ok()?;
+    let real = root.join(path).canonicalize().ok()?;
+    real.starts_with(&root)
+        .then(|| std::fs::read(real).ok())
+        .flatten()
 }
 
 trait Source: Read + Seek + Send {}
@@ -653,6 +663,21 @@ mod tests {
         assert_eq!(files.read("blobs/../../outside"), None);
         assert_eq!(files.read(dir.join("outside").to_str().unwrap()), None);
         assert_eq!(files.read("blobs/none"), None);
+        // Nor through a link in it that leads out: to the file, or to where
+        // it is. One that stays inside is the image's own business.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(dir.join("outside"), dir.join("image/blobs/link")).unwrap();
+            symlink("..", dir.join("image/up")).unwrap();
+            symlink("x", dir.join("image/blobs/same")).unwrap();
+            assert_eq!(files.read("blobs/link"), None);
+            assert_eq!(files.read("up/outside"), None);
+            assert_eq!(
+                files.read("blobs/same").as_deref(),
+                Some(&b"the image's"[..])
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

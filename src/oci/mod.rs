@@ -760,6 +760,21 @@ mod tests {
             };
             assert!(e.to_string().contains("has no"), "{name}: {e}");
         }
+        // Nor by a link in the directory: to the file, or to where it is.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, dir.join("link.tar")).unwrap();
+            std::os::unix::fs::symlink("..", dir.join("up")).unwrap();
+            std::os::unix::fs::symlink("layer.tar", dir.join("same.tar")).unwrap();
+            for name in ["link.tar", "up/secret.tar"] {
+                let Err(e) = manifest(name) else {
+                    panic!("{name} was read");
+                };
+                assert!(e.to_string().contains("has no"), "{name}: {e}");
+            }
+            // One that stays inside is the image's own business.
+            assert_eq!(manifest("same.tar").unwrap().layers.len(), 1);
+        }
         let _ = std::fs::remove_dir_all(&outer);
     }
 
