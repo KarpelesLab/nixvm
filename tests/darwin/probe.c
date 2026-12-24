@@ -842,6 +842,21 @@ static void procs(void) {
     kv("bg_process", err(sys6(96, 4, pid, 0x1000, 0, 0, 0)) * 10 + (u64)sys(100, 4, 0, 0));
     sys(96, 3, 0, 0);
     sys(96, 4, 0, 0);
+
+    // process_policy (323: scope, action, policy, subtype, attr, pid): the
+    // process's CPU usage limit read (none) and cleared; one set, which
+    // nothing here would enforce; what XNU no longer serves; and its
+    // argument checks.
+    u64 limit[3] = {1, 1, 1};
+    r = sys6(323, 1, 11, 4, 3, (i64)limit, 0);
+    kv("policy_cpu_get", err(r) == 0 && (limit[0] | limit[1] | limit[2]) == 0);
+    kv("policy_cpu_set", err(sys6(323, 1, 10, 4, 3, (i64)limit, 0)));
+    kv("policy_cpu_restore", err(sys6(323, 1, 2, 4, 3, 0, 0)));
+    kv("policy_background", err(sys6(323, 1, 1, 1, 0, 0, 0)));
+    kv("policy_scope", err(sys6(323, 9, 11, 4, 3, (i64)limit, 0)));
+    kv("policy_nobody", err(sys6(323, 1, 11, 4, 3, (i64)limit, 99999)));
+    kv("policy_unknown", err(sys6(323, 1, 1, 12, 0, 0, 0)));
+    kv("policy_donate", err(sys6(323, 1, 10, 7, 3, 0, 0)));
 }
 
 int main(int argc, char **argv, char **envp, char **apple) {

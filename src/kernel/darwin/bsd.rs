@@ -356,6 +356,7 @@ impl Kernel {
             // keeping no such state: taken.
             sys::DISABLE_THREADSIGNAL => Call::done(0, Post::Bsd),
             sys::LEDGER => self.darwin_ledger(cx, a, mem),
+            sys::PROCESS_POLICY => self.darwin_process_policy(cx, a, mem),
             sys::PSYNCH_CVWAIT => self.darwin_cvwait(cx, a, mem),
             sys::PSYNCH_MUTEXWAIT => self.darwin_mutexwait(cx, a, mem),
             sys::PSYNCH_MUTEXDROP => self.darwin_mutexdrop(cx, a, mem),
