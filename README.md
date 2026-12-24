@@ -202,6 +202,16 @@ The exit status is the command's (128 + the signal that killed it). A build
 without the `oci` and `fetch` features can't pull, so there `run` without a
 root is an error that says so, not a silent empty root.
 
+Options come first, then `--` and the command (the `--` may be left out when
+the command doesn't start with `-`). A word written as an option that isn't
+one is an error that names it and the option it looks like — `nixvm run
+--netwrok none -- sh` says ``unknown option `--netwrok` (did you mean
+`--no-network`?)`` and starts nothing — and so it is for every other
+command: `pull`, `images`, `restore`, `snapshot`, `ctl`, `update`, and
+nixvm's own options of `convert`, `magick` and `ffprobe` (the tool's own
+start with one `-`, or go after `--`). A value is the next word, not
+`--option=value`.
+
 A static ELF also runs directly, via the dev harnesses or the embeddable
 `Sandbox::exec_elf()`:
 

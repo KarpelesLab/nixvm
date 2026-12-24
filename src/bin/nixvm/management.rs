@@ -139,6 +139,11 @@ pub(super) fn cmd_ctl(args: &[String]) -> ExitCode {
                 words.extend(args[i..].iter().map(String::as_str));
                 break;
             }
+            // Ahead of the command, what is written as an option is one
+            // of ours or a slip for one.
+            w if words.is_empty() && super::looks_like_option(w) => {
+                return super::unknown_option("ctl", w, &["--control", "--control-fd"]);
+            }
             w => words.push(w),
         }
         i += 1;
@@ -186,6 +191,15 @@ pub(super) fn dispatch(control: Control, words: &[&str]) -> io::Result<u8> {
                     ["--", rest @ ..] => {
                         argv = rest;
                         break;
+                    }
+                    // Not the guest command: that one goes after `--` if
+                    // it starts with `-`.
+                    [word, ..] if super::looks_like_option(word) => {
+                        let known = ["-t", "--tty", "-T", "--no-tty", "-d", "--detach"];
+                        return Err(io::Error::other(format!(
+                            "exec: {}",
+                            super::unknown_option_text(word, &known)
+                        )));
                     }
                     _ => break,
                 }

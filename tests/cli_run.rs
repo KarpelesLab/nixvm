@@ -503,6 +503,292 @@ mod flags {
         }
     }
 
+    /// What is written as an option of `run` and isn't one is refused by
+    /// name, with the one it looks like: it is not taken for the command.
+    #[test]
+    fn a_mistyped_option_is_named_not_run() {
+        let Some(dir) = work("mistyped") else { return };
+        let refused = |args: &[&str], word: &str, meant: Option<&str>| {
+            let out = nixvm(&dir, args);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+            assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+            let stderr = text(&out.stderr);
+            assert!(
+                stderr.contains(&format!("unknown option `{word}`")),
+                "{args:?}: {stderr}"
+            );
+            match meant {
+                Some(m) => assert!(
+                    stderr.contains(&format!("did you mean `{m}`")),
+                    "{args:?}: {stderr}"
+                ),
+                None => assert!(!stderr.contains("did you mean"), "{args:?}: {stderr}"),
+            }
+            // Nothing was started to find that out.
+            assert!(!stderr.contains("pulling"), "{args:?}: {stderr}");
+        };
+        fn run<'a>(options: &[&'a str]) -> Vec<&'a str> {
+            [&["run", "--empty-root"], options, &["--", "/work/cli_run"]].concat()
+        }
+        refused(
+            &run(&["--netwrok", "none"]),
+            "--netwrok",
+            Some("--no-network"),
+        );
+        refused(&run(&["--timout", "5"]), "--timout", Some("--timeout"));
+        refused(&run(&["--time", "5"]), "--time", Some("--timeout"));
+        refused(&run(&["--memory", "1G"]), "--memory", Some("--mem"));
+        refused(&run(&["--Interp"]), "--Interp", Some("--interp"));
+        refused(&run(&["-volume", ".:/x"]), "-volume", Some("--volume"));
+        refused(&run(&["--frobnicate"]), "--frobnicate", None);
+        refused(&run(&["-x"]), "-x", None);
+        // After a known option's value, and with no `--` at all.
+        refused(
+            &[
+                "run",
+                "--empty-root",
+                "--timeout",
+                "5",
+                "--intrep",
+                "/work/cli_run",
+            ],
+            "--intrep",
+            Some("--interp"),
+        );
+        // `shell` is `run`'s options and /bin/sh.
+        let out = nixvm(&dir, &["shell", "--empty-root", "--netwrok"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains("nixvm shell: unknown option `--netwrok`"),
+            "{stderr}"
+        );
+        let out = nixvm(&dir, &["shell", "--empty-root", "ls"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(text(&out.stderr).contains("unexpected `ls`"), "{out:?}");
+
+        // A value written with `=` isn't taken for a command either.
+        let out = nixvm(&dir, &run(&["--timeout=5"]));
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("`--timeout=5`"), "{stderr}");
+        assert!(stderr.contains("`--timeout 5`"), "{stderr}");
+
+        // What follows `--`, or the first word that isn't an option, is the
+        // command's own, whatever it looks like.
+        let out = nixvm(&dir, &run(&["--timeout", "2m"]));
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        for args in [
+            &[
+                "run",
+                "--empty-root",
+                "--",
+                "/work/cli_run",
+                "cat",
+                "--netwrok",
+            ][..],
+            &["run", "--empty-root", "/work/cli_run", "cat", "--netwrok"],
+        ] {
+            let out = nixvm(&dir, args);
+            assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+            assert!(
+                text(&out.stdout).starts_with("cat --netwrok: No such file"),
+                "{args:?}: {out:?}"
+            );
+        }
+        // A command that starts with `-` goes after `--`: it is looked for,
+        // not refused as an option.
+        let out = nixvm(&dir, &["run", "--empty-root", "--", "-x"]);
+        assert_ne!(out.status.code(), Some(0), "{out:?}");
+        assert!(!text(&out.stderr).contains("unknown option"), "{out:?}");
+    }
+
+    /// Every option the usage gives for `run` is one its parser knows.
+    #[test]
+    fn every_option_run_documents_is_one_it_takes() {
+        let dir = scratch("documented");
+        let usage = text(&nixvm(&dir, &["--help"]).stderr);
+        // The synopsis: the lines of `nixvm run ...` and those continuing
+        // them, down to the blank line that ends it.
+        let mut options = std::collections::BTreeSet::new();
+        let mut of_run = false;
+        for line in usage
+            .lines()
+            .skip_while(|l| !l.starts_with("USAGE"))
+            .skip(1)
+        {
+            let line = line.trim();
+            if line.is_empty() {
+                break;
+            }
+            if line.starts_with("nixvm ") {
+                of_run = line.starts_with("nixvm run");
+            }
+            if !of_run {
+                continue;
+            }
+            for word in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+                if word.starts_with("--") && word.len() > 2 || word == "-v" {
+                    options.insert(word.to_string());
+                }
+            }
+        }
+        assert!(options.len() > 30, "{options:?}");
+        for must in ["--timeout", "--no-network", "--pull", "-v", "--control-fd"] {
+            assert!(options.contains(must), "{must}: {options:?}");
+        }
+        for option in &options {
+            // Whether it takes a value or not, the parse ends at the
+            // second `--bogus` at the latest: nothing is ever started.
+            let out = nixvm(&dir, &["run", option, "--bogus", "--bogus"]);
+            let stderr = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{option}: {out:?}");
+            assert!(
+                !stderr.contains(&format!("unknown option `{option}`")),
+                "{option}: {stderr}"
+            );
+        }
+    }
+
+    /// The other commands refuse what they don't know the same way, and do
+    /// nothing with it: a mistyped option is no file name, image or command.
+    #[test]
+    fn the_other_commands_name_an_option_they_do_not_have() {
+        let dir = scratch("other-commands");
+        let refused = |args: &[&str], word: &str, meant: Option<&str>| {
+            let out = nixvm(&dir, args);
+            assert!(
+                matches!(out.status.code(), Some(1 | 2)),
+                "{args:?}: {out:?}"
+            );
+            assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+            let stderr = text(&out.stderr);
+            assert!(
+                stderr.contains(&format!("unknown option `{word}`")),
+                "{args:?}: {stderr}"
+            );
+            if let Some(m) = meant {
+                assert!(
+                    stderr.contains(&format!("did you mean `{m}`")),
+                    "{args:?}: {stderr}"
+                );
+            }
+        };
+        refused(
+            &["snapshot", "info", "--jsno", "x.nxs"],
+            "--jsno",
+            Some("--json"),
+        );
+        refused(&["snapshot", "ls", "--long", "x.nxs", "/"], "--long", None);
+        refused(
+            &["snapshot", "extract", "x.nxs", "/f", "--force"],
+            "--force",
+            None,
+        );
+        refused(
+            &["snapshot", "core", "x.nxs", "--output-file", "core"],
+            "--output-file",
+            Some("--output"),
+        );
+        refused(
+            &[
+                "snapshot",
+                "take",
+                "--stpo",
+                "--control",
+                "no.sock",
+                "out.nxs",
+            ],
+            "--stpo",
+            Some("--stop"),
+        );
+        refused(&["restore", "--forse", "x.nxs"], "--forse", Some("--force"));
+        refused(&["restore", "-x"], "-x", None);
+        refused(
+            &["restore", "x.nxs", "--verfy"],
+            "--verfy",
+            Some("--verify"),
+        );
+        refused(
+            &["ctl", "--contrl", "no.sock", "status"],
+            "--contrl",
+            Some("--control"),
+        );
+        refused(
+            &["ctl", "--control", "no.sock", "exec", "--tyy", "sh"],
+            "--tyy",
+            Some("--tty"),
+        );
+        refused(&["update", "--chek"], "--chek", Some("--check"));
+        refused(
+            &["update", "--control", "no.sock", "--restrat"],
+            "--restrat",
+            Some("--restart"),
+        );
+        // None of them was taken for a file to write.
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        #[cfg(all(feature = "oci", feature = "fetch"))]
+        {
+            let cached = |args: &[&str]| {
+                Command::new(NIXVM)
+                    .current_dir(&dir)
+                    .args(args)
+                    .env("NIXVM_CACHE", dir.join("cache"))
+                    .env("NIXVM_PULL", "never")
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap()
+            };
+            for (args, word, meant) in [
+                (
+                    &["pull", "--arhc", "x86_64", "alpine"][..],
+                    "--arhc",
+                    "--arch",
+                ),
+                (&["pull", "alpine", "--platform", "x"], "--platform", ""),
+                (&["images", "prune", "--al"], "--al", "--all"),
+                (
+                    &["images", "prune", "--unsued", "3d"],
+                    "--unsued",
+                    "--unused",
+                ),
+                (&["images", "--json"], "--json", ""),
+            ] {
+                let out = cached(args);
+                assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+                let stderr = text(&out.stderr);
+                assert!(
+                    stderr.contains(&format!("unknown option `{word}`")),
+                    "{args:?}: {stderr}"
+                );
+                assert!(
+                    meant.is_empty() || stderr.contains(&format!("did you mean `{meant}`")),
+                    "{args:?}: {stderr}"
+                );
+            }
+            let out = cached(&["images", "--all"]);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(text(&out.stderr).contains("nixvm images prune"), "{out:?}");
+            let out = cached(&["pull", "alpine", "busybox"]);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(text(&out.stderr).contains("one image at a time"), "{out:?}");
+        }
+        #[cfg(feature = "apkg")]
+        {
+            for tool in ["convert", "magick", "ffprobe"] {
+                refused(
+                    &[tool, "--timout", "5", "a.png", "b.png"],
+                    "--timout",
+                    Some("--timeout"),
+                );
+            }
+        }
+    }
+
     #[test]
     fn roots_are_one_or_another() {
         let Some(dir) = work("roots") else { return };

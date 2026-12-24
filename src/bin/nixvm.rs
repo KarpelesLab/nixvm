@@ -80,7 +80,10 @@ fn cmd_update(args: &[String]) -> ExitCode {
         match a.as_str() {
             "--check" => check = true,
             other => {
-                eprintln!("nixvm update: unknown option `{other}` (usage: nixvm update [--check])");
+                eprintln!(
+                    "nixvm update: {} (usage: nixvm update [--check])",
+                    unknown_option_text(other, &["--check", "--control", "--control-fd"])
+                );
                 return ExitCode::from(2);
             }
         }
@@ -184,6 +187,156 @@ fn allow_host(
     })
 }
 
+/// Whether `word` is written as an option: `-x`, `--word` (a lone `-` is
+/// standard input or output, a file like any other).
+fn looks_like_option(word: &str) -> bool {
+    word.len() > 1 && word.starts_with('-')
+}
+
+/// How many letters apart `a` and `b` are: the fewest insertions, deletions,
+/// replacements and swaps of two neighbours that make one the other.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut rows = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in rows[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let same = a[i - 1] == b[j - 1];
+            let mut d = (rows[i - 1][j] + 1)
+                .min(rows[i][j - 1] + 1)
+                .min(rows[i - 1][j - 1] + usize::from(!same));
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d = d.min(rows[i - 2][j - 2] + 1);
+            }
+            rows[i][j] = d;
+        }
+    }
+    rows[a.len()][b.len()]
+}
+
+/// The options of `known` that `word` is most likely a slip for, nearest
+/// first (three at most): a letter or two off, the start of one, one
+/// without its `no-`. None when nothing is close.
+fn nearest_options<'a>(word: &str, known: &[&'a str]) -> Vec<&'a str> {
+    let name = word.split('=').next().unwrap_or(word);
+    let name = name.trim_start_matches('-').to_ascii_lowercase();
+    if name.is_empty() || name.len() > 64 {
+        return Vec::new();
+    }
+    let mut near: Vec<(usize, &str)> = Vec::new();
+    for &option in known {
+        let o = option.trim_start_matches('-');
+        let mut d = edit_distance(&name, &o.to_ascii_lowercase());
+        // `--network` for `--no-network`: one further than the same
+        // slip of an option that is there without its `no-`.
+        if let Some(positive) = o.strip_prefix("no-") {
+            d = d.min(edit_distance(&name, positive) + 1);
+        }
+        // `--time` for `--timeout`, `--memory` for `--mem`: after any
+        // that is a letter or two off.
+        let (short, long) = if name.len() < o.len() {
+            (name.as_str(), o)
+        } else {
+            (o, name.as_str())
+        };
+        // A single letter is no slip for another one.
+        if d <= (name.len().max(o.len()) / 4).clamp(1, 3) && d < name.len() {
+            near.push((d, option));
+        } else if short.len() >= 3 && long.starts_with(short) {
+            near.push((usize::MAX, option));
+        }
+    }
+    let best = near.iter().map(|n| n.0).min();
+    near.retain(|n| Some(n.0) == best);
+    near.truncate(3);
+    near.into_iter().map(|n| n.1).collect()
+}
+
+/// What an option `command` doesn't have is refused with: its name, and the
+/// known ones it may be a slip for.
+fn unknown_option_text(word: &str, known: &[&str]) -> String {
+    // `--timeout=5`: these parsers take a value as the next word.
+    if let Some((name, value)) = word.split_once('=')
+        && known.contains(&name)
+    {
+        return format!("`{word}`: write the value as the next word (`{name} {value}`)");
+    }
+    let near = nearest_options(word, known);
+    let hint = match near[..] {
+        [] => String::new(),
+        [a] => format!(" (did you mean `{a}`?)"),
+        [a, b] => format!(" (did you mean `{a}` or `{b}`?)"),
+        [a, b, c, ..] => format!(" (did you mean `{a}`, `{b}` or `{c}`?)"),
+    };
+    format!("unknown option `{word}`{hint}")
+}
+
+/// Refuse `word`, an option `nixvm <command>` doesn't have.
+fn unknown_option(command: &str, word: &str, known: &[&str]) -> ExitCode {
+    eprintln!("nixvm {command}: {}", unknown_option_text(word, known));
+    ExitCode::FAILURE
+}
+
+/// The options of `nixvm run` and `nixvm shell`.
+const RUN_OPTIONS: &[&str] = &[
+    "--help",
+    "-h",
+    "--mem",
+    "--max-mem",
+    "--cpus",
+    "--max-cpus",
+    "--timeout",
+    "--interp",
+    "--workdir",
+    "--workdir-ro",
+    "--no-workdir",
+    "-v",
+    "--volume",
+    "--root",
+    "--empty-root",
+    "--qcow2",
+    "--root-qcow2",
+    "--overlay-qcow2",
+    "--arch",
+    "--env",
+    "-e",
+    "--image",
+    "--pull",
+    "--entrypoint",
+    "--user",
+    "-u",
+    "--azusa",
+    "--azusa-root",
+    "--azusa-channel",
+    "--no-host-pkg",
+    "--nvidia",
+    "--display",
+    "--display-png",
+    "--x11",
+    "--vnc",
+    "--vnc-password",
+    "--vnc-password-file",
+    "--kms",
+    "--kms-png",
+    "--sound",
+    "--url-file",
+    "--max-fetch",
+    "--no-network",
+    "--allow-host",
+    "--control",
+    "--control-fd",
+    "--snapshot-on-exit",
+    "--snapshot-on-failure",
+    "--snapshot-on-process-failure",
+    "--snapshot-process-failures",
+    "--snapshot-process-limit",
+];
+
 fn main() -> ExitCode {
     // The library reads no environment itself: hand it our NIXVM_* settings
     // (NIXVM_NET, NIXVM_CPUS, NIXVM_LIMIT_*, traces, ...).
@@ -196,14 +349,14 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         #[cfg(any(unix, nixvm_linux))]
         Some("__receive-update") => live::receive(&args[1..]),
-        Some("run") => cmd_run(&args[1..]),
+        Some("run") => cmd_run("run", &args[1..]),
         Some("pull") => cmd_pull(&args[1..]),
         Some(tool @ ("convert" | "magick" | "ffprobe")) => cmd_oneshot(tool, &args[1..]),
         // `run`'s options, then the shell.
         Some("shell") => {
             let mut run = args[1..].to_vec();
             run.extend(["--".into(), "/bin/sh".into()]);
-            cmd_run(&run)
+            cmd_run("shell", &run)
         }
         Some("images") => cmd_images(&args[1..]),
         Some("version" | "--version" | "-V") => {
@@ -324,7 +477,9 @@ impl ProcessSnapshotArgs {
     }
 }
 
-fn cmd_run(args: &[String]) -> ExitCode {
+/// `nixvm run` and (as `name` says) `nixvm shell`, which is `run` of
+/// `/bin/sh`.
+fn cmd_run(name: &str, args: &[String]) -> ExitCode {
     let mut options = RunOptions::default();
     let mut builder = Sandbox::builder();
     let mut image = false;
@@ -678,6 +833,25 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 };
                 builder = builder.user(user);
                 i += 2;
+            }
+            // What is written as an option and isn't one is a slip, not
+            // the command to run.
+            Some(word) if looks_like_option(word) => {
+                let code = unknown_option(name, word, RUN_OPTIONS);
+                if name == "run" {
+                    eprintln!(
+                        "nixvm run: options come first; a command that starts with `-` \
+                         goes after `--`"
+                    );
+                }
+                return code;
+            }
+            Some(word) if name == "shell" => {
+                eprintln!(
+                    "nixvm shell: unexpected `{word}`: shell takes run's options and runs \
+                     /bin/sh (`nixvm run ... -- <cmd>` runs something else)"
+                );
+                return ExitCode::FAILURE;
             }
             Some(_) => break args[i..].to_vec(), // no `--`: rest is the command
             None => break Vec::new(),
@@ -1164,6 +1338,19 @@ impl Azusa {
 #[cfg(feature = "apkg")]
 fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
     use nixvm::oneshot::{self, args as plan};
+    /// nixvm's own options here.
+    const ONESHOT_OPTIONS: &[&str] = &[
+        "--timeout",
+        "--mem",
+        "--cpus",
+        "--max-input",
+        "--max-output",
+        "--max-fetch",
+        "--arch",
+        "--azusa-channel",
+        "--no-host-pkg",
+        "--allow-host",
+    ];
     let mut timeout = oneshot::DEFAULT_TIMEOUT;
     let mut mem = oneshot::DEFAULT_MEM;
     let mut max_output = oneshot::DEFAULT_MAX_OUTPUT;
@@ -1244,6 +1431,14 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
                 Ok(list) => allow = Some(list),
                 Err(code) => return code,
             },
+            // The tool's own options start with one `-` (and both tools
+            // answer `--help` and `--version` themselves): another word
+            // written as one of nixvm's is a slip for one.
+            word if word.starts_with("--") && !matches!(word, "--help" | "--version") => {
+                let code = unknown_option(tool, word, ONESHOT_OPTIONS);
+                eprintln!("nixvm {tool}: what is {tool}'s own goes after `--`");
+                return code;
+            }
             _ => break,
         }
         i += 2;
@@ -1373,6 +1568,11 @@ fn cmd_pull(args: &[String]) -> ExitCode {
             } else if a == "--help" || a == "-h" {
                 print_usage();
                 return ExitCode::SUCCESS;
+            } else if looks_like_option(a) {
+                return unknown_option("pull", a, &["--arch", "--help"]);
+            } else if let Some(first) = &name {
+                eprintln!("nixvm pull: one image at a time (`{first}`, then `{a}`)");
+                return ExitCode::FAILURE;
             } else {
                 name = Some(a.clone());
                 i += 1;
@@ -1422,6 +1622,7 @@ fn cmd_images(args: &[String]) -> ExitCode {
         use nixvm::image::{ImageStore, PruneOptions, cached_roots, cached_tags, prune};
         const USAGE: &str =
             "usage: nixvm images | nixvm images prune [--unused <dur>] [--layers] [--all]";
+        const PRUNE_OPTIONS: &[&str] = &["--unused", "--layers", "--all"];
         let store = ImageStore::default_location();
         let cache = store.root();
         match args.first().map(String::as_str) {
@@ -1505,8 +1706,11 @@ fn cmd_images(args: &[String]) -> ExitCode {
                             opts = opts.unused_for(age);
                             i += 1;
                         }
+                        other if looks_like_option(other) => {
+                            return unknown_option("images prune", other, PRUNE_OPTIONS);
+                        }
                         other => {
-                            eprintln!("nixvm images prune: unknown option `{other}` ({USAGE})");
+                            eprintln!("nixvm images prune: unexpected `{other}` ({USAGE})");
                             return ExitCode::FAILURE;
                         }
                     }
@@ -1530,6 +1734,17 @@ fn cmd_images(args: &[String]) -> ExitCode {
                         ExitCode::FAILURE
                     }
                 }
+            }
+            Some(word) if PRUNE_OPTIONS.contains(&word) => {
+                eprintln!("nixvm images: `{word}` is an option of `nixvm images prune`");
+                ExitCode::FAILURE
+            }
+            Some(word) if looks_like_option(word) => {
+                eprintln!(
+                    "nixvm images: {} ({USAGE})",
+                    unknown_option_text(word, &["--help"])
+                );
+                ExitCode::FAILURE
             }
             _ => {
                 eprintln!("nixvm images: {USAGE}");
@@ -1884,6 +2099,9 @@ fn cmd_snapshot(args: &[String]) -> ExitCode {
             for a in &args[1..] {
                 match a.as_str() {
                     "--json" => json = true,
+                    p if looks_like_option(p) => {
+                        return unknown_option("snapshot info", p, &["--json"]);
+                    }
                     p if path.is_none() => path = Some(p),
                     other => return fail(format!("info: unexpected `{other}`")),
                 }
@@ -1906,6 +2124,17 @@ fn cmd_snapshot(args: &[String]) -> ExitCode {
                 }
                 Err(e) => fail(format!("{path}: {e}")),
             }
+        }
+        // Neither takes an option: what is written as one names no file.
+        Some(sub @ ("ls" | "extract"))
+            if args[1..].iter().any(|a| looks_like_option(a) && a != "--") =>
+        {
+            let word = args[1..].iter().find(|a| looks_like_option(a));
+            unknown_option(
+                &format!("snapshot {sub}"),
+                word.map_or("", |w| w.as_str()),
+                &[],
+            )
         }
         Some("ls") => {
             let (Some(path), Some(dir)) = (args.get(1), args.get(2)) else {
@@ -2003,6 +2232,10 @@ fn cmd_snapshot_core(args: &[String]) -> ExitCode {
                 }
             }
             p if path.is_none() && !p.starts_with('-') => path = Some(p),
+            other if looks_like_option(other) => {
+                let known = ["--pid", "-o", "--output", "--json"];
+                return fail(format!("{}\n{USAGE}", unknown_option_text(other, &known)));
+            }
             other => return fail(format!("unexpected `{other}`\n{USAGE}")),
         }
         i += 1;
@@ -2243,6 +2476,18 @@ fn cmd_snapshot_take(args: &[String]) -> ExitCode {
             "--zstd" => zstd = true,
             "--digest" => digest = true,
             "--image-digests" => image_digests = true,
+            // (Not the file to write: `--stpo` is a slip for `--stop`.)
+            p if looks_like_option(p) => {
+                let known = [
+                    "--control",
+                    "--control-fd",
+                    "--stop",
+                    "--zstd",
+                    "--digest",
+                    "--image-digests",
+                ];
+                return unknown_option("snapshot take", p, &known);
+            }
             p if out.is_none() => out = Some(p.to_string()),
             other => {
                 eprintln!("nixvm snapshot take: unexpected `{other}`");
@@ -2377,6 +2622,25 @@ impl<R: std::io::Read> std::io::Read for Recorder<'_, R> {
 /// stdio.
 fn cmd_restore(args: &[String]) -> ExitCode {
     use std::io::Read;
+    const RESTORE_OPTIONS: &[&str] = &[
+        "--vnc",
+        "--vnc-password",
+        "--vnc-password-file",
+        "--interp",
+        "--force",
+        "--verify",
+        "--no-network",
+        "--cpus",
+        "--mem",
+        "--control",
+        "--control-fd",
+        "--allow-host",
+        "--snapshot-on-exit",
+        "--snapshot-on-failure",
+        "--snapshot-on-process-failure",
+        "--snapshot-process-failures",
+        "--snapshot-process-limit",
+    ];
     let mut opts = nixvm::kernel::RestoreOptions::default();
     let mut interp = false;
     let mut path = None;
@@ -2451,7 +2715,10 @@ fn cmd_restore(args: &[String]) -> ExitCode {
                 }
                 i += 1;
             }
-            p if path.is_none() && (p == "-" || !p.starts_with("--")) => path = Some(p.to_string()),
+            other if looks_like_option(other) => {
+                return unknown_option("restore", other, RESTORE_OPTIONS);
+            }
+            p if path.is_none() => path = Some(p.to_string()),
             other => {
                 eprintln!("nixvm restore: unexpected `{other}`");
                 return ExitCode::FAILURE;
@@ -2672,6 +2939,9 @@ fn print_usage() {
          nixvm update (--control <socket> | --control-fd <fd>) [--check | --restart]\n\n\
          The current directory is exposed inside the sandbox at /work, and\n\
          nothing else of the host is.\n\
+         Options come first, each value as the next word, then -- and the command\n\
+         (the -- may be left out when the command doesn't start with -). An option\n\
+         a command doesn't have is an error that names it, not a command to run.\n\
          With no root named (--root, --image, --azusa, a qcow2 root), run and\n\
          shell start in /work on the official Alpine Linux image, pinned by digest:\n\
          pulled by nixvm itself on first use (one line on stderr says so; the\n\
@@ -2789,6 +3059,68 @@ fn print_usage() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_mistyped_option_is_matched_to_the_one_it_is_near() {
+        use super::{RUN_OPTIONS, edit_distance, nearest_options, unknown_option_text};
+        assert_eq!(edit_distance("", "abc"), 3);
+        assert_eq!(edit_distance("abc", "abc"), 0);
+        assert_eq!(edit_distance("netwrok", "network"), 1, "a swap is one");
+        assert_eq!(edit_distance("timout", "timeout"), 1);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+        let near = |w: &str| nearest_options(w, RUN_OPTIONS);
+        assert_eq!(near("--netwrok"), ["--no-network"]);
+        assert_eq!(near("--network"), ["--no-network"]);
+        assert_eq!(near("--timout"), ["--timeout"]);
+        assert_eq!(near("--time"), ["--timeout"]);
+        assert_eq!(near("--memory"), ["--mem"]);
+        assert_eq!(near("--cpu"), ["--cpus"]);
+        assert_eq!(near("-volume"), ["--volume"]);
+        assert_eq!(near("--VOLUME"), ["--volume"]);
+        assert_eq!(near("--entry-point"), ["--entrypoint"]);
+        assert_eq!(near("--work-dir"), ["--workdir"]);
+        // Several as near: all of them, three at most.
+        assert_eq!(near("--kms-pgn"), ["--kms-png"]);
+        assert!(near("--snapshot").len() > 1, "{:?}", near("--snapshot"));
+        assert!(near("--snapshot").len() <= 3);
+        // Nothing near: no guess. A single letter is no slip for another
+        // (but for its case).
+        assert_eq!(near("-V"), ["-v"]);
+        for far in [
+            "--frobnicate",
+            "-x",
+            "-p",
+            "--",
+            "-",
+            "",
+            "--publish",
+            "--rm",
+        ] {
+            assert!(near(far).is_empty(), "{far}: {:?}", near(far));
+        }
+        // What is written is said back as it was written.
+        assert_eq!(
+            unknown_option_text("--netwrok", RUN_OPTIONS),
+            "unknown option `--netwrok` (did you mean `--no-network`?)"
+        );
+        assert_eq!(
+            unknown_option_text("--frobnicate", RUN_OPTIONS),
+            "unknown option `--frobnicate`"
+        );
+        assert_eq!(
+            unknown_option_text("--timeout=5", RUN_OPTIONS),
+            "`--timeout=5`: write the value as the next word (`--timeout 5`)"
+        );
+        assert_eq!(
+            unknown_option_text("--timout=5", RUN_OPTIONS),
+            "unknown option `--timout=5` (did you mean `--timeout`?)"
+        );
+        // Every option is one word, written as an option, once.
+        for (i, o) in RUN_OPTIONS.iter().enumerate() {
+            assert!(super::looks_like_option(o), "{o}");
+            assert!(!RUN_OPTIONS[..i].contains(o), "{o} twice");
+        }
+    }
+
     #[test]
     fn kvm_warning_only_for_an_inaccessible_device() {
         use nixvm::vcpu::KvmStatus;

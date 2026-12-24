@@ -36,7 +36,14 @@ pub(super) fn command(args: &[String]) -> ExitCode {
                 i += 1;
             }
             "--check" | "--restart" if words.len() == 1 => words.push(&arg[2..]),
-            _ => {
+            other => {
+                if super::looks_like_option(other) && !matches!(other, "--check" | "--restart") {
+                    let known = ["--control", "--control-fd", "--check", "--restart"];
+                    eprintln!(
+                        "nixvm update: {}",
+                        super::unknown_option_text(other, &known)
+                    );
+                }
                 eprintln!(
                     "usage: nixvm update (--control PATH | --control-fd FD) [--check | --restart]"
                 );
