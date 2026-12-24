@@ -332,6 +332,8 @@ const RUN_OPTIONS: &[&str] = &[
     "--max-fetch",
     "--no-network",
     "--allow-host",
+    "-p",
+    "--publish",
     "--control",
     "--control-fd",
     "--snapshot-on-exit",
@@ -2938,7 +2940,7 @@ fn print_usage() {
                    [--no-host-pkg] [--nvidia] [-- <cmd> [args...]]\n    \
          nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd>\n    \
          nixvm run ... [--no-network | --allow-host <name>...] -- <cmd>\n    \
-         nixvm run ... [-p [<host ip>:][<host port>:]<guest port>]... -- <cmd>\n    \
+         nixvm run ... [-p|--publish [<host ip>:][<host port>:]<guest port>]... -- <cmd>\n    \
          nixvm pull <name> [--arch <arch>]\n    \
          nixvm images\n    \
          nixvm images prune [--unused <dur>] [--layers] [--all]\n    \
@@ -2992,6 +2994,11 @@ fn print_usage() {
          --cpus N runs the guest on N virtual CPUs (host threads; nproc shows N);\n\
          the default is NIXVM_CPUS, else 1. --max-cpus/--max-mem leave room to\n\
          grow it while it runs (nixvm ctl set-cpus/set-memory).\n\
+         -p [HOST_IP:][HOST_PORT:]GUEST_PORT (--publish) publishes a TCP port of\n\
+         the guest on the host, as docker run -p does but on the loopback\n\
+         (127.0.0.1 and ::1) unless HOST_IP names another address, and on a port\n\
+         the system chooses unless HOST_PORT names one (stderr says which);\n\
+         repeatable. Nothing outside connects in otherwise. See docs/publish.md.\n\
          --control PATH serves a Unix socket (mode 0600). --control-fd N serves\n\
          a connected Unix stream passed by a trusted supervisor. See docs/control.md.\n\
          `nixvm snapshot take --control PATH --stop - |\n\
@@ -3125,11 +3132,11 @@ mod tests {
         for far in [
             "--frobnicate",
             "-x",
-            "-p",
+            "-q",
             "--",
             "-",
             "",
-            "--publish",
+            "--detach",
             "--rm",
         ] {
             assert!(near(far).is_empty(), "{far}: {:?}", near(far));
