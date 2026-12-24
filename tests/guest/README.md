@@ -69,3 +69,9 @@ checks the host directory is unchanged. `any_mode.c` runs in a `/work` of its
 own too, a host directory: it reads and writes files through the descriptors
 that made them whatever their modes, and the test checks the modes on the
 host (it passes on Linux as any user).
+
+`ingress.c` is not one of them: it is the server `tests/publish.rs` connects to
+from outside the VM, through a published host port and through
+`kernel::Ingress` (docs/publish.md). It runs on real Linux as any TCP server
+does (`./ingress 7000 4`, then `nc 127.0.0.1 7000`): the first byte sent picks
+what it does with the connection, as its header says.
