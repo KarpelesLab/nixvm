@@ -857,11 +857,45 @@ fn install_hook() {
                 .map(|l| format!(" at {}:{}", l.file(), l.line()))
                 .unwrap_or_default();
             LAST_PANIC.with(|p| *p.borrow_mut() = format!("{msg}{at}"));
+            if let Some(name) = std::thread::current().name() {
+                let mut e = ELSEWHERE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if e.len() < 64 {
+                    e.push((name.to_string(), format!("{msg}{at}")));
+                }
+            }
             if !QUIET.load(Ordering::Relaxed) {
                 default(info);
             }
         }));
     });
+}
+
+/// Panics by thread name, for those on a thread the code under test
+/// started (which [`panics`], on the thread that called it, doesn't see).
+static ELSEWHERE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The message and place of a panic on a thread whose name starts with
+/// `prefix`, if there was one since this was last asked (which forgets
+/// them).
+pub fn panicked_elsewhere(prefix: &str) -> Option<String> {
+    let mut e = ELSEWHERE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let found = e
+        .iter()
+        .find(|(name, _)| name.starts_with(prefix))
+        .map(|(_, m)| m.clone());
+    e.clear();
+    found
+}
+
+/// Panic here with `msg`, a message and place [`panicked_elsewhere`] gave:
+/// [`panics`] then reports that place.
+pub fn rethrow(msg: String) -> ! {
+    LAST_PANIC.with(|p| p.borrow_mut().clone_from(&msg));
+    std::panic::resume_unwind(Box::new(msg))
 }
 
 /// Run `f`; if it panics, the panic's message and place.

@@ -383,8 +383,9 @@ fn read_loop(
                 r.read_exact(&mut b)?;
             }
             248 => {
-                // Fence: not offered; skipped.
-                let mut b = [0u8; 8];
+                // Fence: not offered; skipped (three bytes of padding,
+                // the flags, then the payload with its length).
+                let mut b = [0u8; 7];
                 r.read_exact(&mut b)?;
                 let n = read_u8(&mut r)?;
                 let mut d = vec![0u8; usize::from(n)];

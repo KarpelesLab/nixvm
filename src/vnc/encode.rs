@@ -90,14 +90,11 @@ impl PixelFormat {
     /// The colour map of [`Self::BGR233`]: entry `i` as 16-bit R, G, B.
     #[must_use]
     pub fn bgr233_map() -> Vec<[u16; 3]> {
-        (0u16..256)
-            .map(|i| {
-                [
-                    (i & 7) * 65535 / 7,
-                    ((i >> 3) & 7) * 65535 / 7,
-                    (i >> 6) * 65535 / 3,
-                ]
-            })
+        // (In 32 bits: seven times the largest of 16 is more than 16.)
+        #[allow(clippy::cast_possible_truncation)]
+        let scaled = |v: u32, max: u32| (v * 65535 / max) as u16;
+        (0u32..256)
+            .map(|i| [scaled(i & 7, 7), scaled((i >> 3) & 7, 7), scaled(i >> 6, 3)])
             .collect()
     }
 
