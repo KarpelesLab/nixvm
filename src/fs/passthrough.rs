@@ -231,6 +231,22 @@ fn raw_utimensat(dirfd: RawFd, name: &CStr, atime: SetTime, mtime: SetTime) -> i
     host::set_times_nofollow(dirfd, name, atime, mtime).map_err(normalize_errno)
 }
 
+/// Give a file or directory just created exactly the permission bits `mode`,
+/// of which the host's umask may have taken some.
+///
+/// Nothing is changed when it has them already, which is the usual case (the
+/// guest's own umask was applied before the mode came here): a change of
+/// mode moves the host's status-change time, by a clock tick now and then,
+/// past the modification time the creation gave, and the three times of a
+/// new file are one on Linux (`tests/guest/filetimes.c`). Where the umask
+/// did take bits the change is made, and the times may differ by that tick.
+fn settle_mode(file: &fs::File, mode: u32) -> io::Result<()> {
+    if file.metadata()?.permissions().mode() & 0o7777 == mode {
+        return Ok(());
+    }
+    file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
 fn raw_fchmodat(dirfd: RawFd, name: &CStr, mode: u32) -> io::Result<()> {
     // The confined resolution already followed any symlink the guest wanted
     // followed, so the final component is a concrete node; flags = 0.
@@ -849,11 +865,10 @@ impl Passthrough {
             Err(e) if e.raw_os_error() == Some(13) => (create(sys::O_WRONLY)?, false), // EACCES
             fd => (fd?, true),
         };
-        // openat's mode is subject to umask; chmod explicitly afterward to
-        // match the exact requested bits, as the original `fs::File::create`
-        // + `set_permissions` pair did.
+        // openat's mode is subject to the host's umask: give the file the
+        // exact bits asked for where the umask took some.
         let file = fs::File::from(fd);
-        file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        settle_mode(&file, mode & 0o777)?;
         // The guest's descriptor reads and writes whatever the mode; the host
         // won't open the file so again if its owner can't.
         if both && mode & 0o600 != 0o600 {
@@ -975,7 +990,7 @@ impl Passthrough {
             0,
         )
         .map_err(normalize_errno)?;
-        fs::File::from(fd).set_permissions(fs::Permissions::from_mode(mode & 0o777))
+        settle_mode(&fs::File::from(fd), mode & 0o777)
     }
 
     fn mknod_entry(&mut self, rel: &str, mode: u32) -> io::Result<()> {
@@ -2479,6 +2494,64 @@ mod tests {
         }
         buf.truncate(done);
         buf
+    }
+
+    /// A file or directory made in a host directory has one stamp for its
+    /// three times, as on Linux: its mode isn't set a second time when the
+    /// creation gave it, which moved the host's change time past the others
+    /// by a clock tick now and then.
+    #[test]
+    fn a_new_entry_whose_mode_the_umask_left_alone_is_not_given_it_again() {
+        fn changed(m: &fs::Metadata) -> (i64, i64) {
+            (m.ctime(), m.ctime_nsec())
+        }
+        let tmp = TempDir::new("settle-mode");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(tmp.0.join("probe"))
+            .unwrap();
+        let had = file.metadata().unwrap();
+        let mode = had.permissions().mode() & 0o7777;
+        // Until the host stamps a file made now later than it did the probe,
+        // so that a change to the probe would show.
+        for i in 0.. {
+            let other = tmp.0.join(format!("tick{i}"));
+            fs::write(&other, b"").unwrap();
+            let later = changed(&fs::metadata(&other).unwrap()) > changed(&had);
+            fs::remove_file(&other).unwrap();
+            if later {
+                break;
+            }
+        }
+        // The mode it has: nothing is changed. Another: the mode is.
+        settle_mode(&file, mode).unwrap();
+        assert_eq!(changed(&file.metadata().unwrap()), changed(&had));
+        settle_mode(&file, mode ^ 0o040).unwrap();
+        let now = file.metadata().unwrap();
+        assert_eq!(now.permissions().mode() & 0o7777, mode ^ 0o040);
+        assert!(changed(&now) > changed(&had));
+        // And through the filesystem, where the umask takes no owner bits
+        // (the probe's mode says so): hundreds of new entries, each with one
+        // stamp for its modification and its change.
+        if mode != 0o600 {
+            return;
+        }
+        let mut pt = Passthrough::new(tmp.0.clone());
+        for i in 0..256 {
+            let (f, d) = (format!("f{i}"), format!("d{i}"));
+            pt.create(&f, 0o600).unwrap();
+            pt.mkdir(&d, 0o700).unwrap();
+            for name in [f, d] {
+                let m = fs::metadata(tmp.0.join(&name)).unwrap();
+                assert_eq!(changed(&m), (m.mtime(), m.mtime_nsec()), "{name}");
+                assert_eq!(
+                    m.permissions().mode() & 0o777,
+                    if m.is_dir() { 0o700 } else { 0o600 }
+                );
+            }
+        }
     }
 
     /// Issue #34: a file created with no owner read bit (`0000`, `0200`: as
