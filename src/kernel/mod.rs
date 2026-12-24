@@ -642,8 +642,10 @@ struct ProcInfo {
     /// the runnable task with the *least* vruntime (clamped up to
     /// [`Shared::min_vruntime`] so a long-blocked task can't hoard the CPU on
     /// wake). Unlike [`Self::cpu_ns`] this is not real time — it exists only to
-    /// order the run queue. A forked child inherits the parent's value (via the
-    /// `ProcInfo` clone) so it gets no free head start.
+    /// order the run queue, and it is counted from the floor of the queue of
+    /// [`Self::cpu`] (see [`Shared::fair_vruntime`]). A forked child inherits
+    /// the parent's value and CPU (via the `ProcInfo` clone) so it gets no
+    /// free head start.
     vruntime: u128,
     /// CPU time (ns) of this task's *reaped* children, accumulated on `wait4`/
     /// `waitid` — Linux's `ru_utime` for `RUSAGE_CHILDREN` and `tms_cutime`.
@@ -2527,13 +2529,21 @@ pub(super) struct Shared {
     next_pid: i32,
     /// Whether task ids have wrapped around, so a new one may be in use.
     pids_wrapped: bool,
-    /// Fair-scheduling floor: the monotonic minimum weighted virtual runtime of
-    /// the run queue (CFS's `min_vruntime`). Advanced to the vruntime of each task
+    /// Fair-scheduling floors: the monotonic minimum weighted virtual runtime of
+    /// each CPU's run queue (CFS's `min_vruntime`; the serial scheduler has
+    /// CPU 0's). Advanced to the vruntime of each task
     /// as it is picked; a task about to run is clamped *up* to this floor first,
     /// so a task that was blocked for a long time (its vruntime frozen while
     /// parked) rejoins at the current front of the queue instead of monopolizing
     /// the CPU until its stale vruntime catches up. See [`ProcInfo::vruntime`].
-    min_vruntime: u128,
+    ///
+    /// One per CPU, as the tasks of a CPU are a queue of their own (see
+    /// [`ProcInfo::home_cpu`]): with one floor for all of them, a task alone
+    /// on its CPU moved it a second every second, which the tasks sharing
+    /// another CPU never caught up with. Each of those was then at the
+    /// floor, the same as the others, whatever it had run, and of equals
+    /// the lowest-numbered runs: the highest-numbered of three never did.
+    min_vruntime: Vec<u128>,
     /// When the serial scheduler last had every parked task re-check its
     /// wait (see [`Shared::pick_serial_runnable`]).
     rechecked_at: u128,
@@ -2821,21 +2831,44 @@ impl Shared {
             .min()
     }
 
-    /// Admit task `i` to the CPU: clamp its virtual runtime up to the run-queue
-    /// floor ([`Shared::min_vruntime`]) and advance the floor to it. The clamp is
+    /// The floor of `cpu`'s run queue (see [`Shared::min_vruntime`]).
+    fn floor(&self, cpu: usize) -> u128 {
+        self.min_vruntime.get(cpu).copied().unwrap_or(0)
+    }
+
+    /// Task `p`'s virtual runtime as `cpu`'s run queue counts it: its own,
+    /// at least the queue's floor. One that last ran on another CPU (moved
+    /// by `sched_setaffinity` or a change of the CPUs online, or a new task,
+    /// which has its parent's) comes with as much over this queue's floor as
+    /// it had over that one's: the queues don't run at one pace, and as it
+    /// is, a number from a faster one would keep it waiting here until this
+    /// queue got there.
+    fn fair_vruntime(&self, p: &ProcInfo, cpu: usize) -> u128 {
+        let floor = self.floor(cpu);
+        let from = usize::from(p.cpu);
+        if from == cpu {
+            p.vruntime.max(floor)
+        } else {
+            floor.saturating_add(p.vruntime.saturating_sub(self.floor(from)))
+        }
+    }
+
+    /// Admit task `i` to `cpu`: clamp its virtual runtime up to the floor of
+    /// that CPU's run queue ([`Shared::min_vruntime`]) and advance the floor to it. The clamp is
     /// what stops a task that sat blocked for a long time — its vruntime frozen
     /// while parked — from monopolizing the CPU on wake until its stale vruntime
     /// catches up; instead it rejoins at the front of the queue. Returns `i` for
     /// chaining. See [`ProcInfo::vruntime`].
-    fn admit_fair(&mut self, i: usize) -> usize {
-        let eff = self.procs[i]
-            .as_ref()
-            .unwrap()
-            .info
-            .vruntime
-            .max(self.min_vruntime);
-        self.procs[i].as_mut().unwrap().info.vruntime = eff;
-        self.min_vruntime = eff;
+    fn admit_fair(&mut self, i: usize, cpu: usize) -> usize {
+        let eff = self.fair_vruntime(&self.procs[i].as_ref().unwrap().info, cpu);
+        let p = &mut self.procs[i].as_mut().unwrap().info;
+        p.vruntime = eff;
+        // (Its number is this queue's from here on.)
+        p.cpu = cpu as u16;
+        if self.min_vruntime.len() <= cpu {
+            self.min_vruntime.resize(cpu + 1, 0);
+        }
+        self.min_vruntime[cpu] = eff;
         i
     }
 
@@ -2869,14 +2902,13 @@ impl Shared {
             self.unpark_all();
         }
         self.requeue_rt();
-        let floor = self.min_vruntime;
         let best = (0..self.procs.len())
             .filter(|&i| {
                 matches!(self.procs.get(i),
                     Some(Some(p)) if p.info.run == RunState::Running && !p.info.parked && !p.info.held() && p.vcpu.is_some())
             })
-            .min_by_key(|&i| self.sched_key(&self.procs[i].as_ref().unwrap().info, 0, floor));
-        best.map(|i| self.admit(i))
+            .min_by_key(|&i| self.sched_key(&self.procs[i].as_ref().unwrap().info, 0));
+        best.map(|i| self.admit(i, 0))
     }
 
     /// Give each task that asked for one its new place in the real-time
@@ -2901,25 +2933,27 @@ impl Shared {
     /// Where task `p` (to run on `cpu`) stands in the run queue; the least
     /// runs next. Real-time tasks come first, by priority and then their
     /// place in its queue, as Linux's real-time class runs ahead of the fair
-    /// one; then fair tasks, by virtual runtime (at least `floor`). While
+    /// one; then fair tasks, by virtual runtime as that CPU's queue counts
+    /// it ([`Shared::fair_vruntime`]). While
     /// the fair server has `cpu`, its real-time tasks go after the fair ones.
-    fn sched_key(&self, p: &ProcInfo, cpu: usize, floor: u128) -> (u8, u32, i128) {
+    fn sched_key(&self, p: &ProcInfo, cpu: usize) -> (u8, u32, i128) {
         match rt_priority(p) {
             Some(prio) => {
                 let class = if self.fair_server_active(cpu) { 2 } else { 0 };
                 (class, 100 - prio, i128::from(p.rt_seq))
             }
-            None => (1, 0, p.vruntime.max(floor) as i128),
+            None => (1, 0, self.fair_vruntime(p, cpu) as i128),
         }
     }
 
-    /// Admit task `i`, picked to run: a fair one as [`Shared::admit_fair`]
-    /// does; a real-time one has no virtual runtime to speak of.
-    fn admit(&mut self, i: usize) -> usize {
+    /// Admit task `i`, picked to run on `cpu`: a fair one as
+    /// [`Shared::admit_fair`] does; a real-time one has no virtual runtime
+    /// to speak of.
+    fn admit(&mut self, i: usize, cpu: usize) -> usize {
         if rt_priority(&self.procs[i].as_ref().unwrap().info).is_some() {
             i
         } else {
-            self.admit_fair(i)
+            self.admit_fair(i, cpu)
         }
     }
 
@@ -2958,7 +2992,7 @@ impl Shared {
     /// fair), as Linux preempts on wake-up. `ncpus` places each task.
     fn preempts(&self, cur: &ProcInfo, ncpus: usize) -> bool {
         let cpu = usize::from(cur.cpu);
-        let mine = self.sched_key(cur, cpu, 0);
+        let mine = self.sched_key(cur, cpu);
         self.procs.iter().enumerate().any(|(i, p)| {
             p.as_ref().is_some_and(|p| {
                 p.info.run == RunState::Running
@@ -2967,7 +3001,7 @@ impl Shared {
                     && p.vcpu.is_some()
                     && p.info.home_cpu(i, ncpus) == cpu
                     && {
-                        let theirs = self.sched_key(&p.info, cpu, 0);
+                        let theirs = self.sched_key(&p.info, cpu);
                         (theirs.0, theirs.1) < (mine.0, mine.1)
                     }
             })
@@ -2988,7 +3022,7 @@ impl Shared {
         idle: &dyn Fn(usize, &ProcInfo) -> bool,
     ) -> Option<usize> {
         self.requeue_rt();
-        let floor = self.min_vruntime;
+        let home = |sh: &Self, i: usize| sh.procs[i].as_ref().unwrap().info.home_cpu(i, ncpus);
         let best = (0..self.procs.len())
             .filter(|&i| {
                 let Some(Some(p)) = self.procs.get(i) else {
@@ -3002,9 +3036,9 @@ impl Shared {
             })
             .min_by_key(|&i| {
                 let p = &self.procs[i].as_ref().unwrap().info;
-                self.sched_key(p, p.home_cpu(i, ncpus), floor)
+                self.sched_key(p, home(self, i))
             });
-        best.map(|i| self.admit(i))
+        best.map(|i| self.admit(i, home(self, i)))
     }
 
     /// Check the running task's shared fd table out of [`Shared::file_tables`]
@@ -3189,7 +3223,7 @@ impl Kernel {
                 free_mm_slots: Vec::new(),
                 free_file_slots: Vec::new(),
                 free_cwd_slots: Vec::new(),
-                min_vruntime: 0,
+                min_vruntime: Vec::new(),
                 rechecked_at: 0,
                 wakes: 0,
                 io_seen: 0,
@@ -20122,14 +20156,14 @@ mod tests {
         // The least-vruntime task is picked (index 1, pid 11) — not pid order.
         assert_eq!(sh.pick_serial_runnable(), Some(1));
         // Picking advances the floor to that task's vruntime.
-        assert_eq!(sh.min_vruntime, 100);
+        assert_eq!(sh.floor(0), 100);
 
         // A task that blocked long ago carries a stale, tiny vruntime; on wake it
         // must not monopolize the CPU. Give index 0 a vruntime far below the
         // floor and confirm admission clamps it up to the floor rather than
         // letting it run unbounded ahead of the others.
         sh.procs[0].as_mut().unwrap().info.vruntime = 5;
-        sh.min_vruntime = 250;
+        sh.min_vruntime = vec![250];
         assert_eq!(
             sh.pick_serial_runnable(),
             Some(0),
@@ -20140,7 +20174,70 @@ mod tests {
             250,
             "clamped up to the floor"
         );
-        assert_eq!(sh.min_vruntime, 250, "floor stays monotonic");
+        assert_eq!(sh.floor(0), 250, "floor stays monotonic");
+    }
+
+    /// The tasks of a CPU are a run queue of their own: one alone on its
+    /// CPU, running all the time, takes nothing from those that share
+    /// another. With one floor for every queue it moved the floor as fast
+    /// as it ran, the three sharing the other CPU were all clamped to it
+    /// whatever they had run, and of equals the lowest-numbered was picked:
+    /// the highest-numbered never ran (a process whose main thread waited
+    /// for one of its threads to start waited for ever, on 2 CPUs). A task
+    /// that changes CPUs, or a new one with its parent's number, keeps the
+    /// lead it had and no more.
+    #[test]
+    fn a_task_alone_on_its_cpu_does_not_starve_those_sharing_another() {
+        fn task(pid: i32) -> Process {
+            Process {
+                vcpu: Some(Box::new(DummyVcpu)),
+                info: ProcInfo {
+                    pid,
+                    run: RunState::Running,
+                    ..ProcInfo::default()
+                },
+            }
+        }
+        let (k, _mem, _v, _cx) = setup();
+        let mut sh = k.shared.lock().unwrap();
+        // On 2 CPUs: slots 0, 2 and 4 share CPU 0, slot 1 has CPU 1.
+        sh.procs = vec![
+            Some(task(1)),
+            Some(task(2)),
+            Some(task(3)),
+            None,
+            Some(task(4)),
+        ];
+        let none = BTreeMap::new();
+        let mut runs = [0u32; 5];
+        const SLICE: u128 = 10_000_000;
+        for round in 0..300 {
+            // Each CPU runs one slice a round, of the same length.
+            for cpu in 0..2usize {
+                let idle = move |i: usize, p: &ProcInfo| p.home_cpu(i, 2) == cpu;
+                let i = sh.pick_smp_runnable(&none, round, 2, &idle).unwrap();
+                assert_eq!(i % 2, cpu, "a task runs on its home CPU");
+                runs[i] += 1;
+                charge_vruntime(&mut sh.procs[i].as_mut().unwrap().info, SLICE);
+            }
+        }
+        assert_eq!(runs[1], 300, "the task alone on CPU 1 ran every time");
+        for i in [0, 2, 4] {
+            assert_eq!(runs[i], 100, "a third of CPU 0 each: {runs:?}");
+        }
+        // CPU 1's queue is 3 s on, CPU 0's 1 s. A task that moves from the
+        // one to the other is where it was in its queue: a slice ahead of
+        // the floor, not 2 s behind everyone here.
+        let (fast, slow) = (sh.floor(1), sh.floor(0));
+        assert!(fast > slow + 100 * SLICE, "{fast} {slow}");
+        let moved = sh.procs[1].as_ref().unwrap().info.clone();
+        assert_eq!(usize::from(moved.cpu), 1);
+        assert_eq!(sh.fair_vruntime(&moved, 0), slow + (moved.vruntime - fast));
+        assert!(sh.fair_vruntime(&moved, 0) <= slow + SLICE);
+        // And one that comes the other way is not ahead of everyone there
+        // for as long.
+        let moved = sh.procs[4].as_ref().unwrap().info.clone();
+        assert_eq!(sh.fair_vruntime(&moved, 1), fast + (moved.vruntime - slow));
     }
 
     /// A real-time child forked in a slice that then ends in a `sched_yield`
