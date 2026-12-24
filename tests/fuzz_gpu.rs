@@ -36,6 +36,7 @@
 
 mod fuzz_common;
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use fuzz_common::{Rng, check_bytes, check_steps, drive, mutate};
@@ -170,7 +171,7 @@ fn reg(rng: &mut Rng, file: &str) -> String {
         s.push_str(&one(rng));
     }
     if rng.chance(1, 20) {
-        s.push_str(&format!("({})", idx(rng)));
+        let _ = write!(s, "({})", idx(rng));
     }
     s
 }
@@ -233,7 +234,7 @@ fn sane(rng: &mut Rng, stage: &str) -> String {
     }
     let mut outs = 1;
     if vs {
-        s.push_str(&format!("DCL IN[0..{}]\n", nin - 1));
+        let _ = writeln!(s, "DCL IN[0..{}]", nin - 1);
         s.push_str("DCL OUT[0], POSITION\n");
         for i in 0..rng.below(4) {
             let sem = match rng.below(6) {
@@ -244,12 +245,12 @@ fn sane(rng: &mut Rng, stage: &str) -> String {
                 4 => "BCOLOR".to_string(),
                 _ => format!("GENERIC[{i}]"),
             };
-            s.push_str(&format!("DCL OUT[{outs}], {sem}\n"));
+            let _ = writeln!(s, "DCL OUT[{outs}], {sem}");
             outs += 1;
         }
         if rng.chance(1, 4) {
             let sv = rng.pick(&["VERTEXID", "INSTANCEID", "BASEVERTEX", "VERTEXID_NOBASE"]);
-            s.push_str(&format!("DCL SV[0], {sv}\n"));
+            let _ = writeln!(s, "DCL SV[0], {sv}");
         }
     } else {
         for i in 0..nin {
@@ -265,35 +266,35 @@ fn sane(rng: &mut Rng, stage: &str) -> String {
                 ),
             };
             let loc = rng.pick(&["", "", ", CENTROID", ", SAMPLE"]);
-            s.push_str(&format!("DCL IN[{i}], {sem}, {interp}{loc}\n"));
+            let _ = writeln!(s, "DCL IN[{i}], {sem}, {interp}{loc}");
         }
         s.push_str("DCL OUT[0], COLOR\n");
         if rng.chance(1, 4) {
             let sem = rng.pick(&["COLOR[1]", "POSITION", "STENCIL", "SAMPLEMASK"]);
-            s.push_str(&format!("DCL OUT[1], {sem}\n"));
+            let _ = writeln!(s, "DCL OUT[1], {sem}");
             outs = 2;
         }
     }
     if nsamp > 0 {
-        s.push_str(&format!("DCL SAMP[0..{}]\n", nsamp - 1));
+        let _ = writeln!(s, "DCL SAMP[0..{}]", nsamp - 1);
         for i in 0..nsamp {
             if rng.chance(2, 3) {
                 let t = rng.pick(&[
                     "2D", "2D", "CUBE", "3D", "2D_ARRAY", "SHADOW2D", "BUFFER", "RECT",
                 ]);
                 let r = rng.pick(&["FLOAT", "FLOAT", "UINT", "SINT"]);
-                s.push_str(&format!("DCL SVIEW[{i}], {t}, {r}\n"));
+                let _ = writeln!(s, "DCL SVIEW[{i}], {t}, {r}");
             }
         }
     }
-    s.push_str(&format!("DCL CONST[0][0..{}]\n", nconst - 1));
+    let _ = writeln!(s, "DCL CONST[0][0..{}]", nconst - 1);
     if ubo {
         s.push_str("DCL CONST[1][0..3]\n");
     }
     if rng.chance(1, 5) {
-        s.push_str(&format!("DCL TEMP[0..{}], ARRAY(1), LOCAL\n", ntemp - 1));
+        let _ = writeln!(s, "DCL TEMP[0..{}], ARRAY(1), LOCAL", ntemp - 1);
     } else {
-        s.push_str(&format!("DCL TEMP[0..{}], LOCAL\n", ntemp - 1));
+        let _ = writeln!(s, "DCL TEMP[0..{}], LOCAL", ntemp - 1);
     }
     if addr {
         s.push_str("DCL ADDR[0]\n");
@@ -304,7 +305,7 @@ fn sane(rng: &mut Rng, stage: &str) -> String {
         let w: Vec<String> = (0..4)
             .map(|_| format!("0x{:08x}", rng.next() as u32))
             .collect();
-        s.push_str(&format!("IMM[{i}] {ty} {{{}}}\n", w.join(", ")));
+        let _ = writeln!(s, "IMM[{i}] {ty} {{{}}}", w.join(", "));
     }
     let src = |rng: &mut Rng| {
         let r = match rng.below(12) {
@@ -342,7 +343,7 @@ fn sane(rng: &mut Rng, stage: &str) -> String {
     let mut n = 0;
     let mut open: Vec<&str> = Vec::new();
     let mut line = |s: &mut String, text: String| {
-        s.push_str(&format!("  {n}: {text}\n"));
+        let _ = writeln!(s, "  {n}: {text}");
         n += 1;
     };
     for _ in 0..rng.range(1, 14) {
@@ -461,7 +462,7 @@ fn wild(rng: &mut Rng, stage: &str) -> String {
             "FS_DEPTH_LAYOUT",
             "X",
         ]);
-        s.push_str(&format!("PROPERTY {p} {}\n", idx(rng)));
+        let _ = writeln!(s, "PROPERTY {p} {}", idx(rng));
     }
     for _ in 0..rng.below(10) {
         let file = rng.pick(&FILES);
@@ -486,7 +487,9 @@ fn wild(rng: &mut Rng, stage: &str) -> String {
         for _ in 0..rng.below(4) {
             d.push_str(", ");
             match rng.below(10) {
-                0 => d.push_str(&format!("ARRAY({})", idx(rng))),
+                0 => {
+                    let _ = write!(d, "ARRAY({})", idx(rng));
+                }
                 1 => d.push_str(rng.pick(&["LOCAL", "INVARIANT", "WR", "GLOBAL"])),
                 2 => d.push_str(rng.pick(&["CONSTANT", "LINEAR", "PERSPECTIVE", "COLOR"])),
                 3 => d.push_str(rng.pick(&["CENTER", "CENTROID", "SAMPLE"])),
@@ -499,7 +502,7 @@ fn wild(rng: &mut Rng, stage: &str) -> String {
                 _ => {
                     d.push_str(rng.pick(&SEMANTICS));
                     if rng.chance(2, 3) {
-                        d.push_str(&format!("[{}]", idx(rng)));
+                        let _ = write!(d, "[{}]", idx(rng));
                     }
                 }
             }
@@ -518,11 +521,7 @@ fn wild(rng: &mut Rng, stage: &str) -> String {
                 _ => format!("0x{:08x}", rng.next() as u32),
             });
         }
-        s.push_str(&format!(
-            "IMM[{}] {ty} {{{}}}\n",
-            idx(rng),
-            words.join(", ")
-        ));
+        let _ = writeln!(s, "IMM[{}] {ty} {{{}}}", idx(rng), words.join(", "));
     }
     let lines = rng.below(14);
     for n in 0..lines {
@@ -569,7 +568,7 @@ fn wild(rng: &mut Rng, stage: &str) -> String {
         s.push('\n');
     }
     if rng.chance(7, 8) {
-        s.push_str(&format!("  {lines}: END\n"));
+        let _ = writeln!(s, "  {lines}: END");
     }
     s
 }
@@ -734,7 +733,7 @@ fn show(acts: &[Act]) -> String {
             }
             other => format!("Act::{other:?}"),
         };
-        s.push_str(&format!("        {line},\n"));
+        let _ = writeln!(s, "        {line},");
     }
     s.push_str("    ]);");
     s
@@ -821,11 +820,13 @@ pub fn run(acts: &[Act]) {
 fn words(text: &[u8]) -> Vec<u32> {
     let mut b = text.to_vec();
     b.push(0);
-    while b.len() % 4 != 0 {
+    while !b.len().is_multiple_of(4) {
         b.push(0);
     }
-    b.chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect()
 }
 

@@ -254,7 +254,7 @@ fn string(body: &mut Vec<u8>, s: &[u8]) {
     body.extend_from_slice(&(s.len() as u32 + 1).to_le_bytes());
     body.extend_from_slice(s);
     body.push(0);
-    while body.len() % 4 != 0 {
+    while !body.len().is_multiple_of(4) {
         body.push(0);
     }
 }
@@ -366,7 +366,7 @@ impl Client {
         }
         let (mut stride, mut format) = (w * 4, rng.pick(&[0u32, 1, 1]));
         if rng.chance(1, 40) {
-            let odd = rng.interesting() as u32 as i64;
+            let odd = i64::from(rng.interesting() as u32);
             match rng.below(8) {
                 0 => offset = odd,
                 1 => w = odd,
@@ -518,7 +518,7 @@ impl Client {
             (K::Pool, 1) => {
                 let size = self.live[at].size;
                 let to = if rng.chance(1, 8) {
-                    rng.interesting() as u32 as i64
+                    i64::from(rng.interesting() as u32)
                 } else {
                     rng.pick(&[size, size * 2, size + 4096, size.max(4 << 20)])
                 };
@@ -556,7 +556,7 @@ impl Client {
                 msg(&mut b.bytes, id, 1, &words(&[t]));
                 return Some(());
             }
-            (K::Viewporter, _) | (K::DecoMgr, _) => {
+            (K::Viewporter | K::DecoMgr, _) => {
                 // A surface has one viewport and a window one decoration.
                 let (of, new) = if k == K::Viewporter {
                     (K::Surface, K::Viewport)

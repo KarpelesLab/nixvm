@@ -1660,10 +1660,9 @@ fn squashfs_seed() -> &'static [u8] {
         tar.extend(entry(b"big", b'0', b"", &vec![0x41; 300_000]));
         tar.extend([0u8; 2 * BLOCK]);
         let path = std::env::temp_dir().join(format!("nixvm-fuzz-squashfs-{}", std::process::id()));
-        FsToolMount::write_squashfs(&tar, &path).expect("a squashfs of a small root");
-        let bytes = std::fs::read(&path).expect("the squashfs written");
+        let made = FsToolMount::write_squashfs(&tar, &path).and_then(|()| std::fs::read(&path));
         let _ = std::fs::remove_file(&path);
-        bytes
+        made.expect("a squashfs of a small root")
     });
     &SEED
 }

@@ -54,6 +54,7 @@
 
 mod fuzz_common;
 
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -113,12 +114,16 @@ mod fake {
                 width: w,
                 height: h,
                 stride,
-                format: if generation % 2 == 0 {
+                format: if generation.is_multiple_of(2) {
                     PixelFormat::Rgba8888
                 } else {
                     PixelFormat::Bgrx8888
                 },
-                damage: if generation % 3 == 0 { &[] } else { &damage },
+                damage: if generation.is_multiple_of(3) {
+                    &[]
+                } else {
+                    &damage
+                },
             });
             Some(generation)
         }
@@ -528,7 +533,10 @@ fn some(rng: &mut Rng, max: u64) -> Vec<u8> {
 
 /// Steps, one a line, as a regression test's list.
 fn show<T: std::fmt::Debug>(steps: &[T]) -> String {
-    steps.iter().map(|s| format!("        {s:?},\n")).collect()
+    steps.iter().fold(String::new(), |mut out, s| {
+        let _ = writeln!(out, "        {s:?},");
+        out
+    })
 }
 
 // ---- the control socket ----------------------------------------------------------------
@@ -998,8 +1006,8 @@ mod names {
             } else {
                 {
                     let name = rng.pick(&NAMES);
-                    wire_name(rng, name, &mut m)
-                };
+                    wire_name(rng, name, &mut m);
+                }
             }
             let rtype = if rng.chance(1, 2) {
                 qtype
@@ -1015,14 +1023,14 @@ mod names {
                 28 => data.extend_from_slice(&host(rng.below(8) as u8, true)),
                 5 | 39 => {
                     let name = rng.pick(&NAMES);
-                    wire_name(rng, name, &mut data)
+                    wire_name(rng, name, &mut data);
                 }
                 64 | 65 => {
                     data.extend_from_slice(&(rng.below(3) as u16).to_be_bytes());
                     {
                         let name = rng.pick(&["", "cdn.test", "a.test", "evil.test"]);
-                        wire_name(rng, name, &mut data)
-                    };
+                        wire_name(rng, name, &mut data);
+                    }
                     for _ in 0..rng.below(4) {
                         let key = rng.pick(&[1u16, 3, 4, 6, 0, 5, 65535]);
                         let mut value = match key {
@@ -1095,7 +1103,7 @@ mod names {
                     let mut list = Vec::new();
                     for _ in 0..rng.range(1, 2) {
                         let name = rng.pick(&NAMES);
-                        list.push(if rng.chance(1, 16) { 1 } else { 0 });
+                        list.push(u8::from(rng.chance(1, 16)));
                         list.extend_from_slice(&lie16(rng, name.len()));
                         list.extend_from_slice(name.as_bytes());
                     }
@@ -1370,7 +1378,7 @@ mod names {
             .unwrap()
             .allow("*.up.test")
             .unwrap()
-            .allow_by_address(steps.len() % 2 == 0);
+            .allow_by_address(steps.len().is_multiple_of(2));
         let egress = list.wrap(Box::new(Backend(script.clone())));
         let mut conns: Vec<Option<Box<dyn HostConn>>> = Vec::new();
         let mut udp = egress.open_udp().ok();
@@ -1658,8 +1666,7 @@ mod packets {
         rng: &mut Rng,
         v6: bool,
         proto: u8,
-        src: &[u8],
-        dst: &[u8],
+        (src, dst): (&[u8], &[u8]),
         mut body: Vec<u8>,
         at: Option<usize>,
         good: bool,
@@ -1679,15 +1686,19 @@ mod packets {
             // Extension headers, now and then: hop-by-hop, a fragment.
             let mut next = proto;
             let mut ext = Vec::new();
-            if rng.chance(1, 16) {
-                ext.extend_from_slice(&[next, 0, 1, 4, 0, 0, 0, 0]);
-                next = 0;
-            } else if rng.chance(1, 16) {
-                let off: u16 = rng.pick(&[0, 1, 8, 0xfff9]);
-                ext.extend_from_slice(&[next, 0]);
-                ext.extend_from_slice(&off.to_be_bytes());
-                ext.extend_from_slice(&rng.bytes(4));
-                next = 44;
+            match rng.below(16) {
+                0 => {
+                    ext.extend_from_slice(&[next, 0, 1, 4, 0, 0, 0, 0]);
+                    next = 0;
+                }
+                1 => {
+                    let off: u16 = rng.pick(&[0, 1, 8, 0xfff9]);
+                    ext.extend_from_slice(&[next, 0]);
+                    ext.extend_from_slice(&off.to_be_bytes());
+                    ext.extend_from_slice(&rng.bytes(4));
+                    next = 44;
+                }
+                _ => {}
             }
             let len = if rng.chance(1, 32) {
                 rng.interesting() as u16
@@ -1763,7 +1774,7 @@ mod packets {
         }
         o.truncate(40);
         while o.len() % 4 != 0 {
-            o.push(if rng.chance(1, 8) { 0 } else { 1 });
+            o.push(u8::from(!rng.chance(1, 8)));
         }
         o
     }
@@ -1795,11 +1806,11 @@ mod packets {
                 }
                 m.extend_from_slice(&quoted);
                 if s.v6 {
-                    ip(rng, true, 58, &s.dst, &s.src, m, Some(2), good)
+                    ip(rng, true, 58, (&s.dst, &s.src), m, Some(2), good)
                 } else {
                     let c = fold(sum(&m, 0));
                     m[2..4].copy_from_slice(&c.to_be_bytes());
-                    ip(rng, false, 1, &s.dst, &s.src, m, None, good)
+                    ip(rng, false, 1, (&s.dst, &s.src), m, None, good)
                 }
             }
             (17, _) => {
@@ -1815,7 +1826,7 @@ mod packets {
                 u.extend_from_slice(&len.to_be_bytes());
                 u.extend_from_slice(&[0, 0]);
                 u.extend_from_slice(&data);
-                ip(rng, s.v6, 17, &s.dst, &s.src, u, Some(6), good)
+                ip(rng, s.v6, 17, (&s.dst, &s.src), u, Some(6), good)
             }
             (6, how) => {
                 let syn = s.flags & 0x02 != 0;
@@ -1870,7 +1881,7 @@ mod packets {
                 t.extend_from_slice(&[0, 0, 0, 0]);
                 t.extend_from_slice(&opts);
                 t.extend_from_slice(&data);
-                ip(rng, s.v6, 6, &s.dst, &s.src, t, Some(16), good)
+                ip(rng, s.v6, 6, (&s.dst, &s.src), t, Some(16), good)
             }
             _ => {
                 let mut p = s.head.clone();
@@ -1969,7 +1980,7 @@ mod packets {
                         58 => Some(2),
                         _ => None,
                     };
-                    let mut p = ip(rng, v6, proto, &src, &dst, body, at, true);
+                    let mut p = ip(rng, v6, proto, (&src, &dst), body, at, true);
                     if rng.chance(1, 4) {
                         mutate(rng, &mut p);
                     }
@@ -2308,6 +2319,12 @@ mod web {
         }
     }
 
+    /// A header line added to `head`.
+    fn header(head: &mut String, name: &str, value: impl std::fmt::Display) {
+        let _ = write!(head, "{name}: {value}");
+        head.push_str("\r\n");
+    }
+
     /// A response: a status, headers that say the truth about the body or
     /// don't, and the body.
     fn response(rng: &mut Rng, port: u16, total: u64) -> Vec<u8> {
@@ -2357,16 +2374,20 @@ mod web {
                 4 => format!("bytes {last}-{from}/{total}"),
                 _ => format!("bytes {}-{}/{}", n(rng, from), n(rng, last), n(rng, total)),
             };
-            head.push_str(&format!("Content-Range: {range}\r\n"));
+            header(&mut head, "Content-Range", &range);
         }
         if status == 416 {
-            head.push_str(&format!("Content-Range: bytes */{}\r\n", n(rng, 0)));
+            header(
+                &mut head,
+                "Content-Range",
+                format_args!("bytes */{}", n(rng, 0)),
+            );
         }
         let chunked = rng.chance(1, 10);
         if chunked {
             head.push_str("Transfer-Encoding: chunked\r\n");
         } else if !rng.chance(1, 8) {
-            head.push_str(&format!("Content-Length: {}\r\n", n(rng, body_len as u64)));
+            header(&mut head, "Content-Length", n(rng, body_len as u64));
         }
         if matches!(status, 301 | 302 | 307 | 308) {
             // Somewhere else: only ever by address (a name would be
@@ -2385,7 +2406,7 @@ mod web {
                 10 => format!("https://127.0.0.1:{port}/tls"),
                 _ => format!("http://127.0.0.1:{port}/dir/next.img"),
             };
-            head.push_str(&format!("Location: {to}\r\n"));
+            header(&mut head, "Location", &to);
         }
         if matches!(status, 429 | 503) {
             // (Never a wait: this is not a test of sleeping.)
@@ -2597,7 +2618,7 @@ fn update_text() {
                         let sep = rng.pick(&["  ", " *", "\t", " ", ""]);
                         let file = rng.pick(&["nixvm-v1.2.3-linux-x86_64.tar.gz", "other", ""]);
                         let end = rng.pick(&["\n", "\r\n", ""]);
-                        sums.push_str(&format!("{hash}{sep}{file}{end}"));
+                        sums.push_str(&[hash.as_str(), sep, file, end].concat());
                     }
                     sums
                 }

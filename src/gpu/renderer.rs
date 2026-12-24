@@ -2744,18 +2744,16 @@ impl Renderer {
                     },
                 ..
             }) = self.resources.get_mut(&dst)
-            {
-                if let Some(end) = (dx as usize)
+                && let Some(end) = (dx as usize)
                     .checked_add(data.len())
                     .filter(|end| *end <= shadow.len())
-                {
-                    *version += 1;
-                    shadow[dx as usize..end].copy_from_slice(&data);
-                    let b = *b;
-                    self.backend.bind_buffer(gl::COPY_WRITE_BUFFER, b);
-                    self.backend
-                        .buffer_sub_data(gl::COPY_WRITE_BUFFER, dx as usize, &data);
-                }
+            {
+                *version += 1;
+                shadow[dx as usize..end].copy_from_slice(&data);
+                let b = *b;
+                self.backend.bind_buffer(gl::COPY_WRITE_BUFFER, b);
+                self.backend
+                    .buffer_sub_data(gl::COPY_WRITE_BUFFER, dx as usize, &data);
             }
             return;
         }

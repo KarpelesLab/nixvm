@@ -114,9 +114,17 @@ struct Wayland {
     /// The X server the guest is too, where it is one: its first client
     /// is then Xwayland's connection to the compositor.
     x: Option<XServer>,
-    x_connected: bool,
-    x_gone: bool,
+    x_conn: XConn,
     reach: Arc<Mutex<Reach>>,
+}
+
+/// Xwayland's connection to the compositor: not made yet, made, or ended
+/// by the compositor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XConn {
+    Unmade,
+    Made,
+    Gone,
 }
 
 /// Where a guest that is an Xwayland has the X server's end of the window
@@ -221,7 +229,7 @@ impl XServer {
             let mut m = vec![0u8; 32];
             // Replies first, and now and then later.
             if self.replies < Self::ORDERED || rng.chance(1, 3) {
-                m[0] = if rng.chance(1, 12) { 0 } else { 1 };
+                m[0] = u8::from(!rng.chance(1, 12));
                 m[1] = rng.pick(&[0u8, 8, 8, 16, 32, 32, 3]);
                 m[2..4].copy_from_slice(&self.seq.to_le_bytes());
                 // (In order while the manager starts; then some are
@@ -309,8 +317,7 @@ impl Wayland {
             dead: Vec::new(),
             gpu,
             x: (devices == Devices::X11).then(XServer::default),
-            x_connected: false,
-            x_gone: false,
+            x_conn: XConn::Unmade,
             reach,
         }
     }
@@ -399,7 +406,8 @@ impl Wayland {
             // Xwayland's: the connection it was started with, which is
             // not made again.
             self.clients[0].xwl = true;
-            if !std::mem::replace(&mut self.x_connected, true) {
+            if self.x_conn == XConn::Unmade {
+                self.x_conn = XConn::Made;
                 self.plan("Dup3", [X_WAYLAND, CONN_FD, 0, 0, 0, 0], Vec::new());
                 let hello = self.clients[0].hello();
                 self.send(0, &hello, &[]);
@@ -469,10 +477,12 @@ impl Script for Wayland {
                 self.connect(i);
             }
         }
-        if let Some((i, n)) = self.read.take() {
-            if (n as i64) >= 0 && self.ended(n, mem) && !self.dead.contains(&i) {
-                self.dead.push(i);
-            }
+        if let Some((i, n)) = self.read.take()
+            && (n as i64) >= 0
+            && self.ended(n, mem)
+            && !self.dead.contains(&i)
+        {
+            self.dead.push(i);
         }
         // (Until something is planned: Xwayland's connection, once the
         // compositor has ended it, is not made again.)
@@ -480,9 +490,11 @@ impl Script for Wayland {
             let i = self.rng.below(self.clients.len() as u64) as usize;
             if let Some(i) = self.dead.pop() {
                 self.reach.lock().unwrap().refused += 1;
-                self.x_gone |= i == 0 && self.x.is_some();
+                if i == 0 && self.x.is_some() {
+                    self.x_conn = XConn::Gone;
+                }
                 self.connect(i);
-            } else if i == 0 && self.x_gone && !self.rng.chance(1, 8) {
+            } else if i == 0 && self.x_conn == XConn::Gone && !self.rng.chance(1, 8) {
                 // (Mostly nothing more on a connection that is gone.)
             } else if self.x.is_some() && self.rng.chance(1, 3) {
                 // The X server: says something to the window manager, or

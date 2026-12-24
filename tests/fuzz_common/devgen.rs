@@ -1263,8 +1263,8 @@ fn pty(rng: &mut Rng, fd: u64, base: u64) -> Call {
                 a.w(4 * i, rng.pick(of));
             }
             a.b[16] = rng.pick(&[0, 0, 1, 255]);
-            for i in 17..36 {
-                a.b[i] = rng.pick(&[0, 1, 3, 4, 0x7f, 0x15, 0x11, 0x13, 255]);
+            for b in &mut a.b[17..36] {
+                *b = rng.pick(&[0, 1, 3, 4, 0x7f, 0x15, 0x11, 0x13, 255]);
             }
             a.w(36, odd(rng));
             a.w(40, odd(rng));
@@ -1635,7 +1635,7 @@ pub fn host_act(consoles: &[Console], args: [u64; 6]) {
         }
         _ => {
             let n = (a as usize).min(1 << 16);
-            if args[0] % 2 == 0 {
+            if args[0].is_multiple_of(2) {
                 if let Some(out) = &c.audio_out {
                     let mut buf = vec![0u8; n];
                     let got = out.read(&mut buf);
