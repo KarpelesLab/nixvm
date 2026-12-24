@@ -89,7 +89,7 @@ What doesn't run yet, and why:
 | Exceptions | a fault told to a port before it is a signal (see *Exceptions as Mach messages*): `task_set_exception_ports`/`_get_`/`_swap_`, the same of a thread, `task_register_hardened_exception_handler`, `thread_adopt_exception_handler`; `EXC_BAD_ACCESS`, `EXC_BAD_INSTRUCTION`, `EXC_ARITHMETIC` and `EXC_BREAKPOINT` as `exception_raise`, `_state`, `_state_identity` (`exc`, and `mach_exc` with 64-bit codes) and `mach_exc`'s two identity-protected messages, to the thread's handler, then the task's, then as the signal (`exception.rs`) |
 | Platform calls | `thread_set_tsd_base` (`TPIDRRO_EL0`), cache maintenance |
 | Tested by | `tests/darwin.rs`: a static `LC_UNIXTHREAD` program and an `LC_MAIN` program run through a stand-in dyld (`tests/darwin/dyld.S`), built at test time with `clang -target arm64-apple-macos13` + `ld64.lld`, checking each call's result, one line each (over 200); `NIXVM_DARWIN_ROOT=<root>` runs real tools (file tools, `ps`, `lsof`, `sysctl`, `stty` and an interactive `zsh` on a pty among them) and shell pipelines, and on a Mac (`/`) `tests/darwin/threads.c`, `signals.c`, `procs.c`, `ports.c`, `events.c` and `netsrc.c` (libdispatch's sources on sockets, `getifaddrs`, `getaddrinfo`); `tests/darwin/sockets.c` makes each socket call on arm64 and x86-64 (over 100 lines); on a real root `nc`, `rsync`, `ifconfig`, `curl` and `tests/darwin/sockets.py` run on loopback with no network, and with `NIXVM_NET=host` `getaddrinfo`, `curl` and `git ls-remote` reach the internet |
-| Not yet | vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), a CPU usage limit (`process_policy`), `__semwait_signal` on a mutex, `psynch_rw_unlock2` and the long-read, yielding-write, upgrade and downgrade calls XNU keeps as stubs, workqueue narrowing and idle-thread timeouts, cooperative workqueues, setting a creation time, cloning a directory's tree, `F_SETLKWTIMEOUT`, `proc_info`'s socket flavours, the Mach exceptions nothing raises (`EXC_CRASH` and corpses, `EXC_GUARD`, `EXC_RESOURCE`, `EXC_SOFTWARE`, `EXC_SYSCALL`; a failed pointer authentication, a misaligned access and floating-point traps are signals only), host exception ports, thread state told signed to an arm64e handler (JavaScriptCore's WebAssembly fault handler wants the pc signed and declines), raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, `mach_vm_remap` into another task than the caller, `mach_vm_allocate` in another task, debug registers through `thread_set_state` |
+| Not yet | vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), a CPU usage limit (`process_policy`), `__semwait_signal` on a mutex, `psynch_rw_unlock2` and the long-read, yielding-write, upgrade and downgrade calls XNU keeps as stubs, workqueue narrowing and idle-thread timeouts, cooperative workqueues, setting a creation time, cloning a directory's tree, `F_SETLKWTIMEOUT`, `proc_info`'s socket flavours, the Mach exceptions nothing raises (`EXC_CRASH` and corpses, `EXC_GUARD`, `EXC_RESOURCE`, `EXC_SOFTWARE`, `EXC_SYSCALL`; a failed pointer authentication, a misaligned access and floating-point traps are signals only), host exception ports, signal frames' thread state signed (told plain, which libSystem's accessors take), `thread_convert_thread_state`, raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, `mach_vm_remap` into another task than the caller, `mach_vm_allocate` in another task, debug registers through `thread_set_state` |
 
 Run one:
 
@@ -575,13 +575,30 @@ profiler and a debugger ask of a task that may not be their own.
   `ARM_EXCEPTION_STATE64` (the last fault), `ARM_DEBUG_STATE64` (reads as
   zeros; setting a breakpoint or watchpoint register is
   `KERN_NOT_SUPPORTED`); x86-64 `x86_THREAD_STATE64` (and `x86_THREAD_STATE`),
-  `x86_FLOAT_STATE64`, `x86_EXCEPTION_STATE64`. On arm64e the state is told
-  as a signal frame's is here: plain pointers with
-  `__DARWIN_ARM_THREAD_STATE64_FLAGS_NO_PTRAUTH`, which the SDK's accessor
-  macros understand; a state given back with signed `pc`, `lr`, `sp` and
-  `fp` has their signatures stripped, not checked (XNU signs with a
-  per-thread diversifier and refuses a bad signature). Only the user's
-  flags of `cpsr`/`rflags` can be set.
+  `x86_FLOAT_STATE64`, `x86_EXCEPTION_STATE64`. Only the user's flags of
+  `cpsr`/`rflags` can be set.
+- **Signed state** (`thread_state.rs`). The state of a thread that
+  authenticates every pointer (an arm64e task's) is told as XNU's
+  `machine_thread_state_convert_to_user` tells it: `pc` and `lr` signed
+  with the A instruction key and `sp` and `fp` with the A data key, each
+  against its name's discriminator (`ptrauth_string_discriminator("pc")`:
+  0x7481, `"lr"` 0x77d3, `"sp"` 0xcbed, `"fp"` 0x4517), null left null,
+  the flags `KERNEL_SIGNED_PC | KERNEL_SIGNED_LR`; an `lr` that already
+  holds a return address signed with the thread's own B key goes as it
+  is, with `IB_SIGNED_LR`. That is the form libSystem's accessors
+  (`arm_thread_state64_get_pc`, `…_set_pc_fptr`) authenticate and sign.
+  A state set is authenticated the same way
+  (`machine_thread_state_convert_from_user`): a pointer whose code isn't
+  the key's is poisoned as `AUT*` poisons one (XNU's `ml_poison_ptr`), so
+  the thread faults when it uses it, and `NO_PTRAUTH` in the flags is not
+  believed. The codes are the CPU's own (`vcpu::pac_sign`: rsemu's QARMA5,
+  or the Mac's cores computing theirs), made with the thread's keys. A
+  caller that authenticates nothing itself (an arm64 program) is told the
+  state plain with `NO_PTRAUTH`, as XNU tells it, and may not set it
+  (`KERN_PROTECTION_FAILURE`). A thread without the keys (an arm64 task's)
+  has its state told plain; set with `NO_PTRAUTH` it is taken as it is,
+  without it the codes are stripped, not checked.
+  `thread_convert_thread_state` is not there.
 - **Suspending.** A suspended thread (`thread_suspend`, or its task's
   `task_suspend`) is passed over by the schedulers, as a frozen cgroup's
   task is, until it is resumed; `SIGKILL` still reaches it. A task
@@ -756,9 +773,19 @@ that mends its own faults register for.
   handler for no more than that (`thread_adopt_exception_handler`:
   `KERN_DENIED` for another port, more types, or before anything is
   registered). Of such a handler's answer only where the thread goes on is
-  taken, as on XNU. XNU has that address signed with the key; here thread
-  state is told unsigned (`NO_PTRAUTH`), and the address is taken
-  whichever way it comes.
+  taken, as on XNU.
+- **Signed state.** A thread that authenticates its pointers has the
+  state in the message signed (see *Signed state* under *Tasks and
+  threads through their ports*), with a random diversifier in its flags'
+  top byte (XNU's `pac_replace_ptrs_user`, on by default). Of the answer,
+  a `pc` or `lr` still marked as the kernel's is not taken — the thread's
+  own stays — so a handler moves the thread by signing the address
+  itself: with the A instruction key against the diversifier blended with
+  the name's discriminator, the mark cleared, which is what
+  `arm_thread_state64_set_pc_fptr` does. A hardened handler told the
+  task's identity (`EXCEPTION_STATE_IDENTITY_PROTECTED`) signs against
+  the key it registered instead, as on XNU. An address signed otherwise
+  is poisoned, and the thread faults there.
 - **Who is told.** A handler may outlast its right to look into the task
   (it is inherited, and kept by a new program), so each records who
   registered it, and is passed over unless that process is the task
@@ -767,11 +794,10 @@ that mends its own faults register for.
   taken only from a process that may reach the thread.
 - **Real programs.** JavaScriptCore registers a hardened handler when it
   starts and has every thread adopt it; refused, it ends at once — so
-  `jsc` (and what embeds it) runs now. Its WebAssembly bounds checks by
-  fault do not: on arm64e it wants the thread state's pc signed, finds it
-  unsigned, and declines the exception, which then is the signal. Signing
-  needs the CPU's own algorithm (on HVF the host's, which only the CPU
-  computes): a later piece of work with the CPU back ends.
+  `jsc` (and what embeds it) runs. Its WebAssembly bounds checks by fault
+  work too: a load past the end of a module's memory faults, the handler
+  reads the signed state, answers with a pc signed against its key, and
+  the script catches `WebAssembly.RuntimeError`.
 
 ### Threads, waits and libdispatch
 
@@ -1174,9 +1200,9 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
    ports (state, suspension, another task's memory), and exceptions as
    messages to a thread's or task's handler, hardened handlers included.
    Queues have limits, and ports, names and messages in transit are
-   charged to the VM's kernel-memory limit. Remaining work includes thread
-   state signed for arm64e handlers, vouchers, fileports and the host's
-   statistics.
+   charged to the VM's kernel-memory limit. Thread state is signed for
+   arm64e threads, and the host port tells the VM's statistics. Remaining
+   work includes vouchers and fileports.
 3. *(done, round 3)* **Threads and dispatch**: `bsdthread_*`, ulocks,
    psynch condition variables, semaphores, the workqueue, `kevent_qos`,
    `kevent_id` workloops; psynch mutexes and read/write locks since.
@@ -1341,6 +1367,14 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   key, the others kept), the feature sysctls and the commpage, and a
   failed authentication caught as `SIGBUS` and uncaught; and `probe.c`
   built as arm64e, which must say line for line what it says as arm64.
+  `tstate.c` (`thread_state_is_signed_for_arm64e_on_rsemu`), as arm64e
+  and as arm64: the thread's own state through its port, each pointer
+  checked against what the `PAC*` instructions sign (or plain, with
+  `NO_PTRAUTH`); a forked child stopped and sent elsewhere by a state
+  whose pc the program signed; one sent by a pc nothing signed, which the
+  arm64e child dies of and the arm64 one follows; then `excport.c`, whose
+  handler answers the signed state it was told with a pc signed against
+  the diversifier in its flags.
   `ld64.lld` links arm64e code but writes a plain arm64 CPU subtype and
   refuses authenticated pointers in data
   (`ARM64_RELOC_AUTHENTICATED_POINTER`), so the test sets the subtype and
@@ -1415,7 +1449,9 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   in shared memory, by two processes) as arm64e and as arm64;
   `a_macos_root_runs_javascriptcore` runs a script in
   `jsc`, which needs its hardened exception handler registered and
-  adopted. `macos_roots_boot_at_the_same_time` boots four VMs on the root
+  adopted, and a WebAssembly module whose load out of bounds is a fault
+  that handler turns into an error the script catches (the thread's state
+  told signed, the answer's pc signed against the handler's key). `macos_roots_boot_at_the_same_time` boots four VMs on the root
   at once, several times over; the real-root tests run in parallel like
   any others.
 

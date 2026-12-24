@@ -33,9 +33,14 @@
 //! (`task_register_hardened_exception_handler`: once); its threads then
 //! take it as their handler (`thread_adopt_exception_handler`) for no more
 //! than that. Such a handler's answer changes where the thread goes on and
-//! nothing else of its state, as on XNU. (XNU has the answer's address
-//! signed with the key registered; here thread state is told unsigned, and
-//! the address is taken whichever way it comes.)
+//! nothing else of its state, as on XNU.
+//!
+//! **Signed state.** A thread that authenticates its pointers (an arm64e
+//! task's) has the state in its message signed, a random diversifier in
+//! the flags ([`thread_state::Signing`]); of the answer, a `pc` or `lr`
+//! still marked as the kernel's is not taken, and one the handler made is
+//! authenticated against that diversifier — or, for a hardened handler
+//! told the task's identity, against the key it registered.
 //!
 //! **Who is told.** A task inherits its parent's handlers at `fork`, and
 //! keeps them across `exec`, as on XNU; so a handler may outlast its right
@@ -171,6 +176,9 @@ struct Action {
     /// The task's hardened handler, adopted: its answer moves the thread
     /// and changes nothing else.
     hardened: bool,
+    /// The key a hardened handler was registered with: what the address
+    /// it answers with is signed against (see [`thread_state::Signing`]).
+    key: u32,
 }
 
 /// A task's hardened handler (`task_register_hardened_exception_handler`):
@@ -178,6 +186,7 @@ struct Action {
 #[derive(Debug)]
 struct Hardened {
     port: Option<Arc<Port>>,
+    key: u32,
     mask: u32,
     behavior: u32,
     flavor: u32,
@@ -308,6 +317,10 @@ pub(super) struct Token {
     /// The message sent, and what of its reply's state is the thread's.
     msg: i32,
     apply: Apply,
+    /// What the reply's `pc` and `lr` are signed against when the handler
+    /// made them (a thread that authenticates its pointers): the
+    /// diversifier the state was told with, or a hardened handler's key.
+    diversifier: u32,
     done: AtomicBool,
 }
 
@@ -512,8 +525,25 @@ impl Kernel {
                 data.extend_from_slice(&(c as u32).to_le_bytes());
             }
         }
+        // A thread that authenticates its pointers has its state told
+        // signed, with a diversifier of the moment in its flags (XNU's
+        // `pac_replace_ptrs_user`): what its handler signs a new `pc`
+        // against — but a hardened handler told the task's identity, which
+        // signs against the key it registered.
+        let told = thread_state::diversifier();
+        let diversifier = if a.hardened && kind == STATE_IDENTITY_PROTECTED {
+            a.key
+        } else {
+            told
+        };
         if with_state {
-            let Ok(state) = thread_state::get(self.arch, vcpu, a.flavor, Where::User, d.fault)
+            let signing = thread_state::Pac::of(vcpu).map(|pac| thread_state::Signing {
+                pac,
+                diversifier: told,
+                user_only: true,
+            });
+            let Ok(state) =
+                thread_state::get(self.arch, vcpu, a.flavor, Where::User, d.fault, signing)
             else {
                 return false;
             };
@@ -534,6 +564,7 @@ impl Kernel {
                 (true, false) => Apply::State,
                 (true, true) => Apply::Pc,
             },
+            diversifier,
             done: AtomicBool::new(false),
         });
         let mut k = Kmsg::new(id, data, 0);
@@ -596,7 +627,8 @@ impl Kernel {
                 } else {
                     let words: Vec<u32> = (0..n).map(|i| arg(req, 3 + i)).collect();
                     let pc = token.apply == Apply::Pc;
-                    self.darwin_exception_state(cx, token.tid, flavor, &words, pc)
+                    let div = token.diversifier;
+                    self.darwin_exception_state(cx, token.tid, flavor, &words, pc, div)
                 }
             };
         }
@@ -612,8 +644,9 @@ impl Kernel {
     }
 
     /// The state a handler's reply gives thread `tid` (`pc`: of it, only
-    /// where the thread goes on): its `kern_return_t`. Only a process that
-    /// may reach the thread sets its registers.
+    /// where the thread goes on; `diversifier`: what the handler signs
+    /// against): its `kern_return_t`. Only a process that may reach the
+    /// thread sets its registers.
     fn darwin_exception_state(
         &self,
         cx: &ServiceCtx,
@@ -621,6 +654,7 @@ impl Kernel {
         flavor: u32,
         w: &[u32],
         pc: bool,
+        diversifier: u32,
     ) -> i32 {
         let mut sh = self.shared.lock().unwrap();
         let Some(i) = sh.procs.iter().position(|p| {
@@ -633,15 +667,22 @@ impl Kernel {
             return KERN_FAILURE;
         }
         let p = sh.procs[i].as_mut().unwrap();
-        match p.vcpu.as_mut().filter(|_| !p.info.in_flight) {
-            Some(v) if pc => thread_state::set_pc(self.arch, v.as_mut(), flavor, w)
-                .err()
-                .unwrap_or(0),
-            Some(v) => thread_state::set(self.arch, v.as_mut(), flavor, w)
-                .err()
-                .unwrap_or(0),
-            None => KERN_FAILURE,
-        }
+        let Some(v) = p.vcpu.as_mut().filter(|_| !p.info.in_flight) else {
+            return KERN_FAILURE;
+        };
+        // Of a `pc` and `lr` still marked as the kernel's, the thread's
+        // own stay: a handler changes them by signing its own.
+        let signing = thread_state::Pac::of(v.as_ref()).map(|pac| thread_state::Signing {
+            pac,
+            diversifier,
+            user_only: true,
+        });
+        let set = if pc {
+            thread_state::set_pc(self.arch, v.as_mut(), flavor, w, signing)
+        } else {
+            thread_state::set(self.arch, v.as_mut(), flavor, w, signing)
+        };
+        set.err().unwrap_or(0)
     }
 
     /// `task_set_exception_ports`, `task_get_exception_ports` and
@@ -685,6 +726,7 @@ impl Kernel {
                     flavor,
                     owner: self.darwin_exception_owner(cx),
                     hardened: false,
+                    key: 0,
                 })
             })
         } else {
@@ -782,7 +824,7 @@ impl Kernel {
         let fault = thread_state::Fault::default();
         if flavor != 0
             && flavor != thread_state::none(self.arch)
-            && thread_state::get(self.arch, vcpu, flavor, Where::InCall, fault).is_err()
+            && thread_state::get(self.arch, vcpu, flavor, Where::InCall, fault, None).is_err()
         {
             // (XNU's flavours are below 32: one of them not told here is
             // refused too, and noted.)
@@ -831,9 +873,8 @@ impl Kernel {
             return Reply::err(id, KERN_INVALID_ARGUMENT);
         }
         // The key is a diversifier: the top byte of a thread state's
-        // flags, and not none (as macOS 27 has it; nothing is signed with
-        // it here).
-        if key & 0xff00_0000 == 0 {
+        // flags, and not none (as macOS 27 has it).
+        if key & thread_state::TS_DIVERSIFIER == 0 {
             return Reply::err(id, KERN_INVALID_ARGUMENT);
         }
         if let Err(e) = self.darwin_exception_valid(mask, port.is_some(), behavior, flavor, vcpu) {
@@ -848,6 +889,7 @@ impl Kernel {
         }
         t.hardened = Some(Hardened {
             port,
+            key,
             mask,
             behavior,
             flavor,
@@ -889,7 +931,7 @@ impl Kernel {
         let Some(thread) = thread else {
             return denied;
         };
-        {
+        let key = {
             let t = task.lock().unwrap();
             let Some(h) = t.hardened.as_ref() else {
                 return denied;
@@ -904,7 +946,8 @@ impl Kernel {
             {
                 return denied;
             }
-        }
+            h.key
+        };
         let action = right.map(|right| {
             Arc::new(Action {
                 right,
@@ -912,6 +955,7 @@ impl Kernel {
                 flavor,
                 owner: self.darwin_exception_owner(cx),
                 hardened: true,
+                key,
             })
         });
         thread.lock().unwrap().set(mask, action.as_ref());
@@ -955,6 +999,7 @@ mod tests {
                 capable: false,
             },
             hardened: false,
+            key: 0,
         })
     }
 
@@ -1020,6 +1065,7 @@ mod tests {
             tid: 1,
             msg: MACH_EXC,
             apply: Apply::Nothing,
+            diversifier: 0,
             done: AtomicBool::new(false),
         };
         drop(token);
@@ -1031,6 +1077,7 @@ mod tests {
             tid: 1,
             msg: MACH_EXC,
             apply: Apply::Nothing,
+            diversifier: 0,
             done: AtomicBool::new(false),
         });
         assert!(!w.waiting());

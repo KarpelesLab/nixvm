@@ -1095,6 +1095,9 @@ impl Kernel {
             }
             3603 | 3604 | 3612 => {
                 let arch = self.arch;
+                // Whether who asks authenticates its own pointers, and so
+                // can use a state signed with such a thread's keys.
+                let asker = thread_state::Pac::of(vcpu);
                 let (info, target, at): (&mut ProcInfo, &mut dyn Vcpu, Where) = match slot {
                     None => (&mut cx.cur, vcpu, Where::InCall),
                     Some(i) => {
@@ -1114,7 +1117,12 @@ impl Kernel {
                 match id {
                     3603 => {
                         // thread_get_state(flavor, count)
-                        match thread_state::get(arch, target, arg(req, 0), at, fault) {
+                        // (Signed for a thread that authenticates its
+                        // pointers, told to a caller that does too.)
+                        let signing = asker
+                            .and(thread_state::Pac::of(target))
+                            .map(thread_state::Signing::plain);
+                        match thread_state::get(arch, target, arg(req, 0), at, fault, signing) {
                             Ok(w) if w.len() > arg(req, 1) as usize => {
                                 Reply::err(id, KERN_INVALID_ARGUMENT)
                             }
@@ -1132,7 +1140,14 @@ impl Kernel {
                         if req.data.len() < 8 + 8 + 4 * n {
                             return Some(Reply::err(id, KERN_INVALID_ARGUMENT));
                         }
-                        match thread_state::set(arch, target, arg(req, 0), &w) {
+                        // A caller that authenticates nothing doesn't set
+                        // the state of a thread that does.
+                        let signing =
+                            thread_state::Pac::of(target).map(thread_state::Signing::plain);
+                        if signing.is_some() && asker.is_none() {
+                            return Some(Reply::err(id, KERN_PROTECTION_FAILURE));
+                        }
+                        match thread_state::set(arch, target, arg(req, 0), &w, signing) {
                             Ok(()) => {
                                 if at == Where::User && info.retry_pc.is_some() {
                                     // It was waiting in a call: it goes on

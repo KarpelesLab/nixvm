@@ -8,7 +8,10 @@
 //! an arm64e program, and an arm64 one behind an arm64e and an arm64
 //! `dyld`), with a synthetic shared cache whose authenticated pointers the
 //! kernel signs; `probe.c` is run as arm64e and must say what it says as
-//! arm64.
+//! arm64. `tstate.c` reads and sets thread state, signed for an arm64e
+//! thread and plain for another, and `excport.c` — the exception messages
+//! of tests/darwin.rs — answers as arm64e with the state it was told
+//! signed.
 //!
 //! The programs are built when the test runs, as tests/darwin.rs builds its
 //! own. `ld64.lld` (LLVM 20) links arm64e code but leaves the image's CPU
@@ -376,6 +379,75 @@ fn the_probe_runs_as_arm64e_on_rsemu() {
         assert_eq!(a, b, "arm64 and arm64e disagree");
     }
     assert_eq!(plain.lines().count(), signed.lines().count());
+}
+
+/// A root with `/bin/tstate` and `/bin/excport` behind the stand-in dyld:
+/// arm64e all three, or arm64.
+fn state_root(clang: &Path, ld: &Path, dir: &Path, name: &str, e: bool) -> PathBuf {
+    let root = dir.join(name);
+    for d in ["bin", "usr/lib"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let mut dyld = thread_image(7, 0, &assemble(clang, "dyld.S", dir));
+    if e {
+        set_arm64e(&mut dyld);
+    }
+    std::fs::write(root.join("usr/lib/dyld"), dyld).unwrap();
+    for name in ["tstate", "excport"] {
+        let out = root.join("bin").join(name);
+        program(clang, ld, dir, &format!("{name}.c"), e, e, &out);
+    }
+    root
+}
+
+/// A thread's registers through its port and in an exception message:
+/// signed for a thread that authenticates its pointers (an arm64e
+/// program's) as XNU signs them, and authenticated when they are set;
+/// plain for one that doesn't.
+#[test]
+fn thread_state_is_signed_for_arm64e_on_rsemu() {
+    let Some((clang, ld)) = toolchain() else {
+        return;
+    };
+    let dir = TempDir::new("arm64e-state");
+    if let Err(why) = targets_arm64e(&clang, &dir.0) {
+        eprintln!(
+            "{} can't build arm64e objects ({why}); skipping the arm64e thread state",
+            clang.display()
+        );
+        return;
+    }
+    // (The flags: the kernel signed pc and lr, 4 | 8; or nothing is
+    // signed, 1. A pc nothing signed is one a thread with keys faults at.)
+    for (mode, e, flags, unsigned) in [("arm64e", true, 12, 1000), ("arm64", false, 1, 78)] {
+        let root = state_root(&clang, &ld, &dir.0, mode, e);
+        let (code, out, err) = boot(&root, &["/bin/tstate"]);
+        eprintln!("--- {mode}\n{out}{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        for w in [
+            "own=1".to_string(),
+            format!("own_flags={flags}"),
+            "own_sealed=1".into(),
+            "other=1".into(),
+            format!("other_flags={flags}"),
+            "other_sealed=1".into(),
+            "set=0".into(),
+            "sent_exit=77".into(),
+            "set_unsigned=0".into(),
+            format!("unsigned_exit={unsigned}"),
+            "done".into(),
+        ] {
+            assert!(
+                lines.contains(&w.as_str()),
+                "{mode}: missing `{w}` in:\n{out}\nstderr: {err}"
+            );
+        }
+        assert_eq!(code, 0, "{mode}: {out}{err}");
+        // The exception messages, their state told and answered signed.
+        let (code, out, err) = boot(&root, &["/bin/excport"]);
+        eprintln!("--- {mode} excport\n{out}{err}");
+        super::check_excport_lines(code, &out, &err);
+    }
 }
 
 /// Run one of tests/darwin.rs's real-root tests with its guests on rsemu's

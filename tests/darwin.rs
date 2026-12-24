@@ -1652,7 +1652,10 @@ fn a_macos_root_tells_the_machines_state() {
 /// each thread adopt it (`task_register_hardened_exception_handler`,
 /// `thread_adopt_exception_handler`), and ends at once where either is
 /// refused. It then runs a script, a loop hot enough for its compilers
-/// included.
+/// included, and a WebAssembly module whose load past the end of its
+/// memory is a fault: the handler is told the thread's state signed (the
+/// program is arm64e) and answers with a pc it signed against the key it
+/// registered, and the script catches the error.
 #[test]
 fn a_macos_root_runs_javascriptcore() {
     let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
@@ -1674,6 +1677,24 @@ fn a_macos_root_runs_javascriptcore() {
         out.trim(),
         r#"42 1,2,3 {"a":1} 8999994 1 true"#,
         "jsc: {err}"
+    );
+    // (module (memory 1) (func (export "load") (param i32) (result i32)
+    //   local.get 0 i32.load))
+    let wasm = "const m = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, \
+                1, 6, 1, 96, 1, 127, 1, 127, 3, 2, 1, 0, 5, 3, 1, 0, 1, \
+                7, 8, 1, 4, 108, 111, 97, 100, 0, 0, 10, 9, 1, 7, 0, 32, 0, 40, 2, 0, 11])); \
+                const load = new WebAssembly.Instance(m).exports.load; let s = 0; \
+                for (let i = 0; i < 200000; i++) s += load(8); \
+                for (const at of [0x7ffffff0, 70000]) { \
+                try { load(at); print('no trap'); } \
+                catch (e) { print(e instanceof WebAssembly.RuntimeError, e.message.slice(0, 27)); } } \
+                print(s, load(4))";
+    let (code, out, err) = boot_with(root, &[jsc, "-e", wasm], 1 << 30);
+    assert_eq!(code, 0, "jsc, WebAssembly: {out}{err}");
+    assert_eq!(
+        out.trim(),
+        "true Out of bounds memory access\ntrue Out of bounds memory access\n0 0",
+        "jsc, WebAssembly: {err}"
     );
 }
 

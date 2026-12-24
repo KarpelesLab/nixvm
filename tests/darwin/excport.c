@@ -8,7 +8,8 @@
 // inherits the handler, writes where nothing is mapped, and waits while
 // its parent reads the message — the exception, its codes, the child's
 // ports and registers — and answers with new registers (the child goes on
-// from them), or refuses (the child dies of the signal). A breakpoint is
+// from them; told signed, as an arm64e thread's are, they are answered
+// signed), or refuses (the child dies of the signal). A breakpoint is
 // answered through the thread's port instead. A handler that is taken
 // away, or whose port is dead, is none. Then the identity-protected
 // behaviour (the thread's ID and a token for the task in place of their
@@ -52,6 +53,27 @@ __asm__(".text\n"
 
 // ARM_THREAD_STATE64: x0 to x28, fp, lr, sp, pc, cpsr and flags.
 enum { THREAD_STATE = 6, STATE_WORDS = 68, REG_ARG = 0, REG_SP = 31, REG_PC = 32, PAGE = 0x4000 };
+
+// A code address without its authentication code, and one signed with the
+// A instruction key against `mod` (instructions that do nothing on a CPU,
+// or in a task, without the keys).
+u64 plain_code(u64 p);
+u64 sign_code(u64 p, u64 mod);
+__asm__(".text\n"
+        ".p2align 2\n"
+        ".globl _plain_code, _sign_code\n"
+        "_plain_code:\n"
+        "    mov x9, x30\n"
+        "    mov x30, x0\n"
+        "    xpaclri\n"
+        "    mov x0, x30\n"
+        "    ret x9\n"
+        "_sign_code:\n"
+        "    mov x17, x0\n"
+        "    mov x16, x1\n"
+        "    pacia1716\n"
+        "    mov x0, x17\n"
+        "    ret\n");
 #else
 // The class in the number's top byte, the arguments in rdi, rsi, rdx, r10,
 // r8, r9 and the seventh on the stack above a return address.
@@ -181,6 +203,32 @@ static i64 rpc(u32 port, i32 id, u32 words, int complex) {
 
 
 static volatile u64 nowhere = 0x10;
+
+// Where the thread goes on, in the state at `m.w[at]`. A state told signed
+// (an arm64e thread's) takes an address signed as libsystem's
+// `arm_thread_state64_set_pc_fptr` signs one: with the A instruction key,
+// against "pc" blended with the diversifier in the state's flags, and
+// marked as no longer the kernel's.
+static void set_pc(int at, u64 where) {
+#if defined(__aarch64__)
+    u32 *flags = &m.w[at + 67];
+    where = plain_code(where);
+    if (!(*flags & 1 /* NO_PTRAUTH */)) {
+        u64 diversifier = *flags & 0xff000000u, pc = 0x7481;
+        where = sign_code(where, diversifier ? diversifier | pc << 48 : pc);
+        *flags &= ~4u; // KERNEL_SIGNED_PC
+    }
+#endif
+    put64(at + 2 * REG_PC, where);
+}
+// The same, read.
+static u64 pc_of(int at) {
+#if defined(__aarch64__)
+    return plain_code(get64(at + 2 * REG_PC));
+#else
+    return get64(at + 2 * REG_PC);
+#endif
+}
 
 static void leave(u64 code) {
     for (;;)
@@ -323,7 +371,7 @@ int main(void) {
     m.w[9] = THREAD_STATE;
     m.w[10] = STATE_WORDS;
     put64(11 + 2 * REG_ARG, 55);
-    put64(11 + 2 * REG_PC, (u64)&leave);
+    set_pc(11, (u64)&leave);
 #if !defined(__aarch64__)
     // (A function is entered with a return address on an aligned stack.)
     put64(11 + 2 * REG_SP, (sp & ~15UL) - 8);
@@ -364,7 +412,7 @@ int main(void) {
     r = rpc(thread, thread_get_state, 4, 0);
 #if defined(__aarch64__)
     // (The pc is at the brk; x86-64's is past the int3 already.)
-    put64(10 + 2 * REG_PC, get64(10 + 2 * REG_PC) + 4);
+    set_pc(10, pc_of(10) + 4);
 #endif
     m.w[8] = THREAD_STATE;
     m.w[9] = STATE_WORDS;
@@ -415,7 +463,7 @@ int main(void) {
         m.w[11 + i] = state[i];
     sp = get64(11 + 2 * REG_SP);
     put64(11 + 2 * REG_ARG, 56);
-    put64(11 + 2 * REG_PC, (u64)&leave);
+    set_pc(11, (u64)&leave);
 #if !defined(__aarch64__)
     put64(11 + 2 * REG_SP, (sp & ~15UL) - 8);
 #endif
@@ -446,7 +494,7 @@ int main(void) {
         m.w[11 + i] = state[i];
     sp = get64(11 + 2 * REG_SP);
     put64(11 + 2 * REG_ARG, 57);
-    put64(11 + 2 * REG_PC, (u64)&leave);
+    set_pc(11, (u64)&leave);
 #if !defined(__aarch64__)
     put64(11 + 2 * REG_SP, (sp & ~15UL) - 8);
 #endif
