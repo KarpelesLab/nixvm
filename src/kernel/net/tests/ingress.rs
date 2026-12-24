@@ -388,6 +388,43 @@ fn a_zero_linger_close_resets_and_a_closed_opener_fails_the_guests_writes() {
     assert_eq!(g.write(conn, b"x"), err(Errno::ECONNRESET));
 }
 
+/// The handles outlive the VM: once its kernel is gone, a connection the
+/// guest never closed ends for its opener (which would wait for ever
+/// otherwise: the handles keep the socket table), nothing stays charged and
+/// nothing more comes in.
+#[test]
+fn the_end_of_the_vm_closes_what_came_in_and_refuses_the_rest() {
+    let mut g = Guest::new();
+    let way_in = g.k.ingress();
+    let srv = g.listen4([0, 0, 0, 0], 7, 8);
+    let quota = std::sync::Arc::clone(&g.k.memory_quota);
+    let used = quota.used();
+    let mut accepted = way_in.connect(7).unwrap();
+    let mut queued = way_in.connect(7).unwrap();
+    let (conn, _) = g.accept(srv);
+    assert_eq!(g.write(conn as u64, b"last words"), 10);
+    assert_eq!(way_in.connections(), 2);
+    assert!(way_in.listening(7));
+
+    let Guest { k, .. } = g;
+    drop(k);
+    assert_eq!(way_in.connections(), 0);
+    assert!(!way_in.listening(7));
+    assert_eq!(way_in.connect(7).unwrap_err(), Refused::NotListening);
+    // What the guest wrote, then the end; these reads wait for the guest,
+    // and there is none.
+    let mut said = String::new();
+    accepted.read_to_string(&mut said).unwrap();
+    assert_eq!(said, "last words");
+    assert_eq!(queued.read(&mut [0; 8]).unwrap(), 0);
+    assert_eq!(
+        accepted.write(b"anyone?").unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
+    drop((accepted, queued));
+    assert_eq!(quota.used(), used);
+}
+
 #[test]
 fn a_listener_elsewhere_than_the_first_namespaces_loopback_is_not_reached() {
     let mut g = Guest::new();

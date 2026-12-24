@@ -35,6 +35,20 @@ impl Controller {
             .on_scheduler(|k| Ok(k.check_snapshot_support()))
     }
 
+    /// The way into the running machine from outside: connections to the
+    /// ports its processes listen on ([`crate::kernel::Ingress`]). The
+    /// handle is the machine's: once it stops, what it opens is refused. A
+    /// machine built with
+    /// [`SandboxBuilder::inbound`](crate::sandbox::SandboxBuilder::inbound)
+    /// waits for these connections from its start; another, whose guest
+    /// has nothing to do but wait before this is called, has ended by then
+    /// (as deadlocked).
+    pub fn ingress(&self) -> Result<crate::kernel::Ingress, String> {
+        self.handle()
+            .map_err(|e| e.to_string())?
+            .on_scheduler(|k| Ok(k.ingress()))
+    }
+
     /// The process table in the initial PID namespace (tab-separated).
     pub fn processes(&self) -> Result<String, String> {
         self.handle()

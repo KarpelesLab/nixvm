@@ -871,6 +871,15 @@ impl Vm {
         self.kernel.awaiting_input()
     }
 
+    /// The way into the guest from outside: connections to the ports its
+    /// processes listen on ([`crate::kernel::Ingress`]), for the embedder to
+    /// open between pumps. Nothing comes in unless it does; pump after
+    /// opening, writing to or reading from one (the guest runs only then).
+    #[must_use]
+    pub fn ingress(&self) -> crate::kernel::Ingress {
+        self.kernel.ingress()
+    }
+
     /// Whether a parked guest will progress without input — a timer or the
     /// network — so the embedder should pump again soon.
     #[must_use]

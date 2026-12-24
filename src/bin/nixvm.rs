@@ -14,6 +14,7 @@
 //! nixvm run --azusa --nvidia -- <cmd> [args...]   (the host's NVIDIA GPU: CUDA, NVENC, NVDEC)
 //! nixvm run --image <name> --nvidia [-- <args>...]  (the same, in an image)
 //! nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd> [args...]
+//! nixvm run ... [-p [<host ip>:][<host port>:]<guest port>]... -- <cmd> [args...]   (a guest TCP port on the host's loopback)
 //! nixvm pull <name> [--arch <arch>]
 //! nixvm images [prune [--all]]
 //! nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>] [--max-output <size>] [--max-fetch <size>] [--] <args...> <output>
@@ -41,6 +42,8 @@ mod live;
 #[cfg(any(unix, nixvm_linux))]
 #[path = "nixvm/management.rs"]
 mod management;
+#[path = "nixvm/publish.rs"]
+mod publish;
 #[cfg(any(unix, nixvm_linux))]
 use management::{Control, cmd_ctl};
 
@@ -836,6 +839,13 @@ fn cmd_run(name: &str, args: &[String]) -> ExitCode {
                 no_network = true;
                 i += 1;
             }
+            Some("-p" | "--publish") => {
+                builder = match publish::option(builder, args.get(i + 1)) {
+                    Ok(builder) => builder,
+                    Err(code) => return code,
+                };
+                i += 2;
+            }
             Some("--allow-host") => {
                 match allow_host(allow.take(), args.get(i + 1)) {
                     Ok(list) => allow = Some(list),
@@ -1003,6 +1013,9 @@ fn cmd_run(name: &str, args: &[String]) -> ExitCode {
     #[cfg(any(unix, nixvm_linux))]
     let builder = builder.shared_ram(!matches!(control, Control::None));
     let sandbox = builder.build();
+    if let Err(code) = publish::open(&sandbox) {
+        return code;
+    }
     let png = if sandbox.kms().is_some() {
         if let (Some(path), Some(display)) = (display_png, sandbox.display()) {
             // Two displays are supported for local runs only.
@@ -2925,6 +2938,7 @@ fn print_usage() {
                    [--no-host-pkg] [--nvidia] [-- <cmd> [args...]]\n    \
          nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd>\n    \
          nixvm run ... [--no-network | --allow-host <name>...] -- <cmd>\n    \
+         nixvm run ... [-p [<host ip>:][<host port>:]<guest port>]... -- <cmd>\n    \
          nixvm pull <name> [--arch <arch>]\n    \
          nixvm images\n    \
          nixvm images prune [--unused <dur>] [--layers] [--all]\n    \

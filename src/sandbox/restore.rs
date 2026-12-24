@@ -162,6 +162,17 @@ impl RestoredSandbox {
         self.restored.kernel.sound().cloned()
     }
 
+    /// The way into the machine from outside: connections to the ports its
+    /// processes listen on ([`crate::kernel::Ingress`]), for the embedder
+    /// to open once it carries on. While the handle (or a clone) is held,
+    /// a guest that only waits for a connection waits. The connections the
+    /// snapshot's machine had from outside are not this machine's: its
+    /// guest finds them reset.
+    #[must_use]
+    pub fn ingress(&self) -> crate::kernel::Ingress {
+        self.restored.kernel.ingress()
+    }
+
     /// A handle to snapshot, stop or resize it from another thread while it
     /// runs.
     #[must_use]

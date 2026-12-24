@@ -2230,7 +2230,7 @@ pub struct Kernel {
     /// acquire in order sh → vfs → net.
     net: Arc<Mutex<Net>>,
     /// What handles on the way in from outside share ([`Kernel::ingress`]).
-    ingress: Arc<net::ingress::Shared>,
+    ingress: net::ingress::Owner,
     /// Ticks on every socket event ([`Net::note_event`]); shared with `net`
     /// and read without its lock. The serial scheduler unparks its waiters
     /// when it moves (see [`Shared::io_seen`]).
@@ -2970,7 +2970,7 @@ impl Kernel {
         let io_events = net.io_events();
         let net = Arc::new(Mutex::new(net));
         let snap: Arc<snapshot::SnapCtl> = Arc::default();
-        let ingress = net::ingress::Shared::new(&net, &snap);
+        let ingress = net::ingress::Owner::new(&net, &snap);
         let stdin = hostio::HostStdin::standard();
         stdin.set_waker(Arc::clone(&snap));
         let host_out =
@@ -3424,12 +3424,18 @@ impl Kernel {
     /// takes input from the user whenever they give it), or a GPU a task
     /// waits on.
     fn host_io_pending(&self) -> bool {
+        self.host_io_unprompted() || self.ingress_pending()
+    }
+
+    /// [`Kernel::host_io_pending`] less what only the embedder's own call
+    /// brings (a connection through [`Kernel::ingress`]): what a pumped
+    /// kernel is to be pumped again for, unasked.
+    fn host_io_unprompted(&self) -> bool {
         self.attached.active()
             || self.host_polled_io()
             || self.host_waited_io()
             || self.stdin.busy()
             || self.host_out.busy()
-            || self.ingress_pending()
     }
 
     /// The part of [`Kernel::host_io_pending`] nothing wakes the scheduler
@@ -3797,7 +3803,7 @@ impl Kernel {
     /// holds, since nothing wakes the cooperative loop from outside.
     #[must_use]
     pub fn has_pending_work(&self) -> bool {
-        self.shared.lock().unwrap().earliest_deadline().is_some() || self.host_io_pending()
+        self.shared.lock().unwrap().earliest_deadline().is_some() || self.host_io_unprompted()
     }
 
     /// Seed the initial process (pid 1) without running it, for the incremental

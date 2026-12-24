@@ -624,6 +624,8 @@ impl HostDgram for GuardedDgram {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::HostEgress;
+#[cfg(any(unix, nixvm_linux))]
+pub(crate) use native::accepted;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
@@ -737,6 +739,20 @@ mod native {
                 ..super::EgressState::default()
             }
         }
+    }
+
+    /// A connection a host listener accepted, as the connection a guest
+    /// socket is bridged onto (`crate::kernel::Ingress::offer`): the
+    /// stream, non-blocking.
+    #[cfg(any(unix, nixvm_linux))]
+    pub(crate) fn accepted(stream: TcpStream) -> io::Result<Box<dyn HostConn>> {
+        stream.set_nonblocking(true)?;
+        let _ = stream.set_nodelay(true);
+        Ok(Box::new(TcpConn {
+            state: ConnState::Up(stream),
+            options: Vec::new(),
+            shut_write: false,
+        }))
     }
 
     /// The guest's nominal IPv4 address on `tun0` (see [`HostEgress::link`]).

@@ -57,6 +57,7 @@ use std::sync::{Arc, Mutex};
 pub mod control;
 mod embed;
 mod process_snapshots;
+mod publish;
 mod restore;
 pub use crate::kernel::ProcessFailures;
 pub use control::Controller;
@@ -65,6 +66,7 @@ pub use embed::{
 };
 use embed::{FromShared, Io, SharedWriter, ToShared};
 pub use process_snapshots::{ProcessSnapshot, ProcessSnapshots};
+pub use publish::{Publish, Published};
 pub use restore::RestoredSandbox;
 
 use crate::Error;
@@ -246,6 +248,12 @@ pub struct Config {
     pub process_snapshots: Option<ProcessSnapshots>,
     /// Stdio and the notice sink (see [`SandboxBuilder::stdout`] and co).
     pub(crate) io: Io,
+    /// The ports published to the host ([`SandboxBuilder::publish`]): none
+    /// by default.
+    pub published: Vec<Publish>,
+    /// Whether the embedder connects into the guest itself
+    /// ([`SandboxBuilder::inbound`]).
+    pub inbound: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -359,6 +367,8 @@ impl Default for SandboxBuilder {
                 snapshot_on_failure: None,
                 process_snapshots: None,
                 io: Io::default(),
+                published: Vec::new(),
+                inbound: false,
             },
         }
     }
@@ -471,6 +481,50 @@ impl SandboxBuilder {
     #[must_use]
     pub fn network(mut self, network: Network) -> Self {
         self.config.network = Some(network);
+        self
+    }
+
+    /// Publish a TCP port of the guest's on the host: connections to the
+    /// host's port go to whatever in the guest listens on
+    /// [`Publish::guest_port`]. Off unless called (nothing outside connects
+    /// in otherwise), once for each port. The host's side is its loopback
+    /// addresses unless the port names another, and a port the system
+    /// chooses unless it names one: [`Sandbox::publish_ports`] says which.
+    /// It changes nothing of what the guest itself can reach
+    /// ([`SandboxBuilder::network`]). See `docs/publish.md`.
+    ///
+    /// ```no_run
+    /// use nixvm::sandbox::{Publish, Sandbox};
+    ///
+    /// let sandbox = Sandbox::builder()
+    ///     .root_dir("/srv/alpine")
+    ///     .publish(Publish::tcp(80).on_port(8080))
+    ///     .shell("httpd -f -p 80")
+    ///     .build();
+    /// // Bound before anything runs: 127.0.0.1:8080 and [::1]:8080.
+    /// for port in sandbox.publish_ports()? {
+    ///     println!("{port}");
+    /// }
+    /// sandbox.run()?;
+    /// # Ok::<(), nixvm::Error>(())
+    /// ```
+    #[must_use]
+    pub fn publish(mut self, port: Publish) -> Self {
+        self.config.published.push(port);
+        self
+    }
+
+    /// Say that the embedder will connect to the guest's listening sockets
+    /// itself, with no port of the host involved: through
+    /// [`Controller::ingress`] once the machine runs
+    /// ([`crate::kernel::Ingress`]). The run then keeps that way in open
+    /// from its start, so that a guest with nothing left to do but wait for
+    /// a connection waits for one; without this (and with no port
+    /// published) nothing outside could ever make one, and the run ends as
+    /// deadlocked.
+    #[must_use]
+    pub fn inbound(mut self) -> Self {
+        self.config.inbound = true;
         self
     }
 
@@ -943,6 +997,7 @@ impl SandboxBuilder {
             config: self.config,
             resources,
             slot: Arc::new(Mutex::new(None)),
+            published: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -958,6 +1013,18 @@ impl SandboxBuilder {
     }
 }
 
+/// Start handing the connections the published ports take to `kernel`'s
+/// guest; they close when the result is dropped.
+fn serve_published(
+    bound: Option<publish::Bound>,
+    kernel: &Kernel,
+) -> Result<Option<impl Sized + use<>>, Error> {
+    bound
+        .map(|b| b.start(kernel.ingress()))
+        .transpose()
+        .map_err(|e| Error::Config(format!("published ports: {e}")))
+}
+
 /// A configured sandbox, ready to run a command.
 #[derive(Debug, Clone)]
 pub struct Sandbox {
@@ -965,12 +1032,67 @@ pub struct Sandbox {
     resources: crate::resources::Resources,
     /// The running machine's snapshot handle, while it runs.
     slot: control::Slot,
+    /// The host's sockets of the published ports, when bound ahead of the
+    /// run ([`Sandbox::publish_ports`]); the run takes them.
+    published: Arc<Mutex<Option<publish::Bound>>>,
 }
 
 impl Sandbox {
     #[must_use]
     pub fn builder() -> SandboxBuilder {
         SandboxBuilder::default()
+    }
+
+    /// Bind the published ports ([`SandboxBuilder::publish`]) now, ahead of
+    /// the run, and say where each listens: the port the system chose where
+    /// none was named, and both loopback addresses where no address was.
+    /// The next [`Sandbox::run`] or [`Sandbox::execute`] serves them, and
+    /// closes them when it ends; a connection made before then waits in
+    /// the host's queue. Without this call the run binds them itself as it
+    /// starts. With no port published, the list is empty.
+    ///
+    /// # Errors
+    /// A port that can't be bound (in use, not this host's address, not
+    /// allowed), named in the message; published ports together with a
+    /// snapshot on exit, on failure or of process failures, which would
+    /// be refused when its time came (a snapshot doesn't record the ports).
+    pub fn publish_ports(&self) -> Result<Vec<Published>, Error> {
+        if self.config.published.is_empty() {
+            return Ok(Vec::new());
+        }
+        let c = &self.config;
+        if c.snapshot_on_exit.is_some()
+            || c.snapshot_on_failure.is_some()
+            || c.process_snapshots.is_some()
+        {
+            return Err(Error::Config(
+                "published ports (-p) and a snapshot on exit or on failure can't be had \
+                 together: a snapshot doesn't record the ports"
+                    .into(),
+            ));
+        }
+        let mut bound = self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if bound.is_none() {
+            *bound = Some(publish::Bound::bind(&self.config.published).map_err(Error::Config)?);
+        }
+        Ok(bound
+            .as_ref()
+            .map(publish::Bound::ports)
+            .unwrap_or_default())
+    }
+
+    /// The published ports' sockets for a run that starts: bound now,
+    /// unless they already are.
+    fn take_published(&self) -> Result<Option<publish::Bound>, Error> {
+        self.publish_ports()?;
+        Ok(self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take())
     }
 
     #[must_use]
@@ -1115,6 +1237,9 @@ impl Sandbox {
 
     /// [`Sandbox::run`] (`terminal`) or [`Sandbox::execute`].
     fn launch(&self, terminal: bool) -> Result<RunOutcome, Error> {
+        // First of all: a port that can't be had fails the start before
+        // anything of the guest is loaded, let alone run.
+        let published = self.take_published()?;
         #[cfg(feature = "oci")]
         let (image, lower) = match &self.config.root {
             RootSource::Oci(name) => {
@@ -1349,6 +1474,8 @@ impl Sandbox {
         }
         self.install_nvidia(&kernel, arch, backend.name())?;
         mem.calibrate_vdso(vcpu.as_ref());
+        let published = serve_published(published, &kernel)?;
+        let way_in = self.config.inbound.then(|| kernel.ingress());
         let phase = Phase::start("guest run");
         *self
             .slot
@@ -1359,6 +1486,8 @@ impl Sandbox {
             .slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        // The run is over: nothing is left listening on the host.
+        drop((published, way_in));
         let exit_code = exit_code?;
         phase.end();
         let mut out = outcome(
@@ -1577,6 +1706,8 @@ impl Sandbox {
         self.install_gpu(&kernel);
         self.install_nvidia(&kernel, arch, backend.name())?;
         mem.calibrate_vdso(vcpu.as_ref());
+        let _published = serve_published(self.take_published()?, &kernel)?;
+        let _way_in = self.config.inbound.then(|| kernel.ingress());
         Ok(kernel.run(vcpu, mem)?)
     }
 

@@ -155,6 +155,8 @@ pub(super) struct State {
     published: usize,
     /// The next port to show for a peer that has none of its own.
     next_port: u16,
+    /// The VM is over ([`Owner`]'s drop): nothing comes in any more.
+    ended: bool,
 }
 
 impl State {
@@ -256,21 +258,22 @@ impl Net {
     /// Whether a guest socket listens on TCP `port` where a connection from
     /// outside reaches it.
     pub(super) fn ingress_listening(&self, port: u16) -> bool {
-        [false, true].into_iter().any(|v6| {
-            let lo = InetAddr {
-                v6,
-                port,
-                ip: loopback_ip(v6),
-            };
-            self.listeners
-                .get(&route_key(NS, "tcp", lo))
-                .is_some_and(|group| {
-                    group.iter().any(|&i| {
-                        matches!(&self.socks[i].kind,
+        !self.ingress.ended
+            && [false, true].into_iter().any(|v6| {
+                let lo = InetAddr {
+                    v6,
+                    port,
+                    ip: loopback_ip(v6),
+                };
+                self.listeners
+                    .get(&route_key(NS, "tcp", lo))
+                    .is_some_and(|group| {
+                        group.iter().any(|&i| {
+                            matches!(&self.socks[i].kind,
                             Kind::Listener { addr: Some(Addr::Inet(b)), .. } if b.accepts(lo))
+                        })
                     })
-                })
-        })
+            })
     }
 
     /// Whether anything from outside could wake a guest that waits: some
@@ -294,6 +297,9 @@ impl Net {
             Err(why)
         };
         let peer = peer.map(|p| p.unmapped().unwrap_or(p));
+        if self.ingress.ended {
+            return refuse(conn, Refused::NotListening);
+        }
         let Some((listener, v6)) = self.ingress_listener(port, peer.is_some_and(|p| p.v6)) else {
             return refuse(conn, Refused::NotListening);
         };
@@ -445,6 +451,41 @@ impl Net {
         s.refs = 0;
         self.ingress_closed(sock);
     }
+
+    /// The VM is over: close what came in from outside and take no more.
+    /// (The handles on the way in keep this table alive past its kernel:
+    /// without this, the outside's end of a connection the guest never
+    /// closed would wait for ever.)
+    fn ingress_end(&mut self) {
+        self.ingress.ended = true;
+        for s in &mut self.socks {
+            if matches!(&s.kind, Kind::Host(h) if h.inbound.is_some()) {
+                s.kind = Kind::Idle { bound: None };
+                if let Some(q) = &self.ingress.quota {
+                    q.release(CONN_COST);
+                }
+            }
+        }
+        self.ingress.conns = 0;
+    }
+}
+
+/// A [`Kernel`]'s own hold on what the handles on its way in share:
+/// dropped with it, which ends the way in. Open connections are closed (the
+/// outside reads what the guest had written, then the end of the stream),
+/// and new ones are refused.
+pub(in crate::kernel) struct Owner(Arc<Shared>);
+
+impl Owner {
+    pub(in crate::kernel) fn new(net: &Arc<Mutex<Net>>, snap: &Arc<SnapCtl>) -> Self {
+        Self(Shared::new(net, snap))
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.0.net().ingress_end();
+    }
 }
 
 /// What a [`Kernel`] and the handles on its way in share.
@@ -457,7 +498,7 @@ pub(in crate::kernel) struct Shared {
 }
 
 impl Shared {
-    pub(in crate::kernel) fn new(net: &Arc<Mutex<Net>>, snap: &Arc<SnapCtl>) -> Arc<Self> {
+    fn new(net: &Arc<Mutex<Net>>, snap: &Arc<SnapCtl>) -> Arc<Self> {
         let events = net.lock().unwrap().io_events();
         Arc::new(Self {
             net: Arc::clone(net),
@@ -483,7 +524,9 @@ impl Shared {
 
 /// The way into a VM from outside (see the [module docs](self)): from
 /// [`Kernel::ingress`]. It can be cloned and used from any thread while the
-/// VM runs, and between the pumps of one that is pumped.
+/// VM runs, and between the pumps of one that is pumped. Once the VM's
+/// kernel is dropped, the connections it opened are closed and it opens no
+/// more ([`Refused::NotListening`]).
 #[derive(Clone)]
 pub struct Ingress(Arc<Shared>);
 
@@ -499,14 +542,14 @@ impl Kernel {
     /// embedder uses it.
     #[must_use]
     pub fn ingress(&self) -> Ingress {
-        Ingress(Arc::clone(&self.ingress))
+        Ingress(Arc::clone(&self.ingress.0))
     }
 
     /// Whether something outside may still wake a guest that waits with
     /// nothing else to wait for: a handle on the way in exists, and a
     /// socket listens where it leads.
     pub(in crate::kernel) fn ingress_pending(&self) -> bool {
-        Arc::strong_count(&self.ingress) > 1 && self.net.lock().unwrap().ingress_reachable()
+        Arc::strong_count(&self.ingress.0) > 1 && self.net.lock().unwrap().ingress_reachable()
     }
 }
 
@@ -596,7 +639,7 @@ impl Ingress {
     }
 
     /// `n` more (or, negative, fewer) host ports are published to this VM.
-    #[allow(dead_code)] // the published ports' own, which come next
+    #[cfg_attr(not(any(unix, nixvm_linux)), allow(dead_code))]
     pub(crate) fn published(&self, n: isize) {
         let mut net = self.0.net();
         net.ingress.published = net.ingress.published.saturating_add_signed(n);
@@ -758,6 +801,11 @@ impl std::fmt::Debug for GuestStream {
 }
 
 impl GuestStream {
+    /// The most bytes that wait in either direction (see
+    /// [`buffered`](Self::buffered)): a write beyond it waits, or says
+    /// `WouldBlock`.
+    pub const CAPACITY: usize = STREAM_CAPACITY;
+
     /// The address the guest sees this connection come from (`getpeername`).
     #[must_use]
     pub fn shown_peer(&self) -> SocketAddr {
