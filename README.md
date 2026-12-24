@@ -196,6 +196,7 @@ guest writes outside `/work` (and other shares) is gone when it exits.
 | `--timeout DUR` | end the run after `30`, `30s`, `2m`, `1h` of wall-clock time: its processes are killed, a line on stderr says so, the exit status is 137. A guest whose every process sleeps with nothing to wake it (`pause()`) ends then too, as under `timeout DUR`; without a limit such a run is ended at once and reported as a deadlock |
 | `--mem SIZE`, `--cpus N` | guest memory and virtual CPUs |
 | `--interp` | the software CPU (rsemu), even where KVM or HVF would run it |
+| `--jit`, `--jit=ir` | a software CPU on rsemu's translating engine (a build with the `rsemu-jit` feature only; `NIXVM_JIT` below) |
 | `--env KEY=VAL`, `--user USER`, `--arch ARCH` | as for `--image` below |
 
 The exit status is the command's (128 + the signal that killed it). A build
@@ -268,6 +269,14 @@ Useful environment variables (both harnesses):
   `rsemu` and `nixvm` remain aliases. The CLI warns if KVM is present but
   inaccessible unless software execution was requested. Use
   `NIXVM_TIMING=1` to see which backend ran the guest.
+- `NIXVM_JIT=1` (`nixvm run --jit`), in a build with the `rsemu-jit` feature
+  only — runs a software CPU on rsemu's translating engine, which compiles
+  guest code to host code inside the nixvm process (`NIXVM_JIT=ir`: the same
+  blocks without generated code). Off by default and experimental: long
+  computations run three to thirteen times faster on an AArch64 guest and
+  one and a half to seven on an x86-64 one, short-lived processes slower,
+  32-bit ARM userlands the same. See
+  [docs/rsemu-parity.md](docs/rsemu-parity.md#translating-engines).
 - `NIXVM_NET=host` — enable host-passthrough network egress: guest sockets to
   routable addresses reach the real internet via host sockets (native only;
   off by default = loopback-only). Lets `apk`/`wget`/`curl` fetch from the
@@ -896,8 +905,16 @@ core.
   (OpenSSL, nettle, zlib) take their NEON or scalar paths; a program that
   uses them without asking gets `SIGILL`.
 - rsemu interprets every instruction, so a 32-bit ARM guest runs at
-  interpreter speed (about 1 MB/s of SHA-256 in busybox), without hardware
-  acceleration even on an arm64 host.
+  interpreter speed (30 to 50 million instructions a second: about 1 MB/s
+  of SHA-256, 1 to 2 MB/s out of `gzip -d`), without hardware acceleration
+  even on an arm64 host. Its translating engine (`NIXVM_JIT`, above)
+  doesn't cover Thumb-2, which is what an armhf userland is made of.
+  [docs/rsemu-parity.md](docs/rsemu-parity.md#speed) has the measurements,
+  Debian's `apt` among them: `apt-get install build-essential` completes,
+  in tens of minutes.
+- A 32-bit ARM program is not told of `lpae` (`/proc/cpuinfo`, `AT_HWCAP`),
+  which arm64 tells every one of: the core has no LPAE, and its `ldrd` and
+  `strd` are not the single accesses the bit promises.
 
 CI boots the official Alpine image's `linux/arm/v7` build (by digest) this
 way on every push (`tests/arm32.rs` and `nixvm run --arch armv7`).
