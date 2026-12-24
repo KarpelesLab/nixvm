@@ -734,7 +734,14 @@ that mends its own faults register for.
   any other.
 - **The wait.** The thread is held until the message is answered — passed
   over by the schedulers as a suspended thread is, its registers readable
-  and settable through its port meanwhile; only `SIGKILL` ends the wait.
+  and settable through its port meanwhile. `SIGKILL` ends the wait, and
+  so does any signal the thread doesn't block whose action is the default
+  and whose default is to end the process (XNU's `psignal` aborts the
+  thread it gives such a signal to: "needs to act like SIGKILL"); the
+  process dies of that signal. A signal with a handler, an ignored or a
+  blocked one waits for the answer as the thread does. (XNU spares a
+  thread-directed signal, `pthread_kill`'s, the same way; here it ends
+  the wait like one sent to the process.)
   `KERN_SUCCESS` lets it go on, from the state the reply carries for the
   behaviours with state. Any other answer — or the reply right going away
   unanswered: the message destroyed, its receiver dead — passes the
@@ -1313,6 +1320,9 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   (which go up as it runs), its processors, the processor set's tasks (as
   root and not), the I/O Kit registry (no match, an empty iterator) and
   the clocks, and sleeps on them, on both architectures.
+  `excport.c` also leaves a fault unanswered and sends the child
+  `SIGTERM`: it dies of it, unless it blocks the signal, when it waits for
+  the answer.
 - `tests/darwin/arm64e.rs` (in the same test binary), always on rsemu's
   core: `pauth.c` three ways — an arm64e program (every key), an arm64 one
   behind an arm64e `dyld` (the B instruction key alone) and behind an arm64

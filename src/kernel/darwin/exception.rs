@@ -372,6 +372,33 @@ fn classify(arch: Arch, f: &Fault, pc: u64, mem: &GuestMemory) -> Option<(u32, [
     })
 }
 
+/// The (Linux) signal pending for thread `t` that ends its wait for an
+/// exception handler, if one does: `SIGKILL`, or one the thread doesn't
+/// block whose action is the default and whose default is to end the
+/// process. XNU's `psignal` aborts the thread it gives such a signal to
+/// ("needs to act like SIGKILL"), which ends the exception's wait for its
+/// reply; a signal with a handler, an ignored or a blocked one waits for
+/// the answer like the thread.
+pub(in crate::kernel) fn kills(t: &ProcInfo) -> Option<u32> {
+    /// `SIGCHLD`, `SIGCONT`, `SIGURG` and `SIGWINCH` are dropped by
+    /// default; `SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU` stop.
+    const SPARED: u64 = 1 << 16 | 1 << 17 | 1 << 22 | 1 << 27 | 0xf << 18;
+    const SIGKILL: u32 = 9;
+    if t.pending & (1 << (SIGKILL - 1)) != 0 {
+        return Some(SIGKILL);
+    }
+    let mut ready = t.pending & !t.blocked & !SPARED;
+    while ready != 0 {
+        let sig = ready.trailing_zeros() + 1;
+        // (SIG_DFL is 0.)
+        if t.handlers.get(sig as usize).handler == 0 {
+            return Some(sig);
+        }
+        ready &= ready - 1;
+    }
+    None
+}
+
 impl Kernel {
     /// A thread of a Darwin task faulted: its exception goes to the first
     /// handler registered for it that hasn't had it — `Some`: the thread
@@ -405,12 +432,12 @@ impl Kernel {
             let mut r = wait.raised.lock().unwrap();
             match r.take() {
                 // Still with its handler: only a thread that is to die
-                // runs then.
+                // runs then, and dies of the signal that is to kill it.
                 Some(x) if x.answer.is_none() => {
                     *r = Some(x);
                     drop(r);
-                    if cx.cur.pending & (1 << (9 - 1)) != 0 {
-                        self.die_of_signal(cx, 9, mem);
+                    if let Some(sig) = kills(&cx.cur) {
+                        self.die_of_signal(cx, sig, mem);
                         return Some(Serviced::Ended);
                     }
                     return Some(Serviced::Resume);

@@ -201,6 +201,17 @@ static i64 faulting_child(void) {
     }
     return pid;
 }
+// The same, with SIGTERM blocked first.
+static i64 deaf_faulting_child(void) {
+    i64 pid = do_fork();
+    if (pid == 0) {
+        u32 term = 1u << (15 - 1);
+        call(48 /* sigprocmask */, 1 /* SIG_BLOCK */, (i64)&term, 0, 0, 0, 0, 0);
+        *(volatile int *)nowhere = 1;
+        leave(1);
+    }
+    return pid;
+}
 // A child that hits a breakpoint and, let past it, exits with 66.
 static i64 trapping_child(void) {
     i64 pid = do_fork();
@@ -410,6 +421,37 @@ int main(void) {
 #endif
     kv("answer_protected", (u64)answer(0, STATE_WORDS));
     kv("protected_exit", exit_code(pid));
+
+    // A handler that doesn't answer: a signal that is to kill the process
+    // ends the thread's wait, and the process dies of it (the message's
+    // reply right is still held here).
+    pid = faulting_child();
+    r = receive(port);
+    kv("unanswered", (u64)(r | call(37 /* kill */, pid, 15 /* SIGTERM */, 1, 0, 0, 0, 0)));
+    kv("unanswered_exit", exit_code(pid));
+    // One the thread blocks doesn't: the wait goes on until the answer,
+    // which sends the thread to exit.
+    pid = deaf_faulting_child();
+    r = receive(port);
+    for (u32 i = 0; i < STATE_WORDS; i++)
+        state[i] = m.w[22 + i];
+    reply_to = m.h.remote;
+    id = m.h.id;
+    r |= call(37 /* kill */, pid, 15 /* SIGTERM */, 1, 0, 0, 0, 0);
+    m.h.remote = reply_to;
+    m.h.id = id;
+    m.w[9] = THREAD_STATE;
+    m.w[10] = STATE_WORDS;
+    for (u32 i = 0; i < STATE_WORDS; i++)
+        m.w[11 + i] = state[i];
+    sp = get64(11 + 2 * REG_SP);
+    put64(11 + 2 * REG_ARG, 57);
+    put64(11 + 2 * REG_PC, (u64)&leave);
+#if !defined(__aarch64__)
+    put64(11 + 2 * REG_SP, (sp & ~15UL) - 8);
+#endif
+    kv("blocked_signal", (u64)(r | answer(0, STATE_WORDS)));
+    kv("blocked_signal_exit", exit_code(pid));
     set_ports(self, 0, bad_access, 0, 0, 0);
 
     // A hardened handler: one port, made for it, registered once with a

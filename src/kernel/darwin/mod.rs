@@ -249,10 +249,12 @@ impl Task {
             .saturating_add(self.hold.load(Relaxed))
     }
 
-    /// Whether the thread is suspended, or waits for the handler of its
-    /// exception: not to be run until resumed, or answered.
-    pub(in crate::kernel) fn held(&self) -> bool {
-        self.suspend_count() > 0 || self.exc.waiting()
+    /// Whether the thread (`info` is its) is suspended, or waits for the
+    /// handler of its exception: not to be run until resumed, or answered
+    /// — or, waiting for a handler, until a signal comes that is to kill
+    /// its process ([`exception::kills`]).
+    pub(in crate::kernel) fn held(&self, info: &super::ProcInfo) -> bool {
+        self.suspend_count() > 0 || (self.exc.waiting() && exception::kills(info).is_none())
     }
 
     /// Where the dynamic linker said its `dyld_all_image_infos` is, and its

@@ -979,7 +979,7 @@ impl ProcInfo {
     /// A Darwin thread that `thread_suspend` or `task_suspend` holds.
     #[cfg(feature = "darwin")]
     fn darwin_suspended(&self) -> bool {
-        self.darwin.as_ref().is_some_and(|d| d.held())
+        self.darwin.as_ref().is_some_and(|d| d.held(self))
     }
     #[cfg(not(feature = "darwin"))]
     #[allow(clippy::unused_self)]
