@@ -1752,6 +1752,11 @@ fn run_slice_smp(
         let mem = space.lock().unwrap();
         (mem.exec_gen, mem.kill_gen)
     };
+    // This vcpu's runs with the lock released, and what calls it out of them.
+    let unlocked = Arc::new(crate::vcpu::mem::UnlockedRun::default());
+    let kick = vcpu.kicker();
+    let slice_start = crate::clock::now_monotonic();
+    let homeward = kernel.homeward.load(Ordering::SeqCst);
     // A task killed while it waited for this worker (another thread's `execve`
     // or `exit_group` took its process): it never runs again.
     // Continued out of a stop in signal delivery, delivery goes on before
@@ -1788,19 +1793,21 @@ fn run_slice_smp(
         // ---- run phase: no kernel lock held ----
         // Interpreter reads/writes guest memory *through* GuestMemory, so it must
         // hold the memory lock for the whole run. KVM executes against the mapped
-        // memslot: take the lock only to reconcile the memslot + shadow page
-        // tables, then drop it so KVM_RUN runs in parallel with siblings of the
-        // same address space.
-        // A *shared* address space (CLONE_VM threads) must run serialized: hold the
-        // per-space memory lock across the whole run so only one of its threads is
-        // in KVM_RUN at a time. They share one page-table tree and one kstack
-        // frame, so running them lockless-in-parallel corrupts each other's `#PF`
-        // exception frame and races on page-table edits. Distinct processes have
-        // distinct spaces (and locks), so this never serializes across processes.
+        // memslot: take the lock only to load the address space into the vcpu,
+        // then drop it so KVM_RUN runs in parallel with every other vcpu — the
+        // other threads of this address space (CLONE_VM) included, each on
+        // its own host thread's kernel stack. They share one page-table tree:
+        // the run is entered in the space's list of them, and whoever takes a
+        // mapping away (under the lock) calls it out of the guest first, so
+        // its TLB never holds a mapping that is gone (see
+        // `GuestMemory::enter_unlocked`).
         // The lock is dropped at the end of this block — before the service phase
         // re-acquires it — so a locked run never self-deadlocks.
         let synthetic = std::mem::take(&mut resumed);
-        let exit = if synthetic || std::mem::take(&mut quantum_due) {
+        // The kernel's own interrupt, after many resumes with no system
+        // call: the end of the slice, whatever else is going on.
+        let made = !synthetic && std::mem::take(&mut quantum_due);
+        let exit = if synthetic || made {
             Ok(Exit::Interrupted)
         } else {
             let mut mem = space.lock().unwrap();
@@ -1837,15 +1844,24 @@ fn run_slice_smp(
                 });
             }
             let t0 = stats::start();
-            let exit = if vcpu.needs_locked_run() || mem.is_shared() {
-                vcpu.run(&mut mem)
-            } else {
-                let reconciled = vcpu.reconcile(&mut mem);
-                drop(mem);
-                match reconciled {
-                    Ok(()) => vcpu.run_bare(),
+            // (A process's threads at once on KVM only, where that has been
+            // tried: on Hypervisor.framework they still take turns, each
+            // holding the lock for its run, as they did.)
+            let at_once = cfg!(target_os = "linux") || !mem.is_shared();
+            let exit = match &kick {
+                Some(kick) if at_once && !vcpu.needs_locked_run() => match vcpu.reconcile(&mut mem)
+                {
+                    Ok(()) => {
+                        mem.enter_unlocked(&unlocked, Arc::clone(kick));
+                        drop(mem);
+                        let exit = vcpu.run_bare();
+                        unlocked.left();
+                        exit
+                    }
                     Err(e) => Err(e),
-                }
+                },
+                // (Or it can't be called out: then it runs with the lock.)
+                _ => vcpu.run(&mut mem),
             };
             stats::event(stats::Event::GuestRun, t0);
             exit
@@ -1861,7 +1877,17 @@ fn run_slice_smp(
         // worker would run that one task forever — never yielding its home
         // siblings a turn, and never letting the scheduler observe pid-1 exit or
         // drain the pool at shutdown.
-        let is_interrupt = matches!(exit, Exit::Interrupted) && !synthetic;
+        // (One that another thread of its process asked for, to change a
+        // mapping, isn't the end of its time: it goes on once that is done,
+        // unless its time is up as well, or the scheduler wants it back.)
+        let is_interrupt = matches!(exit, Exit::Interrupted)
+            && !synthetic
+            && (made
+                || !(unlocked.was_called_out()
+                    && kernel.homeward.load(Ordering::SeqCst) == homeward
+                    && crate::vcpu::preempt_quantum().is_none_or(|q| {
+                        crate::clock::now_monotonic().saturating_sub(slice_start) < q
+                    })));
         // ---- service phase: hold the memory lock across the step (it is
         // outermost, and it serializes same-address-space siblings' service
         // phases). `smp_service_step` takes the kernel lock only briefly, for
@@ -2375,6 +2401,12 @@ pub struct Kernel {
     cpu_failed: std::sync::atomic::AtomicBool,
     /// Tells the SMP scheduler of a wake (see [`SchedPoke`]).
     sched_poke: SchedPoke,
+    /// How many times the SMP scheduler has called the runs that are out
+    /// back to it (for a snapshot, a CPU going offline, the end of the
+    /// run). A CPU's thread that takes an interruption for another
+    /// thread's change of a mapping, and would go on with its slice, ends
+    /// it instead when this moved: the one kick may have been both.
+    homeward: AtomicU64,
     /// Test hook: an SMP service step panics (with the kernel lock held, as
     /// in issue #31, or another: [`Self::panic_holding`]) once this many more
     /// steps have begun; 0 never.
@@ -3209,6 +3241,7 @@ impl Kernel {
             has_services: std::sync::atomic::AtomicBool::new(false),
             cpu_failed: std::sync::atomic::AtomicBool::new(false),
             sched_poke: SchedPoke::default(),
+            homeward: AtomicU64::new(0),
             #[cfg(test)]
             panic_after_steps: AtomicU64::new(0),
             #[cfg(test)]
@@ -5246,6 +5279,7 @@ impl Kernel {
                             spawn_worker(spawned);
                             spawned += 1;
                         }
+                        self.homeward.fetch_add(1, Ordering::SeqCst);
                         for d in dispatched.values().filter(|d| d.worker >= nworkers) {
                             d.kick.kick();
                         }
@@ -5257,6 +5291,7 @@ impl Kernel {
                     // runs that are out home, and take it once all are.
                     let mut quiescing = self.snap.pending();
                     if quiescing {
+                        self.homeward.fetch_add(1, Ordering::SeqCst);
                         for d in dispatched.values() {
                             d.kick.kick();
                         }
@@ -5420,6 +5455,12 @@ impl Kernel {
                             Err(mpsc::RecvTimeoutError::Timeout) => {
                                 self.enforce_time_limits(&mut self.shared.lock().unwrap());
                                 if cpu_limited || self.time_limit_reached() {
+                                    // (Home, not on with its slice: a
+                                    // thread called out of the guest for
+                                    // another's change of a mapping at
+                                    // the same moment takes the one kick
+                                    // for that otherwise.)
+                                    self.homeward.fetch_add(1, Ordering::SeqCst);
                                     for d in dispatched.values() {
                                         d.kick.kick();
                                     }
@@ -5557,6 +5598,7 @@ impl Kernel {
             // next step (see `cpu_failed`); otherwise the kick ends its slice
             // as preempted. (A backend that can't be kicked runs a bounded
             // number of instructions per run: see `Vcpu::kicker`.)
+            self.homeward.fetch_add(1, Ordering::SeqCst);
             for d in dispatched.values() {
                 d.kick.kick();
             }
@@ -7944,11 +7986,10 @@ impl Kernel {
             Some(child)
         };
         info.mm = if share_vm {
-            // A thread shares this address space: mark it so the SMP scheduler
-            // runs its tasks serialized (one page-table tree + one kstack frame
-            // can't be run concurrently without corruption). `mem` IS the shared
-            // space (checked out from `sh.spaces[cx.cur.mm]`), so the child, which
-            // shares the same `Arc<Mutex<GuestMemory>>`, sees the flag too.
+            // A thread shares this address space, and says so in it (see
+            // `GuestMemory::is_shared`). `mem` IS the shared space (checked
+            // out from `sh.spaces[cx.cur.mm]`), so the child, which shares
+            // the same `Arc<Mutex<GuestMemory>>`, sees the flag too.
             mem.mark_shared();
             cx.cur.mm
         } else {
@@ -8544,6 +8585,10 @@ impl Kernel {
         // The process's other threads end here, and this one becomes the
         // process (Linux's `de_thread`).
         let old_tid = cx.cur.pid;
+        // (Out of user code first, those running on other CPUs: none goes
+        // back in, this thread holding their address space's lock until the
+        // new image is in place.)
+        mem.stop_runners();
         Self::de_thread(sh, cx);
         // A thread of it held as it failed, for the snapshot of that, went
         // with the others: the program it failed in is no more.
@@ -9864,8 +9909,10 @@ impl Kernel {
         // A sibling between two steps on another CPU's worker (not checked
         // out, so marked dead right here) must not run again: its worker sees
         // this move under the memory lock this step holds.
+        // (And one in user code on its CPU comes out of it now.)
         if killed {
             mem.kill_gen = mem.kill_gen.wrapping_add(1);
+            mem.stop_runners();
         }
         // Their tracers have exits to hear of.
         for t in tracers {

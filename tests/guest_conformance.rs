@@ -82,6 +82,7 @@ const PROGRAMS: &[&str] = &[
     "fileflags",
     "uio",
     "ranges",
+    "smp_threads",
     "chld_reap",
     "sigmap",
 ];
@@ -553,6 +554,36 @@ fn a_parent_told_of_its_childs_death_finds_it_on_several_cpus() {
             assert!(
                 out.lines().any(|l| l == "PASS") && !out.contains("FAIL"),
                 "{cpus} CPUs:\n{out}"
+            );
+        }
+    }
+}
+
+/// Threads that run at once on their own CPUs share their process's
+/// mappings as they are: what `mprotect` (to read-only, or to `PROT_NONE`
+/// of a page that keeps its frame), `munmap` or a copy-on-write takes
+/// away from one is gone for the others when the call returns (on KVM each
+/// CPU's TLB has to hear of it), a write waiting on a full pipe ends
+/// where another thread unmapped its buffer, `membarrier` reaches them, and a
+/// restartable sequence is aborted where its thread is interrupted. On 4
+/// CPUs, a few times over, on each backend.
+#[test]
+fn threads_on_several_cpus_share_their_mappings_as_they_change() {
+    let Some(root) = built() else { return };
+    for interp in ["", "rsemu"] {
+        for _ in 0..if interp.is_empty() { 6 } else { 1 } {
+            let env = [("NIXVM_INTERP", interp), ("NIXVM_CPUS", "4")];
+            let out = text(&run(
+                root,
+                "smp_threads",
+                &[],
+                &env[usize::from(interp.is_empty())..],
+                "120",
+            ));
+            assert!(out.contains("guest cpus=4"), "NIXVM_CPUS not read:\n{out}");
+            assert!(
+                out.lines().any(|l| l == "PASS") && !out.contains("FAIL"),
+                "NIXVM_INTERP={interp:?}:\n{out}"
             );
         }
     }

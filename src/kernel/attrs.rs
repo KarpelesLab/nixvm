@@ -882,12 +882,14 @@ impl Kernel {
         self.sys_mprotect(addr, len, prot, mem)
     }
 
-    /// `membarrier(cmd, flags, cpu_id)`. Every thread of a process runs either
-    /// serialized on one host thread or under the address-space lock, so any
-    /// requested barrier already holds by the time the call returns; what is
-    /// kept faithful is the command set (`QUERY`), the registration rule
-    /// (private expedited commands before registering are `EPERM`), and
-    /// `GET_REGISTRATIONS`.
+    /// `membarrier(cmd, flags, cpu_id)`. A barrier command brings the
+    /// process's other threads out of user code (each is on a CPU of its own
+    /// on a hardware backend: [`GuestMemory::stop_runners`]), which orders
+    /// everything they did before it against everything they do after; where
+    /// they run one at a time, or under the address-space lock, it holds
+    /// already. The command set (`QUERY`), the registration rule (private
+    /// expedited commands before registering are `EPERM`) and
+    /// `GET_REGISTRATIONS` are Linux's.
     #[allow(clippy::unused_self)]
     pub(super) fn sys_membarrier(
         &self,
@@ -921,7 +923,10 @@ impl Kernel {
         let reg = sh.membarrier.entry(cx.cur.mm).or_default();
         match cmd {
             QUERY => ALL as i64,
-            GLOBAL => 0,
+            GLOBAL => {
+                mem.stop_runners();
+                0
+            }
             REGISTER_GLOBAL_EXPEDITED
             | REGISTER_PRIVATE_EXPEDITED
             | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
@@ -936,6 +941,7 @@ impl Kernel {
             | PRIVATE_EXPEDITED_SYNC_CORE
             | PRIVATE_EXPEDITED_RSEQ => {
                 if cmd == GLOBAL_EXPEDITED || *reg & (cmd << 1) != 0 {
+                    mem.stop_runners();
                     // Each of the others (on any CPU, which is more than
                     // `FLAG_CPU` asks) restarts the sequence it is in.
                     if cmd == PRIVATE_EXPEDITED_RSEQ {

@@ -396,6 +396,10 @@ impl Kernel {
             }
             oparg = 1 << oparg;
         }
+        // The word is read and written back as one step: the process's
+        // other threads, which run on their CPUs meanwhile and change it
+        // with atomic instructions, stay out of user code until it is.
+        mem.stop_runners();
         let Ok(old) = mem.read_u32(uaddr2) else {
             return err(Errno::EFAULT);
         };
@@ -463,6 +467,8 @@ impl Kernel {
             Self::futex_done(cx);
             return 0;
         }
+        // (Read and written back as one step: see `futex_wake_op`.)
+        mem.stop_runners();
         let Ok(word) = mem.read_u32(uaddr) else {
             Self::futex_done(cx);
             return err(Errno::EFAULT);
@@ -535,6 +541,8 @@ impl Kernel {
         key: FutexKey,
         uaddr: u64,
     ) -> i64 {
+        // (Read and written back as one step: see `futex_wake_op`.)
+        mem.stop_runners();
         let Ok(word) = mem.read_u32(uaddr) else {
             return err(Errno::EFAULT);
         };

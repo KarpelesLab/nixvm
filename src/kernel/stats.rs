@@ -67,9 +67,12 @@ pub enum Event {
     GuestRun,
     /// An address space copied for a `fork`.
     ForkCopy,
+    /// A process's other threads called out of the guest on their CPUs, for
+    /// a mapping one of them takes away (a TLB shootdown).
+    Shootdown,
 }
 
-const EVENTS: usize = 8;
+const EVENTS: usize = 9;
 const EVENT_NAMES: [&str; EVENTS] = [
     "fault:file",
     "fault:anon",
@@ -79,6 +82,7 @@ const EVENT_NAMES: [&str; EVENTS] = [
     "file:eager-fill",
     "guest:run",
     "fork:copy-mm",
+    "tlb:shootdown",
 ];
 
 static EVENTS_T: [Cell; EVENTS] = [const { Cell::new() }; EVENTS];

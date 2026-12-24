@@ -31,6 +31,20 @@
 //! walks these concurrently yet, so the invariant holds by construction when
 //! Phase 3 wires them in.
 //!
+//! # Threads running at once
+//! The threads of one process share its tree, and on a hardware backend each
+//! runs on a vcpu of its own with the address space's lock released. A vcpu
+//! caches translations (its TLB), so a mapping taken away or narrowed must
+//! be out of every one of them before its frame is used for anything else,
+//! and before the call that took it away returns (`munmap`, `mprotect`, a
+//! copy-on-write break, `fork`). So each vcpu out there is on a list here
+//! ([`Runners`]), and whatever changes a present entry first calls them all
+//! out of the guest ([`Runners::stop`]): a TLB shootdown. None gets back in
+//! before the change is done, since going in takes the lock the changer
+//! holds, and each flushes its TLB on the way in (see
+//! `GuestMemory::tlb_generation`). An entry that only *appears* needs none
+//! of this: a CPU caches no translation for a page that isn't there.
+//!
 //! # `destroy`, not `Drop`
 //! An [`AddrSpace`] owns frames in the shared pool, but freeing them requires the
 //! `FrameAllocator` and `PhysMem`, which `Drop` cannot borrow. So teardown is the
@@ -46,6 +60,92 @@
 
 use super::mem::{PAGE_SIZE, Prot};
 use super::phys::{FrameAllocator, PhysMem};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// One run of a vcpu with its address space's lock released, as the thread
+/// running it and [`Runners::stop`] both see it.
+#[derive(Debug, Default)]
+pub(crate) struct UnlockedRun {
+    /// Set, under the address space's lock, before the lock is released for
+    /// the run; cleared by the vcpu's thread once it is out of the guest.
+    in_guest: AtomicBool,
+    /// [`Runners::stop`] kicked it out of the guest, and the interruption
+    /// that makes hasn't been taken for one yet.
+    called_out: AtomicBool,
+}
+
+impl UnlockedRun {
+    /// Whether an interruption of the run is (also) [`Runners::stop`]'s
+    /// doing, rather than the end of the task's time on its CPU. Asked once
+    /// per interruption.
+    pub(crate) fn was_called_out(&self) -> bool {
+        self.called_out.swap(false, Ordering::SeqCst)
+    }
+
+    /// The vcpu is out of the guest: it uses none of its cached translations
+    /// again before it has taken the address space's lock.
+    pub(crate) fn left(&self) {
+        self.in_guest.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The vcpus running an address space's threads with its lock released.
+#[derive(Default)]
+pub(crate) struct Runners(Vec<(Arc<UnlockedRun>, super::Kick)>);
+
+impl std::fmt::Debug for Runners {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Runners({})", self.0.len())
+    }
+}
+
+impl Runners {
+    /// A vcpu is about to run with the lock released: `kick` brings it out
+    /// of the guest, and it calls [`UnlockedRun::left`] once it is.
+    pub(crate) fn enter(&mut self, run: &Arc<UnlockedRun>, kick: super::Kick) {
+        self.0.retain(|(r, _)| r.in_guest.load(Ordering::SeqCst));
+        run.in_guest.store(true, Ordering::SeqCst);
+        self.0.push((Arc::clone(run), kick));
+    }
+
+    /// Call every vcpu out of the guest and wait until each is. The caller
+    /// holds the address space's lock, which they need to go back in: none
+    /// runs again until it is released.
+    pub(crate) fn stop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let t0 = crate::kernel::stats::start();
+        let mut out = false;
+        for (run, kick) in &self.0 {
+            if run.in_guest.load(Ordering::SeqCst) {
+                run.called_out.store(true, Ordering::SeqCst);
+                kick();
+                out = true;
+            }
+        }
+        // A kick ends a run within microseconds, unless the host has the
+        // vcpu's thread descheduled.
+        let mut spins = 0u32;
+        while self
+            .0
+            .iter()
+            .any(|(r, _)| r.in_guest.load(Ordering::SeqCst))
+        {
+            if spins < 200 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        self.0.clear();
+        if out {
+            crate::kernel::stats::event(crate::kernel::stats::Event::Shootdown, t0);
+        }
+    }
+}
 
 /// The descriptor format of a page-table tree. Both are 4-level, 4 KiB-granule,
 /// 48-bit trees of 512 eight-byte entries indexed by the same virtual-address
@@ -153,6 +253,21 @@ impl Enc {
             arm: phys.format() == PtFormat::Aarch64,
             base: phys.base(),
         }
+    }
+
+    /// Whether putting leaf `new` where the present leaf `old` is takes
+    /// anything away from a CPU that has `old` cached: another frame, or a
+    /// kind of access no longer allowed. One that only allows more does not:
+    /// a CPU going by the old entry faults, and the fault finds the access
+    /// allowed and goes back (the CPU drops the entry it faulted on).
+    fn narrows(self, old: u64, new: u64) -> bool {
+        if self.arm {
+            return old != new;
+        }
+        (old ^ new) & ADDR_MASK != 0
+            || (old & RW != 0 && new & RW == 0)
+            || (old & US != 0 && new & US == 0)
+            || (old & NX == 0 && new & NX != 0)
     }
 
     /// The pool physical address an entry points at.
@@ -287,6 +402,9 @@ pub enum MapErr {
 pub struct AddrSpace {
     /// Physical address of the PML4 frame (the `CR3` value).
     pml4: u64,
+    /// The vcpus running this space's threads with its lock released, to
+    /// call out before a present entry changes (see the module docs).
+    pub(crate) runners: Runners,
     // TODO: a small direct-mapped software TLB (last N vaddr→paddr+prot),
     // flushed on every map/unmap/protect/fork_cow, to make repeated `translate`
     // cheap for the Phase 3 interpreter. Correctness first; omitted for now.
@@ -298,7 +416,10 @@ impl AddrSpace {
     #[must_use]
     pub fn new(fa: &mut FrameAllocator, phys: &PhysMem) -> Option<Self> {
         let pml4 = fa.alloc(phys)?; // alloc returns a zeroed frame
-        Some(Self { pml4 })
+        Some(Self {
+            pml4,
+            runners: Runners::default(),
+        })
     }
 
     /// The PML4 physical address — the `CR3` value and the address space's
@@ -312,7 +433,10 @@ impl AddrSpace {
     /// is the permanently pinned, zeroed null frame, so every lookup finds nothing
     /// and [`AddrSpace::map`] refuses.
     pub(crate) fn retired() -> Self {
-        Self { pml4: 0 }
+        Self {
+            pml4: 0,
+            runners: Runners::default(),
+        }
     }
 
     /// Read the entry at slot `idx` of the table at `table_pa`.
@@ -383,10 +507,15 @@ impl AddrSpace {
         let leaf_pa = pt + table_index(vaddr, 1) * 8;
         let old = phys.read_u64(leaf_pa);
         let old_frame = (old & P != 0).then(|| enc.addr(old));
+        let new = enc.leaf(frame_pa, prot, supervisor);
+        // Another mapping where one was: out of every TLB first.
+        if old & P != 0 && enc.narrows(old, new) {
+            self.runners.stop();
+        }
 
         // Single aligned store: a concurrent hardware walker sees whole-old or
         // whole-new, never a torn PTE.
-        phys.write_u64_atomic(leaf_pa, enc.leaf(frame_pa, prot, supervisor));
+        phys.write_u64_atomic(leaf_pa, new);
         Ok(old_frame)
     }
 
@@ -429,7 +558,11 @@ impl AddrSpace {
         if entry & P == 0 {
             return false;
         }
-        phys.write_u64_atomic(leaf_pa, enc.leaf(enc.addr(entry), prot, supervisor));
+        let new = enc.leaf(enc.addr(entry), prot, supervisor);
+        if enc.narrows(entry, new) {
+            self.runners.stop();
+        }
+        phys.write_u64_atomic(leaf_pa, new);
         true
     }
 
@@ -457,6 +590,7 @@ impl AddrSpace {
             return None;
         }
         let frame = enc.addr(entry);
+        self.runners.stop();
         phys.write_u64_atomic(leaf_pa, 0);
 
         // Walk back up: free each table that just became empty and clear the
@@ -498,7 +632,7 @@ impl AddrSpace {
                 (start, end),
                 fa,
                 phys,
-                &mut frames,
+                (&mut frames, &mut self.runners),
             );
         }
         frames
@@ -543,7 +677,13 @@ impl AddrSpace {
     pub fn fork_cow(&mut self, fa: &mut FrameAllocator, phys: &PhysMem) -> Option<Self> {
         let enc = Enc::of(phys);
         let child_pml4 = fa.alloc(phys)?;
-        let child = Self { pml4: child_pml4 };
+        let child = Self {
+            pml4: child_pml4,
+            runners: Runners::default(),
+        };
+        // The other threads stay out while the tree is copied and then made
+        // read-only: a store of theirs in between would be in one copy only.
+        self.runners.stop();
         if clone_subtree(enc, PML4_LEVEL, self.pml4, child_pml4, fa, phys).is_err() {
             // Undo everything the first pass did without having touched the parent.
             child.destroy(fa, phys);
@@ -561,6 +701,7 @@ impl AddrSpace {
     /// changes after its first tables were built.
     pub(crate) fn reencode(&mut self, from: Enc, to: Enc, phys: &PhysMem) {
         if self.pml4 != 0 && from != to {
+            self.runners.stop();
             reencode_subtree(from, to, PML4_LEVEL, self.pml4, phys);
         }
     }
@@ -568,10 +709,13 @@ impl AddrSpace {
     /// Tear down the whole tree: `decref` every mapped data frame and free every
     /// page-table frame (leaves up through the PML4) back to `fa`. Consumes the
     /// `AddrSpace` — see the module docs on why this can't be `Drop`.
-    pub fn destroy(self, fa: &mut FrameAllocator, phys: &PhysMem) {
+    pub fn destroy(mut self, fa: &mut FrameAllocator, phys: &PhysMem) {
         if self.pml4 == 0 {
             return;
         }
+        // (A thread still in the guest is one its process's `execve` or exit
+        // has already killed.)
+        self.runners.stop();
         free_subtree(Enc::of(phys), PML4_LEVEL, self.pml4, fa, phys);
         fa.free(self.pml4);
     }
@@ -651,7 +795,7 @@ fn unmap_subtree(
     (start, end): (u64, u64),
     fa: &mut FrameAllocator,
     phys: &PhysMem,
-    frames: &mut Vec<u64>,
+    (frames, runners): (&mut Vec<u64>, &mut Runners),
 ) -> bool {
     let span = 1u64 << (12 + 9 * (level - 1));
     let first = start.max(base).saturating_sub(base) / span;
@@ -664,12 +808,15 @@ fn unmap_subtree(
         }
         let pa = enc.addr(e);
         if level == 1 {
+            // (Once: the list is empty after.)
+            runners.stop();
             frames.push(pa);
             phys.write_u64_atomic(table_pa + idx * 8, 0);
             changed = true;
         } else {
             let sub_base = base + idx * span;
-            if unmap_subtree(enc, level - 1, pa, sub_base, (start, end), fa, phys, frames) {
+            let out = (&mut *frames, &mut *runners);
+            if unmap_subtree(enc, level - 1, pa, sub_base, (start, end), fa, phys, out) {
                 phys.write_u64_atomic(table_pa + idx * 8, 0);
                 fa.free(pa);
                 changed = true;
@@ -767,6 +914,102 @@ mod tests {
         let (phys, fa) = pool(nframes);
         phys.set_format(PtFormat::Aarch64);
         (phys, fa)
+    }
+
+    /// A vcpu "in the guest" on `space`, and how many times it was called
+    /// out: its kick counts and leaves, as a vcpu's thread does.
+    fn runner(space: &mut AddrSpace) -> Arc<std::sync::atomic::AtomicUsize> {
+        let run = Arc::new(UnlockedRun::default());
+        let kicks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (r, k) = (Arc::clone(&run), Arc::clone(&kicks));
+        space.runners.enter(
+            &run,
+            Arc::new(move || {
+                k.fetch_add(1, Ordering::SeqCst);
+                r.left();
+            }),
+        );
+        kicks
+    }
+
+    /// The other vcpus are called out of the guest before a mapping they
+    /// may have cached is taken away or narrowed, and not for one that
+    /// only appears or allows more.
+    #[test]
+    fn a_change_that_takes_a_mapping_away_calls_the_other_cpus_out_first() {
+        let (phys, mut fa) = pool(64);
+        let mut space = AddrSpace::new(&mut fa, &phys).unwrap();
+        let f0 = fa.alloc(&phys).unwrap();
+        let f1 = fa.alloc(&phys).unwrap();
+        let out = |space: &mut AddrSpace, change: &mut dyn FnMut(&mut AddrSpace)| {
+            let kicks = runner(space);
+            change(space);
+            kicks.load(Ordering::SeqCst)
+        };
+        // A page that appears: nothing to forget.
+        let n = out(&mut space, &mut |s| {
+            s.map(0x1000, f0, Prot::READ, false, &mut fa, &phys)
+                .unwrap();
+        });
+        assert_eq!(n, 0, "a new mapping");
+        // More allowed (read-only to writable): a fault finds it.
+        let n = out(&mut space, &mut |s| {
+            assert!(s.protect(0x1000, Prot::rw(), false, &phys));
+        });
+        assert_eq!(n, 0, "a wider protection");
+        // The same again.
+        let n = out(&mut space, &mut |s| {
+            assert!(s.protect(0x1000, Prot::rw(), false, &phys));
+        });
+        assert_eq!(n, 0, "no change");
+        // Less allowed, another frame, and gone: each calls them out.
+        let n = out(&mut space, &mut |s| {
+            assert!(s.protect(0x1000, Prot::READ, false, &phys));
+        });
+        assert_eq!(n, 1, "a narrower protection");
+        let n = out(&mut space, &mut |s| {
+            s.map(0x1000, f1, Prot::READ, false, &mut fa, &phys)
+                .unwrap();
+        });
+        assert_eq!(n, 1, "another frame");
+        let n = out(&mut space, &mut |s| {
+            assert_eq!(s.unmap(0x1000, &mut fa, &phys), Some(f1));
+        });
+        assert_eq!(n, 1, "an unmap");
+        // A range, once however many pages it has; nothing where none is mapped.
+        for va in [0x4000, 0x5000, 0x6000] {
+            let f = fa.alloc(&phys).unwrap();
+            space.map(va, f, Prot::rw(), false, &mut fa, &phys).unwrap();
+        }
+        let n = out(&mut space, &mut |s| {
+            assert_eq!(s.unmap_range(0x4000, 0x7000, &mut fa, &phys).len(), 3);
+        });
+        assert_eq!(n, 1, "a range");
+        let n = out(&mut space, &mut |s| {
+            assert_eq!(s.unmap_range(0x4000, 0x7000, &mut fa, &phys), [0u64; 0]);
+        });
+        assert_eq!(n, 0, "an empty range");
+        // A fork makes the parent's pages read-only.
+        let f = fa.alloc(&phys).unwrap();
+        space
+            .map(0x8000, f, Prot::rw(), false, &mut fa, &phys)
+            .unwrap();
+        let kicks = runner(&mut space);
+        let child = space.fork_cow(&mut fa, &phys).unwrap();
+        assert_eq!(kicks.load(Ordering::SeqCst), 1, "a fork");
+        child.destroy(&mut fa, &phys);
+        // One that already left isn't kicked.
+        let run = Arc::new(UnlockedRun::default());
+        let kicked = Arc::new(AtomicBool::new(false));
+        let k = Arc::clone(&kicked);
+        space
+            .runners
+            .enter(&run, Arc::new(move || k.store(true, Ordering::SeqCst)));
+        run.left();
+        assert!(!run.was_called_out());
+        space.unmap(0x8000, &mut fa, &phys).unwrap();
+        assert!(!kicked.load(Ordering::SeqCst), "it had left");
+        space.destroy(&mut fa, &phys);
     }
 
     #[test]

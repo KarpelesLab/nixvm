@@ -22,6 +22,7 @@ macro_rules! mark_tlb_dirty {
 
 use super::ctrl;
 use super::filemap::{FileMap, FileVma, PageError, Region, SHRINK_EPOCH};
+pub(crate) use super::pagetable::UnlockedRun;
 use super::pagetable::{AddrSpace, Enc, PtFormat};
 use super::pagevec::PageVec;
 use super::phys::{FrameAllocator, PhysMem};
@@ -244,15 +245,13 @@ pub struct GuestMemory {
     /// [`GuestMemory::kstack_pa`].
     kstack_pa: u64,
     /// True once a second task shares this address space (`CLONE_VM`/`CLONE_THREAD`
-    /// — a pthread). Concurrent threads of one address space can't run KVM in
-    /// parallel: they share one page-table tree, and one thread's page-table
-    /// edit leaves siblings' TLBs stale. (They once shared a kernel stack too,
-    /// whose `#PF` frames they overwrote; each host thread has its own now,
-    /// see [`ctrl::CPU_SLOTS`].) The SMP scheduler therefore
-    /// runs a shared space *serialized* (holding the per-space memory lock across
-    /// the run, like the interpreter) instead of lockless. Distinct processes have
-    /// distinct spaces/locks, so cross-process parallelism is unaffected. Sticky:
-    /// stays set after a thread exits (harmless — just keeps that space serial).
+    /// — a pthread). Its threads share one page-table tree; on KVM each
+    /// still runs on a vcpu of its own, at once, with the space's lock
+    /// released, and a thread that takes a mapping away calls the others
+    /// out of the guest first ([`GuestMemory::enter_unlocked`]). (On the
+    /// other backends they take turns under that lock.)
+    /// (Each host thread has its own kernel stack for their `#PF` frames:
+    /// [`ctrl::CPU_SLOTS`].) Sticky: stays set after a thread exits.
     shared: bool,
     /// The memory cgroup (allocator slot) frames this address space allocates
     /// are charged to: its tasks' cgroup's, set by the kernel as they run.
@@ -1125,8 +1124,7 @@ impl GuestMemory {
         self.kstack_pa
     }
 
-    /// Whether a second task shares this address space (a `CLONE_VM` thread) — the
-    /// SMP scheduler must run such a space serialized, not lockless. See [`shared`].
+    /// Whether a second task shares this address space (a `CLONE_VM` thread).
     #[must_use]
     pub(crate) fn is_shared(&self) -> bool {
         self.shared
@@ -1136,6 +1134,26 @@ impl GuestMemory {
     /// `CLONE_VM`/`CLONE_THREAD` task is created against it). Sticky.
     pub(crate) fn mark_shared(&mut self) {
         self.shared = true;
+    }
+
+    /// A vcpu is about to run one of this space's threads with the space's
+    /// lock released (a hardware backend's [`Vcpu::run_bare`](super::Vcpu::run_bare)):
+    /// `kick` ends that run, and the vcpu's thread calls
+    /// [`UnlockedRun::left`] once it is out of the guest. Until then
+    /// whatever takes a mapping away from this space calls it out first
+    /// ([`Self::stop_runners`]), so its TLB never outlives a mapping.
+    pub(crate) fn enter_unlocked(&mut self, run: &Arc<UnlockedRun>, kick: super::Kick) {
+        self.space.runners.enter(run, kick);
+    }
+
+    /// Bring every vcpu running this space's threads out of the guest, and
+    /// wait until each is. None goes back in before the caller releases the
+    /// space's lock. What a thread did before this returns has happened as
+    /// far as the others can tell, and each sees memory as it is now: what
+    /// `membarrier` asks, and what an `exit_group` needs of the threads it
+    /// kills. (Changing a mapping does it by itself.)
+    pub(crate) fn stop_runners(&mut self) {
+        self.space.runners.stop();
     }
 
     /// Take and clear the "page tables changed" flag: whether a present leaf was
