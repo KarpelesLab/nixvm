@@ -379,7 +379,11 @@ once into the cache and started from that file afterwards (`nixvm run
 --image`, `nixvm pull`, `SandboxBuilder::image`, `image::pull`): keyed by the
 manifest digest, each 64 KiB checked against the file's table of hashes as it
 is read, a damaged or truncated one made again from the cached layers, and
-read-only for a guest whose share holds the cache directory. `nixvm run --
+read-only for a guest whose share holds the cache directory. What a tag
+named is remembered, so a start by tag asks the registry once and then goes
+by the cache, offline too, until `--pull always` or `nixvm pull` asks again
+(`--pull missing|always|never`, `NIXVM_PULL`, as `docker run --pull`).
+`nixvm run --
 <cmd>` and `nixvm shell` with no root named start in `/work` on the official
 Alpine image, pinned by digest and pulled on first use (`--empty-root` for
 none; a build without `oci` and `fetch` says it can't pull). `run` takes
@@ -405,8 +409,6 @@ run went.
   - Restoring a snapshot of an image root flattens the layers in memory
     again instead of opening the cached root, and a `docker save` or OCI
     layout archive is flattened at every start.
-  - An image named by tag asks the registry what the tag names at every
-    start (about half a second); only a reference by digest starts offline.
   - No `docker run` named volumes, published ports or healthchecks.
   - No config file (`nixvm.toml`), no structured logging: the parser is
     hand-written and diagnostics are `NIXVM_*` switches.

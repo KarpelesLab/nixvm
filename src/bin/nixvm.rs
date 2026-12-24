@@ -8,7 +8,7 @@
 //! nixvm run [--mem <bytes>] [--cpus <n>] [--workdir <dir>] [--arch <arch>] -- <cmd> [args...]   (the default root: Alpine)
 //! nixvm run (--root <dir> | --empty-root) [-v <host dir>:<guest dir>[:ro]]... [--workdir-ro] [--timeout <dur>] [--interp] -- <cmd> [args...]
 //! nixvm run --root <dir> --display 1024x768 [--display-png <path>] [--x11] -- <gui app> [args...]
-//! nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>] [-- <args>...]
+//! nixvm run --image <name|archive> [--pull missing|always|never] [--entrypoint <prog>] [--user <user>] [-- <args>...]
 //! nixvm run --image <name> --arch armv7|armv6 [-- <args>...]   (32-bit ARM)
 //! nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>] [--no-host-pkg] [-- <cmd> [args...]]
 //! nixvm run --azusa --nvidia -- <cmd> [args...]   (the host's NVIDIA GPU: CUDA, NVENC, NVDEC)
@@ -345,6 +345,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut root_given: Option<&str> = None;
     let mut empty_root = false;
     let mut term_set = false;
+    // `--pull`: whether the registry is asked what an image's tag names.
+    let mut pull: Option<String> = None;
     let mut i = 0;
     // Parse options until the `--` separator, then the rest is the command.
     let command: Vec<String> = loop {
@@ -542,6 +544,21 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 root_given = Some("--image");
                 i += 2;
             }
+            Some("--pull") => {
+                let Some(policy) = args.get(i + 1) else {
+                    eprintln!("nixvm: {PULL_NEEDED}");
+                    return ExitCode::FAILURE;
+                };
+                builder = match with_pull_policy(builder, policy) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("nixvm: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                pull = Some(policy.clone());
+                i += 2;
+            }
             Some("--azusa") => {
                 azusa.enabled = true;
                 i += 1;
@@ -727,7 +744,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
             eprintln!("nixvm run: no command given");
             return ExitCode::FAILURE;
         }
-        builder = match default_root(builder, guest_arch) {
+        builder = match default_root(builder, guest_arch, pull.as_deref()) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("nixvm run: {e}");
@@ -875,14 +892,41 @@ fn image_platform(arch: Option<GuestArch>) -> nixvm::oci::Platform {
     }
 }
 
+/// What `--pull` is told when it isn't given one of its three words.
+const PULL_NEEDED: &str = "--pull needs missing (the default: ask the registry only for what \
+     the image cache doesn't have), always (ask what a tag names at every start) or never \
+     (start only what the cache has)";
+
+/// `--pull <policy>`: whether the registry is asked what an image's tag
+/// names.
+#[cfg(feature = "oci")]
+fn with_pull_policy(
+    builder: nixvm::sandbox::SandboxBuilder,
+    policy: &str,
+) -> Result<nixvm::sandbox::SandboxBuilder, String> {
+    nixvm::oci::PullPolicy::parse(policy)
+        .map(|p| builder.pull_policy(p))
+        .ok_or_else(|| format!("{PULL_NEEDED}, not `{policy}`"))
+}
+
+#[cfg(not(feature = "oci"))]
+fn with_pull_policy(
+    _builder: nixvm::sandbox::SandboxBuilder,
+    _policy: &str,
+) -> Result<nixvm::sandbox::SandboxBuilder, String> {
+    Err("--pull: this nixvm was built without the `oci` feature".into())
+}
+
 /// How an image is pulled from here: `NIXVM_REGISTRY_USER` and
-/// `NIXVM_REGISTRY_PASSWORD` log in.
+/// `NIXVM_REGISTRY_PASSWORD` log in, and `policy` says whether a tag the
+/// cache has an answer for is asked for again.
 #[cfg(all(feature = "oci", feature = "fetch"))]
-fn pull_options<'a>() -> nixvm::image::PullOptions<'a> {
+fn pull_options<'a>(policy: nixvm::oci::PullPolicy) -> nixvm::image::PullOptions<'a> {
     nixvm::image::PullOptions {
         credentials: std::env::var("NIXVM_REGISTRY_USER")
             .ok()
             .zip(std::env::var("NIXVM_REGISTRY_PASSWORD").ok()),
+        policy,
         ..nixvm::image::PullOptions::default()
     }
 }
@@ -896,21 +940,30 @@ fn pull_options<'a>() -> nixvm::image::PullOptions<'a> {
 fn default_root(
     builder: nixvm::sandbox::SandboxBuilder,
     arch: Option<GuestArch>,
+    pull: Option<&str>,
 ) -> Result<nixvm::sandbox::SandboxBuilder, String> {
-    use nixvm::image::{ImageStore, cached_image_platform, pull_image_platform};
-    use nixvm::oci::OciError;
+    use nixvm::image::{ImageStore, cached_image_for, pull_image_platform};
+    use nixvm::oci::{OciError, PullPolicy};
     let reference = default_image();
     let platform = image_platform(arch);
     let store = ImageStore::default_location();
     let other = "--image, --root or --azusa give another root, --empty-root an empty one";
-    match cached_image_platform(&reference, platform, store.root()) {
+    // `--pull` (checked where it was read), else `NIXVM_PULL`.
+    let policy = match pull.and_then(PullPolicy::parse) {
+        Some(p) => p,
+        None => PullPolicy::from_env()?.unwrap_or_default(),
+    };
+    match cached_image_for(&reference, platform, store.root(), policy) {
         Ok(Some(_)) => {}
         Ok(None) => {
-            eprintln!(
-                "nixvm: pulling the default root, {reference} ({platform}), into {}",
-                store.root().display()
-            );
-            match pull_image_platform(&reference, platform, store.root(), pull_options()) {
+            // (`never` fetches nothing: the pull below says what is missing.)
+            if policy != PullPolicy::Never {
+                eprintln!(
+                    "nixvm: pulling the default root, {reference} ({platform}), into {}",
+                    store.root().display()
+                );
+            }
+            match pull_image_platform(&reference, platform, store.root(), pull_options(policy)) {
                 Ok(_) => {}
                 // A cache that can't be written: the run pulls it into
                 // memory, every time.
@@ -931,6 +984,7 @@ fn default_root(
 fn default_root(
     _builder: nixvm::sandbox::SandboxBuilder,
     _arch: Option<GuestArch>,
+    _pull: Option<&str>,
 ) -> Result<nixvm::sandbox::SandboxBuilder, String> {
     Err(
         "no root given, and this nixvm was built without the `oci` and `fetch` features, \
@@ -1330,7 +1384,9 @@ fn cmd_pull(args: &[String]) -> ExitCode {
         };
         let store = nixvm::image::ImageStore::default_location();
         let platform = image_platform(arch);
-        match nixvm::image::pull_image_platform(&name, platform, store.root(), pull_options()) {
+        // Asked for by name: the registry says what the name stands for now.
+        let opts = pull_options(nixvm::oci::PullPolicy::Always);
+        match nixvm::image::pull_image_platform(&name, platform, store.root(), opts) {
             Ok(img) => {
                 let size = std::fs::metadata(&img.path).map_or(0, |m| m.len());
                 println!(
@@ -1355,14 +1411,15 @@ fn cmd_pull(args: &[String]) -> ExitCode {
     }
 }
 
-/// `nixvm images`: the roots in the image cache. `nixvm images prune`:
-/// remove what nothing there needs; `--unused <dur>` the roots not used for
-/// that long too, `--layers` the compressed layers of the roots that stay,
-/// `--all` everything.
+/// `nixvm images`: the roots in the image cache, and what each tag named
+/// when the registry was last asked. `nixvm images prune`: remove what
+/// nothing there needs; `--unused <dur>` the roots not used for that long
+/// too, `--layers` the compressed layers of the roots that stay, `--all`
+/// everything.
 fn cmd_images(args: &[String]) -> ExitCode {
     #[cfg(all(feature = "oci", feature = "fetch"))]
     {
-        use nixvm::image::{ImageStore, PruneOptions, cached_roots, prune};
+        use nixvm::image::{ImageStore, PruneOptions, cached_roots, cached_tags, prune};
         const USAGE: &str =
             "usage: nixvm images | nixvm images prune [--unused <dur>] [--layers] [--all]";
         let store = ImageStore::default_location();
@@ -1380,6 +1437,19 @@ fn cmd_images(args: &[String]) -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
+                // What each tag named when the registry was last asked: a
+                // start by the tag takes that, without asking again
+                // (`--pull missing`, the default).
+                let tags = cached_tags(cache).unwrap_or_default();
+                let tag_line = |t: &nixvm::image::CachedTag| {
+                    format!(
+                        "{} ({}) was {} {}",
+                        printable(&t.record.name),
+                        t.record.platform,
+                        t.record.digest,
+                        asked(t.record.resolved)
+                    )
+                };
                 for root in &roots {
                     let used = root.last_used.map_or_else(String::new, ago);
                     let state = if root.whole {
@@ -1395,6 +1465,17 @@ fn cmd_images(args: &[String]) -> ExitCode {
                     for name in &root.names {
                         println!("    {}", printable(name));
                     }
+                    for tag in &tags {
+                        if tag.manifest_digest.as_ref() == Some(&root.manifest_digest) {
+                            println!("    tag {}", tag_line(tag));
+                        }
+                    }
+                }
+                for tag in tags.iter().filter(|t| t.manifest_digest.is_none()) {
+                    println!(
+                        "tag {}: not in the cache any more, asked for again when next used",
+                        tag_line(tag)
+                    );
                 }
                 let total: u64 = roots.iter().map(|r| r.size).sum();
                 println!(
@@ -1472,6 +1553,21 @@ fn ago(then: std::time::SystemTime) -> String {
         0 => "used this hour".into(),
         1..24 => format!("used {hours}h ago"),
         _ => format!("used {}d ago", hours / 24),
+    }
+}
+
+/// When the registry was asked what a tag names, `then` seconds after the
+/// Unix epoch: `asked 3h ago`.
+#[cfg(all(feature = "oci", feature = "fetch"))]
+fn asked(then: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    // (A record from the future is a clock that moved, or somebody's word.)
+    match now.saturating_sub(then) / 3600 {
+        0 => "asked this hour".into(),
+        hours @ 1..24 => format!("asked {hours}h ago"),
+        hours => format!("asked {}d ago", hours / 24),
     }
 }
 
@@ -2538,8 +2634,9 @@ fn print_usage() {
                    [--arch <arch>] [--env KEY=VAL]... [--display WxH [--display-png PATH] [--x11]]\n              \
                    [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F]]\n              \
                    [--kms WxH [--kms-png PATH]] [--sound] -- <cmd> [args...]\n    \
-         nixvm run --image <name|archive> [--entrypoint <prog>] [--user <user>]\n              \
-                   [--env KEY=VAL]... [--nvidia] [-- <args>...]\n    \
+         nixvm run --image <name|archive> [--pull missing|always|never]\n              \
+                   [--entrypoint <prog>] [--user <user>] [--env KEY=VAL]... [--nvidia]\n              \
+                   [-- <args>...]\n    \
          nixvm run --azusa [--azusa-root <dir>] [--azusa-channel <name>]\n              \
                    [--no-host-pkg] [--nvidia] [-- <cmd> [args...]]\n    \
          nixvm run ... [--url-file <guest path>=<url>]... [--max-fetch <size>] -- <cmd>\n    \
@@ -2580,7 +2677,7 @@ fn print_usage() {
          pulled by nixvm itself on first use (one line on stderr says so; the\n\
          guest gets no network from it), then started from the image cache with\n\
          no request to anyone. NIXVM_DEFAULT_IMAGE names another image (by digest,\n\
-         to keep that); --empty-root gives an empty root instead (for a static\n\
+         to pin what it is); --empty-root gives an empty root instead (for a static\n\
          binary in /work), which is also what a build that can't pull must be told.\n\
          -v HOST:GUEST[:ro] (--volume) shares one more host directory at GUEST,\n\
          read-write unless :ro; repeatable. --workdir-ro makes /work read-only.\n\
@@ -2636,12 +2733,17 @@ fn print_usage() {
          `docker save` / OCI layout archive) as `docker run` would: arguments\n\
          replace its Cmd. Set NIXVM_NET=host for network access. A registry\n\
          image is flattened once into the image cache and started from that file\n\
-         afterwards, each part checked against the image's digests as it is read;\n\
-         named by digest (name@sha256:...) it then starts without the network.\n\
-         pull does the first part ahead of time; images lists what is cached, and\n\
-         images prune removes what no cached root needs (--unused 30d: roots not\n\
-         used for that long too; --layers: the downloaded layers of the roots that\n\
-         stay; --all: everything).\n\
+         afterwards, each part checked against the image's digests as it is read,\n\
+         without the network: named by digest (name@sha256:...) always; named by\n\
+         tag, while the image the tag named is in the cache. What a tag named is\n\
+         remembered and, as with docker run, not asked again by default (--pull\n\
+         missing): --pull always asks the registry at every start, --pull never\n\
+         starts only what the cache has (NIXVM_PULL sets either).\n\
+         pull does the first part ahead of time, and asks what a tag names now;\n\
+         images lists what is cached and what each tag named, and images prune\n\
+         removes what no cached root needs (--unused 30d: roots not used for that\n\
+         long too; --layers: the downloaded layers of the roots that stay; --all:\n\
+         everything).\n\
          --allow-host NAME (repeatable; *.example.com for every name under it)\n\
          gives the guest the network for those host names only: only they\n\
          resolve, and a TCP connection must go to an address one resolved to\n\

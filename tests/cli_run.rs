@@ -7,9 +7,12 @@
 //!   without gcc.
 //! * A build that can't pull (no `oci` and `fetch` features) must say so
 //!   rather than start on an empty root: checked in such a build.
-//! * `the_default_root_is_pulled_once_then_started_from_the_cache` pulls the
+//! * `--pull` and `NIXVM_PULL` are checked against registries nobody answers
+//!   for, in a build with the `oci` and `fetch` features: no network.
+//! * `the_default_root_is_pulled_once_then_started_from_the_cache` and
+//!   `a_tag_starts_from_the_cache_until_the_registry_is_asked_again` pull the
 //!   official Alpine image by digest, through Google's Docker Hub mirror, so
-//!   it needs the `oci` and `fetch` features and `NIXVM_OCI_TESTS=1`:
+//!   they need the `oci` and `fetch` features and `NIXVM_OCI_TESTS=1`:
 //!
 //!   ```text
 //!   NIXVM_OCI_TESTS=1 cargo test --features oci,fetch --test cli_run -- --nocapture
@@ -441,6 +444,8 @@ mod flags {
                 "--interp",
                 "--empty-root",
                 "NIXVM_DEFAULT_IMAGE",
+                "--pull missing|always|never",
+                "NIXVM_PULL",
                 "nixvm images prune",
                 "nixvm shell",
             ] {
@@ -561,6 +566,185 @@ mod default_root {
             .filter(|l| l.contains("pulling the default root"))
             .map(str::to_string)
             .collect()
+    }
+
+    /// `nixvm <args>` with an empty cache at `cache` and `vars` set.
+    fn offline(cache: &Path, vars: &[(&str, &str)], args: &[&str]) -> Output {
+        Command::new(NIXVM)
+            .current_dir(cache)
+            .args(args)
+            .env("NIXVM_CACHE", cache)
+            .env_remove("NIXVM_NET")
+            .env_remove("NIXVM_PULL")
+            .env_remove("NIXVM_DEFAULT_IMAGE")
+            .envs(vars.iter().copied())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn pull_never_starts_only_what_the_cache_has() {
+        let cache = scratch("never-cache");
+        // An image nobody has, at a registry nobody answers for.
+        let image = "127.0.0.1:1/test/img:1.0";
+        let never = |out: &Output| {
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+            let stderr = text(&out.stderr);
+            assert!(stderr.contains("isn't in the image cache"), "{stderr}");
+            assert!(stderr.contains("`never`"), "{stderr}");
+            assert!(!stderr.contains("pulling"), "{stderr}");
+        };
+        let run = ["run", "--no-workdir", "--image", image, "--", "true"];
+        never(&offline(
+            &cache,
+            &[],
+            &[&["run", "--pull", "never"], &run[1..]].concat(),
+        ));
+        never(&offline(&cache, &[("NIXVM_PULL", "never")], &run));
+        // The option says more than the variable.
+        never(&offline(
+            &cache,
+            &[("NIXVM_PULL", "always")],
+            &[&["run", "--pull", "never"], &run[1..]].concat(),
+        ));
+        // Without it the registry is asked, and nobody answers.
+        for vars in [&[][..], &[("NIXVM_PULL", "missing")], &[("NIXVM_PULL", "")]] {
+            let out = offline(&cache, vars, &run);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let stderr = text(&out.stderr);
+            assert!(!stderr.contains("isn't in the image cache"), "{stderr}");
+        }
+        // The default root too: named, not pulled.
+        let out = offline(
+            &cache,
+            &[],
+            &["run", "--pull", "never", "--no-workdir", "--", "true"],
+        );
+        never(&out);
+        assert!(text(&out.stderr).contains("the default root"), "{out:?}");
+        never(&offline(
+            &cache,
+            &[("NIXVM_PULL", "never")],
+            &["shell", "--no-workdir"],
+        ));
+        assert!(
+            !cache.join("images/blobs").exists(),
+            "nothing was fetched: {:?}",
+            std::fs::read_dir(cache.join("images")).map(Iterator::count)
+        );
+    }
+
+    #[test]
+    fn a_pull_policy_is_one_of_three() {
+        let cache = scratch("policy-cache");
+        let run = [
+            "--no-workdir",
+            "--image",
+            "127.0.0.1:1/test/img",
+            "--",
+            "true",
+        ];
+        for bad in ["sometimes", "", "Never!"] {
+            let out = offline(&cache, &[], &[&["run", "--pull", bad][..], &run].concat());
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let stderr = text(&out.stderr);
+            assert!(
+                stderr.contains("--pull needs missing") && stderr.contains("never"),
+                "{stderr}"
+            );
+            assert!(stderr.contains(&format!("`{bad}`")), "{stderr}");
+        }
+        let out = offline(&cache, &[], &["run", "--pull"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(text(&out.stderr).contains("--pull needs"), "{out:?}");
+        // A variable that says nothing known is said, not taken for the
+        // default: `nevr` must not reach the network.
+        for args in [&[&["run"][..], &run].concat()[..], &["run", "--", "true"]] {
+            let out = offline(&cache, &[("NIXVM_PULL", "nevr")], args);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let stderr = text(&out.stderr);
+            assert!(stderr.contains("NIXVM_PULL is `nevr`"), "{stderr}");
+            assert!(!stderr.contains("pulling"), "{stderr}");
+        }
+        assert!(!cache.join("images/blobs").exists());
+    }
+
+    #[test]
+    fn a_tag_starts_from_the_cache_until_the_registry_is_asked_again() {
+        if std::env::var_os("NIXVM_OCI_TESTS").is_none_or(|v| v != "1") {
+            eprintln!("NIXVM_OCI_TESTS not set; skipping the tag test");
+            return;
+        }
+        let env = Env {
+            work: scratch("tag-work"),
+            cache: scratch("tag-cache"),
+        };
+        // The image, in the cache by its digest.
+        let out = env.run(&nowhere(), &["pull", &mirror()]);
+        assert!(out.status.success(), "{out:?}");
+        // A tag of it at a registry nobody answers for, which the cache
+        // remembers as naming that digest: what a pull by the tag leaves.
+        let tag = "127.0.0.1:1/library/alpine:3.22";
+        let digest = nixvm::image::ALPINE.split('@').nth(1).unwrap();
+        let reference = nixvm::oci::Reference::parse(tag).unwrap();
+        // (For this host, as the pull above.)
+        let platform: nixvm::oci::Platform = nixvm::Arch::host_native()
+            .unwrap_or(nixvm::Arch::Aarch64)
+            .into();
+        let record = nixvm::oci::TagRecord::new(&reference, platform, digest, 1_766_000_000);
+        let tags = env.cache.join("images/tags");
+        std::fs::create_dir_all(&tags).unwrap();
+        let record_path = tags.join(nixvm::oci::TagRecord::file_name(&reference, platform));
+        std::fs::write(&record_path, record.encode()).unwrap();
+        let cat = |more: &[&str]| {
+            let args = [
+                &["run"][..],
+                more,
+                &["--image", tag, "--", "cat", "/etc/alpine-release"],
+            ]
+            .concat();
+            env.run(&nowhere(), &args)
+        };
+
+        // By default, and when told never to ask, it starts: nobody was
+        // asked (nobody is there).
+        for more in [&[][..], &["--pull", "missing"], &["--pull", "never"]] {
+            let out = cat(more);
+            assert!(out.status.success(), "{more:?}: {out:?}");
+            assert!(text(&out.stdout).starts_with("3.22."), "{out:?}");
+        }
+        // The listing says what the tag was, under its root.
+        let out = env.run(&nowhere(), &["images"]);
+        let listing = text(&out.stdout);
+        assert!(
+            listing.contains(&format!("    tag {tag} ({platform}) was {digest} asked ")),
+            "{listing}"
+        );
+        // Told to ask, it asks: nobody answers.
+        let out = cat(&["--pull", "always"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        // A record that is no record is no answer either.
+        std::fs::write(&record_path, record.encode().replace("3.22", "3.23")).unwrap();
+        let out = cat(&[]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let out = cat(&["--pull", "never"]);
+        assert!(
+            text(&out.stderr).contains("isn't in the image cache"),
+            "{out:?}"
+        );
+        // A prune keeps the record of a root it keeps, and drops it with
+        // the root.
+        std::fs::write(&record_path, record.encode()).unwrap();
+        let out = env.run(&nowhere(), &["images", "prune"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(record_path.exists());
+        assert!(cat(&[]).status.success());
+        let out = env.run(&nowhere(), &["images", "prune", "--all"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!record_path.exists());
     }
 
     #[test]

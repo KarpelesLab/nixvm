@@ -190,6 +190,7 @@ guest writes outside `/work` (and other shares) is gone when it exits.
 | `--image NAME`, `--root DIR`, `--azusa`, `--root-qcow2 FILE` | another root (see below) |
 | `--empty-root` | no root at all: an empty tmpfs, for a static binary in `/work` |
 | `NIXVM_DEFAULT_IMAGE=NAME@sha256:…` | another default image (a mirror, an image of your own) |
+| `--pull missing\|always\|never` (`NIXVM_PULL`) | whether the registry is asked what an image's tag names: only when the cache has no answer (the default), at every start, or never (start only what the cache has) |
 | `--workdir DIR`, `--workdir-ro`, `--no-workdir` | which host directory is `/work`; read-only; none |
 | `-v HOST:GUEST[:ro]` (`--volume`) | share one more host directory, as `docker run -v` writes it; repeatable |
 | `--timeout DUR` | end the run after `30`, `30s`, `2m`, `1h` of wall-clock time: its processes are killed, a line on stderr says so, the exit status is 137 |
@@ -236,9 +237,12 @@ Useful environment variables (both harnesses):
   /dev/kvm: permission denied)`).
 - `NIXVM_DEFAULT_IMAGE=NAME` — the image `nixvm run` and `nixvm shell` use
   when no root is named, instead of the official Alpine one. Name it by
-  digest (`name@sha256:…`) so that it is pinned and starts without a
-  request; e.g. `mirror.gcr.io/library/alpine@sha256:49340b34…` is the same
-  Alpine from Google's mirror when Docker Hub rate-limits.
+  digest (`name@sha256:…`) so that it is pinned; e.g.
+  `mirror.gcr.io/library/alpine@sha256:49340b34…` is the same Alpine from
+  Google's mirror when Docker Hub rate-limits.
+- `NIXVM_PULL=missing|always|never` — `--pull`'s default (see
+  [images from a registry](#root-images-from-a-registry-and-a-persistent-root)):
+  whether a start asks the registry what an image's tag names.
 - `NIXVM_CACHE=DIR` — where images (`DIR/images`) and AzusaOS packages and
   root snapshots (`DIR/apkg`) are cached. By default `~/.nixvm`; when the
   home directory is missing or unwritable (`nobody`, `HOME=/nonexistent`),
@@ -365,8 +369,29 @@ that file. A later boot of a reference by digest makes no request at all.
 `image::ALPINE` names the official Alpine image
 (`docker.io/library/alpine:3.22@sha256:49340b34…`; the same digest works on
 `mirror.gcr.io/library/alpine` when Docker Hub rate-limits). A tag-only
-reference (`alpine:3.22`) works too, but only a digest pins what you get, and
-a tag costs a request to the registry at every start to ask what it names.
+reference (`alpine:3.22`) works too, but only a digest pins what you get.
+
+**A tag is asked for once.** Which image a tag names is the registry's to
+say, so the first start by a tag asks it; the cache then remembers the
+answer (the digest the tag named, and when), and later starts go by that
+with no request at all, online or not, for as long as that image is in the
+cache. That is `docker run`'s behaviour, and `--pull` (or `NIXVM_PULL`,
+`SandboxBuilder::pull_policy`, `image::PullOptions::policy`) changes it the
+same way:
+
+| | |
+|---|---|
+| `--pull missing` (the default) | ask the registry only for what the cache doesn't have: a tag resolved before starts from the cache, even after the tag was moved |
+| `--pull always` | ask what the tag names at every start (one request when nothing changed), and pull what it names now |
+| `--pull never` | never touch the network: what isn't in the cache is an error |
+
+`nixvm pull NAME` always asks, so it is also how a moved tag is followed. A
+reference by digest names its content itself and starts from the cache under
+every policy. The record of a tag is a few lines of text under
+`images/tags/`; it only says which digest to start from, and everything read
+after it is checked against that digest exactly as if the reference had
+named it, so a record that was damaged or tampered with leads to content
+that checks or to a new request, never to something unchecked.
 
 `nixvm run --image`, the default root of `nixvm run`, `nixvm pull` and
 `SandboxBuilder::image` all use this cache: the first start of an image
@@ -397,16 +422,18 @@ them itself.
 
 ```sh
 nixvm pull alpine:3.22@sha256:49340b34…   # fetch and flatten ahead of time
-nixvm images                              # the cached roots, their names, sizes and last use
+nixvm pull python:3.13                    # … or ask what a tag names now, and fetch that
+nixvm images                              # the cached roots, their names, sizes and last use, and what each tag named
 nixvm images prune                        # remove what no cached root needs
 nixvm images prune --unused 30d           # … and roots not used for 30 days
 nixvm images prune --layers               # … and the downloaded layers of the roots that stay
 nixvm images prune --all                  # everything
 ```
 
-`image::cached_roots` and `image::prune` are the same for an embedder, and
-`image::cached_image_platform` says whether an image can start without a
-request.
+`image::cached_roots`, `image::cached_tags` and `image::prune` are the same
+for an embedder, and `image::cached_image_for` says whether an image can
+start without a request. A prune keeps the record of each tag that leads to
+a root it keeps, and removes the others.
 
 32-bit ARM images are pulled by platform: `image::pull_platform` with
 `oci::Platform::ArmV7` (`linux/arm/v7`, falling back to an unmarked `arm`
@@ -772,9 +799,10 @@ writable layer, and runs its entrypoint with its environment, working
 directory and user, as `docker run` would. Build with the `oci` feature (and
 `fetch` to pull natively). A pulled image's blobs and its flattened root are
 [cached and checked](#root-images-from-a-registry-and-a-persistent-root):
-the second run of an image starts from the root's file, and one named by
-digest (`name@sha256:…`) asks the registry nothing. An archive is flattened
-in memory at each start.
+the second run of an image starts from the root's file and asks the registry
+nothing, whether it is named by digest (`name@sha256:…`) or by a tag the
+registry has resolved before (`--pull always` asks again). An archive is
+flattened in memory at each start.
 
 ```sh
 cargo build --release --features oci,fetch
