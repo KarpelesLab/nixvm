@@ -1195,8 +1195,9 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
    process's environment in `kern.procargs2`, and a thread's recent CPU
    share (`ps`'s `%CPU` is 0).
 8. *(rounds 4 and 5)* **Processes** still need fileports and
-   `process_policy`. (`setpriority` takes a nice value up to 19, the
-   kernel's highest, where Darwin's is 20.)
+   `process_policy`. (`setpriority` takes a nice value up to Darwin's 20,
+   which runs as the kernel's last, 19, and is told as 20 while it is
+   that.)
 9. *(done, round 7)* **Networking**: see *Sockets and name resolution*
    below. Left: raw, routing (`AF_ROUTE`), `AF_SYSTEM`/`kern_control` and
    `PF_NDRV` sockets and `necp_*` (refused: `EAFNOSUPPORT`, `EPERM` or

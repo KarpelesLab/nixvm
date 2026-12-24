@@ -313,6 +313,9 @@ impl Task {
 /// A Darwin process's state its threads share.
 #[derive(Debug, Default)]
 pub(super) struct ProcState {
+    /// The process's nice value was set to Darwin's last, 20, which runs
+    /// as the kernel's last (19) and is told as 20 while it is that.
+    nice_20: bool,
     /// The process was put in the background (`setpriority` with
     /// `PRIO_DARWIN_PROCESS`): told back, nothing more.
     background: bool,

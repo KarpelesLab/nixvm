@@ -112,6 +112,8 @@ impl Task {
         let state = ProcState {
             pthread: parent.pthread,
             sigreturn: parent.sigreturn,
+            // (The nice value is inherited, its 20 with it.)
+            nice_20: parent.nice_20,
             ..ProcState::default()
         };
         Self {
@@ -568,7 +570,7 @@ impl Kernel {
     /// thread (`PRIO_DARWIN_THREAD`) or of a process
     /// (`PRIO_DARWIN_PROCESS`), which is kept and told back — nothing here
     /// is throttled by it. (The kernel's nice values end at 19: Darwin's
-    /// 20 is told as 19.)
+    /// 20 runs as 19, and is told as the 20 that was set.)
     pub(super) fn darwin_priority(
         &self,
         cx: &mut ServiceCtx,
@@ -660,17 +662,69 @@ impl Kernel {
         let which = u64::from(which);
         if let Some(prio) = set {
             // (prio is an int: sign-extended for the kernel's clamp.)
-            let prio = i64::from(prio as i32) as u64;
-            return Call::linux(Sysno::Setpriority, [which, who, prio, 0, 0, 0], Post::Bsd);
+            let prio = prio as i32;
+            let nr = super::linux_nr(Sysno::Setpriority);
+            let args = [which, who, i64::from(prio) as u64, 0, 0, 0];
+            let r = self.dispatch(cx, Sysno::Setpriority, nr, &args, vcpu, mem);
+            if !super::is_err(r) {
+                self.darwin_nice_20(cx, which, who, Some(prio >= 20));
+            }
+            return Call::done(r, Post::Bsd);
         }
         let nr = super::linux_nr(Sysno::Getpriority);
         let args = [which, who, 0, 0, 0, 0];
         let r = self.dispatch(cx, Sysno::Getpriority, nr, &args, vcpu, mem);
         if super::is_err(r) {
             Call::done(r, Post::Bsd)
+        } else if r == 1 && self.darwin_nice_20(cx, which, who, None) {
+            Call::done(20, Post::Signed)
         } else {
             Call::done(20 - r, Post::Signed)
         }
+    }
+
+    /// Darwin's nice value 20, which the kernel has no number for: the
+    /// processes `(which, who)` names (the kernel's own numbers) that run
+    /// at its last, 19, are marked as set to 20 or not (`set`, for the
+    /// ones the caller may renice) — and whether they all are.
+    fn darwin_nice_20(&self, cx: &ServiceCtx, which: u64, who: u64, set: Option<bool>) -> bool {
+        const LAST: i32 = 19;
+        let who = who as u32;
+        let named = |p: &crate::kernel::ProcInfo| match which {
+            0 => p.pid == if who == 0 { cx.cur.pid } else { who as i32 },
+            1 => {
+                let group = if who == 0 {
+                    crate::kernel::pgid_of(&cx.cur)
+                } else {
+                    who as i32
+                };
+                crate::kernel::pgid_of(p) == group
+            }
+            _ => p.creds.ruid == if who == 0 { cx.cur.creds.ruid } else { who },
+        };
+        let capable = cx.cur.host_capable(crate::kernel::caps::CAP_SYS_NICE);
+        let euid = cx.cur.creds.euid;
+        let sh = self.shared.lock().unwrap();
+        let others = sh.procs.iter().flatten().map(|s| &s.info).filter(|i| {
+            i.pid != cx.cur.pid && !matches!(i.run, crate::kernel::RunState::Zombie(_))
+        });
+        let mut all = None;
+        for p in others
+            .chain([&cx.cur])
+            .filter(|p| named(p) && p.nice == LAST)
+        {
+            let Some(d) = p.darwin.as_ref() else {
+                continue;
+            };
+            let mut st = d.state.lock().unwrap();
+            if let Some(v) = set
+                && (capable || euid == p.creds.euid || euid == p.creds.ruid)
+            {
+                st.nice_20 = v;
+            }
+            all = Some(all.unwrap_or(true) && st.nice_20);
+        }
+        all.unwrap_or(false)
     }
 
     /// A spawn child's exec (or the work before it) failed with `e`: tell

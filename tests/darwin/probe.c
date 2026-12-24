@@ -824,6 +824,14 @@ static void procs(void) {
     kv("nice_group", (u64)(sys(100, 1, 0, 0) == -3));
     kv("nice_nobody", err(sys6(100, 0, 9999, 0, 0, 0, 0)));
     kv("nice_which", err(sys6(100, 9, 0, 0, 0, 0, 0)));
+    // Darwin's last nice value, 20, and more than there is; then 19, which
+    // is no longer 20.
+    sys(96, 0, 0, 20);
+    kv("nice_last", (u64)sys(100, 0, 0, 0) * 100 + (u64)sys(100, 1, 0, 0));
+    sys(96, 0, 0, 55);
+    kv("nice_past_last", (u64)sys(100, 0, 0, 0));
+    sys(96, 0, 0, 19);
+    kv("nice_19", (u64)sys(100, 0, 0, 0));
     sys(96, 0, 0, 0);
     kv("bg_thread", (u64)sys(100, 3, 0, 0) * 100 + err(sys6(96, 3, 0, 0x1000, 0, 0, 0)) * 10 +
                         (u64)sys(100, 3, 0, 0));
