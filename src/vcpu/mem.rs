@@ -4414,6 +4414,41 @@ mod tests {
         child.retire();
     }
 
+    /// A policy covers a range however large, and a mapping made over part
+    /// of it (or an unmapping) takes only that part's policy away.
+    #[test]
+    fn a_fork_policy_ends_where_a_new_mapping_replaces_the_range() {
+        let mut m = mem();
+        let at = |i: u64| 0x1_0000 + i * PAGE_SIZE;
+        m.map(at(0), 8 * PAGE_SIZE, Prot::rw()).unwrap();
+        for i in 0..8 {
+            m.write_u64(at(i), 0x100 + i).unwrap();
+        }
+        m.set_fork_policy(at(0), 8 * PAGE_SIZE, FORK_DONT).unwrap();
+        // A new mapping over two of the pages, and one unmapped and mapped
+        // again: fresh mappings, inherited like any other.
+        m.map(at(2), 2 * PAGE_SIZE, Prot::rw()).unwrap();
+        m.write_u64(at(3), 0x333).unwrap();
+        m.unmap(at(5), PAGE_SIZE).unwrap();
+        m.map(at(5), PAGE_SIZE, Prot::rw()).unwrap();
+        let advised: Vec<u64> = m
+            .snapshot_policies()
+            .fork
+            .iter()
+            .flat_map(|&(start, end, _)| (start..end).step_by(PAGE_SIZE as usize))
+            .collect();
+        assert_eq!(advised, [at(0), at(1), at(4), at(6), at(7)]);
+        let mut child = m.fork();
+        for i in [0, 1, 4, 6, 7] {
+            assert!(child.read_u64(at(i)).is_err(), "page {i} is DONTFORK");
+            assert_eq!(m.read_u64(at(i)).unwrap(), 0x100 + i);
+        }
+        assert_eq!(child.read_u64(at(2)).unwrap(), 0);
+        assert_eq!(child.read_u64(at(3)).unwrap(), 0x333);
+        assert_eq!(child.read_u64(at(5)).unwrap(), 0);
+        child.retire();
+    }
+
     #[test]
     fn fork_and_retire_in_a_loop_leaks_no_frames() {
         let mut parent = mem();
