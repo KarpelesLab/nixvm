@@ -172,10 +172,11 @@ impl Conn {
             .setup
             .as_ref()
             .map_or((0, 0x1f_ffff), |s| (s.id_base, s.id_mask));
-        self.next_id += 1;
-        // The mask's lowest bit is where ids count from.
+        self.next_id = self.next_id.wrapping_add(1);
+        // The mask's lowest bit is where ids count from (a server whose
+        // mask has none gives its clients one id, the base).
         let shift = s.1.trailing_zeros();
-        s.0 | ((self.next_id << shift) & s.1)
+        s.0 | (self.next_id.checked_shl(shift).unwrap_or(0) & s.1)
     }
 
     /// Queue `r`; its sequence number.

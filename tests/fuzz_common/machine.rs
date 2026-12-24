@@ -868,6 +868,11 @@ pub enum Devices {
     Console,
     /// The Wayland compositor alone, which a snapshot can hold too.
     Display,
+    /// The compositor as the window manager of an Xwayland too: PID 1
+    /// starts with the X display's listening socket at descriptor 3, the
+    /// X server's end of the window manager's connection at 4 and
+    /// Xwayland's connection to the compositor at 5.
+    X11,
 }
 
 /// A machine ready to run a script.
@@ -989,10 +994,20 @@ impl Machine {
             let gpu = nixvm::gpu::GpuDevice::from_spec("null", false).expect("the null GPU");
             kernel.attach_gpu(gpu).expect("the GPU");
         }
-        if matches!(devices, Devices::All | Devices::Display) {
+        if matches!(devices, Devices::All | Devices::Display | Devices::X11) {
             let d = nixvm::display::Display::new(320, 200);
-            d.attach(&kernel, nixvm::display::DEFAULT_SOCKET)
-                .expect("the compositor's socket");
+            if devices == Devices::X11 {
+                // (The X socket's directory is the root's to have.)
+                let fds = d
+                    .attach_x11(&kernel, nixvm::display::DEFAULT_SOCKET)
+                    .expect("the compositor's and the X display's sockets");
+                for (n, fd) in fds {
+                    kernel.served_seed_fd(n, fd);
+                }
+            } else {
+                d.attach(&kernel, nixvm::display::DEFAULT_SOCKET)
+                    .expect("the compositor's socket");
+            }
             consoles.push(d.console());
             display = Some(d);
         }

@@ -50,6 +50,8 @@ pub enum K {
     XdgOutput,
     Params,
     Feedback,
+    XwlShell,
+    XwlSurface,
 }
 
 /// An argument of a request.
@@ -175,10 +177,14 @@ const REQS: &[(K, u16, &[A], bool)] = &[
     (K::Params, 2, &[Len, Len, Uint, Uint], false),
     (K::Params, 3, &[New(K::Buffer), Len, Len, Uint, Uint], false),
     (K::Feedback, 0, &[], true),
+    (K::XwlShell, 1, &[New(K::XwlSurface), Fresh], false),
+    (K::XwlShell, 1, &[New(K::XwlSurface), Fresh], false),
+    (K::XwlSurface, 0, &[Uint, Uint], false),
+    (K::XwlSurface, 1, &[], true),
 ];
 
 /// The globals, by their names in the registry.
-const GLOBALS: [(K, &str, u32); 11] = [
+const GLOBALS: [(K, &str, u32); 12] = [
     (K::Compositor, "wl_compositor", 6),
     (K::Subcompositor, "wl_subcompositor", 1),
     (K::Shm, "wl_shm", 2),
@@ -190,6 +196,7 @@ const GLOBALS: [(K, &str, u32); 11] = [
     (K::Viewporter, "wp_viewporter", 1),
     (K::OutMgr, "zxdg_output_manager_v1", 3),
     (K::Dmabuf, "zwp_linux_dmabuf_v1", 4),
+    (K::XwlShell, "xwayland_shell_v1", 1),
 ];
 
 const TEXTS: [&str; 8] = [
@@ -231,6 +238,8 @@ pub struct Client {
     gpu: bool,
     /// It has made its one large buffer.
     big: bool,
+    /// It is Xwayland's connection, which is offered a global of its own.
+    pub xwl: bool,
 }
 
 /// Request `op` on object `obj`, with `body`, after what `out` has.
@@ -267,6 +276,7 @@ impl Client {
             }],
             gpu,
             big: false,
+            xwl: false,
         }
     }
 
@@ -300,7 +310,7 @@ impl Client {
         let reg = self.add(K::Registry);
         msg(&mut out, 1, 1, &words(&[reg]));
         for (i, (k, name, version)) in GLOBALS.iter().enumerate() {
-            if *k == K::Dmabuf && !self.gpu {
+            if (*k == K::Dmabuf && !self.gpu) || (*k == K::XwlShell && !self.xwl) {
                 continue;
             }
             let id = self.add(*k);

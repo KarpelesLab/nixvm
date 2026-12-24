@@ -45,8 +45,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use fuzz_common::devgen::{self, Call, DEVS, HOST, LAST, ORIG, case, replay};
-use fuzz_common::machine::{Config, Machine, Op, Ran, SCRATCH, Script, What, numbers};
+use fuzz_common::devgen::{self, Call, DEVS, HOST, LAST, ORIG, case};
+use fuzz_common::machine::{Config, Devices, Machine, Op, Ran, SCRATCH, Script, What, numbers};
 use fuzz_common::{Rng, drive};
 use nixvm::abi::Arch;
 use nixvm::vcpu::GuestMemory;
@@ -173,7 +173,13 @@ impl Script for Guest {
 fn devices_x86_64() {
     let cfg = config(Arch::X86_64);
     drive("devices_x86_64", 100, |seed| {
-        case("devices_x86_64", cfg, seed, Guest::new(cfg.arch, seed))
+        case(
+            "devices_x86_64",
+            cfg,
+            Devices::All,
+            seed,
+            Guest::new(cfg.arch, seed),
+        )
     });
 }
 
@@ -181,7 +187,13 @@ fn devices_x86_64() {
 fn devices_aarch64() {
     let cfg = config(Arch::Aarch64);
     drive("devices_aarch64", 60, |seed| {
-        case("devices_aarch64", cfg, seed, Guest::new(cfg.arch, seed))
+        case(
+            "devices_aarch64",
+            cfg,
+            Devices::All,
+            seed,
+            Guest::new(cfg.arch, seed),
+        )
     });
 }
 
@@ -231,6 +243,11 @@ fn the_calls_made_reach_the_devices() {
 // must now answer.
 
 const X64: Config = config(Arch::X86_64);
+
+/// `ops` on a fresh machine with every device.
+fn replay(cfg: Config, ops: &[Op]) -> Ran {
+    devgen::replay(cfg, Devices::All, ops)
+}
 
 /// A call by name.
 fn sys(name: &str, args: [u64; 6]) -> Op {

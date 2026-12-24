@@ -16,9 +16,15 @@
 //! resizes the screen, moves the pointer, presses keys, sets the
 //! clipboard.
 //!
-//! Two machines: one with the compositor alone, which draws the frames
-//! itself, and (with `--features gpu`) one with every device, where it
-//! draws on a GPU that draws nowhere and offers the GPU's buffers.
+//! Three machines: one with the compositor alone, which draws the frames
+//! itself; (with `--features gpu`) one with every device, where it draws
+//! on a GPU that draws nowhere and offers the GPU's buffers; and one where
+//! the guest is also the X server of the compositor's X window manager
+//! (`xwm.rs`, which reads what an X server the guest runs says: the
+//! setup, replies to what it asked in their order or not, events about
+//! windows there are and aren't, properties of any length) and Xwayland
+//! as a Wayland client, which may say which of its surfaces is which X
+//! window.
 //!
 //! ```text
 //! cargo test --test fuzz_display -- --nocapture             # a few seconds
@@ -28,11 +34,11 @@
 //!
 //! The environment is `tests/fuzz_syscalls.rs`'s.
 //!
-//! Not reached from here: Xwayland's side (the X window manager in
-//! `xwm.rs` reads what an X server the guest runs says, on a connection
-//! made for it at start), buffers of the GPU with pixels in them (a
-//! client here has no GPU memory to make one of), and the pixels a GPU
-//! that draws would show.
+//! Not reached from here: X selections carried through to the end (the
+//! X server played answers what the manager asks about them with numbers
+//! rather than a conversation), buffers of the GPU with pixels in them
+//! (a client here has no GPU memory to make one of), and the pixels a
+//! GPU that draws would show.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -42,8 +48,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
-use fuzz_common::devgen::{self, HOST, LAST, ORIG, case, machine, replay};
-use fuzz_common::machine::{Config, Op, SCRATCH, Script, What, numbers};
+use fuzz_common::devgen::{self, HOST, LAST, ORIG, case, machine};
+use fuzz_common::machine::{Config, Devices, Op, Ran, SCRATCH, Script, What, numbers};
 use fuzz_common::wlgen;
 use fuzz_common::{Rng, drive};
 use nixvm::abi::Arch;
@@ -84,6 +90,9 @@ struct Reach {
     refused: u64,
     /// What it said was wrong, and how often.
     errors: BTreeMap<String, u64>,
+    /// Bytes the X server said, and bytes of requests it read.
+    x_bytes: u64,
+    x_asked: u64,
 }
 
 /// The guest: a few Wayland clients of the compositor, each with windows,
@@ -102,13 +111,192 @@ struct Wayland {
     dead: Vec<usize>,
     /// Whether the machine has a GPU (and the compositor draws on it).
     gpu: bool,
+    /// The X server the guest is too, where it is one: its first client
+    /// is then Xwayland's connection to the compositor.
+    x: Option<XServer>,
+    x_connected: bool,
+    x_gone: bool,
     reach: Arc<Mutex<Reach>>,
 }
 
+/// Where a guest that is an Xwayland has the X server's end of the window
+/// manager's connection, and its own connection to the compositor.
+const X_WM: u64 = 4;
+const X_WAYLAND: u64 = 5;
+
+/// What an X server says to its window manager: the connection's setup,
+/// replies to the requests it was sent (in their order at first: the
+/// manager starts by asking for its atoms' numbers and goes on when it
+/// has them all), and events about windows.
+#[derive(Default)]
+struct XServer {
+    started: bool,
+    /// The sequence number of the request the next reply answers.
+    seq: u16,
+    replies: u32,
+}
+
+impl XServer {
+    const ROOT: u32 = 0x100;
+    /// How many replies come in the requests' order: more than the
+    /// manager has atoms to ask for.
+    const ORDERED: u32 = 96;
+
+    /// The atom the `i`th reply names. (To a question about an extension
+    /// the same bytes say it is there, and that its events start at 87.)
+    fn atom(i: u32) -> u32 {
+        0x0057_0001 | (i % 64 + 1) << 8
+    }
+
+    fn window(rng: &mut Rng) -> u32 {
+        rng.pick(&[
+            Self::ROOT,
+            0x20_0001,
+            0x20_0002,
+            0x20_0003,
+            0x40_0001,
+            0x40_0002,
+            0,
+            u32::MAX,
+        ])
+    }
+
+    /// A word of an event or of a property: a window, an atom, a place or
+    /// a size, a serial, or any number.
+    fn word(rng: &mut Rng) -> u32 {
+        match rng.below(8) {
+            0 | 1 => Self::window(rng),
+            2 | 3 => Self::atom(rng.below(64) as u32),
+            4 => rng.below(5) as u32,
+            5 => rng.pick(&[0u32, 1, 100, 320, 0x7fff, 0x8000, 0xffff, 0x0064_0064]),
+            6 => rng.below(70) as u32,
+            _ => rng.interesting() as u32,
+        }
+    }
+
+    fn setup(rng: &mut Rng) -> Vec<u8> {
+        let words = rng.pick(&[9u16, 9, 9, 10, 24, 2, 0]);
+        let mut b = vec![0u8; 8 + 4 * usize::from(words)];
+        b[0] = if rng.chance(1, 24) {
+            rng.below(3) as u8
+        } else {
+            1
+        };
+        b[6..8].copy_from_slice(&words.to_le_bytes());
+        let mut put = |at: usize, v: u32| {
+            if let Some(s) = b.get_mut(at..at + 4) {
+                s.copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        let odd = rng.chance(1, 6);
+        put(
+            12,
+            if odd {
+                rng.interesting() as u32
+            } else {
+                0x60_0000
+            },
+        );
+        let masks = [0u32, u32::MAX, 0x8000_0000, 1, 0x001f_fffe];
+        put(16, if odd { rng.pick(&masks) } else { 0x001f_ffff });
+        if rng.chance(1, 12) {
+            put(24, rng.interesting() as u32 & 0xffff);
+            put(28, rng.interesting() as u32);
+        }
+        put(40, Self::ROOT);
+        b
+    }
+
+    /// The next few messages.
+    fn say(&mut self, rng: &mut Rng) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.started {
+            // The setup alone: replies answer what the manager asks when
+            // it has read this.
+            self.started = true;
+            self.seq = 1;
+            return Self::setup(rng);
+        }
+        for _ in 0..rng.range(1, 10) {
+            let mut m = vec![0u8; 32];
+            // Replies first, and now and then later.
+            if self.replies < Self::ORDERED || rng.chance(1, 3) {
+                m[0] = if rng.chance(1, 12) { 0 } else { 1 };
+                m[1] = rng.pick(&[0u8, 8, 8, 16, 32, 32, 3]);
+                m[2..4].copy_from_slice(&self.seq.to_le_bytes());
+                // (In order while the manager starts; then some are
+                // skipped and some answered twice.)
+                let step = if self.replies < 48 {
+                    1
+                } else {
+                    rng.below(3) as u16
+                };
+                self.seq = self.seq.wrapping_add(step);
+                let first = if self.replies < Self::ORDERED || rng.flip() {
+                    Self::atom(self.replies)
+                } else {
+                    Self::word(rng)
+                };
+                self.replies += 1;
+                m[8..12].copy_from_slice(&first.to_le_bytes());
+                if m[0] == 1 && self.replies > Self::ORDERED {
+                    // A property: what follows it, and how long it is.
+                    let extra = rng.pick(&[0u32, 0, 1, 2, 8, 64, 1024]);
+                    let extra = if rng.chance(1, 200) {
+                        rng.interesting() as u32
+                    } else {
+                        extra
+                    };
+                    let after = rng.pick(&[0u32, 0, 0, 1, 0x1_0000, u32::MAX]);
+                    let len = rng.pick(&[
+                        0u32,
+                        1,
+                        4,
+                        extra,
+                        extra.wrapping_mul(4),
+                        extra.wrapping_mul(2),
+                        u32::MAX,
+                    ]);
+                    m[4..8].copy_from_slice(&extra.to_le_bytes());
+                    m[12..16].copy_from_slice(&after.to_le_bytes());
+                    m[16..20].copy_from_slice(&len.to_le_bytes());
+                    for _ in 0..extra.min(1024) {
+                        let w = if rng.flip() {
+                            Self::word(rng)
+                        } else {
+                            0x6162_0041
+                        };
+                        m.extend_from_slice(&w.to_le_bytes());
+                    }
+                }
+            } else {
+                let codes = [
+                    16u8, 17, 18, 19, 20, 20, 21, 22, 23, 28, 30, 31, 33, 33, 87, 35, 2,
+                ];
+                m[0] = rng.pick(&codes) | if rng.chance(1, 16) { 0x80 } else { 0 };
+                m[1] = rng.pick(&[0u8, 8, 16, 32, 32]);
+                m[4..8].copy_from_slice(&Self::window(rng).to_le_bytes());
+                let second = if rng.flip() {
+                    Self::window(rng)
+                } else {
+                    Self::word(rng)
+                };
+                m[8..12].copy_from_slice(&second.to_le_bytes());
+                for at in (12..32).step_by(4) {
+                    m[at..at + 4].copy_from_slice(&Self::word(rng).to_le_bytes());
+                }
+            }
+            out.extend_from_slice(&m);
+        }
+        out
+    }
+}
+
 impl Wayland {
-    fn new(seed: u64, gpu: bool, reach: Arc<Mutex<Reach>>) -> Self {
+    fn new(seed: u64, devices: Devices, reach: Arc<Mutex<Reach>>) -> Self {
         let mut rng = Rng::new(seed);
         let n = rng.range(1, 4);
+        let gpu = devices == Devices::All && cfg!(feature = "gpu");
         Self {
             rng,
             nr: numbers(Arch::X86_64),
@@ -120,6 +308,9 @@ impl Wayland {
             read: None,
             dead: Vec::new(),
             gpu,
+            x: (devices == Devices::X11).then(XServer::default),
+            x_connected: false,
+            x_gone: false,
             reach,
         }
     }
@@ -204,6 +395,17 @@ impl Wayland {
     /// Connection `i` made anew, and the client's first words on it.
     fn connect(&mut self, i: usize) {
         self.clients[i] = wlgen::Client::new(self.gpu);
+        if i == 0 && self.x.is_some() {
+            // Xwayland's: the connection it was started with, which is
+            // not made again.
+            self.clients[0].xwl = true;
+            if !std::mem::replace(&mut self.x_connected, true) {
+                self.plan("Dup3", [X_WAYLAND, CONN_FD, 0, 0, 0, 0], Vec::new());
+                let hello = self.clients[0].hello();
+                self.send(0, &hello, &[]);
+            }
+            return;
+        }
         let mut addr = vec![1u8, 0];
         addr.extend_from_slice(b"/tmp/wayland-0\0");
         self.plan("Socket", [1, 1, 0, 0, 0, 0], Vec::new());
@@ -272,11 +474,29 @@ impl Script for Wayland {
                 self.dead.push(i);
             }
         }
-        if self.plans.is_empty() {
+        // (Until something is planned: Xwayland's connection, once the
+        // compositor has ended it, is not made again.)
+        while self.plans.is_empty() {
             let i = self.rng.below(self.clients.len() as u64) as usize;
             if let Some(i) = self.dead.pop() {
                 self.reach.lock().unwrap().refused += 1;
+                self.x_gone |= i == 0 && self.x.is_some();
                 self.connect(i);
+            } else if i == 0 && self.x_gone && !self.rng.chance(1, 8) {
+                // (Mostly nothing more on a connection that is gone.)
+            } else if self.x.is_some() && self.rng.chance(1, 3) {
+                // The X server: says something to the window manager, or
+                // reads what it was asked (MSG_DONTWAIT | MSG_NOSIGNAL).
+                if self.rng.chance(1, 6) {
+                    self.plan("Recvfrom", [X_WM, IN, IN_LEN, 0x40, 0, 0], Vec::new());
+                } else {
+                    let mut bytes = self.x.as_mut().unwrap().say(&mut self.rng);
+                    bytes.truncate(0x8000);
+                    let len = bytes.len() as u64;
+                    self.plan("Sendto", [X_WM, OUT, len, 0x4040, 0, 0], vec![(OUT, bytes)]);
+                    self.plan("SchedYield", [0; 6], Vec::new());
+                    self.reach.lock().unwrap().x_bytes += len;
+                }
             } else if self.rng.chance(1, 6) {
                 // The host's side: of the compositor's screen mostly.
                 let mut args = devgen::host(&mut self.rng);
@@ -341,6 +561,9 @@ impl Script for Wayland {
             return;
         };
         let conn = args[0].wrapping_sub(CONN_FD) as usize;
+        if *nr == self.nr["Recvfrom"] && (ret as i64) > 0 {
+            self.reach.lock().unwrap().x_asked += ret;
+        }
         if *nr == self.nr["Socket"] || *nr == self.nr["MemfdCreate"] {
             self.opened = ret;
         } else if *nr == self.nr["Recvmsg"] && conn < self.clients.len() {
@@ -356,60 +579,84 @@ impl Script for Wayland {
     }
 }
 
-/// The machine of the Wayland fuzzers: with the compositor alone, which
-/// then draws the frames itself; or with every device, a GPU among them
-/// (one that draws nowhere), which the compositor then draws on and
-/// whose buffers its clients may show.
-const fn wayland(gpu: bool) -> Config {
-    Config {
-        arch: Arch::X86_64,
-        mode32: false,
-        devices: gpu,
-        budget: 320,
-    }
+/// The machines' configuration. Which devices one has is said beside it:
+/// the compositor alone ([`Devices::Display`]), which then draws the
+/// frames itself; every device ([`Devices::All`]), a GPU among them (one
+/// that draws nowhere), which the compositor then draws on and whose
+/// buffers its clients may show; or the compositor as an Xwayland's
+/// window manager too ([`Devices::X11`]).
+const CFG: Config = Config {
+    arch: Arch::X86_64,
+    mode32: false,
+    devices: true,
+    budget: 320,
+};
+
+/// `ops` on a fresh machine with the compositor alone.
+fn replay(ops: &[Op]) -> Ran {
+    devgen::replay(CFG, Devices::Display, ops)
+}
+
+fn fuzz(name: &'static str, cases: u64, devices: Devices) {
+    drive(name, cases, |seed| {
+        let reach = Arc::new(Mutex::new(Reach::default()));
+        case(name, CFG, devices, seed, Wayland::new(seed, devices, reach))
+    });
 }
 
 #[test]
 fn wayland_clients() {
-    let cfg = wayland(false);
-    drive("wayland_clients", 60, |seed| {
-        let reach = Arc::new(Mutex::new(Reach::default()));
-        case(
-            "wayland_clients",
-            cfg,
-            seed,
-            Wayland::new(seed, false, reach),
-        )
-    });
+    fuzz("wayland_clients", 60, Devices::Display);
 }
 
 #[cfg(feature = "gpu")]
 #[test]
 fn wayland_clients_gpu() {
-    let cfg = wayland(true);
-    drive("wayland_clients_gpu", 40, |seed| {
-        let reach = Arc::new(Mutex::new(Reach::default()));
-        case(
-            "wayland_clients_gpu",
-            cfg,
-            seed,
-            Wayland::new(seed, true, reach),
-        )
-    });
+    fuzz("wayland_clients_gpu", 40, Devices::All);
 }
 
-/// The clients the generator makes are ones the compositor serves: most
-/// of what they write is taken (a protocol error ends a connection, and
-/// one refused at its first words shows nothing), and their windows are
-/// on the screen.
+/// The guest is Xwayland as well: what an X server says to its window
+/// manager, and its own connection to the compositor.
+#[test]
+fn wayland_x11() {
+    fuzz("wayland_x11", 60, Devices::X11);
+}
+
+/// The X server the generator plays is one the window manager goes on
+/// with: it is asked for the atoms, and then (having been told them all)
+/// for more, which a manager that never started would not ask.
+#[test]
+fn the_x_server_played_is_one_the_window_manager_talks_to() {
+    let mut w = Wayland::new(1, Devices::X11, Arc::default());
+    let mut x = XServer::default();
+    let mut rng = Rng::new(1);
+    let ask = |w: &mut Wayland| w.plan("Recvfrom", [X_WM, IN, IN_LEN, 0x40, 0, 0], Vec::new());
+    let mut asked = Vec::new();
+    while x.replies < XServer::ORDERED {
+        let bytes = x.say(&mut rng);
+        let len = bytes.len() as u64;
+        w.plan("Sendto", [X_WM, OUT, len, 0x4040, 0, 0], vec![(OUT, bytes)]);
+        w.plan("SchedYield", [0; 6], Vec::new());
+        asked.push(w.plans.len());
+        ask(&mut w);
+    }
+    let ops = planned(&mut w);
+    let ran = devgen::replay(CFG, Devices::X11, &ops);
+    let asked: Vec<i64> = asked.iter().map(|&i| ran.rets[i]).collect();
+    eprintln!("fuzz x11: the window manager asked {asked:?}");
+    // For its atoms after the setup, and when it had them all for the
+    // rest: to be the window manager, and what the extensions are.
+    assert!(asked[0] > 500, "{asked:?}");
+    assert!(asked[1..].iter().any(|n| *n > 200), "{asked:?}");
+}
+
 #[test]
 fn the_requests_made_reach_the_compositor() {
-    let cfg = wayland(false);
     let reach = Arc::new(Mutex::new(Reach::default()));
     let (mut shown, cases) = (0, 16);
     for seed in 0..cases {
-        let guest = Wayland::new(0x5eed + seed, false, Arc::clone(&reach));
-        let (m, host) = machine(cfg, guest, Arc::new(AtomicU64::new(0)));
+        let guest = Wayland::new(0x5eed + seed, Devices::Display, Arc::clone(&reach));
+        let (m, host) = machine(CFG, Devices::Display, guest, Arc::new(AtomicU64::new(0)));
         let before = devgen::PAINTED.get();
         m.run();
         assert!(host.lock().unwrap().is_none());
@@ -456,7 +703,7 @@ fn planned(w: &mut Wayland) -> Vec<Op> {
 /// compositor that draws its frames itself): the guest, and the window's
 /// surface, xdg_surface, toplevel and buffer.
 fn windowed() -> (Wayland, [u32; 4]) {
-    let mut w = Wayland::new(1, false, Arc::default());
+    let mut w = Wayland::new(1, Devices::Display, Arc::default());
     w.clients.truncate(1);
     w.started = true;
     w.files();
@@ -502,7 +749,7 @@ fn told(mut w: Wayland, requests: &[(u32, u16, &[u32])]) -> bool {
     w.message("Recvmsg", 0, (IN, IN_LEN), Vec::new(), 0);
     let ops = planned(&mut w);
     let before = devgen::PAINTED.get();
-    let ran = replay(wayland(false), &ops);
+    let ran = replay(&ops);
     // (The last write went to a client that is still there, and what it
     // then read was no end of file.)
     let n = ran.rets.len();
@@ -619,7 +866,7 @@ fn hung_up(mut w: Wayland) -> bool {
         w.message("Recvmsg", 0, (IN, IN_LEN), Vec::new(), 0);
     }
     let ops = planned(&mut w);
-    let ran = replay(wayland(false), &ops);
+    let ran = replay(&ops);
     let last = *ran.rets.last().unwrap();
     // The end of the file, or nothing to read yet on a connection that
     // goes on.
@@ -744,4 +991,60 @@ fn descriptors_no_request_takes_are_not_kept_without_end() {
         w.send(0, &requests(&[(1, 0, &[FREE])]), &[FILE_FD; 48]);
     }
     assert!(!hung_up(w));
+}
+
+/// What part of a buffer a surface shows is the client's to say (a
+/// viewport's source), in units the surface's scale multiplies: the
+/// largest of each, and the blit added them up in 32 bits.
+#[test]
+fn a_viewport_at_the_end_of_the_numbers_times_the_largest_scale_is_drawn() {
+    const VIEWPORTER: u32 = 11;
+    let far = 0x7fff_ff00;
+    for (source, scale) in [([far, far, 100 << 8, 100 << 8], MAX), ([0, 0, far, far], 3)] {
+        let (w, [s, _, _, _]) = windowed();
+        told(
+            w,
+            &[
+                (VIEWPORTER, 1, &[FREE, s]),
+                (FREE, 1, &source),
+                (s, 8, &[scale]),
+                (s, 6, &[]),
+            ],
+        );
+    }
+}
+
+/// An X server says which ids its clients may make: a base, and a mask
+/// whose lowest bit is where they count from. A mask with no bit was a
+/// shift by 32.
+#[test]
+fn an_x_server_whose_id_mask_is_empty_has_a_window_manager() {
+    let mut w = Wayland::new(1, Devices::X11, Arc::default());
+    let send = |w: &mut Wayland, bytes: Vec<u8>| {
+        let len = bytes.len() as u64;
+        w.plan("Sendto", [X_WM, OUT, len, 0x4040, 0, 0], vec![(OUT, bytes)]);
+        w.plan("SchedYield", [0; 6], Vec::new());
+    };
+    // The setup: accepted, 36 bytes more, the root window at their end.
+    let mut setup = vec![0u8; 44];
+    setup[0] = 1;
+    setup[6] = 9;
+    setup[12..16].copy_from_slice(&0x60_0000u32.to_le_bytes());
+    setup[40..44].copy_from_slice(&0x100u32.to_le_bytes());
+    send(&mut w, setup);
+    // What the manager asks first, answered in order: it then makes its
+    // window, with an id.
+    let mut replies = Vec::new();
+    for seq in 1..=64u16 {
+        let mut m = vec![0u8; 32];
+        m[0] = 1;
+        m[2..4].copy_from_slice(&seq.to_le_bytes());
+        m[8..12].copy_from_slice(&XServer::atom(u32::from(seq)).to_le_bytes());
+        replies.extend_from_slice(&m);
+    }
+    send(&mut w, replies);
+    w.plan("Recvfrom", [X_WM, IN, IN_LEN, 0x40, 0, 0], Vec::new());
+    let ops = planned(&mut w);
+    let ran = devgen::replay(CFG, Devices::X11, &ops);
+    assert!(*ran.rets.last().unwrap() > 1200, "{:?}", ran.rets);
 }

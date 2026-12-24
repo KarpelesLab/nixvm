@@ -7,7 +7,7 @@
 //! renderer runs in the host process, and a command buffer is whatever the
 //! guest wrote.
 //!
-//! Three fuzzers:
+//! Two fuzzers here:
 //!
 //! - `gpu_tgsi`: shader text made by a grammar (every register file,
 //!   declarations with ranges, arrays and semantics, immediates,
@@ -18,9 +18,10 @@
 //!   with boxes, offsets and strides that lie, and command buffers of every
 //!   command the decoder knows with fields of the right kind in the right
 //!   place (handles, resource ids, counts, floats) or anything at all,
-//!   around a scene that draws, so that the draw paths are reached;
-//! - `gpu_ioctls`: the same through the kernel, as ioctls of a scripted
-//!   guest on the render node (`tests/fuzz_common/devgen.rs`).
+//!   around a scene that draws, so that the draw paths are reached.
+//!
+//! The same through the kernel, as ioctls of a scripted guest on the
+//! render node, is `tests/fuzz_devices.rs`'s.
 //!
 //! ```text
 //! cargo test --features gpu --test fuzz_gpu -- --nocapture

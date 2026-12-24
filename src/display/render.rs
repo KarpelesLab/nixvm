@@ -125,11 +125,19 @@ impl Canvas<'_> {
         dw: i32,
         dh: i32,
     ) {
-        let (sx, sy, sw, sh) = src;
+        // (In 64 bits: where a surface is and what part of its buffer is
+        // shown are numbers of the client's, anywhere in 32.)
+        let (sx, sy, sw, sh) = (
+            i64::from(src.0),
+            i64::from(src.1),
+            i64::from(src.2),
+            i64::from(src.3),
+        );
+        let (x, y, dw, dh) = (i64::from(x), i64::from(y), i64::from(dw), i64::from(dh));
         if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 || img.width == 0 {
             return;
         }
-        let (cw, ch) = (self.width as i32, self.height as i32);
+        let (cw, ch) = (i64::from(self.width), i64::from(self.height));
         let x0 = x.max(0);
         let y0 = y.max(0);
         let x1 = (x + dw).min(cw);
@@ -137,14 +145,14 @@ impl Canvas<'_> {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let iw = img.width as i32;
-        let ih = img.height as i32;
+        let iw = i64::from(img.width);
+        let ih = i64::from(img.height);
         let same = sw == dw && sh == dh;
         for py in y0..y1 {
             let v = if same {
                 sy + (py - y)
             } else {
-                sy + ((i64::from(py - y) * i64::from(sh)) / i64::from(dh)) as i32
+                sy + (py - y) * sh / dh
             };
             if v < 0 || v >= ih {
                 continue;
@@ -172,7 +180,7 @@ impl Canvas<'_> {
                 }
             } else {
                 for px in x0..x1 {
-                    let u = sx + ((i64::from(px - x) * i64::from(sw)) / i64::from(dw)) as i32;
+                    let u = sx + (px - x) * sw / dw;
                     if u < 0 || u >= iw {
                         continue;
                     }

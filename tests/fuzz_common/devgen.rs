@@ -1707,6 +1707,7 @@ type Tracer = Box<dyn Fn() -> Vec<Op> + Send + Sync>;
 /// acted on as the script says; and where that side's panic is left.
 pub fn machine<S: Script + 'static>(
     cfg: Config,
+    devices: Devices,
     script: S,
     tick: Arc<AtomicU64>,
 ) -> (Machine, Failed) {
@@ -1717,27 +1718,23 @@ pub fn machine<S: Script + 'static>(
         consoles: Arc::clone(&consoles),
         failed: Arc::clone(&failed),
     };
-    // (In this file a machine without "the devices" still has the
-    // compositor: alone, and so drawing its frames itself.)
-    let devices = if cfg.devices {
-        Devices::All
-    } else {
-        Devices::Display
-    };
-    let m = Machine::with_devices(cfg, mounts_with(&cfg, &[]), devices, Box::new(hosted), tick);
+    // (With the directory an X display's socket is made in.)
+    let mut mounts = mounts_with(&cfg, &[]);
+    let _ = mounts.mkdir("/tmp/.X11-unix", 0o1777);
+    let m = Machine::with_devices(cfg, mounts, devices, Box::new(hosted), tick);
     let _ = consoles.set(m.consoles.clone());
     (m, failed)
 }
 
 /// Run `ops` on a fresh machine: the panic's message if the host panicked.
-pub fn replay_fails(name: &str, cfg: Config, ops: &[Op]) -> Option<String> {
+pub fn replay_fails(name: &str, cfg: Config, devices: Devices, ops: &[Op]) -> Option<String> {
     let cfg = Config {
         budget: ops.len() as u64 + 1,
         ..cfg
     };
     let shown = ops.to_vec();
     let armed = arm(name, move || reproducer(&cfg, &shown));
-    let (m, host) = machine(cfg, Replay::new(ops), armed.ticker());
+    let (m, host) = machine(cfg, devices, Replay::new(ops), armed.ticker());
     let failed = panics_quietly(|| {
         m.run();
     });
@@ -1748,14 +1745,14 @@ pub fn replay_fails(name: &str, cfg: Config, ops: &[Op]) -> Option<String> {
 
 /// Run `ops` on a fresh machine: what a regression test calls with a
 /// minimized reproducer.
-pub fn replay(cfg: Config, ops: &[Op]) -> Ran {
+pub fn replay(cfg: Config, devices: Devices, ops: &[Op]) -> Ran {
     let cfg = Config {
         budget: ops.len() as u64 + 1,
         ..cfg
     };
     let shown = ops.to_vec();
     let armed = arm("devices", move || reproducer(&cfg, &shown));
-    let (m, host) = machine(cfg, Replay::new(ops), armed.ticker());
+    let (m, host) = machine(cfg, devices, Replay::new(ops), armed.ticker());
     let ran = m.finish();
     if let Some((msg, _)) = host.lock().unwrap().take() {
         panic!("the host's side: {msg}");
@@ -1810,6 +1807,7 @@ pub fn simplify(mut ops: Vec<Op>, same: &mut dyn FnMut(&[Op]) -> bool) -> Vec<Op
 pub fn case<S: Script + 'static>(
     name: &str,
     cfg: Config,
+    devices: Devices,
     seed: u64,
     guest: S,
 ) -> Result<u64, Failure> {
@@ -1831,7 +1829,7 @@ pub fn case<S: Script + 'static>(
             )
         }
     });
-    let (m, host) = machine(cfg, guest, armed.ticker());
+    let (m, host) = machine(cfg, devices, guest, armed.ticker());
     let _ = tracer.set(Box::new(m.tracer()));
     let _ = runs.set(armed.ticker());
     let failed = panics(|| {
@@ -1867,7 +1865,8 @@ pub fn case<S: Script + 'static>(
         "fuzz {name}: seed {seed:#x} failed after {} moves ({msg}); minimizing",
         trace.len()
     );
-    let mut same = |ops: &[Op]| replay_fails(name, cfg, ops).is_some_and(|m| place(&m) == want);
+    let mut same =
+        |ops: &[Op]| replay_fails(name, cfg, devices, ops).is_some_and(|m| place(&m) == want);
     let min = if same(&trace) {
         let min = minimize(&trace, &mut same);
         simplify(min, &mut same)
@@ -1882,7 +1881,7 @@ pub fn case<S: Script + 'static>(
         place: want,
         report: format!(
             "fuzz {name}: seed {seed:#x} panicked: {msg}\n  rerun: NIXVM_FUZZ_SEED={seed:#x} \
-             NIXVM_FUZZ_CASES=1\n  reproducer ({} moves):\n{}",
+             NIXVM_FUZZ_CASES=1\n  reproducer ({} moves, on a machine with Devices::{devices:?}):\n{}",
             min.len(),
             reproducer(&cfg, &min)
         ),
