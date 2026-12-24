@@ -2975,9 +2975,21 @@ impl Kernel {
                 manifest.mem_bytes
             })
             .max(16 << 20);
+        // (What the manifest says is only a number: more than a guest may
+        // be given on this machine is refused here, before anything is
+        // sized by it, and the room to grow it asks for is no more than
+        // that either.)
+        let ceiling = crate::limits::guest_memory_ceiling();
+        if opts.mem_bytes.is_none() && ram > ceiling {
+            return Err(SnapshotError::Incompatible(format!(
+                "it had {} MiB of guest memory, more than the {} MiB a guest may be given on this machine (restore it with less, or set NIXVM_LIMIT_GUEST_MEMORY)",
+                ram >> 20,
+                ceiling >> 20
+            )));
+        }
         let resources = crate::resources::Resources::new(ncpus, ram)
             .with_max_cpus(max_cpus.max(ncpus))
-            .with_max_memory(manifest.max_memory.max(ram));
+            .with_max_memory(manifest.max_memory.min(ceiling).max(ram));
         let egress = if opts.loopback_only && opts.egress.is_none() {
             None
         } else {

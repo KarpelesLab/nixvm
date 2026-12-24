@@ -1289,6 +1289,40 @@ fn a_manifest_of_more_memory_than_fits_a_number_is_refused() {
     }
 }
 
+/// A manifest can say the machine had any amount of memory, and room to
+/// grow to any: more than a guest may be given here was only found out
+/// where the memory is made (and the machine then said it had what it
+/// didn't).
+#[test]
+fn a_manifest_of_more_memory_than_a_guest_may_have_is_refused() {
+    let restore = |memory: u64, max: u64| {
+        let bytes = edited(
+            seed("x86_64/0/"),
+            kind::MANIFEST,
+            |m: &mut img::Manifest| {
+                m.memory = memory;
+                m.mem_bytes = memory;
+                m.max_memory = max;
+            },
+        );
+        let backend = ScriptBackend::new(
+            Arch::X86_64,
+            Box::new(Gen::new(Arch::X86_64, 0, false)),
+            0,
+            Arc::new(AtomicU64::new(0)),
+        );
+        // (0xc: with the memory the manifest says.)
+        Kernel::restore(&bytes[..], options(Box::new(backend), 0xc)).map(|_| ())
+    };
+    let ceiling = nixvm::limits::guest_memory_ceiling();
+    for memory in [ceiling + (1 << 20), 1 << 60, u64::MAX] {
+        let said = restore(memory, memory).unwrap_err().to_string();
+        assert!(said.contains("more than the"), "{memory:#x}: {said}");
+    }
+    // Room to grow to anything is room to grow to what there may be.
+    restore(fuzz_common::machine::PHYS, u64::MAX).unwrap();
+}
+
 /// A user or PID namespace's ancestors are walked up to the initial one at
 /// every check of a task's ids: one that is its own ancestor was walked for
 /// ever, into a list that took all the memory there is.
