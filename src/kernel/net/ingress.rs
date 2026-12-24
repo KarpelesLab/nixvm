@@ -7,59 +7,8 @@
 //! and hands back a byte stream ([`GuestStream`]). Published host ports
 //! (`crate::sandbox`'s `publish`, `nixvm run -p`) are built on it.
 //!
-//! # What the guest sees
-//!
-//! An ordinary incoming connection on its listening socket: `accept`
-//! returns it, and it reads, writes, half-closes, lingers and resets as a
-//! connection the guest made to the outside does (it is the same kind of
-//! socket, a [`HostSock`]).
-//!
-//! * **Which listener.** One in the VM's first network namespace, bound to
-//!   the port on the wildcard address or on the loopback address
-//!   (`127.0.0.1`, `::1`), IPv4 or IPv6: a connection that came over IPv4
-//!   (or says nothing of where it came from) goes to an IPv4 listener, else
-//!   to an IPv6 one on `::` that takes IPv4, else to any IPv6 one; one that
-//!   came over IPv6 to an IPv6 listener, else to an IPv4 one. A listener in
-//!   another namespace (a container's of the guest's own) is never reached.
-//! * **`getpeername`** (and `accept`'s address): the real peer where there
-//!   is one the guest's socket can name and can't mistake for itself, with
-//!   its port; otherwise the VM's gateway address, `10.0.2.2` or
-//!   `fd00:6e78::2`. The gateway stands in for a peer on the host's own
-//!   loopback, for any address the guest holds or reaches inside the VM, for
-//!   an IPv6 peer of an IPv4 listener (and the reverse), and for an embedder
-//!   that names no peer. An outside peer is never shown as a loopback
-//!   address: programs trust those.
-//! * **`getsockname`**: the address the guest listened on; for a wildcard
-//!   listener, the guest's address on its link (`tun0`) when the VM has one
-//!   in that family, else the loopback address.
-//!
-//! # What an opener sees
-//!
-//! [`Refused`] when no guest socket listens on the port, when the
-//! listener's queue is full (the `backlog` it gave `listen`, as Linux
-//! counts it), when the VM already has as many inbound connections as it
-//! may ([`crate::limits::inbound_connections`], [`Ingress::set_limit`]) or
-//! when its kernel memory limit has no room for one.
-//!
-//! # What is bounded
-//!
-//! Nothing here grows with what either side sends. A [`GuestStream`] holds
-//! at most [`STREAM_CAPACITY`] bytes each way: an opener that writes to a
-//! guest that doesn't read gets `WouldBlock` (or waits), and a guest that
-//! writes to an opener that doesn't read blocks in its `write`. A native
-//! connection (a published port's) has the host's socket buffers and none
-//! of nixvm's. Each connection is charged to the VM's kernel memory
-//! ([`crate::limits::Limits::kernel_memory`]) for as long as it lives, and
-//! its slot in the socket table is used again once it is closed.
-//!
-//! # What it doesn't change
-//!
-//! The guest gets nothing new: it can't open one of these, can't learn or
-//! choose where a connection comes from on the host, and the egress policy
-//! (none, an allowlist, the destination guard of [`super::super::egress`])
-//! applies to what it sends out exactly as before. A network
-//! reconfiguration that resets the guest's outbound connections leaves
-//! inbound ones alone.
+//! What the guest and an opener see of one, what is bounded and what
+//! stays as it was are [`Ingress`]'s documentation.
 //!
 //! Lock order: these take `net` alone, and never wait holding it.
 
@@ -522,11 +471,64 @@ impl Shared {
     }
 }
 
-/// The way into a VM from outside (see the [module docs](self)): from
-/// [`Kernel::ingress`]. It can be cloned and used from any thread while the
-/// VM runs, and between the pumps of one that is pumped. Once the VM's
-/// kernel is dropped, the connections it opened are closed and it opens no
-/// more ([`Refused::NotListening`]).
+/// The way into a VM from outside: from [`Kernel::ingress`]. It can be
+/// cloned and used from any thread while the VM runs, and between the pumps
+/// of one that is pumped. Once the VM's kernel is dropped, the connections
+/// it opened are closed and it opens no more ([`Refused::NotListening`]).
+///
+/// # What the guest sees
+///
+/// An ordinary incoming connection on its listening socket: `accept`
+/// returns it, and it reads, writes, half-closes, lingers and resets as a
+/// connection the guest made to the outside does (it is the same kind of
+/// socket).
+///
+/// * **Which listener.** One in the VM's first network namespace, bound to
+///   the port on the wildcard address or on the loopback address
+///   (`127.0.0.1`, `::1`), IPv4 or IPv6: a connection that came over IPv4
+///   (or says nothing of where it came from) goes to an IPv4 listener, else
+///   to an IPv6 one on `::` that takes IPv4, else to any IPv6 one; one that
+///   came over IPv6 to an IPv6 listener, else to an IPv4 one. A listener in
+///   another namespace (a container's of the guest's own) is never reached.
+/// * **`getpeername`** (and `accept`'s address): the real peer where there
+///   is one the guest's socket can name and can't mistake for itself, with
+///   its port; otherwise the VM's gateway address, `10.0.2.2` or
+///   `fd00:6e78::2`. The gateway stands in for a peer on the host's own
+///   loopback, for any address the guest holds or reaches inside the VM, for
+///   an IPv6 peer of an IPv4 listener (and the reverse), and for an embedder
+///   that names no peer. An outside peer is never shown as a loopback
+///   address: programs trust those.
+/// * **`getsockname`**: the address the guest listened on; for a wildcard
+///   listener, the guest's address on its link (`tun0`) when the VM has one
+///   in that family, else the loopback address.
+///
+/// # What an opener sees
+///
+/// [`Refused`] when no guest socket listens on the port, when the
+/// listener's queue is full (the `backlog` it gave `listen`, as Linux
+/// counts it), when the VM already has as many inbound connections as it
+/// may ([`crate::limits::inbound_connections`], [`Ingress::set_limit`]) or
+/// when its kernel memory limit has no room for one.
+///
+/// # What is bounded
+///
+/// Nothing here grows with what either side sends. A [`GuestStream`] holds
+/// at most [`GuestStream::CAPACITY`] bytes each way: an opener that writes to a
+/// guest that doesn't read gets `WouldBlock` (or waits), and a guest that
+/// writes to an opener that doesn't read blocks in its `write`. A native
+/// connection (a published port's) has the host's socket buffers and none
+/// of nixvm's. Each connection is charged to the VM's kernel memory
+/// ([`crate::limits::Limits::kernel_memory`]) for as long as it lives, and
+/// its slot in the socket table is used again once it is closed.
+///
+/// # What it doesn't change
+///
+/// The guest gets nothing new: it can't open one of these, can't learn or
+/// choose where a connection comes from on the host, and the egress policy
+/// (none, an allowlist, the destination guard of [`crate::kernel::egress`])
+/// applies to what it sends out exactly as before. A network
+/// reconfiguration that resets the guest's outbound connections leaves
+/// inbound ones alone.
 #[derive(Clone)]
 pub struct Ingress(Arc<Shared>);
 
@@ -558,14 +560,14 @@ impl Ingress {
     /// address.
     ///
     /// # Errors
-    /// [`Refused`] (see the [module docs](self)).
+    /// [`Refused`] (see [`Ingress`]).
     pub fn connect(&self, port: u16) -> Result<GuestStream, Refused> {
         self.open(port, None)
     }
 
     /// Open a TCP connection to guest port `port` on behalf of `peer`: the
     /// guest sees it come from there, or from the gateway if it can't (see
-    /// the [module docs](self)).
+    /// [`Ingress`]).
     ///
     /// # Errors
     /// [`Refused`].
@@ -778,7 +780,7 @@ impl Drop for PipeConn {
 /// [`Ingress::connect`]).
 ///
 /// It reads what the guest wrote and writes what the guest reads, at most
-/// [`STREAM_CAPACITY`] bytes waiting each way. [`try_read`](Self::try_read)
+/// [`CAPACITY`](Self::CAPACITY) bytes waiting each way. [`try_read`](Self::try_read)
 /// and [`try_write`](Self::try_write) never wait; the [`io::Read`] and
 /// [`io::Write`] implementations wait for the guest unless the stream is
 /// [non-blocking](Self::set_nonblocking), which it always is where there
@@ -819,7 +821,7 @@ impl GuestStream {
     }
 
     /// Bytes waiting in each direction: for the guest to read, and for
-    /// this end to read. Neither is ever more than [`STREAM_CAPACITY`].
+    /// this end to read. Neither is ever more than [`CAPACITY`](Self::CAPACITY).
     #[must_use]
     pub fn buffered(&self) -> (usize, usize) {
         let st = self.duplex.st.lock().unwrap();
@@ -864,7 +866,7 @@ impl GuestStream {
     /// is room for.
     ///
     /// # Errors
-    /// `WouldBlock` when [`STREAM_CAPACITY`] bytes already wait for the
+    /// `WouldBlock` when [`CAPACITY`](Self::CAPACITY) bytes already wait for the
     /// guest; `BrokenPipe` when the guest closed its socket or this end
     /// was shut down; `ConnectionReset` when the guest reset it.
     pub fn try_write(&mut self, buf: &[u8]) -> io::Result<usize> {
