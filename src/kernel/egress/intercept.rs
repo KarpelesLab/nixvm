@@ -402,9 +402,12 @@ impl DnsTcp {
         io::Error::new(kind, "DNS over TCP failed")
     }
 
-    /// Answer or forward the guest's whole messages.
+    /// Answer or forward the guest's whole messages, while the answers it
+    /// hasn't read are fewer than a backlog (a guest that asks and never
+    /// reads is not answered without end: its questions wait, and then
+    /// its sends do).
     fn take_queries(&mut self) {
-        while !self.raw {
+        while !self.raw && self.to_guest.len() < TCP_BACKLOG {
             let Some(frame) = dns::take_frame(&mut self.from_guest) else {
                 return;
             };
@@ -527,6 +530,7 @@ impl HostConn for DnsTcp {
     }
 
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.take_queries();
         self.pump()?;
         if self.to_guest.is_empty() {
             return if self.at_eof() {
@@ -739,6 +743,35 @@ mod tests {
         let second = dns::take_frame(&mut got).unwrap();
         assert_eq!(second, query(2, "other.test", A, false), "forwarded");
         assert_eq!(got, Vec::<u8>::new());
+    }
+
+    /// A guest that asks for names the backend answers and reads nothing:
+    /// the answers were queued without end.
+    #[test]
+    fn tcp_dns_answers_nobody_reads_are_not_made_without_end() {
+        let e = Intercept::new(Box::new(Hook { tcp: true }));
+        let mut c = e.connect_tcp(RESOLVER, false, 53).unwrap();
+        let one = dns::framed(&query(7, "gone.test", A, false));
+        let many = one.repeat(4096);
+        let mut asked = 0usize;
+        for _ in 0..64 {
+            match c.send(&many) {
+                Ok(n) => asked += n / one.len(),
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                    break;
+                }
+            }
+        }
+        assert!(asked < 64 * 4096, "every send was taken");
+        assert!(c.readable_len() < 2 * TCP_BACKLOG, "{}", c.readable_len());
+        // And every question taken is answered once the guest reads.
+        let mut got = read_all(&mut *c);
+        let mut answers = 0;
+        while dns::take_frame(&mut got).is_some() {
+            answers += 1;
+        }
+        assert_eq!(answers, asked);
     }
 
     #[test]
