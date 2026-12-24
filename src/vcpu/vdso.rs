@@ -170,6 +170,11 @@ const _: () = assert!(
     "dynamic overlaps the code"
 );
 
+/// Where the aarch64 image ([`build_image_aarch64`]) has
+/// `__kernel_rt_sigreturn` (`mov x8, #139; svc #0`): what a signal handler
+/// installed without `SA_RESTORER` returns to.
+pub const RT_SIGRETURN_AARCH64: u64 = TEXT + 0x118;
+
 /// The vDSO's base version (its soname), as Linux names it.
 const SONAME: &str = "linux-vdso.so.1";
 
@@ -407,6 +412,18 @@ mod tests {
         check_image(&img, 183, SYMS_AARCH64, &VVAR_PATCH_AARCH64);
         // The vvar literal is 8-aligned, as `ldr x9, <literal>` needs.
         assert_eq!((TEXT as usize + VVAR_PATCH_AARCH64[0]) % 8, 0);
+        // A signal handler returns through `__kernel_rt_sigreturn`, which
+        // is where the kernel says it is: `mov x8, #139; svc #0`.
+        let at = RT_SIGRETURN_AARCH64 as usize;
+        assert_eq!(
+            img[at..at + 8],
+            [0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4]
+        );
+        let sym = SYMS_AARCH64
+            .iter()
+            .find(|s| s.name == "__kernel_rt_sigreturn")
+            .unwrap();
+        assert_eq!(TEXT + sym.off, RT_SIGRETURN_AARCH64);
     }
 
     fn check_image(img: &[u8; PAGE], machine: u16, syms: &[Sym], patches: &[usize]) {

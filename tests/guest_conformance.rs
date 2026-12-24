@@ -83,6 +83,7 @@ const PROGRAMS: &[&str] = &[
     "uio",
     "ranges",
     "chld_reap",
+    "sigmap",
 ];
 
 /// i386 programs (`gcc -m32 -static`), which the VM runs as ELFCLASS32

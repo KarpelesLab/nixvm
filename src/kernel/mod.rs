@@ -671,10 +671,11 @@ struct ProcInfo {
     /// Linux's `mm->saved_auxv`): raw `(type, value)` words through
     /// `AT_NULL`, captured at `execve`/boot and inherited across `fork`.
     auxv: Vec<u8>,
-    /// arm64: the address of this image's `rt_sigreturn` trampoline page —
-    /// what Linux's vDSO `__kernel_rt_sigreturn` provides to handlers
-    /// installed without `SA_RESTORER` (Go's). Mapped on first need, 0 until
-    /// then; inherited across `fork` (the page is copied), reset by `execve`.
+    /// arm64: the address of a `rt_sigreturn` trampoline page of this
+    /// image's own, for handlers installed without `SA_RESTORER` where the
+    /// vDSO has no `__kernel_rt_sigreturn` to give them (see
+    /// `Kernel::aa64_sigtramp`). Mapped on first need, 0 until then;
+    /// inherited across `fork` (the page is copied), reset by `execve`.
     sigtramp: u64,
     /// `PR_SET_NO_NEW_PRIVS` latch (sandboxing setups set and re-check it).
     no_new_privs: bool,
@@ -20319,6 +20320,43 @@ mod tests {
         assert_eq!(cx.cur.blocked, 0, "signal mask restored");
     }
 
+    /// An arm64 handler installed without `SA_RESTORER` returns through the
+    /// vDSO's `__kernel_rt_sigreturn`, as on Linux: delivering a signal maps
+    /// nothing (a page mapped for the trampoline then took the next free
+    /// place, a hole the program had just made with `munmap` if there was
+    /// one, and each thread got its own).
+    #[test]
+    fn an_arm64_handler_returns_through_the_vdso_and_maps_nothing() {
+        use crate::vcpu::Backend;
+        let backend = crate::vcpu::interp::InterpBackend::new(Arch::Aarch64).unwrap();
+        let (k, mut mem, _v, mut cx) = setup();
+        mem.set_guest_arch(Arch::Aarch64).unwrap();
+        mem.map(0x1_0000, 4 * PAGE, Prot::rw()).unwrap();
+        cx.cur.handlers.set(
+            5,
+            SigAction {
+                handler: 0x2_0000,
+                flags: SA_NODEFER,
+                restorer: 0,
+                mask: 0,
+            },
+        );
+        let mapped = mem.mapped_bytes();
+        let mut vcpu = backend.new_vcpu(0x1_1110, 0x1_3000).unwrap();
+        let f = signal::Fault::brk(k.arch, 0x1_1110, 0);
+        assert!(k.deliver_fault_signal(&mut cx, f, vcpu.as_mut(), &mut mem));
+        let tramp = vcpu.reg(30);
+        assert_eq!(
+            tramp,
+            crate::vcpu::ctrl::VDSO_VA + crate::vcpu::vdso::RT_SIGRETURN_AARCH64
+        );
+        assert_eq!(mem.read_u32(tramp).unwrap(), 0xd280_1168);
+        assert_eq!(mem.read_u32(tramp + 4).unwrap(), 0xd400_0001);
+        assert!(mem.can_exec(tramp));
+        assert_eq!(mem.mapped_bytes(), mapped, "nothing was mapped");
+        assert_eq!(cx.cur.sigtramp, 0);
+    }
+
     #[test]
     fn aarch64_trap_kinds_carry_linux_si_codes() {
         use crate::vcpu::Backend;
@@ -20340,12 +20378,14 @@ mod tests {
         let mut vcpu = backend.new_vcpu(0x1_1110, 0x1_3000).unwrap();
         let f = signal::Fault::brk(k.arch, 0x1_1110, 0);
         assert!(k.deliver_fault_signal(&mut cx, f, vcpu.as_mut(), &mut mem));
-        // No SA_RESTORER: lr is the mapped `rt_sigreturn` trampoline
-        // (`mov x8, #139; svc #0`), Linux's vDSO sigtramp.
+        // No SA_RESTORER: lr is a `rt_sigreturn` trampoline (`mov x8, #139;
+        // svc #0`). This address space has no arm64 vDSO to hold it (it
+        // was never made an arm64 one), so a page is mapped for it.
         let tramp = vcpu.reg(30);
         assert_eq!(mem.read_u32(tramp).unwrap(), 0xd280_1168);
         assert_eq!(mem.read_u32(tramp + 4).unwrap(), 0xd400_0001);
-        assert!(mem.page_prot(tramp).unwrap().contains(Prot::EXEC));
+        assert!(mem.can_exec(tramp));
+        assert_eq!(cx.cur.sigtramp, tramp);
         let frame = vcpu.sp();
         assert_eq!(mem.read_u32(frame).unwrap(), 5);
         assert_eq!(mem.read_u32(frame + 8).unwrap(), 1, "TRAP_BRKPT");

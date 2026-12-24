@@ -2086,16 +2086,26 @@ impl Kernel {
     }
 
     /// The arm64 `rt_sigreturn` trampoline (`mov x8, #139; svc #0`) for
-    /// handlers installed without `SA_RESTORER`: Linux points their `lr` at
-    /// the vDSO's `__kernel_rt_sigreturn`; nixvm maps an equivalent
-    /// read+exec page into the address space the first time one is needed.
+    /// handlers installed without `SA_RESTORER` (every one glibc installs):
+    /// the vDSO's `__kernel_rt_sigreturn`, as on Linux, which is in the
+    /// address space from the start. A page of its own was mapped for it at
+    /// a task's first signal instead, wherever the next `mmap` would have
+    /// gone: a hole the program had just made with `munmap` was a mapping
+    /// again, with the trampoline in it, and each thread whose creator had
+    /// taken no signal yet got another such page. That page is still what a
+    /// task gets whose vDSO has no trampoline there (one carried over from
+    /// a snapshot of another nixvm's).
     fn aa64_sigtramp(&self, cx: &mut ServiceCtx, mem: &mut GuestMemory) -> Option<u64> {
         const TRAMP: [u8; 8] = [0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
+        let is_tramp = |mem: &GuestMemory, t: u64| {
+            mem.can_exec(t) && mem.read_vec(t, 8).is_ok_and(|b| b == TRAMP)
+        };
+        let vdso = crate::vcpu::ctrl::VDSO_VA + crate::vcpu::vdso::RT_SIGRETURN_AARCH64;
+        if is_tramp(mem, vdso) {
+            return Some(vdso);
+        }
         let t = cx.cur.sigtramp;
-        if t != 0
-            && mem.page_prot(t).is_some_and(|p| p.contains(Prot::EXEC))
-            && mem.read_vec(t, 8).is_ok_and(|b| b == TRAMP)
-        {
+        if t != 0 && is_tramp(mem, t) {
             return Some(t);
         }
         let page = {
