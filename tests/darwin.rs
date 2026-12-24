@@ -547,6 +547,24 @@ fn darwin_programs_run_on_rsemu() {
         "sigmask=536870912", // 1 << 29: SIGUSR1 (30)
         "rlimit_nofile_ok=1",
         "ulock_wake=2",
+        // psynch: libpthread's mutexes, read/write locks and condition
+        // variables, as its kernel half answers them.
+        "mutexdrop=0",
+        "mutexwait=771",       // its sequence, K and E
+        "mutexwait_fair=771",  // the drop made for the waiter after its U
+        "rw_unlock_kept=517",  // the unlock's own L: kept for its waiter
+        "rw_wrlock=259",       // one grant, K and E
+        "rw_rdlock=256",       // one grant
+        "rw_overlap=320",      // one more, with M
+        "rw_as_mutex=10022",   // EINVAL
+        "rw_longrdlock=10003", // ESRCH
+        "rw_downgrade=0",
+        "rw_unlock2=10045", // ENOTSUP
+        "cvwait_signaled=256",
+        "cvwait_no_place=10022",
+        "cvclrprepost=0",
+        "cvwait_timed=10060", // ETIMEDOUT
+        "cvwait_dropped=771",
         // Files and structs.
         "statfs_on=/",
         "statfs_type=apfs",
@@ -1150,6 +1168,54 @@ fn threads_and_dispatch_run_on_a_macos_root() {
             "rwlock writes=400",
             "ping-pong rounds=50",
             "apply total=28",
+            "done",
+        ];
+        let lines: Vec<&str> = out.lines().collect();
+        for w in want {
+            assert!(
+                lines.contains(&w),
+                "{arch}: missing `{w}` in:\n{out}\nstderr: {err}"
+            );
+        }
+        assert_eq!(code, 0, "{arch}: {out}{err}");
+    }
+}
+
+/// `tests/darwin/pthreads.c` — the real libpthread's mutexes (first-fit,
+/// fair-share and recursive), condition variables and read/write locks,
+/// contended by threads and, in shared memory, by two processes, so that
+/// they come to the kernel's `psynch` calls — built by the Mac's own clang
+/// (as arm64e and as arm64) and run against its own root
+/// (`NIXVM_DARWIN_ROOT=/` on a Mac; skipping elsewhere).
+#[test]
+fn libpthread_locks_contend_on_a_macos_root() {
+    let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
+        eprintln!("NIXVM_DARWIN_ROOT names no extracted macOS root; skipping");
+        return;
+    };
+    if root != "/" || !cfg!(target_os = "macos") {
+        eprintln!(
+            "pthreads.c is built against the Mac's own SDK: needs NIXVM_DARWIN_ROOT=/ on a Mac; skipping"
+        );
+        return;
+    }
+    let dir = TempDir::new("pthreads");
+    let exe = dir.0.join("pthreads");
+    for arch in ["arm64e", "arm64"] {
+        run(Command::new("clang")
+            .args(["-arch", arch, "-O1", "-o"])
+            .arg(&exe)
+            .arg(src("pthreads.c")));
+        let (code, out, err) = boot_with(Path::new("/"), &[exe.to_str().unwrap()], 1 << 30);
+        eprintln!("{arch}: {out}{err}");
+        let want = [
+            "mutex=1",
+            "mutex_fair=1",
+            "mutex_recursive=1",
+            "cond=1",
+            "cond_timed=1",
+            "rwlock=1",
+            "shared=1",
             "done",
         ];
         let lines: Vec<&str> = out.lines().collect();

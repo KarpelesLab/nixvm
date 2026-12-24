@@ -103,6 +103,9 @@ pub(super) struct Task {
     wait_until: Option<u128>,
     /// The workloop sync knote (workloop, ident) the thread waits on.
     wl_wait: Option<(u64, u64)>,
+    /// The condition wait the thread is in (`psynch_cvwait`: the variable
+    /// and the thread's place), from the call's first run to its return.
+    cv_wait: Option<(u64, u32)>,
     /// The value this thread's `sigreturn` tokens are made with (0 until
     /// the first signal).
     sig_token: u64,
@@ -268,6 +271,7 @@ impl Task {
         self.exc = std::sync::Arc::default();
         self.sending = false;
         self.background = false;
+        self.cv_wait = None;
     }
 
     /// (Linux) signal `sig` was sent to this thread's process.
@@ -314,8 +318,9 @@ pub(super) struct ProcState {
     pthread: Option<thread::Pthread>,
     /// The workqueue (libdispatch's thread pool).
     workq: workq::Workq,
-    /// Condition variables with waiters (`psynch`).
-    cvs: psynch::Cvs,
+    /// What is kept of the mutexes, condition variables and read/write
+    /// locks in the process's own memory (`psynch`).
+    psynch: psynch::Queues,
     /// kqueues, by descriptor.
     kqs: std::collections::HashMap<i32, kqueue::Kq>,
     /// The workqueue kqueue (libdispatch's).
@@ -363,6 +368,7 @@ impl Task {
             wq: None,
             wait_until: None,
             wl_wait: None,
+            cv_wait: None,
             sig_token: 0,
             spawn: None,
             spawning: None,

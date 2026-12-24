@@ -355,7 +355,17 @@ impl Kernel {
             // Signals aren't sent to threads that ask not to get them, nixvm
             // keeping no such state: taken.
             sys::DISABLE_THREADSIGNAL => Call::done(0, Post::Bsd),
-            sys::PSYNCH_CVWAIT => self.darwin_cvwait(cx, a),
+            sys::PSYNCH_CVWAIT => self.darwin_cvwait(cx, a, mem),
+            sys::PSYNCH_MUTEXWAIT => self.darwin_mutexwait(cx, a, mem),
+            sys::PSYNCH_MUTEXDROP => self.darwin_mutexdrop(cx, a, mem),
+            sys::PSYNCH_RW_RDLOCK => self.darwin_rw_lock(cx, a, false, mem),
+            sys::PSYNCH_RW_WRLOCK => self.darwin_rw_lock(cx, a, true, mem),
+            sys::PSYNCH_RW_UNLOCK => self.darwin_rw_unlock(cx, a, mem),
+            // The read/write lock calls XNU keeps only as stubs (libpthread
+            // makes none of them): what its stubs answer.
+            sys::PSYNCH_RW_LONGRDLOCK | sys::PSYNCH_RW_YIELDWRLOCK => Call::fail(Errno::ESRCH),
+            sys::PSYNCH_RW_DOWNGRADE | sys::PSYNCH_RW_UPGRADE => Call::done(0, Post::Bsd),
+            sys::PSYNCH_RW_UNLOCK2 => Call::fail(Errno::EOPNOTSUPP),
             sys::KQUEUE => self.darwin_kqueue(cx, vcpu, mem),
             sys::KEVENT => {
                 let t = self.darwin_timespec(a[5], mem);
@@ -367,9 +377,9 @@ impl Kernel {
             }
             sys::KEVENT_QOS => self.darwin_kevent(cx, Layout::Qos, a, a[7], None, vcpu, mem),
             sys::KEVENT_ID => self.darwin_kevent_id(cx, a, vcpu, mem),
-            sys::PSYNCH_CVSIGNAL => self.darwin_cvsignal(cx, a, false),
-            sys::PSYNCH_CVBROAD => self.darwin_cvsignal(cx, a, true),
-            sys::PSYNCH_CVCLRPREPOST => self.darwin_cvclrprepost(cx, a),
+            sys::PSYNCH_CVSIGNAL => self.darwin_cvsignal(cx, a, false, mem),
+            sys::PSYNCH_CVBROAD => self.darwin_cvsignal(cx, a, true, mem),
+            sys::PSYNCH_CVCLRPREPOST => self.darwin_cvclrprepost(cx, a, mem),
             sys::PROC_INFO => self.darwin_proc_info(cx, a, vcpu, mem),
             // task_read_for_pid, task_inspect_for_pid(target, pid, task *):
             // a port to look through (an inspect port, which shows less on

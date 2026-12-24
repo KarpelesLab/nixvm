@@ -1199,6 +1199,7 @@ impl Kernel {
         if let Some(d) = t.darwin.as_mut() {
             d.wait_until = None;
             d.wl_wait = None;
+            d.cv_wait = None;
         }
     }
 }

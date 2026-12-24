@@ -76,7 +76,7 @@ What doesn't run yet, and why:
 | Processes | `fork`, `vfork` (the child told by `x1` = 1), `posix_spawn`/`posix_spawnp` of a new process (file actions `open`/`close`/`dup2`/`inherit`/`chdir`/`fchdir`; `SETPGROUP`, `SETSID`, `RESETIDS`, `SETSIGMASK`, `SETSIGDEF`, `CLOEXEC_DEFAULT`, `SETEXEC`; `START_SUSPENDED` is refused, `EOPNOTSUPP`; exec errors returned to the caller), `execve` of Mach-O programs from any task (and from Darwin to ELF), `wait4`/`waitid` with Darwin statuses, process groups and sessions, `getpriority`/`setpriority` (the nice value of a process, a group or a user's processes as it is, and the background state of the calling thread or of a process, which is kept and told back and throttles nothing); a forked process gets its own port name space (its task and thread ports under the names the parent knew), the parent's special and registered ports, libpthread's registration, no kqueues; PIDs shown one up (PID 1 is launchd's) (`kernel/darwin/process.rs`) |
 | Signals | `sigaction` with libSystem's trampoline (`sa_tramp`), XNU's arm64 frame (`siginfo`, `ucontext`, `mcontext64`: exception, thread and NEON state) and the trampoline's call (`handler`, `infostyle`, `sig`, `siginfo`, `ucontext`, token), `__sigreturn` with its token, `SA_SIGINFO`/`SA_RESTART`/`SA_ONSTACK`/`SA_NODEFER`/`SA_RESETHAND`, `sigaltstack`, `sigsuspend`, `sigwait`, `sigpending`, `kill`/`__pthread_kill`/`raise`, `setitimer`/`getitimer`, `__semwait_signal` (`nanosleep`), fault signals; delivery, masks and default actions are the kernel's (`kernel/darwin/signal.rs`) |
 | Threads | `bsdthread_register` (libpthread's entry points, `pthread_t` size, TSD and thread-self offsets; the features: dispatch function, fine priorities, `bsdthread_ctl`, maintenance/default QoS, kevent and workloop workqueues), `bsdthread_create` (a clone at `thread_start` with the registers and TSD libpthread's contract says), `bsdthread_terminate`, `__pthread_kill` (the thread a port names), `proc_info` thread names (`kernel/darwin/thread.rs`) |
-| Waits | real blocking on nixvm's futex machinery: `ulock_wait`/`ulock_wait2`/`ulock_wake` (compare-and-wait, unfair locks with their waiters count, 64-bit and shared words, `ULF_NO_ERRNO`), `psynch_cv*` (libpthread's condition variables), Mach semaphores (`semaphore_wait`/`timedwait`/`signal`/`signal_all`/`wait_signal`), `mach_msg` receives (with `MACH_RCV_TIMEOUT`), `kevent`, `mach_wait_until`, `clock_sleep_trap` (`wait.rs`, `psynch.rs`) |
+| Waits | real blocking on nixvm's futex machinery: `ulock_wait`/`ulock_wait2`/`ulock_wake` (compare-and-wait, unfair locks with their waiters count, 64-bit and shared words, `ULF_NO_ERRNO`), `psynch_*` (libpthread's condition variables, contended mutexes and read/write locks, in one process and in memory two share), Mach semaphores (`semaphore_wait`/`timedwait`/`signal`/`signal_all`/`wait_signal`), `mach_msg` receives (with `MACH_RCV_TIMEOUT`), `kevent`, `mach_wait_until`, `clock_sleep_trap` (`wait.rs`, `psynch.rs`) |
 | Workqueue | `workq_open`, `workq_kernreturn` (`REQTHREADS`, `THREAD_RETURN`, `THREAD_KEVENT_RETURN`, `THREAD_WORKLOOP_RETURN`, `SETUP_DISPATCH`, …): threads at `start_wqthread`, parked when idle and handed the next request (`workq.rs`) |
 | kqueue | `kqueue`, `kevent`, `kevent64`, `kevent_qos` with `EVFILT_USER`, `EVFILT_TIMER`, `EVFILT_READ`/`WRITE` (a socket's with its counts: bytes to read or room to write, a listener's waiting connections, `EV_EOF` with the pending error, `NOTE_LOWAT`, `EV_CLEAR` firing once per change), `EVFILT_MACHPORT` (ports and port sets), `EVFILT_PROC` (`NOTE_FORK`, `NOTE_EXEC`, `NOTE_EXIT`, `NOTE_EXITSTATUS`), `EVFILT_SIGNAL`, `EVFILT_VNODE`; the workqueue kqueue's events go to workqueue threads (one event manager at a time); `kevent_id` workloops: thread requests, sync wait/wake, debounce (`ESTALE`), ownership (`kqueue.rs`, `workloop.rs`) |
 | BSD calls | ~150 numbers: files (`open`/`openat`/`read`/`write`/`pread`/`stat64`/`fstat64`/`lstat64`/`fstatat64`/`getdirentries64`/`readlink`/…), descriptors (`dup`/`dup2`/`pipe`/`fcntl`/`ioctl`, `select`/`poll`), memory (`mmap` 16 KiB-aligned, `munmap`, `mprotect`, `msync`), identity, the process and signal calls above, `getrlimit`, `gettimeofday`, `getentropy`, `sysctl`/`sysctlbyname` (the release from the root's `SystemVersion.plist`), `csops`, `issetugid`, `thread_selfid`, `__mac_syscall("AMFI")` (dyld's policy), `abort_with_payload` |
@@ -89,7 +89,7 @@ What doesn't run yet, and why:
 | Exceptions | a fault told to a port before it is a signal (see *Exceptions as Mach messages*): `task_set_exception_ports`/`_get_`/`_swap_`, the same of a thread, `task_register_hardened_exception_handler`, `thread_adopt_exception_handler`; `EXC_BAD_ACCESS`, `EXC_BAD_INSTRUCTION`, `EXC_ARITHMETIC` and `EXC_BREAKPOINT` as `exception_raise`, `_state`, `_state_identity` (`exc`, and `mach_exc` with 64-bit codes) and `mach_exc`'s two identity-protected messages, to the thread's handler, then the task's, then as the signal (`exception.rs`) |
 | Platform calls | `thread_set_tsd_base` (`TPIDRRO_EL0`), cache maintenance |
 | Tested by | `tests/darwin.rs`: a static `LC_UNIXTHREAD` program and an `LC_MAIN` program run through a stand-in dyld (`tests/darwin/dyld.S`), built at test time with `clang -target arm64-apple-macos13` + `ld64.lld`, checking each call's result, one line each (over 200); `NIXVM_DARWIN_ROOT=<root>` runs real tools (file tools, `ps`, `lsof`, `sysctl`, `stty` and an interactive `zsh` on a pty among them) and shell pipelines, and on a Mac (`/`) `tests/darwin/threads.c`, `signals.c`, `procs.c`, `ports.c`, `events.c` and `netsrc.c` (libdispatch's sources on sockets, `getifaddrs`, `getaddrinfo`); `tests/darwin/sockets.c` makes each socket call on arm64 and x86-64 (over 100 lines); on a real root `nc`, `rsync`, `ifconfig`, `curl` and `tests/darwin/sockets.py` run on loopback with no network, and with `NIXVM_NET=host` `getaddrinfo`, `curl` and `git ls-remote` reach the internet |
-| Not yet | vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `process_policy`, `__semwait_signal` on a mutex, psynch mutexes and read/write locks (this macOS's libpthread uses ulocks for both), workqueue narrowing and idle-thread timeouts, cooperative workqueues, setting a creation time, cloning a directory's tree, `F_SETLKWTIMEOUT`, `proc_info`'s socket flavours, the Mach exceptions nothing raises (`EXC_CRASH` and corpses, `EXC_GUARD`, `EXC_RESOURCE`, `EXC_SOFTWARE`, `EXC_SYSCALL`; a failed pointer authentication, a misaligned access and floating-point traps are signals only), host exception ports, thread state told signed to an arm64e handler (JavaScriptCore's WebAssembly fault handler wants the pc signed and declines), raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, `mach_vm_remap` into another task than the caller, `mach_vm_allocate` in another task, debug registers through `thread_set_state` |
+| Not yet | vouchers, `SIGEMT`/`SIGINFO` (no Linux signal to carry them), fileports (`PSFA_FILEPORT_DUP2`), `process_policy`, `__semwait_signal` on a mutex, `psynch_rw_unlock2` and the long-read, yielding-write, upgrade and downgrade calls XNU keeps as stubs, workqueue narrowing and idle-thread timeouts, cooperative workqueues, setting a creation time, cloning a directory's tree, `F_SETLKWTIMEOUT`, `proc_info`'s socket flavours, the Mach exceptions nothing raises (`EXC_CRASH` and corpses, `EXC_GUARD`, `EXC_RESOURCE`, `EXC_SOFTWARE`, `EXC_SYSCALL`; a failed pointer authentication, a misaligned access and floating-point traps are signals only), host exception ports, thread state told signed to an arm64e handler (JavaScriptCore's WebAssembly fault handler wants the pc signed and declines), raw, routing, `AF_SYSTEM` and `PF_NDRV` sockets, `necp_*` and `network.framework`'s paths, the trust daemon (`trustd`: `curl` verifies against `/etc/ssl/cert.pem` alone), x86-64 Darwin, `mach_vm_remap` into another task than the caller, `mach_vm_allocate` in another task, debug registers through `thread_set_state` |
 
 Run one:
 
@@ -717,12 +717,43 @@ that mends its own faults register for.
   when the scheduler has parked tasks look again, and each run looks at
   its condition first. So the serial and SMP schedulers, signals, exit and
   timeouts treat a Darwin wait as any other.
-- **Condition variables** (`psynch_cv*`): libpthread keeps the sequence
-  words; the kernel keeps, per condition variable, the highest wake-up
-  sequence (`U`) signals and broadcasts made, and lets a waiter go once
-  its place in line (`L`) is covered — so a signal that comes before its
-  waiter's `psynch_cvwait` isn't lost — returning `PTHRW_INC` for it to
-  add to `S`.
+- **psynch** (`psynch.rs`) is the kernel half of libpthread's condition
+  variables, mutexes and read/write locks. The library keeps a lock's
+  state in user memory, in sequence words counting in `PTHRW_INC` (0x100),
+  and comes to the kernel only to block and to wake; the kernel never
+  reads the words, it is told them in the calls. What it keeps for an
+  object is a queue found by where the object is — its address in the
+  process, or its page for memory processes share, so a
+  `PTHREAD_PROCESS_SHARED` lock works between a process and its child —
+  and a thread that waits parks on that key and makes its call again when
+  woken. Each table of queues (a process's, the VM's for shared memory)
+  holds 16384 at most, each charged to the VM's kernel-memory limit; past
+  that a call fails with `EAGAIN`.
+  - *Condition variables* (`psynch_cvwait`/`_cvsignal`/`_cvbroad`/
+    `_cvclrprepost`): the kernel keeps the highest wake-up sequence (`U`)
+    signals and broadcasts made, and lets a waiter go once its place in
+    line (`L`) is covered — so a signal that comes before its waiter's
+    `psynch_cvwait` isn't lost — returning `PTHRW_INC` for it to add to
+    `S`. A wait that names its mutex has the kernel drop it first, once.
+  - *Mutexes* (`psynch_mutexwait`/`_mutexdrop`) come to the kernel when
+    contended: `kern.pthread_mutex_default_policy` is first-fit on macOS,
+    where an unlock that sees waiters drops, the drop is a token any
+    waiter takes (the one woken or one that comes later), and its taker
+    tries for the lock again in user memory. A fair-share mutex's drop
+    names its successor, the waiter one past the drop's `U`, which owns
+    the mutex when its wait returns.
+  - *Read/write locks* (`psynch_rw_rdlock`/`_rw_wrlock`/`_rw_unlock`)
+    follow XNU's rules, which the library's user half is written against:
+    an unlock tells how many threads should be waiting, and when they all
+    are the lock goes to the next in sequence — the lowest writer alone,
+    or every reader before it — each returning what to add to `S` and the
+    bits `L` is to have; until then the unlock is kept, and the last
+    waiter to come does the granting. Readers that come while only
+    readers hold the lock are let in on the grant already made. The
+    grant rules are checked by a model of the library's user half run
+    against them (two to six threads, 400 schedules). `psynch_rw_longrdlock`
+    and `_rw_yieldwrlock` fail with `ESRCH` and `_rw_upgrade`/`_downgrade`
+    return 0, as XNU's stubs do; `_rw_unlock2` is `ENOTSUP`.
 - **The workqueue.** `WQOPS_QUEUE_REQTHREADS` hands each request to an
   idle workqueue thread (woken) or a new one (a stack, guard page and
   `pthread_t` mapped in the process, started at `start_wqthread` with
@@ -1069,9 +1100,9 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
    statistics.
 3. *(done, round 3)* **Threads and dispatch**: `bsdthread_*`, ulocks,
    psynch condition variables, semaphores, the workqueue, `kevent_qos`,
-   `kevent_id` workloops. Left: psynch mutexes and read/write locks (unused
-   by this macOS's libpthread), workqueue narrowing, idle-thread timeouts,
-   cooperative workqueues, QoS overrides.
+   `kevent_id` workloops; psynch mutexes and read/write locks since.
+   Left: workqueue narrowing, idle-thread timeouts, cooperative
+   workqueues, QoS overrides.
 4. *(rounds 3–5)* **kqueue/kevent/kevent64** supports `EVFILT_USER`,
    `TIMER`, `READ`/`WRITE`, `MACHPORT`, `PROC`, `SIGNAL` and `VNODE`.
    `READ` and `WRITE` still poll for readiness every 10 ms.
@@ -1188,7 +1219,9 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   the loader's layout (stack words, dyld placement, commpage), the ABI
   translations (errno, flags, signals, stat, dirent), sysctl's name table
   and version strings, the reverse syscall-number table, the kevent
-  layouts and filters, workqueue request flags, psynch sequence order.
+  layouts and filters, workqueue request flags, psynch sequence order,
+  mutex drops and the read/write lock's grants (a model of libpthread's
+  user half run against them).
 - `tests/darwin.rs`: synthetic programs built at test time (skipping
   without `clang`/`ld64.lld`): `static.S` (the carry convention), and
   `probe.c` behind the stand-in `dyld.S` (the dyld contract, then each
@@ -1278,7 +1311,11 @@ by area — each a separable piece of work under `src/kernel/darwin/`:
   `script`: `tty`, `stty`, `ps`'s terminal column and `zsh -i`;
   `a_macos_root_inspects_processes` runs `ps` on a sleeping and a spinning
   process (state, sizes, CPU time), `vmmap` on a sleeping one and `sample`
-  on a spinning one; `a_macos_root_runs_javascriptcore` runs a script in
+  on a spinning one; `libpthread_locks_contend_on_a_macos_root` runs
+  `tests/darwin/pthreads.c` (first-fit, fair-share and recursive mutexes,
+  condition variables, read/write locks, contended by six threads and,
+  in shared memory, by two processes) as arm64e and as arm64;
+  `a_macos_root_runs_javascriptcore` runs a script in
   `jsc`, which needs its hardened exception handler registered and
   adopted. `macos_roots_boot_at_the_same_time` boots four VMs on the root
   at once, several times over; the real-root tests run in parallel like

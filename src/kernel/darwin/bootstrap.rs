@@ -22,6 +22,9 @@ pub(in crate::kernel) struct Bootstrap {
     /// What Darwin tasks' sockets share across the VM: sessions' login
     /// names, the name-resolution service.
     pub(super) sockets: super::socket::Shared,
+    /// What is kept of the mutexes, condition variables and read/write
+    /// locks in memory processes share (`psynch`).
+    pub(super) psynch: Mutex<super::psynch::Queues>,
 }
 
 impl Default for Bootstrap {
@@ -30,6 +33,7 @@ impl Default for Bootstrap {
             port: Port::new(Some(Kobj::Bootstrap)),
             services: Mutex::default(),
             sockets: super::socket::Shared::default(),
+            psynch: Mutex::default(),
         }
     }
 }

@@ -143,6 +143,7 @@ impl Task {
             wq: None,
             wait_until: None,
             wl_wait: None,
+            cv_wait: None,
             sig_token: 0,
             spawn: None,
             spawning: None,

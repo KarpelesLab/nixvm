@@ -104,6 +104,8 @@ static int same(const char *a, const char *b) {
     return *a == *b;
 }
 
+#include "psynch.h"
+
 enum {
     SYS_exit = 1, SYS_read = 3, SYS_write = 4, SYS_open = 5, SYS_close = 6,
     SYS_getpid = 20, SYS_pipe = 42, SYS_sigprocmask = 48, SYS_munmap = 73,
@@ -1001,6 +1003,7 @@ int main(int argc, char **argv, char **envp, char **apple) {
     u32 word = 0;
     r = sys6(SYS_ulock_wake, 1, (i64)&word, 0, 0, 0, 0);
     kv("ulock_wake", r.carry ? (u64)r.x0 : 0);
+    psynch();
 
     files();
     locks_and_ttys();

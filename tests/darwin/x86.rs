@@ -286,6 +286,22 @@ fn programs_run(tag: &str, interp: bool, clock: &str) {
         "sigmask=536870912", // 1 << 29: SIGUSR1 (30)
         "rlimit_nofile_ok=1",
         "ulock_wake=2",
+        // psynch: libpthread's mutexes, read/write locks and condition
+        // variables, as its kernel half answers them.
+        "mutexdrop=0",
+        "mutexwait=771",       // its sequence, K and E
+        "mutexwait_fair=771",  // the drop made for the waiter after its U
+        "rw_unlock_kept=517",  // the unlock's own L: kept for its waiter
+        "rw_wrlock=259",       // one grant, K and E
+        "rw_rdlock=256",       // one grant
+        "rw_overlap=320",      // one more, with M
+        "rw_as_mutex=10022",   // EINVAL
+        "rw_longrdlock=10003", // ESRCH
+        "rw_downgrade=0",
+        "rw_unlock2=10045", // ENOTSUP
+        "cvwait_signaled=256",
+        "cvwait_no_place=10022",
+        "cvclrprepost=0",
         // The spawned child's line, and its exit status.
         "static hello",
         "spawn=1",
