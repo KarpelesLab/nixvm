@@ -348,6 +348,50 @@ mod flags {
         assert!(!cache.join("images/roots/planted").exists());
     }
 
+    /// A guest that only sleeps, with nothing to wake it (`pause()`): with a
+    /// time limit the run ends at the limit, as `timeout 1 cmd` would end
+    /// it, and not at once as a machine nothing can move; without one it
+    /// is still reported as that.
+    #[test]
+    fn a_timeout_ends_a_guest_that_only_sleeps() {
+        let Some(dir) = work("timeout-pause") else {
+            return;
+        };
+        for cpus in ["1", "2"] {
+            let start = Instant::now();
+            let out = nixvm(
+                &dir,
+                &["run", "--empty-root", "--cpus", cpus, "--timeout", "1s"]
+                    .iter()
+                    .chain(&["--", "/work/cli_run", "pause"])
+                    .copied()
+                    .collect::<Vec<_>>(),
+            );
+            let took = start.elapsed();
+            assert_eq!(out.status.code(), Some(137), "{cpus} CPU: {out:?}");
+            assert_eq!(text(&out.stdout), "pausing\n", "{cpus} CPU");
+            let stderr = text(&out.stderr);
+            assert!(stderr.contains("run time limit"), "{cpus} CPU: {stderr}");
+            assert!(!stderr.contains("deadlock"), "{cpus} CPU: {stderr}");
+            // Not before the limit (how long after is the host's business).
+            assert!(took >= Duration::from_secs(1), "{cpus} CPU: {took:?}");
+
+            let out = nixvm(
+                &dir,
+                &["run", "--empty-root", "--cpus", cpus]
+                    .iter()
+                    .chain(&["--", "/work/cli_run", "pause"])
+                    .copied()
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(out.status.code(), Some(1), "{cpus} CPU: {out:?}");
+            assert_eq!(text(&out.stdout), "pausing\n", "{cpus} CPU");
+            let stderr = text(&out.stderr);
+            assert!(stderr.contains("deadlock"), "{cpus} CPU: {stderr}");
+            assert!(!stderr.contains("limit"), "{cpus} CPU: {stderr}");
+        }
+    }
+
     #[test]
     fn a_timeout_ends_the_run() {
         let Some(dir) = work("timeout") else { return };

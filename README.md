@@ -193,7 +193,7 @@ guest writes outside `/work` (and other shares) is gone when it exits.
 | `--pull missing\|always\|never` (`NIXVM_PULL`) | whether the registry is asked what an image's tag names: only when the cache has no answer (the default), at every start, or never (start only what the cache has) |
 | `--workdir DIR`, `--workdir-ro`, `--no-workdir` | which host directory is `/work`; read-only; none |
 | `-v HOST:GUEST[:ro]` (`--volume`) | share one more host directory, as `docker run -v` writes it; repeatable |
-| `--timeout DUR` | end the run after `30`, `30s`, `2m`, `1h` of wall-clock time: its processes are killed, a line on stderr says so, the exit status is 137 |
+| `--timeout DUR` | end the run after `30`, `30s`, `2m`, `1h` of wall-clock time: its processes are killed, a line on stderr says so, the exit status is 137. A guest whose every process sleeps with nothing to wake it (`pause()`) ends then too, as under `timeout DUR`; without a limit such a run is ended at once and reported as a deadlock |
 | `--mem SIZE`, `--cpus N` | guest memory and virtual CPUs |
 | `--interp` | the software CPU (rsemu), even where KVM or HVF would run it |
 | `--env KEY=VAL`, `--user USER`, `--arch ARCH` | as for `--image` below |

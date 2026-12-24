@@ -3522,6 +3522,10 @@ impl Kernel {
                 }
                 let sh = self.shared.lock().unwrap();
                 if sh.any_running() {
+                    drop(sh);
+                    if self.wait_for_wall_limit() {
+                        continue;
+                    }
                     return Err(VcpuError::Backend(
                         "deadlock: every process is blocked".into(),
                     ));
@@ -3550,6 +3554,9 @@ impl Kernel {
                 if self.host_out.take_writable_event() {
                     continue;
                 }
+                if self.wait_for_wall_limit() {
+                    continue;
+                }
                 return Err(VcpuError::Backend(
                     "deadlock: every process is blocked".into(),
                 ));
@@ -3575,6 +3582,31 @@ impl Kernel {
     /// check-out/check-in bookkeeping; the slice itself runs holding just the
     /// per-address-space memory lock (outermost), so a syscall's own per-handler
     /// locks nest correctly under it.
+    /// With every task asleep and nothing to wake one, a machine that has a
+    /// wall-clock limit ([`crate::limits::Limits::wall_time`]) still to
+    /// reach isn't called deadlocked: it sleeps toward the limit, which then
+    /// ends it as it ends any run (`timeout 5 sh -c 'kill -STOP $$'` ends
+    /// after five seconds too). Sleeps a step of that — short enough that
+    /// what does come in meanwhile (a snapshot request, host I/O) is seen —
+    /// and says so; `false` without such a limit, or once it has been
+    /// reached, when a machine that is stuck is stuck.
+    fn wait_for_wall_limit(&self) -> bool {
+        let (_, Some(wall)) = *self.time_limits.lock().unwrap() else {
+            return false;
+        };
+        if self.limit_hit.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let now = crate::clock::now_monotonic();
+        let start = *self.started_at.lock().unwrap().get_or_insert(now);
+        let spent = self.prior_wall.saturating_add(now.saturating_sub(start));
+        // (Not none at all once it is due: what ends the run is the next
+        // sweep's, or waits for a snapshot of the failure to be taken.)
+        let left = wall.saturating_sub(spent).as_nanos().max(1_000_000);
+        self.idle_sleep(left.min(self.stall_sleep_cap()) as u64);
+        true
+    }
+
     /// How long a stalled scheduler may sleep toward a guest timer before
     /// re-checking: [`HOST_IO_POLL_NS`] while any host connection is live (its
     /// I/O, and an off-thread connect, complete with no wakeup to us), else a
@@ -5116,6 +5148,10 @@ impl Kernel {
                                 epoch += 1;
                             }
                             StallAction::Deadlock => {
+                                if self.wait_for_wall_limit() {
+                                    epoch += 1;
+                                    continue;
+                                }
                                 break Err(VcpuError::Backend(
                                     "deadlock: every task is blocked".into(),
                                 ));

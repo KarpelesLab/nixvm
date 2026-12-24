@@ -2683,7 +2683,9 @@ fn print_usage() {
          read-write unless :ro; repeatable. --workdir-ro makes /work read-only.\n\
          --timeout DUR ends the run after that much wall-clock time (30, 30s,\n\
          2m, 1h): a line on stderr says so, its processes are killed and the exit\n\
-         status is 137 (as for any SIGKILL).\n\
+         status is 137 (as for any SIGKILL). A guest that only sleeps, with nothing\n\
+         to wake it, ends then too (without a limit it is ended at once, as a\n\
+         deadlock).\n\
          --interp runs it on the software CPU even where KVM or HVF would.\n\
          --cpus N runs the guest on N virtual CPUs (host threads; nproc shows N);\n\
          the default is NIXVM_CPUS, else 1. --max-cpus/--max-mem leave room to\n\
