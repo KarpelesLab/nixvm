@@ -1728,6 +1728,7 @@ fn run_slice_smp(
     serial: u64,
     mut vcpu: Box<dyn Vcpu>,
     space: &Arc<Mutex<GuestMemory>>,
+    homeward: u64,
 ) -> (usize, Box<dyn Vcpu>, SliceOutcome) {
     let mut count: u32 = 0;
     let mut progressed = false;
@@ -1756,7 +1757,6 @@ fn run_slice_smp(
     let unlocked = Arc::new(crate::vcpu::mem::UnlockedRun::default());
     let kick = vcpu.kicker();
     let slice_start = crate::clock::now_monotonic();
-    let homeward = kernel.homeward.load(Ordering::SeqCst);
     // A task killed while it waited for this worker (another thread's `execve`
     // or `exit_group` took its process): it never runs again.
     // Continued out of a stop in signal delivery, delivery goes on before
@@ -2406,6 +2406,11 @@ pub struct Kernel {
     /// run). A CPU's thread that takes an interruption for another
     /// thread's change of a mapping, and would go on with its slice, ends
     /// it instead when this moved: the one kick may have been both.
+    /// (Moved since the scheduler handed the slice out, which is when it
+    /// reads this for the slice. Read by the CPU's thread as it began the
+    /// slice, a call that came between the two went unseen: the thread of
+    /// a CPU just taken offline, called out by another's `munmap` at that
+    /// moment, ran on there.)
     homeward: AtomicU64,
     /// Test hook: an SMP service step panics (with the kernel lock held, as
     /// in issue #31, or another: [`Self::panic_holding`]) once this many more
@@ -5104,10 +5109,11 @@ impl Kernel {
 
     fn schedule_smp_pool(&self) -> Result<i32, VcpuError> {
         // Work handed to a worker: run a slice for the task in this slot (by
-        // its serial) with this vcpu on this address space. `Stop` drains the
-        // pool at shutdown.
+        // its serial) with this vcpu on this address space, handed out at
+        // this count of the scheduler's calls home (`Kernel::homeward`).
+        // `Stop` drains the pool at shutdown.
         enum Work {
-            Run(usize, u64, Box<dyn Vcpu>, Arc<Mutex<GuestMemory>>),
+            Run(usize, u64, Box<dyn Vcpu>, Arc<Mutex<GuestMemory>>, u64),
             Stop,
         }
         // What a worker hands back: its slice's end, or that it panicked
@@ -5169,14 +5175,15 @@ impl Kernel {
                         };
                         match work {
                             Work::Stop => break,
-                            Work::Run(id, serial, vcpu, space) => {
+                            Work::Run(id, serial, vcpu, space, homeward) => {
                                 // A panic here ends the run with an error
                                 // rather than this thread: the scheduler still
                                 // hears of the slice, so it never waits for
                                 // it forever (issue #31).
                                 let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                    let mut done =
-                                        run_slice_smp(kernel, slice_cap, id, serial, vcpu, &space);
+                                    let mut done = run_slice_smp(
+                                        kernel, slice_cap, id, serial, vcpu, &space, homeward,
+                                    );
                                     // Back to the scheduler, maybe to another
                                     // worker next: its registers come home first.
                                     done.1.detach();
@@ -5223,10 +5230,11 @@ impl Kernel {
 
             // Route a run to its worker (see `ProcInfo::home_cpu`).
             let push_run = |w: usize, i: usize, serial: u64, vcpu, space| {
+                let homeward = self.homeward.load(Ordering::SeqCst);
                 let (lock, cv) = &*queues[w];
                 lock.lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push_back(Work::Run(i, serial, vcpu, space));
+                    .push_back(Work::Run(i, serial, vcpu, space, homeward));
                 cv.notify_one();
             };
             // The workers running a slice now. One at a time each, so the
@@ -16691,6 +16699,108 @@ mod tests {
         let (res, took) = run_smp_limited(program).expect("the limit ends the run");
         assert_eq!(res, Ok(KILLED));
         assert!(took >= std::time::Duration::from_millis(200), "{took:?}");
+    }
+
+    /// A slice the scheduler handed out and then called home (its CPU was
+    /// taken offline, a snapshot is wanted, a limit was reached) ends at
+    /// its first interruption, also when the CPU's thread only began the
+    /// slice after the call and the interruption is another thread's
+    /// call-out for a change of a mapping as well. The thread read the
+    /// count of the scheduler's calls as it began: one made in between was
+    /// not a change to it, the interruption was taken for the call-out
+    /// alone, and the task ran on, on a CPU that is offline.
+    #[test]
+    fn a_slice_called_home_before_it_began_ends_at_its_first_interruption() {
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+        /// Runs with the space's lock released. Its first run lasts until
+        /// it is kicked; a second would be the task's last.
+        struct Out {
+            kicked: Arc<AtomicBool>,
+            runs: Arc<AtomicU32>,
+            entered: mpsc::Sender<()>,
+        }
+        impl Vcpu for Out {
+            fn run(&mut self, _m: &mut GuestMemory) -> Result<Exit, VcpuError> {
+                unreachable!("it runs without the lock")
+            }
+            fn needs_locked_run(&self) -> bool {
+                false
+            }
+            fn run_bare(&mut self) -> Result<Exit, VcpuError> {
+                if self.runs.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Ok(Exit::Halt);
+                }
+                self.entered.send(()).unwrap();
+                while !self.kicked.swap(false, Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                Ok(Exit::Interrupted)
+            }
+            fn kicker(&self) -> Option<crate::vcpu::Kick> {
+                let kicked = Arc::clone(&self.kicked);
+                Some(Arc::new(move || kicked.store(true, Ordering::SeqCst)))
+            }
+            fn syscall_nr(&self) -> u64 {
+                0
+            }
+            fn syscall_args(&self) -> [u64; 6] {
+                [0; 6]
+            }
+            fn set_syscall_ret(&mut self, _v: u64) {}
+            fn reg(&self, _i: usize) -> u64 {
+                0
+            }
+            fn set_reg(&mut self, _i: usize, _v: u64) {}
+            fn pc(&self) -> u64 {
+                0
+            }
+            fn set_pc(&mut self, _v: u64) {}
+            fn sp(&self) -> u64 {
+                0
+            }
+            fn set_sp(&mut self, _v: u64) {}
+            fn set_tls(&mut self, _v: u64) {}
+            fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
+                unreachable!()
+            }
+            fn reset(&mut self, _e: u64, _s: u64) {}
+        }
+        let mut k = kernel_only();
+        let (entered, in_guest) = mpsc::channel();
+        let runs = Arc::new(AtomicU32::new(0));
+        let vcpu = Out {
+            kicked: Arc::default(),
+            runs: Arc::clone(&runs),
+            entered,
+        };
+        k.boot(Box::new(vcpu), GuestMemory::new(0x1_0000, 64 * PAGE));
+        let (vcpu, serial, space) = {
+            let mut sh = k.shared.lock().unwrap();
+            let space = Arc::clone(&sh.spaces[0]);
+            let p = sh.procs[0].as_mut().unwrap();
+            (p.vcpu.take().unwrap(), p.info.serial, space)
+        };
+        // The scheduler hands the slice out, then calls every run home.
+        let handed_out = k.homeward.load(Ordering::SeqCst);
+        k.homeward.fetch_add(1, Ordering::SeqCst);
+        // Another thread of the process calls this one out of the guest, as
+        // a change of a mapping does: the one interruption is both.
+        let other = {
+            let space = Arc::clone(&space);
+            std::thread::spawn(move || {
+                in_guest.recv().unwrap();
+                space.lock().unwrap().stop_runners();
+            })
+        };
+        // The CPU's thread begins the slice only now.
+        let (_, _vcpu, outcome) = run_slice_smp(&k, 1024, 0, serial, vcpu, &space, handed_out);
+        other.join().unwrap();
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "it went back into the guest"
+        );
+        assert!(matches!(outcome, SliceOutcome::Preempted));
     }
 
     /// Likewise a task that only ever faults, on faults the pager resumes
