@@ -74,6 +74,17 @@ pub fn guest_memory_ceiling() -> u64 {
     env_u64("NIXVM_LIMIT_GUEST_MEMORY").unwrap_or_else(|| host_memory_bytes() / 4 * 3)
 }
 
+/// The most connections from outside a VM may have at once, waiting for
+/// `accept` or accepted and not closed (`crate::kernel::Ingress`, published
+/// ports): 1024, or `NIXVM_LIMIT_INBOUND_CONNECTIONS`. One more is refused.
+/// Each is charged to [`Limits::kernel_memory`] as well, and counts as an
+/// open file once the guest accepts it. A VM's own number is
+/// `Ingress::set_limit`'s.
+#[must_use]
+pub fn inbound_connections() -> u32 {
+    env_u64("NIXVM_LIMIT_INBOUND_CONNECTIONS").map_or(1024, |n| n.min(1 << 20) as u32)
+}
+
 /// [`guest_memory_ceiling`] where it is this machine's own or one that was
 /// set: `None` where the machine's memory can't be told, and the ceiling is
 /// a guess that what is only unpacked on the way to a disk needn't keep to.

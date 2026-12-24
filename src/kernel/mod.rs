@@ -98,7 +98,7 @@ pub use snapshot::{
 
 pub use devices::ConsoleDevices;
 pub use fd::{Fd, FdTable, FifoOpen, FileOffset};
-pub use net::{ServedFd, ServedRecv};
+pub use net::{GuestStream, Ingress, Refused, ServedFd, ServedRecv};
 
 /// Something nixvm serves the guest from outside it, given a turn between
 /// guest slices by the schedulers: the built-in Wayland display answering
@@ -2228,7 +2228,9 @@ pub struct Kernel {
     /// inviolable — memory → sh → vfs → net → pipes. A `net` guard is NEVER held
     /// while acquiring `shared` or `vfs`.** Handlers that need net plus others
     /// acquire in order sh → vfs → net.
-    net: Mutex<Net>,
+    net: Arc<Mutex<Net>>,
+    /// What handles on the way in from outside share ([`Kernel::ingress`]).
+    ingress: Arc<net::ingress::Shared>,
     /// Ticks on every socket event ([`Net::note_event`]); shared with `net`
     /// and read without its lock. The serial scheduler unparks its waiters
     /// when it moves (see [`Shared::io_seen`]).
@@ -2963,9 +2965,12 @@ impl Kernel {
             .cgroup_tree()
             .unwrap_or_else(crate::fs::CgroupTree::shared);
         let cpu_quotas = cgroups.lock().unwrap().quota_gate();
-        let net = Net::default();
+        let mut net = Net::default();
+        net.attach_quota(&memory_quota);
         let io_events = net.io_events();
+        let net = Arc::new(Mutex::new(net));
         let snap: Arc<snapshot::SnapCtl> = Arc::default();
+        let ingress = net::ingress::Shared::new(&net, &snap);
         let stdin = hostio::HostStdin::standard();
         stdin.set_waker(Arc::clone(&snap));
         let host_out =
@@ -3018,7 +3023,8 @@ impl Kernel {
             interactive: false,
             host_tty: false,
             vfs: Mutex::new(mounts),
-            net: Mutex::new(net),
+            net,
+            ingress,
             io_events,
             services: Mutex::new(Vec::new()),
             #[cfg(feature = "gpu")]
@@ -3228,7 +3234,7 @@ impl Kernel {
     /// `apk`/`curl`/`npm` reach the internet. Without this the network is
     /// loopback-only. See [`crate::kernel::egress`].
     pub fn set_egress(&mut self, egress: Box<dyn egress::Egress>) {
-        self.net.get_mut().unwrap().set_egress(egress);
+        self.net.lock().unwrap().set_egress(egress);
     }
 
     /// Set the initial heap window for the first process: `start` is the program
@@ -3423,6 +3429,7 @@ impl Kernel {
             || self.host_waited_io()
             || self.stdin.busy()
             || self.host_out.busy()
+            || self.ingress_pending()
     }
 
     /// The part of [`Kernel::host_io_pending`] nothing wakes the scheduler
@@ -5363,7 +5370,7 @@ impl Kernel {
             ("early_notices", &self.early_notices),
             ("shared", &self.shared),
             ("vfs", &self.vfs),
-            ("net", &self.net),
+            ("net", &*self.net),
             ("services", &self.services),
             ("pipes", &self.pipes),
             ("pollfds", &self.pollfds),
@@ -6326,7 +6333,7 @@ impl Kernel {
                 self.sys_socketpair(net, cx, args[0], args[1], args[2], args[3], mem)
             }
             Sysno::Bind => self.sys_bind(net, cx, args[0], args[1], args[2], mem),
-            Sysno::Listen => self.sys_listen(net, cx, args[0]),
+            Sysno::Listen => self.sys_listen(net, cx, args[0], args[1]),
             // `accept` is `accept4` with no flags.
             Sysno::Accept => self.sys_accept4(net, cx, args[0], args[1], args[2], 0, mem),
             Sysno::Accept4 => self.sys_accept4(net, cx, args[0], args[1], args[2], args[3], mem),

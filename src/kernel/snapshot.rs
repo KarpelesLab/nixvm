@@ -3545,14 +3545,14 @@ impl Kernel {
                 return Err(corrupt("a cgroup2 mount of a cgroup that isn't there"));
             }
         }
-        kernel.net.get_mut().unwrap().reattach(egress);
+        kernel.net.lock().unwrap().reattach(egress);
         #[cfg(any(unix, nixvm_linux))]
         if let Some((fds, state)) = endpoints.zip(handoff) {
             let saved = machine
                 .net
                 .as_ref()
                 .ok_or_else(|| corrupt("missing network state in handoff"))?;
-            kernel.net.get_mut().unwrap().restore_handoff(saved, fds)?;
+            kernel.net.lock().unwrap().restore_handoff(saved, fds)?;
             kernel
                 .total_cpu_ns
                 .store(state.cpu_ns, std::sync::atomic::Ordering::Relaxed);
@@ -3578,7 +3578,7 @@ impl Kernel {
         }
         #[cfg(feature = "tunnel")]
         if let Some(net) = &machine.net {
-            let sockets = kernel.net.get_mut().unwrap();
+            let mut sockets = kernel.net.lock().unwrap();
             if reset_connections {
                 sockets.reset_tunnel(net);
             } else {
@@ -3657,7 +3657,7 @@ impl Kernel {
         // Sockets.
         let socks: Vec<bool> = match &m.net {
             Some(n) => {
-                self.net.get_mut().unwrap().load_image(n)?;
+                self.net.lock().unwrap().load_image(n)?;
                 n.socks.iter().map(Option::is_some).collect()
             }
             None => Vec::new(),

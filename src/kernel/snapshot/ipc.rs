@@ -382,7 +382,7 @@ pub(super) fn load_sockets(
     let vfs = k.vfs.get_mut().unwrap();
     let life = |pid: i32| lives.get(&pid).cloned();
     k.net
-        .get_mut()
+        .lock()
         .unwrap()
         .load_unix(n, &mut |path| vfs.identity(path), dec, &life)
 }

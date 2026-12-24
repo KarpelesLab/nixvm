@@ -171,6 +171,7 @@ fn handoff_refuses_custom_backends_and_pending_native_connects() {
         connecting: true,
         linger_until: None,
         peeked: vec![],
+        inbound: None,
     };
     net.socks.push(Sock::new(0, AF_INET, Kind::Host(h), true));
     assert!(matches!(

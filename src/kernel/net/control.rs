@@ -250,7 +250,10 @@ impl Net {
             let s = &self.socks[i];
             if !policy_change {
                 match &s.kind {
-                    Kind::Host(h) if self.egress_to(i, &h.peer).is_none() => {}
+                    // (One that came in from outside goes by no route of
+                    // the guest's.)
+                    Kind::Host(h)
+                        if h.inbound.is_none() && self.egress_to(i, &h.peer).is_none() => {}
                     Kind::Dgram(d) if d.host.is_some() && !self.topology.has_gateway(s.netns) => {}
                     Kind::Pair(p) if p.accepting_netns.is_some() && p.shut_wr != [true; 2] => {
                         let Some(peer) = p.addrs[1] else {
@@ -274,7 +277,8 @@ impl Net {
             };
             let s = &mut self.socks[i];
             match &mut s.kind {
-                Kind::Host(h) if !h.reset => {
+                // The egress policy is nothing to a connection from outside.
+                Kind::Host(h) if !h.reset && h.inbound.is_none() => {
                     h.conn = Box::new(egress::ResetConn::default());
                     h.reset = true;
                     h.connecting = false;

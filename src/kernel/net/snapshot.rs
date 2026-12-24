@@ -272,7 +272,7 @@ impl Net {
         if !self.pending_put.is_empty() || !self.orphans.is_empty() || self.gc_wanted {
             return Some("sockets being released".into());
         }
-        None
+        self.ingress.snapshot_blocker()
     }
 
     /// The socket table and network state, for a snapshot (the machine is
@@ -662,6 +662,8 @@ impl Net {
                         linger_until: None,
                         peeked: h.unread.0.clone(),
                         reset: true,
+                        // (Reset like any other: it counts for nothing now.)
+                        inbound: None,
                     })
                 }
                 other => return Err(format!("a socket of kind `{other}`")),

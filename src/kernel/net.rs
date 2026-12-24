@@ -32,6 +32,8 @@ use super::{Fd, Kernel, ServiceCtx, err};
 
 mod bridge;
 mod control;
+pub(super) mod ingress;
+pub use ingress::{GuestStream, Ingress, Refused};
 #[cfg(feature = "darwin")]
 pub(super) mod darwin;
 mod served;
@@ -589,6 +591,8 @@ pub(super) struct Net {
     /// Descriptors queued on sockets across the VM, of any kind: what
     /// [`Kernel::too_many_in_flight`] bounds.
     in_flight: usize,
+    /// Connections from outside ([`ingress`]).
+    ingress: ingress::State,
 }
 
 impl std::fmt::Debug for Net {
@@ -611,6 +615,7 @@ impl std::fmt::Debug for Net {
             .field("gc_wanted", &self.gc_wanted)
             .field("autobind_next", &self.autobind_next)
             .field("in_flight", &self.in_flight)
+            .field("ingress", &self.ingress)
             .finish()
     }
 }
@@ -662,6 +667,11 @@ struct Sock {
     /// `SO_PASSRIGHTS` turned off, for each end (a connection's two ends
     /// are one `Sock`): that end refuses `SCM_RIGHTS`.
     rights_off: [bool; 2],
+    /// A listener's: how many connections from outside ([`ingress`]) wait
+    /// on it for `accept` at most, from the `backlog` it gave `listen` as
+    /// Linux counts it (one more than asked, [`ingress::SOMAXCONN`] at
+    /// most). Connections made inside the VM don't go by it.
+    accept_limit: usize,
 }
 
 impl Sock {
@@ -681,6 +691,7 @@ impl Sock {
             seqpacket: false,
             unix_name: None,
             rights_off: [false; 2],
+            accept_limit: ingress::SOMAXCONN,
         }
     }
 
@@ -838,6 +849,10 @@ struct HostSock {
     /// (`conn` is an [`super::egress::ResetConn`]):
     /// once `peeked` is read, `poll` says `POLLERR|POLLHUP`.
     reset: bool,
+    /// A connection that came in from outside ([`ingress`]), not one the
+    /// guest made: the local address it arrived at (`getsockname`). The
+    /// egress policy and its changes are nothing to it.
+    inbound: Option<InetAddr>,
 }
 
 // Only `peer` is meaningful in a dump; the boxed conn and flags are noise.
@@ -1716,15 +1731,23 @@ impl Net {
                         // What the client sent before it was accepted goes too.
                         let fds = p.take_all_fds(1);
                         self.put_queued(fds);
+                    } else {
+                        // One from outside nobody will accept now.
+                        self.ingress_drop_queued(pending);
                     }
                 }
             }
-            // A zero SO_LINGER asked for a reset instead: dropping the connection
-            // without a clean shutdown first is what sends it.
-            Kind::Host(mut h) if !h.wr_shut => {
+            Kind::Host(mut h) => {
+                // A zero SO_LINGER asked for a reset instead: dropping the
+                // connection without a clean shutdown first is what sends it.
                 let opts = &self.socks[sock].opts;
-                if !(opts.linger_on && opts.linger_secs == 0) {
+                let reset = opts.linger_on && opts.linger_secs == 0;
+                if !h.wr_shut && !reset {
                     h.conn.shutdown_write();
+                }
+                if h.inbound.is_some() {
+                    drop(h);
+                    self.ingress_closed(sock);
                 }
             }
             Kind::Dgram(d) => {
@@ -2550,14 +2573,32 @@ impl Kernel {
     /// `listen(fd, backlog)` — mark a bound socket as accepting connections.
     /// Auto-binds an ephemeral wildcard address first if `bind` was skipped
     /// (matching real Linux).
-    pub(super) fn sys_listen(&self, net: &mut Net, cx: &mut ServiceCtx, fd: u64) -> i64 {
+    pub(super) fn sys_listen(
+        &self,
+        net: &mut Net,
+        cx: &mut ServiceCtx,
+        fd: u64,
+        backlog: u64,
+    ) -> i64 {
         let Some((sock, _)) = self.sock_of(cx, fd) else {
             return err(Errno::ENOTSOCK);
         };
         let domain = net.socks[sock].domain;
+        // The queue holds one more than asked (`sk_acceptq_is_full` is a
+        // `>`), a negative backlog is the most there is, and listening
+        // again only changes it.
+        let asked = backlog as i32;
+        let limit = if asked < 0 {
+            ingress::SOMAXCONN
+        } else {
+            (asked as usize).saturating_add(1).min(ingress::SOMAXCONN)
+        };
         let mut bound = match &net.socks[sock].kind {
             Kind::Idle { bound } => bound.clone(),
-            Kind::Listener { .. } => return 0,
+            Kind::Listener { .. } => {
+                net.socks[sock].accept_limit = limit;
+                return 0;
+            }
             _ => return err(Errno::EINVAL),
         };
         if bound.is_none() && domain != AF_UNIX {
@@ -2591,6 +2632,7 @@ impl Kernel {
             backlog: VecDeque::new(),
             cred: Ucred::of(cx),
         };
+        net.socks[sock].accept_limit = limit;
         if let Some(k) = key {
             net.listeners.entry(k).or_default().push(sock);
         }
@@ -2926,6 +2968,7 @@ impl Kernel {
                     linger_until: None,
                     peeked: Vec::new(),
                     reset: false,
+                    inbound: None,
                 });
                 match (pending, nonblock) {
                     (false, _) => 0,
@@ -2972,13 +3015,26 @@ impl Kernel {
         let domain = net.socks[sock].domain;
         let peer = match &net.socks[pidx].kind {
             Kind::Pair(p) => p.addr_seen_by(0, 1).map(Addr::Inet),
+            // One from outside ([`ingress`]).
+            Kind::Host(h) => Some(Addr::Inet(h.peer)),
             _ => None,
         };
         write_sockaddr(mem, addr, addrlen, domain, peer.as_ref());
-        if let Kind::Pair(p) = &mut net.socks[pidx].kind {
-            p.nonblock[1] = flags & SOCK_NONBLOCK != 0;
-        }
-        let fd = cx.cur.fds.alloc(Fd::Socket { sock: pidx, end: 1 });
+        let nb = flags & SOCK_NONBLOCK != 0;
+        let end = match &mut net.socks[pidx].kind {
+            Kind::Pair(p) => {
+                p.nonblock[1] = nb;
+                1
+            }
+            // The whole socket is the guest's: there is no other end here.
+            Kind::Host(h) => {
+                h.nonblock = nb;
+                net.socks[pidx].nonblock = nb;
+                0
+            }
+            _ => 1,
+        };
+        let fd = cx.cur.fds.alloc(Fd::Socket { sock: pidx, end });
         cx.cur.fds.set_cloexec(fd, flags & SOCK_CLOEXEC != 0);
         i64::from(fd)
     }
@@ -3069,8 +3125,10 @@ impl Kernel {
                 Addr::Inet(local)
             }),
             // A host-bridged socket has an ephemeral local address the guest
-            // never bound and doesn't inspect; report the wildcard.
-            Kind::Host(_) | Kind::Netlink(_) => None,
+            // never bound and doesn't inspect; report the wildcard. One that
+            // came in from outside arrived at an address of the guest's.
+            Kind::Host(h) => h.inbound.map(Addr::Inet),
+            Kind::Netlink(_) => None,
         };
         write_sockaddr(mem, addr, addrlen, domain, resolved.as_ref())
     }
@@ -6470,6 +6528,8 @@ mod tests {
     mod control;
     #[cfg(any(unix, nixvm_linux))]
     mod handoff;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod ingress;
     mod snapshot;
     #[cfg(feature = "tunnel")]
     mod tunnel;
