@@ -677,6 +677,16 @@ fn http_date(s: &str) -> Option<i64> {
     let year: i64 = it.next()?.parse().ok()?;
     let mut hms = it.next()?.split(':').map(|x| x.parse::<i64>().ok());
     let (h, m, sec) = (hms.next()??, hms.next()??, hms.next()??);
+    // (A server's numbers: ones no date has are no date, and would
+    // overflow what follows.)
+    if !(1..=31).contains(&day)
+        || !(0..=9999).contains(&year)
+        || !(0..24).contains(&h)
+        || !(0..60).contains(&m)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
     // Days from the civil date (Howard Hinnant's algorithm).
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -1834,6 +1844,18 @@ mod tests {
             Some(784_111_777)
         );
         assert_eq!(http_date("garbage"), None);
+        // Numbers no date has, which overflowed the sums.
+        for d in [
+            "Sun, 9223372036854775807 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 9223372036854775807 08:49:37 GMT",
+            "Sun, 06 Nov -9223372036854775808 08:49:37 GMT",
+            "Sun, 06 Nov 1994 9223372036854775807:49:37 GMT",
+            "Sun, 06 Jan 0 00:00:9223372036854775807 GMT",
+            "Sun, 00 Nov 1994 08:49:37 GMT",
+        ] {
+            assert_eq!(http_date(d), None, "{d}");
+        }
+        assert!(http_date("Fri, 31 Dec 9999 23:59:60 GMT").is_some());
         assert_eq!(
             content_range("bytes 0-99/1000"),
             Some((Some((0, 99)), Some(1000)))

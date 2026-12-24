@@ -1481,3 +1481,1039 @@ fn egress_names() {
         .map(|()| steps.len() as u64)
     });
 }
+
+// ---- packets into the tunnel -----------------------------------------------------------
+
+/// The packet tunnel (feature `tunnel`): a guest's connections end in a
+/// TCP/IP stack on the host (`pktkit`), and the packets that come back
+/// are whatever the other end of the tunnel sent.
+#[cfg(feature = "tunnel")]
+mod packets {
+    use super::*;
+    use nixvm::kernel::egress::{Egress, HostConn, HostDgram};
+    use nixvm::tunnel::{Lease, Tunnel};
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    const OURS4: [u8; 4] = [10, 9, 0, 2];
+    const OURS6: [u8; 16] = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+
+    #[derive(Clone, Debug)]
+    pub enum Step {
+        Up {
+            v4: bool,
+            v6: bool,
+            mtu: u16,
+        },
+        Down,
+        Dial {
+            v6: bool,
+            host: u8,
+            port: u16,
+        },
+        Send {
+            conn: u8,
+            len: u16,
+        },
+        Recv {
+            conn: u8,
+        },
+        Shut {
+            conn: u8,
+        },
+        Close {
+            conn: u8,
+        },
+        Udp {
+            v6: bool,
+            host: u8,
+            port: u16,
+            len: u16,
+        },
+        UdpRecv,
+        Ping {
+            v6: bool,
+            len: u8,
+        },
+        PingRecv,
+        Tick,
+        /// What the tunnel has to send is taken, and each packet of it
+        /// answered as a peer of kind `how` would, with `salt` for the
+        /// numbers a peer chooses.
+        Answer {
+            how: u8,
+            salt: u32,
+        },
+        /// A packet from the tunnel's other end.
+        Inject(B),
+    }
+
+    fn remote(host: u8, v6: bool) -> [u8; 16] {
+        let mut ip = [0u8; 16];
+        if v6 {
+            ip[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+            ip[15] = host;
+        } else {
+            ip[..4].copy_from_slice(&[198, 51, 100, host]);
+        }
+        ip
+    }
+
+    fn sum(data: &[u8], mut acc: u32) -> u32 {
+        for c in data.chunks(2) {
+            acc += u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]));
+        }
+        acc
+    }
+
+    fn fold(mut acc: u32) -> u16 {
+        while acc >> 16 != 0 {
+            acc = (acc & 0xffff) + (acc >> 16);
+        }
+        !(acc as u16)
+    }
+
+    /// What of a packet the tunnel sent an answer is made from.
+    #[derive(Clone, Debug, Default)]
+    struct Seen {
+        v6: bool,
+        proto: u8,
+        src: Vec<u8>,
+        dst: Vec<u8>,
+        sport: u16,
+        dport: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: usize,
+        head: Vec<u8>,
+    }
+
+    fn seen(p: &[u8]) -> Option<Seen> {
+        let v6 = p.first()? >> 4 == 6;
+        let (hl, proto, src, dst) = if v6 {
+            (40, *p.get(6)?, p.get(8..24)?, p.get(24..40)?)
+        } else {
+            (
+                usize::from(p[0] & 0xf) * 4,
+                *p.get(9)?,
+                p.get(12..16)?,
+                p.get(16..20)?,
+            )
+        };
+        let t = p.get(hl..)?;
+        let mut s = Seen {
+            v6,
+            proto,
+            src: src.to_vec(),
+            dst: dst.to_vec(),
+            head: p[..p.len().min(hl + 8)].to_vec(),
+            ..Seen::default()
+        };
+        if matches!(proto, 6 | 17) && t.len() >= 8 {
+            s.sport = u16::from_be_bytes([t[0], t[1]]);
+            s.dport = u16::from_be_bytes([t[2], t[3]]);
+        }
+        if proto == 6 && t.len() >= 20 {
+            s.seq = u32::from_be_bytes(t[4..8].try_into().unwrap());
+            s.ack = u32::from_be_bytes(t[8..12].try_into().unwrap());
+            s.flags = t[13];
+            s.payload = t.len().saturating_sub(usize::from(t[12] >> 4) * 4);
+        }
+        Some(s)
+    }
+
+    /// An IP packet from `src` to `dst` around `body` (a transport's
+    /// header and data, its checksum at `at` filled in when `good`).
+    fn ip(
+        rng: &mut Rng,
+        v6: bool,
+        proto: u8,
+        src: &[u8],
+        dst: &[u8],
+        mut body: Vec<u8>,
+        at: Option<usize>,
+        good: bool,
+    ) -> Vec<u8> {
+        if let Some(at) = at.filter(|at| at + 2 <= body.len()) {
+            body[at..at + 2].fill(0);
+            let mut acc = sum(src, 0);
+            acc = sum(dst, acc);
+            acc += u32::from(proto) + body.len() as u32;
+            let c = fold(sum(&body, acc));
+            let c = if good { c } else { c ^ 0x5555 };
+            body[at..at + 2].copy_from_slice(&c.to_be_bytes());
+        }
+        let mut p = Vec::new();
+        if v6 {
+            p.extend_from_slice(&[0x60, 0, 0, 0]);
+            // Extension headers, now and then: hop-by-hop, a fragment.
+            let mut next = proto;
+            let mut ext = Vec::new();
+            if rng.chance(1, 16) {
+                ext.extend_from_slice(&[next, 0, 1, 4, 0, 0, 0, 0]);
+                next = 0;
+            } else if rng.chance(1, 16) {
+                let off: u16 = rng.pick(&[0, 1, 8, 0xfff9]);
+                ext.extend_from_slice(&[next, 0]);
+                ext.extend_from_slice(&off.to_be_bytes());
+                ext.extend_from_slice(&rng.bytes(4));
+                next = 44;
+            }
+            let len = if rng.chance(1, 32) {
+                rng.interesting() as u16
+            } else {
+                (ext.len() + body.len()) as u16
+            };
+            p.extend_from_slice(&len.to_be_bytes());
+            p.extend_from_slice(&[next, 64]);
+            p.extend_from_slice(src);
+            p.extend_from_slice(dst);
+            p.extend_from_slice(&ext);
+        } else {
+            let options = if rng.chance(1, 16) {
+                rng.pick(&[4usize, 8, 40])
+            } else {
+                0
+            };
+            let ihl = if rng.chance(1, 32) {
+                rng.below(16) as u8
+            } else {
+                (5 + options / 4) as u8
+            };
+            let total = if rng.chance(1, 32) {
+                rng.interesting() as u16
+            } else {
+                (20 + options + body.len()) as u16
+            };
+            let frag: u16 = if rng.chance(1, 16) {
+                rng.pick(&[0x2000, 0x2001, 0x0001, 0x1fff, 0x4000, 0x8000])
+            } else {
+                0
+            };
+            p.extend_from_slice(&[0x40 | ihl, 0]);
+            p.extend_from_slice(&total.to_be_bytes());
+            p.extend_from_slice(&[0, 7]);
+            p.extend_from_slice(&frag.to_be_bytes());
+            p.extend_from_slice(&[64, proto, 0, 0]);
+            p.extend_from_slice(src);
+            p.extend_from_slice(dst);
+            p.extend_from_slice(&rng.bytes(options));
+            let c = fold(sum(&p, 0));
+            let c = if rng.chance(1, 32) { c ^ 1 } else { c };
+            p[10..12].copy_from_slice(&c.to_be_bytes());
+        }
+        p.extend_from_slice(&body);
+        p
+    }
+
+    /// TCP options: ones a stack reads at a handshake, with lengths that
+    /// may lie.
+    fn options(rng: &mut Rng) -> Vec<u8> {
+        let mut o = Vec::new();
+        for _ in 0..rng.below(5) {
+            match rng.below(8) {
+                0 | 1 => {
+                    o.extend_from_slice(&[2, 4]);
+                    o.extend_from_slice(&rng.pick(&[1460u16, 536, 0, 1, 65535, 88]).to_be_bytes());
+                }
+                2 => o.extend_from_slice(&[3, 3, rng.pick(&[0u8, 7, 14, 15, 255])]),
+                3 => o.extend_from_slice(&[4, 2]),
+                4 => {
+                    o.extend_from_slice(&[8, 10]);
+                    o.extend_from_slice(&rng.bytes(8));
+                }
+                5 => {
+                    let n = rng.range(1, 4) as u8;
+                    o.extend_from_slice(&[5, 2 + 8 * n]);
+                    o.extend_from_slice(&rng.bytes(usize::from(n) * 8));
+                }
+                6 => o.push(1),
+                _ => o.extend_from_slice(&[rng.next() as u8, rng.pick(&[0u8, 1, 2, 3, 40, 255])]),
+            }
+        }
+        o.truncate(40);
+        while o.len() % 4 != 0 {
+            o.push(if rng.chance(1, 8) { 0 } else { 1 });
+        }
+        o
+    }
+
+    /// An answer to `s`, a packet of ours, from the peer it went to.
+    fn answer(rng: &mut Rng, s: &Seen, how: u8) -> Vec<u8> {
+        let good = !rng.chance(1, 24);
+        match (s.proto, how % 8) {
+            // ICMP about it: unreachable, or too big for a link whose
+            // size the message names (none, tiny, huge).
+            (_, 6) => {
+                let mut m = if s.v6 {
+                    let ty = rng.pick(&[1u8, 2, 3, 4]);
+                    let mut m = vec![ty, rng.below(8) as u8, 0, 0];
+                    m.extend_from_slice(
+                        &rng.pick(&[0u32, 1, 68, 1280, 1500, u32::MAX]).to_be_bytes(),
+                    );
+                    m
+                } else {
+                    let (ty, code) =
+                        rng.pick(&[(3u8, 4u8), (3, 1), (3, 3), (11, 0), (5, 1), (4, 0), (12, 0)]);
+                    let mut m = vec![ty, code, 0, 0, 0, 0];
+                    m.extend_from_slice(&rng.pick(&[0u16, 1, 68, 576, 1500, 65535]).to_be_bytes());
+                    m
+                };
+                let mut quoted = s.head.clone();
+                if rng.chance(1, 8) {
+                    mutate(rng, &mut quoted);
+                }
+                m.extend_from_slice(&quoted);
+                if s.v6 {
+                    ip(rng, true, 58, &s.dst, &s.src, m, Some(2), good)
+                } else {
+                    let c = fold(sum(&m, 0));
+                    m[2..4].copy_from_slice(&c.to_be_bytes());
+                    ip(rng, false, 1, &s.dst, &s.src, m, None, good)
+                }
+            }
+            (17, _) => {
+                let data = some(rng, 64);
+                let mut u = Vec::new();
+                u.extend_from_slice(&s.dport.to_be_bytes());
+                u.extend_from_slice(&s.sport.to_be_bytes());
+                let len = if rng.chance(1, 16) {
+                    rng.interesting() as u16
+                } else {
+                    (8 + data.len()) as u16
+                };
+                u.extend_from_slice(&len.to_be_bytes());
+                u.extend_from_slice(&[0, 0]);
+                u.extend_from_slice(&data);
+                ip(rng, s.v6, 17, &s.dst, &s.src, u, Some(6), good)
+            }
+            (6, how) => {
+                let syn = s.flags & 0x02 != 0;
+                let next = s
+                    .seq
+                    .wrapping_add(s.payload as u32)
+                    .wrapping_add(u32::from(syn))
+                    .wrapping_add(u32::from(s.flags & 1));
+                // What a peer of this kind says: its flags, the number
+                // it acknowledges, and data.
+                let (flags, ack, data): (u8, u32, Vec<u8>) = match how {
+                    0 | 1 if syn => (0x12, next, Vec::new()),
+                    0 | 1 => (0x10, next, some(rng, 3000)),
+                    2 => (0x18, next, some(rng, 200)),
+                    3 => (rng.pick(&[0x11u8, 0x14, 0x04, 0x19]), next, Vec::new()),
+                    4 => (rng.next() as u8, rng.interesting() as u32, some(rng, 40)),
+                    5 => (
+                        0x12,
+                        next.wrapping_add(rng.pick(&[1u32, u32::MAX, 0x8000_0000])),
+                        Vec::new(),
+                    ),
+                    _ => (0x10, next, Vec::new()),
+                };
+                // Its own numbers: where the conversation is (what we
+                // acknowledged), or somewhere else.
+                let seq = if syn {
+                    0x1000
+                } else {
+                    match rng.below(12) {
+                        0 => s.ack.wrapping_sub(rng.pick(&[1u32, 100, 70000])),
+                        1 => s.ack.wrapping_add(rng.pick(&[1u32, 1000, 0x7fff_ffff])),
+                        _ => s.ack,
+                    }
+                };
+                let opts = if flags & 0x02 != 0 || rng.chance(1, 8) {
+                    options(rng)
+                } else {
+                    Vec::new()
+                };
+                let mut t = Vec::new();
+                t.extend_from_slice(&s.dport.to_be_bytes());
+                t.extend_from_slice(&s.sport.to_be_bytes());
+                t.extend_from_slice(&seq.to_be_bytes());
+                t.extend_from_slice(&ack.to_be_bytes());
+                let off = if rng.chance(1, 32) {
+                    rng.below(16) as u8
+                } else {
+                    (5 + opts.len() / 4) as u8
+                };
+                t.extend_from_slice(&[off << 4, flags]);
+                t.extend_from_slice(&rng.pick(&[65535u16, 65535, 8192, 1, 0]).to_be_bytes());
+                t.extend_from_slice(&[0, 0, 0, 0]);
+                t.extend_from_slice(&opts);
+                t.extend_from_slice(&data);
+                ip(rng, s.v6, 6, &s.dst, &s.src, t, Some(16), good)
+            }
+            _ => {
+                let mut p = s.head.clone();
+                mutate(rng, &mut p);
+                p
+            }
+        }
+    }
+
+    pub fn steps(rng: &mut Rng) -> Vec<Step> {
+        let mut steps = vec![Step::Up {
+            v4: !rng.chance(1, 16),
+            v6: !rng.chance(1, 4),
+            mtu: rng.pick(&[1500u16, 1500, 1280, 576, 0, 68, 65535]),
+        }];
+        let mut conns = 0u8;
+        for _ in 0..rng.range(4, 60) {
+            let conn = rng.below(u64::from(conns.max(1))) as u8;
+            // Mostly a connection is answered as a peer answers one, so
+            // that there are conversations to say something odd in.
+            if rng.chance(1, 6) {
+                conns = (conns + 1).min(8);
+                steps.push(Step::Dial {
+                    v6: rng.chance(1, 4),
+                    host: rng.below(4) as u8,
+                    port: 443,
+                });
+                for _ in 0..rng.range(1, 4) {
+                    steps.push(Step::Answer {
+                        how: 0,
+                        salt: rng.next() as u32,
+                    });
+                    steps.push(Step::Recv { conn: conns - 1 });
+                    steps.push(Step::Send {
+                        conn: conns - 1,
+                        len: rng.pick(&[1u16, 100, 1460, 3000]),
+                    });
+                }
+                continue;
+            }
+            steps.push(match rng.below(40) {
+                0 => Step::Up {
+                    v4: rng.flip(),
+                    v6: rng.flip(),
+                    mtu: rng.pick(&[1500u16, 1280, 576, 0, 68, 65535]),
+                },
+                1 => Step::Down,
+                2..=5 => {
+                    conns = (conns + 1).min(8);
+                    Step::Dial {
+                        v6: rng.chance(1, 4),
+                        host: rng.below(4) as u8,
+                        port: rng.pick(&[80u16, 443, 53, 0, 65535]),
+                    }
+                }
+                6..=9 => Step::Send {
+                    conn,
+                    len: rng.pick(&[1u16, 100, 1460, 3000, 65535, 0]),
+                },
+                10..=12 => Step::Recv { conn },
+                13 => Step::Shut { conn },
+                14 => Step::Close { conn },
+                15 | 16 => Step::Udp {
+                    v6: rng.chance(1, 4),
+                    host: rng.below(4) as u8,
+                    port: rng.pick(&[53u16, 123, 0, 65535]),
+                    len: rng.pick(&[0u16, 12, 512, 1472, 1473, 9000, 65535]),
+                },
+                17 => Step::UdpRecv,
+                18 => Step::Ping {
+                    v6: rng.flip(),
+                    len: rng.below(64) as u8,
+                },
+                19 => Step::PingRecv,
+                20 | 21 => Step::Tick,
+                22..=35 => Step::Answer {
+                    how: rng.pick(&[0u8, 0, 0, 0, 1, 2, 2, 3, 4, 5, 6, 7]),
+                    salt: rng.next() as u32,
+                },
+                _ => {
+                    // A packet about nothing we sent: to us, from anyone.
+                    let v6 = rng.chance(1, 3);
+                    let proto = rng.pick(&[6u8, 17, 1, 58, 0, 2, 47, 255]);
+                    let (src, dst) = if v6 {
+                        (remote(rng.below(4) as u8, true).to_vec(), OURS6.to_vec())
+                    } else {
+                        (
+                            remote(rng.below(4) as u8, false)[..4].to_vec(),
+                            OURS4.to_vec(),
+                        )
+                    };
+                    let body = some(rng, 80);
+                    let at = match proto {
+                        6 => Some(16),
+                        17 => Some(6),
+                        58 => Some(2),
+                        _ => None,
+                    };
+                    let mut p = ip(rng, v6, proto, &src, &dst, body, at, true);
+                    if rng.chance(1, 4) {
+                        mutate(rng, &mut p);
+                    }
+                    Step::Inject(B(p))
+                }
+            });
+        }
+        steps
+    }
+
+    /// Run `steps`: how many connections came up, bytes a guest read, and
+    /// packets the tunnel sent.
+    pub fn run(steps: &[Step]) -> [u64; 3] {
+        let mut reach = [0u64; 3];
+        let tunnel = Tunnel::new();
+        let egress = tunnel.egress();
+        let mut conns: Vec<Option<(Box<dyn HostConn>, bool)>> = Vec::new();
+        let mut udp: Option<Box<dyn HostDgram>> = None;
+        let mut pings: Vec<Box<dyn HostDgram>> = Vec::new();
+        let mut buf = vec![0u8; 4096];
+        let pick = |conns: &Vec<Option<(Box<dyn HostConn>, bool)>>, i: u8| -> Option<usize> {
+            let n = conns.len();
+            (n > 0)
+                .then(|| usize::from(i) % n)
+                .filter(|i| conns[*i].is_some())
+        };
+        for step in steps {
+            match step {
+                Step::Up { v4, v6, mtu } => tunnel.up(Lease {
+                    v4: v4.then_some((Ipv4Addr::from(OURS4), 24)),
+                    v6: v6.then_some((Ipv6Addr::from(OURS6), 64)),
+                    mtu: *mtu,
+                }),
+                Step::Down => tunnel.down(),
+                Step::Dial { v6, host, port } => {
+                    if conns.len() < 16 {
+                        let c = egress.connect_tcp(remote(*host, *v6), *v6, *port).ok();
+                        conns.push(c.map(|c| (c, false)));
+                    }
+                }
+                Step::Send { conn, len } => {
+                    if let Some(i) = pick(&conns, *conn) {
+                        let data = vec![0x5a; usize::from(*len)];
+                        let _ = conns[i].as_mut().unwrap().0.send(&data);
+                    }
+                }
+                Step::Recv { conn } => {
+                    if let Some(i) = pick(&conns, *conn) {
+                        let (c, up) = conns[i].as_mut().unwrap();
+                        if !*up && matches!(c.poll_connect(), Ok(true)) {
+                            *up = true;
+                            reach[0] += 1;
+                        }
+                        let _ = c.poll_readable();
+                        let _ = c.readable_len();
+                        if let Ok(n) = c.recv(&mut buf) {
+                            assert!(n <= buf.len(), "more was read than fits");
+                            reach[1] += n as u64;
+                        }
+                    }
+                }
+                Step::Shut { conn } => {
+                    if let Some(i) = pick(&conns, *conn) {
+                        conns[i].as_mut().unwrap().0.shutdown_write();
+                    }
+                }
+                Step::Close { conn } => {
+                    if let Some(i) = pick(&conns, *conn) {
+                        conns[i] = None;
+                    }
+                }
+                Step::Udp {
+                    v6,
+                    host,
+                    port,
+                    len,
+                } => {
+                    if udp.is_none() {
+                        udp = egress.open_udp().ok();
+                    }
+                    if let Some(u) = &mut udp {
+                        let data = vec![0xa5; usize::from(*len)];
+                        let _ = u.send_to(&data, remote(*host, *v6), *v6, *port);
+                    }
+                }
+                Step::UdpRecv => {
+                    if let Some(u) = &mut udp
+                        && let Ok(Some(d)) = u.recv_from()
+                    {
+                        reach[1] += d.3.len() as u64;
+                    }
+                }
+                Step::Ping { v6, len } => {
+                    if pings.len() < 4
+                        && let Ok(p) = egress.open_icmp(*v6)
+                    {
+                        pings.push(p);
+                    }
+                    if let Some(p) = pings.last_mut() {
+                        let mut m = vec![if *v6 { 128 } else { 8 }, 0, 0, 0, 0, 1, 0, 1];
+                        m.resize(8 + usize::from(*len), 0x33);
+                        let _ = p.send_to(&m, remote(1, *v6), *v6, 0);
+                    }
+                }
+                Step::PingRecv => {
+                    for p in &mut pings {
+                        if let Ok(Some(d)) = p.recv_from() {
+                            reach[1] += d.3.len() as u64;
+                        }
+                    }
+                }
+                Step::Tick => tunnel.tick(),
+                Step::Answer { how, salt } => {
+                    let mut rng = Rng::new(u64::from(*salt));
+                    let sent = tunnel.take_outbound();
+                    reach[2] += sent.len() as u64;
+                    for p in sent.iter().take(32) {
+                        if let Some(s) = seen(p) {
+                            let a = answer(&mut rng, &s, *how);
+                            tunnel.inject(&a);
+                        }
+                    }
+                }
+                Step::Inject(p) => tunnel.inject(&p.0),
+            }
+        }
+        std::hint::black_box(egress.link());
+        reach
+    }
+}
+
+#[cfg(feature = "tunnel")]
+pub fn tunnel_packets_target(steps: &[packets::Step]) {
+    packets::run(steps);
+}
+
+#[cfg(feature = "tunnel")]
+#[test]
+fn tunnel_packets() {
+    let name = "tunnel_packets";
+    drive(name, 1500, |seed| {
+        let mut rng = Rng::new(seed);
+        let steps = packets::steps(&mut rng);
+        fuzz_common::check_steps(
+            name,
+            seed,
+            &steps,
+            &tunnel_packets_target,
+            show::<packets::Step>,
+        )
+        .map(|()| steps.len() as u64)
+    });
+}
+
+/// The peers played are ones the stack talks to: connections come up,
+/// their data is read, and packets go out.
+#[cfg(feature = "tunnel")]
+#[test]
+fn the_peers_played_are_talked_to() {
+    let mut reach = [0u64; 3];
+    for seed in 0..300 {
+        let r = packets::run(&packets::steps(&mut Rng::new(0x7c9 + seed)));
+        for (total, n) in reach.iter_mut().zip(r) {
+            *total += n;
+        }
+    }
+    println!(
+        "fuzz tunnel_packets: 300 cases brought up {} connections, read {} bytes, sent {} packets",
+        reach[0], reach[1], reach[2]
+    );
+    assert!(
+        reach[0] >= 100 && reach[1] >= 10_000 && reach[2] >= 2000,
+        "{reach:?}"
+    );
+}
+
+// ---- HTTP responses for files of URLs --------------------------------------------------
+
+/// Files a guest reads from URLs (feature `fetch`, [`nixvm::fs::UrlClient`]):
+/// the server is whoever answers at the URL, and says anything. Here it is
+/// a listener on loopback that answers each request with the next of a
+/// case's responses.
+#[cfg(feature = "fetch")]
+mod web {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    #[derive(Clone, Debug)]
+    pub enum Step {
+        /// What the server says to the next request.
+        Answer(B),
+        /// The file is read at an offset.
+        Read(u64, u32),
+    }
+
+    /// The server: one for the test, its responses the current case's.
+    pub struct Server {
+        pub port: u16,
+        responses: Arc<Mutex<VecDeque<Vec<u8>>>>,
+        pub served: Arc<AtomicU64>,
+    }
+
+    fn serve(mut conn: TcpStream, responses: &Mutex<VecDeque<Vec<u8>>>, served: &AtomicU64) {
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut head = Vec::new();
+        let mut buf = [0u8; 2048];
+        // A request's head, whole.
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match conn.read(&mut buf) {
+                Ok(n) if n > 0 && head.len() < (1 << 16) => head.extend_from_slice(&buf[..n]),
+                _ => return,
+            }
+            // (No request: a TLS hello, after a redirect to https.)
+            if !head[0].is_ascii_uppercase() {
+                return;
+            }
+        }
+        let next = responses.lock().unwrap().pop_front();
+        match next {
+            // `@` and a size: what a server that does ranges says to
+            // this request, about a file of that size.
+            Some(response) if response.first() == Some(&b'@') => {
+                served.fetch_add(1, Ordering::Relaxed);
+                let total: u64 = std::str::from_utf8(&response[1..])
+                    .ok()
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or(0);
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let from: u64 = head
+                    .split("range: bytes=")
+                    .nth(1)
+                    .and_then(|r| r.split('-').next()?.trim().parse().ok())
+                    .unwrap_or(0);
+                let answer = if from >= total {
+                    format!("HTTP/1.1 416 no\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\n\r\n")
+                        .into_bytes()
+                } else {
+                    let n = (total - from).min(1 << 16);
+                    let mut a = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{total}\r\nContent-Length: {n}\r\nETag: \"v1\"\r\n\r\n",
+                        from + n - 1
+                    )
+                    .into_bytes();
+                    a.extend((from..from + n).map(|i| (i % 251) as u8));
+                    a
+                };
+                let _ = conn.write_all(&answer);
+            }
+            Some(response) => {
+                served.fetch_add(1, Ordering::Relaxed);
+                let _ = conn.write_all(&response);
+            }
+            None => {
+                let _ = conn.write_all(b"HTTP/1.1 500 no more\r\nContent-Length: 0\r\n\r\n");
+            }
+        }
+        // And the connection ends: a body that is shorter than was said
+        // is then known to be, at once, and not after a wait.
+        let _ = conn.shutdown(Shutdown::Both);
+    }
+
+    impl Server {
+        pub fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let responses: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::default();
+            let served = Arc::new(AtomicU64::new(0));
+            let (r, n) = (responses.clone(), served.clone());
+            std::thread::Builder::new()
+                .name("fuzz-web".into())
+                .spawn(move || {
+                    for conn in listener.incoming().flatten() {
+                        let (r, n) = (r.clone(), n.clone());
+                        let _ = std::thread::Builder::new()
+                            .name("fuzz-web-conn".into())
+                            .spawn(move || serve(conn, &r, &n));
+                    }
+                })
+                .unwrap();
+            Self {
+                port,
+                responses,
+                served,
+            }
+        }
+
+        /// Run `steps` against this server: whether the file opened, and
+        /// how many bytes of it were read.
+        pub fn run(&self, steps: &[Step]) -> (bool, u64) {
+            {
+                let mut r = self.responses.lock().unwrap();
+                r.clear();
+                r.extend(steps.iter().filter_map(|s| match s {
+                    Step::Answer(b) => Some(b.0.clone()),
+                    Step::Read(..) => None,
+                }));
+            }
+            let client = nixvm::fs::UrlClient::new()
+                .address_policy(|ip| ip.is_loopback())
+                .timeout(Duration::from_secs(2))
+                .max_fetch(8 << 20)
+                .max_whole(1 << 20)
+                .cache_bytes(1 << 20);
+            let url = format!("http://127.0.0.1:{}/dir/file.img", self.port);
+            let opened = client.open(&url);
+            let mut read = 0u64;
+            if let Ok(file) = &opened {
+                std::hint::black_box((file.size(), file.mtime(), file.ranged(), file.validators()));
+                let mut buf = vec![0u8; 1 << 16];
+                for s in steps {
+                    if let Step::Read(off, len) = s {
+                        let len = (*len as usize).min(buf.len());
+                        if let Ok(n) = file.read_at(*off, &mut buf[..len]) {
+                            assert!(n <= len, "more was read than asked");
+                            assert!(
+                                n == 0
+                                    || off.checked_add(n as u64).is_some_and(|e| e <= file.size()),
+                                "{n} bytes at {off} of a file of {}",
+                                file.size()
+                            );
+                            read += n as u64;
+                        }
+                    }
+                }
+                let r = file.snapshot_ref("file.img");
+                let _ = file.same_as(&r);
+            }
+            std::hint::black_box((client.fetched(), client.requests(), client.last_error()));
+            if let Some(msg) = fuzz_common::panicked_elsewhere("nixvm-urlfs") {
+                fuzz_common::rethrow(msg);
+            }
+            (opened.is_ok(), read)
+        }
+    }
+
+    /// A response: a status, headers that say the truth about the body or
+    /// don't, and the body.
+    fn response(rng: &mut Rng, port: u16, total: u64) -> Vec<u8> {
+        let n = |rng: &mut Rng, right: u64| -> String {
+            match rng.below(16) {
+                0 => rng.interesting().to_string(),
+                1 => rng
+                    .pick(&["-1", "18446744073709551616", "", "x", " 7", "1e3", "0x10"])
+                    .to_string(),
+                2 => right.wrapping_add(1).to_string(),
+                _ => right.to_string(),
+            }
+        };
+        let status = rng.pick(&[
+            206u16, 206, 206, 206, 200, 200, 416, 301, 302, 307, 308, 304, 404, 500, 429, 503, 100,
+            999,
+        ]);
+        let from = if rng.chance(1, 8) {
+            rng.below(total + 1)
+        } else {
+            0
+        };
+        let body_len = if status == 206 || status == 200 {
+            (total - from).min(rng.pick(&[total, total, 64, 0, 4096]))
+        } else {
+            rng.below(40)
+        } as usize;
+        let mut head = format!(
+            "{} {status} {}\r\n",
+            rng.pick(&[
+                "HTTP/1.1",
+                "HTTP/1.1",
+                "HTTP/1.1",
+                "HTTP/1.0",
+                "HTTP/2",
+                "HTTP/1.1 "
+            ]),
+            rng.pick(&["OK", "Partial Content", "", "x y z"])
+        );
+        if status == 206 || rng.chance(1, 8) {
+            let last = (from + body_len as u64).wrapping_sub(1);
+            let range = match rng.below(12) {
+                0 => "bytes */*".to_string(),
+                1 => format!("bytes */{}", n(rng, total)),
+                2 => format!("bytes {}-{}/*", n(rng, from), n(rng, last)),
+                3 => format!("items {from}-{last}/{total}"),
+                4 => format!("bytes {last}-{from}/{total}"),
+                _ => format!("bytes {}-{}/{}", n(rng, from), n(rng, last), n(rng, total)),
+            };
+            head.push_str(&format!("Content-Range: {range}\r\n"));
+        }
+        if status == 416 {
+            head.push_str(&format!("Content-Range: bytes */{}\r\n", n(rng, 0)));
+        }
+        let chunked = rng.chance(1, 10);
+        if chunked {
+            head.push_str("Transfer-Encoding: chunked\r\n");
+        } else if !rng.chance(1, 8) {
+            head.push_str(&format!("Content-Length: {}\r\n", n(rng, body_len as u64)));
+        }
+        if matches!(status, 301 | 302 | 307 | 308) {
+            // Somewhere else: only ever by address (a name would be
+            // looked up for real).
+            let to = match rng.below(12) {
+                0 => format!("http://127.0.0.1:{port}"),
+                1 => format!("http://127.0.0.1:{port}?q"),
+                2 => "other.img".to_string(),
+                3 => "?again".to_string(),
+                4 => "/".to_string(),
+                5 => format!("//127.0.0.1:{port}/x"),
+                6 => "http://10.0.0.1/secret".to_string(),
+                7 => "http://169.254.169.254/latest/meta-data".to_string(),
+                8 => "file:///etc/passwd".to_string(),
+                9 => format!("http://user:pw@127.0.0.1:{port}/"),
+                10 => format!("https://127.0.0.1:{port}/tls"),
+                _ => format!("http://127.0.0.1:{port}/dir/next.img"),
+            };
+            head.push_str(&format!("Location: {to}\r\n"));
+        }
+        if matches!(status, 429 | 503) {
+            // (Never a wait: this is not a test of sleeping.)
+            head.push_str("Retry-After: 0\r\n");
+        }
+        for _ in 0..rng.below(5) {
+            let line = match rng.below(12) {
+                0 | 1 => format!(
+                    "ETag: {}",
+                    rng.pick(&["\"v1\"", "\"v1\"", "\"v2\"", "W/\"v1\"", "", "v1"])
+                ),
+                2 | 3 => format!(
+                    "Last-Modified: {}",
+                    rng.pick(&[
+                        "Sun, 06 Nov 1994 08:49:37 GMT",
+                        "Sun, 06 Nov 1994 08:49:37 GMT",
+                        "Sun, 9223372036854775807 Nov 1994 08:49:37 GMT",
+                        "Sun, 06 Nov 9223372036854775807 08:49:37 GMT",
+                        "Sun, 06 Nov -9223372036854775808 08:49:37 GMT",
+                        "Sun, 06 Nov 1994 9223372036854775807:49:37 GMT",
+                        "Sun, 06 Jan 0 00:00:9223372036854775807 GMT",
+                        "Sunday, 06-Nov-94 08:49:37 GMT",
+                        "06 Nov",
+                        "",
+                    ])
+                ),
+                4 => format!(
+                    "Content-Encoding: {}",
+                    rng.pick(&["identity", "gzip", " Identity ", "br"])
+                ),
+                5 => "Accept-Ranges: bytes".to_string(),
+                6 => "Connection: keep-alive".to_string(),
+                7 => "Connection: close".to_string(),
+                8 => format!("X-Long: {}", "v".repeat(rng.range(1, 20_000) as usize)),
+                9 => format!("Content-Length: {}", n(rng, body_len as u64)),
+                10 => "Retry-After: 0".to_string(),
+                _ => "Set-Cookie: a=b".to_string(),
+            };
+            head.push_str(&line);
+            head.push_str("\r\n");
+        }
+        head.push_str("\r\n");
+        let mut out = head.into_bytes();
+        // The file's bytes say where in it they are.
+        let body: Vec<u8> = (0..body_len)
+            .map(|i| ((from as usize + i) % 251) as u8)
+            .collect();
+        if chunked {
+            for chunk in body.chunks(rng.range(1, 5000) as usize) {
+                let size = if rng.chance(1, 16) {
+                    rng.pick(&["ffffffffffffffff", "-1", "g", ""]).to_string()
+                } else {
+                    format!("{:x}", chunk.len())
+                };
+                out.extend_from_slice(format!("{size}\r\n").as_bytes());
+                out.extend_from_slice(chunk);
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(b"0\r\n\r\n");
+        } else {
+            let sent = match rng.below(12) {
+                0 => body.len() / 2,
+                _ => body.len(),
+            };
+            out.extend_from_slice(&body[..sent]);
+            if rng.chance(1, 16) {
+                out.extend_from_slice(b"and more than was said");
+            }
+        }
+        // Changed as bytes, unless it sends the reader elsewhere (a
+        // change to where is a name to look up) or has it wait.
+        if rng.chance(1, 6) && !matches!(status, 301 | 302 | 307 | 308 | 429 | 503) {
+            let mut headers = out[..out.len().min(300)].to_vec();
+            mutate(rng, &mut headers);
+            let lower = headers.to_ascii_lowercase();
+            if !lower.windows(8).any(|w| w == b"location")
+                && !lower.windows(5).any(|w| w == b"retry")
+            {
+                out.splice(..out.len().min(300), headers);
+            }
+        }
+        out
+    }
+
+    pub fn steps(rng: &mut Rng, port: u16) -> Vec<Step> {
+        let total = rng.pick(&[0u64, 1, 4096, 100_000, 100_000, 300_000]);
+        let mut steps = Vec::new();
+        // What a server that does ranges says (`@`), or anything.
+        let right = |total: u64| Step::Answer(B(format!("@{total}").into_bytes()));
+        for i in 0..rng.range(1, 6) {
+            steps.push(if rng.chance(if i == 0 { 2 } else { 1 }, 3) {
+                right(total)
+            } else {
+                Step::Answer(B(response(rng, port, total)))
+            });
+        }
+        for _ in 0..rng.below(5) {
+            let off = match rng.below(8) {
+                0 => rng.interesting(),
+                1 => total,
+                2 => total.saturating_sub(1),
+                _ => rng.below(total + 1),
+            };
+            steps.push(Step::Read(off, rng.pick(&[1u32, 512, 4096, 65536, 0])));
+            match rng.below(4) {
+                0 => steps.push(Step::Answer(B(response(rng, port, total)))),
+                1 => steps.push(right(total)),
+                _ => {}
+            }
+        }
+        steps
+    }
+}
+
+#[cfg(feature = "fetch")]
+static WEB: std::sync::LazyLock<web::Server> = std::sync::LazyLock::new(web::Server::start);
+
+/// One case at a time: the server's responses are the case's.
+#[cfg(feature = "fetch")]
+static WEB_CASE: Mutex<()> = Mutex::new(());
+
+#[cfg(feature = "fetch")]
+pub fn url_responses_target(steps: &[web::Step]) {
+    let _one = WEB_CASE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    WEB.run(steps);
+}
+
+#[cfg(feature = "fetch")]
+#[test]
+fn url_responses() {
+    let name = "url_responses";
+    drive(name, 400, |seed| {
+        let mut rng = Rng::new(seed);
+        let steps = web::steps(&mut rng, WEB.port);
+        fuzz_common::check_steps(name, seed, &steps, &url_responses_target, show::<web::Step>)
+            .map(|()| steps.len() as u64)
+    });
+}
+
+/// The servers played are ones a file is opened from and read.
+#[cfg(feature = "fetch")]
+#[test]
+fn the_servers_played_are_read_from() {
+    let (mut opened, mut read) = (0, 0);
+    for seed in 0..200 {
+        let steps = web::steps(&mut Rng::new(0x3eb + seed), WEB.port);
+        let _one = WEB_CASE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (o, r) = WEB.run(&steps);
+        opened += u64::from(o);
+        read += r;
+    }
+    println!("fuzz url_responses: 200 cases opened {opened} files and read {read} bytes of them");
+    assert!(
+        opened >= 60 && read >= 100_000,
+        "{opened} opened, {read} read"
+    );
+}
