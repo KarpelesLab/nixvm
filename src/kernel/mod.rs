@@ -563,7 +563,10 @@ struct ProcInfo {
     rt_requeue: u8,
     /// CPU time (ns) of the current `SCHED_RR` time slice used so far.
     rt_slice_ns: u64,
-    /// The CPU the task last ran on (what `getcpu` reports).
+    /// The CPU the task runs on or last ran on (what `getcpu` reports), or,
+    /// once its home is another one, the CPU whose run queue it waits on
+    /// (see [`Shared::move_to_home_queues`]): the one its
+    /// [`Self::vruntime`] is counted on.
     cpu: u16,
     /// Parked: the task blocked on its last slice (futex/poll/wait4/stdin) and
     /// should not be re-run until something might wake it. Distinct from
@@ -643,9 +646,9 @@ struct ProcInfo {
     /// [`Shared::min_vruntime`] so a long-blocked task can't hoard the CPU on
     /// wake). Unlike [`Self::cpu_ns`] this is not real time — it exists only to
     /// order the run queue, and it is counted from the floor of the queue of
-    /// [`Self::cpu`] (see [`Shared::fair_vruntime`]). A forked child inherits
-    /// the parent's value and CPU (via the `ProcInfo` clone) so it gets no
-    /// free head start.
+    /// [`Self::cpu`] (see [`Shared::move_to_home_queues`]). A forked child
+    /// inherits the parent's value and CPU (via the `ProcInfo` clone) so it
+    /// gets no free head start.
     vruntime: u128,
     /// CPU time (ns) of this task's *reaped* children, accumulated on `wait4`/
     /// `waitid` — Linux's `ru_utime` for `RUSAGE_CHILDREN` and `tms_cutime`.
@@ -2836,35 +2839,56 @@ impl Shared {
         self.min_vruntime.get(cpu).copied().unwrap_or(0)
     }
 
-    /// Task `p`'s virtual runtime as `cpu`'s run queue counts it: its own,
-    /// at least the queue's floor. One that last ran on another CPU (moved
-    /// by `sched_setaffinity` or a change of the CPUs online, or a new task,
-    /// which has its parent's) comes with as much over this queue's floor as
-    /// it had over that one's: the queues don't run at one pace, and as it
-    /// is, a number from a faster one would keep it waiting here until this
-    /// queue got there.
-    fn fair_vruntime(&self, p: &ProcInfo, cpu: usize) -> u128 {
-        let floor = self.floor(cpu);
-        let from = usize::from(p.cpu);
-        if from == cpu {
-            p.vruntime.max(floor)
-        } else {
-            floor.saturating_add(p.vruntime.saturating_sub(self.floor(from)))
+    /// Put every task that isn't running on the run queue of its home CPU
+    /// of `ncpus` ([`ProcInfo::home_cpu`]): one whose home is no longer the
+    /// CPU it was on — CPUs were taken away or given back, its
+    /// `sched_setaffinity` mask changed, or it is new and has its parent's —
+    /// leaves that queue and joins the other, there and then, with as much
+    /// virtual runtime over the new queue's floor as it had over the old
+    /// one's (the queues don't run at one pace: a number from a faster one
+    /// would keep it waiting until this one got there). From then on its
+    /// number is this queue's and stands still while it waits, so the floor
+    /// comes up to it and it runs. Called before every pick. (Worked out
+    /// again at each pick against the floor of the moment, the place of a
+    /// task that had moved went up with the floor: it stayed as far behind
+    /// the tasks already there as it had come, a slice, which they never ran
+    /// ahead by, and it never ran again. The threads of a CPU taken offline
+    /// stopped for good.)
+    ///
+    /// A task that is running ends its slice where it is first (the
+    /// scheduler calls it back from a CPU that went offline) and is moved
+    /// once it is back.
+    fn move_to_home_queues(&mut self, ncpus: usize) {
+        for i in 0..self.procs.len() {
+            // (Not a running task, nor the stand-in of one in a system
+            // call, which has `vcpu: None`.)
+            let Some(p) = self.procs[i].as_ref().filter(|p| p.vcpu.is_some()) else {
+                continue;
+            };
+            let (from, to) = (usize::from(p.info.cpu), p.info.home_cpu(i, ncpus));
+            if from == to {
+                continue;
+            }
+            let lead = p.info.vruntime.saturating_sub(self.floor(from));
+            let vruntime = self.floor(to).saturating_add(lead);
+            let p = &mut self.procs[i].as_mut().unwrap().info;
+            p.vruntime = vruntime;
+            p.cpu = to as u16;
         }
     }
 
-    /// Admit task `i` to `cpu`: clamp its virtual runtime up to the floor of
-    /// that CPU's run queue ([`Shared::min_vruntime`]) and advance the floor to it. The clamp is
+    /// Admit task `i` to `cpu`, whose queue it is on: clamp its virtual
+    /// runtime up to the floor of that CPU's run queue
+    /// ([`Shared::min_vruntime`]) and advance the floor to it. The clamp is
     /// what stops a task that sat blocked for a long time — its vruntime frozen
     /// while parked — from monopolizing the CPU on wake until its stale vruntime
     /// catches up; instead it rejoins at the front of the queue. Returns `i` for
     /// chaining. See [`ProcInfo::vruntime`].
     fn admit_fair(&mut self, i: usize, cpu: usize) -> usize {
-        let eff = self.fair_vruntime(&self.procs[i].as_ref().unwrap().info, cpu);
+        let floor = self.floor(cpu);
         let p = &mut self.procs[i].as_mut().unwrap().info;
+        let eff = p.vruntime.max(floor);
         p.vruntime = eff;
-        // (Its number is this queue's from here on.)
-        p.cpu = cpu as u16;
         if self.min_vruntime.len() <= cpu {
             self.min_vruntime.resize(cpu + 1, 0);
         }
@@ -2902,6 +2926,7 @@ impl Shared {
             self.unpark_all();
         }
         self.requeue_rt();
+        self.move_to_home_queues(1);
         let best = (0..self.procs.len())
             .filter(|&i| {
                 matches!(self.procs.get(i),
@@ -2933,8 +2958,9 @@ impl Shared {
     /// Where task `p` (to run on `cpu`) stands in the run queue; the least
     /// runs next. Real-time tasks come first, by priority and then their
     /// place in its queue, as Linux's real-time class runs ahead of the fair
-    /// one; then fair tasks, by virtual runtime as that CPU's queue counts
-    /// it ([`Shared::fair_vruntime`]). While
+    /// one; then fair tasks, by virtual runtime, at least the floor of that
+    /// CPU's queue, which they are on
+    /// ([`Shared::move_to_home_queues`]). While
     /// the fair server has `cpu`, its real-time tasks go after the fair ones.
     fn sched_key(&self, p: &ProcInfo, cpu: usize) -> (u8, u32, i128) {
         match rt_priority(p) {
@@ -2942,7 +2968,7 @@ impl Shared {
                 let class = if self.fair_server_active(cpu) { 2 } else { 0 };
                 (class, 100 - prio, i128::from(p.rt_seq))
             }
-            None => (1, 0, self.fair_vruntime(p, cpu) as i128),
+            None => (1, 0, p.vruntime.max(self.floor(cpu)) as i128),
         }
     }
 
@@ -3022,6 +3048,7 @@ impl Shared {
         idle: &dyn Fn(usize, &ProcInfo) -> bool,
     ) -> Option<usize> {
         self.requeue_rt();
+        self.move_to_home_queues(ncpus);
         let home = |sh: &Self, i: usize| sh.procs[i].as_ref().unwrap().info.home_cpu(i, ncpus);
         let best = (0..self.procs.len())
             .filter(|&i| {
@@ -20230,14 +20257,99 @@ mod tests {
         // the floor, not 2 s behind everyone here.
         let (fast, slow) = (sh.floor(1), sh.floor(0));
         assert!(fast > slow + 100 * SLICE, "{fast} {slow}");
-        let moved = sh.procs[1].as_ref().unwrap().info.clone();
-        assert_eq!(usize::from(moved.cpu), 1);
-        assert_eq!(sh.fair_vruntime(&moved, 0), slow + (moved.vruntime - fast));
-        assert!(sh.fair_vruntime(&moved, 0) <= slow + SLICE);
         // And one that comes the other way is not ahead of everyone there
-        // for as long.
-        let moved = sh.procs[4].as_ref().unwrap().info.clone();
-        assert_eq!(sh.fair_vruntime(&moved, 1), fast + (moved.vruntime - slow));
+        // for as long: the last of CPU 0's three, held to CPU 1.
+        let was = sh.procs[4].as_ref().unwrap().info.vruntime;
+        sh.procs[4].as_mut().unwrap().info.affinity = 1 << 1;
+        sh.move_to_home_queues(2);
+        let moved = &sh.procs[4].as_ref().unwrap().info;
+        assert_eq!((moved.cpu, moved.vruntime), (1, fast + (was - slow)));
+        // With one CPU left, the task that had CPU 1 to itself.
+        let was = sh.procs[1].as_ref().unwrap().info.vruntime;
+        assert_eq!(sh.procs[1].as_ref().unwrap().info.cpu, 1);
+        sh.move_to_home_queues(1);
+        let moved = &sh.procs[1].as_ref().unwrap().info;
+        assert_eq!((moved.cpu, moved.vruntime), (0, slow + (was - fast)));
+        assert!(moved.vruntime <= slow + SLICE);
+    }
+
+    /// CPUs taken away from a running machine and given back
+    /// ([`crate::resources::Resources::set_cpus`]): every task goes on, on a
+    /// CPU that is online, with its share of it. A task whose CPU went (or
+    /// whose home is another one for the new count, or that
+    /// `sched_setaffinity` holds elsewhere) joins the queue of its new home
+    /// once, a slice behind that queue's floor at most. Its place was
+    /// worked out again at every pick instead, a slice behind the floor of
+    /// the moment: the tasks already there, the same slice behind after
+    /// each run, were picked ahead of it every time (of equals the
+    /// lowest-numbered runs), and the threads of a CPU that went offline
+    /// never ran again.
+    #[test]
+    fn cpus_taken_away_and_given_back_leave_every_task_running_with_its_share() {
+        const SLICE: u128 = 10_000_000;
+        const ROUNDS: u32 = 300;
+        fn task(pid: i32) -> Process {
+            Process {
+                vcpu: Some(Box::new(DummyVcpu)),
+                info: ProcInfo {
+                    pid,
+                    run: RunState::Running,
+                    ..ProcInfo::default()
+                },
+            }
+        }
+        // `ROUNDS` slices on each of `ncpus` CPUs, as the scheduler hands
+        // them out: how many each task ran, having checked that each ran
+        // where `homes` says, and had the share of that CPU it is due.
+        fn run(sh: &mut Shared, ncpus: usize, homes: [usize; 5]) {
+            let none = BTreeMap::new();
+            let mut runs = [0u32; 5];
+            for round in 0..ROUNDS {
+                for cpu in 0..ncpus {
+                    let idle = move |i: usize, p: &ProcInfo| p.home_cpu(i, ncpus) == cpu;
+                    let i = sh
+                        .pick_smp_runnable(&none, u64::from(round), ncpus, &idle)
+                        .unwrap_or_else(|| panic!("CPU {cpu} of {ncpus} has nothing to run"));
+                    assert_eq!(homes[i], cpu, "task {i} on {ncpus} CPUs");
+                    let p = &mut sh.procs[i].as_mut().unwrap().info;
+                    assert_eq!(usize::from(p.cpu), cpu, "what task {i} is told");
+                    runs[i] += 1;
+                    charge_vruntime(p, SLICE);
+                }
+            }
+            for (i, &home) in homes.iter().enumerate() {
+                let sharing = homes.iter().filter(|&&h| h == home).count() as u32;
+                assert!(
+                    runs[i].abs_diff(ROUNDS / sharing) <= 2,
+                    "task {i}, one of {sharing} on CPU {home} of {ncpus}: {runs:?}"
+                );
+                // None is left on the queue of a CPU that is gone.
+                assert!(usize::from(sh.procs[i].as_ref().unwrap().info.cpu) < ncpus);
+            }
+        }
+        let (k, _mem, _v, _cx) = setup();
+        let mut sh = k.shared.lock().unwrap();
+        // A main thread and four workers, as `tests/guest/resize.c` has.
+        sh.procs = (1..=5).map(|pid| Some(task(pid))).collect();
+        run(&mut sh, 1, [0, 0, 0, 0, 0]);
+        // Three more CPUs: each has work, the tasks whose slot names it.
+        run(&mut sh, 4, [0, 1, 2, 3, 0]);
+        // The last task held to CPU 3, which another had to itself.
+        sh.procs[4].as_mut().unwrap().info.affinity = 1 << 3;
+        run(&mut sh, 4, [0, 1, 2, 3, 3]);
+        // CPUs 2 and 3 taken away: their three tasks go on on the two left
+        // (the one held to CPU 3 anywhere again).
+        drop(sh);
+        k.offline_affinity(2);
+        let mut sh = k.shared.lock().unwrap();
+        assert_eq!(sh.procs[4].as_ref().unwrap().info.affinity, 0);
+        run(&mut sh, 2, [0, 1, 0, 1, 0]);
+        // One given back.
+        run(&mut sh, 3, [0, 1, 2, 0, 1]);
+        // All but one taken away.
+        run(&mut sh, 1, [0, 0, 0, 0, 0]);
+        // And all four again.
+        run(&mut sh, 4, [0, 1, 2, 3, 0]);
     }
 
     /// A real-time child forked in a slice that then ends in a `sched_yield`
