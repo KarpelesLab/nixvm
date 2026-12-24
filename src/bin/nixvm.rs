@@ -292,6 +292,7 @@ const RUN_OPTIONS: &[&str] = &[
     "--max-cpus",
     "--timeout",
     "--interp",
+    "--jit",
     "--workdir",
     "--workdir-ro",
     "--no-workdir",
