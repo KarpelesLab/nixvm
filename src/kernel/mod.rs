@@ -13743,30 +13743,39 @@ impl Kernel {
         if pos == 0 {
             vfs.accessed(&path, false);
         }
-        let mut all: Vec<(String, NodeKind, u64)> = vec![
-            (".".into(), NodeKind::Dir, 1),
-            ("..".into(), NodeKind::Dir, 1),
-        ];
-        all.extend(
+        // From where the reader is: a position names an entry by its name
+        // (`stat::dir_position`), not by how many came before it, so it
+        // holds while the reader, or anyone, removes and adds entries. A
+        // 32-bit task's positions fit its `off_t`, and so do a Darwin
+        // task's, whose `/dev` has a place of its own past them.
+        #[cfg(feature = "darwin")]
+        let darwin = cx.cur.darwin.is_some();
+        #[cfg(not(feature = "darwin"))]
+        let darwin = false;
+        let wide = cfg!(target_pointer_width = "64") && !cx.ia32 && !cx.arm32 && !darwin;
+        let end = if wide {
+            stat::DIR_END
+        } else {
+            stat::DIR_END_32
+        };
+        let listing = stat::dirents_from(
             entries
                 .into_iter()
                 .filter(|e| !e.name.starts_with(orphan::ORPHAN_PREFIX))
                 .map(|e| (e.name, e.kind, e.inode)),
+            pos as u64,
+            count as usize,
+            end,
         );
-
-        let (bytes, consumed) = if legacy {
-            stat::encode_dirents_legacy(&all, pos, count as usize)
-        } else {
-            stat::encode_dirents(&all, pos, count as usize)
-        };
-        if bytes.is_empty() && pos < all.len() {
+        let (bytes, n) = stat::encode_dirents(&listing, count as usize, legacy, end);
+        if bytes.is_empty() && !listing.is_empty() {
             return err(Errno::EINVAL);
         }
         if mem.write(buf, &bytes).is_err() {
             return err(Errno::EFAULT);
         }
         if let Some(Fd::Dir { pos, .. }) = cx.cur.fds.get_mut(fd as i32) {
-            *pos = consumed;
+            *pos = listing.get(n).map_or(end, |e| e.at) as usize;
         }
         bytes.len() as i64
     }

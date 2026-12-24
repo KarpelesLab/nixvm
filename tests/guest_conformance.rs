@@ -85,6 +85,7 @@ const PROGRAMS: &[&str] = &[
     "smp_threads",
     "chld_reap",
     "sigmap",
+    "dir_remove",
 ];
 
 /// i386 programs (`gcc -m32 -static`), which the VM runs as ELFCLASS32

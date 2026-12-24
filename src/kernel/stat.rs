@@ -255,61 +255,144 @@ fn d_type(kind: NodeKind) -> u8 {
     }
 }
 
-/// Encode `linux_dirent64` records for `entries[pos..]` into at most `cap`
-/// bytes. Returns the encoded bytes and the index of the first unencoded entry.
-pub fn encode_dirents(
-    entries: &[(String, NodeKind, u64)],
-    pos: usize,
-    cap: usize,
-) -> (Vec<u8>, usize) {
-    let mut out = Vec::new();
-    let mut i = pos;
-    while i < entries.len() {
-        let (name, kind, ino) = &entries[i];
-        // d_ino(8) d_off(8) d_reclen(2) d_type(1) name(len+1), padded to 8.
-        let reclen = (19 + name.len() + 1).div_ceil(8) * 8;
-        if out.len() + reclen > cap {
-            break;
-        }
-        let start = out.len();
-        out.resize(start + reclen, 0);
-        out[start..start + 8].copy_from_slice(&ino.to_le_bytes());
-        out[start + 8..start + 16].copy_from_slice(&((i + 1) as i64).to_le_bytes());
-        out[start + 16..start + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
-        out[start + 18] = d_type(*kind);
-        out[start + 19..start + 19 + name.len()].copy_from_slice(name.as_bytes());
-        i += 1;
-    }
-    (out, i)
+/// Where a directory read to its end is left, and the `d_off` of its last
+/// entry: past every entry's position.
+pub const DIR_END: u64 = 0x7000_0000_0000_0000;
+
+/// [`DIR_END`] for a reader that keeps positions in 32 bits: a 32-bit task,
+/// whose `off_t` and `d_off` may be that small (ext4 gives those a 32-bit
+/// hash too), and the Darwin personality, whose `/dev` has a position of
+/// its own past this one for when its terminals are listed. Two names of a
+/// directory may share a position then (one pair in 2^31), which a reader
+/// that comes back into the middle of such a pair sees the first of again.
+pub const DIR_END_32: u64 = 0x7000_0000;
+
+/// One entry of a directory on its way to `getdents`: its position in the
+/// listing (see [`dir_position`]), name, kind and inode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dirent {
+    pub at: u64,
+    pub name: String,
+    pub kind: NodeKind,
+    pub ino: u64,
 }
 
-/// Encode x86-64 legacy `getdents` records (`struct linux_dirent`) for
-/// `entries[pos..]` into at most `cap` bytes — `d_ino(8) d_off(8) d_reclen(2)
-/// d_name(len+1)`, padded to 8, with `d_type` in the record's *last* byte (the
-/// layout predates `linux_dirent64`, which moved the type before the name).
-/// Returns the encoded bytes and the index of the first unencoded entry.
-pub fn encode_dirents_legacy(
-    entries: &[(String, NodeKind, u64)],
-    pos: usize,
+/// Where the entry called `name` is in the listing of a directory whose
+/// end is `end` ([`DIR_END`] or [`DIR_END_32`]): a number its name alone
+/// gives (as ext4's hashed directories have it), so that the
+/// place a reader has got to, which is the position of the next entry,
+/// names the same entry whatever was removed from or added to the directory
+/// meanwhile. Counted as an index into the listing, the place moved when
+/// entries before it went: `rm -r`, which unlinks what one `getdents`
+/// returned before it asks for more, skipped as many entries as it had
+/// removed and left half of any directory of more than a buffer's worth,
+/// which it then could not remove ("Directory not empty").
+#[must_use]
+pub fn dir_position(name: &str, end: u64) -> u64 {
+    match name {
+        "." => 0,
+        ".." => 1,
+        _ => {
+            // FNV-1a, its bits then mixed: the same on every host and
+            // across a snapshot.
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for b in name.bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h = (h ^ (h >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+            2 + (h ^ (h >> 33)) % (end - 2)
+        }
+    }
+}
+
+/// The entries a `getdents` of a directory at position `pos`, with room for
+/// `cap` bytes, goes on with: `.`, `..` and `entries` (name, kind, inode)
+/// from that position on, in the listing's order — more of them than `cap`
+/// bytes hold, so the one after the last that fits is there (its position is
+/// where the reader is left), and the rest only when they are few. `end`
+/// is the directory's end for this reader (see [`dir_position`]).
+pub fn dirents_from(
+    entries: impl IntoIterator<Item = (String, NodeKind, u64)>,
+    pos: u64,
     cap: usize,
-) -> (Vec<u8>, usize) {
+    end: u64,
+) -> Vec<Dirent> {
+    let dots = [".", ".."].map(|n| (n.to_string(), NodeKind::Dir, 1));
+    let mut rest: Vec<Dirent> = dots
+        .into_iter()
+        .chain(entries)
+        .map(|(name, kind, ino)| Dirent {
+            at: dir_position(&name, end),
+            name,
+            kind,
+            ino,
+        })
+        .filter(|e| e.at >= pos)
+        .collect();
+    // (Two names may share a position: then by name.)
+    let order = |a: &Dirent, b: &Dirent| a.at.cmp(&b.at).then_with(|| a.name.cmp(&b.name));
+    // The smallest record is 24 bytes: no more than this many fit.
+    let most = cap / 24 + 2;
+    if rest.len() > most {
+        rest.select_nth_unstable_by(most - 1, order);
+        rest.truncate(most);
+    }
+    rest.sort_unstable_by(order);
+    rest
+}
+
+/// Encode as many of `entries` (in the listing's order, see
+/// [`dirents_from`]) as fit in `cap` bytes, as `linux_dirent64` records or,
+/// `legacy`, as x86-64 `getdents` ones (`struct linux_dirent`: `d_ino(8)
+/// d_off(8) d_reclen(2) d_name(len+1)`, padded to 8, with `d_type` in the
+/// record's *last* byte — the layout predates `linux_dirent64`, which moved
+/// the type before the name). Each entry's `d_off` is the position of the
+/// one after it, `end` for the last. Returns the bytes and how many
+/// entries they hold: the reader is left at the position of the next.
+///
+/// Entries that share a position go together or not at all: the reader
+/// comes back to a position, not to a name. (Nothing is encoded when the
+/// first of them are more than `cap` bytes hold: the buffer is too small.)
+pub fn encode_dirents(entries: &[Dirent], cap: usize, legacy: bool, end: u64) -> (Vec<u8>, usize) {
     let mut out = Vec::new();
-    let mut i = pos;
+    let mut starts = Vec::new();
+    let mut i = 0;
     while i < entries.len() {
-        let (name, kind, ino) = &entries[i];
-        // 18-byte header, the NUL-terminated name, and one trailing type byte.
-        let reclen = (18 + name.len() + 2).div_ceil(8) * 8;
+        let Dirent {
+            name, kind, ino, ..
+        } = &entries[i];
+        // d_ino(8) d_off(8) d_reclen(2) d_type(1) name(len+1), padded to 8;
+        // legacy: an 18-byte header, the NUL-terminated name, the type byte.
+        let reclen = if legacy {
+            (18 + name.len() + 2).div_ceil(8) * 8
+        } else {
+            (19 + name.len() + 1).div_ceil(8) * 8
+        };
         if out.len() + reclen > cap {
             break;
         }
         let start = out.len();
+        starts.push(start);
         out.resize(start + reclen, 0);
+        let next = entries.get(i + 1).map_or(end, |e| e.at);
         out[start..start + 8].copy_from_slice(&ino.to_le_bytes());
-        out[start + 8..start + 16].copy_from_slice(&((i + 1) as i64).to_le_bytes());
+        out[start + 8..start + 16].copy_from_slice(&(next as i64).to_le_bytes());
         out[start + 16..start + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
-        out[start + 18..start + 18 + name.len()].copy_from_slice(name.as_bytes());
-        out[start + reclen - 1] = d_type(*kind);
+        if legacy {
+            out[start + 18..start + 18 + name.len()].copy_from_slice(name.as_bytes());
+            out[start + reclen - 1] = d_type(*kind);
+        } else {
+            out[start + 18] = d_type(*kind);
+            out[start + 19..start + 19 + name.len()].copy_from_slice(name.as_bytes());
+        }
         i += 1;
+    }
+    if let Some(cut) = entries.get(i) {
+        let first = entries[..i].partition_point(|e| e.at < cut.at);
+        if first < i {
+            out.truncate(starts[first]);
+            i = first;
+        }
     }
     (out, i)
 }
@@ -318,10 +401,41 @@ pub fn encode_dirents_legacy(
 mod tests {
     use super::*;
 
+    fn listing(names: &[&str], pos: u64, cap: usize, end: u64) -> Vec<Dirent> {
+        dirents_from(
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| ((*n).to_string(), NodeKind::File, 10 + i as u64)),
+            pos,
+            cap,
+            end,
+        )
+    }
+
+    /// The names in `bytes` (`linux_dirent64` records) and the last `d_off`.
+    fn names(bytes: &[u8]) -> (Vec<String>, u64) {
+        let (mut at, mut out, mut off) = (0, Vec::new(), 0);
+        while at < bytes.len() {
+            let reclen = usize::from(u16::from_le_bytes([bytes[at + 16], bytes[at + 17]]));
+            off = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+            let name = &bytes[at + 19..at + reclen];
+            let end = name.iter().position(|&b| b == 0).unwrap();
+            out.push(String::from_utf8(name[..end].to_vec()).unwrap());
+            at += reclen;
+        }
+        (out, off)
+    }
+
     #[test]
     fn legacy_dirents_put_the_type_in_the_last_byte() {
-        let entries = vec![("abc".to_string(), NodeKind::Dir, 7)];
-        let (b, n) = encode_dirents_legacy(&entries, 0, 4096);
+        let entries = [Dirent {
+            at: dir_position("abc", DIR_END),
+            name: "abc".to_string(),
+            kind: NodeKind::Dir,
+            ino: 7,
+        }];
+        let (b, n) = encode_dirents(&entries, 4096, true, DIR_END);
         assert_eq!(n, 1);
         assert_eq!(b.len(), 24); // 18 + "abc\0" + type, rounded to 8
         assert_eq!(u16::from_le_bytes([b[16], b[17]]), 24);
@@ -407,17 +521,87 @@ mod tests {
 
     #[test]
     fn dirents_paginate() {
-        let entries = vec![
-            (".".to_string(), NodeKind::Dir, 1),
-            ("file".to_string(), NodeKind::File, 2),
-        ];
-        let (bytes, next) = encode_dirents(&entries, 0, 4096);
-        assert_eq!(next, 2);
+        let entries = listing(&["file"], 0, 4096, DIR_END);
+        assert_eq!(entries.len(), 3);
+        assert_eq!((entries[0].name.as_str(), entries[0].at), (".", 0));
+        assert_eq!((entries[1].name.as_str(), entries[1].at), ("..", 1));
+        let (bytes, n) = encode_dirents(&entries, 4096, false, DIR_END);
+        assert_eq!(n, 3);
         // First record: reclen at offset 16, d_type '.' is dir(4) at 18.
         assert_eq!(bytes[18], 4);
+        // Each `d_off` is where the next entry is, the last one's the end.
+        assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), 1);
+        assert_eq!(
+            names(&bytes),
+            (vec![".".into(), "..".into(), "file".into()], DIR_END)
+        );
         // Too-small buffer encodes nothing.
-        let (empty, n) = encode_dirents(&entries, 0, 8);
+        let (empty, n) = encode_dirents(&entries, 8, false, DIR_END);
         assert_eq!(empty.len(), 0);
         assert_eq!(n, 0);
+    }
+
+    /// A reader that removes what each read returned before it reads on (as
+    /// `rm -r` does) is given every entry once, and so is one that only
+    /// reads while others add and remove names. With positions of either
+    /// width.
+    #[test]
+    fn a_position_in_a_directory_holds_while_entries_before_it_go() {
+        for end in [DIR_END, DIR_END_32] {
+            let all: Vec<String> = (0..500).map(|i| format!("f{i}")).collect();
+            let mut left: Vec<&str> = all.iter().map(String::as_str).collect();
+            let (mut pos, mut seen) = (0, Vec::new());
+            loop {
+                let entries = listing(&left, pos, 512, end);
+                let (bytes, n) = encode_dirents(&entries, 512, false, end);
+                if n == 0 {
+                    assert_eq!(entries, []);
+                    break;
+                }
+                assert!(bytes.len() <= 512);
+                let (got, off) = names(&bytes);
+                pos = entries.get(n).map_or(end, |e| e.at);
+                assert_eq!(off, pos, "the last d_off is where the reader is left");
+                // What was returned goes, and so does a name not yet reached.
+                left.retain(|n| !got.iter().any(|g| g == n));
+                seen.extend(got);
+            }
+            assert_eq!(pos, end);
+            assert_eq!(left, [""; 0], "entries that were never returned");
+            seen.sort();
+            let mut want: Vec<String> = all.clone();
+            want.extend([".".to_string(), "..".to_string()]);
+            want.sort();
+            assert_eq!(seen, want, "each entry once");
+            // Every position is below the end, whatever the name.
+            assert!(all.iter().all(|n| (2..end).contains(&dir_position(n, end))));
+        }
+        // A reader of 32-bit positions is given none that a signed 32-bit
+        // `off_t` does not hold, the end included.
+        assert!(i32::try_from(DIR_END_32).is_ok() && i64::try_from(DIR_END).is_ok());
+    }
+
+    /// Names that share a position are returned by one read, so a reader
+    /// that comes back to the position misses neither and repeats neither.
+    #[test]
+    fn entries_at_one_position_are_not_split_between_reads() {
+        let e = |at, name: &str| Dirent {
+            at,
+            name: name.to_string(),
+            kind: NodeKind::File,
+            ino: 1,
+        };
+        let entries = [e(5, "a"), e(9, "b"), e(9, "c"), e(12, "d")];
+        let end = DIR_END_32;
+        // Room for two records: "b" alone would leave the reader at 9 again.
+        let (bytes, n) = encode_dirents(&entries, 48, false, end);
+        assert_eq!((n, names(&bytes)), (1, (vec!["a".into()], 9)));
+        let (bytes, n) = encode_dirents(&entries[1..], 48, false, end);
+        assert_eq!((n, names(&bytes)), (2, (vec!["b".into(), "c".into()], 12)));
+        // Too small for the two of them: nothing, rather than "b" for ever.
+        assert_eq!(
+            encode_dirents(&entries[1..], 24, false, end),
+            (Vec::new(), 0)
+        );
     }
 }

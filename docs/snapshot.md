@@ -834,7 +834,7 @@ RAM and tmpfs. The table below describes their page encoding.
 | host stdin nixvm read for the guest that it hadn't taken yet | `MachineImage::stdin_unread` (key 50), read first after the restore | done |
 | guest output the host hadn't taken yet (a blocked host stdout/stderr), their `O_NONBLOCK` | `MachineImage::out_unwritten`, `out_nonblock` (keys 60, 61), written first after the restore | done |
 | open file descriptions: path, offset, append, access mode (shared by identity across dup/fork) | `OfdImage`, re-pinned open | done |
-| directory streams (`getdents` position) | `FdImage` path + pos | done |
+| directory streams (`getdents` position) | `FdImage` path + pos | done. The position is a number the next entry's name gives (`stat::dir_position`), which holds across a restore whatever the directory gained or lost; one saved by an older build, which counted entries, names no place in the listing any more, and such a stream reads its directory again from the start (without `.` and `..`) after a restore |
 | status flags | `O_APPEND` and `O_NOATIME` (`OfdImage` key 6) with the description; `O_NONBLOCK` with the pipe/socket/… it's on (a regular file's has no effect and isn't kept by nixvm) | done |
 | fcntl owner (`F_SETOWN[_EX]`), `F_SETSIG`, lease, `F_NOTIFY`, write hint | `FdMetaImage` | done |
 | unlinked-but-open files (orphans), `O_TMPFILE` | the hidden name (its contents are in its filesystem's tree, as any file's) | done |
