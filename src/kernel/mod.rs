@@ -11493,7 +11493,25 @@ impl Kernel {
             else {
                 return err(Errno::ESRCH);
             };
-            if !root && p.info.creds.ruid != cx.cur.creds.ruid {
+            // Linux's `check_prlimit_permission`: the caller's real ids are
+            // all of the target's, or it holds `CAP_SYS_RESOURCE` over it.
+            let (me, t) = (&cx.cur.creds, &p.info.creds);
+            let id_match = {
+                let users = self.users.lock().unwrap();
+                let mine = |kind, id| users.kernel_id(cx.cur.ns.user, kind, id);
+                let theirs = |kind, id| users.kernel_id(p.info.ns.user, kind, id);
+                let (uid, gid) = (
+                    mine(userns::IdKind::Uid, me.ruid),
+                    mine(userns::IdKind::Gid, me.rgid),
+                );
+                [t.ruid, t.euid, t.suid]
+                    .iter()
+                    .all(|&u| theirs(userns::IdKind::Uid, u) == uid)
+                    && [t.rgid, t.egid, t.sgid]
+                        .iter()
+                        .all(|&g| theirs(userns::IdKind::Gid, g) == gid)
+            };
+            if !id_match && !self.ns_capable(cx, p.info.ns.user, caps::CAP_SYS_RESOURCE) {
                 return err(Errno::EPERM);
             }
             p.info.rlimits.clone()
@@ -15752,6 +15770,45 @@ mod tests {
             cx.cur.ptrace = Some(Box::new(t));
         });
         assert_eq!(cx.cur.creds.euid, 0);
+    }
+
+    #[test]
+    fn prlimit_on_another_process_needs_all_its_ids_or_cap_sys_resource() {
+        use super::testutil::{BASE, call, e, setup};
+        let (k, mut mem, mut v, mut cx) = setup();
+        let ids = |u, g| Creds {
+            ruid: 1000,
+            euid: u,
+            suid: u,
+            fsuid: u,
+            rgid: 1000,
+            egid: g,
+            sgid: g,
+            fsgid: g,
+        };
+        for (pid, creds) in [(2, ids(0, 1000)), (3, ids(1000, 0)), (4, ids(1000, 1000))] {
+            let info = ProcInfo {
+                pid,
+                tgid: pid,
+                creds,
+                ..ProcInfo::default()
+            };
+            k.shared
+                .lock()
+                .unwrap()
+                .procs
+                .push(Some(Process { vcpu: None, info }));
+        }
+        cx.cur.creds = ids(1000, 1000);
+        cx.cur.caps = caps::CapSets::none();
+        let get = |pid: u64| [pid, 7, 0, BASE, 0, 0];
+        let mut call = |cx: &mut ServiceCtx, a| call(&k, cx, &mut mem, &mut v, Sysno::Prlimit64, a);
+        // A set-user-ID root process the user started, and a set-group-ID one.
+        assert_eq!(call(&mut cx, get(2)), e(Errno::EPERM));
+        assert_eq!(call(&mut cx, get(3)), e(Errno::EPERM));
+        assert_eq!(call(&mut cx, get(4)), 0);
+        cx.cur.caps = caps::CapSets::full();
+        assert_eq!(call(&mut cx, get(2)), 0);
     }
 
     #[test]
