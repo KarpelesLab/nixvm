@@ -72,13 +72,52 @@ pub fn readlinkat(dirfd: RawFd, path: &CStr, buf: &mut [u8]) -> io::Result<usize
     Ok(ofs::read_link_at(at(dirfd), path, buf)?)
 }
 
-/// `fchmodat(2)` with no flags: the permission bits of `mode` only.
-pub fn fchmodat(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
-    Ok(ofs::set_permissions_at(
-        at(dirfd),
-        path,
+/// `EOPNOTSUPP` as the host numbers it: what Linux's `fchmodat2` with
+/// `AT_SYMLINK_NOFOLLOW` answers for a symlink, which has no mode to change.
+#[cfg(not(target_os = "macos"))]
+const EOPNOTSUPP: i32 = 95;
+#[cfg(target_os = "macos")]
+const EOPNOTSUPP: i32 = 102;
+
+/// The permission bits of `path` itself set to `mode`, never through a final
+/// symlink: a symlink there (one the guest swapped in since the confined walk
+/// looked, say) is refused with `EOPNOTSUPP`, as Linux refuses `lchmod`,
+/// rather than followed out of the mount.
+///
+/// On a Linux-ABI host the node is opened `O_PATH | O_NOFOLLOW` (only search
+/// permission on `dirfd` is needed, so a `0000` file too) and changed through
+/// that descriptor, which names the node checked and no other.
+#[cfg(not(target_os = "macos"))]
+pub fn chmod_nofollow(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
+    let fd = openat(dirfd, path, sys::O_PATH | sys::O_NOFOLLOW, 0)?;
+    if node_of(fd.as_raw_fd())?.is_symlink() {
+        return Err(io::Error::from_raw_os_error(EOPNOTSUPP));
+    }
+    Ok(ofs::set_handle_permissions(
+        at(fd.as_raw_fd()),
         ofs::Permissions::from_mode(mode),
     )?)
+}
+
+/// As on Linux (above), by macOS's own `fchmodat` with `AT_SYMLINK_NOFOLLOW`,
+/// which never follows a final symlink (it would change the link's own mode;
+/// one found there beforehand is refused). `oscall` has no such call, and
+/// macOS no `O_PATH` to open a `0000` file by.
+#[cfg(target_os = "macos")]
+pub fn chmod_nofollow(dirfd: RawFd, path: &CStr, mode: u32) -> io::Result<()> {
+    unsafe extern "C" {
+        fn fchmodat(dirfd: c_int, path: *const std::ffi::c_char, mode: u16, flags: c_int) -> c_int;
+    }
+    if node_at(dirfd, path)?.is_symlink() {
+        return Err(io::Error::from_raw_os_error(EOPNOTSUPP));
+    }
+    // SAFETY: `path` is NUL-terminated and outlives the call; `dirfd` is
+    // open for it (see `at`).
+    let r = unsafe { fchmodat(dirfd, path.as_ptr(), mode as u16, sys::AT_SYMLINK_NOFOLLOW) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// `fchownat(2)`: `u32::MAX` leaves that id unchanged, and

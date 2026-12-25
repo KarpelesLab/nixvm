@@ -247,10 +247,14 @@ fn settle_mode(file: &fs::File, mode: u32) -> io::Result<()> {
     file.set_permissions(fs::Permissions::from_mode(mode))
 }
 
+/// Set the permission bits of `name` in `dirfd` itself. The confined
+/// resolution already followed any symlink the guest wanted followed, so the
+/// final component should be a concrete node; but the guest may have swapped
+/// a symlink in since (an `fchmod` on a directory it removed and replaced
+/// with a link to a host path, say), and one is never followed: `EOPNOTSUPP`,
+/// as Linux answers a `chmod` of a symlink itself.
 fn raw_fchmodat(dirfd: RawFd, name: &CStr, mode: u32) -> io::Result<()> {
-    // The confined resolution already followed any symlink the guest wanted
-    // followed, so the final component is a concrete node; flags = 0.
-    host::fchmodat(dirfd, name, mode & 0o7777).map_err(normalize_errno)
+    host::chmod_nofollow(dirfd, name, mode & 0o7777).map_err(normalize_errno)
 }
 
 fn raw_fchownat(dirfd: RawFd, name: &CStr, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
@@ -2631,6 +2635,37 @@ mod tests {
         assert_eq!(contents(&mut pt, "late"), b"la");
         assert_eq!(host_mode(&tmp.0.join("late")), 0);
         assert_eq!(pt.seek_data("late", 0, 2, true).unwrap(), 2);
+    }
+
+    /// A `chmod` never goes through a symlink at the final component, which
+    /// the guest can put where a node it still holds open was (an `fchmod`
+    /// on a directory it removed and replaced with a link to a host path):
+    /// `EOPNOTSUPP`, as Linux refuses `lchmod`, and the host file outside the
+    /// mount keeps its mode. A `0000` file and a directory still change.
+    #[test]
+    fn set_mode_never_follows_a_final_symlink() {
+        let tmp = TempDir::new("chmod-link");
+        let outside = TempDir::new("chmod-link-outside");
+        let secret = outside.0.join("secret");
+        fs::write(&secret, b"s").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&secret, tmp.0.join("l")).unwrap();
+        let mut pt = Passthrough::new(tmp.0.clone());
+        let err = pt.set_mode("l", 0o4777).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(95));
+        assert_eq!(host_mode(&secret), 0o600);
+        // A node made unreadable by its owner too.
+        pt.create("f", 0o644).unwrap();
+        pt.set_mode("f", 0).unwrap();
+        assert_eq!(host_mode(&tmp.0.join("f")), 0);
+        pt.set_mode("f", 0o640).unwrap();
+        assert_eq!(host_mode(&tmp.0.join("f")), 0o640);
+        pt.mkdir("d", 0o755).unwrap();
+        pt.set_mode("d", 0o700).unwrap();
+        assert_eq!(host_mode(&tmp.0.join("d")), 0o700);
+        // mknod settles the mode the same way, and only on what it made.
+        pt.mknod("p", 0o010_000 | 0o604).unwrap();
+        assert_eq!(host_mode(&tmp.0.join("p")), 0o604);
     }
 
     /// Issue #34's library repro: `create` and `write_at` for each mode.
