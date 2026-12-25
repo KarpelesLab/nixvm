@@ -662,6 +662,18 @@ impl NetPull {
                     // The request, once the connection can carry it.
                     let ready = tls.as_ref().is_none_or(|t| t.is_handshake_complete());
                     if ready && !sent {
+                        // Nothing that would end a line of the request (or
+                        // start another) goes into it.
+                        let bad = |s: &str| s.bytes().any(|b| b.is_ascii_control());
+                        if bad(&f.url.path)
+                            || bad(&f.url.host)
+                            || f.req.headers.iter().any(|(k, v)| bad(k) || bad(v))
+                        {
+                            return Err(fetch_err(format!(
+                                "GET {}: a control character in the request",
+                                f.req.url.escape_debug()
+                            )));
+                        }
                         let mut head =
                             format!("GET {} HTTP/1.1\r\nHost: {}", f.url.path, f.url.host);
                         let default_port = if f.url.tls { 443 } else { 80 };
