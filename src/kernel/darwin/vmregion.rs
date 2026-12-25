@@ -16,12 +16,15 @@
 //! `VM_REGION_EXTENDED_INFO` and `VM_REGION_TOP_INFO` are the flavours of
 //! `mach_vm_region`.
 
-use super::ipc::Kmsg;
+use std::sync::Arc;
+
+use super::ipc::{Charge, Kmsg};
 use super::mig::{Reply, arg, arg64};
 use super::task::{
     KERN_INVALID_ADDRESS, KERN_INVALID_ARGUMENT, KERN_NO_SPACE, KERN_PROTECTION_FAILURE,
 };
 use crate::abi::errno::Errno;
+use crate::limits::Quota;
 use crate::vcpu::filemap::Region;
 use crate::vcpu::mem::PAGE_SIZE;
 use crate::vcpu::{GuestMemory, Prot};
@@ -29,6 +32,8 @@ use crate::vcpu::{GuestMemory, Prot};
 /// The most one `mach_vm_read` hands over (as much as a message's
 /// out-of-line data may be).
 const MAX_READ: u64 = 256 << 20;
+/// `KERN_RESOURCE_SHORTAGE`.
+const KERN_RESOURCE_SHORTAGE: i32 = 6;
 /// The most pages looked at to count the resident ones of a task, or of
 /// one region: past that the count stops (and is short).
 const RESIDENT_WALK: u64 = 1 << 20;
@@ -63,6 +68,22 @@ pub(super) fn read(m: &GuestMemory, addr: u64, size: u64) -> Result<Vec<u8>, i32
     }
     m.read_vec(addr, size as usize)
         .map_err(|_| why(m, addr, size))
+}
+
+/// [`read`], the bytes held of the VM's memory limit (`quota`) before they
+/// are taken: `KERN_RESOURCE_SHORTAGE` if it hasn't them. The charge is
+/// the caller's to keep for as long as it holds the bytes.
+pub(super) fn read_charged(
+    m: &GuestMemory,
+    addr: u64,
+    size: u64,
+    quota: &Arc<Quota>,
+) -> Result<(Vec<u8>, Charge), i32> {
+    if size > MAX_READ {
+        return Err(KERN_NO_SPACE);
+    }
+    let charge = Charge::take(quota, size).ok_or(KERN_RESOURCE_SHORTAGE)?;
+    Ok((read(m, addr, size)?, charge))
 }
 
 /// What every page of `[addr, addr + len)` allows (`VM_PROT_*`), if all of
@@ -484,6 +505,14 @@ mod tests {
             Err(KERN_PROTECTION_FAILURE)
         );
         assert_eq!(read(&m, BASE, MAX_READ + 1), Err(KERN_NO_SPACE));
+        // Charged before it is taken: past the memory limit, nothing is.
+        let quota = Quota::new(4);
+        let (got, charge) = read_charged(&m, BASE + 8, 4, &quota).unwrap();
+        assert_eq!((&got[..], quota.used()), (&b"hell"[..], 4));
+        let short = read_charged(&m, BASE + 8, 1, &quota).map(|(v, _)| v);
+        assert_eq!(short, Err(KERN_RESOURCE_SHORTAGE));
+        drop(charge);
+        assert_eq!(quota.used(), 0);
         assert_eq!(protection(&m, BASE, 2 * PAGE_SIZE), Ok(3));
         assert_eq!(protection(&m, ro, 1), Ok(1));
         assert_eq!(

@@ -576,11 +576,15 @@ impl Kernel {
             4804 => {
                 // mach_vm_read(address, size): the bytes, out of line.
                 let (addr, size) = (arg64(req, 0), arg64(req, 2));
-                let r =
-                    Self::darwin_task_mem(&facts, mem, |m| super::vmregion::read(m, addr, size))
-                        .and_then(|r| r);
+                // (Held of the memory limit until the reply is, charged
+                // itself.)
+                let quota = &self.memory_quota;
+                let r = Self::darwin_task_mem(&facts, mem, |m| {
+                    super::vmregion::read_charged(m, addr, size, quota)
+                })
+                .and_then(|r| r);
                 match r {
-                    Ok(data) => {
+                    Ok((data, _held)) => {
                         let n = data.len() as u32;
                         Reply {
                             ports: Some(vec![Desc::Ool(data)]),
@@ -594,11 +598,13 @@ impl Kernel {
                 // mach_vm_read_overwrite(address, size, data): into the
                 // caller's own memory at `data`; the size read.
                 let (addr, size, to) = (arg64(req, 0), arg64(req, 2), arg64(req, 4));
-                let r =
-                    Self::darwin_task_mem(&facts, mem, |m| super::vmregion::read(m, addr, size))
-                        .and_then(|r| r);
+                let quota = &self.memory_quota;
+                let r = Self::darwin_task_mem(&facts, mem, |m| {
+                    super::vmregion::read_charged(m, addr, size, quota)
+                })
+                .and_then(|r| r);
                 match r {
-                    Ok(data) if mem.write(to, &data).is_ok() => Reply::ok(id).u64(size),
+                    Ok((data, _held)) if mem.write(to, &data).is_ok() => Reply::ok(id).u64(size),
                     Ok(_) => Reply::err(id, KERN_INVALID_ADDRESS),
                     Err(k) => Reply::err(id, k),
                 }
@@ -776,10 +782,14 @@ impl Kernel {
         };
         let got = Self::darwin_task_mem(&facts, mem, |m| {
             let prot = super::vmregion::protection(m, src - off, len)?;
-            Ok((super::vmregion::read(m, src - off, len)?, prot))
+            let quota = &self.memory_quota;
+            Ok((
+                super::vmregion::read_charged(m, src - off, len, quota)?,
+                prot,
+            ))
         })
         .and_then(|r| r);
-        let (data, has) = match got {
+        let ((data, _held), has) = match got {
             Ok(v) => v,
             Err(k) => return Reply::err(id, k),
         };

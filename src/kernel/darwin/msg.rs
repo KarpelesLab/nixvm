@@ -187,6 +187,12 @@ impl Kernel {
         if call.send_size > MAX_SEND {
             return mr::SEND_TOO_LARGE;
         }
+        // What the message holds of the kernel-memory limit while it is in
+        // transit, or a reply to it will, taken before its bytes are: none
+        // to be had sends nothing.
+        let Some(mut charge) = Charge::take(&self.memory_quota, 256 + call.send_size) else {
+            return mr::SEND_NO_BUFFER;
+        };
         let Ok(raw) = mem.read_vec(call.send_addr, call.send_size as usize) else {
             return mr::SEND_INVALID_DATA;
         };
@@ -255,11 +261,6 @@ impl Kernel {
                 Self::darwin_unpark(cx);
             }
         }
-        // What the message holds of the kernel-memory limit while it is in
-        // transit, or a reply to it will: none to be had sends nothing.
-        let Some(mut charge) = Charge::take(&self.memory_quota, 256 + call.send_size) else {
-            return mr::SEND_NO_BUFFER;
-        };
         let mut sp = space.lock().unwrap();
         // The destination first: a bad one sends nothing.
         if !send_disposition(bits & 0x1f) {
