@@ -377,7 +377,7 @@ impl Peer {
                         }
                         return updater.update(&self.ctl, action, id).map(Some);
                     }
-                    ["exec" | "attach" | "vnc", ..] => {
+                    ["exec" | "attach", ..] | ["vnc"] => {
                         return streams.open(id, &words, &params, &self.ctl, out.clone());
                     }
                     ["subscribe" | "unsubscribe"] if params.is_empty() => {
@@ -437,9 +437,19 @@ impl Peer {
         Ok(())
     }
 
+    /// The CLI's VNC listener, when it has one to control.
+    fn vnc_listener(&self) -> Option<&Arc<dyn super::VncListener>> {
+        self.ctl.vnc.as_ref().filter(|v| v.available())
+    }
+
     fn command(&self, words: &[&str], params: &[&str]) -> Result<String, String> {
         let ctl = &self.ctl;
-        if !params.is_empty() && !matches!(words, ["console", "clipboard", "set"]) {
+        if !params.is_empty()
+            && !matches!(
+                words,
+                ["console", "clipboard", "set"] | ["vnc", "password", "set"]
+            )
+        {
             return Err("unexpected arguments".to_owned());
         }
         let yes = |v| if v { "yes" } else { "no" };
@@ -448,13 +458,18 @@ impl Peer {
                 let console = ctl.console();
                 let screen = console.as_ref().is_some_and(|c| c.screen.is_some());
                 return Ok(format!(
-                    "protocol 1\ncommands status capabilities pause resume stop set-cpus set-memory snapshot snapshot-status processes signal network console exec sessions attach subscribe unsubscribe{}{}{}\nnetwork-commands status none host allow dns link\nconsole {}\nvnc {}\n",
+                    "protocol 1\ncommands status capabilities pause resume stop set-cpus set-memory snapshot snapshot-status processes signal network console exec sessions attach subscribe unsubscribe{}{}{}{}\nnetwork-commands status none host allow dns link\nconsole {}\nvnc {}\n",
                     if self.hub.updates.is_some() {
                         " update"
                     } else {
                         ""
                     },
                     if cfg!(feature = "vnc") { " vnc" } else { "" },
+                    if self.vnc_listener().is_some() {
+                        " vnc-control"
+                    } else {
+                        ""
+                    },
                     if cfg!(feature = "fstool") {
                         " disks disk-snapshot"
                     } else {
@@ -502,6 +517,21 @@ impl Peer {
                 return Ok(answer);
             }
             ["console", args @ ..] => return console::command(ctl, args, params),
+            ["vnc", args @ ..] if !args.is_empty() => {
+                let Some(vnc) = self.vnc_listener() else {
+                    return match args {
+                        ["status"] => Ok("control no\n".to_owned()),
+                        _ => Err("no VNC listener to control here: start nixvm run or \
+                                  restore with --vnc, or with a screen (--display, --kms)"
+                            .to_owned()),
+                    };
+                };
+                let answer = vnc.command(args, params)?;
+                if args != ["status"] {
+                    self.hub.notify(&words.join(" "));
+                }
+                return Ok(answer);
+            }
             ["set-cpus", n] => ctl
                 .resources()
                 .set_cpus(n.parse().map_err(|_| "invalid CPU count")?)

@@ -106,7 +106,12 @@ fn inherited_control_multiplexes_exec_and_snapshots() {
     .env("NIXVM_NET", "host");
     let mut vm = Vm::start(&mut cmd, dir);
     let mut c = Client::new(client);
-    assert!(c.command(1, "capabilities").contains("protocol 1\n"));
+    let caps = c.command(1, "capabilities");
+    assert!(caps.contains("protocol 1\n"));
+    assert!(
+        !caps.contains("vnc-control"),
+        "no screen, no listener: {caps}"
+    );
     assert!(c.command(2, "network").contains("network none"));
     c.request(3, "invalid");
     assert!(c.response(3, "error").starts_with(b"unknown request"));
@@ -175,7 +180,14 @@ fn inherited_control_multiplexes_exec_and_snapshots() {
     c.response(16, "error");
     assert!(c.command(17, "status").contains("paused yes"));
     c.command(18, "thaw");
-    c.command(19, "stop");
+    // A VM without a screen has no VNC listener to control, after an
+    // update too.
+    assert_eq!(c.command(19, "vnc status"), "control no\n");
+    c.request(20, "vnc enable");
+    c.response(20, "error");
+    c.request(21, "vnc password set\0secret");
+    c.response(21, "error");
+    c.command(22, "stop");
     assert!(vm.0.wait().unwrap().success());
 }
 

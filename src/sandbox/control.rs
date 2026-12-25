@@ -30,6 +30,8 @@ pub struct Controller {
     resources: Resources,
     #[cfg(any(unix, nixvm_linux))]
     updates: Option<Arc<dyn LiveUpdate>>,
+    #[cfg(any(unix, nixvm_linux))]
+    vnc: Option<Arc<dyn VncListener>>,
 }
 
 impl Controller {
@@ -39,6 +41,8 @@ impl Controller {
             resources,
             #[cfg(any(unix, nixvm_linux))]
             updates: None,
+            #[cfg(any(unix, nixvm_linux))]
+            vnc: None,
         }
     }
 
@@ -48,6 +52,16 @@ impl Controller {
     #[must_use]
     pub fn with_updates(mut self, updates: Arc<dyn LiveUpdate>) -> Self {
         self.updates = Some(updates);
+        self
+    }
+
+    /// Serve the control socket's `vnc status|enable|disable|password|
+    /// disconnect` commands with the CLI's own VNC listener.
+    #[cfg(any(unix, nixvm_linux))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_vnc_listener(mut self, vnc: Arc<dyn VncListener>) -> Self {
+        self.vnc = Some(vnc);
         self
     }
 
@@ -182,4 +196,17 @@ pub trait LiveUpdate: std::fmt::Debug + Send + Sync {
     }
     /// Only the current owner may accept clients or close the endpoint.
     fn active(&self) -> bool;
+}
+
+/// The host CLI keeps a VNC listener of its own (across live updates, in
+/// the supervisor) and lets the control socket change it. Embedders have
+/// none: `vnc status` says so and the other `vnc` subcommands fail.
+#[cfg(any(unix, nixvm_linux))]
+#[doc(hidden)]
+pub trait VncListener: std::fmt::Debug + Send + Sync {
+    /// Run `vnc ARGS...`; `params` are the request's NUL-separated
+    /// parameters (the password of `vnc password set`).
+    fn command(&self, args: &[&str], params: &[&str]) -> Result<String, String>;
+    /// Whether there is a listener to control (a screen to serve).
+    fn available(&self) -> bool;
 }
