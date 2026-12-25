@@ -259,12 +259,18 @@ fn copy_of(out: &mut Vec<u8>, link: &Entry<'_>, data: &[u8]) {
 }
 
 /// Apply `layers` (uncompressed tars, bottom first) and write the result as
-/// one tar.
+/// one tar. The layers are held while it is written, so together they and
+/// the tar may come to what this machine may give a guest (at most 64 GiB, 2
+/// GiB in the browser): the tar gets what the layers leave of it.
 ///
 /// # Errors
-/// [`OciError::Layer`] for a layer that isn't a readable tar.
+/// [`OciError::Layer`] for a layer that isn't a readable tar, or a result
+/// larger than what is left of the budget.
 pub fn flatten(layers: &[Vec<u8>]) -> Result<Vec<u8>, OciError> {
-    flatten_within(layers, super::image_budget())
+    let held = layers
+        .iter()
+        .fold(0u64, |sum, l| sum.saturating_add(l.len() as u64));
+    flatten_within(layers, super::image_budget().saturating_sub(held))
 }
 
 /// [`flatten`], to a tar of at most `max` bytes: each hard link to a file
