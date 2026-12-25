@@ -38,6 +38,9 @@ const DNS_TRIES: u32 = 6;
 /// A transfer that moves no byte for this long fails.
 const STALL_MS: u64 = 60_000;
 const MAX_REDIRECTS: u32 = 8;
+/// A manifest, config or token response (or an error's body) larger than
+/// this is refused.
+const MAX_DOC: usize = 16 << 20;
 
 /// TLS's randomness: purecrypto's `OsRng`, the same as the guest's
 /// ([`crate::entropy`]) — the OS, or the page's `crypto.getRandomValues`.
@@ -241,6 +244,8 @@ struct HttpResponse {
     body: Vec<u8>,
     framing: Framing,
     done: bool,
+    /// The most body bytes taken: a server may send for ever.
+    limit: usize,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -252,6 +257,27 @@ enum Framing {
 }
 
 impl HttpResponse {
+    /// A response whose body may be at most `limit` bytes.
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+
+    /// Room for `n` more body bytes, or the error a response too large is.
+    fn room_for(&self, n: usize) -> Result<(), OciError> {
+        if self
+            .body
+            .len()
+            .checked_add(n)
+            .is_none_or(|t| t > self.limit)
+        {
+            return Err(fetch_err(format!("a response over {} bytes", self.limit)));
+        }
+        Ok(())
+    }
+
     fn header(&self, name: &str) -> Option<&str> {
         self.head
             .as_ref()?
@@ -303,10 +329,17 @@ impl HttpResponse {
     fn decode_body(&mut self) -> Result<(), OciError> {
         match self.framing {
             Framing::ToEof => {
+                self.room_for(self.buf.len() - self.body_at)?;
                 self.body.extend_from_slice(&self.buf[self.body_at..]);
                 self.body_at = self.buf.len();
             }
             Framing::Length(n) => {
+                if n > self.limit {
+                    return Err(fetch_err(format!(
+                        "a response of {n} bytes, over {}",
+                        self.limit
+                    )));
+                }
                 let take = (n - self.body.len()).min(self.buf.len() - self.body_at);
                 self.body
                     .extend_from_slice(&self.buf[self.body_at..self.body_at + take]);
@@ -329,11 +362,15 @@ impl HttpResponse {
                     }
                     break;
                 }
-                if rest.len() < eol + 2 + size + 2 {
+                self.room_for(size)?;
+                let Some(end) = (eol + 2).checked_add(size) else {
+                    return Err(fetch_err("a bad chunk size"));
+                };
+                if rest.len() < end + 2 {
                     break;
                 }
-                self.body.extend_from_slice(&rest[eol + 2..eol + 2 + size]);
-                self.body_at += eol + 2 + size + 2;
+                self.body.extend_from_slice(&rest[eol + 2..end]);
+                self.body_at += end + 2;
             },
         }
         // What's been decoded can go.
@@ -386,6 +423,8 @@ struct Fetch {
     stage: Option<Stage>,
     addr: Option<([u8; 16], bool)>,
     active_at: u64,
+    /// The most body bytes this request's response may have.
+    limit: usize,
 }
 
 /// A pull driven over an [`Egress`]. See the module docs.
@@ -437,6 +476,18 @@ impl NetPull {
                     return Ok(true);
                 };
                 let url = Url::parse(&req.url)?;
+                let limit = if self.pull.wanted_layer().is_some() {
+                    // As large as the manifest says, within what's left.
+                    let most = self
+                        .pull
+                        .wanted_layer_size()
+                        .unwrap_or(super::MAX_LAYER_BYTES)
+                        .min(super::MAX_LAYER_BYTES)
+                        .min(self.pull.layer_room());
+                    usize::try_from(most).unwrap_or(usize::MAX).max(MAX_DOC)
+                } else {
+                    MAX_DOC
+                };
                 self.fetch = Some(Fetch {
                     req,
                     url,
@@ -444,6 +495,7 @@ impl NetPull {
                     stage: None,
                     addr: None,
                     active_at: now_ms(),
+                    limit,
                 });
             }
             match self.step()? {
@@ -592,7 +644,7 @@ impl NetPull {
                         out: Vec::new(),
                         inbound: Vec::new(),
                         sent: false,
-                        resp: HttpResponse::default(),
+                        resp: HttpResponse::new(f.limit),
                     });
                 }
                 Some(Stage::Stream {
@@ -823,7 +875,7 @@ mod tests {
 
     #[test]
     fn http_responses_are_framed() {
-        let mut r = HttpResponse::default();
+        let mut r = HttpResponse::new(MAX_DOC);
         r.push(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX: y\r\n\r\nhel")
             .unwrap();
         assert!(!r.done);
@@ -832,7 +884,7 @@ mod tests {
         assert_eq!(r.body, b"hello");
         assert_eq!(r.header("x"), Some("y"));
 
-        let mut c = HttpResponse::default();
+        let mut c = HttpResponse::new(MAX_DOC);
         c.push(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5;ext=1\r\npedia\r",
         )
@@ -842,15 +894,40 @@ mod tests {
         assert!(c.done);
         assert_eq!(c.body, b"Wikipedia");
 
-        let mut e = HttpResponse::default();
+        let mut e = HttpResponse::new(MAX_DOC);
         e.push(b"HTTP/1.0 200 OK\r\n\r\nall of it").unwrap();
         e.eof().unwrap();
         assert!(e.done && e.body == b"all of it");
 
-        let mut short = HttpResponse::default();
+        let mut short = HttpResponse::new(MAX_DOC);
         short
             .push(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nab")
             .unwrap();
         assert!(short.eof().is_err());
+    }
+
+    #[test]
+    fn a_response_larger_than_its_limit_is_refused() {
+        let over = |r: Result<(), OciError>| {
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("over 8"), "{e}");
+        };
+        let mut r = HttpResponse::new(8);
+        over(r.push(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"));
+        let mut r = HttpResponse::new(8);
+        r.push(b"HTTP/1.0 200 OK\r\n\r\n12345678").unwrap();
+        over(r.push(b"9"));
+        let mut r = HttpResponse::new(8);
+        r.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n")
+            .unwrap();
+        over(r.push(b"5\r\npedia\r\n"));
+        // A chunk size near usize::MAX: refused, not overflowed.
+        let mut r = HttpResponse::new(8);
+        over(r.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffe\r\nx"));
+        let mut r = HttpResponse::new(usize::MAX);
+        let e = r
+            .push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffe\r\nx")
+            .unwrap_err();
+        assert!(e.to_string().contains("chunk size"), "{e}");
     }
 }

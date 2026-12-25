@@ -614,7 +614,10 @@ impl Pull {
 
     /// How large the manifest says the layer [`Pull::wanted_layer`] names
     /// is, where it says: a registry that sends more is stopped there.
-    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+    #[cfg(any(
+        all(feature = "fetch", not(target_arch = "wasm32")),
+        feature = "oci-net"
+    ))]
     pub(crate) fn wanted_layer_size(&self) -> Option<u64> {
         match self.step {
             Step::Layer(i) => Some(self.layer_sizes[i]).filter(|&n| n != 0),
