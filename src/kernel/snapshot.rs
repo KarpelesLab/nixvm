@@ -3004,6 +3004,10 @@ impl Kernel {
         let mut tmpfs: BTreeMap<u32, crate::fs::TmpFs> = BTreeMap::new();
         // Each filesystem's tree comes whole before its files' data.
         let in_memory = |t: &img::FsTree| fs::in_memory(&t.kind);
+        // What the filesystems' trees and files' data come to in memory,
+        // all told, held to the most a guest may be given here: each chunk
+        // is bounded, but not how many of them there are.
+        let mut fs_room = FsRoom::new(ceiling);
         let mut c = next()?;
         // Timers, seccomp, ptrace (areas core, debug, security), if any.
         let task_state = if c.kind == kind::TASK_STATE {
@@ -3068,6 +3072,12 @@ impl Kernel {
                 if t.index as usize >= nfs {
                     return Err(corrupt("a filesystem out of range"));
                 }
+                fs_room.take(
+                    (c.data.len() as u64).saturating_add(
+                        (t.nodes.len() as u64)
+                            .saturating_mul(std::mem::size_of::<img::FsNode>() as u64),
+                    ),
+                )?;
                 match found.entry(t.index) {
                     std::collections::btree_map::Entry::Occupied(mut have) => {
                         have.get_mut().nodes.extend(t.nodes);
@@ -3101,6 +3111,8 @@ impl Kernel {
                     }
                 };
                 if let Some(d) = data {
+                    // (A page held for each page or part of one given.)
+                    fs_room.take((d.data.0.len() as u64).div_ceil(PAGE_SIZE) * PAGE_SIZE)?;
                     fs.restore_file_data(d.ino, d.offset, &d.data.0)
                         .map_err(corrupt)?;
                 }
@@ -4100,6 +4112,34 @@ fn repatch_vdso32(mem: &mut GuestMemory, vcpu: &dyn Vcpu) -> bool {
 }
 
 /// A host directory's identity (device, inode); empty if it isn't there.
+/// What a restore's filesystems may still take of host memory (their
+/// trees' nodes, their files' pages), as their chunks are read.
+struct FsRoom {
+    left: u64,
+    ceiling: u64,
+}
+
+impl FsRoom {
+    fn new(ceiling: u64) -> Self {
+        Self {
+            left: ceiling,
+            ceiling,
+        }
+    }
+
+    /// Take `bytes`, or refuse the restore if that's more than is left.
+    fn take(&mut self, bytes: u64) -> Result<(), SnapshotError> {
+        self.left = self.left.checked_sub(bytes).ok_or_else(|| {
+            SnapshotError::Incompatible(format!(
+                "its filesystems hold more than the {} MiB a guest may be given on this \
+                 machine (set NIXVM_LIMIT_GUEST_MEMORY)",
+                self.ceiling >> 20
+            ))
+        })?;
+        Ok(())
+    }
+}
+
 fn host_id(path: &std::path::Path) -> Vec<u64> {
     #[cfg(any(unix, nixvm_linux))]
     {
@@ -4250,6 +4290,15 @@ mod tests {
             host_id(&std::env::current_exe().unwrap()),
             Vec::<u64>::new()
         );
+    }
+
+    #[test]
+    fn what_a_restore_reads_of_filesystems_is_held_to_the_memory_ceiling_all_told() {
+        let mut room = FsRoom::new(3 * PAGE_SIZE);
+        room.take(2 * PAGE_SIZE).unwrap();
+        room.take(PAGE_SIZE).unwrap();
+        assert!(matches!(room.take(1), Err(SnapshotError::Incompatible(_))));
+        assert!(FsRoom::new(1).take(u64::MAX).is_err());
     }
 
     /// A kernel that snapshots process failures (as `ps` says), and a way

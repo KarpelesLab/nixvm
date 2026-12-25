@@ -145,9 +145,25 @@ const MAX_HOLES: u64 = 64 << 20;
 /// What `nixvm snapshot extract` reads a failed build's files with.
 ///
 /// # Errors
-/// A snapshot that can't be read, and a file with more than 64 MiB of
-/// holes: too sparse to hold in memory (restore the snapshot to read it).
+/// A snapshot that can't be read, a file with more than 64 MiB of holes:
+/// too sparse to hold in memory (restore the snapshot to read it), and one
+/// larger than the most guest memory this machine gives
+/// ([`crate::limits::guest_memory_ceiling`]; [`extract_file_max`] takes
+/// another bound).
 pub fn extract_file(r: impl Read, path: &str) -> Result<Option<Vec<u8>>, SnapshotError> {
+    extract_file_max(r, path, crate::limits::guest_memory_ceiling())
+}
+
+/// [`extract_file`], refusing a file of more than `max_len` bytes (the
+/// size the snapshot says it has: what it is made up to in memory).
+///
+/// # Errors
+/// As [`extract_file`]'s, and a file larger than `max_len`.
+pub fn extract_file_max(
+    r: impl Read,
+    path: &str,
+    max_len: u64,
+) -> Result<Option<Vec<u8>>, SnapshotError> {
     let mut reader = container::Reader::new(r)?;
     // The filesystem and its path in it, and then the file's inode and size.
     let mut want: Option<(u32, String)> = None;
@@ -162,6 +178,12 @@ pub fn extract_file(r: impl Read, path: &str) -> Result<Option<Vec<u8>>, Snapsho
             return Err(SnapshotError::Io(io::Error::other(format!(
                 "the file is too sparse to extract (more than {} MiB of holes)",
                 MAX_HOLES >> 20
+            ))));
+        }
+        // (What it's made up to is no more than its size, given or not.)
+        if to > max_len {
+            return Err(SnapshotError::Io(io::Error::other(format!(
+                "the file is too large to extract (more than {max_len} bytes)"
             ))));
         }
         let to = usize::try_from(to)
@@ -308,6 +330,43 @@ mod tests {
             info(&bytes[..]),
             Err(SnapshotError::Incompatible(_))
         ));
+    }
+
+    #[test]
+    fn an_extracted_file_is_held_to_its_bound() {
+        let mut w = SnapshotWriter::new(Vec::new(), Compression::None).unwrap();
+        let m = image::MachineImage {
+            mounts: vec![image::MountImage {
+                point: "/".into(),
+                fs: 0,
+            }],
+            ..Default::default()
+        };
+        w.record(kind::MACHINE, true, &m).unwrap();
+        let t = image::FsTree {
+            kind: "tmpfs".into(),
+            nodes: vec![image::FsNode {
+                path: "f".into(),
+                kind: "file".into(),
+                ino: 2,
+                size: 8192,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        w.record(kind::FS_TREE, true, &t).unwrap();
+        let d = image::FileData {
+            fs: 0,
+            ino: 2,
+            offset: 0,
+            data: rec::Bytes(vec![7; 8192]),
+        };
+        w.record(kind::FILE_DATA, true, &d).unwrap();
+        let bytes = w.finish().unwrap();
+        let file = extract_file_max(&bytes[..], "/f", 8192).unwrap().unwrap();
+        assert_eq!(file, vec![7; 8192]);
+        let e = extract_file_max(&bytes[..], "/f", 4096).unwrap_err();
+        assert!(e.to_string().contains("too large"), "{e}");
     }
 
     #[test]
