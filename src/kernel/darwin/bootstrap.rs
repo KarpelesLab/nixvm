@@ -6,19 +6,25 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::ipc::{Desc, Kmsg, Kobj, Port, Right, disp};
+use super::ipc::{Charge, Desc, Kmsg, Kobj, Port, Right, disp};
+use crate::limits::Quota;
 
 const REGISTER: i32 = 0x4000_00cc;
 const LOOK_UP: i32 = 0x4000_00cf;
 const NAME_IN_USE: u64 = 1101;
 const UNKNOWN_SERVICE: u64 = 1102;
+const NO_MEMORY: u64 = 1105;
+/// The most services the namespace holds, and what each is counted as of
+/// the VM's memory limit (besides its name).
+const SERVICES_MAX: usize = 4096;
+const SERVICE_COST: u64 = 128;
 
 /// The bootstrap server and the send rights it holds for its clients.
 /// State belongs to one Kernel, even when a host runs several VMs.
 #[derive(Debug)]
 pub(in crate::kernel) struct Bootstrap {
     pub(super) port: Arc<Port>,
-    services: Mutex<HashMap<Vec<u8>, Right>>,
+    services: Mutex<HashMap<Vec<u8>, (Right, Charge)>>,
     /// What Darwin tasks' sockets share across the VM: sessions' login
     /// names, the name-resolution service.
     pub(super) sockets: super::socket::Shared,
@@ -44,7 +50,8 @@ impl Default for Bootstrap {
 impl Bootstrap {
     /// Serve the two name operations. The other launchd services don't
     /// exist in the VM, so clients get the usual missing-service error.
-    pub(super) fn serve(&self, req: &Kmsg) -> Option<Kmsg> {
+    /// A service registered is charged to `quota`.
+    pub(super) fn serve(&self, req: &Kmsg, quota: &Arc<Quota>) -> Option<Kmsg> {
         if !req.data.starts_with(b"CPX@") {
             return None; // older MIG request
         }
@@ -53,7 +60,7 @@ impl Bootstrap {
             return Some(missing());
         };
         let mut services = self.services.lock().unwrap();
-        services.retain(|_, r| !r.port.is_dead());
+        services.retain(|_, (r, _)| !r.port.is_dead());
         Some(match req.id {
             REGISTER => {
                 let Some(Desc::Port(Some(right))) = index.and_then(|i| req.descs.get(i)) else {
@@ -64,13 +71,17 @@ impl Bootstrap {
                 }
                 if services.contains_key(name) {
                     answer(NAME_IN_USE, None)
-                } else {
-                    services.insert(name.to_vec(), right.copy_send());
+                } else if services.len() >= SERVICES_MAX {
+                    answer(NO_MEMORY, None)
+                } else if let Some(charge) = Charge::take(quota, SERVICE_COST + name.len() as u64) {
+                    services.insert(name.to_vec(), (right.copy_send(), charge));
                     answer(0, None)
+                } else {
+                    answer(NO_MEMORY, None)
                 }
             }
             LOOK_UP => match services.get(name) {
-                Some(right) => answer(0, Some((right.copy_send(), req.sender[0]))),
+                Some((right, _)) => answer(0, Some((right.copy_send(), req.sender[0]))),
                 None => missing(),
             },
             _ => missing(),
@@ -192,6 +203,7 @@ mod tests {
 
     #[test]
     fn bootstrap_names_are_local_to_a_vm_and_expire_on_port_death() {
+        let q = Quota::unlimited();
         let a = Bootstrap::default();
         let b = Bootstrap::default();
         let service = Port::new(None);
@@ -199,20 +211,50 @@ mod tests {
         register.descs.push(Desc::Port(Some(a.port.send_right())));
         register.descs.push(Desc::Port(Some(service.send_right())));
         let lookup = request(LOOK_UP);
-        assert_eq!(a.serve(&register).unwrap().data, answer(0, None).data);
+        assert_eq!(a.serve(&register, &q).unwrap().data, answer(0, None).data);
         assert_eq!(
-            a.serve(&register).unwrap().data,
+            a.serve(&register, &q).unwrap().data,
             answer(NAME_IN_USE, None).data
         );
-        let found = a.serve(&lookup).unwrap();
+        let found = a.serve(&lookup, &q).unwrap();
         let Desc::Port(Some(r)) = &found.descs[0] else {
             panic!("no port")
         };
         assert!(Arc::ptr_eq(&r.port, &service));
         let missing = answer(UNKNOWN_SERVICE, None);
-        assert_eq!(b.serve(&lookup).unwrap().data, missing.data);
+        assert_eq!(b.serve(&lookup, &q).unwrap().data, missing.data);
         service.destroy_receive();
-        assert_eq!(a.serve(&lookup).unwrap().data, missing.data);
+        assert_eq!(a.serve(&lookup, &q).unwrap().data, missing.data);
+    }
+
+    /// A service is charged to the VM's memory limit, and past it (or
+    /// past the most the namespace holds) is refused.
+    #[test]
+    fn services_are_charged_and_bounded() {
+        let a = Bootstrap::default();
+        let service = Port::new(None);
+        let register = |name: &[u8]| {
+            let mut m = request(REGISTER);
+            let at = m.data.iter().position(|&c| c == b's').unwrap();
+            m.data[at..at + 3].copy_from_slice(name);
+            m.descs.push(Desc::Port(Some(a.port.send_right())));
+            m.descs.push(Desc::Port(Some(service.send_right())));
+            m
+        };
+        let q = Quota::new(SERVICE_COST + 3);
+        assert_eq!(
+            a.serve(&register(b"one"), &q).unwrap().data,
+            answer(0, None).data
+        );
+        let full = answer(NO_MEMORY, None).data;
+        assert_eq!(a.serve(&register(b"two"), &q).unwrap().data, full);
+        let q = Quota::unlimited();
+        for i in 1..SERVICES_MAX {
+            let name = format!("{i:03x}");
+            let ok = a.serve(&register(name.as_bytes()), &q).unwrap().data;
+            assert_eq!(ok, answer(0, None).data, "{name}");
+        }
+        assert_eq!(a.serve(&register(b"two"), &q).unwrap().data, full);
     }
 
     #[test]

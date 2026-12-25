@@ -194,7 +194,7 @@ impl Kernel {
                 if let Some(answer) = self
                     .darwin_bootstrap
                     .get_or_init(Default::default)
-                    .serve(&req)
+                    .serve(&req, &self.memory_quota)
                 {
                     return Some((req.reply.take()?, answer));
                 }
