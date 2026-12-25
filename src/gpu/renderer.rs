@@ -2196,10 +2196,14 @@ impl Renderer {
         for (six, slot, loc) in sizes {
             let sub = self.sub(ctx);
             let n = match sub.objects.get(&sub.views[six][slot as usize]) {
-                Some(Object::SamplerView(v)) => v.last_element.saturating_sub(v.first_element) + 1,
+                Some(Object::SamplerView(v)) => v
+                    .last_element
+                    .saturating_sub(v.first_element)
+                    .saturating_add(1),
                 _ => 0,
             };
-            self.backend.uniform_1i(loc, n as i32);
+            self.backend
+                .uniform_1i(loc, i32::try_from(n).unwrap_or(i32::MAX));
         }
     }
 
@@ -2639,8 +2643,11 @@ impl Renderer {
             return;
         };
         let w = super::caps::TBO_WIDTH;
-        let elements =
-            (v.last_element.saturating_sub(v.first_element) + 1).min(super::caps::MAX_TEXEL_BUFFER);
+        let elements = v
+            .last_element
+            .saturating_sub(v.first_element)
+            .saturating_add(1)
+            .min(super::caps::MAX_TEXEL_BUFFER);
         let key = (v.res, v.format, v.first_element, elements);
         let Some(Host::Buffer {
             shadow, version, ..
