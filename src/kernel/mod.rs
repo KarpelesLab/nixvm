@@ -2974,7 +2974,7 @@ impl Kernel {
         mounts.mount_global(Box::new(crate::fs::TmpFs::shmem()));
         // A watch is on an inode: a filesystem that gives a node another
         // one (an overlay's copy-up) says so.
-        let fsnotify = Arc::new(fsnotify::FsNotify::default());
+        let fsnotify = Arc::new(fsnotify::FsNotify::new(&memory_quota));
         mounts.attach_node_moves(fsnotify.clone());
         let pids = Arc::new(Mutex::new(pidns::PidNamespaces::default()));
         let users = Arc::new(Mutex::new(userns::UserNamespaces::default()));

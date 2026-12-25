@@ -130,6 +130,18 @@ pub(crate) const MAX_USER_WATCHES: u64 = 524_288;
 pub(crate) const MAX_USER_INSTANCES: u64 = 128;
 pub(crate) const MAX_QUEUED_EVENTS: u64 = 16_384;
 
+/// The most the VM's root may raise each of those to: Linux takes up to
+/// `INT_MAX`, but a VM's queues and watches are its host's memory. They are
+/// charged to the VM's kernel memory too ([`Group::charge`]); these keep a
+/// knob from promising what that will refuse anyway.
+pub(crate) const CEILING_USER_WATCHES: u64 = 1 << 22;
+pub(crate) const CEILING_USER_INSTANCES: u64 = 1 << 16;
+pub(crate) const CEILING_QUEUED_EVENTS: u64 = 1 << 20;
+
+/// What a watch costs the VM's kernel memory beyond its paths: its record,
+/// and its entries in the instance's and the node's maps.
+const WATCH_OVERHEAD: u64 = 256;
+
 /// Counted in [`FsNotify::live`] for as long as it lives.
 #[derive(Debug)]
 struct Live(Arc<AtomicUsize>);
@@ -187,6 +199,11 @@ pub(crate) struct Event {
 }
 
 impl Event {
+    /// What it costs the VM's kernel memory while queued.
+    fn cost(&self) -> u64 {
+        (std::mem::size_of::<Self>() + self.name.as_ref().map_or(0, |n| n.len())) as u64
+    }
+
     /// The bytes its name takes in a read: the name, a NUL, and padding to
     /// a multiple of the header's size (`round_event_name_len`).
     pub(crate) fn name_len(&self) -> usize {
@@ -229,6 +246,13 @@ pub(crate) struct WatchPath {
     pub root: String,
 }
 
+impl WatchPath {
+    /// What a watch added by it costs the VM's kernel memory.
+    fn cost(&self) -> u64 {
+        WATCH_OVERHEAD + (self.path.len() + self.root.len()) as u64
+    }
+}
+
 /// One inotify instance (`struct fsnotify_group`).
 #[derive(Debug, Default)]
 pub(crate) struct Group {
@@ -246,14 +270,57 @@ pub(crate) struct Group {
     pub queued: u64,
     /// Whose instance it is (the user its watches count against).
     pub uid: u32,
+    /// The VM's kernel memory, which its queued events and its watches are
+    /// charged to (`None`: charged nowhere).
+    quota: Option<Arc<crate::limits::Quota>>,
+    /// How much of it they hold, given back as they go and when it goes.
+    charged: u64,
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.uncharge(self.charged);
+    }
 }
 
 impl Group {
+    /// Charge `bytes` to the VM's kernel memory: `false` if that would be
+    /// past its limit, unless `force`d (for what a snapshot recorded).
+    fn charge(&mut self, bytes: u64, force: bool) -> bool {
+        match &self.quota {
+            Some(q) if force => q.force_charge(bytes),
+            Some(q) if !q.try_charge(bytes) => return false,
+            _ => {}
+        }
+        self.charged += bytes;
+        true
+    }
+
+    /// What its watches cost went from `was` to `is` (a rename made their
+    /// paths longer or shorter): what can't be refused now is charged anyway.
+    fn recharge(&mut self, was: u64, is: u64) {
+        if is > was {
+            self.charge(is - was, true);
+        } else {
+            self.uncharge(was - is);
+        }
+    }
+
+    fn uncharge(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.charged);
+        if let Some(q) = &self.quota {
+            q.release(bytes);
+        }
+        self.charged -= bytes;
+    }
+
     /// Queue `e` (`fsnotify_insert_event` with `inotify_merge`): dropped
-    /// for an overflow event when the queue is full, or when it says what
-    /// the queue's last event says.
+    /// for an overflow event when the queue is full, or the VM's kernel
+    /// memory is, or when it says what the queue's last event says. (The
+    /// overflow event, one at most, is charged nothing.)
     fn push(&mut self, e: Event) {
-        let e = if self.queue.len() >= self.max_events {
+        let full = self.queue.len() >= self.max_events;
+        let e = if full || (!self.mergeable(&e) && !self.charge(e.cost(), false)) {
             if self.overflowed {
                 return;
             }
@@ -264,19 +331,23 @@ impl Group {
                 cookie: 0,
                 name: None,
             }
+        } else if self.mergeable(&e) {
+            return;
         } else {
-            if let Some(last) = self.queue.back()
-                && last.mask & inm::IGNORED == 0
-                && last.mask == e.mask
-                && last.wd == e.wd
-                && last.name == e.name
-            {
-                return;
-            }
             e
         };
         self.queue.push_back(e);
         self.queued += 1;
+    }
+
+    /// Whether `e` says what the queue's last event says, and is dropped.
+    fn mergeable(&self, e: &Event) -> bool {
+        self.queue.back().is_some_and(|last| {
+            last.mask & inm::IGNORED == 0
+                && last.mask == e.mask
+                && last.wd == e.wd
+                && last.name == e.name
+        })
     }
 
     /// Take the first event (a read).
@@ -284,6 +355,8 @@ impl Group {
         let e = self.queue.pop_front()?;
         if e.mask & inm::Q_OVERFLOW != 0 {
             self.overflowed = false;
+        } else {
+            self.uncharge(e.cost());
         }
         Some(e)
     }
@@ -302,6 +375,17 @@ impl Group {
     /// Put back a queue a snapshot saved.
     pub(crate) fn restore_queue(&mut self, events: Vec<Event>, queued: u64) {
         self.overflowed = events.iter().any(|e| e.mask & inm::Q_OVERFLOW != 0);
+        let held = events
+            .iter()
+            .filter(|e| e.mask & inm::Q_OVERFLOW == 0)
+            .map(Event::cost)
+            .sum();
+        for e in self.queue.drain(..).collect::<Vec<_>>() {
+            if e.mask & inm::Q_OVERFLOW == 0 {
+                self.uncharge(e.cost());
+            }
+        }
+        self.charge(held, true);
         self.queue = events.into();
         self.queued = queued;
     }
@@ -426,6 +510,7 @@ impl Hub {
             return;
         };
         g.by_node.remove(&w.node);
+        g.uncharge(w.at.cost());
         if ignored {
             g.push(Event {
                 wd,
@@ -574,6 +659,9 @@ pub(crate) struct FsNotify {
     pub(crate) max_user_watches: AtomicU64,
     pub(crate) max_user_instances: AtomicU64,
     pub(crate) max_queued_events: AtomicU64,
+    /// The VM's kernel memory, which each instance's events and watches
+    /// are charged to.
+    quota: Arc<crate::limits::Quota>,
     /// Changes made on the host in host directories the guest watches.
     #[cfg(any(target_os = "linux", nixvm_linux))]
     pub(crate) host: super::inotify::host::HostWatcher,
@@ -589,6 +677,7 @@ impl Default for FsNotify {
             max_user_watches: AtomicU64::new(MAX_USER_WATCHES),
             max_user_instances: AtomicU64::new(MAX_USER_INSTANCES),
             max_queued_events: AtomicU64::new(MAX_QUEUED_EVENTS),
+            quota: crate::limits::Quota::unlimited(),
             #[cfg(any(target_os = "linux", nixvm_linux))]
             host: super::inotify::host::HostWatcher::default(),
         }
@@ -605,6 +694,14 @@ pub(crate) enum WatchError {
 }
 
 impl FsNotify {
+    /// Notifications whose queues and watches are charged to `quota`.
+    pub(crate) fn new(quota: &Arc<crate::limits::Quota>) -> Self {
+        Self {
+            quota: Arc::clone(quota),
+            ..Self::default()
+        }
+    }
+
     /// Whether anything watches (so calls that change files are worth
     /// looking at).
     #[inline]
@@ -661,21 +758,18 @@ impl FsNotify {
         u.0 += 1;
         h.next_group += 1;
         let id = h.next_group;
-        h.groups.insert(
-            id,
-            Group {
-                max_events: self.max_queued_events.load(Ordering::Relaxed) as usize,
-                uid,
-                ..Group::default()
-            },
-        );
+        let mut g = Group::default();
+        g.max_events = self.max_queued_events.load(Ordering::Relaxed) as usize;
+        g.uid = uid;
+        g.quota = Some(Arc::clone(&self.quota));
+        h.groups.insert(id, g);
         Some(id)
     }
 
     /// The instance's descriptor is closed for good: its watches go.
     pub(crate) fn close_group(&self, id: u64) {
         let mut h = self.lock();
-        let Some(g) = h.groups.remove(&id) else {
+        let Some(mut g) = h.groups.remove(&id) else {
             return;
         };
         if let Some(u) = h.users.get_mut(&g.uid) {
@@ -683,7 +777,7 @@ impl FsNotify {
             u.1 = u.1.saturating_sub(g.watches.len() as u64);
         }
         self.live.fetch_sub(g.watches.len(), Ordering::AcqRel);
-        for (wd, w) in g.watches {
+        for (wd, w) in std::mem::take(&mut g.watches) {
             if let Some(m) = h.nodes.get_mut(&w.node) {
                 m.inotify.retain(|&(g2, w2)| (g2, w2) != (id, wd));
                 if m.is_empty() {
@@ -766,6 +860,11 @@ impl FsNotify {
         if u.1 >= max {
             return Err(WatchError::NoSpace);
         }
+        // Past the VM's kernel memory, as past the user's watches; but a
+        // watch a snapshot recorded was there.
+        if !g.charge(at.cost(), wd.is_some()) {
+            return Err(WatchError::NoSpace);
+        }
         u.1 += 1;
         let wd = wd.unwrap_or_else(|| {
             g.last_wd = g.next_wd();
@@ -815,10 +914,16 @@ impl FsNotify {
                 p.strip_prefix(from.path.as_str())
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
             };
-            for w in h.groups.values_mut().flat_map(|g| g.watches.values_mut()) {
-                if same_view(w) && under(&w.at.path) {
-                    w.at.path = format!("{to}{}", &w.at.path[from.path.len()..]);
+            for g in h.groups.values_mut() {
+                let (mut was, mut is) = (0, 0);
+                for w in g.watches.values_mut() {
+                    if same_view(w) && under(&w.at.path) {
+                        was += w.at.cost();
+                        w.at.path = format!("{to}{}", &w.at.path[from.path.len()..]);
+                        is += w.at.cost();
+                    }
                 }
+                g.recharge(was, is);
             }
             return;
         }
@@ -827,11 +932,15 @@ impl FsNotify {
             return;
         };
         for &(gid, wd) in &m.inotify {
-            if let Some(w) = h.groups.get_mut(&gid).and_then(|g| g.watches.get_mut(&wd))
+            if let Some(g) = h.groups.get_mut(&gid)
+                && let Some(w) = g.watches.get_mut(&wd)
                 && same_view(w)
                 && w.at.path == from.path
             {
+                let was = w.at.cost();
                 to.clone_into(&mut w.at.path);
+                let is = w.at.cost();
+                g.recharge(was, is);
             }
         }
     }
@@ -1654,6 +1763,49 @@ mod tests {
         std::iter::from_fn(|| g.pop())
             .map(|e| (e.wd, e.mask, e.name.map(String::from)))
             .collect()
+    }
+
+    /// An instance's watches and queued events are charged to the VM's
+    /// kernel memory: past it a watch is `ENOSPC` and an event the overflow,
+    /// and what's read or closed is given back.
+    #[test]
+    fn inotify_events_and_watches_are_charged_to_kernel_memory() {
+        let q = crate::limits::Quota::new(u64::MAX);
+        let n = FsNotify::new(&q);
+        let id = n.new_group(1000).unwrap();
+        let at = WatchPath {
+            path: "/d".into(),
+            ..WatchPath::default()
+        };
+        let add = |node| n.add_watch(id, (1, node), true, inm::ALL_EVENTS, at.clone());
+        assert_eq!(add(10), Ok(1));
+        let watch = q.used();
+        assert_eq!(watch, at.cost());
+        let one = Event {
+            wd: 1,
+            mask: inm::CREATE,
+            cookie: 0,
+            name: Some("a".into()),
+        }
+        .cost();
+        // Room for one event more: the second is the overflow.
+        q.set_limit(watch + one);
+        assert_eq!(add(11), Err(WatchError::NoSpace));
+        n.name_event(&dir(10, "a"), inm::CREATE, 0, 0);
+        n.name_event(&dir(10, "b"), inm::CREATE, 0, 0);
+        assert_eq!(q.used(), watch + one);
+        assert_eq!(
+            events(&n, id),
+            [
+                (1, inm::CREATE, Some("a".into())),
+                (-1, inm::Q_OVERFLOW, None)
+            ]
+        );
+        assert_eq!(q.used(), watch);
+        n.name_event(&dir(10, "c"), inm::CREATE, 0, 0);
+        assert_eq!(q.used(), watch + one);
+        n.close_group(id);
+        assert_eq!(q.used(), 0);
     }
 
     #[test]

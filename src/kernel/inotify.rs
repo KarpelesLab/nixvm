@@ -338,7 +338,9 @@ impl Kernel {
     /// `/proc/sys/user/max_inotify_*` names), `name` saying which: one
     /// number from 0 to `INT_MAX`, as `proc_doulongvec_minmax` reads it, by
     /// the VM's root (`test_perm` asks who the writer is, not what it is
-    /// capable of). An instance keeps the queue limit it was made with.
+    /// capable of). An instance keeps the queue limit it was made with. A
+    /// number past the knob's ceiling (`fsnotify::CEILING_*`: what's
+    /// queued and watched is the host's memory) is taken as that ceiling.
     /// Returns the bytes taken.
     pub(super) fn write_inotify_limit(
         &self,
@@ -349,10 +351,15 @@ impl Kernel {
         mem: &GuestMemory,
     ) -> i64 {
         let n = &self.fsnotify;
-        let knob = match name {
-            "max_user_watches" | "watches" => &n.max_user_watches,
-            "max_user_instances" | "instances" => &n.max_user_instances,
-            "max_queued_events" => &n.max_queued_events,
+        let (knob, ceiling) = match name {
+            "max_user_watches" | "watches" => {
+                (&n.max_user_watches, super::fsnotify::CEILING_USER_WATCHES)
+            }
+            "max_user_instances" | "instances" => (
+                &n.max_user_instances,
+                super::fsnotify::CEILING_USER_INSTANCES,
+            ),
+            "max_queued_events" => (&n.max_queued_events, super::fsnotify::CEILING_QUEUED_EVENTS),
             _ => return err(Errno::ENOENT),
         };
         // The files are root's, the VM's own: another user namespace's root
@@ -370,7 +377,7 @@ impl Kernel {
         };
         match super::mem_syscalls::parse_sysctl_ulong(&bytes) {
             Some((v, taken)) if i32::try_from(v).is_ok() => {
-                knob.store(v, Ordering::Relaxed);
+                knob.store(v.min(ceiling), Ordering::Relaxed);
                 taken as i64
             }
             _ => err(Errno::EINVAL),
