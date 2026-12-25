@@ -26,6 +26,9 @@ use crate::abi::Arch;
 use crate::abi::errno::Errno;
 use crate::vcpu::{GuestMemory, Vcpu};
 
+/// `CAP_SYS_PTRACE`: trace any task in the namespace.
+pub(super) const CAP_SYS_PTRACE: u32 = 19;
+
 // Requests (`linux/ptrace.h`, plus the x86-64 register ones).
 const PTRACE_TRACEME: u64 = 0;
 const PTRACE_PEEKTEXT: u64 = 1;
@@ -337,10 +340,15 @@ pub(super) struct PtraceState {
     pub(super) ret_nr: Option<(u64, bool)>,
     /// As a zombie: the tracer has been told of the exit.
     exit_reported: bool,
+    /// The credentials that set up the tracing (Linux's `ptracer_cred`)
+    /// held `CAP_SYS_PTRACE` over the task's user namespace: only then may
+    /// an `execve` raise its privilege (`ptracer_capable`, else
+    /// `LSM_UNSAFE_PTRACE` downgrades it).
+    pub(super) ptracer_cap: bool,
 }
 
 impl PtraceState {
-    fn new(tracer: i32) -> Self {
+    pub(super) fn new(tracer: i32) -> Self {
         Self {
             tracer,
             options: 0,
@@ -388,6 +396,7 @@ impl PtraceState {
             execed: None,
             ret_nr: None,
             exit_reported: false,
+            ptracer_cap: false,
         }
     }
 
@@ -445,6 +454,7 @@ impl PtraceState {
                 self.exit_reported,
                 self.step_at_exit,
                 self.apply_pauth,
+                self.ptracer_cap,
             ],
             ret_regs: self.ret_regs.map(|r| r.to_vec()),
             event_msg: self.event_msg,
@@ -534,6 +544,7 @@ impl PtraceState {
         t.exit_reported = flag(17);
         t.step_at_exit = flag(18);
         t.apply_pauth = flag(19);
+        t.ptracer_cap = flag(20);
         t.ret_regs = match i.ret_regs.as_deref() {
             None => None,
             Some(&[a, b, c, d]) => Some([a, b, c, d]),
@@ -1332,6 +1343,8 @@ impl Kernel {
                     .take()
                     .unwrap_or_else(|| Box::new(PtraceState::new(0)));
                 t.tracer = parent;
+                // `PTRACE_TRACEME` links with the tracee's own credentials.
+                t.ptracer_cap = cx.cur.caps.has(CAP_SYS_PTRACE);
                 cx.cur.ptrace = Some(t);
                 return 0;
             }
@@ -1893,12 +1906,14 @@ impl Kernel {
             return err(Errno::EPERM);
         }
         let me = cx.cur.pid;
+        let ptracer_cap = self.ns_capable(cx, target.ns.user, CAP_SYS_PTRACE);
         let p = &mut sh.procs[idx].as_mut().unwrap().info;
         let mut t = p
             .ptrace
             .take()
             .unwrap_or_else(|| Box::new(PtraceState::new(0)));
         t.tracer = me;
+        t.ptracer_cap = ptracer_cap;
         t.exit_reported = false;
         if req == PTRACE_SEIZE {
             t.seized = true;
@@ -1938,7 +1953,6 @@ impl Kernel {
     }
 
     fn trace_access(&self, cx: &ServiceCtx, target: &ProcInfo, fs: bool) -> bool {
-        const CAP_SYS_PTRACE: u32 = 19;
         if cx.cur.tgid == target.tgid || self.ns_capable(cx, target.ns.user, CAP_SYS_PTRACE) {
             return true;
         }
@@ -3066,6 +3080,7 @@ impl Kernel {
         // The child starts traced, in a stop: `SIGSTOP` for an old-style
         // tracer, `PTRACE_EVENT_STOP` for a seizing one.
         let mut c = PtraceState::new(t.tracer);
+        c.ptracer_cap = t.ptracer_cap;
         c.options = t.options;
         c.seized = t.seized;
         let (sig, event, kind) = if c.seized {

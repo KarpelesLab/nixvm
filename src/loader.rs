@@ -1043,26 +1043,10 @@ pub fn read_auxv(mem: &GuestMemory, sp: u64) -> Vec<u8> {
 /// `/proc/self/auxv` holds 32-bit pairs.
 #[must_use]
 pub fn read_auxv_words(mem: &GuestMemory, sp: u64, w: u64) -> Vec<u8> {
-    let word = |a: u64| {
-        if w == 4 {
-            mem.read_u32(a).ok().map(u64::from)
-        } else {
-            mem.read_u64(a).ok()
-        }
-    };
-    let Some(argc) = word(sp) else {
+    let word = |a: u64| read_word(mem, a, w);
+    let Some(mut p) = auxv_start(mem, sp, w) else {
         return Vec::new();
     };
-    // Skip argc, argv[argc], its NULL, then envp through its NULL.
-    let mut p = sp + w * (argc.min(1 << 20) + 2);
-    for _ in 0..(1 << 20) {
-        match word(p) {
-            Some(0) => break,
-            Some(_) => p += w,
-            None => return Vec::new(),
-        }
-    }
-    p += w;
     let mut out = Vec::new();
     for _ in 0..256 {
         let (Some(tag), Some(val)) = (word(p), word(p + w)) else {
@@ -1076,6 +1060,77 @@ pub fn read_auxv_words(mem: &GuestMemory, sp: u64, w: u64) -> Vec<u8> {
         p += 2 * w;
     }
     out
+}
+
+/// A `w`-byte stack word at `a`.
+fn read_word(mem: &GuestMemory, a: u64, w: u64) -> Option<u64> {
+    if w == 4 {
+        mem.read_u32(a).ok().map(u64::from)
+    } else {
+        mem.read_u64(a).ok()
+    }
+}
+
+/// Where the auxiliary vector of an initial stack (`sp` at `argc`) starts:
+/// past argc, argv and its NULL, and envp through its NULL.
+fn auxv_start(mem: &GuestMemory, sp: u64, w: u64) -> Option<u64> {
+    let argc = read_word(mem, sp, w)?;
+    let mut p = sp + w * (argc.min(1 << 20) + 2);
+    for _ in 0..(1 << 20) {
+        match read_word(mem, p, w)? {
+            0 => break,
+            _ => p += w,
+        }
+    }
+    Some(p + w)
+}
+
+/// The identity a program is started with, as its auxiliary vector tells
+/// it: `AT_UID`, `AT_EUID`, `AT_GID`, `AT_EGID`, and `AT_SECURE`, which
+/// a dynamic linker and libc read to ignore `LD_PRELOAD` and the like in
+/// a program that runs with more privilege than its caller (Linux's
+/// `bprm->secureexec`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AuxCreds {
+    pub uid: u32,
+    pub euid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub secure: bool,
+}
+
+/// Write `creds` into the auxiliary vector of a freshly built initial stack
+/// of `w`-byte words (`sp` at `argc`), where the loader put root's ids and
+/// `AT_SECURE` 0. False if the stack can't be walked.
+pub fn set_auxv_creds(mem: &mut GuestMemory, sp: u64, w: u64, creds: AuxCreds) -> bool {
+    let Some(mut p) = auxv_start(mem, sp, w) else {
+        return false;
+    };
+    for _ in 0..256 {
+        let Some(tag) = read_word(mem, p, w) else {
+            return false;
+        };
+        let val = match tag {
+            AT_NULL => return true,
+            AT_UID => u64::from(creds.uid),
+            AT_EUID => u64::from(creds.euid),
+            AT_GID => u64::from(creds.gid),
+            AT_EGID => u64::from(creds.egid),
+            AT_SECURE => u64::from(creds.secure),
+            _ => {
+                p += 2 * w;
+                continue;
+            }
+        };
+        if mem
+            .write_init(p + w, &val.to_le_bytes()[..w as usize])
+            .is_err()
+        {
+            return false;
+        }
+        p += 2 * w;
+    }
+    false
 }
 
 /// `AT_HWCAP`/`AT_HWCAP2` masks and `AT_PLATFORM` string for `e_machine`.
@@ -1583,6 +1638,41 @@ mod tests {
             a += 16;
         }
         assert_eq!(found_entry, Some(img.entry), "AT_ENTRY matches entry");
+    }
+
+    #[test]
+    fn set_auxv_creds_rewrites_the_ids_and_at_secure() {
+        let vaddr = 0x1_0000u64;
+        let elf = tiny_elf(EM_AARCH64, vaddr, &[0xD4, 0x00, 0x00, 0x01]);
+        let mut mem = GuestMemory::new(vaddr, 128 * PAGE_SIZE);
+        let img = load_static(&mut mem, &elf, &spec()).unwrap();
+        let sp = img.stack_pointer;
+        let creds = AuxCreds {
+            uid: 1000,
+            euid: 0,
+            gid: 100,
+            egid: 50,
+            secure: true,
+        };
+        assert!(set_auxv_creds(&mut mem, sp, 8, creds));
+        let auxv = read_auxv(&mem, sp);
+        let pairs: Vec<(u64, u64)> = auxv
+            .chunks(16)
+            .map(|c| {
+                (
+                    u64::from_le_bytes(c[..8].try_into().unwrap()),
+                    u64::from_le_bytes(c[8..].try_into().unwrap()),
+                )
+            })
+            .collect();
+        let get = |t| pairs.iter().find(|p| p.0 == t).map(|p| p.1);
+        assert_eq!(get(AT_UID), Some(1000));
+        assert_eq!(get(AT_EUID), Some(0));
+        assert_eq!(get(AT_GID), Some(100));
+        assert_eq!(get(AT_EGID), Some(50));
+        assert_eq!(get(AT_SECURE), Some(1));
+        // The rest is untouched.
+        assert_eq!(get(AT_PAGESZ), Some(PAGE_SIZE));
     }
 
     #[test]

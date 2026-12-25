@@ -8022,13 +8022,35 @@ impl Kernel {
     /// The credentials a program runs with (Linux's `bprm_fill_uid` and
     /// `cap_bprm_creds_from_file`): a set-user-ID or set-group-ID file's owner,
     /// if that's mapped in the caller's user namespace and `no_new_privs` isn't
-    /// set; then capabilities, from the file's and by the root rule.
-    fn exec_credentials(&self, vfs: &mut MountTable, cx: &mut ServiceCtx, abs: &str) {
+    /// set; then capabilities, from the file's and by the root rule. A task
+    /// traced by one without `CAP_SYS_PTRACE` over it gains nothing
+    /// (`LSM_UNSAFE_PTRACE`). Sets whether the task is dumpable, as
+    /// `begin_new_exec` and `commit_creds` do, and returns what its auxiliary
+    /// vector says of it, `AT_SECURE` included.
+    fn exec_credentials(
+        &self,
+        vfs: &mut MountTable,
+        cx: &mut ServiceCtx,
+        abs: &str,
+    ) -> crate::loader::AuxCreds {
         const S_ISUID: u32 = 0o4000;
         const S_ISGID: u32 = 0o2000;
         const S_IXGRP: u32 = 0o010;
         let old = cx.cur.creds;
-        if let Some(file) = vfs.stat(abs).filter(|_| !cx.cur.no_new_privs) {
+        let old_permitted = cx.cur.caps.permitted;
+        let nnp = cx.cur.no_new_privs;
+        // Traced by credentials that couldn't trace the program it becomes.
+        let ptrace_unsafe = cx
+            .cur
+            .ptrace
+            .as_ref()
+            .is_some_and(|t| t.tracer != 0 && !t.ptracer_cap);
+        let stat = vfs.stat(abs);
+        // A program the caller can't read isn't dumpable (`would_dump`).
+        let unreadable = stat
+            .as_ref()
+            .is_some_and(|a| !Self::may_access(vfs, &self.fs_who(cx), a, abs, perm::MAY_READ));
+        if let Some(file) = stat.filter(|_| !nnp) {
             let ns = cx.cur.ns.user;
             let users = self.users.lock().unwrap();
             let seen = |kind, id| {
@@ -8046,12 +8068,22 @@ impl Kernel {
                 cx.cur.creds.egid = gid;
             }
         }
+        let set_id = {
+            let c = &cx.cur.creds;
+            c.euid != old.euid || (c.egid != old.egid && !cx.cur.groups.contains(&c.egid))
+        };
+        // Under an unprivileged tracer the ids go back to the real ones,
+        // unless the caller could have set them itself.
+        if set_id && ptrace_unsafe && !cx.cur.caps.has(caps::CAP_SETUID) {
+            let c = &mut cx.cur.creds;
+            c.euid = c.ruid;
+            c.egid = c.rgid;
+        }
         let c = &mut cx.cur.creds;
         c.suid = c.euid;
         c.fsuid = c.euid;
         c.sgid = c.egid;
         c.fsgid = c.egid;
-        let set_id = c.euid != old.euid || (c.egid != old.egid && !cx.cur.groups.contains(&c.egid));
         let (ruid, euid) = (c.ruid, c.euid);
         let file = vfs
             .getxattr(abs, "security.capability")
@@ -8061,8 +8093,36 @@ impl Kernel {
                 let ns = cx.cur.ns.user;
                 caps::FileCaps::parse(&raw, |root| users.is_root_here_or_above(ns, root))
             });
-        let nnp = cx.cur.no_new_privs;
-        cx.cur.caps.on_exec(ruid, euid, set_id, file, nnp);
+        // With `no_new_privs` or under an unprivileged tracer, it is
+        // permitted no more than it was.
+        cx.cur
+            .caps
+            .on_exec(ruid, euid, set_id, file, nnp || ptrace_unsafe);
+        let new = cx.cur.creds;
+        let caps = &cx.cur.caps;
+        // Linux's `bprm->secureexec`.
+        let secure = set_id
+            || new.euid != old.ruid
+            || new.egid != old.rgid
+            || (new.ruid != 0 && caps.permitted & !caps.ambient != 0);
+        // Not dumpable (`suid_dumpable`'s default, 0) if it runs with ids
+        // other than its real ones, or (`commit_creds`) with other effective
+        // or filesystem ids or more capabilities than before.
+        let privileged = new.euid != new.ruid
+            || new.egid != new.rgid
+            || new.euid != old.euid
+            || new.egid != old.egid
+            || new.fsuid != old.fsuid
+            || new.fsgid != old.fsgid
+            || caps.permitted & !old_permitted != 0;
+        cx.cur.dumpable = u64::from(!(unreadable || privileged));
+        crate::loader::AuxCreds {
+            uid: new.ruid,
+            euid: new.euid,
+            gid: new.rgid,
+            egid: new.egid,
+            secure,
+        }
     }
 
     /// What `execve` returns for `exec_image`'s result: its own, or — for a
@@ -8229,7 +8289,7 @@ impl Kernel {
         // A thread of it held as it failed, for the snapshot of that, went
         // with the others: the program it failed in is no more.
         self.process_snapshot_over(cx.cur.tgid);
-        self.exec_credentials(vfs, cx, abs);
+        let aux_creds = self.exec_credentials(vfs, cx, abs);
         // execve resets every *caught* signal handler to SIG_DFL — the handler
         // addresses point into the image being replaced, so keeping them would
         // jump the new program to garbage on the next signal. Ignored (SIG_IGN)
@@ -8322,6 +8382,15 @@ impl Kernel {
             compat::start_thread_ia32(vcpu);
         }
         let arm32 = img.abi32 == Some(crate::abi::Abi32::Arm);
+        // The loader started it as root: its auxiliary vector says who it
+        // really runs as, and whether it is a set-id program (`AT_SECURE`)
+        // whose dynamic linker must ignore `LD_PRELOAD` and the like.
+        if darwin_exec.is_none() {
+            let w = if mem.ia32() || mem.arm32() { 4 } else { 8 };
+            if !crate::loader::set_auxv_creds(mem, img.stack_pointer, w, aux_creds) {
+                return None;
+            }
+        }
         cx.cur.auxv = Self::saved_auxv(mem, img.stack_pointer);
         // A 64-bit program's pointer-authentication keys are new ones.
         Self::pauth_start(vcpu, &cx.cur, &cx.cur.auxv, !arm32 && !img.compat32);
@@ -15603,6 +15672,96 @@ fn write_stat_or_fault(mem: &mut GuestMemory, addr: u64, attrs: &Attrs, arch: Ar
 mod tests {
     use super::*;
     use crate::fs::TmpFs;
+
+    /// A user (1000) execs `path`, `mode` and owned by root.
+    fn exec_as_user(
+        mode: u32,
+        prep: impl FnOnce(&mut ServiceCtx),
+    ) -> (ServiceCtx, crate::loader::AuxCreds) {
+        use super::testutil::setup;
+        let (k, _mem, _v, mut cx) = setup();
+        let mut vfs = k.vfs_for(&cx);
+        vfs.create("/prog", 0o755).unwrap();
+        vfs.set_mode("/prog", mode).unwrap();
+        vfs.set_owner("/prog", Some(0), Some(0)).unwrap();
+        let user = Creds {
+            ruid: 1000,
+            euid: 1000,
+            suid: 1000,
+            fsuid: 1000,
+            rgid: 1000,
+            egid: 1000,
+            sgid: 1000,
+            fsgid: 1000,
+        };
+        cx.cur.creds = user;
+        cx.cur.caps = caps::CapSets::none();
+        cx.cur.dumpable = 0;
+        prep(&mut cx);
+        let aux = k.exec_credentials(&mut vfs, &mut cx, "/prog");
+        drop(vfs);
+        (cx, aux)
+    }
+
+    #[test]
+    fn a_set_user_id_exec_is_secure_and_not_dumpable() {
+        let (cx, aux) = exec_as_user(0o4755, |_| {});
+        assert_eq!(cx.cur.creds.euid, 0);
+        assert_eq!(
+            aux,
+            crate::loader::AuxCreds {
+                uid: 1000,
+                euid: 0,
+                gid: 1000,
+                egid: 1000,
+                secure: true,
+            }
+        );
+        assert_eq!(cx.cur.dumpable, 0);
+    }
+
+    #[test]
+    fn an_ordinary_exec_is_not_secure_and_dumpable_again() {
+        let (cx, aux) = exec_as_user(0o755, |_| {});
+        assert_eq!(cx.cur.creds.euid, 1000);
+        assert!(!aux.secure);
+        assert_eq!((aux.uid, aux.euid), (1000, 1000));
+        assert_eq!(cx.cur.dumpable, 1);
+    }
+
+    #[test]
+    fn an_unreadable_program_is_not_dumpable() {
+        let (cx, aux) = exec_as_user(0o711, |_| {});
+        assert!(!aux.secure);
+        assert_eq!(cx.cur.dumpable, 0);
+    }
+
+    #[test]
+    fn an_unprivileged_tracer_keeps_a_set_user_id_exec_unprivileged() {
+        let (cx, aux) = exec_as_user(0o4755, |cx| {
+            cx.cur.ptrace = Some(Box::new(ptrace::PtraceState::new(7)));
+        });
+        assert_eq!(cx.cur.creds.euid, 1000);
+        assert_eq!(cx.cur.creds.suid, 1000);
+        assert_eq!(cx.cur.caps.permitted, 0);
+        assert_eq!(aux.euid, 1000);
+        // A tracer that could trace it anyway lets it gain.
+        let (cx, _) = exec_as_user(0o4755, |cx| {
+            let mut t = ptrace::PtraceState::new(7);
+            t.ptracer_cap = true;
+            cx.cur.ptrace = Some(Box::new(t));
+        });
+        assert_eq!(cx.cur.creds.euid, 0);
+    }
+
+    #[test]
+    fn no_new_privs_keeps_a_set_user_id_exec_unprivileged() {
+        let (cx, aux) = exec_as_user(0o4755, |cx| cx.cur.no_new_privs = true);
+        assert_eq!(cx.cur.creds.euid, 1000);
+        assert_eq!(cx.cur.caps.permitted, 0);
+        assert!(!aux.secure);
+        assert_eq!(cx.cur.dumpable, 1);
+    }
 
     #[test]
     fn elf_file_ranges_are_the_program_headers_and_what_they_cover() {
