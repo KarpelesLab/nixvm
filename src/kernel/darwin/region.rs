@@ -65,7 +65,7 @@ enum Backing {
 }
 
 /// A `shared_file_mapping_slide_np`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Mapping {
     address: u64,
     size: u64,
@@ -262,7 +262,10 @@ impl Kernel {
         for f in files.chunks(12) {
             let fd = half(f, 0) as i32;
             let count = half(f, 4) as usize;
-            let Some(these) = mappings.get(next..next + count) else {
+            let Some(these) = next
+                .checked_add(count)
+                .and_then(|end| mappings.get(next..end))
+            else {
                 return Call::fail(Errno::EINVAL);
             };
             next += count;
@@ -320,7 +323,8 @@ impl Kernel {
             if m.size == 0 || m.address % PAGE_SIZE != 0 || m.file_offset % PAGE_SIZE != 0 {
                 return Err(Errno::EINVAL);
             }
-            let len = m.size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+            let len = page_len(m)?;
+            m.file_offset.checked_add(len).ok_or(Errno::EINVAL)?;
             let prot = Prot((m.init_prot & PROT_MASK) as u8);
             let backing = if m.slide_size == 0 {
                 Backing::Pages {
@@ -341,10 +345,14 @@ impl Kernel {
                     .iter()
                     .find(|h| {
                         h.slide_size == 0
-                            && (h.address..h.address + h.size).contains(&m.slide_start)
+                            && h.address <= m.slide_start
+                            && m.slide_start - h.address < h.size
                     })
                     .ok_or(Errno::EINVAL)?;
-                let at = holder.file_offset + (m.slide_start - holder.address);
+                let at = holder
+                    .file_offset
+                    .checked_add(m.slide_start - holder.address)
+                    .ok_or(Errno::EINVAL)?;
                 let mut raw = vec![0u8; m.slide_size.min(16 << 20) as usize];
                 read_fully(file.as_ref(), at, &mut raw).map_err(|_| Errno::EIO)?;
                 let info = SlideInfo::parse(&raw).map_err(|_| Errno::EINVAL)?;
@@ -389,7 +397,7 @@ impl Kernel {
                     .map_err(|_| Errno::EFAULT)?;
                 Ok(RegionMap {
                     addr: m.address,
-                    len: m.size.div_ceil(PAGE_SIZE) * PAGE_SIZE,
+                    len: page_len(m)?,
                     prot: Prot((m.init_prot & PROT_MASK) as u8),
                     backing: Backing::Bytes(Arc::new(bytes)),
                 })
@@ -440,6 +448,17 @@ impl Kernel {
     }
 }
 
+/// Mapping `m`'s length in whole pages: `EINVAL` if that, or its end,
+/// overflows.
+fn page_len(m: &Mapping) -> Result<u64, Errno> {
+    let len = m
+        .size
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(Errno::EINVAL)?;
+    m.address.checked_add(len).ok_or(Errno::EINVAL)?;
+    Ok(len)
+}
+
 /// Fill `buf` from `src` at `off` (short only at its end).
 fn read_fully(src: &dyn PageSource, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
     let mut got = 0;
@@ -450,4 +469,24 @@ fn read_fully(src: &dyn PageSource, off: u64, buf: &mut [u8]) -> std::io::Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mapping_whose_length_or_end_overflows_is_refused() {
+        let m = |address, size| Mapping {
+            address,
+            size,
+            ..Mapping::default()
+        };
+        assert_eq!(page_len(&m(0x1_8000_0000, 1)), Ok(PAGE_SIZE));
+        assert_eq!(page_len(&m(0, u64::MAX)), Err(Errno::EINVAL));
+        assert_eq!(
+            page_len(&m(u64::MAX - PAGE_SIZE + 1, PAGE_SIZE)),
+            Err(Errno::EINVAL)
+        );
+    }
 }
