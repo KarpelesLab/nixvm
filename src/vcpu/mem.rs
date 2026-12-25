@@ -60,6 +60,11 @@ pub const DEFAULT_GUEST_VSIZE: u64 = (1 << 40) - DEFAULT_GUEST_BASE;
 /// Page size as a `usize`, for indexing metadata.
 const PS: usize = PAGE_SIZE as usize;
 
+/// `vm.max_map_count`'s default (what `/proc/sys/vm/max_map_count` reads):
+/// the most mappings an address space may have, counted by what they
+/// cost the host (file mappings, and the per-page tables' chunks).
+pub const MAX_MAP_COUNT: usize = 65530;
+
 /// Page protection bits (mirrors `PROT_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prot(pub u8);
@@ -267,6 +272,9 @@ pub struct GuestMemory {
     files: std::collections::BTreeMap<usize, FileVma>,
     /// The [`SHRINK_EPOCH`] this space last dropped lost file pages at.
     shrink_seen: u64,
+    /// The most mappings this address space may have: [`MAX_MAP_COUNT`]
+    /// (lowered by tests). See [`GuestMemory::room_for`].
+    max_map_count: usize,
     /// The process's local descriptor table (`modify_ldt`), shared by its
     /// threads, copied by a fork and emptied by `execve`, as Linux's
     /// `mm->context.ldt`: the 8-byte descriptors, empty when it has none.
@@ -742,6 +750,7 @@ impl GuestMemory {
             space_id: new_space_id(),
             files: std::collections::BTreeMap::new(),
             shrink_seen: SHRINK_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+            max_map_count: MAX_MAP_COUNT,
             ldt: Arc::from([]),
             ldt_frames: Vec::new(),
             vdso_carried: 0,
@@ -1352,6 +1361,60 @@ impl GuestMemory {
         }
     }
 
+    /// Whether a change to pages `[first, end)` keeps the address space
+    /// within `vm.max_map_count` ([`Self::max_map_count`]), `new_files` the file
+    /// mappings it adds; `MemError::NoMemory` (`ENOMEM`, as Linux answers a
+    /// mapping, `mprotect`, `munmap` or `madvise` that would split one VMA
+    /// too many) otherwise.
+    ///
+    /// There are no VMAs to count, so this bounds what mappings cost the
+    /// host instead, and does so where Linux's count would: file mappings
+    /// (each an entry in [`Self::files`]) are counted as VMAs, a change
+    /// inside one splitting it in two; and the per-page tables may hold
+    /// twice as many chunks of their own each, 4096 entries for every
+    /// 16 MiB in which not every page is alike. Such a stretch holds an
+    /// end of a mapping (or a change of protection or fork policy, which
+    /// split a VMA too), and 65530 VMAs have twice as many ends, so no
+    /// layout Linux allows is refused; one mapped page every 16 MiB, which
+    /// cost the host 8 KiB of tables each with nothing to stop it, is,
+    /// after as many as Linux would have allowed.
+    fn room_for(&self, first: usize, end: usize, new_files: usize) -> Result<(), MemError> {
+        let split = usize::from(
+            self.file_at(first)
+                .is_some_and(|(s, v)| s < first && s + v.pages > end),
+        );
+        let tables = [
+            (self.mapped.own_chunks(), self.mapped.splits(first, end)),
+            (self.prot.own_chunks(), self.prot.splits(first, end)),
+            (
+                self.fork_policy.own_chunks(),
+                self.fork_policy.splits(first, end),
+            ),
+        ];
+        // (Only what a change adds is refused: one that adds nothing, an
+        // `munmap` of a whole mapping, always has room.)
+        let max = self.max_map_count;
+        let mut files = new_files + split;
+        if files > 0 && self.files.len() + files > max {
+            // What the change replaces whole goes.
+            let gone = self
+                .files
+                .range(first..end)
+                .take_while(|(s, v)| *s + v.pages <= end)
+                .take(files)
+                .count();
+            files -= gone;
+        }
+        if (files > 0 && self.files.len() + files > max)
+            || tables
+                .iter()
+                .any(|&(own, add)| add > 0 && own + add > 2 * max)
+        {
+            return Err(MemError::NoMemory(self.page_base(first)));
+        }
+        Ok(())
+    }
+
     /// Map (or remap) the pages covering `[addr, addr + len)` with `prot`.
     ///
     /// Demand-paged: this records the mapping (and drops any old backing so a
@@ -1366,6 +1429,7 @@ impl GuestMemory {
         }
         let (start, end) = page_span(addr, len)?;
         let (first, last) = self.page_range(start, (end - start) as usize)?;
+        self.room_for(first, last + 1, 0)?;
         // (Dropped once the allocator is let go: a file's last reference
         // frees its frames.)
         let _gone = self.cut_files(first, last + 1);
@@ -1417,6 +1481,7 @@ impl GuestMemory {
         if let Some(p) = self.mapped.find(first, last + 1, |m| !m) {
             return Err(MemError::Unmapped(self.page_base(p)));
         }
+        self.room_for(first, last + 1, 0)?;
         self.fork_policy.fill(first, last + 1, policy);
         Ok(())
     }
@@ -1626,6 +1691,7 @@ impl GuestMemory {
         }
         let len = frames.len() as u64 * PAGE_SIZE;
         let (first, last) = self.page_range(addr, len as usize)?;
+        self.room_for(first, last + 1, 0)?;
         let _gone = self.cut_files(first, last + 1);
         let mut fa = lock_fa(&self.fa, self.memcg);
         for (i, p) in (first..=last).enumerate() {
@@ -1726,8 +1792,9 @@ impl GuestMemory {
                 needed: Prot::WRITE,
             });
         }
-        self.map(addr, len, prot)?;
         let (first, last) = self.page_range(addr, len as usize)?;
+        self.room_for(first, last + 1, 1)?;
+        self.map(addr, len, prot)?;
         self.shared_anon.fill(first, last + 1, map.shared);
         // (Keeps fault-around off the pages: they come from the file.)
         self.file_backed.fill(first, last + 1, !map.shared);
@@ -1778,6 +1845,7 @@ impl GuestMemory {
             return Ok(());
         }
         let (first, last) = self.page_range(addr, len as usize)?;
+        self.room_for(first, last + 1, 1)?;
         let _gone = self.cut_files(first, last + 1);
         self.files
             .insert(first, FileVma::new(last + 1 - first, map));
@@ -2106,7 +2174,12 @@ impl GuestMemory {
                 (lo - of, v.slice(lo - s, hi - lo))
             })
             .collect();
-        // The new range: mapped, tagged and named like the old.
+        // The new range: mapped, tagged and named like the old (and the old
+        // one cut out of its mappings, unless it stays).
+        if !dontunmap {
+            self.room_for(of, ol + 1, 0)?;
+        }
+        self.room_for(nf, nf + (ol + 1 - of), vmas.len())?;
         self.map(new, len, Prot::NONE)?;
         for &(p, q) in &runs {
             let (a, b) = (nf + (p - of), nf + (q - of));
@@ -2700,6 +2773,7 @@ impl GuestMemory {
         // (`do_mprotect_pkey`'s `ENOMEM`).
         let hole = self.mapped.find(first, last + 1, |m| !m);
         let end = hole.unwrap_or(last + 1);
+        self.room_for(first, end, 0)?;
         // The range as one fill of the table, and the leaves there are as
         // one walk of the page tables: a guest may reprotect a reservation
         // of the whole address space, and that must cost what it has
@@ -2770,6 +2844,7 @@ impl GuestMemory {
         }
         let (start, end) = page_span(addr, len)?;
         let (first, last) = self.page_range(start, (end - start) as usize)?;
+        self.room_for(first, last + 1, 0)?;
         let _gone = self.cut_files(first, last + 1);
         let mut fa = lock_fa(&self.fa, self.memcg);
         // A range a whole walk at a time, as `map` takes it: a guest may
@@ -3366,6 +3441,7 @@ impl GuestMemory {
             space_id: new_space_id(),
             files: self.files.clone(),
             shrink_seen: self.shrink_seen,
+            max_map_count: self.max_map_count,
             ldt: Arc::clone(&self.ldt),
             ldt_frames: child_ldt,
             vdso_carried: self.vdso_carried,
@@ -3576,6 +3652,62 @@ mod tests {
         assert_eq!(m.page_prot(0x1_0000), None, "nothing mapped");
         m.map_file(0x1_0000, PAGE_SIZE, Prot::READ, map).unwrap();
         assert_eq!(m.page_prot(0x1_0000), Some(Prot::READ));
+    }
+
+    /// `vm.max_map_count`: a page mapped every 16 MiB costs the host a
+    /// chunk of each per-page table, so after as many as Linux allows
+    /// mappings more such are ENOMEM (as are an `mprotect`, `munmap` or
+    /// fork advice that would split one), while what adds nothing, or
+    /// gives a chunk back, still works; and file mappings are counted.
+    #[test]
+    fn mappings_are_bounded_by_max_map_count() {
+        const CHUNK: u64 = 4096 * PAGE_SIZE;
+        let mut m = GuestMemory::new_split(0, 64 * CHUNK, 64 * PAGE_SIZE);
+        m.max_map_count = 4;
+        // Eight ends: a page in each of eight chunks.
+        for c in 0..8 {
+            m.map(c * CHUNK + PAGE_SIZE, PAGE_SIZE, Prot::rw()).unwrap();
+        }
+        let at = 9 * CHUNK + PAGE_SIZE;
+        assert!(matches!(
+            m.map(at, PAGE_SIZE, Prot::rw()),
+            Err(MemError::NoMemory(_))
+        ));
+        // Within the chunks it has, or whole chunks, still fine.
+        m.map(3 * PAGE_SIZE, PAGE_SIZE, Prot::READ).unwrap();
+        m.map(16 * CHUNK, 4 * CHUNK, Prot::rw()).unwrap();
+        // Splitting the whole-chunk mapping is not, by any call.
+        let mid = 17 * CHUNK + PAGE_SIZE;
+        assert!(m.protect(mid, PAGE_SIZE, Prot::READ).is_err());
+        assert!(m.unmap(mid, PAGE_SIZE).is_err());
+        assert!(m.set_fork_policy(mid, PAGE_SIZE, FORK_DONT).is_err());
+        assert_eq!(m.page_prot(mid), Some(Prot::rw()), "left as it was");
+        // An unmap gives its chunk back, and makes room for another.
+        m.unmap(7 * CHUNK + PAGE_SIZE, PAGE_SIZE).unwrap();
+        m.map(at, PAGE_SIZE, Prot::rw()).unwrap();
+        m.unmap(16 * CHUNK, 4 * CHUNK).unwrap();
+        // File mappings are counted one each.
+        let mut f = mem();
+        f.max_map_count = 3;
+        let named = |n: &str| FileMap {
+            obj: None,
+            pgoff: 0,
+            shared: true,
+            maywrite: true,
+            name: n.into(),
+            dev: 0,
+            ino: 0,
+        };
+        for p in 0..3 {
+            f.name_range(0x1_0000 + 2 * p * PAGE_SIZE, PAGE_SIZE, named("a"))
+                .unwrap();
+        }
+        assert!(
+            f.name_range(0x1_0000 + 7 * PAGE_SIZE, PAGE_SIZE, named("b"))
+                .is_err()
+        );
+        // One replaced is not one more.
+        f.name_range(0x1_0000, PAGE_SIZE, named("c")).unwrap();
     }
 
     #[test]

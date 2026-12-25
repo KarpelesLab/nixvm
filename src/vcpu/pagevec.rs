@@ -40,6 +40,16 @@ pub(crate) struct PageVec<T> {
     /// price of its slots. A write to such a chunk copies it first (this
     /// list holds a reference), so these never change.
     uniform: Vec<(T, Chunk<T>)>,
+    /// How many slots hold a chunk of their own (not a shared uniform
+    /// one): what the table costs the host, 4096 entries each. A clone
+    /// counts the chunks it shares with its original as its own, as it
+    /// will once either writes them.
+    own: usize,
+}
+
+/// Whether `chunk` is one of the shared uniform chunks of `uniform`.
+fn is_uniform<T>(uniform: &[(T, Chunk<T>)], chunk: &Chunk<T>) -> bool {
+    uniform.iter().any(|(_, c)| Arc::ptr_eq(c, chunk))
 }
 
 impl<T: Copy + PartialEq> PageVec<T> {
@@ -49,7 +59,56 @@ impl<T: Copy + PartialEq> PageVec<T> {
             len,
             default,
             uniform: Vec::new(),
+            own: 0,
         }
+    }
+
+    /// How many chunks of its own the table holds (see [`Self::own`]): a
+    /// 16 MiB stretch of the address space in which not every page holds
+    /// one value, or one written a page at a time.
+    pub(crate) fn own_chunks(&self) -> usize {
+        self.own
+    }
+
+    /// How many chunks of its own a write of pages `[first, end)` could
+    /// add: one for each end of the range inside a chunk that has none.
+    pub(crate) fn splits(&self, first: usize, end: usize) -> usize {
+        if first >= end {
+            return 0;
+        }
+        let own = |c: usize| match self.dirs.get(c / DIR) {
+            Some(Some(dir)) => dir[c % DIR]
+                .as_ref()
+                .is_some_and(|chunk| !is_uniform(&self.uniform, chunk)),
+            _ => false,
+        };
+        let (a, b) = (first / CHUNK, (end - 1) / CHUNK);
+        let partial_a = !first.is_multiple_of(CHUNK) || (a == b && end - first < CHUNK);
+        let partial_b = a != b && !end.is_multiple_of(CHUNK);
+        usize::from(partial_a && !own(a)) + usize::from(partial_b && !own(b))
+    }
+
+    /// Give chunk `c` back if a write left it holding one value: the
+    /// default (no chunk), or another (the shared uniform chunk), so that
+    /// what a mapping cost the table goes when the mapping does.
+    fn settle(&mut self, c: usize) {
+        let Some(Some(dir)) = self.dirs.get(c / DIR) else {
+            return;
+        };
+        let Some(chunk) = dir[c % DIR].as_ref() else {
+            return;
+        };
+        if is_uniform(&self.uniform, chunk) {
+            return;
+        }
+        let v = chunk[0];
+        if chunk.iter().any(|x| *x != v) {
+            return;
+        }
+        let with = (v != self.default).then(|| self.shared_chunk(v));
+        let dir = Arc::make_mut(self.dirs[c / DIR].as_mut().expect("present"));
+        dir[c % DIR] = with;
+        self.own -= 1;
     }
 
     /// The value all of `chunk` holds, if it is one of the shared uniform
@@ -84,6 +143,7 @@ impl<T: Copy + PartialEq> PageVec<T> {
     pub(crate) fn clear(&mut self) {
         self.dirs = Vec::new();
         self.uniform = Vec::new();
+        self.own = 0;
     }
 
     /// Set pages `[first, end)` to `v`, a chunk at a time where the range
@@ -126,13 +186,23 @@ impl<T: Copy + PartialEq> PageVec<T> {
             }
             let dir = Arc::make_mut(slot.get_or_insert_with(|| Arc::new([const { None }; DIR])));
             let chunk = &mut dir[c % DIR];
+            let was_own = chunk
+                .as_ref()
+                .is_some_and(|ch| !is_uniform(&self.uniform, ch));
             if whole {
                 chunk.clone_from(&uniform);
+                self.own -= usize::from(was_own);
             } else {
                 let chunk = chunk.get_or_insert_with(|| Arc::new([default; CHUNK]));
                 Arc::make_mut(chunk)[lo % CHUNK..lo % CHUNK + (hi - lo)].fill(v);
+                self.own += usize::from(!was_own);
             }
             c += 1;
+        }
+        // Only the chunks at the ends were written in part.
+        self.settle(first / CHUNK);
+        if last != first / CHUNK {
+            self.settle(last);
         }
     }
 
@@ -315,8 +385,12 @@ impl<T: Copy> IndexMut<usize> for PageVec<T> {
         }
         let default = self.default;
         let dir = self.dirs[p / DIR_PAGES].get_or_insert_with(|| Arc::new([const { None }; DIR]));
-        let chunk =
-            Arc::make_mut(dir)[(p / CHUNK) % DIR].get_or_insert_with(|| Arc::new([default; CHUNK]));
+        let slot = &mut Arc::make_mut(dir)[(p / CHUNK) % DIR];
+        let was_own = slot
+            .as_ref()
+            .is_some_and(|ch| !is_uniform(&self.uniform, ch));
+        self.own += usize::from(!was_own);
+        let chunk = slot.get_or_insert_with(|| Arc::new([default; CHUNK]));
         &mut Arc::make_mut(chunk)[p % CHUNK]
     }
 }
@@ -549,5 +623,54 @@ mod tests {
             b.run_end(DIR_PAGES * 2 + 8, DIR_PAGES * 3),
             DIR_PAGES * 2 + CHUNK
         );
+    }
+
+    /// The slots holding a chunk of their own, counted the slow way.
+    fn own_recounted<T: Copy + PartialEq>(v: &PageVec<T>) -> usize {
+        v.dirs
+            .iter()
+            .flatten()
+            .flat_map(|dir| dir.iter().flatten())
+            .filter(|c| !is_uniform(&v.uniform, c))
+            .count()
+    }
+
+    /// A page mapped in every 16 MiB costs the table a chunk each, which
+    /// the count tells; and unmapping it gives the chunk back, so a guest
+    /// that maps and unmaps scattered pages doesn't pile them up.
+    #[test]
+    fn own_chunks_are_counted_and_given_back_when_a_write_evens_them() {
+        let n = DIR_PAGES + 8 * CHUNK;
+        let mut v: PageVec<bool> = PageVec::new(n, false);
+        for c in (0..n / CHUNK).step_by(3) {
+            assert_eq!(v.splits(c * CHUNK + 1, c * CHUNK + 2), 1);
+            v.fill(c * CHUNK + 1, c * CHUNK + 2, true);
+            assert_eq!(v.splits(c * CHUNK + 1, c * CHUNK + 2), 0);
+        }
+        let want = (n / CHUNK).div_ceil(3);
+        assert_eq!((v.own_chunks(), own_recounted(&v)), (want, want));
+        v[5 * CHUNK] = true;
+        assert_eq!((v.own_chunks(), own_recounted(&v)), (want + 1, want + 1));
+        let w = v.clone();
+        for c in (0..n / CHUNK).step_by(3) {
+            v.fill(c * CHUNK + 1, c * CHUNK + 2, false);
+        }
+        assert_eq!((v.own_chunks(), own_recounted(&v)), (1, 1));
+        // The rest of a chunk filled in parts is the shared uniform one.
+        v.fill(5 * CHUNK + 1, 6 * CHUNK, true);
+        assert_eq!((v.own_chunks(), own_recounted(&v)), (0, 0));
+        assert!(v[5 * CHUNK] && v[6 * CHUNK - 1] && !v[6 * CHUNK]);
+        // A whole-chunk fill drops the chunk; the clone kept its own.
+        assert_eq!(w.own_chunks(), own_recounted(&w));
+        let mut w = w;
+        w.fill(0, n, false);
+        assert_eq!((w.own_chunks(), own_recounted(&w)), (0, 0));
+        // Ends: a range in one chunk, across two, on chunk edges, and a
+        // table whose last chunk is short.
+        let m: PageVec<u8> = PageVec::new(3 * CHUNK + 5, 0);
+        assert_eq!(m.splits(0, CHUNK), 0);
+        assert_eq!(m.splits(0, 2), 1);
+        assert_eq!(m.splits(CHUNK - 1, CHUNK + 1), 2);
+        assert_eq!(m.splits(CHUNK, 3 * CHUNK + 5), 1);
     }
 }
