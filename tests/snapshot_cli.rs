@@ -1609,6 +1609,60 @@ fn a_breakpoint_with_no_debugger_leaves_a_snapshot_on_the_instruction() {
     let _ = std::fs::remove_dir_all(out);
 }
 
+/// What a process wrote before another's failure is this run's to hand to
+/// the host, since the machine goes on: the failure's snapshot has none of
+/// it, however far behind the host is. One taken while the host was behind
+/// kept what was still queued, and the restored machine wrote it a second
+/// time (which a busy host made of
+/// `a_breakpoint_with_no_debugger_leaves_a_snapshot_on_the_instruction`
+/// now and then).
+#[test]
+fn a_process_failure_snapshot_leaves_what_was_written_to_the_run_that_goes_on() {
+    /// A host that takes its time over the program's first line: what the
+    /// parent says of its first child is queued behind it as the second
+    /// child fails.
+    struct Slow<W>(W);
+    impl<W: Write> Write for Slow<W> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if b.windows(5).any(|w| w == b"at 0x") {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            self.0.write(b)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+    let Some((dir, exe)) = fail_guest("snap_fail_trap", Guest::X86_64) else {
+        return;
+    };
+    let out = out_dir("trap-output");
+    setup_env();
+    let host = Capture::new();
+    let outcome = Sandbox::builder()
+        .work_dir(&dir)
+        .command([format!("/work/{exe}")])
+        .stdout(Slow(host.writer()))
+        .prefer_interp(true)
+        .ncpus(1)
+        .snapshot_on_process_failure(out.join("%n.nxs"))
+        .execute()
+        .unwrap();
+    assert!(outcome.success(), "{outcome:?}");
+    let stdout = String::from_utf8(host.contents()).unwrap();
+    let (_, rest) = stdout.split_once('\n').unwrap();
+    assert_eq!(rest, "int3: signal 5\nint $3: signal 5\nhandled: exit 0\n");
+    let snaps = &outcome.process_snapshots;
+    assert_eq!(snaps.len(), 2, "{snaps:?}");
+    // The second child's: the parent's line about the first was written
+    // before it, and is not the restored machine's to write.
+    let again = out.join("again-%n.nxs");
+    let (stdout, outcome) = restore_failing(&snaps[1].path, Guest::X86_64, again);
+    assert!(outcome.success(), "{outcome:?}");
+    assert_eq!(stdout, "int $3: signal 5\nhandled: exit 0\n");
+    let _ = std::fs::remove_dir_all(out);
+}
+
 /// A process its own seccomp filter kills (`RET_KILL_PROCESS`, or
 /// `RET_KILL_THREAD` in its last thread) leaves a snapshot with the thread
 /// on the call it was killed for, the registers those it made it with;

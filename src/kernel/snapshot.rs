@@ -2409,12 +2409,19 @@ impl Kernel {
                     .collect(),
             ),
             exec_env: self.exec_env.clone(),
-            out_unwritten: self
-                .host_out
-                .unwritten()
-                .into_iter()
-                .map(|(s, b)| (s as u32 + 1, Bytes(b)))
-                .collect(),
+            // A machine that goes on after the snapshot of a process's
+            // failure hands what it wrote to the host itself: the snapshot
+            // has none of it, where the restored machine wrote a second
+            // time what the host had not taken yet.
+            out_unwritten: if opts.failure.is_some() && stop_request != Some(true) {
+                Vec::new()
+            } else {
+                self.host_out
+                    .unwritten()
+                    .into_iter()
+                    .map(|(s, b)| (s as u32 + 1, Bytes(b)))
+                    .collect()
+            },
             out_nonblock: u32::from(self.host_out.nonblock(0))
                 | u32::from(self.host_out.nonblock(1)) << 1,
         };

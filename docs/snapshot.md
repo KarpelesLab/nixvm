@@ -132,8 +132,12 @@ restorer's stdout and stderr; a host write already under way counts as the
 host's (a run stopped for migration still finishes it, the snapshot
 doesn't repeat it), so the two runs' output together is the guest's, each
 byte once (`a_blocked_host_stdout_holds_neither_the_machine_nor_its_bytes`,
-every backend, serial and SMP). In the browser (no threads) writes are
-made in place.
+every backend, serial and SMP). Two snapshots save none of it, the run
+handing all of it to the host itself: the one taken as PID 1 exits, which
+waits for the host to take it, and one of a process's failure (§ 8.2),
+after which the machine goes on
+(`a_process_failure_snapshot_leaves_what_was_written_to_the_run_that_goes_on`).
+In the browser (no threads) writes are made in place.
 
 ### 2.2 Bringing each task to a restartable point
 
