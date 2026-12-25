@@ -142,7 +142,7 @@ vnc = ["compcol/zlib"]
 # Since 0.4.28 each filesystem is its own feature (a `default-features = false`
 # build gets none and doesn't compile); enable the ones nixvm reads/builds:
 # ext2/3/4 images, qcow2, squashfs (the repacked overlay lower), tar.
-fstool = { version = "0.6.0", optional = true, default-features = false, features = [
+fstool = { version = "0.6.2", optional = true, default-features = false, features = [
     "gzip",
     "ext",
     "qcow2",
@@ -154,18 +154,18 @@ fstool = { version = "0.6.0", optional = true, default-features = false, feature
 # TLS is purecrypto's with embedded CA roots, no C and no libc of its own — so
 # it builds for the libc-free fullrust target too. HTTP only: no SSH,
 # BitTorrent or IDN tables. Not linked into the default build.
-rsurl = { version = "0.1.22", optional = true, default-features = false, features = ["purecrypto-tls"] }
+rsurl = { version = "0.1.23", optional = true, default-features = false, features = ["purecrypto-tls"] }
 # Our pure-Rust crypto toolkit. Always: its `OsRng` is where guest randomness
 # comes from (`getrandom`, `/dev/urandom`, `AT_RANDOM`, `RDRAND`; src/entropy.rs)
 # — the OS natively, `crypto.getRandomValues` in the browser through its
 # `purecrypto.random_get` import. `oci-net` adds its TLS client and CA roots.
-purecrypto = { version = "0.10.6", default-features = false, features = ["rng"] }
+purecrypto = { version = "0.10.9", default-features = false, features = ["rng"] }
 # Compression collection: always its LZ4 block codec, zstd (encoder and
 # decoder, pure Rust) and CRC-32, which the snapshot container (src/snapshot)
 # compresses and checks its chunks with;
 # `targz` adds its gzip decoder (a pure-Rust inflate). Builds for wasm32. Same
 # crate `fstool` uses.
-compcol = { version = "0.7.9", default-features = false, features = [
+compcol = { version = "0.8.3", default-features = false, features = [
     "alloc",
     "lz4",
     "zstd",
@@ -183,7 +183,7 @@ rsemu-cpu-x86 = { version = "0.4.8", features = ["cpu-x86"] }
 # Userspace TCP/IP (virtual TCP engine + client), gated behind `tunnel`. On
 # wasm32 its clock comes from `pktkit.now_ms`/`pktkit.unix_ms` host imports,
 # which web/index.html supplies through an import map (web/public/pktkit.js).
-pktkit = { version = "0.1.13", optional = true, default-features = false, features = [
+pktkit = { version = "0.1.15", optional = true, default-features = false, features = [
     "vclient",
 ] }
 
@@ -191,11 +191,11 @@ pktkit = { version = "0.1.13", optional = true, default-features = false, featur
 # Not on wasm32, where `std` would make its TLS client read `SystemTime::now()`
 # (which panics there); its `OsRng` there needs no `std`.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-purecrypto = { version = "0.10.6", default-features = false, features = ["std", "linux-getrandom"] }
+purecrypto = { version = "0.10.9", default-features = false, features = ["std", "linux-getrandom"] }
 # The host OS layer: files, memory mappings, ioctl, clocks — raw system calls
 # on Linux and fullrust (no libc), libSystem on macOS. Not on wasm32, which has
 # no host OS to call.
-oscall = "0.1.7"
+oscall = "0.1.12"
 # The AzusaOS package manager as a library, gated behind `apkg`: the signed
 # package index, name/version resolution and package contents (its own
 # SquashFS reading, through fstool, over block-verified downloads). Its HTTP

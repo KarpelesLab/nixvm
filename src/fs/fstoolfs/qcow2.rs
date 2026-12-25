@@ -1,6 +1,7 @@
 //! A writable whole-volume ext4 on qcow2. Use the block and filesystem
 //! APIs beneath fstool::Image so all of MountFs (including links, chmod
-//! and truncate) works. The session owns the advisory locks and journal.
+//! and truncate) works. The session owns the journal and the locks on the
+//! frozen parents; the live image's is its `Qcow2Backend`'s.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -123,10 +124,12 @@ impl Drop for Charge<'_> {
 
 struct Lock(File);
 impl Lock {
+    /// The live image, opened to check it and to know it again. Its
+    /// exclusive lock is the `Qcow2Backend`'s, which takes it on open
+    /// (fstool 0.6.2) and holds it as long as the disk is open: a second
+    /// one here, on another open file, would conflict with it.
     fn writer(path: &Path) -> io::Result<Self> {
         let file = File::options().read(true).write(true).open(path)?;
-        #[cfg(any(unix, nixvm_linux))]
-        file.try_lock().map_err(io::Error::from)?;
         let meta = file.metadata()?;
         if !meta.is_file() || meta.permissions().readonly() {
             return Err(io::Error::other("expected a writable, regular qcow2 image"));
@@ -251,7 +254,27 @@ impl Session {
         let frozen = sibling(&self.path, "snapshot");
         let next = sibling(&self.path, "pending");
         self.check_live_path()?;
-        fs::hard_link(&self.path, &frozen)?;
+        // The child needs the image it stands on read shared, and the
+        // writable backend holds it exclusively: hand the settled volume
+        // over to a read-only one first. This open file's shared lock keeps
+        // every other writer out between the two.
+        *dev = Box::new(fstool::block::MemoryBackend::new(0));
+        #[cfg(any(unix, nixvm_linux))]
+        if let Err(e) = self.writer.0.try_lock_shared() {
+            self.reopen_writable(dev)?;
+            return Err(e.into());
+        }
+        match Qcow2Backend::open_read_only(&self.path) {
+            Ok(frozen) => *dev = Box::new(self.volume(frozen)),
+            Err(e) => {
+                self.reopen_writable(dev)?;
+                return Err(error(e));
+            }
+        }
+        if let Err(e) = fs::hard_link(&self.path, &frozen) {
+            self.reopen_writable(dev)?;
+            return Err(e);
+        }
         let mut created = false;
         let mut published = false;
         let result = (|| {
@@ -280,8 +303,19 @@ impl Session {
                 let _ = fs::remove_file(next);
             }
             let _ = fs::remove_file(frozen);
+            self.reopen_writable(dev)?;
         }
         result
+    }
+
+    /// Back from the read-only volume of a split that didn't happen to the
+    /// writable one at the live path, which takes its exclusive lock again.
+    fn reopen_writable(&mut self, dev: &mut Box<dyn BlockDevice + Send>) -> io::Result<()> {
+        *dev = Box::new(fstool::block::MemoryBackend::new(0));
+        #[cfg(any(unix, nixvm_linux))]
+        self.writer.0.unlock()?;
+        *dev = Box::new(self.volume(Qcow2Backend::open(&self.path).map_err(error)?));
+        Ok(())
     }
 }
 
