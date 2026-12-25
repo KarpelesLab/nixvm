@@ -302,8 +302,6 @@ pub const CONTROLS: &[u32] = &[
     0x2080_0181, // NV2080_CTRL_CMD_GPU_GET_PARTITION_CAPACITY
     0x2080_0185, // NV2080_CTRL_CMD_GPU_DESCRIBE_PARTITIONS
     0x2080_018b, // NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS
-    0x2080_018d, // NV2080_CTRL_CMD_GPU_GET_PIDS
-    0x2080_018e, // NV2080_CTRL_CMD_GPU_GET_PID_INFO
     0x2080_0195, // NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG
     0x2080_01a3, // NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO
     0x2080_01a4, // NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS
@@ -427,6 +425,15 @@ pub const SIZED_CONTROLS: &[(u32, usize)] = &[
     (0x2080_a618, 8632),  // power management legacy (NVML)
     (0x2081_0108, 992),   // NV2081_BINAPI (CUDA)
 ];
+
+/// `NV2080_CTRL_CMD_GPU_GET_PIDS` and `NV2080_CTRL_CMD_GPU_GET_PID_INFO`:
+/// the host processes using the GPU, and their use of it. Not the guest's
+/// to know: `GET_PIDS` is answered here with no process
+/// (`NV2080_CTRL_GPU_GET_PIDS_PARAMS.numPids`, at [`GET_PIDS_NUM`], 0),
+/// `GET_PID_INFO` refused.
+pub const GPU_GET_PIDS: u32 = 0x2080_018d;
+pub const GPU_GET_PID_INFO: u32 = 0x2080_018e;
+pub const GET_PIDS_NUM: usize = 8;
 
 /// The most bytes of control parameters copied
 /// (`RMAPI_PARAM_COPY_MAX_PARAMS_SIZE` is 1 MiB).
@@ -674,6 +681,10 @@ mod tests {
         assert!(control_allowed(0x2080_a618, 8632));
         assert!(!control_allowed(0x2080_a618, 8633));
         assert!(control_allowed(0x2080_0110, 68)); // GPU_GET_NAME_STRING
+        // The host's processes aren't the guest's to list.
+        assert!(!CONTROLS.contains(&GPU_GET_PIDS));
+        assert!(!CONTROLS.contains(&GPU_GET_PID_INFO));
+        assert!(embedded(GPU_GET_PIDS).is_none() && embedded(GPU_GET_PID_INFO).is_none());
         // The event and memory classes the proxy handles are there.
         assert_eq!(class_params(NV01_EVENT_OS_EVENT), Some(24));
         // An `NV01_EVENT` is allocated as the class it names, whose

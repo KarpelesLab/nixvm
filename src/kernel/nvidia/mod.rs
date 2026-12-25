@@ -560,6 +560,24 @@ impl Kernel {
         let cmd = get32(a, abi::NVOS54_CMD);
         let ptr = get64(a, abi::NVOS54_PARAMS);
         let len = get32(a, abi::NVOS54_PARAMS_SIZE) as usize;
+        if cmd == abi::GPU_GET_PIDS {
+            // No process (see `abi::GPU_GET_PIDS`): the host's aren't the
+            // guest's to see.
+            if ptr == 0 || !(abi::GET_PIDS_NUM + 4..=abi::MAX_CONTROL_PARAMS).contains(&len) {
+                put32(a, abi::NVOS54_STATUS, abi::NV_ERR_INVALID_ARGUMENT);
+                return Ok(0);
+            }
+            let mut params = read_in(mem, ptr, len)?;
+            put32(&mut params, abi::GET_PIDS_NUM, 0);
+            write_out(mem, ptr, &params)?;
+            put32(a, abi::NVOS54_STATUS, abi::NV_OK);
+            return Ok(0);
+        }
+        if cmd == abi::GPU_GET_PID_INFO {
+            self.nv_deny(cx, "control GPU_GET_PID_INFO (host processes)");
+            put32(a, abi::NVOS54_STATUS, abi::NV_ERR_NOT_SUPPORTED);
+            return Ok(0);
+        }
         let embedded = abi::embedded(cmd);
         if embedded.is_none() && !abi::control_allowed(cmd, len) {
             self.nv_deny(cx, &format!("control {cmd:#010x} (paramsSize {len})"));
