@@ -290,6 +290,8 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Result<(), i64> {
         let einval = crate::kernel::err(Errno::EINVAL);
+        // A new thread is a `clone`, the embedder's policy's to refuse.
+        self.darwin_policy(cx, &[crate::abi::arch::Sysno::Clone], mem)?;
         let flags = d.flags;
         let reg = cx
             .cur

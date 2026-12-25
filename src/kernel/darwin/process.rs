@@ -171,6 +171,9 @@ impl Kernel {
         let Some(parent) = cx.cur.darwin.as_ref().map(|d| (**d).clone()) else {
             return Err(err(Errno::EINVAL));
         };
+        // The embedder's policy on the `clone` this is (before the process
+        // table is locked: a denial may end the caller).
+        self.darwin_policy(cx, &[Sysno::Clone], mem)?;
         let call_pc = super::x86::call_pc(self.arch, vcpu);
         let ca = CloneArgs {
             flags: 0,
@@ -460,7 +463,10 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> Result<(), i64> {
+        // Each a Linux call the embedder's policy has its say on, as if the
+        // child made it.
         let mut call = |cx: &mut ServiceCtx, sys: Sysno, args: [u64; 6], mem: &mut GuestMemory| {
+            self.darwin_policy(cx, &[sys], mem)?;
             let r = self.dispatch(cx, sys, super::linux_nr(sys), &args, vcpu, mem);
             if super::is_err(r) { Err(r) } else { Ok(r) }
         };

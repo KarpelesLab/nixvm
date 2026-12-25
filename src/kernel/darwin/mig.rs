@@ -168,10 +168,23 @@ impl Kernel {
             }
             Kobj::Thread(_) | Kobj::ThreadRead(_) => {
                 let (tid, access) = kobj.thread()?;
-                match self.darwin_thread_routine(cx, tid, access, &req, vcpu) {
-                    Some(reply) => reply,
-                    None if matches!(kobj, Kobj::Thread(_)) => self.darwin_mig_thread(tid, &req),
-                    None => Reply::err(req.id, KERN_INVALID_ARGUMENT),
+                // Another process's thread: the embedder's policy on the
+                // `ptrace` this amounts to has its say.
+                if self.policy.is_active()
+                    && self.darwin_thread_foreign(cx, tid)
+                    && self
+                        .darwin_policy(cx, &[crate::abi::arch::Sysno::Ptrace], mem)
+                        .is_err()
+                {
+                    Reply::err(req.id, KERN_FAILURE)
+                } else {
+                    match self.darwin_thread_routine(cx, tid, access, &req, vcpu) {
+                        Some(reply) => reply,
+                        None if matches!(kobj, Kobj::Thread(_)) => {
+                            self.darwin_mig_thread(tid, &req)
+                        }
+                        None => Reply::err(req.id, KERN_INVALID_ARGUMENT),
+                    }
                 }
             }
             Kobj::Clock(which) => self.darwin_mig_clock(cx, *which, &req),

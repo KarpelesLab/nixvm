@@ -16,6 +16,7 @@
 
 use super::ipc::{self, Kobj};
 use super::{Call, Kernel, Post, ServiceCtx};
+use crate::abi::arch::Sysno;
 use crate::abi::errno::Errno;
 use crate::kernel::{CLONE_FILES, CLONE_FS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_VM};
 use crate::kernel::{CloneArgs, Shared, err};
@@ -157,6 +158,11 @@ impl Kernel {
             tsd: pthread + reg.tsd_offset,
             thread_self: reg.thread_self_offset,
         };
+        // The `clone` a new thread is, the embedder's policy's to refuse
+        // (before the process table is locked: a denial may end the caller).
+        if let Err(e) = self.darwin_policy(cx, &[Sysno::Clone], mem) {
+            return Call::done(e, Post::Bsd);
+        }
         let mut sh = self.shared.lock().unwrap();
         match self.darwin_new_thread(&mut sh, cx, &start, vcpu, mem) {
             Ok(_) => Call::done(pthread as i64, Post::Bsd),

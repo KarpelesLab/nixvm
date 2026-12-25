@@ -288,6 +288,27 @@ impl Kernel {
         Some(Call::done(r, Post::Bsd))
     }
 
+    /// [`Self::darwin_denied`] for each of `calls`, the Linux calls a Darwin
+    /// one makes itself (a fork's `clone`, a spawn's file actions, another
+    /// task's memory read as `process_vm_readv` would): the result of the
+    /// first one the policy refuses (0 if it killed the caller).
+    pub(super) fn darwin_policy(
+        &self,
+        cx: &mut ServiceCtx,
+        calls: &[Sysno],
+        mem: &mut GuestMemory,
+    ) -> Result<(), i64> {
+        if !self.policy.is_active() {
+            return Ok(());
+        }
+        for &sys in calls {
+            if let Some(r) = self.policy_check(cx, linux_nr(sys), mem) {
+                return Err(r);
+            }
+        }
+        Ok(())
+    }
+
     /// The path at `ptr`, NUL-terminated in the scratch area at `at` (for a
     /// Linux call to take): its address there.
     pub(super) fn darwin_put_cstr(
@@ -752,6 +773,27 @@ impl Kernel {
             Err(e) if e == err(Errno::ENOENT) => {}
             Err(e) => return Call::done(e, Post::Bsd),
         }
+        // The Linux calls the clone is made of, each the embedder's policy's
+        // to refuse before anything is made: the copy (or the link), taking
+        // it away again, and its attributes.
+        let make: &[Sysno] = match src.kind {
+            NodeKind::File => &[Sysno::Openat, Sysno::Sendfile],
+            NodeKind::Symlink => &[Sysno::Symlinkat],
+            _ => &[],
+        };
+        let attrs = [
+            Sysno::Unlinkat,
+            Sysno::Fchownat,
+            Sysno::Fchmodat,
+            Sysno::Setxattr,
+            Sysno::Utimensat,
+        ];
+        if let Err(r) = self.darwin_policy(cx, make, mem) {
+            return Call::done(r, Post::Bsd);
+        }
+        if let Err(r) = self.darwin_policy(cx, &attrs, mem) {
+            return Call::done(r, Post::Bsd);
+        }
         let made = match src.kind {
             NodeKind::File => self.darwin_clone_file(cx, from, to, s, vcpu, mem),
             NodeKind::Symlink => {
@@ -915,6 +957,28 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_linux_calls_a_darwin_call_makes_itself_go_by_the_policy() {
+        let mut mounts = crate::fs::MountTable::new();
+        mounts.mount("/", Box::new(crate::fs::TmpFs::new()));
+        let mut k = Kernel::new(Arch::Aarch64, mounts);
+        let mut cx = ServiceCtx::for_test();
+        let mut mem = GuestMemory::new(0x1_0000, 0x1_0000);
+        // No policy: nothing asked.
+        assert_eq!(k.darwin_policy(&mut cx, &[Sysno::Clone], &mut mem), Ok(()));
+        let policy = crate::policy::SyscallPolicy::parse("clone,process_vm_writev:EACCES").unwrap();
+        k.set_syscall_policy(&policy);
+        let calls = [Sysno::Openat, Sysno::ProcessVmReadv];
+        assert_eq!(k.darwin_policy(&mut cx, &calls, &mut mem), Ok(()));
+        // The first refused of them answers.
+        let calls = [Sysno::Openat, Sysno::Clone, Sysno::ProcessVmWritev];
+        let r = k.darwin_policy(&mut cx, &calls, &mut mem);
+        assert_eq!(r, Err(err(Errno::EPERM)));
+        let r = k.darwin_policy(&mut cx, &[Sysno::ProcessVmWritev], &mut mem);
+        assert_eq!(r, Err(err(Errno::EACCES)));
+        assert_eq!(k.denials().len(), 2);
+    }
 
     #[test]
     fn a_linux_device_number_becomes_darwins() {

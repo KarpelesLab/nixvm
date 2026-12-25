@@ -34,6 +34,7 @@ use super::ipc::{Desc, Kmsg, Kobj, Port, Right, disp};
 use super::mig::{Reply, arg, arg64};
 use super::thread_state::{self, Where};
 use super::{Kernel, ServiceCtx};
+use crate::abi::arch::Sysno;
 use crate::kernel::{ProcInfo, RunState};
 use crate::vcpu::{GuestMemory, Vcpu};
 
@@ -447,6 +448,20 @@ impl Kernel {
         };
         // Past its name, a task is only shown to who may reach into it.
         let reach = self.darwin_reaches(cx, &facts);
+        // Reaching into another task is what `process_vm_readv`,
+        // `process_vm_writev` and `ptrace` do on Linux: the embedder's
+        // policy on those has its say (its name and basics aside).
+        if !facts.mine && reach {
+            let calls: &[Sysno] = match id {
+                3405 | 3455 | 3443 | 3450 | 3457 | 3458 => &[],
+                4804 | 4808 | 4815 | 4816 | 4818 | 4820 => &[Sysno::ProcessVmReadv],
+                4802 | 4806 => &[Sysno::ProcessVmWritev],
+                _ => &[Sysno::Ptrace],
+            };
+            if self.darwin_policy(cx, calls, mem).is_err() {
+                return Some(Reply::err(id, KERN_FAILURE));
+            }
+        }
         Some(match id {
             3405 => {
                 // task_info(flavor, count)
@@ -728,6 +743,18 @@ impl Kernel {
         let Some((tgid, _)) = from.filter(|&(_, access)| access >= need) else {
             return Reply::err(id, KERN_INVALID_ARGUMENT);
         };
+        // Another task's pages, read (and, shared to be written, written):
+        // the embedder's policy on `process_vm_readv` (`_writev`) has its say.
+        if tgid != cx.cur.tgid {
+            let calls: &[Sysno] = if looking {
+                &[Sysno::ProcessVmReadv]
+            } else {
+                &[Sysno::ProcessVmReadv, Sysno::ProcessVmWritev]
+            };
+            if self.darwin_policy(cx, calls, mem).is_err() {
+                return Reply::err(id, KERN_FAILURE);
+            }
+        }
         if copy == 0 {
             return self.darwin_vm_remap_shared(cx, req, tgid, vcpu, mem);
         }
@@ -1012,6 +1039,19 @@ impl Kernel {
             1 | 2 | 6 | 8 | 10 | 11 | 12 | 16 | 19 | 21 | 24..=27 | 29..=34 => vec![0; 64],
             _ => return Err(KERN_INVALID_ARGUMENT),
         })
+    }
+
+    /// Whether thread `tid` is another process's (whose registers and state
+    /// a `thread_act` routine reaches into as `ptrace` would).
+    pub(super) fn darwin_thread_foreign(&self, cx: &ServiceCtx, tid: i32) -> bool {
+        tid != cx.cur.pid && {
+            let sh = self.shared.lock().unwrap();
+            sh.procs
+                .iter()
+                .flatten()
+                .find(|p| p.info.pid == tid)
+                .is_some_and(|p| p.info.tgid != cx.cur.tgid)
+        }
     }
 
     /// A `thread_act` routine sent to a port of thread `tid`: `None` if
