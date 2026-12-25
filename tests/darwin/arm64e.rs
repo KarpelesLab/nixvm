@@ -499,8 +499,7 @@ fn on_both(root: &Path, argv: &[&str]) -> String {
 /// [`super::a_macos_root_runs_echo`]) say on rsemu's core what they say on
 /// the host's CPU: arithmetic in integers and floating point, the SHA and
 /// AES instructions (`openssl`), compression, sorting and searching, three
-/// more shells, the process table. (None of these needs `CASP` or
-/// `DC ZVA`, which rsemu's core lacks: see the ignored tests below.)
+/// more shells, the process table.
 #[test]
 fn rsemu_and_the_host_cpu_agree_on_a_macos_root() {
     let Some(root) = std::env::var_os("NIXVM_DARWIN_ROOT") else {
@@ -614,49 +613,41 @@ fn rsemu_and_the_host_cpu_agree_on_signals_and_processes() {
     }
 }
 
-// The real-root tests rsemu's core doesn't pass yet, to run with
-// `--ignored` when it may: what stops each is in its reason.
+// The real-root tests on rsemu's core.
 
 /// [`super::a_macos_root_runs_dispatch_tools`] on the software CPU.
 #[test]
-#[ignore = "rsemu's AArch64 core has no CASP (sw_vers, date, plutil)"]
 fn rsemu_runs_dispatch_tools_on_a_macos_root() {
     on_rsemu(super::a_macos_root_runs_dispatch_tools);
 }
 
 /// [`super::threads_and_dispatch_run_on_a_macos_root`] on the software CPU.
 #[test]
-#[ignore = "rsemu's AArch64 core has no CASP (libpthread's read/write locks)"]
 fn rsemu_runs_threads_and_dispatch_on_a_macos_root() {
     on_rsemu(super::threads_and_dispatch_run_on_a_macos_root);
 }
 
 /// [`super::a_macos_root_runs_file_tools`] on the software CPU.
 #[test]
-#[ignore = "rsemu's AArch64 core has no CASP (mount, ls -l, tar)"]
 fn rsemu_runs_file_tools_on_a_macos_root() {
     on_rsemu(super::a_macos_root_runs_file_tools);
 }
 
 /// [`super::a_macos_root_lists_processes`] on the software CPU.
 #[test]
-#[ignore = "rsemu's AArch64 core has no CASP (zsh)"]
 fn rsemu_lists_processes_on_a_macos_root() {
     on_rsemu(super::a_macos_root_lists_processes);
 }
 
 /// [`super::a_macos_root_runs_the_command_line_tools`] on the software CPU.
 #[test]
-#[ignore = "rsemu's AArch64 core has no CASP (the xcrun shims)"]
 fn rsemu_runs_the_command_line_tools_on_a_macos_root() {
     on_rsemu(super::a_macos_root_runs_the_command_line_tools);
 }
 
 /// [`super::signals_and_processes_run_on_a_macos_root`] on the software
-/// CPU. (All of it but `netsrc.c` passes:
-/// [`rsemu_and_the_host_cpu_agree_on_signals_and_processes`].)
+/// CPU.
 #[test]
-#[ignore = "rsemu's AArch64 core has no CASP (netsrc.c: getaddrinfo of a name no resolver answers)"]
 fn rsemu_runs_signals_and_processes_on_a_macos_root() {
     on_rsemu(super::signals_and_processes_run_on_a_macos_root);
 }

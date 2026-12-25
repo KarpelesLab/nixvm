@@ -2166,42 +2166,6 @@ fn host_has(feature: &str) -> bool {
     }
 }
 
-/// Only known differences in the default sample, against Rosetta or (with
-/// `native`) this host's CPU. Custom and strict comparisons keep reporting
-/// the raw mismatches.
-fn known_rsemu_difference(case: &Case, diffs: &[String], native: bool) -> bool {
-    let Some(diff) = diffs.first() else {
-        return false;
-    };
-    let only = diffs.len() == 1;
-    match case.code.as_slice() {
-        // rsemu/rsemu#266: FRSTOR keeps the control word's reserved bits.
-        [0x40, 0xdd, 0x23] => only && diff == "fcw 39f5 vs 1975",
-        // Undefined 16-bit BSWAP (real CPUs and Rosetta clear the low word
-        // and keep the rest; rsemu swaps the low 32 bits).
-        [0x66, 0x41, 0x0f, 0xc8] => only && diff.starts_with("r8 "),
-        [0x66, 0x0f, 0xca] => only && diff.starts_with("rdx "),
-        [0x66, 0x0f, 0xcd] => only && diff.starts_with("rbp "),
-        [0x66, 0x40, 0x0f, 0xce] => only && diff.starts_with("rsi "),
-        // Undefined SHRD with a count above the operand width: the result,
-        // and on real CPUs the flags.
-        [0x66, 0x0f, 0xac, 0xdd, 0x92] => diffs
-            .iter()
-            .all(|d| d.starts_with("rbp ") || (native && d.starts_with("rflags "))),
-        // Only real CPUs fault on a misaligned 16-byte memory operand of a
-        // legacy SSE instruction: Rosetta doesn't (see `known_differences`),
-        // and rsemu only does for the aligned moves.
-        _ => {
-            native
-                && only
-                && diff == "signal interp=0 hw=11"
-                && case.spec.vex.is_none()
-                && case.spec.cat == Cat::Sse
-                && modrm_of(case).is_some_and(|m| m >> 6 != 3)
-        }
-    }
-}
-
 #[test]
 fn interpreter_matches_real_x86() {
     let Some(mut oracle) = Oracle::start() else {
@@ -2251,14 +2215,6 @@ fn interpreter_matches_real_x86() {
                 .collect()
         })
         .collect();
-    let default_sample = !report
-        && cases == 3000
-        && seed == 1
-        && only.is_empty()
-        && fixed.is_empty()
-        && std::env::var_os("NIXVM_DIFF_STRICT").is_none();
-    let native = native_oracle();
-    let mut known = 0;
     for case_no in 0..cases {
         let spec = rng.pick(&chosen);
         let mut case = gen_case(&mut rng, spec, oracle.insn_addr);
@@ -2303,10 +2259,6 @@ fn interpreter_matches_real_x86() {
         };
         *signals.entry(hw.signo).or_insert(0u64) += 1;
         let diffs = compare(&case, out, &sw, &sw_data, &hw, ign);
-        if default_sample && known_rsemu_difference(&case, &diffs, native) {
-            known += 1;
-            continue;
-        }
         if !diffs.is_empty() {
             total_bad += 1;
             let e = groups.entry(group_key(&case)).or_insert((0, Vec::new()));
@@ -2356,7 +2308,7 @@ fn interpreter_matches_real_x86() {
     }
     println!(
         "{total_bad} of {cases} cases mismatched ({} groups); oracle crashed on {crashes}; \
-         {known} known rsemu differences; {skipped} skipped as known oracle deviations; outcomes by signal {signals:?}",
+         {skipped} skipped as known oracle deviations; outcomes by signal {signals:?}",
         groups.len()
     );
     assert!(

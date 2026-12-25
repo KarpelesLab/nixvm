@@ -7,9 +7,8 @@
 //! stores (`lda`, `stl`, `ldaex`, `stlex`) and scalar floating-point additions
 //! (`vsel`, `vrint*`, `vmaxnm`, `vcvta`...) — what an armhf (and, as a
 //! superset, armv6) userland runs on, and what Linux/arm64 shows a 32-bit
-//! task. rsemu's A-profile core has neither the Cryptographic Extension (AES,
-//! SHA-1, SHA-2, `vmull.p64`) nor the CRC32 instructions, so `AT_HWCAP2` is
-//! zero and a program that uses them without asking gets `SIGILL`. It runs in
+//! task — with the CRC32 instructions and the Cryptographic Extension (AES,
+//! SHA-1, SHA-256, `vmull.p64`), which `AT_HWCAP2` names. It runs in
 //! User mode with the level-3 exit mask armed (`SVC`, aborts, Undefined
 //! Instruction, `BKPT`), so it never vectors.
 //!
@@ -596,11 +595,21 @@ impl std::fmt::Debug for A32 {
     }
 }
 
+/// The core a 32-bit task runs on, as built: the Cortex-A53 in AArch32
+/// state with Advanced SIMD and the Cryptographic Extension, whose
+/// [`Arm::features`] are what `AT_HWCAP2` names
+/// ([`crate::loader::compat_hwcaps`]).
+pub(super) fn part() -> Arm {
+    Arm::new(Config::CORTEX_A53_A32_SIMD)
+        .with_crypto(true)
+        .expect("the Advanced SIMD part takes the Cryptographic Extension")
+}
+
 impl A32 {
     /// A core in User mode, its registers zero, the VFP unit on; it gets
     /// its memory at [`A32::bind`].
     pub(super) fn new(pools: Arc<Pools>, engine: Engine) -> Self {
-        let cpu = Arm::new(Config::CORTEX_A53_A32_SIMD);
+        let cpu = part();
         #[cfg(feature = "rsemu-jit")]
         let cpu = cpu.with_engine(match engine {
             Engine::Interp => rsemu_cpu_arm::aprofile::Engine::Interp,

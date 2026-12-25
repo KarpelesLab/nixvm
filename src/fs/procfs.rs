@@ -2969,11 +2969,11 @@ mod tests {
         let line = text.lines().find(|l| l.starts_with("Features")).unwrap();
         assert_eq!(
             line,
-            "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt evtstrm"
+            "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt evtstrm \
+             aes pmull sha1 sha2 crc32"
         );
-        // What rsemu's A-profile core doesn't have: the Cryptographic
-        // Extension, CRC32, LPAE.
-        assert!(!line.contains("aes") && !line.contains("crc32") && !line.contains("lpae"));
+        // What rsemu's A-profile core doesn't have: LPAE.
+        assert!(!line.contains("lpae"));
     }
 
     /// The arm64 `Features` line names exactly the `AT_HWCAP`/`AT_HWCAP2`

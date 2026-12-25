@@ -159,10 +159,14 @@ const HWCAP_ARM32: u64 = (1 << 1) // HALF
     | (1 << 18)  // IDIVT
     | (1 << 21); // EVTSTRM
 
-/// No 32-bit ARM `HWCAP2` features (`AES`, `PMULL`, `SHA1`, `SHA2`, `CRC32`,
-/// `SB`, `SSBS`): rsemu's A-profile core has neither the Cryptographic
-/// Extension nor the CRC32 instructions.
-const HWCAP2_ARM32: u64 = 0;
+/// The 32-bit ARM `HWCAP2` features: the Cryptographic Extension and the
+/// CRC32 instructions, which rsemu's A-profile core runs as the Cortex-A53
+/// arm64 shows a 32-bit task as (`ID_ISAR5`). Not `SB` or `SSBS`.
+const HWCAP2_ARM32: u64 = (1 << 0) // AES
+    | (1 << 1) // PMULL
+    | (1 << 2) // SHA1
+    | (1 << 3) // SHA2
+    | (1 << 4); // CRC32
 
 /// The initial thread's stack *reservation* (its growth limit), clamped so a
 /// small test address space still leaves room for the image. Deliberately
@@ -1016,8 +1020,8 @@ pub const fn hwcaps(arch: crate::abi::Arch, cpu: &CpuFeatures) -> (u64, u64) {
 /// [`hwcaps`] for a 32-bit program, and its `AT_PLATFORM`: an i386 one has
 /// the x86-64 CPUID word and `i686`, an ARM one arm64's `compat_elf_hwcap`
 /// and `v8l` (its `/proc/cpuinfo` lists the 32-bit names: `half thumb
-/// fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt evtstrm`, on an
-/// ARMv8 CPU).
+/// fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt evtstrm aes pmull
+/// sha1 sha2 crc32`, on an ARMv8 CPU with the Cryptographic Extension).
 #[must_use]
 pub const fn compat_hwcaps(abi: Abi32) -> (u64, u64, &'static str) {
     match abi {
@@ -1888,7 +1892,7 @@ mod tests {
         assert_eq!(get(AT_HWCAP), Some(compat_hwcaps(Abi32::Arm).0));
         assert_ne!(get(AT_HWCAP).unwrap() & (1 << 12), 0, "NEON");
         assert_eq!(get(AT_HWCAP).unwrap() & (1 << 20), 0, "no LPAE");
-        assert_eq!(get(AT_HWCAP2), Some(0));
+        assert_eq!(get(AT_HWCAP2), Some(0x1f), "aes pmull sha1 sha2 crc32");
         assert_eq!(get(AT_PAGESZ), Some(PAGE_SIZE));
         assert_eq!(get(AT_PHENT), Some(32));
         assert_eq!(get(AT_ENTRY), Some(img.entry));

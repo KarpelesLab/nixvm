@@ -927,9 +927,11 @@ calls, signal frames, `[vectors]` kuser helpers and `uname -m` of `armv8l`.
 The A-profile core of [rsemu-cpu-arm](https://crates.io/crates/rsemu-cpu-arm)
 models a Cortex-A53 in AArch32 state: ARMv8-A's ARM and Thumb-2 instruction
 sets with NEON (Advanced SIMD), VFPv4-D32, integer divide, the load-acquire /
-store-release forms (`lda`, `stl`, `ldaex`, `stlex`) and ARMv8's scalar
-floating-point additions. `/proc/cpuinfo` and `AT_HWCAP` say so (`neon`,
-`vfpv4`, `idiva`, `idivt`; `CPU architecture: 8`). Every build includes this
+store-release forms (`lda`, `stl`, `ldaex`, `stlex`), ARMv8's scalar
+floating-point additions, the CRC32 instructions and the Cryptographic
+Extension (AES, SHA-1, SHA-256, `vmull.p64`). `/proc/cpuinfo`, `AT_HWCAP`
+and `AT_HWCAP2` say so (`neon`, `vfpv4`, `idiva`, `idivt`, `aes`, `pmull`,
+`sha1`, `sha2`, `crc32`; `CPU architecture: 8`). Every build includes this
 core.
 
 - A 32-bit ARM PID 1 or a `linux/arm` image automatically selects rsemu
@@ -937,16 +939,15 @@ core.
 - The VM chooses its backend once. If an AArch64 program will launch
   32-bit ARM programs later, start it with `NIXVM_INTERP=1` on HVF hosts.
   HVF returns `ENOEXEC` for these programs.
-- **Not supported**: the ARMv8 Cryptographic Extension (AES, SHA-1, SHA-2,
-  `vmull.p64`), the CRC32 instructions and half-precision arithmetic.
-  `AT_HWCAP2` offers none of them, so programs that probe for them
-  (OpenSSL, nettle, zlib) take their NEON or scalar paths; a program that
-  uses them without asking gets `SIGILL`.
+- **Not supported**: half-precision arithmetic, which `AT_HWCAP` doesn't
+  offer (`fphp`, `asimdhp`).
 - rsemu interprets every instruction, so a 32-bit ARM guest runs at
   interpreter speed (30 to 50 million instructions a second: about 1 MB/s
   of SHA-256, 1 to 2 MB/s out of `gzip -d`), without hardware acceleration
   even on an arm64 host. Its translating engine (`NIXVM_JIT`, above)
-  doesn't cover Thumb-2, which is what an armhf userland is made of.
+  covers Thumb-2, which is what an armhf userland is made of: busybox's
+  `sha256sum` and `gzip` take a third to a quarter of the time with it,
+  and code that runs only a few times takes longer.
   [docs/rsemu-parity.md](docs/rsemu-parity.md#speed) has the measurements,
   Debian's `apt` among them: `apt-get install build-essential` completes,
   in tens of minutes.

@@ -717,7 +717,7 @@ fn atomic_adds(pools: aarch32::Pools, adds: u64) {
 /// 40       1: ldaex r5,[r1]; add r5,r5,#1; stlex r6,r5,[r1]; cmp r6,#0
 /// 50          bne 1b; vmov.f64 d0,#1.5; vrinta.f64 d1,d0
 /// 5c          vcvt.s32.f64 s4,d1; vmov r7,s4; vfma.f64 d1,d0,d0; svc #0
-/// 6c missing: crc32b r0,r0,r1; aese.8 q0,q1; sha256h.32 q0,q1,q2
+/// 6c (unrun): crc32b r0,r0,r1; aese.8 q0,q1; sha256h.32 q0,q1,q2
 /// 78          vmull.p64 q0,d1,d2
 /// ```
 const V8_PROG: [u32; 31] = [
@@ -800,19 +800,88 @@ fn the_armv8_aarch32_additions_run() {
     assert_eq!(d1, 4.25, "vfma");
 }
 
-/// What rsemu's A-profile core lacks of ARMv8's AArch32: CRC32 and the
-/// Cryptographic Extension. `AT_HWCAP2` names none of them
-/// (`loader::compat_hwcaps`); once the core runs one of these, it should.
-#[test]
-fn crc32_and_the_crypto_extension_are_undefined() {
-    for at in [0x46c, 0x470, 0x474, 0x478] {
-        let (mut mem, mut vcpu) = guest(at);
-        assert_eq!(
-            run(&mut *vcpu, &mut mem),
-            Exit::IllegalInstruction { pc: CODE + at },
-            "the instruction at {at:#x}"
-        );
+/// ARMv8's CRC32 and the Cryptographic Extension, at [`CRYPTO`]:
+///
+/// ```text
+/// 00 movw r1,#0; movt r1,#2; mvn r0,#0; mov r9,#0
+/// 10 crc32b r2,r0,r1; crc32cw r3,r0,r1
+/// 18 vmov.i8 q0,#0; vmov.i8 q1,#0; aese.8 q0,q1; vmov r4,s0
+/// 28 vmov.i8 q0,#0; aesd.8 q0,q1; vmov r5,s0
+/// 34 vmov s4,r1; sha1h.32 q0,q1; vmov r6,s0
+/// 40 mov r7,#3; vmov d1,r7,r9; vmov d2,r7,r9; vmull.p64 q0,d1,d2
+/// 50 vmov r7,r8,d0; sha256h.32 q0,q1,q2; svc #0
+/// ```
+const CRYPTO_PROG: [u32; 23] = [
+    0xe300_1000,
+    0xe340_1002,
+    0xe3e0_0000,
+    0xe3a0_9000,
+    0xe100_2041,
+    0xe140_3241,
+    0xf280_0e50,
+    0xf280_2e50,
+    0xf3b0_0302,
+    0xee10_4a10,
+    0xf280_0e50,
+    0xf3b0_0342,
+    0xee10_5a10,
+    0xee02_1a10,
+    0xf3b9_02c2,
+    0xee10_6a10,
+    0xe3a0_7003,
+    0xec49_7b11,
+    0xec49_7b12,
+    0xf2a1_0e02,
+    0xec58_7b10,
+    0xf302_0c44,
+    0xef00_0000,
+];
+const CRYPTO: u64 = CODE + 0xc00;
+
+/// The CRC-32 step of `CRC32*`/`CRC32C*`: the reflected `poly`, no
+/// inversion, over `bytes`.
+fn crc(mut acc: u32, bytes: &[u8], poly: u32) -> u32 {
+    for &b in bytes {
+        acc ^= u32::from(b);
+        for _ in 0..8 {
+            acc = if acc & 1 == 1 {
+                acc >> 1 ^ poly
+            } else {
+                acc >> 1
+            };
+        }
     }
+    acc
+}
+
+/// The core runs what `AT_HWCAP2` tells a program of (`aes pmull sha1 sha2
+/// crc32`), with the results those instructions have.
+#[test]
+fn crc32_and_the_crypto_extension_run_as_told() {
+    let f = aarch32::part().features();
+    let told = [f.aes, f.pmull, f.sha1, f.sha2, f.crc32]
+        .iter()
+        .enumerate()
+        .fold(0, |w, (bit, &on)| w | u64::from(on) << bit);
+    assert_eq!(told, crate::loader::compat_hwcaps(crate::abi::Abi32::Arm).1);
+
+    let (mut mem, mut vcpu) = guest(0);
+    let code: Vec<u8> = CRYPTO_PROG.iter().flat_map(|w| w.to_le_bytes()).collect();
+    mem.write_init(CRYPTO, &code).unwrap();
+    vcpu.reset(CRYPTO, STACK);
+    assert!(vcpu.set_aarch32(true));
+    assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+    let r = |i| vcpu.reg(i) as u32;
+    assert_eq!(r(2), crc(!0, &[0], 0xEDB8_8320), "crc32b");
+    assert_eq!(
+        r(3),
+        crc(!0, &DATA.to_le_bytes()[..4], 0x82F6_3B78),
+        "crc32cw"
+    );
+    assert_eq!(r(4), 0x6363_6363, "aese: SubBytes of zero");
+    assert_eq!(r(5), 0x5252_5252, "aesd: InvSubBytes of zero");
+    assert_eq!(r(6), (DATA as u32).rotate_left(30), "sha1h");
+    assert_eq!((r(7), r(8)), (5, 0), "vmull.p64: 3 times 3, no carries");
 }
 
 /// The programs behave the same when their frames are above the pool's RAM
@@ -848,7 +917,6 @@ fn frames_above_the_ram_mapping_go_through_the_high_window() {
 /// (`MRC p15, 0, r0, c0, c0, 0`, which only privileged code can run).
 #[test]
 fn the_midr_is_the_cores() {
-    use rsemu_cpu_arm::aprofile::{Arm, Config};
-    let cpu = Arm::new(Config::CORTEX_A53_A32_SIMD);
+    let cpu = aarch32::part();
     assert_eq!(cpu.cp15v7().map(|cp| cp.midr()), Some(aarch32::MIDR));
 }

@@ -52,28 +52,16 @@ compare-exchange.
 | Guest | Model | Not offered |
 | --- | --- | --- |
 | x86-64, i386 | x86-64-v3 (rsemu's largest preset), with `RDTSCP`, `RDRAND` and FSGSBASE: a program reads and writes its FS and GS bases itself (below) | a time-stamp counter the cores share: each core's `RDTSC` counts its own work, so no vDSO or commpage clock reads it |
-| AArch64 | `Config::max()`, pointer authentication included (FEAT_PAuth with QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE): a Linux program is told of `paca` and `pacg` and has keys, a Darwin arm64e task its own. `DC ZVA` zeroes 64-byte blocks, as `DCZID_EL0` says | FEAT_LSE: the core has all of it but the `CASP` family, so a Linux guest is told of none (below) |
-| AArch32 | Cortex-A53 in AArch32 state with Advanced SIMD (`Config::CORTEX_A53_A32_SIMD`): ARMv8 A32 and T32, NEON, VFPv4, integer divide, `lda`/`stl`/`ldaex`/`stlex`, ARMv8 scalar FP | the Cryptographic Extension, CRC32, half-precision arithmetic, LPAE (rsemu has none of them) |
+| AArch64 | `Config::max()`, pointer authentication included (FEAT_PAuth with QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE): a Linux program is told of `paca` and `pacg` and has keys, a Darwin arm64e task its own. `DC ZVA` zeroes 64-byte blocks, as `DCZID_EL0` says; FEAT_LSE, the `CASP` family included (since rsemu-cpu-arm 0.4.18) | |
+| AArch32 | Cortex-A53 in AArch32 state with Advanced SIMD and the Cryptographic Extension (`Config::CORTEX_A53_A32_SIMD`, `Arm::with_crypto`): ARMv8 A32 and T32, NEON, VFPv4, integer divide, `lda`/`stl`/`ldaex`/`stlex`, ARMv8 scalar FP, CRC32, AES, SHA-1, SHA-256 and `vmull.p64` (`aes pmull sha1 sha2 crc32` in `AT_HWCAP2`, since rsemu-cpu-arm 0.4.18) | half-precision arithmetic, LPAE (rsemu has neither) |
 
-**FEAT_LSE is not told** to Linux guests on the AArch64 core. Its
-`ID_AA64ISAR0_EL1.Atomic` says 2, and `LDADD`, `SWP`, `CAS` and the rest
-run, but `CASP`, `CASPA`, `CASPL` and `CASPAL` are undefined (rsemu-cpu-arm
-0.4.17): libatomic's 16-byte compare-and-swap picks `caspal` when
-`AT_HWCAP` says `atomics`, and took `SIGILL`. So the backend asks the
-core's own decoder for `CASP` (`lse_is_whole`, `src/vcpu/rsemu/mod.rs`)
-and, while it has none, clears `Atomic` in what a guest is told: no
-`atomics` in `AT_HWCAP` or `/proc/cpuinfo`, 0 in the `ID_AA64ISAR0_EL1` an
-EL0 `mrs` reads. Programs then use load-exclusive loops, which the core
-has; the other LSE instructions still run for one that uses them without
-asking. The portable CPU model (`NIXVM_CPU=baseline`) has no LSE either,
-for the same reason: a snapshot of a guest told of it (an HVF guest's, or
-one from a nixvm that said so) is refused on rsemu by name
-(`ID_AA64ISAR0_EL1.Atomic = 2 (have 0)`) and restores on HVF. The day the
-core decodes `CASP` the backend tells of LSE again by itself, and a test
-says so (`a_core_without_casp_is_not_told_of_as_one_with_lse`). Darwin is
-another matter: `hw.optional.arm.FEAT_LSE` stays 1, since Apple's
-libraries use `casp` without asking and no arm64 Mac lacks it
-(docs/darwin.md).
+**FEAT_LSE** is told to Linux guests on the AArch64 core (`atomics` in
+`AT_HWCAP`, `Atomic` = 2 in `ID_AA64ISAR0_EL1`), and is in the portable
+CPU model (`NIXVM_CPU=baseline`). From rsemu-cpu-arm 0.4.17's tests until
+0.4.18 it was in neither: that core decoded every LSE instruction but the
+`CASP` family, which libatomic's 16-byte compare-and-swap picks when told
+of `atomics`. A snapshot taken with that portable model restores on this
+one (it asks for less).
 
 **`DC ZVA`** is the core's since rsemu-cpu-arm 0.4.17, allowed at EL0 by
 `SCTLR_EL1.DZE` as Linux and XNU allow it. `DCZID_EL0` reads 4: 64-byte
@@ -159,19 +147,12 @@ from the arm64 image) took about a quarter longer with keys than told of
 the portable CPU. `NIXVM_CPU=baseline` runs a guest without; Alpine's
 programs sign nothing and run as before.
 
-What a real macOS userland still wants of the core (rsemu-cpu-arm 0.4.17),
-found running a Mac's own on it:
-
-- **`CASP`, `CASPA`, `CASPL`, `CASPAL`** (`0 sz 001000 0 L 1 Rs o0 11111 Rn
-  Rt`: mask `0xBFA07C00`, value `0x08207C00`) are undefined, while
-  `ID_AA64ISAR0_EL1.Atomic` says FEAT_LSE. libpthread's read/write locks
-  and libdispatch use the 64-bit pair form (`casp x0, x1, x2, x3, [x27]`,
-  `0x48207F62`; `casp x24, x25, x0, x1, [x22]`, `0x48387EC0`): `sw_vers`,
-  `plutil`, `mount`, `tar` and the `xcrun` shims stop at the first, `date`,
-  `ls -l` and `zsh` at the second.
-
-`DC ZVA`, which stopped `perl`, `gzip`, `du` and `unzip` in libplatform's
-`bzero`, is there since 0.4.17: they run.
+Two instructions a real macOS userland uses were missing from the core
+until they came, found running a Mac's own on it: `DC ZVA` (rsemu-cpu-arm
+0.4.17), which stopped `perl`, `gzip`, `du` and `unzip` in libplatform's
+`bzero`, and the `CASP` family (0.4.18), with which libpthread's read/write
+locks and libdispatch stopped `sw_vers`, `date`, `plutil`, `mount`,
+`ls -l`, `zsh`, `tar` and the `xcrun` shims. All of them run.
 
 ### Speed
 
@@ -191,8 +172,10 @@ loops that load and store, 170 to 210 ns a system call.
 
 #### 32-bit ARM userlands (nixvm issue #39)
 
-An armhf userland (Debian's, Alpine's) is Thumb-2 code, and all of it runs
-on the A-profile interpreter: at 53 million instructions a second for a
+An armhf userland (Debian's, Alpine's) is Thumb-2 code, and by default all
+of it runs on the A-profile interpreter (the translating engine covers
+Thumb-2 since rsemu-cpu-arm 0.4.19: "Translating engines" below; what
+follows was measured with 0.4.17): at 53 million instructions a second for a
 loop of loads, stores and adds, about 45 for OpenSSL's integer SHA-256 and
 about 30 for its NEON one, on this host when it is quiet (instructions
 counted by stepping, times from the guest runs).
@@ -379,15 +362,24 @@ the builds taking turns):
 | armv7, Thumb-2: the loop on registers | 5.5 to 7.1 | 6.0 to 6.8 |
 | armv7: busybox `sha256sum`, `gzip -dc`, `unxz -c` (Thumb-2) | 11.1 to 12.7, 31.2 to 32.6, 68.7 to 70.1 | 12.2 to 14.1, 34.9 to 37.2, 71.8 to 85.4 |
 
-- **AArch32 gains nothing for an armhf userland.** rsemu-cpu-arm 0.4.17's
-  A-profile engine translates no Thumb code on a part with Thumb-2 (the
-  Cortex-A53 preset; on the bare core its counters read `translated: 0,
-  interpreted: 380000075` after the Thumb-2 loop), and ARM-state blocks
-  hold registers only, so every load and store ends one (for the
-  ARM-state loop of 20 million trips: 12 blocks, entered 40 million times,
-  200 million instructions run in them and 160 million interpreted): the
-  ARM-state loops gain 1.1 to 1.8 times. Thumb-2 code takes up to 15 %
-  longer with the engine than without.
+- **AArch32 gains on long-running Thumb-2 code since rsemu-cpu-arm 0.4.19**,
+  which translates Thumb-2 blocks (0.4.20 keeps loads, stores, multiplies,
+  table branches and PC writes in them). With 0.4.17 the engine translated
+  no Thumb code on a part with Thumb-2 and Thumb-2 code took up to 15 %
+  longer with it than without. `tests/arm32.rs`'s `armv7_speed` (Alpine's
+  busybox, release build, x86-64 Linux host, three runs each; the
+  interpreter's times are the same with 0.4.17 and 0.4.21):
+
+  | busybox in an armv7 guest | interpreter | `NIXVM_JIT=1`, arm 0.4.17 | `NIXVM_JIT=1`, arm 0.4.21 |
+  | --- | --- | --- | --- |
+  | `sha256sum` of 8 MiB | 20.4 to 23.6 | 21.9 to 23.2 | 5.8 to 6.7 |
+  | `gzip -1` and `gunzip` of four busybox binaries | 32.7 to 35.9 | 32.3 to 34.1 | 11.6 to 13.2 |
+  | `awk` adds 20 000 numbers | 3.3 | 3.2 to 3.4 | 7.6 to 8.1 |
+  | start a shell | 0.02 | 0.02 | 0.03 to 0.05 |
+
+  Hashing and compressing gain three to four times; the `awk` loop, which
+  runs much code a few times each, takes more than twice as long, as code
+  that runs once does on the other engines (below).
 - **AArch64 and x86-64 gain on code that runs for long** (three to
   thirteen times on aarch64, one and a half to seven on x86-64), **and
   lose on processes that don't**: a core starts with an empty cache, a
@@ -464,15 +456,15 @@ NIXVM_JIT=1 cargo test --features images,rsemu-jit --test arm32
 ```
 
 The x86 and AArch64 differential tests compare instructions with Rosetta
-and native Apple silicon respectively. The AArch64 test has no known
-differences left. The x86 test counts its known differences separately;
-set `NIXVM_DIFF_STRICT=1` to fail on those too. On Linux x86-64,
+and native Apple silicon respectively. Neither has known differences left
+in its default sample (the x86 one's went with rsemu-cpu-x86 0.4.9); a
+larger one still finds some (`NIXVM_X86_DIFF_CASES`, below). On Linux x86-64,
 `NIXVM_X86_DIFF_ORACLE=native` selects native execution: what the host's
 CPU has beyond the x86-64-v3 model (SSE4a, an `XCR0` with AVX-512) is
 skipped, and implementation-defined results can differ.
 
 ```sh
-NIXVM_DIFF_STRICT=1 cargo test --test aarch64_diff --test x86_diff --no-fail-fast -- --nocapture
+cargo test --test aarch64_diff --test x86_diff --no-fail-fast -- --nocapture
 NIXVM_X86_DIFF_ORACLE=native cargo test --test x86_diff -- --nocapture
 cargo test --release --lib rsemu::parity::speed -- --ignored --nocapture
 ```
@@ -487,22 +479,20 @@ cargo test --release --lib rsemu::parity::speed -- --ignored --nocapture
 | ARM input denormal flag | [#263](https://github.com/rsemu/rsemu/issues/263) fixed in arm 0.4.16 |
 | x87 rounding flag | [#266](https://github.com/rsemu/rsemu/issues/266): `C1` fixed in x86 0.4.7. `FRSTOR` still keeps the control word's reserved bits (`40 DD 23` loads `39F5`, a CPU `1975`). |
 | A64 `DC ZVA` | in arm 0.4.17 (`SCTLR_EL1.DZE`, `DCZID_EL0` = 4) |
-| A64 `CASP` family undefined | [#329](https://github.com/rsemu/rsemu/issues/329) open (arm 0.4.17). nixvm tells Linux guests of no LSE meanwhile. |
-| AArch32 CRC32 and Cryptographic Extension undefined | [#330](https://github.com/rsemu/rsemu/issues/330) open (arm 0.4.17). `AT_HWCAP2` stays zero for 32-bit ARM programs. |
-| x86 time-stamp counter shared by a VM's cores, or supplied by the embedder | [#331](https://github.com/rsemu/rsemu/issues/331) open (x86 0.4.8) |
-| x86 differences from a CPU: misaligned SSE operands, `FRSTOR`'s reserved bits, 16-bit `BSWAP`, over-wide `SHRD` | [#332](https://github.com/rsemu/rsemu/issues/332) open (x86 0.4.8) |
-| armhf userlands are Thumb-2 and run on the interpreter | [#333](https://github.com/rsemu/rsemu/issues/333) open (arm 0.4.17): nixvm issue #39's. The measurements are under "Speed" and "Translating engines" above. |
+| A64 `CASP` family undefined | [#329](https://github.com/rsemu/rsemu/issues/329) fixed in arm 0.4.18. Linux guests are told of LSE again. |
+| AArch32 CRC32 and Cryptographic Extension undefined | [#330](https://github.com/rsemu/rsemu/issues/330) fixed in arm 0.4.18 (`Arm::with_crypto`). `AT_HWCAP2` names them. |
+| x86 time-stamp counter shared by a VM's cores, or supplied by the embedder | [#331](https://github.com/rsemu/rsemu/issues/331) in x86 0.4.9 (`X86::attach_tsc`); nixvm attaches none yet (Known gaps). |
+| x86 differences from a CPU: misaligned SSE operands, `FRSTOR`'s reserved bits, 16-bit `BSWAP`, over-wide `SHRD` | [#332](https://github.com/rsemu/rsemu/issues/332) fixed in x86 0.4.9 |
+| armhf userlands are Thumb-2 and run on the interpreter | [#333](https://github.com/rsemu/rsemu/issues/333): Thumb-2 blocks translate since arm 0.4.19, with loads, stores, multiplies, table branches and PC writes since 0.4.20. nixvm issue #39's. The measurements are under "Speed" and "Translating engines" above. |
 
-### Known gaps (x86 0.4.8, arm 0.4.17, core 0.2.11)
+### Known gaps (x86 0.4.9, arm 0.4.21, core 0.2.13)
 
 | Area | What differs |
 | --- | --- |
-| A64 `CASP` | `CASP`, `CASPA`, `CASPL`, `CASPAL` (value `0x08207C00` under mask `0xBFA07C00`; `0x48207F62`, `casp x0, x1, x2, x3, [x27]`; `0x4868FC02`, `caspal x8, x9, x2, x3, [x0]`) are undefined though `Features::lse` and `Config::id_aa64isar0()` say `Atomic` = 2. nixvm tells Linux guests of no LSE meanwhile; a Mac's own libraries need the instruction. [#329](https://github.com/rsemu/rsemu/issues/329). |
-| x86 time-stamp counter | `RDTSC`, `RDTSCP` and `IA32_TSC` read the core's own count of the work it has done (`X86::set_cycles` is the only handle): the cores of one VM disagree and none follows the guest's clock, so the Linux vDSO's and Darwin's commpage clocks can't read it (the commpage's is `clock=coarse` on rsemu, `clock=tsc` on KVM). A counter the embedder supplies, or one base shared by a VM's cores with a rate, would lift it. [#331](https://github.com/rsemu/rsemu/issues/331). |
-| Misaligned SSE operands | A legacy SSE instruction with a misaligned 16-byte memory operand raises `#GP` on a CPU; rsemu only checks the aligned moves (`0F 54 95 69 00 00 00`, `ANDPS xmm2, [rbp+0x69]`, runs). Rosetta doesn't check either, so only the native oracle shows it. [#332](https://github.com/rsemu/rsemu/issues/332). |
-| Undefined x86 results | 16-bit `BSWAP` (`66 0F C8+r`: CPUs and Rosetta clear the low word, rsemu swaps the low 32 bits) and `SHRD` with a count above the operand width. [#332](https://github.com/rsemu/rsemu/issues/332), with `FRSTOR`'s reserved bits. |
-| AArch32 extensions | No Cryptographic Extension (`aese`, `sha256h`, `vmull.p64`...), CRC32 (`crc32b`...) or half-precision arithmetic in the A-profile core; `AT_HWCAP2` is zero for 32-bit ARM programs. [#330](https://github.com/rsemu/rsemu/issues/330). |
+| x86 time-stamp counter | `RDTSC`, `RDTSCP` and `IA32_TSC` read the core's own count of the work it has done: the cores of one VM disagree and none follows the guest's clock, so the Linux vDSO's and Darwin's commpage clocks can't read it (the commpage's is `clock=coarse` on rsemu, `clock=tsc` on KVM). rsemu-cpu-x86 0.4.9 takes a counter from the embedder, one a VM's cores can share (`X86::attach_tsc`, [#331](https://github.com/rsemu/rsemu/issues/331)); nixvm doesn't attach one yet. |
+| x86 beyond the default sample | 40 000 cases against this host's CPU (`NIXVM_X86_DIFF_CASES=40000 NIXVM_X86_DIFF_ORACLE=native`) mismatch on about 45: `LEA` with a register operand runs where a CPU raises `#UD`; a 32-bit `CMPXCHG` that doesn't match zero-extends its register destination, which a CPU leaves whole; `ENTER` and `LEAVE` fault with another signal; and x87 results some of which are the host's own (the padding of a stored environment, constants rounded otherwise, `FCMOV` and `FUCOMI` of an empty register). Not reported yet. |
+| AArch32 extensions | No half-precision arithmetic in the A-profile core. |
 | AArch32 physical addresses | 32 bits, no LPAE: a pool above 4 GiB needs the high window, where a store-exclusive is not a compare-exchange. A 32-bit ARM program is not told of `lpae` either (arm64 tells every one): the bit promises an `ldrd` and `strd` that are one access, and the core's are two word accesses. |
 | Host-side `CLREX` | Neither ARM core lets the embedder clear the exclusive reservation; nixvm vetoes through the global-monitor seam instead. |
-| A-profile translation | The optional translating engine covers ARM and Thumb-1 integer blocks, ended by every load and store; on a part with Thumb-2 (the Cortex-A53 preset) it translates no Thumb code at all. armhf userlands are Thumb-2 and run on the interpreter, with or without it ("Translating engines" above). [#333](https://github.com/rsemu/rsemu/issues/333). |
+| A-profile translation | The optional translating engine covers ARM and Thumb-2 blocks (rsemu-cpu-arm 0.4.19 and 0.4.20, [#333](https://github.com/rsemu/rsemu/issues/333)); what it gains an armhf userland is under "Translating engines" above. |
 | Code another writer changes | The AArch64 and x86 translating engines keep a block until the core itself stores into its source (the A64 engine compares the guest-physical page of each store): a store by another core or by the embedder is not seen, and neither is `IC IVAU`. nixvm drops a core's blocks when its kernel changed code and when another thread of the process ran; a process that writes code another process runs from shared memory is not covered. A write notification from the address space, or an invalidation an embedder can ask of a core by physical page, would lift it. |

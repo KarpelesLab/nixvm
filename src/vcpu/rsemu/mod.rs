@@ -39,17 +39,14 @@
 //! "Translating engines", has what the engines cover, what they cost and
 //! what is not covered.
 //!
-//! # Exceptions that do not exit
+//! # Exceptions
 //!
-//! rsemu's exit mask covers syscalls, breakpoints and aborts. Anything else a
-//! guest can raise at EL0 — a trapped `WFI`, a trapped system-register access,
-//! an SP alignment fault — is taken to EL1 as on hardware. `VBAR_EL1` points
-//! at nixvm's arm64 vector page (`ctrl::VECTORS_VA`, mapped through
-//! `TTBR1_EL1` by the same tables HVF uses), whose slots are each a lone
-//! `hvc`; rsemu has no EL2, so that `hvc` is UNDEFINED and itself exits as a
-//! fault — at EL1, with `ESR_EL1`/`ELR_EL1`/`FAR_EL1`/`SPSR_EL1` still holding
-//! the original exception. The vcpu reads them, returns the core to EL0 and
-//! reports what the guest did, as the HVF backend does.
+//! The core runs at EL0 only, under rsemu's user exit mask: every
+//! synchronous exception a guest raises leaves it, a `SVC` as a syscall, a
+//! `BRK` as a breakpoint and the rest — an abort, a trapped `WFI`, a trapped
+//! system-register access, an SP alignment fault — as a fault with its
+//! `ESR_EL1` syndrome, which the vcpu reports as the HVF backend reports the
+//! same syndrome. Nothing is vectored to EL1: there is no `VBAR_EL1`.
 //!
 //! # Preemption
 //!
@@ -80,7 +77,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rsemu_core::exec::{Exit as CoreExit, ExitMask, ExitReason, ExitingCore};
 use rsemu_core::sched::Budget;
-use rsemu_cpu_arm::a64::isa::{self, Nzcv};
+use rsemu_cpu_arm::a64::isa::Nzcv;
 use rsemu_cpu_arm::a64::sysreg::{El, SysRegs};
 use rsemu_cpu_arm::a64::{Config, Cpu, pac};
 
@@ -449,34 +446,12 @@ pub(crate) fn features() -> CpuFeatures {
     told(&part())
 }
 
-/// `casp x0, x1, x2, x3, [x27]`: the 64-bit pair form of FEAT_LSE's
-/// compare-and-swap (`0 sz 001000 0 L 1 Rs o0 11111 Rn Rt`), the one a
-/// 16-byte compare-and-swap is made of.
-const CASP: u32 = 0x4820_7F62;
-
-/// Whether a core with `features` has all of FEAT_LSE, the `CASP` family
-/// included: what its own decoder says of [`CASP`].
-fn lse_is_whole(features: isa::Features) -> bool {
-    isa::decode(CASP, features).is_some()
-}
-
 /// What a guest reads of `cfg`: its ID registers, and the hardware
 /// capabilities they stand for.
-///
-/// `ID_AA64ISAR0_EL1.Atomic` says FEAT_LSE, and FEAT_LSE has `CASP`. A core
-/// with the rest of it and no `CASP` is told of as one without: a program
-/// that asks (`HWCAP_ATOMICS`: libgcc's outline atomics, libatomic's 16-byte
-/// compare-and-swap) then uses the exclusives, where told otherwise it would
-/// reach an instruction the core doesn't have. One built for Armv8.1 that
-/// doesn't ask runs its other LSE instructions all the same.
 fn told(cfg: &Config) -> CpuFeatures {
-    let mut isar0 = cfg.id_aa64isar0();
-    if !lse_is_whole(cfg.features) {
-        isar0 &= !(0xf << 20);
-    }
     CpuFeatures {
         id_aa64isar1: cfg.id_aa64isar1(),
-        ..CpuFeatures::new(cfg.midr, cfg.id_aa64pfr0(), isar0)
+        ..CpuFeatures::new(cfg.midr, cfg.id_aa64pfr0(), cfg.id_aa64isar0())
     }
 }
 
@@ -594,8 +569,9 @@ impl RsemuVcpu {
     /// What an exit the core took means to the kernel, or `None` when this
     /// backend dealt with it (an emulated `MRS`) and the guest runs on.
     fn exit_of(&mut self, e: CoreExit, mem: &GuestMemory) -> Option<Exit> {
-        if self.cpu.el() == El::El1 {
-            return self.vectored(mem);
+        if self.cpu.el() != El::El0 {
+            // Nothing a guest program can cause: every exception exits.
+            return Some(Exit::Halt);
         }
         let ec = (e.detail >> 26) & 0x3f;
         let iss = e.detail & 0x1ff_ffff;
@@ -615,22 +591,6 @@ impl RsemuVcpu {
             ExitReason::HALT => Some(Exit::Interrupted),
             _ => Some(Exit::IllegalInstruction { pc: e.pc }),
         }
-    }
-
-    /// The core stopped at EL1: the guest took an exception the exit mask
-    /// doesn't cover, and the vector page's `hvc` (UNDEFINED here) brought
-    /// the core out. Return it to the EL0 context the exception saved and
-    /// report what that exception was.
-    fn vectored(&mut self, mem: &GuestMemory) -> Option<Exit> {
-        let mut regs = self.cpu.sysregs();
-        let (esr, elr, far, spsr) = (regs.esr_el1, regs.elr_el1, regs.far_el1, regs.spsr_el1);
-        if !regs.restore_pstate(spsr) || regs.el != El::El0 {
-            // Not an exception from EL0: nothing a guest program can cause.
-            return Some(Exit::Halt);
-        }
-        self.cpu.set_sysregs(regs);
-        self.cpu.set_pc(elr);
-        self.exception((esr >> 26) & 0x3f, esr & 0x1ff_ffff, far, elr, mem)
     }
 
     /// An EL0 synchronous exception of class `ec` with syndrome `iss`, at
@@ -819,7 +779,6 @@ fn user_state(regs: &mut SysRegs) {
     regs.sctlr = SCTLR_EL1;
     regs.tcr = TCR_EL1;
     regs.mair = MAIR_EL1;
-    regs.vbar_el1 = ctrl::VECTORS_VA;
     regs.cntkctl = CNTKCTL_EL1;
     regs.cntfrq = CNTFRQ;
 }
@@ -1306,10 +1265,10 @@ mod tests {
         );
     }
 
-    /// An exception the exit mask doesn't cover (a trapped `WFI`) is caught at
-    /// the vector page and reported from EL0's state.
+    /// A trapped `WFI` leaves the core as a fault and gives the CPU up, past
+    /// the instruction and still at EL0.
     #[test]
-    fn a_trapped_wfi_is_caught_through_the_vectors() {
+    fn a_trapped_wfi_gives_the_cpu_up() {
         // movz x8, #9; wfi; svc #0
         let (mut mem, mut vcpu) = guest(&[0xD280_0128, 0xD503_207F, SVC]);
         assert_eq!(vcpu.run(&mut mem).unwrap(), Exit::Interrupted);
@@ -1371,42 +1330,39 @@ mod tests {
         assert_eq!(mem.read_u64(DATA + 64).unwrap(), 0xAAAA_AAAA_AAAA_AAAA);
     }
 
-    /// The core has FEAT_LSE but for the `CASP` family (rsemu-cpu-arm
-    /// 0.4.17), so a guest isn't told of LSE: no `Atomic` in the
-    /// `ID_AA64ISAR0_EL1` it reads, no `atomics` hwcap. The single-register
-    /// forms run all the same.
-    ///
-    /// When this fails the core has `CASP`, and guests are told of LSE again
-    /// without anything else changing here. Then: give
-    /// `CpuFeatures::BASELINE` its `Atomic` back (features.rs), un-ignore the
-    /// software-CPU tests of tests/darwin/arm64e.rs that name `CASP`, and
-    /// drop the rows in docs/rsemu-parity.md and docs/darwin.md.
+    /// The core has all of FEAT_LSE, the `CASP` family included, and a guest
+    /// is told so: `Atomic` = 2 in the `ID_AA64ISAR0_EL1` it reads, the
+    /// `atomics` hwcap. `casp` swaps the pair when it matches and reads it
+    /// back either way.
     #[test]
-    fn a_core_without_casp_is_not_told_of_as_one_with_lse() {
-        // movz x27, #DATA>>16, lsl #16; casp x0, x1, x2, x3, [x27]; svc #0
-        let (mut mem, mut vcpu) = guest(&[0xD2A0_005B, CASP, SVC]);
-        assert_eq!(
-            run(&mut *vcpu, &mut mem),
-            Exit::IllegalInstruction { pc: CODE + 4 },
-            "rsemu's AArch64 core has CASP now: see this test's comment"
-        );
-        assert!(!lse_is_whole(part().features));
+    fn lse_is_told_and_casp_swaps_a_pair() {
         let cpu = told(&part());
-        assert_eq!(part().id_aa64isar0() >> 20 & 0xf, 2, "the core says LSE");
-        assert_eq!(cpu.id_aa64isar0 >> 20 & 0xf, 0, "the guest isn't told");
-        assert_eq!(cpu.hwcaps().0 >> 8 & 1, 0, "no HWCAP_ATOMICS");
-        // CRC32 beside it is untouched.
-        assert_eq!(cpu.id_aa64isar0 >> 16 & 0xf, 1);
+        assert_eq!(cpu.id_aa64isar0 >> 20 & 0xf, 2, "the guest is told of LSE");
+        assert_eq!(cpu.hwcaps().0 >> 8 & 1, 1, "HWCAP_ATOMICS");
         // mrs x3, id_aa64isar0_el1; svc #0
         let (mut mem, mut vcpu) = guest(&[0xD538_0603, SVC]);
         assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
-        assert_eq!(vcpu.reg(3) >> 20 & 0xf, 0);
-        // movz x1, #DATA>>16, lsl #16; movz x0, #5; ldadd x0, x2, [x1];
-        // ldadd x0, x2, [x1]; svc #0
-        let (mut mem, mut vcpu) = guest(&[0xD2A0_0041, 0xD280_00A0, 0xF820_0022, 0xF820_0022, SVC]);
-        assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
-        assert_eq!(vcpu.reg(2), 5, "the second ldadd read what the first added");
-        assert_eq!(mem.read_u64(DATA).unwrap(), 10);
+        assert_eq!(vcpu.reg(3) >> 20 & 0xf, 2);
+        // movz x27, #DATA>>16, lsl #16; movz x0, #1; movz x1, #2;
+        // movz x2, #3; movz x3, #4; casp x0, x1, x2, x3, [x27]; svc #0
+        let code = [
+            0xD2A0_005B,
+            0xD280_0020,
+            0xD280_0041,
+            0xD280_0062,
+            0xD280_0083,
+            0x4820_7F62,
+            SVC,
+        ];
+        for (held, swapped) in [([1u64, 2], true), ([7, 8], false)] {
+            let (mut mem, mut vcpu) = guest(&code);
+            mem.write_u64(DATA, held[0]).unwrap();
+            mem.write_u64(DATA + 8, held[1]).unwrap();
+            assert_eq!(run(&mut *vcpu, &mut mem), Exit::Syscall);
+            assert_eq!([vcpu.reg(0), vcpu.reg(1)], held, "what memory held");
+            let now = [mem.read_u64(DATA).unwrap(), mem.read_u64(DATA + 8).unwrap()];
+            assert_eq!(now, if swapped { [3, 4] } else { held });
+        }
     }
 
     /// A blocked `svc` is rewound by `quiesce` (the pc stays on it, the
@@ -1434,13 +1390,7 @@ mod tests {
         assert_eq!(vcpu.reg(4), model.id_aa64pfr0);
         assert_eq!(vcpu.reg(5), model.id_aa64isar1);
         if model != CpuFeatures::BASELINE {
-            // The core's, but for `Atomic` while it has no `CASP`.
-            let atomic = if lse_is_whole(part().features) {
-                0
-            } else {
-                0xf << 20
-            };
-            assert_eq!(model.id_aa64isar0, part().id_aa64isar0() & !atomic);
+            assert_eq!(model.id_aa64isar0, part().id_aa64isar0());
             assert_eq!(model.id_aa64isar1, part().id_aa64isar1());
             let (hwcap, _) = model.hwcaps();
             // paca and pacg among them: a program told of them gets keys.
