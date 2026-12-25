@@ -54,8 +54,13 @@ impl Capture {
 struct TempDir(PathBuf);
 
 impl TempDir {
+    /// A directory of its own: one per call, so a test and its run on the
+    /// software CPU (tests/darwin/arm64e.rs), side by side in one process,
+    /// build and remove theirs apart.
     fn new(tag: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("nixvm-darwin-{tag}-{}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("nixvm-darwin-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         Self(p)
