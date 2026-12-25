@@ -172,7 +172,8 @@ pub(super) fn cmd_ctl(args: &[String]) -> ExitCode {
         eprintln!(
             "usage: nixvm ctl (--control PATH | --control-fd FD) \
             status | capabilities | pause | resume | stop | set-cpus N | set-memory SIZE | \
-            network [ARGS] | console [ARGS] | vnc | events | processes | signal PID SIGNUM | \
+            network [ARGS] | console [ARGS] | vnc | vnc status | vnc enable [ADDR] | vnc disable | \
+            vnc disconnect | vnc password set [--file PATH] | vnc password none | vnc password generate | events | processes | signal PID SIGNUM | \
             snapshot-status | update [check|restart] | disks | disk-snapshot MOUNT | sessions | attach PID | shell | exec [-d] [-t|-T] [--] CMD [ARGS]"
         );
         return ExitCode::FAILURE;
@@ -231,6 +232,30 @@ pub(super) fn dispatch(control: Control, words: &[&str]) -> io::Result<u8> {
         }
         ["shell"] => exec_line(true, false, "/bin/sh"),
         ["console", "clipboard", "set", value] => format!("console clipboard set\0{value}"),
+        // The password goes as a parameter, from stdin or a file: never in
+        // this command line, which other users can read (ps).
+        ["vnc", "password", "set", rest @ ..] => {
+            let text = match rest {
+                [] => {
+                    if terminal {
+                        eprint!("VNC password: ");
+                    }
+                    let mut line = String::new();
+                    io::stdin().read_line(&mut line)?;
+                    line
+                }
+                ["--file", path] => std::fs::read_to_string(path)
+                    .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?,
+                _ => {
+                    return Err(io::Error::other(
+                        "usage: vnc password set [--file PATH] (the password is read \
+                         from stdin or the file's first line)",
+                    ));
+                }
+            };
+            let pw = text.lines().next().unwrap_or("");
+            format!("vnc password set\0{pw}")
+        }
         ["subscribe" | "unsubscribe" | "snapshot", ..] => {
             return Err(io::Error::other("use ctl events or snapshot take"));
         }

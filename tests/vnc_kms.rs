@@ -212,3 +212,198 @@ fn restored_vnc_viewer_survives_two_live_updates() {
     log.join().unwrap();
     std::fs::remove_file(image).unwrap();
 }
+
+/// A VM started without `--vnc` gets a listener through the control socket,
+/// whose password and state are changed there, before and after live
+/// updates (when the worker relays the commands to the supervisor, which
+/// keeps the listener and its settings).
+#[cfg(feature = "cli")]
+#[test]
+fn the_listener_is_controlled_through_the_control_socket() {
+    use std::io::{Read, Write};
+    use std::process::{Child, Stdio};
+
+    struct Vm(Child);
+    impl Drop for Vm {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    const NIXVM: &str = env!("CARGO_BIN_EXE_nixvm");
+
+    let Some(root) = root() else { return };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let path = dir.join(format!("vnc-ctl-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let ctl = |args: &[&str], stdin: &str| -> Result<String, String> {
+        let mut child = Command::new(NIXVM)
+            .args(["ctl", "--control"])
+            .arg(&path)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        if out.status.success() {
+            Ok(String::from_utf8(out.stdout).unwrap())
+        } else {
+            Err(String::from_utf8(out.stderr).unwrap())
+        }
+    };
+    let field = |reply: &str, key: &str| -> String {
+        reply
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
+            .unwrap_or_else(|| panic!("no {key} in {reply}"))
+            .to_owned()
+    };
+    let hung_up = |c: &mut Client| {
+        c.s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut b = [0u8; 4096];
+        loop {
+            match c.s.read(&mut b) {
+                Ok(0) | Err(_) => return true,
+                Ok(_) => {}
+            }
+        }
+    };
+
+    // Opting out on the command line: refused for an address other
+    // machines can reach, and beside a password.
+    for (args, why) in [
+        (&["--vnc", "0.0.0.0:0", "--vnc-no-password"][..], "reached"),
+        (
+            &[
+                "--vnc",
+                "127.0.0.1:0",
+                "--vnc-no-password",
+                "--vnc-password",
+                "x",
+            ][..],
+            "conflicts",
+        ),
+    ] {
+        let out = Command::new(NIXVM)
+            .args(["run", "--root"])
+            .arg(root)
+            .args(["--kms", "320x200"])
+            .args(args)
+            .args(["--", "/kms_dumb"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(why), "{err}");
+    }
+
+    let mut vm = Vm(Command::new(NIXVM)
+        .args(["run", "--root"])
+        .arg(root)
+        .args(["--kms", "320x200", "--no-network", "--control"])
+        .arg(&path)
+        .args(["--", "/kms_dumb"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap());
+    let mut out = std::io::BufReader::new(vm.0.stdout.take().unwrap());
+    let mut line = String::new();
+    while line != "READY\n" {
+        line.clear();
+        assert_ne!(
+            std::io::BufRead::read_line(&mut out, &mut line).unwrap(),
+            0,
+            "the guest exited"
+        );
+    }
+    let _drain = std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+
+    let caps = ctl(&["capabilities"], "").unwrap();
+    assert!(caps.contains(" vnc-control"), "{caps}");
+    let status = ctl(&["vnc", "status"], "").unwrap();
+    assert!(status.contains("listening no\n"), "{status}");
+    assert!(status.contains("control yes\n"), "{status}");
+    // No password chosen: a TCP listener makes one up and says it.
+    let on = ctl(&["vnc", "enable", "127.0.0.1:0"], "").unwrap();
+    let addr = field(&on, "address");
+    let generated = field(&on, "password");
+    assert_eq!(generated.len(), 8);
+    let mut a = Client::open(&addr, 8, Some(&generated), true).expect("generated password");
+    assert!(Client::open(&addr, 8, None, true).is_err());
+    assert!(ctl(&["vnc", "enable"], "").unwrap_err().contains("already"));
+    assert!(
+        ctl(&["vnc", "password", "set", "pw"], "").is_err(),
+        "no word"
+    );
+    ctl(&["vnc", "password", "set"], "second\n").unwrap();
+    let mut b = Client::open(&addr, 8, Some("second"), true).expect("the new password");
+    assert!(Client::open(&addr, 8, Some(&generated), true).is_err());
+    b.set_encodings(&[16, 0]);
+
+    // The supervisor keeps the listener, its viewers and settings.
+    for _ in 0..2 {
+        let up = ctl(&["update", "restart"], "").unwrap();
+        assert!(up.contains("host-pid "), "{up}");
+    }
+    b.request(false);
+    b.update();
+    assert_eq!(b.fb[10 * 320 + 160], [0, 255, 0], "a viewer kept");
+    let status = ctl(&["vnc", "status"], "").unwrap();
+    assert!(status.contains("listening yes\n"), "{status}");
+    assert!(status.contains("auth password\n"), "{status}");
+    assert!(status.contains("viewers 2\n"), "{status}");
+    assert!(ctl(&["capabilities"], "").unwrap().contains(" vnc-control"));
+    let file = dir.join(format!("vnc-ctl-{}.pw", std::process::id()));
+    std::fs::write(&file, "third\n").unwrap();
+    ctl(
+        &["vnc", "password", "set", "--file", file.to_str().unwrap()],
+        "",
+    )
+    .unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let _c = Client::open(&addr, 8, Some("third"), true).expect("from a file");
+    let fresh = field(
+        &ctl(&["vnc", "password", "generate"], "").unwrap(),
+        "password",
+    );
+    let _d = Client::open(&addr, 8, Some(&fresh), true).expect("generated again");
+    let none = ctl(&["vnc", "password", "none"], "").unwrap();
+    assert!(none.contains("any local user"), "{none}");
+    let mut e = Client::open(&addr, 8, None, true).expect("no password");
+
+    ctl(&["vnc", "disconnect"], "").unwrap();
+    assert!(hung_up(&mut a) && hung_up(&mut e), "viewers dropped");
+    let status = ctl(&["vnc", "status"], "").unwrap();
+    assert!(status.contains("listening yes\n"), "{status}");
+    ctl(&["vnc", "disable"], "").unwrap();
+    assert!(std::net::TcpStream::connect(&addr).is_err(), "stopped");
+    let status = ctl(&["vnc", "status"], "").unwrap();
+    assert!(status.contains("listening no\n"), "{status}");
+    assert!(status.contains("auth none\n"), "{status}");
+    ctl(&["update", "restart"], "").unwrap();
+    // Re-enabled at the last address, still without a password.
+    let on = ctl(&["vnc", "enable"], "").unwrap();
+    assert_eq!(field(&on, "address"), addr);
+    assert!(on.contains("warning "), "{on}");
+    let mut f = Client::open(&addr, 8, None, true).expect("re-enabled");
+    f.set_encodings(&[16, 0]);
+    f.key(u32::from(b'a'), true);
+    f.key(u32::from(b'a'), false);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        f.request(true);
+        f.update();
+        if f.fb.iter().all(|p| *p == [0, 0, 0xff]) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no repaint");
+    }
+    assert!(vm.0.wait().unwrap().success());
+}

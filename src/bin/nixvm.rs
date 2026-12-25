@@ -44,6 +44,8 @@ mod live;
 mod management;
 #[path = "nixvm/publish.rs"]
 mod publish;
+#[path = "nixvm/vnc_listener.rs"]
+mod vnc_listener;
 #[cfg(any(unix, nixvm_linux))]
 use management::{Control, cmd_ctl};
 
@@ -325,6 +327,7 @@ const RUN_OPTIONS: &[&str] = &[
     "--vnc",
     "--vnc-password",
     "--vnc-password-file",
+    "--vnc-no-password",
     "--kms",
     "--kms-png",
     "--sound",
@@ -787,7 +790,7 @@ fn cmd_run(name: &str, args: &[String]) -> ExitCode {
                 x11 = true;
                 i += 1;
             }
-            Some("--vnc" | "--vnc-password" | "--vnc-password-file") => {
+            Some("--vnc" | "--vnc-password" | "--vnc-password-file" | "--vnc-no-password") => {
                 match vnc.parse(args, i, false) {
                     Ok(n) => i += n,
                     Err(code) => return code,
@@ -1913,16 +1916,24 @@ fn parse_dims(s: &str) -> Option<(u32, u32)> {
 /// Where `--vnc` listens when given no address.
 const DEFAULT_VNC: &str = "127.0.0.1:5900";
 
-/// `--vnc [ADDR]`, `--vnc-password[-file]`.
+/// `--vnc [ADDR]`, `--vnc-password[-file]`, `--vnc-no-password`.
 #[derive(Default)]
 struct VncArgs {
     addr: Option<String>,
     password: Option<String>,
+    no_password: bool,
 }
 
-/// What [`VncArgs::frontends`] keeps alive for the run.
+/// What [`VncArgs::frontends`] keeps alive for the run: the listener, in
+/// [`vnc_listener`], stops when it is dropped.
 #[cfg(feature = "vnc")]
-type VncServer = Option<nixvm::vnc::Server>;
+struct VncServer;
+#[cfg(feature = "vnc")]
+impl Drop for VncServer {
+    fn drop(&mut self) {
+        vnc_listener::shutdown();
+    }
+}
 #[cfg(not(feature = "vnc"))]
 type VncServer = Option<std::convert::Infallible>;
 
@@ -1936,6 +1947,10 @@ impl VncArgs {
                 value.filter(|v| !(v.starts_with('-') || reserve_last && i + 2 == args.len()));
             self.addr = Some(addr.map_or_else(|| DEFAULT_VNC.to_string(), Clone::clone));
             return Ok(if addr.is_some() { 2 } else { 1 });
+        }
+        if option == "--vnc-no-password" {
+            self.no_password = true;
+            return Ok(1);
         }
         let Some(value) = value else {
             eprintln!("nixvm: {option} needs a value");
@@ -1957,7 +1972,9 @@ impl VncArgs {
         Ok(2)
     }
 
-    /// Keep both host frontends alive across a managed VM handoff.
+    /// Keep both host frontends alive across a managed VM handoff. With a
+    /// control socket, a VM with a screen keeps its console bridged even
+    /// without `--vnc`, so that `vnc enable` can serve it later.
     fn frontends(
         self,
         console: Option<nixvm::console::Console>,
@@ -1965,14 +1982,17 @@ impl VncArgs {
         png: Option<String>,
     ) -> Result<VncServer, String> {
         #[cfg(any(unix, nixvm_linux))]
-        let console = if matches!(control, Control::None) || (png.is_none() && self.addr.is_none())
-        {
-            console
-        } else {
-            console
-                .map(graphics::bridge)
-                .transpose()
-                .map_err(|e| format!("graphics channel: {e}"))?
+        let console = {
+            let screen = console.as_ref().is_some_and(|c| c.screen.is_some());
+            let wanted = png.is_some() || self.addr.is_some() || (cfg!(feature = "vnc") && screen);
+            if matches!(control, Control::None) || !wanted {
+                console
+            } else {
+                console
+                    .map(graphics::bridge)
+                    .transpose()
+                    .map_err(|e| format!("graphics channel: {e}"))?
+            }
         };
         #[cfg(not(any(unix, nixvm_linux)))]
         let _ = control;
@@ -1986,14 +2006,21 @@ impl VncArgs {
 
     /// Serve the VM's console over VNC, if asked: refuse an address other
     /// machines can reach without a password, and say what VNC's security
-    /// is worth.
+    /// is worth. Either way keep the console for `vnc enable`.
     #[cfg(feature = "vnc")]
     fn serve(self, console: Option<nixvm::console::Console>) -> Result<VncServer, String> {
+        use vnc_listener::Auth;
+        if self.no_password && self.password.is_some() {
+            return Err(
+                "--vnc-no-password conflicts with --vnc-password and --vnc-password-file".into(),
+            );
+        }
         let Some(addr) = self.addr else {
-            if self.password.is_some() {
-                return Err("a VNC password without --vnc".into());
+            if self.password.is_some() || self.no_password {
+                return Err("a VNC password option without --vnc".into());
             }
-            return Ok(None);
+            vnc_listener::install(console, Auth::Unset);
+            return Ok(VncServer);
         };
         if !nixvm::vnc::is_local(&addr) && self.password.is_none() {
             return Err(format!(
@@ -2004,61 +2031,41 @@ impl VncArgs {
         if self.password.as_ref().is_some_and(|p| p.len() > 8) {
             eprintln!("nixvm: --vnc: VNC passwords are 8 bytes; the rest is ignored");
         }
-        let console = console.ok_or("the VM has no screen")?;
-        let listener = nixvm::vnc::Listener::bind(&addr)
-            .map_err(|e| format!("can't listen on {addr}: {e}"))?;
-        // Every local user can reach a loopback port: without a password of
-        // its own, a TCP listener gets one for this run. A Unix socket is
-        // its owner's only (mode 0600, peer UID checked) and needs none.
-        let generated = matches!(listener, nixvm::vnc::Listener::Tcp(_)) && self.password.is_none();
-        let password = if generated {
-            Some(one_time_vnc_password())
-        } else {
-            self.password
+        if console.as_ref().is_none_or(|c| c.screen.is_none()) {
+            return Err("the VM has no screen".into());
+        }
+        let auth = match (self.password, self.no_password) {
+            (Some(pw), _) => Auth::Password(pw),
+            (None, true) => Auth::None,
+            (None, false) => Auth::Unset,
         };
-        let opts = nixvm::vnc::Options {
-            password: password.clone(),
-            ..nixvm::vnc::Options::default()
-        };
-        let server = nixvm::vnc::serve(console, listener, opts).map_err(|e| e.to_string())?;
+        vnc_listener::install(console, auth);
+        let guard = VncServer;
+        let started = vnc_listener::start(Some(&addr))?;
         eprintln!(
             "nixvm: VNC on {}: VNC authentication is weak and the connection is not \
              encrypted; reach it from elsewhere through an SSH tunnel",
-            server.addr()
+            started.addr
         );
-        if let (true, Some(pw)) = (generated, password) {
+        if let Some(pw) = started.generated {
             eprintln!("nixvm: VNC password for this run: {pw}");
         }
-        Ok(Some(server))
+        if started.open {
+            eprintln!(
+                "nixvm: warning: --vnc-no-password: {}",
+                vnc_listener::open_warning()
+            );
+        }
+        Ok(guard)
     }
 
     #[cfg(not(feature = "vnc"))]
     fn serve(self, _: Option<nixvm::console::Console>) -> Result<VncServer, String> {
-        if self.addr.is_some() || self.password.is_some() {
+        if self.addr.is_some() || self.password.is_some() || self.no_password {
             return Err("--vnc: this nixvm was built without the `vnc` feature".into());
         }
         Ok(None)
     }
-}
-
-/// A random 8-character VNC password (VNC uses no more), from the OS's
-/// generator.
-#[cfg(feature = "vnc")]
-fn one_time_vnc_password() -> String {
-    const ALPHABET: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut pw = String::with_capacity(8);
-    while pw.len() < 8 {
-        let mut b = [0u8; 16];
-        nixvm::entropy::fill(&mut b);
-        // Only bytes below a multiple of the alphabet's size: no bias.
-        let limit = 256 - 256 % ALPHABET.len();
-        for &x in b.iter().filter(|&&x| usize::from(x) < limit) {
-            if pw.len() < 8 {
-                pw.push(char::from(ALPHABET[usize::from(x) % ALPHABET.len()]));
-            }
-        }
-    }
-    pw
 }
 
 /// Guest bytes on their way to a host terminal: every control character
@@ -2797,6 +2804,7 @@ fn cmd_restore(args: &[String]) -> ExitCode {
         "--vnc",
         "--vnc-password",
         "--vnc-password-file",
+        "--vnc-no-password",
         "--interp",
         "--force",
         "--verify",
@@ -2835,7 +2843,7 @@ fn cmd_restore(args: &[String]) -> ExitCode {
             }
         }
         match a.as_str() {
-            "--vnc" | "--vnc-password" | "--vnc-password-file" => {
+            "--vnc" | "--vnc-password" | "--vnc-password-file" | "--vnc-no-password" => {
                 match vnc.parse(args, i, path.is_none()) {
                     Ok(n) => i += n - 1,
                     Err(code) => return code,
@@ -2899,7 +2907,7 @@ fn cmd_restore(args: &[String]) -> ExitCode {
     }
     let Some(path) = path else {
         eprintln!(
-            "usage: nixvm restore [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F]] [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify]\n                     \
+            "usage: nixvm restore [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F | --vnc-no-password]] [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify]\n                     \
              [--allow-host <name>]... [--no-network] [--control <socket> | --control-fd <fd>]\n                     \
              [--snapshot-on-exit <file>] [--snapshot-on-failure <file>]\n                     \
              [--snapshot-on-process-failure <file pattern> [--snapshot-process-failures crashes|signals|exits]\n                     \
@@ -3070,7 +3078,7 @@ fn print_usage() {
                    [--workdir <dir>] [--workdir-ro] [--no-workdir]\n              \
                    [-v <host dir>:<guest dir>[:ro]]... [--root <dir> | --empty-root]\n              \
                    [--arch <arch>] [--env KEY=VAL]... [--display WxH [--display-png PATH] [--x11]]\n              \
-                   [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F]]\n              \
+                   [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F | --vnc-no-password]]\n              \
                    [--kms WxH [--kms-png PATH]] [--sound] -- <cmd> [args...]\n    \
          nixvm run --image <name|archive> [--pull missing|always|never]\n              \
                    [--entrypoint <prog>] [--user <user>] [--env KEY=VAL]... [--nvidia]\n              \
@@ -3102,8 +3110,10 @@ fn print_usage() {
                    status | capabilities | pause | resume | stop | set-cpus N | set-memory SIZE\n              \
                    processes | signal PID SIGNUM | snapshot-status | update [check | restart]\n              \
                    network [args...] | events | console [args...] | vnc | disks | disk-snapshot MOUNT\n              \
+                   vnc status | vnc enable [ADDR] | vnc disable | vnc disconnect\n              \
+                   vnc password set [--file F] (stdin) | vnc password none | vnc password generate\n              \
                    sessions | attach PID | shell | exec [-d] [-t|-T] [--] <cmd> [args...]\n    \
-         nixvm restore [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F]] [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify] [--allow-host <name>]...\n              \
+         nixvm restore [--vnc [ADDR] [--vnc-password PW | --vnc-password-file F | --vnc-no-password]] [--interp] [--cpus <n>] [--mem <size>] [--force] [--verify] [--allow-host <name>]...\n              \
                    [--no-network] [--control <socket> | --control-fd <fd>] [--snapshot-on-exit <file>]\n              \
                    [--snapshot-on-failure <file>] [--snapshot-on-process-failure <file pattern> ...] <file>|-\n    \
          nixvm version\n    \
@@ -3164,9 +3174,12 @@ fn print_usage() {
          --vnc [ADDR] serves the display to VNC viewers (screen, keyboard, pointer,\n\
          clipboard) on ADDR: host:port, :port or a Unix socket path; default\n\
          127.0.0.1:5900. Without --vnc-password-file a TCP address gets a\n\
-         password for the run (printed on stderr); a Unix socket is its owner's\n\
-         only and needs none. VNC's is weak and nothing is encrypted: prefer an\n\
-         SSH tunnel.\n\
+         password for the run (printed on stderr); --vnc-no-password serves a\n\
+         loopback address with none (any local user can connect). A Unix socket\n\
+         is its owner's only and needs none. VNC's is weak and nothing is\n\
+         encrypted: prefer an SSH tunnel. With --control, `nixvm ctl ... vnc\n\
+         status|enable [ADDR]|disable|disconnect|password set|none|generate`\n\
+         changes the listener while the VM runs (a VM with a screen needs no --vnc).\n\
          --kms WxH gives it a KMS display (/dev/dri/card0), a keyboard and a\n\
          pointer (/dev/input/event0, event1) for its own X server or Wayland\n\
          compositor (LIBSEAT_BACKEND=noop weston --renderer=pixman, Xorg);\n\
@@ -3266,8 +3279,8 @@ mod tests {
     #[test]
     fn a_one_time_vnc_password_is_eight_random_characters() {
         let (a, b) = (
-            super::one_time_vnc_password(),
-            super::one_time_vnc_password(),
+            super::vnc_listener::one_time_password(),
+            super::vnc_listener::one_time_password(),
         );
         assert_eq!(a.len(), 8);
         assert!(a.bytes().all(|c| c.is_ascii_alphanumeric()));

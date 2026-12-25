@@ -17,7 +17,9 @@ use supervisor::{Parent, Successor, Worker};
 use super::{Control, RunOptions, VERSION, handoff_io, management, run_result};
 use nixvm::Sandbox;
 use nixvm::kernel::{RestoreOptions, snapshot::Handoff};
-use nixvm::sandbox::control::{ControlConnection, ControlSocket, Controller, LiveUpdate};
+use nixvm::sandbox::control::{
+    ControlConnection, ControlSocket, Controller, LiveUpdate, VncListener,
+};
 
 const HELLO: &[u8] = b"nixvm live update 1\n";
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -76,6 +78,8 @@ struct Server {
     active: Arc<AtomicBool>,
     updating: Mutex<()>,
     parent: Option<Parent>,
+    /// The supervisor has a VNC listener and answers `vnc` requests for it.
+    vnc_relay: bool,
     successor: Mutex<Option<Successor>>,
 }
 
@@ -86,7 +90,9 @@ enum Guard {
 
 impl Server {
     fn serve(self: &Arc<Self>, ctl: Controller, last: Option<u64>) -> io::Result<Guard> {
-        let ctl = ctl.with_updates(self.clone());
+        let ctl = ctl
+            .with_updates(self.clone())
+            .with_vnc_listener(self.clone());
         match &self.endpoint {
             Endpoint::Path(listener) => Ok(Guard::Path {
                 _socket: ControlSocket::from_listener(listener.try_clone()?, ctl)?,
@@ -101,7 +107,7 @@ impl Server {
     }
 
     fn new(endpoint: Endpoint, options: RunOptions, active: bool) -> Arc<Self> {
-        Self::with_parent(endpoint, options, active, None)
+        Self::with_parent(endpoint, options, active, None, false)
     }
 
     fn with_parent(
@@ -109,9 +115,11 @@ impl Server {
         options: RunOptions,
         active: bool,
         parent: Option<Parent>,
+        vnc_relay: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             parent,
+            vnc_relay,
             endpoint,
             options,
             active: Arc::new(AtomicBool::new(active)),
@@ -320,6 +328,26 @@ impl LiveUpdate for Server {
     }
 }
 
+/// The VNC listener stays with the original process: before the first
+/// update that is this one, after it the supervisor, which a worker asks.
+impl VncListener for Server {
+    fn available(&self) -> bool {
+        match &self.parent {
+            None => super::vnc_listener::available(),
+            Some(_) => self.vnc_relay,
+        }
+    }
+
+    fn command(&self, args: &[&str], params: &[&str]) -> Result<String, String> {
+        match &self.parent {
+            None => super::vnc_listener::command(args, params),
+            Some(parent) => parent
+                .vnc(args, params)
+                .map_err(|e| format!("asking the supervisor: {e}"))?,
+        }
+    }
+}
+
 type Install = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 struct Target {
@@ -525,7 +553,7 @@ fn restore(
     let parent = supervisor
         .map(|pid| -> io::Result<_> {
             let requests = ancillary.next().ok_or(io::ErrorKind::InvalidData)?.into();
-            Ok(Parent { pid, requests })
+            Ok(Parent::new(pid, requests))
         })
         .transpose()?;
     let graphics_fd = ancillary.next();
@@ -556,7 +584,10 @@ fn restore(
     if let Some(fd) = graphics_fd {
         graphics::adopt(fd, &vm)?;
     }
-    let server = Server::with_parent(endpoint, options, false, parent);
+    // Only a supervisor that answers `vnc` requests says so (an older one
+    // would take one for a protocol error).
+    let vnc_relay = parent.is_some() && supervisor::vnc_relay();
+    let server = Server::with_parent(endpoint, options, false, parent, vnc_relay);
     let guard = server.serve(vm.controller(), last)?;
     let mut resumed = conn.try_clone()?;
     let result = vm.run_with_handoff(
