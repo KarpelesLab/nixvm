@@ -119,6 +119,15 @@ impl Kernel {
         if !range_is_mapped(mem, old_addr, old_end) {
             return err(Errno::EFAULT);
         }
+        // And lie in one mapping, as Linux finds it in one VMA (`vma_lookup`;
+        // an `old_len` past its end is EFAULT): the mapping moves and grows
+        // as itself, its protection and backing those of every page. A range
+        // across two would grow the second with the first's protection — a
+        // read-only shared file mapping after a writable one made writable,
+        // its stores landing in the file every other mapper reads.
+        if !mem.one_mapping(old_addr, old_end) {
+            return err(Errno::EFAULT);
+        }
         let prot = mem.page_prot(old_addr).unwrap_or(Prot::rw());
 
         if flags & MREMAP_FIXED != 0 {
@@ -827,6 +836,61 @@ mod tests {
         assert_eq!(ret, dst3 as i64);
         assert_eq!(mem.read_u64(dst3).unwrap(), 0x55);
         assert_eq!(mem.read_u64(dst).unwrap(), 0);
+    }
+
+    /// A read-only shared memfd mapping (`maywrite` clear: sealed, or
+    /// opened read-only) at `at`, `pages` long, over a shmem object of 8
+    /// pages.
+    fn map_sealed_memfd(mem: &mut GuestMemory, at: u64, pages: u64) {
+        let obj =
+            crate::vcpu::filemap::FileObj::new(mem.phys_arc(), mem.allocator(), 8 * PAGE, true);
+        let map = crate::vcpu::filemap::FileMap {
+            obj: Some(obj),
+            pgoff: 0,
+            shared: true,
+            maywrite: false,
+            name: "/memfd:sealed (deleted)".into(),
+            dev: 1,
+            ino: 9,
+        };
+        mem.map_file(at, pages * PAGE, Prot::READ, map).unwrap();
+    }
+
+    /// The old range of an `mremap` must lie in one mapping (Linux's
+    /// `vma_lookup`, EFAULT past its end): one that took in a writable
+    /// page and then a read-only shared file mapping grew the file mapping
+    /// writable with the first page's protection, letting the guest store
+    /// into a sealed memfd's (or a root-owned file's) shared pages.
+    #[test]
+    fn mremap_of_a_range_across_two_mappings_is_efault() {
+        let (k, mut mem, mut cx) = setup();
+        mem.map(0x1_0000, PAGE, Prot::rw()).unwrap();
+        map_sealed_memfd(&mut mem, 0x1_1000, 1);
+        let mut go = |old: u64, os: u64, ns: u64, mem: &mut GuestMemory| {
+            let mut sh = k.shared.lock().unwrap();
+            k.sys_mremap(&mut sh, &mut cx, old, os, ns, MREMAP_MAYMOVE, 0, mem)
+        };
+        let efault = err(Errno::EFAULT);
+        assert_eq!(go(0x1_0000, 2 * PAGE, 3 * PAGE, &mut mem), efault);
+        // Two mappings of one protection but another backing, likewise.
+        mem.map(0x1_4000, PAGE, Prot::READ).unwrap();
+        map_sealed_memfd(&mut mem, 0x1_5000, 1);
+        assert_eq!(go(0x1_4000, 2 * PAGE, 3 * PAGE, &mut mem), efault);
+        // And two of one protection but another protection after them.
+        mem.map(0x1_8000, PAGE, Prot::rw()).unwrap();
+        mem.map(0x1_9000, PAGE, Prot::READ).unwrap();
+        assert_eq!(go(0x1_8000, 2 * PAGE, 2 * PAGE, &mut mem), efault);
+        // The file mapping on its own grows as itself: read-only, and never
+        // to be made writable.
+        let moved = go(0x1_1000, PAGE, 2 * PAGE, &mut mem);
+        assert!(moved > 0, "{moved}");
+        let moved = moved as u64;
+        assert_eq!(mem.page_prot(moved + PAGE), Some(Prot::READ));
+        assert!(mem.write_forbidden(moved, 2 * PAGE));
+        // Adjacent anonymous mappings alike are one (Linux merges them).
+        mem.map(0x1_a000, PAGE, Prot::rw()).unwrap();
+        mem.map(0x1_b000, PAGE, Prot::rw()).unwrap();
+        assert!(go(0x1_a000, 2 * PAGE, 3 * PAGE, &mut mem) > 0);
     }
 
     #[test]

@@ -1705,6 +1705,11 @@ impl GuestMemory {
     /// mapper, kept across `fork`. A private one is copy-on-write over the
     /// file's pages: until a page is written, it reads what the file holds.
     /// Whatever was mapped in the range is replaced.
+    ///
+    /// A shared mapping that may never be writable (`!map.maywrite`: a
+    /// file opened read-only, a memfd sealed against writes) is refused
+    /// a writable `prot` (`MemError::Protection`, nothing mapped): its
+    /// stores would land in the file's pages every other mapper sees.
     pub fn map_file(
         &mut self,
         addr: u64,
@@ -1714,6 +1719,12 @@ impl GuestMemory {
     ) -> Result<(), MemError> {
         if len == 0 {
             return Ok(());
+        }
+        if map.shared && !map.maywrite && prot.contains(Prot::WRITE) {
+            return Err(MemError::Protection {
+                addr,
+                needed: Prot::WRITE,
+            });
         }
         self.map(addr, len, prot)?;
         let (first, last) = self.page_range(addr, len as usize)?;
@@ -2005,6 +2016,32 @@ impl GuestMemory {
             .rev()
             .take_while(|(s, v)| *s + v.pages > first)
             .any(|(_, v)| v.map.shared && !v.map.maywrite)
+    }
+
+    /// Whether `[start, end)` (page-aligned, non-empty) lies within one
+    /// mapping: every page mapped alike (protection, sharing, backing),
+    /// and in one file mapping or in none. What `mremap` asks of its old
+    /// range, as Linux finds the old range in one VMA (`vma_lookup`, and
+    /// `EFAULT` for an `old_len` past its end).
+    #[must_use]
+    pub fn one_mapping(&self, start: u64, end: u64) -> bool {
+        let (Some(first), Some(last)) = (self.page_index(start), self.page_index(end - 1)) else {
+            return false;
+        };
+        let end = last + 1;
+        if !self.mapped[first] || self.run_end(first, end) != end {
+            return false;
+        }
+        let mut vmas = self
+            .files
+            .range(..end)
+            .rev()
+            .take_while(|(s, v)| *s + v.pages > first);
+        match (vmas.next(), vmas.next()) {
+            (None, _) => true,
+            (Some((&s, v)), None) => s <= first && s + v.pages >= end,
+            (Some(_), Some(_)) => false,
+        }
     }
 
     /// Every file mapping, as `(start, end, what it maps)`.
@@ -3515,6 +3552,30 @@ mod tests {
         m.map_file(0x1_0000, pages * PAGE_SIZE, Prot::READ, map)
             .unwrap();
         src
+    }
+
+    /// A shared mapping that may never be writable is never mapped
+    /// writable, whoever asks: its stores would be the file's.
+    #[test]
+    fn a_shared_mapping_without_maywrite_is_never_mapped_writable() {
+        let mut m = mem();
+        let obj = super::super::filemap::FileObj::new(m.phys_arc(), m.allocator(), PAGE_SIZE, true);
+        let map = FileMap {
+            obj: Some(obj),
+            pgoff: 0,
+            shared: true,
+            maywrite: false,
+            name: "ro".into(),
+            dev: 1,
+            ino: 7,
+        };
+        assert!(matches!(
+            m.map_file(0x1_0000, PAGE_SIZE, Prot::rw(), map.clone()),
+            Err(MemError::Protection { .. })
+        ));
+        assert_eq!(m.page_prot(0x1_0000), None, "nothing mapped");
+        m.map_file(0x1_0000, PAGE_SIZE, Prot::READ, map).unwrap();
+        assert_eq!(m.page_prot(0x1_0000), Some(Prot::READ));
     }
 
     #[test]
