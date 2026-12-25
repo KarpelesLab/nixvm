@@ -3998,13 +3998,10 @@ impl Kernel {
                 let changed = {
                     let mut mem = sh.spaces[mm].lock().unwrap();
                     vcpu.load_ldt(&mem);
-                    if mem.ia32() {
-                        *repatched
+                    mem.ia32()
+                        && *repatched
                             .entry(mm)
                             .or_insert_with(|| repatch_vdso32(&mut mem, vcpu.as_ref()))
-                    } else {
-                        false
-                    }
                 };
                 load_cpu(self.arch, vcpu.as_mut(), &t.cpu, t.fs_base, backend.name())?;
                 // Stopped between the fast entry's two instructions: back

@@ -703,7 +703,7 @@ impl Compositor {
                 self.dispatch(kernel, cid, obj, op, &mut args)
             };
             if let Some(c) = self.clients.get_mut(&cid) {
-                fds.extend(c.infds.drain(..));
+                fds.append(&mut c.infds);
                 c.infds = fds;
             } else {
                 for f in fds {

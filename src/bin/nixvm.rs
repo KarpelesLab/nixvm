@@ -2323,7 +2323,7 @@ fn cmd_snapshot_core(args: &[String]) -> ExitCode {
 /// A snapshot to read: a file, or `-` for stdin.
 fn open_snapshot(path: &str) -> Result<Box<dyn std::io::Read>, String> {
     if path == "-" {
-        return Ok(Box::new(std::io::BufReader::new(std::io::stdin())));
+        return Ok(Box::new(std::io::stdin().lock()));
     }
     std::fs::File::open(path)
         .map(|f| Box::new(std::io::BufReader::new(f)) as Box<dyn std::io::Read>)
