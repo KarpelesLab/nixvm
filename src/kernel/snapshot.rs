@@ -349,8 +349,9 @@ pub struct RestoreOptions {
     /// host network or packet tunnel, and any allowlist over it with the
     /// addresses its names resolved to. A custom backend must be supplied
     /// again, unless restoring offline. Given one, it
-    /// replaces what the machine had, taking what the snapshot remembered
-    /// ([`super::egress::Egress::load_state`]).
+    /// replaces what the machine had, taking what the snapshot holds of it
+    /// ([`super::egress::Egress::load_state`]) but for the addresses names
+    /// resolved to: its policy is the restorer's, not the snapshot's.
     pub egress: Option<Box<dyn super::egress::Egress>>,
     /// Give the restored machine no network beyond its loopback, whatever
     /// it had (its host connections are reset as on any restore). Ignored
@@ -3625,7 +3626,8 @@ impl Kernel {
     }
 
     /// The network backend a restored machine gets (area network): the one
-    /// the restorer gave (taking what the snapshot remembered), else the
+    /// the restorer gave (taking what the snapshot holds of it, but for
+    /// the addresses names resolved to), else the
     /// one it had, made again. A machine that had an embedder's own backend
     /// is refused without one, unless forced (then it's loopback only).
     fn restore_egress(
@@ -3642,7 +3644,7 @@ impl Kernel {
             };
         if let Some(e) = given {
             if let Some(s) = &state {
-                e.load_state(s);
+                e.load_state(&Self::given_egress_state(s));
             }
             return Ok(Some(e));
         }
@@ -3661,6 +3663,17 @@ impl Kernel {
                 }
             ))),
         }
+    }
+
+    /// What a backend the restorer gave takes of what the snapshot holds:
+    /// not the addresses allowed names resolved to, which an allowlist the
+    /// restorer set would then let the guest reach (the snapshot is
+    /// untrusted, and the restorer's policy is its own); the guest resolves
+    /// them again.
+    fn given_egress_state(s: &super::egress::EgressState) -> super::egress::EgressState {
+        let mut s = s.clone();
+        s.remembered.clear();
+        s
     }
 
     /// Put a snapshot's tasks, descriptors and pipes into this new machine.
@@ -4290,6 +4303,22 @@ mod tests {
             host_id(&std::env::current_exe().unwrap()),
             Vec::<u64>::new()
         );
+    }
+
+    #[test]
+    fn a_given_egress_backend_takes_no_remembered_addresses_from_a_snapshot() {
+        let s = crate::kernel::egress::EgressState {
+            backend: Some("host".into()),
+            remembered: vec![crate::kernel::egress::Remembered::new(
+                "allowed.test",
+                std::net::IpAddr::from([192, 0, 2, 1]),
+                std::time::Duration::from_secs(60),
+            )],
+            ..Default::default()
+        };
+        let given = Kernel::given_egress_state(&s);
+        assert_eq!(given.remembered, []);
+        assert_eq!(given.backend, s.backend);
     }
 
     #[test]
