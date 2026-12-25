@@ -243,6 +243,8 @@ impl VmRestore {
     /// on a root image ([`VmRestore::root_tar`]) that isn't the one the
     /// machine was on (it may then crash), as
     /// [`crate::kernel::RestoreOptions::force`].
+    // Links to `fstool` items; a doc build with it checks them.
+    #[cfg_attr(not(feature = "fstool"), allow(rustdoc::broken_intra_doc_links))]
     #[must_use]
     pub fn force(mut self, yes: bool) -> Self {
         self.opts = self.opts.force(yes);
@@ -683,6 +685,8 @@ impl Vm {
     /// restored `Vm` couldn't hand back; a GPU; a root nothing can name
     /// again (an image's, [`Vm::boot_image`]); and whatever else the
     /// kernel's snapshot refuses, in its words.
+    // Links to `fstool` and `oci` items; a doc build with them checks them.
+    #[cfg_attr(not(feature = "oci"), allow(rustdoc::broken_intra_doc_links))]
     pub fn snapshot_to(&self, out: impl std::io::Write) -> Result<(), String> {
         if self.finished.is_some() {
             return Err("can't snapshot this machine: its program has exited".into());
@@ -732,6 +736,11 @@ impl Vm {
     /// this build can't make again, or holds a display or other console
     /// devices, which a `Vm` can't hand back to its embedder yet; nothing
     /// is half-restored.
+    // Links to `fstool` and `tunnel` items; a doc build with them checks them.
+    #[cfg_attr(
+        not(all(feature = "fstool", feature = "tunnel")),
+        allow(rustdoc::broken_intra_doc_links)
+    )]
     pub fn restore(snapshot: impl std::io::Read, with: VmRestore) -> Result<Self, String> {
         // The pump runs one task at a time.
         #[cfg_attr(not(feature = "tunnel"), allow(unused_mut))]

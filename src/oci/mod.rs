@@ -1,6 +1,6 @@
 //! Docker/OCI images, run without a daemon.
 //!
-//! An image comes from a registry ([`Pull`], or [`pull`] natively with the
+//! An image comes from a registry ([`Pull`], or [`pull()`] natively with the
 //! `fetch` feature) or from an archive (`docker save` output or an OCI image
 //! layout, [`Image::from_archive`]). Its layers are flattened into one root
 //! filesystem ([`Image::rootfs_tar`]), which [`crate::vm::Vm::boot_image`] and
@@ -12,6 +12,12 @@
 //! handed the response. The same pull runs natively over a blocking HTTP
 //! client and in a browser over `fetch()` — where, since registries send no
 //! CORS headers, the embedder routes the requests through a proxy.
+
+// The `pull()` link is to a function behind `fetch`; a doc build with it checks it.
+#![cfg_attr(
+    not(all(feature = "fetch", not(target_arch = "wasm32"))),
+    allow(rustdoc::broken_intra_doc_links)
+)]
 
 pub(crate) mod archive;
 pub(crate) mod flatten;

@@ -49,6 +49,15 @@
 //! count) — there is no public step/instruction counter on [`Kernel`] to
 //! surface a wall-independent step count, so this is the richest telemetry
 //! available through its public API today.
+//!
+//! [`Kernel`]: crate::kernel::Kernel
+//! [`Kernel::set_stdout`]: crate::kernel::Kernel::set_stdout
+//! [`Kernel::set_stderr`]: crate::kernel::Kernel::set_stderr
+//! [`Kernel::unsupported`]: crate::kernel::Kernel::unsupported
+
+// `run_elf` and `run_elf_with_argv` exist only on wasm32; a doc build for it
+// checks them.
+#![cfg_attr(not(target_arch = "wasm32"), allow(rustdoc::broken_intra_doc_links))]
 
 #[cfg(target_arch = "wasm32")]
 mod browser {

@@ -705,6 +705,8 @@ pub enum FsSource {
     /// its length and the SHA-256 of its bytes. A restore takes the same
     /// image from whoever holds it
     /// ([`RestoreOptions::image`](crate::kernel::RestoreOptions::image)).
+    // Links to an `fstool` item; a doc build with it checks it.
+    #[cfg_attr(not(feature = "fstool"), allow(rustdoc::broken_intra_doc_links))]
     Memory {
         format: &'static str,
         size: u64,
