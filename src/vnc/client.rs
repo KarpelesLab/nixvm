@@ -128,15 +128,30 @@ enum Msg {
     AudioFormat(u8, u8, u32),
 }
 
+/// How long a viewer has for the whole handshake, password included.
+const HANDSHAKE_TIME: Duration = Duration::from_secs(60);
+
 /// Serve one viewer until it goes.
-pub(crate) fn run(sh: &Arc<Shared>, stream: Stream) {
-    let _ = session(sh, stream);
+pub(crate) fn run(sh: &Arc<Shared>, stream: Stream, slot: super::HandshakeSlot) {
+    let _ = session(sh, stream, Some(slot));
 }
 
-pub(super) fn session(sh: &Arc<Shared>, mut s: Stream) -> io::Result<()> {
+/// Serve one viewer; `slot` is its place among those in the handshake,
+/// given back once that's done.
+pub(super) fn session(
+    sh: &Arc<Shared>,
+    mut s: Stream,
+    slot: Option<super::HandshakeSlot>,
+) -> io::Result<()> {
     s.set_write_timeout(Some(Duration::from_secs(30)));
-    s.set_read_timeout(Some(Duration::from_secs(30)));
-    let shared_flag = handshake(sh, &mut s)?;
+    let shared_flag = handshake(
+        sh,
+        &mut Deadline {
+            s: &mut s,
+            until: Instant::now() + HANDSHAKE_TIME,
+        },
+    )?;
+    drop(slot);
     s.set_read_timeout(None);
     let id = sh
         .next_id
@@ -176,8 +191,39 @@ fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
 }
 
+/// A stream whose reads fail once a deadline has passed, however slowly
+/// the bytes before it came.
+struct Deadline<'a> {
+    s: &'a mut Stream,
+    until: Instant,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "handshake too slow",
+            ));
+        }
+        self.s.set_read_timeout(Some(left));
+        self.s.read(buf)
+    }
+}
+
+impl Write for Deadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.s.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.s.flush()
+    }
+}
+
 /// Version, security and ClientInit; returns the shared flag.
-fn handshake(sh: &Shared, s: &mut Stream) -> io::Result<bool> {
+fn handshake(sh: &Shared, s: &mut Deadline<'_>) -> io::Result<bool> {
     s.write_all(b"RFB 003.008\n")?;
     let mut v = [0u8; 12];
     s.read_exact(&mut v)?;
@@ -213,13 +259,19 @@ fn handshake(sh: &Shared, s: &mut Stream) -> io::Result<bool> {
         let mut resp = [0u8; 16];
         s.read_exact(&mut resp)?;
         let want = des::vnc_response(pw.as_bytes(), &challenge);
-        // Constant time, and slower with every failure: guessing is slow.
+        // Constant time, one guess at a time across every connection, and
+        // slower with every failure: guessing is slow, in parallel too.
+        let guard = sh
+            .auth_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ok = want.iter().zip(resp).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
         if !ok {
             let n = sh
                 .auth_failures
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             std::thread::sleep(Duration::from_secs((n + 1).min(10)));
+            drop(guard);
             if minor >= 8 {
                 fail(s, "authentication failed")?;
             } else {
@@ -235,7 +287,7 @@ fn handshake(sh: &Shared, s: &mut Stream) -> io::Result<bool> {
 }
 
 /// A failed SecurityResult with its reason (3.8).
-fn fail(s: &mut Stream, why: &str) -> io::Result<()> {
+fn fail(s: &mut impl Write, why: &str) -> io::Result<()> {
     let mut m = 1u32.to_be_bytes().to_vec();
     m.extend_from_slice(&u32::try_from(why.len()).unwrap_or(0).to_be_bytes());
     m.extend_from_slice(why.as_bytes());

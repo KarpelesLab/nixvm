@@ -8,7 +8,10 @@
 //! brute-forced from — **and nothing is encrypted**: serve on a loopback
 //! address or a Unix socket and reach it from elsewhere through an SSH
 //! tunnel. [`Listener::bind`] doesn't stop you; the CLI does (it refuses a
-//! non-loopback address without a password and warns either way).
+//! non-loopback address without a password and warns either way). Against
+//! guessing and crowding: wrong passwords are answered one at a time, each
+//! later than the last, at most [`MAX_HANDSHAKES`] viewers may be in the
+//! handshake at once, and each has a minute for all of it.
 //!
 //! Encodings: Raw and ZRLE; pseudo-encodings DesktopSize and
 //! ExtendedDesktopSize (the viewer resizes the screen through
@@ -30,7 +33,7 @@ use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(any(unix, nixvm_linux))]
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -294,6 +297,12 @@ pub(crate) struct Shared {
     next_id: AtomicU64,
     /// Failed VNC Authentications so far: each makes the next answer slower.
     auth_failures: AtomicU64,
+    /// Held while a password is checked, and through the wait after a wrong
+    /// one: guesses are answered one at a time, however many connections
+    /// make them.
+    auth_lock: Mutex<()>,
+    /// Viewers in the handshake now (see [`MAX_HANDSHAKES`]).
+    handshakes: AtomicUsize,
     /// Connected viewers: id, a handle to hang up on it, its sound queue.
     clients: Mutex<Vec<(u64, Stream, Arc<client::AudioQueue>)>>,
 }
@@ -312,6 +321,8 @@ impl Shared {
             stop: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             auth_failures: AtomicU64::new(0),
+            auth_lock: Mutex::new(()),
+            handshakes: AtomicUsize::new(0),
             clients: Mutex::new(Vec::new()),
         }))
     }
@@ -394,7 +405,7 @@ pub fn serve_stream(console: Console, stream: UnixStream) -> io::Result<()> {
     } else {
         None
     };
-    let result = client::session(&shared, Stream::Unix(stream));
+    let result = client::session(&shared, Stream::Unix(stream), None);
     shared.stop.store(true, Ordering::Relaxed);
     if let Some(thread) = audio {
         let _ = thread.join();
@@ -440,6 +451,27 @@ pub fn serve(console: Console, listener: Listener, opts: Options) -> io::Result<
     })
 }
 
+/// How many viewers may be in the handshake (not yet authenticated) at
+/// once: more are hung up on right away.
+pub const MAX_HANDSHAKES: usize = 8;
+
+/// One of the [`MAX_HANDSHAKES`] places, given back when dropped.
+pub(crate) struct HandshakeSlot(Arc<Shared>);
+
+impl HandshakeSlot {
+    fn take(shared: &Arc<Shared>) -> Option<Self> {
+        // Taken first, so a slot that wasn't free is given back by `Drop`.
+        let slot = Self(Arc::clone(shared));
+        (shared.handshakes.fetch_add(1, Ordering::AcqRel) < MAX_HANDSHAKES).then_some(slot)
+    }
+}
+
+impl Drop for HandshakeSlot {
+    fn drop(&mut self) {
+        self.0.handshakes.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[cfg(not(any(unix, nixvm_linux)))]
 struct UnixId;
 
@@ -453,10 +485,13 @@ fn accept_loop(shared: &Arc<Shared>, listener: &Listener, id: Option<&UnixId>) {
                 {
                     continue;
                 }
+                let Some(slot) = HandshakeSlot::take(shared) else {
+                    continue;
+                };
                 let sh = Arc::clone(shared);
                 let _ = std::thread::Builder::new()
                     .name("vnc-client".into())
-                    .spawn(move || client::run(&sh, stream));
+                    .spawn(move || client::run(&sh, stream, slot));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(25));

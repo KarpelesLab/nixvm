@@ -569,3 +569,28 @@ fn a_replaced_unix_socket_is_left_alone() {
     assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
     std::fs::remove_file(&path).unwrap();
 }
+
+#[test]
+fn handshakes_are_capped() {
+    let f = serve(Some("sekrit"), false);
+    // Eight viewers that say nothing hold every handshake place...
+    let idle: Vec<_> = (0..8)
+        .map(|_| {
+            let mut s = std::net::TcpStream::connect(f.server.addr()).unwrap();
+            let mut v = [0u8; 12];
+            s.read_exact(&mut v).unwrap();
+            s
+        })
+        .collect();
+    // ...so a ninth is hung up on before it hears anything.
+    let mut s = std::net::TcpStream::connect(f.server.addr()).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let mut v = [0u8; 12];
+    assert_eq!(s.read(&mut v).unwrap(), 0, "the ninth is refused");
+    drop(idle);
+    // Their places come back once they go.
+    wait_for("a viewer to get in again", || {
+        Client::open(f.server.addr(), 8, Some("sekrit"), true).is_ok()
+    });
+}
