@@ -14478,7 +14478,12 @@ impl Kernel {
             let mut vfs = self.vfs_for(cx);
             self.flush_shared_maps(&mut vfs, cx, (base, len), true, mem);
         }
-        let _ = mem.unmap(base, len);
+        // A munmap that would split mappings past `vm.max_map_count` is
+        // refused with ENOMEM, as Linux: the range is still mapped, so it must
+        // not go back to the arena below.
+        if let Err(crate::vcpu::MemError::NoMemory(_)) = mem.unmap(base, len) {
+            return err(Errno::ENOMEM);
+        }
         // Unmapping a SysV shared-memory attachment detaches it, and a shared
         // file page nobody maps any more leaves the page cache.
         sh.ipc.unmapped(cx.cur.mm, base, len, mem);
