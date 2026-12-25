@@ -3487,11 +3487,14 @@ impl Kernel {
                 .get_mut(run.space as usize)
                 .ok_or_else(|| corrupt("pages of no address space"))?;
             for (k, page) in run.data.0.chunks(PAGE_SIZE as usize).enumerate() {
-                mem.restore_page(run.addr + k as u64 * PAGE_SIZE, page)
-                    .map_err(|e| match e {
-                        crate::vcpu::mem::MemError::NoMemory(_) => memory::out_of_memory(),
-                        e => corrupt(format!("a page: {e:?}")),
-                    })?;
+                let addr = run
+                    .addr
+                    .checked_add(k as u64 * PAGE_SIZE)
+                    .ok_or_else(|| corrupt("pages past the end of the address space"))?;
+                mem.restore_page(addr, page).map_err(|e| match e {
+                    crate::vcpu::mem::MemError::NoMemory(_) => memory::out_of_memory(),
+                    e => corrupt(format!("a page: {e:?}")),
+                })?;
             }
             c = next()?;
         }
