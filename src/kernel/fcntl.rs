@@ -41,6 +41,14 @@ const F_SEAL_WRITE: u32 = 0x08;
 const F_SEAL_FUTURE_WRITE: u32 = 0x10;
 const F_SEAL_EXEC: u32 = 0x20;
 
+/// The most record locks one file may have, and the whole VM: each is host
+/// memory, and each request looks at every lock of its file. Linux charges
+/// them to the memory cgroup; past either a request that would add one is
+/// `ENOLCK`. (A process's adjacent or overlapping locks of a kind are one,
+/// as on Linux, so this counts ranges, not calls.)
+const MOST_RECORD_LOCKS_PER_FILE: usize = 1 << 14;
+const MOST_RECORD_LOCKS: usize = 1 << 17;
+
 /// The mount path and inode recorded for a file lock.
 type FileKey = (String, u64);
 
@@ -75,6 +83,8 @@ struct Flock {
 #[derive(Debug, Default)]
 pub(super) struct FileLocks {
     records: BTreeMap<FileKey, Vec<RecLock>>,
+    /// How many locks `records` holds, over all files.
+    record_count: usize,
     flocks: BTreeMap<FileKey, Vec<Flock>>,
     /// memfd seals by the memfd's (hidden) path.
     seals: BTreeMap<String, u32>,
@@ -150,6 +160,7 @@ impl FileLocks {
                     end: l.end,
                     pid: l.pid,
                 });
+            self.record_count += 1;
         }
         for l in &img.flocks {
             self.flocks
@@ -186,11 +197,34 @@ impl FileLocks {
     /// Set (or, `typ == F_UNLCK`, clear) `owner`'s lock over `[start, end)`:
     /// the owner's existing locks are trimmed/split around the range first,
     /// so a new lock *replaces* whatever the owner held there (POSIX lock
-    /// conversion).
-    fn set(&mut self, key: &FileKey, owner: Owner, typ: i16, start: u64, end: u64, pid: i32) {
-        let v = self.records.entry(key.clone()).or_default();
+    /// conversion), and its locks of the same kind the range overlaps or
+    /// touches become one with it (`posix_lock_inode`). `ENOLCK`, changing
+    /// nothing, where that would take the file or the VM past the locks it
+    /// may have.
+    fn set(
+        &mut self,
+        key: &FileKey,
+        owner: Owner,
+        typ: i16,
+        start: u64,
+        end: u64,
+        pid: i32,
+    ) -> Result<(), Errno> {
+        let v = self.records.get(key).map_or(&[][..], Vec::as_slice);
+        let write = typ == F_WRLCK;
+        let (mut from, mut to) = (start, end);
         let mut out = Vec::with_capacity(v.len() + 2);
-        for l in v.drain(..) {
+        for &l in v {
+            if l.owner == owner
+                && typ != F_UNLCK
+                && l.write == write
+                && l.start <= end
+                && start <= l.end
+            {
+                from = from.min(l.start);
+                to = to.max(l.end);
+                continue;
+            }
             if l.owner != owner || l.end <= start || end <= l.start {
                 out.push(l);
                 continue;
@@ -205,17 +239,26 @@ impl FileLocks {
         if typ != F_UNLCK {
             out.push(RecLock {
                 owner,
-                write: typ == F_WRLCK,
-                start,
-                end,
+                write,
+                start: from,
+                end: to,
                 pid,
             });
         }
+        let had = v.len();
+        if out.len() > had
+            && (out.len() > MOST_RECORD_LOCKS_PER_FILE
+                || self.record_count + (out.len() - had) > MOST_RECORD_LOCKS)
+        {
+            return Err(Errno::ENOLCK);
+        }
+        self.record_count = self.record_count + out.len() - had;
         if out.is_empty() {
             self.records.remove(key);
         } else {
-            *self.records.get_mut(key).expect("present") = out;
+            self.records.insert(key.clone(), out);
         }
+        Ok(())
     }
 
     /// Drop every lock `pred` matches; returns whether any went.
@@ -231,6 +274,7 @@ impl FileLocks {
                 let n = v.len();
                 v.retain(|l| !rec(l));
                 any |= v.len() != n;
+                self.record_count -= n - v.len();
             }
         }
         for (k, v) in &mut self.flocks {
@@ -869,7 +913,9 @@ impl Kernel {
             };
         }
         let pid = if ofd_cmd { -1 } else { cx.cur.tgid };
-        locks.set(&key, owner, typ, start, end, pid);
+        if let Err(e) = locks.set(&key, owner, typ, start, end, pid) {
+            return err(e);
+        }
         drop(locks);
         if typ != F_WRLCK {
             // Unlocking or downgrading may let a waiter in.
@@ -954,6 +1000,56 @@ mod tests {
         b[8..16].copy_from_slice(&start.to_le_bytes());
         b[16..24].copy_from_slice(&len.to_le_bytes());
         mem.write(at, &b).unwrap();
+    }
+
+    /// A process's locks of a kind that touch or overlap are one, as on
+    /// Linux, and past the locks a file may have one more is `ENOLCK`.
+    #[test]
+    fn record_locks_merge_and_stop_at_a_ceiling() {
+        use super::{F_RDLCK, F_UNLCK, F_WRLCK, FileLocks, MOST_RECORD_LOCKS_PER_FILE, Owner};
+        let mut l = FileLocks::default();
+        let key = ("/".to_string(), 7);
+        let me = Owner::Process(1);
+        let ranges = |l: &FileLocks| {
+            let mut r: Vec<_> = l.records[&key]
+                .iter()
+                .map(|r| (r.write, r.start, r.end))
+                .collect();
+            r.sort_by_key(|r| r.1);
+            r
+        };
+        // Byte by byte, a thousand calls are one lock.
+        for b in 0..1000 {
+            l.set(&key, me, F_WRLCK, b, b + 1, 1).unwrap();
+        }
+        assert_eq!(ranges(&l), [(true, 0, 1000)]);
+        // Another kind splits it; the same kind over the gap joins it again.
+        l.set(&key, me, F_RDLCK, 10, 20, 1).unwrap();
+        assert_eq!(
+            ranges(&l),
+            [(true, 0, 10), (false, 10, 20), (true, 20, 1000)]
+        );
+        l.set(&key, me, F_WRLCK, 5, 25, 1).unwrap();
+        assert_eq!(ranges(&l), [(true, 0, 1000)]);
+        assert_eq!(l.record_count, 1);
+        l.set(&key, me, F_UNLCK, 0, u64::MAX, 1).unwrap();
+        assert!(l.records.is_empty());
+        assert_eq!(l.record_count, 0);
+        // Ranges with gaps between them stay apart, up to the ceiling.
+        let most = MOST_RECORD_LOCKS_PER_FILE as u64;
+        for i in 0..most {
+            l.set(&key, me, F_WRLCK, 2 * i, 2 * i + 1, 1).unwrap();
+        }
+        assert_eq!(
+            l.set(&key, me, F_WRLCK, 2 * most, 2 * most + 1, 1),
+            Err(Errno::ENOLCK)
+        );
+        assert_eq!(l.record_count, MOST_RECORD_LOCKS_PER_FILE);
+        // One that joins two takes none more.
+        l.set(&key, me, F_WRLCK, 1, 2, 1).unwrap();
+        assert_eq!(l.record_count, MOST_RECORD_LOCKS_PER_FILE - 1);
+        assert!(l.drop_where(None, |_| true, |_| false));
+        assert_eq!(l.record_count, 0);
     }
 
     #[test]
