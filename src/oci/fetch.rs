@@ -90,6 +90,9 @@ impl Driver<'_> {
                 .as_deref()
                 .filter(|d| super::is_digest(d))
                 .and_then(|d| self.cache.map(|c| blob_path(c, d)));
+            if let Some(url) = pull.token_url() {
+                check_token_server(self.http, pull, url)?;
+            }
             if self.layers_to_disk
                 && pull.wanted_layer().is_some()
                 && let Some(path) = &cached
@@ -170,6 +173,57 @@ impl Driver<'_> {
         }
         Ok(())
     }
+}
+
+/// Refuse a token server (a `Bearer` challenge's realm, the registry's
+/// word) at an address guest egress refuses — loopback, private, link-local
+/// such as a cloud's metadata service ([`crate::kernel::egress::refused`]) —
+/// unless the registry is at one too: one on this machine or a private
+/// network may name a token server there, a public one may not send the
+/// pull to them. Over a connector or a proxy, where names are resolved
+/// elsewhere, only an address in the URL is judged.
+fn check_token_server(http: &Http, pull: &Pull, url: &str) -> Result<(), OciError> {
+    if pull.registry_is_loopback() {
+        return Ok(());
+    }
+    let local_dns = http.connector.is_none() && http.proxy.is_none();
+    let Some(host) = super::pull::url_authority(url).map(super::pull::host_of) else {
+        return Ok(());
+    };
+    let refused = |host: &str| -> Result<Option<std::net::IpAddr>, String> {
+        let ips: Vec<std::net::IpAddr> = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => vec![ip],
+            Err(_) if !local_dns => return Ok(None),
+            Err(_) => std::net::ToSocketAddrs::to_socket_addrs(&(host, 443))
+                .map_err(|e| e.to_string())?
+                .map(|a| a.ip())
+                .collect(),
+        };
+        Ok(ips.into_iter().find(|ip| !public(*ip)))
+    };
+    let bad =
+        refused(host).map_err(|e| OciError::Registry(format!("the token server {host}: {e}")))?;
+    let Some(ip) = bad else { return Ok(()) };
+    let registry = super::pull::url_authority(pull.registry_base()).map(super::pull::host_of);
+    if registry.is_some_and(|r| matches!(refused(r), Ok(Some(_)))) {
+        return Ok(());
+    }
+    Err(OciError::Registry(format!(
+        "the registry names a token server at {host} ({ip}), which is not a public address"
+    )))
+}
+
+/// Whether `ip` is an address guest egress reaches.
+fn public(ip: std::net::IpAddr) -> bool {
+    let (bytes, v6) = match ip {
+        std::net::IpAddr::V4(a) => {
+            let mut b = [0; 16];
+            b[..4].copy_from_slice(&a.octets());
+            (b, false)
+        }
+        std::net::IpAddr::V6(a) => (a.octets(), true),
+    };
+    !crate::kernel::egress::refused(bytes, v6)
 }
 
 /// The most bytes the layer `pull` wants may be: what its manifest says it
@@ -305,5 +359,50 @@ fn store(path: &Path, data: &[u8]) {
     let tmp = temp_next_to(path);
     if std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn challenged(name: &str, realm: &str) -> Pull {
+        let mut p = Pull::new(name, Arch::X86_64).unwrap();
+        p.feed(Response {
+            status: 401,
+            headers: vec![(
+                "www-authenticate".into(),
+                format!(r#"Bearer realm="{realm}""#),
+            )],
+            body: vec![],
+        })
+        .unwrap();
+        p
+    }
+
+    #[test]
+    fn a_public_registry_may_not_name_a_private_token_server() {
+        let http = Http::default();
+        for realm in [
+            "https://169.254.169.254/latest/meta-data",
+            "https://127.0.0.1/token",
+            "https://[::1]:8443/token",
+            "https://10.0.0.1/token",
+            "https://localhost/token",
+        ] {
+            let p = challenged("ghcr.io/a/b", realm);
+            let e = check_token_server(&http, &p, p.token_url().unwrap()).unwrap_err();
+            assert!(
+                e.to_string().contains("not a public address"),
+                "{realm}: {e}"
+            );
+        }
+        let p = challenged("ghcr.io/a/b", "https://8.8.8.8/token");
+        check_token_server(&http, &p, p.token_url().unwrap()).unwrap();
+        // A registry on this machine or a private network may.
+        for name in ["localhost:5000/a/b", "10.1.2.3:5000/a/b"] {
+            let p = challenged(name, "https://10.0.0.1/token");
+            check_token_server(&http, &p, p.token_url().unwrap()).unwrap();
+        }
     }
 }

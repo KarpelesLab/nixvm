@@ -211,6 +211,39 @@ impl Pull {
         (self.credentials_bound_here() && (is_https(url) || url_is_loopback(url))).then_some(b)
     }
 
+    /// Whether the registry the pull talks to is this machine.
+    pub(crate) fn registry_is_loopback(&self) -> bool {
+        url_is_loopback(&self.base)
+    }
+
+    /// The registry the pull talks to: `https://registry-1.docker.io`, or a
+    /// mirror's.
+    #[cfg_attr(
+        not(any(
+            all(feature = "fetch", not(target_arch = "wasm32")),
+            feature = "oci-net"
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn registry_base(&self) -> &str {
+        &self.base
+    }
+
+    /// The token server's URL, when [`Pull::next_request`] asks for a token.
+    #[cfg_attr(
+        not(any(
+            all(feature = "fetch", not(target_arch = "wasm32")),
+            feature = "oci-net"
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn token_url(&self) -> Option<&str> {
+        match &self.step {
+            Step::Token { url, .. } => Some(url),
+            _ => None,
+        }
+    }
+
     /// Talk to `base` (`https://mirror.example`) instead of the registry the
     /// name says: a mirror or a pull-through cache.
     #[must_use]
@@ -481,6 +514,18 @@ impl Pull {
         if !is("https://") && !is("http://") {
             return Err(OciError::Registry(format!(
                 "a Bearer challenge whose realm isn't an http(s) URL: {realm:?}"
+            )));
+        }
+        // A plain-http token server only for a registry on this machine
+        // (where the token, and any login, never cross a network).
+        if !is("https://") && !self.registry_is_loopback() {
+            return Err(OciError::Registry(format!(
+                "a Bearer challenge whose realm isn't https: {realm:?}"
+            )));
+        }
+        if realm.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+            return Err(OciError::Registry(format!(
+                "a Bearer challenge whose realm isn't a URL: {realm:?}"
             )));
         }
         let mut url = realm.to_string();
@@ -1134,7 +1179,11 @@ mod tests {
     fn a_realm_that_is_no_http_url_is_refused() {
         for (realm, fine) in [
             ("https://auth.example.com/token", true),
-            ("HTTP://localhost:5000/token", true),
+            ("HTTPS://auth.example.com/token", true),
+            // Plain http for a registry on this machine only.
+            ("HTTP://localhost:5000/token", false),
+            ("http://auth.example.com/token", false),
+            ("https://x/token\r\nx: y", false),
             ("", false),
             ("ftp://x/token", false),
             ("file:///etc/passwd", false),
@@ -1157,6 +1206,15 @@ mod tests {
                 assert!(e.to_string().contains("realm"), "{realm}: {e}");
             }
         }
+        let mut p = Pull::new("localhost:5000/a/b", Arch::X86_64).unwrap();
+        p.feed(unauthorized(
+            r#"Bearer realm="http://localhost:5000/token""#,
+        ))
+        .unwrap();
+        assert_eq!(
+            p.token_url(),
+            Some("http://localhost:5000/token?scope=repository%3Aa%2Fb%3Apull")
+        );
     }
 
     #[test]

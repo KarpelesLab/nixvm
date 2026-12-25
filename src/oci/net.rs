@@ -480,6 +480,16 @@ impl NetPull {
                         .literal()
                         .or_else(|| self.resolved.get(&f.url.host).copied())
                     {
+                        if self.pull.token_url().is_some()
+                            && crate::kernel::egress::refused(a.0, a.1)
+                            && !registry_is_private(&self.pull, &self.resolved)
+                        {
+                            return Err(fetch_err(format!(
+                                "the registry names a token server at {}, which is not a \
+                                 public address",
+                                f.url.host
+                            )));
+                        }
                         f.addr = Some(a);
                         let conn = self
                             .egress
@@ -735,6 +745,21 @@ impl NetPull {
             }
         }
     }
+}
+
+/// Whether the registry `pull` talks to is on this machine or a private
+/// network (by its address, or the one it resolved to): one that may name a
+/// token server there.
+fn registry_is_private(pull: &Pull, resolved: &BTreeMap<String, ([u8; 16], bool)>) -> bool {
+    if pull.registry_is_loopback() {
+        return true;
+    }
+    let Ok(base) = Url::parse(pull.registry_base()) else {
+        return false;
+    };
+    base.literal()
+        .or_else(|| resolved.get(&base.host).copied())
+        .is_some_and(|(ip, v6)| crate::kernel::egress::refused(ip, v6))
 }
 
 #[cfg(test)]
