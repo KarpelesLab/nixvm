@@ -7,9 +7,14 @@
 //! *slid* — every pointer chain in their pages rebased, authenticated
 //! pointers signed with the shared region's keys ([`crate::darwin::cache`]).
 //! nixvm keeps what that made in [`SharedRegion`], and every later Darwin
-//! process maps the same thing at its first `shared_region_check_np`: the
-//! read-only pages are the page cache's, the slid ones one object's for the
-//! whole VM (each process's writes to them copy-on-write).
+//! process of the same user maps the same thing at its first
+//! `shared_region_check_np`: the read-only pages are the page cache's, the
+//! slid ones one object's for all of them (each process's writes to them
+//! copy-on-write). A region is its user's alone — what one user's dyld
+//! maps never runs in another user's processes — holds nothing writable
+//! and executable at once, no code from a process's memory, and no more
+//! than [`MAX_BYTES`] of it and [`MAX_SLIDE_INFO`] of slide info, charged
+//! to the VM's memory limit.
 //!
 //! Slid pages are made as they are first touched — by the task or by the
 //! kernel reading through the mapping — not when the cache is mapped: a
@@ -36,11 +41,34 @@ const MAX_MAPPINGS: u64 = 1024;
 /// `max_prot`/`init_prot` (the others say how to map it).
 const PROT_MASK: u64 = 7;
 
-/// The cache, as mapped: what each Darwin process maps at the same place.
+/// The most bytes of a process's own memory (dyld's dynamic config data,
+/// `fd` -1) one region keeps, and of slide info read from its files: what
+/// a region holds besides pages, charged to the VM's memory limit.
+const MAX_BYTES: u64 = 16 << 20;
+const MAX_SLIDE_INFO: u64 = 64 << 20;
+/// The most users with a region of each kind.
+const MAX_OWNERS: usize = 64;
+
+/// Whose a region is: a user, by its ID as the VM sees it (a user
+/// namespace's root is its creator). A region is made by its owner's first
+/// process to map one and mapped by its owner's processes alone, so that
+/// no process's mappings run in another user's.
+type Owner = u32;
+
+/// The regions of one kind, by owner.
+#[derive(Default)]
 pub(in crate::kernel) struct SharedRegion {
+    owners: std::sync::Mutex<std::collections::HashMap<Owner, Arc<Region>>>,
+}
+
+/// The cache, as mapped: what each of its owner's Darwin processes maps at
+/// the same place.
+struct Region {
     /// Where the cache's header is: what `shared_region_check_np` answers.
     base: u64,
     maps: Vec<RegionMap>,
+    /// The VM's memory limit, held for what the region keeps.
+    _charge: super::ipc::Charge,
 }
 
 /// One mapping of the region.
@@ -191,8 +219,7 @@ impl Kernel {
         if a[0] == u64::MAX {
             return Call::done(0, Post::Bsd);
         }
-        let kind = region_kind(vcpu);
-        let Some(region) = self.darwin_region.lock().unwrap()[kind].clone() else {
+        let Some(region) = self.darwin_region_of(cx, region_kind(vcpu)) else {
             return Call::fail(Errno::EINVAL);
         };
         // (NULL: dyld letting go of a region it won't use.)
@@ -219,7 +246,7 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Call {
         let kind = region_kind(vcpu);
-        if let Some(region) = self.darwin_region.lock().unwrap()[kind].clone() {
+        if let Some(region) = self.darwin_region_of(cx, kind) {
             // Another process was first: this one gets the same.
             return match self.darwin_region_enter(cx, &region, mem) {
                 Ok(()) => Call::done(0, Post::Bsd),
@@ -258,6 +285,7 @@ impl Kernel {
             _ => None,
         };
         let mut out = Vec::new();
+        let (mut bytes, mut slide) = (0u64, 0u64);
         let mut next = 0usize;
         for f in files.chunks(12) {
             let fd = half(f, 0) as i32;
@@ -270,9 +298,9 @@ impl Kernel {
             };
             next += count;
             let made = if fd < 0 {
-                Self::darwin_region_bytes(these, mem)
+                Self::darwin_region_bytes(these, &mut bytes, mem)
             } else {
-                self.darwin_region_file(cx, fd, these, keys, mem)
+                self.darwin_region_file(cx, fd, these, keys, &mut slide, mem)
             };
             match made {
                 Ok(m) => out.extend(m),
@@ -282,27 +310,59 @@ impl Kernel {
         let Some(base) = mappings.first().map(|m| m.address) else {
             return Call::fail(Errno::EINVAL);
         };
-        let region = Arc::new(SharedRegion { base, maps: out });
-        {
-            let mut regions = self.darwin_region.lock().unwrap();
-            let slot = &mut regions[kind];
-            if slot.is_none() {
-                *slot = Some(Arc::clone(&region));
+        // What the region keeps besides pages, and a word for each mapping.
+        let held = bytes + slide + 64 * out.len() as u64;
+        let Some(charge) = super::ipc::Charge::take(&self.memory_quota, held) else {
+            return Call::fail(Errno::ENOMEM);
+        };
+        let made = Arc::new(Region {
+            base,
+            maps: out,
+            _charge: charge,
+        });
+        let kinds = Arc::clone(
+            self.darwin_region.lock().unwrap()[kind].get_or_insert_with(Default::default),
+        );
+        let owner = self.darwin_region_owner(cx);
+        let region = {
+            let mut owners = kinds.owners.lock().unwrap();
+            if !owners.contains_key(&owner) && owners.len() >= MAX_OWNERS {
+                return Call::fail(Errno::ENOMEM);
             }
-        }
+            Arc::clone(owners.entry(owner).or_insert(made))
+        };
         match self.darwin_region_enter(cx, &region, mem) {
             Ok(()) => Call::done(0, Post::Bsd),
             Err(e) => Call::fail(e),
         }
     }
 
-    /// The region's mappings of cache file `fd`.
+    /// Whose region the caller's is.
+    fn darwin_region_owner(&self, cx: &ServiceCtx) -> Owner {
+        let users = self.users.lock().unwrap();
+        users.kernel_id(
+            cx.cur.ns.user,
+            crate::kernel::userns::IdKind::Uid,
+            cx.cur.creds.euid,
+        )
+    }
+
+    /// The caller's region of `kind`, if its owner has one.
+    fn darwin_region_of(&self, cx: &ServiceCtx, kind: usize) -> Option<Arc<Region>> {
+        let kinds = self.darwin_region.lock().unwrap()[kind].clone()?;
+        let owner = self.darwin_region_owner(cx);
+        kinds.owners.lock().unwrap().get(&owner).cloned()
+    }
+
+    /// The region's mappings of cache file `fd` (the bytes of slide info
+    /// read from it added to `held`).
     fn darwin_region_file(
         &self,
         cx: &mut ServiceCtx,
         fd: i32,
         these: &[Mapping],
         keys: Option<(PacCpu, PauthKeys)>,
+        held: &mut u64,
         mem: &GuestMemory,
     ) -> Result<Vec<RegionMap>, Errno> {
         let path = match cx.cur.fds.get(fd) {
@@ -325,7 +385,7 @@ impl Kernel {
             }
             let len = page_len(m)?;
             m.file_offset.checked_add(len).ok_or(Errno::EINVAL)?;
-            let prot = Prot((m.init_prot & PROT_MASK) as u8);
+            let prot = region_prot(m, true)?;
             let backing = if m.slide_size == 0 {
                 Backing::Pages {
                     obj: Arc::clone(&obj),
@@ -353,7 +413,12 @@ impl Kernel {
                     .file_offset
                     .checked_add(m.slide_start - holder.address)
                     .ok_or(Errno::EINVAL)?;
-                let mut raw = vec![0u8; m.slide_size.min(16 << 20) as usize];
+                let want = m.slide_size.min(16 << 20);
+                *held += want;
+                if *held > MAX_SLIDE_INFO {
+                    return Err(Errno::ENOMEM);
+                }
+                let mut raw = vec![0u8; want as usize];
                 read_fully(file.as_ref(), at, &mut raw).map_err(|_| Errno::EIO)?;
                 let info = SlideInfo::parse(&raw).map_err(|_| Errno::EINVAL)?;
                 let slid = FileObj::new(mem.phys_arc(), mem.allocator(), len, false);
@@ -384,21 +449,30 @@ impl Kernel {
     }
 
     /// The region's mappings of memory the process gave (`fd` -1: its
-    /// `file_offset` is the address).
-    fn darwin_region_bytes(these: &[Mapping], mem: &GuestMemory) -> Result<Vec<RegionMap>, Errno> {
+    /// `file_offset` is the address), added to `held`: data, never code.
+    fn darwin_region_bytes(
+        these: &[Mapping],
+        held: &mut u64,
+        mem: &GuestMemory,
+    ) -> Result<Vec<RegionMap>, Errno> {
         these
             .iter()
             .map(|m| {
-                if m.size > 16 << 20 || m.address % PAGE_SIZE != 0 {
+                if m.size > MAX_BYTES || m.address % PAGE_SIZE != 0 {
                     return Err(Errno::EINVAL);
                 }
+                *held += m.size;
+                if *held > MAX_BYTES {
+                    return Err(Errno::ENOMEM);
+                }
+                let prot = region_prot(m, false)?;
                 let bytes = mem
                     .read_vec(m.file_offset, m.size as usize)
                     .map_err(|_| Errno::EFAULT)?;
                 Ok(RegionMap {
                     addr: m.address,
                     len: page_len(m)?,
-                    prot: Prot((m.init_prot & PROT_MASK) as u8),
+                    prot,
                     backing: Backing::Bytes(Arc::new(bytes)),
                 })
             })
@@ -409,7 +483,7 @@ impl Kernel {
     fn darwin_region_enter(
         &self,
         cx: &mut ServiceCtx,
-        region: &SharedRegion,
+        region: &Region,
         mem: &mut GuestMemory,
     ) -> Result<(), Errno> {
         if !mem.range_unmapped(region.base, region.base + PAGE_SIZE) {
@@ -448,6 +522,18 @@ impl Kernel {
     }
 }
 
+/// The protection mapping `m` is given: its `init_prot`, never writable
+/// and executable at once, and executable only from a file (`file`).
+fn region_prot(m: &Mapping, file: bool) -> Result<Prot, Errno> {
+    const WRITE: u64 = 2;
+    const EXECUTE: u64 = 4;
+    let prot = m.init_prot & PROT_MASK;
+    if prot & (WRITE | EXECUTE) == WRITE | EXECUTE || (!file && prot & EXECUTE != 0) {
+        return Err(Errno::EINVAL);
+    }
+    Ok(Prot(prot as u8))
+}
+
 /// Mapping `m`'s length in whole pages: `EINVAL` if that, or its end,
 /// overflows.
 fn page_len(m: &Mapping) -> Result<u64, Errno> {
@@ -474,6 +560,21 @@ fn read_fully(src: &dyn PageSource, off: u64, buf: &mut [u8]) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_region_maps_nothing_writable_and_executable_and_no_given_code() {
+        let m = |init_prot| Mapping {
+            init_prot,
+            ..Mapping::default()
+        };
+        assert_eq!(region_prot(&m(5), true), Ok(Prot(5)));
+        assert_eq!(region_prot(&m(3), true), Ok(Prot(3)));
+        assert_eq!(region_prot(&m(1 | 0x10), true), Ok(Prot(1)));
+        assert_eq!(region_prot(&m(6), true), Err(Errno::EINVAL));
+        assert_eq!(region_prot(&m(7), true), Err(Errno::EINVAL));
+        assert_eq!(region_prot(&m(1), false), Ok(Prot(1)));
+        assert_eq!(region_prot(&m(5), false), Err(Errno::EINVAL));
+    }
 
     #[test]
     fn a_mapping_whose_length_or_end_overflows_is_refused() {
