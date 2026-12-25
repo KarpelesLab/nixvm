@@ -2112,6 +2112,35 @@ impl GuestMemory {
         }
     }
 
+    /// Whether `MADV_REMOVE` may punch the backing out of the mapped pages
+    /// of `[start, end)` (page-aligned): every one in a shared mapping that
+    /// may be written (`vma_is_shared_maywrite`, whatever its protection
+    /// now). `Err(true)` where one is a file's that isn't (Linux's
+    /// `EACCES`), `Err(false)` where one is private anonymous memory, which
+    /// has no file to punch (`EINVAL`).
+    pub fn may_remove(&self, start: u64, end: u64) -> Result<(), bool> {
+        if self
+            .file_maps_in(start, end)
+            .iter()
+            .any(|(_, _, map, _)| !(map.shared && map.maywrite))
+        {
+            return Err(true);
+        }
+        let (lo, hi) = (start.max(self.base), end.min(self.base + self.size));
+        if lo >= hi {
+            return Ok(());
+        }
+        let last = (hi - self.base).div_ceil(PAGE_SIZE) as usize;
+        let mut p = ((lo - self.base) / PAGE_SIZE) as usize;
+        while let Some(q) = self.mapped.find(p, last, |m| m) {
+            if !self.shared_anon[q] {
+                return Err(self.file_backed[q]);
+            }
+            p = self.run_end(q, last);
+        }
+        Ok(())
+    }
+
     /// Every file mapping, as `(start, end, what it maps)`.
     #[must_use]
     pub fn file_maps(&self) -> Vec<(u64, u64, FileMap)> {

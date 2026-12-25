@@ -19,6 +19,8 @@ const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
 /// `MADV_DONTNEED`: drop the pages; a later access reads fresh zeros.
 const MADV_DONTNEED: u64 = 4;
+/// `MADV_REMOVE`: punch the pages out of the shared file behind them.
+const MADV_REMOVE: u64 = 9;
 
 /// Round `v` up to the next page boundary.
 fn page_up(v: u64) -> u64 {
@@ -291,7 +293,9 @@ impl Kernel {
     ///   zero (`FREE` may legally keep contents; zeroing is the conservative
     ///   answer); shared pages keep their contents, as Linux refaults them from
     ///   the shared object; file-backed (ELF) pages keep theirs too.
-    /// - `MADV_REMOVE`: punches the backing out of shared memory (zeros).
+    /// - `MADV_REMOVE`: punches the backing out of shared memory (zeros),
+    ///   only through shared mappings that may be written (`EACCES`, or
+    ///   `EINVAL` for private anonymous memory, otherwise).
     /// - `MADV_DONTFORK`/`MADV_WIPEONFORK` (and `DOFORK`/`KEEPONFORK`): the
     ///   fork policy, applied by the next `fork` (glibc's `arc4random` and
     ///   OpenSSL rely on WIPEONFORK so a child never reuses the parent's
@@ -334,6 +338,19 @@ impl Kernel {
         // `mm/madvise.c`: a gap "does not cause the operation to abort").
         // musl's allocator relies on the error to detect gaps.
         let holes = !range_is_mapped(mem, start, end);
+        // MADV_REMOVE punches a hole in the file behind a shared mapping
+        // that may be written (`madvise_remove`): through one that may not
+        // (a read-only or sealed file's, a SysV `SHM_RDONLY` attachment)
+        // it is EACCES, and private anonymous memory has no file (EINVAL).
+        // Nothing is removed then: it would zero what every other mapper
+        // of the file reads.
+        if advice == MADV_REMOVE {
+            match mem.may_remove(start, end) {
+                Ok(()) => {}
+                Err(true) => return err(Errno::EACCES),
+                Err(false) => return err(Errno::EINVAL),
+            }
+        }
         let mut at = start;
         while let Some(from) = mem.first_mapped(at, end) {
             let to = mem.first_unmapped(from, end).unwrap_or(end);
@@ -346,7 +363,6 @@ impl Kernel {
     /// Give `advice` to `[start, end)`, all of it mapped.
     fn advise(advice: u64, start: u64, end: u64, mem: &mut GuestMemory) {
         const MADV_FREE: u64 = 8;
-        const MADV_REMOVE: u64 = 9;
         const MADV_DONTFORK: u64 = 10;
         const MADV_DOFORK: u64 = 11;
         const MADV_WIPEONFORK: u64 = 18;
@@ -844,16 +860,65 @@ mod tests {
     fn map_sealed_memfd(mem: &mut GuestMemory, at: u64, pages: u64) {
         let obj =
             crate::vcpu::filemap::FileObj::new(mem.phys_arc(), mem.allocator(), 8 * PAGE, true);
+        map_memfd(mem, &obj, at, pages, false);
+    }
+
+    /// A shared mapping of `obj` at `at`, `pages` long: writable if
+    /// `maywrite`, else read-only and never to be made writable.
+    fn map_memfd(
+        mem: &mut GuestMemory,
+        obj: &std::sync::Arc<crate::vcpu::filemap::FileObj>,
+        at: u64,
+        pages: u64,
+        maywrite: bool,
+    ) {
         let map = crate::vcpu::filemap::FileMap {
-            obj: Some(obj),
+            obj: Some(std::sync::Arc::clone(obj)),
             pgoff: 0,
             shared: true,
-            maywrite: false,
+            maywrite,
             name: "/memfd:sealed (deleted)".into(),
             dev: 1,
             ino: 9,
         };
-        mem.map_file(at, pages * PAGE, Prot::READ, map).unwrap();
+        let prot = if maywrite { Prot::rw() } else { Prot::READ };
+        mem.map_file(at, pages * PAGE, prot, map).unwrap();
+    }
+
+    /// MADV_REMOVE punches the file behind a shared mapping only through
+    /// one that may be written (`madvise_remove`'s EACCES): through a
+    /// read-only one it zeroed a sealed memfd's (or a read-only shared
+    /// file's) pages for every other mapper. Private anonymous memory has
+    /// no file: EINVAL.
+    #[test]
+    fn madvise_remove_needs_a_shared_mapping_that_may_be_written() {
+        let (k, mut mem, _cx) = setup();
+        let obj =
+            crate::vcpu::filemap::FileObj::new(mem.phys_arc(), mem.allocator(), 8 * PAGE, true);
+        map_memfd(&mut mem, &obj, 0x1_0000, 1, true);
+        map_memfd(&mut mem, &obj, 0x1_2000, 1, false);
+        mem.write_u64(0x1_0000, 0x5ec2e7).unwrap();
+        assert_eq!(mem.read_u64(0x1_2000).unwrap(), 0x5ec2e7);
+        let eacces = err(Errno::EACCES);
+        assert_eq!(k.sys_madvise(0x1_2000, PAGE, MADV_REMOVE, &mut mem), eacces);
+        // (And with the writable one in the range too: nothing is removed.)
+        assert_eq!(
+            k.sys_madvise(0x1_0000, 3 * PAGE, MADV_REMOVE, &mut mem),
+            eacces
+        );
+        assert_eq!(mem.read_u64(0x1_0000).unwrap(), 0x5ec2e7, "kept");
+        mem.map(0x1_4000, PAGE, Prot::rw()).unwrap();
+        mem.write_u64(0x1_4000, 7).unwrap();
+        let einval = err(Errno::EINVAL);
+        assert_eq!(k.sys_madvise(0x1_4000, PAGE, MADV_REMOVE, &mut mem), einval);
+        assert_eq!(mem.read_u64(0x1_4000).unwrap(), 7);
+        // Through the writable mapping, or shared anonymous memory: zeros.
+        assert_eq!(k.sys_madvise(0x1_0000, PAGE, MADV_REMOVE, &mut mem), 0);
+        assert_eq!(mem.read_u64(0x1_2000).unwrap(), 0);
+        mem.map_shared_anon(0x1_6000, PAGE, Prot::rw()).unwrap();
+        mem.write_u64(0x1_6000, 9).unwrap();
+        assert_eq!(k.sys_madvise(0x1_6000, PAGE, MADV_REMOVE, &mut mem), 0);
+        assert_eq!(mem.read_u64(0x1_6000).unwrap(), 0);
     }
 
     /// The old range of an `mremap` must lie in one mapping (Linux's
