@@ -7,6 +7,8 @@ is opt-in. Both `run` and `restore` accept one of these options.
 * `--control PATH` listens on a new Unix stream socket, mode 0600. It
   checks peer credentials against the socket owner's UID and removes the
   path on exit. Use a private directory outside the guest filesystem.
+  `nixvm ctl --control PATH` likewise refuses a socket served by another
+  UID.
 * `--control-fd N` takes ownership of a connected Unix stream descriptor
   inherited from the launcher, such as one end of a socket pair. Use an
   fd of at least 3. This option trusts the launcher to choose the peer.

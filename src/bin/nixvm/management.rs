@@ -63,8 +63,21 @@ impl Control {
             Self::None => Err(io::Error::other(
                 "missing --control PATH or --control-fd FD",
             )),
-            Self::Path(path) => UnixStream::connect(&path)
-                .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}"))),
+            Self::Path(path) => {
+                let conn = UnixStream::connect(&path)
+                    .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+                // Whatever answers there gets our commands and writes to our
+                // terminal: it must be our own nixvm, not another user's.
+                let theirs = peer_uid(&conn)?;
+                let ours = peer_uid(&UnixStream::pair()?.0)?;
+                if theirs != ours {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("{path}: served by UID {theirs}, not this user ({ours})"),
+                    ));
+                }
+                Ok(conn)
+            }
             Self::Stream(conn) => Ok(conn),
         }
     }
@@ -74,6 +87,13 @@ impl Control {
         writeln!(conn, "{line}")?;
         Ok(conn)
     }
+}
+
+/// The effective UID of whoever opened the other end of `conn` (of a
+/// [`UnixStream::pair`], this process's own: there is no libc `geteuid`).
+fn peer_uid(conn: &UnixStream) -> io::Result<u32> {
+    let sock = oscall::net::BorrowedSocket::from(conn.as_fd());
+    Ok(oscall::net::unix::peer_cred(&sock)?.uid)
 }
 
 /// Adopt an inherited descriptor at argument parsing time, before the VM
