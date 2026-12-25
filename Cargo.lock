@@ -141,7 +141,7 @@ checksum = "e7244eafd1e09e7c4e33043881997aa6ab6dffff3ed2cee3395a278980481d6e"
 
 [[package]]
 name = "nixvm"
-version = "0.0.19"
+version = "0.0.20"
 dependencies = [
  "apkg",
  "compcol",
