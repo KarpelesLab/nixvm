@@ -632,6 +632,7 @@ mod native {
     use super::{ConnOption, Egress, HostConn, HostDgram, Link};
     use std::io::{self, Read, Write};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     /// Native host egress via `std::net` — the real internet, for CLI/test
@@ -694,11 +695,22 @@ mod native {
             // as an address took to answer (up to the timeout, for one that
             // never does), which a client trying several addresses (bun) turned
             // into a hang.
+            //
+            // A thread outlives the guest socket it was for, until its
+            // connect is done: how many there are at once is capped, so a
+            // guest connecting nowhere in a loop can't pile up host threads.
             let addr = sockaddr(ip, v6, port);
+            let slot = ConnectSlot::take(&CONNECTS, MAX_CONNECTS).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "too many host connects in flight",
+                )
+            })?;
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::Builder::new()
                 .name("nixvm-connect".into())
                 .spawn(move || {
+                    let _slot = slot;
                     let _ = tx.send(TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT));
                 })?;
             Ok(Box::new(TcpConn {
@@ -806,6 +818,35 @@ mod native {
     /// How long a host connect may take before it fails: about what Linux's
     /// SYN retries add up to.
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(75);
+
+    /// How many host connects may be in flight at once, process-wide (each
+    /// has a thread of its own, see [`HostEgress::connect_tcp`]).
+    const MAX_CONNECTS: usize = 256;
+
+    /// Host connects in flight.
+    static CONNECTS: AtomicUsize = AtomicUsize::new(0);
+
+    /// One of at most `max` things in flight that `count` counts (a host
+    /// connect: [`CONNECTS`], [`MAX_CONNECTS`]), given back when dropped
+    /// (its thread ends, or never started).
+    #[derive(Debug)]
+    pub(super) struct ConnectSlot(&'static AtomicUsize);
+
+    impl ConnectSlot {
+        pub(super) fn take(count: &'static AtomicUsize, max: usize) -> Option<Self> {
+            if count.fetch_add(1, Ordering::AcqRel) >= max {
+                count.fetch_sub(1, Ordering::AcqRel);
+                return None;
+            }
+            Some(Self(count))
+        }
+    }
+
+    impl Drop for ConnectSlot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 
     /// A host TCP connection: its handshake, on a helper thread, then the
     /// non-blocking stream.
@@ -1257,9 +1298,27 @@ mod sockopt {
 
 #[cfg(all(test, any(unix, nixvm_linux), not(target_arch = "wasm32")))]
 mod connect_tests {
+    use super::native::ConnectSlot;
     use super::{Egress, HostEgress};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+
+    /// Connects in flight are capped, and each gives its place back when
+    /// its thread is done.
+    #[test]
+    fn host_connects_in_flight_are_capped() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let mut held: Vec<ConnectSlot> = (0..4)
+            .map(|_| ConnectSlot::take(&COUNT, 4).unwrap())
+            .collect();
+        assert!(ConnectSlot::take(&COUNT, 4).is_none(), "full");
+        assert_eq!(COUNT.load(Ordering::Acquire), 4);
+        held.pop();
+        let again = ConnectSlot::take(&COUNT, 4);
+        assert!(again.is_some(), "a place given back is taken again");
+        assert!(ConnectSlot::take(&COUNT, 4).is_none());
+    }
 
     /// A host connect returns at once and finishes in the background: a
     /// blocking one froze the whole VM, every guest task's timers included,
