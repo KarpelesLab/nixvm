@@ -50,7 +50,10 @@ pub struct PullOptions<'a> {
     /// A proxy, curl-style: `http://host:port`, `socks5h://host:port`.
     pub proxy: Option<String>,
     /// `(user, password or token)`, for a private image or a higher rate
-    /// limit.
+    /// limit: never sent over plain `http` but to this machine, and only to
+    /// the registry `NIXVM_REGISTRY_HOST` names when that is set (else to
+    /// whichever the reference says, see
+    /// [`Pull::with_credentials`](crate::oci::Pull::with_credentials)).
     pub credentials: Option<(String, String)>,
     /// Talk to this registry (`https://mirror.example`) instead of the one
     /// the reference names: a mirror or a pull-through cache. The digests
@@ -460,6 +463,7 @@ pub fn pull_image_platform(
     }
     if let Some((u, pw)) = &opts.credentials {
         p.set_credentials(u, pw);
+        p.credentials_host_from_env();
     }
     if let Some(b) = &opts.registry_base {
         p.set_registry_base(b);

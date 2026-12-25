@@ -80,6 +80,9 @@ pub struct Pull {
     auth: Option<String>,
     /// `Basic …` from the credentials given, for the token server.
     basic: Option<String>,
+    /// The only registry the credentials go to, when set
+    /// ([`Pull::set_credentials_host`]).
+    credentials_host: Option<String>,
     step: Step,
     /// Tokens fetched, to stop a registry that keeps refusing them.
     tokens: u32,
@@ -124,6 +127,7 @@ impl Pull {
             base,
             auth: None,
             basic: None,
+            credentials_host: None,
             step,
             tokens: 0,
             indexes: 0,
@@ -141,6 +145,12 @@ impl Pull {
 
     /// Log in with `user` and `password` (or a token as the password), for a
     /// private image or a higher rate limit.
+    ///
+    /// They are never sent over plain `http` (but to a loopback host), and
+    /// to a `Bearer` challenge's token server only over `https`. Otherwise
+    /// they go to whichever registry the name says and whatever token server
+    /// it names — a registry the name was chosen by someone else for learns
+    /// them: [`Pull::set_credentials_host`] keeps them to one registry.
     #[must_use]
     pub fn with_credentials(mut self, user: &str, password: &str) -> Self {
         self.set_credentials(user, password);
@@ -153,6 +163,52 @@ impl Pull {
             "Basic {}",
             base64(format!("{user}:{password}").as_bytes())
         ));
+    }
+
+    /// Send the credentials ([`Pull::set_credentials`]) only when pulling
+    /// from `host` (`ghcr.io`, `docker.io`, `localhost:5000`: the registry as
+    /// a name has it, or the host the pull talks to), and to the token server
+    /// it names: a pull from any other registry is anonymous.
+    pub fn set_credentials_host(&mut self, host: &str) {
+        let host = host.trim().trim_end_matches('/');
+        let host = host
+            .strip_prefix("https://")
+            .or_else(|| host.strip_prefix("http://"))
+            .unwrap_or(host);
+        self.credentials_host = Some(host.to_ascii_lowercase());
+    }
+
+    /// [`Pull::set_credentials_host`] from `NIXVM_REGISTRY_HOST`, when that
+    /// is set: what binds `NIXVM_REGISTRY_USER`/`NIXVM_REGISTRY_PASSWORD` to
+    /// one registry.
+    #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+    pub(crate) fn credentials_host_from_env(&mut self) {
+        if let Some(h) = crate::env::var("NIXVM_REGISTRY_HOST").filter(|h| !h.trim().is_empty()) {
+            self.set_credentials_host(&h);
+        }
+    }
+
+    /// Whether the credentials may go to this pull's registry at all.
+    fn credentials_bound_here(&self) -> bool {
+        let Some(want) = &self.credentials_host else {
+            return true;
+        };
+        let want = match want.as_str() {
+            "index.docker.io" | "registry-1.docker.io" => "docker.io",
+            w => w,
+        };
+        let registry = self.reference.registry.to_ascii_lowercase();
+        let base = url_authority(&self.base).map(str::to_ascii_lowercase);
+        let base_host = base.as_deref().map(|a| host_of(a).to_string());
+        want == registry || base.as_deref() == Some(want) || base_host.as_deref() == Some(want)
+    }
+
+    /// The `Basic …` header to send to `url`, if the credentials may go
+    /// there: bound to this registry, and over `https` (or to a loopback
+    /// host).
+    fn basic_for(&self, url: &str) -> Option<&String> {
+        let b = self.basic.as_ref()?;
+        (self.credentials_bound_here() && (is_https(url) || url_is_loopback(url))).then_some(b)
     }
 
     /// Talk to `base` (`https://mirror.example`) instead of the registry the
@@ -188,7 +244,7 @@ impl Pull {
         let (url, digest) = match &self.step {
             Step::Done => return None,
             Step::Token { url, .. } => {
-                if let Some(b) = &self.basic {
+                if let Some(b) = self.basic_for(url) {
                     headers.push(("authorization".to_string(), b.clone()));
                 }
                 return Some(Request {
@@ -381,12 +437,22 @@ impl Pull {
     fn challenge(&mut self, challenge: &str, step: Step) -> Result<Step, OciError> {
         let (scheme, params) = challenge.split_once(' ').unwrap_or((challenge, ""));
         if scheme.eq_ignore_ascii_case("basic") {
-            return match &self.basic {
-                Some(b) => {
+            return match (self.basic_for(&self.base), &self.basic) {
+                (Some(b), _) => {
                     self.auth = Some(b.clone());
                     Ok(step)
                 }
-                None => Err(OciError::Registry(format!(
+                (None, Some(_)) => Err(OciError::Registry(format!(
+                    "{} needs a login (Basic auth), and the credentials aren't sent there: \
+                     {}",
+                    self.reference.registry,
+                    if self.credentials_bound_here() {
+                        "not over plain http"
+                    } else {
+                        "NIXVM_REGISTRY_HOST names another registry"
+                    }
+                ))),
+                (None, None) => Err(OciError::Registry(format!(
                     "{} needs a login (Basic auth)",
                     self.reference.registry
                 ))),
@@ -642,6 +708,44 @@ fn challenge_params(s: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Whether `url` is `https://…`.
+fn is_https(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+/// `host[:port]` of an `http(s)://` URL (without any `user@`).
+pub(crate) fn url_authority(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    Some(authority.rsplit('@').next().unwrap_or(authority))
+}
+
+/// The host of `host[:port]` (an IPv6 one without its brackets).
+pub(crate) fn host_of(authority: &str) -> &str {
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split(']').next().unwrap_or(v6);
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => authority,
+    }
+}
+
+/// Whether `host` is this machine: `localhost`, `127/8`, `::1`.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether `url`'s host is this machine.
+pub(crate) fn url_is_loopback(url: &str) -> bool {
+    url_authority(url).is_some_and(|a| is_loopback_host(host_of(a)))
+}
+
 fn urlencode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -885,6 +989,93 @@ mod tests {
                 .contains(&("authorization".into(), "Basic dTpw".into()))
         );
         assert!(r.url.starts_with("https://ghcr.io/v2/a/b/manifests/latest"));
+    }
+
+    /// A `401` with `challenge`.
+    fn unauthorized(challenge: &str) -> Response {
+        Response {
+            status: 401,
+            headers: vec![("www-authenticate".into(), challenge.into())],
+            body: vec![],
+        }
+    }
+
+    fn authorization(r: &Request) -> Option<&str> {
+        r.headers
+            .iter()
+            .find(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn credentials_go_over_https_only_and_to_the_registry_they_are_bound_to() {
+        let basic = Some("Basic dTpw");
+        // A token server over https gets them; Basic over https too.
+        let mut p = Pull::new("ghcr.io/a/b", Arch::X86_64)
+            .unwrap()
+            .with_credentials("u", "p");
+        p.feed(unauthorized(r#"Bearer realm="https://ghcr.io/token""#))
+            .unwrap();
+        assert_eq!(authorization(&p.next_request().unwrap()), basic);
+
+        // A plain-http registry that isn't this machine asks for Basic: no.
+        let mut p = Pull::new("ghcr.io/a/b", Arch::X86_64)
+            .unwrap()
+            .with_credentials("u", "p")
+            .with_registry_base("http://mirror.example");
+        let e = p.feed(unauthorized(r#"Basic realm="x""#)).unwrap_err();
+        assert!(e.to_string().contains("not over plain http"), "{e}");
+        // One on this machine may.
+        let mut p = Pull::new("localhost:5000/a/b", Arch::X86_64)
+            .unwrap()
+            .with_credentials("u", "p");
+        p.feed(unauthorized(r#"Basic realm="x""#)).unwrap();
+        assert_eq!(authorization(&p.next_request().unwrap()), basic);
+        // A token server on this machine, for a registry on it, may too.
+        let mut p = Pull::new("localhost:5000/a/b", Arch::X86_64)
+            .unwrap()
+            .with_credentials("u", "p");
+        p.feed(unauthorized(
+            r#"Bearer realm="http://127.0.0.1:5000/token""#,
+        ))
+        .unwrap();
+        assert_eq!(authorization(&p.next_request().unwrap()), basic);
+
+        // Bound to another registry: anonymous here, for a token and for
+        // Basic.
+        for bound in ["docker.io", "https://quay.io/"] {
+            let mut p = Pull::new("ghcr.io/a/b", Arch::X86_64)
+                .unwrap()
+                .with_credentials("u", "p");
+            p.set_credentials_host(bound);
+            p.feed(unauthorized(r#"Bearer realm="https://ghcr.io/token""#))
+                .unwrap();
+            assert_eq!(authorization(&p.next_request().unwrap()), None, "{bound}");
+            let mut p = Pull::new("ghcr.io/a/b", Arch::X86_64)
+                .unwrap()
+                .with_credentials("u", "p");
+            p.set_credentials_host(bound);
+            let e = p.feed(unauthorized(r#"Basic realm="x""#)).unwrap_err();
+            assert!(e.to_string().contains("NIXVM_REGISTRY_HOST"), "{e}");
+        }
+        // Bound to this one, by its name or the host it's reached at: sent,
+        // to the token server it names on another host too.
+        for (name, bound) in [
+            ("ghcr.io/a/b", "GHCR.io"),
+            ("alpine", "docker.io"),
+            ("alpine", "index.docker.io"),
+            ("alpine", "registry-1.docker.io"),
+        ] {
+            let mut p = Pull::new(name, Arch::X86_64)
+                .unwrap()
+                .with_credentials("u", "p");
+            p.set_credentials_host(bound);
+            p.feed(unauthorized(
+                r#"Bearer realm="https://auth.docker.io/token""#,
+            ))
+            .unwrap();
+            assert_eq!(authorization(&p.next_request().unwrap()), basic, "{bound}");
+        }
     }
 
     #[test]

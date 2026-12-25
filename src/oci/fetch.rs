@@ -13,7 +13,9 @@ use crate::http::Http;
 const MAX_DOC: usize = 16 << 20;
 
 /// Pull `name` for `arch`, using (and filling) the default cache. Credentials
-/// come from `NIXVM_REGISTRY_USER`/`NIXVM_REGISTRY_PASSWORD` when set.
+/// come from `NIXVM_REGISTRY_USER`/`NIXVM_REGISTRY_PASSWORD` when set, and go
+/// only to the registry `NIXVM_REGISTRY_HOST` names when that is set (else to
+/// whichever registry `name` says: see [`Pull::with_credentials`]).
 ///
 /// # Errors
 /// What the registry or the network said, or what's wrong with the image.
@@ -33,6 +35,7 @@ pub fn pull_platform(name: &str, platform: Platform) -> Result<Image, OciError> 
         crate::env::var("NIXVM_REGISTRY_PASSWORD"),
     ) {
         p = p.with_credentials(&u, &pw);
+        p.credentials_host_from_env();
     }
     let cache = crate::image::ImageStore::default_location()
         .root()

@@ -1124,8 +1124,9 @@ fn with_pull_policy(
 }
 
 /// How an image is pulled from here: `NIXVM_REGISTRY_USER` and
-/// `NIXVM_REGISTRY_PASSWORD` log in, and `policy` says whether a tag the
-/// cache has an answer for is asked for again.
+/// `NIXVM_REGISTRY_PASSWORD` log in (to the registry `NIXVM_REGISTRY_HOST`
+/// names only, when it is set; never over plain http), and `policy` says
+/// whether a tag the cache has an answer for is asked for again.
 #[cfg(all(feature = "oci", feature = "fetch"))]
 fn pull_options<'a>(policy: nixvm::oci::PullPolicy) -> nixvm::image::PullOptions<'a> {
     nixvm::image::PullOptions {
