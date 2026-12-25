@@ -322,6 +322,14 @@ impl UserNamespaces {
             .any(|n| self.table.get(n).is_some_and(|e| e.setgroups_denied))
     }
 
+    /// Whether `setgroups(2)` may run in `ns` (Linux's
+    /// `userns_may_setgroups`): only once its `gid_map` is written, as
+    /// before that dropping a group could gain access to what the group is
+    /// denied (CVE-2014-8989), and only if not denied.
+    pub(super) fn may_setgroups(&self, ns: u32) -> bool {
+        self.map(ns, IdKind::Gid).is_some_and(|m| m.0.is_some()) && !self.setgroups_refused(ns)
+    }
+
     /// Write `/proc/<pid>/setgroups`.
     fn write_setgroups(&mut self, ns: u32, text: &str) -> Result<(), Errno> {
         let entry = self.table.get_mut(&ns).ok_or(Errno::EPERM)?;
@@ -573,7 +581,7 @@ impl Kernel {
             {
                 return err(Errno::EINVAL);
             }
-            Sysno::Setgroups if self.users.lock().unwrap().setgroups_refused(ns) => {
+            Sysno::Setgroups if !self.users.lock().unwrap().may_setgroups(ns) => {
                 return err(Errno::EPERM);
             }
             Sysno::Chown | Sysno::Lchown | Sysno::Fchown | Sysno::Fchownat => {
@@ -1033,6 +1041,31 @@ mod tests {
         cx.cur.ns.user = 0;
         assert_eq!(call(&k, &mut cx, &mut mem, &mut v, Sysno::Write, args), 4);
         assert!(k.users.lock().unwrap().setgroups_refused(2));
+    }
+
+    #[test]
+    fn setgroups_waits_for_the_gid_map() {
+        let mut t = UserNamespaces::default();
+        t.create(1, 0, 1000, 1000).unwrap();
+        assert!(!t.may_setgroups(1), "no gid_map yet");
+        t.write_map(1, IdKind::Gid, "0 1000 1\n", true).unwrap();
+        assert!(t.may_setgroups(1));
+        t.create(2, 0, 1000, 1000).unwrap();
+        t.write_setgroups(2, "deny").unwrap();
+        t.write_map(2, IdKind::Gid, "0 1000 1\n", false).unwrap();
+        assert!(!t.may_setgroups(2), "denied");
+    }
+
+    #[test]
+    fn setgroups_is_refused_before_the_gid_map_is_written() {
+        use super::super::testutil::{call, e, setup};
+        let (k, mut mem, mut v, mut cx) = setup();
+        k.users.lock().unwrap().create(1, 0, 0, 0).unwrap();
+        cx.cur.ns.user = 1;
+        assert_eq!(
+            call(&k, &mut cx, &mut mem, &mut v, Sysno::Setgroups, [0; 6]),
+            e(Errno::EPERM)
+        );
     }
 
     #[test]
