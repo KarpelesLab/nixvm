@@ -203,7 +203,11 @@ impl Guest {
     }
 }
 
-/// One VM at a time in this file (the machine is shared).
+/// One VM at a time in this file (the machine is shared), and nothing
+/// started beside it: a child being started holds copies of this process's
+/// sockets until it runs its program (see
+/// [`nixvm_run_refuses_what_it_cant_publish`]). Taken before a guest is
+/// built, which runs compilers.
 fn one_vm() -> MutexGuard<'static, ()> {
     static VM: Mutex<()> = Mutex::new(());
     VM.lock().unwrap_or_else(PoisonError::into_inner)
@@ -254,8 +258,8 @@ impl Server {
         publish: &[Publish],
         more: impl FnOnce(SandboxBuilder) -> SandboxBuilder,
     ) -> Option<Self> {
-        let dir = guest.dir()?;
         let vm = one_vm();
+        let dir = guest.dir()?;
         let out = Capture::new();
         let mut builder = Sandbox::builder()
             .work_dir(dir)
@@ -996,10 +1000,10 @@ fn a_snapshot_is_refused_with_published_ports_and_resets_a_connection_without() 
 /// asks to be pumped again for a guest that only listens.
 #[test]
 fn a_pumped_vm_takes_connections_between_pumps() {
+    let _vm = one_vm();
     let Some(dir) = Guest::Native.dir() else {
         return;
     };
-    let _vm = one_vm();
     let mut vm = nixvm::vm::Vm::boot_root(
         Box::new(nixvm::fs::Passthrough::new(dir)),
         ["/ingress", "7000", "4"].map(String::from).to_vec(),
@@ -1218,10 +1222,10 @@ fn served(host: SocketAddr) -> (TcpStream, String) {
 /// and nothing listens once it has exited.
 #[test]
 fn nixvm_run_publishes_a_port_says_which_and_closes_it() {
+    let _vm = one_vm();
     let Some(dir) = Guest::Native.dir() else {
         return;
     };
-    let _vm = one_vm();
     // The IPv4 loopback's first, then the IPv6 one's if the host has one.
     let want = if host_has_ipv6() { 2 } else { 1 };
     let (vm, hosts) = Vm::run(
@@ -1262,6 +1266,11 @@ fn nixvm_run_publishes_a_port_says_which_and_closes_it() {
 /// What `-p` doesn't take is said, and nothing runs.
 #[test]
 fn nixvm_run_refuses_what_it_cant_publish() {
+    // Not beside another test either: a child being started holds copies of
+    // this process's sockets until it runs its program, and on macOS a
+    // listener closed meanwhile keeps its port (and takes connections) that
+    // long, which the tests that check a port is free again would see.
+    let _vm = one_vm();
     for (value, why) in [
         ("53/udp", "only TCP ports can be published"),
         ("8000-8010:8000-8010", "port ranges can't be published yet"),
@@ -1294,10 +1303,10 @@ fn nixvm_run_refuses_what_it_cant_publish() {
 /// machine serves on as it was.
 #[test]
 fn a_snapshot_and_a_live_update_are_refused_by_name_with_published_ports() {
+    let _vm = one_vm();
     let Some(dir) = Guest::Native.dir() else {
         return;
     };
-    let _vm = one_vm();
     let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join("publish");
     let sock = scratch.join(format!("ctl.{}.sock", std::process::id()));
     let snap = scratch.join(format!("refused.{}.nxs", std::process::id()));
