@@ -765,8 +765,9 @@ impl NetPull {
                                 )));
                             }
                             let next = f.url.join(&loc)?;
-                            // The registry's token is for the registry only.
-                            if next.host != f.url.host {
+                            // The registry's token is for the registry only,
+                            // and for TLS if it went over TLS.
+                            if leaves(&f.url, &next) {
                                 f.req
                                     .headers
                                     .retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
@@ -797,6 +798,12 @@ impl NetPull {
             }
         }
     }
+}
+
+/// Whether a redirect from `from` to `to` takes a request somewhere its
+/// `Authorization` mustn't follow: another host, or plain http after https.
+fn leaves(from: &Url, to: &Url) -> bool {
+    to.host != from.host || (from.tls && !to.tls)
 }
 
 /// Whether the registry `pull` talks to is on this machine or a private
@@ -904,6 +911,18 @@ mod tests {
             .push(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nab")
             .unwrap();
         assert!(short.eof().is_err());
+    }
+
+    #[test]
+    fn authorization_follows_a_redirect_only_to_the_same_host_over_the_same_tls() {
+        let from = Url::parse("https://r.example/v2/x").unwrap();
+        let to = |u: &str| leaves(&from, &from.join(u).unwrap());
+        assert!(!to("/v2/y"));
+        assert!(!to("https://r.example/v2/y"));
+        assert!(to("http://r.example/v2/y"));
+        assert!(to("https://cdn.example/b"));
+        let plain = Url::parse("http://localhost:5000/v2/x").unwrap();
+        assert!(!leaves(&plain, &plain.join("/v2/y").unwrap()));
     }
 
     #[test]
