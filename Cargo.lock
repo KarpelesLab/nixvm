@@ -4,11 +4,12 @@ version = 4
 
 [[package]]
 name = "apkg"
-version = "0.0.12"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3301461c2e9c90f13102e1be136b5c9845fb5cf47ad9209dcd39337f0f853a9a"
+checksum = "edca35b094901de7eb079681e457b87f30bca0148d1952a56adcb38001fb2436"
 dependencies = [
  "fstool 0.5.8",
+ "oscall",
  "purecrypto",
  "rsurl",
 ]
@@ -161,9 +162,9 @@ dependencies = [
 
 [[package]]
 name = "oscall"
-version = "0.1.7"
+version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aadbc5801a72d3f40bb239d9e26b9e501403a065a9a077f020c319ec2312f136"
+checksum = "cd4ddc0e6d152e4248bb57e87a8f0cf6dd3380e37c95f816511d4cabb8c31b8f"
 
 [[package]]
 name = "pin-project-lite"
