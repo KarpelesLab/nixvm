@@ -296,6 +296,18 @@ impl GpuDevice {
         }
     }
 
+    /// Let context `ctx` name resource `res` in its command buffers (its
+    /// DRM file has a handle to it); commands naming one not attached are
+    /// refused.
+    pub fn attach_resource(&self, ctx: u32, res: u32) {
+        self.inner.lock().unwrap().attach_resource(ctx, res);
+    }
+
+    /// No longer let context `ctx` name resource `res` (its handle closed).
+    pub fn detach_resource(&self, ctx: u32, res: u32) {
+        self.inner.lock().unwrap().detach_resource(ctx, res);
+    }
+
     /// Copy between a resource's backing and the host's copy.
     ///
     /// # Errors

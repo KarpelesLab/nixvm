@@ -174,6 +174,30 @@ impl Drop for DrmInner {
     }
 }
 
+impl DrmState {
+    /// The file's context, made now if it has none, with every resource
+    /// the file has a handle to attached to it.
+    fn context(&mut self, dev: &GpuDevice) -> u32 {
+        if let Some(c) = self.ctx {
+            return c;
+        }
+        let c = dev.create_context();
+        for bo in self.handles.values() {
+            dev.attach_resource(c, bo.res);
+        }
+        self.ctx = Some(c);
+        c
+    }
+
+    /// A handle `h` to `bo` added: its resource is the context's to name.
+    fn insert(&mut self, dev: &GpuDevice, h: u32, bo: Bo) {
+        if let Some(c) = self.ctx {
+            dev.attach_resource(c, bo.res);
+        }
+        self.handles.insert(h, bo);
+    }
+}
+
 impl DrmFile {
     /// A stable identity for the open file.
     #[must_use]
@@ -360,7 +384,14 @@ impl Kernel {
                 }
                 DRM_IOCTL_GEM_CLOSE => {
                     let h = le32(&a, 0);
-                    let bo = inner.st.lock().unwrap().handles.remove(&h).ok_or(EINVAL)?;
+                    let mut st = inner.st.lock().unwrap();
+                    let bo = st.handles.remove(&h).ok_or(EINVAL)?;
+                    // The file's last handle to the resource (it has one at
+                    // most): the context can't name it any more.
+                    if let Some(c) = st.ctx {
+                        dev.detach_resource(c, bo.res);
+                    }
+                    drop(st);
                     dev.unref_resource(bo.res);
                     Ok(false)
                 }
@@ -429,7 +460,8 @@ impl Kernel {
                         let h = super::kms::next_handle(&mut st.next_handle, |h| {
                             st.handles.contains_key(&h)
                         });
-                        st.handles.insert(
+                        st.insert(
+                            dev,
                             h,
                             Bo {
                                 res: buf.0.res,
@@ -470,7 +502,7 @@ impl Kernel {
                     if st.ctx.is_some() {
                         return Err(17); // EEXIST
                     }
-                    st.ctx = Some(dev.create_context());
+                    st.context(dev);
                     Ok(false)
                 }
                 VIRTGPU_RESOURCE_CREATE => {
@@ -501,7 +533,8 @@ impl Kernel {
                     let h = super::kms::next_handle(&mut st.next_handle, |h| {
                         st.handles.contains_key(&h)
                     });
-                    st.handles.insert(
+                    st.insert(
+                        dev,
                         h,
                         Bo {
                             res,
@@ -574,7 +607,7 @@ impl Kernel {
                         .collect();
                     let ctx = {
                         let mut st = inner.st.lock().unwrap();
-                        *st.ctx.get_or_insert_with(|| dev.create_context())
+                        st.context(dev)
                     };
                     dev.submit(ctx, &words)?;
                     // VIRTGPU_EXECBUF_FENCE_FD_OUT: a sync file for the

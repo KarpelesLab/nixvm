@@ -390,6 +390,11 @@ struct QueryRun {
 pub(crate) struct Context {
     subs: FxMap<u32, SubCtx>,
     cur: u32,
+    /// The resources the context may name: those its DRM file has a handle
+    /// to (made or imported), as Linux's `virtio_gpu` attaches them
+    /// (`VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE`). Ids are global, so without
+    /// this one guest process could name another's.
+    attached: std::collections::HashSet<u32>,
 }
 
 /// See the module docs.
@@ -713,6 +718,32 @@ impl Renderer {
         }
     }
 
+    /// Let context `ctx` name resource `res` in its commands.
+    pub(crate) fn attach_resource(&mut self, ctx: u32, res: u32) {
+        if self.resources.contains_key(&res)
+            && let Some(c) = self.contexts.get_mut(&ctx)
+        {
+            c.attached.insert(res);
+        }
+    }
+
+    /// No longer let context `ctx` name resource `res`.
+    pub(crate) fn detach_resource(&mut self, ctx: u32, res: u32) {
+        if let Some(c) = self.contexts.get_mut(&ctx) {
+            c.attached.remove(&res);
+        }
+    }
+
+    /// Whether context `ctx` may name resource `res` (0 being none, which
+    /// any may).
+    pub(crate) fn attached(&self, ctx: u32, res: u32) -> bool {
+        res == 0
+            || self
+                .contexts
+                .get(&ctx)
+                .is_some_and(|c| c.attached.contains(&res))
+    }
+
     fn drop_sub(&mut self, sub: SubCtx) {
         for p in sub.programs.into_values().flatten() {
             self.backend.delete_program(p.gl);
@@ -838,6 +869,10 @@ impl Renderer {
     }
 
     pub(crate) fn destroy_resource(&mut self, id: u32) {
+        // (An id comes round again in time: never attached by then.)
+        for c in self.contexts.values_mut() {
+            c.attached.remove(&id);
+        }
         if let Some(r) = self.resources.remove(&id) {
             match r.host {
                 Host::Buffer { gl, shadow, .. } => {

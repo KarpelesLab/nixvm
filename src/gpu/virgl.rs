@@ -112,6 +112,16 @@ fn w(p: &[u32], n: usize) -> Result<u32, String> {
         .ok_or_else(|| format!("payload too short for word {n}"))
 }
 
+/// Resource `res`, if context `ctx` may name it (see
+/// [`Renderer::attached`]).
+fn res(r: &Renderer, ctx: u32, res: u32) -> Result<u32, String> {
+    if r.attached(ctx, res) {
+        Ok(res)
+    } else {
+        Err(format!("resource {res} is not the context's"))
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn command(r: &mut Renderer, ctx: u32, cmd: u32, obj: u32, p: &[u32]) -> Result<(), String> {
     match cmd {
@@ -173,18 +183,20 @@ fn command(r: &mut Renderer, ctx: u32, cmd: u32, obj: u32, p: &[u32]) -> Result<
                 .0
                 .iter()
                 .take(32)
-                .map(|c| VertexBuffer {
-                    stride: c[0],
-                    offset: c[1],
-                    res: c[2],
+                .map(|c| {
+                    Ok(VertexBuffer {
+                        stride: c[0],
+                        offset: c[1],
+                        res: res(r, ctx, c[2])?,
+                    })
                 })
-                .collect();
+                .collect::<Result<_, String>>()?;
             r.set_vertex_buffers(ctx, vbs);
         }
         SET_INDEX_BUFFER => {
             let ib = if p.len() >= 3 {
                 IndexBuffer {
-                    res: p[0],
+                    res: res(r, ctx, p[0])?,
                     size: p[1],
                     offset: p[2],
                 }
@@ -220,7 +232,7 @@ fn command(r: &mut Renderer, ctx: u32, cmd: u32, obj: u32, p: &[u32]) -> Result<
             r.draw(ctx, &info);
         }
         RESOURCE_INLINE_WRITE => {
-            let res = w(p, 1)?;
+            let res = res(r, ctx, w(p, 1)?)?;
             let level = w(p, 2)?;
             let stride = w(p, 4)?;
             let layer_stride = w(p, 5)?;
@@ -258,7 +270,7 @@ fn command(r: &mut Renderer, ctx: u32, cmd: u32, obj: u32, p: &[u32]) -> Result<
             let ubo = Ubo {
                 offset: w(p, 3)?,
                 len: w(p, 4)?,
-                res: w(p, 5)?,
+                res: res(r, ctx, w(p, 5)?)?,
             };
             r.set_uniform_buffer(ctx, stage, index, ubo);
         }
@@ -285,12 +297,12 @@ fn command(r: &mut Renderer, ctx: u32, cmd: u32, obj: u32, p: &[u32]) -> Result<
                 d: w(p, 13)?,
             };
             r.copy_region(
-                w(p, 1)?,
+                res(r, ctx, w(p, 1)?)?,
                 w(p, 2)?,
                 w(p, 3)?,
                 w(p, 4)?,
                 w(p, 5)?,
-                w(p, 6)?,
+                res(r, ctx, w(p, 6)?)?,
                 w(p, 7)?,
                 sbox,
             );
@@ -314,7 +326,7 @@ fn command(r: &mut Renderer, ctx: u32, cmd: u32, obj: u32, p: &[u32]) -> Result<
             if mask & 0x20 != 0 {
                 glmask |= super::gl::STENCIL_BUFFER_BIT;
             }
-            let (dst, dl) = (w(p, 4)?, w(p, 5)?);
+            let (dst, dl) = (res(r, ctx, w(p, 4)?)?, w(p, 5)?);
             let (dx, dy, dz, dw, dh, dd) = (
                 w(p, 7)?,
                 w(p, 8)?,
@@ -323,7 +335,7 @@ fn command(r: &mut Renderer, ctx: u32, cmd: u32, obj: u32, p: &[u32]) -> Result<
                 w(p, 11)?,
                 w(p, 12)?,
             );
-            let (src, sl) = (w(p, 13)?, w(p, 14)?);
+            let (src, sl) = (res(r, ctx, w(p, 13)?)?, w(p, 14)?);
             let (sx, sy, sz, sw, sh) = (w(p, 16)?, w(p, 17)?, w(p, 18)?, w(p, 19)?, w(p, 20)?);
             // (A box may be flipped and may reach outside the texture,
             // which GL clips: its far edge is wherever the sum lands.)
@@ -478,7 +490,7 @@ fn create_object(r: &mut Renderer, ctx: u32, obj: u32, p: &[u32]) -> Result<(), 
         OBJ_SAMPLER_VIEW => {
             let lv = w(p, 5)?;
             Object::SamplerView(SamplerView {
-                res: w(p, 2)?,
+                res: res(r, ctx, w(p, 2)?)?,
                 format: w(p, 3)? & 0xff_ffff,
                 first_level: lv & 0xff,
                 last_level: (lv >> 8) & 0xff,
@@ -495,7 +507,7 @@ fn create_object(r: &mut Renderer, ctx: u32, obj: u32, p: &[u32]) -> Result<(), 
             max_lod: f(w(p, 5)?),
         }),
         OBJ_SURFACE | OBJ_MSAA_SURFACE => Object::Surface(Surface {
-            res: w(p, 2)?,
+            res: res(r, ctx, w(p, 2)?)?,
             format: w(p, 3)?,
             level: w(p, 4)?,
             first_layer: w(p, 5)? & 0xffff,
@@ -503,10 +515,10 @@ fn create_object(r: &mut Renderer, ctx: u32, obj: u32, p: &[u32]) -> Result<(), 
         OBJ_QUERY => Object::Query(Query {
             ty: w(p, 2)? & 0xffff,
             offset: w(p, 3)?,
-            res: w(p, 4)?,
+            res: res(r, ctx, w(p, 4)?)?,
         }),
         OBJ_STREAMOUT_TARGET => Object::StreamTarget(StreamTarget {
-            res: w(p, 2)?,
+            res: res(r, ctx, w(p, 2)?)?,
             offset: w(p, 3)?,
             size: w(p, 4)?,
             filled: 0,
@@ -678,6 +690,9 @@ DCL CONST[0][0]
         cmds.extend([32.0f32, -32.0, 0.5, 32.0, 32.0, 0.5].map(f32::to_bits));
         cmds.extend([cmd0(CLEAR, 0, 8), 4, 0, 0, 0, 0x3f80_0000, 0, 0, 0]);
         cmds.extend([cmd0(DRAW_VBO, 0, 12), 0, 3, 4, 0, 1, 0, 0, 0, 0, 0, !0, 0]);
+        for r in [rt, vb] {
+            dev.attach_resource(ctx, r);
+        }
         dev.submit(ctx, &cmds).unwrap();
         let calls = calls.lock().unwrap();
         let has = |s: &str| calls.iter().any(|c| c.starts_with(s));
@@ -761,6 +776,9 @@ DCL CONST[0][0]
         ]);
         cmds.extend([cmd0(SET_INDEX_BUFFER, 0, 3), ib, 4, 8]);
         cmds.extend([cmd0(DRAW_VBO, 0, 12), 2, 3, 4, 1, 1, 0, 0, 0, 0, 0, !0, 0]);
+        for r in [rt, ib] {
+            dev.attach_resource(ctx, r);
+        }
         dev.submit(ctx, &cmds).unwrap();
         let calls = calls.lock().unwrap();
         assert!(
@@ -878,6 +896,9 @@ DCL CONST[0][0]
         // Read the multisampled target back through a copy.
         cmds.extend([cmd0(RESOURCE_COPY_REGION, 0, 13), plain, 0, 0, 0, 0, ms, 0]);
         cmds.extend([0, 0, 0, 16, 16, 1]);
+        for r in [ms, plain, vb, so_buf] {
+            dev.attach_resource(ctx, r);
+        }
         dev.submit(ctx, &cmds).unwrap();
         let calls = calls.lock().unwrap();
         let pos = |s: &str| calls.iter().position(|c| c.starts_with(s));
@@ -1031,6 +1052,9 @@ DCL CONST[0][0]
             0,
         ]);
         cmds.extend([cmd0(DRAW_VBO, 0, 12), 0, 3, 4, 0, 1, 0, 0, 0, 0, 0, !0, 0]);
+        for r in [rt, vb] {
+            dev.attach_resource(ctx, r);
+        }
         dev.submit(ctx, &cmds).unwrap();
         dev.transfer(&Transfer {
             to_host: false,
@@ -1101,6 +1125,76 @@ DCL CONST[0][0]
                 .iter()
                 .any(|c| c.starts_with("read_pixels(0, 1, 2, 1, 6408, 5121, 8)"))
         );
+    }
+
+    #[test]
+    fn a_context_names_only_its_own_resources() {
+        let (dev, _, _) = device();
+        let (mine, other) = (dev.create_context(), dev.create_context());
+        let backing = MemBacking::new(16);
+        let buf = dev
+            .create_resource(
+                ResourceDesc {
+                    target: target::BUFFER,
+                    format: 64,
+                    bind: 16,
+                    width: 16,
+                    height: 1,
+                    depth: 1,
+                    array_size: 1,
+                    ..ResourceDesc::default()
+                },
+                backing.clone(),
+            )
+            .unwrap();
+        dev.attach_resource(mine, buf);
+        let write = |v: u32| {
+            vec![
+                cmd0(RESOURCE_INLINE_WRITE, 0, 12),
+                buf,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                4,
+                1,
+                1,
+                v,
+            ]
+        };
+        let read = || {
+            dev.transfer(&Transfer {
+                res: buf,
+                level: 0,
+                bx: Box3 {
+                    x: 0,
+                    y: 0,
+                    z: 0,
+                    w: 16,
+                    h: 1,
+                    d: 1,
+                },
+                offset: 0,
+                stride: 0,
+                layer_stride: 0,
+                to_host: false,
+            })
+            .unwrap();
+            let mut b = [0u8; 4];
+            backing.read(0, &mut b);
+            u32::from_le_bytes(b)
+        };
+        dev.submit(other, &write(0xdead_beef)).unwrap();
+        assert_eq!(read(), 0, "another context's resource");
+        dev.submit(mine, &write(0x1234_5678)).unwrap();
+        assert_eq!(read(), 0x1234_5678);
+        // Its handle closed: no longer.
+        dev.detach_resource(mine, buf);
+        dev.submit(mine, &write(0xdead_beef)).unwrap();
+        assert_eq!(read(), 0x1234_5678);
     }
 
     #[test]
