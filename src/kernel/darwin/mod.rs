@@ -335,6 +335,9 @@ pub(super) struct ProcState {
     wkq: kqueue::Kq,
     /// Workloops (`kevent_id`), by id.
     wls: std::collections::HashMap<u64, workloop::Workloop>,
+    /// What the knotes of all of them hold of the VM's memory limit
+    /// ([`kqueue::Budget`]).
+    knote_charge: ipc::Charge,
     /// Whether `sigreturn` checks its token.
     sigreturn: signal::Validation,
     /// The memory it shares with another mapping (`mach_vm_remap`) that a

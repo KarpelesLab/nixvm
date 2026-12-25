@@ -397,7 +397,60 @@ fn arm_timer(k: &mut Knote, data: i64, now: u128) {
     }
 }
 
+/// What a process's knotes (its kqueues', its workloops' and the
+/// workloops themselves) hold of the VM's memory limit, and how many more
+/// it may have: one change list's worth of additions, each admitted or
+/// refused (`ENOMEM`) as it comes.
+pub(super) struct Budget<'a> {
+    held: usize,
+    charge: &'a mut super::ipc::Charge,
+    quota: Option<&'a std::sync::Arc<crate::limits::Quota>>,
+}
+
+impl<'a> Budget<'a> {
+    /// The knotes of a process, at most.
+    pub(super) const MOST: usize = 1 << 16;
+    /// What one is counted as of the memory limit.
+    const COST: u64 = 256;
+
+    /// The budget of a process holding `held` knotes, charged to `charge`
+    /// (of `quota`, if there is one).
+    pub(super) fn new(
+        held: usize,
+        charge: &'a mut super::ipc::Charge,
+        quota: Option<&'a std::sync::Arc<crate::limits::Quota>>,
+    ) -> Self {
+        // What was removed since is given back (what was added, held).
+        let _ = charge.resize(quota, held as u64 * Self::COST);
+        Self {
+            held,
+            charge,
+            quota,
+        }
+    }
+
+    /// One more knote, if the process may have it.
+    pub(super) fn admit(&mut self) -> bool {
+        if self.held >= Self::MOST
+            || !self
+                .charge
+                .resize(self.quota, (self.held as u64 + 1) * Self::COST)
+        {
+            return false;
+        }
+        self.held += 1;
+        true
+    }
+}
+
 impl ProcState {
+    /// How many knotes the process holds (a workloop counting as one).
+    pub(super) fn knotes(&self) -> usize {
+        let kqs: usize = self.kqs.values().map(Kq::len).sum();
+        let wls: usize = self.wls.values().map(Workloop::knotes).sum();
+        kqs + self.wkq.len() + wls
+    }
+
     /// The descriptors the workqueue kqueue and the workloops watch.
     fn workq_fds(&self) -> Vec<i32> {
         let mut fds = self.wkq.fds();
@@ -427,6 +480,11 @@ impl Kq {
     /// The knotes of a queue, at most.
     const NOTES_MOST: usize = 1 << 16;
 
+    /// How many knotes it holds.
+    pub(super) fn len(&self) -> usize {
+        self.notes.len()
+    }
+
     fn forget_fd(&mut self, fd: i32) {
         self.notes.retain(|k| {
             k.ident != fd as u64 || !matches!(k.filter, filt::READ | filt::WRITE | filt::VNODE)
@@ -449,7 +507,14 @@ impl Kq {
     /// Apply change `c` (`watch`: what an `EVFILT_MACHPORT`, `_PROC` or
     /// `_SIGNAL` change's ident names): an error (Darwin's number) if it
     /// fails.
-    pub(super) fn apply(&mut self, c: &Kev, now: u128, watch: Option<Watch>) -> Result<(), u64> {
+    /// A new knote is one of the process's `budget`.
+    pub(super) fn apply(
+        &mut self,
+        c: &Kev,
+        now: u128,
+        watch: Option<Watch>,
+        budget: &mut Budget,
+    ) -> Result<(), u64> {
         if !matches!(
             c.filter,
             filt::READ
@@ -492,7 +557,9 @@ impl Kq {
             // ENOMEM of an allocation that fails: each `EVFILT_USER` or
             // `EVFILT_TIMER` ident a process made up was one more, kept
             // and searched for as long as the queue lived.
-            None if c.flags & ev::ADD != 0 && self.notes.len() >= Self::NOTES_MOST => {
+            None if c.flags & ev::ADD != 0
+                && (self.notes.len() >= Self::NOTES_MOST || !budget.admit()) =>
+            {
                 return Err(derr::ENOMEM);
             }
             None if c.flags & ev::ADD != 0 => {
@@ -951,7 +1018,10 @@ impl Kernel {
         let mut out = Vec::new();
         let mut first_error = None;
         {
-            let mut st = state.lock().unwrap();
+            let mut guard = state.lock().unwrap();
+            let st = &mut *guard;
+            let held = st.knotes();
+            let mut budget = Budget::new(held, &mut st.knote_charge, Some(&self.memory_quota));
             let kq = if workq {
                 &mut st.wkq
             } else {
@@ -961,7 +1031,7 @@ impl Kernel {
                 }
             };
             for (c, port) in list.iter().zip(ports) {
-                let r = kq.apply(c, now, port);
+                let r = kq.apply(c, now, port, &mut budget);
                 if let Err(e) = r {
                     first_error.get_or_insert(e);
                 }
@@ -1334,9 +1404,12 @@ impl Kernel {
         let watches = self.darwin_knote_watches(cx, &changes, None);
         if let Some(d) = cx.cur.darwin.as_ref() {
             let now = poll::now_ns();
-            let mut st = d.state.lock().unwrap();
+            let mut guard = d.state.lock().unwrap();
+            let st = &mut *guard;
+            let held = st.knotes();
+            let mut budget = Budget::new(held, &mut st.knote_charge, Some(&self.memory_quota));
             for (c, w) in changes.iter().zip(watches) {
-                let _ = st.wkq.apply(c, now, w);
+                let _ = st.wkq.apply(c, now, w, &mut budget);
             }
         }
     }
@@ -1428,7 +1501,9 @@ mod tests {
 
     impl Kq {
         fn apply_t(&mut self, c: &Kev, now: u128) -> Result<(), u64> {
-            self.apply(c, now, None)
+            let mut charge = super::super::ipc::Charge::default();
+            let mut budget = Budget::new(0, &mut charge, None);
+            self.apply(c, now, None, &mut budget)
         }
     }
 
@@ -1441,6 +1516,41 @@ mod tests {
             data,
             ..Kev::default()
         }
+    }
+
+    /// A process's knotes are charged to the VM's memory limit, and past
+    /// what it has, or past the most a process may hold, an add is ENOMEM;
+    /// what is deleted is given back.
+    #[test]
+    fn knotes_are_charged_and_bounded_per_process() {
+        let quota = crate::limits::Quota::new(3 * Budget::COST);
+        let mut charge = super::super::ipc::Charge::default();
+        let mut q = Kq::default();
+        let add = |i| kev(i, filt::USER, ev::ADD, 0, 0);
+        {
+            let mut budget = Budget::new(0, &mut charge, Some(&quota));
+            for i in 1..=3 {
+                assert_eq!(q.apply(&add(i), 0, None, &mut budget), Ok(()));
+            }
+            assert_eq!(q.apply(&add(4), 0, None, &mut budget), Err(derr::ENOMEM));
+            // A change to one it has costs nothing.
+            assert_eq!(q.apply(&add(2), 0, None, &mut budget), Ok(()));
+            let del = kev(1, filt::USER, ev::DELETE, 0, 0);
+            assert_eq!(q.apply(&del, 0, None, &mut budget), Ok(()));
+        }
+        assert_eq!(quota.used(), 3 * Budget::COST);
+        // The next change list counts what is there.
+        {
+            let mut budget = Budget::new(q.len(), &mut charge, Some(&quota));
+            assert_eq!(quota.used(), 2 * Budget::COST);
+            assert_eq!(q.apply(&add(5), 0, None, &mut budget), Ok(()));
+        }
+        drop(charge);
+        assert_eq!(quota.used(), 0);
+        // However much memory there is, a process holds so many.
+        let mut charge = super::super::ipc::Charge::default();
+        let mut budget = Budget::new(Budget::MOST, &mut charge, None);
+        assert_eq!(q.apply(&add(6), 0, None, &mut budget), Err(derr::ENOMEM));
     }
 
     #[test]

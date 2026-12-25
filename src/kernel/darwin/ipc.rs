@@ -533,7 +533,7 @@ impl Charge {
 
     /// Hold `want` bytes of `quota` and no more: whether the limit had
     /// them (with no limit to charge, nothing is held).
-    fn resize(&mut self, quota: Option<&Arc<Quota>>, want: u64) -> bool {
+    pub(super) fn resize(&mut self, quota: Option<&Arc<Quota>>, want: u64) -> bool {
         let Some(quota) = quota else {
             return true;
         };

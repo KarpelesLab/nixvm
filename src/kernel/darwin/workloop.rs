@@ -25,7 +25,7 @@
 
 use std::collections::HashMap;
 
-use super::kqueue::{Kev, Layout, Ready};
+use super::kqueue::{Budget, Kev, Layout, Ready};
 use super::{Call, Kernel, Post, ServiceCtx};
 use crate::abi::errno::Errno;
 use crate::darwin::abi::errno as derr;
@@ -95,6 +95,12 @@ enum Applied {
 }
 
 impl Workloop {
+    /// The knotes it counts as of its process's ([`super::kqueue::Budget`]):
+    /// itself, its sync knotes and its other ones.
+    pub(super) fn knotes(&self) -> usize {
+        1 + self.sync.len() + self.kq.len()
+    }
+
     fn channel(&mut self) -> FutexKey {
         *self.chan.get_or_insert_with(super::wait::channel)
     }
@@ -146,6 +152,7 @@ impl Workloop {
 
     /// Apply change `c` for the thread whose port is `me`: what it did, or
     /// its error (with the change as it is to be returned).
+    /// A new sync knote is one of the process's `budget`.
     fn apply(
         &mut self,
         id: u64,
@@ -153,6 +160,7 @@ impl Workloop {
         me: u32,
         mem: &GuestMemory,
         wake: &mut bool,
+        budget: &mut Budget,
     ) -> Result<Applied, (u64, Kev)> {
         let mut c = *c;
         let cmd = c.fflags & note::COMMANDS;
@@ -234,7 +242,7 @@ impl Workloop {
                 return Ok(Applied::Done);
             }
             // (So many sync knotes a workloop, as a queue has knotes.)
-            if self.sync.len() >= Self::SYNC_MOST && !self.sync.contains_key(&c.ident) {
+            if self.sync.len() >= Self::SYNC_MOST || !budget.admit() {
                 return Err((derr::ENOMEM, c));
             }
             self.sync.insert(c.ident, cmd);
@@ -361,16 +369,19 @@ impl Kernel {
         let ports = self.darwin_knote_watches(cx, &list, None);
         let now = crate::kernel::poll::now_ns();
         let chan = {
-            let mut st = state.lock().unwrap();
+            let mut guard = state.lock().unwrap();
+            let st = &mut *guard;
+            let held = st.knotes();
+            let mut budget = Budget::new(held, &mut st.knote_charge, Some(&self.memory_quota));
             // A process has so many workloops, ENOMEM past it: each id it
             // made up was one more, kept for as long as it lived.
-            if st.wls.len() >= Workloop::MOST && !st.wls.contains_key(&id) {
+            if !st.wls.contains_key(&id) && (st.wls.len() >= Workloop::MOST || !budget.admit()) {
                 return Call::fail(Errno::ENOMEM);
             }
             let wl = st.wls.entry(id).or_default();
             for (c, port) in list.iter().zip(ports) {
                 if c.filter != EVFILT_WORKLOOP {
-                    if let Err(e) = wl.kq.apply(c, now, port) {
+                    if let Err(e) = wl.kq.apply(c, now, port, &mut budget) {
                         let mut k = *c;
                         k.flags |= ev::ERROR;
                         k.data = e as i64;
@@ -378,7 +389,7 @@ impl Kernel {
                     }
                     continue;
                 }
-                match wl.apply(id, c, me, mem, &mut wake) {
+                match wl.apply(id, c, me, mem, &mut wake, &mut budget) {
                     Ok(Applied::Done) => {}
                     Ok(Applied::Wait(ident)) => wait = Some(ident),
                     Err((e, mut k)) => {
@@ -441,7 +452,10 @@ impl Kernel {
         };
         let mut wake = false;
         let chan = {
-            let mut st = state.lock().unwrap();
+            let mut guard = state.lock().unwrap();
+            let st = &mut *guard;
+            let held = st.knotes();
+            let mut budget = Budget::new(held, &mut st.knote_charge, Some(&self.memory_quota));
             // (The workloop it served: none is made here.)
             let Some(wl) = st.wls.get_mut(&id) else {
                 return;
@@ -449,9 +463,9 @@ impl Kernel {
             let now = crate::kernel::poll::now_ns();
             for c in &changes {
                 if c.filter == EVFILT_WORKLOOP {
-                    let _ = wl.apply(id, c, me, mem, &mut wake);
+                    let _ = wl.apply(id, c, me, mem, &mut wake, &mut budget);
                 } else {
-                    let _ = wl.kq.apply(c, now, None);
+                    let _ = wl.kq.apply(c, now, None, &mut budget);
                 }
             }
             wl.servicer = None;
