@@ -14,6 +14,8 @@ use super::qtype::{A, AAAA, ANY};
 const CLASS_IN: u16 = 1;
 /// The `OPT` pseudo-record type (EDNS).
 const TYPE_OPT: u16 = 41;
+/// The `OPT` flag `DO`: DNSSEC records wanted.
+const OPT_DO: u16 = 0x8000;
 /// The TTL of the addresses a [`Resolution::Addresses`] answer carries.
 pub(super) const TTL: u32 = 60;
 /// A DNS header's size.
@@ -51,6 +53,11 @@ pub(super) struct Query {
     pub udp_size: usize,
     /// Whether the query carried an `OPT` record (the answer then does too).
     pub edns: bool,
+    /// Checking disabled (`CD`): the guest validates DNSSEC itself.
+    pub cd: bool,
+    /// The flags of its `OPT` carried on: `DO` (DNSSEC records wanted), or
+    /// none.
+    pub opt_flags: u16,
 }
 
 /// Parse `msg` as a standard query (`QR` clear, opcode 0) of one question,
@@ -100,6 +107,7 @@ pub(super) fn parse_query(msg: &[u8]) -> Option<Query> {
     let question = msg[HEADER..at].to_vec();
     let mut udp_size = UDP_PLAIN;
     let mut edns = false;
+    let mut opt_flags = 0;
     if ar == 1 {
         // An `OPT`: the root name, its type, the UDP size as its class, a
         // TTL and its data.
@@ -111,6 +119,7 @@ pub(super) fn parse_query(msg: &[u8]) -> Option<Query> {
         msg.get(at + 11..at + 11 + rdlen)?;
         udp_size = usize::from(size.clamp(UDP_PLAIN as u16, UDP_EDNS));
         edns = true;
+        opt_flags = u16_at(msg, at + 7)? & OPT_DO;
     }
     Some(Query {
         id,
@@ -121,7 +130,38 @@ pub(super) fn parse_query(msg: &[u8]) -> Option<Query> {
         question,
         udp_size,
         edns,
+        cd: flags & 0x0010 != 0,
+        opt_flags,
     })
+}
+
+/// `q` as a query of our own making, to send in the guest's stead: its ID,
+/// `RD` and `CD`, its question, and an `OPT` with its UDP size (and `DO`) if
+/// it had one, nothing else. What the guest sent past those (trailing bytes,
+/// `OPT` options, other flags) never leaves, so a query carries no more than
+/// its question.
+pub(super) fn wire(q: &Query) -> Vec<u8> {
+    let mut flags: u16 = 0;
+    if q.rd {
+        flags |= 0x0100;
+    }
+    if q.cd {
+        flags |= 0x0010;
+    }
+    let mut m = Vec::with_capacity(HEADER + q.question.len() + 11);
+    m.extend_from_slice(&q.id.to_be_bytes());
+    m.extend_from_slice(&flags.to_be_bytes());
+    m.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, u8::from(q.edns)]);
+    m.extend_from_slice(&q.question);
+    if q.edns {
+        let size = q.udp_size as u16;
+        m.extend_from_slice(&[0, 0, TYPE_OPT as u8]);
+        m.extend_from_slice(&size.to_be_bytes());
+        m.extend_from_slice(&[0, 0]);
+        m.extend_from_slice(&(q.opt_flags & OPT_DO).to_be_bytes());
+        m.extend_from_slice(&[0, 0]);
+    }
+    m
 }
 
 /// A name's labels in presentation form: lower-case, dot-separated, no
@@ -674,6 +714,38 @@ pub(crate) mod tests {
                 panic!("a cut answer parsed: {a:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_query_is_rebuilt_from_its_question_alone() {
+        // Trailing bytes, an OPT carrying options and a big size, odd flags.
+        let mut m = query(0x4242, "Mixed.Case.test", A, true);
+        m[3] |= 0x30; // AD and CD
+        let opt = m.len() - 11;
+        m[opt + 3..opt + 5].copy_from_slice(&4096u16.to_be_bytes());
+        m[opt + 7] = 0x80; // DO
+        m[opt + 9..opt + 11].copy_from_slice(&8u16.to_be_bytes());
+        m.extend_from_slice(&[0, 10, 0, 4, 1, 2, 3, 4]); // a cookie-ish option
+        m.extend_from_slice(b"smuggled payload");
+        let q = parse_query(&m).unwrap();
+        let w = wire(&q);
+        assert!(!w.windows(8).any(|x| x == b"smuggled"));
+        assert_eq!(
+            w.len(),
+            HEADER + q.question.len() + 11,
+            "header, question, a bare OPT"
+        );
+        let again = parse_query(&w).unwrap();
+        assert_eq!(again.name, "mixed.case.test");
+        assert_eq!(again.question, q.question, "the question as asked");
+        assert!(again.rd && again.cd && again.edns);
+        assert_eq!(again.opt_flags, OPT_DO);
+        assert_eq!(again.udp_size, 1232);
+        assert_eq!(u16_at(&w, 2), Some(0x0110), "RD and CD only");
+        // No OPT in, none out.
+        let q = parse_query(&query(1, "a.test", A, false)).unwrap();
+        let w = wire(&q);
+        assert_eq!(w, query(1, "a.test", A, false));
     }
 
     #[test]

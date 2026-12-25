@@ -49,7 +49,11 @@ use crate::snapshot::rec::Bytes;
 ///   none through. A connection to an address none of them resolved to is
 ///   refused (`ECONNREFUSED`).
 /// * **UDP** carries only DNS queries for allowed names; any other datagram
-///   fails with `EPERM`. No ICMP.
+///   fails with `EPERM`. No ICMP. A query that goes out (over UDP or TCP) is
+///   rebuilt from its header and question (and a bare EDNS `OPT`), never
+///   the guest's own bytes; only answers to the queries asked come back, a
+///   UDP one only from the server and port it was sent to, and anything
+///   else arriving is dropped.
 ///
 /// What it can't see: what an allowed TLS connection carries (an HTTP
 /// request inside it may ask the same server for another host — "domain
@@ -328,11 +332,31 @@ impl Allowlisted {
     ) -> io::Result<Box<dyn HostConn>> {
         if port == 53 {
             let f = saved.filter.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+            if f.pending.len() > MAX_PENDING
+                || f.pending.iter().any(|(_, n)| !self.list.allows(n))
+                || f.from_up.0.len() >= MAX_FRAME
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             let mut dns = DnsFilter::new(self, inner);
-            dns.pending = f.pending.iter().cloned().collect();
+            dns.pending = f
+                .pending
+                .iter()
+                .map(|(id, name)| Pending {
+                    id: *id,
+                    name: name.clone(),
+                    server: None,
+                })
+                .collect();
             dns.from_guest.clone_from(&f.from_guest.0);
             dns.to_up.clone_from(&f.to_up.0);
             dns.from_up.clone_from(&f.from_up.0);
+            dns.to_guest = f.to_guest.0.iter().copied().collect();
+            dns.up_eof = f.up_eof;
+            // Before `raw` marked it, `from_up` was what the guest had.
+            if !f.raw {
+                dns.given = dns.from_up.len();
+            }
             return Ok(Box::new(dns));
         }
         let f = saved.named.as_ref().ok_or(io::ErrorKind::InvalidData)?;
@@ -513,41 +537,62 @@ impl Egress for Allowlisted {
 /// Queries in flight a resolver's answers are matched against, at most.
 const MAX_PENDING: usize = 64;
 
-/// Remember that query `id` asked for `name`.
-fn expect(pending: &mut VecDeque<(u16, String)>, id: u16, name: String) {
+/// A query sent on the guest's behalf, awaiting its answer.
+#[derive(Debug, Clone)]
+struct Pending {
+    id: u16,
+    name: String,
+    /// The server it went to, which alone may answer it: `None` over TCP
+    /// (the connection is to one server), and for a query restored from a
+    /// snapshot, which doesn't say.
+    server: Option<(IpAddr, u16)>,
+}
+
+/// Remember that query `id` asked `server` for `name`.
+fn expect(pending: &mut VecDeque<Pending>, id: u16, name: String, server: Option<(IpAddr, u16)>) {
     if pending.len() == MAX_PENDING {
         pending.pop_front();
     }
-    pending.push_back((id, name));
+    pending.push_back(Pending { id, name, server });
 }
 
-/// Learn the addresses an answer to one of `pending` gives.
+/// Whether `msg`, from `from`, answers one of `pending`; if so it is no
+/// longer pending, and the addresses it gives are learnt.
 fn learn_from(
-    pending: &mut VecDeque<(u16, String)>,
+    pending: &mut VecDeque<Pending>,
     seen: &Mutex<Seen>,
     list: &NameAllowlist,
     msg: &[u8],
-) {
+    from: Option<(IpAddr, u16)>,
+) -> bool {
     let Some(a) = dns::parse_answer(msg) else {
-        return;
+        return false;
     };
-    if let Some(i) = pending
+    let Some(i) = pending
         .iter()
-        .position(|(id, name)| *id == a.id && *name == a.name)
-    {
-        pending.remove(i);
-        locked(seen).learn_answer(list, &a, clock_now());
-    }
+        .position(|p| p.id == a.id && p.name == a.name && (p.server.is_none() || p.server == from))
+    else {
+        return false;
+    };
+    pending.remove(i);
+    locked(seen).learn_answer(list, &a, clock_now());
+    true
 }
 
-/// UDP that carries only DNS queries for allowed names to port 53, and
-/// learns the addresses their answers give.
+/// How many datagrams one [`DnsOnlyDgram::recv_from`] discards at most
+/// looking for an answer, before it says there is none for now.
+const MAX_DISCARDS: usize = 256;
+
+/// UDP that carries only DNS queries for allowed names to port 53, each
+/// rebuilt from its question ([`dns::wire`]), and lets in only their
+/// answers, from the server each was sent to: every other datagram that
+/// arrives is dropped. It learns the addresses those answers give.
 #[derive(Debug)]
 struct DnsOnlyDgram {
     inner: Box<dyn HostDgram>,
     list: Arc<NameAllowlist>,
     seen: Arc<Mutex<Seen>>,
-    pending: VecDeque<(u16, String)>,
+    pending: VecDeque<Pending>,
 }
 
 impl HostDgram for DnsOnlyDgram {
@@ -558,7 +603,11 @@ impl HostDgram for DnsOnlyDgram {
     #[cfg(any(feature = "tunnel", unix, nixvm_linux))]
     fn snapshot_udp(&self) -> Option<TunnelUdpImage> {
         let mut image = self.inner.snapshot_udp()?;
-        image.pending = self.pending.iter().cloned().collect();
+        image.pending = self
+            .pending
+            .iter()
+            .map(|p| (p.id, p.name.clone()))
+            .collect();
         Some(image)
     }
     #[cfg(any(feature = "tunnel", unix, nixvm_linux))]
@@ -568,7 +617,16 @@ impl HostDgram for DnsOnlyDgram {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        self.pending = saved.pending.iter().cloned().collect();
+        // The image doesn't say which server each went to: any may answer.
+        self.pending = saved
+            .pending
+            .iter()
+            .map(|(id, name)| Pending {
+                id: *id,
+                name: name.clone(),
+                server: None,
+            })
+            .collect();
         self.inner.restore_udp(saved)
     }
 
@@ -577,33 +635,54 @@ impl HostDgram for DnsOnlyDgram {
         let Some(q) = q.filter(|q| self.list.allows(&q.name)) else {
             return Err(denied("only DNS for allowed names leaves over UDP"));
         };
-        expect(&mut self.pending, q.id, q.name);
-        self.inner.send_to(buf, ip, v6, port)
+        let msg = dns::wire(&q);
+        expect(&mut self.pending, q.id, q.name, Some((ip_of(ip, v6), port)));
+        self.inner.send_to(&msg, ip, v6, port)?;
+        Ok(buf.len())
     }
 
     fn recv_from(&mut self) -> io::Result<Option<Datagram>> {
-        let d = self.inner.recv_from()?;
-        if let Some((_, _, 53, msg)) = &d {
-            learn_from(&mut self.pending, &self.seen, &self.list, msg);
+        for _ in 0..MAX_DISCARDS {
+            let Some(d) = self.inner.recv_from()? else {
+                return Ok(None);
+            };
+            let from = Some((ip_of(d.0, d.1), d.2));
+            if learn_from(&mut self.pending, &self.seen, &self.list, &d.3, from) {
+                return Ok(Some(d));
+            }
         }
-        Ok(d)
+        Ok(None)
     }
 }
 
-/// DNS over TCP that carries only queries for allowed names, and learns the
-/// addresses their answers give.
+/// The most of the resolver's stream held while reading an answer: one
+/// whole message and its length.
+const MAX_FRAME: usize = 2 + 65_535;
+
+/// DNS over TCP that carries only queries for allowed names, each rebuilt
+/// from its question ([`dns::wire`]), and passes back only their answers,
+/// whole (anything else the resolver sends is dropped); it learns the
+/// addresses those give.
 #[derive(Debug)]
 struct DnsFilter {
     inner: Box<dyn HostConn>,
     list: Arc<NameAllowlist>,
     seen: Arc<Mutex<Seen>>,
-    pending: VecDeque<(u16, String)>,
+    pending: VecDeque<Pending>,
     /// The guest's part of a query not complete yet.
     from_guest: Vec<u8>,
     /// Checked queries not yet sent.
     to_up: Vec<u8>,
-    /// A copy of the answers' stream, to read them whole.
+    /// The resolver's part of a message not complete yet.
     from_up: Vec<u8>,
+    /// Checked answers the guest hasn't read yet.
+    to_guest: VecDeque<u8>,
+    /// How much of the message in `from_up` the guest already has: restored
+    /// from a snapshot made before answers were held back (then `from_up`
+    /// was a copy of what had gone to the guest).
+    given: usize,
+    /// The resolver closed its side.
+    up_eof: bool,
 }
 
 impl DnsFilter {
@@ -616,6 +695,9 @@ impl DnsFilter {
             from_guest: Vec::new(),
             to_up: Vec::new(),
             from_up: Vec::new(),
+            to_guest: VecDeque::new(),
+            given: 0,
+            up_eof: false,
         }
     }
 
@@ -632,6 +714,23 @@ impl DnsFilter {
         }
         Ok(())
     }
+
+    /// Move the whole answers in `from_up` to the guest's side, dropping
+    /// what answers no pending query.
+    fn take_answers(&mut self) -> io::Result<()> {
+        while let Some(m) = dns::take_frame(&mut self.from_up) {
+            let ok = learn_from(&mut self.pending, &self.seen, &self.list, &m, None);
+            let given = std::mem::take(&mut self.given);
+            if given > 0 && !ok {
+                // Part of it already went: the stream can't be mended.
+                return Err(denied("the resolver's answer answers nothing asked"));
+            }
+            if ok {
+                self.to_guest.extend(&dns::framed(&m)[given..]);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl HostConn for DnsFilter {
@@ -641,6 +740,10 @@ impl HostConn for DnsFilter {
     }
     #[cfg(any(feature = "tunnel", unix, nixvm_linux))]
     fn snapshot_tcp(&self) -> io::Result<Option<TunnelTcpImage>> {
+        if self.given > 0 {
+            // Still mid-way through an answer restored the old way.
+            return Ok(None);
+        }
         let Some(mut image) = self.inner.snapshot_tcp()? else {
             return Ok(None);
         };
@@ -648,7 +751,15 @@ impl HostConn for DnsFilter {
             from_guest: Bytes(self.from_guest.clone()),
             to_up: Bytes(self.to_up.clone()),
             from_up: Bytes(self.from_up.clone()),
-            pending: self.pending.iter().cloned().collect(),
+            to_guest: Bytes(self.to_guest.iter().copied().collect()),
+            // Marks `from_up` as not given to the guest yet.
+            raw: true,
+            up_eof: self.up_eof,
+            pending: self
+                .pending
+                .iter()
+                .map(|p| (p.id, p.name.clone()))
+                .collect(),
             ..Default::default()
         });
         Ok(Some(image))
@@ -664,8 +775,8 @@ impl HostConn for DnsFilter {
             let Some(q) = q else {
                 return Err(denied("only DNS for allowed names"));
             };
-            expect(&mut self.pending, q.id, q.name);
-            self.to_up.extend_from_slice(&dns::framed(&frame));
+            self.to_up.extend_from_slice(&dns::framed(&dns::wire(&q)));
+            expect(&mut self.pending, q.id, q.name, None);
         }
         self.flush()?;
         Ok(buf.len())
@@ -673,12 +784,24 @@ impl HostConn for DnsFilter {
 
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.flush()?;
-        let n = self.inner.recv(buf)?;
-        if self.from_up.len() + n <= 2 * 65_538 {
-            self.from_up.extend_from_slice(&buf[..n]);
+        self.take_answers()?;
+        let mut chunk = [0u8; 16 * 1024];
+        while self.to_guest.is_empty() && !self.up_eof {
+            let room = (MAX_FRAME - self.from_up.len()).min(chunk.len());
+            match self.inner.recv(&mut chunk[..room])? {
+                0 => self.up_eof = true,
+                n => {
+                    self.from_up.extend_from_slice(&chunk[..n]);
+                    self.take_answers()?;
+                }
+            }
         }
-        while let Some(m) = dns::take_frame(&mut self.from_up) {
-            learn_from(&mut self.pending, &self.seen, &self.list, &m);
+        if self.to_guest.is_empty() {
+            return Ok(0); // the resolver's end, a partial answer dropped
+        }
+        let n = buf.len().min(self.to_guest.len());
+        for (dst, src) in buf.iter_mut().zip(self.to_guest.drain(..n)) {
+            *dst = src;
         }
         Ok(n)
     }
@@ -688,10 +811,10 @@ impl HostConn for DnsFilter {
         self.inner.shutdown_write();
     }
     fn poll_readable(&mut self) -> bool {
-        self.inner.poll_readable()
+        !self.to_guest.is_empty() || self.up_eof || self.inner.poll_readable()
     }
     fn readable_len(&mut self) -> usize {
-        self.inner.readable_len()
+        self.to_guest.len()
     }
     fn poll_connect(&mut self) -> io::Result<bool> {
         self.inner.poll_connect()
@@ -1142,6 +1265,175 @@ mod tests {
         let (_, _, _, m) = d.recv_from().unwrap().unwrap();
         assert_eq!(rcode_and_addrs(&m).1, vec![IpAddr::from([198, 51, 100, 1])]);
         assert!(e.connect_tcp(there, false, 443).is_ok(), "learnt");
+    }
+
+    /// Both ends of a scripted UDP resolver: what was sent, and datagrams
+    /// waiting to arrive.
+    #[derive(Debug, Default)]
+    struct Wire {
+        sent: Vec<Datagram>,
+        inbound: VecDeque<Datagram>,
+    }
+    #[derive(Debug)]
+    struct Scripted(Arc<Mutex<Wire>>);
+    impl HostDgram for Scripted {
+        fn send_to(&mut self, b: &[u8], ip: [u8; 16], v6: bool, port: u16) -> io::Result<usize> {
+            self.0.lock().unwrap().sent.push((ip, v6, port, b.to_vec()));
+            Ok(b.len())
+        }
+        fn recv_from(&mut self) -> io::Result<Option<Datagram>> {
+            Ok(self.0.lock().unwrap().inbound.pop_front())
+        }
+    }
+    /// A backend whose UDP is [`Scripted`] and whose TCP is [`Script`].
+    #[derive(Debug, Default)]
+    struct Scripts(Arc<Mutex<Wire>>, Arc<Mutex<Wire>>);
+    #[derive(Debug)]
+    struct Script(Arc<Mutex<Wire>>);
+    impl HostConn for Script {
+        fn recv(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            let mut w = self.0.lock().unwrap();
+            let Some(mut d) = w.inbound.pop_front() else {
+                return Err(io::ErrorKind::WouldBlock.into());
+            };
+            let n = b.len().min(d.3.len());
+            b[..n].copy_from_slice(&d.3[..n]);
+            if n < d.3.len() {
+                d.3.drain(..n);
+                w.inbound.push_front(d);
+            }
+            Ok(n)
+        }
+        fn send(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .sent
+                .push(([0; 16], false, 53, b.to_vec()));
+            Ok(b.len())
+        }
+        fn shutdown_write(&mut self) {}
+        fn poll_readable(&mut self) -> bool {
+            false
+        }
+    }
+    impl Egress for Scripts {
+        fn connect_tcp(&self, _: [u8; 16], _: bool, _: u16) -> io::Result<Box<dyn HostConn>> {
+            Ok(Box::new(Script(self.1.clone())))
+        }
+        fn open_udp(&self) -> io::Result<Box<dyn HostDgram>> {
+            Ok(Box::new(Scripted(self.0.clone())))
+        }
+    }
+
+    fn answer_for(id: u16, name: &str, last: u8) -> Vec<u8> {
+        let q = dns::parse_query(&query(id, name, A, false)).unwrap();
+        dns::build(&q, 0, &[IpAddr::from([198, 51, 100, last])], 512)
+    }
+
+    fn v4_53(a: [u8; 4]) -> ([u8; 16], bool, u16) {
+        let mut ip = [0u8; 16];
+        ip[..4].copy_from_slice(&a);
+        (ip, false, 53)
+    }
+
+    #[test]
+    fn udp_dns_goes_rebuilt_and_only_its_server_answers() {
+        let scripts = Scripts::default();
+        let (udp, _) = (scripts.0.clone(), scripts.1.clone());
+        let e = NameAllowlist::new()
+            .allow("ok.test")
+            .unwrap()
+            .wrap(Box::new(scripts));
+        let mut d = e.open_udp().unwrap();
+        let (server, _, _) = v4_53([9, 9, 9, 9]);
+        let (other, _, _) = v4_53([8, 8, 4, 4]);
+        // Trailing bytes after the question never leave.
+        let mut q = query(7, "ok.test", A, false);
+        let asked = q.clone();
+        q.extend_from_slice(b"exfiltrated");
+        assert_eq!(d.send_to(&q, server, false, 53).unwrap(), q.len());
+        assert_eq!(udp.lock().unwrap().sent[0].3, asked);
+        let learnt = |last: u8| {
+            let mut a = [0u8; 16];
+            a[..4].copy_from_slice(&[198, 51, 100, last]);
+            e.connect_tcp(a, false, 443).is_ok()
+        };
+        {
+            let mut w = udp.lock().unwrap();
+            // The right ID and name, from another server or port: dropped.
+            w.inbound
+                .push_back((other, false, 53, answer_for(7, "ok.test", 1)));
+            w.inbound
+                .push_back((server, false, 5353, answer_for(7, "ok.test", 2)));
+            // Not an answer, and an answer to nothing asked: dropped.
+            w.inbound
+                .push_back((server, false, 53, b"tunnelled data".to_vec()));
+            w.inbound
+                .push_back((server, false, 53, answer_for(8, "ok.test", 3)));
+            // The answer.
+            w.inbound
+                .push_back((server, false, 53, answer_for(7, "ok.test", 4)));
+            // Answered already: a second copy is dropped.
+            w.inbound
+                .push_back((server, false, 53, answer_for(7, "ok.test", 5)));
+        }
+        let (from, _, port, m) = d.recv_from().unwrap().unwrap();
+        assert_eq!((from, port), (server, 53));
+        assert_eq!(m, answer_for(7, "ok.test", 4));
+        assert!(d.recv_from().unwrap().is_none());
+        assert!(learnt(4));
+        for last in [1, 2, 3, 5] {
+            assert!(!learnt(last), "{last}");
+        }
+    }
+
+    #[test]
+    fn tcp_dns_goes_rebuilt_and_only_answers_come_back() {
+        let scripts = Scripts::default();
+        let tcp = scripts.1.clone();
+        let e = NameAllowlist::new()
+            .allow("ok.test")
+            .unwrap()
+            .wrap(Box::new(scripts));
+        let mut c = e.connect_tcp([9; 16], false, 53).unwrap();
+        let mut q = query(3, "ok.test", A, true);
+        let asked = q.clone();
+        // An OPT option the guest added: dropped from what goes.
+        let n = q.len();
+        q[n - 1] = 4;
+        q.extend_from_slice(&[0, 9, 0, 0]);
+        c.send(&dns::framed(&q)).unwrap();
+        let mut want = asked;
+        let n = want.len();
+        want[n - 8..n - 6].copy_from_slice(&1232u16.to_be_bytes()); // its size, capped
+        assert_eq!(tcp.lock().unwrap().sent[0].3, dns::framed(&want));
+        {
+            let mut w = tcp.lock().unwrap();
+            let mut stream = dns::framed(b"not a DNS message at all");
+            stream.extend_from_slice(&dns::framed(&answer_for(4, "ok.test", 1)));
+            stream.extend_from_slice(&dns::framed(&answer_for(3, "ok.test", 2)));
+            stream.extend_from_slice(&dns::framed(&answer_for(3, "ok.test", 3)));
+            // In pieces, as a stream may arrive.
+            for piece in stream.chunks(7) {
+                w.inbound.push_back(([0; 16], false, 53, piece.to_vec()));
+            }
+        }
+        let mut got = Vec::new();
+        let mut buf = [0u8; 5];
+        loop {
+            match c.recv(&mut buf) {
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(got, dns::framed(&answer_for(3, "ok.test", 2)));
+        let mut a = [0u8; 16];
+        a[..4].copy_from_slice(&[198, 51, 100, 2]);
+        assert!(e.connect_tcp(a, false, 443).is_ok());
+        a[3] = 1;
+        assert!(e.connect_tcp(a, false, 443).is_err());
     }
 
     #[test]
