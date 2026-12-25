@@ -78,7 +78,7 @@ Use the wire protocol below to reuse a descriptor across commands.
 
 | Command | Result |
 |---|---|
-| `capabilities` | Protocol version, commands, network subcommands and availability of the console and VNC |
+| `capabilities` | Protocol version, commands, network subcommands and availability of the console and VNC. `vnc-control` among the commands means the `vnc` subcommands below can control a listener. |
 | `status` | Running and paused flags, online and maximum CPUs, current and maximum RAM, free and available bytes, host PID and nixvm version |
 | `update [check\|restart]` | [Update a running VM](#update-a-running-vm), check for a release, or transfer to another process running the current executable |
 | `pause`, `resume` | Park all guest CPUs or let them run again. Aliases are `freeze` and `thaw`. Host clocks and I/O continue. Management remains available. |
@@ -96,6 +96,11 @@ Use the wire protocol below to reuse a descriptor across commands.
 | `console move X Y`, `console scroll DX DY`, `console leave` | Move the pointer, scroll in pixels, or leave the screen |
 | `console clipboard get`, `console clipboard set TEXT` | Read or write UTF-8 clipboard contents |
 | `vnc` | Serve one RFB session over stdin/stdout. Requires the `vnc` feature and a screen configured at boot, such as `--display 1024x768` or `--kms 1024x768`. No separate listener is needed. For connected viewers that should survive live updates, use [a dedicated VNC listener](graphics.md). |
+| `vnc status` | `listening yes\|no`, `address`, `auth password\|none\|unset`, `viewers N` and `control yes\|no`. See [the VNC listener](#the-vnc-listener). |
+| `vnc enable [ADDR]`, `vnc disable` | Start the VNC listener (at ADDR, else the last address, else `127.0.0.1:5900`), or stop it and hang up on its viewers |
+| `vnc password set [--file PATH]` | Read a password from stdin, or the first line of PATH, for new viewers |
+| `vnc password none`, `vnc password generate` | Let new viewers in without a password, or make up a random one and print it |
+| `vnc disconnect` | Hang up on every viewer and keep listening |
 | `events` | Print management notifications until the connection closes |
 | `stop` | End the run |
 
@@ -106,6 +111,60 @@ PATH FILE` to start another run. A machine snapshot can refer to external
 files, including frozen qcow2 backing layers. Keep them available to the
 restoring machine. See [snapshot limitations](snapshot.md) for unsupported
 devices and platforms.
+
+## The VNC listener
+
+A CLI built with the `vnc` feature keeps the listener of `--vnc` in the
+original foreground process and lets the control connection change it while
+the VM runs. A VM started with `--control` and a screen (`--display`, `--kms`
+or `--vnc`) can do so even without `--vnc`. One with no screen reports
+`control no` in `vnc status`, and other `vnc` subcommands fail. Embedders of
+the library get the same answer: there is no listener to control unless the
+host installs one.
+
+```sh
+vmctl vnc enable 127.0.0.1:5901    # listening yes, address, password XXXXXXXX
+vmctl vnc status
+printf 'secret\n' | vmctl vnc password set
+vmctl vnc password set --file "$HOME/vnc.password"
+vmctl vnc password generate        # password XXXXXXXX
+vmctl vnc disconnect
+vmctl vnc disable
+vmctl vnc enable                   # the last address, the same password
+```
+
+`vnc enable` follows the rules of `--vnc`. An address other machines can
+reach needs a password. A TCP listener with no password chosen gets a
+random one, printed in the reply as `password XXXXXXXX` rather than on
+stderr, and kept for later listeners. A Unix socket path is mode 0600,
+lets in only its owner's UID and needs no password. `vnc password none`
+is the explicit opt-out, like `--vnc-no-password`. It is refused while the
+listener is on an address other machines can reach, and its reply warns
+that any local user can connect to a TCP listener. `vnc status` reports
+`auth unset` while nothing is listening and no password was chosen.
+
+A password change applies to viewers connecting afterwards. Connected
+viewers stay connected, so follow it with `vnc disconnect` to make every
+viewer authenticate again. A viewer still in the handshake when the password
+changes is turned away. VNC passwords are 8 bytes; a longer one is cut, and
+the reply says so.
+
+The password travels on the control connection as a request parameter
+(`vnc password set\0TEXT` on the wire, like `console clipboard set`),
+never as a word of the command. `nixvm ctl` reads it from stdin or `--file`,
+so it is not in the process list. That is safe because the control socket
+is mode 0600 and checks its peer's UID. VNC itself stays weak and
+unencrypted: see [graphics](graphics.md).
+
+The listener, its viewers and its settings (address, password, enabled
+or not) live in the original process. After the first [update](#update-a-running-vm)
+that process is the supervisor, and the worker serving the control socket
+relays each `vnc` command to it over their private channel, so the settings
+carry over every later update. A worker started by an older supervisor
+reports `control no`. A [file restore](graphics.md#restore-from-a-file) takes
+its settings from its own `--vnc` options. The `vnc enable`, `disable`,
+`disconnect` and `password` commands are reported as events without the
+password.
 
 ## Update a running VM
 
@@ -288,7 +347,8 @@ events may arrive between replies.
   streams to 16 per connection and queues at most eight incoming frames
   per stream. A blocked guest stream permits independent management
   requests, including `resume`, on the same connection.
-* `console clipboard set\0TEXT` uses one literal NUL before the text.
+* `console clipboard set\0TEXT` and `vnc password set\0TEXT` use one
+  literal NUL before the text.
   `console frame` streams PPM data.
 
 The Rust entry points are [`Controller`](../src/sandbox/control.rs),

@@ -1070,9 +1070,16 @@ is an 8-byte DES challenge a recorded session can be brute-forced from, and
 nothing is encrypted. nixvm refuses an address other machines can reach
 without a password; every local user can reach a loopback one, so a TCP
 address given no password gets a random one for the run, printed on stderr.
+`--vnc-no-password` opts out of that on a loopback address (security type
+None: **any local user can then connect** and drive the VM; it is an error
+beside a password option or with an address other machines can reach).
 A Unix socket path is mode 0600 and lets in only its owner's UID, so it needs
 no password. Reach a loopback address from elsewhere through an SSH tunnel
-(`ssh -L 5900:127.0.0.1:5900 host`). As a library,
+(`ssh -L 5900:127.0.0.1:5900 host`). With `--control`, the listener can be
+started, stopped and given a new password while the VM runs, across live
+updates too, even on a VM started without `--vnc`: `nixvm ctl --control PATH
+vnc status|enable [ADDR]|disable|disconnect|password set|none|generate`
+([details](docs/control.md#the-vnc-listener)). As a library,
 `Sandbox::console()` gives the VM's [`console::Console`](src/console.rs)
 (screen, controls, clipboard, sound) and `nixvm::vnc::serve` serves any
 console.

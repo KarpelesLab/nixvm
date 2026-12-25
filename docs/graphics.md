@@ -40,7 +40,28 @@ on a pathname control socket. Finish streams before requesting an update
 on an inherited control descriptor. See the [control protocol](control.md).
 
 VNC authentication is weak and the transport is unencrypted. Keep the
-listener local and use an SSH tunnel to reach it remotely.
+listener local and use an SSH tunnel to reach it remotely. A TCP listener
+given no password gets a random one for the run, printed on stderr.
+`--vnc-no-password` serves a loopback address without one: any local user
+can then connect.
+
+## Control the listener
+
+The same control socket starts, stops and reconfigures the listener while
+the VM runs, before and after updates. A VM with a screen and a control
+socket needs no `--vnc` for it.
+
+```sh
+nixvm ctl --control "$HOME/vm.sock" vnc enable 127.0.0.1:5900
+nixvm ctl --control "$HOME/vm.sock" vnc password set --file "$HOME/vnc.password"
+nixvm ctl --control "$HOME/vm.sock" vnc disconnect
+nixvm ctl --control "$HOME/vm.sock" vnc disable
+```
+
+The original CLI process owns the listener and its settings. Workers relay
+these commands to it. See [the VNC listener](control.md#the-vnc-listener)
+for the full command set and rules. Connected viewers keep their session
+when the password changes; `vnc disconnect` drops them.
 
 ## Restore from a file
 
@@ -50,7 +71,9 @@ nixvm restore --control "$HOME/vm.sock" --vnc 127.0.0.1:5900 \
   --vnc-password-file "$HOME/vnc.password" vm.nvm
 ```
 
-A file restore starts a fresh listener only when requested. Reconnect
+A file restore starts a fresh listener only when requested, with the
+restore's own `--vnc`, `--vnc-password[-file]` and `--vnc-no-password`
+options, or later with `vnc enable`. Reconnect
 the viewer. The snapshot contains the guest's display and input state.
 Host listener settings, viewer connections and VNC credentials stay
 outside the file. The snapshot can contain sensitive pixels, clipboard
