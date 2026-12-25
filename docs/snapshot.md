@@ -1118,11 +1118,13 @@ fails**, with the process still there:
   the last. The failures past the limit are counted
   (`RunOutcome::process_failures_skipped`, a line on stderr from the CLI).
 * **How they are named.** The pattern is a path with `%p` the process id,
-  `%e` its command name (a `/` in it becomes `!`), `%s` the signal (0 for
-  an exit), `%n` the snapshot's number in the run (from 1), `%%` a `%`. A
-  pattern with neither `%p` nor `%n` names one file, and gets one
-  snapshot. The file is made only when a snapshot is taken, and removed
-  if it couldn't be completed. `RunOutcome::process_snapshots` lists each
+  `%e` its command name (a `/` in it becomes `!`, a control character
+  `?`, a name `.` or `..` all `!`), `%s` the signal (0 for an exit), `%n`
+  the snapshot's number in the run (from 1), `%%` a `%`. A pattern with
+  neither `%p` nor `%n` names one file, and gets one snapshot. The file is
+  made only when a snapshot is taken (as Linux makes a core file: what is
+  at the path is removed, and a new file made that follows no symbolic
+  link), and removed if it couldn't be completed. `RunOutcome::process_snapshots` lists each
   with its path, its `FailureImage` and how the write went; the CLI prints
   `nixvm: snapshot of PID 7 (cc1, thread 9) killed by signal 11 (SIGSEGV)
   at 0x401136, address 0x10: crash-1-cc1-11.nxs`.

@@ -21,7 +21,8 @@ use crate::snapshot::report;
 #[non_exhaustive]
 pub struct ProcessSnapshots {
     /// The file each goes to: a path in which `%p` is the process's pid,
-    /// `%e` its command name (`comm`, a `/` in it made `!`), `%s` the signal
+    /// `%e` its command name (`comm`, a `/` in it made `!`, a control
+    /// character `?`, a name `.` or `..` all `!`), `%s` the signal
     /// that kills it (0 for an exit), `%n` the snapshot's number in the run
     /// (from 1) and `%%` a `%` — the letters of Linux's `core_pattern`, and
     /// `%n`. Without `%p` or `%n` every snapshot would be the same file:
@@ -78,7 +79,7 @@ impl ProcessSnapshots {
                 Some('p') => out += &f.pid.to_string(),
                 Some('n') => out += &f.seq.to_string(),
                 Some('s') => out += &f.signal.unwrap_or(0).to_string(),
-                Some('e') => out.extend(f.comm.chars().map(|c| if c == '/' { '!' } else { c })),
+                Some('e') => out += &file_comm(&f.comm),
                 // `%%`, or a `%` that ends the pattern.
                 Some('%') | None => out.push('%'),
                 // Not a letter of ours: as it is.
@@ -109,7 +110,7 @@ impl ProcessSnapshots {
             self.effective_limit(),
             // Each file is made as its snapshot's first byte is written: a
             // snapshot refused (state snapshots don't cover) leaves none.
-            Box::new(move |f| Ok(Box::new(LazyFile::new(cfg.path_for(f))))),
+            Box::new(move |f| Ok(Box::new(LazyFile::fresh(cfg.path_for(f))))),
             SnapshotOptions::default(),
         );
     }
@@ -135,7 +136,7 @@ impl ProcessSnapshots {
             match &result {
                 Ok(()) if terminal => eprintln!(
                     "nixvm: snapshot of {}: {}",
-                    report::describe_failure(&failure),
+                    describe(&failure),
                     path.display()
                 ),
                 Ok(()) => {}
@@ -145,8 +146,9 @@ impl ProcessSnapshots {
                     }
                     if terminal {
                         eprintln!(
-                            "nixvm: no snapshot of {}: {e}",
-                            report::describe_failure(&failure)
+                            "nixvm: no snapshot of {}: {}",
+                            describe(&failure),
+                            e.replace(char::is_control, "?")
                         );
                     }
                 }
@@ -166,6 +168,28 @@ impl ProcessSnapshots {
         }
         (out, results.skipped)
     }
+}
+
+/// The guest's `comm` as `%e` puts it in a file name: a `/` made `!`, a
+/// control character `?`, and `.` or `..` (a whole name that would be a
+/// directory) its dots `!`.
+fn file_comm(comm: &str) -> String {
+    if comm == "." || comm == ".." {
+        return comm.replace('.', "!");
+    }
+    comm.chars()
+        .map(|c| match c {
+            '/' => '!',
+            c if c.is_control() => '?',
+            c => c,
+        })
+        .collect()
+}
+
+/// [`report::describe_failure`] for the host's terminal: the guest's
+/// `comm` in it can hold control characters (escapes, newlines).
+fn describe(f: &FailureImage) -> String {
+    report::describe_failure(f).replace(char::is_control, "?")
 }
 
 impl From<&str> for ProcessSnapshots {
@@ -238,6 +262,19 @@ mod tests {
             Path::new("/out/cc1!x.42.11-3.nxs")
         );
         assert_eq!(p("100%%-%q-%"), Path::new("100%-%q-%"));
+        // The guest names its process: no escapes, no way out of the
+        // directory.
+        let named = |comm: &str| {
+            let f = FailureImage {
+                comm: comm.into(),
+                ..f.clone()
+            };
+            ProcessSnapshots::new("/out/%e").path_for(&f)
+        };
+        assert_eq!(named("a\x1b[2J\n"), Path::new("/out/a?[2J?"));
+        assert_eq!(named(".."), Path::new("/out/!!"));
+        assert_eq!(named("."), Path::new("/out/!"));
+        assert_eq!(named("../x"), Path::new("/out/..!x"));
         // One name for all of them: only the first is taken.
         assert_eq!(ProcessSnapshots::new("crash.nxs").effective_limit(), 1);
         assert_eq!(ProcessSnapshots::new("crash-%%p.nxs").effective_limit(), 1);

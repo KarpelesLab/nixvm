@@ -2248,18 +2248,44 @@ impl SnapSink {
 pub(crate) struct LazyFile {
     path: PathBuf,
     file: Option<std::io::BufWriter<std::fs::File>>,
+    /// Made anew, never opened through a link (see [`LazyFile::fresh`]).
+    fresh: bool,
 }
 
 impl LazyFile {
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path, file: None }
+        Self {
+            path,
+            file: None,
+            fresh: false,
+        }
+    }
+
+    /// A file whose name the guest has a say in (a process failure's
+    /// snapshot, `%e`): what is there is removed and a new file made with
+    /// `O_CREAT|O_EXCL`, which follows no symbolic link, as Linux does for
+    /// a core file.
+    pub(crate) fn fresh(path: PathBuf) -> Self {
+        Self {
+            fresh: true,
+            ..Self::new(path)
+        }
     }
 }
 
 impl std::io::Write for LazyFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if self.file.is_none() {
-            self.file = Some(std::io::BufWriter::new(std::fs::File::create(&self.path)?));
+            let file = if self.fresh {
+                let _ = std::fs::remove_file(&self.path);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&self.path)?
+            } else {
+                std::fs::File::create(&self.path)?
+            };
+            self.file = Some(std::io::BufWriter::new(file));
         }
         self.file.as_mut().expect("made").write(buf)
     }
