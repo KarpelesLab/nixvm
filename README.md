@@ -905,7 +905,10 @@ target/release/nixvm pull ghcr.io/owner/image:tag
 Arguments after `--` replace the image's `Cmd`; `--entrypoint`, `--user` and
 `--env` work as in `docker run`. An image without a build for the host's
 architecture runs as the other one on the interpreter (`--arch` picks).
-`NIXVM_REGISTRY_USER`/`NIXVM_REGISTRY_PASSWORD` log in.
+`NIXVM_REGISTRY_USER`/`NIXVM_REGISTRY_PASSWORD` log in. They go only over
+https (or to a registry on this machine), and `NIXVM_REGISTRY_HOST` binds them
+to one registry: without it, any registry an image name points at receives
+them.
 
 `--arch armv7` (or `armhf`, `arm`) and `--arch armv6` take an image's 32-bit
 ARM build (`linux/arm/v7`, `linux/arm/v6`), for `run --image` and `pull`
