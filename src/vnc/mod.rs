@@ -293,6 +293,13 @@ impl io::Write for Stream {
 pub(crate) struct Shared {
     console: Console,
     opts: Options,
+    /// The password new viewers must give: [`Options::password`] at first,
+    /// then whatever [`Server::set_password`] made it.
+    password: Mutex<Option<String>>,
+    /// Bumped (under `clients`' lock) by each password change and
+    /// [`Server::disconnect`]: a viewer whose handshake began before is
+    /// turned away rather than let in on what it was told then.
+    epoch: AtomicU64,
     stop: AtomicBool,
     next_id: AtomicU64,
     /// Failed VNC Authentications so far: each makes the next answer slower.
@@ -317,6 +324,8 @@ impl Shared {
         }
         Ok(Arc::new(Self {
             console,
+            password: Mutex::new(opts.password.clone()),
+            epoch: AtomicU64::new(0),
             opts,
             stop: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
@@ -325,6 +334,21 @@ impl Shared {
             handshakes: AtomicUsize::new(0),
             clients: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// The password a viewer starting its handshake now must give.
+    pub(crate) fn password(&self) -> Option<String> {
+        self.password.lock().unwrap().clone()
+    }
+
+    /// Hang up on every connected viewer, and on those still in the
+    /// handshake once they are through it.
+    fn disconnect(&self) {
+        let clients = self.clients.lock().unwrap();
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        for (_, s, _) in clients.iter() {
+            s.shutdown();
+        }
     }
 
     /// Hang up on every viewer but `keep` (a viewer that wants the desktop
@@ -368,6 +392,28 @@ impl Server {
         self.shared.clients.lock().unwrap().len()
     }
 
+    /// Whether new viewers must give a password.
+    #[must_use]
+    pub fn has_password(&self) -> bool {
+        self.shared.password.lock().unwrap().is_some()
+    }
+
+    /// Change the password new viewers must give (its first 8 bytes
+    /// count); `None` lets them in without one. Connected viewers stay;
+    /// one still in the handshake is turned away (see [`Self::disconnect`]
+    /// to hang up on the others too).
+    pub fn set_password(&self, password: Option<String>) {
+        let clients = self.shared.clients.lock().unwrap();
+        *self.shared.password.lock().unwrap() = password;
+        self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+        drop(clients);
+    }
+
+    /// Hang up on every viewer, keep listening.
+    pub fn disconnect(&self) {
+        self.shared.disconnect();
+    }
+
     /// Stop listening and hang up on every viewer.
     pub fn stop(mut self) {
         self.halt();
@@ -375,9 +421,7 @@ impl Server {
 
     fn halt(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        for (_, s, _) in self.shared.clients.lock().unwrap().iter() {
-            s.shutdown();
-        }
+        self.shared.disconnect();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -522,5 +566,160 @@ mod tests {
         assert!(is_local("/tmp/vnc.sock"));
         assert!(!is_local("0.0.0.0:5900"));
         assert!(!is_local("192.0.2.1"));
+    }
+
+    struct Blank;
+
+    impl crate::console::Screen for Blank {
+        fn size(&self) -> (u32, u32) {
+            (16, 16)
+        }
+        fn generation(&self) -> u64 {
+            1
+        }
+        fn frame(&self, _: u64, show: &mut dyn FnMut(crate::console::Frame<'_>)) -> Option<u64> {
+            let data = vec![0; 16 * 16 * 4];
+            show(crate::console::Frame {
+                data: &data,
+                width: 16,
+                height: 16,
+                stride: 64,
+                format: crate::console::PixelFormat::Rgba8888,
+                damage: &[],
+            });
+            Some(1)
+        }
+        fn request_size(&self, _: u32, _: u32) {}
+    }
+
+    fn blank_server(password: Option<&str>) -> Server {
+        let console = Console {
+            screen: Some(Arc::new(Blank)),
+            ..Console::default()
+        };
+        let opts = Options {
+            password: password.map(str::to_owned),
+            ..Options::default()
+        };
+        serve(console, Listener::bind("127.0.0.1:0").unwrap(), opts).unwrap()
+    }
+
+    /// An RFB 3.8 handshake up to ServerInit: whether it got in.
+    fn handshake(addr: &str, password: Option<&str>) -> Option<TcpStream> {
+        use std::io::{Read, Write};
+        let mut s = TcpStream::connect(addr).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
+        let mut v = [0; 12];
+        s.read_exact(&mut v).ok()?;
+        s.write_all(b"RFB 003.008\n").ok()?;
+        let mut types = [0; 2];
+        s.read_exact(&mut types).ok()?;
+        s.write_all(&[types[1]]).ok()?;
+        if types[1] == 2 {
+            let mut challenge = [0; 16];
+            s.read_exact(&mut challenge).ok()?;
+            let pw = password.unwrap_or("");
+            s.write_all(&des::vnc_response(pw.as_bytes(), &challenge))
+                .ok()?;
+        }
+        let mut result = [0; 4];
+        s.read_exact(&mut result).ok()?;
+        if result != [0; 4] {
+            return None;
+        }
+        s.write_all(&[1]).ok()?;
+        let mut init = [0; 24];
+        s.read_exact(&mut init).ok()?;
+        Some(s)
+    }
+
+    fn wait(what: &str, mut f: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if f() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// Whether the server hung up on `s` (it reads EOF or fails).
+    fn hung_up(s: &mut TcpStream) -> bool {
+        use std::io::Read;
+        let mut b = [0; 64];
+        loop {
+            match s.read(&mut b) {
+                Ok(0) | Err(_) => return true,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn the_password_changes_for_new_viewers() {
+        let server = blank_server(Some("first"));
+        assert!(server.has_password());
+        let _kept = handshake(server.addr(), Some("first")).expect("the first password");
+        wait("one viewer", || server.clients() == 1);
+        server.set_password(Some("second".into()));
+        let _second = handshake(server.addr(), Some("second")).expect("the second");
+        server.set_password(None);
+        assert!(!server.has_password());
+        let _none = handshake(server.addr(), None).expect("no password");
+        wait("three viewers", || server.clients() == 3);
+        server.set_password(Some("third".into()));
+        assert!(handshake(server.addr(), Some("first")).is_none());
+        assert_eq!(server.clients(), 3, "connected viewers are kept");
+    }
+
+    #[test]
+    fn disconnect_hangs_up_and_keeps_listening() {
+        let server = blank_server(None);
+        let mut a = handshake(server.addr(), None).unwrap();
+        let mut b = handshake(server.addr(), None).unwrap();
+        wait("two viewers", || server.clients() == 2);
+        server.disconnect();
+        assert!(hung_up(&mut a) && hung_up(&mut b));
+        wait("no viewers", || server.clients() == 0);
+        assert!(handshake(server.addr(), None).is_some(), "still listening");
+        wait("one viewer", || server.clients() == 1);
+    }
+
+    #[test]
+    fn a_viewer_mid_handshake_is_turned_away_by_a_change() {
+        use std::io::{Read, Write};
+        let server = blank_server(None);
+        let mut s = TcpStream::connect(server.addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut v = [0; 12];
+        s.read_exact(&mut v).unwrap();
+        s.write_all(b"RFB 003.008\n").unwrap();
+        let mut types = [0; 2];
+        s.read_exact(&mut types).unwrap();
+        assert_eq!(types, [1, 1], "no password yet");
+        // A password is set while this viewer is in the handshake.
+        server.set_password(Some("now".into()));
+        s.write_all(&[types[1]]).unwrap();
+        let mut result = [0; 4];
+        s.read_exact(&mut result).unwrap();
+        s.write_all(&[1]).unwrap();
+        assert!(hung_up(&mut s));
+        assert_eq!(server.clients(), 0);
+    }
+
+    #[test]
+    fn stop_and_listen_again() {
+        let server = blank_server(None);
+        let addr = server.addr().to_owned();
+        let mut a = handshake(&addr, None).unwrap();
+        server.stop();
+        assert!(hung_up(&mut a), "a stop hangs up");
+        assert!(TcpStream::connect(&addr).is_err(), "and stops listening");
+        let console = Console {
+            screen: Some(Arc::new(Blank)),
+            ..Console::default()
+        };
+        let again = serve(console, Listener::bind(&addr).unwrap(), Options::default()).unwrap();
+        assert!(handshake(again.addr(), None).is_some());
     }
 }

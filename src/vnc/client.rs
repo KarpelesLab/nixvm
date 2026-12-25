@@ -144,6 +144,7 @@ pub(super) fn session(
     slot: Option<super::HandshakeSlot>,
 ) -> io::Result<()> {
     s.set_write_timeout(Some(Duration::from_secs(30)));
+    let epoch = sh.epoch.load(std::sync::atomic::Ordering::Acquire);
     let shared_flag = handshake(
         sh,
         &mut Deadline {
@@ -157,10 +158,18 @@ pub(super) fn session(
         .next_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let audio = Arc::new(AudioQueue::default());
-    sh.clients
-        .lock()
-        .unwrap()
-        .push((id, s.try_clone()?, Arc::clone(&audio)));
+    {
+        let mut clients = sh.clients.lock().unwrap();
+        // The password changed, or every viewer was hung up on, while this
+        // one was in the handshake.
+        if sh.epoch.load(std::sync::atomic::Ordering::Acquire) != epoch
+            || sh.stop.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            s.shutdown();
+            return Err(bad("viewers were disconnected"));
+        }
+        clients.push((id, s.try_clone()?, Arc::clone(&audio)));
+    }
     if !shared_flag {
         sh.evict_others(id);
     }
@@ -239,7 +248,8 @@ fn handshake(sh: &Shared, s: &mut Deadline<'_>) -> io::Result<bool> {
         7 => 7,
         _ => 3,
     };
-    let password = sh.opts.password.as_deref();
+    let password = sh.password();
+    let password = password.as_deref();
     let ty: u8 = if password.is_some() { 2 } else { 1 };
     if minor >= 7 {
         s.write_all(&[1, ty])?;
