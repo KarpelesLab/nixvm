@@ -838,11 +838,23 @@ impl Kernel {
         let mut hit = false;
         let mut denied = false;
         let mut resumed_ppids: Vec<i32> = Vec::new();
+        // Each target queues one: past what the VM holds, it still becomes
+        // pending, without its info.
+        let queue_info =
+            !(deliver && (sig >= super::SIGRTMIN || sender.code < 0) && vm_sigqueue_full(sh, cx));
+        let raise = |p: &mut super::ProcInfo, qs| {
+            if queue_info {
+                p.raise_with(sig, qs)
+            } else {
+                p.raise(sig)
+            }
+        };
         if target_pgrp.is_none_or(|pg| pgid_of(&cx.cur) == pg)
             && self.signal_reaches_init(cx, &cx.cur, sig)
         {
             if deliver {
-                cx.cur.raise_with(sig, self.seen_by(cx.cur.ns.pid, sender));
+                let qs = self.seen_by(cx.cur.ns.pid, sender);
+                raise(&mut cx.cur, qs);
                 if let Some(ppid) = apply_stop_cont(&mut cx.cur, sig) {
                     resumed_ppids.push(ppid);
                 }
@@ -866,7 +878,7 @@ impl Kernel {
             if is_target && self.signal_reaches_init(cx, &slot.info, sig) {
                 if deliver {
                     let qs = self.seen_by(slot.info.ns.pid, sender);
-                    if slot.info.raise_with(sig, qs) {
+                    if raise(&mut slot.info, qs) {
                         slot.info.parked = false;
                     }
                     if let Some(ppid) = apply_stop_cont(&mut slot.info, sig) {
@@ -2270,20 +2282,41 @@ fn notify_parent(sh: &mut Shared, cx: &mut ServiceCtx, ppid: i32) {
     }
 }
 
-/// `RLIMIT_SIGPENDING`: whether the user owning task `pid` already has as many
-/// signals queued as the task's limit allows. Like Linux, only signals a
-/// process queued itself (`sigqueue`, negative `si_code`) are refused for it;
-/// `kill` and the kernel's own signals always get through.
-fn sigqueue_full(sh: &Shared, cx: &ServiceCtx, pid: i32) -> bool {
-    // The caller may still have a slot of its own (the SMP scheduler keeps it):
-    // count it once, as itself.
+/// The most signals queued with their info across the whole VM, whatever a
+/// privileged guest makes of `RLIMIT_SIGPENDING` (Linux charges each to its
+/// memory cgroup): each one is host memory.
+pub(super) const MOST_QUEUED_SIGNALS: usize = 1 << 16;
+
+/// The tasks of the VM: the caller, which may still have a slot of its own
+/// (the SMP scheduler keeps it), counted once, as itself.
+fn all_tasks<'a>(
+    sh: &'a Shared,
+    cx: &'a ServiceCtx,
+) -> impl Iterator<Item = &'a super::ProcInfo> + Clone {
     let others = sh
         .procs
         .iter()
         .flatten()
         .map(|s| &s.info)
         .filter(|p| p.pid != cx.cur.pid);
-    let tasks = || std::iter::once(&cx.cur).chain(others.clone());
+    std::iter::once(&cx.cur).chain(others)
+}
+
+/// Whether the VM has [`MOST_QUEUED_SIGNALS`] queued already.
+fn vm_sigqueue_full(sh: &Shared, cx: &ServiceCtx) -> bool {
+    all_tasks(sh, cx)
+        .map(super::ProcInfo::queued_signals)
+        .sum::<usize>()
+        >= MOST_QUEUED_SIGNALS
+}
+
+/// `RLIMIT_SIGPENDING`: whether the user owning task `pid` already has as many
+/// signals queued as the task's limit allows, or the VM as many as it may
+/// hold. Like Linux, only signals a process queued itself (`sigqueue`,
+/// negative `si_code`) are refused for it; `kill` and the kernel's own
+/// signals always get through.
+fn sigqueue_full(sh: &Shared, cx: &ServiceCtx, pid: i32) -> bool {
+    let tasks = || all_tasks(sh, cx);
     let Some(target) = tasks().find(|p| p.pid == pid) else {
         return false;
     };
@@ -2293,7 +2326,7 @@ fn sigqueue_full(sh: &Shared, cx: &ServiceCtx, pid: i32) -> bool {
         .filter(|p| p.creds.ruid == uid)
         .map(super::ProcInfo::queued_signals)
         .sum();
-    queued as u64 >= limit
+    queued as u64 >= limit || vm_sigqueue_full(sh, cx)
 }
 
 // ---- ia32 signal frames ----------------------------------------------------

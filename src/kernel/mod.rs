@@ -16423,6 +16423,41 @@ mod tests {
         assert_eq!(k.memory_quota.used(), before);
     }
 
+    /// However high a privileged guest sets `RLIMIT_SIGPENDING`, the VM
+    /// queues no more signals than it may hold: `sigqueue` past that is
+    /// `EAGAIN`, and a group's `kill` leaves the signal pending, unqueued.
+    #[test]
+    fn queued_signals_stop_at_the_vms_ceiling_whatever_the_rlimit() {
+        let (k, mut mem, mut v, mut cx) = setup();
+        let inf = u64::MAX;
+        cx.cur.rlimits.set(sys_misc::RLIMIT_SIGPENDING, (inf, inf));
+        let qs = QueuedSig {
+            code: -1,
+            errno: 0,
+            pid: cx.cur.tgid,
+            uid: 0,
+            value: 0,
+        };
+        let most = signal::MOST_QUEUED_SIGNALS;
+        let sig = SIGRTMIN as u32 + 1;
+        // (More than one task may queue: no task queues more than 4096 itself.)
+        cx.cur
+            .rt_queue
+            .insert(sig, std::iter::repeat_n(qs, most).collect());
+        let info = 0x1_0000u64;
+        mem.write(info + 8, &(-1i32).to_le_bytes()).unwrap(); // SI_QUEUE
+        let tgid = cx.cur.tgid as u64;
+        let send = [tgid, SIGRTMIN, info, 0, 0, 0];
+        assert_eq!(
+            call(&k, &mut cx, &mut mem, &mut v, Sysno::RtSigqueueinfo, send),
+            err(Errno::EAGAIN)
+        );
+        let group = [0, SIGRTMIN + 2, 0, 0, 0, 0];
+        assert_eq!(call(&k, &mut cx, &mut mem, &mut v, Sysno::Kill, group), 0);
+        assert_eq!(cx.cur.queued_signals(), most);
+        assert_ne!(cx.cur.pending & (1 << (SIGRTMIN + 1)), 0);
+    }
+
     /// `timer_create` past the user's `RLIMIT_SIGPENDING` is `EAGAIN`, as on
     /// Linux, where a timer holds a queued signal from its making; ids are
     /// the lowest free ones still. There was no bound on a process's timers.
