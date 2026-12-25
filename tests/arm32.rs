@@ -61,7 +61,9 @@ fn check(out: &str) {
         .find(|l| l.starts_with("Features"))
         .unwrap_or_else(|| panic!("cpuinfo lists the features: {out}"));
     assert!(
-        features.contains(" neon ") && features.contains(" vfpv4 ") && !features.contains("aes"),
+        features.contains(" neon ")
+            && features.contains(" vfpv4 ")
+            && features.ends_with(" aes pmull sha1 sha2 crc32"),
         "{features}"
     );
     // Integer divide in both instruction sets, which the core has; no LPAE,
