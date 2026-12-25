@@ -508,10 +508,25 @@ impl Kernel {
                 let capacity = (arg as usize)
                     .clamp(4096, super::PIPE_MAX_CAPACITY)
                     .next_power_of_two();
-                if capacity < pipes[i].buf.len() {
+                let p = &mut pipes[i];
+                if capacity < p.buf.len() {
                     return err(Errno::EBUSY);
                 }
-                pipes[i].capacity = capacity;
+                // The new capacity is charged to the VM's kernel memory in
+                // place of the old: a pipe that can't grow within it fails
+                // with `EPERM`, as Linux's does past `pipe-user-pages-soft`.
+                // (A pipe charged nothing is one nixvm made for itself, or
+                // restored from a snapshot, and stays out of the account.)
+                let want = capacity as u64;
+                if p.charged > 0 {
+                    if want > p.charged && !self.memory_quota.try_charge(want - p.charged) {
+                        return err(Errno::EPERM);
+                    }
+                    self.memory_quota.release(p.charged.saturating_sub(want));
+                    p.charged = want;
+                }
+                p.buf.shrink_to(capacity);
+                p.capacity = capacity;
                 capacity as i64
             }
             // The close-on-exec flag (`FD_CLOEXEC`) — the only `F_*FD` bit.

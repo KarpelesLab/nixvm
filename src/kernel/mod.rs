@@ -1943,6 +1943,11 @@ struct Pipe {
     /// edge-triggered epoll level, since Linux raises a fresh `EPOLLET` edge
     /// on every write, even to a pipe that is still readable.
     writes: u64,
+    /// Bytes of [`Kernel::memory_quota`] this pipe holds: its capacity, as
+    /// Linux accounts a pipe's buffer pages to its user whether or not they
+    /// are filled. Given back when its last end closes. Pipes nixvm makes
+    /// for itself (attached sessions, served pipes) hold none.
+    charged: u64,
 }
 
 impl Pipe {
@@ -1968,6 +1973,17 @@ impl Pipe {
             read_opens: 0,
             write_opens: 0,
             writes: 0,
+            charged: 0,
+        }
+    }
+
+    /// Once no end is open, drop what the buffer holds and give its charge
+    /// back: nothing can read it any more (a FIFO's contents go with its last
+    /// close, as on Linux).
+    fn release_if_unused(&mut self, quota: &crate::limits::Quota) {
+        if self.readers == 0 && self.writers == 0 {
+            quota.release(std::mem::take(&mut self.charged));
+            self.buf = VecDeque::new();
         }
     }
 }
@@ -1989,6 +2005,9 @@ struct FifoWait {
 
 /// A new pipe's capacity, as on Linux.
 pub(crate) const PIPE_DEFAULT_CAPACITY: usize = 65536;
+/// The capacity of a new pipe when [`Kernel::memory_quota`] has no room for
+/// a default one: a page, as Linux gives a user past `pipe-user-pages-soft`.
+const PIPE_MIN_CAPACITY: usize = 4096;
 /// The largest capacity `F_SETPIPE_SZ` grants (Linux's `pipe-max-size` default).
 const PIPE_MAX_CAPACITY: usize = 1 << 20;
 /// Writes up to this size are atomic: all of it goes in, or none (`PIPE_BUF`).
@@ -12692,8 +12711,11 @@ impl Kernel {
             let i = if let Some(i) = live {
                 i
             } else {
-                let fresh = Pipe::new(PIPE_DEFAULT_CAPACITY, false, Some(key));
+                let Some(fresh) = self.charged_pipe(false, Some(key)) else {
+                    return err(Errno::ENOMEM);
+                };
                 if let Some(i) = pipes.iter().position(|p| p.fifo == Some(key)) {
+                    self.memory_quota.release(pipes[i].charged);
                     pipes[i] = fresh;
                     i
                 } else {
@@ -12771,6 +12793,7 @@ impl Kernel {
             } else {
                 p.readers = p.readers.saturating_sub(1);
             }
+            p.release_if_unused(&self.memory_quota);
         }
     }
 
@@ -12790,8 +12813,23 @@ impl Kernel {
         }
     }
 
-    /// `pipe2(fds, flags)` — create an anonymous pipe. **pipes-only**.
-    #[allow(clippy::unused_self)]
+    /// A new pipe, its capacity charged to [`Self::memory_quota`]: the
+    /// default capacity, a page where there is no room for that (Linux's
+    /// `too_many_pipe_buffers_soft`), `None` where there is none for a page.
+    fn charged_pipe(&self, nonblock: bool, fifo: Option<(u64, u64)>) -> Option<Pipe> {
+        [PIPE_DEFAULT_CAPACITY, PIPE_MIN_CAPACITY]
+            .into_iter()
+            .find(|&c| self.memory_quota.try_charge(c as u64))
+            .map(|c| {
+                let mut p = Pipe::new(c, nonblock, fifo);
+                p.charged = c as u64;
+                p
+            })
+    }
+
+    /// `pipe2(fds, flags)` — create an anonymous pipe. **pipes-only**. Past
+    /// the VM's kernel memory limit it fails with `ENFILE`, as Linux's does
+    /// past `pipe-user-pages-hard`.
     fn sys_pipe2(
         &self,
         pipes: &mut Vec<Pipe>,
@@ -12804,7 +12842,9 @@ impl Kernel {
         const O_NONBLOCK: u64 = 0o4000;
         let nonblock = flags & O_NONBLOCK != 0;
         let idx = pipes.len();
-        let mut pipe = Pipe::new(PIPE_DEFAULT_CAPACITY, nonblock, None);
+        let Some(mut pipe) = self.charged_pipe(nonblock, None) else {
+            return err(Errno::ENFILE);
+        };
         pipe.readers = 1;
         pipe.writers = 1;
         pipes.push(pipe);
@@ -12891,6 +12931,11 @@ impl Kernel {
                 }
                 if let Some(i) = fd.pipe_out() {
                     apply(&mut pipes[i].writers);
+                }
+                if !inc {
+                    for i in fd.pipe_in().into_iter().chain(fd.pipe_out()) {
+                        pipes[i].release_if_unused(&self.memory_quota);
+                    }
                 }
             }
             Fd::Socket { .. } => {
@@ -16319,6 +16364,62 @@ mod tests {
         // IPC_RMID gives them all back.
         let rmid = [q, 0, 0, 0, 0, 0];
         assert_eq!(call(&k, &mut cx, &mut mem, &mut v, Sysno::Msgctl, rmid), 0);
+        assert_eq!(k.memory_quota.used(), before);
+    }
+
+    /// A pipe's capacity is charged to kernel memory while an end is open: a
+    /// new one gets a page where a default one doesn't fit, none fits past
+    /// that (`ENFILE`), `F_SETPIPE_SZ` can't grow one past the limit
+    /// (`EPERM`), and the last close gives it all back.
+    #[test]
+    fn a_pipes_capacity_is_charged_to_kernel_memory() {
+        const F_SETPIPE_SZ: u64 = 1031;
+        let (k, mut mem, mut v, mut cx) = setup();
+        let fds = 0x1_0000u64;
+        let pipe = |k: &Kernel, cx: &mut ServiceCtx, mem: &mut GuestMemory, v: &mut _| {
+            let r = call(k, cx, mem, v, Sysno::Pipe2, [fds, 0, 0, 0, 0, 0]);
+            let mut b = [0u8; 8];
+            mem.read(fds, &mut b).unwrap();
+            let fd = |o: usize| u64::from(u32::from_le_bytes(b[o..o + 4].try_into().unwrap()));
+            (r, fd(0), fd(4))
+        };
+        let before = k.memory_quota.used();
+        let cap = PIPE_DEFAULT_CAPACITY as u64;
+        let (r, rfd, wfd) = pipe(&k, &mut cx, &mut mem, &mut v);
+        assert_eq!(r, 0);
+        assert_eq!(k.memory_quota.used(), before + cap);
+        // Room for 1.5 default pipes more: the second of them gets a page.
+        k.memory_quota.set_limit(before + cap * 5 / 2);
+        let (r, r2, w2) = pipe(&k, &mut cx, &mut mem, &mut v);
+        assert_eq!(r, 0);
+        let (r, r3, w3) = pipe(&k, &mut cx, &mut mem, &mut v);
+        assert_eq!(r, 0);
+        assert_eq!(k.memory_quota.used(), before + 2 * cap + 4096);
+        let grow = [rfd, F_SETPIPE_SZ, 1 << 20, 0, 0, 0];
+        let r = call(&k, &mut cx, &mut mem, &mut v, Sysno::Fcntl, grow);
+        assert_eq!(r, err(Errno::EPERM));
+        k.memory_quota.set_limit(before + 2 * cap + 4096);
+        let (r, ..) = pipe(&k, &mut cx, &mut mem, &mut v);
+        assert_eq!(r, err(Errno::ENFILE));
+        // Shrinking gives back what it no longer holds.
+        let shrink = [r2, F_SETPIPE_SZ, 4096, 0, 0, 0];
+        let r = call(&k, &mut cx, &mut mem, &mut v, Sysno::Fcntl, shrink);
+        assert_eq!(r, 4096);
+        assert_eq!(k.memory_quota.used(), before + cap + 2 * 4096);
+        k.memory_quota.set_limit(u64::MAX);
+        let r = call(&k, &mut cx, &mut mem, &mut v, Sysno::Fcntl, grow);
+        assert_eq!(r, 1 << 20);
+        for fd in [rfd, wfd, r2, w2, r3, w3] {
+            let r = call(
+                &k,
+                &mut cx,
+                &mut mem,
+                &mut v,
+                Sysno::Close,
+                [fd, 0, 0, 0, 0, 0],
+            );
+            assert_eq!(r, 0);
+        }
         assert_eq!(k.memory_quota.used(), before);
     }
 
