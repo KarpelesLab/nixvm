@@ -141,14 +141,54 @@ impl Read for FromShared {
 /// [`Capture::writer`] to [`SandboxBuilder::stdout`](super::SandboxBuilder::stdout)
 /// (or `stderr`) and read what was written with [`Capture::contents`].
 /// Clones share the buffer.
+///
+/// It keeps at most [`Capture::DEFAULT_LIMIT`] bytes (or the limit given
+/// to [`Capture::with_limit`]): the guest decides how much it writes, the
+/// host's memory holds it. What comes after is dropped, and
+/// [`Capture::truncated`] says so.
 #[derive(Debug, Clone, Default)]
-pub struct Capture(Arc<Mutex<Vec<u8>>>);
+pub struct Capture(Arc<Mutex<CaptureBuf>>);
+
+#[derive(Debug)]
+struct CaptureBuf {
+    data: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl Default for CaptureBuf {
+    fn default() -> Self {
+        Self {
+            data: Vec::new(),
+            limit: Capture::DEFAULT_LIMIT,
+            truncated: false,
+        }
+    }
+}
 
 impl Capture {
-    /// An empty buffer.
+    /// How much a [`Capture::new`] buffer keeps: 64 MiB.
+    pub const DEFAULT_LIMIT: usize = 64 << 20;
+
+    /// An empty buffer keeping at most [`Capture::DEFAULT_LIMIT`] bytes.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty buffer keeping at most `limit` bytes.
+    #[must_use]
+    pub fn with_limit(limit: usize) -> Self {
+        Self(Arc::new(Mutex::new(CaptureBuf {
+            limit,
+            ..CaptureBuf::default()
+        })))
+    }
+
+    fn buf(&self) -> std::sync::MutexGuard<'_, CaptureBuf> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// A writer appending to this buffer.
@@ -157,13 +197,10 @@ impl Capture {
         self.clone()
     }
 
-    /// Everything written so far.
+    /// Everything written so far (up to the limit).
     #[must_use]
     pub fn contents(&self) -> Vec<u8> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.buf().data.clone()
     }
 
     /// Everything written so far, as text (invalid UTF-8 replaced).
@@ -171,14 +208,23 @@ impl Capture {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.contents()).into_owned()
     }
+
+    /// Whether more was written than the buffer keeps.
+    #[must_use]
+    pub fn truncated(&self) -> bool {
+        self.buf().truncated
+    }
 }
 
 impl Write for Capture {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(buf);
+        let mut b = self.buf();
+        let room = b.limit.saturating_sub(b.data.len());
+        if buf.len() > room {
+            b.truncated = true;
+        }
+        b.data.extend_from_slice(&buf[..buf.len().min(room)]);
+        // All of it taken: the guest isn't told, its output just stops.
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -281,5 +327,27 @@ impl RunOutcome {
             .iter()
             .any(|n| matches!(n, Notice::OutOfMemory { pid: 1, .. }));
         (oom_pid1 && signal == Some(9)).then_some(LimitHit::Memory)
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::Capture;
+    use std::io::Write;
+
+    #[test]
+    fn a_capture_keeps_up_to_its_limit() {
+        let c = Capture::with_limit(5);
+        let mut w = c.writer();
+        w.write_all(b"abc").unwrap();
+        assert!(!c.truncated());
+        w.write_all(b"defg").unwrap();
+        w.write_all(b"h").unwrap();
+        assert_eq!(c.contents(), b"abcde");
+        assert!(c.truncated());
+        assert_eq!(
+            Capture::new().0.lock().unwrap().limit,
+            Capture::DEFAULT_LIMIT
+        );
     }
 }

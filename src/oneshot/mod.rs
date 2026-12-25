@@ -136,6 +136,11 @@ pub struct Outcome {
     pub stdout: Vec<u8>,
     /// Its standard error, unless sent elsewhere ([`Job::stderr`]).
     pub stderr: Vec<u8>,
+    /// Whether [`stdout`](Self::stdout) was cut short: it keeps at most
+    /// [`Job::max_output`] bytes.
+    pub stdout_truncated: bool,
+    /// Whether [`stderr`](Self::stderr) was cut short, likewise.
+    pub stderr_truncated: bool,
     /// The output files: for each output in turn ([`Job::output`], then
     /// each [`Job::also_output`]), the named file then its frames in order
     /// ([`OutFile::output`] says whose). Empty unless the command succeeded
@@ -349,7 +354,9 @@ impl Job {
         self
     }
 
-    /// The most output, in bytes, brought back.
+    /// The most output, in bytes, brought back; also the most of standard
+    /// output and of standard error each that [`Outcome`] keeps (see
+    /// [`Outcome::stdout_truncated`]).
     #[must_use]
     pub fn max_output(mut self, bytes: u64) -> Self {
         self.max_output = bytes;
@@ -434,7 +441,9 @@ impl Job {
         phase.end();
         let out = Shared::new(TmpFs::new());
         let out_guest = out.clone();
-        let (cap_out, cap_err) = (Capture::new(), Capture::new());
+        // The guest decides how much it writes: keep what max_output allows.
+        let cap = usize::try_from(self.max_output).unwrap_or(usize::MAX);
+        let (cap_out, cap_err) = (Capture::with_limit(cap), Capture::with_limit(cap));
         let mut builder = Sandbox::builder()
             .no_work_dir()
             .network(match (&self.allowlist, self.network) {
@@ -490,6 +499,8 @@ impl Job {
             limit: run.limit,
             stdout: cap_out.contents(),
             stderr: cap_err.contents(),
+            stdout_truncated: cap_out.truncated(),
+            stderr_truncated: cap_err.truncated(),
             files: Vec::new(),
             ignored: Vec::new(),
             fetched: client.fetched(),
