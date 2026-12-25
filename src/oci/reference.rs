@@ -74,10 +74,24 @@ impl Reference {
                 "a repository is lowercase letters, digits, '.', '_', '-' and '/'",
             ));
         }
+        // OCI's `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`: a tag goes into a URL
+        // and the cache's records.
+        let tag_ok = |t: &str| {
+            t.len() <= 128
+                && t.bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && t.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        if tag.is_some_and(|t| !tag_ok(t)) {
+            return Err(bad(
+                "a tag is letters, digits, '_', '.' and '-' (not first), at most 128",
+            ));
+        }
         let reference = match (digest, tag) {
             (Some(d), _) => d,
-            (None, Some(t)) if !t.is_empty() && t.len() <= 128 => t.to_string(),
-            (None, Some(_)) => return Err(bad("bad tag")),
+            (None, Some(t)) => t.to_string(),
             (None, None) => "latest".to_string(),
         };
         Ok(Self {
@@ -148,6 +162,21 @@ mod tests {
         assert!(Reference::parse("").is_err());
         assert!(Reference::parse("Alpine").is_err());
         assert!(Reference::parse("alpine@sha256:12").is_err());
+        assert_eq!(p("alpine:_x.Y-1"), hub("library/alpine", "_x.Y-1"));
+        assert_eq!(p(&format!("a:{}", "t".repeat(128))).2.len(), 128);
+        for bad in [
+            "alpine:",
+            "alpine:.x",
+            "alpine:-x",
+            "alpine:a%2F",
+            "alpine:a?b",
+            "alpine:a\r\nX: y",
+            "alpine:a#b",
+        ] {
+            assert!(Reference::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(Reference::parse(&format!("a:{}", "t".repeat(129))).is_err());
+        assert!(Reference::parse(&format!("alpine:x y@{d}")).is_err());
         let r = Reference::parse("alpine").unwrap();
         assert_eq!(r.api_base(), "https://registry-1.docker.io");
         assert_eq!(r.to_string(), "docker.io/library/alpine:latest");
