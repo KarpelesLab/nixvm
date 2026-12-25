@@ -1948,6 +1948,10 @@ impl VncArgs {
             })?;
             pw.lines().next().unwrap_or("").to_owned()
         } else {
+            eprintln!(
+                "nixvm: --vnc-password: other users can read a command line's \
+                 arguments (ps); prefer --vnc-password-file"
+            );
             value.clone()
         });
         Ok(2)
