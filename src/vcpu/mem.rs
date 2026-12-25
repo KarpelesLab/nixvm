@@ -2100,16 +2100,36 @@ impl GuestMemory {
         if !self.mapped[first] || self.run_end(first, end) != end {
             return false;
         }
-        let mut vmas = self
+        let mut vmas: Vec<_> = self
             .files
             .range(..end)
             .rev()
-            .take_while(|(s, v)| *s + v.pages > first);
-        match (vmas.next(), vmas.next()) {
-            (None, _) => true,
-            (Some((&s, v)), None) => s <= first && s + v.pages >= end,
-            (Some(_), Some(_)) => false,
-        }
+            .take_while(|(s, v)| *s + v.pages > first)
+            .collect();
+        vmas.reverse();
+        let (Some(&(&s, _)), Some(&(&ls, lv))) = (vmas.first(), vmas.last()) else {
+            return true;
+        };
+        // File mappings that carry one on (the same object, mapped alike,
+        // each starting where the last ended at the file page after its
+        // last) are one, as Linux merges them: an mremap that grew a
+        // mapping records its new pages apart.
+        s <= first
+            && ls + lv.pages >= end
+            && vmas.windows(2).all(|w| {
+                let ((&a, va), (&b, vb)) = (w[0], w[1]);
+                let (ma, mb) = (&va.map, &vb.map);
+                b == a + va.pages
+                    && mb.pgoff == ma.pgoff + va.pages as u64
+                    && ma.shared == mb.shared
+                    && ma.maywrite == mb.maywrite
+                    && (ma.dev, ma.ino) == (mb.dev, mb.ino)
+                    && match (&ma.obj, &mb.obj) {
+                        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            })
     }
 
     /// Whether `MADV_REMOVE` may punch the backing out of the mapped pages
