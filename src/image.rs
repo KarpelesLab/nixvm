@@ -260,7 +260,9 @@ impl ImageStore {
     /// image is resolved from its source (a local path, `file://` URL, or,
     /// with the `fetch` feature, an `http(s)://` URL), staged into a temp
     /// file next to the cache, digest-verified if pinned, and atomically
-    /// renamed into place. A digest mismatch is refused and never cached.
+    /// renamed into place. A digest mismatch is refused and never cached, and
+    /// so is an `http://` source without a pinned digest (nothing would check
+    /// what it sent); a download stops at 64 GiB.
     pub fn ensure(&self, image: &ImageRef) -> Result<PathBuf, ImageError> {
         let path = self.path_for(image);
 
@@ -287,6 +289,13 @@ impl ImageStore {
 
         let digest = match source {
             Source::Local(src) => stage_local(&src, &tmp_path)?,
+            // Nothing checks what comes over plain http unless a digest
+            // does: anyone on the way could change it, and it would be kept.
+            Source::Http(url) if image.sha256.is_none() && !is_https(&url) => {
+                return Err(ImageError::Fetch(format!(
+                    "{url}: an image over plain http needs a pinned digest to check it against"
+                )));
+            }
             Source::Http(url) => stage_http(&url, &tmp_path)?,
         };
 
@@ -426,7 +435,19 @@ pub fn fetch_file(
     Ok(path)
 }
 
-/// Download `url` into the new file `tmp`; the SHA-256 of what arrived.
+/// The most bytes an image download may be: a server may send for ever,
+/// and what it sends is written to the disk before it is checked.
+#[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
+const MAX_DOWNLOAD_BYTES: u64 = 64 << 30;
+
+/// Whether `url` is `https://…`.
+fn is_https(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+/// Download `url` into the new file `tmp`; the SHA-256 of what arrived. At
+/// most [`MAX_DOWNLOAD_BYTES`].
 #[cfg(all(feature = "fetch", not(target_arch = "wasm32")))]
 fn download(
     http: &crate::http::Http,
@@ -439,11 +460,15 @@ fn download(
         std::fs::File::create(tmp).map_err(ImageError::Io)?,
     );
     let mut hasher = Sha256::new();
+    let mut room = MAX_DOWNLOAD_BYTES;
     let reply = http
         .get_to(
             url,
             &[],
             &mut |b| {
+                room = room.checked_sub(b.len() as u64).ok_or_else(|| {
+                    std::io::Error::other(format!("an image over {MAX_DOWNLOAD_BYTES} bytes"))
+                })?;
                 hasher.update(b);
                 file.write_all(b)
             },
@@ -695,6 +720,17 @@ mod tests {
         std::fs::remove_file(&src.0).expect("remove source");
         let path2 = store.ensure(&image).expect("ensure hits cache");
         assert_eq!(path, path2);
+    }
+
+    #[test]
+    fn an_unpinned_image_over_plain_http_is_refused() {
+        let cache = TempCache::new("unpinned-http-cache");
+        let store = ImageStore::new(cache.0.clone());
+        let image =
+            ImageRef::default_for(Arch::X86_64).with_source("http://127.0.0.1:9/never-asked.sqfs");
+        let err = store.ensure(&image).expect_err("unpinned http is refused");
+        assert!(err.to_string().contains("pinned digest"), "{err}");
+        assert!(!store.path_for(&image).exists());
     }
 
     #[test]
