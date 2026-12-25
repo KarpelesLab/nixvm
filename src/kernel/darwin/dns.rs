@@ -73,6 +73,7 @@ mod flag {
 /// `DNSServiceErrorType`.
 mod dnserr {
     pub const NONE: i32 = 0;
+    pub const NO_MEMORY: i32 = -65539;
     pub const BAD_PARAM: i32 = -65540;
     pub const UNSUPPORTED: i32 = -65544;
     pub const NO_SUCH_RECORD: i32 = -65554;
@@ -99,8 +100,14 @@ const LOCAL_ONLY: u32 = u32::MAX;
 const DNS_PORT: u16 = 53;
 /// How long a resolver has to answer before the next one is asked.
 const RETRY_NS: u128 = 2_000_000_000;
-/// When a query that asked for a timeout gets it.
+/// When a question no resolver has answered is given up: a query that
+/// asked for a timeout gets it then, and so does any other (nothing will
+/// answer it any more, and it holds a socket while it waits).
 const TIMEOUT_NS: u128 = 30_000_000_000;
+/// The most lookups one connection may have waiting (or answered and not
+/// yet read), and the VM's connections together: each holds a socket.
+const MAX_LOOKUPS: usize = 64;
+const MAX_LOOKUPS_VM: usize = 256;
 
 /// One request off a connection.
 #[derive(Debug, PartialEq, Eq)]
@@ -565,7 +572,6 @@ struct Lookup {
     context: [u8; 8],
     reply_op: u32,
     intermediates: bool,
-    timeout: bool,
     started: u128,
     questions: Vec<Question>,
 }
@@ -575,7 +581,7 @@ impl Lookup {
     /// coming").
     fn step(&mut self, k: &Kernel, netns: u32, servers: &[IpAddr], now: u128) -> Vec<u8> {
         let mut replies: Vec<(u32, i32, String, u16, Vec<u8>, u32)> = Vec::new();
-        let late = self.timeout && now.saturating_sub(self.started) >= TIMEOUT_NS;
+        let late = now.saturating_sub(self.started) >= TIMEOUT_NS;
         for q in self.questions.iter_mut().filter(|q| !q.done) {
             let (asked, rrtype) = (name_text(&q.labels), q.rrtype);
             let none = |e| (flag::ADD, e, asked.clone(), rrtype, Vec::new(), 0);
@@ -629,6 +635,11 @@ impl Lookup {
         for q in &mut self.questions {
             q.close(k);
         }
+    }
+
+    /// Whether every question has had its answer.
+    fn finished(&self) -> bool {
+        self.questions.iter().all(|q| q.done)
     }
 }
 
@@ -688,7 +699,6 @@ fn read_lookup(
             op::ADDRINFO_REPLY
         },
         intermediates: flags & flag::RETURN_INTERMEDIATES != 0,
-        timeout: flags & flag::TIMEOUT != 0,
         started: now,
         questions: types
             .into_iter()
@@ -729,8 +739,9 @@ impl Conn {
         false
     }
 
-    /// Answer `req`. `false` when the connection cannot go on.
-    fn request(&mut self, k: &Kernel, req: &Request, now: u128) -> bool {
+    /// Answer `req`, `room` the lookups the VM may still start. `false`
+    /// when the connection cannot go on.
+    fn request(&mut self, k: &Kernel, req: &Request, now: u128, room: &mut usize) -> bool {
         match req.op {
             op::CONNECTION if !self.shared => {
                 self.shared = true;
@@ -758,7 +769,11 @@ impl Conn {
                 } else {
                     (&req.data[..], None)
                 };
-                let lookup = read_lookup(k, req, data, self.servers.len(), now);
+                let lookup = if *room == 0 || self.lookups.len() + self.out.len() >= MAX_LOOKUPS {
+                    Err(dnserr::NO_MEMORY)
+                } else {
+                    read_lookup(k, req, data, self.servers.len(), now)
+                };
                 let code = lookup.as_ref().err().copied().unwrap_or(dnserr::NONE);
                 let sent = match to {
                     Some(fd) => {
@@ -769,6 +784,7 @@ impl Conn {
                     None => k.served_send(self.sock, &code.to_be_bytes(), Vec::new()),
                 };
                 if let Ok(l) = lookup {
+                    *room -= 1;
                     self.lookups.push(l);
                 }
                 sent
@@ -785,14 +801,14 @@ impl Conn {
 
     /// Read what the client sent, ask and answer. `false` once the
     /// connection is over (and closed).
-    fn turn(&mut self, k: &Kernel, now: u128) -> bool {
+    fn turn(&mut self, k: &Kernel, now: u128, room: &mut usize) -> bool {
         let mut fds = Vec::new();
         let state = k.served_recv(self.sock, &mut self.buf, &mut fds);
         self.fds.extend(fds);
         loop {
             match take_request(&mut self.buf) {
                 Ok(Some(req)) => {
-                    if !self.request(k, &req, now) {
+                    if !self.request(k, &req, now, room) {
                         return self.close(k);
                     }
                 }
@@ -809,6 +825,8 @@ impl Conn {
                 self.out.push_back(batch);
             }
         }
+        // An answered lookup has nothing more to say.
+        self.lookups.retain(|l| !l.finished());
         if !self.out.is_empty()
             && k.darwin_served_unread(self.sock) == Some(0)
             && let Some(batch) = self.out.pop_front()
@@ -894,7 +912,9 @@ impl Kernel {
             return;
         };
         let now = poll::now_ns();
-        conns.retain_mut(|c| c.turn(self, now));
+        let held: usize = conns.iter().map(|c| c.lookups.len()).sum();
+        let mut room = MAX_LOOKUPS_VM.saturating_sub(held);
+        conns.retain_mut(|c| c.turn(self, now, &mut room));
         if conns.is_empty() {
             svc.live.store(false, Ordering::Relaxed);
         }
@@ -921,6 +941,31 @@ mod tests {
         let servers = [IpAddr::from([192, 0, 2, 53])];
         let mut q = Question::new(labels("printer.local"), rr::A, 0);
         assert!(matches!(q.step(&k, 0, &servers, 0), Outcome::Nothing));
+    }
+
+    /// A question nobody answers is given up at the deadline, whether or
+    /// not its query asked for a timeout, and its lookup is then done.
+    #[test]
+    fn a_lookup_nobody_answers_ends_at_its_deadline() {
+        let mut mounts = crate::fs::MountTable::new();
+        mounts.mount("/", Box::new(crate::fs::TmpFs::new()));
+        let k = Kernel::new(crate::abi::Arch::Aarch64, mounts);
+        let servers = [IpAddr::from([192, 0, 2, 53])];
+        let mut q = Question::new(labels("example.com"), rr::A, 1);
+        q.sent_at = Some(TIMEOUT_NS);
+        let mut l = Lookup {
+            context: [0; 8],
+            reply_op: op::ADDRINFO_REPLY,
+            intermediates: false,
+            started: 0,
+            questions: vec![q],
+        };
+        assert_eq!(l.step(&k, 0, &servers, TIMEOUT_NS - 1), Vec::<u8>::new());
+        assert!(!l.finished());
+        let out = l.step(&k, 0, &servers, TIMEOUT_NS);
+        let error = i32::from_be_bytes(out[HEADER + 8..HEADER + 12].try_into().unwrap());
+        assert_eq!(error, dnserr::TIMEOUT);
+        assert!(l.finished());
     }
 
     #[test]
