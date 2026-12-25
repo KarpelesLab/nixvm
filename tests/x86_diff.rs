@@ -1792,6 +1792,22 @@ fn known_differences(case: &Case, sw_sig: i32, hw_sig: i32) -> Option<Ignore> {
     {
         return None;
     }
+    // A 16-bit SHLD/SHRD by more than 16 has an undefined result: the
+    // interpreter's is a CPU's (rsemu-cpu-x86 0.4.9, held to it by the
+    // native oracle), Rosetta's another.
+    if !native_oracle()
+        && matches!(op, [0x0F, 0xA4 | 0xA5 | 0xAC | 0xAD])
+        && case.code.contains(&0x66)
+    {
+        let count = if matches!(op, [0x0F, 0xA5 | 0xAD]) {
+            case.st.gpr[1] as u8
+        } else {
+            *case.code.last().unwrap()
+        };
+        if count & 31 > 16 {
+            return None;
+        }
+    }
     // Rosetta takes BT* register bit offsets modulo the operand size even for
     // memory operands (the SDM's bit-string addressing reaches outside).
     if matches!(op, [0x0F, 0xA3 | 0xAB | 0xB3 | 0xBB]) && mem && sw_sig != hw_sig {
