@@ -29,6 +29,8 @@ const KERN_FAILURE: i32 = 5;
 const KERN_NOT_SUPPORTED: i32 = 46;
 /// `TASK_BOOTSTRAP_PORT`.
 const TASK_BOOTSTRAP_PORT: u32 = 4;
+/// `TASK_MAX_SPECIAL_PORT` (`TASK_RESOURCE_NOTIFY_PORT`): the last slot.
+const TASK_MAX_SPECIAL_PORT: u32 = 11;
 /// `CPU_TYPE_ARM64` and `CPU_SUBTYPE_ARM64E` (the host's preferred user
 /// architecture).
 const CPU_TYPE_ARM64: u32 = 0x0100_000C;
@@ -323,9 +325,10 @@ impl Kernel {
             3410 => {
                 // task_set_special_port(which, port): kept for the task and
                 // the children it forks or spawns (a null port: back to the
-                // default).
+                // default). XNU's slots are 1 to TASK_MAX_SPECIAL_PORT; the
+                // kernel, host and name ports aren't the task's to set.
                 let which = arg(req, 0);
-                if matches!(which, 1..=3) {
+                if !matches!(which, TASK_BOOTSTRAP_PORT..=TASK_MAX_SPECIAL_PORT) {
                     return Reply::err(id, KERN_INVALID_ARGUMENT);
                 }
                 let right = match req.descs.first_mut() {
