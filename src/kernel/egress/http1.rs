@@ -107,9 +107,11 @@ impl Http1 {
 
     /// Read `data`, the next bytes the guest sent, appending to `out` those
     /// that may go now. `check` decides on each request's host
-    /// ([`Sniff::Name`], or [`Sniff::NoName`] for a request naming none or
-    /// something that isn't a request): `true` lets it through (one naming
-    /// none ends the parsing: what follows goes through unread).
+    /// ([`Sniff::Name`], or [`Sniff::NoName`] for a well-formed request
+    /// naming none): `true` lets it through (one naming none ends the
+    /// parsing: what follows goes through unread). Anything else where a
+    /// request should be (a malformed or over-long head, bytes that aren't
+    /// a request) is refused: a server reads them as HTTP all the same.
     pub(super) fn feed(
         &mut self,
         data: &[u8],
@@ -191,7 +193,7 @@ impl Http1 {
                         let method_ok = line.len() < 32 && line.iter().all(u8::is_ascii_uppercase);
                         if !method_ok || self.buf.len() >= LIMIT {
                             // Not a request, or one too long to read.
-                            self.nameless(out, &mut check)?;
+                            return Err(Refused);
                         }
                         continue;
                     };
@@ -214,7 +216,7 @@ impl Http1 {
         check: &mut impl FnMut(&Sniff) -> bool,
     ) -> Result<(), Refused> {
         let Some(head) = sniff::http_head(&self.buf[..end]) else {
-            return self.nameless(out, check);
+            return Err(Refused);
         };
         let Some(name) = head.host else {
             return self.nameless(out, check);
@@ -469,21 +471,30 @@ mod tests {
     #[test]
     fn nameless_requests_and_other_bytes() {
         let first = b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n";
+        let mut m = first.to_vec();
+        m.extend_from_slice(b"GET / HTTP/1.0\r\n\r\nanything");
+        let (out, refused, _) = run(&[&m], &[A], false);
+        assert!(refused);
+        assert_eq!(out, first);
+        // Nameless let through: then nothing more is read.
+        let (out, refused, _) = run(&[&m], &[A], true);
+        assert!(!refused);
+        assert_eq!(out, m);
+        // What isn't a well-formed request is refused even so.
         for next in [
-            &b"GET / HTTP/1.0\r\n\r\n"[..],
-            b"\x16\x03\x01junk",
+            &b"\x16\x03\x01junk"[..],
             b"get / HTTP/1.1\r\n",
             b"GET / HTTP/1.1\nHost: a.example\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n",
+            b"GET http://b.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n",
         ] {
             let mut m = first.to_vec();
             m.extend_from_slice(next);
-            let (out, refused, _) = run(&[&m], &[A], false);
-            assert!(refused, "{}", String::from_utf8_lossy(next));
-            assert_eq!(out, first);
-            // Nameless let through: then nothing more is read.
-            let (out, refused, _) = run(&[&m], &[A], true);
-            assert!(!refused);
-            assert_eq!(out, m);
+            for nameless in [false, true] {
+                let (out, refused, _) = run(&[&m], &[A], nameless);
+                assert!(refused, "{}", String::from_utf8_lossy(next));
+                assert_eq!(out, first);
+            }
         }
         // A head that never ends is held at most LIMIT bytes.
         let mut p = Http1::new();
@@ -492,6 +503,6 @@ mod tests {
         big.resize(LIMIT - 1, b'a');
         p.feed(&big, &mut out, |_| true).unwrap();
         assert!(out.is_empty() && p.held() == LIMIT - 1);
-        assert!(p.feed(b"aa", &mut out, |s| *s != Sniff::NoName).is_err());
+        assert!(p.feed(b"aa", &mut out, |_| true).is_err());
     }
 }

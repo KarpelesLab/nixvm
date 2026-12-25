@@ -109,7 +109,8 @@ impl NameAllowlist {
     /// Let through a connection to an allowed name's address whose first
     /// bytes name no host at all (another protocol than TLS or HTTP/1.x, a
     /// ClientHello without a server name). One naming a host off the list is
-    /// still reset. Off by default.
+    /// still reset, and so is a ClientHello or HTTP request that is malformed
+    /// or ambiguous (two names, say), whatever it names. Off by default.
     #[must_use]
     pub fn allow_by_address(mut self, yes: bool) -> Self {
         self.by_address = yes;
@@ -858,6 +859,7 @@ fn allowed(list: &NameAllowlist, seen: &Mutex<Seen>, addr: IpAddr, s: &Sniff) ->
     match s {
         Sniff::Name(n) => list.allows(n) && locked(seen).resolved_to(n, addr, clock_now()),
         Sniff::NoName | Sniff::NeedMore => list.by_address,
+        Sniff::Refuse => false,
     }
 }
 
@@ -1216,6 +1218,23 @@ mod tests {
         c.send(b"GE").unwrap();
         c.shutdown_write();
         assert!(got.lock().unwrap().ends_with(b"GE"));
+        // A request or ClientHello read two ways is no nameless one: reset.
+        let mut odd_hello = client_hello_for("a.test");
+        odd_hello.push(0);
+        let n = u16::from_be_bytes([odd_hello[3], odd_hello[4]]) + 1;
+        odd_hello[3..5].copy_from_slice(&n.to_be_bytes());
+        got.lock().unwrap().clear();
+        for bad in [
+            &b"GET / HTTP/1.1\r\nHost: a.test\r\nHost: evil.test\r\n\r\n"[..],
+            b"GET http://evil.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            b"GET / HTTP/1.1\nHost: evil.test\r\n\r\n",
+            &odd_hello,
+        ] {
+            let mut c = e.connect_tcp(ADDR, false, 80).unwrap();
+            let r = c.send(bad);
+            assert_eq!(r.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+        assert!(got.lock().unwrap().is_empty(), "none of it went");
     }
 
     /// A resolver over UDP: answers every query with 198.51.100.1.

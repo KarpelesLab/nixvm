@@ -1,7 +1,8 @@
 //! The host name a TCP connection's first bytes ask for: a TLS ClientHello's
 //! server name (RFC 6066), or an HTTP/1.x request's `Host`. Strict: whatever
 //! a server might read differently from us (a second name, a header folded
-//! over two lines, an encrypted ClientHello) is "no name".
+//! over two lines) is refused outright, and an encrypted ClientHello is "no
+//! name".
 
 /// What the first bytes of a connection say about the name it's for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,8 +12,13 @@ pub(super) enum Sniff {
     /// It asks for this host name (lower-case, no trailing dot).
     Name(String),
     /// Something else: another protocol, a ClientHello without a server
-    /// name, a request without a `Host`, or anything malformed.
+    /// name (or with an encrypted one), a request without a `Host`.
     NoName,
+    /// A TLS ClientHello or HTTP/1.x request, but one malformed or ambiguous
+    /// (two names, a bare LF, two body lengths, ...), or too long to read:
+    /// what a server makes of it can't be told, so it never goes, not even
+    /// to an address let through for naming no host.
+    Refuse,
 }
 
 /// How much of a connection's start [`sniff`] may need: past this, a
@@ -21,12 +27,17 @@ pub(super) const LIMIT: usize = 16 * 1024;
 
 /// What `buf`, the first bytes the guest sent on a connection, asks for.
 pub(super) fn sniff(buf: &[u8]) -> Sniff {
-    match buf.first() {
+    let s = match buf.first() {
         None => Sniff::NeedMore,
         Some(0x16) => tls(buf),
         Some(b'A'..=b'Z') => http(buf),
         Some(_) => Sniff::NoName,
+    };
+    // Only TLS or HTTP can still want more: one too long to read is refused.
+    if s == Sniff::NeedMore && buf.len() >= LIMIT {
+        return Sniff::Refuse;
     }
+    s
 }
 
 /// A host name as a client sends it: letters, digits, `-` and `_` in
@@ -54,7 +65,9 @@ const RECORD_HEADER: usize = 5;
 
 /// The ClientHello's server name, from handshake records at the start of
 /// `buf`. The ClientHello may span records (and the records arrive in any
-/// pieces); anything before it ends that isn't a handshake record is no name.
+/// pieces). Bytes that don't start as a TLS 1.x record are another protocol:
+/// no name; anything else before the ClientHello ends that isn't a handshake
+/// record, or a ClientHello malformed, is refused.
 fn tls(buf: &[u8]) -> Sniff {
     let mut hs: Vec<u8> = Vec::new();
     let mut at = 0;
@@ -63,9 +76,12 @@ fn tls(buf: &[u8]) -> Sniff {
             return Sniff::NeedMore;
         };
         let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+        if at == 0 && header[1] != 3 {
+            return Sniff::NoName; // not TLS 1.x at all
+        }
         // A handshake record, TLS 1.x, a length a record may have.
         if header[0] != 0x16 || header[1] != 3 || len == 0 || len > 16384 {
-            return Sniff::NoName;
+            return Sniff::Refuse;
         }
         let Some(body) = buf.get(at + RECORD_HEADER..at + RECORD_HEADER + len) else {
             return Sniff::NeedMore;
@@ -74,18 +90,18 @@ fn tls(buf: &[u8]) -> Sniff {
         at += RECORD_HEADER + len;
         if hs.len() >= 4 {
             if hs[0] != 1 {
-                return Sniff::NoName; // not a ClientHello
+                return Sniff::Refuse; // not a ClientHello
             }
             let hlen = usize::from(hs[1]) << 16 | usize::from(hs[2]) << 8 | usize::from(hs[3]);
             if hlen > LIMIT {
-                return Sniff::NoName;
+                return Sniff::Refuse;
             }
             if let Some(body) = hs.get(4..4 + hlen) {
-                // Anything after the ClientHello in its records is no name.
+                // Anything after the ClientHello in its records is refused.
                 if hs.len() != 4 + hlen {
-                    return Sniff::NoName;
+                    return Sniff::Refuse;
                 }
-                return client_hello(body).map_or(Sniff::NoName, Sniff::Name);
+                return client_hello(body).unwrap_or(Sniff::Refuse);
             }
         }
     }
@@ -126,8 +142,9 @@ impl<'a> Reader<'a> {
 const EXT_ECH: usize = 0xfe0d;
 
 /// The host name a ClientHello `body` names in its one `server_name`
-/// extension. `None` without one, with two, with ECH or anything malformed.
-fn client_hello(body: &[u8]) -> Option<String> {
+/// extension: [`Sniff::NoName`] without one or with ECH, `None` with two or
+/// anything malformed.
+fn client_hello(body: &[u8]) -> Option<Sniff> {
     let mut r = Reader(body);
     r.take(2 + 32)?; // legacy version, random
     let sid = r.vec8()?;
@@ -145,12 +162,14 @@ fn client_hello(body: &[u8]) -> Option<String> {
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut name = None;
+    let mut ech = false;
     while !exts.0.is_empty() {
         let ty = exts.u16()?;
         let data = exts.vec16()?;
-        if !seen.insert(ty) || ty == EXT_ECH {
-            return None; // a repeated extension is malformed; ECH hides the name
+        if !seen.insert(ty) {
+            return None; // a repeated extension is malformed
         }
+        ech |= ty == EXT_ECH;
         if ty == 0 {
             let mut list = Reader(data);
             let mut entries = Reader(list.vec16()?);
@@ -168,7 +187,11 @@ fn client_hello(body: &[u8]) -> Option<String> {
             name = Some(host_name(host)?);
         }
     }
-    name
+    // ECH hides the real name: the one in the clear is only its front.
+    Some(match name {
+        Some(name) if !ech => Sniff::Name(name),
+        _ => Sniff::NoName,
+    })
 }
 
 /// The `Host` an HTTP/1.x request at the start of `buf` asks for: its one
@@ -180,6 +203,8 @@ fn http(buf: &[u8]) -> Sniff {
         let method_ok = line.len() < 32 && line.iter().all(u8::is_ascii_uppercase);
         return if method_ok && buf.len() < LIMIT {
             Sniff::NeedMore
+        } else if http_like(buf) {
+            Sniff::Refuse // a request too long to read
         } else {
             Sniff::NoName
         };
@@ -188,8 +213,23 @@ fn http(buf: &[u8]) -> Sniff {
         Some(Head {
             host: Some(name), ..
         }) => Sniff::Name(name),
+        None if http_like(buf) && !buf.starts_with(H2_PREFACE) => Sniff::Refuse,
         _ => Sniff::NoName,
     }
+}
+
+/// How HTTP/2 with prior knowledge starts (RFC 9113 section 3.4): another
+/// protocol, whose host is in compressed headers.
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// Whether `buf` starts with what reads as an HTTP request line: an
+/// `HTTP/` version on its first line, however that line ends.
+pub(super) fn http_like(buf: &[u8]) -> bool {
+    let line = buf
+        .split(|&b| b == b'\r' || b == b'\n')
+        .next()
+        .unwrap_or(buf);
+    find(line, b" HTTP/").is_some()
 }
 
 pub(super) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -446,7 +486,12 @@ pub(crate) mod tests {
         let mut odd = m[..69].to_vec();
         odd.extend_from_slice(&[0x15, 3, 3, 0, 2, 2, 40]);
         odd.extend_from_slice(&m[69..]);
-        assert_eq!(sniff(&odd), Sniff::NoName);
+        assert_eq!(sniff(&odd), Sniff::Refuse);
+        // One in records so small its start fills the limit: refused.
+        let big = hello_with(&[sni_ext("split.example"), (21, vec![0; 3000])]);
+        let tiny = records(&big, 1);
+        assert_eq!(sniff(&tiny[..LIMIT - 1]), Sniff::NeedMore);
+        assert_eq!(sniff(&tiny[..LIMIT]), Sniff::Refuse);
     }
 
     #[test]
@@ -456,7 +501,7 @@ pub(crate) mod tests {
         assert_eq!(one(&[(10, vec![0, 2, 0, 29])]), Sniff::NoName, "no SNI");
         assert_eq!(
             one(&[sni_ext("a.example"), sni_ext("b.example")]),
-            Sniff::NoName,
+            Sniff::Refuse,
             "two"
         );
         assert_eq!(
@@ -464,26 +509,33 @@ pub(crate) mod tests {
             Sniff::NoName,
             "ECH"
         );
-        assert_eq!(one(&[sni_ext("bad name")]), Sniff::NoName);
-        assert_eq!(one(&[sni_ext("")]), Sniff::NoName);
+        assert_eq!(one(&[sni_ext("bad name")]), Sniff::Refuse);
+        assert_eq!(one(&[sni_ext("")]), Sniff::Refuse);
         // Two names in one extension.
         let (_, mut d) = sni_ext("a.example");
         let extra = [0, 0, 1, b'b'];
         d.extend_from_slice(&extra);
         let n = (d.len() - 2) as u16;
         d[..2].copy_from_slice(&n.to_be_bytes());
-        assert_eq!(one(&[(0, d)]), Sniff::NoName);
-        // Not a ClientHello; a record too long; not TLS 1.x.
-        assert_eq!(sniff(&[0x16, 3, 1, 0, 4, 2, 0, 0, 0]), Sniff::NoName);
-        assert_eq!(sniff(&[0x16, 3, 1, 0x40, 1]), Sniff::NoName);
+        assert_eq!(one(&[(0, d)]), Sniff::Refuse);
+        // Not a ClientHello; a record too long or empty: refused. Not TLS
+        // 1.x: another protocol.
+        assert_eq!(sniff(&[0x16, 3, 1, 0, 4, 2, 0, 0, 0]), Sniff::Refuse);
+        assert_eq!(sniff(&[0x16, 3, 1, 0x40, 1]), Sniff::Refuse);
+        assert_eq!(sniff(&[0x16, 3, 1, 0, 0]), Sniff::Refuse);
         assert_eq!(sniff(&[0x16, 2, 0, 0, 1, 1]), Sniff::NoName);
-        assert_eq!(sniff(&[0x16, 3, 1, 0, 0]), Sniff::NoName);
         // Trailing bytes inside the hello's own message.
         let mut hs = hello_with(&[sni_ext("a.example")]);
         hs.push(0);
         let len = (hs.len() - 4) as u32;
         hs[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
-        assert_eq!(sniff(&records(&hs, 16384)), Sniff::NoName);
+        assert_eq!(sniff(&records(&hs, 16384)), Sniff::Refuse);
+        // Bytes after the hello in its record.
+        let mut m = client_hello_for("a.example");
+        m.push(0);
+        let n = u16::from_be_bytes([m[3], m[4]]) + 1;
+        m[3..5].copy_from_slice(&n.to_be_bytes());
+        assert_eq!(sniff(&m), Sniff::Refuse);
         // Junk never panics.
         let mut x = 0x9e37_79b9u32;
         let base = client_hello_for("fuzz.example");
@@ -526,14 +578,13 @@ pub(crate) mod tests {
             b"GET / HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n",
             b"GET / HTTP/1.1\r\nX: y\r\n Host: b.example\r\n\r\n",
             b"GET / HTTP/1.1\r\nHost : a.example\r\n\r\n",
-            b"GET / HTTP/1.1\r\n\r\n",
             b"GET / HTTP/2.0\r\nHost: a.example\r\n\r\n",
             b"CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n",
             b"GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n",
             b"GET / HTTP/1.1\r\nHost: u@a.example\r\n\r\n",
             b"GET / HTTP/1.1\r\nHost: a.example:\r\n\r\n",
             b"GET / HTTP/1.1\nHost: a.example\r\n\r\n",
-            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            b"GET / HTTP/1.1 \r\nHost: a.example\r\n\r\n",
             // A body delimited ambiguously.
             b"POST / HTTP/1.1\r\nHost: a.example\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a.example\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
@@ -541,11 +592,14 @@ pub(crate) mod tests {
         ] {
             assert_eq!(
                 sniff(bad),
-                Sniff::NoName,
+                Sniff::Refuse,
                 "{}",
                 String::from_utf8_lossy(bad)
             );
         }
+        // Well formed but naming no host; HTTP/2's preface: no name.
+        assert_eq!(sniff(b"GET / HTTP/1.1\r\n\r\n"), Sniff::NoName);
+        assert_eq!(sniff(H2_PREFACE), Sniff::NoName);
     }
 
     #[test]
@@ -554,9 +608,14 @@ pub(crate) mod tests {
         assert_eq!(sniff(b"\x00\x01binary"), Sniff::NoName);
         assert_eq!(sniff(b"hello"), Sniff::NoName);
         assert_eq!(sniff(b"GET"), Sniff::NeedMore);
-        // A header that never ends.
+        assert_eq!(sniff(b"HELLO there\r\n\r\n"), Sniff::NoName);
+        // A request whose head never ends: refused.
         let mut big = b"GET / HTTP/1.1\r\n".to_vec();
         big.resize(LIMIT, b'a');
+        assert_eq!(sniff(&big), Sniff::Refuse);
+        // Uppercase that never becomes a request line: another protocol.
+        let mut big = b"GET".to_vec();
+        big.resize(LIMIT, b'A');
         assert_eq!(sniff(&big), Sniff::NoName);
     }
 }
