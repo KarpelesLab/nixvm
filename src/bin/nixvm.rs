@@ -2477,13 +2477,15 @@ fn print_snapshot_report(rep: &nixvm::snapshot::report::Report) {
     println!(
         "  taken:   {} s after the epoch, {}",
         m.created_ns / 1_000_000_000,
-        m.reason
+        m.reason.replace(char::is_control, "?")
     );
     match &rep.failure {
         // Which process it was taken for, and how that one ended.
         Some(f) => println!(
             "  failed:  {}",
-            nixvm::snapshot::report::describe_failure(f)
+            // Names the guest's comm and comes from the file: no escapes
+            // for the terminal.
+            nixvm::snapshot::report::describe_failure(f).replace(char::is_control, "?")
         ),
         None => {
             if let Some(code) = m.exit_code {
