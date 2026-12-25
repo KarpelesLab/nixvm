@@ -3125,11 +3125,20 @@ impl Kernel {
             return Err(corrupt("a filesystem is missing"));
         }
         let trees: Vec<Option<img::FsTree>> = found.into_values().map(Some).collect();
+        // Every tree holds only what its kind does, before anything on the
+        // host is looked at.
+        fs::check_graph(&trees)?;
         for (i, t) in trees.iter().enumerate() {
             let t = t
                 .as_ref()
                 .ok_or_else(|| corrupt("a filesystem is missing"))?;
-            if !t.host_path.is_empty() {
+            // A host directory (a bind's, or an overlay's layer) must be the
+            // one the snapshot was taken on, by identity: one recorded
+            // without it doesn't match either. Forcing the restore
+            // (`RestoreOptions::force`) is the one thing that waives it;
+            // the same holds for an overlay's or a qcow2 volume's lower
+            // layer on the host (`fs::open_sources`).
+            if fs::on_host_path(&t.kind) {
                 let here = host_id(std::path::Path::new(&t.host_path));
                 if here.is_empty() {
                     return Err(SnapshotError::Incompatible(format!(
@@ -3300,7 +3309,9 @@ impl Kernel {
                         ))
                     })?,
                 ),
-                _ if t.source.is_some() || t.kind == "qcow2" => sources
+                // (Only the kinds that are a filesystem by reference as it
+                // is: `fs::check_graph` held each to its source.)
+                "qcow2" | "empty" | "oci" | "image" | "apkg" | "urlfs" | "memory-image" => sources
                     .remove(&m.fs)
                     .ok_or_else(|| corrupt("a filesystem mounted twice"))?,
                 other => {

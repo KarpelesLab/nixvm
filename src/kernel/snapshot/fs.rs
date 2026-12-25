@@ -120,6 +120,7 @@ pub(super) fn source_image(s: &FsSource) -> img::FsSourceImage {
         FsSource::Host { root, read_only } => {
             i.path = root.to_string_lossy().into_owned();
             i.read_only = *read_only;
+            i.host_id = super::host_id(root);
         }
         FsSource::Oci {
             reference,
@@ -335,6 +336,79 @@ pub(super) fn need(point: &str, r: &SnapRef<'_>) -> Option<img::NeedSummary> {
     })
 }
 
+/// The kinds of a filesystem by reference that is mounted as it is (its
+/// tree's [`img::FsTree::source`], of the same kind).
+const SOURCE_KINDS: &[&str] = &["empty", "oci", "image", "apkg", "urlfs", "memory-image"];
+
+/// Whether a tree of `kind` is a host directory, or has one as a layer
+/// ([`img::FsTree::host_path`]).
+pub(super) fn on_host_path(kind: &str) -> bool {
+    matches!(
+        kind,
+        "bind" | BIND_PROTECTED | "overlay" | "persistent-overlay"
+    )
+}
+
+/// Whether a source of kind `lower` can be an overlay's (or a qcow2
+/// volume's) lower layer.
+fn lower_kind(lower: &str) -> bool {
+    lower == "bind" || SOURCE_KINDS.contains(&lower)
+}
+
+/// Check, before anything is opened, that each tree holds only what its
+/// kind does: a host directory only a bind's or an overlay's of one, a
+/// filesystem by reference only one mounted as it is (of its own kind) or
+/// an overlay's or a qcow2 volume's lower layer. A snapshot is untrusted:
+/// what it names on the host is opened only as what its kind says.
+pub(super) fn check_graph(trees: &[Option<img::FsTree>]) -> Result<(), SnapshotError> {
+    for t in trees.iter().flatten() {
+        let kind = t.kind.as_str();
+        let refuse = |what: &str| {
+            Err(SnapshotError::Incompatible(format!(
+                "a {kind} filesystem with {what}"
+            )))
+        };
+        if on_host_path(kind) == t.host_path.is_empty() {
+            return refuse(if t.host_path.is_empty() {
+                "no host directory"
+            } else {
+                "a host directory"
+            });
+        }
+        if (kind == "qcow2") != t.qcow2.is_some() {
+            return refuse(if t.qcow2.is_some() {
+                "a qcow2 volume"
+            } else {
+                "no qcow2 volume"
+            });
+        }
+        if let Some(lower) = t.qcow2.as_ref().and_then(|q| q.lower.as_ref())
+            && !lower_kind(&lower.kind)
+        {
+            return refuse(&format!("{} under it", describe(lower)));
+        }
+        let fits = match (&t.source, kind) {
+            (None, k) => {
+                !SOURCE_KINDS.contains(&k)
+                    && !k.starts_with("overlay+")
+                    && k != "persistent-overlay"
+            }
+            (Some(s), k) if SOURCE_KINDS.contains(&k) => s.kind == k,
+            (Some(s), "persistent-overlay") => lower_kind(&s.kind),
+            (Some(s), k) => k
+                .strip_prefix("overlay+")
+                .is_some_and(|l| l == s.kind && lower_kind(l)),
+        };
+        if !fits {
+            return refuse(&match &t.source {
+                Some(s) => describe(s),
+                None => "nothing it is made of".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Make again, and check, every filesystem by reference the snapshot's
 /// trees name (a mount's own, or an overlay's lower layer), by tree index.
 /// Every one that isn't there or changed is named in the error, not only
@@ -388,9 +462,31 @@ fn open_source(s: &img::FsSourceImage, opts: &SourceOpts) -> Result<Box<dyn Moun
         "empty" => Ok(Box::new(crate::fs::TmpFs::new())),
         #[cfg(any(unix, nixvm_linux))]
         "bind" => {
+            if s.path.is_empty() {
+                return Err(format!("{} names no directory", describe(s)));
+            }
             let here = super::host_id(std::path::Path::new(&s.path));
             if here.is_empty() {
                 return Err(format!("{} isn't here", describe(s)));
+            }
+            // The snapshot is untrusted: the directory must be the one it
+            // was taken on, by identity (device, inode). Forcing the
+            // restore (`RestoreOptions::force`) is the one thing that
+            // waives it, as for a tree's own host directory
+            // (`Kernel::restore`).
+            if here != s.host_id && !force {
+                return Err(if s.host_id.is_empty() {
+                    format!(
+                        "{}: the snapshot doesn't say which directory it was (restore with \
+                         force to use the one there now)",
+                        describe(s)
+                    )
+                } else {
+                    format!(
+                        "{} is another one than it was (restore with force)",
+                        describe(s)
+                    )
+                });
             }
             Ok(if s.read_only {
                 Box::new(crate::fs::Passthrough::read_only(&s.path))
@@ -723,7 +819,7 @@ fn open_urls(s: &img::FsSourceImage, opts: &SourceOpts) -> Result<Box<dyn MountF
 
 #[cfg(test)]
 mod tests {
-    use super::live_mounts;
+    use super::{FsSource, SourceOpts, check_graph, img, live_mounts, open_sources, source_image};
     use crate::abi::Arch;
     use crate::fs::{MountTable, TmpFs};
     use crate::kernel::{
@@ -731,6 +827,83 @@ mod tests {
         fd::FdTable,
         ns::{NamespaceFile, NsKind},
     };
+
+    fn tree(kind: &str, source: Option<img::FsSourceImage>) -> img::FsTree {
+        img::FsTree {
+            kind: kind.into(),
+            source,
+            ..img::FsTree::default()
+        }
+    }
+
+    fn graph(t: img::FsTree) -> bool {
+        check_graph(&[Some(t)]).is_ok()
+    }
+
+    fn host_source(path: &str, host_id: Vec<u64>) -> img::FsSourceImage {
+        img::FsSourceImage {
+            kind: "bind".into(),
+            path: path.into(),
+            host_id,
+            ..img::FsSourceImage::default()
+        }
+    }
+
+    #[test]
+    fn a_tree_holds_only_what_its_kind_does() {
+        let root = || Some(host_source("/", vec![1, 2]));
+        // An unknown kind (or one made afresh) can't carry a host directory
+        // in by its source, nor by its path.
+        for kind in ["evil", "tmpfs", "proc", "oci"] {
+            assert!(!graph(tree(kind, root())), "{kind}");
+        }
+        let mut t = tree("tmpfs", None);
+        t.host_path = "/".into();
+        assert!(!graph(t));
+        // A bind with no path would be a bind of the working directory.
+        assert!(!graph(tree("bind", None)));
+        // An overlay's lower is of the kind its name says.
+        assert!(!graph(tree("overlay+oci", root())));
+        assert!(!graph(tree("overlay+bind", None)));
+        assert!(graph(tree("overlay+bind", root())));
+        let oci = img::FsSourceImage {
+            kind: "oci".into(),
+            ..img::FsSourceImage::default()
+        };
+        assert!(graph(tree("oci", Some(oci.clone()))));
+        assert!(!graph(tree("image", Some(oci))));
+        let mut p = tree("persistent-overlay", root());
+        p.host_path = "/upper".into();
+        assert!(graph(p));
+    }
+
+    #[cfg(any(unix, nixvm_linux))]
+    #[test]
+    fn a_host_lower_layer_opens_only_as_the_directory_it_was() {
+        let dir = std::env::temp_dir();
+        let path = dir.to_str().unwrap();
+        let here = super::super::host_id(&dir);
+        let opened = |s: img::FsSourceImage, force: bool| {
+            let mut o = super::RestoreOptions::default().force(force);
+            open_sources(
+                &[Some(tree("overlay+bind", Some(s)))],
+                &SourceOpts::of(&mut o),
+            )
+            .is_ok()
+        };
+        assert!(opened(host_source(path, here.clone()), false));
+        // Without the identity, or with another, only forced.
+        assert!(!opened(host_source(path, Vec::new()), false));
+        assert!(!opened(host_source(path, vec![u64::MAX, u64::MAX]), false));
+        assert!(opened(host_source(path, Vec::new()), true));
+        assert!(!opened(host_source("", Vec::new()), true));
+        // What a snapshot takes records it.
+        let taken = source_image(&FsSource::Host {
+            root: dir.clone(),
+            read_only: true,
+        });
+        assert_eq!(taken.host_id, here);
+    }
 
     #[test]
     fn removed_container_mounts_expire_only_after_the_last_namespace_reference() {

@@ -791,6 +791,11 @@ record! {
         14 => names: Vec<(String, String)>,
         /// `urlfs`: its files.
         15 => urls: Vec<UrlRefImage>,
+        /// `bind`: the host directory's identity when taken (device,
+        /// inode), as [`FsTree::host_id`]: a restore onto another
+        /// directory at that path, or of one recorded without it (by an
+        /// older nixvm), is refused unless forced.
+        16 => host_id: Vec<u64>,
     }
 }
 
