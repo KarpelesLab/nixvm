@@ -17,7 +17,9 @@
 //! link-local, shared (CGNAT) and reserved addresses are refused with
 //! `ENETUNREACH` — a guest reaches the internet, not the host's network,
 //! its LAN or a cloud metadata service (`169.254.169.254`), whatever name
-//! resolved to them.
+//! resolved to them. Through host sockets ([`HostEgress`]) the host's own
+//! public addresses are refused the same way: its services on them are as
+//! much its own as those on its loopback.
 //!
 //! The trait boundary is deliberately narrow and transport-agnostic: the
 //! native implementation ([`HostEgress`], `std::net`) lives here behind
@@ -633,7 +635,8 @@ mod native {
     use std::io::{self, Read, Write};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::sync::{Mutex, PoisonError};
+    use std::time::{Duration, Instant};
 
     /// Native host egress via `std::net` — the real internet, for CLI/test
     /// runs. Off by default; opt in per [`super`]'s policy.
@@ -700,6 +703,9 @@ mod native {
             // connect is done: how many there are at once is capped, so a
             // guest connecting nowhere in a loop can't pile up host threads.
             let addr = sockaddr(ip, v6, port);
+            if host_own(addr.ip()) {
+                return Err(own_refusal());
+            }
             let slot = ConnectSlot::take(&CONNECTS, MAX_CONNECTS).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::ResourceBusy,
@@ -818,6 +824,90 @@ mod native {
     /// How long a host connect may take before it fails: about what Linux's
     /// SYN retries add up to.
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(75);
+
+    /// How long the host's own addresses are taken as known before they are
+    /// listed again.
+    const OWN_FRESH: Duration = Duration::from_secs(2);
+
+    /// The host's own public addresses, and when they were listed.
+    static OWN: Mutex<Option<(Instant, Vec<IpAddr>)>> = Mutex::new(None);
+
+    /// Whether `a` is one of this host's own public addresses (an
+    /// IPv4-mapped one as its IPv4 address): one the guest must not reach
+    /// through host sockets, which would be the host's own services on it,
+    /// as its loopback would ([`super::refused`] takes care of every
+    /// non-public address, but a host's public address is public). The
+    /// list is the host interfaces' (`getifaddrs`, netlink on Linux),
+    /// refreshed every [`OWN_FRESH`]; one that can't be listed counts as
+    /// none.
+    pub(super) fn host_own(a: IpAddr) -> bool {
+        let a = match a {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(a, IpAddr::V4),
+            v4 @ IpAddr::V4(_) => v4,
+        };
+        let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if own
+            .as_ref()
+            .is_none_or(|(at, _)| now.duration_since(*at) >= OWN_FRESH)
+        {
+            let listed = own_addresses();
+            let keep = match (listed, own.take()) {
+                (Some(list), _) => list,
+                (None, old) => old.map(|(_, l)| l).unwrap_or_default(),
+            };
+            *own = Some((now, keep));
+        }
+        own.as_ref().is_some_and(|(_, list)| list.contains(&a))
+    }
+
+    /// Take `list` as the host's own public addresses, freshly listed.
+    #[cfg(test)]
+    pub(super) fn seed_own(list: Vec<IpAddr>) {
+        let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+        *own = if list.is_empty() {
+            None
+        } else {
+            Some((Instant::now(), list))
+        };
+    }
+
+    /// The host interfaces' public addresses; `None` if they can't be listed.
+    fn own_addresses() -> Option<Vec<IpAddr>> {
+        for _ in 0..3 {
+            let mut list = Vec::new();
+            let r = oscall::net::interface_addrs(|i| {
+                let a = i.addr();
+                let public = match a {
+                    IpAddr::V4(v4) => {
+                        let mut ip = [0u8; 16];
+                        ip[..4].copy_from_slice(&v4.octets());
+                        !super::refused(ip, false)
+                    }
+                    IpAddr::V6(v6) => !super::refused(v6.octets(), true),
+                };
+                if public && !list.contains(&a) {
+                    list.push(a);
+                }
+            });
+            match r {
+                Ok(()) => return Some(list),
+                // The configuration changed while listed: again.
+                Err(e) if e.kind() == oscall::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// The error a destination that is the host itself fails with: no
+    /// route, as for [`super::refused`]'s.
+    fn own_refusal() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "nixvm egress doesn't reach the host's own addresses",
+        )
+    }
 
     /// How many host connects may be in flight at once, process-wide (each
     /// has a thread of its own, see [`HostEgress::connect_tcp`]).
@@ -1040,6 +1130,9 @@ mod native {
                 },
                 a @ SocketAddr::V4(_) => a,
             };
+            if host_own(dest.ip()) {
+                return Err(own_refusal());
+            }
             if dest.is_ipv4() {
                 return self.v4.send_to(buf, dest);
             }
@@ -1298,11 +1391,64 @@ mod sockopt {
 
 #[cfg(all(test, any(unix, nixvm_linux), not(target_arch = "wasm32")))]
 mod connect_tests {
-    use super::native::ConnectSlot;
+    use super::native::{ConnectSlot, host_own};
     use super::{Egress, HostEgress};
-    use std::net::TcpListener;
+    use std::net::{IpAddr, TcpListener};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+
+    /// The host's own public addresses, if it has any, are never reached:
+    /// they are its own services, as loopback is.
+    #[test]
+    fn the_hosts_own_public_addresses_are_unreachable() {
+        let mut own = Vec::new();
+        oscall::net::interface_addrs(|i| own.push(i.addr())).unwrap();
+        for a in own {
+            let public = match a {
+                IpAddr::V4(v4) => {
+                    let mut ip = [0u8; 16];
+                    ip[..4].copy_from_slice(&v4.octets());
+                    !super::refused(ip, false)
+                }
+                IpAddr::V6(v6) => !super::refused(v6.octets(), true),
+            };
+            assert_eq!(host_own(a), public, "{a}");
+            if !public {
+                continue;
+            }
+            let (ip, v6) = match a {
+                IpAddr::V4(v4) => {
+                    let mut ip = [0u8; 16];
+                    ip[..4].copy_from_slice(&v4.octets());
+                    (ip, false)
+                }
+                IpAddr::V6(v6) => (v6.octets(), true),
+            };
+            let e = HostEgress.connect_tcp(ip, v6, 80).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::NetworkUnreachable);
+            let mut d = HostEgress.open_udp().unwrap();
+            let e = d.send_to(b"x", ip, v6, 53).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::NetworkUnreachable);
+        }
+        // Somewhere public that no host here has.
+        assert!(!host_own(IpAddr::from([192, 0, 2, 1])));
+        // As if the host had a public address (TEST-NET-1's .77, which no
+        // other test uses): refused, IPv4-mapped too, until listed again.
+        super::native::seed_own(vec![IpAddr::from([192, 0, 2, 77])]);
+        let mut ip = [0u8; 16];
+        ip[..4].copy_from_slice(&[192, 0, 2, 77]);
+        let e = HostEgress.connect_tcp(ip, false, 80).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NetworkUnreachable);
+        let mut mapped = [0u8; 16];
+        mapped[10..12].copy_from_slice(&[0xff, 0xff]);
+        mapped[12..].copy_from_slice(&[192, 0, 2, 77]);
+        let e = HostEgress.connect_tcp(mapped, true, 80).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NetworkUnreachable);
+        let mut d = HostEgress.open_udp().unwrap();
+        let e = d.send_to(b"x", ip, false, 53).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NetworkUnreachable);
+        super::native::seed_own(Vec::new());
+    }
 
     /// Connects in flight are capped, and each gives its place back when
     /// its thread is done.
