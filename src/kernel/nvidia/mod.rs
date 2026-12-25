@@ -782,13 +782,30 @@ impl Kernel {
         } else {
             abi::NVOS21_STATUS
         };
-        let mut class = get32(a, abi::NVOS21_CLASS);
+        let guest_class = get32(a, abi::NVOS21_CLASS);
+        let mut class = guest_class;
         let ptr = get64(a, abi::NVOS21_ALLOC_PARAMS);
-        // `NV01_EVENT` stands for the event class its parameters name
-        // (the driver's `_fixupAllocParams`).
+        // `NV01_EVENT` stands for the event class its parameters name (the
+        // driver's `_fixupAllocParams`). Those parameters are copied once,
+        // the class taken from the copy, and the host call made for that
+        // class itself (as gVisor does): the driver then reads exactly the
+        // buffer copied here, translated, whatever the guest changes
+        // meanwhile.
+        let mut early = None;
         if class == abi::NV01_EVENT {
-            let inner = read_in(mem, ptr.saturating_add(abi::NV0005_CLASS as u64), 4)?;
-            class = get32(&inner, 0);
+            if ptr == 0 {
+                put32(a, status, abi::NV_ERR_INVALID_ARGUMENT);
+                return Ok(0);
+            }
+            let p = read_in(mem, ptr, abi::NV0005_SIZE)?;
+            class = get32(&p, abi::NV0005_CLASS);
+            if !abi::EVENT_CLASSES.contains(&class) {
+                self.nv_deny(cx, &format!("allocation of event class {class:#x}"));
+                put32(a, status, abi::NV_ERR_INVALID_CLASS);
+                return Ok(0);
+            }
+            put32(a, abi::NVOS21_CLASS, class);
+            early = Some(p);
         }
         let Some(psize) = abi::class_params(class) else {
             self.nv_deny(cx, &format!("allocation of class {class:#x}"));
@@ -797,10 +814,13 @@ impl Kernel {
         };
         // The driver copies the class's parameter size, whatever the caller
         // says (`serverAllocApiCopyIn`): so does this.
-        let mut params = if ptr != 0 && psize > 0 {
-            read_in(mem, ptr, psize)?
-        } else {
-            Vec::new()
+        let mut params = match early {
+            Some(p) => {
+                debug_assert_eq!(p.len(), psize);
+                p
+            }
+            None if ptr != 0 && psize > 0 => read_in(mem, ptr, psize)?,
+            None => Vec::new(),
         };
         // A descriptor in the parameters: an OS event's (a frontend
         // descriptor, where its events are signalled), a MIG monitor
@@ -839,6 +859,7 @@ impl Kernel {
         }
         let r = self.nv_call(file, abi::NV_ESC_RM_ALLOC, a);
         put64(a, abi::NVOS21_ALLOC_PARAMS, ptr);
+        put32(a, abi::NVOS21_CLASS, guest_class);
         if os64 {
             put64(a, abi::NVOS64_RIGHTS, rights_ptr);
         }

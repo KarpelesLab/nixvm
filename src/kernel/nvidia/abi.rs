@@ -134,8 +134,13 @@ pub const NV_UNIX_EVENT_SIZE: usize = 16;
 
 /// `NV0005_ALLOC_PARAMETERS` (event classes): `data` holds the descriptor of
 /// an `NV01_EVENT_OS_EVENT`.
+pub const NV0005_SIZE: usize = 24;
 pub const NV0005_CLASS: usize = 8;
 pub const NV0005_DATA: usize = 16;
+/// The event classes an `NV01_EVENT` allocation may stand for (its
+/// `NV0005_ALLOC_PARAMETERS.hClass`): the OS event only, the kernel
+/// callback ones being the kernel's.
+pub const EVENT_CLASSES: &[u32] = &[NV01_EVENT_OS_EVENT];
 
 // Status codes (`nvstatuscodes.h`).
 pub const NV_OK: u32 = 0;
@@ -671,6 +676,12 @@ mod tests {
         assert!(control_allowed(0x2080_0110, 68)); // GPU_GET_NAME_STRING
         // The event and memory classes the proxy handles are there.
         assert_eq!(class_params(NV01_EVENT_OS_EVENT), Some(24));
+        // An `NV01_EVENT` is allocated as the class it names, whose
+        // parameters are `NV0005_ALLOC_PARAMETERS` too.
+        for &c in EVENT_CLASSES {
+            assert_eq!(class_params(c), Some(NV0005_SIZE));
+        }
+        assert!(class_params(NV01_EVENT).is_none());
         assert_eq!(class_params(NV01_MEMORY_SYSTEM), Some(128));
         assert!(class_params(0x71).is_none(), "no OS descriptors");
         assert_eq!(uvm_ioctl(UVM_MM_INITIALIZE), Some((8, 4, UvmFd::Uvm(0))));
