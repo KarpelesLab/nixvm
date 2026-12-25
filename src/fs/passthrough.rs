@@ -914,7 +914,8 @@ impl Passthrough {
     /// is opened with the owner's read and write bits lent for the `open` and
     /// its mode put back right after: the descriptor stays readable and
     /// writable, and is kept ([`Writers`]) for what follows. The guest never
-    /// sees the mode change; anything else gets `denied`.
+    /// sees the mode change; anything else gets `denied`. A read-only
+    /// mapping changes nothing on the host, a lent mode neither: `denied`.
     fn open_lent(
         &mut self,
         rel: &str,
@@ -923,6 +924,9 @@ impl Passthrough {
         denied: io::Error,
     ) -> io::Result<fs::File> {
         let denied = normalize_errno(denied);
+        if self.read_only {
+            return Err(denied);
+        }
         if let Some(file) = self.writers.get(rel, parent, name) {
             return Ok(file);
         }
@@ -2642,6 +2646,24 @@ mod tests {
     /// on a directory it removed and replaced with a link to a host path):
     /// `EOPNOTSUPP`, as Linux refuses `lchmod`, and the host file outside the
     /// mount keeps its mode. A `0000` file and a directory still change.
+    /// A read-only mapping doesn't lend a file the owner's read bit to read
+    /// it: the host's `EACCES` stands, and its mode is never touched.
+    #[test]
+    fn a_read_only_mapping_lends_no_mode() {
+        let tmp = TempDir::new("ro-lend");
+        let host = tmp.0.join("f");
+        fs::write(&host, b"data").unwrap();
+        fs::set_permissions(&host, fs::Permissions::from_mode(0o200)).unwrap();
+        if fs::File::open(&host).is_ok() {
+            eprintln!("skipping: the host lets this user read a 0200 file (root?)");
+            return;
+        }
+        let mut pt = Passthrough::read_only(tmp.0.clone());
+        let err = pt.read_at("f", 0, &mut [0u8; 4]).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(13));
+        assert_eq!(host_mode(&host), 0o200);
+    }
+
     #[test]
     fn set_mode_never_follows_a_final_symlink() {
         let tmp = TempDir::new("chmod-link");
