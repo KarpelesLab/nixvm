@@ -158,20 +158,99 @@ pub(super) struct NvState {
     /// them ([`Kernel::nvidia_idle`]). A leaf lock: nothing is taken under
     /// it.
     watch: std::sync::Mutex<Vec<std::sync::Weak<NvInner>>>,
+    /// The RM objects pinning moved memory ([`Kernel::nv_os_descriptor`]),
+    /// each holding its memory's charge, and every charge yet live (to find
+    /// that of a window registered again). A leaf lock.
+    pins: std::sync::Mutex<Pins>,
 }
 
-/// Guest memory the driver pins: shared host memory, accounted in
-/// [`NvState::pinned`] for as long as it lives.
-struct Pinned {
-    _map: host::HostMap,
+/// See [`NvState::pins`].
+#[derive(Debug, Default)]
+struct Pins {
+    holds: Vec<PinHold>,
+    charges: Vec<std::sync::Weak<PinCharge>>,
+}
+
+/// An RM object (`object`, child of `parent`, of client `client`) the
+/// driver keeps memory pinned for, allocated through `owner`: the driver
+/// frees it on `NV_ESC_RM_FREE` of it, its parent or its client, or with
+/// its descriptor.
+#[derive(Debug)]
+struct PinHold {
+    owner: std::sync::Weak<NvInner>,
+    client: u32,
+    parent: u32,
+    object: u32,
+    charge: Arc<PinCharge>,
+}
+
+impl Pins {
+    /// Drop the holds whose descriptor is gone (the driver freed their
+    /// objects with it) and the charges no longer live.
+    fn prune(&mut self) {
+        self.holds.retain(|h| h.owner.strong_count() > 0);
+        self.charges.retain(|c| c.strong_count() > 0);
+    }
+
+    /// The live charge of moved memory holding host address `at`.
+    fn charge_at(&self, at: usize) -> Option<Arc<PinCharge>> {
+        self.charges
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|c| (c.base..c.base + c.len as usize).contains(&at))
+    }
+
+    /// `NV_ESC_RM_FREE` of `object` of `client` succeeded: what it pinned,
+    /// its children's or its client's, is unpinned.
+    fn freed(&mut self, client: u32, object: u32) {
+        self.holds.retain(|h| {
+            h.client != client || (object != client && h.object != object && h.parent != object)
+        });
+    }
+
+    /// `NV_ESC_RM_DUP_OBJECT` made `dst` (`(client, parent, object)`)
+    /// through `owner` a duplicate of `src` (`(client, object)`): it pins
+    /// what that does.
+    fn duped(&mut self, owner: &Arc<NvInner>, dst: (u32, u32, u32), src: (u32, u32)) {
+        let charge = self
+            .holds
+            .iter()
+            .find(|h| h.client == src.0 && h.object == src.1)
+            .map(|h| Arc::clone(&h.charge));
+        if let Some(charge) = charge {
+            self.holds.push(PinHold {
+                owner: Arc::downgrade(owner),
+                client: dst.0,
+                parent: dst.1,
+                object: dst.2,
+                charge,
+            });
+        }
+    }
+}
+
+/// Guest memory moved to host memory for the driver to pin, accounted in
+/// [`NvState::pinned`] for as long as anything holds it: its device window
+/// (while the guest maps it) and each RM object pinning it (while the
+/// driver keeps it pinned, whatever the guest unmapped).
+#[derive(Debug)]
+struct PinCharge {
+    base: usize,
     len: u64,
     total: Arc<std::sync::atomic::AtomicU64>,
 }
 
-impl Drop for Pinned {
+impl Drop for PinCharge {
     fn drop(&mut self) {
         self.total.fetch_sub(self.len, Ordering::AcqRel);
     }
+}
+
+/// What the device window of moved memory owns: the host memory, and a
+/// hold on its charge.
+struct Pinned {
+    _map: host::HostMap,
+    _charge: Arc<PinCharge>,
 }
 
 /// What `/proc/<pid>/maps` calls guest memory moved for the driver to pin
@@ -261,6 +340,7 @@ impl Kernel {
                 log,
                 pinned: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 watch: std::sync::Mutex::new(Vec::new()),
+                pins: std::sync::Mutex::new(Pins::default()),
             })
             .map_err(|_| err(Errno::EBUSY))?;
         let mut vfs = self.vfs.lock().unwrap();
@@ -438,7 +518,13 @@ impl Kernel {
         };
         let frontend = |n: Node| n.frontend();
         let r = match nr {
-            _ if abi::SIMPLE_ESCAPES.contains(&(nr, size)) => self.nv_call(file, nr, &mut a),
+            _ if abi::SIMPLE_ESCAPES.contains(&(nr, size)) => {
+                let r = self.nv_call(file, nr, &mut a);
+                if r == 0 {
+                    self.nv_track_free_dup(file, nr, &a);
+                }
+                r
+            }
             abi::NV_ESC_CARD_INFO if size.is_multiple_of(abi::CARD_INFO_SIZE) => {
                 self.nv_call(file, nr, &mut a)
             }
@@ -532,6 +618,31 @@ impl Kernel {
         match write_out(mem, arg, &a) {
             Ok(()) => r,
             Err(e) => e,
+        }
+    }
+
+    /// After a successful simple escape `nr` (argument `a`): an
+    /// `NV_ESC_RM_FREE` unpins what it freed, an `NV_ESC_RM_DUP_OBJECT` of
+    /// an object pinning memory pins it too (see [`NvState::pins`]).
+    fn nv_track_free_dup(&self, file: &NvFile, nr: u32, a: &[u8]) {
+        let Some(st) = self.nvidia.get() else {
+            return;
+        };
+        match nr {
+            // NVOS00_PARAMETERS: {hRoot, hObjectParent, hObjectOld, status}.
+            abi::NV_ESC_RM_FREE if get32(a, 12) == abi::NV_OK => {
+                st.pins.lock().unwrap().freed(get32(a, 0), get32(a, 8));
+            }
+            // NVOS55_PARAMETERS: {hClient, hParent, hObject, hClientSrc,
+            // hObjectSrc, flags, status}.
+            abi::NV_ESC_RM_DUP_OBJECT if get32(a, 24) == abi::NV_OK => {
+                st.pins.lock().unwrap().duped(
+                    &file.0,
+                    (get32(a, 0), get32(a, 4), get32(a, 8)),
+                    (get32(a, 12), get32(a, 16)),
+                );
+            }
+            _ => {}
         }
     }
 
@@ -693,7 +804,11 @@ impl Kernel {
         };
         let n = end - start;
         if let Some(host) = window_host(mem, start, end) {
-            return Ok(self.nv_pin(file, a, host as u64 + (va - start)));
+            let at = host as u64 + (va - start);
+            // Memory moved by an earlier registration: pinned again, its
+            // charge held by this object too.
+            let charge = st.pins.lock().unwrap().charge_at(at as usize);
+            return Ok(self.nv_pin(file, a, at, charge));
         }
         let phys = mem.phys_arc();
         let Some(prot) = mem.page_prot(start) else {
@@ -721,39 +836,37 @@ impl Kernel {
         if !prot.contains(Prot::READ) || !prot.contains(Prot::WRITE) {
             return refuse(a, "not read-write memory");
         }
+        let Ok(hlen) = usize::try_from(n) else {
+            return refuse(a, "bad range");
+        };
+        st.pins.lock().unwrap().prune();
         let total = st.pinned.fetch_add(n, Ordering::AcqRel) + n;
         if total > phys.len() as u64 {
             st.pinned.fetch_sub(n, Ordering::AcqRel);
             return refuse(a, "more than the guest's RAM");
         }
-        let pinned = |map| Pinned {
-            _map: map,
+        let mut charge = PinCharge {
+            base: 0,
             len: n,
             total: Arc::clone(&st.pinned),
         };
-        let Ok(hlen) = usize::try_from(n) else {
-            st.pinned.fetch_sub(n, Ordering::AcqRel);
-            return refuse(a, "bad range");
-        };
-        let bytes = mem.read_vec(start, hlen).map_err(|_| err(Errno::EFAULT));
-        let bytes = match bytes {
-            Ok(b) => b,
-            Err(e) => {
-                st.pinned.fetch_sub(n, Ordering::AcqRel);
-                return Err(e);
-            }
-        };
-        let map = match host::map_shared(hlen) {
-            Ok(m) => m,
-            Err(e) => {
-                st.pinned.fetch_sub(n, Ordering::AcqRel);
-                return Err(super::io_errno(&e));
-            }
-        };
+        let bytes = mem.read_vec(start, hlen).map_err(|_| err(Errno::EFAULT))?;
+        let map = host::map_shared(hlen).map_err(|e| super::io_errno(&e))?;
         let host = map.ptr();
+        charge.base = host as usize;
+        let charge = Arc::new(charge);
+        st.pins
+            .lock()
+            .unwrap()
+            .charges
+            .push(Arc::downgrade(&charge));
+        let pinned = Pinned {
+            _map: map,
+            _charge: Arc::clone(&charge),
+        };
         // SAFETY: `map` is the live read-write mapping of `n` bytes at
         // `host`, owned by the window from here on.
-        let Some(pa) = (unsafe { phys.map_device(host, n, true, Box::new(pinned(map))) }) else {
+        let Some(pa) = (unsafe { phys.map_device(host, n, true, Box::new(pinned)) }) else {
             return Err(err(Errno::ENOMEM));
         };
         phys.write(pa, &bytes);
@@ -770,12 +883,20 @@ impl Kernel {
         if mem.map_file(start, n, prot, map).is_err() {
             return Err(err(Errno::ENOMEM));
         }
-        Ok(self.nv_pin(file, a, host as u64 + (va - start)))
+        Ok(self.nv_pin(file, a, host as u64 + (va - start), Some(charge)))
     }
 
     /// The OS descriptor allocation `a` made on host memory at `host` in
-    /// place of the guest's address (and no mapping descriptor).
-    fn nv_pin(&self, file: &NvFile, a: &mut [u8], host: u64) -> i64 {
+    /// place of the guest's address (and no mapping descriptor). The object
+    /// made holds `charge` (that memory's) for as long as the driver keeps
+    /// it.
+    fn nv_pin(
+        &self,
+        file: &NvFile,
+        a: &mut [u8],
+        host: u64,
+        charge: Option<Arc<PinCharge>>,
+    ) -> i64 {
         let va = get64(a, abi::NVOS02_MEMORY);
         let guest_fd = get32(a, abi::NVOS02_FD);
         put64(a, abi::NVOS02_MEMORY, host);
@@ -783,6 +904,19 @@ impl Kernel {
         let r = self.nv_call(file, abi::NV_ESC_RM_ALLOC_MEMORY, a);
         put64(a, abi::NVOS02_MEMORY, va);
         put32(a, abi::NVOS02_FD, guest_fd);
+        if r == 0
+            && get32(a, abi::NVOS02_STATUS) == abi::NV_OK
+            && let (Some(charge), Some(st)) = (charge, self.nvidia.get())
+        {
+            // NVOS02_PARAMETERS: {hRoot, hObjectParent, hObjectNew, ...}.
+            st.pins.lock().unwrap().holds.push(PinHold {
+                owner: Arc::downgrade(&file.0),
+                client: get32(a, 0),
+                parent: get32(a, 4),
+                object: get32(a, 8),
+                charge,
+            });
+        }
         r
     }
 
@@ -1036,5 +1170,48 @@ impl Kernel {
         }
         debug_assert!(len.is_multiple_of(PAGE_SIZE));
         base as i64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hold(total: &Arc<std::sync::atomic::AtomicU64>, c: u32, p: u32, o: u32) -> PinHold {
+        total.fetch_add(4096, Ordering::AcqRel);
+        PinHold {
+            owner: std::sync::Weak::new(),
+            client: c,
+            parent: p,
+            object: o,
+            charge: Arc::new(PinCharge {
+                base: 0,
+                len: 4096,
+                total: Arc::clone(total),
+            }),
+        }
+    }
+
+    #[test]
+    fn pinned_memory_stays_charged_until_its_object_is_freed() {
+        let total = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut pins = Pins::default();
+        pins.holds.push(hold(&total, 1, 10, 100));
+        pins.holds.push(hold(&total, 1, 10, 101));
+        pins.holds.push(hold(&total, 1, 11, 102));
+        pins.holds.push(hold(&total, 2, 10, 100));
+        assert_eq!(total.load(Ordering::Acquire), 4 * 4096);
+        // The object itself.
+        pins.freed(1, 100);
+        assert_eq!(total.load(Ordering::Acquire), 3 * 4096);
+        // Its parent: its children go with it, another client's don't.
+        pins.freed(1, 10);
+        assert_eq!(total.load(Ordering::Acquire), 2 * 4096);
+        // Its client: all of the client's.
+        pins.freed(1, 1);
+        assert_eq!(total.load(Ordering::Acquire), 4096);
+        // Its descriptor closed: the driver freed it with it.
+        pins.prune();
+        assert_eq!(total.load(Ordering::Acquire), 0);
     }
 }
