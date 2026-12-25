@@ -37,6 +37,10 @@ const EGL_CONTEXT_MAJOR_VERSION: i32 = 0x3098;
 const EGL_PLATFORM_SURFACELESS_MESA: u32 = 0x31DD;
 const EGL_PLATFORM_DEVICE_EXT: u32 = 0x313F;
 const EGL_VENDOR: i32 = 0x3053;
+const EGL_EXTENSIONS: i32 = 0x3055;
+/// `EGL_EXT_create_context_robustness`: `EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT`.
+const EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT: i32 = 0x30BF;
+const EGL_TRUE: i32 = 1;
 
 // GL enums used only here.
 const GL_COMPILE_STATUS: u32 = 0x8B81;
@@ -346,13 +350,35 @@ impl Egl {
             let mut config: Ptr = std::ptr::null();
             let mut n = 0;
             (egl.ChooseConfig)(display, attrs.as_ptr(), &raw mut config, 1, &raw mut n);
+            let config = if n > 0 { config } else { std::ptr::null() };
+            // Robust buffer access where the driver has it: an access out of
+            // a buffer's bounds (an index the guest's shader computes, a
+            // draw past a vertex buffer's end) reads zeros or another of the
+            // buffer's values, and a write is dropped, instead of reaching
+            // whatever the host's memory holds there.
+            let exts = (egl.QueryString)(display, EGL_EXTENSIONS);
+            let robust = !exts.is_null()
+                && std::ffi::CStr::from_ptr(exts)
+                    .to_bytes()
+                    .split(u8::is_ascii_whitespace)
+                    .any(|e| e == b"EGL_EXT_create_context_robustness");
+            let rattrs = [
+                EGL_CONTEXT_MAJOR_VERSION,
+                3,
+                EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT,
+                EGL_TRUE,
+                EGL_NONE,
+            ];
             let cattrs = [EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE];
-            (egl.CreateContext)(
-                display,
-                if n > 0 { config } else { std::ptr::null() },
-                std::ptr::null(),
-                cattrs.as_ptr(),
-            )
+            let mut context = if robust {
+                (egl.CreateContext)(display, config, std::ptr::null(), rattrs.as_ptr())
+            } else {
+                std::ptr::null()
+            };
+            if context.is_null() {
+                context = (egl.CreateContext)(display, config, std::ptr::null(), cattrs.as_ptr());
+            }
+            context
         };
         if context.is_null() {
             // SAFETY: no arguments.
