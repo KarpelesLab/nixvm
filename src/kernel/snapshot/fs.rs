@@ -662,7 +662,7 @@ fn open_oci(s: &img::FsSourceImage) -> Result<Box<dyn MountFs>, String> {
         if local.is_dir() {
             Image::from_dir_for(local, platform)
         } else {
-            std::fs::read(local)
+            read_archive(local, crate::limits::guest_memory_ceiling())
                 .map_err(crate::oci::OciError::from)
                 .and_then(|b| Image::from_archive_for(&b, platform))
         }
@@ -686,6 +686,38 @@ fn open_oci(s: &img::FsSourceImage) -> Result<Box<dyn MountFs>, String> {
         .root_fs(&s.reference)
         .map(|f| Box::new(f) as Box<dyn MountFs>)
         .map_err(|e| format!("{}: {e}", describe(s)))
+}
+
+/// An image archive the snapshot names by its path, read whole: a regular
+/// file of at most `max` bytes (the snapshot is untrusted: not a device or
+/// a FIFO, which would never end or never come).
+#[cfg(feature = "oci")]
+fn read_archive(path: &std::path::Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let not = |what: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, what);
+    // (Looked at before it's opened, as opening a FIFO waits for a writer;
+    // and again once it is, in case it was swapped.)
+    let check = |m: std::fs::Metadata| {
+        if !m.is_file() {
+            Err(not(format!("{} isn't a regular file", path.display())))
+        } else if m.len() > max {
+            Err(not(format!(
+                "{} is larger than the {max} bytes an image archive may be",
+                path.display()
+            )))
+        } else {
+            Ok(())
+        }
+    };
+    check(std::fs::metadata(path)?)?;
+    let f = std::fs::File::open(path)?;
+    check(f.metadata()?)?;
+    let mut out = Vec::new();
+    f.take(max.saturating_add(1)).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(not(format!("{} grew as it was read", path.display())));
+    }
+    Ok(out)
 }
 
 #[cfg(all(feature = "oci", feature = "fetch", not(target_arch = "wasm32")))]
@@ -875,6 +907,20 @@ mod tests {
         let mut p = tree("persistent-overlay", root());
         p.host_path = "/upper".into();
         assert!(graph(p));
+    }
+
+    #[cfg(all(feature = "oci", any(unix, nixvm_linux)))]
+    #[test]
+    fn an_image_archive_is_read_only_from_a_regular_file_of_its_bound() {
+        let dir = std::env::temp_dir().join(format!("nixvm-archive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.tar");
+        std::fs::write(&file, [1u8; 100]).unwrap();
+        assert_eq!(super::read_archive(&file, 100).unwrap().len(), 100);
+        assert!(super::read_archive(&file, 99).is_err());
+        assert!(super::read_archive(std::path::Path::new("/dev/zero"), u64::MAX).is_err());
+        assert!(super::read_archive(&dir, u64::MAX).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(any(unix, nixvm_linux))]
