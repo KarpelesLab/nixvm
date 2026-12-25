@@ -2003,8 +2003,17 @@ impl VncArgs {
         let console = console.ok_or("the VM has no screen")?;
         let listener = nixvm::vnc::Listener::bind(&addr)
             .map_err(|e| format!("can't listen on {addr}: {e}"))?;
+        // Every local user can reach a loopback port: without a password of
+        // its own, a TCP listener gets one for this run. A Unix socket is
+        // its owner's only (mode 0600, peer UID checked) and needs none.
+        let generated = matches!(listener, nixvm::vnc::Listener::Tcp(_)) && self.password.is_none();
+        let password = if generated {
+            Some(one_time_vnc_password())
+        } else {
+            self.password
+        };
         let opts = nixvm::vnc::Options {
-            password: self.password,
+            password: password.clone(),
             ..nixvm::vnc::Options::default()
         };
         let server = nixvm::vnc::serve(console, listener, opts).map_err(|e| e.to_string())?;
@@ -2013,6 +2022,9 @@ impl VncArgs {
              encrypted; reach it from elsewhere through an SSH tunnel",
             server.addr()
         );
+        if let (true, Some(pw)) = (generated, password) {
+            eprintln!("nixvm: VNC password for this run: {pw}");
+        }
         Ok(Some(server))
     }
 
@@ -2023,6 +2035,26 @@ impl VncArgs {
         }
         Ok(None)
     }
+}
+
+/// A random 8-character VNC password (VNC uses no more), from the OS's
+/// generator.
+#[cfg(feature = "vnc")]
+fn one_time_vnc_password() -> String {
+    const ALPHABET: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut pw = String::with_capacity(8);
+    while pw.len() < 8 {
+        let mut b = [0u8; 16];
+        nixvm::entropy::fill(&mut b);
+        // Only bytes below a multiple of the alphabet's size: no bias.
+        let limit = 256 - 256 % ALPHABET.len();
+        for &x in b.iter().filter(|&&x| usize::from(x) < limit) {
+            if pw.len() < 8 {
+                pw.push(char::from(ALPHABET[usize::from(x) % ALPHABET.len()]));
+            }
+        }
+    }
+    pw
 }
 
 /// Keep the latest client picture in the PNG file, even after the run.
@@ -3025,8 +3057,10 @@ fn print_usage() {
          window manager (DISPLAY=:0 is set).\n\
          --vnc [ADDR] serves the display to VNC viewers (screen, keyboard, pointer,\n\
          clipboard) on ADDR: host:port, :port or a Unix socket path; default\n\
-         127.0.0.1:5900. An address other machines can reach needs a password;\n\
-         VNC's is weak and nothing is encrypted: prefer an SSH tunnel.\n\
+         127.0.0.1:5900. Without --vnc-password-file a TCP address gets a\n\
+         password for the run (printed on stderr); a Unix socket is its owner's\n\
+         only and needs none. VNC's is weak and nothing is encrypted: prefer an\n\
+         SSH tunnel.\n\
          --kms WxH gives it a KMS display (/dev/dri/card0), a keyboard and a\n\
          pointer (/dev/input/event0, event1) for its own X server or Wayland\n\
          compositor (LIBSEAT_BACKEND=noop weston --renderer=pixman, Xorg);\n\
@@ -3104,6 +3138,18 @@ fn print_usage() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "vnc")]
+    #[test]
+    fn a_one_time_vnc_password_is_eight_random_characters() {
+        let (a, b) = (
+            super::one_time_vnc_password(),
+            super::one_time_vnc_password(),
+        );
+        assert_eq!(a.len(), 8);
+        assert!(a.bytes().all(|c| c.is_ascii_alphanumeric()));
+        assert_ne!(a, b);
+    }
+
     #[test]
     fn a_mistyped_option_is_matched_to_the_one_it_is_near() {
         use super::{RUN_OPTIONS, edit_distance, nearest_options, unknown_option_text};
