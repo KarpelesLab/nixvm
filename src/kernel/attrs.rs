@@ -1054,6 +1054,10 @@ impl Kernel {
         if pid < 0 {
             return err(Errno::EINVAL);
         }
+        // The header's pid is a number in the caller's PID namespace.
+        let Some(pid) = (pid == 0).then_some(0).or_else(|| self.global_pid(cx, pid)) else {
+            return err(Errno::ESRCH);
+        };
         let caps = match with_task(sh, cx, pid as u64, |p| task_caps(p)) {
             Ok(c) => c,
             Err(e) => return e,
@@ -1085,7 +1089,8 @@ impl Kernel {
             Ok(v) => v,
             Err(e) => return e,
         };
-        if pid != 0 && pid != cx.cur.pid {
+        // (The header's pid is a number in the caller's PID namespace.)
+        if pid != 0 && self.global_pid(cx, pid) != Some(cx.cur.pid) {
             return err(Errno::EPERM);
         }
         let mut sets = [0u64; 3];

@@ -425,7 +425,9 @@ impl Kernel {
             | Sysno::SchedSetparam
             | Sysno::SchedRrGetInterval
             | Sysno::ProcessVmReadv
-            | Sysno::ProcessVmWritev => map_arg!(positive, 0),
+            | Sysno::ProcessVmWritev
+            | Sysno::MovePages
+            | Sysno::MigratePages => map_arg!(positive, 0),
             Sysno::Kcmp => {
                 map_arg!(positive, 0);
                 map_arg!(positive, 1);
@@ -621,6 +623,53 @@ mod tests {
         t.create(1, 0).unwrap();
         t.create(2, 1).unwrap();
         t
+    }
+
+    #[test]
+    fn capget_names_a_task_by_its_number_in_the_callers_namespace() {
+        use super::super::testutil::{BASE, call, setup};
+        use super::super::{ProcInfo, Process, caps::CapSets};
+        let (k, mut mem, mut v, mut cx) = setup();
+        {
+            let mut pids = k.pids.lock().unwrap();
+            pids.create(1, 0).unwrap();
+            pids.add_task(1, 1); // the caller: 1 there
+            pids.add_task(5, 1); // 2 there
+        }
+        cx.cur.ns.pid = 1;
+        // Global 2 holds nothing; global 5, local 2, everything.
+        for (pid, caps) in [(2, CapSets::none()), (5, CapSets::full())] {
+            let info = ProcInfo {
+                pid,
+                tgid: pid,
+                caps,
+                ..ProcInfo::default()
+            };
+            k.shared
+                .lock()
+                .unwrap()
+                .procs
+                .push(Some(Process { vcpu: None, info }));
+        }
+        mem.write(BASE, &0x2008_0522u32.to_le_bytes()).unwrap();
+        mem.write(BASE + 4, &2i32.to_le_bytes()).unwrap();
+        let data = BASE + 16;
+        assert_eq!(
+            call(
+                &k,
+                &mut cx,
+                &mut mem,
+                &mut v,
+                Sysno::Capget,
+                [BASE, data, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            mem.read_u32(data).unwrap(),
+            u32::MAX,
+            "local 2's effective set"
+        );
     }
 
     #[test]
