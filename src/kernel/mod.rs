@@ -15755,6 +15755,39 @@ mod tests {
     }
 
     #[test]
+    fn dropping_root_makes_a_process_undumpable() {
+        use super::testutil::{call, setup};
+        let (k, mut mem, mut v, mut cx) = setup();
+        cx.cur.dumpable = 1;
+        assert_eq!(
+            call(
+                &k,
+                &mut cx,
+                &mut mem,
+                &mut v,
+                Sysno::Setresuid,
+                [1000, 1000, 1000, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(cx.cur.dumpable, 0);
+        cx.cur.dumpable = 1;
+        // Setting what it already has changes nothing.
+        assert_eq!(
+            call(
+                &k,
+                &mut cx,
+                &mut mem,
+                &mut v,
+                Sysno::Setuid,
+                [1000, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(cx.cur.dumpable, 1);
+    }
+
+    #[test]
     fn no_new_privs_keeps_a_set_user_id_exec_unprivileged() {
         let (cx, aux) = exec_as_user(0o4755, |cx| cx.cur.no_new_privs = true);
         assert_eq!(cx.cur.creds.euid, 1000);

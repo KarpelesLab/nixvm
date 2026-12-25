@@ -39,6 +39,7 @@ impl Kernel {
             return err(Errno::EPERM);
         }
         Self::uids_changed(cx, old);
+        Self::creds_committed(cx, old);
         0
     }
 
@@ -47,20 +48,21 @@ impl Kernel {
     #[allow(clippy::unused_self)]
     pub(super) fn sys_setgid(&self, cx: &mut ServiceCtx, gid: u32) -> i64 {
         let privileged = cx.cur.caps.has(CAP_SETGID);
+        let old = cx.cur.creds;
         let c = &mut cx.cur.creds;
         if privileged {
             c.rgid = gid;
             c.egid = gid;
             c.sgid = gid;
             c.fsgid = gid;
-            0
         } else if gid == c.rgid || gid == c.sgid {
             c.egid = gid;
             c.fsgid = gid;
-            0
         } else {
-            err(Errno::EPERM)
+            return err(Errno::EPERM);
         }
+        Self::creds_committed(cx, old);
+        0
     }
 
     /// `setresuid(ruid, euid, suid)` — set each id independently (`-1` leaves it
@@ -88,6 +90,7 @@ impl Kernel {
             nc.suid = v;
         }
         Self::uids_changed(cx, c);
+        Self::creds_committed(cx, c);
         0
     }
 
@@ -102,6 +105,7 @@ impl Kernel {
                 return err(Errno::EPERM);
             }
         }
+        let old = c;
         let c = &mut cx.cur.creds;
         if let Some(v) = opt_id(r) {
             c.rgid = v;
@@ -113,6 +117,7 @@ impl Kernel {
         if let Some(v) = opt_id(s) {
             c.sgid = v;
         }
+        Self::creds_committed(cx, old);
         0
     }
 
@@ -146,6 +151,7 @@ impl Kernel {
             nc.suid = nc.euid;
         }
         Self::uids_changed(cx, c);
+        Self::creds_committed(cx, c);
         0
     }
 
@@ -175,6 +181,7 @@ impl Kernel {
         if opt_id(r).is_some() || opt_id(e).is_some_and(|e| e != c.rgid) {
             nc.sgid = nc.egid;
         }
+        Self::creds_committed(cx, c);
         0
     }
 
@@ -192,6 +199,9 @@ impl Kernel {
         {
             c.fsuid = v;
             cx.cur.caps.after_setfsuid(old, v);
+            if v != old {
+                cx.cur.dumpable = 0;
+            }
         }
         i64::from(old)
     }
@@ -206,8 +216,27 @@ impl Kernel {
             && (privileged || v == c.rgid || v == c.egid || v == c.sgid || v == c.fsgid)
         {
             c.fsgid = v;
+            if v != old {
+                cx.cur.dumpable = 0;
+            }
         }
         i64::from(old)
+    }
+
+    /// The credentials changed from `old`: a task whose effective or
+    /// filesystem ids changed is no longer dumpable (Linux's `commit_creds`,
+    /// with `suid_dumpable`'s default, 0), so a process that dropped root
+    /// can't be traced by the user it became while it still holds root's
+    /// secrets. (These calls never grow the permitted capabilities.)
+    fn creds_committed(cx: &mut ServiceCtx, old: super::Creds) {
+        let new = cx.cur.creds;
+        if new.euid != old.euid
+            || new.egid != old.egid
+            || new.fsuid != old.fsuid
+            || new.fsgid != old.fsgid
+        {
+            cx.cur.dumpable = 0;
+        }
     }
 
     /// The capability fixups after the uids changed from `old`'s.
