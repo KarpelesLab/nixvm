@@ -230,6 +230,11 @@ struct Gen<'a> {
     samplers: BTreeMap<u32, (String, String)>,
     /// Temp arrays: id → (first register, length).
     temp_arrays: BTreeMap<u32, (u32, u32)>,
+    /// The length of constant buffer 0's array (`nx_<s>c`), and of each
+    /// other buffer's (`nx_<s>u<k>`), as declared: what an indirect index
+    /// into one is clamped to.
+    consts_len: u32,
+    ubo_lens: BTreeMap<u32, u32>,
     /// The vertex shader's stream outputs to capture.
     so: &'a [StreamOutput],
     /// Texture results held in a temporary for swizzling, so far.
@@ -264,6 +269,8 @@ impl<'a> Gen<'a> {
             indent: 1,
             samplers: BTreeMap::new(),
             temp_arrays: BTreeMap::new(),
+            consts_len: 0,
+            ubo_lens: BTreeMap::new(),
         }
     }
 
@@ -361,9 +368,11 @@ impl<'a> Gen<'a> {
         if layout.consts[six] > 0 {
             let _ = writeln!(head, "uniform uvec4 nx_{st}c[{}];", layout.consts[six]);
         }
+        self.consts_len = layout.consts[six];
         ubos.sort_unstable();
         ubos.dedup_by_key(|u| u.0);
         for (k, size) in &ubos {
+            self.ubo_lens.insert(*k, *size);
             let _ = writeln!(
                 head,
                 "layout(std140) uniform nx_{st}ub{k} {{ uvec4 nx_{st}u{k}[{size}]; }};"
@@ -584,6 +593,18 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Element `base` of an array of `len`, moved by `ind` (an
+    /// [`Gen::indirect`]): an index the shader computes is clamped to the
+    /// array, as GLSL leaves an access out of it undefined (reading or
+    /// writing whatever the host's memory holds past it).
+    fn element(base: impl std::fmt::Display, ind: &str, len: u32) -> String {
+        if ind.is_empty() {
+            base.to_string()
+        } else {
+            format!("clamp({base}{ind}, 0, {})", len.saturating_sub(1))
+        }
+    }
+
     /// A register as a `vec4` expression.
     fn reg(&self, r: &Reg) -> Result<String, String> {
         let st = self.st;
@@ -594,8 +615,9 @@ impl<'a> Gen<'a> {
                     r.index as u32 >= *first && (r.index as u32) < first + len
                 });
                 match (arr, ind.is_empty()) {
-                    (Some((id, (first, _))), _) => {
-                        format!("nx_ta{id}[{}{ind}]", r.index as u32 - first)
+                    (Some((id, (first, len))), _) => {
+                        let e = Self::element(r.index as u32 - first, &ind, *len);
+                        format!("nx_ta{id}[{e}]")
                     }
                     (None, true) => format!("nx_t{}", r.index),
                     (None, false) => return Err("indirect temp outside an array".into()),
@@ -608,9 +630,21 @@ impl<'a> Gen<'a> {
                 if r.dim_indirect.is_some() {
                     return Err("indirect constant buffer selection is not supported".into());
                 }
+                let i = r.index;
                 match r.dim.unwrap_or(0) {
-                    0 => format!("uintBitsToFloat(nx_{st}c[{}{ind}])", r.index),
-                    k => format!("uintBitsToFloat(nx_{st}u{k}[{}{ind}])", r.index),
+                    0 => {
+                        let e = Self::element(i, &ind, self.consts_len);
+                        format!("uintBitsToFloat(nx_{st}c[{e}])")
+                    }
+                    k => {
+                        let len = u32::try_from(k)
+                            .ok()
+                            .and_then(|k| self.ubo_lens.get(&k))
+                            .copied()
+                            .unwrap_or(0);
+                        let e = Self::element(i, &ind, len);
+                        format!("uintBitsToFloat(nx_{st}u{k}[{e}])")
+                    }
                 }
             }
             File::Input if self.is_vs() => {
@@ -1483,6 +1517,43 @@ DCL TEMP[0]
         assert!(p.fs.contains("nx_out0 = nx_o0;") && p.fs.contains("nx_out1 = nx_o0;"));
         assert_eq!(p.layout.consts, [4, 1]);
         assert_eq!(p.layout.samplers, [vec![], vec![0]]);
+    }
+
+    #[test]
+    fn indirect_indices_stay_in_their_array() {
+        let vs = parse(
+            "VERT
+DCL IN[0]
+DCL OUT[0], POSITION
+DCL CONST[0][0..7]
+DCL TEMP[0..3], ARRAY(1)
+DCL ADDR[0]
+IMM[0] UINT32 {1, 2, 3, 4}
+  0: UARL ADDR[0].x, IMM[0].xxxx
+  1: MOV TEMP[ADDR[0].x+1](1), CONST[0][ADDR[0].x+2]
+  2: MOV OUT[0], TEMP[ADDR[0].x](1)
+  3: END
+",
+        )
+        .unwrap();
+        let fs = parse("FRAG\nDCL OUT[0], COLOR\n  0: END\n").unwrap();
+        let p = link(&vs, &fs, &Options::default(), &[]).unwrap();
+        assert!(p.vs.contains("uniform uvec4 nx_vsc[8];"), "{}", p.vs);
+        assert!(
+            p.vs.contains("nx_vsc[clamp(2 + nx_addr0.x, 0, 7)]"),
+            "{}",
+            p.vs
+        );
+        assert!(
+            p.vs.contains("nx_ta1[clamp(1 + nx_addr0.x, 0, 3)] ="),
+            "{}",
+            p.vs
+        );
+        assert!(
+            p.vs.contains("nx_ta1[clamp(0 + nx_addr0.x, 0, 3)]"),
+            "{}",
+            p.vs
+        );
     }
 
     #[test]
