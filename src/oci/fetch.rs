@@ -112,7 +112,13 @@ impl Driver<'_> {
                         progress(pull, n);
                     },
                 )? {
-                    None => pull.layer_kept(),
+                    None => {
+                        let len = std::fs::metadata(path).map_or(most, |m| m.len());
+                        if len > most {
+                            return Err(super::too_large());
+                        }
+                        pull.layer_kept_len(len);
+                    }
                     // Not the blob: a 401 for a fresh token, or an error.
                     Some(resp) => pull.feed(resp)?,
                 }
@@ -227,12 +233,15 @@ fn public(ip: std::net::IpAddr) -> bool {
 }
 
 /// The most bytes the layer `pull` wants may be: what its manifest says it
-/// is, and no more than any layer. A registry may send bytes for ever, and
-/// they are kept, in memory or on the disk, until the last is hashed.
+/// is, no more than any layer, and no more than is left of what the pull's
+/// layers may come to ([`Pull::layer_room`]). A registry may send bytes for
+/// ever, and they are kept, in memory or on the disk, until the last is
+/// hashed.
 fn layer_limit(pull: &Pull) -> u64 {
     pull.wanted_layer_size()
         .unwrap_or(super::MAX_LAYER_BYTES)
         .min(super::MAX_LAYER_BYTES)
+        .min(pull.layer_room())
 }
 
 /// Make sure the blob `digest` is at `path`: there already and intact, or

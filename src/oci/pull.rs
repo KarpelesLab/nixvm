@@ -70,6 +70,10 @@ enum Step {
 /// layout, one more around it.
 const MAX_INDEXES: u32 = 8;
 
+/// The most layers an image may have: far more than any real one (Docker
+/// stops at 127), and a bound on what a manifest makes a pull fetch.
+const MAX_LAYERS: usize = 1024;
+
 /// A pull in progress. See the module docs.
 #[derive(Debug)]
 pub struct Pull {
@@ -427,7 +431,15 @@ impl Pull {
                         self.config_digest
                     )));
                 }
-                for l in v.get("layers").map(Value::as_array).unwrap_or_default() {
+                let layers = v.get("layers").map(Value::as_array).unwrap_or_default();
+                if layers.len() > MAX_LAYERS {
+                    return Err(OciError::Manifest(format!(
+                        "{}: {} layers, more than {MAX_LAYERS}",
+                        self.reference,
+                        layers.len()
+                    )));
+                }
+                for l in layers {
                     let d = l
                         .str_at("digest")
                         .ok_or_else(|| OciError::Manifest("a layer without a digest".into()))?;
@@ -437,6 +449,18 @@ impl Pull {
                     self.layer_digests.push(d.to_string());
                     self.layer_sizes
                         .push(l.get("size").and_then(Value::as_u64).unwrap_or(0));
+                }
+                // The layers are kept (in memory or on the disk) until they
+                // are flattened, which holds them all within the budget.
+                let total = self.declared_bytes();
+                if total > super::image_budget() {
+                    return Err(OciError::Layer(format!(
+                        "{}: its layers come to {} MiB, more than this machine can hold \
+                         ({} MiB)",
+                        self.reference,
+                        total >> 20,
+                        super::image_budget() >> 20
+                    )));
                 }
                 Ok(Step::Config)
             }
@@ -605,7 +629,18 @@ impl Pull {
     /// [`Pull::finish`] refuses then: the caller assembles the image.
     pub fn layer_kept(&mut self) {
         if let Step::Layer(i) = self.step {
-            self.bytes = self.bytes.saturating_add(self.layer_sizes[i]);
+            self.layer_kept_len(self.layer_sizes[i]);
+        }
+    }
+
+    /// [`Pull::layer_kept`], the layer `len` bytes as it arrived.
+    #[cfg_attr(
+        not(all(feature = "fetch", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn layer_kept_len(&mut self, len: u64) {
+        if let Step::Layer(i) = self.step {
+            self.bytes = self.bytes.saturating_add(len);
             self.kept += 1;
             self.step = if i + 1 < self.layer_digests.len() {
                 Step::Layer(i + 1)
@@ -613,6 +648,35 @@ impl Pull {
                 Step::Done
             };
         }
+    }
+
+    /// How many more bytes the layers of the pull may come to: what's left
+    /// of the budget once those fetched are counted, and those still to come
+    /// as large as their manifest says.
+    #[cfg_attr(
+        not(any(
+            all(feature = "fetch", not(target_arch = "wasm32")),
+            feature = "oci-net"
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn layer_room(&self) -> u64 {
+        let later = match self.step {
+            Step::Layer(i) => self.layer_sizes[i + 1..]
+                .iter()
+                .fold(0u64, |sum, &n| sum.saturating_add(n)),
+            _ => 0,
+        };
+        super::image_budget()
+            .saturating_sub(self.bytes)
+            .saturating_sub(later)
+    }
+
+    /// The layers' sizes as the manifest gives them, added up.
+    fn declared_bytes(&self) -> u64 {
+        self.layer_sizes
+            .iter()
+            .fold(0, |sum, &n| sum.saturating_add(n))
     }
 
     /// Whether everything has been fetched.
@@ -630,9 +694,7 @@ impl Pull {
             self.layer_digests.len(),
             self.bytes,
             // (Sizes are the manifest's word: they needn't add up.)
-            self.layer_sizes
-                .iter()
-                .fold(0, |sum, &n| sum.saturating_add(n)),
+            self.declared_bytes(),
         )
     }
 
@@ -1165,14 +1227,51 @@ mod tests {
             {{"digest":"{layer}","size":18446744073709551615}},{{"digest":"{layer}","size":2}}]}}"#,
             digest_of(config),
         );
+        // Sizes past what this machine holds: refused before any is fetched.
+        let mut p = Pull::new("alpine", Arch::X86_64).unwrap();
+        let e = p.feed(ok(manifest.as_bytes())).unwrap_err();
+        assert!(
+            e.to_string().contains("more than this machine can hold"),
+            "{e}"
+        );
+        assert_eq!(p.progress(), (0, 2, 0, u64::MAX));
+
+        // Sizes that do add up; a layer that says none has what's left.
+        let manifest = format!(
+            r#"{{"schemaVersion":2,"config":{{"digest":"{}"}},"layers":[
+            {{"digest":"{layer}","size":3}},{{"digest":"{layer}"}},{{"digest":"{layer}","size":2}}]}}"#,
+            digest_of(config),
+        );
         let mut p = Pull::new("alpine", Arch::X86_64).unwrap();
         p.feed(ok(manifest.as_bytes())).unwrap();
-        assert_eq!(p.progress(), (0, 2, 0, u64::MAX));
+        assert_eq!(p.progress(), (0, 3, 0, 5));
         p.feed(ok(config)).unwrap();
+        let budget = super::super::image_budget();
+        assert_eq!(p.layer_room(), budget - 2);
         p.layer_kept();
+        assert_eq!(p.layer_room(), budget - 5);
+        p.layer_kept_len(7);
+        assert_eq!(p.layer_room(), budget - 10);
         p.layer_kept();
-        assert_eq!(p.progress(), (2, 2, u64::MAX, u64::MAX));
+        assert_eq!(p.progress(), (3, 3, 12, 5));
         assert!(p.is_done());
+    }
+
+    #[test]
+    fn a_manifest_of_too_many_layers_is_refused() {
+        let layer = format!(r#"{{"digest":"{}","size":1}}"#, digest_of(b"x"));
+        let manifest = |n: usize| {
+            format!(
+                r#"{{"schemaVersion":2,"config":{{"digest":"{}"}},"layers":[{}]}}"#,
+                digest_of(b"c"),
+                vec![layer.as_str(); n].join(",")
+            )
+        };
+        let mut p = Pull::new("alpine", Arch::X86_64).unwrap();
+        p.feed(ok(manifest(MAX_LAYERS).as_bytes())).unwrap();
+        let mut p = Pull::new("alpine", Arch::X86_64).unwrap();
+        let e = p.feed(ok(manifest(MAX_LAYERS + 1).as_bytes())).unwrap_err();
+        assert!(e.to_string().contains("layers, more than"), "{e}");
     }
 
     #[test]
