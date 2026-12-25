@@ -137,6 +137,10 @@ impl Egress for Intercept {
         lock(&self.0).link()
     }
 
+    fn set_dns_servers(&self, servers: &[std::net::IpAddr]) {
+        lock(&self.0).set_dns_servers(servers);
+    }
+
     fn resolve(&self, name: &str, qtype: u16) -> Resolution {
         lock(&self.0).resolve(name, qtype)
     }

@@ -230,3 +230,83 @@ fn resolver_follows_connectivity_unless_configured_and_ignores_links() {
     assert_eq!(contents(), default_resolver(false).as_bytes());
     assert!(k.network_command(&[]).unwrap().contains("dns unavailable"));
 }
+
+#[test]
+fn an_allowlisted_guests_dns_reaches_only_the_resolvers_it_was_told() {
+    let (mut k, mut mem, mut v, mut cx) = setup();
+    k.vfs.lock().unwrap().mkdir("/etc", 0o755).unwrap();
+    let list = egress::NameAllowlist::new().allow("only.example").unwrap();
+    let witness = Witness::default();
+    let sent = witness.0.clone();
+    k.set_egress(Box::new(list.wrap(Box::new(witness))));
+    let query = crate::kernel::egress::dns::tests::query(
+        1,
+        "only.example",
+        crate::kernel::egress::qtype::A,
+        false,
+    );
+    let (sa, buf) = (0x1_1000, 0x1_2000);
+    mem.write(buf, &query).unwrap();
+    let len = query.len() as u64;
+    let mut send_to = |k: &crate::kernel::Kernel, mem: &mut crate::vcpu::GuestMemory, a| {
+        write_sockaddr_in(mem, sa, a, 53);
+        let fd = call(k, &mut cx, mem, &mut v, Sysno::Socket, [2, 2, 0, 0, 0, 0]) as u64;
+        call(
+            k,
+            &mut cx,
+            mem,
+            &mut v,
+            Sysno::Sendto,
+            [fd, buf, len, 0, sa, 16],
+        )
+    };
+    // A server the guest picked itself: refused, nothing sent.
+    assert_eq!(send_to(&k, &mut mem, [9, 9, 9, 9]), err(Errno::EPERM));
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(send_to(&k, &mut mem, [1, 1, 1, 1]), len as i64);
+    // The operator names another: it, and only it, from then on.
+    k.network_command(&["dns", "9.9.9.9"]).unwrap();
+    assert_eq!(send_to(&k, &mut mem, [9, 9, 9, 9]), len as i64);
+    assert_eq!(send_to(&k, &mut mem, [1, 1, 1, 1]), err(Errno::EPERM));
+    // It survives a snapshot, and a new allowlist.
+    let image = k.net.lock().unwrap().plain_image();
+    assert_eq!(image.dns_servers, Some(vec!["9.9.9.9".to_string()]));
+    let mut restored = Net::default();
+    restored.load_image(&image).unwrap();
+    assert_eq!(restored.dns_servers, Some(vec!["9.9.9.9".parse().unwrap()]));
+    k.network_command(&["allow", "other.example"]).unwrap();
+    let other = crate::kernel::egress::dns::tests::query(
+        2,
+        "other.example",
+        crate::kernel::egress::qtype::A,
+        false,
+    );
+    mem.write(buf, &other).unwrap();
+    let len2 = other.len() as u64;
+    write_sockaddr_in(&mut mem, sa, [1, 1, 1, 1], 53);
+    let fd = call(
+        &k,
+        &mut cx,
+        &mut mem,
+        &mut v,
+        Sysno::Socket,
+        [2, 2, 0, 0, 0, 0],
+    ) as u64;
+    assert_eq!(
+        call(
+            &k,
+            &mut cx,
+            &mut mem,
+            &mut v,
+            Sysno::Sendto,
+            [fd, buf, len2, 0, sa, 16]
+        ),
+        err(Errno::EPERM)
+    );
+    // Back to the defaults.
+    k.network_command(&["dns", "default"]).unwrap();
+    assert!(k.net.lock().unwrap().dns_servers.is_none());
+    let mut bad = image;
+    bad.dns_servers = Some(vec!["not an address".into()]);
+    assert!(Net::default().load_image(&bad).is_err());
+}

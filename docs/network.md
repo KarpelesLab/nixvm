@@ -29,8 +29,8 @@ alone, and `network none` does not close a published port.
 | `network none` | Disable external access. Local sockets, including guest loopback, remain available. |
 | `network host` | Enable native host egress and remove any host-name allowlist. The built-in destination guard always applies. |
 | `network allow [--by-address] NAME...` | Replace the entire allowlist and enable native egress. By default the checks match `nixvm run --allow-host`. |
-| `network dns IP [IP [IP]]` | Replace the guest’s `/etc/resolv.conf` with one to three public or guest-loopback resolver addresses. |
-| `network dns default` | Restore the sandbox’s default resolver file for the current policy. |
+| `network dns IP [IP [IP]]` | Replace the guest’s `/etc/resolv.conf` with one to three public or guest-loopback resolver addresses. Under an allowlist, the guest's DNS may then reach only these. |
+| `network dns default` | Restore the sandbox’s default resolver file for the current policy, and the default resolvers an allowlist permits. |
 | `network link MTU CIDR [CIDR]` | Set the guest-visible `tun0` MTU and addresses, one per family. |
 | `network link default` | Use the backend’s link settings again. |
 
@@ -52,7 +52,21 @@ for details, including limits on what can be checked inside encrypted
 connections. The optional `--by-address` also permits TCP protocols that
 send no host name to an address learned for an allowed name. This grants
 access to other services sharing that address. A connection naming a
-disallowed host still fails. The [destination guard](../src/kernel/egress.rs) keeps
+disallowed host still fails. So does a TLS ClientHello or HTTP/1.x request
+that is malformed or ambiguous, such as two `Host` headers, an absolute URL
+naming another host, a bare line feed or two server names.
+
+Under an allowlist, DNS over UDP or TCP port 53 goes only to the resolvers
+nixvm gave the guest. These are `1.1.1.1` and `8.8.8.8` by default, or the
+list from the latest `network dns`, which a snapshot keeps. A query to any
+other server fails: `EPERM` over UDP, `ECONNREFUSED` over TCP. This applies
+to a guest that rewrites `/etc/resolv.conf`, and to a root that ships its own
+file naming other servers. Use `network dns` to permit those. A query
+leaves rebuilt from its header and question, with at most a bare EDNS `OPT`
+record. The guest's other bytes never leave. Only answers to queries in
+flight come back, and the rest are dropped. Over UDP, an answer must come
+from the server and port the query went to. Host and custom-backend modes
+without an allowlist leave DNS unrestricted. The [destination guard](../src/kernel/egress.rs) keeps
 loopback inside the guest and rejects private, link-local, shared and
 reserved destinations even in host mode.
 
@@ -84,7 +98,7 @@ Other namespaces need a route through it to use egress.
 ## Snapshots and custom backends
 
 A [snapshot](snapshot.md) carries the active policy, remembered addresses
-for allowed names, resolver file and link override. A snapshot taken after
+for allowed names, resolver file, `network dns` servers and link override. A snapshot taken after
 `network none` restores offline. To reapply an earlier allowlist, supply
 its names again. A default restore recreates the native host backend with
 its saved allowlist. The restore options `--no-network` and `--allow-host`

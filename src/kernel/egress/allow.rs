@@ -25,7 +25,12 @@ use crate::snapshot::rec::Bytes;
 ///
 /// * **DNS**: only names on the list resolve (the backend's own
 ///   [`Egress::resolve`] first, else the guest's resolver over the
-///   backend's UDP or TCP); every other name is `NXDOMAIN`. The addresses
+///   backend's UDP or TCP); every other name is `NXDOMAIN`. A query that
+///   leaves goes only to a resolver nixvm named to the guest (`1.1.1.1`
+///   and `8.8.8.8`, or those the operator set with `network dns`, see
+///   [`Egress::set_dns_servers`]): one to any other server fails (`EPERM`
+///   over UDP, `ECONNREFUSED` over TCP), so a guest that names its own
+///   server in `/etc/resolv.conf` can't have it answer for an allowed name. The addresses
 ///   each allowed name resolved to are remembered: its `A`/`AAAA` records,
 ///   and the `ipv4hint`/`ipv6hint` of its `HTTPS`/`SVCB` records in
 ///   ServiceMode whose target is the name itself (`.`) or another allowed
@@ -154,10 +159,15 @@ impl NameAllowlist {
     /// This list over `inner`, the backend that carries what it lets through.
     #[must_use]
     pub fn wrap(&self, inner: Box<dyn Egress>) -> Allowlisted {
+        let dns = super::default_dns_servers()
+            .into_iter()
+            .map(canonical)
+            .collect();
         Allowlisted {
             list: Arc::new(self.clone()),
             inner,
             seen: Arc::new(Mutex::new(Seen::default())),
+            dns: Arc::new(Mutex::new(dns)),
         }
     }
 }
@@ -169,6 +179,28 @@ pub struct Allowlisted {
     list: Arc<NameAllowlist>,
     inner: Box<dyn Egress>,
     seen: Arc<Mutex<Seen>>,
+    /// The resolvers the guest's DNS may go to ([`Egress::set_dns_servers`];
+    /// nixvm's defaults until told), IPv4-mapped ones as IPv4.
+    dns: Resolvers,
+}
+
+/// The resolvers an [`Allowlisted`] backend's DNS may go to, shared with its
+/// UDP sockets.
+type Resolvers = Arc<Mutex<Vec<IpAddr>>>;
+
+/// Whether `(ip, v6)` is one of `dns`.
+fn a_resolver(dns: &Resolvers, ip: [u8; 16], v6: bool) -> bool {
+    dns.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&ip_of(ip, v6))
+}
+
+/// The refusal of DNS to a server nixvm didn't name.
+fn not_a_resolver() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionRefused,
+        "DNS goes only to the resolvers nixvm configured",
+    )
 }
 
 /// How many (address, name) pairs are remembered at most; past it, the
@@ -416,14 +448,18 @@ impl Egress for Allowlisted {
             inner: self.inner.adopt_udp(v4, v6)?,
             list: self.list.clone(),
             seen: self.seen.clone(),
+            dns: self.dns.clone(),
             pending: VecDeque::new(),
         }))
     }
 
     fn connect_tcp(&self, ip: [u8; 16], v6: bool, port: u16) -> io::Result<Box<dyn HostConn>> {
         if port == 53 {
-            // DNS over TCP to the guest's resolver: queries for allowed
-            // names only.
+            // DNS over TCP to the guest's resolver, one nixvm named:
+            // queries for allowed names only.
+            if !a_resolver(&self.dns, ip, v6) {
+                return Err(not_a_resolver());
+            }
             let inner = self.inner.connect_tcp(ip, v6, port)?;
             return Ok(Box::new(DnsFilter::new(self, inner)));
         }
@@ -450,12 +486,20 @@ impl Egress for Allowlisted {
             inner: self.inner.open_udp()?,
             list: self.list.clone(),
             seen: self.seen.clone(),
+            dns: self.dns.clone(),
             pending: VecDeque::new(),
         }))
     }
 
     fn link(&self) -> Option<Link> {
         self.inner.link()
+    }
+
+    fn set_dns_servers(&self, servers: &[IpAddr]) {
+        let mut dns: Vec<IpAddr> = servers.iter().copied().map(canonical).collect();
+        dns.dedup();
+        *self.dns.lock().unwrap_or_else(PoisonError::into_inner) = dns;
+        self.inner.set_dns_servers(servers);
     }
 
     fn resolve(&self, name: &str, qtype: u16) -> Resolution {
@@ -478,7 +522,7 @@ impl Egress for Allowlisted {
     }
 
     fn udp_allowed(&self, ip: [u8; 16], v6: bool, port: u16) -> bool {
-        port == 53 && self.inner.udp_allowed(ip, v6, port)
+        port == 53 && a_resolver(&self.dns, ip, v6) && self.inner.udp_allowed(ip, v6, port)
     }
 
     fn save_state(&self) -> super::EgressState {
@@ -584,8 +628,8 @@ fn learn_from(
 /// looking for an answer, before it says there is none for now.
 const MAX_DISCARDS: usize = 256;
 
-/// UDP that carries only DNS queries for allowed names to port 53, each
-/// rebuilt from its question ([`dns::wire`]), and lets in only their
+/// UDP that carries only DNS queries for allowed names to port 53 of the
+/// resolvers nixvm configured, each rebuilt from its question ([`dns::wire`]), and lets in only their
 /// answers, from the server each was sent to: every other datagram that
 /// arrives is dropped. It learns the addresses those answers give.
 #[derive(Debug)]
@@ -593,6 +637,7 @@ struct DnsOnlyDgram {
     inner: Box<dyn HostDgram>,
     list: Arc<NameAllowlist>,
     seen: Arc<Mutex<Seen>>,
+    dns: Resolvers,
     pending: VecDeque<Pending>,
 }
 
@@ -636,6 +681,9 @@ impl HostDgram for DnsOnlyDgram {
         let Some(q) = q.filter(|q| self.list.allows(&q.name)) else {
             return Err(denied("only DNS for allowed names leaves over UDP"));
         };
+        if !a_resolver(&self.dns, ip, v6) {
+            return Err(denied("DNS goes only to the resolvers nixvm configured"));
+        }
         let msg = dns::wire(&q);
         expect(&mut self.pending, q.id, q.name, Some((ip_of(ip, v6), port)));
         self.inner.send_to(&msg, ip, v6, port)?;
@@ -1269,8 +1317,15 @@ mod tests {
             .unwrap()
             .wrap(Box::new(Real));
         assert_eq!(e.resolve("x.up.test", AAAA), Resolution::Pass);
-        assert!(e.udp_allowed(ADDR, false, 53));
-        assert!(!e.udp_allowed(ADDR, false, 443));
+        assert!(
+            e.udp_allowed([1; 16], false, 53),
+            "1.1.1.1, a default resolver"
+        );
+        assert!(
+            !e.udp_allowed(ADDR, false, 53),
+            "not a resolver nixvm named"
+        );
+        assert!(!e.udp_allowed([1; 16], false, 443));
         let mut d = e.open_udp().unwrap();
         let to = [1u8; 16];
         let bad = d.send_to(&query(1, "evil.test", A, false), to, false, 53);
@@ -1364,6 +1419,7 @@ mod tests {
             .allow("ok.test")
             .unwrap()
             .wrap(Box::new(scripts));
+        e.set_dns_servers(&[IpAddr::from([9, 9, 9, 9])]);
         let mut d = e.open_udp().unwrap();
         let (server, _, _) = v4_53([9, 9, 9, 9]);
         let (other, _, _) = v4_53([8, 8, 4, 4]);
@@ -1415,6 +1471,7 @@ mod tests {
             .allow("ok.test")
             .unwrap()
             .wrap(Box::new(scripts));
+        e.set_dns_servers(&[IpAddr::from([9, 9, 9, 9])]);
         let mut c = e.connect_tcp([9; 16], false, 53).unwrap();
         let mut q = query(3, "ok.test", A, true);
         let asked = q.clone();
@@ -1453,6 +1510,45 @@ mod tests {
         assert!(e.connect_tcp(a, false, 443).is_ok());
         a[3] = 1;
         assert!(e.connect_tcp(a, false, 443).is_err());
+    }
+
+    #[test]
+    fn dns_goes_only_to_the_resolvers_nixvm_named() {
+        let e = NameAllowlist::new()
+            .allow("ok.test")
+            .unwrap()
+            .wrap(Box::new(Scripts::default()));
+        let q = query(1, "ok.test", A, false);
+        let at = |a: [u8; 4]| v4_53(a).0;
+        // nixvm's defaults until told otherwise.
+        for (a, ok) in [
+            ([1, 1, 1, 1], true),
+            ([8, 8, 8, 8], true),
+            ([6, 6, 6, 6], false),
+        ] {
+            assert_eq!(e.udp_allowed(at(a), false, 53), ok, "{a:?}");
+            let mut d = e.open_udp().unwrap();
+            assert_eq!(d.send_to(&q, at(a), false, 53).is_ok(), ok, "{a:?}");
+            let c = e.connect_tcp(at(a), false, 53);
+            assert_eq!(c.is_ok(), ok, "{a:?}");
+            if !ok {
+                assert_eq!(c.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+            }
+        }
+        // The operator's, as the guest was told; IPv4-mapped is the same.
+        e.set_dns_servers(&[IpAddr::from([6, 6, 6, 6])]);
+        assert!(e.udp_allowed(at([6, 6, 6, 6]), false, 53));
+        assert!(!e.udp_allowed(at([1, 1, 1, 1]), false, 53));
+        let mut mapped = [0u8; 16];
+        mapped[10..12].copy_from_slice(&[0xff, 0xff]);
+        mapped[12..].copy_from_slice(&[6, 6, 6, 6]);
+        assert!(e.udp_allowed(mapped, true, 53));
+        assert!(e.connect_tcp(mapped, true, 53).is_ok());
+        // A UDP socket opened before follows too.
+        let mut d = e.open_udp().unwrap();
+        e.set_dns_servers(&[IpAddr::from([1, 1, 1, 1])]);
+        assert!(d.send_to(&q, at([6, 6, 6, 6]), false, 53).is_err());
+        assert!(d.send_to(&q, at([1, 1, 1, 1]), false, 53).is_ok());
     }
 
     #[test]

@@ -14,7 +14,8 @@ enum Change {
     Status,
     Policy(Option<NameAllowlist>),
     Offline,
-    Dns(Option<String>),
+    /// The resolver file and its servers; `None`: nixvm's defaults.
+    Dns(Option<(String, Vec<IpAddr>)>),
     Link(Option<Link>),
 }
 
@@ -40,6 +41,7 @@ impl Change {
             ["dns", "default"] => Ok(Self::Dns(None)),
             ["dns", addrs @ ..] if (1..=3).contains(&addrs.len()) => {
                 let mut conf = String::new();
+                let mut servers = Vec::new();
                 for addr in addrs {
                     let ip: IpAddr = addr.parse().map_err(|_| "expected a DNS server IP")?;
                     let refused = match ip {
@@ -50,8 +52,9 @@ impl Change {
                         return Err("a DNS server must be public or on guest loopback".into());
                     }
                     writeln!(conf, "nameserver {ip}").unwrap();
+                    servers.push(ip);
                 }
-                Ok(Self::Dns(Some(conf)))
+                Ok(Self::Dns(Some((conf, servers))))
             }
             ["link", "default"] => Ok(Self::Link(None)),
             ["link", mtu, addrs @ ..] => {
@@ -111,8 +114,19 @@ impl Kernel {
                 drop(net);
                 let mut vfs = self.vfs.lock().unwrap();
                 let old = self.resolver(&mut vfs)?;
-                let new = conf.as_deref().unwrap_or_else(|| default_resolver(online));
+                let new = conf
+                    .as_ref()
+                    .map_or_else(|| default_resolver(online), |(c, _)| c.as_str());
                 self.write_resolver(&mut vfs, &old, new.as_bytes())?;
+                drop(vfs);
+                // Only once the guest was told: what an allowlisted guest's
+                // DNS may reach follows.
+                let mut net = self.net.lock().unwrap();
+                net.dns_servers = conf.map(|(_, servers)| servers);
+                let servers = net.effective_dns_servers();
+                if let Some(e) = &net.egress {
+                    e.set_dns_servers(&servers);
+                }
                 return Ok(String::new());
             }
             Change::Link(link) => {

@@ -85,9 +85,17 @@ impl Net {
     /// Install `egress`, behind [`Guarded`]: loopback never leaves the VM
     /// and non-public addresses are refused, whatever the backend.
     fn install_egress(&mut self, egress: Box<dyn Egress>) {
-        self.egress = Some(Box::new(super::egress::Intercept::new(Box::new(Guarded(
-            egress,
-        )))));
+        let egress = super::egress::Intercept::new(Box::new(Guarded(egress)));
+        egress.set_dns_servers(&self.effective_dns_servers());
+        self.egress = Some(Box::new(egress));
+    }
+
+    /// The resolvers the guest was told to use: the operator's, else
+    /// nixvm's defaults.
+    fn effective_dns_servers(&self) -> Vec<std::net::IpAddr> {
+        self.dns_servers
+            .clone()
+            .unwrap_or_else(super::egress::default_dns_servers)
     }
 
     /// The egress backend's guest interface (`tun0`), while it is up.
@@ -564,6 +572,10 @@ pub(super) struct Net {
     /// Guest-visible tun0 configuration chosen by the controller. Retained
     /// while offline, exposed only when an egress backend is active.
     link_override: Option<Link>,
+    /// The resolvers the operator named with `network dns` (`None`: nixvm's
+    /// defaults), which an allowlisted backend keeps the guest's DNS to
+    /// ([`Egress::set_dns_servers`]).
+    dns_servers: Option<Vec<std::net::IpAddr>>,
     /// Last echo identifier handed to a ping socket.
     ping_ident: u16,
     /// Network namespaces whose `lo` has been set up or down. Unlisted, `lo` is
@@ -605,6 +617,7 @@ impl std::fmt::Debug for Net {
             .field("dgram_paths", &self.dgram_paths)
             .field("egress", &self.egress.is_some())
             .field("link_override", &self.link_override)
+            .field("dns_servers", &self.dns_servers)
             .field("ping_ident", &self.ping_ident)
             .field("lo_state", &self.lo_state)
             .field("topology", &self.topology)

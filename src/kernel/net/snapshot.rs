@@ -521,6 +521,10 @@ impl Net {
             autobind_next: self.autobind_next,
             egress: self.egress.as_ref().map(|e| egress_image(&e.save_state())),
             link_override: self.link_override.map(super::control::link_image),
+            dns_servers: self
+                .dns_servers
+                .as_ref()
+                .map(|v| v.iter().map(ToString::to_string).collect()),
             #[cfg(feature = "tunnel")]
             tunnel: self.tunnel().map(|t| t.image()),
             #[cfg(not(feature = "tunnel"))]
@@ -715,6 +719,18 @@ impl Net {
             .link_override
             .as_ref()
             .map(|(mtu, addrs)| super::control::parse_link(*mtu, addrs))
+            .transpose()?;
+        self.dns_servers = m
+            .dns_servers
+            .as_ref()
+            .map(|v| {
+                if v.len() > 3 {
+                    return Err("more than three DNS servers".to_string());
+                }
+                v.iter()
+                    .map(|a| a.parse().map_err(|_| format!("a DNS server `{a}`")))
+                    .collect()
+            })
             .transpose()?;
         // (It counts events from zero: one that is about to wrap is no
         // machine's.)

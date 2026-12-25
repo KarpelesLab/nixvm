@@ -917,6 +917,9 @@ record! {
         11 => tunnel: Option<TunnelImage>,
         /// Bridges, virtual Ethernet pairs, interface addresses and static routes.
         12 => topology: Option<NetworkTopologyImage>,
+        /// The resolvers the controller named (`network dns`), which an
+        /// allowlist keeps the guest's DNS to. Absent: nixvm's defaults.
+        13 => dns_servers: Option<Vec<String>>,
         // Keys 20-29: `AF_UNIX` (area ipc).
         /// Bound `AF_UNIX` datagram sockets by routing key.
         20 => dgram_paths: Vec<(String, u64)>,

@@ -80,6 +80,17 @@ pub(crate) fn default_resolver(online: bool) -> &'static str {
     }
 }
 
+/// The resolvers nixvm names to an online guest by default
+/// ([`default_resolver`]): those an allowlisted guest's DNS may go to
+/// unless the operator names others ([`Egress::set_dns_servers`]).
+#[must_use]
+pub(crate) fn default_dns_servers() -> Vec<std::net::IpAddr> {
+    default_resolver(true)
+        .lines()
+        .filter_map(|l| l.strip_prefix("nameserver ")?.parse().ok())
+        .collect()
+}
+
 /// A live host-side stream connection a guest TCP socket is bridged onto.
 ///
 /// # Guarantees
@@ -346,6 +357,14 @@ pub trait Egress: Send + Debug {
     fn link(&self) -> Option<Link> {
         None
     }
+    /// The resolvers the guest was told to use (nixvm's defaults, or what
+    /// the operator set with `network dns`): told on installing the backend
+    /// and on each change. A backend may keep the guest's DNS to them, as an
+    /// [`Allowlisted`] one does. The default ignores it; a wrapper passes it
+    /// on to its backend.
+    fn set_dns_servers(&self, servers: &[std::net::IpAddr]) {
+        let _ = servers;
+    }
     /// What a snapshot of the machine keeps of this backend
     /// (docs/snapshot.md): which backend it is, when a restore can make it
     /// again by itself ([`EgressState::backend`]), and what it learnt that
@@ -576,6 +595,10 @@ impl Egress for Guarded {
 
     fn link(&self) -> Option<Link> {
         self.0.link()
+    }
+
+    fn set_dns_servers(&self, servers: &[std::net::IpAddr]) {
+        self.0.set_dns_servers(servers);
     }
 
     fn resolve(&self, name: &str, qtype: u16) -> Resolution {
