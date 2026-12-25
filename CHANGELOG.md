@@ -7,6 +7,261 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.19](https://github.com/KarpelesLab/nixvm/compare/v0.0.18...v0.0.19) - 2026-12-25
+
+### Other
+
+- Start no child beside a published-ports test: one being started holds copies of the test process's sockets until it runs its program, and on macOS a listener closed meanwhile keeps its port
+- Skip a 16-bit SHLD/SHRD by more than 16 against Rosetta only: its result is undefined, and rsemu-cpu-x86 0.4.9 now gives a CPU's, which the native oracle still holds it to
+- Expect aes pmull sha1 sha2 crc32 in an armv7 guest's /proc/cpuinfo, which rsemu's A-profile core now runs, where the Alpine boot test still required no aes
+- Satisfy clippy 1.101's new lints, which CI's toolchain has: append a VecDeque instead of extending it with a drain, a logical && for an if with a false else, stdin's own lock for the snapshot read instead of a BufReader around it
+- Take rsemu-cpu-arm 0.4.21, rsemu-cpu-x86 0.4.9 and rsemu-core 0.2.13, and drop what nixvm did for what the cores lacked
+- Give each Darwin test directory a name of its own, so a test and its run on the software CPU, side by side in one process, don't build into and remove each other's
+- Take compcol 0.8.3, fstool 0.6.2, pktkit 0.1.15, purecrypto 0.10.9, rsurl 0.1.23 and oscall 0.1.12, and leave the live qcow2's lock to fstool, which now takes it
+- Build the docs under any one feature, not only CI's set: links to items behind features this build lacks no longer fail it
+- Take apkg 0.1.2 (from 0.0.12), with oscall 0.1.12 that it brings
+- Show published ports with a server the default root has (busybox nc), which was run, in place of one that wasn't
+- Say what tests/guest/ingress.c is next to the conformance programs it sits among
+- Say what a connection from outside is to the guest and to its opener in Ingress's own documentation, where the public items pointed at a private module's
+- List -p and --publish among run's options, in its synopsis and in its help, so that the check of what run documents takes them and a slip for one is matched to it
+- Document published ports and connections from outside (docs/publish.md), their place among the opt-ins that widen the boundary, and what of inbound networking is still open
+- Publish a guest's TCP port on the host (nixvm run -p [host_ip:][host_port:]guest_port, SandboxBuilder::publish), on the loopback unless an address is named, saying the port the system chose, failing the start by name when a port can't be bound and leaving nothing listening at the end, with a snapshot or live update of such a VM refused by name; and give embedders the way in on a running, restored or pumped machine, ended with the VM
+- Let an embedder open a TCP connection from outside to a port a guest listens on (Kernel::ingress), as a bounded byte stream the guest accepts like any other, refused when nobody listens, when the listener's backlog is full or at the VM's limit of inbound connections, where nothing outside could connect in
+- List --jit among run's options, so that a word mistyped for it is answered with its name
+- Document what an armhf guest's CPU-bound work takes and where the time goes, and rsemu's translating engines: what they cover, cost and don't cover
+- Check that an armv7 guest is told of integer divide and of no LPAE, and add an ignored report of what CPU-bound armhf work takes
+- Run a software CPU on rsemu's translating engine when asked: the rsemu-jit feature, NIXVM_JIT, SandboxBuilder::engine and nixvm run --jit
+- Stop telling 32-bit ARM programs of LPAE, which rsemu's A-profile core doesn't have
+- Answer sync_file_range without committing the whole ext4 volume, which dpkg asks for on every file it unpacks
+- List an ext4 mount's directories without their own . and .. entries, which made rm -r of a directory in an overlay over an ext4 upper fail with ENOTEMPTY
+- Write the device and peer fuzzers' generators as clippy asks (text written into a string, one state for Xwayland's connection, a packet's two ends as one argument), and take the seed squashfs's temporary file away when writing it fails too
+- Fuzz a squashfs image a user mounts and the text a release is described by, add cargo-fuzz targets for the GPU, the VNC viewer, the control peer and the squashfs image, and say in the README and the roadmap what the device and peer fuzzers cover
+- Report a snapshot's processes in one pass over its tasks, each once, and threads whose leader is gone as one process, where a snapshot of many tasks was looked through once for each of them and a thread group without a leader was listed once for each of its threads
+- Refuse a snapshot whose manifest says more memory than a guest may be given here, before anything is sized by it, and give it no more room to grow than that
+- Read no file of an image directory through a link that leads out of it, where a layer or a config that was a symlink to a file of the host's was read as the image's
+- Fuzz the packets a tunnel's other end sends and the HTTP responses a file of a URL is read from, and take a date only of numbers a date has, where a server's Last-Modified with a day, year or hour at the end of the numbers overflowed the sums and the host panicked
+- Fuzz the VNC server's viewers, the control socket's peers and the egress policy's parsers, and send a viewer that asks for a colour map one, where scaling its entries overflowed sixteen bits and the host panicked, and skip a fence whole
+- Answer a guest's DNS over TCP only while it reads the answers, where one that asked for names the backend answers and read nothing had them queued on the host without end
+- Step a Darwin guest's local-only name question with no resolver, where the machine's first one was looked up in the question's empty list and the host panicked
+- Fuzz the X window manager with an X server a scripted guest plays, and take from it an id mask with no bits, which was a shift by 32, and from a client a viewport at the end of the numbers, which the software blit added up in 32 bits
+- Bound what a Wayland client makes the host keep: surfaces' pixels are counted against a budget of sixty-four screens, events a client doesn't read and descriptors no request takes hang it up, a selection's offers count as its objects, and damage lists, titles and type names have a most
+- Fuzz the Wayland compositor with clients a scripted guest plays, and take a client's coordinates no farther than a million pixels from the origin, where a window geometry, a subsurface, a popup's positioner or a cursor's offset at the ends of the numbers overflowed when they were added up
+- Fuzz the device nodes with their ioctl structures shaped and the host's side of each device acting between the guest's calls, and have the syscall fuzzer's guest make such calls where its machine has devices
+- Take a scroll of any float from a frontend, where the largest overflowed the wheel's click count and one that is no number left the wheel dead, and drop closed clients from an input device's list when it is opened
+- Clip a flip's damage to the screen, and have the card's ids, a file's handles and the renderer's resource ids come round past the ones in use instead of overflowing, with a most to the framebuffers there may be and to a file's handles
+- Keep a PCM stream's pointers inside its buffer and let an interval's ends wrap as the kernel's do, where a capture rewound at its start, a pointer stepped round the boundary by SYNC_PTR, and an interval ending at 2^32 - 1 each overflowed and took the VM down
+- Fuzz the virgl command stream and the resource calls, and bound what they gave the renderer unchecked: boxes, offsets and counts that wrapped in blits, copies, transfers and stream output, a bit shifted for every buffer a command named, and textures, shader text, objects, programs and buffer views without limit
+- Fuzz the shader translator, and refuse the TGSI that hung it or made it write without end: a STREAM declaration with a stray byte, registers by the billion, more colour buffers than Gallium has, and a register past the 31st in the draw's masks
+- Tell an arm64e thread's state signed as XNU signs it (thread_get_state, exception messages: pc and lr with the A instruction key, sp and fp with the A data key, against their names) and authenticate one set (thread_set_state, a handler's answer, against the diversifier told or a hardened handler's key), where it was told plain and JavaScriptCore's WebAssembly fault handler declined it
+- Answer process_policy with XNU's argument checks and what needs no machinery behind it (a CPU usage limit read as none or cleared, the policies XNU no longer serves, the marks that change nothing in a VM), where the call was unimplemented; a limit to set is refused
+- End a thread's wait for its exception handler when a signal comes that is to kill its process by default, as XNU does, where only SIGKILL did and a SIGTERM waited for an answer that might never come
+- Hold back every message sent through a send right to a port whose queue limit is 0, as XNU does, where one was let in
+- Keep Darwin's last nice value, 20, as it was set (setpriority, getpriority), where it was told back as the kernel's last, 19
+- Tell the machine through the host port as the VM it is (host_statistics and host_statistics64: its memory and CPU ticks; host_processor_info; the processor set's tasks; an empty I/O Kit registry; clock ports and a clock_sleep with XNU's refusals), where vm_stat printed zeros, iostat and top stopped at the registry, and top listed no process
+- Tell a workloop's owner by its thread port without the two bits a queue's lock word keeps for itself, where a queue's owner never ended its ownership, no thread came to drain the queue, and uptime waited for ever on its first XPC request
+- Tell a task's ledger (ledger: its template, its entries, its name) from the VM's own counts, where heap and leaks were refused it; and check vmmap's malloc zones, heap and leaks on a macOS root
+- Let an idle workqueue thread wait with no deadline once its kqueues have no timer left, where it kept the deadline of a timer since gone, was run again and again by the scheduler and held its process's working threads back for tens of seconds
+- Serve libpthread's contended mutexes and read/write locks and drop the mutex a condition wait names (psynch_mutexwait/_mutexdrop, psynch_rw_rdlock/_rw_wrlock/_rw_unlock), in one process and in shared memory, where a contended pthread_mutex_unlock stopped the program at a breakpoint trap
+- Share the pages mach_vm_remap maps when it is told not to copy them, in one task or between two, with XNU's protections and inheritance, where sharing was refused and the tools that read a task's malloc zones stopped
+- Read an unchanging host file through one descriptor for every VM of the process, where each VM on a macOS root held the dyld shared cache's 82 files open and the third one's dyld was refused a cache file under the host's limit of 256
+- Record in the roadmap that unknown options are refused and a time limit ends a sleeping guest, and what is open: a program from an image root is unpacked before it runs
+- Refuse a word written as an option that a command doesn't have, naming it and the option it looks like, in run, shell, pull, images, restore, snapshot, ctl, update and the one-shot tools, instead of taking it for the command, an image or a file
+- End a run whose every task sleeps with nothing to wake it at its --timeout, with the limit's message and status, instead of reporting a deadlock at once
+- Start a docker save archive or OCI layout from a root in the image cache kept under what pins its layers (the layout's manifest digest, a hash of the config's diff_ids), reading its manifest and config from the tar's headers and no layer, and restore a snapshot of an image root on the cached root
+- Give run and shell --pull missing|always|never (NIXVM_PULL), have nixvm pull ask what a tag names now, and list what each tag named in nixvm images
+- Remember what a tag named, so that a start by tag asks the registry once and then goes by the image cache, under a pull policy of missing, always or never, with the record parsed as untrusted, fuzzed, pruned with its root, and only ever naming a digest that everything is checked against
+- Check a host directory's birth time as a macOS host keeps it, moved back to a modification time set before it, and have the access-time test wait for the clock to pass the change before its read, where a clock of microseconds gave both one stamp
+- Leave the mode of a file or directory just made in a host directory alone when the creation gave it, where setting it again moved the host's change time a clock tick past the modification time now and then
+- Say a fuzzer's hang or allocation over the cap, and its reproducer, on standard error itself before the abort, where a run without --nocapture ended with a signal and not a word of why
+- Wait for the host to take the guest's output before the snapshot of PID 1's exit, where what was still queued went into the snapshot too and the restored machine wrote it a second time
+- Count what a spinning guest made of a time budget against the CPU time its pumps had, and leave the time a thread waited for a CPU out of the fuzzers' other time bounds, where a host with more to run than CPUs failed them with nothing wrong
+- Drop NIXVM_FUZZ_ALLOC_REFUSE from the long fuzz run's instructions now that no call stages a whole buffer, and record what is open: the per-page tables of an address space are charged to no limit
+- Answer EINVAL for fcntl(F_SETOWN) of the process group that has no number and EFAULT for a multicast group request at the top of the address space, where negating the one and adding to the address of the other overflowed
+- Fuzz calls over a reservation far larger than the machine, and write a file from guest memory through one buffer a call, where 2 GiB from a mapping nobody touched made and zeroed a new megabyte buffer 2048 times
+- Bound a Darwin process's pending workqueue requests, its workloops, a workloop's sync knotes and a queue's knotes, ENOMEM past them, where one workq_kernreturn queued 2^31 requests and every made-up ident was kept
+- Bound a DRM device's property blobs at 64 MiB in all and a file's pending vblank events at its 4096 bytes of event space, ENOMEM past either, and take only a buffer's worth of captured sound out of the console's queue
+- Charge a System V message its header and stop timer_create at RLIMIT_SIGPENDING, EAGAIN past it, where empty messages and timers were kernel memory without a bound
+- Copy getrandom, process_vm_readv and process_vm_writev, /proc/pid/mem, a fallocate that zeroes, a link that copies and a device's mapping a bounded piece at a time, where each made a host buffer as long as the guest said
+- End a slice on several CPUs after many exits it resumed without a system call, and look at the VM's time limits while every CPU is out, where a guest that only faults or only computes on vcpus with no quantum outran its wall-time limit for good
+- Force SIGSEGV for a 64-bit rt_sigreturn whose frame cannot be read, on x86-64 and arm64, where the frame was taken for zeros and the task went on from address 0 with every register cleared
+- Give madvise's advice to what is mapped either side of a hole in its range before answering ENOMEM, where a range with a hole was refused whole
+- Keep a page made PROT_NONE after it was touched kernel-only in the x86 page tables, where its leaf stayed a present user one and the guest went on reading it
+- Write a shared file mapping back a megabyte at a time on msync, munmap and exit, where all of it was copied into host memory first and one past 2 GiB was not written back at all
+- Keep an address space's sealed ranges merged and at most as many as it may have mappings, ENOMEM past it, where every mseal call was an entry kept for as long as the address space lived
+- Make mprotect, madvise, mincore, mlock, mbind, mseal, mremap's move, fork policies and snapshot planning cost what is mapped in a range and the pages that have frames, where each walked a reservation a page at a time (67 million steps for 256 GiB, with the kernel locked) and MADV_DONTFORK and the move kept an entry a page of it in host memory
+- Keep no more of a host connection for MSG_PEEK than a receive buffer holds, where a peek kept all the peer had sent up to the length the guest gave: gigabytes for a buffer that is a reservation
+- Bound the descriptors in flight on Unix sockets by the VM's open-file limit, ETOOMANYREFS past it, and stop the ones a recvmsg installs at RLIMIT_NOFILE, where a guest queued as many as it cared to send and received its way past its limit
+- Copy a write, writev, sendto or sendmsg out of guest memory as the pipe, socket or host stream takes it, where the whole buffer or vector was staged in host memory first (2 GiB a call from a reservation that costs the guest nothing), and refuse a datagram longer than its socket takes before any of it is read
+- Run the file tools test with the image's busybox alone, so that CI's root image step runs it, and with the GNU tools as well when the guest has the network
+- Fuzz the requests that set inode flags with flags a filesystem keeps, in both widths, and check them, utimensat and statx against arguments a hostile guest gives
+- List a snapshot's files with their nanoseconds, change and birth times and inode flags, and check that a saved Vm keeps its files' times and flags
+- Say what a host directory keeps of a Darwin task's file flags, and mend a doc link
+- Check real tools on file times and flags in a pulled Alpine root: stat, touch, cp -p, rsync -a, tar, find -newer, make after sub-second edits, chattr and lsattr
+- Stamp files on an ext4 disk with whole-second times instead of leaving them at 1970, check that a persistent upper keeps its files' times, and say what each filesystem holds of a file's times and flags
+- Check that a snapshot keeps file times, birth times and flags and that one from before them restores, and say so in the snapshot notes
+- Give Darwin tasks birth times, nanosecond timestamps, chflags on the files' inode flags and clonefileat as a copy with a clone's attributes
+- Answer chattr and lsattr's ioctls from the filesystem's inode flags, refuse what immutable and append-only forbid, keep access times by relatime and O_NOATIME, and check utimensat, copy_file_range and sendfile as Linux does
+- Keep each file's access, modification and status-change times to the nanosecond, its birth time and its inode flags in the VFS, on tmpfs, the overlay and host directories
+- Refuse a layer whose hard link has a size in an extended header, where the copy written for the link kept the record and was read back with the entries after it as its data
+- Add cargo-fuzz targets that give libFuzzer's bytes to what the file fuzzers fuzz, and say in the README and the roadmap what is fuzzed
+- Fuzz the control socket's frames with the image fuzzer's text parsers
+- Fuzz the image readers: a registry that says anything, docker save archives and OCI layouts, layer tars and their flattening, and the text formats on the way
+- Stop a layer's download at the size its manifest gives, and at what the machine can hold when it is kept in memory, where a registry that never stopped sending filled the memory or the disk
+- Follow at most eight indexes to an image's manifest, where a registry that answered each with another kept a pull going for ever
+- Refuse a Bearer challenge whose realm isn't an http or https URL, where the login was sent to whatever the registry named
+- Add a manifest's layer sizes up without overflow, where sizes that came to more than a 64-bit number panicked the pull's progress
+- Refuse an image directory's name for a layer or config that leaves the directory, where a manifest's ../ or absolute path had any file of the host read as a layer of the guest's root
+- Refuse a manifest's digest that isn't sha256 and 64 hex digits, and name a cached blob by letters and digits only, where a registry's digest that was a path had the pull remove the file it named
+- Hold an image's layers and its flattened root to what this machine may give a guest, all of them together, where a few bytes of zstd, one layer named many times or a file with many hard links took up to 64 GiB each
+- Flatten a layer whose hard link says it has data, points at another link or at nothing, or whose last entry is cut short of its padding into a whole root, where the first panicked and the others wrote a tar that wasn't one
+- Refuse a snapshot's mapping that isn't whole pages, and restore without running a fuzzed machine that maps more than its programs do, whose one sendto of it all is the system call fuzzer's to find
+- Refuse a fat Mach-O slice built for another CPU than the fat header names, where an x86-64 program so labelled was loaded on an arm64 machine
+- Refuse a snapshot's user or PID namespace that is its own ancestor, where the first check of a task's ids walked the loop into a list that took all memory
+- Stop the loader fuzzer's machine once its calls are made, where a task execve had made a Darwin one kept it busy a quarter of a second answering an exit it doesn't know
+- Rebase the shared cache's pointers with sums that wrap as dyld's do, and take a version 2 link as long as its mask allows as one that leaves the page, where they overflowed
+- Refuse a Mach-O file whose segment's file range or size wraps, or that has one at the end of the address space, where mapping it and placing its dynamic linker overflowed
+- Take an ELF file whose interpreter name, dynamic section or relocation table is where the offsets wrap, where finding them overflowed on every execve of the file
+- Fuzz the program loaders: ELF files made field by field with sizes, addresses and counts that lie through the loader and through execve with their interpreter and #! scripts, and with feature darwin Mach-O files and the shared cache's slide info
+- Refuse a snapshot whose manifest says it holds more memory than a number can, where the room asked for it overflowed
+- Refuse a snapshot whose task id, namespace, inode, memfd, socket event or seccomp descriptor counter is at the end of its range, where the restored machine's next use of it overflowed
+- Bound what a snapshot record's arrays decode to by the record's size, where megabytes of one-byte entries, a few hundred bytes compressed, took gigabytes to hold
+- Refuse a snapshot whose network event clock is about to wrap, where the first socket event of the restored machine overflowed it
+- Collect a snapshot's filesystems as their chunks come, where the machine record's count of them sized three tables before one was read
+- Refuse a snapshot's cgroup2 mount rooted in a cgroup that isn't there, and find nothing under such a root, where the first stat of it panicked
+- Refuse a snapshot whose 32-bit vDSO is under one page or off a page boundary, where mapping the [vvar] page under it underflowed or ran past its one frame
+- Refuse a snapshot's file mapping whose length or file offset wraps, where it restored and panicked the guest's next read of /proc/self/maps
+- Add up a snapshot's mapped and shared pages for its report without overflowing on sizes that lie, and refuse page references whose range wraps at restore
+- Refuse to extract a file with more than 64 MiB of holes from a snapshot, where a node's size was allocated whole before any of its data was read
+- Fuzz the snapshot readers: restore, info, ls, extract and core on real snapshots with their bytes, their chunks and the fields of their records changed, a restored machine run for a few calls and snapshotted again
+- Say that the last software-CPU test of a Mac's own programs waits on CASP too, now that rsemu has DC ZVA
+- Serve a Darwin process's getpriority and setpriority (the nice value as it is, and the background state of a thread or a process), and give a posix_spawn child its real IDs with POSIX_SPAWN_RESETIDS
+- Give a Mach port's queue its limit, with senders that wait for room or time out and the send-possible notification, and charge ports, names and messages in transit to the VM's kernel-memory limit
+- Tell a Darwin thread's fault to its exception ports before it is a signal: task_set_exception_ports and its kin for a task and a thread, the exc and mach_exc messages whose reply lets the thread go on or passes the exception to the next handler, hardened handlers (which let jsc start), and task identity tokens
+- Tell each Darwin process's own start time and how much of it is resident in proc_info, kinfo_proc and proc_pid_rusage, which ps shows
+- Serve a Darwin task's and thread's ports to whoever may ptrace the process: task_for_pid and its kin, task_info and thread_info, suspension, thread_get_state and thread_set_state, and the mach_vm calls on another task's memory
+- Keep a Mach port's guard as its context, and let a guarded receive right go only by mach_port_destruct with the guard
+- Zero the pages a Darwin program names with madvise(MADV_ZERO), which libmalloc hands out as zeroed memory, instead of taking it as advice
+- Start a workqueue thread for an event that finds none idle in a Darwin process, wherever the event came from, and answer a send-possible request on a dead name at once
+- Name the empty root in the live-update benchmark, whose load is a static program, now that run without a root means the default image
+- Name the empty root in the snapshot command-line tests that run a static program, now that run without a root means the default image
+- Check a cached root made again from its start, not only the part that failed
+- Print the usage for run --help instead of looking for --help in the root
+- Run the default root test in CI and start a sandbox's image from the cached root in the image tests
+- Document the default root, the checked image cache and run's new flags
+- Keep nixvm's own cache read-only for a guest whose share holds it
+- Run on the official Alpine image when no root is named, and give run binds, a read-only /work, a timeout and the software CPU
+- List the roots in the image cache and prune what none of them needs
+- Hash images, blobs and cached roots with the CPU's SHA instructions
+- Start an image from its flattened root in the cache, checked as it is read
+- Let the live package database decide how many of the largest pages a whole apkg listing takes in the AzusaOS tests, where arm64's bin/ outgrew the one page they expected
+- Run the Vm snapshot tests in CI's snapshot step, with the Alpine image for the busybox session
+- Run the VNC display, embedding, vfork, x86-64 program and OCI snapshot tests in CI with their inputs
+- Check the declared rust-version in CI by building with exactly that compiler
+- Run the snapshot and float differential tests on KVM in CI and read the core dumps there with gdb and eu-stack
+- Build, lint and test the native gpu feature in CI, on Mesa's software renderer
+- Build, lint and test the darwin feature in CI: clippy and the unit tests on Linux and macOS, the Mach-O programs on rsemu and KVM
+- Build the i386 snapshot guest with SSE2 so that Ubuntu's gcc, whose -m32 means i686, builds it
+- Run the apk tests of the Alpine boot suite on aarch64 guests too, now that rsemu runs apk there
+- Document FSGSBASE, DC ZVA, the LSE a Linux guest is no longer told of and the time-stamp counter the cores do not share, with rsemu 0.2.11, 0.4.17 and 0.4.8's measurements
+- Let x86-64 programs read and write their FS and GS bases themselves (FSGSBASE) on rsemu's core and on KVM where the host CPU can, with the kernel, tracers, snapshots and core files reading the bases the CPU has
+- Tell AArch64 guests on rsemu's core of no LSE while it lacks CASP, drop LSE from the portable CPU model, and check DC ZVA and DCZID_EL0 at user level
+- Build on rsemu-core 0.2.11, rsemu-cpu-arm 0.4.17 and rsemu-cpu-x86 0.4.8
+- Describe the syscall fuzzers in the README, with the knobs of a long run and what a release build finds, and say in the roadmap that fuzzing covers system calls only so far and what it left open
+- Answer EOVERFLOW from copy_file_range for an offset that wraps with the length, EINVAL for one below zero and EFAULT for one that cannot be read, where what was written to a destination that takes any offset overflowed the sum
+- Give the fuzzers' 64-bit Arm tasks pointer-authentication keys, generate the prctl options and ptrace register sets that read and write them, and watch generated paths with inotify more often
+- Move 16 MiB a call in sendfile and copy_file_range instead of staging in host memory as much as a sparse source says it holds
+- Take the sign of a cgroup.subtree_control word by prefix, where splitting it after one byte panicked on a word that starts with a longer character
+- Answer what a parked writev to a pipe already wrote when its vector is shorter than that on the retry, where the shorter data was sliced out of range
+- Answer EFAULT from SIOCGIFNAME for a request at the top of the address space, where the address of its index overflowed
+- Cut what process_madvise answers for a vector at the most one call transfers, where the sum of its lengths overflowed
+- Answer EINVAL from pread64, pwrite64, preadv and pwritev for a position below zero, which a device took and the vectored calls then overflowed
+- Walk the pages that have a leaf when a fork republishes shared memory, not every page of the shared mappings, so a fork with a shared reservation of half the address space takes no longer than one without
+- Refuse to copy more of guest memory in one read_vec than the largest read or write transfers, and add the ignored reproducer of a send that copies a gigabyte of a reservation into the host before the socket takes any
+- Answer ENOBUFS from sendmsg for a control buffer over optmem_max on a socket that isn't a Unix one, which read it whole
+- Read the eight bytes of the counter from a write to an eventfd, not as many as the call's count
+- Answer ENOMEM from execve for an image larger than the VM's memory instead of reading into the host as many bytes as a sparse file says it has
+- Run an image whose segments reach past its stack with no room for a heap, where execve subtracted the break from the stack's bottom
+- Answer EINVAL from fadvise for a length below zero and take a range that wraps as one to the end of the file
+- End the parse of ancillary data at a control message longer than what is left of the buffer, whose length overflowed its offset
+- Wrap the address of a 32-bit signal frame in 32 bits when the stack pointer is below the frame's size, which subtracted past zero
+- Raise the quantum interrupt from the kernel after many exits a slice resumed without a system call, so a guest that only faults is preempted and killed by a time limit where no timer interrupts it
+- Unmap a range of guest memory in one walk and share one chunk among the whole chunks a per-page table is filled with, so a munmap of the whole address space costs what is mapped there and not seconds and a gigabyte of per-page tables
+- Answer EINVAL from lseek for a position past the largest offset, where the sum overflowed
+- Answer EINVAL for a lock whose negative length takes its start out of range
+- Saturate the time of a setitimer whose seconds are the largest there are
+- Answer EFAULT from clone3 for arguments that cannot be read, which made it a fork, and E2BIG for a size over a page
+- Read the frame of an rt_sigreturn whose stack pointer is at the top of the address space as unreadable, and wrap an i386 alternate stack that ends past it, instead of overflowing the address
+- Answer EFAULT for a capability header, owner, filter program, queue attributes, ifconf or siginfo at the top of the address space, and for move_pages nodes that cannot be read
+- Answer EFAULT for a message vector at the top of the address space and EINVAL for a negative length in recvmsg, where the entry address and the total overflowed
+- Answer EFAULT for a timespec, timeval or rlimit in the last bytes of the address space, whose second word's address overflowed
+- Force the SIGSEGV of a 32-bit sigreturn whose frame cannot be read, so a task that ignores or blocks it dies as on Linux instead of running on
+- Refuse a memory range that wraps or leaves the address space in mmap, munmap, mprotect, brk, mremap, madvise, mseal, mbind and msync with the error Linux answers, round the sizes of an mremap before looking at them, and place a MAP_32BIT mapping whose hint is at the top of the address space
+- Stage a write or pwrite to a file in 1 MiB chunks so a count of gigabytes from an untouched mapping is not allocated on the host
+- Report a fatal fault of a task whose stack pointer is at the top of the address space
+- Answer EFAULT from rt_sigqueueinfo and rt_tgsigqueueinfo when the siginfo cannot be read
+- Look for a 32-bit sigreturn frame within 4 GiB when the stack pointer is near zero
+- Answer EINVAL for a ppoll or epoll_pwait2 timeout that is negative, unnormalized or overflows milliseconds
+- Refuse more than 1024 iovecs in readv, writev, preadv and pwritev and answer EFAULT for an iovec array at the top of the address space
+- Fuzz the syscall engine with a scripted hostile guest driving the real kernel on every ABI: 400 cases of each of five configurations by default, each pumped a time budget at a time under an allocation cap and a watchdog, and what fails minimized to the moves that reproduce it
+- Name the vvar resync in the guest memory's documentation without linking a private function
+- Save a Vm to bytes and carry it on from them, in the browser too, with its root given again and its outside connections reset
+- Write the core of a 32-bit ARM process as Linux does for one, instead of refusing it
+- Snapshot a process killed by a breakpoint instruction, by its seccomp filter or by a memory cgroup's out-of-memory kill, and keep a held exit from returning to its program or stalling the machine
+- Carry the count of process-failure snapshots through a live update, and let a run that takes them be updated at all
+- Forget a process held for its failure snapshot when it ends another way, so the next process with its id gets a snapshot of its own
+- Count every time left in a snapshot from one instant and bring the vDSO's clocks up to the kernel's after a wait, so a timed wait reads neither long nor short by the guest's clock
+- Check signed return addresses by what is on the stack, and pass prctl and ptrace their arguments at full width, in the pointer-authentication guest programs
+- Document pointer authentication for Linux guests on the software CPU, and what it costs there
+- Give Linux programs on rsemu's AArch64 core pointer-authentication keys, with prctl's and ptrace's view of them, and carry them in snapshots and core files
+- Let a task's pointer-authentication keys be turned off one by one, with Linux's top-byte setting
+- Check that a guest told of pointer authentication is refused on a CPU without it
+- Say which CPUs run arm64e when a backend can't
+- Run a Mac's own userland on rsemu's core in the real-root tests, and compare it with the hypervisor's
+- Tell Darwin tasks how far their CPU's pointer authentication goes, and run arm64e programs on rsemu's core in the tests
+- Sign a task's pointers with the algorithm of the CPU it runs on, and authenticate pointers on rsemu's AArch64 core
+- Check libdispatch's socket sources, getifaddrs and getaddrinfo on a real macOS root
+- Run real macOS socket tools on the VM's loopback and network in the real-root suite, and describe Darwin sockets and name resolution
+- Answer Darwin tasks' name lookups from the VM's resolvers where mDNSResponder would listen, list interfaces for getifaddrs and name connected Unix sockets' peers
+- Give Darwin tasks sockets on the VM's socket layer, with BSD addresses, options, control messages and counted kqueue filters
+- Tell a guest's own copies, links, exchanges and mapped writes in a host directory once, not again as the host's changes
+- Leave both names in place when one hard link is renamed onto another, on every filesystem
+- Tell watchers of the close when dup2 replaces the last descriptor of an open file, and document inotify
+- Keep a snapshot's inotify watches on renamed and unlinked files, the names unlinked files had, and rename cookies
+- Report file events to Linux guests through inotify, with watches, queue, limits and snapshots as Linux has them
+- Read each Darwin process's terminal with the pty table alone held
+- Check Darwin file, process and terminal tools on a real root, and set owner and mode through chmod_extended
+- Name pseudo-terminals /dev/ttysNNN for Darwin tasks and answer sysctl's name, next and load-average nodes
+- Tell Darwin tasks of mapped files alone for PROC_PIDREGIONPATHINFO2 and list no file ports
+- List processes to Darwin tasks through kern.proc, kern.procargs2 and proc_info
+- Let Darwin tasks wait on descriptors with select and poll
+- Translate Darwin's termios, pty requests and fcntl record locks to the kernel's
+- Answer Darwin's statfs, attribute-list, extended-attribute, pathconf and time-setting calls
+- Keep the macOS lint clean where one descriptor kind is left refused in snapshots
+- Snapshot a machine at an interactive terminal with its typed input, and pump a restored one
+- Snapshot binds with protected paths or unchanging files and devtmpfs with added device nodes
+- Save and restore the sound card with its streams, buffers, mixer, timers and open files
+- Save and restore seccomp user-notification listeners with their notifications in flight
+- Restore futex_waitv, PI-lock, shared and requeued futex waits from snapshots
+- Satisfy clippy in the AArch32 pool mapping
+- Drop the differential-test allowances rsemu 0.4.16 and 0.4.7 no longer need and classify the native oracle's differences
+- Let an rsemu AArch64 vcpu sign and authenticate pointers with a task's keys
+- Tell 32-bit ARM programs of NEON and the ARMv8 CPU they run on
+- Run AArch32 guests on a Cortex-A53 with NEON over the pool as direct RAM
+- Build on rsemu-core 0.2.10, rsemu-cpu-arm 0.4.16 and rsemu-cpu-x86 0.4.7
+- Report AArch32 throughput in the software CPU speed tests
+- Document process-failure snapshots and core dumps, and refuse page counts that overflow
+- Test process-failure snapshots and their cores on every backend with a real debugger
+- Write an ELF core dump of a process of a snapshot with nixvm snapshot core
+- Snapshot the machine when any process crashes, held on its way out
+- Report the x86 CPU type as an x86-64 Darwin host's preferred user architecture
+- Document x86-64 Darwin guests: what runs on KVM and rsemu, the commpage clock, and what a real userland still needs
+- Give a posix_spawn child its continuation call on x86-64 and test spawn and execve there
+- Test x86-64 Darwin programs on KVM and on rsemu's x86 core
+- Run x86-64 Darwin tasks: syscall classes, the carry flag, gs base, thread starts, signal frames and the commpage clock
+- Load x86-64 Mach-O programs with 4 KiB pages and the x86-64 commpage
+- Let an address space map one read-only page above its extent and set the carry flag a system call returns with
+- Bring the roadmap back to what the code does and list what is still open
+
 ## [0.0.18](https://github.com/KarpelesLab/nixvm/compare/v0.0.17...v0.0.18) - 2026-12-14
 
 ### Other
