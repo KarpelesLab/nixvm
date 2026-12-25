@@ -735,7 +735,9 @@ impl Kernel {
     /// its set-id bits, as XNU clears them), its owner if root asks and
     /// `CLONE_NOOWNERCOPY` doesn't say otherwise (the caller's if not),
     /// its access and modification times, its flags and its extended
-    /// attributes — everything a program can see of a clone but the disk
+    /// attributes (those the caller could set: no system flags but
+    /// root's, no file capabilities without `CAP_SETFCAP`, no `trusted.*`
+    /// or other `security.*` without `CAP_SYS_ADMIN`) — everything a program can see of a clone but the disk
     /// space it saves. A file or, with `CLONE_NOFOLLOW`, a symbolic link;
     /// a directory's tree is not cloned (`ENOTSUP`, counted). `EEXIST` if
     /// the name is taken, `EXDEV` across volumes, as on a Mac.
@@ -838,15 +840,24 @@ impl Kernel {
         if src.kind == NodeKind::File {
             let _ = vfs.set_mode(&dst_abs, src.mode & 0o1777);
         }
+        // The attributes the caller could set itself: a file's
+        // capabilities take CAP_SETFCAP, `trusted.*` CAP_SYS_ADMIN.
+        let setfcap = Self::capable(cx, crate::kernel::caps::CAP_SETFCAP);
+        let admin = Self::capable(cx, crate::kernel::caps::CAP_SYS_ADMIN);
         for name in vfs.listxattr(&src_abs).unwrap_or_default() {
+            if !clone_copies_xattr(&name, setfcap, admin) {
+                continue;
+            }
             if let Ok(value) = vfs.getxattr(&src_abs, &name) {
                 let _ = vfs.setxattr(&dst_abs, &name, &value);
             }
         }
         let _ = vfs.set_times(&dst_abs, SetTime::at(src.atime), SetTime::at(src.mtime));
-        // Last: an immutable clone takes no more changes.
-        if src.flags != 0 || src.bsd_flags != 0 {
-            let _ = vfs.set_flags(&dst_abs, src.flags, Some(src.bsd_flags));
+        // Last: an immutable clone takes no more changes. The system's
+        // flags (`SF_*`) are root's to set, as `chflags` has it.
+        let (inode, bsd) = clone_flags(src.flags, src.bsd_flags, cx.cur.creds.euid == 0);
+        if inode != 0 || bsd != 0 {
+            let _ = vfs.set_flags(&dst_abs, inode, Some(bsd));
         }
         Call::done(0, Post::Bsd)
     }
@@ -954,9 +965,67 @@ impl Kernel {
     }
 }
 
+/// Whether a clone gets the source's extended attribute `name`: one in
+/// `user.*` or an ACL, which the clone's owner may set; a file's
+/// capabilities if the caller holds `CAP_SETFCAP` (`setfcap`); any other
+/// (`trusted.*`, `security.*`) if it holds `CAP_SYS_ADMIN` (`admin`).
+fn clone_copies_xattr(name: &str, setfcap: bool, admin: bool) -> bool {
+    if name.starts_with("user.")
+        || matches!(name, "system.posix_acl_access" | "system.posix_acl_default")
+    {
+        true
+    } else if name == "security.capability" {
+        setfcap
+    } else {
+        admin
+    }
+}
+
+/// The inode and BSD flags a clone gets of a source's `(inode, bsd)`:
+/// all of them for root; for anyone else, none of the system's (`SF_*`,
+/// and so no `SF_IMMUTABLE` or `SF_APPEND` in the inode's either).
+fn clone_flags(inode: u32, bsd: u32, root: bool) -> (u32, u32) {
+    /// The system's flags (`SF_SETTABLE`).
+    const SF_ALL: u32 = 0xffff_0000;
+    if root {
+        return (inode, bsd);
+    }
+    let theirs = inode_flags::to_bsd(inode, bsd) & !SF_ALL;
+    let keep = inode & !(inode_flags::IMMUTABLE | inode_flags::APPEND | inode_flags::NODUMP);
+    (keep | inode_flags::from_bsd(theirs), theirs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clone_gets_only_the_attributes_and_flags_its_maker_may_set() {
+        assert!(clone_copies_xattr(
+            "user.com.apple.quarantine",
+            false,
+            false
+        ));
+        assert!(clone_copies_xattr("system.posix_acl_access", false, false));
+        assert!(!clone_copies_xattr("security.capability", false, true));
+        assert!(clone_copies_xattr("security.capability", true, false));
+        assert!(!clone_copies_xattr("trusted.overlay.opaque", true, false));
+        assert!(!clone_copies_xattr("security.selinux", true, false));
+        assert!(clone_copies_xattr("trusted.overlay.opaque", false, true));
+        // SF_IMMUTABLE (0x2_0000) with UF_HIDDEN (0x8000): root keeps both,
+        // anyone else the user's alone, and no immutable inode.
+        let (inode, bsd) = (inode_flags::IMMUTABLE, 0x8000);
+        let full = inode_flags::to_bsd(inode, bsd);
+        assert_ne!(full & 0x2_0000, 0);
+        assert_eq!(clone_flags(inode, bsd, true), (inode, bsd));
+        let (i, b) = clone_flags(inode, bsd, false);
+        assert_eq!(i & inode_flags::IMMUTABLE, 0);
+        assert_eq!(inode_flags::to_bsd(i, b) & 0xffff_0000, 0);
+        assert_ne!(inode_flags::to_bsd(i, b) & 0x8000, 0);
+        // UF_IMMUTABLE (2) is the owner's: it stays.
+        let (i, _) = clone_flags(inode_flags::from_bsd(2), 2, false);
+        assert_ne!(i & inode_flags::IMMUTABLE, 0);
+    }
 
     #[test]
     fn the_linux_calls_a_darwin_call_makes_itself_go_by_the_policy() {
