@@ -69,9 +69,50 @@ impl Default for Options {
 pub enum Listener {
     /// A TCP socket.
     Tcp(TcpListener),
-    /// A Unix socket (its path is removed when the server stops).
+    /// A Unix socket (its path is removed when the server stops, if it is
+    /// still this socket). [`serve`] lets in only viewers running as the
+    /// socket's owner; [`Listener::bind`] makes it mode 0600.
     #[cfg(any(unix, nixvm_linux))]
     Unix(UnixListener, std::path::PathBuf),
+}
+
+/// A served Unix socket's owner and identity (device, inode).
+#[cfg(any(unix, nixvm_linux))]
+struct UnixId {
+    owner: u32,
+    ino: (u64, u64),
+}
+
+#[cfg(any(unix, nixvm_linux))]
+impl UnixId {
+    fn of(path: &std::path::Path) -> io::Result<Self> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_socket() {
+            return Err(io::Error::other(
+                "the VNC socket path is no longer a socket",
+            ));
+        }
+        Ok(Self {
+            owner: meta.uid(),
+            ino: (meta.dev(), meta.ino()),
+        })
+    }
+
+    /// Whether `s`'s peer runs as the socket's owner.
+    fn trusts(&self, s: &UnixStream) -> bool {
+        use std::os::fd::AsFd;
+        let sock = oscall::net::BorrowedSocket::from(s.as_fd());
+        oscall::net::unix::peer_cred(&sock).is_ok_and(|c| c.uid == self.owner)
+    }
+
+    /// Remove `path`, if it is still the socket that was served.
+    fn remove(&self, path: &std::path::Path) {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::symlink_metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == self.ino) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl Listener {
@@ -83,8 +124,15 @@ impl Listener {
     pub fn bind(addr: &str) -> io::Result<Self> {
         #[cfg(any(unix, nixvm_linux))]
         if addr.contains('/') {
+            use std::os::unix::fs::PermissionsExt;
             let path = std::path::PathBuf::from(addr);
-            return Ok(Self::Unix(UnixListener::bind(&path)?, path));
+            let l = UnixListener::bind(&path)?;
+            if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            {
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
+            }
+            return Ok(Self::Unix(l, path));
         }
         Ok(Self::Tcp(TcpListener::bind(tcp_addr(addr)?)?))
     }
@@ -363,12 +411,19 @@ pub fn serve(console: Console, listener: Listener, opts: Options) -> io::Result<
     let shared = Shared::new(console, opts)?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr();
+    #[cfg(any(unix, nixvm_linux))]
+    let id = match &listener {
+        Listener::Unix(_, path) => Some(UnixId::of(path)?),
+        Listener::Tcp(_) => None,
+    };
+    #[cfg(not(any(unix, nixvm_linux)))]
+    let id = None;
     let mut threads = Vec::new();
     let sh = Arc::clone(&shared);
     threads.push(
         std::thread::Builder::new()
             .name("vnc-accept".into())
-            .spawn(move || accept_loop(&sh, &listener))?,
+            .spawn(move || accept_loop(&sh, &listener, id.as_ref()))?,
     );
     if shared.console.audio_out.is_some() {
         let sh = Arc::clone(&shared);
@@ -385,10 +440,19 @@ pub fn serve(console: Console, listener: Listener, opts: Options) -> io::Result<
     })
 }
 
-fn accept_loop(shared: &Arc<Shared>, listener: &Listener) {
+#[cfg(not(any(unix, nixvm_linux)))]
+struct UnixId;
+
+fn accept_loop(shared: &Arc<Shared>, listener: &Listener, id: Option<&UnixId>) {
     while !shared.stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok(stream) => {
+                #[cfg(any(unix, nixvm_linux))]
+                if let Stream::Unix(s) = &stream
+                    && !id.is_some_and(|id| id.trusts(s))
+                {
+                    continue;
+                }
                 let sh = Arc::clone(shared);
                 let _ = std::thread::Builder::new()
                     .name("vnc-client".into())
@@ -401,9 +465,11 @@ fn accept_loop(shared: &Arc<Shared>, listener: &Listener) {
         }
     }
     #[cfg(any(unix, nixvm_linux))]
-    if let Listener::Unix(_, path) = listener {
-        let _ = std::fs::remove_file(path);
+    if let (Listener::Unix(_, path), Some(id)) = (listener, id) {
+        id.remove(path);
     }
+    #[cfg(not(any(unix, nixvm_linux)))]
+    let _ = id;
 }
 
 #[cfg(test)]

@@ -539,10 +539,33 @@ fn a_unix_socket() {
         Options::default(),
     )
     .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "only its owner may connect");
     let mut s = std::os::unix::net::UnixStream::connect(&path).unwrap();
     let mut v = [0u8; 12];
     s.read_exact(&mut v).unwrap();
     assert_eq!(&v, b"RFB 003.008\n");
     server.stop();
     assert!(!path.exists(), "the socket is removed");
+}
+
+#[test]
+fn a_replaced_unix_socket_is_left_alone() {
+    let path = std::env::temp_dir().join(format!("nixvm-vnc-test-{}-r.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let server = vnc::serve(
+        Console {
+            screen: Some(FakeScreen::new(64, 64)),
+            ..Console::default()
+        },
+        Listener::bind(path.to_str().unwrap()).unwrap(),
+        Options::default(),
+    )
+    .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"someone else's").unwrap();
+    server.stop();
+    assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+    std::fs::remove_file(&path).unwrap();
 }
