@@ -1518,8 +1518,8 @@ fn cmd_oneshot(tool: &str, args: &[String]) -> ExitCode {
         .mem_bytes(mem)
         .max_output(max_output)
         .max_fetch(max_fetch)
-        .stdout(std::io::stdout())
-        .stderr(std::io::stderr())
+        .stdout(guest_stdout())
+        .stderr(guest_stderr())
         .run(&az);
     let outcome = match outcome {
         Ok(o) => o,
@@ -2059,6 +2059,106 @@ fn one_time_vnc_password() -> String {
         }
     }
     pw
+}
+
+/// Guest bytes on their way to a host terminal: every control character
+/// but newline, tab and carriage return (C0, DEL, C1) and every byte that
+/// isn't UTF-8 become `?`, so the guest can't send the terminal escape
+/// sequences. A multi-byte character split across writes is kept whole.
+struct TerminalSafe<W: std::io::Write> {
+    inner: W,
+    /// An incomplete UTF-8 sequence at the end of the last write.
+    pending: Vec<u8>,
+}
+
+impl<W: std::io::Write> TerminalSafe<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            pending: Vec::new(),
+        }
+    }
+}
+
+/// `text` with every control character but `\n`, `\t` and `\r` as `?`.
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && !matches!(c, '\n' | '\t' | '\r') {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+impl<W: std::io::Write> std::io::Write for TerminalSafe<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.pending.extend_from_slice(buf);
+        let mut out = String::with_capacity(self.pending.len());
+        let mut rest = &self.pending[..];
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
+                    out.push_str(&terminal_safe(text));
+                    rest = &[];
+                    break;
+                }
+                Err(e) => {
+                    let (ok, bad) = rest.split_at(e.valid_up_to());
+                    out.push_str(&terminal_safe(std::str::from_utf8(ok).unwrap_or("")));
+                    // Cut short: the rest may come with the next write.
+                    let Some(n) = e.error_len() else {
+                        rest = bad;
+                        break;
+                    };
+                    out.push('?');
+                    rest = &bad[n..];
+                }
+            }
+        }
+        let keep = rest.len();
+        let at = self.pending.len() - keep;
+        self.pending.drain(..at);
+        self.inner.write_all(out.as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: std::io::Write> Drop for TerminalSafe<W> {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            let _ = self.inner.write_all(b"?");
+            let _ = self.inner.flush();
+        }
+    }
+}
+
+/// Standard output for guest bytes: as they are, unless it is a terminal.
+#[cfg(feature = "apkg")]
+fn guest_stdout() -> Box<dyn std::io::Write + Send> {
+    use std::io::IsTerminal;
+    if std::io::stdout().is_terminal() {
+        Box::new(TerminalSafe::new(std::io::stdout()))
+    } else {
+        Box::new(std::io::stdout())
+    }
+}
+
+/// Standard error for guest bytes: as they are, unless it is a terminal.
+#[cfg(feature = "apkg")]
+fn guest_stderr() -> Box<dyn std::io::Write + Send> {
+    use std::io::IsTerminal;
+    if std::io::stderr().is_terminal() {
+        Box::new(TerminalSafe::new(std::io::stderr()))
+    } else {
+        Box::new(std::io::stderr())
+    }
 }
 
 /// Keep the latest client picture in the PNG file, even after the run.
@@ -3142,6 +3242,24 @@ fn print_usage() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guest_bytes_reach_a_terminal_without_escapes() {
+        use std::io::Write;
+        let mut out = Vec::new();
+        {
+            let mut w = super::TerminalSafe::new(&mut out);
+            w.write_all(b"ok\tline\r\n\x1b[2J\x07\x7f").unwrap();
+            // A C1 CSI, as UTF-8 and as a bare byte, and a split "\u{e9}".
+            w.write_all(b"\xc2\x9b|\x9b|\xc3").unwrap();
+            w.write_all(b"\xa9!").unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "ok\tline\r\n?[2J???|?|\u{e9}!"
+        );
+        assert_eq!(super::terminal_safe("a\x1b]0;x\x07b\n"), "a?]0;x?b\n");
+    }
+
     #[cfg(feature = "vnc")]
     #[test]
     fn a_one_time_vnc_password_is_eight_random_characters() {

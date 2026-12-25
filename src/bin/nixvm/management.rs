@@ -222,6 +222,11 @@ pub(super) fn dispatch(control: Control, words: &[&str]) -> io::Result<u8> {
     wire::send(&mut conn, 1, "request", command.as_bytes())?;
     let mut raw = None;
     let mut tx = None;
+    // Guest bytes for a terminal lose their control characters, but a PTY
+    // session's: those are the terminal's to interpret.
+    let to_terminal = io::stdout().is_terminal();
+    let mut pty = false;
+    let mut guest_text = None;
     let mut stdout = io::stdout().lock();
     loop {
         let frame = match wire::read(&mut reader) {
@@ -231,7 +236,8 @@ pub(super) fn dispatch(control: Control, words: &[&str]) -> io::Result<u8> {
         let text = || String::from_utf8_lossy(&frame.payload).to_string();
         match frame.kind.as_str() {
             "ready" => {
-                if terminal && text().lines().any(|l| l == "mode tty") {
+                pty = text().lines().any(|l| l == "mode tty");
+                if terminal && pty {
                     raw = Some(terminal_mode::Raw::enter()?);
                     if words.first() == Some(&"attach") {
                         let (cols, rows) = winsize();
@@ -245,8 +251,17 @@ pub(super) fn dispatch(control: Control, words: &[&str]) -> io::Result<u8> {
                     let _ = tx.try_send(());
                 }
             }
+            "data" if to_terminal && !pty => {
+                let safe = guest_text.get_or_insert_with(|| super::TerminalSafe::new(io::stdout()));
+                safe.write_all(&frame.payload)?;
+                safe.flush()?;
+            }
             "data" => {
                 stdout.write_all(&frame.payload)?;
+                stdout.flush()?;
+            }
+            "event" if to_terminal => {
+                writeln!(stdout, "{}", super::terminal_safe(&text()))?;
                 stdout.flush()?;
             }
             "event" => {
@@ -267,6 +282,10 @@ pub(super) fn dispatch(control: Control, words: &[&str]) -> io::Result<u8> {
                         .map(|n| n as u8)
                         .map_err(|_| io::Error::other("invalid exit status"));
                 }
+                return Ok(0);
+            }
+            "ok" if to_terminal => {
+                stdout.write_all(super::terminal_safe(&text()).as_bytes())?;
                 return Ok(0);
             }
             "ok" => {
