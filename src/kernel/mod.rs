@@ -1756,6 +1756,9 @@ fn run_slice_smp(
     // This vcpu's runs with the lock released, and what calls it out of them.
     let unlocked = Arc::new(crate::vcpu::mem::UnlockedRun::default());
     let kick = vcpu.kicker();
+    // How long a slice lasts (see [`crate::vcpu::preempt_quantum`]), and
+    // when this one began.
+    let quantum = crate::vcpu::preempt_quantum();
     let slice_start = crate::clock::now_monotonic();
     // A task killed while it waited for this worker (another thread's `execve`
     // or `exit_group` took its process): it never runs again.
@@ -1804,9 +1807,19 @@ fn run_slice_smp(
         // The lock is dropped at the end of this block — before the service phase
         // re-acquires it — so a locked run never self-deadlocks.
         let synthetic = std::mem::take(&mut resumed);
+        // The slice has had its quantum of time, though none of its runs
+        // lasted that long (the vcpu's own interrupt comes a quantum into
+        // one run): a task that makes a system call or takes a fault every
+        // few milliseconds was only ever stopped by the count of them,
+        // seconds later on a software CPU, while the task it shares its CPU
+        // with waited — or minutes, filling memory a page a fault, and then
+        // waited as long itself for the other to have had as much.
+        let time_up = quantum
+            .is_some_and(|q| step_start.saturating_sub(slice_start.as_nanos()) >= q.as_nanos());
         // The kernel's own interrupt, after many resumes with no system
-        // call: the end of the slice, whatever else is going on.
-        let made = !synthetic && std::mem::take(&mut quantum_due);
+        // call or once the slice's time is up: the end of the slice,
+        // whatever else is going on.
+        let made = !synthetic && (std::mem::take(&mut quantum_due) || time_up);
         let exit = if synthetic || made {
             Ok(Exit::Interrupted)
         } else {
@@ -16810,6 +16823,94 @@ mod tests {
             "it went back into the guest"
         );
         assert!(matches!(outcome, SliceOutcome::Preempted));
+    }
+
+    /// A vcpu whose every run lasts `nap` and ends in `getpid`, or in a
+    /// fault the pager resumes it from (see [`FAULT_AT`]): a task that is
+    /// never a quantum in one run. `runs` counts them.
+    struct ShortRuns {
+        nap: std::time::Duration,
+        fault: bool,
+        runs: Arc<std::sync::atomic::AtomicU32>,
+    }
+    impl Vcpu for ShortRuns {
+        fn run(&mut self, _m: &mut GuestMemory) -> Result<Exit, VcpuError> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.nap);
+            Ok(if self.fault {
+                Exit::MemFault {
+                    addr: FAULT_AT,
+                    write: false,
+                }
+            } else {
+                Exit::Syscall
+            })
+        }
+        fn syscall_nr(&self) -> u64 {
+            NR_GETPID
+        }
+        fn syscall_args(&self) -> [u64; 6] {
+            [0; 6]
+        }
+        fn set_syscall_ret(&mut self, _v: u64) {}
+        fn reg(&self, _i: usize) -> u64 {
+            0
+        }
+        fn set_reg(&mut self, _i: usize, _v: u64) {}
+        fn pc(&self) -> u64 {
+            0
+        }
+        fn set_pc(&mut self, _v: u64) {}
+        fn sp(&self) -> u64 {
+            0
+        }
+        fn set_sp(&mut self, _v: u64) {}
+        fn set_tls(&mut self, _v: u64) {}
+        fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
+            unreachable!()
+        }
+        fn reset(&mut self, _e: u64, _s: u64) {}
+    }
+
+    /// A slice lasts a quantum of time, also when none of its runs does. A
+    /// task making a system call (or taking a fault) every eighth of a
+    /// quantum went on until it had made 1024 calls (or taken 16384
+    /// faults), a hundred quanta and more, while the tasks sharing its CPU
+    /// waited: the vcpu's own interrupt comes a quantum into one run, which
+    /// it never was.
+    #[test]
+    fn a_slice_of_short_runs_ends_when_its_time_is_up() {
+        let Some(quantum) = crate::vcpu::preempt_quantum() else {
+            eprintln!("skipping: no quantum (NIXVM_QUANTUM_MS=0)");
+            return;
+        };
+        for fault in [false, true] {
+            let mut k = kernel_only();
+            let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let vcpu = ShortRuns {
+                nap: quantum / 8,
+                fault,
+                runs: Arc::clone(&runs),
+            };
+            let mut mem = GuestMemory::new(0x1_0000, 64 * PAGE);
+            mem.map(FAULT_AT, PAGE, crate::vcpu::Prot::rw()).unwrap();
+            k.boot(Box::new(vcpu), mem);
+            let (vcpu, serial, space) = {
+                let mut sh = k.shared.lock().unwrap();
+                let space = Arc::clone(&sh.spaces[0]);
+                let p = sh.procs[0].as_mut().unwrap();
+                (p.vcpu.take().unwrap(), p.info.serial, space)
+            };
+            let handed_out = k.homeward.load(Ordering::SeqCst);
+            let (_, _vcpu, outcome) = run_slice_smp(&k, 1024, 0, serial, vcpu, &space, handed_out);
+            assert!(matches!(outcome, SliceOutcome::Preempted));
+            // (Eight naps are a quantum; a slow host only makes them longer.)
+            let runs = runs.load(Ordering::SeqCst);
+            assert!(
+                runs <= 16,
+                "fault={fault}: the slice went on for {runs} runs"
+            );
+        }
     }
 
     /// Likewise a task that only ever faults, on faults the pager resumes
