@@ -2622,7 +2622,10 @@ fn preconfigure(mounts: &mut MountTable, network: bool) {
     let _ = mounts.mkdir("/root", 0o700);
     // With host egress the guest resolver must reach a real (routable)
     // nameserver; the loopback-only default (Docker's embedded 127.0.0.11) would
-    // get ENETUNREACH. A root that ships its own resolv.conf is never clobbered.
+    // get ENETUNREACH. A root that ships its own resolv.conf is never clobbered
+    // — but an empty one is no resolv.conf: an image made by Docker has
+    // empty `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname`, the
+    // places Docker mounts its own files over at each run.
     let resolv = crate::kernel::egress::default_resolver(network);
     let files: &[(&str, &str)] = &[
         ("/etc/hostname", "nixvm\n"),
@@ -2639,7 +2642,11 @@ fn preconfigure(mounts: &mut MountTable, network: bool) {
         ("/etc/group", "root:x:0:\n"),
     ];
     for (path, content) in files {
-        if mounts.stat(path).is_none() && mounts.create(path, 0o644).is_ok() {
+        let placeholder = matches!(*path, "/etc/resolv.conf" | "/etc/hosts" | "/etc/hostname")
+            && mounts
+                .stat(path)
+                .is_some_and(|a| a.kind == crate::fs::NodeKind::File && a.size == 0);
+        if placeholder || (mounts.stat(path).is_none() && mounts.create(path, 0o644).is_ok()) {
             let _ = mounts.write_at(path, 0, content.as_bytes());
         }
     }
@@ -2980,9 +2987,34 @@ mod tests {
             mounts.stat("/etc/hostname").is_some(),
             "/etc/hostname seeded"
         );
+        assert!(mounts.stat("/etc/resolv.conf").is_some_and(|a| a.size > 0));
         let (path, argv) = sb.pid1_program(&mut mounts);
         assert_eq!(path, "/bin/sh", "nude mode defaults PID 1 to the shell");
         assert_eq!(argv, vec!["/bin/sh".to_string()]);
+    }
+
+    #[test]
+    fn preconfigure_fills_the_empty_files_a_docker_image_has() {
+        let sb = Sandbox::builder().build();
+        let mut mounts = sb.build_mounts(sb.resolve_lower().unwrap()).unwrap();
+        mounts.mkdir("/etc", 0o755).unwrap();
+        mounts.create("/etc/resolv.conf", 0o644).unwrap();
+        mounts.create("/etc/hosts", 0o644).unwrap();
+        mounts.create("/etc/passwd", 0o644).unwrap();
+        preconfigure(&mut mounts, true);
+        assert!(mounts.stat("/etc/resolv.conf").is_some_and(|a| a.size > 0));
+        assert!(mounts.stat("/etc/hosts").is_some_and(|a| a.size > 0));
+        // Any other file the root has is the root's, empty or not.
+        assert_eq!(mounts.stat("/etc/passwd").map(|a| a.size), Some(0));
+        // One with something in it stays as it is.
+        let mut mounts = sb.build_mounts(sb.resolve_lower().unwrap()).unwrap();
+        mounts.mkdir("/etc", 0o755).unwrap();
+        mounts.create("/etc/resolv.conf", 0o644).unwrap();
+        mounts
+            .write_at("/etc/resolv.conf", 0, b"nameserver 10.0.0.1\n")
+            .unwrap();
+        preconfigure(&mut mounts, true);
+        assert_eq!(mounts.stat("/etc/resolv.conf").map(|a| a.size), Some(20));
     }
 
     #[test]
