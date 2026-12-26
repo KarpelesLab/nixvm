@@ -240,8 +240,9 @@ their syscalls in place. node runs, JIT included (`tests/nodejit.rs`).
 - **Exit criteria:** a shell script with subprocesses and pipelines runs;
   busybox job control works. Met.
 - **Open:**
-  - No core files are written (`RLIMIT_CORE` has no effect). ELF core dumps
-    are being added through snapshots (Phase 13).
+  - The guest kernel writes no core files (`RLIMIT_CORE` has no effect); a
+    failed process's core dump comes from a snapshot instead (`nixvm snapshot
+    core`, Phase 13).
   - `vfork` copies the address space for the child instead of lending it
     (deliberate).
 
@@ -523,7 +524,8 @@ run went.
     nixvm alone (`NIXVM_SYSCALL_STATS`, `NIXVM_TIMING`, the update benchmark).
   - A security review of the passthrough boundary, the syscall policy, the
     control socket and the NVIDIA proxy.
-  - A semver audit and a stable `0.1`.
+  - A semver audit. `0.1.0` is released without one, and release-plz's semver
+    check is off (`release-plz.toml`).
 
 ### Phase 13 — Snapshots, restore, migration and live update 🟡
 
@@ -543,8 +545,8 @@ VNC viewers stay connected. Details: [docs/snapshot.md](docs/snapshot.md),
   refusal half is met; coverage is not complete.
 - **Open, refused today:**
   - a seccomp user-notification listener;
-  - a `futex_waitv` or priority-inheritance futex wait, and a waiter requeued
-    onto a shared-memory futex;
+  - a futex wait requeued onto a word of an address space that is gone, or on
+    shared memory no process maps any more;
   - a GPU (virgl) and its device mappings, NVIDIA devices, and the larger
     address-space layout NVIDIA uses;
   - the sound card, the Xwayland integration (`--x11`), a second display;
@@ -557,9 +559,11 @@ VNC viewers stay connected. Details: [docs/snapshot.md](docs/snapshot.md),
   - any descriptor kind the snapshot code does not list. A clipboard or
     Wayland descriptor transfer in flight refuses too; retrying succeeds.
 - **Open, other:**
-  - Snapshot when *any* process fails, and an ELF core dump of a chosen task
-    from a snapshot (both in progress); today only PID 1's failure triggers
-    one, and a `SIGTRAP` with no debugger is not caught at the instruction.
+  - A snapshot as any process fails (`--snapshot-on-process-failure`) and an
+    ELF core dump of a process from a snapshot (`nixvm snapshot core`) are
+    there. Not held, so leaving no process snapshot: a single step or a
+    hardware watchpoint with no debugger, an embedder's system-call policy's
+    kill and a tracer's kill.
   - Pre-copy migration (memory sent while the guest runs): it needs dirty-page
     tracking on every backend. Today a migration is stop-and-copy.
   - A file restore resets host TCP connections; they survive only a same-host

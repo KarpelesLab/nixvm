@@ -50,28 +50,27 @@ also still exposes the original static-ELF runner, `run_elf`).
 
 ## Status
 
-Functional on the software-interpreter path: a real Rust syscall kernel, two
-working CPU interpreters (aarch64 and a growing x86-64), static, static-PIE, and
-**dynamically-linked** ELF loading (real `ld-musl` boots stock Alpine and loads
-large C++ programs' full shared-library graphs, e.g. node's ~15 libs),
-multi-threaded/multi-process scheduling with an SMP worker-thread pool
-(POSIX threads share one fd table, so libuv's cross-thread wakeups work), an
-in-VM network stack, and several filesystem backends — all covered by 505 tests
-(`cargo test`). **Node.js runs** — on the software interpreter *and* the
-hardware backends: `node -e …` executes real JavaScript to completion — event
-loop, `setTimeout`/`setInterval`, promises, JSON, stdio — and exits cleanly,
-including a hot loop that tiers up to V8's TurboFan JIT with concurrent
-background compilation on. Floating point is a dependency-free **soft-float**
-(bit-identical on native and wasm) that models what `f64` hardware can't:
-**true 80-bit x87** extended precision and SSE **`MXCSR` directed rounding** +
-IEEE exception flags — validated bit-for-bit against the host's native
-arithmetic and against real x87/SSE hardware via KVM. Hardware acceleration is live on both target hosts: the **HVF
-backend (macOS/arm64) runs a real Alpine userland**, and the **KVM backend
-(Linux/x86-64) runs a real statically-linked glibc binary end-to-end on real
-hardware** (long mode at ring 3, `syscall` trapped via an `LSTAR` trampoline,
-TLS via `arch_prctl`). `vcpu::select` prefers hardware and falls back to the
-interpreter, which remains the portable default and the everywhere-CI path.
-See [ROADMAP.md](ROADMAP.md) for the phased plan and what's next.
+nixvm runs real Linux userlands today: stock Alpine, Ubuntu and Python images
+and other Docker/OCI roots, with dynamically linked musl and glibc programs,
+threads, signals and job control, an in-VM network stack and several
+filesystems. Node.js runs, V8's JIT included. It is pre-1.0: the library API
+and the command line can still change.
+
+- **Hardware backends.** KVM on Linux/x86-64 and Hypervisor.framework on
+  macOS/arm64 run a matching guest on the host's CPU.
+- **Software CPUs.** [rsemu](docs/rsemu-parity.md) supplies every software CPU
+  (x86-64 and i386, AArch64, 32-bit ARM), on any host and in the browser as
+  WebAssembly. A VM picks hardware when it matches the guest and is usable,
+  else rsemu; `NIXVM_INTERP=1` forces rsemu.
+- **What is checked.** CI runs the unit tests, the guest conformance programs
+  on KVM, on rsemu and as 32-bit ARM, Alpine boots for x86-64, aarch64 and
+  armv7, and the fuzzers from a fixed seed.
+- **In progress.** Snapshots, restore and live update (what is not yet covered
+  is refused by name), Darwin guests (feature `darwin`), Docker Engine in the
+  guest, and the hardening that 1.0 needs.
+
+See [ROADMAP.md](ROADMAP.md) for each phase, what is open in it and what's
+next.
 
 ## What works today
 
@@ -79,20 +78,20 @@ See [ROADMAP.md](ROADMAP.md) for the phased plan and what's next.
 | --- | --- |
 | **Guest architectures** | AArch64 and x86-64, including [32-bit ARM](#32-bit-arm-armv7-armv6) and i386 programs |
 | **Execution backends** | KVM on Linux/x86-64 and Hypervisor.framework on entitled macOS/arm64 hosts accelerate matching guests. [rsemu](docs/rsemu-parity.md) supplies every software CPU, including WebAssembly. Set `NIXVM_INTERP=1` to force software execution. |
-| **ELF loading** | static (`ET_EXEC`), static-PIE (`ET_DYN` with `R_*_RELATIVE`/`R_*_IRELATIVE` fixups), and **dynamic linking** (`PT_INTERP` → `ld-musl`, file-backed `mmap` of `.so`s) — working; real Alpine boots on the interpreter. |
+| **ELF loading** | static (`ET_EXEC`), static-PIE (`ET_DYN` with `R_*_RELATIVE`/`R_*_IRELATIVE` fixups), and **dynamic linking** (`PT_INTERP` → the root's `ld-musl` or glibc `ld.so`, file-backed `mmap` of `.so`s); musl and glibc roots both run |
 | **Processes & threads** | `clone`/`fork`/`execve`/`wait4`/`exit(_group)`; `CLONE_VM`+`CLONE_THREAD` shared-address-space threads, which on KVM run on their own CPUs at once (TLB shootdowns, `membarrier`, `rseq` with aborts); real `futex` WAIT/WAKE parking |
-| **SMP scheduler** | a pool of `ncpus` host worker threads run guest compute in parallel; syscalls are serviced serially on the main thread (a big-kernel-lock model, `Kernel::set_ncpus`/`NIXVM_CPUS`) |
-| **Signals** | `rt_sigaction`/`rt_sigprocmask`/`kill`/`tgkill` and default-disposition delivery (terminate/ignore) — **custom handler invocation (frame push + PC redirect) is not implemented** |
-| **Filesystem** | `tmpfs` (rw in-memory), `overlay` (COW upper/lower), `passthrough` (host dir, **symlink/TOCTOU-safe** — see below), `devfs`, `procfs`, `sysfs`; a real on-disk squashfs/ext reader (`fstoolfs`, via the optional `fstool` crate) exists but isn't wired into the default mount table yet |
+| **SMP scheduler** | with more than one CPU (`NIXVM_CPUS`, `Kernel::set_ncpus`) a pool of host threads runs guest tasks in parallel and services their system calls in place, under per-subsystem locks; one CPU runs a serial scheduler. The CPU count and the memory limit can change under a running guest |
+| **Signals** | `rt_sigaction`/`rt_sigprocmask`/`kill`/`tgkill`; handlers run on signal frames for x86-64, i386, aarch64 and ARM, with alternate stacks and `SA_RESTART`; default dispositions, job-control stops and `ptrace` signal stops |
+| **Filesystem** | `tmpfs` (rw in-memory), `overlay` (COW upper/lower), `passthrough` (host dir, **symlink/TOCTOU-safe** — see below), `devfs`, `procfs`, `sysfs`; squashfs and ext4 images (feature `fstool`), as a root under a writable upper; guest-made overlay, bind and tmpfs mounts |
 | **File times and flags** | access, modification and status-change times to the nanosecond, and a birth time (`statx` `STATX_BTIME`), moved by what Linux moves them for (`relatime` access times, `O_NOATIME`, `utimensat` with `UTIME_NOW`/`UTIME_OMIT`); inode flags as `chattr`/`lsattr` set and read them, immutable and append-only enforced — so `make`, `ninja`, `rsync -a`, `cp -p`, `tar` and `find -newer` decide as on Linux ([what each filesystem holds](#file-times-birth-times-and-inode-flags)) |
-| **Networking** | in-VM AF_UNIX + AF_INET/AF_INET6 loopback (TCP stream + UDP datagram), plus **host-passthrough egress** (opt-in `NIXVM_NET=host`, native only): guest TCP/UDP to routable addresses is bridged to real host sockets, so **`apk update && apk add` work over the real internet on x86-64**. DNS via a host UDP socket + injected `/etc/resolv.conf`. `--allow-host NAME` narrows it to host names (DNS, TLS SNI, HTTP `Host`; see below). Nothing outside connects in unless a port is **published** (opt-in `-p 8080:80`, TCP, on the host's loopback unless an address is named; see below). A browser (WebSocket/pktkit) transport and a `smoltcp` NAT stack are the follow-ups. |
+| **Networking** | in-VM AF_UNIX + AF_INET/AF_INET6 loopback (TCP stream + UDP datagram), plus **host-passthrough egress** (opt-in `NIXVM_NET=host`, native only): guest TCP/UDP to routable addresses is bridged to real host sockets, so **`apk update && apk add` work over the real internet on x86-64**. DNS via a host UDP socket + injected `/etc/resolv.conf`. `--allow-host NAME` narrows it to host names (DNS, TLS SNI, HTTP `Host`; see below). Nothing outside connects in unless a port is **published** (opt-in `-p 8080:80`, TCP, on the host's loopback unless an address is named; see below). A packet tunnel whose TCP/IP state the VM owns (feature `tunnel`) carries the browser demo's network. |
 | **I/O multiplexing** | `poll`/`ppoll`/`select`/`pselect6`, `epoll_create1`/`ctl`/`wait`/`pwait2`, `eventfd2`, `timerfd_*` |
 | **File change notifications** | inotify as Linux has it: `inotifywait`, `tail -f` and file watchers see what the guest does to files on every mount (tmpfs, an image's overlay, host directories), with watch flags, queue limits and the `/proc/sys/fs/inotify` knobs. On a Linux host a watcher of a host directory such as `/work` also sees edits made outside the VM; on macOS and in the browser, the guest's own changes only. fanotify is not provided. |
 | **Recorded workloads** | `npm install` + `npm ci` and `node` running the result (`node:22-alpine`); a `pip install` that compiles C extensions (`python:3.13`); .NET `restore`/`build`/`run` with NuGet packages (`dotnet/sdk:9.0`); a Bun program with workers, `bun install` and `bun build` (`oven/bun`). Each on KVM with one CPU and with four, over host egress: `NIXVM_WORKLOAD_TESTS=1 cargo test --release --features oci,fetch,oci-net --test workloads` (not part of CI) |
 | **Docker/OCI images** | pull from any registry (Docker Hub, GHCR, Quay, GCR, a mirror; anonymous or with credentials) or load a `docker save` / OCI layout archive, flatten the layers (whiteouts, opaque dirs) and run the entrypoint as `docker run` would — no daemon. CLI, library and wasm ([details](#run-docker-images)) |
 | **GUI apps** | a built-in Wayland compositor (`--display WxH`): foot, GTK 3, weston clients and Chromium run with no compositor in the guest, and X11 apps through the root's Xwayland (`--x11`) ([details](#gui-apps-the-built-in-wayland-display)); or KMS and evdev devices (`--kms WxH`) for the guest's own weston or Xorg ([details](#gui-the-guests-own-display-server-kms-and-evdev)) |
 | **Sound** | an ALSA card (`--sound`): `/dev/snd` control, PCM and timer devices with the kernel ioctl ABI; aplay, amixer, arecord and PulseAudio play and record, heard over VNC ([details](#sound-an-alsa-card)) |
-| **Browser demo (wasm)** | working — [**live demo**](https://karpeleslab.github.io/nixvm/): `wasm32-unknown-unknown` + interpreter, built and deployed to GitHub Pages by CI on every push to `master` ([details](#try-it-in-your-browser)) |
+| **Browser demo (wasm)** | working — [**live demo**](https://karpeleslab.github.io/nixvm/): `wasm32-unknown-unknown` + rsemu's software CPU, built and deployed to GitHub Pages by CI on every push to `master` ([details](#try-it-in-your-browser)) |
 
 The syscall dispatch table in `src/kernel/mod.rs` is broad: process/thread
 lifecycle (incl. `waitid`/`clone3`/`execveat`), sessions & process groups
