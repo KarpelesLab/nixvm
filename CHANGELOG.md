@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/KarpelesLab/nixvm/compare/v0.1.0...v0.1.1) - 2026-12-26
+
+### Other
+
+- Add nixvm actions (feature actions): run a repository's GitHub Actions workflows locally, each job in a disposable VM started from an OCI image, its steps as processes of that VM through the controller
+- Fill an empty /etc/resolv.conf, /etc/hosts or /etc/hostname of a root as if the file were not there: an image made by Docker has all three empty, the places Docker mounts its own over, so a guest started from one resolved no name
+- Give a task the ids a uid_map or gid_map written by another task gives it also when the write comes in the middle of a step of its own: it was set on the stand-in the step leaves in the table and dropped with it, so the task stayed the overflow id in a namespace whose map names it root
+- Bring the README's Status section and table rows in step with what master does, and the roadmap's lines on core dumps, process-failure snapshots, the futex refusals and the 0.1 release: the Status section still described an interpreter-only project with 505 tests and no signal handlers
+- Report a task as asleep while the scheduler has it look again at what it waits for, so that top in a Darwin guest or ps in a Linux one does not count a sleeping process as running now and then
+- Have the threads of a process on a software CPU take turns a slice at a time, in the order they came, instead of racing for their address space's lock at every step
+- End a slice on several CPUs once it has had its quantum of time, also when none of its runs lasted that long, so that a task with a system call or a fault every few milliseconds does not keep the CPU it shares for seconds or minutes
+- Say in the roadmap and the README which workloads are recorded and that threads run at once on KVM
+- Record npm, pip, .NET and Bun workloads on one and four CPUs as tests gated on NIXVM_WORKLOAD_TESTS
+- Give each directory entry a position its name alone decides, so a reader that removes entries as it goes, as rm -r does, is not left with half of them
+- Have a slice end when the scheduler called the runs home after handing it out, also when its CPU's thread began it after the call and another thread called it out at the same moment
+- Run the threads of a process on their CPUs at once on KVM, calling the others out of the guest before a mapping is taken away
+- Move a task to the run queue of its new home once, when CPUs are taken away or given back or its affinity changes, so the threads of a CPU that went offline run on
+- Give each CPU's run queue its own virtual-runtime floor, so a task alone on one CPU no longer starves the highest-numbered of those sharing another
+- Return an arm64 signal handler through the vDSO's __kernel_rt_sigreturn, so that a task's first signal no longer maps a page for it where a hole had just been made
+- Name the CPU a thread runs on in its rseq area and abort the restartable sequence a preemption, a signal or membarrier interrupts
+- Have a wait find a dead child whose CPU has not let go of it yet, instead of telling its parent there is none
+- Tell the SMP scheduler of a futex wake at once, so the woken task runs on an idle CPU while its waker goes on
+- Let a task asleep in a futex wait sleep until it is woken when others run on other CPUs
+- Keep tmpfs directory lookups, listings and link counts independent of how many files the filesystem holds
+- Check that a madvise fork policy ends where a new mapping or an unmapping takes part of its range
+- Leave what a machine wrote before a process's failure out of that failure's snapshot, where what the host had not taken yet went into it too and the restored machine wrote it a second time
+
 ## [0.1.0](https://github.com/KarpelesLab/nixvm/compare/v0.0.20...v0.1.0) - 2026-12-26
 
 ### Other
