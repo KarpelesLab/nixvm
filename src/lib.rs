@@ -39,6 +39,8 @@
 //! ```
 
 pub mod abi;
+#[cfg(all(feature = "actions", unix, not(target_arch = "wasm32")))]
+pub mod actions;
 #[cfg(all(feature = "apkg", not(target_arch = "wasm32")))]
 pub mod azusa;
 #[cfg(not(target_arch = "wasm32"))]

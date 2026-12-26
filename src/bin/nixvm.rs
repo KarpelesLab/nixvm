@@ -31,6 +31,9 @@ use nixvm::kernel::egress::NameAllowlist;
 use nixvm::{Arch, Sandbox};
 
 #[cfg(any(unix, nixvm_linux))]
+#[cfg(all(feature = "actions", unix))]
+#[path = "nixvm/actions.rs"]
+mod actions;
 #[path = "nixvm/graphics.rs"]
 mod graphics;
 #[cfg(any(unix, nixvm_linux))]
@@ -360,6 +363,13 @@ fn main() -> ExitCode {
         Some("__receive-update") => live::receive(&args[1..]),
         Some("run") => cmd_run("run", &args[1..]),
         Some("pull") => cmd_pull(&args[1..]),
+        #[cfg(all(feature = "actions", unix))]
+        Some("actions") => actions::cmd_actions(&args[1..]),
+        #[cfg(not(all(feature = "actions", unix)))]
+        Some("actions") => {
+            eprintln!("nixvm actions: this nixvm was built without the `actions` feature");
+            ExitCode::FAILURE
+        }
         Some(tool @ ("convert" | "magick" | "ffprobe")) => cmd_oneshot(tool, &args[1..]),
         // `run`'s options, then the shell.
         Some("shell") => {
@@ -3089,6 +3099,7 @@ fn print_usage() {
          nixvm run ... [--no-network | --allow-host <name>...] -- <cmd>\n    \
          nixvm run ... [-p|--publish [<host ip>:][<host port>:]<guest port>]... -- <cmd>\n    \
          nixvm pull <name> [--arch <arch>]\n    \
+         nixvm actions [-l] [-j <job>]... [-e <event>] [-P <label>=<image>]... [<workflow>]...\n    \
          nixvm images\n    \
          nixvm images prune [--unused <dur>] [--layers] [--all]\n    \
          nixvm convert|magick [--timeout <dur>] [--mem <size>] [--cpus <n>]\n              \

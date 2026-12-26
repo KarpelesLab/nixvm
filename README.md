@@ -89,6 +89,7 @@ next.
 | **File change notifications** | inotify as Linux has it: `inotifywait`, `tail -f` and file watchers see what the guest does to files on every mount (tmpfs, an image's overlay, host directories), with watch flags, queue limits and the `/proc/sys/fs/inotify` knobs. On a Linux host a watcher of a host directory such as `/work` also sees edits made outside the VM; on macOS and in the browser, the guest's own changes only. fanotify is not provided. |
 | **Recorded workloads** | `npm install` + `npm ci` and `node` running the result (`node:22-alpine`); a `pip install` that compiles C extensions (`python:3.13`); .NET `restore`/`build`/`run` with NuGet packages (`dotnet/sdk:9.0`); a Bun program with workers, `bun install` and `bun build` (`oven/bun`). Each on KVM with one CPU and with four, over host egress: `NIXVM_WORKLOAD_TESTS=1 cargo test --release --features oci,fetch,oci-net --test workloads` (not part of CI) |
 | **Docker/OCI images** | pull from any registry (Docker Hub, GHCR, Quay, GCR, a mirror; anonymous or with credentials) or load a `docker save` / OCI layout archive, flatten the layers (whiteouts, opaque dirs) and run the entrypoint as `docker run` would — no daemon. CLI, library and wasm ([details](#run-docker-images)) |
+| **GitHub Actions workflows** | `nixvm actions` (feature `actions`) runs a repository's workflows locally, each job in a disposable VM from an OCI image: `needs:`, matrices, `${{ }}` expressions, `run:` steps, JavaScript and composite actions, `actions/checkout` from the working tree. No `services:`, Docker actions or reusable workflows ([details](#run-github-actions-workflows-locally)) |
 | **GUI apps** | a built-in Wayland compositor (`--display WxH`): foot, GTK 3, weston clients and Chromium run with no compositor in the guest, and X11 apps through the root's Xwayland (`--x11`) ([details](#gui-apps-the-built-in-wayland-display)); or KMS and evdev devices (`--kms WxH`) for the guest's own weston or Xorg ([details](#gui-the-guests-own-display-server-kms-and-evdev)) |
 | **Sound** | an ALSA card (`--sound`): `/dev/snd` control, PCM and timer devices with the kernel ioctl ABI; aplay, amixer, arecord and PulseAudio play and record, heard over VNC ([details](#sound-an-alsa-card)) |
 | **Browser demo (wasm)** | working — [**live demo**](https://karpeleslab.github.io/nixvm/): `wasm32-unknown-unknown` + rsemu's software CPU, built and deployed to GitHub Pages by CI on every push to `master` ([details](#try-it-in-your-browser)) |
@@ -978,6 +979,23 @@ env)` boots it on that same link. The live demo does this with
 instead fetch each request `ImagePull` names itself (through a CORS proxy)
 and feed the responses back, or hand `Terminal.from_image_archive` a
 `docker save` file the user picked.
+
+## Run GitHub Actions workflows locally
+
+`nixvm actions` runs a repository's workflows on your machine: each job in a
+disposable VM started from an OCI image, with no Docker daemon. nixvm reads
+the workflow files itself (jobs and `needs:`, matrices, `${{ }}` expressions,
+`run:` steps, JavaScript and composite actions, `actions/checkout` from your
+working tree), and a job never changes your working tree. Build with the
+`actions` feature; [docs/actions.md](docs/actions.md) says what is covered and
+what is not (services, Docker actions, reusable workflows).
+
+```sh
+cargo build --release --features actions
+target/release/nixvm actions --list          # the workflows and their jobs
+target/release/nixvm actions                 # every workflow that runs on push
+target/release/nixvm actions ci -j test      # one job, and the jobs it needs
+```
 
 ## GUI apps: the built-in Wayland display
 

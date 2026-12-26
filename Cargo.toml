@@ -89,6 +89,11 @@ fetch = ["dep:rsurl"]
 # squashfs file) on disk, and mount it read-only straight from that file. Pure
 # Rust, no C and no libc of its own: builds for the libc-free fullrust target.
 images = ["oci", "fetch"]
+# `nixvm actions`: run a repository's GitHub Actions workflows locally, each
+# job in a disposable VM started from an OCI image (src/actions;
+# docs/actions.md). Reads the workflow files itself (YAML, `${{ }}`
+# expressions, matrices); actions a step `uses:` are downloaded with `fetch`.
+actions = ["images"]
 # Guest networking over an L3 packet tunnel (src/tunnel.rs): guest sockets are
 # terminated by pktkit's userspace TCP/IP stack (`vclient`), which exchanges
 # raw IP packets with the embedder — the browser demo relays them over a

@@ -10,6 +10,7 @@ Each area says in a few lines what works, then lists what is still open. How a
 feature works and how to use it is in the [README](README.md) and in `docs/`:
 [snapshots](docs/snapshot.md), [managing a running guest](docs/control.md),
 [network](docs/network.md), [disks](docs/qcow2.md), [Docker](docs/docker.md),
+[GitHub Actions workflows](docs/actions.md),
 [graphics](docs/graphics.md), [software CPUs](docs/rsemu-parity.md),
 [Darwin guests](docs/darwin.md) and the
 [update benchmark](docs/update-benchmark.md).
@@ -57,6 +58,7 @@ guest. This is the [gVisor](https://gvisor.dev/) model, implemented in Rust.
 | `kernel` | The syscall engine: tasks and the scheduler, signals, descriptors, IPC, sockets and egress, namespaces, cgroups, ptrace, seccomp, device nodes (KMS, evdev, ALSA, DRM render node, NVIDIA), snapshot capture and restore. |
 | `snapshot` | The snapshot container, its records, and reports read without restoring. |
 | `image`, `oci` | Root images: OCI registry pulls, `docker save` and OCI layout archives, layer flattening, the on-disk cache. |
+| `actions` | `nixvm actions`: GitHub Actions workflow files read (YAML, `${{ }}` expressions, matrices) and their jobs run, each in a VM from an OCI image, steps as processes of it through the control interface. |
 | `sandbox`, `vm` | `Sandbox` (run one command), `Vm` (a guest the embedder drives), the control socket, restore. |
 | `display`, `console`, `vnc`, `gpu` | The built-in Wayland compositor, the console interface (screen, input, clipboard, sound), the VNC server, the virgl renderer. |
 | `tunnel` | Guest sockets over a packet tunnel (pktkit's userspace TCP/IP). |

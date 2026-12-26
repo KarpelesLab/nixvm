@@ -65,6 +65,14 @@ jobs:
       - name: Clippy (root images from registries, warnings denied)
         run: cargo clippy --all-targets --features images -- -D warnings
 
+      - name: Clippy (GitHub Actions workflows, warnings denied)
+        run: cargo clippy --all-targets --features actions -- -D warnings
+
+      # The workflow reader on its own: YAML, expressions, matrices, the
+      # commands steps write. No VM, no network.
+      - name: Test (GitHub Actions workflows, offline parts)
+        run: 'cargo test --features actions --lib -- actions::'
+
       - name: Clippy (AzusaOS /pkg/main through apkg, warnings denied)
         run: cargo clippy --all-targets --features apkg -- -D warnings
 
@@ -267,6 +275,18 @@ jobs:
           NIXVM_OCI_TESTS=1 cargo test --features oci,fetch,oci-net --test oci_images --test snapshot_fs -- --nocapture 2>&1 | tee oci.log
           if grep -q 'skipping' oci.log; then
             echo '::error::the image pull tests skipped themselves'
+            exit 1
+          fi
+
+      # `nixvm actions`: workflows run in VMs started from the official
+      # Alpine image — steps, a matrix, `needs:`, a composite action.
+      - name: Run GitHub Actions workflows
+        if: matrix.backend == 'kvm'
+        run: |
+          set -o pipefail
+          NIXVM_OCI_TESTS=1 cargo test --features actions --test actions -- --nocapture 2>&1 | tee actions.log
+          if grep -q 'skipping' actions.log; then
+            echo '::error::the workflow tests skipped themselves'
             exit 1
           fi
 
@@ -563,9 +583,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       # `--all-features` is avoided (wasm/hvf/kvm don't build on a host doc run);
-      # `fstool`, `oci,fetch`, `images`, `apkg` cover the optional modules with public docs.
-      - name: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg
-        run: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg
+      # `fstool`, `oci,fetch`, `images`, `apkg`, `actions` cover the optional modules with public docs.
+      - name: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg,actions
+        run: cargo doc --no-deps --features fstool,oci,fetch,oci-net,images,apkg,actions
 
   # `rust-version` in Cargo.toml is what `cargo install` and embedders are
   # told nixvm builds with: check the library and the binaries with exactly
