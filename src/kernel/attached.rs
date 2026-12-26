@@ -396,7 +396,7 @@ impl Kernel {
         {
             let state = match p.run {
                 RunState::Running if p.frozen => "frozen",
-                RunState::Running if p.parked || p.blocked_step => "sleeping",
+                RunState::Running if p.asleep() => "sleeping",
                 RunState::Running => "runnable",
                 RunState::Stopped(_) => "stopped",
                 RunState::Traced => "traced",

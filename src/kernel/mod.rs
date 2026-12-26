@@ -1013,6 +1013,18 @@ impl ProcInfo {
         }
     }
 
+    /// Asleep in a call, to whoever asks for its state (`/proc`, a Darwin
+    /// `thread_info` or `sysctl`): parked, or not back from the call it was
+    /// parked in. The serial scheduler has every sleeper look again at what
+    /// it waits for once a quantum ([`RECHECK_NS`]) by unparking it, and a
+    /// sleeper with more virtual runtime than the task that is running only
+    /// has its look, and is parked again, once that one stops: until then
+    /// it read as running, though it never left its call, and `top` in a
+    /// guest counted every sleeping process as running now and then.
+    fn asleep(&self) -> bool {
+        self.parked || self.blocked_step
+    }
+
     /// Asleep in a futex wait that only a wake ends: parked on the word (or
     /// on `futex_waitv`'s), not woken, and no timeout or timer of its own
     /// due at `now`. Whatever else has to get it going — a signal, its
@@ -21220,6 +21232,46 @@ mod tests {
         sh.rechecked_at = poll::now_ns() - RECHECK_NS;
         sh.pick_serial_runnable();
         assert!(!sh.procs[2].as_ref().unwrap().info.parked);
+    }
+
+    /// A sleeper that the quantum's recheck has look again at what it waits
+    /// for reads as asleep all the while, to `/proc` here. It is unparked
+    /// for the look, which it has after the tasks with less virtual runtime
+    /// than its own: one of those reading its state first (a `top`, a
+    /// `ps`) found it running, though it never left its call.
+    #[test]
+    fn a_sleeper_having_another_look_reads_as_asleep() {
+        let (mut k, _mem, _v, mut cx) = setup();
+        let sh = k.shared.get_mut().unwrap();
+        sh.procs.clear();
+        // The task that reads, and one asleep in a call that has run for
+        // longer.
+        for (pid, asleep, vruntime) in [(1, false, 0), (2, true, 1_000_000)] {
+            let info = ProcInfo {
+                pid,
+                tgid: pid,
+                run: RunState::Running,
+                parked: asleep,
+                blocked_step: asleep,
+                vruntime,
+                ..ProcInfo::default()
+            };
+            sh.procs.push(Some(Process {
+                vcpu: Some(Box::new(DummyVcpu)),
+                info,
+            }));
+        }
+        sh.rechecked_at = poll::now_ns() - RECHECK_NS;
+        assert_eq!(sh.pick_serial_runnable(), Some(0), "the reader runs first");
+        assert!(
+            !sh.procs[1].as_ref().unwrap().info.parked,
+            "the sleeper is to look again"
+        );
+        // (The running task is out of the table for its slice.)
+        cx.cur = sh.procs[0].take().unwrap().info;
+        let tasks = k.visible_tasks(&cx, None, None).unwrap();
+        let sleeper = tasks.iter().find(|t| t.pid == 2).expect("it is listed");
+        assert_eq!(sleeper.state, 'S');
     }
 
     /// `/dev/tty` is the controlling terminal: the console (with working

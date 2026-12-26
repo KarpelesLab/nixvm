@@ -105,7 +105,7 @@ impl ThreadFacts {
             cpu_ns: t.cpu_ns,
             state: if suspended > 0 {
                 TH_STATE_STOPPED
-            } else if t.parked {
+            } else if t.asleep() {
                 TH_STATE_WAITING
             } else {
                 TH_STATE_RUNNING

@@ -739,8 +739,8 @@ impl Kernel {
                 cmdline: info.cmdline.clone(),
                 state: match info.run {
                     // A killable wait (TASK_KILLABLE) reads as D, as Linux shows it.
-                    RunState::Running if info.parked && info.seccomp.killable_wait() => 'D',
-                    RunState::Running if info.parked => 'S',
+                    RunState::Running if info.asleep() && info.seccomp.killable_wait() => 'D',
+                    RunState::Running if info.asleep() => 'S',
                     RunState::Running => 'R',
                     RunState::Stopped(_) => 'T',
                     RunState::Traced => 't',
@@ -754,7 +754,7 @@ impl Kernel {
                 sandbox: sandbox_of(info),
                 syscall: if !traceable {
                     String::new()
-                } else if info.parked || info.run != RunState::Running {
+                } else if info.asleep() || info.run != RunState::Running {
                     syscall_line(info)
                 } else {
                     "running\n".to_string()

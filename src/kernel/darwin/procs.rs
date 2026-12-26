@@ -246,7 +246,7 @@ impl Kernel {
             let started = Self::darwin_boot_time() + born;
             let (state, xstatus) = match info.run {
                 _ if info.pid == cx.cur.pid => (State::Run, 0),
-                RunState::Running if info.parked => (State::Sleep, 0),
+                RunState::Running if info.asleep() => (State::Sleep, 0),
                 RunState::Running => (State::Run, 0),
                 RunState::Stopped(_) | RunState::Traced => (State::Stop, 0),
                 RunState::Zombie(cause) => (State::Zombie, cause.wait_status()),
