@@ -803,8 +803,10 @@ impl Kernel {
     }
 
     /// `uid_map`/`gid_map`: record the map, then give every task in the namespace
-    /// the ids it now has. It was showing the overflow id until now.
-    fn write_id_map(
+    /// the ids it now has. It was showing the overflow id until now. (One in
+    /// the middle of a step of its own takes them as the step ends: see
+    /// `Kernel::smp_service_step`.)
+    pub(super) fn write_id_map(
         &self,
         sh: &mut Shared,
         cx: &mut ServiceCtx,

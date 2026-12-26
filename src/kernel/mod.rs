@@ -5940,17 +5940,18 @@ impl Kernel {
                 cx.cur.rt_queue.iter().map(|(&s, q)| (s, q.len())).collect();
             let link = cx.cur.ptrace.as_ref().map(|t| t.link());
             let timers = cx.cur.ptimers.clone();
+            let creds = cx.cur.creds;
             (
                 proc,
                 cx,
                 (pending, synced),
                 ppid,
                 frozen,
-                (cpu, link, timers),
+                (cpu, link, timers, creds),
                 rt_lens,
             )
         };
-        let (out_cpu, out_link, out_timers) = out_cpu;
+        let (out_cpu, out_link, out_timers, out_creds) = out_cpu;
         if cx.cur.alarm_deadline.is_some() || !cx.cur.ptimers.is_empty() {
             fire_timers_if_due(&mut cx.cur, poll::now_ns());
         }
@@ -6048,6 +6049,27 @@ impl Kernel {
                     cx.cur.cg_scale = stand_in.info.cg_scale;
                     cx.cur.throttled_until = stand_in.info.throttled_until;
                     cx.cur.memcg = stand_in.info.memcg;
+                }
+                // Another task wrote its user namespace's `uid_map` or
+                // `gid_map` meanwhile, which gives every task there the ids
+                // it now has (`Kernel::write_id_map`): they are this task's
+                // too. Left on the stand-in, it went on as the overflow id
+                // in a namespace whose map names it root. (Not one that left
+                // that namespace in this very step.)
+                if cx.cur.ns.user == stand_in.info.ns.user {
+                    let (was, now, mine) = (out_creds, stand_in.info.creds, &mut cx.cur.creds);
+                    if (now.ruid, now.euid, now.suid, now.fsuid)
+                        != (was.ruid, was.euid, was.suid, was.fsuid)
+                    {
+                        (mine.ruid, mine.euid, mine.suid, mine.fsuid) =
+                            (now.ruid, now.euid, now.suid, now.fsuid);
+                    }
+                    if (now.rgid, now.egid, now.sgid, now.fsgid)
+                        != (was.rgid, was.egid, was.sgid, was.fsgid)
+                    {
+                        (mine.rgid, mine.egid, mine.sgid, mine.fsgid) =
+                            (now.rgid, now.egid, now.sgid, now.fsgid);
+                    }
                 }
                 // So did its scheduling attributes (another task's
                 // `sched_setscheduler`, `setpriority` or `sched_setaffinity`).
@@ -21272,6 +21294,110 @@ mod tests {
         let tasks = k.visible_tasks(&cx, None, None).unwrap();
         let sleeper = tasks.iter().find(|t| t.pid == 2).expect("it is listed");
         assert_eq!(sleeper.state, 'S');
+    }
+
+    /// A user namespace's map written while a task of the namespace is in a
+    /// step of its own gives that task its ids all the same. The writer
+    /// finds the task's stand-in in the table then, and what it set there
+    /// went with the stand-in as the step ended: the task stayed the
+    /// overflow id, and a child whose parent had just mapped it as root
+    /// read its uid as 65534 (`userns_caps` on several CPUs, now and then).
+    #[test]
+    fn ids_a_map_gives_a_task_in_the_middle_of_a_step_are_its_own() {
+        /// Its system call waits in the kernel's hands until told to go on.
+        struct Held {
+            began: mpsc::Sender<()>,
+            go_on: mpsc::Receiver<()>,
+        }
+        impl Vcpu for Held {
+            fn run(&mut self, _m: &mut GuestMemory) -> Result<Exit, VcpuError> {
+                unreachable!()
+            }
+            fn syscall_nr(&self) -> u64 {
+                // (Told so by the sender going away: no later look waits.)
+                if self.began.send(()).is_ok() {
+                    let _ = self.go_on.recv();
+                }
+                NR_GETPID
+            }
+            fn syscall_args(&self) -> [u64; 6] {
+                [0; 6]
+            }
+            fn set_syscall_ret(&mut self, _v: u64) {}
+            fn reg(&self, _i: usize) -> u64 {
+                0
+            }
+            fn set_reg(&mut self, _i: usize, _v: u64) {}
+            fn pc(&self) -> u64 {
+                0
+            }
+            fn set_pc(&mut self, _v: u64) {}
+            fn sp(&self) -> u64 {
+                0
+            }
+            fn set_sp(&mut self, _v: u64) {}
+            fn set_tls(&mut self, _v: u64) {}
+            fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
+                unreachable!()
+            }
+            fn reset(&mut self, _e: u64, _s: u64) {}
+        }
+        const NS: u32 = 1;
+        let ids = |k: &Kernel| {
+            let sh = k.shared.lock().unwrap();
+            let c = sh.procs[0].as_ref().unwrap().info.creds;
+            [
+                c.ruid, c.euid, c.suid, c.fsuid, c.rgid, c.egid, c.sgid, c.fsgid,
+            ]
+        };
+        let (began, in_step) = mpsc::channel();
+        let (go_on, held) = mpsc::channel();
+        let mut k = kernel_only();
+        k.boot(
+            Box::new(Held { began, go_on: held }),
+            GuestMemory::new(0x1_0000, 64 * PAGE),
+        );
+        // The task, root so far, is alone in a user namespace of its own
+        // that nobody has written a map for.
+        let mut info = {
+            let sh = k.shared.get_mut().unwrap();
+            std::mem::take(&mut sh.procs[0].as_mut().unwrap().info)
+        };
+        k.enter_user_namespace(&mut info, NS, 0).unwrap();
+        info.ns.user = NS;
+        let (mut vcpu, serial, space) = {
+            let sh = k.shared.get_mut().unwrap();
+            let space = Arc::clone(&sh.spaces[0]);
+            let p = sh.procs[0].as_mut().unwrap();
+            p.info = info;
+            (p.vcpu.take().unwrap(), p.info.serial, space)
+        };
+        assert_eq!(ids(&k), [userns::OVERFLOW_ID; 8]);
+        let k = &k;
+        std::thread::scope(|s| {
+            let step = s.spawn(|| {
+                let mut mem = space.lock().unwrap();
+                let start = crate::clock::now_monotonic().as_nanos();
+                k.smp_service_step(0, serial, Exit::Syscall, vcpu.as_mut(), &mut mem, start)
+            });
+            in_step
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the step reads its system call");
+            // Root of the namespace above maps the task's ids as root's.
+            let mut writer = ServiceCtx::default();
+            (writer.cur.pid, writer.cur.tgid) = (2, 2);
+            writer.cur.caps = caps::CapSets::full();
+            {
+                let mut sh = k.shared.lock().unwrap();
+                for kind in [userns::IdKind::Uid, userns::IdKind::Gid] {
+                    k.write_id_map(&mut sh, &mut writer, NS, kind, "0 0 1")
+                        .unwrap();
+                }
+            }
+            drop(go_on);
+            assert!(matches!(step.join().unwrap(), SliceStep::Continue));
+        });
+        assert_eq!(ids(k), [0; 8]);
     }
 
     /// `/dev/tty` is the controlling terminal: the console (with working
