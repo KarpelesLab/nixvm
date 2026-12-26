@@ -1704,6 +1704,63 @@ enum StallAction {
     Deadlock,
 }
 
+/// Whose turn it is among the tasks of one address space whose vcpus hold
+/// its lock for a whole run ([`Vcpu::needs_locked_run`]: a software CPU).
+/// Only one of them runs at a time, whatever CPUs they are on, and each has
+/// its turn for a slice, in the order they came for it ([`Turn::take`]).
+///
+/// They used to take the space's lock for each step instead (a run, then
+/// the service of what ended it) and stand in line for it again for the
+/// next, so who went on was the host's mutex's choice, made thousands of
+/// times a second, and no mutex chooses by how long each has had. Where it
+/// passes the lock on (macOS), a thread with short steps (filling memory,
+/// a fault a page) had one of them for each of the others' long ones
+/// (computing, milliseconds a run) and was hundreds of times slower for
+/// it, and one coming for the lock anew waited seconds for a single
+/// system call; where whoever asks first has it (Linux's futex), the
+/// thread with short steps kept it and the others stood still.
+#[derive(Default)]
+struct Turn {
+    /// The number the next to come gets, and the number whose turn it is.
+    line: Mutex<(u64, u64)>,
+    /// Told when a turn is over.
+    over: Condvar,
+}
+
+impl Turn {
+    /// Wait for the turn, behind those who came for it before; it lasts
+    /// until what this returns is dropped. (The CPU's thread waits here
+    /// with nothing held: the one whose turn it is never waits for it.)
+    fn take(&self) -> TurnTaken<'_> {
+        let mut line = self.line.lock().unwrap_or_else(PoisonError::into_inner);
+        let mine = line.0;
+        line.0 += 1;
+        while line.1 != mine {
+            line = self.over.wait(line).unwrap_or_else(PoisonError::into_inner);
+        }
+        TurnTaken(self)
+    }
+
+    /// How many wait for the turn behind the one who has it.
+    #[cfg(test)]
+    fn waiting(&self) -> u64 {
+        let line = self.line.lock().unwrap();
+        (line.0 - line.1).saturating_sub(1)
+    }
+}
+
+/// A turn, until it is dropped (see [`Turn::take`]).
+struct TurnTaken<'a>(&'a Turn);
+
+impl Drop for TurnTaken<'_> {
+    fn drop(&mut self) {
+        let mut line = self.0.line.lock().unwrap_or_else(PoisonError::into_inner);
+        line.1 += 1;
+        drop(line);
+        self.0.over.notify_all();
+    }
+}
+
 /// One SMP worker's slice: run the guest lockless (KVM) or under the memory
 /// lock (interpreter) to its next exit, then service that exit **in place** —
 /// acquire the big kernel lock and call [`Kernel::smp_service_step`] — and, as
@@ -1721,6 +1778,11 @@ enum StallAction {
 /// lock cycle. (Holding the memory lock across the kernel lock, rather than the
 /// reverse, keeps a long interpreter run in one address space from stalling
 /// syscall servicing for every *other* address space.)
+///
+/// A task whose vcpu holds the memory lock for its whole run has the slice
+/// as its `turn` among the tasks of its address space (see [`Turn`]), and
+/// takes no lock before the turn is its own.
+#[allow(clippy::too_many_arguments)]
 fn run_slice_smp(
     kernel: &Kernel,
     slice_cap: u32,
@@ -1729,7 +1791,13 @@ fn run_slice_smp(
     mut vcpu: Box<dyn Vcpu>,
     space: &Arc<Mutex<GuestMemory>>,
     homeward: u64,
+    turn: Option<&Turn>,
 ) -> (usize, Box<dyn Vcpu>, SliceOutcome) {
+    // Its first step is charged from here, the wait for its turn included
+    // (as the wait for the space's lock was): the task has its CPU all that
+    // while, and whatever shares the CPU with it waits as long.
+    let mut first_step = Some(crate::clock::now_monotonic().as_nanos());
+    let _turn = turn.map(Turn::take);
     let mut count: u32 = 0;
     let mut progressed = false;
     // Exits this slice resumed the task from that weren't system calls, and
@@ -1792,7 +1860,9 @@ fn run_slice_smp(
             return (i, vcpu, SliceOutcome::Ended);
         }
         // Step start, for CPU-time accounting (charged in `smp_service_step`).
-        let step_start = crate::clock::now_monotonic().as_nanos();
+        let step_start = first_step
+            .take()
+            .unwrap_or_else(|| crate::clock::now_monotonic().as_nanos());
         // ---- run phase: no kernel lock held ----
         // Interpreter reads/writes guest memory *through* GuestMemory, so it must
         // hold the memory lock for the whole run. KVM executes against the mapped
@@ -5123,10 +5193,18 @@ impl Kernel {
     fn schedule_smp_pool(&self) -> Result<i32, VcpuError> {
         // Work handed to a worker: run a slice for the task in this slot (by
         // its serial) with this vcpu on this address space, handed out at
-        // this count of the scheduler's calls home (`Kernel::homeward`).
-        // `Stop` drains the pool at shutdown.
+        // this count of the scheduler's calls home (`Kernel::homeward`), as
+        // its turn among the tasks of the space if they take turns (see
+        // [`Turn`]). `Stop` drains the pool at shutdown.
         enum Work {
-            Run(usize, u64, Box<dyn Vcpu>, Arc<Mutex<GuestMemory>>, u64),
+            Run(
+                usize,
+                u64,
+                Box<dyn Vcpu>,
+                Arc<Mutex<GuestMemory>>,
+                u64,
+                Option<Arc<Turn>>,
+            ),
             Stop,
         }
         // What a worker hands back: its slice's end, or that it panicked
@@ -5188,14 +5266,21 @@ impl Kernel {
                         };
                         match work {
                             Work::Stop => break,
-                            Work::Run(id, serial, vcpu, space, homeward) => {
+                            Work::Run(id, serial, vcpu, space, homeward, turn) => {
                                 // A panic here ends the run with an error
                                 // rather than this thread: the scheduler still
                                 // hears of the slice, so it never waits for
                                 // it forever (issue #31).
                                 let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
                                     let mut done = run_slice_smp(
-                                        kernel, slice_cap, id, serial, vcpu, &space, homeward,
+                                        kernel,
+                                        slice_cap,
+                                        id,
+                                        serial,
+                                        vcpu,
+                                        &space,
+                                        homeward,
+                                        turn.as_deref(),
                                     );
                                     // Back to the scheduler, maybe to another
                                     // worker next: its registers come home first.
@@ -5242,14 +5327,18 @@ impl Kernel {
             })));
 
             // Route a run to its worker (see `ProcInfo::home_cpu`).
-            let push_run = |w: usize, i: usize, serial: u64, vcpu, space| {
+            let push_run = |w: usize, i: usize, serial: u64, vcpu, space, turn| {
                 let homeward = self.homeward.load(Ordering::SeqCst);
                 let (lock, cv) = &*queues[w];
                 lock.lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push_back(Work::Run(i, serial, vcpu, space, homeward));
+                    .push_back(Work::Run(i, serial, vcpu, space, homeward, turn));
                 cv.notify_one();
             };
+            // The turn of each address space whose tasks take turns, by the
+            // space's place in [`Shared::spaces`] (a place taken again by a
+            // later space is that one's then: nobody is left of the first).
+            let mut turns: BTreeMap<usize, Arc<Turn>> = BTreeMap::new();
             // The workers running a slice now. One at a time each, so the
             // tasks that share a CPU are picked by virtual runtime, not
             // queued in turn.
@@ -5389,12 +5478,18 @@ impl Kernel {
                             if let Some(d) = dispatched.get_mut(&i) {
                                 d.kick = p.info.kick.clone();
                             }
-                            batch.push((w, i, p.info.serial, vcpu, space));
+                            // On a vcpu that holds its space's lock for a
+                            // whole run, the slice is its turn among the
+                            // space's tasks.
+                            let turn = vcpu
+                                .needs_locked_run()
+                                .then(|| Arc::clone(turns.entry(mm).or_default()));
+                            batch.push((w, i, p.info.serial, vcpu, space, turn));
                         }
                         batch
                     };
-                    for (w, i, serial, vcpu, space) in dispatch {
-                        push_run(w, i, serial, vcpu, space);
+                    for (w, i, serial, vcpu, space, turn) in dispatch {
+                        push_run(w, i, serial, vcpu, space, turn);
                         inflight += 1;
                     }
 
@@ -16815,7 +16910,8 @@ mod tests {
             })
         };
         // The CPU's thread begins the slice only now.
-        let (_, _vcpu, outcome) = run_slice_smp(&k, 1024, 0, serial, vcpu, &space, handed_out);
+        let (_, _vcpu, outcome) =
+            run_slice_smp(&k, 1024, 0, serial, vcpu, &space, handed_out, None);
         other.join().unwrap();
         assert_eq!(
             runs.load(Ordering::SeqCst),
@@ -16902,7 +16998,8 @@ mod tests {
                 (p.vcpu.take().unwrap(), p.info.serial, space)
             };
             let handed_out = k.homeward.load(Ordering::SeqCst);
-            let (_, _vcpu, outcome) = run_slice_smp(&k, 1024, 0, serial, vcpu, &space, handed_out);
+            let (_, _vcpu, outcome) =
+                run_slice_smp(&k, 1024, 0, serial, vcpu, &space, handed_out, None);
             assert!(matches!(outcome, SliceOutcome::Preempted));
             // (Eight naps are a quantum; a slow host only makes them longer.)
             let runs = runs.load(Ordering::SeqCst);
@@ -16911,6 +17008,131 @@ mod tests {
                 "fault={fault}: the slice went on for {runs} runs"
             );
         }
+    }
+
+    /// The threads of a process on a software CPU, which holds their
+    /// address space's lock for a whole run, have their turns in the order
+    /// they came for them, each for a slice: one that comes back for its
+    /// next slice at once stands behind those who waited through its last.
+    /// (They took the lock for each step instead, and stood in line for it
+    /// again at once: the thread that had it mostly had it next as well,
+    /// or mostly didn't, as the host's mutex chose.)
+    #[test]
+    fn threads_on_a_software_cpu_take_turns_in_the_order_they_came() {
+        /// Every run ends in `getpid`, and says in `ran` whose it was. The
+        /// first run of the one with `held` tells `began` and lasts until
+        /// `held` says to go on.
+        struct Told {
+            id: usize,
+            ran: Arc<Mutex<Vec<usize>>>,
+            began: Option<mpsc::Sender<()>>,
+            held: Option<mpsc::Receiver<()>>,
+        }
+        impl Vcpu for Told {
+            fn run(&mut self, _m: &mut GuestMemory) -> Result<Exit, VcpuError> {
+                if let (Some(began), Some(held)) = (self.began.take(), self.held.take()) {
+                    began.send(()).unwrap();
+                    held.recv().unwrap();
+                }
+                self.ran.lock().unwrap().push(self.id);
+                Ok(Exit::Syscall)
+            }
+            fn syscall_nr(&self) -> u64 {
+                NR_GETPID
+            }
+            fn syscall_args(&self) -> [u64; 6] {
+                [0; 6]
+            }
+            fn set_syscall_ret(&mut self, _v: u64) {}
+            fn reg(&self, _i: usize) -> u64 {
+                0
+            }
+            fn set_reg(&mut self, _i: usize, _v: u64) {}
+            fn pc(&self) -> u64 {
+                0
+            }
+            fn set_pc(&mut self, _v: u64) {}
+            fn sp(&self) -> u64 {
+                0
+            }
+            fn set_sp(&mut self, _v: u64) {}
+            fn set_tls(&mut self, _v: u64) {}
+            fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
+                unreachable!()
+            }
+            fn reset(&mut self, _e: u64, _s: u64) {}
+        }
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let (began, in_first_run) = mpsc::channel();
+        let (go_on, held) = mpsc::channel();
+        let told = |id, began, held| -> Box<dyn Vcpu> {
+            Box::new(Told {
+                id,
+                ran: Arc::clone(&ran),
+                began,
+                held,
+            })
+        };
+        let mut k = kernel_only();
+        k.boot(
+            told(0, Some(began), Some(held)),
+            GuestMemory::new(0x1_0000, 64 * PAGE),
+        );
+        // Two more threads of the process: its address space, fd table and
+        // working directory are theirs too.
+        {
+            let sh = k.shared.get_mut().unwrap();
+            let first = sh.procs[0].as_ref().unwrap().info.clone();
+            for (id, pid) in [(1, first.pid + 1), (2, first.pid + 2)] {
+                let mut info = first.clone();
+                info.pid = pid;
+                info.serial = next_task_serial();
+                sh.procs.push(Some(Process {
+                    vcpu: Some(told(id, None, None)),
+                    info,
+                }));
+            }
+        }
+        let k = &k;
+        let turn = &Turn::default();
+        // A slice of task `i`, of four system calls (or as many as there
+        // was time for).
+        let slice = move |i: usize| {
+            let (vcpu, serial, space) = {
+                let mut sh = k.shared.lock().unwrap();
+                let space = Arc::clone(&sh.spaces[0]);
+                let p = sh.procs[i].as_mut().unwrap();
+                (p.vcpu.take().unwrap(), p.info.serial, space)
+            };
+            let handed_out = k.homeward.load(Ordering::SeqCst);
+            let (_, vcpu, outcome) =
+                run_slice_smp(k, 4, i, serial, vcpu, &space, handed_out, Some(turn));
+            assert!(matches!(outcome, SliceOutcome::Preempted));
+            k.shared.lock().unwrap().procs[i].as_mut().unwrap().vcpu = Some(vcpu);
+        };
+        let waiting = |n: u64| {
+            while turn.waiting() != n {
+                std::thread::yield_now();
+            }
+        };
+        std::thread::scope(|s| {
+            // The first has its turn, and comes for another when it is over.
+            s.spawn(move || {
+                slice(0);
+                slice(0);
+            });
+            in_first_run.recv().unwrap();
+            // The others come meanwhile, one after the other.
+            s.spawn(move || slice(1));
+            waiting(1);
+            s.spawn(move || slice(2));
+            waiting(2);
+            go_on.send(()).unwrap();
+        });
+        // Whose runs they were, turn by turn.
+        let mut turns = ran.lock().unwrap().clone();
+        turns.dedup();
+        assert_eq!(turns, [0, 1, 2, 0]);
     }
 
     /// Likewise a task that only ever faults, on faults the pager resumes
