@@ -72,6 +72,7 @@ const PROGRAMS: &[&str] = &[
     "cpu_timers",
     "trailing_slash",
     "empty_path",
+    "dotdot",
     "script_name",
     "dac",
     "smp_traps",

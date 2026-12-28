@@ -8436,7 +8436,7 @@ impl Kernel {
                     None => return err(Errno::EBADF),
                 }
             }
-            self.resolve_path(cx, dirfd, &rel)
+            self.resolve_path(&mut self.vfs_for(cx), cx, dirfd, &rel)
         };
         // An i386 or ARM caller's arrays hold 32-bit pointers
         // (`compat_sys_execve`).
@@ -11657,7 +11657,7 @@ impl Kernel {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let new_abs = self.resolve_path(cx, newdirfd, &nrel);
+        let new_abs = self.resolve_path(vfs, cx, newdirfd, &nrel);
         if Self::trailing_slash(&nrel) {
             return Self::create_with_slash(vfs, &new_abs);
         }
@@ -12869,7 +12869,7 @@ impl Kernel {
         if had_slash && flags & O_CREAT != 0 {
             return err(Errno::EISDIR);
         }
-        let resolved = self.resolve_path(cx, dirfd, rel);
+        let resolved = self.resolve_path(vfs, cx, dirfd, rel);
         // O_TMPFILE (the __O_TMPFILE bit, same on both arches): an unnamed file
         // in the directory `rel` names (see `orphan.rs`).
         const O_TMPFILE: u64 = 0o20000000;
@@ -13957,7 +13957,7 @@ impl Kernel {
         if rel.is_empty() {
             return err(Errno::ENOENT);
         }
-        let abs = match self.follow_or_eloop(vfs, cx, &self.resolve_path(cx, AT_FDCWD, &rel)) {
+        let abs = match self.resolve_followed(vfs, cx, &rel) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -13990,13 +13990,13 @@ impl Kernel {
     }
 
     /// Resolve a possibly-relative guest path to an absolute, normalized path.
+    /// A `..` in it is the parent of the directory the lookup reached
+    /// ([`MountTable::resolve_dotdot`]).
     #[allow(clippy::unused_self)]
-    fn resolve_path(&self, cx: &ServiceCtx, dirfd: i64, p: &str) -> String {
-        let root = cx.cur.root.as_str();
-        if p.starts_with('/') {
-            return Self::under_root(root, &path::normalize(p));
-        }
-        let base = if dirfd == AT_FDCWD {
+    fn resolve_path(&self, vfs: &mut MountTable, cx: &ServiceCtx, dirfd: i64, p: &str) -> String {
+        let base = if p.starts_with('/') {
+            String::new()
+        } else if dirfd == AT_FDCWD {
             cx.cur.cwd.clone()
         } else {
             match cx.cur.fds.get(dirfd as i32) {
@@ -14004,15 +14004,26 @@ impl Kernel {
                 _ => cx.cur.cwd.clone(),
             }
         };
-        if root == "/" {
-            return path::normalize(&format!("{base}/{p}"));
+        if p.split('/').any(|c| c == "..") {
+            return vfs.resolve_dotdot(&base, p);
         }
-        // `..` is worked out below the root, so it can't climb out of it. A base
-        // outside the root (a cwd from before `chroot`) keeps resolving where it is.
-        match Self::strip_root(root, &base) {
-            Some(inside) => Self::under_root(root, &path::normalize(&format!("{inside}/{p}"))),
-            None => path::normalize(&format!("{base}/{p}")),
+        if p.starts_with('/') {
+            Self::under_root(&cx.cur.root, &path::normalize(p))
+        } else {
+            path::normalize(&format!("{base}/{p}"))
         }
+    }
+
+    /// [`Self::resolve_path`] from the cwd, then the last component's
+    /// symlinks followed ([`Self::follow_or_eloop`]).
+    fn resolve_followed(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        p: &str,
+    ) -> Result<String, i64> {
+        let abs = self.resolve_path(vfs, cx, AT_FDCWD, p);
+        self.follow_or_eloop(vfs, cx, &abs)
     }
 
     /// What an empty path with `AT_EMPTY_PATH` names: `dirfd`'s file, or the
@@ -14114,8 +14125,8 @@ impl Kernel {
             return None; // abstract, which isn't a file
         }
         let path = read_path(mem, ptr + SUN_PATH_OFFSET)?;
-        let abs = self.resolve_path(cx, AT_FDCWD, &path);
         let mut vfs = self.vfs_for(cx);
+        let abs = self.resolve_path(&mut vfs, cx, AT_FDCWD, &path);
         let missing = vfs.stat(&abs).is_none();
         Some((vfs.identity(&abs), missing))
     }
@@ -14152,8 +14163,8 @@ impl Kernel {
         let Ok(path) = std::str::from_utf8(&raw[..end]) else {
             return Ok(None);
         };
-        let abs = self.resolve_path(cx, AT_FDCWD, path);
         let mut vfs = self.vfs_for(cx);
+        let abs = self.resolve_path(&mut vfs, cx, AT_FDCWD, path);
         if vfs.stat(&abs).is_some() {
             return Err(err(Errno::EADDRINUSE));
         }
@@ -14273,7 +14284,7 @@ impl Kernel {
         follow: bool,
     ) -> Result<String, i64> {
         let dir = Self::trailing_slash(rel) || rel == "." || rel.ends_with("/.");
-        let abs = self.resolve_path(cx, dirfd, rel);
+        let abs = self.resolve_path(vfs, cx, dirfd, rel);
         if !follow && !dir {
             return Ok(abs);
         }
@@ -14294,7 +14305,7 @@ impl Kernel {
 
     /// Resolve an `execve` target: absolute-ize, then follow symlinks.
     fn resolve_exec(&self, vfs: &mut MountTable, cx: &mut ServiceCtx, p: &str) -> Option<String> {
-        let abs = self.resolve_path(cx, AT_FDCWD, p);
+        let abs = self.resolve_path(vfs, cx, AT_FDCWD, p);
         // Use the current descriptor table even immediately after fork
         // and dup3. The printable target of a sealed memfd has no pathname.
         if let Some(fd) = vfs.proc_path(&abs).and_then(|p| self.own_fd_link(cx, p)) {

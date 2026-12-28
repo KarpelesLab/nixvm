@@ -1,6 +1,6 @@
 //! Guest overlay mounts, including Docker's overlay2 graph driver.
 
-use super::{AT_FDCWD, Errno, GuestMemory, Kernel, MountTable, ServiceCtx, err, io_errno};
+use super::{Errno, GuestMemory, Kernel, MountTable, ServiceCtx, err, io_errno};
 
 impl Kernel {
     pub(super) fn mount_overlay(
@@ -28,7 +28,7 @@ impl Kernel {
             if path.is_empty() || path.contains('\\') {
                 return Err(err(Errno::EINVAL));
             }
-            self.follow_or_eloop(vfs, cx, &self.resolve_path(cx, AT_FDCWD, path))
+            self.resolve_followed(vfs, cx, path)
         };
         for opt in options.split(',') {
             let result = match opt.split_once('=') {

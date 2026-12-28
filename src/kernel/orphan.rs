@@ -200,7 +200,7 @@ impl Kernel {
         if rel.is_empty() {
             return err(Errno::ENOENT);
         }
-        let abs = self.resolve_path(cx, dirfd, &rel);
+        let abs = self.resolve_path(vfs, cx, dirfd, &rel);
         if let Some(e) = Self::remove_with_slash(vfs, &rel, &abs, false) {
             return e;
         }
@@ -249,8 +249,8 @@ impl Kernel {
         let (Some(old), Some(new)) = (read_path(mem, oldptr), read_path(mem, newptr)) else {
             return err(Errno::EFAULT);
         };
-        let from = self.resolve_path(cx, olddirfd, &old);
-        let to = self.resolve_path(cx, newdirfd, &new);
+        let from = self.resolve_path(vfs, cx, olddirfd, &old);
+        let to = self.resolve_path(vfs, cx, newdirfd, &new);
         if let Some(e) = Self::rename_with_slash(vfs, (&old, &from), (&new, &to), flags) {
             return e;
         }

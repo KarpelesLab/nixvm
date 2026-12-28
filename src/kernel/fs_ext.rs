@@ -53,7 +53,7 @@ impl Kernel {
         let Some(rel) = read_path(mem, target) else {
             return err(Errno::EFAULT);
         };
-        let abs = match self.follow_or_eloop(vfs, cx, &self.resolve_path(cx, AT_FDCWD, &rel)) {
+        let abs = match self.resolve_followed(vfs, cx, &rel) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -92,11 +92,10 @@ impl Kernel {
             if source.is_empty() {
                 return err(Errno::ENOENT); // `kern_path("")`
             }
-            let source =
-                match self.follow_or_eloop(vfs, cx, &self.resolve_path(cx, AT_FDCWD, &source)) {
-                    Ok(p) => p,
-                    Err(e) => return e,
-                };
+            let source = match self.resolve_followed(vfs, cx, &source) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
             if vfs.stat(&source).is_none() {
                 return err(Errno::ENOENT);
             }
@@ -275,7 +274,7 @@ impl Kernel {
                     None => return err(Errno::EBADF),
                 }
             }
-            let abs = self.resolve_path(cx, dirfd, &rel);
+            let abs = self.resolve_path(vfs, cx, dirfd, &rel);
             if flags & AT_SYMLINK_NOFOLLOW != 0 {
                 abs
             } else {
@@ -317,7 +316,7 @@ impl Kernel {
         let Some(rel) = read_path(mem, path) else {
             return err(Errno::EFAULT);
         };
-        let abs = match self.follow_or_eloop(vfs, cx, &self.resolve_path(cx, AT_FDCWD, &rel)) {
+        let abs = match self.resolve_followed(vfs, cx, &rel) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -357,9 +356,7 @@ impl Kernel {
             return err(Errno::ENOENT); // `getname`
         }
         let mut vfs = self.vfs_for(cx);
-        let follow = |this: &Self, vfs: &mut MountTable, p: &str| {
-            this.follow_or_eloop(vfs, cx, &this.resolve_path(cx, AT_FDCWD, p))
-        };
+        let follow = |this: &Self, vfs: &mut MountTable, p: &str| this.resolve_followed(vfs, cx, p);
         let new_root = match follow(self, &mut vfs, &new_root) {
             Ok(p) => p,
             Err(e) => return e,
@@ -445,8 +442,8 @@ impl Kernel {
         if rel.is_empty() {
             return err(Errno::ENOENT); // `getname`
         }
-        let abs = self.resolve_path(cx, AT_FDCWD, &rel);
         let mut vfs = self.vfs_for(cx);
+        let abs = self.resolve_path(&mut vfs, cx, AT_FDCWD, &rel);
         let abs = if flags & 8 == 0 {
             match self.follow_or_eloop(&mut vfs, cx, &abs) {
                 Ok(p) => p,
@@ -598,7 +595,7 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        let abs = self.resolve_path(cx, AT_FDCWD, &rel);
+        let abs = self.resolve_path(vfs, cx, AT_FDCWD, &rel);
         let abs = match self.follow_or_eloop(vfs, cx, &abs) {
             Ok(p) => p,
             Err(e) => return e,
@@ -1169,7 +1166,7 @@ impl Kernel {
         else {
             return err(Errno::EFAULT);
         };
-        let abs = self.resolve_path(cx, newdirfd, &link);
+        let abs = self.resolve_path(vfs, cx, newdirfd, &link);
         if Self::trailing_slash(&link) {
             return Self::create_with_slash(vfs, &abs);
         }
@@ -1224,7 +1221,7 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        let abs = self.resolve_path(cx, dirfd, &rel);
+        let abs = self.resolve_path(vfs, cx, dirfd, &rel);
         match vfs.mkdir(&abs, (mode & 0o1777) as u32 & !cx.cur.umask) {
             Ok(()) => {
                 self.own_new_node(vfs, cx, &abs);
@@ -1272,7 +1269,7 @@ impl Kernel {
         if rel.is_empty() {
             return err(Errno::ENOENT);
         }
-        let abs = self.resolve_path(cx, dirfd, &rel);
+        let abs = self.resolve_path(vfs, cx, dirfd, &rel);
         if let Some(e) = Self::remove_with_slash(vfs, &rel, &abs, flags & AT_REMOVEDIR != 0) {
             return e;
         }
@@ -1700,7 +1697,7 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        let abs = self.resolve_path(cx, dirfd, &rel);
+        let abs = self.resolve_path(vfs, cx, dirfd, &rel);
         if Self::trailing_slash(&rel) {
             return Self::create_with_slash(vfs, &abs);
         }
@@ -1750,8 +1747,8 @@ impl Kernel {
         let (Some(old), Some(new)) = (read_path(mem, oldptr), read_path(mem, newptr)) else {
             return err(Errno::EFAULT);
         };
-        let from = self.resolve_path(cx, olddirfd, &old);
-        let to = self.resolve_path(cx, newdirfd, &new);
+        let from = self.resolve_path(vfs, cx, olddirfd, &old);
+        let to = self.resolve_path(vfs, cx, newdirfd, &new);
         if let Some(e) = Self::rename_with_slash(vfs, (&old, &from), (&new, &to), flags) {
             return e;
         }
@@ -1806,7 +1803,7 @@ impl Kernel {
             return err(Errno::EFAULT);
         };
         if self.trace {
-            let abs = self.resolve_path(cx, dirfd, &rel);
+            let abs = self.resolve_path(vfs, cx, dirfd, &rel);
             self.trace_line(format!("[access] pid={} {abs:?}", cx.cur.pid));
         }
         let who = self.access_who(cx, flags & AT_EACCESS != 0);
@@ -1844,7 +1841,7 @@ impl Kernel {
             return err(Errno::ENOENT);
         };
         if !who.exempt()
-            && abs != self.resolve_path(cx, dirfd, &rel)
+            && abs != self.resolve_path(vfs, cx, dirfd, &rel)
             && let Err(e) =
                 self.may_walk(vfs, cx, &who, AT_FDCWD, &Self::as_seen_from_root(cx, &abs))
         {

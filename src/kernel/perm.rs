@@ -265,8 +265,8 @@ impl Kernel {
         let ok = if rel.starts_with('/') {
             vfs.walk_dirs(None, rel, &mut |a| who.permission(a, MAY_EXEC))
         } else if rel.split('/').any(|c| c == "..") {
-            // `..` is lexical here (see `resolve_path`): walk what it comes to.
-            let abs = self.resolve_path(cx, dirfd, rel);
+            // Walk what `..` comes to (see `resolve_path`).
+            let abs = self.resolve_path(vfs, cx, dirfd, rel);
             let inside = Self::as_seen_from_root(cx, &abs);
             vfs.walk_dirs(None, &inside, &mut |a| who.permission(a, MAY_EXEC))
         } else {
@@ -450,7 +450,7 @@ impl Kernel {
         if rel.is_empty() {
             return None;
         }
-        let abs = self.resolve_path(cx, dirfd, &rel);
+        let abs = self.resolve_path(vfs, cx, dirfd, &rel);
         let denied = |ok: bool| (!ok).then(|| err(Errno::EACCES));
         match op {
             Op::Search => None,
@@ -614,7 +614,7 @@ impl Kernel {
                 _ => return None,
             }
         } else {
-            self.resolve_path(cx, olddir, &old)
+            self.resolve_path(vfs, cx, olddir, &old)
         };
         if follow {
             old_abs = vfs.follow(&old_abs)?;
@@ -623,7 +623,7 @@ impl Kernel {
         if let Err(e) = self.may_walk(vfs, cx, who, newdir, &new) {
             return Some(e);
         }
-        let new_abs = self.resolve_path(cx, newdir, &new);
+        let new_abs = self.resolve_path(vfs, cx, newdir, &new);
         if new.is_empty() || vfs.stat(&new_abs).is_some() || src.kind == NodeKind::Dir {
             return None;
         }
@@ -660,8 +660,8 @@ impl Kernel {
         if old.is_empty() || new.is_empty() {
             return None;
         }
-        let old_abs = self.resolve_path(cx, olddir, &old);
-        let new_abs = self.resolve_path(cx, newdir, &new);
+        let old_abs = self.resolve_path(vfs, cx, olddir, &old);
+        let new_abs = self.resolve_path(vfs, cx, newdir, &new);
         let src = vfs.stat(&old_abs)?;
         let dst = vfs.stat(&new_abs);
         if dst

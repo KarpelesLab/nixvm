@@ -419,7 +419,7 @@ impl Kernel {
         let Some(raw) = super::read_path(mem, ptr) else {
             return;
         };
-        let abs = self.resolve_path(cx, dirfd, &raw);
+        let abs = self.resolve_path(&mut self.vfs_for(cx), cx, dirfd, &raw);
         let in_cgroup = self.vfs_for(cx).cgroup_at(&abs).is_some();
         if in_cgroup {
             self.cgroup_refresh(cx, mem);

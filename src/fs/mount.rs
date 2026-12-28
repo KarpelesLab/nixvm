@@ -10,6 +10,10 @@ use super::{Atime, Attrs, DirEntry, MountFs, NodeKind};
 /// `MAXSYMLINKS`).
 const SYMLINK_MAX: usize = 40;
 
+/// The name [`MountTable::resolve_dotdot`] puts under a name that has no
+/// parent to go up to, so that the path names nothing.
+const NO_PARENT: &str = "..nowhere";
+
 /// Where the filesystem every namespace shares lives ([`MountTable::mount_global`]):
 /// memfds, which are in no directory. No guest path can name it — a path
 /// can't hold a NUL — and every namespace and root sees it at the same place.
@@ -1813,6 +1817,98 @@ impl MountTable {
         }
     }
 
+    /// Where a lookup of `rel` from directory `base` (the caller's root when
+    /// `rel` is absolute) gets to, as an absolute path with no `.` or `..`.
+    ///
+    /// A `..` is the parent of the directory the lookup has reached, not of
+    /// the name written before it: a symlink before a `..` is followed first,
+    /// and a name before one that is missing or not a directory fails the
+    /// lookup (`nonexist/../f` is `ENOENT` though `f` is there). Such a path
+    /// comes back naming something under that missing name, for the call to
+    /// fail on. `..` stops at the caller's root. Components after the last
+    /// `..` are left as they are, symlinks included.
+    pub fn resolve_dotdot(&mut self, base: &str, rel: &str) -> String {
+        let is_dotdot = |c: &String| c == "..";
+        let mut done = if rel.starts_with('/') {
+            self.root.clone()
+        } else {
+            normalize(base)
+        };
+        if done == "/" {
+            done.clear();
+        }
+        let mut rest: Vec<String> = rel
+            .split('/')
+            .rev()
+            .filter(|c| !c.is_empty() && *c != ".")
+            .map(str::to_string)
+            .collect();
+        let mut hops = 0;
+        while let Some(c) = rest.pop() {
+            if c == ".." {
+                // A base outside the root (a cwd from before `chroot`) keeps
+                // resolving where it is.
+                let floor = if !self.root.is_empty() && path_has_prefix(&done, &self.root) {
+                    self.root.len()
+                } else {
+                    0
+                };
+                if done.len() > floor {
+                    done.truncate(done.rfind('/').unwrap_or(0));
+                }
+                continue;
+            }
+            let cand = format!("{done}/{c}");
+            if !rest.iter().any(is_dotdot) {
+                done = cand;
+                break;
+            }
+            let target = match self.stat_raw(&cand) {
+                Some(a) if a.kind == NodeKind::Dir => {
+                    done = cand;
+                    continue;
+                }
+                Some(a) if a.kind == NodeKind::Symlink => {
+                    hops += 1;
+                    (hops <= SYMLINK_MAX)
+                        .then(|| self.readlink(&cand).ok())
+                        .flatten()
+                }
+                _ => None,
+            };
+            let Some(target) = target else {
+                // Nothing to take the parent of: name something under it,
+                // which no call finds or can create.
+                done = cand;
+                rest.retain(|c| !is_dotdot(c));
+                if rest.is_empty() {
+                    rest.push(NO_PARENT.to_string());
+                }
+                break;
+            };
+            if target.starts_with('/') {
+                // Absolute: from the caller's root, not the namespace's.
+                done.clone_from(&self.root);
+            }
+            rest.extend(
+                target
+                    .split('/')
+                    .rev()
+                    .filter(|c| !c.is_empty() && *c != ".")
+                    .map(str::to_string),
+            );
+        }
+        for c in rest.iter().rev() {
+            done.push('/');
+            done.push_str(c);
+        }
+        if done.is_empty() {
+            "/".to_string()
+        } else {
+            done
+        }
+    }
+
     /// Walk `rel` from directory `start` (the caller's root when `None`, or
     /// when `rel` is absolute) as a path lookup does, calling `may_search`
     /// with each directory a name is looked up in — `start` itself, each
@@ -2535,6 +2631,43 @@ mod tests {
         );
         let climbed = t.follow("/a/in/esc").unwrap();
         assert_ne!(climbed, "/secret");
+    }
+
+    #[test]
+    fn dot_dot_is_the_parent_of_where_the_lookup_got_to() {
+        let mut t = table_with_tmpfs_root();
+        t.mkdir("/a/d", 0o755).unwrap();
+        t.mkdir("/a/other", 0o755).unwrap();
+        t.mkdir("/a/other/deep", 0o755).unwrap();
+        t.create("/a/f", 0o644).unwrap();
+        t.symlink("other/deep", "/a/link").unwrap();
+        t.symlink("/other/deep", "/a/abs").unwrap();
+        // A directory, and no `..` at all: no more than joined.
+        assert_eq!(t.resolve_dotdot("/a", "d/../f"), "/a/f");
+        assert_eq!(t.resolve_dotdot("/a/d", "../f"), "/a/f");
+        assert_eq!(t.resolve_dotdot("/", "/a/./d//../f"), "/a/f");
+        assert_eq!(t.resolve_dotdot("/a", "../../.."), "/");
+        // A symlink's destination's parent; one after the last `..` is left.
+        assert_eq!(t.resolve_dotdot("/a", "link/../f"), "/a/other/f");
+        assert_eq!(t.resolve_dotdot("/a", "d/../link"), "/a/link");
+        // Missing, or a file: the path names nothing, whatever follows.
+        for rel in [
+            "nonexist/../f",
+            "f/../f",
+            "nonexist/..",
+            "nonexist/x/../../f",
+        ] {
+            let got = t.resolve_dotdot("/a", rel);
+            assert!(t.stat(&got).is_none(), "{rel} -> {got}");
+            assert!(t.mkdir(&got, 0o755).is_err(), "{rel} -> {got}");
+        }
+        assert!(t.stat("/a/nonexist").is_none());
+        // Below a chroot, `..` and an absolute link stop at it.
+        t.enter(0, "/a");
+        assert_eq!(t.resolve_dotdot("/a", "/d/../../../f"), "/a/f");
+        assert_eq!(t.resolve_dotdot("/a/d", "../../f"), "/a/f");
+        assert_eq!(t.resolve_dotdot("/a", "abs/../.."), "/a");
+        assert_eq!(t.resolve_dotdot("/a", "/.."), "/a");
     }
 
     #[test]

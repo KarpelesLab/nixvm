@@ -532,7 +532,7 @@ impl Kernel {
             _ => return None,
         };
         let raw = super::read_path(mem, ptr)?;
-        let abs = self.resolve_path(cx, dirfd, &raw);
+        let abs = self.resolve_path(&mut self.vfs_for(cx), cx, dirfd, &raw);
         // A bind mount (or a fresh proc mount) can have any name. A
         // directory named "proc" can equally well be on another filesystem.
         let inside = format!("/proc/{}", self.vfs_for(cx).proc_lookup_path(&abs)?);

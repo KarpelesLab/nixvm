@@ -664,7 +664,7 @@ impl Kernel {
         if follow {
             return self.lookup_at(&mut vfs, cx, dirfd as i64, &rel, true);
         }
-        let abs = self.resolve_path(cx, dirfd as i64, &rel);
+        let abs = self.resolve_path(&mut vfs, cx, dirfd as i64, &rel);
         Ok(vfs.follow_until(&abs, &mut |_| true).unwrap_or(abs))
     }
 
