@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/KarpelesLab/nixvm/compare/v0.1.1...v0.1.2) - 2026-12-28
+
+### Other
+
+- Take `..` in a path as the parent of the directory the lookup reached, not of the name written before it: `nonexist/../f` opened `f` though `nonexist` isn't there, so gcc found glibc's `#include <sysdeps/../math/w_exp.c>` in the build directory, which has no `sysdeps`, and libm came out without its wrappers
+
 ## [0.1.1](https://github.com/KarpelesLab/nixvm/compare/v0.1.0...v0.1.1) - 2026-12-26
 
 ### Other
