@@ -131,6 +131,30 @@ impl FileData {
     fn cost(&self) -> u64 {
         self.data.held() + xattr_cost(&self.meta)
     }
+
+    /// Bring the times up to the last store through a mapping, which the
+    /// page store saw: before anyone sees or changes them.
+    fn settle(&mut self) {
+        if let Some((id, store)) = &self.paged
+            && let Some(at) = store.stored(*id, true)
+        {
+            self.meta.modified(at.max(self.meta.ctime));
+        }
+    }
+
+    /// The modification and status-change times as [`Self::settle`] would
+    /// leave them.
+    fn settled(&self) -> (Time, Time) {
+        let m = &self.meta;
+        let stored = |(id, s): &(u64, Arc<dyn PageStore>)| s.stored(*id, false);
+        match self.paged.as_ref().and_then(stored) {
+            Some(at) => {
+                let t = at.max(m.ctime).past(m.ctime, m.seen);
+                (t, t)
+            }
+            None => (m.mtime, m.ctime),
+        }
+    }
 }
 
 /// The unit a regular file's contents are held in, as Linux tmpfs holds them:
@@ -622,8 +646,12 @@ impl TmpFs {
                         Some((id, store)) => store.len(*id),
                         None => f.data.len,
                     };
+                    let (mtime, ctime) = f.settled();
                     FsNode {
                         size,
+                        mtime: mtime.sec,
+                        mtime_nsec: mtime.nsec,
+                        ctime: Some((ctime.sec, ctime.nsec)),
                         ..node(path, "file", &f.meta, f.mode)
                     }
                 }
@@ -944,14 +972,21 @@ impl TmpFs {
         match self.nodes.get_mut(rel)? {
             Node::Dir { meta, .. } => Some(meta),
             Node::Special { ino } => self.specials.get_mut(ino).map(|s| &mut s.meta),
-            Node::File { ino } => self.files.get_mut(ino).map(|f| &mut f.meta),
+            Node::File { ino } => self.files.get_mut(ino).map(|f| {
+                f.settle();
+                &mut f.meta
+            }),
         }
     }
 
     /// The regular file named `rel`, if it is one.
     fn file_mut(&mut self, rel: &str) -> Option<&mut FileData> {
         match self.nodes.get(rel)? {
-            Node::File { ino } => self.files.get_mut(ino),
+            Node::File { ino } => {
+                let f = self.files.get_mut(ino)?;
+                f.settle();
+                Some(f)
+            }
             _ => None,
         }
     }
@@ -1293,6 +1328,7 @@ impl MountFs for TmpFs {
         match self.nodes.get(rel) {
             Some(Node::File { ino }) => {
                 let f = self.files.get_mut(ino).ok_or_else(enoent)?;
+                f.settle();
                 f.meta.read(atime);
                 if let Some((id, store)) = &f.paged {
                     return Ok(store.read(*id, off, buf));
@@ -1578,6 +1614,10 @@ impl MountFs for TmpFs {
         };
         apply(&mut meta.atime, atime);
         apply(&mut meta.mtime, mtime);
+        // A store after this is after these times.
+        if let Some((id, store)) = self.file_mut(rel).and_then(|f| f.paged.as_ref()) {
+            store.rearm(*id);
+        }
         Ok(())
     }
 

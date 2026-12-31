@@ -14,6 +14,13 @@
 //! ([`FileObj::set_size`]) bumps [`SHRINK_EPOCH`] so every address space drops
 //! the pages it lost before it next runs ([`GuestMemory::revalidate_files`]).
 //!
+//! A store through a mapping is a change of the file, which its times show
+//! ([`FileObj::watch_stores`]). Where the pages are the file, nothing is ever
+//! written back that would find it, so the first store is caught instead: a
+//! shared mapping's leaves start read-only, and the fault that makes them
+//! writable, a page table's worth at a time, notes it. No later store there
+//! costs anything.
+//!
 //! Locking: an object's own lock is taken before the frame allocator's, never
 //! after — a caller holding the allocator must not touch an object.
 //!
@@ -26,10 +33,10 @@ use std::sync::{Arc, Mutex};
 
 use super::mem::PAGE_SIZE;
 use super::phys::{FrameAllocator, KeepKey, PhysMem};
-use crate::fs::{OpenPath, PageSource};
+use crate::fs::{OpenPath, PageSource, Time};
 
 /// Bumped whenever a mapped file loses pages (a shrinking `ftruncate`, a hole
-/// punched): every address space compares it with what it saw last.
+/// punched), or the stores into it are to be caught again: every address space compares it with what it saw last.
 pub static SHRINK_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Why a page of a file can't be had.
@@ -65,6 +72,13 @@ pub struct FileObj {
     shrunk_at: AtomicU64,
     /// A shared-memory file: these pages are its only contents.
     shmem: bool,
+    /// Whether stores through mappings are to be caught, for the file's
+    /// times.
+    watched: AtomicBool,
+    /// What has been caught (a leaf lock).
+    stores: Mutex<Stores>,
+    /// The [`SHRINK_EPOCH`] of the last [`Self::rearm`].
+    armed_at: AtomicU64,
     /// Where the kernel last found the file (another file's pages come from
     /// it), for filling pages a mapping grows over.
     origin: Mutex<String>,
@@ -90,6 +104,15 @@ struct Writers {
     /// While there are any, the file their stores are written back to
     /// (unless the pages are the file).
     file: Option<OpenPath>,
+}
+
+/// The stores caught of a watched file.
+#[derive(Default)]
+struct Stores {
+    /// When the last one was, until its file's times say so.
+    at: Option<Time>,
+    /// One was caught since the mappings were last made to.
+    caught: bool,
 }
 
 #[derive(Default)]
@@ -133,6 +156,9 @@ impl FileObj {
             stored: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             shrunk_at: AtomicU64::new(0),
+            watched: AtomicBool::new(false),
+            stores: Mutex::default(),
+            armed_at: AtomicU64::new(0),
             shmem,
             origin: Mutex::new(String::new()),
             source: std::sync::OnceLock::new(),
@@ -165,6 +191,9 @@ impl FileObj {
             stored: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             shrunk_at: AtomicU64::new(0),
+            watched: AtomicBool::new(false),
+            stores: Mutex::default(),
+            armed_at: AtomicU64::new(0),
             shmem: true,
             origin: Mutex::new(String::new()),
             source: std::sync::OnceLock::new(),
@@ -766,6 +795,53 @@ impl FileObj {
     fn lost_pages(&self) {
         let epoch = SHRINK_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
         self.shrunk_at.store(epoch, Ordering::Release);
+    }
+
+    /// Catch stores through shared mappings of the file, from its first
+    /// mapping on: it has times to show them.
+    pub fn watch_stores(&self) {
+        self.watched.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a shared mapping's pages are to be mapped read-only until the
+    /// first store ([`Self::watch_stores`]).
+    #[must_use]
+    pub fn watched(&self) -> bool {
+        self.watched.load(Ordering::Relaxed)
+    }
+
+    /// A first store through a mapping was caught, now.
+    pub fn store_caught(&self) {
+        let mut s = self.stores.lock().unwrap();
+        s.at = Some(Time::now());
+        s.caught = true;
+    }
+
+    /// When the last store caught was, if that hasn't been asked before.
+    #[must_use]
+    pub fn take_stored(&self) -> Option<Time> {
+        self.stores.lock().unwrap().at.take()
+    }
+
+    /// [`Self::take_stored`], leaving it to be taken.
+    #[must_use]
+    pub fn stored(&self) -> Option<Time> {
+        self.stores.lock().unwrap().at
+    }
+
+    /// The file was given times: catch the next store through any mapping,
+    /// wherever there was one before.
+    pub fn rearm(&self) {
+        if std::mem::take(&mut self.stores.lock().unwrap().caught) {
+            let epoch = SHRINK_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+            self.armed_at.store(epoch, Ordering::Release);
+        }
+    }
+
+    /// The [`SHRINK_EPOCH`] of the last [`Self::rearm`].
+    #[must_use]
+    pub fn armed_at(&self) -> u64 {
+        self.armed_at.load(Ordering::Acquire)
     }
 
     /// The [`SHRINK_EPOCH`] of the last time this file lost pages.

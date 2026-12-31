@@ -8,6 +8,7 @@
  *   opened with O_EXCL, gets none (mm/shmem.c; fs/namei.c vfs_tmpfile, vfs_link).
  * - stores: what is stored through a MAP_SHARED mapping is what every way to
  *   read the file finds at once, and what is written is what the mapping shows.
+ * - times: what is stored through a mapping moves the file's times.
  * - locks: flock, POSIX and OFD locks are of the inode (fs/locks.c): they meet
  *   through hard links and bind mounts, and across an overlay's copy-up. A
  *   directory takes a flock as a file does.
@@ -17,8 +18,8 @@
  *   go along with a rename, and one that was removed has no name (getcwd:
  *   ENOENT) and takes nothing new (d_path.c, fs/namei.c).
  *
- * Runs in each directory named on the command line, or in /tmp and /mnt (in
- * the VM a tmpfs, and the overlay over the root). `--lower FILE` names a file
+ * Runs in each directory named on the command line, or in /tmp, /dev/shm and
+ * /mnt (in the VM a tmpfs, shared memory, and the overlay over the root). `--lower FILE` names a file
  * only an overlay's lower layer has (with 0, 1 and 2 after it, a directory with d and a FIFO with p), and
  * `--only links` (or another of the above) runs that alone.
  *
@@ -247,6 +248,75 @@ static void stores(void) {
     close(s[0]); close(s[1]);
     close(fd); close(other); close(out); close(hole);
     unlink("a"); unlink("b"); unlink("h");
+}
+
+/* ---- times ---- */
+
+static int moved(int fd, struct stat *was) {
+    struct stat st;
+    CHECK(fstat(fd, &st) == 0, "fstat");
+    int m = memcmp(&st.st_mtim, &was->st_mtim, sizeof st.st_mtim) != 0, c = memcmp(&st.st_ctim, &was->st_ctim, sizeof st.st_ctim) != 0;
+    *was = st;
+    usleep(12000); /* (past a tick, the clock of file times) */
+    return m && c ? 1 : m || c ? -1 : 0;
+}
+
+/* A store through a mapping is a change of the file, at the latest once it's
+ * synced or unmapped (each to a page not touched before: a tmpfs notices the
+ * first). */
+static void times_of(int fd, const char *what) {
+    struct stat st;
+    struct timespec old[2] = {{1000000000, 0}, {1000000000, 0}};
+    volatile char c;
+    CHECK(ftruncate(fd, 8 * PAGE) == 0 && pwrite(fd, "x", 1, 0) == 1, "ftruncate");
+    moved(fd, &st);
+    char *p = mmap(NULL, 8 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(p != MAP_FAILED, "mmap");
+    c = p[0];
+    CHECK(msync(p, 8 * PAGE, MS_SYNC) == 0 && fsync(fd) == 0 && moved(fd, &st) == 0, "%s: mapped and read", what);
+    p[PAGE] = 1;
+    CHECK(msync(p, 8 * PAGE, MS_SYNC) == 0 && moved(fd, &st) == 1, "%s: a store and msync", what);
+    CHECK(msync(p, 8 * PAGE, MS_SYNC) == 0 && moved(fd, &st) == 0, "%s: msync alone", what);
+    CHECK(futimens(fd, old) == 0, "futimens");
+    moved(fd, &st);
+    p[2 * PAGE] = 1;
+    CHECK(fsync(fd) == 0 && moved(fd, &st) == 1 && st.st_mtime > 1000000000, "%s: a store and fsync", what);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        p[3 * PAGE] = 1;
+        _exit(msync(p, 8 * PAGE, MS_SYNC) != 0);
+    }
+    CHECK(child(pid) && moved(fd, &st) == 1, "%s: a child's store", what);
+    CHECK(futimens(fd, old) == 0, "futimens");
+    moved(fd, &st);
+    int s[2];
+    CHECK(pipe(s) == 0 && write(s[1], "contents", 8) == 8, "pipe");
+    CHECK(read(s[0], p + 4 * PAGE, 8) == 8 && fsync(fd) == 0 && moved(fd, &st) == 1, "%s: a read into the mapping", what);
+    close(s[0]); close(s[1]);
+    CHECK(futimens(fd, old) == 0, "futimens");
+    moved(fd, &st);
+    p[5 * PAGE] = 1;
+    CHECK(munmap(p, 8 * PAGE) == 0 && moved(fd, &st) == 1, "%s: a store and munmap", what);
+    /* Writable only later; and a private mapping's stores aren't the file's. */
+    p = mmap(NULL, 8 * PAGE, PROT_READ, MAP_SHARED, fd, 0);
+    c = p[6 * PAGE];
+    CHECK(mprotect(p, 8 * PAGE, PROT_READ | PROT_WRITE) == 0 && fsync(fd) == 0 && moved(fd, &st) == 0, "%s: mprotect", what);
+    p[7 * PAGE] = 1;
+    CHECK(munmap(p, 8 * PAGE) == 0 && moved(fd, &st) == 1, "%s: a store after mprotect", what);
+    p = mmap(NULL, 8 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    p[PAGE] = 2;
+    CHECK(munmap(p, 8 * PAGE) == 0 && fsync(fd) == 0 && moved(fd, &st) == 0, "%s: a private store", what);
+    (void)c;
+}
+
+static void times(void) {
+    int fd = make("a", 'x', 1), m = memfd_create("same_file", 0);
+    times_of(fd, "a file");
+    times_of(m, "a memfd");
+    close(m);
+    close(fd);
+    unlink("a");
 }
 
 /* ---- locks ---- */
@@ -723,6 +793,7 @@ static void check_dir(const char *dir) {
     if (wanted("links")) links();
     if (wanted("tmpfiles")) tmpfiles();
     if (wanted("stores")) stores();
+    if (wanted("times")) times();
     if (wanted("locks")) locks();
     if (wanted("sockets")) sockets();
     if (wanted("places")) places();
@@ -746,6 +817,7 @@ int main(int argc, char **argv) {
     }
     if (!named) {
         check_dir("/tmp");
+        check_dir("/dev/shm");
         if (access("/mnt", W_OK) == 0) check_dir("/mnt");
         else printf("note: /mnt can't be written, not checked\n");
     }

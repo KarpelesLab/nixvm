@@ -4,7 +4,7 @@
 // a file that has another name since; a program that is unlinked while it runs
 // and runs itself again through /proc/self/exe; locks taken through a bind mount that is
 // mounted over since; a directory's flock,
-// held by two descriptors of one open; and working directories: one renamed, one removed, one
+// held by two descriptors of one open; the time of a store into a memfd; and working directories: one renamed, one removed, one
 // mounted over. Prints "ready"
 // once set up, then sleeps; what it prints after must be the same whether or
 // not it was snapshotted and restored meanwhile.
@@ -140,6 +140,15 @@ int main(int argc, char **argv) {
     int bound = open("/tmp/b/lockf", O_CREAT | O_RDWR, 0644);
     if (flock(bound, LOCK_EX) || setlk(bound, F_SETLK, F_WRLCK, 0, 0) || mount("none", "/tmp/b", "tmpfs", 0, NULL))
         return 97;
+    // Stored into just before: its time isn't looked at until after.
+    struct stat untouched, touched;
+    struct timespec tick = {0, 20 * 1000 * 1000};
+    int memfd = memfd_create("stored", 0);
+    ftruncate(memfd, 4096);
+    char *mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
+    fstat(memfd, &untouched);
+    nanosleep(&tick, NULL);
+    mem[0] = 1;
     // Three to be in directories that are moved, removed and mounted over.
     const char *dirs[] = {"/tmp/moved", "/tmp/removed", "/tmp/over"};
     int gos[3][2];
@@ -183,6 +192,10 @@ int main(int argc, char **argv) {
     struct timespec req = {0, 300 * 1000 * 1000};
     nanosleep(&req, NULL);
 
+    fstat(memfd, &touched);
+    long long took = (touched.st_mtim.tv_sec - untouched.st_mtim.tv_sec) * 1000000000LL + touched.st_mtim.tv_nsec -
+                     untouched.st_mtim.tv_nsec;
+    printf("memfd: stored into %s\n", took <= 0 ? "never" : took < 200 * 1000 * 1000 ? "before" : "since");
     printf("owner %d sig %d\n", fcntl(fd, F_GETOWN), fcntl(fd, F_GETSIG));
     pid_t me = getpid();
     pid_t c = fork();

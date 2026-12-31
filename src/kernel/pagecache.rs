@@ -46,7 +46,7 @@ use std::sync::Mutex;
 
 use super::{Kernel, err};
 use crate::abi::errno::Errno;
-use crate::fs::{MountTable, OpenPath, PageSource, PageStore};
+use crate::fs::{MountTable, OpenPath, PageSource, PageStore, Time};
 use crate::vcpu::GuestMemory;
 use crate::vcpu::filemap::FileObj;
 use crate::vcpu::mem::PAGE_SIZE;
@@ -680,6 +680,7 @@ impl PageStore for ShmStore {
         let (phys, fa) = self.pool.get()?;
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let obj = FileObj::new(Arc::clone(phys), Arc::clone(fa), 0, true);
+        obj.watch_stores();
         self.objs.lock().unwrap().insert(id, obj);
         Some(id)
     }
@@ -713,6 +714,14 @@ impl PageStore for ShmStore {
 
     fn resident(&self, id: u64) -> u64 {
         self.with(id, FileObj::resident).unwrap_or(0)
+    }
+
+    fn stored(&self, id: u64, take: bool) -> Option<Time> {
+        self.with(id, |o| if take { o.take_stored() } else { o.stored() })?
+    }
+
+    fn rearm(&self, id: u64) {
+        self.with(id, FileObj::rearm);
     }
 }
 

@@ -275,6 +275,9 @@ pub struct GuestMemory {
     files: std::collections::BTreeMap<usize, FileVma>,
     /// The [`SHRINK_EPOCH`] this space last dropped lost file pages at.
     shrink_seen: u64,
+    /// Whether a file whose stores are to be caught was ever mapped here
+    /// ([`Self::watches`]).
+    any_watched: bool,
     /// The most mappings this address space may have: [`MAX_MAP_COUNT`]
     /// (lowered by tests). See [`GuestMemory::room_for`].
     max_map_count: usize,
@@ -754,6 +757,7 @@ impl GuestMemory {
             space_id: new_space_id(),
             files: std::collections::BTreeMap::new(),
             shrink_seen: SHRINK_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+            any_watched: false,
             max_map_count: MAX_MAP_COUNT,
             ldt: Arc::from([]),
             ldt_frames: Vec::new(),
@@ -1372,16 +1376,70 @@ impl GuestMemory {
 
     /// The effective leaf protection for page `p` pointing at `frame`: the
     /// intended protection, but read-only if the frame is copy-on-write-shared
-    /// (so the next store faults and privatizes).
+    /// (so the next store faults and privatizes), or of a file whose first
+    /// store is to be caught.
     fn leaf_prot(&self, p: usize, frame: u64, fa: &FrameAllocator) -> Prot {
         // A shared-anonymous page is deliberately aliased across address spaces:
         // it stays writable even at refcount > 1 (writes go to the shared frame,
         // not a private copy).
-        if !self.shared_anon[p] && self.prot[p].contains(Prot::WRITE) && fa.refcount(frame) > 1 {
+        let aside = if self.shared_anon[p] {
+            self.watches(p).is_some()
+        } else {
+            self.prot[p].contains(Prot::WRITE) && fa.refcount(frame) > 1
+        };
+        if aside {
             self.prot[p].read_only()
         } else {
             self.prot[p]
         }
+    }
+
+    /// The file page `p` is a shared mapping of, if stores into it are to be
+    /// caught ([`FileObj::watch_stores`]).
+    ///
+    /// [`FileObj::watch_stores`]: super::filemap::FileObj::watch_stores
+    fn watches(&self, p: usize) -> Option<&super::filemap::FileObj> {
+        if !self.any_watched {
+            return None;
+        }
+        let (_, vma) = self.file_at(p)?;
+        let obj = vma.map.obj.as_ref().filter(|_| vma.map.shared)?;
+        obj.watched().then_some(obj.as_ref())
+    }
+
+    /// The first store into page `p` of a shared mapping, whose leaf was made
+    /// writable for it: tell the file ([`Self::watches`]), and make the other
+    /// leaves of its page table writable too, so that a mapping takes a fault
+    /// for this once in 2 MiB, not once a page.
+    fn store_caught(&mut self, p: usize) {
+        let Some(obj) = self.watches(p) else {
+            return;
+        };
+        obj.store_caught();
+        let Some((start, vma)) = self.file_at(p) else {
+            return;
+        };
+        let (table, prot) = (self.page_base(p) & !0x1f_ffff, self.prot[p]);
+        let lo = table.max(self.page_base(start));
+        let hi = (table + 0x20_0000).min(self.page_base(start + vma.pages));
+        // Nothing to do beside a page that isn't there or was done before: a
+        // file filled a page at a time doesn't go over its table each time.
+        let waits = |va: u64| {
+            let leaf = self.space.translate(va, &self.phys);
+            (lo..hi).contains(&va) && leaf.is_some_and(|t| !t.prot.contains(Prot::WRITE))
+        };
+        let va = self.page_base(p);
+        if !waits(va.wrapping_sub(PAGE_SIZE)) && !waits(va + PAGE_SIZE) {
+            return;
+        }
+        for va in self.space.leaves_in(lo, hi, &self.phys) {
+            let q = ((va - self.base) / PAGE_SIZE) as usize;
+            if self.mapped[q] && self.prot[q] == prot {
+                self.space.protect(va, prot, false, &self.phys);
+            }
+        }
+        // (More is allowed than was: no translation has to go for it, but
+        // the caller changed one, and says so.)
     }
 
     /// Whether a change to pages `[first, end)` keeps the address space
@@ -1829,6 +1887,7 @@ impl GuestMemory {
         {
             obj.note_stores();
         }
+        self.any_watched |= map.shared && obj.as_ref().is_some_and(|o| o.watched());
         let pgoff = map.pgoff;
         self.files.insert(first, FileVma::new(pages, map));
         let Some(obj) = obj else {
@@ -2000,6 +2059,7 @@ impl GuestMemory {
             return;
         }
         let seen = std::mem::replace(&mut self.shrink_seen, epoch);
+        self.rearm_files(seen);
         let mut lost = Vec::new();
         for (&start, vma) in &self.files {
             let Some(obj) = &vma.map.obj else { continue };
@@ -2036,6 +2096,33 @@ impl GuestMemory {
             }
         }
         mark_tlb_dirty!(self);
+    }
+
+    /// Catch the next store into each file that wants it again since `seen`
+    /// ([`FileObj::rearm`]).
+    ///
+    /// [`FileObj::rearm`]: super::filemap::FileObj::rearm
+    fn rearm_files(&mut self, seen: u64) {
+        if !self.any_watched {
+            return;
+        }
+        let mut changed = false;
+        for (&start, vma) in &self.files {
+            let obj = vma.map.obj.as_ref().filter(|_| vma.map.shared);
+            if obj.is_none_or(|o| o.armed_at() <= seen) {
+                continue;
+            }
+            let (lo, hi) = (self.page_base(start), self.page_base(start + vma.pages));
+            for va in self.space.leaves_in(lo, hi, &self.phys) {
+                let prot = self.prot[((va - self.base) / PAGE_SIZE) as usize];
+                if prot.contains(Prot::WRITE) {
+                    changed |= self.space.protect(va, prot.read_only(), false, &self.phys);
+                }
+            }
+        }
+        if changed {
+            mark_tlb_dirty!(self);
+        }
     }
 
     /// The file mapping at `addr`: what it maps, and the file page `addr` is.
@@ -3172,7 +3259,7 @@ impl GuestMemory {
         self.back_file_pages(first, last)?;
         {
             let mut fa = lock_fa(&self.fa, self.memcg);
-            let mut changed = false;
+            let (mut changed, mut caught) = (false, Vec::new());
             for p in first..=last {
                 let va = self.base + (p as u64) * PAGE_SIZE;
                 // Demand-back the page (first touch), then privatize if it is a
@@ -3180,17 +3267,27 @@ impl GuestMemory {
                 if !Self::ensure_backed(&mut self.space, &self.phys, self.prot[p], &mut fa, va) {
                     return Err(MemError::NoMemory(va));
                 }
-                changed |= Self::make_writable(
+                let shared = self.shared_anon[p];
+                if Self::make_writable(
                     &mut self.space,
                     &self.phys,
                     self.prot[p],
                     &mut fa,
                     va,
-                    self.shared_anon[p],
-                )?;
+                    shared,
+                )? {
+                    changed = true;
+                    if shared {
+                        caught.push(p);
+                    }
+                }
             }
             if changed {
                 mark_tlb_dirty!(self);
+            }
+            drop(fa);
+            for p in caught {
+                self.store_caught(p);
             }
         }
         self.icache_dirty |= self.any_exec(first, last);
@@ -3268,7 +3365,11 @@ impl GuestMemory {
                     mark_tlb_dirty!(self);
                 }
                 drop(fa);
-                self.cow_around(p);
+                if changed && self.shared_anon[p] {
+                    self.store_caught(p);
+                } else {
+                    self.cow_around(p);
+                }
                 true
             }
             Err(_) => false,
@@ -3334,23 +3435,33 @@ impl GuestMemory {
         self.back_file_pages(first, last)?;
         {
             let mut fa = lock_fa(&self.fa, self.memcg);
-            let mut changed = false;
+            let (mut changed, mut caught) = (false, Vec::new());
             for p in first..=last {
                 let va = self.base + (p as u64) * PAGE_SIZE;
                 if !Self::ensure_backed(&mut self.space, &self.phys, self.prot[p], &mut fa, va) {
                     return Err(MemError::NoMemory(va));
                 }
-                changed |= Self::make_writable(
+                let shared = self.shared_anon[p];
+                if Self::make_writable(
                     &mut self.space,
                     &self.phys,
                     self.prot[p],
                     &mut fa,
                     va,
-                    self.shared_anon[p],
-                )?;
+                    shared,
+                )? {
+                    changed = true;
+                    if shared {
+                        caught.push(p);
+                    }
+                }
             }
             if changed {
                 mark_tlb_dirty!(self);
+            }
+            drop(fa);
+            for p in caught {
+                self.store_caught(p);
             }
         }
         self.icache_dirty |= self.any_exec(first, last);
@@ -3440,7 +3551,9 @@ impl GuestMemory {
                 let at = |p: usize| self.base + (p as u64) * PAGE_SIZE;
                 for va in self.space.leaves_in(at(first), at(end), &self.phys) {
                     let p = ((va - self.base) / PAGE_SIZE) as usize;
-                    if self.shared_anon[p] && self.mapped[p] {
+                    // (A watched file's stay as they are: its next store,
+                    // on either side, is to be caught.)
+                    if self.shared_anon[p] && self.mapped[p] && self.watches(p).is_none() {
                         self.space.protect(va, self.prot[p], false, &self.phys);
                         child.protect(va, self.prot[p], false, &self.phys);
                     }
@@ -3528,6 +3641,7 @@ impl GuestMemory {
             space_id: new_space_id(),
             files: self.files.clone(),
             shrink_seen: self.shrink_seen,
+            any_watched: self.any_watched,
             max_map_count: self.max_map_count,
             ldt: Arc::clone(&self.ldt),
             ldt_frames: child_ldt,
@@ -3741,6 +3855,69 @@ mod tests {
         assert_eq!(m.page_prot(0x1_0000), None, "nothing mapped");
         m.map_file(0x1_0000, PAGE_SIZE, Prot::READ, map).unwrap();
         assert_eq!(m.page_prot(0x1_0000), Some(Prot::READ));
+    }
+
+    /// The first store into a shared mapping of a watched file is caught, by
+    /// a fault that later ones in the page table don't take; again in a
+    /// fork's two sides, and once the file wants it again.
+    #[test]
+    fn the_first_store_into_a_watched_file_is_caught() {
+        const AT: u64 = 0x1_0000;
+        let mut m = mem();
+        let obj =
+            super::super::filemap::FileObj::new(m.phys_arc(), m.allocator(), 4 * PAGE_SIZE, true);
+        obj.watch_stores();
+        obj.write(0, &[1; 3 * PAGE_SIZE as usize], 0).unwrap();
+        let map = FileMap {
+            obj: Some(obj.clone()),
+            pgoff: 0,
+            shared: true,
+            maywrite: true,
+            name: "f".into(),
+            dev: 1,
+            ino: 7,
+            file: None,
+        };
+        m.map_file(AT, 4 * PAGE_SIZE, Prot::rw(), map).unwrap();
+        // (Whether the guest's own store would go through, without a fault.)
+        let writable = |m: &GuestMemory, i: u64| {
+            let leaf = m.space.translate(AT + i * PAGE_SIZE, &m.phys);
+            leaf.is_some_and(|t| t.prot.contains(Prot::WRITE))
+        };
+        assert_eq!([0, 1, 2, 3].map(|i| writable(&m, i)), [false; 4]);
+        m.read_vec(AT, 8).unwrap();
+        assert_eq!(obj.take_stored(), None, "a read is no store");
+        // One fault, and the pages there are all writable.
+        assert!(m.cow_fault(AT + PAGE_SIZE, true));
+        assert_eq!([0, 1, 2].map(|i| writable(&m, i)), [true; 3]);
+        assert!(obj.stored().is_some() && obj.take_stored().is_some());
+        m.write(AT, &[2]).unwrap();
+        assert_eq!(obj.take_stored(), None);
+        // A hole filled by a store is a first one again.
+        m.write(AT + 3 * PAGE_SIZE, &[2]).unwrap();
+        assert!(obj.take_stored().is_some());
+
+        let mut child = m.fork();
+        for side in [&mut child, &mut m] {
+            assert!(!writable(side, 0));
+            side.write(AT, &[3]).unwrap();
+            assert!(writable(side, 1));
+            assert!(obj.take_stored().is_some());
+        }
+        obj.rearm();
+        for side in [&mut child, &mut m] {
+            side.revalidate_files();
+            assert!(!writable(side, 0));
+            side.write_init(AT, &[4]).unwrap();
+            assert!(obj.take_stored().is_some());
+        }
+        // Protection taken away and given back, and moved.
+        m.protect(AT, 4 * PAGE_SIZE, Prot::READ).unwrap();
+        assert!(!m.cow_fault(AT, true));
+        m.protect(AT, 4 * PAGE_SIZE, Prot::rw()).unwrap();
+        assert!(!writable(&m, 0) && m.cow_fault(AT, true));
+        assert!(obj.take_stored().is_some());
+        assert_eq!(m.read_vec(AT, 1).unwrap(), [4]);
     }
 
     /// `vm.max_map_count`: a page mapped every 16 MiB costs the host a

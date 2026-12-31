@@ -237,6 +237,15 @@ pub trait PageStore: Send + Sync + std::fmt::Debug {
     fn set_len(&self, id: u64, len: u64) -> io::Result<()>;
     /// How many pages the file holds (a hole holds none).
     fn resident(&self, id: u64) -> u64;
+    /// When something was last stored into the file through a mapping, as
+    /// far as that was noticed: at the first store there. `take`: only this
+    /// once. `None` if nothing was since it was last taken.
+    fn stored(&self, _id: u64, _take: bool) -> Option<Time> {
+        None
+    }
+    /// The file was given times of its own: notice the next store through
+    /// any mapping again.
+    fn rearm(&self, _id: u64) {}
 }
 
 /// A regular file's contents that never change, readable without going

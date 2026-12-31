@@ -907,6 +907,7 @@ fn files_restore_in_process_and_across_backends() {
     expect_lines(
         "snap_files",
         &[
+            "memfd: stored into before",
             "owner 1234 sig 10",
             "posix lock write by parent 1; ofd lock read pid -1; flock -1/",
             "bound: posix lock write; flock -1",
