@@ -489,6 +489,12 @@ build (3 runs of 3 each, load 75 to 91): it is the unoptimised
 translator's latency, at every turn of a thread. `cpu_timers` of the
 conformance suite failed once in the same way (a forked child's CPU-time
 timer) and passed in the three runs after it.
+With rsemu-cpu-arm 0.4.28 the suite passed on the engine in four runs of
+six: `cpu_timers` (an x86 guest on three CPUs: 42.9 ms left of a timer
+where more than 45 are asked) and `cgroups` (an armv7 guest: the ratio of
+two CPU shares) missed a margin once each, with the host at load 80 to 95.
+The two alone passed 25 runs of 25 each, as with 0.4.21, whose suite passed
+three of three.
 
 ## Validation
 
