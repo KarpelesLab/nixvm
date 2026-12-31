@@ -5968,17 +5968,18 @@ impl Kernel {
             let link = cx.cur.ptrace.as_ref().map(|t| t.link());
             let timers = cx.cur.ptimers.clone();
             let creds = cx.cur.creds;
+            let marks = (cx.cur.pgid, cx.cur.ioprio, cx.cur.continued);
             (
                 proc,
                 cx,
                 (pending, synced),
                 ppid,
                 frozen,
-                (cpu, link, timers, creds),
+                (cpu, link, timers, creds, marks),
                 rt_lens,
             )
         };
-        let (out_cpu, out_link, out_timers, out_creds) = out_cpu;
+        let (out_cpu, out_link, out_timers, out_creds, out_marks) = out_cpu;
         if cx.cur.alarm_deadline.is_some() || !cx.cur.ptimers.is_empty() {
             fire_timers_if_due(&mut cx.cur, poll::now_ns());
         }
@@ -6023,6 +6024,44 @@ impl Kernel {
                     mine.extend(q.iter().skip(had).copied());
                 }
                 cx.cur.rt_queue.retain(|_, q| !q.is_empty());
+                // The step stopped the task, and what ends a stop had come
+                // (it found nothing to resume in the stand-in): left stopped,
+                // it stayed so for good, `SIGKILL` pending or not.
+                for sig in [signal::SIGCONT, signal::SIGKILL] {
+                    if new & (1 << (sig - 1)) != 0
+                        && matches!(cx.cur.run, RunState::Stopped(_))
+                        && let Some(parent) = signal::apply_stop_cont(&mut cx.cur, sig)
+                    {
+                        signal::notify_parent(&mut sh, &mut cx, parent);
+                    }
+                }
+                // Nor does a stop for its tracer hold one killed.
+                if new & (1 << (signal::SIGKILL - 1)) != 0 {
+                    cx.cur.wake_traced_for_kill();
+                }
+                // That `SIGKILL` is its memory cgroup's (`cgroup::oom_kill`).
+                cx.cur.oom_victim |= stand_in.info.oom_victim;
+                // Its process group and I/O priority, by another task's
+                // `setpgid` or `ioprio_set`; its parent's `wait4` has heard
+                // that it continued.
+                let (pgid, ioprio, continued) = out_marks;
+                if stand_in.info.pgid != pgid {
+                    cx.cur.pgid = stand_in.info.pgid;
+                }
+                if stand_in.info.ioprio != ioprio {
+                    cx.cur.ioprio = stand_in.info.ioprio;
+                }
+                if continued && !stand_in.info.continued {
+                    cx.cur.continued = false;
+                }
+                // Where its program is now, another task having changed the
+                // root of their mount namespace. (Not once it runs another.)
+                if let (Some(mine), Some(was)) = (&cx.cur.program, &stand_in.info.program)
+                    && Arc::ptr_eq(mine, was)
+                    && cx.cur.exe != stand_in.info.exe
+                {
+                    cx.cur.exe.clone_from(&stand_in.info.exe);
+                }
                 if stand_in.info.ppid != out_ppid {
                     cx.cur.ppid = stand_in.info.ppid;
                 }
@@ -21332,6 +21371,140 @@ mod tests {
         assert_eq!(sleeper.state, 'S');
     }
 
+    /// A CPU whose system call waits in the kernel's hands until told to go on.
+    struct Held {
+        began: mpsc::Sender<()>,
+        go_on: mpsc::Receiver<()>,
+    }
+    impl Vcpu for Held {
+        fn run(&mut self, _m: &mut GuestMemory) -> Result<Exit, VcpuError> {
+            unreachable!()
+        }
+        fn syscall_nr(&self) -> u64 {
+            // (Told so by the sender going away: no later look waits.)
+            if self.began.send(()).is_ok() {
+                let _ = self.go_on.recv();
+            }
+            NR_GETPID
+        }
+        fn syscall_args(&self) -> [u64; 6] {
+            [0; 6]
+        }
+        fn set_syscall_ret(&mut self, _v: u64) {}
+        fn reg(&self, _i: usize) -> u64 {
+            0
+        }
+        fn set_reg(&mut self, _i: usize, _v: u64) {}
+        fn pc(&self) -> u64 {
+            0
+        }
+        fn set_pc(&mut self, _v: u64) {}
+        fn sp(&self) -> u64 {
+            0
+        }
+        fn set_sp(&mut self, _v: u64) {}
+        fn set_tls(&mut self, _v: u64) {}
+        fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
+            unreachable!()
+        }
+        fn reset(&mut self, _e: u64, _s: u64) {}
+    }
+
+    /// What other tasks do to one in the middle of a step on another CPU is
+    /// done to it, not to the stand-in others see meanwhile: the mark of a
+    /// memory cgroup's kill (whose snapshot was missing without it), a
+    /// process group, an I/O priority, a `continued` its parent was told of.
+    #[test]
+    fn what_others_change_in_a_task_in_the_middle_of_a_step_is_kept() {
+        let (began, in_step) = mpsc::channel();
+        let (go_on, held) = mpsc::channel();
+        let mut k = kernel_only();
+        k.boot(
+            Box::new(Held { began, go_on: held }),
+            GuestMemory::new(0x1_0000, 64 * PAGE),
+        );
+        let (mut vcpu, serial, space) = {
+            let sh = k.shared.get_mut().unwrap();
+            let space = Arc::clone(&sh.spaces[0]);
+            let p = sh.procs[0].as_mut().unwrap();
+            p.info.continued = true;
+            (p.vcpu.take().unwrap(), p.info.serial, space)
+        };
+        let k = &k;
+        std::thread::scope(|s| {
+            let step = s.spawn(|| {
+                let mut mem = space.lock().unwrap();
+                let start = crate::clock::now_monotonic().as_nanos();
+                k.smp_service_step(0, serial, Exit::Syscall, vcpu.as_mut(), &mut mem, start)
+            });
+            in_step
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the step reads its system call");
+            {
+                let mut sh = k.shared.lock().unwrap();
+                let info = &mut sh.procs[0].as_mut().unwrap().info;
+                info.oom_victim = true;
+                info.pgid = 77;
+                info.ioprio = 0x4007;
+                info.continued = false;
+            }
+            drop(go_on);
+            step.join().unwrap();
+        });
+        let sh = k.shared.lock().unwrap();
+        let info = &sh.procs[0].as_ref().unwrap().info;
+        assert!(info.oom_victim);
+        assert_eq!((info.pgid, info.ioprio), (77, 0x4007));
+        assert!(!info.continued);
+    }
+
+    /// A `SIGCONT` or `SIGKILL` that comes while the task's own step stops it
+    /// ends that stop.
+    #[test]
+    fn a_task_stopped_by_a_step_during_which_it_was_continued_runs_on() {
+        for (sig, continued) in [(signal::SIGCONT, true), (signal::SIGKILL, false)] {
+            let (began, in_step) = mpsc::channel();
+            let (go_on, held) = mpsc::channel();
+            let mut k = kernel_only();
+            k.boot(
+                Box::new(Held { began, go_on: held }),
+                GuestMemory::new(0x1_0000, 64 * PAGE),
+            );
+            let (mut vcpu, serial, space) = {
+                let sh = k.shared.get_mut().unwrap();
+                let space = Arc::clone(&sh.spaces[0]);
+                let p = sh.procs[0].as_mut().unwrap();
+                p.info.pid = 5;
+                p.info.tgid = 5;
+                p.info.pending = 1 << (19 - 1);
+                (p.vcpu.take().unwrap(), p.info.serial, space)
+            };
+            let k = &k;
+            std::thread::scope(|s| {
+                let step = s.spawn(|| {
+                    let mut mem = space.lock().unwrap();
+                    let start = crate::clock::now_monotonic().as_nanos();
+                    k.smp_service_step(0, serial, Exit::Syscall, vcpu.as_mut(), &mut mem, start)
+                });
+                in_step
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .expect("the step reads its system call");
+                {
+                    let mut sh = k.shared.lock().unwrap();
+                    let info = &mut sh.procs[0].as_mut().unwrap().info;
+                    info.raise(sig);
+                    assert_eq!(signal::apply_stop_cont(info, sig), None);
+                }
+                drop(go_on);
+                step.join().unwrap();
+            });
+            let sh = k.shared.lock().unwrap();
+            let info = &sh.procs[0].as_ref().unwrap().info;
+            assert_eq!(info.run, RunState::Running, "signal {sig}");
+            assert_eq!(info.continued, continued, "signal {sig}");
+        }
+    }
+
     /// A user namespace's map written while a task of the namespace is in a
     /// step of its own gives that task its ids all the same. The writer
     /// finds the task's stand-in in the table then, and what it set there
@@ -21340,44 +21513,6 @@ mod tests {
     /// read its uid as 65534 (`userns_caps` on several CPUs, now and then).
     #[test]
     fn ids_a_map_gives_a_task_in_the_middle_of_a_step_are_its_own() {
-        /// Its system call waits in the kernel's hands until told to go on.
-        struct Held {
-            began: mpsc::Sender<()>,
-            go_on: mpsc::Receiver<()>,
-        }
-        impl Vcpu for Held {
-            fn run(&mut self, _m: &mut GuestMemory) -> Result<Exit, VcpuError> {
-                unreachable!()
-            }
-            fn syscall_nr(&self) -> u64 {
-                // (Told so by the sender going away: no later look waits.)
-                if self.began.send(()).is_ok() {
-                    let _ = self.go_on.recv();
-                }
-                NR_GETPID
-            }
-            fn syscall_args(&self) -> [u64; 6] {
-                [0; 6]
-            }
-            fn set_syscall_ret(&mut self, _v: u64) {}
-            fn reg(&self, _i: usize) -> u64 {
-                0
-            }
-            fn set_reg(&mut self, _i: usize, _v: u64) {}
-            fn pc(&self) -> u64 {
-                0
-            }
-            fn set_pc(&mut self, _v: u64) {}
-            fn sp(&self) -> u64 {
-                0
-            }
-            fn set_sp(&mut self, _v: u64) {}
-            fn set_tls(&mut self, _v: u64) {}
-            fn fork(&self) -> Result<Box<dyn Vcpu>, VcpuError> {
-                unreachable!()
-            }
-            fn reset(&mut self, _e: u64, _s: u64) {}
-        }
         const NS: u32 = 1;
         let ids = |k: &Kernel| {
             let sh = k.shared.lock().unwrap();

@@ -296,12 +296,12 @@ const SIG_IGN: u64 = 1;
 
 /// Highest supported signal number (`_NSIG - 1` on Linux).
 pub(super) const NSIG: u64 = 64;
-const SIGKILL: u64 = 9;
+pub(super) const SIGKILL: u64 = 9;
 /// SIGCHLD — posted to a parent when a child stops or continues (to wake its
 /// `wait4`/`waitid`), on top of the usual on-exit delivery.
 const SIGCHLD: u64 = 17;
 /// SIGCONT — resumes a stopped process (job control's "fg"/"bg").
-const SIGCONT: u64 = 18;
+pub(super) const SIGCONT: u64 = 18;
 const SIGSTOP: u64 = 19;
 /// SIGTSTP/SIGTTIN/SIGTTOU — the *catchable* stop signals: they stop the target
 /// only at their default disposition (a caught handler runs instead; SIG_IGN
@@ -2254,7 +2254,7 @@ fn is_default_ignored(sig: u64) -> bool {
 /// `wait4(WCONTINUED)`, and unparking it. Posting a stop signal conversely
 /// cancels a pending SIGCONT (they annihilate). Returns `Some(ppid)` when the
 /// task was resumed from `Stopped`, so the caller can notify that parent.
-fn apply_stop_cont(info: &mut super::ProcInfo, sig: u64) -> Option<i32> {
+pub(super) fn apply_stop_cont(info: &mut super::ProcInfo, sig: u64) -> Option<i32> {
     if sig == SIGCONT {
         info.pending &= !STOP_SIG_BITS; // a pending stop is cancelled by SIGCONT
         // So is one a tracer has yet to pass on.
@@ -2284,7 +2284,7 @@ fn apply_stop_cont(info: &mut super::ProcInfo, sig: u64) -> Option<i32> {
 /// wakes to report a child's stop/continue). Used by [`Kernel::post_signal`],
 /// which already holds the kernel lock (`sh`) and has the caller checked out
 /// into `cx.cur` — the parent may be either, so both are searched.
-fn notify_parent(sh: &mut Shared, cx: &mut ServiceCtx, ppid: i32) {
+pub(super) fn notify_parent(sh: &mut Shared, cx: &mut ServiceCtx, ppid: i32) {
     if cx.cur.pid == ppid {
         cx.cur.raise(SIGCHLD);
         return;
