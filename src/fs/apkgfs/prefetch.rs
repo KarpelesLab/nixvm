@@ -514,10 +514,11 @@ mod tests {
         });
         let pf = Prefetch::new(src.clone(), len);
         std::thread::sleep(Duration::from_millis(50));
+        // only the head was looked at (checked before the miss below, which
+        // has the next chunks read ahead)
+        assert!(src.reads.lock().unwrap().iter().all(|&o| o == 0));
         let mut buf = vec![0u8; 16];
         assert_eq!(pf.take(0, &mut buf), None);
-        // only the head was looked at
-        assert!(src.reads.lock().unwrap().iter().all(|&o| o == 0));
     }
 
     #[test]
