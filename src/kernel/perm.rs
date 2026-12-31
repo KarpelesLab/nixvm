@@ -10,14 +10,14 @@
 //! execute bit, and either counts in a user namespace only for a file whose
 //! owner and group are mapped there (`capable_wrt_inode_uidgid`).
 //!
-//! The path calls are checked before they run ([`Kernel::dac_gate`]): search
-//! permission on every directory a lookup passes through, then what the call
-//! does — `may_open`, `may_create`, `may_delete` with its sticky-directory
-//! rule, `rename`'s, `link`'s protected hardlinks. A task that holds
+//! The walk of a path (`namei.rs`) checks search permission on every directory
+//! it passes through, and the calls what they do, where Linux does:
+//! `may_open`, `may_create`, `may_delete` with its sticky-directory rule,
+//! `rename`'s, `link`'s protected hardlinks. A task that holds
 //! `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH` and `CAP_FOWNER` in the initial
 //! user namespace (root, as the VM starts) passes every one of those, so it
-//! skips them without a look at the filesystem; only `execve`'s need of an
-//! execute bit and `access(X_OK)` apply to it. Calls on a file already open
+//! skips them; only `execve`'s need of an execute bit and `access(X_OK)`
+//! apply to it. Calls on a file already open
 //! (and `O_PATH` opens) are not checked again, as on Linux.
 //!
 //! The synthetic filesystems — `/proc`, `/sys`, `/dev`, cgroups — enforce
@@ -28,13 +28,11 @@ use std::borrow::Cow;
 use std::sync::Mutex;
 
 use super::caps::{CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER};
-use super::namei::OpenHow;
+use super::namei::{OpenHow, Opening};
 use super::userns::{IdKind, OVERFLOW_ID, UserNamespaces};
-use super::{AT_FDCWD, Fd, Kernel, ServiceCtx, err, read_path};
-use crate::abi::arch::Sysno;
+use super::{Kernel, ServiceCtx, err};
 use crate::abi::errno::Errno;
 use crate::fs::{Attrs, MountTable, NodeKind};
-use crate::vcpu::GuestMemory;
 
 /// Execute a file, search a directory (`MAY_EXEC`).
 pub(super) const MAY_EXEC: u32 = 1;
@@ -160,25 +158,6 @@ impl Who<'_> {
     }
 }
 
-/// What a path call does to the path it names, for [`Kernel::dac_gate`].
-#[derive(Clone, Copy)]
-enum Op {
-    /// Only looks it up (`stat`, `chmod`, `readlink`, `execve`'s lookup, …).
-    Search,
-    /// `open`, asked for this way.
-    Open(OpenHow),
-    /// Makes a name there.
-    Create,
-    /// Removes the name.
-    Delete,
-    /// `chdir`/`chroot`: search permission on the directory itself.
-    Chdir,
-    /// `truncate`.
-    Truncate,
-    /// `inotify_add_watch` with this mask.
-    Watch(u64),
-}
-
 /// The parent directory of normalized absolute `abs`.
 pub(super) fn parent_of(abs: &str) -> &str {
     match abs.rfind('/') {
@@ -247,56 +226,6 @@ impl Kernel {
         }
     }
 
-    /// Search permission on every directory a lookup of `rel` from `dirfd`
-    /// passes through (`may_lookup`): `EACCES` at the first that `who` can't
-    /// search. A relative path starts at `dirfd`'s directory, which is
-    /// checked, and not at its parents.
-    pub(super) fn may_walk(
-        &self,
-        vfs: &mut MountTable,
-        cx: &ServiceCtx,
-        who: &Who<'_>,
-        dirfd: i64,
-        rel: &str,
-    ) -> Result<(), i64> {
-        if rel.is_empty() {
-            return Ok(());
-        }
-        let ok = if rel.starts_with('/') {
-            vfs.walk_dirs(None, rel, &mut |a| who.permission(a, MAY_EXEC))
-        } else if rel.split('/').any(|c| c == "..") {
-            // Walk what `..` comes to (see `resolve_path`).
-            let abs = self.resolve_path(vfs, cx, dirfd, rel);
-            let inside = Self::as_seen_from_root(cx, &abs);
-            vfs.walk_dirs(None, &inside, &mut |a| who.permission(a, MAY_EXEC))
-        } else {
-            let base = if dirfd == AT_FDCWD {
-                cx.cur.cwd.to_string()
-            } else {
-                match cx.cur.fds.get(dirfd as i32) {
-                    Some(Fd::Dir { path, .. }) => path.to_string(),
-                    // Not a directory: the call itself says what's wrong.
-                    _ => return Ok(()),
-                }
-            };
-            vfs.walk_dirs(Some(&base), rel, &mut |a| who.permission(a, MAY_EXEC))
-        };
-        if ok { Ok(()) } else { Err(err(Errno::EACCES)) }
-    }
-
-    /// [`Self::may_walk`] for absolute (namespace) path `abs`, a symlink's
-    /// destination.
-    fn may_walk_abs(
-        &self,
-        vfs: &mut MountTable,
-        cx: &ServiceCtx,
-        who: &Who<'_>,
-        abs: &str,
-    ) -> Result<(), i64> {
-        let inside = Self::as_seen_from_root(cx, abs);
-        self.may_walk(vfs, cx, who, AT_FDCWD, &inside)
-    }
-
     /// Whether the caller may execute the regular file `a` found at `abs`
     /// (`execve`, a script's interpreter, a program's dynamic linker). Root
     /// needs an execute bit too.
@@ -330,350 +259,124 @@ impl Kernel {
         who.permission(a, mode)
     }
 
-    /// Check a path call against the caller's permissions before it runs:
-    /// `Some(-errno)` to fail it with, or `None` to let it run (and report
-    /// anything else that's wrong with it). `access`, whose ids differ, checks
-    /// in `sys_faccessat`; `execve`'s execute permission is checked as it loads.
-    pub(super) fn dac_gate(
-        &self,
-        cx: &ServiceCtx,
-        sys: Sysno,
-        args: &[u64; 6],
-        mem: &GuestMemory,
-    ) -> Option<i64> {
-        let who = self.fs_who(cx);
-        if who.exempt() {
-            return None;
-        }
-        let at = |i: usize| i64::from(args[i] as i32);
-        // (Flags that are wrong are the call's to report.)
-        let open = |flags| OpenHow::of_open(self.arch, flags, 0).ok().map(Op::Open);
-        let (dirfd, ptr, op) = match sys {
-            Sysno::Open => (AT_FDCWD, args[0], open(args[1])?),
-            // O_CREAT | O_WRONLY | O_TRUNC
-            Sysno::Creat => (AT_FDCWD, args[0], open(0o1101)?),
-            Sysno::Openat => (at(0), args[1], open(args[2])?),
-            Sysno::Openat2 => {
-                let word = |i: u64| mem.read_u64(args[2].wrapping_add(i * 8)).ok();
-                let how = OpenHow::of_openat2(self.arch, word(0)?, word(1)?, word(2)?).ok()?;
-                (at(0), args[1], Op::Open(how))
-            }
-            Sysno::Stat
-            | Sysno::Lstat
-            | Sysno::Readlink
-            | Sysno::Chmod
-            | Sysno::Chown
-            | Sysno::Lchown
-            | Sysno::Utime
-            | Sysno::Utimes
-            | Sysno::Statfs
-            | Sysno::Setxattr
-            | Sysno::Lsetxattr
-            | Sysno::Getxattr
-            | Sysno::Lgetxattr
-            | Sysno::Listxattr
-            | Sysno::Llistxattr
-            | Sysno::Removexattr
-            | Sysno::Lremovexattr
-            | Sysno::Execve => (AT_FDCWD, args[0], Op::Search),
-            Sysno::Newfstatat
-            | Sysno::Statx
-            | Sysno::Readlinkat
-            | Sysno::Fchmodat
-            | Sysno::Fchmodat2
-            | Sysno::Fchownat
-            | Sysno::Futimesat
-            | Sysno::Setxattrat
-            | Sysno::Getxattrat
-            | Sysno::Listxattrat
-            | Sysno::Removexattrat
-            | Sysno::Execveat => (at(0), args[1], Op::Search),
-            Sysno::Utimensat if args[1] != 0 => (at(0), args[1], Op::Search),
-            Sysno::Chdir | Sysno::Chroot => (AT_FDCWD, args[0], Op::Chdir),
-            Sysno::Truncate => (AT_FDCWD, args[0], Op::Truncate),
-            Sysno::InotifyAddWatch => (AT_FDCWD, args[1], Op::Watch(args[2])),
-            Sysno::Mkdir | Sysno::Mknod => (AT_FDCWD, args[0], Op::Create),
-            Sysno::Mkdirat | Sysno::Mknodat => (at(0), args[1], Op::Create),
-            Sysno::Symlink => (AT_FDCWD, args[1], Op::Create),
-            Sysno::Symlinkat => (at(1), args[2], Op::Create),
-            Sysno::Unlink | Sysno::Rmdir => (AT_FDCWD, args[0], Op::Delete),
-            Sysno::Unlinkat => (at(0), args[1], Op::Delete),
-            Sysno::Fchdir => {
-                let Some(Fd::Dir { path, .. }) = cx.cur.fds.get(args[0] as i32) else {
-                    return None;
-                };
-                let mut vfs = self.vfs_for(cx);
-                let a = vfs.stat(&path.get())?;
-                let denied = dac_applies(&mut vfs, &path.get()) && !who.permission(&a, MAY_EXEC);
-                return denied.then(|| err(Errno::EACCES));
-            }
-            Sysno::Link => {
-                return self.gate_link(
-                    cx,
-                    &who,
-                    (AT_FDCWD, args[0]),
-                    (AT_FDCWD, args[1]),
-                    false,
-                    mem,
-                );
-            }
-            Sysno::Linkat => {
-                const AT_SYMLINK_FOLLOW: u64 = 0x400;
-                let follow = args[4] & AT_SYMLINK_FOLLOW != 0;
-                return self.gate_link(cx, &who, (at(0), args[1]), (at(2), args[3]), follow, mem);
-            }
-            Sysno::Rename => {
-                return self.gate_rename(
-                    cx,
-                    &who,
-                    (AT_FDCWD, args[0]),
-                    (AT_FDCWD, args[1]),
-                    0,
-                    mem,
-                );
-            }
-            Sysno::Renameat => {
-                return self.gate_rename(cx, &who, (at(0), args[1]), (at(2), args[3]), 0, mem);
-            }
-            Sysno::Renameat2 => {
-                return self.gate_rename(
-                    cx,
-                    &who,
-                    (at(0), args[1]),
-                    (at(2), args[3]),
-                    args[4],
-                    mem,
-                );
-            }
-            _ => return None,
-        };
-        let rel = read_path(mem, ptr)?;
-        let mut vfs = self.vfs_for(cx);
-        let vfs = &mut *vfs;
-        // (An `openat2` confined to a directory walks its own way.)
-        let confined = matches!(&op, Op::Open(how) if how.restricted());
-        if !confined && let Err(e) = self.may_walk(vfs, cx, &who, dirfd, &rel) {
-            return Some(e);
-        }
-        if rel.is_empty() {
-            return None;
-        }
-        if let Op::Open(how) = &op {
-            return self.gate_open(vfs, cx, &who, dirfd, &rel, how).err();
-        }
-        let abs = self.resolve_path(vfs, cx, dirfd, &rel);
-        let denied = |ok: bool| (!ok).then(|| err(Errno::EACCES));
-        match op {
-            Op::Search | Op::Open(_) => None,
-            Op::Create => {
-                if vfs.stat(&abs).is_some() {
-                    return None;
-                }
-                let dir = vfs.follow(parent_of(&abs)).and_then(|p| vfs.stat(&p))?;
-                who.may_create(&dir).err()
-            }
-            Op::Delete => {
-                let victim = vfs.stat(&abs)?;
-                let dir = vfs.follow(parent_of(&abs)).and_then(|p| vfs.stat(&p))?;
-                who.may_delete(&dir, &victim).err()
-            }
-            Op::Chdir | Op::Truncate | Op::Watch(_) => {
-                const IN_DONT_FOLLOW: u64 = 0x0200_0000;
-                let target = match op {
-                    Op::Watch(mask) if mask & IN_DONT_FOLLOW != 0 => abs.clone(),
-                    _ => vfs.follow(&abs)?,
-                };
-                if target != abs
-                    && let Err(e) = self.may_walk_abs(vfs, cx, &who, &target)
-                {
-                    return Some(e);
-                }
-                let a = vfs.stat(&target)?;
-                if !dac_applies(vfs, &target) {
-                    return None;
-                }
-                match op {
-                    Op::Chdir if a.kind == NodeKind::Dir => denied(who.permission(&a, MAY_EXEC)),
-                    Op::Truncate if a.kind == NodeKind::File => {
-                        denied(who.permission(&a, MAY_WRITE))
-                    }
-                    Op::Watch(_) => denied(who.permission(&a, MAY_READ)),
-                    _ => None,
-                }
-            }
-        }
-    }
-
-    /// `open`'s checks (`may_open`, `may_o_create`): read and/or write
-    /// permission on a file that's there, as the access mode and `O_TRUNC`
-    /// ask; write and search on the directory to make one in. A file the call
-    /// makes is opened as asked whatever its mode (issue #30's 0444 file
-    /// opened for writing). `O_PATH` asks nothing of the file itself.
-    fn gate_open(
+    /// Whether the caller may make a name in directory `dir`, which is `node`.
+    pub(super) fn may_create_in(
         &self,
         vfs: &mut MountTable,
         cx: &ServiceCtx,
-        who: &Who<'_>,
-        dirfd: i64,
-        rel: &str,
-        how: &OpenHow,
+        dir: &str,
+        node: &Attrs,
     ) -> Result<(), i64> {
-        use super::namei::{O_PATH, O_TMPFILE, O_TRUNC};
-        // What the walk or the flags fail on is the call's to report.
-        let Ok(at) = self.open_lookup(vfs, cx, dirfd, rel, how) else {
-            return Ok(());
-        };
-        if how.check_found(&at).is_err() || at.fd.is_some() {
+        let who = self.fs_who(cx);
+        if who.exempt() || !dac_applies(vfs, dir) {
             return Ok(());
         }
-        let target = at.path;
-        // The way to a symlink's destination. The caller's own descriptor is
-        // reached without one.
-        if !at.jumped && target != self.resolve_path(vfs, cx, dirfd, rel) {
-            self.may_walk_abs(vfs, cx, who, &target)?;
-        }
-        let Some(a) = at.node else {
-            let Some(dir) = vfs.stat(parent_of(&target)) else {
-                return Ok(());
-            };
-            return who.may_create(&dir);
+        who.may_create(node)
+    }
+
+    /// Whether the caller may take the name of `victim` out of directory
+    /// `dir`, which is `node`.
+    pub(super) fn may_delete_from(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        dir: &str,
+        node: &Attrs,
+        victim: &Attrs,
+    ) -> Result<(), i64> {
+        let who = self.fs_who(cx);
+        // In procfs no directory is anyone's to write, though a task's of its
+        // descriptors passes as one that is (`proc_fd_permission`).
+        let proc_dir = |vfs: &mut MountTable| {
+            let rel = vfs.proc_path(dir);
+            rel.is_some_and(|d| !d.ends_with("/fd") && !d.ends_with("/fdinfo"))
         };
-        let flags = how.flags;
-        if flags & O_TMPFILE != 0 {
-            // An unnamed file in that directory: made there (`vfs_tmpfile`).
-            return who.may_create(&a);
-        }
-        if flags & O_PATH != 0 || !dac_applies(vfs, &target) {
+        if who.exempt() || !dac_applies(vfs, dir) && !proc_dir(vfs) {
             return Ok(());
         }
-        let mut mask = match flags & 3 {
-            0 => MAY_READ,
-            1 => MAY_WRITE,
-            _ => MAY_READ | MAY_WRITE,
-        };
-        if flags & O_TRUNC != 0 {
-            mask |= MAY_WRITE;
-        }
-        if who.permission(&a, mask) {
+        who.may_delete(node, victim)
+    }
+
+    /// Whether the caller has `mask` permission on the file `a` at `abs`, for
+    /// a call that asks it of the very file it acts on (`truncate`, `chdir`,
+    /// `inotify_add_watch`): `EACCES` if not.
+    pub(super) fn may_access_file(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        abs: &str,
+        a: &Attrs,
+        mask: u32,
+    ) -> Result<(), i64> {
+        let who = self.fs_who(cx);
+        if who.exempt() || !dac_applies(vfs, abs) || who.permission(a, mask) {
             Ok(())
         } else {
             Err(err(Errno::EACCES))
         }
     }
 
-    /// `link`/`linkat`'s checks: search along both paths, protected hardlinks,
-    /// then making the new name.
-    fn gate_link(
-        &self,
-        cx: &ServiceCtx,
-        who: &Who<'_>,
-        (olddir, oldptr): (i64, u64),
-        (newdir, newptr): (i64, u64),
-        follow: bool,
-        mem: &GuestMemory,
-    ) -> Option<i64> {
-        let old = read_path(mem, oldptr)?;
-        let new = read_path(mem, newptr)?;
-        let mut vfs = self.vfs_for(cx);
-        let vfs = &mut *vfs;
-        if let Err(e) = self.may_walk(vfs, cx, who, olddir, &old) {
-            return Some(e);
+    /// Whether the caller may hard-link the file `a`.
+    pub(super) fn may_link_file(&self, cx: &ServiceCtx, a: &Attrs) -> Result<(), i64> {
+        let who = self.fs_who(cx);
+        if who.exempt() {
+            return Ok(());
         }
-        let mut old_abs = if old.is_empty() {
-            match cx.cur.fds.get(olddir as i32) {
-                Some(Fd::File { path, .. }) => path.to_string(),
-                _ => return None,
-            }
-        } else {
-            self.resolve_path(vfs, cx, olddir, &old)
-        };
-        if follow {
-            old_abs = vfs.follow(&old_abs)?;
-        }
-        let src = vfs.stat(&old_abs)?;
-        if let Err(e) = self.may_walk(vfs, cx, who, newdir, &new) {
-            return Some(e);
-        }
-        let new_abs = self.resolve_path(vfs, cx, newdir, &new);
-        if new.is_empty() || vfs.stat(&new_abs).is_some() || src.kind == NodeKind::Dir {
-            return None;
-        }
-        if let Err(e) = who.may_link(&src) {
-            return Some(e);
-        }
-        let dir = vfs.follow(parent_of(&new_abs)).and_then(|p| vfs.stat(&p))?;
-        who.may_create(&dir).err()
+        who.may_link(a)
     }
 
-    /// `rename`'s checks (`vfs_rename`): the old name may go, the new one be
-    /// made or replaced, and a directory moving to another parent must be
-    /// writable (its `..` changes).
-    fn gate_rename(
+    /// `open`'s checks (`may_open`, `may_o_create`) of what its path came to:
+    /// read and/or write permission on a file that's there, as the access mode
+    /// and `O_TRUNC` ask; write and search on the directory to make one in. A
+    /// file the call makes is opened as asked whatever its mode (issue #30's
+    /// 0444 file opened for writing). `O_PATH` asks nothing of the file itself.
+    pub(super) fn may_open(
         &self,
+        vfs: &mut MountTable,
         cx: &ServiceCtx,
-        who: &Who<'_>,
-        (olddir, oldptr): (i64, u64),
-        (newdir, newptr): (i64, u64),
-        flags: u64,
-        mem: &GuestMemory,
-    ) -> Option<i64> {
-        const RENAME_EXCHANGE: u64 = 2;
-        let old = read_path(mem, oldptr)?;
-        let new = read_path(mem, newptr)?;
-        let mut vfs = self.vfs_for(cx);
-        let vfs = &mut *vfs;
-        if let Err(e) = self.may_walk(vfs, cx, who, olddir, &old) {
-            return Some(e);
+        at: &Opening,
+        how: &OpenHow,
+    ) -> Result<(), i64> {
+        use super::namei::{O_PATH, O_TMPFILE, O_TRUNC};
+        // (procfs finds no name that isn't there.)
+        if at.fd.is_none() && at.node.is_none() && vfs.proc_path(&at.path).is_some() {
+            return Err(err(Errno::ENOENT));
         }
-        if let Err(e) = self.may_walk(vfs, cx, who, newdir, &new) {
-            return Some(e);
+        if at.fd.is_some() || self.fs_who(cx).exempt() {
+            return Ok(());
         }
-        if old.is_empty() || new.is_empty() {
-            return None;
-        }
-        let old_abs = self.resolve_path(vfs, cx, olddir, &old);
-        let new_abs = self.resolve_path(vfs, cx, newdir, &new);
-        let src = vfs.stat(&old_abs)?;
-        let dst = vfs.stat(&new_abs);
-        if dst
-            .as_ref()
-            .is_some_and(|d| (d.dev, d.inode) == (src.dev, src.inode))
-        {
-            return None; // the same file: nothing to do
-        }
-        let old_parent = vfs.follow(parent_of(&old_abs))?;
-        let new_parent = vfs.follow(parent_of(&new_abs))?;
-        let old_dir = vfs.stat(&old_parent)?;
-        let new_dir = vfs.stat(&new_parent)?;
-        if let Err(e) = who.may_delete(&old_dir, &src) {
-            return Some(e);
-        }
-        let r = match &dst {
-            Some(d) => who.may_delete(&new_dir, d),
-            None => who.may_create(&new_dir),
+        let Some(a) = &at.node else {
+            let dir = parent_of(&at.path);
+            let Some(node) = vfs.stat(dir) else {
+                return Ok(());
+            };
+            return self.may_create_in(vfs, cx, dir, &node);
         };
-        if let Err(e) = r {
-            return Some(e);
+        if how.has(O_TMPFILE) {
+            // An unnamed file in that directory: made there (`vfs_tmpfile`).
+            return self.may_create_in(vfs, cx, &at.path, a);
         }
-        if old_parent != new_parent {
-            if src.kind == NodeKind::Dir && !who.permission(&src, MAY_WRITE) {
-                return Some(err(Errno::EACCES));
-            }
-            if flags & RENAME_EXCHANGE != 0
-                && let Some(d) = &dst
-                && d.kind == NodeKind::Dir
-                && !who.permission(d, MAY_WRITE)
-            {
-                return Some(err(Errno::EACCES));
-            }
+        if how.has(O_PATH) {
+            return Ok(());
         }
-        None
+        let mut mask = match how.flags & 3 {
+            0 => MAY_READ,
+            1 => MAY_WRITE,
+            _ => MAY_READ | MAY_WRITE,
+        };
+        if how.has(O_TRUNC) {
+            mask |= MAY_WRITE;
+        }
+        self.may_access_file(vfs, cx, &at.path, a, mask)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::AT_FDCWD;
     use super::*;
+    use crate::abi::arch::Sysno;
+    use crate::vcpu::GuestMemory;
 
     fn attrs(kind: NodeKind, mode: u32, uid: u32, gid: u32) -> Attrs {
         Attrs {

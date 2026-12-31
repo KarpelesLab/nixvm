@@ -56,7 +56,7 @@ pub use mount::{MountEntry, MountTable, OpenPath, PathMove, PivotMap, Propagatio
 pub use overlay::Overlay;
 #[cfg(any(unix, nixvm_linux))]
 pub use passthrough::Passthrough;
-pub use procfs::{ProcFs, ProcSelf, ProcTask, Sandbox};
+pub use procfs::{ProcExtra, ProcFs, ProcSelf, ProcTask, Sandbox, TaskPart};
 pub use sysfs::SysFs;
 pub use tmpfs::TmpFs;
 #[cfg(any(unix, nixvm_linux))]

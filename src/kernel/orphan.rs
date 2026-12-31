@@ -190,17 +190,11 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        // An empty path names nothing (`unlink("")` is ENOENT, as CUDA
-        // expects before it binds its abstract socket).
-        if rel.is_empty() {
-            return err(Errno::ENOENT);
-        }
-        let abs = self.resolve_path(vfs, cx, dirfd, &rel);
-        if let Some(e) = Self::remove_with_slash(vfs, &rel, &abs, false) {
-            return e;
-        }
-        let is_file = vfs.stat(&abs).is_some_and(|a| a.kind != NodeKind::Dir);
-        if is_file && vfs.is_open(&abs) {
+        let abs = match self.name_to_remove(vfs, cx, dirfd, &rel, false) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        if vfs.is_open(&abs) {
             let gone = self.fsn_removing(vfs, &abs);
             return match self.orphan_move(vfs, &abs) {
                 Ok(_) => {
@@ -211,7 +205,7 @@ impl Kernel {
                 Err(e) => io_errno(&e),
             };
         }
-        self.sys_unlinkat(vfs, cx, dirfd, pathptr, flags, mem)
+        self.remove_name(vfs, &abs, false)
     }
 
     /// `rename`/`renameat`/`renameat2` with open-file semantics: what has
@@ -240,52 +234,33 @@ impl Kernel {
         let (Some(old), Some(new)) = (read_path(mem, oldptr), read_path(mem, newptr)) else {
             return err(Errno::EFAULT);
         };
-        // `.` and `..` aren't names to move or to replace (`do_renameat2`).
-        let there = if flags & RENAME_NOREPLACE != 0 {
-            Errno::EEXIST
-        } else {
-            Errno::EBUSY
-        };
-        if let Some(e) = self
-            .dot_name(vfs, cx, olddirfd, &old, Errno::EBUSY)
-            .or_else(|| self.dot_name(vfs, cx, newdirfd, &new, there))
-        {
-            return e;
-        }
-        let from = self.resolve_path(vfs, cx, olddirfd, &old);
-        let to = self.resolve_path(vfs, cx, newdirfd, &new);
-        if let Some(e) = Self::rename_with_slash(vfs, (&old, &from), (&new, &to), flags) {
-            return e;
-        }
-        // Two names of one file: nothing happens to either, open or not.
-        if Self::same_file(vfs, &from, &to) {
-            return if flags & RENAME_NOREPLACE != 0 {
-                err(Errno::EEXIST)
-            } else {
-                0
+        let exchange = flags & RENAME_EXCHANGE != 0;
+        let (from, to) =
+            match self.names_to_rename(vfs, cx, (olddirfd, &old), (newdirfd, &new), flags) {
+                Ok(Some(names)) => names,
+                // Two names of one file: nothing happens to either.
+                Ok(None) => return 0,
+                Err(e) => return e,
             };
-        }
         // What watchers are told once it's done.
         let moving = self.fsn_renaming(vfs, &from, &to);
-        if from == to || flags & RENAME_EXCHANGE != 0 {
-            let r = self.sys_renameat(vfs, cx, olddirfd, oldptr, newdirfd, newptr, flags, mem);
-            if r == 0 && flags & RENAME_EXCHANGE != 0 {
+        if exchange {
+            let r = Self::rename_found(vfs, &from, &to, true);
+            if r == 0 {
                 self.fsn_renamed(moving, Kept::No, true);
             }
             return r;
         }
         // An open, non-directory target being replaced: keep it as an orphan.
-        // (Not one on another mount, which the rename is refused for.)
         let mut kept = None;
         if flags & RENAME_NOREPLACE == 0
             && vfs.stat(&to).is_some_and(|a| a.kind != NodeKind::Dir)
             && vfs.stat(&from).is_some_and(|a| a.kind != NodeKind::Dir)
-            && vfs.mount_point_of(&from) == vfs.mount_point_of(&to)
             && vfs.is_open(&to)
         {
             kept = self.orphan_move(vfs, &to).ok();
         }
-        let r = self.sys_renameat(vfs, cx, olddirfd, oldptr, newdirfd, newptr, flags, mem);
+        let r = Self::rename_found(vfs, &from, &to, false);
         if r == 0 {
             let kept = if kept.is_some() {
                 Kept::ByName

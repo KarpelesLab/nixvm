@@ -2212,6 +2212,15 @@ pub(super) struct ServiceCtx {
     /// Live procfs data prepared before locking the VFS. Another CPU can
     /// service a different reader between any two acquisitions of that lock.
     proc_view: Option<crate::fs::mount::SharedFs>,
+    /// What [`Self::proc_view`] is to hold of what it doesn't by itself.
+    proc_extras: Vec<crate::fs::ProcExtra>,
+    /// The dispatcher prepares [`Self::proc_view`] when a lookup asks for it
+    /// ([`namei::Detour`]); without this, `/proc` is what it was mounted as.
+    on_demand: bool,
+    /// The cgroup files' counts are as of this call.
+    cgroup_fresh: bool,
+    /// What the lookup under way can't go on without.
+    detour: std::cell::Cell<Option<namei::Detour>>,
     /// Set by a handler when the syscall would block (re-trap it later). (Was
     /// `Kernel::block`.)
     block: bool,
@@ -2288,6 +2297,10 @@ impl ServiceCtx {
         Self {
             cur: ProcInfo::default(),
             proc_view: None,
+            proc_extras: Vec::new(),
+            on_demand: false,
+            cgroup_fresh: false,
+            detour: std::cell::Cell::new(None),
             block: false,
             scm_rights: false,
             yield_now: false,
@@ -2358,6 +2371,8 @@ pub struct Kernel {
     /// Something has been mounted as `cgroup2`, so opens and writes are
     /// checked for cgroup files (never cleared: it only saves a lookup).
     cgroup_mounted: std::sync::atomic::AtomicBool,
+    /// `/proc` for calls not yet known to look at it.
+    unseen_proc: namei::UnseenProc,
     /// Descriptors that may be open at once across the VM
     /// (see [`crate::limits::Limits::open_files`]).
     max_open_files: AtomicUsize,
@@ -3282,6 +3297,7 @@ impl Kernel {
             denied: AtomicU64::new(0),
             max_tasks: AtomicUsize::new(limits.tasks as usize),
             cgroup_mounted: std::sync::atomic::AtomicBool::new(cgroup_mounted),
+            unseen_proc: namei::UnseenProc::new(),
             max_open_files: AtomicUsize::new(limits.open_files as usize),
             seccomp_logged: std::sync::atomic::AtomicU32::new(seccomp::DEFAULT_LOGGED),
             mmap_min_addr: AtomicU64::new(DEFAULT_MMAP_MIN_ADDR),
@@ -6359,18 +6375,13 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> i64 {
         cx.proc_view = None;
+        cx.proc_extras.clear();
         // Names are read before anything else is looked at (`getname`).
         if let Some(failure) = Self::empty_path_error(sys, args, mem) {
             return failure;
         }
         if let Some(failure) = self.fd_limit_error(cx, sys, args) {
             return failure;
-        }
-        if let Some(denied) = self.dac_gate(cx, sys, args, mem) {
-            return denied;
-        }
-        if let Some(result) = self.ns_path_syscall(cx, sys, args, mem) {
-            return result;
         }
         if let Some(result) = self.refresh_procfs_for_fd(cx, sys, args, mem) {
             return result;
@@ -6384,12 +6395,60 @@ impl Kernel {
         {
             return self.seccomp_notify_ioctl(cx, &file, args[1] as u32, args[2], mem);
         }
-        if self
-            .cgroup_mounted
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            self.cgroup_open_hook(cx, sys, args, mem);
+        // A lookup that comes to `/proc` fails there, before the call has done
+        // anything, for the view of it this caller needs to be prepared with
+        // no lock held; most calls never look at it. One whose path says that
+        // it will has it prepared at once.
+        cx.detour.set(None);
+        cx.cgroup_fresh = false;
+        if let Some(part) = Self::names_proc(sys, args, mem) {
+            cx.proc_extras.extend(part);
+            if let Some(failure) = self.refresh_procfs(cx, mem) {
+                return failure;
+            }
         }
+        cx.on_demand = true;
+        let ret = loop {
+            let ret = self.dispatch_ready(cx, sys, raw, args, vcpu, mem);
+            match cx.detour.take() {
+                None => break ret,
+                Some(namei::Detour::Proc(extra)) => {
+                    // (A part the view has already isn't asked for again.)
+                    if cx.proc_view.is_some() && extra.is_none_or(|x| cx.proc_extras.contains(&x)) {
+                        break ret;
+                    }
+                    cx.proc_extras.extend(extra);
+                    if let Some(failure) = self.refresh_procfs(cx, mem) {
+                        break failure;
+                    }
+                }
+                Some(namei::Detour::Cgroup) => {
+                    self.cgroup_refresh(cx, mem);
+                    cx.cgroup_fresh = true;
+                }
+                Some(namei::Detour::Ns(link)) => {
+                    break self.ns_link_syscall(cx, sys, args, mem, &link);
+                }
+                Some(namei::Detour::Mem(who)) => {
+                    break self.open_proc_mem(cx, &who, Self::open_flags(sys, args, mem));
+                }
+            }
+        };
+        cx.on_demand = false;
+        ret
+    }
+
+    /// [`Self::dispatch_layers`] with `/proc` as it is known to be needed.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_ready(
+        &self,
+        cx: &mut ServiceCtx,
+        sys: Sysno,
+        raw: u64,
+        args: &[u64; 6],
+        vcpu: &mut dyn Vcpu,
+        mem: &mut GuestMemory,
+    ) -> i64 {
         if cx.cur.ns.user != 0 {
             return self.dispatch_in_user_ns(cx, sys, raw, args, vcpu, mem);
         }
@@ -6397,6 +6456,25 @@ impl Kernel {
             return self.dispatch_in_pid_ns(cx, sys, raw, args, vcpu, mem);
         }
         self.dispatch_impl(cx, sys, raw, args, vcpu, mem)
+    }
+
+    /// Whether a path argument of `sys` starts with `/proc/`, and what else of
+    /// it than usual it is after.
+    fn names_proc(
+        sys: Sysno,
+        args: &[u64; 6],
+        mem: &GuestMemory,
+    ) -> Option<&'static [crate::fs::ProcExtra]> {
+        let a = path::path_args(sys, args).into_iter().flatten().find(|a| {
+            let mut start = [0u8; 6];
+            mem.read(args[a.arg], &mut start).is_ok() && start == *b"/proc/"
+        })?;
+        let path = read_path(mem, args[a.arg])?;
+        Some(if path == "/proc/self/maps" {
+            &[crate::fs::ProcExtra::Maps]
+        } else {
+            &[]
+        })
     }
 
     /// `ENOENT` if a path argument of `sys` is the empty string and the
@@ -6656,11 +6734,17 @@ impl Kernel {
             | Sysno::Recvmsg
             | Sysno::Sendmmsg
             | Sysno::Recvmmsg => {
-                let target = self.unix_path_identity(cx, sys, args, mem);
+                let target = match self.unix_path_identity(cx, sys, args, mem) {
+                    Ok(target) => target,
+                    Err(e) => return e,
+                };
                 cx.unix_path_missing = target.as_ref().is_some_and(|t| t.1);
                 cx.unix_identity = target.map(|t| t.0);
                 if sys == Sysno::Sendmmsg {
                     cx.unix_mmsg = self.unix_mmsg_identities(cx, args, mem);
+                    if let Err(e) = self.proc_seen(cx) {
+                        return e;
+                    }
                 }
                 // Binding an `AF_UNIX` socket to a path makes the socket's
                 // name there first (`vfs` before `net`), and takes it back if
@@ -8349,11 +8433,9 @@ impl Kernel {
         // `sh` is already held (this handler runs under `dispatch_shared`);
         // acquiring `vfs` here keeps the mandated sh→vfs order.
         let mut vfs = self.vfs_for(cx);
-        if let Some(e) = self.exec_lookup_error(&mut vfs, cx, AT_FDCWD, &rel, true) {
-            return e;
-        }
-        let Some(abs) = self.resolve_exec(&mut vfs, cx, &rel) else {
-            return err(Errno::ENOENT);
+        let abs = match self.exec_lookup(&mut vfs, cx, AT_FDCWD, &rel, true) {
+            Ok(abs) => abs,
+            Err(e) => return e,
         };
         // An i386 or ARM caller's arrays hold 32-bit pointers
         // (`compat_sys_execve`).
@@ -8408,19 +8490,11 @@ impl Kernel {
         } else if rel.is_empty() {
             return err(Errno::ENOENT); // `getname`
         } else {
-            if from_fd {
-                match cx.cur.fds.get(dirfd as i32) {
-                    Some(Fd::Dir { .. }) => {}
-                    Some(_) => return err(Errno::ENOTDIR),
-                    None => return err(Errno::EBADF),
-                }
-            }
-            let mut vfs = self.vfs_for(cx);
             let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-            if let Some(e) = self.exec_lookup_error(&mut vfs, cx, dirfd, &rel, follow) {
-                return e;
+            match self.exec_lookup(&mut self.vfs_for(cx), cx, dirfd, &rel, follow) {
+                Ok(abs) => abs,
+                Err(e) => return e,
             }
-            self.resolve_path(&mut vfs, cx, dirfd, &rel)
         };
         // An i386 or ARM caller's arrays hold 32-bit pointers
         // (`compat_sys_execve`).
@@ -8606,11 +8680,10 @@ impl Kernel {
         let elf = loop {
             // Only a regular file the caller may execute runs (root needs an
             // execute bit too): a memfd made with MFD_NOEXEC_SEAL doesn't.
-            match vfs.follow(&abs).map(|p| (vfs.stat(&p), p)) {
-                Some((Some(a), p))
-                    if a.kind == NodeKind::File && self.may_exec(vfs, cx, &a, &p) => {}
-                Some((Some(_), _)) => return Some(err(Errno::EACCES)),
-                _ => return Some(err(Errno::ENOENT)),
+            match vfs.stat(&abs) {
+                Some(a) if a.kind == NodeKind::File && self.may_exec(vfs, cx, &a, &abs) => {}
+                Some(_) => return Some(err(Errno::EACCES)),
+                None => return Some(err(Errno::ENOENT)),
             }
             let data = match self.read_image(vfs, &abs) {
                 Ok(data) => data,
@@ -8643,8 +8716,9 @@ impl Kernel {
             if name.inaccessible {
                 return Some(err(Errno::ENOENT));
             }
-            let Some(interp_abs) = self.resolve_exec(vfs, cx, interp) else {
-                return Some(err(Errno::ENOENT));
+            let interp_abs = match self.exec_lookup(vfs, cx, AT_FDCWD, interp, true) {
+                Ok(abs) => abs,
+                Err(e) => return Some(e),
             };
             let mut next = vec![interp.as_bytes().to_vec()];
             next.extend(arg.map(|a| a.as_bytes().to_vec()));
@@ -8680,13 +8754,15 @@ impl Kernel {
         }
         let interp_elf = match interp_path(&elf).filter(|_| darwin_exec.is_none()) {
             Some(interp) => {
-                // The dynamic linker is named by the program, so it's found from
-                // the task's root like any other path the program names.
-                let interp = Self::under_root(&cx.cur.root.get(), &interp);
-                // Opened for execution like the program (`open_exec`).
-                if let Some(p) = vfs.follow(&interp)
-                    && let Some(a) = vfs.stat(&p)
-                    && (a.kind != NodeKind::File || !self.may_exec(vfs, cx, &a, &p))
+                // The dynamic linker is named by the program, so it's found
+                // like any other path the program names, and opened for
+                // execution like the program (`open_exec`).
+                let interp = match self.exec_lookup(vfs, cx, AT_FDCWD, &interp, true) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                if let Some(a) = vfs.stat(&interp)
+                    && (a.kind != NodeKind::File || !self.may_exec(vfs, cx, &a, &interp))
                 {
                     return Some(err(Errno::EACCES));
                 }
@@ -11210,11 +11286,20 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        let abs = match self.lookup_at(vfs, cx, AT_FDCWD, &rel, true) {
-            Ok(p) => p,
+        let (abs, a) = match self.node_at(vfs, cx, AT_FDCWD, &rel, true) {
+            Ok(Opening { node: None, .. }) => return err(Errno::EINVAL), // a pipe
+            Ok(Opening { path, node, .. }) => (path, node),
             Err(e) => return e,
         };
-        if let Some(a) = vfs.stat(&abs).filter(|a| a.kind == NodeKind::File) {
+        match a.as_ref().map(|a| a.kind) {
+            Some(NodeKind::Dir) => return err(Errno::EISDIR),
+            Some(NodeKind::File) | None => {}
+            Some(_) => return err(Errno::EINVAL),
+        }
+        if let Some(a) = a {
+            if let Err(e) = self.may_access_file(vfs, cx, &abs, &a, perm::MAY_WRITE) {
+                return e;
+            }
             if let Err(e) = Self::may_truncate_flagged(&a, true) {
                 return e;
             }
@@ -11608,31 +11693,33 @@ impl Kernel {
         if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
             return err(Errno::EINVAL);
         }
-        let (Some(orel), Some(nrel)) = (read_path(mem, oldp), read_path(mem, newp)) else {
+        let Some(orel) = read_path(mem, oldp) else {
             return err(Errno::EFAULT);
         };
-        if orel.is_empty() {
+        let old = if orel.is_empty() {
             if flags & AT_EMPTY_PATH == 0 {
                 return err(Errno::ENOENT);
             }
-            if let Err(e) = Self::empty_path_target(cx, olddirfd) {
-                return e;
-            }
-        }
-        // AT_SYMLINK_FOLLOW links the symlink's target instead of the link
-        // (as does a trailing slash, to a directory — EPERM below).
-        let old_abs = match self.lookup_at(vfs, cx, olddirfd, &orel, flags & AT_SYMLINK_FOLLOW != 0)
-        {
+            Self::empty_path_target(cx, olddirfd).map(Some)
+        } else {
+            // AT_SYMLINK_FOLLOW links the symlink's target instead of the link
+            // (as does a trailing slash, to a directory — EPERM below).
+            self.file_at(vfs, cx, olddirfd, &orel, flags & AT_SYMLINK_FOLLOW != 0)
+        };
+        let old_abs = match old {
             Ok(p) => p,
             Err(e) => return e,
         };
-        if let Some(e) = self.dot_name(vfs, cx, newdirfd, &nrel, Errno::EEXIST) {
-            return e;
-        }
-        let new_abs = self.resolve_path(vfs, cx, newdirfd, &nrel);
-        if Self::trailing_slash(&nrel) {
-            return Self::create_with_slash(vfs, &new_abs);
-        }
+        let Some(nrel) = read_path(mem, newp) else {
+            return err(Errno::EFAULT);
+        };
+        let new_abs = match self.name_to_make(vfs, cx, newdirfd, &nrel, false) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let Some(old_abs) = old_abs else {
+            return err(Errno::EXDEV); // a pipe
+        };
         // Naming an unnamed (O_TMPFILE) or unlinked file moves it into place.
         if let Some(r) = self.link_orphan(vfs, &old_abs, &new_abs) {
             return r;
@@ -11640,11 +11727,14 @@ impl Kernel {
         let Some(attrs) = vfs.stat(&old_abs) else {
             return err(Errno::ENOENT);
         };
+        if vfs.mount_point_of(&old_abs) != vfs.mount_point_of(&new_abs) {
+            return err(Errno::EXDEV);
+        }
+        if let Err(e) = self.may_link_file(cx, &attrs) {
+            return e;
+        }
         if attrs.kind == NodeKind::Dir {
             return err(Errno::EPERM); // can't hard-link a directory
-        }
-        if vfs.stat(&new_abs).is_some() {
-            return err(Errno::EEXIST);
         }
         // Make a real hard link (tmpfs, the overlay's upper layer, host-backed
         // mounts): one inode, st_nlink, shared writes. EOPNOTSUPP means the
@@ -12823,21 +12913,28 @@ impl Kernel {
         if let Some(w) = cx.cur.fifo_wait {
             return self.open_fifo(cx, w.node, how.flags);
         }
-        match self.open_lookup(vfs, cx, dirfd, rel, how) {
-            Ok(at) => self.open_found(vfs, cx, at, how),
-            Err(e) => match Self::removed_dir(cx, dirfd, rel) {
-                Some(path) if how.flags & (namei::O_ACCMODE | 0o100) == 0 => {
-                    let fd = cx.cur.fds.alloc(Fd::Dir {
-                        path,
-                        pos: 0,
-                        open: Some(Arc::new(())),
-                    });
-                    cx.cur.fds.set_cloexec(fd, how.flags & 0o2000000 != 0);
-                    i64::from(fd)
-                }
-                _ => e,
-            },
+        let at = match self.open_lookup(vfs, cx, dirfd, rel, how) {
+            Ok(at) => at,
+            Err(e) => return e,
+        };
+        // A process's memory is no file of a filesystem.
+        if !how.has(namei::O_PATH)
+            && at.node.as_ref().is_some_and(|a| a.kind == NodeKind::File)
+            && let Some(who) = vfs.proc_path(&at.path).and_then(|p| p.strip_suffix("/mem"))
+            && who.starts_with(|c: char| c.is_ascii_digit())
+        {
+            return Self::detour(cx, namei::Detour::Mem(who.to_string()));
         }
+        if cx.on_demand
+            && !cx.cgroup_fresh
+            && self
+                .cgroup_mounted
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && vfs.cgroup_at(&at.path).is_some()
+        {
+            return Self::detour(cx, namei::Detour::Cgroup);
+        }
+        self.open_found(vfs, cx, at, how)
     }
 
     /// Open what [`Self::open_lookup`] found.
@@ -12849,7 +12946,10 @@ impl Kernel {
         how: &OpenHow,
     ) -> i64 {
         use namei::{O_ACCMODE, O_PATH, O_TMPFILE, O_TRUNC};
-        if let Err(e) = how.check_found(&at) {
+        if let Err(e) = how
+            .check_found(&at)
+            .and_then(|()| self.may_open(vfs, cx, &at, how))
+        {
             return e;
         }
         let Opening {
@@ -12857,11 +12957,21 @@ impl Kernel {
             node: found,
             fd: magic,
             directory,
-            ..
+            gone,
         } = at;
         let OpenHow { flags, mode, .. } = *how;
         if let Some(n) = magic {
             return self.reopen_fd(cx, n, flags);
+        }
+        // A directory that was removed is empty, but is one.
+        if let Some(path) = gone {
+            if flags & O_TMPFILE != 0 || !found.is_some_and(|a| a.kind == NodeKind::Dir) {
+                return err(Errno::ENOENT);
+            }
+            let open = (flags & O_PATH == 0).then(|| Arc::new(()));
+            let fd = cx.cur.fds.alloc(Fd::Dir { path, pos: 0, open });
+            cx.cur.fds.set_cloexec(fd, flags & 0o2000000 != 0);
+            return i64::from(fd);
         }
         // An unnamed file in the directory found (see `orphan.rs`).
         if flags & O_TMPFILE != 0 {
@@ -13080,29 +13190,6 @@ impl Kernel {
         cx.cur.fds.set_cloexec(fd, flags & O_CLOEXEC != 0);
         cx.cur.fds.set_append(fd, flags & O_APPEND != 0);
         i64::from(fd)
-    }
-
-    /// The descriptor `abs` names when it's this process's
-    /// `/proc/{self,thread-self,<pid>}/fd/N`.
-    fn own_fd_link(&self, cx: &ServiceCtx, rest: &str) -> Option<i32> {
-        let (who, tail) = rest.split_once('/')?;
-        if who != "self"
-            && who != "thread-self"
-            && who != self.visible_pid(cx, cx.cur.tgid).to_string()
-        {
-            return None;
-        }
-        // Canonicalizing thread-self gives <tgid>/task/<tid>.
-        let tail = if let Some(task) = tail.strip_prefix("task/") {
-            let (tid, tail) = task.split_once('/')?;
-            if tid.parse::<i32>().ok()? != self.visible_pid(cx, cx.cur.pid) {
-                return None;
-            }
-            tail
-        } else {
-            tail
-        };
-        tail.strip_prefix("fd/")?.parse().ok()
     }
 
     /// Open descriptor `n`, which has no path, again through its
@@ -13718,27 +13805,25 @@ impl Kernel {
             }
             if dirfd == AT_FDCWD {
                 let cwd = &cx.cur.cwd;
-                let a = vfs.stat(&cwd.get()).or_else(|| cwd.removed());
+                let a = cwd.removed().or_else(|| vfs.stat(&cwd.get()));
+                self.proc_seen(cx)?;
                 return Ok((a.ok_or_else(|| err(Errno::ENOENT))?, Some(cwd.to_string())));
             }
             let path = match cx.cur.fds.get(dirfd as i32) {
                 Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Some(path.to_string()),
                 _ => None,
             };
-            return self.fd_attrs(vfs, cx, dirfd as i32).map(|a| (a, path));
+            let a = self.fd_attrs(vfs, cx, dirfd as i32);
+            self.proc_seen(cx)?;
+            return a.map(|a| (a, path));
         }
-        // A trailing slash makes the last component a directory to look up,
-        // so a symlink there is followed even by lstat (see `lookup_at`):
-        // `lstat("link-to-dir/")` is the directory. Wine stats its
-        // `dosdevices/c:/` that way.
-        let abs = self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0)?;
-        match vfs.stat(&abs) {
-            Some(a) => Ok((self.seen_links(a), Some(abs))),
-            None => match Self::removed_dir(cx, dirfd, &rel).and_then(|d| d.removed()) {
-                Some(a) => Ok((a, Some(abs))),
-                None if self.has_nondir_component(vfs, &abs) => Err(err(Errno::ENOTDIR)),
-                None => Err(err(Errno::ENOENT)),
-            },
+        // (`lstat("link-to-dir/")` is the directory: Wine stats its
+        // `dosdevices/c:/` that way.)
+        let at = self.node_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+        match (at.node, at.fd) {
+            (Some(a), _) => Ok((self.seen_links(a), Some(at.path))),
+            (None, Some(n)) => self.fd_attrs(vfs, cx, n).map(|a| (a, None)),
+            (None, None) => Err(err(Errno::ENOENT)),
         }
     }
 
@@ -13863,19 +13948,12 @@ impl Kernel {
         if rel.is_empty() {
             return err(Errno::ENOENT);
         }
-        let abs = match self.lookup_at(vfs, cx, AT_FDCWD, &rel, true) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        match vfs.stat(&abs) {
-            Some(a) if a.kind == NodeKind::Dir => {
-                cx.cur.cwd = vfs.open_dir(&abs);
+        match self.directory_at(vfs, cx, &rel) {
+            Ok(dir) => {
+                cx.cur.cwd = dir;
                 0
             }
-            Some(_) => err(Errno::ENOTDIR),
-            // (Where it already is.)
-            None if Self::removed_dir(cx, AT_FDCWD, &rel).is_some() => 0,
-            None => err(Errno::ENOENT),
+            Err(e) => e,
         }
     }
 
@@ -13888,12 +13966,22 @@ impl Kernel {
             Some(_) => return err(Errno::ENOTDIR),
             None => return err(Errno::EBADF),
         };
-        if path.removed().is_some() {
+        if let Some(a) = path.removed() {
+            if let Err(e) = self.may_access_file(vfs, cx, &path.get(), &a, perm::MAY_EXEC) {
+                return e;
+            }
             cx.cur.cwd = path;
             return 0;
         }
-        match vfs.stat(&path.get()) {
+        let node = vfs.stat(&path.get());
+        if let Err(e) = self.proc_seen(cx) {
+            return e;
+        }
+        match node {
             Some(a) if a.kind == NodeKind::Dir => {
+                if let Err(e) = self.may_access_file(vfs, cx, &path.get(), &a, perm::MAY_EXEC) {
+                    return e;
+                }
                 cx.cur.cwd = vfs.open_dir(&path.get());
                 0
             }
@@ -13901,8 +13989,9 @@ impl Kernel {
         }
     }
 
-    /// `cwd`, a task's working directory, as this task is told it. One outside
-    /// the root is reported as Linux does, so it's plainly not a usable path.
+    /// `cwd`, a task's working directory, as `getcwd` tells this task of it.
+    /// One outside the root is reported as Linux does, so it's plainly not a
+    /// usable path.
     pub(super) fn cwd_shown(cx: &ServiceCtx, cwd: &OpenPath) -> String {
         if let Some(inside) = Self::strip_root(&cx.cur.root.get(), &cwd.get())
             && !inside.starts_with("/\0")
@@ -13917,58 +14006,25 @@ impl Kernel {
             .unwrap_or_else(|| format!("(unreachable){shown}"))
     }
 
-    /// The directory `rel` names from `dirfd` if it is that itself (`.`) and
-    /// has been removed: no path leads there any more, but it is what `stat`
-    /// and `open` find.
-    fn removed_dir(cx: &ServiceCtx, dirfd: i64, rel: &str) -> Option<OpenPath> {
-        if rel.starts_with('/') || !rel.split('/').all(|c| matches!(c, "" | ".")) {
-            return None;
-        }
-        let dir = if dirfd == AT_FDCWD {
-            &cx.cur.cwd
-        } else if let Some(Fd::Dir { path, .. }) = cx.cur.fds.get(dirfd as i32) {
-            path
-        } else {
-            return None;
-        };
-        dir.removed().is_some().then(|| dir.clone())
-    }
-
-    /// Resolve a possibly-relative guest path to an absolute, normalized path.
-    /// A `..` in it is the parent of the directory the lookup reached
-    /// ([`MountTable::resolve_dotdot`]).
-    #[allow(clippy::unused_self)]
-    fn resolve_path(&self, vfs: &mut MountTable, cx: &ServiceCtx, dirfd: i64, p: &str) -> String {
-        let base = if p.starts_with('/') {
-            String::new()
-        } else if dirfd == AT_FDCWD {
-            cx.cur.cwd.to_string()
-        } else {
-            match cx.cur.fds.get(dirfd as i32) {
-                Some(Fd::Dir { path, .. } | Fd::File { path, .. }) => path.to_string(),
-                _ => cx.cur.cwd.to_string(),
-            }
-        };
-        if p.split('/').any(|c| c == "..") {
-            return vfs.resolve_dotdot(&base, p);
-        }
-        if p.starts_with('/') {
-            Self::under_root(&cx.cur.root.get(), &path::normalize(p))
-        } else {
-            path::normalize(&format!("{base}/{p}"))
-        }
-    }
-
-    /// [`Self::resolve_path`] from the cwd, then the last component's
-    /// symlinks followed ([`Self::follow_or_eloop`]).
-    fn resolve_followed(
+    /// The directory `rel` names, for a task to work in (`chdir`, `chroot`).
+    pub(super) fn directory_at(
         &self,
         vfs: &mut MountTable,
         cx: &ServiceCtx,
-        p: &str,
-    ) -> Result<String, i64> {
-        let abs = self.resolve_path(vfs, cx, AT_FDCWD, p);
-        self.follow_or_eloop(vfs, cx, &abs)
+        rel: &str,
+    ) -> Result<OpenPath, i64> {
+        match self.node_at(vfs, cx, AT_FDCWD, rel, true)? {
+            Opening {
+                path,
+                node: Some(a),
+                gone,
+                ..
+            } if a.kind == NodeKind::Dir => {
+                self.may_access_file(vfs, cx, &path, &a, perm::MAY_EXEC)?;
+                Ok(gone.unwrap_or_else(|| vfs.open_dir(&path)))
+            }
+            _ => Err(err(Errno::ENOTDIR)),
+        }
     }
 
     /// What an empty path with `AT_EMPTY_PATH` names: `dirfd`'s file, or the
@@ -13986,6 +14042,7 @@ impl Kernel {
     }
 
     /// `path`, which is relative to `root`, in its mount namespace's terms.
+    #[cfg(feature = "darwin")]
     fn under_root(root: &str, path: &str) -> String {
         if root == "/" {
             path.to_string()
@@ -14022,15 +14079,35 @@ impl Kernel {
         sys: Sysno,
         args: &[u64; 6],
         mem: &GuestMemory,
-    ) -> Option<(String, bool)> {
+    ) -> Result<Option<(String, bool)>, i64> {
         const MSG_NAME: u64 = 0;
         let ptr = match sys {
+            // (What `bind` names isn't there: [`Self::make_socket_name`].)
             Sysno::Bind | Sysno::Connect => args[1],
             Sysno::Sendto => args[4],
-            Sysno::Sendmsg => mem.read_u64(args[1] + MSG_NAME).ok()?,
-            _ => return None,
+            Sysno::Sendmsg => match mem.read_u64(args[1] + MSG_NAME) {
+                Ok(ptr) => ptr,
+                Err(_) => return Ok(None),
+            },
+            _ => return Ok(None),
         };
-        self.unix_path_at(cx, ptr, mem)
+        let Some(path) = Self::unix_path(ptr, mem) else {
+            return Ok(None);
+        };
+        let mut vfs = self.vfs_for(cx);
+        if sys == Sysno::Bind {
+            return match self.lookup_at(&mut vfs, cx, AT_FDCWD, &path, false) {
+                Ok(abs) => Ok(Some((vfs.identity(&abs), vfs.stat(&abs).is_none()))),
+                Err(_) => Ok(None), // as making it will find
+            };
+        }
+        if !matches!(cx.cur.fds.get(args[0] as i32), Some(Fd::Socket { .. })) {
+            return Ok(None);
+        }
+        match self.unix_socket_at(&mut vfs, cx, &path) {
+            Err(e) if e == err(Errno::ENOENT) => Ok(Some((String::new(), true))),
+            found => found.map(Some),
+        }
     }
 
     /// [`Self::unix_path_identity`] of each message of a `sendmmsg`.
@@ -14045,17 +14122,20 @@ impl Kernel {
         (0..args[2].min(1024))
             .map(|i| {
                 let ptr = mem.read_u64(args[1].wrapping_add(i * MMSGHDR)).unwrap_or(0);
-                match self.unix_path_at(cx, ptr, mem) {
-                    Some((id, missing)) => (Some(id), missing),
+                match Self::unix_path(ptr, mem) {
+                    Some(path) => match self.unix_socket_at(&mut self.vfs_for(cx), cx, &path) {
+                        Ok((id, missing)) => (Some(id), missing),
+                        Err(_) => (Some(String::new()), true),
+                    },
                     None => (None, false),
                 }
             })
             .collect()
     }
 
-    /// The file an `AF_UNIX` `sockaddr` at `ptr` names, and whether there is
-    /// none; `None` for an abstract name or another family.
-    fn unix_path_at(&self, cx: &ServiceCtx, ptr: u64, mem: &GuestMemory) -> Option<(String, bool)> {
+    /// The path an `AF_UNIX` `sockaddr` at `ptr` names; `None` for an abstract
+    /// name or another family.
+    fn unix_path(ptr: u64, mem: &GuestMemory) -> Option<String> {
         const AF_UNIX: u16 = 1;
         const SUN_PATH_OFFSET: u64 = 2;
         if ptr == 0 {
@@ -14069,11 +14149,24 @@ impl Kernel {
         if first[0] == 0 {
             return None; // abstract, which isn't a file
         }
-        let path = read_path(mem, ptr + SUN_PATH_OFFSET)?;
-        let mut vfs = self.vfs_for(cx);
-        let abs = self.resolve_path(&mut vfs, cx, AT_FDCWD, &path);
-        let missing = vfs.stat(&abs).is_none();
-        Some((vfs.identity(&abs), missing))
+        read_path(mem, ptr + SUN_PATH_OFFSET)
+    }
+
+    /// The socket's file at `path` that a call sends or connects to
+    /// (`unix_find_bsd`), and whether there is none: what names nothing is for
+    /// the call to report, once it knows its socket to be one of these.
+    fn unix_socket_at(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        path: &str,
+    ) -> Result<(String, bool), i64> {
+        let at = self.node_at(vfs, cx, AT_FDCWD, path, true)?;
+        let Some(a) = &at.node else {
+            return Err(err(Errno::ECONNREFUSED)); // a pipe
+        };
+        self.may_access_file(vfs, cx, &at.path, a, perm::MAY_WRITE)?;
+        Ok((vfs.identity(&at.path), false))
     }
 
     /// For `bind` of an `AF_UNIX` socket to a path: create the socket's name
@@ -14109,10 +14202,10 @@ impl Kernel {
             return Ok(None);
         };
         let mut vfs = self.vfs_for(cx);
-        let abs = self.resolve_path(&mut vfs, cx, AT_FDCWD, path);
-        if vfs.stat(&abs).is_some() {
-            return Err(err(Errno::EADDRINUSE));
-        }
+        let abs = match self.name_to_make(&mut vfs, cx, AT_FDCWD, path, false) {
+            Err(e) if e == err(Errno::EEXIST) => return Err(err(Errno::EADDRINUSE)),
+            made => made?,
+        };
         let mode = 0o140_000 | (0o777 & !cx.cur.umask);
         match vfs.mknod(&abs, mode) {
             Ok(()) => {
@@ -14132,182 +14225,10 @@ impl Kernel {
         let mut vfs = self.vfs.lock().unwrap();
         vfs.enter(cx.cur.ns.mnt, &cx.cur.root.get());
         vfs.proc_view.clone_from(&cx.proc_view);
+        if cx.on_demand && cx.proc_view.is_none() {
+            vfs.proc_view = Some(Arc::clone(&self.unseen_proc.fs));
+        }
         vfs
-    }
-
-    /// True if any *non-final* component of `abs` exists but is not a directory
-    /// (nor a symlink, which might point at one) — meaning a lookup that failed
-    /// with a missing final component should really be `ENOTDIR`, not `ENOENT`
-    /// (e.g. `stat("file/foo")` where `file` is a regular file). Consulted only
-    /// on the failure path, so the common success case pays nothing. Works
-    /// uniformly across backends since it walks via [`MountTable::stat`].
-    #[allow(clippy::unused_self)]
-    fn has_nondir_component(&self, vfs: &mut MountTable, abs: &str) -> bool {
-        let comps: Vec<&str> = abs.split('/').filter(|c| !c.is_empty()).collect();
-        if comps.len() < 2 {
-            return false;
-        }
-        let mut prefix = String::new();
-        for c in &comps[..comps.len() - 1] {
-            prefix.push('/');
-            prefix.push_str(c);
-            match vfs.stat(&prefix) {
-                Some(a) if a.kind == NodeKind::Symlink => {
-                    let to = vfs.follow(&prefix).and_then(|p| vfs.stat(&p));
-                    if to.is_some_and(|a| a.kind != NodeKind::Dir) {
-                        return true;
-                    }
-                }
-                Some(a) if a.kind != NodeKind::Dir => return true,
-                // A missing intermediate component means the failure is a plain
-                // ENOENT, not ENOTDIR — stop walking.
-                None => return false,
-                _ => {}
-            }
-        }
-        false
-    }
-
-    /// Follow the final-component symlink chain, surfacing a cycle (or an
-    /// over-long chain) as `ELOOP` (an encoded `-i64`) instead of silently
-    /// falling back to the unresolved path — which would make a mutual
-    /// `a -> b -> a` loop `stat`/`open` "succeed" on the link node. Returns the
-    /// resolved path on success (including the case where the final component
-    /// doesn't exist yet — that's `ENOENT` at the caller, not here).
-    ///
-    /// A hop landing on this process's `/proc/self/fd/N` is a magic link to what
-    /// descriptor N has open, wherever that is now (the `mount`, `chdir`, `stat`
-    /// of `/proc/self/fd/N` sandbox tools use to act on a directory they opened
-    /// without a race).
-    fn follow_or_eloop(
-        &self,
-        vfs: &mut MountTable,
-        cx: &ServiceCtx,
-        path: &str,
-    ) -> Result<String, i64> {
-        let mut path = path.to_string();
-        for _ in 0..40 {
-            let mut magic = None;
-            let followed = vfs
-                .follow_until_proc(&path, &mut |p| {
-                    magic = self.own_fd_link(cx, p);
-                    magic.is_some()
-                })
-                .ok_or_else(|| err(Errno::ELOOP))?;
-            let Some(n) = magic else {
-                return Ok(followed);
-            };
-            match cx.cur.fds.get(n) {
-                Some(Fd::File { path: open, .. } | Fd::Dir { path: open, .. }) => {
-                    let open = open.to_string();
-                    if open == path {
-                        return Ok(followed);
-                    }
-                    path = open;
-                }
-                Some(_) => return Ok(followed),
-                None => return Err(err(Errno::ENOENT)),
-            }
-        }
-        Err(err(Errno::ELOOP))
-    }
-
-    /// Whether a guest path ends in a slash ("name/"), which makes its last
-    /// component a directory to look up — Linux's `LOOKUP_FOLLOW |
-    /// LOOKUP_DIRECTORY` in `lookup_last`. [`Self::resolve_path`] normalizes
-    /// the slash away, so a caller checks the raw path. `/` alone isn't one.
-    pub(super) fn trailing_slash(rel: &str) -> bool {
-        rel.len() > 1 && rel.ends_with('/')
-    }
-
-    /// Resolve `rel` against `dirfd` to the node a syscall acts on: the final
-    /// component itself unless `follow`, its symlink chain followed (`ELOOP`
-    /// on a loop) if `follow`. A path ending in `/` (or `/.`) names a
-    /// directory, so its last link is followed whatever `follow` says —
-    /// `lstat("link/")`, `open("link/", O_NOFOLLOW)` and `readlink("link/")`
-    /// all reach the directory — and what isn't one is `ENOTDIR`. A missing
-    /// node is left to the caller (`ENOENT`, or a name to create).
-    pub(super) fn lookup_at(
-        &self,
-        vfs: &mut MountTable,
-        cx: &ServiceCtx,
-        dirfd: i64,
-        rel: &str,
-        follow: bool,
-    ) -> Result<String, i64> {
-        let dir = Self::trailing_slash(rel) || rel == "." || rel.ends_with("/.");
-        // (An empty name is `dirfd` itself.)
-        if !follow && !dir || rel.is_empty() {
-            let abs = self.resolve_path(vfs, cx, dirfd, rel);
-            return if follow {
-                self.follow_or_eloop(vfs, cx, &abs)
-            } else {
-                Ok(abs)
-            };
-        }
-        let at = match self.open_lookup(vfs, cx, dirfd, rel, &OpenHow::of_lookup(follow)) {
-            Ok(at) => at,
-            Err(e) => {
-                let gone = Self::removed_dir(cx, dirfd, rel);
-                return gone.map(|d| d.to_string()).ok_or(e);
-            }
-        };
-        let is_dir = |a: &crate::fs::Attrs| a.kind == NodeKind::Dir;
-        if at.directory && (at.fd.is_some() || at.node.as_ref().is_some_and(|a| !is_dir(a))) {
-            return Err(err(Errno::ENOTDIR));
-        }
-        Ok(at.path)
-    }
-
-    /// Follow the final-component symlink chain (bounded), returning the target.
-    /// `None` means the chain exceeded 40 hops (Linux's `MAXSYMLINKS`: a loop) — callers
-    /// that must report `ELOOP` should go through [`Self::follow_or_eloop`].
-    #[allow(clippy::unused_self)]
-    fn follow_symlinks(&self, vfs: &mut MountTable, path: &str) -> Option<String> {
-        vfs.follow(path)
-    }
-
-    /// What the lookup of a program to run fails on other than its absence:
-    /// a loop, `name/` or `name/x` of a file, a symlink not to be followed.
-    fn exec_lookup_error(
-        &self,
-        vfs: &mut MountTable,
-        cx: &ServiceCtx,
-        dirfd: i64,
-        rel: &str,
-        follow: bool,
-    ) -> Option<i64> {
-        match self.lookup_at(vfs, cx, dirfd, rel, follow) {
-            Ok(abs) if !follow => vfs
-                .stat(&abs)
-                .is_some_and(|a| a.kind == NodeKind::Symlink)
-                .then(|| err(Errno::ELOOP)),
-            Err(e) if e != err(Errno::ENOENT) => Some(e),
-            _ => None,
-        }
-    }
-
-    /// Resolve an `execve` target: absolute-ize, then follow symlinks.
-    fn resolve_exec(&self, vfs: &mut MountTable, cx: &mut ServiceCtx, p: &str) -> Option<String> {
-        let abs = self.resolve_path(vfs, cx, AT_FDCWD, p);
-        // Use the current descriptor table even immediately after fork
-        // and dup3. The printable target of a sealed memfd has no pathname.
-        if let Some(fd) = vfs.proc_path(&abs).and_then(|p| self.own_fd_link(cx, p)) {
-            return match cx.cur.fds.get(fd) {
-                Some(Fd::File { path, .. }) => Some(path.to_string()),
-                _ => None,
-            };
-        }
-        // `/proc/self/exe` (and `/proc/<pid>/exe`) is a magic symlink to the
-        // running program — a common way to re-exec oneself. The mount table
-        // has no such node, so resolve it from the live per-task path.
-        if vfs.proc_path(&abs).is_some_and(|path| {
-            matches!(path, "self/exe" | "thread-self/exe")
-                || path == format!("{}/exe", self.visible_pid(cx, cx.cur.tgid))
-        }) {
-            return (!cx.cur.exe.is_empty()).then(|| cx.cur.exe.clone());
-        }
-        self.follow_symlinks(vfs, &abs)
     }
 
     /// Read a program (or its dynamic linker) to load from the mount table,
@@ -14329,8 +14250,7 @@ impl Kernel {
     /// costs its maker nothing. One that couldn't be loaded into the VM
     /// isn't read.
     fn read_image(&self, vfs: &mut MountTable, path: &str) -> Result<Vec<u8>, Errno> {
-        let path = vfs.follow(path).ok_or(Errno::ENOENT)?;
-        let size = vfs.stat(&path).ok_or(Errno::ENOENT)?.size;
+        let size = vfs.stat(path).ok_or(Errno::ENOENT)?.size;
         let most = self.resources.max_memory();
         if most != 0 && size > most {
             return Err(Errno::ENOMEM);
@@ -14339,7 +14259,7 @@ impl Kernel {
         let mut buf = Vec::new();
         buf.try_reserve_exact(size).map_err(|_| Errno::ENOMEM)?;
         buf.resize(size, 0);
-        let cached = self.pc_source_obj(vfs, &path);
+        let cached = self.pc_source_obj(vfs, path);
         let memcg = pagecache::IoTask::memcg();
         // `[off, off + len)` of the file into `buf`, up to its end.
         let fill = |vfs: &mut MountTable, buf: &mut [u8], off: u64, len: u64| -> bool {
@@ -14362,7 +14282,7 @@ impl Kernel {
                     at += n;
                     continue;
                 }
-                match vfs.read_at(&path, at as u64, &mut buf[at..end]) {
+                match vfs.read_at(path, at as u64, &mut buf[at..end]) {
                     Ok(0) => break,
                     Ok(n) => at += n,
                     Err(_) => return false,
@@ -21345,7 +21265,10 @@ mod tests {
         );
         // (The running task is out of the table for its slice.)
         cx.cur = sh.procs[0].take().unwrap().info;
-        let tasks = k.visible_tasks(&cx, None, None).unwrap();
+        let tasks = k
+            .visible_tasks(&cx, &[], &GuestMemory::new(0, 4096))
+            .unwrap()
+            .0;
         let sleeper = tasks.iter().find(|t| t.pid == 2).expect("it is listed");
         assert_eq!(sleeper.state, 'S');
     }

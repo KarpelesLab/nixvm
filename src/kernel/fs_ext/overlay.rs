@@ -28,7 +28,7 @@ impl Kernel {
             if path.is_empty() || path.contains('\\') {
                 return Err(err(Errno::EINVAL));
             }
-            self.resolve_followed(vfs, cx, path)
+            self.lookup_at(vfs, cx, super::AT_FDCWD, path, true)
         };
         for opt in options.split(',') {
             let result = match opt.split_once('=') {

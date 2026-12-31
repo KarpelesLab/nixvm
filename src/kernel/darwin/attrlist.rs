@@ -661,11 +661,7 @@ impl Kernel {
         let raw = mem.read_cstr(path, 1025).map_err(|_| efault)?;
         let rel = String::from_utf8_lossy(&raw).into_owned();
         let mut vfs = self.vfs_for(cx);
-        if follow {
-            return self.lookup_at(&mut vfs, cx, dirfd as i64, &rel, true);
-        }
-        let abs = self.resolve_path(&mut vfs, cx, dirfd as i64, &rel);
-        Ok(vfs.follow_until(&abs, &mut |_| true).unwrap_or(abs))
+        self.lookup_at(&mut vfs, cx, dirfd as i64, &rel, follow)
     }
 
     /// `getattrlistbulk(dirfd, attrlist *, buf, size, options)`: the next

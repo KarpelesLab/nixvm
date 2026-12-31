@@ -796,18 +796,6 @@ impl MountTable {
         Some(self.mount_ref(i).lock().fs_type())
     }
 
-    /// Identify a proc lookup before the task's live links are installed.
-    /// Preserve `thread-self` here: resolving it against boot data could
-    /// make an unprivileged process check permissions against PID 1.
-    pub(crate) fn proc_lookup_path(&mut self, abs: &str) -> Option<String> {
-        let m = self.mount_ref(self.best_mount(abs)?);
-        if m.lock().fs_type() == "proc" {
-            Some(m.fs_path(rel_below(abs, &m.point)))
-        } else {
-            self.proc_path(abs).map(str::to_owned)
-        }
-    }
-
     /// The name within procfs, including through a bind mount. An ordinary
     /// file overmounted on a proc path must never acquire proc semantics.
     pub(crate) fn proc_path(&mut self, abs: &str) -> Option<&str> {
@@ -1682,36 +1670,6 @@ impl MountTable {
     /// resolves against the guest root, never the host's. `None` for a loop
     /// (more than 40 hops) or a dangling intermediate link.
     pub fn follow(&mut self, abs_path: &str) -> Option<String> {
-        self.follow_until(abs_path, &mut |_| false)
-    }
-
-    /// [`Self::follow`], stopping at the first hop `stop` says to — where the
-    /// kernel finds a "magic" link (`/proc/self/fd/N`) that names an open
-    /// descriptor rather than a path.
-    pub fn follow_until(
-        &mut self,
-        abs_path: &str,
-        stop: &mut dyn FnMut(&str) -> bool,
-    ) -> Option<String> {
-        self.follow_checked(abs_path, &mut |_, path| stop(path))
-    }
-
-    /// Like follow_until, but only consider links belonging to procfs.
-    pub(crate) fn follow_until_proc(
-        &mut self,
-        abs_path: &str,
-        stop: &mut dyn FnMut(&str) -> bool,
-    ) -> Option<String> {
-        self.follow_checked(abs_path, &mut |fs, path| {
-            fs.proc_path(path).is_some_and(&mut *stop)
-        })
-    }
-
-    fn follow_checked(
-        &mut self,
-        abs_path: &str,
-        stop: &mut dyn FnMut(&mut Self, &str) -> bool,
-    ) -> Option<String> {
         let mut p = normalize(abs_path);
         for _ in 0..SYMLINK_MAX {
             // The link's directories resolved first: a relative target is read
@@ -1719,9 +1677,6 @@ impl MountTable {
             // holds `ld-linux-x86-64.so.2 -> ../lib/x86_64-linux-gnu/…`, whose
             // `..` is `/usr`, not `/`.
             p = self.canonical(&p);
-            if stop(self, &p) {
-                return Some(p);
-            }
             match self.stat_raw(&p) {
                 Some(a) if a.kind == NodeKind::Symlink => {
                     let target = self.readlink(&p).ok()?;

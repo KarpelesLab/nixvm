@@ -162,8 +162,10 @@ impl Kernel {
                         from_fd(dirfd as i32)?
                     }
                 } else {
-                    let abs = self.lookup_at(vfs, cx, dirfd, &rel, !nofollow)?;
-                    Node::Path(abs, NodeKind::File)
+                    match self.file_at(vfs, cx, dirfd, &rel, !nofollow)? {
+                        Some(abs) => Node::Path(abs, NodeKind::File),
+                        None => Node::Anon,
+                    }
                 }
             }
         };

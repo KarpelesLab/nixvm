@@ -616,7 +616,7 @@ impl Kernel {
             } else {
                 format!("{dir}/{cmd}")
             };
-            if let Some(abs) = self.resolve_exec(&mut vfs, cx, &name)
+            if let Ok(abs) = self.exec_lookup(&mut vfs, cx, super::AT_FDCWD, &name, true)
                 && let Some(attr) = vfs.stat(&abs)
             {
                 if attr.kind == super::NodeKind::File && self.may_exec(&mut vfs, cx, &attr, &abs) {

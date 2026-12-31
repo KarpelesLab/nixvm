@@ -9,9 +9,10 @@
 //! and either succeed or report the benign "unset" error.
 
 use crate::abi::errno::Errno;
-use crate::fs::{MountTable, NodeKind, OpenPath};
+use crate::fs::{MountTable, NodeKind, OpenPath, TaskPart};
 use crate::vcpu::GuestMemory;
 
+use super::namei::{Detour, Opening};
 use super::{AT_FDCWD, Fd, Kernel, ServiceCtx, Shared, err, io_errno, read_path, stat};
 
 mod overlay;
@@ -52,7 +53,7 @@ impl Kernel {
         let Some(rel) = read_path(mem, target) else {
             return err(Errno::EFAULT);
         };
-        let abs = match self.resolve_followed(vfs, cx, &rel) {
+        let abs = match self.lookup_at(vfs, cx, AT_FDCWD, &rel, true) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -91,7 +92,7 @@ impl Kernel {
             if source.is_empty() {
                 return err(Errno::ENOENT); // `kern_path("")`
             }
-            let source = match self.resolve_followed(vfs, cx, &source) {
+            let source = match self.lookup_at(vfs, cx, AT_FDCWD, &source, true) {
                 Ok(p) => p,
                 Err(e) => return e,
             };
@@ -266,21 +267,9 @@ impl Kernel {
                 Err(e) => return e,
             }
         } else {
-            if !rel.starts_with('/') && dirfd != AT_FDCWD {
-                match cx.cur.fds.get(dirfd as i32) {
-                    Some(Fd::Dir { .. }) => {}
-                    Some(_) => return err(Errno::ENOTDIR),
-                    None => return err(Errno::EBADF),
-                }
-            }
-            let abs = self.resolve_path(vfs, cx, dirfd, &rel);
-            if flags & AT_SYMLINK_NOFOLLOW != 0 {
-                abs
-            } else {
-                match self.follow_or_eloop(vfs, cx, &abs) {
-                    Ok(p) => p,
-                    Err(e) => return e,
-                }
+            match self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0) {
+                Ok(p) => p,
+                Err(e) => return e,
             }
         };
         if vfs.stat(&abs).is_none() {
@@ -315,17 +304,12 @@ impl Kernel {
         let Some(rel) = read_path(mem, path) else {
             return err(Errno::EFAULT);
         };
-        let abs = match self.resolve_followed(vfs, cx, &rel) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        match vfs.stat(&abs) {
-            Some(st) if st.kind == NodeKind::Dir => {
-                cx.cur.root = vfs.open_dir(&abs);
+        match self.directory_at(vfs, cx, &rel) {
+            Ok(dir) => {
+                cx.cur.root = dir;
                 0
             }
-            Some(_) => err(Errno::ENOTDIR),
-            None => err(Errno::ENOENT),
+            Err(e) => e,
         }
     }
 
@@ -355,7 +339,8 @@ impl Kernel {
             return err(Errno::ENOENT); // `getname`
         }
         let mut vfs = self.vfs_for(cx);
-        let follow = |this: &Self, vfs: &mut MountTable, p: &str| this.resolve_followed(vfs, cx, p);
+        let follow =
+            |this: &Self, vfs: &mut MountTable, p: &str| this.lookup_at(vfs, cx, AT_FDCWD, p, true);
         let new_root = match follow(self, &mut vfs, &new_root) {
             Ok(p) => p,
             Err(e) => return e,
@@ -435,14 +420,9 @@ impl Kernel {
             return err(Errno::ENOENT); // `getname`
         }
         let mut vfs = self.vfs_for(cx);
-        let abs = self.resolve_path(&mut vfs, cx, AT_FDCWD, &rel);
-        let abs = if flags & 8 == 0 {
-            match self.follow_or_eloop(&mut vfs, cx, &abs) {
-                Ok(p) => p,
-                Err(e) => return e,
-            }
-        } else {
-            abs
+        let abs = match self.lookup_at(&mut vfs, cx, AT_FDCWD, &rel, flags & 8 == 0) {
+            Ok(p) => p,
+            Err(e) => return e,
         };
         let dev = self.fsn_unmounting(&mut vfs, &abs);
         let unmounted = vfs.unmount(&abs, flags & MNT_DETACH != 0);
@@ -577,14 +557,10 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        let abs = match self.lookup_at(vfs, cx, AT_FDCWD, &rel, true) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        if vfs.stat(&abs).is_none() {
-            return err(Errno::ENOENT);
+        match self.file_at(vfs, cx, AT_FDCWD, &rel, true) {
+            Ok(abs) => write_statfs_or_fault(mem, buf, vfs, abs.as_deref()),
+            Err(e) => e,
         }
-        write_statfs_or_fault(mem, buf, vfs, Some(&abs))
     }
 
     /// `fstatfs(fd, buf)` — as `statfs`, keyed by an open fd.
@@ -615,87 +591,19 @@ impl Kernel {
         write_statfs_or_fault(mem, buf, &mut vfs, path.as_deref())
     }
 
-    /// `readlinkat(dirfd, path, buf, bufsz)` — copy the link target (truncated
-    /// to `bufsz`, not NUL-terminated) and return the byte count.
-    /// If `abs` is `/proc/self/fd/<n>` or `/proc/<this-pid>/fd/<n>`, return the
-    /// symlink target for descriptor `n` from the running task's live fd table
-    /// (the path for a file/dir, an `anon_inode:`/`pipe:`/`socket:` name
-    /// otherwise). Another task's table may be checked out on an SMP
-    /// worker. In that case block the call so the scheduler retries it.
-    pub(super) fn proc_fd_link(&self, cx: &mut ServiceCtx, abs: &str) -> Option<String> {
-        let rest = abs.strip_prefix("/proc/")?;
-        let me = self.visible_pid(cx, cx.cur.tgid).to_string();
-        if rest == "self" {
-            return Some(me);
-        }
-        let (who, tail) = rest.split_once('/')?;
-        if who != "self" && who != "thread-self" && who != me {
-            // Another process's program, for a reader that may trace it (a
-            // debugger attaching by pid finds the binary there).
-            if tail != "exe" && !tail.starts_with("fd/") {
-                return None;
-            }
-            let pid: i32 = who.parse().ok()?;
-            if pid <= 0 {
-                return None; // invisible tasks have visible_pid == 0
-            }
-            let sh = self.shared.lock().unwrap();
-            let info = sh
-                .procs
-                .iter()
-                .flatten()
-                .map(|p| &p.info)
-                .find(|i| !i.is_thread && self.visible_pid(cx, i.tgid) == pid)?;
-            if !self.may_trace_proc(cx, info) || matches!(info.run, super::RunState::Zombie(_)) {
-                return None;
-            }
-            if tail == "exe" {
-                return (!info.exe.is_empty()).then(|| Self::as_seen_from_root(cx, &info.exe));
-            }
-            let fd: i32 = tail.strip_prefix("fd/")?.parse().ok()?;
-            let table = if info.files == cx.cur.files {
-                &cx.cur.fds
-            } else if let Some(table) = sh.file_tables.get(info.files)? {
-                table
-            } else {
-                // Checking a table back in doesn't wake a parked reader.
-                cx.retry_busy();
-                return None;
-            };
-            return Some(Self::as_seen_from_root(cx, &fd_link_target(table.get(fd)?)));
-        }
-        // `/proc/self/{exe,cwd,root}` resolve to *live* per-task state, not
-        // procfs's static snapshot — programs read these to locate themselves.
-        match tail {
-            "exe" => {
-                return (!cx.cur.exe.is_empty()).then(|| Self::as_seen_from_root(cx, &cx.cur.exe));
-            }
-            // (Only `getcwd` says that it is unreachable.)
-            "cwd" => {
-                let shown = Self::cwd_shown(cx, &cx.cur.cwd);
-                let path = shown.strip_prefix("(unreachable)").unwrap_or(&shown);
-                return Some(path.to_string());
-            }
-            "root" => return Some("/".to_string()),
-            _ => {}
-        }
-        let n: i32 = tail.strip_prefix("fd/")?.parse().ok()?;
-        Some(Self::as_seen_from_root(
-            cx,
-            &fd_link_target(cx.cur.fds.get(n)?),
-        ))
-    }
-
     /// Everything visible from this task, with the numbers it knows them by. Threads
     /// don't get an entry of their own at the top level, on Linux or here.
-    /// `maps_of` is the task (as this one numbers it) whose `maps` is being
-    /// read, if any: only its address space is rendered, a walk of all of it.
+    /// With them, the directories of the tasks (as this one numbers them) of
+    /// `parts`, with those parts of them, which are more work to tell: each
+    /// has to be one this one may trace (`EACCES`). `EAGAIN` if another CPU
+    /// has what tells of one for now.
+    #[allow(clippy::type_complexity)]
     pub(super) fn visible_tasks(
         &self,
         cx: &ServiceCtx,
-        maps_of: Option<u32>,
-        protected: Option<u32>,
-    ) -> Result<Vec<crate::fs::ProcTask>, i64> {
+        parts: &[(u32, TaskPart)],
+        mem: &GuestMemory,
+    ) -> Result<(Vec<crate::fs::ProcTask>, Vec<crate::fs::ProcSelf>), i64> {
         use super::RunState;
         let sh = self.shared.lock().unwrap();
         let describe = |info: &super::ProcInfo| {
@@ -704,9 +612,6 @@ impl Kernel {
                 return Ok(None);
             }
             let traceable = self.may_trace_proc(cx, info);
-            if protected == Some(pid) && !traceable {
-                return Err(err(Errno::EACCES));
-            }
             let (owner, status_ids, id_files) = {
                 let users = self.users.lock().unwrap();
                 let (owner, ids) = Self::task_ids(&users, cx.cur.ns.user, info);
@@ -751,41 +656,91 @@ impl Kernel {
                 },
                 // Memory sorts before the task list. Retry the syscall
                 // if a concurrent reader holds it instead of reporting EOF.
-                maps: if maps_of == Some(pid)
-                    && info.mm != cx.cur.mm
-                    && traceable
-                    && let Some(space) = sh.spaces.get(info.mm)
-                {
+                maps: if !traceable || !parts.contains(&(pid, TaskPart::Maps)) {
+                    String::new()
+                } else if info.mm == cx.cur.mm {
+                    Self::render_maps(cx, mem)
+                } else if let Some(space) = sh.spaces.get(info.mm) {
                     let m = space.try_lock().map_err(|_| err(Errno::EAGAIN))?;
                     Self::render_maps(cx, &m)
                 } else {
                     String::new()
                 },
+                traceable,
             }))
         };
-        sh.procs
-            .iter()
-            .flatten()
-            .map(|p| &p.info)
-            // SMP leaves an in-flight stand-in for the current task.
-            .filter(|info| info.pid != cx.cur.pid)
-            .chain([&cx.cur])
-            .filter(|info| !info.is_thread)
+        let processes = || {
+            sh.procs
+                .iter()
+                .flatten()
+                .map(|p| &p.info)
+                // SMP leaves an in-flight stand-in for the current task.
+                .filter(|info| info.pid != cx.cur.pid)
+                .chain([&cx.cur])
+                .filter(|info| !info.is_thread)
+        };
+        let tasks = processes()
             .filter_map(|info| describe(info).transpose())
-            .collect()
+            .collect::<Result<Vec<_>, i64>>()?;
+        let mut others = Vec::new();
+        for info in processes() {
+            let pid = self.visible_pid(cx, info.tgid) as u32;
+            let asked = |part| parts.contains(&(pid, part));
+            if pid == 0 || !parts.iter().any(|(p, _)| *p == pid) {
+                continue;
+            }
+            if !self.may_trace_proc(cx, info) {
+                return Err(err(Errno::EACCES));
+            }
+            // A zombie has let go of all it held.
+            let live = !matches!(info.run, RunState::Zombie(_));
+            let nothing = super::FdTable::default();
+            // A running task's descriptors and directories are checked out.
+            let busy = || err(Errno::EAGAIN);
+            let fds = if !live || !asked(TaskPart::Fds) {
+                &nothing
+            } else if info.files == cx.cur.files {
+                &cx.cur.fds
+            } else {
+                let table = sh.file_tables.get(info.files).ok_or_else(busy)?;
+                table.as_ref().ok_or_else(busy)?
+            };
+            // (Another mount namespace's paths lead elsewhere here.)
+            let seen = info.ns.mnt == cx.cur.ns.mnt;
+            let (cwd, root) = if !live || !seen || !asked(TaskPart::Cwd) {
+                (None, None)
+            } else if info.fs == cx.cur.fs {
+                (Some(&cx.cur.cwd), Some(&cx.cur.root))
+            } else {
+                let fs = sh.cwd_tables.get(info.fs).ok_or_else(busy)?;
+                let fs = fs.as_ref().ok_or_else(busy)?;
+                (Some(&fs.cwd), Some(&fs.root))
+            };
+            let mut of = self.proc_task_live(cx, info, fds, cwd, root);
+            of.tids = self.visible_thread_ids(cx, &sh, info.tgid);
+            if !live {
+                of.exe.clear();
+            }
+            of.maps = tasks
+                .iter()
+                .find(|t| t.pid == pid)
+                .map(|t| t.maps.clone())
+                .unwrap_or_default();
+            others.push(of);
+        }
+        Ok((tasks, others))
     }
 
-    /// The threads of this task's process, as it numbers them.
-    pub(super) fn visible_thread_ids(&self, cx: &ServiceCtx) -> Vec<u32> {
+    /// The threads of process `tgid`, as this task numbers them.
+    pub(super) fn visible_thread_ids(&self, cx: &ServiceCtx, sh: &Shared, tgid: i32) -> Vec<u32> {
         use super::RunState;
-        let sh = self.shared.lock().unwrap();
         let mut tids: Vec<u32> = sh
             .procs
             .iter()
             .flatten()
             .map(|p| &p.info)
-            .filter(|i| i.tgid == cx.cur.tgid && !matches!(i.run, RunState::Zombie(_)))
-            .chain([&cx.cur])
+            .filter(|i| i.tgid == tgid && !matches!(i.run, RunState::Zombie(_)))
+            .chain((cx.cur.tgid == tgid).then_some(&cx.cur))
             .map(|i| self.visible_pid(cx, i.pid) as u32)
             .filter(|&t| t != 0)
             .collect();
@@ -798,13 +753,37 @@ impl Kernel {
     /// fds) for the running task, so procfs renders the real running program
     /// instead of the boot-time placeholder. Called just before a `/proc` read.
     pub(super) fn proc_self_live(&self, cx: &ServiceCtx) -> crate::fs::ProcSelf {
-        let fds = cx
-            .cur
-            .fds
-            .iter()
-            .map(|(n, fd)| (n as u32, Self::as_seen_from_root(cx, &fd_link_target(fd))))
-            .collect();
-        let (uid_map, gid_map, setgroups) = self.proc_identity_files(cx);
+        crate::fs::ProcSelf {
+            status_ids: self.status_id_lines(cx),
+            ..self.proc_task_live(
+                cx,
+                &cx.cur,
+                &cx.cur.fds,
+                Some(&cx.cur.cwd),
+                Some(&cx.cur.root),
+            )
+        }
+    }
+
+    /// [`Self::proc_self_live`] of task `info`, with these descriptors and
+    /// directories, for the running one to read.
+    fn proc_task_live(
+        &self,
+        cx: &ServiceCtx,
+        info: &super::ProcInfo,
+        fds: &super::FdTable,
+        cwd: Option<&OpenPath>,
+        root: Option<&OpenPath>,
+    ) -> crate::fs::ProcSelf {
+        // (Only `getcwd` says of one that it is unreachable.)
+        let shown = |dir: Option<&OpenPath>| {
+            let shown = dir.map(|dir| Self::cwd_shown(cx, dir)).unwrap_or_default();
+            match shown.strip_prefix("(unreachable)") {
+                Some(path) => path.to_string(),
+                None => shown,
+            }
+        };
+        let (uid_map, gid_map, setgroups) = self.users.lock().unwrap().identity_files(info.ns.user);
         let boot = self.guest_monotonic();
         crate::fs::ProcSelf {
             uptime: Some(self.uptime(cx)),
@@ -813,37 +792,37 @@ impl Kernel {
             uid_map,
             gid_map,
             setgroups,
-            timens_offsets: super::userns::render_time_offsets(self.time_offsets_for(cx)),
-            limits: render_limits(&cx.cur.rlimits),
+            timens_offsets: super::userns::render_time_offsets(self.time_offsets_of(info.ns.time)),
+            limits: render_limits(&info.rlimits),
             hostname: String::new(),
             domainname: String::new(),
-            cgroup: self.cgroup_line(cx, cx.cur.pid),
+            cgroup: self.cgroup_line(cx, info.pid),
             mounts: Vec::new(),
-            comm: cx.cur.comm.clone(),
-            cmdline: cx.cur.cmdline.clone(),
-            exe: Self::as_seen_from_root(cx, &cx.cur.exe),
-            cwd: Self::as_seen_from_root(cx, &cx.cur.cwd.get()),
-            pid: self.visible_pid(cx, cx.cur.tgid) as u32,
-            ppid: self.visible_pid(cx, cx.cur.ppid) as u32,
+            comm: info.comm.clone(),
+            cmdline: info.cmdline.clone(),
+            exe: Self::as_seen_from_root(cx, &info.exe),
+            cwd: shown(cwd),
+            root: shown(root),
+            pid: self.visible_pid(cx, info.tgid) as u32,
+            ppid: self.visible_pid(cx, info.ppid) as u32,
             owner: {
                 let users = self.users.lock().unwrap();
-                Self::task_ids(&users, cx.cur.ns.user, &cx.cur).0
+                Self::task_ids(&users, cx.cur.ns.user, info).0
             },
-            tid: self.visible_pid(cx, cx.cur.pid) as u32,
+            tid: self.visible_pid(cx, info.pid) as u32,
             tids: Vec::new(),
-            status_ids: self.status_id_lines(cx),
-            status_security: format!(
-                "{}{}",
-                cx.cur.caps.status_lines(),
-                sandbox_of(&cx.cur).lines()
-            ),
-            tracer: self.visible_pid(cx, cx.cur.tracer()) as u32,
-            fds,
-            auxv: cx.cur.auxv.clone(),
+            status_ids: String::new(),
+            status_security: format!("{}{}", info.caps.status_lines(), sandbox_of(info).lines()),
+            tracer: self.visible_pid(cx, info.tracer()) as u32,
+            fds: fds
+                .iter()
+                .map(|(n, fd)| (n as u32, Self::as_seen_from_root(cx, &fd_link_target(fd))))
+                .collect(),
+            auxv: info.auxv.clone(),
             arch: Some(self.arch),
             compat32: cx.cur.personality & 0xff == super::PER_LINUX32,
             cpu: self.cpu_features,
-            syscall: syscall_line(&cx.cur),
+            syscall: syscall_line(info),
             seccomp_logged: Some(super::seccomp::logged_names(
                 self.seccomp_logged
                     .load(std::sync::atomic::Ordering::Relaxed),
@@ -853,9 +832,7 @@ impl Kernel {
                     .load(std::sync::atomic::Ordering::Relaxed),
             ),
             inotify_limits: Some(self.inotify_limits()),
-            fdinfo: cx
-                .cur
-                .fds
+            fdinfo: fds
                 .iter()
                 .filter_map(|(n, fd)| match fd {
                     Fd::Inotify(file) => Some((n as u32, file.fdinfo())),
@@ -1018,74 +995,8 @@ impl Kernel {
         out
     }
 
-    /// Making a non-directory under a name with a trailing slash ("name/"):
-    /// Linux's `filename_create` drops the create intent for it, so the name
-    /// is `EEXIST` if something is there and `ENOENT` if not. (`mkdir` is the
-    /// one creator a slash suits; it doesn't come here.)
-    pub(super) fn create_with_slash(vfs: &mut MountTable, abs: &str) -> i64 {
-        if vfs.stat(abs).is_some() {
-            err(Errno::EEXIST)
-        } else {
-            err(Errno::ENOENT)
-        }
-    }
-
-    /// The error removing `rel` (resolved, unfollowed: `abs`) gets from a
-    /// trailing slash, if any. The slash doesn't follow the name being
-    /// removed: `unlink("name/")` is `EISDIR` for a directory and `ENOTDIR`
-    /// for anything else, a symlink to a directory included (`do_unlinkat`'s
-    /// `slashes:`), and `rmdir("link/")` is `ENOTDIR` (`may_delete`).
-    pub(super) fn remove_with_slash(
-        vfs: &mut MountTable,
-        rel: &str,
-        abs: &str,
-        rmdir: bool,
-    ) -> Option<i64> {
-        if !Self::trailing_slash(rel) {
-            return None;
-        }
-        let kind = vfs.stat(abs)?.kind;
-        if kind != NodeKind::Dir {
-            Some(err(Errno::ENOTDIR))
-        } else if rmdir {
-            None
-        } else {
-            Some(err(Errno::EISDIR))
-        }
-    }
-
-    /// The error a rename gets from a trailing slash, if any: unless the
-    /// source is a directory (unfollowed — a link to one isn't), a slash on
-    /// either name is `ENOTDIR`; for `RENAME_EXCHANGE`, likewise a slash on a
-    /// target that isn't a directory (`do_renameat2`). A missing source is
-    /// left to the rename itself (`ENOENT`).
-    pub(super) fn rename_with_slash(
-        vfs: &mut MountTable,
-        (old, from): (&str, &str),
-        (new, to): (&str, &str),
-        flags: u64,
-    ) -> Option<i64> {
-        const RENAME_NOREPLACE: u64 = 1;
-        const RENAME_EXCHANGE: u64 = 2;
-        let (old_slash, new_slash) = (Self::trailing_slash(old), Self::trailing_slash(new));
-        if !old_slash && !new_slash {
-            return None;
-        }
-        let is_dir = |vfs: &mut MountTable, p: &str| vfs.stat(p).map(|a| a.kind == NodeKind::Dir);
-        let from_dir = is_dir(vfs, from)?;
-        if flags & RENAME_NOREPLACE != 0 && vfs.stat(to).is_some() {
-            return Some(err(Errno::EEXIST));
-        }
-        let exchange = flags & RENAME_EXCHANGE != 0;
-        if exchange && new_slash && is_dir(vfs, to) == Some(false) {
-            return Some(err(Errno::ENOTDIR));
-        }
-        if !from_dir && (old_slash || (!exchange && new_slash)) {
-            return Some(err(Errno::ENOTDIR));
-        }
-        None
-    }
-
+    /// `readlinkat(dirfd, path, buf, bufsz)` — copy the link target (truncated
+    /// to `bufsz`, not NUL-terminated) and return the byte count.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sys_readlinkat(
         &self,
@@ -1130,7 +1041,18 @@ impl Kernel {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let target = match vfs.readlink(&abs) {
+        // (A namespace's name is known with the task list only.)
+        if let Some(link) = vfs.proc_path(&abs)
+            && super::ns::parse_ns_path(&format!("/proc/{link}")).is_some()
+        {
+            let link = link.to_string();
+            return Self::detour(cx, Detour::Ns(link));
+        }
+        let target = vfs.readlink(&abs);
+        if let Err(e) = self.proc_seen(cx) {
+            return e;
+        }
+        let target = match target {
             Ok(t) => t,
             Err(e) => return io_errno(&e),
         };
@@ -1158,13 +1080,10 @@ impl Kernel {
         else {
             return err(Errno::EFAULT);
         };
-        if let Some(e) = self.dot_name(vfs, cx, newdirfd, &link, Errno::EEXIST) {
-            return e;
-        }
-        let abs = self.resolve_path(vfs, cx, newdirfd, &link);
-        if Self::trailing_slash(&link) {
-            return Self::create_with_slash(vfs, &abs);
-        }
+        let abs = match self.name_to_make(vfs, cx, newdirfd, &link, false) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         match vfs.symlink(&target, &abs) {
             Ok(()) => {
                 self.own_new_node(vfs, cx, &abs);
@@ -1216,10 +1135,10 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        if let Some(e) = self.dot_name(vfs, cx, dirfd, &rel, Errno::EEXIST) {
-            return e;
-        }
-        let abs = self.resolve_path(vfs, cx, dirfd, &rel);
+        let abs = match self.name_to_make(vfs, cx, dirfd, &rel, true) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         match vfs.mkdir(&abs, (mode & 0o1777) as u32 & !cx.cur.umask) {
             Ok(()) => {
                 self.own_new_node(vfs, cx, &abs);
@@ -1262,30 +1181,20 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        // An empty path names nothing (`unlink("")` is ENOENT, as CUDA
-        // expects before it binds its abstract socket).
-        if rel.is_empty() {
-            return err(Errno::ENOENT);
+        let rmdir = flags & AT_REMOVEDIR != 0;
+        match self.name_to_remove(vfs, cx, dirfd, &rel, rmdir) {
+            Ok(abs) => self.remove_name(vfs, &abs, rmdir),
+            Err(e) => e,
         }
-        // `rmdir` of `.` or `..`, which can't be what goes (`do_rmdir`).
-        let up = rel.trim_end_matches('/').ends_with("..");
-        let e = match flags & AT_REMOVEDIR != 0 {
-            true if up => Errno::ENOTEMPTY,
-            true => Errno::EINVAL,
-            false => Errno::EISDIR,
-        };
-        if let Some(e) = self.dot_name(vfs, cx, dirfd, &rel, e) {
-            return e;
-        }
-        let abs = self.resolve_path(vfs, cx, dirfd, &rel);
-        if let Some(e) = Self::remove_with_slash(vfs, &rel, &abs, flags & AT_REMOVEDIR != 0) {
-            return e;
-        }
-        let gone = self.fsn_removing(vfs, &abs);
-        let r = if flags & AT_REMOVEDIR != 0 {
-            vfs.rmdir(&abs)
+    }
+
+    /// Remove the file, or with `rmdir` the directory, at `abs`.
+    pub(super) fn remove_name(&self, vfs: &mut MountTable, abs: &str, rmdir: bool) -> i64 {
+        let gone = self.fsn_removing(vfs, abs);
+        let r = if rmdir {
+            vfs.rmdir(abs)
         } else {
-            vfs.unlink(&abs)
+            vfs.unlink(abs)
         };
         match r {
             Ok(()) => {
@@ -1458,7 +1367,10 @@ impl Kernel {
                     of_fd(cx)
                 }
             } else {
-                self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0)
+                match self.file_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0) {
+                    Ok(None) => return 0, // a pipe
+                    found => found.map(Option::unwrap_or_default),
+                }
             }
         };
         let abs = match abs {
@@ -1506,8 +1418,13 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        let abs = match self.lookup_at(vfs, cx, dirfd, &rel, true) {
-            Ok(p) => p,
+        let abs = match self.node_at(vfs, cx, dirfd, &rel, true) {
+            // A link's own mode, by a descriptor `O_PATH` opened of it.
+            Ok(Opening { node: Some(a), .. }) if a.kind == NodeKind::Symlink => {
+                return err(Errno::EOPNOTSUPP);
+            }
+            Ok(Opening { node: None, .. }) => return 0, // a pipe
+            Ok(Opening { path, .. }) => path,
             Err(e) => return e,
         };
         if self.seal_blocks_chmod(vfs, &abs, mode as u32) {
@@ -1637,8 +1554,9 @@ impl Kernel {
             }
             cx.cur.cwd.to_string()
         } else {
-            match self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0) {
-                Ok(p) => p,
+            match self.file_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0) {
+                Ok(Some(p)) => p,
+                Ok(None) => return 0, // a pipe
                 Err(e) => return e,
             }
         };
@@ -1705,13 +1623,10 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        if let Some(e) = self.dot_name(vfs, cx, dirfd, &rel, Errno::EEXIST) {
-            return e;
-        }
-        let abs = self.resolve_path(vfs, cx, dirfd, &rel);
-        if Self::trailing_slash(&rel) {
-            return Self::create_with_slash(vfs, &abs);
-        }
+        let abs = match self.name_to_make(vfs, cx, dirfd, &rel, false) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         // The type bits as given, the permissions less the umask.
         let mode = mode as u32 & !(cx.cur.umask & 0o777);
         match vfs.mknod(&abs, mode) {
@@ -1724,67 +1639,22 @@ impl Kernel {
         }
     }
 
-    /// Whether `from` and `to` are two names of one file (hard links), which
-    /// a rename leaves both as they are (`vfs_rename`'s `source == target`)
-    /// on every filesystem.
-    pub(super) fn same_file(vfs: &mut MountTable, from: &str, to: &str) -> bool {
-        from != to
-            && vfs
-                .stat(from)
-                .filter(|a| a.kind != NodeKind::Dir && a.nlink > 1)
-                .is_some_and(|a| {
-                    vfs.stat(to)
-                        .is_some_and(|b| (a.dev, a.inode) == (b.dev, b.inode))
-                })
-    }
-
-    /// `renameat(olddirfd, old, newdirfd, new)` / `renameat2(..., flags)`.
-    /// `RENAME_NOREPLACE` fails with `EEXIST` if the target exists (atomic
-    /// create-if-absent); `RENAME_EXCHANGE` atomically swaps the two paths.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn sys_renameat(
-        &self,
-        vfs: &mut MountTable,
-        cx: &mut ServiceCtx,
-        olddirfd: i64,
-        oldptr: u64,
-        newdirfd: i64,
-        newptr: u64,
-        flags: u64,
-        mem: &GuestMemory,
-    ) -> i64 {
-        const RENAME_NOREPLACE: u64 = 1;
-        const RENAME_EXCHANGE: u64 = 2;
-        let (Some(old), Some(new)) = (read_path(mem, oldptr), read_path(mem, newptr)) else {
-            return err(Errno::EFAULT);
-        };
-        let from = self.resolve_path(vfs, cx, olddirfd, &old);
-        let to = self.resolve_path(vfs, cx, newdirfd, &new);
-        if let Some(e) = Self::rename_with_slash(vfs, (&old, &from), (&new, &to), flags) {
-            return e;
-        }
-        if flags & RENAME_NOREPLACE != 0 && vfs.stat(&to).is_some() {
-            return err(Errno::EEXIST);
-        }
-        if Self::same_file(vfs, &from, &to) {
-            return 0;
-        }
-        if flags & RENAME_EXCHANGE != 0 {
-            // Both must exist; swap via a temporary name (in-memory, single-
+    /// Rename `from` to `to`, which [`Self::names_to_rename`] found, or with
+    /// `exchange` swap them.
+    pub(super) fn rename_found(vfs: &mut MountTable, from: &str, to: &str, exchange: bool) -> i64 {
+        if exchange {
+            // Swapped by way of a temporary name (in-memory, single-
             // threaded per syscall, so the temp path is safe to reuse).
-            if vfs.stat(&from).is_none() || vfs.stat(&to).is_none() {
-                return err(Errno::ENOENT);
-            }
             let tmp = format!("{to}{EXCHANGE_SUFFIX}");
-            if vfs.rename(&from, &tmp).is_err()
-                || vfs.rename(&to, &from).is_err()
-                || vfs.rename(&tmp, &to).is_err()
+            if vfs.rename(from, &tmp).is_err()
+                || vfs.rename(to, from).is_err()
+                || vfs.rename(&tmp, to).is_err()
             {
                 return err(Errno::EIO);
             }
             return 0;
         }
-        match vfs.rename(&from, &to) {
+        match vfs.rename(from, to) {
             Ok(()) => 0,
             Err(e) => io_errno(&e),
         }
@@ -1814,22 +1684,16 @@ impl Kernel {
             return err(Errno::EFAULT);
         };
         if self.trace {
-            let abs = self.resolve_path(vfs, cx, dirfd, &rel);
-            self.trace_line(format!("[access] pid={} {abs:?}", cx.cur.pid));
+            self.trace_line(format!("[access] pid={} {rel:?}", cx.cur.pid));
         }
         let who = self.access_who(cx, flags & AT_EACCESS != 0);
-        if !who.exempt()
-            && let Err(e) = self.may_walk(vfs, cx, &who, dirfd, &rel)
-        {
-            return e;
-        }
-        let abs = if rel.is_empty() {
+        let (abs, attrs) = if rel.is_empty() {
             // `""` names nothing (`ENOENT`, dash's `[ -x "" ]`) but with
             // `AT_EMPTY_PATH`: then `dirfd`, or the cwd for `AT_FDCWD`.
             if flags & AT_EMPTY_PATH == 0 {
                 return err(Errno::ENOENT);
             }
-            if dirfd as i32 == AT_FDCWD as i32 {
+            let abs = if dirfd as i32 == AT_FDCWD as i32 {
                 cx.cur.cwd.to_string()
             } else {
                 match cx.cur.fds.get(dirfd as i32) {
@@ -1837,27 +1701,29 @@ impl Kernel {
                     Some(_) => return 0,
                     None => return err(Errno::EBADF),
                 }
+            };
+            let attrs = vfs.stat(&abs);
+            if let Err(e) = self.proc_seen(cx) {
+                return e;
             }
+            let Some(attrs) = attrs else {
+                return err(Errno::ENOENT);
+            };
+            (abs, attrs)
         } else {
             let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-            match self.lookup_at(vfs, cx, dirfd, &rel, follow) {
-                Ok(p) => p,
+            match self.node_as(vfs, cx, &who, dirfd, &rel, follow) {
+                Ok(Opening {
+                    path,
+                    node: Some(node),
+                    ..
+                }) => (path, node),
+                // A pipe or a terminal of its own, which isn't to be run.
+                Ok(_) if mode & 1 != 0 => return err(Errno::EACCES),
+                Ok(_) => return 0,
                 Err(e) => return e,
             }
         };
-        let Some(attrs) = vfs.stat(&abs) else {
-            if self.has_nondir_component(vfs, &abs) {
-                return err(Errno::ENOTDIR);
-            }
-            return err(Errno::ENOENT);
-        };
-        if !who.exempt()
-            && abs != self.resolve_path(vfs, cx, dirfd, &rel)
-            && let Err(e) =
-                self.may_walk(vfs, cx, &who, AT_FDCWD, &Self::as_seen_from_root(cx, &abs))
-        {
-            return e;
-        }
         // Nobody writes to an immutable file (`inode_permission`, before
         // the mode bits are looked at).
         if mode & 2 != 0 && attrs.flags & crate::fs::flags::IMMUTABLE != 0 {
@@ -2078,7 +1944,7 @@ mod tests {
         }
         // RENAME_NOREPLACE onto an existing target → EEXIST, both untouched.
         assert_eq!(
-            k.sys_renameat(
+            k.sys_rename_keep_open(
                 &mut k.vfs.lock().unwrap(),
                 &mut cx,
                 AT_FDCWD,
@@ -2093,7 +1959,7 @@ mod tests {
         assert!(k.vfs.lock().unwrap().stat("/a").is_some());
         // RENAME_EXCHANGE swaps the two files' contents.
         assert_eq!(
-            k.sys_renameat(
+            k.sys_rename_keep_open(
                 &mut k.vfs.lock().unwrap(),
                 &mut cx,
                 AT_FDCWD,

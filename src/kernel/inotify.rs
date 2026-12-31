@@ -239,45 +239,65 @@ impl Kernel {
         if mask & inm::MASK_ADD != 0 && mask & inm::MASK_CREATE != 0 {
             return err(Errno::EINVAL);
         }
-        let Fd::Inotify(file) = file else {
+        let Fd::Inotify(_) = file else {
             // An older snapshot's descriptor took any watch as number 1.
             if self.pollfds.lock().unwrap().is_old_inotify(file) {
                 return 1;
             }
             return err(Errno::EINVAL);
         };
-        let file = Arc::clone(file);
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        let abs = match self.lookup_at(vfs, cx, AT_FDCWD, &rel, mask & inm::DONT_FOLLOW == 0) {
-            Ok(abs) => abs,
+        let at = match self.node_at(vfs, cx, AT_FDCWD, &rel, mask & inm::DONT_FOLLOW == 0) {
+            Ok(at) => at,
             Err(e) => return e,
         };
-        let Some(a) = vfs.stat(&abs) else {
-            return if self.has_nondir_component(vfs, &abs) {
-                err(Errno::ENOTDIR)
-            } else {
-                err(Errno::ENOENT)
-            };
+        let (abs, a) = match (at.node, at.fd) {
+            (Some(a), _) => (at.path, a),
+            // A pipe: watched, though nothing is told of it.
+            (None, Some(n)) => match self.fd_attrs(vfs, cx, n) {
+                Ok(a) => (at.path, a),
+                Err(e) => return e,
+            },
+            (None, None) => return err(Errno::ENOENT),
         };
         if mask & inm::ONLYDIR != 0 && a.kind != NodeKind::Dir {
             return err(Errno::ENOTDIR);
         }
-        let node = (a.dev, a.inode);
+        if let Err(e) = self.may_access_file(vfs, cx, &abs, &a, super::perm::MAY_READ) {
+            return e;
+        }
+        let wd = self.inotify_watch(cx, fd, &a, mask, abs.clone());
+        if wd >= 0 {
+            self.host_watch(vfs, &abs, (a.dev, a.inode));
+        }
+        wd
+    }
+
+    /// Watch the node `a`, found at `path`, through inotify descriptor `fd`.
+    pub(super) fn inotify_watch(
+        &self,
+        cx: &ServiceCtx,
+        fd: u64,
+        a: &crate::fs::Attrs,
+        mask: u32,
+        path: String,
+    ) -> i64 {
+        let Some(Fd::Inotify(file)) = cx.cur.fds.get(fd as i32) else {
+            return err(Errno::EINVAL);
+        };
         let at = WatchPath {
-            path: abs.clone(),
+            path,
             mnt_ns: cx.cur.ns.mnt,
             root: cx.cur.root.to_string(),
         };
+        let node = (a.dev, a.inode);
         match self
             .fsnotify
             .add_watch(file.id, node, a.kind == NodeKind::Dir, mask, at)
         {
-            Ok(wd) => {
-                self.host_watch(vfs, &abs, node);
-                i64::from(wd)
-            }
+            Ok(wd) => i64::from(wd),
             Err(WatchError::Exists) => err(Errno::EEXIST),
             Err(WatchError::NoSpace) => err(Errno::ENOSPC),
         }

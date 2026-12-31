@@ -91,6 +91,13 @@ impl OpenPath {
         }
     }
 
+    /// The directory it was removed from, if it has been: where its `..` leads.
+    #[must_use]
+    pub fn parent(&self) -> Option<Self> {
+        let at = self.0.at.lock().unwrap();
+        at.parent.as_ref().map(|(dir, _)| dir.clone())
+    }
+
     /// The attributes it had when it was removed, if it has been.
     #[must_use]
     pub fn removed(&self) -> Option<Attrs> {

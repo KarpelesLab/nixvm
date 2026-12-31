@@ -35,10 +35,6 @@ const S_IFREG: u32 = 0o100_000;
 /// Unix mode type bit for a symbolic link.
 const S_IFLNK: u32 = 0o120_000;
 
-/// `self/root`'s symlink target. A sandboxed process is never chrooted in
-/// this backend, so it always resolves to the filesystem root.
-const ROOT_TARGET: &str = "/";
-
 /// Every static path this backend knows, in a fixed order. The 1-based index
 /// into this table is the node's inode, which keeps every inode distinct for
 /// free. `self/fd/<n>` entries are not listed here — see [`fd_inode`].
@@ -172,6 +168,7 @@ const PATHS: &[&str] = &[
     "self/task",
     "thread-self",
     "self/fdinfo",
+    "self/mem",
 ];
 
 /// Static top-level file names, in `readdir("")` order.
@@ -233,6 +230,35 @@ pub struct ProcTask {
     pub auxv: Vec<u8>,
     /// Its `maps`, for a reader that may trace it; empty otherwise.
     pub maps: String,
+    /// The reader may trace it: the rest of its directory can be had for the
+    /// asking ([`ProcExtra::Task`]).
+    pub traceable: bool,
+}
+
+/// What a view of `/proc` holds only if it was asked for, being costly to
+/// tell: a lookup that comes to one the view hasn't got asks the kernel for it
+/// (`ProcFs::take_wanted`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcExtra {
+    /// The reader's own `maps` and `smaps`.
+    Maps,
+    /// `net/dev`, `net/route` and what else the network says.
+    Net,
+    /// The directory of another task, by the number the reader knows it by.
+    Task(u32, TaskPart),
+}
+
+/// Which part of another task's directory ([`ProcExtra::Task`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskPart {
+    /// `maps` and `smaps`: a walk of its address space.
+    Maps,
+    /// `fd/`, `fdinfo/`: its descriptors.
+    Fds,
+    /// `cwd`, `root`.
+    Cwd,
+    /// All else.
+    Rest,
 }
 
 /// What `/proc/<pid>/status` says of a task's sandboxing: its `no_new_privs`
@@ -329,9 +355,10 @@ const TASK_FILES: &[&str] = &[
     "uid_map",
 ];
 
-/// A fixed inode range for `/proc/<pid>` entries, which have no table entry.
+/// The inode of what is in `/proc/<pid>`: one of a range for each process
+/// (all within 32 bits, for programs whose `stat` has no more).
 fn task_inode(pid: u32, slot: u64) -> u64 {
-    (1 << 40) + (u64::from(pid) << 8) + slot
+    0x4000_0000 + (u64::from(pid & 0x7fff) << 8) + (slot & 0xff)
 }
 
 /// Entries of `self/ns`, in the order Linux lists them.
@@ -375,6 +402,7 @@ const SELF_FILES: &[&str] = &[
     "oom_score_adj",
     "wchan",
     "environ",
+    "mem",
     "root",
     "sched",
     "schedstat",
@@ -767,6 +795,8 @@ pub struct ProcData {
     pub exe: String,
     /// Absolute path the `self/cwd` symlink resolves to.
     pub cwd: String,
+    /// What the `self/root` symlink reads as.
+    pub root: String,
     /// Body of `self/maps`. Empty means "not injected"; a minimal plausible
     /// map (image + heap + stack) is synthesized instead.
     pub maps: String,
@@ -863,6 +893,7 @@ impl Default for ProcData {
             cmdline: Vec::new(),
             exe: "/bin/busybox".to_string(),
             cwd: "/".to_string(),
+            root: "/".to_string(),
             maps: String::new(),
             comm: "nixvm".to_string(),
             argv0: "busybox".to_string(),
@@ -921,6 +952,7 @@ pub struct ProcSelf {
     pub cmdline: Vec<u8>,
     pub exe: String,
     pub cwd: String,
+    pub root: String,
     pub pid: u32,
     pub ppid: u32,
     /// The reader's effective ids as the VM sees them, which own `self/`.
@@ -970,6 +1002,18 @@ pub struct ProcFs {
     /// The VM's CPUs and memory as they are now, for `cpuinfo`, `stat` and
     /// `meminfo` (see [`ProcFs::with_resources`]).
     res: Option<crate::resources::Resources>,
+    /// The directories of other tasks this view was asked for, each a view
+    /// of that task's own.
+    others: Vec<ProcFs>,
+    /// What this view was made with; `None` for one that isn't of a reader,
+    /// which answers with what it has.
+    extras: Option<Vec<ProcExtra>>,
+    /// The first thing looked at that needs an extra it hasn't got.
+    wanted: Option<ProcExtra>,
+    /// A magic link was read, whose text only tells of the object it is.
+    read_magic: bool,
+    /// Told when anything is looked up here (see [`ProcFs::unprepared`]).
+    asked: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for ProcFs {
@@ -991,7 +1035,97 @@ impl ProcFs {
             },
             disks: None,
             res: None,
+            others: Vec::new(),
+            extras: None,
+            wanted: None,
+            read_magic: false,
+            asked: None,
         }
+    }
+
+    /// A stand-in for the view of a reader the kernel hasn't prepared one for
+    /// yet: `asked` is set when anything is looked up in it, for the kernel
+    /// to see that the call needs one.
+    pub(crate) fn unprepared(asked: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            asked: Some(asked),
+            ..Self::default()
+        }
+    }
+
+    /// Make this the view of a reader, with `extras`, of which `others` are
+    /// the tasks' directories.
+    pub(crate) fn prepared(&mut self, extras: Vec<ProcExtra>, others: Vec<ProcFs>) {
+        self.extras = Some(extras);
+        self.others = others;
+    }
+
+    /// What was looked at that takes an extra this view hasn't got.
+    pub(crate) fn take_wanted(&mut self) -> Option<ProcExtra> {
+        self.wanted.take()
+    }
+
+    /// Whether a magic link has been read since this was last asked: a path
+    /// followed by its text may have come to another file.
+    pub(crate) fn take_read_magic(&mut self) -> bool {
+        std::mem::take(&mut self.read_magic)
+    }
+
+    /// The extra that looking at `rel` (or listing it, with `list`) takes.
+    pub(crate) fn extra_for(&self, rel: &str, list: bool) -> Option<ProcExtra> {
+        if matches!(rel, "net/dev" | "net/route" | "sys/net/ipv4/ip_forward") {
+            return Some(ProcExtra::Net);
+        }
+        let own = self.normalize(rel);
+        if let Some(tail) = own.strip_prefix("self/") {
+            return matches!(tail, "maps" | "smaps").then_some(ProcExtra::Maps);
+        }
+        let (task, tail) = self.other_task(&own)?;
+        let part = match tail {
+            "maps" | "smaps" => TaskPart::Maps,
+            "" | "ns" | "task" | "fd" | "mem" if !list => return None,
+            // (Whether the reader may is asked when they are followed.)
+            "exe" | "cwd" | "root" if !task.traceable && !list => return None,
+            "auxv" | "syscall" if !task.traceable => TaskPart::Rest,
+            _ if task.file(tail).is_some() || tail.starts_with("ns") => return None,
+            "cwd" | "root" => TaskPart::Cwd,
+            _ if tail.starts_with("fd") => TaskPart::Fds,
+            _ if !task.traceable && tail != "exe" => return None,
+            _ => TaskPart::Rest,
+        };
+        Some(ProcExtra::Task(task.pid, part))
+    }
+
+    /// Whether `rel` is one of the names this has for itself only: a reader
+    /// finds nothing under `self`, a link.
+    fn not_a_path(&self, rel: &str) -> bool {
+        (self.extras.is_some() || self.asked.is_some())
+            && matches!(rel.split_once('/'), Some(("self" | "thread-self", _)))
+    }
+
+    /// Something looks at `rel`.
+    fn looked_at(&mut self, rel: &str, list: bool) {
+        if let Some(asked) = &self.asked {
+            asked.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(extras) = &self.extras
+            && self.wanted.is_none()
+            && let Some(x) = self.extra_for(rel, list)
+            && !extras.contains(&x)
+        {
+            self.wanted = Some(x);
+        }
+    }
+
+    /// The view of the other task `rel` is under, if this one has it, for
+    /// what its [`ProcTask`] doesn't tell.
+    fn other_view(&mut self, rel: &str) -> Option<&mut Self> {
+        let (task, tail) = self.other_task(rel)?;
+        let (pid, told) = (task.pid, task.file(tail).is_some());
+        if told || tail.is_empty() || tail.starts_with("ns") {
+            return None;
+        }
+        self.others.iter_mut().find(|o| o.data.pid == pid)
     }
 
     /// Build a procfs whose `cpuinfo`/`stat` render the CPUs `res` has
@@ -1045,6 +1179,7 @@ impl ProcFs {
         d.cmdline = live.cmdline;
         d.exe = live.exe;
         d.cwd = live.cwd;
+        d.root = live.root;
         d.pid = live.pid;
         d.ppid = live.ppid;
         d.owner = live.owner;
@@ -1105,6 +1240,7 @@ impl ProcFs {
     /// `stat` under another task's directory.
     fn other_task_stat(task: &ProcTask, tail: &str) -> Option<Attrs> {
         let (kind, mode, size, slot) = match tail {
+            "exe" | "cwd" | "root" => (NodeKind::Symlink, S_IFLNK | 0o777, 0, 4),
             "" | "ns" | "fd" | "task" => {
                 let slot = match tail {
                     "" => 0,
@@ -1120,6 +1256,7 @@ impl ProcFs {
             {
                 (NodeKind::Symlink, S_IFLNK | 0o777, 0, 4)
             }
+            "mem" => (NodeKind::File, S_IFREG | 0o600, 0, 5),
             name => {
                 let body = task.file(name)?;
                 let mode = if name == "oom_score_adj" {
@@ -1369,6 +1506,14 @@ impl ProcFs {
             _ => return None,
         };
         Some(body.into_bytes())
+    }
+
+    /// A directory entry for `path` of the reader's own directory.
+    fn own_entry(&self, name: &str, path: &str, kind: NodeKind) -> DirEntry {
+        DirEntry {
+            inode: task_inode(self.data.pid, inode_of(path).unwrap_or(0)),
+            ..entry(name, path, kind)
+        }
     }
 
     /// `self/fd/<n>`'s symlink target, if that descriptor is published.
@@ -1911,10 +2056,11 @@ fn inode_of(rel: &str) -> Option<u64> {
     PATHS.iter().position(|p| *p == rel).map(|i| i as u64 + 1)
 }
 
-/// Deterministic inode for a `self/fd/<n>` symlink, kept clear of the
-/// (small, fixed) range [`inode_of`] hands out.
-fn fd_inode(fd: u32) -> u64 {
-    100_000 + u64::from(fd)
+/// The inode of process `pid`'s `fd/<n>`, or with `info` its `fdinfo/<n>`,
+/// clear of those [`inode_of`] and [`task_inode`] hand out.
+fn fd_inode(pid: u32, fd: u32, info: bool) -> u64 {
+    let of = u64::from(pid & 0x7fff) << 16 | u64::from(info) << 15 | u64::from(fd & 0x7fff);
+    0x8000_0000 + of
 }
 
 /// Whether `rel` (already [`ProcFs::normalize`]d) names one of the fixed
@@ -2006,9 +2152,31 @@ impl MountFs for ProcFs {
     }
 
     fn stat(&mut self, rel: &str) -> Option<Attrs> {
+        self.looked_at(rel, false);
+        if self.not_a_path(rel) {
+            return None;
+        }
+        if matches!(rel, "self" | "thread-self") {
+            return Some(Attrs {
+                kind: NodeKind::Symlink,
+                size: 0,
+                mode: S_IFLNK | 0o777,
+                uid: 0,
+                gid: 0,
+                inode: inode_of(rel)?,
+                nlink: 1,
+                rdev: 0,
+                dev: 0,
+                blocks: None,
+                ..Attrs::synthetic()
+            });
+        }
         let rel = self.normalize(rel);
         let rel = rel.as_str();
 
+        if let Some(view) = self.other_view(rel) {
+            return view.stat(rel);
+        }
         if let Some((task, tail)) = self.other_task(rel) {
             return Self::other_task_stat(task, tail);
         }
@@ -2024,7 +2192,7 @@ impl MountFs for ProcFs {
                 mode: S_IFLNK | 0o777,
                 uid: 0,
                 gid: 0,
-                inode: fd_inode(n),
+                inode: fd_inode(self.data.pid, n, false),
                 nlink: 1,
                 rdev: 0,
                 dev: 0,
@@ -2045,7 +2213,7 @@ impl MountFs for ProcFs {
                 mode: S_IFREG | 0o444,
                 uid,
                 gid,
-                inode: fd_inode(n) + 100_000,
+                inode: fd_inode(self.data.pid, n, true),
                 nlink: 1,
                 rdev: 0,
                 dev: 0,
@@ -2054,7 +2222,12 @@ impl MountFs for ProcFs {
             });
         }
 
-        let inode = inode_of(rel)?;
+        let mut inode = inode_of(rel)?;
+        if rel == "self" {
+            inode = task_inode(self.data.pid, 0);
+        } else if rel.starts_with("self/") {
+            inode = task_inode(self.data.pid, inode);
+        }
         let (kind, mode, size) = if is_dir(rel) {
             (NodeKind::Dir, S_IFDIR | 0o555, 0)
         } else if rel == "self/exe" {
@@ -2070,9 +2243,14 @@ impl MountFs for ProcFs {
                 self.data.cwd.len() as u64,
             )
         } else if rel == "self/root" {
-            (NodeKind::Symlink, S_IFLNK | 0o777, ROOT_TARGET.len() as u64)
-        } else if rel == "thread-self" {
-            (NodeKind::Symlink, S_IFLNK | 0o777, 0)
+            (
+                NodeKind::Symlink,
+                S_IFLNK | 0o777,
+                self.data.root.len() as u64,
+            )
+        } else if rel == "self/mem" {
+            // (Reading it is the kernel's.)
+            (NodeKind::File, S_IFREG | 0o600, 0)
         } else if rel
             .strip_prefix("self/ns/")
             .is_some_and(|n| NS_FILES.contains(&n))
@@ -2117,8 +2295,12 @@ impl MountFs for ProcFs {
     }
 
     fn read_at(&mut self, rel: &str, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.looked_at(rel, false);
         let rel = self.normalize(rel);
         let rel = rel.as_str();
+        if let Some(view) = self.other_view(rel) {
+            return view.read_at(rel, off, buf);
+        }
         if let Some((task, tail)) = self.other_task(rel) {
             let body = task.file(tail).ok_or_else(enoent)?;
             return Ok(read_slice(&body, off, buf));
@@ -2141,8 +2323,17 @@ impl MountFs for ProcFs {
     }
 
     fn readdir(&mut self, rel: &str) -> io::Result<Vec<DirEntry>> {
+        self.looked_at(rel, true);
         let rel = self.normalize(rel);
         let rel = rel.as_str();
+        if let Some((task, tail)) = self.other_task(rel) {
+            let pid = task.pid;
+            if !tail.starts_with("ns")
+                && let Some(view) = self.others.iter_mut().find(|o| o.data.pid == pid)
+            {
+                return view.readdir(rel);
+            }
+        }
         if let Some((task, tail)) = self.other_task(rel) {
             let of = |name: &str, kind| DirEntry {
                 name: name.to_string(),
@@ -2153,9 +2344,8 @@ impl MountFs for ProcFs {
                 "" => {
                     let mut out: Vec<DirEntry> =
                         TASK_FILES.iter().map(|n| of(n, NodeKind::File)).collect();
-                    out.push(of("ns", NodeKind::Dir));
-                    out.push(of("fd", NodeKind::Dir));
-                    out.push(of("task", NodeKind::Dir));
+                    out.extend(["ns", "fd", "task"].map(|n| of(n, NodeKind::Dir)));
+                    out.extend(["exe", "cwd", "root"].map(|n| of(n, NodeKind::Symlink)));
                     Ok(out)
                 }
                 "ns" => Ok(NS_FILES.iter().map(|n| of(n, NodeKind::Symlink)).collect()),
@@ -2169,7 +2359,7 @@ impl MountFs for ProcFs {
                     .iter()
                     .map(|n| entry(n, n, NodeKind::File))
                     .collect();
-                out.push(entry("self", "self", NodeKind::Dir));
+                out.extend(["self", "thread-self"].map(|n| entry(n, n, NodeKind::Symlink)));
                 for task in self.data.tasks.iter().filter(|t| t.pid != self.data.pid) {
                     out.push(DirEntry {
                         name: task.pid.to_string(),
@@ -2181,7 +2371,7 @@ impl MountFs for ProcFs {
                     out.push(DirEntry {
                         name: self.data.pid.to_string(),
                         kind: NodeKind::Dir,
-                        inode: inode_of("self").unwrap_or(0),
+                        inode: task_inode(self.data.pid, 0),
                     });
                 }
                 out.push(entry("sys", "sys", NodeKind::Dir));
@@ -2206,18 +2396,17 @@ impl MountFs for ProcFs {
             "self" => Ok(SELF_FILES
                 .iter()
                 .map(|n| {
-                    let path = format!("self/{n}");
                     let kind = match *n {
                         "exe" | "cwd" | "root" => NodeKind::Symlink,
                         "fd" | "ns" | "task" | "fdinfo" => NodeKind::Dir,
                         _ => NodeKind::File,
                     };
-                    entry(n, &path, kind)
+                    self.own_entry(n, &format!("self/{n}"), kind)
                 })
                 .collect()),
             "self/ns" => Ok(NS_FILES
                 .iter()
-                .map(|n| entry(n, &format!("self/ns/{n}"), NodeKind::Symlink))
+                .map(|n| self.own_entry(n, &format!("self/ns/{n}"), NodeKind::Symlink))
                 .collect()),
             "self/fd" => Ok(self
                 .data
@@ -2226,7 +2415,7 @@ impl MountFs for ProcFs {
                 .map(|(fd, _)| DirEntry {
                     name: fd.to_string(),
                     kind: NodeKind::Symlink,
-                    inode: fd_inode(*fd),
+                    inode: fd_inode(self.data.pid, *fd, false),
                 })
                 .collect()),
             "self/fdinfo" => Ok(self
@@ -2236,7 +2425,7 @@ impl MountFs for ProcFs {
                 .map(|(fd, _)| DirEntry {
                     name: fd.to_string(),
                     kind: NodeKind::File,
-                    inode: fd_inode(*fd) + 100_000,
+                    inode: fd_inode(self.data.pid, *fd, true),
                 })
                 .collect()),
             "sys" => Ok(vec![
@@ -2279,24 +2468,31 @@ impl MountFs for ProcFs {
     }
 
     fn readlink(&mut self, rel: &str) -> io::Result<String> {
+        self.looked_at(rel, true);
+        let (pid, tid) = (self.data.pid, self.data.tid);
+        match rel {
+            "self" => return Ok(pid.to_string()),
+            "thread-self" => {
+                let tid = if tid == 0 { pid } else { tid };
+                return Ok(format!("{pid}/task/{tid}"));
+            }
+            _ => {}
+        }
+        self.read_magic = true;
         let rel = self.normalize(rel);
         let rel = rel.as_str();
-        if rel == "self/exe" {
-            return Ok(self.data.exe.clone());
+        if let Some(view) = self.other_view(rel) {
+            return view.readlink(rel);
         }
-        if rel == "self/cwd" {
-            return Ok(self.data.cwd.clone());
-        }
-        if rel == "self/root" {
-            return Ok(ROOT_TARGET.to_string());
-        }
-        if rel == "thread-self" {
-            let tid = if self.data.tid == 0 {
-                self.data.pid
-            } else {
-                self.data.tid
-            };
-            return Ok(format!("{}/task/{tid}", self.data.pid));
+        let named = |target: &str| match target {
+            "" => Err(enoent()), // a task with no program
+            _ => Ok(target.to_string()),
+        };
+        match rel {
+            "self/exe" => return named(&self.data.exe),
+            "self/cwd" => return named(&self.data.cwd),
+            "self/root" => return named(&self.data.root),
+            _ => {}
         }
         if let Some(n) = rel
             .strip_prefix("self/fd/")
@@ -2304,7 +2500,7 @@ impl MountFs for ProcFs {
         {
             return self.fd_target(n).map(str::to_string).ok_or_else(enoent);
         }
-        if inode_of(rel).is_some() {
+        if inode_of(rel).is_some() || self.other_task(rel).is_some() {
             return Err(einval()); // not a symlink
         }
         Err(enoent())
@@ -2348,6 +2544,7 @@ mod tests {
             cmdline: b"prog\0--flag\0".to_vec(),
             exe: "/usr/bin/prog".to_string(),
             cwd: "/home/user".to_string(),
+            root: "/".to_string(),
             maps: String::new(),
             comm: "prog".to_string(),
             argv0: "prog".to_string(),
@@ -2405,6 +2602,7 @@ mod tests {
             syscall: String::new(),
             auxv: Vec::new(),
             maps: String::new(),
+            traceable: false,
         }];
         fs
     }
@@ -2490,6 +2688,44 @@ mod tests {
     }
 
     #[test]
+    fn self_and_thread_self_are_symlinks_to_the_readers_directories() {
+        let mut fs = ProcFs::new(1);
+        fs.set_self(ProcData {
+            pid: 7,
+            tid: 9,
+            ..sample()
+        });
+        for (name, to) in [("self", "7"), ("thread-self", "7/task/9")] {
+            assert_eq!(fs.stat(name).unwrap().kind, NodeKind::Symlink, "{name}");
+            assert_eq!(fs.readlink(name).unwrap(), to);
+            assert!(!fs.take_read_magic(), "{name} is an ordinary link");
+            let entries = fs.readdir("").unwrap();
+            let entry = entries.iter().find(|e| e.name == name).unwrap();
+            assert_eq!(entry.kind, NodeKind::Symlink, "{name}");
+        }
+        assert_eq!(fs.stat("7").unwrap().kind, NodeKind::Dir);
+        // In a reader's view there is nothing below the links themselves.
+        fs.prepared(Vec::new(), Vec::new());
+        assert!(fs.stat("self/exe").is_none());
+        assert_eq!(fs.stat("7/exe").unwrap().kind, NodeKind::Symlink);
+    }
+
+    #[test]
+    fn a_view_asks_for_the_parts_it_was_made_without() {
+        let mut fs = with_tasks();
+        let pid = fs.data.tasks[0].pid;
+        fs.data.tasks[0].traceable = true;
+        fs.prepared(Vec::new(), Vec::new());
+        fs.stat(&format!("{pid}/comm"));
+        assert_eq!(fs.take_wanted(), None);
+        fs.stat(&format!("{pid}/fd/3"));
+        let fds = ProcExtra::Task(pid, TaskPart::Fds);
+        assert_eq!(fs.take_wanted(), Some(fds));
+        fs.stat("net/dev");
+        assert_eq!(fs.take_wanted(), Some(ProcExtra::Net));
+    }
+
+    #[test]
     fn self_exe_is_a_symlink() {
         let mut fs = ProcFs::new(1);
         let attrs = fs.stat("self/exe").unwrap();
@@ -2531,6 +2767,7 @@ mod tests {
             cmdline: b"/bin/myprog\0-x\0".to_vec(),
             exe: "/bin/myprog".to_string(),
             cwd: "/tmp".to_string(),
+            root: "/".to_string(),
             pid: 7,
             ppid: 3,
             owner: (0, 0),

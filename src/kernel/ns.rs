@@ -11,8 +11,8 @@
 
 use crate::abi::errno::Errno;
 
-use super::namei::{O_CREAT, OpenHow};
 use super::{Fd, Kernel, RunState, ServiceCtx, Shared, err};
+use crate::fs::{ProcExtra, TaskPart};
 use crate::vcpu::GuestMemory;
 
 /// The `CLONE_NEW*` flags.
@@ -430,28 +430,60 @@ impl Kernel {
             | Sysno::Fstat
             | Sysno::Lseek
             | Sysno::Splice
-            | Sysno::CopyFileRange => args[0],
+            | Sysno::CopyFileRange
+            | Sysno::Mmap
+            | Sysno::Fchmod
+            | Sysno::Fchown => args[if sys == Sysno::Mmap { 4 } else { 0 }],
             Sysno::Sendfile => args[1],
             _ => return None,
         };
         let (Fd::File { path, .. } | Fd::Dir { path, .. }) = cx.cur.fds.get(fd as i32)? else {
             return None;
         };
-        let inside = format!("/proc/{}", self.vfs_for(cx).proc_path(&path.get())?);
-        self.refresh_procfs(cx, &inside, mem)
+        let rel = self.vfs_for(cx).proc_path(&path.get())?.to_string();
+        let list = matches!(sys, Sysno::Getdents | Sysno::Getdents64);
+        // What it takes to tell that is known once the tasks are, but for
+        // the common ones.
+        if rel.ends_with("maps") {
+            let pid = rel.split('/').next().and_then(|p| p.parse::<i32>().ok());
+            cx.proc_extras.push(match pid {
+                Some(pid) if pid != self.visible_pid(cx, cx.cur.tgid) => {
+                    ProcExtra::Task(pid as u32, TaskPart::Maps)
+                }
+                _ => ProcExtra::Maps,
+            });
+        }
+        loop {
+            if let Some(failure) = self.refresh_procfs(cx, mem) {
+                return Some(failure);
+            }
+            let view = cx.proc_view.as_ref()?;
+            let extra = view
+                .lock()
+                .unwrap()
+                .as_procfs_mut()?
+                .extra_for(&rel, list)?;
+            if cx.proc_extras.contains(&extra) {
+                return None;
+            }
+            cx.proc_extras.push(extra);
+        }
     }
 
     /// Prepare a private procfs renderer for this syscall before taking
-    /// the VFS lock for I/O. The task list sorts before the VFS. Releasing
-    /// and reacquiring that lock mustn't switch views to another reader's.
-    fn refresh_procfs(&self, cx: &mut ServiceCtx, path: &str, mem: &GuestMemory) -> Option<i64> {
-        let maps = path.ends_with("/maps") || path.ends_with("/smaps");
-        let protected = matches!(
-            path.rsplit('/').next()?,
-            "maps" | "smaps" | "auxv" | "syscall" | "exe"
-        ) || path.contains("/fd/");
-        let pid = maps_pid(path);
-        let tasks = match self.visible_tasks(cx, pid.filter(|_| maps), pid.filter(|_| protected)) {
+    /// the VFS lock for I/O, with what [`ServiceCtx::proc_extras`] says.
+    /// The task list sorts before the VFS. Releasing and reacquiring that
+    /// lock mustn't switch views to another reader's.
+    pub(super) fn refresh_procfs(&self, cx: &mut ServiceCtx, mem: &GuestMemory) -> Option<i64> {
+        let extras = cx.proc_extras.clone();
+        let parts: Vec<(u32, TaskPart)> = extras
+            .iter()
+            .filter_map(|x| match x {
+                ProcExtra::Task(pid, part) => Some((*pid, *part)),
+                _ => None,
+            })
+            .collect();
+        let (tasks, others) = match self.visible_tasks(cx, &parts, mem) {
             Ok(tasks) => tasks,
             Err(e) if e == err(Errno::EAGAIN) => {
                 cx.retry_busy();
@@ -459,15 +491,14 @@ impl Kernel {
             }
             Err(e) => return Some(e),
         };
-        let tids = self.visible_thread_ids(cx);
         let mut live = self.proc_self_live(cx);
         live.tasks = tasks;
-        live.tids = tids;
-        if maps {
+        if extras.contains(&ProcExtra::Maps) {
             live.maps = Self::render_maps(cx, mem);
         }
         {
             let mut sh = self.shared.lock().unwrap();
+            live.tids = self.visible_thread_ids(cx, &sh, cx.cur.tgid);
             let uts = sh.uts(cx.cur.ns.uts);
             live.hostname.clone_from(&uts.hostname);
             live.domainname.clone_from(&uts.domainname);
@@ -478,117 +509,65 @@ impl Kernel {
             live.mounts = vfs.listing();
             crate::fs::MountFs::attach_disks(&mut view, &vfs.disks());
         }
-        if matches!(
-            path,
-            "/proc/net/dev" | "/proc/net/route" | "/proc/sys/net/ipv4/ip_forward"
-        ) {
+        if extras.contains(&ProcExtra::Net) {
             let (devices, routes) = self.net.lock().unwrap().proc_network(cx.cur.ns.net);
             view.set_network(devices, routes, cx.cur.ns.net == 0);
         }
+        let others = others
+            .into_iter()
+            .map(|mut task| {
+                task.mounts.clone_from(&live.mounts);
+                let mut of = crate::fs::ProcFs::with_resources(self.resources.clone());
+                of.update_self(task);
+                of
+            })
+            .collect();
         view.update_self(live);
+        view.prepared(extras, others);
         cx.proc_view = Some(std::sync::Arc::new(std::sync::Mutex::new(Box::new(view))));
         None
     }
 
-    /// Answer a syscall aimed at a `/proc/<pid>/ns/<kind>` link, if this is one.
-    /// These don't resolve through the filesystem: a link's target only names the
-    /// namespace, and opening it gives a descriptor for the namespace itself.
-    pub(super) fn ns_path_syscall(
+    /// The flags of an open call.
+    pub(super) fn open_flags(
+        sys: crate::abi::arch::Sysno,
+        args: &[u64; 6],
+        mem: &GuestMemory,
+    ) -> u64 {
+        use crate::abi::arch::Sysno;
+        match sys {
+            Sysno::Open => args[1],
+            Sysno::Creat => 0o1101, // O_CREAT | O_WRONLY | O_TRUNC
+            Sysno::Openat2 => mem.read_u64(args[2]).unwrap_or(0),
+            _ => args[2],
+        }
+    }
+
+    /// Answer a syscall whose path came to `link`, a `<pid>/ns/<kind>` link of
+    /// a procfs. These don't resolve through the filesystem: a link's target
+    /// only names the namespace, and opening it gives a descriptor for the
+    /// namespace itself. Its file is on no mounted filesystem, and immutable.
+    pub(super) fn ns_link_syscall(
         &self,
         cx: &mut ServiceCtx,
         sys: crate::abi::arch::Sysno,
         args: &[u64; 6],
         mem: &mut GuestMemory,
-    ) -> Option<i64> {
+        link: &str,
+    ) -> i64 {
+        use super::fsnotify::inm;
+        use super::namei::{O_ACCMODE, O_CLOEXEC, O_PATH, O_TRUNC};
         use crate::abi::arch::Sysno;
-        const AT_FDCWD: i64 = -100;
-        const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-        // Either mount(2) operand can walk through /proc/thread-self/fd/N.
-        // Install the caller's live links before resolving either operand.
-        if matches!(sys, Sysno::Mount | Sysno::MountSetattr | Sysno::PivotRoot)
-            && let Some(result) = self.refresh_procfs(cx, "/proc", mem)
-        {
-            return Some(result);
-        }
-        let (dirfd, ptr) = match sys {
-            Sysno::Mount if args[3] & 4096 != 0 && args[3] & 32 == 0 => (AT_FDCWD, args[0]),
-            Sysno::Open
-            | Sysno::Stat
-            | Sysno::Lstat
-            | Sysno::Readlink
-            | Sysno::Access
-            | Sysno::Execve
-            | Sysno::Chdir
-            | Sysno::Chroot
-            | Sysno::Statfs
-            | Sysno::Umount2 => (AT_FDCWD, args[0]),
-            Sysno::Openat
-            | Sysno::Execveat
-            | Sysno::Openat2
-            | Sysno::Readlinkat
-            | Sysno::Newfstatat
-            | Sysno::Statx
-            | Sysno::Faccessat
-            | Sysno::Faccessat2 => (args[0] as i64, args[1]),
-            _ => return None,
+        let path = format!("/proc/{link}");
+        let Some((target, kind)) = parse_ns_path(&path) else {
+            return err(Errno::ENOENT);
         };
-        let raw = super::read_path(mem, ptr)?;
-        let abs = self.resolve_path(&mut self.vfs_for(cx), cx, dirfd, &raw);
-        // A bind mount (or a fresh proc mount) can have any name. A
-        // directory named "proc" can equally well be on another filesystem.
-        let inside = format!("/proc/{}", self.vfs_for(cx).proc_lookup_path(&abs)?);
-        if let Some(result) = self.refresh_procfs(cx, &inside, mem) {
-            return Some(result);
-        }
-        // Intermediate links such as thread-self now use the live task.
-        let inside = format!("/proc/{}", self.vfs_for(cx).proc_path(&abs)?);
-        // Look up another task's descriptors before taking the VFS lock
-        // for readlink. The task list always precedes it in the lock order.
-        let link =
-            if matches!(sys, Sysno::Readlink | Sysno::Readlinkat) && !Self::trailing_slash(&raw) {
-                let link = self.proc_fd_link(cx, &inside);
-                if cx.block {
-                    return Some(0);
-                }
-                link
-            } else {
-                None
-            };
-        if let Some(link) = link {
-            let (buf, size) = if sys == Sysno::Readlink {
-                (args[1], args[2])
-            } else {
-                (args[2], args[3])
-            };
-            let n = link.len().min(size as usize);
-            return Some(if mem.write(buf, &link.as_bytes()[..n]).is_ok() {
-                n as i64
-            } else {
-                err(Errno::EFAULT)
-            });
-        }
-        if matches!(sys, Sysno::Open | Sysno::Openat | Sysno::Openat2)
-            && let Some(who) = inside.strip_prefix("/proc/")?.strip_suffix("/mem")
-        {
-            let flags = match sys {
-                Sysno::Open => args[1],
-                Sysno::Openat => args[2],
-                Sysno::Openat2
-                    if args[3] == 24 && mem.read_u64(args[2].wrapping_add(16)).ok()? == 0 =>
-                {
-                    mem.read_u64(args[2]).ok()?
-                }
-                _ => return None,
-            };
-            return Some(self.open_proc_mem(cx, who, flags));
-        }
-        let (target, kind) = parse_ns_path(&inside)?;
         let id = match self.ns_of_target(cx, target, kind) {
             Ok(id) => id,
-            Err(e) => return Some(e),
+            Err(e) => return e,
         };
         let attrs = || kind.attrs(id);
-        Some(match sys {
+        match sys {
             Sysno::Mount => self.sys_mount(
                 &mut self.vfs_for(cx),
                 cx,
@@ -596,35 +575,13 @@ impl Kernel {
                 mem,
                 Some(NamespaceFile(kind, id)),
             ),
-            Sysno::Open | Sysno::Openat | Sysno::Openat2 => {
-                let how = match sys {
-                    Sysno::Open => OpenHow::of_open(self.arch, args[1], args[2]),
-                    // Let the regular openat2 path enforce resolution restrictions.
-                    Sysno::Openat2
-                        if args[3] != 24 || mem.read_u64(args[2].wrapping_add(16)).ok()? != 0 =>
-                    {
-                        return None;
-                    }
-                    Sysno::Openat2 => {
-                        let mode = mem.read_u64(args[2].wrapping_add(8)).ok()?;
-                        OpenHow::of_openat2(self.arch, mem.read_u64(args[2]).ok()?, mode, 0)
-                    }
-                    _ => OpenHow::of_open(self.arch, args[2], args[3]),
-                };
-                let how = match how {
-                    Ok(how) => how,
-                    Err(e) => return Some(e),
-                };
-                let slash = Self::trailing_slash(&raw);
-                if !how.follow && !slash || slash && how.has(O_CREAT) {
-                    return None; // the link itself, which is the filesystem's
+            Sysno::Open | Sysno::Openat | Sysno::Openat2 | Sysno::Creat => {
+                let flags = Self::open_flags(sys, args, mem);
+                if flags & O_PATH == 0 && flags & (O_ACCMODE | O_TRUNC) != 0 {
+                    return err(Errno::EPERM);
                 }
-                if how.directory || slash {
-                    return Some(err(Errno::ENOTDIR));
-                }
-                let flags = how.flags;
                 let fd = cx.cur.fds.alloc(Fd::Namespace { kind, id });
-                cx.cur.fds.set_cloexec(fd, flags & 0o2000000 != 0);
+                cx.cur.fds.set_cloexec(fd, flags & O_CLOEXEC != 0);
                 i64::from(fd)
             }
             Sysno::Readlink | Sysno::Readlinkat => {
@@ -636,13 +593,10 @@ impl Kernel {
                 let link = kind.link(id);
                 let n = link.len().min(size as usize);
                 if mem.write(buf, &link.as_bytes()[..n]).is_err() {
-                    return Some(err(Errno::EFAULT));
+                    return err(Errno::EFAULT);
                 }
                 n as i64
             }
-            // These see the link itself, which is the filesystem's.
-            Sysno::Newfstatat if args[3] & AT_SYMLINK_NOFOLLOW != 0 => return None,
-            Sysno::Statx if args[2] & AT_SYMLINK_NOFOLLOW != 0 => return None,
             Sysno::Stat | Sysno::Newfstatat => {
                 let buf = if sys == Sysno::Stat { args[1] } else { args[2] };
                 super::write_stat_or_fault(mem, buf, &attrs(), self.arch)
@@ -650,21 +604,58 @@ impl Kernel {
             Sysno::Statx => {
                 let bytes = super::stat::encode_statx(&attrs(), args[3] as u32, false);
                 if mem.write(args[4], &bytes).is_err() {
-                    return Some(err(Errno::EFAULT));
+                    return err(Errno::EFAULT);
                 }
                 0
             }
             // It exists; like Linux's nsfs files, it can be read but not run.
             Sysno::Access | Sysno::Faccessat | Sysno::Faccessat2 => {
-                let mode = if sys == Sysno::Access {
-                    args[1]
+                let mode = args[if sys == Sysno::Access { 1 } else { 2 }];
+                if mode & 2 != 0 {
+                    err(Errno::EPERM)
+                } else if mode & 1 != 0 {
+                    err(Errno::EACCES)
                 } else {
-                    args[2]
-                };
-                if mode & 1 != 0 { err(Errno::EACCES) } else { 0 }
+                    0
+                }
             }
-            _ => return None,
-        })
+            Sysno::Chmod
+            | Sysno::Fchmodat
+            | Sysno::Fchmodat2
+            | Sysno::Chown
+            | Sysno::Fchownat
+            | Sysno::Utime
+            | Sysno::Utimes
+            | Sysno::Futimesat
+            | Sysno::Utimensat
+            | Sysno::Truncate
+            | Sysno::Setxattr
+            | Sysno::Setxattrat
+            | Sysno::Removexattr
+            | Sysno::Removexattrat
+            | Sysno::Connect
+            | Sysno::Sendto
+            | Sysno::Sendmsg => err(Errno::EPERM),
+            Sysno::Getxattr | Sysno::Getxattrat => err(Errno::EOPNOTSUPP),
+            Sysno::Listxattr | Sysno::Listxattrat => 0,
+            Sysno::Statfs => {
+                let buf = super::stat::encode_statfs(super::stat::fs_magic("nsfs"));
+                if mem.write(args[1], &buf).is_err() {
+                    return err(Errno::EFAULT);
+                }
+                0
+            }
+            Sysno::InotifyAddWatch => {
+                if args[2] as u32 & inm::ONLYDIR != 0 {
+                    return err(Errno::ENOTDIR);
+                }
+                self.inotify_watch(cx, args[0], &attrs(), args[2] as u32, path)
+            }
+            Sysno::Linkat => err(Errno::EXDEV),
+            Sysno::Chdir | Sysno::Chroot | Sysno::PivotRoot => err(Errno::ENOTDIR),
+            Sysno::Execve | Sysno::Execveat => err(Errno::EACCES),
+            _ => err(Errno::EINVAL),
+        }
     }
 
     /// `setns(fd, nstype)`: join the namespace `fd` refers to, or with a pidfd,
@@ -837,25 +828,8 @@ impl Kernel {
     }
 }
 
-/// The task a `/proc/<pid>/maps` (or `/proc/<pid>/task/<tid>/maps`) path
-/// names, by the number the reader knows it by; `None` for `self` and
-/// `thread-self`, or a path of another shape.
-fn maps_pid(path: &str) -> Option<u32> {
-    let rest = path.strip_prefix("/proc/")?;
-    rest.split('/').next()?.parse().ok()
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_maps_path_names_its_task() {
-        assert_eq!(super::maps_pid("/proc/42/maps"), Some(42));
-        assert_eq!(super::maps_pid("/proc/42/task/43/smaps"), Some(42));
-        assert_eq!(super::maps_pid("/proc/x/proc/7/maps"), None);
-        assert_eq!(super::maps_pid("/proc/self/maps"), None);
-        assert_eq!(super::maps_pid("/proc/thread-self/maps"), None);
-    }
-
     use super::*;
 
     #[test]
@@ -875,8 +849,8 @@ mod tests {
         let path = "/view/1/comm";
         k.vfs_for(&outer)
             .mount("/view", Box::new(crate::fs::ProcFs::default()));
-        assert_eq!(k.refresh_procfs(&mut outer, "/proc/1/comm", &mem), None);
-        assert_eq!(k.refresh_procfs(&mut inner, "/proc/1/comm", &mem), None);
+        assert_eq!(k.refresh_procfs(&mut outer, &mem), None);
+        assert_eq!(k.refresh_procfs(&mut inner, &mem), None);
         // Both readers see themselves as PID 1.
         assert_eq!(k.vfs_for(&outer).read_file(path).unwrap(), b"outer\n");
         assert_eq!(k.vfs_for(&inner).read_file(path).unwrap(), b"inner\n");

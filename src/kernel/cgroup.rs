@@ -401,32 +401,6 @@ impl Kernel {
         });
     }
 
-    /// Before an open: if it's of a file in a `cgroup2` mount, bring what it
-    /// will read up to date (see [`Self::cgroup_refresh`]).
-    pub(super) fn cgroup_open_hook(
-        &self,
-        cx: &ServiceCtx,
-        sys: crate::abi::arch::Sysno,
-        args: &[u64; 6],
-        mem: &GuestMemory,
-    ) {
-        use crate::abi::arch::Sysno;
-        const AT_FDCWD: i64 = -100;
-        let (dirfd, ptr) = match sys {
-            Sysno::Open => (AT_FDCWD, args[0]),
-            Sysno::Openat | Sysno::Openat2 => (args[0] as i64, args[1]),
-            _ => return,
-        };
-        let Some(raw) = super::read_path(mem, ptr) else {
-            return;
-        };
-        let abs = self.resolve_path(&mut self.vfs_for(cx), cx, dirfd, &raw);
-        let in_cgroup = self.vfs_for(cx).cgroup_at(&abs).is_some();
-        if in_cgroup {
-            self.cgroup_refresh(cx, mem);
-        }
-    }
-
     /// `/proc/<pid>/cgroup` for task `tid`, as the caller sees it: its path
     /// below the caller's cgroup namespace root.
     pub(super) fn cgroup_line(&self, cx: &ServiceCtx, tid: i32) -> String {

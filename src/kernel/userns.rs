@@ -912,19 +912,16 @@ impl Kernel {
 
     /// The offsets of the time namespace this task is in.
     pub(super) fn time_offsets_for(&self, cx: &ServiceCtx) -> TimeOffsets {
-        if cx.cur.ns.time == 0 {
+        self.time_offsets_of(cx.cur.ns.time)
+    }
+
+    /// The offsets of time namespace `ns`.
+    pub(super) fn time_offsets_of(&self, ns: u32) -> TimeOffsets {
+        if ns == 0 {
             return TimeOffsets::default();
         }
         let times = self.time_offsets.lock().unwrap();
-        times
-            .get(&cx.cur.ns.time)
-            .map(|t| t.offsets)
-            .unwrap_or_default()
-    }
-
-    /// The maps and related files as `/proc/self` shows them to this task.
-    pub(super) fn proc_identity_files(&self, cx: &ServiceCtx) -> (String, String, String) {
-        self.users.lock().unwrap().identity_files(cx.cur.ns.user)
+        times.get(&ns).map(|t| t.offsets).unwrap_or_default()
     }
 }
 

@@ -121,8 +121,9 @@ int main(void) {
     OK(rmdir("g/hooks"));
     OK(rmdir("g"));
 
-    // Another spelling of the name is the same name.
-    REFUSED(rename(".GIT", "g"), EPERM);
+    // Another spelling of the name is the same name, or no name at all on a
+    // host that tells them apart.
+    REFUSED(rename(".GIT", "g"), access(".GIT", F_OK) ? ENOENT : EPERM);
 
     if (!failed)
         puts("PASS");

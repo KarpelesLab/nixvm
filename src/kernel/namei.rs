@@ -10,11 +10,15 @@
 //! the target of a link followed to it, asks for a directory and follows the
 //! link whatever the flags say.
 
-use super::perm::parent_of;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use super::perm::{MAY_EXEC, MAY_WRITE, Who, parent_of};
 use super::{AT_FDCWD, Fd, Kernel, ServiceCtx, err, io_errno};
 use crate::abi::Arch;
 use crate::abi::errno::Errno;
-use crate::fs::{Attrs, MountTable, NodeKind};
+use crate::fs::mount::SharedFs;
+use crate::fs::{Attrs, MountFs, MountTable, NodeKind, OpenPath, ProcExtra, ProcFs};
 
 pub(super) const O_ACCMODE: u64 = 0o3;
 pub(super) const O_CREAT: u64 = 0o100;
@@ -175,11 +179,87 @@ pub(super) struct Opening {
     /// Instead of a node, a descriptor of the caller's that has no path (a
     /// pipe, a terminal), reached by its `/proc/self/fd/N`.
     pub fd: Option<i32>,
-    /// Reached from the caller's own descriptor, not by its path.
-    pub jumped: bool,
     /// It has to be a directory: by `O_DIRECTORY`, or by a slash after it.
     pub directory: bool,
+    /// The node as the caller holds it, if it has been removed: `path` leads
+    /// nowhere then.
+    pub gone: Option<OpenPath>,
 }
+
+impl Opening {
+    fn at(path: String, node: Option<Attrs>, directory: bool) -> Self {
+        Self {
+            path,
+            node,
+            fd: None,
+            directory,
+            gone: None,
+        }
+    }
+
+    /// [`Self::at`] what the caller holds as `held`, if it's there or has been
+    /// removed since.
+    fn held(vfs: &mut MountTable, held: &OpenPath, directory: bool) -> Option<Self> {
+        let path = held.to_string();
+        let removed = held.removed();
+        let gone = removed.is_some().then(|| held.clone());
+        let node = removed.or_else(|| vfs.stat(&path))?;
+        Some(Self {
+            gone,
+            ..Self::at(path, Some(node), directory)
+        })
+    }
+}
+
+/// `dir`, if it has been removed.
+fn if_gone(dir: &OpenPath) -> Option<OpenPath> {
+    dir.removed().is_some().then(|| dir.clone())
+}
+
+/// The last component of a path, for a call that acts on a name rather than
+/// on what is there (Linux's `LAST_*`).
+#[derive(Debug, PartialEq, Eq)]
+enum Last {
+    Norm(String),
+    Dot,
+    DotDot,
+    /// None: the path is all slashes.
+    Root,
+}
+
+/// A name in a directory that is there and may be searched
+/// (`filename_parentat`).
+struct Name {
+    /// The directory's own path, and it.
+    dir: String,
+    node: Attrs,
+    /// It has been removed, so nothing is in it, nor can be.
+    gone: bool,
+    last: Last,
+    /// A slash follows the name.
+    slash: bool,
+}
+
+/// What a lookup needs before it can say what a path comes to, or where the
+/// call is answered instead. The lookup fails, the caller lets go of its locks
+/// and the dispatcher ([`Kernel::dispatch_layers`]) sees to it: the task list,
+/// which a `/proc` is made from, sorts before the mount table.
+#[derive(Debug)]
+pub(super) enum Detour {
+    /// It came to `/proc`, whose view for this caller isn't prepared; or to
+    /// this part of it, which the view was made without. The call runs again.
+    Proc(Option<ProcExtra>),
+    /// It came to the namespace this `/proc/<pid>/ns` link is, or reads it.
+    Ns(String),
+    /// It opens a file of a cgroup, whose counts are to be brought up to date
+    /// first. The call runs again.
+    Cgroup,
+    /// It opens the memory of this process (`/proc/<who>/mem`).
+    Mem(String),
+}
+
+/// `NAME_MAX`.
+const NAME_MAX: usize = 255;
 
 /// The names of `p`, last first, as a stack to take them from.
 fn names(p: &str) -> impl Iterator<Item = String> + '_ {
@@ -206,28 +286,51 @@ fn is_magic_link(rel: &str) -> bool {
         || matches!(up.next(), Some("fd" | "ns" | "map_files"))
 }
 
+fn is_dir(a: &Attrs) -> bool {
+    a.kind == NodeKind::Dir
+}
+
 impl Kernel {
-    /// The error of a call that acts on a name when `rel` ends in `.` or `..`,
-    /// which is none: what the walk to it fails on, or `e` if it's there.
-    /// `None` for any other path.
-    pub(super) fn dot_name(
-        &self,
-        vfs: &mut MountTable,
-        cx: &ServiceCtx,
-        dirfd: i64,
-        rel: &str,
-        e: Errno,
-    ) -> Option<i64> {
-        matches!(names(rel).next()?.as_str(), "." | "..").then(|| {
-            self.open_lookup(vfs, cx, dirfd, rel, &OpenHow::of_lookup(true))
-                .map_or_else(|failed| failed, |_| err(e))
+    /// Note that the lookup under way can't go on before `why` is seen to, and
+    /// the error it is to return.
+    pub(super) fn detour(cx: &ServiceCtx, why: Detour) -> i64 {
+        cx.detour.set(Some(why));
+        err(Errno::EAGAIN)
+    }
+
+    /// Whether what was just looked up is so: not if it was in a `/proc` that
+    /// is still to be prepared for this caller, or a part of it that is.
+    pub(super) fn proc_seen(&self, cx: &ServiceCtx) -> Result<(), i64> {
+        if !cx.on_demand {
+            return Ok(());
+        }
+        let wanted = match &cx.proc_view {
+            Some(view) => {
+                let mut view = view.lock().unwrap();
+                match view.as_procfs_mut().and_then(ProcFs::take_wanted) {
+                    None => return Ok(()),
+                    extra => extra,
+                }
+            }
+            None if self.unseen_proc.asked() => None,
+            None => return Ok(()),
+        };
+        Err(Self::detour(cx, Detour::Proc(wanted)))
+    }
+
+    /// Whether a `/proc` magic link has been read since this was last asked.
+    fn read_magic(cx: &ServiceCtx) -> bool {
+        cx.proc_view.as_ref().is_some_and(|view| {
+            let mut view = view.lock().unwrap();
+            view.as_procfs_mut().is_some_and(ProcFs::take_read_magic)
         })
     }
 
     /// Walk `rel` from `dirfd` to what `how` is to open. Fails as the walk
-    /// does: a component that is missing or no directory, too many links, a
-    /// step one of the `RESOLVE_*` flags forbids. What the open makes of the
-    /// node found is [`OpenHow::check_found`]'s to say.
+    /// does: a component that is missing or no directory, or a directory the
+    /// caller may not search, too many links, a step one of the `RESOLVE_*`
+    /// flags forbids. What the open makes of the node found is
+    /// [`OpenHow::check_found`]'s to say.
     pub(super) fn open_lookup(
         &self,
         vfs: &mut MountTable,
@@ -236,38 +339,94 @@ impl Kernel {
         rel: &str,
         how: &OpenHow,
     ) -> Result<Opening, i64> {
-        let base = if rel.starts_with('/') && how.resolve & RESOLVE_IN_ROOT == 0 {
+        let who = self.fs_who(cx);
+        self.lookup_as(vfs, cx, &who, dirfd, rel, how)
+    }
+
+    /// [`Self::open_lookup`], searching directories as `who`.
+    pub(super) fn lookup_as(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        who: &Who<'_>,
+        dirfd: i64,
+        rel: &str,
+        how: &OpenHow,
+    ) -> Result<Opening, i64> {
+        if cx.on_demand && cx.proc_view.is_none() {
+            self.unseen_proc.asked();
+        }
+        let found = self.walk(vfs, cx, who, dirfd, rel, how);
+        self.proc_seen(cx)?;
+        found
+    }
+
+    fn walk(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        who: &Who<'_>,
+        dirfd: i64,
+        rel: &str,
+        how: &OpenHow,
+    ) -> Result<Opening, i64> {
+        let task_root = vfs.join_root("/");
+        // Where the walk starts, and that directory if it has been removed: a
+        // path to it (`gone`, for as long as the walk is there) is then none.
+        let (base, base_gone) = if rel.starts_with('/') && how.resolve & RESOLVE_IN_ROOT == 0 {
             if how.resolve & RESOLVE_BENEATH != 0 {
                 return Err(err(Errno::EXDEV));
             }
-            vfs.join_root("/")
+            (task_root.clone(), if_gone(&cx.cur.root))
         } else if dirfd == AT_FDCWD {
-            cx.cur.cwd.to_string()
+            (cx.cur.cwd.to_string(), if_gone(&cx.cur.cwd))
         } else {
             match cx.cur.fds.get(dirfd as i32) {
-                Some(Fd::Dir { path, .. }) => path.to_string(),
+                Some(Fd::Dir { path, .. }) => (path.to_string(), if_gone(path)),
                 Some(_) => return Err(err(Errno::ENOTDIR)),
                 None => return Err(err(Errno::EBADF)),
             }
         };
         let restricted = how.restricted();
-        // Most opens: a plain path to something that is there and is no link.
-        let plain = |c: &str| c != ".." && c != ".";
-        if !restricted && !rel.ends_with('/') && rel.split('/').all(plain) {
+        let exempt = who.exempt();
+        // `/proc/self/` as the directory it leads to, which most paths into a
+        // `/proc` start with, and what the caller holds there itself.
+        let through;
+        let rel = match self.past_proc_self(vfs, cx, rel).filter(|_| !restricted) {
+            Some((pid, tail)) => {
+                if how.follow
+                    && !tail.ends_with('/')
+                    && let Some(OwnLink::Path(path)) = self.own_link(cx, &format!("{pid}/{tail}"))
+                    && let Some(at) = Opening::held(vfs, &path, how.directory)
+                {
+                    return Ok(at);
+                }
+                through = format!("/proc/{pid}/{tail}");
+                through.as_str()
+            }
+            None => rel,
+        };
+        // Most opens: a plain path to something that is there and is no link,
+        // by a caller that may search every directory.
+        let plain = |c: &str| c != ".." && c != "." && c.len() <= NAME_MAX;
+        if exempt
+            && !restricted
+            && base_gone.is_none()
+            && !rel.ends_with('/')
+            && rel.split('/').all(plain)
+        {
             let abs = super::path::normalize(&format!("{base}/{rel}"));
-            let found = |vfs: &mut MountTable, node| Opening {
-                path: vfs.canonical(&abs),
-                node,
-                fd: None,
-                jumped: false,
-                directory: how.directory,
-            };
+            Self::read_magic(cx);
             match vfs.stat(&abs) {
-                Some(a) if a.kind != NodeKind::Symlink => return Ok(found(vfs, Some(a))),
+                // (A magic link's text only tells of what it leads to.)
+                _ if Self::read_magic(cx) => {}
+                Some(a) if a.kind != NodeKind::Symlink || !how.follow => {
+                    return Ok(Opening::at(vfs.canonical(&abs), Some(a), how.directory));
+                }
                 // Simply missing, as most of a search path's are.
-                None if vfs.is_real_dir(parent_of(&abs)) && vfs.proc_path(&abs).is_none() => {
+                None if vfs.is_real_dir(parent_of(&abs)) => {
                     return if how.missing_ok {
-                        Ok(found(vfs, None))
+                        Ok(Opening::at(abs, None, how.directory))
                     } else {
                         Err(err(Errno::ENOENT))
                     };
@@ -280,7 +439,6 @@ impl Kernel {
         // walk. A `base` outside the root (a cwd from before `chroot`) keeps
         // resolving where it is.
         let scoped = how.resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
-        let task_root = vfs.join_root("/");
         let floor = if scoped {
             base.clone()
         } else if Self::strip_root(&task_root, &base).is_some() {
@@ -294,8 +452,11 @@ impl Kernel {
             _ => Ok(()),
         };
 
-        // Where the walk has got to, a directory, and what's left of it.
+        // Where the walk has got to, a directory (and what it is, if that's
+        // known), and what's left of it.
         let mut cur = base;
+        let mut gone = base_gone.clone();
+        let mut here: Option<Attrs> = None;
         let mut todo: Vec<String> = names(rel).collect();
         // Whether a slash follows the last name of `todo`.
         let mut slash = rel.ends_with('/');
@@ -303,6 +464,15 @@ impl Kernel {
         let mut follow = how.follow;
         let mut links = 0;
         while let Some(name) = todo.pop() {
+            if !exempt {
+                let dir = match &gone {
+                    Some(dir) => dir.removed(),
+                    None => here.take().or_else(|| vfs.stat(&cur)),
+                };
+                if dir.is_some_and(|a| !who.permission(&a, MAY_EXEC)) {
+                    return Err(err(Errno::EACCES));
+                }
+            }
             if name == "." {
                 continue;
             }
@@ -311,7 +481,13 @@ impl Kernel {
                     if how.resolve & RESOLVE_BENEATH != 0 {
                         return Err(err(Errno::EXDEV));
                     }
+                } else if let Some(dir) = gone.as_ref().and_then(OpenPath::parent) {
+                    // Wherever that is now, or gone too.
+                    cur = dir.to_string();
+                    gone = if_gone(&dir);
+                    same_mount(vfs, &cur)?;
                 } else {
+                    gone = None;
                     cur.truncate(cur.rfind('/').unwrap_or(0));
                     if cur.is_empty() {
                         cur.push('/');
@@ -321,7 +497,12 @@ impl Kernel {
                 continue;
             }
             // Go straight to the last name's directory if it's simply there.
-            if !restricted && !todo.is_empty() && todo.iter().all(|c| c != "..") {
+            if exempt
+                && !restricted
+                && gone.is_none()
+                && !todo.is_empty()
+                && todo.iter().all(|c| c != "..")
+            {
                 let dirs = todo[1..].iter().rev().filter(|c| *c != ".");
                 let dir = dirs.fold(join(&cur, &name), |d, c| join(&d, c));
                 if vfs.is_real_dir(&dir) {
@@ -340,51 +521,30 @@ impl Kernel {
                 directory = true;
                 follow = true;
             }
-            let at = join(&cur, &name);
-            let node = vfs.stat(&at);
-            // A descriptor of the caller's is there though procfs may not
-            // have been told of it yet (a link outside `/proc` led to it).
-            let mut proc_name = None;
-            if node.as_ref().is_none_or(|a| a.kind != NodeKind::File) {
-                proc_name = vfs.proc_path(&at).map(str::to_string);
+            if gone.is_some() {
+                return Err(err(Errno::ENOENT));
             }
-            let own_fd = proc_name.as_deref().and_then(|p| self.own_fd_link(cx, p));
-            let kind = match (&node, own_fd) {
-                (Some(a), _) => a.kind,
-                (None, Some(n)) if cx.cur.fds.get(n).is_some() => NodeKind::Symlink,
-                (None, _) if last && how.missing_ok => {
-                    return Ok(Opening {
-                        path: at,
-                        node: None,
-                        fd: None,
-                        jumped: false,
-                        directory,
-                    });
-                }
-                (None, _) => return Err(err(Errno::ENOENT)),
+            if name.len() > NAME_MAX {
+                return Err(err(Errno::ENAMETOOLONG));
+            }
+            let at = join(&cur, &name);
+            let Some(node) = vfs.stat(&at) else {
+                return if last && how.missing_ok {
+                    Ok(Opening::at(at, None, directory))
+                } else {
+                    Err(err(Errno::ENOENT))
+                };
             };
             same_mount(vfs, &at)?;
-            // `/proc/self` is a link too, kept as the directory it leads to.
-            if how.resolve & RESOLVE_NO_SYMLINKS != 0
-                && proc_name.as_deref() == Some("self")
-                && !(last && how.has(O_PATH) && !follow)
-            {
-                return Err(err(Errno::ELOOP));
-            }
-            if kind != NodeKind::Symlink || last && !follow {
+            if node.kind != NodeKind::Symlink || last && !follow {
                 if last {
-                    return Ok(Opening {
-                        path: at,
-                        node,
-                        fd: None,
-                        jumped: false,
-                        directory,
-                    });
+                    return Ok(Opening::at(at, Some(node), directory));
                 }
-                if kind != NodeKind::Dir {
+                if !is_dir(&node) {
                     return Err(err(Errno::ENOTDIR));
                 }
                 cur = at;
+                here = Some(node);
                 continue;
             }
 
@@ -392,52 +552,51 @@ impl Kernel {
             if links > MAX_LINKS || how.resolve & RESOLVE_NO_SYMLINKS != 0 {
                 return Err(err(Errno::ELOOP));
             }
-            if proc_name.as_deref().is_some_and(is_magic_link) {
+            let magic = vfs
+                .proc_path(&at)
+                .filter(|p| is_magic_link(p))
+                .map(str::to_string);
+            if let Some(rel) = magic {
                 if how.resolve & RESOLVE_NO_MAGICLINKS != 0 {
                     return Err(err(Errno::ELOOP));
                 }
                 if scoped {
                     return Err(err(Errno::EXDEV));
                 }
-            }
-            // The caller's own descriptors, by what they are now.
-            if let Some(n) = own_fd {
-                let (path, node) = match cx.cur.fds.get(n) {
-                    Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => {
-                        let path = path.to_string();
-                        let node = vfs.stat(&path);
-                        (path, node)
-                    }
-                    Some(_) if last => {
-                        return Ok(Opening {
-                            path: at,
-                            node: None,
-                            fd: Some(n),
-                            jumped: true,
-                            directory,
-                        });
-                    }
-                    Some(_) => return Err(err(Errno::ENOTDIR)),
-                    None => return Err(err(Errno::ENOENT)),
-                };
-                let node = node.ok_or_else(|| err(Errno::ENOENT))?;
-                same_mount(vfs, &path)?;
-                if last {
-                    // The descriptor's own node, a link opened by `O_PATH`
-                    // included: nothing more is followed.
-                    return Ok(Opening {
-                        path,
-                        node: Some(node),
-                        fd: None,
-                        jumped: true,
-                        directory,
+                if rel.rsplit('/').nth(1) == Some("ns") {
+                    // A namespace, which is no directory.
+                    return Err(if !last || directory {
+                        err(Errno::ENOTDIR)
+                    } else {
+                        Self::detour(cx, Detour::Ns(rel))
                     });
                 }
-                if node.kind != NodeKind::Dir {
-                    return Err(err(Errno::ENOTDIR));
+                // What the caller holds itself, by what that is now.
+                if let Some(to) = self.own_link(cx, &rel) {
+                    let path = match to {
+                        OwnLink::Path(path) => path,
+                        OwnLink::Fd(n) if last => {
+                            return Ok(Opening {
+                                fd: Some(n),
+                                ..Opening::at(at, None, directory)
+                            });
+                        }
+                        OwnLink::Fd(_) => return Err(err(Errno::ENOTDIR)),
+                    };
+                    let to = Opening::held(vfs, &path, directory);
+                    let to = to.ok_or_else(|| err(Errno::ENOENT))?;
+                    same_mount(vfs, &to.path)?;
+                    if last {
+                        // The very node, a link opened by `O_PATH` included:
+                        // nothing more is followed.
+                        return Ok(to);
+                    }
+                    if !to.node.as_ref().is_some_and(is_dir) {
+                        return Err(err(Errno::ENOTDIR));
+                    }
+                    (cur, here, gone) = (to.path, to.node, to.gone);
+                    continue;
                 }
-                cur = path;
-                continue;
             }
             let target = vfs.readlink(&at).map_err(|e| io_errno(&e))?;
             if target.starts_with('/') {
@@ -445,7 +604,11 @@ impl Kernel {
                     return Err(err(Errno::EXDEV));
                 }
                 // From the caller's root, not the namespace's.
-                cur.clone_from(if scoped { &floor } else { &task_root });
+                (cur, gone) = if scoped {
+                    (floor.clone(), base_gone.clone())
+                } else {
+                    (task_root.clone(), if_gone(&cx.cur.root))
+                };
                 same_mount(vfs, &cur)?;
             }
             if last {
@@ -454,15 +617,401 @@ impl Kernel {
             todo.extend(names(&target));
         }
         // The path ended in `.`, `..` or the root: a directory, if it's
-        // still there.
+        // still there, or the caller has it still.
+        if let Some(dir) = gone {
+            return Opening::held(vfs, &dir, directory).ok_or_else(|| err(Errno::ENOENT));
+        }
         let node = vfs.stat(&cur).ok_or_else(|| err(Errno::ENOENT))?;
-        Ok(Opening {
-            path: cur,
-            node: Some(node),
-            fd: None,
-            jumped: false,
-            directory,
+        Ok(Opening::at(cur, Some(node), directory))
+    }
+
+    /// For `/proc/self/<tail>` on a procfs mounted there: the number of the
+    /// caller's process in it, and the tail.
+    fn past_proc_self<'a>(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        rel: &'a str,
+    ) -> Option<(i32, &'a str)> {
+        let tail = rel.strip_prefix("/proc/self/")?;
+        cx.proc_view.as_ref()?;
+        let link = vfs.join_root("/proc/self");
+        let pid = self.visible_pid(cx, cx.cur.tgid);
+        (pid > 0 && vfs.proc_path(&link) == Some("self")).then_some((pid, tail))
+    }
+
+    /// What the magic link `rel` of a procfs leads to, if it's the caller's
+    /// own `/proc/<pid>/{exe,cwd,root,fd/N}`.
+    fn own_link(&self, cx: &ServiceCtx, rel: &str) -> Option<OwnLink> {
+        let (pid, tail) = rel.split_once('/')?;
+        if pid.parse::<i32>().ok()? != self.visible_pid(cx, cx.cur.tgid) {
+            return None;
+        }
+        // `thread-self` leads to `<tgid>/task/<tid>`.
+        let tail = match tail.strip_prefix("task/") {
+            Some(task) => {
+                let (tid, tail) = task.split_once('/')?;
+                if tid.parse::<i32>().ok()? != self.visible_pid(cx, cx.cur.pid) {
+                    return None;
+                }
+                tail
+            }
+            None => tail,
+        };
+        let path = match tail {
+            "exe" => cx.cur.exe.as_str().into(),
+            "cwd" => cx.cur.cwd.clone(),
+            "root" => cx.cur.root.clone(),
+            _ => {
+                let n = tail.strip_prefix("fd/")?.parse().ok()?;
+                match cx.cur.fds.get(n)? {
+                    Fd::File { path, .. } | Fd::Dir { path, .. } => path.clone(),
+                    _ => return Some(OwnLink::Fd(n)),
+                }
+            }
+        };
+        (!path.get().is_empty()).then_some(OwnLink::Path(path))
+    }
+
+    /// The node a call other than an open acts on: what `rel` leads to if
+    /// `follow`, else the link it ends in. A path ending in `/` names a
+    /// directory, so its last link is followed whatever `follow` says
+    /// (`lstat("link/")` is the directory) and what isn't one is `ENOTDIR`.
+    /// It is there: a node, or a descriptor of the caller's.
+    pub(super) fn node_at(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        dirfd: i64,
+        rel: &str,
+        follow: bool,
+    ) -> Result<Opening, i64> {
+        let who = self.fs_who(cx);
+        self.node_as(vfs, cx, &who, dirfd, rel, follow)
+    }
+
+    /// [`Self::node_at`], searching directories as `who`.
+    pub(super) fn node_as(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        who: &Who<'_>,
+        dirfd: i64,
+        rel: &str,
+        follow: bool,
+    ) -> Result<Opening, i64> {
+        let mut how = OpenHow::of_lookup(follow);
+        how.missing_ok = false;
+        let at = self.lookup_as(vfs, cx, who, dirfd, rel, &how)?;
+        if at.directory && !at.node.as_ref().is_some_and(is_dir) {
+            return Err(err(Errno::ENOTDIR));
+        }
+        Ok(at)
+    }
+
+    /// The path of what [`Self::node_at`] finds; `None` for a descriptor of
+    /// the caller's that has none (a pipe).
+    pub(super) fn file_at(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        dirfd: i64,
+        rel: &str,
+        follow: bool,
+    ) -> Result<Option<String>, i64> {
+        let at = self.node_at(vfs, cx, dirfd, rel, follow)?;
+        Ok(at.fd.is_none().then_some(at.path))
+    }
+
+    /// The path of what [`Self::node_at`] finds, or of a last name that is
+    /// missing, which is left to the caller.
+    pub(super) fn lookup_at(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        dirfd: i64,
+        rel: &str,
+        follow: bool,
+    ) -> Result<String, i64> {
+        let at = self.open_lookup(vfs, cx, dirfd, rel, &OpenHow::of_lookup(follow))?;
+        let there = at.fd.is_some() || at.node.is_some();
+        if at.directory && there && !at.node.as_ref().is_some_and(is_dir) {
+            return Err(err(Errno::ENOTDIR));
+        }
+        Ok(at.path)
+    }
+
+    /// The program `rel` names, for `execve` or a script's `#!` line: a node
+    /// that is no symlink. Whether it's a file the caller may run is for
+    /// loading it to find out.
+    pub(super) fn exec_lookup(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        dirfd: i64,
+        rel: &str,
+        follow: bool,
+    ) -> Result<String, i64> {
+        let at = self.node_at(vfs, cx, dirfd, rel, follow)?;
+        match at.node {
+            None => Err(err(Errno::EACCES)), // a pipe, a terminal
+            Some(a) if a.kind == NodeKind::Symlink => Err(err(Errno::ELOOP)),
+            Some(_) => Ok(at.path),
+        }
+    }
+
+    /// Find the directory `rel` names something in, from `dirfd`
+    /// (`filename_parentat`).
+    fn name_at(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        dirfd: i64,
+        rel: &str,
+    ) -> Result<Name, i64> {
+        if rel.is_empty() {
+            return Err(err(Errno::ENOENT)); // `getname`
+        }
+        let name = rel.trim_end_matches('/');
+        let (dir, last) = match name.rfind('/') {
+            Some(i) => (name[..i].trim_end_matches('/'), &name[i + 1..]),
+            None if name.is_empty() => ("/", ""),
+            None => (".", name),
+        };
+        let last = match last {
+            "" => Last::Root,
+            "." => Last::Dot,
+            ".." => Last::DotDot,
+            _ => Last::Norm(last.to_string()),
+        };
+        let dir = if dir.is_empty() { "/" } else { dir };
+        let who = self.fs_who(cx);
+        let how = OpenHow {
+            directory: true,
+            missing_ok: false,
+            ..OpenHow::of_lookup(true)
+        };
+        let at = self.lookup_as(vfs, cx, &who, dirfd, dir, &how)?;
+        let Some(node) = at.node.filter(is_dir) else {
+            return Err(err(Errno::ENOTDIR));
+        };
+        if !who.exempt() && !who.permission(&node, MAY_EXEC) {
+            return Err(err(Errno::EACCES));
+        }
+        Ok(Name {
+            dir: at.path,
+            node,
+            gone: at.gone.is_some(),
+            last,
+            slash: name.len() < rel.len(),
         })
+    }
+
+    /// What is at `name` in the directory of `at`, and its path.
+    fn entry(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        at: &Name,
+        name: &str,
+    ) -> Result<(String, Option<Attrs>), i64> {
+        if at.gone {
+            return Err(err(Errno::ENOENT));
+        }
+        if name.len() > NAME_MAX {
+            return Err(err(Errno::ENAMETOOLONG));
+        }
+        let path = join(&at.dir, name);
+        let node = vfs.stat(&path);
+        self.proc_seen(cx)?;
+        Ok((path, node))
+    }
+
+    /// The path of the new name `rel` from `dirfd`, for a call that makes a
+    /// node (`filename_create`, `may_create`): `EEXIST` if it's taken. A slash
+    /// after it is for a directory (`mkdir`) only.
+    pub(super) fn name_to_make(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        dirfd: i64,
+        rel: &str,
+        directory: bool,
+    ) -> Result<String, i64> {
+        let at = self.name_at(vfs, cx, dirfd, rel)?;
+        let Last::Norm(name) = &at.last else {
+            return Err(err(Errno::EEXIST));
+        };
+        let (path, node) = self.entry(vfs, cx, &at, name)?;
+        if node.is_some() {
+            return Err(err(Errno::EEXIST));
+        }
+        // (procfs finds no name that isn't there.)
+        if at.slash && !directory || vfs.proc_path(&path).is_some() {
+            return Err(err(Errno::ENOENT));
+        }
+        self.may_create_in(vfs, cx, &at.dir, &at.node)?;
+        Ok(path)
+    }
+
+    /// The path of the name `rel` from `dirfd` that `unlink`, or `rmdir`, is
+    /// to remove (`do_unlinkat`, `do_rmdir`, `may_delete`). A slash after it
+    /// doesn't follow it.
+    pub(super) fn name_to_remove(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        dirfd: i64,
+        rel: &str,
+        rmdir: bool,
+    ) -> Result<String, i64> {
+        let at = self.name_at(vfs, cx, dirfd, rel)?;
+        let name = match (&at.last, rmdir) {
+            (Last::Norm(name), _) => name,
+            (_, false) => return Err(err(Errno::EISDIR)),
+            (Last::Dot, _) => return Err(err(Errno::EINVAL)),
+            (Last::DotDot, _) => return Err(err(Errno::ENOTEMPTY)),
+            (Last::Root, _) => return Err(err(Errno::EBUSY)),
+        };
+        let (path, node) = self.entry(vfs, cx, &at, name)?;
+        let node = node.ok_or_else(|| err(Errno::ENOENT))?;
+        if at.slash && !rmdir {
+            return Err(err(if is_dir(&node) {
+                Errno::EISDIR
+            } else {
+                Errno::ENOTDIR
+            }));
+        }
+        self.may_delete_from(vfs, cx, &at.dir, &at.node, &node)?;
+        match (rmdir, is_dir(&node)) {
+            (true, false) => return Err(err(Errno::ENOTDIR)),
+            (false, true) => return Err(err(Errno::EISDIR)),
+            _ => {}
+        }
+        if vfs.is_mount_point(&path) {
+            return Err(err(Errno::EBUSY));
+        }
+        // procfs lets nothing go.
+        if vfs.proc_path(&path).is_some() {
+            return Err(err(Errno::EPERM));
+        }
+        Ok(path)
+    }
+
+    /// The paths a rename is from and to (`do_renameat2`, `vfs_rename`), or
+    /// `None` if they are two names of one file, which it leaves both.
+    pub(super) fn names_to_rename(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        (olddirfd, old): (i64, &str),
+        (newdirfd, new): (i64, &str),
+        flags: u64,
+    ) -> Result<Option<(String, String)>, i64> {
+        const RENAME_NOREPLACE: u64 = 1;
+        const RENAME_EXCHANGE: u64 = 2;
+        let exchange = flags & RENAME_EXCHANGE != 0;
+        let noreplace = flags & RENAME_NOREPLACE != 0;
+        let from = self.name_at(vfs, cx, olddirfd, old)?;
+        let to = self.name_at(vfs, cx, newdirfd, new)?;
+        if vfs.mount_point_of(&from.dir) != vfs.mount_point_of(&to.dir) {
+            return Err(err(Errno::EXDEV));
+        }
+        let (Last::Norm(old_name), Last::Norm(new_name)) = (&from.last, &to.last) else {
+            return Err(err(if noreplace && matches!(from.last, Last::Norm(_)) {
+                Errno::EEXIST
+            } else {
+                Errno::EBUSY
+            }));
+        };
+        let (from_path, src) = self.entry(vfs, cx, &from, old_name)?;
+        let src = src.ok_or_else(|| err(Errno::ENOENT))?;
+        let (to_path, dst) = self.entry(vfs, cx, &to, new_name)?;
+        if noreplace && dst.is_some() {
+            return Err(err(Errno::EEXIST));
+        }
+        if exchange && dst.is_none() {
+            return Err(err(Errno::ENOENT));
+        }
+        // Unless the source is a directory a slash after either is wrong.
+        let dst_dir = dst.as_ref().is_some_and(is_dir);
+        if exchange && to.slash && !dst_dir
+            || !is_dir(&src) && (from.slash || !exchange && to.slash)
+        {
+            return Err(err(Errno::ENOTDIR));
+        }
+        // Neither may be in the other.
+        let within = |p: &str, dir: &str| p == dir || Self::strip_root(dir, p).is_some();
+        if is_dir(&src) && within(&to.dir, &from_path) {
+            return Err(err(Errno::EINVAL));
+        }
+        if dst_dir && within(&from.dir, &to_path) {
+            return Err(err(if exchange {
+                Errno::EINVAL
+            } else {
+                Errno::ENOTEMPTY
+            }));
+        }
+        if let Some(dst) = &dst
+            && (from_path == to_path || (dst.dev, dst.inode) == (src.dev, src.inode))
+        {
+            return Ok(None);
+        }
+        self.may_delete_from(vfs, cx, &from.dir, &from.node, &src)?;
+        match &dst {
+            None => self.may_create_in(vfs, cx, &to.dir, &to.node)?,
+            Some(dst) => {
+                self.may_delete_from(vfs, cx, &to.dir, &to.node, dst)?;
+                match (is_dir(&src), dst_dir) {
+                    _ if exchange => {}
+                    (true, false) => return Err(err(Errno::ENOTDIR)),
+                    (false, true) => return Err(err(Errno::EISDIR)),
+                    _ => {}
+                }
+            }
+        }
+        // A directory's `..` changes.
+        if from.dir != to.dir {
+            let moving = [Some(&src), dst.as_ref().filter(|_| exchange)];
+            for a in moving.into_iter().flatten().filter(|a| is_dir(a)) {
+                self.may_access_file(vfs, cx, &from.dir, a, MAY_WRITE)?;
+            }
+        }
+        if vfs.is_mount_point(&from_path) || vfs.is_mount_point(&to_path) {
+            return Err(err(Errno::EBUSY));
+        }
+        Ok(Some((from_path, to_path)))
+    }
+}
+
+/// Where a magic link of the caller's own leads ([`Kernel::own_link`]).
+enum OwnLink {
+    Path(OpenPath),
+    /// A descriptor that has no path.
+    Fd(i32),
+}
+
+/// What a call sees of `/proc` before it is known to need a view of it.
+pub(super) struct UnseenProc {
+    /// A procfs of no reader, which tells when it's looked at.
+    pub fs: SharedFs,
+    asked: Arc<AtomicBool>,
+}
+
+impl UnseenProc {
+    pub fn new() -> Self {
+        let asked = Arc::new(AtomicBool::new(false));
+        let fs: Box<dyn MountFs> = Box::new(ProcFs::unprepared(Arc::clone(&asked)));
+        Self {
+            fs: Arc::new(Mutex::new(fs)),
+            asked,
+        }
+    }
+
+    /// Whether anything was looked up in it since this was last asked. (Only
+    /// with the mount table locked, by one caller at a time.)
+    fn asked(&self) -> bool {
+        self.asked.swap(false, Ordering::Relaxed)
     }
 }
 
