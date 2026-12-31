@@ -279,7 +279,9 @@ static void test_sleeps(void)
         int c = sleeps[i];
         long long a = now(CLOCK_MONOTONIC);
         CHECK(nsleep(c, 0, &t1ms) == 0, "relative sleep on clock %d", c);
-        /* 20 ms from now, on the clock itself. */
+        long long b = now(CLOCK_MONOTONIC);
+        /* 20 ms from now, on the clock itself (`b` is read first: the time to
+           get there isn't part of the sleep). */
         struct timespec at;
         clock_gettime(c, &at);
         at.tv_nsec += 20000000;
@@ -287,7 +289,6 @@ static void test_sleeps(void)
             at.tv_sec++;
             at.tv_nsec -= 1000000000;
         }
-        long long b = now(CLOCK_MONOTONIC);
         CHECK(nsleep(c, TIMER_ABSTIME, &at) == 0, "absolute sleep on clock %d", c);
         long long d = now(CLOCK_MONOTONIC);
         CHECK(b - a >= 1000000, "clock %d: a 1 ms sleep took %lld ns", c, b - a);

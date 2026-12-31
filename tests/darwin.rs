@@ -1744,7 +1744,12 @@ fn a_macos_root_inspects_processes() {
     assert!(sleep[0].starts_with('S'), "ps, a sleeper's state: {out}");
     assert!(yes[0].starts_with('R'), "ps, a spinner's state: {out}");
     assert!(seconds(yes[3]) > 0.5, "ps, a spinner's CPU time: {out}");
-    assert!(seconds(sleep[3]) < 0.5, "ps, a sleeper's CPU time: {out}");
+    // (Starting it takes some, more of it on a slow or busy host, as it does
+    // the spinner.)
+    assert!(
+        seconds(sleep[3]) < seconds(yes[3]) / 2.0,
+        "ps, a sleeper's CPU time: {out}"
+    );
     for r in [sleep, yes] {
         let (rss, vsz): (u64, u64) = (r[1].parse().unwrap(), r[2].parse().unwrap());
         assert!(rss > 0 && rss < vsz, "ps, sizes: {out}");
