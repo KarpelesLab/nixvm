@@ -889,8 +889,8 @@ fn memory_restores_in_process_and_across_backends() {
     round_trip("snap_mem", "rsemu", 2, &["rsemu"]);
 }
 
-/// Locks held with a waiter, an OFD lock, fcntl attributes and an unlinked
-/// open file: each kept by a snapshot, serial and SMP.
+/// Locks held with a waiter, an OFD lock, fcntl attributes, an unlinked
+/// open file and a mapping of a file renamed since: each kept by a snapshot, serial and SMP.
 #[test]
 fn files_restore_in_process_and_across_backends() {
     expect_lines(
@@ -899,6 +899,7 @@ fn files_restore_in_process_and_across_backends() {
             "owner 1234 sig 10",
             "posix lock write by parent 1; ofd lock read pid -1; flock -1/",
             "unlinked: unlinked data, name gone",
+            "mapped: stored, links 1",
             "waiter: setlkw 0 flock 0",
             "waiter exited 4",
         ],

@@ -45,6 +45,10 @@ ioctls. What an immutable or an append-only file refuses is checked only where
 they can be set, which takes `CAP_LINUX_IMMUTABLE` (`sudo ./fileflags /tmp`;
 root in a user namespace doesn't hold it). Both also run in a `/work` of their
 own, a host directory (`dir:relatime` and `dir:host` say what to expect there).
+`open_files` (what is done through a descriptor or a shared mapping is done to
+the open file, whatever becomes of its names) runs the same way, in the
+directories named or `/tmp` and `/mnt`; with `unshare -Urm ./open_files` it also
+checks bind mounts, unmounts and mounts over an open file.
 `userns_caps` and `sandbox_fs` run as anyone, making their own user namespaces;
 as root `userns_caps` also checks how dropping uid 0 drops capabilities, so CI
 runs both as root on the runner, and they're worth running as an ordinary user too.

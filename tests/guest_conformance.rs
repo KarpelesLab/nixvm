@@ -88,6 +88,7 @@ const PROGRAMS: &[&str] = &[
     "chld_reap",
     "sigmap",
     "dir_remove",
+    "open_files",
 ];
 
 /// i386 programs (`gcc -m32 -static`), which the VM runs as ELFCLASS32
@@ -996,6 +997,44 @@ fn file_times_and_flags_in_a_host_directory_are_the_hosts() {
         assert_eq!((m.atime(), m.atime_nsec()), (1_000_000_000, 123_456_789));
         assert_eq!((m.mtime(), m.mtime_nsec()), (1_500_000_000, 987_654_321));
         std::fs::remove_file(&kept).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Descriptors and mappings are of their files on a host directory too,
+/// whatever becomes of the names, and no hidden one is left there
+/// (`tests/guest/open_files.c`, in a `/work` of its own).
+#[test]
+fn open_files_in_a_host_directory_are_their_files() {
+    let Some(root) = built() else { return };
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("open_files_work");
+    for backend in [None, Some("1")] {
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let mut cmd = Command::new("timeout");
+        cmd.args(["--foreground", "120"])
+            .arg(env!("CARGO_BIN_EXE_run-elf-x86"))
+            .arg(root.join("open_files"))
+            .args(["open_files", "/work"])
+            .current_dir(&work)
+            .env("NIXVM_ROOT", root)
+            .env_remove("NIXVM_CPUS")
+            .stdin(Stdio::null());
+        match backend {
+            Some(v) => cmd.env("NIXVM_INTERP", v),
+            None => cmd.env_remove("NIXVM_INTERP"),
+        };
+        let out = text(&cmd.output().expect("run the VM"));
+        assert!(
+            out.lines().any(|l| l == "PASS") && !out.contains("FAIL"),
+            "{backend:?}:\n{out}"
+        );
+        assert!(out.contains("== /work/"), "ran elsewhere:\n{out}");
+        let left: Vec<_> = std::fs::read_dir(&work)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "{backend:?}: left on the host: {left:?}");
     }
     let _ = std::fs::remove_dir_all(&work);
 }

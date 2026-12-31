@@ -1,6 +1,7 @@
 // Files across a snapshot (tests/snapshot.rs): a flock and a POSIX record
 // lock the parent holds, with a child blocked waiting for both; an OFD lock;
-// fcntl owner and signal; an open file that was unlinked. Prints "ready"
+// fcntl owner and signal; an open file that was unlinked; a shared mapping of
+// a file that has another name since. Prints "ready"
 // once set up, then sleeps; what it prints after must be the same whether or
 // not it was snapshotted and restored meanwhile.
 #define _GNU_SOURCE
@@ -10,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -40,6 +42,13 @@ int main(void) {
     int u = open("/tmp/gone", O_CREAT | O_RDWR, 0644);
     if (u < 0 || write(u, "unlinked data", 13) != 13 || unlink("/tmp/gone"))
         return 94;
+    // A mapping, its descriptor closed, of a file by another name since.
+    int m = open("/tmp/mapped", O_CREAT | O_RDWR, 0644);
+    ftruncate(m, 4096);
+    char *map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+    close(m);
+    if (map == MAP_FAILED || link("/tmp/mapped", "/tmp/linked") || unlink("/tmp/mapped"))
+        return 95;
 
     int go[2];
     pipe(go);
@@ -84,6 +93,14 @@ int main(void) {
     pread(u, buf, sizeof buf - 1, 0);
     struct stat s;
     printf("unlinked: %s, name %s\n", buf, stat("/tmp/gone", &s) ? "gone" : "there");
+
+    strcpy(map, "stored");
+    munmap(map, 4096);
+    int l = open("/tmp/linked", O_RDONLY);
+    memset(buf, 0, sizeof buf);
+    read(l, buf, sizeof buf - 1);
+    fstat(l, &s);
+    printf("mapped: %s, links %d\n", buf, (int)s.st_nlink);
 
     setlk(fd, F_SETLK, F_UNLCK, 0, 10);
     flock(fd, LOCK_UN);
