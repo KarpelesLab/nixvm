@@ -94,6 +94,9 @@ fn evdev_rdev(n: usize) -> u64 {
     makedev(evdev::INPUT_MAJOR, evdev::EVENT_MINOR_BASE + n as u64)
 }
 
+/// The virtual consoles there are: `/dev/tty0` to `/dev/tty7`.
+const VTS: u32 = 8;
+
 fn text(s: &str) -> DevNode {
     DevNode::text(s)
 }
@@ -361,6 +364,11 @@ impl Kernel {
         ];
         let mut vfs = self.vfs.lock().unwrap();
         vfs.enter(0, "/");
+        // The virtual consoles, which are in `/dev` itself.
+        for vt in (0..VTS).map(DevFile::Vt) {
+            let a = vt.attrs();
+            vfs.add_char_device(&vt.path(), a.rdev, a.inode);
+        }
         for dir in ["/run", "/run/udev", "/run/udev/data"] {
             if vfs.stat(dir).is_none() {
                 let _ = vfs.mkdir(dir, 0o755);
@@ -397,7 +405,7 @@ impl Kernel {
         }
         if let Some(n) = abs.strip_prefix("/dev/tty")
             && let Ok(n) = n.parse::<u32>()
-            && n < 8
+            && n < VTS
         {
             const O_CLOEXEC: u64 = 0o2_000_000;
             let fd = cx.cur.fds.alloc(super::Fd::Device(DevFile::Vt(n)));

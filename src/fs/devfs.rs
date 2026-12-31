@@ -168,14 +168,7 @@ impl DevFs {
     /// ignored.
     #[must_use]
     pub fn with_char_device(mut self, rel: impl Into<String>, rdev: u64, inode: u64) -> Self {
-        let rel = rel.into();
-        if self.stat(&rel).is_none() {
-            self.extra.push(Extra {
-                rel,
-                inode,
-                rdev: Some(rdev),
-            });
-        }
+        self.add_char_device(&rel.into(), rdev, inode);
         self
     }
 
@@ -427,6 +420,16 @@ impl MountFs for DevFs {
                     .collect(),
             }
         })
+    }
+
+    fn add_char_device(&mut self, rel: &str, rdev: u64, inode: u64) {
+        if self.stat(rel).is_none() {
+            self.extra.push(Extra {
+                rel: rel.to_string(),
+                inode,
+                rdev: Some(rdev),
+            });
+        }
     }
 
     fn shm_tmpfs(&self) -> Option<&TmpFs> {

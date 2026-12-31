@@ -319,6 +319,10 @@ pub trait MountFs: std::fmt::Debug + Send {
         None
     }
 
+    /// Add the character device `rel` to a devtmpfs, for a device attached
+    /// after it was mounted; other filesystems have none of the kernel's.
+    fn add_char_device(&mut self, _rel: &str, _rdev: u64, _inode: u64) {}
+
     /// The shared-memory tmpfs this filesystem is or holds (`/dev/shm` in a
     /// devtmpfs), for a snapshot to save and restore with guest memory.
     fn shm_tmpfs(&self) -> Option<&TmpFs> {

@@ -2276,6 +2276,19 @@ impl MountTable {
         fs.symlink(target, rel)
     }
 
+    /// Add a character device to the devtmpfs `abs_path` is on, if it's one
+    /// ([`MountFs::add_char_device`]).
+    pub fn add_char_device(&mut self, abs_path: &str, rdev: u64, inode: u64) {
+        self.forget_resolved();
+        let s = self.lookup(abs_path);
+        let r = &self.resolved[s];
+        if let Some(i) = r.mount {
+            let fs = Arc::clone(&self.mount_ref(i).fs);
+            fs.lock().unwrap().add_char_device(&r.rel, rdev, inode);
+        }
+        self.forget_resolved();
+    }
+
     /// The mount point whose backend serves `abs_path` (after resolving the
     /// symlinks among its directories) — what `RESOLVE_NO_XDEV` and
     /// `st_dev`-style "same filesystem?" checks compare.

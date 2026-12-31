@@ -951,3 +951,39 @@ fn framebuffers_and_vblank_waits_are_bounded() {
         "{answers:?}"
     );
 }
+
+/// The virtual consoles an X server or seatd looks for: nodes in `/dev`, and
+/// what `fstat` says of one opened.
+#[test]
+fn the_virtual_consoles_are_nodes_of_dev() {
+    let (mut k, mem, v, cx) = setup();
+    let dev = Box::new(crate::fs::DevFs::new());
+    k.vfs.get_mut().unwrap().mount("/dev", dev);
+    let devs = ConsoleDevices::new(64, 48);
+    k.attach_console_devices(&devs).unwrap();
+    let mut g = G {
+        k,
+        mem,
+        v,
+        cx,
+        devs,
+    };
+    let there = {
+        let mut vfs = g.k.vfs.lock().unwrap();
+        let names = vfs.readdir("/dev").unwrap();
+        assert!(names.iter().any(|e| e.name == "tty0"));
+        assert!(vfs.stat("/dev/tty8").is_none());
+        vfs.stat("/dev/tty7").unwrap()
+    };
+    assert_eq!(
+        (there.kind, there.rdev),
+        (crate::fs::NodeKind::CharDevice, 0x407)
+    );
+    assert!(g.open("/dev/tty0", 2) >= 0);
+    let fd = i32::try_from(g.open("/dev/tty7", 2)).unwrap();
+    let Some(Fd::Device(d)) = g.cx.cur.fds.get(fd) else {
+        panic!("no device at {fd}");
+    };
+    let open = d.attrs();
+    assert_eq!((open.rdev, open.inode), (there.rdev, there.inode));
+}
