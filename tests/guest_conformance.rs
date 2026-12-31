@@ -73,6 +73,7 @@ const PROGRAMS: &[&str] = &[
     "trailing_slash",
     "empty_path",
     "dotdot",
+    "open_flags",
     "script_name",
     "dac",
     "smp_traps",
