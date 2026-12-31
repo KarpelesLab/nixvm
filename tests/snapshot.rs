@@ -1092,6 +1092,7 @@ fn unix_sockets_restore_with_descriptors_in_flight() {
         "dgram: 2 'd1' cred 1, 6 'dgram2'\n\
          seqpacket: 1 'm' trunc 1, 4 'msg2'\n\
          listener: 'hello listener', new connect 0 'again'\n\
+         files: 0 'link', 0 'moved'\n\
          abstract: 9 'abs dgram' from 'snapb', then 'more'\n\
          child go: got 3 'fds' pipe 'piped' file 'file data' peer_is_parent 1; exit 0\n",
     );

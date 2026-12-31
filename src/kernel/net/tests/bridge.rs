@@ -124,7 +124,7 @@ fn guest_bridge_sockets_survive_snapshot_and_disconnect_on_veth_removal() {
         // Credentials are reattached after the global socket table.
         back.load_unix(
             &image,
-            &mut str::to_string,
+            &mut |_| unreachable!(),
             &mut |_| unreachable!(),
             &|_| None,
         )

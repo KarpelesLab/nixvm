@@ -272,6 +272,18 @@ fn fs_key(m: &Mount) -> usize {
     Arc::as_ptr(&m.fs).cast::<()>() as usize
 }
 
+/// The [`MountTable::socket_identity`] of node `(dev, ino)`.
+pub(crate) fn socket_key((dev, ino): (u64, u64)) -> String {
+    format!("@{dev:x}:{ino:x}")
+}
+
+/// The node a [`socket_key`] names.
+pub(crate) fn socket_node(key: &str) -> Option<(u64, u64)> {
+    let (dev, ino) = key.strip_prefix('@')?.split_once(':')?;
+    let hex = |s| u64::from_str_radix(s, 16).ok();
+    Some((hex(dev)?, hex(ino)?))
+}
+
 impl MountTable {
     #[must_use]
     pub fn new() -> Self {
@@ -766,6 +778,17 @@ impl MountTable {
                 format!("{fs:x}:{}", r.rel)
             }
             None => r.canon.clone(),
+        }
+    }
+
+    /// A name for the socket at `abs_path` (which leads through no symlink):
+    /// its device and inode, by whichever of its names it's reached; where
+    /// there is no node, the place ([`Self::identity`]). With it, whether
+    /// there is none.
+    pub(crate) fn socket_identity(&mut self, abs_path: &str) -> (String, bool) {
+        match self.stat(abs_path) {
+            Some(a) => (socket_key((a.dev, a.inode)), false),
+            None => (self.identity(abs_path), true),
         }
     }
 
@@ -2622,6 +2645,29 @@ mod tests {
         assert_eq!(t.identity("/a/sock"), t.identity("/b/sock"));
         t.mount_guest("/a", Box::new(crate::fs::TmpFs::new()));
         assert_ne!(t.identity("/a/sock"), t.identity("/b/sock"));
+    }
+
+    #[test]
+    fn a_socket_is_its_node_whatever_names_it() {
+        let mut t = table_with_tmpfs_root();
+        let (nowhere, missing) = t.socket_identity("/a/s");
+        assert!(missing);
+        assert_eq!(socket_node(&nowhere), None);
+        t.mknod("/a/s", 0o140_600).unwrap();
+        let id = t.socket_identity("/a/s");
+        assert!(!id.1);
+        let a = t.stat("/a/s").unwrap();
+        assert_eq!(socket_node(&id.0), Some((a.dev, a.inode)));
+        t.bind("/a", "/b", false).unwrap();
+        t.link("/a/s", "/a/t").unwrap();
+        for p in ["/b/s", "/a/t", "/b/t"] {
+            assert_eq!(t.socket_identity(p), id, "{p}");
+        }
+        t.unlink("/a/s").unwrap();
+        t.mknod("/a/s", 0o140_600).unwrap();
+        assert_ne!(t.socket_identity("/b/s"), id, "another one there");
+        t.rename("/a/t", "/a/s").unwrap();
+        assert_eq!(t.socket_identity("/b/s"), id, "renamed");
     }
 
     #[test]

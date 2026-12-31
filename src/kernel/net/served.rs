@@ -90,7 +90,7 @@ impl Kernel {
     /// Make the listener at `path`: its socket's index, holding the one
     /// reference a new socket starts with.
     fn listen_at(&self, path: &str, nonblock: bool) -> Result<usize, i64> {
-        let key = {
+        let (key, file) = {
             let mut vfs = self.vfs.lock().unwrap();
             vfs.enter(HOST_NS, "/");
             if vfs.stat(path).is_some() {
@@ -98,7 +98,8 @@ impl Kernel {
             }
             vfs.mknod(path, 0o140_777)
                 .map_err(|e| -i64::from(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
-            unix_key(0, path, Some(&vfs.identity(path)))
+            let key = unix_key(0, path, Some(&vfs.socket_identity(path).0));
+            (key, vfs.identity(path))
         };
         let mut net = self.net.lock().unwrap();
         let idx = net.socks.len();
@@ -113,8 +114,9 @@ impl Kernel {
             nonblock,
         );
         listener.unix_bound_key = Some(key.clone());
+        listener.unix_file = Some(file);
         net.socks.push(listener);
-        net.listeners.entry(key).or_default().push(idx);
+        net.listeners.insert(key, vec![idx]);
         Ok(idx)
     }
 

@@ -3,7 +3,8 @@
 // data and a tmpfs file, SCM_RIGHTS), a datagram pair with queued datagrams
 // and credentials (SO_PASSCRED), a seqpacket pair with queued messages, a
 // listener bound to a path with a connection not yet accepted, and
-// abstract-named datagram sockets. Prints "ready" once set up, then sleeps
+// abstract-named datagram sockets, and one listener whose name was linked and
+// renamed, with another where it was. Prints "ready" once set up, then sleeps
 // (the snapshot is taken then); what it prints after must be the same
 // restored as not.
 #define _GNU_SOURCE
@@ -121,6 +122,16 @@ int main(void) {
     bind(sb, (struct sockaddr *)&ab, ablen);
     sendto(sb, "abs dgram", 9, 0, (struct sockaddr *)&aa, aalen);
 
+    struct sockaddr_un moved, linked;
+    socklen_t mlen = unix_addr(&moved, "/tmp/moved", 0), llen = unix_addr(&linked, "/tmp/linked", 0);
+    int ms = socket(AF_UNIX, SOCK_STREAM, 0), other = socket(AF_UNIX, SOCK_STREAM, 0);
+    bind(ms, (struct sockaddr *)&moved, mlen);
+    listen(ms, 4);
+    link("/tmp/moved", "/tmp/linked");
+    rename("/tmp/moved", "/tmp/away");
+    bind(other, (struct sockaddr *)&moved, mlen);
+    listen(other, 4);
+
     printf("ready\n");
     fflush(stdout);
     struct timespec req = {0, 200 * 1000 * 1000};
@@ -171,6 +182,19 @@ int main(void) {
         char b2[8] = {0};
         read(s2, b2, sizeof b2 - 1);
         printf("listener: '%s', new connect %d '%s'\n", b, rc, b2);
+    }
+    // Each by its file.
+    {
+        int c1 = socket(AF_UNIX, SOCK_STREAM, 0), c2 = socket(AF_UNIX, SOCK_STREAM, 0);
+        int r1 = connect(c1, (struct sockaddr *)&linked, llen), r2 = connect(c2, (struct sockaddr *)&moved, mlen);
+        write(c1, "link", 4);
+        write(c2, "moved", 5);
+        char b1[8] = {0}, b2[8] = {0};
+        fcntl(ms, F_SETFL, O_NONBLOCK);
+        fcntl(other, F_SETFL, O_NONBLOCK);
+        read(accept(ms, 0, 0), b1, sizeof b1 - 1);
+        read(accept(other, 0, 0), b2, sizeof b2 - 1);
+        printf("files: %d '%s', %d '%s'\n", r1, b1, r2, b2);
     }
     // Abstract names still route.
     {

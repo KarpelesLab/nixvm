@@ -11,6 +11,8 @@
  * - locks: flock, POSIX and OFD locks are of the inode (fs/locks.c): they meet
  *   through hard links and bind mounts, and across an overlay's copy-up. A
  *   directory takes a flock as a file does.
+ * - sockets: a bound AF_UNIX socket is its file, found by any link to it,
+ *   renamed or through another mount (net/unix/af_unix.c, unix_find_bsd).
  * - places: a working directory and a root are directories, not names: they
  *   go along with a rename, and one that was removed has no name (getcwd:
  *   ENOENT) and takes nothing new (d_path.c, fs/namei.c).
@@ -36,8 +38,10 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/sendfile.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -411,6 +415,76 @@ static void lower(const char *name) {
     }
 }
 
+/* ---- sockets ---- */
+
+static int named(int type, const char *path, int listen_) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    int s = socket(AF_UNIX, type, 0);
+    strcpy(a.sun_path, path);
+    CHECK(bind(s, (struct sockaddr *)&a, sizeof a) == 0, "bind %s", path);
+    if (listen_) CHECK(listen(s, 8) == 0, "listen");
+    return s;
+}
+
+/* Reach a socket by `path`: 0 if it's `s` (NULL for none), else the errno. */
+static int reach(int type, const char *path, int s) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    char c = 0;
+    int e = 0, got = -1, me = socket(AF_UNIX, type, 0);
+    strcpy(a.sun_path, path);
+    if (type == SOCK_DGRAM) {
+        if (sendto(me, "d", 1, 0, (struct sockaddr *)&a, sizeof a) != 1) e = errno;
+        else if (recv(s, &c, 1, MSG_DONTWAIT) != 1 || c != 'd') e = -1;
+    } else {
+        if (connect(me, (struct sockaddr *)&a, sizeof a)) e = errno;
+        else if ((got = accept4(s, NULL, NULL, SOCK_NONBLOCK)) < 0) e = -1;
+        close(got);
+    }
+    close(me);
+    return e;
+}
+
+static void sockets_bound(void) {
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return;
+    mkdir("m", 0755);
+    mkdir("bound", 0755);
+    CHECK(mount("m", "bound", NULL, MS_BIND, NULL) == 0, "bind mount");
+    for (int i = 0; i < 2; i++) {
+        int type = i ? SOCK_DGRAM : SOCK_STREAM, s = named(type, "m/s", !i);
+        CHECK(link("m/s", "m/t") == 0 && unlink("m/s") == 0, "link");
+        CHECK(reach(type, "bound/t", s) == 0, "a link through a bind mount");
+        close(s);
+        unlink("m/t");
+    }
+    CHECK(umount("bound") == 0 && rmdir("m") == 0 && rmdir("bound") == 0, "rmdir");
+}
+
+/* A socket is its file, by whichever name (af_unix.c, unix_find_bsd). */
+static void sockets(void) {
+    for (int i = 0; i < 2; i++) {
+        int type = i ? SOCK_DGRAM : SOCK_STREAM, s = named(type, "s", !i);
+        CHECK(reach(type, "s", s) == 0, "by its name");
+        CHECK(link("s", "t") == 0 && reach(type, "t", s) == 0, "by a hard link");
+        CHECK(rename("s", "u") == 0 && reach(type, "u", s) == 0 && reach(type, "s", s) == ENOENT, "renamed");
+        /* Another by the first name: each its own. */
+        int s2 = named(type, "s", !i);
+        CHECK(reach(type, "s", s2) == 0 && reach(type, "t", s) == 0 && reach(type, "u", s) == 0, "two sockets, three names");
+        CHECK(rename("u", "s") == 0 && reach(type, "s", s) == 0, "renamed over the other");
+        close(s2);
+        close(s);
+        CHECK(reach(type, "s", -1) == ECONNREFUSED && reach(type, "t", -1) == ECONNREFUSED, "closed");
+        CHECK(unlink("s") == 0 && unlink("t") == 0, "unlink");
+        /* Bound again where the open socket of a removed name was. */
+        s = named(type, "s", !i);
+        CHECK(unlink("s") == 0, "unlink");
+        s2 = named(type, "s", !i);
+        CHECK(reach(type, "s", s2) == 0, "the name of a socket that is still open, taken again");
+        close(s2); close(s);
+        CHECK(unlink("s") == 0, "unlink");
+    }
+    apart(sockets_bound, "sockets through a bind mount");
+}
+
 /* ---- places ---- */
 
 /* getcwd is this directory of the test's, `top`/`rel`. */
@@ -650,6 +724,7 @@ static void check_dir(const char *dir) {
     if (wanted("tmpfiles")) tmpfiles();
     if (wanted("stores")) stores();
     if (wanted("locks")) locks();
+    if (wanted("sockets")) sockets();
     if (wanted("places")) places();
     CHECK(chdir("/") == 0 && rmdir(path) == 0, "something is left in %s", path);
 }

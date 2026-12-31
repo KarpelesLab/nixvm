@@ -1990,6 +1990,9 @@ record! {
         /// A name that's a file: its absolute path (the key is made again
         /// from it on restore).
         2 => path: String,
+        /// The file itself, where that path no longer names it (it was
+        /// renamed, or removed); an older nixvm goes by the path.
+        3 => node: Option<NodeImage>,
     }
 }
 

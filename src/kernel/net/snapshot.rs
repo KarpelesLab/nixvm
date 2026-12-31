@@ -286,7 +286,7 @@ impl Net {
     /// A descriptor in flight that can't be encoded.
     pub(in crate::kernel) fn snapshot_image(
         &mut self,
-        unix_key: &dyn Fn(&str) -> img::UnixKeyImage,
+        unix_key: &mut dyn FnMut(&str, Option<&str>) -> img::UnixKeyImage,
         enc: &mut dyn FnMut(&Fd) -> Result<img::FdImage, SnapshotError>,
         handoff: bool,
     ) -> Result<img::NetImage, SnapshotError> {
@@ -299,7 +299,7 @@ impl Net {
 
     fn snapshot_body(
         &mut self,
-        unix_key: &dyn Fn(&str) -> img::UnixKeyImage,
+        unix_key: &mut dyn FnMut(&str, Option<&str>) -> img::UnixKeyImage,
         enc: &mut dyn FnMut(&Fd) -> Result<img::FdImage, SnapshotError>,
         handoff: bool,
     ) -> Result<img::NetImage, SnapshotError> {
@@ -334,7 +334,9 @@ impl Net {
                 ..img::SockImage::default()
             };
             if let Some(k) = &s.unix_bound_key {
-                unix_keys.entry(k.clone()).or_insert_with(|| unix_key(k));
+                let file = s.unix_file.as_deref();
+                let key = unix_keys.entry(k.clone());
+                key.or_insert_with(|| unix_key(k, file));
             }
             let kind = match &mut s.kind {
                 Kind::Idle { bound } => {
@@ -497,7 +499,9 @@ impl Net {
                 .collect()
         };
         for k in self.listeners.keys().chain(self.dgram_paths.keys()) {
-            unix_keys.entry(k.clone()).or_insert_with(|| unix_key(k));
+            unix_keys
+                .entry(k.clone())
+                .or_insert_with(|| unix_key(k, None));
         }
         Ok(img::NetImage {
             socks,
@@ -509,7 +513,7 @@ impl Net {
             // Only the keys that name files need making again.
             unix_paths: unix_keys
                 .into_iter()
-                .filter(|(_, k)| !k.path.is_empty())
+                .filter(|(_, k)| !k.path.is_empty() || k.node.is_some())
                 .collect(),
             listeners: keyed(&self.listeners),
             next_listener: self.next_listener as u64,
@@ -872,7 +876,7 @@ impl Net {
     pub(in crate::kernel) fn load_unix(
         &mut self,
         m: &img::NetImage,
-        file_key: &mut dyn FnMut(&str) -> String,
+        file_key: &mut dyn FnMut(&img::UnixKeyImage) -> Result<UnixFile, SnapshotError>,
         dec: &mut dyn FnMut(&img::FdImage) -> Result<Fd, SnapshotError>,
         life: &dyn Fn(i32) -> Option<GroupLife>,
     ) -> Result<(), SnapshotError> {
@@ -933,26 +937,38 @@ impl Net {
         let mut queued = 0;
         self.visit_queued_fds(|_| queued += 1);
         self.in_flight = queued;
-        // Keys naming files: made again where the files are now.
+        // Keys naming files: made again as the files are now, all at once,
+        // as one's new key may be another's old one.
+        let mut files = BTreeMap::new();
         for (old, k) in &m.unix_paths {
-            let new = file_key(&k.path);
-            if &new == old {
-                continue;
-            }
-            if let Some(v) = self.listeners.remove(old) {
-                self.listeners.entry(new.clone()).or_default().extend(v);
-            }
-            if let Some(v) = self.dgram_paths.remove(old) {
-                self.dgram_paths.insert(new.clone(), v);
-            }
-            for s in &mut self.socks {
-                if s.unix_bound_key.as_ref() == Some(old) {
-                    s.unix_bound_key = Some(new.clone());
-                }
+            files.insert(old, file_key(k)?);
+        }
+        let new = |old: String| match files.get(&old) {
+            Some(f) => f.key.clone(),
+            // (A node of the old machine's, on no filesystem of this one.)
+            None if old.starts_with('@') => format!("gone {old}"),
+            None => old,
+        };
+        for (old, v) in std::mem::take(&mut self.listeners) {
+            self.listeners.entry(new(old)).or_default().extend(v);
+        }
+        let dgrams = std::mem::take(&mut self.dgram_paths);
+        self.dgram_paths = dgrams.into_iter().map(|(k, v)| (new(k), v)).collect();
+        for s in &mut self.socks {
+            if let Some(old) = s.unix_bound_key.take() {
+                s.unix_file = files.get(&old).map(|f| f.place.clone());
+                s.unix_bound_key = Some(new(old));
             }
         }
         Ok(())
     }
+}
+
+/// The file of an `AF_UNIX` name in the restored machine: its routing key
+/// and where it was made ([`Sock::unix_file`]).
+pub(in crate::kernel) struct UnixFile {
+    pub(in crate::kernel) key: String,
+    pub(in crate::kernel) place: String,
 }
 
 /// Pull what a datagram socket's host side has waiting into its queue.

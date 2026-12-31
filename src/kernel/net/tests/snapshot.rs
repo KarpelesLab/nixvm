@@ -13,9 +13,9 @@ impl Net {
 
     pub(super) fn test_image(&mut self, handoff: bool) -> img::NetImage {
         self.snapshot_image(
-            &|k| img::UnixKeyImage {
+            &mut |k, _| img::UnixKeyImage {
                 raw: k.to_string(),
-                path: String::new(),
+                ..img::UnixKeyImage::default()
             },
             &mut |fd| panic!("a descriptor in flight: {fd:?}"),
             handoff,
@@ -52,7 +52,7 @@ fn an_af_unix_socketpair_is_in_the_image() {
         back.load_image(&image).unwrap();
         back.load_unix(
             &image,
-            &mut str::to_string,
+            &mut |_| unreachable!(),
             &mut |_| unreachable!(),
             &|_| None,
         )
@@ -110,7 +110,7 @@ fn a_socket_table_reads_back_as_it_was() {
     back.load_image(&image).unwrap();
     back.load_unix(
         &image,
-        &mut str::to_string,
+        &mut |_| unreachable!(),
         &mut |_| unreachable!(),
         &|_| None,
     )

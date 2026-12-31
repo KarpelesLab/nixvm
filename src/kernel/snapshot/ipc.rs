@@ -18,8 +18,10 @@ use std::sync::Arc;
 use super::memory::FRAMES_PER_RUN;
 use super::{FdCapture, SnapshotError, corrupt, unsupported};
 use crate::fs::MountTable;
+use crate::fs::mount::{socket_key, socket_node};
 use crate::kernel::fd::FifoOpen;
 use crate::kernel::ipc::ShmFrames;
+use crate::kernel::net::UnixFile;
 use crate::kernel::{Fd, GroupLife, Kernel, Shared};
 use crate::snapshot::SnapshotWriter;
 use crate::snapshot::container::kind;
@@ -70,16 +72,18 @@ impl NodeNames {
     }
 
     /// An `AF_UNIX` routing key in restorable terms: an abstract name's
-    /// stays as it is, a file's becomes its path.
-    fn unix_key(&self, raw: &str) -> img::UnixKeyImage {
+    /// stays as it is, a file's becomes the path it was made at (`place`,
+    /// the key itself where it's bound to no node), and its node if that
+    /// path names another by now, or none.
+    fn unix_key(&self, vfs: &mut MountTable, raw: &str, place: Option<&str>) -> img::UnixKeyImage {
         let mut k = img::UnixKeyImage {
             raw: raw.to_string(),
-            path: String::new(),
+            ..img::UnixKeyImage::default()
         };
         if raw.contains('\0') {
             return k;
         }
-        if let Some((ptr, rel)) = raw.split_once(':')
+        if let Some((ptr, rel)) = place.unwrap_or(raw).split_once(':')
             && let Ok(ptr) = usize::from_str_radix(ptr, 16)
             && let Some(point) = self.fs_ptrs.get(&ptr)
         {
@@ -90,8 +94,24 @@ impl NodeNames {
                 (p, r) => format!("{p}/{r}"),
             };
         }
+        if let Some(node) = socket_node(raw)
+            && (k.path.is_empty() || vfs.socket_identity(&k.path).0 != raw)
+        {
+            k.node = self.node(node).ok();
+        }
         k
     }
+}
+
+/// The file `u` names in the restored machine.
+fn unix_file(vfs: &mut MountTable, u: &img::UnixKeyImage) -> Result<UnixFile, SnapshotError> {
+    Ok(UnixFile {
+        key: match &u.node {
+            Some(n) => socket_key(node_key(vfs, n)?),
+            None => vfs.socket_identity(&u.path).0,
+        },
+        place: vfs.identity(&u.path),
+    })
 }
 
 /// The node a [`img::NodeImage`] names in the restored machine, as `(dev,
@@ -102,7 +122,7 @@ fn node_key(vfs: &mut MountTable, n: &img::NodeImage) -> Result<(u64, u64), Snap
     }
     let a = vfs
         .stat(&n.mount)
-        .ok_or_else(|| corrupt(format!("a FIFO on {}, which isn't mounted", n.mount)))?;
+        .ok_or_else(|| corrupt(format!("a FIFO or socket on {}, not mounted", n.mount)))?;
     Ok((a.dev, n.ino))
 }
 
@@ -169,9 +189,10 @@ pub(super) fn capture(
     // The socket table (area network's), with what's in flight on its
     // `AF_UNIX` sockets.
     {
-        let key = |raw: &str| names.unix_key(raw);
+        let mut vfs = k.vfs.lock().unwrap();
+        let mut key = |raw: &str, place: Option<&str>| names.unix_key(&mut vfs, raw, place);
         m.net = Some(k.net.lock().unwrap().snapshot_image(
-            &key,
+            &mut key,
             &mut |fd| cap.image(fd),
             handoff,
         )?);
@@ -384,7 +405,7 @@ pub(super) fn load_sockets(
     k.net
         .lock()
         .unwrap()
-        .load_unix(n, &mut |path| vfs.identity(path), dec, &life)
+        .load_unix(n, &mut |u| unix_file(vfs, u), dec, &life)
 }
 
 /// Pages a [`img::SysvShmPages`] chunk holds at most.

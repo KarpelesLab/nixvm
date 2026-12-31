@@ -2261,11 +2261,13 @@ pub(super) struct ServiceCtx {
     /// set when the delivery of a signal the process dies of waits for one.
     snapshot_hold: bool,
     /// What the `AF_UNIX` path in the socket call being serviced refers to (see
-    /// [`MountTable::identity`]). Worked out first, since `vfs` sorts before `net`.
+    /// [`MountTable::socket_identity`]). Worked out first, since `vfs` sorts before `net`.
     unix_identity: Option<String>,
     /// That path names nothing (`ENOENT` rather than `ECONNREFUSED` when no
     /// socket is bound there).
     unix_path_missing: bool,
+    /// The place ([`MountTable::identity`]) `bind` made the socket's name at.
+    unix_file: Option<String>,
     /// For `sendmmsg`, [`Self::unix_identity`] and [`Self::unix_path_missing`]
     /// of each message's destination, in order.
     unix_mmsg: Vec<(Option<String>, bool)>,
@@ -2315,6 +2317,7 @@ impl ServiceCtx {
             snapshot_hold: false,
             unix_identity: None,
             unix_path_missing: false,
+            unix_file: None,
             unix_mmsg: Vec::new(),
             slice_syscalls: 0,
             ia32: false,
@@ -6843,6 +6846,7 @@ impl Kernel {
                 cx.dontwait = false;
                 cx.unix_identity = None;
                 cx.unix_path_missing = false;
+                cx.unix_file = None;
                 cx.unix_mmsg = Vec::new();
                 if ret < 0
                     && let Some(name) = name
@@ -14156,9 +14160,10 @@ impl Kernel {
     }
 
     /// For a socket call naming an `AF_UNIX` path: which file that path is, in this
-    /// task's view. A path is found through the filesystem, so the same file
-    /// reached through a bind mount or from another mount namespace is the same
-    /// socket, and the same path in different mounts is not.
+    /// task's view. A path is found through the filesystem (`unix_find_bsd`),
+    /// so the same file reached by another link, through a bind mount or from
+    /// another mount namespace is the same socket, and the same path in
+    /// different mounts is not.
     /// With it, whether nothing is there.
     fn unix_path_identity(
         &self,
@@ -14184,7 +14189,7 @@ impl Kernel {
         let mut vfs = self.vfs_for(cx);
         if sys == Sysno::Bind {
             return match self.lookup_at(&mut vfs, cx, AT_FDCWD, &path, false) {
-                Ok(abs) => Ok(Some((vfs.identity(&abs), vfs.stat(&abs).is_none()))),
+                Ok(abs) => Ok(Some(vfs.socket_identity(&abs))),
                 Err(_) => Ok(None), // as making it will find
             };
         }
@@ -14253,7 +14258,7 @@ impl Kernel {
             return Err(err(Errno::ECONNREFUSED)); // a pipe
         };
         self.may_access_file(vfs, cx, &at.path, a, perm::MAY_WRITE)?;
-        Ok((vfs.identity(&at.path), false))
+        Ok((vfs.socket_identity(&at.path).0, false))
     }
 
     /// For `bind` of an `AF_UNIX` socket to a path: create the socket's name
@@ -14263,7 +14268,7 @@ impl Kernel {
     /// `bind` (abstract names, other families, a descriptor not a socket).
     fn make_socket_name(
         &self,
-        cx: &ServiceCtx,
+        cx: &mut ServiceCtx,
         args: &[u64; 6],
         mem: &GuestMemory,
     ) -> Result<Option<String>, i64> {
@@ -14298,6 +14303,9 @@ impl Kernel {
             Ok(()) => {
                 self.own_new_node(&mut vfs, cx, &abs);
                 self.fsn_created(&mut vfs, &abs);
+                // The socket is this node from now on.
+                cx.unix_identity = Some(vfs.socket_identity(&abs).0);
+                cx.unix_file = Some(vfs.identity(&abs));
                 Ok(Some(abs))
             }
             // A filesystem with no socket nodes of its own (a host directory):

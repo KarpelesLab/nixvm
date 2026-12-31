@@ -39,6 +39,7 @@ pub(super) mod darwin;
 mod served;
 pub use served::{ServedFd, ServedRecv};
 mod snapshot;
+pub(super) use snapshot::UnixFile;
 pub(crate) use snapshot::egress_state;
 
 /// One received message. Returned by [`Kernel::recv_message`].
@@ -641,6 +642,8 @@ struct Sock {
     netns: u32,
     /// The routing key of the `AF_UNIX` name this socket is bound to.
     unix_bound_key: Option<String>,
+    /// Where the file of that name was made ([`MountTable::identity`]).
+    unix_file: Option<String>,
     domain: u16,
     kind: Kind,
     /// `SOCK_NONBLOCK` at creation time (there is no `fcntl(F_SETFL)` wiring
@@ -693,6 +696,7 @@ impl Sock {
         Self {
             netns,
             unix_bound_key: None,
+            unix_file: None,
             domain,
             kind,
             nonblock,
@@ -2513,6 +2517,14 @@ impl Kernel {
                 }
                 let path = path.clone();
                 let key = unix_key(net.socks[sock].netns, &path, cx.unix_identity.as_ref());
+                if cx.unix_file.is_some() {
+                    // A new file. One a socket still open was bound to had
+                    // the same inode number before it was removed: nothing
+                    // leads there any more.
+                    net.listeners.remove(&key);
+                    net.dgram_paths.remove(&key);
+                    net.socks[sock].unix_file.clone_from(&cx.unix_file);
+                }
                 match &mut net.socks[sock].kind {
                     Kind::Idle { bound } => {
                         *bound = Some(parsed);
