@@ -632,6 +632,11 @@ record! {
         21 => fifo_open: Option<u64>,
         /// `mqueue`: the descriptor's `O_ACCMODE | O_NONBLOCK`.
         22 => flags: u64,
+        /// `dir`: which open it is of, alike for its `dup`s and forks (an
+        /// index that only says which are one). `None`: an `O_PATH`
+        /// descriptor, if `path_only`, or an older snapshot's.
+        23 => dir_open: Option<u64>,
+        24 => path_only: bool,
         /// `cgroup-device`: the immutable policy this descriptor holds.
         30 => device_filter: Option<crate::fs::cgroupfs::DeviceFilter>,
     }
@@ -1434,6 +1439,11 @@ record! {
         /// What each of the `orphans` was called last (empty: never anything,
         /// or a snapshot from before this key), for `/proc` to say.
         8 => names: Vec<String>,
+        /// The OFD locks and `flock`s opens of directories hold, their `ofd`
+        /// a [`FdImage::dir_open`]. (An older nixvm, which let every one be
+        /// taken, restores without them.)
+        9 => dir_records: Vec<RecLockImage>,
+        10 => dir_flocks: Vec<FlockImage>,
     }
 }
 

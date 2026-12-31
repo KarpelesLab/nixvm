@@ -32,7 +32,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use super::kms;
 use super::{
     Arena, ExitCause, Fd, FdTable, FileOffset, FsCtx, GroupLife, Kernel, Pipe, ProcInfo, Process,
-    QueuedSig, RLimits, RunState, SigAction, SigHand, next_task_serial, poll, sys_misc,
+    QueuedSig, RLimits, RunState, SigAction, SigHand, fcntl, next_task_serial, poll, sys_misc,
 };
 use crate::abi::Arch;
 use crate::fs::{MountTable, OpenPath, SnapRef};
@@ -56,6 +56,8 @@ mod ipc;
 struct FdCapture {
     ofds: Vec<img::OfdImage>,
     ofd_ids: BTreeMap<usize, u64>,
+    /// The opens of directories met so far.
+    dir_opens: BTreeMap<usize, u64>,
     pipe_map: BTreeMap<usize, u64>,
     ipc: ipc::Capture,
     inotify: inotify::Capture,
@@ -103,10 +105,15 @@ impl FdCapture {
                     ofds.len() as u64 - 1
                 });
             }
-            Fd::Dir { path, pos, .. } => {
+            Fd::Dir { path, pos, open } => {
                 "dir".clone_into(&mut f.kind);
                 f.path = path.to_string();
                 f.pos = *pos as u64;
+                f.path_only = open.is_none();
+                f.dir_open = open.as_ref().map(|o| {
+                    let n = self.dir_opens.len() as u64;
+                    *self.dir_opens.entry(fcntl::dir_open_id(o)).or_insert(n)
+                });
             }
             Fd::PipeRead(i, open) | Fd::PipeWrite(i, open) => {
                 let read = matches!(fd, Fd::PipeRead(..));
@@ -152,6 +159,8 @@ impl FdCapture {
 struct FdLoad<'a> {
     /// The directories opened so far, bare names until the end.
     dirs: std::cell::RefCell<Vec<OpenPath>>,
+    /// Their opens, by [`img::FdImage::dir_open`].
+    dir_opens: std::cell::RefCell<BTreeMap<u64, Arc<()>>>,
     ofds: Vec<(FileOffset, OpenPath, &'a img::OfdImage)>,
     pipes: usize,
     /// Which socket slots hold a socket.
@@ -208,7 +217,11 @@ impl FdLoad<'_> {
                 Fd::Dir {
                     path,
                     pos: f.pos as usize,
-                    open: Some(Arc::new(())),
+                    open: match f.dir_open {
+                        _ if f.path_only => None,
+                        Some(i) => Some(self.dir_opens.borrow_mut().entry(i).or_default().clone()),
+                        None => Some(Arc::default()),
+                    },
                 }
             }
             "pipe-r" => Fd::PipeRead(pipe()?, fifo()?),
@@ -2104,6 +2117,7 @@ impl Kernel {
         let FdCapture {
             ofds,
             ofd_ids,
+            dir_opens,
             graphics,
             pipe_map,
             seccomp: listeners,
@@ -2148,7 +2162,11 @@ impl Kernel {
         }
 
         // The files and memory areas' state.
-        let files_img = self.capture_files(&sh, &files_map, &ofd_ids, &tables.filesystems)?;
+        let holder = |id: usize| {
+            let file = ofd_ids.get(&id).map(|&i| fcntl::Holder::File(i));
+            file.or_else(|| dir_opens.get(&id).map(|&i| fcntl::Holder::Dir(i)))
+        };
+        let files_img = self.capture_files(&sh, &files_map, holder, &tables.filesystems)?;
         let mut mem_cap = self.capture_memory(&sh, &mm_map, shm_fs)?;
         let video = graphics::capture(self, services, graphics, &mut mem_cap)?;
         let sound_img = sound::capture(self, &sound_files, &mut mem_cap)?;
@@ -3789,6 +3807,7 @@ impl Kernel {
         // Area ipc's tables (but sockets, which come once the tasks are).
         let mut fd_load = FdLoad {
             dirs: std::cell::RefCell::default(),
+            dir_opens: std::cell::RefCell::default(),
             ofds,
             pipes: m.pipes.len(),
             socks,
@@ -3814,8 +3833,14 @@ impl Kernel {
             tables.push(table);
         }
         if let Some(f) = files_img {
-            let offs: Vec<FileOffset> = fd_load.ofds.iter().map(|(o, ..)| o.clone()).collect();
-            self.restore_files(f, &offs, &mut tables)?;
+            let holder = |h| match h {
+                fcntl::Holder::File(i) => fd_load.ofds.get(i as usize).map(|(o, ..)| o.id()),
+                fcntl::Holder::Dir(i) => {
+                    let opens = fd_load.dir_opens.borrow();
+                    opens.get(&i).map(fcntl::dir_open_id)
+                }
+            };
+            self.restore_files(f, holder, &mut tables)?;
         }
         let sighands: Vec<SigHand> = m
             .sighands

@@ -3,7 +3,8 @@
 // fcntl owner and signal; an open file that was unlinked; a shared mapping of
 // a file that has another name since; a program that is unlinked while it runs
 // and runs itself again through /proc/self/exe; locks taken through a bind mount that is
-// mounted over since; and working directories: one renamed, one removed, one
+// mounted over since; a directory's flock,
+// held by two descriptors of one open; and working directories: one renamed, one removed, one
 // mounted over. Prints "ready"
 // once set up, then sleeps; what it prints after must be the same whether or
 // not it was snapshotted and restored meanwhile.
@@ -173,6 +174,9 @@ int main(int argc, char **argv) {
     }
     char x;
     read(go[0], &x, 1);
+    int dir = open("/tmp/m", O_RDONLY | O_DIRECTORY), dir2 = dup(dir), dirp = open("/tmp/m", O_PATH);
+    if (flock(dir, LOCK_EX))
+        return 99;
 
     printf("ready\n");
     fflush(stdout);
@@ -199,6 +203,14 @@ int main(int argc, char **argv) {
     }
     int st;
     waitpid(c, &st, 0);
+
+    int f = open("/tmp/m", O_RDONLY);
+    int held = flock(f, LOCK_EX | LOCK_NB);
+    close(dir);
+    int dup_ = flock(f, LOCK_EX | LOCK_NB);
+    close(dir2);
+    printf("directory: flock %d, a dup's %d, closed %d; O_PATH %d\n", held, dup_, flock(f, LOCK_EX | LOCK_NB),
+           flock(dirp, LOCK_EX | LOCK_NB));
 
     char buf[32] = {0};
     pread(u, buf, sizeof buf - 1, 0);

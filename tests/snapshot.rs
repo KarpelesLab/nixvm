@@ -910,6 +910,7 @@ fn files_restore_in_process_and_across_backends() {
             "owner 1234 sig 10",
             "posix lock write by parent 1; ofd lock read pid -1; flock -1/",
             "bound: posix lock write; flock -1",
+            "directory: flock -1, a dup's -1, closed 0; O_PATH -1",
             "unlinked: unlinked data, name gone",
             "/tmp/moved: /tmp/up/to, there, its file, /tmp/up",
             "/tmp/removed: No such file or directory, no links, empty, /tmp",

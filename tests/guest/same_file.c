@@ -9,14 +9,15 @@
  * - stores: what is stored through a MAP_SHARED mapping is what every way to
  *   read the file finds at once, and what is written is what the mapping shows.
  * - locks: flock, POSIX and OFD locks are of the inode (fs/locks.c): they meet
- *   through hard links and bind mounts, and across an overlay's copy-up.
+ *   through hard links and bind mounts, and across an overlay's copy-up. A
+ *   directory takes a flock as a file does.
  * - places: a working directory and a root are directories, not names: they
  *   go along with a rename, and one that was removed has no name (getcwd:
  *   ENOENT) and takes nothing new (d_path.c, fs/namei.c).
  *
  * Runs in each directory named on the command line, or in /tmp and /mnt (in
  * the VM a tmpfs, and the overlay over the root). `--lower FILE` names a file
- * only an overlay's lower layer has (with 0, 1 and 2 after it), and
+ * only an overlay's lower layer has (with 0, 1 and 2 after it, and a directory with d), and
  * `--only links` (or another of the above) runs that alone.
  *
  * Passes on Linux as any user: `./same_file /dev/shm "$HOME"`, and with the
@@ -319,8 +320,57 @@ static void locks_bound(void) {
     CHECK(rmdir("m") == 0 && rmdir("bound") == 0, "rmdir");
 }
 
+/* A directory is locked as a file is (`up` a name to make in it, or NULL):
+ * by the open file description, which its dups share, until that's closed. */
+static void lock_dir(const char *dir, const char *up) {
+    int fd = open(dir, O_RDONLY | O_DIRECTORY), dup_ = dup(fd), other = open(dir, O_RDONLY);
+    CHECK(fd >= 0 && flock(fd, LOCK_EX) == 0, "flock on a directory");
+    if (up) CHECK(mkdir(up, 0700) == 0, "mkdir");
+    CHECK(flock(other, LOCK_EX | LOCK_NB) == -1 && errno == EWOULDBLOCK, "two flocks on a directory in one process");
+    CHECK(refused(dir, O_RDONLY, FLOCK, F_WRLCK) && refused(dir, O_RDONLY, FLOCK, F_RDLCK), "two flocks on a directory");
+    CHECK(flock(dup_, LOCK_SH | LOCK_NB) == 0 && !refused(dir, O_RDONLY, FLOCK, F_RDLCK), "made shared through a dup");
+    CHECK(refused(dir, O_RDONLY, FLOCK, F_WRLCK), "a shared flock on a directory");
+    close(fd);
+    CHECK(refused(dir, O_RDONLY, FLOCK, F_WRLCK), "a dup closed");
+    close(dup_);
+    CHECK(!refused(dir, O_RDONLY, FLOCK, F_WRLCK), "the last descriptor closed");
+    /* Waited for. */
+    int go[2];
+    char c;
+    CHECK(flock(other, LOCK_EX | LOCK_NB) == 0 && pipe(go) == 0, "taken by the other");
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(other);
+        int own = open(dir, O_RDONLY);
+        write(go[1], "x", 1);
+        _exit(flock(own, LOCK_EX) != 0);
+    }
+    read(go[0], &c, 1);
+    usleep(20000);
+    CHECK(waitpid(pid, NULL, WNOHANG) == 0, "a second flock on a directory didn't wait");
+    close(other);
+    CHECK(child(pid), "the waiter");
+    close(go[0]); close(go[1]);
+    /* Only what's open for writing takes a write lock, only what's open any. */
+    fd = open(dir, O_RDONLY);
+    for (int k = POSIX; k < KINDS; k++)
+        CHECK(lock(fd, k, F_WRLCK) == EBADF && lock(fd, k, F_RDLCK) == 0 && lock(fd, k, F_UNLCK) == 0, "%s locks on a directory", kinds[k]);
+    close(fd);
+    fd = open(dir, O_PATH);
+    for (int k = 0; k < KINDS; k++)
+        CHECK(lock(fd, k, F_RDLCK) == EBADF, "%s through O_PATH", kinds[k]);
+    close(fd);
+}
+
 static void locks(void) {
     close(make("a", 'x', 1));
+    int path = open("a", O_PATH);
+    CHECK(lock(path, FLOCK, F_RDLCK) == EBADF, "flock through O_PATH");
+    close(path);
+    CHECK(mkdir("d", 0700) == 0, "mkdir");
+    lock_dir("d", NULL);
+    rmdir("d");
     CHECK(link("a", "b") == 0, "link");
     meet("a", "b", "a hard link");
     unlink("a"); unlink("b");
@@ -328,9 +378,14 @@ static void locks(void) {
 }
 
 /* A lock on a file of an overlay's lower layer goes on holding once a write
- * has copied it up. `name`s are used up: one copy-up each. */
+ * has copied it up, and so for the directory `name`d. `name`s are used up:
+ * one copy-up each. */
 static void lower(const char *name) {
+    char dir[256], up[256];
     base = name;
+    snprintf(dir, sizeof dir, "%sd", name);
+    snprintf(up, sizeof up, "%sd/up", name);
+    lock_dir(dir, up);
     for (int k = 0; k < KINDS; k++) {
         char path[256];
         snprintf(path, sizeof path, "%s%d", name, k);

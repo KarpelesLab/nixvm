@@ -11,7 +11,8 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-use super::super::{FdTable, FileOffset, Kernel, Shared};
+use super::super::fcntl::Holder;
+use super::super::{FdTable, Kernel, Shared};
 use super::unsupported;
 use crate::fs::mount::{GLOBAL_DIR, SharedFs};
 use crate::snapshot::SnapshotError;
@@ -19,13 +20,13 @@ use crate::snapshot::image as img;
 
 impl Kernel {
     /// The files area's state, if there is any: `files_map` gives the
-    /// snapshot's index of each descriptor table slot, `ofd_ids` that of each
+    /// snapshot's index of each descriptor table slot, `holder` that of each
     /// open file description (by identity).
     pub(super) fn capture_files(
         &self,
         sh: &Shared,
         files_map: &BTreeMap<usize, u32>,
-        ofd_ids: &BTreeMap<usize, u64>,
+        holder: impl Fn(usize) -> Option<Holder>,
         filesystems: &[(String, SharedFs)],
     ) -> Result<Option<img::FilesImage>, SnapshotError> {
         let mut out = img::FilesImage {
@@ -72,16 +73,14 @@ impl Kernel {
         self.locks
             .lock()
             .unwrap()
-            .snapshot_image(
-                |id| ofd_ids.get(&id).copied(),
-                |dev| devs.get(&dev).cloned(),
-                &mut out,
-            )
+            .snapshot_image(holder, |dev| devs.get(&dev).cloned(), &mut out)
             .map_err(unsupported)?;
         if out.fd_meta.is_empty()
             && out.orphans.is_empty()
             && out.records.is_empty()
             && out.flocks.is_empty()
+            && out.dir_records.is_empty()
+            && out.dir_flocks.is_empty()
             && out.seals.is_empty()
         {
             return Ok(None);
@@ -90,12 +89,12 @@ impl Kernel {
         Ok(Some(out))
     }
 
-    /// Put the files area's state back: `ofds` are the restored open file
-    /// descriptions by index, `tables` the restored descriptor tables.
+    /// Put the files area's state back: `holder` gives the identity of
+    /// a restored open file description, `tables` the restored descriptor tables.
     pub(super) fn restore_files(
         &self,
         f: &img::FilesImage,
-        ofds: &[FileOffset],
+        holder: impl Fn(Holder) -> Option<usize>,
         tables: &mut [FdTable],
     ) -> Result<(), SnapshotError> {
         for m in &f.fd_meta {
@@ -135,7 +134,7 @@ impl Kernel {
         self.locks
             .lock()
             .unwrap()
-            .restore_image(f, |i| ofds.get(i as usize).map(FileOffset::id), dev)
+            .restore_image(f, holder, dev)
             .map_err(super::corrupt)
     }
 }

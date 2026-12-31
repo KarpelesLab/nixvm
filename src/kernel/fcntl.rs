@@ -14,7 +14,7 @@
 //!   the file drops all of the process's locks on it (the infamous POSIX
 //!   rule), as does exit.
 //! - OFD locks and `flock` locks belong to the *open file description*
-//!   ([`super::FileOffset`] identity), shared by dups and fork children, and
+//!   ([`super::FileOffset`] identity, a directory's `open`), shared by dups and fork children, and
 //!   go away when its last descriptor closes.
 //!
 //! Files are identified by device and inode, so every way to a file (another
@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use super::{Fd, Kernel, ServiceCtx, Shared, err};
 use crate::abi::errno::Errno;
-use crate::fs::MountTable;
+use crate::fs::{MountTable, OpenPath};
 use crate::vcpu::GuestMemory;
 
 const F_RDLCK: i16 = 0;
@@ -114,7 +114,7 @@ impl FileLocks {
     /// naming what can't be: a lock of a description no descriptor holds.
     pub(super) fn snapshot_image(
         &self,
-        ofd: impl Fn(usize) -> Option<u64>,
+        ofd: impl Fn(usize) -> Option<Holder>,
         fs_of: impl Fn(u64) -> Option<(Option<u32>, String)>,
         out: &mut crate::snapshot::image::FilesImage,
     ) -> Result<(), String> {
@@ -124,11 +124,14 @@ impl FileLocks {
         for ((dev, ino), v) in &self.records {
             let (fs, point) = fs_of(*dev).ok_or_else(nowhere)?;
             for l in v {
-                let (process, o) = match l.owner {
-                    Owner::Process(p) => (p, None),
-                    Owner::Ofd(id) => (0, Some(ofd(id).ok_or_else(lost)?)),
+                let (list, process, o) = match l.owner {
+                    Owner::Process(p) => (&mut out.records, p, None),
+                    Owner::Ofd(id) => match ofd(id).ok_or_else(lost)? {
+                        Holder::File(i) => (&mut out.records, 0, Some(i)),
+                        Holder::Dir(i) => (&mut out.dir_records, 0, Some(i)),
+                    },
                 };
-                out.records.push(RecLockImage {
+                list.push(RecLockImage {
                     point: point.clone(),
                     ino: *ino,
                     process,
@@ -144,10 +147,14 @@ impl FileLocks {
         for ((dev, ino), v) in &self.flocks {
             let (fs, point) = fs_of(*dev).ok_or_else(nowhere)?;
             for l in v {
-                out.flocks.push(FlockImage {
+                let (list, holder) = match ofd(l.ofd).ok_or_else(lost)? {
+                    Holder::File(i) => (&mut out.flocks, i),
+                    Holder::Dir(i) => (&mut out.dir_flocks, i),
+                };
+                list.push(FlockImage {
                     point: point.clone(),
                     ino: *ino,
-                    ofd: ofd(l.ofd).ok_or_else(lost)?,
+                    ofd: holder,
                     exclusive: l.exclusive,
                     fs,
                 });
@@ -163,16 +170,18 @@ impl FileLocks {
     pub(super) fn restore_image(
         &mut self,
         img: &crate::snapshot::image::FilesImage,
-        ofd: impl Fn(u64) -> Option<usize>,
+        ofd: impl Fn(Holder) -> Option<usize>,
         dev: impl Fn(Option<u32>, &str) -> Option<u64>,
     ) -> Result<(), String> {
         let bad = || "a lock of no open file description".to_string();
         let on = |fs, point: &str| {
             dev(fs, point).ok_or_else(|| format!("a lock on {point:?}, which isn't mounted"))
         };
-        for l in &img.records {
-            let owner = match l.ofd {
-                Some(i) => Owner::Ofd(ofd(i).ok_or_else(bad)?),
+        let files = img.records.iter().map(|l| (l, l.ofd.map(Holder::File)));
+        let dirs = img.dir_records.iter();
+        for (l, holder) in files.chain(dirs.map(|l| (l, l.ofd.map(Holder::Dir)))) {
+            let owner = match holder {
+                Some(h) => Owner::Ofd(ofd(h).ok_or_else(bad)?),
                 None => Owner::Process(l.process),
             };
             self.records
@@ -187,12 +196,14 @@ impl FileLocks {
                 });
             self.record_count += 1;
         }
-        for l in &img.flocks {
+        let files = img.flocks.iter().map(|l| (l, Holder::File(l.ofd)));
+        let dirs = img.dir_flocks.iter();
+        for (l, holder) in files.chain(dirs.map(|l| (l, Holder::Dir(l.ofd)))) {
             self.flocks
                 .entry((on(l.fs, &l.point)?, l.ino))
                 .or_default()
                 .push(Flock {
-                    ofd: ofd(l.ofd).ok_or_else(bad)?,
+                    ofd: ofd(holder).ok_or_else(bad)?,
                     exclusive: l.exclusive,
                 });
         }
@@ -383,6 +394,72 @@ fn read_flock(
     Ok((typ, s as u64, end, pid))
 }
 
+/// An open file description in a snapshot: its index among those of files,
+/// or among the opens of directories.
+#[derive(Clone, Copy)]
+pub(super) enum Holder {
+    File(u64),
+    Dir(u64),
+}
+
+/// The open file or directory a descriptor's locks are on, and held by.
+struct Locked<'a> {
+    path: &'a OpenPath,
+    /// The open file description, and whether this is its last descriptor.
+    ofd: usize,
+    last: bool,
+    pos: u64,
+    readable: bool,
+    writable: bool,
+}
+
+impl<'a> Locked<'a> {
+    /// What `f` can lock: `EBADF` for an `O_PATH` descriptor, `None` for
+    /// one of a kind nothing contends over here (a pipe, a socket).
+    fn of(f: &'a Fd) -> Result<Option<Self>, Errno> {
+        Ok(Some(match f {
+            Fd::File {
+                readable: false,
+                writable: false,
+                ..
+            }
+            | Fd::Dir { open: None, .. } => return Err(Errno::EBADF),
+            Fd::File {
+                path,
+                offset,
+                readable,
+                writable,
+            } => Self {
+                path,
+                ofd: offset.id(),
+                last: offset.refs() == 1,
+                pos: offset.get(),
+                readable: *readable,
+                writable: *writable,
+            },
+            Fd::Dir {
+                path,
+                pos,
+                open: Some(open),
+            } => Self {
+                path,
+                ofd: dir_open_id(open),
+                last: Arc::strong_count(open) == 1,
+                pos: *pos as u64,
+                readable: true,
+                writable: false,
+            },
+            _ => return Ok(None),
+        }))
+    }
+}
+
+/// The identity of a directory's open file description, as
+/// [`super::FileOffset::id`] is a file's: no two live ones share it.
+pub(super) fn dir_open_id(open: &Arc<()>) -> usize {
+    Arc::as_ptr(open) as usize
+}
+
 impl Kernel {
     /// The lock key of the file at `path`.
     fn lock_key(vfs: &mut MountTable, path: &str) -> Option<FileKey> {
@@ -395,7 +472,7 @@ impl Kernel {
     /// waiters if anything was released. `f` is the value just removed from a
     /// table (still alive here, so `refs() == 1` means "last").
     pub(super) fn release_fd_locks(&self, sh: &mut Shared, cx: &ServiceCtx, f: &Fd) {
-        if !matches!(f, Fd::File { .. }) || self.locks.lock().unwrap().is_empty() {
+        if !matches!(f, Fd::File { .. } | Fd::Dir { .. }) || self.locks.lock().unwrap().is_empty() {
             return;
         }
         let mut vfs = self.vfs_for(cx);
@@ -410,7 +487,10 @@ impl Kernel {
         vfs: &mut MountTable,
         f: &Fd,
     ) {
-        let Fd::File { path, offset, .. } = f else {
+        let Ok(Some(Locked {
+            path, ofd, last, ..
+        })) = Locked::of(f)
+        else {
             return;
         };
         if self.locks.lock().unwrap().is_empty() {
@@ -421,8 +501,6 @@ impl Kernel {
         let key = Self::lock_key(vfs, &path.get());
         let found = key.is_some();
         let tgid = cx.cur.tgid;
-        let last = offset.refs() == 1;
-        let ofd = offset.id();
         let released = self.locks.lock().unwrap().drop_where(
             key.as_ref(),
             |l| (found && l.owner == Owner::Process(tgid)) || (last && l.owner == Owner::Ofd(ofd)),
@@ -880,14 +958,21 @@ impl Kernel {
         const F_OFD_GETLK: u64 = 36;
         const F_OFD_SETLKW: u64 = 38;
         let ofd_cmd = cmd >= 36;
-        // Locks only apply to regular files; other descriptors have nothing
-        // to contend over (Linux accepts them too), so grant/report "free".
-        let Fd::File {
+        let on = match Locked::of(f) {
+            Ok(on) => on,
+            Err(e) => return err(e),
+        };
+        // Locks only apply to files and directories; other descriptors have
+        // nothing to contend over (Linux accepts them too), so grant/report
+        // "free".
+        let Some(Locked {
             path,
-            offset,
+            ofd,
+            pos,
             readable,
             writable,
-        } = f
+            ..
+        }) = on
         else {
             if matches!(cmd, F_GETLK | F_OFD_GETLK)
                 && mem.write(arg, &F_UNLCK.to_le_bytes()).is_err()
@@ -904,7 +989,7 @@ impl Kernel {
         let Some(key) = key else {
             return err(Errno::EBADF);
         };
-        let (typ, start, end, l_pid) = match read_flock(mem, arg, offset.get(), size) {
+        let (typ, start, end, l_pid) = match read_flock(mem, arg, pos, size) {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -912,7 +997,7 @@ impl Kernel {
             return err(Errno::EINVAL);
         }
         let owner = if ofd_cmd {
-            Owner::Ofd(offset.id())
+            Owner::Ofd(ofd)
         } else {
             Owner::Process(cx.cur.tgid)
         };
@@ -986,8 +1071,10 @@ impl Kernel {
         if !matches!(kind, LOCK_SH | LOCK_EX | LOCK_UN) {
             return err(Errno::EINVAL);
         }
-        let Fd::File { path, offset, .. } = &f else {
-            return 0; // nothing contends over a non-file descriptor
+        let (path, ofd) = match Locked::of(&f) {
+            Ok(Some(on)) => (on.path, on.ofd),
+            Ok(None) => return 0, // nothing contends over it
+            Err(e) => return err(e),
         };
         let key = {
             let mut vfs = self.vfs_for(cx);
@@ -996,7 +1083,6 @@ impl Kernel {
         let Some(key) = key else {
             return err(Errno::EBADF);
         };
-        let ofd = offset.id();
         let mut locks = self.locks.lock().unwrap();
         let list = locks.flocks.entry(key).or_default();
         if kind == LOCK_UN {

@@ -76,6 +76,8 @@ FilesImage 5 flocks
 FilesImage 6 seals
 FilesImage 7 nameless
 FilesImage 8 names
+FilesImage 9 dir_records
+FilesImage 10 dir_flocks
 FsTree 0 compat
 FsTree 1 index
 FsTree 2 kind

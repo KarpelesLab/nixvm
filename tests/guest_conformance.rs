@@ -1028,6 +1028,7 @@ fn locks_go_along_when_an_overlay_copies_their_file_up() {
     for i in 0..3 {
         std::fs::write(root.join(format!("locked{i}")), "lower").unwrap();
     }
+    std::fs::create_dir_all(root.join("lockedd")).unwrap();
     for env in [&[][..], &[("NIXVM_INTERP", "1")]] {
         let out = text(&run(root, "same_file", &["--lower", "/locked"], env, "60"));
         assert!(
