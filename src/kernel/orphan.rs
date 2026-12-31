@@ -45,7 +45,7 @@ pub(super) struct Orphan {
     /// Made by `O_TMPFILE` without `O_EXCL`: `linkat` may give it a name.
     pub(super) linkable: bool,
     /// The last name it had, if it had one.
-    name: Option<String>,
+    pub(super) name: Option<String>,
 }
 
 impl Kernel {

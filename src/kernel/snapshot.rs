@@ -2213,6 +2213,7 @@ impl Kernel {
                 _ => None,
             };
             let (nr, args, sp, ret) = i.last_syscall;
+            let (exe, exe_at) = self.exe_saved(i);
             tasks.push(img::TaskImage {
                 pid: i.pid,
                 tgid: i.tgid,
@@ -2249,7 +2250,8 @@ impl Kernel {
                 oom_score_adj: i.oom_score_adj.load(std::sync::atomic::Ordering::Relaxed),
                 affinity: i.affinity,
                 comm: i.comm.clone(),
-                exe: self.exe_saved(i),
+                exe,
+                exe_at,
                 cmdline: Bytes(i.cmdline.clone()),
                 auxv: Bytes(i.auxv.clone()),
                 // x86-64's as the CPU has it (the program may have written
@@ -3597,7 +3599,7 @@ impl Kernel {
         kernel.load_task_state(&machine, task_state.as_ref(), &listeners)?;
         ipc::load_shm(&mut kernel, &machine, shm_frames)?;
         kernel.load_ns(ns_img.as_ref())?;
-        kernel.hold_programs();
+        kernel.hold_programs(&machine.tasks);
         // A cgroup2 mount shows the hierarchy from one of its cgroups down.
         {
             let tree = kernel.cgroups.lock().unwrap();

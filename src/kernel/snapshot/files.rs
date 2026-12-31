@@ -51,6 +51,7 @@ impl Kernel {
         }
         for (i, o) in self.orphans.lock().unwrap().iter().enumerate() {
             out.orphans.push(o.file.to_string());
+            out.names.push(o.name.clone().unwrap_or_default());
             if !o.linkable {
                 out.nameless.push(i as u64);
             }
@@ -116,6 +117,11 @@ impl Kernel {
         let mut vfs = self.vfs.lock().unwrap();
         for (i, path) in f.orphans.iter().enumerate() {
             self.add_orphan(&mut vfs, path, !f.nameless.contains(&(i as u64)));
+            if let Some(name) = f.names.get(i).filter(|n| !n.is_empty())
+                && let Some(o) = self.orphans.lock().unwrap().last_mut()
+            {
+                o.name = Some(name.clone());
+            }
         }
         let filesystems = vfs.snapshot_tables().filesystems;
         let dev = |fs: Option<u32>, point: &str| {

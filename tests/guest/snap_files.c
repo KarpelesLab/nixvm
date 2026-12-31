@@ -1,7 +1,8 @@
 // Files across a snapshot (tests/snapshot.rs): a flock and a POSIX record
 // lock the parent holds, with a child blocked waiting for both; an OFD lock;
 // fcntl owner and signal; an open file that was unlinked; a shared mapping of
-// a file that has another name since; locks taken through a bind mount that is
+// a file that has another name since; a program that is unlinked while it runs
+// and runs itself again through /proc/self/exe; locks taken through a bind mount that is
 // mounted over since; and working directories: one renamed, one removed, one
 // mounted over. Prints "ready"
 // once set up, then sleeps; what it prints after must be the same whether or
@@ -11,6 +12,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -56,7 +58,59 @@ static pid_t place(const char *dir, int go[2]) {
     _exit(0);
 }
 
-int main(void) {
+// A child that runs a copy of this program, unlinked since. Once a byte comes
+// through `go` it runs that again by its link in /proc, this time to end.
+static pid_t runs_unlinked(const char *path, int go[2]) {
+    char c, buf[4096], a[16], b[16];
+    ssize_t n;
+    int in = open("/proc/self/exe", O_RDONLY);
+    int copy = open(path, O_CREAT | O_EXCL | O_WRONLY, 0755), there[2];
+    while ((n = read(in, buf, sizeof buf)) > 0)
+        write(copy, buf, n);
+    close(in);
+    close(copy);
+    pipe(there);
+    pid_t pid = fork();
+    if (pid == 0) {
+        snprintf(a, sizeof a, "%d", there[1]);
+        snprintf(b, sizeof b, "%d", go[0]);
+        execl(path, path, "unlinked", a, b, NULL);
+        write(there[1], "x", 1);
+        _exit(1);
+    }
+    close(there[1]);
+    read(there[0], &c, 1);
+    close(there[0]);
+    return pid;
+}
+
+static int unlinked(char **argv) {
+    char c, buf[256];
+    struct stat st;
+    int there = atoi(argv[2]), go = atoi(argv[3]);
+    unlink(argv[0]);
+    write(there, "x", 1);
+    close(there);
+    if (read(go, &c, 1) != 1)
+        return 1;
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    buf[n < 0 ? 0 : n] = 0;
+    int links = stat("/proc/self/exe", &st) ? -1 : (int)st.st_nlink;
+    int w = open("/proc/self/exe", O_WRONLY);
+    printf("program: %s, %d links, written: %s\n", buf, links, w < 0 ? strerror(errno) : "yes");
+    fflush(stdout);
+    execl("/proc/self/exe", argv[0], "again", NULL);
+    printf("program: not run again: %s\n", strerror(errno));
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "unlinked"))
+        return unlinked(argv);
+    if (argc > 1) {
+        printf("program: run %s\n", argv[1]);
+        return 0;
+    }
     int fd = open("/tmp/lockf", O_CREAT | O_RDWR, 0644);
     if (fd < 0 || write(fd, "0123456789abcdefghijklmnopqrstuvwxyz", 36) != 36)
         return 90;
@@ -100,6 +154,9 @@ int main(void) {
     }
     if (rename("/tmp/moved", "/tmp/to") || rmdir("/tmp/removed") || mount("none", "/tmp/over", "tmpfs", 0, NULL))
         return 98;
+    int again[2];
+    pipe(again);
+    pid_t program = runs_unlinked("/tmp/program", again);
 
     int go[2];
     pipe(go);
@@ -155,6 +212,9 @@ int main(void) {
         write(gos[i][1], "x", 1);
         waitpid(places[i], NULL, 0);
     }
+
+    write(again[1], "x", 1);
+    waitpid(program, NULL, 0);
 
     strcpy(map, "stored");
     munmap(map, 4096);

@@ -396,6 +396,10 @@ record! {
         43 => umask: u32,
         44 => last_syscall: Vec<u64>,
         45 => oom_score_adj: i32,
+        /// Where its program is, if that lost its last name: the hidden name
+        /// it's kept at ([`FilesImage::orphans`]), `exe` being what `/proc`
+        /// calls it. Empty: at `exe`, as all an older snapshot says.
+        46 => exe_at: String,
     }
 }
 
@@ -1427,6 +1431,9 @@ record! {
         /// The `orphans` (by index) `linkat` can't give a name: all but those
         /// `O_TMPFILE` made. A snapshot from before this key says it of none.
         7 => nameless: Vec<u64>,
+        /// What each of the `orphans` was called last (empty: never anything,
+        /// or a snapshot from before this key), for `/proc` to say.
+        8 => names: Vec<String>,
     }
 }
 

@@ -22,6 +22,7 @@ use super::orphan::ORPHAN_PREFIX;
 use super::{Kernel, ProcInfo, RunState, ServiceCtx, err};
 use crate::abi::errno::Errno;
 use crate::fs::{Attrs, MountTable, NodeKind, OpenPath};
+use crate::snapshot::image::TaskImage;
 
 /// The open file descriptions that write each file, by device and inode (a
 /// file opened for writing is in an overlay's upper layer: it keeps those).
@@ -145,14 +146,20 @@ impl Kernel {
 }
 
 impl Kernel {
-    /// Hold the programs of the tasks a snapshot restored.
-    pub(super) fn hold_programs(&mut self) {
+    /// Hold the programs of the tasks a snapshot restored, `images`.
+    pub(super) fn hold_programs(&mut self, images: &[TaskImage]) {
+        let hidden: HashMap<i32, &str> = images
+            .iter()
+            .filter(|t| !t.exe_at.is_empty())
+            .map(|t| (t.pid, t.exe_at.as_str()))
+            .collect();
         let mut sh = self.shared.lock().unwrap();
         let vfs = &mut *self.vfs.lock().unwrap();
         for p in sh.procs.iter_mut().flatten() {
             if !matches!(p.info.run, RunState::Zombie(_)) {
                 vfs.enter(p.info.ns.mnt, "/");
-                p.info.program = self.run_program(vfs, &p.info.exe);
+                let at = hidden.get(&p.info.pid).copied();
+                p.info.program = self.run_program(vfs, at.unwrap_or(&p.info.exe));
             }
         }
         vfs.enter(0, "/");
@@ -171,14 +178,14 @@ impl Kernel {
         }
     }
 
-    /// The program of `p` as a snapshot has it: where a restore finds it, or
-    /// for one that was unlinked, which it doesn't, what it was.
-    pub(super) fn exe_saved(&self, p: &ProcInfo) -> String {
+    /// The program of `p` as a snapshot has it: `exe` and `exe_at` of
+    /// [`TaskImage`].
+    pub(super) fn exe_saved(&self, p: &ProcInfo) -> (String, String) {
         let path = p.exe_path();
-        if super::memfd_display(&path).is_some() {
-            path
+        if path.contains(ORPHAN_PREFIX) {
+            (self.open_name(&path), path)
         } else {
-            self.open_name(&path)
+            (path, String::new())
         }
     }
 }
