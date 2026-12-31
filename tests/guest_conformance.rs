@@ -90,6 +90,7 @@ const PROGRAMS: &[&str] = &[
     "dir_remove",
     "open_files",
     "same_file",
+    "path_errors",
     "busy_text",
 ];
 

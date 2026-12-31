@@ -50,6 +50,11 @@ the open file, whatever becomes of its names) runs the same way, in the
 directories named or `/tmp` and `/mnt`; with `unshare -Urm ./open_files` it also
 checks bind mounts, unmounts and mounts over an open file. So does `same_file`
 (a file is one, however it's reached).
+`path_errors` makes every path call on every shape of path (through symlinks,
+loops and files, with a slash or a dot after it, `/proc`'s links) and compares
+the errors with the ones Linux 6.18 gave, which are in `path_errors.h`. After a
+change of its shapes or calls, write those anew:
+`unshare -Urmpf --mount-proc ./path_errors print`, below the header's first line.
 `busy_text` runs as anyone: when a program can't be written and a file that is
 written can't be run (`ETXTBSY`), which 6.11 and 6.12 did otherwise.
 `userns_caps` and `sandbox_fs` run as anyone, making their own user namespaces;
