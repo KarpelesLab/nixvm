@@ -47,13 +47,12 @@ impl Kernel {
                 });
             }
         }
-        out.orphans = self
-            .orphans
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|o| o.file.to_string())
-            .collect();
+        for (i, o) in self.orphans.lock().unwrap().iter().enumerate() {
+            out.orphans.push(o.file.to_string());
+            if !o.linkable {
+                out.nameless.push(i as u64);
+            }
+        }
         self.locks
             .lock()
             .unwrap()
@@ -94,8 +93,8 @@ impl Kernel {
             meta.rw_hint = m.rw_hint;
         }
         let mut vfs = self.vfs.lock().unwrap();
-        for path in &f.orphans {
-            self.add_orphan(&mut vfs, path);
+        for (i, path) in f.orphans.iter().enumerate() {
+            self.add_orphan(&mut vfs, path, !f.nameless.contains(&(i as u64)));
         }
         drop(vfs);
         self.orphan_seq

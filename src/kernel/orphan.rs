@@ -14,8 +14,9 @@
 //!   for a new open), the data lives on, and once nothing has the orphan open
 //!   it is really deleted;
 //! - a rename *over* an open file orphans the replaced file first;
-//! - `O_TMPFILE` creates an orphan directly, and `linkat` of an orphan gives
+//! - `O_TMPFILE` creates an orphan directly, and `linkat` of that one gives
 //!   it a name (moving it, so the descriptor keeps writing the named file).
+//!   A file whose last name went gets no other, as on Linux.
 //!
 //! Orphans are hidden from directory listings and from link counts.
 //!
@@ -37,14 +38,21 @@ pub(super) struct Orphan {
     pub(super) file: OpenPath,
     /// Its device and inode.
     node: (u64, u64),
+    /// Made by `O_TMPFILE` without `O_EXCL`: `linkat` may give it a name.
+    pub(super) linkable: bool,
 }
 
 impl Kernel {
     /// Keep the file at `path`, a hidden name, until nothing has it open.
-    pub(super) fn add_orphan(&self, vfs: &mut MountTable, path: &str) {
+    /// `linkable`: with no other name, it may still get one.
+    pub(super) fn add_orphan(&self, vfs: &mut MountTable, path: &str, linkable: bool) {
         let node = vfs.stat(path).map_or((0, 0), |a| (a.dev, a.inode));
         let file = vfs.open_path(path);
-        self.orphans.lock().unwrap().push(Orphan { file, node });
+        self.orphans.lock().unwrap().push(Orphan {
+            file,
+            node,
+            linkable,
+        });
     }
 
     /// How many of the names of the file with this device and inode are
@@ -91,7 +99,7 @@ impl Kernel {
             Ok(()) => root,
             Err(_) => vfs.rename(path, &local).map(|()| local)?,
         };
-        self.add_orphan(vfs, &hidden);
+        self.add_orphan(vfs, &hidden, false);
         Ok(hidden)
     }
 
@@ -273,7 +281,7 @@ impl Kernel {
     /// `linkat` of an orphan (an `O_TMPFILE` or unlinked file, named through
     /// `AT_EMPTY_PATH` or `/proc/self/fd/N`): give it the new name by moving
     /// it there, so the descriptor keeps writing the now-named file. `None`
-    /// when `old_abs` is not an orphan.
+    /// when `old_abs` is not an orphan; `ENOENT` when it had its last name.
     pub(super) fn link_orphan(
         &self,
         vfs: &mut MountTable,
@@ -284,6 +292,17 @@ impl Kernel {
         let i = orphans.iter().position(|o| vfs.is_at(&o.file, old_abs))?;
         if vfs.stat(new_abs).is_some() {
             return Some(err(Errno::EEXIST));
+        }
+        if vfs.mount_point_of(old_abs) != vfs.mount_point_of(new_abs) {
+            return Some(err(Errno::EXDEV));
+        }
+        // (`vfs_link`: no links, and not `I_LINKABLE`.)
+        if !orphans[i].linkable {
+            let node = orphans[i].node;
+            let hidden = orphans.iter().filter(|o| o.node == node).count() as u32;
+            if vfs.stat(old_abs).is_none_or(|a| a.nlink <= hidden) {
+                return Some(err(Errno::ENOENT));
+            }
         }
         Some(match vfs.rename(old_abs, new_abs) {
             Ok(()) => {
@@ -327,7 +346,7 @@ impl Kernel {
             },
         };
         self.own_new_node(vfs, cx, &hidden);
-        self.add_orphan(vfs, &hidden);
+        self.add_orphan(vfs, &hidden, flags & super::namei::O_EXCL == 0);
         let fd = cx.cur.fds.alloc(Fd::File {
             path: vfs.open_path(&hidden),
             offset: super::FileOffset::new(0),

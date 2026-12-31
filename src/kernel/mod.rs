@@ -9607,7 +9607,7 @@ impl Kernel {
             return err(Errno::ENOSPC);
         }
         self.own_new_node(vfs, cx, &path);
-        self.add_orphan(vfs, &path);
+        self.add_orphan(vfs, &path, false);
         // MFD_NOEXEC_SEAL implies a sealable memfd with F_SEAL_EXEC set.
         self.memfd_register(
             &path,
@@ -11632,7 +11632,7 @@ impl Kernel {
         }
         // Make a real hard link (tmpfs, the overlay's upper layer, host-backed
         // mounts): one inode, st_nlink, shared writes. EOPNOTSUPP means the
-        // backend can't (a read-only image, a FIFO/symlink in tmpfs);
+        // backend can't (a read-only image);
         // crossing mounts is EXDEV, as on Linux. Any other error is real.
         match vfs.link(&old_abs, &new_abs) {
             Ok(()) => {

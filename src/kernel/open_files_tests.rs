@@ -367,3 +367,32 @@ fn an_overlays_copy_up_keeps_a_mapping_on_the_file() {
     vm.mem.write(at + 6, b"LAYER").unwrap();
     assert_eq!(vm.pread(fd, 0, 99), b"UPPER LAYER");
 }
+
+/// An `O_TMPFILE` file has no links until `linkat` gives it one, which it
+/// does once, and never with `O_EXCL`.
+#[test]
+fn an_unnamed_file_has_no_links() {
+    const O_TMPFILE: u64 = 0o20_040_000;
+    const O_EXCL: u64 = 0o200;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    on_each(|fs, vm| {
+        let link = |vm: &mut Vm, fd| {
+            put_str(&mut vm.mem, OLD, "");
+            put_str(&mut vm.mem, NEW, "/m/real/named");
+            vm.sys(Sysno::Linkat, [fd, OLD, CWD, NEW, AT_EMPTY_PATH, 0])
+        };
+        let fd = vm.open("/m/real", O_TMPFILE | O_RDWR);
+        assert_eq!(vm.fstat(fd).0, 0, "{fs}");
+        assert_eq!(link(vm, fd), 0, "{fs}");
+        assert_eq!(vm.fstat(fd).0, 1, "{fs}: linked");
+        assert_eq!(vm.unlink("/m/real/named"), 0, "{fs}");
+        assert_eq!(vm.fstat(fd).0, 0, "{fs}: unlinked");
+        assert_eq!(link(vm, fd), e(Errno::ENOENT), "{fs}: linked again");
+        vm.ok(Sysno::Close, [fd, 0, 0, 0, 0, 0]);
+        let fd = vm.open("/m/real", O_TMPFILE | O_EXCL | O_RDWR);
+        assert_eq!(vm.fstat(fd).0, 0, "{fs}: O_EXCL");
+        assert_eq!(link(vm, fd), e(Errno::ENOENT), "{fs}: O_EXCL");
+        vm.ok(Sysno::Close, [fd, 0, 0, 0, 0, 0]);
+        assert!(vm.k.orphans.lock().unwrap().is_empty(), "{fs}");
+    });
+}

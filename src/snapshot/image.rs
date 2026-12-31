@@ -1418,6 +1418,9 @@ record! {
         5 => flocks: Vec<FlockImage>,
         /// memfd seals by the memfd's path.
         6 => seals: Vec<(String, u32)>,
+        /// The `orphans` (by index) `linkat` can't give a name: all but those
+        /// `O_TMPFILE` made. A snapshot from before this key says it of none.
+        7 => nameless: Vec<u64>,
     }
 }
 

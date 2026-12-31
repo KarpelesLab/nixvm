@@ -3,6 +3,9 @@
  *
  * - links: a hard link to a symlink or a FIFO is the same inode, counted
  *   (fs/libfs.c simple_link), not another one like it.
+ * - tmpfiles: a file without a name has no links (O_TMPFILE, memfd_create),
+ *   and one once linkat gave it a name; one that lost its last name, or was
+ *   opened with O_EXCL, gets none (mm/shmem.c; fs/namei.c vfs_tmpfile, vfs_link).
  *
  * Runs in each directory named on the command line, or in /tmp and /mnt (in
  * the VM a tmpfs, and the overlay over the root). `--only links`
@@ -89,6 +92,62 @@ static void links(void) {
     CHECK(unlink("s") == 0 && unlink("t") == 0, "unlink");
 }
 
+/* ---- tmpfiles ---- */
+
+static void unnamed(int fd, const char *what) {
+    struct stat st;
+    struct statx sx;
+    char link[64];
+    CHECK(fstat(fd, &st) == 0 && st.st_nlink == 0, "%s: fstat: %d links", what, (int)st.st_nlink);
+    CHECK(fstatat(fd, "", &st, AT_EMPTY_PATH) == 0 && st.st_nlink == 0, "%s: fstatat: %d links", what, (int)st.st_nlink);
+    CHECK(statx(fd, "", AT_EMPTY_PATH, STATX_NLINK, &sx) == 0 && sx.stx_nlink == 0, "%s: statx: %d links", what, (int)sx.stx_nlink);
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    CHECK(stat(link, &st) == 0 && st.st_nlink == 0, "%s: stat %s: %d links", what, link, (int)st.st_nlink);
+}
+
+static int link_(const char *fd, const char *to) {
+    return linkat(AT_FDCWD, fd, AT_FDCWD, to, AT_SYMLINK_FOLLOW);
+}
+
+static void tmpfiles(void) {
+    struct stat st, named;
+    char link[64];
+    int m = memfd_create("same_file", 0);
+    unnamed(m, "memfd");
+    close(m);
+    int fd = open(".", O_TMPFILE | O_RDWR, 0600);
+    if (fd < 0 && errno == EOPNOTSUPP) {
+        printf("note: %s: no O_TMPFILE\n", base);
+        return;
+    }
+    CHECK(fd >= 0, "O_TMPFILE");
+    unnamed(fd, "O_TMPFILE");
+    CHECK(write(fd, "x", 1) == 1 && fchmod(fd, 0640) == 0, "write");
+    unnamed(fd, "O_TMPFILE, written");
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    CHECK(linkat(AT_FDCWD, link, AT_FDCWD, "t", AT_SYMLINK_FOLLOW) == 0, "linkat");
+    CHECK(fstat(fd, &st) == 0 && st.st_nlink == 1, "O_TMPFILE, linked: %d links", (int)st.st_nlink);
+    CHECK(stat("t", &named) == 0 && named.st_ino == st.st_ino && named.st_nlink == 1 && named.st_size == 1, "its name");
+    CHECK(unlink("t") == 0, "unlink");
+    unnamed(fd, "O_TMPFILE, linked and unlinked");
+    CHECK(linkat(AT_FDCWD, link, AT_FDCWD, "t", AT_SYMLINK_FOLLOW) == -1 && errno == ENOENT, "a second linkat");
+    close(fd);
+    /* One with a name left can have more. */
+    fd = open("t", O_CREAT | O_RDWR, 0600);
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    CHECK(rename("t", "a") == 0 && link_(link, "b") == 0 && unlink("a") == 0 && link_(link, "a") == 0, "linkat of an open file");
+    CHECK(fstat(fd, &st) == 0 && st.st_nlink == 2 && unlink("b") == 0 && fstat(fd, &st) == 0 && st.st_nlink == 1, "%d links", (int)st.st_nlink);
+    CHECK(unlink("a") == 0 && link_(link, "a") == -1 && errno == ENOENT, "linkat of an unlinked file");
+    unnamed(fd, "unlinked");
+    close(fd);
+    /* One that is never to have a name. */
+    fd = open(".", O_TMPFILE | O_EXCL | O_RDWR, 0600);
+    unnamed(fd, "O_TMPFILE|O_EXCL");
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    CHECK(linkat(AT_FDCWD, link, AT_FDCWD, "t", AT_SYMLINK_FOLLOW) == -1 && errno == ENOENT, "linkat of an O_EXCL one");
+    close(fd);
+}
+
 static const char *only;
 static int wanted(const char *what) {
     return !only || !strcmp(only, what);
@@ -105,6 +164,7 @@ static void check_dir(const char *dir) {
     }
     printf("== %s\n", path);
     if (wanted("links")) links();
+    if (wanted("tmpfiles")) tmpfiles();
     CHECK(chdir("/") == 0 && rmdir(path) == 0, "something is left in %s", path);
 }
 
