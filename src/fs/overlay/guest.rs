@@ -191,6 +191,9 @@ impl MountFs for Directory {
     fn mknod(&mut self, rel: &str, mode: u32) -> io::Result<()> {
         self.change(rel, |f, p| f.mknod(p, mode))
     }
+    fn mkdev(&mut self, rel: &str, mode: u32, rdev: u64) -> io::Result<()> {
+        self.change(rel, |f, p| f.mkdev(p, mode, rdev))
+    }
     fn unlink(&mut self, rel: &str) -> io::Result<()> {
         self.change(rel, |f, p| f.unlink(p))
     }

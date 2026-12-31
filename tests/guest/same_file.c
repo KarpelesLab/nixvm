@@ -17,7 +17,7 @@
  *
  * Runs in each directory named on the command line, or in /tmp and /mnt (in
  * the VM a tmpfs, and the overlay over the root). `--lower FILE` names a file
- * only an overlay's lower layer has (with 0, 1 and 2 after it, and a directory with d), and
+ * only an overlay's lower layer has (with 0, 1 and 2 after it, a directory with d and a FIFO with p), and
  * `--only links` (or another of the above) runs that alone.
  *
  * Passes on Linux as any user: `./same_file /dev/shm "$HOME"`, and with the
@@ -381,8 +381,18 @@ static void locks(void) {
  * has copied it up, and so for the directory `name`d. `name`s are used up:
  * one copy-up each. */
 static void lower(const char *name) {
-    char dir[256], up[256];
+    char dir[256], up[256], fifo[256], c = 0;
+    struct stat st, open_;
     base = name;
+    /* A FIFO open before is the one opened after. */
+    snprintf(fifo, sizeof fifo, "%sp", name);
+    int r = open(fifo, O_RDONLY | O_NONBLOCK);
+    CHECK(r >= 0 && chmod(fifo, 0640) == 0, "chmod of a FIFO");
+    CHECK(stat(fifo, &st) == 0 && S_ISFIFO(st.st_mode) && (st.st_mode & 0777) == 0640, "a FIFO became %o", st.st_mode);
+    CHECK(fstat(r, &open_) == 0 && open_.st_ino == st.st_ino && open_.st_dev == st.st_dev, "an open FIFO's inode");
+    int w = open(fifo, O_WRONLY | O_NONBLOCK);
+    CHECK(w >= 0 && write(w, "x", 1) == 1 && read(r, &c, 1) == 1 && c == 'x', "a FIFO open before its copy-up");
+    close(r); close(w);
     snprintf(dir, sizeof dir, "%sd", name);
     snprintf(up, sizeof up, "%sd/up", name);
     lock_dir(dir, up);

@@ -263,8 +263,8 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
 }
 
 /// Who is told that a node has another inode number from now on: the
-/// kernel's change notifications (inotify, kqueue) and file locks, which know
-/// a node by its device and inode number. An overlay's copy-up moves a node from its
+/// kernel's change notifications (inotify, kqueue), FIFOs and file locks, which
+/// know a node by its device and inode number. An overlay's copy-up moves a node from its
 /// lower layer's inode to its upper layer's, and they have to follow.
 pub trait NodeMoves: Send + Sync + std::fmt::Debug {
     /// Whether anything watches or is locked at all: a move is only worth telling then.
@@ -422,6 +422,12 @@ pub trait MountFs: std::fmt::Debug + Send {
     /// to `EPERM` before reaching a writable backend.
     fn mknod(&mut self, _rel: &str, _mode: u32) -> io::Result<()> {
         Err(erofs())
+    }
+    /// Make the device node `rdev` (`mode` as for [`Self::mknod`]): the copy
+    /// an overlay makes of one its lower layer has. (A guest makes none.)
+    /// `EPERM` where the filesystem can't hold one.
+    fn mkdev(&mut self, _rel: &str, _mode: u32, _rdev: u64) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(1))
     }
     fn unlink(&mut self, _rel: &str) -> io::Result<()> {
         Err(erofs())

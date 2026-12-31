@@ -845,7 +845,9 @@ record! {
     pub struct FsNode {
         /// Its path in the filesystem (`""` is the root).
         1 => path: String,
-        /// `dir`, `file`, `symlink`, `fifo`, `socket`.
+        /// `dir`, `file`, `symlink`, `fifo`, `socket`, `chardev`, `blockdev`
+        /// (these two only as an overlay's copies of its lower layer's; an
+        /// older nixvm refuses the kind).
         2 => kind: String,
         3 => ino: u64,
         /// Permission bits (and set-id / sticky).
@@ -872,6 +874,8 @@ record! {
         16 => flags: u32,
         /// The Darwin `st_flags` set on it.
         17 => bsd_flags: u32,
+        /// A device node's number.
+        18 => rdev: u64,
     }
 }
 

@@ -312,7 +312,7 @@ pub(super) fn load_tables(k: &mut Kernel, m: &MachineImage) -> Result<Load, Snap
         for o in &m.fifo_opens {
             let node = node_key(vfs, &o.node)?;
             load.fifo_opens
-                .push(FifoOpen::new(node, o.nonblock, o.rdwr));
+                .push(FifoOpen::of(k.fifos.node(node), o.nonblock, o.rdwr));
         }
     }
     let pf = k.pollfds.get_mut().unwrap();

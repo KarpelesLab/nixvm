@@ -217,6 +217,9 @@ impl<F: MountFs> MountFs for Shared<F> {
     fn mknod(&mut self, rel: &str, mode: u32) -> io::Result<()> {
         self.lock().mknod(rel, mode)
     }
+    fn mkdev(&mut self, rel: &str, mode: u32, rdev: u64) -> io::Result<()> {
+        self.lock().mkdev(rel, mode, rdev)
+    }
     fn unlink(&mut self, rel: &str) -> io::Result<()> {
         self.lock().unlink(rel)
     }

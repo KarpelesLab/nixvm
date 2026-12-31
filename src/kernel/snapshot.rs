@@ -2138,7 +2138,7 @@ impl Kernel {
                     writes: p.writes,
                     readers: p.readers as u64,
                     writers: p.writers as u64,
-                    fifo: p.fifo.map(|n| names.node(n)).transpose()?,
+                    fifo: p.fifo.as_ref().map(|n| names.node(n.get())).transpose()?,
                     read_opens: p.read_opens,
                     write_opens: p.write_opens,
                 });
@@ -3772,6 +3772,7 @@ impl Kernel {
             }
             let pipes = self.pipes.get_mut().unwrap();
             for (p, fifo) in m.pipes.iter().flatten().zip(fifos) {
+                let fifo = fifo.map(|n| self.fifos.node(n));
                 let mut pipe = Pipe::new(p.capacity as usize, false, fifo);
                 pipe.read_opens = p.read_opens;
                 pipe.write_opens = p.write_opens;
@@ -3879,13 +3880,8 @@ impl Kernel {
             })
             .collect();
         let mut lives: BTreeMap<i32, GroupLife> = BTreeMap::new();
-        let fifo_nodes: Vec<Option<(u64, u64)>> = self
-            .pipes
-            .get_mut()
-            .unwrap()
-            .iter()
-            .map(|p| p.fifo)
-            .collect();
+        let pipes = self.pipes.get_mut().unwrap().iter();
+        let is_fifo: Vec<bool> = pipes.map(|p| p.fifo.is_some()).collect();
 
         let sh = self.shared.get_mut().unwrap();
         for (n, mem) in spaces.into_iter().enumerate() {
@@ -4051,14 +4047,11 @@ impl Kernel {
             }
             if let Some(w) = &t.restart.fifo_wait {
                 let pipe = w.pipe as usize;
-                let node = fifo_nodes
-                    .get(pipe)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| corrupt("a FIFO open waiting on no FIFO"))?;
+                if is_fifo.get(pipe) != Some(&true) {
+                    return Err(corrupt("a FIFO open waiting on no FIFO"));
+                }
                 info.fifo_wait = Some(super::FifoWait {
                     pipe,
-                    node,
                     write: w.write,
                     seen: w.seen,
                 });

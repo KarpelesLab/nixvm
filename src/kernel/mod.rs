@@ -104,6 +104,7 @@ pub use snapshot::{
 
 pub use devices::ConsoleDevices;
 pub use fd::{Fd, FdTable, FifoOpen, FileOffset};
+use fd::{FifoNode, FifoNodes};
 pub use net::{GuestStream, Ingress, Refused, ServedFd, ServedRecv};
 
 /// Something nixvm serves the guest from outside it, given a turn between
@@ -2122,7 +2123,7 @@ struct Pipe {
     /// How many bytes this pipe holds before a writer blocks (`F_SETPIPE_SZ`).
     capacity: usize,
     /// The named FIFO this pipe is, by device and inode; `None` for `pipe2`'s.
-    fifo: Option<(u64, u64)>,
+    fifo: Option<FifoNode>,
     /// How many times its read and write ends have been opened: a FIFO opener
     /// waiting for the other end goes once that count has moved, even if the
     /// other end has closed again since (Linux's `r_counter`/`w_counter`).
@@ -2150,7 +2151,7 @@ impl Pipe {
         self.writes += 1;
     }
 
-    fn new(capacity: usize, nonblock: bool, fifo: Option<(u64, u64)>) -> Self {
+    fn new(capacity: usize, nonblock: bool, fifo: Option<FifoNode>) -> Self {
         Self {
             buf: VecDeque::new(),
             readers: 0,
@@ -2184,8 +2185,6 @@ impl Pipe {
 struct FifoWait {
     /// The pipe, in the kernel's table.
     pipe: usize,
-    /// The FIFO's device and inode.
-    node: (u64, u64),
     /// Whether this opens the write end.
     write: bool,
     /// The other end's open count when the wait began.
@@ -2568,6 +2567,8 @@ pub struct Kernel {
     /// Who watches which filesystem nodes for changes (inotify,
     /// `EVFILT_VNODE`), and what they were told. Its lock is a leaf.
     fsnotify: Arc<fsnotify::FsNotify>,
+    /// The named FIFOs in use.
+    fifos: Arc<FifoNodes>,
     /// Record/OFD/`flock` locks and memfd seals (see [`fcntl`]). A leaf lock.
     locks: Arc<Mutex<fcntl::FileLocks>>,
     /// Snapshot requests, and whether a scheduler runs the machine (see
@@ -3254,12 +3255,14 @@ impl Kernel {
         let store: Arc<dyn crate::fs::PageStore> = shm.clone();
         mounts.attach_pages(&store);
         mounts.mount_global(Box::new(crate::fs::TmpFs::shmem()));
-        // A watch is on an inode, as a lock is: a filesystem that gives a
+        // A watch is on an inode, as a lock and a FIFO's pipe are: a filesystem that gives a
         // node another one (an overlay's copy-up) says so.
         let fsnotify = Arc::new(fsnotify::FsNotify::new(&memory_quota));
         let locks = Arc::new(Mutex::new(fcntl::FileLocks::default()));
+        let fifos = Arc::new(FifoNodes::default());
         mounts.attach_node_moves(Arc::new(fcntl::Moves {
             fsnotify: fsnotify.clone(),
+            fifos: fifos.clone(),
             locks: locks.clone(),
         }));
         let pids = Arc::new(Mutex::new(pidns::PidNamespaces::default()));
@@ -3366,6 +3369,7 @@ impl Kernel {
             #[cfg(feature = "darwin")]
             darwin_bootstrap: std::sync::OnceLock::new(),
             fsnotify,
+            fifos,
             locks,
             snap,
             attached: attached::Sessions::default(),
@@ -12981,8 +12985,8 @@ impl Kernel {
     ) -> i64 {
         // The re-run of a FIFO open that waited for the other end: the path
         // was resolved the first time, and the FIFO may be elsewhere by now.
-        if let Some(w) = cx.cur.fifo_wait {
-            return self.open_fifo(cx, w.node, how.flags);
+        if cx.cur.fifo_wait.is_some() {
+            return self.open_fifo(cx, (0, 0), how.flags);
         }
         let at = match self.open_lookup(vfs, cx, dirfd, rel, how) {
             Ok(at) => at,
@@ -13317,7 +13321,7 @@ impl Kernel {
     /// a writer and a write-only one for a reader, unless `O_NONBLOCK` — then a
     /// reader goes at once and a writer with no reader is `ENXIO`. `O_RDWR`
     /// never waits. A wait re-runs this call; [`ProcInfo::fifo_wait`] carries
-    /// it over.
+    /// it over (`key`, the FIFO's device and inode, means nothing then).
     fn open_fifo(&self, cx: &mut ServiceCtx, key: (u64, u64), flags: u64) -> i64 {
         const O_ACCMODE: u64 = 0o3;
         const O_NONBLOCK: u64 = 0o4000;
@@ -13351,16 +13355,17 @@ impl Kernel {
             // The live pipe of this FIFO; else a new one, in the slot of a
             // finished one where there is one (its contents went with its last
             // close, as on Linux).
+            let is_it = |p: &Pipe| p.fifo.as_ref().is_some_and(|f| f.get() == key);
             let live = pipes
                 .iter()
-                .position(|p| p.fifo == Some(key) && p.readers + p.writers > 0);
+                .position(|p| is_it(p) && p.readers + p.writers > 0);
             let i = if let Some(i) = live {
                 i
             } else {
-                let Some(fresh) = self.charged_pipe(false, Some(key)) else {
+                let Some(fresh) = self.charged_pipe(false, Some(self.fifos.node(key))) else {
                     return err(Errno::ENOMEM);
                 };
-                if let Some(i) = pipes.iter().position(|p| p.fifo == Some(key)) {
+                if let Some(i) = pipes.iter().position(is_it) {
                     self.memory_quota.release(pipes[i].charged);
                     pipes[i] = fresh;
                     i
@@ -13377,7 +13382,6 @@ impl Kernel {
                     if p.writers == 0 && !nonblock {
                         cx.cur.fifo_wait = Some(FifoWait {
                             pipe: i,
-                            node: key,
                             write: false,
                             seen: p.write_opens,
                         });
@@ -13395,7 +13399,6 @@ impl Kernel {
                     if p.readers == 0 {
                         cx.cur.fifo_wait = Some(FifoWait {
                             pipe: i,
-                            node: key,
                             write: true,
                             seen: p.read_opens,
                         });
@@ -13409,7 +13412,8 @@ impl Kernel {
                     p.writers += 1;
                     p.read_opens += 1;
                     p.write_opens += 1;
-                    let open = FifoOpen::new(key, nonblock, true);
+                    let node = p.fifo.clone().unwrap_or_default();
+                    let open = FifoOpen::of(node, nonblock, true);
                     drop(pipes);
                     let fd = cx.cur.fds.alloc(Fd::PipeRead(i, Some(open)));
                     cx.cur.fds.set_cloexec(fd, flags & O_CLOEXEC != 0);
@@ -13417,8 +13421,9 @@ impl Kernel {
                 }
             }
         };
+        let node = pipes[i].fifo.clone().unwrap_or_default();
         drop(pipes);
-        let open = Some(FifoOpen::new(key, nonblock, false));
+        let open = Some(FifoOpen::of(node, nonblock, false));
         let fd = cx.cur.fds.alloc(if write {
             Fd::PipeWrite(i, open)
         } else {
@@ -13462,7 +13467,7 @@ impl Kernel {
     /// A new pipe, its capacity charged to [`Self::memory_quota`]: the
     /// default capacity, a page where there is no room for that (Linux's
     /// `too_many_pipe_buffers_soft`), `None` where there is none for a page.
-    fn charged_pipe(&self, nonblock: bool, fifo: Option<(u64, u64)>) -> Option<Pipe> {
+    fn charged_pipe(&self, nonblock: bool, fifo: Option<FifoNode>) -> Option<Pipe> {
         [PIPE_DEFAULT_CAPACITY, PIPE_MIN_CAPACITY]
             .into_iter()
             .find(|&c| self.memory_quota.try_charge(c as u64))

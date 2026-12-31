@@ -3,8 +3,8 @@
 use super::ns::NsKind;
 use crate::fs::OpenPath;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 /// The shared state of an *open file description*: its file position and
 /// its `O_APPEND` status flag. Shared — not copied — by every descriptor that
@@ -235,13 +235,69 @@ pub struct FifoOpen(Arc<FifoOpenState>);
 struct FifoOpenState {
     nonblock: AtomicBool,
     rdwr: bool,
-    /// The FIFO's device and inode.
-    node: (u64, u64),
+    node: FifoNode,
+}
+
+/// Which node a named FIFO is, by device and inode: one record of it for its
+/// pipe and all its opens, as it gets another inode number when an overlay
+/// copies it up. `(0, 0)` for none.
+#[derive(Debug, Clone, Default)]
+pub(super) struct FifoNode(Arc<NodeId>);
+
+/// A device and inode, which may change.
+type NodeId = Mutex<(u64, u64)>;
+
+impl FifoNode {
+    pub(super) fn get(&self) -> (u64, u64) {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// The nodes of the FIFOs in use, so that a copy-up can be told to them. A
+/// leaf lock.
+#[derive(Debug, Default)]
+pub(super) struct FifoNodes(Mutex<Vec<Weak<NodeId>>>);
+
+impl FifoNodes {
+    /// The one record of `node`.
+    pub(super) fn node(&self, node: (u64, u64)) -> FifoNode {
+        if node == (0, 0) {
+            return FifoNode::default();
+        }
+        let mut all = self.0.lock().unwrap();
+        all.retain(|w| w.strong_count() > 0);
+        let known = all.iter().filter_map(Weak::upgrade).map(FifoNode);
+        if let Some(f) = known.into_iter().find(|f| f.get() == node) {
+            return f;
+        }
+        let new = Arc::new(Mutex::new(node));
+        all.push(Arc::downgrade(&new));
+        FifoNode(new)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+
+    /// The FIFO that was `from` is `to` from now on.
+    pub(super) fn moved(&self, from: (u64, u64), to: (u64, u64)) {
+        for f in self.0.lock().unwrap().iter().filter_map(Weak::upgrade) {
+            let mut node = f.lock().unwrap();
+            if *node == from {
+                *node = to;
+            }
+        }
+    }
 }
 
 impl FifoOpen {
     #[must_use]
     pub fn new(node: (u64, u64), nonblock: bool, rdwr: bool) -> Self {
+        Self::of(FifoNode(Arc::new(Mutex::new(node))), nonblock, rdwr)
+    }
+
+    /// An open of the FIFO that `node` is.
+    pub(super) fn of(node: FifoNode, nonblock: bool, rdwr: bool) -> Self {
         Self(Arc::new(FifoOpenState {
             nonblock: AtomicBool::new(nonblock),
             rdwr,
@@ -253,7 +309,7 @@ impl FifoOpen {
     /// wherever the node has been renamed to since.
     #[must_use]
     pub fn node(&self) -> (u64, u64) {
-        self.0.node
+        self.0.node.get()
     }
 
     #[must_use]

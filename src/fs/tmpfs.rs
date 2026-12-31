@@ -34,6 +34,9 @@ const S_IFDIR: u32 = 0o040_000;
 const S_IFREG: u32 = 0o100_000;
 const S_IFLNK: u32 = 0o120_000;
 const S_IFIFO: u32 = 0o010_000;
+const S_IFCHR: u32 = 0o020_000;
+const S_IFBLK: u32 = 0o060_000;
+const S_IFMT: u32 = 0o170_000;
 const S_IFSOCK: u32 = 0o140_000;
 
 /// Per-node metadata common to every node kind: identity, owner, the
@@ -403,6 +406,27 @@ fn xattr_cost(meta: &Meta) -> u64 {
         .sum()
 }
 
+/// Read the device node `dev`, its type and number: one of the memory
+/// devices (null, zero, full, random, urandom); there is no other.
+fn read_device(dev: (NodeKind, u64), buf: &mut [u8]) -> io::Result<usize> {
+    match dev {
+        (NodeKind::CharDevice, 0x103) => return Ok(0),
+        (NodeKind::CharDevice, 0x105 | 0x107) => buf.fill(0),
+        (NodeKind::CharDevice, 0x108 | 0x109) => crate::entropy::fill(buf),
+        _ => return Err(enxio()),
+    }
+    Ok(buf.len())
+}
+
+/// Write `len` bytes to the device node `dev` (see [`read_device`]).
+fn write_device(dev: (NodeKind, u64), len: usize) -> io::Result<usize> {
+    match dev {
+        (NodeKind::CharDevice, 0x103 | 0x105 | 0x108 | 0x109) => Ok(len),
+        (NodeKind::CharDevice, 0x107) => Err(enospc()),
+        _ => Err(enxio()),
+    }
+}
+
 #[derive(Debug)]
 enum Node {
     Dir {
@@ -415,7 +439,7 @@ enum Node {
     },
     /// A regular file: its inode in `TmpFs::files`.
     File { ino: u64 },
-    /// A FIFO, a socket or a symlink: its inode in `TmpFs::specials`.
+    /// Anything else (see [`What`]): its inode in `TmpFs::specials`.
     Special { ino: u64 },
 }
 
@@ -431,10 +455,12 @@ struct Special {
 
 #[derive(Debug)]
 enum What {
-    /// A FIFO, or (`socket`) the name a bound `AF_UNIX` socket made.
-    Fifo {
+    /// A FIFO, the name a bound `AF_UNIX` socket made, or a device node
+    /// (an overlay's copy of one, [`MountFs::mkdev`]), as `mode`'s type
+    /// bits say.
+    Node {
         mode: u32,
-        socket: bool,
+        rdev: u64,
     },
     Symlink {
         target: String,
@@ -445,7 +471,7 @@ impl Special {
     /// What this inode holds charged against the filesystem's quota.
     fn cost(&self) -> u64 {
         let target = match &self.what {
-            What::Fifo { .. } => 0,
+            What::Node { .. } => 0,
             What::Symlink { target } => target.len() as u64,
         };
         target + xattr_cost(&self.meta)
@@ -453,8 +479,12 @@ impl Special {
 
     fn kind(&self) -> NodeKind {
         match self.what {
-            What::Fifo { socket: true, .. } => NodeKind::Socket,
-            What::Fifo { .. } => NodeKind::Fifo,
+            What::Node { mode, .. } => match mode & S_IFMT {
+                S_IFSOCK => NodeKind::Socket,
+                S_IFCHR => NodeKind::CharDevice,
+                S_IFBLK => NodeKind::BlockDevice,
+                _ => NodeKind::Fifo,
+            },
             What::Symlink { .. } => NodeKind::Symlink,
         }
     }
@@ -471,7 +501,7 @@ pub struct TmpFs {
     nodes: BTreeMap<String, Node>,
     /// Regular-file inodes by inode number.
     files: BTreeMap<u64, FileData>,
-    /// The inodes of symlinks, FIFOs and sockets by inode number.
+    /// The inodes of what is neither a directory nor a file by inode number.
     specials: BTreeMap<u64, Special>,
     next_inode: u64,
     /// What file data, names and attributes are charged to.
@@ -566,9 +596,17 @@ impl TmpFs {
                 Node::Special { ino } => {
                     let s = self.specials.get(ino).ok_or("a dangling tmpfs inode")?;
                     match &s.what {
-                        What::Fifo { mode, socket } => {
-                            let kind = if *socket { "socket" } else { "fifo" };
-                            node(path, kind, &s.meta, *mode)
+                        What::Node { mode, rdev } => {
+                            let kind = match s.kind() {
+                                NodeKind::Socket => "socket",
+                                NodeKind::CharDevice => "chardev",
+                                NodeKind::BlockDevice => "blockdev",
+                                _ => "fifo",
+                            };
+                            FsNode {
+                                rdev: *rdev,
+                                ..node(path, kind, &s.meta, mode & 0o7777)
+                            }
                         }
                         What::Symlink { target } => FsNode {
                             target: target.clone(),
@@ -648,7 +686,7 @@ impl TmpFs {
                     mode: n.mode,
                     subdirs: 0,
                 },
-                "fifo" | "socket" | "symlink" => {
+                "fifo" | "socket" | "chardev" | "blockdev" | "symlink" => {
                     let special = fs.specials.entry(n.ino).or_insert_with(|| Special {
                         meta: meta(n),
                         what: if n.kind == "symlink" {
@@ -656,9 +694,15 @@ impl TmpFs {
                                 target: n.target.clone(),
                             }
                         } else {
-                            What::Fifo {
-                                mode: n.mode,
-                                socket: n.kind == "socket",
+                            let kind = match n.kind.as_str() {
+                                "socket" => S_IFSOCK,
+                                "chardev" => S_IFCHR,
+                                "blockdev" => S_IFBLK,
+                                _ => S_IFIFO,
+                            };
+                            What::Node {
+                                mode: kind | (n.mode & 0o7777),
+                                rdev: n.rdev,
                             }
                         },
                         links: 0,
@@ -837,7 +881,7 @@ impl TmpFs {
         ino
     }
 
-    /// Make a symlink, FIFO or socket of one name, `rel`.
+    /// Make a symlink, FIFO, socket or device node of one name, `rel`.
     fn new_special(&mut self, rel: &str, meta: Meta, what: What) -> io::Result<()> {
         let ino = meta.inode;
         let special = Special {
@@ -855,6 +899,35 @@ impl TmpFs {
         }
         self.specials.insert(ino, special);
         Ok(())
+    }
+
+    /// Make a [`What::Node`] at `rel`.
+    fn make_node(&mut self, rel: &str, mode: u32, rdev: u64) -> io::Result<()> {
+        self.require_parent(rel)?;
+        if self.nodes.contains_key(rel) {
+            return Err(eexist());
+        }
+        let dir = self.may_create_in(rel)?;
+        let now = Time::now();
+        let meta = self.new_meta(now, dir);
+        let mode = mode & (S_IFMT | 0o7777);
+        self.new_special(rel, meta, What::Node { mode, rdev })?;
+        self.dir_changed(rel, now);
+        Ok(())
+    }
+
+    /// The device node at `rel`, if it is one: its type and number.
+    fn device(&self, rel: &str) -> Option<(NodeKind, u64)> {
+        let Node::Special { ino } = self.nodes.get(rel)? else {
+            return None;
+        };
+        let s = self.specials.get(ino)?;
+        match (s.kind(), &s.what) {
+            (k @ (NodeKind::CharDevice | NodeKind::BlockDevice), What::Node { rdev, .. }) => {
+                Some((k, *rdev))
+            }
+            _ => None,
+        }
     }
 
     /// The metadata of the node at `rel` (a directory's own, any other's in
@@ -1127,7 +1200,7 @@ impl MountFs for TmpFs {
 
     fn stat(&mut self, rel: &str) -> Option<Attrs> {
         let node = self.nodes.get(rel)?;
-        let mut blocks = None;
+        let (mut blocks, mut rdev) = (None, 0);
         let (kind, mode, size, nlink) = match node {
             // Directory hard-link count: "." plus ".." plus one ".." per
             // immediate subdirectory (the standard Unix accounting).
@@ -1146,9 +1219,9 @@ impl MountFs for TmpFs {
             Node::Special { ino } => {
                 let s = self.specials.get(ino)?;
                 let (mode, size) = match &s.what {
-                    What::Fifo { mode, socket } => {
-                        let fmt = if *socket { S_IFSOCK } else { S_IFIFO };
-                        (fmt | (mode & 0o7777), 0)
+                    What::Node { mode, rdev: dev } => {
+                        rdev = *dev;
+                        (*mode, 0)
                     }
                     What::Symlink { target } => (S_IFLNK | 0o777, target.len() as u64),
                 };
@@ -1173,7 +1246,7 @@ impl MountFs for TmpFs {
             bsd_flags: meta.bsd_flags,
             inode: meta.inode,
             nlink,
-            rdev: 0,
+            rdev,
             dev: 0,
             blocks,
         })
@@ -1202,7 +1275,10 @@ impl MountFs for TmpFs {
                 }
                 Ok(f.data.read(off, buf))
             }
-            Some(_) => Err(io::Error::from_raw_os_error(21)), // EISDIR
+            Some(_) => match self.device(rel) {
+                Some(dev) => read_device(dev, buf),
+                None => Err(eisdir()),
+            },
             None => Err(enoent()),
         }
     }
@@ -1223,8 +1299,7 @@ impl MountFs for TmpFs {
                 }
                 Ok(f.data.read(off, buf))
             }
-            Some(_) => Err(eisdir()),
-            None => Err(enoent()),
+            _ => self.read_at(rel, off, buf),
         }
     }
 
@@ -1297,7 +1372,10 @@ impl MountFs for TmpFs {
                 f.meta.modified(Time::now());
                 Ok(buf.len())
             }
-            Some(_) => Err(eisdir()),
+            Some(_) => match self.device(rel) {
+                Some(dev) => write_device(dev, buf.len()),
+                None => Err(eisdir()),
+            },
             None => Err(enoent()),
         }
     }
@@ -1340,35 +1418,33 @@ impl MountFs for TmpFs {
     }
 
     fn mknod(&mut self, rel: &str, mode: u32) -> io::Result<()> {
-        // Only regular files and FIFOs are representable in this in-memory
-        // backend. A type of 0 means a regular file (mknod(2) semantics);
-        // device/socket nodes report EPERM, matching an unprivileged mknod.
-        let typ = mode & 0o170_000;
-        let (is_fifo, socket) = match typ {
-            0 | S_IFREG => (false, false),
-            S_IFIFO => (true, false),
-            S_IFSOCK => (true, true),
+        // A type of 0 means a regular file (mknod(2) semantics); device nodes
+        // report EPERM, matching an unprivileged mknod.
+        match mode & S_IFMT {
+            S_IFIFO | S_IFSOCK => return self.make_node(rel, mode, 0),
+            0 | S_IFREG => {}
             _ => return Err(eperm()),
-        };
+        }
         self.require_parent(rel)?;
         if self.nodes.contains_key(rel) {
             return Err(eexist());
         }
         let dir = self.may_create_in(rel)?;
         let now = Time::now();
-        let mode = mode & 0o7777;
-        if is_fifo {
-            let meta = self.new_meta(now, dir);
-            self.new_special(rel, meta, What::Fifo { mode, socket })?;
-        } else {
-            let ino = self.new_file(mode, now, dir);
-            if let Err(e) = self.insert_node(rel, Node::File { ino }) {
-                self.files.remove(&ino);
-                return Err(e);
-            }
+        let ino = self.new_file(mode & 0o7777, now, dir);
+        if let Err(e) = self.insert_node(rel, Node::File { ino }) {
+            self.files.remove(&ino);
+            return Err(e);
         }
         self.dir_changed(rel, now);
         Ok(())
+    }
+
+    fn mkdev(&mut self, rel: &str, mode: u32, rdev: u64) -> io::Result<()> {
+        match mode & S_IFMT {
+            S_IFCHR | S_IFBLK => self.make_node(rel, mode, rdev),
+            _ => Err(einval()),
+        }
     }
 
     fn unlink(&mut self, rel: &str) -> io::Result<()> {
@@ -1473,7 +1549,7 @@ impl MountFs for TmpFs {
             }
             Some(Node::Dir { mode: m, .. }) => *m = (*m & !0o7777) | (mode & 0o7777),
             Some(Node::Special { ino }) => match self.specials.get_mut(ino).map(|s| &mut s.what) {
-                Some(What::Fifo { mode: m, .. }) => *m = (*m & !0o7777) | (mode & 0o7777),
+                Some(What::Node { mode: m, .. }) => *m = (*m & !0o7777) | (mode & 0o7777),
                 _ => return Ok(()),
             },
             None => return Err(enoent()),

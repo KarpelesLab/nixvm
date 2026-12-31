@@ -54,6 +54,12 @@ pub const OPAQUE_MARKER: &str = ".wh..wh..opq";
 /// The lock file at the top of a persistent upper.
 pub const LOCK_MARKER: &str = ".wh..wh..lock";
 
+/// The type bits of the nodes a copy-up makes with `mknod`.
+const S_IFIFO: u32 = 0o010_000;
+const S_IFCHR: u32 = 0o020_000;
+const S_IFBLK: u32 = 0o060_000;
+const S_IFSOCK: u32 = 0o140_000;
+
 /// Tag an upper-layer node's inode as distinct from the lower layer's.
 fn tag_upper(mut a: Attrs) -> Attrs {
     a.inode |= UPPER_INODE_TAG;
@@ -283,7 +289,7 @@ impl Overlay {
             return Ok(());
         }
         let (dir, name) = split(rel);
-        self.ensure_dir_in_upper(dir);
+        self.ensure_dir_in_upper(dir)?;
         let marker = join(dir, &format!("{MARKER_PREFIX}{name}"));
         match self.upper.create(&marker, 0o600) {
             Ok(()) => {}
@@ -312,7 +318,8 @@ impl Overlay {
 
     /// Make upper directory `dir` opaque: none of the lower's `dir` shows.
     fn set_opaque(&mut self, dir: &str) -> io::Result<()> {
-        match self.upper.create(&join(dir, OPAQUE_MARKER), 0o600) {
+        let marker = join(dir, OPAQUE_MARKER);
+        match self.keeping_times(dir, |o| o.upper.create(&marker, 0o600)) {
             Ok(()) => {}
             Err(e) if e.raw_os_error() == Some(17) => {}
             Err(e) => return Err(e),
@@ -343,16 +350,19 @@ impl Overlay {
         }
     }
 
-    /// Give `rel`'s fresh upper copy the lower node's permissions, owner and
-    /// times, as overlayfs's copy-up does.
-    fn copy_attrs_up(&mut self, rel: &str) {
+    /// Give `rel`'s fresh upper copy the lower node's owner, permissions,
+    /// extended attributes, times and flags, as overlayfs's copy-up does
+    /// (`ovl_copy_up_metadata`), in an order none undoes another in: a new
+    /// owner takes the set-ID bits away, and a flag may forbid the rest.
+    fn copy_attrs_up(&mut self, rel: &str) -> io::Result<()> {
         let Some(a) = self.lower.stat(rel) else {
-            return;
+            return Ok(());
         };
+        let _ = self.upper.set_owner(rel, Some(a.uid), Some(a.gid));
         if a.kind != NodeKind::Symlink {
             let _ = self.upper.set_mode(rel, a.mode & 0o7777);
         }
-        let _ = self.upper.set_owner(rel, Some(a.uid), Some(a.gid));
+        self.copy_up_xattrs(rel)?;
         // To the nanosecond (`ovl_set_timestamps`); the status-change time is
         // the copy's own, as no call can set one.
         let t = super::SetTime::at;
@@ -361,6 +371,7 @@ impl Overlay {
         if a.flags != 0 || a.bsd_flags != 0 {
             let _ = self.upper.set_flags(rel, a.flags, Some(a.bsd_flags));
         }
+        Ok(())
     }
 
     /// Run `f`, which puts a copied-up name into upper directory `dir`, and
@@ -389,17 +400,35 @@ impl Overlay {
     }
 
     /// Ensure directory `dir` exists in the upper layer, creating ancestors.
-    fn ensure_dir_in_upper(&mut self, dir: &str) {
+    fn ensure_dir_in_upper(&mut self, dir: &str) -> io::Result<()> {
         if dir.is_empty() || self.upper.stat(dir).is_some() {
-            return;
+            return Ok(());
         }
-        self.ensure_dir_in_upper(parent_of(dir));
-        self.keeping_times(parent_of(dir), |o| {
-            if o.upper.mkdir(dir, 0o755).is_ok() {
-                o.copy_attrs_up(dir);
-                o.copied_up(dir);
+        self.ensure_dir_in_upper(parent_of(dir))?;
+        self.make_copy(dir, |o| o.upper.mkdir(dir, 0o755))
+    }
+
+    /// Put a copy of the lower layer's `rel` in the upper layer: `make`
+    /// makes the node and fills it, then it gets its attributes. All of it
+    /// or, with an error, none: half a copy would hide the lower layer's.
+    fn make_copy(
+        &mut self,
+        rel: &str,
+        make: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.keeping_times(parent_of(rel), |o| {
+            let r = make(o).and_then(|()| o.copy_attrs_up(rel));
+            if r.is_err() {
+                let _ = match o.upper.stat(rel).map(|a| a.kind) {
+                    Some(NodeKind::Dir) => o.upper.rmdir(rel),
+                    Some(_) => o.upper.unlink(rel),
+                    None => Ok(()),
+                };
             }
-        });
+            r
+        })?;
+        self.copied_up(rel);
+        Ok(())
     }
 
     /// `rel` was just copied up: it is its upper layer's inode from now on,
@@ -419,39 +448,30 @@ impl Overlay {
         }
     }
 
-    /// Read a lower file's full contents.
-    fn read_all_lower(&mut self, rel: &str) -> Vec<u8> {
-        let size = self.lower.stat(rel).map_or(0, |a| a.size) as usize;
-        let mut data = vec![0u8; size];
-        let mut off = 0;
-        while off < size {
-            match self.lower.read_at(rel, off as u64, &mut data[off..]) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => off += n,
-            }
-        }
-        data.truncate(off);
-        data
-    }
-
     /// Carry `rel`'s lower-layer extended attributes onto its fresh upper copy
     /// (Linux overlayfs copies xattrs up with the data), so e.g. a `security.
     /// capability` on a base-image binary survives the first write to it.
-    fn copy_up_xattrs(&mut self, rel: &str) {
+    fn copy_up_xattrs(&mut self, rel: &str) -> io::Result<()> {
         let Ok(names) = self.lower.listxattr(rel) else {
-            return;
+            return Ok(());
         };
         for name in names {
             if let Ok(v) = self.lower.getxattr(rel, &name) {
-                let _ = self.upper.setxattr(rel, &name, &v);
+                match self.upper.setxattr(rel, &name, &v) {
+                    // An upper that keeps none (a host directory).
+                    Err(e) if e.raw_os_error() == Some(95) => return Ok(()),
+                    r => r?,
+                }
             }
         }
+        Ok(())
     }
 
     /// Make `rel` itself writable in the upper layer: a file or symlink with
     /// its contents, a directory as an empty one (the merged `readdir` still
-    /// shows the lower children beneath it). The caller has checked that `rel`
-    /// is in the merged view.
+    /// shows the lower children beneath it), a FIFO, socket or device as one
+    /// (`EPERM` if the upper layer can't hold it). The caller has checked
+    /// that `rel` is in the merged view.
     fn copy_up_node(&mut self, rel: &str) -> io::Result<()> {
         if self.upper.stat(rel).is_some() {
             return Ok(());
@@ -459,29 +479,53 @@ impl Overlay {
         let Some(attrs) = self.lower.stat(rel) else {
             return Ok(()); // nothing to copy; caller creates fresh
         };
-        self.ensure_dir_in_upper(parent_of(rel));
+        self.ensure_dir_in_upper(parent_of(rel))?;
+        let perm = attrs.mode & 0o7777;
         match attrs.kind {
             NodeKind::Dir => self.ensure_dir_in_upper(rel),
             NodeKind::Symlink => {
                 let target = self.lower.readlink(rel)?;
-                self.keeping_times(parent_of(rel), |o| o.upper.symlink(&target, rel))?;
-                self.copy_up_xattrs(rel);
-                self.copy_attrs_up(rel);
-                self.copied_up(rel);
-                return Ok(());
+                self.make_copy(rel, |o| o.upper.symlink(&target, rel))
             }
-            _ => {
-                let data = self.read_all_lower(rel);
-                self.keeping_times(parent_of(rel), |o| o.upper.create(rel, attrs.mode & 0o7777))?;
-                self.upper.write_at(rel, 0, &data)?;
-                // The attributes first: the times (and any flags) go on last.
-                self.copy_up_xattrs(rel);
-                self.copy_attrs_up(rel);
-                self.copied_up(rel);
-                return Ok(());
+            NodeKind::Fifo => self.make_copy(rel, |o| o.upper.mknod(rel, S_IFIFO | perm)),
+            NodeKind::Socket => self.make_copy(rel, |o| o.upper.mknod(rel, S_IFSOCK | perm)),
+            NodeKind::CharDevice => {
+                self.make_copy(rel, |o| o.upper.mkdev(rel, S_IFCHR | perm, attrs.rdev))
             }
+            NodeKind::BlockDevice => {
+                self.make_copy(rel, |o| o.upper.mkdev(rel, S_IFBLK | perm, attrs.rdev))
+            }
+            NodeKind::File => self.make_copy(rel, |o| {
+                o.upper.create(rel, perm)?;
+                o.copy_data(rel, attrs.size)
+            }),
         }
-        self.copy_up_xattrs(rel);
+    }
+
+    /// Fill the fresh upper file `rel` with the lower one's `size` bytes.
+    fn copy_data(&mut self, rel: &str, size: u64) -> io::Result<()> {
+        const CHUNK: u64 = 1 << 20;
+        let mut buf = vec![0; size.min(CHUNK) as usize];
+        let mut off = 0;
+        while off < size {
+            let want = (size - off).min(CHUNK) as usize;
+            // (Shorter than it was a moment ago: a host directory's.)
+            let got = match self.lower.read_at(rel, off, &mut buf[..want])? {
+                0 => break,
+                n => n,
+            };
+            let mut done = 0;
+            while done < got {
+                match self
+                    .upper
+                    .write_at(rel, off + done as u64, &buf[done..got])?
+                {
+                    0 => return Err(io::ErrorKind::WriteZero.into()),
+                    n => done += n,
+                }
+            }
+            off += got as u64;
+        }
         Ok(())
     }
 
@@ -526,7 +570,7 @@ impl Overlay {
             }
         }
         let was_whited = self.clear_whiteout(rel)?;
-        self.ensure_dir_in_upper(parent_of(rel));
+        self.ensure_dir_in_upper(parent_of(rel))?;
         self.forget_marks(rel);
         Ok(was_whited)
     }
@@ -826,6 +870,11 @@ impl MountFs for Overlay {
         self.upper.mknod(rel, mode)
     }
 
+    fn mkdev(&mut self, rel: &str, mode: u32, rdev: u64) -> io::Result<()> {
+        self.prepare_new(rel)?;
+        self.upper.mkdev(rel, mode, rdev)
+    }
+
     fn unlink(&mut self, rel: &str) -> io::Result<()> {
         match self.stat(rel) {
             None => return Err(enoent()),
@@ -1025,7 +1074,7 @@ impl MountFs for Overlay {
         // for anything already upper-resident), then rename within the
         // upper — the lower layer is never mutated.
         self.copy_up_tree(from)?;
-        self.ensure_dir_in_upper(parent_of(to));
+        self.ensure_dir_in_upper(parent_of(to))?;
         self.clear_whiteout(to)?;
         self.upper.rename(from, to)?;
         self.forget_marks(from);
@@ -1395,6 +1444,153 @@ mod tests {
         // Even with the whiteout of `a/old` gone with the old upper `a`.
         assert!(o.upper.stat("a/.wh.old").is_none());
         assert!(o.upper.stat("a/.wh..wh..opq").is_some());
+    }
+
+    /// Whatever kind of node the lower layer has, a change to it, a rename or
+    /// a link leaves it that, with all it had.
+    #[test]
+    fn a_copy_up_keeps_what_a_node_is() {
+        use crate::fs::{SetTime, Time, flags};
+        const NULL: u64 = 0x103;
+        let kinds = [
+            ("file", NodeKind::File),
+            ("dir", NodeKind::Dir),
+            ("link", NodeKind::Symlink),
+            ("fifo", NodeKind::Fifo),
+            ("sock", NodeKind::Socket),
+            ("null", NodeKind::CharDevice),
+            ("disk", NodeKind::BlockDevice),
+        ];
+        let lower = || {
+            let mut fs = TmpFs::new();
+            fs.mkdir("d", 0o755).unwrap();
+            for (name, kind) in kinds {
+                let p = &format!("d/{name}");
+                match kind {
+                    NodeKind::File => fs.create(p, 0o600).unwrap(),
+                    NodeKind::Dir => fs.mkdir(p, 0o700).unwrap(),
+                    NodeKind::Symlink => fs.symlink("target", p).unwrap(),
+                    NodeKind::Fifo => fs.mknod(p, S_IFIFO | 0o600).unwrap(),
+                    NodeKind::Socket => fs.mknod(p, S_IFSOCK | 0o600).unwrap(),
+                    NodeKind::CharDevice => fs.mkdev(p, S_IFCHR | 0o600, NULL).unwrap(),
+                    NodeKind::BlockDevice => fs.mkdev(p, S_IFBLK | 0o600, 0x700).unwrap(),
+                }
+                fs.set_owner(p, Some(12), Some(34)).unwrap();
+                fs.set_mode(p, 0o4751).unwrap();
+                fs.setxattr(p, "user.a", b"value").unwrap();
+                fs.set_flags(p, flags::NODUMP, None).unwrap();
+            }
+            fs.setxattr("d", "user.d", b"dir").unwrap();
+            for p in kinds
+                .map(|(n, _)| format!("d/{n}"))
+                .iter()
+                .chain([&"d".into()])
+            {
+                let at = |sec, nsec| SetTime::Set { sec, nsec };
+                fs.set_times(p, at(10, 1), at(20, 2)).unwrap();
+            }
+            fs
+        };
+        type Change = fn(&mut Overlay, &str) -> io::Result<()>;
+        let changes: [(&str, Change); 4] = [
+            ("chgrp", |o, p| o.set_owner(p, None, Some(34))),
+            ("setxattr", |o, p| o.setxattr(p, "user.b", b"")),
+            ("rename", |o, p| {
+                o.rename(p, "d/moved")?;
+                o.rename("d/moved", p)
+            }),
+            ("rename of the directory", |o, _| {
+                o.rename("d", "e")?;
+                o.rename("e", "d")
+            }),
+        ];
+        for (what, change) in changes {
+            for (name, kind) in kinds {
+                let mut o = Overlay::new(Box::new(lower()), Box::new(TmpFs::new()));
+                let p = &format!("d/{name}");
+                let was = o.stat(p).unwrap();
+                assert_eq!(was.kind, kind);
+                change(&mut o, p).unwrap();
+                let is = o.stat(p).unwrap();
+                let ctx = format!("{what}: {name}");
+                assert_ne!(is.inode, was.inode, "{ctx}: copied up");
+                assert_eq!(
+                    (is.kind, is.mode, is.uid, is.gid, is.rdev, is.size, is.flags),
+                    (was.kind, was.mode, 12, 34, was.rdev, was.size, was.flags),
+                    "{ctx}"
+                );
+                let times = (Time::new(10, 1), Time::new(20, 2));
+                assert_eq!((is.atime, is.mtime), times, "{ctx}");
+                assert_eq!(o.getxattr(p, "user.a").unwrap(), b"value", "{ctx}");
+                assert_eq!(o.getxattr("d", "user.d").unwrap(), b"dir", "{ctx}");
+                assert_eq!(o.readdir("d").unwrap().len(), kinds.len(), "{ctx}");
+            }
+        }
+        // A device written to is written to, not made a file; and a
+        // snapshot has them all.
+        let mut o = Overlay::new(Box::new(lower()), Box::new(TmpFs::new()));
+        assert_eq!(o.write_at("d/null", 0, b"gone").unwrap(), 4);
+        assert_eq!(o.read_at("d/null", 0, &mut [0; 4]).unwrap(), 0);
+        o.rename("d", "e").unwrap();
+        let Some(crate::fs::SnapRef::Tmpfs(upper)) = o.upper.snapshot_ref() else {
+            panic!("a tmpfs");
+        };
+        let (nodes, next) = upper.snapshot_nodes().unwrap();
+        let mut back = TmpFs::from_snapshot(&nodes, next).unwrap();
+        for (name, kind) in kinds {
+            let p = &format!("e/{name}");
+            let (was, is) = (o.upper.stat(p).unwrap(), back.stat(p).unwrap());
+            assert_eq!(is.kind, kind);
+            assert_eq!((is.mode, is.rdev), (was.mode, was.rdev), "{name}");
+        }
+    }
+
+    /// A lower layer whose files can't be read past their first page.
+    #[derive(Debug)]
+    struct Unreadable(TmpFs);
+
+    impl MountFs for Unreadable {
+        fn stat(&mut self, rel: &str) -> Option<Attrs> {
+            self.0.stat(rel)
+        }
+        fn read_at(&mut self, rel: &str, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+            if off > 0 {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            let n = buf.len().min(4096);
+            self.0.read_at(rel, off, &mut buf[..n])
+        }
+        fn readdir(&mut self, rel: &str) -> io::Result<Vec<DirEntry>> {
+            self.0.readdir(rel)
+        }
+    }
+
+    /// A file that can't be copied up whole isn't copied up at all: the
+    /// change fails, and the lower layer's still shows.
+    #[test]
+    fn a_copy_up_that_fails_leaves_the_lower_layers_file() {
+        let mut lower = TmpFs::new();
+        lower.create("f", 0o644).unwrap();
+        lower.write_at("f", 0, &[7; 10_000]).unwrap();
+        let mut o = Overlay::new(Box::new(Unreadable(lower)), Box::new(TmpFs::new()));
+        for _ in 0..2 {
+            let e = o.write_at("f", 0, b"new").unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(5));
+            assert!(o.upper.stat("f").is_none());
+            assert_eq!(o.stat("f").unwrap().size, 10_000);
+        }
+
+        // No room for it in the upper layer.
+        let mut lower = TmpFs::new();
+        lower.create("f", 0o644).unwrap();
+        lower.write_at("f", 0, &vec![7; 3 << 20]).unwrap();
+        let mut o = Overlay::new(Box::new(lower), Box::new(TmpFs::new()));
+        let quota = crate::limits::Quota::new(2 << 20);
+        o.attach_quota(&quota);
+        let before = quota.used();
+        assert_eq!(o.set_mode("f", 0o600).unwrap_err().raw_os_error(), Some(28));
+        assert_eq!(quota.used(), before);
+        assert_eq!(o.stat("f").unwrap().size, 3 << 20);
     }
 
     #[test]

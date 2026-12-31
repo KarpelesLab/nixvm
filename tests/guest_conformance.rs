@@ -1020,15 +1020,24 @@ fn a_file_in_a_host_directory_is_one_however_it_is_reached() {
 }
 
 /// The locks on a file of an overlay's lower layer hold once a write has
-/// copied it up (`tests/guest/same_file.c`).
+/// copied it up, and a FIFO stays the one that is open (`tests/guest/same_file.c`).
 #[test]
-fn locks_go_along_when_an_overlay_copies_their_file_up() {
+fn what_is_open_goes_along_when_an_overlay_copies_it_up() {
     let Some(root) = built() else { return };
     // (Three: the guest uses one for each kind of lock.)
     for i in 0..3 {
         std::fs::write(root.join(format!("locked{i}")), "lower").unwrap();
     }
     std::fs::create_dir_all(root.join("lockedd")).unwrap();
+    let fifo = root.join("lockedp");
+    let _ = std::fs::remove_file(&fifo);
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
     for env in [&[][..], &[("NIXVM_INTERP", "1")]] {
         let out = text(&run(root, "same_file", &["--lower", "/locked"], env, "60"));
         assert!(

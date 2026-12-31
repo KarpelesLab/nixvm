@@ -326,21 +326,25 @@ impl FileLocks {
     }
 }
 
-/// Who hears of nodes that get another inode number: whoever watches one, and
-/// the locks on it.
+/// Who hears of nodes that get another inode number: whoever watches one,
+/// the pipe of a FIFO, and the locks on it.
 #[derive(Debug)]
 pub(super) struct Moves {
     pub(super) fsnotify: Arc<super::fsnotify::FsNotify>,
+    pub(super) fifos: Arc<super::FifoNodes>,
     pub(super) locks: Arc<Mutex<FileLocks>>,
 }
 
 impl crate::fs::NodeMoves for Moves {
     fn active(&self) -> bool {
-        crate::fs::NodeMoves::active(&*self.fsnotify) || !self.locks.lock().unwrap().is_empty()
+        crate::fs::NodeMoves::active(&*self.fsnotify)
+            || !self.fifos.is_empty()
+            || !self.locks.lock().unwrap().is_empty()
     }
 
     fn moved(&self, dev: u64, from: u64, to: u64) {
         crate::fs::NodeMoves::moved(&*self.fsnotify, dev, from, to);
+        self.fifos.moved((dev, from), (dev, to));
         self.locks.lock().unwrap().moved((dev, from), (dev, to));
     }
 }
