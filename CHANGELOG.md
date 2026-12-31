@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/KarpelesLab/nixvm/compare/v0.1.2...v0.1.3) - 2026-12-31
+
+### Other
+
+- Move the times of a `/dev/shm` file or a memfd at the first store through a shared mapping, caught by one write fault for each 2 MiB of it
+- Know a bound `AF_UNIX` socket by its file's device and inode, so that any link to it, or its name after a rename, reaches it, across a snapshot too
+- Copy a FIFO, a socket and a device node up in an overlay as what they are, not as regular files, a directory above with its extended attributes, and a file whole or not at all; a FIFO open meanwhile stays the one its name opens
+- Let a `flock` on a directory conflict as on a file, across a snapshot too, and refuse any lock through an `O_PATH` descriptor and a write lock on a directory (EBADF)
+- Look at what was read of a big data file before a miss has more read ahead, in its test
+- Don't fail two tests for a slow host: a sleeping Darwin process's CPU time is held against a spinning one's, not half a second, and an absolute sleep is timed from before its deadline was worked out
+- Record the two time margins the conformance suite missed on the translating engine with rsemu-cpu-arm 0.4.28 on a loaded host
+- Record what rsemu-cpu-arm 0.4.28 does for Debian armhf's apt (issue #39) on both engines, what holds the translating one back on it and which programs it slows down, and the x86 differences that went with rsemu-cpu-x86 0.4.13
+- Take rsemu-core 0.2.17, rsemu-cpu-arm 0.4.28 and rsemu-cpu-x86 0.4.13: translated blocks of 32-bit ARM code are chained, hold VFP and NEON instructions and are no longer translated over and over, so apt under `--jit` (issue #39) takes a third of what it did, and x86's `LEA` of a register and failed 32-bit `CMPXCHG` do what a CPU does
+- Run a sound test's client again when the host was too busy for it to keep its stream fed, an underrun being what a card then reports
+- Keep what other tasks do to one in the middle of a step on another CPU: the mark of its memory cgroup's kill, whose snapshot was missing without it, its process group and I/O priority, and a SIGCONT or SIGKILL that came as the step stopped it, which left it stopped
+- Don't fail three tests for how busy the host is: a read of the host's input that isn't answered at once is issued again, as a blocked task's is, and how many tasks forked by the time pid 1 ended is a range on several CPUs, as the children fork too
+- Restore a program that was unlinked while it ran as the one its process runs, so `/proc/self/exe` leads to it and runs it again, as before the snapshot
+- Don't fail the tests of a restored machine's clocks for what a loaded host makes of them: a round of readings another process ran in the middle of was taken for two clocks that disagree, and a machine that stopped a while after `ready` was expected to print again what it had
+- Check what is found from a removed working directory in more ways: by its links in /proc, its own and another process's, with a `..` that leads into another removed directory, and by calls that make and remove names
+- Compare 57 path calls on 174 shapes of path with what Linux 6.18 made of them in the guest (tests/guest/path_errors.c), and on 46 shapes without the capabilities that pass permission checks
+- Keep a running program from being written and a file being written from being run (ETXTBSY), as Linux does: a descriptor a forked child was left with counts, and so does a mapping; a program is held as an open file is, so `/proc/<pid>/exe` leads to it once it is renamed or unlinked, and that and `/proc/<pid>/fd` call an unlinked file by the name it had
+- Refuse with Linux's error what a path call can't do to the file it found: a `user.*` attribute takes the permissions of the file's contents, a path of 4096 bytes is ENAMETOOLONG rather than cut short, `truncate` of a directory is EISDIR wherever it is, and a task's directory in `/proc` is immutable
+- Find what every path call names by one walk, which `/proc/self` and `/proc/thread-self` are symlinks to: calls that don't follow a last link said ENOENT for `loop/x` and `link-to-file/x` (ELOOP, ENOTDIR), `fchownat`, `getxattr` and `inotify_add_watch` said it of `/proc/self/exe` and the other magic links, and so did `execve` of a link to `/proc/self/fd/N`
+- Hold a task's working directory, and its root after `chroot`, as an open directory is, so that it goes along when the directory or one above it is renamed
+- Delete the removed files a guest still had open when its machine ends, however it ends, instead of leaving their hidden names in a host directory
+- Write what was stored through a shared mapping to the file on `fsync`, `fdatasync`, `syncfs`, `sync` and `sync_file_range`, as `msync` and `munmap` do
+- Know a locked file by its device and inode, as bind mounts and mount namespaces share it, and carry its locks along when an overlay copies it up
+- Let `linkat` name only what Linux lets it: an `O_TMPFILE` file once, and none opened with `O_EXCL` or that lost its last name (ENOENT)
+- Make a hard link to a symlink, a FIFO or a socket on tmpfs another name of its inode, counted in `st_nlink`, instead of a new one like it
+- Give the virtual consoles nodes in /dev (tty0 to tty7) when a display attaches: they opened by name alone, and an open asks for the node now, so an X server or seatd under --kms found no /dev/tty0
+- Keep a file nixvm hands its clients (a keyboard keymap) for a client that still has it open when the next one is written in its place, as an unlink in the guest does
+- Check that descriptors and mappings are of their files in the guest (tests/guest/open_files.c): on tmpfs, the overlay and a host directory, through symlinked directories, bind mounts and mount namespaces, and across a snapshot
+- Hold open files, not the names they were opened by: an unlink or a rename through a symlinked directory left the descriptor naming nothing (`fchmod`, `fstat`: ENOENT), and a shared mapping was written back to its old name, so glibc's `localedef --add-to-archive` made an empty archive
+- Copy a lower file of an overlay up when it is opened for writing, as overlayfs does, not at the first write: its inode changed under the open file, so a mapping made before the write went on showing the lower file
+- Refuse to make anything in a directory the overlay doesn't have: `open("none/a", O_CREAT)` made the directory as well as the file
+- Check what the open flags make of a symlink as a path's last component in the guest (tests/guest/open_flags.c, `ln -snf`'s calls first), which passes on Linux; CI runs it on the runner too
+- Leave an open that may not follow a symlink with the link itself, whatever the other flags: `openat(link, O_PATH|O_DIRECTORY|O_NOFOLLOW)` gave a descriptor of the link instead of `ENOTDIR`, so coreutils took a link to a directory for one, and `ln -snf new link` made `new` inside it
+
 ## [0.1.2](https://github.com/KarpelesLab/nixvm/compare/v0.1.1...v0.1.2) - 2026-12-28
 
 ### Other
