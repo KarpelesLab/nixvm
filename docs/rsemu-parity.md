@@ -172,6 +172,35 @@ loops that load and store, 170 to 210 ns a system call.
 
 #### 32-bit ARM userlands (nixvm issue #39)
 
+**With rsemu-cpu-arm 0.4.28** the issue's case completes on either engine,
+in about half an hour, and `--jit` is the faster one for it. Debian
+trixie-slim's `linux/arm/v7` image, in-memory upper, one CPU, release
+build, in seconds of wall time (all but a few of them user time), one run
+each unless two are given; the host was shared, at load 30 to 85, on which
+the same run varies by nearly half:
+
+| Step | 0.4.21 | 0.4.21, `--jit` | 0.4.28 | 0.4.28, `--jit` |
+| --- | --- | --- | --- | --- |
+| `true` | 0.02 | 0.03 | 0.03 | 0.03 |
+| `sha256sum`, 10 MiB | 1.2 | 1.3 | 1.3 | 1.1 |
+| `apt-get update` | 328 | 907 | 334 | 282, 252 |
+| fetching and verifying in it (9.6 MB) | 175 | 108 | 159 | 68 |
+| `apt-get install jq`, lists there already | 208 | 1044 | 245 | 214 |
+| `apt-get update`, then `apt-get install --no-install-recommends build-essential autoconf` and a one-line C program | | | 1712 | 1432 |
+| of which the install (61.6 MB fetched in 25 and 16 s) | | | 1320 | 1010 |
+| of which `gcc -O2` on the one-line program | | | 10 | 67 |
+
+(The `true`, `sha256sum` and last three rows, and `jq` on the interpreter,
+are from a build that also gave each core an address space of its own; that
+was dropped, being worth 1 to 5 % of the host's instructions and no time
+that could be told from the noise.) The issue reported 13.4 kB/s for the
+fetch; it is 60 kB/s by default and 141 kB/s with `--jit`. SHA-256 is no
+longer the cost, since the guest is told of the instructions for it: what
+is left is `apt` parsing its package lists, 53 MB of text each time.
+
+The rest of this section was measured with rsemu-cpu-arm 0.4.17, before the
+guest was told of the cryptographic instructions.
+
 An armhf userland (Debian's, Alpine's) is Thumb-2 code, and by default all
 of it runs on the A-profile interpreter (the translating engine covers
 Thumb-2 since rsemu-cpu-arm 0.4.19: "Translating engines" below; what
@@ -329,7 +358,7 @@ is not affected. A build without the feature refuses the ask instead of
 running another engine.
 
 **It writes executable host code made from guest code into the nixvm
-process.** rsemu-jit 0.2.5 maps each core's code buffer (256 MiB of
+process.** rsemu-jit 0.2.7 maps each core's code buffer (256 MiB of
 address space for an AArch64 or x86 core, 32 MiB for an A-profile one,
 resident as it fills) read and execute, never write and execute at once:
 on Linux a page-aligned window is switched to read-write with `mprotect`
@@ -380,6 +409,33 @@ the builds taking turns):
   Hashing and compressing gain three to four times; the `awk` loop, which
   runs much code a few times each, takes more than twice as long, as code
   that runs once does on the other engines (below).
+  With 0.4.28 (Debian's image, the same busy host; the `gzip`, `gcc` and
+  interpreted `jq` rows from the build named under "Speed"):
+
+  | armhf guest | interpreter | `NIXVM_JIT=1`, arm 0.4.28 |
+  | --- | --- | --- |
+  | `gzip -1` and `gzip -dc` of 40 MB of libraries | 164 | 61 |
+  | `apt-get install jq` | 245 | 214 (1044 with 0.4.21) |
+  | 300 `fork` and `exec` of `/bin/true` | 2.2 to 2.5 | 5.5 to 5.7 |
+  | `perl -MPOSIX -e 'print 1'`, five times | 10.8 to 11.9 | 45 to 70 |
+  | `gcc -O2` of a one-line program | 10 | 67 |
+
+  Programs that run much code once are two to seven times **slower**: each
+  process starts with nothing translated.
+- **What holds the engine back on `apt`** (parsing the package lists, 3.8
+  billion instructions, counted in an instrumented copy of the core):
+  - Loads and stores in blocks are calls into the core. rsemu gives blocks
+    direct access only in an address space that never had a second core,
+    and a VM's AArch32 cores share one, so from the first `fork` on there
+    is none. An address space for each core doesn't mend it yet (these
+    counts are from such a build): 92 % of 1.24 billion were still calls,
+    as the direct path also wants all four 1 KiB entries of a 4 KiB page
+    in the TLB, which has 256 entries.
+  - 50 million of the 72 million runs of blocks end at an access the block
+    can't make: 35 million unaligned (`LDR`, `STR`), 15 million TLB misses.
+  - 820 million instructions (21 %) are interpreted because a run that
+    ended within six instructions bars its first address from translation
+    for the next 255 visits, and an unaligned access there is enough.
 - **AArch64 and x86-64 gain on code that runs for long** (three to
   thirteen times on aarch64, one and a half to seven on x86-64), **and
   lose on processes that don't**: a core starts with an empty cache, a
@@ -483,16 +539,16 @@ cargo test --release --lib rsemu::parity::speed -- --ignored --nocapture
 | AArch32 CRC32 and Cryptographic Extension undefined | [#330](https://github.com/rsemu/rsemu/issues/330) fixed in arm 0.4.18 (`Arm::with_crypto`). `AT_HWCAP2` names them. |
 | x86 time-stamp counter shared by a VM's cores, or supplied by the embedder | [#331](https://github.com/rsemu/rsemu/issues/331) in x86 0.4.9 (`X86::attach_tsc`); nixvm attaches none yet (Known gaps). |
 | x86 differences from a CPU: misaligned SSE operands, `FRSTOR`'s reserved bits, 16-bit `BSWAP`, over-wide `SHRD` | [#332](https://github.com/rsemu/rsemu/issues/332) fixed in x86 0.4.9 |
-| armhf userlands are Thumb-2 and run on the interpreter | [#333](https://github.com/rsemu/rsemu/issues/333): Thumb-2 blocks translate since arm 0.4.19, with loads, stores, multiplies, table branches and PC writes since 0.4.20. nixvm issue #39's. The measurements are under "Speed" and "Translating engines" above. |
+| armhf userlands are Thumb-2 and run on the interpreter | [#333](https://github.com/rsemu/rsemu/issues/333): Thumb-2 blocks translate since arm 0.4.19, with loads, stores, multiplies, table branches and PC writes since 0.4.20. Chained blocks and direct memory access since 0.4.22, VFP since 0.4.24, NEON by 0.4.28. nixvm issue #39's. The measurements are under "Speed" and "Translating engines" above. |
 
-### Known gaps (x86 0.4.9, arm 0.4.21, core 0.2.13)
+### Known gaps (x86 0.4.13, arm 0.4.28, core 0.2.17)
 
 | Area | What differs |
 | --- | --- |
 | x86 time-stamp counter | `RDTSC`, `RDTSCP` and `IA32_TSC` read the core's own count of the work it has done: the cores of one VM disagree and none follows the guest's clock, so the Linux vDSO's and Darwin's commpage clocks can't read it (the commpage's is `clock=coarse` on rsemu, `clock=tsc` on KVM). rsemu-cpu-x86 0.4.9 takes a counter from the embedder, one a VM's cores can share (`X86::attach_tsc`, [#331](https://github.com/rsemu/rsemu/issues/331)); nixvm doesn't attach one yet. |
-| x86 beyond the default sample | 40 000 cases against this host's CPU (`NIXVM_X86_DIFF_CASES=40000 NIXVM_X86_DIFF_ORACLE=native`) mismatch on about 45: `LEA` with a register operand runs where a CPU raises `#UD`; a 32-bit `CMPXCHG` that doesn't match zero-extends its register destination, which a CPU leaves whole; `ENTER` and `LEAVE` fault with another signal; and x87 results some of which are the host's own (the padding of a stored environment, constants rounded otherwise, `FCMOV` and `FUCOMI` of an empty register). Not reported yet. |
+| x86 beyond the default sample | 40 000 cases against this host's CPU (`NIXVM_X86_DIFF_CASES=40000 NIXVM_X86_DIFF_ORACLE=native`) mismatch on 20: `ENTER` faults where the CPU runs it (9), `LEAVE` with `SIGSEGV` where the CPU raises `SIGBUS` (10), and one is the host's own SSE4a store. `LEA` with a register operand and a 32-bit `CMPXCHG` that doesn't match went with rsemu-cpu-x86 0.4.13. Not reported yet. |
 | AArch32 extensions | No half-precision arithmetic in the A-profile core. |
 | AArch32 physical addresses | 32 bits, no LPAE: a pool above 4 GiB needs the high window, where a store-exclusive is not a compare-exchange. A 32-bit ARM program is not told of `lpae` either (arm64 tells every one): the bit promises an `ldrd` and `strd` that are one access, and the core's are two word accesses. |
 | Host-side `CLREX` | Neither ARM core lets the embedder clear the exclusive reservation; nixvm vetoes through the global-monitor seam instead. |
-| A-profile translation | The optional translating engine covers ARM and Thumb-2 blocks (rsemu-cpu-arm 0.4.19 and 0.4.20, [#333](https://github.com/rsemu/rsemu/issues/333)); what it gains an armhf userland is under "Translating engines" above. |
+| A-profile translation | The optional translating engine covers ARM and Thumb-2 blocks, NEON and VFP included ([#333](https://github.com/rsemu/rsemu/issues/333)), but makes memory accesses by calls into the core once a VM has forked and leaves a fifth of `apt`'s instructions to the interpreter: "What holds the engine back" above. |
 | Code another writer changes | The AArch64 and x86 translating engines keep a block until the core itself stores into its source (the A64 engine compares the guest-physical page of each store): a store by another core or by the embedder is not seen, and neither is `IC IVAU`. nixvm drops a core's blocks when its kernel changed code and when another thread of the process ran; a process that writes code another process runs from shared memory is not covered. A write notification from the address space, or an invalidation an embedder can ask of a core by physical page, would lift it. |
