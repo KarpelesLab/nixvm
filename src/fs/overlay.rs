@@ -796,6 +796,16 @@ impl MountFs for Overlay {
         self.upper.write_at(rel, off, buf)
     }
 
+    /// A lower file is copied up when it's opened for writing, as overlayfs
+    /// does (`ovl_open`), not at the first write: the open file, its mappings
+    /// and its locks are of one inode from then on.
+    fn check_write(&mut self, rel: &str) -> io::Result<()> {
+        if self.layer(rel) == Some(Layer::Lower) {
+            self.copy_up_node(rel)?;
+        }
+        Ok(())
+    }
+
     fn create(&mut self, rel: &str, mode: u32) -> io::Result<()> {
         self.prepare_new(rel)?;
         self.upper.create(rel, mode)
@@ -1136,6 +1146,21 @@ mod tests {
         assert_eq!(errno(o.symlink("t", "none/a")), Some(2));
         assert_eq!(errno(o.create("f/a", 0o644)), Some(20)); // ENOTDIR
         assert!(o.stat("none").is_none());
+    }
+
+    #[test]
+    fn a_lower_file_is_copied_up_when_opened_for_writing() {
+        let mut o = overlay();
+        let lower = o.stat("f").unwrap();
+        o.check_write("f").unwrap();
+        let open = o.stat("f").unwrap();
+        assert_ne!(lower.inode, open.inode);
+        assert_eq!((lower.size, lower.mode), (open.size, open.mode));
+        o.write_at("f", 0, b"new").unwrap();
+        assert_eq!(o.stat("f").unwrap().inode, open.inode);
+        // One that isn't there yet is the open's to make.
+        o.check_write("new").unwrap();
+        assert!(o.stat("new").is_none());
     }
 
     #[test]
