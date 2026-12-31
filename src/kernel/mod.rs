@@ -7353,32 +7353,11 @@ impl Kernel {
             Sysno::Getcwd => self.sys_getcwd(cx, args[0], args[1], mem),
             Sysno::Fstatfs => self.sys_fstatfs(cx, args[0], args[1], mem),
             Sysno::Umask => Self::sys_umask(cx, args[0]),
-            // An ext4 session stages filesystem metadata as well as file
-            // contents. Flush the whole volume for any file on that disk.
-            Sysno::Fsync | Sysno::Fdatasync | Sysno::Syncfs => {
-                match cx.cur.fds.get(args[0] as i32) {
-                    None => err(Errno::EBADF),
-                    #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
-                    Some(Fd::File { path, .. }) => self
-                        .vfs_for(cx)
-                        .with_qcow2(&path.get(), crate::fs::FsToolMount::sync)
-                        .and_then(Result::err)
-                        .map_or(0, |e| io_errno(&e)),
-                    Some(_) => 0,
-                }
+            Sysno::Fsync | Sysno::Fdatasync => self.sys_fsync(cx, args[0], false),
+            Sysno::Syncfs => self.sys_fsync(cx, args[0], true),
+            Sysno::SyncFileRange => {
+                self.sys_sync_file_range(cx, args[0], args[1] as i64, args[2] as i64, args[3])
             }
-            // sync_file_range(2) starts, or waits for, the writeback of a
-            // file's pages and promises nothing of what a crash leaves (no
-            // metadata, no journal commit, no flush of the disk's cache:
-            // `fs/sync.c`), so it commits nothing here either: what it would
-            // have written reaches the disk with the next fsync, sync or
-            // unmount. dpkg calls it on every file it unpacks, as a hint,
-            // and a commit of the whole volume for each is what an ext4 disk
-            // spent most of an `apt-get install` on.
-            Sysno::SyncFileRange => match cx.cur.fds.get(args[0] as i32) {
-                None => err(Errno::EBADF),
-                Some(_) => 0,
-            },
             Sysno::Getrandom => self.sys_getrandom(args[0], args[1], args[2], mem),
             // mlock/munlock/mlock2(addr, len[, flags]) and mlockall: nothing is
             // ever paged out, so a lock only matters to RLIMIT_MEMLOCK, which is
@@ -7673,6 +7652,7 @@ impl Kernel {
             Sysno::GetThreadArea if cx.ia32 => Self::sys_get_thread_area(args[0], vcpu, mem),
             Sysno::Sync => {
                 // sync(2) covers all mounts and has no error return.
+                self.write_back_all_stores(&mut self.vfs_for(cx), None);
                 #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
                 {
                     let tables = self.vfs_for(cx).snapshot_tables();
@@ -11680,7 +11660,7 @@ impl Kernel {
         let mut at = 0;
         while at < attrs.size {
             let want = (attrs.size - at).min(PIECE) as usize;
-            let n = match vfs.read_at(&old_abs, at, &mut data[..want]) {
+            let n = match self.vfs_read(vfs, &old_abs, at, &mut data[..want], true) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(_) => {
@@ -14795,7 +14775,11 @@ impl Kernel {
     /// [`FileMap::file`]: crate::vcpu::filemap::FileMap::file
     fn write_back(&self, cx: &ServiceCtx, (start, end): (u64, u64), mem: &GuestMemory) -> bool {
         let maps = mem.file_maps_in(start, end);
-        if maps.iter().any(|(.., map, _)| map.written_back().is_some()) {
+        let stored = |map: &crate::vcpu::filemap::FileMap| {
+            let back = map.written_back();
+            back.is_some_and(|(_, obj)| obj.may_hold_stores())
+        };
+        if maps.iter().any(|(.., map, _)| stored(map)) {
             self.write_back_maps(&mut self.vfs_for(cx), &maps);
         }
         maps.iter().any(|(.., map, _)| map.file.is_some())
@@ -14808,40 +14792,10 @@ impl Kernel {
         vfs: &mut MountTable,
         maps: &[(u64, u64, crate::vcpu::filemap::FileMap, u64)],
     ) {
-        // A megabyte at a time: the mapping is as large as the file, and a
-        // copy of all of it was as much host memory again.
-        const PIECE: u64 = (1 << 20) / PAGE_SIZE;
-        let mut piece = Vec::new();
         for (start, end, map, first) in maps {
-            let Some((file, obj)) = map.written_back() else {
-                continue;
-            };
-            // Don't grow the file past its real size (the mapping is page-
-            // rounded, but the file was `ftruncate`d to the exact length).
-            let Some(attrs) = vfs.stat_open(file) else {
-                continue;
-            };
-            let size = attrs.size.min(obj.size());
-            let last = (first + (end - start) / PAGE_SIZE).min(size.div_ceil(PAGE_SIZE));
-            let mut at = *first;
-            // (The pages the file has in memory: no other was stored to.)
-            'file: while at < last {
-                let stop = (at + PIECE).min(last);
-                let held = obj.held_in(at, stop);
-                for run in held.chunk_by(|a, b| a + 1 == *b) {
-                    let off = run[0] * PAGE_SIZE;
-                    let n = (run.len() as u64 * PAGE_SIZE).min(size - off);
-                    piece.clear();
-                    piece.resize(n as usize, 0);
-                    obj.overlay(off, &mut piece);
-                    if vfs.write_open(file, off, &piece).is_err() {
-                        break 'file;
-                    }
-                }
-                at = stop;
+            if let Some((file, obj)) = map.written_back() {
+                self.write_back_obj(vfs, file, obj, *first, first + (end - start) / PAGE_SIZE);
             }
-            // (Stores through a mapping are told to no watcher.)
-            self.fsn_quiet(vfs, &file.get());
         }
     }
 
@@ -15048,6 +15002,89 @@ impl Kernel {
         // otherwise exhaust the arena while most of it sat free.
         sh.arena(cx).free_range(base, len);
         0
+    }
+
+    /// `fsync`, `fdatasync`, and (`whole`) `syncfs`: what mappings stored in
+    /// the file, or in any on its filesystem, is written to it, and then its
+    /// disk committed, if it's on one of the VM's.
+    fn sys_fsync(&self, cx: &ServiceCtx, fd: u64, whole: bool) -> i64 {
+        let path = match cx.cur.fds.get(fd as i32) {
+            // (`O_PATH`: no file to `fdget`.)
+            None
+            | Some(
+                Fd::File {
+                    readable: false,
+                    writable: false,
+                    ..
+                }
+                | Fd::Dir { open: None, .. },
+            ) => return err(Errno::EBADF),
+            Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => path.clone(),
+            // What has no `fsync` operation; its filesystem has a sync.
+            Some(
+                Fd::PipeRead(..)
+                | Fd::PipeWrite(..)
+                | Fd::Socket { .. }
+                | Fd::Eventfd(..)
+                | Fd::Epoll(..)
+                | Fd::Timerfd(..)
+                | Fd::Signalfd(..)
+                | Fd::Pidfd(..)
+                | Fd::Inotify(..),
+            ) if !whole => return err(Errno::EINVAL),
+            Some(_) => return 0,
+        };
+        let mut vfs = self.vfs_for(cx);
+        if whole {
+            if let Some(a) = vfs.stat_open(&path) {
+                self.write_back_all_stores(&mut vfs, Some(a.dev));
+            }
+        } else {
+            self.write_back_stores(&mut vfs, &path, 0, u64::MAX);
+        }
+        // An ext4 session stages filesystem metadata as well as file
+        // contents. Flush the whole volume for any file on that disk.
+        #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
+        if let Some(Err(e)) = vfs.with_qcow2(&path.get(), crate::fs::FsToolMount::sync) {
+            return io_errno(&e);
+        }
+        0
+    }
+
+    /// `sync_file_range(fd, offset, nbytes, flags)` starts, or waits for, the
+    /// writeback of a file's pages and promises nothing of what a crash
+    /// leaves (no metadata, no journal commit, no flush of the disk's cache:
+    /// `fs/sync.c`). So what mappings stored in the range is written to the
+    /// file, and nothing is committed: that reaches the disk with the next
+    /// fsync, sync or unmount. dpkg calls it on every file it unpacks, as a
+    /// hint, and a commit of the whole volume for each is what an ext4 disk
+    /// spent most of an `apt-get install` on.
+    fn sys_sync_file_range(&self, cx: &ServiceCtx, fd: u64, off: i64, len: i64, flags: u64) -> i64 {
+        const WRITE: u64 = 2;
+        let Some(f) = cx.cur.fds.get(fd as i32) else {
+            return err(Errno::EBADF);
+        };
+        let end = off.checked_add(len);
+        if flags & !7 != 0 || off < 0 || len < 0 || end.is_none() {
+            return err(Errno::EINVAL);
+        }
+        let end = end.filter(|_| len > 0).map_or(u64::MAX, |e| e as u64);
+        match f {
+            Fd::File {
+                readable: false,
+                writable: false,
+                ..
+            }
+            | Fd::Dir { open: None, .. } => err(Errno::EBADF),
+            Fd::File { path, .. } => {
+                if flags & WRITE != 0 {
+                    self.write_back_stores(&mut self.vfs_for(cx), path, off as u64, end);
+                }
+                0
+            }
+            Fd::Dir { .. } | Fd::Stdin | Fd::Stdout | Fd::Stderr => 0,
+            _ => err(Errno::ESPIPE),
+        }
     }
 
     /// `msync(addr, len, flags)` — flush a writable shared file mapping to its

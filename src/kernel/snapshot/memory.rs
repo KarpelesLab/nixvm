@@ -638,6 +638,7 @@ impl Kernel {
                     }
                     if o.dirty {
                         obj.mark_dirty();
+                        obj.note_stores();
                     }
                     obj
                 }

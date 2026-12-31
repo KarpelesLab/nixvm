@@ -21,7 +21,7 @@
 //! [`GuestMemory::revalidate_files`]: super::GuestMemory::revalidate_files
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::mem::PAGE_SIZE;
@@ -53,9 +53,11 @@ pub struct FileObj {
     phys: Arc<PhysMem>,
     fa: Arc<Mutex<FrameAllocator>>,
     inner: Mutex<Inner>,
-    /// Shared mappings that could store into the file (`VM_SHARED` with
-    /// `VM_MAYWRITE`): what `F_SEAL_WRITE` waits for to be none.
-    writable_maps: AtomicUsize,
+    writers: Mutex<Writers>,
+    /// Set while the pages may hold stores the file doesn't have: a shared
+    /// mapping has been writable (not only one that could be made so) since
+    /// there last was none.
+    stored: AtomicBool,
     /// Set once a mapping could have stored into the pages: they may differ
     /// from the file's, and are written back before being dropped.
     dirty: AtomicBool,
@@ -77,6 +79,17 @@ pub struct FileObj {
     /// The device window whose pages these are ([`Self::device`]), given
     /// up when the object goes.
     device: Option<u64>,
+}
+
+/// The shared mappings that could store into a file (`VM_SHARED` with
+/// `VM_MAYWRITE`).
+#[derive(Default)]
+struct Writers {
+    /// How many: what `F_SEAL_WRITE` waits for to be none.
+    count: usize,
+    /// While there are any, the file their stores are written back to
+    /// (unless the pages are the file).
+    file: Option<OpenPath>,
 }
 
 #[derive(Default)]
@@ -116,7 +129,8 @@ impl FileObj {
                 pages: BTreeMap::new(),
                 size,
             }),
-            writable_maps: AtomicUsize::new(0),
+            writers: Mutex::default(),
+            stored: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             shrunk_at: AtomicU64::new(0),
             shmem,
@@ -147,7 +161,8 @@ impl FileObj {
             phys,
             fa,
             inner: Mutex::new(Inner { pages, size: len }),
-            writable_maps: AtomicUsize::new(0),
+            writers: Mutex::default(),
+            stored: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             shrunk_at: AtomicU64::new(0),
             shmem: true,
@@ -762,7 +777,27 @@ impl FileObj {
     /// How many shared mappings could store into the file.
     #[must_use]
     pub fn writable_maps(&self) -> usize {
-        self.writable_maps.load(Ordering::Acquire)
+        self.writers.lock().unwrap().count
+    }
+
+    /// Note that a shared mapping of the file is writable.
+    pub fn note_stores(&self) {
+        self.stored.store(true, Ordering::Release);
+    }
+
+    /// Whether the pages may hold stores the file doesn't have.
+    #[must_use]
+    pub fn may_hold_stores(&self) -> bool {
+        self.stored.load(Ordering::Acquire) && !self.shmem
+    }
+
+    /// The file to write the pages' stores back to, if they may hold any.
+    #[must_use]
+    pub fn stores_for(&self) -> Option<OpenPath> {
+        if !self.may_hold_stores() {
+            return None;
+        }
+        self.writers.lock().unwrap().file.clone()
     }
 
     /// Whether a mapping could have stored into the pages since they were
@@ -812,14 +847,20 @@ impl Drop for FileObj {
 
 /// A shared mapping that could store into its file, counted in
 /// [`FileObj::writable_maps`] for as long as it lives (a copy — a fork
-/// child's, a split mapping's — counts again).
+/// child's, a split mapping's — counts again). The last one goes after what
+/// its mapping stored was written back.
 #[derive(Debug)]
 pub struct WriteRef(Arc<FileObj>);
 
 impl WriteRef {
     #[must_use]
-    pub fn new(obj: &Arc<FileObj>) -> Self {
-        obj.writable_maps.fetch_add(1, Ordering::AcqRel);
+    pub fn new(obj: &Arc<FileObj>, file: Option<&OpenPath>) -> Self {
+        let mut writers = obj.writers.lock().unwrap();
+        writers.count += 1;
+        if writers.file.is_none() && !obj.shmem {
+            writers.file = file.cloned();
+        }
+        drop(writers);
         obj.mark_dirty();
         Self(Arc::clone(obj))
     }
@@ -827,13 +868,20 @@ impl WriteRef {
 
 impl Clone for WriteRef {
     fn clone(&self) -> Self {
-        Self::new(&self.0)
+        Self::new(&self.0, None)
     }
 }
 
 impl Drop for WriteRef {
     fn drop(&mut self) {
-        self.0.writable_maps.fetch_sub(1, Ordering::AcqRel);
+        let mut writers = self.0.writers.lock().unwrap();
+        writers.count -= 1;
+        if writers.count == 0 {
+            self.0.stored.store(false, Ordering::Release);
+            let file = writers.file.take();
+            drop(writers);
+            drop(file);
+        }
     }
 }
 
@@ -885,7 +933,7 @@ pub(crate) struct FileVma {
 impl FileVma {
     pub(crate) fn new(pages: usize, map: FileMap) -> Self {
         let wref = match &map.obj {
-            Some(obj) if map.shared && map.maywrite => Some(WriteRef::new(obj)),
+            Some(obj) if map.shared && map.maywrite => Some(WriteRef::new(obj, map.file.as_ref())),
             _ => None,
         };
         Self { pages, map, wref }

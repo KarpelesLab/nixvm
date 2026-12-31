@@ -26,8 +26,8 @@
 //! file reads overlay cached pages (a mapping's stores are visible to `read`
 //! before any flush); `truncate` zeroes cached bytes past the new end and
 //! takes the pages past it from every mapping (touching them is `SIGBUS`).
-//! The write-back of writable shared mappings (`munmap`/`msync`/exit)
-//! persists the contents into the backend. When no address space maps a
+//! The write-back of writable shared mappings (`munmap`, `msync`, exit, and
+//! `fsync` and its relatives) persists the contents into the backend. When no address space maps a
 //! file any more, [`Kernel::pc_gc`] drops its pages — except a file that
 //! never changes (a package's, read from a [`PageSource`]), whose pages the
 //! frame pool keeps, bounded and first to be reclaimed, for the next process
@@ -46,7 +46,7 @@ use std::sync::Mutex;
 
 use super::{Kernel, err};
 use crate::abi::errno::Errno;
-use crate::fs::{MountTable, PageSource, PageStore};
+use crate::fs::{MountTable, OpenPath, PageSource, PageStore};
 use crate::vcpu::GuestMemory;
 use crate::vcpu::filemap::FileObj;
 use crate::vcpu::mem::PAGE_SIZE;
@@ -299,6 +299,115 @@ impl Kernel {
         self.pc_after_truncate(vfs, path, len);
         Self::cache_drop(vfs, path, len.div_ceil(PAGE_SIZE), u64::MAX);
         Ok(())
+    }
+
+    /// Write back to `file` those of its pages `[first, last)` in `obj` that
+    /// differ from it: what mappings stored there. (Only those: a file whose
+    /// mapping stored nothing keeps its times, and its holes.)
+    pub(super) fn write_back_obj(
+        &self,
+        vfs: &mut MountTable,
+        file: &OpenPath,
+        obj: &FileObj,
+        first: u64,
+        last: u64,
+    ) {
+        if !obj.may_hold_stores() {
+            return;
+        }
+        // Don't grow the file past its real size (the mapping is page-
+        // rounded, but the file was `ftruncate`d to the exact length).
+        let Some(attrs) = vfs.stat_open(file) else {
+            return;
+        };
+        let size = attrs.size.min(obj.size());
+        let last = last.min(size.div_ceil(PAGE_SIZE));
+        // A megabyte at a time: the mapping is as large as the file, and a
+        // copy of all of it was as much host memory again.
+        const PIECE: u64 = (1 << 20) / PAGE_SIZE;
+        let ps = PAGE_SIZE as usize;
+        let (mut now, mut was) = (Vec::new(), Vec::new());
+        let mut wrote = false;
+        let mut at = first;
+        // (The pages the file has in memory: no other was stored to.)
+        'file: while at < last {
+            let stop = (at + PIECE).min(last);
+            let held = obj.held_in(at, stop);
+            at = stop;
+            for run in held.chunk_by(|a, b| a + 1 == *b) {
+                let off = run[0] * PAGE_SIZE;
+                let n = (run.len() as u64 * PAGE_SIZE).min(size - off) as usize;
+                now.resize(n, 0);
+                obj.overlay(off, &mut now);
+                was.resize(n, 0);
+                let mut got = 0;
+                while got < n {
+                    match vfs.read_open(file, off + got as u64, &mut was[got..]) {
+                        Ok(k) if k > 0 => got += k,
+                        _ => break,
+                    }
+                }
+                // (What couldn't be read is written.)
+                let differs = |p: usize| {
+                    let end = ((p + 1) * ps).min(n);
+                    end > got || now[p * ps..end] != was[p * ps..end]
+                };
+                let pages = n.div_ceil(ps);
+                let mut p = 0;
+                while p < pages {
+                    if !differs(p) {
+                        p += 1;
+                        continue;
+                    }
+                    let from = p * ps;
+                    while p < pages && differs(p) {
+                        p += 1;
+                    }
+                    let data = &now[from..(p * ps).min(n)];
+                    if vfs.write_open(file, off + from as u64, data).is_err() {
+                        break 'file;
+                    }
+                    wrote = true;
+                }
+            }
+        }
+        if wrote {
+            // (Stores through a mapping are told to no watcher.)
+            self.fsn_quiet(vfs, &file.get());
+        }
+    }
+
+    /// Write back what mappings stored in the bytes `[off, end)` of the file
+    /// at `path`, for a call that is to see it in the file (`fsync`).
+    pub(super) fn write_back_stores(
+        &self,
+        vfs: &mut MountTable,
+        path: &OpenPath,
+        off: u64,
+        end: u64,
+    ) {
+        if let Some(obj) = self.cached(vfs, &path.get())
+            && obj.may_hold_stores()
+        {
+            let last = end.div_ceil(PAGE_SIZE);
+            self.write_back_obj(vfs, path, &obj, off / PAGE_SIZE, last);
+        }
+    }
+
+    /// [`Self::write_back_stores`] of every file mapped, or of those on the
+    /// filesystem that is device `dev`.
+    pub(super) fn write_back_all_stores(&self, vfs: &mut MountTable, dev: Option<u64>) {
+        let stored: Vec<_> = {
+            let pc = self.page_cache.lock().unwrap();
+            let files = pc.files.iter();
+            files
+                .filter(|(key, _)| dev.is_none_or(|dev| key.0 == dev))
+                .filter_map(|(_, obj)| Some((obj.stores_for()?, Arc::clone(obj))))
+                .collect()
+        };
+        for (file, obj) in stored {
+            self.write_back_obj(vfs, &file, &obj, 0, u64::MAX);
+        }
     }
 
     /// The pages of the file at `path`, as mappings map them: a

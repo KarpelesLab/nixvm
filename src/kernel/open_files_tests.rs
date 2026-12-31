@@ -396,3 +396,63 @@ fn an_unnamed_file_has_no_links() {
         assert!(vm.k.orphans.lock().unwrap().is_empty(), "{fs}");
     });
 }
+
+/// What was stored through a shared mapping is in the file (not only in the
+/// pages every reader is shown) after each call that syncs it, the mapping
+/// still there.
+#[test]
+fn every_sync_writes_the_stores_of_a_mapping_back() {
+    let page = PAGE_SIZE;
+    on_each(|fs, vm| {
+        let fd = vm.open("/m/real/f", O_RDWR);
+        vm.ok(Sysno::Ftruncate, [fd, 3 * page, 0, 0, 0, 0]);
+        let other = vm.open("/m/real/g", 0);
+        put_str(&mut vm.mem, OLD, "/m/real");
+        let dir = vm.ok(Sysno::Openat, [CWD, OLD, 0o40_000, 0, 0, 0]);
+        let at = vm.map(fd, 3 * page);
+        let held = |vm: &mut Vm, i: u64| {
+            let mut b = [0; 1];
+            let mut vfs = vm.k.vfs.lock().unwrap();
+            vfs.read_at("/m/real/f", i * page, &mut b).unwrap();
+            b[0]
+        };
+        let store = |vm: &mut Vm, c: u8| {
+            for i in 0..3 {
+                vm.mem.write(at + i * page, &[c]).unwrap();
+            }
+        };
+        const WRITE: u64 = 2;
+        for (c, call, args) in [
+            (b'1', Sysno::Fsync, [fd, 0, 0, 0]),
+            (b'2', Sysno::Fdatasync, [fd, 0, 0, 0]),
+            (b'3', Sysno::Syncfs, [other, 0, 0, 0]),
+            (b'4', Sysno::Syncfs, [dir, 0, 0, 0]),
+            (b'5', Sysno::Sync, [0; 4]),
+            (b'6', Sysno::SyncFileRange, [fd, 0, 0, WRITE]),
+        ] {
+            store(vm, c);
+            // Of another file it says nothing.
+            vm.ok(Sysno::Fsync, [other, 0, 0, 0, 0, 0]);
+            assert_ne!(held(vm, 1), c, "{fs}: {call:?}: before");
+            vm.ok(call, [args[0], args[1], args[2], args[3], 0, 0]);
+            for i in 0..3 {
+                assert_eq!(held(vm, i), c, "{fs}: {call:?}: page {i}");
+            }
+        }
+        // Of the range alone, and nothing that only waits.
+        store(vm, b'7');
+        vm.ok(Sysno::SyncFileRange, [fd, 0, 0, 1, 0, 0]);
+        assert_eq!(held(vm, 1), b'6', "{fs}");
+        vm.ok(Sysno::SyncFileRange, [fd, page, page, WRITE, 0, 0]);
+        assert_eq!([0, 1, 2].map(|i| held(vm, i)), *b"676", "{fs}");
+        // Made writable only later, and unwritable before the call.
+        vm.ok(Sysno::Munmap, [at, 3 * page, 0, 0, 0, 0]);
+        let at = vm.ok(Sysno::Mmap, [0, page, 1, MAP_SHARED, fd, 0]);
+        vm.ok(Sysno::Mprotect, [at, page, 3, 0, 0, 0]);
+        vm.mem.write(at, b"8").unwrap();
+        vm.ok(Sysno::Mprotect, [at, page, 1, 0, 0, 0]);
+        vm.ok(Sysno::Fsync, [fd, 0, 0, 0, 0, 0]);
+        assert_eq!(held(vm, 0), b'8', "{fs}: mprotect");
+        vm.ok(Sysno::Munmap, [at, page, 0, 0, 0, 0]);
+    });
+}

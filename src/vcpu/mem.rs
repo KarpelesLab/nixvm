@@ -1823,6 +1823,12 @@ impl GuestMemory {
         self.file_backed.fill(first, last + 1, !map.shared);
         let pages = last + 1 - first;
         let obj = map.obj.clone();
+        if let Some(obj) = obj
+            .as_ref()
+            .filter(|_| map.shared && prot.contains(Prot::WRITE))
+        {
+            obj.note_stores();
+        }
         let pgoff = map.pgoff;
         self.files.insert(first, FileVma::new(pages, map));
         let Some(obj) = obj else {
@@ -2852,6 +2858,14 @@ impl GuestMemory {
         // touched of it. A page at a time it cost the host seconds, and a
         // chunk of the table for every 16 MiB of the range.
         self.prot.fill(first, end, prot);
+        if prot.contains(Prot::WRITE) {
+            let maps = self.files.range(..end).rev();
+            for (_, v) in maps.take_while(|(s, v)| *s + v.pages > first) {
+                if let Some(obj) = v.map.obj.as_ref().filter(|_| v.map.shared) {
+                    obj.note_stores();
+                }
+            }
+        }
         let fa = lock_fa(&self.fa, self.memcg);
         let leaves = self
             .space
