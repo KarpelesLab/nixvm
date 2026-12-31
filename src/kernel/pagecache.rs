@@ -301,7 +301,7 @@ impl Kernel {
         Ok(())
     }
 
-    /// The mount path and inode used for open-file pins and serialized locks.
+    /// The mount path and inode used for serialized locks.
     pub(super) fn path_key(vfs: &mut MountTable, path: &str) -> Option<(String, u64)> {
         let ino = vfs.stat(path)?.inode;
         Some((vfs.mount_point_of(path)?, ino))
@@ -387,13 +387,12 @@ impl Kernel {
         obj.has_source().then_some(obj)
     }
 
-    /// Fill the page cache's pages `[first, first + n)` of the (non
-    /// shared-memory) file at `path` from the file, where they're inside it
-    /// and not cached yet: what a mapping of them is about to map.
+    /// Fill the page cache's pages `[first, first + n)` of a (non
+    /// shared-memory) file from the file, which `read` reads, where they're
+    /// inside it and not cached yet: what a mapping of them is about to map.
     pub(super) fn pc_populate(
-        vfs: &mut MountTable,
+        read: &mut dyn FnMut(u64, &mut [u8]) -> std::io::Result<usize>,
         obj: &FileObj,
-        path: &str,
         first: u64,
         n: u64,
         memcg: u16,
@@ -424,7 +423,7 @@ impl Kernel {
             buf.resize(run as usize * ps, 0);
             let mut got = 0;
             while got < buf.len() {
-                match vfs.read_at(path, idx * PAGE_SIZE + got as u64, &mut buf[got..]) {
+                match read(idx * PAGE_SIZE + got as u64, &mut buf[got..]) {
                     Ok(k) if k > 0 => got += k,
                     _ => break,
                 }
@@ -490,7 +489,8 @@ impl Kernel {
         let first = off / PAGE_SIZE;
         let pages = end.div_ceil(PAGE_SIZE) - first;
         let memcg = IoTask::memcg();
-        let _ = Self::pc_populate(vfs, &obj, path, first, pages, memcg);
+        let mut read = |off, buf: &mut [u8]| vfs.read_at(path, off, buf);
+        let _ = Self::pc_populate(&mut read, &obj, first, pages, memcg);
     }
 
     /// After `path` was truncated to `len`: cached bytes past the new end read

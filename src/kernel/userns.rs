@@ -670,8 +670,8 @@ impl Kernel {
         };
         let rest = {
             let mut vfs = self.vfs_for(cx);
-            let rest = vfs.proc_path(path)?.to_owned();
-            if let Err(e) = vfs.check_write(path) {
+            let rest = vfs.proc_path(&path.get())?.to_owned();
+            if let Err(e) = vfs.check_write(&path.get()) {
                 return Some(super::io_errno(&e));
             }
             rest

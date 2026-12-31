@@ -371,13 +371,13 @@ impl Kernel {
             None => return Err(Errno::EBADF),
         };
         let mut vfs = self.vfs_for(cx);
-        let attrs = vfs.stat(&path).ok_or(Errno::ENOENT)?;
+        let attrs = vfs.stat(&path.get()).ok_or(Errno::ENOENT)?;
         let obj = self
-            .file_obj(&mut vfs, mem, &path)
+            .file_obj(&mut vfs, mem, &path.get())
             .map_err(|e| Errno((-e) as i32))?;
-        let source = vfs.page_source(&path);
+        let source = vfs.page_source(&path.get());
         drop(vfs);
-        let name: Arc<str> = Arc::from(path.as_str());
+        let name: Arc<str> = path.get();
         let mut out = Vec::new();
         for m in these {
             if m.size == 0 || m.address % PAGE_SIZE != 0 || m.file_offset % PAGE_SIZE != 0 {
@@ -508,6 +508,7 @@ impl Kernel {
                         name: Arc::clone(name),
                         dev: *dev,
                         ino: *ino,
+                        file: None,
                     };
                     mem.map_file(m.addr, m.len, m.prot, map)
                         .map_err(|_| Errno::ENOMEM)?;

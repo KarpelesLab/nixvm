@@ -224,7 +224,7 @@ impl Kernel {
         };
         // Both on one filesystem, or EXDEV; then `generic_file_rw_checks`.
         let dev = |vfs: &mut MountTable, f: &Fd| match f {
-            Fd::File { path, .. } | Fd::Dir { path, .. } => vfs.stat(path).map(|a| a.dev),
+            Fd::File { path, .. } | Fd::Dir { path, .. } => vfs.stat(&path.get()).map(|a| a.dev),
             _ => None,
         };
         let (from, to) = (dev(vfs, src), dev(vfs, dst));

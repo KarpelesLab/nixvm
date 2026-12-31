@@ -372,7 +372,7 @@ impl Kernel {
         if self.locks.lock().unwrap().is_empty() {
             return;
         }
-        let key = Self::lock_key(vfs, path);
+        let key = Self::lock_key(vfs, &path.get());
         let tgid = cx.cur.tgid;
         let last = offset.refs() == 1;
         let ofd = offset.id();
@@ -591,7 +591,7 @@ impl Kernel {
                     let append = offset.append() != (arg & O_APPEND != 0);
                     let noatime = arg & super::fileattr::O_NOATIME != 0 && !offset.noatime();
                     if (append || noatime)
-                        && let Some(a) = self.vfs_for(cx).stat(path)
+                        && let Some(a) = self.vfs_for(cx).stat(&path.get())
                         && ((append && a.flags & crate::fs::flags::APPEND != 0)
                             || (noatime && !self.owns(cx, &a)))
                     {
@@ -779,14 +779,14 @@ impl Kernel {
         // F_SEAL_WRITE can't go on while a shared mapping could still write
         // (`EBUSY`), as Linux's `mapping_deny_writable`.
         let mapped_writable =
-            add && arg as u32 & F_SEAL_WRITE != 0 && self.seals_of(path).is_some() && {
+            add && arg as u32 & F_SEAL_WRITE != 0 && self.seals_of(&path.get()).is_some() && {
                 let mut vfs = self.vfs_for(cx);
-                vfs.page_id(path)
+                vfs.page_id(&path.get())
                     .and_then(|id| self.shm.obj(id))
                     .is_some_and(|o| o.writable_maps() > 0)
             };
         let mut l = self.locks.lock().unwrap();
-        let Some(cur) = l.seals.get(path).copied() else {
+        let Some(cur) = l.seals.get(&*path.get()).copied() else {
             return err(Errno::EINVAL);
         };
         if !add {
@@ -813,7 +813,7 @@ impl Kernel {
         if mapped_writable && cur & F_SEAL_WRITE == 0 {
             return err(Errno::EBUSY);
         }
-        l.seals.insert(path.clone(), cur | new);
+        l.seals.insert(path.to_string(), cur | new);
         0
     }
 
@@ -851,8 +851,8 @@ impl Kernel {
         };
         let (key, size) = {
             let mut vfs = self.vfs_for(cx);
-            let size = vfs.stat(path).map_or(0, |a| a.size);
-            (Self::lock_key(&mut vfs, path), size)
+            let size = vfs.stat(&path.get()).map_or(0, |a| a.size);
+            (Self::lock_key(&mut vfs, &path.get()), size)
         };
         let Some(key) = key else {
             return err(Errno::EBADF);
@@ -944,7 +944,7 @@ impl Kernel {
         };
         let key = {
             let mut vfs = self.vfs_for(cx);
-            Self::lock_key(&mut vfs, path)
+            Self::lock_key(&mut vfs, &path.get())
         };
         let Some(key) = key else {
             return err(Errno::EBADF);

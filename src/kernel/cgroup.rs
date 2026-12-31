@@ -323,8 +323,8 @@ impl Kernel {
             return None;
         };
         let mut vfs = self.vfs_for(cx);
-        let at = vfs.cgroup_at(path)?;
-        vfs.check_write(path).ok()?;
+        let at = vfs.cgroup_at(&path.get())?;
+        vfs.check_write(&path.get()).ok()?;
         Some((at.1, at.2?))
     }
 
@@ -346,11 +346,12 @@ impl Kernel {
             _ => return Err(err(Errno::EBADF)),
         };
         let mut vfs = self.vfs_for(cx);
-        let Some((_, node, None)) = vfs.cgroup_at(&path) else {
+        let Some((_, node, None)) = vfs.cgroup_at(&path.get()) else {
             return Err(err(Errno::EBADF));
         };
         if write {
-            vfs.check_write(&path).map_err(|e| super::io_errno(&e))?;
+            vfs.check_write(&path.get())
+                .map_err(|e| super::io_errno(&e))?;
         }
         Ok(node)
     }

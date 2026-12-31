@@ -161,6 +161,7 @@ impl Kernel {
             // a guest that resizes buffers in a loop.
             let tail = old_addr + new_size;
             let freed = old_size - new_size;
+            self.write_back(cx, (tail, tail + freed), mem);
             let _ = mem.unmap(tail, freed);
             sh.arena(cx).free_range(tail, freed);
             return old_addr as i64;
@@ -227,14 +228,12 @@ impl Kernel {
             map.pgoff = idx + 1;
             if !obj.is_shmem() {
                 let mut vfs = self.vfs_for(cx);
-                Self::pc_populate(
-                    &mut vfs,
-                    &obj,
-                    &obj.origin(),
-                    map.pgoff,
-                    len / PAGE_SIZE,
-                    cx.cur.memcg,
-                )?;
+                let mut read = |off, buf: &mut [u8]| match &map.file {
+                    Some(file) => vfs.read_open(file, off, buf),
+                    None => vfs.read_at(&obj.origin(), off, buf),
+                };
+                let pages = len / PAGE_SIZE;
+                Self::pc_populate(&mut read, &obj, map.pgoff, pages, cx.cur.memcg)?;
             }
             return mem
                 .map_file(at, len, prot, map)
@@ -252,8 +251,8 @@ impl Kernel {
     /// the pages keep their frames (shared ones keep sharing, private ones
     /// move without a copy) and file mappings their files, growing as
     /// [`Self::mremap_extend`] does; then the source is unmapped (or,
-    /// `dontunmap`, left mapped and empty). Keeps a writable shared file
-    /// mapping's write-back pointed at its new home.
+    /// `dontunmap`, left mapped and empty). What this unmaps of shared file
+    /// mappings is written back first.
     #[allow(clippy::too_many_arguments)]
     fn mremap_move(
         &self,
@@ -267,7 +266,9 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Result<(), i64> {
         let keep = old_size.min(new_size);
+        self.write_back(cx, (new, new + new_size), mem);
         if old_size > keep {
+            self.write_back(cx, (old + keep, old + old_size), mem);
             // A shrinking move leaves the tail behind, unmapped.
             let _ = mem.unmap(old + keep, old_size - keep);
         }
@@ -275,12 +276,6 @@ impl Kernel {
             .map_err(|_| err(Errno::ENOMEM))?;
         if new_size > keep {
             self.mremap_extend(cx, new + keep, new_size - keep, prot, mem)?;
-        }
-        for m in cx.cur.shared_maps.lock().iter_mut() {
-            if m.base == old {
-                m.base = new;
-                m.len = m.len.min(new_size);
-            }
         }
         Ok(())
     }
@@ -880,6 +875,7 @@ mod tests {
             name: "/memfd:sealed (deleted)".into(),
             dev: 1,
             ino: 9,
+            file: None,
         };
         let prot = if maywrite { Prot::rw() } else { Prot::READ };
         mem.map_file(at, pages * PAGE, prot, map).unwrap();

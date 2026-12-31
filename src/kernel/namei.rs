@@ -245,7 +245,7 @@ impl Kernel {
             cx.cur.cwd.clone()
         } else {
             match cx.cur.fds.get(dirfd as i32) {
-                Some(Fd::Dir { path, .. }) => path.clone(),
+                Some(Fd::Dir { path, .. }) => path.to_string(),
                 Some(_) => return Err(err(Errno::ENOTDIR)),
                 None => return Err(err(Errno::EBADF)),
             }
@@ -404,7 +404,9 @@ impl Kernel {
             if let Some(n) = own_fd {
                 let (path, node) = match cx.cur.fds.get(n) {
                     Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => {
-                        (path.clone(), vfs.stat(path))
+                        let path = path.to_string();
+                        let node = vfs.stat(&path);
+                        (path, node)
                     }
                     Some(_) if last => {
                         return Ok(Opening {
@@ -545,7 +547,7 @@ mod tests {
                 return Err(fd);
             }
             match self.cx.cur.fds.get(fd as i32) {
-                Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Ok(path.clone()),
+                Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Ok(path.to_string()),
                 _ => panic!("no file at {fd}"),
             }
         }

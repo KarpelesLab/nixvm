@@ -87,7 +87,13 @@ pub(super) fn capture(
         return Ok(());
     }
     let mut vfs = k.vfs.lock().unwrap();
-    let hidden: Vec<String> = k.orphans.lock().unwrap().iter().cloned().collect();
+    let hidden: Vec<String> = k
+        .orphans
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|o| o.file.to_string())
+        .collect();
     for file in &cap.files {
         // (Nothing is looked up with the instance's lock held.)
         let Some((mut image, watches)) = file.with(|g| {

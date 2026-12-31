@@ -134,7 +134,7 @@ impl Kernel {
         let from_fd = |fd: i32| -> Result<Node, i64> {
             match cx.cur.fds.get(fd) {
                 Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Ok(Node::Path(
-                    path.clone(),
+                    path.to_string(),
                     NodeKind::File, // refined by the stat below
                 )),
                 Some(_) => Ok(Node::Anon),

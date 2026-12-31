@@ -27,6 +27,7 @@
 use std::sync::{Arc, Weak};
 
 use super::task::{KERN_INVALID_ADDRESS, KERN_NOT_SUPPORTED, KERN_PROTECTION_FAILURE};
+use crate::fs::OpenPath;
 use crate::vcpu::filemap::{FileMap, FileObj};
 use crate::vcpu::mem::PAGE_SIZE;
 use crate::vcpu::{GuestMemory, Prot};
@@ -57,6 +58,8 @@ pub(super) struct Piece {
     name: Arc<str>,
     dev: u64,
     ino: u64,
+    /// The file it's written back to, if it's of one.
+    file: Option<OpenPath>,
     /// It was the source's private memory until now.
     #[cfg(test)]
     fresh: bool,
@@ -314,6 +317,7 @@ pub(super) fn share_out(
                 name: map.name,
                 dev: map.dev,
                 ino: map.ino,
+                file: map.file,
                 #[cfg(test)]
                 fresh: false,
             }),
@@ -351,6 +355,7 @@ pub(super) fn share_out(
                         name: Arc::clone(&name),
                         dev,
                         ino: number,
+                        file: None,
                         #[cfg(test)]
                         fresh: true,
                     };
@@ -416,6 +421,7 @@ impl Piece {
             name: Arc::clone(&self.name),
             dev: self.dev,
             ino: self.ino,
+            file: self.file.clone(),
         }
     }
 }

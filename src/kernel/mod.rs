@@ -15,7 +15,7 @@
 //! later (we simply don't advance the guest PC), which the interpreter turns
 //! back into the same syscall on the next slice.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -63,6 +63,8 @@ pub mod notice;
 mod ns;
 #[cfg(all(nixvm_linux, target_arch = "x86_64"))]
 mod nvidia;
+#[cfg(test)]
+mod open_files_tests;
 mod orphan;
 mod pagecache;
 pub(crate) mod path;
@@ -581,13 +583,6 @@ struct ProcInfo {
     /// about it changes, until thawed. A pending `SIGKILL` still runs it, to
     /// die. See [`ProcInfo::held`].
     frozen: bool,
-    /// Writable file-backed `MAP_SHARED` mappings, flushed back to their file
-    /// on `munmap`/`msync`/exit. This is how `apk` (and `install`, `cp
-    /// --sparse`, …) writes large extracted files: create → `ftruncate` →
-    /// `mmap(MAP_SHARED, PROT_WRITE)` → memcpy → `munmap`. Without write-back
-    /// the file stays zero-filled at the right size. They belong to the
-    /// address space: every task sharing it (`CLONE_VM`) shares the list.
-    shared_maps: SharedMaps,
     /// Absolute wall-clock deadline (ns since the UNIX epoch) at which a timed
     /// wait (`poll`/`ppoll`/`epoll_pwait` with a finite timeout) gives up and
     /// returns 0. `None` when the task holds no timed wait. Set on the first
@@ -818,37 +813,6 @@ struct FsCtx {
     root: String,
 }
 
-/// A writable file-backed `MAP_SHARED` region awaiting flush-back.
-#[derive(Clone, Debug)]
-struct SharedMap {
-    base: u64,
-    len: u64,
-    path: String,
-    offset: u64,
-}
-
-/// An address space's [`SharedMap`]s, shared by the tasks that share the
-/// address space: a thread may `munmap` or `msync` what another mapped (Go's
-/// linker maps its output on one thread and unmaps it on another), and the
-/// write-back must find it. A leaf lock: nothing is taken while holding it.
-#[derive(Clone, Debug, Default)]
-struct SharedMaps(Arc<Mutex<Vec<SharedMap>>>);
-
-impl SharedMaps {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<SharedMap>> {
-        self.0.lock().unwrap()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.lock().is_empty()
-    }
-
-    /// The same mappings, for a new address space (a fork child's).
-    fn private_copy(&self) -> Self {
-        Self(Arc::new(Mutex::new(self.lock().clone())))
-    }
-}
-
 impl Default for ProcInfo {
     fn default() -> Self {
         Self {
@@ -893,7 +857,6 @@ impl Default for ProcInfo {
             sid: 0,
             parked: false,
             frozen: false,
-            shared_maps: SharedMaps::default(),
             wake_deadline: None,
             cpu_sleep: None,
             blocked_step: false,
@@ -2557,9 +2520,9 @@ pub struct Kernel {
     /// The contents of shared-memory files: memfds and `/dev/shm` (see
     /// [`pagecache::ShmStore`]). Its locks are leaves too.
     shm: Arc<pagecache::ShmStore>,
-    /// Open-but-unlinked files, by their hidden path (see [`orphan`]). A leaf
-    /// lock; the counter mints the hidden names.
-    orphans: Mutex<BTreeSet<String>>,
+    /// Open-but-unlinked files (see [`orphan`]). A leaf lock taken after
+    /// `vfs`; the counter mints the hidden names.
+    orphans: Mutex<Vec<orphan::Orphan>>,
     orphan_seq: AtomicU64,
     /// Darwin's shared regions: the dyld shared cache as the first Darwin
     /// process mapped it, for the others to map too (see `darwin`) — one
@@ -2581,9 +2544,6 @@ pub struct Kernel {
     /// Who watches which filesystem nodes for changes (inotify,
     /// `EVFILT_VNODE`), and what they were told. Its lock is a leaf.
     fsnotify: Arc<fsnotify::FsNotify>,
-    /// Which files some open file description is of (see
-    /// [`orphan::OpenPin`]), by identity. A leaf lock.
-    open_pins: Mutex<BTreeMap<(String, u64), std::sync::Weak<orphan::OpenPin>>>,
     /// Record/OFD/`flock` locks and memfd seals (see [`fcntl`]). A leaf lock.
     locks: Mutex<fcntl::FileLocks>,
     /// Snapshot requests, and whether a scheduler runs the machine (see
@@ -3355,7 +3315,7 @@ impl Kernel {
             unsupported_sub: Mutex::new(BTreeMap::new()),
             page_cache: Mutex::new(pagecache::PageCache::default()),
             shm,
-            orphans: Mutex::new(BTreeSet::new()),
+            orphans: Mutex::new(Vec::new()),
             orphan_seq: AtomicU64::new(0),
             #[cfg(feature = "darwin")]
             darwin_region: Mutex::new([None, None]),
@@ -3366,7 +3326,6 @@ impl Kernel {
             #[cfg(feature = "darwin")]
             darwin_bootstrap: std::sync::OnceLock::new(),
             fsnotify,
-            open_pins: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(fcntl::FileLocks::default()),
             snap,
             attached: attached::Sessions::default(),
@@ -5781,7 +5740,7 @@ impl Kernel {
 
     /// The kernel's own locks, each with its name: what a panicking CPU
     /// thread may have left poisoned ([`Self::clear_poison`]).
-    fn own_locks(&self) -> [(&'static str, &dyn Poisonable); 20] {
+    fn own_locks(&self) -> [(&'static str, &dyn Poisonable); 19] {
         [
             ("pids", &*self.pids),
             ("users", &*self.users),
@@ -5801,7 +5760,6 @@ impl Kernel {
             ("unsupported_sub", &self.unsupported_sub),
             ("page_cache", &self.page_cache),
             ("orphans", &self.orphans),
-            ("open_pins", &self.open_pins),
             ("locks", &self.locks),
         ]
     }
@@ -6636,17 +6594,18 @@ impl Kernel {
                 let mut vfs = self.vfs_for(cx);
                 self.dispatch_vfs(&mut vfs, cx, sys, args, mem)
             }
-            // Namespace changes: sh THEN vfs, so an unlink/rename can see every
-            // task's descriptors and keep open files alive (see `orphan.rs`).
+            // Namespace changes: sh THEN vfs, so that no last `close` (which
+            // holds sh) comes between an unlink or rename finding the file
+            // open and keeping it: nobody would reap it (see `orphan.rs`).
             Sysno::Unlinkat
             | Sysno::Unlink
             | Sysno::Rmdir
             | Sysno::Renameat
             | Sysno::Renameat2
             | Sysno::Rename => {
-                let mut sh = self.shared.lock().unwrap();
+                let _sh = self.shared.lock().unwrap();
                 let mut vfs = self.vfs_for(cx);
-                self.dispatch_namespace(&mut sh, &mut vfs, cx, sys, args, mem)
+                self.dispatch_namespace(&mut vfs, cx, sys, args, mem)
             }
             // net-only: the pure socket syscalls, holding ONLY `net` (the last
             // lock) via `dispatch_net` — no sh, no vfs may be taken below it.
@@ -6690,6 +6649,7 @@ impl Kernel {
                 };
                 let mut net = self.net.lock().unwrap();
                 cx.dontwait = false;
+                let had = cx.cur.fds.len();
                 let ret = self.dispatch_net(&mut net, cx, sys, args, mem);
                 cx.dontwait = false;
                 cx.unix_identity = None;
@@ -6713,10 +6673,15 @@ impl Kernel {
                     }
                     _ => None,
                 };
-                match direction {
+                let ret = match direction {
                     Some(d) => self.apply_sock_timeout(&net, cx, args[0], d, ret),
                     None => ret,
+                };
+                drop(net);
+                if matches!(sys, Sysno::Recvmsg | Sysno::Recvmmsg) && cx.cur.fds.len() > had {
+                    self.adopt_open_files(cx);
                 }
+                ret
             }
             // pipes-only: `pipe2` just allocates a fresh pipe, holding ONLY
             // `pipes` (the innermost/last lock) — no sh, no vfs, no net.
@@ -7099,7 +7064,7 @@ impl Kernel {
                 mem,
             ),
             Sysno::Access => self.sys_faccessat(vfs, cx, AT_FDCWD, args[0], args[1], 0, mem),
-            Sysno::Msync => self.sys_msync(vfs, cx, args[0], args[1], args[2], mem),
+            Sysno::Msync => self.sys_msync(vfs, args[0], args[1], args[2], mem),
             Sysno::Mount => self.sys_mount(vfs, cx, args, mem, None),
             Sysno::MountSetattr => self.sys_mount_setattr(vfs, cx, args, mem),
             // Extended attributes: the path / no-follow / fd / *at spellings all
@@ -7154,11 +7119,10 @@ impl Kernel {
     }
 
     /// The namespace-changing file syscalls (`unlink`/`rmdir`/`rename` and
-    /// their `*at` forms), called with `sh` then `vfs` held: they consult every
-    /// task's descriptor table to keep open files reachable (see `orphan.rs`).
+    /// their `*at` forms), called with `sh` and `vfs` held, which keep open
+    /// files reachable (see `orphan.rs`).
     fn dispatch_namespace(
         &self,
-        sh: &mut Shared,
         vfs: &mut MountTable,
         cx: &mut ServiceCtx,
         sys: Sysno,
@@ -7167,20 +7131,13 @@ impl Kernel {
     ) -> i64 {
         const AT_REMOVEDIR: u64 = 0x200;
         match sys {
-            Sysno::Unlinkat => self.sys_unlink_keep_open(
-                sh,
-                vfs,
-                cx,
-                i64::from(args[0] as i32),
-                args[1],
-                args[2],
-                mem,
-            ),
-            Sysno::Unlink => self.sys_unlink_keep_open(sh, vfs, cx, AT_FDCWD, args[0], 0, mem),
+            Sysno::Unlinkat => {
+                self.sys_unlink_keep_open(vfs, cx, i64::from(args[0] as i32), args[1], args[2], mem)
+            }
+            Sysno::Unlink => self.sys_unlink_keep_open(vfs, cx, AT_FDCWD, args[0], 0, mem),
             Sysno::Rmdir => self.sys_unlinkat(vfs, cx, AT_FDCWD, args[0], AT_REMOVEDIR, mem),
             // renameat has no flags; renameat2's flags are arg 4.
             Sysno::Renameat | Sysno::Renameat2 => self.sys_rename_keep_open(
-                sh,
                 vfs,
                 cx,
                 i64::from(args[0] as i32),
@@ -7191,7 +7148,7 @@ impl Kernel {
                 mem,
             ),
             Sysno::Rename => {
-                self.sys_rename_keep_open(sh, vfs, cx, AT_FDCWD, args[0], AT_FDCWD, args[1], 0, mem)
+                self.sys_rename_keep_open(vfs, cx, AT_FDCWD, args[0], AT_FDCWD, args[1], 0, mem)
             }
             _ => unreachable!("dispatch_namespace: {sys:?} is not a namespace syscall"),
         }
@@ -7324,7 +7281,7 @@ impl Kernel {
                     self.release_fd_locks(sh, cx, &f);
                     self.fsn_fd_closed_unlocked(cx, &f);
                 }
-                self.reap_orphans_locked(sh, cx);
+                self.reap_orphans_locked(cx);
                 r
             }
             Sysno::CloseRange => self.sys_close_range(sh, cx, args[0], args[1], args[2]),
@@ -7400,7 +7357,7 @@ impl Kernel {
                     #[cfg(all(feature = "fstool", not(target_arch = "wasm32")))]
                     Some(Fd::File { path, .. }) => self
                         .vfs_for(cx)
-                        .with_qcow2(path, crate::fs::FsToolMount::sync)
+                        .with_qcow2(&path.get(), crate::fs::FsToolMount::sync)
                         .and_then(Result::err)
                         .map_or(0, |e| io_errno(&e)),
                     Some(_) => 0,
@@ -7493,7 +7450,7 @@ impl Kernel {
                     // description went with the descriptor.)
                     self.fsn_fd_closed_unlocked(cx, &f);
                 }
-                self.reap_orphans_locked(sh, cx);
+                self.reap_orphans_locked(cx);
                 r
             }
             Sysno::Clone => self.sys_clone(sh, cx, args, vcpu, mem),
@@ -7745,7 +7702,7 @@ impl Kernel {
                     } else {
                         off.saturating_add(len) / 4096
                     };
-                    Self::cache_drop(&mut self.vfs_for(cx), &path, off.div_ceil(4096), end);
+                    Self::cache_drop(&mut self.vfs_for(cx), &path.get(), off.div_ceil(4096), end);
                     0
                 }
                 Some(Fd::File { .. }) if sys == Sysno::Readahead || args[3] <= 5 => 0,
@@ -8148,11 +8105,6 @@ impl Kernel {
         } else {
             sh.next_mm_slot()
         };
-        // Its shared file mappings are the address space's: a thread shares
-        // them, a fork child has copies of its own.
-        if !share_vm {
-            info.shared_maps = info.shared_maps.private_copy();
-        }
 
         info.clear_child_tid = if flags & CLONE_CHILD_CLEARTID != 0 {
             child_tid
@@ -8192,7 +8144,11 @@ impl Kernel {
         if share_files {
             info.files = cx.cur.files;
         } else {
-            let copy = cx.cur.fds.clone();
+            let mut copy = cx.cur.fds.clone();
+            if info.ns.mnt != cx.cur.ns.mnt {
+                let mut vfs = self.vfs.lock().unwrap();
+                copy.rewrite_paths(&mut |p| vfs.open_in(p, info.ns.mnt));
+            }
             let (mut r, mut w, mut socks) = (Vec::new(), Vec::new(), Vec::new());
             let mut ptys = Vec::new();
             for fd in copy.values() {
@@ -8429,7 +8385,7 @@ impl Kernel {
         let from_fd = dirfd as i32 != AT_FDCWD as i32 && !rel.starts_with('/');
         let abs = if rel.is_empty() && flags & AT_EMPTY_PATH != 0 {
             match cx.cur.fds.get(dirfd as i32) {
-                Some(Fd::File { path, .. }) => path.clone(),
+                Some(Fd::File { path, .. }) => path.to_string(),
                 Some(Fd::Dir { .. }) => return err(Errno::EACCES),
                 _ => return err(Errno::EBADF),
             }
@@ -8774,7 +8730,6 @@ impl Kernel {
             self.release_fd_locks_with(sh, cx, vfs, &fd);
             self.fsn_fd_closed(vfs, &fd);
         }
-        self.reap_orphans(sh, cx, vfs);
         // POSIX timers are destroyed by execve (an ITIMER_REAL survives it), as
         // are the per-image registrations: rseq, the robust list, mseal seals
         // and membarrier registrations (they describe the old address space).
@@ -8788,20 +8743,16 @@ impl Kernel {
         sh.membarrier.remove(&mm);
         // execve detaches every SysV shared-memory segment.
         sh.ipc.detach_mm(mm, mem);
-        // Writable shared file mappings die with the old image: flush them to
-        // their files now (their bytes are the source of truth) and forget them,
-        // or the exit-time flush would write whatever the *new* image later
-        // maps at those addresses back over the files.
-        if !cx.cur.shared_maps.is_empty() {
-            self.flush_shared_maps(vfs, cx, (0, 0), false, mem);
-        }
-        // (A vfork parent keeps its own: this task leaves the list.)
-        cx.cur.shared_maps = SharedMaps::default();
+        // Writable shared file mappings die with the old image: write them
+        // back to their files now.
+        self.write_back_maps(vfs, &mem.file_maps_in(0, u64::MAX));
         // Replace the image *in place*: tear down the old page tables (returning
         // their frames to the shared pool) and rebuild within the SAME pool, so
         // the one KVM memslot stays valid and the process just gets a new cr3.
         mem.exec_reset();
         self.pc_gc(mem);
+        // (After the descriptors `FD_CLOEXEC` closed and the mappings.)
+        self.reap_orphans(vfs);
         // An i386 program's vDSO enters the kernel as this CPU does best.
         mem.set_fast32(vcpu.fast_syscall32());
         // Whether the new program is a Darwin one, and the pointer
@@ -9488,7 +9439,7 @@ impl Kernel {
                 }
             }
         }
-        self.reap_orphans_locked(sh, cx);
+        self.reap_orphans_locked(cx);
         0
     }
 
@@ -9656,17 +9607,16 @@ impl Kernel {
             return err(Errno::ENOSPC);
         }
         self.own_new_node(vfs, cx, &path);
-        self.orphans.lock().unwrap().insert(path.clone());
+        self.add_orphan(vfs, &path);
         // MFD_NOEXEC_SEAL implies a sealable memfd with F_SEAL_EXEC set.
         self.memfd_register(
             &path,
             flags & MFD_ALLOW_SEALING != 0,
             flags & MFD_NOEXEC_SEAL != 0,
         );
-        let pin = self.pin_open(vfs, &path);
         let fd = cx.cur.fds.alloc(Fd::File {
-            path,
-            offset: FileOffset::pinned(0, pin),
+            path: vfs.open_path(&path),
+            offset: FileOffset::new(0),
             readable: true,
             writable: true,
         });
@@ -9717,13 +9667,6 @@ impl Kernel {
             d.thread_exited();
         }
         ptimer::exit_timers(sh, cx);
-        // Flush any un-munmap'd writable shared file mappings first. `sh` is
-        // held; scope `vfs` to just the flush (sh→vfs order), dropping it before
-        // the rest of teardown.
-        if !cx.cur.shared_maps.is_empty() {
-            let mut vfs = self.vfs_for(cx);
-            self.flush_shared_maps(&mut vfs, cx, (0, 0), false, mem);
-        }
         let ctid = cx.cur.clear_child_tid;
         let mm = cx.cur.mm;
         if ctid != 0 {
@@ -9754,17 +9697,20 @@ impl Kernel {
                 self.release_fd_locks(sh, cx, &fd);
                 self.fsn_fd_closed_unlocked(cx, &fd);
             }
-            self.reap_orphans_locked(sh, cx);
         }
         // Last task of this address space: return its frames to the shared pool
         // (page tables + private data pages), so a long-lived process tree does
         // not accumulate dead processes' frames. Threads sharing the mm keep it.
+        // Its writable shared file mappings are written back first.
         if !self.has_cowaiter(sh, mm) {
+            self.write_back(cx, (0, u64::MAX), mem);
             sh.ipc.detach_mm(mm, mem);
             mem.retire();
             self.pc_gc(mem);
             sh.mmap_areas[mm].forget();
         }
+        // (Held open by the descriptors, the mappings, or both.)
+        self.reap_orphans_locked(cx);
         // The thread group's last task applies its SEM_UNDO adjustments (and
         // wakes anyone those unblock).
         let tgid = cx.cur.tgid;
@@ -10036,12 +9982,6 @@ impl Kernel {
         cause: ExitCause,
         mem: &mut GuestMemory,
     ) -> i64 {
-        // Flush any un-munmap'd writable shared file mappings first (sh→vfs,
-        // scoped so the tail `sys_exit` can re-acquire vfs without a re-lock).
-        if !cx.cur.shared_maps.is_empty() {
-            let mut vfs = self.vfs_for(cx);
-            self.flush_shared_maps(&mut vfs, cx, (0, 0), false, mem);
-        }
         let tgid = cx.cur.tgid;
         // Zombify every sibling and note the distinct fd-table ids they used.
         // Their `info.fds` are placeholders — the real tables live in
@@ -10364,7 +10304,7 @@ impl Kernel {
         // O_APPEND: every write goes to (the current) end of file, ignoring the
         // fd offset, then the offset lands past what was written.
         let write_off = if cx.cur.fds.is_append(fd as i32) {
-            vfs.stat(&path).map_or(offset, |a| a.size)
+            vfs.stat(&path.get()).map_or(offset, |a| a.size)
         } else {
             offset
         };
@@ -10372,7 +10312,7 @@ impl Kernel {
             Ok(n) => n,
             Err(e) => return e,
         };
-        let n = self.write_file_chunked(vfs, &path, write_off, buf, allowed, mem);
+        let n = self.write_file_chunked(vfs, &path.get(), write_off, buf, allowed, mem);
         if n >= 0 {
             ofs.set(write_off.saturating_add(n as u64));
         }
@@ -10751,7 +10691,7 @@ impl Kernel {
         if !readable {
             return err(Errno::EBADF); // fd opened O_WRONLY
         }
-        let r = self.read_file_chunked(vfs, path, ofs.get(), buf, count, ofs.noatime(), mem);
+        let r = self.read_file_chunked(vfs, &path.get(), ofs.get(), buf, count, ofs.noatime(), mem);
         if r > 0 {
             ofs.add(r as u64);
         }
@@ -11050,7 +10990,7 @@ impl Kernel {
         if !readable {
             return err(Errno::EBADF); // fd opened O_WRONLY
         }
-        self.read_file_chunked(vfs, &path, offset, buf, count, ofs.noatime(), mem)
+        self.read_file_chunked(vfs, &path.get(), offset, buf, count, ofs.noatime(), mem)
     }
 
     /// `pwrite64(fd, buf, count, offset)` — write at `offset` without moving
@@ -11080,7 +11020,7 @@ impl Kernel {
         if !writable {
             return err(Errno::EBADF); // fd opened O_RDONLY
         }
-        self.write_file_chunked(vfs, &path, offset, buf, count, mem)
+        self.write_file_chunked(vfs, &path.get(), offset, buf, count, mem)
     }
 
     /// Write `count` bytes of guest memory at `buf` to `path` at `off`, in
@@ -11225,14 +11165,14 @@ impl Kernel {
         }
         // An append-only file isn't cut, even through a descriptor that
         // appends to it (`do_ftruncate`).
-        if let Some(a) = vfs.stat(&path).filter(|a| a.flags != 0)
+        if let Some(a) = vfs.stat(&path.get()).filter(|a| a.flags != 0)
             && let Err(e) = Self::may_truncate_flagged(&a, false)
         {
             return e;
         }
-        match self.vfs_truncate(vfs, &path, len) {
+        match self.vfs_truncate(vfs, &path.get(), len) {
             Ok(()) => {
-                self.fsn_truncate(vfs, &path);
+                self.fsn_truncate(vfs, &path.get());
                 0
             }
             Err(e) => io_errno(&e),
@@ -11316,7 +11256,7 @@ impl Kernel {
         if mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE) != 0 {
             return err(Errno::EOPNOTSUPP);
         }
-        let attrs = vfs.stat(&path);
+        let attrs = vfs.stat(&path.get());
         // An append-only file is only preallocated, an immutable one not
         // even that (`vfs_fallocate`).
         if let Some(a) = attrs.as_ref().filter(|a| a.flags != 0)
@@ -11333,20 +11273,20 @@ impl Kernel {
             if mode & FALLOC_FL_PUNCH_HOLE != 0 && mode & FALLOC_FL_KEEP_SIZE == 0 {
                 return err(Errno::EINVAL);
             }
-            if self.seal_blocks_write(vfs, &path, offset, 0) {
+            if self.seal_blocks_write(vfs, &path.get(), offset, 0) {
                 return err(Errno::EPERM);
             }
             let zero_end = end.min(cur);
             if zero_end > offset {
-                if let Some(obj) = vfs.page_id(&path).and_then(|id| self.shm.obj(id)) {
+                if let Some(obj) = vfs.page_id(&path.get()).and_then(|id| self.shm.obj(id)) {
                     obj.punch(offset, zero_end - offset);
                 } else {
                     // A hole where the backend can make one (a mapped file's
                     // cached pages are kept in step by writing the zeros).
-                    let punched = if self.pc_is_cached(vfs, &path) {
+                    let punched = if self.pc_is_cached(vfs, &path.get()) {
                         Err(io::Error::from_raw_os_error(95)) // EOPNOTSUPP
                     } else {
-                        vfs.punch_hole(&path, offset, zero_end - offset)
+                        vfs.punch_hole(&path.get(), offset, zero_end - offset)
                     };
                     match punched {
                         Ok(()) => {}
@@ -11360,7 +11300,7 @@ impl Kernel {
                             let mut at = offset;
                             while at < zero_end {
                                 let n = (zero_end - at).min(PIECE) as usize;
-                                if let Err(e) = self.vfs_write(vfs, &path, at, &zeros[..n]) {
+                                if let Err(e) = self.vfs_write(vfs, &path.get(), at, &zeros[..n]) {
                                     return io_errno(&e);
                                 }
                                 at += n as u64;
@@ -11376,7 +11316,7 @@ impl Kernel {
         } else {
             // The backend's memory or disk for the range, where it gives it
             // now (Linux's tmpfs does); elsewhere the size is all there is.
-            match vfs.allocate(&path, offset, len) {
+            match vfs.allocate(&path.get(), offset, len) {
                 Ok(()) => {}
                 Err(e) if e.raw_os_error() == Some(95) => {} // EOPNOTSUPP
                 Err(e) => return io_errno(&e),
@@ -11386,7 +11326,7 @@ impl Kernel {
             }
         }
         // Grow the file to cover the range.
-        match self.vfs_truncate(vfs, &path, end) {
+        match self.vfs_truncate(vfs, &path.get(), end) {
             Ok(()) => 0,
             Err(e) => io_errno(&e),
         }
@@ -11435,13 +11375,14 @@ impl Kernel {
         // Cgroup controls report st_size 0 even while providing data.
         // Read one bounded chunk and let the backend report EOF. BusyBox
         // cat uses sendfile for these, including inside a cgroup namespace.
-        let avail = if vfs.fs_type_at(&path) == Some("cgroup2") {
+        let avail = if vfs.fs_type_at(&path.get()) == Some("cgroup2") {
             8192
         } else {
-            vfs.stat(&path).map_or(0, |a| a.size.saturating_sub(start))
+            vfs.stat(&path.get())
+                .map_or(0, |a| a.size.saturating_sub(start))
         };
         let mut buf = vec![0u8; count.min(avail).min(COPY_CHUNK) as usize];
-        let n = match self.vfs_read(vfs, &path, start, &mut buf, in_ofs.noatime()) {
+        let n = match self.vfs_read(vfs, &path.get(), start, &mut buf, in_ofs.noatime()) {
             Ok(n) => n,
             Err(e) => return io_errno(&e),
         };
@@ -11456,7 +11397,7 @@ impl Kernel {
             Some(Fd::File { offset, .. }) if offset.append() => err(Errno::EINVAL),
             Some(Fd::File { path, offset, .. }) => {
                 let at = offset.get();
-                match self.vfs_write(vfs, &path, at, &buf) {
+                match self.vfs_write(vfs, &path.get(), at, &buf) {
                     Ok(w) => {
                         offset.set(at + w as u64);
                         w as i64
@@ -11569,10 +11510,10 @@ impl Kernel {
         if !in_r || !out_w || out_pos.append() {
             return err(Errno::EBADF);
         }
-        if vfs.fs_type_at(&in_path) == Some("cgroup2") {
+        if vfs.fs_type_at(&in_path.get()) == Some("cgroup2") {
             return err(Errno::EOPNOTSUPP);
         }
-        let (Some(from), Some(to)) = (vfs.stat(&in_path), vfs.stat(&out_path)) else {
+        let (Some(from), Some(to)) = (vfs.stat(&in_path.get()), vfs.stat(&out_path.get())) else {
             return err(Errno::EBADF);
         };
         // Two filesystems: the caller's to copy between.
@@ -11604,12 +11545,12 @@ impl Kernel {
             return err(Errno::EINVAL);
         }
         let mut buf = vec![0u8; count.min(COPY_CHUNK) as usize];
-        let n = match self.vfs_read(vfs, &in_path, in_off, &mut buf, in_pos.noatime()) {
+        let n = match self.vfs_read(vfs, &in_path.get(), in_off, &mut buf, in_pos.noatime()) {
             Ok(n) => n,
             Err(e) => return io_errno(&e),
         };
         buf.truncate(n);
-        let w = match self.vfs_write(vfs, &out_path, out_off, &buf) {
+        let w = match self.vfs_write(vfs, &out_path.get(), out_off, &buf) {
             Ok(w) => w,
             Err(e) => return io_errno(&e),
         };
@@ -11677,7 +11618,7 @@ impl Kernel {
             return Self::create_with_slash(vfs, &new_abs);
         }
         // Naming an unnamed (O_TMPFILE) or unlinked file moves it into place.
-        if let Some(r) = self.link_orphan(vfs, cx, &old_abs, &new_abs) {
+        if let Some(r) = self.link_orphan(vfs, &old_abs, &new_abs) {
             return r;
         }
         let Some(attrs) = vfs.stat(&old_abs) else {
@@ -12478,7 +12419,7 @@ impl Kernel {
             && let Fd::File { path, .. } | Fd::Dir { path, .. } = &f
         {
             // Not held while the filesystem answers (it may download).
-            let handler = self.vfs_for(cx).ioctl_handler(path);
+            let handler = self.vfs_for(cx).ioctl_handler(&path.get());
             if let Some(h) = handler
                 && let Some(r) = fs_ioctl(&*h, req, arg, mem)
             {
@@ -12523,7 +12464,7 @@ impl Kernel {
                     Fd::File { path, .. } | Fd::Dir { path, .. } => path.clone(),
                     _ => return err(Errno::ENOTTY),
                 };
-                self.ioctl_fileattr(&mut self.vfs_for(cx), cx, &path, req, arg, mem)
+                self.ioctl_fileattr(&mut self.vfs_for(cx), cx, &path.get(), req, arg, mem)
             }
             // File-only queries: FIGETBSZ (block size), FIOQSIZE (size) and
             // the inode's generation, which is always 0.
@@ -12535,7 +12476,7 @@ impl Kernel {
                 let out: Vec<u8> = match req {
                     FIGETBSZ => 4096u32.to_le_bytes().to_vec(),
                     FIOQSIZE => {
-                        let size = self.vfs_for(cx).stat(&path).map_or(0, |a| a.size);
+                        let size = self.vfs_for(cx).stat(&path.get()).map_or(0, |a| a.size);
                         size.to_le_bytes().to_vec()
                     }
                     _ => 0u32.to_le_bytes().to_vec(), // GETVERSION
@@ -12919,19 +12860,16 @@ impl Kernel {
             let kind = found.map(|a| a.kind);
             let node = if kind == Some(NodeKind::Dir) {
                 Fd::Dir {
-                    path: abs,
+                    path: vfs.open_path(&abs),
                     pos: 0,
                     open: None,
                 }
             } else {
                 // A symlink that wasn't followed opens as itself: a handle
                 // that `readlinkat(fd, "")` reads and `fstat` sees as the link.
-                let pin = (kind != Some(NodeKind::Symlink))
-                    .then(|| self.pin_open(vfs, &abs))
-                    .flatten();
                 Fd::File {
-                    path: abs,
-                    offset: FileOffset::pinned(0, pin),
+                    path: vfs.open_path(&abs),
+                    offset: FileOffset::new(0),
                     readable: false,
                     writable: false,
                 }
@@ -13096,16 +13034,15 @@ impl Kernel {
         }
         let fd = if attrs.kind == NodeKind::Dir {
             cx.cur.fds.alloc(Fd::Dir {
-                path: abs,
+                path: vfs.open_path(&abs),
                 pos: 0,
                 open: Some(Arc::new(())),
             })
         } else {
-            let pin = self.pin_open(vfs, &abs);
-            let offset = FileOffset::pinned(0, pin);
+            let offset = FileOffset::new(0);
             offset.set_noatime(flags & fileattr::O_NOATIME != 0);
             cx.cur.fds.alloc(Fd::File {
-                path: abs,
+                path: vfs.open_path(&abs),
                 offset,
                 readable: flags & O_ACCMODE != 1, // not O_WRONLY
                 writable: flags & O_ACCMODE != 0, // O_WRONLY or O_RDWR
@@ -13525,7 +13462,7 @@ impl Kernel {
             Some(Fd::File { path, offset, .. }) => (offset.get(), path.clone()),
             _ => return err(Errno::ESPIPE),
         };
-        let size = vfs.stat(&path).map_or(0, |a| a.size);
+        let size = vfs.stat(&path.get()).map_or(0, |a| a.size);
         // SEEK_DATA(3)/SEEK_HOLE(4): where the backend says the next data or
         // hole is (a sparse file's holes; the end of the file is one).
         // `offset >= size` is ENXIO.
@@ -13538,10 +13475,10 @@ impl Kernel {
             let (off, hole) = (offset as u64, whence == SEEK_HOLE);
             // A mapped file's pages may hold stores the backend hasn't seen
             // yet, in what it thinks is a hole: everything is data then.
-            let pos = if self.pc_is_cached(vfs, &path) {
+            let pos = if self.pc_is_cached(vfs, &path.get()) {
                 Ok(if hole { size } else { off })
             } else {
-                vfs.seek_data(&path, off, size, hole)
+                vfs.seek_data(&path.get(), off, size, hole)
             };
             let pos = match pos {
                 Ok(pos) => pos,
@@ -13578,7 +13515,7 @@ impl Kernel {
         statbuf: u64,
         mem: &mut GuestMemory,
     ) -> i64 {
-        match Self::fd_attrs(vfs, cx, fd as i32) {
+        match self.fd_attrs(vfs, cx, fd as i32) {
             Ok(attrs) => write_stat_or_fault(mem, statbuf, &attrs, self.arch),
             Err(e) => e,
         }
@@ -13588,12 +13525,11 @@ impl Kernel {
     /// the node for a file/dir, a synthesized char device/FIFO/socket/mqueue
     /// inode for the anonymous kinds. Shared by `fstat` and the
     /// `AT_EMPTY_PATH` forms of `newfstatat`/`statx`.
-    fn fd_attrs(vfs: &mut MountTable, cx: &ServiceCtx, fd: i32) -> Result<Attrs, i64> {
+    fn fd_attrs(&self, vfs: &mut MountTable, cx: &ServiceCtx, fd: i32) -> Result<Attrs, i64> {
         Ok(match cx.cur.fds.get(fd) {
             Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => {
-                let path = path.clone();
-                match vfs.stat(&path) {
-                    Some(a) => a,
+                match vfs.stat(&path.get()).or_else(|| path.removed()) {
+                    Some(a) => self.seen_links(a),
                     None => return Err(err(Errno::ENOENT)),
                 }
             }
@@ -13758,10 +13694,10 @@ impl Kernel {
                 return Ok((a, Some(cx.cur.cwd.clone())));
             }
             let path = match cx.cur.fds.get(dirfd as i32) {
-                Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Some(path.clone()),
+                Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Some(path.to_string()),
                 _ => None,
             };
-            return Self::fd_attrs(vfs, cx, dirfd as i32).map(|a| (a, path));
+            return self.fd_attrs(vfs, cx, dirfd as i32).map(|a| (a, path));
         }
         // A trailing slash makes the last component a directory to look up,
         // so a symlink there is followed even by lstat (see `lookup_at`):
@@ -13769,7 +13705,7 @@ impl Kernel {
         // `dosdevices/c:/` that way.
         let abs = self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0)?;
         match vfs.stat(&abs) {
-            Some(a) => Ok((a, Some(abs))),
+            Some(a) => Ok((self.seen_links(a), Some(abs))),
             None if self.has_nondir_component(vfs, &abs) => Err(err(Errno::ENOTDIR)),
             None => Err(err(Errno::ENOENT)),
         }
@@ -13818,13 +13754,13 @@ impl Kernel {
             Some(Fd::Dir { path, pos, .. }) => (path.clone(), *pos),
             _ => return err(Errno::ENOTDIR),
         };
-        let entries = match vfs.readdir(&path) {
+        let entries = match vfs.readdir(&path.get()) {
             Ok(e) => e,
             Err(e) => return io_errno(&e),
         };
         // Listing a directory reads it (`iterate_dir`'s `file_accessed`).
         if pos == 0 {
-            vfs.accessed(&path, false);
+            vfs.accessed(&path.get(), false);
         }
         // From where the reader is: a position names an entry by its name
         // (`stat::dir_position`), not by how many came before it, so it
@@ -13921,9 +13857,9 @@ impl Kernel {
             Some(_) => return err(Errno::ENOTDIR),
             None => return err(Errno::EBADF),
         };
-        match vfs.stat(&path) {
+        match vfs.stat(&path.get()) {
             Some(a) if a.kind == NodeKind::Dir => {
-                cx.cur.cwd = path;
+                cx.cur.cwd = path.to_string();
                 0
             }
             _ => err(Errno::ENOTDIR),
@@ -13941,7 +13877,7 @@ impl Kernel {
             cx.cur.cwd.clone()
         } else {
             match cx.cur.fds.get(dirfd as i32) {
-                Some(Fd::Dir { path, .. } | Fd::File { path, .. }) => path.clone(),
+                Some(Fd::Dir { path, .. } | Fd::File { path, .. }) => path.to_string(),
                 _ => cx.cur.cwd.clone(),
             }
         };
@@ -13975,7 +13911,7 @@ impl Kernel {
             return Ok(cx.cur.cwd.clone());
         }
         match cx.cur.fds.get(dirfd as i32) {
-            Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Ok(path.clone()),
+            Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Ok(path.to_string()),
             Some(_) => Err(err(Errno::ENOENT)),
             None => Err(err(Errno::EBADF)),
         }
@@ -14195,10 +14131,11 @@ impl Kernel {
             };
             match cx.cur.fds.get(n) {
                 Some(Fd::File { path: open, .. } | Fd::Dir { path: open, .. }) => {
-                    if *open == path {
+                    let open = open.to_string();
+                    if open == path {
                         return Ok(followed);
                     }
-                    path.clone_from(open);
+                    path = open;
                 }
                 Some(_) => return Ok(followed),
                 None => return Err(err(Errno::ENOENT)),
@@ -14283,7 +14220,7 @@ impl Kernel {
         // and dup3. The printable target of a sealed memfd has no pathname.
         if let Some(fd) = vfs.proc_path(&abs).and_then(|p| self.own_fd_link(cx, p)) {
             return match cx.cur.fds.get(fd) {
-                Some(Fd::File { path, .. }) => Some(path.clone()),
+                Some(Fd::File { path, .. }) => Some(path.to_string()),
                 _ => None,
             };
         }
@@ -14607,7 +14544,9 @@ impl Kernel {
                     None
                 }
                 // A shared mapping of /dev/zero is anonymous shared memory.
-                Some(Fd::File { path, .. }) if path == "/dev/zero" && flags & MAP_SHARED != 0 => {
+                Some(Fd::File { path, .. })
+                    if *path.get() == *"/dev/zero" && flags & MAP_SHARED != 0 =>
+                {
                     None
                 }
                 Some(Fd::File {
@@ -14639,7 +14578,7 @@ impl Kernel {
                 if !writable && prot.contains(Prot::WRITE) {
                     return err(Errno::EACCES);
                 }
-                let sealed = self.seals_against_mapping(path);
+                let sealed = self.seals_against_mapping(&path.get());
                 if sealed && prot.contains(Prot::WRITE) {
                     return err(Errno::EPERM);
                 }
@@ -14647,7 +14586,7 @@ impl Kernel {
                 // see `Passthrough::protect`) maps as if opened read-only —
                 // its descriptor may predate the path becoming unwritable,
                 // as when it was opened through a name since redirected.
-                let refused = *writable && vfs.check_write(path).is_err();
+                let refused = *writable && vfs.check_write(&path.get()).is_err();
                 if refused && prot.contains(Prot::WRITE) {
                     return err(Errno::EACCES);
                 }
@@ -14706,6 +14645,7 @@ impl Kernel {
                 name: name.into(),
                 dev: 6,
                 ino: 0x4456_f000,
+                file: None,
             };
             if mem.map_file(base, len, prot, map).is_err() {
                 return err(Errno::ENOMEM);
@@ -14722,6 +14662,7 @@ impl Kernel {
                 name: crate::gpu::nodes::RENDER_NODE.into(),
                 dev: 6,
                 ino: 0x4752_0001,
+                file: None,
             };
             if mem.map_file(base, len, prot, map).is_err() {
                 return err(Errno::ENOMEM);
@@ -14746,48 +14687,45 @@ impl Kernel {
                 name: "/dev/zero (deleted)".into(),
                 dev: 1,
                 ino,
+                file: None,
             };
             if mem.map_file(base, len, prot, map).is_err() {
                 return err(Errno::ENOMEM);
             }
             return base as i64;
         }
+        // What it takes the place of is written back first, as `munmap` does.
+        if flags & MAP_FIXED != 0 && !noreplace {
+            self.write_back_maps(vfs, &mem.file_maps_in(base, base + len));
+        }
         // A regular file's mapping maps the file's pages: its page cache's,
         // or a shared-memory file's own.
         if let Some((path, ..)) = &file_src
-            && let Some(attrs) = vfs.stat(path).filter(|a| a.kind == NodeKind::File)
+            && let at = &*path.get()
+            && let Some(attrs) = vfs.stat(at).filter(|a| a.kind == NodeKind::File)
         {
-            let obj = match self.file_obj(vfs, mem, path) {
+            let obj = match self.file_obj(vfs, mem, at) {
                 Ok(obj) => obj,
                 Err(e) => return e,
             };
             let pgoff = offset / PAGE_SIZE;
-            if let Err(e) = Self::pc_populate(vfs, &obj, path, pgoff, len / PAGE_SIZE, cx.cur.memcg)
+            let mut read = |off, buf: &mut [u8]| vfs.read_open(path, off, buf);
+            if let Err(e) = Self::pc_populate(&mut read, &obj, pgoff, len / PAGE_SIZE, cx.cur.memcg)
             {
                 return e;
             }
-            let shmem = obj.is_shmem();
             let map = crate::vcpu::filemap::FileMap {
                 obj: Some(obj),
                 pgoff,
                 shared,
                 maywrite,
-                name: Self::map_name(cx, path).into(),
+                name: Self::map_name(cx, at).into(),
                 dev: attrs.dev,
                 ino: attrs.inode,
+                file: Some(path.clone()),
             };
             if mem.map_file(base, len, prot, map).is_err() {
                 return err(Errno::ENOMEM);
-            }
-            // A shared mapping that can store into a file kept elsewhere is
-            // written back to it (a shared-memory file's pages are the file).
-            if shared && maywrite && !shmem {
-                cx.cur.shared_maps.lock().push(SharedMap {
-                    base,
-                    len,
-                    path: path.clone(),
-                    offset,
-                });
             }
             return base as i64;
         }
@@ -14804,18 +14742,20 @@ impl Kernel {
             // (A megabyte of it at a time: all of what the node says its
             // size is was a host buffer first.)
             const PIECE: u64 = 1 << 20;
-            let file_len = vfs.stat(&path).map_or(0, |a| a.size.saturating_sub(offset));
+            let file_len = vfs
+                .stat(&path.get())
+                .map_or(0, |a| a.size.saturating_sub(offset));
             let want = len.min(file_len);
             let mut data = vec![0u8; want.min(PIECE) as usize];
             let mut got = 0u64;
             while got < want {
                 let piece = &mut data[..(want - got).min(PIECE) as usize];
-                let n = match vfs.read_at(&path, offset + got, piece) {
+                let n = match vfs.read_at(&path.get(), offset + got, piece) {
                     Ok(n) if n > 0 => n,
                     _ => break, // EOF or read error: leave the rest zero-filled
                 };
                 // A private mapping snapshots the file as a reader would see it.
-                self.pc_after_read(vfs, &path, offset + got, &mut piece[..n]);
+                self.pc_after_read(vfs, &path.get(), offset + got, &mut piece[..n]);
                 // write_init bypasses page protection, so a read/exec-only mapping
                 // (the common code-segment case) is still populated correctly.
                 if mem.write_init(base + got, &piece[..n]).is_err() {
@@ -14842,61 +14782,62 @@ impl Kernel {
         }
     }
 
-    /// Flush any writable `MAP_SHARED` file mappings overlapping `[addr, addr +
-    /// len)` back to their backing files (their guest memory is the source of
-    /// truth). `len == 0` flushes every shared mapping (process teardown).
-    /// With `forget` (an unmapping), the list drops the mappings it covered.
-    fn flush_shared_maps(
+    /// Write what `mem`'s writable shared file mappings in `[start, end)`
+    /// (page-aligned) hold back to their files, which are the mappings' own
+    /// ([`FileMap::file`]): whatever their names have become, and whether or
+    /// not a descriptor is still open. Returns whether the range maps any
+    /// open file, which the unmapping about to happen may be the last to hold.
+    ///
+    /// [`FileMap::file`]: crate::vcpu::filemap::FileMap::file
+    fn write_back(&self, cx: &ServiceCtx, (start, end): (u64, u64), mem: &GuestMemory) -> bool {
+        let maps = mem.file_maps_in(start, end);
+        if maps.iter().any(|(.., map, _)| map.written_back().is_some()) {
+            self.write_back_maps(&mut self.vfs_for(cx), &maps);
+        }
+        maps.iter().any(|(.., map, _)| map.file.is_some())
+    }
+
+    /// [`Self::write_back`] of the mappings `maps` lists
+    /// ([`GuestMemory::file_maps_in`]).
+    fn write_back_maps(
         &self,
         vfs: &mut MountTable,
-        cx: &mut ServiceCtx,
-        (addr, len): (u64, u64),
-        forget: bool,
-        mem: &GuestMemory,
+        maps: &[(u64, u64, crate::vcpu::filemap::FileMap, u64)],
     ) {
-        let hit_all = len == 0;
-        let (lo, hi) = (addr, addr.saturating_add(len));
-        let overlaps = |m: &SharedMap| hit_all || (m.base < hi && m.base + m.len > lo);
-        // Copied out: the list's lock is a leaf, not held across the writes.
-        let maps: Vec<SharedMap> = cx
-            .cur
-            .shared_maps
-            .lock()
-            .iter()
-            .filter(|m| overlaps(m))
-            .cloned()
-            .collect();
         // A megabyte at a time: the mapping is as large as the file, and a
-        // copy of all of it was as much host memory again (and, past 2 GiB,
-        // refused: nothing of such a mapping was written back).
-        const PIECE: u64 = 1 << 20;
+        // copy of all of it was as much host memory again.
+        const PIECE: u64 = (1 << 20) / PAGE_SIZE;
         let mut piece = Vec::new();
-        for m in &maps {
+        for (start, end, map, first) in maps {
+            let Some((file, obj)) = map.written_back() else {
+                continue;
+            };
             // Don't grow the file past its real size (the mapping is page-
             // rounded, but the file was `ftruncate`d to the exact length).
-            let file_size = vfs.stat(&m.path).map_or(m.len, |a| a.size);
-            let writable = file_size.saturating_sub(m.offset).min(m.len);
-            if writable == 0 {
+            let Some(attrs) = vfs.stat_open(file) else {
                 continue;
-            }
-            let mut done = 0;
-            while done < writable {
-                let n = (writable - done).min(PIECE);
-                piece.resize(n as usize, 0);
-                // (What can't be read now, `PROT_NONE` say, is passed over.)
-                if mem.read(m.base + done, &mut piece).is_ok()
-                    && vfs.write_at(&m.path, m.offset + done, &piece).is_err()
-                {
-                    break;
+            };
+            let size = attrs.size.min(obj.size());
+            let last = (first + (end - start) / PAGE_SIZE).min(size.div_ceil(PAGE_SIZE));
+            let mut at = *first;
+            // (The pages the file has in memory: no other was stored to.)
+            'file: while at < last {
+                let stop = (at + PIECE).min(last);
+                let held = obj.held_in(at, stop);
+                for run in held.chunk_by(|a, b| a + 1 == *b) {
+                    let off = run[0] * PAGE_SIZE;
+                    let n = (run.len() as u64 * PAGE_SIZE).min(size - off);
+                    piece.clear();
+                    piece.resize(n as usize, 0);
+                    obj.overlay(off, &mut piece);
+                    if vfs.write_open(file, off, &piece).is_err() {
+                        break 'file;
+                    }
                 }
-                done += n;
+                at = stop;
             }
             // (Stores through a mapping are told to no watcher.)
-            self.fsn_quiet(vfs, &m.path);
-        }
-        // An unmapping forgets what it covered (a partial one keeps the rest).
-        if forget {
-            cx.cur.shared_maps.lock().retain(|m| !overlaps(m));
+            self.fsn_quiet(vfs, &file.get());
         }
     }
 
@@ -15082,12 +15023,9 @@ impl Kernel {
             return err(Errno::EINVAL);
         };
         let base = addr;
-        // Flush any writable shared file mapping before the pages go away.
-        // `sh` is held (dispatch_shared) → acquire `vfs` in the mandated order.
-        if !cx.cur.shared_maps.is_empty() {
-            let mut vfs = self.vfs_for(cx);
-            self.flush_shared_maps(&mut vfs, cx, (base, len), true, mem);
-        }
+        // Write any writable shared file mapping back before the pages go away.
+        // `sh` is held (dispatch_shared) → it takes `vfs` in the mandated order.
+        let files = self.write_back(cx, (base, base + len), mem);
         // A munmap that would split mappings past `vm.max_map_count` is
         // refused with ENOMEM, as Linux: the range is still mapped, so it must
         // not go back to the arena below.
@@ -15098,6 +15036,9 @@ impl Kernel {
         // file page nobody maps any more leaves the page cache.
         sh.ipc.unmapped(cx.cur.mm, base, len, mem);
         self.pc_gc(mem);
+        if files {
+            self.reap_orphans_locked(cx);
+        }
         // Give the range back to the arena so it can be handed out again — a
         // guest that cycles mappings (a JS engine's JIT/heap blocks) would
         // otherwise exhaust the arena while most of it sat free.
@@ -15110,7 +15051,6 @@ impl Kernel {
     fn sys_msync(
         &self,
         vfs: &mut MountTable,
-        cx: &mut ServiceCtx,
         addr: u64,
         len: u64,
         flags: u64,
@@ -15134,11 +15074,10 @@ impl Kernel {
         else {
             return err(Errno::ENOMEM);
         };
-        if !cx.cur.shared_maps.is_empty() {
-            // msync flushes but keeps the mapping.
-            let range = (addr - addr % PAGE_SIZE, len.max(PAGE_SIZE));
-            self.flush_shared_maps(vfs, cx, range, false, mem);
-        }
+        // msync flushes but keeps the mapping.
+        let start = addr - addr % PAGE_SIZE;
+        let end = start.saturating_add(len.max(PAGE_SIZE));
+        self.write_back_maps(vfs, &mem.file_maps_in(start, end));
         0
     }
 

@@ -1463,6 +1463,20 @@ impl Kernel {
             cx.cur.files = sh.file_tables.len();
             sh.file_tables.push(None);
         }
+        // Its own open files are found in its own mounts from now on. (What
+        // it still shares was carried above.)
+        let files = cx.cur.files;
+        let mnt = cx.cur.ns.mnt;
+        if mnt != old_mnt
+            && !sh
+                .procs
+                .iter()
+                .flatten()
+                .any(|p| p.info.pid != cx.cur.pid && p.info.files == files)
+        {
+            let mut vfs = self.vfs.lock().unwrap();
+            cx.cur.fds.rewrite_paths(&mut |p| vfs.open_in(p, mnt));
+        }
         if flags & CLONE_FS != 0 && sh.procs.iter().flatten().any(|p| p.info.fs == fs) {
             sh.cwd_tables[fs] = Some(super::FsCtx {
                 cwd: cx.cur.cwd.clone(),

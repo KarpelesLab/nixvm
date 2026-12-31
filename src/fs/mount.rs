@@ -6,6 +6,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{Atime, Attrs, DirEntry, MountFs, NodeKind};
 
+mod open;
+
+pub use open::OpenPath;
+
 /// Most symlinks followed while resolving one path's directories (Linux's
 /// `MAXSYMLINKS`).
 const SYMLINK_MAX: usize = 40;
@@ -26,6 +30,9 @@ const GLOBAL: usize = usize::MAX;
 // The flags are independent properties of a mount, as Linux's are.
 #[allow(clippy::struct_excessive_bools)]
 struct Mount {
+    /// Which mount it is, whatever its mount point becomes: the same in
+    /// another namespace's copy, another for a bind mount.
+    id: u64,
     /// Absolute mount point, e.g. "/", "/work", "/proc".
     point: String,
     /// The filesystem, which a bind mount or another namespace's copy of this
@@ -75,10 +82,25 @@ impl std::fmt::Debug for Mount {
 impl Mount {
     fn new(point: String, fs: Box<dyn MountFs>, guest: bool) -> Self {
         Self {
-            point,
-            fs: Arc::new(Mutex::new(fs)),
-            subdir: String::new(),
             guest,
+            ..Self::of(point, Arc::new(Mutex::new(fs)))
+        }
+    }
+
+    /// A number for a new mount ([`Self::id`]).
+    fn fresh_id() -> u64 {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// A mount of `fs`, mounted already or not, at `point`.
+    fn of(point: String, fs: SharedFs) -> Self {
+        Self {
+            id: Self::fresh_id(),
+            point,
+            fs,
+            subdir: String::new(),
+            guest: false,
             read_only: false,
             locked: false,
             lock_read_only: false,
@@ -159,6 +181,8 @@ pub struct MountTable {
     resolved: Vec<Resolved>,
     /// The entry of [`Self::resolved`] the next new path takes.
     next_resolved: usize,
+    /// The files something has open (see [`open`]).
+    open: open::OpenFiles,
 }
 
 /// The mount tables as a snapshot records them
@@ -403,6 +427,7 @@ impl MountTable {
                 .and_then(Option::as_ref)
                 .ok_or("a mount of no filesystem")?;
             let m = Mount {
+                id: Mount::fresh_id(),
                 point: normalize(&r.point),
                 fs: Arc::clone(&base.fs),
                 subdir: r.subdir.clone(),
@@ -538,6 +563,7 @@ impl MountTable {
         // A bind mount of a shared mount is its peer, and of a slave a slave of
         // the same master (Linux's clone_mnt), so it keeps getting what they get.
         let mut new = vec![Mount {
+            id: Mount::fresh_id(),
             point: target.clone(),
             subdir: self
                 .mount_ref(i)
@@ -564,6 +590,7 @@ impl MountTable {
                 continue;
             }
             new.push(Mount {
+                id: Mount::fresh_id(),
                 point: normalize(&format!("{target}/{}", relative_to(&m.point, &source))),
                 guest: true,
                 ..m.clone()
@@ -594,6 +621,7 @@ impl MountTable {
             }
         }
         self.mounts.extend(moved);
+        self.open_remounted();
         Ok(())
     }
 
@@ -690,6 +718,7 @@ impl MountTable {
         // The old root goes on top, which is what "pivot_root(".", ".")" relies on.
         kept.append(&mut old);
         self.mounts = kept;
+        self.open_remounted();
         Ok(map)
     }
 
@@ -1218,6 +1247,7 @@ impl MountTable {
             .map(|i| self.mount_ref(i).clone());
         let Some(parent) = parent.filter(|p| p.peer != 0) else {
             self.mounts.extend(tree);
+            self.open_remounted();
             return;
         };
         for m in &mut tree {
@@ -1249,6 +1279,7 @@ impl MountTable {
                         copies.push((
                             ns,
                             Mount {
+                                id: Mount::fresh_id(),
                                 point: normalize(&format!(
                                     "{point}/{}",
                                     relative_to(&m.point, &top_point)
@@ -1292,6 +1323,7 @@ impl MountTable {
         for (ns, m) in copies {
             self.list_mut(ns).push(m);
         }
+        self.open_remounted();
     }
 
     /// Every mount, in any namespace, that gets what happens below the mounts
@@ -1460,6 +1492,7 @@ impl MountTable {
         let i = self.top_at(&point).ok_or_else(einval)?;
         if !detach {
             self.mounts.remove(i);
+            self.open_remounted();
             return Ok(None);
         }
         // Linux keeps a detached mount alive for anything still using it. Paths are
@@ -1472,6 +1505,7 @@ impl MountTable {
                 m.point = normalize(&format!("{hidden}/{}", relative_to(&m.point, &point)));
             }
         }
+        self.open_remounted();
         Ok(Some(PathMove {
             from: point,
             to: hidden,
@@ -1524,6 +1558,7 @@ impl MountTable {
                 let hidden = normalize(&format!("/{DETACHED_MARK}{}{name}", self.detached));
                 self.detached += 1;
                 added.push(Mount {
+                    id: Mount::fresh_id(),
                     point: hidden.clone(),
                     peer: 0,
                     master: 0,
@@ -1546,9 +1581,18 @@ impl MountTable {
     }
 
     /// Drop detached mounts nothing refers to any more. `in_use` is every path held
-    /// on behalf of a task.
+    /// on behalf of a task, but for those of open files ([`OpenPath`]), which
+    /// count by themselves.
     pub fn collect_detached(&mut self, in_use: &[&str]) {
-        let is_used = |root: &str| in_use.iter().any(|p| path_has_prefix(p, root));
+        let open = self.open_paths();
+        let is_used = |root: &str| {
+            let open = open.iter().map(|p| &**p);
+            in_use
+                .iter()
+                .copied()
+                .chain(open)
+                .any(|p| path_has_prefix(p, root))
+        };
         let roots: Vec<String> = self
             .mounts
             .iter()
@@ -2156,15 +2200,38 @@ impl MountTable {
     }
 
     pub fn unlink(&mut self, abs_path: &str) -> io::Result<()> {
-        self.forget_resolved();
-        let (mut fs, rel) = self.resolve_for_write(abs_path)?;
-        fs.unlink(rel)
+        self.remove(abs_path, |fs, rel| fs.unlink(rel))
     }
 
     pub fn rmdir(&mut self, abs_path: &str) -> io::Result<()> {
+        self.remove(abs_path, |fs, rel| fs.rmdir(rel))
+    }
+
+    /// Remove the node at `abs_path` as `how` does it, which leaves what has
+    /// it open its attributes ([`Self::open_removed`]).
+    fn remove(
+        &mut self,
+        abs_path: &str,
+        how: impl FnOnce(&mut dyn MountFs, &str) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.forget_resolved();
-        let (mut fs, rel) = self.resolve_for_write(abs_path)?;
-        fs.rmdir(rel)
+        let s = self.lookup(abs_path);
+        let r = &self.resolved[s];
+        let m = self.mount_ref(r.mount.ok_or_else(enoent)?);
+        if m.read_only {
+            return Err(io::Error::from_raw_os_error(30)); // EROFS
+        }
+        let was = if self.holds_at(&m.fs, &r.rel) {
+            m.lock().stat(&r.rel)
+        } else {
+            None
+        };
+        how(&mut **m.lock(), &r.rel)?;
+        if let Some(was) = was {
+            let (fs, rel) = (Arc::clone(&m.fs), r.rel.clone());
+            self.open_removed(&fs, &rel, Some(&was));
+        }
+        Ok(())
     }
 
     pub fn truncate(&mut self, abs_path: &str, len: u64) -> io::Result<()> {
@@ -2255,6 +2322,7 @@ impl MountTable {
     }
 
     /// Rename within a single backend. Cross-mount renames return `EXDEV`.
+    /// What has the node open, or anything under it, goes along with it.
     pub fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
         self.forget_resolved();
         let from = self.canonical(from);
@@ -2270,7 +2338,21 @@ impl MountTable {
         }
         let from_rel = m.fs_path(&relative_to(&from, &m.point));
         let to_rel = m.fs_path(&relative_to(&to, &m.point));
-        m.lock().rename(&from_rel, &to_rel)
+        let fs = Arc::clone(&m.fs);
+        // What it replaces, if something has that open.
+        let replaced = if from_rel != to_rel && self.holds_at(&fs, &to_rel) {
+            fs.lock().unwrap().stat(&to_rel)
+        } else {
+            None
+        };
+        fs.lock().unwrap().rename(&from_rel, &to_rel)?;
+        if from_rel != to_rel {
+            if replaced.is_some() {
+                self.open_removed(&fs, &to_rel, replaced.as_ref());
+            }
+            self.open_moved(&fs, &from_rel, &to_rel);
+        }
+        Ok(())
     }
 
     /// Hard-link `new` to the existing `old` within a single backend. Returns

@@ -53,7 +53,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use super::fd::Fd;
 use super::orphan::ORPHAN_PREFIX;
 use super::{Kernel, ServiceCtx, parent_of};
-use crate::fs::{Attrs, MountTable, NodeKind};
+use crate::fs::{Attrs, MountTable, NodeKind, OpenPath};
 use crate::kernel::futex::FutexKey;
 
 /// What can happen to a node (`EVFILT_VNODE`'s `NOTE_*`).
@@ -1179,7 +1179,7 @@ impl Kernel {
         let (Fd::File { path, .. } | Fd::Dir { path, .. }) = cx.cur.fds.get(fd)? else {
             return None;
         };
-        let a = self.vfs_for(cx).stat(path)?;
+        let a = self.vfs_for(cx).stat(&path.get())?;
         self.fsnotify.lock().sizes.insert((a.dev, a.inode), a.size);
         Some((a.dev, a.inode))
     }
@@ -1288,7 +1288,7 @@ impl Kernel {
         if self.fsnotify.active()
             && let Some(Fd::File { path, .. } | Fd::Dir { path, .. }) = cx.cur.fds.get(fd as i32)
         {
-            self.fsn_file_slow(vfs, path, inm::ACCESS, true, 0);
+            self.fsn_file_slow(vfs, &path.get(), inm::ACCESS, true, 0);
         }
     }
 
@@ -1299,7 +1299,7 @@ impl Kernel {
         if self.fsnotify.active()
             && let Some(Fd::File { path, .. }) = cx.cur.fds.get(fd as i32)
         {
-            self.fsn_file_slow(vfs, path, inm::MODIFY, true, ev::WRITE);
+            self.fsn_file_slow(vfs, &path.get(), inm::MODIFY, true, ev::WRITE);
         }
     }
 
@@ -1338,8 +1338,8 @@ impl Kernel {
             let Some(Fd::File { path, .. }) = cx.cur.fds.get(fd as i32) else {
                 return None;
             };
-            let a = vfs.stat(path)?;
-            self.fsn_subject(vfs, path, &a)
+            let a = vfs.stat(&path.get())?;
+            self.fsn_subject(vfs, &path.get(), &a)
         };
         let (from, to) = (subject(from), subject(to));
         // (Both at once: what the host says of either is this call's.)
@@ -1406,14 +1406,14 @@ impl Kernel {
                 } else {
                     inm::CLOSE_NOWRITE
                 };
-                self.fsn_file_slow(vfs, path, mask, true, 0);
+                self.fsn_file_slow(vfs, &path.get(), mask, true, 0);
             }
             Fd::Dir {
                 path,
                 open: Some(open),
                 ..
             } if Arc::strong_count(open) == 1 => {
-                self.fsn_file_slow(vfs, path, inm::CLOSE_NOWRITE, true, 0);
+                self.fsn_file_slow(vfs, &path.get(), inm::CLOSE_NOWRITE, true, 0);
             }
             _ => {}
         }
@@ -1492,50 +1492,50 @@ impl Kernel {
         if !self.fsnotify.active() {
             return None;
         }
-        Self::fsn_removing_slow(vfs, path)
+        self.fsn_removing_slow(vfs, path)
     }
 
-    /// [`Self::fsn_removing`] of a name a task removes while the file is
-    /// open (so that it lives on under a hidden name): the hidden names it
-    /// has already aren't links to Linux, which sees its last link go.
-    pub(super) fn fsn_unlinking(&self, vfs: &mut MountTable, path: &str) -> Option<Gone> {
-        let mut g = self.fsn_removing(vfs, path)?;
-        if !g.last && !g.is_dir {
-            g.last = vfs
-                .stat(path)
-                .is_some_and(|a| a.nlink <= 1 + self.fsn_hidden_names(vfs, g.node));
+    /// [`Self::fsn_removing`] of an orphan nothing has open any more.
+    #[inline]
+    pub(super) fn fsn_orphan_going(&self, vfs: &mut MountTable, file: &OpenPath) -> Option<Gone> {
+        if !self.fsnotify.active() {
+            return None;
         }
-        Some(g)
-    }
-
-    /// How many of `node`'s names are the hidden ones of files unlinked
-    /// while open.
-    fn fsn_hidden_names(&self, vfs: &mut MountTable, node: NodeKey) -> u32 {
-        let orphans = self.orphans.lock().unwrap();
-        orphans
-            .iter()
-            .filter(|o| vfs.stat(o).is_some_and(|a| (a.dev, a.inode) == node))
-            .count() as u32
+        let a = vfs.stat_open(file)?;
+        Some(Gone {
+            node: (a.dev, a.inode),
+            is_dir: false,
+            last: a.nlink <= 1,
+            parent: None,
+            orphan: true,
+        })
     }
 
     #[cold]
-    fn fsn_removing_slow(vfs: &mut MountTable, path: &str) -> Option<Gone> {
+    fn fsn_removing_slow(&self, vfs: &mut MountTable, path: &str) -> Option<Gone> {
         let a = vfs.stat(path)?;
-        let orphan = path
-            .rsplit('/')
-            .next()
-            .is_some_and(|n| n.starts_with(ORPHAN_PREFIX));
+        let node = (a.dev, a.inode);
+        let is_dir = a.kind == NodeKind::Dir;
+        // (The hidden names of a file unlinked while open aren't links to
+        // Linux, which sees its last link go.)
+        let hidden = if is_dir { 0 } else { self.hidden_links(node) };
         Some(Gone {
-            node: (a.dev, a.inode),
-            is_dir: a.kind == NodeKind::Dir,
-            last: a.nlink <= 1,
-            parent: if orphan {
-                None
-            } else {
-                Self::fsn_dir_of(vfs, path)
-            },
-            orphan,
+            node,
+            is_dir,
+            last: a.nlink <= 1 + hidden,
+            parent: Self::fsn_dir_of(vfs, path),
+            orphan: false,
         })
+    }
+
+    /// `kept`, or [`Kept::Elsewhere`] for a file nothing had open by the name
+    /// that went but which lives on under a hidden one.
+    fn kept_elsewhere(&self, node: NodeKey, kept: Kept) -> Kept {
+        if kept == Kept::No && self.hidden_links(node) > 0 {
+            Kept::Elsewhere
+        } else {
+            kept
+        }
     }
 
     /// The name [`Self::fsn_removing`] looked at is gone. `kept`: whether
@@ -1548,6 +1548,7 @@ impl Kernel {
         let Some(g) = gone else {
             return;
         };
+        let kept = self.kept_elsewhere(g.node, kept);
         self.host_settle(&[Some((g.node, None)), named(g.parent.as_ref())]);
         if !g.is_dir && !g.orphan {
             self.fsnotify
@@ -1607,8 +1608,8 @@ impl Kernel {
         // aren't links to Linux.)
         let target = target.map(|t| {
             let key = (t.dev, t.inode);
-            let last = t.nlink <= 1
-                || (t.kind != NodeKind::Dir && t.nlink <= 1 + self.fsn_hidden_names(vfs, key));
+            let last =
+                t.nlink <= 1 || (t.kind != NodeKind::Dir && t.nlink <= 1 + self.hidden_links(key));
             (key, t.kind == NodeKind::Dir, last)
         });
         let (mnt_ns, root) = vfs.entered();
@@ -1675,6 +1676,7 @@ impl Kernel {
         }
         n.inode_event(node, is_dir, inm::MOVE_SELF, ev::RENAME);
         if let Some((target, target_dir, last)) = m.target {
+            let kept = self.kept_elsewhere(target, kept);
             if kept == Kept::ByName {
                 if let Some(p) = &m.to {
                     n.lock().unlinked(target, p);

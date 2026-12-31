@@ -531,6 +531,7 @@ pub(super) fn restore_shm_frames(
                     name: format!("/SYSV{:08x} (deleted)", g.perm.key as u32).into(),
                     dev: 1,
                     ino: g.id as u64,
+                    file: None,
                 },
             )
             .map_err(|e| corrupt(format!("a segment's mapping: {e:?}")))?;

@@ -717,7 +717,7 @@ impl Kernel {
             fds_of(sh, cx, info).map(|t| {
                 t.get(fd as i32).map(|f| {
                     let path = match f {
-                        Fd::File { path, .. } | Fd::Dir { path, .. } => path.clone(),
+                        Fd::File { path, .. } | Fd::Dir { path, .. } => path.to_string(),
                         other => fd_link_target(other),
                     };
                     let pipe = match f {

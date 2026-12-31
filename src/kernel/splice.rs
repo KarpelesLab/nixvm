@@ -162,14 +162,14 @@ impl Kernel {
                     }
                     let n = (len as usize).min(pipes[i].buf.len());
                     let data: Vec<u8> = pipes[i].buf.iter().take(n).copied().collect();
-                    let w = match self.vfs_write(&mut vfs, &path, pos, &data) {
+                    let w = match self.vfs_write(&mut vfs, &path.get(), pos, &data) {
                         Ok(w) => w,
                         Err(e) => return io_errno(&e),
                     };
                     pipes[i].buf.drain(..w);
                     drop(pipes);
                     if w > 0 {
-                        self.fsn_modify(&mut vfs, &path);
+                        self.fsn_modify(&mut vfs, &path.get());
                     }
                     drop(vfs);
                     self.advance_off(cx, fd_out, off_out, pos, w as u64, mem);
@@ -244,15 +244,20 @@ impl Kernel {
                             return err(Errno::EPIPE);
                         }
                         let mut buf = vec![0u8; cap];
-                        let n =
-                            match self.vfs_read(&mut vfs, &path, pos, &mut buf, offset.noatime()) {
-                                Ok(n) => n,
-                                Err(e) => return io_errno(&e),
-                            };
+                        let n = match self.vfs_read(
+                            &mut vfs,
+                            &path.get(),
+                            pos,
+                            &mut buf,
+                            offset.noatime(),
+                        ) {
+                            Ok(n) => n,
+                            Err(e) => return io_errno(&e),
+                        };
                         pipes[j].push(&buf[..n]);
                         drop(pipes);
                         if n > 0 {
-                            self.fsn_access(&mut vfs, &path);
+                            self.fsn_access(&mut vfs, &path.get());
                         }
                         drop(vfs);
                         self.advance_off(cx, fd_in, off_in, pos, n as u64, mem);
@@ -426,7 +431,7 @@ impl Kernel {
                 return self.sys_writev(cx, fd, iov, iovcnt, mem);
             };
             let mut vfs = self.vfs_for(cx);
-            let eof = vfs.stat(path).map_or(0, |at| at.size);
+            let eof = vfs.stat(&path.get()).map_or(0, |at| at.size);
             let n = self.sys_pwritev(&mut vfs, cx, fd, iov, iovcnt, eof, mem);
             if n >= 0
                 && off == -1
@@ -531,7 +536,7 @@ impl Kernel {
         let Ok((off, len)) = mem.read_u64_pair(range) else {
             return err(Errno::EFAULT);
         };
-        let size = vfs.stat(&path).map_or(0, |a| a.size);
+        let size = vfs.stat(&path.get()).map_or(0, |a| a.size);
         let end = if len == 0 {
             size
         } else {

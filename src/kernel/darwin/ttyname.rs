@@ -101,7 +101,7 @@ impl Kernel {
     /// Whether descriptor `fd` is `/dev`, open as a directory.
     pub(super) fn darwin_is_dev_dir(cx: &ServiceCtx, fd: u64) -> bool {
         matches!(cx.cur.fds.get(fd as i32), Some(Fd::Dir { path, .. })
-            if Self::as_seen_from_root(cx, path) == "/dev")
+            if Self::as_seen_from_root(cx, &path.get()) == "/dev")
     }
 
     /// `getdirentries64` on `/dev` (`a` its arguments, `start` where the

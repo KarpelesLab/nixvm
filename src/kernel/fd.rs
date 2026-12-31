@@ -1,6 +1,7 @@
 //! The per-process file-descriptor table.
 
 use super::ns::NsKind;
+use crate::fs::OpenPath;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,27 +26,16 @@ struct OfdState {
     append: AtomicBool,
     /// `O_NOATIME`: reads through it leave the file's access time alone.
     noatime: AtomicBool,
-    /// Keeps the file counted as open for as long as the description lives
-    /// — in any task's table, checked out or not, or in flight in a socket
-    /// (see [`super::orphan`]).
-    _pin: Option<Arc<super::orphan::OpenPin>>,
 }
 
 impl FileOffset {
     /// A new open file description positioned at `pos`.
     #[must_use]
     pub fn new(pos: u64) -> Self {
-        Self::pinned(pos, None)
-    }
-
-    /// [`Self::new`], holding `pin` while it lives.
-    #[must_use]
-    pub(super) fn pinned(pos: u64, pin: Option<Arc<super::orphan::OpenPin>>) -> Self {
         Self(Arc::new(OfdState {
             pos: AtomicU64::new(pos),
             append: AtomicBool::new(false),
             noatime: AtomicBool::new(false),
-            _pin: pin,
         }))
     }
     #[must_use]
@@ -133,9 +123,11 @@ pub enum Fd {
     /// the guest's terminal input and written to its terminal output (a
     /// terminal device is one read/write file), with the terminal ioctls.
     Tty,
-    /// An open path in the [`crate::fs::MountTable`], with the current offset.
+    /// An open file in the [`crate::fs::MountTable`], with the current offset.
     File {
-        path: String,
+        /// The file, which is where this says now, whatever name it was
+        /// opened by.
+        path: OpenPath,
         /// The (shared) position of the open file description.
         offset: FileOffset,
         /// Whether the open access mode permits reading (`O_RDONLY`/`O_RDWR`).
@@ -147,7 +139,7 @@ pub enum Fd {
     },
     /// An open directory being walked by `getdents64`.
     Dir {
-        path: String,
+        path: OpenPath,
         pos: usize,
         /// Shared by every descriptor of this open (dups and forks clone
         /// it), so its last close can be told (a change notification);
@@ -345,12 +337,6 @@ impl FdTable {
         }
     }
 
-    /// Insert `fd` at the lowest available descriptor, as POSIX `open` requires.
-    /// This is normally 3 (0/1/2 hold stdio), but a program that closes one of
-    /// the standard streams and reopens gets it back at that number — busybox
-    /// ash relies on exactly this for background jobs: it does `close(0);
-    /// open("/dev/null")` and *dies* unless the reopen lands on fd 0.
-    /// Rewrite the path of every open file and directory.
     /// Every descriptor, in order, with whether it's close-on-exec.
     pub(super) fn entries(&self) -> impl Iterator<Item = (i32, &Fd, bool)> + '_ {
         self.map
@@ -363,7 +349,9 @@ impl FdTable {
         self.meta.iter().map(|(&n, m)| (n, m))
     }
 
-    pub fn rewrite_paths(&mut self, rewrite: &dyn Fn(&str) -> String) {
+    /// Replace the hold of every open file and directory: the table's tasks
+    /// see it another way from now on (another mount namespace).
+    pub fn rewrite_paths(&mut self, rewrite: &mut dyn FnMut(&OpenPath) -> OpenPath) {
         for fd in self.map.values_mut() {
             if let Fd::File { path, .. } | Fd::Dir { path, .. } = fd {
                 *path = rewrite(path);
@@ -392,6 +380,11 @@ impl FdTable {
         used + wanted <= u64::from(limit.unsigned_abs())
     }
 
+    /// Insert `fd` at the lowest available descriptor, as POSIX `open` requires.
+    /// This is normally 3 (0/1/2 hold stdio), but a program that closes one of
+    /// the standard streams and reopens gets it back at that number — busybox
+    /// ash relies on exactly this for background jobs: it does `close(0);
+    /// open("/dev/null")` and *dies* unless the reopen lands on fd 0.
     pub fn alloc(&mut self, fd: Fd) -> i32 {
         self.alloc_from(fd, 0)
     }

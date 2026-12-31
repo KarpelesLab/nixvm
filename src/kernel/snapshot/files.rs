@@ -47,7 +47,13 @@ impl Kernel {
                 });
             }
         }
-        out.orphans = self.orphans.lock().unwrap().iter().cloned().collect();
+        out.orphans = self
+            .orphans
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.file.to_string())
+            .collect();
         self.locks
             .lock()
             .unwrap()
@@ -87,10 +93,11 @@ impl Kernel {
             meta.notify = m.notify;
             meta.rw_hint = m.rw_hint;
         }
-        self.orphans
-            .lock()
-            .unwrap()
-            .extend(f.orphans.iter().cloned());
+        let mut vfs = self.vfs.lock().unwrap();
+        for path in &f.orphans {
+            self.add_orphan(&mut vfs, path);
+        }
+        drop(vfs);
         self.orphan_seq
             .fetch_max(f.orphan_seq, std::sync::atomic::Ordering::Relaxed);
         self.locks

@@ -35,7 +35,7 @@ use super::{
     QueuedSig, RLimits, RunState, SigAction, SigHand, next_task_serial, poll, sys_misc,
 };
 use crate::abi::Arch;
-use crate::fs::{MountTable, SnapRef};
+use crate::fs::{MountTable, OpenPath, SnapRef};
 use crate::snapshot::image::{self as img, CpuImage, MachineImage, Manifest};
 use crate::snapshot::rec::Bytes;
 use crate::snapshot::{
@@ -93,7 +93,7 @@ impl FdCapture {
                 let ofds = &mut self.ofds;
                 f.index = *self.ofd_ids.entry(offset.id()).or_insert_with(|| {
                     ofds.push(img::OfdImage {
-                        path: path.clone(),
+                        path: path.to_string(),
                         pos: offset.get(),
                         append: offset.append(),
                         readable: *readable,
@@ -105,7 +105,7 @@ impl FdCapture {
             }
             Fd::Dir { path, pos, .. } => {
                 "dir".clone_into(&mut f.kind);
-                f.path.clone_from(path);
+                f.path = path.to_string();
                 f.pos = *pos as u64;
             }
             Fd::PipeRead(i, open) | Fd::PipeWrite(i, open) => {
@@ -150,7 +150,9 @@ impl FdCapture {
 
 /// What descriptors made from a snapshot refer to.
 struct FdLoad<'a> {
-    ofds: Vec<(FileOffset, &'a img::OfdImage)>,
+    /// The directories opened so far, bare names until the end.
+    dirs: std::cell::RefCell<Vec<OpenPath>>,
+    ofds: Vec<(FileOffset, OpenPath, &'a img::OfdImage)>,
     pipes: usize,
     /// Which socket slots hold a socket.
     socks: Vec<bool>,
@@ -189,22 +191,26 @@ impl FdLoad<'_> {
             "stdout" => Fd::Stdout,
             "stderr" => Fd::Stderr,
             "file" => {
-                let (off, o) = self
+                let (off, file, o) = self
                     .ofds
                     .get(f.index as usize)
                     .ok_or_else(|| corrupt("a descriptor of no open file"))?;
                 Fd::File {
-                    path: o.path.clone(),
+                    path: file.clone(),
                     offset: off.clone(),
                     readable: o.readable,
                     writable: o.writable,
                 }
             }
-            "dir" => Fd::Dir {
-                path: f.path.clone(),
-                pos: f.pos as usize,
-                open: Some(Arc::new(())),
-            },
+            "dir" => {
+                let path = OpenPath::from(f.path.as_str());
+                self.dirs.borrow_mut().push(path.clone());
+                Fd::Dir {
+                    path,
+                    pos: f.pos as usize,
+                    open: Some(Arc::new(())),
+                }
+            }
             "pipe-r" => Fd::PipeRead(pipe()?, fifo()?),
             "pipe-w" => Fd::PipeWrite(pipe()?, fifo()?),
             "socket" => {
@@ -3735,21 +3741,21 @@ impl Kernel {
             }
         }
         // Open file descriptions, pinned open as `open` pins them.
-        let ofds: Vec<(FileOffset, &img::OfdImage)> = {
+        let ofds: Vec<(FileOffset, OpenPath, &img::OfdImage)> = {
             let mut vfs = self.vfs.lock().unwrap();
             m.ofds
                 .iter()
                 .map(|o| {
-                    let pin = self.pin_open(&mut vfs, &o.path);
-                    let off = FileOffset::pinned(o.pos, pin);
+                    let off = FileOffset::new(o.pos);
                     off.set_append(o.append);
                     off.set_noatime(o.noatime);
-                    (off, o)
+                    (off, vfs.open_path(&o.path), o)
                 })
                 .collect()
         };
         // Area ipc's tables (but sockets, which come once the tasks are).
         let mut fd_load = FdLoad {
+            dirs: std::cell::RefCell::default(),
             ofds,
             pipes: m.pipes.len(),
             socks,
@@ -3775,7 +3781,7 @@ impl Kernel {
             tables.push(table);
         }
         if let Some(f) = files_img {
-            let offs: Vec<FileOffset> = fd_load.ofds.iter().map(|(o, _)| o.clone()).collect();
+            let offs: Vec<FileOffset> = fd_load.ofds.iter().map(|(o, ..)| o.clone()).collect();
             self.restore_files(f, &offs, &mut tables)?;
         }
         let sighands: Vec<SigHand> = m
@@ -4107,6 +4113,11 @@ impl Kernel {
         ipc::load_sockets(self, m, &lives, &mut |f| fd_load.fd(f))?;
         // Area seccomp: the descriptors queued on notifications in flight.
         listeners.load_files(task_state, &mut |f| fd_load.fd(f))?;
+        // Every descriptor is made: the directories among them are held.
+        let vfs = self.vfs.get_mut().unwrap();
+        for dir in fd_load.dirs.borrow().iter() {
+            vfs.hold(dir);
+        }
         self.attached.restore(m).map_err(corrupt)?;
         Ok(())
     }

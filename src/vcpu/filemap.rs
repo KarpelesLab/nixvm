@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use super::mem::PAGE_SIZE;
 use super::phys::{FrameAllocator, KeepKey, PhysMem};
-use crate::fs::PageSource;
+use crate::fs::{OpenPath, PageSource};
 
 /// Bumped whenever a mapped file loses pages (a shrinking `ftruncate`, a hole
 /// punched): every address space compares it with what it saw last.
@@ -492,6 +492,13 @@ impl FileObj {
             .collect()
     }
 
+    /// Which pages of `[first, end)` have a frame, in order.
+    #[must_use]
+    pub fn held_in(&self, first: u64, end: u64) -> Vec<u64> {
+        let inner = self.inner.lock().unwrap();
+        inner.pages.range(first..end).map(|(&i, _)| i).collect()
+    }
+
     /// Read from byte `off` into `buf`, up to the end of the file (holes read
     /// as zero); how many bytes that was.
     pub fn read(&self, off: u64, buf: &mut [u8]) -> usize {
@@ -848,6 +855,22 @@ pub struct FileMap {
     pub name: Arc<str>,
     pub dev: u64,
     pub ino: u64,
+    /// The open file it is of (`vm_file`), which the mapping holds open for
+    /// as long as it lives, and what a shared one's stores are written back
+    /// to; `None` for what no filesystem has.
+    pub file: Option<OpenPath>,
+}
+
+impl FileMap {
+    /// The file a mapping's stores must be written back to, and its pages:
+    /// a shared mapping's that may be written, unless the pages are the file
+    /// (shared memory).
+    #[must_use]
+    pub fn written_back(&self) -> Option<(&OpenPath, &Arc<FileObj>)> {
+        let obj = self.obj.as_ref().filter(|o| !o.is_shmem())?;
+        let file = self.file.as_ref()?;
+        (self.shared && self.maywrite).then_some((file, obj))
+    }
 }
 
 /// A file mapping in an address space: [`FileMap`] over `pages` pages.
@@ -973,6 +996,7 @@ mod tests {
             name: "/dev/nvidiactl".into(),
             dev: 6,
             ino: 1,
+            file: None,
         };
         let va = 0x2_0000;
         m.map_file(va, len, Prot::rw(), map).expect("mapped");

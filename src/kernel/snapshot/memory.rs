@@ -34,7 +34,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use super::super::{Kernel, Shared, SharedMap, SharedMaps};
+use super::super::{Kernel, Shared};
 use super::{PAGES_PER_CHUNK, corrupt, unsupported};
 use crate::fs::{MountFs, MountTable, PageStore, TmpFs};
 use crate::snapshot::image as img;
@@ -432,7 +432,11 @@ impl Kernel {
                             ..img::MemObjImage::default()
                         }
                     } else {
-                        let path = obj.origin();
+                        // (Where it is now, if the mapping knows.)
+                        let path = match &map.file {
+                            Some(file) => file.to_string(),
+                            None => obj.origin(),
+                        };
                         if path.is_empty() {
                             return Err(unsupported("a mapping of a file with no name"));
                         }
@@ -448,6 +452,14 @@ impl Kernel {
                     cap.objs.push(Arc::clone(obj));
                     cap.objs.len() - 1
                 };
+                if let Some((file, _)) = map.written_back() {
+                    sm.shared_maps.push(img::SharedMapImage {
+                        base: start,
+                        len: end - start,
+                        path: file.to_string(),
+                        offset: map.pgoff * PAGE_SIZE,
+                    });
+                }
                 sm.vmas.push(img::VmaImage {
                     start,
                     pages: (end - start) / PAGE_SIZE,
@@ -476,22 +488,6 @@ impl Kernel {
                 .filter(|s| s.0 == slot)
                 .map(|&(_, a, e)| (a, e))
                 .collect();
-            // The write-back list is the address space's (its tasks share
-            // it).
-            if let Some(p) = sh.procs.iter().flatten().find(|p| p.info.mm == slot) {
-                sm.shared_maps = p
-                    .info
-                    .shared_maps
-                    .lock()
-                    .iter()
-                    .map(|m| img::SharedMapImage {
-                        base: m.base,
-                        len: m.len,
-                        path: m.path.clone(),
-                        offset: m.offset,
-                    })
-                    .collect();
-            }
             cap.image.spaces.push(sm);
         }
         Ok(cap)
@@ -712,12 +708,25 @@ impl Kernel {
                 })
                 .ok_or_else(|| corrupt("a file mapping that wraps"))?;
             let prot = prot_at(v.start).ok_or_else(|| corrupt("a mapping of no pages"))?;
-            if !obj.is_shmem() {
-                // The file's pages it maps, as `mmap` fills them.
+            let file = if obj.is_shmem() {
+                None
+            } else {
+                // The file it's written back to, or else its object's.
+                let back = |s: &&img::SharedMapImage| {
+                    v.shared && v.maywrite && s.base <= v.start && v.start - s.base < s.len
+                };
+                let path = match sm.shared_maps.iter().find(back) {
+                    Some(s) => s.path.clone(),
+                    None => obj.origin(),
+                };
                 let mut vfs = self.vfs.lock().unwrap();
-                Self::pc_populate(&mut vfs, obj, &obj.origin(), v.pgoff, v.pages, 0)
+                let file = vfs.open_path(&path);
+                // The file's pages it maps, as `mmap` fills them.
+                let mut read = |off, buf: &mut [u8]| vfs.read_open(&file, off, buf);
+                Self::pc_populate(&mut read, obj, v.pgoff, v.pages, 0)
                     .map_err(|_| out_of_memory())?;
-            }
+                Some(file)
+            };
             mem.map_file(
                 v.start,
                 len,
@@ -730,6 +739,7 @@ impl Kernel {
                     name: v.name.as_str().into(),
                     dev: v.dev,
                     ino: v.ino,
+                    file,
                 },
             )
             .map_err(|e| corrupt(format!("a file mapping: {e:?}")))?;
@@ -759,8 +769,8 @@ impl Kernel {
         Ok(())
     }
 
-    /// Give the restored address spaces their write-back lists, `membarrier`
-    /// registrations and sealed ranges.
+    /// Give the restored address spaces their `membarrier` registrations and
+    /// sealed ranges.
     pub(super) fn restore_space_state(sh: &mut Shared, m: &img::MemoryImage) {
         for sm in &m.spaces {
             let mm = sm.space as usize;
@@ -768,20 +778,6 @@ impl Kernel {
                 sh.membarrier.insert(mm, sm.membarrier);
             }
             sh.sealed.extend(sm.sealed.iter().map(|&(a, e)| (mm, a, e)));
-        }
-        for sm in m.spaces.iter().filter(|s| !s.shared_maps.is_empty()) {
-            let maps = SharedMaps::default();
-            maps.lock().extend(sm.shared_maps.iter().map(|s| SharedMap {
-                base: s.base,
-                len: s.len,
-                path: s.path.clone(),
-                offset: s.offset,
-            }));
-            for p in sh.procs.iter_mut().flatten() {
-                if p.info.mm == sm.space as usize {
-                    p.info.shared_maps = maps.clone();
-                }
-            }
         }
     }
 }
@@ -926,6 +922,7 @@ mod tests {
                 maywrite: true,
                 dev: 0,
                 ino: 0,
+                file: None,
                 name: "".into(),
             },
         )

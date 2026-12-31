@@ -52,7 +52,7 @@ pub use devfs::DevFs;
 #[cfg(feature = "fstool")]
 pub use fstoolfs::FsToolMount;
 pub use meta::{Atime, Time, flags};
-pub use mount::{MountEntry, MountTable, PathMove, PivotMap, Propagation};
+pub use mount::{MountEntry, MountTable, OpenPath, PathMove, PivotMap, Propagation};
 pub use overlay::Overlay;
 #[cfg(any(unix, nixvm_linux))]
 pub use passthrough::Passthrough;

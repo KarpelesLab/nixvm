@@ -239,6 +239,7 @@ impl Kernel {
         };
         self.bump_pipe(&f, true);
         let n = cx.cur.fds.alloc(f);
+        self.adopt_open_files(cx);
         cx.cur.fds.set_cloexec(n, true);
         i64::from(n)
     }

@@ -12,7 +12,6 @@ use crate::abi::errno::Errno;
 use crate::fs::{MountTable, NodeKind};
 use crate::vcpu::GuestMemory;
 
-use super::fd::FdTable;
 use super::{AT_FDCWD, Fd, Kernel, ServiceCtx, Shared, err, io_errno, read_path, stat};
 
 mod overlay;
@@ -331,8 +330,9 @@ impl Kernel {
     }
 
     /// `pivot_root(new_root, put_old)`: swap the namespace's root. Paths the kernel
-    /// holds on the namespace's tasks' behalf (working directories, open files) are
-    /// names, not references, so they're rewritten to match.
+    /// holds on the namespace's tasks' behalf (working directories, programs) are
+    /// names, not references, so they're rewritten to match; the mount table
+    /// sees to the open files' itself.
     pub(super) fn sys_pivot_root(
         &self,
         sh: &mut Shared,
@@ -389,25 +389,16 @@ impl Kernel {
         };
         cx.cur.cwd = moved(&cx.cur.cwd);
         cx.cur.exe = map.translate(&cx.cur.exe);
-        cx.cur.fds.rewrite_paths(&|p| map.translate(p));
-        let (mut files, mut cwds) = (Vec::new(), Vec::new());
+        let mut cwds = Vec::new();
         for p in sh.procs.iter_mut().flatten() {
             if p.info.ns.mnt == ns {
                 p.info.exe = map.translate(&p.info.exe);
-                files.push(p.info.files);
                 cwds.push(p.info.fs);
             }
         }
-        // Threads sharing a table should move it exactly once.
-        files.sort_unstable();
-        files.dedup();
+        // Threads sharing a working directory should move it exactly once.
         cwds.sort_unstable();
         cwds.dedup();
-        for f in files {
-            if let Some(Some(table)) = sh.file_tables.get_mut(f) {
-                table.rewrite_paths(&|p| map.translate(p));
-            }
-        }
         for c in cwds {
             if let Some(Some(fs)) = sh.cwd_tables.get_mut(c) {
                 fs.cwd = moved(&fs.cwd);
@@ -476,17 +467,10 @@ impl Kernel {
         };
         move_root(&mut cx.cur.root);
         cx.cur.cwd = moved.translate(&cx.cur.cwd);
-        cx.cur.fds.rewrite_paths(&|p| moved.translate(p));
-        let (mut files, mut cwds) = (Vec::new(), Vec::new());
+        let mut cwds = Vec::new();
         for p in sh.procs.iter().flatten() {
             if p.info.ns.mnt == ns {
-                files.push(p.info.files);
                 cwds.push(p.info.fs);
-            }
-        }
-        for f in files {
-            if let Some(Some(table)) = sh.file_tables.get_mut(f) {
-                table.rewrite_paths(&|p| moved.translate(p));
             }
         }
         for c in cwds {
@@ -502,42 +486,19 @@ impl Kernel {
     /// Drop the hidden mounts (detached, or carried across `setns`) that no open
     /// file, mapping or working directory refers to any more.
     pub(super) fn collect_unused_hidden_mounts(sh: &Shared, cx: &ServiceCtx, vfs: &mut MountTable) {
-        let tables = sh.file_tables.iter().flatten().chain([&cx.cur.fds]);
-        let open = tables
-            .flat_map(FdTable::iter)
-            .filter_map(|(_, fd)| match fd {
-                Fd::File { path, .. } | Fd::Dir { path, .. } => Some(path.as_str()),
-                _ => None,
-            });
-        let dirs = sh
+        let in_use: Vec<&str> = sh
             .cwd_tables
             .iter()
             .flatten()
-            .flat_map(|fs| [fs.cwd.as_str(), fs.root.as_str()]);
-        let map_paths: Vec<String> = sh
-            .procs
-            .iter()
-            .flatten()
-            .map(|p| &p.info.shared_maps)
-            .chain([&cx.cur.shared_maps])
-            .flat_map(|maps| {
-                maps.lock()
-                    .iter()
-                    .map(|m| m.path.clone())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let in_use: Vec<&str> = open
-            .chain(dirs)
-            .chain(map_paths.iter().map(String::as_str))
+            .flat_map(|fs| [fs.cwd.as_str(), fs.root.as_str()])
             .chain([cx.cur.cwd.as_str(), cx.cur.root.as_str()])
             .collect();
         vfs.collect_detached(&in_use);
     }
 
     /// The task just joined mount namespace `cx.cur.ns.mnt` from `old`: keep its
-    /// open files and shared file mappings on the files they were opened on,
-    /// which the same paths may not name here.
+    /// open files on the files they were opened on, which the same paths may
+    /// not name here. (Its mappings' are written back wherever they are.)
     pub(super) fn carry_open_files(&self, sh: &Shared, cx: &mut ServiceCtx, old: u32) {
         if old == cx.cur.ns.mnt {
             return;
@@ -547,10 +508,9 @@ impl Kernel {
             .fds
             .iter()
             .filter_map(|(_, fd)| match fd {
-                Fd::File { path, .. } | Fd::Dir { path, .. } => Some(path.clone()),
+                Fd::File { path, .. } | Fd::Dir { path, .. } => Some(path.to_string()),
                 _ => None,
             })
-            .chain(cx.cur.shared_maps.lock().iter().map(|m| m.path.clone()))
             .collect();
         paths.sort();
         paths.dedup();
@@ -574,12 +534,32 @@ impl Kernel {
             .zip(carried)
             .filter_map(|(from, to)| Some((from, to?)))
             .collect();
-        let translate = |p: &str| moved.get(p).cloned().unwrap_or_else(|| p.to_string());
-        cx.cur.fds.rewrite_paths(&translate);
-        for m in cx.cur.shared_maps.lock().iter_mut() {
-            m.path = translate(&m.path);
-        }
+        cx.cur.fds.rewrite_paths(&mut |p| {
+            // (A removed file's name leads nowhere, here or there.)
+            match moved.get(&*p.get()).filter(|_| p.removed().is_none()) {
+                Some(to) => vfs.open_path(to),
+                None => p.clone(),
+            }
+        });
         Self::collect_unused_hidden_mounts(sh, cx, &mut vfs);
+    }
+
+    /// Descriptors have just come to the task from another (`SCM_RIGHTS`,
+    /// `pidfd_getfd`, a seccomp supervisor's `ADDFD`): those opened in another
+    /// mount namespace are found in this one's mounts from now on.
+    pub(super) fn adopt_open_files(&self, cx: &mut ServiceCtx) {
+        let mut vfs = self.vfs_for(cx);
+        if vfs.namespace_count() <= 1 {
+            return;
+        }
+        let ns = cx.cur.ns.mnt;
+        cx.cur.fds.rewrite_paths(&mut |p| {
+            if p.ns() == ns {
+                p.clone()
+            } else {
+                vfs.open_in(p, ns)
+            }
+        });
     }
 
     /// `statfs(path, buf)` — write a plausible `struct statfs` for the
@@ -628,7 +608,9 @@ impl Kernel {
             }
             Some(_) => None,
         };
-        write_statfs_or_fault(mem, buf, &mut self.vfs_for(cx), path.as_deref())
+        let mut vfs = self.vfs_for(cx);
+        let path = path.map(|p| p.get());
+        write_statfs_or_fault(mem, buf, &mut vfs, path.as_deref())
     }
 
     /// `readlinkat(dirfd, path, buf, bufsz)` — copy the link target (truncated
@@ -1123,7 +1105,7 @@ impl Kernel {
                 Some(_) => return err(Errno::ENOENT),
                 None => return err(Errno::EBADF),
             };
-            return match vfs.readlink(&path) {
+            return match vfs.readlink(&path.get()) {
                 Ok(t) => {
                     let bytes = t.as_bytes();
                     let n = bytes.len().min(bufsz as usize);
@@ -1451,7 +1433,7 @@ impl Kernel {
         const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
         const AT_EMPTY_PATH: u64 = 0x1000;
         let of_fd = |cx: &ServiceCtx| match cx.cur.fds.get(dirfd as i32) {
-            Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Ok(path.clone()),
+            Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Ok(path.to_string()),
             _ => Err(err(Errno::EBADF)),
         };
         // A NULL path means dirfd *is* the file (futimens), and so does an
@@ -1601,12 +1583,12 @@ impl Kernel {
             Some(_) => return 0, // non-file fds: accept (nothing to chmod)
             None => return err(Errno::EBADF),
         };
-        if self.seal_blocks_chmod(vfs, &path, mode as u32) {
+        if self.seal_blocks_chmod(vfs, &path.get(), mode as u32) {
             return err(Errno::EPERM);
         }
-        match vfs.set_mode(&path, mode as u32) {
+        match vfs.set_mode(&path.get(), mode as u32) {
             Ok(()) => {
-                self.fsn_attrib(vfs, &path);
+                self.fsn_attrib(vfs, &path.get());
                 0
             }
             Err(e) => io_errno(&e),
@@ -1688,11 +1670,11 @@ impl Kernel {
             Some(_) => return 0, // non-file fds: accept (nothing to chown)
             None => return err(Errno::EBADF),
         };
-        match vfs.set_owner(&path, decode_id(uid), decode_id(gid)) {
+        match vfs.set_owner(&path.get(), decode_id(uid), decode_id(gid)) {
             Ok(()) => {
-                Self::chown_kills_caps(vfs, &path, uid, gid);
+                Self::chown_kills_caps(vfs, &path.get(), uid, gid);
                 if decode_id(uid).is_some() || decode_id(gid).is_some() {
-                    self.fsn_attrib(vfs, &path);
+                    self.fsn_attrib(vfs, &path.get());
                 }
                 0
             }
@@ -1844,7 +1826,7 @@ impl Kernel {
                 cx.cur.cwd.clone()
             } else {
                 match cx.cur.fds.get(dirfd as i32) {
-                    Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => path.clone(),
+                    Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => path.to_string(),
                     Some(_) => return 0,
                     None => return err(Errno::EBADF),
                 }
@@ -1959,17 +1941,20 @@ fn sandbox_of(info: &super::ProcInfo) -> crate::fs::Sandbox {
 /// kernel's spellings).
 pub(super) fn fd_link_target(fd: &Fd) -> String {
     match fd {
-        Fd::File { path, .. } if super::memfd_display(path).is_some() => {
-            super::memfd_display(path).unwrap_or_default()
+        Fd::File { path, .. } if super::memfd_display(&path.get()).is_some() => {
+            super::memfd_display(&path.get()).unwrap_or_default()
         }
         // A file on a hidden mount (detached, or kept from another mount
         // namespace) reads as its path within that mount, as Linux shows it.
-        Fd::File { path, .. } | Fd::Dir { path, .. } => match path.strip_prefix("/\0") {
-            Some(rest) => rest
-                .find('/')
-                .map_or_else(|| "/".to_string(), |i| rest[i..].to_string()),
-            None => path.clone(),
-        },
+        Fd::File { path, .. } | Fd::Dir { path, .. } => {
+            let path = path.get();
+            match path.strip_prefix("/\0") {
+                Some(rest) => rest
+                    .find('/')
+                    .map_or_else(|| "/".to_string(), |i| rest[i..].to_string()),
+                None => path.to_string(),
+            }
+        }
         Fd::Stdin | Fd::Stdout | Fd::Stderr => "/dev/null".to_string(),
         Fd::Tty => "/dev/tty".to_string(),
         Fd::PipeRead(i, ..) | Fd::PipeWrite(i, ..) => format!("pipe:[{i}]"),

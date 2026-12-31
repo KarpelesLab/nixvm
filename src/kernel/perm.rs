@@ -274,7 +274,7 @@ impl Kernel {
                 cx.cur.cwd.clone()
             } else {
                 match cx.cur.fds.get(dirfd as i32) {
-                    Some(Fd::Dir { path, .. }) => path.clone(),
+                    Some(Fd::Dir { path, .. }) => path.to_string(),
                     // Not a directory: the call itself says what's wrong.
                     _ => return Ok(()),
                 }
@@ -403,8 +403,8 @@ impl Kernel {
                     return None;
                 };
                 let mut vfs = self.vfs_for(cx);
-                let a = vfs.stat(path)?;
-                let denied = dac_applies(&mut vfs, path) && !who.permission(&a, MAY_EXEC);
+                let a = vfs.stat(&path.get())?;
+                let denied = dac_applies(&mut vfs, &path.get()) && !who.permission(&a, MAY_EXEC);
                 return denied.then(|| err(Errno::EACCES));
             }
             Sysno::Link => {
@@ -581,7 +581,7 @@ impl Kernel {
         }
         let mut old_abs = if old.is_empty() {
             match cx.cur.fds.get(olddir as i32) {
-                Some(Fd::File { path, .. }) => path.clone(),
+                Some(Fd::File { path, .. }) => path.to_string(),
                 _ => return None,
             }
         } else {

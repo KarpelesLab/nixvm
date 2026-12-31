@@ -879,6 +879,7 @@ impl Kernel {
             name: PINNED.into(),
             dev: 6,
             ino: file.inode(),
+            file: None,
         };
         if mem.map_file(start, n, prot, map).is_err() {
             return Err(err(Errno::ENOMEM));
@@ -1164,6 +1165,7 @@ impl Kernel {
             name: file.node().path().into(),
             dev: 6,
             ino: file.inode(),
+            file: None,
         };
         if mem.map_file(base, len, prot, map).is_err() {
             return err(Errno::ENOMEM);

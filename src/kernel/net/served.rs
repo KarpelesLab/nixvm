@@ -233,7 +233,7 @@ impl Kernel {
         };
         let mut vfs = self.vfs.lock().unwrap();
         vfs.enter(HOST_NS, "/");
-        vfs.stat(path).map(|a| a.size)
+        vfs.stat(&path.get()).map(|a| a.size)
     }
 
     /// Read the file `fd` is open on at `off` into `buf`, as the guest's
@@ -246,19 +246,19 @@ impl Kernel {
         let mut vfs = self.vfs.lock().unwrap();
         vfs.enter(HOST_NS, "/");
         // A memfd's (and /dev/shm file's) contents are its pages.
-        if let Some(id) = vfs.page_id(path)
+        if let Some(id) = vfs.page_id(&path.get())
             && let Some(obj) = self.shm.obj(id)
         {
             return obj.read(off, buf);
         }
         let mut got = 0;
         while got < buf.len() {
-            match vfs.read_at(path, off + got as u64, &mut buf[got..]) {
+            match vfs.read_at(&path.get(), off + got as u64, &mut buf[got..]) {
                 Ok(k) if k > 0 => got += k,
                 _ => break,
             }
         }
-        self.pc_after_read(&mut vfs, path, off, &mut buf[..got]);
+        self.pc_after_read(&mut vfs, &path.get(), off, &mut buf[..got]);
         got
     }
 
@@ -281,10 +281,9 @@ impl Kernel {
         let mut vfs = self.vfs.lock().unwrap();
         vfs.enter(HOST_NS, "/");
         vfs.stat(path)?;
-        let pin = self.pin_open(&mut vfs, path);
         Some(ServedFd(Fd::File {
-            path: path.to_string(),
-            offset: FileOffset::pinned(0, pin),
+            path: vfs.open_path(path),
+            offset: FileOffset::new(0),
             readable: true,
             writable: false,
         }))

@@ -1516,6 +1516,7 @@ impl Kernel {
             self.bump_pipe(&file, true);
             cx.cur.fds.alloc(file)
         };
+        self.adopt_open_files(cx);
         cx.cur.fds.set_cloexec(n, cloexec);
         i64::from(n)
     }

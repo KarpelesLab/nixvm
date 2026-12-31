@@ -129,6 +129,7 @@ fn a_private_copy_replaces_only_the_file_leaf_installed_by_map_file() {
             maywrite: true,
             dev: 0,
             ino: 7,
+            file: None,
             name: "lib.so".into(),
         },
     )

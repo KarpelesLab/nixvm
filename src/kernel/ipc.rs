@@ -1400,6 +1400,7 @@ impl Kernel {
                 name: name.into(),
                 dev: 1,
                 ino: id as u64,
+                file: None,
             },
         );
         let mm = cx.cur.mm;

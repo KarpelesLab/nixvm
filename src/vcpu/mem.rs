@@ -3697,6 +3697,7 @@ mod tests {
             name: "lib.so".into(),
             dev: 1,
             ino: 7,
+            file: None,
         };
         m.map_file(0x1_0000, pages * PAGE_SIZE, Prot::READ, map)
             .unwrap();
@@ -3717,6 +3718,7 @@ mod tests {
             name: "ro".into(),
             dev: 1,
             ino: 7,
+            file: None,
         };
         assert!(matches!(
             m.map_file(0x1_0000, PAGE_SIZE, Prot::rw(), map.clone()),
@@ -3770,6 +3772,7 @@ mod tests {
             name: n.into(),
             dev: 0,
             ino: 0,
+            file: None,
         };
         for p in 0..3 {
             f.name_range(0x1_0000 + 2 * p * PAGE_SIZE, PAGE_SIZE, named("a"))
@@ -3842,6 +3845,7 @@ mod tests {
             name: "lib.so".into(),
             dev: 1,
             ino: 7,
+            file: None,
         };
         m.map_file(0x1_0000, 40 * PAGE_SIZE, Prot::rw(), map)
             .unwrap();
@@ -4587,6 +4591,7 @@ mod tests {
             name: "reserved".into(),
             dev: 0,
             ino: 0,
+            file: None,
         };
         parent.map_file(at, len, Prot::NONE, reservation).unwrap();
         let touched = [at - PAGE_SIZE, at + len];

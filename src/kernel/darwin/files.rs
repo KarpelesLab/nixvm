@@ -357,7 +357,7 @@ impl Kernel {
     pub(super) fn darwin_fd_abs(cx: &ServiceCtx, fd: u64) -> Result<Option<String>, i64> {
         match cx.cur.fds.get(fd as i32) {
             None => Err(err(Errno::EBADF)),
-            Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Ok(Some(path.clone())),
+            Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Ok(Some(path.to_string())),
             Some(_) => Ok(None),
         }
     }
@@ -406,7 +406,7 @@ impl Kernel {
         let mut vfs = self.vfs_for(cx);
         if path == 0 {
             let abs = Self::darwin_fd_abs(cx, dirfd)?;
-            Self::fd_attrs(&mut vfs, cx, dirfd as i32).map(|a| (a, abs))
+            self.fd_attrs(&mut vfs, cx, dirfd as i32).map(|a| (a, abs))
         } else {
             self.stat_at_path(&mut vfs, cx, dirfd as i64, path, flags & NOFOLLOW, mem)
         }
@@ -934,7 +934,7 @@ impl Kernel {
             vec![cx.cur.exe.clone(), cx.cur.cwd.clone(), cx.cur.root.clone()];
         for (_, fd) in cx.cur.fds.iter() {
             if let Fd::File { path, .. } | Fd::Dir { path, .. } = fd {
-                held.push(path.clone());
+                held.push(path.to_string());
             }
         }
         let found = {

@@ -437,7 +437,7 @@ impl Kernel {
         let (Fd::File { path, .. } | Fd::Dir { path, .. }) = cx.cur.fds.get(fd as i32)? else {
             return None;
         };
-        let inside = format!("/proc/{}", self.vfs_for(cx).proc_path(path)?);
+        let inside = format!("/proc/{}", self.vfs_for(cx).proc_path(&path.get())?);
         self.refresh_procfs(cx, &inside, mem)
     }
 
