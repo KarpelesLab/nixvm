@@ -300,7 +300,8 @@ impl Kernel {
         let mut vfs = self.vfs.lock().unwrap();
         vfs.enter(HOST_NS, "/");
         if vfs.stat(path).is_some() {
-            vfs.unlink(path).map_err(errno)?;
+            // (A client may have the last one open still.)
+            self.unlink_keep_open(&mut vfs, path).map_err(errno)?;
         }
         vfs.create(path, mode).map_err(errno)?;
         let mut off = 0;

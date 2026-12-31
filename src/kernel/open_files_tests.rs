@@ -332,6 +332,23 @@ fn a_refused_rename_keeps_its_target() {
     });
 }
 
+/// What nixvm hands a client (a keymap) stays what it was in the client's
+/// hands when nixvm writes the next one.
+#[test]
+fn a_served_file_written_again_leaves_the_open_one() {
+    on_each(|fs, vm| {
+        vm.k.served_write_file("/m/served", b"first", 0o444)
+            .unwrap();
+        let fd = vm.open("/m/served", 0);
+        vm.k.served_write_file("/m/served", b"second", 0o444)
+            .unwrap();
+        assert_eq!(vm.pread(fd, 0, 99), b"first", "{fs}");
+        assert_eq!(vm.read("/m/served", 0, 99), b"second", "{fs}");
+        vm.ok(Sysno::Close, [fd, 0, 0, 0, 0, 0]);
+        assert!(vm.k.orphans.lock().unwrap().is_empty(), "{fs}");
+    });
+}
+
 /// A lower file opened for writing is one file from then on: what's written
 /// to it shows in a mapping made before the write, and the other way round.
 #[test]

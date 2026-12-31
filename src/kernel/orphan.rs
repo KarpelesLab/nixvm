@@ -95,6 +95,15 @@ impl Kernel {
         Ok(hidden)
     }
 
+    /// Remove file `path`, which lives on for whatever has it open.
+    pub(super) fn unlink_keep_open(&self, vfs: &mut MountTable, path: &str) -> std::io::Result<()> {
+        if vfs.is_open(path) {
+            self.orphan_move(vfs, path).map(|_| ())
+        } else {
+            vfs.unlink(path)
+        }
+    }
+
     /// Give the orphan at `hidden` the name `path` back: what was to take
     /// its place didn't.
     fn orphan_return(&self, vfs: &mut MountTable, hidden: &str, path: &str) {
