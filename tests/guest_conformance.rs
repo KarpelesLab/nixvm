@@ -1017,6 +1017,24 @@ fn a_file_in_a_host_directory_is_one_however_it_is_reached() {
     passes_in_a_host_directory("same_file", &["/work"]);
 }
 
+/// The locks on a file of an overlay's lower layer hold once a write has
+/// copied it up (`tests/guest/same_file.c`).
+#[test]
+fn locks_go_along_when_an_overlay_copies_their_file_up() {
+    let Some(root) = built() else { return };
+    // (Three: the guest uses one for each kind of lock.)
+    for i in 0..3 {
+        std::fs::write(root.join(format!("locked{i}")), "lower").unwrap();
+    }
+    for env in [&[][..], &[("NIXVM_INTERP", "1")]] {
+        let out = text(&run(root, "same_file", &["--lower", "/locked"], env, "60"));
+        assert!(
+            out.lines().any(|l| l == "PASS") && out.contains("== lower"),
+            "{env:?}:\n{out}"
+        );
+    }
+}
+
 /// `program` passes on both backends with an empty host directory at `/work`,
 /// and leaves nothing there.
 fn passes_in_a_host_directory(program: &str, args: &[&str]) {

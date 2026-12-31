@@ -898,6 +898,7 @@ fn files_restore_in_process_and_across_backends() {
         &[
             "owner 1234 sig 10",
             "posix lock write by parent 1; ofd lock read pid -1; flock -1/",
+            "bound: posix lock write; flock -1",
             "unlinked: unlinked data, name gone",
             "mapped: stored, links 1",
             "waiter: setlkw 0 flock 0",

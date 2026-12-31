@@ -1077,6 +1077,26 @@ impl MountTable {
             .any(|m| self.devs.get(&fs_key(m)) == Some(&dev))
     }
 
+    /// The device filesystem `fs` is, if it's mounted.
+    pub(crate) fn fs_dev(&self, fs: &SharedFs) -> Option<u64> {
+        self.devs
+            .get(&(Arc::as_ptr(fs).cast::<()>() as usize))
+            .copied()
+    }
+
+    /// The device of the filesystem mounted at `point`, in this mount
+    /// namespace if there is one there, else in another.
+    pub(crate) fn dev_at(&self, point: &str) -> Option<u64> {
+        let m = if point == GLOBAL_DIR {
+            self.global.as_ref()
+        } else {
+            let mut elsewhere = self.parked.values().flatten().rev();
+            let here = self.mounts.iter().rev().find(|m| m.point == point);
+            here.or_else(|| elsewhere.find(|m| m.point == point))
+        };
+        self.devs.get(&fs_key(m?)).copied()
+    }
+
     /// The host's file behind `abs_path`, if it is in a host directory
     /// (see [`MountFs::host_handle`]).
     #[cfg(any(target_os = "linux", nixvm_linux))]

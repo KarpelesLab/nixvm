@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 
 use super::super::{FdTable, FileOffset, Kernel, Shared};
 use super::unsupported;
+use crate::fs::mount::{GLOBAL_DIR, SharedFs};
 use crate::snapshot::SnapshotError;
 use crate::snapshot::image as img;
 
@@ -25,6 +26,7 @@ impl Kernel {
         sh: &Shared,
         files_map: &BTreeMap<usize, u32>,
         ofd_ids: &BTreeMap<usize, u64>,
+        filesystems: &[(String, SharedFs)],
     ) -> Result<Option<img::FilesImage>, SnapshotError> {
         let mut out = img::FilesImage {
             compat: img::FILES_COMPAT,
@@ -53,10 +55,27 @@ impl Kernel {
                 out.nameless.push(i as u64);
             }
         }
+        // Each filesystem's device, its index and where it's mounted.
+        let mut devs = BTreeMap::new();
+        {
+            let vfs = self.vfs.lock().unwrap();
+            for (i, (point, fs)) in filesystems.iter().enumerate() {
+                if let Some(dev) = vfs.fs_dev(fs) {
+                    devs.insert(dev, (Some(i as u32), point.clone()));
+                }
+            }
+            if let Some(dev) = vfs.dev_at(GLOBAL_DIR) {
+                devs.insert(dev, (None, GLOBAL_DIR.to_string()));
+            }
+        }
         self.locks
             .lock()
             .unwrap()
-            .snapshot_image(|id| ofd_ids.get(&id).copied(), &mut out)
+            .snapshot_image(
+                |id| ofd_ids.get(&id).copied(),
+                |dev| devs.get(&dev).cloned(),
+                &mut out,
+            )
             .map_err(unsupported)?;
         if out.fd_meta.is_empty()
             && out.orphans.is_empty()
@@ -96,13 +115,19 @@ impl Kernel {
         for (i, path) in f.orphans.iter().enumerate() {
             self.add_orphan(&mut vfs, path, !f.nameless.contains(&(i as u64)));
         }
-        drop(vfs);
+        let filesystems = vfs.snapshot_tables().filesystems;
+        let dev = |fs: Option<u32>, point: &str| {
+            fs.and_then(|i| filesystems.get(i as usize))
+                .filter(|(p, _)| p == point)
+                .and_then(|(_, fs)| vfs.fs_dev(fs))
+                .or_else(|| vfs.dev_at(point))
+        };
         self.orphan_seq
             .fetch_max(f.orphan_seq, std::sync::atomic::Ordering::Relaxed);
         self.locks
             .lock()
             .unwrap()
-            .restore_image(f, |i| ofds.get(i as usize).map(FileOffset::id))
+            .restore_image(f, |i| ofds.get(i as usize).map(FileOffset::id), dev)
             .map_err(super::corrupt)
     }
 }

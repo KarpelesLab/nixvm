@@ -301,12 +301,6 @@ impl Kernel {
         Ok(())
     }
 
-    /// The mount path and inode used for serialized locks.
-    pub(super) fn path_key(vfs: &mut MountTable, path: &str) -> Option<(String, u64)> {
-        let ino = vfs.stat(path)?.inode;
-        Some((vfs.mount_point_of(path)?, ino))
-    }
-
     /// The pages of the file at `path`, as mappings map them: a
     /// shared-memory file's own (its contents), or the page cache's for any
     /// other regular file (made now if the file has none).

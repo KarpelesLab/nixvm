@@ -263,11 +263,11 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
 }
 
 /// Who is told that a node has another inode number from now on: the
-/// kernel's change notifications (inotify, kqueue), which watch a node by
-/// its device and inode number. An overlay's copy-up moves a node from its
-/// lower layer's inode to its upper layer's, and a watch has to follow.
+/// kernel's change notifications (inotify, kqueue) and file locks, which know
+/// a node by its device and inode number. An overlay's copy-up moves a node from its
+/// lower layer's inode to its upper layer's, and they have to follow.
 pub trait NodeMoves: Send + Sync + std::fmt::Debug {
-    /// Whether anything watches at all: a move is only worth telling then.
+    /// Whether anything watches or is locked at all: a move is only worth telling then.
     fn active(&self) -> bool;
     /// The node of device `dev` that was inode `from` is inode `to`.
     fn moved(&self, dev: u64, from: u64, to: u64);

@@ -2545,7 +2545,7 @@ pub struct Kernel {
     /// `EVFILT_VNODE`), and what they were told. Its lock is a leaf.
     fsnotify: Arc<fsnotify::FsNotify>,
     /// Record/OFD/`flock` locks and memfd seals (see [`fcntl`]). A leaf lock.
-    locks: Mutex<fcntl::FileLocks>,
+    locks: Arc<Mutex<fcntl::FileLocks>>,
     /// Snapshot requests, and whether a scheduler runs the machine (see
     /// [`snapshot`]).
     snap: Arc<snapshot::SnapCtl>,
@@ -3220,10 +3220,14 @@ impl Kernel {
         let store: Arc<dyn crate::fs::PageStore> = shm.clone();
         mounts.attach_pages(&store);
         mounts.mount_global(Box::new(crate::fs::TmpFs::shmem()));
-        // A watch is on an inode: a filesystem that gives a node another
-        // one (an overlay's copy-up) says so.
+        // A watch is on an inode, as a lock is: a filesystem that gives a
+        // node another one (an overlay's copy-up) says so.
         let fsnotify = Arc::new(fsnotify::FsNotify::new(&memory_quota));
-        mounts.attach_node_moves(fsnotify.clone());
+        let locks = Arc::new(Mutex::new(fcntl::FileLocks::default()));
+        mounts.attach_node_moves(Arc::new(fcntl::Moves {
+            fsnotify: fsnotify.clone(),
+            locks: locks.clone(),
+        }));
         let pids = Arc::new(Mutex::new(pidns::PidNamespaces::default()));
         let users = Arc::new(Mutex::new(userns::UserNamespaces::default()));
         // The hierarchy a `cgroup2` mount made before the kernel shows, if any.
@@ -3326,7 +3330,7 @@ impl Kernel {
             #[cfg(feature = "darwin")]
             darwin_bootstrap: std::sync::OnceLock::new(),
             fsnotify,
-            locks: Mutex::new(fcntl::FileLocks::default()),
+            locks,
             snap,
             attached: attached::Sessions::default(),
             exec_env: Vec::new(),
@@ -5760,7 +5764,7 @@ impl Kernel {
             ("unsupported_sub", &self.unsupported_sub),
             ("page_cache", &self.page_cache),
             ("orphans", &self.orphans),
-            ("locks", &self.locks),
+            ("locks", &*self.locks),
         ]
     }
 

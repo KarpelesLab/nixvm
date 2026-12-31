@@ -1,7 +1,8 @@
 // Files across a snapshot (tests/snapshot.rs): a flock and a POSIX record
 // lock the parent holds, with a child blocked waiting for both; an OFD lock;
 // fcntl owner and signal; an open file that was unlinked; a shared mapping of
-// a file that has another name since. Prints "ready"
+// a file that has another name since; locks taken through a bind mount that is
+// mounted over since. Prints "ready"
 // once set up, then sleeps; what it prints after must be the same whether or
 // not it was snapshotted and restored meanwhile.
 #define _GNU_SOURCE
@@ -12,6 +13,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -49,6 +51,14 @@ int main(void) {
     close(m);
     if (map == MAP_FAILED || link("/tmp/mapped", "/tmp/linked") || unlink("/tmp/mapped"))
         return 95;
+    // Locks through one mount of a filesystem, to be met through the other.
+    mkdir("/tmp/m", 0755);
+    mkdir("/tmp/b", 0755);
+    if (mount("none", "/tmp/m", "tmpfs", 0, NULL) || mount("/tmp/m", "/tmp/b", NULL, MS_BIND, NULL))
+        return 96;
+    int bound = open("/tmp/b/lockf", O_CREAT | O_RDWR, 0644);
+    if (flock(bound, LOCK_EX) || setlk(bound, F_SETLK, F_WRLCK, 0, 0) || mount("none", "/tmp/b", "tmpfs", 0, NULL))
+        return 97;
 
     int go[2];
     pipe(go);
@@ -83,6 +93,9 @@ int main(void) {
                a.l_type == F_WRLCK ? "write" : "none", a.l_pid == me,
                b.l_type == F_RDLCK ? "read" : "none", b.l_pid,
                nb, nb ? strerror(errno) : "-");
+        f = open("/tmp/m/lockf", O_RDWR);
+        a = getlk(f, F_GETLK, F_WRLCK, 0, 0);
+        printf("bound: posix lock %s; flock %d\n", a.l_type == F_WRLCK ? "write" : "none", flock(f, LOCK_EX | LOCK_NB));
         fflush(stdout);
         _exit(0);
     }

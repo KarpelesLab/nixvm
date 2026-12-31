@@ -2121,7 +2121,7 @@ impl Kernel {
         }
 
         // The files and memory areas' state.
-        let files_img = self.capture_files(&sh, &files_map, &ofd_ids)?;
+        let files_img = self.capture_files(&sh, &files_map, &ofd_ids, &tables.filesystems)?;
         let mut mem_cap = self.capture_memory(&sh, &mm_map, shm_fs)?;
         let video = graphics::capture(self, services, graphics, &mut mem_cap)?;
         let sound_img = sound::capture(self, &sound_files, &mut mem_cap)?;

@@ -1456,6 +1456,10 @@ record! {
         7 => end: u64,
         /// The pid `F_GETLK` reports.
         8 => pid: i32,
+        /// The filesystem (an [`FsTree::index`]), which `point` alone
+        /// doesn't tell where another is mounted over it or in another mount
+        /// namespace; `None`: the one memfds live in, or an older snapshot's.
+        9 => fs: Option<u32>,
     }
 }
 
@@ -1466,6 +1470,8 @@ record! {
         2 => ino: u64,
         3 => ofd: u64,
         4 => exclusive: bool,
+        /// As [`RecLockImage`]'s.
+        5 => fs: Option<u32>,
     }
 }
 

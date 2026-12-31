@@ -17,10 +17,13 @@
 //!   ([`super::FileOffset`] identity), shared by dups and fork children, and
 //!   go away when its last descriptor closes.
 //!
-//! Files are identified by `(mount point, inode)` so every path to a file
-//! shares its locks. Lock state sits behind a leaf lock ([`Kernel::locks`]).
+//! Files are identified by device and inode, so every way to a file (another
+//! link, a bind mount, another mount namespace) meets the same locks, which
+//! go along when an overlay's copy-up gives the file another inode ([`Moves`]).
+//! Lock state sits behind a leaf lock ([`Kernel::locks`]).
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use super::{Fd, Kernel, ServiceCtx, Shared, err};
 use crate::abi::errno::Errno;
@@ -49,8 +52,8 @@ const F_SEAL_EXEC: u32 = 0x20;
 const MOST_RECORD_LOCKS_PER_FILE: usize = 1 << 14;
 const MOST_RECORD_LOCKS: usize = 1 << 17;
 
-/// The mount path and inode recorded for a file lock.
-type FileKey = (String, u64);
+/// A locked file: its device and inode.
+type FileKey = (u64, u64);
 
 /// Who holds a record lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,17 +98,31 @@ impl FileLocks {
         self.records.is_empty() && self.flocks.is_empty()
     }
 
+    /// The file `from` is `to` from now on, with the locks on it.
+    fn moved(&mut self, from: FileKey, to: FileKey) {
+        if let Some(mut v) = self.records.remove(&from) {
+            self.records.entry(to).or_default().append(&mut v);
+        }
+        if let Some(mut v) = self.flocks.remove(&from) {
+            self.flocks.entry(to).or_default().append(&mut v);
+        }
+    }
+
     /// The locks and seals as a snapshot records them, an open file
-    /// description named by its index (`ofd` of its identity); an error
+    /// description named by its index (`ofd` of its identity), a device by
+    /// its filesystem's index and where that is mounted (`fs_of`); an error
     /// naming what can't be: a lock of a description no descriptor holds.
     pub(super) fn snapshot_image(
         &self,
         ofd: impl Fn(usize) -> Option<u64>,
+        fs_of: impl Fn(u64) -> Option<(Option<u32>, String)>,
         out: &mut crate::snapshot::image::FilesImage,
     ) -> Result<(), String> {
         use crate::snapshot::image::{FlockImage, RecLockImage};
         let lost = || "a lock held by an open file description in flight".to_string();
-        for ((point, ino), v) in &self.records {
+        let nowhere = || "a lock on a file of a filesystem that isn't mounted".to_string();
+        for ((dev, ino), v) in &self.records {
+            let (fs, point) = fs_of(*dev).ok_or_else(nowhere)?;
             for l in v {
                 let (process, o) = match l.owner {
                     Owner::Process(p) => (p, None),
@@ -120,16 +137,19 @@ impl FileLocks {
                     start: l.start,
                     end: l.end,
                     pid: l.pid,
+                    fs,
                 });
             }
         }
-        for ((point, ino), v) in &self.flocks {
+        for ((dev, ino), v) in &self.flocks {
+            let (fs, point) = fs_of(*dev).ok_or_else(nowhere)?;
             for l in v {
                 out.flocks.push(FlockImage {
                     point: point.clone(),
                     ino: *ino,
                     ofd: ofd(l.ofd).ok_or_else(lost)?,
                     exclusive: l.exclusive,
+                    fs,
                 });
             }
         }
@@ -138,20 +158,25 @@ impl FileLocks {
     }
 
     /// Put a snapshot's locks and seals back, `ofd` giving the identity of
-    /// the restored open file description of an index.
+    /// the restored open file description of an index, `dev` the device of a
+    /// filesystem as [`Self::snapshot_image`] named it.
     pub(super) fn restore_image(
         &mut self,
         img: &crate::snapshot::image::FilesImage,
         ofd: impl Fn(u64) -> Option<usize>,
+        dev: impl Fn(Option<u32>, &str) -> Option<u64>,
     ) -> Result<(), String> {
         let bad = || "a lock of no open file description".to_string();
+        let on = |fs, point: &str| {
+            dev(fs, point).ok_or_else(|| format!("a lock on {point:?}, which isn't mounted"))
+        };
         for l in &img.records {
             let owner = match l.ofd {
                 Some(i) => Owner::Ofd(ofd(i).ok_or_else(bad)?),
                 None => Owner::Process(l.process),
             };
             self.records
-                .entry((l.point.clone(), l.ino))
+                .entry((on(l.fs, &l.point)?, l.ino))
                 .or_default()
                 .push(RecLock {
                     owner,
@@ -164,7 +189,7 @@ impl FileLocks {
         }
         for l in &img.flocks {
             self.flocks
-                .entry((l.point.clone(), l.ino))
+                .entry((on(l.fs, &l.point)?, l.ino))
                 .or_default()
                 .push(Flock {
                     ofd: ofd(l.ofd).ok_or_else(bad)?,
@@ -256,7 +281,7 @@ impl FileLocks {
         if out.is_empty() {
             self.records.remove(key);
         } else {
-            self.records.insert(key.clone(), out);
+            self.records.insert(*key, out);
         }
         Ok(())
     }
@@ -287,6 +312,25 @@ impl FileLocks {
         self.records.retain(|_, v| !v.is_empty());
         self.flocks.retain(|_, v| !v.is_empty());
         any
+    }
+}
+
+/// Who hears of nodes that get another inode number: whoever watches one, and
+/// the locks on it.
+#[derive(Debug)]
+pub(super) struct Moves {
+    pub(super) fsnotify: Arc<super::fsnotify::FsNotify>,
+    pub(super) locks: Arc<Mutex<FileLocks>>,
+}
+
+impl crate::fs::NodeMoves for Moves {
+    fn active(&self) -> bool {
+        crate::fs::NodeMoves::active(&*self.fsnotify) || !self.locks.lock().unwrap().is_empty()
+    }
+
+    fn moved(&self, dev: u64, from: u64, to: u64) {
+        crate::fs::NodeMoves::moved(&*self.fsnotify, dev, from, to);
+        self.locks.lock().unwrap().moved((dev, from), (dev, to));
     }
 }
 
@@ -342,7 +386,7 @@ fn read_flock(
 impl Kernel {
     /// The lock key of the file at `path`.
     fn lock_key(vfs: &mut MountTable, path: &str) -> Option<FileKey> {
-        Self::path_key(vfs, path)
+        vfs.stat(path).map(|a| (a.dev, a.inode))
     }
 
     /// Release the locks closing descriptor `f` drops: the process's POSIX
@@ -372,13 +416,16 @@ impl Kernel {
         if self.locks.lock().unwrap().is_empty() {
             return;
         }
+        // (A file that can't be found has no locks of the process's left to
+        // tell from its others.)
         let key = Self::lock_key(vfs, &path.get());
+        let found = key.is_some();
         let tgid = cx.cur.tgid;
         let last = offset.refs() == 1;
         let ofd = offset.id();
         let released = self.locks.lock().unwrap().drop_where(
             key.as_ref(),
-            |l| l.owner == Owner::Process(tgid) || (last && l.owner == Owner::Ofd(ofd)),
+            |l| (found && l.owner == Owner::Process(tgid)) || (last && l.owner == Owner::Ofd(ofd)),
             |l| last && l.ofd == ofd,
         );
         if released {
@@ -951,7 +998,7 @@ impl Kernel {
         };
         let ofd = offset.id();
         let mut locks = self.locks.lock().unwrap();
-        let list = locks.flocks.entry(key.clone()).or_default();
+        let list = locks.flocks.entry(key).or_default();
         if kind == LOCK_UN {
             list.retain(|l| l.ofd != ofd);
             if list.is_empty() {
@@ -1008,7 +1055,7 @@ mod tests {
     fn record_locks_merge_and_stop_at_a_ceiling() {
         use super::{F_RDLCK, F_UNLCK, F_WRLCK, FileLocks, MOST_RECORD_LOCKS_PER_FILE, Owner};
         let mut l = FileLocks::default();
-        let key = ("/".to_string(), 7);
+        let key = (1, 7);
         let me = Owner::Process(1);
         let ranges = |l: &FileLocks| {
             let mut r: Vec<_> = l.records[&key]

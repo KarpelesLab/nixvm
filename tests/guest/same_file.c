@@ -6,10 +6,13 @@
  * - tmpfiles: a file without a name has no links (O_TMPFILE, memfd_create),
  *   and one once linkat gave it a name; one that lost its last name, or was
  *   opened with O_EXCL, gets none (mm/shmem.c; fs/namei.c vfs_tmpfile, vfs_link).
+ * - locks: flock, POSIX and OFD locks are of the inode (fs/locks.c): they meet
+ *   through hard links and bind mounts, and across an overlay's copy-up.
  *
  * Runs in each directory named on the command line, or in /tmp and /mnt (in
- * the VM a tmpfs, and the overlay over the root). `--only links`
- * (or another of the above) runs that alone.
+ * the VM a tmpfs, and the overlay over the root). `--lower FILE` names a file
+ * only an overlay's lower layer has (with 0, 1 and 2 after it), and
+ * `--only links` (or another of the above) runs that alone.
  *
  * Passes on Linux as any user: `./same_file /dev/shm "$HOME"`, and with the
  * mounts: `unshare -Urm ./same_file /tmp`.
@@ -148,6 +151,108 @@ static void tmpfiles(void) {
     close(fd);
 }
 
+/* ---- locks ---- */
+
+enum { FLOCK, POSIX, OFD, KINDS };
+static const char *const kinds[] = {"flock", "POSIX", "OFD"};
+
+/* Take (or drop) a lock on all of the file: 0, or the errno. */
+static int lock(int fd, int kind, int type) {
+    int r;
+    if (kind == FLOCK) {
+        r = flock(fd, (type == F_WRLCK ? LOCK_EX : type == F_RDLCK ? LOCK_SH : LOCK_UN) | LOCK_NB);
+    } else {
+        struct flock l = {.l_type = type, .l_whence = SEEK_SET};
+        r = fcntl(fd, kind == POSIX ? F_SETLK : F_OFD_SETLK, &l);
+    }
+    return r == 0 ? 0 : errno;
+}
+
+/* In another process: whether the lock is refused on `path`. */
+static int refused(const char *path, int flags, int kind, int type) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int fd = open(path, flags);
+        if (fd < 0) _exit(100);
+        _exit(lock(fd, kind, type));
+    }
+    int st;
+    waitpid(pid, &st, 0);
+    int e = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    if (e == EAGAIN || e == EACCES) return 1;
+    if (e) printf("FAIL: %s: %s on %s: errno %d\n", base, kinds[kind], path, e), fails++;
+    return 0;
+}
+
+/* A lock taken through `a` holds against `b`, the other way about, and is
+ * gone from both when it's dropped. */
+static void meet(const char *a, const char *b, const char *how) {
+    for (int k = 0; k < KINDS; k++) {
+        for (int turn = 0; turn < 2; turn++) {
+            const char *here = turn ? b : a, *there = turn ? a : b;
+            int fd = open(here, O_RDWR);
+            CHECK(fd >= 0 && lock(fd, k, F_WRLCK) == 0, "%s: %s", how, kinds[k]);
+            CHECK(refused(there, O_RDWR, k, F_WRLCK), "%s: two %s locks at once", how, kinds[k]);
+            CHECK(lock(fd, k, F_RDLCK) == 0 && !refused(there, O_RDWR, k, F_RDLCK) && refused(there, O_RDWR, k, F_WRLCK),
+                  "%s: a shared %s lock", how, kinds[k]);
+            CHECK(lock(fd, k, F_UNLCK) == 0 && !refused(there, O_RDWR, k, F_WRLCK), "%s: %s dropped", how, kinds[k]);
+            close(fd);
+        }
+    }
+}
+
+static void locks_bound(void) {
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return;
+    mkdir("m", 0755);
+    mkdir("bound", 0755);
+    close(make("m/a", 'x', 1));
+    CHECK(mount("m", "bound", NULL, MS_BIND, NULL) == 0, "bind mount");
+    meet("m/a", "bound/a", "a bind mount");
+    /* Held while the mount it was taken through goes. */
+    for (int k = 0; k < KINDS; k++) {
+        CHECK(k == 0 || mount("m", "bound", NULL, MS_BIND, NULL) == 0, "bind mount");
+        int fd = open("bound/a", O_RDWR);
+        CHECK(lock(fd, k, F_WRLCK) == 0, "lock");
+        CHECK(umount2("bound", MNT_DETACH) == 0, "umount");
+        CHECK(refused("m/a", O_RDWR, k, F_WRLCK), "%s: the mount it was taken through gone", kinds[k]);
+        CHECK(rename("m/a", "m/b") == 0, "rename");
+        CHECK(refused("m/b", O_RDWR, k, F_WRLCK), "%s: renamed", kinds[k]);
+        CHECK(rename("m/b", "m/a") == 0, "rename");
+        close(fd);
+        CHECK(!refused("m/a", O_RDWR, k, F_WRLCK), "%s: closed", kinds[k]);
+    }
+    unlink("m/a");
+    CHECK(rmdir("m") == 0 && rmdir("bound") == 0, "rmdir");
+}
+
+static void locks(void) {
+    close(make("a", 'x', 1));
+    CHECK(link("a", "b") == 0, "link");
+    meet("a", "b", "a hard link");
+    unlink("a"); unlink("b");
+    apart(locks_bound, "locks through a bind mount");
+}
+
+/* A lock on a file of an overlay's lower layer goes on holding once a write
+ * has copied it up. `name`s are used up: one copy-up each. */
+static void lower(const char *name) {
+    base = name;
+    for (int k = 0; k < KINDS; k++) {
+        char path[256];
+        snprintf(path, sizeof path, "%s%d", name, k);
+        int fd = open(path, O_RDONLY);
+        CHECK(fd >= 0 && lock(fd, k, F_RDLCK) == 0, "%s before the copy-up", kinds[k]);
+        int up = open(path, O_RDWR);
+        CHECK(up >= 0 && pwrite(up, "u", 1, 0) == 1, "copy up");
+        /* (Closing any descriptor of it drops a process's POSIX locks.) */
+        CHECK(refused(path, O_RDWR, k, F_WRLCK), "%s: lost in the copy-up", kinds[k]);
+        CHECK(!refused(path, O_RDWR, k, F_RDLCK), "%s: shared after the copy-up", kinds[k]);
+        CHECK(lock(fd, k, F_UNLCK) == 0 && !refused(path, O_RDWR, k, F_WRLCK), "%s: dropped after the copy-up", kinds[k]);
+        close(up); close(fd);
+    }
+}
+
 static const char *only;
 static int wanted(const char *what) {
     return !only || !strcmp(only, what);
@@ -165,6 +270,7 @@ static void check_dir(const char *dir) {
     printf("== %s\n", path);
     if (wanted("links")) links();
     if (wanted("tmpfiles")) tmpfiles();
+    if (wanted("locks")) locks();
     CHECK(chdir("/") == 0 && rmdir(path) == 0, "something is left in %s", path);
 }
 
@@ -172,7 +278,10 @@ int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     int named = 0;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--only") && i + 1 < argc) {
+        if (!strcmp(argv[i], "--lower") && i + 1 < argc) {
+            lower(argv[++i]);
+            printf("== lower\n");
+        } else if (!strcmp(argv[i], "--only") && i + 1 < argc) {
             only = argv[++i];
             continue;
         } else {
