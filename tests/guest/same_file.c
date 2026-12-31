@@ -395,7 +395,22 @@ static void nowhere(ino_t ino, const char *how) {
     CHECK(open("x", O_RDONLY) == -1 && errno == ENOENT, "%s: open", how);
     int fd = open(".", O_RDONLY | O_DIRECTORY);
     CHECK(fd >= 0 && fstat(fd, &st) == 0 && st.st_ino == ino, "%s: open .", how);
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    CHECK(stat(path, &st) == 0 && st.st_ino == ino, "%s: stat %s", how, path);
+    snprintf(path, sizeof path, "/proc/self/fd/%d/x", fd);
+    CHECK(stat(path, &st) == -1 && errno == ENOENT, "%s: stat %s", how, path);
+    CHECK(fstatat(fd, "./.", &st, 0) == 0 && st.st_ino == ino, "%s: fstatat ./.", how);
+    CHECK(openat(fd, "x", O_CREAT | O_RDWR, 0600) == -1 && errno == ENOENT, "%s: openat", how);
+    CHECK(open(".", O_RDWR) == -1 && errno == EISDIR, "%s: write .", how);
     close(fd);
+    CHECK(stat("/proc/self/cwd", &st) == 0 && st.st_ino == ino, "%s: stat /proc/self/cwd", how);
+    CHECK(stat("/proc/self/cwd/.", &st) == 0 && st.st_ino == ino, "%s: stat /proc/self/cwd/.", how);
+    CHECK(access(".", X_OK) == 0 && chdir("./") == 0 && chdir("/proc/self/cwd") == 0, "%s: chdir .", how);
+    CHECK(mkdir(".", 0700) == -1 && errno == EEXIST, "%s: mkdir .", how);
+    CHECK(unlink("x") == -1 && errno == ENOENT, "%s: unlink", how);
+    CHECK(rename("x", "y") == -1 && errno == ENOENT, "%s: rename", how);
+    CHECK(stat("..", &st) == 0 && st.st_ino != ino, "%s: stat ..", how);
 }
 
 static void *other_thread(void *arg) {
@@ -474,7 +489,26 @@ static void place_moves(void) {
     snprintf(y, sizeof y, "%s/r", top);
     CHECK(chdir("q") == 0 && stat(".", &st) == 0 && mkdir(y, 0755) == 0 && rename(y, x) == 0, "a rename onto it");
     nowhere(st.st_ino, "replaced");
-    CHECK(chdir(top) == 0 && rmdir("p/q") == 0 && rmdir("p") == 0, "clean");
+    /* Another process's. */
+    snprintf(y, sizeof y, "/proc/%d/cwd", getpid());
+    ino_t ino = st.st_ino;
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) {
+        fails = 0;
+        CHECK(chdir("/") == 0 && stat(y, &st) == 0 && st.st_ino == ino && chdir(y) == 0, "another's %s", y);
+        nowhere(ino, "another's");
+        _exit(fails != 0);
+    }
+    CHECK(child(pid), "another process's");
+    /* And the one it was in. */
+    CHECK(rmdir(x) == 0 && stat("..", &st) == 0 && st.st_nlink > 0, "a rename onto it, removed");
+    ino = st.st_ino;
+    snprintf(x, sizeof x, "%s/p", top);
+    CHECK(rmdir(x) == 0 && stat("..", &st) == 0 && st.st_ino == ino && st.st_nlink == 0, "the one it was in removed");
+    CHECK(chdir("..") == 0, "out of a removed directory into one");
+    nowhere(ino, "the one it was in");
+    CHECK(stat("../..", &st) == 0 && chdir("..") == 0 && in(""), "out of both");
 }
 
 /* A root directory (chroot) goes along too, as does what is mounted. */
