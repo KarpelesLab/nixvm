@@ -11,6 +11,7 @@
 
 use crate::abi::errno::Errno;
 
+use super::namei::{O_CREAT, OpenHow};
 use super::{Fd, Kernel, RunState, ServiceCtx, Shared, err};
 use crate::vcpu::GuestMemory;
 
@@ -596,17 +597,32 @@ impl Kernel {
                 Some(NamespaceFile(kind, id)),
             ),
             Sysno::Open | Sysno::Openat | Sysno::Openat2 => {
-                let flags = match sys {
-                    Sysno::Open => args[1],
+                let how = match sys {
+                    Sysno::Open => OpenHow::of_open(self.arch, args[1], args[2]),
                     // Let the regular openat2 path enforce resolution restrictions.
                     Sysno::Openat2
                         if args[3] != 24 || mem.read_u64(args[2].wrapping_add(16)).ok()? != 0 =>
                     {
                         return None;
                     }
-                    Sysno::Openat2 => mem.read_u64(args[2]).ok()?,
-                    _ => args[2],
+                    Sysno::Openat2 => {
+                        let mode = mem.read_u64(args[2].wrapping_add(8)).ok()?;
+                        OpenHow::of_openat2(self.arch, mem.read_u64(args[2]).ok()?, mode, 0)
+                    }
+                    _ => OpenHow::of_open(self.arch, args[2], args[3]),
                 };
+                let how = match how {
+                    Ok(how) => how,
+                    Err(e) => return Some(e),
+                };
+                let slash = Self::trailing_slash(&raw);
+                if !how.follow && !slash || slash && how.has(O_CREAT) {
+                    return None; // the link itself, which is the filesystem's
+                }
+                if how.directory || slash {
+                    return Some(err(Errno::ENOTDIR));
+                }
+                let flags = how.flags;
                 let fd = cx.cur.fds.alloc(Fd::Namespace { kind, id });
                 cx.cur.fds.set_cloexec(fd, flags & 0o2000000 != 0);
                 i64::from(fd)

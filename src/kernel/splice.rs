@@ -12,10 +12,10 @@
 //! side's `sh`/`vfs`/`net` first, then `pipes`), so the move is atomic with
 //! respect to other tasks touching the same pipe.
 
-use super::{AT_FDCWD, Fd, Kernel, ServiceCtx, err, io_errno, read_path};
-use crate::abi::Arch;
+use super::namei::OpenHow;
+use super::{Fd, Kernel, ServiceCtx, err, io_errno, read_path};
 use crate::abi::errno::Errno;
-use crate::fs::{MountTable, NodeKind};
+use crate::fs::MountTable;
 use crate::vcpu::GuestMemory;
 
 /// The most one `splice`/`tee` moves into a pipe: the default pipe capacity.
@@ -478,26 +478,6 @@ impl Kernel {
         mem: &GuestMemory,
     ) -> i64 {
         const OPEN_HOW_SIZE_VER0: u64 = 24;
-        const O_CREAT: u64 = 0o100;
-        const O_TRUNC: u64 = 0o1000;
-        const O_CLOEXEC: u64 = 0o2000000;
-        const O_PATH: u64 = 0o10000000;
-        const O_TMPFILE: u64 = 0o20000000;
-        // Every O_* bit either arch defines (the arch-specific four —
-        // O_DIRECT/O_LARGEFILE/O_DIRECTORY/O_NOFOLLOW — occupy the same four
-        // bit positions on both, just permuted).
-        const VALID_O: u64 = 0o3 | 0o37_777_700;
-        const RESOLVE_NO_XDEV: u64 = 0x01;
-        const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
-        const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-        const RESOLVE_BENEATH: u64 = 0x08;
-        const RESOLVE_IN_ROOT: u64 = 0x10;
-        const RESOLVE_CACHED: u64 = 0x20;
-        const VALID_RESOLVE: u64 = 0x3f;
-        let (o_directory, o_nofollow): (u64, u64) = match self.arch {
-            Arch::X86_64 => (0o200000, 0o400000),
-            Arch::Aarch64 => (0o40000, 0o100000),
-        };
         if size < OPEN_HOW_SIZE_VER0 {
             return err(Errno::EINVAL);
         }
@@ -512,63 +492,17 @@ impl Kernel {
         }
         let word = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
         let (flags, mode, resolve) = (word(0), word(1), word(2));
-        if flags & !VALID_O != 0 || resolve & !VALID_RESOLVE != 0 {
-            return err(Errno::EINVAL);
-        }
-        if flags & (O_CREAT | O_TMPFILE) == 0 && mode != 0 {
-            return err(Errno::EINVAL);
-        }
-        if mode & !0o7777 != 0 {
-            return err(Errno::EINVAL);
-        }
-        if flags & O_PATH != 0 && flags & !(O_PATH | o_directory | o_nofollow | O_CLOEXEC) != 0 {
-            return err(Errno::EINVAL);
-        }
-        if resolve & RESOLVE_BENEATH != 0 && resolve & RESOLVE_IN_ROOT != 0 {
-            return err(Errno::EINVAL);
-        }
-        // RESOLVE_CACHED promises a lookup that needs no I/O; anything that
-        // would modify the filesystem can't honor that.
-        if resolve & RESOLVE_CACHED != 0 && flags & (O_CREAT | O_TRUNC | O_TMPFILE) != 0 {
-            return err(Errno::EAGAIN);
-        }
+        let how = match OpenHow::of_openat2(self.arch, flags, mode, resolve) {
+            Ok(how) => how,
+            Err(e) => return e,
+        };
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
         if rel.is_empty() {
             return err(Errno::ENOENT);
         }
-        let restrict = RESOLVE_NO_XDEV
-            | RESOLVE_NO_MAGICLINKS
-            | RESOLVE_NO_SYMLINKS
-            | RESOLVE_BENEATH
-            | RESOLVE_IN_ROOT;
-        // (A FIFO open resuming after a wait skips the walk: its path was
-        // resolved the first time.)
-        if resolve & restrict == 0 || cx.cur.fifo_wait.is_some() {
-            return self.open_path(vfs, cx, dirfd, &rel, flags, mode);
-        }
-        let base = if dirfd == AT_FDCWD {
-            cx.cur.cwd.clone()
-        } else {
-            match cx.cur.fds.get(dirfd as i32) {
-                Some(Fd::Dir { path, .. }) => path.clone(),
-                Some(_) => return err(Errno::ENOTDIR),
-                None => return err(Errno::EBADF),
-            }
-        };
-        let walk = RestrictedWalk {
-            beneath: resolve & RESOLVE_BENEATH != 0,
-            in_root: resolve & RESOLVE_IN_ROOT != 0,
-            no_symlinks: resolve & RESOLVE_NO_SYMLINKS != 0,
-            no_magiclinks: resolve & RESOLVE_NO_MAGICLINKS != 0,
-            no_xdev: resolve & RESOLVE_NO_XDEV != 0,
-            follow_final: flags & o_nofollow == 0,
-        };
-        match walk.resolve(vfs, &base, &rel) {
-            Ok(abs) => self.open_path(vfs, cx, AT_FDCWD, &abs, flags, mode),
-            Err(e) => e,
-        }
+        self.open_path(vfs, cx, dirfd, &rel, &how)
     }
 
     /// `cachestat(fd, struct cachestat_range *, struct cachestat *, flags)`:
@@ -612,134 +546,6 @@ impl Kernel {
             return err(Errno::EFAULT);
         }
         0
-    }
-}
-
-/// The `RESOLVE_*` restrictions of one `openat2` path walk.
-#[allow(clippy::struct_excessive_bools)]
-struct RestrictedWalk {
-    beneath: bool,
-    in_root: bool,
-    no_symlinks: bool,
-    no_magiclinks: bool,
-    no_xdev: bool,
-    follow_final: bool,
-}
-
-impl RestrictedWalk {
-    /// Walk `rel` from directory `base` component by component, expanding
-    /// symlinks under the restrictions, and return the absolute result.
-    /// `RESOLVE_BENEATH`: any escape above `base` (an absolute path or link, or
-    /// a `..` past it) is `EXDEV`. `RESOLVE_IN_ROOT`: `base` acts as `/` —
-    /// absolute paths/links restart there and `..` clamps at it.
-    /// `RESOLVE_NO_SYMLINKS`: any symlink is `ELOOP` (the final one too, unless
-    /// it isn't followed). `RESOLVE_NO_MAGICLINKS`: a `/proc` symlink (the
-    /// `fd/N`, `exe`, `cwd` magic links) is `ELOOP`. `RESOLVE_NO_XDEV`:
-    /// crossing a mount point is `EXDEV`.
-    fn resolve(&self, vfs: &mut MountTable, base: &str, rel: &str) -> Result<String, i64> {
-        const MAX_HOPS: u32 = 40;
-        let comps = |p: &str| -> Vec<String> {
-            p.split('/')
-                .filter(|c| !c.is_empty())
-                .map(str::to_string)
-                .collect()
-        };
-        let anchor = comps(base);
-        let floor = if self.beneath || self.in_root {
-            anchor.len()
-        } else {
-            0
-        };
-        let join = |c: &[String]| format!("/{}", c.join("/"));
-        let base_mount = vfs.mount_point_of(base);
-        let mut cur: Vec<String> = if rel.starts_with('/') {
-            if self.beneath {
-                return Err(err(Errno::EXDEV));
-            }
-            if self.in_root {
-                anchor.clone()
-            } else {
-                // The task's own root, which `chroot` may have moved.
-                let root = vfs.join_root("/");
-                root.split('/')
-                    .filter(|c| !c.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            }
-        } else {
-            anchor.clone()
-        };
-        let mut todo: Vec<String> = comps(rel).into_iter().rev().collect();
-        let mut hops = 0;
-        while let Some(c) = todo.pop() {
-            match c.as_str() {
-                "." => continue,
-                ".." => {
-                    if cur.len() > floor {
-                        cur.pop();
-                    } else if self.beneath {
-                        return Err(err(Errno::EXDEV));
-                    } else if !self.in_root {
-                        cur.pop();
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            let mut cand = cur.clone();
-            cand.push(c);
-            let cand_path = join(&cand);
-            let is_final = todo.is_empty();
-            match vfs.stat(&cand_path) {
-                Some(a) if a.kind == NodeKind::Symlink && (!is_final || self.follow_final) => {
-                    // proc's thread-self is an ordinary relative symlink.
-                    // The links to objects held by a task (fd/N, exe, ...)
-                    // are magic even when procfs is bind-mounted elsewhere.
-                    if self.no_symlinks
-                        || ((self.no_magiclinks || self.beneath || self.in_root)
-                            && vfs.proc_path(&cand_path).is_some_and(|name| {
-                                !matches!(name, "thread-self" | "self" | "mounts")
-                            }))
-                    {
-                        return Err(err(Errno::ELOOP));
-                    }
-                    hops += 1;
-                    if hops > MAX_HOPS {
-                        return Err(err(Errno::ELOOP));
-                    }
-                    let target = vfs.readlink(&cand_path).map_err(|e| io_errno(&e))?;
-                    if target.starts_with('/') {
-                        if self.beneath {
-                            return Err(err(Errno::EXDEV));
-                        }
-                        cur = if self.in_root {
-                            anchor.clone()
-                        } else {
-                            let root = vfs.join_root("/");
-                            root.split('/')
-                                .filter(|c| !c.is_empty())
-                                .map(str::to_string)
-                                .collect()
-                        };
-                    }
-                    todo.extend(comps(&target).into_iter().rev());
-                }
-                Some(a) if a.kind == NodeKind::Symlink && self.no_symlinks => {
-                    // An unfollowed final link is still a link under
-                    // RESOLVE_NO_SYMLINKS (O_PATH|O_NOFOLLOW is the exception).
-                    return Err(err(Errno::ELOOP));
-                }
-                _ => cur = cand,
-            }
-            if self.no_xdev && vfs.mount_point_of(&join(&cur)) != base_mount {
-                return Err(err(Errno::EXDEV));
-            }
-        }
-        let mut out = join(&cur);
-        if rel.ends_with('/') && out != "/" {
-            out.push('/');
-        }
-        Ok(out)
     }
 }
 

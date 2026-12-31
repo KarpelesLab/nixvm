@@ -595,8 +595,7 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
-        let abs = self.resolve_path(vfs, cx, AT_FDCWD, &rel);
-        let abs = match self.follow_or_eloop(vfs, cx, &abs) {
+        let abs = match self.lookup_at(vfs, cx, AT_FDCWD, &rel, true) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -1077,6 +1076,7 @@ impl Kernel {
         (new, to): (&str, &str),
         flags: u64,
     ) -> Option<i64> {
+        const RENAME_NOREPLACE: u64 = 1;
         const RENAME_EXCHANGE: u64 = 2;
         let (old_slash, new_slash) = (Self::trailing_slash(old), Self::trailing_slash(new));
         if !old_slash && !new_slash {
@@ -1084,6 +1084,9 @@ impl Kernel {
         }
         let is_dir = |vfs: &mut MountTable, p: &str| vfs.stat(p).map(|a| a.kind == NodeKind::Dir);
         let from_dir = is_dir(vfs, from)?;
+        if flags & RENAME_NOREPLACE != 0 && vfs.stat(to).is_some() {
+            return Some(err(Errno::EEXIST));
+        }
         let exchange = flags & RENAME_EXCHANGE != 0;
         if exchange && new_slash && is_dir(vfs, to) == Some(false) {
             return Some(err(Errno::ENOTDIR));
@@ -1166,6 +1169,9 @@ impl Kernel {
         else {
             return err(Errno::EFAULT);
         };
+        if let Some(e) = self.dot_name(vfs, cx, newdirfd, &link, Errno::EEXIST) {
+            return e;
+        }
         let abs = self.resolve_path(vfs, cx, newdirfd, &link);
         if Self::trailing_slash(&link) {
             return Self::create_with_slash(vfs, &abs);
@@ -1221,6 +1227,9 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
+        if let Some(e) = self.dot_name(vfs, cx, dirfd, &rel, Errno::EEXIST) {
+            return e;
+        }
         let abs = self.resolve_path(vfs, cx, dirfd, &rel);
         match vfs.mkdir(&abs, (mode & 0o1777) as u32 & !cx.cur.umask) {
             Ok(()) => {
@@ -1268,6 +1277,16 @@ impl Kernel {
         // expects before it binds its abstract socket).
         if rel.is_empty() {
             return err(Errno::ENOENT);
+        }
+        // `rmdir` of `.` or `..`, which can't be what goes (`do_rmdir`).
+        let up = rel.trim_end_matches('/').ends_with("..");
+        let e = match flags & AT_REMOVEDIR != 0 {
+            true if up => Errno::ENOTEMPTY,
+            true => Errno::EINVAL,
+            false => Errno::EISDIR,
+        };
+        if let Some(e) = self.dot_name(vfs, cx, dirfd, &rel, e) {
+            return e;
         }
         let abs = self.resolve_path(vfs, cx, dirfd, &rel);
         if let Some(e) = Self::remove_with_slash(vfs, &rel, &abs, flags & AT_REMOVEDIR != 0) {
@@ -1697,6 +1716,9 @@ impl Kernel {
         let Some(rel) = read_path(mem, pathptr) else {
             return err(Errno::EFAULT);
         };
+        if let Some(e) = self.dot_name(vfs, cx, dirfd, &rel, Errno::EEXIST) {
+            return e;
+        }
         let abs = self.resolve_path(vfs, cx, dirfd, &rel);
         if Self::trailing_slash(&rel) {
             return Self::create_with_slash(vfs, &abs);

@@ -1656,10 +1656,12 @@ impl MountTable {
             match self.stat_raw(&p) {
                 Some(a) if a.kind == NodeKind::Symlink => {
                     let target = self.readlink(&p).ok()?;
-                    p = if target.starts_with('/') {
+                    let dir = p.rfind('/').map_or("", |i| &p[..i]);
+                    p = if target.split('/').any(|c| c == "..") {
+                        self.resolve_dotdot(dir, &target)
+                    } else if target.starts_with('/') {
                         self.join_root(&target)
                     } else {
-                        let dir = p.rfind('/').map_or("", |i| &p[..i]);
                         self.join_relative(dir, &target)
                     };
                 }
@@ -1721,9 +1723,16 @@ impl MountTable {
     /// own paths, so a link to a directory — possibly on another mount, like
     /// Alpine's `/var/lib/nginx/logs -> /var/log/nginx` — is resolved here.
     /// A symlink loop leaves the path as is, for the backend to fail on.
-    fn canonical(&mut self, abs_path: &str) -> String {
+    pub(crate) fn canonical(&mut self, abs_path: &str) -> String {
         let s = self.lookup(abs_path);
         self.resolved[s].canon.clone()
+    }
+
+    /// Whether `abs_path`, normalized, is a directory with no symlink on the
+    /// way to it.
+    pub(crate) fn is_real_dir(&mut self, abs_path: &str) -> bool {
+        self.stat_raw(abs_path)
+            .is_some_and(|a| a.kind == NodeKind::Dir)
     }
 
     /// [`Self::canonical`], worked out, and whether no symlink was involved

@@ -28,9 +28,9 @@ use std::borrow::Cow;
 use std::sync::Mutex;
 
 use super::caps::{CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER};
+use super::namei::OpenHow;
 use super::userns::{IdKind, OVERFLOW_ID, UserNamespaces};
 use super::{AT_FDCWD, Fd, Kernel, ServiceCtx, err, read_path};
-use crate::abi::Arch;
 use crate::abi::arch::Sysno;
 use crate::abi::errno::Errno;
 use crate::fs::{Attrs, MountTable, NodeKind};
@@ -165,8 +165,8 @@ impl Who<'_> {
 enum Op {
     /// Only looks it up (`stat`, `chmod`, `readlink`, `execve`'s lookup, …).
     Search,
-    /// `open` with these flags.
-    Open(u64),
+    /// `open`, asked for this way.
+    Open(OpenHow),
     /// Makes a name there.
     Create,
     /// Removes the name.
@@ -180,7 +180,7 @@ enum Op {
 }
 
 /// The parent directory of normalized absolute `abs`.
-fn parent_of(abs: &str) -> &str {
+pub(super) fn parent_of(abs: &str) -> &str {
     match abs.rfind('/') {
         Some(0) | None => "/",
         Some(i) => &abs[..i],
@@ -346,12 +346,18 @@ impl Kernel {
             return None;
         }
         let at = |i: usize| i64::from(args[i] as i32);
+        // (Flags that are wrong are the call's to report.)
+        let open = |flags| OpenHow::of_open(self.arch, flags, 0).ok().map(Op::Open);
         let (dirfd, ptr, op) = match sys {
-            Sysno::Open => (AT_FDCWD, args[0], Op::Open(args[1])),
+            Sysno::Open => (AT_FDCWD, args[0], open(args[1])?),
             // O_CREAT | O_WRONLY | O_TRUNC
-            Sysno::Creat => (AT_FDCWD, args[0], Op::Open(0o1101)),
-            Sysno::Openat => (at(0), args[1], Op::Open(args[2])),
-            Sysno::Openat2 => (at(0), args[1], Op::Open(mem.read_u64(args[2]).ok()?)),
+            Sysno::Creat => (AT_FDCWD, args[0], open(0o1101)?),
+            Sysno::Openat => (at(0), args[1], open(args[2])?),
+            Sysno::Openat2 => {
+                let word = |i: u64| mem.read_u64(args[2].wrapping_add(i * 8)).ok();
+                let how = OpenHow::of_openat2(self.arch, word(0)?, word(1)?, word(2)?).ok()?;
+                (at(0), args[1], Op::Open(how))
+            }
             Sysno::Stat
             | Sysno::Lstat
             | Sysno::Readlink
@@ -444,17 +450,21 @@ impl Kernel {
         let rel = read_path(mem, ptr)?;
         let mut vfs = self.vfs_for(cx);
         let vfs = &mut *vfs;
-        if let Err(e) = self.may_walk(vfs, cx, &who, dirfd, &rel) {
+        // (An `openat2` confined to a directory walks its own way.)
+        let confined = matches!(&op, Op::Open(how) if how.restricted());
+        if !confined && let Err(e) = self.may_walk(vfs, cx, &who, dirfd, &rel) {
             return Some(e);
         }
         if rel.is_empty() {
             return None;
         }
+        if let Op::Open(how) = &op {
+            return self.gate_open(vfs, cx, &who, dirfd, &rel, how).err();
+        }
         let abs = self.resolve_path(vfs, cx, dirfd, &rel);
         let denied = |ok: bool| (!ok).then(|| err(Errno::EACCES));
         match op {
-            Op::Search => None,
-            Op::Open(flags) => self.gate_open(vfs, cx, &who, &rel, &abs, flags).err(),
+            Op::Search | Op::Open(_) => None,
             Op::Create => {
                 if vfs.stat(&abs).is_some() {
                     return None;
@@ -504,70 +514,35 @@ impl Kernel {
         vfs: &mut MountTable,
         cx: &ServiceCtx,
         who: &Who<'_>,
+        dirfd: i64,
         rel: &str,
-        abs: &str,
-        flags: u64,
+        how: &OpenHow,
     ) -> Result<(), i64> {
-        const O_CREAT: u64 = 0o100;
-        const O_EXCL: u64 = 0o200;
-        const O_TRUNC: u64 = 0o1000;
-        const O_PATH: u64 = 0o10_000_000;
-        const O_TMPFILE: u64 = 0o20_000_000;
-        let o_nofollow = match self.arch {
-            Arch::X86_64 => 0o400_000,
-            Arch::Aarch64 => 0o100_000,
+        use super::namei::{O_PATH, O_TMPFILE, O_TRUNC};
+        // What the walk or the flags fail on is the call's to report.
+        let Ok(at) = self.open_lookup(vfs, cx, dirfd, rel, how) else {
+            return Ok(());
         };
-        let eacces = || err(Errno::EACCES);
-        if flags & O_TMPFILE != 0 {
-            // An unnamed file in directory `abs`: made there (`vfs_tmpfile`).
-            let Some(dir) = vfs.follow(abs) else {
-                return Ok(());
-            };
-            if let Some(a) = vfs.stat(&dir).filter(|a| a.kind == NodeKind::Dir) {
-                self.may_walk_abs(vfs, cx, who, &dir)?;
-                return who.may_create(&a);
-            }
+        if how.check_found(&at).is_err() || at.fd.is_some() {
             return Ok(());
         }
-        let lstat = vfs.stat(abs);
-        let excl = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
-        if excl && lstat.is_some() {
-            return Ok(()); // EEXIST
+        let target = at.path;
+        // The way to a symlink's destination. The caller's own descriptor is
+        // reached without one.
+        if !at.jumped && target != self.resolve_path(vfs, cx, dirfd, rel) {
+            self.may_walk_abs(vfs, cx, who, &target)?;
         }
-        let is_link = lstat.as_ref().is_some_and(|a| a.kind == NodeKind::Symlink);
-        if is_link && flags & o_nofollow != 0 && !Self::trailing_slash(rel) {
-            return Ok(()); // ELOOP
+        let Some(a) = at.node else {
+            let Some(dir) = vfs.stat(parent_of(&target)) else {
+                return Ok(());
+            };
+            return who.may_create(&dir);
+        };
+        let flags = how.flags;
+        if flags & O_TMPFILE != 0 {
+            // An unnamed file in that directory: made there (`vfs_tmpfile`).
+            return who.may_create(&a);
         }
-        let mut magic = false;
-        let target = if is_link && !excl {
-            let Some(t) = vfs.follow_until_proc(abs, &mut |p| {
-                magic = self.own_fd_link(cx, p).is_some();
-                magic
-            }) else {
-                return Ok(()); // ELOOP
-            };
-            if magic {
-                return Ok(());
-            }
-            self.may_walk_abs(vfs, cx, who, &t)?;
-            t
-        } else {
-            abs.to_string()
-        };
-        let Some(a) = (if is_link { vfs.stat(&target) } else { lstat }) else {
-            if flags & O_CREAT == 0 || Self::trailing_slash(rel) {
-                return Ok(());
-            }
-            let parent = parent_of(&target);
-            let Some(dir) = vfs.follow(parent).and_then(|p| vfs.stat(&p)) else {
-                return Ok(());
-            };
-            return if dir.kind == NodeKind::Dir {
-                who.may_create(&dir)
-            } else {
-                Ok(())
-            };
-        };
         if flags & O_PATH != 0 || !dac_applies(vfs, &target) {
             return Ok(());
         }
@@ -579,14 +554,10 @@ impl Kernel {
         if flags & O_TRUNC != 0 {
             mask |= MAY_WRITE;
         }
-        // A directory opened for writing is `EISDIR`, whatever its mode.
-        if a.kind == NodeKind::Dir && mask & MAY_WRITE != 0 {
-            return Ok(());
-        }
         if who.permission(&a, mask) {
             Ok(())
         } else {
-            Err(eacces())
+            Err(err(Errno::EACCES))
         }
     }
 

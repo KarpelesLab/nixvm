@@ -249,6 +249,18 @@ impl Kernel {
         let (Some(old), Some(new)) = (read_path(mem, oldptr), read_path(mem, newptr)) else {
             return err(Errno::EFAULT);
         };
+        // `.` and `..` aren't names to move or to replace (`do_renameat2`).
+        let there = if flags & RENAME_NOREPLACE != 0 {
+            Errno::EEXIST
+        } else {
+            Errno::EBUSY
+        };
+        if let Some(e) = self
+            .dot_name(vfs, cx, olddirfd, &old, Errno::EBUSY)
+            .or_else(|| self.dot_name(vfs, cx, newdirfd, &new, there))
+        {
+            return e;
+        }
         let from = self.resolve_path(vfs, cx, olddirfd, &old);
         let to = self.resolve_path(vfs, cx, newdirfd, &new);
         if let Some(e) = Self::rename_with_slash(vfs, (&old, &from), (&new, &to), flags) {
@@ -533,7 +545,7 @@ mod tests {
             ),
             2
         );
-        // O_TMPFILE (0o20200000 with O_RDWR) in /, then link it as /c.
+        // O_TMPFILE (0o20040000 on arm64, with O_RDWR) in /, then link it as /c.
         put_str(&mut mem, a, "/");
         let t = call(
             &k,
@@ -541,7 +553,7 @@ mod tests {
             &mut mem,
             &mut v,
             Sysno::Openat,
-            [AT_FDCWD, a, 0o20_200_002, 0o600, 0, 0],
+            [AT_FDCWD, a, 0o20_040_002, 0o600, 0, 0],
         );
         assert!(t >= 0, "{t}");
         assert_eq!(
@@ -607,7 +619,7 @@ mod tests {
                 &mut mem,
                 &mut v,
                 Sysno::Openat,
-                [AT_FDCWD, a, 0o20_200_000, 0o600, 0, 0]
+                [AT_FDCWD, a, 0o20_040_000, 0o600, 0, 0]
             ),
             e(Errno::EINVAL)
         );

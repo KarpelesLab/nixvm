@@ -57,6 +57,7 @@ mod ipc;
 pub mod kms;
 mod mem_syscalls;
 mod mqueue;
+mod namei;
 mod net;
 pub mod notice;
 mod ns;
@@ -89,6 +90,8 @@ mod uio;
 mod unavailable;
 mod userns;
 mod xattr;
+
+use namei::{OpenHow, Opening};
 
 pub mod snapshot;
 pub use snapshot::{
@@ -8374,6 +8377,9 @@ impl Kernel {
         // `sh` is already held (this handler runs under `dispatch_shared`);
         // acquiring `vfs` here keeps the mandated sh→vfs order.
         let mut vfs = self.vfs_for(cx);
+        if let Some(e) = self.exec_lookup_error(&mut vfs, cx, AT_FDCWD, &rel, true) {
+            return e;
+        }
         let Some(abs) = self.resolve_exec(&mut vfs, cx, &rel) else {
             return err(Errno::ENOENT);
         };
@@ -8415,6 +8421,7 @@ impl Kernel {
         vcpu: &mut dyn Vcpu,
         mem: &mut GuestMemory,
     ) -> i64 {
+        const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
         const AT_EMPTY_PATH: u64 = 0x1000;
         let Some(rel) = read_path(mem, path_ptr) else {
             return err(Errno::EFAULT);
@@ -8436,7 +8443,12 @@ impl Kernel {
                     None => return err(Errno::EBADF),
                 }
             }
-            self.resolve_path(&mut self.vfs_for(cx), cx, dirfd, &rel)
+            let mut vfs = self.vfs_for(cx);
+            let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+            if let Some(e) = self.exec_lookup_error(&mut vfs, cx, dirfd, &rel, follow) {
+                return e;
+            }
+            self.resolve_path(&mut vfs, cx, dirfd, &rel)
         };
         // An i386 or ARM caller's arrays hold 32-bit pointers
         // (`compat_sys_execve`).
@@ -11657,6 +11669,9 @@ impl Kernel {
             Ok(p) => p,
             Err(e) => return e,
         };
+        if let Some(e) = self.dot_name(vfs, cx, newdirfd, &nrel, Errno::EEXIST) {
+            return e;
+        }
         let new_abs = self.resolve_path(vfs, cx, newdirfd, &nrel);
         if Self::trailing_slash(&nrel) {
             return Self::create_with_slash(vfs, &new_abs);
@@ -12830,93 +12845,59 @@ impl Kernel {
         if rel.is_empty() {
             return err(Errno::ENOENT);
         }
-        self.open_path(vfs, cx, dirfd, &rel, flags, mode)
+        match OpenHow::of_open(self.arch, flags, mode) {
+            Ok(how) => self.open_path(vfs, cx, dirfd, &rel, &how),
+            Err(e) => e,
+        }
     }
 
-    /// The body of [`Self::sys_openat`] once the path is in hand: resolve `rel`
-    /// against `dirfd` and open it. Shared with `openat2`, which resolves the
-    /// path itself (to apply its `RESOLVE_*` restrictions) and passes the
-    /// result here as an absolute path.
-    pub(super) fn open_path(
+    /// The body of `openat` and `openat2` once the path is in hand: find what
+    /// `rel` comes to from `dirfd` (see [`namei`]) and open it.
+    fn open_path(
         &self,
         vfs: &mut MountTable,
         cx: &mut ServiceCtx,
         dirfd: i64,
         rel: &str,
-        flags: u64,
-        mode: u64,
+        how: &OpenHow,
     ) -> i64 {
-        const O_CREAT: u64 = 0o100;
-        const O_EXCL: u64 = 0o200;
-        const O_TRUNC: u64 = 0o1000;
-        let (o_directory, o_nofollow): (u64, u64) = match self.arch {
-            Arch::X86_64 => (0o200000, 0o400000),
-            Arch::Aarch64 => (0o40000, 0o100000),
-        };
-        const O_ACCMODE: u64 = 0o3;
-        const O_PATH: u64 = 0o10_000_000;
         // The re-run of a FIFO open that waited for the other end: the path
         // was resolved the first time, and the FIFO may be elsewhere by now.
         if let Some(w) = cx.cur.fifo_wait {
-            return self.open_fifo(cx, w.node, flags);
+            return self.open_fifo(cx, w.node, how.flags);
         }
-        // A trailing slash on the guest path demands a directory target, and
-        // follows a final symlink to one even under O_NOFOLLOW (`find
-        // link-to-dir/` opens its start with O_NOFOLLOW|O_DIRECTORY).
-        let had_slash = Self::trailing_slash(rel);
-        // open(2) can't make the directory "name/" asks for: EISDIR, whether
-        // or not something is there (Linux's `open_last_lookups`).
-        if had_slash && flags & O_CREAT != 0 {
-            return err(Errno::EISDIR);
+        match self.open_lookup(vfs, cx, dirfd, rel, how) {
+            Ok(at) => self.open_found(vfs, cx, at, how),
+            Err(e) => e,
         }
-        let resolved = self.resolve_path(vfs, cx, dirfd, rel);
-        // O_TMPFILE (the __O_TMPFILE bit, same on both arches): an unnamed file
-        // in the directory `rel` names (see `orphan.rs`).
-        const O_TMPFILE: u64 = 0o20000000;
-        if flags & O_TMPFILE != 0 {
-            let dir = match self.follow_or_eloop(vfs, cx, &resolved) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            return self.open_tmpfile(vfs, cx, &dir, flags, mode);
+    }
+
+    /// Open what [`Self::open_lookup`] found.
+    fn open_found(
+        &self,
+        vfs: &mut MountTable,
+        cx: &mut ServiceCtx,
+        at: Opening,
+        how: &OpenHow,
+    ) -> i64 {
+        use namei::{O_ACCMODE, O_PATH, O_TMPFILE, O_TRUNC};
+        if let Err(e) = how.check_found(&at) {
+            return e;
         }
-        // O_NOFOLLOW: if the final component is itself a symlink, fail with ELOOP
-        // rather than following it (a security check `open`ers rely on). Checked
-        // against the *unfollowed* path; intermediate symlinks still resolve.
-        // With O_PATH it is the link itself that opens: a handle that
-        // `readlinkat(fd, "")` reads and `fstat` sees as the link.
-        if flags & o_nofollow != 0
-            && !had_slash
-            && vfs
-                .stat(&resolved)
-                .is_some_and(|a| a.kind == NodeKind::Symlink)
-        {
-            if flags & O_PATH == 0 {
-                return err(Errno::ELOOP);
-            }
-            const O_CLOEXEC: u64 = 0o2000000;
-            let fd = cx.cur.fds.alloc(Fd::File {
-                path: resolved,
-                offset: FileOffset::pinned(0, None),
-                readable: false,
-                writable: false,
-            });
-            cx.cur.fds.set_cloexec(fd, flags & O_CLOEXEC != 0);
-            return i64::from(fd);
-        }
-        // The final link chain, hop by hop: one landing on this process's
-        // `/proc/self/fd/N` (`/dev/stdout`, `/dev/fd/N`, a log file linked to
-        // `/dev/stderr`) is a magic link that reopens descriptor N itself.
-        let mut magic = None;
-        let followed = vfs.follow_until_proc(&resolved, &mut |p| {
-            magic = self.own_fd_link(cx, p);
-            magic.is_some()
-        });
-        let Some(abs) = followed else {
-            return err(Errno::ELOOP);
-        };
+        let Opening {
+            path: abs,
+            node: found,
+            fd: magic,
+            directory,
+            ..
+        } = at;
+        let OpenHow { flags, mode, .. } = *how;
         if let Some(n) = magic {
-            return self.reopen_fd(vfs, cx, n, flags, mode);
+            return self.reopen_fd(cx, n, flags);
+        }
+        // An unnamed file in the directory found (see `orphan.rs`).
+        if flags & O_TMPFILE != 0 {
+            return self.open_tmpfile(vfs, cx, &abs, flags, mode);
         }
         if self.trace {
             self.trace_line(format!("[open] pid={} {abs:?}", cx.cur.pid));
@@ -12924,7 +12905,7 @@ impl Kernel {
         if let Some((name, id)) = vfs.namespace_at(&abs)
             && let Some(kind) = ns::NsKind::from_file_name(name)
         {
-            if flags & o_directory != 0 || had_slash {
+            if directory {
                 return err(Errno::ENOTDIR);
             }
             let fd = cx.cur.fds.alloc(Fd::Namespace { kind, id });
@@ -12935,20 +12916,19 @@ impl Kernel {
         // device nor wait for a peer on a FIFO (containerd pins the node
         // before opening the data channel through /proc/self/fd).
         if flags & O_PATH != 0 {
-            let Some(attrs) = vfs.stat(&abs) else {
-                return err(Errno::ENOENT);
-            };
-            let node = if attrs.kind == NodeKind::Dir {
+            let kind = found.map(|a| a.kind);
+            let node = if kind == Some(NodeKind::Dir) {
                 Fd::Dir {
                     path: abs,
                     pos: 0,
                     open: None,
                 }
             } else {
-                if had_slash || flags & o_directory != 0 {
-                    return err(Errno::ENOTDIR);
-                }
-                let pin = self.pin_open(vfs, &abs);
+                // A symlink that wasn't followed opens as itself: a handle
+                // that `readlinkat(fd, "")` reads and `fstat` sees as the link.
+                let pin = (kind != Some(NodeKind::Symlink))
+                    .then(|| self.pin_open(vfs, &abs))
+                    .flatten();
                 Fd::File {
                     path: abs,
                     offset: FileOffset::pinned(0, pin),
@@ -12962,7 +12942,7 @@ impl Kernel {
         }
         // Device policy follows the node through symlinks and bind mounts.
         // O_PATH above acquires no access to the device.
-        if let Some(node) = vfs.stat(&abs)
+        if let Some(node) = &found
             && matches!(node.kind, NodeKind::CharDevice | NodeKind::BlockDevice)
         {
             let kind = if node.kind == NodeKind::CharDevice {
@@ -13059,24 +13039,6 @@ impl Kernel {
             return i64::from(fd);
         }
 
-        let found = vfs.stat(&abs);
-        // Name lookup errors take precedence over write access to the
-        // mount. In particular, exclusive creation of an existing name
-        // reports EEXIST even on a read-only bind.
-        if let Some(node) = &found {
-            if had_slash && node.kind != NodeKind::Dir {
-                return err(Errno::ENOTDIR);
-            }
-            if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
-                return err(Errno::EEXIST);
-            }
-        } else if flags & O_CREAT == 0 {
-            return if self.has_nondir_component(vfs, &abs) {
-                err(Errno::ENOTDIR)
-            } else {
-                err(Errno::ENOENT)
-            };
-        }
         // Opening for writing (or truncating) a file the backend keeps
         // read-only — a protected path in a host directory — fails here, as
         // Linux fails it at open rather than at each write. Only a regular
@@ -13116,15 +13078,6 @@ impl Kernel {
         let Some(attrs) = vfs.stat(&abs) else {
             return err(Errno::ENOENT);
         };
-        let is_dir = attrs.kind == NodeKind::Dir;
-        // O_DIRECTORY requires a directory; a non-dir is ENOTDIR.
-        if flags & o_directory != 0 && !is_dir {
-            return err(Errno::ENOTDIR);
-        }
-        // A directory can't be opened for writing — EISDIR.
-        if is_dir && flags & O_ACCMODE != 0 {
-            return err(Errno::EISDIR);
-        }
         if attrs.kind == NodeKind::Fifo {
             let fd = self.open_fifo(cx, (attrs.dev, attrs.inode), flags);
             if fd >= 0 && !cx.block {
@@ -13188,19 +13141,11 @@ impl Kernel {
         tail.strip_prefix("fd/")?.parse().ok()
     }
 
-    /// Open descriptor `n` again through its `/proc/self/fd/N` link, as Linux
-    /// does: a file or directory is opened again by its path (a new open file
-    /// description, `flags` applying); a pipe gives the end the access mode
-    /// asks for, a FIFO opens as FIFOs do; a terminal or the console is shared.
-    /// A socket can't be opened this way (`ENXIO`).
-    fn reopen_fd(
-        &self,
-        vfs: &mut MountTable,
-        cx: &mut ServiceCtx,
-        n: i32,
-        flags: u64,
-        mode: u64,
-    ) -> i64 {
+    /// Open descriptor `n`, which has no path, again through its
+    /// `/proc/self/fd/N` link, as Linux does: a pipe gives the end the access
+    /// mode asks for, a FIFO opens as FIFOs do; a terminal or the console is
+    /// shared. A socket can't be opened this way (`ENXIO`).
+    fn reopen_fd(&self, cx: &mut ServiceCtx, n: i32, flags: u64) -> i64 {
         const O_ACCMODE: u64 = 0o3;
         const O_NONBLOCK: u64 = 0o4000;
         const O_CLOEXEC: u64 = 0o2000000;
@@ -13208,10 +13153,6 @@ impl Kernel {
             return err(Errno::ENOENT);
         };
         let new = match &fd {
-            Fd::File { path, .. } | Fd::Dir { path, .. } => {
-                let path = Self::as_seen_from_root(cx, path);
-                return self.open_path(vfs, cx, AT_FDCWD, &path, flags, mode);
-            }
             Fd::PipeRead(i, open) | Fd::PipeWrite(i, open) => {
                 if let Some(node) = open.as_ref().map(FifoOpen::node).filter(|n| *n != (0, 0)) {
                     return self.open_fifo(cx, node, flags);
@@ -13957,7 +13898,7 @@ impl Kernel {
         if rel.is_empty() {
             return err(Errno::ENOENT);
         }
-        let abs = match self.resolve_followed(vfs, cx, &rel) {
+        let abs = match self.lookup_at(vfs, cx, AT_FDCWD, &rel, true) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -14207,7 +14148,13 @@ impl Kernel {
             prefix.push('/');
             prefix.push_str(c);
             match vfs.stat(&prefix) {
-                Some(a) if a.kind != NodeKind::Dir && a.kind != NodeKind::Symlink => return true,
+                Some(a) if a.kind == NodeKind::Symlink => {
+                    let to = vfs.follow(&prefix).and_then(|p| vfs.stat(&p));
+                    if to.is_some_and(|a| a.kind != NodeKind::Dir) {
+                        return true;
+                    }
+                }
+                Some(a) if a.kind != NodeKind::Dir => return true,
                 // A missing intermediate component means the failure is a plain
                 // ENOENT, not ENOTDIR — stop walking.
                 None => return false,
@@ -14284,15 +14231,21 @@ impl Kernel {
         follow: bool,
     ) -> Result<String, i64> {
         let dir = Self::trailing_slash(rel) || rel == "." || rel.ends_with("/.");
-        let abs = self.resolve_path(vfs, cx, dirfd, rel);
-        if !follow && !dir {
-            return Ok(abs);
+        // (An empty name is `dirfd` itself.)
+        if !follow && !dir || rel.is_empty() {
+            let abs = self.resolve_path(vfs, cx, dirfd, rel);
+            return if follow {
+                self.follow_or_eloop(vfs, cx, &abs)
+            } else {
+                Ok(abs)
+            };
         }
-        let abs = self.follow_or_eloop(vfs, cx, &abs)?;
-        if dir && vfs.stat(&abs).is_some_and(|a| a.kind != NodeKind::Dir) {
+        let at = self.open_lookup(vfs, cx, dirfd, rel, &OpenHow::of_lookup(follow))?;
+        let is_dir = |a: &crate::fs::Attrs| a.kind == NodeKind::Dir;
+        if at.directory && (at.fd.is_some() || at.node.as_ref().is_some_and(|a| !is_dir(a))) {
             return Err(err(Errno::ENOTDIR));
         }
-        Ok(abs)
+        Ok(at.path)
     }
 
     /// Follow the final-component symlink chain (bounded), returning the target.
@@ -14301,6 +14254,26 @@ impl Kernel {
     #[allow(clippy::unused_self)]
     fn follow_symlinks(&self, vfs: &mut MountTable, path: &str) -> Option<String> {
         vfs.follow(path)
+    }
+
+    /// What the lookup of a program to run fails on other than its absence:
+    /// a loop, `name/` or `name/x` of a file, a symlink not to be followed.
+    fn exec_lookup_error(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        dirfd: i64,
+        rel: &str,
+        follow: bool,
+    ) -> Option<i64> {
+        match self.lookup_at(vfs, cx, dirfd, rel, follow) {
+            Ok(abs) if !follow => vfs
+                .stat(&abs)
+                .is_some_and(|a| a.kind == NodeKind::Symlink)
+                .then(|| err(Errno::ELOOP)),
+            Err(e) if e != err(Errno::ENOENT) => Some(e),
+            _ => None,
+        }
     }
 
     /// Resolve an `execve` target: absolute-ize, then follow symlinks.
@@ -21417,6 +21390,8 @@ mod tests {
     #[test]
     fn dev_tty_opens_the_controlling_terminal() {
         let (mut k, mut mem, mut v, mut cx) = setup();
+        let dev = Box::new(crate::fs::DevFs::new());
+        k.vfs.get_mut().unwrap().mount("/dev", dev);
         let path = 0x1_0000;
         mem.write_init(path, b"/dev/tty\0").unwrap();
         let open = [AT_FDCWD as u64, path, 2, 0, 0, 0]; // O_RDWR
